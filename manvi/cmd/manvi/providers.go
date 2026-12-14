@@ -94,7 +94,11 @@ func buildProvider(ctx context.Context, name string, reg *flags.Registry, resolv
 		return local.New(cfg, adapterCredential), nil
 	case labs.Name:
 		socketPath := env(labs.SocketEnvVar, labs.DefaultSocketPath)
-		return labs.New(socketPath, resolve)
+		adapter, err := labs.New(socketPath, resolve)
+		if err != nil {
+			return nil, err
+		}
+		return meterHostedProvider(ctx, adapter)
 	case bedrock.Name:
 		region, _, err := reg.String(bedrockRegionKey)
 		if err != nil || strings.TrimSpace(region) == "" {
@@ -828,10 +832,10 @@ func stallTimeoutSetting(reg *flags.Registry) (time.Duration, error) {
 // the source variable and the key's length, never the key: a diagnostic that
 // discloses the thing it is diagnosing is a diagnostic nobody can paste into a
 // bug report.
-func showProviders(out io.Writer, reg *flags.Registry) error {
+func showProviders(ctx context.Context, out io.Writer, reg *flags.Registry) error {
 	profile := outputProfile(out)
 	th := outputTheme(profile)
-	lines := providerLines(providerRows(reg), th)
+	lines := providerLines(providerRows(ctx, reg), th)
 	if footer := activeProviderLine(reg, th); footer != nil {
 		lines = append(lines, nil, footer)
 	}
@@ -925,7 +929,7 @@ type providerRow struct {
 }
 
 // providerRows answers for every registered provider, ready ones first.
-func providerRows(reg *flags.Registry) []providerRow {
+func providerRows(ctx context.Context, reg *flags.Registry) []providerRow {
 	statuses := credentials.NewResolver().Statuses()
 	rows := make([]providerRow, 0, len(statuses))
 	for _, status := range statuses {
@@ -946,7 +950,7 @@ func providerRows(reg *flags.Registry) []providerRow {
 			// line reported "unavailable" for a provider that was working — the
 			// one report an operator most needed to be right, since local is the
 			// provider they are least likely to have configured on purpose.
-			r := localReadiness(reg)
+			r := localReadiness(ctx, reg)
 			row.state, row.facts = r.State, []string{r.Detail}
 		case status.Present:
 			row.state, row.source = stateReady, status.Source
@@ -1141,7 +1145,9 @@ const (
 func (r readiness) String() string { return r.State + " — " + r.Detail }
 
 // describeLocalReadiness is localReadiness as one line.
-func describeLocalReadiness(reg *flags.Registry) string { return localReadiness(reg).String() }
+func describeLocalReadiness(ctx context.Context, reg *flags.Registry) string {
+	return localReadiness(ctx, reg).String()
+}
 
 // localReadiness reports whether a local model server can be reached, which is
 // what "ready" means for this provider.
@@ -1149,7 +1155,7 @@ func describeLocalReadiness(reg *flags.Registry) string { return localReadiness(
 // It is bounded tightly and never fails the command: `manvi providers` is a
 // configuration report, and a scan that could not finish must degrade to
 // saying so rather than turn the whole listing into an error.
-func localReadiness(reg *flags.Registry) readiness {
+func localReadiness(ctx context.Context, reg *flags.Registry) readiness {
 	// Settings first, before any server is contacted.
 	//
 	// doctor is the one command whose whole job is "is my configuration
@@ -1173,7 +1179,7 @@ func localReadiness(reg *flags.Registry) readiness {
 	resolver := credentials.NewResolver()
 	resolve := func() (credentials.Secret, error) { return resolver.Resolve(local.Name) }
 
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 
 	// A pinned address is asked through Scan rather than surveyed directly, so
@@ -1186,7 +1192,7 @@ func localReadiness(reg *flags.Registry) readiness {
 	if pinned {
 		opts.Endpoints = []local.Endpoint{{BaseURL: declared, Named: true}}
 	}
-	return localReadinessOf(local.Scan(ctx, opts), declared, origin, pinned)
+	return localReadinessOf(local.Scan(probeCtx, opts), declared, origin, pinned)
 }
 
 // localReadinessOf judges what a scan found, apart from the scan so the

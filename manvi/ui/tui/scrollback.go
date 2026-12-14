@@ -227,7 +227,8 @@ func (s *Scrollback) Append(ev ui.Event) {
 	// broke wherever the provider happened to cut it. A sub-agent's stream is
 	// never merged into this session's: the entry says whose it is.
 	if (ev.Kind == ui.KindText || ev.Kind == ui.KindReasoning) && len(s.entries) > 0 {
-		last := s.entries[len(s.entries)-1]
+		lastIdx := len(s.entries) - 1
+		last := s.entries[lastIdx]
 		if last.Event.Kind == ev.Kind && last.Event.Agent == ev.Agent {
 			last.Body.WriteString(ev.Text)
 			s.bytes += len(ev.Text)
@@ -244,7 +245,9 @@ func (s *Scrollback) Append(ev ui.Event) {
 				last.Foldable = strings.Contains(ev.Text, "\n") || last.Body.Len() > 200
 			}
 			last.Invalidate()
-			s.changed(len(s.entries) - 1)
+			if !s.reasoningHiddenInCollapsedCapsule(lastIdx, last) {
+				s.changed(lastIdx)
+			}
 			s.enforceBounds()
 			return
 		}
@@ -973,6 +976,21 @@ func (s *Scrollback) capsuleOf(idx int) int {
 		return -1
 	}
 	return start
+}
+
+// reasoningHiddenInCollapsedCapsule reports whether a live reasoning entry at
+// the tail of entries is folded inside a collapsed work capsule and is not
+// safety-pinned, so appending text to it cannot change the capsule header or
+// any pinned rows.
+func (s *Scrollback) reasoningHiddenInCollapsedCapsule(idx int, e *Entry) bool {
+	if !s.StackWork || e.Event.Kind != ui.KindReasoning || !e.live || isEntryPinned(e) {
+		return false
+	}
+	start, end, ok := s.capsuleRange(idx)
+	if !ok || end != len(s.entries) || s.expandedCapsules[start] {
+		return false
+	}
+	return true
 }
 
 // stopSelectable reports whether the (entry, header) stop currently has a

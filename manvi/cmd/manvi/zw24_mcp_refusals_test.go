@@ -165,7 +165,7 @@ func TestDoctorListsEveryMCPRefusalWithItsReason(t *testing.T) {
 	defer setProjectRootForTest(root)()
 	writeMCPDeclarations(t, root)
 	var out bytes.Buffer
-	if err := doctor(&out, newTestRegistry(t)); err != nil {
+	if err := doctor(t.Context(), &out, newTestRegistry(t)); err != nil {
 		t.Fatal(err)
 	}
 	text := out.String()

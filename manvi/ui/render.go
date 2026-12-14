@@ -93,7 +93,9 @@ func CleanRequest(req Request, clean func(string) string) Request {
 	req.Rule = clean(req.Rule)
 	req.Severity = clean(req.Severity)
 	req.Path = clean(req.Path)
+	req.Subject = clean(req.Subject)
 	req.Reason = clean(req.Reason)
+	req.Diff = clean(req.Diff)
 	req.TaskID = clean(req.TaskID)
 	req.Choices = cleanStrings(req.Choices, clean)
 	return req

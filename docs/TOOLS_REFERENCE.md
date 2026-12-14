@@ -146,7 +146,8 @@ schema means.
 
 ### 9. Tool Discovery & Activation Tools
 
-These two exist for `llm.local.dynamic_tools` (default `true`): a small local
+These two exist for opt-in dynamic tool loading (`llm.local.dynamic_tools`,
+default `false` on local to preserve KV cache stability, or `harness.tool_profile=minimal`): a small local
 model starts with a lean core working set, and the rest of the surface is
 loaded on demand rather than spent on context up front. A tool that is
 registered but not active is not silently absent — calling it returns an error

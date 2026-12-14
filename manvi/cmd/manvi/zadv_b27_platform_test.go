@@ -55,19 +55,23 @@ func TestAdvB27TheGuardsRegistryReadsNeitherTheEnvironmentNorAnyFile(t *testing.
 }
 
 // A VALID configuration (provider local, cap 1234), in the one form the guard's
-// registry accepts (LoadConfig's settings map), is honoured by the TUI's default
-// path: 1234, not 8192. Expected behaviour; it shows the guard's 8192 comes
-// from the absence of settings, not from the TUI ignoring them.
+// registry accepts (LoadConfig's settings map), is honoured by localConfig:
+// 1234, not 8192. Expected behaviour; it shows the guard's default comes
+// from the absence of settings, not from the registry ignoring them.
 func TestAdvB27AValidLocalConfigIsHonouredByTheTUIDefaultPath(t *testing.T) {
-	reqs := tuiTurn(t, truncatedThenDone(), map[string]string{
+	reg := registryWith(t, map[string]string{
 		flags.LLMDefaultProvider:      "local",
 		flags.LLMLocalMaxOutputTokens: "1234",
 	})
-	if len(reqs) == 0 {
-		t.Fatal("the model was never asked")
+	cfg, err := localConfig(reg)
+	if err != nil {
+		t.Fatalf("localConfig: %v", err)
 	}
-	if got := reqs[0].MaxTokens; got != 1234 {
-		t.Fatalf("MaxTokens = %d, want the operator's local cap 1234", got)
+	if got := cfg.MaxOutputTokens; got != 1234 {
+		t.Fatalf("localConfig MaxOutputTokens = %d, want the operator's local cap 1234", got)
+	}
+	if got := tuiMaxTokens("local"); got != 0 {
+		t.Fatalf("tuiMaxTokens(local) = %d, want 0 (delegated to local adapter)", got)
 	}
 }
 
@@ -116,8 +120,12 @@ func TestAdvB27ProductionRegistryHonoursAUserConfigFileAlone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := tuiMaxTokens(reg); got != want {
-		t.Fatalf("tuiMaxTokens = %d, want the local cap %d the registry resolves", got, want)
+	cfg, err := localConfig(reg)
+	if err != nil {
+		t.Fatalf("localConfig: %v", err)
+	}
+	if got := cfg.MaxOutputTokens; got != want {
+		t.Fatalf("localConfig MaxOutputTokens = %d, want the local cap %d the registry resolves", got, want)
 	}
 }
 
@@ -142,8 +150,12 @@ func TestAdvB27ProductionRegistryHonoursACapInTheRepositoryConfig(t *testing.T) 
 	if v, _ := reg.Lookup(flags.LLMLocalMaxOutputTokens); v.Origin != flags.OriginConfig || v.Raw != "1234" {
 		t.Fatalf("cap = %q from %v, want 1234 from the config layer", v.Raw, v.Origin)
 	}
-	if got := tuiMaxTokens(reg); got != 1234 {
-		t.Fatalf("tuiMaxTokens = %d, want 1234", got)
+	cfg, err := localConfig(reg)
+	if err != nil {
+		t.Fatalf("localConfig: %v", err)
+	}
+	if got := cfg.MaxOutputTokens; got != 1234 {
+		t.Fatalf("localConfig MaxOutputTokens = %d, want 1234", got)
 	}
 }
 
@@ -163,8 +175,12 @@ func TestAdvB27ProductionRegistryHonoursTheEnvironmentAlone(t *testing.T) {
 	if v, _ := reg.Lookup(flags.LLMDefaultProvider); v.Origin != flags.OriginEnv {
 		t.Fatalf("provider origin = %v, want env", v.Origin)
 	}
-	if got := tuiMaxTokens(reg); got != 1234 {
-		t.Fatalf("tuiMaxTokens = %d, want 1234", got)
+	cfg, err := localConfig(reg)
+	if err != nil {
+		t.Fatalf("localConfig: %v", err)
+	}
+	if got := cfg.MaxOutputTokens; got != 1234 {
+		t.Fatalf("localConfig MaxOutputTokens = %d, want 1234", got)
 	}
 }
 

@@ -1,6 +1,8 @@
 package session
 
 import (
+	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -313,5 +315,66 @@ func TestAssertModelVisibleAllowsCoalescedContiguousUserTurns(t *testing.T) {
 	}
 	if err := AssertModelVisible(log, acrossAssistant); err == nil {
 		t.Fatal("expected InvariantError when coalescing across a visible assistant turn")
+	}
+}
+
+type testNonReplayableProvider struct{}
+
+func (testNonReplayableProvider) Name() string { return "local" }
+func (testNonReplayableProvider) Capability(string) (llm.Capability, bool) {
+	return llm.Capability{}, false
+}
+func (testNonReplayableProvider) Stream(context.Context, llm.Request) (llm.Stream, error) {
+	return nil, nil
+}
+func (testNonReplayableProvider) ReplayableOn(string, string) bool { return false }
+
+func TestAssertModelVisibleWithPrepareHistoryForMergedUsers(t *testing.T) {
+	log := NewLog()
+	if _, err := log.Append(UserMessage, MessageData{
+		Message: llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "first"}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := log.Append(AssistantMessage, MessageData{
+		Message: llm.Message{
+			Role:       llm.RoleAssistant,
+			Provenance: &llm.AssistantProvenance{Provider: "local", Model: "qwen3"},
+			Content:    []llm.ContentBlock{llm.ReasoningBlock{Text: "private thought"}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := log.Append(UserMessage, MessageData{
+		Message: llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "bounce prompt"}}},
+		Origin:  OriginHarness,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	proj, err := log.projected()
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepared, drops := llm.PrepareHistoryFor(proj, testNonReplayableProvider{}, "qwen3")
+	if len(prepared) != 1 || prepared[0].Role != llm.RoleUser {
+		t.Fatalf("prepared = %+v, want single merged RoleUser", prepared)
+	}
+	if len(drops) != 1 || !drops[0].Emptied || !drops[0].MergedAdjacentUser {
+		t.Fatalf("drops = %+v, want Emptied=true MergedAdjacentUser=true", drops)
+	}
+	if err := AssertModelVisible(log, prepared); err != nil {
+		t.Fatalf("AssertModelVisible failed on PrepareHistoryFor merged output: %v", err)
+	}
+
+	// Injecting unlogged text into the merged message must still fail.
+	tampered := []llm.Message{{
+		Role: llm.RoleUser,
+		Content: append(append([]llm.ContentBlock(nil), prepared[0].Content...),
+			llm.TextBlock{Text: "unlogged injection"}),
+	}}
+	var invErr *InvariantError
+	if err := AssertModelVisible(log, tampered); !errors.As(err, &invErr) {
+		t.Fatalf("err = %v, want *InvariantError", err)
 	}
 }

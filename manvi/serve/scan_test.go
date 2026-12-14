@@ -28,12 +28,13 @@ func goodStatus() *mapclient.Status {
 }
 
 type scanFakeDevmap struct {
-	mu       sync.Mutex
-	status   *mapclient.Status
-	dead     mapclient.Result[mapclient.DeadSymbol]
-	deadWait func(context.Context) error
-	deadRuns int
-	affected func(target string) string
+	mu             sync.Mutex
+	status         *mapclient.Status
+	advancedStatus *mapclient.Status
+	dead           mapclient.Result[mapclient.DeadSymbol]
+	deadWait       func(context.Context) error
+	deadRuns       int
+	affected       func(target string) string
 }
 
 func (f *scanFakeDevmap) Status(context.Context) (*mapclient.Status, error) { return f.status, nil }
@@ -52,7 +53,11 @@ func (f *scanFakeDevmap) Dead(ctx context.Context) (mapclient.Result[mapclient.D
 }
 
 func (f *scanFakeDevmap) Advanced(_ context.Context, q mapclient.AdvancedQuery) (mapclient.AdvancedResult, error) {
-	return mapclient.AdvancedResult{Data: json.RawMessage(f.affected(q.Targets[0])), Index: f.status}, nil
+	st := f.status
+	if f.advancedStatus != nil {
+		st = f.advancedStatus
+	}
+	return mapclient.AdvancedResult{Data: json.RawMessage(f.affected(q.Targets[0])), Index: st}, nil
 }
 
 type scanFakeText struct {
@@ -185,9 +190,64 @@ func newScanHarness(t *testing.T, deadline time.Duration) *scanHarness {
 	return h
 }
 
-func affectedJSON(tests int, extra string) string {
-	items := strings.TrimSuffix(strings.Repeat(`{"path":"x_test.go"},`, tests), ",")
-	return fmt.Sprintf(`{"blast_radius":{"unmatched_targets":[]%s},"targets":[],"tests":{"items":[%s],"total":%d,"hidden":0,"truncated":false}}`, extra, items, tests)
+type affectedFixture struct {
+	tests        int
+	testsHidden  int
+	testsWalk    string
+	layersHidden int
+	layersWalk   string
+	unmatched    []string
+}
+
+func affectedEnvelopeJSON(f affectedFixture) string {
+	testItems := make([]map[string]any, f.tests)
+	for i := range f.tests {
+		testItems[i] = map[string]any{"path": fmt.Sprintf("x%d_test.go", i)}
+	}
+	testsObj := map[string]any{
+		"items":       testItems,
+		"shown":       f.tests,
+		"hidden":      f.testsHidden,
+		"total":       f.tests + f.testsHidden,
+		"truncated":   f.testsHidden > 0,
+		"tokens_used": f.tests * 10,
+		"resolution":  "Available",
+	}
+	if f.testsWalk != "" {
+		testsObj["walk_incomplete"] = f.testsWalk
+	}
+	layersObj := map[string]any{
+		"items":       []any{},
+		"shown":       0,
+		"hidden":      f.layersHidden,
+		"total":       f.layersHidden,
+		"truncated":   f.layersHidden > 0,
+		"tokens_used": 0,
+		"resolution":  "Available",
+	}
+	if f.layersWalk != "" {
+		layersObj["walk_incomplete"] = f.layersWalk
+	}
+	unmatched := f.unmatched
+	if unmatched == nil {
+		unmatched = []string{}
+	}
+	raw, err := json.Marshal(map[string]any{
+		"targets": []string{},
+		"blast_radius": map[string]any{
+			"unmatched_targets": unmatched,
+			"layers":            layersObj,
+		},
+		"tests": testsObj,
+	})
+	if err != nil {
+		panic(err)
+	}
+	return string(raw)
+}
+
+func affectedJSON(tests int, layersWalk string) string {
+	return affectedEnvelopeJSON(affectedFixture{tests: tests, layersWalk: layersWalk})
 }
 
 func (h *scanHarness) start(t *testing.T, params string) ScanView {
@@ -461,7 +521,7 @@ func TestScanChangedSinceRevFlagsOnlySymbolsNoTestReaches(t *testing.T) {
 		case "bare.go":
 			return affectedJSON(0, "")
 		case "capped.go":
-			return affectedJSON(0, `,"walk_incomplete":"depth cap"`)
+			return affectedJSON(0, "depth cap")
 		}
 		return affectedJSON(2, "")
 	}
@@ -475,13 +535,112 @@ func TestScanChangedSinceRevFlagsOnlySymbolsNoTestReaches(t *testing.T) {
 	if len(files) != 1 || !strings.Contains(files[0], "bare.go") {
 		t.Fatalf("untested proposals = %v", files)
 	}
-	if c := coverageOf(t, v, scanUntested); c.Status != "walk_incomplete" || !strings.Contains(c.Detail, "capped.go") {
-		t.Fatalf("capped walk must be reported: %+v", c)
+	if c := coverageOf(t, v, scanUntested); c.Status != "walk_incomplete" || !strings.Contains(c.Detail, "capped.go") || v.Complete {
+		t.Fatalf("capped walk must be reported: %+v complete=%t", c, v.Complete)
 	}
 	// Without since the category is skipped, never a clean zero.
 	if c := coverageOf(t, h.scan(t, root, ""), scanUntested); c.Status != "skipped" {
 		t.Fatalf("no since: %+v", c)
 	}
+}
+
+func TestScanUntestedHandlesTruncationAndEnvelopeValidation(t *testing.T) {
+	root := scanRepo(t, map[string]string{"a.go": "package a\n", "b.go": "package a\n"})
+	base := gitIn(t, root, "rev-parse", "HEAD")
+	writeFiles(t, root, map[string]string{"a.go": "package a // 2\n", "b.go": "package a // 2\n"})
+	gitIn(t, root, "commit", "-q", "-am", "change")
+
+	t.Run("tests.truncated skips proposal and reports truncated", func(t *testing.T) {
+		h := newScanHarness(t, 0)
+		h.dm.affected = func(target string) string {
+			if target == "a.go" {
+				return affectedEnvelopeJSON(affectedFixture{tests: 0, testsHidden: 2})
+			}
+			return affectedJSON(1, "")
+		}
+		v := h.scan(t, root, fmt.Sprintf(`,"since":%q`, base))
+		for _, p := range v.Proposals {
+			if p.Category == scanUntested {
+				t.Fatalf("truncated tests must not emit untested proposal: %+v", p)
+			}
+		}
+		if c := coverageOf(t, v, scanUntested); c.Status != "truncated" || !strings.Contains(c.Detail, "a.go") || v.Complete {
+			t.Fatalf("coverage = %+v complete=%t", c, v.Complete)
+		}
+	})
+
+	t.Run("blast_radius.layers.truncated skips proposal and reports truncated", func(t *testing.T) {
+		h := newScanHarness(t, 0)
+		h.dm.affected = func(target string) string {
+			if target == "a.go" {
+				return affectedEnvelopeJSON(affectedFixture{tests: 0, layersHidden: 3})
+			}
+			return affectedJSON(1, "")
+		}
+		v := h.scan(t, root, fmt.Sprintf(`,"since":%q`, base))
+		for _, p := range v.Proposals {
+			if p.Category == scanUntested {
+				t.Fatalf("truncated blast_radius.layers must not emit untested proposal: %+v", p)
+			}
+		}
+		if c := coverageOf(t, v, scanUntested); c.Status != "truncated" || !strings.Contains(c.Detail, "a.go") || v.Complete {
+			t.Fatalf("coverage = %+v complete=%t", c, v.Complete)
+		}
+	})
+
+	t.Run("truncated alongside unindexed keeps scan incomplete", func(t *testing.T) {
+		h := newScanHarness(t, 0)
+		h.dm.affected = func(target string) string {
+			if target == "a.go" {
+				return affectedEnvelopeJSON(affectedFixture{tests: 0, layersHidden: 1})
+			}
+			return affectedEnvelopeJSON(affectedFixture{tests: 0, unmatched: []string{"b.go"}})
+		}
+		v := h.scan(t, root, fmt.Sprintf(`,"since":%q`, base))
+		for _, p := range v.Proposals {
+			if p.Category == scanUntested {
+				t.Fatalf("degraded files must not emit untested proposal: %+v", p)
+			}
+		}
+		if c := coverageOf(t, v, scanUntested); c.Status == "ok" || v.Complete {
+			t.Fatalf("coverage = %+v complete=%t", c, v.Complete)
+		}
+	})
+
+	t.Run("invalid envelope fails ValidateAdvancedResult and reports unavailable", func(t *testing.T) {
+		h := newScanHarness(t, 0)
+		h.dm.affected = func(string) string {
+			// Missing blast_radius.layers and completeness fields.
+			return `{"blast_radius":{"unmatched_targets":[]},"targets":[],"tests":{"items":[],"total":0,"hidden":0,"truncated":false}}`
+		}
+		v := h.scan(t, root, fmt.Sprintf(`,"since":%q`, base))
+		for _, p := range v.Proposals {
+			if p.Category == scanUntested {
+				t.Fatalf("invalid envelope must not emit untested proposal: %+v", p)
+			}
+		}
+		if c := coverageOf(t, v, scanUntested); c.Status != "unavailable" || v.Complete {
+			t.Fatalf("coverage = %+v complete=%t", c, v.Complete)
+		}
+	})
+
+	t.Run("unready index status fails ValidateAdvancedResult and reports unavailable", func(t *testing.T) {
+		h := newScanHarness(t, 0)
+		// Allow Start's initial Status check to pass, then return an unready status on Advanced.
+		unready := goodStatus()
+		unready.QueryReady = false
+		h.dm.advancedStatus = unready
+		h.dm.affected = func(string) string { return affectedJSON(0, "") }
+		v := h.scan(t, root, fmt.Sprintf(`,"since":%q`, base))
+		for _, p := range v.Proposals {
+			if p.Category == scanUntested {
+				t.Fatalf("unready index must not emit untested proposal: %+v", p)
+			}
+		}
+		if c := coverageOf(t, v, scanUntested); c.Status != "unavailable" || v.Complete {
+			t.Fatalf("coverage = %+v complete=%t", c, v.Complete)
+		}
+	})
 }
 
 func TestScanReportsUnavailableGapSourceAndTruncatedGapList(t *testing.T) {

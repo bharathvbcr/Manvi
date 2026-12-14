@@ -14,7 +14,7 @@ var allSessionTypes = []session.Type{
 	session.UserMessage, session.SystemPrompt, session.AssistantChunk, session.AssistantMessage,
 	session.ToolCall, session.ToolResult, session.PolicyDenied, session.PolicyQualified,
 	session.GrantApplied, session.ProvenanceDropped, session.ToolResultCompacted,
-	session.ContextOverflow, session.MalformedToolCall, session.DecodingCompensated,
+	session.ContextOverflow, session.MalformedToolCall, session.MalformedRecovery, session.DecodingCompensated,
 	session.NullResponseRetried, session.VerifyReport, session.PromptAssembled,
 	session.ToolActivated, session.ToolDeactivated,
 	"unknown/type", "",

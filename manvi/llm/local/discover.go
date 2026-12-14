@@ -83,7 +83,10 @@ type Dimensions struct {
 	// and offering it as something to run a turn on wastes an operator's time
 	// on a failure whose cause is the model, not their configuration.
 	SupportsCompletion bool
-	CapabilitiesKnown  bool
+	// SupportsEmbedding reports that the server explicitly listed an embedding
+	// capability for this model.
+	SupportsEmbedding bool
+	CapabilitiesKnown bool
 	// ImplausibleWindow and RejectedSource record a window that was read off
 	// the server and refused, so the refusal is reportable rather than silent.
 	// Zero unless Source is SourceDeclaredImplausible.
@@ -103,10 +106,19 @@ type Dimensions struct {
 	TrainingContextWindow int
 }
 
-// Embedding reports a model the server described as embedding-only. False when
-// the server published no capabilities, because unknown is not a negative.
+// Embedding reports a model the server explicitly described as embedding-only.
+// False when the server published no capabilities or when the model supports
+// completion, because unknown is not a negative.
 func (d Dimensions) Embedding() bool {
-	return d.CapabilitiesKnown && !d.SupportsCompletion
+	return d.CapabilitiesKnown && !d.SupportsCompletion && d.SupportsEmbedding
+}
+
+// TextToolFallbackOnly reports a completion model whose server published
+// capabilities without native tool support. Tool-enabled turns run by injecting
+// tool schemas into the system prompt and recovering <tool_call> blocks via
+// TextToolFallback without sending the wire tools array.
+func (d Dimensions) TextToolFallbackOnly() bool {
+	return d.CapabilitiesKnown && d.SupportsCompletion && !d.SupportsTools
 }
 
 // Discovered reports whether the window came from the server rather than a
@@ -379,7 +391,14 @@ func believable(d, declared Dimensions) Dimensions {
 // fetched. It issues no request of its own: the listing and the window come
 // from the same endpoint, and asking twice would double every startup.
 func (a *Adapter) probeVLLM(ctx context.Context, model string) (Dimensions, bool) {
-	if _, err := a.discover(ctx); err != nil {
+	if err := ctx.Err(); err != nil {
+		noteProbeFailure(ctx, err)
+		return Dimensions{}, false
+	}
+	// discover runs its own DiscoveryTimeout-bounded single-flight; detaching
+	// ctx here ensures probeDimensions waits for that flight to settle rather
+	// than racing ahead of it by a fraction of a millisecond on timeout.
+	if _, err := a.discover(context.WithoutCancel(ctx)); err != nil {
 		noteProbeFailure(ctx, err)
 		return Dimensions{}, false
 	}
@@ -448,6 +467,8 @@ func (a *Adapter) probeOllama(ctx context.Context, model string, declared Dimens
 			d.SupportsVision = true
 		case "completion":
 			d.SupportsCompletion = true
+		case "embedding":
+			d.SupportsEmbedding = true
 		}
 	}
 
@@ -716,11 +737,20 @@ func (a *Adapter) postBoundedAbsolute(ctx context.Context, url string, payload [
 	return body, err
 }
 
-// dimensionsCached returns the discovered dimensions, probing at most once per
+type dimFlight struct {
+	done chan struct{}
+	dims Dimensions
+}
+
+// dimensionsFor returns the discovered dimensions, probing at most once per
 // TTL. The TTL is shared with model discovery because both answer the same
 // question — what is this server serving right now — and a model pulled or
 // restarted changes both together.
 func (a *Adapter) dimensionsFor(ctx context.Context, model string) Dimensions {
+	if ctx.Err() != nil {
+		return a.unprobedDimensions()
+	}
+
 	a.dimMu.Lock()
 	if entry, ok := a.dims[model]; ok && a.now().Sub(entry.at) < entry.ttl(a.cfg.DiscoveryTTL) {
 		a.dimMu.Unlock()
@@ -732,65 +762,50 @@ func (a *Adapter) dimensionsFor(ctx context.Context, model string) Dimensions {
 	// identical /api/show posts, and twice that against a server shaped like
 	// MLX, where the probe chain runs to the end before falling back. This is
 	// not a startup-only cost — every DiscoveryTTL expiry makes every caller
-	// miss at once. dimInflight makes the losers wait for the winner's answer,
-	// exactly as a.inflight does for model discovery.
-	if a.dimInflight[model] {
-		a.dimMu.Unlock()
-		return a.awaitDimensions(ctx, model)
+	// miss at once. A detached single-flight per model coalesces all callers
+	// onto one probe while allowing a cancelled caller to return immediately
+	// without aborting sibling waiters.
+	f := a.dimFlights[model]
+	if f == nil {
+		f = &dimFlight{done: make(chan struct{})}
+		if a.dimFlights == nil {
+			a.dimFlights = map[string]*dimFlight{}
+		}
+		a.dimFlights[model] = f
+		go a.runDimFlight(context.WithoutCancel(ctx), model, f)
 	}
-	if a.dimInflight == nil {
-		a.dimInflight = map[string]bool{}
-	}
-	a.dimInflight[model] = true
 	a.dimMu.Unlock()
 
-	d := a.probeDimensions(ctx, model)
-
-	a.dimMu.Lock()
-	delete(a.dimInflight, model)
-	a.rememberDimensionsLocked(model, d)
-	a.dimMu.Unlock()
-	return d
+	select {
+	case <-f.done:
+		return f.dims
+	case <-ctx.Done():
+		return a.unprobedDimensions()
+	}
 }
 
-// awaitDimensions waits for whichever caller is already probing this model,
-// bounded by the caller's context and by the discovery timeout, so a wedged
-// probe cannot strand every other goroutine behind it.
-//
-// A wait that runs out returns the declaration rather than an error, because
-// dimensions have no error channel: the declaration is what this adapter falls
-// back to whenever the server will not answer, and it errs in the safe
-// direction — a window too small compacts early, a window too large truncates
-// mid-turn.
-func (a *Adapter) awaitDimensions(ctx context.Context, model string) Dimensions {
-	deadline := time.NewTimer(a.cfg.DiscoveryTimeout)
-	defer deadline.Stop()
-	tick := time.NewTicker(10 * time.Millisecond)
-	defer tick.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return a.unprobedDimensions()
-		case <-deadline.C:
-			return a.unprobedDimensions()
-		case <-tick.C:
-			a.dimMu.Lock()
-			entry, cached := a.dims[model]
-			inflight := a.dimInflight[model]
-			a.dimMu.Unlock()
-			if inflight {
-				continue
-			}
-			if cached {
-				return entry.dims
-			}
-			// The winner finished and left nothing to read, which the bound on
-			// the cache makes possible. Re-probing here would reopen the
-			// stampede this function exists to close, so the declaration is the
-			// answer for this call.
-			return a.unprobedDimensions()
+func (a *Adapter) runDimFlight(detachedCtx context.Context, model string, f *dimFlight) {
+	defer func() {
+		a.dimMu.Lock()
+		if a.dimFlights[model] == f {
+			delete(a.dimFlights, model)
 		}
+		a.dimMu.Unlock()
+		close(f.done)
+	}()
+
+	ctx, cancel := context.WithTimeout(detachedCtx, a.cfg.DiscoveryTimeout)
+	defer cancel()
+
+	d := a.probeDimensions(ctx, model)
+	f.dims = d
+
+	a.dimMu.Lock()
+	if a.dimFlights[model] == f {
+		delete(a.dimFlights, model)
 	}
+	a.rememberDimensionsLocked(model, d)
+	a.dimMu.Unlock()
 }
 
 // rememberDimensionsLocked caches one probe result and keeps the cache bounded.

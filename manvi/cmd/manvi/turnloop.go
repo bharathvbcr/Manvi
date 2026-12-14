@@ -23,8 +23,9 @@ import (
 // TUI came to name different output bounds without either saying so.
 type turnFace struct {
 	// maxTokens is the output bound the face names. Zero leaves it to the
-	// adapter, which applies the window it discovered — what `manvi run` and a
-	// sub-agent want. The TUI names one; see tuiMaxTokens.
+	// adapter, which applies the window it discovered — what `manvi run`,
+	// sub-agents, and the TUI with the local provider want. For hosted
+	// providers the TUI names 8192; see tuiMaxTokens.
 	maxTokens int
 	// maxSteps is the turn's step ceiling.
 	maxSteps int
@@ -374,8 +375,10 @@ func buildTurnSurface(base *tools.Registry, coreOnly, dynamicRequested bool, pre
 // Precedence:
 //  1. Explicit harness.tool_profile (minimal, standard, full).
 //  2. Explicit harness.dynamic_tools alias (true -> minimal, false -> full).
-//  3. For the local provider, explicit llm.local.dynamic_tools alias.
-//  4. Default: minimal (dynamic) for all providers.
+//  3. For the local provider, llm.local.dynamic_tools (default false -> full,
+//     explicit true -> minimal) so local sessions declare the static full tool
+//     set by default and avoid KV cache invalidation from tool-list mutation.
+//  4. Default: minimal (dynamic) for hosted providers.
 func resolveToolProfile(reg *flags.Registry, provider string) tools.Profile {
 	if mode, origin, err := reg.String(toolProfileKey); err == nil && origin != flags.OriginDefault {
 		switch tools.Profile(mode) {
@@ -390,12 +393,14 @@ func resolveToolProfile(reg *flags.Registry, provider string) tools.Profile {
 		return tools.ProfileFull
 	}
 	if provider == local.Name {
-		if on, origin, err := reg.Bool(flags.LLMLocalDynamicTools); err == nil && origin != flags.OriginDefault {
-			if on {
-				return tools.ProfileMinimal
-			}
-			return tools.ProfileFull
+		// The shipped flag default (owned by DevCouncil's catalog) is true, which
+		// would keep local sessions dynamic. A local session declares the static
+		// full set unless the operator set llm.local.dynamic_tools themselves, so
+		// the origin, not the value, decides.
+		if on, origin, err := reg.Bool(flags.LLMLocalDynamicTools); err == nil && origin != flags.OriginDefault && on {
+			return tools.ProfileMinimal
 		}
+		return tools.ProfileFull
 	}
 	if mode, _, err := reg.String(toolProfileKey); err == nil {
 		switch tools.Profile(mode) {

@@ -389,10 +389,10 @@ func TestInterleavedArgumentFragmentsStayWithTheirOwnCall(t *testing.T) {
 	s.applyToolCalls([]wireToolCall{{Index: wireIndex(1), Function: wireCallFunc{Arguments: `2}`}}})
 	s.applyToolCalls([]wireToolCall{{Index: wireIndex(0), Function: wireCallFunc{Arguments: `1}`}}})
 
-	if got := s.calls[0].args.String(); got != `{"x":1}` {
+	if got := s.assembler.calls[0].args.String(); got != `{"x":1}` {
 		t.Errorf("call 0 args = %q", got)
 	}
-	if got := s.calls[1].args.String(); got != `{"y":2}` {
+	if got := s.assembler.calls[1].args.String(); got != `{"y":2}` {
 		t.Errorf("call 1 args = %q", got)
 	}
 }
@@ -598,12 +598,12 @@ func TestSynthesizedCallIDsAreUniqueAcrossResponses(t *testing.T) {
 	// Ten responses, each shaped like a fresh step of one turn: the server
 	// sends a tool call with no id, at index 0, every time.
 	for step := 0; step < 10; step++ {
-		s := &stream{calls: map[int]*callAccumulator{}}
+		s := &stream{}
 		s.applyToolCalls([]wireToolCall{{
 			Index:    wireIndex(0),
 			Function: wireCallFunc{Name: "read_file", Arguments: `{"path":"a.go"}`},
 		}})
-		for _, acc := range s.calls {
+		for _, acc := range s.assembler.calls {
 			seen[acc.id]++
 		}
 	}

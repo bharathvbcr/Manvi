@@ -129,7 +129,7 @@ func TestManagedRunnerEnforcesBudgetAndPropagatesAttenuatedEnv(t *testing.T) {
 	common := fixtureGitDir(t, root1)
 	root2 := t.TempDir()
 	common2 := fixtureGitDir(t, root2)
-	enhancementCall(t, client, "repositories.put", `{"id":"r","request_id":"r","expected_revision":0,"name":"Repo","identity_key":"local:`+common+`"}`)
+	enhancementCall(t, client, "repositories.put", `{"id":"r","request_id":"r","expected_revision":0,"name":"Repo","identity_key":`+jsonString("local:"+common)+`}`)
 	enhancementCall(t, client, "items.put", `{"id":"t","request_id":"t","expected_revision":0,"title":"Inspect fixture","repository_ids":["r"],"primary_repository_id":"r"}`)
 	prepareRun := func(runID, prepReqID, cwd, gitDir string) {
 		raw, err := json.Marshal(map[string]any{
@@ -324,5 +324,156 @@ func TestVerifyRunnerEnforcesBudgetCeilingAcrossRestarts(t *testing.T) {
 		if !errors.As(err, &wbErr) || wbErr.Code != "budget_refused" {
 			t.Fatalf("expected budget_refused after restart, got %v", err)
 		}
+	}
+}
+
+type fakeRelayCreditAuthorizer struct {
+	calls []RelayCreditAuthRequest
+	res   RelayCreditAuthResult
+	err   error
+}
+
+func (f *fakeRelayCreditAuthorizer) AuthorizeSpend(_ context.Context, req RelayCreditAuthRequest) (RelayCreditAuthResult, error) {
+	f.calls = append(f.calls, req)
+	return f.res, f.err
+}
+
+func TestBudgetEnvelopeUSDCeilingAttenuationAndRelayAuthorizer(t *testing.T) {
+	key := budgetTestKey()
+	claims := BudgetEnvelopeClaims{
+		V:                      1,
+		RootTaskID:             "task-usd-cap",
+		RemainingDepth:         3,
+		RemainingSpawns:        5,
+		RemainingVerifications: 5,
+		USDCeilingNano:         1_000_000_000, // $1.00
+		ExpiresAtMs:            2_000_000_000_000,
+		Issuer:                 "desktop",
+	}
+	tok, err := SignBudgetEnvelope(claims, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Attenuating spend decrements USDCeilingNano.
+	child, _, err := AttenuateBudgetEnvelopeWithSpendAt(tok, 1, 400_000_000, key, 1_900_000_000_000)
+	if err != nil {
+		t.Fatalf("AttenuateBudgetEnvelopeWithSpendAt: %v", err)
+	}
+	if child.USDCeilingNano != 600_000_000 {
+		t.Fatalf("child USDCeilingNano = %d, want 600000000", child.USDCeilingNano)
+	}
+
+	// Exceeding USDCeilingNano during attenuation fails closed.
+	if _, _, err := AttenuateBudgetEnvelopeWithSpendAt(tok, 1, 1_000_000_001, key, 1_900_000_000_000); err == nil {
+		t.Fatal("expected attenuation exceeding USDCeilingNano to fail")
+	}
+
+	// Verify authorizeBudgetEnvelope enforces SpendNano + EstimatedCostNano <= USDCeilingNano
+	// and consults RelayCreditAuthorizer fail-closed.
+	client := storeguard.NewClient(t, testsupport.DCStore(t), filepath.Join(t.TempDir(), "profile.sqlite"))
+	t.Cleanup(client.Close)
+
+	runner, err := NewManagedRunner(client, func(_ context.Context, _ codingagent.Options) (ManagedSession, error) {
+		return &managedTestSession{}, nil
+	}, func(err error) string { return err.Error() })
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner.now = func() time.Time { return time.UnixMilli(1_900_000_000_000) }
+	runner.SetBudgetKey(key)
+	t.Cleanup(func() { _ = runner.Close() })
+
+	auth := &fakeRelayCreditAuthorizer{
+		res: RelayCreditAuthResult{Allowed: true, AuthorizedUSDCeilingNano: 1_000_000_000},
+	}
+	runner.SetCreditAuthorizer(auth)
+
+	// First spawn of 600M nano succeeds and persists SpendNano in dc-store.
+	childTok, err := runner.authorizeBudgetEnvelope(context.Background(), "spawn-1", tok, 600_000_000)
+	if err != nil {
+		t.Fatalf("first spawn within USD ceiling failed: %v", err)
+	}
+	childClaims, err := VerifyBudgetEnvelopeAt(childTok, key, 1_900_000_000_000)
+	if err != nil {
+		t.Fatalf("verify child token: %v", err)
+	}
+	if childClaims.USDCeilingNano != 400_000_000 {
+		t.Fatalf("expected attenuated child USDCeilingNano=400000000, got %d", childClaims.USDCeilingNano)
+	}
+	consumed, err := ReadConsumedBudget(context.Background(), client, "task-usd-cap")
+	if err != nil {
+		t.Fatalf("ReadConsumedBudget: %v", err)
+	}
+	if consumed.SpendNano != 600_000_000 {
+		t.Fatalf("durable SpendNano = %d, want 600000000", consumed.SpendNano)
+	}
+
+	// Second spawn requesting 500M nano (600M + 500M > 1000M) must be rejected.
+	if _, err := runner.authorizeBudgetEnvelope(context.Background(), "spawn-2", tok, 500_000_000); err == nil {
+		t.Fatal("expected spawn exceeding USDCeilingNano to be rejected")
+	}
+
+	// Relay authorizer error must fail closed even when within envelope ceiling.
+	auth.err = errors.New("relay unavailable")
+	if _, err := runner.authorizeBudgetEnvelope(context.Background(), "spawn-3", tok, 100_000_000); err == nil {
+		t.Fatal("expected relay authorizer error to fail closed")
+	}
+}
+
+func TestVerifyRunnerEnforcesUSDCeilingAndRelayAuthorizer(t *testing.T) {
+	key := budgetTestKey()
+	fixedNow := time.UnixMilli(1_900_000_000_000)
+	auth := &fakeRelayCreditAuthorizer{
+		res: RelayCreditAuthResult{Allowed: true, AuthorizedUSDCeilingNano: 1_000_000_000},
+	}
+
+	h := newVerifyHarness(t, []string{"pkg/a.go compiles"}, func(deps *VerifyDeps) {
+		deps.BudgetKey = &key
+		deps.RequireBudgetEnvelope = true
+		deps.CreditAuthorizer = auth
+		deps.Now = func() time.Time { return fixedNow }
+	})
+
+	env, err := SignBudgetEnvelope(BudgetEnvelopeClaims{
+		V: 1, RootTaskID: "t", RemainingDepth: 1, RemainingSpawns: 2, RemainingVerifications: 5,
+		USDCeilingNano: 1_000_000_000, ExpiresAtMs: 2_000_000_000_000, Issuer: "desktop",
+	}, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// First verification consuming 700M nano succeeds.
+	if err := h.runner.authorizeVerifyBudget(context.Background(), VerifyTaskParams{
+		RequestID:         "v-usd-1",
+		ItemID:            "t",
+		BudgetEnvelope:    env,
+		EstimatedCostNano: 700_000_000,
+	}); err != nil {
+		t.Fatalf("first verify within USD ceiling failed: %v", err)
+	}
+
+	// Second verification requesting 400M nano (700M + 400M > 1000M) must fail closed.
+	err = h.runner.authorizeVerifyBudget(context.Background(), VerifyTaskParams{
+		RequestID:         "v-usd-2",
+		ItemID:            "t",
+		BudgetEnvelope:    env,
+		EstimatedCostNano: 400_000_000,
+	})
+	var wbErr *store.WorkbenchError
+	if !errors.As(err, &wbErr) || wbErr.Code != "budget_refused" {
+		t.Fatalf("expected budget_refused when verify exceeds USDCeilingNano, got %v", err)
+	}
+
+	// Relay denial must fail closed even within remaining ceiling.
+	auth.res = RelayCreditAuthResult{Allowed: false, ReasonCode: "insufficient_credits", Message: "no balance"}
+	err = h.runner.authorizeVerifyBudget(context.Background(), VerifyTaskParams{
+		RequestID:         "v-usd-3",
+		ItemID:            "t",
+		BudgetEnvelope:    env,
+		EstimatedCostNano: 100_000_000,
+	})
+	if !errors.As(err, &wbErr) || wbErr.Code != "budget_refused" {
+		t.Fatalf("expected budget_refused on relay credit denial, got %v", err)
 	}
 }

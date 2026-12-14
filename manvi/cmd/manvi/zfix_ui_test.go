@@ -63,7 +63,7 @@ func TestManviToolNeverPrintsRawTerminalControlBytes(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			for _, isError := range []bool{false, true} {
 				var out, notes bytes.Buffer
-				err := callTool(&out, &notes, credentials.NewScrubber(),
+				err := callTool(t.Context(), &out, &notes, credentials.NewScrubber(),
 					echoPipeline(t, payload, isError), []string{"echo"})
 				if isError && err == nil {
 					t.Fatal("a tool that reported an error returned no error")
@@ -92,7 +92,7 @@ func TestManviToolRedactsACredentialEchoedByATool(t *testing.T) {
 	scrubber.Watch(credentials.NewSecret(zfixKey, "ANTHROPIC_API_KEY"))
 
 	var out, notes bytes.Buffer
-	if err := callTool(&out, &notes, scrubber,
+	if err := callTool(t.Context(), &out, &notes, scrubber,
 		echoPipeline(t, "ANTHROPIC_API_KEY="+zfixKey, false), []string{"echo"}); err != nil {
 		t.Fatalf("callTool: %v", err)
 	}
@@ -106,7 +106,7 @@ func TestManviToolRedactsACredentialEchoedByATool(t *testing.T) {
 func TestManviToolStillPrintsOrdinaryOutputUnchanged(t *testing.T) {
 	const body = "package main\n\nfunc main() {}\n"
 	var out, notes bytes.Buffer
-	if err := callTool(&out, &notes, nil, echoPipeline(t, body, false), []string{"echo"}); err != nil {
+	if err := callTool(t.Context(), &out, &notes, nil, echoPipeline(t, body, false), []string{"echo"}); err != nil {
 		t.Fatalf("callTool: %v", err)
 	}
 	if out.String() != body+"\n" {

@@ -127,6 +127,14 @@ type ApprovalCard struct {
 	optionRows      []render.Rect
 	reasonRect      render.Rect
 	controlsClipped bool
+	// drawn records that Draw (or AgentView's short-terminal fallback) has laid
+	// out this card at least once, so Accept/key shortcuts enforce painted
+	// control rects without breaking unit tests that call Accept on an undrawn
+	// card. fallbackShown records that the 1-row short-terminal fallback notice
+	// was painted, so Esc remains live even on a guarded card.
+	drawn         bool
+	drawnStage    approvalStage
+	fallbackShown bool
 
 	// done is closed when the caller blocked on this card stops waiting, so the
 	// card is withdrawn rather than left to take an answer nobody will read.
@@ -200,6 +208,36 @@ func (c *ApprovalCard) BodyPageSize() int {
 // pinned footer).
 func (c *ApprovalCard) ControlsClipped() bool {
 	return c.controlsClipped
+}
+
+// optionPainted reports whether option index idx has a non-empty painted hit
+// rect from the last frame.
+func (c *ApprovalCard) optionPainted(idx int) bool {
+	return idx >= 0 && idx < len(c.optionRows) && !c.optionRows[idx].Empty()
+}
+
+// reasonPainted reports whether the stageReason editor has a non-empty painted
+// rect from the last frame.
+func (c *ApprovalCard) reasonPainted() bool {
+	return !c.reasonRect.Empty()
+}
+
+// activeControlMissing reports whether the control needed to confirm the
+// current stage was not painted on the last frame.
+func (c *ApprovalCard) activeControlMissing() bool {
+	if c.controlsClipped {
+		return true
+	}
+	if !c.drawn {
+		return false
+	}
+	if !c.Request.Grantable {
+		return !c.optionPainted(0)
+	}
+	if c.stage == stageReason {
+		return c.drawnStage == stageReason && !c.reasonPainted()
+	}
+	return !c.optionPainted(c.option)
 }
 
 // writeInOption is the last row of a question.
@@ -426,7 +464,7 @@ func (c *ApprovalCard) Accept() (ui.Decision, bool) {
 	if c.withdrawn() {
 		return ui.Decision{Allow: false, Reason: withdrawnText}, true
 	}
-	if c.controlsClipped {
+	if c.activeControlMissing() {
 		// Active controls were not painted on the last frame; never accept a
 		// blind confirmation or option choice.
 		return ui.Decision{}, false
@@ -771,34 +809,85 @@ func (c *ApprovalCard) Draw(b *render.Buffer, r render.Rect, th Theme, tick int,
 	}
 
 	fill := render.Style{Fg: th.Fg, Bg: th.BgOverlay}
-	box := render.Box{
-		Border: borderFor(th),
-		Style:  render.Style{Fg: border, Bg: th.BgOverlay},
-		Title: render.Styled(title,
-			render.Style{Fg: accent, Bg: th.BgOverlay, Attrs: render.Bold}),
-		Subtitle: render.Styled(waiting,
-			render.Style{Fg: th.FgSubtle, Bg: th.BgOverlay}),
-		Fill: &fill,
-	}
-	inner := box.Draw(b, r)
+	c.drawn = true
+	c.drawnStage = c.stage
+	c.fallbackShown = false
 	c.cardRect = r
 	c.bodyRect = render.Rect{}
 	c.optionRows = c.optionRows[:0]
 	c.reasonRect = render.Rect{}
+	c.reason.ResetViewport()
 	c.subjectEndPainted = false
-	if inner.Empty() {
+
+	compact := r.H >= 3 && r.H <= 6
+	var inner render.Rect
+	switch {
+	case r.H < 3 || r.W < 4:
 		c.controlsClipped = true
 		c.leave()
+		if r.H >= 1 && r.W >= 4 {
+			b.Fill(render.Rect{X: r.X, Y: r.Y, W: r.W, H: 1}, ' ', fill)
+			render.Styled("… card truncated; resize terminal to answer or press esc to deny",
+				render.Style{Fg: th.Danger, Bg: th.BgOverlay, Attrs: render.Bold}).
+				DrawIn(b, render.Rect{X: r.X, Y: r.Y, W: r.W, H: 1})
+		}
 		return render.Rect{}
-	}
-	inner = inner.Pad(1, 2, 1, 2)
-	if inner.Empty() {
-		c.controlsClipped = true
-		c.leave()
-		return render.Rect{}
+	case compact:
+		// Compact chrome for 3-6 row panes: 1-row header bar and no vertical
+		// box borders or vertical padding so options stay visible and usable.
+		b.Fill(r, ' ', fill)
+		header := render.Rect{X: r.X, Y: r.Y, W: r.W, H: 1}
+		titleLine := render.Styled(title, render.Style{Fg: accent, Bg: th.BgOverlay, Attrs: render.Bold})
+		waitLine := render.Styled(waiting, render.Style{Fg: th.FgSubtle, Bg: th.BgOverlay})
+		titleLine.Truncate(header.W).Draw(b, header.X, header.Y)
+		if waitW := waitLine.Width(); header.W-titleLine.Width() >= waitW {
+			waitLine.Draw(b, header.Right()-waitW, header.Y)
+		}
+		padX := 1
+		if r.W <= 4 {
+			padX = 0
+		}
+		inner = render.Rect{X: r.X + padX, Y: r.Y + 1, W: r.W - 2*padX, H: r.H - 1}
+	default:
+		box := render.Box{
+			Border: borderFor(th),
+			Style:  render.Style{Fg: border, Bg: th.BgOverlay},
+			Title: render.Styled(title,
+				render.Style{Fg: accent, Bg: th.BgOverlay, Attrs: render.Bold}),
+			Subtitle: render.Styled(waiting,
+				render.Style{Fg: th.FgSubtle, Bg: th.BgOverlay}),
+			Fill: &fill,
+		}
+		inner = box.Draw(b, r)
+		if inner.Empty() {
+			c.controlsClipped = true
+			c.leave()
+			return render.Rect{}
+		}
+		inner = inner.Pad(1, 2, 1, 2)
+		if inner.Empty() {
+			c.controlsClipped = true
+			c.leave()
+			return render.Rect{}
+		}
 	}
 
 	lay := c.layout(th, inner.W)
+	reasonOnlyFooter := false
+	if compact && c.stage == stageReason && inner.H < len(lay.footer) && inner.H >= 2 {
+		// In compact mode, show a 2-row reason prompt (label + editor) so the
+		// operator can still complete an allow or write-in without clipping.
+		label := "reason (enter to allow, esc back)"
+		if c.isQuestion() {
+			label = "your answer (enter to send, esc back)"
+		}
+		lay.footer = []render.Line{
+			render.Styled(label, render.Style{Fg: th.FgMuted, Bg: th.BgOverlay}),
+			nil,
+		}
+		lay.reasonRow = 1
+		reasonOnlyFooter = true
+	}
 	footerH := len(lay.footer)
 	if inner.H < footerH {
 		// Cannot fit the pinned footer: disarm, clear hit targets, and show a
@@ -874,7 +963,7 @@ func (c *ApprovalCard) Draw(b *render.Buffer, r render.Rect, th Theme, tick int,
 	var caret render.Rect
 	for i, l := range lay.footer {
 		y := footerY + i
-		if i < nOpts {
+		if !reasonOnlyFooter && i < nOpts {
 			c.optionRows = append(c.optionRows, render.Rect{X: inner.X, Y: y, W: inner.W, H: 1})
 		}
 		if i == lay.reasonRow {
@@ -893,13 +982,18 @@ func (c *ApprovalCard) Draw(b *render.Buffer, r render.Rect, th Theme, tick int,
 	}
 
 	// Gate markPainted() on full visibility of active controls.
-	if len(c.optionRows) == nOpts && (c.stage != stageReason || !c.reasonRect.Empty()) {
+	controlsReady := len(c.optionRows) == nOpts
+	if c.stage == stageReason {
+		controlsReady = !c.reasonRect.Empty() && (reasonOnlyFooter || len(c.optionRows) == nOpts)
+	}
+	if controlsReady {
 		c.controlsClipped = false
 		c.markPainted()
 	} else {
 		c.controlsClipped = true
 		c.optionRows = c.optionRows[:0]
 		c.reasonRect = render.Rect{}
+		c.reason.ResetViewport()
 		c.leave()
 		return render.Rect{}
 	}
@@ -924,7 +1018,9 @@ func (c *ApprovalCard) Click(x, y int) (accept, handled bool) {
 	if c.stage == stageReason && c.reasonRect.Contains(x, y) {
 		// The editor is live; put its caret where the click landed, the same
 		// courtesy the composer extends.
-		c.reason.SetCursor(c.reason.IndexAt(c.reasonRect.W, y-c.reasonRect.Y, x-c.reasonRect.X))
+		if idx, ok := c.reason.IndexAtPoint(x, y); ok {
+			c.reason.SetCursor(idx)
+		}
 		return false, true
 	}
 	for i, row := range c.optionRows {
@@ -1036,7 +1132,7 @@ func (a *App) acceptApproval() []Effect {
 	}
 	if !done {
 		switch {
-		case card.ControlsClipped():
+		case card.activeControlMissing():
 			a.setNotice(approvalClippedNotice, StatusWarn)
 		case was == stageChoose && card.SubjectUnread() && !card.isQuestion() && card.option != 0:
 			a.setNotice("the command is longer than the card — pgdn to the end before allowing it", StatusWarn)

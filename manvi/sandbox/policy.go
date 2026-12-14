@@ -10,6 +10,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -560,7 +561,9 @@ func PrepareWorkspaceSpec(ctx context.Context, spec WorkspaceSpec, m policy.Matc
 		if realSock, sErr := filepath.EvalSymlinks(spec.ProxySocketPath); sErr == nil {
 			spec.ProxySocketPath = realSock
 		} else {
-			spec.ProxySocketPath = filepath.Clean(spec.ProxySocketPath)
+			// Only bwrap consumes it, as a POSIX bind path; see
+			// validateBwrapSocketPath. Same as filepath.Clean on Linux.
+			spec.ProxySocketPath = path.Clean(spec.ProxySocketPath)
 		}
 	}
 
@@ -1085,7 +1088,7 @@ func buildBwrapArgs(spec WorkspaceSpec, seccompFD int) ([]string, error) {
 	case EgressAllowlist:
 		// Only the per-session proxy socket crosses into the network-less
 		// namespace; WrapWithBwrap and WrapWithBwrapExec bridge argv to it.
-		sockPath, sErr := validateProxySocketPath(spec.ProxySocketPath)
+		sockPath, sErr := validateBwrapSocketPath(spec.ProxySocketPath)
 		if sErr != nil {
 			return nil, sErr
 		}
@@ -1494,6 +1497,28 @@ func validateProxySocketPath(raw string) (string, error) {
 	}
 	clean := filepath.Clean(trimmed)
 	if !filepath.IsAbs(clean) {
+		return "", fmt.Errorf("sandbox: proxy socket path %q must be absolute", raw)
+	}
+	return clean, nil
+}
+
+// validateBwrapSocketPath validates the proxy socket path as bubblewrap and the
+// in-namespace bridge see it: bwrap runs only on Linux, its --bind arguments
+// and the forwarder's socket argument are POSIX paths, so they are cleaned and
+// checked with POSIX rules whatever the host OS building the argv. On Linux
+// this is identical to validateProxySocketPath (filepath is path there); on
+// another host it no longer turns "/tmp/x" into "\tmp\x" and calls it relative.
+// validateProxySocketPath stays the check for a socket the host itself dials.
+func validateBwrapSocketPath(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", errors.New("sandbox: proxy socket path must not be empty")
+	}
+	if strings.ContainsRune(trimmed, 0) {
+		return "", errors.New("sandbox: proxy socket path contains NUL byte")
+	}
+	clean := path.Clean(trimmed)
+	if !path.IsAbs(clean) {
 		return "", fmt.Errorf("sandbox: proxy socket path %q must be absolute", raw)
 	}
 	return clean, nil

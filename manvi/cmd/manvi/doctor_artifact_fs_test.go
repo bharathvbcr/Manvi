@@ -172,7 +172,7 @@ func TestDoctorReportIncludesTheArtifactFileSystem(t *testing.T) {
 	report := func() string {
 		t.Helper()
 		var out bytes.Buffer
-		if err := doctor(&out, reg); err != nil {
+		if err := doctor(t.Context(), &out, reg); err != nil {
 			t.Fatal(err)
 		}
 		return out.String()
@@ -219,7 +219,7 @@ func TestDoctorReportIncludesTheArtifactFileSystem(t *testing.T) {
 	}
 
 	var out bytes.Buffer
-	if err := doctorWithState(&out, reg, errors.New("the state directory is a link")); err != nil {
+	if err := doctorWithState(t.Context(), &out, reg, errors.New("the state directory is a link")); err != nil {
 		t.Fatal(err)
 	}
 	if asked || !strings.Contains(out.String(), "artifact fs     NOT PROBED: the state directory was refused") {

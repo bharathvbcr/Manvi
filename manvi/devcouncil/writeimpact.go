@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"sort"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
+	"github.com/bharathvbcr/Manvi/manvi/internal/devmapext"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
@@ -320,6 +322,9 @@ func writeImpactLine(ctx context.Context, client *devmap.Client, target string) 
 		sort.Strings(keys)
 		caveats = append(caveats, "index coverage gaps: "+strings.Join(keys, ", "))
 	}
+	if writerCaveat := writeImpactWritersCaveat(ctx, client, target); writerCaveat != "" {
+		caveats = append(caveats, writerCaveat)
+	}
 	caveatSuffix := ""
 	if len(caveats) > 0 {
 		caveatSuffix = " Caveats: " + strings.Join(caveats, "; ") + "."
@@ -355,6 +360,124 @@ func writeImpactLine(ctx context.Context, client *devmap.Client, target string) 
 		return clipLine(line+"."+tail, writeImpactMaxBytes), generation
 	}
 	return clipLine(line, budget) + "." + tail, generation
+}
+
+// writeImpactWritersCaveat runs a best-effort bounded extended writers query
+// for target and renders a concise advisory caveat. When the installed devmap
+// binary does not support the writers subcommand, it returns an explicit
+// unverified caveat rather than collapsing into a clean zero-writers summary.
+// Other transient errors return "" so writes and impact summaries are never
+// blocked.
+func writeImpactWritersCaveat(ctx context.Context, client *devmap.Client, target string) string {
+	if ctx.Err() != nil {
+		return ""
+	}
+	q, err := devmapext.Validate(devmapext.Query{
+		Kind:   devmapext.QueryWriters,
+		Query:  target,
+		Depth:  1,
+		Budget: writeImpactBudget,
+	}, extendedCodeBounds)
+	if err != nil {
+		return ""
+	}
+	res, err := devmapext.Run(ctx, client, q)
+	if err != nil {
+		if errors.Is(err, devmapext.ErrSubcommandUnsupported) {
+			return "writers unverified (devmap binary does not support writers)"
+		}
+		return ""
+	}
+	if len(res.Data) == 0 {
+		return ""
+	}
+	var payload struct {
+		Items           jsontext.Value `json:"items"`
+		Total           int            `json:"total"`
+		Shown           int            `json:"shown"`
+		Hidden          int            `json:"hidden"`
+		Writers         jsontext.Value `json:"writers"`
+		Writes          jsontext.Value `json:"writes"`
+		WriterCount     int            `json:"writer_count"`
+		Truncated       bool           `json:"truncated"`
+		WalkIncomplete  jsontext.Value `json:"walk_incomplete"`
+		UnrecordedSites jsontext.Value `json:"unrecorded_sites"`
+	}
+	if err := json.Unmarshal(res.Data, &payload); err != nil {
+		return ""
+	}
+	writers := max(payload.Total, 0)
+	if shownHidden := max(payload.Shown, 0) + max(payload.Hidden, 0); shownHidden > writers {
+		writers = shownHidden
+	}
+	if n := countJSONValueItems(payload.Items); n > writers {
+		writers = n
+	}
+	if payload.WriterCount > writers {
+		writers = payload.WriterCount
+	}
+	if n := countJSONValueItems(payload.Writers); n > writers {
+		writers = n
+	}
+	if n := countJSONValueItems(payload.Writes); n > writers {
+		writers = n
+	}
+	unrecorded := countJSONValueItems(payload.UnrecordedSites)
+	partial := payload.Truncated || payload.Hidden > 0 || jsonValueTruthy(payload.WalkIncomplete)
+
+	var parts []string
+	if writers > 0 {
+		parts = append(parts, fmt.Sprintf("%d writer(s)", writers))
+	}
+	if unrecorded > 0 {
+		parts = append(parts, fmt.Sprintf("%d unrecorded write site(s)", unrecorded))
+	}
+	if len(parts) == 0 {
+		if partial {
+			return "writer check partial"
+		}
+		return ""
+	}
+	msg := strings.Join(parts, ", ")
+	if partial {
+		msg += " (partial)"
+	}
+	return msg
+}
+
+func countJSONValueItems(raw jsontext.Value) int {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return 0
+	}
+	if strings.HasPrefix(trimmed, "[") {
+		var items []jsontext.Value
+		if err := json.Unmarshal(raw, &items); err == nil {
+			return len(items)
+		}
+		return 0
+	}
+	var n int
+	if err := json.Unmarshal(raw, &n); err == nil && n > 0 {
+		return n
+	}
+	return 0
+}
+
+func jsonValueTruthy(raw jsontext.Value) bool {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return false
+	}
+	var b bool
+	if err := json.Unmarshal(raw, &b); err == nil {
+		return b
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		return strings.TrimSpace(s) != ""
+	}
+	return false
 }
 
 func truncatedNote(truncated bool) string {

@@ -16,13 +16,13 @@ import (
 )
 
 func TestResolveToolProfileDefaultsAndAliases(t *testing.T) {
-	t.Run("defaults to minimal for frontier and local", func(t *testing.T) {
+	t.Run("defaults to minimal for frontier and full for local", func(t *testing.T) {
 		reg := registryWith(t, nil)
 		if got := resolveToolProfile(reg, "anthropic"); got != tools.ProfileMinimal {
 			t.Errorf("anthropic default profile = %q, want %q", got, tools.ProfileMinimal)
 		}
-		if got := resolveToolProfile(reg, local.Name); got != tools.ProfileMinimal {
-			t.Errorf("local default profile = %q, want %q", got, tools.ProfileMinimal)
+		if got := resolveToolProfile(reg, local.Name); got != tools.ProfileFull {
+			t.Errorf("local default profile = %q, want %q", got, tools.ProfileFull)
 		}
 	})
 
@@ -34,6 +34,9 @@ func TestResolveToolProfileDefaultsAndAliases(t *testing.T) {
 			})
 			if got := resolveToolProfile(reg, "anthropic"); got != want {
 				t.Errorf("tool_profile=%q: got %q", want, got)
+			}
+			if got := resolveToolProfile(reg, local.Name); got != want {
+				t.Errorf("local tool_profile=%q: got %q", want, got)
 			}
 		}
 	})
@@ -47,14 +50,24 @@ func TestResolveToolProfileDefaultsAndAliases(t *testing.T) {
 		if got := resolveToolProfile(regOn, "anthropic"); got != tools.ProfileMinimal {
 			t.Errorf("dynamic_tools=true: got %q, want minimal", got)
 		}
+		if got := resolveToolProfile(regOn, local.Name); got != tools.ProfileMinimal {
+			t.Errorf("local dynamic_tools=true: got %q, want minimal", got)
+		}
 	})
 
 	t.Run("backward-compatible llm.local.dynamic_tools alias applies to local only", func(t *testing.T) {
-		reg := registryWith(t, map[string]string{flags.LLMLocalDynamicTools: "false"})
-		if got := resolveToolProfile(reg, local.Name); got != tools.ProfileFull {
+		regOn := registryWith(t, map[string]string{flags.LLMLocalDynamicTools: "true"})
+		if got := resolveToolProfile(regOn, local.Name); got != tools.ProfileMinimal {
+			t.Errorf("local with llm.local.dynamic_tools=true: got %q, want minimal", got)
+		}
+		if got := resolveToolProfile(regOn, "anthropic"); got != tools.ProfileMinimal {
+			t.Errorf("anthropic with llm.local.dynamic_tools=true: got %q, want minimal", got)
+		}
+		regOff := registryWith(t, map[string]string{flags.LLMLocalDynamicTools: "false"})
+		if got := resolveToolProfile(regOff, local.Name); got != tools.ProfileFull {
 			t.Errorf("local with llm.local.dynamic_tools=false: got %q, want full", got)
 		}
-		if got := resolveToolProfile(reg, "anthropic"); got != tools.ProfileMinimal {
+		if got := resolveToolProfile(regOff, "anthropic"); got != tools.ProfileMinimal {
 			t.Errorf("anthropic with llm.local.dynamic_tools=false: got %q, want minimal", got)
 		}
 	})

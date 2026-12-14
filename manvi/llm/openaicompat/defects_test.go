@@ -2,6 +2,7 @@ package openaicompat
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -258,10 +260,10 @@ func TestARepeatedIDOnEveryFragmentStillAccumulatesOneCall(t *testing.T) {
 	s := newStream(nil, "m", nil, Options{Name: "local"}, 0)
 	s.applyToolCalls([]wireToolCall{{Index: wireIndex(0), ID: "x", Function: wireCallFunc{Name: "alpha", Arguments: `{"a":`}}})
 	s.applyToolCalls([]wireToolCall{{Index: wireIndex(0), ID: "x", Function: wireCallFunc{Arguments: `1}`}}})
-	if len(s.calls) != 1 {
-		t.Fatalf("one call was split into %d", len(s.calls))
+	if s.assembler.count() != 1 {
+		t.Fatalf("one call was split into %d", s.assembler.count())
 	}
-	if got := s.calls[0].args.String(); got != `{"a":1}` {
+	if got := s.assembler.calls[0].args.String(); got != `{"a":1}` {
 		t.Errorf("args = %q", got)
 	}
 }
@@ -274,14 +276,14 @@ func TestALateArrivingIDAdoptsTheOpenCall(t *testing.T) {
 	s := newStream(nil, "m", nil, Options{Name: "local"}, 0)
 	s.applyToolCalls([]wireToolCall{{Index: wireIndex(0), Function: wireCallFunc{Name: "alpha", Arguments: `{"a":`}}})
 	s.applyToolCalls([]wireToolCall{{Index: wireIndex(0), ID: "real", Function: wireCallFunc{Arguments: `1}`}}})
-	if len(s.calls) != 1 {
-		t.Fatalf("one call was split into %d", len(s.calls))
+	if s.assembler.count() != 1 {
+		t.Fatalf("one call was split into %d", s.assembler.count())
 	}
-	if got := s.calls[0].args.String(); got != `{"a":1}` {
+	if got := s.assembler.calls[0].args.String(); got != `{"a":1}` {
 		t.Errorf("args = %q", got)
 	}
-	if s.calls[0].id != "real" {
-		t.Errorf("id = %q, want the server's own id", s.calls[0].id)
+	if s.assembler.calls[0].id != "real" {
+		t.Errorf("id = %q, want the server's own id", s.assembler.calls[0].id)
 	}
 }
 
@@ -298,13 +300,13 @@ func TestDuplicateIDsAcrossIndicesStayIsolatedAndAreRefused(t *testing.T) {
 	s.applyToolCalls([]wireToolCall{{Index: wireIndex(1), ID: "dup", Function: wireCallFunc{Arguments: `2}`}}})
 	s.done = true
 
-	if len(s.calls) != 2 {
-		t.Fatalf("expected 2 isolated accumulators, got %d", len(s.calls))
+	if s.assembler.count() != 2 {
+		t.Fatalf("expected 2 isolated accumulators, got %d", s.assembler.count())
 	}
-	if got := s.calls[0].args.String(); got != `{"a":1}` {
+	if got := s.assembler.calls[0].args.String(); got != `{"a":1}` {
 		t.Errorf("call 0 args = %q, want %q", got, `{"a":1}`)
 	}
-	if got := s.calls[1].args.String(); got != `{"b":2}` {
+	if got := s.assembler.calls[1].args.String(); got != `{"b":2}` {
 		t.Errorf("call 1 args = %q, want %q", got, `{"b":2}`)
 	}
 
@@ -319,6 +321,9 @@ func TestDuplicateIDsAcrossIndicesStayIsolatedAndAreRefused(t *testing.T) {
 	}
 	if len(resp.Malformed) != 2 {
 		t.Fatalf("expected 2 refused calls, got %d: %+v", len(resp.Malformed), resp.Malformed)
+	}
+	if !resp.Decoding.DuplicateIDsRefused || resp.Decoding.Clean() {
+		t.Errorf("expected Decoding.DuplicateIDsRefused=true, got %+v", resp.Decoding)
 	}
 }
 
@@ -350,6 +355,9 @@ func TestDuplicateIDWithMalformedSiblingStillRefusesCompleteCall(t *testing.T) {
 	if !strings.Contains(resp.Malformed[1].Reason, "shares id") {
 		t.Errorf("second call was not refused as duplicate id: %+v", resp.Malformed[1])
 	}
+	if !resp.Decoding.DuplicateIDsRefused || resp.Decoding.Clean() {
+		t.Errorf("expected Decoding.DuplicateIDsRefused=true, got %+v", resp.Decoding)
+	}
 }
 
 // Two omitted-index calls reusing the same wire id must stay isolated and both
@@ -362,13 +370,13 @@ func TestOmittedIndexCallsWithDuplicateIDStayIsolatedAndAreRefused(t *testing.T)
 	s.applyToolCalls([]wireToolCall{{Function: wireCallFunc{Arguments: `2}`}}})
 	s.done = true
 
-	if len(s.calls) != 2 {
-		t.Fatalf("expected 2 isolated accumulators, got %d", len(s.calls))
+	if s.assembler.count() != 2 {
+		t.Fatalf("expected 2 isolated accumulators, got %d", s.assembler.count())
 	}
-	if got := s.calls[0].args.String(); got != `{"a":1}` {
+	if got := s.assembler.calls[0].args.String(); got != `{"a":1}` {
 		t.Errorf("call 0 args = %q, want %q", got, `{"a":1}`)
 	}
-	if got := s.calls[1].args.String(); got != `{"b":2}` {
+	if got := s.assembler.calls[1].args.String(); got != `{"b":2}` {
 		t.Errorf("call 1 args = %q, want %q", got, `{"b":2}`)
 	}
 
@@ -383,6 +391,9 @@ func TestOmittedIndexCallsWithDuplicateIDStayIsolatedAndAreRefused(t *testing.T)
 	}
 	if len(resp.Malformed) != 2 {
 		t.Fatalf("expected 2 refused calls, got %d: %+v", len(resp.Malformed), resp.Malformed)
+	}
+	if !resp.Decoding.DuplicateIDsRefused {
+		t.Errorf("expected Decoding.DuplicateIDsRefused=true, got %+v", resp.Decoding)
 	}
 }
 
@@ -433,13 +444,13 @@ func TestOmittedIndexContinuationDoesNotJoinExplicitIndexZero(t *testing.T) {
 	s.applyToolCalls([]wireToolCall{{Function: wireCallFunc{Arguments: `2}`}}})
 	s.done = true
 
-	if len(s.calls) != 2 {
-		t.Fatalf("expected 2 calls, got %d", len(s.calls))
+	if s.assembler.count() != 2 {
+		t.Fatalf("expected 2 calls, got %d", s.assembler.count())
 	}
-	if got := s.calls[0].args.String(); got != `{"a":1}` {
+	if got := s.assembler.calls[0].args.String(); got != `{"a":1}` {
 		t.Errorf("explicit index 0 call was mutated: %q", got)
 	}
-	if got := s.calls[1].args.String(); got != `{"b":2}` {
+	if got := s.assembler.calls[1].args.String(); got != `{"b":2}` {
 		t.Errorf("omitted-index call args = %q, want %q", got, `{"b":2}`)
 	}
 }
@@ -454,14 +465,14 @@ func TestLateArrivingDuplicateIDMarksDuplicateAndRefusesBoth(t *testing.T) {
 	s.applyToolCalls([]wireToolCall{{Index: wireIndex(1), ID: "dup", Function: wireCallFunc{Arguments: `2}`}}})
 	s.done = true
 
-	if len(s.calls) != 2 {
-		t.Fatalf("expected 2 calls, got %d", len(s.calls))
+	if s.assembler.count() != 2 {
+		t.Fatalf("expected 2 calls, got %d", s.assembler.count())
 	}
-	if got := s.calls[1].args.String(); got != `{"b":2}` {
+	if got := s.assembler.calls[1].args.String(); got != `{"b":2}` {
 		t.Errorf("call 1 args = %q, want %q", got, `{"b":2}`)
 	}
-	if !s.duplicateIDs["dup"] {
-		t.Error("expected duplicateIDs[dup] to be true")
+	if !s.assembler.isCollided("dup") {
+		t.Error("expected collidedIDs[dup] to be present")
 	}
 	resp, err := s.Response()
 	if err != nil {
@@ -475,6 +486,9 @@ func TestLateArrivingDuplicateIDMarksDuplicateAndRefusesBoth(t *testing.T) {
 	if len(resp.Malformed) != 2 {
 		t.Fatalf("expected 2 refused calls, got %d: %+v", len(resp.Malformed), resp.Malformed)
 	}
+	if !resp.Decoding.DuplicateIDsRefused {
+		t.Errorf("expected Decoding.DuplicateIDsRefused=true, got %+v", resp.Decoding)
+	}
 }
 
 // A fragment carrying a non-empty name for an accumulator whose name is still
@@ -485,8 +499,8 @@ func TestLateArrivingFunctionNamePopulatesEmptyAccumulator(t *testing.T) {
 	s.applyToolCalls([]wireToolCall{{Index: wireIndex(0), Function: wireCallFunc{Name: "alpha", Arguments: `{"a":1}`}}})
 	s.done = true
 
-	if len(s.calls) != 1 {
-		t.Fatalf("one call was split into %d", len(s.calls))
+	if s.assembler.count() != 1 {
+		t.Fatalf("one call was split into %d", s.assembler.count())
 	}
 	resp, err := s.Response()
 	if err != nil {
@@ -1656,4 +1670,258 @@ func FuzzTagFilterNeverFabricatesAMarkerFromAdjacentRuns(f *testing.F) {
 			}
 		}
 	})
+}
+
+// --- chunked tool names, deferred start, early args, synthetic IDs ---------
+
+func TestChunkedFunctionNameAccumulatesAndDefersStart(t *testing.T) {
+	t.Run("with arguments", func(t *testing.T) {
+		body := strings.Join([]string{
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"read_"}}]}}]}`,
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"file"}}]}}]}`,
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"path\":"}}]}}]}`,
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"a.txt\"}"}}]}}]}`,
+			`data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
+			`data: [DONE]`,
+		}, "\n\n") + "\n\n"
+
+		s := newStream(io.NopCloser(strings.NewReader(body)), "m", nil, Options{Name: "local"}, 0)
+		defer s.Close()
+
+		var chunks []llm.Chunk
+		for {
+			c, err := s.Next()
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				t.Fatalf("Next: %v", err)
+			}
+			chunks = append(chunks, c)
+		}
+
+		if len(chunks) != 2 {
+			t.Fatalf("got %d chunks (%+v), want 2 (start + delta)", len(chunks), chunks)
+		}
+		if chunks[0].Kind != llm.ChunkToolCallStart || chunks[0].ToolName != "read_file" || chunks[0].ArgumentsRaw != `{"path":` {
+			t.Fatalf("chunk[0] = %+v, want ChunkToolCallStart read_file with first arg fragment", chunks[0])
+		}
+		if chunks[1].Kind != llm.ChunkToolCallDelta || chunks[1].ToolName != "read_file" || chunks[1].ArgumentsRaw != `"a.txt"}` {
+			t.Fatalf("chunk[1] = %+v, want ChunkToolCallDelta read_file with second arg fragment", chunks[1])
+		}
+
+		resp, err := s.Response()
+		if err != nil {
+			t.Fatalf("Response: %v", err)
+		}
+		if len(resp.Malformed) != 0 {
+			t.Fatalf("unexpected malformed calls: %+v", resp.Malformed)
+		}
+		var calls []llm.ToolCallBlock
+		for _, b := range resp.Message.Content {
+			if tc, ok := b.(llm.ToolCallBlock); ok {
+				calls = append(calls, tc)
+			}
+		}
+		if len(calls) != 1 || calls[0].Name != "read_file" || string(calls[0].Arguments) != `{"path":"a.txt"}` {
+			t.Fatalf("calls = %+v, want single read_file call", calls)
+		}
+	})
+
+	t.Run("zero arguments flushed at EOF", func(t *testing.T) {
+		body := strings.Join([]string{
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c2","function":{"name":"get_"}}]}}]}`,
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"time"}}]}}]}`,
+			`data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
+			`data: [DONE]`,
+		}, "\n\n") + "\n\n"
+
+		s := newStream(io.NopCloser(strings.NewReader(body)), "m", nil, Options{Name: "local"}, 0)
+		defer s.Close()
+
+		var starts []llm.Chunk
+		for {
+			c, err := s.Next()
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				t.Fatalf("Next: %v", err)
+			}
+			if c.Kind == llm.ChunkToolCallStart {
+				starts = append(starts, c)
+			}
+		}
+		if len(starts) != 1 || starts[0].ToolName != "get_time" || starts[0].ToolCallID != "c2" || starts[0].ArgumentsRaw != "" {
+			t.Fatalf("starts = %+v, want single ChunkToolCallStart for get_time", starts)
+		}
+
+		resp, err := s.Response()
+		if err != nil {
+			t.Fatalf("Response: %v", err)
+		}
+		if len(resp.Malformed) != 0 {
+			t.Fatalf("unexpected malformed calls: %+v", resp.Malformed)
+		}
+		var calls []llm.ToolCallBlock
+		for _, b := range resp.Message.Content {
+			if tc, ok := b.(llm.ToolCallBlock); ok {
+				calls = append(calls, tc)
+			}
+		}
+		if len(calls) != 1 || calls[0].Name != "get_time" || string(calls[0].Arguments) != `{}` {
+			t.Fatalf("calls = %+v, want single zero-arg get_time call", calls)
+		}
+	})
+
+	t.Run("decodedBytes accounts appended name fragments", func(t *testing.T) {
+		s := newStream(nil, "m", nil, Options{Name: "local"}, 0)
+		s.applyToolCalls([]wireToolCall{{Index: wireIndex(0), ID: "c1", Function: wireCallFunc{Name: "read_"}}})
+		before := s.decodedBytes()
+		s.applyToolCalls([]wireToolCall{{Index: wireIndex(0), Function: wireCallFunc{Name: "file"}}})
+		after := s.decodedBytes()
+		if after-before != len("file") {
+			t.Fatalf("decodedBytes delta = %d, want %d", after-before, len("file"))
+		}
+	})
+}
+
+func TestEarlyArgumentsBeforeNameNeverEmitEmptyToolName(t *testing.T) {
+	t.Run("name arrives with later arguments", func(t *testing.T) {
+		body := strings.Join([]string{
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"arguments":"{\"path\":"}}]}}]}`,
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"read_file","arguments":"\"a.txt\"}"}}]}}]}`,
+			`data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
+			`data: [DONE]`,
+		}, "\n\n") + "\n\n"
+
+		s := newStream(io.NopCloser(strings.NewReader(body)), "m", nil, Options{Name: "local"}, 0)
+		defer s.Close()
+
+		var chunks []llm.Chunk
+		for {
+			c, err := s.Next()
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				t.Fatalf("Next: %v", err)
+			}
+			if (c.Kind == llm.ChunkToolCallStart || c.Kind == llm.ChunkToolCallDelta) && c.ToolName == "" {
+				t.Fatalf("emitted tool call chunk with empty ToolName: %+v", c)
+			}
+			chunks = append(chunks, c)
+		}
+		if len(chunks) != 1 || chunks[0].Kind != llm.ChunkToolCallStart || chunks[0].ToolName != "read_file" || chunks[0].ArgumentsRaw != `{"path":"a.txt"}` {
+			t.Fatalf("chunks = %+v, want single start chunk with buffered arguments", chunks)
+		}
+	})
+
+	t.Run("chunked name arrives after all arguments before EOF", func(t *testing.T) {
+		body := strings.Join([]string{
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"arguments":"{\"path\":\"a.txt\"}"}}]}}]}`,
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"read_"}}]}}]}`,
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"file"}}]}}]}`,
+			`data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
+			`data: [DONE]`,
+		}, "\n\n") + "\n\n"
+
+		s := newStream(io.NopCloser(strings.NewReader(body)), "m", nil, Options{Name: "local"}, 0)
+		defer s.Close()
+
+		var chunks []llm.Chunk
+		for {
+			c, err := s.Next()
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				t.Fatalf("Next: %v", err)
+			}
+			if (c.Kind == llm.ChunkToolCallStart || c.Kind == llm.ChunkToolCallDelta) && c.ToolName == "" {
+				t.Fatalf("emitted tool call chunk with empty ToolName: %+v", c)
+			}
+			chunks = append(chunks, c)
+		}
+		if len(chunks) != 1 || chunks[0].Kind != llm.ChunkToolCallStart || chunks[0].ToolName != "read_file" || chunks[0].ArgumentsRaw != `{"path":"a.txt"}` {
+			t.Fatalf("chunks = %+v, want single start chunk flushed at EOF with buffered arguments", chunks)
+		}
+	})
+}
+
+func TestOmittedIndexRepeatedIDWithoutNameOpensSeparateAccumulator(t *testing.T) {
+	s := newStream(nil, "m", nil, Options{Name: "local"}, 0)
+	s.applyToolCalls([]wireToolCall{{ID: "call_0", Function: wireCallFunc{Name: "alpha", Arguments: `{"a":1}`}}})
+	s.applyToolCalls([]wireToolCall{{ID: "call_0", Function: wireCallFunc{Arguments: `{"b":2}`}}})
+	s.done = true
+
+	if s.assembler.count() != 2 {
+		t.Fatalf("expected 2 separate accumulators, got %d", s.assembler.count())
+	}
+	if got := s.assembler.calls[0].args.String(); got != `{"a":1}` {
+		t.Errorf("call 0 args = %q, want %q", got, `{"a":1}`)
+	}
+	if got := s.assembler.calls[1].args.String(); got != `{"b":2}` {
+		t.Errorf("call 1 args = %q, want %q", got, `{"b":2}`)
+	}
+
+	resp, err := s.Response()
+	if err != nil {
+		t.Fatalf("Response: %v", err)
+	}
+	for _, b := range resp.Message.Content {
+		if tc, ok := b.(llm.ToolCallBlock); ok {
+			t.Fatalf("duplicate-id call dispatched: %+v", tc)
+		}
+	}
+	if len(resp.Malformed) != 2 {
+		t.Fatalf("expected 2 malformed/refused calls, got %d: %+v", len(resp.Malformed), resp.Malformed)
+	}
+}
+
+func TestSynthesizeCallIDIncludesProcessHexNonceAndMonotonicCounter(t *testing.T) {
+	id1 := synthesizeCallID("local")
+	id2 := synthesizeCallID("fallback")
+	id3 := synthesizeCallID("local")
+
+	parse := func(id, wantKind string) (nonce string, seq uint64) {
+		t.Helper()
+		parts := strings.Split(id, "_")
+		if len(parts) != 4 || parts[0] != "call" || parts[1] != wantKind {
+			t.Fatalf("id %q does not match call_%s_<nonce>_<seq>", id, wantKind)
+		}
+		if len(parts[2]) != 16 {
+			t.Fatalf("nonce %q in %q has length %d, want 16 hex chars", parts[2], id, len(parts[2]))
+		}
+		if _, err := hex.DecodeString(parts[2]); err != nil {
+			t.Fatalf("nonce %q in %q is not valid hex: %v", parts[2], id, err)
+		}
+		n, err := strconv.ParseUint(parts[3], 10, 64)
+		if err != nil || n == 0 {
+			t.Fatalf("seq %q in %q is not a positive uint64: %v", parts[3], id, err)
+		}
+		return parts[2], n
+	}
+
+	nonce1, seq1 := parse(id1, "local")
+	nonce2, seq2 := parse(id2, "fallback")
+	nonce3, seq3 := parse(id3, "local")
+
+	if nonce1 != nonce2 || nonce2 != nonce3 {
+		t.Fatalf("process nonce changed within one process: %q, %q, %q", nonce1, nonce2, nonce3)
+	}
+	if !(seq1 < seq2 && seq2 < seq3) {
+		t.Fatalf("sequence numbers not strictly monotonic: %d, %d, %d", seq1, seq2, seq3)
+	}
+
+	// Verify fallback extractors inherit the same nonce format automatically.
+	offered := []llm.ToolSchema{{Name: "read_file"}}
+	_, fbCalls, _, _ := extractFallbackToolCalls(`<tool_call>{"name":"read_file","arguments":{"path":"a.txt"}}</tool_call>`, offered)
+	if len(fbCalls) != 1 {
+		t.Fatalf("expected 1 fallback call, got %d", len(fbCalls))
+	}
+	fbNonce, fbSeq := parse(string(fbCalls[0].ID), "fallback")
+	if fbNonce != nonce1 || fbSeq <= seq3 {
+		t.Fatalf("fallback id %q did not reuse process nonce %q with seq > %d", fbCalls[0].ID, nonce1, seq3)
+	}
 }

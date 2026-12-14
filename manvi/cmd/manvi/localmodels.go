@@ -217,6 +217,7 @@ func describeModelDims(m local.ServedModel) string {
 		{m.Embedding(), "embedding"},
 		{m.SupportsCompletion, "completion"},
 		{m.SupportsTools, "tools"},
+		{m.TextToolFallbackOnly(), "tools(fallback)"},
 		{m.SupportsVision, "vision"},
 		{m.SupportsReasoning, "thinking"},
 	} {

@@ -65,12 +65,16 @@ const (
 // *failure* to compensate is worse: the call surfaces as prose, the loop sees no
 // tool calls, and a turn that did nothing reports success.
 func extractFallbackToolCalls(rawText string, tools []llm.ToolSchema) (string, []llm.ToolCallBlock, []MalformedCall, FallbackFormat) {
+	return extractFallbackToolCallsWithIDs(rawText, tools, nil)
+}
+
+func extractFallbackToolCallsWithIDs(rawText string, tools []llm.ToolSchema, idGen *callIDGenerator) (string, []llm.ToolCallBlock, []MalformedCall, FallbackFormat) {
 	trimmed := strings.TrimSpace(rawText)
 	if trimmed == "" {
 		return rawText, nil, nil, FallbackNone
 	}
 
-	if cleaned, calls, malformed := extractTaggedCalls(trimmed, tools); len(calls) > 0 || len(malformed) > 0 {
+	if cleaned, calls, malformed := extractTaggedCalls(trimmed, tools, idGen); len(calls) > 0 || len(malformed) > 0 {
 		format := FallbackNone
 		var blocks []llm.ToolCallBlock
 		if len(calls) > 0 {
@@ -84,7 +88,7 @@ func extractFallbackToolCalls(rawText string, tools []llm.ToolSchema) (string, [
 			blocks = make([]llm.ToolCallBlock, 0, len(calls))
 			for _, c := range calls {
 				blocks = append(blocks, llm.ToolCallBlock{
-					ID:        llm.CallID(synthesizeCallID("fallback")),
+					ID:        llm.CallID(idGen.next("fallback")),
 					Name:      c.name,
 					Arguments: c.args,
 				})
@@ -93,7 +97,7 @@ func extractFallbackToolCalls(rawText string, tools []llm.ToolSchema) (string, [
 		return cleaned, blocks, malformed, format
 	}
 
-	if cleaned, calls := extractFencedCalls(trimmed, tools); len(calls) > 0 {
+	if cleaned, calls := extractFencedCalls(trimmed, tools, idGen); len(calls) > 0 {
 		return cleaned, calls, nil, FallbackFencedJSON
 	}
 
@@ -119,7 +123,7 @@ type parsedCall struct {
 // can prompt the model to retry. When no tools are offered (chat-only mode),
 // <tool_call> markup is left untouched as prose with zero calls and zero
 // malformed entries.
-func extractTaggedCalls(data string, tools []llm.ToolSchema) (string, []parsedCall, []MalformedCall) {
+func extractTaggedCalls(data string, tools []llm.ToolSchema, idGen *callIDGenerator) (string, []parsedCall, []MalformedCall) {
 	const open, close = "<tool_call>", "</tool_call>"
 	if !strings.Contains(data, open) {
 		return data, nil, nil
@@ -147,7 +151,7 @@ func extractTaggedCalls(data string, tools []llm.ToolSchema) (string, []parsedCa
 						len(body), llm.TruncateForMessage(trimmedBody))
 				}
 				malformed = append(malformed, MalformedCall{
-					ID:     llm.CallID(synthesizeCallID("fallback")),
+					ID:     llm.CallID(idGen.next("fallback")),
 					Name:   llm.TruncateForMessage(extractBestEffortName(trimmedBody)),
 					Reason: reason,
 				})
@@ -179,7 +183,7 @@ func extractTaggedCalls(data string, tools []llm.ToolSchema) (string, []parsedCa
 				failName = extractBestEffortName(payload)
 			}
 			malformed = append(malformed, MalformedCall{
-				ID:     llm.CallID(synthesizeCallID("fallback")),
+				ID:     llm.CallID(idGen.next("fallback")),
 				Name:   llm.TruncateForMessage(failName),
 				Reason: reason,
 			})
@@ -588,7 +592,7 @@ func typedParam(value, declared string) json.RawMessage {
 // is, and the rule fails closed: a fence followed by prose, or by a fence that
 // is not itself a call, makes the whole message prose and recovers nothing. The
 // <tag> form, which no explanation produces by accident, has no such rule.
-func extractFencedCalls(data string, tools []llm.ToolSchema) (string, []llm.ToolCallBlock) {
+func extractFencedCalls(data string, tools []llm.ToolSchema, idGen *callIDGenerator) (string, []llm.ToolCallBlock) {
 	var calls []llm.ToolCallBlock
 	var clean strings.Builder
 	rest := data
@@ -624,7 +628,7 @@ func extractFencedCalls(data string, tools []llm.ToolSchema) (string, []llm.Tool
 		if name, args, _, ok := parseJSONCall(inner); ok && schemaOffers(tools, name) {
 			clean.WriteString(rest[:start])
 			calls = append(calls, llm.ToolCallBlock{
-				ID:        llm.CallID(synthesizeCallID("fallback")),
+				ID:        llm.CallID(idGen.next("fallback")),
 				Name:      name,
 				Arguments: args,
 			})

@@ -304,6 +304,166 @@ func TestSensorBouncesATruncatedAnswer(t *testing.T) {
 	}
 }
 
+func TestSensorTruncatedEmptyUsesEmptyAwarePrompt(t *testing.T) {
+	v := &fakeVerifier{}
+	s, log := newSensor(t, v)
+
+	e := &agent.TurnStopping{Turn: 1, Truncated: true, Empty: true}
+	if err := s.check(context.Background(), e); err != nil {
+		t.Fatal(err)
+	}
+	if e.Verdict != agent.SensorFailed {
+		t.Fatalf("verdict = %q, want failed", e.Verdict)
+	}
+	if !e.Unexamined {
+		t.Fatal("expected Unexamined = true on truncated empty turn")
+	}
+	if e.Inject != agent.EmptyBouncePrompt(true) {
+		t.Fatalf("inject = %q, want %q", e.Inject, agent.EmptyBouncePrompt(true))
+	}
+	if strings.Contains(e.Inject, "Do not restate what you already said") {
+		t.Fatalf("truncated empty prompt must not refer to missing visible text: %q", e.Inject)
+	}
+	got := reports(t, log)
+	if len(got) != 1 || got[0].Source != "empty output cap" {
+		t.Fatalf("reports = %+v, want one empty output cap report", got)
+	}
+}
+
+// A non-truncated reasoning-only (empty) response bounces once with a prompt
+// asking for a visible answer or tool call, records a distinct VerifyReport,
+// and does not re-bounce on Bounce >= 1.
+func TestSensorBouncesAnEmptyResponseOnce(t *testing.T) {
+	v := &fakeVerifier{}
+	s, log := newSensor(t, v)
+
+	e := &agent.TurnStopping{Turn: 1, Empty: true}
+	if err := s.check(context.Background(), e); err != nil {
+		t.Fatal(err)
+	}
+	if e.Verdict != agent.SensorFailed {
+		t.Fatalf("verdict = %q, want failed", e.Verdict)
+	}
+	if !e.Unexamined {
+		t.Fatal("expected Unexamined = true for empty-response bounce")
+	}
+	if e.Inject == "" || !strings.Contains(e.Inject, "visible answer") {
+		t.Fatalf("unexpected empty-response bounce inject: %q", e.Inject)
+	}
+	if v.calls != 0 {
+		t.Fatalf("verifier ran %d times on an empty-response bounce", v.calls)
+	}
+
+	// Second look on Bounce == 1 must not re-bounce; non-mutating turn skips.
+	e2 := &agent.TurnStopping{Turn: 1, Empty: true, Bounce: 1}
+	if err := s.check(context.Background(), e2); err != nil {
+		t.Fatal(err)
+	}
+	if e2.Verdict != agent.SensorSkipped {
+		t.Fatalf("second-look verdict = %q, want skipped", e2.Verdict)
+	}
+	if e2.Inject != "" {
+		t.Fatalf("empty-response bounce repeated itself: %q", e2.Inject)
+	}
+
+	got := reports(t, log)
+	if len(got) != 2 {
+		t.Fatalf("reports = %+v, want 2 records", got)
+	}
+	if got[0].Verdict != string(agent.SensorFailed) || got[0].Source != "empty response" || len(got[0].Findings) == 0 {
+		t.Fatalf("first report = %+v, want failed empty response with finding", got[0])
+	}
+	if got[1].Verdict != string(agent.SensorSkipped) {
+		t.Fatalf("second report = %+v, want skipped", got[1])
+	}
+}
+
+// A truncated reasoning-only response bounces once with an empty-aware prompt
+// that does not reference prior visible text, and records a distinct source.
+func TestSensorBouncesATruncatedEmptyResponseWithEmptyAwarePrompt(t *testing.T) {
+	v := &fakeVerifier{}
+	s, log := newSensor(t, v)
+
+	e := &agent.TurnStopping{Turn: 1, Truncated: true, Empty: true}
+	if err := s.check(context.Background(), e); err != nil {
+		t.Fatal(err)
+	}
+	if e.Verdict != agent.SensorFailed || !e.Unexamined {
+		t.Fatalf("verdict=%q unexamined=%v, want failed + unexamined", e.Verdict, e.Unexamined)
+	}
+	if !strings.Contains(e.Inject, "output limit") || !strings.Contains(e.Inject, "visible answer") {
+		t.Fatalf("expected empty-aware output-cap prompt, got %q", e.Inject)
+	}
+	if strings.Contains(e.Inject, "already said") {
+		t.Fatalf("truncated empty prompt must not reference prior visible text: %q", e.Inject)
+	}
+
+	got := reports(t, log)
+	if len(got) != 1 || got[0].Source != "empty output cap" || len(got[0].Findings) == 0 {
+		t.Fatalf("reports = %+v, want single empty output cap report with finding", got)
+	}
+}
+
+// A Final check never injects even if Empty or Truncated is set.
+func TestSensorFinalCheckNeverBouncesEmptyOrTruncated(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		truncated bool
+		empty     bool
+	}{
+		{"empty", false, true},
+		{"truncated", true, false},
+		{"truncated and empty", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v := &fakeVerifier{report: devcouncil.PathReport{Verdict: devcouncil.VerdictPassed}}
+			s, _ := newSensor(t, v)
+			e := &agent.TurnStopping{
+				Turn: 1, Mutated: true, Wrote: []string{"a.go"},
+				Truncated: tc.truncated, Empty: tc.empty, Final: true,
+			}
+			if err := s.check(context.Background(), e); err != nil {
+				t.Fatal(err)
+			}
+			if e.Inject != "" {
+				t.Fatalf("final check injected %q", e.Inject)
+			}
+			if v.calls != 1 {
+				t.Fatalf("verifier calls = %d, want 1 on final mutated check", v.calls)
+			}
+		})
+	}
+}
+
+// A mutated turn whose final response is empty bounces once before verification
+// runs, and runs verification on the subsequent look.
+func TestSensorBouncesMutatedEmptyTurnBeforeVerification(t *testing.T) {
+	v := &fakeVerifier{report: devcouncil.PathReport{Verdict: devcouncil.VerdictPassed, Examined: []string{"a.go"}}}
+	s, _ := newSensor(t, v)
+
+	e1 := &agent.TurnStopping{Turn: 1, Mutated: true, Wrote: []string{"a.go"}, Empty: true, Bounce: 0}
+	if err := s.check(context.Background(), e1); err != nil {
+		t.Fatal(err)
+	}
+	if e1.Verdict != agent.SensorFailed || !e1.Unexamined || e1.Inject == "" {
+		t.Fatalf("step 1: verdict=%q unexamined=%v inject=%q", e1.Verdict, e1.Unexamined, e1.Inject)
+	}
+	if v.calls != 0 {
+		t.Fatalf("verifier ran %d times before recovery bounce", v.calls)
+	}
+
+	e2 := &agent.TurnStopping{Turn: 1, Mutated: true, Wrote: []string{"a.go"}, Empty: false, Bounce: 1}
+	if err := s.check(context.Background(), e2); err != nil {
+		t.Fatal(err)
+	}
+	if e2.Verdict != agent.SensorPassed || e2.Unexamined || e2.Inject != "" {
+		t.Fatalf("step 2: verdict=%q unexamined=%v inject=%q", e2.Verdict, e2.Unexamined, e2.Inject)
+	}
+	if v.calls != 1 {
+		t.Fatalf("verifier calls = %d, want 1", v.calls)
+	}
+}
+
 // A deleted path cannot be read by a content gate. It must be excluded from the
 // examined set and named as an exclusion.
 func TestSensorSeparatesDeletedPaths(t *testing.T) {

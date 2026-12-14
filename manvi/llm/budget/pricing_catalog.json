@@ -337,6 +337,22 @@
         "cache_write_1h": 6000,
         "cache_read": 300
       },
+      "tier_rates": {
+        "flex": {
+          "input": 2250,
+          "output": 11250,
+          "cache_write": 2813,
+          "cache_write_1h": 4500,
+          "cache_read": 225
+        },
+        "batch": {
+          "input": 1500,
+          "output": 7500,
+          "cache_write": 1875,
+          "cache_write_1h": 3000,
+          "cache_read": 150
+        }
+      },
       "reasoning_in_output": true
     },
     {
@@ -348,6 +364,22 @@
         "cache_write": 3750,
         "cache_write_1h": 6000,
         "cache_read": 300
+      },
+      "tier_rates": {
+        "flex": {
+          "input": 2250,
+          "output": 11250,
+          "cache_write": 2813,
+          "cache_write_1h": 4500,
+          "cache_read": 225
+        },
+        "batch": {
+          "input": 1500,
+          "output": 7500,
+          "cache_write": 1875,
+          "cache_write_1h": 3000,
+          "cache_read": 150
+        }
       },
       "reasoning_in_output": true
     },
@@ -361,6 +393,22 @@
         "cache_write_1h": 1600,
         "cache_read": 80
       },
+      "tier_rates": {
+        "flex": {
+          "input": 600,
+          "output": 3000,
+          "cache_write": 750,
+          "cache_write_1h": 1200,
+          "cache_read": 60
+        },
+        "batch": {
+          "input": 400,
+          "output": 2000,
+          "cache_write": 500,
+          "cache_write_1h": 800,
+          "cache_read": 40
+        }
+      },
       "reasoning_in_output": true
     },
     {
@@ -372,6 +420,22 @@
         "cache_write": 3750,
         "cache_write_1h": 6000,
         "cache_read": 300
+      },
+      "tier_rates": {
+        "flex": {
+          "input": 2250,
+          "output": 11250,
+          "cache_write": 2813,
+          "cache_write_1h": 4500,
+          "cache_read": 225
+        },
+        "batch": {
+          "input": 1500,
+          "output": 7500,
+          "cache_write": 1875,
+          "cache_write_1h": 3000,
+          "cache_read": 150
+        }
       },
       "reasoning_in_output": true
     },
@@ -385,6 +449,22 @@
         "cache_write_1h": 30000,
         "cache_read": 1500
       },
+      "tier_rates": {
+        "flex": {
+          "input": 11250,
+          "output": 56250,
+          "cache_write": 14063,
+          "cache_write_1h": 22500,
+          "cache_read": 1125
+        },
+        "batch": {
+          "input": 7500,
+          "output": 37500,
+          "cache_write": 9375,
+          "cache_write_1h": 15000,
+          "cache_read": 750
+        }
+      },
       "reasoning_in_output": true
     },
     {
@@ -396,6 +476,22 @@
         "cache_write": 1250,
         "cache_write_1h": 2000,
         "cache_read": 100
+      },
+      "tier_rates": {
+        "flex": {
+          "input": 750,
+          "output": 3750,
+          "cache_write": 938,
+          "cache_write_1h": 1500,
+          "cache_read": 75
+        },
+        "batch": {
+          "input": 500,
+          "output": 2500,
+          "cache_write": 625,
+          "cache_write_1h": 1000,
+          "cache_read": 50
+        }
       },
       "reasoning_in_output": true
     }

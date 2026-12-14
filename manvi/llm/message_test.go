@@ -3,6 +3,7 @@ package llm
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -133,6 +134,57 @@ func TestPrepareHistoryDoesNotMergeToolResultsOrImagesIntoUserText(t *testing.T)
 	out, _ := PrepareHistoryFor([]Message{toolResult, textUser, imageUser}, silentProvider{name: "local"}, "qwen3")
 	if len(out) != 3 {
 		t.Fatalf("tool result and image user messages must stay separate, got %d messages", len(out))
+	}
+}
+
+type nonReplayableStub struct{ silentProvider }
+
+func (nonReplayableStub) ReplayableOn(string, string) bool { return false }
+
+func TestPrepareHistoryEmptiedAssistantMergesAdjacentUsersAndRecordsDrop(t *testing.T) {
+	target := nonReplayableStub{silentProvider: silentProvider{name: "local"}}
+
+	u1 := Message{Role: RoleUser, Content: []ContentBlock{TextBlock{Text: "fix the bug"}}}
+	emptied := assistantWith("local", "qwen3", ReasoningBlock{Text: "internal thoughts"})
+	u2 := Message{Role: RoleUser, Content: []ContentBlock{TextBlock{Text: "provide final answer"}}}
+
+	out, drops := PrepareHistoryFor([]Message{u1, emptied, u2}, target, "qwen3")
+	if len(out) != 1 || out[0].Role != RoleUser {
+		t.Fatalf("expected strictly [user], got %+v", out)
+	}
+	if len(out[0].Content) != 2 {
+		t.Fatalf("expected 2 merged text blocks, got %d", len(out[0].Content))
+	}
+	if got := out[0].Content[0].(TextBlock).Text; got != "fix the bug" {
+		t.Fatalf("block 0 = %q, want %q", got, "fix the bug")
+	}
+	if got := out[0].Content[1].(TextBlock).Text; got != "provide final answer" {
+		t.Fatalf("block 1 = %q, want %q", got, "provide final answer")
+	}
+	if len(drops) != 1 {
+		t.Fatalf("expected 1 drop, got %d: %+v", len(drops), drops)
+	}
+	if !drops[0].Emptied || !drops[0].MergedAdjacentUser {
+		t.Fatalf("drop = %+v, want Emptied=true and MergedAdjacentUser=true", drops[0])
+	}
+	if !strings.Contains(drops[0].String(), "merged") {
+		t.Fatalf("drop.String() = %q, want mention of merged user messages", drops[0].String())
+	}
+	if len(u1.Content) != 1 {
+		t.Fatalf("caller u1.Content mutated: %+v", u1.Content)
+	}
+
+	// Emptied assistant at the end of history does not merge user messages.
+	outEnd, dropsEnd := PrepareHistoryFor([]Message{u1, emptied}, target, "qwen3")
+	if len(outEnd) != 1 || len(dropsEnd) != 1 || !dropsEnd[0].Emptied || dropsEnd[0].MergedAdjacentUser {
+		t.Fatalf("trailing emptied drop: out=%+v drops=%+v, want Emptied=true MergedAdjacentUser=false", outEnd, dropsEnd)
+	}
+
+	// Emptied assistant followed by a visible assistant does not merge user messages.
+	visibleAssistant := Message{Role: RoleAssistant, Content: []ContentBlock{TextBlock{Text: "ok"}}}
+	outMid, dropsMid := PrepareHistoryFor([]Message{u1, emptied, visibleAssistant, u2}, target, "qwen3")
+	if len(outMid) != 3 || len(dropsMid) != 1 || !dropsMid[0].Emptied || dropsMid[0].MergedAdjacentUser {
+		t.Fatalf("non-adjacent emptied drop: out=%+v drops=%+v, want Emptied=true MergedAdjacentUser=false", outMid, dropsMid)
 	}
 }
 

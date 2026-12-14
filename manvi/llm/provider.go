@@ -7,6 +7,14 @@ import (
 	"slices"
 )
 
+// ServiceTier constants name standard provider inference service tiers.
+const (
+	ServiceTierDefault  = "default"
+	ServiceTierFlex     = "flex"
+	ServiceTierPriority = "priority"
+	ServiceTierBatch    = "batch"
+)
+
 // ToolSchema is a tool offered to the model.
 type ToolSchema struct {
 	Name        string          `json:"name"`
@@ -27,6 +35,9 @@ type Request struct {
 	MaxTokens int `json:"max_tokens,omitempty"`
 	// Effort selects a reasoning tier when the model supports one.
 	Effort string `json:"effort,omitempty"`
+	// ServiceTier selects the provider inference tier (for example "default",
+	// "flex", "priority", or "batch"). Empty means the provider's default tier.
+	ServiceTier string `json:"service_tier,omitempty"`
 	// Temperature is a pointer so "unset" is distinguishable from zero.
 	Temperature *float64 `json:"temperature,omitempty"`
 	// TopP bounds nucleus sampling probability mass.
@@ -60,6 +71,11 @@ type Request struct {
 	// options.num_ctx. Like KeepAlive, it is excluded from neutral JSON so
 	// session logs and non-Ollama adapters never serialize it.
 	NumCtx int `json:"-"`
+	// CallIDPrefix optionally scopes synthetic tool-call IDs minted by adapters
+	// when a server omits wire IDs (for example to a session ID, turn, and
+	// step). Excluded from neutral JSON and never sent on the wire to
+	// providers.
+	CallIDPrefix string `json:"-"`
 	// NoToolCalls forbids the model from calling a tool in this request while
 	// leaving Tools exactly as they are. It is how a conversation whose tool
 	// set is frozen offers nothing for a turn: removing the tools would edit
@@ -236,6 +252,9 @@ type Usage struct {
 	PricingSource string `json:"pricing_source,omitempty"`
 	// TaskID optionally attributes this call's usage to a task identifier.
 	TaskID string `json:"task_id,omitempty"`
+	// ServiceTier records the provider inference tier at which this call was
+	// executed and priced (for example "flex" or "batch"). Empty means default.
+	ServiceTier string `json:"service_tier,omitempty"`
 	// Throughput, when the server reports it. Zero means it did not.
 	//
 	// These are the operational signals for a locally served model, where the
@@ -293,6 +312,10 @@ type DecodingReport struct {
 	// Python literal or trailing comma repaired — so the tool ran on arguments
 	// the model did not literally send.
 	ArgumentsRepaired bool `json:"arguments_repaired,omitempty"`
+	// DuplicateIDsRefused reports that two or more tool calls in the same
+	// response shared a wire id and were refused at settlement so results
+	// answering them would not be mispaired.
+	DuplicateIDsRefused bool `json:"duplicate_ids_refused,omitempty"`
 	// UnknownKinds names the block or step types the stream carried that this
 	// adapter has no reading for. Their content is absent from the message.
 	// Filled through NoteUnknown, which keeps it sorted, distinct and bounded.
@@ -308,7 +331,7 @@ type DecodingReport struct {
 // Clean reports whether the response decoded without compensating for anything.
 func (d DecodingReport) Clean() bool {
 	return d.FallbackFormat == "" && !d.ReasoningReclassified && !d.PrefillDisproved && !d.ArgumentsRepaired &&
-		len(d.UnknownKinds) == 0 && d.UnknownKindsMore == 0
+		!d.DuplicateIDsRefused && len(d.UnknownKinds) == 0 && d.UnknownKindsMore == 0
 }
 
 // Response is the settled result of a stream.

@@ -170,7 +170,7 @@ func TestAResponseThatSaidSomethingIsNeverRetried(t *testing.T) {
 			Usage:      llm.Usage{ReasoningTokens: 30},
 		}},
 	} {
-		loop, log := loopOver(t, []replay.Turn{tc.turn})
+		loop, log := loopOver(t, []replay.Turn{tc.turn, answerTurn("done")})
 		run(t, loop)
 		for _, e := range log.Events() {
 			if e.Type == session.NullResponseRetried {

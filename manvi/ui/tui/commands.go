@@ -276,6 +276,10 @@ func (a *App) runCommand(name, args string) []Effect {
 		a.setNotice("/"+name+" requires an open session — ctrl+n to open one", StatusWarn)
 		return nil
 	}
+	if v.Closing() {
+		a.setNotice("session is closing", StatusWarn)
+		return nil
+	}
 	switch name {
 	case "clear", "cls":
 		stack := v.Scroll.StackWork

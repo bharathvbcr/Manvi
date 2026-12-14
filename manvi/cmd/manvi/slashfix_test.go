@@ -179,7 +179,7 @@ func TestDoctorNamesTheUserConfigAndTheRepositoryConfigSeparately(t *testing.T) 
 		t.Fatal(err)
 	}
 	var out bytes.Buffer
-	if err := doctor(&out, reg); err != nil {
+	if err := doctor(t.Context(), &out, reg); err != nil {
 		t.Fatal(err)
 	}
 	lines := strings.Split(out.String(), "\n")
@@ -227,7 +227,7 @@ func TestDoctorSaysWhichConfigWinsForAKeyBothSet(t *testing.T) {
 		t.Fatalf("the registry reads %q; the doctor wording below assumes the user config wins", model)
 	}
 	var out bytes.Buffer
-	if err := doctor(&out, reg); err != nil {
+	if err := doctor(t.Context(), &out, reg); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(out.String(), "llm.local.model also set in the user config, which is read after this file and wins") {
@@ -301,7 +301,7 @@ func TestAServerWithNoModelsIsNotReportedAsNothingAnswering(t *testing.T) {
 		!strings.Contains(out.String(), "no models") {
 		t.Errorf("manvi local = \n%s\nwant the address named and no models said", out.String())
 	}
-	detail := localReadiness(reg).Detail
+	detail := localReadiness(t.Context(), reg).Detail
 	if strings.Contains(detail, "nothing answered") || !strings.Contains(detail, base) || !strings.Contains(detail, "no models") {
 		t.Errorf("readiness = %q, want the address named and no models said", detail)
 	}
@@ -320,7 +320,7 @@ func TestAClosedPortStillSaysNothingAnswered(t *testing.T) {
 	if !strings.Contains(out.String(), "none answered") {
 		t.Errorf("manvi local = \n%s", out.String())
 	}
-	if detail := localReadiness(reg).Detail; !strings.Contains(detail, "nothing answered") {
+	if detail := localReadiness(t.Context(), reg).Detail; !strings.Contains(detail, "nothing answered") {
 		t.Errorf("readiness = %q", detail)
 	}
 }
@@ -420,7 +420,7 @@ func TestUseInTheFaceReachesTheServerItNamed(t *testing.T) {
 	if err := h.Command(context.Background(), "S1", "use", "local --base-url "+srv.URL+"/v1 --model m"); err != nil {
 		t.Fatal(err)
 	}
-	got := localReadiness(h.reg)
+	got := localReadiness(t.Context(), h.reg)
 	if got.State != stateReady || !strings.Contains(got.Detail, srv.URL) {
 		t.Fatalf("readiness after /use = %+v, want ready on %s\ntranscript:\n%s", got, srv.URL, transcript(sink))
 	}

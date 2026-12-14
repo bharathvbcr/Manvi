@@ -16,7 +16,9 @@ func (a *App) scroll(t ActionScroll) []Effect {
 		return nil
 	}
 	if a.inspectorModalOpen() {
-		a.Current().Inspector.ScrollBy(t.Delta)
+		if ins := a.Current().Inspector; ins.Contains(t.X, t.Y) {
+			ins.ScrollBy(t.Delta)
+		}
 		return nil
 	}
 	if a.mode == ModeDashboard {
@@ -120,6 +122,7 @@ func (a *App) click(t ActionClick) []Effect {
 		if !a.overlayRect.Contains(t.X, t.Y) {
 			if t.Button == 1 {
 				v.Inspector.Open = false
+				v.Inspector.modal = false
 				if v.Focus == CtxInspector {
 					v.Focus = CtxPrompt
 				}
@@ -130,6 +133,9 @@ func (a *App) click(t ActionClick) []Effect {
 			if label, text := v.Inspector.Click(t.X, t.Y, v); text != "" {
 				a.setNotice("copied "+label+" ("+itoa(len(text))+" bytes)", StatusInfo)
 				return []Effect{EffectCopy{Text: text}}
+			}
+			if !v.Inspector.Open && v.Focus == CtxInspector {
+				v.Focus = CtxPrompt
 			}
 		}
 		return nil
@@ -168,6 +174,10 @@ func (a *App) click(t ActionClick) []Effect {
 			}
 			if tab.IsNewButton {
 				return []Effect{EffectNewSession{}}
+			}
+			if tab.SessionIndex >= 0 && tab.SessionIndex < len(a.views) && a.views[tab.SessionIndex].Closing() {
+				a.setNotice("session "+a.views[tab.SessionIndex].Title+" is closing", StatusInfo)
+				return nil
 			}
 			if tab.SessionIndex != a.active {
 				a.setActive(tab.SessionIndex)
@@ -225,8 +235,9 @@ func (a *App) click(t ActionClick) []Effect {
 		v.Focus = CtxPrompt
 		v.Scroll.SelectNone()
 		v.Scroll.ClearSelection()
-		v.Prompt.SetCursor(v.Prompt.IndexAt(v.promptRect.W,
-			t.Y-v.promptRect.Y, t.X-v.promptRect.X))
+		if idx, ok := v.Prompt.IndexAtPoint(t.X, t.Y); ok {
+			v.Prompt.SetCursor(idx)
+		}
 		return nil
 	}
 

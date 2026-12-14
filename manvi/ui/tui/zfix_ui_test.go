@@ -38,11 +38,11 @@ func paintFrame(t *testing.T, scrubber *credentials.Scrubber, act Action, then .
 		scrubber = credentials.NewScrubber()
 	}
 	r := &Runner{
-		cfg:     Config{Host: host, Scrubber: scrubber},
-		app:     app,
-		actions: make(chan Action, 64),
-		cancels: map[string]context.CancelFunc{},
-		done:    make(chan struct{}),
+		cfg:      Config{Host: host, Scrubber: scrubber},
+		app:      app,
+		actions:  make(chan Action, 64),
+		sessions: map[string]*sessionCoordinator{},
+		done:     make(chan struct{}),
 	}
 	ctx := context.Background()
 	r.apply(ctx, ActionResize{W: w, H: h})
@@ -294,7 +294,7 @@ func TestTheApprovalCardAnswersWithTheOptionTheOperatorWasShown(t *testing.T) {
 	app := NewApp(Dark(), host)
 	r := &Runner{
 		cfg: Config{Host: host, Scrubber: credentials.NewScrubber()}, app: app,
-		actions: make(chan Action, 8), cancels: map[string]context.CancelFunc{}, done: make(chan struct{}),
+		actions: make(chan Action, 8), sessions: map[string]*sessionCoordinator{}, done: make(chan struct{}),
 	}
 	ctx := context.Background()
 	r.apply(ctx, ActionResize{W: 100, H: 30})

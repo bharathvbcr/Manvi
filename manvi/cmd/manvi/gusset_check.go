@@ -11,7 +11,7 @@ import (
 )
 
 func gussetCheck(out io.Writer) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second) //nolint:gocritic // bounded local FFI self-test probe; no cancellable remote I/O
 	defer cancel()
 	err := gussetcheck.SelfTest(ctx)
 	_, _ = gussetcheck.DrainLogs(os.Stderr)

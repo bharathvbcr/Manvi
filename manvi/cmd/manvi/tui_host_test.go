@@ -3,7 +3,10 @@ package main
 import (
 	"context"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
@@ -156,4 +159,108 @@ func TestATurnReportsItsSpendAndOutcomeIntoTheTranscript(t *testing.T) {
 			t.Errorf("report %d = %q, want it to mention %q", i, text, fragment)
 		}
 	}
+}
+
+func TestHarnessHostCloseSessionSerializesTurnsAndRejectsNewWork(t *testing.T) {
+	t.Run("rejects Submit and Command once CloseSession starts and waits for active turn", func(t *testing.T) {
+		h, _ := commandHost(t)
+		s := h.sessions["S1"]
+
+		// Simulate an active turn already holding the session lifecycle guard.
+		if err := s.beginTurn(); err != nil {
+			t.Fatalf("beginTurn: %v", err)
+		}
+
+		var turnEnded atomic.Bool
+		var closeReturned atomic.Bool
+		closeErrCh := make(chan error, 1)
+		go func() {
+			err := h.CloseSession(context.Background(), "S1")
+			closeReturned.Store(true)
+			closeErrCh <- err
+		}()
+
+		// Wait until CloseSession marks s.closing.
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			s.lifeMu.Lock()
+			closing := s.closing
+			s.lifeMu.Unlock()
+			if closing {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if closeReturned.Load() {
+			t.Fatal("CloseSession returned before the active turn finished")
+		}
+
+		// Concurrent Submit and Command must be rejected immediately once closing starts.
+		if err := h.Submit(context.Background(), "S1", "hello"); err == nil || !strings.Contains(err.Error(), "closing") {
+			t.Fatalf("Submit while closing = %v, want closing error", err)
+		}
+		if err := h.Command(context.Background(), "S1", "version", ""); err == nil || !strings.Contains(err.Error(), "closing") {
+			t.Fatalf("Command while closing = %v, want closing error", err)
+		}
+
+		// Finish the active turn; CloseSession must then complete cleanly.
+		turnEnded.Store(true)
+		s.endTurn()
+
+		select {
+		case err := <-closeErrCh:
+			if err != nil {
+				t.Fatalf("CloseSession returned error after turn ended: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for CloseSession to complete after active turn ended")
+		}
+		if !turnEnded.Load() {
+			t.Fatal("expected turn to have ended before CloseSession completed")
+		}
+	})
+
+	t.Run("does not release session if CloseSession context expires during active turn", func(t *testing.T) {
+		h, _ := commandHost(t)
+		s := h.sessions["S1"]
+		if err := s.beginTurn(); err != nil {
+			t.Fatalf("beginTurn: %v", err)
+		}
+		defer s.endTurn()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+		defer cancel()
+		err := h.CloseSession(ctx, "S1")
+		if err == nil || !strings.Contains(err.Error(), "active turn") {
+			t.Fatalf("CloseSession with active turn and expiring ctx = %v, want active-turn error", err)
+		}
+
+		// Session remains registered so shutdown/retry can still observe it.
+		h.mu.Lock()
+		_, stillPresent := h.sessions["S1"]
+		h.mu.Unlock()
+		if !stillPresent {
+			t.Fatal("session S1 was deleted from harnessHost despite CloseSession timing out")
+		}
+	})
+
+	t.Run("concurrent CloseSession calls are idempotent", func(t *testing.T) {
+		h, _ := commandHost(t)
+		var wg sync.WaitGroup
+		errs := make(chan error, 2)
+		for range 2 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				errs <- h.CloseSession(context.Background(), "S1")
+			}()
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			if err != nil {
+				t.Fatalf("concurrent CloseSession returned error: %v", err)
+			}
+		}
+	})
 }

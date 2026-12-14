@@ -74,7 +74,7 @@ func endLeftoverChildren() string {
 	if !ok {
 		return "no trusted ps was found, so children that outlived the run were not looked for"
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), childrenReapBound)
+	ctx, cancel := context.WithTimeout(context.Background(), childrenReapBound) //nolint:gocritic // post-run child reaping runs after the run context has ended
 	defer cancel()
 	rows, err := childRows(ctx, ps)
 	if err != nil {

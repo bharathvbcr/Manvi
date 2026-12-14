@@ -13,9 +13,11 @@ import (
 // --- map ---
 
 // mapCommand builds or reports the repo-navigation index.
-func mapCommand(out io.Writer, reg *flags.Registry, args []string) error {
+func mapCommand(ctx context.Context, out io.Writer, reg *flags.Registry, args []string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	client := mapClient(projectRoot())
-	ctx := context.Background()
 
 	sub := ""
 	if len(args) > 0 {
@@ -72,6 +74,9 @@ func mapBuild(out io.Writer, client *devmap.Client, ctx context.Context) error {
 func mapStatus(out io.Writer, client *devmap.Client, ctx context.Context, said map[string]bool) error {
 	_, _ = fmt.Fprintln(out)
 	status, err := client.Status(ctx)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
 	switch {
 	case err != nil:
 		_, _ = fmt.Fprintf(out, "  index         UNAVAILABLE: %v\n", err)

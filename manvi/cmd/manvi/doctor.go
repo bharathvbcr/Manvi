@@ -30,8 +30,8 @@ import (
 // doctor reports what the harness would do, and refuses to imply health it has
 // not established. A check that could not run is printed as such rather than
 // omitted, because an omitted check reads as a passing one.
-func doctor(out io.Writer, reg *flags.Registry) error {
-	return doctorWithState(out, reg, nil)
+func doctor(ctx context.Context, out io.Writer, reg *flags.Registry) error {
+	return doctorWithState(ctx, out, reg, nil)
 }
 
 // doctorWithState is doctor for a run whose state directory was refused (see
@@ -41,7 +41,7 @@ func doctor(out io.Writer, reg *flags.Registry) error {
 // diagnosed, and every probe that would open, create or write through that
 // directory is skipped and said to be skipped. Like every other UNAVAILABLE row
 // it does not change doctor's exit status: the report is the answer.
-func doctorWithState(out io.Writer, reg *flags.Registry, stateRefusal error) error {
+func doctorWithState(ctx context.Context, out io.Writer, reg *flags.Registry, stateRefusal error) error {
 	_, _ = fmt.Fprintln(out, "manvi doctor")
 	_, _ = fmt.Fprintln(out)
 
@@ -144,7 +144,7 @@ func doctorWithState(out io.Writer, reg *flags.Registry, stateRefusal error) err
 	if note := untrustedNote("dcverify", verifier); note != "" {
 		_, _ = fmt.Fprintf(out, "                  %s\n", note)
 	}
-	if err := (rigorProbe{verifier}).check(); err != nil {
+	if err := (rigorProbe{verifier}).check(ctx); err != nil {
 		_, _ = fmt.Fprintf(out, "                  UNAVAILABLE: %v\n", err)
 		_, _ = fmt.Fprintln(out, "                  secret_scan, stub_detection, and diff_coverage will report as degraded")
 	} else {
@@ -153,14 +153,14 @@ func doctorWithState(out io.Writer, reg *flags.Registry, stateRefusal error) err
 
 	searcher := grepClient(projectRoot())
 	_, _ = fmt.Fprintf(out, "  searcher        %s\n", searcher.Binary)
-	if err := searcher.Available(context.Background()); err != nil {
+	if err := searcher.Available(ctx); err != nil {
 		_, _ = fmt.Fprintf(out, "                  UNAVAILABLE: %v\n", err)
 		_, _ = fmt.Fprintln(out, "                  devcouncil_grep will refuse rather than report zero matches")
 	} else {
 		_, _ = fmt.Fprintln(out, "                  reachable — devcouncil_grep will search, honouring ignore rules")
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	if stateRefusal != nil {
 		// Nothing below this point is allowed to open, create or write a file
@@ -177,15 +177,15 @@ func doctorWithState(out io.Writer, reg *flags.Registry, stateRefusal error) err
 		// a test binary that runs doctor sees it as a leak.
 		defer client.Close()
 		_, _ = fmt.Fprintf(out, "  store           %s -> %s\n", client.Binary, client.DB)
-		if err := client.Available(ctx); err != nil {
+		if err := client.Available(probeCtx); err != nil {
 			_, _ = fmt.Fprintf(out, "                  UNAVAILABLE: %v\n", err)
 			_, _ = fmt.Fprintln(out, "                  lease checks cannot run; writes that need one will be refused")
 		} else {
-			leases, _ := client.ActiveLeases(ctx)
+			leases, _ := client.ActiveLeases(probeCtx)
 			_, _ = fmt.Fprintf(out, "                  reachable, %d active lease(s)\n", len(leases))
 		}
 
-		reportDevMap(out, ctx, mapClient(projectRoot()))
+		reportDevMap(out, probeCtx, mapClient(projectRoot()))
 
 		if store, err := newArtifactStore(); err != nil {
 			_, _ = fmt.Fprintf(out, "  artifact fs     NOT PROBED: the artifact store was refused: %s\n", hygiene.EscapeLine(err.Error()))
@@ -194,7 +194,7 @@ func doctorWithState(out io.Writer, reg *flags.Registry, stateRefusal error) err
 		}
 	}
 
-	reportMCPDoctor(out, reg, projectRoot())
+	reportMCPDoctor(out, reg, projectRoot()) //nolint:contextcheck // buildMCP's only context goes to mcp.Manager.Discover, which never reads it
 
 	_, _ = fmt.Fprintln(out)
 	statuses := credentials.NewResolver().Statuses()
@@ -241,7 +241,7 @@ func doctorWithState(out io.Writer, reg *flags.Registry, stateRefusal error) err
 	// list answers a question this provider does not have: a loopback server
 	// needs no key, so "no credential" said nothing about whether a local model
 	// was available to run against.
-	_, _ = fmt.Fprintf(out, "  %-15s %s\n", "local models", describeLocalReadiness(reg))
+	_, _ = fmt.Fprintf(out, "  %-15s %s\n", "local models", describeLocalReadiness(ctx, reg))
 
 	// A green run assembled under relaxed settings is not a green run.
 	if weak := reg.Weakened(); len(weak) > 0 {
@@ -398,10 +398,10 @@ func reportEffortAndCeiling(out io.Writer, reg *flags.Registry, effort string) e
 // rather than the absence of an error.
 type rigorProbe struct{ binary string }
 
-func (p rigorProbe) check() error {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+func (p rigorProbe) check(ctx context.Context) error {
+	probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	return devcouncil.VerifierAvailable(ctx, p.binary)
+	return devcouncil.VerifierAvailable(probeCtx, p.binary)
 }
 
 // wrapNotice breaks a sentence into lines of at most width columns. An empty

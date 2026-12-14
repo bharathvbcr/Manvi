@@ -88,7 +88,7 @@ func acpCommand(in io.Reader, out, notes io.Writer, reg *flags.Registry, args []
 		return errors.New("manvi acp: only --stdio transport is supported")
 	}
 	srv := newACPServer(in, out, notes, reg, opts)
-	return srv.Serve(context.Background())
+	return srv.Serve(context.Background()) //nolint:gocritic // CLI entry point originates the ACP server root context
 }
 
 // --- JSON-RPC 2.0 wire types ---
@@ -766,7 +766,7 @@ func (s *acpServer) executeTurn(ctx context.Context, sess *acpSession, promptTex
 		if native.Session().TaskID == "" {
 			return
 		}
-		releaseCtx, releaseCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		releaseCtx, releaseCancel := context.WithTimeout(context.Background(), 10*time.Second) //nolint:gocritic // post-turn lease release must outlive a cancelled turn context
 		defer releaseCancel()
 		_ = pipeline.Run(releaseCtx, tools.Call{
 			ID: "shutdown", Name: "devcouncil_release_task", Arguments: []byte(`{}`),

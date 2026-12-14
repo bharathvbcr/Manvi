@@ -66,8 +66,8 @@ func w21WriterRan(t *testing.T, f *fixture) {
 
 func w21WriterCommandsSucceeded(t *testing.T, marks w21Marks) {
 	t.Helper()
-	if _, err := os.Stat(marks.failed); err == nil {
-		t.Fatal("a writer command failed, so the tree was not changed the way the test describes")
+	if report, err := os.ReadFile(marks.failed); err == nil {
+		t.Fatalf("a writer command failed, so the tree was not changed the way the test describes:\n%s", report)
 	}
 }
 
@@ -101,12 +101,30 @@ func w21Fixture(t *testing.T, files map[string]string, w w21Writer) *fixture {
 		w.searchPre = `touch "` + fired + `"; ` + w.searchPre
 	}
 	// Each hook runs in its own subshell and a non-zero exit leaves a marker the
-	// test reads, so a failed ln is a failed test and not a quiet no-op.
-	for _, c := range []*string{&w.searchPre, &w.searchPost, &w.relistPre, &w.relistPost} {
-		*c = `( : ; ` + *c + ` ) || touch "` + failed + `"`
+	// test reads, so a failed ln is a failed test and not a quiet no-op. The
+	// marker records which hook failed, its exit status and its stderr, so the
+	// failure says what went wrong rather than only that something did.
+	hooks := []struct {
+		name string
+		cmd  *string
+	}{
+		{"searchPre", &w.searchPre}, {"searchPost", &w.searchPost},
+		{"relistPre", &w.relistPre}, {"relistPost", &w.relistPost},
+	}
+	for _, h := range hooks {
+		errLog := filepath.Join(dir, h.name+".stderr")
+		*h.cmd = `( : ; ` + *h.cmd + ` ) 2>"` + errLog + `" || { rc=$?; echo "` + h.name + ` exited $rc: $(cat "` +
+			errLog + `")" >> "` + failed + `"; }`
 	}
 	counter := filepath.Join(dir, "lists")
-	lockDir := filepath.Join(dir, "hook.lock")
+	// The partitioned sub-searches run concurrently, so each one's pre-search
+	// hook, search and post-search hook hold a lock to keep the writers from
+	// overlapping. The lock is the shell's own exclusive create (noclobber opens
+	// with O_EXCL), not `mkdir`: the uutils mkdir that Ubuntu 26.04 ships as
+	// mkdir exits 0 when mkdir(2) fails with EEXIST after its own existence
+	// check found nothing, so two racing wrappers both took a mkdir lock and one
+	// hook's ln met the other's link.
+	lockFile := filepath.Join(dir, "hook.lock")
 	wrapper := filepath.Join(dir, "w")
 	script := fmt.Sprintf(`#!/bin/sh
 REAL=%q
@@ -121,15 +139,15 @@ if [ "$1" = search ]; then
     *'"path":"'*) LINK=1 ;;
   esac
   if [ $LINK = 1 ]; then
-    while ! mkdir "$LOCK" 2>/dev/null; do sleep 0.01; done
-    trap 'rmdir "$LOCK" 2>/dev/null' EXIT INT TERM
+    while ! ( set -C; : > "$LOCK" ) 2>/dev/null; do sleep 0.01; done
+    trap 'rm -f "$LOCK"' EXIT INT TERM
 %s
   fi
   printf '%%s' "$BODY" | "$REAL" "$@"
   RC=$?
   if [ $LINK = 1 ]; then
 %s
-    rmdir "$LOCK" 2>/dev/null
+    rm -f "$LOCK"
     trap - EXIT INT TERM
   fi
   exit $RC
@@ -147,7 +165,7 @@ if [ "$1" = files ]; then
   fi
 fi
 exec "$REAL" "$@"
-`, real, f.root, counter, lockDir, w.searchPre, w.searchPost, w.relistPre, w.relistPost)
+`, real, f.root, counter, lockFile, w.searchPre, w.searchPost, w.relistPre, w.relistPost)
 	if err := os.WriteFile(wrapper, []byte(script), 0o700); err != nil { //nolint:gosec // an executable wrapper script in a test temp dir
 		t.Fatal(err)
 	}

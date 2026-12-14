@@ -44,8 +44,14 @@ func (a *App) Draw(b *render.Buffer) render.Rect {
 		a.drawEmpty(b, full)
 	}
 
+	if w >= inspectorMinWidth {
+		if v := a.Current(); v != nil && v.Inspector != nil && v.Inspector.modal {
+			v.Inspector.modal = false
+		}
+	}
 	if a.inspectorModalOpen() {
 		a.drawInspectorModal(b, full)
+		caret = render.Rect{}
 	}
 	if a.notice != "" {
 		a.drawNotice(b, full)

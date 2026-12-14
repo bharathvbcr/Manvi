@@ -35,6 +35,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/internal/hygiene"
@@ -187,6 +188,16 @@ type Result struct {
 	// When non-empty, Loop.recordPolicy records one session.PolicyDenied event
 	// per entry instead of falling back to the single Blocked scalar.
 	Denials []Denial
+	// CancelledBeforeRun reports that the registry refused the call because
+	// its context was already cancelled at admission, execution or dispatch,
+	// so the tool's handler was never invoked. Only the registry sets it, and
+	// only on its own "tool cancelled before ..." refusals, and Run clears it
+	// when the handler was invoked at any point during that Run: a listener
+	// that dispatches more than once (a retry) can end on a cancel refusal
+	// after an earlier attempt already ran the handler. A container that
+	// counts the calls whose handlers ran (the agent loop's batch) reads it
+	// instead of matching the refusal text.
+	CancelledBeforeRun bool
 	// OnShown is a side effect the handler defers until the answer has reached
 	// the model whole. A handler running under a View (a batch that keeps only
 	// part of every answer) cannot know whether its answer survives the cut, so
@@ -1491,6 +1502,14 @@ func stagePanic(stage string, panicked any) Result {
 	}
 }
 
+// cancelledBeforeRun is the refusal for a call whose context was cancelled
+// before its handler was invoked, at the named stage.
+func cancelledBeforeRun(stage string, err error) Result {
+	res := Errorf("tool cancelled before %s: %v", stage, err)
+	res.CancelledBeforeRun = true
+	return res
+}
+
 // Run executes one call through the full pipeline.
 func (r *Registry) Run(ctx context.Context, call Call) Result {
 	return r.run(ctx, call, nil)
@@ -1575,7 +1594,7 @@ func (r *Registry) run(ctx context.Context, call Call, override Handler) (result
 		}
 	}()
 	if err := ctx.Err(); err != nil {
-		return Errorf("tool cancelled before admission: %v", err)
+		return cancelledBeforeRun("admission", err)
 	}
 
 	pre, err := r.preExecute(ctx, call)
@@ -1589,7 +1608,7 @@ func (r *Registry) run(ctx context.Context, call Call, override Handler) (result
 	// clamp — so the rewritten form is what runs and what post-execute sees.
 	call = pre.Call
 	if err := ctx.Err(); err != nil {
-		return Errorf("tool cancelled before execution: %v", err)
+		return cancelledBeforeRun("execution", err)
 	}
 
 	if pre.Decided != nil {
@@ -1650,8 +1669,12 @@ func (r *Registry) execute(ctx context.Context, call Call, override Handler) (re
 		}
 	}()
 	ran := false
+	// invoked is whether the handler itself was reached, by any Dispatch of
+	// this call. Atomic because a wrapping listener may dispatch from a
+	// goroutine of its own.
+	var invoked atomic.Bool
 	dispatchFn := func(ctx context.Context, call Call) Result {
-		return r.dispatch(ctx, call, override)
+		return r.dispatch(ctx, call, override, &invoked)
 	}
 	exec, err := bus.Waterfall(r.bus, Execute{
 		Ctx:      ctx,
@@ -1668,6 +1691,11 @@ func (r *Registry) execute(ctx context.Context, call Call, override Handler) (re
 	// twice.
 	if !ran {
 		exec.Result = dispatchFn(ctx, call)
+	}
+	// A cancel refusal from a later Dispatch does not undo an earlier one
+	// that reached the handler: the call ran, whatever this result says.
+	if invoked.Load() {
+		exec.Result.CancelledBeforeRun = false
 	}
 	return exec.Result, nil, nil
 }
@@ -1702,9 +1730,10 @@ func (r *Registry) ValidateCall(name string, raw json.RawMessage) *Result {
 	return validateToolArgs(context.Background(), tool, Call{Name: name, Arguments: raw})
 }
 
-func (r *Registry) dispatch(ctx context.Context, call Call, override Handler) Result {
+// dispatch runs the handler for call and sets invoked just before it does.
+func (r *Registry) dispatch(ctx context.Context, call Call, override Handler, invoked *atomic.Bool) Result {
 	if err := ctx.Err(); err != nil {
-		return Errorf("tool cancelled before dispatch: %v", err)
+		return cancelledBeforeRun("dispatch", err)
 	}
 	r.mu.RLock()
 	tool, ok := r.tools[call.Name]
@@ -1724,8 +1753,15 @@ func (r *Registry) dispatch(ctx context.Context, call Call, override Handler) Re
 		r.touchGroupLocked(tool, r.currentTurn)
 		r.mu.Unlock()
 	}
-	if invalid := validateToolArgs(ctx, tool, call); invalid != nil {
-		return *invalid
+	// BatchTool's InputSchema advertises strict per-item rules (including
+	// additionalProperties:false) to models and ValidateCall, but when the
+	// agent loop executes it via RunWith, runBatch validates the outer
+	// envelope and each item individually so one malformed item is refused
+	// without aborting valid sibling lookups.
+	if !(call.Name == BatchToolName && override != nil) {
+		if invalid := validateToolArgs(ctx, tool, call); invalid != nil {
+			return *invalid
+		}
 	}
 	fn := tool.Handler
 	if override != nil {
@@ -1734,6 +1770,7 @@ func (r *Registry) dispatch(ctx context.Context, call Call, override Handler) Re
 	if fn == nil {
 		return Errorf("tool %q has no handler", call.Name)
 	}
+	invoked.Store(true)
 	return fn(withDispatcher(ctx, r), call)
 }
 
@@ -1896,4 +1933,20 @@ func (r *Registry) Has(name string) bool {
 	defer r.mu.RUnlock()
 	_, ok := r.tools[name]
 	return ok
+}
+
+// Schema returns a read-only copy of the registered schema for name, or false
+// if no tool with that name is registered.
+func (r *Registry) Schema(name string) (llm.ToolSchema, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	t, ok := r.tools[name]
+	if !ok {
+		return llm.ToolSchema{}, false
+	}
+	s := t.Schema
+	if len(s.InputSchema) > 0 {
+		s.InputSchema = slices.Clone(s.InputSchema)
+	}
+	return s, true
 }

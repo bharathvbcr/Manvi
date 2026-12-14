@@ -115,3 +115,20 @@ func unexplainedSkip(m dsl.Matcher) {
 		Where(m["t"].Type.Is(`*testing.T`) || m["t"].Type.Is(`*testing.B`) || m["t"].Type.Is(`*testing.F`)).
 		Report(`skip with no reason: the run reports "ok" and nothing says which case went unexamined — state the condition being gated on`)
 }
+
+// commandHandlerBackgroundContext enforces that TUI slash command handlers and
+// command implementations in cmd/manvi propagate their caller's cancellable
+// context rather than substituting context.Background() or context.TODO().
+//
+// CLI entry points in main.go originate a root context intentionally. Any other
+// detached context in cmd/manvi (such as post-exit lease release, shutdown
+// flushes, signal roots, or bounded local probes like gussetCheck) must carry
+// an explicit //nolint:gocritic justification documenting why cancellation is
+// intentionally detached.
+func commandHandlerBackgroundContext(m dsl.Matcher) {
+	m.Match(`context.Background()`, `context.TODO()`).
+		Where(m.File().PkgPath.Matches(`cmd/manvi$`) &&
+			!m.File().Name.Matches(`_test\.go$`) &&
+			!m.File().Name.Matches(`(^|/)main\.go$`)).
+		Report(`context.Background/TODO in cmd/manvi: propagate the caller's ctx (or derive a timeout from it), or add //nolint:gocritic with why cancellation is intentionally detached`)
+}

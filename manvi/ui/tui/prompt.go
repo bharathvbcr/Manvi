@@ -61,6 +61,9 @@ type Prompt struct {
 	Multiline bool
 	// Placeholder is shown when the buffer is empty.
 	Placeholder string
+	// view records the last-drawn wrapped line viewport so pointer clicks
+	// resolve against the same vertical scroll offset Draw used.
+	view viewport
 }
 
 // PasteChip describes an active collapsed paste chip currently present in the
@@ -337,6 +340,9 @@ func (p *Prompt) SetValue(s string) {
 	p.saveUndo()
 	p.runes = []rune(s)
 	p.cursor = len(p.runes)
+	if len(p.runes) == 0 {
+		p.view.Reset()
+	}
 	p.forgetAbsentPastes(s)
 }
 
@@ -345,6 +351,7 @@ func (p *Prompt) Clear() {
 	p.saveUndo()
 	p.runes = p.runes[:0]
 	p.cursor = 0
+	p.view.Reset()
 	p.histIdx = len(p.history)
 	p.draft = ""
 	// A paste belongs to the text it was made into. Keeping it would expand
@@ -411,6 +418,9 @@ func (p *Prompt) Undo() bool {
 	}
 	if p.cursor > len(p.runes) {
 		p.cursor = len(p.runes)
+	}
+	if len(p.runes) == 0 {
+		p.view.Reset()
 	}
 	return true
 }
@@ -526,6 +536,26 @@ func (p *Prompt) SetCursor(i int) {
 	p.histIdx = len(p.history)
 }
 
+// ResetViewport clears the last-drawn viewport geometry.
+func (p *Prompt) ResetViewport() {
+	p.view.Reset()
+}
+
+// IndexAtPoint maps a screen point within the last-drawn prompt viewport back
+// to a buffer index, accounting for vertical scroll offset. It returns false
+// when the point falls outside the last-drawn viewport.
+func (p *Prompt) IndexAtPoint(x, y int) (int, bool) {
+	rect := p.view.Rect()
+	if rect.Empty() || !rect.Contains(x, y) {
+		return -1, false
+	}
+	row := p.view.HitTest(x, y)
+	if row < 0 {
+		return len(p.runes), true
+	}
+	return p.IndexAt(rect.W, row, x-rect.X), true
+}
+
 // IndexAt maps a (row, col) in the wrapped layout back to a buffer index —
 // the inverse of layout, so a click in the composer puts the caret where it
 // landed rather than at the nearest end.
@@ -565,6 +595,11 @@ func (p *Prompt) IndexAt(width, row, col int) int {
 			}
 			r++
 			c = 0
+			// The wrapped rune opens the next row: column 0 of that row
+			// is before it, so a click there lands on it, not past it.
+			if r == row && c >= col {
+				return i
+			}
 		}
 		c += w
 	}
@@ -888,12 +923,14 @@ func (p *Prompt) Height(width, max int) int {
 
 // Draw paints the composer and returns where the caret belongs.
 func (p *Prompt) Draw(b *render.Buffer, r render.Rect, th Theme, focused bool) render.Rect {
+	p.view.Reset()
 	if r.Empty() {
 		return render.Rect{}
 	}
 	b.Fill(r, ' ', th.Base())
 
 	if len(p.runes) == 0 {
+		p.view.Update(r, 1, 1, 0)
 		st := th.Subtle()
 		b.SetStringClipped(r.X, r.Y, p.Placeholder, r.W, st)
 		return render.Rect{X: r.X, Y: r.Y, W: 1, H: 1}
@@ -901,10 +938,7 @@ func (p *Prompt) Draw(b *render.Buffer, r render.Rect, th Theme, focused bool) r
 
 	lines, curRow, curCol := p.layout(r.W)
 	// The view follows the caret when the buffer is taller than the box.
-	top := 0
-	if curRow >= r.H {
-		top = curRow - r.H + 1
-	}
+	top := p.view.Update(r, 1, len(lines), curRow)
 	for i := 0; i < r.H && top+i < len(lines); i++ {
 		b.SetString(r.X, r.Y+i, lines[top+i], th.Base())
 	}

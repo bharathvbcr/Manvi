@@ -86,7 +86,7 @@ func closeDurableLog(lg *durablelog.Logger, code int) {
 	if code != 0 {
 		lg.SetOutcome(fmt.Sprintf("exit %d", code))
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), logFlushTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), logFlushTimeout) //nolint:gocritic // shutdown log flush must complete after the process context is cancelled
 	defer cancel()
 	lg.Close(ctx)
 }

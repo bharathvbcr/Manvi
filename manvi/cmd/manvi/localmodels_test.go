@@ -322,7 +322,7 @@ func TestAnExplicitModelSettingBeatsDiscovery(t *testing.T) {
 // reported as unavailable while it was working.
 func TestLocalReadinessIsNotACredentialQuestion(t *testing.T) {
 	srv := fakeOllama(t, map[string][]string{"qwen3.8:27b-mlx": {"completion", "tools"}})
-	got := describeLocalReadiness(pinnedTo(t, srv.URL+"/v1"))
+	got := describeLocalReadiness(t.Context(), pinnedTo(t, srv.URL+"/v1"))
 	if !strings.HasPrefix(got, "ready") {
 		t.Fatalf("readiness = %q, want a reachable server reported as ready", got)
 	}
@@ -330,7 +330,7 @@ func TestLocalReadinessIsNotACredentialQuestion(t *testing.T) {
 		t.Errorf("readiness = %q, want the runtime named", got)
 	}
 
-	down := describeLocalReadiness(pinnedTo(t, "http://127.0.0.1:1/v1"))
+	down := describeLocalReadiness(t.Context(), pinnedTo(t, "http://127.0.0.1:1/v1"))
 	if !strings.HasPrefix(down, "unavailable") {
 		t.Fatalf("readiness = %q, want an unreachable server reported as unavailable", down)
 	}
@@ -342,7 +342,7 @@ func TestLocalReadinessIsNotACredentialQuestion(t *testing.T) {
 func TestLocalDoesNotSuggestSettingsThatCannotBeFollowed(t *testing.T) {
 	srv := fakeOllama(t, map[string][]string{
 		"nomic-embed-text:latest": {"embedding"},
-		"textonly:7b":             {"completion"},
+		"rerank:7b":               {"rerank"},
 	})
 	var out bytes.Buffer
 	if err := showLocal(context.Background(), &out, pinnedTo(t, srv.URL+"/v1"), nil); err != nil {
@@ -573,5 +573,29 @@ func TestLocalEmptyServerDoesNotAdviseProbingEvenWhenRepoSetsModel(t *testing.T)
 	}
 	if strings.Contains(got, "manvi probe local") || strings.Contains(got, "To run against it:") {
 		t.Errorf("empty server output should not advise probing or running:\n%s", got)
+	}
+}
+
+func TestLocalDescribesFallbackToolsAndUnpublishedCapabilities(t *testing.T) {
+	srv := fakeOllama(t, map[string][]string{
+		"native-tools:8b":         {"completion", "tools"},
+		"completion-only:8b":      {"completion"},
+		"empty-caps:8b":           {},
+		"nomic-embed-text:latest": {"embedding"},
+	})
+	var out bytes.Buffer
+	if err := showLocal(context.Background(), &out, pinnedTo(t, srv.URL+"/v1"), nil); err != nil {
+		t.Fatal(err)
+	}
+	got := out.String()
+	for _, want := range []string{
+		"completion+tools(fallback)",
+		"capabilities unpublished",
+		"embedding model",
+		"4 model(s), 3 usable for a coding turn, 1 unchecked (no capabilities published)",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("output missing %q:\n%s", want, got)
+		}
 	}
 }

@@ -152,7 +152,7 @@ func TestLeaseAndWatchCloseTheStoreClientTheyBuild(t *testing.T) {
 	t.Run("lease list", func(t *testing.T) {
 		storeguard.NoNewChildren(t, func() {
 			var out strings.Builder
-			if err := lease(&out, []string{"list"}); err != nil {
+			if err := lease(t.Context(), &out, []string{"list"}); err != nil {
 				t.Fatal(err)
 			}
 		})

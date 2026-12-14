@@ -159,9 +159,10 @@ func TestSettingsPickerGroupsAndNeverLandsOnAHeading(t *testing.T) {
 	}
 	// A click on a heading is no row.
 	drawAt(a, 100, 30)
-	for y := o.listRect.Y; y < o.listRect.Bottom(); y++ {
-		if idx := o.listTop + (y - o.listRect.Y); idx < len(o.filtered) && o.filtered[idx].Header {
-			if got := o.ItemAt(o.listRect.X+1, y); got != -1 {
+	listRect := o.list.Rect()
+	for y := listRect.Y; y < listRect.Bottom(); y++ {
+		if idx := o.list.Top() + (y - listRect.Y); idx < len(o.filtered) && o.filtered[idx].Header {
+			if got := o.ItemAt(listRect.X+1, y); got != -1 {
 				t.Errorf("a heading row answered as item %d", got)
 			}
 		}
@@ -315,7 +316,7 @@ func TestTheNoteStripLeavesTheListRoom(t *testing.T) {
 	_ = a.AddSession("S1", "one")
 	a.openSettings()
 	drawAt(a, 100, 15)
-	if h := a.overlay.listRect.H; h < 3 {
+	if h := a.overlay.list.Rect().H; h < 3 {
 		t.Fatalf("the list got %d rows on a 15-row terminal", h)
 	}
 }

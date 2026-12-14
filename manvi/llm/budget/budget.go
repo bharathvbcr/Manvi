@@ -75,6 +75,15 @@ type Attempt struct {
 	Day string `json:"day,omitempty"`
 	// RunID identifies the run/session that owns this attempt.
 	RunID string `json:"run_id,omitempty"`
+	// Durable marks a long-lived asynchronous reservation (such as an AWS
+	// Bedrock Batch job) that intentionally outlives the submitting process and
+	// must not be reclaimed by PID-based liveness checks.
+	Durable bool `json:"durable,omitempty"`
+	// RemoteJobID identifies the remote asynchronous job (for example a Bedrock
+	// batch job ARN) bound to this attempt.
+	RemoteJobID string `json:"remote_job_id,omitempty"`
+	// ServiceTier records the pricing tier for this attempt (e.g. "flex", "batch").
+	ServiceTier string `json:"service_tier,omitempty"`
 }
 
 // Bucket tracks settled spend and retained reservations for one slice of the
@@ -279,6 +288,9 @@ func validate(s Snapshot) error {
 		}
 		if len(a.Owner) > maxOwnerTokenLen {
 			return fmt.Errorf("budget: attempt %d has an owner token of %d bytes, over %d", a.ID, len(a.Owner), maxOwnerTokenLen)
+		}
+		if len(a.RemoteJobID) > 512 {
+			return fmt.Errorf("budget: attempt %d has a remote job id of %d bytes, over 512", a.ID, len(a.RemoteJobID))
 		}
 		if a.ReservedNanoUSD <= 0 || a.Model == "" {
 			return fmt.Errorf("budget: attempt %d must name its model and hold a reservation", a.ID)
@@ -815,6 +827,154 @@ func (l *Ledger) retainAt(ctx context.Context, id uint64, bound int64) error {
 		s.recordAttemptRetain(a, amount)
 		return nil
 	})
+}
+
+// BatchReserveRequest describes a long-lived asynchronous batch job reservation.
+type BatchReserveRequest struct {
+	Provider      string
+	Model         string
+	ServiceTier   string
+	AmountNanoUSD int64
+	RemoteJobID   string
+}
+
+// ReserveBatch reserves budget for a long-lived asynchronous batch job.
+// The resulting Attempt is marked Durable so PID-based liveness reclamation
+// will not prematurely retire it when the submitting CLI process exits.
+func (l *Ledger) ReserveBatch(ctx context.Context, req BatchReserveRequest) (uint64, error) {
+	if req.Model == "" || req.AmountNanoUSD <= 0 {
+		return 0, errors.New("budget: a batch reservation needs a model and a positive amount")
+	}
+	if len(req.RemoteJobID) > 512 {
+		return 0, fmt.Errorf("budget: remote job id length %d exceeds 512", len(req.RemoteJobID))
+	}
+	var id uint64
+	err := l.update(ctx, func(s *Snapshot) error {
+		reclaimDead(s, ownerGone)
+		if len(s.InFlight) >= maxInFlight {
+			return fmt.Errorf("budget: %d attempts already in flight", maxInFlight)
+		}
+		now := l.now().UTC()
+		day := now.Format("2006-01-02")
+		if l.limits.LifetimeNanoUSD > 0 {
+			committed := s.CommittedNanoUSD()
+			if req.AmountNanoUSD > l.limits.LifetimeNanoUSD-committed {
+				return fmt.Errorf("%w: this batch job may cost up to %s, and %s of the %s limit is already spent or reserved",
+					ErrExhausted, USD(req.AmountNanoUSD), USD(committed), USD(l.limits.LifetimeNanoUSD))
+			}
+		}
+		if l.limits.DailyNanoUSD > 0 {
+			dayCommitted := s.DayCommittedNanoUSD(day)
+			if req.AmountNanoUSD > l.limits.DailyNanoUSD-dayCommitted {
+				return fmt.Errorf("%w: this batch job may cost up to %s, and %s of the %s daily (%s UTC) limit is already spent or reserved",
+					ErrExhausted, USD(req.AmountNanoUSD), USD(dayCommitted), USD(l.limits.DailyNanoUSD), day)
+			}
+		}
+		if l.limits.RunNanoUSD > 0 {
+			runCommitted := s.RunCommittedNanoUSD(l.runID)
+			if req.AmountNanoUSD > l.limits.RunNanoUSD-runCommitted {
+				return fmt.Errorf("%w: this batch job may cost up to %s, and %s of the %s per-run limit is already spent or reserved",
+					ErrExhausted, USD(req.AmountNanoUSD), USD(runCommitted), USD(l.limits.RunNanoUSD))
+			}
+		}
+		state := stateReserved
+		if req.RemoteJobID != "" {
+			state = stateAccepted
+		}
+		id = s.NextID
+		s.NextID++
+		s.InFlight = append(s.InFlight, Attempt{
+			ID: id, Provider: req.Provider, Model: req.Model, State: state,
+			ReservedNanoUSD: req.AmountNanoUSD,
+			PID:             os.Getpid(), StartedUnix: now.Unix(),
+			Owner: ownerToken, OwnerStart: ownStartUnix(),
+			Day: day, RunID: l.runID,
+			Durable: true, RemoteJobID: req.RemoteJobID, ServiceTier: req.ServiceTier,
+		})
+		return nil
+	})
+	return id, err
+}
+
+// AcceptBatch binds a remote batch job identifier (e.g. AWS job ARN) to an
+// in-flight durable batch reservation and marks it accepted.
+func (l *Ledger) AcceptBatch(ctx context.Context, attemptID uint64, remoteJobID string) error {
+	if remoteJobID == "" {
+		return errors.New("budget: remote job id required")
+	}
+	if len(remoteJobID) > 512 {
+		return fmt.Errorf("budget: remote job id length %d exceeds 512", len(remoteJobID))
+	}
+	ctx, cancel := resolveContext(ctx)
+	defer cancel()
+	return l.update(ctx, func(s *Snapshot) error {
+		i := s.find(attemptID)
+		if i < 0 {
+			return fmt.Errorf("budget: no in-flight batch attempt %d", attemptID)
+		}
+		if !s.InFlight[i].Durable {
+			return fmt.Errorf("budget: attempt %d is not a durable batch reservation", attemptID)
+		}
+		s.InFlight[i].State = stateAccepted
+		s.InFlight[i].RemoteJobID = remoteJobID
+		return nil
+	})
+}
+
+// SettleBatch settles a durable batch reservation out-of-band with its final
+// billed charge. Any worker process may call this after the submitting process
+// has exited.
+func (l *Ledger) SettleBatch(ctx context.Context, attemptID uint64, chargeNanoUSD int64) error {
+	if chargeNanoUSD < 0 {
+		return errors.New("budget: negative charge")
+	}
+	ctx, cancel := resolveContext(ctx)
+	defer cancel()
+	return l.update(ctx, func(s *Snapshot) error {
+		i := s.find(attemptID)
+		if i < 0 {
+			return fmt.Errorf("budget: no in-flight batch attempt %d", attemptID)
+		}
+		if !s.InFlight[i].Durable {
+			return fmt.Errorf("budget: attempt %d is not a durable batch reservation", attemptID)
+		}
+		if chargeNanoUSD > math.MaxInt64-s.CommittedNanoUSD() {
+			return errors.New("budget: charge overflows ledger total")
+		}
+		a := s.remove(i)
+		s.SpentNanoUSD += chargeNanoUSD
+		s.Settled++
+		s.recordAttemptSpend(a, chargeNanoUSD)
+		if chargeNanoUSD > a.ReservedNanoUSD {
+			s.Overruns++
+		}
+		return nil
+	})
+}
+
+// ReleaseBatch releases an unbilled durable batch reservation (for example when
+// job submission failed before AWS accepted it). It is idempotent if already resolved.
+func (l *Ledger) ReleaseBatch(ctx context.Context, attemptID uint64) error {
+	ctx, cancel := resolveContext(ctx)
+	defer cancel()
+	return l.update(ctx, func(s *Snapshot) error {
+		i := s.find(attemptID)
+		if i < 0 {
+			return nil
+		}
+		if !s.InFlight[i].Durable {
+			return fmt.Errorf("budget: attempt %d is not a durable batch reservation", attemptID)
+		}
+		s.remove(i)
+		s.RefusedAttempts++
+		return nil
+	})
+}
+
+// RetainBatch moves a durable batch reservation to retained spend when final
+// usage cannot be determined. A negative bound retains the full reservation.
+func (l *Ledger) RetainBatch(ctx context.Context, attemptID uint64, boundNanoUSD int64) error {
+	return l.retainAt(ctx, attemptID, boundNanoUSD)
 }
 
 // Reserve implements Authorizer against the local file-backed ledger.

@@ -858,3 +858,48 @@ func TestOllamaVisionModelRejectsImagesDuringValidation(t *testing.T) {
 		t.Fatalf("/v1/chat/completions was called %d times; image request must be rejected before wire encoding", chatCalls)
 	}
 }
+
+func TestOllamaOmittedCapabilitiesKeyPreservesDiscoveredWindow(t *testing.T) {
+	const model = "legacy-gguf:latest"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{{"id": model, "object": "model"}},
+			})
+		case "/api/show":
+			// Deliberately omit the "capabilities" JSON key altogether, matching
+			// older Ollama releases and custom GGUF imports.
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"model_info": map[string]any{"llama.context_length": 131072},
+				"parameters": "num_ctx 65536\n",
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	a := New(Config{BaseURL: srv.URL + "/v1", ContextWindow: 32768, SupportsTools: true}, noCredential)
+	dims := a.Dimensions(context.Background(), model)
+	if dims.CapabilitiesKnown {
+		t.Fatal("CapabilitiesKnown = true, want false when /api/show omits capabilities")
+	}
+	if dims.Embedding() {
+		t.Fatal("Embedding() = true, want false when /api/show omits capabilities")
+	}
+	if dims.ContextWindow != 65536 || dims.Source != SourceOllamaParameters || !dims.Discovered() {
+		t.Fatalf("dims = %+v, want discovered 65536 from %q", dims, SourceOllamaParameters)
+	}
+	if dims.TrainingContextWindow != 131072 || !dims.IsOllama {
+		t.Fatalf("dims = %+v, want TrainingContextWindow=131072 and IsOllama=true", dims)
+	}
+
+	cap, ok := a.Capability(model)
+	if !ok {
+		t.Fatal("the model was not served")
+	}
+	if !cap.SupportsTools {
+		t.Fatal("cap.SupportsTools = false, want true from Config.SupportsTools")
+	}
+}

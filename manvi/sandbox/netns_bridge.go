@@ -137,7 +137,7 @@ func WrapArgvWithNetnsBridge(socketPath string, argv []string) ([]string, error)
 	if len(argv) == 0 {
 		return nil, errors.New("sandbox: command argv must not be empty")
 	}
-	cleanSock, err := validateProxySocketPath(socketPath)
+	cleanSock, err := validateBwrapSocketPath(socketPath)
 	if err != nil {
 		return nil, err
 	}

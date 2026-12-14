@@ -6,9 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"sort"
 	"strings"
-	"sync/atomic"
 
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/transport"
@@ -33,40 +31,10 @@ type stream struct {
 
 	text      strings.Builder
 	reasoning strings.Builder
-	// calls are keyed by a slot, which is the wire's index whenever that index
-	// is free. It is not always: see resolveAccumulator, where a server that
-	// omits the index makes every call claim slot 0.
-	calls map[int]*callAccumulator
-	// callsByID resolves a fragment by the id the server gave it, which is the
-	// only discriminator left when the index is absent. Once an id has been
-	// seen on more than one accumulator, duplicateIDs marks it ambiguous so
-	// callsByID is never overwritten and never used to merge distinct calls.
-	callsByID    map[string]*callAccumulator
-	duplicateIDs map[string]bool
-	// openAtIndex is the accumulator a fragment carrying that wire index most
-	// recently landed in, so a continuation fragment carrying neither an id nor
-	// a name still joins the call it belongs to.
-	openAtIndex map[int]*callAccumulator
-	// openNoIndex tracks the latest accumulator opened without a wire index,
-	// separate from openAtIndex[0], so continuation fragments without index or
-	// id append only to the active omitted-index call.
-	openNoIndex *callAccumulator
-	callOrder   []int
-	filter      tagFilter
-	pending     []llm.Chunk
-
-	// argBytes counts tool-call argument bytes accumulated across all calls.
-	// Text and reasoning can be measured from their builders; arguments are
-	// spread over a map of accumulators, so they are tallied as they arrive.
-	argBytes int
-
-	// callBytes counts what the per-call bookkeeping itself costs: one charge
-	// of transport.RetainedAccumulatorBytes per accumulator opened, plus the
-	// id and name each one retains. Tallied as it changes, for the same reason
-	// argBytes is and one more: decodedBytes runs once per frame, so walking
-	// the accumulators to total this would make the cap that bounds a runaway
-	// quadratic in the size of the runaway.
-	callBytes int
+	assembler callAssembler
+	idGen     *callIDGenerator
+	filter    tagFilter
+	pending   []llm.Chunk
 
 	stopReason llm.StopReason
 	usage      llm.Usage
@@ -102,23 +70,6 @@ type stream struct {
 	reasonIdx int
 }
 
-type callAccumulator struct {
-	index int
-	id    string
-	name  string
-	args  strings.Builder
-	// idFromWire distinguishes an id the server sent from one this package
-	// invented. An accumulator is given a synthetic id the moment it is
-	// created, so "does it already have an id" cannot answer whether a later
-	// fragment's id identifies this call or a different one.
-	idFromWire bool
-	// started records that the tool-call-start chunk has been emitted, so a
-	// call split across many deltas announces itself exactly once.
-	started bool
-	// block is the chunk block index assigned to this call.
-	block int
-}
-
 // newStream is the only place a stream is built, so every stream that exists
 // carries the provider's stall watchdog and prefill declaration.
 //
@@ -130,19 +81,15 @@ type callAccumulator struct {
 // never builds.
 func newStream(body io.ReadCloser, model string, tools []llm.ToolSchema, opts Options, maxTokensApplied int) *stream {
 	st := &stream{
-		sse:          transport.NewSSEWithStall(body, DoneSentinel, opts.StallTimeout, opts.stallClock),
-		model:        model,
-		name:         opts.Name,
-		tools:        tools,
-		calls:        map[int]*callAccumulator{},
-		callsByID:    map[string]*callAccumulator{},
-		duplicateIDs: map[string]bool{},
-		openAtIndex:  map[int]*callAccumulator{},
-		textIndex:    -1,
-		reasonIdx:    -1,
-
+		sse:              transport.NewSSEWithStall(body, DoneSentinel, opts.StallTimeout, opts.stallClock),
+		model:            model,
+		name:             opts.Name,
+		tools:            tools,
+		textIndex:        -1,
+		reasonIdx:        -1,
 		maxTokensApplied: maxTokensApplied,
 	}
+	st.assembler.init()
 	st.filter.assumePrefill = opts.AssumeReasoningPrefill
 	st.textFallback = opts.TextToolFallback
 	return st
@@ -241,6 +188,15 @@ func (s *stream) bindContext(ctx context.Context) *stream {
 	return s
 }
 
+// withCallIDPrefix scopes synthetic tool-call IDs minted by this stream (both
+// streamed no-ID calls and text-fallback recoveries) to the caller's prefix.
+func (s *stream) withCallIDPrefix(prefix string) *stream {
+	gen := newCallIDGenerator(prefix)
+	s.idGen = gen
+	s.assembler.setIDGenerator(gen)
+	return s
+}
+
 func (s *stream) Next() (llm.Chunk, error) {
 	for {
 		if s.ctx != nil {
@@ -304,6 +260,10 @@ func (s *stream) Next() (llm.Chunk, error) {
 			if !s.finished && !s.sse.Terminated() {
 				s.failure = transport.TruncatedStream(s.name, "finish_reason or [DONE]")
 				return llm.Chunk{}, s.failure
+			}
+			if flushed := s.assembler.flush(); len(flushed) > 0 {
+				s.pending = append(s.pending, flushed...)
+				continue
 			}
 			return llm.Chunk{}, err
 		}
@@ -424,209 +384,20 @@ func (s *stream) Next() (llm.Chunk, error) {
 // argBytes and callBytes are those tallies, kept as the stream runs. The same
 // rule is applied by the anthropic and gemini decoders.
 func (s *stream) decodedBytes() int {
-	return s.text.Len() + s.reasoning.Len() + s.argBytes + s.callBytes + len(s.filter.carry)
+	return s.text.Len() + s.reasoning.Len() + s.assembler.retainedBytes() + len(s.filter.carry)
 }
 
-// syntheticCallSeq numbers the tool call ids the harness has to invent.
-//
-// A local server that streams tool calls without an id leaves the harness to
-// supply one, and the obvious construction — the call's position within this
-// response — repeats on the very next step, because those counters restart with
-// every response. Ids are not decoration: session.Log.DeriveMessages pairs each
-// tool result to its call by id and keys the compaction ledger on it, so two
-// steps that both produce "call_local_0_0" make the projection replay one
-// step's output as the answer to both. Measured before this counter existed:
-// twelve tool results across twelve steps projected as twelve copies of step
-// three's output, and the model read the wrong answer twelve times.
-//
-// The sequence is process-wide rather than per-stream because a turn spans many
-// streams and a session spans many turns — per-stream uniqueness is precisely
-// the scope that was already wrong. Ids only have to be unique within one
-// session log, and the log stores whatever is minted here, so a replay of that
-// log reproduces them exactly.
-var syntheticCallSeq atomic.Uint64
-
-// synthesizeCallID mints an id for a call the server did not identify.
-func synthesizeCallID(kind string) string {
-	return fmt.Sprintf("call_%s_%d", kind, syntheticCallSeq.Add(1))
-}
-
-// applyToolCalls folds a delta's tool-call fragments into the accumulators and
-// returns at most one chunk to surface.
-//
-// Fragments are keyed by the wire's index, not by position: a provider may
-// interleave fragments for two calls, and appending by arrival order would
-// concatenate one call's arguments onto another's.
-// It queues every chunk rather than returning one. A delta may open two calls
-// at once — vLLM and llama.cpp both batch fragments that way — and returning a
-// single value meant the second call's start chunk overwrote the first's, so a
-// renderer, the event bus and the NDJSON sink each saw one call where two were
-// made. The settled Response recovered both from the accumulators, which is why
-// this stayed invisible: the message was right and only the stream was wrong.
+// applyToolCalls folds a delta's tool-call fragments into the assembler and
+// queues any emitted chunks onto s.pending.
 func (s *stream) applyToolCalls(deltas []wireToolCall) {
-	for _, delta := range deltas {
-		acc := s.resolveAccumulator(delta)
-		if delta.ID != "" {
-			s.callBytes += len(delta.ID) - len(acc.id)
-			acc.id = delta.ID
-			acc.idFromWire = true
-		} else if acc.id == "" {
-			acc.id = synthesizeCallID("local")
-			s.callBytes += len(acc.id)
-		}
-		if delta.Function.Name != "" {
-			s.callBytes += len(delta.Function.Name) - len(acc.name)
-			acc.name = delta.Function.Name
-		}
-		if delta.Function.Arguments != "" {
-			acc.args.WriteString(delta.Function.Arguments)
-			s.argBytes += len(delta.Function.Arguments)
-		}
-
-		switch {
-		case !acc.started && acc.name != "":
-			acc.started = true
-			s.pending = append(s.pending, llm.Chunk{
-				Kind: llm.ChunkToolCallStart, BlockIndex: acc.block,
-				ToolCallID: llm.CallID(acc.id), ToolName: acc.name,
-				ArgumentsRaw: delta.Function.Arguments,
-			})
-		case delta.Function.Arguments != "":
-			s.pending = append(s.pending, llm.Chunk{
-				Kind: llm.ChunkToolCallDelta, BlockIndex: acc.block,
-				ToolCallID: llm.CallID(acc.id), ToolName: acc.name,
-				ArgumentsRaw: delta.Function.Arguments,
-			})
-		}
+	chunks := s.assembler.apply(deltas, func() int {
+		idx := s.nextIndex
+		s.nextIndex++
+		return idx
+	})
+	if len(chunks) > 0 {
+		s.pending = append(s.pending, chunks...)
 	}
-}
-
-// resolveAccumulator decides which call a tool-call fragment belongs to.
-//
-// The wire's index is the primary key when present, and omitted-index calls are
-// tracked separately from explicit index 0 via openNoIndex. Every call is kept
-// isolated in its own accumulator even when a server reuses wire IDs or omits
-// index:
-//
-//   - a fragment with an explicit wire index routes through openAtIndex[*idx]
-//     first, never through callsByID ahead of its own index;
-//   - a fragment carrying a non-empty function name opens a new accumulator
-//     whenever the candidate accumulator already has a non-empty name, even
-//     when index is omitted or id is empty or repeated;
-//   - once a wire id has been claimed by more than one accumulator, callsByID
-//     is never overwritten and duplicateIDs prevents later fragments from being
-//     merged via callsByID; settlement then sees every call and refuses them
-//     (llm.RefuseDuplicateIDs).
-func (s *stream) resolveAccumulator(delta wireToolCall) *callAccumulator {
-	// Lazily built rather than required of the constructor. newStream does
-	// build them, but a *stream assembled directly — which several tests do,
-	// and which is the shape a future caller will copy — would otherwise
-	// panic on a nil map the first time a tool call arrived.
-	if s.calls == nil {
-		s.calls = map[int]*callAccumulator{}
-	}
-	if s.callsByID == nil {
-		s.callsByID = map[string]*callAccumulator{}
-	}
-	if s.duplicateIDs == nil {
-		s.duplicateIDs = map[string]bool{}
-	}
-	if s.openAtIndex == nil {
-		s.openAtIndex = map[int]*callAccumulator{}
-	}
-
-	if delta.Index != nil {
-		idx := *delta.Index
-		if acc, ok := s.openAtIndex[idx]; ok && canContinue(acc, delta) {
-			s.recordWireID(delta.ID, acc)
-			return acc
-		}
-		if delta.ID != "" && !s.duplicateIDs[delta.ID] {
-			if acc, ok := s.callsByID[delta.ID]; ok && canContinue(acc, delta) && !s.hasExplicitIndex(acc) {
-				s.openAtIndex[idx] = acc
-				return acc
-			}
-		}
-		return s.openAccumulator(delta, idx, true)
-	}
-
-	if canContinue(s.openNoIndex, delta) {
-		s.recordWireID(delta.ID, s.openNoIndex)
-		return s.openNoIndex
-	}
-	if delta.ID != "" && !s.duplicateIDs[delta.ID] {
-		if acc, ok := s.callsByID[delta.ID]; ok && canContinue(acc, delta) {
-			s.openNoIndex = acc
-			return acc
-		}
-	}
-	return s.openAccumulator(delta, 0, false)
-}
-
-func canContinue(acc *callAccumulator, delta wireToolCall) bool {
-	if acc == nil {
-		return false
-	}
-	if delta.Function.Name != "" && acc.name != "" {
-		return false
-	}
-	if delta.ID != "" && acc.idFromWire && acc.id != delta.ID {
-		return false
-	}
-	return true
-}
-
-func (s *stream) recordWireID(id string, acc *callAccumulator) {
-	if id == "" {
-		return
-	}
-	if existing, ok := s.callsByID[id]; ok {
-		if existing != acc {
-			s.duplicateIDs[id] = true
-		}
-		return
-	}
-	s.callsByID[id] = acc
-}
-
-func (s *stream) openAccumulator(delta wireToolCall, preferredSlot int, hasIndex bool) *callAccumulator {
-	// A new call. It takes the wire's index as its slot when that slot is
-	// free, so ordinary streams key exactly as they always did; otherwise it
-	// takes the next free one, which keeps sort.Ints(callOrder) in Response
-	// ordering calls by arrival.
-	slot := preferredSlot
-	for {
-		if _, taken := s.calls[slot]; !taken {
-			break
-		}
-		slot++
-	}
-	acc := &callAccumulator{index: slot, block: s.nextIndex}
-	// Charged the moment it exists, not when it collects anything. An
-	// accumulator that never collects a byte still costs a struct, a builder,
-	// an entry in each of the maps above and a slot in callOrder; see
-	// transport.RetainedAccumulatorBytes.
-	s.callBytes += transport.RetainedAccumulatorBytes
-	s.nextIndex++
-	s.calls[slot] = acc
-	s.callOrder = append(s.callOrder, slot)
-	if hasIndex {
-		s.openAtIndex[preferredSlot] = acc
-	} else {
-		s.openNoIndex = acc
-	}
-	s.recordWireID(delta.ID, acc)
-	return acc
-}
-
-// hasExplicitIndex reports whether acc is currently bound to any explicit wire index.
-func (s *stream) hasExplicitIndex(acc *callAccumulator) bool {
-	for _, open := range s.openAtIndex {
-		if open == acc {
-			return true
-		}
-	}
-	return false
 }
 
 // effectiveStopReason returns the stop reason for settling tool calls.
@@ -678,8 +449,8 @@ func (s *stream) Response() (llm.Response, error) {
 	// A server that does parse them (every hosted provider) never leaves a call
 	// in the text, so anything in the text that looks like one is the model
 	// quoting an example, and running it would execute prose.
-	if s.textFallback && len(s.callOrder) == 0 && visibleText != "" {
-		cleaned, extracted, fbMalformed, format := extractFallbackToolCalls(visibleText, s.tools)
+	if s.textFallback && !s.assembler.hasCalls() && visibleText != "" {
+		cleaned, extracted, fbMalformed, format := extractFallbackToolCallsWithIDs(visibleText, s.tools, s.idGen)
 		if len(extracted) > 0 || len(fbMalformed) > 0 {
 			visibleText = cleaned
 			fallbackCalls = extracted
@@ -701,24 +472,21 @@ func (s *stream) Response() (llm.Response, error) {
 	// merely ran out of room, discarding every completed step with it. Carried
 	// through as a malformed call, the loop hands the model an error result it
 	// can act on: shorten the arguments, or make one call instead of three.
-	sort.Ints(s.callOrder)
+	s.assembler.flush()
+	ordered := s.assembler.ordered()
 	// Calls are settled first, together, because whether one may dispatch can
 	// depend on another: two calls sharing an id are both refused.
-	accs := make([]*callAccumulator, len(s.callOrder))
-	ids := make([]llm.CallID, len(s.callOrder))
-	settlements := make([]llm.CallSettlement, len(s.callOrder))
+	accs := make([]*callAccumulator, len(ordered))
+	ids := make([]llm.CallID, len(ordered))
+	settlements := make([]llm.CallSettlement, len(ordered))
 	effectiveStop := s.effectiveStopReason()
-	for i, index := range s.callOrder {
-		acc := s.calls[index]
+	for i, acc := range ordered {
 		if acc == nil {
 			// callOrder holds only slots that were opened; refuse rather than
 			// dereference if that ever stops being true.
 			settlements[i] = llm.CallSettlement{Verdict: llm.CallUnusable, Reason: "arrived with no accumulated state"}
 			accs[i] = &callAccumulator{}
 			continue
-		}
-		if acc.id == "" {
-			acc.id = synthesizeCallID("local")
 		}
 		accs[i], ids[i] = acc, llm.CallID(acc.id)
 		// Local servers rewrite their arguments often enough that the repaired
@@ -745,7 +513,7 @@ func (s *stream) Response() (llm.Response, error) {
 			Framing: llm.FramingNone, Stop: effectiveStop,
 		})
 	}
-	llm.RefuseDuplicateIDs(ids, settlements)
+	duplicateIDsRefused := llm.RefuseDuplicateIDs(ids, settlements)
 	validWireCalls := 0
 	for i, acc := range accs {
 		settled := settlements[i]
@@ -801,6 +569,7 @@ func (s *stream) Response() (llm.Response, error) {
 			ArgumentsRepaired:     s.repaired,
 			ReasoningReclassified: s.filter.prefillSuspected,
 			PrefillDisproved:      s.filter.prefillDisproved,
+			DuplicateIDsRefused:   duplicateIDsRefused,
 		},
 	}
 	return *s.settled, nil

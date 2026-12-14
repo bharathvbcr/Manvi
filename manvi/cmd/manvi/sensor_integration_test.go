@@ -3,14 +3,22 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
+	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/harness"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/llm/local"
 	"github.com/bharathvbcr/Manvi/manvi/llm/replay"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
@@ -315,5 +323,300 @@ func TestSensorEndToEndStopsAtTheBounceCap(t *testing.T) {
 	}
 	if !said {
 		t.Fatal("the run summary did not report that the check was never satisfied")
+	}
+}
+
+// A truncated reasoning-only turn with the sensor attached must bounce at most
+// once: sensor.check handles bounce 0 with the empty-aware prompt and
+// closeOrBounce must not issue a second empty bounce on step 2.
+func TestSensorAndLoopDoNotDoubleBounceTruncatedEmptyTurn(t *testing.T) {
+	truncatedEmpty := replay.Turn{
+		Chunks:     []llm.Chunk{{Kind: llm.ChunkReasoning, Text: "looping in thought"}},
+		Message:    llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.ReasoningBlock{Text: "looping in thought"}}},
+		StopReason: llm.StopMaxTokens,
+		Usage:      llm.Usage{InputTokens: 100, OutputTokens: 4096},
+	}
+	loop, b, log, _ := replayLoop(t, []replay.Turn{truncatedEmpty, truncatedEmpty})
+
+	if err := attachSensor(b, &sensor{
+		native: &fakeVerifier{report: devcouncil.PathReport{Verdict: devcouncil.VerdictPassed}},
+		log:    log,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := loop.Run(context.Background(), llm.Message{
+		Role:    llm.RoleUser,
+		Content: []llm.ContentBlock{llm.TextBlock{Text: "solve it"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Bounces != 1 {
+		t.Fatalf("Bounces = %d, want 1 (must not double-bounce between sensor.check and closeOrBounce)", out.Bounces)
+	}
+	if out.Steps != 2 {
+		t.Fatalf("Steps = %d, want 2", out.Steps)
+	}
+	if !out.FinalEmpty || !out.FinalTruncated {
+		t.Fatalf("FinalEmpty=%v FinalTruncated=%v, want both true", out.FinalEmpty, out.FinalTruncated)
+	}
+}
+
+type localWireMsg struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+type localWireReq struct {
+	Messages []localWireMsg `json:"messages"`
+}
+
+func localSensorHarness(t *testing.T, sseSteps []string, verifier pathVerifier) (*agent.Loop, *session.Log, *tools.Registry, func() []localWireReq) {
+	t.Helper()
+	var mu sync.Mutex
+	var seen []localWireReq
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/models", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"object": "list",
+			"data":   []map[string]string{{"id": "qwen-think", "object": "model"}},
+		})
+	})
+	mux.HandleFunc("/v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
+		var body localWireReq
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		step := len(seen)
+		seen = append(seen, body)
+		mu.Unlock()
+		if step >= len(sseSteps) {
+			http.Error(w, fmt.Sprintf("unexpected step %d", step), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, sseSteps[step])
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	adapter := local.New(local.Config{
+		BaseURL:           srv.URL + "/v1",
+		SupportsTools:     true,
+		SupportsReasoning: true,
+		ContextWindow:     32768,
+		MaxOutputTokens:   1024,
+	}, func() (credentials.Secret, error) {
+		return credentials.Secret{}, &credentials.ErrMissing{Provider: local.Name, EnvVars: []string{"LOCAL_API_KEY"}}
+	})
+
+	b := bus.New()
+	log := session.NewLog()
+	registry := tools.NewRegistry(b)
+	loop, err := agent.NewLoop(agent.Config{
+		Provider: adapter, Model: "qwen-think",
+		SystemPrompt: "you are a builder", MaxSteps: 8, MaxTokens: 1024,
+		AssertInvariant: true, EndOfTurnCheck: true,
+	}, b, log, registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := attachSensor(b, &sensor{native: verifier, log: log}); err != nil {
+		t.Fatal(err)
+	}
+	return loop, log, registry, func() []localWireReq {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]localWireReq(nil), seen...)
+	}
+}
+
+func wireRoles(req localWireReq) []string {
+	roles := make([]string, len(req.Messages))
+	for i, m := range req.Messages {
+		roles[i] = m.Role
+	}
+	return roles
+}
+
+func TestSensorLocalNonTruncatedReasoningOnlyBouncesAndCoalescesWireUser(t *testing.T) {
+	steps := []string{
+		"data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking through it\"},\"finish_reason\":null}]}\n\n" +
+			"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":8}}\n\n",
+		"data: {\"choices\":[{\"delta\":{\"content\":\"the answer is 42\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":5}}\n\n",
+	}
+	loop, log, _, getReqs := localSensorHarness(t, steps, &fakeVerifier{})
+
+	out, err := loop.Run(context.Background(), llm.Message{
+		Role:    llm.RoleUser,
+		Content: []llm.ContentBlock{llm.TextBlock{Text: "what is the answer?"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Bounces != 1 {
+		t.Fatalf("Bounces = %d, want 1", out.Bounces)
+	}
+	if out.FinalEmpty {
+		t.Fatal("FinalEmpty = true after model recovered with visible text")
+	}
+	if out.Sensor != agent.SensorSkipped {
+		t.Fatalf("Sensor = %q, want skipped on final non-mutating answer", out.Sensor)
+	}
+
+	gotReports := reports(t, log)
+	if len(gotReports) < 2 || gotReports[0].Source != "empty response" || gotReports[0].Verdict != string(agent.SensorFailed) {
+		t.Fatalf("reports = %+v, want initial failed empty response report", gotReports)
+	}
+
+	reqs := getReqs()
+	if len(reqs) != 2 {
+		t.Fatalf("sent %d requests, want 2", len(reqs))
+	}
+	if got := wireRoles(reqs[1]); !slices.Equal(got, []string{"system", "user"}) {
+		t.Fatalf("step 2 roles = %v, want [system user]", got)
+	}
+	if !strings.Contains(reqs[1].Messages[1].Content, "what is the answer?") ||
+		!strings.Contains(reqs[1].Messages[1].Content, "visible answer") {
+		t.Fatalf("step 2 coalesced user content = %q", reqs[1].Messages[1].Content)
+	}
+}
+
+func TestSensorLocalTruncatedReasoningOnlyBouncesWithEmptyAwarePromptAndCoalesces(t *testing.T) {
+	steps := []string{
+		"data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"deep reasoning cut off\"},\"finish_reason\":null}]}\n\n" +
+			"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1024}}\n\n",
+		"data: {\"choices\":[{\"delta\":{\"content\":\"brief answer\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":4}}\n\n",
+	}
+	loop, log, _, getReqs := localSensorHarness(t, steps, &fakeVerifier{})
+
+	out, err := loop.Run(context.Background(), llm.Message{
+		Role:    llm.RoleUser,
+		Content: []llm.ContentBlock{llm.TextBlock{Text: "explain briefly"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Bounces != 1 {
+		t.Fatalf("Bounces = %d, want 1", out.Bounces)
+	}
+	if out.FinalEmpty || out.FinalTruncated {
+		t.Fatalf("unexpected final flags: empty=%v truncated=%v", out.FinalEmpty, out.FinalTruncated)
+	}
+
+	gotReports := reports(t, log)
+	if len(gotReports) < 2 || gotReports[0].Source != "empty output cap" {
+		t.Fatalf("reports = %+v, want initial empty output cap report", gotReports)
+	}
+
+	reqs := getReqs()
+	if len(reqs) != 2 {
+		t.Fatalf("sent %d requests, want 2", len(reqs))
+	}
+	if got := wireRoles(reqs[1]); !slices.Equal(got, []string{"system", "user"}) {
+		t.Fatalf("step 2 roles = %v, want [system user]", got)
+	}
+	step2User := reqs[1].Messages[1].Content
+	if !strings.Contains(step2User, "output limit") || strings.Contains(step2User, "already said") {
+		t.Fatalf("step 2 user content should be empty-aware and not reference prior text: %q", step2User)
+	}
+}
+
+func TestSensorLocalTruncatedWithVisibleTextKeepsContinuationPromptAndRoles(t *testing.T) {
+	steps := []string{
+		"data: {\"choices\":[{\"delta\":{\"content\":\"partial answer\"},\"finish_reason\":null}]}\n\n" +
+			"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1024}}\n\n",
+		"data: {\"choices\":[{\"delta\":{\"content\":\" finished.\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":30,\"completion_tokens\":3}}\n\n",
+	}
+	loop, log, _, getReqs := localSensorHarness(t, steps, &fakeVerifier{})
+
+	out, err := loop.Run(context.Background(), llm.Message{
+		Role:    llm.RoleUser,
+		Content: []llm.ContentBlock{llm.TextBlock{Text: "write a summary"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Bounces != 1 {
+		t.Fatalf("Bounces = %d, want 1", out.Bounces)
+	}
+	gotReports := reports(t, log)
+	if len(gotReports) < 2 || gotReports[0].Source != "output cap" {
+		t.Fatalf("reports = %+v, want initial output cap report", gotReports)
+	}
+
+	reqs := getReqs()
+	if len(reqs) != 2 {
+		t.Fatalf("sent %d requests, want 2", len(reqs))
+	}
+	if got := wireRoles(reqs[1]); !slices.Equal(got, []string{"system", "user", "assistant", "user"}) {
+		t.Fatalf("step 2 roles = %v, want [system user assistant user]", got)
+	}
+	if !strings.Contains(reqs[1].Messages[3].Content, "Do not restate what you already said") {
+		t.Fatalf("expected existing continuation prompt, got %q", reqs[1].Messages[3].Content)
+	}
+}
+
+func TestSensorLocalPersistentlyEmptyStopsAfterOneBounceWithErrNoAnswer(t *testing.T) {
+	reasoningOnly := "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"still thinking\"},\"finish_reason\":null}]}\n\n" +
+		"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\n"
+	loop, _, _, getReqs := localSensorHarness(t, []string{reasoningOnly, reasoningOnly}, &fakeVerifier{})
+
+	out, err := loop.Run(context.Background(), llm.Message{
+		Role:    llm.RoleUser,
+		Content: []llm.ContentBlock{llm.TextBlock{Text: "hello"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Bounces != 1 {
+		t.Fatalf("Bounces = %d, want 1", out.Bounces)
+	}
+	if !out.FinalEmpty {
+		t.Fatal("FinalEmpty = false, want true")
+	}
+	if status := outcomeStatus(out); !errors.Is(status, errNoAnswer) {
+		t.Fatalf("outcomeStatus = %v, want errNoAnswer", status)
+	}
+	if len(getReqs()) != 2 {
+		t.Fatalf("sent %d requests, want 2", len(getReqs()))
+	}
+}
+
+func TestSensorLocalMutatedTurnEmptyFinalResponseBouncesBeforeVerification(t *testing.T) {
+	steps := []string{
+		"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"a.go\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":12}}\n\n",
+		"data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"checked the edit\"},\"finish_reason\":null}]}\n\n" +
+			"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":6}}\n\n",
+		"data: {\"choices\":[{\"delta\":{\"content\":\"updated a.go\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":30,\"completion_tokens\":4}}\n\n",
+	}
+	verifier := &fakeVerifier{report: devcouncil.PathReport{Verdict: devcouncil.VerdictPassed, Examined: []string{"a.go"}}}
+	loop, log, registry, _ := localSensorHarness(t, steps, verifier)
+	registerFakeWrite(t, registry)
+
+	out, err := loop.Run(context.Background(), llm.Message{
+		Role:    llm.RoleUser,
+		Content: []llm.ContentBlock{llm.TextBlock{Text: "edit a.go"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Bounces != 1 {
+		t.Fatalf("Bounces = %d, want 1", out.Bounces)
+	}
+	if out.Sensor != agent.SensorPassed {
+		t.Fatalf("Sensor = %q, want passed after recovery and verification", out.Sensor)
+	}
+	if verifier.calls != 1 {
+		t.Fatalf("verifier calls = %d, want 1 (only after recovery bounce)", verifier.calls)
+	}
+	gotReports := reports(t, log)
+	if len(gotReports) != 2 || gotReports[0].Source != "empty response" || gotReports[1].Verdict != string(agent.SensorPassed) {
+		t.Fatalf("reports = %+v, want empty response then passed", gotReports)
 	}
 }

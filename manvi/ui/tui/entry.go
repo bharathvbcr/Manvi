@@ -84,6 +84,13 @@ type Entry struct {
 	// set it: it is the reference the slots are checked against, and a
 	// reference that went through the slots' code would share their bugs.
 	whole bool
+
+	// editStatsDone memoizes the added/removed line counts extracted from a
+	// patch_file or write_file tool call's JSON arguments so repeated work
+	// capsule rebuilds do not re-parse Arguments or re-split content.
+	editStatsDone bool
+	editAdded     int
+	editRemoved   int
 }
 
 // streamSlot is a reply's finished rows at one body width and theme.
@@ -156,6 +163,32 @@ func (e *Entry) text() string {
 		return e.Body.String()
 	}
 	return e.Event.Text
+}
+
+// editStats returns the memoized added and removed line counts for a succeeded
+// patch_file or write_file tool call, parsing JSON arguments at most once per
+// entry.
+func (e *Entry) editStats(name string) (added, removed int) {
+	if e.editStatsDone {
+		return e.editAdded, e.editRemoved
+	}
+	e.editStatsDone = true
+	if name != "patch_file" && name != "write_file" {
+		return 0, 0
+	}
+	fields := callArgs(e.Event)
+	switch name {
+	case "patch_file":
+		if a, r, ok := editSize(fields); ok {
+			e.editAdded = a
+			e.editRemoved = r
+		}
+	case "write_file":
+		if content, _ := fields["content"].(string); content != "" {
+			e.editAdded = strings.Count(strings.TrimRight(content, "\n"), "\n") + 1
+		}
+	}
+	return e.editAdded, e.editRemoved
 }
 
 // Status classifies the entry for colouring.
@@ -595,7 +628,7 @@ func (e *Entry) build(th Theme, width int) []render.Line {
 			add(callLine(ev, th, callDone).Truncate(body))
 			if e.Foldable && !e.Folded {
 				if ed, ok := extractFileEdit(ev, 0); ok {
-					for _, l := range renderEditDiff(ed, th, body, 0) {
+					for _, l := range renderEditDiff(ed, th, body, renderedMaxLines) {
 						add(l)
 					}
 				}
@@ -669,7 +702,7 @@ func (e *Entry) build(th Theme, width int) []render.Line {
 			// appended navigator impact notes or reuse notes).
 			if !ev.IsError && e.call != nil {
 				if ed, ok := extractFileEdit(e.call.Event, 0); ok {
-					for _, l := range renderEditDiff(ed, th, inner, 0) {
+					for _, l := range renderEditDiff(ed, th, inner, renderedMaxLines) {
 						add(quote(l))
 					}
 				}

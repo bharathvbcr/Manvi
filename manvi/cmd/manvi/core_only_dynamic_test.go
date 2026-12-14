@@ -57,13 +57,13 @@ func TestCoreToolsOnlyTakesPrecedenceOverDynamicTools(t *testing.T) {
 		}
 	})
 
-	t.Run("default local behavior unchanged", func(t *testing.T) {
+	t.Run("default local uses static full tools", func(t *testing.T) {
 		reg := registryWith(t, nil)
 		if coreToolsOnly(reg, local.Name) {
 			t.Fatal("expected coreToolsOnly=false by default")
 		}
-		if !dynamicToolsEnabled(reg, local.Name) {
-			t.Fatal("expected dynamicToolsEnabled=true by default on local")
+		if dynamicToolsEnabled(reg, local.Name) {
+			t.Fatal("expected dynamicToolsEnabled=false by default on local")
 		}
 		if notice := coreOnlyOverridesDynamicNotice(reg, local.Name); notice != "" {
 			t.Errorf("unexpected notice on default local config: %q", notice)
@@ -214,7 +214,9 @@ func TestTUISwitchFromDynamicToCoreOnlyResetsPipelineAndEmitsNotice(t *testing.T
 		},
 	})
 
-	regDynamic := registryWith(t, nil)
+	regDynamic := registryWith(t, map[string]string{
+		flags.LLMLocalDynamicTools: "true",
+	})
 	native, pipeline, err := nativeToolsWith(regDynamic, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -242,8 +244,13 @@ func TestTUISwitchFromDynamicToCoreOnlyResetsPipelineAndEmitsNotice(t *testing.T
 		sessions: map[string]*tuiSession{"S1": s},
 		sinks:    func(string) ui.Sink { return sink },
 	}
+	// Submit hands each turn's session save to a background writer under the
+	// repository's .devcouncil/sessions, and the TUI drains it with Flush on
+	// shutdown. Drain it here too, before the repository's TempDir is removed,
+	// or the removal races a save still writing into it.
+	t.Cleanup(h.Flush)
 
-	// Turn 1: default local config -> dynamic mode enabled on s.pipeline.
+	// Turn 1: explicit local dynamic_tools=true -> dynamic mode enabled on turn registry.
 	if err := h.Submit(context.Background(), "S1", "first"); err != nil {
 		t.Fatalf("turn 1 Submit: %v", err)
 	}

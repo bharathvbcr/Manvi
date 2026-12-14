@@ -35,6 +35,7 @@ type EgressProxy struct {
 	unixSockDir          string
 	port                 int
 	sem                  chan struct{}
+	refusalSem           chan struct{}
 	headTimeout          time.Duration
 	dialTimeout          time.Duration
 	idleTimeout          time.Duration
@@ -83,6 +84,17 @@ const (
 	proxyHeadTimeout        = 15 * time.Second
 	proxyDialTimeout        = 10 * time.Second
 	proxyIdleTimeout        = 60 * time.Second
+
+	// A refused or finished connection is closed only after the client has
+	// had the chance to read the proxy's last response; see lingerClose.
+	proxyLingerTimeout  = time.Second
+	proxyLingerMaxBytes = 256 * 1024
+
+	// An Accept that fails while the proxy is still open is retried after a
+	// pause that starts here, doubles, and stops growing at the cap, as
+	// net/http.Server.Serve does; see acceptLoop.
+	acceptRetryMin = 5 * time.Millisecond
+	acceptRetryMax = time.Second
 )
 
 var (
@@ -195,6 +207,7 @@ func startEgressProxyWithOptions(ctx context.Context, policy EgressPolicy, opts 
 		unixSockDir:          unixSockDir,
 		port:                 port,
 		sem:                  make(chan struct{}, maxConns),
+		refusalSem:           make(chan struct{}, maxConns),
 		headTimeout:          headTimeout,
 		dialTimeout:          dialTimeout,
 		idleTimeout:          idleTimeout,
@@ -554,24 +567,60 @@ func (p *EgressProxy) trackConn(c net.Conn) bool {
 	return true
 }
 
+// isClosing reports whether Close (or the context's end) has begun shutting
+// the proxy down.
+func (p *EgressProxy) isClosing() bool {
+	select {
+	case <-p.done:
+		return true
+	default:
+		return false
+	}
+}
+
 func (p *EgressProxy) untrackConn(c net.Conn) {
 	p.mu.Lock()
 	delete(p.conns, c)
 	p.mu.Unlock()
 }
 
+// acceptLoop serves one listener until the proxy closes.
+//
+// Only a closed listener or a closing proxy ends it. Any other Accept error —
+// EMFILE or ENFILE when descriptors run out, ECONNABORTED, ENOBUFS — says
+// nothing about the listener, and returning on it would leave the proxy
+// unable to accept for the rest of the session even after the descriptors
+// were released. So the loop pauses, starting at acceptRetryMin and doubling
+// to acceptRetryMax, and tries again; a successful Accept resets the pause.
+// The pause ends early when the proxy closes, so Close is not held up by it.
 func (p *EgressProxy) acceptLoop(ln net.Listener) {
 	defer p.wg.Done()
+	var retry time.Duration
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
-			return
+			if errors.Is(err, net.ErrClosed) || p.isClosing() {
+				return
+			}
+			if retry == 0 {
+				retry = acceptRetryMin
+			} else {
+				retry = min(2*retry, acceptRetryMax)
+			}
+			pause := time.NewTimer(retry)
+			select {
+			case <-p.done:
+				pause.Stop()
+				return
+			case <-pause.C:
+			}
+			continue
 		}
+		retry = 0
 		select {
 		case p.sem <- struct{}{}:
 		default:
-			_ = writeProxyError(conn, http.StatusServiceUnavailable, "Too many concurrent proxy connections")
-			_ = conn.Close()
+			p.refuseOverCap(conn)
 			continue
 		}
 		if !p.trackConn(conn) {
@@ -583,13 +632,61 @@ func (p *EgressProxy) acceptLoop(ln net.Listener) {
 		go func(c net.Conn) {
 			defer p.wg.Done()
 			defer func() {
-				<-p.sem
+				// Still tracked while lingering, so Close cuts the drain short.
+				lingerClose(c)
 				p.untrackConn(c)
-				_ = c.Close()
+				<-p.sem
 			}()
 			p.handleClient(c)
 		}(conn)
 	}
+}
+
+// refuseOverCap answers a connection beyond the concurrency cap with 503 off
+// the accept loop, so a slow client cannot stall accepting, and closes it
+// through lingerClose so the 503 reaches the client. The refusals in flight
+// are bounded by their own semaphore; past it the connection is shed with a
+// best-effort 503 and an immediate close, as every refusal was before.
+func (p *EgressProxy) refuseOverCap(conn net.Conn) {
+	const msg = "Too many concurrent proxy connections"
+	select {
+	case p.refusalSem <- struct{}{}:
+	default:
+		_ = writeProxyError(conn, http.StatusServiceUnavailable, msg)
+		_ = conn.Close()
+		return
+	}
+	if !p.trackConn(conn) {
+		<-p.refusalSem
+		_ = conn.Close()
+		return
+	}
+	p.wg.Add(1)
+	go func() {
+		defer p.wg.Done()
+		defer func() {
+			p.untrackConn(conn)
+			<-p.refusalSem
+		}()
+		_ = writeProxyError(conn, http.StatusServiceUnavailable, msg)
+		lingerClose(conn)
+	}()
+}
+
+// lingerClose closes a client connection after the proxy has written its last
+// response, typically a refusal written before the request (or its body, or
+// the bytes after a CONNECT line) was read. Closing a socket that still holds
+// unread received data makes the kernel abort the connection with RST rather
+// than FIN, and on Windows an RST discards whatever the peer had received but
+// not yet read: the client gets WSAECONNABORTED/WSAECONNRESET instead of the
+// refusal status. So the write side is shut down first, which queues FIN after
+// the response, and what the client is still sending is drained, bounded in
+// time and bytes, until it closes its end; only then is the socket closed.
+func lingerClose(conn net.Conn) {
+	closeWrite(conn)
+	_ = conn.SetReadDeadline(time.Now().Add(proxyLingerTimeout))
+	_, _ = io.CopyN(io.Discard, conn, proxyLingerMaxBytes)
+	_ = conn.Close()
 }
 
 func (p *EgressProxy) handleClient(client net.Conn) {

@@ -142,3 +142,36 @@ func BenchmarkScrollbackFrameAt160KB(b *testing.B) {
 		})
 	}
 }
+
+// BenchmarkScrollbackReasoningDeltasInCollapsedCapsule measures streaming 100
+// live reasoning deltas inside a collapsed work capsule that already contains
+// multiple completed patch_file and write_file edits.
+func BenchmarkScrollbackReasoningDeltasInCollapsedCapsule(b *testing.B) {
+	th := Dark()
+	buf := render.NewBuffer(120, 40)
+	r := buf.Bounds()
+	patchArgs := []byte(`{"path":"a.go","target_content":"old1\nold2\nold3\n","replacement_content":"new1\nnew2\nnew3\nnew4\n"}`)
+	writeArgs := []byte(`{"path":"b.go","content":"line1\nline2\nline3\nline4\nline5\n"}`)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		b.StopTimer()
+		s := NewScrollback()
+		s.StackWork = true
+		s.Append(ui.Event{Kind: ui.KindTurnStart, Text: "turn"})
+		for e := 0; e < 10; e++ {
+			s.Append(ui.Event{Kind: ui.KindToolStart, Tool: "patch_file", Arguments: patchArgs})
+			s.Append(ui.Event{Kind: ui.KindToolResult, Tool: "patch_file", Text: "patched a.go"})
+			s.Append(ui.Event{Kind: ui.KindToolStart, Tool: "write_file", Arguments: writeArgs})
+			s.Append(ui.Event{Kind: ui.KindToolResult, Tool: "write_file", Text: "wrote b.go"})
+		}
+		s.Append(ui.Event{Kind: ui.KindReasoning, Text: "initial thought "})
+		s.Draw(buf, r, th, true)
+		b.StartTimer()
+		for d := 0; d < 100; d++ {
+			s.Append(ui.Event{Kind: ui.KindReasoning, Text: "reasoning-delta-20b "})
+			s.Draw(buf, r, th, true)
+		}
+	}
+}

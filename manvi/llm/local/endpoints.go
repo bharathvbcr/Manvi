@@ -107,15 +107,17 @@ type ServedModel struct {
 //
 // A server that published no capabilities yields true, because unknown is not a
 // negative result: the MLX server says nothing about any of its models, and
-// treating silence as "cannot" would hide every model it serves. What this does
-// exclude is a model the server positively described as unable — an embedding
-// model, or a chat model served without tool support — since offering those
-// sends an operator to debug a configuration that was never the problem.
+// treating silence as "cannot" would hide every model it serves. Completion
+// models without native tool support also yield true because the local adapter
+// drives them with prompt-injected tool schemas and TextToolFallback. What this
+// does exclude is a model the server positively described as non-completion —
+// such as an embedding model — since offering those sends an operator to debug
+// a configuration that was never the problem.
 func (m ServedModel) Usable() bool {
 	if !m.CapabilitiesKnown {
 		return true
 	}
-	return m.SupportsCompletion && m.SupportsTools
+	return m.SupportsCompletion
 }
 
 // Why explains a model a scan will not recommend, and is empty for one it will.
@@ -123,10 +125,10 @@ func (m ServedModel) Why() string {
 	switch {
 	case !m.CapabilitiesKnown || m.Usable():
 		return ""
-	case !m.SupportsCompletion:
+	case m.Embedding():
 		return "embedding model — it does not generate text"
 	default:
-		return "no tool support — a coding turn cannot call a tool"
+		return "no completion support — it does not generate text"
 	}
 }
 

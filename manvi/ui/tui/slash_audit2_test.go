@@ -35,7 +35,8 @@ func TestSlashDropdownClickOnTheAlreadyHighlightedRowAcceptsIt(t *testing.T) {
 		t.Fatalf("overlay = %+v", o)
 	}
 	want, _ := o.Selected()
-	effects := a.Dispatch(ActionClick{X: o.listRect.X + 2, Y: o.listRect.Y, Button: 1})
+	listRect := o.list.Rect()
+	effects := a.Dispatch(ActionClick{X: listRect.X + 2, Y: listRect.Y, Button: 1})
 	if got := commandName(t, effects); got != want.Value {
 		t.Fatalf("the click on the highlighted row ran %q, want %q", got, want.Value)
 	}

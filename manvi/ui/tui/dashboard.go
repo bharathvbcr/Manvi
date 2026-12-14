@@ -25,12 +25,12 @@ type Dashboard struct {
 	// highlight jumps away from a keyboard user's own navigation every time
 	// the mouse moves.
 	hover int
-	// rows are the session rows as the last frame drew them, in session
-	// order. Hit-testing reads this record rather than recomputing the
+	// view records the rendered session list window and row geometry from the
+	// last frame. Hit-testing reads this record rather than recomputing the
 	// layout — two copies of the same arithmetic are how a click lands on
 	// the row beside the one under the pointer, and the recomputed copy is
 	// the one that goes stale.
-	rows    []render.Rect
+	view    viewport
 	preview dashboardPreviewCache
 }
 
@@ -77,7 +77,7 @@ func (d *Dashboard) Select(i int) { d.sel = i }
 // makes that frame a lie about the index a click would select, so the record
 // dies with the membership and the next draw rebuilds it.
 func (d *Dashboard) Invalidate() {
-	d.rows = nil
+	d.view.Reset()
 	d.hover = 0
 	d.preview = dashboardPreviewCache{}
 }
@@ -87,7 +87,7 @@ func (d *Dashboard) Invalidate() {
 // the screen it was pressed on showed; before the first frame it falls back
 // to a single step rather than doing nothing.
 func (d *Dashboard) Page(delta, n int) {
-	page := len(d.rows)
+	page := d.view.Visible()
 	if page < 1 {
 		page = 1
 	}
@@ -108,18 +108,13 @@ func (d *Dashboard) HoverAt(x, y int) bool {
 
 // HitTest maps a point to the session whose row it is on, or -1.
 //
-// It reads the rows the last frame drew rather than recomputing the layout.
-// The overflow line ("… N more") is not a row, so a click on it hits nothing
-// — when this was computed from padding arithmetic it resolved to a session
-// that had never been on screen, and a click there selected that session
-// sight unseen.
+// It reads the viewport the last frame drew rather than recomputing the
+// layout. The overflow line ("… N more") is not a row, so a click on it hits
+// nothing — when this was computed from padding arithmetic it resolved to a
+// session that had never been on screen, and a click there selected that
+// session sight unseen.
 func (d *Dashboard) HitTest(x, y int) int {
-	for i, r := range d.rows {
-		if r.Contains(x, y) {
-			return i
-		}
-	}
-	return -1
+	return d.view.HitTest(x, y)
 }
 
 // rowHeight is how many rows one session occupies.
@@ -138,7 +133,7 @@ const dashboardMinSplitWidth = 116
 func (d *Dashboard) Draw(b *render.Buffer, r render.Rect, th Theme, views []*AgentView, active string, tick int, fxOn bool) {
 	// Nothing drawn means nothing hit-testable: the record must not outlive
 	// the frame it describes.
-	d.rows = d.rows[:0]
+	d.view.Reset()
 	if r.Empty() {
 		return
 	}
@@ -206,14 +201,8 @@ func (d *Dashboard) Draw(b *render.Buffer, r render.Rect, th Theme, views []*Age
 	// opens — walks off the bottom of the list into rows nobody can see,
 	// and the overflow line stands in for sessions the dashboard exists to
 	// show.
-	visible := body.H / rowHeight
-	if visible < 1 {
-		visible = 1
-	}
-	top := 0
-	if d.sel >= visible {
-		top = d.sel - visible + 1
-	}
+	listRect := render.Rect{X: listArea.X, Y: body.Y, W: listArea.W, H: body.H}
+	top := d.view.Update(listRect, rowHeight, len(views), d.sel)
 	if top > 0 {
 		render.Styled(g.Ellipsis+" "+itoa(top)+" above", th.Subtle()).
 			DrawIn(b, render.Rect{X: body.X, Y: body.Y - 1, W: body.W, H: 1})
@@ -230,9 +219,6 @@ func (d *Dashboard) Draw(b *render.Buffer, r render.Rect, th Theme, views []*Age
 		selected := i == d.sel
 		hovered := d.hover == i+1
 		rowRect := render.Rect{X: listArea.X, Y: y, W: listArea.W, H: rowHeight}
-		// Recorded for the pointer: a click is tested against the rows as
-		// they were drawn, window offset included.
-		d.rows = append(d.rows, rowRect)
 		rowStyle := func(s render.Style) render.Style {
 			if selected {
 				return th.SelectionStyle(s)
@@ -254,7 +240,7 @@ func (d *Dashboard) Draw(b *render.Buffer, r render.Rect, th Theme, views []*Age
 		// State chip.
 		chip, chipStyle := "idle", rowStyle(render.Style{Fg: th.FgSubtle, Bg: th.Bg})
 		switch {
-		case v.Status.BusyLabel == "closing":
+		case v.Closing():
 			chip = render.Spinner(g.Spinner, tick) + " closing"
 			chipStyle = rowStyle(render.Style{Fg: th.Status(StatusWarn).Fg, Bg: th.Bg, Attrs: render.Bold})
 		case v.Approval() != nil:
@@ -350,7 +336,7 @@ func (d *Dashboard) drawPreview(b *render.Buffer, r render.Rect, th Theme, v *Ag
 
 	stateChip, stateStyle := "idle", th.Subtle()
 	switch {
-	case v.Status.BusyLabel == "closing":
+	case v.Closing():
 		stateChip, stateStyle = render.Spinner(g.Spinner, tick)+" closing", th.Status(StatusWarn).With(render.Bold)
 	case v.Approval() != nil:
 		stateChip, stateStyle = "blocked", th.Status(StatusWarn).With(render.Bold)

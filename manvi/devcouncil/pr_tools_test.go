@@ -58,4 +58,49 @@ func TestPRToolsAreRegisteredAndFailClosedOnExecute(t *testing.T) {
 	if !strings.Contains(clusterRes.Text, `"ok":true`) || !strings.Contains(clusterRes.Text, `cluster`) {
 		t.Fatalf("unexpected cluster output: %s", clusterRes.Text)
 	}
+
+	// Missing plan_hash must also fail closed without invoking any external binary.
+	t.Setenv(prWorktreeEnvBinary, filepath.Join(t.TempDir(), "does-not-exist"))
+	noHash := f.call("devcouncil_pr_execute", map[string]any{
+		"plan_hash":        "",
+		"approval_receipt": "rcpt-1",
+	})
+	if noHash.IsError {
+		t.Fatalf("expected structured refusal for missing plan_hash, got tool error: %s", noHash.Text)
+	}
+	if !strings.Contains(noHash.Text, `"missing_plan_hash"`) {
+		t.Fatalf("expected missing_plan_hash refusal, got: %s", noHash.Text)
+	}
+
+	// Verify sync, plan, and execute pass the exact CLI arguments expected by `waylode-worktree pr`.
+	t.Setenv(prWorktreeEnvBinary, script)
+	syncRes := f.call("devcouncil_pr_sync", map[string]any{
+		"remote":     "origin",
+		"pr_numbers": []int{1, 2},
+		"offline":    true,
+	})
+	if syncRes.IsError || !strings.Contains(syncRes.Text, "pr sync --remote origin --pr 1,2 --offline") {
+		t.Fatalf("unexpected sync delegation: err=%v text=%s", syncRes.IsError, syncRes.Text)
+	}
+	planRes := f.call("devcouncil_pr_plan", map[string]any{
+		"base_ref":        "main",
+		"merge_method":    "squash",
+		"delete_branch":   true,
+		"locked_branches": []string{"release/v1"},
+	})
+	if planRes.IsError || !strings.Contains(planRes.Text, "pr dry-run --base main --method squash --delete-branch --locked-branch release/v1") {
+		t.Fatalf("unexpected plan delegation: err=%v text=%s", planRes.IsError, planRes.Text)
+	}
+	execRes := f.call("devcouncil_pr_execute", map[string]any{
+		"plan_hash":           strings.Repeat("a", 64),
+		"approval_receipt":    "rcpt-42",
+		"approved_by":         "owner",
+		"base_ref":            "main",
+		"merge_method":        "rebase",
+		"expected_head_shas":  []string{"1=" + strings.Repeat("b", 40)},
+		"rate_limit_delay_ms": 100,
+	})
+	if execRes.IsError || !strings.Contains(execRes.Text, "pr apply --plan-hash ") || !strings.Contains(execRes.Text, "--approval-receipt rcpt-42") {
+		t.Fatalf("unexpected execute delegation: err=%v text=%s", execRes.IsError, execRes.Text)
+	}
 }

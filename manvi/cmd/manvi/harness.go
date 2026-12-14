@@ -194,7 +194,7 @@ func buildMCP(reg *flags.Registry, root string) (*mcp.Manager, error) {
 	// its ctx; servers connect lazily, later, on their own contexts. The three
 	// callers that reach here holding a ctx say so with a nolint:contextcheck
 	// that is only true while that stays the case.
-	if err := mgr.Discover(context.Background(), mcp.ConfigSource{
+	if err := mgr.Discover(context.Background(), mcp.ConfigSource{ //nolint:gocritic // mcp.Manager.Discover reads local config only and never inspects ctx
 		Path:     path,
 		Declared: pathOrigin != flags.OriginDefault,
 	}); err != nil {
@@ -430,7 +430,7 @@ func payloadPreview(s string) string {
 //
 // The scrubber is passed in for the same reason: a session's is armed from the
 // credentials that session resolved.
-func callTool(out io.Writer, notes io.Writer, scrubber *credentials.Scrubber, pipeline *tools.Registry, args []string) error {
+func callTool(ctx context.Context, out io.Writer, notes io.Writer, scrubber *credentials.Scrubber, pipeline *tools.Registry, args []string) error {
 	if len(args) == 0 {
 		return errors.New(toolUsage)
 	}
@@ -446,7 +446,7 @@ func callTool(out io.Writer, notes io.Writer, scrubber *credentials.Scrubber, pi
 		return err
 	}
 
-	result := pipeline.Run(context.Background(), tools.Call{
+	result := pipeline.Run(ctx, tools.Call{
 		ID: "cli", Name: args[0], Arguments: json.RawMessage(payload),
 	})
 
