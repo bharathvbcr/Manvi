@@ -75,3 +75,43 @@ func TestTheShellAllowlistNamesNoProviderCredential(t *testing.T) {
 		}
 	}
 }
+
+func TestSanitizedEnvPreservesWaylodeLeaseShimOnPATH(t *testing.T) {
+	shimDir := filepath.Join(t.TempDir(), "lease-bin")
+	t.Setenv("WAYLODE_LEASE_BIN", shimDir)
+	t.Setenv("PATH", "/usr/bin"+string(os.PathListSeparator)+"/bin")
+	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-should-not-leak")
+
+	env := sanitizedEnv("/tmp")
+	var gotPath, gotLeaseBin string
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "PATH=") {
+			gotPath = strings.TrimPrefix(kv, "PATH=")
+		}
+		if strings.HasPrefix(kv, "WAYLODE_LEASE_BIN=") {
+			gotLeaseBin = strings.TrimPrefix(kv, "WAYLODE_LEASE_BIN=")
+		}
+		if strings.HasPrefix(kv, "ANTHROPIC_API_KEY=") {
+			t.Fatalf("credential leaked into sanitizedEnv: %s", kv)
+		}
+	}
+	if gotLeaseBin != shimDir {
+		t.Fatalf("WAYLODE_LEASE_BIN = %q, want %q", gotLeaseBin, shimDir)
+	}
+	parts := filepath.SplitList(gotPath)
+	if len(parts) == 0 || parts[0] != shimDir {
+		t.Fatalf("PATH = %q, want %q prepended first", gotPath, shimDir)
+	}
+
+	// If shimDir is already on PATH, sanitizedEnv must preserve it without duplicating it.
+	t.Setenv("PATH", shimDir+string(os.PathListSeparator)+"/usr/bin")
+	env2 := sanitizedEnv("/tmp")
+	for _, kv := range env2 {
+		if strings.HasPrefix(kv, "PATH=") {
+			got := strings.TrimPrefix(kv, "PATH=")
+			if strings.Count(got, shimDir) != 1 {
+				t.Fatalf("PATH duplicated shimDir: %q", got)
+			}
+		}
+	}
+}
