@@ -327,5 +327,5 @@ func (m HarnessModule) Configure(r *Router) error {
 	if err := m.Resolver.check(); err != nil {
 		return err
 	}
-	return r.Register(OpHarnessResolve, m.Resolver.resolve)
+	return RegisterTypedRaw[HarnessResolveParams, HarnessResolveResult](r, OpHarnessResolve, m.Resolver.resolve)
 }

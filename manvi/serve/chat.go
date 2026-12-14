@@ -741,13 +741,9 @@ type ForgetResult struct {
 // It exists because the alternative is a table that only grows: a long-running
 // desktop app opens and closes conversations all day, and a compaction ledger
 // per closed tab is a leak with a slow fuse.
-func (s *Server) forget(raw json.RawMessage) (any, *Error) {
-	var p ForgetParams
-	if err := json.Unmarshal(raw, &p); err != nil {
-		return nil, badRequest("chat.forget params: %v", err)
-	}
+func (s *Server) forget(p ForgetParams) (ForgetResult, *Error) {
 	if p.SessionID == "" {
-		return nil, badRequest("chat.forget requires a session_id")
+		return ForgetResult{}, badRequest("chat.forget requires a session_id")
 	}
 	s.chat.drop(p.SessionID)
 	return ForgetResult{Forgotten: true}, nil

@@ -48,20 +48,16 @@ type PRModule struct {
 }
 
 func (m PRModule) Configure(r *Router) error {
-	for _, entry := range []struct {
-		op string
-		fn Handler
-	}{
-		{OpPRSync, m.sync},
-		{OpPRCluster, m.cluster},
-		{OpPRPlan, m.plan},
-		{OpPRExecute, m.execute},
-	} {
-		if err := r.Register(entry.op, entry.fn); err != nil {
-			return err
-		}
+	if err := RegisterTypedRaw[PRSyncParams, PRCommandResult](r, OpPRSync, m.sync); err != nil {
+		return err
 	}
-	return nil
+	if err := RegisterTypedRaw[PRClusterParams, PRCommandResult](r, OpPRCluster, m.cluster); err != nil {
+		return err
+	}
+	if err := RegisterTypedRaw[PRPlanParams, PRCommandResult](r, OpPRPlan, m.plan); err != nil {
+		return err
+	}
+	return RegisterTypedRaw[PRExecuteParams, PRCommandResult](r, OpPRExecute, m.execute)
 }
 
 // PRSyncParams are the wire parameters for `pr.sync`.
