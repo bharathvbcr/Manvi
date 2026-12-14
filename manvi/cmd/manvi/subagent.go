@@ -956,6 +956,17 @@ func surfaceDeadEnds(parent *tools.Registry, floor, narrowed *tools.Registry) []
 type subAgentMeter struct {
 	mu      sync.Mutex
 	byModel map[string]devcouncil.SubAgentUsage
+	onAdd   func()
+}
+
+// SetObserver installs a callback invoked whenever a sub-agent records spend.
+func (m *subAgentMeter) SetObserver(fn func()) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.onAdd = fn
+	m.mu.Unlock()
 }
 
 func (m *subAgentMeter) add(u devcouncil.SubAgentUsage) {
@@ -963,7 +974,6 @@ func (m *subAgentMeter) add(u devcouncil.SubAgentUsage) {
 		return
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.byModel == nil {
 		m.byModel = map[string]devcouncil.SubAgentUsage{}
 	}
@@ -971,6 +981,11 @@ func (m *subAgentMeter) add(u devcouncil.SubAgentUsage) {
 	total.Model = u.Model
 	total.Add(u)
 	m.byModel[u.Model] = total
+	cb := m.onAdd
+	m.mu.Unlock()
+	if cb != nil && u.Any() {
+		cb()
+	}
 }
 
 // Total returns what the children of this run have spent so far, across every

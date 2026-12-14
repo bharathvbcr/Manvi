@@ -83,6 +83,17 @@ type AgentView struct {
 	now func() time.Time
 	// err is the last turn error, shown until the next turn starts.
 	err string
+
+	// committedIn/committedOut hold authoritative token totals from completed
+	// turns; liveIn/liveOut hold cumulative in-turn totals posted via
+	// ActionLiveUsage. Status.InputTokens and Status.OutputTokens are always
+	// committed + live so the status bar and sparkline update live mid-turn
+	// without double-counting when KindUsage arrives.
+	committedIn        int
+	committedOut       int
+	liveIn             int
+	liveOut            int
+	turnUsageCommitted bool
 }
 
 // compactionWaitGrace suppresses stall warnings during local KV cache
@@ -119,6 +130,44 @@ func (v *AgentView) waitTabPhase() string {
 		}
 		return phaseWorking
 	}
+}
+
+func (v *AgentView) syncTokenStatus() {
+	v.Status.InputTokens = v.committedIn + v.liveIn
+	v.Status.OutputTokens = v.committedOut + v.liveOut
+}
+
+// BeginTurnUsage resets per-turn live token counters at the start of a turn.
+func (v *AgentView) BeginTurnUsage() {
+	v.liveIn = 0
+	v.liveOut = 0
+	v.turnUsageCommitted = false
+	v.syncTokenStatus()
+}
+
+// ApplyLiveUsage folds cumulative in-turn token spend into the view. Values
+// are guarded monotonically so Status.OutputTokens never decreases mid-turn.
+func (v *AgentView) ApplyLiveUsage(inputTokens, outputTokens int) {
+	if inputTokens > v.liveIn {
+		v.liveIn = inputTokens
+	}
+	if outputTokens > v.liveOut {
+		v.liveOut = outputTokens
+	}
+	v.syncTokenStatus()
+}
+
+// EndTurnUsage folds any remaining in-turn live totals into committed totals
+// only if no authoritative KindUsage arrived for the turn.
+func (v *AgentView) EndTurnUsage() {
+	if !v.turnUsageCommitted && (v.liveIn > 0 || v.liveOut > 0) {
+		v.committedIn += v.liveIn
+		v.committedOut += v.liveOut
+	}
+	v.liveIn = 0
+	v.liveOut = 0
+	v.turnUsageCommitted = false
+	v.syncTokenStatus()
 }
 
 // NewAgentView builds an empty session view.
@@ -209,12 +258,14 @@ func (v *AgentView) Apply(ev ui.Event) {
 			v.Status.Model = ev.Model
 		}
 	case ui.KindUsage:
-		v.Status.InputTokens += ev.InputTokens
-		v.Status.OutputTokens += ev.OutputTokens
+		v.committedIn += ev.InputTokens
+		v.committedOut += ev.OutputTokens
+		v.liveIn = 0
+		v.liveOut = 0
+		v.turnUsageCommitted = true
+		v.syncTokenStatus()
 	case ui.KindLease:
-		if ev.TaskID != "" {
-			v.Status.TaskID = ev.TaskID
-		}
+		v.Status.TaskID = ev.TaskID
 	case ui.KindError:
 		v.clearWait()
 		v.err = ev.Text
