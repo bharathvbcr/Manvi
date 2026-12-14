@@ -1378,7 +1378,8 @@ func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRR
 		if c.Path == "" || checkPRReviewRepoPath(c.Path) != nil {
 			continue
 		}
-		if len(params.AutoFix.AllowPaths) > 0 && !slices.Contains(params.AutoFix.AllowPaths, c.Path) {
+		// Compared after normalising, so "./a.go" in AllowPaths names a.go.
+		if !autoFixPathAllowed(c.Path, params.AutoFix.AllowPaths, c.Path) {
 			continue
 		}
 		target = c
@@ -1550,7 +1551,7 @@ type worktreeChange struct {
 }
 
 func gitWorktreeStatus(ctx context.Context, wtDir string) ([]worktreeChange, error) {
-	out, err := scanGit(ctx, wtDir, "status", "--porcelain=v1", "-z", "--untracked-files=all")
+	out, err := scanGit(ctx, wtDir, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching")
 	if err != nil {
 		return nil, err
 	}
@@ -1571,6 +1572,10 @@ func gitWorktreeStatus(ctx context.Context, wtDir string) ([]worktreeChange, err
 		path := string(rec[3:])
 		switch {
 		case x == '?' && y == '?':
+			changes = append(changes, worktreeChange{Path: path, Op: dc.OpCreate, Untracked: true})
+		case x == '!' && y == '!':
+			// An ignored file the patch created is as unexamined as an
+			// untracked one: the worktree was clean before the apply.
 			changes = append(changes, worktreeChange{Path: path, Op: dc.OpCreate, Untracked: true})
 		case x == 'R' || y == 'R' || x == 'C' || y == 'C':
 			// In porcelain=v1 -z, renames/copies emit XY <to>\0<from>\0.
@@ -1594,27 +1599,6 @@ func gitWorktreeStatus(ctx context.Context, wtDir string) ([]worktreeChange, err
 		}
 	}
 	return changes, nil
-}
-
-func gitWorktreeModifiedFiles(ctx context.Context, wtDir string) ([]string, error) {
-	changes, err := gitWorktreeStatus(ctx, wtDir)
-	if err != nil {
-		return nil, err
-	}
-	seen := make(map[string]struct{}, len(changes))
-	files := make([]string, 0, len(changes))
-	for _, ch := range changes {
-		if ch.Path == "" {
-			continue
-		}
-		if _, ok := seen[ch.Path]; ok {
-			continue
-		}
-		seen[ch.Path] = struct{}{}
-		files = append(files, ch.Path)
-	}
-	slices.Sort(files)
-	return files, nil
 }
 
 type parsedDiffFile struct {
@@ -2083,9 +2067,19 @@ func validateAutoFixDiffFiles(wtDir string, parsed []parsedDiffFile, task *dc.Ta
 			}
 			return nil, fmt.Errorf("rename from %q to %q is not permitted in auto-fix patches", f.SourcePath, f.DestPath)
 		}
+		if f.Op == dc.OpDelete {
+			// A fix edits code; it never removes a file, even an allowed one.
+			return nil, fmt.Errorf("deleting %q is not permitted in auto-fix patches", f.SourcePath)
+		}
 		for _, p := range []string{f.SourcePath, f.DestPath} {
 			if p == "" {
 				continue
+			}
+			// Approved paths become `git apply --include` patterns, which git
+			// matches as wildcards: a `*` in a path would let the patch reach
+			// files nobody approved.
+			if strings.ContainsAny(p, `*?[]\`) {
+				return nil, fmt.Errorf("path %q holds a wildcard character, which auto-fix does not accept", p)
 			}
 			if !autoFixPathAllowed(p, allowPaths, targetPath) {
 				// Still run policy gate so hard-rule denials take precedence when applicable.
@@ -2122,6 +2116,9 @@ func validateAutoFixWorktreeChanges(wtDir string, changes []worktreeChange, task
 		}
 		if ch.Untracked {
 			return nil, fmt.Errorf("untracked file %q appeared in auto-fix worktree", ch.Path)
+		}
+		if ch.Op == dc.OpDelete {
+			return nil, fmt.Errorf("auto-fix worktree deleted %q", ch.Path)
 		}
 		if !autoFixPathAllowed(ch.Path, allowPaths, targetPath) {
 			return nil, fmt.Errorf("worktree modified disallowed path %q", ch.Path)

@@ -772,6 +772,31 @@ func TestPRReviewAutoFixRejectsSymlinkAndBinaryPatches(t *testing.T) {
 				"+b\n",
 			wantSubstr: "malformed",
 		},
+		{
+			name: "deleting the allowed file",
+			patch: "" +
+				"diff --git a/a.go b/a.go\n" +
+				"deleted file mode 100644\n" +
+				"--- a/a.go\n" +
+				"+++ /dev/null\n" +
+				"@@ -1,3 +0,0 @@\n" +
+				"-package main\n" +
+				"-\n" +
+				"-func A() int { return 10 }\n",
+			wantSubstr: "deleting",
+		},
+		{
+			name: "wildcard path that git apply would expand",
+			patch: "" +
+				"--- a/*.go\n" +
+				"+++ b/*.go\n" +
+				"@@ -1,3 +1,3 @@\n" +
+				" package main\n" +
+				" \n" +
+				"-func A() int { return 10 }\n" +
+				"+func A() int { return 42 }\n",
+			wantSubstr: "wildcard",
+		},
 	}
 
 	for _, tc := range cases {
@@ -823,7 +848,7 @@ func TestPRReviewAutoFixFailsClosedWithoutVerifier(t *testing.T) {
 	}
 }
 
-func TestGitWorktreeModifiedFilesDetectsTrackedUntrackedDeletesAndRenames(t *testing.T) {
+func TestGitWorktreeStatusDetectsTrackedUntrackedIgnoredDeletesAndRenames(t *testing.T) {
 	repoDir, _, _, _ := makeTestGitRepo(t)
 
 	// 1. Modify tracked file a.go.
@@ -848,13 +873,57 @@ func TestGitWorktreeModifiedFilesDetectsTrackedUntrackedDeletesAndRenames(t *tes
 		t.Fatal(err)
 	}
 
-	got, err := gitWorktreeModifiedFiles(context.Background(), repoDir)
-	if err != nil {
-		t.Fatalf("gitWorktreeModifiedFiles: %v", err)
+	// 4. An ignored file: the audit must see it, or a patch could plant one.
+	exclude := filepath.Join(repoDir, ".git", "info", "exclude")
+	if err := os.WriteFile(exclude, []byte("*.log\n"), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	want := []string{".github/workflows/evil.yml", "a.go", "b.go", "b_renamed.go", "new_untracked.go"}
+	if err := os.WriteFile(filepath.Join(repoDir, "debug.log"), []byte("x\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	got, untracked := worktreeStatusPaths(t, repoDir)
+	want := []string{".github/workflows/evil.yml", "a.go", "b.go", "b_renamed.go", "debug.log", "new_untracked.go"}
 	if !slices.Equal(got, want) {
-		t.Fatalf("gitWorktreeModifiedFiles = %v, want %v", got, want)
+		t.Fatalf("gitWorktreeStatus paths = %v, want %v", got, want)
+	}
+	if wantNew := []string{".github/workflows/evil.yml", "debug.log", "new_untracked.go"}; !slices.Equal(untracked, wantNew) {
+		t.Fatalf("untracked or ignored = %v, want %v", untracked, wantNew)
+	}
+}
+
+// worktreeStatusPaths is every path gitWorktreeStatus reports in dir, sorted
+// and once each, and separately those it reports as untracked or ignored.
+func worktreeStatusPaths(t *testing.T, dir string) (all, untracked []string) {
+	t.Helper()
+	changes, err := gitWorktreeStatus(context.Background(), dir)
+	if err != nil {
+		t.Fatalf("gitWorktreeStatus: %v", err)
+	}
+	for _, ch := range changes {
+		if !slices.Contains(all, ch.Path) {
+			all = append(all, ch.Path)
+		}
+		if ch.Untracked {
+			untracked = append(untracked, ch.Path)
+		}
+	}
+	slices.Sort(all)
+	slices.Sort(untracked)
+	return all, untracked
+}
+
+// An allowlist entry is a path, not a spelling: "./a.go" names a.go, both
+// when the target is chosen and when the patch is checked.
+func TestPRReviewAutoFixAllowPathsAreNormalised(t *testing.T) {
+	repoDir, baseSHA, head1SHA, _ := makeTestGitRepo(t)
+	validPatch := "--- a/a.go\n+++ b/a.go\n@@ -1,3 +1,3 @@\n package main\n \n-func A() int { return 10 }\n+func A() int { return 42 }\n"
+	res, checker := runAutoFixScenario(t, repoDir, baseSHA, head1SHA, "a.go", validPatch, []string{"./a.go"}, true)
+	if res.AutoFix == nil || !res.AutoFix.Verified || !checker.called {
+		t.Fatalf("auto_fix = %+v (verifier called: %v), want a verified fix of a.go", res.AutoFix, checker.called)
+	}
+	if !slices.Equal(res.AutoFix.FilesChanged, []string{"a.go"}) {
+		t.Fatalf("files_changed = %v, want [a.go]", res.AutoFix.FilesChanged)
 	}
 }
 
@@ -886,10 +955,7 @@ func TestApplyGitPatchRequiresIncludePathsAndEnforcesScope(t *testing.T) {
 	if err := applyGitPatch(context.Background(), repoDir, patch, []string{"a.go"}); err != nil {
 		t.Fatalf("applyGitPatch with include=[a.go]: %v", err)
 	}
-	got, err := gitWorktreeModifiedFiles(context.Background(), repoDir)
-	if err != nil {
-		t.Fatalf("gitWorktreeModifiedFiles: %v", err)
-	}
+	got, _ := worktreeStatusPaths(t, repoDir)
 	if !slices.Equal(got, []string{"a.go"}) {
 		t.Fatalf("modified files = %v, want [a.go]", got)
 	}
