@@ -179,9 +179,12 @@ type Event struct {
 	// A step.usage event also carries the rest of the step's usage. Its
 	// UnpricedSteps is 1 when no price table covered the step and 0 when one
 	// did, so CostNanoUSD is the step's charge only when that is 0.
-	ReasoningTokens  int `json:"reasoning_tokens,omitempty"`
-	CacheReadTokens  int `json:"cache_read_tokens,omitempty"`
-	CacheWriteTokens int `json:"cache_write_tokens,omitempty"`
+	ReasoningTokens       int     `json:"reasoning_tokens,omitempty"`
+	CacheReadTokens       int     `json:"cache_read_tokens,omitempty"`
+	CacheWriteTokens      int     `json:"cache_write_tokens,omitempty"`
+	PromptEvalMS          float64 `json:"prompt_eval_ms,omitempty"`
+	PromptTokensPerSecond float64 `json:"prompt_tokens_per_second,omitempty"`
+	OutputTokensPerSecond float64 `json:"output_tokens_per_second,omitempty"`
 	// NoResponse marks a step.usage for a step that ended without a response,
 	// whose zero usage is not an unpriced step's: its UnpricedSteps stays 0.
 	NoResponse bool `json:"no_response,omitempty"`

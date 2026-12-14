@@ -1,0 +1,8 @@
+{
+  "name": "state_replay",
+  "description": "Fix idempotent event deduplication, (seq, event_id) ordering, and snapshot state reset after inspecting a large trace dump.",
+  "inspect_command": "python3 dump_trace.py",
+  "target_file": "replay.py",
+  "visible_test": "python3 test_basic.py",
+  "hidden_test": "hidden_test.py"
+}

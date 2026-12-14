@@ -1,0 +1,8 @@
+{
+  "name": "log_aggregator",
+  "description": "Fix request-id retry deduplication and nearest-rank p95 latency calculation after inspecting a large service log dump.",
+  "inspect_command": "python3 inspect_logs.py",
+  "target_file": "aggregator.py",
+  "visible_test": "python3 test_basic.py",
+  "hidden_test": "hidden_test.py"
+}

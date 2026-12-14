@@ -1,0 +1,8 @@
+{
+  "name": "config_merger",
+  "description": "Fix recursive dict merging, input immutability, and !delete tombstones after inspecting a large layered config dump.",
+  "inspect_command": "python3 dump_configs.py",
+  "target_file": "merger.py",
+  "visible_test": "python3 test_basic.py",
+  "hidden_test": "hidden_test.py"
+}

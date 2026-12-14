@@ -2,6 +2,7 @@ package ui
 
 import (
 	"encoding/json"
+	"math"
 	"strings"
 	"testing"
 
@@ -418,6 +419,67 @@ func TestStepEndProjectsSettledChargeAndAttribution(t *testing.T) {
 	if ev.SettledCostNanoUSD != 77_750_000 || ev.PricingSource != "manvi_budget" ||
 		ev.WebSearchRequests != 2 || ev.TaskID != "task-42" || ev.UnpricedSteps != 0 {
 		t.Fatalf("projected step usage = %+v, want settled=77750000 source=manvi_budget searches=2 task=task-42", ev)
+	}
+}
+
+func TestStepEndProjectsPrefillAndThroughputTelemetry(t *testing.T) {
+	got := Project(record(t, session.StepEnd, session.StepEndData{
+		Usage: llm.Usage{
+			InputTokens:           14_738,
+			OutputTokens:          42,
+			CacheReadTokens:       14_722,
+			PromptEvalMS:          1_480.5,
+			PromptTokensPerSecond: 122.6,
+			OutputTokensPerSecond: 25.87,
+		},
+	}))
+	if len(got) != 1 || got[0].Kind != KindStepUsage {
+		t.Fatalf("got %#v", got)
+	}
+	raw, err := json.Marshal(got[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wire map[string]any
+	if err := json.Unmarshal(raw, &wire); err != nil {
+		t.Fatal(err)
+	}
+	for key, want := range map[string]float64{
+		"cache_read_tokens":        14_722,
+		"prompt_eval_ms":           1_480.5,
+		"prompt_tokens_per_second": 122.6,
+		"output_tokens_per_second": 25.87,
+	} {
+		v, ok := wire[key].(float64)
+		if !ok || v != want {
+			t.Errorf("wire[%q] = %#v, want %v (full=%s)", key, wire[key], want, raw)
+		}
+	}
+
+	// Unreported (zero) and negative timings must be omitted via omitempty.
+	empty := Project(record(t, session.StepEnd, session.StepEndData{
+		Usage: llm.Usage{
+			InputTokens:           100,
+			OutputTokens:          10,
+			PromptEvalMS:          0,
+			PromptTokensPerSecond: -5,
+			OutputTokensPerSecond: 0,
+		},
+	}))
+	if len(empty) != 1 || empty[0].Kind != KindStepUsage {
+		t.Fatalf("empty got %#v", empty)
+	}
+	emptyRaw, err := json.Marshal(empty[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"cache_read_tokens", "prompt_eval_ms", "prompt_tokens_per_second", "output_tokens_per_second"} {
+		if strings.Contains(string(emptyRaw), key) {
+			t.Errorf("empty step.usage unexpectedly serialized %q: %s", key, emptyRaw)
+		}
+	}
+	if finitePositive(math.NaN()) != 0 || finitePositive(math.Inf(1)) != 0 || finitePositive(math.Inf(-1)) != 0 {
+		t.Error("finitePositive must reject NaN and Inf")
 	}
 }
 

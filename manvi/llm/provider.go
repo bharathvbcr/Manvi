@@ -263,6 +263,10 @@ type Usage struct {
 	// re-prefilling the whole conversation every step.
 	OutputTokensPerSecond float64 `json:"output_tokens_per_second,omitempty"`
 	PromptTokensPerSecond float64 `json:"prompt_tokens_per_second,omitempty"`
+	// PromptEvalMS is the server-reported prompt prefill duration in
+	// milliseconds, when reported (from llama.cpp/MLX timings.prompt_ms or
+	// Ollama prompt_eval_duration). Zero means the server did not report it.
+	PromptEvalMS float64 `json:"prompt_eval_ms,omitempty"`
 }
 
 // CacheReuse reports the fraction of the prompt served from the server's prefix
