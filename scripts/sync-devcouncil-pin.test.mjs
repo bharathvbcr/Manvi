@@ -67,7 +67,9 @@ describe("Manvi sync-devcouncil-pin", () => {
         readFileSync(path.join(REPO_ROOT, "scripts", "install.sh"), "utf8"),
       );
 
-      const manifest = sampleManifest();
+      // A commit that is never the committed pin, so the sync always has a
+      // line to move whatever scripts/module-pins.txt currently pins.
+      const manifest = sampleManifest({ commit: "0123456789abcdef0123456789abcdef01234567" });
       const res = applyPinSync({ root: dir, manifest });
       assert.deepEqual(res.updated, ["scripts/module-pins.txt", "scripts/install.sh"]);
 
@@ -89,5 +91,22 @@ describe("Manvi sync-devcouncil-pin", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("keeps manvi/go.mod on the synced commit in the pin-sync workflow", () => {
+    // manvi/go.mod requires DevCouncil at a pseudo-version naming the pinned
+    // commit (check-release.mjs goModPinProblems). A sync that moved only
+    // scripts/module-pins.txt would open a PR that fails the release gate, so
+    // the workflow must move the Go requirement with it and check the pair.
+    const wf = readFileSync(path.join(REPO_ROOT, ".github", "workflows", "sync-devcouncil-pin.yml"), "utf8");
+    assert.match(wf, /actions\/setup-go@[0-9a-f]{40}/, "workflow must set up Go from a pinned action");
+    assert.match(
+      wf,
+      /go -C manvi get "github\.com\/bharathvbcr\/DevCouncil\/backend\/go_orchestrator@\$\{?commit\}?"/,
+      "workflow must move the DevCouncil Go requirement to the synced commit",
+    );
+    assert.match(wf, /go -C manvi mod tidy/, "workflow must tidy manvi/go.mod after the move");
+    assert.match(wf, /goModPinProblems/, "workflow must check manvi/go.mod against scripts/module-pins.txt");
+    assert.match(wf, /git add scripts\/module-pins\.txt scripts\/install\.sh manvi\/go\.mod manvi\/go\.sum/);
   });
 });

@@ -34,6 +34,13 @@ jobs:
         with:
           persist-credentials: false
 
+      # manvi/go.mod requires DevCouncil at a pseudo-version naming the pinned
+      # commit, so the Go requirement moves with scripts/module-pins.txt.
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: manvi/go.mod
+          cache: false
+
       - name: Setup Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -61,6 +68,24 @@ jobs:
             echo "commit=${commit}"
           } >> "$GITHUB_OUTPUT"
 
+      - name: Move the DevCouncil Go requirement to the synced commit
+        shell: bash
+        env:
+          commit: ${{ steps.sync.outputs.commit }}
+        run: |
+          set -euo pipefail
+          case "$commit" in
+            *[!0-9a-f]*|"") echo "ERROR: invalid commit: $commit" >&2; exit 1 ;;
+          esac
+          [ "${#commit}" -eq 40 ] || { echo "ERROR: commit is not 40 hex characters: $commit" >&2; exit 1; }
+          go -C manvi get "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator@${commit}"
+          go -C manvi mod tidy
+          node --input-type=module -e '
+            import { goModPinProblems } from "./scripts/check-release.mjs";
+            const problems = goModPinProblems(process.cwd());
+            if (problems.length) { console.error(problems.join("\n")); process.exit(1); }
+          '
+
       - name: Verify pin-sync tests
         run: node --test scripts/sync-devcouncil-pin.test.mjs
 
@@ -76,7 +101,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -B "$branch"
-          git add scripts/module-pins.txt scripts/install.sh
+          git add scripts/module-pins.txt scripts/install.sh manvi/go.mod manvi/go.sum
           if git diff --cached --quiet; then
             echo "Pins already match ${RELEASE_TAG}; nothing to open."
             exit 0
@@ -90,6 +115,8 @@ jobs:
           - Verified \`release-compat.json\` metadata and SHA-256 digests
           - Updated DevCouncil commit in \`scripts/module-pins.txt\`
           - Updated pinned \`DEVCOUNCIL_RELEASE_TAG\` in \`scripts/install.sh\`
+          - Moved the DevCouncil requirement in \`manvi/go.mod\` / \`go.sum\` to the same commit
+          - Not done here: re-read the workbench/dc-store schema at the pin (\`manvi/internal/contract/docs_pins_test.go\`), re-vendor \`contracts/\`, and run the live-contract tests
           EOF
           )
           if gh pr view "$branch" >/dev/null 2>&1; then
