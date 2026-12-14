@@ -72,6 +72,14 @@ func readRefusalAt(root, rel string) string {
 	case policy.ReadOutsideRoot:
 		return ruleOutsideRoot
 	case policy.ReadSecretPath:
+		// DevCouncil's ClassifyRead also reports hard-linked aliases of secret
+		// paths as ReadSecretPath. Preserve Manvi's path.aliased_read rule (and
+		// its hard-link remedy text) when the path's own name is not a secret
+		// spelling and it is an aliased regular file, keeping readRefusalAt
+		// consistent with candidateRefusals and withholdDiff.
+		if !policy.SecretPathSpelling(rel) && len(aliasedPaths(root, []string{rel})) > 0 {
+			return ruleAliasedRead
+		}
 		return string(policy.RuleSecretRead)
 	}
 	if len(aliasedPaths(root, []string{rel})) > 0 {

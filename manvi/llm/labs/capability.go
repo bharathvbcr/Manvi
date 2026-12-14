@@ -9,9 +9,16 @@
 package labs
 
 import (
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
 )
+
+func init() {
+	if err := flags.DeclareRuntimeEnv(SocketEnvVar, TokenEnvVar); err != nil {
+		panic(err)
+	}
+}
 
 // Name is the adapter's stable provider identifier.
 const Name = "labs-vm"

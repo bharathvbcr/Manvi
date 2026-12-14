@@ -428,11 +428,13 @@ func TestExecCommandBlocksChainedDeleteAfterCommandGrant(t *testing.T) {
 	if len(approver.asked) != 1 {
 		t.Fatalf("approver asked %d times, want 1: %#v", len(approver.asked), approver.asked)
 	}
-	// The pinned Gate.EvaluateCommand judges redirect/argument write targets
-	// even when the command itself is soft-refused, so the one question the
-	// human is asked already names the write half (scope.operation).
-	if approver.asked[0].Rule != string(policy.RuleOperation) {
-		t.Fatalf("approver asked about %q, want %q", approver.asked[0].Rule, policy.RuleOperation)
+	// The pinned Gate.EvaluateCommand settles soft command denials before soft
+	// redirect/argument refusals (DevCouncil 9b8a5172), so the human is asked
+	// about command.not_allowed first, and that grant does not clear the write
+	// half: post-escalation EvaluateRedirectsOpsInRoot refuses with
+	// scope.operation.
+	if approver.asked[0].Rule != string(policy.RuleCommandNotAllowed) {
+		t.Fatalf("approver asked about %q, want %q", approver.asked[0].Rule, policy.RuleCommandNotAllowed)
 	}
 	if res.Rule != string(policy.RuleOperation) {
 		t.Fatalf("post-escalation refusal rule = %q, want %q (text: %s)", res.Rule, policy.RuleOperation, res.Text)
