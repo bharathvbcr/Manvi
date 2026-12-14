@@ -491,6 +491,96 @@ func TestWriteImpactAppendsAdvisoryWritersCaveatWhenSupported(t *testing.T) {
 	}
 }
 
+func TestWriteImpactSkipsRepeatedHelpProbesOnOlderBinary(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses #!/bin/sh stub")
+	}
+	f := newFixture(t)
+	checkedOut(t, f)
+	dir := t.TempDir()
+	helpLog := filepath.Join(dir, "help.log")
+	bin := filepath.Join(dir, "devmap-old-writers")
+	statusJSON := statusDoc(8, true) // omits writers from capabilities
+	script := "#!/bin/sh\n" +
+		"if [ \"$1\" = \"status\" ] || [ \"$2\" = \"status\" ]; then printf '%s\\n' '" + statusJSON + "'; exit 0; fi\n" +
+		"if [ \"$2\" = \"--help\" ]; then echo \"$1\" >> " + helpLog + "; echo \"error: unrecognized subcommand '$1'\" >&2; exit 2; fi\n" +
+		"if [ \"$1\" = \"--json\" ] && [ \"$2\" = \"impact\" ]; then printf '%s\\n' '" + impactTwoCallers + "'; exit 0; fi\n" +
+		"exit 2\n"
+	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil { // #nosec G306 -- test executable
+		t.Fatal(err)
+	}
+	client := devmap.New(bin, f.root)
+
+	for i := 0; i < 3; i++ {
+		line, gen := writeImpactLine(context.Background(), client, "src/calc.go")
+		if gen != 8 || !strings.Contains(line, "2 caller(s) of src/calc.go") || !strings.Contains(line, "writers unverified") {
+			t.Fatalf("call %d: unexpected line=%q gen=%d", i, line, gen)
+		}
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatalf("open temp root: %v", err)
+	}
+	defer func() { _ = root.Close() }()
+	raw, err := root.ReadFile("help.log")
+	if err != nil {
+		t.Fatalf("read helpLog: %v", err)
+	}
+	probes := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(probes) != 1 || probes[0] != "writers" {
+		t.Fatalf("expected exactly 1 --help probe for older binary across 3 writes, got %d: %v", len(probes), probes)
+	}
+}
+
+func TestWriteImpactEmptyWritersWithPartialOrUnrecordedIsNeverSilent(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses #!/bin/sh stub")
+	}
+	cases := []struct {
+		name    string
+		payload string
+		want    string
+	}{
+		{
+			name:    "truncated true",
+			payload: `{"writers":[],"writer_count":0,"truncated":true,"walk_incomplete":false,"unrecorded_sites":0}`,
+			want:    "writer check partial",
+		},
+		{
+			name:    "walk_incomplete true",
+			payload: `{"writers":[],"writer_count":0,"truncated":false,"walk_incomplete":true,"unrecorded_sites":0}`,
+			want:    "writer check partial",
+		},
+		{
+			name:    "unrecorded_sites nonzero",
+			payload: `{"writers":[],"writer_count":0,"truncated":false,"walk_incomplete":false,"unrecorded_sites":3}`,
+			want:    "3 unrecorded write site(s)",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			bin := filepath.Join(dir, "devmap-partial")
+			statusJSON := `{"host_contract_version":2,"schema_version":29,"expected_schema_version":29,` +
+				`"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db",` +
+				`"generation_id":9,"node_count":10,"edge_count":20,"is_fresh":true,` +
+				`"capabilities":{"explore":true,"impact":true,"writers":true}}`
+			script := "#!/bin/sh\n" +
+				"if [ \"$1\" = \"status\" ] || [ \"$2\" = \"status\" ]; then printf '%s\\n' '" + statusJSON + "'; exit 0; fi\n" +
+				"if [ \"$1\" = \"--json\" ] && [ \"$2\" = \"impact\" ]; then printf '%s\\n' '" + impactTwoCallers + "'; exit 0; fi\n" +
+				"if [ \"$1\" = \"writers\" ]; then printf '%s\\n' '" + tc.payload + "'; exit 0; fi\n" +
+				"exit 1\n"
+			if err := os.WriteFile(bin, []byte(script), 0o700); err != nil { // #nosec G306 -- test executable
+				t.Fatal(err)
+			}
+			line, _ := writeImpactLine(context.Background(), devmap.New(bin, dir), "src/calc.go")
+			if !strings.Contains(line, tc.want) {
+				t.Fatalf("expected caveat %q in %q", tc.want, line)
+			}
+		})
+	}
+}
+
 func TestWriteImpactDecodesResponseEnvelopeWithHiddenAndUnrecordedSites(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("uses #!/bin/sh stub")

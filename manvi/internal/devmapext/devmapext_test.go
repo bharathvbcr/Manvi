@@ -353,6 +353,105 @@ func TestRunAccessAndWritersFallbackAndVerbatimUnrecordedSites(t *testing.T) {
 	})
 }
 
+func TestRunUsesStatusCapabilitiesAndCachesFallbackProbesPerBinaryIdentity(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses #!/bin/sh stub")
+	}
+
+	t.Run("advertised capabilities skip --help probes completely", func(t *testing.T) {
+		dir := t.TempDir()
+		helpLog := filepath.Join(dir, "help.log")
+		bin := filepath.Join(dir, "devmap-caps")
+		statusJSON := `{"host_contract_version":` + fmt.Sprint(devmap.HostContractVersion) + `,"schema_version":29,"expected_schema_version":29,` +
+			`"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db",` +
+			`"generation_id":4,"node_count":1,"edge_count":1,"is_fresh":true,` +
+			`"capabilities":{"access":true,"writers":true}}`
+		script := "#!/bin/sh\n" +
+			"if [ \"$1\" = \"status\" ] || [ \"$2\" = \"status\" ]; then printf '%s\\n' '" + statusJSON + "'; exit 0; fi\n" +
+			"if [ \"$2\" = \"--help\" ]; then echo \"$1\" >> " + helpLog + "; exit 0; fi\n" +
+			"if [ \"$1\" = \"access\" ] || [ \"$1\" = \"writers\" ]; then printf '{\"writers\":[],\"writer_count\":0,\"truncated\":false,\"walk_incomplete\":false,\"unrecorded_sites\":0}\\n'; exit 0; fi\n" +
+			"exit 1\n"
+		if err := os.WriteFile(bin, []byte(script), 0o700); err != nil { // #nosec G306 -- test executable
+			t.Fatal(err)
+		}
+		c := devmap.New(bin, dir)
+		for _, kind := range []devmap.QueryKind{QueryAccess, QueryWriters} {
+			if _, err := Run(context.Background(), c, Query{Kind: kind, Query: "pkg/a.go::Counter"}); err != nil {
+				t.Fatalf("Run(%s) failed: %v", kind, err)
+			}
+		}
+		root, err := os.OpenRoot(dir)
+		if err != nil {
+			t.Fatalf("open temp root: %v", err)
+		}
+		defer func() { _ = root.Close() }()
+		if raw, err := root.ReadFile("help.log"); err == nil && len(raw) > 0 {
+			t.Fatalf("expected zero --help probes when status.Capabilities advertises access/writers, got:\n%s", raw)
+		}
+	})
+
+	t.Run("fallback probe is cached per binary identity and invalidated on upgrade", func(t *testing.T) {
+		dir := t.TempDir()
+		helpLog := filepath.Join(dir, "help.log")
+		bin := filepath.Join(dir, "devmap-upgrade")
+		statusJSON := `{"host_contract_version":` + fmt.Sprint(devmap.HostContractVersion) + `,"schema_version":29,"expected_schema_version":29,` +
+			`"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db",` +
+			`"generation_id":4,"node_count":1,"edge_count":1,"is_fresh":true}`
+
+		oldScript := "#!/bin/sh\n" +
+			"if [ \"$1\" = \"status\" ] || [ \"$2\" = \"status\" ]; then printf '%s\\n' '" + statusJSON + "'; exit 0; fi\n" +
+			"if [ \"$2\" = \"--help\" ]; then echo \"old-$1\" >> " + helpLog + "; exit 2; fi\n" +
+			"exit 2\n"
+		if err := os.WriteFile(bin, []byte(oldScript), 0o700); err != nil { // #nosec G306 -- test executable
+			t.Fatal(err)
+		}
+		c := devmap.New(bin, dir)
+		for i := 0; i < 3; i++ {
+			_, err := Run(context.Background(), c, Query{Kind: QueryWriters, Query: "pkg/a.go::Counter"})
+			if !errors.Is(err, ErrSubcommandUnsupported) {
+				t.Fatalf("call %d: err = %v, want ErrSubcommandUnsupported", i, err)
+			}
+		}
+		root, err := os.OpenRoot(dir)
+		if err != nil {
+			t.Fatalf("open temp root: %v", err)
+		}
+		defer func() { _ = root.Close() }()
+		raw, err := root.ReadFile("help.log")
+		if err != nil {
+			t.Fatalf("read helpLog: %v", err)
+		}
+		if got := len(strings.Split(strings.TrimSpace(string(raw)), "\n")); got != 1 {
+			t.Fatalf("expected exactly 1 --help probe for repeated calls on same binary, got %d:\n%s", got, raw)
+		}
+
+		// Upgrade the binary in place (changing size and mtime) to support writers.
+		newScript := "#!/bin/sh\n" +
+			"# upgraded binary with different size\n" +
+			"if [ \"$1\" = \"status\" ] || [ \"$2\" = \"status\" ]; then printf '%s\\n' '" + statusJSON + "'; exit 0; fi\n" +
+			"if [ \"$2\" = \"--help\" ]; then echo \"new-$1\" >> " + helpLog + "; exit 0; fi\n" +
+			"if [ \"$1\" = \"writers\" ]; then printf '{\"writers\":[],\"writer_count\":0,\"truncated\":false,\"walk_incomplete\":false,\"unrecorded_sites\":0}\\n'; exit 0; fi\n" +
+			"exit 1\n"
+		if err := os.WriteFile(bin, []byte(newScript), 0o700); err != nil { // #nosec G306 -- test executable
+			t.Fatal(err)
+		}
+		future := time.Now().Add(2 * time.Second)
+		if err := os.Chtimes(bin, future, future); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Run(context.Background(), c, Query{Kind: QueryWriters, Query: "pkg/a.go::Counter"}); err != nil {
+			t.Fatalf("Run(writers) after binary upgrade failed: %v", err)
+		}
+		raw, err = root.ReadFile("help.log")
+		if err != nil {
+			t.Fatalf("read helpLog after upgrade: %v", err)
+		}
+		if !strings.Contains(string(raw), "new-writers") {
+			t.Fatalf("expected cache invalidation and re-probe after binary upgrade, got:\n%s", raw)
+		}
+	})
+}
+
 func TestHelpAdvertisesFlagBoundaries(t *testing.T) {
 	help := "Usage: devmap writers [OPTIONS] <SYMBOL>\n" +
 		"Options:\n" +
