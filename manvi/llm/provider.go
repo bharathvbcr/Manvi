@@ -83,6 +83,12 @@ type Request struct {
 	// control ignores it; the loop refuses a call outside the offered set
 	// either way.
 	NoToolCalls bool `json:"no_tool_calls,omitempty"`
+	// CacheSystem marks a prompt-cache breakpoint after the system prompt for
+	// providers that support explicit prompt caching (such as AWS Bedrock).
+	CacheSystem bool `json:"cache_system,omitempty"`
+	// CacheTools marks a prompt-cache breakpoint after the tool definitions for
+	// providers that support explicit prompt caching when tools are offered.
+	CacheTools bool `json:"cache_tools,omitempty"`
 }
 
 // Capability describes what a model can actually do, so an impossible request

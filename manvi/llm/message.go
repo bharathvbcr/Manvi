@@ -42,6 +42,9 @@ type ContentBlock interface {
 // TextBlock is visible assistant or user text.
 type TextBlock struct {
 	Text string `json:"text"`
+	// CacheBreakpoint marks a prompt-cache boundary immediately after this
+	// text block for providers that support explicit prompt caching.
+	CacheBreakpoint bool `json:"cache_breakpoint,omitempty"`
 }
 
 func (TextBlock) Kind() BlockKind { return KindText }

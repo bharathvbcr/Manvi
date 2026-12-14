@@ -51,9 +51,10 @@ type wireBlock struct {
 	Kind BlockKind `json:"kind"`
 
 	// text / reasoning
-	Text      string `json:"text,omitempty"`
-	Signature string `json:"signature,omitempty"`
-	Redacted  bool   `json:"redacted,omitempty"`
+	Text            string `json:"text,omitempty"`
+	CacheBreakpoint bool   `json:"cache_breakpoint,omitempty"`
+	Signature       string `json:"signature,omitempty"`
+	Redacted        bool   `json:"redacted,omitempty"`
 
 	// image
 	MediaType string `json:"media_type,omitempty"`
@@ -73,7 +74,7 @@ type wireBlock struct {
 func toWire(block ContentBlock) (wireBlock, error) {
 	switch b := block.(type) {
 	case TextBlock:
-		return wireBlock{Kind: KindText, Text: b.Text}, nil
+		return wireBlock{Kind: KindText, Text: b.Text, CacheBreakpoint: b.CacheBreakpoint}, nil
 	case ReasoningBlock:
 		return wireBlock{Kind: KindReasoning, Text: b.Text, Signature: b.Signature, Redacted: b.Redacted}, nil
 	case ImageBlock:
@@ -98,7 +99,7 @@ func toWire(block ContentBlock) (wireBlock, error) {
 func fromWire(w wireBlock) (ContentBlock, error) {
 	switch w.Kind {
 	case KindText:
-		return TextBlock{Text: w.Text}, nil
+		return TextBlock{Text: w.Text, CacheBreakpoint: w.CacheBreakpoint}, nil
 	case KindReasoning:
 		return ReasoningBlock{Text: w.Text, Signature: w.Signature, Redacted: w.Redacted}, nil
 	case KindImage:

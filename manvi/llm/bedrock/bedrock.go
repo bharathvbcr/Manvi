@@ -529,10 +529,20 @@ type bedrockThinking struct {
 	BudgetTokens int    `json:"budget_tokens,omitempty"`
 }
 
+type bedrockCacheControl struct {
+	Type string `json:"type"`
+}
+
+type bedrockSystemBlock struct {
+	Type         string               `json:"type"`
+	Text         string               `json:"text"`
+	CacheControl *bedrockCacheControl `json:"cache_control,omitempty"`
+}
+
 type bedrockBody struct {
 	AnthropicVersion string           `json:"anthropic_version"`
 	MaxTokens        int              `json:"max_tokens"`
-	System           string           `json:"system,omitempty"`
+	System           any              `json:"system,omitempty"`
 	Messages         []bedrockMessage `json:"messages"`
 	Tools            []bedrockTool    `json:"tools,omitempty"`
 	Thinking         *bedrockThinking `json:"thinking,omitempty"`
@@ -575,9 +585,10 @@ type bedrockMessage struct {
 }
 
 type bedrockTool struct {
-	Name        string          `json:"name"`
-	Description string          `json:"description,omitempty"`
-	InputSchema json.RawMessage `json:"input_schema"`
+	Name         string               `json:"name"`
+	Description  string               `json:"description,omitempty"`
+	InputSchema  json.RawMessage      `json:"input_schema"`
+	CacheControl *bedrockCacheControl `json:"cache_control,omitempty"`
 }
 
 // EncodeAnthropicBedrockBody encodes req into the Anthropic-on-Bedrock JSON
@@ -597,7 +608,11 @@ func encodeAnthropicBedrockBody(req llm.Request, maxTokens int) ([]byte, error) 
 		for _, blk := range m.Content {
 			switch b := blk.(type) {
 			case llm.TextBlock:
-				blocks = append(blocks, map[string]any{"type": "text", "text": b.Text})
+				block := map[string]any{"type": "text", "text": b.Text}
+				if b.CacheBreakpoint {
+					block["cache_control"] = map[string]any{"type": "ephemeral"}
+				}
+				blocks = append(blocks, block)
 			case llm.ToolCallBlock:
 				var input any = map[string]any{}
 				if len(b.Arguments) > 0 {
@@ -652,12 +667,30 @@ func encodeAnthropicBedrockBody(req llm.Request, maxTokens int) ([]byte, error) 
 				InputSchema: schema,
 			})
 		}
+		if req.CacheTools && len(tools) > 0 {
+			tools[len(tools)-1].CacheControl = &bedrockCacheControl{Type: "ephemeral"}
+		}
+	}
+
+	var sys any
+	if req.System != "" {
+		if req.CacheSystem {
+			sys = []bedrockSystemBlock{
+				{
+					Type:         "text",
+					Text:         req.System,
+					CacheControl: &bedrockCacheControl{Type: "ephemeral"},
+				},
+			}
+		} else {
+			sys = req.System
+		}
 	}
 
 	body := bedrockBody{
 		AnthropicVersion: AnthropicBedrockVersion,
 		MaxTokens:        maxTokens,
-		System:           req.System,
+		System:           sys,
 		Messages:         msgs,
 		Tools:            tools,
 		Thinking:         thinkingConfigForEffort(req.Effort, maxTokens),

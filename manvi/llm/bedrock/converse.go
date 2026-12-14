@@ -29,8 +29,13 @@ type converseMessage struct {
 	Content []any  `json:"content"`
 }
 
+type converseCachePoint struct {
+	Type string `json:"type"`
+}
+
 type converseSystemBlock struct {
-	Text string `json:"text"`
+	Text       string              `json:"text,omitempty"`
+	CachePoint *converseCachePoint `json:"cachePoint,omitempty"`
 }
 
 type converseInferenceConfig struct {
@@ -45,7 +50,8 @@ type converseToolConfig struct {
 }
 
 type converseToolEntry struct {
-	ToolSpec converseToolSpec `json:"toolSpec"`
+	ToolSpec   *converseToolSpec   `json:"toolSpec,omitempty"`
+	CachePoint *converseCachePoint `json:"cachePoint,omitempty"`
 }
 
 type converseToolSpec struct {
@@ -98,6 +104,11 @@ func encodeConverseBody(req llm.Request, maxTokens int, serviceTier string) ([]b
 			switch b := blk.(type) {
 			case llm.TextBlock:
 				blocks = append(blocks, map[string]any{"text": b.Text})
+				if b.CacheBreakpoint {
+					blocks = append(blocks, map[string]any{
+						"cachePoint": map[string]any{"type": "default"},
+					})
+				}
 			case llm.ToolCallBlock:
 				var input any = map[string]any{}
 				if len(b.Arguments) > 0 {
@@ -152,22 +163,32 @@ func encodeConverseBody(req llm.Request, maxTokens int, serviceTier string) ([]b
 	var sysBlocks []converseSystemBlock
 	if req.System != "" {
 		sysBlocks = append(sysBlocks, converseSystemBlock{Text: req.System})
+		if req.CacheSystem {
+			sysBlocks = append(sysBlocks, converseSystemBlock{
+				CachePoint: &converseCachePoint{Type: "default"},
+			})
+		}
 	}
 
 	var toolCfg *converseToolConfig
 	if !req.NoToolCalls && len(req.Tools) > 0 {
-		entries := make([]converseToolEntry, 0, len(req.Tools))
+		entries := make([]converseToolEntry, 0, len(req.Tools)+1)
 		for _, t := range req.Tools {
 			schema := t.InputSchema
 			if len(schema) == 0 {
 				schema = json.RawMessage(`{"type":"object","properties":{}}`)
 			}
 			entries = append(entries, converseToolEntry{
-				ToolSpec: converseToolSpec{
+				ToolSpec: &converseToolSpec{
 					Name:        t.Name,
 					Description: t.Description,
 					InputSchema: converseToolJSONSchema{JSON: schema},
 				},
+			})
+		}
+		if req.CacheTools {
+			entries = append(entries, converseToolEntry{
+				CachePoint: &converseCachePoint{Type: "default"},
 			})
 		}
 		toolCfg = &converseToolConfig{Tools: entries}

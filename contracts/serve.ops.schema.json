@@ -3464,6 +3464,16 @@
           "type": "object",
           "required": true,
           "fields": {
+            "cache_read_tokens": {
+              "type": "integer",
+              "required": false,
+              "omitempty": true
+            },
+            "cache_write_tokens": {
+              "type": "integer",
+              "required": false,
+              "omitempty": true
+            },
             "ceiling_nano_usd": {
               "type": "integer",
               "required": true
