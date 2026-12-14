@@ -578,12 +578,39 @@ CREATE TABLE IF NOT EXISTS work_queue (
     body TEXT NOT NULL CHECK(json_valid(body)),
     state TEXT GENERATED ALWAYS AS (json_extract(body,'$.state')) STORED,
     concurrency_limit INTEGER GENERATED ALWAYS AS (json_extract(body,'$.concurrency_limit')) STORED,
+    effective_concurrency_limit INTEGER GENERATED ALWAYS AS (
+        COALESCE(json_extract(body,'$.effective_concurrency_limit'), json_extract(body,'$.concurrency_limit'))
+    ) STORED,
+    resource_tier TEXT GENERATED ALWAYS AS (
+        COALESCE(json_extract(body,'$.resource_tier'), 'calm')
+    ) STORED,
     created_at INTEGER GENERATED ALWAYS AS (json_extract(body,'$.created_at')) STORED,
     CHECK(json_extract(body,'$.id') = id AND json_extract(body,'$.revision') = revision),
-    CHECK(concurrency_limit BETWEEN 2 AND 4),
+    CHECK(concurrency_limit BETWEEN 1 AND 4),
+    CHECK(effective_concurrency_limit BETWEEN 0 AND 4),
+    CHECK(resource_tier IN ('calm','elevated','severe')),
     CHECK(state IN ('queued','leased','verifying','passed','failed','cancelled','timed_out'))
 );
 CREATE INDEX IF NOT EXISTS work_queue_state_order ON work_queue(state, created_at, id);
+
+CREATE TABLE IF NOT EXISTS host_resource_state (
+    host_id TEXT PRIMARY KEY,
+    revision INTEGER NOT NULL CHECK(revision > 0),
+    tier TEXT NOT NULL CHECK(tier IN ('calm','elevated','severe')),
+    effective_concurrency_limit INTEGER NOT NULL CHECK(effective_concurrency_limit >= 0),
+    cpu_percent REAL NOT NULL CHECK(cpu_percent >= 0),
+    memory_used_percent REAL NOT NULL CHECK(memory_used_percent >= 0),
+    memory_available_mib INTEGER NOT NULL CHECK(memory_available_mib >= 0),
+    swap_used_percent REAL NOT NULL DEFAULT 0 CHECK(swap_used_percent >= 0),
+    disk_free_mib INTEGER NOT NULL CHECK(disk_free_mib >= 0),
+    disk_used_percent REAL NOT NULL CHECK(disk_used_percent >= 0),
+    directives_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(directives_json)),
+    limits_json TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(limits_json)),
+    sampled_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS host_resource_state_tier_updated
+    ON host_resource_state(tier, updated_at DESC, host_id);
 
 CREATE TABLE IF NOT EXISTS work_queue_members (
     queue_id TEXT NOT NULL REFERENCES work_queue(id),

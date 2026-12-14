@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/codingagent"
+	"github.com/bharathvbcr/Manvi/manvi/sandbox"
 )
 
 const (
@@ -93,16 +94,19 @@ type MaviApprovalRequest struct {
 
 // MaviPollResult returns buffered events, liveness, and supervisor telemetry.
 type MaviPollResult struct {
-	Events           []MaviEvent           `json:"events"`
-	Pending          []MaviApprovalRequest `json:"pending,omitempty"`
-	Ended            bool                  `json:"ended"`
-	ExitError        string                `json:"exit_error,omitempty"`
-	Stalled          bool                  `json:"stalled,omitempty"`
-	NoProgressSteps  int                   `json:"no_progress_steps,omitempty"`
-	Repeated         bool                  `json:"repeated,omitempty"`
-	TruncatedBySteps bool                  `json:"truncated_by_steps,omitempty"`
-	CostUSD          float64               `json:"cost_usd,omitempty"`
-	BudgetExceeded   bool                  `json:"budget_exceeded,omitempty"`
+	Events             []MaviEvent                 `json:"events"`
+	Pending            []MaviApprovalRequest       `json:"pending,omitempty"`
+	Ended              bool                        `json:"ended"`
+	ExitError          string                      `json:"exit_error,omitempty"`
+	Stalled            bool                        `json:"stalled,omitempty"`
+	NoProgressSteps    int                         `json:"no_progress_steps,omitempty"`
+	Repeated           bool                        `json:"repeated,omitempty"`
+	TruncatedBySteps   bool                        `json:"truncated_by_steps,omitempty"`
+	CostUSD            float64                     `json:"cost_usd,omitempty"`
+	BudgetExceeded     bool                        `json:"budget_exceeded,omitempty"`
+	HostTier           string                      `json:"host_tier,omitempty"`
+	ActiveDirectives   []HostResourceDirective     `json:"active_directives,omitempty"`
+	EffectiveIsolation *sandbox.EffectiveIsolation `json:"effective_isolation,omitempty"`
 }
 
 // MaviFingerprintParams requests a read-only worktree fingerprint for dir.
@@ -236,7 +240,12 @@ func (r *ManagedRunner) MaviStart(ctx context.Context, raw json.RawMessage) (Mav
 		r.mu.Unlock()
 		return MaviStartResult{}, badRequest("at most %d supervised mavi sessions may be active", maxMaviSessions)
 	}
+	activeSessions := len(sessions) + len(r.jobs)
 	r.mu.Unlock()
+
+	if gerr := r.resourceGovernor().CheckAdmission(activeSessions); gerr != nil {
+		return MaviStartResult{}, gerr
+	}
 
 	sessCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	rawProvider, err := r.factory(sessCtx, codingagent.Options{
@@ -264,6 +273,7 @@ func (r *ManagedRunner) MaviStart(ctx context.Context, raw json.RawMessage) (Mav
 		StallLimit:   in.StallLimit,
 		BudgetGroup:  in.BudgetGroup,
 		Pool:         r.budgetPool(),
+		Governor:     r.resourceGovernor(),
 		Cancel:       cancel,
 	})
 	if in.BudgetGroup != "" {
@@ -509,16 +519,19 @@ func (r *ManagedRunner) MaviPoll(ctx context.Context, raw json.RawMessage) (Mavi
 	}
 	snap := entry.provider.Snapshot()
 	return MaviPollResult{
-		Events:           events,
-		Pending:          pending,
-		Ended:            ended,
-		ExitError:        exitErr,
-		Stalled:          snap.Stalled,
-		NoProgressSteps:  snap.NoProgressSteps,
-		Repeated:         snap.Repeated,
-		TruncatedBySteps: snap.TruncatedBySteps,
-		CostUSD:          snap.CostUSD,
-		BudgetExceeded:   snap.BudgetExceeded,
+		Events:             events,
+		Pending:            pending,
+		Ended:              ended,
+		ExitError:          exitErr,
+		Stalled:            snap.Stalled,
+		NoProgressSteps:    snap.NoProgressSteps,
+		Repeated:           snap.Repeated,
+		TruncatedBySteps:   snap.TruncatedBySteps,
+		CostUSD:            snap.CostUSD,
+		BudgetExceeded:     snap.BudgetExceeded,
+		HostTier:           snap.HostTier,
+		ActiveDirectives:   snap.ActiveDirectives,
+		EffectiveIsolation: snap.EffectiveIsolation,
 	}, nil
 }
 
@@ -636,6 +649,7 @@ func NewMaviManagedRunner(factory ManagedFactory, failureText func(error) string
 		jobs:         make(map[string]*managedJob),
 		follows:      make(map[string]*armedFollow),
 		pool:         NewBudgetPool(),
+		governor:     NewHostResourceGovernor(HostResourceConfig{}),
 		maviSessions: make(map[string]*maviSessionEntry),
 	}, nil
 }
@@ -659,6 +673,10 @@ func (m MaviModule) Configure(r *Router) error {
 		"turn_and_budget_caps",
 		"mavi_session",
 		"mavi_fingerprint",
+		"host_resource_governor",
+	}
+	if err := registerHostResourceOps(r, m.Managed); err != nil {
+		return err
 	}
 	return registerMaviOps(r, m.Managed)
 }

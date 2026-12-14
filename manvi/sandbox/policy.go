@@ -193,11 +193,35 @@ func (p EgressPolicy) Validate() error {
 	}
 }
 
-// ResourceLimits bounds CPU, memory, and PID usage for container lanes.
+// ResourceLimits bounds CPU, memory, PID, and scratch disk usage for sandbox
+// and container lanes.
 type ResourceLimits struct {
-	MemoryMiB int64   `json:"memory_mib,omitempty"`
-	CPUs      float64 `json:"cpus,omitempty"`
-	PidsLimit int64   `json:"pids_limit,omitempty"`
+	MemoryMiB      int64   `json:"memory_mib,omitempty"`
+	CPUs           float64 `json:"cpus,omitempty"`
+	PidsLimit      int64   `json:"pids_limit,omitempty"`
+	DiskScratchMiB int64   `json:"disk_scratch_mib,omitempty"`
+}
+
+// IsZero reports whether all resource limits are unset.
+func (r ResourceLimits) IsZero() bool {
+	return r.MemoryMiB == 0 && r.CPUs == 0 && r.PidsLimit == 0 && r.DiskScratchMiB == 0
+}
+
+// Validate checks that configured resource limits are non-negative and finite.
+func (r ResourceLimits) Validate() error {
+	if r.MemoryMiB < 0 {
+		return fmt.Errorf("sandbox: memory_mib must be non-negative, got %d", r.MemoryMiB)
+	}
+	if r.CPUs < 0 || r.CPUs != r.CPUs || r.CPUs > 1024 {
+		return fmt.Errorf("sandbox: cpus must be non-negative, finite, and <= 1024, got %v", r.CPUs)
+	}
+	if r.PidsLimit < 0 {
+		return fmt.Errorf("sandbox: pids_limit must be non-negative, got %d", r.PidsLimit)
+	}
+	if r.DiskScratchMiB < 0 {
+		return fmt.Errorf("sandbox: disk_scratch_mib must be non-negative, got %d", r.DiskScratchMiB)
+	}
+	return nil
 }
 
 // IsolationPolicy is the requested isolation configuration for a lane.
@@ -456,6 +480,10 @@ type WorkspaceSpec struct {
 	// bind-mounts only this per-session host Unix socket into the --unshare-net
 	// sandbox and wraps argv with an in-namespace loopback TCP-to-Unix forwarder.
 	ProxySocketPath string
+	// Limits optionally specifies dynamic CPU, memory, PID, and disk scratch
+	// bounds to apply to the sandbox lane (e.g. bwrap --size on /tmp tmpfs and
+	// cgroup v2 hard ceilings).
+	Limits ResourceLimits
 }
 
 // resolveWorkspaceEgress validates and resolves the effective EgressMode for
@@ -927,13 +955,19 @@ func buildBwrapArgs(spec WorkspaceSpec, seccompFD int) ([]string, error) {
 	if egressMode == EgressAllowlist && strings.TrimSpace(spec.ProxySocketPath) == "" {
 		return nil, ErrUnsupportedLinuxAllowlist
 	}
+	if err := spec.Limits.Validate(); err != nil {
+		return nil, err
+	}
 	writableRoots := []string{spec.WorktreeRoot}
 	args := []string{
 		"--ro-bind", "/", "/",
 		"--dev", "/dev",
 		"--proc", "/proc",
-		"--tmpfs", "/tmp",
 	}
+	if spec.Limits.DiskScratchMiB > 0 {
+		args = append(args, "--size", strconv.FormatInt(spec.Limits.DiskScratchMiB*1024*1024, 10))
+	}
+	args = append(args, "--tmpfs", "/tmp")
 	// Overlay host runtime socket directories (e.g. /run/docker.sock,
 	// /var/run/docker.sock) with empty tmpfs mounts when they exist as real
 	// directories (skipping missing paths and symlinks such as /var/run -> /run).

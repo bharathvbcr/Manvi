@@ -5,6 +5,7 @@ import (
 	"container/list"
 	"context"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -114,6 +115,9 @@ type ManagedRunner struct {
 	now              func() time.Time
 	// pool enforces aggregate dollar budgets across grouped managed and Mavi runs.
 	pool *BudgetPool
+	// governor samples host CPU/memory/swap/disk pressure, hydrates persisted
+	// throttle state from dc-store, and enforces dynamic admission & sandbox caps.
+	governor *HostResourceGovernor
 	// maviSessions tracks local interactive Mavi sessions hosted behind the
 	// same progress-aware supervisor; guarded by mu.
 	maviSessions map[string]*maviSessionEntry
@@ -1007,7 +1011,75 @@ func NewManagedRunner(client *store.Client, factory ManagedFactory, failureText 
 	if err != nil {
 		return nil, err
 	}
-	return &ManagedRunner{client: client, factory: factory, failureText: failureText, jobs: make(map[string]*managedJob), follows: make(map[string]*armedFollow), history: make(map[string]*runHistoryEntry), historyOrder: list.New(), pool: pool, maviSessions: make(map[string]*maviSessionEntry)}, nil
+	governor, err := NewHostResourceGovernorWithStore(context.Background(), client, HostResourceConfig{})
+	if err != nil {
+		return nil, err
+	}
+	return &ManagedRunner{client: client, factory: factory, failureText: failureText, jobs: make(map[string]*managedJob), follows: make(map[string]*armedFollow), history: make(map[string]*runHistoryEntry), historyOrder: list.New(), pool: pool, governor: governor, maviSessions: make(map[string]*maviSessionEntry)}, nil
+}
+
+func (r *ManagedRunner) resourceGovernor() *HostResourceGovernor {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.governor == nil {
+		r.governor = NewHostResourceGovernor(HostResourceConfig{})
+	}
+	return r.governor
+}
+
+// ResourceGovernor returns the runner's host resource governor.
+func (r *ManagedRunner) ResourceGovernor() *HostResourceGovernor {
+	return r.resourceGovernor()
+}
+
+// SetResourceGovernor replaces the runner's host resource governor (used by
+// tests and custom embedders).
+func (r *ManagedRunner) SetResourceGovernor(gov *HostResourceGovernor) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.governor = gov
+}
+
+// StartResourceSteward begins periodic background host telemetry sampling.
+func (r *ManagedRunner) StartResourceSteward(ctx context.Context) {
+	r.resourceGovernor().Start(ctx)
+}
+
+// HostResourcesStatus serves host.resources.status.
+func (r *ManagedRunner) HostResourcesStatus(ctx context.Context, raw json.RawMessage) (HostResourcesStatusResult, *Error) {
+	var in HostResourcesStatusParams
+	if len(bytes.TrimSpace(raw)) > 0 && !bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		if e := decodeParams(raw, OpHostResourcesStatus, &in, jsonv2.RejectUnknownMembers(true)); e != nil {
+			return HostResourcesStatusResult{}, e
+		}
+	}
+	gov := r.resourceGovernor()
+	if in.Refresh {
+		_, _ = gov.SampleOnce(ctx)
+	}
+	return gov.Status(strings.TrimSpace(in.HostID)), nil
+}
+
+// HostResourcesDirectives serves host.resources.directives.
+func (r *ManagedRunner) HostResourcesDirectives(raw json.RawMessage) (HostResourcesDirectivesResult, *Error) {
+	var in HostResourcesDirectivesParams
+	if len(bytes.TrimSpace(raw)) > 0 && !bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		if e := decodeParams(raw, OpHostResourcesDirectives, &in, jsonv2.RejectUnknownMembers(true)); e != nil {
+			return HostResourcesDirectivesResult{}, e
+		}
+	}
+	return r.resourceGovernor().Directives(strings.TrimSpace(in.HostID)), nil
+}
+
+func registerHostResourceOps(r *Router, managed *ManagedRunner) error {
+	if err := RegisterTypedRaw[HostResourcesStatusParams, HostResourcesStatusResult](r, OpHostResourcesStatus, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
+		return managed.HostResourcesStatus(ctx, raw)
+	}); err != nil {
+		return err
+	}
+	return RegisterTypedRaw[HostResourcesDirectivesParams, HostResourcesDirectivesResult](r, OpHostResourcesDirectives, func(_ context.Context, raw json.RawMessage) (any, *Error) {
+		return managed.HostResourcesDirectives(raw)
+	})
 }
 func (r *ManagedRunner) run(ctx context.Context, id string) (managedRun, json.RawMessage, error) {
 	input, err := json.Marshal(struct {
@@ -1131,6 +1203,13 @@ func (r *ManagedRunner) Prepare(ctx context.Context, raw json.RawMessage) (Manag
 		if active >= MaxManagedSessions {
 			r.mu.Unlock()
 			return ManagedPrepared{}, fmt.Errorf("%d managed sessions are already active, the most one machine supervises; finish or stop one first", MaxManagedSessions)
+		}
+		gov := r.governor
+		if gov != nil {
+			if gerr := gov.CheckAdmission(active); gerr != nil {
+				r.mu.Unlock()
+				return ManagedPrepared{}, gerr
+			}
 		}
 		owner, err := managedOwnerID()
 		if err != nil {
@@ -1306,6 +1385,7 @@ func (r *ManagedRunner) prepare(ctx context.Context, job *managedJob) {
 				StallLimit:   job.stallLimit,
 				BudgetGroup:  job.budgetGroup,
 				Pool:         r.budgetPool(),
+				Governor:     r.resourceGovernor(),
 				Cancel:       job.cancel,
 			})
 			provider = sup
@@ -2784,6 +2864,7 @@ func (r *ManagedRunner) Close() error {
 	r.closeMaviSessions()
 	r.mu.Lock()
 	r.closed = true
+	gov := r.governor
 	if r.reapStop != nil {
 		r.stopOnce.Do(func() { close(r.reapStop) })
 	}
@@ -2793,6 +2874,9 @@ func (r *ManagedRunner) Close() error {
 		j.cancel()
 	}
 	r.mu.Unlock()
+	if gov != nil {
+		gov.Close()
+	}
 	deadline := time.NewTimer(managedCloseWait())
 	defer deadline.Stop()
 	for _, j := range jobs {

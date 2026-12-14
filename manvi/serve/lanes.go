@@ -52,6 +52,7 @@ func laneFor(op string) string {
 		opManagedStop, opManagedWake, opManagedFollow, OpServeStatus, OpServeTakeover,
 		OpServeCancel, OpVerifyCancel, OpScanGet, OpScanCancel,
 		OpBudgetRegister, OpBudgetStatus, OpBudgetRecord, OpBudgetRelease,
+		OpHostResourcesStatus, OpHostResourcesDirectives,
 		OpMaviStop, OpMaviInterrupt:
 		// serve.status only reads, serve.takeover on a controlling connection
 		// only says it already controls, and cancel/status ops for in-flight

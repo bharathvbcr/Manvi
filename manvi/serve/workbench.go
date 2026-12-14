@@ -115,6 +115,10 @@ func (m WorkbenchModule) Configure(r *Router) error {
 			"turn_and_budget_caps",
 			"mavi_session",
 			"mavi_fingerprint",
+			"host_resource_governor",
+		}
+		if err := registerHostResourceOps(r, m.Managed); err != nil {
+			return err
 		}
 		if err := RegisterTypedRaw[BudgetRegisterParams, BudgetGroupStatus](r, OpBudgetRegister, func(_ context.Context, raw json.RawMessage) (any, *Error) {
 			return m.Managed.BudgetRegister(raw)

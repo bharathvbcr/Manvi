@@ -385,6 +385,9 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 		}
 		modules = append(modules, serve.MaviModule{Managed: managed})
 	}
+	if managed != nil {
+		managed.StartResourceSteward(ctx)
+	}
 	options := serve.Options{
 		HardRules:       hardRules,
 		HardRulesOrigin: string(hardOrigin),

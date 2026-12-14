@@ -9,6 +9,7 @@ import (
 
 	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/codingagent"
+	"github.com/bharathvbcr/Manvi/manvi/sandbox"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
@@ -29,24 +30,30 @@ var (
 
 // SupervisorConfig configures the stream-inspection middleware for one session.
 type SupervisorConfig struct {
-	RunID        string
-	MaxTurns     int
-	MaxBudgetUSD float64
-	StallLimit   int
-	BudgetGroup  string
-	Pool         *BudgetPool
-	Cancel       context.CancelFunc
+	RunID              string
+	MaxTurns           int
+	MaxBudgetUSD       float64
+	StallLimit         int
+	BudgetGroup        string
+	Pool               *BudgetPool
+	Governor           *HostResourceGovernor
+	EffectiveIsolation *sandbox.EffectiveIsolation
+	Cancel             context.CancelFunc
 }
 
-// SupervisorTelemetry is the structured progress, repeat, step, and cost state
-// reported to GitPulse in ManagedContinueResult and Mavi poll responses.
+// SupervisorTelemetry is the structured progress, repeat, step, cost, and host
+// resource governance state reported to GitPulse in ManagedContinueResult and
+// Mavi poll responses.
 type SupervisorTelemetry struct {
-	Stalled          bool    `json:"stalled,omitempty"`
-	NoProgressSteps  int     `json:"no_progress_steps,omitempty"`
-	Repeated         bool    `json:"repeated,omitempty"`
-	TruncatedBySteps bool    `json:"truncated_by_steps,omitempty"`
-	CostUSD          float64 `json:"cost_usd,omitempty"`
-	BudgetExceeded   bool    `json:"budget_exceeded,omitempty"`
+	Stalled            bool                        `json:"stalled,omitempty"`
+	NoProgressSteps    int                         `json:"no_progress_steps,omitempty"`
+	Repeated           bool                        `json:"repeated,omitempty"`
+	TruncatedBySteps   bool                        `json:"truncated_by_steps,omitempty"`
+	CostUSD            float64                     `json:"cost_usd,omitempty"`
+	BudgetExceeded     bool                        `json:"budget_exceeded,omitempty"`
+	HostTier           string                      `json:"host_tier,omitempty"`
+	ActiveDirectives   []HostResourceDirective     `json:"active_directives,omitempty"`
+	EffectiveIsolation *sandbox.EffectiveIsolation `json:"effective_isolation,omitempty"`
 }
 
 // defaultMutatingTools names provider CLI tools that can mutate repository or
@@ -127,14 +134,38 @@ func (s *supervisedSession) resetTurn() {
 	s.steps = 0
 }
 
-// Snapshot returns a thread-safe copy of the session's current telemetry.
+// Snapshot returns a thread-safe copy of the session's current telemetry,
+// enriched with the latest host resource tier, active directives, and effective
+// sandbox caps.
 func (s *supervisedSession) Snapshot() SupervisorTelemetry {
 	if s == nil {
 		return SupervisorTelemetry{}
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.telemetry
+	snap := s.telemetry
+	gov := s.cfg.Governor
+	staticIso := s.cfg.EffectiveIsolation
+	s.mu.Unlock()
+
+	if gov != nil {
+		dir := gov.Directives("")
+		snap.HostTier = dir.Tier
+		if len(dir.Directives) > 0 {
+			snap.ActiveDirectives = append([]HostResourceDirective(nil), dir.Directives...)
+		}
+		iso := dir.EffectiveIsolation
+		if staticIso != nil {
+			iso = *staticIso
+			if iso.Limits.IsZero() {
+				iso.Limits = dir.Limits
+			}
+		}
+		snap.EffectiveIsolation = &iso
+	} else if staticIso != nil {
+		isoCopy := *staticIso
+		snap.EffectiveIsolation = &isoCopy
+	}
+	return snap
 }
 
 // Next reads the next event from the wrapped ManagedSession and inspects it

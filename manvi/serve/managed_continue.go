@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/bharathvbcr/Manvi/manvi/codingagent"
+	"github.com/bharathvbcr/Manvi/manvi/sandbox"
 )
 
 // work.runs.managed.continue: another turn for a managed run.
@@ -163,6 +164,15 @@ type ManagedContinueResult struct {
 	// BudgetExceeded reports that the run or its shared budget group reached
 	// its configured max_budget_usd ceiling.
 	BudgetExceeded bool `json:"budget_exceeded,omitempty"`
+	// HostTier reports the active host resource pressure tier ("calm",
+	// "elevated", or "severe") observed by the host resource governor.
+	HostTier string `json:"host_tier,omitempty"`
+	// ActiveDirectives lists resource stewardship directives currently active
+	// for this session under elevated or severe host pressure.
+	ActiveDirectives []HostResourceDirective `json:"active_directives,omitempty"`
+	// EffectiveIsolation reports the applied sandbox containment and dynamic
+	// resource caps (CPU, memory, PID, disk scratch) for this session.
+	EffectiveIsolation *sandbox.EffectiveIsolation `json:"effective_isolation,omitempty"`
 	// QueuedCount is how many follow-ups are currently queued waiting for delivery.
 	QueuedCount int `json:"queued_count,omitempty"`
 	// QueuedRequestIDs lists the request_ids of queued follow-ups in FIFO order.
@@ -404,6 +414,9 @@ func (j *managedJob) applyTelemetry(res *ManagedContinueResult) {
 	res.TruncatedBySteps = snap.TruncatedBySteps
 	res.CostUSD = snap.CostUSD
 	res.BudgetExceeded = snap.BudgetExceeded
+	res.HostTier = snap.HostTier
+	res.ActiveDirectives = snap.ActiveDirectives
+	res.EffectiveIsolation = snap.EffectiveIsolation
 }
 
 func (j *managedJob) continueStatus() (ManagedContinueResult, error) {

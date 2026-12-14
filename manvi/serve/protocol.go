@@ -34,7 +34,11 @@
 //     contracts/serve.ops.schema.json.
 package serve
 
-import "encoding/json"
+import (
+	"encoding/json"
+
+	"github.com/bharathvbcr/Manvi/manvi/sandbox"
+)
 
 // ProtocolVersion is the wire contract's version.
 //
@@ -160,6 +164,10 @@ const (
 	// policy bundle Ed25519 signature or SHA-256 digest) failed. Never retryable
 	// with the same bytes; enforcement fails closed.
 	ErrSignatureInvalid = "E_SIGNATURE_INVALID"
+	// ErrHostResourcePressure means host CPU, memory, swap, or disk pressure
+	// has throttled or paused new work_queue leases and managed sessions.
+	// Retryable once host headroom recovers.
+	ErrHostResourcePressure = "E_HOST_RESOURCE_PRESSURE"
 )
 
 // Operations.
@@ -206,7 +214,58 @@ const (
 	OpServeTakeover = "serve.takeover"
 	// OpServeCancel cancels an in-flight or queued lane request by its wire id.
 	OpServeCancel = "serve.cancel"
+	// OpHostResourcesStatus reports live and hydrated host CPU, memory, swap,
+	// disk telemetry, pressure tier, effective concurrency limit, and dynamic
+	// sandbox resource caps across connected hosts.
+	OpHostResourcesStatus = "host.resources.status"
+	// OpHostResourcesDirectives returns the active resource directives and
+	// effective sandbox caps derived from current host pressure.
+	OpHostResourcesDirectives = "host.resources.directives"
 )
+
+// HostResourcesStatusParams is host.resources.status's request.
+type HostResourcesStatusParams struct {
+	// HostID optionally scopes the status query to one host.
+	HostID string `json:"host_id,omitempty"`
+	// Refresh, when true, triggers an immediate live host sample before returning.
+	Refresh bool `json:"refresh,omitempty"`
+}
+
+// HostResourcesStatusResult is host.resources.status's answer.
+type HostResourcesStatusResult struct {
+	HostID                     string                     `json:"host_id"`
+	Tier                       string                     `json:"tier"`
+	EffectiveConcurrencyLimit  int                        `json:"effective_concurrency_limit"`
+	ConfiguredConcurrencyLimit int                        `json:"configured_concurrency_limit"`
+	PauseNewLeases             bool                       `json:"pause_new_leases,omitempty"`
+	Sample                     HostResourceSample         `json:"sample"`
+	Limits                     sandbox.ResourceLimits     `json:"limits,omitzero"`
+	EffectiveIsolation         sandbox.EffectiveIsolation `json:"effective_isolation,omitzero"`
+	Directives                 []HostResourceDirective    `json:"directives,omitempty"`
+	Hosts                      []HostResourceSnapshot     `json:"hosts,omitempty"`
+	HydratedFromStore          bool                       `json:"hydrated_from_store,omitempty"`
+	UpdatedAtMS                uint64                     `json:"updated_at_ms,omitempty"`
+}
+
+// HostResourcesDirectivesParams is host.resources.directives's request.
+type HostResourcesDirectivesParams struct {
+	// HostID optionally scopes directives to one host.
+	HostID string `json:"host_id,omitempty"`
+	// SessionID optionally tags which supervised session is requesting directives.
+	SessionID string `json:"session_id,omitempty"`
+}
+
+// HostResourcesDirectivesResult is host.resources.directives's answer.
+type HostResourcesDirectivesResult struct {
+	HostID                    string                     `json:"host_id"`
+	Tier                      string                     `json:"tier"`
+	EffectiveConcurrencyLimit int                        `json:"effective_concurrency_limit"`
+	PauseNewLeases            bool                       `json:"pause_new_leases,omitempty"`
+	Directives                []HostResourceDirective    `json:"directives,omitempty"`
+	Limits                    sandbox.ResourceLimits     `json:"limits,omitzero"`
+	EffectiveIsolation        sandbox.EffectiveIsolation `json:"effective_isolation,omitzero"`
+	UpdatedAtMS               uint64                     `json:"updated_at_ms,omitempty"`
+}
 
 // ServeCancelParams is serve.cancel's request.
 type ServeCancelParams struct {
