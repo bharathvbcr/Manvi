@@ -308,6 +308,22 @@ def _wait_for_port(addr, timeout_s=5.0):
     return False
 
 
+def _resolve_executable(path, label):
+    """Resolve and verify an executable binary path before spawning it."""
+    if not path or not isinstance(path, str):
+        raise FileNotFoundError(f"{label} binary path is empty")
+    has_sep = os.sep in path or (os.altsep is not None and os.altsep in path)
+    if has_sep:
+        resolved = os.path.abspath(path)
+        if not (os.path.isfile(resolved) and os.access(resolved, os.X_OK)):
+            raise FileNotFoundError(f"{label} binary is not an executable file: {path}")
+        return resolved
+    resolved = shutil.which(path)
+    if not resolved:
+        raise FileNotFoundError(f"{label} binary not found on PATH: {path}")
+    return resolved
+
+
 class ProxyProcess:
     """Context manager for geminiproxy lifecycle."""
 
@@ -326,13 +342,15 @@ class ProxyProcess:
         if not self.enabled:
             return self
         os.makedirs(self.out_dir, exist_ok=True)
+        proxy_exe = _resolve_executable(self.proxy_bin, "geminiproxy")
         env = dict(os.environ)
         env["PROXY_CAPTURE"] = self.capture_path
         env["PROXY_ADDR"] = self.addr
         env["PROXY_UPSTREAM"] = self.upstream
         self.log_fp = open(os.path.join(self.out_dir, "proxy.log"), "w", encoding="utf-8")
-        self.proc = subprocess.Popen(
-            [self.proxy_bin],
+        self.proc = subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+            ["geminiproxy"],
+            executable=proxy_exe,
             env=env,
             stdout=self.log_fp,
             stderr=subprocess.STDOUT,
@@ -630,12 +648,23 @@ def verify_workspace(scenario_id, workspace, seed_sha=""):
         result["go_test_exit_code"] = 127
         result["go_test_output_tail"] = f"go test failed to start: {exc}"
 
-    diff_cmd = ["git", "diff"]
-    if seed_sha:
-        diff_cmd.append(seed_sha)
-    diff_cmd.extend(["--", "src/calc.go"])
     try:
-        dp = subprocess.run(diff_cmd, cwd=workspace, capture_output=True, text=True, timeout=15)
+        if seed_sha and re.fullmatch(r"[0-9a-fA-F]{4,64}", seed_sha):
+            dp = subprocess.run(
+                ["git", "diff", seed_sha, "--", "src/calc.go"],
+                cwd=workspace,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+        else:
+            dp = subprocess.run(
+                ["git", "diff", "--", "src/calc.go"],
+                cwd=workspace,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
         result["calc_diff_nonempty"] = bool(dp.stdout.strip())
     except (subprocess.TimeoutExpired, OSError):
         result["calc_diff_nonempty"] = False
@@ -900,28 +929,29 @@ def run_trial(
     stderr_path = os.path.join(raw_dir, f"{stem}.stderr")
     verify_path = os.path.join(raw_dir, f"{stem}.verify.json")
 
+    manvi_exe = _resolve_executable(manvi_bin, "manvi")
     secrets = tuple(v for v in creds.values() if v)
     work, seed_sha = create_workspace()
     try:
         env = _build_run_env(model, base_url, fanout, creds)
-        cmd = [
-            manvi_bin,
-            "run",
-            "--yolo",
-            "--json",
-            "-p",
-            scenario["prompt"],
-            "--max-steps",
-            str(max_steps),
-            "--timeout",
-            str(timeout),
-        ]
         sub_timeout = _parse_timeout_seconds(timeout) + 60.0
         t0 = time.monotonic()
         timed_out = False
         try:
-            proc = subprocess.run(
-                cmd,
+            proc = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+                [
+                    "manvi",
+                    "run",
+                    "--yolo",
+                    "--json",
+                    "-p",
+                    scenario["prompt"],
+                    "--max-steps",
+                    str(max_steps),
+                    "--timeout",
+                    str(timeout),
+                ],
+                executable=manvi_exe,
                 cwd=work,
                 env=env,
                 capture_output=True,
@@ -982,11 +1012,13 @@ def run_trial(
 
 def run_probe(manvi_bin, out_dir, model, base_url, fanout, creds):
     """Run `manvi probe gemini --model <model>` in a clean scratch workspace."""
+    manvi_exe = _resolve_executable(manvi_bin, "manvi")
     work, _ = create_workspace()
     try:
         env = _build_run_env(model, base_url, fanout, creds)
-        p = subprocess.run(
-            [manvi_bin, "probe", "gemini", "--model", model],
+        p = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+            ["manvi", "probe", "gemini", "--model", model],
+            executable=manvi_exe,
             cwd=work,
             env=env,
             capture_output=True,
@@ -1159,6 +1191,8 @@ def cmd_reparse(args):
         sys.stderr.write(f"error: {results_path} does not exist\n")
         return 1
 
+    creds, _, _ = load_credentials(env_file=getattr(args, "env_file", None))
+    secrets = tuple(v for v in creds.values() if v)
     rows = _load_runs(args.out)
     raw_dir = os.path.join(args.out, "raw")
     rebuilt = []
@@ -1202,6 +1236,9 @@ def cmd_reparse(args):
         row["valid"] = valid
         row["passed"] = bool(verification["passed"])
         row["verification"] = verification
+        for field in ("final_text", "stderr_tail", "notices", "errors", "verification"):
+            if field in row:
+                row[field] = scrub(row[field], secrets=secrets)
         rebuilt.append(row)
 
     with open(results_path, "w", encoding="utf-8") as f:

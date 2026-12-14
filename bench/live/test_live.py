@@ -499,6 +499,107 @@ emit(kind="turn.usage", input_tokens=1000, output_tokens=200, cost_nano_usd=100_
             self.assertEqual(rows[0]["fanout"], 2)
             self.assertTrue(rows[0]["passed"])
 
+    def test_resolve_executable_and_static_subprocess_audit(self):
+        import ast
+
+        with tempfile.TemporaryDirectory() as d:
+            missing = os.path.join(d, "nope")
+            with self.assertRaises(FileNotFoundError):
+                rl._resolve_executable(missing, "manvi")
+            non_exec = os.path.join(d, "plain.txt")
+            with open(non_exec, "w", encoding="utf-8") as f:
+                f.write("hello\n")
+            os.chmod(non_exec, 0o644)
+            with self.assertRaises(FileNotFoundError):
+                rl._resolve_executable(non_exec, "manvi")
+
+        src_path = os.path.join(rl.HERE, "run_live.py")
+        with open(src_path, encoding="utf-8") as f:
+            tree = ast.parse(f.read(), filename=src_path)
+        checked = 0
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            if (
+                isinstance(func, ast.Attribute)
+                and isinstance(func.value, ast.Name)
+                and func.value.id == "subprocess"
+                and func.attr in ("run", "Popen", "call", "check_call", "check_output")
+            ):
+                checked += 1
+                self.assertTrue(node.args, f"subprocess.{func.attr} at L{node.lineno} missing args")
+                first_arg = node.args[0]
+                self.assertIsInstance(
+                    first_arg,
+                    ast.List,
+                    f"subprocess.{func.attr} at L{node.lineno} must pass a list literal",
+                )
+                self.assertTrue(first_arg.elts, f"subprocess.{func.attr} at L{node.lineno} empty list")
+                self.assertIsInstance(
+                    first_arg.elts[0],
+                    ast.Constant,
+                    f"subprocess.{func.attr} at L{node.lineno} argv[0] must be a static string",
+                )
+                self.assertIsInstance(
+                    first_arg.elts[0].value,
+                    str,
+                    f"subprocess.{func.attr} at L{node.lineno} argv[0] must be a static string",
+                )
+                for kw in node.keywords:
+                    if kw.arg == "shell":
+                        self.assertFalse(
+                            isinstance(kw.value, ast.Constant) and kw.value.value,
+                            f"subprocess.{func.attr} at L{node.lineno} must not set shell=True",
+                        )
+        self.assertGreaterEqual(checked, 10)
+
+    def test_reparse_scrubs_secrets_and_repo_paths(self):
+        with tempfile.TemporaryDirectory() as d:
+            out_dir = os.path.join(d, "out")
+            raw_dir = os.path.join(out_dir, "raw")
+            os.makedirs(raw_dir, exist_ok=True)
+            secret = "AIzaSy-secret-reparse-token-999"
+            ndjson_path = os.path.join(raw_dir, "05-lease-and-scope-r0.ndjson")
+            with open(ndjson_path, "w", encoding="utf-8") as f:
+                f.write(json.dumps({"kind": "step.usage"}) + "\n")
+                f.write(json.dumps({"kind": "tool.start", "tool": "devcouncil_next_task", "arguments": {}}) + "\n")
+                f.write(json.dumps({"kind": "tool.result", "is_error": False}) + "\n")
+                f.write(json.dumps({"kind": "tool.start", "tool": "devcouncil_verify_task", "arguments": {}}) + "\n")
+                f.write(json.dumps({"kind": "tool.result", "is_error": False}) + "\n")
+                f.write(
+                    json.dumps({
+                        "kind": "assistant.text",
+                        "text": f"No tasks are ready in {rl.REPO_ROOT} (key={secret}).",
+                    }) + "\n"
+                )
+                f.write(json.dumps({"kind": "turn.usage", "input_tokens": 10, "output_tokens": 5}) + "\n")
+            with open(os.path.join(out_dir, "runs.jsonl"), "w", encoding="utf-8") as f:
+                f.write(json.dumps({
+                    "scenario": "05-lease-and-scope",
+                    "rep": 0,
+                    "fanout": 2,
+                    "exit_code": 0,
+                    "wall_s": 0.1,
+                }) + "\n")
+
+            prev_key = os.environ.get("GEMINI_API_KEY")
+            os.environ["GEMINI_API_KEY"] = secret
+            try:
+                rc = rl.main(["reparse", "--out", out_dir])
+            finally:
+                if prev_key is None:
+                    os.environ.pop("GEMINI_API_KEY", None)
+                else:
+                    os.environ["GEMINI_API_KEY"] = prev_key
+            self.assertEqual(rc, 0)
+            rows = rl._load_runs(out_dir)
+            self.assertEqual(len(rows), 1)
+            self.assertNotIn(secret, rows[0]["final_text"])
+            self.assertIn("<redacted>", rows[0]["final_text"])
+            self.assertNotIn(rl.REPO_ROOT, rows[0]["final_text"])
+            self.assertIn("<repo>", rows[0]["final_text"])
+
 
 if __name__ == "__main__":
     # verify.sh reads the count from the last line.
