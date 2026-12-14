@@ -103,9 +103,9 @@ func TestRunEnforcesBoundsAndProcessGroupTimeout(t *testing.T) {
 		t.Skip("uses #!/bin/sh stub")
 	}
 	dir := t.TempDir()
-	statusJSON := `{"host_contract_version":1,"schema_version":29,"expected_schema_version":29,` +
-		`"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db",` +
-		`"generation_id":3,"node_count":1,"edge_count":1,"is_fresh":true}`
+	statusJSON := fmt.Sprintf(`{"host_contract_version":%d,"schema_version":29,"expected_schema_version":29,`+
+		`"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db",`+
+		`"generation_id":3,"node_count":1,"edge_count":1,"is_fresh":true}`, devmap.HostContractVersion)
 
 	writeStub := func(name, body string) *devmap.Client {
 		bin := filepath.Join(dir, name)
@@ -158,7 +158,7 @@ func TestRunEnforcesBoundsAndProcessGroupTimeout(t *testing.T) {
 func TestValidateStatus(t *testing.T) {
 	ready := func() *devmap.Status {
 		return &devmap.Status{
-			HostContractVersion: 1, SchemaRelation: "current", ReaderReady: true, QueryReady: true,
+			HostContractVersion: devmap.HostContractVersion, SchemaRelation: "current", ReaderReady: true, QueryReady: true,
 			DBPath: "/tmp/index.db", GenerationID: 7, Capabilities: map[string]any{"explore": true},
 		}
 	}
@@ -169,7 +169,9 @@ func TestValidateStatus(t *testing.T) {
 		name   string
 		mutate func(*devmap.Status)
 	}{
-		{"wrong contract version", func(s *devmap.Status) { s.HostContractVersion = 0 }},
+		{"contract version 0", func(s *devmap.Status) { s.HostContractVersion = 0 }},
+		{"contract version 1 (stale v1)", func(s *devmap.Status) { s.HostContractVersion = 1 }},
+		{"contract version 3 (future v3)", func(s *devmap.Status) { s.HostContractVersion = 3 }},
 		{"reader not ready", func(s *devmap.Status) { s.ReaderReady = false }},
 		{"query not ready", func(s *devmap.Status) { s.QueryReady = false }},
 		{"blank db path", func(s *devmap.Status) { s.DBPath = "   " }},
@@ -198,9 +200,9 @@ func TestRunQualifiesAgainstReadinessAndSnapshot(t *testing.T) {
 		t.Skip("uses #!/bin/sh stub")
 	}
 	status := func(db string, generation int, queryReady bool, extra string) string {
-		return fmt.Sprintf(`{"host_contract_version":1,"schema_version":29,"expected_schema_version":29,`+
+		return fmt.Sprintf(`{"host_contract_version":%d,"schema_version":29,"expected_schema_version":29,`+
 			`"schema_relation":"current","reader_ready":true,"query_ready":%t,"db_path":"%s",`+
-			`"generation_id":%d,"is_fresh":true,"capabilities":{"explore":true%s}}`, queryReady, db, generation, extra)
+			`"generation_id":%d,"is_fresh":true,"capabilities":{"explore":true%s}}`, devmap.HostContractVersion, queryReady, db, generation, extra)
 	}
 	// The first status read answers status1 and every later one status2; the
 	// stub records each subcommand it is asked for.
@@ -282,9 +284,9 @@ func TestRunAccessAndWritersFallbackAndVerbatimUnrecordedSites(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("uses #!/bin/sh stub")
 	}
-	statusJSON := `{"host_contract_version":1,"schema_version":29,"expected_schema_version":29,` +
-		`"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db",` +
-		`"generation_id":4,"node_count":1,"edge_count":1,"is_fresh":true}`
+	statusJSON := fmt.Sprintf(`{"host_contract_version":%d,"schema_version":29,"expected_schema_version":29,`+
+		`"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db",`+
+		`"generation_id":4,"node_count":1,"edge_count":1,"is_fresh":true}`, devmap.HostContractVersion)
 
 	t.Run("older binary lacks access and writers subcommands", func(t *testing.T) {
 		dir := t.TempDir()
@@ -372,9 +374,9 @@ func TestSupportsSubcommandProbeCacheReuseAndInvalidation(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("uses #!/bin/sh stub")
 	}
-	statusJSON := `{"host_contract_version":1,"schema_version":29,"expected_schema_version":29,` +
-		`"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db",` +
-		`"generation_id":4,"node_count":1,"edge_count":1,"is_fresh":true}`
+	statusJSON := fmt.Sprintf(`{"host_contract_version":%d,"schema_version":29,"expected_schema_version":29,`+
+		`"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db",`+
+		`"generation_id":4,"node_count":1,"edge_count":1,"is_fresh":true}`, devmap.HostContractVersion)
 
 	t.Run("reuses cached probe across repeated calls", func(t *testing.T) {
 		dir := t.TempDir()
@@ -496,9 +498,9 @@ func TestRunFiltersUnadvertisedFlagsAndRetriesClapMismatch(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("uses #!/bin/sh stub")
 	}
-	statusJSON := `{"host_contract_version":1,"schema_version":29,"expected_schema_version":29,` +
-		`"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db",` +
-		`"generation_id":4,"node_count":1,"edge_count":1,"is_fresh":true}`
+	statusJSON := fmt.Sprintf(`{"host_contract_version":%d,"schema_version":29,"expected_schema_version":29,`+
+		`"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db",`+
+		`"generation_id":4,"node_count":1,"edge_count":1,"is_fresh":true}`, devmap.HostContractVersion)
 
 	t.Run("omits unadvertised optional flags and passes advertised ones", func(t *testing.T) {
 		dir := t.TempDir()

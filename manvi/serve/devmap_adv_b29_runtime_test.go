@@ -324,7 +324,7 @@ func TestAdvB29RuntimeCloseDuringRealCallLeavesNoChildBehind(t *testing.T) {
 	p := NewWarmDevmapPool(script)
 	h := p.ForRoot(root)
 	errc := make(chan error, 1)
-	go func() { _, err := h.Status(context.Background()); errc <- err }()
+	go func() { _, err := h.Dead(context.Background()); errc <- err }()
 	deadline := time.Now().Add(20 * time.Second)
 	var pids []string
 	for time.Now().Before(deadline) {
@@ -741,7 +741,7 @@ func TestAdvB29RuntimeCallReachingAClientAfterPoolCloseLeaksNoChild(t *testing.T
 	if err := p.Close(); err != nil {
 		t.Fatal(err)
 	}
-	_, _ = c.Status(context.Background()) // the call arrives late
+	_, _ = c.Dead(context.Background()) // the call arrives late
 	done()
 	time.Sleep(300 * time.Millisecond)
 	if alive := liveMCPChildren(logPath); len(alive) > 0 {
@@ -756,7 +756,7 @@ func TestAdvB29RuntimeCloseDuringAnInFlightWarmCallLeaksNoChild(t *testing.T) {
 	p := NewWarmDevmapPool(script)
 	h := p.ForRoot(resolvedDir(t))
 	errc := make(chan error, 1)
-	go func() { _, err := h.Status(context.Background()); errc <- err }()
+	go func() { _, err := h.Dead(context.Background()); errc <- err }()
 	deadline := time.Now().Add(20 * time.Second)
 	for time.Now().Before(deadline) {
 		if _, err := os.Stat(calledPath); err == nil {

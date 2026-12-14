@@ -396,7 +396,7 @@ func qualifyStatus(ctx context.Context, client *devmap.Client, kind string) (*de
 	if err != nil {
 		return nil, err
 	}
-	if status == nil || status.HostContractVersion <= 0 {
+	if status == nil || status.HostContractVersion != devmap.HostContractVersion {
 		// Warm MCP devmap_status omits host_contract_version; qualify against
 		// the CLI status endpoint the same way dc/devmap.Client.Advanced does.
 		cliStatus, cliErr := devmap.New(client.Binary, client.Root).Status(ctx)
@@ -412,13 +412,19 @@ func qualifyStatus(ctx context.Context, client *devmap.Client, kind string) (*de
 }
 
 // ValidateStatus refuses a status that cannot qualify an answer of this kind: a
-// missing or contract-less one, an index whose reader or query side is not
+// missing or contract-mismatched one, an index whose reader or query side is not
 // ready, one that names no concrete snapshot (database path and generation),
 // or one that explicitly disables the kind's capability. A capability key that
 // is absent is not a refusal: older devmaps do not advertise the extended kinds.
 func ValidateStatus(status *devmap.Status, kind string) error {
-	if status == nil || status.HostContractVersion <= 0 {
+	if status == nil {
 		return errors.New("devmap returned no usable index status")
+	}
+	if status.HostContractVersion != devmap.HostContractVersion {
+		return fmt.Errorf(
+			"devmap host contract %d is unsupported; this build requires %d "+
+				"(rebuild devmap from DevCouncil or run `bash scripts/install.sh --with-components`)",
+			status.HostContractVersion, devmap.HostContractVersion)
 	}
 	if !status.ReaderReady || !status.QueryReady {
 		return fmt.Errorf("devmap query is not ready (schema_relation=%q reader_ready=%t query_ready=%t)",

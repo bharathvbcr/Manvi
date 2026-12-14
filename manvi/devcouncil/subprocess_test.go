@@ -93,7 +93,7 @@ func TestAVerifierCannotLeaveADescendantBehind(t *testing.T) {
 	pidFile := filepath.Join(dir, "pid")
 	bin := writeScript(t, dir, "dcverify",
 		"(sleep 60 </dev/null >/dev/null 2>&1 & echo $! > "+pidFile+")\n"+
-			`printf '{"ok":true,"verifier":"dc-verify","schema_version":1}'`+"\n")
+			`printf '{"ok":true,"verifier":"dc-verify","schema_version":2}'`+"\n")
 
 	if err := (rigorClient{Binary: bin}).available(context.Background()); err != nil {
 		t.Fatalf("health: %v", err)

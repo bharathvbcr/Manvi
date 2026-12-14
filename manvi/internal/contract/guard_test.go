@@ -30,7 +30,7 @@ const flagsModulePath = "github.com/bharathvbcr/DevCouncil/backend/go_orchestrat
 // describe the present.
 var (
 	allowedFlags = map[string]string{
-		// (empty — every flag in the catalogue is read by production code)
+		"LLMLocalToolSurface": "added in DevCouncil 1d82b1cf to replace deprecated llm.local.core_tools_only/dynamic_tools; not yet wired in Manvi",
 	}
 	allowedRoleFields = map[string]string{
 		// (empty — every field of agents.Definition is load-bearing)

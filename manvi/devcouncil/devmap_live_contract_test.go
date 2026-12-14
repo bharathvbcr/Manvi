@@ -218,7 +218,7 @@ func TestLiveDevmapBuildManifestStatusAndStackedSeed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("client.Status failed: %v", err)
 	}
-	if status == nil || status.HostContractVersion <= 0 || !status.QueryReady || !status.IsFresh {
+	if status == nil || status.HostContractVersion != devmap.HostContractVersion || !status.QueryReady || !status.IsFresh {
 		t.Fatalf("unexpected status: %+v", status)
 	}
 
