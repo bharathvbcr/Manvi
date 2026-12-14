@@ -252,6 +252,11 @@ func coreToolsOnly(reg *flags.Registry, provider string) bool {
 	if provider != local.Name {
 		return false
 	}
+	if reg != nil {
+		if surface, origin, err := reg.String(flags.LLMLocalToolSurface); err == nil && origin != flags.OriginDefault {
+			return surface == flags.ToolSurfaceCoreOnly
+		}
+	}
 	return harnessBool(reg, flags.LLMLocalCoreToolsOnly)
 }
 
@@ -393,6 +398,12 @@ func resolveToolProfile(reg *flags.Registry, provider string) tools.Profile {
 		return tools.ProfileFull
 	}
 	if provider == local.Name {
+		if surface, origin, err := reg.String(flags.LLMLocalToolSurface); err == nil && origin != flags.OriginDefault {
+			if surface == flags.ToolSurfaceDynamic {
+				return tools.ProfileMinimal
+			}
+			return tools.ProfileFull
+		}
 		// The shipped flag default (owned by DevCouncil's catalog) is true, which
 		// would keep local sessions dynamic. A local session declares the static
 		// full set unless the operator set llm.local.dynamic_tools themselves, so

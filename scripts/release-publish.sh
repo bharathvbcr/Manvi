@@ -49,8 +49,8 @@ binaries=()
 while IFS= read -r file; do binaries+=("$file"); done < <(find dist -maxdepth 1 -type f -name 'manvi-*' ! -name '*.sbom.cdx.json' | sort)
 sboms=()
 while IFS= read -r file; do sboms+=("$file"); done < <(find dist -maxdepth 1 -type f -name 'manvi-*.sbom.cdx.json' | sort)
-if [[ "${#binaries[@]}" -ne 5 || "${#sboms[@]}" -ne 5 || ! -s dist/SHA256SUMS ]]; then
-  echo "expected 5 binaries, 5 SBOMs and SHA256SUMS, found ${#binaries[@]} binaries and ${#sboms[@]} SBOMs" >&2
+if [[ "${#binaries[@]}" -ne 10 || "${#sboms[@]}" -ne 10 || ! -s dist/SHA256SUMS ]]; then
+  echo "expected 10 binaries (5 manvi + 5 manvi-desktop), 10 SBOMs and SHA256SUMS, found ${#binaries[@]} binaries and ${#sboms[@]} SBOMs" >&2
   printf '  %s\n' "${binaries[@]}" "${sboms[@]}" >&2
   exit 1
 fi
@@ -63,16 +63,19 @@ notes="dist/RELEASE_NOTES.md"
   fi
   cat "$curated"
   printf '\n\n---\n\n### Build variants\n\n'
-  printf -- '- `windows-amd64.exe` is built with `CGO_ENABLED=0`: it has no Gusset engine (gusset supports only unix targets). It is not Authenticode-signed.\n'
-  printf -- '- Every binary has a CycloneDX SBOM beside it (`<binary>.sbom.cdx.json`); `SHA256SUMS` covers the binaries and the SBOMs.\n'
+  printf -- '- Each platform ships both `manvi` (CLI) and `manvi-desktop` (desktop broker).\n'
+  printf -- '- `manvi-<tag>-windows-amd64.exe` is built with `CGO_ENABLED=0`: it has no Gusset engine (gusset supports only unix targets). Neither Windows binary is Authenticode-signed.\n'
+  printf -- '- Every binary (`manvi` and `manvi-desktop`) has a CycloneDX SBOM beside it (`<binary>.sbom.cdx.json`); `SHA256SUMS` covers all binaries and SBOMs.\n'
   if [[ "$unsigned" == "1" ]]; then
     printf -- '- macOS: UNSIGNED (see above).\n'
   else
-    printf -- '- macOS binaries are signed with a Developer ID certificate and notarized.\n'
+    printf -- '- macOS binaries (`manvi` and `manvi-desktop`) are signed with a Developer ID certificate and notarized.\n'
   fi
 } > "$notes"
 
 command -v jq >/dev/null || { echo "jq is required to write PROVENANCE.json" >&2; exit 1; }
+go_version="$(awk '$1 == "go" && NF >= 2 {print $2; exit}' manvi/go.mod)"
+test -n "$go_version" || { echo "could not read Go version from manvi/go.mod" >&2; exit 1; }
 module_pins="$(awk -F'\t' '!/^#/ && NF >= 3 {printf "%s=%s\n", $1, $3}' scripts/module-pins.txt)"
 jq -n \
   --arg tag "$RELEASE_TAG" \
@@ -83,6 +86,7 @@ jq -n \
   --arg run_attempt "${GITHUB_RUN_ATTEMPT:-}" \
   --arg server "${GITHUB_SERVER_URL:-https://github.com}" \
   --arg verify_run "${VERIFY_RUN_URL:-}" \
+  --arg go "$go_version" \
   --arg rust "${RUST_TOOLCHAIN:-}" \
   --arg node "$(node --version)" \
   --arg modules "$module_pins" \
@@ -95,7 +99,7 @@ jq -n \
     run: ($server + "/" + $repository + "/actions/runs/" + $run_id),
     run_attempt: $run_attempt,
     verify_run: $verify_run,
-    toolchain: {rust: $rust, node: $node},
+    toolchain: {go: $go, rust: $rust, node: $node},
     modules: ($modules | split("\n") | map(select(length > 0) | split("=") | {(.[0]): .[1]}) | add),
     sha256: ($sums | split("\n") | map(select(length > 0) | capture("^(?<digest>[0-9a-f]{64})  (?<name>.+)$")) | map({(.name): .digest}) | add)
   }' > dist/PROVENANCE.json

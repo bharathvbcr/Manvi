@@ -115,11 +115,15 @@ function writeCompleteSet(dir, tag, opts) {
 describe("assets", () => {
   it("names the Windows binary with .exe and an unsigned darwin binary UNSIGNED", () => {
     assert.ok(expectedBinaries("v0.0.5").includes("manvi-v0.0.5-windows-amd64.exe"));
+    assert.ok(expectedBinaries("v0.0.5").includes("manvi-desktop-v0.0.5-windows-amd64.exe"));
     assert.equal(binaryName("v0.0.5", "darwin-arm64", { unsigned: true }), "manvi-v0.0.5-darwin-arm64-UNSIGNED");
+    assert.equal(binaryName("v0.0.5", "darwin-arm64", { unsigned: true, name: "manvi-desktop" }), "manvi-desktop-v0.0.5-darwin-arm64-UNSIGNED");
     assert.equal(binaryName("v0.0.5", "linux-arm64", { unsigned: true }), "manvi-v0.0.5-linux-arm64");
     assert.equal(binaryName("v0.0.5", "windows-amd64", { unsigned: true }), "manvi-v0.0.5-windows-amd64.exe");
-    assert.equal(expectedBinaries("v0.0.5").length, 5);
+    assert.equal(expectedBinaries("v0.0.5").length, 10);
+    assert.equal(expectedSboms("v0.0.5").length, 10);
     assert.equal(expectedSboms("v0.0.5")[0], "manvi-v0.0.5-darwin-amd64.sbom.cdx.json");
+    assert.ok(expectedSboms("v0.0.5").includes("manvi-desktop-v0.0.5-darwin-amd64.sbom.cdx.json"));
   });
 
   it("rejects a missing binary, an empty file, a zip, and an extra name", () => {
@@ -163,8 +167,9 @@ describe("assets", () => {
     assert.deepEqual(assetProblems(dir, "v0.0.5"), []);
     const body = writeChecksums(dir, "v0.0.5");
     assert.match(body, /^[0-9a-f]{64} {2}manvi-v0\.0\.5-darwin-amd64\n/);
-    assert.equal(body.trim().split("\n").length, 10);
+    assert.equal(body.trim().split("\n").length, 20);
     assert.match(body, / {2}manvi-v0\.0\.5-windows-amd64\.exe\.sbom\.cdx\.json\n/);
+    assert.match(body, / {2}manvi-desktop-v0\.0\.5-windows-amd64\.exe\.sbom\.cdx\.json\n/);
   });
 
   it("with unsigned set, accepts the -UNSIGNED darwin names and refuses the signed ones", () => {
@@ -217,14 +222,25 @@ describe("workflow", () => {
     assert.ok(bare.some((line) => line.includes("does not sign")));
   });
 
-  it("accepts the workflows in this tree", () => {
-    const problems = workflowProblems({
+  it("accepts the workflows in this tree and rejects tool-versions.env drift", () => {
+    const current = {
       releaseYaml: readFileSync(path.join(REPO_ROOT, ".github", "workflows", "release.yml"), "utf8"),
       verifyYaml: readFileSync(path.join(REPO_ROOT, ".github", "workflows", "verify.yml"), "utf8"),
       publishScript: readFileSync(path.join(REPO_ROOT, "scripts", "release-publish.sh"), "utf8"),
       buildScript: readFileSync(path.join(REPO_ROOT, "scripts", "release-build.sh"), "utf8"),
+      toolVersionsEnv: readFileSync(path.join(REPO_ROOT, "scripts", "tool-versions.env"), "utf8"),
+    };
+    assert.deepEqual(workflowProblems(current), []);
+    const rustDrift = workflowProblems({
+      ...current,
+      releaseYaml: current.releaseYaml.replace(/RUST_TOOLCHAIN:\s*"[^"]+"/, 'RUST_TOOLCHAIN: "1.99.0"'),
     });
-    assert.deepEqual(problems, []);
+    assert.ok(rustDrift.some((line) => line.includes("RUST_TOOLCHAIN") && line.includes("tool-versions.env")));
+    const nodeDrift = workflowProblems({
+      ...current,
+      releaseYaml: current.releaseYaml.replace(/node-version:\s*\S+/, "node-version: 20.0.0"),
+    });
+    assert.ok(nodeDrift.some((line) => line.includes("node-version") && line.includes("tool-versions.env")));
   });
 });
 

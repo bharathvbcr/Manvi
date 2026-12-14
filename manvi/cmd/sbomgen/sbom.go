@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"path/filepath"
 	"runtime/debug"
 	"sort"
 	"strings"
@@ -65,8 +66,9 @@ type BOM struct {
 
 // CargoMetadata is the subset of `cargo metadata --format-version 1` used.
 type CargoMetadata struct {
-	Packages []CargoPackage `json:"packages"`
-	Resolve  *CargoResolve  `json:"resolve"`
+	Packages      []CargoPackage `json:"packages"`
+	Resolve       *CargoResolve  `json:"resolve"`
+	WorkspaceRoot string         `json:"workspace_root"`
 }
 
 // CargoPackage is one crate in the metadata.
@@ -144,16 +146,19 @@ func pinFor(path string, pins []Pin) (Pin, bool) {
 
 // Input is everything one SBOM is built from.
 type Input struct {
-	Tag          string
-	BinaryName   string
-	BinarySHA256 string
-	Build        *debug.BuildInfo
-	// Cargo is nil for a binary that links no Rust engine.
+	Tag           string
+	ComponentName string
+	BinaryName    string
+	BinarySHA256  string
+	Build         *debug.BuildInfo
+	// RustOnly marks a pure-Rust binary (such as manvi-desktop) with no Go build info.
+	RustOnly bool
+	// Cargo is nil for a Go binary that links no Rust engine.
 	Cargo *CargoMetadata
 	// RustTarget names the triple Cargo was resolved for.
 	RustTarget string
-	// Pins are the module pins. Every replaced Go module and every Rust path
-	// crate must resolve to one, or Build fails.
+	// Pins are the module pins. Every replaced Go module and every external
+	// Rust path crate must resolve to one, or Build fails.
 	Pins []Pin
 }
 
@@ -192,41 +197,68 @@ func purlCargo(name, version string) string {
 // crate list, or Rust crates attached to a binary that has no engine, would
 // otherwise produce an SBOM that quietly misdescribes the artifact.
 func Build(in Input) (*BOM, error) {
-	if in.Build == nil {
-		return nil, errors.New("no Go build info for the binary")
-	}
 	if in.Tag == "" || in.BinaryName == "" {
 		return nil, errors.New("tag and binary name are required")
 	}
 	if len(in.BinarySHA256) != sha256.Size*2 {
 		return nil, fmt.Errorf("binary SHA-256 %q is not 64 hex characters", in.BinarySHA256)
 	}
-	cgo := setting(in.Build, "CGO_ENABLED") == "1"
-	switch {
-	case cgo && in.Cargo == nil:
-		return nil, errors.New("binary is built with CGO_ENABLED=1 but no cargo metadata was supplied; the Rust crates would be missing")
-	case !cgo && in.Cargo != nil:
-		return nil, errors.New("cargo metadata was supplied for a binary built without cgo; it links no Rust crates")
+	compName := in.ComponentName
+	if compName == "" {
+		compName = "manvi"
 	}
-
-	rootRef := "manvi@" + in.Tag
-	root := Component{
-		Type:    "application",
-		BOMRef:  rootRef,
-		Name:    "manvi",
-		Version: in.Tag,
-		Hashes:  []Hash{{Alg: "SHA-256", Content: in.BinarySHA256}},
-		Properties: []Property{
+	rootRef := compName + "@" + in.Tag
+	var root Component
+	if in.RustOnly {
+		if in.Build != nil {
+			return nil, errors.New("rust-only binary must not supply Go build info")
+		}
+		if in.Cargo == nil {
+			return nil, errors.New("rust-only binary requires cargo metadata")
+		}
+		props := []Property{
 			{Name: "manvi:artifact", Value: in.BinaryName},
-			{Name: "go:version", Value: in.Build.GoVersion},
-			{Name: "go:CGO_ENABLED", Value: setting(in.Build, "CGO_ENABLED")},
-			{Name: "go:GOOS", Value: setting(in.Build, "GOOS")},
-			{Name: "go:GOARCH", Value: setting(in.Build, "GOARCH")},
-			{Name: "manvi:gusset-engine", Value: map[bool]string{true: "linked", false: "not linked (CGO_ENABLED=0)"}[cgo]},
-		},
-	}
-	if tags := setting(in.Build, "-tags"); tags != "" {
-		root.Properties = append(root.Properties, Property{Name: "go:tags", Value: tags})
+		}
+		if in.RustTarget != "" {
+			props = append(props, Property{Name: "cargo:target", Value: in.RustTarget})
+		}
+		root = Component{
+			Type:       "application",
+			BOMRef:     rootRef,
+			Name:       compName,
+			Version:    in.Tag,
+			Hashes:     []Hash{{Alg: "SHA-256", Content: in.BinarySHA256}},
+			Properties: props,
+		}
+	} else {
+		if in.Build == nil {
+			return nil, errors.New("no Go build info for the binary")
+		}
+		cgo := setting(in.Build, "CGO_ENABLED") == "1"
+		switch {
+		case cgo && in.Cargo == nil:
+			return nil, errors.New("binary is built with CGO_ENABLED=1 but no cargo metadata was supplied; the Rust crates would be missing")
+		case !cgo && in.Cargo != nil:
+			return nil, errors.New("cargo metadata was supplied for a binary built without cgo; it links no Rust crates")
+		}
+		root = Component{
+			Type:    "application",
+			BOMRef:  rootRef,
+			Name:    compName,
+			Version: in.Tag,
+			Hashes:  []Hash{{Alg: "SHA-256", Content: in.BinarySHA256}},
+			Properties: []Property{
+				{Name: "manvi:artifact", Value: in.BinaryName},
+				{Name: "go:version", Value: in.Build.GoVersion},
+				{Name: "go:CGO_ENABLED", Value: setting(in.Build, "CGO_ENABLED")},
+				{Name: "go:GOOS", Value: setting(in.Build, "GOOS")},
+				{Name: "go:GOARCH", Value: setting(in.Build, "GOARCH")},
+				{Name: "manvi:gusset-engine", Value: map[bool]string{true: "linked", false: "not linked (CGO_ENABLED=0)"}[cgo]},
+			},
+		}
+		if tags := setting(in.Build, "-tags"); tags != "" {
+			root.Properties = append(root.Properties, Property{Name: "go:tags", Value: tags})
+		}
 	}
 
 	var components []Component
@@ -242,10 +274,13 @@ func Build(in Input) (*BOM, error) {
 		return nil
 	}
 
-	goMods := append([]*debug.Module{}, in.Build.Deps...)
-	if in.Build.Main.Path != "" {
-		m := in.Build.Main
-		goMods = append(goMods, &m)
+	var goMods []*debug.Module
+	if in.Build != nil {
+		goMods = append(goMods, in.Build.Deps...)
+		if in.Build.Main.Path != "" {
+			m := in.Build.Main
+			goMods = append(goMods, &m)
+		}
 	}
 	for _, m := range goMods {
 		if m == nil {
@@ -295,7 +330,7 @@ func Build(in Input) (*BOM, error) {
 
 	deps := []Dependency{}
 	if in.Cargo != nil {
-		rust, edges, err := rustComponents(in.Cargo, in.RustTarget, in.Pins)
+		rust, edges, err := rustComponents(in.Cargo, in.RustTarget, in.Pins, in.RustOnly, in.Tag)
 		if err != nil {
 			return nil, err
 		}
@@ -329,7 +364,18 @@ func Build(in Input) (*BOM, error) {
 	}, nil
 }
 
-func rustComponents(meta *CargoMetadata, target string, pins []Pin) ([]Component, []Dependency, error) {
+func withinWorkspace(manifestPath, workspaceRoot string) bool {
+	if manifestPath == "" || workspaceRoot == "" {
+		return false
+	}
+	rel, err := filepath.Rel(filepath.Clean(workspaceRoot), filepath.Clean(manifestPath))
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
+}
+
+func rustComponents(meta *CargoMetadata, target string, pins []Pin, allowWorkspace bool, tag string) ([]Component, []Dependency, error) {
 	if meta.Resolve == nil {
 		return nil, nil, errors.New("cargo metadata has no resolve graph (was it run with --no-deps?)")
 	}
@@ -358,14 +404,21 @@ func rustComponents(meta *CargoMetadata, target string, pins []Pin) ([]Component
 			c.PURL = purlCargo(p.Name, p.Version)
 		} else {
 			pin, ok := pinFor(p.ManifestPath, pins)
-			if !ok {
+			switch {
+			case ok:
+				c.Properties = append(c.Properties,
+					Property{Name: "cargo:source", Value: "path"},
+					Property{Name: "cargo:revision", Value: pin.SHA},
+					Property{Name: "manvi:pin-source", Value: pin.URL},
+				)
+			case allowWorkspace && withinWorkspace(p.ManifestPath, meta.WorkspaceRoot):
+				c.Properties = append(c.Properties,
+					Property{Name: "cargo:source", Value: "workspace"},
+					Property{Name: "manvi:tag", Value: tag},
+				)
+			default:
 				return nil, nil, fmt.Errorf("path crate %s (%s) is under no pinned checkout; the SBOM would carry no revision for it", p.Name, p.ManifestPath)
 			}
-			c.Properties = append(c.Properties,
-				Property{Name: "cargo:source", Value: "path"},
-				Property{Name: "cargo:revision", Value: pin.SHA},
-				Property{Name: "manvi:pin-source", Value: pin.URL},
-			)
 		}
 		if target != "" {
 			c.Properties = append(c.Properties, Property{Name: "cargo:target", Value: target})

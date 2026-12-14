@@ -93,12 +93,12 @@ func TestPinClaimMatcherRecognisesBothForms(t *testing.T) {
 // not read sibling checkouts. So the number is read BY HAND at a named pin and
 // recorded here; moving the pin fails this test until it is re-read.
 const (
-	schemaVerifiedAtPin  = "50c59247868fa3ffa0a9958ffefe97ce8e29e918"
-	workbenchSchemaAtPin = 17 // WORKBENCH_SCHEMA, rust/dc-store/src/workbench/mod.rs:43
+	schemaVerifiedAtPin  = "1d82b1cf63bbdeef76866bcbe1dace41d69eba58"
+	workbenchSchemaAtPin = 18 // WORKBENCH_SCHEMA, rust/dc-store/src/workbench/mod.rs:45
 	dcStoreSchemaAtPin   = 11 // SCHEMA_VERSION, rust/dc-store/src/lib.rs:61
 )
 
-var schemaWords = map[string]int{"eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14, "fifteen": 15, "sixteen": 16, "seventeen": 17}
+var schemaWords = map[string]int{"eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14, "fifteen": 15, "sixteen": 16, "seventeen": 17, "eighteen": 18}
 
 func TestWorkbenchSchemaStatedInDocsMatchesPin(t *testing.T) {
 	if got := pinsFromFile(t)["devcouncil"]; got != schemaVerifiedAtPin {

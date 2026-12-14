@@ -307,3 +307,47 @@ func TestParsePinsFailsClosed(t *testing.T) {
 		t.Errorf("CRLF pins: %v %v", p, err)
 	}
 }
+
+func TestRustOnlyBinarySBOM(t *testing.T) {
+	reg := "registry+https://github.com/rust-lang/crates.io-index"
+	meta := &CargoMetadata{
+		WorkspaceRoot: "/repo/native",
+		Packages: []CargoPackage{
+			{ID: "manvi-desktop 0.1.0", Name: "manvi-desktop", Version: "0.1.0", ManifestPath: "/repo/native/crates/manvi-desktop/Cargo.toml"},
+			{ID: "serde 1.0.230", Name: "serde", Version: "1.0.230", Source: &reg},
+		},
+		Resolve: &CargoResolve{
+			Nodes: []CargoNode{
+				{ID: "manvi-desktop 0.1.0", Deps: []string{"serde 1.0.230"}},
+				{ID: "serde 1.0.230"},
+			},
+		},
+	}
+	bom, err := Build(Input{
+		Tag:           "v0.1.0",
+		ComponentName: "manvi-desktop",
+		BinaryName:    "manvi-desktop-v0.1.0-linux-amd64",
+		BinarySHA256:  digest,
+		RustOnly:      true,
+		Cargo:         meta,
+		RustTarget:    "x86_64-unknown-linux-musl",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bom.Metadata.Component.Name != "manvi-desktop" || bom.Metadata.Component.BOMRef != "manvi-desktop@v0.1.0" {
+		t.Fatalf("unexpected root component: %+v", bom.Metadata.Component)
+	}
+	if len(bom.Components) != 2 {
+		t.Fatalf("expected 2 components, got %d", len(bom.Components))
+	}
+	if _, err := Build(Input{
+		Tag:           "v0.1.0",
+		ComponentName: "manvi-desktop",
+		BinaryName:    "manvi-desktop-v0.1.0-linux-amd64",
+		BinarySHA256:  digest,
+		RustOnly:      true,
+	}); err == nil {
+		t.Fatal("rust-only binary without cargo metadata must fail closed")
+	}
+}
