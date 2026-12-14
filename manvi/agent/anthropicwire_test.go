@@ -219,7 +219,7 @@ func TestToolErrorWireEncodingAcrossAdapters(t *testing.T) {
 				return gemini.New(url, adaptertest.Secret("gemini-test-key-value"))
 			},
 			bodies:    []string{geminiWireToolCall, geminiWireAnswer},
-			wantEmpty: `"text":"ERROR: (no output)"`,
+			wantEmpty: `"text":"ERROR: "`,
 			wantText:  `"text":"ERROR: boom"`,
 		},
 		{
@@ -244,8 +244,8 @@ func TestToolErrorWireEncodingAcrossAdapters(t *testing.T) {
 				}
 			},
 			bodies:    []string{openaiWireToolCall, openaiWireAnswer},
-			wantEmpty: `{"role":"tool","tool_call_id":"call_A","content":"ERROR: (no output)"}`,
-			wantText:  `{"role":"tool","tool_call_id":"call_A","content":"ERROR: boom"}`,
+			wantEmpty: `{"role":"tool","tool_call_id":"call_A","content":""}`,
+			wantText:  `{"role":"tool","tool_call_id":"call_A","content":"boom"}`,
 		},
 	}
 

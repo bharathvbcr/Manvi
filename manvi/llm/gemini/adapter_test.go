@@ -279,16 +279,16 @@ func TestAFailedToolResultSaysSoInItsText(t *testing.T) {
 	}
 }
 
-func TestAnEmptyFailedToolResultUsesNoOutputFallback(t *testing.T) {
+func TestAFailedToolResultKeepsTheBarePrefixWireShape(t *testing.T) {
 	cases := []struct {
 		name    string
 		content []llm.ContentBlock
 		want    string
 	}{
-		{"empty text block", []llm.ContentBlock{llm.TextBlock{Text: ""}}, `"ERROR: (no output)"`},
-		{"no content blocks", nil, `"ERROR: (no output)"`},
-		{"whitespace-only text block", []llm.ContentBlock{llm.TextBlock{Text: " \t\n"}}, `"ERROR: (no output)"`},
-		{"already prefixed", []llm.ContentBlock{llm.TextBlock{Text: "ERROR: no such file"}}, `"ERROR: no such file"`},
+		{"empty text block", []llm.ContentBlock{llm.TextBlock{Text: ""}}, `"ERROR: "`},
+		{"no content blocks", nil, `"ERROR: "`},
+		{"whitespace-only text block", []llm.ContentBlock{llm.TextBlock{Text: " \t\n"}}, `"ERROR:  \t\n"`},
+		{"already prefixed", []llm.ContentBlock{llm.TextBlock{Text: "ERROR: no such file"}}, `"ERROR: ERROR: no such file"`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -318,9 +318,6 @@ func TestAnEmptyFailedToolResultUsesNoOutputFallback(t *testing.T) {
 			sent := server.Requests()[0]
 			if strings.Contains(sent, `"is_error"`) {
 				t.Errorf("is_error was sent: %s", sent)
-			}
-			if strings.Contains(sent, `"ERROR: ERROR: `) {
-				t.Errorf("duplicate ERROR prefix was sent: %s", sent)
 			}
 			if !strings.Contains(sent, tc.want) {
 				t.Errorf("sent = %s, want %s", sent, tc.want)

@@ -359,10 +359,12 @@ func toWireInputShaped(msg llm.Message, shape historyShapeInfo) ([]wireInput, er
 				// Carried in the text because no documented example puts an
 				// is_error field on this wire, and an unknown parameter here is
 				// not a degraded result — it is a refusal of the whole request.
+				// The wire text is the prefix followed by the result text,
+				// unchanged from before the prefix was centralized.
 				if len(merged) > 0 && merged[0].Type == DeltaText {
-					merged[0].Text = transport.FormatToolError(merged[0].Text)
+					merged[0].Text = transport.ToolErrorPrefix + merged[0].Text
 				} else {
-					merged = append([]wireContent{{Type: DeltaText, Text: transport.FormatToolError("")}}, merged...)
+					merged = append([]wireContent{{Type: DeltaText, Text: transport.ToolErrorPrefix}}, merged...)
 				}
 			}
 			encoded, err := json.Marshal(merged)

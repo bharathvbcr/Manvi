@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/llm/transport"
 )
 
 // The chat-completions wire requires `content` on a role:"tool" message, so an
@@ -33,16 +34,16 @@ func TestAToolMessageAlwaysCarriesContent(t *testing.T) {
 		}}, `[{"role":"tool","tool_call_id":"call_1","content":"out"}]`},
 		{"empty error tool output", llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{
 			llm.ToolResultBlock{ToolCallID: "call_1", IsError: true, Content: []llm.ContentBlock{llm.TextBlock{Text: ""}}},
-		}}, `[{"role":"tool","tool_call_id":"call_1","content":"ERROR: (no output)"}]`},
+		}}, `[{"role":"tool","tool_call_id":"call_1","content":""}]`},
 		{"error tool output without content blocks", llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{
 			llm.ToolResultBlock{ToolCallID: "call_1", IsError: true},
-		}}, `[{"role":"tool","tool_call_id":"call_1","content":"ERROR: (no output)"}]`},
+		}}, `[{"role":"tool","tool_call_id":"call_1","content":""}]`},
 		{"whitespace-only error tool output", llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{
 			llm.ToolResultBlock{ToolCallID: "call_1", IsError: true, Content: []llm.ContentBlock{llm.TextBlock{Text: "  \n\t"}}},
-		}}, `[{"role":"tool","tool_call_id":"call_1","content":"ERROR: (no output)"}]`},
+		}}, `[{"role":"tool","tool_call_id":"call_1","content":"  \n\t"}]`},
 		{"non-empty error tool output", llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{
 			llm.ToolResultBlock{ToolCallID: "call_1", IsError: true, Content: []llm.ContentBlock{llm.TextBlock{Text: "permission denied"}}},
-		}}, `[{"role":"tool","tool_call_id":"call_1","content":"ERROR: permission denied"}]`},
+		}}, `[{"role":"tool","tool_call_id":"call_1","content":"permission denied"}]`},
 		{"already-prefixed error tool output", llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{
 			llm.ToolResultBlock{ToolCallID: "call_1", IsError: true, Content: []llm.ContentBlock{llm.TextBlock{Text: "ERROR: permission denied"}}},
 		}}, `[{"role":"tool","tool_call_id":"call_1","content":"ERROR: permission denied"}]`},
@@ -128,16 +129,30 @@ func TestToolErrorFormattingThroughStream(t *testing.T) {
 		want      string
 	}{
 		{
-			name:    "default empty error",
+			name:    "default empty error is sent unchanged",
 			isError: true,
 			text:    "",
-			want:    `{"role":"tool","tool_call_id":"call_1","content":"ERROR: (no output)"}`,
+			want:    `{"role":"tool","tool_call_id":"call_1","content":""}`,
 		},
 		{
-			name:    "default non-empty error",
+			name:    "default non-empty error is sent unchanged",
 			isError: true,
 			text:    "no such file",
-			want:    `{"role":"tool","tool_call_id":"call_1","content":"ERROR: no such file"}`,
+			want:    `{"role":"tool","tool_call_id":"call_1","content":"no such file"}`,
+		},
+		{
+			name:      "opt-in transport.FormatToolError marks an empty error",
+			formatter: transport.FormatToolError,
+			isError:   true,
+			text:      "",
+			want:      `{"role":"tool","tool_call_id":"call_1","content":"ERROR: (no output)"}`,
+		},
+		{
+			name:      "opt-in transport.FormatToolError marks a non-empty error",
+			formatter: transport.FormatToolError,
+			isError:   true,
+			text:      "no such file",
+			want:      `{"role":"tool","tool_call_id":"call_1","content":"ERROR: no such file"}`,
 		},
 		{
 			name: "custom formatter overrides error result",

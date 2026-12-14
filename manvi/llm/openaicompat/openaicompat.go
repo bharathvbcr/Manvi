@@ -130,7 +130,9 @@ type Options struct {
 	ResolveToolMode func(ctx context.Context, req llm.Request) ToolMode
 	// FormatToolError formats the content of a failed tool result (IsError: true)
 	// for the OpenAI-compatible role:"tool" wire message, which has no native
-	// is_error field. Nil defaults to transport.FormatToolError.
+	// is_error field. Nil (the default) sends the result text unchanged;
+	// transport.FormatToolError is available for hosts that want the "ERROR: "
+	// marker the Gemini wire carries.
 	FormatToolError func(string) string
 	// HeaderTimeout bounds the wait for response headers: zero keeps the
 	// transport's default for the endpoint (see transport.Client) unless
@@ -208,9 +210,6 @@ func New(opts Options) *Adapter {
 	}
 	if opts.StallTimeout == 0 {
 		opts.StallTimeout = DefaultStallTimeout
-	}
-	if opts.FormatToolError == nil {
-		opts.FormatToolError = transport.FormatToolError
 	}
 	client := transport.New(opts.Name, opts.BaseURL, opts.Header)
 	switch {
@@ -500,9 +499,6 @@ func toWireMessages(msg llm.Message, name string) ([]wireMessage, error) {
 }
 
 func toWireMessagesWithErrorFormatter(msg llm.Message, name string, formatToolError func(string) string) ([]wireMessage, error) {
-	if formatToolError == nil {
-		formatToolError = transport.FormatToolError
-	}
 	var results []wireMessage
 	primary := wireMessage{Role: string(msg.Role)}
 	var text strings.Builder
@@ -541,7 +537,7 @@ func toWireMessagesWithErrorFormatter(msg llm.Message, name string, formatToolEr
 				}
 			}
 			content := body.String()
-			if b.IsError {
+			if b.IsError && formatToolError != nil {
 				content = formatToolError(content)
 			}
 			results = append(results, wireMessage{
