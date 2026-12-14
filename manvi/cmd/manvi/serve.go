@@ -17,6 +17,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
+	batchbedrock "github.com/bharathvbcr/Manvi/manvi/batch/bedrock"
 	"github.com/bharathvbcr/Manvi/manvi/codingagent"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/gussetcheck"
@@ -83,6 +84,24 @@ serve.stop_all ends them. The server exits on SIGINT/SIGTERM, or after
 SIGHUP and SIGPIPE do not end it, so a closed terminal or a closed stderr pipe
 leaves it running.
 `
+
+func init() {
+	_ = flags.DeclareRuntimeEnv(
+		"MANVI_BEDROCK_BATCH_BUCKET",
+		"MANVI_BEDROCK_BATCH_ROLE_ARN",
+		"MANVI_BEDROCK_BATCH_REGION",
+		"MANVI_BEDROCK_BATCH_STATE_DIR",
+	)
+}
+
+func servePRReviewBatchConfig() batchbedrock.Config {
+	return batchbedrock.Config{
+		Bucket:   strings.TrimSpace(os.Getenv("MANVI_BEDROCK_BATCH_BUCKET")),
+		RoleARN:  strings.TrimSpace(os.Getenv("MANVI_BEDROCK_BATCH_ROLE_ARN")),
+		Region:   strings.TrimSpace(os.Getenv("MANVI_BEDROCK_BATCH_REGION")),
+		StateDir: strings.TrimSpace(os.Getenv("MANVI_BEDROCK_BATCH_STATE_DIR")),
+	}
+}
 
 // serveCommand runs the stdio server until stdin closes or the process is
 // signalled.
@@ -225,14 +244,16 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 	defer func() { _ = devmapPool.Close() }()
 	forRoot := func(root string) serve.DevmapClient { return devmapPool.ForRoot(root) }
 	resolver := serveHarnessResolver(reg)
+	prReview := &serve.PRReviewModule{
+		Deps: serve.PRReviewDeps{
+			VerifierBinary: toolBinary("MANVI_VERIFY_BINARY", "dcverify"),
+			Devmap:         forRoot,
+			Batch:          servePRReviewBatchConfig(),
+		},
+	}
 	modules := []serve.Module{
 		serve.HarnessModule{Resolver: resolver},
-		&serve.PRReviewModule{
-			Deps: serve.PRReviewDeps{
-				VerifierBinary: toolBinary("MANVI_VERIFY_BINARY", "dcverify"),
-				Devmap:         forRoot,
-			},
-		},
+		prReview,
 	}
 	var client *store.Client
 	var runner *serve.EnhancementRunner
@@ -406,7 +427,7 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 		return closeErr
 	}
 	if listenPath != "" {
-		activity := serve.CombineBackgroundActivity(managed, verify, scan, runner)
+		activity := serve.CombineBackgroundActivity(managed, verify, scan, runner, prReview)
 		err = serveOnSocket(ctx, notes, listenPath, idleExit, options, managed, activity, closeRunners)
 	} else {
 		stdioCtx, stdioCancel := context.WithCancel(ctx)

@@ -21,6 +21,10 @@ under **Unreleased** in the same commit as the code.
 
 ## [Unreleased]
 
+### Added
+
+- `manvi serve` `PRReviewModule` now exposes three additive protocol v1 asynchronous AWS Bedrock Batch operations (`work.review.pr.batch.submit`, `work.review.pr.batch.poll`, and `work.review.pr.batch.resume`) wired to `manvi/batch/bedrock.Worker` with durable manifests and `budget.Ledger` files under `MANVI_BEDROCK_BATCH_STATE_DIR`, multi-model job grouping, restart recovery, S3 cleanup, Ed25519-signed `dc.ReviewRecord` emission, and `CombineBackgroundActivity` tracking while keeping synchronous `work.review.pr` locked to the `flex` tier (`contracts/serve.ops.schema.json`).
+
 ### Fixed
 
 - Workspace mutations now clear repeat counts for other tool calls in the same turn (`manvi/agent`), eliminating false repeat refusals, `StallCost` penalties, and unnecessary reasoning effort escalations during multi-step edit-test and edit-batch-read cycles while preserving the mutating call's own repeat count so consecutive identical mutations still hit `RepeatLimit`.

@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
+	batchbedrock "github.com/bharathvbcr/Manvi/manvi/batch/bedrock"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/bedrock"
@@ -32,6 +33,17 @@ const (
 	// dc.ReviewRecord, and optionally verifies an opt-in auto-fix patch in an
 	// isolated worktree without holding GitHub credentials.
 	OpWorkReviewPR = "work.review.pr"
+	// OpWorkReviewPRBatchSubmit submits an asynchronous multi-persona pull
+	// request review to AWS Bedrock Batch (50% discounted batch tier).
+	OpWorkReviewPRBatchSubmit = "work.review.pr.batch.submit"
+	// OpWorkReviewPRBatchPoll polls an asynchronous Bedrock Batch PR review and
+	// returns the signed PRReviewResult once all submitted jobs reach terminal
+	// states.
+	OpWorkReviewPRBatchPoll = "work.review.pr.batch.poll"
+	// OpWorkReviewPRBatchResume advances pending Bedrock Batch checkpoints from
+	// StateDir (e.g. after a manvi serve restart), settling budgets and cleaning
+	// up staged S3 objects.
+	OpWorkReviewPRBatchResume = "work.review.pr.batch.resume"
 
 	defaultPRReviewRubricPath = ".devcouncil/pr_review_rubric.md"
 	defaultPRReviewRubricBody = "Evaluate correctness, security, blast radius, error handling, and adherence to repository invariants."
@@ -160,10 +172,15 @@ type PRReviewDeps struct {
 	SigningKey   ed25519.PrivateKey
 	// Timeout bounds one work.review.pr execution. Zero uses defaultPRReviewTimeout.
 	Timeout time.Duration
+	// Batch configures optional asynchronous AWS Bedrock Batch PR reviews
+	// (work.review.pr.batch.submit, work.review.pr.batch.poll, and
+	// work.review.pr.batch.resume). Bucket, RoleARN, and StateDir must all be
+	// configured by the operator before batch reviews are accepted.
+	Batch batchbedrock.Config
 }
 
-// PRReviewModule exposes host-plane multi-persona PR review (`work.review.pr`)
-// over Manvi's serve protocol.
+// PRReviewModule exposes host-plane multi-persona PR review (`work.review.pr`
+// and `work.review.pr.batch.*`) over Manvi's serve protocol.
 type PRReviewModule struct {
 	Deps PRReviewDeps
 
@@ -174,9 +191,19 @@ type PRReviewModule struct {
 	keyErr    error
 }
 
-// Configure registers work.review.pr on r.
+// Configure registers work.review.pr and the asynchronous work.review.pr.batch.*
+// operations on r.
 func (m *PRReviewModule) Configure(r *Router) error {
-	return r.Register(OpWorkReviewPR, m.handleReviewPR)
+	if err := r.Register(OpWorkReviewPR, m.handleReviewPR); err != nil {
+		return err
+	}
+	if err := r.Register(OpWorkReviewPRBatchSubmit, m.handleReviewPRBatchSubmit); err != nil {
+		return err
+	}
+	if err := r.Register(OpWorkReviewPRBatchPoll, m.handleReviewPRBatchPoll); err != nil {
+		return err
+	}
+	return r.Register(OpWorkReviewPRBatchResume, m.handleReviewPRBatchResume)
 }
 
 func (m *PRReviewModule) signingKey() (string, ed25519.PrivateKey, string, error) {
@@ -350,15 +377,7 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 
 	// Execute each persona in complete isolation (fresh prompt, zero shared history,
 	// no write tools, no cross-persona leakage).
-	type personaOutcome struct {
-		run          dc.ReviewerRun
-		findings     []personaFinding
-		summary      string
-		inputTokens  int
-		outputTokens int
-		budgetHit    bool
-	}
-	outcomes := make([]personaOutcome, len(personas))
+	outcomes := make([]prPersonaOutcome, len(personas))
 	var isolationVerified = true
 	for i, persona := range personas {
 		userPrompt := buildIsolatedPersonaPrompt(persona, rubric, params, diffScope)
@@ -382,7 +401,7 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 			if errors.Is(callErr, context.Canceled) {
 				status = dc.ReviewerCancelled
 			}
-			outcomes[i] = personaOutcome{
+			outcomes[i] = prPersonaOutcome{
 				run: dc.ReviewerRun{
 					ID:      persona.ID,
 					Persona: persona.Persona,
@@ -395,7 +414,7 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 			continue
 		}
 		parsedSummary, parsedFindings := parsePersonaResponse(persona.Persona, text)
-		outcomes[i] = personaOutcome{
+		outcomes[i] = prPersonaOutcome{
 			run: dc.ReviewerRun{
 				ID:      persona.ID,
 				Persona: persona.Persona,
@@ -409,6 +428,32 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 		}
 	}
 
+	return m.assemblePRReviewResult(runCtx, root, params, taskID, rubric, diffScope, personas, outcomes, isolationVerified, ledger, meteredProvider, personas[0].InferenceTier)
+}
+
+type prPersonaOutcome struct {
+	run          dc.ReviewerRun
+	findings     []personaFinding
+	summary      string
+	inputTokens  int
+	outputTokens int
+	budgetHit    bool
+}
+
+func (m *PRReviewModule) assemblePRReviewResult(
+	ctx context.Context,
+	root string,
+	params PRReviewParams,
+	taskID string,
+	rubric dc.ReviewRubric,
+	diffScope prDiffScope,
+	personas []PRReviewPersona,
+	outcomes []prPersonaOutcome,
+	isolationVerified bool,
+	ledger *budget.Ledger,
+	meteredProvider llm.Provider,
+	inferenceTier string,
+) (PRReviewResult, *Error) {
 	// Assemble dc.ReviewRecord, deduplicated findings, and inline comments.
 	var (
 		reviewerRuns   = make([]dc.ReviewerRun, 0, len(outcomes))
@@ -470,7 +515,7 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 	}
 
 	if anyBudgetHit && completedCount < dc.MinIndependentReviewers {
-		return nil, &Error{
+		return PRReviewResult{}, &Error{
 			Code:    ErrBudgetExceeded,
 			Message: fmt.Sprintf("budget ceiling (%d nano-USD) exhausted before %d personas completed (%d completed)", params.BudgetEnvelope.MaxSpendNanoUSD, dc.MinIndependentReviewers, completedCount),
 		}
@@ -503,27 +548,27 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 
 	keyID, privKey, pubKeyB64, keyErr := m.signingKey()
 	if keyErr != nil {
-		return nil, &Error{Code: ErrInternal, Message: fmt.Sprintf("review signing key: %v", keyErr)}
+		return PRReviewResult{}, &Error{Code: ErrInternal, Message: fmt.Sprintf("review signing key: %v", keyErr)}
 	}
 	if err := record.Sign(keyID, privKey); err != nil {
-		return nil, &Error{Code: ErrInternal, Message: fmt.Sprintf("sign review record: %v", err)}
+		return PRReviewResult{}, &Error{Code: ErrInternal, Message: fmt.Sprintf("sign review record: %v", err)}
 	}
 	if err := record.Validate(); err != nil {
-		return nil, &Error{Code: ErrInternal, Message: fmt.Sprintf("validate review record: %v", err)}
+		return PRReviewResult{}, &Error{Code: ErrInternal, Message: fmt.Sprintf("validate review record: %v", err)}
 	}
 
 	// Optional opt-in auto-fix workflow (never holds GitHub credentials).
 	var autoFixRes *PRAutoFixResult
 	if params.AutoFix != nil && params.AutoFix.Enabled {
-		afRes, afIn, afOut := m.runAutoFix(runCtx, root, params, meteredProvider, inlineComments)
+		afRes, afIn, afOut := m.runAutoFix(ctx, root, params, meteredProvider, inlineComments)
 		totalInTok += afIn
 		totalOutTok += afOut
 		autoFixRes = afRes
 	}
 
-	snap, snapErr := ledger.Snapshot(runCtx)
+	snap, snapErr := ledger.Snapshot(ctx)
 	if snapErr != nil {
-		return nil, &Error{Code: ErrInternal, Message: fmt.Sprintf("read budget ledger snapshot: %v", snapErr)}
+		return PRReviewResult{}, &Error{Code: ErrInternal, Message: fmt.Sprintf("read budget ledger snapshot: %v", snapErr)}
 	}
 
 	overallSummary := fmt.Sprintf("Completed %d/%d independent reviewer personas on %d file(s) (%d finding(s)).",
@@ -549,7 +594,7 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 			SettledCalls:    snap.Settled,
 			InputTokens:     totalInTok,
 			OutputTokens:    totalOutTok,
-			InferenceTier:   personas[0].InferenceTier,
+			InferenceTier:   inferenceTier,
 		},
 		AutoFix: autoFixRes,
 	}, nil
@@ -837,8 +882,8 @@ func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRR
 		if params.Personas[0].Model != "" {
 			model = params.Personas[0].Model
 		}
-		if params.Personas[0].InferenceTier != "" {
-			tier = params.Personas[0].InferenceTier
+		if t := strings.ToLower(strings.TrimSpace(params.Personas[0].InferenceTier)); t != "" && t != llm.ServiceTierBatch {
+			tier = t
 		}
 	}
 

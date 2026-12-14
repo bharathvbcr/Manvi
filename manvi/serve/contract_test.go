@@ -164,9 +164,15 @@ var contractTypes = map[string]reflect.Type{
 	"PRPlanParams":    reflect.TypeFor[PRPlanParams](),
 	"PRExecuteParams": reflect.TypeFor[PRExecuteParams](),
 	"PRCommandResult": reflect.TypeFor[PRCommandResult](),
-	// Multi-persona PR review plane: work.review.pr.
-	"PRReviewParams": reflect.TypeFor[PRReviewParams](),
-	"PRReviewResult": reflect.TypeFor[PRReviewResult](),
+	// Multi-persona PR review plane: work.review.pr and work.review.pr.batch.*.
+	"PRReviewParams":            reflect.TypeFor[PRReviewParams](),
+	"PRReviewResult":            reflect.TypeFor[PRReviewResult](),
+	"PRReviewBatchSubmitParams": reflect.TypeFor[PRReviewBatchSubmitParams](),
+	"PRReviewBatchSubmitResult": reflect.TypeFor[PRReviewBatchSubmitResult](),
+	"PRReviewBatchPollParams":   reflect.TypeFor[PRReviewBatchPollParams](),
+	"PRReviewBatchPollResult":   reflect.TypeFor[PRReviewBatchPollResult](),
+	"PRReviewBatchResumeParams": reflect.TypeFor[PRReviewBatchResumeParams](),
+	"PRReviewBatchResumeResult": reflect.TypeFor[PRReviewBatchResumeResult](),
 }
 
 // contractOpSpec binds a served operation to its parameter and result type
@@ -246,6 +252,9 @@ var contractOperations = map[string]contractOpSpec{
 	OpPRExecute:                       {Params: "PRExecuteParams", Result: "PRCommandResult"},
 	OpVerifyTask:                      {Params: "VerifyTaskParams", Result: "VerifyResult"},
 	OpWorkReviewPR:                    {Params: "PRReviewParams", Result: "PRReviewResult"},
+	OpWorkReviewPRBatchSubmit:         {Params: "PRReviewBatchSubmitParams", Result: "PRReviewBatchSubmitResult"},
+	OpWorkReviewPRBatchPoll:           {Params: "PRReviewBatchPollParams", Result: "PRReviewBatchPollResult"},
+	OpWorkReviewPRBatchResume:         {Params: "PRReviewBatchResumeParams", Result: "PRReviewBatchResumeResult"},
 }
 
 // contractErrorCodes is the canonical sorted list of all E_* wire error codes
@@ -1339,6 +1348,32 @@ func scanServeErrorCodes(t *testing.T) []string {
 	}
 	slices.Sort(out)
 	return out
+}
+
+func TestServeContractDeclaresPRReviewBatchOpsAdditively(t *testing.T) {
+	raw, err := os.ReadFile(contractPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var committed serveContract
+	if err := json.Unmarshal(raw, &committed); err != nil {
+		t.Fatal(err)
+	}
+	for _, op := range []string{OpWorkReviewPRBatchSubmit, OpWorkReviewPRBatchPoll, OpWorkReviewPRBatchResume} {
+		if !slices.Contains(committed.Ops.Optional, op) || slices.Contains(committed.Ops.Always, op) {
+			t.Errorf("%s must be under ops.optional and not ops.always in the committed contract", op)
+		}
+	}
+	// Synchronous work.review.pr must remain locked to flex.
+	syncTier := committed.Types["PRReviewParams"].Fields["personas"].Items.Fields["inference_tier"]
+	if !slices.Equal(syncTier.Enum, []string{llm.ServiceTierFlex}) {
+		t.Errorf("PRReviewParams.personas[].inference_tier enum = %v, want [%s]", syncTier.Enum, llm.ServiceTierFlex)
+	}
+	// Asynchronous work.review.pr.batch.submit must declare batch tier.
+	batchTier := committed.Types["PRReviewBatchSubmitParams"].Fields["personas"].Items.Fields["inference_tier"]
+	if !slices.Equal(batchTier.Enum, []string{llm.ServiceTierBatch}) {
+		t.Errorf("PRReviewBatchSubmitParams.personas[].inference_tier enum = %v, want [%s]", batchTier.Enum, llm.ServiceTierBatch)
+	}
 }
 
 func TestServeContractDeclaresHelloNegotiationAdditively(t *testing.T) {

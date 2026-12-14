@@ -157,11 +157,25 @@ type SocketConfig struct {
 	peer func(*net.UnixConn) (uint32, error)
 }
 
+// ActivityCounter reports the number of active background jobs owned by a
+// runner or module.
+type ActivityCounter interface {
+	ActiveCount() int
+}
+
 // CombineBackgroundActivity returns a BackgroundActivity callback aggregating
-// active background work across all workbench runners. Any nil runner is ignored.
-func CombineBackgroundActivity(managed *ManagedRunner, verify *VerifyRunner, scan *ScanRunner, enhancements *EnhancementRunner) func() int {
+// active background work across all workbench runners and optional extra
+// activity counters (such as pending Bedrock Batch PR reviews). Any nil runner
+// or counter is ignored.
+func CombineBackgroundActivity(managed *ManagedRunner, verify *VerifyRunner, scan *ScanRunner, enhancements *EnhancementRunner, extra ...ActivityCounter) func() int {
 	return func() int {
-		return managed.ActiveCount() + verify.ActiveCount() + scan.ActiveCount() + enhancements.ActiveCount()
+		total := managed.ActiveCount() + verify.ActiveCount() + scan.ActiveCount() + enhancements.ActiveCount()
+		for _, c := range extra {
+			if c != nil {
+				total += c.ActiveCount()
+			}
+		}
+		return total
 	}
 }
 
