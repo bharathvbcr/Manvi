@@ -212,19 +212,21 @@ func TestProvenanceDropsDistinguishEmptiedReplayStateAndBlocks(t *testing.T) {
 	base := localDrop(1)
 	emptied := base
 	emptied.Emptied = true
+	emptiedMerged := emptied
+	emptiedMerged.MergedAdjacentUser = true
 	withReplay := base
 	withReplay.ReplayState = true
 	twoBlocks := base
 	twoBlocks.Blocks = []string{"reasoning", "reasoning"}
 
-	for i, d := range []llm.Drop{base, emptied, withReplay, twoBlocks} {
+	for i, d := range []llm.Drop{base, emptied, emptiedMerged, withReplay, twoBlocks} {
 		if err := log.RecordProvenanceDrops([]llm.Drop{d}); err != nil {
 			t.Fatalf("case %d: %v", i, err)
 		}
 	}
 	evCount, allDrops := provenanceDropsInLog(t, log)
-	if evCount != 4 || len(allDrops) != 4 {
-		t.Fatalf("events=%d drops=%d, want 4 distinct records", evCount, len(allDrops))
+	if evCount != 5 || len(allDrops) != 5 {
+		t.Fatalf("events=%d drops=%d, want 5 distinct records", evCount, len(allDrops))
 	}
 }
 

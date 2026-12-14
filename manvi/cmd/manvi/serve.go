@@ -114,7 +114,7 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 			}
 			return fmt.Errorf("--attach cannot be combined with %q", args[0])
 		}
-		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM) //nolint:gocritic // CLI attach entry point originates the signal-bound root context
 		defer stop()
 		return attachToSocket(ctx, notes, attachPath, os.Stdin, out)
 	}
@@ -192,7 +192,7 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 	// SIGINT and SIGTERM end the server as cleanly as a closed stdin. Without
 	// this a host that kills the sidecar leaves a half-written line on the
 	// wire, which the host then reports as a protocol error against itself.
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM) //nolint:gocritic // CLI serve entry point originates the signal-bound root context
 	defer stop()
 
 	var hostRPC *serve.HostRPC

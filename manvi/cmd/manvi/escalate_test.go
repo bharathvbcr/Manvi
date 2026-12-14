@@ -158,10 +158,10 @@ func TestAnEmptyAnswerIsReRunOnTheNextTierFromAFreshConversation(t *testing.T) {
 	}
 
 	seen := p.requests()
-	if len(seen) != 2 || seen[0].Model != "lite-model" || seen[1].Model != "heavy-model" {
-		t.Fatalf("requests went to %v, want lite then heavy", modelsOf(seen))
+	if len(seen) != 3 || seen[0].Model != "lite-model" || seen[1].Model != "lite-model" || seen[2].Model != "heavy-model" {
+		t.Fatalf("requests went to %v, want lite (initial + empty bounce) then heavy", modelsOf(seen))
 	}
-	rerun := seen[1]
+	rerun := seen[2]
 	if len(rerun.Messages) != 1 {
 		t.Fatalf("the re-run replayed a transcript: %d messages", len(rerun.Messages))
 	}
@@ -176,16 +176,16 @@ func TestAnEmptyAnswerIsReRunOnTheNextTierFromAFreshConversation(t *testing.T) {
 	if !strings.HasPrefix(text, "find the leak") || !strings.Contains(text, "empty summary") {
 		t.Errorf("the re-run's prompt = %q", text)
 	}
-	// Cache writes of both attempts are in the child's usage, and the meter
+	// Cache writes of all attempts are in the child's usage, and the meter
 	// keeps each model's own.
-	if out.Usage.CacheWriteTokens != 400 {
-		t.Errorf("child cache writes = %d, want both attempts' 400", out.Usage.CacheWriteTokens)
+	if out.Usage.CacheWriteTokens != 500 {
+		t.Errorf("child cache writes = %d, want all attempts' 500", out.Usage.CacheWriteTokens)
 	}
 	byModel := map[string]int{}
 	for _, u := range meter.ByModel() {
 		byModel[u.Model] = u.CacheWriteTokens
 	}
-	if byModel["anthropic/lite-model"] != 100 || byModel["anthropic/heavy-model"] != 300 {
+	if byModel["anthropic/lite-model"] != 200 || byModel["anthropic/heavy-model"] != 300 {
 		t.Errorf("per-model cache writes = %v", byModel)
 	}
 }
@@ -216,8 +216,8 @@ func TestAReRunThatIsEmptyAgainIsExhausted(t *testing.T) {
 	if exhausted.From != agents.TierBasic || exhausted.To != agents.TierLite {
 		t.Errorf("exhausted %s -> %s", exhausted.From, exhausted.To)
 	}
-	if got := len(p.requests()); got != 2 {
-		t.Fatalf("%d requests; one fresh re-run is the whole ladder", got)
+	if got := len(p.requests()); got != 4 {
+		t.Fatalf("%d requests; two tiers with one empty bounce each is 4 requests", got)
 	}
 	if len(out.Escalations) != 1 {
 		t.Errorf("the exhausted child's report lost its escalation: %+v", out.Escalations)
@@ -249,8 +249,8 @@ func TestChildrenThatCannotClimbAreNotReRun(t *testing.T) {
 			if errors.As(err, &exhausted) {
 				t.Fatal("a child that never climbed was reported exhausted")
 			}
-			if got := len(p.requests()); got != 1 {
-				t.Fatalf("%d requests, want 1", got)
+			if got := len(p.requests()); got != 2 {
+				t.Fatalf("%d requests, want 2 (initial + bounded empty bounce, no escalation)", got)
 			}
 		})
 	}
@@ -398,8 +398,8 @@ func TestTheRoleSystemPromptIsByteIdenticalAcrossStepsAndTiers(t *testing.T) {
 		t.Fatal(err)
 	}
 	seen := p.requests()
-	if len(seen) != 3 {
-		t.Fatalf("%d requests, want two lite steps and one heavy", len(seen))
+	if len(seen) != 4 {
+		t.Fatalf("%d requests, want three lite steps (tool, empty, empty bounce) and one heavy", len(seen))
 	}
 	for i, req := range seen {
 		if req.System != seen[0].System {

@@ -81,10 +81,14 @@ type Options struct {
 	// neither is interruptible after the fact.
 	DefaultMaxTokens int
 	// Validate checks an assembled request against the provider's catalogue
-	// before it is sent. Required — a provider that serves anything should say
-	// so with a permissive function rather than by leaving this nil, so the
-	// choice is visible at the call site rather than implied by a zero value.
+	// before it is sent. Required unless ValidateContext is set — a provider
+	// that serves anything should say so with a permissive function rather than
+	// by leaving both nil, so the choice is visible at the call site rather
+	// than implied by a zero value.
 	Validate func(llm.Request) error
+	// ValidateContext is an optional context-aware alternative to Validate.
+	// When set, Stream invokes it with the caller's context instead of Validate.
+	ValidateContext func(context.Context, llm.Request) error
 	// Header builds the per-request headers, including authorisation. It is a
 	// function because a credential must be resolved at request time, not at
 	// construction: a harness that caches one cannot pick up a rotated key.
@@ -186,8 +190,8 @@ func New(opts Options) *Adapter {
 	if opts.Name == "" {
 		panic("openaicompat: Name is required; provenance depends on it")
 	}
-	if opts.Validate == nil {
-		panic("openaicompat: Validate is required; a provider that serves any model must say so explicitly")
+	if opts.Validate == nil && opts.ValidateContext == nil {
+		panic("openaicompat: Validate or ValidateContext is required; a provider that serves any model must say so explicitly")
 	}
 	if opts.Header == nil {
 		panic("openaicompat: Header is required; use an empty header for an unauthenticated server")
@@ -316,7 +320,11 @@ type wireCallFunc struct {
 
 // Stream begins a model call.
 func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, error) {
-	if err := a.opts.Validate(req); err != nil {
+	if a.opts.ValidateContext != nil {
+		if err := a.opts.ValidateContext(ctx, req); err != nil {
+			return nil, err
+		}
+	} else if err := a.opts.Validate(req); err != nil {
 		return nil, err
 	}
 	mode := a.resolveToolMode(ctx, req)
@@ -334,7 +342,9 @@ func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, erro
 	if err != nil {
 		return nil, err
 	}
-	return newStream(respBody, req.Model, req.Tools, a.opts, a.appliedMaxTokens(req)).bindContext(ctx), nil
+	return newStream(respBody, req.Model, req.Tools, a.opts, a.appliedMaxTokens(req)).
+		withCallIDPrefix(req.CallIDPrefix).
+		bindContext(ctx), nil
 }
 
 func (a *Adapter) resolveToolMode(ctx context.Context, req llm.Request) ToolMode {
@@ -486,6 +496,9 @@ func toWireMessages(msg llm.Message, name string) ([]wireMessage, error) {
 	for _, block := range msg.Content {
 		switch b := block.(type) {
 		case llm.TextBlock:
+			if msg.Role == llm.RoleUser && text.Len() > 0 && b.Text != "" {
+				text.WriteString("\n\n")
+			}
 			text.WriteString(b.Text)
 		case llm.ReasoningBlock:
 			// Reasoning is not replayable on this wire (see each provider's

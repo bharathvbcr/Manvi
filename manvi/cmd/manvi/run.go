@@ -136,7 +136,7 @@ type runOptions struct {
 // Ctrl-C or SIGTERM. Everything that waits on something outside the process,
 // including an approval pending on the host's descriptor, waits on this.
 func runContext(timeout time.Duration) (context.Context, context.CancelFunc) {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout) //nolint:gocritic // headless CLI entry point originates the run root context
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
 	go func() {
@@ -273,7 +273,7 @@ func runHeadless(out, notes io.Writer, reg *flags.Registry, args []string) (err 
 		if native.Session().TaskID == "" {
 			return
 		}
-		releaseCtx, releaseCancel := context.WithTimeout(context.Background(), 20*time.Second)
+		releaseCtx, releaseCancel := context.WithTimeout(context.Background(), 20*time.Second) //nolint:gocritic // post-run lease release must outlive a cancelled run context
 		defer releaseCancel()
 		result := pipeline.Run(releaseCtx, tools.Call{
 			ID: "shutdown", Name: "devcouncil_release_task", Arguments: []byte(`{}`),

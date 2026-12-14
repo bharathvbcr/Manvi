@@ -267,6 +267,13 @@ func outcomeNotices(o agent.Outcome, maxSteps int) []outcomeNotice {
 				Degraded: []string{"tool call arguments repaired"},
 			})
 		}
+		if o.Decoding.DuplicateIDsRefused {
+			out = append(out, outcomeNotice{
+				Text: "tool calls sharing a duplicate wire id were refused so their results would not " +
+					"be mispaired",
+				Degraded: []string{"duplicate tool call ids refused"},
+			})
+		}
 	}
 	if o.Denied > 0 {
 		out = append(out, outcomeNotice{

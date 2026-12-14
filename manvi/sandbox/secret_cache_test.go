@@ -399,7 +399,11 @@ func TestSecretPathCacheFailClosed(t *testing.T) {
 		t.Fatal("expected error for cancelled context")
 	}
 
-	// 3. Matcher error fails closed.
+	// 3. Matcher error fails closed. The stateless walk (every platform without
+	// directory stamps, Windows among them) consults the matcher only for names
+	// its pattern prefilter lets through, so the tree needs one: with a.txt
+	// alone the matcher is never asked and there is no error to fail closed on.
+	writeTestFiles(t, root, map[string]string{".env": "x"})
 	errMatcher := &countingMatcher{inner: policy.GoMatcher, err: errors.New("boom")}
 	if _, _, err := cache.FindSecretPaths(context.Background(), root, errMatcher); err == nil {
 		t.Fatal("expected error when matcher fails")

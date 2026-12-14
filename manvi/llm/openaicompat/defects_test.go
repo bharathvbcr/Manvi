@@ -260,10 +260,10 @@ func TestARepeatedIDOnEveryFragmentStillAccumulatesOneCall(t *testing.T) {
 	s := newStream(nil, "m", nil, Options{Name: "local"}, 0)
 	s.applyToolCalls([]wireToolCall{{Index: wireIndex(0), ID: "x", Function: wireCallFunc{Name: "alpha", Arguments: `{"a":`}}})
 	s.applyToolCalls([]wireToolCall{{Index: wireIndex(0), ID: "x", Function: wireCallFunc{Arguments: `1}`}}})
-	if len(s.calls) != 1 {
-		t.Fatalf("one call was split into %d", len(s.calls))
+	if s.assembler.count() != 1 {
+		t.Fatalf("one call was split into %d", s.assembler.count())
 	}
-	if got := s.calls[0].args.String(); got != `{"a":1}` {
+	if got := s.assembler.calls[0].args.String(); got != `{"a":1}` {
 		t.Errorf("args = %q", got)
 	}
 }
@@ -276,14 +276,14 @@ func TestALateArrivingIDAdoptsTheOpenCall(t *testing.T) {
 	s := newStream(nil, "m", nil, Options{Name: "local"}, 0)
 	s.applyToolCalls([]wireToolCall{{Index: wireIndex(0), Function: wireCallFunc{Name: "alpha", Arguments: `{"a":`}}})
 	s.applyToolCalls([]wireToolCall{{Index: wireIndex(0), ID: "real", Function: wireCallFunc{Arguments: `1}`}}})
-	if len(s.calls) != 1 {
-		t.Fatalf("one call was split into %d", len(s.calls))
+	if s.assembler.count() != 1 {
+		t.Fatalf("one call was split into %d", s.assembler.count())
 	}
-	if got := s.calls[0].args.String(); got != `{"a":1}` {
+	if got := s.assembler.calls[0].args.String(); got != `{"a":1}` {
 		t.Errorf("args = %q", got)
 	}
-	if s.calls[0].id != "real" {
-		t.Errorf("id = %q, want the server's own id", s.calls[0].id)
+	if s.assembler.calls[0].id != "real" {
+		t.Errorf("id = %q, want the server's own id", s.assembler.calls[0].id)
 	}
 }
 
@@ -300,13 +300,13 @@ func TestDuplicateIDsAcrossIndicesStayIsolatedAndAreRefused(t *testing.T) {
 	s.applyToolCalls([]wireToolCall{{Index: wireIndex(1), ID: "dup", Function: wireCallFunc{Arguments: `2}`}}})
 	s.done = true
 
-	if len(s.calls) != 2 {
-		t.Fatalf("expected 2 isolated accumulators, got %d", len(s.calls))
+	if s.assembler.count() != 2 {
+		t.Fatalf("expected 2 isolated accumulators, got %d", s.assembler.count())
 	}
-	if got := s.calls[0].args.String(); got != `{"a":1}` {
+	if got := s.assembler.calls[0].args.String(); got != `{"a":1}` {
 		t.Errorf("call 0 args = %q, want %q", got, `{"a":1}`)
 	}
-	if got := s.calls[1].args.String(); got != `{"b":2}` {
+	if got := s.assembler.calls[1].args.String(); got != `{"b":2}` {
 		t.Errorf("call 1 args = %q, want %q", got, `{"b":2}`)
 	}
 
@@ -321,6 +321,9 @@ func TestDuplicateIDsAcrossIndicesStayIsolatedAndAreRefused(t *testing.T) {
 	}
 	if len(resp.Malformed) != 2 {
 		t.Fatalf("expected 2 refused calls, got %d: %+v", len(resp.Malformed), resp.Malformed)
+	}
+	if !resp.Decoding.DuplicateIDsRefused || resp.Decoding.Clean() {
+		t.Errorf("expected Decoding.DuplicateIDsRefused=true, got %+v", resp.Decoding)
 	}
 }
 
@@ -352,6 +355,9 @@ func TestDuplicateIDWithMalformedSiblingStillRefusesCompleteCall(t *testing.T) {
 	if !strings.Contains(resp.Malformed[1].Reason, "shares id") {
 		t.Errorf("second call was not refused as duplicate id: %+v", resp.Malformed[1])
 	}
+	if !resp.Decoding.DuplicateIDsRefused || resp.Decoding.Clean() {
+		t.Errorf("expected Decoding.DuplicateIDsRefused=true, got %+v", resp.Decoding)
+	}
 }
 
 // Two omitted-index calls reusing the same wire id must stay isolated and both
@@ -364,13 +370,13 @@ func TestOmittedIndexCallsWithDuplicateIDStayIsolatedAndAreRefused(t *testing.T)
 	s.applyToolCalls([]wireToolCall{{Function: wireCallFunc{Arguments: `2}`}}})
 	s.done = true
 
-	if len(s.calls) != 2 {
-		t.Fatalf("expected 2 isolated accumulators, got %d", len(s.calls))
+	if s.assembler.count() != 2 {
+		t.Fatalf("expected 2 isolated accumulators, got %d", s.assembler.count())
 	}
-	if got := s.calls[0].args.String(); got != `{"a":1}` {
+	if got := s.assembler.calls[0].args.String(); got != `{"a":1}` {
 		t.Errorf("call 0 args = %q, want %q", got, `{"a":1}`)
 	}
-	if got := s.calls[1].args.String(); got != `{"b":2}` {
+	if got := s.assembler.calls[1].args.String(); got != `{"b":2}` {
 		t.Errorf("call 1 args = %q, want %q", got, `{"b":2}`)
 	}
 
@@ -385,6 +391,9 @@ func TestOmittedIndexCallsWithDuplicateIDStayIsolatedAndAreRefused(t *testing.T)
 	}
 	if len(resp.Malformed) != 2 {
 		t.Fatalf("expected 2 refused calls, got %d: %+v", len(resp.Malformed), resp.Malformed)
+	}
+	if !resp.Decoding.DuplicateIDsRefused {
+		t.Errorf("expected Decoding.DuplicateIDsRefused=true, got %+v", resp.Decoding)
 	}
 }
 
@@ -435,13 +444,13 @@ func TestOmittedIndexContinuationDoesNotJoinExplicitIndexZero(t *testing.T) {
 	s.applyToolCalls([]wireToolCall{{Function: wireCallFunc{Arguments: `2}`}}})
 	s.done = true
 
-	if len(s.calls) != 2 {
-		t.Fatalf("expected 2 calls, got %d", len(s.calls))
+	if s.assembler.count() != 2 {
+		t.Fatalf("expected 2 calls, got %d", s.assembler.count())
 	}
-	if got := s.calls[0].args.String(); got != `{"a":1}` {
+	if got := s.assembler.calls[0].args.String(); got != `{"a":1}` {
 		t.Errorf("explicit index 0 call was mutated: %q", got)
 	}
-	if got := s.calls[1].args.String(); got != `{"b":2}` {
+	if got := s.assembler.calls[1].args.String(); got != `{"b":2}` {
 		t.Errorf("omitted-index call args = %q, want %q", got, `{"b":2}`)
 	}
 }
@@ -456,14 +465,14 @@ func TestLateArrivingDuplicateIDMarksDuplicateAndRefusesBoth(t *testing.T) {
 	s.applyToolCalls([]wireToolCall{{Index: wireIndex(1), ID: "dup", Function: wireCallFunc{Arguments: `2}`}}})
 	s.done = true
 
-	if len(s.calls) != 2 {
-		t.Fatalf("expected 2 calls, got %d", len(s.calls))
+	if s.assembler.count() != 2 {
+		t.Fatalf("expected 2 calls, got %d", s.assembler.count())
 	}
-	if got := s.calls[1].args.String(); got != `{"b":2}` {
+	if got := s.assembler.calls[1].args.String(); got != `{"b":2}` {
 		t.Errorf("call 1 args = %q, want %q", got, `{"b":2}`)
 	}
-	if !s.duplicateIDs["dup"] {
-		t.Error("expected duplicateIDs[dup] to be true")
+	if !s.assembler.isCollided("dup") {
+		t.Error("expected collidedIDs[dup] to be present")
 	}
 	resp, err := s.Response()
 	if err != nil {
@@ -477,6 +486,9 @@ func TestLateArrivingDuplicateIDMarksDuplicateAndRefusesBoth(t *testing.T) {
 	if len(resp.Malformed) != 2 {
 		t.Fatalf("expected 2 refused calls, got %d: %+v", len(resp.Malformed), resp.Malformed)
 	}
+	if !resp.Decoding.DuplicateIDsRefused {
+		t.Errorf("expected Decoding.DuplicateIDsRefused=true, got %+v", resp.Decoding)
+	}
 }
 
 // A fragment carrying a non-empty name for an accumulator whose name is still
@@ -487,8 +499,8 @@ func TestLateArrivingFunctionNamePopulatesEmptyAccumulator(t *testing.T) {
 	s.applyToolCalls([]wireToolCall{{Index: wireIndex(0), Function: wireCallFunc{Name: "alpha", Arguments: `{"a":1}`}}})
 	s.done = true
 
-	if len(s.calls) != 1 {
-		t.Fatalf("one call was split into %d", len(s.calls))
+	if s.assembler.count() != 1 {
+		t.Fatalf("one call was split into %d", s.assembler.count())
 	}
 	resp, err := s.Response()
 	if err != nil {
@@ -1843,13 +1855,13 @@ func TestOmittedIndexRepeatedIDWithoutNameOpensSeparateAccumulator(t *testing.T)
 	s.applyToolCalls([]wireToolCall{{ID: "call_0", Function: wireCallFunc{Arguments: `{"b":2}`}}})
 	s.done = true
 
-	if len(s.calls) != 2 {
-		t.Fatalf("expected 2 separate accumulators, got %d", len(s.calls))
+	if s.assembler.count() != 2 {
+		t.Fatalf("expected 2 separate accumulators, got %d", s.assembler.count())
 	}
-	if got := s.calls[0].args.String(); got != `{"a":1}` {
+	if got := s.assembler.calls[0].args.String(); got != `{"a":1}` {
 		t.Errorf("call 0 args = %q, want %q", got, `{"a":1}`)
 	}
-	if got := s.calls[1].args.String(); got != `{"b":2}` {
+	if got := s.assembler.calls[1].args.String(); got != `{"b":2}` {
 		t.Errorf("call 1 args = %q, want %q", got, `{"b":2}`)
 	}
 

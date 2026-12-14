@@ -829,6 +829,19 @@ func TestOpenRegularLstatFallbackErrorsNeverMatchErrNotExist(t *testing.T) {
 				return nil, &fs.PathError{Op: "lstat", Path: name, Err: tc.errno}
 			}
 			_, err := ReadFile(root, "absent", ReadOptions{Limit: 16})
+			if runtime.GOOS == "windows" && errors.Is(tc.errno, fs.ErrNotExist) {
+				// Windows has no ENOTDIR of its own: syscall defines it as
+				// ERROR_PATH_NOT_FOUND, the code Windows gives for a path
+				// whose parent is missing, so this errno there is an absence
+				// and must be reported as one, not refused.
+				if !errors.Is(err, fs.ErrNotExist) {
+					t.Fatalf("%s (ERROR_PATH_NOT_FOUND) fallback = %v; want fs.ErrNotExist", tc.name, err)
+				}
+				if errors.Is(err, ErrRefused) {
+					t.Fatalf("%s (ERROR_PATH_NOT_FOUND) fallback = %v; must not match ErrRefused", tc.name, err)
+				}
+				return
+			}
 			if !errors.Is(err, ErrRefused) {
 				t.Fatalf("%s fallback = %v; want ErrRefused", tc.name, err)
 			}

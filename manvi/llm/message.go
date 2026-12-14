@@ -178,6 +178,10 @@ type Drop struct {
 	// with no content at all, so the message itself was omitted from the
 	// history rather than sent as a hollow one no wire accepts.
 	Emptied bool `json:"emptied,omitempty"`
+	// MergedAdjacentUser reports that omitting this emptied assistant message
+	// left adjacent user messages that were merged into a single RoleUser
+	// message to preserve strict role alternation on the wire.
+	MergedAdjacentUser bool `json:"merged_adjacent_user,omitempty"`
 }
 
 // SameTarget reports whether this drop happened while preparing history for
@@ -196,10 +200,18 @@ func (d Drop) SameTarget() bool {
 
 func (d Drop) String() string {
 	if d.SameTarget() {
+		if d.Emptied && d.MergedAdjacentUser {
+			return fmt.Sprintf("message %d: %s/%s cannot replay its own %v; the emptied message was omitted and adjacent user messages were merged",
+				d.MessageIndex, d.FromProvider, d.FromModel, d.Blocks)
+		}
 		return fmt.Sprintf("message %d: %s/%s cannot replay its own %v",
 			d.MessageIndex, d.FromProvider, d.FromModel, d.Blocks)
 	}
 	if d.Emptied {
+		if d.MergedAdjacentUser {
+			return fmt.Sprintf("message %d: %s/%s left no content portable to %s; the message was omitted and adjacent user messages were merged (blocks=%v replay_state=%v)",
+				d.MessageIndex, d.FromProvider, d.FromModel, d.ToProvider, d.Blocks, d.ReplayState)
+		}
 		return fmt.Sprintf("message %d: %s/%s left no content portable to %s; the message was omitted (blocks=%v replay_state=%v)",
 			d.MessageIndex, d.FromProvider, d.FromModel, d.ToProvider, d.Blocks, d.ReplayState)
 	}
@@ -342,11 +354,32 @@ func PrepareHistoryFor(messages []Message, target Provider, targetModel string) 
 func prepareHistory(messages []Message, target Provider, targetModel string) ([]Message, []Drop) {
 	out := make([]Message, 0, len(messages))
 	var drops []Drop
+	var pendingEmptied []int
 	targetProvider := target.Name()
+
+	appendNormalized := func(msg Message) {
+		if len(out) > 0 && isTextOnlyUser(out[len(out)-1]) && isTextOnlyUser(msg) {
+			prev := out[len(out)-1]
+			merged := make([]ContentBlock, 0, len(prev.Content)+len(msg.Content))
+			merged = append(merged, prev.Content...)
+			merged = append(merged, msg.Content...)
+			out[len(out)-1] = Message{
+				Role:    RoleUser,
+				Content: merged,
+			}
+			for _, idx := range pendingEmptied {
+				drops[idx].MergedAdjacentUser = true
+			}
+			pendingEmptied = pendingEmptied[:0]
+			return
+		}
+		out = append(out, msg)
+		pendingEmptied = pendingEmptied[:0]
+	}
 
 	for i, msg := range messages {
 		if msg.Role != RoleAssistant || msg.Provenance == nil || MessageReasoningReplayable(msg, target, targetModel) {
-			out = append(out, msg)
+			appendNormalized(msg)
 			continue
 		}
 
@@ -385,13 +418,15 @@ func prepareHistory(messages []Message, target Provider, targetModel string) ([]
 		// log for good.
 		//
 		// Such a message carries nothing the target can read, so it is dropped
-		// rather than sent hollow. session.AssertModelVisible allows for this:
-		// it aligns the request against the projection as a subsequence, so an
-		// omission is fine and only content the model saw that nothing recorded
-		// is a violation.
+		// rather than sent hollow. If dropping it leaves two adjacent user
+		// messages, appendNormalized merges them into one RoleUser message and
+		// marks this drop with MergedAdjacentUser so callers and logs can trace
+		// why they were combined. session.AssertModelVisible allows for both
+		// the omission and the contiguous user merge.
 		if len(filtered) == 0 {
 			drop.Emptied = true
 			drops = append(drops, drop)
+			pendingEmptied = append(pendingEmptied, len(drops)-1)
 			continue
 		}
 
@@ -403,13 +438,13 @@ func prepareHistory(messages []Message, target Provider, targetModel string) ([]
 			Provider: msg.Provenance.Provider,
 			Model:    msg.Provenance.Model,
 		}
-		out = append(out, kept)
+		appendNormalized(kept)
 
 		if len(drop.Blocks) > 0 || drop.ReplayState {
 			drops = append(drops, drop)
 		}
 	}
-	return coalesceUserMessages(out), drops
+	return out, drops
 }
 
 // isTextOnlyUser reports whether msg is a RoleUser message containing one or
@@ -427,38 +462,4 @@ func isTextOnlyUser(msg Message) bool {
 		}
 	}
 	return true
-}
-
-// coalesceUserMessages merges consecutive text-only RoleUser messages into a
-// single canonical RoleUser message preserving the original TextBlocks in
-// order. When no adjacent text-only RoleUser messages exist, the slice is
-// returned unchanged so prompt-caching boundaries are preserved.
-func coalesceUserMessages(messages []Message) []Message {
-	hasAdjacent := false
-	for i := 1; i < len(messages); i++ {
-		if isTextOnlyUser(messages[i-1]) && isTextOnlyUser(messages[i]) {
-			hasAdjacent = true
-			break
-		}
-	}
-	if !hasAdjacent {
-		return messages
-	}
-
-	out := make([]Message, 0, len(messages))
-	for _, msg := range messages {
-		if len(out) > 0 && isTextOnlyUser(out[len(out)-1]) && isTextOnlyUser(msg) {
-			prev := out[len(out)-1]
-			merged := make([]ContentBlock, 0, len(prev.Content)+len(msg.Content))
-			merged = append(merged, prev.Content...)
-			merged = append(merged, msg.Content...)
-			out[len(out)-1] = Message{
-				Role:    RoleUser,
-				Content: merged,
-			}
-			continue
-		}
-		out = append(out, msg)
-	}
-	return out
 }

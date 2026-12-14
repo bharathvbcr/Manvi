@@ -10,6 +10,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -30,22 +31,28 @@ type Adapter struct {
 	// than defensively locked.
 	mu       sync.Mutex
 	served   map[string]struct{}
+	servedAt time.Time
 	fetched  time.Time
 	lastErr  error
-	inflight bool
+	failures int
+	flight   *discoveryFlight
 	// now is injected for tests, so TTL behaviour is asserted rather than
 	// slept through.
 	now func() time.Time
+
+	// validateCount tracks how many times validate ran, for tests verifying
+	// that Stream validates each request once rather than twice.
+	validateCount atomic.Int64
 
 	// dimMu guards the discovered-dimensions cache, which is keyed by model
 	// because one server can serve several with different windows.
 	dimMu sync.Mutex
 	dims  map[string]dimEntry
-	// dimInflight names the models a probe is currently running for, so a cold
+	// dimFlights holds the active single-flight probe per model, so a cold
 	// fan-out coalesces onto one probe instead of one per caller. It is the
-	// same bargain a.inflight strikes for model discovery, kept in the same
+	// same bargain a.flight strikes for model discovery, kept in the same
 	// shape so this package has one idiom for it rather than two.
-	dimInflight map[string]bool
+	dimFlights map[string]*dimFlight
 	// listedWindows holds max_model_len values seen on the model listing, so
 	// the vLLM answer costs no extra request.
 	listedWindows map[string]int
@@ -85,7 +92,12 @@ func New(cfg Config, resolve func() (credentials.Secret, error)) *Adapter {
 		BaseURL:          cfg.BaseURL,
 		DefaultBaseURL:   DefaultBaseURL,
 		DefaultMaxTokens: cfg.MaxOutputTokens,
-		Validate:         a.validate,
+		ValidateContext: func(ctx context.Context, req llm.Request) error {
+			if ctx.Value(validatedKey{}) != nil {
+				return nil
+			}
+			return a.validate(ctx, req)
+		},
 		// Only sent when the operator declared that their server understands
 		// it. Capability.Validate has already refused an effort level on a
 		// server declared not to support reasoning, so by the time a request is
@@ -306,13 +318,14 @@ func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, erro
 	if len(req.Stop) == 0 && len(a.cfg.Stop) > 0 {
 		req.Stop = append([]string(nil), a.cfg.Stop...)
 	}
-	// Validated here, before the default output bound is resolved, and again by
-	// the wire adapter on the way out. Resolving the bound means asking what the
-	// model's window is, and a request naming no model — or one this server does
-	// not serve — has no window to ask about: doing it the other way round
-	// contacts the server on behalf of a request that is already refused, and
-	// reports a probe failure in place of the naming error the operator needs.
-	if err := a.validate(req); err != nil {
+	// Validated once here with ctx, before the default output bound is resolved.
+	// Resolving the bound means asking what the model's window is, and a request
+	// naming no model — or one this server does not serve — has no window to ask
+	// about: doing it the other way round contacts the server on behalf of a
+	// request that is already refused, and reports a probe failure in place of
+	// the naming error the operator needs. The context marker skips redundant
+	// re-validation inside openaicompat.Adapter.Stream.
+	if err := a.validate(ctx, req); err != nil {
 		return nil, err
 	}
 	dims := a.dimensionsFor(ctx, req.Model)
@@ -344,8 +357,10 @@ func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, erro
 		req.NumCtx = 0
 	}
 	applyLocalKeepAlive(&req)
-	return a.Adapter.Stream(ctx, req)
+	return a.Adapter.Stream(context.WithValue(ctx, validatedKey{}, struct{}{}), req)
 }
+
+type validatedKey struct{}
 
 // applyLocalKeepAlive copies MANVI_LLM_LOCAL_KEEP_ALIVE onto a request that
 // did not name one. The field is json:"-" on llm.Request and is emitted only
@@ -362,21 +377,28 @@ func applyLocalKeepAlive(req *llm.Request) {
 
 // validate is the pre-send check. Unlike Capability it distinguishes the two
 // failure modes, because this is where an operator reads the error.
-func (a *Adapter) validate(req llm.Request) error {
+func (a *Adapter) validate(ctx context.Context, req llm.Request) error {
+	a.validateCount.Add(1)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if strings.TrimSpace(req.Model) == "" {
 		return errors.New("local: no model named; set llm.local.model or MANVI_MODEL")
 	}
-	if a.cfg.AssumeModelServed {
-		return a.capabilityFor(context.Background(), req.Model).Validate(req)
+	if !a.cfg.AssumeModelServed {
+		served, err := a.discover(ctx)
+		if err != nil {
+			return err
+		}
+		if _, ok := served[req.Model]; !ok {
+			return &ErrNotServed{BaseURL: a.cfg.BaseURL, Model: req.Model, Served: sortedCopy(served)}
+		}
 	}
-	served, err := a.discover(context.Background())
-	if err != nil {
+	cap := a.capabilityFor(ctx, req.Model)
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if _, ok := served[req.Model]; !ok {
-		return &ErrNotServed{BaseURL: a.cfg.BaseURL, Model: req.Model, Served: sortedCopy(served)}
-	}
-	return a.capabilityFor(context.Background(), req.Model).Validate(req)
+	return cap.Validate(req)
 }
 
 // listenerString neutralises a string a listener chose before anything else
@@ -423,81 +445,143 @@ type modelList struct {
 	} `json:"data"`
 }
 
+const (
+	// discoveryErrorRetry is the initial backoff for a failed /v1/models
+	// discovery. Each consecutive failure doubles it up to DiscoveryTTL,
+	// matching dimEntry.ttl so a transient server restart recovers quickly
+	// while a permanently down server does not stampede.
+	discoveryErrorRetry = 5 * time.Second
+	// defaultDiscoveryStaleGrace caps how long a last-known-good model list may
+	// be served past DiscoveryTTL when a refresh fails transiently.
+	defaultDiscoveryStaleGrace = 5 * time.Minute
+)
+
+type discoveryFlight struct {
+	done   chan struct{}
+	served map[string]struct{}
+	err    error
+}
+
+// discoveryErrorBackoff returns how long a failed discovery is cached before
+// the next refresh attempt, doubling from discoveryErrorRetry up to
+// discoveryTTL.
+func discoveryErrorBackoff(failures int, discoveryTTL time.Duration) time.Duration {
+	if failures <= 0 {
+		return discoveryTTL
+	}
+	return min(discoveryTTL, discoveryErrorRetry<<min(max(failures-1, 0), 20))
+}
+
+func (a *Adapter) staleWindow() time.Duration {
+	return a.cfg.DiscoveryTTL + min(a.cfg.DiscoveryTTL, defaultDiscoveryStaleGrace)
+}
+
+func (a *Adapter) canServeStaleLocked(now time.Time) bool {
+	if a.served == nil || errors.Is(a.lastErr, ErrNoModelsListed) {
+		return false
+	}
+	return now.Sub(a.servedAt) < a.staleWindow()
+}
+
 // discover returns the served model set, refreshing it when the cache is older
 // than the TTL.
 //
-// A failure is cached for the same TTL as a success. Without that, a down
-// server turns every Capability call on a fan-out into its own connection
-// attempt, and the harness spends a turn timing out in parallel instead of
-// failing once.
+// Failures back off exponentially from discoveryErrorRetry up to DiscoveryTTL,
+// coalescing concurrent callers onto a single detached flight so one cancelled
+// caller cannot abort discovery for healthy siblings, and serving a recently
+// verified listing within the bounded stale-while-error window during brief
+// server restarts.
 func (a *Adapter) discover(ctx context.Context) (map[string]struct{}, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	a.mu.Lock()
-	fresh := a.now().Sub(a.fetched) < a.cfg.DiscoveryTTL
-	if fresh && (a.served != nil || a.lastErr != nil) {
-		served, err := a.served, a.lastErr
+	now := a.now()
+	if a.lastErr == nil && a.served != nil && now.Sub(a.fetched) < a.cfg.DiscoveryTTL {
+		served := a.served
 		a.mu.Unlock()
-		if err != nil {
-			return nil, err
-		}
 		return served, nil
 	}
+	if a.lastErr != nil && now.Sub(a.fetched) < discoveryErrorBackoff(a.failures, a.cfg.DiscoveryTTL) {
+		if a.canServeStaleLocked(now) {
+			served := a.served
+			a.mu.Unlock()
+			return served, nil
+		}
+		err := a.lastErr
+		a.mu.Unlock()
+		return nil, err
+	}
+
 	// Holding the lock across the request would serialise every caller behind
 	// one network round trip, but releasing it lets several racing callers each
-	// issue their own. inflight makes the losers wait for the winner's result
-	// instead, which is the point of caching a slow answer.
-	if a.inflight {
-		a.mu.Unlock()
-		return a.awaitInflight(ctx)
+	// issue their own. A shared single-flight on a detached timeout context lets
+	// all waiters receive the result as soon as it lands while allowing any
+	// cancelled caller to exit immediately.
+	f := a.flight
+	if f == nil {
+		f = &discoveryFlight{done: make(chan struct{})}
+		a.flight = f
+		go a.runDiscoveryFlight(context.WithoutCancel(ctx), f)
 	}
-	a.inflight = true
 	a.mu.Unlock()
+
+	select {
+	case <-f.done:
+		if f.err != nil {
+			return nil, f.err
+		}
+		return f.served, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (a *Adapter) runDiscoveryFlight(detachedCtx context.Context, f *discoveryFlight) {
+	defer func() {
+		a.mu.Lock()
+		if a.flight == f {
+			a.flight = nil
+		}
+		a.mu.Unlock()
+		close(f.done)
+	}()
+
+	ctx, cancel := context.WithTimeout(detachedCtx, a.cfg.DiscoveryTimeout)
+	defer cancel()
 
 	served, err := a.fetchModels(ctx)
 
 	a.mu.Lock()
-	a.inflight = false
-	a.fetched = a.now()
-	a.served, a.lastErr = served, err
-	a.mu.Unlock()
-
-	if err != nil {
-		return nil, err
+	f.served, f.err = a.recordDiscoveryLocked(served, err)
+	if a.flight == f {
+		a.flight = nil
 	}
-	return served, nil
+	a.mu.Unlock()
 }
 
-// awaitInflight waits for whichever caller is already discovering, bounded by
-// the caller's context and by the discovery timeout, so a wedged request cannot
-// strand every other goroutine behind it.
-func (a *Adapter) awaitInflight(ctx context.Context) (map[string]struct{}, error) {
-	deadline := time.NewTimer(a.cfg.DiscoveryTimeout)
-	defer deadline.Stop()
-	tick := time.NewTicker(10 * time.Millisecond)
-	defer tick.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return nil, &ErrUndiscoverable{BaseURL: a.cfg.BaseURL, Err: ctx.Err()}
-		case <-deadline.C:
-			return nil, &ErrUndiscoverable{
-				BaseURL: a.cfg.BaseURL,
-				Err:     fmt.Errorf("timed out after %s waiting for an in-flight model discovery", a.cfg.DiscoveryTimeout),
-			}
-		case <-tick.C:
-			a.mu.Lock()
-			done := !a.inflight
-			served, err := a.served, a.lastErr
-			a.mu.Unlock()
-			if done {
-				if err != nil {
-					return nil, err
-				}
-				if served != nil {
-					return served, nil
-				}
-			}
-		}
+func (a *Adapter) recordDiscoveryLocked(served map[string]struct{}, err error) (map[string]struct{}, error) {
+	now := a.now()
+	a.fetched = now
+	if err == nil {
+		a.served = served
+		a.servedAt = now
+		a.lastErr = nil
+		a.failures = 0
+		return served, nil
 	}
+	a.lastErr = err
+	a.failures++
+	if errors.Is(err, ErrNoModelsListed) {
+		a.served = nil
+		a.servedAt = time.Time{}
+		return nil, err
+	}
+	if a.canServeStaleLocked(now) {
+		return a.served, nil
+	}
+	return nil, err
 }
 
 func (a *Adapter) fetchModels(ctx context.Context) (map[string]struct{}, error) {

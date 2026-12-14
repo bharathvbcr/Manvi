@@ -129,7 +129,7 @@ func TestManagedRunnerEnforcesBudgetAndPropagatesAttenuatedEnv(t *testing.T) {
 	common := fixtureGitDir(t, root1)
 	root2 := t.TempDir()
 	common2 := fixtureGitDir(t, root2)
-	enhancementCall(t, client, "repositories.put", `{"id":"r","request_id":"r","expected_revision":0,"name":"Repo","identity_key":"local:`+common+`"}`)
+	enhancementCall(t, client, "repositories.put", `{"id":"r","request_id":"r","expected_revision":0,"name":"Repo","identity_key":`+jsonString("local:"+common)+`}`)
 	enhancementCall(t, client, "items.put", `{"id":"t","request_id":"t","expected_revision":0,"title":"Inspect fixture","repository_ids":["r"],"primary_repository_id":"r"}`)
 	prepareRun := func(runID, prepReqID, cwd, gitDir string) {
 		raw, err := json.Marshal(map[string]any{

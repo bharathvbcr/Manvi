@@ -303,11 +303,23 @@ func (a *App) resolveChain() []Context {
 // When ctx is CtxPrompt and multiline is active, it dynamically surfaces the
 // active newline and send chords so the operator always sees how to submit.
 func hintsFor(ctx Context, multiline bool) []Binding {
+	return hintsForStatus(ctx, multiline, false)
+}
+
+// hintsForStatus returns shortcut-bar entries for a context, dynamically
+// surfacing multiline prompt chords and the approval diff toggle only when
+// the active approval carries a non-empty diff preview.
+func hintsForStatus(ctx Context, multiline, approvalHasDiff bool) []Binding {
 	var out []Binding
 	if ctx == CtxPrompt && multiline {
 		out = append(out,
 			Binding{Keys: []string{"enter"}, Cmd: CmdNewline, Ctx: CtxPrompt, Label: "newline", Hint: true},
 			Binding{Keys: []string{"alt+enter / ctrl+j"}, Cmd: CmdForceSubmit, Ctx: CtxPrompt, Label: "send", Hint: true},
+		)
+	}
+	if ctx == CtxApproval && approvalHasDiff {
+		out = append(out,
+			Binding{Keys: []string{"v"}, Cmd: CmdToggleApprovalDiff, Ctx: CtxApproval, Label: "expand diff", Hint: true},
 		)
 	}
 	for _, b := range bindings {
@@ -383,11 +395,11 @@ func (a *App) key(binding string) []Effect {
 	if ctx == CtxApproval && len(binding) == 1 && binding[0] >= '1' && binding[0] <= '9' {
 		if v := a.Current(); v != nil && v.Approval() != nil {
 			card := v.Approval()
-			if card.ControlsClipped() {
+			idx := int(binding[0] - '1')
+			if card.ControlsClipped() || (card.drawn && !card.optionPainted(idx)) {
 				a.setNotice(approvalClippedNotice, StatusWarn)
 				return nil
 			}
-			idx := int(binding[0] - '1')
 			if idx < len(card.options()) {
 				card.option = idx
 				// On a multi-select the digit ticks the row rather than

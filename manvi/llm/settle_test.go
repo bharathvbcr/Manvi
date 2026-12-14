@@ -84,7 +84,9 @@ func TestRefuseDuplicateIDsRefusesBothOrNeither(t *testing.T) {
 	bad := CallSettlement{Verdict: CallUnusable, Reason: "incomplete arguments"}
 
 	both := []CallSettlement{done(), done(), done()}
-	RefuseDuplicateIDs([]CallID{"a", "a", "b"}, both)
+	if !RefuseDuplicateIDs([]CallID{"a", "a", "b"}, both) {
+		t.Fatal("RefuseDuplicateIDs returned false for colliding CallComplete siblings")
+	}
 	if both[0].Verdict != CallUnusable || both[1].Verdict != CallUnusable || both[2].Verdict != CallComplete {
 		t.Fatalf("verdicts = %+v, want both a refused and b kept", both)
 	}
@@ -95,7 +97,9 @@ func TestRefuseDuplicateIDsRefusesBothOrNeither(t *testing.T) {
 	// A whole call sharing an id with a cut or unusable sibling must also be
 	// refused, while preserving the sibling's existing verdict and reason.
 	mixedCut := []CallSettlement{done(), cut}
-	RefuseDuplicateIDs([]CallID{"a", "a"}, mixedCut)
+	if !RefuseDuplicateIDs([]CallID{"a", "a"}, mixedCut) {
+		t.Fatal("RefuseDuplicateIDs returned false for CallComplete sharing id with CallCutByLimit sibling")
+	}
 	if mixedCut[0].Verdict != CallUnusable || len(mixedCut[0].Arguments) != 0 || !strings.Contains(mixedCut[0].Reason, "shares id") {
 		t.Fatalf("whole call sharing id with cut sibling was not refused: %+v", mixedCut[0])
 	}
@@ -104,7 +108,9 @@ func TestRefuseDuplicateIDsRefusesBothOrNeither(t *testing.T) {
 	}
 
 	mixedUnusable := []CallSettlement{bad, done()}
-	RefuseDuplicateIDs([]CallID{"a", "a"}, mixedUnusable)
+	if !RefuseDuplicateIDs([]CallID{"a", "a"}, mixedUnusable) {
+		t.Fatal("RefuseDuplicateIDs returned false for CallComplete sharing id with CallUnusable sibling")
+	}
 	if mixedUnusable[0].Verdict != CallUnusable || mixedUnusable[0].Reason != bad.Reason {
 		t.Fatalf("unusable sibling verdict/reason was overwritten: %+v", mixedUnusable[0])
 	}
@@ -112,12 +118,25 @@ func TestRefuseDuplicateIDsRefusesBothOrNeither(t *testing.T) {
 		t.Fatalf("whole call sharing id with unusable sibling was not refused: %+v", mixedUnusable[1])
 	}
 
+	// Distinct non-empty ids must not report a refusal.
+	distinct := []CallSettlement{done(), done()}
+	if RefuseDuplicateIDs([]CallID{"a", "b"}, distinct) {
+		t.Fatal("RefuseDuplicateIDs returned true for distinct ids")
+	}
+
 	// Blank ids are not duplicates of each other; the wire that tolerates them
 	// mints its own.
 	blank := []CallSettlement{done(), done()}
-	RefuseDuplicateIDs([]CallID{"", ""}, blank)
+	if RefuseDuplicateIDs([]CallID{"", ""}, blank) {
+		t.Fatal("RefuseDuplicateIDs returned true for blank ids")
+	}
 	if blank[0].Verdict != CallComplete || blank[1].Verdict != CallComplete {
 		t.Fatalf("blank ids refused: %+v", blank)
+	}
+
+	// DecodingReport marks DuplicateIDsRefused as non-clean.
+	if (DecodingReport{DuplicateIDsRefused: true}).Clean() {
+		t.Fatal("DecodingReport with DuplicateIDsRefused must not be Clean")
 	}
 }
 

@@ -974,6 +974,7 @@ func mergeDecoding(into, from llm.DecodingReport) llm.DecodingReport {
 	into.ReasoningReclassified = into.ReasoningReclassified || from.ReasoningReclassified
 	into.PrefillDisproved = into.PrefillDisproved || from.PrefillDisproved
 	into.ArgumentsRepaired = into.ArgumentsRepaired || from.ArgumentsRepaired
+	into.DuplicateIDsRefused = into.DuplicateIDsRefused || from.DuplicateIDsRefused
 	return into
 }
 
@@ -1383,6 +1384,10 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 	// malformed-call recovery controller.
 	l.turnCoreToolsOnly.Store(false)
 	malformedCtrl := newMalformedController(l.cfg.MaxMalformedRetries, l.cfg.MaxMalformedTotal)
+	// emptyBounced tracks whether this turn has already bounced once for an
+	// empty-answer response (whether via a TurnStopping listener or the loop's
+	// own fallback), preventing repeated or double bounces on empty turns.
+	emptyBounced := false
 	for step := 1; ; step++ {
 		if err := ctx.Err(); err != nil {
 			return l.endedByError(ctx, &out, err)
@@ -1584,7 +1589,7 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 		}
 
 		if len(calls) == 0 {
-			stop, err := l.closeOrBounce(ctx, &out, currentTurn, response)
+			stop, err := l.closeOrBounce(ctx, &out, currentTurn, response, &emptyBounced)
 			if err != nil {
 				return out, err
 			}
@@ -1938,6 +1943,7 @@ func (l *Loop) absorbResponse(out *Outcome, step int, response llm.Response) err
 			ReasoningReclassified: response.Decoding.ReasoningReclassified,
 			PrefillDisproved:      response.Decoding.PrefillDisproved,
 			ArgumentsRepaired:     response.Decoding.ArgumentsRepaired,
+			DuplicateIDsRefused:   response.Decoding.DuplicateIDsRefused,
 		}); err != nil {
 			return err
 		}
@@ -2377,11 +2383,25 @@ func (l *Loop) chargeStep(out *Outcome, calls, malformed int, tally stepTally) {
 	}
 }
 
+// EmptyBouncePrompt returns the harness recovery prompt used when a model step
+// produced no visible answer or tool call (e.g., a reasoning-only turn). When
+// truncated is true, the prompt acknowledges that generation hit the output
+// limit before emitting visible text rather than asking the model to continue
+// text that was never shown.
+func EmptyBouncePrompt(truncated bool) string {
+	if truncated {
+		return "Your previous response hit the output limit before producing a visible answer. " +
+			"Provide your final answer now — concisely, without extended reasoning."
+	}
+	return "Your previous response produced no visible answer or tool call. " +
+		"Provide your final answer now, or call a tool if more work is needed."
+}
+
 // closeOrBounce handles a step whose response made no tool calls: the turn
 // looks finished, and the terminal checkpoint decides whether it is. It
 // reports stop when the turn ends here, and false when the checkpoint sent it
 // back for another step.
-func (l *Loop) closeOrBounce(ctx context.Context, out *Outcome, turn int, response llm.Response) (bool, error) {
+func (l *Loop) closeOrBounce(ctx context.Context, out *Outcome, turn int, response llm.Response, emptyBounced *bool) (bool, error) {
 	// Not always a natural stop. A response with no tool calls that
 	// stopped on the output cap did not finish — it ran out of room
 	// mid-sentence — and the break below would end the turn as though
@@ -2422,6 +2442,14 @@ func (l *Loop) closeOrBounce(ctx context.Context, out *Outcome, turn int, respon
 		return true, nil
 	}
 	inject := strings.TrimSpace(checkpoint.Inject)
+	// Bounded empty-answer fallback: when a response carried no visible text
+	// (e.g., a reasoning-only turn) and no TurnStopping listener injected a
+	// recovery prompt, ask once for a visible answer. Exhausted zero-token
+	// null responses (isNullResponse) are handled by their own retry loop and
+	// are deliberately excluded here.
+	if inject == "" && out.FinalEmpty && !isNullResponse(response) && !*emptyBounced {
+		inject = EmptyBouncePrompt(out.FinalTruncated)
+	}
 	if inject == "" {
 		return true, nil
 	}
@@ -2453,6 +2481,9 @@ func (l *Loop) closeOrBounce(ctx context.Context, out *Outcome, turn int, respon
 		Origin: session.OriginHarness,
 	}); err != nil {
 		return false, err
+	}
+	if out.FinalEmpty {
+		*emptyBounced = true
 	}
 	out.Bounces++
 	return false, nil
@@ -2759,7 +2790,7 @@ func (l *Loop) assembleRequest(ctx context.Context, messages []llm.Message) (llm
 // newRequest is the one place a request's fields are assembled from the
 // loop's configuration.
 func (l *Loop) newRequest(messages []llm.Message, schemas []llm.ToolSchema, effort string) llm.Request {
-	return llm.Request{
+	req := llm.Request{
 		Model:     l.cfg.Model,
 		System:    l.cfg.SystemPrompt,
 		Messages:  messages,
@@ -2767,6 +2798,14 @@ func (l *Loop) newRequest(messages []llm.Message, schemas []llm.ToolSchema, effo
 		MaxTokens: l.cfg.MaxTokens,
 		Effort:    effort,
 	}
+	if l.sessionID != "" {
+		if l.log != nil {
+			req.CallIDPrefix = fmt.Sprintf("%s_t%d_s%d", l.sessionID, l.log.Turn(), l.log.Step())
+		} else {
+			req.CallIDPrefix = l.sessionID
+		}
+	}
+	return req
 }
 
 // openingEffort is the tier a turn's first request carries: the configured one.

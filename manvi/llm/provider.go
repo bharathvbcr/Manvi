@@ -71,6 +71,11 @@ type Request struct {
 	// options.num_ctx. Like KeepAlive, it is excluded from neutral JSON so
 	// session logs and non-Ollama adapters never serialize it.
 	NumCtx int `json:"-"`
+	// CallIDPrefix optionally scopes synthetic tool-call IDs minted by adapters
+	// when a server omits wire IDs (for example to a session ID, turn, and
+	// step). Excluded from neutral JSON and never sent on the wire to
+	// providers.
+	CallIDPrefix string `json:"-"`
 	// NoToolCalls forbids the model from calling a tool in this request while
 	// leaving Tools exactly as they are. It is how a conversation whose tool
 	// set is frozen offers nothing for a turn: removing the tools would edit
@@ -307,6 +312,10 @@ type DecodingReport struct {
 	// Python literal or trailing comma repaired — so the tool ran on arguments
 	// the model did not literally send.
 	ArgumentsRepaired bool `json:"arguments_repaired,omitempty"`
+	// DuplicateIDsRefused reports that two or more tool calls in the same
+	// response shared a wire id and were refused at settlement so results
+	// answering them would not be mispaired.
+	DuplicateIDsRefused bool `json:"duplicate_ids_refused,omitempty"`
 	// UnknownKinds names the block or step types the stream carried that this
 	// adapter has no reading for. Their content is absent from the message.
 	// Filled through NoteUnknown, which keeps it sorted, distinct and bounded.
@@ -322,7 +331,7 @@ type DecodingReport struct {
 // Clean reports whether the response decoded without compensating for anything.
 func (d DecodingReport) Clean() bool {
 	return d.FallbackFormat == "" && !d.ReasoningReclassified && !d.PrefillDisproved && !d.ArgumentsRepaired &&
-		len(d.UnknownKinds) == 0 && d.UnknownKindsMore == 0
+		!d.DuplicateIDsRefused && len(d.UnknownKinds) == 0 && d.UnknownKindsMore == 0
 }
 
 // Response is the settled result of a stream.
