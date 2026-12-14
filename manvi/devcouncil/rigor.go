@@ -262,7 +262,21 @@ func (c rigorClient) run(ctx context.Context, diff string, planned []string, cov
 // available reports whether the verifier can be reached, by asking it to
 // identify itself rather than by the absence of an error.
 func (c rigorClient) available(ctx context.Context) error {
-	return c.client().Available(ctx)
+	cl := c.client()
+	var procErr error
+	baseRunner := cl.Runner
+	cl.Runner = func(ctx context.Context, req dcverify.ExecRequest) dcverify.ExecResult {
+		res := baseRunner(ctx, req)
+		procErr = res.Err
+		return res
+	}
+	if err := cl.Available(ctx); err != nil {
+		return err
+	}
+	if procErr != nil {
+		return fmt.Errorf("%s health failed: %w", c.Binary, procErr)
+	}
+	return nil
 }
 
 // VerifierAvailable reports whether the rigor gates can run, by asking the

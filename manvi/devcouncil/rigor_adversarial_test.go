@@ -463,6 +463,16 @@ func TestRigorAdversarialHealthProbeRefusesMissingSchemaVersionAndWrongIdentity(
 		})
 	}
 
+	t.Run("valid health reply with nonzero exit", func(t *testing.T) {
+		bin := dcverifyStandin(t, standinReply{
+			Stdout: `{"ok":true,"verifier":"dc-verify","schema_version":2}` + "\n",
+			Exit:   1,
+		})
+		if err := (rigorClient{Binary: bin}).available(t.Context()); err == nil {
+			t.Fatal("health probe must fail closed when process exits nonzero even with valid JSON")
+		}
+	})
+
 	t.Run("valid health reply", func(t *testing.T) {
 		bin := dcverifyStandin(t, standinReply{Stdout: `{"ok":true,"verifier":"dc-verify","schema_version":2}` + "\n"})
 		if err := (rigorClient{Binary: bin}).available(t.Context()); err != nil {
