@@ -46,9 +46,24 @@ python3 test_gemini_wire.py         # Gemini wire shape, no network
 python3 test_cerebras_wire.py       # Cerebras wire shape, no network
 python3 run.py --model qwen3.8:27b --config full --repeat 5 --seed 0 --tag grid
 python3 compare.py --tag grid --json-out results/stats.json
+python3 compare.py --tag pr-gate --baseline paper/stats-ext-cerebras.json --max-drop 0.05 --fail-on-regression --json-out results/pr-gate.json
 python3 grid.py --smoke             # CUDA host: one cell, prove the box
 python3 grid.py --tag hard --models mid --configs full,baseline --hard
 ```
+
+### Pull-request regression gate
+
+`compare.py --baseline <path> --max-drop <float> --fail-on-regression` compares
+each cell's pass rate and weighted bootstrap 95% CI against a committed
+`compare.py` JSON report, writing gate results under the top-level
+`regression_gate` section without altering the frozen `cells`, `deltas`,
+`interaction`, `per_task`, or `stops` sections. It exits `0` on passing runs,
+`1` on statistically confirmed pass-rate drops beyond `--max-drop`, unserved
+provider refusals (`n_unserved > 0`), protocol drift without `--allow-drift`,
+or missing baseline cells, and `2` on cell-assembly conflicts or invalid input.
+
+The gate is a local/manual command: it is not wired into CI, because a PR-triggered
+live run would hand provider API keys and paid runs to PR branches.
 
 `--config` selects a harness variant: `full`, `baseline`, or a single-component
 ablation (`no-envboot`, `no-verifygate`, `no-checklist`, `no-loopbreak`,
