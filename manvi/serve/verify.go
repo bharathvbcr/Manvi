@@ -339,19 +339,12 @@ func (p VerifyTaskParams) validate() error {
 	return nil
 }
 
-func decodeStrict(raw json.RawMessage, into any) error {
-	if len(raw) == 0 {
-		raw = json.RawMessage(`{}`)
-	}
-	return decodeWireParams(raw, into)
-}
-
 // Start validates and durably claims one verification, then runs it on a job
 // context that outlives the request. A request_id already known replays its
 // record; nothing is run twice.
 func (r *VerifyRunner) Start(ctx context.Context, raw json.RawMessage) (VerifyResult, error) {
 	var params VerifyTaskParams
-	if err := decodeStrict(raw, &params); err != nil {
+	if err := decodeOptionalWireParams(raw, &params); err != nil {
 		return VerifyResult{}, &store.WorkbenchError{Code: "invalid_input", Message: err.Error()}
 	}
 	if err := params.validate(); err != nil {
@@ -537,7 +530,7 @@ func (r *VerifyRunner) executeSafely(ctx context.Context, record VerifyRecord, i
 // request_id is given.
 func (r *VerifyRunner) Get(ctx context.Context, raw json.RawMessage) (VerifyResult, error) {
 	var params VerifyGetParams
-	if err := decodeStrict(raw, &params); err != nil {
+	if err := decodeOptionalWireParams(raw, &params); err != nil {
 		return VerifyResult{}, &store.WorkbenchError{Code: "invalid_input", Message: err.Error()}
 	}
 	if strings.TrimSpace(params.ItemID) == "" || len(params.ItemID) > 128 || len(params.RequestID) > 128 {
@@ -755,7 +748,7 @@ type verifyItem struct {
 // settles and releases its worktree lease within verifyStopGrace.
 func (r *VerifyRunner) Cancel(raw json.RawMessage) (VerifyCancelResult, error) {
 	var params VerifyCancelParams
-	if err := decodeStrict(raw, &params); err != nil {
+	if err := decodeOptionalWireParams(raw, &params); err != nil {
 		return VerifyCancelResult{}, &store.WorkbenchError{Code: "invalid_input", Message: err.Error()}
 	}
 	if strings.TrimSpace(params.RequestID) == "" || len(params.RequestID) > 128 || !utf8.ValidString(params.RequestID) || strings.ContainsAny(params.RequestID, "\x00\n\r") {

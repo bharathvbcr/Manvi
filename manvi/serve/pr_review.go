@@ -320,7 +320,7 @@ type PRReviewModule struct {
 
 // Configure registers work.review.pr on r.
 func (m *PRReviewModule) Configure(r *Router) error {
-	return RegisterTypedRaw[PRReviewParams, PRReviewResult](r, OpWorkReviewPR, m.handleReviewPR)
+	return RegisterTypedRaw[PRReviewParams, PRReviewResult](r, OpWorkReviewPR, m.handleReviewPR, WithStrictUnknownFields())
 }
 
 func (m *PRReviewModule) signingKey() (string, ed25519.PrivateKey, string, error) {

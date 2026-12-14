@@ -9,6 +9,8 @@
       "chat.settle",
       "governance.status",
       "hello",
+      "host.resources.directives",
+      "host.resources.status",
       "local.scan",
       "policy.bundle.verify_and_apply",
       "policy.check.command",
@@ -156,6 +158,14 @@
     "hello": {
       "params": "HelloParams",
       "result": "HelloResult"
+    },
+    "host.resources.directives": {
+      "params": "HostResourceDirectivesParams",
+      "result": "HostResourceDirectivesResult"
+    },
+    "host.resources.status": {
+      "params": "HostResourceStatusParams",
+      "result": "HostResourceStatusResult"
     },
     "local.scan": {
       "params": "ScanParams",
@@ -592,24 +602,26 @@
     "chat.forget": "ignore",
     "chat.prepare": "ignore",
     "chat.settle": "ignore",
-    "devmap.query": "reject",
-    "devmap.status": "reject",
-    "governance.status": "reject",
+    "devmap.query": "ignore",
+    "devmap.status": "ignore",
+    "governance.status": "ignore",
     "harness.resolve": "reject",
     "hello": "ignore",
+    "host.resources.directives": "ignore",
+    "host.resources.status": "ignore",
     "local.scan": "ignore",
-    "policy.bundle.verify_and_apply": "reject",
+    "policy.bundle.verify_and_apply": "ignore",
     "policy.check.command": "ignore",
     "policy.check.file": "ignore",
-    "pr.cluster": "reject",
-    "pr.execute": "reject",
-    "pr.plan": "reject",
-    "pr.sync": "reject",
-    "serve.cancel": "reject",
+    "pr.cluster": "ignore",
+    "pr.execute": "ignore",
+    "pr.plan": "ignore",
+    "pr.sync": "ignore",
+    "serve.cancel": "ignore",
     "serve.status": "ignore",
-    "serve.stop_all": "reject",
+    "serve.stop_all": "ignore",
     "serve.takeover": "ignore",
-    "work.assist.complete": "reject",
+    "work.assist.complete": "ignore",
     "work.attention.get": "reject",
     "work.attention.list": "reject",
     "work.attention.update": "reject",
@@ -617,10 +629,10 @@
     "work.automation.list": "reject",
     "work.automation.prepare": "reject",
     "work.automation.put": "reject",
-    "work.budget.record": "reject",
-    "work.budget.register": "reject",
-    "work.budget.release": "reject",
-    "work.budget.status": "reject",
+    "work.budget.record": "ignore",
+    "work.budget.register": "ignore",
+    "work.budget.release": "ignore",
+    "work.budget.status": "ignore",
     "work.decisions.claim": "reject",
     "work.decisions.create": "reject",
     "work.decisions.decide": "reject",
@@ -630,18 +642,18 @@
     "work.enhancements.accept": "reject",
     "work.enhancements.claim": "reject",
     "work.enhancements.complete": "reject",
-    "work.enhancements.configuration": "reject",
+    "work.enhancements.configuration": "ignore",
     "work.enhancements.create": "reject",
     "work.enhancements.dismiss": "reject",
-    "work.enhancements.generate": "reject",
+    "work.enhancements.generate": "ignore",
     "work.enhancements.get": "reject",
     "work.enhancements.list": "reject",
     "work.enhancements.recover": "reject",
-    "work.enhancements.refine": "reject",
+    "work.enhancements.refine": "ignore",
     "work.enhancements.revise": "reject",
     "work.enhancements.undo": "reject",
-    "work.enhancements.wake": "reject",
-    "work.enhancements.worker": "reject",
+    "work.enhancements.wake": "ignore",
+    "work.enhancements.worker": "ignore",
     "work.events.list": "reject",
     "work.items.brief.get": "reject",
     "work.items.delete": "reject",
@@ -650,13 +662,13 @@
     "work.items.list": "reject",
     "work.items.put": "reject",
     "work.items.restore": "reject",
-    "work.mavi.answer": "reject",
-    "work.mavi.fingerprint": "reject",
-    "work.mavi.interrupt": "reject",
-    "work.mavi.poll": "reject",
-    "work.mavi.send": "reject",
-    "work.mavi.start": "reject",
-    "work.mavi.stop": "reject",
+    "work.mavi.answer": "ignore",
+    "work.mavi.fingerprint": "ignore",
+    "work.mavi.interrupt": "ignore",
+    "work.mavi.poll": "ignore",
+    "work.mavi.send": "ignore",
+    "work.mavi.start": "ignore",
+    "work.mavi.stop": "ignore",
     "work.notifications.ack": "reject",
     "work.notifications.activate": "reject",
     "work.notifications.activations.list": "reject",
@@ -676,25 +688,25 @@
     "work.runs.finish": "reject",
     "work.runs.get": "reject",
     "work.runs.list": "reject",
-    "work.runs.managed.activate": "reject",
-    "work.runs.managed.continue": "reject",
-    "work.runs.managed.follow": "reject",
-    "work.runs.managed.prepare": "reject",
-    "work.runs.managed.stop": "reject",
+    "work.runs.managed.activate": "ignore",
+    "work.runs.managed.continue": "ignore",
+    "work.runs.managed.follow": "ignore",
+    "work.runs.managed.prepare": "ignore",
+    "work.runs.managed.stop": "ignore",
     "work.runs.managed.wake": "ignore",
     "work.runs.prepare": "reject",
     "work.runs.protocol": "reject",
     "work.runs.started": "reject",
-    "work.scan.cancel": "reject",
-    "work.scan.gaps": "reject",
-    "work.scan.get": "reject",
+    "work.scan.cancel": "ignore",
+    "work.scan.gaps": "ignore",
+    "work.scan.get": "ignore",
     "work.store.compact": "reject",
     "work.store.upgrade": "reject",
-    "work.tasks.organize": "reject",
-    "work.tasks.suggest": "reject",
-    "work.verify.cancel": "reject",
-    "work.verify.get": "reject",
-    "work.verify.task": "reject",
+    "work.tasks.organize": "ignore",
+    "work.tasks.suggest": "ignore",
+    "work.verify.cancel": "ignore",
+    "work.verify.get": "ignore",
+    "work.verify.task": "ignore",
     "work.workspaces.delete": "reject",
     "work.workspaces.get": "reject",
     "work.workspaces.list": "reject",
@@ -1738,6 +1750,16 @@
           "type": "integer",
           "required": true
         },
+        "strict_ops": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        },
         "withheld_provider_env": {
           "type": "array",
           "required": true,
@@ -1750,6 +1772,248 @@
         "withholds_provider_credentials": {
           "type": "boolean",
           "required": true
+        }
+      }
+    },
+    "HostResourceDirectivesParams": {
+      "type": "object",
+      "required": false
+    },
+    "HostResourceDirectivesResult": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "codes": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        },
+        "directives": {
+          "type": "array",
+          "required": true,
+          "nullable": true,
+          "items": {
+            "type": "object",
+            "required": false,
+            "fields": {
+              "code": {
+                "type": "string",
+                "required": true
+              },
+              "message": {
+                "type": "string",
+                "required": true
+              },
+              "recommended_max_parallel": {
+                "type": "integer",
+                "required": false,
+                "omitempty": true
+              },
+              "tier": {
+                "type": "string",
+                "required": true,
+                "enum": [
+                  "clear",
+                  "elevated",
+                  "severe"
+                ]
+              }
+            }
+          }
+        },
+        "hint": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "pause_new_launches": {
+          "type": "boolean",
+          "required": true
+        },
+        "tier": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "clear",
+            "elevated",
+            "severe"
+          ]
+        }
+      }
+    },
+    "HostResourceStatusParams": {
+      "type": "object",
+      "required": false
+    },
+    "HostResourceStatusResult": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "active": {
+          "type": "boolean",
+          "required": true
+        },
+        "directives": {
+          "type": "array",
+          "required": true,
+          "nullable": true,
+          "items": {
+            "type": "object",
+            "required": false,
+            "fields": {
+              "code": {
+                "type": "string",
+                "required": true
+              },
+              "message": {
+                "type": "string",
+                "required": true
+              },
+              "recommended_max_parallel": {
+                "type": "integer",
+                "required": false,
+                "omitempty": true
+              },
+              "tier": {
+                "type": "string",
+                "required": true,
+                "enum": [
+                  "clear",
+                  "elevated",
+                  "severe"
+                ]
+              }
+            }
+          }
+        },
+        "missing_sensors": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        },
+        "raw_tier": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "clear",
+            "elevated",
+            "severe"
+          ]
+        },
+        "readings": {
+          "type": "array",
+          "required": true,
+          "nullable": true,
+          "items": {
+            "type": "object",
+            "required": false,
+            "fields": {
+              "missing": {
+                "type": "boolean",
+                "required": false,
+                "omitempty": true
+              },
+              "name": {
+                "type": "string",
+                "required": true
+              },
+              "tier": {
+                "type": "string",
+                "required": true,
+                "enum": [
+                  "clear",
+                  "elevated",
+                  "severe"
+                ]
+              },
+              "value": {
+                "type": "number",
+                "required": false,
+                "omitempty": true,
+                "nullable": true
+              }
+            }
+          }
+        },
+        "reasons": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        },
+        "sample": {
+          "type": "object",
+          "required": true,
+          "fields": {
+            "disk_free_gib": {
+              "type": "number",
+              "required": false,
+              "omitempty": true,
+              "nullable": true
+            },
+            "load1": {
+              "type": "number",
+              "required": false,
+              "omitempty": true,
+              "nullable": true
+            },
+            "load1_per_cpu": {
+              "type": "number",
+              "required": false,
+              "omitempty": true,
+              "nullable": true
+            },
+            "mem_avail_mib": {
+              "type": "number",
+              "required": false,
+              "omitempty": true,
+              "nullable": true
+            },
+            "missing": {
+              "type": "array",
+              "required": false,
+              "omitempty": true,
+              "nullable": true,
+              "items": {
+                "type": "string",
+                "required": false
+              }
+            },
+            "sampled_at_unix_ms": {
+              "type": "integer",
+              "required": false,
+              "omitempty": true
+            },
+            "swap_used_mib": {
+              "type": "number",
+              "required": false,
+              "omitempty": true,
+              "nullable": true
+            }
+          }
+        },
+        "tier": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "clear",
+            "elevated",
+            "severe"
+          ]
         }
       }
     },
@@ -1941,6 +2205,31 @@
           "type": "string",
           "required": false,
           "omitempty": true
+        },
+        "resource_directives": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        },
+        "resource_hint": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "resource_tier": {
+          "type": "string",
+          "required": false,
+          "omitempty": true,
+          "enum": [
+            "clear",
+            "elevated",
+            "severe"
+          ]
         },
         "stalled": {
           "type": "boolean",
@@ -2732,6 +3021,31 @@
           "type": "boolean",
           "required": false,
           "omitempty": true
+        },
+        "resource_directives": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        },
+        "resource_hint": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "resource_tier": {
+          "type": "string",
+          "required": false,
+          "omitempty": true,
+          "enum": [
+            "clear",
+            "elevated",
+            "severe"
+          ]
         },
         "stalled": {
           "type": "boolean",
@@ -5972,6 +6286,31 @@
               "required": false,
               "omitempty": true
             },
+            "resource_directives": {
+              "type": "array",
+              "required": false,
+              "omitempty": true,
+              "nullable": true,
+              "items": {
+                "type": "string",
+                "required": false
+              }
+            },
+            "resource_hint": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "resource_tier": {
+              "type": "string",
+              "required": false,
+              "omitempty": true,
+              "enum": [
+                "clear",
+                "elevated",
+                "severe"
+              ]
+            },
             "stalled": {
               "type": "boolean",
               "required": false,
@@ -6238,6 +6577,31 @@
                     "type": "string",
                     "required": false,
                     "omitempty": true
+                  },
+                  "resource_directives": {
+                    "type": "array",
+                    "required": false,
+                    "omitempty": true,
+                    "nullable": true,
+                    "items": {
+                      "type": "string",
+                      "required": false
+                    }
+                  },
+                  "resource_hint": {
+                    "type": "string",
+                    "required": false,
+                    "omitempty": true
+                  },
+                  "resource_tier": {
+                    "type": "string",
+                    "required": false,
+                    "omitempty": true,
+                    "enum": [
+                      "clear",
+                      "elevated",
+                      "severe"
+                    ]
                   },
                   "stalled": {
                     "type": "boolean",

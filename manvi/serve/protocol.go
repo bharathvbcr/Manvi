@@ -27,11 +27,12 @@
 //   - Errors are values, not stream terminations. A failed request is a line
 //     with ok:false, and the connection stays up. A sidecar that exited on a
 //     bad request would take every other in-flight call down with it.
-//   - Responses always ignore unknown fields. The host and the harness are
-//     versioned and shipped separately, so a newer harness must not break an
-//     older host by adding a result field. Request strictness is per operation
-//     (either ignore or reject unknown request fields) and is published in
-//     contracts/serve.ops.schema.json.
+//   - Responses always ignore unknown fields, and requests ignore unknown
+//     fields by default within protocol 1 so hosts and harness can upgrade
+//     independently. Narrow security-sensitive exceptions (such as
+//     harness.resolve and the nested harness object in
+//     work.runs.managed.prepare) fail closed on unknown fields, are advertised
+//     in hello.strict_ops, and are published in contracts/serve.ops.schema.json.
 package serve
 
 import "encoding/json"
@@ -206,6 +207,13 @@ const (
 	OpServeTakeover = "serve.takeover"
 	// OpServeCancel cancels an in-flight or queued lane request by its wire id.
 	OpServeCancel = "serve.cancel"
+	// OpHostResourcesStatus returns the embedded host resource steward's cached
+	// CPU load, memory, swap, free disk space, tier, and missing-sensor snapshot
+	// inline without blocking the read loop.
+	OpHostResourcesStatus = "host.resources.status"
+	// OpHostResourcesDirectives returns the embedded host resource steward's
+	// active tier, directive codes, and concurrency throttle hints inline.
+	OpHostResourcesDirectives = "host.resources.directives"
 )
 
 // ServeCancelParams is serve.cancel's request.
@@ -296,9 +304,11 @@ type HelloResult struct {
 	// exists at all, and `ManagedProviders` is never an empty slice, so absent
 	// and "said none" do not collide in practice.
 	ManagedProviders []string `json:"managed_providers,omitempty"`
-	// ManagedCapabilities lists optional supervisor and budget-pool capabilities
-	// supported by this build's managed runner (e.g. "progress_supervisor",
-	// "budget_pool", "stall_telemetry", "turn_and_budget_caps", "mavi_session").
+	// ManagedCapabilities lists optional supervisor, budget-pool, and host
+	// resource steward capabilities supported by this build's managed runner
+	// (e.g. "progress_supervisor", "budget_pool", "stall_telemetry",
+	// "turn_and_budget_caps", "mavi_session", "mavi_fingerprint",
+	// "host_resource_steward").
 	// Absent on older builds that predate unified supervision.
 	ManagedCapabilities []string `json:"managed_capabilities,omitempty"`
 	// OpLimits says, per served op, which lane runs it and how long the server
@@ -320,6 +330,12 @@ type HelloResult struct {
 	// accepts (e.g. "interactive", "background"). Absent means a build that
 	// predates caller_class and rejects unknown fields on work.assist.complete.
 	AssistCallerClasses []string `json:"assist_caller_classes,omitempty"`
+	// StrictOps lists the served operations that reject unknown top-level
+	// request fields instead of ignoring them under protocol 1, populated from
+	// the router's registered metadata. Absent means a build that predates this
+	// field (or a server with no strict operations configured); hosts must not
+	// infer leniency when absent from an older binary.
+	StrictOps []string `json:"strict_ops,omitempty"`
 }
 
 // OpLimit is one op's lane and server-side deadline.

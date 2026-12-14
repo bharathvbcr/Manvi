@@ -544,8 +544,8 @@ func TestOnlyRepoAndNamedHarnessesAreAcceptedOverTheManagedPlane(t *testing.T) {
 			t.Errorf("%s was accepted", name)
 		}
 	}
-	if ref, e := r.harnessRef([]byte(`{"kind":"repo","name":"x","write_exceptions":["**"]}`)); e != nil || ref.Kind != HarnessKindRepo || ref.Name != "x" {
-		t.Errorf("unknown member on harnessRef was refused: %+v %v", ref, e)
+	if ref, e := r.harnessRef([]byte(`{"kind":"repo","name":"x","write_exceptions":["**"]}`)); e == nil || e.Code != ErrBadRequest {
+		t.Errorf("unknown member on harnessRef = (%+v, %v), want E_BAD_REQUEST", ref, e)
 	}
 	if _, e := (&ManagedRunner{}).harnessRef([]byte(`{"kind":"repo","name":"x"}`)); e == nil || e.Code != ErrHarnessRefused {
 		t.Errorf("a harness named on a build that serves none must be refused, not ignored: %v", e)

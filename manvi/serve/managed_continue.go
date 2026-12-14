@@ -163,6 +163,15 @@ type ManagedContinueResult struct {
 	// BudgetExceeded reports that the run or its shared budget group reached
 	// its configured max_budget_usd ceiling.
 	BudgetExceeded bool `json:"budget_exceeded,omitempty"`
+	// ResourceTier is the embedded host resource steward's current tier
+	// ("clear", "elevated", or "severe") when active.
+	ResourceTier ResourceTier `json:"resource_tier,omitempty"`
+	// ResourceDirectives lists active steward directive codes (for example,
+	// "throttle_concurrency" or "pause_new_launches").
+	ResourceDirectives []string `json:"resource_directives,omitempty"`
+	// ResourceHint carries advisory guidance for active agents to lower
+	// concurrency during elevated or severe pressure without terminating turns.
+	ResourceHint string `json:"resource_hint,omitempty"`
 	// QueuedCount is how many follow-ups are currently queued waiting for delivery.
 	QueuedCount int `json:"queued_count,omitempty"`
 	// QueuedRequestIDs lists the request_ids of queued follow-ups in FIFO order.
@@ -404,6 +413,9 @@ func (j *managedJob) applyTelemetry(res *ManagedContinueResult) {
 	res.TruncatedBySteps = snap.TruncatedBySteps
 	res.CostUSD = snap.CostUSD
 	res.BudgetExceeded = snap.BudgetExceeded
+	res.ResourceTier = snap.ResourceTier
+	res.ResourceDirectives = snap.ResourceDirectives
+	res.ResourceHint = snap.ResourceHint
 }
 
 func (j *managedJob) continueStatus() (ManagedContinueResult, error) {
