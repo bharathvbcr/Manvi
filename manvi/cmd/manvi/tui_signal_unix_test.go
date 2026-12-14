@@ -380,6 +380,15 @@ func TestCancelOnSignalPauseInterrupt(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("timed out waiting for SIGINT delivery")
 			}
+			// Receiving on probe only proves probe was served. os/signal fans
+			// a signal out to its listeners in map order while holding its
+			// handlers lock, so the handler's channel may not have been sent
+			// to yet; a resume racing ahead of that send would find nothing to
+			// drain and let the late SIGINT cancel the run. Notify takes the
+			// same lock, so re-registering probe (a no-op for a channel already
+			// registered for os.Interrupt) returns only after the fan-out to
+			// every listener has finished.
+			signal.Notify(probe, os.Interrupt)
 		}
 
 		resume := pauseInterrupt()
