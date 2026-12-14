@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcverify"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 )
 
@@ -129,7 +130,7 @@ func FuzzVerifierChildAnswersEveryRequestWithExactlyOneObject(f *testing.F) {
 		assertOneDiagnosedVerifierObject(t, args, stdout, exitCode)
 
 		// The producer's real bytes through the consumer's real decision.
-		var out rigorResult
+		var out dcverify.Result
 		if json.Unmarshal(stdout, &out) != nil {
 			return // already reported by the assertion above if it is a fault
 		}

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcverify"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 )
 
@@ -219,7 +220,7 @@ func FuzzVerifierAgreesWithGitAboutWhatADiffTouches(f *testing.F) {
 // runVerifier drives the real binary the way rigorClient does, and returns the
 // decoded result. It goes through rigorClient rather than around it so the
 // target exercises the client the harness actually uses.
-func runVerifier(t *testing.T, binary, diff string) (*rigorResult, error) {
+func runVerifier(t *testing.T, binary, diff string) (*dcverify.Result, error) {
 	t.Helper()
 	c := rigorClient{Binary: binary, Timeout: 60 * time.Second}
 	// Everything in scope: this target is about which files the parser found,
