@@ -440,17 +440,17 @@ func TestRigorAdversarialHealthProbeRefusesMissingSchemaVersionAndWrongIdentity(
 		},
 		{
 			name: "future schema_version",
-			json: `{"ok":true,"verifier":"dc-verify","schema_version":2}`,
-			want: "speaks schema 2",
+			json: `{"ok":true,"verifier":"dc-verify","schema_version":3}`,
+			want: "speaks schema 3",
 		},
 		{
 			name: "wrong verifier identity",
-			json: `{"ok":true,"store":"dc-store","schema_version":1}`,
+			json: `{"ok":true,"store":"dc-store","schema_version":2}`,
 			want: "identified itself",
 		},
 		{
 			name: "ok false",
-			json: `{"ok":false,"verifier":"dc-verify","schema_version":1}`,
+			json: `{"ok":false,"verifier":"dc-verify","schema_version":2}`,
 			want: "identified itself",
 		},
 	} {
@@ -467,7 +467,7 @@ func TestRigorAdversarialHealthProbeRefusesMissingSchemaVersionAndWrongIdentity(
 	}
 
 	t.Run("valid health reply", func(t *testing.T) {
-		bin := dcverifyStandin(t, standinReply{Stdout: `{"ok":true,"verifier":"dc-verify","schema_version":1}` + "\n"})
+		bin := dcverifyStandin(t, standinReply{Stdout: `{"ok":true,"verifier":"dc-verify","schema_version":2}` + "\n"})
 		if err := (rigorClient{Binary: bin}).available(t.Context()); err != nil {
 			t.Fatalf("valid health reply should succeed, got %v", err)
 		}
