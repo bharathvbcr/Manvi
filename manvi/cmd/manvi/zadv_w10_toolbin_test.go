@@ -177,21 +177,22 @@ var advResolverCall = regexp.MustCompile(`exec\.LookPath\b|"crates", "target"|"r
 // resolver is a new trust decision and must be added here on purpose.
 func TestAdvToolResolverSweepRatchet(t *testing.T) {
 	allowed := map[string]string{
-		"cmd/manvi/toolbinary.go":       "the resolver",
-		"cmd/manvi/main.go":             "usage text only",
-		"cmd/manvi/serve.go":            "",
-		"codingagent/claude.go":         "LookPath of toolBinary output, requires absolute",
-		"codingagent/codex.go":          "LookPath of toolBinary output",
-		"codingagent/agy.go":            "LookPath of toolBinary output, requires absolute",
-		"devcouncil/workspace.go":       "LookPath of the configured DevmapBinary",
-		"devcouncil/devbridge.go":       "operator-pinned env only",
-		"devcouncil/pr_tools.go":        "LookPath of MANVI_WAYLODE_WORKTREE_BINARY or waylode-worktree; the result must be absolute before exec, so cmd.Dir (the agent-writable root) cannot redirect it",
-		"serve/pr.go":                   "same resolution and absolute-path requirement as devcouncil/pr_tools.go, for the pr.* serve operations",
-		"serve/verify_checks.go":        "LookPath of the configured VerifierBinary",
-		"cmd/anthropic-account/main.go": "lookPath injection for the account tool",
-		"internal/contract/env.go":      "comment",
-		"sandbox/netns_bridge.go":       "python3 for the in-namespace forwarder: the fixed absolute /usr/bin/python3 is preferred and LookPath is only the fallback when it is absent",
-		"ui/tui/trustedtool.go":         "hardened LookPath over absolute non-CWD/non-workspace PATH entries for audited clipboard tools and external $VISUAL/$EDITOR",
+		"cmd/manvi/toolbinary.go":         "the resolver",
+		"cmd/manvi/main.go":               "usage text only",
+		"cmd/manvi/serve.go":              "",
+		"codingagent/claude.go":           "LookPath of toolBinary output, requires absolute",
+		"codingagent/codex.go":            "LookPath of toolBinary output",
+		"codingagent/agy.go":              "LookPath of toolBinary output, requires absolute",
+		"devcouncil/workspace.go":         "LookPath of the configured DevmapBinary",
+		"internal/devmapext/devmapext.go": "LookPath of the configured devmap binary only to key the probe cache on the file that runs; nothing is started from its result",
+		"devcouncil/devbridge.go":         "operator-pinned env only",
+		"devcouncil/pr_tools.go":          "LookPath of MANVI_WAYLODE_WORKTREE_BINARY or waylode-worktree; the result must be absolute before exec, so cmd.Dir (the agent-writable root) cannot redirect it",
+		"serve/pr.go":                     "same resolution and absolute-path requirement as devcouncil/pr_tools.go, for the pr.* serve operations",
+		"serve/verify_checks.go":          "LookPath of the configured VerifierBinary",
+		"cmd/anthropic-account/main.go":   "lookPath injection for the account tool",
+		"internal/contract/env.go":        "comment",
+		"sandbox/netns_bridge.go":         "python3 for the in-namespace forwarder: the fixed absolute /usr/bin/python3 is preferred and LookPath is only the fallback when it is absent",
+		"ui/tui/trustedtool.go":           "hardened LookPath over absolute non-CWD/non-workspace PATH entries for audited clipboard tools and external $VISUAL/$EDITOR",
 	}
 	var found []string
 	err := filepath.WalkDir(filepath.Join("..", ".."), func(path string, d os.DirEntry, err error) error {

@@ -108,7 +108,7 @@ func runTUI(reg *flags.Registry, args []string) error {
 	}
 	host.runner = runner
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(context.Background()) //nolint:gocritic // TUI entry point originates the interactive lifecycle root context
 	defer cancel()
 
 	// A stop signal ends the run the way a quit does. The terminal is raw, so a
@@ -157,7 +157,7 @@ func runTUI(reg *flags.Registry, args []string) error {
 	// other builder can take until its TTL lapses, so releasing is not
 	// best-effort cleanup — it is the last required step, and it runs on a
 	// fresh context because the one the UI used is being cancelled.
-	releaseCtx, releaseCancel := context.WithTimeout(context.Background(), 20*time.Second)
+	releaseCtx, releaseCancel := context.WithTimeout(context.Background(), 20*time.Second) //nolint:gocritic // post-exit lease release must outlive the cancelled TUI context
 	defer releaseCancel()
 	if err := host.releaseAll(releaseCtx); err != nil {
 		fmt.Fprintf(os.Stderr, "manvi: some sessions did not release cleanly: %v\n", err)
@@ -868,7 +868,7 @@ func (h *harnessHost) NewSession(ctx context.Context) (string, string, error) {
 // which tells an operator that something is wrong and nothing about what to do,
 // on the one screen where they have not yet done anything else to look at.
 func (h *harnessHost) describeModel(provider string) (label, unresolved string) {
-	model, _, err := resolveModelFor(context.Background(), provider, nil, h.reg)
+	model, _, err := resolveModelFor(context.Background(), provider, nil, h.reg) //nolint:gocritic // nil provider makes resolveModelFor config-only with no network I/O
 	if err != nil {
 		return provider + " (unconfigured)", err.Error()
 	}
@@ -1058,6 +1058,137 @@ func (h *harnessHost) Command(ctx context.Context, sessionID, name, args string)
 	return nil
 }
 
+// commandEnv carries the per-invocation host, session, and output buffer for a
+// TUI slash command handler.
+type commandEnv struct {
+	host      *harnessHost
+	session   *tuiSession
+	sessionID string
+	name      string
+	out       *bytes.Buffer
+}
+
+// slashCommandHandler executes one registered TUI slash command under a
+// cancellable turn context and returns the flag key moved by the command, if
+// any.
+type slashCommandHandler func(ctx context.Context, env commandEnv, args []string) (string, error)
+
+// slashCommands is the unified context-first dispatch table for TUI slash
+// commands. Every registered command receives the turn ctx unconditionally so
+// Ctrl+C and Runner.shutdownTurns can abort running commands and withdraw open
+// approval cards without waiting for turnDrainTimeout.
+var slashCommands = map[string]slashCommandHandler{
+	"doctor": func(ctx context.Context, env commandEnv, _ []string) (string, error) {
+		return "", doctor(ctx, env.out, env.host.reg)
+	},
+	"flags": func(_ context.Context, env commandEnv, args []string) (string, error) {
+		if err := env.host.refuseFlagMoveDuringATurn(env.sessionID, args); err != nil {
+			return "", err
+		}
+		return flagsCommand(env.out, env.host.reg, args, surfaceSession)
+	},
+	"providers": func(ctx context.Context, env commandEnv, _ []string) (string, error) {
+		return "", showProviders(ctx, env.out, env.host.reg)
+	},
+	"agents": func(_ context.Context, env commandEnv, _ []string) (string, error) {
+		return "", showAgents(env.out, env.host.reg)
+	},
+	"budget": func(ctx context.Context, env commandEnv, args []string) (string, error) {
+		return "", budgetCommand(ctx, env.out, args)
+	},
+	"local": func(ctx context.Context, env commandEnv, args []string) (string, error) {
+		return "", showLocal(ctx, env.out, env.host.reg, args)
+	},
+	"use":    handleUseSlashCommand,
+	"global": handleUseSlashCommand,
+	"tiers": func(_ context.Context, env commandEnv, _ []string) (string, error) {
+		return "", showTiers(env.out, env.host.reg)
+	},
+	"version": func(_ context.Context, env commandEnv, args []string) (string, error) {
+		if len(args) > 0 {
+			return "", errors.New("/version takes no arguments; 'manvi version --json' and '--check' run from a shell")
+		}
+		writeVersion(env.out)
+		return "", nil
+	},
+	"pull": handleIdleQuickActionSlashCommand,
+	"push": handleIdleQuickActionSlashCommand,
+	"issues": func(ctx context.Context, env commandEnv, args []string) (string, error) {
+		return "", runQuickAction(ctx, env.out, projectRoot(), env.name, args, osQuickCommandRunner{})
+	},
+	"tools": func(_ context.Context, env commandEnv, args []string) (string, error) {
+		return "", toolsCommand(env.out, env.host.reg, args) //nolint:contextcheck // buildMCP's only context goes to mcp.Manager.Discover, which never reads it
+	},
+	"leases": func(ctx context.Context, env commandEnv, args []string) (string, error) {
+		return "", lease(ctx, env.out, append([]string{"list"}, args...))
+	},
+	"lease": func(ctx context.Context, env commandEnv, args []string) (string, error) {
+		if len(args) == 0 {
+			return "", lease(ctx, env.out, []string{"list"})
+		}
+		return "", lease(ctx, env.out, args)
+	},
+	"check": func(_ context.Context, env commandEnv, args []string) (string, error) {
+		// The session's own gate, so what this reports is what will
+		// actually decide the session's next write.
+		err := check(env.out, env.session.gate, args)
+		if errors.Is(err, errCheckBlocked) || errors.Is(err, errCheckHardBlocked) {
+			// A block is this command's answer, not its failure. On the CLI
+			// it is a non-zero exit status because a script has nothing else
+			// to read; here the decision is already in the transcript above,
+			// and reporting it a second time as an error would tell the
+			// operator the command did not run.
+			return "", nil
+		}
+		return "", err
+	},
+	"allow": func(_ context.Context, env commandEnv, args []string) (string, error) {
+		return "", allow(env.out, env.session.gate, args)
+	},
+	"tool": func(ctx context.Context, env commandEnv, args []string) (string, error) {
+		// The session's own pipeline: it carries this session's lease, and
+		// its approval seam, so a blocked write raises a card here rather
+		// than being refused by a registry nobody is watching.
+		_, scrubber := env.host.creds()
+		return "", callTool(ctx, env.out, env.out, scrubber, env.session.pipeline, args)
+	},
+	"map": func(ctx context.Context, env commandEnv, args []string) (string, error) {
+		return "", mapCommand(ctx, env.out, env.host.reg, args)
+	},
+	"probe": func(ctx context.Context, env commandEnv, args []string) (string, error) {
+		return "", probe(ctx, env.out, env.host.reg, args)
+	},
+	"reflect": func(ctx context.Context, env commandEnv, args []string) (string, error) {
+		return "", reflectCommand(ctx, env.out, env.out, env.host.reg, args)
+	},
+	"gusset-check": func(_ context.Context, env commandEnv, _ []string) (string, error) {
+		return "", gussetCheck(env.out) //nolint:contextcheck // a bounded local probe that sets its own deadline; the session context has nothing to cancel in it
+	},
+	"logo": func(_ context.Context, env commandEnv, args []string) (string, error) {
+		return "", showLogoBlocks(env.out, logoWidth(), args)
+	},
+	"quit":  handleNoopSlashCommand,
+	"exit":  handleNoopSlashCommand,
+	"help":  handleNoopSlashCommand,
+	"clear": handleNoopSlashCommand,
+	"cls":   handleNoopSlashCommand,
+}
+
+func handleUseSlashCommand(_ context.Context, env commandEnv, args []string) (string, error) {
+	return env.host.useCommand(env.sessionID, env.out, args)
+}
+
+func handleIdleQuickActionSlashCommand(ctx context.Context, env commandEnv, args []string) (string, error) {
+	if busy := env.host.busyElsewhere(env.sessionID); len(busy) > 0 {
+		return "", fmt.Errorf("/%s needs every session idle; active sessions: %s", env.name, strings.Join(busy, ", "))
+	}
+	return "", runQuickAction(ctx, env.out, projectRoot(), env.name, args, osQuickCommandRunner{})
+}
+
+func handleNoopSlashCommand(_ context.Context, _ commandEnv, _ []string) (string, error) {
+	return "", nil
+}
+
 // runCommand runs one harness command, writing what it prints to out. It
 // returns the flag a `/flags set` moved, or "".
 func (h *harnessHost) runCommand(ctx context.Context, s *tuiSession, sessionID, name string,
@@ -1071,83 +1202,17 @@ func (h *harnessHost) runCommand(ctx context.Context, s *tuiSession, sessionID, 
 			return "", nil
 		}
 	}
-	switch name {
-	case "doctor":
-		return "", doctor(ctx, out, h.reg)
-	case "flags":
-		if err := h.refuseFlagMoveDuringATurn(sessionID, fields); err != nil {
-			return "", err
-		}
-		return flagsCommand(out, h.reg, fields, surfaceSession)
-	case "providers":
-		return "", showProviders(ctx, out, h.reg)
-	case "agents":
-		return "", showAgents(out, h.reg)
-	case "budget":
-		return "", budgetCommand(ctx, out, fields)
-	case "local":
-		return "", showLocal(ctx, out, h.reg, fields)
-	case "use", "global":
-		return h.useCommand(sessionID, out, fields)
-	case "tiers":
-		return "", showTiers(out, h.reg)
-	case "version":
-		if len(fields) > 0 {
-			return "", errors.New("/version takes no arguments; 'manvi version --json' and '--check' run from a shell")
-		}
-		writeVersion(out)
-		return "", nil
-	case "pull", "push":
-		if busy := h.busyElsewhere(sessionID); len(busy) > 0 {
-			return "", fmt.Errorf("/%s needs every session idle; active sessions: %s", name, strings.Join(busy, ", "))
-		}
-		return "", runQuickAction(ctx, out, projectRoot(), name, fields, osQuickCommandRunner{})
-	case "issues":
-		return "", runQuickAction(ctx, out, projectRoot(), name, fields, osQuickCommandRunner{})
-	case "tools":
-		return "", toolsCommand(out, h.reg, fields) //nolint:contextcheck // buildMCP's only context goes to mcp.Manager.Discover, which never reads it
-	case "leases":
-		return "", lease(ctx, out, append([]string{"list"}, fields...))
-	case "lease":
-		if len(fields) == 0 {
-			return "", lease(ctx, out, []string{"list"})
-		}
-		return "", lease(ctx, out, fields)
-	case "check":
-		// The session's own gate, so what this reports is what will
-		// actually decide the session's next write.
-		err := check(out, s.gate, fields)
-		if errors.Is(err, errCheckBlocked) || errors.Is(err, errCheckHardBlocked) {
-			// A block is this command's answer, not its failure. On the CLI
-			// it is a non-zero exit status because a script has nothing else
-			// to read; here the decision is already in the transcript above,
-			// and reporting it a second time as an error would tell the
-			// operator the command did not run.
-			return "", nil
-		}
-		return "", err
-	case "allow":
-		return "", allow(out, s.gate, fields)
-	case "tool":
-		// The session's own pipeline: it carries this session's lease, and
-		// its approval seam, so a blocked write raises a card here rather
-		// than being refused by a registry nobody is watching.
-		_, scrubber := h.creds()
-		return "", callTool(ctx, out, out, scrubber, s.pipeline, fields)
-	case "map":
-		return "", mapCommand(ctx, out, h.reg, fields)
-	case "probe":
-		return "", probe(ctx, out, h.reg, fields)
-	case "reflect":
-		return "", reflectCommand(ctx, out, out, h.reg, fields)
-	case "gusset-check":
-		return "", gussetCheck(out) //nolint:contextcheck // a bounded local probe that sets its own deadline; the session context has nothing to cancel in it
-	case "logo":
-		return "", showLogoBlocks(out, logoWidth(), fields)
-	case "quit", "exit", "help", "clear", "cls":
-		return "", nil
+	handler, ok := slashCommands[name]
+	if !ok {
+		return "", fmt.Errorf("unknown command %q", name)
 	}
-	return "", fmt.Errorf("unknown command %q", name)
+	return handler(ctx, commandEnv{
+		host:      h,
+		session:   s,
+		sessionID: sessionID,
+		name:      name,
+		out:       out,
+	}, fields)
 }
 
 // refuseFlagMoveDuringATurn holds the rule the flags package states and could

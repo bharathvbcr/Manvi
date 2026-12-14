@@ -83,8 +83,10 @@ type batchSlot struct {
 	refusal string
 	filter  *regexp.Regexp
 	limit   int
-	ran     bool
-	result  tools.Result
+	// ran is true only when the registry reached the handler: a slot held
+	// back after a cancel, by the batch or by the registry, did not run.
+	ran    bool
+	result tools.Result
 }
 
 // decodeStrictArgs decodes a tool call's JSON arguments into dst, requiring a
@@ -201,10 +203,23 @@ func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, cal
 				slot.result = tools.Errorf("not run: %v", ctx.Err())
 				return
 			}
-			slot.ran = true
 			view := tools.View{MaxLines: slot.limit, MaxBytes: maxBatchCallBytes, Filtered: slot.filter != nil, DeferCap: true}
-			slot.result = l.tools.Run(tools.WithView(ctx, view),
+			res := l.tools.Run(tools.WithView(ctx, view),
 				tools.Call{ID: slot.id, Name: slot.item.Tool, Arguments: []byte(slot.item.Args)})
+			if res.CancelledBeforeRun {
+				// The cancel landed between the check above and the
+				// registry's own, so the handler was never invoked. That is
+				// the same slot the check above holds back, and it is
+				// reported and counted the same way: not run.
+				err := ctx.Err()
+				if err == nil {
+					err = context.Canceled
+				}
+				slot.result = tools.Errorf("not run: %v", err)
+				return
+			}
+			slot.ran = true
+			slot.result = res
 		}(slot)
 	}
 	wg.Wait()

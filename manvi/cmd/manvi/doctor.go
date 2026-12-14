@@ -194,7 +194,7 @@ func doctorWithState(ctx context.Context, out io.Writer, reg *flags.Registry, st
 		}
 	}
 
-	reportMCPDoctor(out, reg, projectRoot())
+	reportMCPDoctor(out, reg, projectRoot()) //nolint:contextcheck // buildMCP's only context goes to mcp.Manager.Discover, which never reads it
 
 	_, _ = fmt.Fprintln(out)
 	statuses := credentials.NewResolver().Statuses()

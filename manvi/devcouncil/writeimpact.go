@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"sort"
@@ -362,9 +363,11 @@ func writeImpactLine(ctx context.Context, client *devmap.Client, target string) 
 }
 
 // writeImpactWritersCaveat runs a best-effort bounded extended writers query
-// for target and renders a concise advisory caveat when it succeeds. Any
-// failure (including older devmap binaries lacking the writers subcommand)
-// returns "" so writes and impact summaries are never blocked.
+// for target and renders a concise advisory caveat. When the installed devmap
+// binary does not support the writers subcommand, it returns an explicit
+// unverified caveat rather than collapsing into a clean zero-writers summary.
+// Other transient errors return "" so writes and impact summaries are never
+// blocked.
 func writeImpactWritersCaveat(ctx context.Context, client *devmap.Client, target string) string {
 	if ctx.Err() != nil {
 		return ""
@@ -379,10 +382,20 @@ func writeImpactWritersCaveat(ctx context.Context, client *devmap.Client, target
 		return ""
 	}
 	res, err := devmapext.Run(ctx, client, q)
-	if err != nil || len(res.Data) == 0 {
+	if err != nil {
+		if errors.Is(err, devmapext.ErrSubcommandUnsupported) {
+			return "writers unverified (devmap binary does not support writers)"
+		}
+		return ""
+	}
+	if len(res.Data) == 0 {
 		return ""
 	}
 	var payload struct {
+		Items           jsontext.Value `json:"items"`
+		Total           int            `json:"total"`
+		Shown           int            `json:"shown"`
+		Hidden          int            `json:"hidden"`
 		Writers         jsontext.Value `json:"writers"`
 		Writes          jsontext.Value `json:"writes"`
 		WriterCount     int            `json:"writer_count"`
@@ -393,7 +406,16 @@ func writeImpactWritersCaveat(ctx context.Context, client *devmap.Client, target
 	if err := json.Unmarshal(res.Data, &payload); err != nil {
 		return ""
 	}
-	writers := payload.WriterCount
+	writers := max(payload.Total, 0)
+	if shownHidden := max(payload.Shown, 0) + max(payload.Hidden, 0); shownHidden > writers {
+		writers = shownHidden
+	}
+	if n := countJSONValueItems(payload.Items); n > writers {
+		writers = n
+	}
+	if payload.WriterCount > writers {
+		writers = payload.WriterCount
+	}
 	if n := countJSONValueItems(payload.Writers); n > writers {
 		writers = n
 	}
@@ -401,7 +423,7 @@ func writeImpactWritersCaveat(ctx context.Context, client *devmap.Client, target
 		writers = n
 	}
 	unrecorded := countJSONValueItems(payload.UnrecordedSites)
-	partial := payload.Truncated || jsonValueTruthy(payload.WalkIncomplete)
+	partial := payload.Truncated || payload.Hidden > 0 || jsonValueTruthy(payload.WalkIncomplete)
 
 	var parts []string
 	if writers > 0 {

@@ -310,3 +310,23 @@ func TestSystemMessagePlacementIsValidatedBeforeSending(t *testing.T) {
 		t.Errorf("a valid placement was refused: %v", err)
 	}
 }
+
+func TestToWireMessagePreservesMultipleUserTextBlocks(t *testing.T) {
+	merged := llm.Message{
+		Role: llm.RoleUser,
+		Content: []llm.ContentBlock{
+			llm.TextBlock{Text: "fix the bug"},
+			llm.TextBlock{Text: "provide final answer"},
+		},
+	}
+	wire, keep, err := toWireMessage(merged)
+	if err != nil {
+		t.Fatalf("toWireMessage: %v", err)
+	}
+	if !keep || wire.Role != "user" {
+		t.Fatalf("wire = %+v keep=%v, want user message kept", wire, keep)
+	}
+	if len(wire.Content) != 2 || wire.Content[0].Text != "fix the bug" || wire.Content[1].Text != "provide final answer" {
+		t.Fatalf("wire.Content = %+v, want 2 text blocks in order", wire.Content)
+	}
+}

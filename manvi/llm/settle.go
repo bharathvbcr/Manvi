@@ -205,21 +205,26 @@ func TruncateForMessage(s string) string {
 // a non-empty id with any other call in the same response becomes CallUnusable
 // so it is reported rather than dispatched. ids and settled are parallel, one
 // entry per call in stream order. Existing CallUnusable or CallCutByLimit
-// verdicts and reasons on sibling calls are preserved.
-func RefuseDuplicateIDs(ids []CallID, settled []CallSettlement) {
+// verdicts and reasons on sibling calls are preserved. It reports whether any
+// duplicate-ID call was refused so adapters can record the fault in
+// DecodingReport.
+func RefuseDuplicateIDs(ids []CallID, settled []CallSettlement) bool {
 	count := make(map[CallID]int, len(ids))
 	for _, id := range ids {
 		if id != "" {
 			count[id]++
 		}
 	}
+	refused := false
 	for i, id := range ids {
 		if id != "" && settled[i].Verdict == CallComplete && count[id] > 1 {
 			settled[i] = unusable(fmt.Sprintf(
 				"shares id %q with another call in the same response, so the results answering them would be ambiguous; neither was dispatched",
 				TruncateForMessage(string(id))))
+			refused = true
 		}
 	}
+	return refused
 }
 
 // Reportable is true for a call that must not dispatch but does not end the

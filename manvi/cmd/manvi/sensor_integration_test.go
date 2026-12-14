@@ -326,6 +326,43 @@ func TestSensorEndToEndStopsAtTheBounceCap(t *testing.T) {
 	}
 }
 
+// A truncated reasoning-only turn with the sensor attached must bounce at most
+// once: sensor.check handles bounce 0 with the empty-aware prompt and
+// closeOrBounce must not issue a second empty bounce on step 2.
+func TestSensorAndLoopDoNotDoubleBounceTruncatedEmptyTurn(t *testing.T) {
+	truncatedEmpty := replay.Turn{
+		Chunks:     []llm.Chunk{{Kind: llm.ChunkReasoning, Text: "looping in thought"}},
+		Message:    llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.ReasoningBlock{Text: "looping in thought"}}},
+		StopReason: llm.StopMaxTokens,
+		Usage:      llm.Usage{InputTokens: 100, OutputTokens: 4096},
+	}
+	loop, b, log, _ := replayLoop(t, []replay.Turn{truncatedEmpty, truncatedEmpty})
+
+	if err := attachSensor(b, &sensor{
+		native: &fakeVerifier{report: devcouncil.PathReport{Verdict: devcouncil.VerdictPassed}},
+		log:    log,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := loop.Run(context.Background(), llm.Message{
+		Role:    llm.RoleUser,
+		Content: []llm.ContentBlock{llm.TextBlock{Text: "solve it"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Bounces != 1 {
+		t.Fatalf("Bounces = %d, want 1 (must not double-bounce between sensor.check and closeOrBounce)", out.Bounces)
+	}
+	if out.Steps != 2 {
+		t.Fatalf("Steps = %d, want 2", out.Steps)
+	}
+	if !out.FinalEmpty || !out.FinalTruncated {
+		t.Fatalf("FinalEmpty=%v FinalTruncated=%v, want both true", out.FinalEmpty, out.FinalTruncated)
+	}
+}
+
 type localWireMsg struct {
 	Role    string `json:"role"`
 	Content string `json:"content"`

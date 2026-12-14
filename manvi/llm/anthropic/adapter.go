@@ -1168,7 +1168,9 @@ func (s *stream) Response() (llm.Response, error) {
 			}))
 		}
 	}
-	llm.RefuseDuplicateIDs(callIDs, settlements)
+	if llm.RefuseDuplicateIDs(callIDs, settlements) {
+		decoding.DuplicateIDsRefused = true
+	}
 	settledAt := make(map[int]llm.CallSettlement, len(callIndexes))
 	for i, index := range callIndexes {
 		settledAt[index] = settlements[i]

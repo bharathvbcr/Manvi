@@ -1444,6 +1444,12 @@ func TestSocketProtocolMismatchDoesNotLeakAcrossConnections(t *testing.T) {
 	refused := a.call(OpPolicyCheckFile, FileCheckParams{Root: root, Path: "src/main.go"})
 	wantResponseCode(t, refused, ErrBadRequest)
 	a.close()
+	// The slot frees only once the server has read A's end of stream and served
+	// its connection out; a client that arrives before then is a waiting
+	// connection and is told E_CONTROLLER_BUSY by design. What this test pins is
+	// that the next controller does not inherit A's mismatch, so it connects
+	// after the handover, as the other reconnect tests do.
+	h.awaitNoController()
 
 	b := h.dial()
 	resp := b.call(OpPolicyCheckFile, FileCheckParams{Root: root, Path: "src/main.go"})

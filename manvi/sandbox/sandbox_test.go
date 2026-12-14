@@ -989,6 +989,12 @@ func TestBuildSeatbeltProfileDeniesAllProtectedGitAncestors(t *testing.T) {
 			if !slices.Contains(wantAncestors, dir) {
 				wantAncestors = append(wantAncestors, dir)
 			}
+			// A volume root such as C:\ is its own parent and is never "/", so
+			// without this the walk never ends on Windows. ancestorDirs keeps
+			// that root too, so it stays in the expected set.
+			if filepath.Dir(dir) == dir {
+				break
+			}
 		}
 	}
 	for _, dir := range wantAncestors {

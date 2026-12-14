@@ -12,26 +12,28 @@ import (
 // provenanceDropKey uniquely identifies one provenance drop produced by
 // llm.PrepareHistoryFor for deduplication in Log.RecordProvenanceDrops.
 type provenanceDropKey struct {
-	messageIndex int
-	fromProvider string
-	fromModel    string
-	toProvider   string
-	toModel      string
-	replayState  bool
-	emptied      bool
-	blocks       string
+	messageIndex       int
+	fromProvider       string
+	fromModel          string
+	toProvider         string
+	toModel            string
+	replayState        bool
+	emptied            bool
+	mergedAdjacentUser bool
+	blocks             string
 }
 
 func makeProvenanceDropKey(d llm.Drop) provenanceDropKey {
 	return provenanceDropKey{
-		messageIndex: d.MessageIndex,
-		fromProvider: d.FromProvider,
-		fromModel:    d.FromModel,
-		toProvider:   d.ToProvider,
-		toModel:      d.ToModel,
-		replayState:  d.ReplayState,
-		emptied:      d.Emptied,
-		blocks:       canonicalDropBlocks(d.Blocks),
+		messageIndex:       d.MessageIndex,
+		fromProvider:       d.FromProvider,
+		fromModel:          d.FromModel,
+		toProvider:         d.ToProvider,
+		toModel:            d.ToModel,
+		replayState:        d.ReplayState,
+		emptied:            d.Emptied,
+		mergedAdjacentUser: d.MergedAdjacentUser,
+		blocks:             canonicalDropBlocks(d.Blocks),
 	}
 }
 

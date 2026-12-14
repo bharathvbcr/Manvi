@@ -189,15 +189,15 @@ func TestApprovalCardClippedControlsDisarmAndWarn(t *testing.T) {
 	reply := raiseApprovalCold(a, true)
 	card := a.Current().Approval()
 
-	// Draw card directly into a 90x5 box (inner.H = 1 < footerH = 2).
-	b := render.NewBuffer(90, 5)
-	card.Draw(b, render.Rect{X: 0, Y: 0, W: 90, H: 5}, a.Theme, 0, false)
+	// Draw card directly into a 90x2 box (below compact 3-row minimum).
+	b := render.NewBuffer(90, 2)
+	card.Draw(b, render.Rect{X: 0, Y: 0, W: 90, H: 2}, a.Theme, 0, false)
 
 	if card.painted {
 		t.Fatal("markPainted() was called even though pinned footer could not fit")
 	}
 	if !card.ControlsClipped() {
-		t.Fatal("expected ControlsClipped() == true when inner.H < footerH")
+		t.Fatal("expected ControlsClipped() == true when card height < 3")
 	}
 	if len(card.optionRows) != 0 || !card.reasonRect.Empty() {
 		t.Fatalf("expected cleared control rects when clipped, got opts=%d reasonRect=%+v",
@@ -227,56 +227,171 @@ func TestApprovalCardClippedControlsDisarmAndWarn(t *testing.T) {
 	}
 }
 
-// Short panes where area.H <= 6 render a visible compact pending-approval
-// strip with resize and Esc cues, disarm the card, reject 1/2/Enter with a
-// warning, and allow Esc to deny.
-func TestShortPaneRendersCompactPendingApprovalStrip(t *testing.T) {
-	for _, h := range []int{10, 6} {
-		t.Run(fmt.Sprintf("80x%d", h), func(t *testing.T) {
+// Pressing digit keys 1-9 or Enter when optionRows does not contain the target
+// option returns no decision and displays a StatusWarn notice.
+func TestApprovalCardMissingOptionRowRefusesDigitAndEnter(t *testing.T) {
+	a, _ := newTestApp()
+	clk := newFakeClock(a)
+	reply := raiseApprovalCold(a, true)
+	renderFullFrame(a, 80, 24)
+	clk.advance(approvalQuiet + time.Millisecond)
+
+	card := a.Current().Approval()
+	if card == nil || len(card.optionRows) != 2 {
+		t.Fatalf("expected 2 painted option rows, got %+v", card)
+	}
+	// Simulate option 1 (allow once) not being painted in optionRows.
+	card.optionRows = card.optionRows[:1]
+
+	a.notice = ""
+	if effects := a.Dispatch(ActionRune{Runes: []rune{'2'}}); advDecided(effects, reply) || card.stage == stageReason {
+		t.Fatalf("digit 2 acted on unpainted optionRow: effects=%#v stage=%v", effects, card.stage)
+	}
+	if a.notice == "" || a.noticeKind != StatusWarn {
+		t.Fatalf("expected StatusWarn notice for unpainted digit 2, got %q (%v)", a.notice, a.noticeKind)
+	}
+
+	// Highlighting unpainted option 1 and pressing Enter also refuses with StatusWarn.
+	card.option = 1
+	a.notice = ""
+	if effects := key(a, "enter"); advDecided(effects, reply) || card.stage == stageReason {
+		t.Fatalf("Enter acted on unpainted optionRow: effects=%#v stage=%v", effects, card.stage)
+	}
+	if a.notice == "" || a.noticeKind != StatusWarn {
+		t.Fatalf("expected StatusWarn notice for Enter on unpainted option, got %q (%v)", a.notice, a.noticeKind)
+	}
+}
+
+// In a terminal with 4 to 6 rows above the status strip (total height 5 to 7),
+// AgentView.Draw reclaims composer/chrome height, renders a compact approval
+// card with visible options, and accepts operator input after approvalQuiet.
+func TestShortPane4To6RowsRendersCompactCardAndAcceptsInput(t *testing.T) {
+	for _, rowsAboveStatus := range []int{4, 5, 6} {
+		totalH := rowsAboveStatus + 1 // +1 for status strip
+		t.Run(fmt.Sprintf("80x%d_above_%d", totalH, rowsAboveStatus), func(t *testing.T) {
 			a, _ := newTestApp()
 			clk := newFakeClock(a)
 			reply := raiseApprovalCold(a, true)
 
-			frame := renderFullFrame(a, 80, h)
+			frame := renderFullFrame(a, 80, totalH)
 			card := a.Current().Approval()
 			if card == nil {
 				t.Fatal("expected active approval card")
 			}
+			if !card.painted || card.ControlsClipped() {
+				t.Fatalf("compact pane %dx%d should paint card without clipping: painted=%v clipped=%v\n%s",
+					80, totalH, card.painted, card.ControlsClipped(), frame)
+			}
+			if len(card.optionRows) != 2 {
+				t.Fatalf("expected 2 painted option rows in compact pane %dx%d, got %d\n%s",
+					80, totalH, len(card.optionRows), frame)
+			}
+			if !strings.Contains(frame, "1. deny") || !strings.Contains(frame, "2. allow once") {
+				t.Fatalf("compact pane %dx%d missing visible options:\n%s", 80, totalH, frame)
+			}
+
+			// Quiet gate still protects before approvalQuiet elapses.
+			if effects := a.Dispatch(ActionRune{Runes: []rune{'1'}}); advDecided(effects, reply) {
+				t.Fatalf("compact pane answered before approvalQuiet elapsed: %#v", effects)
+			}
+
+			// After approvalQuiet elapses, operator input resolves the card.
+			clk.advance(approvalQuiet + time.Millisecond)
+			effects := a.Dispatch(ActionRune{Runes: []rune{'1'}})
+			if len(effects) != 1 {
+				t.Fatalf("expected digit 1 to decide after approvalQuiet in compact pane %dx%d, got %#v",
+					80, totalH, effects)
+			}
+			if dec, ok := effects[0].(EffectDecide); !ok || dec.Decision.Allow {
+				t.Fatalf("expected deny EffectDecide, got %#v", effects[0])
+			}
+		})
+	}
+}
+
+// In a terminal with fewer than 3 rows above the status strip, AgentView.Draw
+// paints a 1-row approval fallback banner, disarms 1/2/Enter with a warning,
+// and keeps Esc live to deny even when card.guarded is true.
+func TestTinyPaneBelow3RowsFallbackBannerAllowsGuardedEsc(t *testing.T) {
+	for _, totalH := range []int{3, 2} {
+		t.Run(fmt.Sprintf("80x%d", totalH), func(t *testing.T) {
+			a, _ := newTestApp()
+			clk := newFakeClock(a)
+			reply := raiseApprovalCold(a, true)
+			card := a.Current().Approval()
+			card.guarded = true
+
+			frame := renderFullFrame(a, 80, totalH)
 			if card.painted {
-				t.Fatalf("short pane %dx%d should not mark card painted", 80, h)
+				t.Fatalf("tiny pane 80x%d should not mark card painted", totalH)
 			}
-			if !card.ControlsClipped() {
-				t.Fatalf("short pane %dx%d should mark controls clipped", 80, h)
+			if !card.ControlsClipped() || !card.fallbackShown {
+				t.Fatalf("tiny pane 80x%d should mark clipped=%v fallbackShown=%v",
+					totalH, card.ControlsClipped(), card.fallbackShown)
 			}
-			if !strings.Contains(frame, "approval pending") || !strings.Contains(frame, "resize") || !strings.Contains(frame, "esc") {
-				t.Fatalf("short pane 80x%d did not show compact pending-approval notice with resize and esc cues:\n%s", h, frame)
+			if !strings.Contains(frame, "approval pending") || !strings.Contains(frame, "esc") {
+				t.Fatalf("tiny pane 80x%d did not show 1-row fallback approval banner:\n%s", totalH, frame)
 			}
 
 			clk.advance(2 * approvalQuiet)
 			a.notice = ""
 			if effects := a.Dispatch(ActionRune{Runes: []rune{'2'}}); advDecided(effects, reply) {
-				t.Fatalf("digit 2 answered card in short pane 80x%d: %#v", h, effects)
+				t.Fatalf("digit 2 answered card in tiny pane 80x%d: %#v", totalH, effects)
 			}
 			if a.notice == "" || a.noticeKind != StatusWarn {
-				t.Fatalf("expected StatusWarn notice on digit 2 in short pane 80x%d, got %q", h, a.notice)
+				t.Fatalf("expected StatusWarn notice on digit 2 in tiny pane 80x%d, got %q", totalH, a.notice)
 			}
 			a.notice = ""
 			if effects := key(a, "enter"); advDecided(effects, reply) {
-				t.Fatalf("enter answered card in short pane 80x%d: %#v", h, effects)
+				t.Fatalf("enter answered card in tiny pane 80x%d: %#v", totalH, effects)
 			}
 			if a.notice == "" || a.noticeKind != StatusWarn {
-				t.Fatalf("expected StatusWarn notice on enter in short pane 80x%d, got %q", h, a.notice)
+				t.Fatalf("expected StatusWarn notice on enter in tiny pane 80x%d, got %q", totalH, a.notice)
 			}
 
-			// Esc still denies the unguarded card in a short pane.
+			// Esc denies the request even when card.guarded is true.
 			effects := key(a, "esc")
 			if len(effects) != 1 {
-				t.Fatalf("expected Esc to deny in short pane 80x%d, got %#v", h, effects)
+				t.Fatalf("expected Esc to deny guarded card in tiny pane 80x%d, got %#v", totalH, effects)
 			}
 			if dec, ok := effects[0].(EffectDecide); !ok || dec.Decision.Allow {
 				t.Fatalf("expected deny EffectDecide on Esc, got %#v", effects[0])
 			}
 		})
+	}
+}
+
+// The 'v expand diff' hint is shown in the footer only when the active card
+// carries a non-empty Request.Diff, and suppressed when Request.Diff is empty.
+func TestApprovalDiffHintSuppressedWhenDiffEmpty(t *testing.T) {
+	a, _ := newTestApp()
+	a.Dispatch(ActionApprovalRequest{
+		SessionID: "S1",
+		Request: ui.Request{
+			ID:        "APPROVAL-NO-DIFF",
+			Rule:      "shell.exec",
+			Severity:  "soft",
+			Subject:   "command",
+			Path:      "git status",
+			Reason:    "check status",
+			Grantable: true,
+		},
+		Reply: make(chan ui.Decision, 1),
+	})
+	noDiffFrame := renderFullFrame(a, 120, 24)
+	if strings.Contains(noDiffFrame, "expand diff") {
+		t.Fatalf("footer advertised 'expand diff' when Request.Diff is empty:\n%s", noDiffFrame)
+	}
+
+	b, _ := newTestApp()
+	b.Dispatch(ActionApprovalRequest{
+		SessionID: "S1",
+		Request:   diffRequest(12),
+		Reply:     make(chan ui.Decision, 1),
+	})
+	withDiffFrame := renderFullFrame(b, 120, 24)
+	if !strings.Contains(withDiffFrame, "expand diff") {
+		t.Fatalf("footer did not advertise 'expand diff' when Request.Diff is non-empty:\n%s", withDiffFrame)
 	}
 }
 

@@ -16,14 +16,17 @@ func lease(ctx context.Context, out io.Writer, args []string) error {
 	if len(args) == 0 {
 		return errors.New("lease needs a subcommand: list, acquire, release")
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	client := storeClient()
 	defer client.Close()
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	leaseCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
 	switch args[0] {
 	case "list":
-		leases, err := client.ActiveLeases(ctx)
+		leases, err := client.ActiveLeases(leaseCtx)
 		if err != nil {
 			return err
 		}
@@ -48,7 +51,7 @@ func lease(ctx context.Context, out io.Writer, args []string) error {
 			}
 			ttl = parsed
 		}
-		l, err := client.Acquire(ctx, store.AcquireRequest{
+		l, err := client.Acquire(leaseCtx, store.AcquireRequest{
 			TaskID: args[1], Owner: args[2], TTL: ttl,
 		})
 		var conflict *store.Conflict
@@ -67,7 +70,7 @@ func lease(ctx context.Context, out io.Writer, args []string) error {
 		if len(args) < 3 {
 			return errors.New("usage: manvi lease release TASK TOKEN")
 		}
-		released, err := client.Release(ctx, args[1], args[2])
+		released, err := client.Release(leaseCtx, args[1], args[2])
 		if err != nil {
 			return err
 		}

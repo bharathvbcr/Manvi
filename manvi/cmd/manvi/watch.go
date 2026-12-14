@@ -50,7 +50,7 @@ func watch(out io.Writer, reg *flags.Registry, args []string) (err error) {
 	}
 	sink.Emit(ui.Event{Kind: ui.KindSessionStart, At: time.Now().UTC(), Posture: posture, Model: model})
 
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second) //nolint:gocritic // CLI watch entry point originates its own bounded poll context
 	defer cancel()
 	client := storeClient()
 	defer client.Close()
