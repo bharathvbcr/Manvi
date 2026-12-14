@@ -288,7 +288,14 @@ is still honoured, because naming a root is a deliberate act.
 |---|---|
 | `WAYLODE_TOOL_CONFIG` | Path to Waylode's tool configuration file; its parent directory is used as the Waylode config directory for `spend-breakers.json`, `spend-snapshot.json`, and `spend-live.jsonl` when `Config.SpendConfigDir` is unset. |
 | `GITPULSE_TOOL_CONFIG` | Legacy fallback for `WAYLODE_TOOL_CONFIG` when `WAYLODE_TOOL_CONFIG` is unset. |
-| `WAYLODE_BUDGET_KEY_PATH` | Path to the budget-envelope signing key `manvi serve` verifies host budget envelopes with. When set, envelope enforcement is on and a missing or malformed key is an error; unset, the key is looked up under the user config directory at `waylode/` and enforcement stays off when none is found. |
+| `WAYLODE_BUDGET_KEY_PATH` | Path to the budget-envelope signing key `manvi serve` verifies host budget envelopes with. When set, envelope enforcement is on and a missing or malformed key is an error; unset, the key is looked up under the user config directory at `waylode/budget-envelope.key` and marks enforcement configured when present. Whenever metered enforcement is active, a missing, unreadable, or invalid 32-byte key fails closed. |
+| `WAYLODE_SPEND_LEDGER_PATH` | Override path to the shared WAL-mode SQLite spend ledger (`spend-ledger.sqlite`) shared between `manvi serve` and Waylode for atomic envelope consumption, budget pools, host totals, and Labs grant tracking. Defaults to `<user-config-dir>/waylode/spend-ledger.sqlite`. |
+| `MANVI_SQLITE_BINARY` | Optional path to the `sqlite3` executable used by `manvi serve` when executing atomic `BEGIN IMMEDIATE` transactions against the shared spend ledger. Defaults to `sqlite3` on `PATH`. |
+| `WAYLODE_RELAY_URL` | Base HTTPS URL of `gitpulse-relay` (loopback HTTP allowed in tests) for direct fail-closed metered credit authorization (`POST /v1/credits/reserve`) in `manvi serve`. |
+| `MANVI_RELAY_URL` | Manvi-scoped fallback for `WAYLODE_RELAY_URL`. |
+| `WAYLODE_RELAY_TOKEN` | Scoped bearer token paired with `WAYLODE_RELAY_URL` for `gitpulse-relay` credit authorization. Scrubbed from all logs and error replies and withheld from spawned child agent processes. |
+| `MANVI_RELAY_TOKEN` | Manvi-scoped fallback for `WAYLODE_RELAY_TOKEN`. Scrubbed and withheld from child processes. |
+| `GITPULSE_RELAY_TOKEN` | Legacy fallback for `WAYLODE_RELAY_TOKEN`. Scrubbed and withheld from child processes. |
 | `WAYLODE_SESSION_ID` | Session identifier attributed to live spend journal entries and checked against the per-session spend cap when `Config.SessionID` is unset. |
 | `MANVI_SESSION_ID` | Fallback session identifier for spend-breaker accounting when `Config.SessionID` and `WAYLODE_SESSION_ID` are unset. |
 

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"sync"
+	"time"
 )
 
 const (
@@ -107,14 +108,90 @@ func (g *budgetGroup) status() BudgetGroupStatus {
 // (waves, campaigns, Best-of-N races). When combined spend across child runs
 // reaches max_budget_usd, the pool marks the group exhausted, cancels every
 // active lane in the group, and refuses further launches or continuations.
+// When backed by a SpendLedger, Register, RecordSpend, and Release transitions
+// persist in SQLite `budget_pools` and survive restarts.
 type BudgetPool struct {
 	mu     sync.Mutex
 	groups map[string]*budgetGroup
+	ledger *SpendLedger
 }
 
-// NewBudgetPool constructs an empty BudgetPool.
+// NewBudgetPool constructs an empty in-memory BudgetPool.
 func NewBudgetPool() *BudgetPool {
 	return &BudgetPool{groups: make(map[string]*budgetGroup)}
+}
+
+// NewBudgetPoolWithLedger constructs a BudgetPool backed by ledger and reloads
+// all persisted budget_pools rows on startup.
+func NewBudgetPoolWithLedger(ledger *SpendLedger) (*BudgetPool, error) {
+	p := &BudgetPool{
+		groups: make(map[string]*budgetGroup),
+		ledger: ledger,
+	}
+	if ledger != nil {
+		if err := p.reloadLocked(context.Background()); err != nil {
+			return nil, err
+		}
+	}
+	return p, nil
+}
+
+// SetLedger attaches ledger to p and reloads any persisted budget_pools rows.
+func (p *BudgetPool) SetLedger(ledger *SpendLedger) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.ledger = ledger
+	if ledger == nil {
+		return nil
+	}
+	return p.reloadLocked(context.Background())
+}
+
+func (p *BudgetPool) reloadLocked(ctx context.Context) error {
+	rows, err := p.ledger.PoolLoadAll(ctx)
+	if err != nil {
+		return err
+	}
+	for _, row := range rows {
+		g := p.groups[row.GroupID]
+		if g == nil {
+			g = &budgetGroup{
+				id:    row.GroupID,
+				lanes: make(map[string]context.CancelFunc),
+			}
+			p.groups[row.GroupID] = g
+		}
+		g.maxBudgetUSD = row.MaxBudgetUSD
+		g.spentUSD = row.SpentUSD
+		g.exhausted = row.Exhausted || row.SpentUSD >= row.MaxBudgetUSD
+	}
+	return nil
+}
+
+func (p *BudgetPool) syncGroupLocked(ctx context.Context, groupID string) (*budgetGroup, *Error) {
+	if p.ledger == nil {
+		return p.groups[groupID], nil
+	}
+	row, found, err := p.ledger.PoolGet(ctx, groupID)
+	if err != nil {
+		return nil, &Error{Code: "E_INTERNAL", Message: fmt.Sprintf("read budget pool %q from spend ledger: %v", groupID, err)}
+	}
+	if !found {
+		delete(p.groups, groupID)
+		return nil, nil
+	}
+	g := p.groups[groupID]
+	if g == nil {
+		g = &budgetGroup{
+			id:    row.GroupID,
+			lanes: make(map[string]context.CancelFunc),
+		}
+		p.groups[groupID] = g
+	}
+	g.maxBudgetUSD = row.MaxBudgetUSD
+	g.spentUSD = row.SpentUSD
+	g.exhausted = row.Exhausted || row.SpentUSD >= row.MaxBudgetUSD
+	return g, nil
 }
 
 // Register creates or updates a budget group with the given dollar cap.
@@ -126,6 +203,15 @@ func (p *BudgetPool) Register(groupID string, maxUSD float64) (BudgetGroupStatus
 		return BudgetGroupStatus{}, err
 	}
 	p.mu.Lock()
+	var persisted PersistedBudgetPool
+	if p.ledger != nil {
+		var err error
+		persisted, err = p.ledger.PoolRegister(context.Background(), groupID, maxUSD, time.Now().UnixMilli())
+		if err != nil {
+			p.mu.Unlock()
+			return BudgetGroupStatus{}, &Error{Code: "E_INTERNAL", Message: fmt.Sprintf("persist budget pool %q: %v", groupID, err)}
+		}
+	}
 	g := p.groups[groupID]
 	if g == nil {
 		g = &budgetGroup{
@@ -134,6 +220,11 @@ func (p *BudgetPool) Register(groupID string, maxUSD float64) (BudgetGroupStatus
 			lanes:        make(map[string]context.CancelFunc),
 		}
 		p.groups[groupID] = g
+	}
+	if p.ledger != nil {
+		g.maxBudgetUSD = persisted.MaxBudgetUSD
+		g.spentUSD = persisted.SpentUSD
+		g.exhausted = persisted.Exhausted || persisted.SpentUSD >= persisted.MaxBudgetUSD
 	} else {
 		g.maxBudgetUSD = maxUSD
 		g.exhausted = g.spentUSD >= g.maxBudgetUSD
@@ -157,7 +248,10 @@ func (p *BudgetPool) Status(groupID string) (BudgetGroupStatus, *Error) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	g := p.groups[groupID]
+	g, err := p.syncGroupLocked(context.Background(), groupID)
+	if err != nil {
+		return BudgetGroupStatus{}, err
+	}
 	if g == nil {
 		return BudgetGroupStatus{}, badRequest("unknown budget group %q", groupID)
 	}
@@ -170,6 +264,12 @@ func (p *BudgetPool) Release(groupID string) *Error {
 		return badRequest("budget group_id must be a valid identifier")
 	}
 	p.mu.Lock()
+	if p.ledger != nil {
+		if err := p.ledger.PoolRelease(context.Background(), groupID); err != nil {
+			p.mu.Unlock()
+			return &Error{Code: "E_INTERNAL", Message: fmt.Sprintf("release budget pool %q: %v", groupID, err)}
+		}
+	}
 	g := p.groups[groupID]
 	var toCancel []context.CancelFunc
 	if g != nil {
@@ -192,7 +292,10 @@ func (p *BudgetPool) CheckAdmission(groupID string) *Error {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	g := p.groups[groupID]
+	g, err := p.syncGroupLocked(context.Background(), groupID)
+	if err != nil {
+		return err
+	}
 	if g == nil {
 		return badRequest("budget group %q is not registered; call %s first", groupID, OpBudgetRegister)
 	}
@@ -211,7 +314,10 @@ func (p *BudgetPool) AttachRun(groupID, runID string, cancel context.CancelFunc)
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	g := p.groups[groupID]
+	g, err := p.syncGroupLocked(context.Background(), groupID)
+	if err != nil {
+		return err
+	}
 	if g == nil {
 		return badRequest("budget group %q is not registered; call %s first", groupID, OpBudgetRegister)
 	}
@@ -248,6 +354,40 @@ func (p *BudgetPool) RecordSpend(groupID, _ string, deltaUSD float64) (BudgetGro
 		return BudgetGroupStatus{}, false, err
 	}
 	p.mu.Lock()
+	if p.ledger != nil {
+		row, found, err := p.ledger.PoolRecordSpend(context.Background(), groupID, deltaUSD, time.Now().UnixMilli())
+		if err != nil {
+			p.mu.Unlock()
+			return BudgetGroupStatus{}, false, &Error{Code: "E_INTERNAL", Message: fmt.Sprintf("record budget pool %q spend: %v", groupID, err)}
+		}
+		if !found {
+			delete(p.groups, groupID)
+			p.mu.Unlock()
+			return BudgetGroupStatus{}, false, badRequest("unknown budget group %q", groupID)
+		}
+		g := p.groups[groupID]
+		if g == nil {
+			g = &budgetGroup{
+				id:    row.GroupID,
+				lanes: make(map[string]context.CancelFunc),
+			}
+			p.groups[groupID] = g
+		}
+		g.maxBudgetUSD = row.MaxBudgetUSD
+		g.spentUSD = row.SpentUSD
+		g.exhausted = row.Exhausted || row.SpentUSD >= row.MaxBudgetUSD
+		tripped := g.exhausted
+		var toCancel []context.CancelFunc
+		if tripped {
+			toCancel = drainCancels(g)
+		}
+		st := g.status()
+		p.mu.Unlock()
+		for _, cancel := range toCancel {
+			cancel()
+		}
+		return st, tripped, nil
+	}
 	g := p.groups[groupID]
 	if g == nil {
 		p.mu.Unlock()

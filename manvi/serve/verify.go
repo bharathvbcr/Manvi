@@ -164,6 +164,10 @@ type VerifyDeps struct {
 	// CreditAuthorizer, when set, authorizes metered verification spend
 	// fail-closed against `gitpulse-relay`.
 	CreditAuthorizer RelayCreditAuthorizer
+	// SpendLedger, when set, backs atomic BEGIN IMMEDIATE envelope consumption
+	// checks for verification jobs. When nil, VerifyRunner opens the default
+	// Waylode config-directory spend ledger on demand.
+	SpendLedger *SpendLedger
 }
 
 // VerifyRunner owns verification jobs. Storage claims make a request replay
@@ -174,10 +178,43 @@ type VerifyRunner struct {
 	deps  VerifyDeps
 	owner verifyOwner
 
-	mu     sync.Mutex
-	jobs   map[string]*verifyJob // request_id -> live job
-	closed bool
-	wg     sync.WaitGroup
+	mu          sync.Mutex
+	jobs        map[string]*verifyJob // request_id -> live job
+	spendLedger *SpendLedger
+	closed      bool
+	wg          sync.WaitGroup
+}
+
+func (r *VerifyRunner) ensureSpendLedger() (*SpendLedger, error) {
+	r.mu.Lock()
+	if r.spendLedger != nil {
+		l := r.spendLedger
+		r.mu.Unlock()
+		return l, nil
+	}
+	if r.deps.SpendLedger != nil {
+		r.spendLedger = r.deps.SpendLedger
+		l := r.spendLedger
+		r.mu.Unlock()
+		return l, nil
+	}
+	r.mu.Unlock()
+	path, err := DefaultSpendLedgerPath()
+	if err != nil {
+		return nil, err
+	}
+	ledger, err := OpenSpendLedger(path)
+	if err != nil {
+		return nil, err
+	}
+	r.mu.Lock()
+	if r.spendLedger == nil {
+		r.spendLedger = ledger
+	} else {
+		ledger = r.spendLedger
+	}
+	r.mu.Unlock()
+	return ledger, nil
 }
 
 type verifyJob struct {

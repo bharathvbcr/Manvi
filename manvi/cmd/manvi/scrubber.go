@@ -23,6 +23,11 @@ import (
 // githubTokenEnv are the variables GitHub's tooling documents as holding a token.
 var githubTokenEnv = []string{"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"}
 
+// relayTokenEnv are the variables carrying scoped gitpulse-relay bearer tokens
+// for direct metered credit authorization; they must be scrubbed from all logs
+// and error replies.
+var relayTokenEnv = []string{"WAYLODE_RELAY_TOKEN", "MANVI_RELAY_TOKEN", "GITPULSE_RELAY_TOKEN"}
+
 var (
 	mcpSecretsMu sync.Mutex
 	mcpSecrets   []*mcp.Manager
@@ -67,6 +72,9 @@ func armScrubber(s *credentials.Scrubber, r *credentials.Resolver) {
 	}
 	s.WatchAll(r)
 	for _, key := range githubTokenEnv {
+		s.WatchValue(strings.TrimSpace(os.Getenv(key)), key)
+	}
+	for _, key := range relayTokenEnv {
 		s.WatchValue(strings.TrimSpace(os.Getenv(key)), key)
 	}
 	mcpSecretsMu.Lock()

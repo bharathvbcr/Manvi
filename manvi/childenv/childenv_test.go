@@ -16,6 +16,7 @@ func TestWithheldNamesEveryProviderCredentialAHostInjects(t *testing.T) {
 		"ANTHROPIC_API_KEY", "ANTHROPIC_WORKSPACE_ID", "ANTHROPIC_AUTH_TOKEN",
 		"ANTHROPIC_API_KEY_FALLBACK", "ANTHROPIC_WORKSPACE_ID_FALLBACK",
 		"OPENAI_API_KEY", "XAI_API_KEY", "GROK_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "LOCAL_API_KEY",
+		"WAYLODE_RELAY_TOKEN", "MANVI_RELAY_TOKEN", "GITPULSE_RELAY_TOKEN",
 	} {
 		if !slices.Contains(got, name) {
 			t.Errorf("Withheld() = %q, missing %s", got, name)

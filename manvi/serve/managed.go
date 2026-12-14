@@ -111,6 +111,7 @@ type ManagedRunner struct {
 	budgetKey        *[32]byte
 	requireBudget    bool
 	creditAuthorizer RelayCreditAuthorizer
+	spendLedger      *SpendLedger
 	now              func() time.Time
 	// pool enforces aggregate dollar budgets across grouped managed and Mavi runs.
 	pool *BudgetPool
@@ -123,9 +124,41 @@ func (r *ManagedRunner) budgetPool() *BudgetPool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.pool == nil {
-		r.pool = NewBudgetPool()
+		if r.spendLedger != nil {
+			if loaded, err := NewBudgetPoolWithLedger(r.spendLedger); err == nil {
+				r.pool = loaded
+			}
+		}
+		if r.pool == nil {
+			r.pool = NewBudgetPool()
+		}
 	}
 	return r.pool
+}
+
+func (r *ManagedRunner) ensureSpendLedger() (*SpendLedger, error) {
+	r.mu.Lock()
+	existing := r.spendLedger
+	r.mu.Unlock()
+	if existing != nil {
+		return existing, nil
+	}
+	path, err := DefaultSpendLedgerPath()
+	if err != nil {
+		return nil, err
+	}
+	ledger, err := OpenSpendLedger(path)
+	if err != nil {
+		return nil, err
+	}
+	r.mu.Lock()
+	if r.spendLedger == nil {
+		r.spendLedger = ledger
+	} else {
+		ledger = r.spendLedger
+	}
+	r.mu.Unlock()
+	return ledger, nil
 }
 
 type managedRun struct {
@@ -893,6 +926,29 @@ func (r *ManagedRunner) SetCreditAuthorizer(auth RelayCreditAuthorizer) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.creditAuthorizer = auth
+}
+
+// SetSpendLedger wires the shared SQLite SpendLedger into both envelope
+// authorization and the runner's BudgetPool (reloading persisted pools).
+func (r *ManagedRunner) SetSpendLedger(ledger *SpendLedger) error {
+	r.mu.Lock()
+	r.spendLedger = ledger
+	pool := r.pool
+	if pool == nil && ledger != nil {
+		loaded, err := NewBudgetPoolWithLedger(ledger)
+		if err != nil {
+			r.mu.Unlock()
+			return err
+		}
+		r.pool = loaded
+		r.mu.Unlock()
+		return nil
+	}
+	r.mu.Unlock()
+	if pool != nil {
+		return pool.SetLedger(ledger)
+	}
+	return nil
 }
 
 // SetHarness gives the runner the means to resolve a harness. Without it an

@@ -287,6 +287,20 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 			return nil, fmt.Errorf("no managed adapter for provider %q", options.Provider)
 		}
 	}
+	creditAuthorizer, err := serve.NewHTTPRelayCreditAuthorizerFromEnv()
+	if err != nil {
+		return fmt.Errorf("manvi serve: relay credit authorizer configuration invalid: %w", err)
+	}
+	var spendLedger *serve.SpendLedger
+	if ledgerPath, pathErr := serve.DefaultSpendLedgerPath(); pathErr == nil && ledgerPath != "" {
+		if l, openErr := serve.OpenSpendLedger(ledgerPath); openErr == nil {
+			spendLedger = l
+		} else if creditAuthorizer != nil || strings.TrimSpace(os.Getenv(serve.SpendLedgerPathEnv)) != "" {
+			return fmt.Errorf("manvi serve: spend ledger unavailable: %w", openErr)
+		}
+	} else if creditAuthorizer != nil {
+		return fmt.Errorf("manvi serve: spend ledger path unavailable: %w", pathErr)
+	}
 	if workbenchDB != "" {
 		client = store.New(toolBinary("MANVI_STORE_BINARY", "dcstore"), workbenchDB)
 		defer client.Close()
@@ -328,6 +342,14 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 		if err != nil {
 			return err
 		}
+		if creditAuthorizer != nil {
+			managed.SetCreditAuthorizer(creditAuthorizer)
+		}
+		if spendLedger != nil {
+			if err := managed.SetSpendLedger(spendLedger); err != nil {
+				return err
+			}
+		}
 		if err := managed.SetHarness(resolver); err != nil {
 			return err
 		}
@@ -347,13 +369,15 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 		// names: both the command and the dcverify binary come from operator
 		// scope (environment), the same sources the end-of-turn sensor uses.
 		verify, err = serve.NewVerifyRunner(serve.VerifyDeps{
-			Client:         client,
-			Critic:         newServeCritic(reg),
-			Command:        operatorVerifyCommand(),
-			VerifierBinary: toolBinary("MANVI_VERIFY_BINARY", "dcverify"),
-			CoverageFile:   os.Getenv("MANVI_COVERAGE"),
-			Devmap:         func(worktree string) serve.DevmapClient { return devmapPool.ForRoot(worktree) },
-			Lease:          managed.Lease("verification"),
+			Client:           client,
+			Critic:           newServeCritic(reg),
+			Command:          operatorVerifyCommand(),
+			VerifierBinary:   toolBinary("MANVI_VERIFY_BINARY", "dcverify"),
+			CoverageFile:     os.Getenv("MANVI_COVERAGE"),
+			Devmap:           func(worktree string) serve.DevmapClient { return devmapPool.ForRoot(worktree) },
+			Lease:            managed.Lease("verification"),
+			CreditAuthorizer: creditAuthorizer,
+			SpendLedger:      spendLedger,
 		})
 		if err != nil {
 			return err
@@ -364,6 +388,14 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 		managed, err = serve.NewMaviManagedRunner(managedFactory, func(err error) string { return scrubber.Clean(err.Error()) })
 		if err != nil {
 			return err
+		}
+		if creditAuthorizer != nil {
+			managed.SetCreditAuthorizer(creditAuthorizer)
+		}
+		if spendLedger != nil {
+			if err := managed.SetSpendLedger(spendLedger); err != nil {
+				return err
+			}
 		}
 		modules = append(modules, serve.MaviModule{Managed: managed})
 	}

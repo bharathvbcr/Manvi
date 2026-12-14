@@ -35,17 +35,43 @@ package childenv
 import (
 	"os"
 	"runtime"
+	"sort"
 	"strings"
 
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 )
 
+// relayTokenWithheld lists scoped relay bearer token environment variables that
+// must never be inherited by spawned child agent or tool processes.
+var relayTokenWithheld = []string{
+	"GITPULSE_RELAY_TOKEN",
+	"MANVI_RELAY_TOKEN",
+	"WAYLODE_RELAY_TOKEN",
+}
+
 // Withheld names the variables no child of this process receives; names compare
-// case-insensitively on Windows, as the OS does. It is
-// credentials.ProviderEnv, re-exported under the name of what this package
-// guarantees, so a host reading `manvi version --json` and a test reading the
-// code see the same list.
-func Withheld() []string { return credentials.ProviderEnv() }
+// case-insensitively on Windows, as the OS does. It combines
+// credentials.ProviderEnv with relay bearer tokens so a host reading
+// `manvi version --json` and a test reading the code see the same list.
+func Withheld() []string {
+	base := credentials.ProviderEnv()
+	seen := make(map[string]bool, len(base)+len(relayTokenWithheld))
+	out := make([]string, 0, len(base)+len(relayTokenWithheld))
+	for _, name := range base {
+		if !seen[name] {
+			seen[name] = true
+			out = append(out, name)
+		}
+	}
+	for _, name := range relayTokenWithheld {
+		if !seen[name] {
+			seen[name] = true
+			out = append(out, name)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
 
 // Capability is what this build tells a host that is deciding whether to start
 // it with a provider credential in its environment: `manvi version --json`
