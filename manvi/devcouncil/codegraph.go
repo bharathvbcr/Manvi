@@ -1,22 +1,18 @@
 package devcouncil
 
 import (
-	"bytes"
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
-	"github.com/bharathvbcr/Manvi/manvi/childenv"
 	"github.com/bharathvbcr/Manvi/manvi/internal/devmapext"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
@@ -484,6 +480,7 @@ var sourceKeys = []string{"source", "source_span", "source_indent", "signature",
 type graphKeyContract struct {
 	sourceKeys []string
 	pathKeys   []string
+	fromStatus bool
 }
 
 func defaultGraphKeyContract() graphKeyContract {
@@ -559,46 +556,21 @@ func probeGraphKeyContract(ctx context.Context, client *devmap.Client) (graphKey
 	probeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	// #nosec G204 -- client.Binary is the operator-configured devmap binary; args are fixed.
-	cmd := exec.CommandContext(probeCtx, client.Binary, "--json", "status")
-	proc.ConfigureGroup(cmd)
-	cmd.WaitDelay = 5 * time.Second
-	cmd.Dir = client.Root
-	cmd.Env = childenv.Inherit()
-	stdout := devmapext.NewLimitedBuffer(devmapext.DefaultMaxOutputBytes)
-	stderr := devmapext.NewLimitedBuffer(devmapext.DefaultMaxStderrBytes)
-	cmd.Stdout = stdout
-	cmd.Stderr = stderr
-
-	runErr, timedOut := proc.RunBounded(probeCtx, func() error {
-		err := cmd.Run()
-		if cmd.Process != nil {
-			proc.KillGroup(cmd.Process.Pid)
-		}
-		return err
-	})
-	if timedOut || runErr != nil || stdout.Overflow() {
+	status, err := client.Status(probeCtx)
+	if err != nil || status == nil {
 		return graphKeyContract{}, false
 	}
-	raw := bytes.TrimSpace(stdout.Bytes())
-	if len(raw) == 0 {
-		return graphKeyContract{}, false
-	}
-	var doc struct {
-		ContentBearingKeys []string `json:"content_bearing_keys"`
-		PathKeys           []string `json:"path_keys"`
-	}
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		return graphKeyContract{}, false
-	}
+	publishedSource := cleanKeyList(status.ContentBearingKeys)
+	publishedPath := cleanKeyList(status.PathKeys)
 	// The published lists add to the compiled-in ones and never replace
 	// them. A status answer that left out a key this build already treats as
 	// content (or as naming a file) would otherwise switch that protection
 	// off: the omitted field would pass the gate unexamined. DevMap's own
 	// order comes first, so its precedence between path keys is kept.
 	return graphKeyContract{
-		sourceKeys: cleanKeyList(append(slices.Clone(doc.ContentBearingKeys), sourceKeys...)),
-		pathKeys:   cleanKeyList(append(slices.Clone(doc.PathKeys), pathKeys...)),
+		sourceKeys: cleanKeyList(append(slices.Clone(publishedSource), sourceKeys...)),
+		pathKeys:   cleanKeyList(append(slices.Clone(publishedPath), pathKeys...)),
+		fromStatus: len(publishedSource) > 0 && len(publishedPath) > 0,
 	}, true
 }
 

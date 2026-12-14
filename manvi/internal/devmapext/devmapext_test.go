@@ -101,7 +101,7 @@ func TestRunEnforcesBoundsAndProcessGroupTimeout(t *testing.T) {
 		t.Skip("uses #!/bin/sh stub")
 	}
 	dir := t.TempDir()
-	statusJSON := `{"host_contract_version":1,"schema_version":29,"expected_schema_version":29,` +
+	statusJSON := `{"host_contract_version":2,"schema_version":29,"expected_schema_version":29,` +
 		`"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db",` +
 		`"generation_id":3,"node_count":1,"edge_count":1,"is_fresh":true}`
 
@@ -156,7 +156,7 @@ func TestRunEnforcesBoundsAndProcessGroupTimeout(t *testing.T) {
 func TestValidateStatus(t *testing.T) {
 	ready := func() *devmap.Status {
 		return &devmap.Status{
-			HostContractVersion: 1, SchemaRelation: "current", ReaderReady: true, QueryReady: true,
+			HostContractVersion: devmap.HostContractVersion, SchemaRelation: "current", ReaderReady: true, QueryReady: true,
 			DBPath: "/tmp/index.db", GenerationID: 7, Capabilities: map[string]any{"explore": true},
 		}
 	}
@@ -196,7 +196,7 @@ func TestRunQualifiesAgainstReadinessAndSnapshot(t *testing.T) {
 		t.Skip("uses #!/bin/sh stub")
 	}
 	status := func(db string, generation int, queryReady bool, extra string) string {
-		return fmt.Sprintf(`{"host_contract_version":1,"schema_version":29,"expected_schema_version":29,`+
+		return fmt.Sprintf(`{"host_contract_version":2,"schema_version":29,"expected_schema_version":29,`+
 			`"schema_relation":"current","reader_ready":true,"query_ready":%t,"db_path":"%s",`+
 			`"generation_id":%d,"is_fresh":true,"capabilities":{"explore":true%s}}`, queryReady, db, generation, extra)
 	}
@@ -280,7 +280,7 @@ func TestRunAccessAndWritersFallbackAndVerbatimUnrecordedSites(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("uses #!/bin/sh stub")
 	}
-	statusJSON := `{"host_contract_version":1,"schema_version":29,"expected_schema_version":29,` +
+	statusJSON := `{"host_contract_version":2,"schema_version":29,"expected_schema_version":29,` +
 		`"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db",` +
 		`"generation_id":4,"node_count":1,"edge_count":1,"is_fresh":true}`
 

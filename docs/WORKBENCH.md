@@ -34,7 +34,7 @@ operations in `hello.ops`. The operation set describes the host handlers;
 successful storage requests additionally require a compatible `dcstore` binary.
 An old or unavailable binary produces an error, never an empty successful board.
 A `dcstore` build that reports its profile schema answers `dcstore --version`
-with `{"ok":true,"id":"dcstore","component":"dc-store","version":"…","workbench_schema":17}`;
+with `{"ok":true,"id":"dcstore","component":"dc-store","version":"…","workbench_schema":18}`;
 earlier builds report earlier schema versions or omit `workbench_schema`.
 
 The API is for the owning local host. Possession of that stdio connection permits
@@ -789,7 +789,7 @@ two-way GitHub issue sync state, an opt-in confirmed durable outbox, and the
 `items.readiness` op. A schema sixteen host does not know these tables and
 cannot enforce their lease or delivery invariants, so it must refuse the
 profile. The release pin
-(`scripts/module-pins.txt`, DevCouncil) carries workbench 17 with
+(`scripts/module-pins.txt`, DevCouncil) carries workbench 18 with
 `dc-store` 11, as recorded in `CHANGELOG.md`; a Manvi built before that move
 refuses an upgraded profile.
 

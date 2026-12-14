@@ -219,7 +219,7 @@ func TestCodeQueryLoadsStatusKeyContractAndFallsBack(t *testing.T) {
 	t.Run("status-published keys gate future fields automatically", func(t *testing.T) {
 		f := newFixture(t)
 		s := newStubIndex(t, f, 4, true)
-		s.set(t, "status", `{"host_contract_version":1,"schema_version":19,"expected_schema_version":19,"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db","generation_id":4,"is_fresh":true,"capabilities":{"explore":true},"content_bearing_keys":["source","future_snippet"],"path_keys":["custom_path"]}`)
+		s.set(t, "status", `{"host_contract_version":2,"schema_version":19,"expected_schema_version":19,"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db","generation_id":4,"is_fresh":true,"capabilities":{"explore":true},"content_bearing_keys":["source","future_snippet"],"path_keys":["custom_path"]}`)
 		s.set(t, "explore", `{"query":"S","limit":20,"definitions":{"items":[{"custom_path":".env","future_snippet":"TOP_SECRET_VALUE","symbol_name":"S"}],"shown":1,"total":1,"hidden":0,"truncated":false,"tokens_used":10,"resolution":"Available"},"blast_radius":{"layers":{"items":[],"shown":0,"total":0,"hidden":0,"truncated":false,"tokens_used":0,"resolution":"Available"}}}`)
 
 		res := f.call(codeToolName, map[string]string{"kind": "explore", "query": "S"})
@@ -238,7 +238,7 @@ func TestCodeQueryLoadsStatusKeyContractAndFallsBack(t *testing.T) {
 		f := newFixture(t)
 		s := newStubIndex(t, f, 4, true)
 		// signature and file_path are compiled-in keys this status leaves out.
-		s.set(t, "status", `{"host_contract_version":1,"schema_version":19,"expected_schema_version":19,"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db","generation_id":4,"is_fresh":true,"capabilities":{"explore":true},"content_bearing_keys":["future_snippet"],"path_keys":["custom_path"]}`)
+		s.set(t, "status", `{"host_contract_version":2,"schema_version":19,"expected_schema_version":19,"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db","generation_id":4,"is_fresh":true,"capabilities":{"explore":true},"content_bearing_keys":["future_snippet"],"path_keys":["custom_path"]}`)
 		s.set(t, "explore", `{"query":"S","limit":20,"definitions":{"items":[{"file_path":".env","signature":"TOP_SECRET_SIGNATURE","symbol_name":"S"}],"shown":1,"total":1,"hidden":0,"truncated":false,"tokens_used":10,"resolution":"Available"},"blast_radius":{"layers":{"items":[],"shown":0,"total":0,"hidden":0,"truncated":false,"tokens_used":0,"resolution":"Available"}}}`)
 
 		res := f.call(codeToolName, map[string]string{"kind": "explore", "query": "S"})
@@ -252,6 +252,9 @@ func TestCodeQueryLoadsStatusKeyContractAndFallsBack(t *testing.T) {
 			t.Fatalf("expected the refusal rule on the omitted key: %s", res.Text)
 		}
 		keys := f.reg.graphKeyContract(t.Context(), f.reg.deps.Map)
+		if !keys.fromStatus {
+			t.Errorf("expected fromStatus=true when status publishes both key lists: %+v", keys)
+		}
 		if keys.pathKeys[0] != "custom_path" || keys.sourceKeys[0] != "future_snippet" {
 			t.Errorf("published keys must come first: %+v", keys)
 		}
@@ -262,11 +265,30 @@ func TestCodeQueryLoadsStatusKeyContractAndFallsBack(t *testing.T) {
 		s := newStubIndex(t, f, 4, true)
 		_ = s
 		keys := f.reg.graphKeyContract(t.Context(), f.reg.deps.Map)
+		if keys.fromStatus {
+			t.Errorf("expected fromStatus=false when status omits key lists: %+v", keys)
+		}
 		if !slices.Contains(keys.sourceKeys, "was") {
 			t.Errorf("fallback sourceKeys %v missing \"was\"", keys.sourceKeys)
 		}
 		if !slices.Contains(keys.pathKeys, "file") {
 			t.Errorf("fallback pathKeys %v missing \"file\"", keys.pathKeys)
+		}
+	})
+
+	t.Run("partial status key contract keeps safety floor and reports fromStatus false", func(t *testing.T) {
+		f := newFixture(t)
+		s := newStubIndex(t, f, 4, true)
+		s.set(t, "status", `{"host_contract_version":2,"schema_version":19,"expected_schema_version":19,"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db","generation_id":4,"is_fresh":true,"capabilities":{"explore":true},"content_bearing_keys":["future_snippet"]}`)
+		keys := f.reg.graphKeyContract(t.Context(), f.reg.deps.Map)
+		if keys.fromStatus {
+			t.Errorf("expected fromStatus=false when path_keys is missing: %+v", keys)
+		}
+		if keys.sourceKeys[0] != "future_snippet" || !slices.Contains(keys.sourceKeys, "was") {
+			t.Errorf("expected published source key merged with floor: %+v", keys)
+		}
+		if !slices.Contains(keys.pathKeys, "file_path") {
+			t.Errorf("expected fallback pathKeys floor: %+v", keys)
 		}
 	})
 }
@@ -300,7 +322,7 @@ func TestCodeQueryPreChecksReadRefusalBeforeDevMapIsAsked(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("uses #!/bin/sh stub")
 	}
-	statusJSON := `{"host_contract_version":1,"schema_version":29,"expected_schema_version":29,` +
+	statusJSON := `{"host_contract_version":2,"schema_version":29,"expected_schema_version":29,` +
 		`"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db",` +
 		`"generation_id":9,"node_count":4,"edge_count":4,"is_fresh":true}`
 	f := newFixture(t)
@@ -365,7 +387,7 @@ func TestCodeExtendedAccessAndWritersVerbatimAndFallback(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("uses #!/bin/sh stub")
 	}
-	statusJSON := `{"host_contract_version":1,"schema_version":29,"expected_schema_version":29,` +
+	statusJSON := `{"host_contract_version":2,"schema_version":29,"expected_schema_version":29,` +
 		`"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db",` +
 		`"generation_id":9,"node_count":4,"edge_count":4,"is_fresh":true}`
 

@@ -30,7 +30,7 @@ const flagsModulePath = "github.com/bharathvbcr/DevCouncil/backend/go_orchestrat
 // describe the present.
 var (
 	allowedFlags = map[string]string{
-		// (empty — every flag in the catalogue is read by production code)
+		"LLMLocalToolSurface": "introduced upstream in DevCouncil flags/catalog.go ahead of Manvi wiring the unified tool-surface enum",
 	}
 	allowedRoleFields = map[string]string{
 		// (empty — every field of agents.Definition is load-bearing)

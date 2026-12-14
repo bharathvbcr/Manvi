@@ -78,7 +78,7 @@ Schema eleven separates the archive from Done: `archived` is a task flag
 independent of status, with a store-maintained `completed_at`, checklists,
 typed task links and `items.restore` for deleted tasks. Its upgrade archives
 every Done task, and hosts on schema ten refuse the upgraded profile; Manvi's
-DevCouncil pin (`scripts/module-pins.txt`) carries workbench schema seventeen (`CHANGELOG.md`).
+DevCouncil pin (`scripts/module-pins.txt`) carries workbench schema eighteen (`CHANGELOG.md`).
 See [Workbench](WORKBENCH.md) for supported operations, bounds and remaining
 product integration work.
 
@@ -425,7 +425,7 @@ Manvi/
 │   ├── dc-grep/               # Ignore-aware repository search (ripgrep engine)
 │   ├── dc-proc/               # Process group supervision & bounded child runner
 │   ├── dc-redact/             # Secret & token redaction engine
-│   ├── dc-store/              # SQLite lease mutex, workbench schema 17 & task persistence
+│   ├── dc-store/              # SQLite lease mutex, workbench schema 18 & task persistence
 │   └── dc-verify/             # Diff parser, rigor gates & coverage mapper
 │
 ├── testdata/                  # Shared cross-language test fixtures

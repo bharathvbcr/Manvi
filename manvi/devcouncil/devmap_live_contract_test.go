@@ -273,23 +273,6 @@ func TestLiveDevmapCoreAndExtendedCodeQueries(t *testing.T) {
 		deps:    Deps{Root: root, Map: client},
 	}
 
-	// Self-describing per-item file_path fields on skeleton/preview items landed
-	// alongside the additive status key-contract fields (content_bearing_keys /
-	// path_keys). Gate those per-item assertions on status publication so this
-	// suite passes against both the currently pinned devmap binary and the
-	// updated DevCouncil binary.
-	statusCtx, statusCancel := context.WithTimeout(t.Context(), liveDevmapTestTimeout)
-	defer statusCancel()
-	statusRaw := runLiveDevmapCLI(statusCtx, t, devmapBin, root, "--json", "status")
-	var statusContract struct {
-		ContentBearingKeys []string `json:"content_bearing_keys"`
-		PathKeys           []string `json:"path_keys"`
-	}
-	if err := json.Unmarshal(statusRaw, &statusContract); err != nil {
-		t.Fatalf("unmarshal devmap status: %v\n%s", err, statusRaw)
-	}
-	hasSelfDescribingItems := len(statusContract.ContentBearingKeys) > 0 && len(statusContract.PathKeys) > 0
-
 	cases := []struct {
 		name string
 		args map[string]any
@@ -362,7 +345,7 @@ func TestLiveDevmapCoreAndExtendedCodeQueries(t *testing.T) {
 				var foundComputeBase, foundComputeAnswer bool
 				for _, rawItem := range items {
 					item, _ := rawItem.(map[string]any)
-					if hasSelfDescribingItems && item["file_path"] != "pkg/lib.rs" {
+					if item["file_path"] != "pkg/lib.rs" {
 						t.Errorf("skeleton item missing local file_path=pkg/lib.rs: %v", item)
 					}
 					if _, hasWithheld := item["withheld"]; hasWithheld {
@@ -397,7 +380,7 @@ func TestLiveDevmapCoreAndExtendedCodeQueries(t *testing.T) {
 				var foundComputeBase bool
 				for _, rawSym := range syms {
 					sym, _ := rawSym.(map[string]any)
-					if hasSelfDescribingItems && sym["file_path"] != "pkg/lib.rs" {
+					if sym["file_path"] != "pkg/lib.rs" {
 						t.Errorf("preview symbol missing local file_path=pkg/lib.rs: %v", sym)
 					}
 					if _, hasWithheld := sym["withheld"]; hasWithheld {
@@ -459,7 +442,20 @@ func TestLiveDevmapWithholdGraphSourcesRedactsRestrictedResponses(t *testing.T) 
 		session: &Session{},
 		deps:    Deps{Root: root, Map: client},
 	}
+	status, err := client.Status(ctx)
+	if err != nil {
+		t.Fatalf("client.Status failed: %v", err)
+	}
+	if len(status.ContentBearingKeys) == 0 || !slices.Contains(status.ContentBearingKeys, "was") {
+		t.Fatalf("devmap status content_bearing_keys %v must be non-empty and include \"was\"", status.ContentBearingKeys)
+	}
+	if len(status.PathKeys) == 0 || !slices.Contains(status.PathKeys, "file_path") {
+		t.Fatalf("devmap status path_keys %v must be non-empty and include \"file_path\"", status.PathKeys)
+	}
 	keys := reg.graphKeyContract(ctx, client)
+	if !keys.fromStatus {
+		t.Fatalf("expected graphKeyContract to load non-empty key lists from devmap status, got fallback %+v", keys)
+	}
 	if !slices.Contains(keys.sourceKeys, "was") {
 		t.Fatalf("status-derived sourceKeys %v missing \"was\"", keys.sourceKeys)
 	}
