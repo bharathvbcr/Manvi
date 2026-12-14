@@ -185,16 +185,6 @@ func resolvePRDevmapStage1(ctx context.Context, dm DevmapClient, since string, r
 		}
 	}
 	if blast == nil {
-		if res, err := dm.Advanced(ctx, mapclient.AdvancedQuery{
-			Kind:  mapclient.QueryBlast,
-			Since: since,
-		}); err == nil && len(res.Data) > 0 {
-			if b, decErr := mapclient.DecodeBlast(res.Data); decErr == nil && b != nil {
-				blast = b
-			}
-		}
-	}
-	if blast == nil {
 		return nil, nil
 	}
 
@@ -242,7 +232,6 @@ func resolvePRDevmapStage1(ctx context.Context, dm DevmapClient, since string, r
 		res, err := dm.Advanced(ctx, mapclient.AdvancedQuery{
 			Kind:  mapclient.QueryExplore,
 			Query: sym,
-			File:  filePath,
 			Depth: 1,
 		})
 		if err != nil || len(res.Data) == 0 {
