@@ -21,6 +21,11 @@ under **Unreleased** in the same commit as the code.
 
 ## [Unreleased]
 
+### Security
+
+- Added a fail-closed `llm.Provider` egress redaction middleware (`manvi/llm/redact`) that deep-clones `llm.Request` and scrubs `System`, `llm.TextBlock`, and nested `llm.ToolResultBlock` payloads through both Manvi's `credentials.Scrubber` and DevCouncil's `dc/redact.Scrubber` before calling `Inner.Stream`, forwarding optional provider interfaces (`llm.ReasoningReplayer`, `budget.MaxTokensReporter`, `budget.SearchBounder`, `budget.UnbilledRejector`, `budget.Pricer`, `budget.CostReporter`, `transport.AttemptGatedProvider`).
+- Wired `redact.Provider` outside `budget.Provider` in `serve.PRReviewModule` and `cmd/manvi/serve.go` (rejecting any `dcredact` executable inside the untrusted repository checkout) so failed redaction never reserves or retains budget spend, and replaced unbounded `os.ReadFile` in `runAutoFix` with a streaming bounded line-window reader (`±80` lines, `32 KiB` cap) centered on `target.Line`.
+
 ### Fixed
 
 - OpenAI-compatible streamed tool-call reassembly (`manvi/llm/openaicompat`): extracted a stateful `callAssembler` (`opening` -> `receiving_args` -> `flushed`) that accumulates chunked `function.name` fragments instead of overwriting them, buffers argument-before-name deltas until the name arrives, isolates omitted-index calls and collided wire IDs (`collidedIDs`), preserves exact retained-byte accounting, records duplicate-ID refusals in `llm.DecodingReport.DuplicateIDsRefused`, and mints deterministic session/turn/step-scoped synthetic call IDs (`llm.Request.CallIDPrefix`) with a process-random nonce fallback so consecutive `manvi run --resume` invocations never collide.
