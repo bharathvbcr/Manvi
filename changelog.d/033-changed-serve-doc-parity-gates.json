@@ -1,0 +1,8 @@
+{
+  "kind": "changed",
+  "consumers": [
+    "serve"
+  ],
+  "summary": "Serve host-plane documentation and CI doc-parity gates: `TestServeContractMatchesGoTypes` now derives the `E_*` error-code catalog directly from non-test `manvi/serve/*.go` AST declarations; `MANVI_UPDATE_CONTRACT=1` deterministically regenerates `OpLimit` and the full `E_*` error-code table in `docs/SERVE_HOST_PLANE.md`; `MANVI_CREDENTIAL_FD` v1 (`accepts_credential_fd: 1`) is documented in `docs/SERVE_HOST_PLANE.md` and `README.md`; `docs/COMPONENTS_AND_HARNESS.md` aligns with `docs/RELEASING.md` (cgo Gusset linking on macOS/Linux, `CGO_ENABLED=0` on Windows) and `crates/README.md` (`crates/dc-*` symlinks); sibling checkout and `replace` directives from `manvi/go.mod` are documented in `README.md`, `docs/SERVE_HOST_PLANE.md`, and `docs/COMPUTER_USE_FOUNDATIONS.md`; and four new doc-parity tests in `manvi/internal/contract/docs_serve_parity_test.go` are enforced in `verify.sh` (13 doc checks).",
+  "pr": 443
+}

@@ -259,3 +259,44 @@ func TestTUIPrepareTurnPreservesActiveToolsAcrossTurns(t *testing.T) {
 		t.Fatalf("full profile still offered discovery tools: %v", names)
 	}
 }
+
+// llm.local.tool_surface (DevCouncil 1d82b1cf) supersedes the deprecated
+// llm.local.core_tools_only / llm.local.dynamic_tools pair: an explicit value
+// decides the local surface, and it never reaches a hosted provider.
+func TestLocalToolSurfaceDecidesTheLocalSurface(t *testing.T) {
+	cases := []struct {
+		surface  string
+		extra    map[string]string
+		profile  tools.Profile
+		coreOnly bool
+	}{
+		{surface: flags.ToolSurfaceFull, profile: tools.ProfileFull, coreOnly: false},
+		{surface: flags.ToolSurfaceDynamic, profile: tools.ProfileMinimal, coreOnly: false},
+		{surface: flags.ToolSurfaceCoreOnly, profile: tools.ProfileFull, coreOnly: true},
+		// The explicit new key wins over the deprecated booleans in both directions.
+		{surface: flags.ToolSurfaceFull, extra: map[string]string{flags.LLMLocalCoreToolsOnly: "true", flags.LLMLocalDynamicTools: "true"}, profile: tools.ProfileFull, coreOnly: false},
+		{surface: flags.ToolSurfaceCoreOnly, extra: map[string]string{flags.LLMLocalCoreToolsOnly: "false"}, profile: tools.ProfileFull, coreOnly: true},
+	}
+	for _, tc := range cases {
+		vals := map[string]string{flags.LLMLocalToolSurface: tc.surface}
+		for k, v := range tc.extra {
+			vals[k] = v
+		}
+		reg := registryWith(t, vals)
+		if got := resolveToolProfile(reg, local.Name); got != tc.profile {
+			t.Errorf("local tool_surface=%s %v: profile %q, want %q", tc.surface, tc.extra, got, tc.profile)
+		}
+		if got := coreToolsOnly(reg, local.Name); got != tc.coreOnly {
+			t.Errorf("local tool_surface=%s %v: coreToolsOnly %v, want %v", tc.surface, tc.extra, got, tc.coreOnly)
+		}
+		if tc.coreOnly && dynamicToolsEnabled(reg, local.Name) {
+			t.Errorf("local tool_surface=%s: dynamic tools enabled under core_only", tc.surface)
+		}
+		if coreToolsOnly(reg, "anthropic") {
+			t.Errorf("tool_surface=%s reached a hosted provider's coreToolsOnly", tc.surface)
+		}
+		if got := resolveToolProfile(reg, "anthropic"); got != tools.ProfileMinimal {
+			t.Errorf("tool_surface=%s changed a hosted provider's profile to %q", tc.surface, got)
+		}
+	}
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "waylode",
+    "serve"
+  ],
+  "summary": "Wired `redact.Provider` outside `budget.Provider` in `serve.PRReviewModule` and `cmd/manvi/serve.go` (rejecting any `dcredact` executable inside the untrusted repository checkout) so failed redaction never reserves or retains budget spend, and replaced unbounded `os.ReadFile` in `runAutoFix` with a streaming bounded line-window reader (`±80` lines, `32 KiB` cap) centered on `target.Line`.",
+  "pr": 429
+}

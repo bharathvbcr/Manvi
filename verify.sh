@@ -528,7 +528,9 @@ step "Go — dependency surface"
 # The module itself is now a dotted path (github.com/bharathvbcr/Manvi/manvi),
 # so the domain-path filter below would report every package in this tree as an
 # unexpected dependency. Exclude it; the allowlist is for *external* packages.
-allowed_base='github\.com/awnumar/(memguard|memcall)|golang\.org/x/(crypto|sys)|github\.com/bharathvbcr/DevCouncil/backend/go_orchestrator'
+# github.com/santhosh-tekuri/jsonschema/v6 (and its transitive golang.org/x/text)
+# validates native tool arguments against declared JSON Schemas (manvi/tools/validate.go).
+allowed_base='github\.com/awnumar/(memguard|memcall)|golang\.org/x/(crypto|sys|text)|github\.com/bharathvbcr/DevCouncil/backend/go_orchestrator|github\.com/santhosh-tekuri/jsonschema/v6'
 allowed_nocgo="^(${allowed_base})(/|$)"
 # The shipped configuration adds the Gusset engine's Go side: the cgo wrapper
 # and its FFI package. Nothing else may arrive with cgo.
@@ -1443,6 +1445,15 @@ if have node && have bun; then
   node scripts/check-docs-a11y.mjs || fail "an HTML doc failed structural accessibility checks"
 else
   notcovered 'node/bun not on PATH — HTML docs accessibility was not checked'
+fi
+
+step "Docs — hardening ledger carries valid release tag metadata"
+if have node; then
+  node --test scripts/check-hardening-ledger.test.mjs || fail "hardening ledger contract unit tests failed"
+  node scripts/check-hardening-ledger.mjs || fail "docs/HARDENING_LEDGER.md is missing valid Affected Tags / Fixed In semver metadata"
+  printf '    covered: every docs/HARDENING_LEDGER.md row carries valid Affected Tags and Fixed In semver metadata\n'
+else
+  notcovered 'node not on PATH — hardening ledger tag metadata was not checked'
 fi
 
 # GitHub's dependency graph does not read bun.lock, so Dependabot raises no

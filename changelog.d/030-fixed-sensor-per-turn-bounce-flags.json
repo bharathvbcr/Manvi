@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "Terminal checkpoint (`manvi/cmd/manvi/sensor.go`) now tracks per-turn empty and output-cap bounce flags (`emptyBounced`, `truncatedBounced`, reset when `e.Turn != s.turn`) instead of gating on `e.Bounce == 0`, so a turn that already bounced for verification can still recover once from an empty or truncated response without repeating recovery prompts on the same turn.",
+  "pr": 418
+}

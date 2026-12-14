@@ -89,6 +89,13 @@ func TestWorkspaceWarmMCPHelperProcess(t *testing.T) {
 		os.Exit(0)
 	}
 
+	if len(args) >= 1 && args[len(args)-1] == "status" {
+		record("status")
+		_, _ = fmt.Fprintf(os.Stdout, `{"host_contract_version":%d,"schema_version":19,"expected_schema_version":19,"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":%q,"generation_id":7,"node_count":50,"edge_count":90,"pending_count":0,"quarantined_count":0,"is_fresh":true}`+"\n",
+			devmap.HostContractVersion, filepath.Join(repoRoot, ".devcouncil", "codeintel", "devmap.sqlite"))
+		os.Exit(0)
+	}
+
 	if len(args) == 0 || args[len(args)-1] != "mcp" {
 		record("cli:" + strings.Join(args, "_"))
 		os.Exit(2)

@@ -1,0 +1,7 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "serve"
+  ],
+  "summary": "Budget consumption reads and `BudgetPool` restore refuse a dc-store evidence list that came back truncated instead of checking ceilings against a partial total."
+}

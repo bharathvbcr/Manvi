@@ -9,19 +9,29 @@ import { after, describe, it } from "node:test";
 import {
   NOTES_LIMIT,
   assetProblems,
+  changelogProblems,
+  contractDiffProblems,
   contractMirrorProblems,
   binaryName,
   expectedBinaries,
   expectedSboms,
+  goModPinProblems,
   notesProblems,
   main,
   parsePins,
   pinProblems,
   parseTag,
+  releaseNotesParityProblems,
   tagNamesHead,
   workflowProblems,
   writeChecksums,
 } from "./check-release.mjs";
+import {
+  loadFragments,
+  renderChangelog,
+  renderReleaseNotes,
+  validateFragment,
+} from "./render-changelog.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 /** @type {string[]} */
@@ -42,12 +52,13 @@ concurrency:
 `;
 
 describe("parseTag", () => {
-  it("accepts a plain release tag", () => {
-    assert.deepEqual(parseTag("v0.0.5"), { ok: true, tag: "v0.0.5", version: "0.0.5" });
+  it("accepts a plain release tag and a manvi/ submodule tag", () => {
+    assert.deepEqual(parseTag("v0.0.5"), { ok: true, tag: "v0.0.5", submoduleTag: "manvi/v0.0.5", version: "0.0.5" });
+    assert.deepEqual(parseTag("manvi/v0.0.5"), { ok: true, tag: "v0.0.5", submoduleTag: "manvi/v0.0.5", version: "0.0.5" });
   });
 
-  it("rejects a suffix, a missing v, and an empty string", () => {
-    for (const tag of ["v0.0.5-rc.1", "0.0.5", "", "v0.0", "vv0.0.5", "v0.0.5 "]) {
+  it("rejects a suffix, a missing v, an unknown prefix, and an empty string", () => {
+    for (const tag of ["v0.0.5-rc.1", "0.0.5", "", "v0.0", "vv0.0.5", "v0.0.5 ", "other/v0.0.5", "manvi/0.0.5"]) {
       const parsed = parseTag(tag);
       assert.equal(parsed.ok, false, tag);
     }
@@ -73,6 +84,39 @@ describe("tagNamesHead", () => {
   it("passes when the tag is HEAD", () => {
     assert.deepEqual(
       tagNamesHead({ tag: "v0.0.5", tagSha: "abc", headSha: "abc" }),
+      { ok: true },
+    );
+  });
+
+  it("validates that manvi/vX.Y.Z exists and points to the same commit as vX.Y.Z", () => {
+    const missing = tagNamesHead({
+      tag: "v0.1.0",
+      tagSha: "aaaaaaaaaaaa111111111111",
+      headSha: "aaaaaaaaaaaa111111111111",
+      submoduleTag: "manvi/v0.1.0",
+      submoduleTagSha: null,
+    });
+    assert.equal(missing.ok, false);
+    if (!missing.ok) assert.match(missing.reason, /manvi\/v0\.1\.0 does not exist/);
+
+    const drifted = tagNamesHead({
+      tag: "v0.1.0",
+      tagSha: "aaaaaaaaaaaa111111111111",
+      headSha: "aaaaaaaaaaaa111111111111",
+      submoduleTag: "manvi/v0.1.0",
+      submoduleTagSha: "bbbbbbbbbbbb222222222222",
+    });
+    assert.equal(drifted.ok, false);
+    if (!drifted.ok) assert.match(drifted.reason, /same commit/);
+
+    assert.deepEqual(
+      tagNamesHead({
+        tag: "v0.1.0",
+        tagSha: "aaaaaaaaaaaa111111111111",
+        headSha: "aaaaaaaaaaaa111111111111",
+        submoduleTag: "manvi/v0.1.0",
+        submoduleTagSha: "aaaaaaaaaaaa111111111111",
+      }),
       { ok: true },
     );
   });
@@ -115,11 +159,15 @@ function writeCompleteSet(dir, tag, opts) {
 describe("assets", () => {
   it("names the Windows binary with .exe and an unsigned darwin binary UNSIGNED", () => {
     assert.ok(expectedBinaries("v0.0.5").includes("manvi-v0.0.5-windows-amd64.exe"));
+    assert.ok(expectedBinaries("v0.0.5").includes("manvi-desktop-v0.0.5-windows-amd64.exe"));
     assert.equal(binaryName("v0.0.5", "darwin-arm64", { unsigned: true }), "manvi-v0.0.5-darwin-arm64-UNSIGNED");
+    assert.equal(binaryName("v0.0.5", "darwin-arm64", { unsigned: true, name: "manvi-desktop" }), "manvi-desktop-v0.0.5-darwin-arm64-UNSIGNED");
     assert.equal(binaryName("v0.0.5", "linux-arm64", { unsigned: true }), "manvi-v0.0.5-linux-arm64");
     assert.equal(binaryName("v0.0.5", "windows-amd64", { unsigned: true }), "manvi-v0.0.5-windows-amd64.exe");
-    assert.equal(expectedBinaries("v0.0.5").length, 5);
+    assert.equal(expectedBinaries("v0.0.5").length, 10);
+    assert.equal(expectedSboms("v0.0.5").length, 10);
     assert.equal(expectedSboms("v0.0.5")[0], "manvi-v0.0.5-darwin-amd64.sbom.cdx.json");
+    assert.ok(expectedSboms("v0.0.5").includes("manvi-desktop-v0.0.5-darwin-amd64.sbom.cdx.json"));
   });
 
   it("rejects a missing binary, an empty file, a zip, and an extra name", () => {
@@ -163,8 +211,9 @@ describe("assets", () => {
     assert.deepEqual(assetProblems(dir, "v0.0.5"), []);
     const body = writeChecksums(dir, "v0.0.5");
     assert.match(body, /^[0-9a-f]{64} {2}manvi-v0\.0\.5-darwin-amd64\n/);
-    assert.equal(body.trim().split("\n").length, 10);
+    assert.equal(body.trim().split("\n").length, 20);
     assert.match(body, / {2}manvi-v0\.0\.5-windows-amd64\.exe\.sbom\.cdx\.json\n/);
+    assert.match(body, / {2}manvi-desktop-v0\.0\.5-windows-amd64\.exe\.sbom\.cdx\.json\n/);
   });
 
   it("with unsigned set, accepts the -UNSIGNED darwin names and refuses the signed ones", () => {
@@ -217,16 +266,32 @@ describe("workflow", () => {
       releaseYaml: current.releaseYaml.replaceAll("scripts/release-sign-macos.sh", "x").replaceAll("scripts/release-sbom.sh", "y"),
     });
     assert.ok(bare.some((line) => line.includes("does not sign")));
+    const dup = workflowProblems({
+      ...current,
+      releaseYaml: current.releaseYaml.replace('      - "v*"', '      - "v*"\n      - "manvi/v*"'),
+    });
+    assert.ok(dup.some((line) => line.includes("duplicate builds")));
   });
 
-  it("accepts the workflows in this tree", () => {
-    const problems = workflowProblems({
+  it("accepts the workflows in this tree and rejects tool-versions.env drift", () => {
+    const current = {
       releaseYaml: readFileSync(path.join(REPO_ROOT, ".github", "workflows", "release.yml"), "utf8"),
       verifyYaml: readFileSync(path.join(REPO_ROOT, ".github", "workflows", "verify.yml"), "utf8"),
       publishScript: readFileSync(path.join(REPO_ROOT, "scripts", "release-publish.sh"), "utf8"),
       buildScript: readFileSync(path.join(REPO_ROOT, "scripts", "release-build.sh"), "utf8"),
+      toolVersionsEnv: readFileSync(path.join(REPO_ROOT, "scripts", "tool-versions.env"), "utf8"),
+    };
+    assert.deepEqual(workflowProblems(current), []);
+    const rustDrift = workflowProblems({
+      ...current,
+      releaseYaml: current.releaseYaml.replace(/RUST_TOOLCHAIN:\s*"[^"]+"/, 'RUST_TOOLCHAIN: "1.99.0"'),
     });
-    assert.deepEqual(problems, []);
+    assert.ok(rustDrift.some((line) => line.includes("RUST_TOOLCHAIN") && line.includes("tool-versions.env")));
+    const nodeDrift = workflowProblems({
+      ...current,
+      releaseYaml: current.releaseYaml.replace(/node-version:\s*\S+/, "node-version: 20.0.0"),
+    });
+    assert.ok(nodeDrift.some((line) => line.includes("node-version") && line.includes("tool-versions.env")));
   });
 });
 
@@ -242,6 +307,50 @@ describe("pins", () => {
     const rows = parsePins(readFileSync(path.join(REPO_ROOT, "scripts", "module-pins.txt"), "utf8"));
     assert.deepEqual(rows.map((row) => row.name), ["DevCouncil", "gusset"]);
     for (const row of rows) assert.match(row.sha, /^[0-9a-f]{40}$/);
+  });
+});
+
+describe("go.mod pins", () => {
+  function fixture(goModBody, pinsBody) {
+    const root = mkdtempSync(path.join(tmpdir(), "manvi-gomod-"));
+    tempDirs.push(root);
+    mkdirSync(path.join(root, "scripts"), { recursive: true });
+    mkdirSync(path.join(root, "manvi"), { recursive: true });
+    writeFileSync(
+      path.join(root, "scripts", "module-pins.txt"),
+      pinsBody ??
+        "DevCouncil\thttps://github.com/bharathvbcr/DevCouncil.git\t50c59247868fa3ffa0a9958ffefe97ce8e29e918\n" +
+          "gusset\thttps://github.com/bharathvbcr/gusset.git\tcce5c673455b3be0869fe3bb42a81cad36df98c1\n",
+    );
+    writeFileSync(path.join(root, "manvi", "go.mod"), goModBody);
+    return root;
+  }
+
+  it("accepts this repository's manvi/go.mod against scripts/module-pins.txt", () => {
+    assert.deepEqual(goModPinProblems(REPO_ROOT), []);
+  });
+
+  it("fails when manvi/go.mod drifts from scripts/module-pins.txt", () => {
+    const root = fixture(
+      "module github.com/bharathvbcr/Manvi/manvi\n\ngo 1.27.5\n\nrequire (\n" +
+        "\tgithub.com/bharathvbcr/DevCouncil/backend/go_orchestrator v0.0.0-20261203184526-deadbeef1234\n" +
+        "\tgithub.com/bharathvbcr/gusset v0.0.4-0.20261128170635-cce5c673455b\n)\n",
+    );
+    const problems = goModPinProblems(root);
+    assert.equal(problems.length, 1, problems.join("\n"));
+    assert.match(problems[0], /deadbeef1234.*50c59247868f/);
+  });
+
+  it("fails when manvi/go.mod carries a replace directive or bare v0.0.0", () => {
+    const root = fixture(
+      "module github.com/bharathvbcr/Manvi/manvi\n\ngo 1.27.5\n\nrequire (\n" +
+        "\tgithub.com/bharathvbcr/DevCouncil/backend/go_orchestrator v0.0.0\n" +
+        "\tgithub.com/bharathvbcr/gusset v0.0.4-0.20261128170635-cce5c673455b\n)\n\n" +
+        "replace github.com/bharathvbcr/DevCouncil/backend/go_orchestrator => ../../DevCouncil/backend/go_orchestrator\n",
+    );
+    const problems = goModPinProblems(root);
+    assert.ok(problems.some((p) => p.includes("replace directive")), problems.join("\n"));
+    assert.ok(problems.some((p) => p.includes("bare v0.0.0")), problems.join("\n"));
   });
 });
 
@@ -618,5 +727,168 @@ describe("contract mirror", () => {
 
     const malformed = contractMirrorProblems(manvi(CONTRACTS, { checksums: "not a checksum line\n" }), upstream());
     assert.ok(malformed.some((p) => p.startsWith("contracts/CHECKSUMS line 1 is not")), malformed.join("\n"));
+  });
+});
+
+describe("changelog fragments and renderer", () => {
+  it("validates fragment schema rules and rejects lane IDs, unknown fields, and bad enums", () => {
+    assert.deepEqual(
+      validateFragment(
+        {
+          kind: "breaking",
+          consumers: ["waylode", "cli"],
+          summary: "Budget ledger schema version bumped to 3.",
+          migration_steps: ["Upgrade all hosts sharing the ledger together."],
+        },
+        "ok.json",
+      ),
+      [],
+    );
+
+    const badKind = validateFragment({ kind: "deprecated", consumers: ["cli"], summary: "x" }, "bad-kind.json");
+    assert.ok(badKind.some((e) => e.includes("kind must be one of")), badKind.join("\n"));
+
+    const badConsumer = validateFragment({ kind: "fixed", consumers: ["unknown"], summary: "x" }, "bad-consumer.json");
+    assert.ok(badConsumer.some((e) => e.includes("consumer")), badConsumer.join("\n"));
+
+    const dupConsumer = validateFragment({ kind: "fixed", consumers: ["cli", "cli"], summary: "x" }, "dup.json");
+    assert.ok(dupConsumer.some((e) => e.includes("duplicate consumer")), dupConsumer.join("\n"));
+
+    const unknownField = validateFragment(
+      { kind: "fixed", consumers: ["cli"], summary: "x", extra: true },
+      "extra.json",
+    );
+    assert.ok(unknownField.some((e) => e.includes("unknown property")), unknownField.join("\n"));
+
+    const laneId = validateFragment(
+      { kind: "fixed", consumers: ["cli"], summary: "b31-llmops: internal lane leak" },
+      "lane.json",
+    );
+    assert.ok(laneId.some((e) => e.includes("internal lane identifier")), laneId.join("\n"));
+  });
+
+  it("renders CHANGELOG.md and docs/releases/vX.Y.Z.md deterministically without duplicate headings", () => {
+    const baseChangelog = `# Changelog\n\n---\n\n## [Unreleased]\n\n### Fixed\n\n- old manual line\n\n---\n\n## [0.1.0] — 2026-10-17\n\n### Added\n\n- frozen archive\n`;
+    const fragments = [
+      {
+        file: "002-fixed.json",
+        kind: /** @type {const} */ ("fixed"),
+        consumers: ["cli"],
+        summary: "Fixed a crash.",
+      },
+      {
+        file: "001-breaking.json",
+        kind: /** @type {const} */ ("breaking"),
+        consumers: ["waylode", "cli"],
+        summary: "Bumped ledger schema to 3.",
+        migration_steps: ["Back up v2 ledger before upgrading."],
+      },
+      {
+        file: "003-migration.json",
+        kind: /** @type {const} */ ("migration"),
+        consumers: ["serve"],
+        summary: "Workbench schema 17 is one-way.",
+      },
+    ];
+
+    const first = renderChangelog(baseChangelog, fragments);
+    const second = renderChangelog(first, fragments);
+    assert.equal(first, second, "rendering must be idempotent");
+    assert.match(first, /### Breaking Changes/);
+    assert.match(first, /### Migration/);
+    assert.match(first, /### Fixed/);
+    assert.match(first, /## \[0\.1\.0\] — 2026-10-17[\s\S]*frozen archive/);
+    assert.equal((first.match(/^### Fixed$/gm) ?? []).length, 1);
+
+    const notes = renderReleaseNotes("v0.2.0", fragments, { date: "2026-12-14" });
+    assert.match(notes, /^<!-- generated by scripts\/render-changelog\.mjs -->/);
+    assert.match(notes, /^# MANVI v0\.2\.0$/m);
+    assert.match(notes, /^## Breaking Changes$/m);
+    assert.match(notes, /^### waylode$/m);
+    assert.match(notes, /^### cli$/m);
+    assert.match(notes, /^## Migration$/m);
+    assert.match(notes, /Back up v2 ledger before upgrading\./);
+    assert.match(notes, /^## Fixed$/m);
+  });
+
+  it("enforces parity on CHANGELOG.md, docs/releases/vX.Y.Z.md, and detects missing release sections", () => {
+    assert.deepEqual(changelogProblems(REPO_ROOT), []);
+
+    const root = mkdtempSync(path.join(tmpdir(), "manvi-changelog-"));
+    tempDirs.push(root);
+    mkdirSync(path.join(root, "changelog.d"), { recursive: true });
+    mkdirSync(path.join(root, "docs", "releases"), { recursive: true });
+    writeFileSync(
+      path.join(root, "changelog.d", "001-fix.json"),
+      JSON.stringify({ kind: "fixed", consumers: ["cli"], summary: "Fixed issue." }),
+    );
+    const { fragments, errors } = loadFragments(root);
+    assert.deepEqual(errors, []);
+
+    const base = `# Changelog\n\n---\n\n## [Unreleased]\n\n---\n\n## [0.0.5] — 2026-09-14\n\n- ok\n`;
+    const rendered = renderChangelog(base, fragments);
+    writeFileSync(path.join(root, "CHANGELOG.md"), rendered);
+    writeFileSync(path.join(root, "docs", "releases", "v0.0.5.md"), "# MANVI v0.0.5\n");
+    assert.deepEqual(changelogProblems(root), []);
+
+    // Missing CHANGELOG section for docs/releases/v0.0.4.md fails.
+    writeFileSync(path.join(root, "docs", "releases", "v0.0.4.md"), "# MANVI v0.0.4\n");
+    const missingRelease = changelogProblems(root);
+    assert.ok(missingRelease.some((e) => e.includes("missing release section [0.0.4]")), missingRelease.join("\n"));
+    rmSync(path.join(root, "docs", "releases", "v0.0.4.md"));
+
+    // Manual drift in CHANGELOG.md [Unreleased] fails parity check.
+    writeFileSync(path.join(root, "CHANGELOG.md"), rendered.replace("Fixed issue.", "Manually edited."));
+    const drifted = changelogProblems(root);
+    assert.ok(drifted.some((e) => e.includes("does not match rendered changelog.d/")), drifted.join("\n"));
+
+    // Release notes parity check passes when rendered and fails on drift.
+    const releaseNotes = renderReleaseNotes("v0.2.0", fragments, { date: "2026-12-14" });
+    writeFileSync(path.join(root, "docs", "releases", "v0.2.0.md"), releaseNotes);
+    assert.deepEqual(releaseNotesParityProblems(root, "v0.2.0", fragments, { date: "2026-12-14" }), []);
+    writeFileSync(path.join(root, "docs", "releases", "v0.2.0.md"), `${releaseNotes}extra\n`);
+    const notesDrift = releaseNotesParityProblems(root, "v0.2.0", fragments, { date: "2026-12-14" });
+    assert.ok(notesDrift.some((e) => e.includes("does not match rendered changelog.d/")), notesDrift.join("\n"));
+  });
+
+  it("gates changes to contracts/upgrade-surface.json and serve.ops.schema.json on a breaking or migration fragment", () => {
+    const fixedOnly = [{ file: "001.json", kind: /** @type {const} */ ("fixed"), consumers: ["cli"], summary: "fix" }];
+    const withBreaking = [
+      ...fixedOnly,
+      { file: "002.json", kind: /** @type {const} */ ("breaking"), consumers: ["cli"], summary: "bump" },
+    ];
+    const withMigration = [
+      ...fixedOnly,
+      { file: "003.json", kind: /** @type {const} */ ("migration"), consumers: ["serve"], summary: "migrate" },
+    ];
+
+    // No contract files changed -> passes even with only fixed fragments.
+    assert.deepEqual(contractDiffProblems(REPO_ROOT, { changedFiles: ["manvi/cmd/manvi/main.go"], fragments: fixedOnly }), []);
+
+    // upgrade-surface.json changed without breaking/migration -> fails.
+    const upgradeFail = contractDiffProblems(REPO_ROOT, {
+      changedFiles: ["contracts/upgrade-surface.json"],
+      fragments: fixedOnly,
+    });
+    assert.equal(upgradeFail.length, 1);
+    assert.match(upgradeFail[0], /contracts\/upgrade-surface\.json/);
+
+    // serve.ops.schema.json changed without breaking/migration -> fails.
+    const serveFail = contractDiffProblems(REPO_ROOT, {
+      changedFiles: ["contracts/serve.ops.schema.json"],
+      fragments: fixedOnly,
+    });
+    assert.equal(serveFail.length, 1);
+    assert.match(serveFail[0], /contracts\/serve\.ops\.schema\.json/);
+
+    // Passes when a breaking or migration fragment is present.
+    assert.deepEqual(
+      contractDiffProblems(REPO_ROOT, { changedFiles: ["contracts/upgrade-surface.json"], fragments: withBreaking }),
+      [],
+    );
+    assert.deepEqual(
+      contractDiffProblems(REPO_ROOT, { changedFiles: ["contracts/serve.ops.schema.json"], fragments: withMigration }),
+      [],
+    );
   });
 });

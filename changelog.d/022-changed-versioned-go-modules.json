@@ -1,0 +1,12 @@
+{
+  "kind": "changed",
+  "consumers": [
+    "jarvis",
+    "cli"
+  ],
+  "summary": "`manvi/go.mod` no longer uses relative `replace` directives: DevCouncil and gusset are required at Go pseudo-versions naming the commits in `scripts/module-pins.txt` (enforced by `check-release.mjs`), so `go install github.com/bharathvbcr/Manvi/manvi/cmd/manvi@vX.Y.Z` resolves through the public module proxy. Releases are tagged `vX.Y.Z` and `manvi/vX.Y.Z` on the same commit; only `v*` triggers the release workflow. `sbomgen` records `go:revision` for pseudo-version dependencies, and `scripts/install.sh` defaults `CGO_ENABLED=0` when unset.",
+  "migration_steps": [
+    "To build against a local DevCouncil or gusset checkout, use a `go.work` file (or a local, uncommitted `replace`); release checks refuse a committed `replace`."
+  ],
+  "pr": 437
+}

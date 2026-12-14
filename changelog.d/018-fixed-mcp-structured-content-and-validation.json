@@ -1,0 +1,10 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "jarvis",
+    "cli",
+    "serve"
+  ],
+  "summary": "MCP tool results (`manvi/devcouncil`) no longer repeat `structuredContent` when a text block already carries the same JSON (compared byte-for-byte after compaction, then semantically with numbers kept exact so distinct large integers are never taken for a mirror; a text block that no longer decodes to the same JSON value once escaped for display keeps the structured copy). Argument validation is now a single recursive validator in `manvi/mcp/schema.go` (type, const, enum, required, nested properties, additionalProperties, numeric and length bounds, items, boolean subschemas, depth 32), replacing the separate `manvi/devcouncil/mcp_schema.go`; under `additionalProperties: false` a key matching no declared property and no `patternProperties` pattern is still refused.",
+  "pr": 406
+}

@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -621,5 +622,100 @@ func TestPerRunCapEnforcedAtomically(t *testing.T) {
 	}
 	if _, err := runB.reserveFor(context.Background(), "gemini", "gemini-4-hydrogen", 100); err != nil {
 		t.Fatalf("run-b reservation failed: %v", err)
+	}
+}
+
+func TestLedgerV2UpgradeCreatesBackupAndPersistsV3(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ledger.json")
+	v2 := `{
+  "schema_version": 2,
+  "spent_nano_usd": 500,
+  "retained_nano_usd": 0,
+  "settled": 1,
+  "retained_attempts": 0,
+  "refused_attempts": 0,
+  "overruns": 0,
+  "next_id": 2,
+  "in_flight": []
+}`
+	if err := os.WriteFile(path, []byte(v2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	l, err := OpenWithLimits(context.Background(), path, Limits{LifetimeNanoUSD: 10000})
+	if err != nil {
+		t.Fatalf("OpenWithLimits on v2 ledger: %v", err)
+	}
+	backupPath := path + ".pre-schema-3.bak"
+	gotBackup, err := os.ReadFile(backupPath)
+	if err != nil {
+		t.Fatalf("expected %s to exist after v2 upgrade: %v", backupPath, err)
+	}
+	if string(gotBackup) != v2 {
+		t.Fatalf("backup content mismatch:\ngot:  %s\nwant: %s", string(gotBackup), v2)
+	}
+
+	// A write persists schema_version 3 while leaving the original backup intact.
+	id, err := l.reserveFor(context.Background(), "anthropic", "claude-sonnet-5-5", 100)
+	if err != nil {
+		t.Fatalf("reserveFor after v2 upgrade: %v", err)
+	}
+	if err := l.transportResult(context.Background(), id, transport.AttemptResult{State: transport.AttemptAccepted}, false); err != nil {
+		t.Fatalf("transportResult after v2 upgrade: %v", err)
+	}
+	if err := l.settle(context.Background(), id, 100); err != nil {
+		t.Fatalf("settle after v2 upgrade: %v", err)
+	}
+	persisted, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(persisted), `"schema_version": 3`) {
+		t.Fatalf("expected upgraded ledger on disk to record schema_version 3, got:\n%s", string(persisted))
+	}
+	gotBackupAfter, err := os.ReadFile(backupPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotBackupAfter) != v2 {
+		t.Fatalf("backup file was altered after persistence")
+	}
+}
+
+func TestLedgerRejectsSchemaVersionsAboveCurrent(t *testing.T) {
+	for _, version := range []int{4, 99} {
+		t.Run(fmt.Sprintf("schema_%d", version), func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "ledger.json")
+			raw := fmt.Sprintf(`{"schema_version": %d, "next_id": 1, "in_flight": []}`, version)
+			if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := Inspect(context.Background(), path)
+			if err == nil {
+				t.Fatalf("Inspect accepted schema_version %d, want error", version)
+			}
+			wantDiag := fmt.Sprintf("ledger schema %d, want %d", version, SchemaVersion)
+			if !strings.Contains(err.Error(), wantDiag) {
+				t.Fatalf("error = %q, want substring %q", err.Error(), wantDiag)
+			}
+			if _, statErr := os.Stat(path + ".pre-schema-3.bak"); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("unexpected backup created for rejected schema_version %d", version)
+			}
+		})
+	}
+}
+
+func TestLedgerRejectsUnknownFields(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ledger.json")
+	raw := `{"schema_version": 3, "next_id": 1, "in_flight": [], "unexpected_field": true}`
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := Inspect(context.Background(), path)
+	if err == nil {
+		t.Fatal("Inspect accepted unknown field, want error")
+	}
+	if !strings.Contains(err.Error(), "unknown field") {
+		t.Fatalf("error = %q, want unknown field diagnostic", err.Error())
 	}
 }

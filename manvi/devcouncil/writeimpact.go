@@ -322,7 +322,7 @@ func writeImpactLine(ctx context.Context, client *devmap.Client, target string) 
 		sort.Strings(keys)
 		caveats = append(caveats, "index coverage gaps: "+strings.Join(keys, ", "))
 	}
-	if writerCaveat := writeImpactWritersCaveat(ctx, client, target); writerCaveat != "" {
+	if writerCaveat := writeImpactWritersCaveat(ctx, client, res.Index, target); writerCaveat != "" {
 		caveats = append(caveats, writerCaveat)
 	}
 	caveatSuffix := ""
@@ -364,13 +364,22 @@ func writeImpactLine(ctx context.Context, client *devmap.Client, target string) 
 
 // writeImpactWritersCaveat runs a best-effort bounded extended writers query
 // for target and renders a concise advisory caveat. When the installed devmap
-// binary does not support the writers subcommand, it returns an explicit
-// unverified caveat rather than collapsing into a clean zero-writers summary.
-// Other transient errors return "" so writes and impact summaries are never
-// blocked.
-func writeImpactWritersCaveat(ctx context.Context, client *devmap.Client, target string) string {
+// binary does not support the writers subcommand (as reported by
+// status.Capabilities, a cached probe, or ErrSubcommandUnsupported), it
+// returns an explicit unverified caveat without spawning redundant probes
+// rather than collapsing into a clean zero-writers summary. Other transient
+// errors return "" so writes and impact summaries are never blocked.
+func writeImpactWritersCaveat(ctx context.Context, client *devmap.Client, status *devmap.Status, target string) string {
+	const unsupportedCaveat = "writers unverified (devmap binary does not support writers)"
 	if ctx.Err() != nil {
 		return ""
+	}
+	if supported, known := devmapext.CapabilitySupported(status, devmapext.QueryWriters); known {
+		if !supported {
+			return unsupportedCaveat
+		}
+	} else if cachedSupported, cached := devmapext.CachedSubcommandSupport(client, "writers"); cached && !cachedSupported {
+		return unsupportedCaveat
 	}
 	q, err := devmapext.Validate(devmapext.Query{
 		Kind:   devmapext.QueryWriters,
@@ -384,7 +393,7 @@ func writeImpactWritersCaveat(ctx context.Context, client *devmap.Client, target
 	res, err := devmapext.Run(ctx, client, q)
 	if err != nil {
 		if errors.Is(err, devmapext.ErrSubcommandUnsupported) {
-			return "writers unverified (devmap binary does not support writers)"
+			return unsupportedCaveat
 		}
 		return ""
 	}

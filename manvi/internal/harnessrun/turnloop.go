@@ -286,7 +286,26 @@ func CoreToolsOnly(reg *flags.Registry, provider string) bool {
 	if provider != local.Name {
 		return false
 	}
+	if surface, ok := explicitLocalToolSurface(reg); ok {
+		return surface == flags.ToolSurfaceCoreOnly
+	}
 	return regBool(reg, flags.LLMLocalCoreToolsOnly)
+}
+
+// explicitLocalToolSurface returns llm.local.tool_surface when the operator
+// set it. That key (DevCouncil 1d82b1cf) supersedes the deprecated
+// llm.local.core_tools_only / llm.local.dynamic_tools pair, so an explicit
+// value decides the local surface in both directions; its shipped default
+// leaves the deprecated keys in charge.
+func explicitLocalToolSurface(reg *flags.Registry) (string, bool) {
+	if reg == nil {
+		return "", false
+	}
+	surface, origin, err := reg.String(flags.LLMLocalToolSurface)
+	if err != nil || origin == flags.OriginDefault {
+		return "", false
+	}
+	return surface, true
 }
 
 // TaskToolsOffered reports whether the profile this turn will actually offer
@@ -394,9 +413,11 @@ func BuildTurnSurface(base *tools.Registry, coreOnly, dynamicRequested bool, pre
 // Precedence:
 //  1. Explicit harness.tool_profile (minimal, standard, full).
 //  2. Explicit harness.dynamic_tools alias (true -> minimal, false -> full).
-//  3. For the local provider, llm.local.dynamic_tools (default false -> full,
-//     explicit true -> minimal) so local sessions declare the static full tool
-//     set by default and avoid KV cache invalidation from tool-list mutation.
+//  3. For the local provider, an explicit llm.local.tool_surface (dynamic ->
+//     minimal, full or core_only -> full); otherwise llm.local.dynamic_tools
+//     (default false -> full, explicit true -> minimal) so local sessions
+//     declare the static full tool set by default and avoid KV cache
+//     invalidation from tool-list mutation.
 //  4. Default: minimal (dynamic) for hosted providers.
 func ResolveToolProfile(reg *flags.Registry, provider string) tools.Profile {
 	if mode, origin, err := reg.String(ToolProfileKey); err == nil && origin != flags.OriginDefault {
@@ -412,6 +433,12 @@ func ResolveToolProfile(reg *flags.Registry, provider string) tools.Profile {
 		return tools.ProfileFull
 	}
 	if provider == local.Name {
+		if surface, ok := explicitLocalToolSurface(reg); ok {
+			if surface == flags.ToolSurfaceDynamic {
+				return tools.ProfileMinimal
+			}
+			return tools.ProfileFull
+		}
 		if on, origin, err := reg.Bool(flags.LLMLocalDynamicTools); err == nil && origin != flags.OriginDefault && on {
 			return tools.ProfileMinimal
 		}

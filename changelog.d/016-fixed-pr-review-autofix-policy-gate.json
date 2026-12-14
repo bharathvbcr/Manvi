@@ -1,0 +1,9 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "waylode",
+    "serve"
+  ],
+  "summary": "PR review opt-in auto-fix (`manvi/serve`): `PRReviewModule.runAutoFix` now parses candidate unified diffs before `git apply` (rejecting malformed headers, binary patches, symlink mode `120000`, and new-file hunks), validates every target path against `policy.FileGate.EvaluateFileChange` using a synthesized `dc.Task` scoped to `AllowPaths` (or `target.Path`) with `.github/workflows/` forbidden, passes explicit `--include=<path>` flags to `applyGitPatch`, audits full worktree status via `git status --porcelain=v1 -z --untracked-files=all` (detecting tracked modifications, deletions, renames, and newly created untracked files), and fails closed in `verifyAutoFixWorktree` when `dcverify` is not configured.",
+  "pr": 402
+}

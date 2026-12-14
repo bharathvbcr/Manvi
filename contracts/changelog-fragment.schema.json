@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://manvi.vbcr.dev/contracts/changelog-fragment.schema.json",
+  "title": "Manvi Changelog Fragment",
+  "description": "Machine-readable changelog fragment stored under changelog.d/*.json and compiled into CHANGELOG.md and docs/releases/vX.Y.Z.md by scripts/render-changelog.mjs.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "kind",
+    "consumers",
+    "summary"
+  ],
+  "properties": {
+    "kind": {
+      "type": "string",
+      "enum": [
+        "breaking",
+        "migration",
+        "added",
+        "changed",
+        "fixed"
+      ]
+    },
+    "consumers": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "enum": [
+          "waylode",
+          "jarvis",
+          "vani",
+          "cli",
+          "serve"
+        ]
+      }
+    },
+    "summary": {
+      "type": "string",
+      "minLength": 1
+    },
+    "migration_steps": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "pr": {
+      "oneOf": [
+        {
+          "type": "integer",
+          "minimum": 1
+        },
+        {
+          "type": "string",
+          "minLength": 1
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "kind": "breaking",
+  "consumers": ["cli"],
+  "summary": "End-of-turn verification failures now exit with status `10` (`verify_failed`) and incomplete or skipped verifications exit with status `11` (`verify_not_run`) instead of exiting `0`.",
+  "migration_steps": [
+    "Update CI scripts and benchmarks that invoke `manvi run` to handle exit codes `10` (verification failed) and `11` (verification not run) distinctly from exit `0` and general error `1`."
+  ]
+}

@@ -396,7 +396,7 @@ func qualifyStatus(ctx context.Context, client *devmap.Client, kind string) (*de
 	if err != nil {
 		return nil, err
 	}
-	if status == nil || status.HostContractVersion <= 0 {
+	if status == nil || status.HostContractVersion != devmap.HostContractVersion {
 		// Warm MCP devmap_status omits host_contract_version; qualify against
 		// the CLI status endpoint the same way dc/devmap.Client.Advanced does.
 		cliStatus, cliErr := devmap.New(client.Binary, client.Root).Status(ctx)
@@ -412,13 +412,19 @@ func qualifyStatus(ctx context.Context, client *devmap.Client, kind string) (*de
 }
 
 // ValidateStatus refuses a status that cannot qualify an answer of this kind: a
-// missing or contract-less one, an index whose reader or query side is not
+// missing or contract-mismatched one, an index whose reader or query side is not
 // ready, one that names no concrete snapshot (database path and generation),
 // or one that explicitly disables the kind's capability. A capability key that
 // is absent is not a refusal: older devmaps do not advertise the extended kinds.
 func ValidateStatus(status *devmap.Status, kind string) error {
-	if status == nil || status.HostContractVersion <= 0 {
+	if status == nil {
 		return errors.New("devmap returned no usable index status")
+	}
+	if status.HostContractVersion != devmap.HostContractVersion {
+		return fmt.Errorf(
+			"devmap host contract %d is unsupported; this build requires %d "+
+				"(rebuild devmap from DevCouncil or run `bash scripts/install.sh --with-components`)",
+			status.HostContractVersion, devmap.HostContractVersion)
 	}
 	if !status.ReaderReady || !status.QueryReady {
 		return fmt.Errorf("devmap query is not ready (schema_relation=%q reader_ready=%t query_ready=%t)",
@@ -430,6 +436,9 @@ func ValidateStatus(status *devmap.Status, kind string) error {
 	}
 	if raw, exists := status.Capabilities[kind]; exists {
 		if available, ok := raw.(bool); !ok || !available {
+			if kind == string(QueryAccess) || kind == string(QueryWriters) {
+				return fmt.Errorf("%w: devmap capability %q is disabled; this operation is unavailable", ErrSubcommandUnsupported, kind)
+			}
 			return fmt.Errorf("devmap capability %q is disabled; this operation is unavailable", kind)
 		}
 	}
@@ -456,6 +465,39 @@ var (
 	probeCacheMu sync.RWMutex
 	probeCache   = make(map[probeCacheKey]subcommandProbe)
 )
+
+// CapabilitySupported reports whether status.Capabilities explicitly advertises
+// kind. known is false when the key is absent (older devmap binaries).
+func CapabilitySupported(status *devmap.Status, kind devmap.QueryKind) (supported, known bool) {
+	if status == nil || status.Capabilities == nil {
+		return false, false
+	}
+	raw, exists := status.Capabilities[string(kind)]
+	if !exists {
+		return false, false
+	}
+	available, ok := raw.(bool)
+	return ok && available, true
+}
+
+// CachedSubcommandSupport returns a cached fallback probe result for
+// (client.Binary, subcmd), keyed by resolved binary identity (path, size, mtime).
+func CachedSubcommandSupport(client *devmap.Client, subcmd string) (supported, ok bool) {
+	if client == nil || strings.TrimSpace(client.Binary) == "" || strings.TrimSpace(subcmd) == "" {
+		return false, false
+	}
+	key, cacheable := probeKeyFor(client.Binary, client.Root, subcmd)
+	if !cacheable {
+		return false, false
+	}
+	probeCacheMu.RLock()
+	cached, ok := probeCache[key]
+	probeCacheMu.RUnlock()
+	if !ok {
+		return false, false
+	}
+	return cached.supported, true
+}
 
 // probeKeyFor names the file a probe of binary run from dir executes. It
 // resolves binary the way exec.Cmd does (a bare name through PATH, a path
@@ -659,25 +701,31 @@ func Run(ctx context.Context, client *devmap.Client, q Query) (devmap.AdvancedRe
 		return devmap.AdvancedResult{}, fmt.Errorf("unsupported extended devmap kind %q", q.Kind)
 	}
 	if q.Kind == QueryAccess || q.Kind == QueryWriters || q.Kind == QueryClones {
-		probe := probeSubcommand(ctx, client, args[0])
-		if !probe.supported {
-			// A cancelled or expired call never learned whether the
-			// subcommand exists; report that, not "unsupported".
-			if err := ctx.Err(); err != nil {
-				return devmap.AdvancedResult{}, err
+		if supported, known := CapabilitySupported(status, q.Kind); known {
+			if !supported {
+				return devmap.AdvancedResult{}, fmt.Errorf("%w: %s", ErrSubcommandUnsupported, q.Kind)
 			}
-			return devmap.AdvancedResult{}, fmt.Errorf("%w: %s", ErrSubcommandUnsupported, q.Kind)
+		} else {
+			probe := probeSubcommand(ctx, client, args[0])
+			if !probe.supported {
+				// A cancelled or expired call never learned whether the
+				// subcommand exists; report that, not "unsupported".
+				if err := ctx.Err(); err != nil {
+					return devmap.AdvancedResult{}, err
+				}
+				return devmap.AdvancedResult{}, fmt.Errorf("%w: %s", ErrSubcommandUnsupported, q.Kind)
+			}
+			if !probe.hasDepth {
+				filtered.Depth = 0
+			}
+			if !probe.hasBudget {
+				filtered.Budget = 0
+			}
+			if !probe.hasLimit {
+				filtered.Limit = 0
+			}
+			args = Args(client.Root, filtered)
 		}
-		if !probe.hasDepth {
-			filtered.Depth = 0
-		}
-		if !probe.hasBudget {
-			filtered.Budget = 0
-		}
-		if !probe.hasLimit {
-			filtered.Limit = 0
-		}
-		args = Args(client.Root, filtered)
 	}
 	timeout := client.Timeout
 	if timeout <= 0 {

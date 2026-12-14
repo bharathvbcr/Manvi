@@ -137,8 +137,41 @@ else
   # artifact. darwin/amd64 runs under Rosetta on an arm64 runner.
   "dist/${out}" gusset-check
 fi
+
+case "${goos}/${goarch}" in
+  linux/amd64) desktop_triple=x86_64-unknown-linux-musl ;;
+  linux/arm64) desktop_triple=aarch64-unknown-linux-musl ;;
+  darwin/amd64) desktop_triple=x86_64-apple-darwin ;;
+  darwin/arm64) desktop_triple=aarch64-apple-darwin ;;
+  windows/amd64) desktop_triple=x86_64-pc-windows-msvc ;;
+esac
+desktop_out="manvi-desktop-${version}-${goos}-${goarch}"
+desktop_bin="manvi-desktop"
+if [[ "$goos" == windows ]]; then
+  desktop_out+=".exe"
+  desktop_bin+=".exe"
+fi
+if [[ "$goos" == darwin ]]; then
+  export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}"
+fi
+cargo build --manifest-path native/Cargo.toml --release --locked --target "$desktop_triple" -p manvi-desktop
+cp "native/target/${desktop_triple}/release/${desktop_bin}" "dist/${desktop_out}"
+test -s "dist/${desktop_out}"
+if [[ "$goos" == darwin ]]; then
+  minos="$(otool -l "dist/${desktop_out}" | awk '/LC_BUILD_VERSION/{f=1} f&&/minos/{print $2; exit}')"
+  echo "dist/${desktop_out}: minimum macOS ${minos:-unknown} (wanted ${MACOSX_DEPLOYMENT_TARGET})"
+  lowest="$(printf '%s\n%s\n' "${minos:-99}" "$MACOSX_DEPLOYMENT_TARGET" | sort -V | head -1)"
+  if [[ -z "$minos" || "$lowest" != "$minos" ]]; then
+    echo "dist/${desktop_out} requires macOS ${minos:-unknown}, newer than ${MACOSX_DEPLOYMENT_TARGET}" >&2
+    exit 1
+  fi
+fi
+"dist/${desktop_out}" probe >/dev/null
+
 if [[ -n "${GITHUB_ENV:-}" ]]; then
   printf 'artifact=%s\n' "$out" >> "$GITHUB_ENV"
   printf 'rust_triple=%s\n' "${rust_triple:-}" >> "$GITHUB_ENV"
+  printf 'desktop_artifact=%s\n' "$desktop_out" >> "$GITHUB_ENV"
+  printf 'desktop_rust_target=%s\n' "$desktop_triple" >> "$GITHUB_ENV"
 fi
-echo "built dist/${out}"
+echo "built dist/${out} and dist/${desktop_out}"

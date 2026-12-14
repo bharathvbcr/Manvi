@@ -416,10 +416,12 @@ manvi --version
 
 ### 2. Install companion DevCouncil components (recommended)
 
-MANVI works standalone, and degrades visibly when an external component is missing; installing the **Analysis suite** (`devmap`, `dcstore`, `dcverify`, `dcgrep`) enables code-graph navigation, crash-resilient task leases, diff rigor gates, and ignore-aware search:
+MANVI works standalone, and degrades visibly when an external component is missing; installing the **Analysis suite** (`devmap`, `dcstore`, `dcverify`, `dcgrep`) enables code-graph navigation, crash-resilient task leases, diff rigor gates, and ignore-aware search.
+
+> **Wire contract requirement:** MANVI requires **DevCouncil v2** analysis binaries (`devmap` host contract v2 and `dcverify` schema v2) built from the DevCouncil commit pinned in `scripts/module-pins.txt` (or a newer compatible v2 commit). Older v1 binaries are rejected fail-closed by `manvi doctor`, rigor checks, and code-graph queries.
 
 ```bash
-# If DevCouncil is cloned beside Manvi:
+# If DevCouncil is cloned beside Manvi (at scripts/module-pins.txt or newer v2 commit):
 bash scripts/install.sh --with-components
 
 # Or from DevCouncil directly:
