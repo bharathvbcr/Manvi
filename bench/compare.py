@@ -19,7 +19,7 @@ from mh.stats import (aligned_interaction, bootstrap_ci,
                       pass_counts_by_repeat, pearson_r, rates_of,
                       role_of, sensitivity_rows, sidak_alpha, usable_rows)
 from mh.pool import (arms_drift, contrast_conflicts, contrast_drift,
-                     merge_conflicts, pooled_drift, ragged_reps,
+                     merge_conflicts, pooled_drift, protocol_drift, ragged_reps,
                      rep_denominators, reps_of, seed_conflicts, seed_reuse,
                      unseeded_cells)
 from mh.runtime import is_starved_episode, is_unserved_episode
@@ -956,6 +956,214 @@ def stats_report(runs, allow_drift=False, coverage_trials=5000,
                    coverage_skip_reason, unserved_cells, ladder_shapes)
 
 
+def _finite_number(val):
+    """Return float(val) when finite (and not a bool), else None."""
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    x = float(val)
+    return x if math.isfinite(x) else None
+
+
+def load_baseline(path):
+    """Load and validate a committed compare.py JSON report used as a baseline."""
+    try:
+        with open(path) as f:
+            doc = json.load(f)
+    except (OSError, ValueError) as e:
+        raise ValueError(f"baseline {path!r} is unreadable: {e}")
+    if not isinstance(doc, dict):
+        raise ValueError(f"baseline {path!r} is a {type(doc).__name__}, not a JSON object")
+    cells = doc.get("cells")
+    if not isinstance(cells, dict):
+        raise ValueError(f"baseline {path!r} has no 'cells' object")
+    return doc
+
+
+def evaluate_regression_gate(report, baseline, max_drop=0.0, allow_drift=False):
+    """Evaluate a compare.py report against a baseline report, failing closed.
+
+    Every gated cell uses the per-cell pass rate and weighted bootstrap 95% CI
+    already computed in `report['cells']` (via `mh.stats.pass_counts_by_repeat`,
+    `rates_of`, `denominators_of`, and `bootstrap_ci`). A cell regresses beyond
+    `max_drop` when its upper 95% CI bound sits strictly below
+    `baseline_mean - max_drop` (i.e. `drop_ci_lo = baseline_mean - cur_hi > max_drop`).
+
+    Fails closed when:
+      - any cell has `n_unserved > 0` (distinct infrastructure refusal failure),
+      - protocol drift is detected without `allow_drift` (either contrast drift
+        within this run or baseline-vs-current cell protocol drift),
+      - any current cell is missing from the baseline (or no cells were scored),
+      - any gated cell has a non-finite current or baseline estimate, or
+      - any gated cell regresses beyond `max_drop`.
+    """
+    base_cells = baseline.get("cells") or {}
+    base_prov = baseline.get("provenance") or {}
+    cur_cells = report.get("cells") or {}
+    cur_prov = report.get("provenance") or {}
+
+    unserved = dict(report.get("unserved_cells") or {})
+    contrast_drifts = list(report.get("contrast_drift") or [])
+    baseline_drifts = []
+    missing_baseline = []
+    unmeasurable = []
+    regressed = []
+    cell_results = {}
+
+    eps = 1e-12
+    for key, cur in cur_cells.items():
+        if key not in base_cells or not isinstance(base_cells[key], dict):
+            missing_baseline.append(key)
+            cell_results[key] = {
+                "status": "missing_baseline",
+                "regressed": False,
+                "current_mean": _finite_number(cur.get("mean")),
+                "current_lo": _finite_number(cur.get("lo")),
+                "current_hi": _finite_number(cur.get("hi")),
+                "n_repeats": cur.get("n_repeats"),
+                "n_unserved": cur.get("n_unserved", 0),
+            }
+            continue
+
+        base = base_cells[key]
+        base_proto = (base_prov.get(key) or {}).get("protocol") if isinstance(base_prov, dict) else None
+        cur_proto = (cur_prov.get(key) or {}).get("protocol") if isinstance(cur_prov, dict) else None
+        cell_drift = []
+        if isinstance(base_proto, dict) and base_proto:
+            cell_drift = protocol_drift(base_proto, cur_proto)
+            if cell_drift:
+                baseline_drifts.append({"cell": key, "keys": cell_drift})
+
+        base_mean = _finite_number(base.get("mean"))
+        base_lo = _finite_number(base.get("lo"))
+        base_hi = _finite_number(base.get("hi"))
+        cur_mean = _finite_number(cur.get("mean"))
+        cur_lo = _finite_number(cur.get("lo"))
+        cur_hi = _finite_number(cur.get("hi"))
+        n_unserved = int(cur.get("n_unserved", 0) or 0)
+
+        if base_mean is None or cur_mean is None or cur_lo is None or cur_hi is None:
+            unmeasurable.append(key)
+            cell_results[key] = {
+                "status": "unmeasurable",
+                "regressed": False,
+                "baseline_mean": base_mean,
+                "baseline_lo": base_lo,
+                "baseline_hi": base_hi,
+                "current_mean": cur_mean,
+                "current_lo": cur_lo,
+                "current_hi": cur_hi,
+                "n_repeats": cur.get("n_repeats"),
+                "n_unserved": n_unserved,
+                "protocol_drift": cell_drift,
+            }
+            continue
+
+        drop = base_mean - cur_mean
+        drop_ci_lo = base_mean - cur_hi
+        drop_ci_hi = base_mean - cur_lo
+        threshold = base_mean - max_drop
+        is_regressed = bool(drop_ci_lo > max_drop + eps)
+
+        if n_unserved > 0:
+            status = "unserved"
+        elif is_regressed:
+            status = "regressed"
+            regressed.append(key)
+        else:
+            status = "pass"
+
+        cell_results[key] = {
+            "status": status,
+            "regressed": is_regressed,
+            "baseline_mean": base_mean,
+            "baseline_lo": base_lo,
+            "baseline_hi": base_hi,
+            "current_mean": cur_mean,
+            "current_lo": cur_lo,
+            "current_hi": cur_hi,
+            "drop": drop,
+            "drop_ci_lo": drop_ci_lo,
+            "drop_ci_hi": drop_ci_hi,
+            "max_drop": float(max_drop),
+            "threshold": threshold,
+            "n_repeats": cur.get("n_repeats"),
+            "n_unserved": n_unserved,
+            "protocol_drift": cell_drift,
+        }
+
+    has_drift = bool(contrast_drifts or baseline_drifts)
+    failure_reasons = []
+    if not cur_cells:
+        failure_reasons.append("no_cells")
+    if unserved:
+        failure_reasons.append("unserved_episodes")
+    if has_drift and not allow_drift:
+        failure_reasons.append("protocol_drift")
+    if missing_baseline:
+        failure_reasons.append("missing_baseline_cells")
+    if unmeasurable:
+        failure_reasons.append("unmeasurable_cells")
+    if regressed:
+        failure_reasons.append("regression")
+
+    return {
+        "passed": len(failure_reasons) == 0,
+        "max_drop": float(max_drop),
+        "allow_drift": bool(allow_drift),
+        "failure_reasons": failure_reasons,
+        "unserved_cells": unserved,
+        "protocol_drift": {
+            "contrast": contrast_drifts,
+            "baseline": baseline_drifts,
+        },
+        "protocol_drift_allowed": bool(allow_drift) and has_drift,
+        "missing_baseline_cells": missing_baseline,
+        "unmeasurable_cells": unmeasurable,
+        "regressed_cells": regressed,
+        "cells": cell_results,
+    }
+
+
+def _print_regression_gate(gate):
+    """Print human-readable regression gate table and verdict."""
+    print(f"\n## Regression gate  (max_drop={100 * gate['max_drop']:.1f}%)\n")
+    print(f"{'cell':<46} {'base':>6} {'curr [95% CI]':<24} {'drop':>7}  status")
+    print("-" * 102)
+    for key, c in gate["cells"].items():
+        base_s = (f"{100 * c['baseline_mean']:5.1f}%"
+                  if c.get("baseline_mean") is not None else "   n/a")
+        if c.get("current_mean") is not None and c.get("current_lo") is not None:
+            curr_s = _fmt_ci((c["current_mean"], c["current_lo"], c["current_hi"]))
+        else:
+            curr_s = "n/a"
+        drop_s = (f"{100 * c['drop']:+6.1f}%"
+                  if c.get("drop") is not None else "    n/a")
+        print(f"{key:<46} {base_s:>6} {curr_s:<24} {drop_s:>7}  {c['status'].upper()}")
+    if gate["unserved_cells"]:
+        total = sum(gate["unserved_cells"].values())
+        print(f"\n  INFRASTRUCTURE FAILURE: {total} unserved episode(s) across "
+              f"{len(gate['unserved_cells'])} cell(s) (provider refusal, not a "
+              f"measured pass-rate drop): "
+              + ", ".join(f"{k}={n}" for k, n in sorted(gate["unserved_cells"].items())))
+    if gate["protocol_drift"]["contrast"] or gate["protocol_drift"]["baseline"]:
+        tag = "WAIVED (--allow-drift)" if gate["protocol_drift_allowed"] else "BLOCKED"
+        print(f"\n  PROTOCOL DRIFT ({tag}):")
+        for item in gate["protocol_drift"]["contrast"]:
+            print(f"    contrast {item['contrast']}: {', '.join(item['keys'])}")
+        for item in gate["protocol_drift"]["baseline"]:
+            print(f"    baseline vs current {item['cell']}: {', '.join(item['keys'])}")
+    if gate["missing_baseline_cells"]:
+        print("\n  MISSING BASELINE CELLS: "
+              + ", ".join(gate["missing_baseline_cells"]))
+    if gate["unmeasurable_cells"]:
+        print("\n  UNMEASURABLE CELLS: "
+              + ", ".join(gate["unmeasurable_cells"]))
+    if gate["regressed_cells"]:
+        print("\n  REGRESSED CELLS: " + ", ".join(gate["regressed_cells"]))
+    verdict = "PASS" if gate["passed"] else f"FAIL ({', '.join(gate['failure_reasons'])})"
+    print(f"\n  verdict: {verdict}")
+
+
 def _refuse(err):
     """Print a cell-assembly refusal and exit 2. Never returns."""
     print("\n## REFUSED: these directories cannot be assembled into cells\n",
@@ -1009,7 +1217,33 @@ def main():
                          "An arm excluded from a reported grid must be declared in "
                          "the writeup -- silently dropping one is how a capped "
                          "sample gets presented as complete coverage.")
+    ap.add_argument("--baseline", default="", metavar="PATH",
+                    help="compare per-cell pass rates and weighted bootstrap CIs "
+                         "against a committed compare.py JSON report; records "
+                         "results under the top-level `regression_gate` section.")
+    ap.add_argument("--max-drop", type=float, default=0.0, metavar="FLOAT",
+                    help="maximum allowed pass-rate drop (fraction in [0.0, 1.0], "
+                         "default 0.0) before a statistically confirmed drop fails "
+                         "the regression gate.")
+    ap.add_argument("--fail-on-regression", action="store_true",
+                    help="exit 1 when the regression gate fails (confirmed drop "
+                         "beyond --max-drop, n_unserved > 0, protocol drift "
+                         "without --allow-drift, missing baseline cells, or empty "
+                         "results). Requires --baseline.")
     args = ap.parse_args()
+    if not math.isfinite(args.max_drop) or not (0.0 <= args.max_drop <= 1.0):
+        print("--max-drop must be a finite number in [0.0, 1.0]", file=sys.stderr)
+        raise SystemExit(2)
+    if args.fail_on_regression and not args.baseline:
+        print("--fail-on-regression requires --baseline <path>", file=sys.stderr)
+        raise SystemExit(2)
+    baseline = None
+    if args.baseline:
+        try:
+            baseline = load_baseline(args.baseline)
+        except ValueError as e:
+            print(f"error: {e}", file=sys.stderr)
+            raise SystemExit(2)
     tags = tuple(t.strip() for t in args.tag.split(",") if t.strip())
     try:
         runs = load(args.filter, tags, tuple(args.exclude))
@@ -1017,6 +1251,10 @@ def main():
         _refuse(e)
     if not runs:
         print("no results yet")
+        if args.fail_on_regression:
+            print("error: regression gate failed: no results found",
+                  file=sys.stderr)
+            raise SystemExit(1)
         return
     tasks = OrderedDict()
     for r in runs:
@@ -1074,6 +1312,13 @@ def main():
                                   if args.no_coverage_audit else None))
     except CellMergeError as e:
         _refuse(e)
+    gate = None
+    if baseline is not None:
+        gate = evaluate_regression_gate(
+            report, baseline, max_drop=args.max_drop,
+            allow_drift=args.allow_drift)
+        report["regression_gate"] = gate
+        _print_regression_gate(gate)
     if args.json_out:
         write_report(report, args.json_out)
         print(f"\nwrote {args.json_out}")
@@ -1088,6 +1333,16 @@ def main():
             print(f"\n## rendering figures into {outdir}\n")
         from_report(report, outdir,
                     source=os.path.basename(args.json_out) or None)
+    if args.fail_on_regression and gate is not None and not gate["passed"]:
+        if gate["unserved_cells"]:
+            total = sum(gate["unserved_cells"].values())
+            print(f"error: infrastructure failure — {total} unserved episode(s) "
+                  f"were refused by the provider ({gate['unserved_cells']}); "
+                  f"re-run once serving recovers", file=sys.stderr)
+        else:
+            print("error: regression gate failed ("
+                  + ", ".join(gate["failure_reasons"]) + ")", file=sys.stderr)
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
