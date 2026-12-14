@@ -141,23 +141,45 @@ func TestCredentialFDDocumentedAcrossHostDocs(t *testing.T) {
 	}
 }
 
-// TestGoModReplaceTargetsDocumentedForConsumers verifies that every local
-// replace directive in manvi/go.mod is documented beside Go build/embedding
-// instructions in README.md, docs/SERVE_HOST_PLANE.md, and
-// docs/COMPUTER_USE_FOUNDATIONS.md.
+// TestGoModReplaceTargetsDocumentedForConsumers verifies that the Go
+// build/embedding instructions in README.md, docs/SERVE_HOST_PLANE.md, and
+// docs/COMPUTER_USE_FOUNDATIONS.md match how manvi/go.mod resolves its
+// sibling modules. With local replace directives, every one is documented for
+// consumers to mirror. Without them (DevCouncil and gusset are required at
+// pinned pseudo-versions), no doc may still tell a consumer to add a replace
+// for a bharathvbcr module, and each names go.work as the local-checkout route.
 func TestGoModReplaceTargetsDocumentedForConsumers(t *testing.T) {
 	gomod := readDoc(t, filepath.Join(moduleRoot, "go.mod"))
 	re := regexp.MustCompile(`(?m)^replace\s+(\S+)\s+=>\s+(\S+)\s*$`)
 	matches := re.FindAllStringSubmatch(gomod, -1)
-	if len(matches) == 0 {
-		t.Fatal("manvi/go.mod has no replace directives; update or remove this doc-parity guard")
-	}
 
 	consumerDocs := []string{
 		"README.md",
 		filepath.Join("docs", "SERVE_HOST_PLANE.md"),
 		filepath.Join("docs", "COMPUTER_USE_FOUNDATIONS.md"),
 	}
+	if len(matches) == 0 {
+		for _, mod := range []string{
+			"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator",
+			"github.com/bharathvbcr/gusset",
+		} {
+			if !regexp.MustCompile(`(?m)^\s*(require\s+)?` + regexp.QuoteMeta(mod) + `\s+v\S+`).MatchString(gomod) {
+				t.Errorf("manvi/go.mod has no replace directives and does not require %s at a version", mod)
+			}
+		}
+		staleReplace := regexp.MustCompile(`(?m)^replace\s+github\.com/bharathvbcr/\S+\s+=>`)
+		for _, relPath := range consumerDocs {
+			doc := readDoc(t, filepath.Join(docRoot, relPath))
+			if loc := staleReplace.FindString(doc); loc != "" {
+				t.Errorf("%s still tells consumers to declare %q, but manvi/go.mod has no replace directives", relPath, loc)
+			}
+			if !strings.Contains(doc, "go.work") {
+				t.Errorf("%s does not name go.work as the way to build against local DevCouncil or gusset checkouts", relPath)
+			}
+		}
+		return
+	}
+
 	for _, relPath := range consumerDocs {
 		doc := readDoc(t, filepath.Join(docRoot, relPath))
 		for _, m := range matches {

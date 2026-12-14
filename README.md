@@ -391,21 +391,21 @@ Append-only compaction means warm requests reuse the cached KV prefix — **1.5s
 
 ### 1. Install `manvi`
 
-`manvi/go.mod` resolves `DevCouncil` and `gusset` from sibling checkouts via local `replace` directives (pinned in `scripts/module-pins.txt`), so building from source requires those sibling repositories beside `Manvi/`:
+`manvi/go.mod` requires `DevCouncil` and `gusset` at Go pseudo-versions naming the commits pinned in `scripts/module-pins.txt`, so the Go build resolves them through the module proxy and needs no sibling checkouts. The sibling checkouts `scripts/fetch-modules.sh` clones serve the Rust `crates/` symlinks, the gusset engine staticlib and the contracts mirror checks:
 
 ```bash
-# Option A: Install from a checkout with sibling DevCouncil and gusset checkouts
+# Option A: Install from a checkout
 git clone https://github.com/bharathvbcr/Manvi.git
 cd Manvi
-bash scripts/fetch-modules.sh              # clones pinned DevCouncil and gusset at ../DevCouncil and ../gusset
+bash scripts/fetch-modules.sh              # optional for the Go build: clones pinned DevCouncil and gusset at ../DevCouncil and ../gusset
 bash scripts/install.sh                    # or: bash scripts/install.sh --prefix ~/.local
 ```
 
-If you build or embed `github.com/bharathvbcr/Manvi/manvi` from your own Go module, keep sibling checkouts of `DevCouncil` and `gusset` and mirror `manvi/go.mod`'s `replace` directives in your consumer `go.mod` (adjusting relative paths to your module directory):
+If you build or embed `github.com/bharathvbcr/Manvi/manvi` from your own Go module, `go get` resolves `DevCouncil` and `gusset` at the versions `manvi/go.mod` requires; your `go.mod` needs no `replace` directives. To build against local `DevCouncil` or `gusset` checkouts instead, use a `go.work` file rather than a committed `replace` (Manvi's release checks refuse one), adjusting relative paths to your module directory:
 
-```go
-replace github.com/bharathvbcr/DevCouncil/backend/go_orchestrator => ../../DevCouncil/backend/go_orchestrator
-replace github.com/bharathvbcr/gusset => ../../gusset
+```bash
+go work init
+go work use . ../../DevCouncil/backend/go_orchestrator ../../gusset
 ```
 
 Ensure Go's bin directory (`"$(go env GOPATH)/bin"`, or `~/.local/bin` if `--prefix ~/.local`) is on `PATH`, then confirm:

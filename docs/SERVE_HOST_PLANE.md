@@ -246,18 +246,18 @@ if err := srv.Serve(ctx, stdin); err != nil {
 ```
 <!-- END GENERATED: go-embedding -->
 
-**Go module resolution (`replace` directives):** `manvi/go.mod` requires local
-sibling checkouts of `DevCouncil` and `gusset` (pinned in
-`scripts/module-pins.txt` and fetched beside `Manvi/` by
-`scripts/fetch-modules.sh`). Because Go ignores `replace` directives in
-dependent modules, a consumer Go module importing
-`github.com/bharathvbcr/Manvi/manvi/serve` must keep sibling checkouts of
-`DevCouncil` and `gusset` and declare matching `replace` rules in its own
-`go.mod` (adjusting the relative paths to its directory):
+**Go module resolution (no `replace` directives):** `manvi/go.mod` requires
+`DevCouncil` and `gusset` at Go pseudo-versions naming the commits pinned in
+`scripts/module-pins.txt`, so a consumer Go module importing
+`github.com/bharathvbcr/Manvi/manvi/serve` resolves them through the module
+proxy at the versions `manvi/go.mod` requires and declares no `replace`
+rules. To build against local `DevCouncil` or `gusset` checkouts, use a
+`go.work` file rather than a committed `replace` (Manvi's release checks
+refuse one), adjusting the relative paths to its directory:
 
-```go
-replace github.com/bharathvbcr/DevCouncil/backend/go_orchestrator => ../../DevCouncil/backend/go_orchestrator
-replace github.com/bharathvbcr/gusset => ../../gusset
+```bash
+go work init
+go work use . ../../DevCouncil/backend/go_orchestrator ../../gusset
 ```
 
 Replacing `policy.check.file` or `policy.check.command` changes the host's
