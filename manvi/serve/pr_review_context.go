@@ -51,6 +51,10 @@ type PRDevMapContext struct {
 	Clones PRDevMapContextPart `json:"clones"`
 	// Skeletons outline the files the reviewers were not shown in full.
 	Skeletons PRDevMapContextPart `json:"skeletons"`
+	// Slices reports the call-graph slices the caller supplied in
+	// devmap_slices: whether the reviewers were shown them, or the budget
+	// left them out. Absent when the caller supplied none.
+	Slices *PRDevMapContextPart `json:"slices,omitempty"`
 }
 
 type prCloneCopy struct {

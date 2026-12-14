@@ -3786,6 +3786,51 @@
                   ]
                 }
               }
+            },
+            "slices": {
+              "type": "object",
+              "required": false,
+              "omitempty": true,
+              "nullable": true,
+              "fields": {
+                "files": {
+                  "type": "integer",
+                  "required": true
+                },
+                "items": {
+                  "type": "object",
+                  "required": true,
+                  "fields": {
+                    "shown": {
+                      "type": "integer",
+                      "required": true
+                    },
+                    "total": {
+                      "type": "integer",
+                      "required": true
+                    }
+                  }
+                },
+                "queried": {
+                  "type": "integer",
+                  "required": true
+                },
+                "reason": {
+                  "type": "string",
+                  "required": false,
+                  "omitempty": true
+                },
+                "status": {
+                  "type": "string",
+                  "required": true,
+                  "enum": [
+                    "used",
+                    "skipped",
+                    "failed",
+                    "not_configured"
+                  ]
+                }
+              }
             }
           }
         },

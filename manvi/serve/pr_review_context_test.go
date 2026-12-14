@@ -169,6 +169,61 @@ func TestATightBudgetDropsDevMapContextBeforeTheDiff(t *testing.T) {
 	}
 }
 
+// Call-graph slices the caller sends are context, like DevMap's own: a tight
+// budget leaves them out, and says so, before it cuts any of the diff.
+func TestATightBudgetDropsCallerSlicesBeforeTheDiff(t *testing.T) {
+	root, base, head, _ := cloneRepo(t)
+	slices := []PRDevMapSlice{{Path: "a.go", ImpactedSymbols: []string{"Clamp"},
+		Snippet: "SLICE-CONTEXT " + strings.Repeat("caller context line\n", 1500)}}
+	review := func(ceiling int64) (Response, *[]recordedBedrockCall) {
+		t.Helper()
+		mod, calls := reviewModuleWith(t, nil)
+		return reviewRaw(t, mod, PRReviewParams{CheckoutPath: root, BaseSHA: base, HeadSHA: head, DevMapSlices: slices,
+			BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: ceiling}}), calls
+	}
+	result := func(resp Response) PRReviewResult {
+		t.Helper()
+		var res PRReviewResult
+		if err := json.Unmarshal(resp.Result, &res); err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+
+	const generous = int64(5_000_000_000)
+	resp, calls := review(generous)
+	if !resp.OK {
+		t.Fatalf("review refused at a generous ceiling: %+v", resp.Error)
+	}
+	if s := result(resp).DevMapContext.Slices; s == nil || s.Status != PRDevMapImpactUsed || s.Items != (PRImpactCount{Shown: 1, Total: 1}) {
+		t.Fatalf("slices = %+v, want the caller's slice used when the budget carries it", s)
+	}
+	if !strings.Contains(promptOf(t, calls), "SLICE-CONTEXT") {
+		t.Fatal("the caller's slice is missing from the prompt at a generous ceiling")
+	}
+
+	lo, hi := int64(1), generous
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		if r, _ := review(mid); r.OK {
+			hi = mid
+		} else {
+			lo = mid + 1
+		}
+	}
+	resp, calls = review(hi)
+	res := result(resp)
+	if !res.OK || len(res.FilesOmitted) != 0 {
+		t.Fatalf("at the tightest ceiling (%d) ok=%v omitted=%+v; want the whole diff reviewed", hi, res.OK, res.FilesOmitted)
+	}
+	if s := res.DevMapContext.Slices; s == nil || s.Status != PRDevMapImpactSkipped || s.Reason != prContextBudgetReason || s.Items != (PRImpactCount{Shown: 0, Total: 1}) {
+		t.Fatalf("slices = %+v, want the slice counted and left out for the budget", s)
+	}
+	if strings.Contains(promptOf(t, calls), "SLICE-CONTEXT") {
+		t.Fatal("a slice reached the prompt that the budget left out")
+	}
+}
+
 // A DevMap that cannot answer clones is reported as failed, never as a review
 // that found no copies.
 func TestPRReviewClonesFailureIsReportedNotSilent(t *testing.T) {

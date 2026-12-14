@@ -193,6 +193,9 @@ func (m *PRReviewModule) fitPRReviewToBudget(ctx context.Context, ledger *budget
 	if err != nil {
 		return scope, pctx, &Error{Code: ErrInternal, Message: fmt.Sprintf("read budget ledger: %v", err)}
 	}
+	if k := len(scope.Slices); k > 0 {
+		pctx.report.Slices = &PRDevMapContextPart{Status: PRDevMapImpactUsed, Files: k, Items: PRImpactCount{Shown: k, Total: k}}
+	}
 	available := ceiling - snap.SpentNanoUSD - snap.RetainedNanoUSD
 	n := int64(len(personas))
 	share := available / n
@@ -222,59 +225,64 @@ func (m *PRReviewModule) fitPRReviewToBudget(ctx context.Context, ledger *budget
 	for i := range personas {
 		given[i] = personas[i].MaxTokens
 	}
-	fitsWhole := func(c prContextView) bool {
+	fitsWhole := func(s prDiffScope, c prContextView) bool {
 		for i := range personas {
 			personas[i].MaxTokens = given[i]
 		}
 		if lowerOutputAllowances(personas, allowances, func() bool {
-			w, ok := worst(scope, c)
+			w, ok := worst(s, c)
 			return ok && w <= share
 		}) {
 			return true
 		}
-		w, ok := worst(scope, c)
+		w, ok := worst(s, c)
 		return ok && w <= share
 	}
-	if fitsWhole(pctx) {
+	if fitsWhole(scope, pctx) {
 		return scope, pctx, nil
 	}
 	// The code under review comes before context about it. Outlines of files
 	// already left out go first, then copies of the changed code, and the
-	// diff is cut only once neither is left. Cutting the diff first, as this
+	// diff is cut only once none of them is left. Cutting the diff first, as this
 	// used to, also fed itself: every file cut gained an outline in the
 	// prompt, which left less room for the diff, so on two benchmark pull
 	// requests reviewers with DevMap saw 5 files where reviewers without it
-	// saw 40 and 18.
-	lean := pctx
-	for _, drop := range []func(prContextView) prContextView{prContextView.withoutSkeletons, prContextView.withoutClones} {
-		lean = drop(lean)
-		if fitsWhole(lean) {
-			return scope, lean, nil
+	// saw 40 and 18. The caller's own call-graph slices are context too, and
+	// go last of the three, before any of the diff.
+	lean, leanScope := pctx, scope
+	for _, drop := range []func(prDiffScope, prContextView) (prDiffScope, prContextView){
+		func(s prDiffScope, c prContextView) (prDiffScope, prContextView) { return s, c.withoutSkeletons() },
+		func(s prDiffScope, c prContextView) (prDiffScope, prContextView) { return s, c.withoutClones() },
+		withoutSlices,
+	} {
+		leanScope, lean = drop(leanScope, lean)
+		if fitsWhole(leanScope, lean) {
+			return leanScope, lean, nil
 		}
 	}
-	full, _ = worst(scope, lean)
+	full, _ = worst(leanScope, lean)
 
 	// Largest diff, in whole steps, whose prompts all fit. The context left
 	// is the same for every cut, so one search settles it.
 	best := -1
-	lo, top := 0, len(scope.DiffText)/prReviewFitStep
+	lo, top := 0, len(leanScope.DiffText)/prReviewFitStep
 	for lo <= top {
 		mid := (lo + top) / 2
-		if w, ok := worst(scope.repacked(mid*prReviewFitStep), lean); ok && w <= share {
+		if w, ok := worst(leanScope.repacked(mid*prReviewFitStep), lean); ok && w <= share {
 			best, lo = mid*prReviewFitStep, mid+1
 		} else {
 			top = mid - 1
 		}
 	}
 	if best < minPRReviewFitDiffBytes {
-		least, _ := worst(scope.repacked(minPRReviewFitDiffBytes), lean)
+		least, _ := worst(leanScope.repacked(minPRReviewFitDiffBytes), lean)
 		return scope, pctx, &Error{Code: ErrBudgetExceeded, Message: fmt.Sprintf(
 			"budget ceiling %d nano-USD leaves %d for %d reviewer(s), %d each; a review of the smallest useful diff (%d bytes) needs about %d each, "+
 				"and the whole diff needs about %d each (%d in total), with every default output allowance lowered to %d tokens or its model's limit "+
-				"and DevMap's clones and outlines left out",
+				"and DevMap's clones, outlines and call-graph slices left out",
 			ceiling, max(available, 0), n, max(share, 0), minPRReviewFitDiffBytes, least, full, full*n, minPRReviewOutputTokens)}
 	}
-	return scope.repacked(best), lean, nil
+	return leanScope.repacked(best), lean, nil
 }
 
 // prContextBudgetReason is why the fit left a DevMap context part out.
@@ -309,4 +317,18 @@ func droppedForBudget(p PRDevMapContextPart) PRDevMapContextPart {
 	p.Reason = prContextBudgetReason
 	p.Items.Shown = 0
 	return p
+}
+
+// withoutSlices is the scope without the call-graph slices the caller sent,
+// and c's report saying the budget left them out.
+func withoutSlices(s prDiffScope, c prContextView) (prDiffScope, prContextView) {
+	if len(s.Slices) == 0 {
+		return s, c
+	}
+	s.Slices = nil
+	if c.report.Slices != nil {
+		dropped := droppedForBudget(*c.report.Slices)
+		c.report.Slices = &dropped
+	}
+	return s, c
 }
