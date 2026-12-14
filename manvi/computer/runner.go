@@ -100,6 +100,10 @@ func StartRun(ctx context.Context, opts RunOptions) (*Run, error) {
 	if err := attachNativeSession(ctx, &opts); err != nil {
 		return nil, err
 	}
+	if err := validateSessionReadOnlyTargets(opts.Program, opts.Session); err != nil {
+		return nil, err
+	}
+	opts.Session.ReadOnlyTargets = cloneReadOnlyTargets(opts.Session.ReadOnlyTargets)
 	initial, err := workflow.NewState(opts.Program, opts.Session.RunID, opts.Session.ID, opts.Session.Epoch)
 	if err != nil {
 		return nil, err
@@ -132,7 +136,11 @@ func attachNativeSession(ctx context.Context, opts *RunOptions) error {
 	if opts.Session.RunID == "" || opts.Session.Window.PID == 0 {
 		return errors.New("unattached native run requires run identity and target PID")
 	}
-	session, _, err := client.AttachFocusedReady(ctx, opts.Session.RunID, opts.Session.Window.PID, nil)
+	readOnly, err := ReadOnlyTargets(opts.Program, opts.Assisted)
+	if err != nil {
+		return err
+	}
+	session, _, err := client.AttachFocusedReady(ctx, opts.Session.RunID, opts.Session.Window.PID, readOnly)
 	if err != nil {
 		return err
 	}
@@ -380,6 +388,7 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 	var pending bool
 	var inputPending bool
 	var assistedUsed bool
+	var assistedPending bool
 	var reviewed [32]byte
 	var reviewedTakeover [32]byte
 	var keeper captureKeeper
@@ -676,6 +685,12 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 				continue
 			}
 			if result.human {
+				if result.actor == "model_recovery" {
+					assistedPending = false
+					if result.receipt != nil && result.receipt.Delivery != "not_sent" {
+						assistedUsed = true
+					}
+				}
 				if result.err != nil {
 					if errors.Is(result.err, context.DeadlineExceeded) || errors.Is(result.err, context.Canceled) {
 						fencePausedControl()
@@ -806,6 +821,10 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 					cancelWork = nil
 				}
 				pending = false
+				if assistedPending {
+					assistedUsed = true
+					assistedPending = false
+				}
 				session = updated
 				e := interruption("pause", "human takeover")
 				e.FailureCode = string(workflow.FailureHumanTakeover)
@@ -897,7 +916,6 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 						}
 						continue
 					}
-					assistedUsed = true
 					actor = "model_recovery"
 				}
 				pending = true
@@ -910,6 +928,7 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 					executionErr = err
 					continue
 				}
+				assistedPending = control.Kind == "assisted_action"
 				go func() {
 					fresh, freshErr := revalidateHumanAction(workCtx, opts, capturedSession, review)
 					err := freshErr
@@ -929,7 +948,7 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 					if err == nil {
 						err = workCtx.Err()
 					}
-					if err == nil && a.Effect == "change" {
+					if err == nil && (a.Effect == "change" || !fresh.allowlisted) {
 						a.ApprovalID, err = opts.Desktop.Approve(workCtx, capturedSession, a)
 					}
 					receipt := Receipt{ActionID: a.ActionID, Delivery: "not_sent"}

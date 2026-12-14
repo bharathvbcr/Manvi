@@ -22,7 +22,7 @@ Every request is `{id,op,session_id?,run_id?,epoch?,payload}`; replies are `{id,
 | Operation | Payload | Result |
 | --- | --- | --- |
 | `probe` | `{}` | Platform, architecture, permission/capability state; qualification remains `not_tested` |
-| `attach` | `{pid,window_id?,focus?:false,read_only_targets?:[Selector]}`; requires `run_id` | `{session_id,epoch,window}` |
+| `attach` | `{pid,window_id?,focus?:false,read_only_targets?:[Selector]}`; requires `run_id` | `{session_id,epoch,window,read_only_targets}` |
 | `observe` | `{}` | `Observation` |
 | `resolve` | `{observation_id,selector}` | `{target_id,node}` |
 | `resolve_target` | `{observation_id,selector}` | Tagged `{kind:"semantic",node}` or `{kind:"visual",visual}` |

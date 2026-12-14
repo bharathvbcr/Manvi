@@ -823,6 +823,45 @@ fn suspend_external_interaction(session: &mut Session, response: &Response) {
     }
 }
 
+fn finish_attach(
+    request: &Request,
+    value: Value,
+    sessions: &mut HashMap<String, Session>,
+    counter: &mut u64,
+) -> Result<Value> {
+    let window: Window = decode(value)?;
+    let attach: Attach = decode(request.payload.clone())?;
+    *counter += 1;
+    let id = format!("session-{}-{counter}", now_ms());
+    let run_id = request
+        .run_id
+        .clone()
+        .ok_or_else(|| error("run_required", "Missing run ID"))?;
+    let read_only_targets = attach.read_only_targets;
+    sessions.insert(
+        id.clone(),
+        Session {
+            run_id,
+            epoch: 1,
+            paused: false,
+            window: window.clone(),
+            observation: None,
+            input_stamp: None,
+            visual_targets: HashMap::new(),
+            read_only_targets: read_only_targets.clone(),
+            approvals: HashMap::new(),
+            actions: HashMap::new(),
+            pending: None,
+        },
+    );
+    Ok(json!({
+        "session_id": id,
+        "epoch": 1,
+        "window": window,
+        "read_only_targets": read_only_targets
+    }))
+}
+
 fn completed(
     mut operation: Pending,
     result: Result<Value>,
@@ -838,31 +877,7 @@ fn completed(
     let result = (|| -> Result<Value> {
         let value = result?;
         if request.op == "attach" {
-            let window: Window = decode(value)?;
-            let attach: Attach = decode(request.payload.clone())?;
-            *counter += 1;
-            let id = format!("session-{}-{counter}", now_ms());
-            let run_id = request
-                .run_id
-                .clone()
-                .ok_or_else(|| error("run_required", "Missing run ID"))?;
-            sessions.insert(
-                id.clone(),
-                Session {
-                    run_id,
-                    epoch: 1,
-                    paused: false,
-                    window: window.clone(),
-                    observation: None,
-                    input_stamp: None,
-                    visual_targets: HashMap::new(),
-                    read_only_targets: attach.read_only_targets,
-                    approvals: HashMap::new(),
-                    actions: HashMap::new(),
-                    pending: None,
-                },
-            );
-            return Ok(json!({"session_id":id,"epoch":1,"window":window}));
+            return finish_attach(&request, value, sessions, counter);
         }
         if let Some(id) = &request.session_id {
             let session = sessions
@@ -1953,5 +1968,76 @@ mod tests {
 
         // Clean up remaining helper processes.
         pending.clear();
+    }
+
+    #[test]
+    fn attach_response_reflects_active_read_only_targets() {
+        let window = Window {
+            pid: 42,
+            window_id: 7,
+            title: "Bank".into(),
+            process_identity: "bank-proc".into(),
+            bounds: desktop_core::Bounds {
+                x: 0.0,
+                y: 0.0,
+                width: 800.0,
+                height: 600.0,
+            },
+            foreground: true,
+            scale: 2.0,
+        };
+        let window_val = serde_json::to_value(&window).unwrap();
+        let mut sessions = HashMap::new();
+        let mut counter = 0;
+
+        let populated_req = Request {
+            id: "attach-1".into(),
+            op: "attach".into(),
+            session_id: None,
+            run_id: Some("run-1".into()),
+            epoch: None,
+            payload: json!({
+                "pid": 42,
+                "focus": true,
+                "read_only_targets": [
+                    {"role": "button", "name": "Search"},
+                    {"identifier": "back_btn", "ancestor_name": "Toolbar"}
+                ]
+            }),
+        };
+        let resp = finish_attach(
+            &populated_req,
+            window_val.clone(),
+            &mut sessions,
+            &mut counter,
+        )
+        .unwrap();
+        let sid = resp["session_id"].as_str().unwrap();
+        assert_eq!(resp["epoch"], 1);
+        let reflected: Vec<Selector> =
+            serde_json::from_value(resp["read_only_targets"].clone()).unwrap();
+        assert_eq!(reflected.len(), 2);
+        assert_eq!(reflected[0].role.as_deref(), Some("button"));
+        assert_eq!(reflected[0].name.as_deref(), Some("Search"));
+        assert_eq!(reflected[1].identifier.as_deref(), Some("back_btn"));
+        assert_eq!(reflected[1].ancestor_name.as_deref(), Some("Toolbar"));
+        assert_eq!(sessions[sid].read_only_targets.len(), 2);
+
+        let empty_req = Request {
+            id: "attach-2".into(),
+            op: "attach".into(),
+            session_id: None,
+            run_id: Some("run-2".into()),
+            epoch: None,
+            payload: json!({
+                "pid": 42,
+                "read_only_targets": []
+            }),
+        };
+        let empty_resp =
+            finish_attach(&empty_req, window_val, &mut sessions, &mut counter).unwrap();
+        let empty_reflected: Vec<Selector> =
+            serde_json::from_value(empty_resp["read_only_targets"].clone()).unwrap();
+        assert!(empty_reflected.is_empty());
     }
 }

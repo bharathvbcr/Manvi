@@ -48,6 +48,7 @@ func (d *humanAdmissionDesktop) Observe(ctx context.Context, s Session) (Observa
 func (d *humanAdmissionDesktop) Focus(_ context.Context, s Session) (Session, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.approvals = nil
 	d.focuses++
 	d.baseline = nil
 	if d.mutatePrivateOnFocus {
@@ -69,18 +70,26 @@ func (d *humanAdmissionDesktop) Control(ctx context.Context, s Session, op strin
 	d.mu.Unlock()
 	return updated, err
 }
-func (d *humanAdmissionDesktop) Approve(_ context.Context, _ Session, a Action) (string, error) {
+func (d *humanAdmissionDesktop) Approve(_ context.Context, s Session, a Action) (string, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.grants++
 	d.approved = ownedAction(a)
-	return "fixture-only-grant", nil
+	if d.approvals == nil {
+		d.approvals = map[string]testApprovalBinding{}
+	}
+	const grantID = "fixture-only-grant"
+	d.approvals[grantID] = makeTestApprovalBinding(s, a)
+	return grantID, nil
 }
-func (d *humanAdmissionDesktop) HumanAct(_ context.Context, _ Session, a Action) (Receipt, error) {
+func (d *humanAdmissionDesktop) HumanAct(_ context.Context, s Session, a Action) (Receipt, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.humanAttempts++
 	d.dispatched = ownedAction(a)
+	if err := d.checkAdmissionLocked(s, a); err != nil {
+		return Receipt{ActionID: a.ActionID, Delivery: "not_sent"}, err
+	}
 	if d.interfereAtDispatch {
 		d.hid++
 	}

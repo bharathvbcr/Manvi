@@ -63,6 +63,7 @@ type humanActionReview struct {
 type humanRevalidation struct {
 	observation *Observation
 	targetID    string
+	allowlisted bool
 }
 
 func reviewHumanAction(c Control, o *Observation, fingerprint [32]byte) (humanActionReview, error) {
@@ -168,5 +169,6 @@ func revalidateHumanAction(ctx context.Context, opts RunOptions, session Session
 	if matches != 1 {
 		return result, errors.New("human action target identity became ambiguous")
 	}
+	result.allowlisted = targetAllowlisted(raw.Nodes, session.ReadOnlyTargets, result.targetID)
 	return result, ctx.Err()
 }

@@ -12,14 +12,68 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
 )
 
+type testApprovalBinding struct {
+	sessionID     string
+	runID         string
+	epoch         uint64
+	actionID      string
+	observationID string
+	targetID      string
+	kind          string
+	effect        string
+	recoveryScope string
+	hasText       bool
+	text          string
+	hasX          bool
+	x             float64
+	hasY          bool
+	y             float64
+	hasScrollY    bool
+	scrollY       int32
+}
+
+func makeTestApprovalBinding(s Session, a Action) testApprovalBinding {
+	b := testApprovalBinding{
+		sessionID:     s.ID,
+		runID:         s.RunID,
+		epoch:         s.Epoch,
+		actionID:      a.ActionID,
+		observationID: a.ObservationID,
+		targetID:      a.TargetID,
+		kind:          a.Kind,
+		effect:        a.Effect,
+		recoveryScope: a.RecoveryScope,
+	}
+	if a.Text != nil {
+		b.hasText = true
+		b.text = *a.Text
+	}
+	if a.X != nil {
+		b.hasX = true
+		b.x = *a.X
+	}
+	if a.Y != nil {
+		b.hasY = true
+		b.y = *a.Y
+	}
+	if a.ScrollY != nil {
+		b.hasScrollY = true
+		b.scrollY = *a.ScrollY
+	}
+	return b
+}
+
 type testDesktop struct {
-	mu          sync.Mutex
-	observation Observation
-	acts        int
-	block       bool
-	entered     chan struct{}
-	paused      bool
-	captures    uint64
+	mu            sync.Mutex
+	observation   Observation
+	acts          int
+	block         bool
+	entered       chan struct{}
+	paused        bool
+	captures      uint64
+	enforcePolicy bool
+	approvalSeq   uint64
+	approvals     map[string]testApprovalBinding
 }
 
 func (d *testDesktop) Observe(ctx context.Context, s Session) (Observation, error) {
@@ -28,6 +82,7 @@ func (d *testDesktop) Observe(ctx context.Context, s Session) (Observation, erro
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.approvals = nil
 	o := ownedObservation(d.observation)
 	d.captures++
 	o.ID = fmt.Sprintf("test-observation-%d", d.captures)
@@ -44,8 +99,31 @@ func (d *testDesktop) Resolve(_ context.Context, _ Session, _ string, selector S
 	}
 	return Node{}, &BrokerError{Code: "target_missing", Delivery: "not_sent"}
 }
-func (d *testDesktop) Act(ctx context.Context, _ Session, a Action) (Receipt, error) {
+func (d *testDesktop) checkAdmissionLocked(s Session, a Action) error {
+	needsApproval := a.Effect == "change"
+	if !needsApproval && (d.enforcePolicy || s.ReadOnlyTargets != nil) {
+		needsApproval = !targetAllowlisted(d.observation.Nodes, s.ReadOnlyTargets, a.TargetID)
+	}
+	if !needsApproval {
+		return nil
+	}
+	binding, ok := d.approvals[a.ApprovalID]
+	delete(d.approvals, a.ApprovalID)
+	if !ok || a.ApprovalID == "" || binding != makeTestApprovalBinding(s, a) {
+		return &BrokerError{
+			Code:     "approval_required",
+			Message:  "A single-use approval for this exact action is required",
+			Delivery: "not_sent",
+		}
+	}
+	return nil
+}
+func (d *testDesktop) Act(ctx context.Context, s Session, a Action) (Receipt, error) {
 	d.mu.Lock()
+	if err := d.checkAdmissionLocked(s, a); err != nil {
+		d.mu.Unlock()
+		return Receipt{ActionID: a.ActionID, Delivery: "not_sent"}, err
+	}
 	d.acts++
 	block := d.block
 	entered := d.entered
@@ -62,12 +140,21 @@ func (d *testDesktop) Act(ctx context.Context, _ Session, a Action) (Receipt, er
 	}
 	return Receipt{ActionID: a.ActionID, Delivery: "sent"}, nil
 }
-func (d *testDesktop) Approve(_ context.Context, _ Session, _ Action) (string, error) {
-	return "approval", nil
+func (d *testDesktop) Approve(_ context.Context, s Session, a Action) (string, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.approvals == nil {
+		d.approvals = map[string]testApprovalBinding{}
+	}
+	d.approvalSeq++
+	id := fmt.Sprintf("approval-%d", d.approvalSeq)
+	d.approvals[id] = makeTestApprovalBinding(s, a)
+	return id, nil
 }
 func (d *testDesktop) Control(_ context.Context, s Session, op string) (Session, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.approvals = nil
 	d.paused = op == "pause"
 	s.Epoch++
 	return s, nil
@@ -78,6 +165,7 @@ func (d *testDesktop) Resume(_ context.Context, s Session, _ string) (Session, e
 	if !d.paused {
 		return s, errors.New("not paused")
 	}
+	d.approvals = nil
 	d.paused = false
 	s.Epoch++
 	return s, nil
@@ -86,7 +174,12 @@ func (d *testDesktop) HumanAct(ctx context.Context, s Session, a Action) (Receip
 	return d.Act(ctx, s, a)
 }
 
-func (d *testDesktop) Focus(_ context.Context, s Session) (Session, error) { return s, nil }
+func (d *testDesktop) Focus(_ context.Context, s Session) (Session, error) {
+	d.mu.Lock()
+	d.approvals = nil
+	d.mu.Unlock()
+	return s, nil
+}
 
 func runFixture(t *testing.T, change bool) (RunOptions, *testDesktop) {
 	t.Helper()
@@ -106,8 +199,12 @@ func runFixture(t *testing.T, change bool) (RunOptions, *testDesktop) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	d := &testDesktop{observation: o}
-	return RunOptions{Program: p, Desktop: d, Session: Session{ID: "session", RunID: "run", Epoch: 1, Window: o.Window}}, d
+	readOnly, err := ReadOnlyTargets(p, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := &testDesktop{observation: o, enforcePolicy: true}
+	return RunOptions{Program: p, Desktop: d, Session: Session{ID: "session", RunID: "run", Epoch: 1, Window: o.Window, ReadOnlyTargets: readOnly}}, d
 }
 
 func TestRunnerCompletesWithFreshObservationAndNoModel(t *testing.T) {

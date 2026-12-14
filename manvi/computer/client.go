@@ -104,10 +104,11 @@ type Selector struct {
 	AncestorName string                 `json:"ancestor_name,omitempty"`
 }
 type Session struct {
-	ID     string `json:"session_id"`
-	RunID  string `json:"run_id"`
-	Epoch  uint64 `json:"epoch"`
-	Window Window `json:"window"`
+	ID              string     `json:"session_id"`
+	RunID           string     `json:"run_id"`
+	Epoch           uint64     `json:"epoch"`
+	Window          Window     `json:"window"`
+	ReadOnlyTargets []Selector `json:"read_only_targets,omitempty"`
 }
 type Action struct {
 	ActionID      string   `json:"action_id"`
