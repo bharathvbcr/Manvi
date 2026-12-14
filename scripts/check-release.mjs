@@ -38,6 +38,8 @@ const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..
 
 export const NOTES_LIMIT = 100_000;
 
+export const BINARIES = Object.freeze(["manvi", "manvi-desktop"]);
+
 export const TARGETS = Object.freeze([
   "darwin-amd64",
   "darwin-arm64",
@@ -70,12 +72,13 @@ export function parseTag(tag) {
  *
  * @param {string} tag
  * @param {string} target
- * @param {{ unsigned?: boolean }} [opts]
+ * @param {{ unsigned?: boolean, name?: string }} [opts]
  * @returns {string}
  */
 export function binaryName(tag, target, opts = {}) {
   const os = target.split("-")[0];
-  let name = `manvi-${tag}-${target}`;
+  const prefix = opts.name ?? "manvi";
+  let name = `${prefix}-${tag}-${target}`;
   if (opts.unsigned && os === "darwin") name += "-UNSIGNED";
   if (os === "windows") name += ".exe";
   return name;
@@ -95,7 +98,7 @@ export function sbomName(binary) {
  * @returns {string[]}
  */
 export function expectedBinaries(tag, opts = {}) {
-  return TARGETS.map((target) => binaryName(tag, target, opts));
+  return BINARIES.flatMap((name) => TARGETS.map((target) => binaryName(tag, target, { ...opts, name })));
 }
 
 /**
@@ -281,18 +284,35 @@ export function parsePins(pins) {
 }
 
 /**
+ * @param {string} text
+ * @returns {Record<string, string>}
+ */
+function parseToolVersions(text) {
+  /** @type {Record<string, string>} */
+  const out = {};
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith("#")) continue;
+    const eq = line.indexOf("=");
+    if (eq > 0) out[line.slice(0, eq).trim()] = line.slice(eq + 1).trim();
+  }
+  return out;
+}
+
+/**
  * @param {{
  *   releaseYaml: string,
  *   verifyYaml: string,
  *   publishScript: string,
  *   buildScript: string,
+ *   toolVersionsEnv?: string,
  * }} sources
  * @returns {string[]}
  */
 export function workflowProblems(sources) {
   /** @type {string[]} */
   const errors = [];
-  const { releaseYaml, verifyYaml, publishScript, buildScript } = sources;
+  const { releaseYaml, verifyYaml, publishScript, buildScript, toolVersionsEnv } = sources;
   if (!publishScript.includes("--notes-file") || !publishScript.includes("docs/releases/")) {
     errors.push("release publish does not read docs/releases/ via --notes-file");
   }
@@ -328,8 +348,30 @@ export function workflowProblems(sources) {
   if ((releaseYaml.match(/scripts\/fetch-modules\.sh/g) ?? []).length < 2) {
     errors.push("release.yml does not fetch module replacements in both the build and the publish job");
   }
-  if (!/RUST_TOOLCHAIN:\s*"?\d+\.\d+/.test(releaseYaml) || /(--default-toolchain|default|install)\s+stable\b/.test(releaseYaml)) {
+  const rustMatch = /^\s*RUST_TOOLCHAIN:\s*"?([^"\s#]+)"?/m.exec(releaseYaml);
+  if (!rustMatch || !/^\d+\.\d+/.test(rustMatch[1]) || /(--default-toolchain|default|install)\s+stable\b/.test(releaseYaml)) {
     errors.push("release.yml does not pin the Rust toolchain to an exact version");
+  }
+  if (toolVersionsEnv !== undefined) {
+    const tv = parseToolVersions(toolVersionsEnv);
+    if (!tv.RUST_TOOLCHAIN) {
+      errors.push("scripts/tool-versions.env is missing RUST_TOOLCHAIN");
+    } else if (rustMatch && rustMatch[1] !== tv.RUST_TOOLCHAIN) {
+      errors.push(`release.yml RUST_TOOLCHAIN (${rustMatch[1]}) does not match scripts/tool-versions.env (${tv.RUST_TOOLCHAIN})`);
+    }
+    const releaseNoComments = releaseYaml.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
+    const nodeVersions = [...releaseNoComments.matchAll(/node-version:\s*"?([^"\s#]+)"?/g)].map((m) => m[1]);
+    if (!tv.NODE_VERSION) {
+      errors.push("scripts/tool-versions.env is missing NODE_VERSION");
+    } else if (nodeVersions.length === 0) {
+      errors.push("release.yml does not pin node-version");
+    } else {
+      for (const nv of nodeVersions) {
+        if (nv !== tv.NODE_VERSION) {
+          errors.push(`release.yml node-version (${nv}) does not match scripts/tool-versions.env (${tv.NODE_VERSION})`);
+        }
+      }
+    }
   }
   // A run script is its own line plus the lines indented deeper than it.
   const lines = releaseYaml.split("\n");
@@ -362,6 +404,9 @@ export function workflowProblems(sources) {
   }
   if (!buildScript.includes("stampedVersion")) {
     errors.push("release build does not stamp main.stampedVersion");
+  }
+  if (!buildScript.includes("manvi-desktop")) {
+    errors.push("release build does not build manvi-desktop");
   }
   return errors;
 }
@@ -722,6 +767,7 @@ export function main(argv = process.argv.slice(2)) {
         verifyYaml: readFileSync(path.join(root, ".github", "workflows", "verify.yml"), "utf8"),
         publishScript: readFileSync(path.join(root, "scripts", "release-publish.sh"), "utf8"),
         buildScript: readFileSync(path.join(root, "scripts", "release-build.sh"), "utf8"),
+        toolVersionsEnv: readFileSync(path.join(root, "scripts", "tool-versions.env"), "utf8"),
       }),
     );
   } catch (err) {

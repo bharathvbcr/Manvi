@@ -50,7 +50,7 @@ permissions:
 
 env:
   # One Rust, the same on every runner and every re-run, so a release can be
-  # rebuilt. Keep in step with verify.yml (docs/VERIFICATION_AND_PARITY.md).
+  # rebuilt. Keep in step with scripts/tool-versions.env and verify.yml.
   RUST_TOOLCHAIN: "1.100.0"
 
 concurrency:
@@ -118,24 +118,29 @@ jobs:
             goarch: amd64
             runner: macos-15
             rust_target: x86_64-apple-darwin
+            desktop_rust_target: x86_64-apple-darwin
           - goos: darwin
             goarch: arm64
             runner: macos-15
             rust_target: aarch64-apple-darwin
+            desktop_rust_target: aarch64-apple-darwin
           - goos: linux
             goarch: amd64
             runner: ubuntu-latest
             rust_target: x86_64-unknown-linux-musl
+            desktop_rust_target: x86_64-unknown-linux-musl
           - goos: linux
             goarch: arm64
             runner: ubuntu-24.04-arm
             rust_target: aarch64-unknown-linux-musl
-          # No engine on Windows (gusset is unix-only): CGO_ENABLED=0, so no
-          # Rust target either.
+            desktop_rust_target: aarch64-unknown-linux-musl
+          # No Gusset engine on Windows (gusset is unix-only): manvi CLI uses
+          # CGO_ENABLED=0, while manvi-desktop builds with Rust (msvc).
           - goos: windows
             goarch: amd64
             runner: windows-latest
             rust_target: ""
+            desktop_rust_target: x86_64-pc-windows-msvc
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -144,8 +149,7 @@ jobs:
       - name: Module replacements
         run: bash scripts/fetch-modules.sh
 
-      # Node runs scripts/check-release.mjs. The same version as verify.yml,
-      # not whatever the runner image ships today.
+      # Node runs scripts/check-release.mjs. Keep in step with scripts/tool-versions.env.
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22.22.2
@@ -158,12 +162,13 @@ jobs:
       # No third-party action for Rust, as in verify.yml. rustup is on every
       # runner image used here. If an image ever lacks it the job stops with a
       # message; nothing is downloaded and piped into a shell. The toolchain is
-      # RUST_TOOLCHAIN above, never a floating channel. Windows builds without
-      # cgo and has no Rust to install.
+      # RUST_TOOLCHAIN above (matched to scripts/tool-versions.env), never a
+      # floating channel. All platforms need Rust for manvi-desktop; unix
+      # platforms also build the Gusset engine.
       - name: Rust toolchain
-        if: matrix.goos != 'windows'
         env:
           RUST_TARGET: ${{ matrix.rust_target }}
+          DESKTOP_RUST_TARGET: ${{ matrix.desktop_rust_target }}
         run: |
           if ! command -v rustup >/dev/null 2>&1; then
             echo "rustup is not on this runner image. Use an image that ships it; the release does not install it from the network." >&2
@@ -171,7 +176,12 @@ jobs:
           fi
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
           rustup default "$RUST_TOOLCHAIN"
-          rustup target add "$RUST_TARGET"
+          if [[ -n "$RUST_TARGET" ]]; then
+            rustup target add "$RUST_TARGET"
+          fi
+          if [[ -n "$DESKTOP_RUST_TARGET" && "$DESKTOP_RUST_TARGET" != "$RUST_TARGET" ]]; then
+            rustup target add "$DESKTOP_RUST_TARGET"
+          fi
           rustc --version
 
       - name: musl-gcc
@@ -188,8 +198,8 @@ jobs:
         run: bash scripts/release-build.sh
 
       # Sign and notarize in place, then write the SBOM, so the SBOM's digest
-      # is that of the file that ships. An unsigned dispatch run renames the
-      # file to ...-UNSIGNED and updates $artifact.
+      # is that of the file that ships. An unsigned dispatch run renames each
+      # file to ...-UNSIGNED and updates $artifact / $desktop_artifact.
       - name: Sign and notarize (macOS)
         if: matrix.goos == 'darwin'
         env:
@@ -200,7 +210,9 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
-        run: bash scripts/release-sign-macos.sh sign "dist/$artifact"
+        run: |
+          bash scripts/release-sign-macos.sh sign "dist/$artifact" artifact
+          bash scripts/release-sign-macos.sh sign "dist/$desktop_artifact" desktop_artifact
 
       - name: SBOM
         env:
@@ -213,6 +225,8 @@ jobs:
           path: |
             dist/${{ env.artifact }}
             dist/${{ env.artifact }}.sbom.cdx.json
+            dist/${{ env.desktop_artifact }}
+            dist/${{ env.desktop_artifact }}.sbom.cdx.json
           if-no-files-found: error
           retention-days: 14
 
@@ -236,6 +250,7 @@ jobs:
       - name: Module replacements
         run: bash scripts/fetch-modules.sh
 
+      # Keep in step with scripts/tool-versions.env.
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22.22.2

@@ -11,9 +11,12 @@ None of the workflows below has been run on GitHub yet. They are validated with 
 | `manvi-<tag>-darwin-amd64`, `-darwin-arm64` | Signed with a Developer ID certificate and notarized. Gusset engine linked. |
 | `manvi-<tag>-linux-amd64`, `-linux-arm64` | Fully static (musl). Gusset engine linked. |
 | `manvi-<tag>-windows-amd64.exe` | Built `CGO_ENABLED=0`: **no Gusset engine**. Not Authenticode-signed. |
-| `<binary>.sbom.cdx.json` | One CycloneDX 1.5 SBOM per binary. |
+| `manvi-desktop-<tag>-darwin-amd64`, `-darwin-arm64` | Desktop broker (Rust). Signed with a Developer ID certificate and notarized. |
+| `manvi-desktop-<tag>-linux-amd64`, `-linux-arm64` | Desktop broker (Rust, musl). |
+| `manvi-desktop-<tag>-windows-amd64.exe` | Desktop broker (Rust). Not Authenticode-signed. |
+| `<binary>.sbom.cdx.json` | One CycloneDX 1.5 SBOM per binary (`manvi` and `manvi-desktop`). |
 | `SHA256SUMS` | SHA-256 of every binary and every SBOM, for `shasum -c`. |
-| `PROVENANCE.json` | Commit, run, verify run, module pins, toolchain, digests. A record, not a signature. |
+| `PROVENANCE.json` | Commit, run, verify run, module pins, toolchain (Go, Rust, Node), digests. A record, not a signature. |
 
 ### Windows
 

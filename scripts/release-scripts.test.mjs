@@ -118,6 +118,18 @@ describe("release-sign-macos.sh", () => {
     assert.equal(readFileSync(envFile, "utf8"), "artifact=manvi-v0.0.1-darwin-arm64-UNSIGNED\n");
   });
 
+  it("sign with allow_unsigned updates desktop_artifact when named as the env var", () => {
+    const dir = temp("manvi-sign-desktop-");
+    const file = path.join(dir, "manvi-desktop-v0.0.1-darwin-arm64");
+    const envFile = path.join(dir, "env");
+    writeFileSync(file, "binary");
+    const result = sign(["sign", file, "desktop_artifact"], { ALLOW_UNSIGNED: "true", GITHUB_ENV: envFile });
+    assert.equal(result.status, 0, result.stderr);
+    assert.ok(!existsSync(file));
+    assert.ok(existsSync(`${file}-UNSIGNED`));
+    assert.equal(readFileSync(envFile, "utf8"), "desktop_artifact=manvi-desktop-v0.0.1-darwin-arm64-UNSIGNED\n");
+  });
+
   it("rejects an unknown subcommand", () => {
     assert.equal(sign(["frobnicate"]).status, 2);
   });
