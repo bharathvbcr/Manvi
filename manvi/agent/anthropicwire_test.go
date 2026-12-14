@@ -14,6 +14,8 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/adaptertest"
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
+	"github.com/bharathvbcr/Manvi/manvi/llm/gemini"
+	"github.com/bharathvbcr/Manvi/manvi/llm/openaicompat"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
@@ -150,5 +152,130 @@ func TestAnEmptySuccessfulResultGoesBackWithoutContent(t *testing.T) {
 	}
 	if !strings.Contains(reqs[1], `{"type":"tool_result","tool_use_id":"toolu_A"}`) {
 		t.Errorf("empty tool result was not a bare tool_result:\n%s", reqs[1])
+	}
+}
+
+const geminiWireToolCall = `event: interaction.created
+data: {"event_type":"interaction.created","interaction":{"status":"in_progress"}}
+
+event: step.start
+data: {"event_type":"step.start","step":{"type":"function_call","id":"fc_A","name":"echo"}}
+
+event: step.delta
+data: {"event_type":"step.delta","step":{"type":"function_call","id":"fc_A","name":"echo","arguments":{"v":1}}}
+
+event: interaction.completed
+data: {"event_type":"interaction.completed","interaction":{"status":"requires_action","usage":{"total_input_tokens":10,"total_output_tokens":5}}}
+
+event: done
+data: [DONE]
+
+`
+
+const geminiWireAnswer = `event: interaction.created
+data: {"event_type":"interaction.created","interaction":{"status":"in_progress"}}
+
+event: step.delta
+data: {"event_type":"step.delta","step":{"type":"model_output","content":[{"type":"text","text":"ok"}]}}
+
+event: interaction.completed
+data: {"event_type":"interaction.completed","interaction":{"status":"completed","usage":{"total_input_tokens":10,"total_output_tokens":2}}}
+
+event: done
+data: [DONE]
+
+`
+
+const openaiWireToolCall = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_A\",\"type\":\"function\",\"function\":{\"name\":\"echo\",\"arguments\":\"{\\\"v\\\":1}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+
+const openaiWireAnswer = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+
+func TestToolErrorWireEncodingAcrossAdapters(t *testing.T) {
+	adapters := []struct {
+		name        string
+		model       string
+		newProvider func(url string) llm.Provider
+		bodies      []string
+		wantEmpty   string
+		wantText    string
+	}{
+		{
+			name:  "anthropic",
+			model: "claude-opus-5-5",
+			newProvider: func(url string) llm.Provider {
+				return anthropic.New(url, adaptertest.Secret("sk-FIXTURE-not-a-real-key"))
+			},
+			bodies: []string{
+				wireStart + wireToolCall(0, "toolu_A", "echo", `"{\"v\":1}"`, true) + wireFinish("tool_use"),
+				wireStart + wireAnswer + wireFinish("end_turn"),
+			},
+			wantEmpty: `"content":[{"type":"text","text":"(no output)"}],"is_error":true`,
+			wantText:  `"content":[{"type":"text","text":"boom"}],"is_error":true`,
+		},
+		{
+			name:  "gemini",
+			model: "gemini-3.7-flash",
+			newProvider: func(url string) llm.Provider {
+				return gemini.New(url, adaptertest.Secret("gemini-test-key-value"))
+			},
+			bodies:    []string{geminiWireToolCall, geminiWireAnswer},
+			wantEmpty: `"text":"ERROR: (no output)"`,
+			wantText:  `"text":"ERROR: boom"`,
+		},
+		{
+			name:  "openaicompat",
+			model: "local-model",
+			newProvider: func(url string) llm.Provider {
+				return &openAICompatTestProvider{
+					Adapter: openaicompat.New(openaicompat.Options{
+						Name:     "test-provider",
+						BaseURL:  url,
+						Validate: func(llm.Request) error { return nil },
+						Header:   func() (http.Header, error) { return http.Header{}, nil },
+					}),
+					cap: llm.Capability{
+						Provider:          "test-provider",
+						Model:             "local-model",
+						ContextWindow:     128000,
+						MaxOutputTokens:   8192,
+						SupportsTools:     true,
+						SupportsStreaming: true,
+					},
+				}
+			},
+			bodies:    []string{openaiWireToolCall, openaiWireAnswer},
+			wantEmpty: `{"role":"tool","tool_call_id":"call_A","content":"ERROR: (no output)"}`,
+			wantText:  `{"role":"tool","tool_call_id":"call_A","content":"ERROR: boom"}`,
+		},
+	}
+
+	for _, a := range adapters {
+		t.Run(a.name, func(t *testing.T) {
+			t.Run("empty error", func(t *testing.T) {
+				reqs, _, err := driveWire(t, a.newProvider, a.model, a.bodies, tools.Result{Text: "", IsError: true})
+				if err != nil {
+					t.Fatalf("turn died: %v", err)
+				}
+				if len(reqs) != 2 {
+					t.Fatalf("requests = %d, want 2", len(reqs))
+				}
+				if !strings.Contains(reqs[1], a.wantEmpty) {
+					t.Errorf("second request missing %s:\n%s", a.wantEmpty, reqs[1])
+				}
+			})
+
+			t.Run("non-empty error", func(t *testing.T) {
+				reqs, _, err := driveWire(t, a.newProvider, a.model, a.bodies, tools.Result{Text: "boom", IsError: true})
+				if err != nil {
+					t.Fatalf("turn died: %v", err)
+				}
+				if len(reqs) != 2 {
+					t.Fatalf("requests = %d, want 2", len(reqs))
+				}
+				if !strings.Contains(reqs[1], a.wantText) {
+					t.Errorf("second request missing %s:\n%s", a.wantText, reqs[1])
+				}
+			})
+		})
 	}
 }
