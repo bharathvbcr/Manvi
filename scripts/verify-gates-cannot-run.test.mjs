@@ -72,6 +72,11 @@ case "$1" in
     exit 0 ;;
   tool) echo "total:	(statements)	91.0%"; exit \${GO_COVER_STATUS:-0} ;;
   build|vet) [ "\${GO_BUILD:-ok}" = fail ] && { echo "undefined: workflow.Removed" >&2; exit 1; }; exit 0 ;;
+  run)
+    [ "\${GO_DOCGEN:-ok}" = 127 ] && exit 127
+    [ "\${GO_DOCGEN:-ok}" = differ ] && { echo "docgen: 1 file(s) out of date" >&2; exit 1; }
+    echo "docgen: ok"
+    exit 0 ;;
   test)
     all="$*"
     if [[ "$all" == *-json* ]]; then
@@ -95,7 +100,7 @@ case "$1" in
         exit 0 ;;
       *TestParityCounts*)
         [ "\${GO_DOCS:-ok}" = 127 ] && exit 127
-        n=13; [ "\${GO_DOCS:-ok}" = few ] && n=3
+        n=14; [ "\${GO_DOCS:-ok}" = few ] && n=3
         for i in $(seq 1 $n); do echo "--- PASS: TestDoc$i"; done
         [ "\${GO_DOCS:-ok}" = fail ] && { echo "--- FAIL: TestDocX"; exit 1; }
         exit 0 ;;
@@ -355,6 +360,8 @@ for (const [env, desc] of [
   [{ GO_SERVE_DOC: "127" }, "the SERVE_HOST_PLANE.md generator cannot run"],
   [{ GO_SERVE_DOC: "fail" }, "the SERVE_HOST_PLANE.md generator fails"],
   [{ GO_SERVE_DOC: "differ" }, "docs/SERVE_HOST_PLANE.md differs from the generator"],
+  [{ GO_DOCGEN: "127" }, "the dependency/engine doc generator cannot run"],
+  [{ GO_DOCGEN: "differ" }, "generated dependency/engine doc blocks differ from the generator"],
 ]) {
   test(`counted gate: ${desc}`, () => {
     const run = runGate([SEGMENTS.commandgate], ["go"], env);
