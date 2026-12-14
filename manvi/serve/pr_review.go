@@ -1577,7 +1577,7 @@ func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRR
 		return res, usage.InputTokens, usage.OutputTokens
 	}
 
-	res.Verified = true
+	res.Verified = verifyErr == nil
 	res.PatchDiff = patchDiff
 	res.FilesChanged = changed
 	res.CommitMessage = fmt.Sprintf("fix: address PR review finding in %s", target.Path)

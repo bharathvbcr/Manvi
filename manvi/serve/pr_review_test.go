@@ -155,7 +155,7 @@ func startFakeBedrockStopping(t *testing.T, stop func(callIdx int) string, respo
 	var calls []recordedBedrockCall
 	var slots []int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		raw, _ := io.ReadAll(r.Body)
+		raw, _ := io.ReadAll(io.LimitReader(r.Body, 16<<20)) // a request is a prompt; 16 MiB is past any this test sends
 		var parsed recordedBedrockCall
 		_ = json.Unmarshal(raw, &parsed)
 		mu.Lock()

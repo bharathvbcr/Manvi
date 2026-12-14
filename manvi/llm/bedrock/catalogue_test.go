@@ -125,7 +125,7 @@ func TestStandardTierSendsOtherProvidersThroughConverse(t *testing.T) {
 		var gotBody map[string]any
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			gotPath = r.URL.Path
-			raw, _ := io.ReadAll(r.Body)
+			raw, _ := io.ReadAll(io.LimitReader(r.Body, 16<<20)) // a request is a prompt; 16 MiB is past any this test sends
 			_ = json.Unmarshal(raw, &gotBody)
 			w.WriteHeader(http.StatusBadRequest)
 		}))
