@@ -7,10 +7,10 @@
  * has already built. The curated file also has to stay under 100000
  * characters, inside the 125000-character release-body limit.
  *
- * The Go build depends on replace directives that point at sibling
- * checkouts. Those directories are absent on a runner, so verify.yml and
- * release.yml both have to fetch the pins in scripts/module-pins.txt
- * before go runs.
+ * Sibling DevCouncil and gusset checkouts are still fetched at the commits in
+ * scripts/module-pins.txt for the Rust crates/* symlinks, gusset-engine, and
+ * contracts/ mirror checks, while manvi/go.mod must pin the same commits as
+ * versioned Go modules (no relative replace directives).
  *
  * Sibling DevCouncil and gusset checkouts must be exactly at their pins. A
  * mismatch fails by default; --allow-unpinned (or MANVI_ALLOW_UNPINNED_MODULES=1)
@@ -52,17 +52,19 @@ const ZIP_LOCAL = Buffer.from([0x50, 0x4b, 0x03, 0x04]);
 
 /**
  * @param {string} tag
- * @returns {{ ok: true, tag: string, version: string } | { ok: false, reason: string }}
+ * @returns {{ ok: true, tag: string, submoduleTag: string, version: string } | { ok: false, reason: string }}
  */
 export function parseTag(tag) {
-  const match = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.exec(tag);
+  const match = /^(?:manvi\/)?v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.exec(tag);
   if (!match) {
     return {
       ok: false,
-      reason: `tag ${JSON.stringify(tag)} must be v<major>.<minor>.<patch> with no suffix`,
+      reason: `tag ${JSON.stringify(tag)} must be v<major>.<minor>.<patch> or manvi/v<major>.<minor>.<patch> with no suffix`,
     };
   }
-  return { ok: true, tag, version: `${match[1]}.${match[2]}.${match[3]}` };
+  const version = `${match[1]}.${match[2]}.${match[3]}`;
+  const rootTag = `v${version}`;
+  return { ok: true, tag: rootTag, submoduleTag: `manvi/${rootTag}`, version };
 }
 
 /**
@@ -119,26 +121,51 @@ function sha256File(file) {
 }
 
 /**
- * The tag that will be pushed has to name this commit. CI checks out the
- * tag, so at that commit the notes are internally consistent and the
- * discrepancy is invisible. Measured on the sibling DevCouncil release:
- * v0.2.2 named a commit whose notes were 277 lines against 653 at HEAD.
+ * Both the root release tag (vX.Y.Z) and the Go submodule tag (manvi/vX.Y.Z)
+ * have to name this commit. CI checks out the tag, so at that commit the notes
+ * are internally consistent and the discrepancy is invisible. Measured on the
+ * sibling DevCouncil release: v0.2.2 named a commit whose notes were 277 lines
+ * against 653 at HEAD.
  *
- * @param {{ tag: string, tagSha: string | null, headSha: string }} input
+ * @param {{
+ *   tag: string,
+ *   tagSha: string | null,
+ *   headSha: string,
+ *   submoduleTag?: string,
+ *   submoduleTagSha?: string | null,
+ * }} input
  * @returns {{ ok: true } | { ok: false, reason: string }}
  */
-export function tagNamesHead({ tag, tagSha, headSha }) {
+export function tagNamesHead({ tag, tagSha, headSha, submoduleTag, submoduleTagSha }) {
   if (!tagSha) {
     return { ok: false, reason: `tag ${tag} does not exist; the release would not publish this commit` };
   }
-  if (tagSha === headSha) return { ok: true };
   const short = (/** @type {string} */ sha) => sha.slice(0, 12);
-  return {
-    ok: false,
-    reason:
-      `tag ${tag} names ${short(tagSha)} but HEAD is ${short(headSha)}; ` +
-      `the release would publish docs/releases/${tag}.md as it was at ${short(tagSha)}`,
-  };
+  if (tagSha !== headSha) {
+    return {
+      ok: false,
+      reason:
+        `tag ${tag} names ${short(tagSha)} but HEAD is ${short(headSha)}; ` +
+        `the release would publish docs/releases/${tag}.md as it was at ${short(tagSha)}`,
+    };
+  }
+  if (submoduleTag !== undefined) {
+    if (!submoduleTagSha) {
+      return {
+        ok: false,
+        reason: `submodule tag ${submoduleTag} does not exist; tag ${submoduleTag} on the same commit as ${tag}`,
+      };
+    }
+    if (submoduleTagSha !== tagSha) {
+      return {
+        ok: false,
+        reason:
+          `submodule tag ${submoduleTag} names ${short(submoduleTagSha)} but ${tag} names ${short(tagSha)}; ` +
+          `both tags must point to the same commit`,
+      };
+    }
+  }
+  return { ok: true };
 }
 
 /**
@@ -395,6 +422,9 @@ export function workflowProblems(sources) {
   }
   if (!releaseYaml.includes("scripts/release-sign-macos.sh") || !releaseYaml.includes("scripts/release-sbom.sh")) {
     errors.push("release.yml does not sign (scripts/release-sign-macos.sh) and write an SBOM (scripts/release-sbom.sh) for each artifact");
+  }
+  if (/^\s*-\s*["']?manvi\/v/m.test(releaseYaml)) {
+    errors.push("release.yml triggers on manvi/v* tags; only root v* tags may trigger releases to avoid duplicate builds");
   }
   const verifyParts = verifyYaml.split("./verify.sh");
   if (verifyParts.length < 2) {
@@ -700,19 +730,174 @@ function checksumsProblems(dir, names) {
 }
 
 /**
+ * Maps pinned repository names in scripts/module-pins.txt to their Go module
+ * paths in manvi/go.mod (and optional submodule tag prefix).
+ */
+const PINNED_GO_MODULES = Object.freeze({
+  DevCouncil: {
+    modulePath: "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator",
+    tagPrefix: "backend/go_orchestrator/",
+  },
+  gusset: {
+    modulePath: "github.com/bharathvbcr/gusset",
+    tagPrefix: "",
+  },
+});
+
+/**
+ * Parses `require` versions and `replace` targets from a go.mod file.
+ *
+ * @param {string} text
+ * @returns {{ requires: Map<string, string>, replaces: Set<string> }}
+ */
+export function parseGoMod(text) {
+  /** @type {Map<string, string>} */
+  const requires = new Map();
+  /** @type {Set<string>} */
+  const replaces = new Set();
+  /** @type {"" | "require" | "replace"} */
+  let block = "";
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.replace(/\/\/.*$/, "").trim();
+    if (!line) continue;
+    if (block) {
+      if (line === ")") {
+        block = "";
+        continue;
+      }
+      if (block === "require") {
+        const parts = line.split(/\s+/);
+        if (parts.length >= 2) requires.set(parts[0], parts[1]);
+      } else if (block === "replace") {
+        const parts = line.split(/\s+/);
+        if (parts.length >= 1) replaces.add(parts[0]);
+      }
+      continue;
+    }
+    if (/^require\s*\($/.test(line)) {
+      block = "require";
+      continue;
+    }
+    if (/^replace\s*\($/.test(line)) {
+      block = "replace";
+      continue;
+    }
+    const req = /^require\s+(\S+)\s+(\S+)$/.exec(line);
+    if (req) {
+      requires.set(req[1], req[2]);
+      continue;
+    }
+    const rep = /^replace\s+(\S+)\b/.exec(line);
+    if (rep) {
+      replaces.add(rep[1]);
+    }
+  }
+  return { requires, replaces };
+}
+
+/**
+ * Extracts the 12-char commit prefix from a Go pseudo-version, or null if not
+ * a pseudo-version.
+ *
+ * @param {string} version
+ * @returns {string | null}
+ */
+function pseudoVersionCommit(version) {
+  const match = /[-.]\d{14}-([0-9a-f]{12})(?:\+incompatible)?$/.exec(version);
+  return match ? match[1] : null;
+}
+
+/**
+ * Verifies that manvi/go.mod pins DevCouncil and gusset to the exact commits
+ * recorded in scripts/module-pins.txt, with no replace directives and no bare
+ * v0.0.0 requirements.
+ *
+ * @param {string} root
+ * @returns {string[]}
+ */
+export function goModPinProblems(root) {
+  /** @type {string[]} */
+  const errors = [];
+  const pinsFile = path.join(root, "scripts", "module-pins.txt");
+  const goModFile = path.join(root, "manvi", "go.mod");
+  if (!existsSync(pinsFile)) return ["missing scripts/module-pins.txt"];
+  if (!existsSync(goModFile)) return ["missing manvi/go.mod"];
+  let rows;
+  try {
+    rows = parsePins(readFileSync(pinsFile, "utf8"));
+  } catch (err) {
+    return [err instanceof Error ? err.message : String(err)];
+  }
+  const { requires, replaces } = parseGoMod(readFileSync(goModFile, "utf8"));
+  for (const modPath of replaces) {
+    errors.push(`manvi/go.mod contains a replace directive for ${modPath}; published modules must not use replace`);
+  }
+  for (const [modPath, ver] of requires) {
+    if (ver === "v0.0.0") {
+      errors.push(`manvi/go.mod requires ${modPath} at bare v0.0.0; use a tagged version or Go pseudo-version`);
+    }
+  }
+  for (const row of rows) {
+    const meta = PINNED_GO_MODULES[/** @type {keyof typeof PINNED_GO_MODULES} */ (row.name)];
+    if (!meta) continue;
+    const ver = requires.get(meta.modulePath);
+    if (!ver) {
+      errors.push(`manvi/go.mod does not require ${meta.modulePath} (pinned in scripts/module-pins.txt as ${row.sha.slice(0, 12)})`);
+      continue;
+    }
+    if (ver === "v0.0.0") continue;
+    const rev12 = pseudoVersionCommit(ver);
+    if (rev12) {
+      if (!row.sha.startsWith(rev12)) {
+        errors.push(
+          `manvi/go.mod requires ${meta.modulePath} ${ver} (commit ${rev12}), ` +
+            `but scripts/module-pins.txt pins ${row.name} at ${row.sha.slice(0, 12)}`,
+        );
+      }
+      continue;
+    }
+    // Non-pseudo-version (e.g. semver tag): resolve the tag in the sibling checkout.
+    const dest = path.join(root, "..", row.name);
+    const gitTag = `${meta.tagPrefix}${ver}`;
+    try {
+      const resolved = execFileSync("git", ["-C", dest, "rev-parse", `${gitTag}^{}`], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      }).trim();
+      if (resolved !== row.sha) {
+        errors.push(
+          `manvi/go.mod requires ${meta.modulePath} ${ver} (${gitTag} -> ${resolved.slice(0, 12)}), ` +
+            `but scripts/module-pins.txt pins ${row.name} at ${row.sha.slice(0, 12)}`,
+        );
+      }
+    } catch {
+      errors.push(
+        `manvi/go.mod requires ${meta.modulePath} ${ver}, which could not be verified against scripts/module-pins.txt (${row.sha.slice(0, 12)})`,
+      );
+    }
+  }
+  return errors;
+}
+
+/**
  * @param {string} root
  * @param {string} tag
- * @returns {{ tagSha: string | null, headSha: string }}
+ * @param {string} [submoduleTag]
+ * @returns {{ tagSha: string | null, submoduleTagSha: string | null, headSha: string }}
  */
-export function gitTagAndHead(root, tag) {
+export function gitTagAndHead(root, tag, submoduleTag = `manvi/${tag}`) {
   const headSha = execFileSync("git", ["-C", root, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
-  let tagSha = null;
-  try {
-    tagSha = execFileSync("git", ["-C", root, "rev-parse", `${tag}^{}`], { encoding: "utf8" }).trim();
-  } catch {
-    tagSha = null;
-  }
-  return { tagSha, headSha };
+  const resolveTag = (/** @type {string} */ ref) => {
+    try {
+      return execFileSync("git", ["-C", root, "rev-parse", `${ref}^{}`], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      }).trim();
+    } catch {
+      return null;
+    }
+  };
+  return { tagSha: resolveTag(tag), submoduleTagSha: resolveTag(submoduleTag), headSha };
 }
 
 function parseArgs(argv) {
@@ -784,6 +969,7 @@ export function main(argv = process.argv.slice(2)) {
   const pins = pinProblems(root, { allowUnpinned });
   errors.push(...pins.errors);
   for (const line of pins.notCovered) console.error(`check-release: NOT COVERED: ${line}`);
+  errors.push(...goModPinProblems(root));
   errors.push(...contractMirrorProblems(root));
 
   if (args.tag) {
@@ -794,8 +980,8 @@ export function main(argv = process.argv.slice(2)) {
       const notesPath = path.join(root, "docs", "releases", `${parsed.tag}.md`);
       if (!existsSync(notesPath)) errors.push(`missing release notes: ${notesPath}`);
       if (args.requireHead) {
-        const found = gitTagAndHead(root, parsed.tag);
-        const named = tagNamesHead({ tag: parsed.tag, ...found });
+        const found = gitTagAndHead(root, parsed.tag, parsed.submoduleTag);
+        const named = tagNamesHead({ tag: parsed.tag, submoduleTag: parsed.submoduleTag, ...found });
         if (!named.ok) errors.push(named.reason);
       }
       if (args.assets) {

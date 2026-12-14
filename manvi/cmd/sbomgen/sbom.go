@@ -192,6 +192,31 @@ func purlCargo(name, version string) string {
 	return "pkg:cargo/" + purlEscape(name) + "@" + purlEscape(version)
 }
 
+// pseudoVersionRevision extracts the 12-hex-character commit revision from a Go
+// pseudo-version (e.g. v0.0.0-20261203184526-50c59247868f or
+// v0.0.4-0.20261128170635-cce5c673455b). Returns empty string for non-pseudo
+// versions.
+func pseudoVersionRevision(version string) string {
+	v := strings.TrimSuffix(version, "+incompatible")
+	lastDash := strings.LastIndexByte(v, '-')
+	if lastDash < 15 {
+		return ""
+	}
+	rev := v[lastDash+1:]
+	if len(rev) != 12 || strings.Trim(rev, "0123456789abcdef") != "" {
+		return ""
+	}
+	ts := v[lastDash-14 : lastDash]
+	if strings.Trim(ts, "0123456789") != "" {
+		return ""
+	}
+	sep := v[lastDash-15]
+	if sep != '-' && sep != '.' {
+		return ""
+	}
+	return rev
+}
+
 // Build assembles the BOM. It fails closed on a mismatch between what the
 // binary says it linked and what was supplied: a cgo binary without the Rust
 // crate list, or Rust crates attached to a binary that has no engine, would
@@ -319,6 +344,9 @@ func Build(in Input) (*BOM, error) {
 			)
 		} else if c.Version != "" && c.Version != "(devel)" {
 			c.PURL = purlGo(m.Path, m.Version)
+			if rev := pseudoVersionRevision(m.Version); rev != "" {
+				c.Properties = append(c.Properties, Property{Name: "go:revision", Value: rev})
+			}
 		}
 		if eff.Sum != "" {
 			c.Properties = append(c.Properties, Property{Name: "go:sum", Value: eff.Sum})

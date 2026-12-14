@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Check out the module replacements manvi/go.mod names, at the pinned commits.
-#
-# From manvi/ the replace lines are ../../DevCouncil and ../../gusset. From
-# this repository root, and from crates/, that is ../DevCouncil and ../gusset.
+# Check out the sibling modules scripts/module-pins.txt names, at the pinned
+# commits. manvi/go.mod requires the same commits as Go pseudo-versions; the
+# checkouts serve the crates/* symlinks, the gusset-engine staticlib and the
+# contracts/ mirror checks. From this repository root, and from crates/, they
+# are ../DevCouncil and ../gusset.
 # On a GitHub runner the workspace is /home/runner/work/Manvi/Manvi, so the
 # siblings land in /home/runner/work/Manvi/. A checkout already at the pin is
 # left alone. Any other commit is a refusal: this script will not move a

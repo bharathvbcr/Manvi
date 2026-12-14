@@ -351,3 +351,47 @@ func TestRustOnlyBinarySBOM(t *testing.T) {
 		t.Fatal("rust-only binary without cargo metadata must fail closed")
 	}
 }
+
+func TestVersionedGoPseudoVersionCarriesRevisionWithoutPins(t *testing.T) {
+	info := &debug.BuildInfo{
+		GoVersion: "go1.27.5",
+		Main:      debug.Module{Path: "github.com/bharathvbcr/Manvi/manvi"},
+		Deps: []*debug.Module{
+			{Path: "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator", Version: "v0.0.0-20261203184526-50c59247868f", Sum: "h1:dev="},
+			{Path: "github.com/bharathvbcr/gusset", Version: "v0.0.4-0.20261128170635-cce5c673455b", Sum: "h1:gus="},
+			{Path: "github.com/awnumar/memguard", Version: "v0.23.0", Sum: "h1:mem="},
+		},
+		Settings: []debug.BuildSetting{
+			{Key: "CGO_ENABLED", Value: "0"},
+			{Key: "GOOS", Value: "linux"},
+			{Key: "GOARCH", Value: "amd64"},
+		},
+	}
+	bom, err := Build(Input{Tag: "v0.1.0", BinaryName: "manvi-v0.1.0-linux-amd64", BinarySHA256: digest, Build: info})
+	if err != nil {
+		t.Fatalf("Build without pins failed for versioned Go deps: %v", err)
+	}
+	wantRev := map[string]string{
+		"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator": "50c59247868f",
+		"github.com/bharathvbcr/gusset":                             "cce5c673455b",
+	}
+	for _, c := range bom.Components {
+		want, ok := wantRev[c.Name]
+		if !ok {
+			continue
+		}
+		var got string
+		for _, p := range c.Properties {
+			if p.Name == "go:revision" {
+				got = p.Value
+			}
+		}
+		if got != want {
+			t.Errorf("%s go:revision = %q, want %q", c.Name, got, want)
+		}
+		delete(wantRev, c.Name)
+	}
+	if len(wantRev) != 0 {
+		t.Fatalf("missing versioned components: %v", wantRev)
+	}
+}

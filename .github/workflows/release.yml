@@ -23,15 +23,18 @@
 # only unix targets; it is labelled that way in the notes and its SBOM. It is
 # not Authenticode-signed. Details: docs/RELEASING.md.
 #
-# The Go module replaces DevCouncil and gusset with sibling checkouts. Those
-# directories are not in this repository, so the build fetches the commits in
-# scripts/module-pins.txt before compiling. Notes are published with
-# --notes-file. They are not placed in an environment variable.
+# Sibling checkouts (DevCouncil and gusset) are fetched at scripts/module-pins.txt
+# for the Rust crates, gusset-engine staticlib, and contracts/ mirror checks.
+# Notes are published with --notes-file. They are not placed in an environment
+# variable.
 name: release
 
 on:
   push:
     tags:
+      # Only root v* tags trigger artifact publication. The Go submodule tag
+      # manvi/vX.Y.Z must point to the same commit (checked by check-release.mjs
+      # --require-head) and intentionally does not trigger a duplicate build.
       - "v*"
   workflow_dispatch:
     inputs:
@@ -145,6 +148,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-tags: true
 
       - name: Module replacements
         run: bash scripts/fetch-modules.sh
@@ -244,6 +248,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-tags: true
 
       # check-release.mjs compares contracts/ with DevCouncil at the pin and
       # requires the siblings to be at their pins; only the build jobs had them.

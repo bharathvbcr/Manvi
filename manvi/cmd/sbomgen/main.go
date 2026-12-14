@@ -38,7 +38,7 @@ func run(args []string, stderr io.Writer) error {
 	rustOnly := fs.Bool("rust-only", false, "binary is a Rust executable with no Go build info")
 	cargoPath := fs.String("cargo-metadata", "", "cargo metadata JSON for the linked Rust engine or binary (omit for a CGO_ENABLED=0 Go binary)")
 	rustTarget := fs.String("rust-target", "", "Rust target triple the cargo metadata was resolved for")
-	pinsPath := fs.String("pins", "", "scripts/module-pins.txt: the pinned commit recorded on each replaced Go module and Rust path crate")
+	pinsPath := fs.String("pins", "", "scripts/module-pins.txt: the pinned commit recorded on each Rust path crate (and any replaced Go module)")
 	out := fs.String("o", "", "output file")
 	if err := fs.Parse(args); err != nil {
 		return fmt.Errorf("parse flags: %w", err)
