@@ -172,7 +172,7 @@ func RunCLI(args []string, d CLIDeps) int {
 	case "doctor":
 		err = runDoctor(args[1:], d)
 	case "version", "--version":
-		err = runVersion(args[1:], d)
+		err = printVersion(args[1:], d)
 	case "-h", "--help", "help":
 		out := printer{w: d.Stdout}
 		out.printf("%s\n", usageText)
@@ -400,7 +400,7 @@ func VersionString(stamped string) string {
 	return "dev"
 }
 
-func runVersion(args []string, d CLIDeps) error {
+func printVersion(args []string, d CLIDeps) error {
 	if len(args) > 0 {
 		return &usageError{msg: "version: unexpected arguments"}
 	}
