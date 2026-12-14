@@ -993,6 +993,12 @@ func buildPRDiffScope(ctx context.Context, root, baseSHA, headSHA, lastReviewedS
 		packWeights:        prSeedWeights(impactView),
 	}
 	for _, p := range refusedPaths {
+		// A name that is not UTF-8 is named Go-quoted (strconv.Unquote gives
+		// the bytes back): raw, it would fail the response's JSON encoding
+		// and take the omission report down with it.
+		if !utf8.ValidString(p) {
+			p = strconv.QuoteToASCII(p)
+		}
 		scope.refused = append(scope.refused, PRFileOmission{Path: p, Reason: PROmitUnsafePath})
 	}
 	return scope.repacked(maxPRReviewDiffBytes), nil
@@ -2508,6 +2514,11 @@ func checkPRReviewRepoPath(p string) error {
 	// a raw newline could open a line of its own in a prompt.
 	if strings.ContainsFunc(p, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
 		return errors.New("repository path holds a control character")
+	}
+	// A name that is not UTF-8 cannot be carried in the JSON the review
+	// returns; the encoder refuses it, and the whole response with it.
+	if !utf8.ValidString(p) {
+		return errors.New("repository path is not UTF-8")
 	}
 	clean := filepath.ToSlash(filepath.Clean(p))
 	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || strings.HasPrefix(clean, "/") {

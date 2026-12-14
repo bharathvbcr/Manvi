@@ -8,9 +8,16 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"time"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
 )
+
+// gitWaitDelay bounds how long a cancelled or finished git is waited for once
+// it has gone: a filter or hook it started can hold its stderr pipe open, and
+// without a bound Wait waits for that child however long it runs.
+const gitWaitDelay = 2 * time.Second
 
 // runGit runs git in dir and reads at most limit bytes of stdout. The read
 // is capped during the copy: a worktree holding an unignored dependency tree
@@ -40,6 +47,11 @@ func runGit(ctx context.Context, dir string, limit int, args ...string) (out []b
 	// #nosec G204 -- the binary is the literal "git"; every caller places a
 	// request-supplied revision behind --end-of-options or verifies it first.
 	cmd := exec.CommandContext(ctx, "git", append([]string{"--no-pager", "-c", "core.quotepath=false", "-c", "core.hooksPath=" + os.DevNull, "-c", "core.fsmonitor=false"}, args...)...)
+	// Its own process group, so cancelling kills the clean filters and other
+	// programs git started as well as git: killing git alone left a filter
+	// holding a pipe, and the call waiting on it past every deadline.
+	proc.ConfigureGroup(cmd)
+	cmd.WaitDelay = gitWaitDelay
 	cmd.Dir = dir
 	// Built, not inherited: a hook or filter in the repository runs with it.
 	cmd.Env = childenv.Git("GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
@@ -55,7 +67,7 @@ func runGit(ctx context.Context, dir string, limit int, args ...string) (out []b
 	out, readErr := io.ReadAll(io.LimitReader(pipe, int64(limit)+1))
 	if len(out) > limit {
 		out, truncated = out[:limit], true
-		_ = cmd.Process.Kill()
+		proc.KillGroup(cmd.Process.Pid)
 	}
 	waitErr := cmd.Wait()
 	switch {

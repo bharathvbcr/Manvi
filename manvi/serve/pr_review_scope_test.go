@@ -1,13 +1,16 @@
 package serve
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
@@ -245,5 +248,66 @@ func TestFitOneCallAllowanceCountsReservationsInFlight(t *testing.T) {
 		if n, err := provider.Estimate(fitted); err != nil || n > ceiling-full/2 {
 			t.Fatalf("fitted call reserves %d, more than the %d the ledger has left (%v)", n, ceiling-full/2, err)
 		}
+	}
+}
+
+// A changed name that is not UTF-8 (git allows any bytes but NUL) is named in
+// files_omitted Go-quoted rather than raw: raw, the JSON encoder refused it and
+// the whole review came back as an internal error. The name is committed
+// through the index, so no file system has to hold it.
+func TestPRReviewNamesANonUTF8PathWithoutFailing(t *testing.T) {
+	root, base, _ := budgetRepo(t, 1, 1<<10)
+	if err := os.WriteFile(filepath.Join(root, "blob.txt"), []byte("package main\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	blob := gitIn(t, root, "hash-object", "-w", "blob.txt")
+	if err := os.Remove(filepath.Join(root, "blob.txt")); err != nil {
+		t.Fatal(err)
+	}
+	bad := "bad\\\xffname.go"
+	gitIn(t, root, "update-index", "--add", "--cacheinfo", "100644,"+blob+","+bad)
+	gitIn(t, root, "commit", "-qm", "non-UTF-8 name")
+	head := gitIn(t, root, "rev-parse", "HEAD")
+
+	res := reviewResult(t, PRReviewParams{CheckoutPath: root, BaseSHA: base, HeadSHA: head})
+	want := PRFileOmission{Path: strconv.QuoteToASCII(bad), Reason: PROmitUnsafePath}
+	if !slices.Contains(res.FilesOmitted, want) {
+		t.Fatalf("files_omitted = %+v, want %+v", res.FilesOmitted, want)
+	}
+	if back, err := strconv.Unquote(want.Path); err != nil || back != bad {
+		t.Fatalf("the quoted name does not give the bytes back: %q, %v", back, err)
+	}
+	if checkPRReviewRepoPath("ok\xff.go") == nil {
+		t.Fatal("a non-UTF-8 name passed the path check")
+	}
+}
+
+// The after-run checkout check runs git status, which runs the repository's
+// clean filters. A filter that hangs must not hold the check past its own
+// deadline: git and everything it started are killed together, and a check
+// that could not finish answers "not clean".
+func TestPRCheckoutCheckIsBoundedByItsDeadline(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the filter is a shell command")
+	}
+	root, _, head := linearRepo(t, "package main\n\n// A returns two.\nfunc A() int { return 2 }\n")
+	gitIn(t, root, "config", "filter.slow.clean", "sleep 30; cat")
+	if err := os.WriteFile(filepath.Join(root, ".git", "info", "attributes"), []byte("*.go filter=slow\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Same size, different bytes: git cannot tell the edit from the stat
+	// data and has to run the file through the filter to hash it.
+	if err := os.WriteFile(filepath.Join(root, "a.go"), []byte("package main\n\n// A returns two.\nfunc A() int { return 3 }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	start := time.Now()
+	clean := prCheckoutIsClean(ctx, root, head)
+	if took := time.Since(start); took > 10*time.Second {
+		t.Fatalf("the check took %v with a one-second deadline", took)
+	}
+	if clean {
+		t.Fatal("a check that could not finish reported the checkout clean")
 	}
 }

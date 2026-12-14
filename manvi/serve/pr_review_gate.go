@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	mapclient "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
@@ -74,7 +75,14 @@ func (m *PRReviewModule) runPRGate(ctx context.Context, root, baseSHA, mergeBase
 	// own cause and is kept; only an outcome read from the moved checkout is
 	// replaced.
 	defer func() {
-		if report.Outcome != prgate.OutcomeError && !prCheckoutIsClean(context.WithoutCancel(ctx), root, headSHA) {
+		if report.Outcome == prgate.OutcomeError {
+			return
+		}
+		// Its own short deadline: it runs whether or not the review's has
+		// passed, and a check that cannot finish in time answers "not clean".
+		checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), prCheckoutRecheckTimeout)
+		defer cancel()
+		if !prCheckoutIsClean(checkCtx, root, headSHA) {
 			report = mismatch
 		}
 	}()
@@ -122,6 +130,10 @@ func (m *PRReviewModule) runPRGate(ctx context.Context, root, baseSHA, mergeBase
 		BlastErr:     blastErr,
 	})
 }
+
+// prCheckoutRecheckTimeout bounds the after-run checkout check. git status runs
+// the repository's clean filters, which can take as long as they like.
+var prCheckoutRecheckTimeout = 30 * time.Second
 
 // prCheckoutIsClean reports whether root is at headSHA with no tracked file
 // changed, staged or not. Untracked files are not part of the reviewed range.
