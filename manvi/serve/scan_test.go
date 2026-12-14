@@ -31,7 +31,7 @@ type scanFakeDevmap struct {
 	mu             sync.Mutex
 	status         *mapclient.Status
 	advancedStatus *mapclient.Status
-	dead           mapclient.Result[mapclient.DeadSymbol]
+	dead           mapclient.DeadResult
 	deadWait       func(context.Context) error
 	deadRuns       int
 	affected       func(target string) string
@@ -39,14 +39,14 @@ type scanFakeDevmap struct {
 
 func (f *scanFakeDevmap) Status(context.Context) (*mapclient.Status, error) { return f.status, nil }
 
-func (f *scanFakeDevmap) Dead(ctx context.Context) (mapclient.Result[mapclient.DeadSymbol], error) {
+func (f *scanFakeDevmap) Dead(ctx context.Context) (mapclient.DeadResult, error) {
 	f.mu.Lock()
 	f.deadRuns++
 	wait := f.deadWait
 	f.mu.Unlock()
 	if wait != nil {
 		if err := wait(ctx); err != nil {
-			return mapclient.Result[mapclient.DeadSymbol]{}, err
+			return mapclient.DeadResult{}, err
 		}
 	}
 	return f.dead, nil
@@ -453,13 +453,13 @@ func TestScanDeadCodeNeedsTwoIndependentSignalsAndStatesBoth(t *testing.T) {
 	root := scanRepo(t, map[string]string{"pkg/a.go": "package pkg\n"})
 	h := newScanHarness(t, 0)
 	reason := "registered via reflection"
-	h.dm.dead = mapclient.Result[mapclient.DeadSymbol]{Items: []mapclient.DeadSymbol{
+	h.dm.dead = mapclient.DeadResult{Result: mapclient.Result[mapclient.DeadSymbol]{Items: []mapclient.DeadSymbol{
 		{FilePath: "pkg/a.go", Name: "Plugin.Handle", Confidence: 0.95, IsExempt: true, ExemptionReason: &reason},
 		{FilePath: "pkg/a.go", Name: "RegisteredByName", Confidence: 0.95},
 		{FilePath: "pkg/a.go", Name: "LowConfidence", Confidence: 0.5},
 		{FilePath: "pkg/a.go", Name: "TrulyDead", Confidence: 0.9},
 		{FilePath: "pkg/a.go", Name: "SearchTruncated", Confidence: 0.9},
-	}}
+	}}}
 	h.text.refs = map[string][]string{
 		"RegisteredByName": {"pkg/a.go", "registry/table.go"}, // looked up by string elsewhere
 		"TrulyDead":        {"pkg/a.go"},                      // only its definition
@@ -497,13 +497,13 @@ func TestScanDeadCodeNeedsTwoIndependentSignalsAndStatesBoth(t *testing.T) {
 func TestScanCarriesDevmapTruncationAndNeverReportsCompleteWithHoles(t *testing.T) {
 	root := scanRepo(t, map[string]string{"a.go": "package a\n"})
 	h := newScanHarness(t, 0)
-	h.dm.dead = mapclient.Result[mapclient.DeadSymbol]{Hidden: 9}
+	h.dm.dead = mapclient.DeadResult{Result: mapclient.Result[mapclient.DeadSymbol]{Hidden: 9}}
 	v := h.scan(t, root, "")
 	c := coverageOf(t, v, scanDead)
 	if c.Status != "truncated" || c.Hidden != 9 || v.Complete {
 		t.Fatalf("coverage = %+v complete=%t", c, v.Complete)
 	}
-	h.dm.dead = mapclient.Result[mapclient.DeadSymbol]{Stale: true}
+	h.dm.dead = mapclient.DeadResult{Result: mapclient.Result[mapclient.DeadSymbol]{Stale: true}}
 	v = h.scan(t, root, "")
 	if c := coverageOf(t, v, scanDead); c.Status != "degraded" || v.Complete {
 		t.Fatalf("stale answer coverage = %+v", c)

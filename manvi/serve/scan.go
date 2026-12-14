@@ -78,7 +78,7 @@ const (
 // ScanDevmap is the slice of DevCouncil's devmap process client a scan uses.
 type ScanDevmap interface {
 	Status(context.Context) (*mapclient.Status, error)
-	Dead(context.Context) (mapclient.Result[mapclient.DeadSymbol], error)
+	Dead(context.Context) (mapclient.DeadResult, error)
 	Advanced(context.Context, mapclient.AdvancedQuery) (mapclient.AdvancedResult, error)
 }
 
