@@ -603,9 +603,11 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 
 	// Assemble dc.ReviewRecord, deduplicated findings, and inline comments.
 	var (
-		reviewerRuns    = make([]dc.ReviewerRun, 0, len(outcomes))
-		recordFindings  []dc.ReviewFinding
-		inlineComments  []PRInlineComment
+		reviewerRuns = make([]dc.ReviewerRun, 0, len(outcomes))
+		// Allocated, not nil: a repeat finding updates an earlier entry by index.
+		// Both encode the same either way ([] and an omitted "comments").
+		recordFindings  = make([]dc.ReviewFinding, 0, len(outcomes))
+		inlineComments  = make([]PRInlineComment, 0, len(outcomes))
 		unanchored      []string
 		anchors         = prDiffAnchors(diffScope.DiffText)
 		summaries       []string
