@@ -53,9 +53,19 @@ func SetWinsize(t testing.TB, f *os.File, cols, rows uint16) {
 // Cooked reports whether the terminal is in its ordinary line-editing state:
 // canonical input with echo. A program that dies holding the terminal in raw
 // mode leaves it false, and the shell that regains it shows nothing typed.
-func Cooked(t testing.TB, f *os.File) bool {
+//
+// It takes the master and reads the slave's line discipline through it, which
+// both kernels allow: on macOS the master and the slave share one tty, and on
+// Linux a termios request on a master is answered for its slave. The slave
+// descriptor is not a reliable place to ask. On macOS, when a session leader
+// that holds the slave as its controlling terminal exits, the kernel revokes
+// the terminal, and every descriptor still open on the slave -- the test's own
+// included -- then fails with ENOTTY (and EIO on write). Opening the slave again
+// by name is no answer either: the reopen re-initialises the line discipline
+// to its cooked defaults, so it would report cooked whatever the program left.
+func Cooked(t testing.TB, master *os.File) bool {
 	t.Helper()
-	tio, err := getTermios(int(f.Fd()))
+	tio, err := getTermios(int(master.Fd()))
 	if err != nil {
 		t.Fatalf("reading termios: %v", err)
 	}
