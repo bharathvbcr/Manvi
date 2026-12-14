@@ -55,6 +55,11 @@ type PreStep struct {
 	Messages []llm.Message
 	// Reject, when set, abandons the step without spending it.
 	Reject error
+
+	// prepared carries the wire-prepared history and drop metadata produced by
+	// the loop's PreStep compaction stage so enterStep and assembleRequest can
+	// reuse it without running PrepareHistoryFor a second time.
+	prepared *preparedHistory
 }
 
 // LLMRequest is the waterfall wrapping request assembly.
@@ -509,6 +514,15 @@ type Loop struct {
 	// drops any entry whose result it shortens before the model sees it; step
 	// commits the rest once the request containing them has been sent.
 	pendingShown []pendingShown
+	// prepareHistoryFor overrides llm.PrepareHistoryFor in unit tests to
+	// instrument invocation counts without affecting production behavior.
+	prepareHistoryFor func([]llm.Message, llm.Provider, string) ([]llm.Message, []llm.Drop)
+}
+
+type preparedHistory struct {
+	messages   []llm.Message
+	staleDrops []session.StaleDrop
+	drops      []llm.Drop
 }
 
 type pendingShown struct {
@@ -590,12 +604,13 @@ func NewLoop(cfg Config, b *bus.Bus, log *session.Log, registry *tools.Registry)
 				e.Reject = e.Ctx.Err()
 				return next(e)
 			}
-			messages, err := l.compact(e.Messages)
+			prep, _, err := l.compactPrepared(e.Messages)
 			if err != nil {
 				e.Reject = err
 				return next(e)
 			}
-			e.Messages = messages
+			e.Messages = prep.messages
+			e.prepared = &prep
 			return next(e)
 		}); err != nil {
 			// A compaction stage that failed to register is a turn that will
@@ -703,17 +718,34 @@ func (l *Loop) toolResultCapBytes() int {
 // the last message is a tool result. The edit is then followed by the strip in
 // assembleRequest.
 func (l *Loop) compact(messages []llm.Message) ([]llm.Message, error) {
-	out, _, err := l.compactWithStatus(messages)
-	return out, err
+	_, changed, err := l.compactPrepared(messages)
+	if err != nil {
+		return nil, err
+	}
+	if !changed {
+		return messages, nil
+	}
+	return l.log.DeriveMessagesView()
 }
 
-func (l *Loop) compactWithStatus(messages []llm.Message) ([]llm.Message, bool, error) {
+func (l *Loop) compactPrepared(messages []llm.Message) (preparedHistory, bool, error) {
 	schemas := l.wireSchemas()
 	if ServerSideClearing(l.cfg.Provider, schemas) {
-		return messages, false, l.reportServerSideOverflow(messages, schemas)
+		prep, err := l.prepareHistory(messages)
+		if err != nil {
+			return preparedHistory{}, false, err
+		}
+		if err := l.reportServerSideOverflow(prep.messages, schemas); err != nil {
+			return preparedHistory{}, false, err
+		}
+		return prep, false, nil
 	}
 	if ServerSideEditing(l.cfg.Provider) && !AtTurnBoundary(messages) {
-		return messages, false, nil
+		prep, err := l.prepareHistory(messages)
+		if err != nil {
+			return preparedHistory{}, false, err
+		}
+		return prep, false, nil
 	}
 	// The ledger of what is already compacted is read from the log, not held
 	// on the Loop. A Loop lasts one turn; the log lasts the session, and a
@@ -729,31 +761,31 @@ func (l *Loop) compactWithStatus(messages []llm.Message) ([]llm.Message, bool, e
 	// projection: the owner is the log, not the stage that changed the messages.
 	holds, err := l.log.HoldsResults(messages)
 	if err != nil {
-		return nil, false, err
+		return preparedHistory{}, false, err
 	}
-	planned := messages
+	plannedRaw := messages
 	if !holds {
-		if planned, err = l.log.DeriveMessagesView(); err != nil {
-			return nil, false, err
+		if plannedRaw, err = l.log.DeriveMessagesView(); err != nil {
+			return preparedHistory{}, false, err
 		}
 	}
 	already, err := l.log.CompactedCalls()
 	if err != nil {
-		return nil, false, err
+		return preparedHistory{}, false, err
 	}
 	done, err := l.log.CompactedResults()
 	if err != nil {
-		return nil, false, err
+		return preparedHistory{}, false, err
 	}
 
-	planned, err = l.projectForWire(planned)
+	planned, err := l.prepareHistory(plannedRaw)
 	if err != nil {
-		return nil, false, err
+		return preparedHistory{}, false, err
 	}
 
 	budget := l.Budget()
 	target := CompactionTarget{Provider: l.cfg.Provider, Model: l.cfg.Model}
-	plan := PlanCompactionFor(planned, l.cfg.SystemPrompt, schemas, budget, already, &l.calib, target, done...)
+	plan := PlanCompactionFor(planned.messages, l.cfg.SystemPrompt, schemas, budget, already, &l.calib, target, done...)
 	changed := false
 	if !plan.Empty() {
 		// Apply writes a ToolResultCompacted event per step, which *is* the ledger:
@@ -761,7 +793,7 @@ func (l *Loop) compactWithStatus(messages []llm.Message) ([]llm.Message, bool, e
 		// no second copy held on the Loop — that copy was the bug, because it did
 		// not survive the turn boundary the log does.
 		if err := plan.Apply(l.log); err != nil {
-			return nil, false, err
+			return preparedHistory{}, false, err
 		}
 		if len(l.pendingShown) > 0 {
 			l.dropCompactedShown(plan)
@@ -775,13 +807,13 @@ func (l *Loop) compactWithStatus(messages []llm.Message) ([]llm.Message, bool, e
 	if plan.Insufficient {
 		spans, err := l.log.DeriveMessageSpans()
 		if err != nil {
-			return nil, false, err
+			return preparedHistory{}, false, err
 		}
 		if len(spans) > 0 {
 			evPlan := PlanEvictionFor(spans, l.cfg.SystemPrompt, schemas, budget, &l.calib, target)
 			if !evPlan.Empty() {
 				if err := evPlan.Apply(l.log); err != nil {
-					return nil, false, err
+					return preparedHistory{}, false, err
 				}
 				if len(l.pendingShown) > 0 {
 					l.dropEvictedShown(evPlan)
@@ -795,58 +827,119 @@ func (l *Loop) compactWithStatus(messages []llm.Message) ([]llm.Message, bool, e
 
 	if plan.Insufficient {
 		if err := l.reportOverflow(plan); err != nil {
-			return nil, false, err
+			return preparedHistory{}, false, err
 		}
 	}
 
 	if !changed {
-		return messages, false, nil
+		if !holds {
+			prep, err := l.prepareHistory(messages)
+			if err != nil {
+				return preparedHistory{}, false, err
+			}
+			return prep, false, nil
+		}
+		return planned, false, nil
 	}
 
 	// Re-derive rather than patching in place. The projection is the only
 	// thing that decides what a compaction or eviction means, and reading it
 	// back here is what guarantees the request and the log cannot disagree.
 	derived, err := l.log.DeriveMessagesView()
-	return derived, true, err
+	if err != nil {
+		return preparedHistory{}, true, err
+	}
+	prep, err := l.prepareHistory(derived)
+	return prep, true, err
 }
 
 // recoverFromOverflow tightens the token calibrator after a server
 // context-length refusal and runs emergency tiered compaction once.
-func (l *Loop) recoverFromOverflow(messages []llm.Message) ([]llm.Message, bool, error) {
+func (l *Loop) recoverFromOverflow(messages []llm.Message) (preparedHistory, bool, error) {
 	schemas := l.wireSchemas()
 	if ServerSideClearing(l.cfg.Provider, schemas) {
-		return messages, false, nil
+		return preparedHistory{}, false, nil
 	}
 	if ServerSideEditing(l.cfg.Provider) && !AtTurnBoundary(messages) {
-		return messages, false, nil
+		return preparedHistory{}, false, nil
 	}
 	l.calib.Tighten(l.lastEstimate, l.Budget().Threshold())
-	return l.compactWithStatus(messages)
+	return l.compactPrepared(messages)
 }
 
-// projectForWire applies the read-only history filters that assembleRequest
-// runs before sending a request on the wire: stripping stale reasoning (without
-// recording stale drops), removing mid-conversation system notices when the
-// target does not freeze frames, and stripping non-replayable reasoning blocks
-// (without appending ProvenanceDropped).
+// prepareHistory runs the wire-shaping history filters once: stripping stale
+// signed reasoning on server-side-editing providers (see
+// session.StripStaleReasoning), removing mid-conversation system notices when
+// the target does not freeze frames, and stripping non-replayable
+// provider-private state via llm.PrepareHistoryFor.
 //
-// Compaction planning and server-side overflow detection run over this
-// projection so tokens the wire will never carry do not trigger premature
-// compaction or false overflow events. assembleRequest remains the single owner
-// of recording drop and stale-reasoning events to the log.
-func (l *Loop) projectForWire(messages []llm.Message) ([]llm.Message, error) {
+// It does not write to the log; assembleRequest commits staleDrops and drops
+// once per step via recordPreparedDrops from the final prepared slice.
+func (l *Loop) prepareHistory(messages []llm.Message) (preparedHistory, error) {
+	// A log written by a build that compacted client-side still holds edits,
+	// and the projection replays them. Where thinking is bound to the history
+	// that is a 400 on every block signed behind an edit, so those blocks go
+	// before anything else looks at the history (see session.StripStaleReasoning).
+	// Settle the wire frame first when it has not yet opened (for example when
+	// openTurn deferred a pre-frame log mid tool round until the new user
+	// message landed), so StripStale sees any frame boundary it records.
+	if l.wire.Frame == nil && l.freezes() {
+		if err := l.settleFrame(); err != nil {
+			return preparedHistory{}, err
+		}
+	}
+	var staleDrops []session.StaleDrop
 	if ServerSideEditing(l.cfg.Provider) {
-		stripped, _, err := l.log.StripStale(messages)
+		stripped, drops, err := l.log.StripStale(messages)
 		if err != nil {
-			return nil, err
+			return preparedHistory{}, err
 		}
 		messages = stripped
+		staleDrops = drops
 	}
+
+	// A conversation that moved to a target without mid-conversation system
+	// messages still holds the notices an earlier target was sent. Those are
+	// addressed to the provider that took them, and a target that cannot carry
+	// one gets the history without it.
 	if !l.freezes() {
 		messages = withoutSystemMessages(messages)
 	}
-	prepared, _ := llm.PrepareHistoryFor(messages, l.cfg.Provider, l.cfg.Model)
-	return prepared, nil
+
+	// Provider-private state that this target cannot replay is stripped here,
+	// and the removal is logged once from the final prepared slice before
+	// streaming. Cross-provider handoff is explicitly lossy.
+	prepareFn := l.prepareHistoryFor
+	if prepareFn == nil {
+		prepareFn = llm.PrepareHistoryFor
+	}
+	prepared, drops := prepareFn(messages, l.cfg.Provider, l.cfg.Model)
+	return preparedHistory{
+		messages:   prepared,
+		staleDrops: staleDrops,
+		drops:      drops,
+	}, nil
+}
+
+// recordPreparedDrops appends stale-reasoning and provenance drop records for
+// the step's final prepared history slice.
+func (l *Loop) recordPreparedDrops(p preparedHistory) error {
+	if ServerSideEditing(l.cfg.Provider) {
+		if err := l.log.RecordStale(p.staleDrops, l.cfg.Provider.Name(), l.cfg.Model); err != nil {
+			return err
+		}
+	}
+	return l.log.RecordProvenanceDrops(p.drops)
+}
+
+func sameMessageSlice(a, b []llm.Message) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	if len(a) == 0 {
+		return true
+	}
+	return &a[0] == &b[0]
 }
 
 // dropCompactedShown removes pending OnShown callbacks for any tool result
@@ -925,17 +1018,13 @@ func (l *Loop) commitPendingShown() {
 // is still over Manvi's own threshold. That is the same condition the
 // client-side planner reports as Insufficient, and it is recorded and flagged
 // the same way.
-func (l *Loop) reportServerSideOverflow(messages []llm.Message, schemas []llm.ToolSchema) error {
-	projected, err := l.projectForWire(messages)
-	if err != nil {
-		return err
-	}
+func (l *Loop) reportServerSideOverflow(prepared []llm.Message, schemas []llm.ToolSchema) error {
 	budget := l.Budget()
 	target := CompactionTarget{Provider: l.cfg.Provider, Model: l.cfg.Model}
-	if CountRequestTokensFor(l.cfg.SystemPrompt, schemas, projected, target) <= budget.Threshold() {
+	if CountRequestTokensFor(l.cfg.SystemPrompt, schemas, prepared, target) <= budget.Threshold() {
 		return nil
 	}
-	after := EstimateAfterServerClearingFor(l.cfg.SystemPrompt, schemas, projected, target)
+	after := EstimateAfterServerClearingFor(l.cfg.SystemPrompt, schemas, prepared, target)
 	if after <= budget.Threshold() {
 		return nil
 	}
@@ -1426,14 +1515,14 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 		// text and no tool call" printed about one that carried both.
 		out.FinalTruncated, out.FinalEmpty = false, false
 
-		messages, err := l.enterStep(ctx, currentTurn, step)
+		prepared, err := l.enterStep(ctx, currentTurn, step)
 		if err != nil {
 			return l.endedByError(ctx, &out, err)
 		}
 
 		var response llm.Response
 		for overflowRetries := 0; ; overflowRetries++ {
-			response, err = l.step(ctx, messages)
+			response, err = l.step(ctx, prepared)
 			if err == nil {
 				break
 			}
@@ -1450,7 +1539,7 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 				}
 				return l.endedByError(ctx, &out, err)
 			}
-			nextMessages, recovered, compactErr := l.recoverFromOverflow(messages)
+			nextPrepared, recovered, compactErr := l.recoverFromOverflow(prepared.messages)
 			if compactErr != nil {
 				return l.endedByError(ctx, &out, compactErr)
 			}
@@ -1461,7 +1550,7 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 				}
 				return l.endedByError(ctx, &out, err)
 			}
-			messages = nextMessages
+			prepared = nextPrepared
 		}
 		l.recordUsage(&out, step, response.Usage)
 		if err := l.appendAssistantMessage(response); err != nil {
@@ -1760,44 +1849,54 @@ func (l *Loop) openTurn(ctx context.Context, prompt llm.Message) (int, error) {
 }
 
 // enterStep projects the history the step will send and runs the pre-step
-// waterfall over it — which is where compaction, and the overflow record when
-// compaction cannot make history fit, happen. It opens the step in the log.
-func (l *Loop) enterStep(ctx context.Context, turn, step int) ([]llm.Message, error) {
+// waterfall over it — which is where preparation, compaction, and the overflow
+// record when compaction cannot make history fit, happen. It opens the step in
+// the log.
+func (l *Loop) enterStep(ctx context.Context, turn, step int) (preparedHistory, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return preparedHistory{}, err
 	}
 	if err := CheckSpendBreaker(l.cfg.SpendConfigDir, l.sessionID); err != nil {
-		return nil, err
+		return preparedHistory{}, err
 	}
 	// History is always projected from the log. There is no other source.
 	messages, err := l.log.DeriveMessagesView()
 	if err != nil {
-		return nil, err
+		return preparedHistory{}, err
 	}
 
 	pre, err := bus.Waterfall(l.bus, PreStep{
 		Ctx: ctx, Turn: turn, Step: step, Messages: messages,
 	})
 	if err != nil {
-		return nil, err
+		return preparedHistory{}, err
 	}
 	if pre.Reject != nil {
-		return nil, fmt.Errorf("agent: step %d rejected: %w", step, pre.Reject)
+		return preparedHistory{}, fmt.Errorf("agent: step %d rejected: %w", step, pre.Reject)
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return preparedHistory{}, err
 	}
-	messages = pre.Messages
+
+	var prep preparedHistory
+	if pre.prepared != nil && sameMessageSlice(pre.Messages, pre.prepared.messages) {
+		prep = *pre.prepared
+	} else {
+		prep, err = l.prepareHistory(pre.Messages)
+		if err != nil {
+			return preparedHistory{}, err
+		}
+	}
 
 	if _, err := l.log.Append(session.StepStart, nil); err != nil {
-		return nil, err
+		return preparedHistory{}, err
 	}
 	// Per step, so a step that ends without a response cannot inherit the
 	// previous step's figures. It reads as having had no response until
 	// recordUsage replaces it.
 	l.spent = session.StepEndData{NoResponse: true}
 	l.stepOpen = true
-	return messages, nil
+	return prep, nil
 }
 
 // price adds one step's charge to the outcome, or counts the step as unpriced.
@@ -2634,8 +2733,8 @@ func isNullResponse(r llm.Response) bool {
 }
 
 // step runs one model call and records it.
-func (l *Loop) step(ctx context.Context, messages []llm.Message) (llm.Response, error) {
-	request, err := l.assembleRequest(ctx, messages)
+func (l *Loop) step(ctx context.Context, prepared preparedHistory) (llm.Response, error) {
+	request, err := l.assembleRequest(ctx, prepared)
 	if err != nil {
 		return llm.Response{}, err
 	}
@@ -2648,9 +2747,10 @@ func (l *Loop) step(ctx context.Context, messages []llm.Message) (llm.Response, 
 	return resp, nil
 }
 
-// assembleRequest builds the request one step sends, shaped by the llm/request
-// waterfall and checked before anything goes on the wire.
-func (l *Loop) assembleRequest(ctx context.Context, messages []llm.Message) (llm.Request, error) {
+// assembleRequest builds the request one step sends from the already-prepared
+// history, records stale/provenance drops once, shapes it through the
+// llm/request waterfall, and checks it before anything goes on the wire.
+func (l *Loop) assembleRequest(ctx context.Context, prepared preparedHistory) (llm.Request, error) {
 	schemas := l.schemas()
 	if l.wire.Frame == nil {
 		// A request assembled outside a turn (Run settles the frame first).
@@ -2659,37 +2759,11 @@ func (l *Loop) assembleRequest(ctx context.Context, messages []llm.Message) (llm
 		}
 	}
 
-	// A log written by a build that compacted client-side still holds edits,
-	// and the projection replays them. Where thinking is bound to the history
-	// that is a 400 on every block signed behind an edit, so those blocks go
-	// before anything else looks at the history (see session.StripStaleReasoning).
-	if ServerSideEditing(l.cfg.Provider) {
-		stripped, drops, err := l.log.StripStale(messages)
-		if err != nil {
-			return llm.Request{}, err
-		}
-		if err := l.log.RecordStale(drops, l.cfg.Provider.Name(), l.cfg.Model); err != nil {
-			return llm.Request{}, err
-		}
-		messages = stripped
-	}
-
-	// A conversation that moved to a target without mid-conversation system
-	// messages still holds the notices an earlier target was sent. Those are
-	// addressed to the provider that took them, and a target that cannot carry
-	// one gets the history without it.
-	if !l.freezes() {
-		messages = withoutSystemMessages(messages)
-	}
-
-	// Provider-private state that this target cannot replay is stripped here,
-	// and the removal is logged. Cross-provider handoff is explicitly lossy.
-	prepared, drops := llm.PrepareHistoryFor(messages, l.cfg.Provider, l.cfg.Model)
-	if err := l.log.RecordProvenanceDrops(drops); err != nil {
+	if err := l.recordPreparedDrops(prepared); err != nil {
 		return llm.Request{}, err
 	}
 
-	request := l.newRequest(prepared, schemas, l.effort)
+	request := l.newRequest(prepared.messages, schemas, l.effort)
 
 	shaped, err := bus.Waterfall(l.bus, LLMRequest{Ctx: ctx, Request: request})
 	if err != nil {
