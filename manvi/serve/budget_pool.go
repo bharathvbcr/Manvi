@@ -170,9 +170,14 @@ func (p *BudgetPool) hydrate(ctx context.Context) error {
 	}
 	callCtx, cancel := context.WithTimeout(ctx, budgetPoolStoreTimeout)
 	defer cancel()
-	rows, _, err := p.store.EvidenceList(callCtx, BudgetPoolEvidenceTaskID)
+	rows, truncated, err := p.store.EvidenceList(callCtx, BudgetPoolEvidenceTaskID)
 	if err != nil {
 		return fmt.Errorf("hydrate budget pool from dc-store: %w", err)
+	}
+	if truncated {
+		// The list drops the oldest rows first, which are the registrations and
+		// early spend: replaying the rest would lose exhausted groups and spend.
+		return fmt.Errorf("hydrate budget pool from dc-store: %s evidence exceeds one list; refusing to restore groups from a partial history", BudgetPoolEvidenceType)
 	}
 	slices.SortFunc(rows, func(a, b store.EvidenceRow) int {
 		return cmp.Compare(a.ID, b.ID)

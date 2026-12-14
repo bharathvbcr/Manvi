@@ -414,3 +414,26 @@ func TestBudgetPoolPersistsAndHydratesAcrossRestarts(t *testing.T) {
 	// Keep devcouncil import referenced when needed in future tests.
 	_ = devcouncil.PathChecker(nil)
 }
+
+// budgetTruncatedEvidenceStore answers every evidence list as dc-store does when a
+// task holds more rows than one list returns: the newest rows, flagged
+// truncated. The rows it drops are the oldest, which for a budget ledger are
+// spend records and group registrations.
+type budgetTruncatedEvidenceStore struct{}
+
+func (budgetTruncatedEvidenceStore) EvidenceList(context.Context, string) ([]store.EvidenceRow, bool, error) {
+	return nil, true, nil
+}
+
+func (budgetTruncatedEvidenceStore) EvidenceAppend(context.Context, string, string, string, string, json.RawMessage) (int64, error) {
+	return 1, nil
+}
+
+func TestBudgetLedgerReadsRefuseATruncatedEvidenceList(t *testing.T) {
+	if _, err := ReadConsumedBudget(context.Background(), budgetTruncatedEvidenceStore{}, "t"); err == nil {
+		t.Error("ReadConsumedBudget accepted a truncated evidence list: consumption would be undercounted and the ceiling checked against a partial total")
+	}
+	if _, err := NewBudgetPoolWithStore(context.Background(), budgetTruncatedEvidenceStore{}); err == nil {
+		t.Error("NewBudgetPoolWithStore hydrated from a truncated evidence list: exhausted groups and spend could be lost on restart")
+	}
+}

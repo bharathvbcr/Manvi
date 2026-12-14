@@ -415,9 +415,15 @@ func ReadConsumedBudget(ctx context.Context, client budgetEvidenceStore, rootTas
 	if client == nil {
 		return totals, nil
 	}
-	rows, _, err := client.EvidenceList(ctx, rootTaskID)
+	rows, truncated, err := client.EvidenceList(ctx, rootTaskID)
 	if err != nil {
 		return totals, fmt.Errorf("read budget consumption from dc-store: %w", err)
+	}
+	if truncated {
+		// dc-store returns the newest rows and drops the oldest past its list
+		// cap, so a truncated list undercounts consumption: a ceiling checked
+		// against it would admit spend the task has already used.
+		return totals, fmt.Errorf("read budget consumption from dc-store: evidence for task %q exceeds one list; refusing to check ceilings against a partial total", rootTaskID)
 	}
 	for _, row := range rows {
 		if row.Type != BudgetConsumptionEvidenceType {
