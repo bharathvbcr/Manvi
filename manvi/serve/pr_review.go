@@ -1,6 +1,7 @@
 package serve
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/ed25519"
@@ -15,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -24,12 +26,14 @@ import (
 	"unicode/utf8"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
+	dcredact "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/bedrock"
 	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
+	"github.com/bharathvbcr/Manvi/manvi/llm/redact"
 )
 
 const (
@@ -67,6 +71,10 @@ const (
 	// prReviewLedgerReadTimeout bounds the spend read after the reviewers,
 	// which runs whether or not the review's own deadline has passed.
 	prReviewLedgerReadTimeout = 10 * time.Second
+	// autoFixContextLines and maxAutoFixReadBytes bound the file context an
+	// auto-fix request carries: a window around the finding, not the file.
+	autoFixContextLines = 80
+	maxAutoFixReadBytes = 32 << 10
 )
 
 // prReviewOutputTokens is one model call's output allowance: what the caller
@@ -253,6 +261,21 @@ type PRReviewDeps struct {
 	NewBedrock func() llm.Provider
 	// VerifierBinary is the pinned dcverify binary for auto-fix verification.
 	VerifierBinary string
+	// RedactBinary is the optional pinned dcredact executable path.
+	// It is validated to lie strictly outside the untrusted checkout root.
+	RedactBinary string
+	// RequireRedactBinary forces egress redaction to fail closed if no dcredact
+	// executable is available outside the untrusted checkout root.
+	RequireRedactBinary bool
+	// CredentialsScrubber optionally scrubs known process credentials before
+	// LLM egress (typically *credentials.Scrubber).
+	CredentialsScrubber redact.CredentialCleaner
+	// RearmCredentials optionally re-arms CredentialsScrubber before each
+	// outbound LLM request.
+	RearmCredentials func()
+	// RedactScrubber optionally overrides the DevCouncil egress scrubber
+	// constructed for a review run.
+	RedactScrubber *dcredact.Scrubber
 	// Devmap returns a DevmapClient for a validated worktree root.
 	Devmap func(worktree string) DevmapClient
 	// NewVerifier builds a PathChecker for auto-fix verification.
@@ -452,6 +475,19 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 		Ledger: ledger,
 		TaskID: params.TaskID,
 	}
+	// Everything sent to a reviewer or to auto-fix passes the egress
+	// redaction first: the diff, DevMap's context, commit messages and the
+	// pull request's own text all come from the repository under review.
+	dcScrubber, err := m.resolvePRReviewScrubber(root)
+	if err != nil {
+		return nil, &Error{Code: ErrInternal, Message: fmt.Sprintf("configure egress redaction: %v", err)}
+	}
+	var egress llm.Provider = &redact.Provider{
+		Inner:            meteredProvider,
+		DCRedact:         dcScrubber,
+		Credentials:      m.Deps.CredentialsScrubber,
+		RearmCredentials: m.Deps.RearmCredentials,
+	}
 	// A model with no rate on the persona's tier is one Bedrock does not
 	// offer that tier for (Claude has no flex), and the ledger refuses it at
 	// every call. Refuse it here, naming the model, rather than start a
@@ -522,7 +558,7 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 	outcomes := make([]personaOutcome, len(personas))
 	// The isolation claim in the signed record is judged from what reached
 	// the provider, not from the request this loop builds.
-	probe := &isolationRecorder{Provider: meteredProvider}
+	probe := &isolationRecorder{Provider: egress}
 	// reviewCost is what this review's reviewer calls cost, priced from the
 	// usage each reply reported; it stays unknown when any call that may
 	// have been billed has no usage to price.
@@ -705,7 +741,7 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 	// Optional opt-in auto-fix workflow (never holds GitHub credentials).
 	var autoFixRes *PRAutoFixResult
 	if params.AutoFix != nil && params.AutoFix.Enabled {
-		afRes, afIn, afOut := m.runAutoFix(runCtx, root, params, ledger, meteredProvider, inlineComments)
+		afRes, afIn, afOut := m.runAutoFix(runCtx, root, params, ledger, meteredProvider, egress, inlineComments)
 		totalInTok += afIn
 		totalOutTok += afOut
 		autoFixRes = afRes
@@ -1366,7 +1402,7 @@ func scanJSONObject(s string) (string, bool) {
 	return "", false
 }
 
-func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRReviewParams, ledger *budget.Ledger, provider *budget.Provider, comments []PRInlineComment) (*PRAutoFixResult, int, int) {
+func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRReviewParams, ledger *budget.Ledger, provider *budget.Provider, egress llm.Provider, comments []PRInlineComment) (*PRAutoFixResult, int, int) {
 	res := &PRAutoFixResult{Requested: true}
 	if params.AutoFix.IsFork {
 		res.SkippedReason = "fork pull requests are not eligible for auto-fix"
@@ -1390,9 +1426,9 @@ func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRR
 		return res, 0, 0
 	}
 
-	// Read target file from checkout to provide focused context.
+	// Read a bounded line window around target.Line without loading the full file.
 	fullPath := filepath.Join(root, filepath.FromSlash(target.Path))
-	fileBytes, err := os.ReadFile(fullPath)
+	fileWindow, startLine, endLine, truncated, err := readBoundedLineWindow(fullPath, target.Line, autoFixContextLines, maxAutoFixReadBytes)
 	if err != nil {
 		res.SkippedReason = fmt.Sprintf("unable to read target file: %v", err)
 		return res, 0, 0
@@ -1409,8 +1445,12 @@ func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRR
 		}
 	}
 
-	fixPrompt := fmt.Sprintf("Generate a minimal unified diff (git apply format, starting with --- a/%s and +++ b/%s) fixing ONLY this finding:\nPath: %s:%d\nFinding: %s\n\nCurrent file:\n%s\n\nReturn ONLY the unified diff.",
-		target.Path, target.Path, target.Path, target.Line, target.Body, string(fileBytes))
+	windowHeader := fmt.Sprintf("Current file (%s, lines %d-%d):", target.Path, startLine, endLine)
+	if truncated {
+		windowHeader = fmt.Sprintf("Current file (%s, bounded window lines %d-%d):", target.Path, startLine, endLine)
+	}
+	fixPrompt := fmt.Sprintf("Generate a minimal unified diff (git apply format, starting with --- a/%s and +++ b/%s) fixing ONLY this finding:\nPath: %s:%d\nFinding: %s\n\n%s\n%s\n\nReturn ONLY the unified diff.",
+		target.Path, target.Path, target.Path, target.Line, target.Body, windowHeader, fileWindow)
 	fixReq := llm.Request{
 		Model:       model,
 		System:      "You generate minimal, surgical unified git diffs to fix verified code review findings. Output only valid unified diff text.",
@@ -1429,7 +1469,8 @@ func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRR
 		res.SkippedReason = fmt.Sprintf("the budget left after the reviewers cannot carry an auto-fix call of %d output tokens", outputFloor(fixReq.MaxTokens))
 		return res, 0, 0
 	}
-	text, usage, stop, err := invokeMeteredReview(ctx, provider, fixReq)
+	// Sized against the metered provider, sent through the redacting one.
+	text, usage, stop, err := invokeMeteredReview(ctx, egress, fixReq)
 	if err != nil {
 		res.SkippedReason = fmt.Sprintf("auto-fix generation failed: %v", err)
 		return res, usage.InputTokens, usage.OutputTokens
@@ -2189,6 +2230,130 @@ func isPRReviewSHA40(s string) bool {
 		}
 	}
 	return true
+}
+
+func (m *PRReviewModule) resolvePRReviewScrubber(root string) (*dcredact.Scrubber, error) {
+	if m.Deps.RedactScrubber != nil {
+		if m.Deps.RedactScrubber.Client != nil && strings.TrimSpace(m.Deps.RedactScrubber.Client.Binary) != "" {
+			if _, err := dcredact.ResolveOutside(root, strings.TrimSpace(m.Deps.RedactScrubber.Client.Binary)); err != nil {
+				return nil, err
+			}
+		}
+		return m.Deps.RedactScrubber, nil
+	}
+
+	explicit := strings.TrimSpace(m.Deps.RedactBinary)
+	client, err := dcredact.ResolveOutside(root, explicit)
+	if err != nil {
+		// Always fail closed if a binary was found inside the untrusted repo,
+		// if an explicit binary path was configured, or if a binary is required.
+		if explicit != "" || m.Deps.RequireRedactBinary || !errors.Is(err, exec.ErrNotFound) {
+			return nil, err
+		}
+		return &dcredact.Scrubber{}, nil
+	}
+	return &dcredact.Scrubber{
+		Client:        client,
+		RequireBinary: true,
+	}, nil
+}
+
+// readBoundedLineWindow streams path line-by-line without loading the entire
+// file into memory and extracts a bounded window of lines centered on
+// targetLine (at most ±contextLines and capped at maxBytes).
+func readBoundedLineWindow(path string, targetLine, contextLines, maxBytes int) (snippet string, startLine, endLine int, truncated bool, err error) {
+	if targetLine <= 0 {
+		targetLine = 1
+	}
+	if contextLines < 0 {
+		contextLines = 0
+	}
+	if maxBytes <= 0 {
+		maxBytes = maxAutoFixReadBytes
+	}
+
+	f, err := os.Open(path) //nolint:gosec // path is validated under canonical checkout root by checkPRReviewRepoPath
+	if err != nil {
+		return "", 0, 0, false, err
+	}
+	defer func() { _ = f.Close() }()
+
+	info, err := f.Stat()
+	if err != nil {
+		return "", 0, 0, false, err
+	}
+	if !info.Mode().IsRegular() {
+		return "", 0, 0, false, errors.New("target path is not a regular file")
+	}
+
+	wantStart := max(1, targetLine-contextLines)
+	wantEnd := targetLine + contextLines
+
+	reader := bufio.NewReaderSize(f, 32<<10)
+	var out strings.Builder
+	lineNum := 1
+
+	for {
+		if lineNum > wantEnd {
+			if _, peekErr := reader.Peek(1); peekErr == nil {
+				truncated = true
+			}
+			break
+		}
+
+		var lineDone bool
+		for !lineDone {
+			frag, sliceErr := reader.ReadSlice('\n')
+			switch {
+			case sliceErr == nil:
+				lineDone = true
+			case errors.Is(sliceErr, bufio.ErrBufferFull):
+			case errors.Is(sliceErr, io.EOF):
+				lineDone = true
+			default:
+				return "", 0, 0, false, sliceErr
+			}
+
+			if len(frag) > 0 && lineNum >= wantStart && lineNum <= wantEnd {
+				if startLine == 0 {
+					startLine = lineNum
+				}
+				endLine = lineNum
+				remaining := maxBytes - out.Len()
+				if remaining <= 0 {
+					truncated = true
+					return out.String(), startLine, endLine, truncated, nil
+				}
+				if len(frag) > remaining {
+					cut := remaining
+					for cut > 0 && !utf8.RuneStart(frag[cut]) {
+						cut--
+					}
+					out.Write(frag[:cut])
+					truncated = true
+					return out.String(), startLine, endLine, truncated, nil
+				}
+				out.Write(frag)
+			}
+
+			if errors.Is(sliceErr, io.EOF) {
+				if wantStart > 1 {
+					truncated = true
+				}
+				return out.String(), startLine, endLine, truncated, nil
+			}
+		}
+
+		if lineNum < wantStart {
+			truncated = true
+		}
+		lineNum++
+	}
+
+	if wantStart > 1 {
+		truncated = true
+	}
+	return out.String(), startLine, endLine, truncated, nil
 }
 
 func checkPRReviewRepoPath(p string) error {

@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"hash/crc32"
 	"io"
 	"net/http"
@@ -21,6 +22,7 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
+	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/bedrock"
@@ -958,5 +960,279 @@ func TestApplyGitPatchRequiresIncludePathsAndEnforcesScope(t *testing.T) {
 	got, _ := worktreeStatusPaths(t, repoDir)
 	if !slices.Equal(got, []string{"a.go"}) {
 		t.Fatalf("modified files = %v, want [a.go]", got)
+	}
+}
+
+type testWithheldCleaner struct{}
+
+func (testWithheldCleaner) Clean(_ string) string {
+	return credentials.Withheld + ": test unarmed]"
+}
+
+func TestPRReviewScrubsSecretsBeforeBedrockEgress(t *testing.T) {
+	const (
+		leakedAWSKey  = "AKIAIOSFODNN7EXAMPLE"
+		leakedGHToken = "ghp_1234567890abcdefghijklmnopQRSTUV"
+		procSecret    = "manvi-internal-process-secret-424242"
+	)
+
+	repoDir, baseSHA, _, _ := makeTestGitRepo(t)
+	// Add a commit whose diff contains raw credentials.
+	if err := os.WriteFile(filepath.Join(repoDir, "a.go"),
+		[]byte("package main\n\nconst key = \""+leakedAWSKey+"\"\nconst tok = \""+procSecret+"\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repoDir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runGit("add", "a.go")
+	runGit("commit", "-m", "leak secrets")
+	secretHeadSHA := runGit("rev-parse", "HEAD")
+
+	srv, calls := startFakeBedrock(t, func(_ int, _ recordedBedrockCall) string {
+		return `{"summary":"Reviewed","findings":[]}`
+	})
+	credScrubber := credentials.NewScrubber()
+	credScrubber.WatchValue(procSecret, "TEST_PROC_SECRET")
+
+	mod := &PRReviewModule{
+		Deps: PRReviewDeps{
+			NewBedrock: func() llm.Provider {
+				return bedrock.New(bedrock.Config{
+					Region:          "us-east-1",
+					Endpoint:        srv.URL,
+					AccessKeyID:     "AKIAIOSFODNN7EXAMPLE",
+					SecretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+					HTTPClient:      srv.Client(),
+				}, nil)
+			},
+			CredentialsScrubber: credScrubber,
+		},
+	}
+
+	paramsRaw, err := json.Marshal(PRReviewParams{
+		CheckoutPath: repoDir,
+		BaseSHA:      baseSHA,
+		HeadSHA:      secretHeadSHA,
+		DevMapSlices: []PRDevMapSlice{{
+			Path:    "a.go",
+			Snippet: "snippet with " + leakedGHToken,
+		}},
+		BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	resps := roundTrip(t, Options{Modules: []Module{mod}}, Request{ID: "scrub-1", Op: OpWorkReviewPR, Params: paramsRaw})
+	if !resps[0].OK {
+		t.Fatalf("work.review.pr failed: %+v", resps[0].Error)
+	}
+	if len(*calls) != 2 {
+		t.Fatalf("expected 2 Bedrock calls, got %d", len(*calls))
+	}
+	for i, c := range *calls {
+		body := c.Messages[0].Content[0].Text
+		for _, forbidden := range []string{leakedAWSKey, leakedGHToken, procSecret} {
+			if strings.Contains(body, forbidden) {
+				t.Errorf("call %d leaked secret %q to Bedrock", i, forbidden)
+			}
+		}
+	}
+}
+
+func TestPRReviewRejectsRepoLocalRedactBinary(t *testing.T) {
+	repoDir, baseSHA, head1SHA, _ := makeTestGitRepo(t)
+	planted := filepath.Join(repoDir, "dcredact")
+	if err := os.WriteFile(planted, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	srv, calls := startFakeBedrock(t, func(_ int, _ recordedBedrockCall) string {
+		return `{"summary":"should not run","findings":[]}`
+	})
+	mod := &PRReviewModule{
+		Deps: PRReviewDeps{
+			NewBedrock: func() llm.Provider {
+				return bedrock.New(bedrock.Config{
+					Region:          "us-east-1",
+					Endpoint:        srv.URL,
+					AccessKeyID:     "AKIAIOSFODNN7EXAMPLE",
+					SecretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+					HTTPClient:      srv.Client(),
+				}, nil)
+			},
+			RedactBinary: planted,
+		},
+	}
+
+	paramsRaw, _ := json.Marshal(PRReviewParams{
+		CheckoutPath:   repoDir,
+		BaseSHA:        baseSHA,
+		HeadSHA:        head1SHA,
+		BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000},
+	})
+	resps := roundTrip(t, Options{Modules: []Module{mod}}, Request{ID: "repo-bin-1", Op: OpWorkReviewPR, Params: paramsRaw})
+	if resps[0].OK {
+		t.Fatalf("expected repo-local dcredact binary to be rejected")
+	}
+	if len(*calls) != 0 {
+		t.Fatalf("expected 0 Bedrock calls when repo-local dcredact is rejected, got %d", len(*calls))
+	}
+}
+
+func TestPRReviewUnarmedCredentialsFailsClosedWithZeroBudget(t *testing.T) {
+	repoDir, baseSHA, head1SHA, _ := makeTestGitRepo(t)
+	srv, calls := startFakeBedrock(t, func(_ int, _ recordedBedrockCall) string {
+		return `{"summary":"should not run","findings":[]}`
+	})
+	mod := &PRReviewModule{
+		Deps: PRReviewDeps{
+			NewBedrock: func() llm.Provider {
+				return bedrock.New(bedrock.Config{
+					Region:          "us-east-1",
+					Endpoint:        srv.URL,
+					AccessKeyID:     "AKIAIOSFODNN7EXAMPLE",
+					SecretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+					HTTPClient:      srv.Client(),
+				}, nil)
+			},
+			CredentialsScrubber: testWithheldCleaner{},
+		},
+	}
+
+	paramsRaw, _ := json.Marshal(PRReviewParams{
+		CheckoutPath:   repoDir,
+		BaseSHA:        baseSHA,
+		HeadSHA:        head1SHA,
+		BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000},
+	})
+	resps := roundTrip(t, Options{Modules: []Module{mod}}, Request{ID: "unarmed-1", Op: OpWorkReviewPR, Params: paramsRaw})
+	if !resps[0].OK {
+		t.Fatalf("expected structured review result with failed reviewers, got RPC error: %+v", resps[0].Error)
+	}
+	var res PRReviewResult
+	if err := json.Unmarshal(resps[0].Result, &res); err != nil {
+		t.Fatal(err)
+	}
+	if res.OK {
+		t.Fatalf("expected PRReviewResult.OK=false when redaction fails closed")
+	}
+	if len(*calls) != 0 {
+		t.Fatalf("expected 0 Bedrock calls when credentials scrubber is unarmed, got %d", len(*calls))
+	}
+	if res.Budget.SettledCalls != 0 || res.Budget.SettledNanoUSD != 0 || res.Budget.RetainedNanoUSD != 0 {
+		t.Fatalf("expected zero budget usage on failed redaction, got %+v", res.Budget)
+	}
+}
+
+func TestPRReviewAutoFixBoundsFileReadWindow(t *testing.T) {
+	repoDir, baseSHA, _, _ := makeTestGitRepo(t)
+
+	// Build a large file (500 lines, ~50 KiB) so full os.ReadFile would exceed
+	// both the line window and maxAutoFixReadBytes.
+	var big strings.Builder
+	big.WriteString("package main\n")
+	for i := 2; i <= 500; i++ {
+		fmt.Fprintf(&big, "// LINE_%04d %s\n", i, strings.Repeat("x", 90))
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "a.go"), []byte(big.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repoDir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runGit("add", "a.go")
+	runGit("commit", "-m", "large file")
+	largeHeadSHA := runGit("rev-parse", "HEAD")
+
+	// The finding quotes line 250, which is how it anchors and so becomes an
+	// auto-fix target.
+	quote250 := "// LINE_0250 " + strings.Repeat("x", 90)
+	srv, calls := startFakeBedrock(t, func(idx int, _ recordedBedrockCall) string {
+		if idx < 2 {
+			return `{"summary":"Found issue","findings":[{"id":"bug-250","severity":"major","path":"a.go","line":250,"quote":"` + quote250 + `","summary":"Fix line 250"}]}`
+		}
+		return "no patch"
+	})
+	mod := &PRReviewModule{
+		Deps: PRReviewDeps{
+			NewBedrock: func() llm.Provider {
+				return bedrock.New(bedrock.Config{
+					Region:          "us-east-1",
+					Endpoint:        srv.URL,
+					AccessKeyID:     "AKIAIOSFODNN7EXAMPLE",
+					SecretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+					HTTPClient:      srv.Client(),
+				}, nil)
+			},
+		},
+	}
+
+	paramsRaw, _ := json.Marshal(PRReviewParams{
+		CheckoutPath:   repoDir,
+		BaseSHA:        baseSHA,
+		HeadSHA:        largeHeadSHA,
+		BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000},
+		AutoFix:        &PRReviewAutoFixConfig{Enabled: true},
+	})
+	resps := roundTrip(t, Options{Modules: []Module{mod}}, Request{ID: "af-bound-1", Op: OpWorkReviewPR, Params: paramsRaw})
+	if !resps[0].OK {
+		t.Fatalf("work.review.pr failed: %+v", resps[0].Error)
+	}
+	if len(*calls) != 3 {
+		t.Fatalf("expected 3 Bedrock calls (2 personas + 1 auto-fix), got %d", len(*calls))
+	}
+	fixPrompt := (*calls)[2].Messages[0].Content[0].Text
+	if !strings.Contains(fixPrompt, "LINE_0250") {
+		t.Fatalf("expected auto-fix prompt to include target line 250")
+	}
+	if strings.Contains(fixPrompt, "LINE_0002") {
+		t.Fatalf("expected auto-fix prompt to exclude distant line 2")
+	}
+	if strings.Contains(fixPrompt, "LINE_0500") {
+		t.Fatalf("expected auto-fix prompt to exclude distant line 500")
+	}
+	if len(fixPrompt) > maxAutoFixReadBytes+2048 {
+		t.Fatalf("auto-fix prompt too large: %d bytes (window cap %d)", len(fixPrompt), maxAutoFixReadBytes)
+	}
+
+	// Verify byte cap directly on a single huge minified line.
+	hugePath := filepath.Join(t.TempDir(), "minified.js")
+	if err := os.WriteFile(hugePath, []byte(strings.Repeat("a", 128<<10)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	snippet, startLine, endLine, truncated, err := readBoundedLineWindow(hugePath, 1, autoFixContextLines, 4096)
+	if err != nil {
+		t.Fatalf("readBoundedLineWindow: %v", err)
+	}
+	if !truncated || startLine != 1 || endLine != 1 || len(snippet) != 4096 {
+		t.Fatalf("unexpected bounded read result: start=%d end=%d truncated=%v len=%d", startLine, endLine, truncated, len(snippet))
 	}
 }
