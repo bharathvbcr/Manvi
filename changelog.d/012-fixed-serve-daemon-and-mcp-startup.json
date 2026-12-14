@@ -1,0 +1,6 @@
+{
+  "kind": "fixed",
+  "consumers": ["waylode", "vani", "serve"],
+  "summary": "Fixed `manvi serve` daemon reliability (immediate deletion of consumed armed follow-ups, bounded TTL/LRU post-run `r.history` receipts, typed `E_RUN_ENDED` on `work.runs.managed.stop`, bounded single-writer response queue, generic `E_INTERNAL` on socket encode failures), manager-owned single-flight MCP startup with `startup_timeout_seconds` and `-32022` revision negotiation, and isolated-worktree sub-agent artifact/MCP re-rooting.",
+  "pr": 377
+}

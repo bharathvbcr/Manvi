@@ -1,0 +1,8 @@
+{
+  "kind": "added",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "Releases build, sign/notarize (macOS), SBOM (CycloneDX 1.5), checksum and publish `manvi-desktop` for all five platforms beside the `manvi` CLI; `PROVENANCE.json` records the Go compiler version from `manvi/go.mod` alongside Rust and Node, and `release.yml` is checked against `scripts/tool-versions.env`.",
+  "pr": 447
+}

@@ -1,0 +1,6 @@
+{
+  "kind": "added",
+  "consumers": ["cli"],
+  "summary": "Added live terminal tab titles (`MANVI_TERM_TITLE`), OSC 9;4 progress indicators (`MANVI_TERM_PROGRESS`), animated TUI mark, bounded unified diff previews on file-tool approval cards (`write_file`, `patch_file`, `delete_file`), and compact/one-row approval strips for short panes.",
+  "pr": 386
+}

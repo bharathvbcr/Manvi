@@ -1,0 +1,8 @@
+{
+  "kind": "added",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "`scripts/sync-devcouncil-pin.mjs` and the `Sync DevCouncil Pin` workflow read a published DevCouncil release's `release-compat.json`, validate its schema metadata and SHA-256 digests, move the DevCouncil pin in `scripts/module-pins.txt`, `manvi/go.mod`/`go.sum` and `DEVCOUNCIL_RELEASE_TAG` in `scripts/install.sh`, and open a reviewable pull request. `scripts/install.sh` no longer suggests unpinned `cargo install --git` against `main`; it pins to the release tag or the exact commit in `scripts/module-pins.txt`.",
+  "pr": 439
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "added",
+  "consumers": [
+    "waylode",
+    "serve"
+  ],
+  "summary": "Added a fail-closed `llm.Provider` egress redaction middleware (`manvi/llm/redact`) that deep-clones `llm.Request` and scrubs `System`, `llm.TextBlock`, and nested `llm.ToolResultBlock` payloads through both Manvi's `credentials.Scrubber` and DevCouncil's `dc/redact.Scrubber` before calling `Inner.Stream`, forwarding optional provider interfaces (`llm.ReasoningReplayer`, `budget.MaxTokensReporter`, `budget.SearchBounder`, `budget.UnbilledRejector`, `budget.Pricer`, `budget.CostReporter`, `transport.AttemptGatedProvider`).",
+  "pr": 429
+}

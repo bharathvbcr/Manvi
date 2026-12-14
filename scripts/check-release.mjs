@@ -33,6 +33,12 @@ import {
 } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  GENERATED_RELEASE_MARKER,
+  loadFragments,
+  renderChangelog,
+  renderReleaseNotes,
+} from "./render-changelog.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -609,7 +615,186 @@ const firstLine = (/** @type {unknown} */ err) => (err instanceof Error ? err.me
  * CHECKSUMS like any other, and are held to the Go types by a test in
  * manvi/serve rather than to an upstream copy.
  */
-const MANVI_OWNED_CONTRACTS = new Set(["serve.ops.schema.json", "approval.safety.schema.json"]);
+const MANVI_OWNED_CONTRACTS = new Set([
+  "serve.ops.schema.json",
+  "approval.safety.schema.json",
+  "changelog-fragment.schema.json",
+  "upgrade-surface.json",
+]);
+
+export const CONTRACT_GATED_PATHS = Object.freeze([
+  "contracts/upgrade-surface.json",
+  "contracts/serve.ops.schema.json",
+]);
+
+/**
+ * Verify byte-for-byte parity between `renderReleaseNotes(tag, fragments, opts)`
+ * and `docs/releases/<tag>.md`.
+ *
+ * @param {string} root
+ * @param {string} tag
+ * @param {import("./render-changelog.mjs").ChangelogFragment[]} fragments
+ * @param {{ date?: string }} [opts]
+ * @returns {string[]}
+ */
+export function releaseNotesParityProblems(root, tag, fragments, opts = {}) {
+  const normalizedTag = tag.startsWith("v") ? tag : `v${tag}`;
+  const notesPath = path.join(root, "docs", "releases", `${normalizedTag}.md`);
+  if (!existsSync(notesPath)) {
+    return [`missing release notes: docs/releases/${normalizedTag}.md`];
+  }
+  const actual = readFileSync(notesPath, "utf8");
+  const expected = renderReleaseNotes(normalizedTag, fragments, opts);
+  if (actual !== expected) {
+    return [
+      `docs/releases/${normalizedTag}.md does not match rendered changelog.d/ fragments; run \`node scripts/render-changelog.mjs --release ${normalizedTag}\``,
+    ];
+  }
+  return [];
+}
+
+/**
+ * Validate all `changelog.d/` fragments, verify byte-for-byte parity between
+ * generated output and `CHANGELOG.md`, verify every `docs/releases/vX.Y.Z.md`
+ * has a matching heading in `CHANGELOG.md`, and verify generated release notes
+ * parity when `releaseTag` is specified.
+ *
+ * @param {string} root
+ * @param {{ releaseTag?: string, releaseDate?: string }} [opts]
+ * @returns {string[]}
+ */
+export function changelogProblems(root, opts = {}) {
+  /** @type {string[]} */
+  const errors = [];
+  const { fragments, errors: fragmentErrors } = loadFragments(root);
+  errors.push(...fragmentErrors);
+
+  const changelogPath = path.join(root, "CHANGELOG.md");
+  if (!existsSync(changelogPath)) {
+    errors.push("missing CHANGELOG.md");
+    return errors;
+  }
+  const actual = readFileSync(changelogPath, "utf8");
+
+  if (fragmentErrors.length === 0) {
+    try {
+      const expected = renderChangelog(actual, fragments);
+      if (actual !== expected) {
+        errors.push(
+          "CHANGELOG.md does not match rendered changelog.d/ fragments; run `node scripts/render-changelog.mjs`",
+        );
+      }
+    } catch (err) {
+      errors.push(`CHANGELOG.md: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  // Every docs/releases/vX.Y.Z.md file must have a matching `## [X.Y.Z]` section
+  // in CHANGELOG.md so release notes and CHANGELOG.md cannot silently diverge.
+  const releasesDir = path.join(root, "docs", "releases");
+  if (existsSync(releasesDir)) {
+    const releaseFiles = readdirSync(releasesDir)
+      .filter((name) => /^v\d+\.\d+\.\d+\.md$/.test(name))
+      .sort();
+    for (const name of releaseFiles) {
+      const version = name.slice(1, -3);
+      const headingPattern = new RegExp(`^## \\[${version.replace(/\./g, "\\.")}\\]`, "m");
+      if (!headingPattern.test(actual)) {
+        errors.push(`CHANGELOG.md is missing release section [${version}] for docs/releases/${name}`);
+      }
+    }
+  }
+
+  if (opts.releaseTag && fragmentErrors.length === 0) {
+    const notesPath = path.join(root, "docs", "releases", `${opts.releaseTag}.md`);
+    if (existsSync(notesPath)) {
+      const content = readFileSync(notesPath, "utf8");
+      if (content.startsWith(GENERATED_RELEASE_MARKER)) {
+        errors.push(...releaseNotesParityProblems(root, opts.releaseTag, fragments, { date: opts.releaseDate }));
+      }
+    }
+  }
+
+  return errors;
+}
+
+/**
+ * Collect repository-relative paths changed relative to `baseRef` (if set)
+ * and/or in the working tree. Returns an empty array if `root` is not a git
+ * checkout.
+ *
+ * @param {string} root
+ * @param {string} [baseRef]
+ * @returns {string[]}
+ */
+function gitChangedFiles(root, baseRef) {
+  if (!existsSync(path.join(root, ".git"))) return [];
+  /** @type {Set<string>} */
+  const files = new Set();
+  const git = (/** @type {string[]} */ args) =>
+    execFileSync("git", ["-C", root, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+
+  // Uncommitted working-tree and staged edits.
+  try {
+    for (const line of git(["status", "--porcelain"]).split(/\r?\n/)) {
+      if (line.length < 4) continue;
+      let file = line.slice(3).trim();
+      const arrow = file.indexOf(" -> ");
+      if (arrow >= 0) file = file.slice(arrow + 4);
+      if (file) files.add(file.replace(/\\/g, "/"));
+    }
+  } catch {
+    // Ignore non-git or unreadable status.
+  }
+
+  const effectiveBase = baseRef || process.env.GITHUB_BASE_REF || "";
+  if (effectiveBase) {
+    for (const candidate of [`origin/${effectiveBase}`, effectiveBase]) {
+      try {
+        const out = git(["diff", "--name-only", `${candidate}...HEAD`]);
+        for (const line of out.split(/\r?\n/)) {
+          const trimmed = line.trim();
+          if (trimmed) files.add(trimmed.replace(/\\/g, "/"));
+        }
+        break;
+      } catch {
+        // Try next candidate ref.
+      }
+    }
+  }
+
+  return [...files].sort();
+}
+
+/**
+ * Fail when any tracked contract surface (`contracts/upgrade-surface.json` or
+ * `contracts/serve.ops.schema.json`) changed without a corresponding `breaking`
+ * or `migration` fragment under `changelog.d/`.
+ *
+ * @param {string} root
+ * @param {{
+ *   baseRef?: string,
+ *   changedFiles?: string[],
+ *   fragments?: import("./render-changelog.mjs").ChangelogFragment[],
+ * }} [opts]
+ * @returns {string[]}
+ */
+export function contractDiffProblems(root, opts = {}) {
+  const changed = Array.isArray(opts.changedFiles)
+    ? opts.changedFiles.map((f) => f.replace(/\\/g, "/"))
+    : gitChangedFiles(root, opts.baseRef);
+
+  const touchedContracts = CONTRACT_GATED_PATHS.filter((p) => changed.includes(p));
+  if (touchedContracts.length === 0) return [];
+
+  const fragments = Array.isArray(opts.fragments) ? opts.fragments : loadFragments(root).fragments;
+  const hasUpgradeNotice = fragments.some((f) => f.kind === "breaking" || f.kind === "migration");
+  if (hasUpgradeNotice) return [];
+
+  return [
+    `contract surface changed (${touchedContracts.join(", ")}) without a \`breaking\` or \`migration\` fragment under changelog.d/`,
+  ];
+}
 
 /**
  * Manvi vendors DevCouncil's `backend/contracts/` as `contracts/`. The
@@ -914,6 +1099,7 @@ function parseArgs(argv) {
     requirePins: false,
     allowUnpinned: false,
     unsigned: false,
+    baseRef: "",
     root: REPO_ROOT,
     help: false,
   };
@@ -926,6 +1112,7 @@ function parseArgs(argv) {
     else if (arg === "--require-pins") out.requirePins = true;
     else if (arg === "--allow-unpinned") out.allowUnpinned = true;
     else if (arg === "--unsigned") out.unsigned = true;
+    else if (arg === "--base-ref") out.baseRef = argv[++i] || "";
     else if (arg === "--root") out.root = argv[++i] || out.root;
     else throw new Error(`unknown argument: ${arg}`);
   }
@@ -965,6 +1152,8 @@ export function main(argv = process.argv.slice(2)) {
     errors.push(err instanceof Error ? err.message : String(err));
   }
   errors.push(...notesFileProblems(root));
+  errors.push(...changelogProblems(root, args.tag ? { releaseTag: args.tag } : {}));
+  errors.push(...contractDiffProblems(root, { baseRef: args.baseRef }));
   // The opt-out is for a developer's machine only: CI, an explicit
   // --require-pins, or a tag run (--tag) never honours it.
   const allowUnpinned =

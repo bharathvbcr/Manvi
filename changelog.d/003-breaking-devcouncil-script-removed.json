@@ -1,0 +1,8 @@
+{
+  "kind": "breaking",
+  "consumers": ["waylode", "cli", "serve"],
+  "summary": "Removed `devcouncil_script` and the embedded Starlark script runtime (`go.starlark.net`), shrinking core tool schemas, simplifying `Loop.runCall` and `admitInner`, and removing the 10 ms process-wide heap-polling goroutine.",
+  "migration_steps": [
+    "Replace any workflows or prompts referencing `devcouncil_script` with `devcouncil_batch` for parallel read-only lookups or standard sequential tool calls."
+  ]
+}
