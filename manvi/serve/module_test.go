@@ -179,4 +179,3 @@ func TestRegisterTypedRecordsMetadataAndDecodesParams(t *testing.T) {
 		t.Fatalf("invalid JSON expected E_BAD_REQUEST, got %+v", resps[1])
 	}
 }
-
