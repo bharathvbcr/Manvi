@@ -91,11 +91,30 @@ func runTUI(reg *flags.Registry, args []string) error {
 	// printing provider error bodies unredacted.
 	_, scrubber := host.creds()
 
+	ctx, cancel := context.WithCancel(context.Background()) //nolint:gocritic // TUI entry point originates the interactive lifecycle root context
+	defer cancel()
+
+	// A stop signal ends the run the way a quit does. The terminal is raw, so a
+	// Ctrl-C from the keyboard is a key and never reaches here — except while an
+	// external editor owns the terminal in cooked mode, when pauseInterrupt
+	// suppresses SIGINT cancellation so Ctrl-C stays inside the editor. What
+	// does end the run is the window closing (SIGHUP), a supervisor (SIGTERM),
+	// or an interrupt sent to the process while raw mode is active. With no
+	// handler the default action killed the process on the spot: the alternate
+	// screen, mouse reporting and bracketed paste stayed on, the tty stayed raw,
+	// the sessions' leases were never released and a turn in flight never saved
+	// its log. Cancelling the run's context takes the loop's ordinary exit
+	// instead, whose deferred steps restore the terminal and wait for the turns,
+	// and the lease release below follows it.
+	stopped, pauseInterrupt, releaseSignals := cancelOnSignal(cancel, tuiStopSignals...)
+	defer releaseSignals()
+
 	runner, err := tui.New(tui.Config{
-		Host:         host,
-		Title:        "manvi",
-		FirstSession: true,
-		Scrubber:     scrubber,
+		Host:           host,
+		Title:          "manvi",
+		FirstSession:   true,
+		Scrubber:       scrubber,
+		PauseInterrupt: pauseInterrupt,
 	})
 	if errors.Is(err, term.ErrNotATerminal) {
 		// Named rather than generic. "not a terminal" sends an operator looking
@@ -107,21 +126,6 @@ func runTUI(reg *flags.Registry, args []string) error {
 		return err
 	}
 	host.runner = runner
-
-	ctx, cancel := context.WithCancel(context.Background()) //nolint:gocritic // TUI entry point originates the interactive lifecycle root context
-	defer cancel()
-
-	// A stop signal ends the run the way a quit does. The terminal is raw, so a
-	// Ctrl-C from the keyboard is a key and never reaches here; what does is the
-	// window closing (SIGHUP), a supervisor (SIGTERM) or an interrupt sent to
-	// the process. With no handler the default action killed the process on the
-	// spot: the alternate screen, mouse reporting and bracketed paste stayed on,
-	// the tty stayed raw, the sessions' leases were never released and a turn in
-	// flight never saved its log. Cancelling the run's context takes the loop's
-	// ordinary exit instead, whose deferred steps restore the terminal and wait
-	// for the turns, and the lease release below follows it.
-	stopped, releaseSignals := cancelOnSignal(cancel, tuiStopSignals...)
-	defer releaseSignals()
 
 	// Started before the loop and cancelled with it. The index is the one piece
 	// of startup whose cost scales with the repository rather than with the
@@ -228,39 +232,135 @@ func stoppedBy(sig os.Signal, runErr error) error {
 var tuiStopSignals = []os.Signal{os.Interrupt, syscall.SIGTERM, syscall.SIGHUP}
 
 // cancelOnSignal cancels the run on the first of sigs and returns which one
-// arrived (nil if none has) and a function that stops listening.
+// arrived (nil if none has), a pauseInterrupt function that temporarily
+// suppresses os.Interrupt cancellation while keeping SIGINT caught (not
+// SIG_IGN, so child processes inherit default SIGINT handling), and a function
+// that stops listening.
 //
-// Only the first is taken. Once it has been, the handler is removed, so a
-// second signal during the shutdown it started gets the default action: an
-// operator who sends another is asking for the process gone now, and the
-// bounded waits in the teardown are not a reason to refuse them.
-func cancelOnSignal(cancel context.CancelFunc, sigs ...os.Signal) (received func() os.Signal, release func()) {
-	ch := make(chan os.Signal, 1)
-	signal.Notify(ch, sigs...)
+// Only the first active signal is taken. Once it has been, the handler is
+// removed, so a second signal during the shutdown it started gets the default
+// action: an operator who sends another is asking for the process gone now, and
+// the bounded waits in the teardown are not a reason to refuse them.
+func cancelOnSignal(cancel context.CancelFunc, sigs ...os.Signal) (received func() os.Signal, pauseInterrupt func() (resume func()), release func()) {
+	var (
+		hasInterrupt bool
+		stopSigs     []os.Signal
+	)
+	for _, sig := range sigs {
+		if sig == os.Interrupt {
+			hasInterrupt = true
+		} else {
+			stopSigs = append(stopSigs, sig)
+		}
+	}
+
+	var interruptCh chan os.Signal
+	if hasInterrupt {
+		interruptCh = make(chan os.Signal, 1)
+		signal.Notify(interruptCh, os.Interrupt)
+	}
+	var stopCh chan os.Signal
+	if len(stopSigs) > 0 {
+		stopCh = make(chan os.Signal, 1)
+		signal.Notify(stopCh, stopSigs...)
+	}
+
+	stopAll := func() {
+		if interruptCh != nil {
+			signal.Stop(interruptCh)
+		}
+		if stopCh != nil {
+			signal.Stop(stopCh)
+		}
+	}
+
+	pauseReq := make(chan chan struct{})
+	resumeReq := make(chan chan struct{})
 	done := make(chan struct{})
+	stoppedCh := make(chan struct{})
 	var (
 		mu  sync.Mutex
 		got os.Signal
 	)
+
 	go func() {
-		select {
-		case sig := <-ch:
-			mu.Lock()
-			got = sig
-			mu.Unlock()
-			signal.Stop(ch)
-			cancel()
-		case <-done:
+		defer close(stoppedCh)
+		pauseDepth := 0
+		for {
+			select {
+			case ack := <-pauseReq:
+				pauseDepth++
+				close(ack)
+			case ack := <-resumeReq:
+				for drained := false; !drained; {
+					select {
+					case <-interruptCh:
+					default:
+						drained = true
+					}
+				}
+				if pauseDepth > 0 {
+					pauseDepth--
+				}
+				close(ack)
+			case sig := <-interruptCh:
+				if pauseDepth > 0 {
+					continue
+				}
+				mu.Lock()
+				got = sig
+				mu.Unlock()
+				stopAll()
+				cancel()
+				return
+			case sig := <-stopCh:
+				mu.Lock()
+				got = sig
+				mu.Unlock()
+				stopAll()
+				cancel()
+				return
+			case <-done:
+				return
+			}
 		}
 	}()
+
+	pauseInterrupt = func() func() {
+		ack := make(chan struct{})
+		select {
+		case pauseReq <- ack:
+			select {
+			case <-ack:
+			case <-stoppedCh:
+			}
+		case <-stoppedCh:
+			return func() {}
+		}
+		var resumeOnce sync.Once
+		return func() {
+			resumeOnce.Do(func() {
+				ack := make(chan struct{})
+				select {
+				case resumeReq <- ack:
+					select {
+					case <-ack:
+					case <-stoppedCh:
+					}
+				case <-stoppedCh:
+				}
+			})
+		}
+	}
+
 	var once sync.Once
 	return func() os.Signal {
 			mu.Lock()
 			defer mu.Unlock()
 			return got
-		}, func() {
+		}, pauseInterrupt, func() {
 			once.Do(func() {
-				signal.Stop(ch)
+				stopAll()
 				close(done)
 			})
 		}

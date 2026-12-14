@@ -505,3 +505,177 @@ func TestValidateToolArguments(t *testing.T) {
 		t.Errorf("Draft 2020-12 keywords should be left to server, got error: %v", err)
 	}
 }
+
+func TestValidateToolArgumentsRecursiveConstraints(t *testing.T) {
+	schema := json.RawMessage(`{
+		"type": "object",
+		"required": ["mode"],
+		"properties": {
+			"version": {"const": 2},
+			"mode": {"type": "string", "enum": ["fast", "full"]},
+			"budget": {"type": "integer", "minimum": 1, "maximum": 100},
+			"confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+			"query": {"type": "string", "minLength": 2, "maxLength": 5},
+			"kinds": {
+				"type": "array",
+				"minItems": 1,
+				"maxItems": 3,
+				"items": {"type": "string", "enum": ["fn", "type", "mod"]}
+			},
+			"filter": {
+				"type": "object",
+				"required": ["path"],
+				"additionalProperties": false,
+				"properties": {
+					"path": {"type": "string", "minLength": 1},
+					"depth": {"type": "integer", "minimum": 0, "maximum": 10}
+				}
+			},
+			"labels": {
+				"type": "object",
+				"additionalProperties": {"type": "string", "minLength": 1}
+			},
+			"forbidden": false,
+			"anything": true
+		}
+	}`)
+
+	validArgs := map[string]any{
+		"version":    2,
+		"mode":       "fast",
+		"budget":     50,
+		"confidence": 0.75,
+		"query":      "héllo", // 5 UTF-8 runes (6 bytes)
+		"kinds":      []any{"fn", "type"},
+		"filter":     map[string]any{"path": "src/", "depth": 3},
+		"labels":     map[string]any{"env": "prod"},
+		"anything":   map[string]any{"nested": []any{1, "two"}},
+	}
+	if err := ValidateToolArguments(schema, validArgs); err != nil {
+		t.Fatalf("valid recursive arguments rejected: %v", err)
+	}
+
+	cases := []struct {
+		name    string
+		args    map[string]any
+		wantErr string
+	}{
+		{
+			name:    "const mismatch",
+			args:    map[string]any{"mode": "fast", "version": 3},
+			wantErr: `argument "version": must equal 2`,
+		},
+		{
+			name:    "enum mismatch",
+			args:    map[string]any{"mode": "turbo"},
+			wantErr: `argument "mode": value turbo is not one of the allowed enum values`,
+		},
+		{
+			name:    "minimum violation",
+			args:    map[string]any{"mode": "fast", "budget": 0},
+			wantErr: `argument "budget": value 0 is less than minimum 1`,
+		},
+		{
+			name:    "maximum violation",
+			args:    map[string]any{"mode": "fast", "budget": 101},
+			wantErr: `argument "budget": value 101 exceeds maximum 100`,
+		},
+		{
+			name:    "float maximum violation",
+			args:    map[string]any{"mode": "fast", "confidence": 1.5},
+			wantErr: `argument "confidence": value 1.5 exceeds maximum 1`,
+		},
+		{
+			name:    "minLength violation",
+			args:    map[string]any{"mode": "fast", "query": "a"},
+			wantErr: `argument "query": string length 1 is less than minLength 2`,
+		},
+		{
+			name:    "maxLength violation counts runes",
+			args:    map[string]any{"mode": "fast", "query": "abcdef"},
+			wantErr: `argument "query": string length 6 exceeds maxLength 5`,
+		},
+		{
+			name:    "minItems violation",
+			args:    map[string]any{"mode": "fast", "kinds": []any{}},
+			wantErr: `argument "kinds": array length 0 is less than minItems 1`,
+		},
+		{
+			name:    "maxItems violation",
+			args:    map[string]any{"mode": "fast", "kinds": []any{"fn", "type", "mod", "fn"}},
+			wantErr: `argument "kinds": array length 4 exceeds maxItems 3`,
+		},
+		{
+			name:    "array item enum violation",
+			args:    map[string]any{"mode": "fast", "kinds": []any{"fn", "bad"}},
+			wantErr: `argument "kinds[1]": value bad is not one of the allowed enum values`,
+		},
+		{
+			name:    "nested missing required property",
+			args:    map[string]any{"mode": "fast", "filter": map[string]any{"depth": 2}},
+			wantErr: `argument "filter": missing required property "path"`,
+		},
+		{
+			name:    "nested additionalProperties false",
+			args:    map[string]any{"mode": "fast", "filter": map[string]any{"path": "a", "unknown": true}},
+			wantErr: `argument "filter": unexpected property "unknown"`,
+		},
+		{
+			name:    "nested numeric maximum violation",
+			args:    map[string]any{"mode": "fast", "filter": map[string]any{"path": "a", "depth": 11}},
+			wantErr: `argument "filter.depth": value 11 exceeds maximum 10`,
+		},
+		{
+			name:    "additionalProperties schema violation",
+			args:    map[string]any{"mode": "fast", "labels": map[string]any{"env": ""}},
+			wantErr: `argument "labels.env": string length 0 is less than minLength 1`,
+		},
+		{
+			name:    "boolean false subschema",
+			args:    map[string]any{"mode": "fast", "forbidden": "anything"},
+			wantErr: `argument "forbidden": value is disallowed by schema`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateToolArguments(schema, tc.args)
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("error = %q, want substring %q", err.Error(), tc.wantErr)
+			}
+		})
+	}
+
+	t.Run("patternProperties skips additionalProperties false rejection", func(t *testing.T) {
+		patternSchema := json.RawMessage(`{
+			"type": "object",
+			"patternProperties": {"^x-": {"type": "string"}},
+			"additionalProperties": false
+		}`)
+		if err := ValidateToolArguments(patternSchema, map[string]any{"x-custom": "ok"}); err != nil {
+			t.Fatalf("patternProperties object unexpectedly rejected: %v", err)
+		}
+	})
+
+	t.Run("depth cap stops recursion past 32 levels", func(t *testing.T) {
+		deepSchema := map[string]any{"type": "string"}
+		deepVal := any(123) // intentionally wrong type at depth > 32
+		for range maxSchemaDepth + 3 {
+			deepSchema = map[string]any{
+				"type":       "object",
+				"properties": map[string]any{"n": deepSchema},
+			}
+			deepVal = map[string]any{"n": deepVal}
+		}
+		raw, err := json.Marshal(deepSchema)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := ValidateToolArguments(raw, deepVal.(map[string]any)); err != nil {
+			t.Fatalf("expected validation to stop past depth %d, got error: %v", maxSchemaDepth, err)
+		}
+	})
+}

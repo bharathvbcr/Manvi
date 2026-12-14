@@ -29,6 +29,25 @@ under **Unreleased** in the same commit as the code.
 ### Fixed
 
 - PR review opt-in auto-fix (`manvi/serve`): `PRReviewModule.runAutoFix` now parses candidate unified diffs before `git apply` (rejecting malformed headers, binary patches, symlink mode `120000`, and new-file hunks), validates every target path against `policy.FileGate.EvaluateFileChange` using a synthesized `dc.Task` scoped to `AllowPaths` (or `target.Path`) with `.github/workflows/` forbidden, passes explicit `--include=<path>` flags to `applyGitPatch`, audits full worktree status via `git status --porcelain=v1 -z --untracked-files=all` (detecting tracked modifications, deletions, renames, and newly created untracked files), and fails closed in `verifyAutoFixWorktree` when `dcverify` is not configured.
+- Ctrl+C inside an external editor opened from the TUI (`manvi/ui/tui`,
+  `manvi/cmd/manvi/tui.go`) no longer cancels the whole session. `tui.Config`
+  gains an optional `PauseInterrupt` hook that the runner calls before the
+  editor takes the terminal and releases after raw mode returns;
+  `cancelOnSignal` honours nested pauses, drains SIGINTs delivered while
+  paused, and still cancels on SIGTERM/SIGHUP at any time (#412).
+- MCP tool results (`manvi/devcouncil`) no longer repeat `structuredContent`
+  when a text block already carries the same JSON (compared byte-for-byte
+  after compaction, then semantically with numbers kept exact so distinct
+  large integers are never taken for a mirror; a text block that no longer
+  decodes to the same JSON value once escaped for display keeps the
+  structured copy).
+  Argument validation is now a
+  single recursive validator in `manvi/mcp/schema.go` (type, const, enum,
+  required, nested properties, additionalProperties, numeric and length
+  bounds, items, boolean subschemas, depth 32), replacing the separate
+  `manvi/devcouncil/mcp_schema.go`; under `additionalProperties: false` a key
+  matching no declared property and no `patternProperties` pattern is still
+  refused (#406).
 - OpenAI-compatible streamed tool-call reassembly (`manvi/llm/openaicompat`): extracted a stateful `callAssembler` (`opening` -> `receiving_args` -> `flushed`) that accumulates chunked `function.name` fragments instead of overwriting them, buffers argument-before-name deltas until the name arrives, isolates omitted-index calls and collided wire IDs (`collidedIDs`), preserves exact retained-byte accounting, records duplicate-ID refusals in `llm.DecodingReport.DuplicateIDsRefused`, and mints deterministic session/turn/step-scoped synthetic call IDs (`llm.Request.CallIDPrefix`) with a process-random nonce fallback so consecutive `manvi run --resume` invocations never collide.
 - Empty reasoning-only turns now recover cleanly across all `agent.Loop` callers
   and providers: `closeOrBounce` adds a bounded single empty-answer fallback

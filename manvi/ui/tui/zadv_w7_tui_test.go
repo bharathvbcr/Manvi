@@ -43,16 +43,38 @@ func advDecided(effects []Effect, reply chan ui.Decision) bool {
 	return false
 }
 
+// advUndrawnCardHeight asks the layout itself for the tallest 100-column
+// terminal at which the twoSessions card cannot be drawn: it shrinks a
+// separate, identical app one row at a time until Draw gives the card no rect.
+// Deriving it rather than hard-coding a height keeps the resize attacks aimed
+// at an undrawn card when the card's minimum height changes (a compact card
+// once made a fixed 100x7 draw it, and the attacks silently stopped running).
+func advUndrawnCardHeight(t *testing.T) int {
+	t.Helper()
+	probe, _, _ := twoSessions(t, blockedRequest(true))
+	card := probe.Current().Approval()
+	for h := 30; h >= 1; h-- {
+		probe.Dispatch(ActionResize{W: 100, H: h})
+		drawAt(probe, 100, h)
+		if card.cardRect.Empty() {
+			return h
+		}
+	}
+	t.Fatalf("setup: the card is drawn at every height from 100x30 down to 100x1")
+	return 0
+}
+
 // ATTACK 1a: take the card off screen by shrinking the terminal. Draw refuses to
 // paint a card it has no room for (and clears its click rect), but the card stays
 // "painted" and keeps the keyboard, so a digit answers a card nobody can see.
 func TestAdvResizeBelowCardHeightThenDigitAnswersAnInvisibleCard(t *testing.T) {
+	h := advUndrawnCardHeight(t)
 	a, clk, reply := twoSessions(t, blockedRequest(true))
 	card := a.Current().Approval()
-	a.Dispatch(ActionResize{W: 100, H: 7})
-	drawAt(a, 100, 7)
+	a.Dispatch(ActionResize{W: 100, H: h})
+	drawAt(a, 100, h)
 	if !card.cardRect.Empty() {
-		t.Skipf("setup: the card is still drawn at 100x7 (rect %+v)", card.cardRect)
+		t.Fatalf("setup: the card is still drawn at 100x%d (rect %+v)", h, card.cardRect)
 	}
 	clk.advance(time.Second)
 	effects := a.Dispatch(ActionRune{Runes: []rune{'1'}})
@@ -63,12 +85,13 @@ func TestAdvResizeBelowCardHeightThenDigitAnswersAnInvisibleCard(t *testing.T) {
 
 // ATTACK 1a': shrink, grow back, first key must be treated as a return.
 func TestAdvResizeAwayAndBackDropsTheFirstKey(t *testing.T) {
+	h := advUndrawnCardHeight(t)
 	a, clk, reply := twoSessions(t, blockedRequest(true))
 	card := a.Current().Approval()
-	a.Dispatch(ActionResize{W: 100, H: 7})
-	drawAt(a, 100, 7)
+	a.Dispatch(ActionResize{W: 100, H: h})
+	drawAt(a, 100, h)
 	if !card.cardRect.Empty() {
-		t.Skipf("setup: the card is still drawn at 100x7")
+		t.Fatalf("setup: the card is still drawn at 100x%d (rect %+v)", h, card.cardRect)
 	}
 	clk.advance(time.Second)
 	a.Dispatch(ActionResize{W: 100, H: 30})
