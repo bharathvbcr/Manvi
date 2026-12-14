@@ -289,3 +289,197 @@ describe("rollback-release.yml defaults", () => {
     assert.match(block, /default:\s*true/);
   });
 });
+
+/** A fake `gh` CLI for testing scripts/release-consumer-gate.sh. */
+function fakeConsumerGh() {
+  const dir = temp("manvi-consumer-gate-");
+  const bin = path.join(dir, "bin");
+  mkdirSync(bin);
+  const log = path.join(dir, "gh.log");
+  writeFileSync(log, "");
+  const gh = path.join(bin, "gh");
+  writeFileSync(
+    gh,
+    `#!/usr/bin/env bash
+set -euo pipefail
+echo "$*" >> "$GH_LOG"
+if [[ " $* " == *" --method POST "* ]]; then
+  cat >/dev/null
+  if [[ "\${GH_FAIL_DISPATCH:-0}" == "1" ]]; then
+    echo "HTTP 403: Resource not accessible by integration" >&2
+    exit 1
+  fi
+  exit 0
+fi
+if [[ "\${GH_FAIL_POLL:-0}" == "1" ]]; then
+  echo "HTTP 502: Bad Gateway" >&2
+  exit 1
+fi
+empty='{"workflow_runs":[]}'
+if [[ "$*" == *"bharathvbcr/GitPulse"* ]]; then
+  printf '%s\n' "\${GH_WAYLODE_RUNS:-\$empty}"
+  exit 0
+fi
+if [[ "$*" == *"bharathvbcr/Vani"* ]]; then
+  printf '%s\n' "\${GH_VANI_RUNS:-\$empty}"
+  exit 0
+fi
+printf '%s\n' "\$empty"
+`,
+  );
+  chmodSync(gh, 0o755);
+  return { dir, bin, log };
+}
+
+function runConsumerGate(extra = {}) {
+  const { dir, bin, log } = fakeConsumerGh();
+  const out = path.join(dir, "github_output");
+  const summary = path.join(dir, "github_summary");
+  writeFileSync(out, "");
+  writeFileSync(summary, "");
+  const corrPrefix = "test-corr-1";
+  const defaultWaylode = JSON.stringify({
+    workflow_runs: [
+      {
+        id: 101,
+        display_title: `Manvi Compatibility (${corrPrefix}-waylode)`,
+        status: "completed",
+        conclusion: "success",
+        html_url: "https://github.com/bharathvbcr/GitPulse/actions/runs/101",
+      },
+    ],
+  });
+  const defaultVani = JSON.stringify({
+    workflow_runs: [
+      {
+        id: 202,
+        display_title: `Manvi Compatibility (${corrPrefix}-vani)`,
+        status: "completed",
+        conclusion: "success",
+        html_url: "https://github.com/bharathvbcr/Vani/actions/runs/202",
+      },
+    ],
+  });
+  const env = {
+    ...process.env,
+    PATH: `${bin}:${process.env.PATH}`,
+    GH_LOG: log,
+    GH_WAYLODE_RUNS: defaultWaylode,
+    GH_VANI_RUNS: defaultVani,
+    CONSUMER_DISPATCH_TOKEN: "ghp_super_secret_token_never_logged",
+    RELEASE_COMMIT: "a".repeat(40),
+    GH_REPO: "bharathvbcr/Manvi",
+    MANVI_RUN_ID: "999",
+    MANVI_ARTIFACT_NAME: "manvi-v0.1.0-linux-amd64",
+    MANVI_BINARY_SHA256: "b".repeat(64),
+    CONSUMER_GATE_CORRELATION_PREFIX: corrPrefix,
+    CONSUMER_GATE_TIMEOUT_SECONDS: "5",
+    CONSUMER_GATE_POLL_INTERVAL: "0",
+    GITHUB_OUTPUT: out,
+    GITHUB_STEP_SUMMARY: summary,
+    ...extra,
+  };
+  const result = spawnSync("bash", [path.join(REPO_ROOT, "scripts", "release-consumer-gate.sh")], {
+    encoding: "utf8",
+    env,
+  });
+  return {
+    result,
+    output: readFileSync(out, "utf8"),
+    summary: readFileSync(summary, "utf8"),
+    calls: readFileSync(log, "utf8").split("\n").filter(Boolean),
+  };
+}
+
+describe("release-consumer-gate.sh", () => {
+  it("fails closed without dispatching when CONSUMER_DISPATCH_TOKEN is missing", () => {
+    const { result, calls } = runConsumerGate({ CONSUMER_DISPATCH_TOKEN: "" });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /MANVI_CONSUMER_DISPATCH_TOKEN/);
+    assert.deepEqual(calls, []);
+  });
+
+  it("dispatches both Waylode and Vani, records run URLs, writes step summary, and never prints the token", () => {
+    const { result, output, summary, calls } = runConsumerGate();
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(output, /waylode_run_url=https:\/\/github\.com\/bharathvbcr\/GitPulse\/actions\/runs\/101/);
+    assert.match(output, /vani_run_url=https:\/\/github\.com\/bharathvbcr\/Vani\/actions\/runs\/202/);
+    assert.match(summary, /Waylode/);
+    assert.match(summary, /Vani/);
+    assert.ok(calls.some((c) => c.includes("bharathvbcr/GitPulse/actions/workflows/manvi-compat.yml/dispatches")));
+    assert.ok(calls.some((c) => c.includes("bharathvbcr/Vani/actions/workflows/manvi-compat.yml/dispatches")));
+    assert.ok(!result.stdout.includes("ghp_super_secret_token_never_logged"));
+    assert.ok(!result.stderr.includes("ghp_super_secret_token_never_logged"));
+    assert.ok(!summary.includes("ghp_super_secret_token_never_logged"));
+  });
+
+  it("fails closed when Waylode fails", () => {
+    const { result, output } = runConsumerGate({
+      GH_WAYLODE_RUNS: JSON.stringify({
+        workflow_runs: [
+          {
+            id: 101,
+            display_title: "Manvi Compatibility (test-corr-1-waylode)",
+            status: "completed",
+            conclusion: "failure",
+            html_url: "https://github.com/bharathvbcr/GitPulse/actions/runs/101",
+          },
+        ],
+      }),
+    });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /Waylode compatibility check did not succeed/);
+    assert.equal(output, "");
+  });
+
+  it("fails closed when Vani is cancelled or fails", () => {
+    const { result, output } = runConsumerGate({
+      GH_VANI_RUNS: JSON.stringify({
+        workflow_runs: [
+          {
+            id: 202,
+            display_title: "Manvi Compatibility (test-corr-1-vani)",
+            status: "completed",
+            conclusion: "cancelled",
+            html_url: "https://github.com/bharathvbcr/Vani/actions/runs/202",
+          },
+        ],
+      }),
+    });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /Vani compatibility check did not succeed/);
+    assert.equal(output, "");
+  });
+
+  it("fails closed on dispatch or poll API errors", () => {
+    const dispatchErr = runConsumerGate({ GH_FAIL_DISPATCH: "1" });
+    assert.equal(dispatchErr.result.status, 1);
+    assert.match(dispatchErr.result.stderr, /failed to dispatch/);
+
+    const pollErr = runConsumerGate({ GH_FAIL_POLL: "1" });
+    assert.equal(pollErr.result.status, 1);
+    assert.match(pollErr.result.stderr, /GitHub API error polling/);
+  });
+
+  it("fails closed when polling times out", () => {
+    const { result, summary } = runConsumerGate({
+      GH_VANI_RUNS: JSON.stringify({ workflow_runs: [] }),
+      CONSUMER_GATE_TIMEOUT_SECONDS: "1",
+      CONSUMER_GATE_POLL_INTERVAL: "1",
+    });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /timed out/);
+    assert.match(summary, /timed_out/);
+  });
+
+  it("refuses malformed commit SHA or missing binary SHA-256 when artifact is set", () => {
+    const badCommit = runConsumerGate({ RELEASE_COMMIT: "not-a-sha" });
+    assert.equal(badCommit.result.status, 1);
+    assert.deepEqual(badCommit.calls, []);
+
+    const missingSha = runConsumerGate({ MANVI_BINARY_SHA256: "" });
+    assert.equal(missingSha.result.status, 1);
+    assert.match(missingSha.result.stderr, /MANVI_BINARY_SHA256 is required/);
+    assert.deepEqual(missingSha.calls, []);
+  });
+});

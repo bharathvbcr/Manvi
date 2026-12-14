@@ -83,6 +83,8 @@ jq -n \
   --arg run_attempt "${GITHUB_RUN_ATTEMPT:-}" \
   --arg server "${GITHUB_SERVER_URL:-https://github.com}" \
   --arg verify_run "${VERIFY_RUN_URL:-}" \
+  --arg waylode_run "${WAYLODE_RUN_URL:-}" \
+  --arg vani_run "${VANI_RUN_URL:-}" \
   --arg rust "${RUST_TOOLCHAIN:-}" \
   --arg node "$(node --version)" \
   --arg modules "$module_pins" \
@@ -95,6 +97,8 @@ jq -n \
     run: ($server + "/" + $repository + "/actions/runs/" + $run_id),
     run_attempt: $run_attempt,
     verify_run: $verify_run,
+    waylode_run: $waylode_run,
+    vani_run: $vani_run,
     toolchain: {rust: $rust, node: $node},
     modules: ($modules | split("\n") | map(select(length > 0) | split("=") | {(.[0]): .[1]}) | add),
     sha256: ($sums | split("\n") | map(select(length > 0) | capture("^(?<digest>[0-9a-f]{64})  (?<name>.+)$")) | map({(.name): .digest}) | add)
