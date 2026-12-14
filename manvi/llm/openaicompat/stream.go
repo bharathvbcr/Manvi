@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strings"
 
 	"github.com/bharathvbcr/Manvi/manvi/llm"
@@ -135,8 +136,13 @@ type wireChunk struct {
 	Timings *struct {
 		PredictedPerSecond float64 `json:"predicted_per_second"`
 		PromptPerSecond    float64 `json:"prompt_per_second"`
+		PromptMS           float64 `json:"prompt_ms"`
+		PromptEvalDuration float64 `json:"prompt_eval_duration"`
 	} `json:"timings"`
-	Error *wireError `json:"error"`
+	// PromptEvalDuration is Ollama's top-level prompt evaluation duration in
+	// nanoseconds, when forwarded on OpenAI-compatible streams.
+	PromptEvalDuration float64    `json:"prompt_eval_duration"`
+	Error              *wireError `json:"error"`
 }
 
 // wireError is the error field, which is not one shape.
@@ -288,8 +294,21 @@ func (s *stream) Next() (llm.Chunk, error) {
 			}
 		}
 		if chunk.Timings != nil {
-			s.usage.OutputTokensPerSecond = chunk.Timings.PredictedPerSecond
-			s.usage.PromptTokensPerSecond = chunk.Timings.PromptPerSecond
+			if isFinitePositive(chunk.Timings.PredictedPerSecond) {
+				s.usage.OutputTokensPerSecond = chunk.Timings.PredictedPerSecond
+			}
+			if isFinitePositive(chunk.Timings.PromptPerSecond) {
+				s.usage.PromptTokensPerSecond = chunk.Timings.PromptPerSecond
+			}
+			switch {
+			case isFinitePositive(chunk.Timings.PromptMS):
+				s.usage.PromptEvalMS = chunk.Timings.PromptMS
+			case isFinitePositive(chunk.Timings.PromptEvalDuration):
+				s.usage.PromptEvalMS = chunk.Timings.PromptEvalDuration / 1e6
+			}
+		}
+		if s.usage.PromptEvalMS == 0 && isFinitePositive(chunk.PromptEvalDuration) {
+			s.usage.PromptEvalMS = chunk.PromptEvalDuration / 1e6
 		}
 		if len(chunk.Choices) == 0 {
 			// A usage-only frame, which is what include_usage produces at the
@@ -598,6 +617,10 @@ func mapFinishReason(raw string) llm.StopReason {
 	default:
 		return llm.StopOther
 	}
+}
+
+func isFinitePositive(v float64) bool {
+	return v > 0 && !math.IsNaN(v) && !math.IsInf(v, 0)
 }
 
 // MalformedCall is a tool call the stream could not reconstruct.
