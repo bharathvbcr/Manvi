@@ -23,6 +23,7 @@ under **Unreleased** in the same commit as the code.
 
 ### Fixed
 
+- Terminal checkpoint (`manvi/cmd/manvi/sensor.go`) now tracks per-turn empty and output-cap bounce flags (`emptyBounced`, `truncatedBounced`, reset when `e.Turn != s.turn`) instead of gating on `e.Bounce == 0`, so a turn that already bounced for verification can still recover once from an empty or truncated response without repeating recovery prompts on the same turn.
 - OpenAI-compatible streamed tool-call reassembly (`manvi/llm/openaicompat`): extracted a stateful `callAssembler` (`opening` -> `receiving_args` -> `flushed`) that accumulates chunked `function.name` fragments instead of overwriting them, buffers argument-before-name deltas until the name arrives, isolates omitted-index calls and collided wire IDs (`collidedIDs`), preserves exact retained-byte accounting, records duplicate-ID refusals in `llm.DecodingReport.DuplicateIDsRefused`, and mints deterministic session/turn/step-scoped synthetic call IDs (`llm.Request.CallIDPrefix`) with a process-random nonce fallback so consecutive `manvi run --resume` invocations never collide.
 - Empty reasoning-only turns now recover cleanly across all `agent.Loop` callers
   and providers: `closeOrBounce` adds a bounded single empty-answer fallback
