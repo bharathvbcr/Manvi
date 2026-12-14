@@ -422,7 +422,14 @@ func writePRContextSections(b *strings.Builder, v prContextView) {
 // maxPRReviewerFindings is how many findings one reviewer may record. The
 // prompt asks for at most this many, most important first; a reply with more
 // keeps its most severe, and the rest are counted in findings_over_cap.
-const maxPRReviewerFindings = 8
+//
+// It was 8, and on a 1,771-line change (GitPulse 9fa30b0758, 2026-12-13) the
+// strongest reviewer filled all 8 in every run while reporting nothing over
+// the cap, because a model that obeys the prompt never sends the ninth. At 24
+// the same reviewer sent 8-10 and found 5.7 of 11 known bugs instead of 4.
+// A reviewer that reaches the cap is counted in reviewers_at_cap, since what
+// it withheld is invisible to findings_over_cap.
+const maxPRReviewerFindings = 24
 
 func capPersonaFindings(in []personaFinding) []personaFinding {
 	rank := map[dc.FindingSeverity]int{dc.SeverityBlocker: 0, dc.SeverityMajor: 1, dc.SeverityNit: 2}

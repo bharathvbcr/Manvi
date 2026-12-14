@@ -105,6 +105,70 @@ func TestPRReviewShowsClonesOfTheChangedCode(t *testing.T) {
 	}
 }
 
+// The code under review comes before context about it. At the smallest
+// ceiling the review still runs at, reviewers get the whole diff, and the
+// clones DevMap found are reported as left out for the budget instead of
+// taking the diff's place. Cutting the diff first is what left reviewers with
+// DevMap 5 files where reviewers without it saw 40.
+func TestATightBudgetDropsDevMapContextBeforeTheDiff(t *testing.T) {
+	root, base, head, bSource := cloneRepo(t)
+	review := func(ceiling int64) (Response, *[]recordedBedrockCall) {
+		t.Helper()
+		dm := &fakeBlastDevmap{
+			data:   blastFixture{root: root, since: base, head: head, complete: true, seeds: []blastSym{{"a.go", "Clamp", 0}}}.json(t),
+			byKind: map[mapclient.QueryKind]string{devmapext.QueryClones: clonesAnswer(t, bSource)},
+		}
+		mod, calls := reviewModuleWith(t, func(string) DevmapClient { return dm })
+		return reviewRaw(t, mod, PRReviewParams{CheckoutPath: root, BaseSHA: base, HeadSHA: head,
+			BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: ceiling}}), calls
+	}
+	result := func(resp Response) PRReviewResult {
+		t.Helper()
+		var res PRReviewResult
+		if err := json.Unmarshal(resp.Result, &res); err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+
+	const generous = int64(5_000_000_000)
+	resp, calls := review(generous)
+	if !resp.OK {
+		t.Fatalf("review refused at a generous ceiling: %+v", resp.Error)
+	}
+	if c := result(resp).DevMapContext; c == nil || c.Clones.Status != PRDevMapImpactUsed {
+		t.Fatalf("devmap_context = %+v, want clones used when the budget carries them", c)
+	}
+	if !strings.Contains(promptOf(t, calls), "Similar code elsewhere") {
+		t.Fatal("clones missing from the prompt at a generous ceiling")
+	}
+
+	// Smallest ceiling the review runs at, by bisection: running is monotone
+	// in the ceiling.
+	lo, hi := int64(1), generous
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		if r, _ := review(mid); r.OK {
+			hi = mid
+		} else {
+			lo = mid + 1
+		}
+	}
+	resp, calls = review(hi)
+	res := result(resp)
+	if !res.OK || len(res.FilesOmitted) != 0 {
+		t.Fatalf("at the tightest ceiling (%d) ok=%v omitted=%+v; want the whole diff reviewed", hi, res.OK, res.FilesOmitted)
+	}
+	c := res.DevMapContext
+	if c == nil || c.Clones.Status != PRDevMapImpactSkipped || c.Clones.Reason != prContextBudgetReason ||
+		c.Clones.Items != (PRImpactCount{Shown: 0, Total: 1}) {
+		t.Fatalf("devmap_context = %+v, want the clone found, counted, and left out for the budget", c)
+	}
+	if strings.Contains(promptOf(t, calls), "Similar code elsewhere") {
+		t.Fatal("a clone reached the prompt that the budget left out")
+	}
+}
+
 // A DevMap that cannot answer clones is reported as failed, never as a review
 // that found no copies.
 func TestPRReviewClonesFailureIsReportedNotSilent(t *testing.T) {
@@ -187,7 +251,8 @@ func TestPRReviewCarriesTitleDescriptionAndCommits(t *testing.T) {
 
 func TestCapPersonaFindingsKeepsTheMostSevere(t *testing.T) {
 	var in []personaFinding
-	for i := range 10 {
+	// More low-severity findings than the cap, so the cap has to choose.
+	for i := range maxPRReviewerFindings + 2 {
 		in = append(in, personaFinding{ID: fmt.Sprint(i), Severity: dc.SeverityNit})
 	}
 	in = append(in, personaFinding{ID: "b", Severity: dc.SeverityBlocker}, personaFinding{ID: "m", Severity: dc.SeverityMajor})

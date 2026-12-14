@@ -3618,6 +3618,36 @@
               "omitempty": true,
               "nullable": true
             },
+            "reviewer_output": {
+              "type": "array",
+              "required": false,
+              "omitempty": true,
+              "nullable": true,
+              "items": {
+                "type": "object",
+                "required": false,
+                "fields": {
+                  "lowered_for_budget": {
+                    "type": "boolean",
+                    "required": false,
+                    "omitempty": true
+                  },
+                  "max_tokens": {
+                    "type": "integer",
+                    "required": true
+                  },
+                  "persona_id": {
+                    "type": "string",
+                    "required": true
+                  },
+                  "requested": {
+                    "type": "boolean",
+                    "required": false,
+                    "omitempty": true
+                  }
+                }
+              }
+            },
             "settled_calls": {
               "type": "integer",
               "required": true
@@ -4436,6 +4466,11 @@
         "reviewed_head_sha": {
           "type": "string",
           "required": true
+        },
+        "reviewers_at_cap": {
+          "type": "integer",
+          "required": false,
+          "omitempty": true
         },
         "signing_public_key": {
           "type": "string",

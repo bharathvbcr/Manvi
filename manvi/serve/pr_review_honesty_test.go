@@ -2,6 +2,7 @@ package serve
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -144,5 +145,52 @@ func TestPRReviewIsolationProbeJudgesWhatReachedTheProvider(t *testing.T) {
 		if ok, _ := isolationHeld(reqs, 2); ok {
 			t.Errorf("%s: isolation reported held", name)
 		}
+	}
+}
+
+// findingsReply is a reviewer reply with n distinct findings on a.go:3.
+func findingsReply(n int) string {
+	var fs []string
+	for i := range n {
+		fs = append(fs, fmt.Sprintf(`{"id":"f%d","severity":"nit","path":"a.go","line":3,"quote":"func A() int { return 10 }","summary":"distinct finding %d"}`, i, i))
+	}
+	return `{"summary":"s","findings":[` + strings.Join(fs, ",") + `]}`
+}
+
+// A reviewer asked for at most N findings that returns N may have held more
+// back, and findings_over_cap cannot see what was never sent. It used to read
+// 0 for such a review, which is the same as a review that found little. The
+// review now says how many reviewers reached the cap.
+func TestAReviewerAtTheFindingsCapIsReported(t *testing.T) {
+	root, base, head, _ := makeTestGitRepo(t)
+	for _, tc := range []struct {
+		name            string
+		first           int
+		wantAtCap       int
+		wantOverCap     int
+		wantFromFirstUp int
+	}{
+		{"below the cap", maxPRReviewerFindings - 1, 0, 0, maxPRReviewerFindings - 1},
+		{"at the cap", maxPRReviewerFindings, 1, 0, maxPRReviewerFindings},
+		{"over the cap", maxPRReviewerFindings + 2, 1, 2, maxPRReviewerFindings},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mod := moduleAnswering(t, func(int) string { return "end_turn" }, func(idx int) string {
+				if idx == 0 {
+					return findingsReply(tc.first)
+				}
+				return `{"summary":"s","findings":[]}`
+			})
+			res := reviewOutcome(t, mod, PRReviewParams{CheckoutPath: root, BaseSHA: base, HeadSHA: head})
+			if res.ReviewersAtCap != tc.wantAtCap {
+				t.Errorf("reviewers_at_cap = %d, want %d", res.ReviewersAtCap, tc.wantAtCap)
+			}
+			if res.FindingsOverCap != tc.wantOverCap {
+				t.Errorf("findings_over_cap = %d, want %d", res.FindingsOverCap, tc.wantOverCap)
+			}
+			if got := len(res.ReviewRecord.Findings); got != tc.wantFromFirstUp {
+				t.Errorf("record findings = %d, want %d", got, tc.wantFromFirstUp)
+			}
+		})
 	}
 }

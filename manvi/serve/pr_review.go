@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
@@ -37,7 +38,9 @@ const (
 
 	defaultPRReviewRubricPath = ".devcouncil/pr_review_rubric.md"
 	defaultPRReviewRubricBody = "Evaluate correctness, security, blast radius, error handling, and adherence to repository invariants."
-	defaultPRReviewMaxTokens  = 2048
+	// fallbackPRReviewMaxTokens is the output allowance for a model Bedrock
+	// cannot describe; a known model gets its own ceiling (prReviewOutputTokens).
+	fallbackPRReviewMaxTokens = 2048
 	// maxPRReviewDiffBytes bounds the diff each reviewer reads. 256 KiB is
 	// roughly 65k–85k tokens, inside the 200k window of the default model and
 	// the other Claude models, with room for the rubric, the DevMap sections
@@ -45,11 +48,51 @@ const (
 	// overflow it. 64 KiB cut a 46-file pull request to 8 files. Input cost
 	// grows with it, per persona, and stays inside the caller's budget
 	// envelope.
-	maxPRReviewDiffBytes   = 256 << 10
-	maxPRReviewPatchBytes  = 64 << 10
-	maxPRReviewPersonas    = 8
-	defaultPRReviewTimeout = 3 * time.Minute
+	maxPRReviewDiffBytes  = 256 << 10
+	maxPRReviewPatchBytes = 64 << 10
+	maxPRReviewPersonas   = 8
+
+	// defaultPRReviewTimeout bounds one review, every reviewer in turn. A
+	// reasoning model took 344s on the standard tier to review a 206 KB pull
+	// request with two reviewers, and a flex request can also queue before it
+	// starts; three minutes ended such reviews partway, after paying for them.
+	defaultPRReviewTimeout = 20 * time.Minute
+	// maxPRReviewTimeout is the most PRReviewDeps.Timeout may configure. The
+	// lane deadline is derived from it, so the lane never ends a review the
+	// module is still allowed to run.
+	maxPRReviewTimeout = time.Hour
+	// prReviewLedgerReadTimeout bounds the spend read after the reviewers,
+	// which runs whether or not the review's own deadline has passed.
+	prReviewLedgerReadTimeout = 10 * time.Second
 )
+
+// prReviewOutputTokens is one model call's output allowance: what the caller
+// asked for, or else the model's own ceiling. At a fixed 2048 a reasoning
+// model spent the whole allowance thinking and ended at max_tokens before it
+// wrote its answer, so every default review on one failed after being paid
+// for. The budget envelope, not this number, bounds spend: the diff is fitted
+// to the reservation this allowance implies.
+func prReviewOutputTokens(model string, requested int) int {
+	if requested > 0 {
+		return requested
+	}
+	if c, ok := bedrock.Capability(model); ok && c.MaxOutputTokens > 0 {
+		return c.MaxOutputTokens
+	}
+	return fallbackPRReviewMaxTokens
+}
+
+// prReviewTimeout is the module's own bound on one review: the configured
+// timeout, or the default when none is set, and never past maxPRReviewTimeout.
+func prReviewTimeout(d PRReviewDeps) time.Duration {
+	switch {
+	case d.Timeout <= 0:
+		return defaultPRReviewTimeout
+	case d.Timeout > maxPRReviewTimeout:
+		return maxPRReviewTimeout
+	}
+	return d.Timeout
+}
 
 // PRDevMapSlice carries one DevMap call-graph slice for a changed or impacted file.
 type PRDevMapSlice struct {
@@ -134,6 +177,10 @@ type PRReviewBudgetSummary struct {
 	InputTokens     int    `json:"input_tokens"`
 	OutputTokens    int    `json:"output_tokens"`
 	InferenceTier   string `json:"inference_tier"`
+	// ReviewerOutput is the output allowance each reviewer was given: its
+	// model's whole limit by default, lowered when the ceiling could not
+	// otherwise carry the review.
+	ReviewerOutput []PRReviewerAllowance `json:"reviewer_output,omitempty"`
 }
 
 // PRAutoFixResult describes the verified patch returned for opt-in auto-fix.
@@ -175,6 +222,11 @@ type PRReviewResult struct {
 	// FindingsOverCap counts findings past a reviewer's cap that were not
 	// recorded. Each reviewer keeps its most severe findings first.
 	FindingsOverCap int `json:"findings_over_cap,omitempty"`
+	// ReviewersAtCap counts reviewers that returned as many findings as the
+	// cap allows. They were asked for at most that many, so findings they
+	// held back are not in findings_over_cap: a non-zero count means the
+	// review may be missing findings no counter saw.
+	ReviewersAtCap int `json:"reviewers_at_cap,omitempty"`
 	// PRGate is DevCouncil's deterministic `devcouncil.pr_gate/v1` report for
 	// merge-base..head, run in-process by the same functions as the CLI.
 	PRGate *prgate.Report `json:"pr_gate,omitempty"`
@@ -207,7 +259,8 @@ type PRReviewDeps struct {
 	// If empty/nil, an ephemeral per-module Ed25519 keypair is generated on first use.
 	SigningKeyID string
 	SigningKey   ed25519.PrivateKey
-	// Timeout bounds one work.review.pr execution. Zero uses defaultPRReviewTimeout.
+	// Timeout bounds one work.review.pr execution. Zero uses
+	// defaultPRReviewTimeout, and a value past maxPRReviewTimeout is held to it.
 	Timeout time.Duration
 }
 
@@ -271,7 +324,6 @@ func defaultPRReviewPersonas() []PRReviewPersona {
 			SystemPrompt:  "You are an independent read-only security auditor reviewing a pull request diff. Identify injection, auth, secret exposure, privilege escalation, or unsafe boundary issues. Return ONLY valid JSON matching {\"summary\":\"...\",\"findings\":[{\"id\":\"...\",\"severity\":\"blocker|major|nit\",\"path\":\"...\",\"line\":1,\"quote\":\"...\",\"summary\":\"...\"}]}.",
 			Model:         bedrock.DefaultModel,
 			InferenceTier: llm.ServiceTierFlex,
-			MaxTokens:     defaultPRReviewMaxTokens,
 		},
 		{
 			ID:            "correctness-reviewer-1",
@@ -279,7 +331,6 @@ func defaultPRReviewPersonas() []PRReviewPersona {
 			SystemPrompt:  "You are an independent read-only correctness and reliability reviewer examining a pull request diff and its DevMap blast radius. Identify logic bugs, race conditions, error handling gaps, and invariant regressions. Return ONLY valid JSON matching {\"summary\":\"...\",\"findings\":[{\"id\":\"...\",\"severity\":\"blocker|major|nit\",\"path\":\"...\",\"line\":1,\"quote\":\"...\",\"summary\":\"...\"}]}.",
 			Model:         bedrock.DefaultModel,
 			InferenceTier: llm.ServiceTierFlex,
-			MaxTokens:     defaultPRReviewMaxTokens,
 		},
 	}
 }
@@ -316,6 +367,7 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 	}
 
 	seenIDs := make(map[string]bool, len(personas))
+	allowances := make([]PRReviewerAllowance, len(personas))
 	for i := range personas {
 		p := &personas[i]
 		p.ID = strings.TrimSpace(p.ID)
@@ -344,18 +396,23 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 			return nil, badRequest("persona %q inference_tier %q must be %q", p.ID, p.InferenceTier, llm.ServiceTierFlex)
 		}
 		p.InferenceTier = tier
-		if p.MaxTokens <= 0 {
-			p.MaxTokens = defaultPRReviewMaxTokens
+		// An allowance the model cannot honour is refused here, before the
+		// gate and DevMap run, not per reviewer by the metering layer after.
+		if p.MaxTokens < 0 {
+			return nil, badRequest("persona %q max_tokens %d must not be negative", p.ID, p.MaxTokens)
 		}
+		if c, ok := bedrock.Capability(p.Model); ok && c.MaxOutputTokens > 0 && p.MaxTokens > c.MaxOutputTokens {
+			return nil, badRequest("persona %q max_tokens %d exceeds model %s's output limit of %d", p.ID, p.MaxTokens, p.Model, c.MaxOutputTokens)
+		}
+		allowances[i] = PRReviewerAllowance{PersonaID: p.ID, Requested: p.MaxTokens > 0}
+		p.MaxTokens = prReviewOutputTokens(p.Model, p.MaxTokens)
+		allowances[i].MaxTokens = p.MaxTokens
 		if strings.TrimSpace(p.SystemPrompt) == "" {
 			p.SystemPrompt = fmt.Sprintf("You are an independent read-only reviewer (%s). Return ONLY JSON {\"summary\":\"...\",\"findings\":[{\"id\":\"...\",\"severity\":\"blocker|major|nit\",\"path\":\"...\",\"line\":1,\"quote\":\"...\",\"summary\":\"...\"}]}.", p.Persona)
 		}
 	}
 
-	timeout := m.Deps.Timeout
-	if timeout <= 0 {
-		timeout = defaultPRReviewTimeout
-	}
+	timeout := prReviewTimeout(m.Deps)
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -380,12 +437,32 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 	if m.Deps.NewBedrock != nil {
 		baseProvider = m.Deps.NewBedrock()
 	} else {
-		baseProvider = bedrock.New(bedrock.Config{}, nil)
+		// No separate header bound: a flex request can queue past the
+		// two-minute hosted default before its first header, and each
+		// abandoned attempt was retried while Bedrock might still be working
+		// on it, up to four times per reviewer. The review's own deadline
+		// (runCtx) bounds the wait instead.
+		baseProvider = bedrock.New(bedrock.Config{HeaderTimeout: -1}, nil)
 	}
 	meteredProvider := &budget.Provider{
 		Inner:  baseProvider,
 		Ledger: ledger,
 		TaskID: params.TaskID,
+	}
+	// A model with no rate on the persona's tier is one Bedrock does not
+	// offer that tier for (Claude has no flex), and the ledger refuses it at
+	// every call. Refuse it here, naming the model, rather than start a
+	// review whose every reviewer then fails as a "transport failure".
+	if pricer, ok := baseProvider.(budget.Pricer); ok {
+		for _, p := range personas {
+			prices, found := pricer.PriceOf(p.Model)
+			if !found {
+				continue
+			}
+			if _, rateErr := prices.RatesForTier(p.InferenceTier, 0); rateErr != nil {
+				return nil, badRequest("persona %q model %q is not offered on the %q tier", p.ID, p.Model, p.InferenceTier)
+			}
+		}
 	}
 
 	// The pull request's change starts at the merge base, as DevCouncil's
@@ -428,21 +505,13 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 
 	// Execute each persona in complete isolation (fresh prompt, zero shared history,
 	// no write tools, no cross-persona leakage).
-	type personaOutcome struct {
-		run          dc.ReviewerRun
-		findings     []personaFinding
-		overCap      int
-		summary      string
-		inputTokens  int
-		outputTokens int
-		budgetHit    bool
-	}
+	//
 	// The diff is cut, before any reviewer runs, to what every reviewer's
 	// reservation fits within its share of the ceiling: a review the ceiling
 	// cannot cover in full reviews part of the change and names the rest,
 	// rather than being refused after the first reservation fails.
 	diffScope, prContext, fitErr := m.fitPRReviewToBudget(runCtx, ledger, meteredProvider, params.BudgetEnvelope.MaxSpendNanoUSD,
-		personas, rubric, params, diffScope, gate, prContext, prIntent, root)
+		personas, allowances, rubric, params, diffScope, gate, prContext, prIntent, root)
 	if fitErr != nil {
 		return nil, fitErr
 	}
@@ -456,80 +525,40 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 	// have been billed has no usage to price.
 	var reviewCost int64
 	reviewCostKnown := true
+	// Reviewers run concurrently, so the two totals above are shared.
+	var costMu sync.Mutex
+	costUnknown := func() {
+		costMu.Lock()
+		reviewCostKnown = false
+		costMu.Unlock()
+	}
 	charge := func(model string, usage llm.Usage) {
 		prices, ok := meteredProvider.PriceOf(model)
 		if !ok {
-			reviewCostKnown = false
+			costUnknown()
 			return
 		}
 		n, err := prices.Charge(usage)
 		if err != nil {
-			reviewCostKnown = false
+			costUnknown()
 			return
 		}
+		costMu.Lock()
 		reviewCost += n
+		costMu.Unlock()
 	}
+	// Every reviewer is asked at once. One after another, a slow or stalled
+	// reviewer spent the review's deadline before the next was asked at all.
+	// Running them together widens no spend: fitPRReviewToBudget sized each
+	// reviewer to its equal share of the ceiling assuming all of them spend
+	// their whole reservation, and the ledger still admits every attempt.
+	var wg sync.WaitGroup
 	for i, persona := range personas {
-		req := prReviewRequest(persona, buildIsolatedPersonaPrompt(persona, rubric, params, diffScope, gate, prContext, prIntent))
-		text, usage, stop, callErr := invokeMeteredReview(runCtx, probe, req)
-		switch {
-		case callErr == nil:
-			charge(persona.Model, usage)
-		case errors.Is(callErr, budget.ErrExhausted):
-			// Refused before anything was sent: nothing was billed.
-		default:
-			reviewCostKnown = false
-		}
-		if callErr != nil {
-			status := dc.ReviewerFailed
-			if errors.Is(callErr, context.Canceled) {
-				status = dc.ReviewerCancelled
-			}
-			outcomes[i] = personaOutcome{
-				run: dc.ReviewerRun{
-					ID:      persona.ID,
-					Persona: persona.Persona,
-					Model:   persona.Model,
-					Status:  status,
-					Error:   truncateReviewText(callErr.Error(), 512),
-				},
-				budgetHit: errors.Is(callErr, budget.ErrExhausted),
-			}
-			continue
-		}
-		// A reply that ended for any reason but end_turn is a partial list of
-		// findings, and one that is not the JSON asked for is no list at all.
-		// Either reviewer examined nothing the record can stand on, so it
-		// failed; the tokens it spent still count.
-		parsedSummary, parsedFindings, parseErr := parsePersonaResponse(persona.Persona, text)
-		if failure := reviewerReplyFailure(stop, parseErr); failure != "" {
-			outcomes[i] = personaOutcome{
-				run: dc.ReviewerRun{
-					ID:      persona.ID,
-					Persona: persona.Persona,
-					Model:   persona.Model,
-					Status:  dc.ReviewerFailed,
-					Error:   truncateReviewText(failure, 512),
-				},
-				inputTokens:  usage.InputTokens,
-				outputTokens: usage.OutputTokens,
-			}
-			continue
-		}
-		outcomes[i] = personaOutcome{
-			run: dc.ReviewerRun{
-				ID:      persona.ID,
-				Persona: persona.Persona,
-				Model:   persona.Model,
-				Status:  dc.ReviewerCompleted,
-			},
-			findings:     capPersonaFindings(parsedFindings),
-			overCap:      max(0, len(parsedFindings)-maxPRReviewerFindings),
-			summary:      parsedSummary,
-			inputTokens:  usage.InputTokens,
-			outputTokens: usage.OutputTokens,
-		}
+		wg.Go(func() {
+			outcomes[i] = runIsolatedReviewer(runCtx, probe, persona, prReviewRequest(persona, buildIsolatedPersonaPrompt(persona, rubric, params, diffScope, gate, prContext, prIntent)), timeout, charge, costUnknown)
+		})
 	}
+	wg.Wait()
 
 	// Assemble dc.ReviewRecord, deduplicated findings, and inline comments.
 	var (
@@ -544,11 +573,15 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 		completedCount  int
 		anyBudgetHit    bool
 		findingsOverCap int
+		reviewersAtCap  int
 	)
 	seenFindingKey := make(map[string]bool)
 	for _, out := range outcomes {
 		reviewerRuns = append(reviewerRuns, out.run)
 		findingsOverCap += out.overCap
+		if out.atCap {
+			reviewersAtCap++
+		}
 		totalInTok += out.inputTokens
 		totalOutTok += out.outputTokens
 		if out.budgetHit {
@@ -669,13 +702,19 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 	// Optional opt-in auto-fix workflow (never holds GitHub credentials).
 	var autoFixRes *PRAutoFixResult
 	if params.AutoFix != nil && params.AutoFix.Enabled {
-		afRes, afIn, afOut := m.runAutoFix(runCtx, root, params, meteredProvider, inlineComments)
+		afRes, afIn, afOut := m.runAutoFix(runCtx, root, params, ledger, meteredProvider, inlineComments)
 		totalInTok += afIn
 		totalOutTok += afOut
 		autoFixRes = afRes
 	}
 
-	snap, snapErr := ledger.Snapshot(runCtx)
+	// The spend is read even when the review's deadline has passed: a review
+	// that ran out of time has still spent, and reading the ledger on the
+	// expired context replaced the review with "context deadline exceeded".
+	// The read is detached from that deadline and has a short bound of its own.
+	snapCtx, snapCancel := context.WithTimeout(context.WithoutCancel(ctx), prReviewLedgerReadTimeout)
+	defer snapCancel()
+	snap, snapErr := ledger.Snapshot(snapCtx)
 	if snapErr != nil {
 		return nil, &Error{Code: ErrInternal, Message: fmt.Sprintf("read budget ledger snapshot: %v", snapErr)}
 	}
@@ -701,6 +740,7 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 		DevMapImpact:       &diffScope.Impact.report,
 		DevMapContext:      &prContext.report,
 		FindingsOverCap:    findingsOverCap,
+		ReviewersAtCap:     reviewersAtCap,
 		PRGate:             &gate,
 		Verdict:            &verdict,
 		Attestation:        &attestation,
@@ -713,6 +753,7 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 			InputTokens:     totalInTok,
 			OutputTokens:    totalOutTok,
 			InferenceTier:   personas[0].InferenceTier,
+			ReviewerOutput:  allowances,
 		},
 		AutoFix: autoFixRes,
 	}, nil
@@ -987,6 +1028,88 @@ func buildIsolatedPersonaPrompt(persona PRReviewPersona, rubric dc.ReviewRubric,
 	return b.String()
 }
 
+// personaOutcome is what one reviewer's call came to.
+type personaOutcome struct {
+	run          dc.ReviewerRun
+	findings     []personaFinding
+	overCap      int
+	atCap        bool
+	summary      string
+	inputTokens  int
+	outputTokens int
+	budgetHit    bool
+}
+
+// runIsolatedReviewer asks one reviewer and judges its reply. It is safe to
+// run for several reviewers at once: charge and costUnknown are the only
+// shared state it touches, and both lock.
+func runIsolatedReviewer(runCtx context.Context, probe *isolationRecorder, persona PRReviewPersona, req llm.Request, timeout time.Duration,
+	charge func(model string, usage llm.Usage), costUnknown func()) personaOutcome {
+	text, usage, stop, callErr := invokeMeteredReview(runCtx, probe, req)
+	switch {
+	case callErr == nil:
+		charge(persona.Model, usage)
+	case errors.Is(callErr, budget.ErrExhausted):
+		// Refused before anything was sent: nothing was billed.
+	default:
+		costUnknown()
+	}
+	if callErr != nil {
+		status := dc.ReviewerFailed
+		if errors.Is(callErr, context.Canceled) {
+			status = dc.ReviewerCancelled
+		}
+		reason := callErr.Error()
+		if errors.Is(callErr, context.DeadlineExceeded) && errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+			// The review's own deadline, not the model, ended this call:
+			// say which, so it reads as a bound to raise, not a fault.
+			reason = fmt.Sprintf("the review's %s deadline elapsed before this reviewer answered", timeout)
+		}
+		return personaOutcome{
+			run: dc.ReviewerRun{
+				ID:      persona.ID,
+				Persona: persona.Persona,
+				Model:   persona.Model,
+				Status:  status,
+				Error:   truncateReviewText(reason, 512),
+			},
+			budgetHit: errors.Is(callErr, budget.ErrExhausted),
+		}
+	}
+	// A reply that ended for any reason but end_turn is a partial list of
+	// findings, and one that is not the JSON asked for is no list at all.
+	// Either reviewer examined nothing the record can stand on, so it
+	// failed; the tokens it spent still count.
+	parsedSummary, parsedFindings, parseErr := parsePersonaResponse(persona.Persona, text)
+	if failure := reviewerReplyFailure(stop, parseErr); failure != "" {
+		return personaOutcome{
+			run: dc.ReviewerRun{
+				ID:      persona.ID,
+				Persona: persona.Persona,
+				Model:   persona.Model,
+				Status:  dc.ReviewerFailed,
+				Error:   truncateReviewText(failure, 512),
+			},
+			inputTokens:  usage.InputTokens,
+			outputTokens: usage.OutputTokens,
+		}
+	}
+	return personaOutcome{
+		run: dc.ReviewerRun{
+			ID:      persona.ID,
+			Persona: persona.Persona,
+			Model:   persona.Model,
+			Status:  dc.ReviewerCompleted,
+		},
+		findings:     capPersonaFindings(parsedFindings),
+		overCap:      max(0, len(parsedFindings)-maxPRReviewerFindings),
+		atCap:        len(parsedFindings) >= maxPRReviewerFindings,
+		summary:      parsedSummary,
+		inputTokens:  usage.InputTokens,
+		outputTokens: usage.OutputTokens,
+	}
+}
+
 // isolationRecorder passes every request through and keeps a copy of what
 // the reviewers' provider was actually asked.
 type isolationRecorder struct {
@@ -1055,7 +1178,12 @@ func invokeMeteredReview(ctx context.Context, provider llm.Provider, req llm.Req
 		if err != nil {
 			return "", llm.Usage{}, "", err
 		}
-		text.WriteString(chunk.Text)
+		// Only the answer is the reply. A reasoning model streams its thinking
+		// first, as reasoning chunks, and that prose put braces of its own
+		// ahead of the JSON.
+		if chunk.Kind == llm.ChunkText {
+			text.WriteString(chunk.Text)
+		}
 	}
 	// Call Response() before Close() so budget.Provider settles authoritative usage.
 	resp, err := stream.Response()
@@ -1075,29 +1203,45 @@ type personaFinding struct {
 	Persona  string
 }
 
-func parsePersonaResponse(persona, raw string) (string, []personaFinding, error) {
-	trimmed := strings.TrimSpace(raw)
-	if start := strings.IndexByte(trimmed, '{'); start >= 0 {
-		if end := strings.LastIndexByte(trimmed, '}'); end > start {
-			trimmed = trimmed[start : end+1]
-		}
-	}
-	var parsed struct {
+// reviewReply is the JSON a reviewer is asked to return. Findings is a
+// pointer so a reply that has no findings list can be told apart from one
+// whose list is empty.
+type reviewReply struct {
+	Summary  string `json:"summary"`
+	Findings *[]struct {
+		ID       string `json:"id"`
+		Severity string `json:"severity"`
+		Path     string `json:"path"`
+		Line     int    `json:"line"`
+		Quote    string `json:"quote"`
 		Summary  string `json:"summary"`
-		Findings []struct {
-			ID       string `json:"id"`
-			Severity string `json:"severity"`
-			Path     string `json:"path"`
-			Line     int    `json:"line"`
-			Quote    string `json:"quote"`
-			Summary  string `json:"summary"`
-		} `json:"findings"`
-	}
-	if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
+	} `json:"findings"`
+}
+
+// maxReviewReplyCandidates bounds how many '{' positions a reply is read
+// from, so prose full of braces costs a bounded number of linear scans.
+const maxReviewReplyCandidates = 64
+
+// parsePersonaResponse reads a reviewer's reply as the JSON review the prompt
+// asks for. Models wrap it: prose before it, with braces of its own when it
+// quotes code; a fence around it; notes after it. Cutting from the first '{'
+// to the last '}' failed on every one of those, so the review is the first
+// complete JSON object in the reply that carries a findings list, and what
+// surrounds it is ignored. Nothing inside it is rewritten except raw control
+// characters in its strings, which JSON forbids and which decode to the very
+// characters the model wrote: Go is indented with tabs, so a quote of a Go
+// line carries one, and the anchor needs it exactly.
+//
+// A reply with no findings list is refused rather than read as "no findings":
+// it did not answer the question, and counting it as a clean review would
+// report an unexamined change as a passing one.
+func parsePersonaResponse(persona, raw string) (string, []personaFinding, error) {
+	parsed, err := firstReviewObject(raw)
+	if err != nil {
 		return truncateReviewText(strings.TrimSpace(raw), 512), nil, err
 	}
-	out := make([]personaFinding, 0, len(parsed.Findings))
-	for _, f := range parsed.Findings {
+	out := make([]personaFinding, 0, len(*parsed.Findings))
+	for _, f := range *parsed.Findings {
 		if strings.TrimSpace(f.Summary) == "" {
 			continue
 		}
@@ -1123,7 +1267,103 @@ func parsePersonaResponse(persona, raw string) (string, []personaFinding, error)
 	return strings.TrimSpace(parsed.Summary), out, nil
 }
 
-func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRReviewParams, provider llm.Provider, comments []PRInlineComment) (*PRAutoFixResult, int, int) {
+// firstReviewObject returns the first JSON object in raw that decodes as a
+// review with a findings list, trying each '{' in order up to
+// maxReviewReplyCandidates.
+func firstReviewObject(raw string) (reviewReply, error) {
+	var firstErr error
+	tried := 0
+	for start := 0; start < len(raw) && tried < maxReviewReplyCandidates; start++ {
+		if raw[start] != '{' {
+			continue
+		}
+		tried++
+		object, ok := scanJSONObject(raw[start:])
+		if !ok {
+			// A brace in prose that never closes swallows the review after it
+			// into its own depth, so a later '{' can still close.
+			if firstErr == nil {
+				firstErr = errors.New("the JSON object is not closed")
+			}
+			continue
+		}
+		var reply reviewReply
+		err := jsonv2.Unmarshal([]byte(object), &reply,
+			jsonv2.MatchCaseInsensitiveNames(true),
+			jsontext.AllowDuplicateNames(true),
+			jsontext.AllowInvalidUTF8(true))
+		switch {
+		case err != nil:
+			if firstErr == nil {
+				firstErr = err
+			}
+		case reply.Findings == nil:
+			if firstErr == nil {
+				firstErr = errors.New("the reply's JSON has no findings list")
+			}
+		default:
+			return reply, nil
+		}
+	}
+	if firstErr == nil {
+		firstErr = errors.New("the reply contains no JSON object")
+	}
+	return reviewReply{}, firstErr
+}
+
+// scanJSONObject returns the object that opens at s[0], up to its matching
+// closing brace, with raw control characters inside its strings escaped. It
+// reports false when the object is never closed. It does not validate the
+// object; the decoder does.
+func scanJSONObject(s string) (string, bool) {
+	const hexDigits = "0123456789abcdef"
+	var b strings.Builder
+	depth, inString, escaped := 0, false, false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inString {
+			switch {
+			case escaped:
+				escaped = false
+			case c == '\\':
+				escaped = true
+			case c == '"':
+				inString = false
+			case c < 0x20:
+				switch c {
+				case '\n':
+					b.WriteString(`\n`)
+				case '\r':
+					b.WriteString(`\r`)
+				case '\t':
+					b.WriteString(`\t`)
+				default:
+					b.WriteString(`\u00`)
+					b.WriteByte(hexDigits[c>>4])
+					b.WriteByte(hexDigits[c&0x0f])
+				}
+				continue
+			}
+			b.WriteByte(c)
+			continue
+		}
+		b.WriteByte(c)
+		switch c {
+		case '"':
+			inString = true
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return b.String(), true
+			}
+		}
+	}
+	return "", false
+}
+
+func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRReviewParams, ledger *budget.Ledger, provider *budget.Provider, comments []PRInlineComment) (*PRAutoFixResult, int, int) {
 	res := &PRAutoFixResult{Requested: true}
 	if params.AutoFix.IsFork {
 		res.SkippedReason = "fork pull requests are not eligible for auto-fix"
@@ -1167,14 +1407,25 @@ func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRR
 
 	fixPrompt := fmt.Sprintf("Generate a minimal unified diff (git apply format, starting with --- a/%s and +++ b/%s) fixing ONLY this finding:\nPath: %s:%d\nFinding: %s\n\nCurrent file:\n%s\n\nReturn ONLY the unified diff.",
 		target.Path, target.Path, target.Path, target.Line, target.Body, string(fileBytes))
-	text, usage, stop, err := invokeMeteredReview(ctx, provider, llm.Request{
+	fixReq := llm.Request{
 		Model:       model,
 		System:      "You generate minimal, surgical unified git diffs to fix verified code review findings. Output only valid unified diff text.",
 		Messages:    []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: fixPrompt}}}},
-		MaxTokens:   defaultPRReviewMaxTokens,
+		MaxTokens:   prReviewOutputTokens(model, 0),
 		NoToolCalls: true,
 		ServiceTier: tier,
-	})
+	}
+	// The reviewers have spent by now; the fix is fitted to what is left,
+	// as a reviewer is, rather than refused by the ledger for reserving the
+	// model's whole output limit.
+	if fits, fitErr := fitOneCallAllowance(ctx, ledger, provider, params.BudgetEnvelope.MaxSpendNanoUSD, &fixReq); fitErr != nil {
+		res.SkippedReason = fmt.Sprintf("auto-fix could not read the budget: %v", fitErr)
+		return res, 0, 0
+	} else if !fits {
+		res.SkippedReason = fmt.Sprintf("the budget left after the reviewers cannot carry an auto-fix call of %d output tokens", outputFloor(fixReq.MaxTokens))
+		return res, 0, 0
+	}
+	text, usage, stop, err := invokeMeteredReview(ctx, provider, fixReq)
 	if err != nil {
 		res.SkippedReason = fmt.Sprintf("auto-fix generation failed: %v", err)
 		return res, usage.InputTokens, usage.OutputTokens

@@ -193,6 +193,35 @@ func TestPRReviewDevMapBlastAddsImpactBeyondTheDiff(t *testing.T) {
 	}
 }
 
+// DevMap indexes a component's CSS selectors as symbols. They name no code a
+// reviewer can check, so they are not listed or counted as changed symbols.
+func TestPRReviewDevMapLeavesStyleSelectorsOutOfChangedSymbols(t *testing.T) {
+	repo, base, head1, _ := makeTestGitRepo(t)
+	dm := &fakeBlastDevmap{data: blastFixture{
+		root: repo, since: base, head: head1, complete: true,
+		seeds: []blastSym{
+			{"Hub.svelte", "runDiscovery", 0},
+			{"Hub.svelte", "[data-size]", 0},
+			{"App.svelte", "#coach-palette", 0},
+			{"Hub.svelte", ".card", 0},
+		},
+	}.json(t)}
+	mod, calls := reviewModuleWith(t, func(string) DevmapClient { return dm })
+	res := runReview(t, mod, PRReviewParams{CheckoutPath: repo, BaseSHA: base, HeadSHA: head1})
+	if got := res.DevMapImpact.ChangedSymbols; got != (PRImpactCount{Shown: 1, Total: 1}) {
+		t.Errorf("changed symbols = %+v, want only runDiscovery counted", got)
+	}
+	prompt := promptOf(t, calls)
+	if !strings.Contains(prompt, "Hub.svelte::runDiscovery") {
+		t.Errorf("prompt lacks the changed function:\n%s", prompt)
+	}
+	for _, sel := range []string{"[data-size]", "#coach-palette", "::.card"} {
+		if strings.Contains(prompt, sel) {
+			t.Errorf("prompt lists style selector %q as a changed symbol", sel)
+		}
+	}
+}
+
 func TestPRReviewDevMapBlastWidensIncrementalScopeToChangedCallers(t *testing.T) {
 	repo, base, head1, head2 := makeTestGitRepo(t)
 	// The delta since head1 is b.go. a.go is changed by the PR and calls B, so

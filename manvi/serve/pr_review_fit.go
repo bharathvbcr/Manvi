@@ -18,11 +18,135 @@ const (
 	minPRReviewFitDiffBytes = 4 << 10
 	// prReviewFitStep is the granularity the diff budget is searched in.
 	prReviewFitStep = 1 << 10
-	// maxPRReviewFitRounds bounds the search. Cutting the diff names more
-	// files as omitted, whose outlines then join the prompt, so each round
-	// re-checks the prompt the reviewers will actually get.
-	maxPRReviewFitRounds = 4
+	// minPRReviewOutputTokens is the least a default output allowance is
+	// lowered to for a tight budget. A reviewer's default is its model's whole
+	// output limit, which a small ceiling cannot reserve for every reviewer;
+	// the allowance is lowered before the diff is cut, and never below this.
+	// Measured on four pull requests, two reviewers together wrote at most
+	// about 15k (Haiku 5.5) and 22k (Sonnet 5.5) output tokens, while a
+	// reasoning model filled a 64k allowance per reviewer; at the old fixed
+	// 2048 every reasoning review ended at max_tokens. A reviewer that
+	// reaches the lowered allowance fails as truncated, and is reported so.
+	minPRReviewOutputTokens = 16_384
+	// prReviewOutputStep is the granularity an allowance is searched in.
+	prReviewOutputStep = 1 << 10
 )
+
+// PRReviewerAllowance is the output allowance one reviewer was given.
+type PRReviewerAllowance struct {
+	PersonaID string `json:"persona_id"`
+	MaxTokens int    `json:"max_tokens"`
+	// Requested is true when the persona set max_tokens itself. A requested
+	// allowance is never changed.
+	Requested bool `json:"requested,omitempty"`
+	// LoweredForBudget is true when the default, the model's whole output
+	// limit, was lowered so the budget could carry the review.
+	LoweredForBudget bool `json:"lowered_for_budget,omitempty"`
+}
+
+// largestFittingAllowance is the largest allowance, in whole
+// prReviewOutputStep steps from floor up to limit, for which fits holds, and
+// false when none does. fits must be monotone: a smaller allowance reserves
+// less.
+func largestFittingAllowance(floor, limit int, fits func(int) bool) (int, bool) {
+	best := -1
+	lo, top := (floor+prReviewOutputStep-1)/prReviewOutputStep, limit/prReviewOutputStep
+	if floor == limit {
+		lo, top = 0, -1
+		if fits(limit) {
+			return limit, true
+		}
+	}
+	for lo <= top {
+		mid := (lo + top) / 2
+		if fits(mid * prReviewOutputStep) {
+			best, lo = mid*prReviewOutputStep, mid+1
+		} else {
+			top = mid - 1
+		}
+	}
+	if best < 0 {
+		return 0, false
+	}
+	return best, true
+}
+
+// outputFloor is the least a default allowance of limit tokens is lowered to.
+func outputFloor(limit int) int { return min(minPRReviewOutputTokens, limit) }
+
+// lowerOutputAllowances lowers every default allowance, together, to the
+// largest value whose reservations fit; a requested allowance stays as it
+// is. It reports whether the whole diff fits at or above the floor. When it
+// does not, the defaults are left at their floors for the diff to be cut.
+func lowerOutputAllowances(personas []PRReviewPersona, allowances []PRReviewerAllowance, fits func() bool) bool {
+	limits := make([]int, len(personas))
+	hi, floor, anyDefault := 0, 0, false
+	for i := range personas {
+		if allowances[i].Requested {
+			continue
+		}
+		limits[i] = personas[i].MaxTokens
+		hi = max(hi, limits[i])
+		if !anyDefault || outputFloor(limits[i]) < floor {
+			floor = outputFloor(limits[i])
+		}
+		anyDefault = true
+	}
+	if !anyDefault {
+		return false
+	}
+	set := func(c int) {
+		for i := range personas {
+			if !allowances[i].Requested {
+				personas[i].MaxTokens = min(limits[i], max(c, outputFloor(limits[i])))
+			}
+		}
+	}
+	best, ok := largestFittingAllowance(floor, hi, func(c int) bool { set(c); return fits() })
+	if ok {
+		set(best)
+	} else {
+		set(floor)
+	}
+	for i := range personas {
+		if !allowances[i].Requested {
+			allowances[i].MaxTokens = personas[i].MaxTokens
+			allowances[i].LoweredForBudget = personas[i].MaxTokens < limits[i]
+		}
+	}
+	return ok
+}
+
+// fitOneCallAllowance lowers req's output allowance, at most to its floor,
+// until the call's reservation fits what the ceiling has left. It reports
+// false when even the floor does not fit; an unpriced call is left as it is
+// for the ledger to judge.
+func fitOneCallAllowance(ctx context.Context, ledger *budget.Ledger, provider *budget.Provider, ceiling int64, req *llm.Request) (bool, error) {
+	snap, err := ledger.Snapshot(ctx)
+	if err != nil {
+		return false, fmt.Errorf("read budget ledger: %w", err)
+	}
+	left := ceiling - snap.SpentNanoUSD - snap.RetainedNanoUSD
+	limit := req.MaxTokens
+	fits := func(c int) bool {
+		r := *req
+		r.MaxTokens = c
+		n, err := provider.Estimate(r)
+		return err == nil && n <= left
+	}
+	if _, err := provider.Estimate(*req); err != nil {
+		return true, nil
+	}
+	if fits(limit) {
+		return true, nil
+	}
+	best, ok := largestFittingAllowance(outputFloor(limit), limit, fits)
+	if !ok {
+		return false, nil
+	}
+	req.MaxTokens = best
+	return true, nil
+}
 
 // prQuoteRequirement closes every reviewer's system prompt. A finding is tied
 // to the code by its quote (prAnchors.locate), and a persona whose own format
@@ -63,7 +187,7 @@ func knownCost(n int64, known bool) *int64 {
 // Without a price table for a reviewer's model nothing can be sized, and the
 // scope is returned as it is for the ledger to judge, as before.
 func (m *PRReviewModule) fitPRReviewToBudget(ctx context.Context, ledger *budget.Ledger, provider *budget.Provider, ceiling int64,
-	personas []PRReviewPersona, rubric dc.ReviewRubric, params PRReviewParams, scope prDiffScope, gate prgate.Report,
+	personas []PRReviewPersona, allowances []PRReviewerAllowance, rubric dc.ReviewRubric, params PRReviewParams, scope prDiffScope, gate prgate.Report,
 	pctx prContextView, intent, root string) (prDiffScope, prContextView, *Error) {
 	snap, err := ledger.Snapshot(ctx)
 	if err != nil {
@@ -89,38 +213,100 @@ func (m *PRReviewModule) fitPRReviewToBudget(ctx context.Context, ledger *budget
 	if !priced || full <= share {
 		return scope, pctx, nil
 	}
+	// A default allowance is the model's whole output limit; lowering it
+	// costs a reasoning reviewer headroom, cutting the diff costs it the code.
+	// The allowance goes first, to its floor, and only then the diff.
+	// lowerOutputAllowances reads each default's limit from the persona, so
+	// every attempt starts from the allowances as they were given.
+	given := make([]int, len(personas))
+	for i := range personas {
+		given[i] = personas[i].MaxTokens
+	}
+	fitsWhole := func(c prContextView) bool {
+		for i := range personas {
+			personas[i].MaxTokens = given[i]
+		}
+		if lowerOutputAllowances(personas, allowances, func() bool {
+			w, ok := worst(scope, c)
+			return ok && w <= share
+		}) {
+			return true
+		}
+		w, ok := worst(scope, c)
+		return ok && w <= share
+	}
+	if fitsWhole(pctx) {
+		return scope, pctx, nil
+	}
+	// The code under review comes before context about it. Outlines of files
+	// already left out go first, then copies of the changed code, and the
+	// diff is cut only once neither is left. Cutting the diff first, as this
+	// used to, also fed itself: every file cut gained an outline in the
+	// prompt, which left less room for the diff, so on two benchmark pull
+	// requests reviewers with DevMap saw 5 files where reviewers without it
+	// saw 40 and 18.
+	lean := pctx
+	for _, drop := range []func(prContextView) prContextView{prContextView.withoutSkeletons, prContextView.withoutClones} {
+		lean = drop(lean)
+		if fitsWhole(lean) {
+			return scope, lean, nil
+		}
+	}
+	full, _ = worst(scope, lean)
 
-	refuse := func() *Error {
-		least, _ := worst(scope.repacked(minPRReviewFitDiffBytes), pctx)
-		return &Error{Code: ErrBudgetExceeded, Message: fmt.Sprintf(
+	// Largest diff, in whole steps, whose prompts all fit. The context left
+	// is the same for every cut, so one search settles it.
+	best := -1
+	lo, top := 0, len(scope.DiffText)/prReviewFitStep
+	for lo <= top {
+		mid := (lo + top) / 2
+		if w, ok := worst(scope.repacked(mid*prReviewFitStep), lean); ok && w <= share {
+			best, lo = mid*prReviewFitStep, mid+1
+		} else {
+			top = mid - 1
+		}
+	}
+	if best < minPRReviewFitDiffBytes {
+		least, _ := worst(scope.repacked(minPRReviewFitDiffBytes), lean)
+		return scope, pctx, &Error{Code: ErrBudgetExceeded, Message: fmt.Sprintf(
 			"budget ceiling %d nano-USD leaves %d for %d reviewer(s), %d each; a review of the smallest useful diff (%d bytes) needs about %d each, "+
-				"and the whole diff needs about %d each (%d in total)",
-			ceiling, max(available, 0), n, max(share, 0), minPRReviewFitDiffBytes, least, full, full*n)}
+				"and the whole diff needs about %d each (%d in total), with every default output allowance lowered to %d tokens or its model's limit "+
+				"and DevMap's clones and outlines left out",
+			ceiling, max(available, 0), n, max(share, 0), minPRReviewFitDiffBytes, least, full, full*n, minPRReviewOutputTokens)}
 	}
+	return scope.repacked(best), lean, nil
+}
 
-	hi := len(scope.DiffText)
-	c := pctx
-	for range maxPRReviewFitRounds {
-		// Largest budget, in whole steps up to hi, whose prompts all fit.
-		best := -1
-		lo, top := 0, hi/prReviewFitStep
-		for lo <= top {
-			mid := (lo + top) / 2
-			if w, ok := worst(scope.repacked(mid*prReviewFitStep), c); ok && w <= share {
-				best, lo = mid*prReviewFitStep, mid+1
-			} else {
-				top = mid - 1
-			}
-		}
-		if best < minPRReviewFitDiffBytes {
-			return scope, pctx, refuse()
-		}
-		fitted := scope.repacked(best)
-		fc := m.buildPRContext(ctx, root, params.HeadSHA, fitted)
-		if w, ok := worst(fitted, fc); ok && w <= share {
-			return fitted, fc, nil
-		}
-		hi, c = best-prReviewFitStep, fc
+// prContextBudgetReason is why the fit left a DevMap context part out.
+const prContextBudgetReason = "left out so the budget could carry more of the diff: the code under review comes before context about it"
+
+// withoutSkeletons is c with the outlines of left-out files dropped for the
+// budget, and the report saying so.
+func (c prContextView) withoutSkeletons() prContextView {
+	if len(c.skeletons) == 0 {
+		return c
 	}
-	return scope, pctx, refuse()
+	c.skeletons = nil
+	c.report.Skeletons = droppedForBudget(c.report.Skeletons)
+	return c
+}
+
+// withoutClones is c with the copies of the changed code dropped for the
+// budget, and the report saying so.
+func (c prContextView) withoutClones() prContextView {
+	if len(c.clones) == 0 {
+		return c
+	}
+	c.clones = nil
+	c.report.Clones = droppedForBudget(c.report.Clones)
+	return c
+}
+
+// droppedForBudget reports a part that was found but not shown: what DevMap
+// found stays counted in Total, and nothing is shown.
+func droppedForBudget(p PRDevMapContextPart) PRDevMapContextPart {
+	p.Status = PRDevMapImpactSkipped
+	p.Reason = prContextBudgetReason
+	p.Items.Shown = 0
+	return p
 }

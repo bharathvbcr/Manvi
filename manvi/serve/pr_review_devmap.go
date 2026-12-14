@@ -179,7 +179,7 @@ func (m *PRReviewModule) devmapImpactRunner(root, headSHA string) prImpactRunner
 
 		seen := make(map[string]bool, len(rep.Seeds))
 		for _, s := range rep.Seeds {
-			if s.QualifiedName != "" && !seen[s.QualifiedName] {
+			if s.QualifiedName != "" && !seen[s.QualifiedName] && !isStyleSelectorSymbol(s.QualifiedName) {
 				seen[s.QualifiedName] = true
 				view.changedSymbols = append(view.changedSymbols, s.QualifiedName)
 			}
@@ -228,6 +228,19 @@ func samePRReviewRoot(a, b string) bool {
 		return filepath.Clean(p)
 	}
 	return canon(a) == canon(b)
+}
+
+// isStyleSelectorSymbol reports a DevMap "symbol" that is a CSS selector in a
+// component's style block (`App.svelte::#coach-palette`,
+// `Hub.svelte::[data-size]`, `Hub.svelte::.card`). They name no code a
+// reviewer can check, and in a UI change they took changed-symbol slots from
+// functions: four of the thirty listed for GitPulse 9fa30b0758 were selectors.
+func isStyleSelectorSymbol(qualified string) bool {
+	_, name, ok := strings.Cut(qualified, "::")
+	if !ok {
+		return false
+	}
+	return strings.HasPrefix(name, "[") || strings.HasPrefix(name, "#") || strings.HasPrefix(name, ".")
 }
 
 func capStrings(in []string, limit int) []string {

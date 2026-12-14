@@ -118,6 +118,9 @@ type recordedBedrockCall struct {
 	ToolConfig *struct {
 		Tools []any `json:"tools"`
 	} `json:"toolConfig"`
+	InferenceConfig struct {
+		MaxTokens int `json:"maxTokens"`
+	} `json:"inferenceConfig"`
 }
 
 func startFakeBedrock(t *testing.T, responder func(callIdx int, body recordedBedrockCall) string) (*httptest.Server, *[]recordedBedrockCall) {
@@ -125,19 +128,39 @@ func startFakeBedrock(t *testing.T, responder func(callIdx int, body recordedBed
 	return startFakeBedrockStopping(t, func(int) string { return "end_turn" }, responder)
 }
 
+// fakeReviewerSlot is the number a fake Bedrock call is answered under: a
+// default reviewer's place, or arrival after the reviewers for anything else.
+func fakeReviewerSlot(call recordedBedrockCall, arrived int) int {
+	if len(call.Messages) == 1 && len(call.Messages[0].Content) > 0 {
+		for i, persona := range []string{"security-auditor", "correctness-reviewer"} {
+			if strings.HasPrefix(call.Messages[0].Content[0].Text, "Persona: "+persona+"\n") {
+				return i
+			}
+		}
+	}
+	return max(arrived, 2)
+}
+
 // startFakeBedrockStopping is startFakeBedrock with the stop reason of each
 // call chosen by the test, so a reply cut off at max_tokens can be served.
 func startFakeBedrockStopping(t *testing.T, stop func(callIdx int) string, responder func(callIdx int, body recordedBedrockCall) string) (*httptest.Server, *[]recordedBedrockCall) {
 	t.Helper()
+	// Reviewers are asked concurrently, so arrival order says nothing about
+	// which reviewer a call is for. A call for a default reviewer is numbered
+	// by that reviewer's place (0 security, 1 correctness); any other call is
+	// numbered by arrival, after them. calls is kept in that order too.
 	var mu sync.Mutex
 	var calls []recordedBedrockCall
+	var slots []int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
 		var parsed recordedBedrockCall
 		_ = json.Unmarshal(raw, &parsed)
 		mu.Lock()
-		idx := len(calls)
-		calls = append(calls, parsed)
+		idx := fakeReviewerSlot(parsed, len(calls))
+		at, _ := slices.BinarySearch(slots, idx)
+		slots = slices.Insert(slots, at, idx)
+		calls = slices.Insert(calls, at, parsed)
 		mu.Unlock()
 
 		reply := responder(idx, parsed)

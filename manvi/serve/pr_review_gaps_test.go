@@ -21,14 +21,15 @@ func reviewRaw(t *testing.T, mod *PRReviewModule, params PRReviewParams) Respons
 }
 
 // reserveFor is what the budget ledger reserves, at the default model's flex
-// price, for a request body of bodyBytes and the default reply bound.
+// price, for a request body of bodyBytes and the least reply bound a default
+// reviewer can be given: its model's output limit lowered to the floor.
 func reserveFor(t *testing.T, bodyBytes int) int64 {
 	t.Helper()
 	prices, ok := bedrock.New(bedrock.Config{Region: "us-east-1"}, nil).PriceOf(bedrock.DefaultModel)
 	if !ok {
 		t.Fatalf("no price table for %s", bedrock.DefaultModel)
 	}
-	n, err := prices.ReserveForTier(llm.ServiceTierFlex, bodyBytes, defaultPRReviewMaxTokens)
+	n, err := prices.ReserveForTier(llm.ServiceTierFlex, bodyBytes, outputFloor(prReviewOutputTokens(bedrock.DefaultModel, 0)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,6 +56,16 @@ func TestPRReviewFitsTheDiffToTheBudgetInsteadOfRefusing(t *testing.T) {
 	}
 	if !res.OK || len(*calls) != 2 {
 		t.Fatalf("ok=%v calls=%d summary=%q", res.OK, len(*calls), res.Summary)
+	}
+	// The output allowance goes before the diff: each default reviewer was
+	// lowered from its model's limit, and the result says so.
+	if len(res.Budget.ReviewerOutput) != 2 {
+		t.Fatalf("reviewer_output = %+v, want one entry per reviewer", res.Budget.ReviewerOutput)
+	}
+	for _, a := range res.Budget.ReviewerOutput {
+		if !a.LoweredForBudget || a.Requested || a.MaxTokens != outputFloor(prReviewOutputTokens(bedrock.DefaultModel, 0)) {
+			t.Errorf("allowance %+v, want the default lowered to its floor", a)
+		}
 	}
 	if len(res.FilesReviewed) == 0 || len(res.FilesOmitted) == 0 || len(res.FilesReviewed)+len(res.FilesOmitted) != 24 {
 		t.Fatalf("reviewed %d, omitted %d; want the diff cut to fit and every file accounted for",
