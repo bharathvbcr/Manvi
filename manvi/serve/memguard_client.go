@@ -90,8 +90,13 @@ type MemguardClient struct {
 	swapFracLimit float64
 	onPreTerm     func(MemguardPreTerminate)
 	regs          map[string]memguardReg // jobID -> reg
-	send          chan []byte
-	conn          net.Conn
+	// send is the current connection's outbound queue. It is never closed:
+	// Register and Unregister read it under mu and then send without the lock,
+	// so closing it on disconnect would panic a caller that still holds it.
+	// The writer goroutine is stopped through its own done channel instead,
+	// and lines left in an abandoned queue are dropped with it.
+	send chan []byte
+	conn net.Conn
 }
 
 // NewMemguardClient starts an asynchronous client that connects to memguard at
@@ -340,6 +345,7 @@ func (c *MemguardClient) serveConn(conn net.Conn) {
 		})
 	}
 
+	connDone := make(chan struct{})
 	writeDone := make(chan struct{})
 	go func() {
 		defer close(writeDone)
@@ -347,10 +353,9 @@ func (c *MemguardClient) serveConn(conn net.Conn) {
 			select {
 			case <-c.ctx.Done():
 				return
-			case line, ok := <-sendCh:
-				if !ok {
-					return
-				}
+			case <-connDone:
+				return
+			case line := <-sendCh:
 				_ = conn.SetWriteDeadline(time.Now().Add(memguardWriteTimeout))
 				if _, err := conn.Write(line); err != nil {
 					_ = conn.Close()
@@ -383,7 +388,7 @@ func (c *MemguardClient) serveConn(conn net.Conn) {
 	c.mu.Unlock()
 
 	_ = conn.Close()
-	close(sendCh)
+	close(connDone)
 	<-writeDone
 }
 
