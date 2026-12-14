@@ -472,3 +472,73 @@ func TestSSEStreamUsageSoFarAndMidStreamPartialBound(t *testing.T) {
 		t.Fatalf("Retained = (%d attempts, %d nanoUSD), want (1, %d)", snap.RetainedAttempts, snap.RetainedNanoUSD, wantBound)
 	}
 }
+
+func TestStreamPropagatesServiceTierAndFlexBatchPricing(t *testing.T) {
+	var gotTier string
+	sock := startUnixTestProxy(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ServiceTier string `json:"service_tier"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		gotTier = req.ServiceTier
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, strings.Join([]string{
+			`event: message_start`,
+			`data: {"type":"message_start","message":{"usage":{"input_tokens":100,"output_tokens":0}}}`,
+			``,
+			`event: message_delta`,
+			`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":20}}`,
+			``,
+			`event: message_stop`,
+			`data: {"type":"message_stop"}`,
+			``,
+			``,
+		}, "\n"))
+	}))
+
+	adapter, err := New(sock, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	p, ok := adapter.PriceOf(DefaultModel)
+	if !ok {
+		t.Fatalf("PriceOf(%q) = false", DefaultModel)
+	}
+	if p.TierRates.Flex.Input <= 0 || p.TierRates.Batch.Input <= 0 {
+		t.Fatalf("missing flex/batch TierRates: %+v", p.TierRates)
+	}
+
+	stream, err := adapter.Stream(context.Background(), llm.Request{
+		Model:       DefaultModel,
+		ServiceTier: llm.ServiceTierFlex,
+		Messages:    []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "hi"}}}},
+	})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	defer func() { _ = stream.Close() }()
+	for {
+		_, err := stream.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("Next: %v", err)
+		}
+	}
+	resp, err := stream.Response()
+	if err != nil {
+		t.Fatalf("Response: %v", err)
+	}
+	if gotTier != llm.ServiceTierFlex {
+		t.Fatalf("wire service_tier = %q, want %q", gotTier, llm.ServiceTierFlex)
+	}
+	if resp.Usage.ServiceTier != llm.ServiceTierFlex {
+		t.Fatalf("Usage.ServiceTier = %q, want %q", resp.Usage.ServiceTier, llm.ServiceTierFlex)
+	}
+	// Verify local Unix socket restriction is still enforced.
+	if _, err := ValidateSocketPath("https://broker.waylode.example/v1/messages"); err == nil {
+		t.Fatal("ValidateSocketPath accepted network URL, want refusal")
+	}
+}
