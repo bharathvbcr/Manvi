@@ -193,7 +193,7 @@ held in the harness's credential store ahead of the environment outranks all of 
 
 | Variable | Provider | Notes |
 |---|---|---|
-| `ANTHROPIC_API_KEY` | `anthropic` | On macOS, when no Anthropic key is in the environment and `~/.anthropic-accounts` exists, manvi reads the key `anthropic-account` keeps in the Keychain (`anthropic-api-key-<name>`) for the account `anthropic-account exec` would choose from the working directory: `ANTHROPIC_ACCOUNT`, then a `.anthropic-account` marker, then the registry's first line; the second listed account is the fallback organisation. The workspace is that account's registry line, never `ANTHROPIC_WORKSPACE_ID`. The key is not sent when `ANTHROPIC_BASE_URL` is set, and a read that takes over 10 s (a locked Keychain) fails. `providers` and `doctor` check the item's presence without reading it. A key in the environment always wins. `MANVI_KEYCHAIN=off` turns the Keychain read off. |
+| `ANTHROPIC_API_KEY` | `anthropic` | On macOS, when no Anthropic key is in the environment and `~/.anthropic-accounts` exists, manvi reads the key `manvi account` (also available via the `anthropic-account` symlink) keeps in the Keychain (`anthropic-api-key-<name>`) for the account `manvi account exec` would choose from the working directory: `ANTHROPIC_ACCOUNT`, then a `.anthropic-account` marker, then the registry's first line; the second listed account is the fallback organisation. The workspace is that account's registry line, never `ANTHROPIC_WORKSPACE_ID`. The key is not sent when `ANTHROPIC_BASE_URL` is set, and a read that takes over 10 s (a locked Keychain) fails. `providers` and `doctor` check the item's presence without reading it. A key in the environment always wins. `MANVI_KEYCHAIN=off` turns the Keychain read off. |
 | `XAI_API_KEY`, `GROK_API_KEY` | `xai` | In that order. |
 | `GEMINI_API_KEY`, `GOOGLE_API_KEY` | `gemini` | In that order. A Google Cloud console API key; the same `x-goog-api-key` header either way. |
 | `LOCAL_API_KEY`, `OPENAI_API_KEY` | `local` | Optional: a local server that checks no key needs none. `OPENAI_API_KEY` is honoured only for a base URL on this machine, so a key set for another vendor's service is never sent to an arbitrary host. |
@@ -335,7 +335,7 @@ host that will not put the key in the environment at all uses credential fd v1:
 one JSON object (`{"ANTHROPIC_API_KEY":"..."}`, at most 16 KiB) on an inherited
 pipe descriptor named by `MANVI_CREDENTIAL_FD`; Manvi reads it once at start,
 keeps it in memory only, and exits non-zero without echoing it if it is malformed.
-`anthropic-account exec --no-fallback --credential-fd -- manvi ...` does this.
+`manvi account exec --no-fallback --credential-fd -- manvi ...` (or the `anthropic-account` symlink) does this.
 `manvi/childenv` owns the rule, and `TestNoChildInheritsThisProcessEnvironment`
 fails on any production spawn site that does not assign an environment, or that
 reads `os.Environ()` outside that package.

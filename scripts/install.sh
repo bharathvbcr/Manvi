@@ -132,6 +132,7 @@ if [ "$dry_run" -eq 1 ]; then
   echo "[dry-run] stage release:  $stage_bin_dir"
   echo "[dry-run] active bin dir: $active_bin_dir"
   echo "[dry-run] CGO_ENABLED=$cgo_enabled GOBIN=\"$stage_bin_dir\" go -C \"$manvi_mod\" install ./cmd/manvi"
+  echo "[dry-run] ln -sf manvi \"$stage_bin_dir/anthropic-account\" (Unix only)"
   echo "[dry-run] health-check \"$stage_bin_dir/manvi\" --version"
   echo "[dry-run] atomically switch \"$current_link\" -> \"releases/$release_id\""
   if [ "$with_components" -eq 1 ]; then
@@ -160,7 +161,7 @@ if [ -d "$active_bin_dir" ]; then
     [ -e "$entry" ] || [ -L "$entry" ] || continue
     base="$(basename "$entry")"
     case "$base" in
-      manvi|manvi.exe) continue ;;
+      manvi|manvi.exe|anthropic-account) continue ;;
     esac
     cp -a "$entry" "$stage_bin_dir/$base"
   done
@@ -181,6 +182,10 @@ if [ ! -x "$staged_bin" ]; then
   echo "install.sh: expected staged binary at $staged_bin" >&2
   cleanup_stage
   exit 1
+fi
+
+if [ "$(basename "$staged_bin")" = "manvi" ]; then
+  ln -sf manvi "$stage_bin_dir/anthropic-account"
 fi
 
 if ! "$staged_bin" --version >/dev/null 2>&1; then

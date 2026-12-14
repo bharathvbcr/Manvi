@@ -412,7 +412,10 @@ Ensure Go's bin directory (`"$(go env GOPATH)/bin"`, or `~/.local/bin` if `--pre
 
 ```bash
 manvi --version
+manvi account --help   # multi-account Anthropic Keychain selector (`which`, `list`, `doctor`, `exec`)
 ```
+
+`manvi` embeds the `which`, `list`, `doctor`, and `exec` Anthropic account subcommands under `manvi account`. On Unix systems, `scripts/install.sh` also creates an `anthropic-account -> manvi` compatibility symlink in the active bin directory so existing scripts invoking `anthropic-account` continue to work without a second binary.
 
 ### 2. Install companion DevCouncil components (recommended)
 
