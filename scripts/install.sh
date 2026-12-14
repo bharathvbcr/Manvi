@@ -10,6 +10,19 @@
 
 set -eu
 
+# Pinned DevCouncil release tag synced from release-compat.json by
+# scripts/sync-devcouncil-pin.mjs. When empty, fallback Cargo commands pin to
+# the exact DevCouncil commit recorded in scripts/module-pins.txt (never main).
+DEVCOUNCIL_RELEASE_TAG=""
+
+read_devcouncil_pin_commit() {
+  pins_file="$1"
+  if [ ! -f "$pins_file" ]; then
+    return 1
+  fi
+  awk -F '\t' '$1 == "DevCouncil" && $3 ~ /^[0-9a-f]{40}$/ { print $3; exit }' "$pins_file"
+}
+
 usage() {
   cat <<'EOF'
 manvi installer — build and install the MANVI CLI from this checkout
@@ -150,11 +163,27 @@ if [ "$with_components" -eq 1 ]; then
     fi
   else
     echo "Note: sibling ../DevCouncil checkout not found." >&2
-    echo "Install DevCouncil analysis components with Cargo:" >&2
-    echo "  cargo install --git https://github.com/bharathvbcr/DevCouncil.git --locked --force devmap-cli" >&2
-    echo "  cargo install --git https://github.com/bharathvbcr/DevCouncil.git --locked --force --bin dcstore dc-store" >&2
-    echo "  cargo install --git https://github.com/bharathvbcr/DevCouncil.git --locked --force --bin dcverify dc-verify" >&2
-    echo "  cargo install --git https://github.com/bharathvbcr/DevCouncil.git --locked --force --bin dcgrep dc-grep" >&2
+    if [ -n "$DEVCOUNCIL_RELEASE_TAG" ]; then
+      echo "Install prebuilt devmap for ${DEVCOUNCIL_RELEASE_TAG} (no Rust toolchain required):" >&2
+      echo "  curl --proto '=https' --tlsv1.2 -LsSf https://github.com/bharathvbcr/DevCouncil/releases/download/${DEVCOUNCIL_RELEASE_TAG}/devmap-cli-installer.sh | sh" >&2
+      echo "Or install DevCouncil analysis components with Cargo (pinned to ${DEVCOUNCIL_RELEASE_TAG}):" >&2
+      echo "  cargo install --git https://github.com/bharathvbcr/DevCouncil.git --tag ${DEVCOUNCIL_RELEASE_TAG} --locked --force devmap-cli" >&2
+      echo "  cargo install --git https://github.com/bharathvbcr/DevCouncil.git --tag ${DEVCOUNCIL_RELEASE_TAG} --locked --force --bin dcstore dc-store" >&2
+      echo "  cargo install --git https://github.com/bharathvbcr/DevCouncil.git --tag ${DEVCOUNCIL_RELEASE_TAG} --locked --force --bin dcverify dc-verify" >&2
+      echo "  cargo install --git https://github.com/bharathvbcr/DevCouncil.git --tag ${DEVCOUNCIL_RELEASE_TAG} --locked --force --bin dcgrep dc-grep" >&2
+    else
+      dc_rev="$(read_devcouncil_pin_commit "$repo_root/scripts/module-pins.txt" || true)"
+      if [ -n "$dc_rev" ]; then
+        echo "Install DevCouncil analysis components with Cargo (pinned to commit ${dc_rev} from scripts/module-pins.txt):" >&2
+        echo "  cargo install --git https://github.com/bharathvbcr/DevCouncil.git --rev ${dc_rev} --locked --force devmap-cli" >&2
+        echo "  cargo install --git https://github.com/bharathvbcr/DevCouncil.git --rev ${dc_rev} --locked --force --bin dcstore dc-store" >&2
+        echo "  cargo install --git https://github.com/bharathvbcr/DevCouncil.git --rev ${dc_rev} --locked --force --bin dcverify dc-verify" >&2
+        echo "  cargo install --git https://github.com/bharathvbcr/DevCouncil.git --rev ${dc_rev} --locked --force --bin dcgrep dc-grep" >&2
+      else
+        echo "ERROR: could not determine pinned DevCouncil tag or commit from scripts/module-pins.txt." >&2
+        exit 1
+      fi
+    fi
   fi
 fi
 
