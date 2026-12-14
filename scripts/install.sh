@@ -2,24 +2,27 @@
 # User-friendly bootstrap installer for the MANVI CLI (`manvi`).
 #
 # Usage:
-#   bash scripts/install.sh                    # installs `manvi` into $(go env GOBIN) or ~/go/bin
-#   bash scripts/install.sh --prefix ~/.local  # installs `manvi` into ~/.local/bin
-#   bash scripts/install.sh --with-components  # also installs DevCouncil's analysis suite (if sibling checkout exists)
-#   bash scripts/install.sh --dry-run          # preview actions without changing anything
-#   bash scripts/install.sh --help             # show this help
+#   bash scripts/install.sh                          # installs `manvi` into ~/.devcouncil/releases/<release_id>/bin and switches ~/.devcouncil/current
+#   bash scripts/install.sh --prefix ~/.devcouncil   # explicit managed prefix
+#   bash scripts/install.sh --with-components        # also installs DevCouncil's analysis suite (if sibling checkout exists)
+#   bash scripts/install.sh --clean-legacy           # remove conflicting legacy copies in ~/.local/bin, ~/.cargo/bin, ~/go/bin
+#   bash scripts/install.sh --dry-run                # preview actions without changing anything
+#   bash scripts/install.sh --help                   # show this help
 
 set -eu
 
 usage() {
   cat <<'EOF'
-manvi installer — build and install the MANVI CLI from this checkout
+manvi installer — build and install the MANVI CLI into the managed versioned prefix
 
 Usage:
   bash scripts/install.sh [options]
 
 Options:
-  --prefix DIR         Install into DIR/bin instead of Go's default bin directory
+  --prefix DIR         Managed install root (default: $DEVCOUNCIL_HOME or ~/.devcouncil;
+                       active binaries at <prefix>/current/bin)
   --with-components    Also build DevCouncil analysis components (devmap, dcstore, dcverify, dcgrep, dcredact)
+  --clean-legacy       Remove conflicting legacy copies in ~/.local/bin, ~/.cargo/bin, ~/go/bin
   --dry-run            Print the commands that would run without modifying anything
   -h, --help           Show this help
 
@@ -28,6 +31,7 @@ Prerequisites:
   - Optional: DevCouncil checkout at ../DevCouncil (or Rust/Cargo) for dcstore/dcverify/dcgrep/devmap
 
 Next after install:
+  export PATH="$HOME/.devcouncil/current/bin:$PATH"
   manvi doctor         Check configuration, store reachability, and component paths
   manvi use local      Configure local models (Ollama, LM Studio, vLLM, llama.cpp, Jan)
   manvi use cloud      Configure Claude via Anthropic API
@@ -36,6 +40,7 @@ EOF
 
 prefix=""
 with_components=0
+clean_legacy=0
 dry_run=0
 
 while [ "$#" -gt 0 ]; do
@@ -50,6 +55,10 @@ while [ "$#" -gt 0 ]; do
       ;;
     --with-components)
       with_components=1
+      shift
+      ;;
+    --clean-legacy)
+      clean_legacy=1
       shift
       ;;
     --prefix)
@@ -91,83 +100,153 @@ if ! command -v go >/dev/null 2>&1; then
   exit 1
 fi
 
-go_bin_dir=""
-if [ -n "$prefix" ]; then
-  go_bin_dir="${prefix%/}/bin"
-else
-  go_bin_dir="$(go env GOBIN 2>/dev/null || true)"
-  if [ -z "$go_bin_dir" ]; then
-    gopath="$(go env GOPATH 2>/dev/null || true)"
-    [ -n "$gopath" ] || gopath="${HOME:-.}/go"
-    go_bin_dir="${gopath%%:*}/bin"
-  fi
+managed_prefix="$prefix"
+if [ -z "$managed_prefix" ]; then
+  managed_prefix="${DEVCOUNCIL_HOME:-${HOME:-.}/.devcouncil}"
 fi
+managed_prefix="${managed_prefix%/}"
+releases_dir="$managed_prefix/releases"
+current_link="$managed_prefix/current"
+active_bin_dir="$current_link/bin"
+release_id="manvi-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+stage_dir="$releases_dir/$release_id"
+stage_bin_dir="$stage_dir/bin"
 
 if [ "$dry_run" -eq 1 ]; then
-  echo "[dry-run] install dir: $go_bin_dir"
-  if [ -n "$prefix" ]; then
-    echo "[dry-run] GOBIN=\"$go_bin_dir\" go -C \"$manvi_mod\" install ./cmd/manvi"
-  else
-    echo "[dry-run] go -C \"$manvi_mod\" install ./cmd/manvi"
-  fi
+  echo "[dry-run] managed prefix: $managed_prefix"
+  echo "[dry-run] stage release:  $stage_bin_dir"
+  echo "[dry-run] active bin dir: $active_bin_dir"
+  echo "[dry-run] GOBIN=\"$stage_bin_dir\" go -C \"$manvi_mod\" install ./cmd/manvi"
+  echo "[dry-run] health-check \"$stage_bin_dir/manvi\" --version"
+  echo "[dry-run] atomically switch \"$current_link\" -> \"releases/$release_id\""
   if [ "$with_components" -eq 1 ]; then
     sibling_dc="$repo_root/../DevCouncil/scripts/install.sh"
     if [ -f "$sibling_dc" ]; then
-      if [ -n "$prefix" ]; then
-        echo "[dry-run] bash \"$sibling_dc\" analysis --prefix \"$prefix\""
-      else
-        echo "[dry-run] bash \"$sibling_dc\" analysis"
-      fi
+      echo "[dry-run] bash \"$sibling_dc\" analysis --prefix \"$managed_prefix\""
     else
-      echo "[dry-run] sibling ../DevCouncil not found; would print cargo install commands for analysis suite"
+      echo "[dry-run] sibling ../DevCouncil not found; would print cargo install commands targeting --root \"$current_link\""
     fi
   fi
   exit 0
 fi
 
-if [ -n "$prefix" ]; then
-  mkdir -p "$go_bin_dir"
-  echo "Installing manvi into $go_bin_dir ..."
-  GOBIN="$go_bin_dir" go -C "$manvi_mod" install ./cmd/manvi
-else
-  echo "Installing manvi into $go_bin_dir ..."
-  go -C "$manvi_mod" install ./cmd/manvi
+cleanup_stage() {
+  if [ -n "${stage_dir:-}" ] && [ -d "$stage_dir" ]; then
+    rm -rf "$stage_dir"
+  fi
+}
+
+mkdir -p "$stage_bin_dir"
+
+# Carry forward existing binaries/symlinks from the currently active release
+# so installing manvi preserves DevCouncil binaries in ~/.devcouncil/current/bin.
+if [ -d "$active_bin_dir" ]; then
+  for entry in "$active_bin_dir"/*; do
+    [ -e "$entry" ] || [ -L "$entry" ] || continue
+    base="$(basename "$entry")"
+    case "$base" in
+      manvi|manvi.exe) continue ;;
+    esac
+    cp -a "$entry" "$stage_bin_dir/$base"
+  done
 fi
 
-installed_bin="$go_bin_dir/manvi"
-if [ ! -x "$installed_bin" ] && [ -x "${installed_bin}.exe" ]; then
-  installed_bin="${installed_bin}.exe"
+echo "Staging manvi into $stage_bin_dir ..."
+if ! GOBIN="$stage_bin_dir" go -C "$manvi_mod" install ./cmd/manvi; then
+  cleanup_stage
+  exit 1
 fi
+
+staged_bin="$stage_bin_dir/manvi"
+if [ ! -x "$staged_bin" ] && [ -x "${staged_bin}.exe" ]; then
+  staged_bin="${staged_bin}.exe"
+fi
+
+if [ ! -x "$staged_bin" ]; then
+  echo "install.sh: expected staged binary at $staged_bin" >&2
+  cleanup_stage
+  exit 1
+fi
+
+if ! "$staged_bin" --version >/dev/null 2>&1; then
+  echo "install.sh: staged manvi health check failed; leaving $current_link untouched" >&2
+  cleanup_stage
+  exit 1
+fi
+
+# Atomically switch <managed_prefix>/current -> releases/<release_id>.
+tmp_link="$managed_prefix/.current.tmp-$$"
+rm -f "$tmp_link"
+ln -s "releases/$release_id" "$tmp_link"
+if ! mv -Tf "$tmp_link" "$current_link" 2>/dev/null; then
+  rm -f "$tmp_link"
+  ln -sfn "releases/$release_id" "$current_link"
+fi
+
+# Prune older releases while keeping at least the 3 most recent (minimum 2 for rollback).
+if [ -d "$releases_dir" ]; then
+  count=0
+  for rel in $(ls -1t "$releases_dir" 2>/dev/null || true); do
+    count=$((count + 1))
+    if [ "$count" -gt 3 ] && [ "$rel" != "$release_id" ]; then
+      rm -rf "$releases_dir/$rel"
+    fi
+  done
+fi
+
+installed_bin="$active_bin_dir/$(basename "$staged_bin")"
 
 if [ "$with_components" -eq 1 ]; then
   sibling_dc="$repo_root/../DevCouncil/scripts/install.sh"
   if [ -f "$sibling_dc" ]; then
-    echo "Installing DevCouncil analysis suite from $repo_root/../DevCouncil ..."
-    if [ -n "$prefix" ]; then
-      bash "$sibling_dc" analysis --prefix "$prefix"
-    else
-      bash "$sibling_dc" analysis
-    fi
+    echo "Installing DevCouncil analysis suite from $repo_root/../DevCouncil into $managed_prefix ..."
+    bash "$sibling_dc" analysis --prefix "$managed_prefix"
   else
     echo "Note: sibling ../DevCouncil checkout not found." >&2
-    echo "Install DevCouncil analysis components with Cargo:" >&2
-    echo "  cargo install --git https://github.com/bharathvbcr/DevCouncil.git --locked --force devmap-cli" >&2
-    echo "  cargo install --git https://github.com/bharathvbcr/DevCouncil.git --locked --force --bin dcstore dc-store" >&2
-    echo "  cargo install --git https://github.com/bharathvbcr/DevCouncil.git --locked --force --bin dcverify dc-verify" >&2
-    echo "  cargo install --git https://github.com/bharathvbcr/DevCouncil.git --locked --force --bin dcgrep dc-grep" >&2
+    echo "Install DevCouncil analysis components into the managed prefix with Cargo:" >&2
+    echo "  cargo install --git https://github.com/bharathvbcr/DevCouncil.git --locked --force --root \"$current_link\" devmap-cli" >&2
+    echo "  cargo install --git https://github.com/bharathvbcr/DevCouncil.git --locked --force --root \"$current_link\" --bin dcstore dc-store" >&2
+    echo "  cargo install --git https://github.com/bharathvbcr/DevCouncil.git --locked --force --root \"$current_link\" --bin dcverify dc-verify" >&2
+    echo "  cargo install --git https://github.com/bharathvbcr/DevCouncil.git --locked --force --root \"$current_link\" --bin dcgrep dc-grep" >&2
   fi
 fi
 
+# Detect legacy copies in ~/.local/bin, ~/.cargo/bin, ~/go/bin.
+legacy_found=""
+for legacy_dir in "${HOME:-}/.local/bin" "${HOME:-}/.cargo/bin" "${HOME:-}/go/bin"; do
+  for bin_name in manvi manvi.exe; do
+    cand="$legacy_dir/$bin_name"
+    if [ -e "$cand" ] || [ -L "$cand" ]; then
+      if [ "$cand" != "$installed_bin" ]; then
+        if [ "$clean_legacy" -eq 1 ]; then
+          rm -f "$cand"
+          echo "Removed legacy binary: $cand"
+        else
+          legacy_found="${legacy_found}  - ${cand}
+"
+        fi
+      fi
+    fi
+  done
+done
+
+if [ -n "$legacy_found" ]; then
+  echo "" >&2
+  echo "Note: detected legacy manvi copies outside $active_bin_dir:" >&2
+  printf '%s' "$legacy_found" >&2
+  echo "Place $active_bin_dir first on PATH, or re-run with --clean-legacy to remove them." >&2
+fi
+
 echo ""
-echo "Installed: $installed_bin"
+echo "Installed: $installed_bin (release $release_id)"
 "$installed_bin" --version || true
 
 case ":${PATH:-}:" in
-  *":$go_bin_dir:"*) ;;
+  ":$active_bin_dir:"*) ;;
   *)
     echo ""
-    echo "Add $go_bin_dir to your PATH so shells and Waylode find 'manvi':"
-    echo "  export PATH=\"$go_bin_dir:\$PATH\""
+    echo "Place $active_bin_dir first on your PATH so shells and Waylode resolve the active release:"
+    echo "  export PATH=\"$active_bin_dir:\$PATH\""
     ;;
 esac
 

@@ -337,3 +337,73 @@ func TestAReleaseBuildNeverFallsBackToExecTimePATHSearch(t *testing.T) {
 		t.Fatalf("untrustedNote for a resolved value = %q, want empty", note)
 	}
 }
+
+// TestManagedCurrentBinBeatsOwnDirAndPATH verifies that a release build
+// resolves companion binaries from ~/.devcouncil/current/bin ahead of stale
+// copies in ownDir() and PATH, while still honouring explicit env overrides.
+func TestManagedCurrentBinBeatsOwnDirAndPATH(t *testing.T) {
+	managedHome := t.TempDir()
+	t.Setenv("DEVCOUNCIL_HOME", managedHome)
+	relBin := filepath.Join(managedHome, "releases", "v1.0.0", "bin")
+	if err := os.MkdirAll(relBin, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	managedTool := filepath.Join(relBin, exe("dcstore-managed"))
+	writeExecutable(t, managedTool, "#!/bin/sh\nexit 0\n")
+	if err := os.Symlink(filepath.Join("releases", "v1.0.0"), filepath.Join(managedHome, "current")); err != nil {
+		t.Fatal(err)
+	}
+
+	own := t.TempDir()
+	writeExecutable(t, filepath.Join(own, exe("dcstore-managed")), "#!/bin/sh\nexit 0\n")
+	pathDir := t.TempDir()
+	writeExecutable(t, filepath.Join(pathDir, exe("dcstore-managed")), "#!/bin/sh\nexit 0\n")
+	t.Setenv("PATH", pathDir)
+	releaseStandIn(t, own)
+
+	got := toolBinary("MANVI_TEST_MANAGED_PRECEDENCE", "dcstore-managed")
+	if got != resolvedPath(t, managedTool) {
+		t.Fatalf("toolBinary = %q, want managed binary %q", got, resolvedPath(t, managedTool))
+	}
+
+	// Explicit env override must still win over ~/.devcouncil/current/bin.
+	explicit := filepath.Join(t.TempDir(), "override", exe("dcstore-managed"))
+	t.Setenv("MANVI_TEST_MANAGED_PRECEDENCE", explicit)
+	if got := toolBinary("MANVI_TEST_MANAGED_PRECEDENCE", "dcstore-managed"); got != explicit {
+		t.Fatalf("explicit env override = %q, want %q", got, explicit)
+	}
+}
+
+// TestManagedCurrentBinStillEnforcesTrustedLaunchable verifies that if
+// ~/.devcouncil/current/bin resolves inside an agent-writable workspace,
+// trustedLaunchable rejects it and falls through to the next trusted candidate.
+func TestManagedCurrentBinStillEnforcesTrustedLaunchable(t *testing.T) {
+	workspace := t.TempDir()
+	plantedDir := filepath.Join(workspace, "planted", "bin")
+	if err := os.MkdirAll(plantedDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	planted := filepath.Join(plantedDir, exe("dcverify-trust"))
+	writeExecutable(t, planted, "#!/bin/sh\nexit 0\n")
+
+	managedHome := t.TempDir()
+	t.Setenv("DEVCOUNCIL_HOME", managedHome)
+	if err := os.Symlink(filepath.Join(workspace, "planted"), filepath.Join(managedHome, "current")); err != nil {
+		t.Fatal(err)
+	}
+
+	trustedOwn := t.TempDir()
+	good := filepath.Join(trustedOwn, exe("dcverify-trust"))
+	writeExecutable(t, good, "#!/bin/sh\nexit 0\n")
+
+	advChdir(t, workspace)
+	t.Setenv("MANVI_PROJECT_ROOT", workspace)
+	t.Setenv("PATH", t.TempDir())
+	releaseStandIn(t, trustedOwn)
+
+	got := toolBinary("MANVI_TEST_MANAGED_TRUST", "dcverify-trust")
+	if got != resolvedPath(t, good) {
+		t.Fatalf("toolBinary = %q, want trusted fallback %q (must reject agent-writable current target)", got, resolvedPath(t, good))
+	}
+}
+
