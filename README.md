@@ -1,3 +1,12 @@
+> **DEPRECATED — Repository Consolidated into `bharathvbcr/DevCouncil`**
+>
+> This standalone repository is deprecated and archived for reference. MANVI has been consolidated into the unified [`bharathvbcr/DevCouncil`](https://github.com/bharathvbcr/DevCouncil) monorepo under [`manvi/`](https://github.com/bharathvbcr/DevCouncil/tree/main/manvi) with full Git history preserved and zero `replace` directives.
+>
+> - **Install `manvi` CLI**: `go install github.com/bharathvbcr/DevCouncil/manvi/manvi/cmd/manvi@latest`
+> - **Clone & install**: `git clone https://github.com/bharathvbcr/DevCouncil.git && cd DevCouncil && bash manvi/scripts/install.sh`
+> - **Go import path**: replace `github.com/bharathvbcr/Manvi/manvi/...` with `github.com/bharathvbcr/DevCouncil/manvi/manvi/...`
+> - See [`MIGRATION.md`](MIGRATION.md) for the complete migration guide.
+
 <img src="assets/manvi-mark.png" alt="MANVI Mark" width="72" align="left" hspace="12" vspace="4">
 
 # MANVI
