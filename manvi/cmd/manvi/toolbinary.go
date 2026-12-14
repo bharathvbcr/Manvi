@@ -46,6 +46,20 @@ func ownDir() string {
 	return filepath.Dir(exe)
 }
 
+// managedCurrentBinDir returns the authoritative managed toolchain bin
+// directory (~/.devcouncil/current/bin, or $DEVCOUNCIL_HOME/current/bin when
+// DEVCOUNCIL_HOME is an absolute path), or "" when no home directory is known.
+func managedCurrentBinDir() string {
+	if root := strings.TrimSpace(os.Getenv("DEVCOUNCIL_HOME")); root != "" && filepath.IsAbs(root) {
+		return filepath.Join(root, "current", "bin")
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" || !filepath.IsAbs(home) {
+		return ""
+	}
+	return filepath.Join(home, ".devcouncil", "current", "bin")
+}
+
 // agentWritable reports whether path lies inside the project root or the
 // working directory: the two places the agent can write, by `cargo build` or by
 // plain file writes. Containment is mcp.PathIsInside, the repository's one rule
@@ -157,6 +171,9 @@ func untrustedNote(name, resolved string) string {
 		return ""
 	}
 	var candidates []string
+	if dir := managedCurrentBinDir(); dir != "" {
+		candidates = append(candidates, filepath.Join(dir, name))
+	}
 	if dir := ownDir(); dir != "" {
 		candidates = append(candidates, filepath.Join(dir, name))
 	}
@@ -237,6 +254,11 @@ func toolBinary(envKey, name string) string {
 	if launchable != nil {
 		return developerManagedAgent(name, launchable, installs)
 	}
+	if dir := managedCurrentBinDir(); dir != "" {
+		if candidate := executablePath(filepath.Join(dir, name)); isExecutableFile(candidate) {
+			return candidate
+		}
+	}
 	if p, err := exec.LookPath(name); err == nil {
 		return p
 	}
@@ -250,11 +272,20 @@ func toolBinary(envKey, name string) string {
 }
 
 // releaseSearch is the one list of places a release build looks for a program,
-// in order: the directory holding this binary, each absolute PATH entry, then
-// the native install directories. accept judges each executable candidate and
+// in order: the managed current bin directory (~/.devcouncil/current/bin),
+// the directory holding this binary, each absolute PATH entry, then the native
+// install directories. accept judges each executable candidate (including
+// trustedLaunchable ownership and symlink-resolved containment checks) and
 // returns what to use. toolBinary and managedAgentBinary both search through it,
 // with different accept rules, so their sources and order cannot drift.
 func releaseSearch(name string, installs func() []string, accept func(path string) (string, bool)) (string, bool) {
+	if dir := managedCurrentBinDir(); dir != "" {
+		if candidate := executablePath(filepath.Join(dir, name)); isExecutableFile(candidate) {
+			if got, ok := accept(candidate); ok {
+				return got, true
+			}
+		}
+	}
 	if dir := ownDir(); dir != "" {
 		if candidate := executablePath(filepath.Join(dir, name)); isExecutableFile(candidate) {
 			if got, ok := accept(candidate); ok {
