@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
+	batchbedrock "github.com/bharathvbcr/Manvi/manvi/batch/bedrock"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/bedrock"
@@ -32,6 +33,18 @@ const (
 	// dc.ReviewRecord, and optionally verifies an opt-in auto-fix patch in an
 	// isolated worktree without holding GitHub credentials.
 	OpWorkReviewPR = "work.review.pr"
+	// OpWorkReviewPRBatchSubmit encodes and submits a coalesced multi-PR batch
+	// job to AWS Bedrock Batch, reserving per-PR batch budget and persisting
+	// durable job and manifest checkpoints.
+	OpWorkReviewPRBatchSubmit = "work.review.pr.batch.submit"
+	// OpWorkReviewPRBatchPoll polls one Bedrock Batch job ARN, demultiplexing
+	// completed records by composite RecordID, settling per-PR batch ledgers,
+	// and signing dc.ReviewRecord values for each PR.
+	OpWorkReviewPRBatchPoll = "work.review.pr.batch.poll"
+	// OpWorkReviewPRBatchResume resumes all pending Bedrock Batch jobs from
+	// StateDir after process restart, polling, settling, and demultiplexing
+	// any completed jobs.
+	OpWorkReviewPRBatchResume = "work.review.pr.batch.resume"
 
 	defaultPRReviewRubricPath = ".devcouncil/pr_review_rubric.md"
 	defaultPRReviewRubricBody = "Evaluate correctness, security, blast radius, error handling, and adherence to repository invariants."
@@ -57,7 +70,7 @@ type PRReviewPersona struct {
 	Persona       string `json:"persona"`
 	SystemPrompt  string `json:"system_prompt,omitempty"`
 	Model         string `json:"model,omitempty"`
-	InferenceTier string `json:"inference_tier,omitempty" contract:"optional,enum=flex"`
+	InferenceTier string `json:"inference_tier,omitempty" contract:"optional,enum=flex|batch"`
 	MaxTokens     int    `json:"max_tokens,omitempty"`
 }
 
@@ -160,6 +173,12 @@ type PRReviewDeps struct {
 	SigningKey   ed25519.PrivateKey
 	// Timeout bounds one work.review.pr execution. Zero uses defaultPRReviewTimeout.
 	Timeout time.Duration
+	// BatchConfig provides default AWS Bedrock Batch worker configuration
+	// (region, S3 bucket, IAM role ARN, state directory, endpoints, HTTPClient)
+	// for work.review.pr.batch.* operations.
+	BatchConfig batchbedrock.Config
+	// NewBatchWorker optionally overrides batch/bedrock.NewWorker for testing.
+	NewBatchWorker func(cfg batchbedrock.Config) (*batchbedrock.Worker, error)
 }
 
 // PRReviewModule exposes host-plane multi-persona PR review (`work.review.pr`)
@@ -174,9 +193,22 @@ type PRReviewModule struct {
 	keyErr    error
 }
 
-// Configure registers work.review.pr on r.
+// Configure registers work.review.pr and work.review.pr.batch.* on r.
 func (m *PRReviewModule) Configure(r *Router) error {
-	return r.Register(OpWorkReviewPR, m.handleReviewPR)
+	for _, entry := range []struct {
+		op string
+		fn Handler
+	}{
+		{OpWorkReviewPR, m.handleReviewPR},
+		{OpWorkReviewPRBatchSubmit, m.handleReviewPRBatchSubmit},
+		{OpWorkReviewPRBatchPoll, m.handleReviewPRBatchPoll},
+		{OpWorkReviewPRBatchResume, m.handleReviewPRBatchResume},
+	} {
+		if err := r.Register(entry.op, entry.fn); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (m *PRReviewModule) signingKey() (string, ed25519.PrivateKey, string, error) {

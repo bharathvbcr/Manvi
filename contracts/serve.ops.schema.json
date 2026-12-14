@@ -88,6 +88,9 @@
       "work.repositories.put",
       "work.repositories.relink",
       "work.review.pr",
+      "work.review.pr.batch.poll",
+      "work.review.pr.batch.resume",
+      "work.review.pr.batch.submit",
       "work.runs.cancel",
       "work.runs.claim",
       "work.runs.finish",
@@ -448,6 +451,18 @@
       "params": "PRReviewParams",
       "result": "PRReviewResult"
     },
+    "work.review.pr.batch.poll": {
+      "params": "PRReviewBatchPollParams",
+      "result": "PRReviewBatchPollResult"
+    },
+    "work.review.pr.batch.resume": {
+      "params": "PRReviewBatchResumeParams",
+      "result": "PRReviewBatchResumeResult"
+    },
+    "work.review.pr.batch.submit": {
+      "params": "PRReviewBatchSubmitParams",
+      "result": "PRReviewBatchSubmitResult"
+    },
     "work.runs.cancel": {
       "passthrough": "dc-store",
       "deprecated": true
@@ -671,6 +686,9 @@
     "work.repositories.put": "reject",
     "work.repositories.relink": "reject",
     "work.review.pr": "reject",
+    "work.review.pr.batch.poll": "reject",
+    "work.review.pr.batch.resume": "reject",
+    "work.review.pr.batch.submit": "reject",
     "work.runs.cancel": "reject",
     "work.runs.claim": "reject",
     "work.runs.finish": "reject",
@@ -3205,6 +3223,1510 @@
         }
       }
     },
+    "PRReviewBatchPollParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "batch": {
+          "type": "object",
+          "required": false,
+          "omitempty": true,
+          "fields": {
+            "bedrock_endpoint": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "bucket": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "input_prefix": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "output_prefix": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "region": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "role_arn": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "s3_endpoint": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "state_dir": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            }
+          }
+        },
+        "job_arn": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    "PRReviewBatchPollResult": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "done": {
+          "type": "boolean",
+          "required": true
+        },
+        "job_arn": {
+          "type": "string",
+          "required": true
+        },
+        "job_name": {
+          "type": "string",
+          "required": true
+        },
+        "message": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "model": {
+          "type": "string",
+          "required": true
+        },
+        "pr_results": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "object",
+            "required": false,
+            "fields": {
+              "error": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
+              "head_sha": {
+                "type": "string",
+                "required": true
+              },
+              "ok": {
+                "type": "boolean",
+                "required": true
+              },
+              "pull_number": {
+                "type": "integer",
+                "required": true
+              },
+              "repository": {
+                "type": "string",
+                "required": true
+              },
+              "result": {
+                "type": "object",
+                "required": false,
+                "omitempty": true,
+                "nullable": true,
+                "fields": {
+                  "auto_fix": {
+                    "type": "object",
+                    "required": false,
+                    "omitempty": true,
+                    "nullable": true,
+                    "fields": {
+                      "commit_message": {
+                        "type": "string",
+                        "required": false,
+                        "omitempty": true
+                      },
+                      "files_changed": {
+                        "type": "array",
+                        "required": false,
+                        "omitempty": true,
+                        "nullable": true,
+                        "items": {
+                          "type": "string",
+                          "required": false
+                        }
+                      },
+                      "patch_diff": {
+                        "type": "string",
+                        "required": false,
+                        "omitempty": true
+                      },
+                      "requested": {
+                        "type": "boolean",
+                        "required": true
+                      },
+                      "skipped_reason": {
+                        "type": "string",
+                        "required": false,
+                        "omitempty": true
+                      },
+                      "verified": {
+                        "type": "boolean",
+                        "required": true
+                      },
+                      "verify_summary": {
+                        "type": "string",
+                        "required": false,
+                        "omitempty": true
+                      }
+                    }
+                  },
+                  "budget": {
+                    "type": "object",
+                    "required": true,
+                    "fields": {
+                      "ceiling_nano_usd": {
+                        "type": "integer",
+                        "required": true
+                      },
+                      "inference_tier": {
+                        "type": "string",
+                        "required": true
+                      },
+                      "input_tokens": {
+                        "type": "integer",
+                        "required": true
+                      },
+                      "output_tokens": {
+                        "type": "integer",
+                        "required": true
+                      },
+                      "retained_nano_usd": {
+                        "type": "integer",
+                        "required": false,
+                        "omitempty": true
+                      },
+                      "settled_calls": {
+                        "type": "integer",
+                        "required": true
+                      },
+                      "settled_nano_usd": {
+                        "type": "integer",
+                        "required": true
+                      }
+                    }
+                  },
+                  "comments": {
+                    "type": "array",
+                    "required": false,
+                    "omitempty": true,
+                    "nullable": true,
+                    "items": {
+                      "type": "object",
+                      "required": false,
+                      "fields": {
+                        "body": {
+                          "type": "string",
+                          "required": true
+                        },
+                        "line": {
+                          "type": "integer",
+                          "required": true
+                        },
+                        "path": {
+                          "type": "string",
+                          "required": true
+                        },
+                        "persona": {
+                          "type": "string",
+                          "required": true
+                        },
+                        "severity": {
+                          "type": "string",
+                          "required": true
+                        },
+                        "side": {
+                          "type": "string",
+                          "required": false,
+                          "omitempty": true
+                        }
+                      }
+                    }
+                  },
+                  "files_reviewed": {
+                    "type": "array",
+                    "required": false,
+                    "omitempty": true,
+                    "nullable": true,
+                    "items": {
+                      "type": "string",
+                      "required": false
+                    }
+                  },
+                  "files_skipped": {
+                    "type": "array",
+                    "required": false,
+                    "omitempty": true,
+                    "nullable": true,
+                    "items": {
+                      "type": "string",
+                      "required": false
+                    }
+                  },
+                  "incremental_from_sha": {
+                    "type": "string",
+                    "required": false,
+                    "omitempty": true
+                  },
+                  "ok": {
+                    "type": "boolean",
+                    "required": true
+                  },
+                  "review_record": {
+                    "type": "object",
+                    "required": true,
+                    "fields": {
+                      "acceptance_criterion_id": {
+                        "type": "string",
+                        "required": true
+                      },
+                      "criterion_sha256": {
+                        "type": "string",
+                        "required": true
+                      },
+                      "findings": {
+                        "type": "array",
+                        "required": true,
+                        "nullable": true,
+                        "items": {
+                          "type": "object",
+                          "required": false,
+                          "fields": {
+                            "id": {
+                              "type": "string",
+                              "required": true
+                            },
+                            "location": {
+                              "type": "string",
+                              "required": false,
+                              "omitempty": true
+                            },
+                            "note": {
+                              "type": "string",
+                              "required": false,
+                              "omitempty": true
+                            },
+                            "resolution": {
+                              "type": "string",
+                              "required": true
+                            },
+                            "severity": {
+                              "type": "string",
+                              "required": true
+                            },
+                            "summary": {
+                              "type": "string",
+                              "required": true
+                            }
+                          }
+                        }
+                      },
+                      "harness": {
+                        "type": "string",
+                        "required": true
+                      },
+                      "isolation": {
+                        "type": "object",
+                        "required": true,
+                        "fields": {
+                          "detail": {
+                            "type": "string",
+                            "required": true
+                          },
+                          "probe": {
+                            "type": "string",
+                            "required": true
+                          }
+                        }
+                      },
+                      "key_id": {
+                        "type": "string",
+                        "required": true
+                      },
+                      "reviewers": {
+                        "type": "array",
+                        "required": true,
+                        "nullable": true,
+                        "items": {
+                          "type": "object",
+                          "required": false,
+                          "fields": {
+                            "error": {
+                              "type": "string",
+                              "required": false,
+                              "omitempty": true
+                            },
+                            "id": {
+                              "type": "string",
+                              "required": true
+                            },
+                            "model": {
+                              "type": "string",
+                              "required": true
+                            },
+                            "persona": {
+                              "type": "string",
+                              "required": true
+                            },
+                            "status": {
+                              "type": "string",
+                              "required": true
+                            }
+                          }
+                        }
+                      },
+                      "rubric": {
+                        "type": "object",
+                        "required": true,
+                        "fields": {
+                          "path": {
+                            "type": "string",
+                            "required": true
+                          },
+                          "sha256": {
+                            "type": "string",
+                            "required": true
+                          }
+                        }
+                      },
+                      "schema": {
+                        "type": "integer",
+                        "required": true
+                      },
+                      "signature": {
+                        "type": "string",
+                        "required": true
+                      },
+                      "subject_hash": {
+                        "type": "string",
+                        "required": true
+                      },
+                      "task_id": {
+                        "type": "string",
+                        "required": true
+                      }
+                    }
+                  },
+                  "reviewed_head_sha": {
+                    "type": "string",
+                    "required": true
+                  },
+                  "signing_public_key": {
+                    "type": "string",
+                    "required": false,
+                    "omitempty": true
+                  },
+                  "summary": {
+                    "type": "string",
+                    "required": true
+                  }
+                }
+              }
+            }
+          }
+        },
+        "status": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    "PRReviewBatchResumeParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "batch": {
+          "type": "object",
+          "required": false,
+          "omitempty": true,
+          "fields": {
+            "bedrock_endpoint": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "bucket": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "input_prefix": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "output_prefix": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "region": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "role_arn": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "s3_endpoint": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "state_dir": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            }
+          }
+        }
+      }
+    },
+    "PRReviewBatchResumeResult": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "jobs": {
+          "type": "array",
+          "required": true,
+          "nullable": true,
+          "items": {
+            "type": "object",
+            "required": false,
+            "fields": {
+              "done": {
+                "type": "boolean",
+                "required": true
+              },
+              "job_arn": {
+                "type": "string",
+                "required": true
+              },
+              "job_name": {
+                "type": "string",
+                "required": true
+              },
+              "message": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
+              "model": {
+                "type": "string",
+                "required": true
+              },
+              "pr_results": {
+                "type": "array",
+                "required": false,
+                "omitempty": true,
+                "nullable": true,
+                "items": {
+                  "type": "object",
+                  "required": false,
+                  "fields": {
+                    "error": {
+                      "type": "string",
+                      "required": false,
+                      "omitempty": true
+                    },
+                    "head_sha": {
+                      "type": "string",
+                      "required": true
+                    },
+                    "ok": {
+                      "type": "boolean",
+                      "required": true
+                    },
+                    "pull_number": {
+                      "type": "integer",
+                      "required": true
+                    },
+                    "repository": {
+                      "type": "string",
+                      "required": true
+                    },
+                    "result": {
+                      "type": "object",
+                      "required": false,
+                      "omitempty": true,
+                      "nullable": true,
+                      "fields": {
+                        "auto_fix": {
+                          "type": "object",
+                          "required": false,
+                          "omitempty": true,
+                          "nullable": true,
+                          "fields": {
+                            "commit_message": {
+                              "type": "string",
+                              "required": false,
+                              "omitempty": true
+                            },
+                            "files_changed": {
+                              "type": "array",
+                              "required": false,
+                              "omitempty": true,
+                              "nullable": true,
+                              "items": {
+                                "type": "string",
+                                "required": false
+                              }
+                            },
+                            "patch_diff": {
+                              "type": "string",
+                              "required": false,
+                              "omitempty": true
+                            },
+                            "requested": {
+                              "type": "boolean",
+                              "required": true
+                            },
+                            "skipped_reason": {
+                              "type": "string",
+                              "required": false,
+                              "omitempty": true
+                            },
+                            "verified": {
+                              "type": "boolean",
+                              "required": true
+                            },
+                            "verify_summary": {
+                              "type": "string",
+                              "required": false,
+                              "omitempty": true
+                            }
+                          }
+                        },
+                        "budget": {
+                          "type": "object",
+                          "required": true,
+                          "fields": {
+                            "ceiling_nano_usd": {
+                              "type": "integer",
+                              "required": true
+                            },
+                            "inference_tier": {
+                              "type": "string",
+                              "required": true
+                            },
+                            "input_tokens": {
+                              "type": "integer",
+                              "required": true
+                            },
+                            "output_tokens": {
+                              "type": "integer",
+                              "required": true
+                            },
+                            "retained_nano_usd": {
+                              "type": "integer",
+                              "required": false,
+                              "omitempty": true
+                            },
+                            "settled_calls": {
+                              "type": "integer",
+                              "required": true
+                            },
+                            "settled_nano_usd": {
+                              "type": "integer",
+                              "required": true
+                            }
+                          }
+                        },
+                        "comments": {
+                          "type": "array",
+                          "required": false,
+                          "omitempty": true,
+                          "nullable": true,
+                          "items": {
+                            "type": "object",
+                            "required": false,
+                            "fields": {
+                              "body": {
+                                "type": "string",
+                                "required": true
+                              },
+                              "line": {
+                                "type": "integer",
+                                "required": true
+                              },
+                              "path": {
+                                "type": "string",
+                                "required": true
+                              },
+                              "persona": {
+                                "type": "string",
+                                "required": true
+                              },
+                              "severity": {
+                                "type": "string",
+                                "required": true
+                              },
+                              "side": {
+                                "type": "string",
+                                "required": false,
+                                "omitempty": true
+                              }
+                            }
+                          }
+                        },
+                        "files_reviewed": {
+                          "type": "array",
+                          "required": false,
+                          "omitempty": true,
+                          "nullable": true,
+                          "items": {
+                            "type": "string",
+                            "required": false
+                          }
+                        },
+                        "files_skipped": {
+                          "type": "array",
+                          "required": false,
+                          "omitempty": true,
+                          "nullable": true,
+                          "items": {
+                            "type": "string",
+                            "required": false
+                          }
+                        },
+                        "incremental_from_sha": {
+                          "type": "string",
+                          "required": false,
+                          "omitempty": true
+                        },
+                        "ok": {
+                          "type": "boolean",
+                          "required": true
+                        },
+                        "review_record": {
+                          "type": "object",
+                          "required": true,
+                          "fields": {
+                            "acceptance_criterion_id": {
+                              "type": "string",
+                              "required": true
+                            },
+                            "criterion_sha256": {
+                              "type": "string",
+                              "required": true
+                            },
+                            "findings": {
+                              "type": "array",
+                              "required": true,
+                              "nullable": true,
+                              "items": {
+                                "type": "object",
+                                "required": false,
+                                "fields": {
+                                  "id": {
+                                    "type": "string",
+                                    "required": true
+                                  },
+                                  "location": {
+                                    "type": "string",
+                                    "required": false,
+                                    "omitempty": true
+                                  },
+                                  "note": {
+                                    "type": "string",
+                                    "required": false,
+                                    "omitempty": true
+                                  },
+                                  "resolution": {
+                                    "type": "string",
+                                    "required": true
+                                  },
+                                  "severity": {
+                                    "type": "string",
+                                    "required": true
+                                  },
+                                  "summary": {
+                                    "type": "string",
+                                    "required": true
+                                  }
+                                }
+                              }
+                            },
+                            "harness": {
+                              "type": "string",
+                              "required": true
+                            },
+                            "isolation": {
+                              "type": "object",
+                              "required": true,
+                              "fields": {
+                                "detail": {
+                                  "type": "string",
+                                  "required": true
+                                },
+                                "probe": {
+                                  "type": "string",
+                                  "required": true
+                                }
+                              }
+                            },
+                            "key_id": {
+                              "type": "string",
+                              "required": true
+                            },
+                            "reviewers": {
+                              "type": "array",
+                              "required": true,
+                              "nullable": true,
+                              "items": {
+                                "type": "object",
+                                "required": false,
+                                "fields": {
+                                  "error": {
+                                    "type": "string",
+                                    "required": false,
+                                    "omitempty": true
+                                  },
+                                  "id": {
+                                    "type": "string",
+                                    "required": true
+                                  },
+                                  "model": {
+                                    "type": "string",
+                                    "required": true
+                                  },
+                                  "persona": {
+                                    "type": "string",
+                                    "required": true
+                                  },
+                                  "status": {
+                                    "type": "string",
+                                    "required": true
+                                  }
+                                }
+                              }
+                            },
+                            "rubric": {
+                              "type": "object",
+                              "required": true,
+                              "fields": {
+                                "path": {
+                                  "type": "string",
+                                  "required": true
+                                },
+                                "sha256": {
+                                  "type": "string",
+                                  "required": true
+                                }
+                              }
+                            },
+                            "schema": {
+                              "type": "integer",
+                              "required": true
+                            },
+                            "signature": {
+                              "type": "string",
+                              "required": true
+                            },
+                            "subject_hash": {
+                              "type": "string",
+                              "required": true
+                            },
+                            "task_id": {
+                              "type": "string",
+                              "required": true
+                            }
+                          }
+                        },
+                        "reviewed_head_sha": {
+                          "type": "string",
+                          "required": true
+                        },
+                        "signing_public_key": {
+                          "type": "string",
+                          "required": false,
+                          "omitempty": true
+                        },
+                        "summary": {
+                          "type": "string",
+                          "required": true
+                        }
+                      }
+                    }
+                  }
+                }
+              },
+              "status": {
+                "type": "string",
+                "required": true
+              }
+            }
+          }
+        }
+      }
+    },
+    "PRReviewBatchSubmitParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "batch": {
+          "type": "object",
+          "required": false,
+          "omitempty": true,
+          "fields": {
+            "bedrock_endpoint": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "bucket": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "input_prefix": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "output_prefix": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "region": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "role_arn": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "s3_endpoint": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "state_dir": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            }
+          }
+        },
+        "items": {
+          "type": "array",
+          "required": true,
+          "nullable": true,
+          "items": {
+            "type": "object",
+            "required": false,
+            "fields": {
+              "auto_fix": {
+                "type": "object",
+                "required": false,
+                "omitempty": true,
+                "nullable": true,
+                "fields": {
+                  "allow_paths": {
+                    "type": "array",
+                    "required": false,
+                    "omitempty": true,
+                    "nullable": true,
+                    "items": {
+                      "type": "string",
+                      "required": false
+                    }
+                  },
+                  "enabled": {
+                    "type": "boolean",
+                    "required": true
+                  },
+                  "is_fork": {
+                    "type": "boolean",
+                    "required": false,
+                    "omitempty": true
+                  },
+                  "max_files": {
+                    "type": "integer",
+                    "required": false,
+                    "omitempty": true
+                  }
+                }
+              },
+              "base_sha": {
+                "type": "string",
+                "required": true
+              },
+              "budget_envelope": {
+                "type": "object",
+                "required": true,
+                "fields": {
+                  "envelope_token": {
+                    "type": "string",
+                    "required": false,
+                    "omitempty": true
+                  },
+                  "ledger_path": {
+                    "type": "string",
+                    "required": false,
+                    "omitempty": true
+                  },
+                  "max_spend_nano_usd": {
+                    "type": "integer",
+                    "required": true
+                  },
+                  "run_id": {
+                    "type": "string",
+                    "required": false,
+                    "omitempty": true
+                  }
+                }
+              },
+              "checkout_path": {
+                "type": "string",
+                "required": true
+              },
+              "devmap_slices": {
+                "type": "array",
+                "required": false,
+                "omitempty": true,
+                "nullable": true,
+                "items": {
+                  "type": "object",
+                  "required": false,
+                  "fields": {
+                    "affected_tests": {
+                      "type": "array",
+                      "required": false,
+                      "omitempty": true,
+                      "nullable": true,
+                      "items": {
+                        "type": "string",
+                        "required": false
+                      }
+                    },
+                    "callers": {
+                      "type": "array",
+                      "required": false,
+                      "omitempty": true,
+                      "nullable": true,
+                      "items": {
+                        "type": "string",
+                        "required": false
+                      }
+                    },
+                    "impacted_symbols": {
+                      "type": "array",
+                      "required": false,
+                      "omitempty": true,
+                      "nullable": true,
+                      "items": {
+                        "type": "string",
+                        "required": false
+                      }
+                    },
+                    "path": {
+                      "type": "string",
+                      "required": true
+                    },
+                    "snippet": {
+                      "type": "string",
+                      "required": false,
+                      "omitempty": true
+                    }
+                  }
+                }
+              },
+              "head_sha": {
+                "type": "string",
+                "required": true
+              },
+              "last_reviewed_sha": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
+              "personas": {
+                "type": "array",
+                "required": false,
+                "omitempty": true,
+                "nullable": true,
+                "items": {
+                  "type": "object",
+                  "required": false,
+                  "fields": {
+                    "id": {
+                      "type": "string",
+                      "required": true
+                    },
+                    "inference_tier": {
+                      "type": "string",
+                      "required": false,
+                      "omitempty": true,
+                      "enum": [
+                        "flex",
+                        "batch"
+                      ]
+                    },
+                    "max_tokens": {
+                      "type": "integer",
+                      "required": false,
+                      "omitempty": true
+                    },
+                    "model": {
+                      "type": "string",
+                      "required": false,
+                      "omitempty": true
+                    },
+                    "persona": {
+                      "type": "string",
+                      "required": true
+                    },
+                    "system_prompt": {
+                      "type": "string",
+                      "required": false,
+                      "omitempty": true
+                    }
+                  }
+                }
+              },
+              "pull_number": {
+                "type": "integer",
+                "required": false,
+                "omitempty": true
+              },
+              "repository": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
+              "rubric": {
+                "type": "object",
+                "required": false,
+                "omitempty": true,
+                "nullable": true,
+                "fields": {
+                  "path": {
+                    "type": "string",
+                    "required": true
+                  },
+                  "sha256": {
+                    "type": "string",
+                    "required": true
+                  }
+                }
+              },
+              "task_id": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              }
+            }
+          }
+        },
+        "job_name": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "model": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        }
+      }
+    },
+    "PRReviewBatchSubmitResult": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "accepted_prs": {
+          "type": "array",
+          "required": true,
+          "nullable": true,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        },
+        "job_arn": {
+          "type": "string",
+          "required": true
+        },
+        "job_name": {
+          "type": "string",
+          "required": true
+        },
+        "model": {
+          "type": "string",
+          "required": true
+        },
+        "pr_count": {
+          "type": "integer",
+          "required": true
+        },
+        "record_count": {
+          "type": "integer",
+          "required": true
+        },
+        "rejected_prs": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "object",
+            "required": false,
+            "fields": {
+              "error": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
+              "head_sha": {
+                "type": "string",
+                "required": true
+              },
+              "ok": {
+                "type": "boolean",
+                "required": true
+              },
+              "pull_number": {
+                "type": "integer",
+                "required": true
+              },
+              "repository": {
+                "type": "string",
+                "required": true
+              },
+              "result": {
+                "type": "object",
+                "required": false,
+                "omitempty": true,
+                "nullable": true,
+                "fields": {
+                  "auto_fix": {
+                    "type": "object",
+                    "required": false,
+                    "omitempty": true,
+                    "nullable": true,
+                    "fields": {
+                      "commit_message": {
+                        "type": "string",
+                        "required": false,
+                        "omitempty": true
+                      },
+                      "files_changed": {
+                        "type": "array",
+                        "required": false,
+                        "omitempty": true,
+                        "nullable": true,
+                        "items": {
+                          "type": "string",
+                          "required": false
+                        }
+                      },
+                      "patch_diff": {
+                        "type": "string",
+                        "required": false,
+                        "omitempty": true
+                      },
+                      "requested": {
+                        "type": "boolean",
+                        "required": true
+                      },
+                      "skipped_reason": {
+                        "type": "string",
+                        "required": false,
+                        "omitempty": true
+                      },
+                      "verified": {
+                        "type": "boolean",
+                        "required": true
+                      },
+                      "verify_summary": {
+                        "type": "string",
+                        "required": false,
+                        "omitempty": true
+                      }
+                    }
+                  },
+                  "budget": {
+                    "type": "object",
+                    "required": true,
+                    "fields": {
+                      "ceiling_nano_usd": {
+                        "type": "integer",
+                        "required": true
+                      },
+                      "inference_tier": {
+                        "type": "string",
+                        "required": true
+                      },
+                      "input_tokens": {
+                        "type": "integer",
+                        "required": true
+                      },
+                      "output_tokens": {
+                        "type": "integer",
+                        "required": true
+                      },
+                      "retained_nano_usd": {
+                        "type": "integer",
+                        "required": false,
+                        "omitempty": true
+                      },
+                      "settled_calls": {
+                        "type": "integer",
+                        "required": true
+                      },
+                      "settled_nano_usd": {
+                        "type": "integer",
+                        "required": true
+                      }
+                    }
+                  },
+                  "comments": {
+                    "type": "array",
+                    "required": false,
+                    "omitempty": true,
+                    "nullable": true,
+                    "items": {
+                      "type": "object",
+                      "required": false,
+                      "fields": {
+                        "body": {
+                          "type": "string",
+                          "required": true
+                        },
+                        "line": {
+                          "type": "integer",
+                          "required": true
+                        },
+                        "path": {
+                          "type": "string",
+                          "required": true
+                        },
+                        "persona": {
+                          "type": "string",
+                          "required": true
+                        },
+                        "severity": {
+                          "type": "string",
+                          "required": true
+                        },
+                        "side": {
+                          "type": "string",
+                          "required": false,
+                          "omitempty": true
+                        }
+                      }
+                    }
+                  },
+                  "files_reviewed": {
+                    "type": "array",
+                    "required": false,
+                    "omitempty": true,
+                    "nullable": true,
+                    "items": {
+                      "type": "string",
+                      "required": false
+                    }
+                  },
+                  "files_skipped": {
+                    "type": "array",
+                    "required": false,
+                    "omitempty": true,
+                    "nullable": true,
+                    "items": {
+                      "type": "string",
+                      "required": false
+                    }
+                  },
+                  "incremental_from_sha": {
+                    "type": "string",
+                    "required": false,
+                    "omitempty": true
+                  },
+                  "ok": {
+                    "type": "boolean",
+                    "required": true
+                  },
+                  "review_record": {
+                    "type": "object",
+                    "required": true,
+                    "fields": {
+                      "acceptance_criterion_id": {
+                        "type": "string",
+                        "required": true
+                      },
+                      "criterion_sha256": {
+                        "type": "string",
+                        "required": true
+                      },
+                      "findings": {
+                        "type": "array",
+                        "required": true,
+                        "nullable": true,
+                        "items": {
+                          "type": "object",
+                          "required": false,
+                          "fields": {
+                            "id": {
+                              "type": "string",
+                              "required": true
+                            },
+                            "location": {
+                              "type": "string",
+                              "required": false,
+                              "omitempty": true
+                            },
+                            "note": {
+                              "type": "string",
+                              "required": false,
+                              "omitempty": true
+                            },
+                            "resolution": {
+                              "type": "string",
+                              "required": true
+                            },
+                            "severity": {
+                              "type": "string",
+                              "required": true
+                            },
+                            "summary": {
+                              "type": "string",
+                              "required": true
+                            }
+                          }
+                        }
+                      },
+                      "harness": {
+                        "type": "string",
+                        "required": true
+                      },
+                      "isolation": {
+                        "type": "object",
+                        "required": true,
+                        "fields": {
+                          "detail": {
+                            "type": "string",
+                            "required": true
+                          },
+                          "probe": {
+                            "type": "string",
+                            "required": true
+                          }
+                        }
+                      },
+                      "key_id": {
+                        "type": "string",
+                        "required": true
+                      },
+                      "reviewers": {
+                        "type": "array",
+                        "required": true,
+                        "nullable": true,
+                        "items": {
+                          "type": "object",
+                          "required": false,
+                          "fields": {
+                            "error": {
+                              "type": "string",
+                              "required": false,
+                              "omitempty": true
+                            },
+                            "id": {
+                              "type": "string",
+                              "required": true
+                            },
+                            "model": {
+                              "type": "string",
+                              "required": true
+                            },
+                            "persona": {
+                              "type": "string",
+                              "required": true
+                            },
+                            "status": {
+                              "type": "string",
+                              "required": true
+                            }
+                          }
+                        }
+                      },
+                      "rubric": {
+                        "type": "object",
+                        "required": true,
+                        "fields": {
+                          "path": {
+                            "type": "string",
+                            "required": true
+                          },
+                          "sha256": {
+                            "type": "string",
+                            "required": true
+                          }
+                        }
+                      },
+                      "schema": {
+                        "type": "integer",
+                        "required": true
+                      },
+                      "signature": {
+                        "type": "string",
+                        "required": true
+                      },
+                      "subject_hash": {
+                        "type": "string",
+                        "required": true
+                      },
+                      "task_id": {
+                        "type": "string",
+                        "required": true
+                      }
+                    }
+                  },
+                  "reviewed_head_sha": {
+                    "type": "string",
+                    "required": true
+                  },
+                  "signing_public_key": {
+                    "type": "string",
+                    "required": false,
+                    "omitempty": true
+                  },
+                  "summary": {
+                    "type": "string",
+                    "required": true
+                  }
+                }
+              }
+            }
+          }
+        },
+        "status": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
     "PRReviewParams": {
       "type": "object",
       "required": false,
@@ -3352,7 +4874,8 @@
                 "required": false,
                 "omitempty": true,
                 "enum": [
-                  "flex"
+                  "flex",
+                  "batch"
                 ]
               },
               "max_tokens": {
