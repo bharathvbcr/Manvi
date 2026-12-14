@@ -3,7 +3,7 @@ package devcouncil
 import (
 	"context"
 	"os"
-	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 )
@@ -40,22 +40,42 @@ func looksOffloadableCommand(command string) bool {
 	return offloadCandidateRe.MatchString(command)
 }
 
-func (r *Registry) resolveForgeRouteBin() string {
+// forgeOffloadEnabled reports whether the operator opted in to forge-route
+// offload. It is off unless MANVI_FORGE_OFFLOAD names a true value: sending an
+// agent-authored command to another executor runs it outside this process's
+// containment, so it is never a default, and a forge-route that merely happens
+// to be installed does not turn it on.
+func forgeOffloadEnabled() bool {
 	switch strings.ToLower(strings.TrimSpace(os.Getenv("MANVI_FORGE_OFFLOAD"))) {
-	case "0", "false", "off", "no":
+	case "1", "true", "on", "yes":
+		return true
+	}
+	return false
+}
+
+// resolveForgeRouteBin is the forge-route binary to offload through, or ""
+// when offload is not to happen.
+//
+// The binary is named explicitly (Deps.ForgeRouteBin, else
+// MANVI_FORGE_ROUTE_BIN) and never looked up on PATH. It must be absolute and
+// must not live inside the repository the agent writes to; otherwise a file
+// the agent wrote would run uncontained in its place. Anything else resolves to
+// "" and the command runs locally under containment.
+func (r *Registry) resolveForgeRouteBin() string {
+	if !forgeOffloadEnabled() {
 		return ""
 	}
-	if r.deps.ForgeRouteBin != "" {
-		return r.deps.ForgeRouteBin
+	bin := r.deps.ForgeRouteBin
+	if bin == "" {
+		bin = strings.TrimSpace(os.Getenv("MANVI_FORGE_ROUTE_BIN"))
 	}
-	if env := strings.TrimSpace(os.Getenv("MANVI_FORGE_ROUTE_BIN")); env != "" {
-		return env
-	}
-	p, err := exec.LookPath("forge-route")
-	if err != nil {
+	if bin == "" || !filepath.IsAbs(bin) {
 		return ""
 	}
-	return p
+	if r.deps.Root != "" && pathWithin(r.deps.Root, bin) {
+		return ""
+	}
+	return bin
 }
 
 func forgeRouteEnv(dir string) []string {

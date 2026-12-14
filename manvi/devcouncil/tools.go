@@ -72,8 +72,11 @@ type Deps struct {
 	// When empty, Linux bwrap uses an ephemeral --tmpfs /tmp.
 	ExecContainmentTmpDir string
 	// ForgeRouteBin overrides the path to the optional `forge-route` Mac-side
-	// offload router binary. When empty, execCommand checks MANVI_FORGE_ROUTE_BIN
-	// and PATH, falling back to local contained execution when absent or disabled.
+	// offload router binary. When empty, execCommand reads MANVI_FORGE_ROUTE_BIN;
+	// PATH is never searched. Offload is strictly opt-in: nothing is sent to
+	// forge-route unless MANVI_FORGE_OFFLOAD is set true, and the path must be
+	// absolute and outside Root. Otherwise the command runs locally under
+	// containment.
 	ForgeRouteBin string
 	Store         *store.Client
 	Gate          *gate.Gate

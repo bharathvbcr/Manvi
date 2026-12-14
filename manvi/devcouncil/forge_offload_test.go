@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -63,6 +64,9 @@ func TestForgeRouteEnvDropsSecretsAndKeepsRoutingVars(t *testing.T) {
 }
 
 func TestTryForgeOffloadSuccessFallbackAndDisabled(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fakes require unix")
+	}
 	dir := t.TempDir()
 	fakeBin := filepath.Join(t.TempDir(), "forge-route")
 	script := `#!/usr/bin/env bash
@@ -82,6 +86,8 @@ exit 0
 		t.Fatal(err)
 	}
 
+	// Offload is opt-in; this test is about what happens once it is on.
+	t.Setenv("MANVI_FORGE_OFFLOAD", "1")
 	reg := &Registry{deps: Deps{Root: dir, ForgeRouteBin: fakeBin}}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -128,4 +134,82 @@ exit 0
 	if _, _, _, _, offloaded := reg.tryForgeOffload(ctx, "go test ./..."); offloaded {
 		t.Fatal("MANVI_FORGE_OFFLOAD=off should skip offload")
 	}
+}
+
+// TestForgeOffloadIsStrictlyOptIn pins that nothing reaches forge-route unless
+// the operator turned offload on and named an absolute binary outside the
+// repository. Each case would otherwise run an agent-authored command outside
+// local containment.
+func TestForgeOffloadIsStrictlyOptIn(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fakes require unix")
+	}
+	writeFake := func(t *testing.T, path string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("#!/bin/sh\necho offloaded\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	refuse := func(t *testing.T, reg *Registry) {
+		t.Helper()
+		before := procSpawns.Load()
+		if _, _, _, _, offloaded := reg.tryForgeOffload(ctx, "go test ./..."); offloaded {
+			t.Fatal("command was offloaded; want local contained execution")
+		}
+		if procSpawns.Load() != before {
+			t.Fatal("forge-route was spawned")
+		}
+	}
+
+	t.Run("installed on PATH but never opted in", func(t *testing.T) {
+		binDir := t.TempDir()
+		writeFake(t, filepath.Join(binDir, "forge-route"))
+		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		t.Setenv("MANVI_FORGE_OFFLOAD", "")
+		t.Setenv("MANVI_FORGE_ROUTE_BIN", "")
+		refuse(t, &Registry{deps: Deps{Root: t.TempDir()}})
+	})
+	t.Run("installed on PATH and opted in but no binary named", func(t *testing.T) {
+		binDir := t.TempDir()
+		writeFake(t, filepath.Join(binDir, "forge-route"))
+		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		t.Setenv("MANVI_FORGE_OFFLOAD", "1")
+		t.Setenv("MANVI_FORGE_ROUTE_BIN", "")
+		refuse(t, &Registry{deps: Deps{Root: t.TempDir()}})
+	})
+	t.Run("binary configured but never opted in", func(t *testing.T) {
+		bin := filepath.Join(t.TempDir(), "forge-route")
+		writeFake(t, bin)
+		t.Setenv("MANVI_FORGE_OFFLOAD", "")
+		refuse(t, &Registry{deps: Deps{Root: t.TempDir(), ForgeRouteBin: bin}})
+	})
+	t.Run("relative binary", func(t *testing.T) {
+		root := t.TempDir()
+		writeFake(t, filepath.Join(root, "forge-route"))
+		t.Setenv("MANVI_FORGE_OFFLOAD", "1")
+		t.Setenv("MANVI_FORGE_ROUTE_BIN", "forge-route")
+		refuse(t, &Registry{deps: Deps{Root: root}})
+	})
+	t.Run("binary inside the repository", func(t *testing.T) {
+		root := t.TempDir()
+		bin := filepath.Join(root, "tools", "forge-route")
+		writeFake(t, bin)
+		t.Setenv("MANVI_FORGE_OFFLOAD", "1")
+		refuse(t, &Registry{deps: Deps{Root: root, ForgeRouteBin: bin}})
+	})
+	t.Run("opted in with an absolute binary outside the repository", func(t *testing.T) {
+		bin := filepath.Join(t.TempDir(), "forge-route")
+		writeFake(t, bin)
+		t.Setenv("MANVI_FORGE_OFFLOAD", "1")
+		reg := &Registry{deps: Deps{Root: t.TempDir(), ForgeRouteBin: bin}}
+		out, code, _, _, offloaded := reg.tryForgeOffload(ctx, "go test ./...")
+		if !offloaded || code != 0 || !strings.Contains(out, "offloaded") {
+			t.Fatalf("opted-in offload did not run: offloaded=%v code=%d out=%q", offloaded, code, out)
+		}
+	})
 }
