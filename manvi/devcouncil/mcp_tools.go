@@ -1028,6 +1028,13 @@ func structuredContentMatchesText(raw json.RawMessage, blocks []mcp.ContentBlock
 		if json.Compact(&compactText, textTrimmed) != nil {
 			continue
 		}
+		// The text block is shown through Escape, which writes an invisible
+		// rune below U+0100 and a lone carriage return as \xNN, not a JSON
+		// escape. Only a block whose displayed form still parses can stand
+		// in for the structured copy.
+		if !json.Valid([]byte(hygiene.Escape(block.Text))) {
+			continue
+		}
 		if bytes.Equal(compactText.Bytes(), compactStructured.Bytes()) {
 			return true
 		}
