@@ -23,6 +23,7 @@ under **Unreleased** in the same commit as the code.
 
 ### Fixed
 
+- Unified tool-call admission, repeat/circling accounting, and fail-closed policy recording across top-level and `devcouncil_batch` inner calls (`manvi/agent`), and added a per-turn container failure circuit breaker (`containerBreaker`) that counts consecutive container failures (both zero-run invalid/refused batches and failing batches after inner lookups), marks no-progress and circling, charges `StallCost`, escalates reasoning effort, and trips after `NoProgressLimit` failures to steer the model back to direct lookups.
 - OpenAI-compatible streamed tool-call reassembly (`manvi/llm/openaicompat`): extracted a stateful `callAssembler` (`opening` -> `receiving_args` -> `flushed`) that accumulates chunked `function.name` fragments instead of overwriting them, buffers argument-before-name deltas until the name arrives, isolates omitted-index calls and collided wire IDs (`collidedIDs`), preserves exact retained-byte accounting, records duplicate-ID refusals in `llm.DecodingReport.DuplicateIDsRefused`, and mints deterministic session/turn/step-scoped synthetic call IDs (`llm.Request.CallIDPrefix`) with a process-random nonce fallback so consecutive `manvi run --resume` invocations never collide.
 - Empty reasoning-only turns now recover cleanly across all `agent.Loop` callers
   and providers: `closeOrBounce` adds a bounded single empty-answer fallback
