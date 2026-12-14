@@ -195,6 +195,7 @@ func bankRun(t *testing.T, mutate func(*brokerDesktop)) (RunResult, *brokerDeskt
 			mu.Unlock()
 			return nil
 		}}
+	attachReadOnlyTargets(t, d.testDesktop, opts)
 	ctx := safetyContext(t)
 	run, err := StartRun(ctx, opts)
 	if err != nil {
@@ -414,6 +415,7 @@ func TestRunnerNeverReadsTheFrameTakenRightAfterARecoveryClick(t *testing.T) {
 		return out
 	}
 	opts := RunOptions{Program: p, Desktop: d, Session: Session{ID: "session", RunID: "run", Epoch: 1, Window: o.Window}}
+	attachReadOnlyTargets(t, d.testDesktop, opts)
 	ctx := safetyContext(t)
 	run, err := StartRun(ctx, opts)
 	if err != nil {

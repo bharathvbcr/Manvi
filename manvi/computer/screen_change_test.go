@@ -27,6 +27,7 @@ func recoveryOptions(t *testing.T, d *brokerDesktop, mutate func(*RunOptions)) R
 		t.Fatal(err)
 	}
 	opts := RunOptions{Program: p, Desktop: d, Session: Session{ID: "session", RunID: "run", Epoch: 1, Window: o.Window}}
+	attachReadOnlyTargets(t, d.testDesktop, opts)
 	if mutate != nil {
 		mutate(&opts)
 	}

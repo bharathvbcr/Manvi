@@ -42,11 +42,11 @@ func (d *revalidationDesktop) Focus(_ context.Context, s Session) (Session, erro
 	}
 	return s, nil
 }
-func (d *revalidationDesktop) Approve(_ context.Context, _ Session, a Action) (string, error) {
+func (d *revalidationDesktop) Approve(ctx context.Context, s Session, a Action) (string, error) {
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	d.grants = append(d.grants, ownedAction(a))
-	return "approval", nil
+	d.mu.Unlock()
+	return d.testDesktop.Approve(ctx, s, a)
 }
 func (d *revalidationDesktop) Act(ctx context.Context, s Session, a Action) (Receipt, error) {
 	d.mu.Lock()

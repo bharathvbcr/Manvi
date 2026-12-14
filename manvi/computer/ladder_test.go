@@ -56,6 +56,7 @@ func TestLadderWalkRecordsStrategyIndex(t *testing.T) {
 			return nil
 		},
 	}
+	attachReadOnlyTargets(t, d, opts)
 	ctx := safetyContext(t)
 	run, err := StartRun(ctx, opts)
 	if err != nil {
@@ -134,6 +135,7 @@ func TestDeclaredRecoveryExecutesAndRecordsRecoveryID(t *testing.T) {
 		Program: p, Desktop: d, Session: Session{ID: "session", RunID: "run", Epoch: 1, Window: o.Window},
 		OnRecord: func(r Record) error { records = append(records, r); return nil },
 	}
+	attachReadOnlyTargets(t, &d.testDesktop, opts)
 	ctx := safetyContext(t)
 	run, err := StartRun(ctx, opts)
 	if err != nil {
@@ -213,6 +215,7 @@ func TestRepeatedDeclaredRecoveriesProduceUniqueActionIDs(t *testing.T) {
 	opts := RunOptions{
 		Program: p, Desktop: d, Session: Session{ID: "session", RunID: "run", Epoch: 1, Window: o.Window},
 	}
+	attachReadOnlyTargets(t, &d.testDesktop, opts)
 	ctx := safetyContext(t)
 	run, err := StartRun(ctx, opts)
 	if err != nil {
@@ -327,6 +330,7 @@ func TestRepeatedRecoveryPopulatesDistinctRecoveryScopes(t *testing.T) {
 		Program: p, Desktop: d, Session: Session{ID: "session", RunID: "run", Epoch: 1, Window: o.Window},
 		OnRecord: func(Record) error { return nil },
 	}
+	attachReadOnlyTargets(t, &d.testDesktop, opts)
 	ctx := safetyContext(t)
 	run, err := StartRun(ctx, opts)
 	if err != nil {

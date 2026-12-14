@@ -69,14 +69,22 @@ func (d *humanAdmissionDesktop) Control(ctx context.Context, s Session, op strin
 	d.mu.Unlock()
 	return updated, err
 }
-func (d *humanAdmissionDesktop) Approve(_ context.Context, _ Session, a Action) (string, error) {
+func (d *humanAdmissionDesktop) Approve(_ context.Context, s Session, a Action) (string, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.grants++
 	d.approved = ownedAction(a)
-	return "fixture-only-grant", nil
+	if d.approvals == nil {
+		d.approvals = make(map[string]string)
+	}
+	id := "fixture-only-grant"
+	if d.grants > 1 {
+		id = fmt.Sprintf("fixture-only-grant-%d", d.grants)
+	}
+	d.approvals[id] = approvalBinding(s, a)
+	return id, nil
 }
-func (d *humanAdmissionDesktop) HumanAct(_ context.Context, _ Session, a Action) (Receipt, error) {
+func (d *humanAdmissionDesktop) HumanAct(_ context.Context, s Session, a Action) (Receipt, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.humanAttempts++
@@ -86,6 +94,9 @@ func (d *humanAdmissionDesktop) HumanAct(_ context.Context, _ Session, a Action)
 	}
 	if d.baseline == nil || *d.baseline != d.hid {
 		return Receipt{ActionID: a.ActionID, Delivery: "not_sent"}, &BrokerError{Code: "external_interaction", Delivery: "not_sent"}
+	}
+	if err := d.checkApprovalLocked(s, a); err != nil {
+		return Receipt{ActionID: a.ActionID, Delivery: "not_sent"}, err
 	}
 	d.humanSent++
 	return Receipt{ActionID: a.ActionID, Delivery: "sent"}, nil
@@ -293,6 +304,160 @@ func TestHumanRevalidationRefusesChangesAndLateInput(t *testing.T) {
 				if d.focuses != focusBefore {
 					t.Fatal("invalid human action reset the native observation baseline")
 				}
+			}
+		})
+	}
+}
+
+func TestHumanControlReadEffectObtainsSingleUseApprovalWhenNotAllowlisted(t *testing.T) {
+	opts, base := runFixture(t, true)
+	base.observation.Nodes[0].Bounds = &Bounds{X: 5, Y: 5, Width: 20, Height: 10}
+	base.observation.Nodes[0].Actions = []string{"press"}
+	base.readOnlyTargets = nil
+	d := &humanAdmissionDesktop{testDesktop: base}
+	opts.Desktop = d
+	records := make(chan Record, 64)
+	opts.OnRecord = func(r Record) error { records <- r; return nil }
+	ctx := safetyContext(t)
+	run, err := StartRun(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		s := run.Snapshot()
+		_ = run.Send(ctx, Control{Kind: "cancel", Epoch: s.Epoch})
+		_, _ = run.Wait(ctx)
+	}()
+	s := waitPhase(t, ctx, run, workflow.AwaitingApproval)
+	if err = run.Send(ctx, Control{Kind: "pause", Epoch: s.Epoch}); err != nil {
+		t.Fatal(err)
+	}
+	s = waitPhase(t, ctx, run, workflow.Paused)
+	if err = run.Send(ctx, Control{Kind: "refresh", Epoch: s.Epoch}); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		select {
+		case record := <-records:
+			if record.Kind == "observation" && record.Stage == "refresh" {
+				goto refreshed
+			}
+		case <-ctx.Done():
+			t.Fatal("paused capture missing")
+		}
+	}
+refreshed:
+	observed := run.Observation()
+	if observed == nil {
+		t.Fatal("paused observation missing")
+	}
+	if err = run.Send(ctx, Control{
+		Kind:   "human_act",
+		Epoch:  s.Epoch,
+		Action: Action{ActionID: "manual-read", ObservationID: observed.ID, TargetID: "search", Kind: "press", Effect: "read"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var receipt *Receipt
+	for receipt == nil {
+		select {
+		case record := <-records:
+			if record.Kind == "human_action" {
+				receipt = record.Receipt
+			}
+		case <-ctx.Done():
+			t.Fatal("human control receipt missing")
+		}
+	}
+	if receipt.Delivery != "sent" {
+		t.Fatalf("read-effect human_act failed without approval: %+v", receipt)
+	}
+	d.mu.Lock()
+	grants, sent := d.grants, d.humanSent
+	approved, dispatched := d.approved, d.dispatched
+	d.mu.Unlock()
+	if grants != 1 || sent != 1 || approved.Effect != "read" || dispatched.ApprovalID != "fixture-only-grant" {
+		t.Fatalf("expected single-use grant for read-effect human_act: grants=%d sent=%d approved=%+v dispatched=%+v", grants, sent, approved, dispatched)
+	}
+	// Replaying the already-consumed single-use ApprovalID must fail with approval_required.
+	_, replayErr := d.HumanAct(ctx, Session{ID: s.SessionID, RunID: s.RunID, Epoch: s.Epoch, Window: observed.Window}, dispatched)
+	var brokerErr *BrokerError
+	if !errors.As(replayErr, &brokerErr) || brokerErr.Code != "approval_required" {
+		t.Fatalf("replayed single-use ApprovalID was not rejected: %v", replayErr)
+	}
+}
+
+func TestAssistedActionReadEffectObtainsSingleUseApprovalOnEmptyAllowlist(t *testing.T) {
+	for _, buttonName := range []string{"Back", "Dismiss"} {
+		t.Run(buttonName, func(t *testing.T) {
+			opts, base := runFixture(t, true)
+			opts.Assisted = true
+			base.readOnlyTargets = nil
+			base.observation.Nodes = append(base.observation.Nodes, Node{
+				ID:      "recovery-btn",
+				Role:    "button",
+				Name:    buttonName,
+				Enabled: true,
+				Actions: []string{"press"},
+				Bounds:  &Bounds{X: 30, Y: 5, Width: 20, Height: 10},
+			})
+			d := &humanAdmissionDesktop{testDesktop: base}
+			opts.Desktop = d
+			records := make(chan Record, 64)
+			opts.OnRecord = func(r Record) error { records <- r; return nil }
+			ctx := safetyContext(t)
+			run, err := StartRun(ctx, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				s := run.Snapshot()
+				_ = run.Send(ctx, Control{Kind: "cancel", Epoch: s.Epoch})
+				_, _ = run.Wait(ctx)
+			}()
+			s := waitPhase(t, ctx, run, workflow.AwaitingApproval)
+			if err = run.Send(ctx, Control{Kind: "pause", Epoch: s.Epoch}); err != nil {
+				t.Fatal(err)
+			}
+			s = waitPhase(t, ctx, run, workflow.Paused)
+			if err = run.Send(ctx, Control{Kind: "refresh", Epoch: s.Epoch}); err != nil {
+				t.Fatal(err)
+			}
+			for {
+				select {
+				case record := <-records:
+					if record.Kind == "observation" && record.Stage == "refresh" {
+						goto refreshed
+					}
+				case <-ctx.Done():
+					t.Fatal("paused capture missing")
+				}
+			}
+		refreshed:
+			observed := run.Observation()
+			action := Action{ActionID: "assisted-" + buttonName, ObservationID: observed.ID, TargetID: "recovery-btn", Kind: "press", Effect: "read"}
+			if err = run.Send(ctx, Control{Kind: "assisted_action", Epoch: s.Epoch, ObservationID: observed.ID, ActionID: action.ActionID, Action: action}); err != nil {
+				t.Fatal(err)
+			}
+			var receipt *Receipt
+			for receipt == nil {
+				select {
+				case record := <-records:
+					if record.Kind == "human_action" && record.Actor == "model_recovery" {
+						receipt = record.Receipt
+					}
+				case <-ctx.Done():
+					t.Fatal("assisted action receipt missing")
+				}
+			}
+			if receipt.Delivery != "sent" {
+				t.Fatalf("assisted_action %s failed: %+v", buttonName, receipt)
+			}
+			d.mu.Lock()
+			grants, sent, approvalID := d.grants, d.humanSent, d.dispatched.ApprovalID
+			d.mu.Unlock()
+			if grants != 1 || sent != 1 || approvalID != "fixture-only-grant" {
+				t.Fatalf("assisted_action %s did not use single-use grant: grants=%d sent=%d approvalID=%q", buttonName, grants, sent, approvalID)
 			}
 		})
 	}

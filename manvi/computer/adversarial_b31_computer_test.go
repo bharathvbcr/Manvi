@@ -61,11 +61,11 @@ func (d *advDesktop) Focus(_ context.Context, s Session) (Session, error) {
 	d.hookMu.Unlock()
 	return s, nil
 }
-func (d *advDesktop) Approve(_ context.Context, _ Session, _ Action) (string, error) {
+func (d *advDesktop) Approve(ctx context.Context, s Session, a Action) (string, error) {
 	d.hookMu.Lock()
 	d.grants++
 	d.hookMu.Unlock()
-	return "grant", nil
+	return d.testDesktop.Approve(ctx, s, a)
 }
 func (d *advDesktop) Act(ctx context.Context, s Session, a Action) (Receipt, error) {
 	r, err := d.testDesktop.Act(ctx, s, a)
@@ -180,6 +180,9 @@ func advRun(t *testing.T, prog *workflow.Program, d Desktop, o Observation, priv
 			mu.Unlock()
 			return nil
 		},
+	}
+	if ad, ok := d.(*advDesktop); ok && ad.testDesktop != nil {
+		attachReadOnlyTargets(t, ad.testDesktop, opts)
 	}
 	ctx := safetyContext(t)
 	run, err := StartRun(ctx, opts)

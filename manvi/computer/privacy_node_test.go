@@ -97,6 +97,7 @@ func TestSensitiveInputNodeIsMaskedWhenTheApplicationReformatsTheSecret(t *testi
 		Session:  Session{ID: "session", RunID: "run", Epoch: 1, Window: o.Window},
 		OnRecord: func(r Record) error { records = append(records, r); return nil },
 	}
+	attachReadOnlyTargets(t, d, opts)
 	ctx := safetyContext(t)
 	run, err := StartRun(ctx, opts)
 	if err != nil {

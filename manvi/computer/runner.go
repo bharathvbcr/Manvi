@@ -55,9 +55,13 @@ type Record struct {
 type RunOptions struct {
 	// Assisted permits one read-only Back/Dismiss recovery while paused.
 	Assisted bool
-	Program  *workflow.Program
-	Inputs   map[string]workflow.Value
-	Desktop  Desktop
+	// ReadOnlyTargets optionally appends caller-supplied semantic selectors to
+	// the attach-time read-only target allowlist used by unattached *Client runs.
+	// Visual selectors are excluded.
+	ReadOnlyTargets []Selector
+	Program         *workflow.Program
+	Inputs          map[string]workflow.Value
+	Desktop         Desktop
 	// Session is the attached native identity. When Desktop is a *Client and
 	// Session.ID is empty, StartRun waits for AttachFocusedReady using
 	// Session.RunID and Session.Window.PID rather than failing NewState with a
@@ -117,6 +121,78 @@ func StartRun(ctx context.Context, opts RunOptions) (*Run, error) {
 	return r, nil
 }
 
+const maxReadOnlyTargets = 64
+
+type semanticSelectorKey struct {
+	role         string
+	name         string
+	identifier   string
+	ancestorName string
+}
+
+func isActingStepKind(kind string) bool {
+	switch kind {
+	case "press", "click", "set_value", "type_text", "scroll":
+		return true
+	default:
+		return false
+	}
+}
+
+func deriveReadOnlyTargets(opts RunOptions) ([]Selector, error) {
+	seen := make(map[semanticSelectorKey]struct{})
+	var targets []Selector
+	add := func(s Selector) {
+		if s.Visual != nil {
+			return
+		}
+		s = Selector{
+			Role:         s.Role,
+			Name:         s.Name,
+			Identifier:   s.Identifier,
+			AncestorName: s.AncestorName,
+		}
+		key := semanticSelectorKey{
+			role:         s.Role,
+			name:         s.Name,
+			identifier:   s.Identifier,
+			ancestorName: s.AncestorName,
+		}
+		if _, exists := seen[key]; exists {
+			return
+		}
+		seen[key] = struct{}{}
+		targets = append(targets, s)
+	}
+	if opts.Program != nil {
+		cap := opts.Program.Capability()
+		for _, step := range cap.Steps {
+			if step.Effect != "read" || !isActingStepKind(step.Kind) {
+				continue
+			}
+			for _, rung := range cap.Targets[step.Target].Ladder() {
+				add(selectorFrom(rung))
+			}
+		}
+		for _, rec := range cap.Recoveries {
+			for _, rung := range cap.Targets[rec.Action.Target].Ladder() {
+				add(selectorFrom(rung))
+			}
+		}
+	}
+	if opts.Assisted {
+		add(Selector{Role: "button", Name: "Back"})
+		add(Selector{Role: "button", Name: "Dismiss"})
+	}
+	for _, sel := range opts.ReadOnlyTargets {
+		add(sel)
+	}
+	if len(targets) > maxReadOnlyTargets {
+		return nil, fmt.Errorf("read-only target allowlist has %d selectors; native broker limit is %d", len(targets), maxReadOnlyTargets)
+	}
+	return targets, nil
+}
+
 // attachNativeSession is the host path that used to skip readiness: a *Client
 // with no session identity waits for the focused window instead of starting
 // the interpreter against an empty identity. Non-client desktops (test
@@ -132,7 +208,11 @@ func attachNativeSession(ctx context.Context, opts *RunOptions) error {
 	if opts.Session.RunID == "" || opts.Session.Window.PID == 0 {
 		return errors.New("unattached native run requires run identity and target PID")
 	}
-	session, _, err := client.AttachFocusedReady(ctx, opts.Session.RunID, opts.Session.Window.PID, nil)
+	readOnly, err := deriveReadOnlyTargets(*opts)
+	if err != nil {
+		return err
+	}
+	session, _, err := client.AttachFocusedReady(ctx, opts.Session.RunID, opts.Session.Window.PID, readOnly)
 	if err != nil {
 		return err
 	}
@@ -614,6 +694,9 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 				keeper.screenChanged()
 			}
 			inputPending = result.human && result.receipt != nil && result.receipt.Delivery != "not_sent"
+			if result.human && result.actor == "model_recovery" && result.receipt != nil && result.receipt.Delivery != "not_sent" {
+				assistedUsed = true
+			}
 			if cancelWork != nil {
 				cancelWork()
 				cancelWork = nil
@@ -897,7 +980,6 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 						}
 						continue
 					}
-					assistedUsed = true
 					actor = "model_recovery"
 				}
 				pending = true
@@ -929,7 +1011,7 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 					if err == nil {
 						err = workCtx.Err()
 					}
-					if err == nil && a.Effect == "change" {
+					if err == nil {
 						a.ApprovalID, err = opts.Desktop.Approve(workCtx, capturedSession, a)
 					}
 					receipt := Receipt{ActionID: a.ActionID, Delivery: "not_sent"}

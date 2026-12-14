@@ -141,11 +141,11 @@ func (d *visualDesktop) Focus(_ context.Context, s Session) (Session, error) {
 	}
 	return s, nil
 }
-func (d *visualDesktop) Approve(_ context.Context, _ Session, _ Action) (string, error) {
+func (d *visualDesktop) Approve(ctx context.Context, s Session, a Action) (string, error) {
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	d.grants++
-	return "grant", nil
+	d.mu.Unlock()
+	return d.testDesktop.Approve(ctx, s, a)
 }
 func TestVisualRunPublishesMatchAndReapprovesChangedPixels(t *testing.T) {
 	opts, base := runFixture(t, true)
