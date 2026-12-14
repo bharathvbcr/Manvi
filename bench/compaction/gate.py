@@ -22,16 +22,45 @@ from metrics import per_repeat_metric  # noqa: E402
 from mh import stats as mh_stats  # noqa: E402
 
 
+_PROTOCOL_MATCH_KEYS = (
+    "server_kind",
+    "model",
+    "context_window",
+    "seed",
+    "temperature",
+    "tasks",
+)
+
+
+def _trial_keys(trials):
+    return {(int(t.get("repeat", 0)), str(t.get("task", ""))) for t in trials}
+
+
+def _reported_trial_keys(trials, field, only_compacted=False):
+    keys = set()
+    for t in trials:
+        if only_compacted and not t.get("compacted"):
+            continue
+        if t.get(field) is not None:
+            keys.add((int(t.get("repeat", 0)), str(t.get("task", ""))))
+    return keys
+
+
 def _paired_check(
     name,
-    base_by_rep,
-    cand_by_rep,
+    base_trials,
+    cand_trials,
+    field,
     higher_is_better,
     max_regression,
+    only_compacted=False,
     n_boot=5000,
     rng_seed=0,
 ):
     """Compare candidate vs baseline on paired repeat indices using bootstrap CI."""
+    base_by_rep = per_repeat_metric(base_trials, field, only_compacted=only_compacted)
+    cand_by_rep = per_repeat_metric(cand_trials, field, only_compacted=only_compacted)
+
     if not base_by_rep and not cand_by_rep:
         return {
             "metric": name,
@@ -52,6 +81,21 @@ def _paired_check(
             "status": "ok",
             "reason": "newly reported in candidate",
             "regressed": False,
+        }
+
+    # Verify candidate did not lose telemetry coverage on trials reported by baseline.
+    base_reported = _reported_trial_keys(base_trials, field, only_compacted=only_compacted)
+    cand_reported = _reported_trial_keys(cand_trials, field, only_compacted=only_compacted)
+    missing_in_cand = sorted(base_reported - cand_reported)
+    if missing_in_cand:
+        return {
+            "metric": name,
+            "status": "regressed",
+            "reason": (
+                f"incomplete telemetry coverage in candidate: missing {len(missing_in_cand)} "
+                f"baseline trial observation(s)"
+            ),
+            "regressed": True,
         }
 
     deltas, keys = mh_stats.aligned_deltas(cand_by_rep, base_by_rep)
@@ -103,48 +147,109 @@ def evaluate_gate(
     base_trials = baseline.get("trials", [])
     cand_trials = candidate.get("trials", [])
 
+    if not base_trials or not cand_trials:
+        empty_check = {
+            "metric": "report_completeness",
+            "status": "regressed",
+            "reason": "baseline or candidate report contains no trials",
+            "regressed": True,
+        }
+        return {
+            "passed": False,
+            "checks": [empty_check],
+            "failures": ["report_completeness"],
+        }
+
+    base_proto = baseline.get("protocol")
+    cand_proto = candidate.get("protocol")
+    if isinstance(base_proto, dict) and isinstance(cand_proto, dict):
+        mismatches = [
+            f"{k} ({base_proto.get(k)!r} != {cand_proto.get(k)!r})"
+            for k in _PROTOCOL_MATCH_KEYS
+            if k in base_proto and k in cand_proto and base_proto.get(k) != cand_proto.get(k)
+        ]
+        if mismatches:
+            proto_check = {
+                "metric": "protocol_match",
+                "status": "regressed",
+                "reason": "protocol mismatch: " + ", ".join(mismatches),
+                "regressed": True,
+            }
+            return {
+                "passed": False,
+                "checks": [proto_check],
+                "failures": ["protocol_match"],
+            }
+
+    if _trial_keys(base_trials) != _trial_keys(cand_trials):
+        pair_check = {
+            "metric": "trial_pairing",
+            "status": "regressed",
+            "reason": "baseline and candidate do not cover the same (repeat, task) pairs",
+            "regressed": True,
+        }
+        return {
+            "passed": False,
+            "checks": [pair_check],
+            "failures": ["trial_pairing"],
+        }
+
     checks = [
         _paired_check(
             "pass_rate",
-            per_repeat_metric(base_trials, "passed"),
-            per_repeat_metric(cand_trials, "passed"),
+            base_trials,
+            cand_trials,
+            "passed",
             higher_is_better=True,
             max_regression=max_pass_drop,
             n_boot=n_boot,
         ),
         _paired_check(
             "post_compaction_pass_rate",
-            per_repeat_metric(base_trials, "passed", only_compacted=True),
-            per_repeat_metric(cand_trials, "passed", only_compacted=True),
+            base_trials,
+            cand_trials,
+            "passed",
             higher_is_better=True,
             max_regression=max_pass_drop,
+            only_compacted=True,
             n_boot=n_boot,
         ),
         _paired_check(
             "warm_cache_reuse_ratio",
-            per_repeat_metric(base_trials, "warm_cache_reuse_ratio"),
-            per_repeat_metric(cand_trials, "warm_cache_reuse_ratio"),
+            base_trials,
+            cand_trials,
+            "warm_cache_reuse_ratio",
             higher_is_better=True,
             max_regression=max_cache_drop,
             n_boot=n_boot,
         ),
         _paired_check(
             "warm_prefill_ms",
-            per_repeat_metric(base_trials, "warm_prefill_ms"),
-            per_repeat_metric(cand_trials, "warm_prefill_ms"),
+            base_trials,
+            cand_trials,
+            "warm_prefill_ms",
             higher_is_better=False,
             max_regression=max_latency_increase_ms,
             n_boot=n_boot,
         ),
         _paired_check(
             "warm_to_cold_prefill_ratio",
-            per_repeat_metric(base_trials, "warm_to_cold_prefill_ratio"),
-            per_repeat_metric(cand_trials, "warm_to_cold_prefill_ratio"),
+            base_trials,
+            cand_trials,
+            "warm_to_cold_prefill_ratio",
             higher_is_better=False,
             max_regression=max_ratio_increase,
             n_boot=n_boot,
         ),
     ]
+
+    if all(c["status"] == "skipped" for c in checks):
+        checks.append({
+            "metric": "report_completeness",
+            "status": "regressed",
+            "reason": "no usable trial metrics to compare",
+            "regressed": True,
+        })
 
     failures = [c for c in checks if c["regressed"]]
     return {

@@ -11,9 +11,12 @@ def test_ordering_and_snapshot_isolation():
         {"seq": 0, "event_id": "z", "op": "set", "key": "stale", "value": 100},
         {"seq": 2, "event_id": "b", "op": "inc", "key": "a", "value": 3},
         {"seq": 3, "event_id": "c", "op": "del", "key": "missing"},
+        # Equal seq tie-breaker: event_id "e1" must apply before "e2"
+        {"seq": 4, "event_id": "e2", "op": "set", "key": "tie", "value": "second"},
+        {"seq": 4, "event_id": "e1", "op": "set", "key": "tie", "value": "first"},
     ]
     got = replay_events(events)
-    assert got == {"a": 4}, f"got {got}"
+    assert got == {"a": 4, "tie": "second"}, f"got {got}"
     assert snap_src == {"a": 1}, "snapshot source dict was mutated"
 
 

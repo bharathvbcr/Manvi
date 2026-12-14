@@ -13,6 +13,7 @@ if _HERE not in sys.path:
 import compare  # noqa: E402
 import gate  # noqa: E402
 import metrics  # noqa: E402
+import run as compaction_run  # noqa: E402
 
 
 class TestMetricsAndGate(unittest.TestCase):
@@ -23,6 +24,13 @@ class TestMetricsAndGate(unittest.TestCase):
                 "kind": "step.usage",
                 "input_tokens": 1000,
                 "output_tokens": 50,
+            }),
+            json.dumps({
+                "kind": "step.usage",
+                "input_tokens": 1500,
+                "output_tokens": 40,
+                "cache_read_tokens": 0,
+                "prompt_eval_ms": 120.0,
             }),
             json.dumps({
                 "kind": "step.usage",
@@ -43,18 +51,24 @@ class TestMetricsAndGate(unittest.TestCase):
         self.assertEqual(parsed["session_id"], "sess-1")
         self.assertEqual(parsed["compaction_count"], 1)
         self.assertEqual(parsed["overflow_count"], 0)
+        # Step 0: unreported fields remain None
         self.assertIsNone(parsed["steps"][0]["cache_read_tokens"])
         self.assertIsNone(parsed["steps"][0]["cache_reuse_ratio"])
         self.assertIsNone(parsed["steps"][0]["prompt_eval_ms"])
-        self.assertEqual(parsed["steps"][1]["cache_read_tokens"], 1800)
-        self.assertAlmostEqual(parsed["steps"][1]["cache_reuse_ratio"], 0.9)
-        self.assertEqual(parsed["steps"][1]["prompt_eval_ms"], 45.0)
+        # Step 1: explicit zero cache_read_tokens stays 0 / 0.0 (not None)
+        self.assertEqual(parsed["steps"][1]["cache_read_tokens"], 0)
+        self.assertEqual(parsed["steps"][1]["cache_reuse_ratio"], 0.0)
+        self.assertEqual(parsed["steps"][1]["prompt_eval_ms"], 120.0)
+        # Step 2: positive cache_read_tokens
+        self.assertEqual(parsed["steps"][2]["cache_read_tokens"], 1800)
+        self.assertAlmostEqual(parsed["steps"][2]["cache_reuse_ratio"], 0.9)
+        self.assertEqual(parsed["steps"][2]["prompt_eval_ms"], 45.0)
 
         summary = metrics.summarize_trial_telemetry(parsed, passed=True)
         self.assertIsNone(summary["cold_prefill_ms"])
-        self.assertEqual(summary["warm_prefill_ms"], 45.0)
+        self.assertAlmostEqual(summary["warm_prefill_ms"], 82.5)
         self.assertIsNone(summary["warm_to_cold_prefill_ratio"])
-        self.assertAlmostEqual(summary["warm_cache_reuse_ratio"], 0.9)
+        self.assertAlmostEqual(summary["warm_cache_reuse_ratio"], 0.45)
         self.assertTrue(summary["compacted"])
         self.assertTrue(summary["post_compaction_passed"])
 
@@ -91,9 +105,49 @@ class TestMetricsAndGate(unittest.TestCase):
             ],
         }
         rep["summary"] = metrics.summarize_report(rep["trials"], n_boot=200)
-        table = compare.format_table(compare.build_comparison_rows([rep]))
-        self.assertIn("UNREPORTED", table)
+        rows = compare.build_comparison_rows([rep])
+        self.assertEqual(
+            compare._fmt_cell(rows[0]["warm_cache_reuse_ratio"], pct=True),
+            "UNREPORTED",
+        )
+        table = compare.format_table(rows)
+        header, _, data_row = table.splitlines()[:3]
+        warm_cache_start = header.index("WarmCache")
+        warm_ms_start = header.index("WarmMS")
+        warm_cache_cell = data_row[warm_cache_start:warm_ms_start].strip()
+        self.assertEqual(warm_cache_cell, "UNREPORTED")
         self.assertIn("missing telemetry", table)
+
+    def test_build_manvi_env_strips_arbitrary_credentials(self):
+        old_gh = os.environ.get("GH_TOKEN")
+        old_custom = os.environ.get("CUSTOM_SECRET_TOKEN")
+        os.environ["GH_TOKEN"] = "ghp_secret_value"
+        os.environ["CUSTOM_SECRET_TOKEN"] = "super_secret"
+        try:
+            env = compaction_run.build_manvi_env(
+                base_url="http://127.0.0.1:11434/v1",
+                model="test-model",
+                context_window=8192,
+                max_output_tokens=512,
+                temperature=0.0,
+                seed=0,
+                state_dir="/tmp/fake-state/state",
+                user_config="/tmp/fake-state/user-config.yaml",
+                home_dir="/tmp/fake-state",
+            )
+            self.assertNotIn("GH_TOKEN", env)
+            self.assertNotIn("CUSTOM_SECRET_TOKEN", env)
+            self.assertEqual(env["HOME"], "/tmp/fake-state")
+            self.assertEqual(env["MANVI_LLM_PROVIDER_DEFAULT"], "local")
+        finally:
+            if old_gh is None:
+                os.environ.pop("GH_TOKEN", None)
+            else:
+                os.environ["GH_TOKEN"] = old_gh
+            if old_custom is None:
+                os.environ.pop("CUSTOM_SECRET_TOKEN", None)
+            else:
+                os.environ["CUSTOM_SECRET_TOKEN"] = old_custom
 
     def test_gate_passes_identical_and_fails_on_regressions(self):
         trials = []
@@ -110,8 +164,37 @@ class TestMetricsAndGate(unittest.TestCase):
                 "warm_prefill_ms": 50.0,
                 "warm_to_cold_prefill_ratio": 50.0 / 1200.0,
             })
-        baseline = {"trials": trials}
+        baseline = {
+            "protocol": {
+                "server_kind": "ollama",
+                "model": "qwen3",
+                "context_window": 14336,
+                "seed": 0,
+                "temperature": 0.0,
+                "tasks": ["t1"],
+            },
+            "trials": trials,
+        }
         self.assertTrue(gate.evaluate_gate(baseline, copy.deepcopy(baseline), n_boot=200)["passed"])
+
+        # Empty reports must fail closed
+        empty_verdict = gate.evaluate_gate({"trials": []}, {"trials": []}, n_boot=200)
+        self.assertFalse(empty_verdict["passed"])
+        self.assertIn("report_completeness", empty_verdict["failures"])
+
+        # Protocol mismatch must fail closed
+        cand_proto = copy.deepcopy(baseline)
+        cand_proto["protocol"]["model"] = "other-model"
+        proto_verdict = gate.evaluate_gate(baseline, cand_proto, n_boot=200)
+        self.assertFalse(proto_verdict["passed"])
+        self.assertIn("protocol_match", proto_verdict["failures"])
+
+        # Partial telemetry loss in one repeat must fail closed
+        cand_partial = copy.deepcopy(baseline)
+        cand_partial["trials"][0]["warm_cache_reuse_ratio"] = None
+        partial_verdict = gate.evaluate_gate(baseline, cand_partial, n_boot=200)
+        self.assertFalse(partial_verdict["passed"])
+        self.assertIn("warm_cache_reuse_ratio", partial_verdict["failures"])
 
         cand_missing = copy.deepcopy(baseline)
         for t in cand_missing["trials"]:

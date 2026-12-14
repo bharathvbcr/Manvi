@@ -22,6 +22,8 @@ def test_deep_merge_tombstone_and_immutability():
     assert s0["region"] == "us-west-2"
     assert s0["limits"] == {"max_conn": 400, "burst": 80}
     assert s0["tags"] == ["prod", "canary"]
+    s0["tags"].append("mutated")
+    assert override["services"]["svc-000"]["tags"] == ["prod", "canary"]
 
 
 def test_type_override_and_delete_missing():

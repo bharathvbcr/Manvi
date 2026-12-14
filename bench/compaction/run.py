@@ -36,17 +36,31 @@ SERVER_DEFAULTS = {
     "openai-compatible": "http://127.0.0.1:8080/v1",
 }
 
-# Cloud credential env vars stripped so local benchmarks never touch hosted APIs.
-_STRIPPED_CLOUD_KEYS = (
-    "OPENAI_API_KEY",
-    "ANTHROPIC_API_KEY",
-    "GEMINI_API_KEY",
-    "GOOGLE_API_KEY",
-    "CEREBRAS_API_KEY",
-    "AWS_ACCESS_KEY_ID",
-    "AWS_SECRET_ACCESS_KEY",
-    "AWS_SESSION_TOKEN",
+# Safe non-credential environment variables forwarded to isolated subprocesses.
+_ALLOWED_ENV_KEYS = (
+    "PATH",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "TZ",
+    "SYSTEMROOT",
+    "COMSPEC",
+    "PATHEXT",
+    "WINDIR",
 )
+
+
+def _base_sanitized_env(home_dir):
+    """Build a minimal allowlisted environment free of host credentials."""
+    env = {k: os.environ[k] for k in _ALLOWED_ENV_KEYS if k in os.environ}
+    env["HOME"] = home_dir
+    return env
 
 
 def git_commit_sha(repo_root=REPO_ROOT):
@@ -139,15 +153,26 @@ def prepare_isolated_workspace(task):
 
 def run_hidden_test(task, workspace, timeout_s=30):
     """Copy hidden_test.py into a fresh copy of workspace and execute it."""
-    hidden_src = os.path.join(task["dir"], task["hidden_test"])
+    task_dir = os.path.realpath(task["dir"])
+    hidden_src = os.path.realpath(os.path.join(task_dir, task["hidden_test"]))
+    if os.path.commonpath([task_dir, hidden_src]) != task_dir or not os.path.isfile(hidden_src):
+        raise ValueError(f"invalid hidden_test path: {hidden_src}")
     verify_dir = tempfile.mkdtemp(prefix=f"manvi-verify-{task['name']}-")
     try:
         _copy_tree(workspace, verify_dir)
-        dst = os.path.join(verify_dir, os.path.basename(hidden_src))
+        dst = os.path.realpath(os.path.join(verify_dir, os.path.basename(hidden_src)))
+        if os.path.commonpath([os.path.realpath(verify_dir), dst]) != os.path.realpath(verify_dir):
+            raise ValueError(f"invalid verifier destination: {dst}")
         shutil.copy2(hidden_src, dst)
-        proc = subprocess.run(
-            [sys.executable, dst],
+        verify_env = _base_sanitized_env(verify_dir)
+        verify_env["PYTHONDONTWRITEBYTECODE"] = "1"
+        verify_env["PYTHONNOUSERSITE"] = "1"
+        # sys.executable and dst are validated local paths; shell=False prevents shell injection.
+        proc = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+            [sys.executable, "-B", "-s", dst],
             cwd=verify_dir,
+            env=verify_env,
+            shell=False,
             capture_output=True,
             text=True,
             timeout=timeout_s,
@@ -169,9 +194,10 @@ def build_manvi_env(
     state_dir,
     user_config,
     extra_env=None,
+    home_dir=None,
 ):
-    """Construct an isolated environment for manvi run --json."""
-    env = {k: v for k, v in os.environ.items() if k not in _STRIPPED_CLOUD_KEYS}
+    """Construct an isolated allowlisted environment for manvi run --json."""
+    env = _base_sanitized_env(home_dir or os.path.dirname(os.path.abspath(state_dir)))
     env.update({
         "MANVI_LLM_PROVIDER_DEFAULT": "local",
         "MANVI_LLM_LOCAL_BASE_URL": base_url,
@@ -216,6 +242,9 @@ def run_single_trial(
         f.write("# isolated benchmark config\n")
 
     try:
+        resolved_bin = os.path.abspath(manvi_bin)
+        if not os.path.isfile(resolved_bin) or not os.access(resolved_bin, os.X_OK):
+            raise FileNotFoundError(f"manvi binary is not an executable file: {resolved_bin}")
         env = build_manvi_env(
             base_url=base_url,
             model=model,
@@ -226,9 +255,10 @@ def run_single_trial(
             state_dir=state_dir,
             user_config=user_config,
             extra_env=extra_env,
+            home_dir=state_root,
         )
         cmd = [
-            manvi_bin,
+            resolved_bin,
             "run",
             "--yolo",
             "--json",
@@ -240,10 +270,12 @@ def run_single_trial(
             timeout_str,
         ]
         t0 = time.monotonic()
-        proc = subprocess.run(
+        # resolved_bin is a validated local executable; shell=False prevents shell injection.
+        proc = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
             cmd,
             cwd=workspace,
             env=env,
+            shell=False,
             capture_output=True,
             text=True,
         )
@@ -258,6 +290,7 @@ def run_single_trial(
             "repeat": repeat_idx,
             "seed": seed,
             "exit_code": proc.returncode,
+            "stderr_excerpt": (proc.stderr or "").strip()[-500:],
             "elapsed_s": round(elapsed_s, 3),
             "session_id": parsed["session_id"],
             "steps": parsed["steps"],
@@ -356,7 +389,7 @@ def _fmt_metric(m, pct=False, unit=""):
 def print_summary(report):
     p = report["protocol"]
     s = report["summary"]
-    print(f"=== Local Compaction & KV Cache Benchmark ===")
+    print("=== Local Compaction & KV Cache Benchmark ===")
     print(
         f"Server: {p['server_kind']} ({p['base_url']}) | Model: {p['model']} | "
         f"Ctx: {p['context_window']} | Seed: {p['seed']} (x{p['repeat']}) | "
@@ -378,6 +411,15 @@ def print_summary(report):
             f"NOTE: unreported telemetry in {mt['cache_missing_trials']} trial(s) (cache) "
             f"and {mt['timing_missing_trials']} trial(s) (timing)."
         )
+    failed_trials = [t for t in report.get("trials", []) if t.get("exit_code", 0) != 0]
+    if failed_trials:
+        print(f"WARN: {len(failed_trials)} trial(s) exited non-zero:")
+        for t in failed_trials[:5]:
+            excerpt = (t.get("stderr_excerpt") or "").replace("\n", " ").strip()
+            print(
+                f"  - task={t.get('task')} repeat={t.get('repeat')} "
+                f"exit={t.get('exit_code')} stderr={excerpt[:160]!r}"
+            )
 
 
 def main(argv=None):
