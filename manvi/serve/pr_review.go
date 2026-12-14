@@ -1571,17 +1571,16 @@ func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRR
 
 	// Re-run deterministic dcverify + devmap checks on the patched worktree.
 	verifySummary, verifyErr := m.verifyAutoFixWorktree(ctx, wtDir, changed)
-	if verifyErr != nil {
+	res.VerifySummary = verifySummary
+	res.Verified = verifyErr == nil
+	if !res.Verified {
 		res.SkippedReason = fmt.Sprintf("candidate patch failed deterministic verification: %v", verifyErr)
-		res.VerifySummary = verifySummary
 		return res, usage.InputTokens, usage.OutputTokens
 	}
 
-	res.Verified = verifyErr == nil
 	res.PatchDiff = patchDiff
 	res.FilesChanged = changed
 	res.CommitMessage = fmt.Sprintf("fix: address PR review finding in %s", target.Path)
-	res.VerifySummary = verifySummary
 	return res, usage.InputTokens, usage.OutputTokens
 }
 
@@ -1772,6 +1771,9 @@ func parseUnifiedDiff(patch string) ([]parsedDiffFile, error) {
 		if expectPlusPlusPlus {
 			if !strings.HasPrefix(line, "+++ ") {
 				return nil, errors.New("malformed diff: expected +++ header after --- header")
+			}
+			if cur == nil {
+				return nil, errors.New("malformed diff: +++ header outside a file section")
 			}
 			dst, isDevNull, err := parseUnifiedHeaderPath(line[4:], "b/")
 			if err != nil {

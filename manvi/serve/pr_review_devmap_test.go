@@ -146,7 +146,7 @@ func runReview(t *testing.T, mod *PRReviewModule, params PRReviewParams) PRRevie
 
 func promptOf(t *testing.T, calls *[]recordedBedrockCall) string {
 	t.Helper()
-	if len(*calls) == 0 {
+	if calls == nil || len(*calls) == 0 {
 		t.Fatal("no Bedrock calls recorded")
 	}
 	return (*calls)[0].Messages[0].Content[0].Text

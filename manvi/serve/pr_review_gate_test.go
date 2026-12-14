@@ -15,6 +15,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/verify"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 )
 
 // forkedRepo has a pull request branched from base, after which the base
@@ -181,10 +182,12 @@ func linearRepo(t *testing.T, newA string) (root, base, head string) {
 	return dir, base, git("rev-parse", "HEAD")
 }
 
-// The gate run for real: the installed dcverify, a checkout clean at the
-// reviewed head, and DevMap's blast measured at that head. Skipped, never
-// passed, on a host without dcverify.
+// The gate run for real: a built dcverify, a checkout clean at the reviewed
+// head, and DevMap's blast measured at that head. The binary comes from
+// testsupport, as the other verify tests get it, so a host without dcverify on
+// PATH (a CI runner) runs the gate rather than skipping it.
 func TestPRReviewGateRunsDCVerifyEndToEnd(t *testing.T) {
+	t.Setenv("MANVI_VERIFY_BINARY", testsupport.DCVerify(t))
 	cases := []struct {
 		name, newA string
 		want       []string // acceptable gate outcomes
@@ -197,7 +200,7 @@ func TestPRReviewGateRunsDCVerifyEndToEnd(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			root, base, head := linearRepo(t, c.newA)
 			if verify.RigorClient(root) == nil {
-				t.Skip("dcverify is not installed on this host; the gate cannot be run for real")
+				t.Fatal("the gate found no dcverify although MANVI_VERIFY_BINARY names a built one")
 			}
 			dm := &fakeBlastDevmap{data: blastFixture{
 				root: root, since: base, head: head, complete: true,
