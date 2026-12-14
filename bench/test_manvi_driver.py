@@ -521,6 +521,91 @@ sys.exit(1)
                   str(http_code) in str(e), str(e))
 
 # ---------------------------------------------------------------------------
+# 7b. Security hardening: base_url validation, endpoint redaction, cred FD
+# ---------------------------------------------------------------------------
+print("security hardening: base_url, endpoint redaction, credential FD")
+
+for bad_url in (
+    "http://attacker.example.com/v1",
+    "https://user:secret@proxy.example.com/v1",
+    "ftp://proxy.example.com/v1",
+):
+    try:
+        resolve_target("anthropic:claude-sonnet-4-6", base_url=bad_url)
+        check(f"resolve_target rejects unsafe hosted base_url {bad_url!r}", False, "did not raise")
+    except ValueError:
+        check(f"resolve_target rejects unsafe hosted base_url {bad_url!r}", True)
+
+for ok_url in (
+    "https://proxy.example.com/v1",
+    "http://127.0.0.1:9000/v1",
+    "http://localhost:9000/v1",
+):
+    t_ok = resolve_target("anthropic:claude-sonnet-4-6", base_url=ok_url)
+    check(f"resolve_target accepts safe hosted base_url {ok_url!r}", t_ok.endpoint == ok_url, t_ok.endpoint)
+
+try:
+    resolve_target("vllm:Qwen/Qwen2.5-Coder-32B-Instruct", base_url="http://user:pass@127.0.0.1:8000/v1")
+    check("resolve_target rejects credential-bearing local base_url", False, "did not raise")
+except ValueError:
+    check("resolve_target rejects credential-bearing local base_url", True)
+
+senv_redacted = serving_env(
+    model="anthropic:claude-sonnet-4-6",
+    base_url="https://user:topsecret@proxy.example.com:8443/v1?api_key=leak#frag",
+)
+check("serving_env strips userinfo/query/fragment from api_endpoint",
+      senv_redacted["api_endpoint"] == "https://proxy.example.com:8443/v1",
+      senv_redacted["api_endpoint"])
+
+# --base-url rejected under --driver mh
+mh_base_proc = subprocess.run(
+    [sys.executable, os.path.join(HERE, "run.py"),
+     "--driver", "mh", "--model", "qwen3.8:27b",
+     "--base-url", "http://127.0.0.1:9999"],
+    cwd=HERE, capture_output=True, text=True, timeout=30,
+)
+check("run.py rejects --base-url when --driver mh",
+      mh_base_proc.returncode != 0 and "--base-url" in (mh_base_proc.stderr + mh_base_proc.stdout),
+      (mh_base_proc.returncode, mh_base_proc.stderr))
+
+# MANVI_CREDENTIAL_FD handoff when binary advertises accepts_credential_fd
+if os.name == "posix":
+    with tempfile.TemporaryDirectory() as tmp:
+        fd_bin = os.path.join(tmp, "manvi-fd")
+        with open(fd_bin, "w", encoding="utf-8") as fh:
+            fh.write("""#!/usr/bin/env python3
+import json, os, sys
+if len(sys.argv) >= 2 and sys.argv[1] == "version":
+    print(json.dumps({"version": "test", "accepts_credential_fd": 1}))
+    sys.exit(0)
+assert "ANTHROPIC_API_KEY" not in os.environ, "ANTHROPIC_API_KEY leaked into env"
+fd = int(os.environ["MANVI_CREDENTIAL_FD"])
+with os.fdopen(fd, "r", encoding="utf-8") as f:
+    payload = json.load(f)
+assert payload.get("ANTHROPIC_API_KEY") == "sk-ant-fd-handoff-999999", payload
+print(json.dumps({"kind": "session.start", "session_id": "s-fd", "model": "claude-sonnet-4-6"}))
+print(json.dumps({"kind": "turn.usage", "input_tokens": 10, "output_tokens": 5}))
+sys.exit(0)
+""")
+        os.chmod(fd_bin, 0o755)
+        old_ant = os.environ.get("ANTHROPIC_API_KEY")
+        os.environ["ANTHROPIC_API_KEY"] = "sk-ant-fd-handoff-999999"
+        try:
+            t_ant_fd = resolve_target("anthropic:claude-sonnet-4-6")
+            h_fd = ManviHarness(t_ant_fd, "full", tmp, _StubTask(), manvi_bin=fd_bin,
+                                max_steps=10, max_wall=30)
+            res_fd = h_fd.run()
+            check("ManviHarness hands ANTHROPIC_API_KEY via MANVI_CREDENTIAL_FD",
+                  res_fd.exit_code == 0 and res_fd.session_id == "s-fd",
+                  (res_fd.exit_code, res_fd.errors))
+        finally:
+            if old_ant is None:
+                os.environ.pop("ANTHROPIC_API_KEY", None)
+            else:
+                os.environ["ANTHROPIC_API_KEY"] = old_ant
+
+# ---------------------------------------------------------------------------
 # 8. Stdlib-only import verification across bench/
 # ---------------------------------------------------------------------------
 print("stdlib-only imports across bench/")

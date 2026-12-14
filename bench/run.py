@@ -228,6 +228,9 @@ def main():
     if args.max_steps < 0:
         raise SystemExit(f"[runner] --max-steps must be >= 0 (0 disables), got "
                          f"{args.max_steps}")
+    if args.driver == "mh" and args.base_url:
+        raise SystemExit(
+            "[runner] --base-url is only supported with --driver manvi")
     if args.driver == "mh" and args.config not in CONFIGS:
         raise SystemExit(
             f"[runner] config {args.config!r} is only valid with --driver manvi")
@@ -294,8 +297,6 @@ def main():
                     concurrency=args.concurrency, driver=args.driver)
     if manvi_target is not None:
         proto_kw["base_url"] = manvi_target.endpoint
-    elif args.base_url:
-        proto_kw["base_url"] = args.base_url
     protocol = protocol_block(**proto_kw)
     # The shell and verifier children run with an allow-listed environment and
     # a private per-episode temp (mh.tools.ChildScope). A run made before that

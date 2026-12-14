@@ -15,6 +15,7 @@ import re
 import shutil
 import subprocess
 import time
+import urllib.parse
 
 from . import keystore
 from .model import AccountRefused
@@ -89,7 +90,11 @@ STRIP_MANVI_ENV = (
     "MANVI_MODEL",
     "MANVI_HARNESS_BATCH_TOOL",
     "MANVI_HARNESS_SERIAL_LOOKUPS",
+    "MANVI_CREDENTIAL_FD",
 )
+
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_CRED_FD_SUPPORT_CACHE = {}
 
 # Exit codes documented in manvi/cmd/manvi/run.go:L86-L111.
 EXIT_CODE_MAP = {
@@ -179,6 +184,51 @@ def resolve_manvi_bin(override=None):
     return repo_bin
 
 
+def validate_base_url(url, is_local=False):
+    """Validate a custom provider base URL before passing credentials to it.
+
+    Rejects embedded credentials (userinfo) on all endpoints, and requires
+    HTTPS for hosted providers unless the target is an explicit loopback host.
+    """
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError(f"invalid base_url {url!r}: expected http(s)://host[:port][/path]")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("base_url must not contain embedded credentials")
+    if not is_local and parsed.scheme != "https":
+        if parsed.hostname.lower() not in _LOOPBACK_HOSTS:
+            raise ValueError(
+                f"hosted provider base_url {url!r} must use https:// "
+                f"(http:// is only allowed for loopback hosts)")
+    return url
+
+
+def supports_credential_fd(manvi_bin):
+    """Return True if `manvi_bin version --json` advertises `accepts_credential_fd`."""
+    if os.name != "posix" or not manvi_bin:
+        return False
+    cached = _CRED_FD_SUPPORT_CACHE.get(manvi_bin)
+    if cached is not None:
+        return cached
+    supported = False
+    try:
+        # List argv with shell=False; manvi_bin is operator-configured.
+        probe = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
+            [manvi_bin, "version", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            shell=False,
+        )
+        if probe.returncode == 0 and probe.stdout:
+            data = json.loads(probe.stdout)
+            supported = isinstance(data, dict) and int(data.get("accepts_credential_fd", 0) or 0) >= 1
+    except Exception:
+        supported = False
+    _CRED_FD_SUPPORT_CACHE[manvi_bin] = supported
+    return supported
+
+
 def resolve_target(model, base_url=None, environ=None):
     """Map a prefixed or bare target string to Manvi provider settings and env vars."""
     env_src = os.environ if environ is None else environ
@@ -192,6 +242,8 @@ def resolve_target(model, base_url=None, environ=None):
         mid = api_model_id(model)
         if not mid:
             raise ValueError(f"target {model!r} is missing a model name after the prefix")
+        if base_url:
+            validate_base_url(base_url, is_local=False)
         endpoint = base_url or API_ENDPOINTS[hosted]
         manvi_env = {
             "MANVI_LLM_PROVIDER_DEFAULT": hosted,
@@ -221,7 +273,10 @@ def resolve_target(model, base_url=None, environ=None):
     if not mid:
         raise ValueError(f"target {model!r} is missing a model name after the prefix")
     env_override = env_src.get(LOCAL_BASE_URL_ENV.get(rt, ""), "").strip()
-    endpoint = base_url or env_override or LOCAL_ENDPOINTS[rt]
+    custom_local = base_url or env_override
+    if custom_local:
+        validate_base_url(custom_local, is_local=True)
+    endpoint = custom_local or LOCAL_ENDPOINTS[rt]
     manvi_env = {
         "MANVI_LLM_PROVIDER_DEFAULT": "local",
         "MANVI_LLM_LOCAL_BASE_URL": endpoint,
@@ -506,17 +561,44 @@ class ManviHarness:
             env[k] for k in PROVIDER_CREDENTIAL_VARS.get(self.target.provider, ())
             if env.get(k)
         ]
+        # Hand ANTHROPIC_API_KEY over Manvi's credential FD when supported so
+        # the key is never present in /proc/<pid>/environ of the manvi process.
+        cred_r_fd = None
+        pass_fds = ()
+        if (os.name == "posix"
+                and self.target.provider == "anthropic"
+                and env.get("ANTHROPIC_API_KEY")
+                and supports_credential_fd(self.manvi_bin)):
+            r_fd, w_fd = os.pipe()
+            try:
+                payload = json.dumps(
+                    {"ANTHROPIC_API_KEY": env.pop("ANTHROPIC_API_KEY")}
+                ).encode("utf-8")
+                os.write(w_fd, payload)
+            except Exception:
+                os.close(r_fd)
+                raise
+            finally:
+                os.close(w_fd)
+            cred_r_fd = r_fd
+            pass_fds = (r_fd,)
+            env["MANVI_CREDENTIAL_FD"] = str(r_fd)
+
         hard_timeout = (self.max_wall + 30) if (self.max_wall and self.max_wall > 0) else None
         t0 = time.monotonic()
         timed_out = False
         try:
-            proc = subprocess.run(
+            # List argv with shell=False (no shell interpolation); manvi_bin is
+            # resolved from operator CLI/env/repo, not model-controlled input.
+            proc = subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
                 cmd,
                 cwd=self.sandbox,
                 env=env,
                 capture_output=True,
                 text=True,
                 timeout=hard_timeout,
+                shell=False,
+                pass_fds=pass_fds,
             )
             stdout = proc.stdout or ""
             stderr = proc.stderr or ""
@@ -526,6 +608,9 @@ class ManviHarness:
             stdout = e.stdout.decode("utf-8", "replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
             stderr = e.stderr.decode("utf-8", "replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
             rc = -1
+        finally:
+            if cred_r_fd is not None:
+                os.close(cred_r_fd)
         wall_s = time.monotonic() - t0
 
         parsed = parse_ndjson_stream(stdout.splitlines())

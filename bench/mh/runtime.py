@@ -13,6 +13,7 @@ import re
 import subprocess
 import tempfile
 import time
+import urllib.parse
 import urllib.request
 
 HOST = "http://127.0.0.1:11434"
@@ -141,6 +142,20 @@ def should_retry_starved(row, attempt):
     return attempt == 0 and should_rerun_episode(row)
 
 
+def _sanitize_endpoint_url(url):
+    """Strip userinfo, query string, and fragment before stamping protocol metadata."""
+    if not url:
+        return url
+    parsed = urllib.parse.urlparse(url)
+    if not parsed.scheme or not parsed.hostname:
+        return url
+    host = parsed.hostname
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = f"{host}:{parsed.port}" if parsed.port else host
+    return urllib.parse.urlunparse((parsed.scheme, netloc, parsed.path, "", "", ""))
+
+
 def serving_env(host=None, model=None, base_url=None):
     """Where this run is actually being served.
 
@@ -158,12 +173,13 @@ def serving_env(host=None, model=None, base_url=None):
     local machine is recorded as `client_node` -- provenance, deliberately not
     a pooling key.
     """
+    safe_base = _sanitize_endpoint_url(base_url) if base_url else None
     provider = api_provider(model) if model else None
     if provider:
         env = {"node": None, "gpu": None, "local_runtime": None,
                "ollama_version": None, "platform": None,
                "api_provider": provider,
-               "api_endpoint": base_url or API_ENDPOINTS[provider],
+               "api_endpoint": safe_base or API_ENDPOINTS[provider],
                "client_node": None}
         try:
             env["client_node"] = platform.node() or None
@@ -171,7 +187,7 @@ def serving_env(host=None, model=None, base_url=None):
             pass
         return env
     rt = local_runtime(model) if model else "ollama"
-    local_endpoint = base_url or (LOCAL_ENDPOINTS.get(rt) if rt != "ollama" else None)
+    local_endpoint = safe_base or (LOCAL_ENDPOINTS.get(rt) if rt != "ollama" else None)
     env = {"node": None, "gpu": None, "local_runtime": rt,
            "ollama_version": None, "platform": None,
            "api_provider": None, "api_endpoint": local_endpoint,
