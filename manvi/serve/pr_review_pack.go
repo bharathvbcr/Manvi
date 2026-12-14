@@ -17,12 +17,16 @@ const (
 	PROmitLockfile  = "lockfile"  // generated dependency lock; the gate lists manifests
 	PROmitBudget    = "budget"    // did not fit the review's diff budget
 	PROmitTruncated = "truncated" // shown only up to the budget
+	// PROmitUnsafePath is a changed path the review refuses to use as one
+	// (absolute, escaping the checkout, or holding a NUL or backslash): it is
+	// named so its change is not silently missing from the review.
+	PROmitUnsafePath = "unsafe_path"
 )
 
 // PRFileOmission is one changed file the reviewers did not see in full.
 type PRFileOmission struct {
 	Path   string `json:"path"`
-	Reason string `json:"reason" contract:"enum=binary|deleted|lockfile|budget|truncated"`
+	Reason string `json:"reason" contract:"enum=binary|deleted|lockfile|budget|truncated|unsafe_path"`
 }
 
 // prLockfiles are generated files whose diff is churn a reviewer cannot judge
@@ -266,7 +270,7 @@ func writePROmissionsSection(b *strings.Builder, omissions []PRFileOmission) {
 func prReviewIncomplete(omissions []PRFileOmission) int {
 	n := 0
 	for _, o := range omissions {
-		if o.Reason == PROmitBudget || o.Reason == PROmitTruncated {
+		if o.Reason == PROmitBudget || o.Reason == PROmitTruncated || o.Reason == PROmitUnsafePath {
 			n++
 		}
 	}

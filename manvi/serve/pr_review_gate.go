@@ -59,12 +59,22 @@ func prMergeBase(ctx context.Context, root, baseSHA, headSHA string) (string, er
 // review reports DevCouncil's answer rather than a second derivation of it.
 // blast is the DevMap blast already measured from the merge base, or nil
 // with the reason in blastErr; the gate qualifies either.
-func (m *PRReviewModule) runPRGate(ctx context.Context, root, baseSHA, mergeBase, headSHA string, blast *mapclient.Blast, blastErr error) prgate.Report {
+func (m *PRReviewModule) runPRGate(ctx context.Context, root, baseSHA, mergeBase, headSHA string, blast *mapclient.Blast, blastErr error) (report prgate.Report) {
 	// dcverify reads post-image bytes from the working tree, so the checkout
-	// must be the reviewed head, as `devcouncil pr-gate` requires.
+	// must be the reviewed head, as `devcouncil pr-gate` requires (a tracked
+	// edit on top of it, DevCouncil's range check reports as dirty_worktree).
+	// The checkout is checked again once verification has run: one that moved
+	// or was edited meanwhile may have been read part-way through, and that
+	// run describes no commit.
+	mismatch := prgate.Evaluate(prgate.EvalInput{Mode: prGateMode, BaseSHA: baseSHA, HeadSHA: headSHA, MergeBaseSHA: mergeBase, CheckoutMismatch: true})
 	if out, err := scanGit(ctx, root, "rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"); err != nil || strings.TrimSpace(string(out)) != headSHA {
-		return prgate.Evaluate(prgate.EvalInput{Mode: prGateMode, BaseSHA: baseSHA, HeadSHA: headSHA, MergeBaseSHA: mergeBase, CheckoutMismatch: true})
+		return mismatch
 	}
+	defer func() {
+		if !prCheckoutIsClean(context.WithoutCancel(ctx), root, headSHA) {
+			report = mismatch
+		}
+	}()
 	state, gitErr := verify.CollectRangeState(ctx, root, mergeBase, headSHA)
 	// DevCouncil's resolver finds dcverify outside the checkout (its override
 	// variable, then PATH, then ~/.local/bin, refusing anything inside the
@@ -108,6 +118,18 @@ func (m *PRReviewModule) runPRGate(ctx context.Context, root, baseSHA, mergeBase
 		Blast:        blast,
 		BlastErr:     blastErr,
 	})
+}
+
+// prCheckoutIsClean reports whether root is at headSHA with no tracked file
+// changed, staged or not. Untracked files are not part of the reviewed range.
+// A check that cannot run answers false.
+func prCheckoutIsClean(ctx context.Context, root, headSHA string) bool {
+	out, err := scanGit(ctx, root, "rev-parse", "--verify", "--end-of-options", "HEAD^{commit}")
+	if err != nil || strings.TrimSpace(string(out)) != headSHA {
+		return false
+	}
+	status, err := scanGit(ctx, root, "status", "--porcelain=v1", "-z", "--untracked-files=no", "--ignore-submodules=none")
+	return err == nil && len(status) == 0
 }
 
 // pinnedGateVerifier is the host's configured dcverify when it is an

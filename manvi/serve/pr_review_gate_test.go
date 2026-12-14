@@ -113,6 +113,54 @@ func TestPRReviewGateRefusesACheckoutAtAnotherCommit(t *testing.T) {
 	}
 }
 
+// The checkout at the reviewed head is not enough: dcverify reads the working
+// tree, so a tracked file edited on top of the head would be verified in place
+// of the commit. Edited before the gate, DevCouncil's range check refuses it.
+// Edited while the gate runs, the check after verification refuses it: here
+// the reviewed head holds a stub, the checkout is edited to clean code
+// mid-run, and the gate must not pass the commit on the edited bytes.
+func TestPRReviewGateRefusesACheckoutEditedOnTopOfTheHead(t *testing.T) {
+	t.Setenv("MANVI_VERIFY_BINARY", testsupport.DCVerify(t))
+	clean := "package main\n\n// A returns two.\nfunc A() int { return 2 }\n"
+	stub := "package main\n\n// A is not written yet.\nfunc A() int {\n\tpanic(\"not implemented\")\n}\n"
+	review := func(t *testing.T, root, base, head string, mod *PRReviewModule) *prgate.Report {
+		t.Helper()
+		mod.noGateRigor = false
+		res := runReview(t, mod, PRReviewParams{CheckoutPath: root, BaseSHA: base, HeadSHA: head})
+		if res.PRGate == nil {
+			t.Fatal("no gate report")
+		}
+		return res.PRGate
+	}
+	blast := func(t *testing.T, root, base, head string) func(string) DevmapClient {
+		dm := &fakeBlastDevmap{data: blastFixture{root: root, since: base, head: head, complete: true, seeds: []blastSym{{"a.go", "A", 0}}}.json(t)}
+		return func(string) DevmapClient { return dm }
+	}
+	t.Run("before", func(t *testing.T) {
+		root, base, head := linearRepo(t, clean)
+		if err := os.WriteFile(filepath.Join(root, "a.go"), []byte(stub), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		mod, _ := reviewModuleWith(t, blast(t, root, base, head))
+		if g := review(t, root, base, head, mod); g.Outcome == prgate.OutcomeSuccess {
+			t.Fatalf("an edited checkout passed the gate: %s/%s", g.Outcome, g.ErrorCode)
+		}
+	})
+	t.Run("during", func(t *testing.T) {
+		root, base, head := linearRepo(t, stub)
+		mod, _ := reviewModuleWith(t, blast(t, root, base, head))
+		// gateRigorSeen runs after the head check and before verification.
+		mod.gateRigorSeen = func(string, time.Duration) {
+			if err := os.WriteFile(filepath.Join(root, "a.go"), []byte(clean), 0o600); err != nil {
+				t.Error(err)
+			}
+		}
+		if g := review(t, root, base, head, mod); g.ErrorCode != "checkout_head_mismatch" {
+			t.Fatalf("a checkout edited during the gate: gate = %s/%s, want checkout_head_mismatch", g.Outcome, g.ErrorCode)
+		}
+	})
+}
+
 // A .gitattributes the pull request adds is a sensitive path to DevCouncil,
 // and the review's verdict carries that.
 func TestPRReviewGateFlagsAttributesThePullRequestAdds(t *testing.T) {

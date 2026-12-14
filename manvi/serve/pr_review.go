@@ -834,17 +834,20 @@ type prDiffScope struct {
 	packSections [][]prDiffFile
 	packHeadings []string
 	packWeights  map[string]int
+	// refused are the changed paths the review could not use; every repack
+	// keeps them among the omissions.
+	refused []PRFileOmission
 }
 
 // repacked is the scope with its diff packed to budget bytes.
 func (s prDiffScope) repacked(budget int) prDiffScope {
 	p := packPRDiff(s.packSections, s.packHeadings, s.packWeights, budget)
-	s.FilesReviewed, s.FilesOmitted, s.DiffText = p.shown, p.omissions, p.text
+	s.FilesReviewed, s.FilesOmitted, s.DiffText = p.shown, append(p.omissions, s.refused...), p.text
 	return s
 }
 
 func buildPRDiffScope(ctx context.Context, root, baseSHA, headSHA, lastReviewedSHA string, slicesIn []PRDevMapSlice, impact prImpactRunner) (prDiffScope, error) {
-	allFiles, err := gitChangedFiles(ctx, root, baseSHA, headSHA)
+	allFiles, refusedPaths, err := gitChangedPaths(ctx, root, baseSHA, headSHA)
 	if err != nil {
 		return prDiffScope{}, err
 	}
@@ -859,7 +862,10 @@ func buildPRDiffScope(ctx context.Context, root, baseSHA, headSHA, lastReviewedS
 	if lastReviewedSHA != "" && lastReviewedSHA != headSHA {
 		if _, verifyErr := scanGit(ctx, root, "cat-file", "-e", lastReviewedSHA+"^{commit}"); verifyErr == nil {
 			deltaFiles, deltaErr := gitChangedFiles(ctx, root, lastReviewedSHA, headSHA)
-			if deltaErr == nil {
+			// A delta with no changed file (a rebase onto the same tree, say)
+			// has nothing to show. The whole pull request is reviewed instead,
+			// so a signed review never rests on an empty diff.
+			if deltaErr == nil && len(deltaFiles) > 0 {
 				diffFrom = lastReviewedSHA
 				incrementalFrom = lastReviewedSHA
 				for _, f := range deltaFiles {
@@ -968,6 +974,9 @@ func buildPRDiffScope(ctx context.Context, root, baseSHA, headSHA, lastReviewedS
 		packHeadings:       []string{"", prWidenedDiffHeading},
 		packWeights:        prSeedWeights(impactView),
 	}
+	for _, p := range refusedPaths {
+		scope.refused = append(scope.refused, PRFileOmission{Path: p, Reason: PROmitUnsafePath})
+	}
 	return scope.repacked(maxPRReviewDiffBytes), nil
 }
 
@@ -1004,18 +1013,29 @@ func prReviewDiff(ctx context.Context, root, attrSource, fromSHA, toSHA string, 
 }
 
 func gitChangedFiles(ctx context.Context, root, fromSHA, toSHA string) ([]string, error) {
-	out, err := scanGit(ctx, root, "diff", "--name-only", "--no-relative", "--end-of-options", fromSHA+".."+toSHA)
+	files, _, err := gitChangedPaths(ctx, root, fromSHA, toSHA)
+	return files, err
+}
+
+// gitChangedPaths is every path changed between fromSHA and toSHA, split into
+// the ones the review can use and the ones checkPRReviewRepoPath refuses. It
+// reads NUL-separated names: line-separated output quotes a path holding a
+// newline, and that spelling names no file.
+func gitChangedPaths(ctx context.Context, root, fromSHA, toSHA string) (files, refused []string, err error) {
+	out, err := scanGit(ctx, root, "diff", "--name-only", "-z", "--no-relative", "--end-of-options", fromSHA+".."+toSHA)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	var files []string
-	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-		p := strings.TrimSpace(line)
-		if p != "" && checkPRReviewRepoPath(p) == nil {
+	for p := range strings.SplitSeq(string(out), "\x00") {
+		switch {
+		case p == "":
+		case checkPRReviewRepoPath(p) == nil:
 			files = append(files, p)
+		default:
+			refused = append(refused, p)
 		}
 	}
-	return files, nil
+	return files, refused, nil
 }
 
 func extractPathFromSliceRef(ref string) string {
@@ -2427,8 +2447,14 @@ func readBoundedLineWindow(ctx context.Context, root, rel string, targetLine, co
 }
 
 func checkPRReviewRepoPath(p string) error {
-	if p == "" || strings.ContainsRune(p, 0) || strings.ContainsRune(p, '\\') || strings.HasPrefix(p, "/") {
+	if p == "" || strings.ContainsRune(p, '\\') || strings.HasPrefix(p, "/") {
 		return errors.New("invalid repository path")
+	}
+	// A control character (NUL, a newline) is refused: git quotes such a
+	// path in its diff headers, so the review could not show its change, and
+	// a raw newline could open a line of its own in a prompt.
+	if strings.ContainsFunc(p, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
+		return errors.New("repository path holds a control character")
 	}
 	clean := filepath.ToSlash(filepath.Clean(p))
 	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || strings.HasPrefix(clean, "/") {

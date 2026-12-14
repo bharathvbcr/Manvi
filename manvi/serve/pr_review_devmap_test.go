@@ -360,7 +360,7 @@ func TestPRReviewCallerSlicesAndBlastBothWidenScope(t *testing.T) {
 		t.Fatalf("files_reviewed=%v widened=%v", res.FilesReviewed, res.DevMapImpact.WidenedFiles)
 	}
 	prompt := promptOf(t, calls)
-	if !strings.Contains(prompt, "DevMap Call-Graph Slices") || !strings.Contains(prompt, "DevMap impact") {
+	if !strings.Contains(prompt, "DevMap call-graph slices") || !strings.Contains(prompt, "DevMap impact") {
 		t.Fatalf("prompt must carry both the caller's slices and the blast summary:\n%s", prompt)
 	}
 	assertWidenedDiffReachesPrompt(t, prompt)

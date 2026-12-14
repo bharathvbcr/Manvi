@@ -52,7 +52,12 @@ func TestReadBoundedLineWindowIsBoundedInBytesAndTime(t *testing.T) {
 	root := t.TempDir()
 	line := strings.Repeat("x", 1023) + "\n"
 	lines := maxAutoFixScanBytes/len(line) + 2
-	f, err := os.Create(filepath.Join(root, "huge.txt"))
+	r, err := os.OpenRoot(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	f, err := r.Create("huge.txt")
 	if err != nil {
 		t.Fatal(err)
 	}
