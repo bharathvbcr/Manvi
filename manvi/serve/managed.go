@@ -5,6 +5,7 @@ import (
 	"container/list"
 	"context"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -114,9 +115,99 @@ type ManagedRunner struct {
 	now              func() time.Time
 	// pool enforces aggregate dollar budgets across grouped managed and Mavi runs.
 	pool *BudgetPool
+	// steward senses host CPU, memory, swap, and disk pressure, surfaces active
+	// directives in telemetry, and gates new session launches during severe load.
+	steward *HostResourceSteward
 	// maviSessions tracks local interactive Mavi sessions hosted behind the
 	// same progress-aware supervisor; guarded by mu.
 	maviSessions map[string]*maviSessionEntry
+	// memguard is the optional Unix socket client for memguard telemetry and
+	// pre-termination coordination; guarded by mu.
+	memguard *MemguardClient
+}
+
+// SetMemguardClient attaches an optional memguard socket client to the runner.
+// Passing nil detaches any previously attached client without closing it.
+func (r *ManagedRunner) SetMemguardClient(c *MemguardClient) {
+	r.mu.Lock()
+	r.memguard = c
+	r.mu.Unlock()
+	if c != nil {
+		c.SetPreTerminateHandler(r.handleMemguardPreTerminate)
+	}
+}
+
+func (r *ManagedRunner) memguardAdmission() *Error {
+	r.mu.Lock()
+	mg := r.memguard
+	r.mu.Unlock()
+	if mg == nil {
+		return nil
+	}
+	return mg.AdmissionError()
+}
+
+func (r *ManagedRunner) memguardRegister(jobID string, pgid int) {
+	if pgid <= 0 {
+		return
+	}
+	r.mu.Lock()
+	mg := r.memguard
+	r.mu.Unlock()
+	if mg != nil {
+		mg.Register(jobID, pgid, memguardDefaultDrain)
+	}
+}
+
+func (r *ManagedRunner) memguardUnregister(jobID string, pgid int) {
+	r.mu.Lock()
+	mg := r.memguard
+	r.mu.Unlock()
+	if mg != nil {
+		mg.Unregister(jobID, pgid)
+	}
+}
+
+func (r *ManagedRunner) handleMemguardPreTerminate(ev MemguardPreTerminate) {
+	r.mu.Lock()
+	mg := r.memguard
+	var job *managedJob
+	if ev.JobID != "" {
+		job = r.jobs[ev.JobID]
+	}
+	if job == nil && ev.PGID > 0 {
+		for _, candidate := range r.jobs {
+			candidate.mu.Lock()
+			pid := 0
+			if candidate.provider != nil {
+				pid = candidate.provider.PID()
+			}
+			candidate.mu.Unlock()
+			if pid == ev.PGID {
+				job = candidate
+				break
+			}
+		}
+	}
+	r.mu.Unlock()
+	if job == nil {
+		return
+	}
+	select {
+	case <-job.done:
+		return
+	default:
+	}
+	reason := fmt.Errorf("cancelled due to host memory pressure (%s): memguard pre-termination notice for pgid %d (drain %dms)", ev.Reason, ev.PGID, ev.DrainMS)
+	job.mu.Lock()
+	if job.cancelReason == nil {
+		job.cancelReason = reason
+	}
+	job.mu.Unlock()
+	if mg != nil {
+		mg.logf("cancelling managed run %s (pgid %d): %v", job.id, ev.PGID, reason)
+	}
+	job.cancel()
 }
 
 func (r *ManagedRunner) budgetPool() *BudgetPool {
@@ -126,6 +217,32 @@ func (r *ManagedRunner) budgetPool() *BudgetPool {
 		r.pool = NewBudgetPool()
 	}
 	return r.pool
+}
+
+// ResourceSteward returns the host resource steward attached to this runner.
+func (r *ManagedRunner) ResourceSteward() *HostResourceSteward {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.steward
+}
+
+// SetResourceSteward replaces the runner's host resource steward (for example,
+// to share one steward with serve.Server or inject a deterministic sampler in
+// tests). Passing nil disables host resource gating and telemetry on this runner.
+func (r *ManagedRunner) SetResourceSteward(steward *HostResourceSteward) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.steward = steward
+	r.mu.Unlock()
+}
+
+func (r *ManagedRunner) checkResourceAdmission() *Error {
+	return r.ResourceSteward().CheckAdmission()
 }
 
 type managedRun struct {
@@ -187,6 +304,7 @@ type managedJob struct {
 	// so a session that owns no process still ends when the job does.
 	ctx             context.Context
 	cancel          context.CancelFunc
+	cancelReason    error
 	ready, done     chan struct{}
 	initDone        chan struct{}
 	provider        ManagedSession
@@ -928,7 +1046,7 @@ func (r *ManagedRunner) harnessRef(raw json.RawMessage) (ManagedHarness, *Error)
 	if len(raw) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
 		return ref, nil
 	}
-	if e := decodeParams(raw, "work.runs.managed.prepare harness", &ref); e != nil {
+	if e := decodeParams(raw, "work.runs.managed.prepare harness", &ref, jsonv2.RejectUnknownMembers(true)); e != nil {
 		return ref, e
 	}
 	switch ref.Kind {
@@ -1033,6 +1151,9 @@ func (r *ManagedRunner) run(ctx context.Context, id string) (managedRun, json.Ra
 // native host must inspect the returned PID's OS creation identity, then call
 // Activate. Merely reading a run or its status never starts a model turn.
 func (r *ManagedRunner) Prepare(ctx context.Context, raw json.RawMessage) (ManagedPrepared, error) {
+	if e := r.memguardAdmission(); e != nil {
+		return ManagedPrepared{}, e
+	}
 	fields, err := decodeWireObject(raw, 8192)
 	if err != nil {
 		return ManagedPrepared{}, err
@@ -1053,6 +1174,9 @@ func (r *ManagedRunner) Prepare(ctx context.Context, raw json.RawMessage) (Manag
 	var request generationRequest
 	if decodeWireParams(raw, &request) != nil || request.ID == "" || request.RequestID == "" || request.ExpectedRevision < 1 {
 		return ManagedPrepared{}, errors.New("managed preparation requires a saved attempt and request identity")
+	}
+	if rerr := r.checkResourceAdmission(); rerr != nil {
+		return ManagedPrepared{}, rerr
 	}
 	var rawEnvelope string
 	if rawEnv, ok := fields["budget_envelope"]; ok && len(rawEnv) > 0 && string(rawEnv) != "null" {
@@ -1306,6 +1430,7 @@ func (r *ManagedRunner) prepare(ctx context.Context, job *managedJob) {
 				StallLimit:   job.stallLimit,
 				BudgetGroup:  job.budgetGroup,
 				Pool:         r.budgetPool(),
+				Steward:      r.ResourceSteward(),
 				Cancel:       job.cancel,
 			})
 			provider = sup
@@ -1322,8 +1447,12 @@ func (r *ManagedRunner) prepare(ctx context.Context, job *managedJob) {
 		job.phase = "failed"
 	}
 	job.mu.Unlock()
+	if err == nil && provider != nil {
+		r.memguardRegister(job.id, provider.PID())
+	}
 	if err != nil {
 		if provider != nil {
+			r.memguardUnregister(job.id, provider.PID())
 			_, closeErr := provider.Close()
 			err = errors.Join(err, closeErr)
 		}
@@ -1367,6 +1496,7 @@ func (r *ManagedRunner) prepare(ctx context.Context, job *managedJob) {
 		job.mu.Unlock()
 		if !activated {
 			exit, closeErr := provider.Close()
+			r.memguardUnregister(job.id, provider.PID())
 			// The store error, if any, is kept on the job by finish.
 			_ = r.finish(job, "unresolved", nil, errors.Join(errors.New("managed preparation ended before activation"), closeErr), "interrupted", unconfirmedSession(provider, exit))
 			job.endContinuation()
@@ -1583,6 +1713,7 @@ const managedGuidanceHeading = "\n## Agent guidance\n"
 
 func (r *ManagedRunner) abandon(job *managedJob, cause error) {
 	exit, err := job.provider.Close()
+	r.memguardUnregister(job.id, job.provider.PID())
 	// The store error, if any, is kept on the job by finish.
 	_ = r.finish(job, "unresolved", nil, errors.Join(cause, err), "interrupted", unconfirmedSession(job.provider, exit))
 	job.endContinuation()
@@ -1678,6 +1809,7 @@ func (r *ManagedRunner) drive(job *managedJob, brief string) {
 	defer close(job.done)
 	defer job.notifyStream()
 	defer r.budgetPool().DetachRun(job.budgetGroup, job.id)
+	defer r.memguardUnregister(job.id, job.provider.PID())
 	defer job.cancel()
 	// Runs before done closes: no follow-up is taken once this loop is gone,
 	// one that was claimed in the same instant is answered rather than left,
@@ -1923,6 +2055,12 @@ func (r *ManagedRunner) drive(job *managedJob, brief string) {
 		status = "failed"
 		if errors.Is(err, context.Canceled) {
 			status = "interrupted"
+			job.mu.Lock()
+			reason := job.cancelReason
+			job.mu.Unlock()
+			if reason != nil {
+				err = errors.Join(reason, err)
+			}
 		}
 	}
 	if unresolvedEnd {
@@ -2784,6 +2922,7 @@ func (r *ManagedRunner) Close() error {
 	r.closeMaviSessions()
 	r.mu.Lock()
 	r.closed = true
+	mg := r.memguard
 	if r.reapStop != nil {
 		r.stopOnce.Do(func() { close(r.reapStop) })
 	}
@@ -2793,6 +2932,9 @@ func (r *ManagedRunner) Close() error {
 		j.cancel()
 	}
 	r.mu.Unlock()
+	if mg != nil {
+		_ = mg.Close()
+	}
 	deadline := time.NewTimer(managedCloseWait())
 	defer deadline.Stop()
 	for _, j := range jobs {

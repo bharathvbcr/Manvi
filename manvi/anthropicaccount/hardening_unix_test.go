@@ -1,6 +1,6 @@
 //go:build unix
 
-package main
+package anthropicaccount
 
 import (
 	"errors"
@@ -35,7 +35,7 @@ func TestAMarkerThatIsASymlinkToAPipeDoesNotBlockTheLauncher(t *testing.T) {
 	}
 	pipe := filepath.Join(t.TempDir(), "pipe")
 	mkfifo(t, pipe)
-	marker := filepath.Join(repo, markerName)
+	marker := filepath.Join(repo, MarkerName)
 	if err := os.Symlink(pipe, marker); err != nil {
 		t.Fatal(err)
 	}
@@ -54,7 +54,7 @@ func TestAMarkerThatIsAPipeDoesNotBlockTheLauncher(t *testing.T) {
 	if err := os.MkdirAll(repo, 0o750); err != nil {
 		t.Fatal(err)
 	}
-	marker := filepath.Join(repo, markerName)
+	marker := filepath.Join(repo, MarkerName)
 	mkfifo(t, marker)
 	_, _, err := findMarkerWithin(t, repo, home, marker)
 	if err == nil || !strings.Contains(err.Error(), "regular file") {
@@ -70,7 +70,7 @@ func TestAMarkerThatIsASymlinkToARegularFileIsRefused(t *testing.T) {
 	}
 	target := filepath.Join(t.TempDir(), "elsewhere")
 	write(t, target, "alt\n")
-	if err := os.Symlink(target, filepath.Join(repo, markerName)); err != nil {
+	if err := os.Symlink(target, filepath.Join(repo, MarkerName)); err != nil {
 		t.Fatal(err)
 	}
 	_, _, err := findMarkerWithin(t, repo, home)
@@ -91,7 +91,7 @@ func TestTheWalkStopsAtHomeEvenWhenHomeIsReachedThroughASymlink(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	write(t, filepath.Join(realHome, markerName), "alt\n")
+	write(t, filepath.Join(realHome, MarkerName), "alt\n")
 	if err := os.MkdirAll(filepath.Join(realHome, "Code"), 0o750); err != nil {
 		t.Fatal(err)
 	}

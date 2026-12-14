@@ -278,15 +278,16 @@ func TestHarnessResolveRefusesAMalformedRequest(t *testing.T) {
 			}
 		})
 	}
-	// Unknown wire fields are ignored rather than refused per protocol.go.
+	// harness.resolve is a declared strict exception: unknown wire fields are
+	// refused with E_BAD_REQUEST so a security-widening field is never silently dropped.
 	for name, params := range map[string]any{
 		"unknown param":    map[string]any{"session_id": "s", "provider": "local", "tier": "frontier", "spec": map[string]any{"kind": "named", "name": "registered"}},
 		"unknown spec key": map[string]any{"session_id": "s", "provider": "local", "spec": map[string]any{"kind": "named", "name": "registered", "write_exceptions": []string{"**"}}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			resp := resolveVia(t, r, params)
-			if !resp.OK {
-				t.Fatalf("unknown wire field refused: %+v", resp.Error)
+			if resp.OK || resp.Error == nil || resp.Error.Code != ErrBadRequest {
+				t.Fatalf("unknown wire field = %+v, want E_BAD_REQUEST", resp)
 			}
 		})
 	}

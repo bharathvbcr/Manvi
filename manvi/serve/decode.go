@@ -41,6 +41,15 @@ func decodeParams(raw json.RawMessage, op string, into any, opts ...jsonv2.Optio
 	return nil
 }
 
+// decodeOptionalWireParams decodes one optional wire request parameter object
+// permissively, treating empty params as an empty JSON object `{}`.
+func decodeOptionalWireParams(raw json.RawMessage, into any, opts ...jsonv2.Options) error {
+	if len(raw) == 0 {
+		raw = json.RawMessage(`{}`)
+	}
+	return decodeWireParams(raw, into, opts...)
+}
+
 // decodeWireObject validates a bounded wire request JSON object and returns its
 // top-level members while ignoring unknown keys. Byte-size limits, UTF-8
 // validity, duplicate-key rejection, and trailing-token rejection are enforced.

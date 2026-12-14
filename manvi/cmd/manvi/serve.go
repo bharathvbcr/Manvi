@@ -99,6 +99,15 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 	posture := serve.PostureHost
 	workbenchDB := ""
 	legacyWorkbenchCRUD := false
+	memguardSocket := strings.TrimSpace(os.Getenv("MANVI_MEMGUARD_SOCKET"))
+	if memguardSocket != "" {
+		// The variable gets the same check as --memguard-socket: a relative
+		// path would dial whatever socket sits under the working directory.
+		if !filepath.IsAbs(memguardSocket) || strings.ContainsRune(memguardSocket, '\x00') {
+			return fmt.Errorf("MANVI_MEMGUARD_SOCKET needs an absolute unix socket path")
+		}
+		memguardSocket = filepath.Clean(memguardSocket)
+	}
 	// The socket flags are taken out first, so the loop below reads exactly the
 	// arguments it always has.
 	listenPath, attachPath, idleExit, args, err := takeSocketFlags(args)
@@ -151,6 +160,15 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 			workbenchDB = filepath.Clean(args[i])
 		case "--legacy-workbench-crud":
 			legacyWorkbenchCRUD = true
+		case "--memguard-socket":
+			if i+1 >= len(args) {
+				return fmt.Errorf("--memguard-socket needs an absolute unix socket path")
+			}
+			i++
+			if !filepath.IsAbs(args[i]) || strings.ContainsRune(args[i], '\x00') {
+				return fmt.Errorf("--memguard-socket needs an absolute unix socket path")
+			}
+			memguardSocket = filepath.Clean(args[i])
 		default:
 			return fmt.Errorf("unknown argument %q\n\n%s", args[i], serveUsage)
 		}
@@ -340,6 +358,9 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 		if err := managed.SetHarness(resolver); err != nil {
 			return err
 		}
+		if memguardSocket != "" {
+			managed.SetMemguardClient(serve.NewMemguardClient(memguardSocket, notes))
+		}
 		var creditAuth serve.RelayCreditAuthorizer
 		if posture == serve.PostureHost && hostRPC.BudgetAuthorityEnabled() {
 			creditAuth = serve.NewHostRelayCreditAuthorizer(hostRPC, 0)
@@ -385,6 +406,11 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 		}
 		modules = append(modules, serve.MaviModule{Managed: managed})
 	}
+	resourceSteward := serve.NewHostResourceSteward(serve.HostResourceConfig{})
+	resourceSteward.Start(ctx)
+	if managed != nil {
+		managed.SetResourceSteward(resourceSteward)
+	}
 	options := serve.Options{
 		HardRules:       hardRules,
 		HardRulesOrigin: string(hardOrigin),
@@ -397,6 +423,7 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 		Modules:         modules,
 		Diagnostics:     notes,
 		HostRPC:         hostRPC,
+		ResourceSteward: resourceSteward,
 	}
 	var closeOnce sync.Once
 	var runnersClosed bool
@@ -404,6 +431,7 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 		var closeErr error
 		closeOnce.Do(func() {
 			runnersClosed = true
+			resourceSteward.Stop()
 			if managed != nil {
 				closeErr = errors.Join(closeErr, managed.Close())
 			}

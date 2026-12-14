@@ -137,7 +137,7 @@ func (k *keychainFallback) source(a *anthropicaccount.Account) string {
 // named.
 func (k *keychainFallback) refuseInheritedBaseURL() error {
 	if base := strings.TrimSpace(k.getenv(anthropicBaseURLEnv)); base != "" {
-		return fmt.Errorf("the Anthropic key in the Keychain is not sent to %s=%s, which this environment set; unset it, or launch through 'anthropic-account exec --keep-base-url -- manvi …'", anthropicBaseURLEnv, base)
+		return fmt.Errorf("the Anthropic key in the Keychain is not sent to %s=%s, which this environment set; unset it, or launch through 'manvi account exec --keep-base-url -- manvi …'", anthropicBaseURLEnv, base)
 	}
 	return nil
 }

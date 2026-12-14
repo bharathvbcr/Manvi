@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/llm/transport"
 )
 
 // The chat-completions wire requires `content` on a role:"tool" message, so an
@@ -31,6 +32,21 @@ func TestAToolMessageAlwaysCarriesContent(t *testing.T) {
 		{"non-empty tool output", llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{
 			llm.ToolResultBlock{ToolCallID: "call_1", Content: []llm.ContentBlock{llm.TextBlock{Text: "out"}}},
 		}}, `[{"role":"tool","tool_call_id":"call_1","content":"out"}]`},
+		{"empty error tool output", llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{
+			llm.ToolResultBlock{ToolCallID: "call_1", IsError: true, Content: []llm.ContentBlock{llm.TextBlock{Text: ""}}},
+		}}, `[{"role":"tool","tool_call_id":"call_1","content":""}]`},
+		{"error tool output without content blocks", llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{
+			llm.ToolResultBlock{ToolCallID: "call_1", IsError: true},
+		}}, `[{"role":"tool","tool_call_id":"call_1","content":""}]`},
+		{"whitespace-only error tool output", llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{
+			llm.ToolResultBlock{ToolCallID: "call_1", IsError: true, Content: []llm.ContentBlock{llm.TextBlock{Text: "  \n\t"}}},
+		}}, `[{"role":"tool","tool_call_id":"call_1","content":"  \n\t"}]`},
+		{"non-empty error tool output", llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{
+			llm.ToolResultBlock{ToolCallID: "call_1", IsError: true, Content: []llm.ContentBlock{llm.TextBlock{Text: "permission denied"}}},
+		}}, `[{"role":"tool","tool_call_id":"call_1","content":"permission denied"}]`},
+		{"already-prefixed error tool output", llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{
+			llm.ToolResultBlock{ToolCallID: "call_1", IsError: true, Content: []llm.ContentBlock{llm.TextBlock{Text: "ERROR: permission denied"}}},
+		}}, `[{"role":"tool","tool_call_id":"call_1","content":"ERROR: permission denied"}]`},
 		{"assistant with only a call has no content", llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
 			llm.ToolCallBlock{ID: "call_1", Name: "t", Arguments: json.RawMessage(`{}`)},
 		}}, `[{"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"t","arguments":"{}"}}]}]`},
@@ -101,5 +117,130 @@ func TestAnAssistantTurnOfOnlyEmptyTextIsOmittedAndAnEmptyUserTurnIsRefused(t *t
 	}
 	if _, err := toWireMessages(llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: ""}}}, "xai"); err == nil {
 		t.Error("a user message with no content was accepted")
+	}
+}
+
+func TestToolErrorFormattingThroughStream(t *testing.T) {
+	cases := []struct {
+		name      string
+		formatter func(string) string
+		isError   bool
+		text      string
+		want      string
+	}{
+		{
+			name:    "default empty error is sent unchanged",
+			isError: true,
+			text:    "",
+			want:    `{"role":"tool","tool_call_id":"call_1","content":""}`,
+		},
+		{
+			name:    "default non-empty error is sent unchanged",
+			isError: true,
+			text:    "no such file",
+			want:    `{"role":"tool","tool_call_id":"call_1","content":"no such file"}`,
+		},
+		{
+			name:      "opt-in transport.FormatToolError marks an empty error",
+			formatter: transport.FormatToolError,
+			isError:   true,
+			text:      "",
+			want:      `{"role":"tool","tool_call_id":"call_1","content":"ERROR: (no output)"}`,
+		},
+		{
+			name:      "opt-in transport.FormatToolError marks a non-empty error",
+			formatter: transport.FormatToolError,
+			isError:   true,
+			text:      "no such file",
+			want:      `{"role":"tool","tool_call_id":"call_1","content":"ERROR: no such file"}`,
+		},
+		{
+			name: "custom formatter overrides error result",
+			formatter: func(s string) string {
+				if s == "" {
+					return "[TOOL_ERROR] empty"
+				}
+				return "[TOOL_ERROR] " + s
+			},
+			isError: true,
+			text:    "boom",
+			want:    `{"role":"tool","tool_call_id":"call_1","content":"[TOOL_ERROR] boom"}`,
+		},
+		{
+			name: "custom formatter overrides empty error result",
+			formatter: func(s string) string {
+				if s == "" {
+					return "[TOOL_ERROR] empty"
+				}
+				return "[TOOL_ERROR] " + s
+			},
+			isError: true,
+			text:    "",
+			want:    `{"role":"tool","tool_call_id":"call_1","content":"[TOOL_ERROR] empty"}`,
+		},
+		{
+			name: "custom formatter leaves non-error result untouched",
+			formatter: func(s string) string {
+				return "[TOOL_ERROR] " + s
+			},
+			isError: false,
+			text:    "ok",
+			want:    `{"role":"tool","tool_call_id":"call_1","content":"ok"}`,
+		},
+		{
+			name: "custom formatter leaves empty non-error result untouched",
+			formatter: func(s string) string {
+				return "[TOOL_ERROR] " + s
+			},
+			isError: false,
+			text:    "",
+			want:    `{"role":"tool","tool_call_id":"call_1","content":""}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var body string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				raw, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+				body = string(raw)
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))
+			}))
+			defer server.Close()
+
+			adapter := New(Options{
+				Name:            "test-provider",
+				BaseURL:         server.URL,
+				Validate:        func(llm.Request) error { return nil },
+				Header:          func() (http.Header, error) { return http.Header{}, nil },
+				FormatToolError: tc.formatter,
+			})
+			stream, err := adapter.Stream(context.Background(), llm.Request{Model: "m", Messages: []llm.Message{
+				{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "run"}}},
+				{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.ToolCallBlock{ID: "call_1", Name: "run_cmd", Arguments: json.RawMessage(`{}`)}}},
+				{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.ToolResultBlock{
+					ToolCallID: "call_1",
+					IsError:    tc.isError,
+					Content:    []llm.ContentBlock{llm.TextBlock{Text: tc.text}},
+				}}},
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for {
+				if _, err := stream.Next(); err != nil {
+					break
+				}
+			}
+			_ = stream.Close()
+
+			if strings.Contains(body, `"is_error"`) {
+				t.Errorf("non-standard is_error field sent on wire:\n%s", body)
+			}
+			if !strings.Contains(body, tc.want) {
+				t.Errorf("request body missing %s:\n%s", tc.want, body)
+			}
+		})
 	}
 }

@@ -128,6 +128,12 @@ type Options struct {
 	// ToolModeTextFallback is only honored when TextToolFallback is true, so
 	// hosted providers with TextToolFallback: false always send native wire tools.
 	ResolveToolMode func(ctx context.Context, req llm.Request) ToolMode
+	// FormatToolError formats the content of a failed tool result (IsError: true)
+	// for the OpenAI-compatible role:"tool" wire message, which has no native
+	// is_error field. Nil (the default) sends the result text unchanged;
+	// transport.FormatToolError is available for hosts that want the "ERROR: "
+	// marker the Gemini wire carries.
+	FormatToolError func(string) string
 	// HeaderTimeout bounds the wait for response headers: zero keeps the
 	// transport's default for the endpoint (see transport.Client) unless
 	// StallTimeout is negative (which disables both), and negative disables
@@ -422,7 +428,7 @@ func (a *Adapter) buildRequestWithMode(req llm.Request, mode ToolMode) (*wireReq
 		out.Messages = append(out.Messages, wireMessage{Role: "system", Content: system})
 	}
 	for i, msg := range req.Messages {
-		converted, err := toWireMessages(msg, a.opts.Name)
+		converted, err := toWireMessagesWithErrorFormatter(msg, a.opts.Name, a.opts.FormatToolError)
 		if err != nil {
 			return nil, fmt.Errorf("%s: message %d: %w", a.opts.Name, i, err)
 		}
@@ -489,6 +495,10 @@ func compactSchemaJSON(raw json.RawMessage) string {
 // requires one message per result, each naming its call id. Flattening them
 // into a single message would pair every result with the first call.
 func toWireMessages(msg llm.Message, name string) ([]wireMessage, error) {
+	return toWireMessagesWithErrorFormatter(msg, name, nil)
+}
+
+func toWireMessagesWithErrorFormatter(msg llm.Message, name string, formatToolError func(string) string) ([]wireMessage, error) {
 	var results []wireMessage
 	primary := wireMessage{Role: string(msg.Role)}
 	var text strings.Builder
@@ -526,8 +536,12 @@ func toWireMessages(msg llm.Message, name string) ([]wireMessage, error) {
 					return nil, fmt.Errorf("this adapter cannot send non-text tool result content (%T)", inner)
 				}
 			}
+			content := body.String()
+			if b.IsError && formatToolError != nil {
+				content = formatToolError(content)
+			}
 			results = append(results, wireMessage{
-				Role: "tool", ToolCallID: string(b.ToolCallID), Content: body.String(),
+				Role: "tool", ToolCallID: string(b.ToolCallID), Content: content,
 			})
 		default:
 			return nil, fmt.Errorf("cannot send a %s block", block.Kind())

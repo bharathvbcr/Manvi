@@ -14,7 +14,10 @@ None of the workflows below has been run on GitHub yet. They are validated with 
 | `manvi-desktop-<tag>-darwin-amd64`, `-darwin-arm64` | Desktop broker (Rust). Signed with a Developer ID certificate and notarized. |
 | `manvi-desktop-<tag>-linux-amd64`, `-linux-arm64` | Desktop broker (Rust, musl). |
 | `manvi-desktop-<tag>-windows-amd64.exe` | Desktop broker (Rust). Not Authenticode-signed. |
-| `<binary>.sbom.cdx.json` | One CycloneDX 1.5 SBOM per binary (`manvi` and `manvi-desktop`). |
+| `anthropic-account-<tag>-darwin-amd64`, `-darwin-arm64` | Multi-account launcher (pure Go, `CGO_ENABLED=0`). Signed with a Developer ID certificate and notarized. |
+| `anthropic-account-<tag>-linux-amd64`, `-linux-arm64` | Multi-account launcher (pure Go, `CGO_ENABLED=0`, static). |
+| `anthropic-account-<tag>-windows-amd64.exe` | Multi-account launcher (pure Go, `CGO_ENABLED=0`). `--credential-fd` returns `"not supported on this platform"`. Not Authenticode-signed. |
+| `<binary>.sbom.cdx.json` | One CycloneDX 1.5 SBOM per binary (`manvi`, `manvi-desktop`, and `anthropic-account`). |
 | `SHA256SUMS` | SHA-256 of every binary and every SBOM, for `shasum -c`. |
 | `PROVENANCE.json` | Commit, run, verify run, Waylode and Vani compatibility runs, module pins, toolchain (Go, Rust, Node), digests. A record, not a signature. |
 
@@ -26,7 +29,7 @@ This cross-repository dispatch requires a repository secret `MANVI_CONSUMER_DISP
 
 ### Windows
 
-The Go tree builds for `GOOS=windows` with `CGO_ENABLED=0` (checked with `go build ./cmd/manvi`; `verify.yml` also tests it on `windows-latest`). With cgo it does not: gusset supports only unix targets and fails a Windows build with a named error (`gusset/docs/platforms.md`), and the Go runtime's own cgo needs a MinGW toolchain this repository does not provide. So the Windows binary is the `CGO_ENABLED=0` build, with no Gusset engine linked. Policy decisions never use the engine on any platform (Go's fnmatch is the one matcher), so what Windows lacks is the engine's boundary self-check (`gusset-check`); the job runs `manvi version` instead. The release notes and the binary's SBOM (`manvi:gusset-engine: not linked`) say so. There is no Windows arm64 build.
+The Go tree builds for `GOOS=windows` with `CGO_ENABLED=0` (checked with `go build ./cmd/manvi` and `go build ./cmd/anthropic-account`; `verify.yml` also tests it on `windows-latest`). With cgo it does not: gusset supports only unix targets and fails a Windows build with a named error (`gusset/docs/platforms.md`), and the Go runtime's own cgo needs a MinGW toolchain this repository does not provide. So the Windows `manvi` binary is the `CGO_ENABLED=0` build, with no Gusset engine linked. Policy decisions never use the engine on any platform (Go's fnmatch is the one matcher), so what Windows lacks is the engine's boundary self-check (`gusset-check`); the job runs `manvi version` instead. The release notes and the binary's SBOM (`manvi:gusset-engine: not linked`) say so. On Windows, `anthropic-account --credential-fd` returns `"not supported on this platform"` (`manvi/anthropicaccount/fdpipe_other.go`), because inheritable credential pipes are Unix-only. There is no Windows arm64 build.
 
 ### SBOM
 

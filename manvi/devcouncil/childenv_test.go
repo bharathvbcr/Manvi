@@ -75,3 +75,107 @@ func TestTheShellAllowlistNamesNoProviderCredential(t *testing.T) {
 		}
 	}
 }
+
+func TestSanitizedEnvPreservesWaylodeLeaseShimOnPATH(t *testing.T) {
+	shimDir := filepath.Join(t.TempDir(), "lease-bin")
+	// leaseShimDir only adds a directory that exists.
+	if err := os.Mkdir(shimDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("WAYLODE_LEASE_BIN", shimDir)
+	t.Setenv("PATH", "/usr/bin"+string(os.PathListSeparator)+"/bin")
+	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-should-not-leak")
+
+	env := sanitizedEnv("/tmp")
+	var gotPath, gotLeaseBin string
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "PATH=") {
+			gotPath = strings.TrimPrefix(kv, "PATH=")
+		}
+		if strings.HasPrefix(kv, "WAYLODE_LEASE_BIN=") {
+			gotLeaseBin = strings.TrimPrefix(kv, "WAYLODE_LEASE_BIN=")
+		}
+		if strings.HasPrefix(kv, "ANTHROPIC_API_KEY=") {
+			t.Fatalf("credential leaked into sanitizedEnv: %s", kv)
+		}
+	}
+	if gotLeaseBin != shimDir {
+		t.Fatalf("WAYLODE_LEASE_BIN = %q, want %q", gotLeaseBin, shimDir)
+	}
+	parts := filepath.SplitList(gotPath)
+	if len(parts) == 0 || parts[0] != shimDir {
+		t.Fatalf("PATH = %q, want %q prepended first", gotPath, shimDir)
+	}
+
+	// If shimDir is already on PATH, sanitizedEnv must preserve it without duplicating it.
+	t.Setenv("PATH", shimDir+string(os.PathListSeparator)+"/usr/bin")
+	env2 := sanitizedEnv("/tmp")
+	for _, kv := range env2 {
+		if strings.HasPrefix(kv, "PATH=") {
+			got := strings.TrimPrefix(kv, "PATH=")
+			if strings.Count(got, shimDir) != 1 {
+				t.Fatalf("PATH duplicated shimDir: %q", got)
+			}
+		}
+	}
+}
+
+// TestSanitizedEnvRefusesALeaseShimDirectoryTheAgentCouldControl pins that the
+// lease-shim directory is the only PATH entry sanitizedEnv adds, and only when
+// it is an absolute, existing directory outside the repository the command runs
+// in. Each refused value would otherwise let a file in the agent-writable tree,
+// or an arbitrary extra directory, decide what a bare command name runs.
+func TestSanitizedEnvRefusesALeaseShimDirectoryTheAgentCouldControl(t *testing.T) {
+	root := t.TempDir()
+	inside := filepath.Join(root, "bin")
+	if err := os.Mkdir(inside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	outside := t.TempDir()
+	base := "/usr/bin" + string(os.PathListSeparator) + "/bin"
+	pathOf := func(env []string) string {
+		for _, kv := range env {
+			if strings.HasPrefix(kv, "PATH=") {
+				return strings.TrimPrefix(kv, "PATH=")
+			}
+		}
+		return ""
+	}
+	for _, tc := range []struct {
+		name, value string
+	}{
+		{"relative", "bin"},
+		{"dot", "."},
+		{"two entries", outside + string(os.PathListSeparator) + inside},
+		{"missing", filepath.Join(outside, "absent")},
+		{"a file, not a directory", filepath.Join(outside, "file")},
+		{"inside the repository", inside},
+		{"the repository itself", root},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.name == "a file, not a directory" {
+				if err := os.WriteFile(tc.value, []byte("x"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Setenv("PATH", base)
+			t.Setenv("WAYLODE_LEASE_BIN", tc.value)
+			t.Setenv("GITPULSE_LEASE_BIN", "")
+			if got := pathOf(sanitizedEnv(root)); got != base {
+				t.Fatalf("PATH = %q, want the allowlisted PATH %q unchanged", got, base)
+			}
+		})
+	}
+	t.Run("legacy GITPULSE_LEASE_BIN is held to the same rule", func(t *testing.T) {
+		t.Setenv("PATH", base)
+		t.Setenv("WAYLODE_LEASE_BIN", "")
+		t.Setenv("GITPULSE_LEASE_BIN", inside)
+		if got := pathOf(sanitizedEnv(root)); got != base {
+			t.Fatalf("PATH = %q, want %q unchanged", got, base)
+		}
+		t.Setenv("GITPULSE_LEASE_BIN", outside)
+		if got := pathOf(sanitizedEnv(root)); got != outside+string(os.PathListSeparator)+base {
+			t.Fatalf("PATH = %q, want %q prepended to %q", got, outside, base)
+		}
+	})
+}

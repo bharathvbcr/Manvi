@@ -60,3 +60,17 @@ if [[ -n "${desktop_artifact:-}" ]]; then
   test -s "$desktop_sbom"
   echo "wrote ${desktop_sbom#"$root"/}"
 fi
+
+if [[ -n "${account_artifact:-}" ]]; then
+  account_binary="$root/dist/${account_artifact}"
+  test -s "$account_binary" || { echo "no binary at $account_binary" >&2; exit 1; }
+  account_sbom="${account_binary}.sbom.cdx.json"
+  go -C manvi run ./cmd/sbomgen \
+    -name anthropic-account \
+    -binary "$account_binary" \
+    -tag "$RELEASE_TAG" \
+    -pins "$root/scripts/module-pins.txt" \
+    -o "$account_sbom"
+  test -s "$account_sbom"
+  echo "wrote ${account_sbom#"$root"/}"
+fi

@@ -35,18 +35,23 @@ type SupervisorConfig struct {
 	StallLimit   int
 	BudgetGroup  string
 	Pool         *BudgetPool
+	Steward      *HostResourceSteward
 	Cancel       context.CancelFunc
 }
 
-// SupervisorTelemetry is the structured progress, repeat, step, and cost state
-// reported to GitPulse in ManagedContinueResult and Mavi poll responses.
+// SupervisorTelemetry is the structured progress, repeat, step, cost, and host
+// resource state reported to GitPulse in ManagedContinueResult and Mavi poll
+// responses.
 type SupervisorTelemetry struct {
-	Stalled          bool    `json:"stalled,omitempty"`
-	NoProgressSteps  int     `json:"no_progress_steps,omitempty"`
-	Repeated         bool    `json:"repeated,omitempty"`
-	TruncatedBySteps bool    `json:"truncated_by_steps,omitempty"`
-	CostUSD          float64 `json:"cost_usd,omitempty"`
-	BudgetExceeded   bool    `json:"budget_exceeded,omitempty"`
+	Stalled            bool         `json:"stalled,omitempty"`
+	NoProgressSteps    int          `json:"no_progress_steps,omitempty"`
+	Repeated           bool         `json:"repeated,omitempty"`
+	TruncatedBySteps   bool         `json:"truncated_by_steps,omitempty"`
+	CostUSD            float64      `json:"cost_usd,omitempty"`
+	BudgetExceeded     bool         `json:"budget_exceeded,omitempty"`
+	ResourceTier       ResourceTier `json:"resource_tier,omitempty"`
+	ResourceDirectives []string     `json:"resource_directives,omitempty"`
+	ResourceHint       string       `json:"resource_hint,omitempty"`
 }
 
 // defaultMutatingTools names provider CLI tools that can mutate repository or
@@ -127,14 +132,24 @@ func (s *supervisedSession) resetTurn() {
 	s.steps = 0
 }
 
-// Snapshot returns a thread-safe copy of the session's current telemetry.
+// Snapshot returns a thread-safe copy of the session's current telemetry,
+// including the embedded host resource steward's current tier and active
+// directive codes when configured.
 func (s *supervisedSession) Snapshot() SupervisorTelemetry {
 	if s == nil {
 		return SupervisorTelemetry{}
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.telemetry
+	snap := s.telemetry
+	steward := s.cfg.Steward
+	s.mu.Unlock()
+	if steward != nil {
+		dirs := steward.Directives()
+		snap.ResourceTier = dirs.Tier
+		snap.ResourceDirectives = dirs.Codes
+		snap.ResourceHint = dirs.Hint
+	}
+	return snap
 }
 
 // Next reads the next event from the wrapped ManagedSession and inspects it

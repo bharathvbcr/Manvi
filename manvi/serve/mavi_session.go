@@ -93,16 +93,19 @@ type MaviApprovalRequest struct {
 
 // MaviPollResult returns buffered events, liveness, and supervisor telemetry.
 type MaviPollResult struct {
-	Events           []MaviEvent           `json:"events"`
-	Pending          []MaviApprovalRequest `json:"pending,omitempty"`
-	Ended            bool                  `json:"ended"`
-	ExitError        string                `json:"exit_error,omitempty"`
-	Stalled          bool                  `json:"stalled,omitempty"`
-	NoProgressSteps  int                   `json:"no_progress_steps,omitempty"`
-	Repeated         bool                  `json:"repeated,omitempty"`
-	TruncatedBySteps bool                  `json:"truncated_by_steps,omitempty"`
-	CostUSD          float64               `json:"cost_usd,omitempty"`
-	BudgetExceeded   bool                  `json:"budget_exceeded,omitempty"`
+	Events             []MaviEvent           `json:"events"`
+	Pending            []MaviApprovalRequest `json:"pending,omitempty"`
+	Ended              bool                  `json:"ended"`
+	ExitError          string                `json:"exit_error,omitempty"`
+	Stalled            bool                  `json:"stalled,omitempty"`
+	NoProgressSteps    int                   `json:"no_progress_steps,omitempty"`
+	Repeated           bool                  `json:"repeated,omitempty"`
+	TruncatedBySteps   bool                  `json:"truncated_by_steps,omitempty"`
+	CostUSD            float64               `json:"cost_usd,omitempty"`
+	BudgetExceeded     bool                  `json:"budget_exceeded,omitempty"`
+	ResourceTier       ResourceTier          `json:"resource_tier,omitempty"`
+	ResourceDirectives []string              `json:"resource_directives,omitempty"`
+	ResourceHint       string                `json:"resource_hint,omitempty"`
 }
 
 // MaviFingerprintParams requests a read-only worktree fingerprint for dir.
@@ -216,6 +219,9 @@ func (r *ManagedRunner) MaviStart(ctx context.Context, raw json.RawMessage) (Mav
 			return MaviStartResult{}, err
 		}
 	}
+	if err := r.checkResourceAdmission(); err != nil {
+		return MaviStartResult{}, err
+	}
 
 	r.mu.Lock()
 	if r.closed {
@@ -264,6 +270,7 @@ func (r *ManagedRunner) MaviStart(ctx context.Context, raw json.RawMessage) (Mav
 		StallLimit:   in.StallLimit,
 		BudgetGroup:  in.BudgetGroup,
 		Pool:         r.budgetPool(),
+		Steward:      r.ResourceSteward(),
 		Cancel:       cancel,
 	})
 	if in.BudgetGroup != "" {
@@ -509,16 +516,19 @@ func (r *ManagedRunner) MaviPoll(ctx context.Context, raw json.RawMessage) (Mavi
 	}
 	snap := entry.provider.Snapshot()
 	return MaviPollResult{
-		Events:           events,
-		Pending:          pending,
-		Ended:            ended,
-		ExitError:        exitErr,
-		Stalled:          snap.Stalled,
-		NoProgressSteps:  snap.NoProgressSteps,
-		Repeated:         snap.Repeated,
-		TruncatedBySteps: snap.TruncatedBySteps,
-		CostUSD:          snap.CostUSD,
-		BudgetExceeded:   snap.BudgetExceeded,
+		Events:             events,
+		Pending:            pending,
+		Ended:              ended,
+		ExitError:          exitErr,
+		Stalled:            snap.Stalled,
+		NoProgressSteps:    snap.NoProgressSteps,
+		Repeated:           snap.Repeated,
+		TruncatedBySteps:   snap.TruncatedBySteps,
+		CostUSD:            snap.CostUSD,
+		BudgetExceeded:     snap.BudgetExceeded,
+		ResourceTier:       snap.ResourceTier,
+		ResourceDirectives: snap.ResourceDirectives,
+		ResourceHint:       snap.ResourceHint,
 	}, nil
 }
 
@@ -659,6 +669,10 @@ func (m MaviModule) Configure(r *Router) error {
 		"turn_and_budget_caps",
 		"mavi_session",
 		"mavi_fingerprint",
+	}
+	if steward := m.Managed.ResourceSteward(); steward != nil {
+		r.managedCapabilities = append(r.managedCapabilities, "host_resource_steward")
+		r.resourceSteward = steward
 	}
 	return registerMaviOps(r, m.Managed)
 }

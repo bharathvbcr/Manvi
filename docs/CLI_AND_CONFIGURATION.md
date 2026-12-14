@@ -22,6 +22,7 @@ This document provides a complete reference for MANVI's command-line interface, 
 | **Native Tools List** | `manvi tools [--json]` | List all 58 native tools (57 in a repository with no skills) with a read/write class and a one-sentence description. `--json` prints the same list as one JSON array of `{"name": string, "class": "read"\|"write", "description": string}` objects, in the table's order, and exits 0. Any other argument is refused with exit 1. |
 | **Direct Tool Execution** | `manvi tool NAME [--json ARGS]` | Execute a native tool directly over the same dispatch path an agent takes. |
 | **Provider Detection** | `manvi providers` | List supported LLM providers and detect present API keys/credentials in environment. |
+| **Anthropic Account Selector** | `manvi account <which\|list\|doctor\|exec\|version>` | Select an Anthropic account from `~/.anthropic-accounts`, verify Keychain credentials, or exec a command with its Keychain key. The standalone `anthropic-account` binary runs the same code. |
 | **Sub-agent Roles** | `manvi agents` | Show each sub-agent role, the tier it runs on, and the model that tier resolves to for the default provider (role → tier → model). |
 | **Hosted Spend** | `manvi budget` | Show hosted provider spend (settled, retained, in flight, daily, per-run, and per-provider totals) against `MANVI_BUDGET_DAILY_USD`, `MANVI_BUDGET_RUN_USD`, and `MANVI_ANTHROPIC_BUDGET_USD`. With any spend cap set, every hosted request (`anthropic`, `gemini`, `xai`) from any project or session draws on one shared ledger, local models remain explicitly zero-cost, and a request whose worst-case cost would pass an active cap is refused before it is sent. The ledger defaults to `<user config dir>/manvi/budget/anthropic.json`; set `MANVI_BUDGET_LEDGER` (or legacy `MANVI_ANTHROPIC_BUDGET_LEDGER`) to an absolute path to move it. Managed Claude agents started by `manvi serve` never inherit `ANTHROPIC_API_KEY`, cap or no cap (see [Child processes](#child-processes)), so spend they could make on it never bypasses the ledger. `manvi budget reconcile` moves attempts left in flight by an exited process into retained spend (still counted against the limit); every reservation does the same before it is admitted. |
 | **Tier Profile** | `manvi tiers` | Print the model and effort each tier runs at — `advisor`, `main`, `heavy`, `lite`, `basic` — the setting and layer each value came from, and the effort ceiling each tier inherits. Runs the same check a session runs at startup, prints the table either way, and exits 1 on a profile a session would refuse. See [Tier profile](#tier-profile). |
@@ -198,7 +199,7 @@ held in the harness's credential store ahead of the environment outranks all of 
 
 | Variable | Provider | Notes |
 |---|---|---|
-| `ANTHROPIC_API_KEY` | `anthropic` | On macOS, when no Anthropic key is in the environment and `~/.anthropic-accounts` exists, manvi reads the key `anthropic-account` keeps in the Keychain (`anthropic-api-key-<name>`) for the account `anthropic-account exec` would choose from the working directory: `ANTHROPIC_ACCOUNT`, then a `.anthropic-account` marker, then the registry's first line; the second listed account is the fallback organisation. The workspace is that account's registry line, never `ANTHROPIC_WORKSPACE_ID`. The key is not sent when `ANTHROPIC_BASE_URL` is set, and a read that takes over 10 s (a locked Keychain) fails. `providers` and `doctor` check the item's presence without reading it. A key in the environment always wins. `MANVI_KEYCHAIN=off` turns the Keychain read off. |
+| `ANTHROPIC_API_KEY` | `anthropic` | On macOS, when no Anthropic key is in the environment and `~/.anthropic-accounts` exists, manvi reads the key `manvi account` (or the standalone `anthropic-account`, the same code) keeps in the Keychain (`anthropic-api-key-<name>`) for the account `manvi account exec` would choose from the working directory: `ANTHROPIC_ACCOUNT`, then a `.anthropic-account` marker, then the registry's first line; the second listed account is the fallback organisation. The workspace is that account's registry line, never `ANTHROPIC_WORKSPACE_ID`. The key is not sent when `ANTHROPIC_BASE_URL` is set, and a read that takes over 10 s (a locked Keychain) fails. `providers` and `doctor` check the item's presence without reading it. A key in the environment always wins. `MANVI_KEYCHAIN=off` turns the Keychain read off. |
 | `XAI_API_KEY`, `GROK_API_KEY` | `xai` | In that order. |
 | `GEMINI_API_KEY`, `GOOGLE_API_KEY` | `gemini` | In that order. A Google Cloud console API key; the same `x-goog-api-key` header either way. |
 | `LOCAL_API_KEY`, `OPENAI_API_KEY` | `local` | Optional: a local server that checks no key needs none. `OPENAI_API_KEY` is honoured only for a base URL on this machine, so a key set for another vendor's service is never sent to an arbitrary host. |
@@ -222,6 +223,7 @@ held in the harness's credential store ahead of the environment outranks all of 
 | `ANTHROPIC_WORKSPACE_ID` | Workspace an `anthropic` API key that is not scoped to one acts in (`wrkspc_...`), sent as the `anthropic-workspace-id` header. Unset or blank sends no header. A value that is not letters, digits, `_` and `-`, or is too long, refuses to build the provider, naming the variable, and `manvi providers` reports the key as misconfigured. |
 | `ANTHROPIC_API_KEY_FALLBACK` | A second `anthropic` key, from a different Console organisation. Credit belongs to an organisation and cannot be pooled, so this is how a second funded organisation is used. When the primary key's request is refused with a 400 `invalid_request_error` saying the credit balance is too low, that same request is sent once on this key, and every later request in the process goes straight to it. Nothing else fails over: not a rate limit (429), a spend limit you set (also a 400, with a different message), a 402, a 404 workspace or a 5xx, and never an error that arrives inside a stream the API already accepted, so no tool call or partial response is ever replayed. `manvi run` and `manvi probe` print a line naming the variable when the switch happens; the TUI and `manvi serve` do not surface it yet. `manvi providers` and `manvi doctor` report the key's source and length beneath the `anthropic` row, never its value. Unset means no failover. |
 | `ANTHROPIC_WORKSPACE_ID_FALLBACK` | Workspace the fallback key acts in, under the same rules as `ANTHROPIC_WORKSPACE_ID`. It is the fallback's own: the primary's workspace belongs to the primary's organisation and is a 404 `Workspace not found` under any other key. Set without `ANTHROPIC_API_KEY_FALLBACK`, it is reported as misconfigured. |
+| `MANVI_MEMGUARD_SOCKET` | Absolute Unix domain socket path of a local `memguard` memory-pressure daemon for `manvi serve` (the `--memguard-socket` flag overrides it). Unset, and no flag, means no client is started and nothing changes. When set, `manvi serve` connects in the background with bounded reconnects; while connected, new managed runs are refused with retryable `E_BUSY` under warning or critical memory pressure or hot swap, active managed process groups are registered with the daemon, and a `pre_terminate` notice cancels that run with the reason recorded. Disconnected or unreachable, admission is not gated. A relative path is refused at startup. |
 | `MANVI_LABS_PROXY_SOCKET` | Absolute local Unix domain socket path for the `labs-vm` metered Bedrock proxy (`waylode-bedrock-proxy`). Unset defaults to `/run/waylode-bedrock-proxy/proxy.sock`. Network URLs, relative paths, and non-socket paths are refused so `labs-vm` only runs inside a sandboxed Waylode Labs VM. |
 
 **Binaries.** Each names a path and is used as given when set; it is never second-guessed.
@@ -284,6 +286,15 @@ is still honoured, because naming a root is a deliberate act.
 | `DC_VERIFY_LEAN_KERNEL` | DevCouncil's switch for the Lean kernel check, read here only to size the `dcverify` deadline. `auto` or `require` (any case; the only values `dcverify` accepts, and it fails closed on anything else, `1` and `true` included) raises the default deadline from 30s to the Lean step plus 60s, and at least 240s, so the kernel replay is not cut off. Any other value, or unset, leaves 30s. An explicit timeout always wins. |
 | `DC_LEAN_KERNEL_TIMEOUT_MS` | The Lean step in that sum, in milliseconds, clamped to 50..600000. Unset or not a whole number means 180000. Read only when `DC_VERIFY_LEAN_KERNEL` is on. |
 
+**Agent commands: lease shims and forge-route offload.** Read when `devcouncil_exec_command` runs a command the agent wrote (`manvi/devcouncil/exec_tools.go`, `manvi/devcouncil/forge_offload.go`). Neither widens what a command can reach by default.
+
+| Variable | Effect |
+|---|---|
+| `WAYLODE_LEASE_BIN` | Set by Waylode to its build-lease shim directory (`go`, `cargo` wrappers that take a build slot). It is passed to the command and, when it is an absolute path to an existing directory outside the repository the command runs in, and a single `PATH` entry, that one directory is put first on the command's `PATH` (once; not duplicated if already present). Any other value is passed through as text but adds nothing to `PATH`: a relative or in-repository directory would let a file the agent wrote shadow a real program. `WAYLODE_LEASE_HELD`, `GITPULSE_LEASE_HELD` and `CARGO_SLOT_HELD` are nested-lease markers passed through unchanged. |
+| `GITPULSE_LEASE_BIN` | Legacy name for `WAYLODE_LEASE_BIN` during the rename, read only when `WAYLODE_LEASE_BIN` is unset or empty, under the same rules. |
+| `MANVI_FORGE_OFFLOAD` | Opt-in for sending heavy build and test commands (`go test`, `cargo test`/`clippy`, `verify.sh`, `ci-local`) to the `forge-route` offload router instead of running them locally. Off unless set to `1`, `true`, `on` or `yes`. An offloaded command runs on the executor `forge-route` chooses, outside this process's containment; only the command gate and redirect checks that precede it apply. When `forge-route` cannot start, or exits 78 (its "run it locally" answer), the command runs locally under containment; any other exit is the command's result and nothing is rerun. |
+| `MANVI_FORGE_ROUTE_BIN` | Absolute path of the `forge-route` binary, read only when `MANVI_FORGE_OFFLOAD` is on. `PATH` is never searched: unset, relative, or inside the repository means no offload. `forge-route` receives the command's sanitized environment plus the non-secret routing names on `forgeRouteEnvAllowlist` (`FORGE_HOST`, `FORGE_ACCOUNT`, `FORGE_SCHED_*`, `FORGE_ROUTE_*`, `CLAUDE_CONFIG_DIR`). |
+
 **Claude sandbox (isolation tiers).** Read when Manvi launches Claude Code as a coding agent (`codingagent/claude.go`). All of them are opt-in: with none set, Claude is launched exactly as before and reported as uncontained.
 
 | Variable | Effect |
@@ -340,7 +351,7 @@ host that will not put the key in the environment at all uses credential fd v1:
 one JSON object (`{"ANTHROPIC_API_KEY":"..."}`, at most 16 KiB) on an inherited
 pipe descriptor named by `MANVI_CREDENTIAL_FD`; Manvi reads it once at start,
 keeps it in memory only, and exits non-zero without echoing it if it is malformed.
-`anthropic-account exec --no-fallback --credential-fd -- manvi ...` does this.
+`manvi account exec --no-fallback --credential-fd -- manvi ...` (or `anthropic-account exec ...`, the same code) does this.
 `manvi/childenv` owns the rule, and `TestNoChildInheritsThisProcessEnvironment`
 fails on any production spawn site that does not assign an environment, or that
 reads `os.Environ()` outside that package.
@@ -348,7 +359,9 @@ reads `os.Environ()` outside that package.
 - A command the agent runs, and an MCP server it starts, receive only the names on
   an allowlist: `childEnvAllowlist` (`manvi/devcouncil/exec_tools.go`, for
   commands) and `baseEnvAllowlist` (`manvi/mcp/client.go`, for MCP servers, plus
-  the names a server's own manifest declares in `EnvPassthrough`).
+  the names a server's own manifest declares in `EnvPassthrough`). An opted-in
+  `forge-route` offload gets the command allowlist plus `forgeRouteEnvAllowlist`
+  (`manvi/devcouncil/forge_offload.go`), which names routing settings only.
 - Git — every git child of `manvi serve`, of the bootstrap and of the agent's git
   tools — receives only the names on `gitAllowlist` (`manvi/childenv/childenv.go`):
   program lookup, home and configuration, locale, temp, commit identity, the SSH
@@ -743,7 +756,7 @@ or by listing it in MANVI_MCP_TRUST. Read the command above before you do: autho
 <!-- BEGIN GENERATED: repo-auto-preparation -->
 Commands that keep state prepare the repository in which they run, so there is no separate init step: the bare `manvi` face, `tui`, `lease list|acquire|release`, `allow`, `tool`, `watch`, `run`, `reflect`, `map build|rebuild`, and `acp`.
 
-Every other command leaves the working tree exactly as it found it: `doctor`, `gusset-check`, `flags`, `check`, `tools`, `providers`, `agents`, `budget`, `tiers`, `local`, `use`/`global`, `pull`, `push`, `issues`, `map status`, `probe`, `serve`, `logo`, `logs`, `version`, `help`, `<command> --help`, an unknown command, and a missing or unknown subcommand. An agent can probe a checkout with any of them without dirtying it.
+Every other command leaves the working tree exactly as it found it: `doctor`, `gusset-check`, `flags`, `check`, `tools`, `providers`, `account`, `agents`, `budget`, `tiers`, `local`, `use`/`global`, `pull`, `push`, `issues`, `map status`, `probe`, `serve`, `logo`, `logs`, `version`, `help`, `<command> --help`, an unknown command, and a missing or unknown subcommand. An agent can probe a checkout with any of them without dirtying it.
 <!-- END GENERATED: repo-auto-preparation -->
 
 | Step | Behavior |
