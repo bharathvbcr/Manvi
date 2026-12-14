@@ -39,6 +39,9 @@ const (
 	QueryPreview   devmap.QueryKind = "preview"
 	QueryAccess    devmap.QueryKind = "access"
 	QueryWriters   devmap.QueryKind = "writers"
+	// QueryClones reports duplicated symbol bodies, optionally only the
+	// groups holding a symbol from one repository-relative file.
+	QueryClones devmap.QueryKind = "clones"
 
 	DefaultMaxOutputBytes  = 1 << 20
 	DefaultMaxStderrBytes  = 32 << 10
@@ -111,7 +114,7 @@ func IsExtendedKind(kind devmap.QueryKind) bool {
 	switch kind {
 	case QueryBlast, QuerySuspects, QuerySkeleton, QueryLiterals,
 		QueryDocDrift, QueryRoutes, QueryAPIImpact, QueryCypher, QueryPreview,
-		QueryAccess, QueryWriters:
+		QueryAccess, QueryWriters, QueryClones:
 		return true
 	default:
 		return false
@@ -217,6 +220,12 @@ func Validate(in Query, bounds Bounds) (Query, error) {
 		}
 		if q.Since == "" {
 			return Query{}, errors.New("suspects requires since")
+		}
+	case QueryClones:
+		// file is an optional path filter; a clones answer without one
+		// covers the whole repository.
+		if q.File == "" {
+			q.File = q.Query
 		}
 	case QuerySkeleton:
 		if q.File == "" {
@@ -354,6 +363,15 @@ func Args(root string, q Query) []string {
 			args = append(args, "--limit", strconv.Itoa(q.Limit))
 		}
 		return append(args, q.Query)
+	case QueryClones:
+		args := append([]string{"clones"}, base...)
+		if q.Budget > 0 {
+			args = append(args, "--budget", strconv.Itoa(q.Budget))
+		}
+		if q.File != "" {
+			args = append(args, "--path", q.File)
+		}
+		return args
 	case QueryWriters:
 		args := append([]string{"writers"}, base...)
 		if q.Depth > 0 {
@@ -640,7 +658,7 @@ func Run(ctx context.Context, client *devmap.Client, q Query) (devmap.AdvancedRe
 	if len(args) == 0 {
 		return devmap.AdvancedResult{}, fmt.Errorf("unsupported extended devmap kind %q", q.Kind)
 	}
-	if q.Kind == QueryAccess || q.Kind == QueryWriters {
+	if q.Kind == QueryAccess || q.Kind == QueryWriters || q.Kind == QueryClones {
 		probe := probeSubcommand(ctx, client, args[0])
 		if !probe.supported {
 			// A cancelled or expired call never learned whether the
@@ -684,7 +702,7 @@ func Run(ctx context.Context, client *devmap.Client, q Query) (devmap.AdvancedRe
 			detail = strings.TrimSpace(stdout.String())
 		}
 		hasOptionalFlags := filtered.Depth > 0 || filtered.Budget > 0 || filtered.Limit > 0
-		if (q.Kind == QueryAccess || q.Kind == QueryWriters) && hasOptionalFlags && isUnexpectedArgumentDetail(detail) {
+		if (q.Kind == QueryAccess || q.Kind == QueryWriters || q.Kind == QueryClones) && hasOptionalFlags && isUnexpectedArgumentDetail(detail) {
 			bare := filtered
 			bare.Depth = 0
 			bare.Budget = 0
@@ -701,7 +719,7 @@ func Run(ctx context.Context, client *devmap.Client, q Query) (devmap.AdvancedRe
 			}
 		}
 		if runErr != nil && !errors.Is(runErr, exec.ErrWaitDelay) {
-			if (q.Kind == QueryAccess || q.Kind == QueryWriters) && isUnsupportedSubcommandDetail(detail) {
+			if (q.Kind == QueryAccess || q.Kind == QueryWriters || q.Kind == QueryClones) && isUnsupportedSubcommandDetail(detail) {
 				return devmap.AdvancedResult{}, fmt.Errorf("%w: %s", ErrSubcommandUnsupported, q.Kind)
 			}
 			if detail != "" {

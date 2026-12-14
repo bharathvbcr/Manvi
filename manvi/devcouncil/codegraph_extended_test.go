@@ -64,7 +64,7 @@ func TestCodeToolAdvertisesAll14DevmapKinds(t *testing.T) {
 	}
 	wantExt := []string{
 		"blast", "suspects", "skeleton", "literals", "doc_drift",
-		"routes", "api_impact", "cypher", "preview", "access", "writers",
+		"routes", "api_impact", "cypher", "preview", "access", "writers", "clones",
 	}
 	for _, k := range wantExt {
 		if !slices.Contains(extSchema.Properties.Kind.Enum, k) {
@@ -100,6 +100,7 @@ func TestExtendedCodeArgsValidatesAndBuildsAll9ExtendedKinds(t *testing.T) {
 		{"preview", codeQueryArgs{Kind: "preview", File: "a.go", Content: "package a\n"}, "preview", "--content"},
 		{"access", codeQueryArgs{Kind: "access", Query: "pkg/a.go::Counter", Depth: 2}, "access", "pkg/a.go::Counter"},
 		{"writers", codeQueryArgs{Kind: "writers", Query: "pkg/a.go::Counter", Limit: 10}, "writers", "--limit"},
+		{"clones", codeQueryArgs{Kind: "clones", File: "pkg/a.go"}, "clones", "--path"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -336,6 +337,8 @@ func TestCodeQueryPreChecksReadRefusalBeforeDevMapIsAsked(t *testing.T) {
 		{"access by path and symbol", map[string]any{"kind": "access", "query": ".env::TOKEN"}},
 		{"writers by query", map[string]any{"kind": "writers", "query": ".env"}},
 		{"writers by path and symbol", map[string]any{"kind": "writers", "query": ".env::TOKEN"}},
+		{"clones by file", map[string]any{"kind": "clones", "file": ".env"}},
+		{"clones by query", map[string]any{"kind": "clones", "query": ".env"}},
 		// query is what DevMap receives when both are given, so an allowed
 		// file must not authorize a withheld query.
 		{"access with an allowed file and a withheld query", map[string]any{"kind": "access", "file": "pkg/a.go", "query": ".env::TOKEN"}},

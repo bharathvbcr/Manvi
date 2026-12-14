@@ -69,6 +69,10 @@ func laneFor(op string) string {
 		// One model call that outlives the work lane's minute: on its own lane it
 		// cannot hold the board reads and writes queued behind it.
 		return "refine"
+	case op == OpWorkReviewPR:
+		// Reviewer model calls that run for minutes: on the work lane, whose
+		// width is one, a review held every board read and write behind it.
+		return "review"
 	case op == OpWorkAssistComplete:
 		// A model call of the host's own, independent of the refine and
 		// enhancement slots. Its lane runs assistLaneWidth calls at once (see
@@ -153,6 +157,10 @@ func opDeadline(op string) time.Duration {
 	case op == OpWorkAssistComplete:
 		// The model call (enhancementJobTimeout) plus provider resolution around it.
 		return enhancementJobTimeout + 30*time.Second
+	case op == OpWorkReviewPR:
+		// The longest review the module allows (maxPRReviewTimeout), plus the
+		// signing and ledger read after its own deadline ends the reviewers.
+		return maxPRReviewTimeout + time.Minute
 	case op == OpServeStopAll:
 		// The longest wait the op accepts (maxStopAllWait) plus the cancels around it.
 		return maxStopAllWait + 30*time.Second

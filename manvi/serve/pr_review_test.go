@@ -118,19 +118,49 @@ type recordedBedrockCall struct {
 	ToolConfig *struct {
 		Tools []any `json:"tools"`
 	} `json:"toolConfig"`
+	InferenceConfig struct {
+		MaxTokens int `json:"maxTokens"`
+	} `json:"inferenceConfig"`
 }
 
 func startFakeBedrock(t *testing.T, responder func(callIdx int, body recordedBedrockCall) string) (*httptest.Server, *[]recordedBedrockCall) {
 	t.Helper()
+	return startFakeBedrockStopping(t, func(int) string { return "end_turn" }, responder)
+}
+
+// fakeReviewerSlot is the number a fake Bedrock call is answered under: a
+// default reviewer's place, or arrival after the reviewers for anything else.
+func fakeReviewerSlot(call recordedBedrockCall, arrived int) int {
+	if len(call.Messages) == 1 && len(call.Messages[0].Content) > 0 {
+		for i, persona := range []string{"security-auditor", "correctness-reviewer"} {
+			if strings.HasPrefix(call.Messages[0].Content[0].Text, "Persona: "+persona+"\n") {
+				return i
+			}
+		}
+	}
+	return max(arrived, 2)
+}
+
+// startFakeBedrockStopping is startFakeBedrock with the stop reason of each
+// call chosen by the test, so a reply cut off at max_tokens can be served.
+func startFakeBedrockStopping(t *testing.T, stop func(callIdx int) string, responder func(callIdx int, body recordedBedrockCall) string) (*httptest.Server, *[]recordedBedrockCall) {
+	t.Helper()
+	// Reviewers are asked concurrently, so arrival order says nothing about
+	// which reviewer a call is for. A call for a default reviewer is numbered
+	// by that reviewer's place (0 security, 1 correctness); any other call is
+	// numbered by arrival, after them. calls is kept in that order too.
 	var mu sync.Mutex
 	var calls []recordedBedrockCall
+	var slots []int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
 		var parsed recordedBedrockCall
 		_ = json.Unmarshal(raw, &parsed)
 		mu.Lock()
-		idx := len(calls)
-		calls = append(calls, parsed)
+		idx := fakeReviewerSlot(parsed, len(calls))
+		at, _ := slices.BinarySearch(slots, idx)
+		slots = slices.Insert(slots, at, idx)
+		calls = slices.Insert(calls, at, parsed)
 		mu.Unlock()
 
 		reply := responder(idx, parsed)
@@ -142,7 +172,7 @@ func startFakeBedrock(t *testing.T, responder func(callIdx int, body recordedBed
 		frames := [][]byte{
 			encodeConverseFrame(t, "messageStart", []byte(`{"role":"assistant"}`)),
 			encodeConverseFrame(t, "contentBlockDelta", textDelta),
-			encodeConverseFrame(t, "messageStop", []byte(`{"stopReason":"end_turn"}`)),
+			encodeConverseFrame(t, "messageStop", []byte(`{"stopReason":"`+stop(idx)+`"}`)),
 			encodeConverseFrame(t, "metadata", []byte(`{"usage":{"inputTokens":150,"outputTokens":60},"serviceTier":{"type":"flex"}}`)),
 		}
 		for _, f := range frames {
@@ -189,9 +219,9 @@ func TestPRReviewMultiPersonaSignedAndMetered(t *testing.T) {
 
 	srv, calls := startFakeBedrock(t, func(idx int, _ recordedBedrockCall) string {
 		if idx == 0 {
-			return `{"summary":"Security OK","findings":[{"id":"sec-1","severity":"major","path":"a.go","line":3,"summary":"Validate return value bounds"}]}`
+			return `{"summary":"Security OK","findings":[{"id":"sec-1","severity":"major","path":"a.go","line":3,"quote":"func A() int { return 10 }","summary":"Validate return value bounds"}]}`
 		}
-		return `{"summary":"Correctness note","findings":[{"id":"cor-1","severity":"nit","path":"a.go","line":3,"summary":"Document magic constant 10"}]}`
+		return `{"summary":"Correctness note","findings":[{"id":"cor-1","severity":"nit","path":"a.go","line":3,"quote":"func A() int { return 10 }","summary":"Document magic constant 10"}]}`
 	})
 
 	mod := &PRReviewModule{
@@ -381,7 +411,7 @@ func TestPRReviewOptInAutoFixVerifiedAndSkipsFork(t *testing.T) {
 	checker := &fakeAutoFixChecker{verdict: devcouncil.VerdictPassed}
 	srv, _ := startFakeBedrock(t, func(idx int, _ recordedBedrockCall) string {
 		if idx < 2 {
-			return `{"summary":"Found bug","findings":[{"id":"bug-1","severity":"major","path":"a.go","line":3,"summary":"Return 42 instead of 10"}]}`
+			return `{"summary":"Found bug","findings":[{"id":"bug-1","severity":"major","path":"a.go","line":3,"quote":"func A() int { return 10 }","summary":"Return 42 instead of 10"}]}`
 		}
 		return "--- a/a.go\n+++ b/a.go\n@@ -1,3 +1,3 @@\n package main\n \n-func A() int { return 10 }\n+func A() int { return 42 }\n"
 	})
