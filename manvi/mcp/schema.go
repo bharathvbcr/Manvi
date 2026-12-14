@@ -47,10 +47,10 @@ func ValidateToolArguments(schemaRaw json.RawMessage, args map[string]any) error
 		return fmt.Errorf("arguments must be a JSON object")
 	}
 
-	return validateSchemaValue(schema, args, "", 0)
+	return validateSchemaValue(schema, args, "", 0, patternCache{})
 }
 
-func validateSchemaValue(schema map[string]any, val any, path string, depth int) error {
+func validateSchemaValue(schema map[string]any, val any, path string, depth int, patterns patternCache) error {
 	if depth > maxSchemaDepth || schema == nil {
 		return nil
 	}
@@ -85,9 +85,9 @@ func validateSchemaValue(schema map[string]any, val any, path string, depth int)
 
 	switch v := val.(type) {
 	case map[string]any:
-		return validateSchemaObject(schema, v, path, depth)
+		return validateSchemaObject(schema, v, path, depth, patterns)
 	case []any:
-		return validateSchemaArray(schema, v, path, depth)
+		return validateSchemaArray(schema, v, path, depth, patterns)
 	case string:
 		return validateSchemaString(schema, v, path)
 	default:
@@ -98,7 +98,7 @@ func validateSchemaValue(schema map[string]any, val any, path string, depth int)
 	return nil
 }
 
-func validateSchemaObject(schema map[string]any, obj map[string]any, path string, depth int) error {
+func validateSchemaObject(schema map[string]any, obj map[string]any, path string, depth int, patterns patternCache) error {
 	if reqRaw, ok := schema["required"].([]any); ok {
 		for _, item := range reqRaw {
 			key, ok := item.(string)
@@ -121,7 +121,6 @@ func validateSchemaObject(schema map[string]any, obj map[string]any, path string
 	}
 	sort.Strings(keys)
 
-	patterns := compilePatternProperties(schema["patternProperties"])
 	addl, hasAddl := schema["additionalProperties"]
 
 	for _, key := range keys {
@@ -130,76 +129,66 @@ func validateSchemaObject(schema map[string]any, obj map[string]any, path string
 			childPath = path + "." + key
 		}
 		if propSchemaRaw, ok := props[key]; ok {
-			if err := validateSubSchema(propSchemaRaw, obj[key], childPath, depth+1); err != nil {
+			if err := validateSubSchema(propSchemaRaw, obj[key], childPath, depth+1, patterns); err != nil {
 				return err
 			}
 			continue
 		}
 		// additionalProperties applies only to keys that match neither a
 		// declared property nor any patternProperties pattern. Pattern
-		// subschemas themselves are left to the MCP server.
-		if patterns.mayMatch(key) {
+		// subschemas themselves are left to the MCP server, and patterns are
+		// compiled only when such a key has to be decided.
+		if !hasAddl || patterns.mayMatch(schema["patternProperties"], key) {
 			continue
 		}
-		if hasAddl {
-			switch ap := addl.(type) {
-			case bool:
-				if !ap {
-					if path == "" {
-						return fmt.Errorf("unexpected argument %q (additionalProperties is false)", key)
-					}
-					return fmt.Errorf("argument %q: unexpected property %q (additionalProperties is false)", path, key)
+		switch ap := addl.(type) {
+		case bool:
+			if !ap {
+				if path == "" {
+					return fmt.Errorf("unexpected argument %q (additionalProperties is false)", key)
 				}
-			case map[string]any:
-				if err := validateSchemaValue(ap, obj[key], childPath, depth+1); err != nil {
-					return err
-				}
+				return fmt.Errorf("argument %q: unexpected property %q (additionalProperties is false)", path, key)
+			}
+		case map[string]any:
+			if err := validateSchemaValue(ap, obj[key], childPath, depth+1, patterns); err != nil {
+				return err
 			}
 		}
 	}
 	return nil
 }
 
-// patternPropertySet holds the compiled patternProperties regexes of one
-// object schema. lenient is set when a pattern is present that Go's RE2
-// engine cannot compile (for example an ECMA-262 lookahead): such a pattern
-// is treated as possibly matching every key, so the client never refuses a
-// call the server would accept.
-type patternPropertySet struct {
-	res     []*regexp.Regexp
-	lenient bool
-}
+// patternCache memoizes compiled patternProperties regexes for one
+// ValidateToolArguments call, keyed by pattern source, so a pattern shared by
+// many objects (for example every element of an array whose items schema
+// carries patternProperties) is compiled once per call, not once per object.
+// A nil entry records a pattern Go's RE2 engine cannot compile (for example an
+// ECMA-262 lookahead).
+type patternCache map[string]*regexp.Regexp
 
-func compilePatternProperties(raw any) patternPropertySet {
-	var set patternPropertySet
+// mayMatch reports whether key may match one of the patterns in a
+// patternProperties value. A pattern that cannot be compiled is treated as
+// possibly matching every key, so the client never refuses a call the server
+// would accept.
+func (c patternCache) mayMatch(raw any, key string) bool {
 	pp, ok := raw.(map[string]any)
 	if !ok {
-		return set
+		return false
 	}
 	for pattern := range pp {
-		re, err := regexp.Compile(pattern)
-		if err != nil {
-			set.lenient = true
-			continue
+		re, seen := c[pattern]
+		if !seen {
+			re, _ = regexp.Compile(pattern) // nil when RE2 cannot compile it
+			c[pattern] = re
 		}
-		set.res = append(set.res, re)
-	}
-	return set
-}
-
-func (s patternPropertySet) mayMatch(key string) bool {
-	if s.lenient {
-		return true
-	}
-	for _, re := range s.res {
-		if re.MatchString(key) {
+		if re == nil || re.MatchString(key) {
 			return true
 		}
 	}
 	return false
 }
 
-func validateSchemaArray(schema map[string]any, arr []any, path string, depth int) error {
+func validateSchemaArray(schema map[string]any, arr []any, path string, depth int, patterns patternCache) error {
 	if minItems, ok := asJSONInt(schema["minItems"]); ok && len(arr) < minItems {
 		return schemaArgErr(path, fmt.Sprintf("array length %d is less than minItems %d", len(arr), minItems))
 	}
@@ -209,7 +198,7 @@ func validateSchemaArray(schema map[string]any, arr []any, path string, depth in
 	if itemsRaw, hasItems := schema["items"]; hasItems {
 		for i, elem := range arr {
 			elemPath := fmt.Sprintf("%s[%d]", path, i)
-			if err := validateSubSchema(itemsRaw, elem, elemPath, depth+1); err != nil {
+			if err := validateSubSchema(itemsRaw, elem, elemPath, depth+1, patterns); err != nil {
 				return err
 			}
 		}
@@ -238,7 +227,7 @@ func validateSchemaNumber(schema map[string]any, n float64, path string) error {
 	return nil
 }
 
-func validateSubSchema(raw any, val any, path string, depth int) error {
+func validateSubSchema(raw any, val any, path string, depth int, patterns patternCache) error {
 	switch sub := raw.(type) {
 	case bool:
 		if !sub {
@@ -246,7 +235,7 @@ func validateSubSchema(raw any, val any, path string, depth int) error {
 		}
 		return nil
 	case map[string]any:
-		return validateSchemaValue(sub, val, path, depth)
+		return validateSchemaValue(sub, val, path, depth, patterns)
 	default:
 		return nil
 	}
