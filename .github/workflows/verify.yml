@@ -238,6 +238,36 @@ jobs:
           path: ../DevCouncil/rust/target
           key: devmap-${{ matrix.os }}-${{ matrix.leg }}-${{ hashFiles('scripts/module-pins.txt', 'scripts/tool-versions.env') }}
 
+      # Build the pinned GitPulse waylode-worktree binary for the go-test leg so
+      # live PR orchestration contract tests (devcouncil_pr_* and pr.*) run
+      # against the real binary rather than only shell stubs.
+      - name: Restore pinned waylode-worktree build
+        id: waylode-worktree-cache
+        if: matrix.leg == 'go-test'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ../GitPulse/crates/waylode-worktree/target
+          key: waylode-worktree-${{ matrix.os }}-${{ matrix.leg }}-${{ hashFiles('scripts/module-pins.txt', 'scripts/tool-versions.env') }}
+          restore-keys: waylode-worktree-${{ matrix.os }}-${{ matrix.leg }}-
+
+      - name: Build pinned waylode-worktree
+        id: waylode-worktree-build
+        if: matrix.leg == 'go-test'
+        run: |
+          wt_dir="$(cd ../GitPulse/crates/waylode-worktree && pwd)/target/debug"
+          (cd ../GitPulse && cargo build --manifest-path crates/waylode-worktree/Cargo.toml --locked --bin waylode-worktree)
+          test -x "$wt_dir/waylode-worktree"
+          echo "MANVI_WAYLODE_WORKTREE_BINARY=$wt_dir/waylode-worktree" >> "$GITHUB_ENV"
+          echo "$wt_dir" >> "$GITHUB_PATH"
+          "$wt_dir/waylode-worktree" --version
+
+      - name: Save pinned waylode-worktree build
+        if: ${{ !cancelled() && matrix.leg == 'go-test' && steps.waylode-worktree-build.outcome == 'success' && steps.waylode-worktree-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ../GitPulse/crates/waylode-worktree/target
+          key: waylode-worktree-${{ matrix.os }}-${{ matrix.leg }}-${{ hashFiles('scripts/module-pins.txt', 'scripts/tool-versions.env') }}
+
       # Every tool verify.sh will otherwise report as NOT COVERED, at the
       # versions in scripts/tool-versions.env. They used to float so the gate
       # would catch a new linter's new rule while the change that trips it was
@@ -802,6 +832,30 @@ jobs:
         with:
           path: ../DevCouncil/rust/target
           key: devmap-ubuntu-latest-${{ matrix.leg }}-${{ hashFiles('scripts/module-pins.txt', 'scripts/tool-versions.env') }}
+      - name: Restore pinned waylode-worktree build
+        id: waylode-worktree-cache
+        if: matrix.leg == 'go-test'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ../GitPulse/crates/waylode-worktree/target
+          key: waylode-worktree-ubuntu-latest-${{ matrix.leg }}-${{ hashFiles('scripts/module-pins.txt', 'scripts/tool-versions.env') }}
+          restore-keys: waylode-worktree-ubuntu-latest-${{ matrix.leg }}-
+      - name: Build pinned waylode-worktree
+        id: waylode-worktree-build
+        if: matrix.leg == 'go-test'
+        run: |
+          wt_dir="$(cd ../GitPulse/crates/waylode-worktree && pwd)/target/debug"
+          (cd ../GitPulse && cargo build --manifest-path crates/waylode-worktree/Cargo.toml --locked --bin waylode-worktree)
+          test -x "$wt_dir/waylode-worktree"
+          echo "MANVI_WAYLODE_WORKTREE_BINARY=$wt_dir/waylode-worktree" >> "$GITHUB_ENV"
+          echo "$wt_dir" >> "$GITHUB_PATH"
+          "$wt_dir/waylode-worktree" --version
+      - name: Save pinned waylode-worktree build
+        if: ${{ !cancelled() && matrix.leg == 'go-test' && steps.waylode-worktree-build.outcome == 'success' && steps.waylode-worktree-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ../GitPulse/crates/waylode-worktree/target
+          key: waylode-worktree-ubuntu-latest-${{ matrix.leg }}-${{ hashFiles('scripts/module-pins.txt', 'scripts/tool-versions.env') }}
       # Only the fuzz leg is the checks leg, and it runs the Go analysis tools
       # as part of its steps; the race leg runs none of them.
       - name: Analysis tools

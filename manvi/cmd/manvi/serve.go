@@ -367,6 +367,7 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 		}
 		modules = append(modules, serve.MaviModule{Managed: managed})
 	}
+	modules = append(modules, serve.PRModule{Workbench: client})
 	options := serve.Options{
 		HardRules:       hardRules,
 		HardRulesOrigin: string(hardOrigin),

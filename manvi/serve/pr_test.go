@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -106,5 +107,178 @@ func TestServeContractDeclaresPRPlaneAdditively(t *testing.T) {
 		if committed.Types[typName] == nil {
 			t.Errorf("%s missing from committed serve contract types", typName)
 		}
+	}
+}
+
+func runGitPRTest(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v failed: %v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func TestPRModuleLiveWaylodeWorktreeBinary(t *testing.T) {
+	bin := strings.TrimSpace(os.Getenv(waylodeWorktreeEnvBinary))
+	if bin == "" {
+		t.Skip("MANVI_WAYLODE_WORKTREE_BINARY not set")
+	}
+
+	baseTmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bare := filepath.Join(baseTmp, "remote.git")
+	work := filepath.Join(baseTmp, "repo")
+	if err := os.MkdirAll(bare, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(work, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	runGitPRTest(t, bare, "init", "-q", "--bare", "-b", "main")
+	runGitPRTest(t, work, "init", "-q", "-b", "main")
+	runGitPRTest(t, work, "config", "user.name", "Serve PR Tester")
+	runGitPRTest(t, work, "config", "user.email", "serve-pr@example.test")
+	runGitPRTest(t, work, "remote", "add", "origin", bare)
+	if err := os.WriteFile(filepath.Join(work, "README.md"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitPRTest(t, work, "add", "README.md")
+	runGitPRTest(t, work, "commit", "-q", "-m", "initial")
+	runGitPRTest(t, work, "push", "-q", "-u", "origin", "main")
+	baseOID := runGitPRTest(t, work, "rev-parse", "HEAD")
+
+	// PR #1: clean addition
+	runGitPRTest(t, work, "checkout", "-q", "-b", "feat/one", baseOID)
+	if err := os.WriteFile(filepath.Join(work, "one.txt"), []byte("one\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitPRTest(t, work, "add", "one.txt")
+	runGitPRTest(t, work, "commit", "-q", "-m", "add one")
+	pr1SHA := runGitPRTest(t, work, "rev-parse", "HEAD")
+	runGitPRTest(t, work, "push", "-q", "origin", pr1SHA+":refs/pull/1/head")
+
+	// PR #2: duplicate patch of PR #1
+	runGitPRTest(t, work, "checkout", "-q", "-b", "feat/one-dup", baseOID)
+	if err := os.WriteFile(filepath.Join(work, "one.txt"), []byte("one\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitPRTest(t, work, "add", "one.txt")
+	runGitPRTest(t, work, "commit", "-q", "-m", "dup one")
+	pr2SHA := runGitPRTest(t, work, "rev-parse", "HEAD")
+	runGitPRTest(t, work, "push", "-q", "origin", pr2SHA+":refs/pull/2/head")
+
+	runGitPRTest(t, work, "checkout", "-q", "main")
+
+	// Use real PRModule (nil Run delegates to defaultRunWaylodeWorktree).
+	mod := PRModule{}
+
+	// 1. pr.sync
+	syncResp := roundTrip(t, Options{Modules: []Module{mod}},
+		Request{ID: "sync-1", Op: OpPRSync, Params: mustJSON(t, PRSyncParams{Root: work, Remote: "origin"})},
+	)[0]
+	if !syncResp.OK {
+		t.Fatalf("pr.sync failed: %+v", syncResp.Error)
+	}
+	var syncRes PRCommandResult
+	if err := json.Unmarshal(syncResp.Result, &syncRes); err != nil {
+		t.Fatal(err)
+	}
+	var syncOut struct {
+		OK           bool `json:"ok"`
+		FetchedCount int  `json:"fetched_count"`
+	}
+	if err := json.Unmarshal(syncRes.Output, &syncOut); err != nil {
+		t.Fatalf("decode sync output: %v (%s)", err, syncRes.Output)
+	}
+	if !syncOut.OK || syncOut.FetchedCount != 2 {
+		t.Fatalf("unexpected sync output: %+v", syncOut)
+	}
+
+	// 2. pr.cluster
+	clusterResp := roundTrip(t, Options{Modules: []Module{mod}},
+		Request{ID: "cluster-1", Op: OpPRCluster, Params: mustJSON(t, PRClusterParams{Root: work, BaseRef: "main"})},
+	)[0]
+	if !clusterResp.OK {
+		t.Fatalf("pr.cluster failed: %+v", clusterResp.Error)
+	}
+	var clusterRes PRCommandResult
+	if err := json.Unmarshal(clusterResp.Result, &clusterRes); err != nil {
+		t.Fatal(err)
+	}
+	var clusterOut struct {
+		OK             bool `json:"ok"`
+		ClusterCount   int  `json:"cluster_count"`
+		DuplicateCount int  `json:"duplicate_count"`
+	}
+	if err := json.Unmarshal(clusterRes.Output, &clusterOut); err != nil {
+		t.Fatalf("decode cluster output: %v (%s)", err, clusterRes.Output)
+	}
+	if !clusterOut.OK || clusterOut.ClusterCount != 1 || clusterOut.DuplicateCount != 1 {
+		t.Fatalf("unexpected cluster output: %+v", clusterOut)
+	}
+
+	// 3. pr.plan
+	planResp := roundTrip(t, Options{Modules: []Module{mod}},
+		Request{ID: "plan-1", Op: OpPRPlan, Params: mustJSON(t, PRPlanParams{Root: work, BaseRef: "main", MergeMethod: "squash"})},
+	)[0]
+	if !planResp.OK {
+		t.Fatalf("pr.plan failed: %+v", planResp.Error)
+	}
+	var planRes PRCommandResult
+	if err := json.Unmarshal(planResp.Result, &planRes); err != nil {
+		t.Fatal(err)
+	}
+	var planOut struct {
+		OK         bool     `json:"ok"`
+		PlanHash   string   `json:"plan_hash"`
+		MergeOrder []uint64 `json:"merge_order"`
+	}
+	if err := json.Unmarshal(planRes.Output, &planOut); err != nil {
+		t.Fatalf("decode plan output: %v (%s)", err, planRes.Output)
+	}
+	if !planOut.OK || len(planOut.PlanHash) != 64 || len(planOut.MergeOrder) != 1 || planOut.MergeOrder[0] != 1 {
+		t.Fatalf("unexpected plan output: %+v", planOut)
+	}
+
+	// 4. pr.execute with mismatched plan_hash must fail closed without mutating bare remote.
+	badHashResp := roundTrip(t, Options{Modules: []Module{mod}},
+		Request{ID: "exec-bad", Op: OpPRExecute, Params: mustJSON(t, PRExecuteParams{
+			Root:            work,
+			PlanHash:        strings.Repeat("0", 64),
+			ApprovalReceipt: "rcpt-live-1",
+			BaseRef:         "main",
+			MergeMethod:     "squash",
+		})},
+	)[0]
+	if badHashResp.OK {
+		t.Fatalf("expected error on mismatched plan_hash, got OK: %s", badHashResp.Result)
+	}
+	if got := runGitPRTest(t, bare, "rev-parse", "main"); got != baseOID {
+		t.Fatalf("mismatched plan_hash mutated bare remote: got %s want %s", got, baseOID)
+	}
+
+	// 5. pr.execute with verified plan_hash and receipt merges PR #1 into bare remote.
+	execResp := roundTrip(t, Options{Modules: []Module{mod}},
+		Request{ID: "exec-ok", Op: OpPRExecute, Params: mustJSON(t, PRExecuteParams{
+			Root:             work,
+			PlanHash:         planOut.PlanHash,
+			ApprovalReceipt:  "rcpt-live-2",
+			ApprovedBy:       "ci-owner",
+			BaseRef:          "main",
+			MergeMethod:      "squash",
+			ExpectedHeadSHAs: []string{"1=" + pr1SHA},
+		})},
+	)[0]
+	if !execResp.OK {
+		t.Fatalf("approved pr.execute failed: %+v", execResp.Error)
+	}
+	if got := runGitPRTest(t, bare, "show", "main:one.txt"); got != "one" {
+		t.Fatalf("expected merged one.txt on bare remote, got %q", got)
 	}
 }

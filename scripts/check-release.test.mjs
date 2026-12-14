@@ -238,7 +238,7 @@ describe("pins", () => {
 
   it("reads the committed pins", () => {
     const rows = parsePins(readFileSync(path.join(REPO_ROOT, "scripts", "module-pins.txt"), "utf8"));
-    assert.deepEqual(rows.map((row) => row.name), ["DevCouncil", "gusset"]);
+    assert.deepEqual(rows.map((row) => row.name), ["DevCouncil", "gusset", "GitPulse"]);
     for (const row of rows) assert.match(row.sha, /^[0-9a-f]{40}$/);
   });
 });

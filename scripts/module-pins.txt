@@ -7,3 +7,4 @@
 # product than the tag.
 DevCouncil	https://github.com/bharathvbcr/DevCouncil.git	50c59247868fa3ffa0a9958ffefe97ce8e29e918
 gusset	https://github.com/bharathvbcr/gusset.git	cce5c673455b3be0869fe3bb42a81cad36df98c1
+GitPulse	https://github.com/bharathvbcr/GitPulse.git	7a82aed09500f04903e73a1cab219cf1c27210f4
