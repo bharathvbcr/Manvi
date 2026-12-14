@@ -233,11 +233,9 @@ func sanitizedEnv(dir string) []string {
 	}
 	// Preserve Waylode's lease-shim directory ahead of raw toolchain binaries on
 	// PATH so Manvi inherits lease-shim routing without Forge client dependencies.
-	leaseBin := os.Getenv("WAYLODE_LEASE_BIN")
-	if leaseBin == "" {
-		leaseBin = os.Getenv("GITPULSE_LEASE_BIN")
-	}
-	if leaseBin != "" {
+	// Only that one directory is added, and only when it is one the operator's
+	// environment could name honestly; see leaseShimDir.
+	if leaseBin := leaseShimDir(dir); leaseBin != "" {
 		if pathIdx >= 0 {
 			curPath := strings.TrimPrefix(env[pathIdx], "PATH=")
 			found := false
@@ -271,6 +269,65 @@ func sanitizedEnv(dir string) []string {
 		"GIT_CONFIG_VALUE_1=false",
 	)
 	return env
+}
+
+// leaseShimDir is the Waylode lease-shim directory sanitizedEnv may put first
+// on a child's PATH, or "" when there is none it should.
+//
+// The directory comes from WAYLODE_LEASE_BIN (GITPULSE_LEASE_BIN during the
+// rename) in this process's environment, which the operator set; a child
+// cannot change it. It is still checked, because putting a directory first on
+// PATH decides which program every bare command name runs:
+//
+//   - It must be absolute. A relative entry resolves against the child's
+//     working directory, which is the agent-writable repository, so "bin"
+//     would let a file the agent wrote shadow git or go.
+//   - It must be a single entry. A value holding the list separator would add
+//     several directories under one variable's name.
+//   - It must be an existing directory.
+//   - It must not be inside dir, the repository the command runs in, for the
+//     same reason a relative entry is refused.
+//
+// A value failing any check is not added; the child's PATH is then exactly the
+// allowlisted PATH it had before.
+func leaseShimDir(dir string) string {
+	leaseBin := os.Getenv("WAYLODE_LEASE_BIN")
+	if leaseBin == "" {
+		leaseBin = os.Getenv("GITPULSE_LEASE_BIN")
+	}
+	if leaseBin == "" || !filepath.IsAbs(leaseBin) || strings.ContainsRune(leaseBin, os.PathListSeparator) {
+		return ""
+	}
+	info, err := os.Stat(leaseBin)
+	if err != nil || !info.IsDir() {
+		return ""
+	}
+	if dir != "" && pathWithin(dir, leaseBin) {
+		return ""
+	}
+	return leaseBin
+}
+
+// pathWithin reports whether target is root or below it, comparing both the
+// paths as given and, where they resolve, their symlink-free forms, so a link
+// cannot carry a directory inside root past the check.
+func pathWithin(root, target string) bool {
+	within := func(root, target string) bool {
+		rel, err := filepath.Rel(filepath.Clean(root), filepath.Clean(target))
+		if err != nil {
+			return false
+		}
+		return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+	}
+	if within(root, target) {
+		return true
+	}
+	realRoot, rootErr := filepath.EvalSymlinks(root)
+	realTarget, targetErr := filepath.EvalSymlinks(target)
+	if rootErr != nil || targetErr != nil {
+		return false
+	}
+	return within(realRoot, realTarget)
 }
 
 // childEnvAllowlist is the complete set of variable names passed through to a
