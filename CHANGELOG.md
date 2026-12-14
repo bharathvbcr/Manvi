@@ -23,6 +23,7 @@ under **Unreleased** in the same commit as the code.
 
 ### Fixed
 
+- PR review inline comment validation (`manvi/serve`): `buildPRDiffScope` now parses per-file `RIGHT`-side unified diff hunk ranges (`ValidRightLines`) from the full diff before `maxPRReviewDiffBytes` truncation, skipping deleted files (`+++ /dev/null`) and pure-deletion hunks (`+c,0`), and `handleReviewPR` removes the `line <= 0` fallback to `1` and emits `PRInlineComment` only for reviewed paths and in-hunk `RIGHT` lines while retaining off-diff, deleted-only, unreviewed-path, and file-level findings in `dc.ReviewRecord.Findings` and `PRReviewResult.Summary`.
 - OpenAI-compatible streamed tool-call reassembly (`manvi/llm/openaicompat`): extracted a stateful `callAssembler` (`opening` -> `receiving_args` -> `flushed`) that accumulates chunked `function.name` fragments instead of overwriting them, buffers argument-before-name deltas until the name arrives, isolates omitted-index calls and collided wire IDs (`collidedIDs`), preserves exact retained-byte accounting, records duplicate-ID refusals in `llm.DecodingReport.DuplicateIDsRefused`, and mints deterministic session/turn/step-scoped synthetic call IDs (`llm.Request.CallIDPrefix`) with a process-random nonce fallback so consecutive `manvi run --resume` invocations never collide.
 - Empty reasoning-only turns now recover cleanly across all `agent.Loop` callers
   and providers: `closeOrBounce` adds a bounded single empty-answer fallback

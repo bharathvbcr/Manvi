@@ -451,3 +451,355 @@ func TestPRReviewOptInAutoFixVerifiedAndSkipsFork(t *testing.T) {
 		t.Fatalf("expected fork auto-fix skip, got %+v", forkRes.AutoFix)
 	}
 }
+
+func TestParseDiffRightLines(t *testing.T) {
+	diff := strings.Join([]string{
+		"diff --git a/a.go b/a.go",
+		"index 1111111..2222222 100644",
+		"--- a/a.go",
+		"+++ b/a.go",
+		"@@ -1,3 +1,4 @@ package main",
+		" package main",
+		"+// added line",
+		"+++ b/spoofed.go",
+		" func A() int { return 1 }",
+		"@@ -10,0 +12 @@",
+		"+// single added line with omitted count",
+		"@@ -20,3 +22,0 @@",
+		"-// pure deletion 1",
+		"-// pure deletion 2",
+		"-// pure deletion 3",
+		"diff --git a/deleted.go b/deleted.go",
+		"deleted file mode 100644",
+		"--- a/deleted.go",
+		"+++ /dev/null",
+		"@@ -1,2 +0,0 @@",
+		"-package main",
+		"-func Gone() {}",
+		"diff --git a/bin.dat b/bin.dat",
+		"Binary files a/bin.dat and b/bin.dat differ",
+		"",
+	}, "\n")
+
+	got := parseDiffRightLines([]byte(diff))
+
+	wantA := []diffLineRange{{Start: 1, End: 4}, {Start: 12, End: 12}}
+	if !slices.Equal(got["a.go"], wantA) {
+		t.Fatalf("a.go ranges = %+v, want %+v", got["a.go"], wantA)
+	}
+	if _, ok := got["spoofed.go"]; ok {
+		t.Fatalf("hunk body line spoofed file header: got %+v", got["spoofed.go"])
+	}
+	if _, ok := got["deleted.go"]; ok {
+		t.Fatalf("deleted file should have no RIGHT ranges, got %+v", got["deleted.go"])
+	}
+	if _, ok := got["bin.dat"]; ok {
+		t.Fatalf("binary file should have no RIGHT ranges, got %+v", got["bin.dat"])
+	}
+
+	scope := prDiffScope{ValidRightLines: got}
+	for _, tc := range []struct {
+		path string
+		line int
+		want bool
+	}{
+		{"a.go", 0, false},
+		{"a.go", -1, false},
+		{"a.go", 1, true},
+		{"a.go", 4, true},
+		{"a.go", 5, false},
+		{"a.go", 12, true},
+		{"a.go", 13, false},
+		{"a.go", 22, false}, // pure deletion hunk
+		{"deleted.go", 1, false},
+		{"bin.dat", 1, false},
+	} {
+		if actual := scope.hasValidRightLine(tc.path, tc.line); actual != tc.want {
+			t.Errorf("hasValidRightLine(%q, %d) = %v, want %v", tc.path, tc.line, actual, tc.want)
+		}
+	}
+}
+
+func TestPRReviewValidatesInlineCommentsAgainstDiffHunks(t *testing.T) {
+	dir := t.TempDir()
+	resolved, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runGit := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = resolved
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	runGit("init", "--quiet")
+	var baseLines []string
+	baseLines = append(baseLines, "package main")
+	for i := 2; i <= 25; i++ {
+		baseLines = append(baseLines, "// line")
+	}
+	baseMulti := strings.Join(baseLines, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(resolved, "multi.go"), []byte(baseMulti), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(resolved, "deleted.go"), []byte("package main\n\nfunc Gone() {}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(resolved, "unchanged.go"), []byte("package main\n\nfunc Stay() {}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", ".")
+	runGit("commit", "-m", "base")
+	baseSHA := runGit("rev-parse", "HEAD")
+
+	// Modify only line 20 in multi.go (so hunk covers lines 17..23; line 2 is off-hunk),
+	// and delete deleted.go (+++ /dev/null). Leave unchanged.go untouched.
+	headLines := slices.Clone(baseLines)
+	headLines[19] = "func Changed() int { return 99 }"
+	if err := os.WriteFile(filepath.Join(resolved, "multi.go"), []byte(strings.Join(headLines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(resolved, "deleted.go")); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "-A")
+	runGit("commit", "-m", "head")
+	headSHA := runGit("rev-parse", "HEAD")
+
+	srv, _ := startFakeBedrock(t, func(idx int, _ recordedBedrockCall) string {
+		if idx == 0 {
+			return `{"summary":"Security review","findings":[` +
+				`{"id":"f1","severity":"major","path":"multi.go","line":20,"summary":"Valid in-hunk finding"},` +
+				`{"id":"f2","severity":"nit","path":"multi.go","line":0,"summary":"File-level zero line finding"},` +
+				`{"id":"f3","severity":"nit","path":"multi.go","line":-5,"summary":"Negative line finding"},` +
+				`{"id":"f4","severity":"major","path":"multi.go","line":2,"summary":"Off-hunk line finding"}` +
+				`]}`
+		}
+		return `{"summary":"Correctness review","findings":[` +
+			`{"id":"f5","severity":"major","path":"deleted.go","line":1,"summary":"Deleted file finding"},` +
+			`{"id":"f6","severity":"major","path":"unchanged.go","line":1,"summary":"Unreviewed path finding"},` +
+			`{"id":"f7","severity":"nit","path":"nonexistent.go","line":5,"summary":"Hallucinated path finding"}` +
+			`]}`
+	})
+
+	mod := &PRReviewModule{
+		Deps: PRReviewDeps{
+			NewBedrock: func() llm.Provider {
+				return bedrock.New(bedrock.Config{
+					Region:          "us-east-1",
+					Endpoint:        srv.URL,
+					AccessKeyID:     "AKIAIOSFODNN7EXAMPLE",
+					SecretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+					HTTPClient:      srv.Client(),
+				}, nil)
+			},
+		},
+	}
+
+	paramsRaw, err := json.Marshal(PRReviewParams{
+		CheckoutPath:   resolved,
+		BaseSHA:        baseSHA,
+		HeadSHA:        headSHA,
+		BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	resps := roundTrip(t, Options{Modules: []Module{mod}}, Request{
+		ID:     "val-1",
+		Op:     OpWorkReviewPR,
+		Params: paramsRaw,
+	})
+	if !resps[0].OK {
+		t.Fatalf("work.review.pr failed: %+v", resps[0].Error)
+	}
+	var res PRReviewResult
+	if err := json.Unmarshal(resps[0].Result, &res); err != nil {
+		t.Fatal(err)
+	}
+
+	// Only the single valid diff-anchored finding should become an inline comment.
+	if len(res.Comments) != 1 {
+		t.Fatalf("expected 1 inline comment, got %d: %+v", len(res.Comments), res.Comments)
+	}
+	if res.Comments[0].Path != "multi.go" || res.Comments[0].Line != 20 || res.Comments[0].Side != "RIGHT" {
+		t.Fatalf("unexpected inline comment: %+v", res.Comments[0])
+	}
+
+	// All 7 findings must be preserved in ReviewRecord.Findings.
+	if len(res.ReviewRecord.Findings) != 7 {
+		t.Fatalf("expected 7 ReviewRecord.Findings, got %d: %+v", len(res.ReviewRecord.Findings), res.ReviewRecord.Findings)
+	}
+
+	// All 6 off-diff/file-level/deleted/unreviewed findings must appear in Summary.
+	for _, wantText := range []string{
+		"File-level zero line finding",
+		"Negative line finding",
+		"Off-hunk line finding",
+		"Deleted file finding",
+		"Unreviewed path finding",
+		"Hallucinated path finding",
+	} {
+		if !strings.Contains(res.Summary, wantText) {
+			t.Errorf("expected Summary to contain %q, got:\n%s", wantText, res.Summary)
+		}
+	}
+	if strings.Contains(res.Summary, "Valid in-hunk finding") {
+		t.Errorf("valid inline finding should not be duplicated in Summary:\n%s", res.Summary)
+	}
+}
+
+func TestPRReviewLargeDiffValidatesHunksPastTruncation(t *testing.T) {
+	dir := t.TempDir()
+	resolved, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runGit := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = resolved
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	runGit("init", "--quiet")
+	if err := os.WriteFile(filepath.Join(resolved, "01_large.txt"), []byte("start\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(resolved, "02_tail.go"), []byte("package main\n\nfunc Tail() int { return 1 }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", ".")
+	runGit("commit", "-m", "base")
+	baseSHA := runGit("rev-parse", "HEAD")
+
+	// Exceed maxPRReviewDiffBytes (64 KiB) in 01_large.txt so 02_tail.go falls past truncation.
+	largeBody := strings.Repeat("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n", 1100)
+	if err := os.WriteFile(filepath.Join(resolved, "01_large.txt"), []byte(largeBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(resolved, "02_tail.go"), []byte("package main\n\nfunc Tail() int { return 2 }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", ".")
+	runGit("commit", "-m", "head")
+	headSHA := runGit("rev-parse", "HEAD")
+
+	srv, _ := startFakeBedrock(t, func(idx int, _ recordedBedrockCall) string {
+		if idx == 0 {
+			return `{"summary":"Tail valid","findings":[{"id":"t1","severity":"major","path":"02_tail.go","line":3,"summary":"Valid line past truncation"}]}`
+		}
+		return `{"summary":"Tail off-hunk","findings":[{"id":"t2","severity":"nit","path":"02_tail.go","line":99,"summary":"Off-hunk line past truncation"}]}`
+	})
+
+	mod := &PRReviewModule{
+		Deps: PRReviewDeps{
+			NewBedrock: func() llm.Provider {
+				return bedrock.New(bedrock.Config{
+					Region:          "us-east-1",
+					Endpoint:        srv.URL,
+					AccessKeyID:     "AKIAIOSFODNN7EXAMPLE",
+					SecretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+					HTTPClient:      srv.Client(),
+				}, nil)
+			},
+		},
+	}
+
+	paramsRaw, _ := json.Marshal(PRReviewParams{
+		CheckoutPath:   resolved,
+		BaseSHA:        baseSHA,
+		HeadSHA:        headSHA,
+		BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000},
+	})
+	resps := roundTrip(t, Options{Modules: []Module{mod}}, Request{ID: "trunc-1", Op: OpWorkReviewPR, Params: paramsRaw})
+	if !resps[0].OK {
+		t.Fatalf("work.review.pr failed: %+v", resps[0].Error)
+	}
+	var res PRReviewResult
+	if err := json.Unmarshal(resps[0].Result, &res); err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Comments) != 1 || res.Comments[0].Path != "02_tail.go" || res.Comments[0].Line != 3 {
+		t.Fatalf("expected 1 inline comment on 02_tail.go:3, got %+v", res.Comments)
+	}
+	if len(res.ReviewRecord.Findings) != 2 {
+		t.Fatalf("expected 2 ReviewRecord.Findings, got %d", len(res.ReviewRecord.Findings))
+	}
+	if !strings.Contains(res.Summary, "Off-hunk line past truncation") {
+		t.Fatalf("expected off-hunk finding in Summary, got:\n%s", res.Summary)
+	}
+}
+
+func TestPRReviewAutoFixSkipsOffDiffFindings(t *testing.T) {
+	repoDir, baseSHA, head1SHA, _ := makeTestGitRepo(t)
+	srv, calls := startFakeBedrock(t, func(idx int, _ recordedBedrockCall) string {
+		if idx == 0 {
+			return `{"summary":"Security note","findings":[{"id":"off-1","severity":"major","path":"a.go","line":0,"summary":"File-level finding"}]}`
+		}
+		return `{"summary":"Correctness note","findings":[{"id":"off-2","severity":"major","path":"b.go","line":3,"summary":"Unreviewed file finding"}]}`
+	})
+	mod := &PRReviewModule{
+		Deps: PRReviewDeps{
+			NewBedrock: func() llm.Provider {
+				return bedrock.New(bedrock.Config{
+					Region:          "us-east-1",
+					Endpoint:        srv.URL,
+					AccessKeyID:     "AKIAIOSFODNN7EXAMPLE",
+					SecretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+					HTTPClient:      srv.Client(),
+				}, nil)
+			},
+		},
+	}
+
+	paramsRaw, _ := json.Marshal(PRReviewParams{
+		CheckoutPath:   repoDir,
+		BaseSHA:        baseSHA,
+		HeadSHA:        head1SHA,
+		BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000},
+		AutoFix:        &PRReviewAutoFixConfig{Enabled: true, IsFork: false},
+	})
+	resps := roundTrip(t, Options{Modules: []Module{mod}}, Request{ID: "af-offdiff", Op: OpWorkReviewPR, Params: paramsRaw})
+	if !resps[0].OK {
+		t.Fatalf("work.review.pr failed: %+v", resps[0].Error)
+	}
+	var res PRReviewResult
+	if err := json.Unmarshal(resps[0].Result, &res); err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Comments) != 0 {
+		t.Fatalf("expected 0 inline comments for off-diff findings, got %+v", res.Comments)
+	}
+	if len(res.ReviewRecord.Findings) != 2 {
+		t.Fatalf("expected 2 ReviewRecord.Findings, got %d", len(res.ReviewRecord.Findings))
+	}
+	if res.AutoFix == nil || res.AutoFix.Verified || !strings.Contains(res.AutoFix.SkippedReason, "no qualifying localized finding") {
+		t.Fatalf("expected auto-fix to skip off-diff findings, got %+v", res.AutoFix)
+	}
+	if len(*calls) != 2 {
+		t.Fatalf("expected only 2 reviewer calls and 0 auto-fix LLM calls, got %d", len(*calls))
+	}
+}

@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -410,15 +411,20 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 	}
 
 	// Assemble dc.ReviewRecord, deduplicated findings, and inline comments.
+	reviewedSet := make(map[string]bool, len(diffScope.FilesReviewed))
+	for _, p := range diffScope.FilesReviewed {
+		reviewedSet[p] = true
+	}
 	var (
-		reviewerRuns   = make([]dc.ReviewerRun, 0, len(outcomes))
-		recordFindings []dc.ReviewFinding
-		inlineComments []PRInlineComment
-		summaries      []string
-		totalInTok     int
-		totalOutTok    int
-		completedCount int
-		anyBudgetHit   bool
+		reviewerRuns    = make([]dc.ReviewerRun, 0, len(outcomes))
+		recordFindings  []dc.ReviewFinding
+		inlineComments  []PRInlineComment
+		summaryFindings []string
+		summaries       []string
+		totalInTok      int
+		totalOutTok     int
+		completedCount  int
+		anyBudgetHit    bool
 	)
 	seenFindingKey := make(map[string]bool)
 	for _, out := range outcomes {
@@ -452,19 +458,19 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 				Location:   loc,
 				Resolution: dc.ResolutionOpen,
 			})
-			if f.Path != "" && checkPRReviewRepoPath(f.Path) == nil {
-				line := f.Line
-				if line <= 0 {
-					line = 1
-				}
+			if f.Path != "" && checkPRReviewRepoPath(f.Path) == nil && reviewedSet[f.Path] && diffScope.hasValidRightLine(f.Path, f.Line) {
 				inlineComments = append(inlineComments, PRInlineComment{
 					Path:     f.Path,
-					Line:     line,
+					Line:     f.Line,
 					Side:     "RIGHT",
 					Severity: string(f.Severity),
 					Persona:  f.Persona,
 					Body:     fmt.Sprintf("**[%s · %s]** %s", f.Persona, f.Severity, f.Summary),
 				})
+			} else if loc != "" {
+				summaryFindings = append(summaryFindings, fmt.Sprintf("- **[%s · %s]** (`%s`) %s", f.Persona, f.Severity, loc, f.Summary))
+			} else {
+				summaryFindings = append(summaryFindings, fmt.Sprintf("- **[%s · %s]** %s", f.Persona, f.Severity, f.Summary))
 			}
 		}
 	}
@@ -531,6 +537,9 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 	if len(summaries) > 0 {
 		overallSummary += "\n\n" + strings.Join(summaries, "\n")
 	}
+	if len(summaryFindings) > 0 {
+		overallSummary += "\n\n### Additional findings (outside diff hunks)\n" + strings.Join(summaryFindings, "\n")
+	}
 
 	return PRReviewResult{
 		OK:                 completedCount >= dc.MinIndependentReviewers,
@@ -555,12 +564,30 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 	}, nil
 }
 
+type diffLineRange struct {
+	Start int
+	End   int
+}
+
 type prDiffScope struct {
 	IncrementalFromSHA string
 	FilesReviewed      []string
 	FilesSkipped       []string
 	DiffText           string
 	Slices             []PRDevMapSlice
+	ValidRightLines    map[string][]diffLineRange
+}
+
+func (s prDiffScope) hasValidRightLine(path string, line int) bool {
+	if line <= 0 {
+		return false
+	}
+	for _, r := range s.ValidRightLines[path] {
+		if line >= r.Start && line <= r.End {
+			return true
+		}
+	}
+	return false
 }
 
 func buildPRDiffScope(ctx context.Context, root, baseSHA, headSHA, lastReviewedSHA string, slicesIn []PRDevMapSlice) (prDiffScope, error) {
@@ -632,6 +659,7 @@ func buildPRDiffScope(ctx context.Context, root, baseSHA, headSHA, lastReviewedS
 	if err != nil {
 		return prDiffScope{}, err
 	}
+	validRightLines := parseDiffRightLines(diffBytes)
 	diffText := string(diffBytes)
 	if len(diffText) > maxPRReviewDiffBytes {
 		diffText = diffText[:maxPRReviewDiffBytes] + "\n... (diff truncated)\n"
@@ -643,7 +671,156 @@ func buildPRDiffScope(ctx context.Context, root, baseSHA, headSHA, lastReviewedS
 		FilesSkipped:       skipped,
 		DiffText:           diffText,
 		Slices:             filteredSlices,
+		ValidRightLines:    validRightLines,
 	}, nil
+}
+
+// parseDiffRightLines extracts per-file RIGHT-side line ranges [c, c+d-1] from
+// a unified git diff. Pure-deletion hunks (d == 0) and deleted files
+// (+++ /dev/null) produce no valid RIGHT-side ranges.
+func parseDiffRightLines(diffBytes []byte) map[string][]diffLineRange {
+	valid := make(map[string][]diffLineRange)
+	var (
+		currentPath string
+		inHunk      bool
+		remOld      int
+		remNew      int
+	)
+	for _, rawLine := range strings.Split(string(diffBytes), "\n") {
+		line := strings.TrimSuffix(rawLine, "\r")
+		if strings.HasPrefix(line, "diff --git ") {
+			currentPath = ""
+			inHunk = false
+			remOld = 0
+			remNew = 0
+			continue
+		}
+		if inHunk {
+			if strings.HasPrefix(line, " ") || line == "" {
+				remOld--
+				remNew--
+			} else if strings.HasPrefix(line, "-") {
+				remOld--
+			} else if strings.HasPrefix(line, "+") {
+				remNew--
+			} else if strings.HasPrefix(line, `\`) {
+				// "\ No newline at end of file" does not consume old/new line counts.
+				continue
+			} else {
+				// Unexpected non-hunk line; leave hunk mode and re-evaluate below.
+				inHunk = false
+				remOld = 0
+				remNew = 0
+			}
+			if inHunk {
+				if remOld <= 0 && remNew <= 0 {
+					inHunk = false
+					remOld = 0
+					remNew = 0
+				}
+				continue
+			}
+		}
+		if strings.HasPrefix(line, "+++ ") {
+			currentPath = parseDiffPlusHeaderPath(line)
+			continue
+		}
+		if strings.HasPrefix(line, "@@ ") {
+			oldCount, newStart, newCount, ok := parseDiffHunkHeader(line)
+			if !ok {
+				continue
+			}
+			if oldCount > 0 || newCount > 0 {
+				inHunk = true
+				remOld = oldCount
+				remNew = newCount
+			}
+			if currentPath != "" && newStart > 0 && newCount > 0 {
+				valid[currentPath] = append(valid[currentPath], diffLineRange{
+					Start: newStart,
+					End:   newStart + newCount - 1,
+				})
+			}
+		}
+	}
+	return valid
+}
+
+func parseDiffPlusHeaderPath(line string) string {
+	rest := strings.TrimPrefix(line, "+++ ")
+	if rest == "/dev/null" {
+		return ""
+	}
+	var p string
+	if strings.HasPrefix(rest, `"`) {
+		unquoted, err := strconv.Unquote(rest)
+		if err != nil {
+			return ""
+		}
+		if !strings.HasPrefix(unquoted, "b/") {
+			return ""
+		}
+		p = strings.TrimPrefix(unquoted, "b/")
+	} else if strings.HasPrefix(rest, "b/") {
+		p = strings.TrimPrefix(rest, "b/")
+	} else {
+		return ""
+	}
+	if checkPRReviewRepoPath(p) != nil {
+		return ""
+	}
+	return p
+}
+
+func parseDiffHunkHeader(line string) (oldCount, newStart, newCount int, ok bool) {
+	if !strings.HasPrefix(line, "@@ ") {
+		return 0, 0, 0, false
+	}
+	endIdx := strings.Index(line[3:], " @@")
+	if endIdx < 0 {
+		return 0, 0, 0, false
+	}
+	header := line[3 : 3+endIdx]
+	var gotOld, gotNew bool
+	for _, field := range strings.Fields(header) {
+		switch {
+		case strings.HasPrefix(field, "-") && !gotOld:
+			_, cnt, valid := parseHunkSpan(field[1:])
+			if !valid {
+				return 0, 0, 0, false
+			}
+			oldCount = cnt
+			gotOld = true
+		case strings.HasPrefix(field, "+") && !gotNew:
+			start, cnt, valid := parseHunkSpan(field[1:])
+			if !valid {
+				return 0, 0, 0, false
+			}
+			newStart = start
+			newCount = cnt
+			gotNew = true
+		}
+	}
+	if !gotOld || !gotNew {
+		return 0, 0, 0, false
+	}
+	return oldCount, newStart, newCount, true
+}
+
+func parseHunkSpan(span string) (start, count int, ok bool) {
+	startStr, countStr, hasComma := strings.Cut(span, ",")
+	s, err := strconv.Atoi(startStr)
+	if err != nil || s < 0 {
+		return 0, 0, false
+	}
+	if !hasComma {
+		return s, 1, true
+	}
+	c, err := strconv.Atoi(countStr)
+	if err != nil || c < 0 {
+		return 0, 0, false
+	}
+	return s, c, true
 }
 
 func gitChangedFiles(ctx context.Context, root, fromSHA, toSHA string) ([]string, error) {
