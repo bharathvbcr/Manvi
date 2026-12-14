@@ -346,12 +346,6 @@ func toWireInputShaped(msg llm.Message, shape historyShapeInfo) ([]wireInput, er
 				}
 				content = append(content, c)
 			}
-			if b.IsError {
-				// Carried in the text because no documented example puts an
-				// is_error field on this wire, and an unknown parameter here is
-				// not a degraded result — it is a refusal of the whole request.
-				content = append([]wireContent{{Type: DeltaText, Text: "ERROR: "}}, content...)
-			}
 			// Merge neighboring text for legacy consumers; image order is retained.
 			var merged []wireContent
 			for _, c := range content {
@@ -359,6 +353,16 @@ func toWireInputShaped(msg llm.Message, shape historyShapeInfo) ([]wireInput, er
 					merged[len(merged)-1].Text += c.Text
 				} else {
 					merged = append(merged, c)
+				}
+			}
+			if b.IsError {
+				// Carried in the text because no documented example puts an
+				// is_error field on this wire, and an unknown parameter here is
+				// not a degraded result — it is a refusal of the whole request.
+				if len(merged) > 0 && merged[0].Type == DeltaText {
+					merged[0].Text = transport.FormatToolError(merged[0].Text)
+				} else {
+					merged = append([]wireContent{{Type: DeltaText, Text: transport.FormatToolError("")}}, merged...)
 				}
 			}
 			encoded, err := json.Marshal(merged)

@@ -279,6 +279,56 @@ func TestAFailedToolResultSaysSoInItsText(t *testing.T) {
 	}
 }
 
+func TestAnEmptyFailedToolResultUsesNoOutputFallback(t *testing.T) {
+	cases := []struct {
+		name    string
+		content []llm.ContentBlock
+		want    string
+	}{
+		{"empty text block", []llm.ContentBlock{llm.TextBlock{Text: ""}}, `"ERROR: (no output)"`},
+		{"no content blocks", nil, `"ERROR: (no output)"`},
+		{"whitespace-only text block", []llm.ContentBlock{llm.TextBlock{Text: " \t\n"}}, `"ERROR: (no output)"`},
+		{"already prefixed", []llm.ContentBlock{llm.TextBlock{Text: "ERROR: no such file"}}, `"ERROR: no such file"`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			adapter, server := adapterFor(t, happyStream)
+			req := request()
+			req.Messages = append(req.Messages,
+				llm.Message{
+					Role:       llm.RoleAssistant,
+					Provenance: &llm.AssistantProvenance{Provider: Name, Model: "gemini-3.7-flash"},
+					Content: []llm.ContentBlock{llm.ToolCallBlock{
+						ID: "fc_1", Name: "read_file", Arguments: []byte(`{}`),
+					}},
+				},
+				llm.Message{
+					Role: llm.RoleUser,
+					Content: []llm.ContentBlock{llm.ToolResultBlock{
+						ToolCallID: "fc_1", IsError: true, Content: tc.content,
+					}},
+				})
+			stream, err := adapter.Stream(adaptertest.Ctx(), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := adaptertest.Drain(stream); err != nil {
+				t.Fatalf("draining the stream: %v", err)
+			}
+			sent := server.Requests()[0]
+			if strings.Contains(sent, `"is_error"`) {
+				t.Errorf("is_error was sent: %s", sent)
+			}
+			if strings.Contains(sent, `"ERROR: ERROR: `) {
+				t.Errorf("duplicate ERROR prefix was sent: %s", sent)
+			}
+			if !strings.Contains(sent, tc.want) {
+				t.Errorf("sent = %s, want %s", sent, tc.want)
+			}
+		})
+	}
+}
+
 func TestEventNameAndPayloadTypeMustAgree(t *testing.T) {
 	body := `event: step.delta
 data: {"event_type":"interaction.completed","step":{"type":"model_output","content":[{"type":"text","text":"x"}]}}
