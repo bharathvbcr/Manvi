@@ -4389,6 +4389,16 @@
                   "required": true
                 }
               }
+            },
+            "unscanned_paths": {
+              "type": "array",
+              "required": false,
+              "omitempty": true,
+              "nullable": true,
+              "items": {
+                "type": "string",
+                "required": false
+              }
             }
           }
         },
