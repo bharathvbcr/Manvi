@@ -20,7 +20,7 @@ license = "MIT OR Apache-2.0"
 
 # Canonical sources live in DevCouncil rust/, where `dc-store` inherits
 # rusqlite, `dc-evidence` inherits sha2, `dc-proc` inherits libc and
-# `dc-verify` inherits tree-sitter and six grammars from that workspace. This
+# `dc-verify` inherits tree-sitter and seven grammars from that workspace. This
 # workspace must declare the same pins so
 # `cargo build --manifest-path crates/Cargo.toml` can resolve `workspace = true`.
 #
@@ -28,7 +28,7 @@ license = "MIT OR Apache-2.0"
 # `foo.workspace = true` upstream fails the whole workspace to load — not just
 # that member — until its pin is mirrored below. The failure names the
 # inherited key, so read the `Caused by` chain rather than the member it
-# blamed. These ten are every workspace-inherited dependency the seven members
+# blamed. These eleven are every workspace-inherited dependency the seven members
 # currently declare (dc-redact inherits none); the spec strings are
 # DevCouncil's, and Cargo.lock holds the versions DevCouncil's own lock
 # resolves. The same test fails when they drift.
@@ -37,11 +37,12 @@ rusqlite = { version = "0.41.1", features = ["bundled"] }
 sha2 = "0.10.9"
 libc = "0.2"
 # dc-verify's AST-aware stub and test-rigor detection (src/stub_ast.rs).
-tree-sitter = "0.25"
+tree-sitter = "0.26"
 tree-sitter-rust = "0.24"
 tree-sitter-go = "0.23"
 tree-sitter-python = "0.23"
 tree-sitter-typescript = "0.23"
+tree-sitter-javascript = "0.23"
 tree-sitter-java = "0.23"
 tree-sitter-c-sharp = "0.23"
 

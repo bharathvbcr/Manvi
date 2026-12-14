@@ -348,10 +348,10 @@ func (w *PooledDevmap) Status(ctx context.Context) (*mapclient.Status, error) {
 }
 
 // Dead is the ScanDevmap dead-symbol call, counted as in flight.
-func (w *PooledDevmap) Dead(ctx context.Context) (mapclient.Result[mapclient.DeadSymbol], error) {
+func (w *PooledDevmap) Dead(ctx context.Context) (mapclient.DeadResult, error) {
 	c, done, err := w.open()
 	if err != nil {
-		return mapclient.Result[mapclient.DeadSymbol]{}, err
+		return mapclient.DeadResult{}, err
 	}
 	defer done()
 	return c.Dead(ctx)

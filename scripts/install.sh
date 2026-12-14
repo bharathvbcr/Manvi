@@ -149,12 +149,14 @@ if [ "$with_components" -eq 1 ]; then
       bash "$sibling_dc" analysis
     fi
   else
+    dc_rev="$(awk -F'\t' '$1 == "DevCouncil" && NF >= 3 { print $3; exit }' "$repo_root/scripts/module-pins.txt" 2>/dev/null || true)"
+    [ -n "$dc_rev" ] || dc_rev="4292ef7fbb25dab2c3f3cb41c8ca216035bef95b"
     echo "Note: sibling ../DevCouncil checkout not found." >&2
     echo "Install DevCouncil analysis components with Cargo:" >&2
-    echo "  cargo install --git https://github.com/bharathvbcr/DevCouncil.git --locked --force devmap-cli" >&2
-    echo "  cargo install --git https://github.com/bharathvbcr/DevCouncil.git --locked --force --bin dcstore dc-store" >&2
-    echo "  cargo install --git https://github.com/bharathvbcr/DevCouncil.git --locked --force --bin dcverify dc-verify" >&2
-    echo "  cargo install --git https://github.com/bharathvbcr/DevCouncil.git --locked --force --bin dcgrep dc-grep" >&2
+    echo "  cargo install --git https://github.com/bharathvbcr/DevCouncil.git --rev $dc_rev --locked --force devmap-cli" >&2
+    echo "  cargo install --git https://github.com/bharathvbcr/DevCouncil.git --rev $dc_rev --locked --force --bin dcstore dc-store" >&2
+    echo "  cargo install --git https://github.com/bharathvbcr/DevCouncil.git --rev $dc_rev --locked --force --bin dcverify dc-verify" >&2
+    echo "  cargo install --git https://github.com/bharathvbcr/DevCouncil.git --rev $dc_rev --locked --force --bin dcgrep dc-grep" >&2
   fi
 fi
 

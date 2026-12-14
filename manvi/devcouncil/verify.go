@@ -312,16 +312,19 @@ func (r *Registry) runRigor(ctx context.Context, diff string, planned []string, 
 	if coverage == "" {
 		degraded = append(degraded, coverageUnmeasuredNote)
 	}
-	stubDegraded, binaryScanDegraded := SplitDegraded(result.StubASTDegraded)
-	if len(stubDegraded) > 0 {
+	if len(result.StubASTDegraded) > 0 {
 		degraded = append(degraded, fmt.Sprintf(
 			"stub_detection: syntax tree could not analyse %d file(s), so weaker line checks ran instead: %s",
-			len(stubDegraded), strings.Join(stubDegraded, "; ")))
+			len(result.StubASTDegraded), strings.Join(result.StubASTDegraded, "; ")))
 	}
-	if len(binaryScanDegraded) > 0 {
+	if len(result.BinaryScanDegraded) > 0 {
+		entries := make([]string, len(result.BinaryScanDegraded))
+		for i, entry := range result.BinaryScanDegraded {
+			entries[i] = fmt.Sprintf("%s: %s", entry.Path, entry.Reason)
+		}
 		degraded = append(degraded, fmt.Sprintf(
 			"secret_scan: did not read %d binary file(s), so they have not been scanned for credentials: %s",
-			len(binaryScanDegraded), strings.Join(binaryScanDegraded, "; ")))
+			len(entries), strings.Join(entries, "; ")))
 	}
 
 	// Every gate dcverify ran is reported, and no setting here changes that.
