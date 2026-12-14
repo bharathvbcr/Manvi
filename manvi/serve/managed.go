@@ -5,6 +5,7 @@ import (
 	"container/list"
 	"context"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -928,7 +929,7 @@ func (r *ManagedRunner) harnessRef(raw json.RawMessage) (ManagedHarness, *Error)
 	if len(raw) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
 		return ref, nil
 	}
-	if e := decodeParams(raw, "work.runs.managed.prepare harness", &ref); e != nil {
+	if e := decodeParams(raw, "work.runs.managed.prepare harness", &ref, jsonv2.RejectUnknownMembers(true)); e != nil {
 		return ref, e
 	}
 	switch ref.Kind {

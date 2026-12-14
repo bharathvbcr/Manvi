@@ -208,11 +208,11 @@ func TestAdversarialResolveInlineSizeAndStrictness(t *testing.T) {
 		_, e := h.resolve(ctx, json.RawMessage(params))
 		return e
 	}
-	if e := call(`{"session_id":"s","provider":"claude","spec":{"kind":"named","name":"registered"},"tier":"x"}`); e != nil {
-		t.Errorf("unknown top-level param refused: %v", e)
+	if e := call(`{"session_id":"s","provider":"claude","spec":{"kind":"named","name":"registered"},"tier":"x"}`); e == nil || e.Code != ErrBadRequest {
+		t.Errorf("unknown top-level param = %v, want E_BAD_REQUEST", e)
 	}
-	if e := call(`{"session_id":"s","provider":"claude","spec":{"kind":"named","name":"registered","posture":"x"}}`); e != nil {
-		t.Errorf("unknown spec param refused: %v", e)
+	if e := call(`{"session_id":"s","provider":"claude","spec":{"kind":"named","name":"registered","posture":"x"}}`); e == nil || e.Code != ErrBadRequest {
+		t.Errorf("unknown spec param = %v, want E_BAD_REQUEST", e)
 	}
 	if e := call(`{"session_id":"s","provider":"claude","spec":{"kind":"named","name":"../x"}}`); e == nil {
 		t.Error("traversal name accepted")

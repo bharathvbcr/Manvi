@@ -681,6 +681,7 @@ func (s *Server) hello(raw json.RawMessage) (any, *Error) {
 		WithholdsProviderCredentials: capability.WithholdsProviderCredentials,
 		WithheldProviderEnv:          capability.WithheldProviderEnv,
 		AssistCallerClasses:          assistCallerClasses,
+		StrictOps:                    s.router.strictOps(),
 	}, nil
 }
 

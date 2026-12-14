@@ -64,12 +64,13 @@ type NoParams struct{}
 // OpMeta records the Go request and response types registered for an operation,
 // plus optional contract metadata.
 type OpMeta struct {
-	ReqType     reflect.Type
-	RespType    reflect.Type
-	ParamsName  string
-	ResultName  string
-	Passthrough string
-	Deprecated  bool
+	ReqType             reflect.Type
+	RespType            reflect.Type
+	ParamsName          string
+	ResultName          string
+	Passthrough         string
+	Deprecated          bool
+	StrictUnknownFields bool
 }
 
 // TypedOption customizes how RegisterTyped or RegisterTypedRaw decodes
@@ -77,13 +78,14 @@ type OpMeta struct {
 type TypedOption func(*typedConfig)
 
 type typedConfig struct {
-	paramsName        string
-	resultName        string
-	passthrough       string
-	deprecated        bool
-	allowEmptyParams  bool
-	useDecodeParams   bool
-	emptyParamsErrMsg string
+	paramsName          string
+	resultName          string
+	passthrough         string
+	deprecated          bool
+	strictUnknownFields bool
+	allowEmptyParams    bool
+	useDecodeParams     bool
+	emptyParamsErrMsg   string
 }
 
 // WithParamsName overrides the contract type name emitted for Req.
@@ -105,6 +107,15 @@ func WithPassthrough(target string) TypedOption {
 // WithDeprecated marks an operation as deprecated in the serve contract.
 func WithDeprecated() TypedOption {
 	return func(c *typedConfig) { c.deprecated = true }
+}
+
+// WithStrictUnknownFields declares that an operation rejects unknown top-level
+// request fields instead of ignoring them under protocol v1. Declared strict
+// operations are advertised in hello.strict_ops and recorded in
+// contracts/serve.ops.schema.json so host expectations cannot drift from runtime
+// behavior.
+func WithStrictUnknownFields() TypedOption {
+	return func(c *typedConfig) { c.strictUnknownFields = true }
 }
 
 // WithAllowEmptyParams permits empty params (treating them as zero-value Req).
@@ -202,12 +213,13 @@ func RegisterTyped[Req, Resp any](r *Router, name string, handler func(context.C
 		return err
 	}
 	r.recordMeta(name, OpMeta{
-		ReqType:     reqType,
-		RespType:    respType,
-		ParamsName:  cfg.paramsName,
-		ResultName:  cfg.resultName,
-		Passthrough: cfg.passthrough,
-		Deprecated:  cfg.deprecated,
+		ReqType:             reqType,
+		RespType:            respType,
+		ParamsName:          cfg.paramsName,
+		ResultName:          cfg.resultName,
+		Passthrough:         cfg.passthrough,
+		Deprecated:          cfg.deprecated,
+		StrictUnknownFields: cfg.strictUnknownFields,
 	})
 	return nil
 }
@@ -227,12 +239,13 @@ func RegisterTypedRaw[Req, Resp any](r *Router, name string, handler Handler, op
 		}
 	}
 	r.recordMeta(name, OpMeta{
-		ReqType:     reflect.TypeFor[Req](),
-		RespType:    reflect.TypeFor[Resp](),
-		ParamsName:  cfg.paramsName,
-		ResultName:  cfg.resultName,
-		Passthrough: cfg.passthrough,
-		Deprecated:  cfg.deprecated,
+		ReqType:             reflect.TypeFor[Req](),
+		RespType:            reflect.TypeFor[Resp](),
+		ParamsName:          cfg.paramsName,
+		ResultName:          cfg.resultName,
+		Passthrough:         cfg.passthrough,
+		Deprecated:          cfg.deprecated,
+		StrictUnknownFields: cfg.strictUnknownFields,
 	})
 	return nil
 }
@@ -284,6 +297,20 @@ func (r *Router) operations() []string {
 	}
 	sort.Strings(operations)
 	return operations
+}
+
+// strictOps returns the sorted list of registered operations that reject
+// unknown top-level request fields, derived directly from router metadata so
+// hello.strict_ops cannot drift from runtime registration.
+func (r *Router) strictOps() []string {
+	var strict []string
+	for name := range r.handlers {
+		if r.meta[name].StrictUnknownFields {
+			strict = append(strict, name)
+		}
+	}
+	sort.Strings(strict)
+	return strict
 }
 
 // managed copies the configured adapter set for `hello`. A nil result means no

@@ -155,25 +155,6 @@ const (
 	unknownRequestFieldsReject = "reject"
 )
 
-// opsIgnoringUnknownRequestFields lists the served operations whose request
-// decoders silently ignore unknown JSON object keys. Every other served
-// operation rejects unknown request fields (via strictParams, scanStrict,
-// decodeStrict, enhancementObject, json.RejectUnknownMembers, DisallowUnknownFields,
-// or dc-store's Input.fields).
-var opsIgnoringUnknownRequestFields = map[string]bool{
-	OpHello:              true,
-	OpPolicyCheckFile:    true,
-	OpPolicyCheckCommand: true,
-	OpCapabilityProbe:    true,
-	OpLocalScan:          true,
-	OpChatPrepare:        true,
-	OpChatSettle:         true,
-	OpChatForget:         true,
-	OpServeStatus:        true,
-	OpServeTakeover:      true,
-	opManagedWake:        true,
-}
-
 type serveContract struct {
 	Comment              string                    `json:"$comment"`
 	Protocol             int                       `json:"protocol"`
@@ -441,10 +422,10 @@ func currentContract(t *testing.T) serveContract {
 
 	unknownRequestFields := make(map[string]string, len(full))
 	for _, op := range full {
-		if opsIgnoringUnknownRequestFields[op] {
-			unknownRequestFields[op] = unknownRequestFieldsIgnore
-		} else {
+		if meta, ok := routerMeta[op]; ok && meta.StrictUnknownFields {
 			unknownRequestFields[op] = unknownRequestFieldsReject
+		} else {
+			unknownRequestFields[op] = unknownRequestFieldsIgnore
 		}
 	}
 	c := serveContract{
@@ -1429,4 +1410,224 @@ func TestCheckProtocol1AdditiveDetectsBreakingChanges(t *testing.T) {
 			t.Fatalf("expected protocol 2 to bypass protocol 1 baseline guard, got: %v", v)
 		}
 	})
+}
+
+func TestServeContractDeclaresStrictOpsAdditively(t *testing.T) {
+	raw, err := os.ReadFile(contractPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var committed serveContract
+	if err := json.Unmarshal(raw, &committed); err != nil {
+		t.Fatal(err)
+	}
+	if committed.Protocol != ProtocolVersion || ProtocolVersion != 1 {
+		t.Fatalf("protocol = %d: strict_ops is additive within protocol 1", committed.Protocol)
+	}
+	helloType := committed.Types["HelloResult"]
+	if helloType == nil || helloType.Fields["strict_ops"] == nil {
+		t.Fatalf("HelloResult.strict_ops is missing from %s", contractPath)
+	}
+	if helloType.Fields["strict_ops"].Required {
+		t.Fatalf("HelloResult.strict_ops must be optional within protocol 1")
+	}
+
+	// Stock server with HarnessModule advertises harness.resolve in strict_ops.
+	harnessOpts := Options{
+		Modules: []Module{
+			HarnessModule{Resolver: &HarnessResolver{Reserved: func(string) []string { return nil }}},
+		},
+	}
+	resp := roundTrip(t, harnessOpts, Request{ID: "h1", Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)})[0]
+	if !resp.OK {
+		t.Fatalf("hello failed: %+v", resp.Error)
+	}
+	var hello HelloResult
+	if err := json.Unmarshal(resp.Result, &hello); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(hello.StrictOps, []string{OpHarnessResolve}) {
+		t.Fatalf("hello.strict_ops = %v, want [%s]", hello.StrictOps, OpHarnessResolve)
+	}
+
+	// Server with no strict modules omits strict_ops cleanly.
+	bareResp := roundTrip(t, Options{}, Request{ID: "h2", Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)})[0]
+	if !bareResp.OK {
+		t.Fatalf("bare hello failed: %+v", bareResp.Error)
+	}
+	var bareHello HelloResult
+	if err := json.Unmarshal(bareResp.Result, &bareHello); err != nil {
+		t.Fatal(err)
+	}
+	if len(bareHello.StrictOps) != 0 {
+		t.Fatalf("bare hello.strict_ops = %v, want empty", bareHello.StrictOps)
+	}
+}
+
+// TestServeContractUnknownRequestFieldsMatchRuntime sends an unknown additive
+// JSON field to every registered v1 operation and verifies that runtime
+// unknown-field rejection matches Router.Metadata(), hello.strict_ops, and
+// contracts/serve.ops.schema.json. Any handler that adds strict unknown-field
+// rejection without declaring WithStrictUnknownFields() fails this test.
+func TestServeContractUnknownRequestFieldsMatchRuntime(t *testing.T) {
+	client := storeguard.NewClient(t, testsupport.DCStore(t), filepath.Join(t.TempDir(), "profile.sqlite"))
+	t.Cleanup(client.Close)
+	failure := func(err error) string { return err.Error() }
+	managed, err := NewManagedRunner(client, func(context.Context, codingagent.Options) (ManagedSession, error) {
+		return nil, errors.New("contract test starts no session")
+	}, failure)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = managed.Close() })
+	harnessResolver := newTestResolver(t)
+	if err := managed.SetHarness(harnessResolver); err != nil {
+		t.Fatal(err)
+	}
+	runner, err := NewEnhancementRunner(client, func(context.Context, string, string) (llm.Provider, error) {
+		return nil, errors.New("contract test resolves no provider")
+	}, failure)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = runner.Close() })
+	verify, err := NewVerifyRunner(VerifyDeps{
+		Client: client, Critic: &scriptedCritic{}, Devmap: func(string) DevmapClient { return &fakeDevmap{} },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = verify.Close() })
+	scan, err := NewScanRunner(ScanDeps{
+		Devmap: func(string) ScanDevmap { return &scanFakeDevmap{} },
+		Text:   func(string) ScanText { return &scanFakeText{} },
+		Board:  &scanFakeBoard{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = scan.Close() })
+
+	fullOpts := Options{
+		HardRules: true,
+		Modules: []Module{
+			WorkbenchModule{
+				Client: client, Runner: runner, Managed: managed, Scan: scan, Verify: verify,
+				Configuration: &EnhancementConfiguration{OK: true, Provider: "local", Model: "test"},
+				LegacyCRUDProxy: true,
+			},
+			HarnessModule{Resolver: harnessResolver},
+			ControlModule{Control: noServerControl{}},
+			PRModule{Workbench: client},
+			&PRReviewModule{},
+		},
+	}
+	srv := New(io.Discard, fullOpts)
+	if srv.configErr != nil {
+		t.Fatalf("configure full server: %v", srv.configErr)
+	}
+	meta := srv.router.Metadata()
+	servedOps := srv.router.operations()
+
+	// 1. Verify hello.strict_ops matches Router.Metadata() and committed contract.
+	helloResp := roundTrip(t, fullOpts, Request{ID: "hello", Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)})[0]
+	if !helloResp.OK {
+		t.Fatalf("hello failed: %+v", helloResp.Error)
+	}
+	var hello HelloResult
+	if err := json.Unmarshal(helloResp.Result, &hello); err != nil {
+		t.Fatal(err)
+	}
+	var expectedStrict []string
+	for _, op := range servedOps {
+		if meta[op].StrictUnknownFields {
+			expectedStrict = append(expectedStrict, op)
+		}
+	}
+	slices.Sort(expectedStrict)
+	if !slices.Equal(hello.StrictOps, expectedStrict) {
+		t.Fatalf("hello.strict_ops = %v, want %v", hello.StrictOps, expectedStrict)
+	}
+
+	committed := loadCommittedContract(t)
+	for _, op := range servedOps {
+		wantPolicy := unknownRequestFieldsIgnore
+		if meta[op].StrictUnknownFields {
+			wantPolicy = unknownRequestFieldsReject
+		}
+		if got := committed.UnknownRequestFields[op]; got != wantPolicy {
+			t.Errorf("committed contract unknown_request_fields[%q] = %q, want %q", op, got, wantPolicy)
+		}
+	}
+
+	// 2. Send a request containing an unknown additive field to EVERY registered op.
+	const unknownField = "__manvi_unknown_additive_field"
+	repoRoot := devmapRoot(t)
+	basePayloads := map[string]string{
+		OpHello:              `{"protocol":1,"` + unknownField + `":true}`,
+		OpPolicyCheckFile:    `{"root":` + quote(repoRoot) + `,"path":"a.go","op":"write","` + unknownField + `":true}`,
+		OpPolicyCheckCommand: `{"root":` + quote(repoRoot) + `,"command":"go test ./...","` + unknownField + `":true}`,
+		OpChatForget:         `{"session_id":"s1","` + unknownField + `":true}`,
+		OpServeCancel:        `{"id":"missing","` + unknownField + `":true}`,
+		OpServeStopAll:       `{"wait_ms":1,"` + unknownField + `":true}`,
+		OpHarnessResolve:     `{"session_id":"s1","provider":"local","spec":{"kind":"named","name":"registered"},"` + unknownField + `":true}`,
+		OpWorkReviewPR:       `{"checkout_path":` + quote(repoRoot) + `,"base_sha":"` + strings.Repeat("a", 40) + `","head_sha":"` + strings.Repeat("b", 40) + `","budget_envelope":{"max_spend_nano_usd":1000},"repo":"o/r","pr_number":1,"` + unknownField + `":true}`,
+		"work.runs.managed.prepare": `{"id":"run-missing","request_id":"req-1","expected_revision":1,"` + unknownField + `":true}`,
+		OpWorkAssistComplete: `{"system":"s","user":"u","max_output_tokens":16,"dry_run":true,"` + unknownField + `":true}`,
+	}
+
+	isUnknownFieldError := func(e *Error) bool {
+		if e == nil {
+			return false
+		}
+		msg := strings.ToLower(e.Message)
+		return strings.Contains(msg, unknownField) ||
+			strings.Contains(msg, "unknown object member") ||
+			strings.Contains(msg, "unknown field")
+	}
+
+	ctx := context.Background()
+	for _, op := range servedOps {
+		payload := basePayloads[op]
+		if payload == "" {
+			payload = `{"` + unknownField + `":true}`
+		}
+		_, opErr := srv.handle(ctx, Request{ID: "u-" + op, Op: op, Params: json.RawMessage(payload)})
+		if meta[op].Passthrough == "dc-store" && opErr != nil && strings.Contains(opErr.Message, "request_id is required") {
+			payload = `{"request_id":"req-contract-1","id":"id-contract-1","expected_revision":0,"` + unknownField + `":true}`
+			_, opErr = srv.handle(ctx, Request{ID: "u-" + op + "-reqid", Op: op, Params: json.RawMessage(payload)})
+		}
+		strict := meta[op].StrictUnknownFields
+		rejectedUnknown := isUnknownFieldError(opErr)
+		if strict {
+			if meta[op].Passthrough == "dc-store" && opErr != nil && opErr.Code == "not_found" {
+				// Deprecated dc-store passthrough mutations look up the target
+				// record before calling Input::fields; skip record seeding here.
+				continue
+			}
+			if !rejectedUnknown {
+				t.Errorf("declared strict op %q did not reject unknown field %q (err=%v)", op, unknownField, opErr)
+			}
+			wantCode := ErrBadRequest
+			if meta[op].Passthrough == "dc-store" {
+				wantCode = "invalid_input"
+			}
+			if opErr == nil || opErr.Code != wantCode {
+				t.Errorf("declared strict op %q error code = %v, want %q", op, opErr, wantCode)
+			}
+		} else if rejectedUnknown {
+			t.Errorf("lenient op %q rejected unknown additive field %q without declaring WithStrictUnknownFields() (err=%v)", op, unknownField, opErr)
+		}
+	}
+
+	// 3. Verify work.runs.managed.prepare accepts unknown top-level fields while
+	//    rejecting unknown fields inside its nested security-widening harness object.
+	_, nestedErr := srv.handle(ctx, Request{
+		ID:     "managed-nested-harness",
+		Op:     "work.runs.managed.prepare",
+		Params: json.RawMessage(`{"id":"run-1","request_id":"req-1","expected_revision":1,"harness":{"kind":"named","name":"registered","` + unknownField + `":true}}`),
+	})
+	if nestedErr == nil || nestedErr.Code != ErrBadRequest || !isUnknownFieldError(nestedErr) {
+		t.Fatalf("work.runs.managed.prepare nested harness unknown field = %v, want E_BAD_REQUEST rejecting unknown field", nestedErr)
+	}
 }
