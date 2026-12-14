@@ -1,0 +1,458 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+)
+
+var episodeFileRe = regexp.MustCompile(`^(.+)\.rep(\d+)\.json$`)
+
+// EpisodeRow matches the standard bench/results/ row schema read by
+// bench/compare.py and bench/mh/stats.py, extended with Go-internal Manvi
+// telemetry.
+type EpisodeRow struct {
+	Task         string         `json:"task"`
+	Rep          int            `json:"rep"`
+	Seed         *int           `json:"seed"`
+	Passed       bool           `json:"passed"`
+	Finished     bool           `json:"finished"`
+	StopReason   string         `json:"stop_reason"`
+	Steps        int            `json:"steps"`
+	ToolCalls    int            `json:"tool_calls"`
+	WallS        float64        `json:"wall_s"`
+	PromptTokens int            `json:"prompt_tokens"`
+	OutputTokens int            `json:"output_tokens"`
+	ToolErrors   int            `json:"tool_errors"`
+	Errors       []string       `json:"errors,omitempty"`
+	Manvi        ManviTelemetry `json:"manvi"`
+}
+
+// EpisodePayload is the JSON object written to {task}.rep{n}.json.
+type EpisodePayload struct {
+	Model        string         `json:"model"`
+	Config       map[string]any `json:"config"`
+	Task         string         `json:"task"`
+	Row          EpisodeRow     `json:"row"`
+	Protocol     map[string]any `json:"protocol"`
+	Run          map[string]any `json:"run"`
+	VerifyOutput string         `json:"verify_output"`
+	VerifyRecord map[string]any `json:"verify_record,omitempty"`
+	Manvi        ManviTelemetry `json:"manvi"`
+}
+
+type episodeEntry struct {
+	task    string
+	rep     int
+	path    string
+	payload map[string]any
+}
+
+// EpisodeFilename returns `{task}.rep{rep}.json`.
+func EpisodeFilename(task string, rep int) string {
+	return fmt.Sprintf("%s.rep%d.json", task, rep)
+}
+
+// ParseEpisodeFilename extracts (task, rep, true) from `{task}.rep{rep}.json`.
+func ParseEpisodeFilename(name string) (string, int, bool) {
+	m := episodeFileRe.FindStringSubmatch(name)
+	if m == nil {
+		return "", 0, false
+	}
+	rep, err := strconv.Atoi(m[2])
+	if err != nil {
+		return "", 0, false
+	}
+	return m[1], rep, true
+}
+
+// WriteJSONAtomic writes v as formatted JSON to a sibling temp file, fsyncs
+// the file, atomically renames it over path, and fsyncs the parent directory.
+// Matches bench/mh/runtime.py:write_json_atomic.
+func WriteJSONAtomic(path string, v any) error {
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(absPath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	prefix := ".tmp-episode-"
+	if filepath.Base(absPath) == "summary.json" {
+		prefix = ".tmp-summary-"
+	}
+	tmp, err := os.CreateTemp(dir, prefix+"*.json")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	raw, err := json.MarshalIndent(v, "", " ")
+	if err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	raw = append(raw, '\n')
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, absPath); err != nil {
+		return err
+	}
+	cleanup = false
+
+	if dfd, err := os.Open(dir); err == nil {
+		_ = dfd.Sync()
+		_ = dfd.Close()
+	}
+	return nil
+}
+
+// WriteEpisode atomically writes one episode JSON file to outdir.
+func WriteEpisode(outdir, task string, rep int, payload EpisodePayload) (string, error) {
+	path := filepath.Join(outdir, EpisodeFilename(task, rep))
+	if err := WriteJSONAtomic(path, payload); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
+// BuildSummary derives summary.json from every {task}.rep{n}.json episode on
+// disk in outdir, matching bench/mh/runtime.py:build_summary so bench/compare.py
+// and bench/mh/stats.py can analyze manvibench cells directly.
+func BuildSummary(
+	outdir string,
+	model string,
+	config map[string]any,
+	protocol map[string]any,
+	outcomes map[string]any,
+) (map[string]any, error) {
+	cell, err := loadCell(outdir)
+	if err != nil {
+		return nil, err
+	}
+	rows := make([]map[string]any, 0, len(cell))
+	for _, ep := range cell {
+		row, ok := ep.payload["row"].(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("%s: episode has no row object", ep.path)
+		}
+		rows = append(rows, row)
+	}
+	if err := refuseUncovered(outdir, rows); err != nil {
+		return nil, err
+	}
+
+	for _, ep := range cell {
+		if m, _ := ep.payload["model"].(string); m != model {
+			return nil, fmt.Errorf("%s: episode records model %q, not %q", ep.path, m, model)
+		}
+	}
+
+	cfg := config
+	if len(cell) > 0 {
+		if firstCfg, ok := cell[0].payload["config"].(map[string]any); ok {
+			if wantName, ok := config["name"].(string); ok {
+				if gotName, _ := firstCfg["name"].(string); gotName != wantName {
+					return nil, fmt.Errorf("%s: episodes record config %q, not %q", outdir, gotName, wantName)
+				}
+			}
+			cfg = firstCfg
+		}
+	}
+
+	proto := protocol
+	if len(cell) > 0 {
+		if firstProto, ok := cell[0].payload["protocol"].(map[string]any); ok {
+			proto = firstProto
+		}
+	}
+
+	n := len(rows)
+	passed := 0
+	wallTotal := 0.0
+	outTokens := 0
+	repSet := map[int]bool{}
+	for _, r := range rows {
+		if b, _ := r["passed"].(bool); b {
+			passed++
+		}
+		wallTotal += asFloat(r["wall_s"])
+		outTokens += asInt(r["output_tokens"])
+		repSet[asInt(r["rep"])] = true
+	}
+
+	reps := make([]int, 0, len(repSet))
+	for rep := range repSet {
+		reps = append(reps, rep)
+	}
+	sort.Ints(reps)
+	repBounds := []int{}
+	if len(reps) > 0 {
+		repBounds = []int{reps[0], reps[len(reps)-1]}
+	}
+
+	passRate := 0.0
+	if n > 0 {
+		passRate = round1(100.0 * float64(passed) / float64(n))
+	}
+
+	summary := map[string]any{
+		"model":         model,
+		"config":        cfg,
+		"n":             n,
+		"passed":        passed,
+		"pass_rate":     passRate,
+		"wall_s":        round1(wallTotal),
+		"output_tokens": outTokens,
+		"seed_base":     unanimousRunField(cell, "seed_base"),
+		"repeat":        unanimousRunField(cell, "repeat"),
+		"rep_offset":    unanimousRunField(cell, "rep_offset"),
+		"reps":          repBounds,
+		"protocol":      proto,
+		"derived_from": map[string]any{
+			"episodes": n,
+			"runs":     groupRuns(cell),
+		},
+		"rows": rows,
+	}
+	if outcomes != nil {
+		summary["outcomes"] = outcomes
+	}
+	return summary, nil
+}
+
+// WriteSummary derives and atomically writes summary.json in outdir.
+func WriteSummary(
+	outdir string,
+	model string,
+	config map[string]any,
+	protocol map[string]any,
+	outcomes map[string]any,
+) (map[string]any, error) {
+	summary, err := BuildSummary(outdir, model, config, protocol, outcomes)
+	if err != nil {
+		return nil, err
+	}
+	if err := WriteJSONAtomic(filepath.Join(outdir, "summary.json"), summary); err != nil {
+		return nil, err
+	}
+	return summary, nil
+}
+
+func loadCell(outdir string) ([]episodeEntry, error) {
+	entries, err := os.ReadDir(outdir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("%s: cannot list cell: %w", outdir, err)
+	}
+	var out []episodeEntry
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		task, rep, ok := ParseEpisodeFilename(e.Name())
+		if !ok {
+			continue
+		}
+		p := filepath.Join(outdir, e.Name())
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			return nil, fmt.Errorf("%s: unreadable episode: %w", p, err)
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(raw, &payload); err != nil {
+			return nil, fmt.Errorf("%s: invalid episode JSON: %w", p, err)
+		}
+		out = append(out, episodeEntry{
+			task:    task,
+			rep:     rep,
+			path:    p,
+			payload: payload,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].rep != out[j].rep {
+			return out[i].rep < out[j].rep
+		}
+		return out[i].task < out[j].task
+	})
+	return out, nil
+}
+
+func refuseUncovered(outdir string, rows []map[string]any) error {
+	p := filepath.Join(outdir, "summary.json")
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("%s: existing summary is unreadable (%w); refusing to overwrite", p, err)
+	}
+	var old map[string]any
+	if err := json.Unmarshal(raw, &old); err != nil {
+		return fmt.Errorf("%s: existing summary is invalid JSON (%w); refusing to overwrite", p, err)
+	}
+	oldRows, ok := old["rows"].([]any)
+	if !ok {
+		return fmt.Errorf("%s: existing summary has no rows list; refusing to overwrite", p)
+	}
+	have := map[string]bool{}
+	for _, r := range rows {
+		key := fmt.Sprintf("%s.rep%d", asString(r["task"]), asInt(r["rep"]))
+		have[key] = true
+	}
+	var lost []string
+	for _, item := range oldRows {
+		r, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		key := fmt.Sprintf("%s.rep%d", asString(r["task"]), asInt(r["rep"]))
+		if !have[key] {
+			lost = append(lost, key)
+		}
+	}
+	if len(lost) > 0 {
+		sort.Strings(lost)
+		shown := lost
+		suffix := ""
+		if len(shown) > 5 {
+			shown = shown[:5]
+			suffix = " ..."
+		}
+		return fmt.Errorf("%s: %d recorded row(s) have no episode file on disk (%s%s); refusing to rebuild summary without them",
+			p, len(lost), strings.Join(shown, ", "), suffix)
+	}
+	return nil
+}
+
+func unanimousRunField(cell []episodeEntry, field string) any {
+	if len(cell) == 0 {
+		return nil
+	}
+	var first any
+	hasFirst := false
+	for _, ep := range cell {
+		runMap, _ := ep.payload["run"].(map[string]any)
+		val := runMap[field]
+		if !hasFirst {
+			first = val
+			hasFirst = true
+			continue
+		}
+		if fmt.Sprintf("%#v", val) != fmt.Sprintf("%#v", first) {
+			return nil
+		}
+	}
+	return first
+}
+
+func groupRuns(cell []episodeEntry) []map[string]any {
+	if len(cell) == 0 {
+		return []map[string]any{}
+	}
+	type group struct {
+		key   string
+		value any
+		count int
+	}
+	var order []string
+	groups := map[string]*group{}
+	for _, ep := range cell {
+		v := ep.payload["run"]
+		raw, _ := json.Marshal(v)
+		k := string(raw)
+		if g, ok := groups[k]; ok {
+			g.count++
+			continue
+		}
+		order = append(order, k)
+		groups[k] = &group{key: k, value: v, count: 1}
+	}
+	out := make([]map[string]any, 0, len(order))
+	for _, k := range order {
+		g := groups[k]
+		out = append(out, map[string]any{
+			"run":      g.value,
+			"episodes": g.count,
+		})
+	}
+	return out
+}
+
+func round1(v float64) float64 {
+	return math.Round(v*10) / 10
+}
+
+func asFloat(v any) float64 {
+	switch n := v.(type) {
+	case float64:
+		return n
+	case int:
+		return float64(n)
+	case int64:
+		return float64(n)
+	default:
+		return 0
+	}
+}
+
+func asInt(v any) int {
+	switch n := v.(type) {
+	case int:
+		return n
+	case int64:
+		return int(n)
+	case float64:
+		return int(n)
+	default:
+		return 0
+	}
+}
+
+func asString(v any) string {
+	s, _ := v.(string)
+	return s
+}
+
+// Slugify produces a filesystem-safe cell directory slug matching bench/run.py.
+func Slugify(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '-' || r == '_':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('_')
+		}
+	}
+	out := strings.Trim(b.String(), "_")
+	if out == "" {
+		return "model"
+	}
+	return out
+}

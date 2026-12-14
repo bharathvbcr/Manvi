@@ -29,14 +29,15 @@ func TestRunAndReflectShareOneRunEnvSetup(t *testing.T) {
 			}
 		}
 	}
-	// The effort validation is in the shared owner, not dropped.
-	raw, err := os.ReadFile("runenv.go")
+	// The effort validation is in the shared owner (internal/harnessrun/runenv.go),
+	// not dropped.
+	raw, err := os.ReadFile("../../internal/harnessrun/runenv.go")
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, want := range []string{"agent.PlanEffort(", "capability.Validate("} {
 		if !strings.Contains(string(raw), want) {
-			t.Errorf("runenv.go lacks %s", want)
+			t.Errorf("internal/harnessrun/runenv.go lacks %s", want)
 		}
 	}
 }

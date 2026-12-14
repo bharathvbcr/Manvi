@@ -7,9 +7,9 @@ import (
 	"strings"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
-	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
+	"github.com/bharathvbcr/Manvi/manvi/internal/harnessrun"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
@@ -67,66 +67,52 @@ func (e runEnv) subAgentConfig(reg *flags.Registry, pipeline *tools.Registry, na
 // ctx bounds the provider build, which can probe a local server for its address
 // and wait on the spend ledger's lock.
 func buildRunEnv(ctx context.Context, notes io.Writer, reg *flags.Registry, pipeline *tools.Registry) (runEnv, error) {
-	providerName, _, err := reg.String(flags.LLMDefaultProvider)
-	if err != nil {
-		return runEnv{}, err
-	}
-	resolver := credentials.NewResolver()
-	provider, err := buildProvider(ctx, providerName, reg, resolver, notes, "")
-	if err != nil {
-		return runEnv{}, err
-	}
-	tiers, err := checkTiers(reg, providerName)
-	if err != nil {
-		return runEnv{}, err
-	}
-	if set := tiers.inactiveOverrides(); len(set) > 0 {
-		if _, err := fmt.Fprintf(notes, "manvi: %s set, but the tier profile applies on %s only and this run is on %s\n",
-			strings.Join(set, ", "), anthropic.Name, providerName); err != nil {
-			return runEnv{}, err
-		}
-	}
-	team, err := buildTeamRegistry(ctx, reg, resolver, notes, provider, tiers)
-	if err != nil {
-		return runEnv{}, err
-	}
-	models, err := registerSessionLLM(pipeline, team)
-	if err != nil {
-		return runEnv{}, err
-	}
-
-	model, _, err := resolveModelFor(ctx, providerName, provider, reg)
-	if err != nil {
-		return runEnv{}, err
-	}
-	effort, _, _, err := mainEffort(reg, providerName)
-	if err != nil {
-		return runEnv{}, err
-	}
-	effortCeiling, _, err := reg.String(flags.LLMEffortCeiling)
-	if err != nil {
-		return runEnv{}, err
-	}
-	if effort != "" || effortCeiling != "" {
-		// Checked here rather than at request time for the reason the TUI checks
-		// it at attach: an effort the model does not accept is a configuration
-		// mistake, and found now it names the setting instead of arriving as a
-		// refused request after the run has started.
-		if capability, ok := provider.Capability(model); ok {
-			if verr := capability.Validate(llm.Request{Model: model, Effort: effort}); verr != nil {
-				return runEnv{}, verr
+	var tiers tierTable
+	shared, err := harnessrun.BuildRunEnv(ctx, notes, reg, pipeline, harnessrun.RunEnvHooks{
+		ProviderHooks: harnessrun.ProviderHooks{
+			AnthropicWorkspace:   anthropicWorkspace,
+			ArmAnthropicFallback: armAnthropicFallback,
+			ApplyWebSearch:       applyWebSearch,
+			MeterHosted:          meterHostedProvider,
+			LocalConfig:          localConfig,
+			ResolveLocalEndpoint: resolveLocalEndpoint,
+		},
+		AfterProvider: func(ctx context.Context, providerName string, provider llm.Provider, resolver *credentials.Resolver) (*llm.Registry, error) {
+			var tErr error
+			tiers, tErr = checkTiers(reg, providerName)
+			if tErr != nil {
+				return nil, tErr
 			}
-			// The same plan the loop builds, from the same function, so a
-			// ceiling accepted here cannot be one the turn then refuses.
-			if _, verr := agent.PlanEffort(capability, effort, effortCeiling); verr != nil {
-				return runEnv{}, fmt.Errorf("%s=%s: %w", flags.EnvKey(flags.LLMEffortCeiling), effortCeiling, verr)
+			if set := tiers.inactiveOverrides(); len(set) > 0 {
+				if _, wErr := fmt.Fprintf(notes, "manvi: %s set, but the tier profile applies on %s only and this run is on %s\n",
+					strings.Join(set, ", "), anthropic.Name, providerName); wErr != nil {
+					return nil, wErr
+				}
 			}
-		}
+			return buildTeamRegistry(ctx, reg, resolver, notes, provider, tiers)
+		},
+		RegisterLLM: registerSessionLLM,
+		ResolveModel: func(ctx context.Context, providerName string, provider llm.Provider, reg *flags.Registry) (string, error) {
+			model, _, mErr := resolveModelFor(ctx, providerName, provider, reg)
+			return model, mErr
+		},
+		ResolveEffort: func(reg *flags.Registry, providerName string) (string, error) {
+			effort, _, _, eErr := mainEffort(reg, providerName)
+			return effort, eErr
+		},
+		NewScrubber: newArmedScrubber,
+	})
+	if err != nil {
+		return runEnv{}, err
 	}
-
 	return runEnv{
-		providerName: providerName, provider: provider, tiers: tiers, models: models,
-		model: model, effort: effort, effortCeiling: effortCeiling,
-		scrubber: newArmedScrubber(resolver),
+		providerName:  shared.ProviderName,
+		provider:      shared.Provider,
+		tiers:         tiers,
+		models:        shared.Models,
+		model:         shared.Model,
+		effort:        shared.Effort,
+		effortCeiling: shared.EffortCeiling,
+		scrubber:      shared.Scrubber,
 	}, nil
 }
