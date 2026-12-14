@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bharathvbcr/Manvi/manvi/childenv"
 	"github.com/bharathvbcr/Manvi/manvi/sandbox"
 )
 
@@ -244,6 +245,7 @@ func runContainmentProbe(
 
 	cmd := exec.CommandContext(probeCtx, wrapped.Argv[0], wrapped.Argv[1:]...) //nolint:gosec // wrapped.Argv is constructed by sandbox.WrapExecCommand
 	cmd.Dir = workDir
+	cmd.Env = childenv.Inherit()
 	cmd.ExtraFiles = wrapped.ExtraFiles
 	var outBuf bytes.Buffer
 	cmd.Stdout = &outBuf

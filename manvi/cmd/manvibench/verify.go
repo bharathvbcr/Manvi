@@ -9,6 +9,8 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+
+	"github.com/bharathvbcr/Manvi/manvi/childenv"
 )
 
 const maxVerifyOutputBytes = 4 << 20 // 4 MiB cap on verifier JSON stdout/stderr
@@ -47,7 +49,9 @@ func VerifySandbox(
 		args = append(args, "--tasks-dir", tasksDir)
 	}
 	cmd := exec.CommandContext(ctx, pythonExe, args...) //nolint:gosec // pythonExe and args are fixed CLI bridge arguments
-	env := os.Environ()
+	// The grader needs no provider credential: start it from childenv's
+	// environment, which withholds them, as every other child is.
+	env := childenv.Inherit()
 	env = setEnvVar(env, "PYTHONPATH", benchRoot)
 	if allowUncontained {
 		env = setEnvVar(env, uncontainedEnvKey, "1")
