@@ -16,7 +16,7 @@ func initSanitizationTestRepo(t *testing.T) string {
 	dir := t.TempDir()
 	runGitCmd := func(args ...string) {
 		t.Helper()
-		cmd := exec.Command("git", args...)
+		cmd := exec.CommandContext(t.Context(), "git", args...) //nolint:gosec // G204: fixed git command on isolated test fixture
 		cmd.Dir = dir
 		cmd.Env = append(os.Environ(),
 			"GIT_AUTHOR_NAME=Test",
@@ -91,7 +91,7 @@ func TestExecGitSanitizationBlocksWritableHooks(t *testing.T) {
 			if err := os.WriteFile(seedPath, []byte("changed\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			addCmd := exec.Command("git", "add", "seed.txt")
+			addCmd := exec.CommandContext(t.Context(), "git", "add", "seed.txt")
 			addCmd.Dir = repo
 			if out, err := addCmd.CombinedOutput(); err != nil {
 				t.Fatalf("git add: %v\n%s", err, out)
@@ -110,7 +110,7 @@ func TestExecGitSanitizationBlocksWritableHooks(t *testing.T) {
 				t.Fatal(err)
 			}
 			if tc.setConfig {
-				cmd := exec.Command("git", "config", "core.hooksPath", tc.hooksDir)
+				cmd := exec.CommandContext(t.Context(), "git", "config", "core.hooksPath", tc.hooksDir) //nolint:gosec // G204: fixed git config on isolated test fixture
 				cmd.Dir = repo
 				if out, err := cmd.CombinedOutput(); err != nil {
 					t.Fatalf("git config core.hooksPath: %v\n%s", err, out)
@@ -142,7 +142,7 @@ func TestExecGitSanitizationDisablesFSMonitor(t *testing.T) {
 	if err := os.WriteFile(script, []byte("#!/bin/sh\necho ran > '"+marker+"'\n"), 0o700); err != nil { //nolint:gosec // executable test script in t.TempDir
 		t.Fatal(err)
 	}
-	cmd := exec.Command("git", "config", "core.fsmonitor", script)
+	cmd := exec.CommandContext(t.Context(), "git", "config", "core.fsmonitor", script) //nolint:gosec // G204: fixed git config on isolated test fixture
 	cmd.Dir = repo
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("git config core.fsmonitor: %v\n%s", err, out)
