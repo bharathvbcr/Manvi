@@ -349,7 +349,9 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 	}
 
 	// Execute each persona in complete isolation (fresh prompt, zero shared history,
-	// no write tools, no cross-persona leakage).
+	// no write tools, no cross-persona leakage). When an incremental delta is
+	// empty, short-circuit before invoking Bedrock personas (zero calls, zero
+	// spend) while still emitting a valid Ed25519-signed dc.ReviewRecord.
 	type personaOutcome struct {
 		run          dc.ReviewerRun
 		findings     []personaFinding
@@ -360,52 +362,66 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 	}
 	outcomes := make([]personaOutcome, len(personas))
 	var isolationVerified = true
-	for i, persona := range personas {
-		userPrompt := buildIsolatedPersonaPrompt(persona, rubric, params, diffScope)
-		req := llm.Request{
-			Model:       persona.Model,
-			System:      persona.SystemPrompt,
-			Messages:    []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: userPrompt}}}},
-			Tools:       nil,
-			MaxTokens:   persona.MaxTokens,
-			NoToolCalls: true,
-			ServiceTier: persona.InferenceTier,
-		}
-		// Isolation verification: confirm fresh 1-message history and zero tools.
-		if len(req.Messages) != 1 || len(req.Tools) != 0 || !req.NoToolCalls {
-			isolationVerified = false
-		}
-
-		text, usage, callErr := invokeMeteredReview(runCtx, meteredProvider, req)
-		if callErr != nil {
-			status := dc.ReviewerFailed
-			if errors.Is(callErr, context.Canceled) {
-				status = dc.ReviewerCancelled
-			}
+	emptyIncrementalDelta := diffScope.IncrementalFromSHA != "" && len(diffScope.FilesReviewed) == 0
+	if emptyIncrementalDelta {
+		for i, persona := range personas {
 			outcomes[i] = personaOutcome{
 				run: dc.ReviewerRun{
 					ID:      persona.ID,
 					Persona: persona.Persona,
 					Model:   persona.Model,
-					Status:  status,
-					Error:   truncateReviewText(callErr.Error(), 512),
+					Status:  dc.ReviewerCompleted,
 				},
-				budgetHit: errors.Is(callErr, budget.ErrExhausted),
 			}
-			continue
 		}
-		parsedSummary, parsedFindings := parsePersonaResponse(persona.Persona, text)
-		outcomes[i] = personaOutcome{
-			run: dc.ReviewerRun{
-				ID:      persona.ID,
-				Persona: persona.Persona,
-				Model:   persona.Model,
-				Status:  dc.ReviewerCompleted,
-			},
-			findings:     parsedFindings,
-			summary:      parsedSummary,
-			inputTokens:  usage.InputTokens,
-			outputTokens: usage.OutputTokens,
+	} else {
+		for i, persona := range personas {
+			userPrompt := buildIsolatedPersonaPrompt(persona, rubric, params, diffScope)
+			req := llm.Request{
+				Model:       persona.Model,
+				System:      persona.SystemPrompt,
+				Messages:    []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: userPrompt}}}},
+				Tools:       nil,
+				MaxTokens:   persona.MaxTokens,
+				NoToolCalls: true,
+				ServiceTier: persona.InferenceTier,
+			}
+			// Isolation verification: confirm fresh 1-message history and zero tools.
+			if len(req.Messages) != 1 || len(req.Tools) != 0 || !req.NoToolCalls {
+				isolationVerified = false
+			}
+
+			text, usage, callErr := invokeMeteredReview(runCtx, meteredProvider, req)
+			if callErr != nil {
+				status := dc.ReviewerFailed
+				if errors.Is(callErr, context.Canceled) {
+					status = dc.ReviewerCancelled
+				}
+				outcomes[i] = personaOutcome{
+					run: dc.ReviewerRun{
+						ID:      persona.ID,
+						Persona: persona.Persona,
+						Model:   persona.Model,
+						Status:  status,
+						Error:   truncateReviewText(callErr.Error(), 512),
+					},
+					budgetHit: errors.Is(callErr, budget.ErrExhausted),
+				}
+				continue
+			}
+			parsedSummary, parsedFindings := parsePersonaResponse(persona.Persona, text)
+			outcomes[i] = personaOutcome{
+				run: dc.ReviewerRun{
+					ID:      persona.ID,
+					Persona: persona.Persona,
+					Model:   persona.Model,
+					Status:  dc.ReviewerCompleted,
+				},
+				findings:     parsedFindings,
+				summary:      parsedSummary,
+				inputTokens:  usage.InputTokens,
+				outputTokens: usage.OutputTokens,
+			}
 		}
 	}
 
@@ -479,7 +495,9 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 	// Build and Ed25519-sign dc.ReviewRecord.
 	isoProbe := dc.IsolationPassed
 	isoDetail := "Each reviewer executed in a fresh single-turn read-only context with zero shared deliberation history and no write tools."
-	if !isolationVerified {
+	if emptyIncrementalDelta {
+		isoDetail = "Incremental delta was empty; zero Bedrock persona calls were required."
+	} else if !isolationVerified {
 		isoProbe = dc.IsolationFailed
 		isoDetail = "Isolation invariant check failed."
 	}
@@ -514,7 +532,7 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 
 	// Optional opt-in auto-fix workflow (never holds GitHub credentials).
 	var autoFixRes *PRAutoFixResult
-	if params.AutoFix != nil && params.AutoFix.Enabled {
+	if !emptyIncrementalDelta && params.AutoFix != nil && params.AutoFix.Enabled {
 		afRes, afIn, afOut := m.runAutoFix(runCtx, root, params, meteredProvider, inlineComments)
 		totalInTok += afIn
 		totalOutTok += afOut
@@ -528,7 +546,10 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 
 	overallSummary := fmt.Sprintf("Completed %d/%d independent reviewer personas on %d file(s) (%d finding(s)).",
 		completedCount, len(personas), len(diffScope.FilesReviewed), len(recordFindings))
-	if len(summaries) > 0 {
+	if emptyIncrementalDelta {
+		overallSummary = fmt.Sprintf("Skipped Bedrock review: incremental delta since %s is empty (0 file(s) changed, %d file(s) skipped).",
+			diffScope.IncrementalFromSHA, len(diffScope.FilesSkipped))
+	} else if len(summaries) > 0 {
 		overallSummary += "\n\n" + strings.Join(summaries, "\n")
 	}
 
@@ -573,8 +594,11 @@ func buildPRDiffScope(ctx context.Context, root, baseSHA, headSHA, lastReviewedS
 	incrementalFrom := ""
 	targetSet := make(map[string]bool, len(allFiles))
 
-	if lastReviewedSHA != "" && lastReviewedSHA != headSHA {
-		if _, verifyErr := scanGit(ctx, root, "cat-file", "-e", lastReviewedSHA+"^{commit}"); verifyErr == nil {
+	if lastReviewedSHA != "" {
+		if lastReviewedSHA == headSHA {
+			diffFrom = lastReviewedSHA
+			incrementalFrom = lastReviewedSHA
+		} else if _, verifyErr := scanGit(ctx, root, "cat-file", "-e", lastReviewedSHA+"^{commit}"); verifyErr == nil {
 			deltaFiles, deltaErr := gitChangedFiles(ctx, root, lastReviewedSHA, headSHA)
 			if deltaErr == nil {
 				diffFrom = lastReviewedSHA
@@ -612,29 +636,35 @@ func buildPRDiffScope(ctx context.Context, root, baseSHA, headSHA, lastReviewedS
 	slices.Sort(skipped)
 
 	// Filter DevMap slices to those relevant to reviewed files.
+	// When reviewedSet is empty (e.g. empty incremental delta), retain zero slices.
 	reviewedSet := make(map[string]bool, len(reviewed))
 	for _, f := range reviewed {
 		reviewedSet[f] = true
 	}
 	var filteredSlices []PRDevMapSlice
-	for _, s := range slicesIn {
-		if len(reviewedSet) == 0 || reviewedSet[s.Path] {
-			filteredSlices = append(filteredSlices, s)
+	if len(reviewedSet) > 0 {
+		for _, s := range slicesIn {
+			if reviewedSet[s.Path] {
+				filteredSlices = append(filteredSlices, s)
+			}
 		}
 	}
 
-	args := []string{"diff", "--unified=3", diffFrom + ".." + headSHA}
-	if len(reviewed) > 0 {
-		args = append(args, "--")
-		args = append(args, reviewed...)
-	}
-	diffBytes, err := scanGit(ctx, root, args...)
-	if err != nil {
-		return prDiffScope{}, err
-	}
-	diffText := string(diffBytes)
-	if len(diffText) > maxPRReviewDiffBytes {
-		diffText = diffText[:maxPRReviewDiffBytes] + "\n... (diff truncated)\n"
+	var diffText string
+	if incrementalFrom == "" || len(reviewed) > 0 {
+		args := []string{"diff", "--unified=3", diffFrom + ".." + headSHA}
+		if len(reviewed) > 0 {
+			args = append(args, "--")
+			args = append(args, reviewed...)
+		}
+		diffBytes, err := scanGit(ctx, root, args...)
+		if err != nil {
+			return prDiffScope{}, err
+		}
+		diffText = string(diffBytes)
+		if len(diffText) > maxPRReviewDiffBytes {
+			diffText = diffText[:maxPRReviewDiffBytes] + "\n... (diff truncated)\n"
+		}
 	}
 
 	return prDiffScope{

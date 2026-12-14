@@ -451,3 +451,151 @@ func TestPRReviewOptInAutoFixVerifiedAndSkipsFork(t *testing.T) {
 		t.Fatalf("expected fork auto-fix skip, got %+v", forkRes.AutoFix)
 	}
 }
+
+func TestPRReviewEmptyIncrementalDeltaShortCircuitsBedrock(t *testing.T) {
+	repoDir, baseSHA, head1SHA, head2SHA := makeTestGitRepo(t)
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signersDir := filepath.Join(repoDir, ".devcouncil")
+	if err := os.MkdirAll(signersDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	signersJSON, _ := json.Marshal(map[string]any{
+		"signers": []map[string]string{
+			{"key_id": "test-empty-delta-signer", "public_key": base64.StdEncoding.EncodeToString(pub)},
+		},
+	})
+	if err := os.WriteFile(filepath.Join(signersDir, "review_signers.json"), signersJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create an empty commit on top of head2SHA so head2SHA..emptyHeadSHA has zero changed files.
+	cmd := exec.Command("git", "commit", "--allow-empty", "-m", "empty commit")
+	cmd.Dir = repoDir
+	cmd.Env = append(os.Environ(),
+		"GIT_AUTHOR_NAME=Test",
+		"GIT_AUTHOR_EMAIL=test@example.com",
+		"GIT_COMMITTER_NAME=Test",
+		"GIT_COMMITTER_EMAIL=test@example.com",
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git commit --allow-empty: %v\n%s", err, string(out))
+	}
+	revCmd := exec.Command("git", "rev-parse", "HEAD")
+	revCmd.Dir = repoDir
+	revOut, err := revCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git rev-parse HEAD: %v\n%s", err, string(revOut))
+	}
+	emptyHeadSHA := strings.TrimSpace(string(revOut))
+
+	slicesIn := []PRDevMapSlice{
+		{Path: "a.go", ImpactedSymbols: []string{"A"}, Callers: []string{"b.go:B"}},
+		{Path: "b.go", ImpactedSymbols: []string{"B"}},
+	}
+
+	cases := []struct {
+		name            string
+		headSHA         string
+		lastReviewedSHA string
+	}{
+		{name: "same_head_sha", headSHA: head1SHA, lastReviewedSHA: head1SHA},
+		{name: "empty_commit_delta", headSHA: emptyHeadSHA, lastReviewedSHA: head2SHA},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Verify buildPRDiffScope retains zero DevMapSlices when reviewedSet is empty.
+			scope, err := buildPRDiffScope(context.Background(), repoDir, baseSHA, tc.headSHA, tc.lastReviewedSHA, slicesIn)
+			if err != nil {
+				t.Fatalf("buildPRDiffScope: %v", err)
+			}
+			if scope.IncrementalFromSHA != tc.lastReviewedSHA {
+				t.Fatalf("IncrementalFromSHA = %q, want %q", scope.IncrementalFromSHA, tc.lastReviewedSHA)
+			}
+			if len(scope.FilesReviewed) != 0 {
+				t.Fatalf("FilesReviewed = %v, want empty", scope.FilesReviewed)
+			}
+			if len(scope.Slices) != 0 {
+				t.Fatalf("expected 0 retained DevMapSlices on empty delta, got %d (%+v)", len(scope.Slices), scope.Slices)
+			}
+
+			srv, calls := startFakeBedrock(t, func(_ int, _ recordedBedrockCall) string {
+				t.Error("Bedrock must not be called on empty incremental delta")
+				return `{"summary":"unexpected","findings":[]}`
+			})
+
+			mod := &PRReviewModule{
+				Deps: PRReviewDeps{
+					NewBedrock: func() llm.Provider {
+						return bedrock.New(bedrock.Config{
+							Region:          "us-east-1",
+							Endpoint:        srv.URL,
+							AccessKeyID:     "AKIAIOSFODNN7EXAMPLE",
+							SecretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+							HTTPClient:      srv.Client(),
+						}, nil)
+					},
+					SigningKeyID: "test-empty-delta-signer",
+					SigningKey:   priv,
+				},
+			}
+
+			paramsRaw, err := json.Marshal(PRReviewParams{
+				CheckoutPath:    repoDir,
+				BaseSHA:         baseSHA,
+				HeadSHA:         tc.headSHA,
+				LastReviewedSHA: tc.lastReviewedSHA,
+				Repository:      "acme/widget",
+				PullNumber:      77,
+				DevMapSlices:    slicesIn,
+				BudgetEnvelope:  PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000},
+				AutoFix:         &PRReviewAutoFixConfig{Enabled: true},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			resps := roundTrip(t, Options{Modules: []Module{mod}}, Request{
+				ID:     "empty-delta-" + tc.name,
+				Op:     OpWorkReviewPR,
+				Params: paramsRaw,
+			})
+			if !resps[0].OK {
+				t.Fatalf("work.review.pr failed: %+v", resps[0].Error)
+			}
+
+			var res PRReviewResult
+			if err := json.Unmarshal(resps[0].Result, &res); err != nil {
+				t.Fatalf("unmarshal result: %v", err)
+			}
+			if !res.OK {
+				t.Fatal("expected OK=true on empty incremental delta")
+			}
+			if len(*calls) != 0 {
+				t.Fatalf("expected 0 Bedrock calls, got %d", len(*calls))
+			}
+			if res.Budget.SettledCalls != 0 || res.Budget.SettledNanoUSD != 0 || res.Budget.InputTokens != 0 || res.Budget.OutputTokens != 0 {
+				t.Fatalf("expected zero settled spend and tokens, got %+v", res.Budget)
+			}
+			if len(res.FilesReviewed) != 0 {
+				t.Fatalf("expected 0 files reviewed, got %v", res.FilesReviewed)
+			}
+			if len(res.FilesSkipped) == 0 {
+				t.Fatalf("expected skipped files to be populated, got empty")
+			}
+			if err := res.ReviewRecord.Validate(); err != nil {
+				t.Fatalf("ReviewRecord.Validate failed: %v", err)
+			}
+			trusted, err := dc.LoadReviewSigners(repoDir)
+			if err != nil {
+				t.Fatalf("LoadReviewSigners: %v", err)
+			}
+			if err := res.ReviewRecord.VerifySignature(trusted); err != nil {
+				t.Fatalf("ReviewRecord.VerifySignature failed: %v", err)
+			}
+		})
+	}
+}
