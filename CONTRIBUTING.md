@@ -118,10 +118,9 @@ goes red than after:
 - **Statement coverage below 78%** across the tree, measured with
   `-coverpkg=./...` so a package is credited for what any test reaches. The
   weakest package is named beside the total.
-- **A new Go dependency.** The Go plane's three direct dependencies are an
-  allowlist in `verify.sh`, and a fourth is a build failure rather than something
-  noticed in review. The Rust members declare their own; nothing is hoisted to
-  the workspace.
+<!-- BEGIN GENERATED: contributing-go-dependencies -->
+- **A new Go dependency.** `manvi/go.mod` currently declares **7 direct dependencies** (`github.com/awnumar/memguard` (cgo-off + cgo), `github.com/bharathvbcr/DevCouncil/backend/go_orchestrator` (cgo-off + cgo), `github.com/bharathvbcr/gusset` (cgo-only), `github.com/quasilyte/go-ruleguard/dsl` (lint-only), `github.com/santhosh-tekuri/jsonschema/v6` (cgo-off + cgo), `golang.org/x/sys` (cgo-off + cgo), `golang.org/x/text` (cgo-off + cgo)) governed by `allowed_base` and `allowed_cgo` in `verify.sh`. Any package outside that allowlist is a build failure rather than something noticed in review, and `./verify.sh` fails if generated dependency blocks drift from `manvi/go.mod` or `verify.sh` (regenerate with `./verify.sh --fix`). The Rust members declare their own; nothing is hoisted to the workspace.
+<!-- END GENERATED: contributing-go-dependencies -->
 - **A tool without documentation.** Add a native tool and
   `TestToolsReferenceSpecifiesEveryTool` fails until
   [docs/TOOLS_REFERENCE.md](docs/TOOLS_REFERENCE.md) has a specification row for

@@ -18,7 +18,7 @@ A lightweight, high-performance coding-agent harness in pure Go and Rust — pur
   <a href="https://manvi.vbcr.dev/"><strong>Explore the Live Interactive Architecture &amp; Benchmark Showcase (manvi.vbcr.dev) &rarr;</strong></a>
 </p>
 
-**MANVI wraps [DevCouncil](https://github.com/bharathvbcr/DevCouncil) components.** DevCouncil is the component and module layer — `devmap` (code graph), `dcstore` (tasks and leases), `dcverify` (diff, rigor, coverage) and `dcgrep` (search) — each a standalone binary with a JSON-on-stdio contract, independently installable and updatable. MANVI is the harness that wraps them into a working agent. It links DevCouncil's Go packages natively and pins them (`manvi/go.mod` requires `backend/go_orchestrator`; `scripts/module-pins.txt` records the commit): the adapters (`dc`, `dc/dcgrep`, `dc/devmap`, `dc/store`, and `dc/redact` for pull request review egress), the `policy`, `gate` and `grants` packages, the pull request review checks (`devcouncil/prgate`, `devcouncil/verify`), and the shared utilities (`flags`, `fnmatch`, `proc`, `repomap`, `safefile`, `gussetfn`, `durablelog`). It reaches the Rust components as child processes exchanging JSON over stdio, except where gusset links in-process (the gusset policy engine). Host apps such as [Waylode](https://github.com/bharathvbcr/GitPulse) use MANVI for policy, workbench, and agent hosting, and selected DevCouncil modules for code intelligence — they do not have to take the whole suite. That is what lets MANVI drop into another application as a single static binary. See [`docs/COMPONENTS_AND_HARNESS.md`](docs/COMPONENTS_AND_HARNESS.md).
+**MANVI wraps [DevCouncil](https://github.com/bharathvbcr/DevCouncil) components.** DevCouncil is the component and module layer — `devmap` (code graph), `dcstore` (tasks and leases), `dcverify` (diff, rigor, coverage) and `dcgrep` (search) — each a standalone binary with a JSON-on-stdio contract, independently installable and updatable. MANVI is the harness that wraps them into a working agent. It links DevCouncil's Go packages natively and pins them (`manvi/go.mod` requires `backend/go_orchestrator`; `scripts/module-pins.txt` records the commit): the adapters (`dc`, `dc/dcgrep`, `dc/devmap`, `dc/store`, and `dc/redact` for pull request review egress), the `policy`, `gate` and `grants` packages, the pull request review checks (`devcouncil/prgate`, `devcouncil/verify`), and the shared utilities (`flags`, `fnmatch`, `proc`, `repomap`, `safefile`, `gussetfn`, `durablelog`). It reaches the Rust components as child processes exchanging JSON over stdio, except where gusset links in-process on macOS/Linux for the `manvi gusset-check` boundary self-test (policy pattern matching runs in Go's `fnmatch`). Host apps such as [Waylode](https://github.com/bharathvbcr/GitPulse) use MANVI for policy, workbench, and agent hosting, and selected DevCouncil modules for code intelligence — they do not have to take the whole suite. That is what lets MANVI drop into another application as a single static binary. See [`docs/COMPONENTS_AND_HARNESS.md`](docs/COMPONENTS_AND_HARNESS.md).
 
 **Ownership after DevCouncil Phase 7 (2026-09-10):** Python campaign / live-watch / dashboard / GEPA / FAISS semantic / LLM routing were **retired** in DevCouncil, not reimplemented there. Manvi keeps LLM providers, agent profiles, TUI/`watch`, and multi-agent runs. DevCouncil Go continues to expose lease/verify/diff MCP; Manvi imports `backend/go_orchestrator` unchanged. Recorded decisions: `DevCouncil/docs/PHASE7_LONG_TAIL.md`.
 
@@ -43,8 +43,12 @@ MANVI was created as a new lightweight coding harness designed for local models,
 
 MANVI is built on a handful of deliberate design decisions that shape everything else:
 
-1. **Components, wrapped by a harness.** The analysis work — unified diff parsing, coverage intersection, AST indexing, SQLite persistence — belongs to DevCouncil's components and runs in their own processes. MANVI wraps them: event loops, streaming, cancellation, policy, the session log and the terminal, in Go. The Rust components never link — with one exception: the Gusset umbrella archive, whose engine makes every policy pattern decision, is linked into release binaries (statically on Linux), so a component can be replaced, upgraded or reused elsewhere without touching the harness, and a host such as Waylode can take only the modules it needs. DevCouncil's Go packages are the other half: Manvi imports the adapters (`dc`, `dc/dcgrep`, `dc/devmap`, `dc/store`, and `dc/redact` for pull request review egress), `policy`, `gate`, `grants` and the shared utilities (`flags`, `fnmatch`, `proc`, `repomap`, `safefile`, `gussetfn`) natively and pins them.
-2. **Process boundary, not CGO.** The harness reaches the Rust components as child processes exchanging JSON over stdio — never by linking them. (The single exception is the Gusset policy engine, which release binaries have linked since v0.0.6; `CGO_ENABLED=0` builds still work and fall back to fnmatch.) This preserves static binaries, instant cross-compilation, and fault isolation — a crash in a component cannot take down the harness — and it is what makes MANVI embeddable: an application takes the harness without inheriting any Rust component's dependency tree. The *process* is the boundary, not the fork: the store is held open as a session and answers many requests over one process, which takes a lease check from ~3.9ms to ~0.03ms on an idle machine — one to two orders of magnitude — without giving up any of the above. See [`docs/TRADE_OFFS.md`](docs/TRADE_OFFS.md).
+1. **Components, wrapped by a harness.** The analysis work — unified diff parsing, coverage intersection, AST indexing, SQLite persistence — belongs to DevCouncil's components and runs in their own processes. MANVI wraps them: event loops, streaming, cancellation, policy, the session log and the terminal, in Go.
+   <!-- BEGIN GENERATED: readme-gusset-approach -->
+   The Rust components never link — with one exception: macOS and Linux release binaries link the Gusset umbrella archive (statically via musl on Linux) for the `manvi gusset-check` boundary self-test, while Windows and `CGO_ENABLED=0` builds omit the archive and return `ErrNotLinked` from `gusset-check`. Policy pattern matching itself runs in Go's `fnmatch` on every platform (cgo and `CGO_ENABLED=0` alike; no policy gate calls the Gusset engine).
+   <!-- END GENERATED: readme-gusset-approach -->
+   That keeps each component replaceable, upgradeable or reusable elsewhere without touching the harness, so a host such as Waylode can take only the modules it needs. DevCouncil's Go packages are the other half: Manvi imports the adapters (`dc`, `dc/dcgrep`, `dc/devmap`, `dc/store`, and `dc/redact` for pull request review egress), `policy`, `gate`, `grants` and the shared utilities (`flags`, `fnmatch`, `proc`, `repomap`, `safefile`, `gussetfn`) natively and pins them.
+2. **Process boundary, not CGO.** The harness reaches the Rust components as child processes exchanging JSON over stdio — never by linking them. (The single exception is the Gusset umbrella archive, which macOS and Linux release binaries link for `manvi gusset-check`; policy pattern matching runs in Go's `fnmatch` on every platform, in both cgo and `CGO_ENABLED=0` builds.) This preserves static binaries, instant cross-compilation, and fault isolation — a crash in a component cannot take down the harness — and it is what makes MANVI embeddable: an application takes the harness without inheriting any Rust component's dependency tree. The *process* is the boundary, not the fork: the store is held open as a session and answers many requests over one process, which takes a lease check from ~3.9ms to ~0.03ms on an idle machine — one to two orders of magnitude — without giving up any of the above. See [`docs/TRADE_OFFS.md`](docs/TRADE_OFFS.md).
 3. **Non-cheating invariants.** A check that did not run never reports as passed. A grant that cleared a rule never reports as a clean pass. Blocks are overridable when appropriate, but never invisible.
 4. **Mutual exclusion in storage, not application code.** Multi-agent task concurrency is enforced by SQLite's partial unique index (`ON task_leases (task_id) WHERE status = 'active'`) — not by an in-memory lock that dies with the process.
 5. **The log is the source of truth.** Model-visible history is *always* projected on demand from the append-only session log; nothing lives only in volatile memory. What the model saw is provably what was logged.
@@ -91,7 +95,7 @@ flowchart TB
 
     subgraph Storage["Persistent Storage"]
         SQLite[("state.sqlite<br/>partial unique index")]
-        CodeGraph[(".devcouncil/code_graph.json")]
+        CodeGraph[(".devcouncil/graph/code_graph.json")]
         SessionLog[("session log<br/>append-only")]
     end
 
@@ -332,10 +336,21 @@ Coverage has three semantic states — **covered**, **uncovered** (ran tests, li
 
 The prompt used to tell every run to "verify current documentation" while nothing
 here could fetch anything. `manvi/fetch` is the capability behind that instruction,
-built on the standard library alone. The module carries two direct dependencies
-in total — `memguard` and a lint-only ruleguard DSL — and `verify.sh`
-holds the build graph to that allowlist on every run; nothing in `fetch` is among
-them.
+built on the standard library alone.
+
+<!-- BEGIN GENERATED: readme-go-dependencies -->
+`manvi/go.mod` declares **7 direct dependencies** (`go 1.27.5`), and `verify.sh` holds both the `CGO_ENABLED=0` and `cgo` build graphs to its explicit allowlist on every run; nothing in `fetch` adds a dependency:
+
+| Direct module (`manvi/go.mod`) | Build graph (`verify.sh`) | Purpose |
+|---|---|---|
+| `github.com/awnumar/memguard` | `cgo-off + cgo` | Seals credentials at rest (brings `memcall`, `x/crypto`, and `x/sys`) |
+| `github.com/bharathvbcr/DevCouncil/backend/go_orchestrator` | `cgo-off + cgo` | Pinned DevCouncil Go packages (`policy`, `gate`, `grants`, `flags`, `fnmatch`, `dc/*`) |
+| `github.com/bharathvbcr/gusset` | `cgo-only` | Gusset umbrella archive cgo seam linked on macOS/Linux for `manvi gusset-check` (not used for policy matching) |
+| `github.com/quasilyte/go-ruleguard/dsl` | `lint-only` | Lint-only custom ruleguard DSL excluded from every build by the `ruleguard` tag |
+| `github.com/santhosh-tekuri/jsonschema/v6` | `cgo-off + cgo` | Validates native tool arguments against declared JSON Schemas (`manvi/tools/validate.go`) |
+| `golang.org/x/sys` | `cgo-off + cgo` | OS and syscall helpers (also used by `memguard`) |
+| `golang.org/x/text` | `cgo-off + cgo` | Unicode and text normalization support (also used by `jsonschema/v6`) |
+<!-- END GENERATED: readme-go-dependencies -->
 
 It is in-process on purpose. An out-of-process fetcher (an MCP server, a sidecar, a
 hosted crawler) can be gated on the *call* and not on where it then goes; an egress

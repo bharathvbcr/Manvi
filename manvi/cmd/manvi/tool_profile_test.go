@@ -275,7 +275,8 @@ func TestLocalToolSurfaceDecidesTheLocalSurface(t *testing.T) {
 		{surface: flags.ToolSurfaceCoreOnly, profile: tools.ProfileFull, coreOnly: true},
 		// The explicit new key wins over the deprecated booleans in both directions.
 		{surface: flags.ToolSurfaceFull, extra: map[string]string{flags.LLMLocalCoreToolsOnly: "true", flags.LLMLocalDynamicTools: "true"}, profile: tools.ProfileFull, coreOnly: false},
-		{surface: flags.ToolSurfaceCoreOnly, extra: map[string]string{flags.LLMLocalCoreToolsOnly: "false"}, profile: tools.ProfileFull, coreOnly: true},
+		{surface: flags.ToolSurfaceDynamic, extra: map[string]string{flags.LLMLocalCoreToolsOnly: "true", flags.LLMLocalDynamicTools: "false"}, profile: tools.ProfileMinimal, coreOnly: false},
+		{surface: flags.ToolSurfaceCoreOnly, extra: map[string]string{flags.LLMLocalCoreToolsOnly: "false", flags.LLMLocalDynamicTools: "true"}, profile: tools.ProfileFull, coreOnly: true},
 	}
 	for _, tc := range cases {
 		vals := map[string]string{flags.LLMLocalToolSurface: tc.surface}
@@ -289,8 +290,9 @@ func TestLocalToolSurfaceDecidesTheLocalSurface(t *testing.T) {
 		if got := coreToolsOnly(reg, local.Name); got != tc.coreOnly {
 			t.Errorf("local tool_surface=%s %v: coreToolsOnly %v, want %v", tc.surface, tc.extra, got, tc.coreOnly)
 		}
-		if tc.coreOnly && dynamicToolsEnabled(reg, local.Name) {
-			t.Errorf("local tool_surface=%s: dynamic tools enabled under core_only", tc.surface)
+		wantDynamic := !tc.coreOnly && tc.profile.IsDynamic()
+		if got := dynamicToolsEnabled(reg, local.Name); got != wantDynamic {
+			t.Errorf("local tool_surface=%s %v: dynamicToolsEnabled %v, want %v", tc.surface, tc.extra, got, wantDynamic)
 		}
 		if coreToolsOnly(reg, "anthropic") {
 			t.Errorf("tool_surface=%s reached a hosted provider's coreToolsOnly", tc.surface)
@@ -299,4 +301,24 @@ func TestLocalToolSurfaceDecidesTheLocalSurface(t *testing.T) {
 			t.Errorf("tool_surface=%s changed a hosted provider's profile to %q", tc.surface, got)
 		}
 	}
+
+	// Backward compatibility: when llm.local.tool_surface is left at its
+	// shipped default, the deprecated boolean flags still govern local runs.
+	t.Run("default tool_surface preserves deprecated boolean fallback", func(t *testing.T) {
+		regCore := registryWith(t, map[string]string{flags.LLMLocalCoreToolsOnly: "true"})
+		if !coreToolsOnly(regCore, local.Name) {
+			t.Error("deprecated llm.local.core_tools_only=true did not enable coreToolsOnly when tool_surface is default")
+		}
+		if dynamicToolsEnabled(regCore, local.Name) {
+			t.Error("deprecated llm.local.core_tools_only=true left dynamicToolsEnabled=true")
+		}
+
+		regDyn := registryWith(t, map[string]string{flags.LLMLocalDynamicTools: "true"})
+		if coreToolsOnly(regDyn, local.Name) {
+			t.Error("deprecated llm.local.dynamic_tools=true enabled coreToolsOnly")
+		}
+		if !dynamicToolsEnabled(regDyn, local.Name) {
+			t.Error("deprecated llm.local.dynamic_tools=true did not enable dynamicToolsEnabled when tool_surface is default")
+		}
+	})
 }
