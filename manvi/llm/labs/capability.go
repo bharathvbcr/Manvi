@@ -24,12 +24,12 @@ const DefaultSocketPath = "/run/waylode-bedrock-proxy/proxy.sock"
 // an absolute path to a local Unix socket; network URLs are refused).
 const SocketEnvVar = "MANVI_LABS_PROXY_SOCKET"
 
-// TokenEnvVar is an optional ephemeral session token header forwarded to the
-// local VM proxy when configured. Socket group permissions gate access even
-// when unset.
+// TokenEnvVar is the required relay-signed Manvi capability session token
+// forwarded to the local VM forwarder and verified by the central Waylode
+// Bedrock Gateway. Metered runs fail closed when absent.
 const TokenEnvVar = "MANVI_LABS_SESSION_TOKEN"
 
-// SessionTokenHeader is the HTTP header carrying the optional ephemeral token
+// SessionTokenHeader is the HTTP header carrying the required capability token
 // over the Unix domain socket.
 const SessionTokenHeader = "X-Waylode-Labs-Token"
 
