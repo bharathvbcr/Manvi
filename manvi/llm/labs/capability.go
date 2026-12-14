@@ -105,14 +105,33 @@ var prices = map[string]budget.Prices{
 }
 
 func flatPrice(input, output, cacheRead int64) budget.Prices {
+	cw := input * 5 / 4
+	cw1h := input * 2
 	return budget.Prices{
 		Rates: budget.Rates{
-			Input:      input,
-			Output:     output,
-			CacheWrite: input * 5 / 4,
-			CacheRead:  cacheRead,
+			Input:        input,
+			Output:       output,
+			CacheWrite:   cw,
+			CacheWrite1h: cw1h,
+			CacheRead:    cacheRead,
 		},
 		ReasoningInOutput: true,
+		TierRates: budget.TierRates{
+			Flex: budget.Rates{
+				Input:        input * 3 / 4,
+				Output:       output * 3 / 4,
+				CacheWrite:   (cw*3 + 2) / 4,
+				CacheWrite1h: cw1h * 3 / 4,
+				CacheRead:    cacheRead * 3 / 4,
+			},
+			Batch: budget.Rates{
+				Input:        input / 2,
+				Output:       output / 2,
+				CacheWrite:   cw / 2,
+				CacheWrite1h: cw1h / 2,
+				CacheRead:    cacheRead / 2,
+			},
+		},
 	}
 }
 

@@ -296,7 +296,9 @@ func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, erro
 		return nil, err
 	}
 
-	return newSSEStream(resp.Body, req.Model, a.AppliedMaxTokens(req)), nil
+	stream := newSSEStream(resp.Body, req.Model, a.AppliedMaxTokens(req))
+	stream.usage.ServiceTier = strings.ToLower(strings.TrimSpace(req.ServiceTier))
+	return stream, nil
 }
 
 type proxyErrorEnvelope struct {
@@ -333,6 +335,7 @@ type wireRequest struct {
 	Tools        []wireTool      `json:"tools,omitempty"`
 	ToolChoice   *wireToolChoice `json:"tool_choice,omitempty"`
 	Stream       bool            `json:"stream"`
+	ServiceTier  string          `json:"service_tier,omitempty"`
 	OutputConfig *wireOutputConf `json:"output_config,omitempty"`
 }
 
@@ -377,10 +380,11 @@ type wireSource struct {
 
 func (a *Adapter) buildWireRequest(req llm.Request) (*wireRequest, error) {
 	out := &wireRequest{
-		Model:     req.Model,
-		MaxTokens: a.AppliedMaxTokens(req),
-		System:    req.System,
-		Stream:    true,
+		Model:       req.Model,
+		MaxTokens:   a.AppliedMaxTokens(req),
+		System:      req.System,
+		Stream:      true,
+		ServiceTier: strings.ToLower(strings.TrimSpace(req.ServiceTier)),
 	}
 	if req.Effort != "" {
 		out.OutputConfig = &wireOutputConf{Effort: req.Effort}
