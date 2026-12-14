@@ -100,6 +100,14 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 	workbenchDB := ""
 	legacyWorkbenchCRUD := false
 	memguardSocket := strings.TrimSpace(os.Getenv("MANVI_MEMGUARD_SOCKET"))
+	if memguardSocket != "" {
+		// The variable gets the same check as --memguard-socket: a relative
+		// path would dial whatever socket sits under the working directory.
+		if !filepath.IsAbs(memguardSocket) || strings.ContainsRune(memguardSocket, '\x00') {
+			return fmt.Errorf("MANVI_MEMGUARD_SOCKET needs an absolute unix socket path")
+		}
+		memguardSocket = filepath.Clean(memguardSocket)
+	}
 	// The socket flags are taken out first, so the loop below reads exactly the
 	// arguments it always has.
 	listenPath, attachPath, idleExit, args, err := takeSocketFlags(args)
