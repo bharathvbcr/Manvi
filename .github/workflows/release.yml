@@ -219,6 +219,7 @@ jobs:
         run: |
           bash scripts/release-sign-macos.sh sign "dist/$artifact" artifact
           bash scripts/release-sign-macos.sh sign "dist/$desktop_artifact" desktop_artifact
+          bash scripts/release-sign-macos.sh sign "dist/$account_artifact" account_artifact
 
       - name: SBOM
         env:
@@ -233,6 +234,8 @@ jobs:
             dist/${{ env.artifact }}.sbom.cdx.json
             dist/${{ env.desktop_artifact }}
             dist/${{ env.desktop_artifact }}.sbom.cdx.json
+            dist/${{ env.account_artifact }}
+            dist/${{ env.account_artifact }}.sbom.cdx.json
           if-no-files-found: error
           retention-days: 14
 

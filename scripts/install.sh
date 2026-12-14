@@ -1,8 +1,8 @@
 #!/usr/bin/env sh
-# User-friendly bootstrap installer for the MANVI CLI (`manvi`).
+# User-friendly bootstrap installer for the MANVI CLI (`manvi` and `anthropic-account`).
 #
 # Usage:
-#   bash scripts/install.sh                          # installs `manvi` into ~/.devcouncil/releases/<release_id>/bin and switches ~/.devcouncil/current
+#   bash scripts/install.sh                          # installs `manvi` and `anthropic-account` into ~/.devcouncil/releases/<release_id>/bin and switches ~/.devcouncil/current
 #   bash scripts/install.sh --prefix ~/.devcouncil   # explicit managed prefix
 #   bash scripts/install.sh --with-components        # also installs DevCouncil's analysis suite (if sibling checkout exists)
 #   bash scripts/install.sh --clean-legacy           # remove conflicting legacy copies in ~/.local/bin, ~/.cargo/bin, ~/go/bin
@@ -132,8 +132,9 @@ if [ "$dry_run" -eq 1 ]; then
   echo "[dry-run] stage release:  $stage_bin_dir"
   echo "[dry-run] active bin dir: $active_bin_dir"
   echo "[dry-run] CGO_ENABLED=$cgo_enabled GOBIN=\"$stage_bin_dir\" go -C \"$manvi_mod\" install ./cmd/manvi"
-  echo "[dry-run] ln -sf manvi \"$stage_bin_dir/anthropic-account\" (Unix only)"
+  echo "[dry-run] CGO_ENABLED=0 GOBIN=\"$stage_bin_dir\" go -C \"$manvi_mod\" install ./cmd/anthropic-account"
   echo "[dry-run] health-check \"$stage_bin_dir/manvi\" --version"
+  echo "[dry-run] health-check \"$stage_bin_dir/anthropic-account\" version"
   echo "[dry-run] atomically switch \"$current_link\" -> \"releases/$release_id\""
   if [ "$with_components" -eq 1 ]; then
     sibling_dc="$repo_root/../DevCouncil/scripts/install.sh"
@@ -161,14 +162,18 @@ if [ -d "$active_bin_dir" ]; then
     [ -e "$entry" ] || [ -L "$entry" ] || continue
     base="$(basename "$entry")"
     case "$base" in
-      manvi|manvi.exe|anthropic-account) continue ;;
+      manvi|manvi.exe|anthropic-account|anthropic-account.exe) continue ;;
     esac
     cp -a "$entry" "$stage_bin_dir/$base"
   done
 fi
 
-echo "Staging manvi into $stage_bin_dir ..."
+echo "Staging manvi and anthropic-account into $stage_bin_dir ..."
 if ! CGO_ENABLED="$cgo_enabled" GOBIN="$stage_bin_dir" go -C "$manvi_mod" install ./cmd/manvi; then
+  cleanup_stage
+  exit 1
+fi
+if ! CGO_ENABLED=0 GOBIN="$stage_bin_dir" go -C "$manvi_mod" install ./cmd/anthropic-account; then
   cleanup_stage
   exit 1
 fi
@@ -184,12 +189,25 @@ if [ ! -x "$staged_bin" ]; then
   exit 1
 fi
 
-if [ "$(basename "$staged_bin")" = "manvi" ]; then
-  ln -sf manvi "$stage_bin_dir/anthropic-account"
-fi
-
 if ! "$staged_bin" --version >/dev/null 2>&1; then
   echo "install.sh: staged manvi health check failed; leaving $current_link untouched" >&2
+  cleanup_stage
+  exit 1
+fi
+
+staged_account_bin="$stage_bin_dir/anthropic-account"
+if [ ! -x "$staged_account_bin" ] && [ -x "${staged_account_bin}.exe" ]; then
+  staged_account_bin="${staged_account_bin}.exe"
+fi
+
+if [ ! -x "$staged_account_bin" ]; then
+  echo "install.sh: expected staged binary at $staged_account_bin" >&2
+  cleanup_stage
+  exit 1
+fi
+
+if ! "$staged_account_bin" version >/dev/null 2>&1; then
+  echo "install.sh: staged anthropic-account health check failed; leaving $current_link untouched" >&2
   cleanup_stage
   exit 1
 fi
@@ -215,6 +233,7 @@ if [ -d "$releases_dir" ]; then
 fi
 
 installed_bin="$active_bin_dir/$(basename "$staged_bin")"
+installed_account_bin="$active_bin_dir/$(basename "$staged_account_bin")"
 
 if [ "$with_components" -eq 1 ]; then
   sibling_dc="$repo_root/../DevCouncil/scripts/install.sh"
@@ -250,10 +269,10 @@ fi
 # Detect legacy copies in ~/.local/bin, ~/.cargo/bin, ~/go/bin.
 legacy_found=""
 for legacy_dir in "${HOME:-}/.local/bin" "${HOME:-}/.cargo/bin" "${HOME:-}/go/bin"; do
-  for bin_name in manvi manvi.exe; do
+  for bin_name in manvi manvi.exe anthropic-account anthropic-account.exe; do
     cand="$legacy_dir/$bin_name"
     if [ -e "$cand" ] || [ -L "$cand" ]; then
-      if [ "$cand" != "$installed_bin" ]; then
+      if [ "$cand" != "$installed_bin" ] && [ "$cand" != "$installed_account_bin" ]; then
         if [ "$clean_legacy" -eq 1 ]; then
           rm -f "$cand"
           echo "Removed legacy binary: $cand"
@@ -276,6 +295,8 @@ fi
 echo ""
 echo "Installed: $installed_bin (release $release_id)"
 "$installed_bin" --version || true
+echo "Installed: $installed_account_bin (release $release_id)"
+"$installed_account_bin" version || true
 
 case ":${PATH:-}:" in
   ":$active_bin_dir:"*) ;;

@@ -160,14 +160,17 @@ describe("assets", () => {
   it("names the Windows binary with .exe and an unsigned darwin binary UNSIGNED", () => {
     assert.ok(expectedBinaries("v0.0.5").includes("manvi-v0.0.5-windows-amd64.exe"));
     assert.ok(expectedBinaries("v0.0.5").includes("manvi-desktop-v0.0.5-windows-amd64.exe"));
+    assert.ok(expectedBinaries("v0.0.5").includes("anthropic-account-v0.0.5-windows-amd64.exe"));
     assert.equal(binaryName("v0.0.5", "darwin-arm64", { unsigned: true }), "manvi-v0.0.5-darwin-arm64-UNSIGNED");
     assert.equal(binaryName("v0.0.5", "darwin-arm64", { unsigned: true, name: "manvi-desktop" }), "manvi-desktop-v0.0.5-darwin-arm64-UNSIGNED");
+    assert.equal(binaryName("v0.0.5", "darwin-arm64", { unsigned: true, name: "anthropic-account" }), "anthropic-account-v0.0.5-darwin-arm64-UNSIGNED");
     assert.equal(binaryName("v0.0.5", "linux-arm64", { unsigned: true }), "manvi-v0.0.5-linux-arm64");
     assert.equal(binaryName("v0.0.5", "windows-amd64", { unsigned: true }), "manvi-v0.0.5-windows-amd64.exe");
-    assert.equal(expectedBinaries("v0.0.5").length, 10);
-    assert.equal(expectedSboms("v0.0.5").length, 10);
+    assert.equal(expectedBinaries("v0.0.5").length, 15);
+    assert.equal(expectedSboms("v0.0.5").length, 15);
     assert.equal(expectedSboms("v0.0.5")[0], "manvi-v0.0.5-darwin-amd64.sbom.cdx.json");
     assert.ok(expectedSboms("v0.0.5").includes("manvi-desktop-v0.0.5-darwin-amd64.sbom.cdx.json"));
+    assert.ok(expectedSboms("v0.0.5").includes("anthropic-account-v0.0.5-darwin-amd64.sbom.cdx.json"));
   });
 
   it("rejects a missing binary, an empty file, a zip, and an extra name", () => {
@@ -183,10 +186,12 @@ describe("assets", () => {
     writeFileSync(path.join(dir, names[0]), Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x00]));
     writeFileSync(path.join(dir, names[1]), Buffer.alloc(0));
     writeAsset(dir, "manvi-v0.0.5-windows-arm64", "nope");
+    writeAsset(dir, "anthropic-account-v0.0.5-windows-arm64", "nope");
     const problems = assetProblems(dir, "v0.0.5");
     assert.ok(problems.some((line) => line.includes("zip")));
     assert.ok(problems.some((line) => line.includes("empty")));
-    assert.ok(problems.some((line) => line.includes("unexpected")));
+    assert.ok(problems.some((line) => line.includes("unexpected release file: manvi-v0.0.5-windows-arm64")));
+    assert.ok(problems.some((line) => line.includes("unexpected release file: anthropic-account-v0.0.5-windows-arm64")));
   });
 
   it("rejects an SBOM that is not CycloneDX, is not JSON, or names another binary's digest", () => {
@@ -211,9 +216,10 @@ describe("assets", () => {
     assert.deepEqual(assetProblems(dir, "v0.0.5"), []);
     const body = writeChecksums(dir, "v0.0.5");
     assert.match(body, /^[0-9a-f]{64} {2}manvi-v0\.0\.5-darwin-amd64\n/);
-    assert.equal(body.trim().split("\n").length, 20);
+    assert.equal(body.trim().split("\n").length, 30);
     assert.match(body, / {2}manvi-v0\.0\.5-windows-amd64\.exe\.sbom\.cdx\.json\n/);
     assert.match(body, / {2}manvi-desktop-v0\.0\.5-windows-amd64\.exe\.sbom\.cdx\.json\n/);
+    assert.match(body, / {2}anthropic-account-v0\.0\.5-windows-amd64\.exe\.sbom\.cdx\.json\n/);
   });
 
   it("with unsigned set, accepts the -UNSIGNED darwin names and refuses the signed ones", () => {

@@ -404,12 +404,14 @@ Append-only compaction means warm requests reuse the cached KV prefix — **1.5s
 
 ## Quick Start
 
-### 1. Install `manvi`
+### 1. Install `manvi` and `anthropic-account`
+
+`scripts/install.sh` builds and installs both `manvi` (the execution harness CLI) and `anthropic-account` (the multi-organisation Anthropic launcher used by Waylode, Blitztree, Vani, and CLI operators) into the same managed binary directory.
 
 `manvi/go.mod` requires `DevCouncil` and `gusset` at Go pseudo-versions naming the commits pinned in `scripts/module-pins.txt`, so the Go build resolves them through the module proxy and needs no sibling checkouts. The sibling checkouts `scripts/fetch-modules.sh` clones serve the Rust `crates/` symlinks, the gusset engine staticlib and the contracts mirror checks:
 
 ```bash
-# Option A: Install from a checkout
+# Option A: Install from a checkout (installs both `manvi` and `anthropic-account`)
 git clone https://github.com/bharathvbcr/Manvi.git
 cd Manvi
 bash scripts/fetch-modules.sh              # optional for the Go build: clones pinned DevCouncil and gusset at ../DevCouncil and ../gusset
@@ -423,14 +425,15 @@ go work init
 go work use . ../../DevCouncil/backend/go_orchestrator ../../gusset
 ```
 
-Ensure Go's bin directory (`"$(go env GOPATH)/bin"`, or `~/.local/bin` if `--prefix ~/.local`) is on `PATH`, then confirm:
+Ensure the active bin directory (`~/.devcouncil/current/bin`, or `<prefix>/current/bin` if `--prefix` was passed) is on `PATH`, then confirm both binaries:
 
 ```bash
 manvi --version
+anthropic-account version
 manvi account --help   # multi-account Anthropic Keychain selector (`which`, `list`, `doctor`, `exec`)
 ```
 
-`manvi` embeds the `which`, `list`, `doctor`, and `exec` Anthropic account subcommands under `manvi account`. On Unix systems, `scripts/install.sh` also creates an `anthropic-account -> manvi` compatibility symlink in the active bin directory so existing scripts invoking `anthropic-account` continue to work without a second binary.
+`manvi account` runs the same `exec`, `which`, `list`, `doctor` and `version` subcommands as the standalone `anthropic-account` binary: both call one implementation in `manvi/anthropicaccount`. Hosts that launch `anthropic-account` (Waylode, Blitztree, Vani) keep using the small pure-Go binary `scripts/install.sh` installs beside `manvi`.
 
 ### 2. Install companion DevCouncil components (recommended)
 
