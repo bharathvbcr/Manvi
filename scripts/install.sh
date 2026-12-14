@@ -103,12 +103,14 @@ else
   fi
 fi
 
+cgo_enabled="${CGO_ENABLED:-0}"
+
 if [ "$dry_run" -eq 1 ]; then
   echo "[dry-run] install dir: $go_bin_dir"
   if [ -n "$prefix" ]; then
-    echo "[dry-run] GOBIN=\"$go_bin_dir\" go -C \"$manvi_mod\" install ./cmd/manvi"
+    echo "[dry-run] CGO_ENABLED=$cgo_enabled GOBIN=\"$go_bin_dir\" go -C \"$manvi_mod\" install ./cmd/manvi"
   else
-    echo "[dry-run] go -C \"$manvi_mod\" install ./cmd/manvi"
+    echo "[dry-run] CGO_ENABLED=$cgo_enabled go -C \"$manvi_mod\" install ./cmd/manvi"
   fi
   if [ "$with_components" -eq 1 ]; then
     sibling_dc="$repo_root/../DevCouncil/scripts/install.sh"
@@ -128,10 +130,10 @@ fi
 if [ -n "$prefix" ]; then
   mkdir -p "$go_bin_dir"
   echo "Installing manvi into $go_bin_dir ..."
-  GOBIN="$go_bin_dir" go -C "$manvi_mod" install ./cmd/manvi
+  CGO_ENABLED="$cgo_enabled" GOBIN="$go_bin_dir" go -C "$manvi_mod" install ./cmd/manvi
 else
   echo "Installing manvi into $go_bin_dir ..."
-  go -C "$manvi_mod" install ./cmd/manvi
+  CGO_ENABLED="$cgo_enabled" go -C "$manvi_mod" install ./cmd/manvi
 fi
 
 installed_bin="$go_bin_dir/manvi"

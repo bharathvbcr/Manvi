@@ -13,6 +13,7 @@ import {
   binaryName,
   expectedBinaries,
   expectedSboms,
+  goModPinProblems,
   notesProblems,
   main,
   parsePins,
@@ -42,12 +43,13 @@ concurrency:
 `;
 
 describe("parseTag", () => {
-  it("accepts a plain release tag", () => {
-    assert.deepEqual(parseTag("v0.0.5"), { ok: true, tag: "v0.0.5", version: "0.0.5" });
+  it("accepts a plain release tag and a manvi/ submodule tag", () => {
+    assert.deepEqual(parseTag("v0.0.5"), { ok: true, tag: "v0.0.5", submoduleTag: "manvi/v0.0.5", version: "0.0.5" });
+    assert.deepEqual(parseTag("manvi/v0.0.5"), { ok: true, tag: "v0.0.5", submoduleTag: "manvi/v0.0.5", version: "0.0.5" });
   });
 
-  it("rejects a suffix, a missing v, and an empty string", () => {
-    for (const tag of ["v0.0.5-rc.1", "0.0.5", "", "v0.0", "vv0.0.5", "v0.0.5 "]) {
+  it("rejects a suffix, a missing v, an unknown prefix, and an empty string", () => {
+    for (const tag of ["v0.0.5-rc.1", "0.0.5", "", "v0.0", "vv0.0.5", "v0.0.5 ", "other/v0.0.5", "manvi/0.0.5"]) {
       const parsed = parseTag(tag);
       assert.equal(parsed.ok, false, tag);
     }
@@ -73,6 +75,39 @@ describe("tagNamesHead", () => {
   it("passes when the tag is HEAD", () => {
     assert.deepEqual(
       tagNamesHead({ tag: "v0.0.5", tagSha: "abc", headSha: "abc" }),
+      { ok: true },
+    );
+  });
+
+  it("validates that manvi/vX.Y.Z exists and points to the same commit as vX.Y.Z", () => {
+    const missing = tagNamesHead({
+      tag: "v0.1.0",
+      tagSha: "aaaaaaaaaaaa111111111111",
+      headSha: "aaaaaaaaaaaa111111111111",
+      submoduleTag: "manvi/v0.1.0",
+      submoduleTagSha: null,
+    });
+    assert.equal(missing.ok, false);
+    if (!missing.ok) assert.match(missing.reason, /manvi\/v0\.1\.0 does not exist/);
+
+    const drifted = tagNamesHead({
+      tag: "v0.1.0",
+      tagSha: "aaaaaaaaaaaa111111111111",
+      headSha: "aaaaaaaaaaaa111111111111",
+      submoduleTag: "manvi/v0.1.0",
+      submoduleTagSha: "bbbbbbbbbbbb222222222222",
+    });
+    assert.equal(drifted.ok, false);
+    if (!drifted.ok) assert.match(drifted.reason, /same commit/);
+
+    assert.deepEqual(
+      tagNamesHead({
+        tag: "v0.1.0",
+        tagSha: "aaaaaaaaaaaa111111111111",
+        headSha: "aaaaaaaaaaaa111111111111",
+        submoduleTag: "manvi/v0.1.0",
+        submoduleTagSha: "aaaaaaaaaaaa111111111111",
+      }),
       { ok: true },
     );
   });
@@ -215,6 +250,11 @@ describe("workflow", () => {
       releaseYaml: current.releaseYaml.replaceAll("scripts/release-sign-macos.sh", "x").replaceAll("scripts/release-sbom.sh", "y"),
     });
     assert.ok(bare.some((line) => line.includes("does not sign")));
+    const dup = workflowProblems({
+      ...current,
+      releaseYaml: current.releaseYaml.replace('      - "v*"', '      - "v*"\n      - "manvi/v*"'),
+    });
+    assert.ok(dup.some((line) => line.includes("duplicate builds")));
   });
 
   it("accepts the workflows in this tree", () => {
@@ -240,6 +280,50 @@ describe("pins", () => {
     const rows = parsePins(readFileSync(path.join(REPO_ROOT, "scripts", "module-pins.txt"), "utf8"));
     assert.deepEqual(rows.map((row) => row.name), ["DevCouncil", "gusset"]);
     for (const row of rows) assert.match(row.sha, /^[0-9a-f]{40}$/);
+  });
+});
+
+describe("go.mod pins", () => {
+  function fixture(goModBody, pinsBody) {
+    const root = mkdtempSync(path.join(tmpdir(), "manvi-gomod-"));
+    tempDirs.push(root);
+    mkdirSync(path.join(root, "scripts"), { recursive: true });
+    mkdirSync(path.join(root, "manvi"), { recursive: true });
+    writeFileSync(
+      path.join(root, "scripts", "module-pins.txt"),
+      pinsBody ??
+        "DevCouncil\thttps://github.com/bharathvbcr/DevCouncil.git\t50c59247868fa3ffa0a9958ffefe97ce8e29e918\n" +
+          "gusset\thttps://github.com/bharathvbcr/gusset.git\tcce5c673455b3be0869fe3bb42a81cad36df98c1\n",
+    );
+    writeFileSync(path.join(root, "manvi", "go.mod"), goModBody);
+    return root;
+  }
+
+  it("accepts this repository's manvi/go.mod against scripts/module-pins.txt", () => {
+    assert.deepEqual(goModPinProblems(REPO_ROOT), []);
+  });
+
+  it("fails when manvi/go.mod drifts from scripts/module-pins.txt", () => {
+    const root = fixture(
+      "module github.com/bharathvbcr/Manvi/manvi\n\ngo 1.27.5\n\nrequire (\n" +
+        "\tgithub.com/bharathvbcr/DevCouncil/backend/go_orchestrator v0.0.0-20261203184526-deadbeef1234\n" +
+        "\tgithub.com/bharathvbcr/gusset v0.0.4-0.20261128170635-cce5c673455b\n)\n",
+    );
+    const problems = goModPinProblems(root);
+    assert.equal(problems.length, 1, problems.join("\n"));
+    assert.match(problems[0], /deadbeef1234.*50c59247868f/);
+  });
+
+  it("fails when manvi/go.mod carries a replace directive or bare v0.0.0", () => {
+    const root = fixture(
+      "module github.com/bharathvbcr/Manvi/manvi\n\ngo 1.27.5\n\nrequire (\n" +
+        "\tgithub.com/bharathvbcr/DevCouncil/backend/go_orchestrator v0.0.0\n" +
+        "\tgithub.com/bharathvbcr/gusset v0.0.4-0.20261128170635-cce5c673455b\n)\n\n" +
+        "replace github.com/bharathvbcr/DevCouncil/backend/go_orchestrator => ../../DevCouncil/backend/go_orchestrator\n",
+    );
+    const problems = goModPinProblems(root);
+    assert.ok(problems.some((p) => p.includes("replace directive")), problems.join("\n"));
+    assert.ok(problems.some((p) => p.includes("bare v0.0.0")), problems.join("\n"));
   });
 });
 
