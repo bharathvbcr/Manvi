@@ -528,7 +528,9 @@ step "Go — dependency surface"
 # The module itself is now a dotted path (github.com/bharathvbcr/Manvi/manvi),
 # so the domain-path filter below would report every package in this tree as an
 # unexpected dependency. Exclude it; the allowlist is for *external* packages.
-allowed_base='github\.com/awnumar/(memguard|memcall)|golang\.org/x/(crypto|sys)|github\.com/bharathvbcr/DevCouncil/backend/go_orchestrator'
+# github.com/santhosh-tekuri/jsonschema/v6 (and its transitive golang.org/x/text)
+# validates native tool arguments against declared JSON Schemas (manvi/tools/validate.go).
+allowed_base='github\.com/awnumar/(memguard|memcall)|golang\.org/x/(crypto|sys|text)|github\.com/bharathvbcr/DevCouncil/backend/go_orchestrator|github\.com/santhosh-tekuri/jsonschema/v6'
 allowed_nocgo="^(${allowed_base})(/|$)"
 # The shipped configuration adds the Gusset engine's Go side: the cgo wrapper
 # and its FFI package. Nothing else may arrive with cgo.
@@ -1398,10 +1400,10 @@ grep -q '^--- PASS' <<<"$gen_out" || { printf '%s\n' "$gen_out" >&2; fail "the g
 printf '    %s\n' "$(grep -o '[0-9]* generated command lines: .*' <<<"$gen_out" | head -1)"
 
 step "Docs — every stated count is the measured count"
-docs_ran="$(gate_count_passes manvi '^--- PASS' ./internal/contract/ -run 'TestParityCountsInProseMatchTheFixtures|TestMermaidDiagramsAreWellFormed|TestPolicyLadderRungCountIsConsistent|TestOutcomeStateCountIsConsistent|TestEveryRelativeDocLinkResolves|TestEveryCLISubcommandIsDocumented|TestDocumentedEventFieldsMatchTheStruct|TestDocumentedExitCodesMatchTheDispatch|TestServeHostPlaneExamplesMatchSchema')" \
+docs_ran="$(gate_count_passes manvi '^--- PASS' ./internal/contract/ -run 'TestParityCountsInProseMatchTheFixtures|TestMermaidDiagramsAreWellFormed|TestPolicyLadderRungCountIsConsistent|TestOutcomeStateCountIsConsistent|TestEveryRelativeDocLinkResolves|TestEveryCLISubcommandIsDocumented|TestDocumentedEventFieldsMatchTheStruct|TestDocumentedExitCodesMatchTheDispatch|TestServeHostPlaneExamplesMatchSchema|TestServeHostPlaneDocumentsHelloAndErrorCodes|TestCredentialFDDocumentedAcrossHostDocs|TestGoModReplaceTargetsDocumentedForConsumers|TestComponentsAndHarnessMatchesReleaseAndCratesTruth|TestDocsContainNoStaleGussetPolicyClaims')" \
   || fail "the documentation contract failed or did not run"
-(( docs_ran == 9 )) || fail "the documentation contract ran only ${docs_ran} of 9 checks"
-printf '    covered: parity counts, mermaid syntax, ladder rungs, outcome states, links, subcommands, the event wire, exit codes and host-plane serve wire examples all agree with the code\n'
+(( docs_ran == 14 )) || fail "the documentation contract ran only ${docs_ran} of 14 checks"
+printf '    covered: parity counts, mermaid syntax, ladder rungs, outcome states, links, subcommands, the event wire, exit codes, host-plane serve wire examples/schemas/errors, credential fd, go.mod replace targets, architecture claims and Gusset prose truth all agree with the code\n'
 
 step "Docs — SERVE_HOST_PLANE.md generated sections match the contract"
 serve_doc_tmp="$(mktemp)"
@@ -1413,6 +1415,16 @@ if ! diff -u docs/SERVE_HOST_PLANE.md "$serve_doc_tmp"; then
 fi
 rm -f "$serve_doc_tmp"
 printf '    covered: docs/SERVE_HOST_PLANE.md generated sections are byte-identical to the generator\n'
+
+step "Docs — dependency and engine blocks match code"
+if (( FIX )); then
+  (cd manvi && go run ./cmd/docgen --root .. --fix) \
+    || fail "regenerating dependency and engine doc blocks failed"
+else
+  (cd manvi && go run ./cmd/docgen --root .. --check) \
+    || fail "generated dependency and engine doc blocks differ from manvi/go.mod or verify.sh — regenerate with: ./verify.sh --fix"
+fi
+printf '    covered: generated dependency and Gusset linking blocks in README.md, CONTRIBUTING.md, docs/ARCHITECTURE.md and docs/04-visual-architecture-guide.html match manvi/go.mod and verify.sh\n'
 
 # The Go suite's mermaid check is structural: it knows the edge operators and
 # nothing else. Two diagrams shipped broken straight past it — a participant
@@ -1443,6 +1455,15 @@ if have node && have bun; then
   node scripts/check-docs-a11y.mjs || fail "an HTML doc failed structural accessibility checks"
 else
   notcovered 'node/bun not on PATH — HTML docs accessibility was not checked'
+fi
+
+step "Docs — hardening ledger carries valid release tag metadata"
+if have node; then
+  node --test scripts/check-hardening-ledger.test.mjs || fail "hardening ledger contract unit tests failed"
+  node scripts/check-hardening-ledger.mjs || fail "docs/HARDENING_LEDGER.md is missing valid Affected Tags / Fixed In semver metadata"
+  printf '    covered: every docs/HARDENING_LEDGER.md row carries valid Affected Tags and Fixed In semver metadata\n'
+else
+  notcovered 'node not on PATH — hardening ledger tag metadata was not checked'
 fi
 
 # GitHub's dependency graph does not read bun.lock, so Dependabot raises no
@@ -1615,7 +1636,7 @@ step "Bench — instrument, statistics and cell assembly"
 # that did not was the number being discarded. It is read and totalled instead.
 bench_ran=0
 for t in test_stats.py test_pool.py test_runtime.py test_compute.py test_tools.py stress_test.py \
-         test_gemini_wire.py test_cerebras_wire.py test_audit.py selftest.py test_adv_b25.py test_adv_b26.py paper/test_supplement.py \
+         test_gemini_wire.py test_cerebras_wire.py test_audit.py selftest.py test_adv_b25.py test_adv_b26.py test_bench_cli.py paper/test_supplement.py \
          batching/test_batching.py batching2/test_batching2.py; do
   bench_out="$( (cd bench && python3 "$t") 2>&1 )" || { printf '%s\n' "$bench_out" >&2; fail "bench/$t"; }
   n="$(tail -1 <<<"$bench_out" | grep -oE '[0-9]+' | head -1 || true)"

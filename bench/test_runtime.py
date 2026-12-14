@@ -1008,6 +1008,7 @@ class FakeRes:
         d = dict(passed=True, finished=True, stop_reason="finished", steps=6,
                  tool_calls=4, wall_s=12.0, model_latency_s=10.0,
                  prompt_tokens=1000, output_tokens=100, errors=[],
+                 tool_errors=[], infra_errors=[],
                  peak_prompt_tokens=1000, eval_duration_ns=10 ** 9,
                  prompt_eval_duration_ns=10 ** 9, verify_output="ok", events=[])
         d.update(kw)
@@ -1017,7 +1018,8 @@ class FakeRes:
 def starved_res():
     return FakeRes(passed=False, finished=False, stop_reason="wall_timeout",
                    steps=1, tool_calls=0, output_tokens=0,
-                   errors=["ModelError: TimeoutError: timed out"])
+                   errors=["ModelError: TimeoutError: timed out"],
+                   infra_errors=["ModelError: TimeoutError: timed out"])
 
 
 class FakeHarness:
@@ -1461,6 +1463,92 @@ for backend in (None, "off"):
 
 check("the event always names the backend it recorded",
       containment_event("bwrap")["t"] == "containment")
+
+# ---------------------------------------------------------------------------
+# Tool vs infra error separation in run.py and build_summary aggregation.
+with tempfile.TemporaryDirectory() as tmp:
+    # 1. Separate tool_errors and infra_errors flow from Harness -> episode row -> summary.json
+    plan = {
+        "alpha": FakeRes(prompt_tokens=1500, tool_calls=5,
+                         tool_errors=["bad arg", "missing file"],
+                         infra_errors=[],
+                         errors=["bad arg", "missing file"]),
+        "beta": FakeRes(passed=False, finished=False, stop_reason="context_exhausted",
+                        prompt_tokens=2500, tool_calls=3,
+                        tool_errors=[],
+                        infra_errors=["prompt reached 31000 tokens"],
+                        errors=["prompt reached 31000 tokens"]),
+    }
+    code, out = run_main(["--model", "m", "--tag", "errsep"], tmp,
+                         tasks=("alpha", "beta"), plan=plan)
+    check("run.py succeeds with separated error lists", code == 0, out[-300:])
+    cell_dir = os.path.join(tmp, "m__full__errsep")
+    ep_a = json.load(open(os.path.join(cell_dir, "alpha.rep0.json")))
+    ep_b = json.load(open(os.path.join(cell_dir, "beta.rep0.json")))
+    check("alpha episode row records tool_errors=2 and infra_errors=0",
+          ep_a["row"]["tool_errors"] == 2 and ep_a["row"]["infra_errors"] == 0,
+          str(ep_a["row"]))
+    check("beta episode row records tool_errors=0 and infra_errors=1",
+          ep_b["row"]["tool_errors"] == 0 and ep_b["row"]["infra_errors"] == 1,
+          str(ep_b["row"]))
+    summ = json.load(open(os.path.join(cell_dir, "summary.json")))
+    check("summary aggregates prompt_tokens, tool_calls, tool_errors, infra_errors",
+          (summ["prompt_tokens"], summ["tool_calls"], summ["tool_errors"], summ["infra_errors"])
+          == (4000, 8, 2, 1), str(summ))
+    check("summary computes tool_error_rate_per_episode and tool_error_rate_per_call",
+          summ["tool_error_rate_per_episode"] == 1.0
+          and summ["tool_error_rate_per_call"] == 0.25,
+          f"ep={summ.get('tool_error_rate_per_episode')} call={summ.get('tool_error_rate_per_call')}")
+
+    # 2. Legacy test double omitting tool_errors / infra_errors uses getattr fallback cleanly
+    class LegacyRes:
+        passed = True
+        finished = True
+        stop_reason = "finished"
+        steps = 2
+        tool_calls = 0
+        wall_s = 1.0
+        model_latency_s = 0.5
+        prompt_tokens = 300
+        output_tokens = 50
+        errors = ["legacy err"]
+        peak_prompt_tokens = 300
+        eval_duration_ns = 10 ** 9
+        prompt_eval_duration_ns = 10 ** 9
+        verify_output = "ok"
+        events = []
+
+    code, out = run_main(["--model", "m", "--tag", "legacyres"], tmp,
+                         tasks=("alpha",), plan={"alpha": LegacyRes()})
+    check("run.py handles result double without tool_errors/infra_errors attrs",
+          code == 0, out[-300:])
+    leg_dir = os.path.join(tmp, "m__full__legacyres")
+    leg_summ = json.load(open(os.path.join(leg_dir, "summary.json")))
+    check("legacy double falls back to len(errors) and 0 infra_errors; 0 tool_calls -> None rate",
+          leg_summ["tool_errors"] == 1 and leg_summ["infra_errors"] == 0
+          and leg_summ["tool_error_rate_per_call"] is None,
+          str(leg_summ))
+
+    # 3. Frozen episode rows lacking infra_errors / prompt_tokens / tool_calls default to 0
+    frozen_dir = os.path.join(tmp, "frozen_cell")
+    os.makedirs(frozen_dir)
+    _rt.write_episode(frozen_dir, "alpha", 0, {
+        "model": "m",
+        "config": {"name": "full"},
+        "protocol": {"max_steps": 0, "max_wall": 1800, "share_gpu": False,
+                     "num_ctx": 32768, "num_predict": 4096,
+                     "temperature": 0.6, "think": True},
+        "run": {"seed_base": 0, "repeat": 1, "rep_offset": 0},
+        "row": {"task": "alpha", "rep": 0, "seed": 0, "passed": True,
+                "steps": 3, "wall_s": 5.0, "output_tokens": 80},
+    })
+    fr_summ = _rt.build_summary(frozen_dir, "m", {"name": "full"})
+    check("build_summary defaults missing frozen row metrics to 0 and None per-call rate",
+          (fr_summ["prompt_tokens"], fr_summ["tool_calls"],
+           fr_summ["tool_errors"], fr_summ["infra_errors"]) == (0, 0, 0, 0)
+          and fr_summ["tool_error_rate_per_episode"] == 0.0
+          and fr_summ["tool_error_rate_per_call"] is None,
+          str(fr_summ))
 
 print()
 print(f"{len(PASS)} passed, {len(FAIL)} failed")

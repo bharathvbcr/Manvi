@@ -1,0 +1,9 @@
+{
+  "kind": "migration",
+  "consumers": ["waylode", "serve"],
+  "summary": "DevCouncil pin advances through one-way workbench schema 15, 16, and 17 upgrades (cross-repository execution queue, two-way task links, CI attention rows, `items.readiness`), `dc-store` schema 11, and `devmap-store` schema 29 (extraction schema 102).",
+  "migration_steps": [
+    "Upgrade every host sharing a workbench profile together; a profile upgraded to workbench schema 17 is refused by older builds with `schema_unsupported`.",
+    "Rebuild code-graph indexes after updating `devmap` so stored extraction payloads match extraction schema 102."
+  ]
+}

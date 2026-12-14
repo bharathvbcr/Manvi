@@ -1,0 +1,12 @@
+{
+  "kind": "added",
+  "consumers": [
+    "waylode",
+    "jarvis",
+    "vani",
+    "cli",
+    "serve"
+  ],
+  "summary": "Multi-minor LTS release train (`N` and `N-1`) on protected `release/vX.Y` branches with backport labeling and CI on `release/v*`; a repository-wide one-minor deprecation policy for CLI flags, environment variables, `manvi serve` protocols and Go exports (fail-closed safety tombstones such as GAP-19 excepted); consumer regression fields, `regression`/`consumer-blocker`/`backport/vX.Y` labels and stale exemptions; rollbacks that require a reason, mark `[YANKED]` in the release and `CHANGELOG.md`, pin a notice issue and dispatch `manvi_release_rollback`; `manvi_release_published` `repository_dispatch` notifications to registered consumers via `scripts/release-notify-consumers.sh`; and `Affected Tags` / `Fixed In` columns in `docs/HARDENING_LEDGER.md` enforced by `scripts/check-hardening-ledger.mjs` in the `verify.sh` checks leg.",
+  "pr": 444
+}

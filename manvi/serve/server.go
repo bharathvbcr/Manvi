@@ -190,22 +190,50 @@ func New(w io.Writer, opts Options) *Server {
 		diagnostics:      opts.Diagnostics,
 		hostRPC:          opts.HostRPC,
 	}
-	router := &Router{handlers: map[string]Handler{}}
-	builtins := map[string]Handler{
-		OpHello:                      func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.hello(raw) },
-		OpPolicyCheckFile:            func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.checkFile(raw) },
-		OpPolicyCheckCommand:         func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.checkCommand(raw) },
-		OpPolicyBundleVerifyAndApply: func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.verifyAndApplyBundle(raw) },
-		OpGovernanceStatus:           func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.governanceStatus(raw) },
-		OpCapabilityProbe:            s.probe,
-		OpLocalScan:                  s.localScan,
-		OpChatPrepare:                func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.prepare(raw) },
-		OpChatSettle:                 func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.settle(raw) },
-		OpChatForget:                 func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.forget(raw) },
-		OpServeCancel:                func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.serveCancel(raw) },
+	router := &Router{handlers: map[string]Handler{}, meta: map[string]OpMeta{}}
+	registerBuiltins := []func(*Router) error{
+		func(r *Router) error {
+			return RegisterTypedRaw[HelloParams, HelloResult](r, OpHello, func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.hello(raw) })
+		},
+		func(r *Router) error {
+			return RegisterTypedRaw[FileCheckParams, policy.Decision](r, OpPolicyCheckFile, func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.checkFile(raw) }, WithResultName("PolicyDecision"))
+		},
+		func(r *Router) error {
+			return RegisterTypedRaw[CommandCheckParams, policy.Decision](r, OpPolicyCheckCommand, func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.checkCommand(raw) }, WithResultName("PolicyDecision"))
+		},
+		func(r *Router) error {
+			return RegisterTyped[GovernanceStatusParams, GovernanceSummary](r, OpGovernanceStatus, func(_ context.Context, p GovernanceStatusParams) (GovernanceSummary, *Error) {
+				return s.governanceStatus(p)
+			}, WithAllowEmptyParams())
+		},
+		func(r *Router) error {
+			return RegisterTypedRaw[PolicyBundleVerifyAndApplyParams, PolicyBundleApplyResult](r, OpPolicyBundleVerifyAndApply, func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.verifyAndApplyBundle(raw) })
+		},
+		func(r *Router) error {
+			return RegisterTypedRaw[ProbeParams, ProbeResult](r, OpCapabilityProbe, s.probe)
+		},
+		func(r *Router) error {
+			return RegisterTypedRaw[ScanParams, ScanResult](r, OpLocalScan, s.localScan)
+		},
+		func(r *Router) error {
+			return RegisterTypedRaw[PrepareParams, PrepareResult](r, OpChatPrepare, func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.prepare(raw) })
+		},
+		func(r *Router) error {
+			return RegisterTypedRaw[SettleParams, SettleResult](r, OpChatSettle, func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.settle(raw) })
+		},
+		func(r *Router) error {
+			return RegisterTyped[ForgetParams, ForgetResult](r, OpChatForget, func(_ context.Context, p ForgetParams) (ForgetResult, *Error) {
+				return s.forget(p)
+			})
+		},
+		func(r *Router) error {
+			return RegisterTyped[ServeCancelParams, ServeCancelResult](r, OpServeCancel, func(_ context.Context, p ServeCancelParams) (ServeCancelResult, *Error) {
+				return s.serveCancel(p)
+			}, WithAllowEmptyParams())
+		},
 	}
-	for _, name := range ops {
-		if err := router.Register(name, builtins[name]); err != nil {
+	for _, reg := range registerBuiltins {
+		if err := reg(router); err != nil {
 			s.configErr = err
 			break
 		}
@@ -553,15 +581,9 @@ func (s *Server) dispatchLane(ctx context.Context, req Request, cancelEntry *lan
 	s.writeResponse(Response{ID: req.ID, OK: true, Result: encoded})
 }
 
-func (s *Server) serveCancel(raw json.RawMessage) (any, *Error) {
-	var p ServeCancelParams
-	if len(raw) > 0 {
-		if err := json.Unmarshal(raw, &p); err != nil {
-			return nil, badRequest("serve.cancel params: %v", err)
-		}
-	}
+func (s *Server) serveCancel(p ServeCancelParams) (ServeCancelResult, *Error) {
 	if strings.TrimSpace(p.ID) == "" {
-		return nil, badRequest("serve.cancel requires a non-empty id")
+		return ServeCancelResult{}, badRequest("serve.cancel requires a non-empty id")
 	}
 	s.mu.Lock()
 	pool := s.activeLanes

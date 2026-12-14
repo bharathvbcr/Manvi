@@ -412,6 +412,8 @@ test("verify.sh parses its arguments under the bash macOS ships", { skip: !exist
 const WORKFLOW_FILE = readFileSync(path.join(ROOT, ".github/workflows/verify.yml"), "utf8");
 // Comments explain the pins; only what a runner executes is checked.
 const WORKFLOW = WORKFLOW_FILE.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
+const RELEASE_WORKFLOW_FILE = readFileSync(path.join(ROOT, ".github/workflows/release.yml"), "utf8");
+const RELEASE_WORKFLOW = RELEASE_WORKFLOW_FILE.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
 const VERSIONS = Object.fromEntries(
   readFileSync(path.join(HERE, "tool-versions.env"), "utf8")
     .split("\n")
@@ -422,6 +424,8 @@ const VERSIONS = Object.fromEntries(
 test("the workflow installs no tool from a floating reference", () => {
   assert.doesNotMatch(WORKFLOW, /@latest\b/);
   assert.doesNotMatch(WORKFLOW, /toolchain install stable|default stable/);
+  assert.doesNotMatch(RELEASE_WORKFLOW, /@latest\b/);
+  assert.doesNotMatch(RELEASE_WORKFLOW, /toolchain install stable|default stable/);
   for (const tool of ["golangci-lint", "govulncheck", "nilaway"]) {
     for (const m of WORKFLOW.matchAll(new RegExp(`go install [^\\n]*${tool}@(\\S+)`, "g"))) {
       assert.match(m[1], /^"?\$[A-Z_]+_VERSION"?$/, `${tool} must install the pinned version: ${m[0]}`);
@@ -444,7 +448,7 @@ test("the job that runs the bench leg installs ruff at the pinned version", () =
   assert.match(VERSIONS.RUFF_VERSION, /^\d+\.\d+\.\d+$/);
 });
 
-test("the pinned values are real versions, and node matches the workflow", () => {
+test("the pinned values are real versions, and node and rust match verify.yml and release.yml", () => {
   assert.match(VERSIONS.GOLANGCI_LINT_VERSION, /^v\d+\.\d+\.\d+$/);
   assert.match(VERSIONS.GOVULNCHECK_VERSION, /^v\d+\.\d+\.\d+$/);
   assert.match(VERSIONS.NILAWAY_VERSION, /^v\d+\.\d+\.\d+-\d{14}-[0-9a-f]{12}$|^v\d+\.\d+\.\d+$/);
@@ -453,12 +457,17 @@ test("the pinned values are real versions, and node matches the workflow", () =>
   const nodes = [...WORKFLOW.matchAll(/node-version: (\S+)/g)].map((m) => m[1]);
   assert.ok(nodes.length >= 2);
   for (const n of nodes) assert.equal(n, VERSIONS.NODE_VERSION);
+  const releaseNodes = [...RELEASE_WORKFLOW.matchAll(/node-version:\s*"?([^"\s]+)"?/g)].map((m) => m[1]);
+  assert.ok(releaseNodes.length >= 2, "release.yml must pin node-version in build and publish jobs");
+  for (const n of releaseNodes) assert.equal(n, VERSIONS.NODE_VERSION, "release.yml node-version must match tool-versions.env");
+  const releaseRust = /^\s*RUST_TOOLCHAIN:\s*"?([^"\s]+)"?/m.exec(RELEASE_WORKFLOW)?.[1];
+  assert.equal(releaseRust, VERSIONS.RUST_TOOLCHAIN, "release.yml RUST_TOOLCHAIN must match tool-versions.env");
 });
 
 test("every job that runs verify.sh runs the log guards, and the long jobs are bounded", () => {
-  const jobs = WORKFLOW.slice(WORKFLOW.indexOf("\njobs:\n")).split(/^  (?=[a-z]+:\n)/m).filter((j) => /^[a-z]+:\n/.test(j));
+  const jobs = WORKFLOW.slice(WORKFLOW.indexOf("\njobs:\n")).split(/^  (?=[a-z-]+:\n)/m).filter((j) => /^[a-z-]+:\n/.test(j));
   const names = jobs.map((j) => j.split(":")[0]);
-  assert.deepEqual(names.sort(), ["deep", "gate", "windows"]);
+  assert.deepEqual(names.sort(), ["consumer-compat", "deep", "devcouncil-main-compat", "gate", "windows"]);
   for (const job of jobs) {
     const name = job.split(":")[0];
     if (/\.\/verify\.sh/.test(job)) {

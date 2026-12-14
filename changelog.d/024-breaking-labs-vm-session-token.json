@@ -1,0 +1,12 @@
+{
+  "kind": "breaking",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "`labs-vm` now requires `MANVI_LABS_SESSION_TOKEN` on every metered request and fails closed before dialing the proxy socket when it is unset, empty or whitespace; it also carries the request's Bedrock `service_tier` to the proxy and prices `flex`/`batch` turns from the same rates as `pricing_catalog.json`.",
+  "migration_steps": [
+    "Set `MANVI_LABS_SESSION_TOKEN` (non-empty) in the environment of every process that makes metered `labs-vm` requests; without it those requests now fail closed before the proxy socket is dialed."
+  ],
+  "pr": "#420, #415"
+}

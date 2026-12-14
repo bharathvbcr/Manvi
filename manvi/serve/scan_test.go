@@ -39,17 +39,17 @@ type scanFakeDevmap struct {
 
 func (f *scanFakeDevmap) Status(context.Context) (*mapclient.Status, error) { return f.status, nil }
 
-func (f *scanFakeDevmap) Dead(ctx context.Context) (mapclient.DeadResult, error) {
+func (f *scanFakeDevmap) Dead(ctx context.Context) (mapclient.Result[mapclient.DeadSymbol], error) {
 	f.mu.Lock()
 	f.deadRuns++
 	wait := f.deadWait
 	f.mu.Unlock()
 	if wait != nil {
 		if err := wait(ctx); err != nil {
-			return mapclient.DeadResult{}, err
+			return mapclient.Result[mapclient.DeadSymbol]{}, err
 		}
 	}
-	return mapclient.DeadResult{Result: f.dead}, nil
+	return f.dead, nil
 }
 
 func (f *scanFakeDevmap) Advanced(_ context.Context, q mapclient.AdvancedQuery) (mapclient.AdvancedResult, error) {

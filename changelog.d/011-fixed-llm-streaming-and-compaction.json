@@ -1,0 +1,5 @@
+{
+  "kind": "fixed",
+  "consumers": ["waylode", "cli", "serve"],
+  "summary": "Fixed OpenAI-compatible streamed tool-call reassembly (`callAssembler` with deterministic synthetic call IDs), empty reasoning-only turn recovery and user-message coalescing, Tier 2/Tier 3 context compaction and HTTP 400 context-overflow recovery, context cancellation on buffered SSE streams, `llm.HitOutputCap` truncation detection, Gemini failed/cancelled usage accounting, and local provider `tuiMaxTokens` delegation."
+}

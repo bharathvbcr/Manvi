@@ -189,6 +189,13 @@ func (p *progressTracker) mutated(name string, result tools.Result) bool {
 // endStep folds a finished step into the streak. It returns what the step costs
 // against the budget, and whether it was a step that ran work and got nowhere.
 func (p *progressTracker) endStep(calls, ran, malformed int, progressed bool) (cost int, noProgress bool) {
+	return p.endStepWith(calls, ran, malformed, progressed, false)
+}
+
+// endStepWith folds a finished step into the streak. forceNoProgress marks a
+// zero-run step (such as a failed container or tripped container breaker) as
+// no-progress instead of a benign refusal.
+func (p *progressTracker) endStepWith(calls, ran, malformed int, progressed, forceNoProgress bool) (cost int, noProgress bool) {
 	if p == nil {
 		return 1, false
 	}
@@ -204,6 +211,12 @@ func (p *progressTracker) endStep(calls, ran, malformed int, progressed bool) (c
 		// can judge, and guessing in either direction would be inventing an
 		// answer, so it charges the baseline and leaves the streak alone.
 		return 1, false
+	case ran == 0 && forceNoProgress:
+		// Zero-run container failure or container breaker refusal: nothing
+		// inner ran, and the step must still count as no-progress rather than
+		// bypassing stall tracking.
+		p.streak++
+		return StallCost, true
 	case ran == 0:
 		// Every call was refused, by the repeat ledger or by this tracker.
 		// Nothing ran, so nothing can have changed, and the step is charged as

@@ -3,6 +3,7 @@ package ui
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/session"
@@ -242,6 +243,9 @@ func Project(e session.Event) []Event {
 		base.ReasoningTokens = data.Usage.ReasoningTokens
 		base.CacheReadTokens = data.Usage.CacheReadTokens
 		base.CacheWriteTokens = data.Usage.CacheWriteTokens
+		base.PromptEvalMS = finitePositive(data.Usage.PromptEvalMS)
+		base.PromptTokensPerSecond = finitePositive(data.Usage.PromptTokensPerSecond)
+		base.OutputTokensPerSecond = finitePositive(data.Usage.OutputTokensPerSecond)
 		base.CostNanoUSD = data.CostNanoUSD
 		if data.SettledCostNanoUSD > 0 {
 			base.SettledCostNanoUSD = data.SettledCostNanoUSD
@@ -374,6 +378,32 @@ func Project(e session.Event) []Event {
 			return []Event{decodeFailure(e, err)}
 		}
 		return diagnostic(e, base, data)
+
+	case session.LeaseChanged:
+		var data session.LeaseChangedData
+		if err := json.Unmarshal(e.Data, &data); err != nil {
+			return []Event{decodeFailure(e, err)}
+		}
+		base.Kind = KindLease
+		switch data.Action {
+		case "acquired":
+			base.TaskID = data.TaskID
+			if data.Owner != "" {
+				base.Text = fmt.Sprintf("acquired lease on %s (%s)", data.TaskID, data.Owner)
+			} else {
+				base.Text = fmt.Sprintf("acquired lease on %s", data.TaskID)
+			}
+		case "released":
+			base.TaskID = ""
+			if data.Owner != "" {
+				base.Text = fmt.Sprintf("released lease on %s (%s)", data.TaskID, data.Owner)
+			} else {
+				base.Text = fmt.Sprintf("released lease on %s", data.TaskID)
+			}
+		default:
+			return nil
+		}
+		return []Event{base}
 	}
 	return nil
 }
@@ -437,4 +467,11 @@ func ProjectSink(sink Sink) func(session.Event) {
 			sink.Emit(out)
 		}
 	}
+}
+
+func finitePositive(v float64) float64 {
+	if v > 0 && !math.IsNaN(v) && !math.IsInf(v, 0) {
+		return v
+	}
+	return 0
 }

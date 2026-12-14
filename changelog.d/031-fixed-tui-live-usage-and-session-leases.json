@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "TUI live token telemetry, error-path spend accounting, and persistent task leases (`manvi/session`, `manvi/devcouncil`, `manvi/ui`, `manvi/ui/tui`, `manvi/cmd/manvi`): added `tui.ActionLiveUsage` with monotonic live/committed token tracking on `AgentView` and a host-side observer on `session.StepEnd` and `subAgentMeter` so token counts and the status bar sparkline animate live during busy turns while keeping `AgentView.Apply` blind to `WireOnly()` events; updated `harnessHost.Submit` to emit `ui.KindUsage` for non-zero partial spend on cancelled or failed turns; and added `session.LeaseChanged` (`LeaseChangedData` registered in `session/privacy.go`), wired `devcouncil.LeaseSink` on the root session, projected `session.LeaseChanged` to `ui.KindLease` in `ui.Project`, and updated `AgentView.Apply` to set/clear `Status.TaskID` unconditionally across all four TUI views. A resumed TUI session replays its recorded lease history and then settles every view on the lease the new process actually holds, so an acquisition the earlier run never released is no longer shown as held.",
+  "pr": 417
+}

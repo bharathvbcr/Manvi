@@ -556,3 +556,103 @@ func TestTermRunExternalSafetyOnUnstartedAndNil(t *testing.T) {
 		t.Fatalf("unstarted Terminal RunExternal err = %v, want %v", got, sentinel)
 	}
 }
+
+func TestEffectExternalEditorPauseInterruptLifecycle(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script editor stand-in requires a Unix shell")
+	}
+
+	runCase := func(t *testing.T, exitCode string) (events []string, done actionEditorDone) {
+		t.Helper()
+		dir := t.TempDir()
+		marker := filepath.Join(dir, "ran")
+		script := filepath.Join(dir, "editor.sh")
+		body := "#!/bin/sh\necho ran > " + marker + "\nprintf 'new draft\\n' > \"$1\"\nexit " + exitCode + "\n"
+		if err := os.WriteFile(script, []byte(body), 0o700); err != nil { // #nosec G306 -- test editor stand-in
+			t.Fatal(err)
+		}
+		t.Setenv("VISUAL", script)
+		t.Setenv("EDITOR", "")
+
+		f, err := os.CreateTemp(dir, "notatty")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = f.Close() }()
+
+		app, _ := newTestApp()
+		if app.AddSession("s1", "session 1") == nil {
+			t.Fatal("AddSession returned nil")
+		}
+		var r *Runner
+		r = &Runner{
+			cfg: Config{
+				In:  f,
+				Out: f,
+				PauseInterrupt: func() func() {
+					// Editor must not have run yet when PauseInterrupt is invoked.
+					if _, statErr := os.Stat(marker); statErr == nil {
+						events = append(events, "editor-before-pause")
+					}
+					events = append(events, "pause")
+					return func() {
+						if _, statErr := os.Stat(marker); statErr == nil {
+							events = append(events, "editor-ran")
+						}
+						// Interrupt cancellation must be re-armed before the
+						// completion is posted: once the loop sees
+						// actionEditorDone the user may press Ctrl-C again.
+						if len(r.actions) > 0 {
+							events = append(events, "done-posted-before-resume")
+						}
+						events = append(events, "resume")
+					}
+				},
+			},
+			app:     app,
+			term:    term.New(f, f),
+			actions: make(chan Action, 16),
+			done:    make(chan struct{}),
+		}
+
+		r.runEffect(context.Background(), EffectExternalEditor{SessionID: "s1", Initial: "old draft"})
+		r.editors.Wait()
+
+		select {
+		case act := <-r.actions:
+			ed, ok := act.(actionEditorDone)
+			if !ok {
+				t.Fatalf("got action %T, want actionEditorDone", act)
+			}
+			return events, ed
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for actionEditorDone")
+			return nil, actionEditorDone{}
+		}
+	}
+
+	t.Run("pauses before editor and resumes after success", func(t *testing.T) {
+		events, done := runCase(t, "0")
+		if done.Err != nil {
+			t.Fatalf("actionEditorDone.Err = %v, want nil", done.Err)
+		}
+		if done.Edited != "new draft" {
+			t.Fatalf("actionEditorDone.Edited = %q, want %q", done.Edited, "new draft")
+		}
+		want := []string{"pause", "editor-ran", "resume"}
+		if !slices.Equal(events, want) {
+			t.Fatalf("lifecycle events = %v, want %v", events, want)
+		}
+	})
+
+	t.Run("resumes even when editor exits non-zero", func(t *testing.T) {
+		events, done := runCase(t, "1")
+		if done.Err == nil {
+			t.Fatal("actionEditorDone.Err = nil, want non-zero exit error")
+		}
+		want := []string{"pause", "editor-ran", "resume"}
+		if !slices.Equal(events, want) {
+			t.Fatalf("lifecycle events = %v, want %v", events, want)
+		}
+	})
+}

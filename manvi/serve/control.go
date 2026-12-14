@@ -2,7 +2,6 @@ package serve
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"time"
 )
@@ -160,32 +159,26 @@ func (m ControlModule) Configure(r *Router) error {
 	if nilInterface(m.Control) {
 		return errNoServerControl
 	}
-	if err := r.Register(OpServeStatus, func(context.Context, json.RawMessage) (any, *Error) {
+	if err := RegisterTyped[NoParams, ServeStatusResult](r, OpServeStatus, func(context.Context, NoParams) (ServeStatusResult, *Error) {
 		return m.Control.Status(), nil
 	}); err != nil {
 		return err
 	}
-	if err := r.Register(OpServeTakeover, func(context.Context, json.RawMessage) (any, *Error) {
+	if err := RegisterTyped[NoParams, ServeTakeoverResult](r, OpServeTakeover, func(context.Context, NoParams) (ServeTakeoverResult, *Error) {
 		// A connection served by the router already controls the server; a
 		// connection that does not is answered before the router (socket.go).
 		return ServeTakeoverResult{Controller: true}, nil
 	}); err != nil {
 		return err
 	}
-	return r.Register(OpServeStopAll, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
-		var p ServeStopAllParams
-		if len(raw) > 0 {
-			if e := decodeParams(raw, OpServeStopAll, &p); e != nil {
-				return nil, e
-			}
-		}
+	return RegisterTyped[ServeStopAllParams, ServeStopAllResult](r, OpServeStopAll, func(ctx context.Context, p ServeStopAllParams) (ServeStopAllResult, *Error) {
 		wait := defaultStopAllWait
 		switch {
 		case p.WaitMS < 0 || p.WaitMS > maxStopAllWait.Milliseconds():
-			return nil, badRequest("wait_ms is between 0 and %d, not %d", maxStopAllWait.Milliseconds(), p.WaitMS)
+			return ServeStopAllResult{}, badRequest("wait_ms is between 0 and %d, not %d", maxStopAllWait.Milliseconds(), p.WaitMS)
 		case p.WaitMS > 0:
 			wait = time.Duration(p.WaitMS) * time.Millisecond
 		}
 		return m.Control.StopAll(ctx, wait), nil
-	})
+	}, WithAllowEmptyParams(), WithDecodeParams())
 }

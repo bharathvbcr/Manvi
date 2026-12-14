@@ -1,0 +1,5 @@
+{
+  "kind": "changed",
+  "consumers": ["waylode", "serve"],
+  "summary": "Unified managed session MCP server defaults: managed `claude` sessions start with `--strict-mcp-config` so operator user-level and plugin MCP servers do not load beside Manvi's; managed `inspect` sessions (`agy` and `claude`) receive only the read-only `devmap` MCP server; non-inspect managed sessions receive `gitpulse` and `devmap` when `MANVI_GITPULSE_MCP_BINARY` and `MANVI_DEVMAP_MCP_BINARY` resolve to executable files (opt out by pointing either env var at a non-executable path). Duplicate environment variable names on `agy` MCP servers are refused."
+}

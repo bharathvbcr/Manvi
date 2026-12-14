@@ -2,6 +2,7 @@ package devcouncil
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -64,7 +65,7 @@ func TestCodeToolAdvertisesAll14DevmapKinds(t *testing.T) {
 	}
 	wantExt := []string{
 		"blast", "suspects", "skeleton", "literals", "doc_drift",
-		"routes", "api_impact", "cypher", "preview", "access", "writers",
+		"routes", "api_impact", "cypher", "preview", "access", "writers", "clones",
 	}
 	for _, k := range wantExt {
 		if !slices.Contains(extSchema.Properties.Kind.Enum, k) {
@@ -100,6 +101,7 @@ func TestExtendedCodeArgsValidatesAndBuildsAll9ExtendedKinds(t *testing.T) {
 		{"preview", codeQueryArgs{Kind: "preview", File: "a.go", Content: "package a\n"}, "preview", "--content"},
 		{"access", codeQueryArgs{Kind: "access", Query: "pkg/a.go::Counter", Depth: 2}, "access", "pkg/a.go::Counter"},
 		{"writers", codeQueryArgs{Kind: "writers", Query: "pkg/a.go::Counter", Limit: 10}, "writers", "--limit"},
+		{"clones", codeQueryArgs{Kind: "clones", File: "pkg/a.go"}, "clones", "--path"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -219,7 +221,7 @@ func TestCodeQueryLoadsStatusKeyContractAndFallsBack(t *testing.T) {
 	t.Run("status-published keys gate future fields automatically", func(t *testing.T) {
 		f := newFixture(t)
 		s := newStubIndex(t, f, 4, true)
-		s.set(t, "status", `{"host_contract_version":1,"schema_version":19,"expected_schema_version":19,"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db","generation_id":4,"is_fresh":true,"capabilities":{"explore":true},"content_bearing_keys":["source","future_snippet"],"path_keys":["custom_path"]}`)
+		s.set(t, "status", fmt.Sprintf(`{"host_contract_version":%d,"schema_version":19,"expected_schema_version":19,"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db","generation_id":4,"is_fresh":true,"capabilities":{"explore":true},"content_bearing_keys":["source","future_snippet"],"path_keys":["custom_path"]}`, devmap.HostContractVersion))
 		s.set(t, "explore", `{"query":"S","limit":20,"definitions":{"items":[{"custom_path":".env","future_snippet":"TOP_SECRET_VALUE","symbol_name":"S"}],"shown":1,"total":1,"hidden":0,"truncated":false,"tokens_used":10,"resolution":"Available"},"blast_radius":{"layers":{"items":[],"shown":0,"total":0,"hidden":0,"truncated":false,"tokens_used":0,"resolution":"Available"}}}`)
 
 		res := f.call(codeToolName, map[string]string{"kind": "explore", "query": "S"})
@@ -238,7 +240,7 @@ func TestCodeQueryLoadsStatusKeyContractAndFallsBack(t *testing.T) {
 		f := newFixture(t)
 		s := newStubIndex(t, f, 4, true)
 		// signature and file_path are compiled-in keys this status leaves out.
-		s.set(t, "status", `{"host_contract_version":1,"schema_version":19,"expected_schema_version":19,"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db","generation_id":4,"is_fresh":true,"capabilities":{"explore":true},"content_bearing_keys":["future_snippet"],"path_keys":["custom_path"]}`)
+		s.set(t, "status", fmt.Sprintf(`{"host_contract_version":%d,"schema_version":19,"expected_schema_version":19,"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db","generation_id":4,"is_fresh":true,"capabilities":{"explore":true},"content_bearing_keys":["future_snippet"],"path_keys":["custom_path"]}`, devmap.HostContractVersion))
 		s.set(t, "explore", `{"query":"S","limit":20,"definitions":{"items":[{"file_path":".env","signature":"TOP_SECRET_SIGNATURE","symbol_name":"S"}],"shown":1,"total":1,"hidden":0,"truncated":false,"tokens_used":10,"resolution":"Available"},"blast_radius":{"layers":{"items":[],"shown":0,"total":0,"hidden":0,"truncated":false,"tokens_used":0,"resolution":"Available"}}}`)
 
 		res := f.call(codeToolName, map[string]string{"kind": "explore", "query": "S"})
@@ -300,9 +302,9 @@ func TestCodeQueryPreChecksReadRefusalBeforeDevMapIsAsked(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("uses #!/bin/sh stub")
 	}
-	statusJSON := `{"host_contract_version":1,"schema_version":29,"expected_schema_version":29,` +
-		`"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db",` +
-		`"generation_id":9,"node_count":4,"edge_count":4,"is_fresh":true}`
+	statusJSON := fmt.Sprintf(`{"host_contract_version":%d,"schema_version":29,"expected_schema_version":29,`+
+		`"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db",`+
+		`"generation_id":9,"node_count":4,"edge_count":4,"is_fresh":true}`, devmap.HostContractVersion)
 	f := newFixture(t)
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "devmap")
@@ -336,6 +338,8 @@ func TestCodeQueryPreChecksReadRefusalBeforeDevMapIsAsked(t *testing.T) {
 		{"access by path and symbol", map[string]any{"kind": "access", "query": ".env::TOKEN"}},
 		{"writers by query", map[string]any{"kind": "writers", "query": ".env"}},
 		{"writers by path and symbol", map[string]any{"kind": "writers", "query": ".env::TOKEN"}},
+		{"clones by file", map[string]any{"kind": "clones", "file": ".env"}},
+		{"clones by query", map[string]any{"kind": "clones", "query": ".env"}},
 		// query is what DevMap receives when both are given, so an allowed
 		// file must not authorize a withheld query.
 		{"access with an allowed file and a withheld query", map[string]any{"kind": "access", "file": "pkg/a.go", "query": ".env::TOKEN"}},
@@ -365,9 +369,9 @@ func TestCodeExtendedAccessAndWritersVerbatimAndFallback(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("uses #!/bin/sh stub")
 	}
-	statusJSON := `{"host_contract_version":1,"schema_version":29,"expected_schema_version":29,` +
-		`"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db",` +
-		`"generation_id":9,"node_count":4,"edge_count":4,"is_fresh":true}`
+	statusJSON := fmt.Sprintf(`{"host_contract_version":%d,"schema_version":29,"expected_schema_version":29,`+
+		`"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db",`+
+		`"generation_id":9,"node_count":4,"edge_count":4,"is_fresh":true}`, devmap.HostContractVersion)
 
 	t.Run("supported binary surfaces truncated and unrecorded_sites verbatim", func(t *testing.T) {
 		f := newFixture(t)

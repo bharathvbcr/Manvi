@@ -39,6 +39,12 @@ type Config struct {
 	// armed from them, because this face has no other backstop. The line
 	// renderer and the JSON sink both take one for the same reason.
 	Scrubber *credentials.Scrubber
+	// PauseInterrupt suppresses process-level SIGINT cancellation while an
+	// external interactive program owns the terminal (so Ctrl+C stays inside
+	// the editor). Optional; when set, it is called before RunExternal leaves
+	// raw mode and the returned resume function is deferred to run after
+	// RunExternal re-enters raw mode.
+	PauseInterrupt func() (resume func())
 }
 
 // sessionCoordinator serializes turn execution, cancellation, and close
@@ -1051,22 +1057,29 @@ func (r *Runner) runEffect(ctx context.Context, e Effect) {
 		go func() {
 			defer r.editors.Done()
 			var edited string
-			runErr := r.term.RunExternal(func() error {
-				var err error
-				edited, err = editInExternalEditor(t.Initial, os.Getenv, func(name string, args ...string) error {
-					cmd := exec.CommandContext(ctx, name, args...) //nolint:gosec // resolved via trusted resolveExternalEditor
-					cmd.Env = childenv.Inherit()
-					cmd.Stdin = r.cfg.In
-					cmd.Stdout = r.cfg.Out
-					if stderr := r.realStderr(); stderr != nil {
-						cmd.Stderr = stderr
-					} else {
-						cmd.Stderr = os.Stderr
+			runErr := func() error {
+				if r.cfg.PauseInterrupt != nil {
+					if resume := r.cfg.PauseInterrupt(); resume != nil {
+						defer resume()
 					}
-					return cmd.Run()
+				}
+				return r.term.RunExternal(func() error {
+					var err error
+					edited, err = editInExternalEditor(t.Initial, os.Getenv, func(name string, args ...string) error {
+						cmd := exec.CommandContext(ctx, name, args...) //nolint:gosec // resolved via trusted resolveExternalEditor
+						cmd.Env = childenv.Inherit()
+						cmd.Stdin = r.cfg.In
+						cmd.Stdout = r.cfg.Out
+						if stderr := r.realStderr(); stderr != nil {
+							cmd.Stderr = stderr
+						} else {
+							cmd.Stderr = os.Stderr
+						}
+						return cmd.Run()
+					})
+					return err
 				})
-				return err
-			})
+			}()
 			r.post(actionEditorDone{
 				SessionID: t.SessionID,
 				Initial:   t.Initial,

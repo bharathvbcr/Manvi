@@ -118,6 +118,18 @@ describe("release-sign-macos.sh", () => {
     assert.equal(readFileSync(envFile, "utf8"), "artifact=manvi-v0.0.1-darwin-arm64-UNSIGNED\n");
   });
 
+  it("sign with allow_unsigned updates desktop_artifact when named as the env var", () => {
+    const dir = temp("manvi-sign-desktop-");
+    const file = path.join(dir, "manvi-desktop-v0.0.1-darwin-arm64");
+    const envFile = path.join(dir, "env");
+    writeFileSync(file, "binary");
+    const result = sign(["sign", file, "desktop_artifact"], { ALLOW_UNSIGNED: "true", GITHUB_ENV: envFile });
+    assert.equal(result.status, 0, result.stderr);
+    assert.ok(!existsSync(file));
+    assert.ok(existsSync(`${file}-UNSIGNED`));
+    assert.equal(readFileSync(envFile, "utf8"), "desktop_artifact=manvi-desktop-v0.0.1-darwin-arm64-UNSIGNED\n");
+  });
+
   it("rejects an unknown subcommand", () => {
     assert.equal(sign(["frobnicate"]).status, 2);
   });
@@ -129,25 +141,35 @@ function fakeGh() {
   const bin = path.join(dir, "bin");
   mkdirSync(bin);
   const log = path.join(dir, "gh.log");
+  const capturedNotes = path.join(dir, "captured-notes.md");
+  const capturedIssue = path.join(dir, "captured-issue.md");
   writeFileSync(log, "");
   const gh = path.join(bin, "gh");
   writeFileSync(
     gh,
     `#!/usr/bin/env bash
 echo "$*" >> "$GH_LOG"
+prev=""
+for arg in "$@"; do
+  if [[ "$prev" == "--notes-file" && -f "$arg" ]]; then cp "$arg" "$GH_CAPTURED_NOTES"; fi
+  if [[ "$prev" == "--body-file" && -f "$arg" ]]; then cp "$arg" "$GH_CAPTURED_ISSUE"; fi
+  prev="$arg"
+done
 case "$1 $2" in
   "release view")
     if [[ " $* " == *" --json assets "* ]]; then printf 'manvi-a\\nmanvi-b\\n'; exit 0; fi
+    if [[ " $* " == *" --json body "* ]]; then printf 'Original release notes\\n'; exit 0; fi
     if [[ " $* " == *isDraft* ]]; then if [[ -n "\${GH_STATE:-}" ]]; then echo "$GH_STATE"; else echo '{"isDraft":false,"isPrerelease":false}'; fi; exit 0; fi
     [[ "$3" == "\${GH_MISSING:-}" ]] && exit 1
     exit 0 ;;
   "release list") echo "$GH_LIST" ;;
+  "issue create") echo "https://github.com/owner/repo/issues/999" ;;
 esac
 exit 0
 `,
   );
   chmodSync(gh, 0o755);
-  return { bin, log };
+  return { dir, bin, log, capturedNotes, capturedIssue };
 }
 
 const LIST = JSON.stringify([
@@ -156,24 +178,39 @@ const LIST = JSON.stringify([
   { tagName: "v0.0.9", publishedAt: "2026-09-01T00:00:00Z" },
 ]);
 
-function rollback(extra) {
-  const { bin, log } = fakeGh();
+function rollback(extra = {}) {
+  const { dir, bin, log, capturedNotes, capturedIssue } = fakeGh();
+  const changelog = path.join(dir, "CHANGELOG.md");
+  writeFileSync(changelog, "# Changelog\n\n## [Unreleased]\n\n## [0.2.0] - 2026-11-01\n\n- Shipped v0.2.0.\n\n## [0.1.0] - 2026-10-01\n\n- Shipped v0.1.0.\n");
+  const env = {
+    ...process.env,
+    PATH: `${bin}:${process.env.PATH}`,
+    GH_LOG: log,
+    GH_CAPTURED_NOTES: capturedNotes,
+    GH_CAPTURED_ISSUE: capturedIssue,
+    GH_LIST: LIST,
+    GH_REPO: "owner/repo",
+    ROLLBACK_TAG: "v0.2.0",
+    CONFIRM_TAG: "v0.2.0",
+    ROLLBACK_REASON: "Critical regression in policy gate",
+    CHANGELOG_FILE: changelog,
+    ...extra,
+  };
+  delete env.GITHUB_ACTIONS;
+  if ("GITHUB_ACTIONS" in extra) env.GITHUB_ACTIONS = extra.GITHUB_ACTIONS;
   const result = spawnSync("bash", [path.join(REPO_ROOT, "scripts", "release-rollback.sh")], {
     encoding: "utf8",
-    env: {
-      ...process.env,
-      PATH: `${bin}:${process.env.PATH}`,
-      GH_LOG: log,
-      GH_LIST: LIST,
-      GH_REPO: "owner/repo",
-      ROLLBACK_TAG: "v0.2.0",
-      CONFIRM_TAG: "v0.2.0",
-      ...extra,
-    },
+    env,
   });
-  return { result, calls: readFileSync(log, "utf8").split("\n").filter(Boolean) };
+  return {
+    result,
+    calls: readFileSync(log, "utf8").split("\n").filter(Boolean),
+    changelog,
+    notes: existsSync(capturedNotes) ? readFileSync(capturedNotes, "utf8") : "",
+    issueBody: existsSync(capturedIssue) ? readFileSync(capturedIssue, "utf8") : "",
+  };
 }
-const mutating = (calls) => calls.filter((c) => /^(release (edit|delete-asset)|api )/.test(c));
+const mutating = (calls) => calls.filter((c) => /^(release (edit|delete-asset)|api |issue (create|pin))/.test(c));
 
 describe("release-rollback.sh", () => {
   it("does nothing unless the confirmation equals the tag", () => {
@@ -182,6 +219,15 @@ describe("release-rollback.sh", () => {
       assert.equal(result.status, 1, confirm);
       assert.match(result.stderr, /confirmation/);
       assert.deepEqual(calls, [], confirm);
+    }
+  });
+
+  it("requires a non-empty ROLLBACK_REASON before any gh call", () => {
+    for (const reason of ["", "   ", "\t\n"]) {
+      const { result, calls } = rollback({ ROLLBACK_REASON: reason });
+      assert.equal(result.status, 1, JSON.stringify(reason));
+      assert.match(result.stderr, /ROLLBACK_REASON/);
+      assert.deepEqual(calls, [], JSON.stringify(reason));
     }
   });
 
@@ -200,38 +246,60 @@ describe("release-rollback.sh", () => {
     }
   });
 
-  it("by default marks the release a pre-release, restores the previous release, and touches nothing else", () => {
-    const { result, calls } = rollback({});
+  it("by default marks the release [YANKED] pre-release, annotates CHANGELOG, restores latest, pins notice issue, and dispatches consumers", () => {
+    const { result, calls, changelog, notes, issueBody } = rollback({});
     assert.equal(result.status, 0, result.stderr);
-    assert.deepEqual(mutating(calls), [
-      "release edit v0.2.0 --prerelease --latest=false",
-      "release edit v0.1.0 --latest",
-    ]);
+    const m = mutating(calls);
+    assert.match(m[0], /^release edit v0\.2\.0 --prerelease --latest=false --title \[YANKED\] MANVI v0\.2\.0 --notes-file /);
+    assert.equal(m[1], "release edit v0.1.0 --latest");
+    assert.match(m[2], /^issue create --title \[YANKED\] Release v0\.2\.0 withdrawn --body-file .* --label pinned,regression$/);
+    assert.equal(m[3], "issue pin https://github.com/owner/repo/issues/999");
+    const dispatches = m.filter((c) => c.startsWith("api --method POST repos/"));
+    assert.equal(dispatches.length, 3, JSON.stringify(dispatches));
+    for (const repo of ["bharathvbcr/GitPulse", "bharathvbcr/Jarvis", "bharathvbcr/Vani"]) {
+      const match = dispatches.find((d) => d.includes(`repos/${repo}/dispatches`));
+      assert.ok(match, `missing dispatch for ${repo}: ${JSON.stringify(dispatches)}`);
+      assert.match(match, /event_type=manvi_release_rollback/);
+      assert.match(match, /client_payload\[tag\]=v0\.2\.0/);
+      assert.match(match, /client_payload\[reason\]=Critical regression in policy gate/);
+      assert.match(match, /client_payload\[replacement_tag\]=v0\.1\.0/);
+    }
+    assert.match(notes, /\[YANKED\]/);
+    assert.match(notes, /Critical regression in policy gate/);
+    assert.match(notes, /v0\.1\.0/);
+    assert.match(notes, /Original release notes/);
+    assert.match(issueBody, /v0\.2\.0/);
+    assert.match(issueBody, /Critical regression in policy gate/);
+    assert.match(issueBody, /v0\.1\.0/);
+    const updatedChangelog = readFileSync(changelog, "utf8");
+    assert.match(updatedChangelog, /^## \[0\.2\.0\] - 2026-11-01 \[YANKED\]$/m);
+    assert.match(updatedChangelog, /> \*\*\[YANKED\]\*\* Withdrawn \(Critical regression in policy gate\)\. Replacement: v0\.1\.0\./);
     assert.match(result.stdout, /Git tag v0\.2\.0 left in place/);
   });
 
   it("draft mode drafts the release", () => {
     const { result, calls } = rollback({ MODE: "draft" });
     assert.equal(result.status, 0, result.stderr);
-    assert.equal(mutating(calls)[0], "release edit v0.2.0 --draft --latest=false");
+    assert.match(mutating(calls)[0], /^release edit v0\.2\.0 --draft --latest=false --title \[YANKED\] MANVI v0\.2\.0 --notes-file /);
   });
 
   it("deletes assets only when asked, marking first", () => {
     const { result, calls } = rollback({ DELETE_ASSETS: "true" });
     assert.equal(result.status, 0, result.stderr);
-    assert.deepEqual(mutating(calls), [
-      "release edit v0.2.0 --prerelease --latest=false",
-      "release delete-asset v0.2.0 manvi-a --yes",
-      "release delete-asset v0.2.0 manvi-b --yes",
-      "release edit v0.1.0 --latest",
-    ]);
+    const m = mutating(calls);
+    assert.match(m[0], /^release edit v0\.2\.0 --prerelease --latest=false/);
+    assert.equal(m[1], "release delete-asset v0.2.0 manvi-a --yes");
+    assert.equal(m[2], "release delete-asset v0.2.0 manvi-b --yes");
+    assert.equal(m[3], "release edit v0.1.0 --latest");
   });
 
-  it("deletes the git tag only through delete_tag, last", () => {
+  it("deletes the git tag only through delete_tag, after restoring latest", () => {
     const { result, calls } = rollback({ DELETE_TAG: "true" });
     assert.equal(result.status, 0, result.stderr);
     const m = mutating(calls);
-    assert.equal(m[m.length - 1], "api --method DELETE repos/owner/repo/git/refs/tags/v0.2.0");
+    const deleteIdx = m.indexOf("api --method DELETE repos/owner/repo/git/refs/tags/v0.2.0");
+    const restoreIdx = m.indexOf("release edit v0.1.0 --latest");
+    assert.ok(deleteIdx > restoreIdx && restoreIdx >= 0, JSON.stringify(m));
     assert.ok(!m.some((c) => c.startsWith("release delete-asset")));
   });
 
@@ -269,23 +337,281 @@ describe("release-rollback.sh", () => {
     const { result, calls } = rollback({ GH_LIST: JSON.stringify([{ tagName: "v0.2.0", publishedAt: "2026-11-01T00:00:00Z" }]) });
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.stderr, /no earlier published release/);
-    assert.deepEqual(mutating(calls), ["release edit v0.2.0 --prerelease --latest=false"]);
+    assert.match(mutating(calls)[0], /^release edit v0\.2\.0 --prerelease --latest=false/);
+    assert.ok(!mutating(calls).some((c) => c.endsWith("--latest")));
   });
 
-  it("dry run prints the changes and makes none", () => {
-    const { result, calls } = rollback({ ROLLBACK_DRY_RUN: "1", DELETE_ASSETS: "true", DELETE_TAG: "true" });
+  it("dry run prints the changes and makes none, leaving CHANGELOG untouched", () => {
+    const { result, calls, changelog } = rollback({ ROLLBACK_DRY_RUN: "1", DELETE_ASSETS: "true", DELETE_TAG: "true" });
     assert.equal(result.status, 0, result.stderr);
     assert.deepEqual(mutating(calls), []);
     assert.match(result.stdout, /dry run, would run: gh release edit v0\.2\.0/);
+    assert.match(result.stdout, /dry run, would mark v0\.2\.0 \[YANKED\]/);
     assert.match(result.stdout, /git\/refs\/tags\/v0\.2\.0/);
+    assert.match(result.stdout, /gh issue create/);
+    assert.match(result.stdout, /repos\/bharathvbcr\/GitPulse\/dispatches/);
+    assert.doesNotMatch(readFileSync(changelog, "utf8"), /\[YANKED\]/);
   });
 });
 
-// The rollback workflow is destructive, so its `dry_run` input defaults to true.
+describe("release-notify-consumers.sh", () => {
+  function notify(extra = {}) {
+    const { bin, log } = fakeGh();
+    const env = {
+      ...process.env,
+      PATH: `${bin}:${process.env.PATH}`,
+      GH_LOG: log,
+      GH_REPO: "bharathvbcr/Manvi",
+      NOTIFY_EVENT_TYPE: "manvi_release_published",
+      RELEASE_TAG: "v0.2.1",
+      NOTIFY_REASON: "Published MANVI release",
+      REPLACEMENT_TAG: "",
+      ...extra,
+    };
+    delete env.GITHUB_ACTIONS;
+    if ("GITHUB_ACTIONS" in extra) env.GITHUB_ACTIONS = extra.GITHUB_ACTIONS;
+    const result = spawnSync("bash", [path.join(REPO_ROOT, "scripts", "release-notify-consumers.sh")], {
+      encoding: "utf8",
+      env,
+    });
+    return { result, calls: readFileSync(log, "utf8").split("\n").filter(Boolean) };
+  }
+
+  it("dispatches publish events to all default consumer repos", () => {
+    const { result, calls } = notify();
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(calls.length, 3);
+    assert.ok(calls.some((c) => c.includes("repos/bharathvbcr/GitPulse/dispatches") && c.includes("manvi_release_published")));
+    assert.ok(calls.some((c) => c.includes("repos/bharathvbcr/Jarvis/dispatches") && c.includes("v0.2.1")));
+    assert.ok(calls.some((c) => c.includes("repos/bharathvbcr/Vani/dispatches") && c.includes("v0.2.1")));
+  });
+
+  it("rejects invalid event types, bad tags, missing rollback reason, and malformed repos", () => {
+    for (const extra of [
+      { NOTIFY_EVENT_TYPE: "invalid_event" },
+      { RELEASE_TAG: "0.2.1" },
+      { NOTIFY_EVENT_TYPE: "manvi_release_rollback", NOTIFY_REASON: "   " },
+      { CONSUMER_REPOS: "not-a-repo" },
+    ]) {
+      const { result, calls } = notify(extra);
+      assert.equal(result.status, 1, JSON.stringify(extra));
+      assert.deepEqual(calls, [], JSON.stringify(extra));
+    }
+  });
+
+  it("warns and skips cross-repo dispatch in GitHub Actions when CONSUMER_DISPATCH_TOKEN is unset", () => {
+    const { result, calls } = notify({ GITHUB_ACTIONS: "true", CONSUMER_DISPATCH_TOKEN: "" });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stderr, /CONSUMER_DISPATCH_TOKEN is not set/);
+    assert.deepEqual(calls, []);
+  });
+});
+
+// The rollback workflow is destructive, so its `dry_run` input defaults to true
+// and `reason` is required alongside `issues: write` for the notice issue.
 describe("rollback-release.yml defaults", () => {
-  it("defaults dry_run to true", () => {
+  it("defaults dry_run to true, requires reason, and grants issues: write", () => {
     const yml = readFileSync(path.join(REPO_ROOT, ".github/workflows/rollback-release.yml"), "utf8");
-    const block = /dry_run:\n([\s\S]*?)\n\n/.exec(yml)?.[1] ?? "";
-    assert.match(block, /default:\s*true/);
+    const dryRunBlock = /dry_run:\n([\s\S]*?)\n\n/.exec(yml)?.[1] ?? "";
+    assert.match(dryRunBlock, /default:\s*true/);
+    const reasonBlock = /reason:\n([\s\S]*?)\n      mode:/.exec(yml)?.[1] ?? "";
+    assert.match(reasonBlock, /required:\s*true/);
+    assert.match(yml, /issues:\s*write/);
+    assert.match(yml, /ROLLBACK_REASON:/);
+    assert.match(yml, /CONSUMER_DISPATCH_TOKEN:/);
+  });
+});
+
+/** A fake `gh` CLI for testing scripts/release-consumer-gate.sh. */
+function fakeConsumerGh() {
+  const dir = temp("manvi-consumer-gate-");
+  const bin = path.join(dir, "bin");
+  mkdirSync(bin);
+  const log = path.join(dir, "gh.log");
+  writeFileSync(log, "");
+  const gh = path.join(bin, "gh");
+  writeFileSync(
+    gh,
+    `#!/usr/bin/env bash
+set -euo pipefail
+echo "$*" >> "$GH_LOG"
+if [[ " $* " == *" --method POST "* ]]; then
+  cat >/dev/null
+  if [[ "\${GH_FAIL_DISPATCH:-0}" == "1" ]]; then
+    echo "HTTP 403: Resource not accessible by integration" >&2
+    exit 1
+  fi
+  exit 0
+fi
+if [[ "\${GH_FAIL_POLL:-0}" == "1" ]]; then
+  echo "HTTP 502: Bad Gateway" >&2
+  exit 1
+fi
+empty='{"workflow_runs":[]}'
+if [[ "$*" == *"bharathvbcr/GitPulse"* ]]; then
+  printf '%s\n' "\${GH_WAYLODE_RUNS:-\$empty}"
+  exit 0
+fi
+if [[ "$*" == *"bharathvbcr/Vani"* ]]; then
+  printf '%s\n' "\${GH_VANI_RUNS:-\$empty}"
+  exit 0
+fi
+printf '%s\n' "\$empty"
+`,
+  );
+  chmodSync(gh, 0o755);
+  return { dir, bin, log };
+}
+
+function runConsumerGate(extra = {}) {
+  const { dir, bin, log } = fakeConsumerGh();
+  const out = path.join(dir, "github_output");
+  const summary = path.join(dir, "github_summary");
+  writeFileSync(out, "");
+  writeFileSync(summary, "");
+  const corrPrefix = "test-corr-1";
+  const defaultWaylode = JSON.stringify({
+    workflow_runs: [
+      {
+        id: 101,
+        display_title: `Manvi Compatibility (${corrPrefix}-waylode)`,
+        status: "completed",
+        conclusion: "success",
+        html_url: "https://github.com/bharathvbcr/GitPulse/actions/runs/101",
+      },
+    ],
+  });
+  const defaultVani = JSON.stringify({
+    workflow_runs: [
+      {
+        id: 202,
+        display_title: `Manvi Compatibility (${corrPrefix}-vani)`,
+        status: "completed",
+        conclusion: "success",
+        html_url: "https://github.com/bharathvbcr/Vani/actions/runs/202",
+      },
+    ],
+  });
+  const env = {
+    ...process.env,
+    PATH: `${bin}:${process.env.PATH}`,
+    GH_LOG: log,
+    GH_WAYLODE_RUNS: defaultWaylode,
+    GH_VANI_RUNS: defaultVani,
+    CONSUMER_DISPATCH_TOKEN: "ghp_super_secret_token_never_logged",
+    RELEASE_COMMIT: "a".repeat(40),
+    GH_REPO: "bharathvbcr/Manvi",
+    MANVI_RUN_ID: "999",
+    MANVI_ARTIFACT_NAME: "manvi-v0.1.0-linux-amd64",
+    MANVI_BINARY_SHA256: "b".repeat(64),
+    CONSUMER_GATE_CORRELATION_PREFIX: corrPrefix,
+    CONSUMER_GATE_TIMEOUT_SECONDS: "5",
+    CONSUMER_GATE_POLL_INTERVAL: "0",
+    GITHUB_OUTPUT: out,
+    GITHUB_STEP_SUMMARY: summary,
+    ...extra,
+  };
+  const result = spawnSync("bash", [path.join(REPO_ROOT, "scripts", "release-consumer-gate.sh")], {
+    encoding: "utf8",
+    env,
+  });
+  return {
+    result,
+    output: readFileSync(out, "utf8"),
+    summary: readFileSync(summary, "utf8"),
+    calls: readFileSync(log, "utf8").split("\n").filter(Boolean),
+  };
+}
+
+describe("release-consumer-gate.sh", () => {
+  it("fails closed without dispatching when CONSUMER_DISPATCH_TOKEN is missing", () => {
+    const { result, calls } = runConsumerGate({ CONSUMER_DISPATCH_TOKEN: "" });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /MANVI_CONSUMER_DISPATCH_TOKEN/);
+    assert.deepEqual(calls, []);
+  });
+
+  it("dispatches both Waylode and Vani, records run URLs, writes step summary, and never prints the token", () => {
+    const { result, output, summary, calls } = runConsumerGate();
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(output, /waylode_run_url=https:\/\/github\.com\/bharathvbcr\/GitPulse\/actions\/runs\/101/);
+    assert.match(output, /vani_run_url=https:\/\/github\.com\/bharathvbcr\/Vani\/actions\/runs\/202/);
+    assert.match(summary, /Waylode/);
+    assert.match(summary, /Vani/);
+    assert.ok(calls.some((c) => c.includes("bharathvbcr/GitPulse/actions/workflows/manvi-compat.yml/dispatches")));
+    assert.ok(calls.some((c) => c.includes("bharathvbcr/Vani/actions/workflows/manvi-compat.yml/dispatches")));
+    assert.ok(!result.stdout.includes("ghp_super_secret_token_never_logged"));
+    assert.ok(!result.stderr.includes("ghp_super_secret_token_never_logged"));
+    assert.ok(!summary.includes("ghp_super_secret_token_never_logged"));
+  });
+
+  it("fails closed when Waylode fails", () => {
+    const { result, output } = runConsumerGate({
+      GH_WAYLODE_RUNS: JSON.stringify({
+        workflow_runs: [
+          {
+            id: 101,
+            display_title: "Manvi Compatibility (test-corr-1-waylode)",
+            status: "completed",
+            conclusion: "failure",
+            html_url: "https://github.com/bharathvbcr/GitPulse/actions/runs/101",
+          },
+        ],
+      }),
+    });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /Waylode compatibility check did not succeed/);
+    assert.equal(output, "");
+  });
+
+  it("fails closed when Vani is cancelled or fails", () => {
+    const { result, output } = runConsumerGate({
+      GH_VANI_RUNS: JSON.stringify({
+        workflow_runs: [
+          {
+            id: 202,
+            display_title: "Manvi Compatibility (test-corr-1-vani)",
+            status: "completed",
+            conclusion: "cancelled",
+            html_url: "https://github.com/bharathvbcr/Vani/actions/runs/202",
+          },
+        ],
+      }),
+    });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /Vani compatibility check did not succeed/);
+    assert.equal(output, "");
+  });
+
+  it("fails closed on dispatch or poll API errors", () => {
+    const dispatchErr = runConsumerGate({ GH_FAIL_DISPATCH: "1" });
+    assert.equal(dispatchErr.result.status, 1);
+    assert.match(dispatchErr.result.stderr, /failed to dispatch/);
+
+    const pollErr = runConsumerGate({ GH_FAIL_POLL: "1" });
+    assert.equal(pollErr.result.status, 1);
+    assert.match(pollErr.result.stderr, /GitHub API error polling/);
+  });
+
+  it("fails closed when polling times out", () => {
+    const { result, summary } = runConsumerGate({
+      GH_VANI_RUNS: JSON.stringify({ workflow_runs: [] }),
+      CONSUMER_GATE_TIMEOUT_SECONDS: "1",
+      CONSUMER_GATE_POLL_INTERVAL: "1",
+    });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /timed out/);
+    assert.match(summary, /timed_out/);
+  });
+
+  it("refuses malformed commit SHA or missing binary SHA-256 when artifact is set", () => {
+    const badCommit = runConsumerGate({ RELEASE_COMMIT: "not-a-sha" });
+    assert.equal(badCommit.result.status, 1);
+    assert.deepEqual(badCommit.calls, []);
+
+    const missingSha = runConsumerGate({ MANVI_BINARY_SHA256: "" });
+    assert.equal(missingSha.result.status, 1);
+    assert.match(missingSha.result.stderr, /MANVI_BINARY_SHA256 is required/);
+    assert.deepEqual(missingSha.calls, []);
   });
 });

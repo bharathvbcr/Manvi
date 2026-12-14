@@ -1,8 +1,9 @@
 # Close issues and pull requests that nobody has touched. The maintainer is one
 # person, so an open item with no activity is either waiting on its author or
 # no longer wanted; closing it keeps the list honest, and it can be reopened.
-# Anything labelled security, pinned, good first issue or help wanted is
-# exempt, as is anything assigned or on a milestone.
+# Anything labelled security, pinned, good first issue, help wanted, regression,
+# consumer-blocker or backport is exempt, as is anything assigned or on a
+# milestone.
 name: stale
 
 on:
@@ -40,8 +41,8 @@ jobs:
           close-pr-message: >
             Closed for inactivity. Reopen it, or open a new pull request, if this is
             still relevant.
-          exempt-issue-labels: 'security,pinned,good first issue,help wanted'
-          exempt-pr-labels: 'security,pinned'
+          exempt-issue-labels: 'security,pinned,good first issue,help wanted,regression,consumer-blocker'
+          exempt-pr-labels: 'security,pinned,regression,consumer-blocker,backport'
           exempt-all-milestones: true
           exempt-all-assignees: true
           exempt-draft-pr: true

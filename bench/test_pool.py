@@ -801,6 +801,298 @@ with tempfile.TemporaryDirectory() as root:
     check("two arms on the SAME protocol are not accused of differing",
           "different protocols" not in r.stdout, r.stdout[-400:])
 
+print("prompt_tokens, tool_errors, infra_errors and rates in compare.py")
+with tempfile.TemporaryDirectory() as root:
+    # Cell 1: full modern summary with prompt_tokens, tool_calls, tool_errors, infra_errors
+    c1 = src("m__full__m1", [0, 1], TASKS[:2], cfg="full")
+    for i, row in enumerate(c1["rows"]):
+        row["prompt_tokens"] = 1000 + i * 100
+        row["tool_calls"] = 4
+        row["tool_errors"] = 1 if i % 2 == 0 else 0
+        row["infra_errors"] = 1 if i == 3 else 0
+    c1_dir = os.path.join(root, c1["dir"])
+    os.makedirs(c1_dir, exist_ok=True)
+    with open(os.path.join(c1_dir, "summary.json"), "w") as f:
+        json.dump({
+            "model": MODEL, "config": c1["config"],
+            "n": len(c1["rows"]), "passed": len(c1["rows"]),
+            "pass_rate": 100.0, "wall_s": 40.0,
+            "prompt_tokens": sum(x["prompt_tokens"] for x in c1["rows"]),
+            "output_tokens": 400,
+            "tool_calls": 16, "tool_errors": 2, "infra_errors": 1,
+            "tool_error_rate_per_episode": 0.5,
+            "tool_error_rate_per_call": 0.125,
+            "protocol": c1["protocol"], "rows": c1["rows"],
+        }, f)
+
+    # Cell 2: legacy/frozen summary lacking top-level prompt_tokens/tool_errors,
+    # rows lacking infra_errors, and 0 tool_calls (must yield null per-call rate).
+    c2 = src("m__baseline__m1", [0, 1], TASKS[:2], cfg="baseline",
+             flags={"envboot": False})
+    for row in c2["rows"]:
+        row["prompt_tokens"] = 500
+        row["tool_calls"] = 0
+        row["tool_errors"] = 3
+    c2_dir = os.path.join(root, c2["dir"])
+    os.makedirs(c2_dir, exist_ok=True)
+    with open(os.path.join(c2_dir, "summary.json"), "w") as f:
+        json.dump({
+            "model": MODEL, "config": c2["config"],
+            "n": len(c2["rows"]), "passed": len(c2["rows"]),
+            "pass_rate": 100.0, "wall_s": 40.0,
+            "output_tokens": 400,
+            "protocol": c2["protocol"], "rows": c2["rows"],
+        }, f)
+
+    out = os.path.join(root, "metrics.json")
+    r = run_compare(root, "--tag", "m1", "--json-out", out)
+    check("compare.py succeeds on mixed modern + legacy summaries",
+          r.returncode == 0, r.stdout[-400:] + r.stderr[-400:])
+    rep = json.load(open(out))
+    cell_full = rep["cells"][f"{MODEL}|full"]
+    cell_base = rep["cells"][f"{MODEL}|baseline"]
+    check("stats_report records prompt_tokens, tool_errors, infra_errors, and rates",
+          cell_full["prompt_tokens"] == 4600
+          and cell_full["tool_calls"] == 16
+          and cell_full["tool_errors"] == 2
+          and cell_full["infra_errors"] == 1
+          and cell_full["tool_error_rate_per_episode"] == 0.5
+          and cell_full["tool_error_rate_per_call"] == 0.125,
+          str(cell_full))
+    check("stats_report defaults missing infra_errors to 0 and 0 tool_calls rate to null",
+          cell_base["prompt_tokens"] == 2000
+          and cell_base["tool_calls"] == 0
+          and cell_base["tool_errors"] == 12
+          and cell_base["infra_errors"] == 0
+          and cell_base["tool_error_rate_per_episode"] == 3.0
+          and cell_base["tool_error_rate_per_call"] is None,
+          str(cell_base))
+    check("summary table prints prompt_tokens and falls back to row sums for legacy summaries",
+          "prompt_tokens" in r.stdout and "4,600" in r.stdout and "2,000" in r.stdout,
+          r.stdout[:1200])
+    check("summary table prints tool_errors and falls back to row sums for legacy summaries",
+          "tool_errors" in r.stdout and "12" in r.stdout,
+          r.stdout[:1200])
+# ----------------------------------------------------------- regression gate
+print("regression gate (--baseline, --max-drop, --fail-on-regression)")
+with tempfile.TemporaryDirectory() as root:
+    # Build a clean baseline report with 5 seeded repeats, 80% pass rate (4/4 on reps 0-3, 0/4 on rep 4 -> 0.80)
+    # Wait: use 4 tasks where 3 pass on every repeat (0.75) so baseline CI is exact and reproducible.
+    write_tree(root, [
+        src("m__full__base", range(5), TASKS,
+            passed=lambda t, r: t != "delta"),
+        src("m__baseline__base", range(5), TASKS, cfg="baseline",
+            flags={"envboot": False},
+            passed=lambda t, r: t in ("alpha", "beta")),
+    ])
+    base_json = os.path.join(root, "baseline.json")
+    r_base = run_compare(root, "--tag", "base", "--no-coverage-audit",
+                         "--json-out", base_json)
+    check("baseline report builds cleanly", r_base.returncode == 0,
+          r_base.stdout[-300:] + r_base.stderr[-300:])
+    base_doc = json.load(open(base_json))
+    check("baseline report omits regression_gate when --baseline is not passed",
+          "regression_gate" not in base_doc)
+
+    # 1. Passing candidate run (same 75% pass rate) exits 0 and preserves frozen contract
+    write_tree(root, [
+        src("m__full__pass", range(5), TASKS,
+            passed=lambda t, r: t != "delta"),
+    ])
+    pass_json = os.path.join(root, "pass.json")
+    r_pass = run_compare(root, "--tag", "pass", "--baseline", base_json,
+                         "--max-drop", "0.05", "--fail-on-regression",
+                         "--no-coverage-audit", "--json-out", pass_json)
+    check("passing run exits 0", r_pass.returncode == 0,
+          r_pass.stdout[-300:] + r_pass.stderr[-300:])
+    pass_doc = json.load(open(pass_json))
+    for sec in ("cells", "deltas", "interaction", "per_task", "stops"):
+        check(f"frozen section '{sec}' preserved with --baseline",
+              sec in pass_doc, str(list(pass_doc.keys())))
+    gate = pass_doc.get("regression_gate") or {}
+    check("regression_gate records passed=True", gate.get("passed") is True,
+          str(gate))
+    check("regression_gate records cell status pass",
+          gate.get("cells", {}).get(f"{MODEL}|full", {}).get("status") == "pass",
+          str(gate.get("cells")))
+
+    # 2. Clear statistically confirmed regression (75% -> 25% across all 5 repeats) exits 1
+    write_tree(root, [
+        src("m__full__reg", range(5), TASKS,
+            passed=lambda t, r: t == "alpha"),
+    ])
+    reg_json = os.path.join(root, "reg.json")
+    r_reg = run_compare(root, "--tag", "reg", "--baseline", base_json,
+                        "--max-drop", "0.05", "--fail-on-regression",
+                        "--no-coverage-audit", "--json-out", reg_json)
+    check("confirmed regression exits 1", r_reg.returncode == 1,
+          f"rc={r_reg.returncode} stderr={r_reg.stderr}")
+    check("json-out is still written when gate exits 1",
+          os.path.isfile(reg_json))
+    reg_doc = json.load(open(reg_json))
+    rg = reg_doc.get("regression_gate") or {}
+    check("regression_gate passed=False on regression",
+          rg.get("passed") is False, str(rg))
+    check("regression_gate names regressed cell",
+          f"{MODEL}|full" in (rg.get("regressed_cells") or []), str(rg))
+    check("failure_reasons includes regression",
+          "regression" in (rg.get("failure_reasons") or []), str(rg))
+
+    # Without --fail-on-regression, --baseline reports the failure but exits 0
+    r_dry = run_compare(root, "--tag", "reg", "--baseline", base_json,
+                        "--max-drop", "0.05", "--no-coverage-audit")
+    check("--baseline without --fail-on-regression exits 0",
+          r_dry.returncode == 0, f"rc={r_dry.returncode}")
+
+    # 3. Exact boundary drop (75% -> 50% with --max-drop 0.25) exits 0
+    write_tree(root, [
+        src("m__full__edge", range(5), TASKS,
+            passed=lambda t, r: t in ("alpha", "beta")),
+    ])
+    r_edge = run_compare(root, "--tag", "edge", "--baseline", base_json,
+                         "--max-drop", "0.25", "--fail-on-regression",
+                         "--no-coverage-audit")
+    check("exact boundary drop (drop == max_drop) exits 0",
+          r_edge.returncode == 0,
+          f"rc={r_edge.returncode} out={r_edge.stdout[-300:]}")
+
+    # 4. Overlapping 95% CI (point mean dips slightly below baseline, CI includes baseline) exits 0
+    # Reps: 1.0, 1.0, 0.5, 0.5, 0.5 -> mean 0.70 (drop 0.05), 95% CI [0.5, 0.9] overlaps 0.75
+    write_tree(root, [
+        src("m__full__noisy", range(5), TASKS,
+            passed=lambda t, r: True if r < 2 else t in ("alpha", "beta")),
+    ])
+    r_noisy = run_compare(root, "--tag", "noisy", "--baseline", base_json,
+                          "--max-drop", "0.0", "--fail-on-regression",
+                          "--no-coverage-audit")
+    check("overlapping 95% CI is not flagged as confirmed regression",
+          r_noisy.returncode == 0,
+          f"rc={r_noisy.returncode} out={r_noisy.stdout[-300:]}")
+
+    # 5. Unserved provider refusal (n_unserved > 0) exits 1 with distinct infra message
+    s_unserved = src("m__full__unserved", range(5), TASKS,
+                     passed=lambda t, r: False)
+    for row in s_unserved["rows"]:
+        row["steps"] = 1
+        row["output_tokens"] = 0
+        row["stop_reason"] = "error:AccountRefused"
+        row["errors"] = ["AccountRefused: HTTP 402: quota exhausted"]
+    write_tree(root, [s_unserved])
+    unserved_json = os.path.join(root, "unserved.json")
+    r_unserved = run_compare(root, "--tag", "unserved", "--baseline", base_json,
+                             "--max-drop", "0.05", "--fail-on-regression",
+                             "--no-coverage-audit", "--json-out", unserved_json)
+    check("unserved episodes exit 1", r_unserved.returncode == 1,
+          f"rc={r_unserved.returncode}")
+    check("unserved failure emits distinct infrastructure error on stderr",
+          "infrastructure failure" in r_unserved.stderr.lower()
+          and "unserved" in r_unserved.stderr.lower(), r_unserved.stderr)
+    ug = json.load(open(unserved_json)).get("regression_gate") or {}
+    check("unserved failure_reasons contains unserved_episodes, not regression",
+          "unserved_episodes" in (ug.get("failure_reasons") or [])
+          and "regression" not in (ug.get("failure_reasons") or []), str(ug))
+    check("unserved cell status is unserved",
+          ug.get("cells", {}).get(f"{MODEL}|full", {}).get("status") == "unserved",
+          str(ug.get("cells")))
+
+    # 6. Protocol drift (baseline vs current) fails closed without --allow-drift, passes with it
+    write_tree(root, [
+        src("m__full__drift", range(5), TASKS,
+            proto=dict(PROTO, temperature=1.0),
+            passed=lambda t, r: t != "delta"),
+    ])
+    drift_json = os.path.join(root, "drift.json")
+    r_drift = run_compare(root, "--tag", "drift", "--baseline", base_json,
+                          "--max-drop", "0.05", "--fail-on-regression",
+                          "--no-coverage-audit", "--json-out", drift_json)
+    check("baseline-vs-current protocol drift exits 1 without --allow-drift",
+          r_drift.returncode == 1, f"rc={r_drift.returncode}")
+    dg = json.load(open(drift_json)).get("regression_gate") or {}
+    check("protocol_drift recorded in failure_reasons",
+          "protocol_drift" in (dg.get("failure_reasons") or []), str(dg))
+    r_drift_ok = run_compare(root, "--tag", "drift", "--baseline", base_json,
+                             "--max-drop", "0.05", "--fail-on-regression",
+                             "--allow-drift", "--no-coverage-audit")
+    check("--allow-drift waives protocol drift in regression gate",
+          r_drift_ok.returncode == 0,
+          f"rc={r_drift_ok.returncode} err={r_drift_ok.stderr}")
+
+    # 7. Contrast drift within the current run fails closed without --allow-drift
+    write_tree(root, [
+        src("m__full__cdrift", range(5), TASKS,
+            passed=lambda t, r: t != "delta"),
+        src("m__baseline__cdrift", range(5), TASKS, cfg="baseline",
+            flags={"envboot": False},
+            proto=dict(PROTO, num_predict=8192),
+            passed=lambda t, r: t in ("alpha", "beta")),
+    ])
+    r_cdrift = run_compare(root, "--tag", "cdrift", "--baseline", base_json,
+                           "--max-drop", "0.05", "--fail-on-regression",
+                           "--no-coverage-audit")
+    check("contrast protocol drift exits 1 without --allow-drift",
+          r_cdrift.returncode == 1, f"rc={r_cdrift.returncode}")
+
+    # 8. Missing baseline cell fails closed with exit 1
+    s_other = src("other__full__miss", range(5), TASKS,
+                  passed=lambda t, r: True)
+    s_other["_model"] = OTHER
+    write_tree(root, [s_other])
+    miss_json = os.path.join(root, "miss.json")
+    r_miss = run_compare(root, "--tag", "miss", "--baseline", base_json,
+                         "--max-drop", "0.05", "--fail-on-regression",
+                         "--no-coverage-audit", "--json-out", miss_json)
+    check("missing baseline cell exits 1", r_miss.returncode == 1,
+          f"rc={r_miss.returncode}")
+    mg = json.load(open(miss_json)).get("regression_gate") or {}
+    check("missing_baseline_cells names the absent cell",
+          f"{OTHER}|full" in (mg.get("missing_baseline_cells") or []), str(mg))
+
+    # 9. All-starved (unmeasurable) cell fails closed with exit 1
+    s_starved = src("m__full__starved", [0, 1], TASKS, passed=lambda t, r: False)
+    for row in s_starved["rows"]:
+        row["steps"] = 1
+        row["output_tokens"] = 0
+        row["stop_reason"] = "error:ModelError"
+        row["errors"] = ["ModelError: TimeoutError: timed out"]
+    write_tree(root, [s_starved])
+    r_starved = run_compare(root, "--tag", "starved", "--baseline", base_json,
+                            "--max-drop", "0.05", "--fail-on-regression",
+                            "--no-coverage-audit")
+    check("all-starved unmeasurable cell exits 1", r_starved.returncode == 1,
+          f"rc={r_starved.returncode}")
+
+    # 10. Empty selection with --fail-on-regression fails closed with exit 1
+    r_empty = run_compare(root, "--tag", "nonexistent-tag",
+                          "--baseline", base_json, "--fail-on-regression")
+    check("empty results with --fail-on-regression exits 1",
+          r_empty.returncode == 1, f"rc={r_empty.returncode}")
+
+    # 11. Cell-assembly conflict still exits 2 even with --baseline --fail-on-regression
+    write_tree(root, [
+        src("m__full__ov1", [0, 1, 2], TASKS),
+        src("m__full__ov2", [2, 3, 4], TASKS),
+    ])
+    r_conflict = run_compare(root, "--tag", "ov1,ov2", "--baseline", base_json,
+                             "--fail-on-regression")
+    check("cell-assembly conflict still exits 2 with --fail-on-regression",
+          r_conflict.returncode == 2, f"rc={r_conflict.returncode}")
+
+    # 12. Invalid CLI flags / malformed baseline exit 2
+    r_nobase = run_compare(root, "--tag", "pass", "--fail-on-regression")
+    check("--fail-on-regression without --baseline exits 2",
+          r_nobase.returncode == 2, f"rc={r_nobase.returncode}")
+    r_baddrop = run_compare(root, "--tag", "pass", "--baseline", base_json,
+                            "--max-drop", "-0.1", "--fail-on-regression")
+    check("negative --max-drop exits 2", r_baddrop.returncode == 2,
+          f"rc={r_baddrop.returncode}")
+    bad_base = os.path.join(root, "bad_base.json")
+    with open(bad_base, "w") as f:
+        f.write("{not json")
+    r_badbase = run_compare(root, "--tag", "pass", "--baseline", bad_base,
+                            "--fail-on-regression")
+    check("malformed baseline JSON exits 2", r_badbase.returncode == 2,
+          f"rc={r_badbase.returncode}")
+
 print()
 print(f"{len(PASS)} passed, {len(FAIL)} failed")
 if FAIL:

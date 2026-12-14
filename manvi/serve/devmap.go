@@ -13,6 +13,7 @@ import (
 
 	mapclient "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
+	"github.com/bharathvbcr/Manvi/manvi/internal/devmapext"
 )
 
 const (
@@ -348,10 +349,10 @@ func (w *PooledDevmap) Status(ctx context.Context) (*mapclient.Status, error) {
 }
 
 // Dead is the ScanDevmap dead-symbol call, counted as in flight.
-func (w *PooledDevmap) Dead(ctx context.Context) (mapclient.DeadResult, error) {
+func (w *PooledDevmap) Dead(ctx context.Context) (mapclient.Result[mapclient.DeadSymbol], error) {
 	c, done, err := w.open()
 	if err != nil {
-		return mapclient.DeadResult{}, err
+		return mapclient.Result[mapclient.DeadSymbol]{}, err
 	}
 	defer done()
 	return c.Dead(ctx)
@@ -365,6 +366,18 @@ func (w *PooledDevmap) Advanced(ctx context.Context, q mapclient.AdvancedQuery) 
 	}
 	defer done()
 	return c.Advanced(ctx, q)
+}
+
+// Extended runs one of devmapext's extended queries (blast, suspects, ...)
+// against this root's client, counted as in flight. q must already have been
+// through devmapext.Validate.
+func (w *PooledDevmap) Extended(ctx context.Context, q devmapext.Query) (mapclient.AdvancedResult, error) {
+	c, done, err := w.open()
+	if err != nil {
+		return mapclient.AdvancedResult{}, err
+	}
+	defer done()
+	return devmapext.Run(ctx, c, q)
 }
 
 // Close terminates every pooled warm `devmap mcp` subprocess and reports any

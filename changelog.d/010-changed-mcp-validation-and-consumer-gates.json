@@ -1,0 +1,5 @@
+{
+  "kind": "changed",
+  "consumers": ["jarvis", "cli", "serve"],
+  "summary": "Unified MCP server and tool name validation (`ValidateServerName`, `ValidateToolName` supporting SEP-986 slash-namespaced tool names), wired `scripts/check-consumers.sh` into `verify.sh` to build Jarvis against Manvi on every checks run, raised `verify.sh` per-package `go test` timeout to 20 minutes, and documented consumer export deprecation steps in `docs/COMPUTER_USE_FOUNDATIONS.md`."
+}

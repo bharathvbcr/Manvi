@@ -605,6 +605,10 @@ def build_summary(outdir, model, config, protocol=None, outcomes=None):
     n = len(rows)
     passed = sum(1 for r in rows if r.get("passed"))
     reps = sorted({int(r.get("rep") or 0) for r in rows})
+    prompt_tokens = sum(r.get("prompt_tokens", 0) or 0 for r in rows)
+    tool_calls = sum(r.get("tool_calls", 0) or 0 for r in rows)
+    tool_errors = sum(r.get("tool_errors", 0) or 0 for r in rows)
+    infra_errors = sum(r.get("infra_errors", 0) or 0 for r in rows)
     summary = {
         "model": model,
         "config": cfg,
@@ -612,7 +616,13 @@ def build_summary(outdir, model, config, protocol=None, outcomes=None):
         "passed": passed,
         "pass_rate": round(100.0 * passed / n, 1) if n else 0.0,
         "wall_s": round(sum(r.get("wall_s", 0) or 0 for r in rows), 1),
+        "prompt_tokens": prompt_tokens,
         "output_tokens": sum(r.get("output_tokens", 0) or 0 for r in rows),
+        "tool_calls": tool_calls,
+        "tool_errors": tool_errors,
+        "infra_errors": infra_errors,
+        "tool_error_rate_per_episode": (tool_errors / n) if n else None,
+        "tool_error_rate_per_call": (tool_errors / tool_calls) if tool_calls else None,
         "seed_base": _unanimous_run_field(cell, "seed_base"),
         "repeat": _unanimous_run_field(cell, "repeat"),
         "rep_offset": _unanimous_run_field(cell, "rep_offset"),

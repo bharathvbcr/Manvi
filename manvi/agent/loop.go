@@ -416,11 +416,14 @@ func (r *repeatTracker) resetExcept(name string, args []byte) {
 
 // Loop is the default turn/step driver.
 type Loop struct {
-	cfg     Config
-	bus     *bus.Bus
-	log     *session.Log
-	tools   *tools.Registry
-	repeats *repeatTracker
+	cfg Config
+	bus *bus.Bus
+	log *session.Log
+	// appendLog is an optional test hook overriding l.log.Append for fail-closed
+	// persistence tests. Nil in production.
+	appendLog func(session.Type, any) (session.Event, error)
+	tools     *tools.Registry
+	repeats   *repeatTracker
 	// serialLookups counts consecutive steps that each made exactly one
 	// batchable lookup, recorded as passive telemetry in session.Log. Per-turn state.
 	serialLookups int
@@ -428,6 +431,9 @@ type Loop struct {
 	// after tool registration, because it reads the registry to learn which
 	// tools are allowed to mutate.
 	progress *progressTracker
+	// containerBreaker tracks consecutive container failures per turn and
+	// trips after NoProgressLimit failures to steer the model to direct lookups.
+	containerBreaker *containerBreaker
 	// spent is what the open step has cost, written to its step/end. Reset when
 	// a step opens and when it closes.
 	spent session.StepEndData
@@ -556,11 +562,12 @@ func NewLoop(cfg Config, b *bus.Bus, log *session.Log, registry *tools.Registry)
 
 	l := &Loop{
 		cfg: cfg, bus: b, log: log, tools: registry,
-		repeats:    newRepeatTracker(),
-		effortPlan: plan,
-		effort:     cfg.Effort, // openingEffort, before the Loop exists
-		sessionID:  sid,
-		repoPath:   repoPath,
+		repeats:          newRepeatTracker(),
+		containerBreaker: newContainerBreaker(),
+		effortPlan:       plan,
+		effort:           cfg.Effort, // openingEffort, before the Loop exists
+		sessionID:        sid,
+		repoPath:         repoPath,
 	}
 
 	if log != nil {
@@ -1705,6 +1712,7 @@ func (l *Loop) openTurn(ctx context.Context, prompt llm.Message) (int, error) {
 	}
 	l.repeats = newRepeatTracker()
 	l.progress = newProgressTracker(l.tools)
+	l.containerBreaker = newContainerBreaker()
 	l.serialLookups = 0
 	l.overflowed = false
 	l.openCalls = nil
@@ -1984,6 +1992,10 @@ type stepTally struct {
 	// observable progress. It is per step rather than per call so a step
 	// that refused three calls climbs one rung, not three.
 	circling bool
+	// forceNoProgress marks a zero-run step (a failed container or a tripped
+	// container breaker) as no-progress so it advances the stall streak and
+	// Outcome.NoProgressSteps instead of bypassing stall tracking.
+	forceNoProgress bool
 }
 
 // dispatchCalls runs one response's tool calls in order, recording each call,
@@ -2004,7 +2016,10 @@ func (l *Loop) dispatchCalls(ctx context.Context, out *Outcome, calls []llm.Tool
 			return tally, err
 		}
 
-		result := l.runCall(ctx, out, &tally, call)
+		result, err := l.runCall(ctx, out, &tally, call)
+		if err != nil {
+			return tally, err
+		}
 		out.ToolCalls++
 
 		if err := l.recordCall(out, call, result); err != nil {
@@ -2027,130 +2042,62 @@ func (l *Loop) dispatchCalls(ctx context.Context, out *Outcome, calls []llm.Tool
 	return tally, nil
 }
 
-// runCall runs one tool call, or refuses it because the turn is going in
-// circles, and returns the result the model will be shown.
-func (l *Loop) runCall(ctx context.Context, out *Outcome, tally *stepTally, call llm.ToolCallBlock) tools.Result {
-	var result tools.Result
-	repeat := l.repeats.seen(call.Name, call.Arguments)
-	switch {
-	case !l.allows(call.Name):
-		// The registry knows more tools than a step offers: a chat-only run
-		// offers none, a read-only or core-only loop offers a filtered set, a
-		// dynamic registry offers what is active. A provider that builds a
-		// call from prose — the OpenAI-compatible adapter, the local fenced
-		// JSON fallback — can name any of them, and the registry would run it.
-		// What the model may run is what the request told it about, so the
-		// refusal lives here, where every call passes, rather than in each
-		// caller that builds a loop.
-		//
-		// Ahead of the repeat and stall cases so the model is told the true
-		// reason, and it carries no Rule for the same reason theirs do: the
-		// gate never saw the call, and a PolicyDenied no policy made would be
-		// a lie in the evidence trail. It is a plain error result, which the
-		// log records as the call's tool result.
-		//
-		// Circling only when the model names it again: the first mistake is a
-		// mistake, but re-naming a tool it was just told it was not offered is
-		// the turn going round, and effort escalation should see that.
-		if repeat > 1 {
-			tally.circling = true
-		}
-		result = tools.Result{IsError: true, Text: l.notOfferedText(call.Name)}
+// runCall runs one tool call, or refuses it through the unified admission gate,
+// and returns the result the model will be shown plus any fatal recording error.
+func (l *Loop) runCall(ctx context.Context, out *Outcome, tally *stepTally, call llm.ToolCallBlock) (tools.Result, error) {
+	if _, refusal, ok := l.admitCall(out, tally, scopeTopLevel, "", call.Name, call.Arguments); !ok {
+		return tools.Result{IsError: true, Text: refusal}, nil
+	}
 
-	case repeat > RepeatLimit:
-		// Refused rather than run, and said out loud.
-		//
-		// A model that repeats one call verbatim is not making
-		// progress, and re-running it cannot produce a different
-		// answer: the arguments are identical and nothing between the
-		// two calls changed the world. Left alone this consumes the
-		// entire step budget — observed on a one-file edit, where
-		// twelve identical greps ran and the turn ended with the file
-		// untouched and 84k tokens of context spent.
-		//
-		// The refusal carries the repeat count and names what would
-		// actually move: it is a fact the model can act on, not a
-		// silent skip that would look to it like the tool returning
-		// nothing.
-		out.Repeated++
-		tally.circling = true
-		// Deliberately carries no Rule. A result with one is recorded
-		// as session.PolicyDenied, and this refusal did not come from
-		// the gate — the gate never saw the call. Tagging it would put
-		// a denial in the evidence trail that no policy made, and the
-		// trail is the thing the whole system reasons from. The model
-		// gets a plain error result, which is what it can act on
-		// anyway; the count is reported separately in Outcome.Repeated.
-		result = tools.Result{
-			IsError: true,
-			Text: fmt.Sprintf(
-				"this exact call to %s was already made %d times since the last workspace change "+
-					"with the same arguments, so it was not run again — an identical call cannot "+
-					"return a different answer. Use what the earlier result told you, call it with "+
-					"different arguments, or take the next action the task actually needs.",
-				call.Name, repeat-1),
-		}
-
-	case l.progress.stalled():
-		// The same lack of progress, wearing different arguments.
-		//
-		// Varying one character of a pattern walks straight around the
-		// verbatim ledger above while telling the model nothing it did
-		// not already know — five distinct greps, five identical empty
-		// results, the file untouched. This refusal keys on what came
-		// back rather than what was asked for, so the disguise does not
-		// work; see agent/progress.go.
-		//
-		// It carries no Rule, for the same reason the repeat refusal
-		// does not: a result with one is recorded as
-		// session.PolicyDenied, and no policy made this decision — the
-		// gate never saw the call. A denial the gate never made in the
-		// evidence trail would be a lie told to the thing the whole
-		// system reasons from. The count is reported separately in
-		// Outcome.Stalled, and the model gets a plain error result,
-		// which is what it can act on anyway.
-		out.Stalled++
-		tally.circling = true
-		l.progress.interrupted()
-		result = tools.Result{
-			IsError: true,
-			Text: fmt.Sprintf(
-				"the last %d steps changed nothing and returned nothing this turn had not "+
-					"already been told, so %s was not run. Varying the arguments of a search "+
-					"that keeps coming back the same is not progress. Act on what you already "+
-					"have: make the edit, run the command that would change something, or say "+
-					"what is blocking you.",
-				NoProgressLimit, call.Name),
-		}
-
-	case call.Name == tools.BatchToolName:
+	if call.Name == tools.BatchToolName {
 		// Expanded here, not in a handler: every inner call has to pass the
 		// same offered-set, repeat and accounting path as a top-level one,
 		// and those live on the loop. Run through the registry pipeline via
 		// RunWith so admission, PreExecute, Execute, PostExecute, panic
 		// recovery, and scrubbing apply to the outer batch call. See batch.go.
-		result = l.tools.RunWith(ctx, tools.Call{
+		ranBefore := tally.ran
+		var batchProgressed bool
+		var batchErr error
+		result := l.tools.RunWith(ctx, tools.Call{
 			ID: call.ID, Name: call.Name, Arguments: call.Arguments,
 		}, func(ctx context.Context, call tools.Call) tools.Result {
-			return l.runBatch(ctx, out, tally, call)
+			var res tools.Result
+			res, batchProgressed, batchErr = l.runBatch(ctx, out, tally, call)
+			return res
 		})
-
-	default:
-		callCtx := tools.WithView(ctx, tools.View{MaxBytes: l.toolResultCapBytes()})
-		result = l.tools.Run(tools.WithDeferredShown(callCtx), tools.Call{
-			ID: call.ID, Name: call.Name, Arguments: call.Arguments,
-		})
-		l.account(out, tally, call.Name, call.Arguments, result)
+		if batchErr != nil {
+			return result, batchErr
+		}
+		if ctx.Err() == nil {
+			if result.IsError {
+				l.containerBreaker.observeFailure()
+				if tally.ran == ranBefore {
+					tally.circling = true
+					tally.forceNoProgress = true
+				}
+			} else if batchProgressed {
+				l.containerBreaker.reset()
+			}
+		}
+		return result, nil
 	}
-	return result
+
+	callCtx := tools.WithView(ctx, tools.View{MaxBytes: l.toolResultCapBytes()})
+	result := l.tools.Run(tools.WithDeferredShown(callCtx), tools.Call{
+		ID: call.ID, Name: call.Name, Arguments: call.Arguments,
+	})
+	l.account(out, tally, call.Name, call.Arguments, result)
+	return result, nil
 }
 
 // account folds one call that actually ran into the step's tally and the
-// turn's outcome. Shared by top-level calls and the calls inside a batch, so
-// the two cannot disagree about what counts as progress or as a mutation.
-func (l *Loop) account(out *Outcome, tally *stepTally, name string, args []byte, result tools.Result) {
+// turn's outcome, returning whether this call produced observable progress.
+// Shared by top-level calls and the calls inside a batch, so the two cannot
+// disagree about what counts as progress or as a mutation.
+func (l *Loop) account(out *Outcome, tally *stepTally, name string, args []byte, result tools.Result) bool {
 	tally.ran++
-	if l.progress.observe(name, result) {
+	progressed := l.progress.observe(name, result)
+	if progressed {
 		tally.progressed = true
 	}
 	// Recorded here rather than derived later, and only for calls
@@ -2171,6 +2118,7 @@ func (l *Loop) account(out *Outcome, tally *stepTally, name string, args []byte,
 		}
 	}
 	out.Wrote, out.WroteTruncated = tools.MergeWrites(out.Wrote, out.WroteTruncated, result.Wrote)
+	return progressed
 }
 
 func schemaNames(schemas []llm.ToolSchema) map[string]struct{} {
@@ -2235,28 +2183,17 @@ func (l *Loop) notOfferedText(name string) string {
 		boundField(name), note)
 }
 
-// recordCall records what the gate made of one call, any grant it applied,
-// and the result the model is shown.
+// recordCall records what the gate made of one top-level call, any grant it
+// applied, and the result the model is shown.
 func (l *Loop) recordCall(out *Outcome, call llm.ToolCallBlock, result tools.Result) error {
-	if err := l.recordPolicy(out, call.ID, call.Name, result); err != nil {
-		return err
-	}
+	return l.recordCallOutcome(out, scopeTopLevel, call.ID, call.Name, result)
+}
 
-	ev, err := l.log.Append(session.ToolResult, session.ToolResultData{
-		ToolCallID: call.ID, Text: result.Text, Content: result.Content, IsError: result.IsError,
-	})
-	if err != nil {
-		return err
+func (l *Loop) appendEvent(t session.Type, payload any) (session.Event, error) {
+	if l.appendLog != nil {
+		return l.appendLog(t, payload)
 	}
-	if !result.IsError && result.OnShown != nil {
-		l.pendingShown = append(l.pendingShown, pendingShown{
-			callID: call.ID,
-			seq:    ev.Seq,
-			fn:     result.OnShown,
-		})
-	}
-	l.answered(call.ID)
-	return nil
+	return l.log.Append(t, payload)
 }
 
 // recordPolicy writes what the gate made of one call — a denial, a
@@ -2298,7 +2235,7 @@ func (l *Loop) recordPolicy(out *Outcome, id llm.CallID, name string, result too
 		// own comment asserts the log records this; the record is what
 		// keeps that true. The claim it makes is exactly right here:
 		// this outcome was not reached by the rules running cleanly.
-		if _, err := l.log.Append(session.PolicyQualified, session.QualificationData{
+		if _, err := l.appendEvent(session.PolicyQualified, session.QualificationData{
 			ToolCallID: id, Tool: name,
 			Reason: result.Text, Degraded: result.Degraded,
 		}); err != nil {
@@ -2312,7 +2249,7 @@ func (l *Loop) recordPolicy(out *Outcome, id llm.CallID, name string, result too
 		if len(result.Denials) > 0 {
 			for _, d := range result.Denials {
 				out.Denied++
-				if _, err := l.log.Append(session.PolicyDenied, session.DenialData{
+				if _, err := l.appendEvent(session.PolicyDenied, session.DenialData{
 					ToolCallID: id, Tool: name,
 					Rule: d.Rule, Severity: d.Severity, Reason: d.Reason,
 				}); err != nil {
@@ -2321,7 +2258,7 @@ func (l *Loop) recordPolicy(out *Outcome, id llm.CallID, name string, result too
 			}
 		} else if result.Blocked {
 			out.Denied++
-			if _, err := l.log.Append(session.PolicyDenied, session.DenialData{
+			if _, err := l.appendEvent(session.PolicyDenied, session.DenialData{
 				ToolCallID: id, Tool: name,
 				Rule: result.Rule, Severity: result.Severity, Reason: result.Text,
 			}); err != nil {
@@ -2333,7 +2270,7 @@ func (l *Loop) recordPolicy(out *Outcome, id llm.CallID, name string, result too
 		// excluding fully blocked calls that also carry Degraded notes.
 		if !result.Blocked && result.Qualified() {
 			out.Qualified++
-			if _, err := l.log.Append(session.PolicyQualified, session.QualificationData{
+			if _, err := l.appendEvent(session.PolicyQualified, session.QualificationData{
 				ToolCallID: id, Tool: name,
 				Rule: result.Rule, Severity: result.Severity, Reason: result.Text,
 				Demoted: result.Demoted, Widened: result.Widened, Degraded: result.Degraded,
@@ -2343,7 +2280,7 @@ func (l *Loop) recordPolicy(out *Outcome, id llm.CallID, name string, result too
 		}
 	}
 	if result.GrantID != "" {
-		if _, err := l.log.Append(session.GrantApplied, session.GrantData{
+		if _, err := l.appendEvent(session.GrantApplied, session.GrantData{
 			GrantID: result.GrantID, GrantedBy: result.GrantedBy,
 			Rule: result.Rule, Target: name, Reason: result.Text,
 		}); err != nil {
@@ -2358,7 +2295,7 @@ func (l *Loop) recordPolicy(out *Outcome, id llm.CallID, name string, result too
 func (l *Loop) chargeStep(out *Outcome, calls, malformed int, tally stepTally) {
 	// The step is charged here, before any path that leaves the iteration,
 	// so no route through the loop can take a step without paying for it.
-	cost, noProgress := l.progress.endStep(calls, tally.ran, malformed, tally.progressed)
+	cost, noProgress := l.progress.endStepWith(calls, tally.ran, malformed, tally.progressed, tally.forceNoProgress)
 	out.BudgetSpent += cost
 	if noProgress {
 		out.NoProgressSteps++

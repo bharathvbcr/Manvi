@@ -431,7 +431,7 @@ func TestRigorAdversarialHealthProbeRefusesMissingSchemaVersionAndWrongIdentity(
 			want: "speaks schema 0",
 		},
 		{
-			name: "legacy v1 schema_version",
+			name: "stale v1 schema_version",
 			json: `{"ok":true,"verifier":"dc-verify","schema_version":1}`,
 			want: "speaks schema 1",
 		},

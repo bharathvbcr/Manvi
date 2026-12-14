@@ -87,6 +87,7 @@ def parse_stream(lines):
     """Reduce one manvi --json NDJSON stream to the run's metrics."""
     m = {"input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0,
          "cost_nano_usd": 0, "unpriced_steps": 0, "steps": 0, "tool_calls": 0,
+         "tool_errors": 0,
          "tool_counts": {}, "batch_calls": 0, "batch_inner_calls": 0,
          "refusals": 0, "refused_steps": 0, "serial_notes": 0, "script_calls": 0,
          "notices": [], "errors": [],
@@ -126,6 +127,8 @@ def parse_stream(lines):
                 m["writes"] += 1
         elif k == "tool.result":
             final = []
+            if e.get("is_error"):
+                m["tool_errors"] += 1
             text = e.get("text", "") or ""
             if SERIAL_NOTE_RE.search(text):
                 m["serial_notes"] += 1
@@ -318,6 +321,7 @@ def analyze(rows, arms="ABC", comparisons=(("B", "A"), ("C", "A"), ("C", "B")), 
         "steps": lambda r: r["steps"],
         "output_tokens": lambda r: r["output_tokens"],
         "tool_calls": lambda r: r["tool_calls"],
+        "tool_errors": lambda r: r.get("tool_errors", 0),
         "correct_frac": lambda r: r["correct"] / r["facts"],
     }
     for arm in arms:
@@ -326,6 +330,8 @@ def analyze(rows, arms="ABC", comparisons=(("B", "A"), ("C", "A"), ("C", "B")), 
              "batch_inner_calls_total": sum(r["batch_inner_calls"] for r in rs),
              "refusals_total": sum(r["refusals"] for r in rs),
              "runs_with_refusal": sum(1 for r in rs if r["refusals"] > 0),
+             "tool_errors_total": sum(r.get("tool_errors", 0) for r in rs),
+             "runs_with_tool_error": sum(1 for r in rs if r.get("tool_errors", 0) > 0),
              "runs_with_script": sum(1 for r in rs if r.get("script_calls", 0) > 0),
              "script_calls_total": sum(r.get("script_calls", 0) for r in rs),
              "serial_notes_total": sum(r.get("serial_notes", 0) for r in rs),

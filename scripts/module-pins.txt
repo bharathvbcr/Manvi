@@ -1,9 +1,11 @@
-# Pinned module replacements for manvi/go.mod.
+# Pinned sibling modules.
 #
 # Columns are tab-separated: name, clone URL, full commit.
-# scripts/fetch-modules.sh checks each one out at <repo>/../<name>, which is
-# where the replace lines and the crates/* symlinks both resolve.
+# manvi/go.mod requires the Go modules at pseudo-versions naming these exact
+# commits (check-release.mjs goModPinProblems enforces it). scripts/fetch-modules.sh
+# checks each one out at <repo>/../<name>, where the crates/* symlinks, the
+# gusset-engine staticlib and the contracts/ mirror checks resolve.
 # The release builds these commits. A newer sibling checkout is a different
 # product than the tag.
-DevCouncil	https://github.com/bharathvbcr/DevCouncil.git	4292ef7fbb25dab2c3f3cb41c8ca216035bef95b
-gusset	https://github.com/bharathvbcr/gusset.git	cce5c673455b3be0869fe3bb42a81cad36df98c1
+DevCouncil	https://github.com/bharathvbcr/DevCouncil.git	1d82b1cf63bbdeef76866bcbe1dace41d69eba58
+gusset	https://github.com/bharathvbcr/gusset.git	4bf426aeaa18a3f70908b87f7385835be553bd9a

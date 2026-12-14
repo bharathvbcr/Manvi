@@ -157,25 +157,31 @@ func New(socketPath string, resolve func() (credentials.Secret, error)) (*Adapte
 	}
 	httpClient := &http.Client{Transport: tr}
 	client := transport.New(Name, proxyHostURL, func() (http.Header, error) {
+		if resolve == nil {
+			return nil, fmt.Errorf("%s: %s is required for metered labs-vm runs (failing closed)", Name, TokenEnvVar)
+		}
+		secret, rerr := resolve()
+		if rerr != nil {
+			var missing *credentials.ErrMissing
+			if errors.As(rerr, &missing) {
+				return nil, fmt.Errorf("%s: %s is required for metered labs-vm runs (failing closed): %w", Name, TokenEnvVar, rerr)
+			}
+			return nil, fmt.Errorf("%s: resolving session token: %w", Name, rerr)
+		}
+		if !secret.Present() {
+			return nil, fmt.Errorf("%s: %s is required for metered labs-vm runs (failing closed)", Name, TokenEnvVar)
+		}
+		token, revErr := secret.Reveal()
+		if revErr != nil {
+			return nil, fmt.Errorf("%s: revealing session token: %w", Name, revErr)
+		}
+		token = strings.TrimSpace(token)
+		if token == "" {
+			return nil, fmt.Errorf("%s: %s is empty (failing closed)", Name, TokenEnvVar)
+		}
 		h := http.Header{}
 		h.Set("Accept", "text/event-stream")
-		if resolve != nil {
-			secret, rerr := resolve()
-			if rerr != nil {
-				var missing *credentials.ErrMissing
-				if !errors.As(rerr, &missing) {
-					return nil, fmt.Errorf("%s: resolving session token: %w", Name, rerr)
-				}
-			} else if secret.Present() {
-				token, revErr := secret.Reveal()
-				if revErr != nil {
-					return nil, fmt.Errorf("%s: revealing session token: %w", Name, revErr)
-				}
-				if token != "" {
-					h.Set(SessionTokenHeader, token)
-				}
-			}
-		}
+		h.Set(SessionTokenHeader, token)
 		return h, nil
 	})
 	client.HTTP = httpClient
@@ -290,7 +296,9 @@ func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, erro
 		return nil, err
 	}
 
-	return newSSEStream(resp.Body, req.Model, a.AppliedMaxTokens(req)), nil
+	stream := newSSEStream(resp.Body, req.Model, a.AppliedMaxTokens(req))
+	stream.usage.ServiceTier = strings.ToLower(strings.TrimSpace(req.ServiceTier))
+	return stream, nil
 }
 
 type proxyErrorEnvelope struct {
@@ -327,6 +335,7 @@ type wireRequest struct {
 	Tools        []wireTool      `json:"tools,omitempty"`
 	ToolChoice   *wireToolChoice `json:"tool_choice,omitempty"`
 	Stream       bool            `json:"stream"`
+	ServiceTier  string          `json:"service_tier,omitempty"`
 	OutputConfig *wireOutputConf `json:"output_config,omitempty"`
 }
 
@@ -371,10 +380,11 @@ type wireSource struct {
 
 func (a *Adapter) buildWireRequest(req llm.Request) (*wireRequest, error) {
 	out := &wireRequest{
-		Model:     req.Model,
-		MaxTokens: a.AppliedMaxTokens(req),
-		System:    req.System,
-		Stream:    true,
+		Model:       req.Model,
+		MaxTokens:   a.AppliedMaxTokens(req),
+		System:      req.System,
+		Stream:      true,
+		ServiceTier: strings.ToLower(strings.TrimSpace(req.ServiceTier)),
 	}
 	if req.Effort != "" {
 		out.OutputConfig = &wireOutputConf{Effort: req.Effort}

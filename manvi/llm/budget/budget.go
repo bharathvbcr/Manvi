@@ -28,6 +28,8 @@ import (
 
 const (
 	schemaVersion = 3
+	// SchemaVersion is the current on-disk budget ledger schema version.
+	SchemaVersion = schemaVersion
 	// maxInFlight bounds concurrent unresolved attempts, which is also the
 	// bound on what a crash can leave behind in the file.
 	maxInFlight = 256
@@ -578,7 +580,8 @@ func load(path string) (Snapshot, error) {
 	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
 		return Snapshot{}, fmt.Errorf("budget: ledger %s has trailing data", path)
 	}
-	if s.SchemaVersion == 2 {
+	upgradedFromV2 := s.SchemaVersion == 2
+	if upgradedFromV2 {
 		s.SchemaVersion = schemaVersion
 	}
 	if s.InFlight == nil {
@@ -587,7 +590,43 @@ func load(path string) (Snapshot, error) {
 	if err := validate(s); err != nil {
 		return Snapshot{}, fmt.Errorf("budget: ledger %s: %w", path, err)
 	}
+	if upgradedFromV2 {
+		if err := writePreUpgradeBackup(path, raw); err != nil {
+			return Snapshot{}, err
+		}
+	}
 	return s, nil
+}
+
+// writePreUpgradeBackup writes the raw pre-upgrade ledger bytes to
+// <path>.pre-schema-<schemaVersion>.bak if that backup does not already exist.
+func writePreUpgradeBackup(path string, raw []byte) error {
+	backupPath := fmt.Sprintf("%s.pre-schema-%d.bak", path, schemaVersion)
+	// #nosec G304 G703 -- backupPath is derived directly from the validated ledger path.
+	f, err := os.OpenFile(backupPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if errors.Is(err, os.ErrExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("budget: create pre-upgrade backup %s: %w", backupPath, err)
+	}
+	if _, err := f.Write(raw); err != nil {
+		_ = f.Close()
+		_ = os.Remove(backupPath)
+		return fmt.Errorf("budget: write pre-upgrade backup %s: %w", backupPath, err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(backupPath)
+		return fmt.Errorf("budget: sync pre-upgrade backup %s: %w", backupPath, err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("budget: close pre-upgrade backup %s: %w", backupPath, err)
+	}
+	if err := syncdir.Dir(filepath.Dir(backupPath)); err != nil {
+		return fmt.Errorf("budget: sync dir for pre-upgrade backup %s: %w", backupPath, err)
+	}
+	return nil
 }
 
 // createTemp is os.CreateTemp, replaceable by a test that needs a save to fail

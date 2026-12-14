@@ -408,7 +408,7 @@ func sbplString(s string) (string, error) {
 var workspaceWrapCommand = sandbox.WrapExecCommand
 
 func workspaceContainArgv(ctx context.Context, root string, m policy.Matcher, allowPaths, argv []string) (*sandbox.WrappedCommand, error) {
-	return workspaceContainArgvWithCache(ctx, root, m, allowPaths, argv, nil)
+	return workspaceContainArgvWithCache(ctx, root, m, allowPaths, nil, "", argv, nil)
 }
 
 func workspaceContainArgvWithCache(
@@ -416,6 +416,8 @@ func workspaceContainArgvWithCache(
 	root string,
 	m policy.Matcher,
 	allowPaths []string,
+	denyPaths []string,
+	tmpDir string,
 	argv []string,
 	cache *sandbox.SecretPathCache,
 ) (*sandbox.WrappedCommand, error) {
@@ -423,15 +425,58 @@ func workspaceContainArgvWithCache(
 	if err != nil {
 		return nil, err
 	}
-	// Leave TmpDir empty so Linux bwrap mounts a private --tmpfs /tmp instead
-	// of bind-mounting the shared host /tmp directory.
+	files, dirs = mergeContainmentDenyPaths(files, dirs, denyPaths)
+	// Leave TmpDir empty when caller did not supply a dedicated private dir so
+	// Linux bwrap mounts a private --tmpfs /tmp instead of bind-mounting the
+	// shared host /tmp directory.
 	return workspaceWrapCommand(ctx, sandbox.WorkspaceSpec{
 		Provider:        "shell",
 		WorktreeRoot:    root,
+		TmpDir:          strings.TrimSpace(tmpDir),
 		RepoSecretFiles: files,
 		RepoSecretDirs:  dirs,
 		DenyNetwork:     true,
 	}, argv)
+}
+
+// mergeContainmentDenyPaths folds caller-supplied extra deny paths (files or
+// directories) into the secret file/dir denial sets used by WorkspaceSpec.
+func mergeContainmentDenyPaths(files, dirs, extra []string) ([]string, []string) {
+	if len(extra) == 0 {
+		return files, dirs
+	}
+	fileSet := map[string]bool{}
+	for _, f := range files {
+		fileSet[f] = true
+	}
+	dirSet := map[string]bool{}
+	for _, d := range dirs {
+		dirSet[d] = true
+	}
+	for _, raw := range extra {
+		p := strings.TrimSpace(raw)
+		if p == "" {
+			continue
+		}
+		if resolved, err := filepath.EvalSymlinks(p); err == nil {
+			p = resolved
+		} else if abs, aErr := filepath.Abs(p); aErr == nil {
+			p = abs
+		}
+		info, err := os.Stat(p)
+		if err != nil {
+			// Nonexistent paths are still denied as subpaths/files when Seatbelt
+			// renders them; bwrap skips nonexistent entries cleanly.
+			dirSet[p] = true
+			continue
+		}
+		if info.IsDir() {
+			dirSet[p] = true
+		} else {
+			fileSet[p] = true
+		}
+	}
+	return sortedPaths(fileSet), sortedPaths(dirSet)
 }
 
 // containedShellArgv is the argv (and any sandbox extra file descriptors) that
@@ -451,7 +496,7 @@ func (r *Registry) containedShellArgv(ctx context.Context, command string) (*san
 		}
 		return &sandbox.WrappedCommand{Argv: wrapped}, nil
 	case ContainmentWorkspace:
-		wrapped, err := workspaceContainArgvWithCache(ctx, r.deps.Root, r.matcher(), r.deps.ExecContainmentAllowPaths, argv, &r.secretCache)
+		wrapped, err := workspaceContainArgvWithCache(ctx, r.deps.Root, r.matcher(), r.deps.ExecContainmentAllowPaths, r.deps.ExecContainmentDenyPaths, r.deps.ExecContainmentTmpDir, argv, &r.secretCache)
 		if err != nil {
 			return nil, fmt.Errorf("workspace containment is on (harness.exec_containment=workspace) but unavailable: %w; "+
 				"the command was not run", err)

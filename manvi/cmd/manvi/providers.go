@@ -16,6 +16,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
+	"github.com/bharathvbcr/Manvi/manvi/internal/harnessrun"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
 	"github.com/bharathvbcr/Manvi/manvi/llm/bedrock"
@@ -43,76 +44,14 @@ import (
 // provider whose credential is optional does not need every caller to know
 // that it is.
 func buildProvider(ctx context.Context, name string, reg *flags.Registry, resolver *credentials.Resolver, notes io.Writer, preferredModel string) (llm.Provider, error) {
-	// The name is checked before the credential, because resolving first makes a
-	// typo report itself as a credentials fault. `manvi probe not-a-provider`
-	// answered `credentials: no requirement registered for provider
-	// "not-a-provider"`, which sends an operator to look for an API key for a
-	// provider that does not exist. The first question is whether this harness
-	// has such an adapter at all, and the answer names the ones it does.
-	if !knownProvider(name) {
-		return nil, fmt.Errorf("unknown provider %q (%s)", name, strings.Join(providerNames(), ", "))
-	}
-	secret, err := resolver.Resolve(name)
-	if err != nil {
-		return nil, err
-	}
-	resolve := func() (credentials.Secret, error) { return secret, nil }
-
-	switch name {
-	case anthropic.Name:
-		adapter, err := anthropic.NewForWorkspace(env("ANTHROPIC_BASE_URL", ""), anthropicWorkspace(anthropic.Name), resolve)
-		if err != nil {
-			return nil, fmt.Errorf("%s: %w", credentials.AnthropicWorkspaceEnv, err)
-		}
-		if err := armAnthropicFallback(adapter, resolver, notes); err != nil {
-			return nil, err
-		}
-		if err := applyWebSearch(adapter, reg); err != nil {
-			return nil, err
-		}
-		return meterHostedProvider(ctx, adapter)
-	case xai.Name:
-		base, _, err := reg.String(flags.LLMXAIBaseURL)
-		if err != nil {
-			return nil, err
-		}
-		return meterHostedProvider(ctx, xai.New(base, resolve))
-	case gemini.Name:
-		base, _, err := reg.String(flags.LLMGeminiBaseURL)
-		if err != nil {
-			return nil, err
-		}
-		return meterHostedProvider(ctx, gemini.New(base, resolve))
-	case local.Name:
-		cfg, err := localConfig(reg)
-		if err != nil {
-			return nil, err
-		}
-		var adapterCredential func() (credentials.Secret, error)
-		cfg.BaseURL, adapterCredential = resolveLocalEndpoint(ctx, reg, cfg.BaseURL, resolve, notes, preferredModel)
-		// Local models are explicitly zero-cost so USD caps never block them.
-		return local.New(cfg, adapterCredential), nil
-	case labs.Name:
-		socketPath := env(labs.SocketEnvVar, labs.DefaultSocketPath)
-		adapter, err := labs.New(socketPath, resolve)
-		if err != nil {
-			return nil, err
-		}
-		return meterHostedProvider(ctx, adapter)
-	case bedrock.Name:
-		region, _, err := reg.String(bedrockRegionKey)
-		if err != nil || strings.TrimSpace(region) == "" {
-			region = bedrock.DefaultRegion
-		}
-		// Metered like every hosted provider: bedrock.Adapter routes every HTTP
-		// attempt through transport.Client's admission gate and publishes catalog
-		// pricing (failing closed for unpriced models).
-		return meterHostedProvider(ctx, bedrock.New(bedrock.Config{
-			Region: strings.TrimSpace(region),
-		}, resolve))
-	default:
-		return nil, fmt.Errorf("unknown provider %q (%s)", name, strings.Join(providerNames(), ", "))
-	}
+	return harnessrun.BuildProvider(ctx, name, reg, resolver, notes, preferredModel, harnessrun.ProviderHooks{
+		AnthropicWorkspace:   anthropicWorkspace,
+		ArmAnthropicFallback: armAnthropicFallback,
+		ApplyWebSearch:       applyWebSearch,
+		MeterHosted:          meterHostedProvider,
+		LocalConfig:          localConfig,
+		ResolveLocalEndpoint: resolveLocalEndpoint,
+	})
 }
 
 // buildTeamRegistry is the provider registry a session's children are placed
@@ -437,17 +376,13 @@ func namedLocalModel(reg *flags.Registry) string {
 
 // knownProvider reports whether this binary has an adapter for a name.
 func knownProvider(name string) bool {
-	for _, n := range providerNames() {
-		if n == name {
-			return true
-		}
-	}
-	return false
+	return harnessrun.KnownProvider(name)
 }
 
-// providerNames lists every provider this binary can construct.
+// providerNames lists every provider this binary can construct, from the
+// shared owner BuildProvider switches on.
 func providerNames() []string {
-	return []string{anthropic.Name, bedrock.Name, gemini.Name, labs.Name, local.Name, xai.Name}
+	return harnessrun.ProviderNames()
 }
 
 // probeModel names a model to send `manvi probe` at when the operator did not

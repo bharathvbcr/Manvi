@@ -1,0 +1,5 @@
+{
+  "kind": "added",
+  "consumers": ["waylode", "vani", "serve"],
+  "summary": "Added non-retryable `E_PROVIDER_AUTH` serve error code for rejected provider credentials (such as Anthropic HTTP 401), background caller-class rate and daily token budgets on `work.assist.complete`, optional `harness.resolve` op, and additive `armed_follows` and `blocked_checkouts` summaries on `serve.status` within protocol version 1 (`contracts/serve.ops.schema.json`)."
+}
