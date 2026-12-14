@@ -101,6 +101,13 @@ type Server struct {
 	// persistence remains owned by the host (policy-bundle-state.json).
 	bundleMu     sync.RWMutex
 	activeBundle *appliedPolicyBundle
+
+	// resourceSteward serves cached host.resources.status and
+	// host.resources.directives inline. ownedSteward is true when Server created
+	// the default steward itself and therefore manages its polling lifecycle
+	// across Attach calls.
+	resourceSteward *HostResourceSteward
+	ownedSteward    bool
 }
 
 // Options configures a Server.
@@ -158,6 +165,11 @@ type Options struct {
 	// components (such as the host budget authorizer) can issue reverse RPCs
 	// back to the host over the same NDJSON channel.
 	HostRPC *HostRPC
+	// ResourceSteward optionally supplies the embedded host resource steward
+	// shared between the server's inline host.resources.* ops and managed
+	// runners. When nil, the server adopts a module's steward if present or
+	// creates a default embedded steward.
+	ResourceSteward *HostResourceSteward
 }
 
 // New builds a Server.
@@ -189,6 +201,7 @@ func New(w io.Writer, opts Options) *Server {
 		defaultOut:       w,
 		diagnostics:      opts.Diagnostics,
 		hostRPC:          opts.HostRPC,
+		resourceSteward:  opts.ResourceSteward,
 	}
 	router := &Router{handlers: map[string]Handler{}, meta: map[string]OpMeta{}}
 	registerBuiltins := []func(*Router) error{
@@ -231,6 +244,16 @@ func New(w io.Writer, opts Options) *Server {
 				return s.serveCancel(p)
 			}, WithAllowEmptyParams())
 		},
+		func(r *Router) error {
+			return RegisterTyped[HostResourceStatusParams, HostResourceStatusResult](r, OpHostResourcesStatus, func(_ context.Context, _ HostResourceStatusParams) (HostResourceStatusResult, *Error) {
+				return s.resourceSteward.Status(), nil
+			}, WithAllowEmptyParams())
+		},
+		func(r *Router) error {
+			return RegisterTyped[HostResourceDirectivesParams, HostResourceDirectivesResult](r, OpHostResourcesDirectives, func(_ context.Context, _ HostResourceDirectivesParams) (HostResourceDirectivesResult, *Error) {
+				return s.resourceSteward.Directives(), nil
+			}, WithAllowEmptyParams())
+		},
 	}
 	for _, reg := range registerBuiltins {
 		if err := reg(router); err != nil {
@@ -250,6 +273,14 @@ func New(w io.Writer, opts Options) *Server {
 	}
 	router.freeze()
 	s.router = router
+	if s.resourceSteward == nil {
+		if router.resourceSteward != nil {
+			s.resourceSteward = router.resourceSteward
+		} else {
+			s.resourceSteward = NewHostResourceSteward(HostResourceConfig{})
+			s.ownedSteward = true
+		}
+	}
 	return s
 }
 
@@ -267,6 +298,8 @@ var ops = []string{
 	OpChatSettle,
 	OpChatForget,
 	OpServeCancel,
+	OpHostResourcesStatus,
+	OpHostResourcesDirectives,
 }
 
 // Serve reads requests until r is exhausted or ctx is cancelled.
@@ -334,6 +367,10 @@ func (s *Server) attach(ctx context.Context, r io.Reader, w io.Writer, onAbort f
 	if s.hostRPC != nil {
 		s.hostRPC.Bind(s)
 		defer s.hostRPC.Unbind(s)
+	}
+	if s.ownedSteward && s.resourceSteward != nil {
+		s.resourceSteward.Start(attachCtx)
+		defer s.resourceSteward.Stop()
 	}
 	defer s.closePendingHostCalls()
 

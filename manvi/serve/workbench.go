@@ -116,6 +116,10 @@ func (m WorkbenchModule) Configure(r *Router) error {
 			"mavi_session",
 			"mavi_fingerprint",
 		}
+		if steward := m.Managed.ResourceSteward(); steward != nil {
+			r.managedCapabilities = append(r.managedCapabilities, "host_resource_steward")
+			r.resourceSteward = steward
+		}
 		if err := RegisterTypedRaw[BudgetRegisterParams, BudgetGroupStatus](r, OpBudgetRegister, func(_ context.Context, raw json.RawMessage) (any, *Error) {
 			return m.Managed.BudgetRegister(raw)
 		}); err != nil {

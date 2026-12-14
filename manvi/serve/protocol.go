@@ -207,6 +207,13 @@ const (
 	OpServeTakeover = "serve.takeover"
 	// OpServeCancel cancels an in-flight or queued lane request by its wire id.
 	OpServeCancel = "serve.cancel"
+	// OpHostResourcesStatus returns the embedded host resource steward's cached
+	// CPU load, memory, swap, free disk space, tier, and missing-sensor snapshot
+	// inline without blocking the read loop.
+	OpHostResourcesStatus = "host.resources.status"
+	// OpHostResourcesDirectives returns the embedded host resource steward's
+	// active tier, directive codes, and concurrency throttle hints inline.
+	OpHostResourcesDirectives = "host.resources.directives"
 )
 
 // ServeCancelParams is serve.cancel's request.
@@ -297,9 +304,11 @@ type HelloResult struct {
 	// exists at all, and `ManagedProviders` is never an empty slice, so absent
 	// and "said none" do not collide in practice.
 	ManagedProviders []string `json:"managed_providers,omitempty"`
-	// ManagedCapabilities lists optional supervisor and budget-pool capabilities
-	// supported by this build's managed runner (e.g. "progress_supervisor",
-	// "budget_pool", "stall_telemetry", "turn_and_budget_caps", "mavi_session").
+	// ManagedCapabilities lists optional supervisor, budget-pool, and host
+	// resource steward capabilities supported by this build's managed runner
+	// (e.g. "progress_supervisor", "budget_pool", "stall_telemetry",
+	// "turn_and_budget_caps", "mavi_session", "mavi_fingerprint",
+	// "host_resource_steward").
 	// Absent on older builds that predate unified supervision.
 	ManagedCapabilities []string `json:"managed_capabilities,omitempty"`
 	// OpLimits says, per served op, which lane runs it and how long the server

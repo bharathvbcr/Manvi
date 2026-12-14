@@ -9,6 +9,8 @@
       "chat.settle",
       "governance.status",
       "hello",
+      "host.resources.directives",
+      "host.resources.status",
       "local.scan",
       "policy.bundle.verify_and_apply",
       "policy.check.command",
@@ -156,6 +158,14 @@
     "hello": {
       "params": "HelloParams",
       "result": "HelloResult"
+    },
+    "host.resources.directives": {
+      "params": "HostResourceDirectivesParams",
+      "result": "HostResourceDirectivesResult"
+    },
+    "host.resources.status": {
+      "params": "HostResourceStatusParams",
+      "result": "HostResourceStatusResult"
     },
     "local.scan": {
       "params": "ScanParams",
@@ -597,6 +607,8 @@
     "governance.status": "ignore",
     "harness.resolve": "reject",
     "hello": "ignore",
+    "host.resources.directives": "reject",
+    "host.resources.status": "reject",
     "local.scan": "ignore",
     "policy.bundle.verify_and_apply": "ignore",
     "policy.check.command": "ignore",
@@ -1763,6 +1775,248 @@
         }
       }
     },
+    "HostResourceDirectivesParams": {
+      "type": "object",
+      "required": false
+    },
+    "HostResourceDirectivesResult": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "codes": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        },
+        "directives": {
+          "type": "array",
+          "required": true,
+          "nullable": true,
+          "items": {
+            "type": "object",
+            "required": false,
+            "fields": {
+              "code": {
+                "type": "string",
+                "required": true
+              },
+              "message": {
+                "type": "string",
+                "required": true
+              },
+              "recommended_max_parallel": {
+                "type": "integer",
+                "required": false,
+                "omitempty": true
+              },
+              "tier": {
+                "type": "string",
+                "required": true,
+                "enum": [
+                  "clear",
+                  "elevated",
+                  "severe"
+                ]
+              }
+            }
+          }
+        },
+        "hint": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "pause_new_launches": {
+          "type": "boolean",
+          "required": true
+        },
+        "tier": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "clear",
+            "elevated",
+            "severe"
+          ]
+        }
+      }
+    },
+    "HostResourceStatusParams": {
+      "type": "object",
+      "required": false
+    },
+    "HostResourceStatusResult": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "active": {
+          "type": "boolean",
+          "required": true
+        },
+        "directives": {
+          "type": "array",
+          "required": true,
+          "nullable": true,
+          "items": {
+            "type": "object",
+            "required": false,
+            "fields": {
+              "code": {
+                "type": "string",
+                "required": true
+              },
+              "message": {
+                "type": "string",
+                "required": true
+              },
+              "recommended_max_parallel": {
+                "type": "integer",
+                "required": false,
+                "omitempty": true
+              },
+              "tier": {
+                "type": "string",
+                "required": true,
+                "enum": [
+                  "clear",
+                  "elevated",
+                  "severe"
+                ]
+              }
+            }
+          }
+        },
+        "missing_sensors": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        },
+        "raw_tier": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "clear",
+            "elevated",
+            "severe"
+          ]
+        },
+        "readings": {
+          "type": "array",
+          "required": true,
+          "nullable": true,
+          "items": {
+            "type": "object",
+            "required": false,
+            "fields": {
+              "missing": {
+                "type": "boolean",
+                "required": false,
+                "omitempty": true
+              },
+              "name": {
+                "type": "string",
+                "required": true
+              },
+              "tier": {
+                "type": "string",
+                "required": true,
+                "enum": [
+                  "clear",
+                  "elevated",
+                  "severe"
+                ]
+              },
+              "value": {
+                "type": "number",
+                "required": false,
+                "omitempty": true,
+                "nullable": true
+              }
+            }
+          }
+        },
+        "reasons": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        },
+        "sample": {
+          "type": "object",
+          "required": true,
+          "fields": {
+            "disk_free_gib": {
+              "type": "number",
+              "required": false,
+              "omitempty": true,
+              "nullable": true
+            },
+            "load1": {
+              "type": "number",
+              "required": false,
+              "omitempty": true,
+              "nullable": true
+            },
+            "load1_per_cpu": {
+              "type": "number",
+              "required": false,
+              "omitempty": true,
+              "nullable": true
+            },
+            "mem_avail_mib": {
+              "type": "number",
+              "required": false,
+              "omitempty": true,
+              "nullable": true
+            },
+            "missing": {
+              "type": "array",
+              "required": false,
+              "omitempty": true,
+              "nullable": true,
+              "items": {
+                "type": "string",
+                "required": false
+              }
+            },
+            "sampled_at_unix_ms": {
+              "type": "integer",
+              "required": false,
+              "omitempty": true
+            },
+            "swap_used_mib": {
+              "type": "number",
+              "required": false,
+              "omitempty": true,
+              "nullable": true
+            }
+          }
+        },
+        "tier": {
+          "type": "string",
+          "required": true,
+          "enum": [
+            "clear",
+            "elevated",
+            "severe"
+          ]
+        }
+      }
+    },
     "HostScope": {
       "type": "object",
       "required": false,
@@ -1951,6 +2205,31 @@
           "type": "string",
           "required": false,
           "omitempty": true
+        },
+        "resource_directives": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        },
+        "resource_hint": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "resource_tier": {
+          "type": "string",
+          "required": false,
+          "omitempty": true,
+          "enum": [
+            "clear",
+            "elevated",
+            "severe"
+          ]
         },
         "stalled": {
           "type": "boolean",
@@ -2742,6 +3021,31 @@
           "type": "boolean",
           "required": false,
           "omitempty": true
+        },
+        "resource_directives": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        },
+        "resource_hint": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "resource_tier": {
+          "type": "string",
+          "required": false,
+          "omitempty": true,
+          "enum": [
+            "clear",
+            "elevated",
+            "severe"
+          ]
         },
         "stalled": {
           "type": "boolean",
@@ -5982,6 +6286,31 @@
               "required": false,
               "omitempty": true
             },
+            "resource_directives": {
+              "type": "array",
+              "required": false,
+              "omitempty": true,
+              "nullable": true,
+              "items": {
+                "type": "string",
+                "required": false
+              }
+            },
+            "resource_hint": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "resource_tier": {
+              "type": "string",
+              "required": false,
+              "omitempty": true,
+              "enum": [
+                "clear",
+                "elevated",
+                "severe"
+              ]
+            },
             "stalled": {
               "type": "boolean",
               "required": false,
@@ -6248,6 +6577,31 @@
                     "type": "string",
                     "required": false,
                     "omitempty": true
+                  },
+                  "resource_directives": {
+                    "type": "array",
+                    "required": false,
+                    "omitempty": true,
+                    "nullable": true,
+                    "items": {
+                      "type": "string",
+                      "required": false
+                    }
+                  },
+                  "resource_hint": {
+                    "type": "string",
+                    "required": false,
+                    "omitempty": true
+                  },
+                  "resource_tier": {
+                    "type": "string",
+                    "required": false,
+                    "omitempty": true,
+                    "enum": [
+                      "clear",
+                      "elevated",
+                      "severe"
+                    ]
                   },
                   "stalled": {
                     "type": "boolean",

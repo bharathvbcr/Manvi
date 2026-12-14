@@ -109,6 +109,7 @@ var contractTypeEnums = map[reflect.Type][]string{
 	reflect.TypeFor[policy.Action]():   {string(policy.Allow), string(policy.Warn), string(policy.Deny)},
 	reflect.TypeFor[policy.Severity](): {string(policy.Hard), string(policy.Soft), string(policy.WarnSeverity), string(policy.None)},
 	reflect.TypeFor[Posture]():         {string(PostureDevCouncil), string(PostureHost)},
+	reflect.TypeFor[ResourceTier]():    {string(ResourceTierClear), string(ResourceTierElevated), string(ResourceTierSevere)},
 }
 
 type fieldKey struct {

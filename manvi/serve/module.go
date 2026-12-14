@@ -144,6 +144,7 @@ type Router struct {
 	// build. Nil means no managed lane was configured; see HelloResult.
 	managedProviders    []string
 	managedCapabilities []string
+	resourceSteward     *HostResourceSteward
 }
 
 // Register adds an operation and refuses accidental collisions.
