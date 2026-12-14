@@ -1,6 +1,7 @@
 package serve
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -150,5 +151,24 @@ func TestPRFindingPlacerTrustsTheRedactedCopyOfAScrubbedFile(t *testing.T) {
 	// The old placement, raw first: the raw copy moves the quote to line 5.
 	if got, ok := prDiffAnchors(raw).locate("s.go", 3, `var token = "[REDACTED:token]"`); !ok || got != 5 {
 		t.Fatalf("fixture no longer shows the hazard: raw placed it at %d (ok=%v)", got, ok)
+	}
+}
+
+// A scrub that fails after the review says nothing about which files the
+// reviewers saw redacted. The raw copy would move a quote of a redacted line
+// onto another line, so no finding is placed at all.
+func TestPRPlacerAfterAFailedScrubPlacesNothing(t *testing.T) {
+	header := "diff --git a/s.go b/s.go\n--- a/s.go\n+++ b/s.go\n@@ -0,0 +1,5 @@\n"
+	raw := header + "+package s\n+\n+var token = \"ghp_live_secret_value_123\"\n+\n+var token = \"[REDACTED:token]\"\n"
+	quote := `var token = "[REDACTED:token]"`
+	if got, ok := prDiffAnchors(raw).locate("s.go", 3, quote); !ok || got != 5 {
+		t.Fatalf("fixture no longer shows the hazard: raw placed it at %d (ok=%v)", got, ok)
+	}
+	place := prPlacerAfterScrub(prDiffAnchors(raw), raw, "", errors.New("scrubber timed out"))
+	if got, ok := place.locate("s.go", 3, quote); ok {
+		t.Fatalf("after a failed scrub a quote was placed at %d", got)
+	}
+	if got, ok := prPlacerAfterScrub(prDiffAnchors(raw), raw, raw, nil).locate("s.go", 1, "package s"); !ok || got != 1 {
+		t.Fatalf("an unchanged scrub: placed at %d (ok=%v), want 1", got, ok)
 	}
 }

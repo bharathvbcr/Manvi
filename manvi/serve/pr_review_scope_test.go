@@ -274,7 +274,8 @@ func TestPRReviewNamesANonUTF8PathWithoutFailing(t *testing.T) {
 	if err := os.Remove(filepath.Join(root, "blob.txt")); err != nil {
 		t.Fatal(err)
 	}
-	bad := "bad\\\xffname.go"
+	// No backslash: Git for Windows refuses one in an index path.
+	bad := "bad\xffname.go"
 	// The name goes to git on stdin, not as an argument: Windows converts
 	// arguments to UTF-16 and would turn the 0xff byte into U+FFFD.
 	// #nosec G204 -- the binary is the literal "git"; the arguments are this test's own.
@@ -392,5 +393,31 @@ func TestRunGitKeepsOutputWhenAFilterChildHoldsStderr(t *testing.T) {
 	}
 	if took := time.Since(start); took > 10*time.Second {
 		t.Fatalf("runGit took %v: it waited for the filter's child", took)
+	}
+}
+
+// A changed file named ":!a.go" is a file. As a pathspec it excluded a.go and
+// matched nothing, so both files fell out of the diff the reviewers read.
+func TestPRReviewDiffTakesFileNamesLiterally(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a file name cannot hold a colon on Windows")
+	}
+	root, base, _ := budgetRepo(t, 1, 1<<10)
+	for name, body := range map[string]string{":!a.go": "package main\n\nvar magicMarker = 1\n", "a.go": "package main\n\nvar plainMarker = 2\n"} {
+		if err := os.WriteFile(filepath.Join(root, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gitIn(t, root, "add", "-A")
+	gitIn(t, root, "commit", "-qm", "magic name")
+	head := gitIn(t, root, "rev-parse", "HEAD")
+	out, err := prReviewDiff(t.Context(), root, base, base, head, []string{":!a.go", "a.go"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"+var magicMarker = 1", "+var plainMarker = 2"} {
+		if !strings.Contains(string(out), want) {
+			t.Fatalf("diff lacks %q:\n%s", want, out)
+		}
 	}
 }

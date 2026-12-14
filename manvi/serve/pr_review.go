@@ -621,17 +621,14 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 	// Reviewers quote the diff as they were sent it, redacted. Findings that
 	// quote a redacted line are placed against the redacted copy; one pass
 	// through the same scrubbers, and only when it changed something. A scrub
-	// that fails here leaves such findings unanchored, which they would be
-	// anyway: the reviewers could not have been sent the diff at all. Like the
+	// that fails here leaves every finding unanchored: the reviewers were sent
+	// a redacted copy, and without it no quote can be trusted to land. Like the
 	// ledger read below, it runs after the reviewers whether or not the
 	// review's deadline has passed, so it has its own short bound.
-	place := prFindingPlacer{raw: anchors}
 	scrubCtx, scrubCancel := context.WithTimeout(context.WithoutCancel(ctx), prReviewLedgerReadTimeout)
 	redacted, scrubErr := egress.ScrubText(scrubCtx, diffScope.DiffText)
 	scrubCancel()
-	if scrubErr == nil && redacted != diffScope.DiffText {
-		place = newPRFindingPlacer(anchors, redacted)
-	}
+	place := prPlacerAfterScrub(anchors, diffScope.DiffText, redacted, scrubErr)
 	// seenFinding maps a finding's resolved location and summary to where it
 	// was recorded, so a second report of it can only raise its severity.
 	type recordedFinding struct{ record, inline int }
@@ -1028,7 +1025,9 @@ func prSeedWeights(v prImpactView) map[string]int {
 // Prefixes, colour and relative paths are fixed for the same reason: they
 // come from configuration, and the parsers downstream read a/ and b/.
 func prReviewDiff(ctx context.Context, root, attrSource, fromSHA, toSHA string, paths []string) ([]byte, error) {
-	args := []string{"--attr-source=" + attrSource, "diff",
+	// --literal-pathspecs: a changed file named ":!a.go" is a file, not a
+	// pathspec that drops a.go and itself from the diff.
+	args := []string{"--literal-pathspecs", "--attr-source=" + attrSource, "diff",
 		"--no-ext-diff", "--no-textconv", "--no-color", "--no-relative",
 		"--src-prefix=a/", "--dst-prefix=b/", "--unified=3",
 		"--end-of-options", fromSHA + ".." + toSHA}

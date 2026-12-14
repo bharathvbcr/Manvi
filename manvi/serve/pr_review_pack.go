@@ -349,6 +349,23 @@ func prRedactedAnchors(raw prAnchors, redactedDiff string) prAnchors {
 type prFindingPlacer struct {
 	raw, redacted prAnchors
 	scrubbed      map[string]bool
+	// blind is set when what the reviewers were sent cannot be rebuilt: no
+	// quote is placed, because no copy is known to match the one they read.
+	blind bool
+}
+
+// prPlacerAfterScrub picks how findings are placed once the diff has been run
+// through the egress scrubbers again. A failed scrub says nothing about which
+// files the reviewers saw redacted, and the raw copy can move a quote of a
+// redacted line onto another line, so every finding is left unanchored.
+func prPlacerAfterScrub(raw prAnchors, sent, redacted string, scrubErr error) prFindingPlacer {
+	switch {
+	case scrubErr != nil:
+		return prFindingPlacer{blind: true}
+	case redacted != sent:
+		return newPRFindingPlacer(raw, redacted)
+	}
+	return prFindingPlacer{raw: raw}
 }
 
 func newPRFindingPlacer(raw prAnchors, redactedDiff string) prFindingPlacer {
@@ -376,6 +393,9 @@ func newPRFindingPlacer(raw prAnchors, redactedDiff string) prFindingPlacer {
 }
 
 func (p prFindingPlacer) locate(path string, line int, quote string) (int, bool) {
+	if p.blind {
+		return 0, false
+	}
 	if p.scrubbed[path] {
 		return p.redacted.locate(path, line, quote)
 	}
