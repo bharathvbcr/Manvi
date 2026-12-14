@@ -354,6 +354,12 @@ export function workflowProblems(sources) {
   if (!releaseYaml.includes("scripts/release-sign-macos.sh") || !releaseYaml.includes("scripts/release-sbom.sh")) {
     errors.push("release.yml does not sign (scripts/release-sign-macos.sh) and write an SBOM (scripts/release-sbom.sh) for each artifact");
   }
+  if (!releaseYaml.includes("scripts/release-notify-consumers.sh")) {
+    errors.push("release.yml does not dispatch downstream consumer notifications (scripts/release-notify-consumers.sh)");
+  }
+  if (!/release\/v\*/.test(verifyYaml)) {
+    errors.push("verify.yml does not run on release/v* branches");
+  }
   const verifyParts = verifyYaml.split("./verify.sh");
   if (verifyParts.length < 2) {
     errors.push("verify.yml does not run verify.sh");

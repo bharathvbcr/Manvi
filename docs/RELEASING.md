@@ -48,15 +48,32 @@ A bare Mach-O binary cannot have a notarization ticket stapled, so the ticket is
 
 The Windows binary is not signed. Authenticode signing needs a different certificate and was not part of the decision.
 
+## Minor release branches (N and N-1) and consumer notifications
+
+MANVI maintains protected `release/vX.Y` branches for the current minor line (`N`) and the previous minor line (`N-1`). Pushes and pull requests targeting `release/v*` run the full cross-platform `.github/workflows/verify.yml` gate (Linux, macOS, and Windows) with `MANVI_REQUIRE_MODULE_PINS=1`. Patch tags (`vX.Y.Z`) pushed on a `release/vX.Y` branch trigger `.github/workflows/release.yml`, which requires a passing `verify.yml` run on that commit, builds and signs every target, generates SBOMs and `PROVENANCE.json`, publishes the GitHub Release, and dispatches a `manvi_release_published` `repository_dispatch` event to registered consumer repositories.
+
+Cross-repository notifications (`scripts/release-notify-consumers.sh`) use:
+
+- Secret `CONSUMER_DISPATCH_TOKEN`: a GitHub App token or fine-grained PAT with `contents: write` on the registered consumer repositories (`GITHUB_TOKEN` is repository-scoped and cannot dispatch to other repos).
+- Variable `MANVI_CONSUMER_REPOS`: comma-separated `owner/repo` list (defaults to `bharathvbcr/GitPulse,bharathvbcr/Jarvis,bharathvbcr/Vani`).
+
 ## Rolling back a release
 
 `.github/workflows/rollback-release.yml` (Actions, rollback-release, Run workflow). Inputs:
 
 - `tag` and `confirm`: the tag to withdraw, typed twice. A mismatch changes nothing.
+- `reason`: **required** explanation of why the release is being withdrawn. Recorded in the `[YANKED]` GitHub Release banner, `CHANGELOG.md`, the pinned notice issue, and downstream `repository_dispatch` payloads.
 - `mode`: `prerelease` (default) or `draft`. Either removes the release from "latest".
 - `delete_assets`: also delete the assets. Off by default; cannot be undone.
 - `delete_tag`: also delete the git tag. Off by default and separate from everything else; the tag is never deleted otherwise.
 - `previous_tag`: the release to restore as latest. Default: the highest-semver published, non-draft, non-pre-release release other than `tag` (by version, not publish date).
 - `dry_run`: print the `gh` commands without running them. **On by default**; untick it to withdraw for real.
 
-The release is marked first, assets and tag removed afterwards only if asked, and the previous release is made latest. If no earlier published release exists the run warns and still withdraws. To publish a fixed release afterwards, use a new tag; do not reuse the withdrawn one unless you also deleted it. Logic: `scripts/release-rollback.sh`.
+### Yank and communication checklist
+
+1. The workflow marks the GitHub Release `[YANKED]` in its title and prepends a `[YANKED]` banner with the reason and replacement tag before moving it to `prerelease` or `draft`.
+2. `scripts/release-rollback.sh` annotates the matching release section in `CHANGELOG.md` with `[YANKED]` (commit and open a PR for the `CHANGELOG.md` update on `main` and the affected `release/vX.Y` branch).
+3. Assets and the git tag are removed afterwards only if explicitly requested, and `previous_tag` is restored as latest (or a warning is printed if none exists).
+4. A pinned notice issue (`[YANKED] Release <tag> withdrawn`, labelled `pinned,regression`) is opened automatically via `issues: write`.
+5. `scripts/release-notify-consumers.sh` dispatches a `manvi_release_rollback` `repository_dispatch` event with `tag`, `reason`, and `replacement_tag` to every repository in `MANVI_CONSUMER_REPOS`.
+6. To publish a fixed release afterwards, backport the fix to the affected `release/vX.Y` branch and cut a new patch tag; do not reuse the withdrawn tag unless you also deleted it. Logic: `scripts/release-rollback.sh`.

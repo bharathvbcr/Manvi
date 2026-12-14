@@ -1445,6 +1445,15 @@ else
   notcovered 'node/bun not on PATH — HTML docs accessibility was not checked'
 fi
 
+step "Docs — hardening ledger carries valid release tag metadata"
+if have node; then
+  node --test scripts/check-hardening-ledger.test.mjs || fail "hardening ledger contract unit tests failed"
+  node scripts/check-hardening-ledger.mjs || fail "docs/HARDENING_LEDGER.md is missing valid Affected Tags / Fixed In semver metadata"
+  printf '    covered: every docs/HARDENING_LEDGER.md row carries valid Affected Tags and Fixed In semver metadata\n'
+else
+  notcovered 'node not on PATH — hardening ledger tag metadata was not checked'
+fi
+
 # GitHub's dependency graph does not read bun.lock, so Dependabot raises no
 # alert for anything under mermaid or jsdom. bun audit reads the lockfile
 # itself — no install needed — against the GitHub advisory database.

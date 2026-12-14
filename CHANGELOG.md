@@ -21,6 +21,16 @@ under **Unreleased** in the same commit as the code.
 
 ## [Unreleased]
 
+### Added
+
+- Multi-minor LTS release train (`N` and `N-1`), one-minor deprecation policy, consumer regression triage, rollback communication, and hardening ledger tag metadata:
+  - Updated `GOVERNANCE.md` and `SECURITY.md` to establish protected long-lived `release/vX.Y` branches for the current (`N`) and previous (`N-1`) minor release lines with automated backport PR labeling and CI verification.
+  - Updated `.github/workflows/verify.yml` and `.github/workflows/release.yml` to run full cross-platform verification and module-pin checks on `release/v*` branches and dispatch `manvi_release_published` `repository_dispatch` notifications to registered consumer repositories (`Waylode`/`GitPulse`, `Jarvis`, `Vani`) via `scripts/release-notify-consumers.sh`.
+  - Generalized the Jarvis two-step migration rule in `CONTRIBUTING.md` into a repository-wide one-minor deprecation policy covering CLI flags, environment variables, and `manvi serve` protocols, while preserving explicit fail-closed safety tombstones (such as GAP-19).
+  - Extended `.github/ISSUE_TEMPLATE/bug_report.yml`, `.github/labeler.yml`, `.github/workflows/stale.yml`, and `SUPPORT.md` with consumer regression fields, `regression`, `consumer-blocker`, and `backport/vX.Y` triage labels, and stale-bot exemptions.
+  - Extended `.github/workflows/rollback-release.yml`, `scripts/release-rollback.sh`, and `docs/RELEASING.md` to require a rollback `reason`, mark `[YANKED]` in GitHub Release notes/title and `CHANGELOG.md`, open and pin a public notice issue, and dispatch `manvi_release_rollback` `repository_dispatch` alerts to registered consumer repositories (verified by `scripts/release-scripts.test.mjs`).
+  - Added `Affected Tags` and `Fixed In` semver metadata columns to all defect tables in `docs/HARDENING_LEDGER.md`, enforced by `scripts/check-hardening-ledger.mjs` and a new `verify.sh` `checks`-leg gate.
+
 ### Fixed
 
 - OpenAI-compatible streamed tool-call reassembly (`manvi/llm/openaicompat`): extracted a stateful `callAssembler` (`opening` -> `receiving_args` -> `flushed`) that accumulates chunked `function.name` fragments instead of overwriting them, buffers argument-before-name deltas until the name arrives, isolates omitted-index calls and collided wire IDs (`collidedIDs`), preserves exact retained-byte accounting, records duplicate-ID refusals in `llm.DecodingReport.DuplicateIDsRefused`, and mints deterministic session/turn/step-scoped synthetic call IDs (`llm.Request.CallIDPrefix`) with a process-random nonce fallback so consecutive `manvi run --resume` invocations never collide.

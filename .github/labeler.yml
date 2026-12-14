@@ -40,3 +40,27 @@
           - 'bun.lock'
           - 'package.json'
           - 'scripts/module-pins.txt'
+
+# Release-branch backport and regression triage labels.
+# PRs targeting release/vX.Y are automatically labelled as backports; issues and
+# PRs may also carry `regression`, `consumer-blocker`, and `backport/vX.Y`
+# manually during triage (exempt from stale auto-closure in stale.yml).
+'backport':
+  - base-branch:
+      - '^release/v\d+\.\d+$'
+
+'backport/v0.1':
+  - base-branch:
+      - '^release/v0\.1$'
+
+'backport/v0.2':
+  - base-branch:
+      - '^release/v0\.2$'
+
+'regression':
+  - head-branch:
+      - '^(fix/)?regression[-/]'
+
+'consumer-blocker':
+  - head-branch:
+      - '^(fix/)?consumer-blocker[-/]'
