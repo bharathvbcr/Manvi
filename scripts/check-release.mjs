@@ -320,6 +320,12 @@ export function workflowProblems(sources) {
   if (!releaseYaml.includes("scripts/release-verify-gate.sh") || !/needs:\s*\[[^\]]*\bgate\b/.test(releaseYaml)) {
     errors.push("release.yml does not make publish depend on the verify gate (scripts/release-verify-gate.sh)");
   }
+  if (!releaseYaml.includes("scripts/release-consumer-gate.sh") || !/needs:\s*\[[^\]]*\bconsumer-gate\b/.test(releaseYaml)) {
+    errors.push("release.yml does not make publish depend on the consumer gate (scripts/release-consumer-gate.sh)");
+  }
+  if (!publishScript.includes("waylode_run") || !publishScript.includes("vani_run")) {
+    errors.push("release publish does not record waylode_run and vani_run in PROVENANCE.json");
+  }
   const checkouts = (releaseYaml.match(/uses:\s*actions\/checkout@/g) ?? []).length;
   const keptCredentials = (releaseYaml.match(/persist-credentials:\s*false/g) ?? []).length;
   if (checkouts === 0 || keptCredentials < checkouts) {
@@ -528,7 +534,12 @@ const firstLine = (/** @type {unknown} */ err) => (err instanceof Error ? err.me
  * CHECKSUMS like any other, and are held to the Go types by a test in
  * manvi/serve rather than to an upstream copy.
  */
-const MANVI_OWNED_CONTRACTS = new Set(["serve.ops.schema.json", "approval.safety.schema.json"]);
+const MANVI_OWNED_CONTRACTS = new Set([
+  "serve.ops.schema.json",
+  "approval.safety.schema.json",
+  "cli.version.schema.json",
+  "cli.use.schema.json",
+]);
 
 /**
  * Manvi vendors DevCouncil's `backend/contracts/` as `contracts/`. The

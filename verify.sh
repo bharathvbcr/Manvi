@@ -1398,10 +1398,10 @@ grep -q '^--- PASS' <<<"$gen_out" || { printf '%s\n' "$gen_out" >&2; fail "the g
 printf '    %s\n' "$(grep -o '[0-9]* generated command lines: .*' <<<"$gen_out" | head -1)"
 
 step "Docs — every stated count is the measured count"
-docs_ran="$(gate_count_passes manvi '^--- PASS' ./internal/contract/ -run 'TestParityCountsInProseMatchTheFixtures|TestMermaidDiagramsAreWellFormed|TestPolicyLadderRungCountIsConsistent|TestOutcomeStateCountIsConsistent|TestEveryRelativeDocLinkResolves|TestEveryCLISubcommandIsDocumented|TestDocumentedEventFieldsMatchTheStruct|TestDocumentedExitCodesMatchTheDispatch|TestServeHostPlaneExamplesMatchSchema')" \
+docs_ran="$(gate_count_passes manvi '^--- PASS' ./internal/contract/ -run 'TestParityCountsInProseMatchTheFixtures|TestMermaidDiagramsAreWellFormed|TestPolicyLadderRungCountIsConsistent|TestOutcomeStateCountIsConsistent|TestEveryRelativeDocLinkResolves|TestEveryCLISubcommandIsDocumented|TestDocumentedEventFieldsMatchTheStruct|TestDocumentedExitCodesMatchTheDispatch|TestServeHostPlaneExamplesMatchSchema|TestServeHostPlaneDocumentsHelloAndErrorCodes|TestCredentialFDDocumentedAcrossHostDocs|TestGoModReplaceTargetsDocumentedForConsumers|TestComponentsAndHarnessMatchesReleaseAndCratesTruth')" \
   || fail "the documentation contract failed or did not run"
-(( docs_ran == 9 )) || fail "the documentation contract ran only ${docs_ran} of 9 checks"
-printf '    covered: parity counts, mermaid syntax, ladder rungs, outcome states, links, subcommands, the event wire, exit codes and host-plane serve wire examples all agree with the code\n'
+(( docs_ran == 13 )) || fail "the documentation contract ran only ${docs_ran} of 13 checks"
+printf '    covered: parity counts, mermaid syntax, ladder rungs, outcome states, links, subcommands, the event wire, exit codes, host-plane serve wire examples/schemas/errors, credential fd, go.mod replace targets and architecture claims all agree with the code\n'
 
 step "Docs — SERVE_HOST_PLANE.md generated sections match the contract"
 serve_doc_tmp="$(mktemp)"
@@ -1615,7 +1615,7 @@ step "Bench — instrument, statistics and cell assembly"
 # that did not was the number being discarded. It is read and totalled instead.
 bench_ran=0
 for t in test_stats.py test_pool.py test_runtime.py test_compute.py test_tools.py stress_test.py \
-         test_gemini_wire.py test_cerebras_wire.py test_audit.py selftest.py test_adv_b25.py test_adv_b26.py paper/test_supplement.py \
+         test_gemini_wire.py test_cerebras_wire.py test_audit.py selftest.py test_adv_b25.py test_adv_b26.py test_bench_cli.py paper/test_supplement.py \
          batching/test_batching.py batching2/test_batching2.py; do
   bench_out="$( (cd bench && python3 "$t") 2>&1 )" || { printf '%s\n' "$bench_out" >&2; fail "bench/$t"; }
   n="$(tail -1 <<<"$bench_out" | grep -oE '[0-9]+' | head -1 || true)"

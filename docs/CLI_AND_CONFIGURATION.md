@@ -221,6 +221,10 @@ held in the harness's credential store ahead of the environment outranks all of 
 
 **Binaries.** Each names a path and is used as given when set; it is never second-guessed.
 Unset, a release-stamped binary looks next to its own executable, then on `PATH`; a
+manvi installed by `scripts/install.sh` (one running from
+`<DEVCOUNCIL_HOME>/releases/<id>/bin`) looks first in the active release,
+`<DEVCOUNCIL_HOME>/current/bin`, so an older release's manvi runs the active release's
+tools; a manvi installed anywhere else never consults that directory. A
 developer build looks on `PATH`, then in a cargo build tree above its own executable
 (`crates/target`). The working directory is never searched, because the agent can write
 there and these programs run outside the gate. Otherwise the program is reported missing by its bare name.
@@ -242,6 +246,10 @@ there and these programs run outside the gate. Otherwise the program is reported
 | `MANVI_CODEX_BINARY` | `codex` | managed Codex coding-agent runs in `manvi serve`; should be the native executable, not a wrapper or node launcher (not enforced) |
 | `MANVI_BIN` | `manvi` | managed native local-LLM `manvi` coding-agent runs in `manvi serve` (resolved via `toolBinary` for managed adapter uniformity; execution runs in-process against discovered local LLM endpoints) |
 | `MANVI_DEVCOUNCIL_BINARY` | DevCouncil inspect CLI | `devcouncil_dev_inspect`: explicit binary override. Unset, `devcouncil_dev_inspect` resolves Go `devcouncil` on `PATH` (never bare `dev`) after verifying `--json --version`, and runs `doctor --json` / `tool call` / `doctor --json --mcp`. |
+
+| Variable | Effect |
+|---|---|
+| `DEVCOUNCIL_HOME` | Root of the managed install `scripts/install.sh` writes (`<root>/releases/<id>/bin`, with `<root>/current` pointing at the active release). Must be an absolute path; unset or relative means `~/.devcouncil`. Read by the binary lookup above only to recognise a managed install and find its active `current/bin`. |
 
 **Sub-agent worktrees, skills, and MCP scoping.**
 
@@ -360,6 +368,14 @@ developing the Gemini adapter and is not part of the shipped binary.
 | `PROXY_ADDR` | `127.0.0.1:8899` | Address the proxy listens on. |
 | `PROXY_CAPTURE` | `gemini-wire.log` | File the captured traffic is written to. |
 | `PROXY_UPSTREAM` | the real Gemini API | Where requests are forwarded; point it at a stand-in to smoke-test without a live request. |
+
+`manvi/cmd/manvibench` runs the bench tasks through the production agent loop and is
+not part of the shipped binary.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `MANVIBENCH_PYTHON` | `python3` | Interpreter that runs the hidden-test grader (`-m mh.bench verify`); it needs Python 3.11 or later. |
+| `MH_UNCONTAINED_SHELL` | unset | `1`, `true` or `yes` lets the runner start without a working OS containment backend (the same opt-out as `--allow-uncontained`), and is passed to the grader when that opt-out is in force. Unset, a failed containment self-probe stops the run. |
 
 | Flag Key | Environment Variable | Default | Safety Critical | Mutability | Description |
 |---|---|---|---|---|---|

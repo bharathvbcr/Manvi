@@ -46,6 +46,51 @@ func ownDir() string {
 	return filepath.Dir(exe)
 }
 
+// managedRoot is the managed toolchain root scripts/install.sh installs into:
+// $DEVCOUNCIL_HOME when that is an absolute path, else ~/.devcouncil, or ""
+// when no home directory is known.
+func managedRoot() string {
+	if root := strings.TrimSpace(os.Getenv("DEVCOUNCIL_HOME")); root != "" && filepath.IsAbs(root) {
+		return root
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" || !filepath.IsAbs(home) {
+		return ""
+	}
+	return filepath.Join(home, ".devcouncil")
+}
+
+// managedCurrentBinDir returns the managed toolchain's active bin directory
+// (<managedRoot>/current/bin), but only when this binary is itself a managed
+// install: its own resolved directory lies under <managedRoot>/releases. It
+// returns "" otherwise.
+//
+// The condition is what keeps the managed directory from shadowing a trusted
+// binary. A release installed somewhere else (Homebrew, a package, --prefix
+// under the old layout) finds its companions beside itself, where its
+// installer put them. ~/.devcouncil is a home-directory path that nothing on
+// such a host has to have created, so honouring it there would let whatever
+// writes a file into ~/.devcouncil/current/bin take precedence over the
+// installed companion without appearing on the operator's PATH. A managed
+// manvi already trusts that root for its own image, so preferring the active
+// release's companions there adds no new source of executables: it only keeps
+// an older release's manvi from running beside a newer release's tools.
+func managedCurrentBinDir() string {
+	root := managedRoot()
+	if root == "" {
+		return ""
+	}
+	own := ownDir()
+	if own == "" {
+		return ""
+	}
+	inside, err := mcp.PathIsInside(filepath.Join(root, "releases"), own)
+	if err != nil || !inside {
+		return ""
+	}
+	return filepath.Join(root, "current", "bin")
+}
+
 // agentWritable reports whether path lies inside the project root or the
 // working directory: the two places the agent can write, by `cargo build` or by
 // plain file writes. Containment is mcp.PathIsInside, the repository's one rule
@@ -157,6 +202,9 @@ func untrustedNote(name, resolved string) string {
 		return ""
 	}
 	var candidates []string
+	if dir := managedCurrentBinDir(); dir != "" {
+		candidates = append(candidates, filepath.Join(dir, name))
+	}
 	if dir := ownDir(); dir != "" {
 		candidates = append(candidates, filepath.Join(dir, name))
 	}
@@ -185,11 +233,14 @@ func untrustedNote(name, resolved string) string {
 //     is what the operator meant when they launched manvi, and a client that
 //     later runs the program with its own Dir (devmap and dcgrep run in the
 //     project root) must not re-anchor it under the agent's tree;
-//  2. the directory holding this binary, which is where an installer puts the
+//  2. the managed toolchain's active bin directory, when this binary is itself
+//     a managed install (see managedCurrentBinDir), so an older release's
+//     manvi runs the active release's companions;
+//  3. the directory holding this binary, which is where an installer puts the
 //     companions;
-//  3. PATH.
+//  4. PATH.
 //
-// Candidates 2 and 3 are accepted only when their resolved path lies outside
+// Candidates 2 to 4 are accepted only when their resolved path lies outside
 // the project root and the working directory. A release binary run from
 // ./dist inside the repository has a directory the agent can write, and an
 // operator PATH can name a directory in the repository (./bin, a GOBIN inside
@@ -237,6 +288,11 @@ func toolBinary(envKey, name string) string {
 	if launchable != nil {
 		return developerManagedAgent(name, launchable, installs)
 	}
+	if dir := managedCurrentBinDir(); dir != "" {
+		if candidate := executablePath(filepath.Join(dir, name)); isExecutableFile(candidate) {
+			return candidate
+		}
+	}
 	if p, err := exec.LookPath(name); err == nil {
 		return p
 	}
@@ -250,11 +306,20 @@ func toolBinary(envKey, name string) string {
 }
 
 // releaseSearch is the one list of places a release build looks for a program,
-// in order: the directory holding this binary, each absolute PATH entry, then
-// the native install directories. accept judges each executable candidate and
+// in order: the managed current bin directory (~/.devcouncil/current/bin),
+// the directory holding this binary, each absolute PATH entry, then the native
+// install directories. accept judges each executable candidate (including
+// trustedLaunchable ownership and symlink-resolved containment checks) and
 // returns what to use. toolBinary and managedAgentBinary both search through it,
 // with different accept rules, so their sources and order cannot drift.
 func releaseSearch(name string, installs func() []string, accept func(path string) (string, bool)) (string, bool) {
+	if dir := managedCurrentBinDir(); dir != "" {
+		if candidate := executablePath(filepath.Join(dir, name)); isExecutableFile(candidate) {
+			if got, ok := accept(candidate); ok {
+				return got, true
+			}
+		}
+	}
 	if dir := ownDir(); dir != "" {
 		if candidate := executablePath(filepath.Join(dir, name)); isExecutableFile(candidate) {
 			if got, ok := accept(candidate); ok {

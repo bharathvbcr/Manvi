@@ -884,3 +884,28 @@ jobs:
           path: ${{ runner.temp }}/step-times.tsv
           if-no-files-found: ignore
           retention-days: 14
+
+  # Nightly and on-demand downstream compatibility check against Manvi HEAD.
+  # Never runs on pull requests (latency budget); catches Waylode and Vani
+  # runtime regressions before release day and reports results in the summary.
+  consumer-compat:
+    name: downstream compatibility (Waylode & Vani)
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Dispatch and await Waylode and Vani compatibility checks
+        env:
+          CONSUMER_DISPATCH_TOKEN: ${{ secrets.MANVI_CONSUMER_DISPATCH_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_COMMIT: ${{ github.sha }}
+          MANVI_RUN_ID: ${{ github.run_id }}
+          MANVI_RUN_ATTEMPT: ${{ github.run_attempt }}
+          CONSUMER_GATE_TIMEOUT_SECONDS: "1800"
+        run: bash scripts/release-consumer-gate.sh

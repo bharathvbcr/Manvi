@@ -239,6 +239,18 @@ leg (CI clones Jarvis's main beside the checkout for it), and reports it NOT
 COVERED when no Jarvis checkout is found; run it directly before removing or
 changing an exported symbol in these packages.
 
+Because `manvi/go.mod` requires local sibling checkouts of `DevCouncil` and
+`gusset` (pinned in `scripts/module-pins.txt`, fetched beside `Manvi/` by
+`scripts/fetch-modules.sh`), any Go consumer importing
+`github.com/bharathvbcr/Manvi/manvi` must keep sibling checkouts of `DevCouncil`
+and `gusset` and declare matching `replace` directives in its own `go.mod`
+(adjusting relative paths for the consumer module's location):
+
+```go
+replace github.com/bharathvbcr/DevCouncil/backend/go_orchestrator => ../../DevCouncil/backend/go_orchestrator
+replace github.com/bharathvbcr/gusset => ../../gusset
+```
+
 ### Removing or renaming an export Jarvis calls
 
 Manvi's CI builds Jarvis's main as it stands, and Jarvis builds the Manvi
