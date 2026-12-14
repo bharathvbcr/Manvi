@@ -236,6 +236,24 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (llm.Stream, err
 	return p.Inner.Stream(ctx, cloned)
 }
 
+// ScrubText returns text as Stream would send it: through the same
+// credential cleaner and DevCouncil scrubber, failing closed the same way. A
+// caller that must match what the model quotes back against what it was sent
+// uses this, rather than a second redaction that could disagree.
+func (p *Provider) ScrubText(ctx context.Context, text string) (string, error) {
+	if ctx == nil {
+		return "", errors.New("redact: context required")
+	}
+	if p == nil {
+		return "", errors.New("redact: provider required")
+	}
+	dcScrubber := p.DCRedact
+	if dcScrubber == nil {
+		dcScrubber = &dcredact.Scrubber{}
+	}
+	return p.scrubText(ctx, dcScrubber, text)
+}
+
 func (p *Provider) scrubText(ctx context.Context, dcScrubber *dcredact.Scrubber, text string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err

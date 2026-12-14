@@ -238,6 +238,11 @@ type PRReviewResult struct {
 	// held back are not in findings_over_cap: a non-zero count means the
 	// review may be missing findings no counter saw.
 	ReviewersAtCap int `json:"reviewers_at_cap,omitempty"`
+	// Redaction names the egress scrubber every request passed through:
+	// "dcredact" for DevCouncil's scanner binary, "builtin" for its pattern
+	// fallback alone, which recognises fewer kinds of secret. Every request
+	// is redacted either way; a request that could not be is not sent.
+	Redaction string `json:"redaction,omitempty" contract:"enum=dcredact|builtin"`
 	// PRGate is DevCouncil's deterministic `devcouncil.pr_gate/v1` report for
 	// merge-base..head, run in-process by the same functions as the CLI.
 	PRGate *prgate.Report `json:"pr_gate,omitempty"`
@@ -482,7 +487,7 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 	if err != nil {
 		return nil, &Error{Code: ErrInternal, Message: fmt.Sprintf("configure egress redaction: %v", err)}
 	}
-	var egress llm.Provider = &redact.Provider{
+	egress := &redact.Provider{
 		Inner:            meteredProvider,
 		DCRedact:         dcScrubber,
 		Credentials:      m.Deps.CredentialsScrubber,
@@ -614,6 +619,15 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 		findingsOverCap int
 		reviewersAtCap  int
 	)
+	// Reviewers quote the diff as they were sent it, redacted. Findings that
+	// quote a redacted line are placed against the redacted copy; one pass
+	// through the same scrubbers, and only when it changed something. A scrub
+	// that fails here leaves such findings unanchored, which they would be
+	// anyway: the reviewers could not have been sent the diff at all.
+	var redactedAnchors prAnchors
+	if redacted, scrubErr := egress.ScrubText(runCtx, diffScope.DiffText); scrubErr == nil && redacted != diffScope.DiffText {
+		redactedAnchors = prRedactedAnchors(anchors, redacted)
+	}
 	seenFindingKey := make(map[string]bool)
 	for _, out := range outcomes {
 		reviewerRuns = append(reviewerRuns, out.run)
@@ -642,6 +656,9 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 			// The quote, not the reviewer's count, decides the line: the record
 			// and the inline comment both name where the quoted code is.
 			located, anchored := anchors.locate(f.Path, f.Line, f.Quote)
+			if !anchored && redactedAnchors != nil {
+				located, anchored = redactedAnchors.locate(f.Path, f.Line, f.Quote)
+			}
 			if anchored {
 				f.Line = located
 			}
@@ -778,6 +795,7 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 		UnanchoredFindings: unanchored,
 		DevMapImpact:       &diffScope.Impact.report,
 		DevMapContext:      &prContext.report,
+		Redaction:          prReviewRedactionLayer(egress.DCRedact),
 		FindingsOverCap:    findingsOverCap,
 		ReviewersAtCap:     reviewersAtCap,
 		PRGate:             &gate,
@@ -1431,6 +1449,12 @@ func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRR
 	fileWindow, startLine, endLine, truncated, err := readBoundedLineWindow(fullPath, target.Line, autoFixContextLines, maxAutoFixReadBytes)
 	if err != nil {
 		res.SkippedReason = fmt.Sprintf("unable to read target file: %v", err)
+		return res, 0, 0
+	}
+	// A NUL byte means the target is not text: a patch to it could not be
+	// applied by line, and its bytes are not a prompt.
+	if strings.ContainsRune(fileWindow, 0) || !utf8.ValidString(fileWindow) {
+		res.SkippedReason = "target file is not UTF-8 text, so auto-fix does not patch it"
 		return res, 0, 0
 	}
 
@@ -2365,4 +2389,14 @@ func checkPRReviewRepoPath(p string) error {
 		return errors.New("path escapes repository")
 	}
 	return nil
+}
+
+// prReviewRedactionLayer names the scrubber s runs: the dcredact binary, or
+// DevCouncil's built-in patterns when no binary was found and none was
+// required.
+func prReviewRedactionLayer(s *dcredact.Scrubber) string {
+	if s != nil && s.Client != nil && strings.TrimSpace(s.Client.Binary) != "" {
+		return "dcredact"
+	}
+	return "builtin"
 }

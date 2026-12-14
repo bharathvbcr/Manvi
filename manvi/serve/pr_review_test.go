@@ -1236,3 +1236,116 @@ func TestPRReviewAutoFixBoundsFileReadWindow(t *testing.T) {
 		t.Fatalf("unexpected bounded read result: start=%d end=%d truncated=%v len=%d", startLine, endLine, truncated, len(snippet))
 	}
 }
+
+// A file git is told to diff as text can still hold a NUL. Its finding
+// anchors, but its bytes are not sent as a prompt and it is not patched.
+func TestPRReviewAutoFixRefusesATargetThatIsNotText(t *testing.T) {
+	repoDir, _, _, _ := makeTestGitRepo(t)
+	// The review reads attributes from the base, so the base says to diff
+	// blob.dat as text, and the head adds it.
+	commit := func(name, body string) string {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(repoDir, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for _, args := range [][]string{{"add", name}, {"commit", "-q", "-m", name}} {
+			cmd := exec.Command("git", args...)
+			cmd.Dir = repoDir
+			cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=T", "GIT_AUTHOR_EMAIL=t@example.com", "GIT_COMMITTER_NAME=T", "GIT_COMMITTER_EMAIL=t@example.com")
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v: %v\n%s", args, err, out)
+			}
+		}
+		rev := exec.Command("git", "rev-parse", "HEAD")
+		rev.Dir = repoDir
+		out, err := rev.Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	baseSHA := commit(".gitattributes", "blob.dat diff\n")
+	head := commit("blob.dat", "readable header line here\nbinary\x00tail\n")
+	patch := "--- a/blob.dat\n+++ b/blob.dat\n@@ -1,2 +1,2 @@\n-readable header line here\n+readable header line fixed\n binary\x00tail\n"
+	res, checker := runAutoFixScenario(t, repoDir, baseSHA, head, "blob.dat", patch, []string{"blob.dat"}, true)
+	if res.AutoFix == nil || !strings.Contains(res.AutoFix.SkippedReason, "not UTF-8 text") {
+		t.Fatalf("auto_fix = %+v, want it refused because the target is not text", res.AutoFix)
+	}
+	if checker.called || res.AutoFix.Verified {
+		t.Fatalf("a target that is not text reached verification: %+v", res.AutoFix)
+	}
+}
+
+// A reviewer quotes the diff as it was sent, redacted. A finding on a line
+// holding a secret must still anchor, and so still reach an inline comment.
+func TestPRReviewFindingQuotingARedactedLineStillAnchors(t *testing.T) {
+	repoDir, baseSHA, _, _ := makeTestGitRepo(t)
+	awsKey := "AKIA" + "Q7XW2ZPL5MNB8RTV"
+	body := "package main\n\nfunc A() int { return 10 }\n\nconst deployKey = \"" + awsKey + "\"\n"
+	if err := os.WriteFile(filepath.Join(repoDir, "a.go"), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"add", "a.go"}, {"commit", "-q", "-m", "key"}} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repoDir
+		cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=T", "GIT_AUTHOR_EMAIL=t@example.com", "GIT_COMMITTER_NAME=T", "GIT_COMMITTER_EMAIL=t@example.com")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	rev := exec.Command("git", "rev-parse", "HEAD")
+	rev.Dir = repoDir
+	out, err := rev.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	head := strings.TrimSpace(string(out))
+
+	srv, _ := startFakeBedrock(t, func(_ int, call recordedBedrockCall) string {
+		// Quote the line exactly as this reviewer was sent it.
+		quote := ""
+		for _, m := range call.Messages {
+			for _, c := range m.Content {
+				for _, l := range strings.Split(c.Text, "\n") {
+					if strings.Contains(l, "deployKey") {
+						quote = strings.TrimPrefix(l, "+")
+					}
+				}
+			}
+		}
+		if quote == "" || strings.Contains(quote, awsKey) {
+			return `{"summary":"x","findings":[]}`
+		}
+		f, _ := json.Marshal(map[string]any{"id": "k", "severity": "major", "path": "a.go", "line": 5, "quote": quote, "summary": "hard-coded key"})
+		return `{"summary":"Found key","findings":[` + string(f) + `]}`
+	})
+	mod := &PRReviewModule{Deps: PRReviewDeps{
+		NewBedrock: func() llm.Provider {
+			return bedrock.New(bedrock.Config{Region: "us-east-1", Endpoint: srv.URL, AccessKeyID: "AKIAIOSFODNN7EXAMPLE",
+				SecretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", HTTPClient: srv.Client()}, nil)
+		},
+		Devmap: func(string) DevmapClient { return &fakeDevmap{} },
+	}}
+	paramsRaw, err := json.Marshal(PRReviewParams{CheckoutPath: repoDir, BaseSHA: baseSHA, HeadSHA: head,
+		BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resps := roundTrip(t, Options{Modules: []Module{mod}}, Request{ID: "redacted-anchor", Op: OpWorkReviewPR, Params: paramsRaw})
+	if !resps[0].OK {
+		t.Fatalf("work.review.pr failed: %+v", resps[0].Error)
+	}
+	var res PRReviewResult
+	if err := json.Unmarshal(resps[0].Result, &res); err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Comments) == 0 {
+		t.Fatalf("the finding quoting the redacted line did not anchor: inline comments %+v, record %+v", res.Comments, res.ReviewRecord.Findings)
+	}
+	if c := res.Comments[0]; c.Path != "a.go" || c.Line != 5 {
+		t.Fatalf("inline comment at %s:%d, want a.go:5", c.Path, c.Line)
+	}
+	if strings.Contains(string(resps[0].Result), awsKey) {
+		t.Fatalf("the result carries the raw key")
+	}
+}

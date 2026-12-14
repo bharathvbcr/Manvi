@@ -174,3 +174,19 @@ func TestPRReviewPlacesInlineCommentsOnlyOnShownLines(t *testing.T) {
 		t.Fatalf("unanchored = %v (record %+v)", res.UnanchoredFindings, res.ReviewRecord.Findings)
 	}
 }
+
+// A file whose redaction kept its line numbering answers for the redacted
+// text; one where redaction joined lines is left out rather than misnumbered.
+func TestPRRedactedAnchorsKeepOnlyFilesWhoseNumberingSurvived(t *testing.T) {
+	raw := prDiffAnchors("diff --git a/k.go b/k.go\n--- a/k.go\n+++ b/k.go\n@@ -0,0 +1,2 @@\n+const key = \"AKIASECRETSECRET1234\"\n+func K() {}\n" +
+		"diff --git a/p.pem b/p.pem\n--- a/p.pem\n+++ b/p.pem\n@@ -0,0 +1,4 @@\n+-----BEGIN KEY-----\n+abc\n+-----END KEY-----\n+tail line here\n")
+	redacted := "diff --git a/k.go b/k.go\n--- a/k.go\n+++ b/k.go\n@@ -0,0 +1,2 @@\n+const key = \"[REDACTED:aws-key]\"\n+func K() {}\n" +
+		"diff --git a/p.pem b/p.pem\n--- a/p.pem\n+++ b/p.pem\n@@ -0,0 +1,4 @@\n+[REDACTED:private-key]\n+tail line here\n"
+	got := prRedactedAnchors(raw, redacted)
+	if line, ok := got.locate("k.go", 1, `const key = "[REDACTED:aws-key]"`); !ok || line != 1 {
+		t.Fatalf("redacted quote located at %d (ok %v), want line 1", line, ok)
+	}
+	if _, ok := got["p.pem"]; ok {
+		t.Fatalf("p.pem's redaction joined lines, so its numbering cannot be trusted: %v", got["p.pem"])
+	}
+}

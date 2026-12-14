@@ -308,6 +308,34 @@ func prDiffAnchors(diff string) prAnchors {
 	return a
 }
 
+// prRedactedAnchors is the shown lines as the reviewers actually read them,
+// after egress redaction, for the files whose numbering redaction left alone.
+// A reviewer quotes the line it was sent, so a finding on a line holding a
+// secret quotes "[REDACTED:…]" and matches nothing in the raw diff. A file
+// where redaction joined lines (a private key block becomes one marker) is
+// left out: its numbering no longer says which line a quote is on, and a
+// finding there stays unanchored rather than land on a neighbour.
+func prRedactedAnchors(raw prAnchors, redactedDiff string) prAnchors {
+	out := prAnchors{}
+	for path, lines := range prDiffAnchors(redactedDiff) {
+		shown, ok := raw[path]
+		if !ok || len(shown) != len(lines) {
+			continue
+		}
+		same := true
+		for n := range lines {
+			if _, ok := shown[n]; !ok {
+				same = false
+				break
+			}
+		}
+		if same {
+			out[path] = lines
+		}
+	}
+	return out
+}
+
 // prHunkNewStart reads c from "@@ -a,b +c,d @@", or 0.
 func prHunkNewStart(header string) int {
 	plus := strings.Index(header, " +")
