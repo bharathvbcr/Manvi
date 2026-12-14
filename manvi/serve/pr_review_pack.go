@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 )
 
 // Why a changed file was not shown to the reviewers, or not in full.
@@ -21,12 +23,17 @@ const (
 	// (absolute, escaping the checkout, or holding a NUL or backslash): it is
 	// named so its change is not silently missing from the review.
 	PROmitUnsafePath = "unsafe_path"
+	// PROmitSecretPath is a changed file under DevCouncil's secret-path rules
+	// (policy.SecretPathPatterns: .env, *.pem, id_rsa, ...). Its contents are
+	// never put in a reviewer prompt; it is named so the review says what it
+	// did not read.
+	PROmitSecretPath = "secret_path"
 )
 
 // PRFileOmission is one changed file the reviewers did not see in full.
 type PRFileOmission struct {
 	Path   string `json:"path"`
-	Reason string `json:"reason" contract:"enum=binary|deleted|lockfile|budget|truncated|unsafe_path"`
+	Reason string `json:"reason" contract:"enum=binary|deleted|lockfile|budget|truncated|unsafe_path|secret_path"`
 }
 
 // prLockfiles are generated files whose diff is churn a reviewer cannot judge
@@ -130,6 +137,42 @@ func headerPathName(header string) string {
 		return rest[i+3:]
 	}
 	return rest
+}
+
+// prWithholdSecretSections takes out every file section that names a
+// secret-bearing path, before anything is packed, outlined or anchored from
+// it. The decision is DevCouncil's (policy.WithholdDiff with
+// policy.SecretPathSpelling, the rule its own diff readers apply), made on the
+// section's bytes under every name its header gives: both sides, and a rename's
+// or copy's other name. A section whose names cannot be read is withheld too,
+// as an unsafe path. Egress redaction still runs on what is kept; this stops
+// the contents of credential files that hold nothing it would recognise.
+func prWithholdSecretSections(files []prDiffFile) ([]prDiffFile, []PRFileOmission) {
+	refuse := func(name string) string {
+		if policy.SecretPathSpelling(name) {
+			return policy.WithheldSecretPath
+		}
+		return ""
+	}
+	kept := make([]prDiffFile, 0, len(files))
+	var omitted []PRFileOmission
+	for _, f := range files {
+		_, withheld := policy.WithholdDiff(f.text, refuse)
+		if len(withheld) == 0 {
+			kept = append(kept, f)
+			continue
+		}
+		reason := PROmitSecretPath
+		if withheld[0].Rule != policy.WithheldSecretPath {
+			reason = PROmitUnsafePath
+		}
+		p := f.path
+		if !utf8.ValidString(p) {
+			p = strconv.QuoteToASCII(p)
+		}
+		omitted = append(omitted, PRFileOmission{Path: p, Reason: reason})
+	}
+	return kept, omitted
 }
 
 func isPRLockfile(p string) bool {
@@ -265,12 +308,14 @@ func writePROmissionsSection(b *strings.Builder, omissions []PRFileOmission) {
 }
 
 // prReviewIncomplete counts omissions that hid reviewable code: a file that
-// did not fit, or was cut. Binary files, lockfiles and deletions are named
-// to the reviewers and covered by the gate, and do not count.
+// did not fit, was cut, has a path the review refuses, or was withheld as a
+// secret-bearing path. Binary files, lockfiles and deletions are named to the
+// reviewers and covered by the gate, and do not count.
 func prReviewIncomplete(omissions []PRFileOmission) int {
 	n := 0
 	for _, o := range omissions {
-		if o.Reason == PROmitBudget || o.Reason == PROmitTruncated || o.Reason == PROmitUnsafePath {
+		switch o.Reason {
+		case PROmitBudget, PROmitTruncated, PROmitUnsafePath, PROmitSecretPath:
 			n++
 		}
 	}

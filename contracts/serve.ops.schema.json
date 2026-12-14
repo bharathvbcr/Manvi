@@ -3455,7 +3455,8 @@
                       "lockfile",
                       "budget",
                       "truncated",
-                      "unsafe_path"
+                      "unsafe_path",
+                      "secret_path"
                     ]
                   }
                 }
@@ -3982,7 +3983,8 @@
                   "lockfile",
                   "budget",
                   "truncated",
-                  "unsafe_path"
+                  "unsafe_path",
+                  "secret_path"
                 ]
               }
             }

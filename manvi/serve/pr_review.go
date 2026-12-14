@@ -962,7 +962,10 @@ func buildPRDiffScope(ctx context.Context, root, baseSHA, headSHA, lastReviewedS
 			deltaReviewed = append(deltaReviewed, f)
 		}
 	}
+	// A credential file's section is taken out here, before packing, so no
+	// repack, outline or anchor can bring its contents back.
 	var deltaFilesDiff, widenedFilesDiff []prDiffFile
+	var withheld, secretOmitted []PRFileOmission
 	if len(reviewed) == 0 || len(deltaReviewed) > 0 {
 		var paths []string
 		if len(reviewed) > 0 {
@@ -972,14 +975,16 @@ func buildPRDiffScope(ctx context.Context, root, baseSHA, headSHA, lastReviewedS
 		if err != nil {
 			return prDiffScope{}, err
 		}
-		deltaFilesDiff = splitPRDiff(string(diffBytes))
+		deltaFilesDiff, withheld = prWithholdSecretSections(splitPRDiff(string(diffBytes)))
+		secretOmitted = append(secretOmitted, withheld...)
 	}
 	if len(widenedReviewed) > 0 {
 		widenedBytes, err := prReviewDiff(ctx, root, baseSHA, baseSHA, headSHA, widenedReviewed)
 		if err != nil {
 			return prDiffScope{}, err
 		}
-		widenedFilesDiff = splitPRDiff(string(widenedBytes))
+		widenedFilesDiff, withheld = prWithholdSecretSections(splitPRDiff(string(widenedBytes)))
+		secretOmitted = append(secretOmitted, withheld...)
 	}
 	// Whole files fill the budget, those holding the most changed symbols
 	// first; what does not fit is named, never cut silently mid-file.
@@ -1001,6 +1006,7 @@ func buildPRDiffScope(ctx context.Context, root, baseSHA, headSHA, lastReviewedS
 		}
 		scope.refused = append(scope.refused, PRFileOmission{Path: p, Reason: PROmitUnsafePath})
 	}
+	scope.refused = append(scope.refused, secretOmitted...)
 	return scope.repacked(maxPRReviewDiffBytes), nil
 }
 
