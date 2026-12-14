@@ -33,7 +33,8 @@ under **Unreleased** in the same commit as the code.
   when a text block already carries the same JSON (compared byte-for-byte
   after compaction, then semantically with numbers kept exact so distinct
   large integers are never taken for a mirror; a text block that no longer
-  parses as JSON once escaped for display keeps the structured copy).
+  decodes to the same JSON value once escaped for display keeps the
+  structured copy).
   Argument validation is now a
   single recursive validator in `manvi/mcp/schema.go` (type, const, enum,
   required, nested properties, additionalProperties, numeric and length

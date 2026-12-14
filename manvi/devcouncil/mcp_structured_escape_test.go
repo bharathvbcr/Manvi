@@ -39,8 +39,8 @@ func TestRenderMCPResultKeepsStructuredContentWhenEscapedTextIsNotJSON(t *testin
 	}
 }
 
-// A rune at or above U+0100 is escaped as \uNNNN, which keeps the text valid
-// JSON, so such a mirror is still deduplicated.
+// A rune from U+0100 to U+FFFF is escaped as \uNNNN, which JSON decodes back
+// to the same rune, so such a mirror is still deduplicated.
 func TestRenderMCPResultStillDeduplicatesWhenEscapedTextStaysJSON(t *testing.T) {
 	payload := "{\"a\":\"bidi‮over\"}"
 	text, _ := renderMCPResult(&mcp.CallToolResult{
@@ -49,5 +49,34 @@ func TestRenderMCPResultStillDeduplicatesWhenEscapedTextStaysJSON(t *testing.T) 
 	})
 	if strings.Contains(text, "structuredContent:") {
 		t.Errorf("a mirror whose escaped text stays valid JSON should be deduplicated, got:\n%s", text)
+	}
+}
+
+// Regression: a rune above U+FFFF that Escape makes visible is written as \u
+// followed by five or six hex digits. That is still valid JSON, but JSON reads
+// only the first four digits as the rune, so the displayed text decodes to a
+// different value than the reply carried. The structured copy must be kept.
+func TestRenderMCPResultKeepsStructuredContentWhenEscapingChangesTheValue(t *testing.T) {
+	cases := map[string]string{
+		"format control above the BMP": "{\"a\":\"x\U0001BCA0y\"}",
+		"tag character":                "{\"a\":\"x\U000E0041y\"}",
+	}
+	for name, payload := range cases {
+		t.Run(name, func(t *testing.T) {
+			text, note := renderMCPResult(&mcp.CallToolResult{
+				Content:           []mcp.ContentBlock{{Type: "text", Text: payload}},
+				StructuredContent: json.RawMessage(payload),
+			})
+			if note != "" {
+				t.Fatalf("unexpected note: %s", note)
+			}
+			idx := strings.Index(text, "structuredContent:\n")
+			if idx < 0 {
+				t.Fatalf("structuredContent was dropped although the escaped text decodes to a different value, got:\n%s", text)
+			}
+			if doc := text[idx+len("structuredContent:\n"):]; !json.Valid([]byte(doc)) {
+				t.Errorf("structured copy is not valid JSON: %q", doc)
+			}
+		})
 	}
 }
