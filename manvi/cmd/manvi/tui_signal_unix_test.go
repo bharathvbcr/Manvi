@@ -153,6 +153,9 @@ func tuiOnAPtyIn(t *testing.T, work string, extra ...string) (cmd *exec.Cmd, mas
 // tuiOnAPtyWithCttyIn is tuiOnAPtyIn with the pty slave attached as the child's
 // controlling terminal (Setctty: true, Ctty: 0) so writing Ctrl-C (0x03) to
 // master generates kernel SIGINT to the foreground process group in cooked mode.
+// The child is then a session leader holding the slave as its controlling
+// terminal, and on macOS its exit revokes the slave: the returned slave
+// descriptor stops answering, so read the terminal's state through master.
 func tuiOnAPtyWithCttyIn(t *testing.T, work string, extra ...string) (cmd *exec.Cmd, master, slave *os.File, out *ptyOutput) {
 	t.Helper()
 	return tuiOnAPtyOpts(t, work, true, extra...)
@@ -226,7 +229,7 @@ func waitExit(t *testing.T, cmd *exec.Cmd, within time.Duration) error {
 }
 
 // restoredAfter checks everything a stopped TUI owes the terminal it took.
-func restoredAfter(t *testing.T, slave *os.File, out *ptyOutput, mark int) {
+func restoredAfter(t *testing.T, master *os.File, out *ptyOutput, mark int) {
 	t.Helper()
 	// The sequences are written just before the process exits; give the pty
 	// reader a moment to deliver them.
@@ -252,7 +255,7 @@ func restoredAfter(t *testing.T, slave *os.File, out *ptyOutput, mark int) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if !ptytest.Cooked(t, slave) {
+	if !ptytest.Cooked(t, master) {
 		t.Fatal("the terminal was left in raw mode: echo or line editing is still off")
 	}
 }
@@ -275,7 +278,7 @@ func TestTUIStopSignalsRestoreTheTerminal(t *testing.T) {
 		{"SIGINT", syscall.SIGINT, "stopped by interrupt"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cmd, _, slave, out := tuiOnAPty(t)
+			cmd, master, _, out := tuiOnAPty(t)
 			mark := out.len()
 			if err := cmd.Process.Signal(tc.sig); err != nil {
 				t.Fatalf("signalling the TUI: %v", err)
@@ -291,7 +294,7 @@ func TestTUIStopSignalsRestoreTheTerminal(t *testing.T) {
 			if ee.ExitCode() != 1 {
 				t.Fatalf("exit status %d, want 1", ee.ExitCode())
 			}
-			restoredAfter(t, slave, out, mark)
+			restoredAfter(t, master, out, mark)
 			if tail, ok := out.tailHas(mark, tc.said); !ok {
 				t.Fatalf("the stop was not reported (want %q): %q", tc.said, tail)
 			}
@@ -302,7 +305,7 @@ func TestTUIStopSignalsRestoreTheTerminal(t *testing.T) {
 // The control: the keyboard quit restores the terminal the same way, so the
 // signal paths above are held to what a normal exit does.
 func TestTUIQuitKeyRestoresTheTerminal(t *testing.T) {
-	cmd, master, slave, out := tuiOnAPty(t)
+	cmd, master, _, out := tuiOnAPty(t)
 	mark := out.len()
 	// Ctrl-Q twice: the first arms the confirmation, the second quits.
 	if _, err := master.Write([]byte{0x11}); err != nil {
@@ -315,7 +318,7 @@ func TestTUIQuitKeyRestoresTheTerminal(t *testing.T) {
 	if err := waitExit(t, cmd, 30*time.Second); err != nil {
 		t.Fatalf("a keyboard quit exited with %v", err)
 	}
-	restoredAfter(t, slave, out, mark)
+	restoredAfter(t, master, out, mark)
 }
 
 // cancelOnSignal ends the run on the first signal, says which one it was, and
@@ -683,7 +686,7 @@ func openExternalEditorOnPty(t *testing.T, master *os.File, pidFile, readyFile s
 // exits manvi must re-enter raw mode and re-arm SIGINT cancellation.
 func TestTUIExternalEditorCtrlCStaysInEditor(t *testing.T) {
 	scriptPath, pidFile, readyFile, intFile, doneFile := externalEditorStandIn(t)
-	cmd, master, slave, out := tuiOnAPtyWithCttyIn(t, t.TempDir(),
+	cmd, master, _, out := tuiOnAPtyWithCttyIn(t, t.TempDir(),
 		"VISUAL="+scriptPath,
 		"MANVI_HARNESS_INIT_ENABLED=false",
 	)
@@ -691,7 +694,7 @@ func TestTUIExternalEditorCtrlCStaysInEditor(t *testing.T) {
 	editorPid := openExternalEditorOnPty(t, master, pidFile, readyFile)
 	t.Cleanup(func() { _ = syscall.Kill(editorPid, syscall.SIGKILL) })
 
-	if !ptytest.Cooked(t, slave) {
+	if !ptytest.Cooked(t, master) {
 		t.Fatal("terminal was not in cooked mode while external editor was active")
 	}
 
@@ -727,7 +730,7 @@ func TestTUIExternalEditorCtrlCStaysInEditor(t *testing.T) {
 		t.Fatal(err)
 	}
 	rawDeadline := time.Now().Add(10 * time.Second)
-	for ptytest.Cooked(t, slave) {
+	for ptytest.Cooked(t, master) {
 		if time.Now().After(rawDeadline) {
 			t.Fatal("manvi did not re-enter raw mode after external editor exited")
 		}
@@ -744,7 +747,7 @@ func TestTUIExternalEditorCtrlCStaysInEditor(t *testing.T) {
 	if !errors.As(err, &ee) || ee.ExitCode() != 1 {
 		t.Fatalf("manvi after post-editor SIGINT exited with %v, want status 1", err)
 	}
-	restoredAfter(t, slave, out, mark)
+	restoredAfter(t, master, out, mark)
 	if tail, ok := out.tailHas(mark, "stopped by interrupt"); !ok {
 		t.Fatalf("post-editor SIGINT was not reported: %q", tail)
 	}
@@ -754,7 +757,7 @@ func TestTUIExternalEditorCtrlCStaysInEditor(t *testing.T) {
 // stop the editor, restore the terminal, and exit cleanly.
 func TestTUIExternalEditorSIGTERMExitsCleanly(t *testing.T) {
 	scriptPath, pidFile, readyFile, _, _ := externalEditorStandIn(t)
-	cmd, master, slave, out := tuiOnAPtyWithCttyIn(t, t.TempDir(),
+	cmd, master, _, out := tuiOnAPtyWithCttyIn(t, t.TempDir(),
 		"VISUAL="+scriptPath,
 		"MANVI_HARNESS_INIT_ENABLED=false",
 	)
@@ -777,7 +780,7 @@ func TestTUIExternalEditorSIGTERMExitsCleanly(t *testing.T) {
 	if ee.ExitCode() != 1 {
 		t.Fatalf("exit status %d, want 1", ee.ExitCode())
 	}
-	restoredAfter(t, slave, out, mark)
+	restoredAfter(t, master, out, mark)
 	if tail, ok := out.tailHas(mark, "stopped by terminated"); !ok {
 		t.Fatalf("the stop was not reported: %q", tail)
 	}
