@@ -23,6 +23,7 @@ under **Unreleased** in the same commit as the code.
 
 ### Fixed
 
+- MCP client (`manvi/mcp`): strictly validate JSON-RPC 2.0 responses by rejecting frames that omit both `result` and `error`, return `"result": null` or `"error": null`, or include both `result` and `error`, and remove empty-page `"{}"` coercion in `paginate` so `CallTool`, `ListTools`, and `ListResources` never fabricate success on malformed replies. Decode and atomically validate JSON-RPC batch arrays (`[...]`) when the session negotiated MCP `2025-03-26`, fail pending calls immediately on invalid batch elements or batch arrays arriving outside `2025-03-26`, and keep ignoring plain non-RPC `[`-prefixed stdout chatter.
 - OpenAI-compatible streamed tool-call reassembly (`manvi/llm/openaicompat`): extracted a stateful `callAssembler` (`opening` -> `receiving_args` -> `flushed`) that accumulates chunked `function.name` fragments instead of overwriting them, buffers argument-before-name deltas until the name arrives, isolates omitted-index calls and collided wire IDs (`collidedIDs`), preserves exact retained-byte accounting, records duplicate-ID refusals in `llm.DecodingReport.DuplicateIDsRefused`, and mints deterministic session/turn/step-scoped synthetic call IDs (`llm.Request.CallIDPrefix`) with a process-random nonce fallback so consecutive `manvi run --resume` invocations never collide.
 - Empty reasoning-only turns now recover cleanly across all `agent.Loop` callers
   and providers: `closeOrBounce` adds a bounded single empty-answer fallback
