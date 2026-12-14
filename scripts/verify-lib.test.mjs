@@ -467,7 +467,7 @@ test("the pinned values are real versions, and node and rust match verify.yml an
 test("every job that runs verify.sh runs the log guards, and the long jobs are bounded", () => {
   const jobs = WORKFLOW.slice(WORKFLOW.indexOf("\njobs:\n")).split(/^  (?=[a-z-]+:\n)/m).filter((j) => /^[a-z-]+:\n/.test(j));
   const names = jobs.map((j) => j.split(":")[0]);
-  assert.deepEqual(names.sort(), ["deep", "devcouncil-main-compat", "gate", "windows"]);
+  assert.deepEqual(names.sort(), ["consumer-compat", "deep", "devcouncil-main-compat", "gate", "windows"]);
   for (const job of jobs) {
     const name = job.split(":")[0];
     if (/\.\/verify\.sh/.test(job)) {
