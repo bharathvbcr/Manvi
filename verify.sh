@@ -1400,10 +1400,10 @@ grep -q '^--- PASS' <<<"$gen_out" || { printf '%s\n' "$gen_out" >&2; fail "the g
 printf '    %s\n' "$(grep -o '[0-9]* generated command lines: .*' <<<"$gen_out" | head -1)"
 
 step "Docs — every stated count is the measured count"
-docs_ran="$(gate_count_passes manvi '^--- PASS' ./internal/contract/ -run 'TestParityCountsInProseMatchTheFixtures|TestMermaidDiagramsAreWellFormed|TestPolicyLadderRungCountIsConsistent|TestOutcomeStateCountIsConsistent|TestEveryRelativeDocLinkResolves|TestEveryCLISubcommandIsDocumented|TestDocumentedEventFieldsMatchTheStruct|TestDocumentedExitCodesMatchTheDispatch|TestServeHostPlaneExamplesMatchSchema|TestServeHostPlaneDocumentsHelloAndErrorCodes|TestCredentialFDDocumentedAcrossHostDocs|TestGoModReplaceTargetsDocumentedForConsumers|TestComponentsAndHarnessMatchesReleaseAndCratesTruth')" \
+docs_ran="$(gate_count_passes manvi '^--- PASS' ./internal/contract/ -run 'TestParityCountsInProseMatchTheFixtures|TestMermaidDiagramsAreWellFormed|TestPolicyLadderRungCountIsConsistent|TestOutcomeStateCountIsConsistent|TestEveryRelativeDocLinkResolves|TestEveryCLISubcommandIsDocumented|TestDocumentedEventFieldsMatchTheStruct|TestDocumentedExitCodesMatchTheDispatch|TestServeHostPlaneExamplesMatchSchema|TestServeHostPlaneDocumentsHelloAndErrorCodes|TestCredentialFDDocumentedAcrossHostDocs|TestGoModReplaceTargetsDocumentedForConsumers|TestComponentsAndHarnessMatchesReleaseAndCratesTruth|TestDocsContainNoStaleGussetPolicyClaims')" \
   || fail "the documentation contract failed or did not run"
-(( docs_ran == 13 )) || fail "the documentation contract ran only ${docs_ran} of 13 checks"
-printf '    covered: parity counts, mermaid syntax, ladder rungs, outcome states, links, subcommands, the event wire, exit codes, host-plane serve wire examples/schemas/errors, credential fd, go.mod replace targets and architecture claims all agree with the code\n'
+(( docs_ran == 14 )) || fail "the documentation contract ran only ${docs_ran} of 14 checks"
+printf '    covered: parity counts, mermaid syntax, ladder rungs, outcome states, links, subcommands, the event wire, exit codes, host-plane serve wire examples/schemas/errors, credential fd, go.mod replace targets, architecture claims and Gusset prose truth all agree with the code\n'
 
 step "Docs — SERVE_HOST_PLANE.md generated sections match the contract"
 serve_doc_tmp="$(mktemp)"
@@ -1415,6 +1415,16 @@ if ! diff -u docs/SERVE_HOST_PLANE.md "$serve_doc_tmp"; then
 fi
 rm -f "$serve_doc_tmp"
 printf '    covered: docs/SERVE_HOST_PLANE.md generated sections are byte-identical to the generator\n'
+
+step "Docs — dependency and engine blocks match code"
+if (( FIX )); then
+  (cd manvi && go run ./cmd/docgen --root .. --fix) \
+    || fail "regenerating dependency and engine doc blocks failed"
+else
+  (cd manvi && go run ./cmd/docgen --root .. --check) \
+    || fail "generated dependency and engine doc blocks differ from manvi/go.mod or verify.sh — regenerate with: ./verify.sh --fix"
+fi
+printf '    covered: generated dependency and Gusset linking blocks in README.md, CONTRIBUTING.md, docs/ARCHITECTURE.md and docs/04-visual-architecture-guide.html match manvi/go.mod and verify.sh\n'
 
 # The Go suite's mermaid check is structural: it knows the edge operators and
 # nothing else. Two diagrams shipped broken straight past it — a participant

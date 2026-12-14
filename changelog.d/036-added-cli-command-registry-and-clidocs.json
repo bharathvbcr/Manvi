@@ -1,0 +1,8 @@
+{
+  "kind": "added",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "Structured CLI command registry and deterministic `go generate` documentation for `docs/CLI_AND_CONFIGURATION.md` (`manvi/internal/clidocs` and `manvi/cmd/clidocgen`): `manvi --help` usage, subcommand dispatch, `preparesRepository()`, Manvi-owned flag definitions and the user-config allowlist now come from one table, and five marked sections of `docs/CLI_AND_CONFIGURATION.md` (CLI Command Reference, Headless Exit Codes, Flag Catalog, User-level Configuration Allowlist, Repository Auto-preparation) are generated from it with freshness and determinism contract tests. `llm.local.tool_surface` precedence over the deprecated `llm.local.core_tools_only` / `llm.local.dynamic_tools` booleans, and their fallback when it is unset, are tested; `docs/LOCAL_LLMS.md`, `README.md`, `docs/ARCHITECTURE.md` and `docs/COMPARISON.md` drift is fixed.",
+  "pr": 453
+}
