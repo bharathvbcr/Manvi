@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
+	batchbedrock "github.com/bharathvbcr/Manvi/manvi/batch/bedrock"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/bedrock"
@@ -32,6 +33,16 @@ const (
 	// dc.ReviewRecord, and optionally verifies an opt-in auto-fix patch in an
 	// isolated worktree without holding GitHub credentials.
 	OpWorkReviewPR = "work.review.pr"
+
+	// OpWorkReviewPRBatchSubmit submits an asynchronous multi-persona read-only
+	// pull request review to AWS Bedrock Batch (0.50x on-demand pricing),
+	// reserving budget and writing a durable checkpoint + sidecar metadata.
+	OpWorkReviewPRBatchSubmit = "work.review.pr.batch.submit"
+
+	// OpWorkReviewPRBatchPoll polls a previously submitted AWS Bedrock Batch PR
+	// review job, downloads and decodes output JSONL, settles or releases batch
+	// spend, cleans up S3 objects, and emits an Ed25519-signed dc.ReviewRecord.
+	OpWorkReviewPRBatchPoll = "work.review.pr.batch.poll"
 
 	defaultPRReviewRubricPath = ".devcouncil/pr_review_rubric.md"
 	defaultPRReviewRubricBody = "Evaluate correctness, security, blast radius, error handling, and adherence to repository invariants."
@@ -57,7 +68,7 @@ type PRReviewPersona struct {
 	Persona       string `json:"persona"`
 	SystemPrompt  string `json:"system_prompt,omitempty"`
 	Model         string `json:"model,omitempty"`
-	InferenceTier string `json:"inference_tier,omitempty" contract:"optional,enum=flex"`
+	InferenceTier string `json:"inference_tier,omitempty" contract:"optional,enum=flex|batch"`
 	MaxTokens     int    `json:"max_tokens,omitempty"`
 }
 
@@ -160,6 +171,10 @@ type PRReviewDeps struct {
 	SigningKey   ed25519.PrivateKey
 	// Timeout bounds one work.review.pr execution. Zero uses defaultPRReviewTimeout.
 	Timeout time.Duration
+	// BatchConfig configures the AWS Bedrock Batch worker for asynchronous
+	// work.review.pr.batch.submit / work.review.pr.batch.poll operations.
+	// When nil, batch PR review operations fail closed with E_DEPENDENCY.
+	BatchConfig *batchbedrock.Config
 }
 
 // PRReviewModule exposes host-plane multi-persona PR review (`work.review.pr`)
@@ -174,9 +189,16 @@ type PRReviewModule struct {
 	keyErr    error
 }
 
-// Configure registers work.review.pr on r.
+// Configure registers work.review.pr and the asynchronous batch PR review
+// operations on r.
 func (m *PRReviewModule) Configure(r *Router) error {
-	return r.Register(OpWorkReviewPR, m.handleReviewPR)
+	if err := r.Register(OpWorkReviewPR, m.handleReviewPR); err != nil {
+		return err
+	}
+	if err := r.Register(OpWorkReviewPRBatchSubmit, m.handleReviewPRBatchSubmit); err != nil {
+		return err
+	}
+	return r.Register(OpWorkReviewPRBatchPoll, m.handleReviewPRBatchPoll)
 }
 
 func (m *PRReviewModule) signingKey() (string, ed25519.PrivateKey, string, error) {
@@ -832,14 +854,11 @@ func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRR
 	}
 
 	model := bedrock.DefaultModel
+	// Auto-fix invokes synchronous invokeMeteredReview, so it must always run on
+	// flex tier even when the upstream PR review ran on Bedrock batch tier.
 	tier := llm.ServiceTierFlex
-	if len(params.Personas) > 0 {
-		if params.Personas[0].Model != "" {
-			model = params.Personas[0].Model
-		}
-		if params.Personas[0].InferenceTier != "" {
-			tier = params.Personas[0].InferenceTier
-		}
+	if len(params.Personas) > 0 && params.Personas[0].Model != "" {
+		model = params.Personas[0].Model
 	}
 
 	fixPrompt := fmt.Sprintf("Generate a minimal unified diff (git apply format, starting with --- a/%s and +++ b/%s) fixing ONLY this finding:\nPath: %s:%d\nFinding: %s\n\nCurrent file:\n%s\n\nReturn ONLY the unified diff.",

@@ -164,9 +164,13 @@ var contractTypes = map[string]reflect.Type{
 	"PRPlanParams":    reflect.TypeFor[PRPlanParams](),
 	"PRExecuteParams": reflect.TypeFor[PRExecuteParams](),
 	"PRCommandResult": reflect.TypeFor[PRCommandResult](),
-	// Multi-persona PR review plane: work.review.pr.
-	"PRReviewParams": reflect.TypeFor[PRReviewParams](),
-	"PRReviewResult": reflect.TypeFor[PRReviewResult](),
+	// Multi-persona PR review plane: work.review.pr, work.review.pr.batch.submit, work.review.pr.batch.poll.
+	"PRReviewParams":            reflect.TypeFor[PRReviewParams](),
+	"PRReviewResult":            reflect.TypeFor[PRReviewResult](),
+	"PRReviewBatchSubmitParams": reflect.TypeFor[PRReviewBatchSubmitParams](),
+	"PRReviewBatchSubmitResult": reflect.TypeFor[PRReviewBatchSubmitResult](),
+	"PRReviewBatchPollParams":   reflect.TypeFor[PRReviewBatchPollParams](),
+	"PRReviewBatchPollResult":   reflect.TypeFor[PRReviewBatchPollResult](),
 }
 
 // contractOpSpec binds a served operation to its parameter and result type
@@ -244,8 +248,10 @@ var contractOperations = map[string]contractOpSpec{
 	OpPRCluster:                       {Params: "PRClusterParams", Result: "PRCommandResult"},
 	OpPRPlan:                          {Params: "PRPlanParams", Result: "PRCommandResult"},
 	OpPRExecute:                       {Params: "PRExecuteParams", Result: "PRCommandResult"},
-	OpVerifyTask:                      {Params: "VerifyTaskParams", Result: "VerifyResult"},
-	OpWorkReviewPR:                    {Params: "PRReviewParams", Result: "PRReviewResult"},
+	OpVerifyTask:              {Params: "VerifyTaskParams", Result: "VerifyResult"},
+	OpWorkReviewPR:            {Params: "PRReviewParams", Result: "PRReviewResult"},
+	OpWorkReviewPRBatchSubmit: {Params: "PRReviewBatchSubmitParams", Result: "PRReviewBatchSubmitResult"},
+	OpWorkReviewPRBatchPoll:   {Params: "PRReviewBatchPollParams", Result: "PRReviewBatchPollResult"},
 }
 
 // contractErrorCodes is the canonical sorted list of all E_* wire error codes

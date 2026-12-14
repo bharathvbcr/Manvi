@@ -17,6 +17,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
+	batchbedrock "github.com/bharathvbcr/Manvi/manvi/batch/bedrock"
 	"github.com/bharathvbcr/Manvi/manvi/codingagent"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/gussetcheck"
@@ -225,14 +226,25 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 	defer func() { _ = devmapPool.Close() }()
 	forRoot := func(root string) serve.DevmapClient { return devmapPool.ForRoot(root) }
 	resolver := serveHarnessResolver(reg)
+	prReviewMod := &serve.PRReviewModule{
+		Deps: serve.PRReviewDeps{
+			VerifierBinary: toolBinary("MANVI_VERIFY_BINARY", "dcverify"),
+			Devmap:         forRoot,
+			BatchConfig:    bedrockBatchConfigFromEnv(),
+		},
+	}
+	if prReviewMod.Deps.BatchConfig != nil {
+		resumeCtx, resumeCancel := context.WithTimeout(ctx, 30*time.Second)
+		if resumed, resumeErr := prReviewMod.ResumePending(resumeCtx); resumeErr != nil {
+			_, _ = fmt.Fprintf(notes, "manvi serve: resume pending bedrock batch reviews: %v\n", resumeErr)
+		} else if len(resumed) > 0 {
+			_, _ = fmt.Fprintf(notes, "manvi serve: resumed %d pending bedrock batch review(s)\n", len(resumed))
+		}
+		resumeCancel()
+	}
 	modules := []serve.Module{
 		serve.HarnessModule{Resolver: resolver},
-		&serve.PRReviewModule{
-			Deps: serve.PRReviewDeps{
-				VerifierBinary: toolBinary("MANVI_VERIFY_BINARY", "dcverify"),
-				Devmap:         forRoot,
-			},
-		},
+		prReviewMod,
 	}
 	var client *store.Client
 	var runner *serve.EnhancementRunner
@@ -768,4 +780,29 @@ func resolveWaylodeMcpBinary() (resolved, bin string) {
 
 func isUsableMcpBinary(resolved, bin string) bool {
 	return filepath.IsAbs(resolved) && resolved != unresolvedTool(bin) && isExecutableFile(resolved)
+}
+
+func bedrockBatchConfigFromEnv() *batchbedrock.Config {
+	bucket := strings.TrimSpace(os.Getenv("MANVI_BEDROCK_BATCH_BUCKET"))
+	roleARN := strings.TrimSpace(os.Getenv("MANVI_BEDROCK_BATCH_ROLE_ARN"))
+	stateDir := strings.TrimSpace(os.Getenv("MANVI_BEDROCK_BATCH_STATE_DIR"))
+	if bucket == "" || roleARN == "" || stateDir == "" {
+		return nil
+	}
+	inPrefix := strings.TrimSpace(os.Getenv("MANVI_BEDROCK_BATCH_INPUT_PREFIX"))
+	if inPrefix == "" {
+		inPrefix = "pr-review/in"
+	}
+	outPrefix := strings.TrimSpace(os.Getenv("MANVI_BEDROCK_BATCH_OUTPUT_PREFIX"))
+	if outPrefix == "" {
+		outPrefix = "pr-review/out"
+	}
+	return &batchbedrock.Config{
+		Region:       strings.TrimSpace(os.Getenv("MANVI_BEDROCK_BATCH_REGION")),
+		Bucket:       bucket,
+		InputPrefix:  inPrefix,
+		OutputPrefix: outPrefix,
+		RoleARN:      roleARN,
+		StateDir:     stateDir,
+	}
 }
