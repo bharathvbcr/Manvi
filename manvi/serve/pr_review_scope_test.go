@@ -165,10 +165,19 @@ func TestPRBlastFromAnotherStartIsNotUsed(t *testing.T) {
 	if r := run(base[:9]); r.Status != PRDevMapImpactUsed {
 		t.Fatalf("a blast naming the asked-for start abbreviated: status %s (%s), want used", r.Status, r.Reason)
 	}
-	for got, want := range map[string]bool{base: true, base[:7]: true, base[:6]: false, "": false, strings.ToUpper(base[:9]): false} {
+	for got, want := range map[string]bool{base: true, base[:7]: true, base[:6]: false, "": false} {
 		if prSameRevision(got, base) != want {
 			t.Errorf("prSameRevision(%q, base) = %v, want %v", got, !want, want)
 		}
+	}
+	// An uppercase abbreviation is not one git prints. A fixed SHA with letters
+	// in its prefix, because the fixture's could be all digits.
+	const lettered = "abcdef0123456789abcdef0123456789abcdef01"
+	if prSameRevision(strings.ToUpper(lettered[:9]), lettered) {
+		t.Error("an uppercase abbreviation matched")
+	}
+	if !prSameRevision(lettered[:9], lettered) {
+		t.Error("the same abbreviation in lowercase did not match")
 	}
 }
 
@@ -309,5 +318,42 @@ func TestPRCheckoutCheckIsBoundedByItsDeadline(t *testing.T) {
 	}
 	if clean {
 		t.Fatal("a check that could not finish reported the checkout clean")
+	}
+}
+
+// An incremental review that skips no file still reads only the new hunks of
+// the files it re-reads: a.go's first change, reviewed earlier, is not in this
+// run's diff. It cannot sign the PR clean on its own.
+func TestPRReviewIncrementalWithNoSkippedFileIsNotCalledClean(t *testing.T) {
+	root, base, _, head2 := makeTestGitRepo(t)
+	a := "package main\n\nfunc A() int { return 10 }\n\n// A2 was added after the last review.\nfunc A2() int { return 11 }\n"
+	if err := os.WriteFile(filepath.Join(root, "a.go"), []byte(a), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "b.go"), []byte("package main\n\nfunc B() int { return 21 }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, root, "commit", "-qam", "touch both again")
+	head3 := gitIn(t, root, "rev-parse", "HEAD")
+
+	res := reviewResult(t, PRReviewParams{CheckoutPath: root, BaseSHA: base, HeadSHA: head3, LastReviewedSHA: head2})
+	if len(res.FilesSkipped) != 0 || res.Attestation == nil || res.Attestation.IncrementalFromSHA != head2 {
+		t.Fatalf("scope = skipped %v, attestation %+v; want incremental from %s skipping nothing", res.FilesSkipped, res.Attestation, head2)
+	}
+	if res.Verdict == nil || res.Verdict.Recommendation == PRVerdictNoConcerns || !slices.ContainsFunc(res.Verdict.DecidedBy, func(s string) bool { return strings.Contains(s, "incremental review") }) {
+		t.Fatalf("verdict = %+v, want needs_review naming the incremental scope", res.Verdict)
+	}
+}
+
+// A last review at the PR base is no delta: the whole PR is the diff, so the
+// run is a full review and is not labelled incremental.
+func TestPRReviewFromTheBaseIsAFullReview(t *testing.T) {
+	root, base, _, head2 := makeTestGitRepo(t)
+	res := reviewResult(t, PRReviewParams{CheckoutPath: root, BaseSHA: base, HeadSHA: head2, LastReviewedSHA: base})
+	if res.Attestation == nil || res.Attestation.IncrementalFromSHA != "" || len(res.FilesSkipped) != 0 {
+		t.Fatalf("attestation %+v, skipped %v; want a full review", res.Attestation, res.FilesSkipped)
+	}
+	if res.Verdict != nil && slices.ContainsFunc(res.Verdict.DecidedBy, func(s string) bool { return strings.Contains(s, "incremental review") }) {
+		t.Fatalf("verdict %+v names an incremental scope", res.Verdict)
 	}
 }

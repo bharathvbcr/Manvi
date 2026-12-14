@@ -243,7 +243,7 @@ func writePRGateSection(b *strings.Builder, r prgate.Report) {
 // review left out because they did not change since the last review. This run
 // did not read them and cannot see what the earlier review found in them, so
 // it cannot say the pull request as a whole has no concerns.
-func prVerdict(gate prgate.Report, completed, total int, findings []dc.ReviewFinding, filesOmitted int, unanchored []string, reviewersAtCap, filesSkipped int) PRReviewVerdict {
+func prVerdict(gate prgate.Report, completed, total int, findings []dc.ReviewFinding, filesOmitted int, unanchored []string, reviewersAtCap int, incrementalFrom string, filesSkipped int) PRReviewVerdict {
 	rank := map[string]int{PRVerdictNoConcerns: 0, PRVerdictNeedsReview: 1, PRVerdictChangesRequired: 2}
 	v := PRReviewVerdict{Recommendation: PRVerdictNoConcerns, DecidedBy: []string{}}
 	raise := func(to, why string) {
@@ -291,8 +291,15 @@ func prVerdict(gate prgate.Report, completed, total int, findings []dc.ReviewFin
 	if filesOmitted > 0 {
 		raise(PRVerdictNeedsReview, fmt.Sprintf("%d changed file(s) were not shown to the reviewers", filesOmitted))
 	}
-	if filesSkipped > 0 {
-		raise(PRVerdictNeedsReview, fmt.Sprintf("incremental review: %d changed file(s) were reviewed earlier and not re-read; combine with that review", filesSkipped))
+	// An incremental review reads only what changed since the last review: the
+	// files it skipped, and the earlier hunks of the files it did re-read, rest
+	// on that review. It can add findings; it cannot sign the PR clean alone.
+	if incrementalFrom != "" {
+		why := "incremental review since " + incrementalFrom + ": earlier changes were not re-read"
+		if filesSkipped > 0 {
+			why += fmt.Sprintf(", including %d whole file(s)", filesSkipped)
+		}
+		raise(PRVerdictNeedsReview, why+"; combine with that review")
 	}
 	if reviewersAtCap > 0 {
 		raise(PRVerdictNeedsReview, fmt.Sprintf("%d reviewer(s) reached the findings cap, so findings may be missing", reviewersAtCap))

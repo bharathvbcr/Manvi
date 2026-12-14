@@ -177,33 +177,33 @@ func TestPRReviewGateFlagsAttributesThePullRequestAdds(t *testing.T) {
 
 func TestPRVerdictDeterministicFactsSetAFloor(t *testing.T) {
 	clean := prgate.Report{Outcome: prgate.OutcomeSuccess}
-	if v := prVerdict(clean, 2, 2, nil, 0, nil, 0, 0); v.Recommendation != PRVerdictNoConcerns || len(v.DecidedBy) != 0 {
+	if v := prVerdict(clean, 2, 2, nil, 0, nil, 0, "", 0); v.Recommendation != PRVerdictNoConcerns || len(v.DecidedBy) != 0 {
 		t.Fatalf("clean = %+v", v)
 	}
 	failed := prgate.Report{Outcome: prgate.OutcomeFailure}
 	failed.Summary.BlockingFindings = 1
-	if v := prVerdict(failed, 2, 2, nil, 0, nil, 0, 0); v.Recommendation != PRVerdictChangesRequired {
+	if v := prVerdict(failed, 2, 2, nil, 0, nil, 0, "", 0); v.Recommendation != PRVerdictChangesRequired {
 		t.Fatalf("a failed gate was lifted by clean reviewers: %+v", v)
 	}
 	cases := map[string]PRReviewVerdict{
-		"gate error":        prVerdict(prgate.Report{Outcome: prgate.OutcomeError}, 2, 2, nil, 0, nil, 0, 0),
-		"reviewer failed":   prVerdict(clean, 1, 2, nil, 0, nil, 0, 0),
-		"files not shown":   prVerdict(clean, 2, 2, nil, 3, nil, 0, 0),
-		"sensitive path":    prVerdict(prgate.Report{Outcome: prgate.OutcomeSuccess, SensitivePaths: []string{".gitattributes"}}, 2, 2, nil, 0, nil, 0, 0),
-		"major finding":     prVerdict(clean, 2, 2, []dc.ReviewFinding{{Severity: dc.SeverityMajor}}, 0, nil, 0, 0),
-		"degraded checking": prVerdict(prgate.Report{Outcome: prgate.OutcomeSuccess, Degraded: []prgate.DegradedItem{{Code: "x"}}}, 2, 2, nil, 0, nil, 0, 0),
-		"lockfile changed":  prVerdict(prgate.Report{Outcome: prgate.OutcomeSuccess, DependencyPaths: []string{"go.sum"}}, 2, 2, nil, 0, nil, 0, 0),
+		"gate error":        prVerdict(prgate.Report{Outcome: prgate.OutcomeError}, 2, 2, nil, 0, nil, 0, "", 0),
+		"reviewer failed":   prVerdict(clean, 1, 2, nil, 0, nil, 0, "", 0),
+		"files not shown":   prVerdict(clean, 2, 2, nil, 3, nil, 0, "", 0),
+		"sensitive path":    prVerdict(prgate.Report{Outcome: prgate.OutcomeSuccess, SensitivePaths: []string{".gitattributes"}}, 2, 2, nil, 0, nil, 0, "", 0),
+		"major finding":     prVerdict(clean, 2, 2, []dc.ReviewFinding{{Severity: dc.SeverityMajor}}, 0, nil, 0, "", 0),
+		"degraded checking": prVerdict(prgate.Report{Outcome: prgate.OutcomeSuccess, Degraded: []prgate.DegradedItem{{Code: "x"}}}, 2, 2, nil, 0, nil, 0, "", 0),
+		"lockfile changed":  prVerdict(prgate.Report{Outcome: prgate.OutcomeSuccess, DependencyPaths: []string{"go.sum"}}, 2, 2, nil, 0, nil, 0, "", 0),
 		// A reviewer that filled the cap may have held findings back.
-		"reviewer at cap": prVerdict(clean, 2, 2, nil, 0, nil, 1, 0),
+		"reviewer at cap": prVerdict(clean, 2, 2, nil, 0, nil, 1, "", 0),
 		// The gate passed, but its advisory findings are still findings.
-		"advisory findings": prVerdict(prgate.Report{Outcome: prgate.OutcomeSuccess, Summary: prgate.SummaryCounts{AdvisoryFindings: 2}}, 2, 2, nil, 0, nil, 0, 0),
+		"advisory findings": prVerdict(prgate.Report{Outcome: prgate.OutcomeSuccess, Summary: prgate.SummaryCounts{AdvisoryFindings: 2}}, 2, 2, nil, 0, nil, 0, "", 0),
 	}
 	for name, v := range cases {
 		if v.Recommendation != PRVerdictNeedsReview || len(v.DecidedBy) == 0 {
 			t.Errorf("%s: %+v, want needs_review with a reason", name, v)
 		}
 	}
-	if v := prVerdict(clean, 2, 2, []dc.ReviewFinding{{Severity: dc.SeverityBlocker}}, 0, nil, 0, 0); v.Recommendation != PRVerdictChangesRequired {
+	if v := prVerdict(clean, 2, 2, []dc.ReviewFinding{{Severity: dc.SeverityBlocker}}, 0, nil, 0, "", 0); v.Recommendation != PRVerdictChangesRequired {
 		t.Fatalf("blocker = %+v", v)
 	}
 }

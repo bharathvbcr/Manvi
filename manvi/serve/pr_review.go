@@ -751,7 +751,7 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 		return nil, &Error{Code: ErrInternal, Message: fmt.Sprintf("validate review record: %v", err)}
 	}
 
-	verdict := prVerdict(gate, completedCount, len(personas), recordFindings, prReviewIncomplete(diffScope.FilesOmitted), unanchored, reviewersAtCap, len(diffScope.FilesSkipped))
+	verdict := prVerdict(gate, completedCount, len(personas), recordFindings, prReviewIncomplete(diffScope.FilesOmitted), unanchored, reviewersAtCap, diffScope.IncrementalFromSHA, len(diffScope.FilesSkipped))
 	gateDigest, err := prGateDigest(gate)
 	if err != nil {
 		return nil, &Error{Code: ErrInternal, Message: err.Error()}
@@ -879,7 +879,8 @@ func buildPRDiffScope(ctx context.Context, root, baseSHA, headSHA, lastReviewedS
 	// brought back into scope around it.
 	deltaSet := make(map[string]bool, len(allFiles))
 
-	if lastReviewedSHA != "" && lastReviewedSHA != headSHA {
+	// A last review at the base is no delta at all: the whole PR is shown.
+	if lastReviewedSHA != "" && lastReviewedSHA != headSHA && lastReviewedSHA != baseSHA {
 		if _, verifyErr := scanGit(ctx, root, "cat-file", "-e", lastReviewedSHA+"^{commit}"); verifyErr == nil {
 			deltaFiles, deltaErr := gitChangedFiles(ctx, root, lastReviewedSHA, headSHA)
 			// A delta with no changed file (a rebase onto the same tree, say)
