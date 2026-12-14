@@ -762,13 +762,24 @@ def stats_report(runs, allow_drift=False, coverage_trials=5000,
         # is never printed without the fact beside it.
         n_unserved = sum(1 for r in cell["rows"] if is_unserved_episode(r))
         usable = usable_rows(cell["rows"])
+        n_cell_rows = len(cell["rows"])
+        cell_prompt_tokens = sum(r.get("prompt_tokens", 0) or 0 for r in cell["rows"])
+        cell_tool_calls = sum(r.get("tool_calls", 0) or 0 for r in cell["rows"])
+        cell_tool_errors = sum(r.get("tool_errors", 0) or 0 for r in cell["rows"])
+        cell_infra_errors = sum(r.get("infra_errors", 0) or 0 for r in cell["rows"])
         report["cells"][f"{model}|{cfg}"] = {
             "role": role_of(model),
             "n_repeats": len(xs),
-            "n": len(cell["rows"]),
+            "n": n_cell_rows,
             "n_usable": len(usable),
             "n_starved": n_starved,
             "n_unserved": n_unserved,
+            "prompt_tokens": cell_prompt_tokens,
+            "tool_calls": cell_tool_calls,
+            "tool_errors": cell_tool_errors,
+            "infra_errors": cell_infra_errors,
+            "tool_error_rate_per_episode": (cell_tool_errors / n_cell_rows) if n_cell_rows else None,
+            "tool_error_rate_per_call": (cell_tool_errors / cell_tool_calls) if cell_tool_calls else None,
             "rates": rates,
             "mean": ci[0], "lo": ci[1], "hi": ci[2],
         }
@@ -1044,10 +1055,13 @@ def main():
         print(line)
     print("-" * (24 + w * len(labels)))
     for key, fmt in (("pass_rate", "{:.1f}%"), ("wall_s", "{:.0f}s"),
-                     ("output_tokens", "{:,}")):
+                     ("prompt_tokens", "{:,}"), ("output_tokens", "{:,}"),
+                     ("tool_errors", "{:,}")):
         line = f"{key:<24}"
         for r in runs:
             v = r.get(key)
+            if v is None and key in ("prompt_tokens", "tool_errors"):
+                v = sum(row.get(key, 0) or 0 for row in r.get("rows", []))
             line += f"{(fmt.format(v) if isinstance(v, (int, float)) else 'n/a'):<{w}}"
         print(line)
     print()
