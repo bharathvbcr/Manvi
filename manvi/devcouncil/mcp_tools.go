@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -761,13 +762,15 @@ func (r *Registry) mcpCallTool(ctx context.Context, call tools.Call) tools.Resul
 	// fail locally without triggering approval prompts. A live connection's own
 	// listing is authoritative; the registry's index of completed listings
 	// covers a server that is not currently connected.
+	var inputSchema json.RawMessage
 	if tool, ok := mgr.CachedTool(args.ServerName, args.ToolName); ok && len(tool.InputSchema) > 0 {
-		if err := mcp.ValidateToolArguments(tool.InputSchema, toolArgs); err != nil {
-			return tools.Errorf("invalid arguments for %s/%s: %v", args.ServerName, args.ToolName, err)
-		}
+		inputSchema = tool.InputSchema
 	} else if cached, ok := r.lookupMCPTool(args.ServerName, args.ToolName); ok {
-		if err := validateMCPArguments(cached.InputSchema, toolArgs); err != nil {
-			return tools.Errorf("invalid arguments for MCP tool %s/%s: %v", args.ServerName, args.ToolName, err)
+		inputSchema = cached.InputSchema
+	}
+	if len(inputSchema) > 0 {
+		if err := mcp.ValidateToolArguments(inputSchema, toolArgs); err != nil {
+			return tools.Errorf("invalid arguments for %s/%s: %v", args.ServerName, args.ToolName, err)
 		}
 	}
 
@@ -884,7 +887,7 @@ func renderMCPResult(res *mcp.CallToolResult) (text string, truncated string) {
 		}
 	}
 
-	if !cut {
+	if !cut && !structuredContentMatchesText(res.StructuredContent, blocks) {
 		if structured := renderMCPStructuredContent(res.StructuredContent); structured != "" {
 			appendPart(structured)
 		}
@@ -995,6 +998,54 @@ func renderMCPResourceLink(block mcp.ContentBlock) string {
 	}
 	b.WriteByte(']')
 	return b.String()
+}
+
+func structuredContentMatchesText(raw json.RawMessage, blocks []mcp.ContentBlock) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return false
+	}
+	var compactStructured bytes.Buffer
+	if json.Compact(&compactStructured, trimmed) != nil {
+		return false
+	}
+
+	var (
+		parsedStructured any
+		parsedReady      bool
+		parsedOK         bool
+	)
+	for _, block := range blocks {
+		if block.Type != "text" && (block.Type != "" || block.Text == "") {
+			continue
+		}
+		textTrimmed := bytes.TrimSpace([]byte(block.Text))
+		if len(textTrimmed) == 0 {
+			continue
+		}
+		var compactText bytes.Buffer
+		if json.Compact(&compactText, textTrimmed) != nil {
+			continue
+		}
+		if bytes.Equal(compactText.Bytes(), compactStructured.Bytes()) {
+			return true
+		}
+		if !parsedReady {
+			parsedReady = true
+			parsedOK = json.Unmarshal(compactStructured.Bytes(), &parsedStructured) == nil
+		}
+		if !parsedOK {
+			continue
+		}
+		var parsedText any
+		if json.Unmarshal(compactText.Bytes(), &parsedText) != nil {
+			continue
+		}
+		if reflect.DeepEqual(parsedText, parsedStructured) {
+			return true
+		}
+	}
+	return false
 }
 
 func renderMCPStructuredContent(raw json.RawMessage) string {
