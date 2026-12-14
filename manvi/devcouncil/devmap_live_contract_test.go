@@ -72,6 +72,14 @@ func runLiveGit(ctx context.Context, t *testing.T, dir string, args ...string) {
 	defer cancel()
 	cmd := exec.CommandContext(runCtx, "git", args...) //nolint:gosec // G204: fixed git command on isolated test fixture
 	cmd.Dir = dir
+	// The fixture's own identity, as initCommittedGitRepo sets for the first
+	// commit: a runner with no global user.name/user.email refuses the commit.
+	cmd.Env = append(os.Environ(),
+		"GIT_AUTHOR_NAME=Test",
+		"GIT_AUTHOR_EMAIL=test@example.com",
+		"GIT_COMMITTER_NAME=Test",
+		"GIT_COMMITTER_EMAIL=test@example.com",
+	)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("git %s failed: %v\n%s", strings.Join(args, " "), err, out)

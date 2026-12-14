@@ -194,7 +194,7 @@ func buildMCP(reg *flags.Registry, root string) (*mcp.Manager, error) {
 	// its ctx; servers connect lazily, later, on their own contexts. The three
 	// callers that reach here holding a ctx say so with a nolint:contextcheck
 	// that is only true while that stays the case.
-	if err := mgr.Discover(context.Background(), mcp.ConfigSource{
+	if err := mgr.Discover(context.Background(), mcp.ConfigSource{ //nolint:gocritic // mcp.Manager.Discover reads local config only and never inspects ctx
 		Path:     path,
 		Declared: pathOrigin != flags.OriginDefault,
 	}); err != nil {

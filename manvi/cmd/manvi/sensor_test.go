@@ -304,6 +304,32 @@ func TestSensorBouncesATruncatedAnswer(t *testing.T) {
 	}
 }
 
+func TestSensorTruncatedEmptyUsesEmptyAwarePrompt(t *testing.T) {
+	v := &fakeVerifier{}
+	s, log := newSensor(t, v)
+
+	e := &agent.TurnStopping{Turn: 1, Truncated: true, Empty: true}
+	if err := s.check(context.Background(), e); err != nil {
+		t.Fatal(err)
+	}
+	if e.Verdict != agent.SensorFailed {
+		t.Fatalf("verdict = %q, want failed", e.Verdict)
+	}
+	if !e.Unexamined {
+		t.Fatal("expected Unexamined = true on truncated empty turn")
+	}
+	if e.Inject != agent.EmptyBouncePrompt(true) {
+		t.Fatalf("inject = %q, want %q", e.Inject, agent.EmptyBouncePrompt(true))
+	}
+	if strings.Contains(e.Inject, "Do not restate what you already said") {
+		t.Fatalf("truncated empty prompt must not refer to missing visible text: %q", e.Inject)
+	}
+	got := reports(t, log)
+	if len(got) != 1 || got[0].Source != "empty output cap" {
+		t.Fatalf("reports = %+v, want one empty output cap report", got)
+	}
+}
+
 // A non-truncated reasoning-only (empty) response bounces once with a prompt
 // asking for a visible answer or tool call, records a distinct VerifyReport,
 // and does not re-bounce on Bounce >= 1.

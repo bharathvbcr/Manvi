@@ -1179,7 +1179,7 @@ func localReadiness(ctx context.Context, reg *flags.Registry) readiness {
 	resolver := credentials.NewResolver()
 	resolve := func() (credentials.Secret, error) { return resolver.Resolve(local.Name) }
 
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 
 	// A pinned address is asked through Scan rather than surveyed directly, so
@@ -1192,7 +1192,7 @@ func localReadiness(ctx context.Context, reg *flags.Registry) readiness {
 	if pinned {
 		opts.Endpoints = []local.Endpoint{{BaseURL: declared, Named: true}}
 	}
-	return localReadinessOf(local.Scan(ctx, opts), declared, origin, pinned)
+	return localReadinessOf(local.Scan(probeCtx, opts), declared, origin, pinned)
 }
 
 // localReadinessOf judges what a scan found, apart from the scan so the

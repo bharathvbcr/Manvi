@@ -95,9 +95,15 @@ case "$1" in
         exit 0 ;;
       *TestParityCounts*)
         [ "\${GO_DOCS:-ok}" = 127 ] && exit 127
-        n=8; [ "\${GO_DOCS:-ok}" = few ] && n=3
+        n=9; [ "\${GO_DOCS:-ok}" = few ] && n=3
         for i in $(seq 1 $n); do echo "--- PASS: TestDoc$i"; done
         [ "\${GO_DOCS:-ok}" = fail ] && { echo "--- FAIL: TestDocX"; exit 1; }
+        exit 0 ;;
+      *TestServeHostPlaneDocMatchesGenerator*)
+        [ "\${GO_SERVE_DOC:-ok}" = 127 ] && exit 127
+        [ "\${GO_SERVE_DOC:-ok}" = fail ] && { echo "--- FAIL: TestServeHostPlaneDocMatchesGenerator"; exit 1; }
+        body="# Serve host plane (generated)"; [ "\${GO_SERVE_DOC:-ok}" = differ ] && body="# Serve host plane (drifted)"
+        printf '%s\n' "$body" > "$MANVI_SERVE_DOCS_OUT"
         exit 0 ;;
     esac
     exit 0 ;;
@@ -186,6 +192,8 @@ function runGate(segments, tools, env = {}) {
   mkdirSync(path.join(base, "DevCouncil", "backend", "go_orchestrator", "gate"), { recursive: true });
   symlinkSync(SCRIPTS, path.join(root, "scripts"));
   writeFileSync(path.join(root, "manvi", ".golangci-debt.counts"), "gosec 255\nnoctx 21\n");
+  mkdirSync(path.join(root, "docs"), { recursive: true });
+  writeFileSync(path.join(root, "docs", "SERVE_HOST_PLANE.md"), "# Serve host plane (generated)\n");
   mkdirSync(path.join(base, "DevCouncil", "rust", "gusset-engine"), { recursive: true });
   const engine = path.join(base, "DevCouncil", "rust", "gusset-engine", "cgo-env.sh");
   writeFileSync(engine, ENGINE_STUB);
@@ -344,6 +352,9 @@ for (const [env, desc] of [
   [{ GO_DOCS: "127" }, "the documentation contract cannot run"],
   [{ GO_DOCS: "fail" }, "a documentation contract test fails"],
   [{ GO_DOCS: "few" }, "the documentation contract runs fewer checks than it declares"],
+  [{ GO_SERVE_DOC: "127" }, "the SERVE_HOST_PLANE.md generator cannot run"],
+  [{ GO_SERVE_DOC: "fail" }, "the SERVE_HOST_PLANE.md generator fails"],
+  [{ GO_SERVE_DOC: "differ" }, "docs/SERVE_HOST_PLANE.md differs from the generator"],
 ]) {
   test(`counted gate: ${desc}`, () => {
     const run = runGate([SEGMENTS.commandgate], ["go"], env);

@@ -623,6 +623,11 @@ func (v *AgentView) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, sp
 		v.Focus = CtxPrompt
 	}
 
+	// A card whose caller has gone is retired before it can be drawn, and what
+	// the operator sees from here on is the layout that follows.
+	v.retireWithdrawn()
+	v.retiredSincePaint = false
+
 	// A run that is not strict says so on a row of its own, directly above
 	// where the operator types: it is the one statement on screen that changes
 	// what every result above it means, and it is never folded into the row of
@@ -635,123 +640,185 @@ func (v *AgentView) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, sp
 		room--
 	}
 
-	// The composer, sized to its content, from the bottom up.
-	promptH := v.promptHeight(area.W) + 2 // frame
-	if promptH > room/2 {
-		promptH = room / 2
-	}
-	if promptH < 3 {
-		promptH = 3
-	}
-	if promptH > room {
-		promptH = max(room, 0)
-	}
-	area, promptRect := area.SplitBottom(promptH)
-
-	if !strict {
-		var banner render.Rect
-		area, banner = area.SplitBottom(1)
-		DrawStrictBanner(b, banner, th, v.Status)
-	}
-
-	// Queued follow-ups sit directly above the composer, where they explain why
-	// typing while busy did not send.
-	if len(v.queued) > 0 && area.H > 4 {
-		var queue render.Rect
-		h := len(v.queued)
-		if h > 3 {
-			h = 3
-		}
-		area, queue = area.SplitBottom(h + 1)
-		v.drawQueue(b, queue, th)
-	}
-
-	// A card whose caller has gone is retired before it can be drawn, and what
-	// the operator sees from here on is the layout that follows.
-	v.retireWithdrawn()
-	v.retiredSincePaint = false
-
-	// spaced records that a blank row already separates the composer's stack
-	// from the transcript above it.
-	spaced := false
-
-	// The working row, between the transcript and whatever is typed under it.
-	// An approval card takes its place: the turn is then waiting on the
-	// operator, and the card says so itself.
-	if v.Status.Busy && v.approval == nil && area.H > 4 {
-		var working render.Rect
-		area, working = area.SplitBottom(1)
-		st := v.Status
-		st.BusyLabel = v.activity()
-		DrawActivity(b, working, th, st, tick, fxOn)
-		// When the Inspector Drawer is not visible (closed or hidden because the
-		// terminal is narrower than inspectorMinWidth) and stacked mode is active,
-		// regenerate the active thinking trace in one compact line directly
-		// above the working row so it never floods the transcript.
-		if drawerRect.Empty() && v.Scroll.StackWork && area.H > 6 {
-			if thought := v.liveThoughtPreview(); thought != "" {
-				var thinkRow render.Rect
-				area, thinkRow = area.SplitBottom(1)
-				b.Fill(thinkRow, ' ', th.Base())
-				render.Styled("  "+th.Glyphs().Thought+" ", th.Subtle()).
-					Append(thought, th.Subtle().With(render.Italic)).
-					Truncate(thinkRow.W).Draw(b, thinkRow.X, thinkRow.Y)
-			}
-		}
-		if area.H > 8 {
-			// A blank row above it, where there is the height: the row is the
-			// state of the turn, not the last line of what the turn printed.
-			var spacer render.Rect
-			area, spacer = area.SplitBottom(1)
-			b.Fill(spacer, ' ', th.Base())
-			spaced = true
-		}
-	}
-	// A blank row between what sits on the composer — its banner, queued
-	// follow-ups, the working row — and everything above, where there is the
-	// height: the last line of the transcript is not the first line of what
-	// the operator is typing. The working row sets its own spacer, and two
-	// blank rows would read as a section break.
-	if !spaced && area.H > composerGapMinRows {
-		var gap render.Rect
-		area, gap = area.SplitBottom(1)
-		b.Fill(gap, ' ', th.Base())
-	}
-
-	// A blocking approval takes the space above the composer. It is drawn last
-	// in the stack so nothing can overlap it.
+	var promptRect render.Rect
 	var caret render.Rect
-	shortApprovalInPrompt := false
-	if v.approval != nil && area.H > 6 {
+	fallbackInFooter := false
+
+	if v.approval != nil {
 		v.approval.Index = 1
 		v.approval.Total = 1 + v.PendingApprovals()
-		h := v.approval.Height(th, area.W)
-		if h > area.H-2 {
-			h = area.H - 2
+
+		// When an approval is active and vertical space is tight, reclaim
+		// composer, queued follow-ups, and spacer gap so the blocking card
+		// remains visible and answerable.
+		promptH := v.promptHeight(area.W) + 2 // frame
+		if promptH > room/2 {
+			promptH = room / 2
 		}
-		var card render.Rect
-		area, card = area.SplitBottom(h)
-		caret = v.approval.Draw(b, card, th, tick, fxOn)
-	} else if v.approval != nil {
-		// Too small to draw the boxed card: disarm and clear hit-test rects so
-		// hidden controls cannot answer keys or clicks, and render a visible
-		// compact pending-approval strip with recovery guidance.
-		v.approval.cardRect = render.Rect{}
-		v.approval.bodyRect = render.Rect{}
-		v.approval.optionRows = v.approval.optionRows[:0]
-		v.approval.reasonRect = render.Rect{}
-		v.approval.controlsClipped = true
-		v.approval.subjectEndPainted = false
-		v.approval.leave()
-		if area.H >= 1 {
-			var strip render.Rect
-			area, strip = area.SplitBottom(1)
-			v.drawCompactApprovalStrip(b, strip, th)
-		} else if !promptRect.Empty() {
-			v.drawCompactApprovalStrip(b, render.Rect{X: promptRect.X, Y: promptRect.Y, W: promptRect.W, H: 1}, th)
+		if promptH < 3 {
+			promptH = 3
+		}
+		if promptH > room {
+			promptH = max(room, 0)
+		}
+
+		switch {
+		case area.H < 3:
+			// Fewer than 3 rows above the status strip: disarm and clear hit
+			// targets, and render a 1-row visible fallback notice with Esc live.
 			v.promptRect = render.Rect{}
 			v.Prompt.ResetViewport()
-			shortApprovalInPrompt = true
+			v.approval.drawn = true
+			v.approval.fallbackShown = true
+			v.approval.cardRect = render.Rect{}
+			v.approval.bodyRect = render.Rect{}
+			v.approval.optionRows = v.approval.optionRows[:0]
+			v.approval.reasonRect = render.Rect{}
+			v.approval.reason.ResetViewport()
+			v.approval.controlsClipped = true
+			v.approval.subjectEndPainted = false
+			v.approval.leave()
+			if area.H >= 1 {
+				var strip render.Rect
+				area, strip = area.SplitBottom(1)
+				v.drawCompactApprovalStrip(b, strip, th)
+			} else if !footer.Empty() {
+				v.drawCompactApprovalStrip(b, footer, th)
+				fallbackInFooter = true
+			}
+		case area.H <= 6:
+			// 3 to 6 rows above the status strip: reclaim composer, queue, and
+			// spacer gap, then draw ApprovalCard in compact chrome.
+			v.promptRect = render.Rect{}
+			v.Prompt.ResetViewport()
+			if !strict && area.H >= 5 {
+				var banner render.Rect
+				area, banner = area.SplitBottom(1)
+				DrawStrictBanner(b, banner, th, v.Status)
+			}
+			h := v.approval.Height(th, area.W)
+			if h > area.H {
+				h = area.H
+			}
+			var card render.Rect
+			area, card = area.SplitBottom(h)
+			caret = v.approval.Draw(b, card, th, tick, fxOn)
+		default:
+			// 7+ rows above the status strip: keep composer only when at least
+			// 7 rows remain for the boxed approval card (and transcript).
+			if promptH > 0 && room-promptH >= 7 {
+				area, promptRect = area.SplitBottom(promptH)
+			} else {
+				v.promptRect = render.Rect{}
+				v.Prompt.ResetViewport()
+			}
+			if !strict && area.H > 3 {
+				var banner render.Rect
+				area, banner = area.SplitBottom(1)
+				DrawStrictBanner(b, banner, th, v.Status)
+			}
+			if len(v.queued) > 0 {
+				qh := min(len(v.queued), 3) + 1
+				if area.H-qh >= 9 {
+					var queue render.Rect
+					area, queue = area.SplitBottom(qh)
+					v.drawQueue(b, queue, th)
+				}
+			}
+			if area.H > composerGapMinRows {
+				var gap render.Rect
+				area, gap = area.SplitBottom(1)
+				b.Fill(gap, ' ', th.Base())
+			}
+			h := v.approval.Height(th, area.W)
+			if area.H >= 9 && h > area.H-2 {
+				h = area.H - 2
+			} else if area.H >= 7 && h > area.H-1 {
+				h = area.H - 1
+			} else if h > area.H {
+				h = area.H
+			}
+			var card render.Rect
+			area, card = area.SplitBottom(h)
+			caret = v.approval.Draw(b, card, th, tick, fxOn)
+		}
+	} else {
+		// The composer, sized to its content, from the bottom up.
+		promptH := v.promptHeight(area.W) + 2 // frame
+		if promptH > room/2 {
+			promptH = room / 2
+		}
+		if promptH < 3 {
+			promptH = 3
+		}
+		if promptH > room {
+			promptH = max(room, 0)
+		}
+		area, promptRect = area.SplitBottom(promptH)
+
+		if !strict {
+			var banner render.Rect
+			area, banner = area.SplitBottom(1)
+			DrawStrictBanner(b, banner, th, v.Status)
+		}
+
+		// Queued follow-ups sit directly above the composer, where they explain why
+		// typing while busy did not send.
+		if len(v.queued) > 0 && area.H > 4 {
+			var queue render.Rect
+			h := len(v.queued)
+			if h > 3 {
+				h = 3
+			}
+			area, queue = area.SplitBottom(h + 1)
+			v.drawQueue(b, queue, th)
+		}
+
+		// spaced records that a blank row already separates the composer's stack
+		// from the transcript above it.
+		spaced := false
+
+		// The working row, between the transcript and whatever is typed under it.
+		// An approval card takes its place: the turn is then waiting on the
+		// operator, and the card says so itself.
+		if v.Status.Busy && area.H > 4 {
+			var working render.Rect
+			area, working = area.SplitBottom(1)
+			st := v.Status
+			st.BusyLabel = v.activity()
+			DrawActivity(b, working, th, st, tick, fxOn)
+			// When the Inspector Drawer is not visible (closed or hidden because the
+			// terminal is narrower than inspectorMinWidth) and stacked mode is active,
+			// regenerate the active thinking trace in one compact line directly
+			// above the working row so it never floods the transcript.
+			if drawerRect.Empty() && v.Scroll.StackWork && area.H > 6 {
+				if thought := v.liveThoughtPreview(); thought != "" {
+					var thinkRow render.Rect
+					area, thinkRow = area.SplitBottom(1)
+					b.Fill(thinkRow, ' ', th.Base())
+					render.Styled("  "+th.Glyphs().Thought+" ", th.Subtle()).
+						Append(thought, th.Subtle().With(render.Italic)).
+						Truncate(thinkRow.W).Draw(b, thinkRow.X, thinkRow.Y)
+				}
+			}
+			if area.H > 8 {
+				// A blank row above it, where there is the height: the row is the
+				// state of the turn, not the last line of what the turn printed.
+				var spacer render.Rect
+				area, spacer = area.SplitBottom(1)
+				b.Fill(spacer, ' ', th.Base())
+				spaced = true
+			}
+		}
+		// A blank row between what sits on the composer — its banner, queued
+		// follow-ups, the working row — and everything above, where there is the
+		// height: the last line of the transcript is not the first line of what
+		// the operator is typing. The working row sets its own spacer, and two
+		// blank rows would read as a section break.
+		if !spaced && area.H > composerGapMinRows {
+			var gap render.Rect
+			area, gap = area.SplitBottom(1)
+			b.Fill(gap, ' ', th.Base())
 		}
 	}
 
@@ -781,7 +848,7 @@ func (v *AgentView) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, sp
 		v.Inspector.Draw(b, drawerRect, th, v, v.Focus == CtxInspector)
 	}
 
-	if !shortApprovalInPrompt {
+	if !promptRect.Empty() {
 		promptCaret := v.drawPrompt(b, promptRect, th, tick, fxOn)
 		if v.approval == nil {
 			caret = promptCaret
@@ -803,7 +870,10 @@ func (v *AgentView) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, sp
 		extra = append(extra, v.Scroll.SearchStatus()+" (n/N)")
 	}
 	v.Status.Multiline = v.Prompt.Multiline
-	DrawFooter(b, footer, th, v.Status, ctx, tick, spark, fxOn, extra...)
+	v.Status.ApprovalHasDiff = v.approval != nil && v.approval.Request.Diff != ""
+	if !fallbackInFooter {
+		DrawFooter(b, footer, th, v.Status, ctx, tick, spark, fxOn, extra...)
+	}
 	return caret
 }
 
@@ -876,6 +946,13 @@ func (v *AgentView) drawCompactApprovalStrip(b *render.Buffer, r render.Rect, th
 			text += " (" + v.approval.Request.Rule + ")"
 		}
 		text += " — resize taller to review, or press esc to deny "
+	}
+	// The strict banner has no row of its own at this height, and the strip
+	// can sit where the status strip would be. Ported from PR #389's fallback
+	// strip: the one statement that changes what an approval means is not
+	// dropped because the terminal is short.
+	if strict, why := v.Status.StrictSummary(); !strict {
+		text += "· " + g.Warn + " not a strict run: " + why + " "
 	}
 	render.Styled(text, st).Truncate(r.W).Draw(b, r.X, r.Y)
 }

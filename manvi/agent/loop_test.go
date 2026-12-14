@@ -1367,9 +1367,8 @@ func reasoningOnlyTurn(text string) replay.Turn {
 // The harness cannot fix the server's stop reason, but it does not need it:
 // whether an answer arrived is something it can see for itself.
 func TestATurnThatEndsWithNoAnswerIsNotASuccess(t *testing.T) {
-	h := build(t, []replay.Turn{
-		reasoningOnlyTurn("tracing the bug: xs = 1, 3, 5, 7, 9, 1, 3, 5, 7, 9, 1, 3, 5, 7, 9,"),
-	}, nil)
+	empty := reasoningOnlyTurn("tracing the bug: xs = 1, 3, 5, 7, 9, 1, 3, 5, 7, 9, 1, 3, 5, 7, 9,")
+	h := build(t, []replay.Turn{empty, empty}, nil)
 
 	out, err := h.loop.Run(context.Background(), userMsg("fix the failing test"))
 	if err != nil {
@@ -1379,6 +1378,12 @@ func TestATurnThatEndsWithNoAnswerIsNotASuccess(t *testing.T) {
 		t.Fatal("FinalEmpty = false; a turn whose last response carried no text and no tool call " +
 			"produced nothing, and reporting it as a clean finish is how a benchmark records " +
 			"unfinished work as done")
+	}
+	if out.Bounces != 1 {
+		t.Errorf("Bounces = %d, want 1 (bounded single empty-answer recovery attempt)", out.Bounces)
+	}
+	if out.Steps != 2 {
+		t.Errorf("Steps = %d, want 2", out.Steps)
 	}
 	// Deliberately nowhere near the budget, so this asserts FinalEmpty on its
 	// own rather than riding on the cap detection that also caught the real
@@ -1436,7 +1441,7 @@ func TestAMislabelledOutputCapIsStillDetected(t *testing.T) {
 		StopReason: llm.StopEndTurn, // the server's claim, and it is wrong
 		Usage:      llm.Usage{InputTokens: 3927, OutputTokens: 16384},
 	}
-	h := build(t, []replay.Turn{capped}, func(c *Config) { c.MaxTokens = 16384 })
+	h := build(t, []replay.Turn{capped, capped}, func(c *Config) { c.MaxTokens = 16384 })
 
 	out, err := h.loop.Run(context.Background(), userMsg("fix the failing test"))
 	if err != nil {
@@ -1826,6 +1831,95 @@ func TestATerminalFlagDoesNotSurviveIntoALaterStep(t *testing.T) {
 	if out.FinalEmpty {
 		t.Error("FinalEmpty survived from step 1 into a turn that ended at the step ceiling — " +
 			"the summary would say the last response carried nothing, about a response that made a tool call")
+	}
+}
+
+func TestEmptyReasoningTurnBouncesOnceAndRecoversWithoutListener(t *testing.T) {
+	provider := replay.New(replay.Fixture{
+		Provider:     "local",
+		Capabilities: []llm.Capability{caps("test-model")},
+		Turns: []replay.Turn{
+			reasoningOnlyTurn("thinking through the fix"),
+			textTurn("here is the final answer"),
+		},
+	})
+	log := session.NewLog()
+	b := bus.New()
+	loop, err := NewLoop(Config{
+		Provider:        nonReplayableProvider{Provider: provider},
+		Model:           "test-model",
+		MaxSteps:        5,
+		AssertInvariant: true,
+	}, b, log, tools.NewRegistry(b))
+	if err != nil {
+		t.Fatalf("new loop: %v", err)
+	}
+
+	out, err := loop.Run(context.Background(), userMsg("fix the bug"))
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if out.FinalEmpty {
+		t.Fatal("FinalEmpty = true after step 2 returned visible text")
+	}
+	if out.Bounces != 1 {
+		t.Fatalf("Bounces = %d, want 1", out.Bounces)
+	}
+	if out.Steps != 2 {
+		t.Fatalf("Steps = %d, want 2", out.Steps)
+	}
+	if got := strings.TrimSpace(out.Final.Text()); got != "here is the final answer" {
+		t.Fatalf("Final.Text() = %q, want %q", got, "here is the final answer")
+	}
+
+	seen := provider.Requests()
+	if len(seen) != 2 {
+		t.Fatalf("seen %d requests, want 2", len(seen))
+	}
+	step2Msgs := seen[1].Messages
+	if len(step2Msgs) != 1 || step2Msgs[0].Role != llm.RoleUser {
+		t.Fatalf("step 2 messages = %+v, want single coalesced RoleUser message", step2Msgs)
+	}
+	if len(step2Msgs[0].Content) != 2 {
+		t.Fatalf("step 2 user content blocks = %d, want 2", len(step2Msgs[0].Content))
+	}
+	b0, ok0 := step2Msgs[0].Content[0].(llm.TextBlock)
+	b1, ok1 := step2Msgs[0].Content[1].(llm.TextBlock)
+	if !ok0 || !ok1 || b0.Text != "fix the bug" || b1.Text != EmptyBouncePrompt(false) {
+		t.Fatalf("step 2 user content = %#v, want [fix the bug, EmptyBouncePrompt(false)]", step2Msgs[0].Content)
+	}
+}
+
+func TestEmptyTruncatedReasoningTurnUsesEmptyAwarePromptWithoutListener(t *testing.T) {
+	truncatedEmpty := replay.Turn{
+		Chunks:     []llm.Chunk{{Kind: llm.ChunkReasoning, Text: "long reasoning"}},
+		Message:    llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.ReasoningBlock{Text: "long reasoning"}}},
+		StopReason: llm.StopMaxTokens,
+		Usage:      llm.Usage{InputTokens: 100, OutputTokens: 4096},
+	}
+	h := build(t, []replay.Turn{truncatedEmpty, textTurn("concise answer")}, nil)
+
+	out, err := h.loop.Run(context.Background(), userMsg("explain the issue"))
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if out.FinalEmpty || out.FinalTruncated {
+		t.Fatalf("FinalEmpty=%v FinalTruncated=%v, want both false after recovery", out.FinalEmpty, out.FinalTruncated)
+	}
+	if out.Bounces != 1 {
+		t.Fatalf("Bounces = %d, want 1", out.Bounces)
+	}
+	seen := h.provider.Requests()
+	if len(seen) != 2 {
+		t.Fatalf("seen %d requests, want 2", len(seen))
+	}
+	last := seen[1].Messages[len(seen[1].Messages)-1]
+	prompt := last.Text()
+	if !strings.Contains(prompt, EmptyBouncePrompt(true)) {
+		t.Fatalf("step 2 prompt = %q, want %q", prompt, EmptyBouncePrompt(true))
+	}
+	if strings.Contains(prompt, "Do not restate what you already said") {
+		t.Fatalf("truncated empty prompt should not ask to continue missing visible text: %q", prompt)
 	}
 }
 

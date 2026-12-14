@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -420,25 +421,26 @@ func ValidateStatus(status *devmap.Status, kind string) error {
 	return nil
 }
 
-type subcmdCacheKey struct {
-	binary string
-	subcmd string
+type probeCacheKey struct {
+	binaryPath string
+	size       int64
+	modTimeNS  int64
+	subcmd     string
 }
+
+type subcommandProbe struct {
+	supported bool
+	hasDepth  bool
+	hasBudget bool
+	hasLimit  bool
+}
+
+const maxProbeCacheEntries = 256
 
 var (
-	subcmdCacheMu sync.Mutex
-	subcmdCache   = map[subcmdCacheKey]bool{}
+	probeCacheMu sync.RWMutex
+	probeCache   = make(map[probeCacheKey]subcommandProbe)
 )
-
-// binaryIdentity names the devmap executable by path, size, and modification
-// time so binary upgrades invalidate cached subcommand probes automatically.
-func binaryIdentity(binary string) string {
-	info, err := os.Stat(binary)
-	if err != nil {
-		return binary
-	}
-	return fmt.Sprintf("%s|%d|%d", binary, info.Size(), info.ModTime().UnixNano())
-}
 
 // CapabilitySupported reports whether status.Capabilities explicitly advertises
 // kind. known is false when the key is absent (older devmap binaries).
@@ -455,32 +457,110 @@ func CapabilitySupported(status *devmap.Status, kind devmap.QueryKind) (supporte
 }
 
 // CachedSubcommandSupport returns a cached fallback probe result for
-// (client.Binary, subcmd), keyed by binary identity (path, size, mtime).
+// (client.Binary, subcmd), keyed by resolved binary identity (path, size, mtime).
 func CachedSubcommandSupport(client *devmap.Client, subcmd string) (supported, ok bool) {
 	if client == nil || strings.TrimSpace(client.Binary) == "" || strings.TrimSpace(subcmd) == "" {
 		return false, false
 	}
-	key := subcmdCacheKey{binary: binaryIdentity(client.Binary), subcmd: subcmd}
-	subcmdCacheMu.Lock()
-	supported, ok = subcmdCache[key]
-	subcmdCacheMu.Unlock()
-	return supported, ok
+	key, cacheable := probeKeyFor(client.Binary, client.Root, subcmd)
+	if !cacheable {
+		return false, false
+	}
+	probeCacheMu.RLock()
+	cached, ok := probeCache[key]
+	probeCacheMu.RUnlock()
+	if !ok {
+		return false, false
+	}
+	return cached.supported, true
 }
 
-// SupportsSubcommand probes whether client.Binary supports subcmd by running
-// `<devmap> <subcmd> --help` with bounded output and timeout, caching definitive
-// results per binary identity (path, size, and modification time).
-func SupportsSubcommand(ctx context.Context, client *devmap.Client, subcmd string) bool {
-	if client == nil || strings.TrimSpace(client.Binary) == "" || strings.TrimSpace(subcmd) == "" {
+// probeKeyFor names the file a probe of binary run from dir executes. It
+// resolves binary the way exec.Cmd does (a bare name through PATH, a path
+// as given), and a relative result is
+// taken from dir, since the probe and the query run with Dir set to the
+// repository root: keying on the process's working directory instead would
+// cache one file's answer under another file's identity, and a change to the
+// binary that runs would then never invalidate it.
+func probeKeyFor(binary, dir, subcmd string) (probeCacheKey, bool) {
+	resolved := binary
+	if !strings.ContainsRune(binary, filepath.Separator) && !strings.ContainsRune(binary, '/') {
+		// A bare name goes through PATH exactly as exec.Cmd resolves it
+		// (including its refusal of a relative PATH entry). A path with a
+		// separator is used as given, as exec.Cmd does, and is not checked
+		// against this process's working directory.
+		found, err := exec.LookPath(binary)
+		if err != nil {
+			return probeCacheKey{}, false
+		}
+		resolved = found
+	}
+	if !filepath.IsAbs(resolved) {
+		resolved = filepath.Join(dir, resolved)
+	}
+	if abs, err := filepath.Abs(resolved); err == nil {
+		resolved = abs
+	}
+	if realPath, err := filepath.EvalSymlinks(resolved); err == nil {
+		resolved = realPath
+	}
+	info, err := os.Stat(resolved)
+	if err != nil {
+		return probeCacheKey{}, false
+	}
+	return probeCacheKey{
+		binaryPath: resolved,
+		size:       info.Size(),
+		modTimeNS:  info.ModTime().UnixNano(),
+		subcmd:     subcmd,
+	}, true
+}
+
+func isFlagBoundary(b byte) bool {
+	switch b {
+	case ' ', '\t', '\n', '\r', ',', '=', '[', ']', '(', ')', '|', '<', '>':
+		return true
+	default:
 		return false
 	}
-	key := subcmdCacheKey{binary: binaryIdentity(client.Binary), subcmd: subcmd}
-	subcmdCacheMu.Lock()
-	if cached, ok := subcmdCache[key]; ok {
-		subcmdCacheMu.Unlock()
-		return cached
+}
+
+func helpAdvertisesFlag(helpText, flag string) bool {
+	if flag == "" || helpText == "" {
+		return false
 	}
-	subcmdCacheMu.Unlock()
+	search := helpText
+	for {
+		idx := strings.Index(search, flag)
+		if idx < 0 {
+			return false
+		}
+		beforeOK := idx == 0 || isFlagBoundary(search[idx-1])
+		afterIdx := idx + len(flag)
+		afterOK := afterIdx == len(search) || isFlagBoundary(search[afterIdx])
+		if beforeOK && afterOK {
+			return true
+		}
+		search = search[afterIdx:]
+	}
+}
+
+func probeSubcommand(ctx context.Context, client *devmap.Client, subcmd string) subcommandProbe {
+	if client == nil || strings.TrimSpace(client.Binary) == "" || strings.TrimSpace(subcmd) == "" {
+		return subcommandProbe{}
+	}
+	key, cacheable := probeKeyFor(client.Binary, client.Root, subcmd)
+	if cacheable {
+		probeCacheMu.RLock()
+		cached, ok := probeCache[key]
+		probeCacheMu.RUnlock()
+		if ok {
+			return cached
+		}
+	}
+	if ctx.Err() != nil {
+		return subcommandProbe{}
+	}
 
 	timeout := DefaultProbeTimeout
 	if client.Timeout > 0 && client.Timeout < timeout {
@@ -507,14 +587,36 @@ func SupportsSubcommand(ctx context.Context, client *devmap.Client, subcmd strin
 		}
 		return err
 	})
-	if timedOut || ctx.Err() != nil {
-		return false
+	if timedOut || ctx.Err() != nil || runCtx.Err() != nil {
+		return subcommandProbe{}
 	}
-	supported := runErr == nil || errors.Is(runErr, exec.ErrWaitDelay)
-	subcmdCacheMu.Lock()
-	subcmdCache[key] = supported
-	subcmdCacheMu.Unlock()
-	return supported
+
+	var result subcommandProbe
+	if runErr == nil || errors.Is(runErr, exec.ErrWaitDelay) {
+		helpText := stdout.String() + "\n" + stderr.String()
+		result = subcommandProbe{
+			supported: true,
+			hasDepth:  helpAdvertisesFlag(helpText, "--depth"),
+			hasBudget: helpAdvertisesFlag(helpText, "--budget"),
+			hasLimit:  helpAdvertisesFlag(helpText, "--limit"),
+		}
+	}
+	if cacheable {
+		probeCacheMu.Lock()
+		if len(probeCache) >= maxProbeCacheEntries {
+			clear(probeCache)
+		}
+		probeCache[key] = result
+		probeCacheMu.Unlock()
+	}
+	return result
+}
+
+// SupportsSubcommand probes whether client.Binary supports subcmd by running
+// `<devmap> <subcmd> --help` with bounded output and timeout, caching the
+// result per resolved binary identity.
+func SupportsSubcommand(ctx context.Context, client *devmap.Client, subcmd string) bool {
+	return probeSubcommand(ctx, client, subcmd).supported
 }
 
 func isUnsupportedSubcommandDetail(detail string) bool {
@@ -524,48 +626,16 @@ func isUnsupportedSubcommandDetail(detail string) bool {
 		strings.Contains(low, "unknown command")
 }
 
-// Run executes a validated extended DevMap CLI query with bounded stdout/stderr
-// buffers and process-group timeout enforcement, qualified against the current
-// index status.
-func Run(ctx context.Context, client *devmap.Client, q Query) (devmap.AdvancedResult, error) {
-	if client == nil {
-		return devmap.AdvancedResult{}, errors.New("devmap client is nil")
-	}
-	status, err := qualifyStatus(devmap.WithCall(ctx), client, string(q.Kind))
-	if err != nil {
-		return devmap.AdvancedResult{}, err
-	}
-	args := Args(client.Root, q)
-	if len(args) == 0 {
-		return devmap.AdvancedResult{}, fmt.Errorf("unsupported extended devmap kind %q", q.Kind)
-	}
-	if q.Kind == QueryAccess || q.Kind == QueryWriters {
-		if supported, known := CapabilitySupported(status, q.Kind); known {
-			if !supported {
-				return devmap.AdvancedResult{}, fmt.Errorf("%w: %s", ErrSubcommandUnsupported, q.Kind)
-			}
-		} else if !SupportsSubcommand(ctx, client, args[0]) {
-			// A cancelled or expired call never learned whether the
-			// subcommand exists; report that, not "unsupported".
-			if err := ctx.Err(); err != nil {
-				return devmap.AdvancedResult{}, err
-			}
-			return devmap.AdvancedResult{}, fmt.Errorf("%w: %s", ErrSubcommandUnsupported, q.Kind)
-		}
-	}
-	timeout := client.Timeout
-	if timeout <= 0 {
-		if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-			timeout = DefaultTimeout
-		}
-	}
-	runCtx := ctx
-	var cancel context.CancelFunc
-	if timeout > 0 {
-		runCtx, cancel = context.WithTimeout(ctx, timeout)
-		defer cancel()
-	}
+func isUnexpectedArgumentDetail(detail string) bool {
+	low := strings.ToLower(detail)
+	return strings.Contains(low, "unexpected argument") ||
+		strings.Contains(low, "which wasn't expected") ||
+		strings.Contains(low, "unknown flag") ||
+		strings.Contains(low, "unrecognized option") ||
+		strings.Contains(low, "flag provided but not defined")
+}
 
+func execDevmapCommand(runCtx context.Context, client *devmap.Client, q Query, args []string) (*LimitedBuffer, *LimitedBuffer, error, bool) {
 	// #nosec G204 -- client.Binary is the operator-configured devmap binary; args are validated above.
 	cmd := exec.CommandContext(runCtx, client.Binary, args...)
 	proc.ConfigureGroup(cmd)
@@ -587,6 +657,66 @@ func Run(ctx context.Context, client *devmap.Client, q Query) (devmap.AdvancedRe
 		}
 		return err
 	})
+	return stdout, stderr, runErr, timedOut
+}
+
+// Run executes a validated extended DevMap CLI query with bounded stdout/stderr
+// buffers and process-group timeout enforcement, qualified against the current
+// index status.
+func Run(ctx context.Context, client *devmap.Client, q Query) (devmap.AdvancedResult, error) {
+	if client == nil {
+		return devmap.AdvancedResult{}, errors.New("devmap client is nil")
+	}
+	status, err := qualifyStatus(devmap.WithCall(ctx), client, string(q.Kind))
+	if err != nil {
+		return devmap.AdvancedResult{}, err
+	}
+	filtered := q
+	args := Args(client.Root, filtered)
+	if len(args) == 0 {
+		return devmap.AdvancedResult{}, fmt.Errorf("unsupported extended devmap kind %q", q.Kind)
+	}
+	if q.Kind == QueryAccess || q.Kind == QueryWriters {
+		if supported, known := CapabilitySupported(status, q.Kind); known {
+			if !supported {
+				return devmap.AdvancedResult{}, fmt.Errorf("%w: %s", ErrSubcommandUnsupported, q.Kind)
+			}
+		} else {
+			probe := probeSubcommand(ctx, client, args[0])
+			if !probe.supported {
+				// A cancelled or expired call never learned whether the
+				// subcommand exists; report that, not "unsupported".
+				if err := ctx.Err(); err != nil {
+					return devmap.AdvancedResult{}, err
+				}
+				return devmap.AdvancedResult{}, fmt.Errorf("%w: %s", ErrSubcommandUnsupported, q.Kind)
+			}
+			if !probe.hasDepth {
+				filtered.Depth = 0
+			}
+			if !probe.hasBudget {
+				filtered.Budget = 0
+			}
+			if !probe.hasLimit {
+				filtered.Limit = 0
+			}
+			args = Args(client.Root, filtered)
+		}
+	}
+	timeout := client.Timeout
+	if timeout <= 0 {
+		if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+			timeout = DefaultTimeout
+		}
+	}
+	runCtx := ctx
+	var cancel context.CancelFunc
+	if timeout > 0 {
+		runCtx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+
+	stdout, stderr, runErr, timedOut := execDevmapCommand(runCtx, client, filtered, args)
 	if timedOut {
 		return devmap.AdvancedResult{}, fmt.Errorf("devmap %s: %w", q.Kind, runCtx.Err())
 	}
@@ -595,13 +725,32 @@ func Run(ctx context.Context, client *devmap.Client, q Query) (devmap.AdvancedRe
 		if detail == "" {
 			detail = strings.TrimSpace(stdout.String())
 		}
-		if (q.Kind == QueryAccess || q.Kind == QueryWriters) && isUnsupportedSubcommandDetail(detail) {
-			return devmap.AdvancedResult{}, fmt.Errorf("%w: %s", ErrSubcommandUnsupported, q.Kind)
+		hasOptionalFlags := filtered.Depth > 0 || filtered.Budget > 0 || filtered.Limit > 0
+		if (q.Kind == QueryAccess || q.Kind == QueryWriters) && hasOptionalFlags && isUnexpectedArgumentDetail(detail) {
+			bare := filtered
+			bare.Depth = 0
+			bare.Budget = 0
+			bare.Limit = 0
+			stdout, stderr, runErr, timedOut = execDevmapCommand(runCtx, client, bare, Args(client.Root, bare))
+			if timedOut {
+				return devmap.AdvancedResult{}, fmt.Errorf("devmap %s: %w", q.Kind, runCtx.Err())
+			}
+			if runErr != nil && !errors.Is(runErr, exec.ErrWaitDelay) {
+				detail = strings.TrimSpace(stderr.String())
+				if detail == "" {
+					detail = strings.TrimSpace(stdout.String())
+				}
+			}
 		}
-		if detail != "" {
-			return devmap.AdvancedResult{}, fmt.Errorf("devmap %s: %w: %s", q.Kind, runErr, detail)
+		if runErr != nil && !errors.Is(runErr, exec.ErrWaitDelay) {
+			if (q.Kind == QueryAccess || q.Kind == QueryWriters) && isUnsupportedSubcommandDetail(detail) {
+				return devmap.AdvancedResult{}, fmt.Errorf("%w: %s", ErrSubcommandUnsupported, q.Kind)
+			}
+			if detail != "" {
+				return devmap.AdvancedResult{}, fmt.Errorf("devmap %s: %w: %s", q.Kind, runErr, detail)
+			}
+			return devmap.AdvancedResult{}, fmt.Errorf("devmap %s: %w", q.Kind, runErr)
 		}
-		return devmap.AdvancedResult{}, fmt.Errorf("devmap %s: %w", q.Kind, runErr)
 	}
 	if stdout.Overflow() {
 		return devmap.AdvancedResult{}, fmt.Errorf("devmap %s output exceeded %d bytes", q.Kind, DefaultMaxOutputBytes)

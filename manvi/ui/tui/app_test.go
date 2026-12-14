@@ -931,17 +931,17 @@ func TestATruncatedCardSaysSoRatherThanHidingAnOption(t *testing.T) {
 		t.Fatalf("pinned footer options missing at 90x8:\n%s", frame8.String())
 	}
 
-	b5 := render.NewBuffer(90, 5)
-	card.Draw(b5, render.Rect{X: 0, Y: 0, W: 90, H: 5}, a.Theme, 0, false)
-	var frame5 strings.Builder
-	for y := 0; y < 5; y++ {
+	b2 := render.NewBuffer(90, 2)
+	card.Draw(b2, render.Rect{X: 0, Y: 0, W: 90, H: 2}, a.Theme, 0, false)
+	var frame2 strings.Builder
+	for y := 0; y < 2; y++ {
 		for x := 0; x < 90; x++ {
-			frame5.WriteRune(b5.Cell(x, y).R)
+			frame2.WriteRune(b2.Cell(x, y).R)
 		}
-		frame5.WriteString("\n")
+		frame2.WriteString("\n")
 	}
-	if !strings.Contains(frame5.String(), "truncated") {
-		t.Fatalf("a card too small for its footer did not report itself:\n%s", frame5.String())
+	if !strings.Contains(frame2.String(), "truncated") {
+		t.Fatalf("a card too small for its footer did not report itself:\n%s", frame2.String())
 	}
 }
 

@@ -528,7 +528,7 @@ func runVersion(out io.Writer, v versionArgs) error {
 		writeVersion(out)
 		return nil
 	}
-	rep, checkErr := checkerForVersion(v.prerelease).check(context.Background(), currentBuild())
+	rep, checkErr := checkerForVersion(v.prerelease).check(context.Background(), currentBuild()) //nolint:gocritic // CLI version --check entry point originates its own bounded check context
 	if v.json {
 		if err := writeVersionJSON(out, &rep); err != nil {
 			return err

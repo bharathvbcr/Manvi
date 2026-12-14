@@ -244,6 +244,11 @@ func TestTUISwitchFromDynamicToCoreOnlyResetsPipelineAndEmitsNotice(t *testing.T
 		sessions: map[string]*tuiSession{"S1": s},
 		sinks:    func(string) ui.Sink { return sink },
 	}
+	// Submit hands each turn's session save to a background writer under the
+	// repository's .devcouncil/sessions, and the TUI drains it with Flush on
+	// shutdown. Drain it here too, before the repository's TempDir is removed,
+	// or the removal races a save still writing into it.
+	t.Cleanup(h.Flush)
 
 	// Turn 1: explicit local dynamic_tools=true -> dynamic mode enabled on turn registry.
 	if err := h.Submit(context.Background(), "S1", "first"); err != nil {

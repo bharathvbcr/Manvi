@@ -308,17 +308,48 @@ func TestCleanRequestReachesEveryFieldTheCardDraws(t *testing.T) {
 	const bad = "\x1b[2J"
 	req := CleanRequest(Request{
 		ID: "A" + bad, Rule: "r" + bad, Severity: "soft" + bad,
-		Path: "p" + bad, Reason: "why" + bad, TaskID: "T" + bad,
+		Path: "p" + bad, Subject: "path" + bad, Reason: "why" + bad,
+		Diff: "+line" + bad, TaskID: "T" + bad,
 		Choices: []string{"one" + bad, "two" + bad},
 	}, Sanitize)
 
 	for name, got := range map[string]string{
 		"id": req.ID, "rule": req.Rule, "severity": req.Severity,
-		"path": req.Path, "reason": req.Reason, "task": req.TaskID,
+		"path": req.Path, "subject": req.Subject, "reason": req.Reason,
+		"diff": req.Diff, "task": req.TaskID,
 		"choice 0": req.Choices[0], "choice 1": req.Choices[1],
 	} {
 		if strings.ContainsRune(got, 0x1b) {
 			t.Errorf("%s still carries a raw escape: %q", name, got)
 		}
+	}
+}
+
+func TestCleanRequestSanitizesDiffEscapesBidiAndCredentials(t *testing.T) {
+	scrubber := armedScrubber()
+	clean := func(s string) string {
+		return Sanitize(scrubber.Clean(s))
+	}
+	rawDiff := "--- a/cfg.go\n+++ b/cfg.go\n@@ -1,2 +1,2 @@\n-\tkey := \"old\"\n+\tkey := \"" + zfixKey + "\" \x1b[31mred\x1b[0m \u202ebidi"
+	req := CleanRequest(Request{
+		ID:        "A1",
+		Rule:      "policy.file.scope",
+		Path:      "cfg.go",
+		Subject:   "path",
+		Diff:      rawDiff,
+		Grantable: true,
+	}, clean)
+
+	if strings.Contains(req.Diff, zfixKey) {
+		t.Fatalf("req.Diff leaked credential: %q", req.Diff)
+	}
+	if strings.ContainsRune(req.Diff, 0x1b) {
+		t.Fatalf("req.Diff still contains raw ESC: %q", req.Diff)
+	}
+	if strings.ContainsRune(req.Diff, '\u202e') {
+		t.Fatalf("req.Diff still contains raw bidi RLO rune: %q", req.Diff)
+	}
+	if !strings.Contains(req.Diff, "\n") || !strings.Contains(req.Diff, "\t") {
+		t.Fatalf("req.Diff did not preserve newlines and tabs: %q", req.Diff)
 	}
 }

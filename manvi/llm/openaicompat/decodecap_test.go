@@ -50,7 +50,7 @@ func TestToolCallBookkeepingCountsAgainstTheDecodeCap(t *testing.T) {
 	if errors.Is(err, io.EOF) {
 		t.Fatalf("the stream ran to completion holding %d accumulators and %d counted bytes; "+
 			"MaxDecodedResponseBytes (%d) never fired, because per-call bookkeeping was uncounted",
-			len(s.calls), s.decodedBytes(), MaxDecodedResponseBytes)
+			s.assembler.count(), s.decodedBytes(), MaxDecodedResponseBytes)
 	}
 	if !strings.Contains(err.Error(), "decode limit") {
 		t.Fatalf("stream failed with %v, want the decode-limit refusal", err)

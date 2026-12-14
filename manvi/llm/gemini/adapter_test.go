@@ -738,6 +738,25 @@ func TestMidFlightFailureSettlesTheStream(t *testing.T) {
 	}
 }
 
+func TestMergedUserTextBlocksEncodeCleanly(t *testing.T) {
+	items, err := toWireInputShaped(llm.Message{
+		Role: llm.RoleUser,
+		Content: []llm.ContentBlock{
+			llm.TextBlock{Text: "fix the bug"},
+			llm.TextBlock{Text: "provide final answer"},
+		},
+	}, historyShapeInfo{})
+	if err != nil {
+		t.Fatalf("toWireInputs: %v", err)
+	}
+	if len(items) != 1 || items[0].Type != InputUser {
+		t.Fatalf("items = %+v, want single InputUser item", items)
+	}
+	if len(items[0].Content) != 2 || items[0].Content[0].Text != "fix the bug" || items[0].Content[1].Text != "provide final answer" {
+		t.Fatalf("items[0].Content = %+v, want 2 text blocks in order", items[0].Content)
+	}
+}
+
 // decodeField decodes one field of a captured request item. An absent field
 // leaves the target at its zero value, as the bare Unmarshal this replaced did;
 // a field that is present and does not decode fails the test instead of being

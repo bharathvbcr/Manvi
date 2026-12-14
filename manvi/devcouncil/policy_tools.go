@@ -220,7 +220,7 @@ func (r *Registry) decisionPayload(d policy.Decision) map[string]any {
 // the same stripped string, re-clearing every redirect variant of that command
 // for the grant's whole life. What a human authorises is now exactly what
 // executes, and the grant covers exactly what was shown.
-func (r *Registry) escalate(ctx context.Context, decision policy.Decision, subject string) (policy.Decision, bool) {
+func (r *Registry) escalate(ctx context.Context, decision policy.Decision, subject string, diffPreview ...string) (policy.Decision, bool) {
 	if r.deps.Approver == nil || !decision.Overridable() {
 		return decision, false
 	}
@@ -236,6 +236,11 @@ func (r *Registry) escalate(ctx context.Context, decision policy.Decision, subje
 	authorised := decision
 	authorised.Target = subject
 
+	var diff string
+	if len(diffPreview) > 0 && diffPreview[0] != "" {
+		diff = boundDiffPreview(diffPreview[0])
+	}
+
 	state := r.sessionFor(ctx).State()
 	answer, err := r.deps.Approver.Approve(ctx, ui.Request{
 		// An id of its own, so a host that echoes it back is held to this request
@@ -246,6 +251,7 @@ func (r *Registry) escalate(ctx context.Context, decision policy.Decision, subje
 		Path:      authorised.Target,
 		Subject:   string(policy.SubjectOf(authorised.Rule)),
 		Reason:    authorised.Reason,
+		Diff:      diff,
 		TaskID:    state.TaskID,
 		Grantable: authorised.Overridable(),
 	})

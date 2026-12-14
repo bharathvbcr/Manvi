@@ -163,8 +163,7 @@ func (s *sensor) check(ctx context.Context, e *agent.TurnStopping) error {
 			e.Verdict = agent.SensorFailed
 			// Nothing was read: the answer is sent back before the files are.
 			e.Unexamined = true
-			e.Inject = "Your previous response hit the output limit during reasoning before " +
-				"producing any visible answer. Reply briefly with your answer or next tool call."
+			e.Inject = agent.EmptyBouncePrompt(true)
 			return s.record(e, session.VerifyReportData{
 				Verdict:  string(agent.SensorFailed),
 				Source:   "empty output cap",
@@ -186,8 +185,7 @@ func (s *sensor) check(ctx context.Context, e *agent.TurnStopping) error {
 			e.Verdict = agent.SensorFailed
 			// Nothing was read: the answer is sent back before the files are.
 			e.Unexamined = true
-			e.Inject = "Your previous response produced no visible answer or tool call. " +
-				"Provide a visible answer to the user, or call a tool if more work is needed."
+			e.Inject = agent.EmptyBouncePrompt(false)
 			return s.record(e, session.VerifyReportData{
 				Verdict:  string(agent.SensorFailed),
 				Source:   "empty response",
