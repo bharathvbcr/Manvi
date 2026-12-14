@@ -34,15 +34,35 @@ STARVE_ABORT_DEFAULT = 3
 # bare name that silently means "the remote 120B" on one host and "the local
 # quantised build" on another is precisely the confusion the protocol stamp
 # exists to prevent.
-API_PREFIXES = {"cerebras:": "cerebras"}
+API_PREFIXES = {
+    "cerebras:": "cerebras",
+    "anthropic:": "anthropic",
+    "gemini:": "gemini",
+    "xai:": "xai",
+}
 API_ENDPOINTS = {
     "gemini": "https://generativelanguage.googleapis.com/v1beta/interactions",
     "cerebras": "https://api.cerebras.ai/v1/chat/completions",
+    "anthropic": "https://api.anthropic.com/v1/messages",
+    "xai": "https://api.x.ai/v1/chat/completions",
+}
+
+LOCAL_PREFIXES = {
+    "ollama:": "ollama",
+    "vllm:": "vllm",
+    "lmstudio:": "lmstudio",
+    "llamacpp:": "llama.cpp",
+}
+LOCAL_ENDPOINTS = {
+    "ollama": "http://127.0.0.1:11434/v1",
+    "vllm": "http://127.0.0.1:8000/v1",
+    "lmstudio": "http://127.0.0.1:1234/v1",
+    "llama.cpp": "http://127.0.0.1:8080/v1",
 }
 
 
 def api_provider(model):
-    """The provider serving `model`, or None when local ollama serves it.
+    """The provider serving `model`, or None when a local server serves it.
 
     Canonical owner. `is_api_model` is derived from it, and mh.model imports
     it rather than keeping a second copy.
@@ -62,6 +82,26 @@ def api_provider(model):
 def api_model_id(model):
     """The id the provider itself expects, with any routing prefix stripped."""
     for prefix in API_PREFIXES:
+        if model.startswith(prefix):
+            return model[len(prefix):]
+    return model
+
+
+def local_runtime(model):
+    """The local server runtime serving `model`, or None for hosted API models."""
+    if not model or api_provider(model) is not None:
+        return None
+    for prefix, runtime in LOCAL_PREFIXES.items():
+        if model.startswith(prefix):
+            return runtime
+    return "ollama"
+
+
+def local_model_id(model):
+    """The id the local server itself expects, with any local prefix stripped."""
+    if not model:
+        return model
+    for prefix in LOCAL_PREFIXES:
         if model.startswith(prefix):
             return model[len(prefix):]
     return model
@@ -101,7 +141,7 @@ def should_retry_starved(row, attempt):
     return attempt == 0 and should_rerun_episode(row)
 
 
-def serving_env(host=None, model=None):
+def serving_env(host=None, model=None, base_url=None):
     """Where this run is actually being served.
 
     Nothing in the summary recorded the machine, GPU or serving backend, so a
@@ -120,16 +160,22 @@ def serving_env(host=None, model=None):
     """
     provider = api_provider(model) if model else None
     if provider:
-        env = {"node": None, "gpu": None, "ollama_version": None,
-               "platform": None, "api_provider": provider,
-               "api_endpoint": API_ENDPOINTS[provider], "client_node": None}
+        env = {"node": None, "gpu": None, "local_runtime": None,
+               "ollama_version": None, "platform": None,
+               "api_provider": provider,
+               "api_endpoint": base_url or API_ENDPOINTS[provider],
+               "client_node": None}
         try:
             env["client_node"] = platform.node() or None
         except Exception:
             pass
         return env
-    env = {"node": None, "gpu": None, "ollama_version": None, "platform": None,
-           "api_provider": None, "api_endpoint": None, "client_node": None}
+    rt = local_runtime(model) if model else "ollama"
+    local_endpoint = base_url or (LOCAL_ENDPOINTS.get(rt) if rt != "ollama" else None)
+    env = {"node": None, "gpu": None, "local_runtime": rt,
+           "ollama_version": None, "platform": None,
+           "api_provider": None, "api_endpoint": local_endpoint,
+           "client_node": None}
     try:
         env["node"] = platform.node() or None
         env["platform"] = f"{platform.system()}/{platform.machine()}"
@@ -146,11 +192,12 @@ def serving_env(host=None, model=None):
         pass
     if env["gpu"] is None and (env["platform"] or "").startswith("Darwin"):
         env["gpu"] = f"apple-metal/{platform.machine()}"
-    try:
-        with urllib.request.urlopen((host or HOST) + "/api/version", timeout=5) as r:
-            env["ollama_version"] = json.loads(r.read()).get("version") or None
-    except Exception:
-        pass
+    if rt == "ollama":
+        try:
+            with urllib.request.urlopen((host or HOST) + "/api/version", timeout=5) as r:
+                env["ollama_version"] = json.loads(r.read()).get("version") or None
+        except Exception:
+            pass
     env["client_node"] = env["node"]
     return env
 
@@ -297,7 +344,8 @@ def cell_rows(outdir):
 
 def protocol_block(max_steps, max_wall, share_gpu, num_ctx, num_predict,
                    temperature, think, env=None, model=None, top_p=None,
-                   reasoning_effort=None, concurrency=None):
+                   reasoning_effort=None, concurrency=None, driver="mh",
+                   base_url=None):
     """The protocol stamp for one episode: intent plus the machine serving it.
 
     share_gpu is the value in force for THIS episode, not the flag as typed:
@@ -311,8 +359,9 @@ def protocol_block(max_steps, max_wall, share_gpu, num_ctx, num_predict,
     and a stamp written before this key existed also reads None, so adding
     them does not make two older cells look like they disagree.
     """
-    env = serving_env(model=model) if env is None else env
-    block = {"max_steps": int(max_steps), "max_wall": int(max_wall),
+    env = serving_env(model=model, base_url=base_url) if env is None else env
+    block = {"driver": driver,
+             "max_steps": int(max_steps), "max_wall": int(max_wall),
              "share_gpu": bool(share_gpu), "num_ctx": int(num_ctx),
              "num_predict": int(num_predict), "temperature": float(temperature),
              "think": bool(think),
@@ -884,6 +933,30 @@ def server_up(host=HOST):
         return False
 
 
+def openai_server_up(base_url, runtime=None):
+    """True when an OpenAI-compatible local server responds on its model list.
+
+    vLLM and llama.cpp answer `/v1/models`; LM Studio answers `/api/v1/models`
+    and `/v1/models`. Probes never send credentials.
+    """
+    base = (base_url or "").rstrip("/")
+    if not base:
+        return False
+    origin = base[:-3] if base.endswith("/v1") else base
+    urls = []
+    if runtime == "lmstudio":
+        urls.append(origin + "/api/v1/models")
+    urls.append((base + "/models") if base.endswith("/v1") else (origin + "/v1/models"))
+    for url in urls:
+        try:
+            with urllib.request.urlopen(url, timeout=5) as r:
+                json.loads(r.read())
+            return True
+        except Exception:
+            continue
+    return False
+
+
 def unload_all(host=HOST, keep=None, settle_s=30):
     """Evict every resident model except `keep`. Returns what it evicted."""
     evicted = []
@@ -1059,7 +1132,7 @@ def unstick_server(model, host=HOST, restart=True):
 
 
 def ensure_sole_tenant(model, host=HOST, evict=True, share_gpu=False,
-                       results_root=None, pid=None):
+                       results_root=None, pid=None, base_url=None):
     """Make `model` runnable, or raise.
 
     Distinguishes 'nothing else is loaded' from 'I could not tell', because a
@@ -1082,18 +1155,27 @@ def ensure_sole_tenant(model, host=HOST, evict=True, share_gpu=False,
                 f"Starting {model} would evict it mid-episode and score its "
                 f"cell as a 0-token failure. Run parallel cells of the SAME "
                 f"model, or wait for that runner to finish.")
+    rt = local_runtime(model)
+    if rt != "ollama":
+        url = base_url or LOCAL_ENDPOINTS.get(rt, "")
+        if not openai_server_up(url, runtime=rt):
+            raise RuntimeError(
+                f"{rt} at {url} is not reachable; cannot confirm the server "
+                f"is ready for {model}")
+        return []
+    target = local_model_id(model)
     if not server_up(host):
         raise RuntimeError(f"ollama at {host} is not reachable; cannot confirm "
                            f"that no other model is resident")
     if share_gpu:
-        still = blocking_residents(model, resident_models(host), share_gpu=True)
+        still = blocking_residents(target, resident_models(host), share_gpu=True)
         if still:
             raise RuntimeError(
                 f"refusing to start: {still} resident with share-gpu "
-                f"(cap is {SHARE_GPU_MAX_PEERS} peer besides {model})")
+                f"(cap is {SHARE_GPU_MAX_PEERS} peer besides {target})")
         return []
-    evicted = unload_all(host, keep=model) if evict else []
-    still = blocking_residents(model, resident_models(host), share_gpu=False)
+    evicted = unload_all(host, keep=target) if evict else []
+    still = blocking_residents(target, resident_models(host), share_gpu=False)
     if still:
         raise RuntimeError(f"refusing to start: {still} still resident. Two models "
                            f"at once will thrash unified memory.")

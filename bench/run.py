@@ -19,15 +19,18 @@ from mh import tools as toolmod
 from mh.bench import load_tasks
 from mh.compute import Sampler, tok_s
 from mh.harness import Config, Harness
+from mh.manvi_driver import (MANVI_CONFIGS, ManviHarness, resolve_manvi_bin,
+                             resolve_target)
 from mh.model import (AccountRefused, Client, ModelError, model_spec,
                       reasoning_effort_for)
 from mh.runtime import (STARVE_ABORT_DEFAULT, CellError, cell_rows,
                         ensure_sole_tenant, register_runner, release_runner,
                         episode_name, extension_guard, extension_reps,
                         is_api_model, is_starved_episode, keep_existing_episode,
-                        protocol_block, read_episode, resume_conflicts,
-                        should_retry_starved, sibling_overlap, unserved_count,
-                        unstick_server, unload_all, write_episode, write_summary)
+                        local_runtime, protocol_block, read_episode,
+                        resume_conflicts, should_retry_starved,
+                        sibling_overlap, unserved_count, unstick_server,
+                        unload_all, write_episode, write_summary)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 # Overridable so tests can build a throwaway grid instead of writing
@@ -130,7 +133,15 @@ def require_containment():
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
-    ap.add_argument("--config", default="full", choices=sorted(CONFIGS))
+    ap.add_argument("--driver", default="mh", choices=("mh", "manvi"),
+                    help="execution driver: 'mh' (Python harness) or 'manvi' "
+                         "(Go `manvi run --json` binary)")
+    ap.add_argument("--manvi-bin", default=None,
+                    help="path to the built `manvi` binary (for --driver manvi)")
+    ap.add_argument("--base-url", default=None,
+                    help="override the provider/local server base URL")
+    ap.add_argument("--config", default="full",
+                    choices=sorted(set(CONFIGS) | set(MANVI_CONFIGS)))
     ap.add_argument("--tasks", default="")
     ap.add_argument("--max-steps", type=int, default=0,
                     help="LLM-turn ceiling; 0 means no ceiling (stop on finish / "
@@ -217,6 +228,26 @@ def main():
     if args.max_steps < 0:
         raise SystemExit(f"[runner] --max-steps must be >= 0 (0 disables), got "
                          f"{args.max_steps}")
+    if args.driver == "mh" and args.config not in CONFIGS:
+        raise SystemExit(
+            f"[runner] config {args.config!r} is only valid with --driver manvi")
+    if args.driver == "manvi" and args.config not in MANVI_CONFIGS:
+        raise SystemExit(
+            f"[runner] config {args.config!r} is not supported with --driver manvi "
+            f"(supported: {', '.join(sorted(MANVI_CONFIGS))}; Python mh "
+            f"micro-ablation flags are out of scope for the Go manvi driver)")
+    manvi_target = None
+    manvi_bin = None
+    if args.driver == "manvi":
+        try:
+            manvi_target = resolve_target(args.model, base_url=args.base_url)
+        except ValueError as e:
+            raise SystemExit(f"[runner] {e}")
+        manvi_bin = resolve_manvi_bin(args.manvi_bin)
+        if not (os.path.isfile(manvi_bin) and os.access(manvi_bin, os.X_OK)):
+            raise SystemExit(
+                f"[runner] manvi binary not found or not executable: {manvi_bin}. "
+                f"Build it or pass --manvi-bin / set MANVI_BIN.")
     # Before the cell directory, the tenancy lease and any eviction: a host
     # that cannot contain the shell must not get as far as touching the GPU.
     # A runner killed with SIGKILL leaves its private temp parent behind; the
@@ -240,7 +271,10 @@ def main():
 
     names = [t for t in args.tasks.split(",") if t.strip()] or None
     tasks = load_tasks(names)
-    cfg = CONFIGS[args.config]()
+    if args.driver == "manvi":
+        cfg = Config(name=args.config)
+    else:
+        cfg = CONFIGS[args.config]()
     cfg.max_steps = args.max_steps
     cfg.wall_s = args.max_wall
 
@@ -252,13 +286,17 @@ def main():
     share_gpu = bool(args.share_gpu)
     # Stamped on every episode this run writes. Provenance travels WITH the
     # episode: that is what stops a later invocation from describing it.
-    protocol = protocol_block(max_steps=args.max_steps, max_wall=args.max_wall,
-                              share_gpu=share_gpu, num_ctx=num_ctx,
-                              num_predict=num_predict,
-                              temperature=temperature,
-                              think=bool(args.think), model=args.model,
-                              top_p=top_p, reasoning_effort=effort,
-                              concurrency=args.concurrency)
+    proto_kw = dict(max_steps=args.max_steps, max_wall=args.max_wall,
+                    share_gpu=share_gpu, num_ctx=num_ctx,
+                    num_predict=num_predict, temperature=temperature,
+                    think=bool(args.think), model=args.model,
+                    top_p=top_p, reasoning_effort=effort,
+                    concurrency=args.concurrency, driver=args.driver)
+    if manvi_target is not None:
+        proto_kw["base_url"] = manvi_target.endpoint
+    elif args.base_url:
+        proto_kw["base_url"] = args.base_url
+    protocol = protocol_block(**proto_kw)
     # The shell and verifier children run with an allow-listed environment and
     # a private per-episode temp (mh.tools.ChildScope). A run made before that
     # existed did not, so it is a different instrument and the stamp says so;
@@ -317,9 +355,15 @@ def main():
     # as stale and deletes it instead of believing it.
     atexit.register(release_runner, lease)
     try:
-        evicted = ensure_sole_tenant(args.model, evict=not args.keep_resident,
-                                     share_gpu=args.share_gpu,
-                                     results_root=RESULTS)
+        if manvi_target is not None:
+            evicted = ensure_sole_tenant(args.model, evict=not args.keep_resident,
+                                         share_gpu=args.share_gpu,
+                                         results_root=RESULTS,
+                                         base_url=manvi_target.endpoint)
+        else:
+            evicted = ensure_sole_tenant(args.model, evict=not args.keep_resident,
+                                         share_gpu=args.share_gpu,
+                                         results_root=RESULTS)
     except RuntimeError as e:
         release_runner(lease)
         raise SystemExit(f"[runner] {e}")
@@ -328,19 +372,23 @@ def main():
     elif args.share_gpu:
         print(f"[runner] share-gpu: {args.model} may coexist with one peer")
 
-    try:
-        client = Client(args.model, temperature=temperature, top_p=top_p,
-                        top_k=spec["top_k"], num_ctx=num_ctx,
-                        num_predict=num_predict, think=args.think,
-                        seed=args.seed, reasoning_effort=effort,
-                        timeout=args.max_wall if args.max_wall > 0 else 1800)
-    except ModelError as e:
-        raise SystemExit(f"[runner] {e}")
-    # Whether a pinned seed actually reaches the model is a property of the
-    # endpoint, not of the flag. An arm that cannot send one records None, so a
-    # seed that never left this process is never indistinguishable, on disk,
-    # from one the model actually sampled under.
-    seeds_honoured = bool(getattr(client, "ACCEPTS_SEED", True))
+    client = None
+    if args.driver == "manvi":
+        seeds_honoured = bool(manvi_target.is_local)
+    else:
+        try:
+            client = Client(args.model, temperature=temperature, top_p=top_p,
+                            top_k=spec["top_k"], num_ctx=num_ctx,
+                            num_predict=num_predict, think=args.think,
+                            seed=args.seed, reasoning_effort=effort,
+                            timeout=args.max_wall if args.max_wall > 0 else 1800)
+        except ModelError as e:
+            raise SystemExit(f"[runner] {e}")
+        # Whether a pinned seed actually reaches the model is a property of the
+        # endpoint, not of the flag. An arm that cannot send one records None, so a
+        # seed that never left this process is never indistinguishable, on disk,
+        # from one the model actually sampled under.
+        seeds_honoured = bool(getattr(client, "ACCEPTS_SEED", True))
     if not seeds_honoured and (args.seed is not None or args.repeat > 1):
         print(f"[runner] NOTE: {args.model} is served by an endpoint that does "
               f"not accept a seed; episodes record seed=null and repeats are "
@@ -364,10 +412,11 @@ def main():
         if starved_abort:
             break
         pinned = seed_for_repeat(args.seed, rep, args.repeat + args.rep_offset)
-        if pinned is not None:
-            client.options["seed"] = pinned
-        else:
-            client.options.pop("seed", None)
+        if client is not None:
+            if pinned is not None:
+                client.options["seed"] = pinned
+            else:
+                client.options.pop("seed", None)
         recorded_seed = pinned if seeds_honoured else None
         for task in tasks:
             if starved_abort:
@@ -403,7 +452,17 @@ def main():
             for attempt in (0, 1):
                 task.materialise(sandbox)
                 try:
-                    h = Harness(client, cfg, sandbox, task, log_dir=outdir)
+                    if args.driver == "manvi":
+                        h = ManviHarness(
+                            manvi_target, args.config, sandbox, task,
+                            manvi_bin=manvi_bin, max_steps=args.max_steps,
+                            max_wall=args.max_wall, seed=recorded_seed,
+                            num_ctx=num_ctx, num_predict=num_predict,
+                            temperature=temperature, top_p=top_p,
+                            reasoning_effort=effort,
+                        )
+                    else:
+                        h = Harness(client, cfg, sandbox, task, log_dir=outdir)
                 except toolmod.GitGuardError as e:
                     # The guard set is worked out again for every episode, and
                     # a concurrent `git worktree add` leaves a gitdir pointer
@@ -467,7 +526,7 @@ def main():
                        "model_s": round(res.model_latency_s, 1),
                        "prompt_tokens": res.prompt_tokens,
                        "output_tokens": res.output_tokens,
-                       "tool_errors": len(res.errors),
+                       "tool_errors": getattr(res, "tool_errors", len(res.errors)),
                        "errors": res.errors[:8],
                        "peak_prompt_tokens": res.peak_prompt_tokens,
                        "eval_duration_ns": res.eval_duration_ns,
@@ -481,10 +540,10 @@ def main():
                     # evicting a resident local model for a remote failure
                     # kills an unrelated cell. ensure_sole_tenant already makes
                     # this distinction; the retry path must make it too.
-                    if is_api_model(args.model):
+                    if is_api_model(args.model) or local_runtime(args.model) != "ollama":
                         print(f"[runner] first-turn failure on {task.name} "
-                              f"({args.model} is API-served); retrying without "
-                              f"touching the local server", flush=True)
+                              f"({args.model}); retrying without touching ollama",
+                              flush=True)
                         continue
                     print(f"[runner] starved first turn on {task.name}; "
                           f"unsticking server and retrying as sole tenant",

@@ -30,10 +30,11 @@ here is either checked or refused.
 # provenance here and as protocol there makes the two disagree about whether
 # one cell is one experiment. Measured once, on a cell resumed from a second
 # laptop: mh.pool said the episodes pooled, protocol_diff said they did not.
-PROTOCOL_KEYS = ("max_steps", "max_wall", "num_ctx", "num_predict",
+PROTOCOL_KEYS = ("driver", "max_steps", "max_wall", "num_ctx", "num_predict",
                  "temperature", "top_p", "think", "reasoning_effort",
                  "share_gpu", "concurrency", "shell_env",
-                 "env_node", "env_gpu", "env_platform", "env_ollama_version",
+                 "env_node", "env_gpu", "env_platform", "env_local_runtime",
+                 "env_ollama_version",
                  "env_api_provider", "env_api_endpoint")
 
 # The ablation flags themselves, mirroring harness.Config.FLAGS. A config name

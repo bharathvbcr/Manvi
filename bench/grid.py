@@ -16,9 +16,10 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from mh import keystore
 from mh.bench import load_tasks
+from mh.manvi_driver import MANVI_CONFIGS, MANVI_MATRIX, resolve_target
 from mh.runtime import (CellError, cell_rows, ensure_sole_tenant,
-                        is_api_model, is_starved_episode, observed_parallel_slots,
-                        should_rerun_episode)
+                        is_api_model, is_starved_episode, local_runtime,
+                        observed_parallel_slots, should_rerun_episode)
 from run import ACCOUNT_REFUSED_RC, CONFIGS, seed_for_repeat
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -147,6 +148,13 @@ def complete(model, config, tag, n_tasks, repeats, rep_offset=0):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--tag", default="grid")
+    ap.add_argument("--driver", default="mh", choices=("mh", "manvi"),
+                    help="execution driver: 'mh' (Python harness) or 'manvi' "
+                         "(Go `manvi run --json` across all providers)")
+    ap.add_argument("--manvi-bin", default=None,
+                    help="path to the built `manvi` binary (for --driver manvi)")
+    ap.add_argument("--base-url", default=None,
+                    help="override the provider/local server base URL")
     ap.add_argument("--repeats", type=int, default=REPEATS)
     ap.add_argument("--seed", type=int, default=SEED_BASE)
     ap.add_argument("--models", default="",
@@ -194,18 +202,30 @@ def main():
             "that did: concurrent Qwen+Ornith starved Qwen's first turn into a "
             "0-token timeout scored as a failure. Pick one.")
 
-    models = list(MODELS)
+    base_models = list(MANVI_MATRIX) if args.driver == "manvi" else list(MODELS)
+    models = list(base_models)
     if args.models:
         want = {x.strip() for x in args.models.split(",") if x.strip()}
-        models = [(r, m) for r, m in MODELS if r in want or m in want]
-        extra = [x for x in want if x not in {r for r, _ in MODELS}
-                 and x not in {m for _, m in MODELS}]
+        models = [(r, m) for r, m in base_models if r in want or m in want]
+        extra = [x for x in want if x not in {r for r, _ in base_models}
+                 and x not in {m for _, m in base_models}]
         for name in extra:
             models.append(("custom", name))
+    if args.driver == "manvi":
+        for _role, m in models:
+            try:
+                resolve_target(m, base_url=args.base_url)
+            except ValueError as e:
+                raise SystemExit(f"[grid] {e}")
+        valid_configs = MANVI_CONFIGS
+        default_configs = ["full"]
+    else:
+        valid_configs = CONFIGS
+        default_configs = list(GRID_CONFIGS)
     configs = ([c.strip() for c in args.configs.split(",") if c.strip()]
-               or list(GRID_CONFIGS))
+               or default_configs)
     for c in configs:
-        if c not in CONFIGS:
+        if c not in valid_configs:
             raise SystemExit(f"unknown config {c!r}")
     repeats = args.repeats
     if args.hard and not args.tasks:
@@ -240,54 +260,46 @@ def main():
             print(f"[grid] evicted {', '.join(evicted)} so "
                   f"{models[0][1]} runs alone across {args.parallel} cells",
                   flush=True)
-        # ollama serialises requests beyond OLLAMA_NUM_PARALLEL. If it is below
-        # N, the extra cells do not decode concurrently -- they queue, each
-        # episode's wall clock grows by the queue depth, and --max-wall scores
-        # the overflow as model failures. The variable belongs to the ollama
-        # SERVER process, so this can only check what is visible from here; an
-        # unset value is reported as unknown rather than as agreement.
-        want = args.parallel
-        # The runner's own -np is authoritative. OLLAMA_NUM_PARALLEL is a
-        # ceiling the scheduler need not take, and on ollama 0.33.0 it did not:
-        # the variable read 4 and the runner launched with -np 1, so four
-        # concurrent cells would have queued behind one slot at 1.01x the
-        # serial rate while every episode's wall clock grew.
-        slots = observed_parallel_slots()
-        if slots is not None and slots < want:
-            raise SystemExit(
-                f"[grid] the loaded runner has {slots} decode slot(s), below "
-                f"--parallel {want}. OLLAMA_NUM_PARALLEL is only a ceiling; "
-                f"this is what the scheduler actually chose. The extra cells "
-                f"would queue rather than decode, inflating every episode's "
-                f"wall clock into --max-wall timeouts scored as model "
-                f"failures. Run with --parallel {slots}, or make the server "
-                f"allocate more slots and re-check.")
-        if slots is None:
-            print(f"[grid] NOTE: no runner is loaded yet, so the real decode-"
-                  f"slot count could not be read. OLLAMA_NUM_PARALLEL is a "
-                  f"ceiling, not a guarantee -- verify with "
-                  f"`ps -eo args | grep llama-server` once a cell is running "
-                  f"that it shows -np >= {want}.", flush=True)
-        got = os.environ.get("OLLAMA_NUM_PARALLEL")
-        if got is None:
-            print(f"[grid] NOTE: OLLAMA_NUM_PARALLEL is not visible from this "
-                  f"process. It is read by the ollama server, not by the "
-                  f"client, so confirm on the server that it is >= "
-                  f"{want}. Below {want}, the extra cells queue instead of "
-                  f"decoding, and the added wall clock is scored as failures.",
-                  flush=True)
-        else:
-            try:
-                ok = int(got) >= want
-            except ValueError:
-                ok = False
-            if not ok:
+        # ollama serialises requests beyond OLLAMA_NUM_PARALLEL. Only check
+        # Ollama runner slots when Ollama is the local runtime.
+        if local_runtime(models[0][1]) == "ollama":
+            want = args.parallel
+            slots = observed_parallel_slots()
+            if slots is not None and slots < want:
                 raise SystemExit(
-                    f"[grid] OLLAMA_NUM_PARALLEL={got!r} is below --parallel "
-                    f"{want}. The extra cells would queue rather than decode, "
-                    f"inflating every episode's wall clock into --max-wall "
-                    f"timeouts that score as model failures. Raise it on the "
-                    f"ollama server and restart it, or lower --parallel.")
+                    f"[grid] the loaded runner has {slots} decode slot(s), below "
+                    f"--parallel {want}. OLLAMA_NUM_PARALLEL is only a ceiling; "
+                    f"this is what the scheduler actually chose. The extra cells "
+                    f"would queue rather than decode, inflating every episode's "
+                    f"wall clock into --max-wall timeouts scored as model "
+                    f"failures. Run with --parallel {slots}, or make the server "
+                    f"allocate more slots and re-check.")
+            if slots is None:
+                print(f"[grid] NOTE: no runner is loaded yet, so the real decode-"
+                      f"slot count could not be read. OLLAMA_NUM_PARALLEL is a "
+                      f"ceiling, not a guarantee -- verify with "
+                      f"`ps -eo args | grep llama-server` once a cell is running "
+                      f"that it shows -np >= {want}.", flush=True)
+            got = os.environ.get("OLLAMA_NUM_PARALLEL")
+            if got is None:
+                print(f"[grid] NOTE: OLLAMA_NUM_PARALLEL is not visible from this "
+                      f"process. It is read by the ollama server, not by the "
+                      f"client, so confirm on the server that it is >= "
+                      f"{want}. Below {want}, the extra cells queue instead of "
+                      f"decoding, and the added wall clock is scored as failures.",
+                      flush=True)
+            else:
+                try:
+                    ok = int(got) >= want
+                except ValueError:
+                    ok = False
+                if not ok:
+                    raise SystemExit(
+                        f"[grid] OLLAMA_NUM_PARALLEL={got!r} is below --parallel "
+                        f"{want}. The extra cells would queue rather than decode, "
+                        f"inflating every episode's wall clock into --max-wall "
+                        f"timeouts that score as model failures. Raise it on the "
+                        f"ollama server and restart it, or lower --parallel.")
 
     n_tasks = len(load_tasks([t for t in args.tasks.split(",") if t.strip()] or None))
     plan = []
@@ -325,6 +337,12 @@ def main():
                "--tag", args.tag, "--max-steps", str(args.max_steps),
                "--max-wall", str(args.max_wall),
                "--concurrency", str(args.parallel)]
+        if args.driver != "mh":
+            cmd.extend(["--driver", args.driver])
+        if args.manvi_bin:
+            cmd.extend(["--manvi-bin", args.manvi_bin])
+        if args.base_url:
+            cmd.extend(["--base-url", args.base_url])
         if args.share_gpu:
             cmd.append("--share-gpu")
         if args.force:
