@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -217,9 +218,40 @@ func runArgv(ctx context.Context, dir string, argv []string, extraFiles ...*os.F
 // cannot execute code outside the command gate.
 func sanitizedEnv(dir string) []string {
 	env := make([]string, 0, len(childEnvAllowlist)+6)
+	pathIdx := -1
 	for _, name := range childEnvAllowlist {
 		if value, ok := os.LookupEnv(name); ok {
+			if name == "PATH" {
+				pathIdx = len(env)
+			}
 			env = append(env, name+"="+value)
+		}
+	}
+	// Preserve Waylode's lease-shim directory ahead of raw toolchain binaries on
+	// PATH so Manvi inherits lease-shim routing without Forge client dependencies.
+	leaseBin := os.Getenv("WAYLODE_LEASE_BIN")
+	if leaseBin == "" {
+		leaseBin = os.Getenv("GITPULSE_LEASE_BIN")
+	}
+	if leaseBin != "" {
+		if pathIdx >= 0 {
+			curPath := strings.TrimPrefix(env[pathIdx], "PATH=")
+			found := false
+			for _, p := range filepath.SplitList(curPath) {
+				if p == leaseBin {
+					found = true
+					break
+				}
+			}
+			if !found {
+				if curPath == "" {
+					env[pathIdx] = "PATH=" + leaseBin
+				} else {
+					env[pathIdx] = "PATH=" + leaseBin + string(os.PathListSeparator) + curPath
+				}
+			}
+		} else {
+			env = append(env, "PATH="+leaseBin)
 		}
 	}
 	// PWD is the shell's own idea of where it is; leaving the operator's would
@@ -248,6 +280,9 @@ var childEnvAllowlist = []string{
 	"TMPDIR", "TMP", "TEMP",
 	// Text handling and clock, so output is not silently mangled or misdated.
 	"LANG", "LC_ALL", "LC_CTYPE", "TZ",
+	// Waylode build-lease shim routing (PATH directory and nested-lease markers).
+	"WAYLODE_LEASE_BIN", "GITPULSE_LEASE_BIN",
+	"WAYLODE_LEASE_HELD", "GITPULSE_LEASE_HELD", "CARGO_SLOT_HELD",
 	// Toolchain caches and roots. Dropping these does not fail closed, it
 	// fails slow: every command becomes a cold rebuild.
 	"GOROOT", "GOPATH", "GOCACHE", "GOMODCACHE", "GOFLAGS", "GOTMPDIR",
