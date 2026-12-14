@@ -197,7 +197,11 @@ func writePRGateSection(b *strings.Builder, r prgate.Report) {
 // unanchored names the findings that could not be tied to a shown line: they
 // stay in the record, but a claim nobody could locate asks for a person and
 // never on its own requires changes.
-func prVerdict(gate prgate.Report, completed, total int, findings []dc.ReviewFinding, filesOmitted int, unanchored []string) PRReviewVerdict {
+//
+// reviewersAtCap is how many reviewers returned as many findings as the cap
+// allows: what they held back was never counted, so a review where any did
+// cannot say it found no concerns.
+func prVerdict(gate prgate.Report, completed, total int, findings []dc.ReviewFinding, filesOmitted int, unanchored []string, reviewersAtCap int) PRReviewVerdict {
 	rank := map[string]int{PRVerdictNoConcerns: 0, PRVerdictNeedsReview: 1, PRVerdictChangesRequired: 2}
 	v := PRReviewVerdict{Recommendation: PRVerdictNoConcerns, DecidedBy: []string{}}
 	raise := func(to, why string) {
@@ -208,6 +212,11 @@ func prVerdict(gate prgate.Report, completed, total int, findings []dc.ReviewFin
 	}
 	switch gate.Outcome {
 	case prgate.OutcomeSuccess:
+		// Advisory findings do not fail the gate, but they are deterministic
+		// findings about this change: a person reads them.
+		if n := gate.Summary.AdvisoryFindings; n > 0 {
+			raise(PRVerdictNeedsReview, fmt.Sprintf("devcouncil pr-gate passed with %d advisory finding(s)", n))
+		}
 	case prgate.OutcomeFailure:
 		raise(PRVerdictChangesRequired, fmt.Sprintf("devcouncil pr-gate failed: %d blocking finding(s)", gate.Summary.BlockingFindings))
 	default:
@@ -239,6 +248,9 @@ func prVerdict(gate prgate.Report, completed, total int, findings []dc.ReviewFin
 	}
 	if filesOmitted > 0 {
 		raise(PRVerdictNeedsReview, fmt.Sprintf("%d changed file(s) were not shown to the reviewers", filesOmitted))
+	}
+	if reviewersAtCap > 0 {
+		raise(PRVerdictNeedsReview, fmt.Sprintf("%d reviewer(s) reached the findings cap, so findings may be missing", reviewersAtCap))
 	}
 	var blockers, majors, loose int
 	for _, f := range findings {

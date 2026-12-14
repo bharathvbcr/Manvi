@@ -1130,11 +1130,12 @@ func TestPRReviewAutoFixBoundsFileReadWindow(t *testing.T) {
 	}
 
 	// Verify byte cap directly on a single huge minified line.
-	hugePath := filepath.Join(t.TempDir(), "minified.js")
+	hugeDir := t.TempDir()
+	hugePath := filepath.Join(hugeDir, "minified.js")
 	if err := os.WriteFile(hugePath, []byte(strings.Repeat("a", 128<<10)), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	snippet, startLine, endLine, truncated, err := readBoundedLineWindow(hugePath, 1, autoFixContextLines, 4096)
+	snippet, startLine, endLine, truncated, err := readBoundedLineWindow(t.Context(), hugeDir, "minified.js", 1, autoFixContextLines, 4096)
 	if err != nil {
 		t.Fatalf("readBoundedLineWindow: %v", err)
 	}

@@ -39,8 +39,11 @@ type PRReviewAttestation struct {
 	FilesOmitted       []PRFileOmission `json:"files_omitted"`
 	UnanchoredFindings []string         `json:"unanchored_findings"`
 	FindingsOverCap    int              `json:"findings_over_cap"`
-	KeyID              string           `json:"key_id"`
-	Signature          string           `json:"signature"`
+	// ReviewersAtCap is signed with the rest, so a relay cannot drop the
+	// warning that reviewers may have held findings back.
+	ReviewersAtCap int    `json:"reviewers_at_cap"`
+	KeyID          string `json:"key_id"`
+	Signature      string `json:"signature"`
 }
 
 // prGateDigest is the SHA-256 of a gate report's canonical encoding.

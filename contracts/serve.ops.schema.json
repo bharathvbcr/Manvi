@@ -3498,6 +3498,10 @@
               "required": false,
               "omitempty": true
             },
+            "reviewers_at_cap": {
+              "type": "integer",
+              "required": true
+            },
             "schema": {
               "type": "string",
               "required": true

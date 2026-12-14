@@ -48,11 +48,11 @@ func TestPRReviewReportsItsOwnCostOnASharedLedger(t *testing.T) {
 func TestPRVerdictUnanchoredBlockerAsksForAPerson(t *testing.T) {
 	clean := prgate.Report{Outcome: prgate.OutcomeSuccess}
 	findings := []dc.ReviewFinding{{ID: "f-1", Severity: dc.SeverityBlocker}}
-	v := prVerdict(clean, 2, 2, findings, 0, []string{"f-1"})
+	v := prVerdict(clean, 2, 2, findings, 0, []string{"f-1"}, 0)
 	if v.Recommendation != PRVerdictNeedsReview {
 		t.Fatalf("unanchored blocker: %+v, want %s", v, PRVerdictNeedsReview)
 	}
-	if v := prVerdict(clean, 2, 2, findings, 0, nil); v.Recommendation != PRVerdictChangesRequired {
+	if v := prVerdict(clean, 2, 2, findings, 0, nil, 0); v.Recommendation != PRVerdictChangesRequired {
 		t.Fatalf("anchored blocker: %+v, want %s", v, PRVerdictChangesRequired)
 	}
 }
