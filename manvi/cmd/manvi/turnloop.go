@@ -111,18 +111,12 @@ func batchToolOffered(pipeline *tools.Registry, coreOnly bool) bool {
 	return harnessrun.BatchToolOffered(pipeline, coreOnly)
 }
 
-const createArtifactTool = "devcouncil_create_artifact"
-
 func artifactToolsOffered(pipeline *tools.Registry, coreOnly bool) bool {
 	return harnessrun.ArtifactToolsOffered(pipeline, coreOnly)
 }
 
 func subagentToolsOffered(pipeline *tools.Registry, coreOnly bool) bool {
 	return harnessrun.SubagentToolsOffered(pipeline, coreOnly)
-}
-
-func toolOffered(pipeline *tools.Registry, coreOnly bool, name string) bool {
-	return harnessrun.ToolOffered(pipeline, coreOnly, name)
 }
 
 func assertInvariant(reg *flags.Registry) bool {
@@ -136,10 +130,6 @@ func buildTurnSurface(base *tools.Registry, coreOnly, dynamicRequested bool, pre
 
 func resolveToolProfile(reg *flags.Registry, provider string) tools.Profile {
 	return harnessrun.ResolveToolProfile(reg, provider)
-}
-
-func toolIdleTurns(reg *flags.Registry) int {
-	return harnessrun.ToolIdleTurns(reg)
 }
 
 func dynamicToolsEnabled(reg *flags.Registry, provider string) bool {
