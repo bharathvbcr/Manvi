@@ -46,11 +46,11 @@ node scripts/check-release.mjs "${check_args[@]}"
 
 curated="docs/releases/${RELEASE_TAG}.md"
 binaries=()
-while IFS= read -r file; do binaries+=("$file"); done < <(find dist -maxdepth 1 -type f -name 'manvi-*' ! -name '*.sbom.cdx.json' | sort)
+while IFS= read -r file; do binaries+=("$file"); done < <(find dist -maxdepth 1 -type f \( -name 'manvi-*' -o -name 'anthropic-account-*' \) ! -name '*.sbom.cdx.json' | sort)
 sboms=()
-while IFS= read -r file; do sboms+=("$file"); done < <(find dist -maxdepth 1 -type f -name 'manvi-*.sbom.cdx.json' | sort)
-if [[ "${#binaries[@]}" -ne 10 || "${#sboms[@]}" -ne 10 || ! -s dist/SHA256SUMS ]]; then
-  echo "expected 10 binaries (5 manvi + 5 manvi-desktop), 10 SBOMs and SHA256SUMS, found ${#binaries[@]} binaries and ${#sboms[@]} SBOMs" >&2
+while IFS= read -r file; do sboms+=("$file"); done < <(find dist -maxdepth 1 -type f \( -name 'manvi-*.sbom.cdx.json' -o -name 'anthropic-account-*.sbom.cdx.json' \) | sort)
+if [[ "${#binaries[@]}" -ne 15 || "${#sboms[@]}" -ne 15 || ! -s dist/SHA256SUMS ]]; then
+  echo "expected 15 binaries (5 manvi + 5 manvi-desktop + 5 anthropic-account), 15 SBOMs and SHA256SUMS, found ${#binaries[@]} binaries and ${#sboms[@]} SBOMs" >&2
   printf '  %s\n' "${binaries[@]}" "${sboms[@]}" >&2
   exit 1
 fi
@@ -63,13 +63,13 @@ notes="dist/RELEASE_NOTES.md"
   fi
   cat "$curated"
   printf '\n\n---\n\n### Build variants\n\n'
-  printf -- '- Each platform ships both `manvi` (CLI) and `manvi-desktop` (desktop broker).\n'
-  printf -- '- `manvi-<tag>-windows-amd64.exe` is built with `CGO_ENABLED=0`: it has no Gusset engine (gusset supports only unix targets). Neither Windows binary is Authenticode-signed.\n'
-  printf -- '- Every binary (`manvi` and `manvi-desktop`) has a CycloneDX SBOM beside it (`<binary>.sbom.cdx.json`); `SHA256SUMS` covers all binaries and SBOMs.\n'
+  printf -- '- Each platform ships `manvi` (CLI), `manvi-desktop` (desktop broker), and `anthropic-account` (multi-account launcher, built pure Go with `CGO_ENABLED=0`).\n'
+  printf -- '- `manvi-<tag>-windows-amd64.exe` is built with `CGO_ENABLED=0`: it has no Gusset engine (gusset supports only unix targets). On Windows, `anthropic-account --credential-fd` returns `"not supported on this platform"`. None of the Windows binaries are Authenticode-signed.\n'
+  printf -- '- Every binary (`manvi`, `manvi-desktop`, and `anthropic-account`) has a CycloneDX SBOM beside it (`<binary>.sbom.cdx.json`); `SHA256SUMS` covers all binaries and SBOMs.\n'
   if [[ "$unsigned" == "1" ]]; then
     printf -- '- macOS: UNSIGNED (see above).\n'
   else
-    printf -- '- macOS binaries (`manvi` and `manvi-desktop`) are signed with a Developer ID certificate and notarized.\n'
+    printf -- '- macOS binaries (`manvi`, `manvi-desktop`, and `anthropic-account`) are signed with a Developer ID certificate and notarized.\n'
   fi
 } > "$notes"
 

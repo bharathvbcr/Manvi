@@ -626,3 +626,39 @@ func TestNonAnthropicAllowlistCoversCatalogue(t *testing.T) {
 		}
 	}
 }
+
+func TestVersionSubcommand(t *testing.T) {
+	prev := stampedVersion
+	t.Cleanup(func() { stampedVersion = prev })
+
+	h := newHarness(t, "")
+	stampedVersion = "v1.2.3"
+	for _, arg := range []string{"version", "--version"} {
+		if code := h.run("", arg); code != 0 {
+			t.Fatalf("%s exited %d, stderr=%q", arg, code, h.stderr.String())
+		}
+		if got := strings.TrimSpace(h.stdout.String()); got != "anthropic-account v1.2.3" {
+			t.Errorf("%s stdout = %q, want %q", arg, got, "anthropic-account v1.2.3")
+		}
+		if len(h.keychain.reads) != 0 {
+			t.Errorf("%s touched Keychain: %v", arg, h.keychain.reads)
+		}
+	}
+
+	stampedVersion = ""
+	if code := h.run("", "version"); code != 0 {
+		t.Fatalf("unstamped version exited %d, stderr=%q", code, h.stderr.String())
+	}
+	if got := strings.TrimSpace(h.stdout.String()); !strings.HasPrefix(got, "anthropic-account ") {
+		t.Errorf("unstamped version stdout = %q, want prefix %q", got, "anthropic-account ")
+	}
+
+	if code := h.run("", "version", "extra"); code != 2 {
+		t.Errorf("version extra exited %d, want 2", code)
+	}
+
+	h.failStdout = true
+	if code := h.run("", "version"); code != 1 {
+		t.Errorf("version with broken stdout exited %d, want 1", code)
+	}
+}

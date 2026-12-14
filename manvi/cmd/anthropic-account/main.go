@@ -12,6 +12,7 @@
 //	anthropic-account which [--account NAME] [--repo DIR] [--json]
 //	anthropic-account list [--json]
 //	anthropic-account doctor
+//	anthropic-account version
 //
 // It puts the key into a child's environment. Manvi reads the same Keychain
 // item itself when its environment has no Anthropic key, choosing the account
@@ -35,11 +36,18 @@ import (
 	"os"
 	"os/exec"
 	"os/user"
+	"runtime/debug"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
 )
+
+// stampedVersion is the release stamp, set at link time:
+//
+//	go build -ldflags "-X main.stampedVersion=v1.2.3" ./cmd/anthropic-account
+var stampedVersion string
 
 // deps is everything run touches outside its arguments, so a test can drive
 // a launch without a Keychain or replacing the test binary.
@@ -96,7 +104,8 @@ const usage = `usage:
   anthropic-account exec [--account NAME] [--repo DIR] [--no-fallback] [--credential-fd] [--keep-base-url] -- CMD [ARG...]
   anthropic-account which [--account NAME] [--repo DIR] [--json]
   anthropic-account list [--json]
-  anthropic-account doctor`
+  anthropic-account doctor
+  anthropic-account version`
 
 // diag writes a diagnostic to a stream the launcher has no better place to
 // report a failure on: the write that fails here is the one that would carry
@@ -134,6 +143,8 @@ func run(args []string, d deps) int {
 		err = runList(args[1:], d)
 	case "doctor":
 		err = runDoctor(args[1:], d)
+	case "version", "--version":
+		err = runVersion(args[1:], d)
 	case "-h", "--help", "help":
 		out := printer{w: d.stdout}
 		out.printf("%s\n", usage)
@@ -371,6 +382,27 @@ func runDoctor(args []string, d deps) error {
 	if missing > 0 {
 		return fmt.Errorf("%d of %d accounts have no usable Keychain item", missing, len(accounts))
 	}
+	return out.err
+}
+
+func versionString() string {
+	if v := strings.TrimSpace(stampedVersion); v != "" {
+		return v
+	}
+	if info, ok := debug.ReadBuildInfo(); ok && info != nil {
+		if v := strings.TrimSpace(info.Main.Version); v != "" && v != "(devel)" {
+			return v
+		}
+	}
+	return "dev"
+}
+
+func runVersion(args []string, d deps) error {
+	if len(args) > 0 {
+		return &usageError{msg: "version: unexpected arguments"}
+	}
+	out := printer{w: d.stdout}
+	out.printf("anthropic-account %s\n", versionString())
 	return out.err
 }
 
