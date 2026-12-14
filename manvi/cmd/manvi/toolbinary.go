@@ -46,18 +46,49 @@ func ownDir() string {
 	return filepath.Dir(exe)
 }
 
-// managedCurrentBinDir returns the authoritative managed toolchain bin
-// directory (~/.devcouncil/current/bin, or $DEVCOUNCIL_HOME/current/bin when
-// DEVCOUNCIL_HOME is an absolute path), or "" when no home directory is known.
-func managedCurrentBinDir() string {
+// managedRoot is the managed toolchain root scripts/install.sh installs into:
+// $DEVCOUNCIL_HOME when that is an absolute path, else ~/.devcouncil, or ""
+// when no home directory is known.
+func managedRoot() string {
 	if root := strings.TrimSpace(os.Getenv("DEVCOUNCIL_HOME")); root != "" && filepath.IsAbs(root) {
-		return filepath.Join(root, "current", "bin")
+		return root
 	}
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" || !filepath.IsAbs(home) {
 		return ""
 	}
-	return filepath.Join(home, ".devcouncil", "current", "bin")
+	return filepath.Join(home, ".devcouncil")
+}
+
+// managedCurrentBinDir returns the managed toolchain's active bin directory
+// (<managedRoot>/current/bin), but only when this binary is itself a managed
+// install: its own resolved directory lies under <managedRoot>/releases. It
+// returns "" otherwise.
+//
+// The condition is what keeps the managed directory from shadowing a trusted
+// binary. A release installed somewhere else (Homebrew, a package, --prefix
+// under the old layout) finds its companions beside itself, where its
+// installer put them. ~/.devcouncil is a home-directory path that nothing on
+// such a host has to have created, so honouring it there would let whatever
+// writes a file into ~/.devcouncil/current/bin take precedence over the
+// installed companion without appearing on the operator's PATH. A managed
+// manvi already trusts that root for its own image, so preferring the active
+// release's companions there adds no new source of executables: it only keeps
+// an older release's manvi from running beside a newer release's tools.
+func managedCurrentBinDir() string {
+	root := managedRoot()
+	if root == "" {
+		return ""
+	}
+	own := ownDir()
+	if own == "" {
+		return ""
+	}
+	inside, err := mcp.PathIsInside(filepath.Join(root, "releases"), own)
+	if err != nil || !inside {
+		return ""
+	}
+	return filepath.Join(root, "current", "bin")
 }
 
 // agentWritable reports whether path lies inside the project root or the
@@ -202,11 +233,14 @@ func untrustedNote(name, resolved string) string {
 //     is what the operator meant when they launched manvi, and a client that
 //     later runs the program with its own Dir (devmap and dcgrep run in the
 //     project root) must not re-anchor it under the agent's tree;
-//  2. the directory holding this binary, which is where an installer puts the
+//  2. the managed toolchain's active bin directory, when this binary is itself
+//     a managed install (see managedCurrentBinDir), so an older release's
+//     manvi runs the active release's companions;
+//  3. the directory holding this binary, which is where an installer puts the
 //     companions;
-//  3. PATH.
+//  4. PATH.
 //
-// Candidates 2 and 3 are accepted only when their resolved path lies outside
+// Candidates 2 to 4 are accepted only when their resolved path lies outside
 // the project root and the working directory. A release binary run from
 // ./dist inside the repository has a directory the agent can write, and an
 // operator PATH can name a directory in the repository (./bin, a GOBIN inside

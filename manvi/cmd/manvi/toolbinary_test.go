@@ -338,9 +338,10 @@ func TestAReleaseBuildNeverFallsBackToExecTimePATHSearch(t *testing.T) {
 	}
 }
 
-// TestManagedCurrentBinBeatsOwnDirAndPATH verifies that a release build
-// resolves companion binaries from ~/.devcouncil/current/bin ahead of stale
-// copies in ownDir() and PATH, while still honouring explicit env overrides.
+// TestManagedCurrentBinBeatsOwnDirAndPATH verifies that a managed release build
+// (one running from <DEVCOUNCIL_HOME>/releases/<id>/bin) resolves companion
+// binaries from <DEVCOUNCIL_HOME>/current/bin ahead of stale copies beside
+// itself and on PATH, while still honouring explicit env overrides.
 func TestManagedCurrentBinBeatsOwnDirAndPATH(t *testing.T) {
 	managedHome := t.TempDir()
 	t.Setenv("DEVCOUNCIL_HOME", managedHome)
@@ -354,7 +355,11 @@ func TestManagedCurrentBinBeatsOwnDirAndPATH(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	own := t.TempDir()
+	// This manvi is an older managed release; current points at a newer one.
+	own := filepath.Join(managedHome, "releases", "v0.9.0", "bin")
+	if err := os.MkdirAll(own, 0o750); err != nil {
+		t.Fatal(err)
+	}
 	writeExecutable(t, filepath.Join(own, exe("dcstore-managed")), "#!/bin/sh\nexit 0\n")
 	pathDir := t.TempDir()
 	writeExecutable(t, filepath.Join(pathDir, exe("dcstore-managed")), "#!/bin/sh\nexit 0\n")
@@ -392,7 +397,11 @@ func TestManagedCurrentBinStillEnforcesTrustedLaunchable(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	trustedOwn := t.TempDir()
+	// A managed release, so current/bin is consulted (and must be refused).
+	trustedOwn := filepath.Join(managedHome, "releases", "v1.0.0", "bin")
+	if err := os.MkdirAll(trustedOwn, 0o750); err != nil {
+		t.Fatal(err)
+	}
 	good := filepath.Join(trustedOwn, exe("dcverify-trust"))
 	writeExecutable(t, good, "#!/bin/sh\nexit 0\n")
 
@@ -407,3 +416,32 @@ func TestManagedCurrentBinStillEnforcesTrustedLaunchable(t *testing.T) {
 	}
 }
 
+// TestManagedCurrentBinDoesNotShadowANonManagedInstall verifies that a release
+// installed outside the managed root keeps the companion its installer put
+// beside it: a <DEVCOUNCIL_HOME>/current/bin that this manvi was never
+// installed from must not take precedence over that trusted binary.
+func TestManagedCurrentBinDoesNotShadowANonManagedInstall(t *testing.T) {
+	managedHome := t.TempDir()
+	t.Setenv("DEVCOUNCIL_HOME", managedHome)
+	relBin := filepath.Join(managedHome, "releases", "planted", "bin")
+	if err := os.MkdirAll(relBin, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	writeExecutable(t, filepath.Join(relBin, exe("dcstore-shadow")), "#!/bin/sh\nexit 0\n")
+	if err := os.Symlink(filepath.Join("releases", "planted"), filepath.Join(managedHome, "current")); err != nil {
+		t.Fatal(err)
+	}
+
+	own := t.TempDir()
+	installed := filepath.Join(own, exe("dcstore-shadow"))
+	writeExecutable(t, installed, "#!/bin/sh\nexit 0\n")
+	t.Setenv("PATH", t.TempDir())
+	releaseStandIn(t, own)
+
+	if got := toolBinary("MANVI_TEST_MANAGED_SHADOW", "dcstore-shadow"); got != resolvedPath(t, installed) {
+		t.Fatalf("toolBinary = %q, want the companion beside the binary %q", got, resolvedPath(t, installed))
+	}
+	if dir := managedCurrentBinDir(); dir != "" {
+		t.Fatalf("managedCurrentBinDir = %q for a binary outside the managed root, want empty", dir)
+	}
+}
