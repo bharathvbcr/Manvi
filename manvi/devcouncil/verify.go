@@ -833,12 +833,14 @@ func runGitWhole(ctx context.Context, root string, args ...string) (gitCapture, 
 //     on the same grounds. The agent can name the filter in a .gitattributes it
 //     can write, but that runs the operator's own command on content the agent
 //     already controls. A clean filter runs on add, and on diff and status.
-//   - devcouncil_exec_command running `git commit` keeps repository hooks. The
-//     agent's shell already runs arbitrary commands under the same command gate,
-//     so a hook it wrote or triggers runs nothing it could not run directly: no
-//     escalation. The post-exec ref guard (refguard.go) is the content control
-//     there. (Recorded here because tools.go, where exec_command is documented,
-//     was out of this change's scope.)
+//   - devcouncil_exec_command also disables repository hooks and fsmonitor
+//     (core.hooksPath=<null device>, core.fsmonitor=false) via GIT_CONFIG_*
+//     in sanitizedEnv (exec_tools.go), matching gitSpec here, and scrubs all
+//     unsafe GIT_* variables from the child environment. Writable hook
+//     directories (.husky, .githooks, .git/hooks) therefore cannot execute
+//     code during `git status` or `git commit` under devcouncil_exec_command,
+//     while operator commit signing and clean filters remain untouched. The
+//     post-exec ref guard (refguard.go) remains as the content control.
 //
 // core.fsmonitor=false is the same class: the repository's config can name a
 // program that git runs on diff, ls-files, status and add, and one that answers
