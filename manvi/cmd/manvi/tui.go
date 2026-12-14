@@ -1103,16 +1103,46 @@ func (h *harnessHost) NewSession(ctx context.Context) (string, string, error) {
 		})
 	}
 	if resumedLog != nil {
-		for _, e := range resumedLog.Events() {
-			if e.Type != session.LeaseChanged {
-				continue
-			}
-			for _, out := range ui.Project(e) {
-				sink.Emit(out)
+		held := ""
+		if s.native != nil {
+			held = s.native.Session().TaskID
+		}
+		replayResumedLeases(sink, resumedLog.Events(), held)
+	}
+	return s.id, s.title, nil
+}
+
+// replayResumedLeases projects the lease history a resumed log recorded, then
+// states the lease this session actually holds.
+//
+// A lease belongs to the process that checked it out. A resumed session's
+// registry starts out holding nothing, so an acquisition the earlier run never
+// released — it crashed, or was killed before shutdown gave the lease back — is
+// history rather than a lease this session can renew or release. Replayed on
+// its own it left the status bar, dashboard, switcher and inspector naming a
+// task this session does not hold, and closing the session released nothing
+// because nothing was held. The closing event settles every view on held.
+func replayResumedLeases(sink ui.Sink, events []session.Event, held string) {
+	shown := ""
+	for _, e := range events {
+		if e.Type != session.LeaseChanged {
+			continue
+		}
+		for _, out := range ui.Project(e) {
+			sink.Emit(out)
+			if out.Kind == ui.KindLease {
+				shown = out.TaskID
 			}
 		}
 	}
-	return s.id, s.title, nil
+	if shown == held {
+		return
+	}
+	text := "holding the lease on " + held
+	if shown != "" {
+		text = "the lease on " + shown + " was taken by the resumed run and is not held by this session"
+	}
+	sink.Emit(ui.Event{Kind: ui.KindLease, At: time.Now().UTC(), TaskID: held, Text: text})
 }
 
 // describeModel reports the model that would be used, and — when there is none
