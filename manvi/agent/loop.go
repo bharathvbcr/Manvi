@@ -169,7 +169,9 @@ type TurnStopping struct {
 	// would be certifying a sentence that stops mid-word.
 	Truncated bool
 	// Empty reports that the ending response carried no answer and no tool
-	// call.
+	// call. agent.Loop performs one bounded, replayability-aware empty recovery
+	// bounce before consulting TurnStopping listeners, so listeners only observe
+	// Empty == true if the empty response persists or the bounce budget is spent.
 	Empty bool
 
 	// Final is true when this is the check's last look at the turn and it will
@@ -1384,9 +1386,9 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 	// malformed-call recovery controller.
 	l.turnCoreToolsOnly.Store(false)
 	malformedCtrl := newMalformedController(l.cfg.MaxMalformedRetries, l.cfg.MaxMalformedTotal)
-	// emptyBounced tracks whether this turn has already bounced once for an
-	// empty-answer response (whether via a TurnStopping listener or the loop's
-	// own fallback), preventing repeated or double bounces on empty turns.
+	// emptyBounced tracks whether this turn has already used its single
+	// loop-level recovery bounce for an empty-answer response, preventing
+	// repeated bounces on persistently empty turns.
 	emptyBounced := false
 	for step := 1; ; step++ {
 		if err := ctx.Err(); err != nil {
@@ -2384,17 +2386,57 @@ func (l *Loop) chargeStep(out *Outcome, calls, malformed int, tally stepTally) {
 }
 
 // EmptyBouncePrompt returns the harness recovery prompt used when a model step
-// produced no visible answer or tool call (e.g., a reasoning-only turn). When
-// truncated is true, the prompt acknowledges that generation hit the output
-// limit before emitting visible text rather than asking the model to continue
-// text that was never shown.
+// produced no visible answer or tool call (e.g., a reasoning-only turn),
+// assuming the active provider replays reasoning blocks. Use
+// EmptyBouncePromptFor when replayability is known.
 func EmptyBouncePrompt(truncated bool) string {
+	return EmptyBouncePromptFor(truncated, true)
+}
+
+// EmptyBouncePromptFor returns the harness recovery prompt used when a model
+// step produced no visible answer or tool call (e.g., a reasoning-only turn).
+// When truncated is true, the wording reflects whether the active provider
+// replays the reasoning-only assistant message on the next request: for
+// non-replayable providers (such as local servers where PrepareHistoryFor
+// drops the emptied message), it notes that prior thinking was dropped from
+// conversation history rather than asking the model to continue it.
+func EmptyBouncePromptFor(truncated, replayable bool) string {
 	if truncated {
-		return "Your previous response hit the output limit before producing a visible answer. " +
-			"Provide your final answer now — concisely, without extended reasoning."
+		if !replayable {
+			return "Your previous response hit the output limit during reasoning before producing a visible answer, " +
+				"and its prior thinking was dropped from conversation history. " +
+				"Provide a brief final answer now without extended reasoning."
+		}
+		return "Your previous response hit the output limit during reasoning before producing a visible answer. " +
+			"Continue concisely from your reasoning and provide your final answer now."
 	}
 	return "Your previous response produced no visible answer or tool call. " +
 		"Provide your final answer now, or call a tool if more work is needed."
+}
+
+// emptyReasoningReplayable reports whether an empty assistant message carries
+// reasoning blocks that the active provider will replay on the next request.
+// It delegates to llm.MessageReasoningReplayable (the same rule PrepareHistoryFor
+// uses to decide whether to drop the emptied message) and falls back to the
+// provider's llm.ReasoningReplayer capability if provenance was not stamped.
+func (l *Loop) emptyReasoningReplayable(msg llm.Message) bool {
+	hasReasoning := false
+	for _, block := range msg.Content {
+		if block.Kind() == llm.KindReasoning {
+			hasReasoning = true
+			break
+		}
+	}
+	if !hasReasoning {
+		return false
+	}
+	if msg.Provenance != nil {
+		return llm.MessageReasoningReplayable(msg, l.cfg.Provider, l.cfg.Model)
+	}
+	if replayer, ok := l.cfg.Provider.(llm.ReasoningReplayer); ok {
+		return replayer.ReplayableOn(l.cfg.Model, l.cfg.Model)
+	}
+	return true
 }
 
 // closeOrBounce handles a step whose response made no tool calls: the turn
@@ -2420,12 +2462,36 @@ func (l *Loop) closeOrBounce(ctx context.Context, out *Outcome, turn int, respon
 	// Cancellation short-circuits it. A cancelled turn is the operator
 	// saying stop, and a bounce fired on the way out would spend
 	// another model call on work nobody is waiting for. Checked before
-	// the listeners run rather than after, so a sensor that shells out
-	// is not started either.
+	// empty recovery and before the listeners run, so a sensor that
+	// shells out is not started either.
 	if err := ctx.Err(); err != nil {
 		l.markCheckpointMissed(out)
 		return true, err
 	}
+
+	// Bounded loop-level empty-answer recovery: when a response carried no
+	// visible text (e.g., a reasoning-only turn), ask once for a visible answer
+	// before consulting external TurnStopping listeners so every agent.Loop
+	// caller (CLI, TUI, sub-agents) gets consistent recovery and mutating turns
+	// keep l.unchecked set until a non-empty answer arrives. Exhausted
+	// zero-token null responses (isNullResponse) are handled by their own retry
+	// loop and are deliberately excluded here.
+	if out.FinalEmpty && !isNullResponse(response) && !*emptyBounced && out.Bounces < MaxCheckpointBounces {
+		inject := EmptyBouncePromptFor(out.FinalTruncated, l.emptyReasoningReplayable(response.Message))
+		if _, err := l.log.Append(session.UserMessage, session.MessageData{
+			Message: llm.Message{
+				Role:    llm.RoleUser,
+				Content: []llm.ContentBlock{llm.TextBlock{Text: inject}},
+			},
+			Origin: session.OriginHarness,
+		}); err != nil {
+			return false, err
+		}
+		*emptyBounced = true
+		out.Bounces++
+		return false, nil
+	}
+
 	checkpoint := &TurnStopping{
 		Turn: turn, Steps: out.Steps, Response: response,
 		Mutated: out.Mutated, Wrote: out.Wrote,
@@ -2442,14 +2508,6 @@ func (l *Loop) closeOrBounce(ctx context.Context, out *Outcome, turn int, respon
 		return true, nil
 	}
 	inject := strings.TrimSpace(checkpoint.Inject)
-	// Bounded empty-answer fallback: when a response carried no visible text
-	// (e.g., a reasoning-only turn) and no TurnStopping listener injected a
-	// recovery prompt, ask once for a visible answer. Exhausted zero-token
-	// null responses (isNullResponse) are handled by their own retry loop and
-	// are deliberately excluded here.
-	if inject == "" && out.FinalEmpty && !isNullResponse(response) && !*emptyBounced {
-		inject = EmptyBouncePrompt(out.FinalTruncated)
-	}
 	if inject == "" {
 		return true, nil
 	}
@@ -2481,9 +2539,6 @@ func (l *Loop) closeOrBounce(ctx context.Context, out *Outcome, turn int, respon
 		Origin: session.OriginHarness,
 	}); err != nil {
 		return false, err
-	}
-	if out.FinalEmpty {
-		*emptyBounced = true
 	}
 	out.Bounces++
 	return false, nil

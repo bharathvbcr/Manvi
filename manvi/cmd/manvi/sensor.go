@@ -151,48 +151,24 @@ func (s *sensor) check(ctx context.Context, e *agent.TurnStopping) error {
 	// is not a failure of the check: a cancelled turn does not reach it.
 	_, _ = s.await(ctx, e.Turn)
 
-	// A cut-off or empty answer is not a finished one. Handled before the
-	// mutation test because it applies to a question as much as to an edit: a
-	// turn that ran out of room mid-sentence or spent its response on reasoning
-	// without producing visible text or a tool call has not answered, whatever
-	// else it did. Guarded by !e.Final because the final look at a turn the
-	// ceiling ended has nowhere to send the model.
-	if !e.Final && e.Bounce == 0 {
-		switch {
-		case e.Truncated && e.Empty:
-			e.Verdict = agent.SensorFailed
-			// Nothing was read: the answer is sent back before the files are.
-			e.Unexamined = true
-			e.Inject = agent.EmptyBouncePrompt(true)
-			return s.record(e, session.VerifyReportData{
-				Verdict:  string(agent.SensorFailed),
-				Source:   "empty output cap",
-				Findings: []string{"reasoning hit the output cap before any visible answer appeared"},
-				Bounce:   e.Bounce,
-			})
-		case e.Truncated:
-			e.Verdict = agent.SensorFailed
-			// Nothing was read: the answer is sent back before the files are.
-			e.Unexamined = true
-			e.Inject = "Your previous answer stopped at the output limit, so it is cut off rather " +
-				"than complete. Finish it — briefly. Do not restate what you already said."
-			return s.record(e, session.VerifyReportData{
-				Verdict: string(agent.SensorFailed), Source: "output cap",
-				Findings: []string{"the answer was truncated by the output cap"},
-				Bounce:   e.Bounce,
-			})
-		case e.Empty:
-			e.Verdict = agent.SensorFailed
-			// Nothing was read: the answer is sent back before the files are.
-			e.Unexamined = true
-			e.Inject = agent.EmptyBouncePrompt(false)
-			return s.record(e, session.VerifyReportData{
-				Verdict:  string(agent.SensorFailed),
-				Source:   "empty response",
-				Findings: []string{"the response produced no visible answer or tool call"},
-				Bounce:   e.Bounce,
-			})
-		}
+	// A cut-off answer is not a finished one. Handled before the mutation test
+	// because it applies to a question as much as to an edit: a turn that ran
+	// out of room mid-sentence has not answered, whatever else it did. Empty
+	// responses (e.Empty) are recovered inside agent.Loop before TurnStopping
+	// listeners run, so sensor.check only handles non-empty truncations here.
+	// Guarded by !e.Final because the final look at a turn the ceiling ended
+	// has nowhere to send the model.
+	if !e.Final && e.Bounce == 0 && e.Truncated && !e.Empty {
+		e.Verdict = agent.SensorFailed
+		// Nothing was read: the answer is sent back before the files are.
+		e.Unexamined = true
+		e.Inject = "Your previous answer stopped at the output limit, so it is cut off rather " +
+			"than complete. Finish it — briefly. Do not restate what you already said."
+		return s.record(e, session.VerifyReportData{
+			Verdict: string(agent.SensorFailed), Source: "output cap",
+			Findings: []string{"the answer was truncated by the output cap"},
+			Bounce:   e.Bounce,
+		})
 	}
 
 	if !e.Mutated {

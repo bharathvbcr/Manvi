@@ -287,3 +287,222 @@ func registerWriteTool(t *testing.T, h *harness) {
 		t.Fatalf("register: %v", err)
 	}
 }
+
+type replayableStubProvider struct {
+	llm.Provider
+	replayable bool
+}
+
+func (p replayableStubProvider) ReplayableOn(string, string) bool { return p.replayable }
+
+// TestCheckpointEmptyReasoningTurnBouncesOnceWithoutListener verifies that
+// agent.Loop recovers from a single reasoning-only response without any
+// TurnStopping listener attached.
+func TestCheckpointEmptyReasoningTurnBouncesOnceWithoutListener(t *testing.T) {
+	h := build(t, []replay.Turn{
+		reasoningOnlyTurn("thinking through the answer"),
+		textTurn("visible answer"),
+	}, nil)
+
+	out, err := h.loop.Run(context.Background(), userMsg("answer me"))
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if out.Bounces != 1 {
+		t.Fatalf("Bounces = %d, want 1", out.Bounces)
+	}
+	if out.Steps != 2 {
+		t.Fatalf("Steps = %d, want 2", out.Steps)
+	}
+	if out.FinalEmpty {
+		t.Fatal("FinalEmpty = true after recovery")
+	}
+	if got := strings.TrimSpace(out.Final.Text()); got != "visible answer" {
+		t.Fatalf("Final.Text() = %q, want %q", got, "visible answer")
+	}
+
+	seen := h.provider.Requests()
+	if len(seen) != 2 {
+		t.Fatalf("requests = %d, want 2", len(seen))
+	}
+	last := seen[1].Messages[len(seen[1].Messages)-1].Text()
+	if !strings.Contains(last, EmptyBouncePromptFor(false, true)) {
+		t.Fatalf("step 2 prompt = %q, want %q", last, EmptyBouncePromptFor(false, true))
+	}
+}
+
+// TestCheckpointTruncatedEmptyPromptMatchesProviderReplayability verifies that
+// truncated reasoning-only responses emit distinct harness prompts for
+// non-replayable local providers versus replayable providers.
+func TestCheckpointTruncatedEmptyPromptMatchesProviderReplayability(t *testing.T) {
+	truncatedEmpty := replay.Turn{
+		Chunks:     []llm.Chunk{{Kind: llm.ChunkReasoning, Text: "deep thinking cut off"}},
+		Message:    llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.ReasoningBlock{Text: "deep thinking cut off"}}},
+		StopReason: llm.StopMaxTokens,
+		Usage:      llm.Usage{InputTokens: 100, OutputTokens: 4096},
+	}
+
+	runWith := func(providerName string, replayable bool) string {
+		t.Helper()
+		raw := replay.New(replay.Fixture{
+			Provider:     providerName,
+			Capabilities: []llm.Capability{caps("test-model")},
+			Turns:        []replay.Turn{truncatedEmpty, textTurn("brief answer")},
+		})
+		log := session.NewLog()
+		b := bus.New()
+		loop, err := NewLoop(Config{
+			Provider:        replayableStubProvider{Provider: raw, replayable: replayable},
+			Model:           "test-model",
+			MaxSteps:        5,
+			AssertInvariant: true,
+		}, b, log, tools.NewRegistry(b))
+		if err != nil {
+			t.Fatalf("new loop: %v", err)
+		}
+		out, err := loop.Run(context.Background(), userMsg("explain briefly"))
+		if err != nil {
+			t.Fatalf("run: %v", err)
+		}
+		if out.Bounces != 1 || out.FinalEmpty || out.FinalTruncated {
+			t.Fatalf("outcome = (bounces=%d, empty=%v, truncated=%v), want (1, false, false)",
+				out.Bounces, out.FinalEmpty, out.FinalTruncated)
+		}
+		reqs := raw.Requests()
+		if len(reqs) != 2 {
+			t.Fatalf("requests = %d, want 2", len(reqs))
+		}
+		return reqs[1].Messages[len(reqs[1].Messages)-1].Text()
+	}
+
+	localPrompt := runWith("local", false)
+	cloudPrompt := runWith("anthropic", true)
+
+	if localPrompt == cloudPrompt {
+		t.Fatalf("expected distinct prompts for non-replayable vs replayable providers, both got %q", localPrompt)
+	}
+	if !strings.Contains(localPrompt, EmptyBouncePromptFor(true, false)) {
+		t.Fatalf("local prompt = %q, want %q", localPrompt, EmptyBouncePromptFor(true, false))
+	}
+	if !strings.Contains(localPrompt, "dropped") {
+		t.Fatalf("local prompt should mention dropped prior thinking: %q", localPrompt)
+	}
+	if strings.Contains(localPrompt, "already said") || strings.Contains(localPrompt, "Do not restate") {
+		t.Fatalf("local prompt must not tell model not to restate dropped text: %q", localPrompt)
+	}
+	if !strings.Contains(cloudPrompt, EmptyBouncePromptFor(true, true)) {
+		t.Fatalf("cloud prompt = %q, want %q", cloudPrompt, EmptyBouncePromptFor(true, true))
+	}
+	if !strings.Contains(cloudPrompt, "Continue concisely from your reasoning") {
+		t.Fatalf("cloud prompt should ask model to continue from its reasoning: %q", cloudPrompt)
+	}
+}
+
+// TestCheckpointSecondEmptyResponseClosesTurnWithFinalEmpty verifies that a
+// turn bounces at most once for empty responses, increments out.Bounces, and
+// closes with FinalEmpty (and FinalTruncated when truncated) on a second empty
+// response.
+func TestCheckpointSecondEmptyResponseClosesTurnWithFinalEmpty(t *testing.T) {
+	truncatedEmpty := replay.Turn{
+		Chunks:     []llm.Chunk{{Kind: llm.ChunkReasoning, Text: "still thinking"}},
+		Message:    llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.ReasoningBlock{Text: "still thinking"}}},
+		StopReason: llm.StopMaxTokens,
+		Usage:      llm.Usage{InputTokens: 100, OutputTokens: 4096},
+	}
+	h := build(t, []replay.Turn{truncatedEmpty, truncatedEmpty}, nil)
+
+	out, err := h.loop.Run(context.Background(), userMsg("solve"))
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if out.Bounces != 1 {
+		t.Fatalf("Bounces = %d, want 1", out.Bounces)
+	}
+	if out.Steps != 2 {
+		t.Fatalf("Steps = %d, want 2", out.Steps)
+	}
+	if !out.FinalEmpty || !out.FinalTruncated {
+		t.Fatalf("FinalEmpty=%v FinalTruncated=%v, want both true", out.FinalEmpty, out.FinalTruncated)
+	}
+}
+
+// TestCheckpointMutatedTurnStillInvokesListenerAfterEmptyRecovery verifies that
+// loop-level empty recovery runs before external TurnStopping listeners, keeps
+// l.unchecked set across the bounce, and invokes TurnStopping listeners once a
+// non-empty answer arrives.
+func TestCheckpointMutatedTurnStillInvokesListenerAfterEmptyRecovery(t *testing.T) {
+	h := build(t, []replay.Turn{
+		toolTurn("call-1", "write", `{"path":"a.go"}`),
+		reasoningOnlyTurn("checked the edit"),
+		textTurn("updated a.go"),
+	}, nil)
+	registerWriteTool(t, h)
+
+	var seen []TurnStopping
+	if _, err := OnCheck(h.bus, func(_ context.Context, e *TurnStopping) error {
+		seen = append(seen, *e)
+		e.Verdict = SensorPassed
+		return nil
+	}); err != nil {
+		t.Fatalf("oncheck: %v", err)
+	}
+
+	out, err := h.loop.Run(context.Background(), userMsg("edit a.go"))
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if out.Bounces != 1 {
+		t.Fatalf("Bounces = %d, want 1", out.Bounces)
+	}
+	if out.FinalEmpty {
+		t.Fatal("FinalEmpty = true after recovery")
+	}
+	if out.Sensor != SensorPassed {
+		t.Fatalf("Sensor = %q, want %q", out.Sensor, SensorPassed)
+	}
+	if len(seen) != 1 {
+		t.Fatalf("TurnStopping listener called %d times, want 1 (only after empty recovery)", len(seen))
+	}
+	if !seen[0].Mutated || seen[0].Empty || seen[0].Bounce != 1 {
+		t.Fatalf("TurnStopping = (mutated=%v, empty=%v, bounce=%d), want (true, false, 1)",
+			seen[0].Mutated, seen[0].Empty, seen[0].Bounce)
+	}
+}
+
+// TestCheckpointEmptyBounceRespectsMaxCheckpointBounces verifies that when the
+// turn's bounce budget is already exhausted by prior checkpoint bounces, an
+// empty response does not exceed MaxCheckpointBounces.
+func TestCheckpointEmptyBounceRespectsMaxCheckpointBounces(t *testing.T) {
+	h := build(t, []replay.Turn{
+		textTurn("attempt 1"),
+		textTurn("attempt 2"),
+		reasoningOnlyTurn("out of budget"),
+		textTurn("should not run"),
+	}, nil)
+
+	if _, err := bus.OnSerial(h.bus, func(_ context.Context, e *TurnStopping) error {
+		if !e.Empty {
+			e.Inject = "try again"
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+
+	out, err := h.loop.Run(context.Background(), userMsg("go"))
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if out.Bounces != MaxCheckpointBounces {
+		t.Fatalf("Bounces = %d, want %d", out.Bounces, MaxCheckpointBounces)
+	}
+	if out.Steps != MaxCheckpointBounces+1 {
+		t.Fatalf("Steps = %d, want %d", out.Steps, MaxCheckpointBounces+1)
+	}
+	if !out.FinalEmpty {
+		t.Fatal("FinalEmpty = false, want true when budget was already exhausted")
+	}
+	if h.provider.Remaining() != 1 {
+		t.Fatalf("remaining turns = %d, want 1 (must not spend extra LLM call past MaxCheckpointBounces)", h.provider.Remaining())
+	}
+}

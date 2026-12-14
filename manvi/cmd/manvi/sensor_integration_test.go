@@ -470,8 +470,8 @@ func TestSensorLocalNonTruncatedReasoningOnlyBouncesAndCoalescesWireUser(t *test
 	}
 
 	gotReports := reports(t, log)
-	if len(gotReports) < 2 || gotReports[0].Source != "empty response" || gotReports[0].Verdict != string(agent.SensorFailed) {
-		t.Fatalf("reports = %+v, want initial failed empty response report", gotReports)
+	if len(gotReports) != 1 || gotReports[0].Source != "no change" || gotReports[0].Verdict != string(agent.SensorSkipped) {
+		t.Fatalf("reports = %+v, want single skipped report after loop-level empty recovery", gotReports)
 	}
 
 	reqs := getReqs()
@@ -510,8 +510,8 @@ func TestSensorLocalTruncatedReasoningOnlyBouncesWithEmptyAwarePromptAndCoalesce
 	}
 
 	gotReports := reports(t, log)
-	if len(gotReports) < 2 || gotReports[0].Source != "empty output cap" {
-		t.Fatalf("reports = %+v, want initial empty output cap report", gotReports)
+	if len(gotReports) != 1 || gotReports[0].Source != "no change" || gotReports[0].Verdict != string(agent.SensorSkipped) {
+		t.Fatalf("reports = %+v, want single skipped report after loop-level empty recovery", gotReports)
 	}
 
 	reqs := getReqs()
@@ -522,8 +522,8 @@ func TestSensorLocalTruncatedReasoningOnlyBouncesWithEmptyAwarePromptAndCoalesce
 		t.Fatalf("step 2 roles = %v, want [system user]", got)
 	}
 	step2User := reqs[1].Messages[1].Content
-	if !strings.Contains(step2User, "output limit") || strings.Contains(step2User, "already said") {
-		t.Fatalf("step 2 user content should be empty-aware and not reference prior text: %q", step2User)
+	if !strings.Contains(step2User, "output limit") || !strings.Contains(step2User, "dropped") || strings.Contains(step2User, "already said") {
+		t.Fatalf("step 2 user content should mention dropped prior thinking and not reference prior text: %q", step2User)
 	}
 }
 
@@ -616,7 +616,7 @@ func TestSensorLocalMutatedTurnEmptyFinalResponseBouncesBeforeVerification(t *te
 		t.Fatalf("verifier calls = %d, want 1 (only after recovery bounce)", verifier.calls)
 	}
 	gotReports := reports(t, log)
-	if len(gotReports) != 2 || gotReports[0].Source != "empty response" || gotReports[1].Verdict != string(agent.SensorPassed) {
-		t.Fatalf("reports = %+v, want empty response then passed", gotReports)
+	if len(gotReports) != 1 || gotReports[0].Verdict != string(agent.SensorPassed) {
+		t.Fatalf("reports = %+v, want single passed report after loop-level empty recovery", gotReports)
 	}
 }

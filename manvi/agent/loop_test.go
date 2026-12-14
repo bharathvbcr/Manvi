@@ -1806,24 +1806,12 @@ func TestATerminalFlagDoesNotSurviveIntoALaterStep(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	reopened := false
-	if _, err := bus.OnSerial(h.bus, func(_ context.Context, e *TurnStopping) error {
-		if reopened {
-			return nil
-		}
-		reopened = true
-		e.Inject = "keep the turn open for one more step"
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-
 	out, err := h.loop.Run(context.Background(), userMsg("do the work"))
 	if err != nil {
 		t.Fatalf("run: %v", err)
 	}
-	if !reopened {
-		t.Fatal("the checkpoint never reopened the turn, so this test proves nothing")
+	if out.Bounces != 1 {
+		t.Fatalf("Bounces = %d, want 1 — step 1 never reopened the turn, so this test proves nothing", out.Bounces)
 	}
 	if !out.TruncatedBySteps {
 		t.Fatalf("the turn did not end on the step ceiling (steps=%d); this test proves nothing", out.Steps)
