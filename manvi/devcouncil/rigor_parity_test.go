@@ -38,14 +38,8 @@ func TestRigorWireParityDisallowUnknownFields(t *testing.T) {
 	if health.SchemaVersion == nil || *health.SchemaVersion != rigorSchemaVersion {
 		t.Fatalf("health schema_version = %v, want %d", health.SchemaVersion, rigorSchemaVersion)
 	}
-	// capabilities is additive in v1: the pinned DevCouncil binary may omit it,
-	// while newer binaries advertise it. In both cases DisallowUnknownFields()
-	// above verifies wire parity and available() verifies compatibility.
 	if err := (rigorClient{Binary: bin}).available(context.Background()); err != nil {
 		t.Fatalf("rigorClient.available() rejected real dcverify binary: %v", err)
-	}
-	if health.Capabilities != nil && len(health.Capabilities) == 0 {
-		t.Fatalf("dcverify health advertised an empty capabilities array: %s", healthOut)
 	}
 
 	// 2. Check reply parity exercising findings, coverage gaps, skipped_by_type,
@@ -80,10 +74,8 @@ diff --git a/README.md b/README.md
 	if err := cdec.Decode(&out); err != nil {
 		t.Fatalf("rigorResult missed a wire field from dcverify check: %v\nraw: %s", err, checkOut)
 	}
-	// schema_version in check replies is optional/additive in v1: the pinned
-	// DevCouncil binary may omit it, while newer binaries emit schema_version=1.
-	if out.SchemaVersion != nil && *out.SchemaVersion != rigorSchemaVersion {
-		t.Fatalf("check schema_version = %d, want %d", *out.SchemaVersion, rigorSchemaVersion)
+	if out.SchemaVersion == nil || *out.SchemaVersion != rigorSchemaVersion {
+		t.Fatalf("check schema_version = %v, want %d", out.SchemaVersion, rigorSchemaVersion)
 	}
 	if out.Substance == nil || len(out.Substance.Files) == 0 {
 		t.Fatalf("expected substance with per-file breakdown, got %+v", out.Substance)
@@ -210,34 +202,59 @@ func TestRigorValidateAndCapabilityMismatchErrors(t *testing.T) {
 		want string
 	}{
 		{
-			name: "pre-substance v1 binary",
-			json: `{"ok":true,"files":1,"in_scope":["a.go"],"orphans":[],"untouched_planned":[],"findings":[],"coverage_unmeasured":[],"coverage_gaps":[]}`,
-			want: `missing v1 capability "substance"`,
+			name: "missing schema_version in check reply",
+			json: `{"ok":true,"files":1,"in_scope":["a.go"],"orphans":[],"untouched_planned":[],"findings":[],"coverage_unmeasured":[],"coverage_gaps":[],"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]}}`,
+			want: "returned no schema_version",
 		},
 		{
-			name: "pre-strength v1 binary",
-			json: `{"ok":true,"files":1,"in_scope":["a.go"],"orphans":[],"untouched_planned":[],"findings":[{"gate":"secret_scan","severity":"blocking","path":"a.go","line":1,"evidence":"x","message":"y"}],"coverage_unmeasured":[],"coverage_gaps":[],"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]}}`,
-			want: `missing v1 capability "strength"`,
+			name: "v1 schema_version in check reply",
+			json: `{"ok":true,"schema_version":1,"files":1,"in_scope":["a.go"],"orphans":[],"untouched_planned":[],"findings":[],"coverage_unmeasured":[],"coverage_gaps":[],"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]}}`,
+			want: "speaks schema 1, this harness speaks 2",
+		},
+		{
+			name: "v3 schema_version in check reply",
+			json: `{"ok":true,"schema_version":3,"files":1,"in_scope":["a.go"],"orphans":[],"untouched_planned":[],"findings":[],"coverage_unmeasured":[],"coverage_gaps":[],"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]}}`,
+			want: "speaks schema 3, this harness speaks 2",
+		},
+		{
+			name: "missing substance measurement",
+			json: `{"ok":true,"schema_version":2,"files":1,"in_scope":["a.go"],"orphans":[],"untouched_planned":[],"findings":[],"coverage_unmeasured":[],"coverage_gaps":[]}`,
+			want: "returned no substance measurement",
+		},
+		{
+			name: "missing finding strength",
+			json: `{"ok":true,"schema_version":2,"files":1,"in_scope":["a.go"],"orphans":[],"untouched_planned":[],"findings":[{"gate":"secret_scan","severity":"blocking","path":"a.go","line":1,"evidence":"x","message":"y"}],"coverage_unmeasured":[],"coverage_gaps":[],"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]}}`,
+			want: "carries no strength",
 		},
 		{
 			name: "unknown gate",
-			json: `{"ok":true,"files":1,"in_scope":["a.go"],"orphans":[],"untouched_planned":[],"findings":[{"gate":"unknown_gate","severity":"blocking","strength":"derived","path":"a.go","line":1,"evidence":"x","message":"y"}],"coverage_unmeasured":[],"coverage_gaps":[],"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]}}`,
+			json: `{"ok":true,"schema_version":2,"files":1,"in_scope":["a.go"],"orphans":[],"untouched_planned":[],"findings":[{"gate":"unknown_gate","severity":"blocking","strength":"derived","path":"a.go","line":1,"evidence":"x","message":"y"}],"coverage_unmeasured":[],"coverage_gaps":[],"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]}}`,
 			want: "cannot map to a gap",
 		},
 		{
 			name: "invalid severity",
-			json: `{"ok":true,"files":1,"in_scope":["a.go"],"orphans":[],"untouched_planned":[],"findings":[{"gate":"secret_scan","severity":"warn","strength":"derived","path":"a.go","line":1,"evidence":"x","message":"y"}],"coverage_unmeasured":[],"coverage_gaps":[],"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]}}`,
+			json: `{"ok":true,"schema_version":2,"files":1,"in_scope":["a.go"],"orphans":[],"untouched_planned":[],"findings":[{"gate":"secret_scan","severity":"warn","strength":"derived","path":"a.go","line":1,"evidence":"x","message":"y"}],"coverage_unmeasured":[],"coverage_gaps":[],"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]}}`,
 			want: "severity",
 		},
 		{
 			name: "substance sum mismatch",
-			json: `{"ok":true,"files":1,"in_scope":["a.go"],"orphans":[],"untouched_planned":[],"findings":[],"coverage_unmeasured":[],"coverage_gaps":[],"substance":{"added_lines":10,"substantive_lines":2,"trivial":2,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]}}`,
+			json: `{"ok":true,"schema_version":2,"files":1,"in_scope":["a.go"],"orphans":[],"untouched_planned":[],"findings":[],"coverage_unmeasured":[],"coverage_gaps":[],"substance":{"added_lines":10,"substantive_lines":2,"trivial":2,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]}}`,
 			want: "must fall in exactly one class",
 		},
 		{
 			name: "substance low when unjudged",
-			json: `{"ok":true,"files":1,"in_scope":["a.go"],"orphans":[],"untouched_planned":[],"findings":[],"coverage_unmeasured":[],"coverage_gaps":[],"substance":{"added_lines":2,"substantive_lines":0,"trivial":2,"moved":0,"repeated":0,"generated":0,"judged":false,"low":true,"files":[]}}`,
+			json: `{"ok":true,"schema_version":2,"files":1,"in_scope":["a.go"],"orphans":[],"untouched_planned":[],"findings":[],"coverage_unmeasured":[],"coverage_gaps":[],"substance":{"added_lines":2,"substantive_lines":0,"trivial":2,"moved":0,"repeated":0,"generated":0,"judged":false,"low":true,"files":[]}}`,
 			want: "no ratio to be under a threshold",
+		},
+		{
+			name: "binary_scan_degraded empty path",
+			json: `{"ok":true,"schema_version":2,"files":1,"in_scope":["a.go"],"orphans":[],"untouched_planned":[],"findings":[],"coverage_unmeasured":[],"coverage_gaps":[],"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]},"binary_scan_degraded":[{"path":"","reason":"symlink"}]}`,
+			want: "empty path",
+		},
+		{
+			name: "binary_scan_degraded empty reason",
+			json: `{"ok":true,"schema_version":2,"files":1,"in_scope":["a.go"],"orphans":[],"untouched_planned":[],"findings":[],"coverage_unmeasured":[],"coverage_gaps":[],"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]},"binary_scan_degraded":[{"path":"blob.bin","reason":""}]}`,
+			want: "empty reason",
 		},
 	}
 
@@ -254,14 +271,17 @@ func TestRigorValidateAndCapabilityMismatchErrors(t *testing.T) {
 		})
 	}
 
-	// Health capability check: missing required v1 capability is refused,
-	// while legacy v1 health without capabilities stays accepted.
-	missingCaps := rigorClient{Binary: writeFake(t, `{"ok":true,"verifier":"dc-verify","schema_version":1,"capabilities":["stub_ast_degraded"]}`)}
-	if err := missingCaps.available(context.Background()); err == nil || !strings.Contains(err.Error(), "missing required v1 capabilities") {
-		t.Errorf("expected capability mismatch error from available(), got %v", err)
+	// Health schema version check: v1 and v3 are refused, while v2 is accepted.
+	v1Health := rigorClient{Binary: writeFake(t, `{"ok":true,"verifier":"dc-verify","schema_version":1}`)}
+	if err := v1Health.available(context.Background()); err == nil || !strings.Contains(err.Error(), "speaks schema 1, this harness speaks 2") {
+		t.Errorf("expected v1 schema mismatch error from available(), got %v", err)
 	}
-	legacyHealth := rigorClient{Binary: writeFake(t, `{"ok":true,"verifier":"dc-verify","schema_version":1}`)}
-	if err := legacyHealth.available(context.Background()); err != nil {
-		t.Errorf("legacy v1 health without capabilities must stay accepted, got %v", err)
+	v3Health := rigorClient{Binary: writeFake(t, `{"ok":true,"verifier":"dc-verify","schema_version":3}`)}
+	if err := v3Health.available(context.Background()); err == nil || !strings.Contains(err.Error(), "speaks schema 3, this harness speaks 2") {
+		t.Errorf("expected v3 schema mismatch error from available(), got %v", err)
+	}
+	v2Health := rigorClient{Binary: writeFake(t, `{"ok":true,"verifier":"dc-verify","schema_version":2}`)}
+	if err := v2Health.available(context.Background()); err != nil {
+		t.Errorf("v2 health reply must be accepted, got %v", err)
 	}
 }

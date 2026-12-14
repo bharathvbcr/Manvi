@@ -16,7 +16,7 @@ const advOneFileDiff = `diff --git a/src/a.go b/src/a.go
 +const answer = 42
 `
 
-const advCleanRigorReply = `{"ok":true,"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]},"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],"findings":[],"coverage_unmeasured":["src/a.go"],"coverage_gaps":[]}`
+const advCleanRigorReply = `{"ok":true,"schema_version":2,"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]},"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],"findings":[],"coverage_unmeasured":["src/a.go"],"coverage_gaps":[]}`
 
 func dcverifyStandin(t *testing.T, reply standinReply) string {
 	t.Helper()
@@ -181,113 +181,113 @@ func TestRigorAdversarialInvalidPostDecodeRepliesAreRefused(t *testing.T) {
 	}{
 		{
 			name: "unknown gate",
-			json: `{"ok":true,"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]},"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
+			json: `{"ok":true,"schema_version":2,"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]},"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
 				`"findings":[{"gate":"licence_scan","severity":"blocking","strength":"proven","path":"src/a.go","line":4,` +
 				`"evidence":"x","message":"y"}],"coverage_unmeasured":[],"coverage_gaps":[]}`,
 			want: "cannot map to a gap",
 		},
 		{
 			name: "unknown severity",
-			json: `{"ok":true,"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]},"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
+			json: `{"ok":true,"schema_version":2,"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]},"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
 				`"findings":[{"gate":"secret_scan","severity":"informational","strength":"proven","path":"src/a.go","line":4,` +
 				`"evidence":"x","message":"y"}],"coverage_unmeasured":[],"coverage_gaps":[]}`,
 			want: "severity",
 		},
 		{
 			name: "empty severity",
-			json: `{"ok":true,"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]},"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
+			json: `{"ok":true,"schema_version":2,"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]},"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
 				`"findings":[{"gate":"secret_scan","severity":"","strength":"proven","path":"src/a.go","line":4,` +
 				`"evidence":"x","message":"y"}],"coverage_unmeasured":[],"coverage_gaps":[]}`,
 			want: "severity",
 		},
 		{
 			name: "finding line zero",
-			json: `{"ok":true,"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]},"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
+			json: `{"ok":true,"schema_version":2,"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]},"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
 				`"findings":[{"gate":"stub_detection","severity":"advisory","strength":"proven","path":"src/a.go","line":0,` +
 				`"evidence":"x","message":"y"}],"coverage_unmeasured":[],"coverage_gaps":[]}`,
 			want: "names no line",
 		},
 		{
 			name: "finding negative line",
-			json: `{"ok":true,"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]},"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
+			json: `{"ok":true,"schema_version":2,"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]},"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
 				`"findings":[{"gate":"stub_detection","severity":"advisory","strength":"proven","path":"src/a.go","line":-3,` +
 				`"evidence":"x","message":"y"}],"coverage_unmeasured":[],"coverage_gaps":[]}`,
 			want: "names no line",
 		},
 		{
 			name: "finding absolute path",
-			json: `{"ok":true,"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]},"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
+			json: `{"ok":true,"schema_version":2,"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]},"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
 				`"findings":[{"gate":"secret_scan","severity":"blocking","strength":"proven","path":"/etc/passwd","line":1,` +
 				`"evidence":"x","message":"y"}],"coverage_unmeasured":[],"coverage_gaps":[]}`,
 			want: "absolute",
 		},
 		{
 			name: "finding traversal path",
-			json: `{"ok":true,"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]},"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
+			json: `{"ok":true,"schema_version":2,"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]},"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
 				`"findings":[{"gate":"secret_scan","severity":"blocking","strength":"proven","path":"../secret.txt","line":1,` +
 				`"evidence":"x","message":"y"}],"coverage_unmeasured":[],"coverage_gaps":[]}`,
 			want: "climbs out",
 		},
 		{
 			name: "finding control byte in path",
-			json: `{"ok":true,"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]},"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
+			json: `{"ok":true,"schema_version":2,"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]},"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
 				`"findings":[{"gate":"secret_scan","severity":"blocking","strength":"proven","path":"src/a\u001b.go","line":1,` +
 				`"evidence":"x","message":"y"}],"coverage_unmeasured":[],"coverage_gaps":[]}`,
 			want: "control byte",
 		},
 		{
 			name: "finding backslash in path",
-			json: `{"ok":true,"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]},"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
+			json: `{"ok":true,"schema_version":2,"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]},"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
 				`"findings":[{"gate":"secret_scan","severity":"blocking","strength":"proven","path":"src\\a.go","line":1,` +
 				`"evidence":"x","message":"y"}],"coverage_unmeasured":[],"coverage_gaps":[]}`,
 			want: "backslash",
 		},
 		{
 			name: "in_scope traversal path",
-			json: `{"ok":true,"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]},"files":1,"in_scope":["../elsewhere/a.go"],"orphans":[],"untouched_planned":[],` +
+			json: `{"ok":true,"schema_version":2,"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]},"files":1,"in_scope":["../elsewhere/a.go"],"orphans":[],"untouched_planned":[],` +
 				`"findings":[],"coverage_unmeasured":[],"coverage_gaps":[]}`,
 			want: "climbs out",
 		},
 		{
 			name: "orphan absolute path",
-			json: `{"ok":true,"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]},"files":1,"in_scope":[],"orphans":["/tmp/x.go"],"untouched_planned":[],` +
+			json: `{"ok":true,"schema_version":2,"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]},"files":1,"in_scope":[],"orphans":["/tmp/x.go"],"untouched_planned":[],` +
 				`"findings":[],"coverage_unmeasured":[],"coverage_gaps":[]}`,
 			want: "absolute",
 		},
 		{
 			name: "untouched_planned traversal path",
-			json: `{"ok":true,"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]},"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":["../../outside.go"],` +
+			json: `{"ok":true,"schema_version":2,"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]},"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":["../../outside.go"],` +
 				`"findings":[],"coverage_unmeasured":[],"coverage_gaps":[]}`,
 			want: "climbs out",
 		},
 		{
 			name: "coverage_unmeasured control byte",
-			json: `{"ok":true,"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]},"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
+			json: `{"ok":true,"schema_version":2,"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]},"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
 				`"findings":[],"coverage_unmeasured":["src/a\u0000.go"],"coverage_gaps":[]}`,
 			want: "control byte",
 		},
 		{
 			name: "negative file count",
-			json: `{"ok":true,"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]},"files":-1,"in_scope":[],"orphans":[],"untouched_planned":[],` +
+			json: `{"ok":true,"schema_version":2,"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]},"files":-1,"in_scope":[],"orphans":[],"untouched_planned":[],` +
 				`"findings":[],"coverage_unmeasured":[],"coverage_gaps":[]}`,
 			want: "not a count",
 		},
 		{
 			name: "scope count mismatch",
-			json: `{"ok":true,"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]},"files":9,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
+			json: `{"ok":true,"schema_version":2,"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]},"files":9,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
 				`"findings":[],"coverage_unmeasured":[],"coverage_gaps":[]}`,
 			want: "classified",
 		},
 		{
 			name: "coverage gaps without coverage profile",
-			json: `{"ok":true,"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]},"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
+			json: `{"ok":true,"schema_version":2,"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]},"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
 				`"findings":[],"coverage_unmeasured":[],"coverage_gaps":[{"path":"src/a.go",` +
 				`"added_lines":3,"uncovered_lines":[1,2]}]}`,
 			want: "without a coverage profile",
 		},
 		{
 			name: "coverage gap traversal path",
-			json: `{"ok":true,"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]},"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
+			json: `{"ok":true,"schema_version":2,"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]},"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
 				`"findings":[],"coverage_unmeasured":[],"coverage_gaps":[{"path":"../a.go",` +
 				`"added_lines":3,"uncovered_lines":[1]}]}`,
 			want:    "climbs out",
@@ -295,7 +295,7 @@ func TestRigorAdversarialInvalidPostDecodeRepliesAreRefused(t *testing.T) {
 		},
 		{
 			name: "coverage gap zero added lines",
-			json: `{"ok":true,"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]},"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
+			json: `{"ok":true,"schema_version":2,"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]},"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
 				`"findings":[],"coverage_unmeasured":[],"coverage_gaps":[{"path":"src/a.go",` +
 				`"added_lines":0,"uncovered_lines":[1]}]}`,
 			want:    "nothing to cover",
@@ -303,7 +303,7 @@ func TestRigorAdversarialInvalidPostDecodeRepliesAreRefused(t *testing.T) {
 		},
 		{
 			name: "coverage gap empty uncovered lines",
-			json: `{"ok":true,"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]},"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
+			json: `{"ok":true,"schema_version":2,"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]},"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
 				`"findings":[],"coverage_unmeasured":[],"coverage_gaps":[{"path":"src/a.go",` +
 				`"added_lines":3,"uncovered_lines":[]}]}`,
 			want:    "not a gap",
@@ -311,7 +311,7 @@ func TestRigorAdversarialInvalidPostDecodeRepliesAreRefused(t *testing.T) {
 		},
 		{
 			name: "coverage gap more uncovered than added",
-			json: `{"ok":true,"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]},"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
+			json: `{"ok":true,"schema_version":2,"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]},"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
 				`"findings":[],"coverage_unmeasured":[],"coverage_gaps":[{"path":"src/a.go",` +
 				`"added_lines":1,"uncovered_lines":[1,2,3]}]}`,
 			want:    "above one is not a measurement",
@@ -319,7 +319,7 @@ func TestRigorAdversarialInvalidPostDecodeRepliesAreRefused(t *testing.T) {
 		},
 		{
 			name: "coverage gap non-positive uncovered line",
-			json: `{"ok":true,"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]},"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
+			json: `{"ok":true,"schema_version":2,"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]},"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":[],` +
 				`"findings":[],"coverage_unmeasured":[],"coverage_gaps":[{"path":"src/a.go",` +
 				`"added_lines":2,"uncovered_lines":[0]}]}`,
 			want:    "names no line",
@@ -351,7 +351,7 @@ func TestRigorAdversarialInvalidPostDecodeRepliesAreRefused(t *testing.T) {
 // replies covering every known finding gate, both severities, and valid
 // coverage gaps pass validateRigorResult cleanly.
 func TestRigorAdversarialValidReplyWithAllKnownGatesIsAccepted(t *testing.T) {
-	replyJSON := `{"ok":true,"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]},"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":["src/b.go"],` +
+	replyJSON := `{"ok":true,"schema_version":2,"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]},"files":1,"in_scope":["src/a.go"],"orphans":[],"untouched_planned":["src/b.go"],` +
 		`"findings":[` +
 		`{"gate":"secret_scan","severity":"blocking","strength":"proven","path":"src/a.go","line":1,"evidence":"e","message":"m"},` +
 		`{"gate":"stub_detection","severity":"blocking","strength":"proven","path":"src/a.go","line":2,"evidence":"e","message":"m"},` +
@@ -439,18 +439,23 @@ func TestRigorAdversarialHealthProbeRefusesMissingSchemaVersionAndWrongIdentity(
 			want: "speaks schema 0",
 		},
 		{
+			name: "stale v1 schema_version",
+			json: `{"ok":true,"verifier":"dc-verify","schema_version":1}`,
+			want: "speaks schema 1",
+		},
+		{
 			name: "future schema_version",
-			json: `{"ok":true,"verifier":"dc-verify","schema_version":2}`,
-			want: "speaks schema 2",
+			json: `{"ok":true,"verifier":"dc-verify","schema_version":3}`,
+			want: "speaks schema 3",
 		},
 		{
 			name: "wrong verifier identity",
-			json: `{"ok":true,"store":"dc-store","schema_version":1}`,
+			json: `{"ok":true,"store":"dc-store","schema_version":2}`,
 			want: "identified itself",
 		},
 		{
 			name: "ok false",
-			json: `{"ok":false,"verifier":"dc-verify","schema_version":1}`,
+			json: `{"ok":false,"verifier":"dc-verify","schema_version":2}`,
 			want: "identified itself",
 		},
 	} {
@@ -467,7 +472,7 @@ func TestRigorAdversarialHealthProbeRefusesMissingSchemaVersionAndWrongIdentity(
 	}
 
 	t.Run("valid health reply", func(t *testing.T) {
-		bin := dcverifyStandin(t, standinReply{Stdout: `{"ok":true,"verifier":"dc-verify","schema_version":1}` + "\n"})
+		bin := dcverifyStandin(t, standinReply{Stdout: `{"ok":true,"verifier":"dc-verify","schema_version":2}` + "\n"})
 		if err := (rigorClient{Binary: bin}).available(t.Context()); err != nil {
 			t.Fatalf("valid health reply should succeed, got %v", err)
 		}

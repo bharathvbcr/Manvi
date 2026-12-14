@@ -23,10 +23,10 @@ type stubIndex struct {
 }
 
 func statusDoc(generation int, fresh bool) string {
-	return fmt.Sprintf(`{"host_contract_version":1,"schema_version":29,"expected_schema_version":29,`+
+	return fmt.Sprintf(`{"host_contract_version":%d,"schema_version":29,"expected_schema_version":29,`+
 		`"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db",`+
 		`"generation_id":%d,"node_count":10,"edge_count":20,"is_fresh":%t,`+
-		`"capabilities":{"explore":true,"impact":true,"trace":true,"affected":true}}`, generation, fresh)
+		`"capabilities":{"explore":true,"impact":true,"trace":true,"affected":true}}`, devmap.HostContractVersion, generation, fresh)
 }
 
 const impactTwoCallers = `{"hidden":0,"items":[` +
@@ -384,11 +384,11 @@ func TestWriteImpactSurfacesCaveatsOnZeroCallers(t *testing.T) {
 	f := newFixture(t)
 	checkedOut(t, f)
 	s := newStubIndex(t, f, 6, true)
-	s.set(t, "status", `{"host_contract_version":1,"schema_version":29,"expected_schema_version":29,`+
+	s.set(t, "status", fmt.Sprintf(`{"host_contract_version":%d,"schema_version":29,"expected_schema_version":29,`+
 		`"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db",`+
 		`"generation_id":6,"node_count":10,"edge_count":20,"is_fresh":true,`+
 		`"coverage_gaps":{"call_blind":{"count":1},"parse_failed":{"count":2}},`+
-		`"capabilities":{"explore":true,"impact":true,"trace":true,"affected":true}}`)
+		`"capabilities":{"explore":true,"impact":true,"trace":true,"affected":true}}`, devmap.HostContractVersion))
 	s.set(t, "impact", `{"hidden":0,"items":[],"resolution":"Available","shown":0,"total":0,"tokens_used":0,"truncated":false,`+
 		`"walk_incomplete":"main.tf has no call extractor",`+
 		`"unresolved_namesakes":{"generation_id":6,"names":["Add"],"sites":[{"source_file":"x.go","source_symbol":"x.go::Run","callee_name":"Add","classification":"dynamic"}],"sites_omitted":2,"truncated":false}}`)
@@ -418,11 +418,11 @@ func TestWriteImpactSurfacesCaveatsWithCallersAndRespectsBudget(t *testing.T) {
 	f := newFixture(t)
 	checkedOut(t, f)
 	s := newStubIndex(t, f, 6, true)
-	s.set(t, "status", `{"host_contract_version":1,"schema_version":29,"expected_schema_version":29,`+
+	s.set(t, "status", fmt.Sprintf(`{"host_contract_version":%d,"schema_version":29,"expected_schema_version":29,`+
 		`"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db",`+
 		`"generation_id":6,"node_count":10,"edge_count":20,"is_fresh":true,`+
 		`"coverage_gaps":{"parse_failed":{"count":1}},`+
-		`"capabilities":{"explore":true,"impact":true,"trace":true,"affected":true}}`)
+		`"capabilities":{"explore":true,"impact":true,"trace":true,"affected":true}}`, devmap.HostContractVersion))
 	s.set(t, "impact", `{"hidden":0,"items":[`+
 		`{"edge_kind":"Calls","source_file":"b/b.go","source_symbol":"b/b.go::Bar","target_file":"src/calc.go","target_symbol":"src/calc.go::Add"}],`+
 		`"resolution":"Available","shown":1,"total":1,"tokens_used":25,"truncated":false,`+
