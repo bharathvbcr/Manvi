@@ -1,0 +1,9 @@
+{
+  "kind": "breaking",
+  "consumers": ["waylode", "jarvis", "cli", "serve"],
+  "summary": "Budget ledger schema version bumped from 2 to 3 to cover per-process attempt ownership (`owner`, `owner_start`), durable remote job reservations (`durable`, `remote_job_id`, `service_tier`), and daily/run/provider spend buckets. Version 2 ledgers are automatically backed up to `<ledger>.pre-schema-3.bak` before upgrade; schema versions above 3 and unknown JSON fields are strictly rejected.",
+  "migration_steps": [
+    "Upgrade every Manvi binary and host sharing a budget ledger file together; older binaries reject version 3 ledgers.",
+    "Verify `<ledger>.pre-schema-3.bak` was created if you need to roll back a shared version 2 ledger."
+  ]
+}

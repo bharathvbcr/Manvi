@@ -1,0 +1,6 @@
+{
+  "kind": "fixed",
+  "consumers": ["jarvis", "cli", "serve"],
+  "summary": "Fixed TUI slash-command context propagation through a single `slashCommands` registry, scrolled pointer hit-testing via shared `viewport` helpers, workspace mutation repeat-count resets, Ctrl+Z focus handling, sub-agent worktree release scoping, essential prompt overrun labelling, computer-use masking normalization across width/case/separators, unified tool-call settlement, cold session-log stale-span image skipping, `devcouncil_code` skeleton file attribution, and rigor verifier stderr/path bounding.",
+  "pr": 388
+}

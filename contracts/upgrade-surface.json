@@ -1,0 +1,93 @@
+{
+  "$comment": "Generated from live Go contract surfaces by TestUpgradeSurfaceMatchesLiveContracts; regenerate with MANVI_UPDATE_CONTRACT=1 go test ./cmd/manvi -run TestUpgradeSurfaceMatchesLiveContracts, then refresh contracts/CHECKSUMS.",
+  "schema_version": 1,
+  "budget_ledger_schema_version": 3,
+  "cli_exit_codes": [
+    {
+      "code": 0,
+      "name": "ok",
+      "description": "Clean run"
+    },
+    {
+      "code": 1,
+      "name": "error",
+      "description": "General failure"
+    },
+    {
+      "code": 2,
+      "name": "truncated",
+      "description": "Turn hit step ceiling"
+    },
+    {
+      "code": 3,
+      "name": "output_cap",
+      "description": "Turn hit output token cap"
+    },
+    {
+      "code": 4,
+      "name": "no_answer",
+      "description": "Turn produced no answer"
+    },
+    {
+      "code": 5,
+      "name": "unfinished",
+      "description": "Turn ended without a finished stop reason"
+    },
+    {
+      "code": 6,
+      "name": "check_blocked",
+      "description": "manvi check refused a write (overridable)"
+    },
+    {
+      "code": 7,
+      "name": "check_hard_blocked",
+      "description": "manvi check refused a write (not overridable)"
+    },
+    {
+      "code": 8,
+      "name": "update_check_failed",
+      "description": "version --check could not check for updates"
+    },
+    {
+      "code": 9,
+      "name": "update_cannot_compare",
+      "description": "version --check has no release version to compare"
+    },
+    {
+      "code": 10,
+      "name": "verify_failed",
+      "description": "End-of-turn verification failed"
+    },
+    {
+      "code": 11,
+      "name": "verify_not_run",
+      "description": "End-of-turn verification could not complete"
+    }
+  ],
+  "serve_error_codes": [
+    "E_BAD_REQUEST",
+    "E_BAD_ROOT",
+    "E_BUDGET_EXCEEDED",
+    "E_BUSY",
+    "E_CANCELLED",
+    "E_CONTINUE_LIMIT",
+    "E_CONTINUE_PENDING",
+    "E_CONTINUE_RATE",
+    "E_CONTINUE_UNRESOLVED",
+    "E_CONTINUE_UNSUPPORTED",
+    "E_CONTROLLER_BUSY",
+    "E_DEPENDENCY",
+    "E_HARNESS_BUSY",
+    "E_HARNESS_MATERIALISE",
+    "E_HARNESS_NOT_FOUND",
+    "E_HARNESS_REFUSED",
+    "E_INTERNAL",
+    "E_NOT_SERVED",
+    "E_PROVIDER_AUTH",
+    "E_RUN_ENDED",
+    "E_SIGNATURE_INVALID",
+    "E_TOO_LARGE",
+    "E_TURN_IN_FLIGHT",
+    "E_UNREACHABLE"
+  ]
+}
