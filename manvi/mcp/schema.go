@@ -323,6 +323,14 @@ func asJSONInt(v any) (int, bool) {
 	if !ok || math.Trunc(f) != f {
 		return 0, false
 	}
+	// Saturate: an out-of-range float-to-int conversion is implementation-
+	// defined. float64(math.MaxInt) rounds up to 2^63 on 64-bit, hence >=.
+	if f >= float64(math.MaxInt) {
+		return math.MaxInt, true
+	}
+	if f <= float64(math.MinInt) {
+		return math.MinInt, true
+	}
 	return int(f), true
 }
 
