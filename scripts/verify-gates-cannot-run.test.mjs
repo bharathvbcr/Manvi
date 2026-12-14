@@ -95,7 +95,7 @@ case "$1" in
         exit 0 ;;
       *TestParityCounts*)
         [ "\${GO_DOCS:-ok}" = 127 ] && exit 127
-        n=9; [ "\${GO_DOCS:-ok}" = few ] && n=3
+        n=13; [ "\${GO_DOCS:-ok}" = few ] && n=3
         for i in $(seq 1 $n); do echo "--- PASS: TestDoc$i"; done
         [ "\${GO_DOCS:-ok}" = fail ] && { echo "--- FAIL: TestDocX"; exit 1; }
         exit 0 ;;
