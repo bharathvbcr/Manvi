@@ -13,6 +13,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
 	"github.com/bharathvbcr/Manvi/manvi/harness"
+	"github.com/bharathvbcr/Manvi/manvi/internal/clidocs"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
 	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
@@ -40,19 +41,19 @@ import (
 // than ignored — an ignored line is a setting that looks applied.
 
 // tierPrefix is the namespace every tier key lives under.
-const tierPrefix = "llm.tier."
+const tierPrefix = clidocs.TierPrefix
 
 // tierModelKey is the setting naming the model that serves a tier.
-func tierModelKey(t agents.Tier) string { return tierPrefix + t.String() }
+func tierModelKey(t agents.Tier) string { return clidocs.TierModelKey(t) }
 
 // tierEffortKey is the setting naming the effort requests at a tier carry.
-func tierEffortKey(t agents.Tier) string { return tierModelKey(t) + ".effort" }
+func tierEffortKey(t agents.Tier) string { return clidocs.TierEffortKey(t) }
 
 // tierFallbackKey is the setting naming where a child on a tier re-runs, once,
 // when its provider fails with a service condition the transport's own
 // retries could not outlast — rate limited, overloaded, unavailable. It must
 // name its provider: a fallback exists to leave the provider that failed.
-func tierFallbackKey(t agents.Tier) string { return tierModelKey(t) + ".fallback" }
+func tierFallbackKey(t agents.Tier) string { return clidocs.TierFallbackKey(t) }
 
 // rosterKey is the setting naming the operator's team: the members a
 // dispatching model may choose by name. It lives under the tier prefix because
@@ -60,49 +61,19 @@ func tierFallbackKey(t agents.Tier) string { return tierModelKey(t) + ".fallback
 // runs at — and so it inherits every scope rule a tier key has: refused from
 // the repository's config.yaml, accepted from the user config, the
 // environment and 'manvi flags set'. See agents.ParseRoster for the grammar.
-const rosterKey = tierPrefix + "roster"
+const rosterKey = clidocs.RosterKey
 
 // isTierKey reports whether a config key belongs to the tier namespace. The
 // bare "llm.tier" counts: a scalar there is a typo for one of the keys under it,
 // and refusing it as a tier key says which rule it broke.
 func isTierKey(key string) bool {
-	return key == strings.TrimSuffix(tierPrefix, ".") || strings.HasPrefix(key, tierPrefix)
+	return clidocs.IsTierKey(key)
 }
 
 // tierFlagDefs declares two settings per tier. Both are human-only: a model
 // tool call carries agent authority, and the registry refuses it.
 func tierFlagDefs() []flags.Def {
-	defaults := agents.DefaultTierProfile()
-	var defs []flags.Def
-	for _, t := range agents.Tiers() {
-		defs = append(defs,
-			flags.Def{
-				Key: tierModelKey(t), Kind: flags.KindString, Default: defaults[t].Model, Mutable: flags.HumanOnly,
-				Description: fmt.Sprintf("Model serving the %s tier: a bare id, which runs on the session's provider, "+
-					"or provider/model, which runs on that provider. "+
-					"Operator scope: read from the user config, the environment, or flags set — "+
-					"never from the repository's config.yaml.", t),
-			},
-			flags.Def{
-				Key: tierFallbackKey(t), Kind: flags.KindString, Default: "", Mutable: flags.HumanOnly,
-				Description: fmt.Sprintf("Where a child on the %s tier re-runs, once, when its provider is rate limited, "+
-					"overloaded or unavailable after retries: provider/model. Empty means no fallback. Operator scope.", t),
-			},
-			flags.Def{
-				Key: tierEffortKey(t), Kind: flags.KindString, Default: defaults[t].Effort, Mutable: flags.HumanOnly,
-				Description: fmt.Sprintf("Reasoning effort for the %s tier. Empty omits the field. "+
-					"Checked against the tier's model at startup. Operator scope, as the model is.", t),
-			},
-		)
-	}
-	defs = append(defs, flags.Def{
-		Key: rosterKey, Kind: flags.KindString, Default: "", Mutable: flags.HumanOnly,
-		Description: "The team a dispatching model may choose from by name: comma-separated " +
-			"name=tier:provider/model[@effort] entries, for example " +
-			"fable=advisor:anthropic/claude-fable-5-2,scout=basic:gemini/gemini-4-hydrogen. " +
-			"A member is admitted only at or below a role's ceiling, by its own tier. Operator scope, as a tier is.",
-	})
-	return defs
+	return clidocs.TierFlagDefs()
 }
 
 // newRegistry is the harness's settings registry: DevCouncil's catalogue, the
@@ -199,23 +170,16 @@ type operatorScopeRule struct {
 // endpointKeys are the settings that decide where a provider credential is
 // sent, or which credential is used. The adapters attach the resolved secret to
 // requests at the base URL, so a value from a clone would redirect it.
-var endpointKeys = []string{
-	flags.LLMXAIBaseURL,
-	flags.LLMGeminiBaseURL,
-	flags.LLMLocalBaseURL,
-	flags.LLMDefaultProvider,
-}
+var endpointKeys = clidocs.EndpointKeys()
 
 // isEndpointKey reports whether a config key is one of endpointKeys.
-func isEndpointKey(key string) bool { return slices.Contains(endpointKeys, key) }
+func isEndpointKey(key string) bool { return clidocs.IsEndpointKey(key) }
 
 // isUserConfigKey reports whether the user config may set a key: tier keys, the
-// endpoint keys, the hosted web search keys, and llm.local.model. That last one
-// names a model id for the local server and chooses no credential and no
-// endpoint, so it is safe in a file only the operator writes; 'manvi use local
-// --model' saves it there.
+// endpoint keys, the hosted web search keys, llm.local.model, and the Bedrock
+// region/model keys.
 func isUserConfigKey(key string) bool {
-	return isTierKey(key) || isEndpointKey(key) || isWebSearchKey(key) || key == flags.LLMLocalModel || key == bedrockRegionKey || key == bedrockModelKey
+	return clidocs.IsUserConfigKey(key)
 }
 
 // splitConfiguredKeys partitions reg.ConfiguredKeys() into keys supplied by the

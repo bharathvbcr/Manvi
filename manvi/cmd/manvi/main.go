@@ -9,7 +9,6 @@
 package main
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -23,66 +22,29 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/bootstrap"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
+	"github.com/bharathvbcr/Manvi/manvi/internal/clidocs"
 )
 
-const usage = `manvi — the DevCouncil execution harness
+const usageHeader = `manvi — the DevCouncil execution harness
 
 Usage:
-  manvi                             Full-screen face: transcript, composer, approvals, dashboard
-  manvi doctor                      Check configuration, store reachability, and weakened gates
-  manvi gusset-check                Prove the linked Rust engine is dc-glob on Gusset
-  manvi flags [--all]               Show settings, their values, and where each value came from
-  manvi flags set KEY VALUE         Move a setting on human authority, for this process
-  manvi lease list                  Show who holds what
-  manvi lease acquire TASK OWNER    Take a lease (--ttl 15m)
-  manvi lease release TASK TOKEN    Release a lease
-  manvi check PATH [--task ID]      Evaluate a write against policy, and say why
-  manvi allow PATH --reason TEXT    Grant a human override for a blocked write
-  manvi tools [--json]              List the native DevCouncil tools an agent can call; --json prints
-                                    [{"name","class":"read"|"write","description"}], one per tool
-  manvi tool NAME [--json ARGS]     Call one natively, the same path an agent takes
-  manvi providers                   Show model providers and whether a credential is present
-  manvi agents                      Show sub-agent roles: role → tier → model
-  manvi budget [reconcile]          Show Anthropic spend against MANVI_ANTHROPIC_BUDGET_USD;
-                                    reconcile retains reservations left by exited processes
-  manvi tiers                       Show the model and effort each tier runs at, and where each came from
-  manvi local [--resolve]           Find local model servers; --resolve prints what a run would use,
-                                    --timeout DURATION bounds the scan
-  manvi use|global [cloud|local] [--json]
-                                    Choose, for every app that runs manvi, the cloud (Claude) or a local model server;
-                                    cloud takes --model, local takes --base-url and --model
-  manvi pull                        Fast-forward the current branch; refuses a dirty tree
-  manvi push                        Push the current branch to its configured upstream
-  manvi issues                      Report open GitHub issues, newest activity first
-  manvi watch [--json]              Render the event stream: a terminal face, or NDJSON for CI
-  manvi run [-p] PROMPT             Drive one turn with no terminal: scripts, CI, benchmarks
-  manvi reflect --session ID        Turn one finished session into at most one lesson, filed under .devcouncil/artifacts/lessons/
-  manvi tui                         Full-screen face: transcript, composer, approvals, dashboard
-  manvi map build                   Index the repository for navigation and the neighbour rule
-  manvi map rebuild                 Discard the index and rebuild it, when its analysis is in doubt
-  manvi map status                  Report index freshness, areas, and how permissive the rule is
-  manvi probe PROVIDER              Make one real request and check the live wire contract
-  manvi acp [--stdio]               Serve Manvi over the Open Agent Client Protocol (ACP v1)
-  manvi serve [--posture P]         Serve the policy and local-LLM planes to a host over stdio
-  manvi logo [--svg]                Print the mark, or emit it as SVG
-  manvi logs [--path] [--tail N] [--json]  Where 'manvi serve' keeps its durable, redacted, 7-day log; print it
-  manvi version, --version          Print which build this is: version, revision, toolchain
-  manvi version --json              The same as JSON, with the provider env no child inherits
-  manvi version --check [--prerelease]  Ask GitHub releases whether a newer release exists (only when you run it)
-  manvi help, -h, --help            Show this help
+`
 
-Commands that keep state — the face, run, reflect, watch, tool, allow,
+const usageFooter = `
+Commands that keep state — the face, run, acp, reflect, watch, tool, allow,
 lease, and map build/rebuild — first prepare the repository they are standing
 in: the state directory the harness writes into and, inside a git working tree,
 the .gitignore rules that keep that directory out of a commit. It is
 idempotent, it only ever adds, it never adds a rule that would ignore a tracked
 file, and it reports on stderr what it changed. Every other command — help,
-version, serve, flags, logo, logs, providers, tiers, agents, budget, tools, check, an unknown command, a
-missing or unknown subcommand, or '--help' after any command — leaves the
-working tree as it found it. 'manvi tui' also brings the navigation index up to date, in the
-background, so the first frame does not wait on a build whose cost scales with
-the repository. Set MANVI_HARNESS_INIT_ENABLED=false to leave the working tree
-untouched by those too.
+version, serve, doctor, gusset-check, flags, logo, logs, providers, tiers,
+agents, budget, use/global, local, pull, push, issues, probe, tools, check,
+map status, an unknown command, a missing or unknown subcommand, or '--help'
+after any command — leaves the working tree as it found it. 'manvi tui' also
+brings the navigation index up to date, in the background, so the first frame
+does not wait on a build whose cost scales with the repository. Set
+MANVI_HARNESS_INIT_ENABLED=false to leave the working tree untouched by those
+too.
 
 Exit status:
   'manvi run' documents its own — see 'manvi run --help'. 'manvi check' reports
@@ -144,6 +106,8 @@ dotted names to scalars ('llm.local.model: qwen3.8:27b-mlx') and is the one
 thing under .devcouncil/ meant to be committed; the environment still wins
 over it for a single run. 'manvi flags' shows where each value came from.
 `
+
+var usage = clidocs.FormatUsage(usageHeader, usageFooter)
 
 // processExitFns holds teardown work registered by the surfaces that own
 // child processes, drained when run() returns. A slice under a mutex rather
@@ -510,69 +474,12 @@ func run(out, notes io.Writer, args []string) error {
 		return runTUI(reg, args)
 	}
 
-	switch args[0] {
-	case "doctor":
-		return doctorWithState(context.Background(), out, reg, stateRefusal)
-	case "gusset-check":
-		return gussetCheck(out)
-	case "flags":
-		_, err := flagsCommand(out, reg, args[1:], surfaceShell)
-		return err
-	case "lease":
-		return lease(context.Background(), out, args[1:])
-	case "check":
-		return withGate(out, reg, args[1:], check)
-	case "allow":
-		return withGate(out, reg, args[1:], allow)
-	case "tools":
-		return toolsCommand(out, reg, args[1:])
-	case "tool":
-		_, pipeline, err := nativeTools(reg)
-		if err != nil {
-			return err
-		}
-		scrubber := newArmedScrubber(nil)
-		return callTool(context.Background(), out, os.Stderr, scrubber, pipeline, args[1:])
-	case "providers":
-		return showProviders(context.Background(), out, reg)
-	case "agents":
-		return showAgents(out, reg)
-	case "tiers":
-		return showTiers(out, reg)
-	case "budget":
-		return budgetCommand(context.Background(), out, args[1:])
-	case "use", "global":
-		return runUse(out, reg, args[1:], func() (*flags.Registry, error) { return newRegistry(configPath()) })
-	case "local":
-		return showLocal(context.Background(), out, reg, args[1:])
-	case "pull", "push", "issues":
-		return runQuickAction(context.Background(), out, projectRoot(), args[0], args[1:], osQuickCommandRunner{})
-	case "reflect":
-		return reflectCommand(context.Background(), out, notes, reg, args[1:])
-	case "watch":
-		return watch(out, reg, args[1:])
-	case "run":
-		return runHeadless(out, notes, reg, args[1:])
-	case "tui":
-		return runTUI(reg, args[1:])
-	case "map":
-		return mapCommand(context.Background(), out, reg, args[1:])
-	case "probe":
-		return probe(context.Background(), out, reg, args[1:])
-	case "acp":
-		return acpCommand(os.Stdin, out, notes, reg, args[1:])
-	case "serve":
-		return serveCommandNotes(out, notes, reg, args[1:])
-	case "logo":
-		return showLogo(out, args[1:])
-	case "logs":
-		// Answered before the registry loads (see above) so it works when the
-		// configuration is what is broken; listed here so this table stays the
-		// complete list of commands.
-		return logsCommand(out, args[1:])
-	default:
-		return fmt.Errorf("unknown command %q\n\n%s", args[0], usage)
-	}
+	return dispatchCommand(&dispatchEnv{
+		out:          out,
+		notes:        notes,
+		reg:          reg,
+		stateRefusal: stateRefusal,
+	}, args)
 }
 
 // --- configuration ---
@@ -616,26 +523,7 @@ func grepClient(root string) *dcgrep.Client {
 // until it is listed here, which fails toward a store that says it cannot open
 // rather than toward a file nobody asked to have changed.
 func preparesRepository(args []string) bool {
-	if len(args) == 0 || isLeadingTUIFlag(args[0]) {
-		return true // the bare command (or TUI flags) is the full-screen face
-	}
-	if len(args) > 1 && helpRequested(args[1:]) {
-		return false
-	}
-	switch args[0] {
-	case "tui", "run", "acp", "watch", "reflect":
-		return true
-	case "tool", "allow":
-		// Each needs an argument to do anything; without one it is a usage
-		// error, and a usage error has nothing to keep.
-		return len(args) > 1
-	case "lease":
-		return len(args) > 1 && (args[1] == "list" || args[1] == "acquire" || args[1] == "release")
-	case "map":
-		// 'map status' reads the index; only a build writes one.
-		return len(args) > 1 && (args[1] == "build" || args[1] == "rebuild")
-	}
-	return false
+	return clidocs.PreparesRepository(args, isLeadingTUIFlag, helpRequested)
 }
 
 // scaffold prepares the repository this invocation is standing in.
