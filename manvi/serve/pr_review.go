@@ -623,9 +623,14 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 	// quote a redacted line are placed against the redacted copy; one pass
 	// through the same scrubbers, and only when it changed something. A scrub
 	// that fails here leaves such findings unanchored, which they would be
-	// anyway: the reviewers could not have been sent the diff at all.
+	// anyway: the reviewers could not have been sent the diff at all. Like the
+	// ledger read below, it runs after the reviewers whether or not the
+	// review's deadline has passed, so it has its own short bound.
 	var redactedAnchors prAnchors
-	if redacted, scrubErr := egress.ScrubText(runCtx, diffScope.DiffText); scrubErr == nil && redacted != diffScope.DiffText {
+	scrubCtx, scrubCancel := context.WithTimeout(context.WithoutCancel(ctx), prReviewLedgerReadTimeout)
+	redacted, scrubErr := egress.ScrubText(scrubCtx, diffScope.DiffText)
+	scrubCancel()
+	if scrubErr == nil && redacted != diffScope.DiffText {
 		redactedAnchors = prRedactedAnchors(anchors, redacted)
 	}
 	seenFindingKey := make(map[string]bool)
