@@ -37,6 +37,8 @@ manvi serve --listen /absolute/private-dir/serve.sock [--idle-exit 5m] [--workbe
 | `chat.prepare` | Computes token budgets, applies self-calibration, and plans one-way compaction. |
 | `chat.settle` | Parses completed model responses: reclassifies `<think>` tags, recovers tool calls, and handles truncations. |
 | `chat.forget` | Explicitly drops a conversation's compaction and calibration ledger. |
+| `host.resources.status` | Returns the embedded host resource steward's cached CPU load, available memory, swap usage, free disk space, current pressure tier (`clear`, `elevated`, `severe`), per-sensor readings, and any missing-sensor names inline without blocking the read loop. |
+| `host.resources.directives` | Returns the embedded host resource steward's active tier, directive codes (`throttle_concurrency`, `pause_new_launches`), concurrency guidance hint, and whether new managed/Mavi launches are currently paused inline. |
 | `harness.resolve` (optional) | Resolves a harness spec (`repo`, `named` or `inline`) into sections, roles, a bounded skills listing and a digest for the host to compose into its own `System`. Listed in `hello.ops` only when served; a host that does not see it runs with no harness. See [Host harness](#host-harness). |
 | `serve.status` / `serve.stop_all` / `serve.takeover` (optional, socket mode only) | Registered only by `manvi serve --listen`, so a stdio server's `hello.ops` is unchanged. `serve.status` reports the server's `owner_id` (`manvi-{pid}-{nanos}-{token}`), its pid, whether the asking connection is the controller, the live managed jobs and the idle period; `serve.stop_all {wait_ms?}` cancels every live managed job and says which ended and which are still ending; `serve.takeover` replaces the controlling client. See [Socket-served mode](#socket-served-mode-manvi-serve---listen). |
 | `work.scan.gaps` / `work.scan.get` / `work.scan.cancel` (with `work.*`) | `work.scan.gaps {repo_root, since?, max_proposals?}` claims a no-model repository gap scan and answers at once with a `scan_id`; `work.scan.get {scan_id}` reads its `coverage`, `complete` flag and `proposals` (each with a `fingerprint`, a `new`/`known`/`attached` status and, for dead code, both signals); `work.scan.cancel` stops it. `repo_root` must be absolute, free of symlinks and the top of a git work tree, else `E_BAD_ROOT`; an unbuilt or degraded DevMap index is refused with `E_DEPENDENCY` naming `devmap status`. The scan never writes the board: the host files a proposal with its `scan:<fp>` label and the `manvi-scan:` description line. Later scans dedupe on the label alone, because item cards omit descriptions; the description line is a trace for people and is not read back. Only open cards hold a finding (`archived:false` and not Done), so a finished or archived card does not silence a gap that has come back. `work.scan.cancel` frees the root at once: a `work.scan.gaps` for it afterwards starts a new scan, while the cancelled one, if still unwinding, keeps counting against the limit of two concurrent scans (`E_BUSY`, retryable). The claim is in-process (it does not survive a sidecar restart). |
@@ -114,6 +116,14 @@ manvi serve --listen /absolute/private-dir/serve.sock [--idle-exit 5m] [--workbe
         "deadline_ms": 0,
         "lane": "inline"
       },
+      "host.resources.directives": {
+        "deadline_ms": 0,
+        "lane": "inline"
+      },
+      "host.resources.status": {
+        "deadline_ms": 0,
+        "lane": "inline"
+      },
       "local.scan": {
         "deadline_ms": 45000,
         "lane": "local"
@@ -143,6 +153,8 @@ manvi serve --listen /absolute/private-dir/serve.sock [--idle-exit 5m] [--workbe
       "governance.status",
       "harness.resolve",
       "hello",
+      "host.resources.directives",
+      "host.resources.status",
       "local.scan",
       "policy.bundle.verify_and_apply",
       "policy.check.command",

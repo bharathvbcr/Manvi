@@ -114,6 +114,9 @@ type ManagedRunner struct {
 	now              func() time.Time
 	// pool enforces aggregate dollar budgets across grouped managed and Mavi runs.
 	pool *BudgetPool
+	// steward senses host CPU, memory, swap, and disk pressure, surfaces active
+	// directives in telemetry, and gates new session launches during severe load.
+	steward *HostResourceSteward
 	// maviSessions tracks local interactive Mavi sessions hosted behind the
 	// same progress-aware supervisor; guarded by mu.
 	maviSessions map[string]*maviSessionEntry
@@ -126,6 +129,32 @@ func (r *ManagedRunner) budgetPool() *BudgetPool {
 		r.pool = NewBudgetPool()
 	}
 	return r.pool
+}
+
+// ResourceSteward returns the host resource steward attached to this runner.
+func (r *ManagedRunner) ResourceSteward() *HostResourceSteward {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.steward
+}
+
+// SetResourceSteward replaces the runner's host resource steward (for example,
+// to share one steward with serve.Server or inject a deterministic sampler in
+// tests). Passing nil disables host resource gating and telemetry on this runner.
+func (r *ManagedRunner) SetResourceSteward(steward *HostResourceSteward) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.steward = steward
+	r.mu.Unlock()
+}
+
+func (r *ManagedRunner) checkResourceAdmission() *Error {
+	return r.ResourceSteward().CheckAdmission()
 }
 
 type managedRun struct {
@@ -1007,7 +1036,7 @@ func NewManagedRunner(client *store.Client, factory ManagedFactory, failureText 
 	if err != nil {
 		return nil, err
 	}
-	return &ManagedRunner{client: client, factory: factory, failureText: failureText, jobs: make(map[string]*managedJob), follows: make(map[string]*armedFollow), history: make(map[string]*runHistoryEntry), historyOrder: list.New(), pool: pool, maviSessions: make(map[string]*maviSessionEntry)}, nil
+	return &ManagedRunner{client: client, factory: factory, failureText: failureText, jobs: make(map[string]*managedJob), follows: make(map[string]*armedFollow), history: make(map[string]*runHistoryEntry), historyOrder: list.New(), pool: pool, steward: NewHostResourceSteward(HostResourceConfig{}), maviSessions: make(map[string]*maviSessionEntry)}, nil
 }
 func (r *ManagedRunner) run(ctx context.Context, id string) (managedRun, json.RawMessage, error) {
 	input, err := json.Marshal(struct {
@@ -1053,6 +1082,9 @@ func (r *ManagedRunner) Prepare(ctx context.Context, raw json.RawMessage) (Manag
 	var request generationRequest
 	if decodeWireParams(raw, &request) != nil || request.ID == "" || request.RequestID == "" || request.ExpectedRevision < 1 {
 		return ManagedPrepared{}, errors.New("managed preparation requires a saved attempt and request identity")
+	}
+	if rerr := r.checkResourceAdmission(); rerr != nil {
+		return ManagedPrepared{}, rerr
 	}
 	var rawEnvelope string
 	if rawEnv, ok := fields["budget_envelope"]; ok && len(rawEnv) > 0 && string(rawEnv) != "null" {
@@ -1306,6 +1338,7 @@ func (r *ManagedRunner) prepare(ctx context.Context, job *managedJob) {
 				StallLimit:   job.stallLimit,
 				BudgetGroup:  job.budgetGroup,
 				Pool:         r.budgetPool(),
+				Steward:      r.ResourceSteward(),
 				Cancel:       job.cancel,
 			})
 			provider = sup

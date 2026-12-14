@@ -38,9 +38,12 @@ type runHistoryEntry struct {
 	noProgressSteps  int
 	repeated         bool
 	truncatedBySteps bool
-	costUSD          float64
-	budgetExceeded   bool
-	followUnkept     bool
+	costUSD            float64
+	budgetExceeded     bool
+	resourceTier       ResourceTier
+	resourceDirectives []string
+	resourceHint       string
+	followUnkept       bool
 }
 
 func (r *ManagedRunner) nowTime() time.Time {
@@ -144,6 +147,9 @@ func snapshotJobHistory(job *managedJob) *runHistoryEntry {
 		entry.truncatedBySteps = snap.TruncatedBySteps
 		entry.costUSD = snap.CostUSD
 		entry.budgetExceeded = snap.BudgetExceeded
+		entry.resourceTier = snap.ResourceTier
+		entry.resourceDirectives = snap.ResourceDirectives
+		entry.resourceHint = snap.ResourceHint
 	}
 	return entry
 }
@@ -264,6 +270,9 @@ func (h *runHistoryEntry) applyTelemetry(res *ManagedContinueResult) {
 	res.TruncatedBySteps = h.truncatedBySteps
 	res.CostUSD = h.costUSD
 	res.BudgetExceeded = h.budgetExceeded
+	res.ResourceTier = h.resourceTier
+	res.ResourceDirectives = h.resourceDirectives
+	res.ResourceHint = h.resourceHint
 }
 
 func (h *runHistoryEntry) continueStatus() (ManagedContinueResult, error) {

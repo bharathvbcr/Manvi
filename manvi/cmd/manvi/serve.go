@@ -385,6 +385,11 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 		}
 		modules = append(modules, serve.MaviModule{Managed: managed})
 	}
+	resourceSteward := serve.NewHostResourceSteward(serve.HostResourceConfig{})
+	resourceSteward.Start(ctx)
+	if managed != nil {
+		managed.SetResourceSteward(resourceSteward)
+	}
 	options := serve.Options{
 		HardRules:       hardRules,
 		HardRulesOrigin: string(hardOrigin),
@@ -397,6 +402,7 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 		Modules:         modules,
 		Diagnostics:     notes,
 		HostRPC:         hostRPC,
+		ResourceSteward: resourceSteward,
 	}
 	var closeOnce sync.Once
 	var runnersClosed bool
@@ -404,6 +410,7 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 		var closeErr error
 		closeOnce.Do(func() {
 			runnersClosed = true
+			resourceSteward.Stop()
 			if managed != nil {
 				closeErr = errors.Join(closeErr, managed.Close())
 			}
