@@ -164,8 +164,8 @@ func defaultRunWaylodeWorktree(ctx context.Context, root string, args []string) 
 
 func (m PRModule) sync(ctx context.Context, raw json.RawMessage) (any, *Error) {
 	var p PRSyncParams
-	if e := scanStrict(raw, &p); e != nil {
-		return nil, badRequest("pr.sync params: %v", e.Message)
+	if e := decodeParams(raw, OpPRSync, &p); e != nil {
+		return nil, e
 	}
 	root, e := canonicalRepoRoot(ctx, "root", p.Root)
 	if e != nil {
@@ -194,8 +194,8 @@ func (m PRModule) sync(ctx context.Context, raw json.RawMessage) (any, *Error) {
 
 func (m PRModule) cluster(ctx context.Context, raw json.RawMessage) (any, *Error) {
 	var p PRClusterParams
-	if e := scanStrict(raw, &p); e != nil {
-		return nil, badRequest("pr.cluster params: %v", e.Message)
+	if e := decodeParams(raw, OpPRCluster, &p); e != nil {
+		return nil, e
 	}
 	root, e := canonicalRepoRoot(ctx, "root", p.Root)
 	if e != nil {
@@ -217,8 +217,8 @@ func (m PRModule) cluster(ctx context.Context, raw json.RawMessage) (any, *Error
 
 func (m PRModule) plan(ctx context.Context, raw json.RawMessage) (any, *Error) {
 	var p PRPlanParams
-	if e := scanStrict(raw, &p); e != nil {
-		return nil, badRequest("pr.plan params: %v", e.Message)
+	if e := decodeParams(raw, OpPRPlan, &p); e != nil {
+		return nil, e
 	}
 	root, e := canonicalRepoRoot(ctx, "root", p.Root)
 	if e != nil {
@@ -246,8 +246,8 @@ func (m PRModule) plan(ctx context.Context, raw json.RawMessage) (any, *Error) {
 
 func (m PRModule) execute(ctx context.Context, raw json.RawMessage) (any, *Error) {
 	var p PRExecuteParams
-	if e := scanStrict(raw, &p); e != nil {
-		return nil, badRequest("pr.execute params: %v", e.Message)
+	if e := decodeParams(raw, OpPRExecute, &p); e != nil {
+		return nil, e
 	}
 	root, e := canonicalRepoRoot(ctx, "root", p.Root)
 	if e != nil {

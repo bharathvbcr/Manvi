@@ -97,7 +97,7 @@ func (m WorkbenchModule) Configure(r *Router) error {
 					return nil, workbenchHostError("workbench", err)
 				}
 				return result, nil
-			}, WithPassthrough("dc-store"), WithDeprecated()); err != nil {
+			}, WithPassthrough("dc-store"), WithDeprecated(), WithStrictUnknownFields()); err != nil {
 				return err
 			}
 		}

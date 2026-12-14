@@ -13,6 +13,12 @@
 - **Zero Cgo / Cross-Language Boundary**: Non-Go host applications (TypeScript/Node, Rust, Python, Kotlin, C#) integrate directly without C shared libraries (`.so`/`.dylib`/`.dll`) or FFI overhead.
 - **Graceful Shutdown**: The server handles `SIGINT`, `SIGTERM`, and clean `EOF` on `stdin` without writing truncated lines.
 - **Line Cap**: A request line past 8 MiB is refused with `E_TOO_LARGE` — correlated by id where one can be recovered from the line's head — and the session **continues**; other in-flight calls are unaffected.
+- **Forward Compatibility (Protocol 1)**: Responses always ignore unknown fields, and requests ignore unknown additive fields by default on all non-security v1 operations while still enforcing valid UTF-8, single JSON object framing, no duplicate keys, no trailing data, and per-operation byte caps. Narrow security-sensitive surfaces fail closed on unknown fields so a policy or harness widening is never silently dropped:
+  - `harness.resolve` (top-level params and nested `spec`) rejects unknown fields with `E_BAD_REQUEST`.
+  - The nested `harness` object in `work.runs.managed.prepare` rejects unknown fields with `E_BAD_REQUEST` (while the top-level `work.runs.managed.prepare` object remains lenient).
+  - `work.review.pr` rejects unknown fields with `E_BAD_REQUEST`.
+  - Deprecated `--legacy-workbench-crud` `dc-store` passthrough operations reject unknown fields with `invalid_input` in `dc-store`.
+  - `hello.strict_ops` advertises the exact list of served operations that reject unknown top-level request fields (populated directly from the router's registered metadata), and `contracts/serve.ops.schema.json` publishes the per-operation `unknown_request_fields` map (`"ignore"` or `"reject"`). When `strict_ops` is absent from an older v1 binary, hosts must treat strictness as unknown rather than assuming no strict operations exist.
 
 ```bash
 # Launch the host plane server
@@ -151,6 +157,9 @@ manvi serve --listen /absolute/private-dir/serve.sock [--idle-exit 5m] [--workbe
     ],
     "posture": "host",
     "protocol": 1,
+    "strict_ops": [
+      "harness.resolve"
+    ],
     "withheld_provider_env": [
       "ANTHROPIC_API_KEY",
       "ANTHROPIC_API_KEY_FALLBACK",
@@ -203,6 +212,7 @@ manvi serve --listen /absolute/private-dir/serve.sock [--idle-exit 5m] [--workbe
 | `ops` | `string[]` | yes | nullable |
 | `posture` | `string` | yes | enum: `devcouncil`, `host` |
 | `protocol` | `integer` | yes | — |
+| `strict_ops` | `string[]` | no | omitempty; nullable |
 | `withheld_provider_env` | `string[]` | yes | nullable |
 | `withholds_provider_credentials` | `boolean` | yes | — |
 
@@ -598,8 +608,11 @@ A spec only adds text and narrows roles. It is decoded strictly (exact lowercase
 duplicates, no unknown field) and validated like a repository spec, so a `write_exceptions`,
 flag, tier, posture, MCP, verify or fetch field, or a section named like one the prompt owns, is
 refused with `E_HARNESS_REFUSED` and every problem is listed. Params this build does not know
-are refused for the same reason: a widening a host believes was applied must not be dropped.
-`E_HARNESS_NOT_FOUND` says no such spec exists.
+on `harness.resolve` — and on the nested `harness` object in `work.runs.managed.prepare` — are
+refused with `E_BAD_REQUEST` for the same reason: a widening a host believes was applied must
+not be dropped. `harness.resolve` is advertised in `hello.strict_ops` (and marked `"reject"` in
+`contracts/serve.ops.schema.json`), while the top-level `work.runs.managed.prepare` object
+remains lenient under protocol 1. `E_HARNESS_NOT_FOUND` says no such spec exists.
 
 Bounds, as enforced: a spec document, inline or read from a repository file, is at most
 256 KiB (`harness.MaxSpecBytes`); the request line carrying it is at most 8 MiB (the serve line

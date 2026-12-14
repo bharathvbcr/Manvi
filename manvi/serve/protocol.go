@@ -27,11 +27,12 @@
 //   - Errors are values, not stream terminations. A failed request is a line
 //     with ok:false, and the connection stays up. A sidecar that exited on a
 //     bad request would take every other in-flight call down with it.
-//   - Responses always ignore unknown fields. The host and the harness are
-//     versioned and shipped separately, so a newer harness must not break an
-//     older host by adding a result field. Request strictness is per operation
-//     (either ignore or reject unknown request fields) and is published in
-//     contracts/serve.ops.schema.json.
+//   - Responses always ignore unknown fields, and requests ignore unknown
+//     fields by default within protocol 1 so hosts and harness can upgrade
+//     independently. Narrow security-sensitive exceptions (such as
+//     harness.resolve and the nested harness object in
+//     work.runs.managed.prepare) fail closed on unknown fields, are advertised
+//     in hello.strict_ops, and are published in contracts/serve.ops.schema.json.
 package serve
 
 import "encoding/json"
@@ -320,6 +321,12 @@ type HelloResult struct {
 	// accepts (e.g. "interactive", "background"). Absent means a build that
 	// predates caller_class and rejects unknown fields on work.assist.complete.
 	AssistCallerClasses []string `json:"assist_caller_classes,omitempty"`
+	// StrictOps lists the served operations that reject unknown top-level
+	// request fields instead of ignoring them under protocol 1, populated from
+	// the router's registered metadata. Absent means a build that predates this
+	// field (or a server with no strict operations configured); hosts must not
+	// infer leniency when absent from an older binary.
+	StrictOps []string `json:"strict_ops,omitempty"`
 }
 
 // OpLimit is one op's lane and server-side deadline.

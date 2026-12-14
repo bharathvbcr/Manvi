@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"strings"
@@ -234,7 +235,7 @@ func (h *HarnessResolver) resolveSpec(ctx context.Context, provider, root string
 // resolve answers one harness.resolve.
 func (h *HarnessResolver) resolve(ctx context.Context, raw json.RawMessage) (any, *Error) {
 	var p HarnessResolveParams
-	if e := decodeParams(raw, OpHarnessResolve, &p, jsontext.AllowDuplicateNames(true)); e != nil {
+	if e := decodeParams(raw, OpHarnessResolve, &p, jsontext.AllowDuplicateNames(true), jsonv2.RejectUnknownMembers(true)); e != nil {
 		return nil, e
 	}
 	if strings.TrimSpace(p.SessionID) == "" {
@@ -327,5 +328,5 @@ func (m HarnessModule) Configure(r *Router) error {
 	if err := m.Resolver.check(); err != nil {
 		return err
 	}
-	return RegisterTypedRaw[HarnessResolveParams, HarnessResolveResult](r, OpHarnessResolve, m.Resolver.resolve)
+	return RegisterTypedRaw[HarnessResolveParams, HarnessResolveResult](r, OpHarnessResolve, m.Resolver.resolve, WithStrictUnknownFields())
 }
