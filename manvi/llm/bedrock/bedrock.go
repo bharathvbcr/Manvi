@@ -506,9 +506,28 @@ func buildCanonicalHeaders(req *http.Request) (string, string) {
 	return canonical.String(), strings.Join(keys, ";")
 }
 
+// doubleEncodePath returns the SigV4 canonical URI for a non-S3 service: the
+// request's escaped path URI-encoded once more, leaving only unreserved
+// characters (A-Z a-z 0-9 - _ . ~) and '/' as they are. Re-encoding only '%'
+// is not enough: url.PathEscape leaves ':' raw, AWS encodes it to %3A, and
+// every versioned model ID ("-v1:0") then fails with a signature mismatch.
 func doubleEncodePath(escapedPath string) string {
-	// Percent signs in already-escaped path segments become %25 for SigV4.
-	return strings.ReplaceAll(escapedPath, "%", "%25")
+	const hexDigits = "0123456789ABCDEF"
+	var b strings.Builder
+	b.Grow(len(escapedPath) + 16)
+	for i := 0; i < len(escapedPath); i++ {
+		c := escapedPath[i]
+		switch {
+		case 'A' <= c && c <= 'Z', 'a' <= c && c <= 'z', '0' <= c && c <= '9',
+			c == '-', c == '_', c == '.', c == '~', c == '/':
+			b.WriteByte(c)
+		default:
+			b.WriteByte('%')
+			b.WriteByte(hexDigits[c>>4])
+			b.WriteByte(hexDigits[c&0x0F])
+		}
+	}
+	return b.String()
 }
 
 func sha256Hex(b []byte) string {
