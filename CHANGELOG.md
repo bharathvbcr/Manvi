@@ -23,6 +23,10 @@ under **Unreleased** in the same commit as the code.
 
 ### Security
 
+- `labs-vm` now requires `MANVI_LABS_SESSION_TOKEN` on every metered request and fails closed before dialing the proxy socket when it is unset, empty or whitespace (PR #420); it also carries the request's Bedrock `service_tier` to the proxy and prices `flex`/`batch` turns from the same rates as `pricing_catalog.json` (PR #415).
+- In host posture with budget RPC enabled, `manvi serve` asks the desktop host (`budget.authorize_credit` reverse RPC) before metered spawn and verification spend, and fails closed on a denial, an RPC error, a timeout or a missing host; Manvi still holds no relay credential. Budget checks for one root task are serialized across managed and verification requests, the default config-directory signing key now counts as configured, and `BudgetPool` groups survive a restart through dc-store evidence (PR #421).
+- Budget consumption reads and `BudgetPool` restore refuse a dc-store evidence list that came back truncated instead of checking ceilings against a partial total.
+
 - Added a fail-closed `llm.Provider` egress redaction middleware (`manvi/llm/redact`) that deep-clones `llm.Request` and scrubs `System`, `llm.TextBlock`, and nested `llm.ToolResultBlock` payloads through both Manvi's `credentials.Scrubber` and DevCouncil's `dc/redact.Scrubber` before calling `Inner.Stream`, forwarding optional provider interfaces (`llm.ReasoningReplayer`, `budget.MaxTokensReporter`, `budget.SearchBounder`, `budget.UnbilledRejector`, `budget.Pricer`, `budget.CostReporter`, `transport.AttemptGatedProvider`).
 - Wired `redact.Provider` outside `budget.Provider` in `serve.PRReviewModule` and `cmd/manvi/serve.go` (rejecting any `dcredact` executable inside the untrusted repository checkout) so failed redaction never reserves or retains budget spend, and replaced unbounded `os.ReadFile` in `runAutoFix` with a streaming bounded line-window reader (`±80` lines, `32 KiB` cap) centered on `target.Line`.
 

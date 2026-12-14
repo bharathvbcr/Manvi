@@ -148,6 +148,12 @@ func TestStreamOverUnixSocketTextAndToolCall(t *testing.T) {
 	}
 }
 
+func testTokenResolver() func() (credentials.Secret, error) {
+	return func() (credentials.Secret, error) {
+		return credentials.NewSecret("ephemeral-labs-token", TokenEnvVar), nil
+	}
+}
+
 func TestStreamReturnsCreditExhaustedOnHTTP402WithoutRetry(t *testing.T) {
 	var hits atomic.Int32
 	sock := startUnixTestProxy(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -157,7 +163,7 @@ func TestStreamReturnsCreditExhaustedOnHTTP402WithoutRetry(t *testing.T) {
 		_, _ = fmt.Fprint(w, `{"type":"error","error":{"type":"credit_exhausted","message":"Labs $20.00 Bedrock credit cap reached"}}`)
 	}))
 
-	adapter, err := New(sock, nil)
+	adapter, err := New(sock, testTokenResolver())
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -186,7 +192,7 @@ func TestStreamFailsClosedWhenLedgerUnavailable(t *testing.T) {
 		_, _ = fmt.Fprint(w, `{"type":"error","error":{"type":"ledger_unavailable","message":"central ledger unreachable"}}`)
 	}))
 
-	adapter, err := New(sock, nil)
+	adapter, err := New(sock, testTokenResolver())
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -285,7 +291,7 @@ func TestBudgetProviderRefundsUnbilledRejectionsAndRetains500(t *testing.T) {
 				w.WriteHeader(tc.status)
 				_, _ = io.WriteString(w, tc.body)
 			}))
-			adapter, err := New(sock, nil)
+			adapter, err := New(sock, testTokenResolver())
 			if err != nil {
 				t.Fatalf("New: %v", err)
 			}
@@ -339,7 +345,7 @@ func TestCachedPromptNormalizationAndBudgetSettlement(t *testing.T) {
 		}, "\n"))
 	}))
 
-	adapter, err := New(sock, nil)
+	adapter, err := New(sock, testTokenResolver())
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -417,7 +423,7 @@ func TestSSEStreamUsageSoFarAndMidStreamPartialBound(t *testing.T) {
 		<-r.Context().Done()
 	}))
 
-	adapter, err := New(sock, nil)
+	adapter, err := New(sock, testTokenResolver())
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -470,5 +476,133 @@ func TestSSEStreamUsageSoFarAndMidStreamPartialBound(t *testing.T) {
 	}
 	if snap.RetainedAttempts != 1 || snap.RetainedNanoUSD != wantBound {
 		t.Fatalf("Retained = (%d attempts, %d nanoUSD), want (1, %d)", snap.RetainedAttempts, snap.RetainedNanoUSD, wantBound)
+	}
+}
+
+func TestStreamFailsClosedWithoutSessionToken(t *testing.T) {
+	var hits atomic.Int32
+	sock := startUnixTestProxy(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	cases := []struct {
+		name    string
+		resolve func() (credentials.Secret, error)
+	}{
+		{
+			name:    "nil_resolver",
+			resolve: nil,
+		},
+		{
+			name: "missing_env_error",
+			resolve: func() (credentials.Secret, error) {
+				return credentials.Secret{}, &credentials.ErrMissing{Provider: Name, EnvVars: []string{TokenEnvVar}}
+			},
+		},
+		{
+			name: "empty_secret",
+			resolve: func() (credentials.Secret, error) {
+				return credentials.Secret{}, nil
+			},
+		},
+		{
+			name: "whitespace_token",
+			resolve: func() (credentials.Secret, error) {
+				return credentials.NewSecret("   ", TokenEnvVar), nil
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			adapter, err := New(sock, tc.resolve)
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			_, err = adapter.Stream(context.Background(), llm.Request{
+				Model:    DefaultModel,
+				Messages: []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "hi"}}}},
+			})
+			if err == nil {
+				t.Fatal("expected Stream to fail closed when session token is absent")
+			}
+			if !strings.Contains(err.Error(), TokenEnvVar) {
+				t.Fatalf("error = %v, want mention of %s", err, TokenEnvVar)
+			}
+		})
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("proxy received %d requests, want 0 when session token is missing", hits.Load())
+	}
+}
+
+func TestStreamPropagatesServiceTierAndFlexBatchPricing(t *testing.T) {
+	var gotTier string
+	sock := startUnixTestProxy(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ServiceTier string `json:"service_tier"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		gotTier = req.ServiceTier
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, strings.Join([]string{
+			`event: message_start`,
+			`data: {"type":"message_start","message":{"usage":{"input_tokens":100,"output_tokens":0}}}`,
+			``,
+			`event: message_delta`,
+			`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":20}}`,
+			``,
+			`event: message_stop`,
+			`data: {"type":"message_stop"}`,
+			``,
+			``,
+		}, "\n"))
+	}))
+
+	adapter, err := New(sock, testTokenResolver())
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	p, ok := adapter.PriceOf(DefaultModel)
+	if !ok {
+		t.Fatalf("PriceOf(%q) = false", DefaultModel)
+	}
+	if p.TierRates.Flex.Input <= 0 || p.TierRates.Batch.Input <= 0 {
+		t.Fatalf("missing flex/batch TierRates: %+v", p.TierRates)
+	}
+
+	stream, err := adapter.Stream(context.Background(), llm.Request{
+		Model:       DefaultModel,
+		ServiceTier: llm.ServiceTierFlex,
+		Messages:    []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "hi"}}}},
+	})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	defer func() { _ = stream.Close() }()
+	for {
+		_, err := stream.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("Next: %v", err)
+		}
+	}
+	resp, err := stream.Response()
+	if err != nil {
+		t.Fatalf("Response: %v", err)
+	}
+	if gotTier != llm.ServiceTierFlex {
+		t.Fatalf("wire service_tier = %q, want %q", gotTier, llm.ServiceTierFlex)
+	}
+	if resp.Usage.ServiceTier != llm.ServiceTierFlex {
+		t.Fatalf("Usage.ServiceTier = %q, want %q", resp.Usage.ServiceTier, llm.ServiceTierFlex)
+	}
+	// Verify local Unix socket restriction is still enforced.
+	if _, err := ValidateSocketPath("https://broker.waylode.example/v1/messages"); err == nil {
+		t.Fatal("ValidateSocketPath accepted network URL, want refusal")
 	}
 }
