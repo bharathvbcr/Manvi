@@ -713,7 +713,10 @@ func TestTUIExternalEditorCtrlCStaysInEditor(t *testing.T) {
 		t.Fatalf("manvi exited after Ctrl-C in external editor: %v", err)
 	}
 
-	// Let the editor exit cleanly and wait for manvi to re-enter raw mode.
+	// Let the editor exit cleanly and wait for manvi to re-enter raw mode and
+	// apply the edited draft (which only happens after actionEditorDone is
+	// posted, strictly after interrupt cancellation has resumed).
+	editMark := out.len()
 	if err := os.WriteFile(doneFile, []byte("done"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -724,8 +727,18 @@ func TestTUIExternalEditorCtrlCStaysInEditor(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
+	draftDeadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, ok := out.tailHas(editMark, "edited draft"); ok {
+			break
+		}
+		if time.Now().After(draftDeadline) {
+			t.Fatal("manvi did not apply edited draft after external editor exited")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 
-	// SIGINT must be re-armed once raw mode returns.
+	// SIGINT must be re-armed once editor completion has been delivered.
 	mark := out.len()
 	if err := cmd.Process.Signal(syscall.SIGINT); err != nil {
 		t.Fatalf("signalling manvi after editor exit: %v", err)

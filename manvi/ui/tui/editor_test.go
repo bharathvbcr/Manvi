@@ -581,7 +581,9 @@ func TestEffectExternalEditorPauseInterruptLifecycle(t *testing.T) {
 		defer func() { _ = f.Close() }()
 
 		app, _ := newTestApp()
-		app.AddSession("s1", "session 1")
+		if app.AddSession("s1", "session 1") == nil {
+			t.Fatal("AddSession returned nil")
+		}
 		r := &Runner{
 			cfg: Config{
 				In:  f,
