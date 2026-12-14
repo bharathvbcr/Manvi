@@ -54,6 +54,18 @@ func InheritablePipe(payload []byte) (int, error) {
 	return fd, nil
 }
 
+// ReleaseInheritablePipe closes the read end InheritablePipe left open for
+// exec, when the exec it was made for did not happen. The key is still in the
+// pipe buffer until then, readable by anything in this process holding the
+// number. A descriptor other than the one InheritablePipe made is left alone.
+func ReleaseInheritablePipe(fd int) {
+	if inheritedPipe == nil || int(inheritedPipe.Fd()) != fd {
+		return
+	}
+	_ = inheritedPipe.Close()
+	inheritedPipe = nil
+}
+
 func execProcess(path string, argv, env []string) error {
 	// #nosec G204 -- exec intentionally replaces this process with the operator-specified command.
 	return syscall.Exec(path, argv, env)

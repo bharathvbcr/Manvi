@@ -43,8 +43,12 @@ type CLIDeps struct {
 	// CredentialFD hands payload to the exec'd program on a new inherited
 	// descriptor and returns its number (credential fd v1).
 	CredentialFD func(payload []byte) (int, error)
-	Stdout       io.Writer
-	Stderr       io.Writer
+	// ReleaseCredentialFD closes a descriptor CredentialFD returned when the
+	// exec it was made for fails, so the key does not stay readable in this
+	// process. Nil when CredentialFD made nothing that needs closing.
+	ReleaseCredentialFD func(fd int)
+	Stdout              io.Writer
+	Stderr              io.Writer
 }
 
 // WhichReport is the JSON payload emitted by `which --json`.
@@ -128,13 +132,14 @@ func RunMain(program, version string, args []string, stdout, stderr io.Writer) i
 		// multi-provider runs and `manvi providers` launched through the `manvi()`
 		// shell wrapper still see Gemini/xAI/local keys, and lets ChildEnv replace
 		// only the Anthropic variables with the chosen account's.
-		Environ:      ExecBaseEnv(childenv.Inherit(), os.LookupEnv),
-		Keychain:     SecurityCLI{User: name, Timeout: 2 * time.Minute},
-		LookPath:     exec.LookPath,
-		Execve:       execProcess,
-		CredentialFD: InheritablePipe,
-		Stdout:       stdout,
-		Stderr:       stderr,
+		Environ:             ExecBaseEnv(childenv.Inherit(), os.LookupEnv),
+		Keychain:            SecurityCLI{User: name, Timeout: 2 * time.Minute},
+		LookPath:            exec.LookPath,
+		Execve:              execProcess,
+		CredentialFD:        InheritablePipe,
+		ReleaseCredentialFD: ReleaseInheritablePipe,
+		Stdout:              stdout,
+		Stderr:              stderr,
 	})
 }
 
@@ -257,6 +262,7 @@ func runExec(prog string, args []string, d CLIDeps) error {
 		return fmt.Errorf("exec %s: %w", argv[0], err)
 	}
 	var env []string
+	credFD := -1
 	if *credentialFD {
 		payload, err := json.Marshal(map[string]string{names.Key: key})
 		if err != nil {
@@ -266,11 +272,15 @@ func runExec(prog string, args []string, d CLIDeps) error {
 		if err != nil {
 			return fmt.Errorf("exec: credential fd: %w", err)
 		}
+		credFD = fd
 		env = ChildEnvViaFD(d.Environ, names, chosen.Account, fd)
 	} else {
 		env = ChildEnv(d.Environ, names, chosen.Account, key, chosen.Fallback, fallbackKey)
 	}
 	if err := d.Execve(path, argv, env); err != nil {
+		if credFD >= 0 && d.ReleaseCredentialFD != nil {
+			d.ReleaseCredentialFD(credFD)
+		}
 		return fmt.Errorf("exec %s: %w", path, err)
 	}
 	return nil

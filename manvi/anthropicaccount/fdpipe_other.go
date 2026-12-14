@@ -13,3 +13,6 @@ func InheritablePipe([]byte) (int, error) {
 func execProcess(string, []string, []string) error {
 	return errors.New("exec is not supported on this platform")
 }
+
+// ReleaseInheritablePipe has nothing to close where InheritablePipe makes nothing.
+func ReleaseInheritablePipe(int) {}

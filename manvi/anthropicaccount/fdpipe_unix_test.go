@@ -3,6 +3,7 @@
 package anthropicaccount
 
 import (
+	"errors"
 	"os"
 	"strings"
 	"testing"
@@ -29,8 +30,17 @@ func TestInheritablePipeCarriesThePayloadAcrossExec(t *testing.T) {
 		t.Errorf("descriptor %d is a standard stream", fd)
 	}
 	data := make([]byte, 256)
-	f := os.NewFile(uintptr(fd), "pipe")
-	defer f.Close()
+	// Read through the *os.File InheritablePipe keeps, and close that one: a
+	// second os.File over the same number would leave inheritedPipe holding a
+	// closed descriptor whose finalizer later closes whatever reused it.
+	f := inheritedPipe
+	if f == nil || int(f.Fd()) != fd {
+		t.Fatalf("inheritedPipe does not hold descriptor %d", fd)
+	}
+	t.Cleanup(func() {
+		_ = f.Close()
+		inheritedPipe = nil
+	})
 	n, err := f.Read(data)
 	if err != nil || string(data[:n]) != payload {
 		t.Fatalf("read %q, %v", data[:n], err)
@@ -43,5 +53,55 @@ func TestInheritablePipeCarriesThePayloadAcrossExec(t *testing.T) {
 func TestInheritablePipeRefusesAPayloadThatMightBlock(t *testing.T) {
 	if _, err := InheritablePipe([]byte(strings.Repeat("x", 1<<20))); err == nil {
 		t.Fatal("an oversized payload was accepted")
+	}
+}
+
+// A failed exec after --credential-fd must not leave the key readable on the
+// pipe's read end in this process.
+func TestExecClosesTheCredentialPipeWhenTheExecFails(t *testing.T) {
+	h := newHarness(t, "main\n")
+	fd := -1
+	code := RunCLI([]string{"exec", "--no-fallback", "--credential-fd", "--", "manvi"}, CLIDeps{
+		Program:  "anthropic-account",
+		Home:     h.home,
+		Cwd:      h.home,
+		Getenv:   func(string) string { return "" },
+		Keychain: h.keychain,
+		LookPath: func(name string) (string, error) { return "/bin/" + name, nil },
+		Execve:   func(string, []string, []string) error { return errors.New("exec format error") },
+		CredentialFD: func(payload []byte) (int, error) {
+			n, err := InheritablePipe(payload)
+			fd = n
+			return n, err
+		},
+		ReleaseCredentialFD: ReleaseInheritablePipe,
+		Stdout:              &h.stdout,
+		Stderr:              &h.stderr,
+	})
+	if code != 1 || !strings.Contains(h.stderr.String(), "exec format error") {
+		t.Fatalf("exit %d, stderr %q; want 1 naming the exec failure", code, h.stderr.String())
+	}
+	if fd < 3 {
+		t.Fatalf("no credential pipe was made (fd %d)", fd)
+	}
+	if _, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0); !errors.Is(err, unix.EBADF) {
+		t.Errorf("descriptor %d holding the key is still open after the exec failed (fcntl err %v)", fd, err)
+	}
+	if inheritedPipe != nil {
+		t.Error("inheritedPipe still holds the read end")
+	}
+}
+
+// Release leaves alone a descriptor it did not make.
+func TestReleaseInheritablePipeIgnoresOtherDescriptors(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	ReleaseInheritablePipe(int(r.Fd()))
+	if _, err := unix.FcntlInt(r.Fd(), unix.F_GETFD, 0); err != nil {
+		t.Errorf("an unrelated descriptor was closed: %v", err)
 	}
 }
