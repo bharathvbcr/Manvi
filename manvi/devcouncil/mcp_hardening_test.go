@@ -252,27 +252,27 @@ func TestMCPCallToolValidatesArgumentsLocallyBeforeDispatch(t *testing.T) {
 		{
 			name:    "missing required property",
 			args:    map[string]any{"limit": 10},
-			wantSub: `missing required property "query"`,
+			wantSub: `missing required argument "query"`,
 		},
 		{
 			name:    "wrong type for string",
 			args:    map[string]any{"query": 42},
-			wantSub: `property "query": expected string`,
+			wantSub: `argument "query": expected string`,
 		},
 		{
 			name:    "wrong type for integer (float)",
 			args:    map[string]any{"query": "hello", "limit": 3.5},
-			wantSub: `property "limit": expected integer`,
+			wantSub: `argument "limit": expected integer`,
 		},
 		{
 			name:    "wrong type for integer (string)",
 			args:    map[string]any{"query": "hello", "limit": "ten"},
-			wantSub: `property "limit": expected integer`,
+			wantSub: `argument "limit": expected integer`,
 		},
 		{
 			name:    "invalid array item type",
 			args:    map[string]any{"query": "hello", "tags": []any{"ok", 123}},
-			wantSub: `property "tags[1]": expected string`,
+			wantSub: `argument "tags[1]": expected string`,
 		},
 		{
 			name:    "invalid enum value",

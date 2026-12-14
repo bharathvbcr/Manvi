@@ -53,8 +53,24 @@ func main() {
 							"required":             []string{"query"},
 							"additionalProperties": false,
 							"properties": map[string]any{
-								"query": map[string]any{"type": "string"},
-								"limit": map[string]any{"type": "integer"},
+								"query": map[string]any{"type": "string", "minLength": 2, "maxLength": 20},
+								"limit": map[string]any{"type": "integer", "minimum": 1, "maximum": 50},
+								"rung":  map[string]any{"type": "string", "enum": []string{"symbol", "file", "repo"}},
+								"kinds": map[string]any{
+									"type":     "array",
+									"minItems": 1,
+									"maxItems": 3,
+									"items":    map[string]any{"type": "string", "enum": []string{"fn", "type"}},
+								},
+								"filter": map[string]any{
+									"type":                 "object",
+									"required":             []string{"path"},
+									"additionalProperties": false,
+									"properties": map[string]any{
+										"path":  map[string]any{"type": "string", "minLength": 1},
+										"depth": map[string]any{"type": "integer", "minimum": 0, "maximum": 5},
+									},
+								},
 							},
 						},
 					},
@@ -250,6 +266,41 @@ func TestMCPCallToolValidatesCachedInputSchemaBeforeGate(t *testing.T) {
 			args:    map[string]any{"query": "ok", "extra": true},
 			wantErr: `unexpected argument "extra"`,
 		},
+		{
+			name:    "invalid enum on live cached tool",
+			args:    map[string]any{"query": "ok", "rung": "galaxy"},
+			wantErr: `argument "rung": value galaxy is not one of the allowed enum values`,
+		},
+		{
+			name:    "numeric minimum on live cached tool",
+			args:    map[string]any{"query": "ok", "limit": 0},
+			wantErr: `argument "limit": value 0 is less than minimum 1`,
+		},
+		{
+			name:    "numeric maximum on live cached tool",
+			args:    map[string]any{"query": "ok", "limit": 99},
+			wantErr: `argument "limit": value 99 exceeds maximum 50`,
+		},
+		{
+			name:    "string minLength on live cached tool",
+			args:    map[string]any{"query": "x"},
+			wantErr: `argument "query": string length 1 is less than minLength 2`,
+		},
+		{
+			name:    "string maxLength on live cached tool",
+			args:    map[string]any{"query": strings.Repeat("a", 21)},
+			wantErr: `argument "query": string length 21 exceeds maxLength 20`,
+		},
+		{
+			name:    "array items enum on live cached tool",
+			args:    map[string]any{"query": "ok", "kinds": []any{"fn", "bogus"}},
+			wantErr: `argument "kinds[1]": value bogus is not one of the allowed enum values`,
+		},
+		{
+			name:    "nested object constraint on live cached tool",
+			args:    map[string]any{"query": "ok", "filter": map[string]any{"path": "a.go", "depth": 9}},
+			wantErr: `argument "filter.depth": value 9 exceeds maximum 5`,
+		},
 	}
 
 	for _, tc := range cases {
@@ -385,4 +436,106 @@ func TestRenderMCPContentTruncatesMultiByteUTF8OnRuneBoundary(t *testing.T) {
 	if note == "" {
 		t.Error("expected truncation note for oversized multi-byte reply")
 	}
+}
+
+func TestRenderMCPResultDeduplicatesStructuredContent(t *testing.T) {
+	t.Run("exact compact JSON mirror in text block omits duplicate structuredContent", func(t *testing.T) {
+		payload := `{"count":2,"status":"ok"}`
+		text, note := renderMCPResult(&mcp.CallToolResult{
+			Content:           []mcp.ContentBlock{{Type: "text", Text: payload}},
+			StructuredContent: json.RawMessage(payload),
+		})
+		if note != "" {
+			t.Fatalf("unexpected truncation note: %s", note)
+		}
+		if text != payload {
+			t.Errorf("got %q, want exact %q without duplicated structuredContent", text, payload)
+		}
+		if strings.Contains(text, "structuredContent:") {
+			t.Errorf("duplicate structuredContent should be omitted, got:\n%s", text)
+		}
+	})
+
+	t.Run("JSON text mirror with different key order and whitespace omits duplicate structuredContent", func(t *testing.T) {
+		textJSON := "{\n  \"status\": \"ok\",\n  \"nested\": {\"b\": 2, \"a\": 1}\n}"
+		structuredJSON := `{"nested":{"a":1,"b":2},"status":"ok"}`
+		text, note := renderMCPResult(&mcp.CallToolResult{
+			Content:           []mcp.ContentBlock{{Type: "text", Text: textJSON}},
+			StructuredContent: json.RawMessage(structuredJSON),
+		})
+		if note != "" {
+			t.Fatalf("unexpected truncation note: %s", note)
+		}
+		if strings.Contains(text, "structuredContent:") {
+			t.Errorf("equivalent structuredContent with different key order should be omitted, got:\n%s", text)
+		}
+	})
+
+	t.Run("medium 150 KiB dual-output payload does not double or trigger false truncation", func(t *testing.T) {
+		blob := strings.Repeat("x", 150<<10)
+		raw, err := json.Marshal(map[string]any{"status": "ok", "data": blob})
+		if err != nil {
+			t.Fatal(err)
+		}
+		text, note := renderMCPResult(&mcp.CallToolResult{
+			Content:           []mcp.ContentBlock{{Type: "text", Text: string(raw)}},
+			StructuredContent: json.RawMessage(raw),
+		})
+		if note != "" {
+			t.Fatalf("150 KiB dual-output payload triggered false truncation note: %s", note)
+		}
+		if len(text) != len(raw) {
+			t.Errorf("rendered length = %d, want %d (payload should not be doubled)", len(text), len(raw))
+		}
+		if strings.Contains(text, "structuredContent:") {
+			t.Error("150 KiB dual-output payload should not append duplicate structuredContent")
+		}
+	})
+
+	t.Run("distinct text block preserves structuredContent", func(t *testing.T) {
+		text, note := renderMCPResult(&mcp.CallToolResult{
+			Content:           []mcp.ContentBlock{{Type: "text", Text: "human summary"}},
+			StructuredContent: json.RawMessage(`{"status":"ok","count":2}`),
+		})
+		if note != "" {
+			t.Fatalf("unexpected note: %s", note)
+		}
+		if !strings.Contains(text, "human summary") || !strings.Contains(text, "structuredContent:") || !strings.Contains(text, `"status": "ok"`) {
+			t.Errorf("distinct text and structuredContent should both render, got:\n%s", text)
+		}
+	})
+
+	t.Run("empty content preserves structuredContent", func(t *testing.T) {
+		text, note := renderMCPResult(&mcp.CallToolResult{
+			StructuredContent: json.RawMessage(`{"status":"ok"}`),
+		})
+		if note != "" {
+			t.Fatalf("unexpected note: %s", note)
+		}
+		if !strings.Contains(text, "structuredContent:") || !strings.Contains(text, `"status": "ok"`) {
+			t.Errorf("empty content should still render structuredContent, got:\n%s", text)
+		}
+	})
+
+	t.Run("non-text content preserves structuredContent", func(t *testing.T) {
+		text, note := renderMCPResult(&mcp.CallToolResult{
+			Content: []mcp.ContentBlock{
+				{
+					Type: "resource",
+					Resource: &mcp.ResourceContent{
+						URI:      "file:///notes.json",
+						MIMEType: "application/json",
+						Text:     `{"status":"ok"}`,
+					},
+				},
+			},
+			StructuredContent: json.RawMessage(`{"status":"ok"}`),
+		})
+		if note != "" {
+			t.Fatalf("unexpected note: %s", note)
+		}
+		if !strings.Contains(text, "structuredContent:") {
+			t.Errorf("non-text content should preserve structuredContent, got:\n%s", text)
+		}
+	})
 }
