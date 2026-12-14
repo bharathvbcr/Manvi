@@ -72,6 +72,15 @@ type sensor struct {
 	baselineMu  sync.Mutex
 	capture     *baselineCapture
 	captureTurn int
+	// emptyBounced and truncatedBounced bound empty-response and output-cap
+	// recovery bounces to one each per turn, so a turn that already bounced for
+	// verification can still recover from an empty or truncated response without
+	// repeating the same recovery prompt on that turn.
+	emptyBounced     bool
+	truncatedBounced bool
+	// turn is the turn the per-turn bounce flags above belong to, so they reset
+	// when the turn advances rather than when a new bus is constructed.
+	turn int
 }
 
 // verifyCommandEnv is the only place an operator verification command is read
@@ -151,15 +160,25 @@ func (s *sensor) check(ctx context.Context, e *agent.TurnStopping) error {
 	// is not a failure of the check: a cancelled turn does not reach it.
 	_, _ = s.await(ctx, e.Turn)
 
+	if e.Turn != s.turn {
+		s.turn = e.Turn
+		s.emptyBounced = false
+		s.truncatedBounced = false
+	}
+
 	// A cut-off or empty answer is not a finished one. Handled before the
 	// mutation test because it applies to a question as much as to an edit: a
 	// turn that ran out of room mid-sentence or spent its response on reasoning
 	// without producing visible text or a tool call has not answered, whatever
 	// else it did. Guarded by !e.Final because the final look at a turn the
-	// ceiling ended has nowhere to send the model.
-	if !e.Final && e.Bounce == 0 {
+	// ceiling ended has nowhere to send the model, and bounded per turn via
+	// s.emptyBounced / s.truncatedBounced so a prior verification bounce does
+	// not block empty/truncated recovery while preventing repeated bounces.
+	if !e.Final {
 		switch {
-		case e.Truncated && e.Empty:
+		case e.Truncated && e.Empty && !s.emptyBounced && !s.truncatedBounced:
+			s.emptyBounced = true
+			s.truncatedBounced = true
 			e.Verdict = agent.SensorFailed
 			// Nothing was read: the answer is sent back before the files are.
 			e.Unexamined = true
@@ -170,7 +189,8 @@ func (s *sensor) check(ctx context.Context, e *agent.TurnStopping) error {
 				Findings: []string{"reasoning hit the output cap before any visible answer appeared"},
 				Bounce:   e.Bounce,
 			})
-		case e.Truncated:
+		case e.Truncated && !e.Empty && !s.truncatedBounced:
+			s.truncatedBounced = true
 			e.Verdict = agent.SensorFailed
 			// Nothing was read: the answer is sent back before the files are.
 			e.Unexamined = true
@@ -181,7 +201,8 @@ func (s *sensor) check(ctx context.Context, e *agent.TurnStopping) error {
 				Findings: []string{"the answer was truncated by the output cap"},
 				Bounce:   e.Bounce,
 			})
-		case e.Empty:
+		case e.Empty && !e.Truncated && !s.emptyBounced:
+			s.emptyBounced = true
 			e.Verdict = agent.SensorFailed
 			// Nothing was read: the answer is sent back before the files are.
 			e.Unexamined = true
