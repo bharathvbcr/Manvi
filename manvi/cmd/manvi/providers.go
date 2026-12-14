@@ -376,17 +376,13 @@ func namedLocalModel(reg *flags.Registry) string {
 
 // knownProvider reports whether this binary has an adapter for a name.
 func knownProvider(name string) bool {
-	for _, n := range providerNames() {
-		if n == name {
-			return true
-		}
-	}
-	return false
+	return harnessrun.KnownProvider(name)
 }
 
-// providerNames lists every provider this binary can construct.
+// providerNames lists every provider this binary can construct, from the
+// shared owner BuildProvider switches on.
 func providerNames() []string {
-	return []string{anthropic.Name, bedrock.Name, gemini.Name, labs.Name, local.Name, xai.Name}
+	return harnessrun.ProviderNames()
 }
 
 // probeModel names a model to send `manvi probe` at when the operator did not

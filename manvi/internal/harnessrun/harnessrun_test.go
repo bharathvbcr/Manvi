@@ -3,6 +3,7 @@ package harnessrun
 import (
 	"context"
 	"io"
+	"slices"
 	"testing"
 
 	"github.com/bharathvbcr/Manvi/manvi/agent"
@@ -126,5 +127,22 @@ func TestNewTurnLoopInvokesAttachBusHook(t *testing.T) {
 	}
 	if preSteps != 1 || stoppings != 1 {
 		t.Fatalf("bus hooks: preSteps=%d stoppings=%d, want 1 and 1", preSteps, stoppings)
+	}
+}
+
+// TestProviderNamesAreSorted pins the order the unknown-provider refusal lists
+// adapters in, which cmd/manvi printed sorted before construction moved here.
+func TestProviderNamesAreSorted(t *testing.T) {
+	names := ProviderNames()
+	if !slices.IsSorted(names) {
+		t.Fatalf("ProviderNames() = %v, want sorted", names)
+	}
+	for _, name := range names {
+		if !KnownProvider(name) {
+			t.Errorf("KnownProvider(%q) = false for a listed provider", name)
+		}
+	}
+	if KnownProvider("not-a-provider") {
+		t.Error("KnownProvider accepted an unlisted name")
 	}
 }

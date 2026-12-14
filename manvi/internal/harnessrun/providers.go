@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
@@ -30,19 +31,17 @@ type ProviderHooks struct {
 	ResolveLocalEndpoint func(ctx context.Context, reg *flags.Registry, declared string, resolve func() (credentials.Secret, error), notes io.Writer, preferredModel string) (string, func() (credentials.Secret, error))
 }
 
-// ProviderNames returns the supported provider adapter names in canonical order.
+// ProviderNames returns the supported provider adapter names, sorted. It is the
+// one list: cmd/manvi's providerNames and knownProvider delegate here, so the
+// set BuildProvider accepts and the set an "unknown provider" error names
+// cannot drift apart.
 func ProviderNames() []string {
-	return []string{anthropic.Name, xai.Name, gemini.Name, local.Name, labs.Name, bedrock.Name}
+	return []string{anthropic.Name, bedrock.Name, gemini.Name, labs.Name, local.Name, xai.Name}
 }
 
 // KnownProvider reports whether name is a supported provider adapter.
 func KnownProvider(name string) bool {
-	switch name {
-	case anthropic.Name, xai.Name, gemini.Name, local.Name, labs.Name, bedrock.Name:
-		return true
-	default:
-		return false
-	}
+	return slices.Contains(ProviderNames(), name)
 }
 
 // BuildProvider constructs the llm.Provider adapter for name using the shared
@@ -200,8 +199,10 @@ func DefaultResolveModel(name string, _ llm.Provider, reg *flags.Registry) (stri
 	return "", fmt.Errorf("no model configured for provider %q (set --model or MANVI_MODEL)", name)
 }
 
+// envOrDefault is cmd/manvi's env: the variable as set, untrimmed, or fallback
+// when it is empty.
 func envOrDefault(key, fallback string) string {
-	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+	if v := os.Getenv(key); v != "" {
 		return v
 	}
 	return fallback
