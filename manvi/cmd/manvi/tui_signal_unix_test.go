@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"strconv"
 	"strings"
 	"sync"
@@ -146,6 +147,19 @@ func tuiOnAPty(t *testing.T) (cmd *exec.Cmd, master, slave *os.File, out *ptyOut
 // key.
 func tuiOnAPtyIn(t *testing.T, work string, extra ...string) (cmd *exec.Cmd, master, slave *os.File, out *ptyOutput) {
 	t.Helper()
+	return tuiOnAPtyOpts(t, work, false, extra...)
+}
+
+// tuiOnAPtyWithCttyIn is tuiOnAPtyIn with the pty slave attached as the child's
+// controlling terminal (Setctty: true, Ctty: 0) so writing Ctrl-C (0x03) to
+// master generates kernel SIGINT to the foreground process group in cooked mode.
+func tuiOnAPtyWithCttyIn(t *testing.T, work string, extra ...string) (cmd *exec.Cmd, master, slave *os.File, out *ptyOutput) {
+	t.Helper()
+	return tuiOnAPtyOpts(t, work, true, extra...)
+}
+
+func tuiOnAPtyOpts(t *testing.T, work string, setctty bool, extra ...string) (cmd *exec.Cmd, master, slave *os.File, out *ptyOutput) {
+	t.Helper()
 	// #nosec G204 -- a literal git invocation in a test directory.
 	if err := exec.CommandContext(t.Context(), "git", "init", "-q", work).Run(); err != nil {
 		t.Skipf("git is needed for the project the TUI opens: %v", err)
@@ -160,7 +174,7 @@ func tuiOnAPtyIn(t *testing.T, work string, extra ...string) (cmd *exec.Cmd, mas
 		"TERM=xterm-256color", "COLORTERM=truecolor", "LANG=en_US.UTF-8"}, extra...)
 	cmd.Env = withEnv(os.Environ(), own...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = slave, slave, slave
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: setctty, Ctty: 0}
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("starting the TUI: %v", err)
 	}
@@ -309,7 +323,7 @@ func TestTUIQuitKeyRestoresTheTerminal(t *testing.T) {
 func TestCancelOnSignalCancelsAndNamesTheSignal(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	received, release := cancelOnSignal(cancel, syscall.SIGHUP)
+	received, _, release := cancelOnSignal(cancel, syscall.SIGHUP)
 	defer release()
 	if received() != nil {
 		t.Fatal("a signal was reported before one arrived")
@@ -332,12 +346,119 @@ func TestCancelOnSignalCancelsAndNamesTheSignal(t *testing.T) {
 func TestCancelOnSignalReleaseStopsListening(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	received, release := cancelOnSignal(cancel, syscall.SIGUSR2)
+	received, _, release := cancelOnSignal(cancel, syscall.SIGUSR2)
 	release()
 	release() // idempotent
 	if received() != nil || ctx.Err() != nil {
 		t.Fatal("a released handler acted")
 	}
+}
+
+// Pausing interrupt suppresses os.Interrupt while keeping SIGTERM and SIGHUP
+// active, drains any queued os.Interrupt on resume, and re-arms os.Interrupt
+// once all pause scopes resume.
+func TestCancelOnSignalPauseInterrupt(t *testing.T) {
+	t.Run("ignores SIGINT while paused, drains on resume, and cancels afterward", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		received, pauseInterrupt, release := cancelOnSignal(cancel, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+		defer release()
+
+		// probe observes the same os.Interrupt delivery from Go's signal
+		// dispatcher so the test waits for actual delivery before calling
+		// resume, avoiding a race with asynchronous signal_recv scheduling.
+		probe := make(chan os.Signal, 1)
+		signal.Notify(probe, os.Interrupt)
+		defer signal.Stop(probe)
+		sendAndWaitSIGINT := func() {
+			t.Helper()
+			if err := syscall.Kill(os.Getpid(), syscall.SIGINT); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-probe:
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for SIGINT delivery")
+			}
+		}
+
+		resume := pauseInterrupt()
+		sendAndWaitSIGINT()
+		if ctx.Err() != nil || received() != nil {
+			t.Fatalf("SIGINT cancelled while paused: ctx=%v got=%v", ctx.Err(), received())
+		}
+
+		// Nested pause keeps suppression active until the outermost resume runs.
+		resumeNested := pauseInterrupt()
+		sendAndWaitSIGINT()
+		resumeNested()
+		sendAndWaitSIGINT()
+		resume()
+		resume() // idempotent
+
+		// Stop the probe before checking post-resume cancellation so the
+		// handler under test is the only listener.
+		signal.Stop(probe)
+
+		// Give the signal goroutine a chance to process anything still pending.
+		time.Sleep(50 * time.Millisecond)
+		if ctx.Err() != nil || received() != nil {
+			t.Fatalf("queued SIGINT leaked across resume: ctx=%v got=%v", ctx.Err(), received())
+		}
+
+		// After resume, SIGINT cancels again.
+		if err := syscall.Kill(os.Getpid(), syscall.SIGINT); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(10 * time.Second):
+			t.Fatal("SIGINT did not cancel after resume")
+		}
+		if got := received(); got != os.Interrupt {
+			t.Fatalf("reported %v, want interrupt", got)
+		}
+	})
+
+	t.Run("SIGTERM and SIGHUP still cancel while paused", func(t *testing.T) {
+		for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGHUP} {
+			t.Run(sig.String(), func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				received, pauseInterrupt, release := cancelOnSignal(cancel, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+				defer release()
+
+				resume := pauseInterrupt()
+				if err := syscall.Kill(os.Getpid(), sig); err != nil {
+					t.Fatal(err)
+				}
+				select {
+				case <-ctx.Done():
+				case <-time.After(10 * time.Second):
+					t.Fatalf("%v did not cancel while SIGINT was paused", sig)
+				}
+				if got := received(); got != sig {
+					t.Fatalf("reported %v, want %v", got, sig)
+				}
+				// Neither resume nor a new pause may block after shutdown.
+				resume()
+				pauseInterrupt()()
+			})
+		}
+	})
+
+	t.Run("pause and resume do not block after release", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		_, pauseInterrupt, release := cancelOnSignal(cancel, os.Interrupt, syscall.SIGTERM)
+		resume := pauseInterrupt()
+		release()
+		resume()
+		pauseInterrupt()()
+		if ctx.Err() != nil {
+			t.Fatalf("released handler unexpectedly cancelled ctx: %v", ctx.Err())
+		}
+	})
 }
 
 // A stop signal that arrives at any point before the run returns is reported,
@@ -495,5 +616,168 @@ func TestEndLeftoverChildrenSaysWhenThereIsNoTrustedPS(t *testing.T) {
 	t.Cleanup(func() { psCandidates = saved })
 	if got := endLeftoverChildren(); !strings.Contains(got, "no trusted ps") {
 		t.Fatalf("got %q, want a report that no trusted ps was found", got)
+	}
+}
+
+// externalEditorStandIn writes a stand-in $VISUAL script that traps SIGINT
+// (which POSIX shells only honor when SIGINT was not inherited as SIG_IGN),
+// records its PID and any received SIGINT, and waits for doneFile before
+// writing edited text and exiting.
+func externalEditorStandIn(t *testing.T) (scriptPath, pidFile, readyFile, intFile, doneFile string) {
+	t.Helper()
+	dir := t.TempDir()
+	scriptPath = dir + "/editor.sh"
+	pidFile = dir + "/pid"
+	readyFile = dir + "/ready"
+	intFile = dir + "/sigint"
+	doneFile = dir + "/done"
+	script := `#!/bin/sh
+trap 'echo int >> "` + intFile + `"' INT
+echo $$ > "` + pidFile + `.tmp" && mv "` + pidFile + `.tmp" "` + pidFile + `"
+touch "` + readyFile + `"
+while [ ! -f "` + doneFile + `" ]; do
+  sleep 0.05
+done
+printf 'edited draft\n' > "$1"
+`
+	if err := os.WriteFile(scriptPath, []byte(script), 0o700); err != nil { // #nosec G306 -- an executable test stand-in.
+		t.Fatal(err)
+	}
+	return scriptPath, pidFile, readyFile, intFile, doneFile
+}
+
+// openExternalEditorOnPty sends Alt+E until the stand-in editor signals it has
+// taken the terminal, and returns the editor's PID.
+func openExternalEditorOnPty(t *testing.T, master *os.File, pidFile, readyFile string) int {
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		if _, err := os.Stat(readyFile); err == nil {
+			b, err := os.ReadFile(pidFile) // #nosec G304 -- a path this test made.
+			if err == nil {
+				if pid, convErr := strconv.Atoi(strings.TrimSpace(string(b))); convErr == nil && pid > 0 {
+					return pid
+				}
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("external editor never started on the PTY")
+		}
+		_, _ = master.Write([]byte{0x1b, 'e'})
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// Pressing Ctrl-C while an external editor owns the terminal in cooked mode
+// sends SIGINT to the foreground process group. The editor must receive SIGINT
+// (not SIG_IGN) and stay alive, manvi must stay alive, and after the editor
+// exits manvi must re-enter raw mode and re-arm SIGINT cancellation.
+func TestTUIExternalEditorCtrlCStaysInEditor(t *testing.T) {
+	scriptPath, pidFile, readyFile, intFile, doneFile := externalEditorStandIn(t)
+	cmd, master, slave, out := tuiOnAPtyWithCttyIn(t, t.TempDir(),
+		"VISUAL="+scriptPath,
+		"MANVI_HARNESS_INIT_ENABLED=false",
+	)
+
+	editorPid := openExternalEditorOnPty(t, master, pidFile, readyFile)
+	t.Cleanup(func() { _ = syscall.Kill(editorPid, syscall.SIGKILL) })
+
+	if !ptytest.Cooked(t, slave) {
+		t.Fatal("terminal was not in cooked mode while external editor was active")
+	}
+
+	// Send Ctrl-C (0x03) through the PTY so the kernel delivers SIGINT to the
+	// foreground process group (both the editor and manvi).
+	if _, err := master.Write([]byte{0x03}); err != nil {
+		t.Fatalf("writing Ctrl-C to PTY: %v", err)
+	}
+
+	intDeadline := time.Now().Add(5 * time.Second)
+	for {
+		if b, err := os.ReadFile(intFile); err == nil && strings.Contains(string(b), "int") { // #nosec G304 -- a path this test made.
+			break
+		}
+		if time.Now().After(intDeadline) {
+			t.Fatal("external editor did not receive SIGINT from Ctrl-C (was SIGINT ignored?)")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// Give any unintended cancellation time to take effect, then verify both
+	// the editor and manvi are still running.
+	time.Sleep(200 * time.Millisecond)
+	if err := syscall.Kill(editorPid, 0); err != nil {
+		t.Fatalf("external editor exited after Ctrl-C: %v", err)
+	}
+	if err := syscall.Kill(cmd.Process.Pid, 0); err != nil {
+		t.Fatalf("manvi exited after Ctrl-C in external editor: %v", err)
+	}
+
+	// Let the editor exit cleanly and wait for manvi to re-enter raw mode.
+	if err := os.WriteFile(doneFile, []byte("done"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rawDeadline := time.Now().Add(10 * time.Second)
+	for ptytest.Cooked(t, slave) {
+		if time.Now().After(rawDeadline) {
+			t.Fatal("manvi did not re-enter raw mode after external editor exited")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// SIGINT must be re-armed once raw mode returns.
+	mark := out.len()
+	if err := cmd.Process.Signal(syscall.SIGINT); err != nil {
+		t.Fatalf("signalling manvi after editor exit: %v", err)
+	}
+	err := waitExit(t, cmd, 30*time.Second)
+	var ee *exec.ExitError
+	if !errors.As(err, &ee) || ee.ExitCode() != 1 {
+		t.Fatalf("manvi after post-editor SIGINT exited with %v, want status 1", err)
+	}
+	restoredAfter(t, slave, out, mark)
+	if tail, ok := out.tailHas(mark, "stopped by interrupt"); !ok {
+		t.Fatalf("post-editor SIGINT was not reported: %q", tail)
+	}
+}
+
+// SIGTERM while an external editor is open must still cancel the root context,
+// stop the editor, restore the terminal, and exit cleanly.
+func TestTUIExternalEditorSIGTERMExitsCleanly(t *testing.T) {
+	scriptPath, pidFile, readyFile, _, _ := externalEditorStandIn(t)
+	cmd, master, slave, out := tuiOnAPtyWithCttyIn(t, t.TempDir(),
+		"VISUAL="+scriptPath,
+		"MANVI_HARNESS_INIT_ENABLED=false",
+	)
+
+	editorPid := openExternalEditorOnPty(t, master, pidFile, readyFile)
+	t.Cleanup(func() { _ = syscall.Kill(editorPid, syscall.SIGKILL) })
+
+	mark := out.len()
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatalf("sending SIGTERM to manvi: %v", err)
+	}
+	err := waitExit(t, cmd, 30*time.Second)
+	var ee *exec.ExitError
+	if !errors.As(err, &ee) {
+		t.Fatalf("a stopped TUI exited with %v, want status 1", err)
+	}
+	if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+		t.Fatalf("the TUI was killed by %v instead of shutting down", ws.Signal())
+	}
+	if ee.ExitCode() != 1 {
+		t.Fatalf("exit status %d, want 1", ee.ExitCode())
+	}
+	restoredAfter(t, slave, out, mark)
+	if tail, ok := out.tailHas(mark, "stopped by terminated"); !ok {
+		t.Fatalf("the stop was not reported: %q", tail)
+	}
+
+	reaped := time.Now().Add(5 * time.Second)
+	for syscall.Kill(editorPid, 0) == nil {
+		if time.Now().After(reaped) {
+			t.Fatalf("external editor pid %d was still running after SIGTERM", editorPid)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
