@@ -159,11 +159,14 @@ func TestBatchPreCancelledContextSkipsRunBatchAndInnerRepeats(t *testing.T) {
 
 	var out Outcome
 	var tally stepTally
-	res := h.loop.runCall(ctx, &out, &tally, llm.ToolCallBlock{
+	res, err := h.loop.runCall(ctx, &out, &tally, llm.ToolCallBlock{
 		ID:        "b1",
 		Name:      tools.BatchToolName,
 		Arguments: []byte(`{"calls":[{"tool":"look","args":{"k":1}}]}`),
 	})
+	if err != nil {
+		t.Fatalf("runCall err = %v, want nil", err)
+	}
 
 	if !res.IsError || !strings.Contains(res.Text, "tool cancelled before admission") {
 		t.Fatalf("res = %+v, want 'tool cancelled before admission'", res)

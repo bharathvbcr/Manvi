@@ -184,7 +184,10 @@ func (a *callAssembler) apply(deltas []wireToolCall, allocBlock func() int) []ll
 	a.init()
 	var chunks []llm.Chunk
 	for _, delta := range deltas {
-		acc := a.resolveAccumulator(delta, allocBlock)
+		acc, displaced := a.resolveAccumulator(delta, allocBlock)
+		if ch, ok := a.startChunkIfReady(displaced); ok {
+			chunks = append(chunks, ch)
+		}
 		if delta.ID != "" {
 			a.callBytes += len(delta.ID) - len(acc.id)
 			acc.id = delta.ID
@@ -231,6 +234,27 @@ func (a *callAssembler) apply(deltas []wireToolCall, allocBlock func() int) []ll
 	return chunks
 }
 
+// startChunkIfReady emits ChunkToolCallStart once for an unstarted accumulator
+// whose function name is non-empty, ensuring a non-empty synthetic ID if none
+// arrived on the wire.
+func (a *callAssembler) startChunkIfReady(acc *callAccumulator) (llm.Chunk, bool) {
+	if acc == nil || acc.started || acc.name == "" {
+		return llm.Chunk{}, false
+	}
+	if acc.id == "" {
+		acc.id = a.idGen.next("local")
+		a.callBytes += len(acc.id)
+	}
+	acc.started = true
+	return llm.Chunk{
+		Kind:         llm.ChunkToolCallStart,
+		BlockIndex:   acc.block,
+		ToolCallID:   llm.CallID(acc.id),
+		ToolName:     acc.name,
+		ArgumentsRaw: acc.args.String(),
+	}, true
+}
+
 // flush transitions all open accumulators to callFlushed and emits
 // ChunkToolCallStart for any unstarted call whose function name is non-empty
 // (for example, zero-argument calls or chunked-name calls that received no
@@ -247,19 +271,8 @@ func (a *callAssembler) flush() []llm.Chunk {
 			continue
 		}
 		acc.state = callFlushed
-		if !acc.started && acc.name != "" {
-			if acc.id == "" {
-				acc.id = a.idGen.next("local")
-				a.callBytes += len(acc.id)
-			}
-			acc.started = true
-			chunks = append(chunks, llm.Chunk{
-				Kind:         llm.ChunkToolCallStart,
-				BlockIndex:   acc.block,
-				ToolCallID:   llm.CallID(acc.id),
-				ToolName:     acc.name,
-				ArgumentsRaw: acc.args.String(),
-			})
+		if ch, ok := a.startChunkIfReady(acc); ok {
+			chunks = append(chunks, ch)
 		}
 	}
 	return chunks
@@ -301,17 +314,17 @@ func (a *callAssembler) ordered() []*callAccumulator {
 //     is never overwritten and collidedIDs prevents later fragments from being
 //     merged via callsByID; settlement then sees every call and refuses them
 //     (llm.RefuseDuplicateIDs).
-func (a *callAssembler) resolveAccumulator(delta wireToolCall, allocBlock func() int) *callAccumulator {
+func (a *callAssembler) resolveAccumulator(delta wireToolCall, allocBlock func() int) (*callAccumulator, *callAccumulator) {
 	if delta.Index != nil {
 		idx := *delta.Index
 		if acc, ok := a.openAtIndex[idx]; ok && a.canContinue(acc, delta, true) {
 			a.recordWireID(delta.ID, acc)
-			return acc
+			return acc, nil
 		}
 		if delta.ID != "" && !a.isCollided(delta.ID) {
 			if acc, ok := a.callsByID[delta.ID]; ok && a.canContinue(acc, delta, true) && !a.hasExplicitIndex(acc) {
 				a.openAtIndex[idx] = acc
-				return acc
+				return acc, nil
 			}
 		}
 		return a.openAccumulator(delta, idx, true, allocBlock)
@@ -319,12 +332,12 @@ func (a *callAssembler) resolveAccumulator(delta wireToolCall, allocBlock func()
 
 	if a.canContinue(a.openNoIndex, delta, false) {
 		a.recordWireID(delta.ID, a.openNoIndex)
-		return a.openNoIndex
+		return a.openNoIndex, nil
 	}
 	if delta.ID != "" && !a.isCollided(delta.ID) {
 		if acc, ok := a.callsByID[delta.ID]; ok && a.canContinue(acc, delta, false) {
 			a.openNoIndex = acc
-			return acc
+			return acc, nil
 		}
 	}
 	return a.openAccumulator(delta, 0, false, allocBlock)
@@ -339,6 +352,14 @@ func (a *callAssembler) canContinue(acc *callAccumulator, delta wireToolCall, ha
 	}
 	if !hasIndex {
 		if acc.state == callReceivingArgs && (delta.ID != "" || (delta.Function.Name != "" && acc.name != "")) {
+			return false
+		}
+		// Without a wire index, a fragment carrying a non-empty name while the
+		// open call already has a name starts a new call whenever it also
+		// carries a wire id (including a repeated id on a zero-argument call),
+		// arguments, or a call type. Pure name-only continuations without id,
+		// type, or arguments still append to the opening call.
+		if delta.Function.Name != "" && acc.name != "" && (delta.ID != "" || delta.Function.Arguments != "" || delta.Type != "") {
 			return false
 		}
 		return true
@@ -362,7 +383,7 @@ func (a *callAssembler) recordWireID(id string, acc *callAccumulator) {
 	a.callsByID[id] = acc
 }
 
-func (a *callAssembler) openAccumulator(delta wireToolCall, preferredSlot int, hasIndex bool, allocBlock func() int) *callAccumulator {
+func (a *callAssembler) openAccumulator(delta wireToolCall, preferredSlot int, hasIndex bool, allocBlock func() int) (*callAccumulator, *callAccumulator) {
 	slot := preferredSlot
 	for {
 		if _, taken := a.calls[slot]; !taken {
@@ -382,13 +403,16 @@ func (a *callAssembler) openAccumulator(delta wireToolCall, preferredSlot int, h
 	a.callBytes += transport.RetainedAccumulatorBytes
 	a.calls[slot] = acc
 	a.callOrder = append(a.callOrder, slot)
+	var displaced *callAccumulator
 	if hasIndex {
+		displaced = a.openAtIndex[preferredSlot]
 		a.openAtIndex[preferredSlot] = acc
 	} else {
+		displaced = a.openNoIndex
 		a.openNoIndex = acc
 	}
 	a.recordWireID(delta.ID, acc)
-	return acc
+	return acc, displaced
 }
 
 // hasExplicitIndex reports whether acc is currently bound to any explicit wire index.

@@ -620,3 +620,62 @@ func TestSensorLocalMutatedTurnEmptyFinalResponseBouncesBeforeVerification(t *te
 		t.Fatalf("reports = %+v, want empty response then passed", gotReports)
 	}
 }
+
+func TestSensorEndToEndAllowsEmptyBounceAfterVerificationBounce(t *testing.T) {
+	reasoningOnly := replay.Turn{
+		Chunks:     []llm.Chunk{{Kind: llm.ChunkReasoning, Text: "rechecking the fix"}},
+		Message:    llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.ReasoningBlock{Text: "rechecking the fix"}}},
+		StopReason: llm.StopEndTurn,
+		Usage:      llm.Usage{InputTokens: 20, OutputTokens: 6},
+	}
+	loop, b, log, registry := replayLoop(t, []replay.Turn{
+		replayToolCall("c1", "write", `{"path":"a.go"}`),
+		replayText("done"),
+		reasoningOnly,
+		replayText("fixed a.go"),
+	})
+	registerFakeWrite(t, registry)
+
+	verifier := &fakeVerifier{
+		queue: []devcouncil.PathReport{
+			{
+				Verdict:  devcouncil.VerdictFailed,
+				Findings: []string{"a.go: the error is discarded"},
+				Examined: []string{"a.go"},
+			},
+			{Verdict: devcouncil.VerdictPassed, Examined: []string{"a.go"}},
+		},
+	}
+	if err := attachSensor(b, &sensor{
+		native: verifier,
+		log:    log,
+		policy: postTurnPolicyFromSpec(&harness.PostTurnPolicy{MaxBounces: agent.MaxCheckpointBounces}, nil),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := loop.Run(context.Background(), llm.Message{
+		Role:    llm.RoleUser,
+		Content: []llm.ContentBlock{llm.TextBlock{Text: "fix a.go"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Bounces != 2 {
+		t.Fatalf("Bounces = %d, want 2 (verification bounce + empty recovery bounce)", out.Bounces)
+	}
+	if out.FinalEmpty {
+		t.Fatal("FinalEmpty = true after recovery")
+	}
+	if out.Sensor != agent.SensorPassed {
+		t.Fatalf("Sensor = %q, want passed after recovery and re-verification", out.Sensor)
+	}
+	if verifier.calls != 2 {
+		t.Fatalf("verifier calls = %d, want 2 (initial fail and final pass, skipped on empty step)", verifier.calls)
+	}
+	gotReports := reports(t, log)
+	if len(gotReports) != 3 || gotReports[0].Verdict != string(agent.SensorFailed) ||
+		gotReports[1].Source != "empty response" || gotReports[2].Verdict != string(agent.SensorPassed) {
+		t.Fatalf("reports = %+v, want [failed, empty response, passed]", gotReports)
+	}
+}

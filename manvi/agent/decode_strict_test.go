@@ -54,11 +54,14 @@ func TestBatchStrictDecoding(t *testing.T) {
 
 	t.Run("trailing token rejected directly", func(t *testing.T) {
 		h := build(t, []replay.Turn{textTurn("done")}, nil)
-		res := h.loop.runBatch(context.Background(), &Outcome{}, &stepTally{}, tools.Call{
+		res, _, err := h.loop.runBatch(context.Background(), &Outcome{}, &stepTally{}, tools.Call{
 			ID:        "b1",
 			Name:      tools.BatchToolName,
 			Arguments: []byte(`{"calls":[{"tool":"look"}]} {}`),
 		})
+		if err != nil {
+			t.Fatalf("runBatch err = %v, want nil", err)
+		}
 		if !res.IsError || res.Blocked {
 			t.Fatalf("expected IsError=true, Blocked=false; got IsError=%v Blocked=%v text=%q", res.IsError, res.Blocked, res.Text)
 		}
