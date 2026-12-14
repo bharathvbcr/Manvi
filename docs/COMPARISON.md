@@ -8,6 +8,8 @@ Most coding-agent frameworks and evaluation harnesses (e.g., SWE-agent, SWE-benc
 
 ## Architectural & Feature Comparison Matrix
 
+> **Scope note (architecture vs. measured benchmarks):** The matrix below compares **architectural and runtime design choices**, not paired benchmark pass rates. Internal harness-ablation measurements live in [`bench/paper/stats-v2.json`](../bench/paper/stats-v2.json); external suite evaluation (Terminal-Bench 2.0 and SWE-bench Verified) is driven via [`bench/external/`](../bench/external/) and reported separately below.
+
 | Dimension | Typical Agent Harnesses (SWE-agent, OpenHands, Python Frameworks) | Tool-Calling Shell Wrappers (Aider, Claude Code) | **MANVI Harness** |
 |---|---|---|---|
 | **Runtime & Binary Footprint** | Heavy Python/Node environments, virtualenv churn, 500ms–2s cold starts, shell-out overhead per tool call. | Node.js or Python runtime; dependent on host package managers and environment shims. | **Go 1.27.5 + Rust 1.100.0**. Single binary (static on Linux; release builds link one Rust archive, the Gusset policy engine), sub-millisecond startup, zero external runtime dependencies. |
@@ -101,10 +103,34 @@ MANVI offers three distinct interaction surfaces:
  
 ---
  
-### 7. Comparison with Lightweight & Local Harnesses (Pi, Oh My Pi, Kon)
- 
-In addition to heavyweight agent platforms, lightweight terminal harnesses (such as Pi, Oh My Pi, and Kon) have explored minimalist agent loops. MANVI builds on empirical tests and optimizations across these setups:
- 
-- **Step Horizon & Stall Accounting**: Rigid step ceilings (e.g., 24 steps) prematurely terminate legitimate local multi-step repair workflows. Benchmarked against harnesses like Kon, MANVI sets a realistic 500-step ceiling coupled with `agent.StallCost` (charging 3× budget for zero-progress turns) and repeat-loop limiters to safely bound runaways without killing active work.
-- **Prefix Cache vs Ad-Hoc History Compaction**: Lightweight harnesses often rebuild or mutate conversation history between turns, dropping Ollama / vLLM / llama.cpp KV cache state. MANVI enforces strict append-only log projection so the token prefix only grows forward, achieving **1.5s warm step prefill vs 120s cold re-tokenization**.
-- **Structural Invariants vs Ad-Hoc Shell Scripts**: Where script-based tools rely on unconstrained subprocess shells, MANVI enforces hard workspace containment, 6-rung policy verification, and unshadowable test verification so local models cannot cheat evaluations.
+### 7. Architectural Comparison with Lightweight & Local Harnesses (Pi, Oh My Pi, Kon)
+
+In addition to heavyweight agent platforms, lightweight terminal harnesses (such as Pi, Oh My Pi, and Kon) explore minimalist agent loops. The points below describe **design and architectural choices** in MANVI rather than paired benchmark pass-rate comparisons — this repository does **not** contain paired measured baselines for Pi, Oh My Pi, Kon, SWE-agent, or Aider:
+
+- **Step Horizon & Stall Accounting**: Rigid low step ceilings (e.g., 24 steps) can prematurely terminate multi-step local repair workflows. MANVI uses a 500-step ceiling coupled with `agent.StallCost` (charging 3× budget for zero-progress turns) and repeat-loop limiters to bound runaways without killing active work.
+- **Prefix Cache vs Ad-Hoc History Compaction**: Rebuilding or mutating earlier conversation history invalidates Ollama / vLLM / llama.cpp KV prefix caches. MANVI projects context from an append-only session log so the token prefix grows monotonically, preserving warm prefix reuse on local servers.
+- **Structural Invariants vs Ad-Hoc Shell Scripts**: Rather than relying on unconstrained subprocess shells, MANVI enforces workspace containment, a 6-rung policy ladder, and unshadowable test verification.
+
+---
+
+### 8. Measured Benchmarks & External Suite Evaluation (`bench/external/`)
+
+MANVI separates **measured internal harness ablations**, **reproducible external benchmark runs**, and **unpaired published literature scores**:
+
+1. **Internal Switchable-Harness Ablations (`bench/paper/stats-v2.json`)**:
+   - Measured on the 8-task hard suite (`bench/tasks/`, 20 repeats per confirmatory cell, pinned seeds `0..19`, sole-tenant GH200):
+     - `qwen3.8:27b`: baseline **79.4%** -> full **95.0%** (paired $\Delta = +0.156$, Šidák 98.7% CI $[+0.069, +0.244]$).
+     - `Ornith-1.5-35B-A3B-GGUF:Q8_0`: baseline **40.0%** -> full **60.6%** (paired $\Delta = +0.206$, Šidák 98.7% CI $[+0.113, +0.300]$).
+   - These numbers measure internal harness components on MANVI's own hidden-test suite; they are **not** Terminal-Bench 2.0 or SWE-bench Verified scores.
+2. **External Suite Bridge (`bench/external/`)**:
+   - [`bench/external/run_suite.py`](../bench/external/run_suite.py) mounts the compiled `manvi` binary read-only into pinned Terminal-Bench 2.0 or SWE-bench Verified task containers (`sha256:` digests required), drives headless `manvi run --json`, delegates final pass/fail strictly to the suite's official container verifier, and writes `bench/`-compatible `{task}.rep{rep}.json` and `summary.json` files stamped with `suite`, `dataset_revision`, `container_image_digest`, and `manvi_commit` (isolated from internal `bench/tasks/` cells in `bench/mh/pool.py`).
+   - [`bench/external/compare_suite.py`](../bench/external/compare_suite.py) reports Manvi's per-repeat bootstrap 95% CI, wall time, token totals, and tool errors alongside pinned literature baselines from [`bench/external/reference_scores.json`](../bench/external/reference_scores.json), and refuses paired delta math (`deltas_by_repeat`) against unpaired literature numbers.
+   - **Current status**: No live Manvi Terminal-Bench 2.0 or SWE-bench Verified run is committed in this repository yet. Until a repeated run is executed and its artifacts are committed, MANVI makes no empirical pass-rate superiority claim over external harnesses on those suites.
+3. **Pinned Literature Reference Baselines (Unpaired — Terminal-Bench 2.0)**:
+   - Cited from Lee et al. (2026), *Meta-Harness*, Table 7 ([arXiv:2603.28052](https://arxiv.org/abs/2603.28052)) and stored in `bench/external/reference_scores.json` (`has_per_repeat_episodes: false`):
+     - **OpenHands** (`claude-haiku-4-5`, Terminal-Bench 2.0, repeats n/a): **13.9%**
+     - **Meta-Harness** (`claude-haiku-4-5`, Terminal-Bench 2.0, repeats n/a): **37.6%**
+     - **Claude Code** (`claude-opus-4-6`, Terminal-Bench 2.0, repeats n/a): **58.0%**
+     - **Meta-Harness** (`claude-opus-4-6`, Terminal-Bench 2.0, repeats n/a): **76.4%**
+     - **ForgeCode** (`claude-opus-4-6`, Terminal-Bench 2.0, repeats n/a): **81.8%**
+   - External harnesses without pinned or locally re-run baselines in `bench/external/reference_scores.json` (including SWE-agent, Aider, Pi, Oh My Pi, and Kon) are explicitly **unmeasured** in this repository.

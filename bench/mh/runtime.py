@@ -297,7 +297,9 @@ def cell_rows(outdir):
 
 def protocol_block(max_steps, max_wall, share_gpu, num_ctx, num_predict,
                    temperature, think, env=None, model=None, top_p=None,
-                   reasoning_effort=None, concurrency=None):
+                   reasoning_effort=None, concurrency=None,
+                   suite=None, dataset_revision=None,
+                   container_image_digest=None, manvi_commit=None):
     """The protocol stamp for one episode: intent plus the machine serving it.
 
     share_gpu is the value in force for THIS episode, not the flag as typed:
@@ -310,6 +312,11 @@ def protocol_block(max_steps, max_wall, share_gpu, num_ctx, num_predict,
     experiments that both record think=True. They are None on a local arm,
     and a stamp written before this key existed also reads None, so adding
     them does not make two older cells look like they disagree.
+
+    Optional external-suite provenance (`suite`, `dataset_revision`,
+    `container_image_digest`, `manvi_commit`) is included only when supplied,
+    preserving internal `bench/tasks/` stamps bit-for-bit while isolating
+    external-suite cells in `mh.pool`.
     """
     env = serving_env(model=model) if env is None else env
     block = {"max_steps": int(max_steps), "max_wall": int(max_wall),
@@ -326,6 +333,12 @@ def protocol_block(max_steps, max_wall, share_gpu, num_ctx, num_predict,
              # model case, which is the shape that actually saves rent.
              "concurrency": None if concurrency is None else int(concurrency)}
     block.update({f"env_{k}": v for k, v in (env or {}).items()})
+    for ext_key, ext_val in (("suite", suite),
+                             ("dataset_revision", dataset_revision),
+                             ("container_image_digest", container_image_digest),
+                             ("manvi_commit", manvi_commit)):
+        if ext_val is not None:
+            block[ext_key] = str(ext_val)
     return block
 
 

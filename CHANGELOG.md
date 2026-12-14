@@ -21,6 +21,10 @@ under **Unreleased** in the same commit as the code.
 
 ## [Unreleased]
 
+### Added
+
+- Stdlib-only external benchmark bridge (`bench/external/`): drives headless `manvi run --json` inside pinned Terminal-Bench 2.0 or SWE-bench Verified task containers (`run_suite.py`), mounts the `manvi` binary read-only with allowlisted environment variables, delegates pass/fail strictly to the suite's official container verifier, writes `bench/`-compatible episode and `summary.json` files stamped with `suite`, `dataset_revision`, `container_image_digest`, and `manvi_commit` (isolated from internal `bench/tasks/` cells in `bench/mh/pool.py`), ships curated literature baselines (`reference_scores.json`), reports bootstrap 95% CIs beside separated unpaired reference scores while refusing false paired deltas (`compare_suite.py`), and adds offline mock-runner unit tests (`test_external.py`).
+
 ### Fixed
 
 - OpenAI-compatible streamed tool-call reassembly (`manvi/llm/openaicompat`): extracted a stateful `callAssembler` (`opening` -> `receiving_args` -> `flushed`) that accumulates chunked `function.name` fragments instead of overwriting them, buffers argument-before-name deltas until the name arrives, isolates omitted-index calls and collided wire IDs (`collidedIDs`), preserves exact retained-byte accounting, records duplicate-ID refusals in `llm.DecodingReport.DuplicateIDsRefused`, and mints deterministic session/turn/step-scoped synthetic call IDs (`llm.Request.CallIDPrefix`) with a process-random nonce fallback so consecutive `manvi run --resume` invocations never collide.

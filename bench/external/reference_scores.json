@@ -1,0 +1,74 @@
+{
+  "schema_version": 1,
+  "note": "Pinned published reference harness baselines for unpaired context only. Entries with has_per_repeat_episodes=false MUST NEVER enter paired delta calculations (deltas_by_repeat) against local Manvi runs.",
+  "suites": {
+    "terminal-bench-2.0": {
+      "suite": "terminal-bench-2.0",
+      "suite_version": "2.0",
+      "suite_url": "https://arxiv.org/abs/2601.11868",
+      "baselines": [
+        {
+          "harness": "OpenHands",
+          "model": "claude-haiku-4-5",
+          "suite_version": "2.0",
+          "pass_rate": 0.139,
+          "repeats": null,
+          "has_per_repeat_episodes": false,
+          "source_citation": "Lee et al. (2026), Meta-Harness, Table 7 (arXiv:2603.28052)",
+          "source_url": "https://arxiv.org/abs/2603.28052",
+          "notes": "Published Terminal-Bench 2.0 leaderboard score cited in bench/paper/harness_architecture.md:L15,L41. Unpaired literature reference."
+        },
+        {
+          "harness": "Meta-Harness",
+          "model": "claude-haiku-4-5",
+          "suite_version": "2.0",
+          "pass_rate": 0.376,
+          "repeats": null,
+          "has_per_repeat_episodes": false,
+          "source_citation": "Lee et al. (2026), Meta-Harness, Table 7 (arXiv:2603.28052)",
+          "source_url": "https://arxiv.org/abs/2603.28052",
+          "notes": "Published Terminal-Bench 2.0 score cited in bench/paper/harness_architecture.md:L15,L41. Unpaired literature reference."
+        },
+        {
+          "harness": "Claude Code",
+          "model": "claude-opus-4-6",
+          "suite_version": "2.0",
+          "pass_rate": 0.580,
+          "repeats": null,
+          "has_per_repeat_episodes": false,
+          "source_citation": "Lee et al. (2026), Meta-Harness, Table 7 (arXiv:2603.28052)",
+          "source_url": "https://arxiv.org/abs/2603.28052",
+          "notes": "Published Terminal-Bench 2.0 leaderboard score cited in bench/paper/harness_architecture.md:L41. Unpaired literature reference."
+        },
+        {
+          "harness": "Meta-Harness",
+          "model": "claude-opus-4-6",
+          "suite_version": "2.0",
+          "pass_rate": 0.764,
+          "repeats": null,
+          "has_per_repeat_episodes": false,
+          "source_citation": "Lee et al. (2026), Meta-Harness, Table 7 (arXiv:2603.28052)",
+          "source_url": "https://arxiv.org/abs/2603.28052",
+          "notes": "Published Terminal-Bench 2.0 score cited in bench/paper/harness_architecture.md:L15. Unpaired literature reference."
+        },
+        {
+          "harness": "ForgeCode",
+          "model": "claude-opus-4-6",
+          "suite_version": "2.0",
+          "pass_rate": 0.818,
+          "repeats": null,
+          "has_per_repeat_episodes": false,
+          "source_citation": "Lee et al. (2026), Meta-Harness, Table 7 (arXiv:2603.28052)",
+          "source_url": "https://arxiv.org/abs/2603.28052",
+          "notes": "Published Terminal-Bench 2.0 leaderboard score cited in bench/paper/harness_architecture.md:L15,L41. Unpaired literature reference."
+        }
+      ]
+    },
+    "swe-bench-verified": {
+      "suite": "swe-bench-verified",
+      "suite_version": "verified",
+      "suite_url": "https://www.swebench.com/",
+      "baselines": []
+    }
+  }
+}

@@ -31,6 +31,11 @@ test_runtime.py resume, extension and starvation semantics, no GPU needed
 test_compute.py nvidia-smi parse + tok/s, no GPU needed
 test_gemini_wire.py    Gemini request shape, no network or credential
 test_cerebras_wire.py  Cerebras request/response shape, no network or credential
+external/              stdlib-only Terminal-Bench 2.0 & SWE-bench Verified bridge
+  run_suite.py         runs headless `manvi run` inside pinned containers, grades via official verifier
+  compare_suite.py     bootstrap 95% CIs + separated unpaired literature reference baselines
+  reference_scores.json pinned published reference baselines with exact citations and URLs
+  test_external.py     mock-runner unit tests (no GPU, Docker, or network)
 ```
 
 ## Use

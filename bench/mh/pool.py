@@ -34,7 +34,9 @@ PROTOCOL_KEYS = ("max_steps", "max_wall", "num_ctx", "num_predict",
                  "temperature", "top_p", "think", "reasoning_effort",
                  "share_gpu", "concurrency", "shell_env",
                  "env_node", "env_gpu", "env_platform", "env_ollama_version",
-                 "env_api_provider", "env_api_endpoint")
+                 "env_api_provider", "env_api_endpoint",
+                 "suite", "dataset_revision", "container_image_digest",
+                 "manvi_commit")
 
 # The ablation flags themselves, mirroring harness.Config.FLAGS. A config name
 # is a label; these are what it is supposed to mean. Runtime settings that also
