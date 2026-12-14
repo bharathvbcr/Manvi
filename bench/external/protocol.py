@@ -47,11 +47,11 @@ def validate_image_digest(digest, task_id=None):
     val = (digest or "").strip()
     if "@" in val:
         _, val = val.rsplit("@", 1)
-    if not val.startswith("sha256:") or len(val) < len("sha256:") + 16:
+    if not val.startswith("sha256:") or len(val) != len("sha256:") + 64:
         where = f" for task {task_id!r}" if task_id else ""
         raise ValueError(
-            f"container image digest{where} must be pinned with sha256:... "
-            f"(got {digest!r}); mutable tags are refused"
+            f"container image digest{where} must be pinned with sha256:<64 hex chars> "
+            f"(got {digest!r}); mutable tags and truncated digests are refused"
         )
     hex_part = val[len("sha256:"):]
     if any(c not in "0123456789abcdefABCDEF" for c in hex_part):

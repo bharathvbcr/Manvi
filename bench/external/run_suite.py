@@ -10,6 +10,7 @@ protocol provenance (`suite`, `dataset_revision`, `container_image_digest`,
 import argparse
 import json
 import os
+import re
 import sys
 import time
 
@@ -17,7 +18,12 @@ BENCH_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if BENCH_DIR not in sys.path:
     sys.path.insert(0, BENCH_DIR)
 
-from external.container import ContainerRunner, TaskSpec, scrub_container_env  # noqa: E402
+from external.container import (  # noqa: E402
+    ContainerRunner,
+    TaskSpec,
+    scrub_container_env,
+    validate_verifier_cmd,
+)
 from external.protocol import (  # noqa: E402
     DEFAULT_DATASET_REVISIONS,
     canonical_suite,
@@ -37,6 +43,36 @@ from mh.runtime import (  # noqa: E402
 )
 
 RESULTS_DEFAULT = os.environ.get("MH_RESULTS") or os.path.join(BENCH_DIR, "results")
+
+_SAFE_COMPONENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
+def validate_path_component(value, label):
+    """Require a safe single path component (no traversal, separators, or NUL)."""
+    val = str(value or "").strip()
+    if (
+        not val
+        or val in (".", "..")
+        or ".." in val
+        or "/" in val
+        or "\\" in val
+        or "\x00" in val
+        or not _SAFE_COMPONENT_RE.match(val)
+    ):
+        raise ValueError(
+            f"invalid {label} {value!r}: must be a safe path component without "
+            f"path separators or '..'"
+        )
+    return val
+
+
+def _ensure_within(base_dir, target_path, label):
+    """Verify `target_path` resolves strictly inside `base_dir`."""
+    base_real = os.path.realpath(base_dir)
+    target_real = os.path.realpath(target_path)
+    if os.path.commonpath([base_real, target_real]) != base_real or target_real == base_real:
+        raise ValueError(f"{label} path {target_path!r} escapes {base_dir!r}")
+    return target_path
 
 
 def load_task_manifest(path):
@@ -77,6 +113,7 @@ def load_task_manifest(path):
         tid = str(item.get("task_id") or "").strip()
         if not tid:
             raise ValueError(f"{path}: tasks[{i}] missing task_id")
+        validate_path_component(tid, "task_id")
         if tid in seen:
             raise ValueError(f"{path}: duplicate task_id {tid!r}")
         seen.add(tid)
@@ -90,6 +127,7 @@ def load_task_manifest(path):
         verifier_cmd = item.get("verifier_cmd")
         if not isinstance(verifier_cmd, list) or not verifier_cmd:
             raise ValueError(f"{path}: task {tid!r} missing verifier_cmd list")
+        validate_verifier_cmd(verifier_cmd)
         tasks.append(
             TaskSpec(
                 task_id=tid,
@@ -113,8 +151,11 @@ def seed_for_repeat(base, rep, n_repeat):
 
 
 def cell_dir_for(results_root, model, config_name, tag):
-    slug = model.replace("/", "_").replace(":", "_")
-    return os.path.join(results_root, f"{slug}__{config_name}__{tag}")
+    slug = validate_path_component(model.replace("/", "_").replace(":", "_"), "model")
+    safe_cfg = validate_path_component(config_name, "config_name")
+    safe_tag = validate_path_component(tag, "tag")
+    candidate = os.path.join(results_root, f"{slug}__{safe_cfg}__{safe_tag}")
+    return _ensure_within(results_root, candidate, "cell")
 
 
 def run_suite(
@@ -199,7 +240,10 @@ def run_suite(
     for rep in reps:
         recorded_seed = seed_for_repeat(seed, rep, total_repeats)
         for task in tasks:
-            ep_path = os.path.join(outdir, episode_name(task.task_id, rep))
+            validate_path_component(task.task_id, "task_id")
+            ep_path = _ensure_within(
+                outdir, os.path.join(outdir, episode_name(task.task_id, rep)), "episode"
+            )
             if os.path.isfile(ep_path) and not force:
                 kept += 1
                 continue
@@ -309,8 +353,8 @@ def main(argv=None):
         raise SystemExit(f"[external] {exc}")
 
     tag = args.tag or time.strftime("%Y%m%d-%H%M%S", time.gmtime())
-    runner = ContainerRunner(runtime_bin=args.runtime, manvi_bin=args.manvi_bin)
     try:
+        runner = ContainerRunner(runtime_bin=args.runtime, manvi_bin=args.manvi_bin)
         outdir, summary = run_suite(
             suite=args.suite,
             model=args.model,

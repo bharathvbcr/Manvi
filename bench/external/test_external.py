@@ -31,11 +31,16 @@ from external.compare_suite import (  # noqa: E402
     load_reference_scores,
 )
 from external.container import (  # noqa: E402
+    ContainerRunner,
     ManviRunResult,
     TaskSpec,
     VerifierResult,
+    build_container_exec_args,
     build_container_run_cmd,
+    build_container_start_args,
     scrub_container_env,
+    validate_runtime_bin,
+    validate_verifier_cmd,
 )
 from external.protocol import (  # noqa: E402
     canonical_suite,
@@ -43,7 +48,11 @@ from external.protocol import (  # noqa: E402
     manifest_digest,
     validate_image_digest,
 )
-from external.run_suite import load_task_manifest, run_suite  # noqa: E402
+from external.run_suite import (  # noqa: E402
+    cell_dir_for,
+    load_task_manifest,
+    run_suite,
+)
 from external.telemetry import (  # noqa: E402
     parse_manvi_output,
     resolve_verdict,
@@ -88,6 +97,12 @@ try:
     check("mutable tag rejected", False)
 except ValueError:
     check("mutable tag rejected", True)
+for bad_len in (16, 63, 65):
+    try:
+        validate_image_digest("sha256:" + "a" * bad_len)
+        check(f"truncated/wrong-length sha256 ({bad_len}) rejected", False)
+    except ValueError:
+        check(f"truncated/wrong-length sha256 ({bad_len}) rejected", True)
 
 check("uniform digest stays verbatim", manifest_digest({"t1": DIGEST_A, "t2": DIGEST_A}) == DIGEST_A)
 mixed = manifest_digest({"t1": DIGEST_A, "t2": DIGEST_B})
@@ -161,16 +176,118 @@ cmd = build_container_run_cmd(
     task=task_a,
     max_steps=120,
     max_wall=900,
-    env_overrides={"MANVI_MODEL": "qwen3.8:27b", "GH_TOKEN": "secret"},
+    env_overrides={
+        "MANVI_MODEL": "qwen3.8:27b",
+        "OPENAI_API_KEY": "sk-secret-never-in-argv",
+        "GH_TOKEN": "secret",
+    },
     container_name="manvi-ext-test",
 )
 check("mounts manvi binary read-only", "/opt/bin/manvi:/usr/local/bin/manvi:ro" in cmd, str(cmd))
 check("uses pinned image@sha256 digest", f"{task_a.image}@{DIGEST_A}" in cmd, str(cmd))
+check("applies resource limits",
+      "--memory" in cmd and "--cpus" in cmd and "--pids-limit" in cmd, str(cmd))
 check("passes --max-steps budget", "--max-steps" in cmd and "120" in cmd, str(cmd))
 check("passes --timeout budget", "--timeout" in cmd and "900s" in cmd, str(cmd))
+manvi_idx = cmd.index("/usr/local/bin/manvi")
 check("invokes manvi run --yolo --json",
-      "/usr/local/bin/manvi" in cmd and "run" in cmd and "--yolo" in cmd and "--json" in cmd)
+      cmd[manvi_idx : manvi_idx + 4] == ["/usr/local/bin/manvi", "run", "--yolo", "--json"],
+      str(cmd[manvi_idx:]))
 check("secret env not in container cmd", all("GH_TOKEN" not in tok for tok in cmd))
+check("allowlisted API key passed by name only (value never in argv)",
+      "OPENAI_API_KEY" in cmd and all("sk-secret-never-in-argv" not in tok for tok in cmd),
+      str(cmd))
+
+# Runtime allowlist & verifier command validation
+check("docker runtime accepted", validate_runtime_bin("docker") == "docker")
+check("podman runtime accepted", validate_runtime_bin("podman") == "podman")
+for bad_rt in ("sh", "/bin/bash", "nerdctl", "docker; rm -rf /", ""):
+    try:
+        validate_runtime_bin(bad_rt)
+        check(f"untrusted runtime {bad_rt!r} rejected", False)
+    except ValueError:
+        check(f"untrusted runtime {bad_rt!r} rejected", True)
+
+check("valid docker exec verifier accepted",
+      validate_verifier_cmd(task_a.verifier_cmd) == ["pytest", "/tests/test_outputs.py"])
+for bad_v in (
+    ["true"],
+    ["sh", "-c", "id"],
+    ["docker", "run", "{container}", "pytest"],
+    ["docker", "exec", "--privileged", "{container}", "pytest"],
+    ["docker", "exec", "{container}"],
+    ["docker", "exec", "{container}", "pytest\x00evil"],
+):
+    try:
+        validate_verifier_cmd(bad_v)
+        check(f"untrusted verifier {bad_v!r} rejected", False)
+    except ValueError:
+        check(f"untrusted verifier {bad_v!r} rejected", True)
+
+# Detached container lifecycle in ContainerRunner.run_episode (mocked subprocess.run)
+import external.container as _container_mod  # noqa: E402
+
+_recorded_calls = []
+
+
+def _fake_subprocess_run(argv, **kwargs):
+    _recorded_calls.append((list(argv), dict(kwargs)))
+    if argv[:2] == ["docker", "run"]:
+        return subprocess.CompletedProcess(argv, 0, stdout="cid123\n", stderr="")
+    if argv[:2] == ["docker", "exec"] and "/usr/local/bin/manvi" in argv:
+        return subprocess.CompletedProcess(argv, 0, stdout=SAMPLE_NDJSON, stderr="")
+    if argv[:2] == ["docker", "exec"]:
+        return subprocess.CompletedProcess(argv, 0, stdout="1 passed\n", stderr="")
+    if argv[:2] == ["docker", "rm"]:
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+    raise AssertionError(f"unexpected subprocess call: {argv}")
+
+
+_orig_subproc_run = _container_mod.subprocess.run
+_container_mod.subprocess.run = _fake_subprocess_run
+try:
+    _cr = ContainerRunner(runtime_bin="docker", manvi_bin="/opt/bin/manvi")
+    _mres, _vres = _cr.run_episode(
+        task_a,
+        max_steps=50,
+        max_wall=300,
+        env_overrides={"OPENAI_API_KEY": "sk-live-secret", "GH_TOKEN": "nope"},
+    )
+finally:
+    _container_mod.subprocess.run = _orig_subproc_run
+
+check("ContainerRunner executes 4 steps (start, exec manvi, exec verifier, rm)",
+      len(_recorded_calls) == 4, str([c[0][:3] for c in _recorded_calls]))
+check("step 1 starts detached keep-alive container",
+      _recorded_calls[0][0][:3] == ["docker", "run", "-d"]
+      and _recorded_calls[0][0][-3:] == ["tail", "-f", "/dev/null"],
+      str(_recorded_calls[0][0]))
+check("step 2 execs manvi with secret in env= and NOT in argv",
+      _recorded_calls[1][0][:2] == ["docker", "exec"]
+      and all("sk-live-secret" not in tok for tok in _recorded_calls[1][0])
+      and _recorded_calls[1][1]["env"].get("OPENAI_API_KEY") == "sk-live-secret"
+      and "GH_TOKEN" not in _recorded_calls[1][0],
+      str(_recorded_calls[1][0]))
+check("step 3 execs official verifier in running container",
+      _recorded_calls[2][0][:2] == ["docker", "exec"]
+      and _recorded_calls[2][0][-2:] == ["pytest", "/tests/test_outputs.py"],
+      str(_recorded_calls[2][0]))
+check("step 4 cleans up container with docker rm -f",
+      _recorded_calls[3][0][:3] == ["docker", "rm", "-f"],
+      str(_recorded_calls[3][0]))
+check("ContainerRunner returns verifier pass",
+      _mres.returncode == 0 and _vres.passed is True)
+check("build_container_start_args includes :ro mount and resource limits",
+      "/opt/bin/manvi:/usr/local/bin/manvi:ro" in build_container_start_args(
+          manvi_bin="/opt/bin/manvi", task=task_a, container_name="c1"
+      ))
+_exec_a, _exec_e = build_container_exec_args(
+    task=task_a, container_name="c1", max_steps=10, max_wall=60,
+    env_overrides={"OPENAI_API_KEY": "sk-hidden"},
+)
+check("build_container_exec_args keeps secret out of argv",
+      "OPENAI_API_KEY" in _exec_a and all("sk-hidden" not in x for x in _exec_a)
+      and _exec_e["OPENAI_API_KEY"] == "sk-hidden")
 
 # --------------------------------------------------------------- 3. Telemetry & non-cheating verifier
 print("telemetry & non-cheating invariant")
@@ -198,7 +315,10 @@ t_sum = parse_manvi_output(
     returncode=0,
 )
 check("summary fallback parses tokens and steps",
-      t_sum["steps"] == 4 and t_sum["tool_calls"] == 6 and t_sum["output_tokens"] == 120)
+      t_sum["steps"] == 4
+      and t_sum["tool_calls"] == 6
+      and t_sum["prompt_tokens"] == 900
+      and t_sum["output_tokens"] == 120)
 
 # Non-cheating invariant checks
 check("manvi exit 0 + verifier fail => passed False",
@@ -267,6 +387,58 @@ with tempfile.TemporaryDirectory(prefix="manvi-ext-test-") as tmp:
         )
     loaded_tasks, loaded_rev = load_task_manifest(manifest_path)
     check("manifest loads 2 tasks and revision", len(loaded_tasks) == 2 and loaded_rev == "2.0.0-pinned")
+
+    # Path traversal and untrusted verifier manifest rejection
+    bad_manifest = os.path.join(tmp, "bad_traversal.json")
+    with open(bad_manifest, "w", encoding="utf-8") as fh:
+        json.dump(
+            {
+                "tasks": [
+                    {
+                        "task_id": "../../escape",
+                        "prompt": "p",
+                        "image": "img",
+                        "image_digest": DIGEST_A,
+                        "verifier_cmd": ["docker", "exec", "{container}", "pytest"],
+                    }
+                ]
+            },
+            fh,
+        )
+    try:
+        load_task_manifest(bad_manifest)
+        check("manifest rejects traversal task_id", False)
+    except ValueError:
+        check("manifest rejects traversal task_id", True)
+
+    bad_ver_manifest = os.path.join(tmp, "bad_verifier.json")
+    with open(bad_ver_manifest, "w", encoding="utf-8") as fh:
+        json.dump(
+            {
+                "tasks": [
+                    {
+                        "task_id": "ok-task",
+                        "prompt": "p",
+                        "image": "img",
+                        "image_digest": DIGEST_A,
+                        "verifier_cmd": ["true"],
+                    }
+                ]
+            },
+            fh,
+        )
+    try:
+        load_task_manifest(bad_ver_manifest)
+        check("manifest rejects host verifier_cmd ['true']", False)
+    except ValueError:
+        check("manifest rejects host verifier_cmd ['true']", True)
+
+    for bad_comp in ("../escape", "/abs", "a/b", ".."):
+        try:
+            cell_dir_for(tmp, "qwen3.8:27b", "full", bad_comp)
+            check(f"cell_dir_for rejects traversal tag {bad_comp!r}", False)
+        except ValueError:
+            check(f"cell_dir_for rejects traversal tag {bad_comp!r}", True)
 
     # Plan:
     # rep 0: task_a -> manvi exit 0, verifier PASS; task_b -> manvi exit 0, verifier FAIL (non-cheating!)
