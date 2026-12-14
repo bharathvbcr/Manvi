@@ -55,6 +55,8 @@ env:
   # One Rust, the same on every runner and every re-run, so a release can be
   # rebuilt. Keep in step with scripts/tool-versions.env and verify.yml.
   RUST_TOOLCHAIN: "1.100.0"
+  # Every patch tag from main or release/v* must match scripts/module-pins.txt.
+  MANVI_REQUIRE_MODULE_PINS: "1"
 
 concurrency:
   group: release-${{ github.ref }}
@@ -275,3 +277,16 @@ jobs:
           VERIFY_RUN_URL: ${{ needs.gate.outputs.verify_run }}
           RELEASE_UNSIGNED: ${{ needs.gate.outputs.signing == 'unsigned' && '1' || '0' }}
         run: bash scripts/release-publish.sh
+
+      - name: Notify downstream consumers
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          CONSUMER_DISPATCH_TOKEN: ${{ secrets.CONSUMER_DISPATCH_TOKEN }}
+          CONSUMER_REPOS: ${{ vars.MANVI_CONSUMER_REPOS || 'bharathvbcr/GitPulse,bharathvbcr/Jarvis,bharathvbcr/Vani' }}
+          NOTIFY_EVENT_TYPE: manvi_release_published
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          NOTIFY_REASON: "Published MANVI release"
+          REPLACEMENT_TAG: ""
+          NOTIFY_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && '1' || '0' }}
+        run: bash scripts/release-notify-consumers.sh

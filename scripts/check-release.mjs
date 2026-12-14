@@ -426,6 +426,12 @@ export function workflowProblems(sources) {
   if (/^\s*-\s*["']?manvi\/v/m.test(releaseYaml)) {
     errors.push("release.yml triggers on manvi/v* tags; only root v* tags may trigger releases to avoid duplicate builds");
   }
+  if (!releaseYaml.includes("scripts/release-notify-consumers.sh")) {
+    errors.push("release.yml does not dispatch downstream consumer notifications (scripts/release-notify-consumers.sh)");
+  }
+  if (!/release\/v\*/.test(verifyYaml)) {
+    errors.push("verify.yml does not run on release/v* branches");
+  }
   const verifyParts = verifyYaml.split("./verify.sh");
   if (verifyParts.length < 2) {
     errors.push("verify.yml does not run verify.sh");

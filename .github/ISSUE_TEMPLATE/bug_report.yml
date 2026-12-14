@@ -96,6 +96,57 @@ body:
     validations:
       required: true
 
+  - type: dropdown
+    id: consumer
+    attributes:
+      label: Affected pinned consumer
+      description: Select the downstream consumer if this bug affects a pinned integration.
+      options:
+        - None (standalone CLI / TUI)
+        - Waylode (GitPulse)
+        - Jarvis
+        - Vani
+        - Other pinned consumer
+    validations:
+      required: true
+
+  - type: dropdown
+    id: regression
+    attributes:
+      label: Is this a regression?
+      description: Did this work in a previous MANVI release tag?
+      options:
+        - No / unknown
+        - Yes — worked in an earlier patch on this minor line (N)
+        - Yes — worked in the previous minor line (N-1)
+    validations:
+      required: true
+
+  - type: input
+    id: last-known-good
+    attributes:
+      label: Last known good tag or commit
+      description: If this is a regression, which MANVI tag or commit last worked?
+      placeholder: "v0.1.0"
+
+  - type: dropdown
+    id: consumer-impact
+    attributes:
+      label: Consumer release impact
+      description: Choose "Consumer blocker" if this blocks a pinned consumer upgrade or release (triaged under the `consumer-blocker` label and exempt from stale auto-closure).
+      options:
+        - Normal defect
+        - Consumer blocker (blocks pinned upgrade or release)
+    validations:
+      required: true
+
+  - type: input
+    id: target-minor
+    attributes:
+      label: Affected minor line(s) for backport
+      description: Which supported minor line(s) (`N` / `N-1`) need a `backport/vX.Y` patch if confirmed?
+      placeholder: "v0.1, v0.2"
+
   - type: textarea
     id: doctor
     attributes:
