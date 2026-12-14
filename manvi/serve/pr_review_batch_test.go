@@ -59,7 +59,7 @@ func (m *fakeBatchS3) handler() http.Handler {
 		}
 		switch r.Method {
 		case http.MethodPut:
-			body, _ := io.ReadAll(r.Body)
+			body, _ := io.ReadAll(io.LimitReader(r.Body, 4<<20))
 			m.put(bucket, key, body)
 			w.WriteHeader(http.StatusOK)
 		case http.MethodGet:
@@ -544,10 +544,14 @@ func TestServeContractDeclaresPRReviewBatchAdditively(t *testing.T) {
 			}
 		}
 		for _, typName := range batchTypes {
-			committed.Types[typName] = describeType(contractTypes[typName])
+			typ, ok := contractTypes[typName]
+			if !ok || typ == nil {
+				t.Fatalf("contractTypes missing %q", typName)
+			}
+			committed.Types[typName] = describeType(typ)
 		}
 		want := encodeContract(t, committed)
-		if err := os.WriteFile(contractPath, want, 0o644); err != nil {
+		if err := os.WriteFile(contractPath, want, 0o600); err != nil {
 			t.Fatal(err)
 		}
 		return
@@ -577,7 +581,11 @@ func TestServeContractDeclaresPRReviewBatchAdditively(t *testing.T) {
 		}
 	}
 	for _, typName := range batchTypes {
-		wantJSON, _ := json.Marshal(describeType(contractTypes[typName]))
+		typ, ok := contractTypes[typName]
+		if !ok || typ == nil {
+			t.Fatalf("contractTypes missing %q", typName)
+		}
+		wantJSON, _ := json.Marshal(describeType(typ))
 		gotJSON, _ := json.Marshal(committed.Types[typName])
 		if string(gotJSON) != string(wantJSON) {
 			t.Errorf("type %s in %s does not match Go type definition", typName, contractPath)

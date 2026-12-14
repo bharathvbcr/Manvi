@@ -365,10 +365,11 @@ func (m *PRReviewModule) handleReviewPRBatchSubmit(ctx context.Context, raw json
 		ledgersDir  = filepath.Join(workerCfg.StateDir, "ledgers")
 	)
 
+	releaseCtx := context.WithoutCancel(ctx)
 	releasePrepared := func() {
 		for _, p := range prepared {
 			if p.ledger != nil && p.manifestEntry.BudgetAttemptID != 0 {
-				_ = p.ledger.ReleaseBatch(context.Background(), p.manifestEntry.BudgetAttemptID)
+				_ = p.ledger.ReleaseBatch(releaseCtx, p.manifestEntry.BudgetAttemptID)
 			}
 		}
 	}

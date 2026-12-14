@@ -36,15 +36,15 @@ const (
 	// OpWorkReviewPRBatchSubmit encodes and submits a coalesced multi-PR batch
 	// job to AWS Bedrock Batch, reserving per-PR batch budget and persisting
 	// durable job and manifest checkpoints.
-	OpWorkReviewPRBatchSubmit = "work.review.pr.batch.submit"
+	OpWorkReviewPRBatchSubmit = "work.review.pr.batch.submit" //nolint:gosec // G101: host-plane operation name, not a credential
 	// OpWorkReviewPRBatchPoll polls one Bedrock Batch job ARN, demultiplexing
 	// completed records by composite RecordID, settling per-PR batch ledgers,
 	// and signing dc.ReviewRecord values for each PR.
-	OpWorkReviewPRBatchPoll = "work.review.pr.batch.poll"
+	OpWorkReviewPRBatchPoll = "work.review.pr.batch.poll" //nolint:gosec // G101: host-plane operation name, not a credential
 	// OpWorkReviewPRBatchResume resumes all pending Bedrock Batch jobs from
 	// StateDir after process restart, polling, settling, and demultiplexing
 	// any completed jobs.
-	OpWorkReviewPRBatchResume = "work.review.pr.batch.resume"
+	OpWorkReviewPRBatchResume = "work.review.pr.batch.resume" //nolint:gosec // G101: host-plane operation name, not a credential
 
 	defaultPRReviewRubricPath = ".devcouncil/pr_review_rubric.md"
 	defaultPRReviewRubricBody = "Evaluate correctness, security, blast radius, error handling, and adherence to repository invariants."
