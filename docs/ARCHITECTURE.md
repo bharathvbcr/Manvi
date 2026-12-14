@@ -406,6 +406,7 @@ Manvi/
 │
 ├── ../DevCouncil/backend/go_orchestrator/  # SIBLING checkout (not in this repo): Go packages imported via manvi/go.mod
 │   ├── dc/                    # Domain types & IPC clients (dcgrep, dcverify, devmap, store)
+│   ├── devcouncil/            # Pull request gate (prgate) and its verification reads (verify)
 │   ├── durablelog/            # Redacted, bounded, 7-day file log for `manvi serve` (see `manvi logs`)
 │   ├── flags/                 # Settings catalog, origin tracking & postures
 │   ├── fnmatch/               # Go fnmatch glob engine
