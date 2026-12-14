@@ -1,0 +1,9 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "OpenAI-compatible streamed tool-call reassembly (`manvi/llm/openaicompat`): `callAssembler` now isolates unindexed parallel calls even before arguments arrive — splitting when a repeated wire ID, non-empty arguments, or `type` arrives alongside a new `function.name` on an already-named opening call (so `llm.RefuseDuplicateIDs` catches repeated IDs on zero-argument calls) while still appending pure name-only continuations — and flushes deferred `ChunkToolCallStart` events for displaced unstarted calls as soon as the next call opens in that slot.",
+  "pr": 427
+}

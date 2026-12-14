@@ -1,0 +1,15 @@
+{
+  "kind": "migration",
+  "consumers": [
+    "waylode",
+    "jarvis",
+    "cli",
+    "serve"
+  ],
+  "summary": "DevCouncil pin advances to `1d82b1cf` and gusset to `4bf426ae`: workbench schema 18 (`dc-store` 11), `devmap` host contract 2 (status `source_freshness` is now a four-field object) checked by exact equality, and `dcverify` schema 2 (structured `binary_scan_degraded` entries; health replies no longer carry `capabilities`), both enforced fail-closed. The Rust crates move to `tree-sitter` 0.26 and add `tree-sitter-javascript` 0.23. `llm.local.tool_surface` (`full`, `dynamic`, `core_only`) now decides the local tool surface when set, ahead of the deprecated `llm.local.core_tools_only` / `llm.local.dynamic_tools`. The serve contract gains the optional, additive `unscanned_paths` field on PR-gate results from DevCouncil `prgate` (`contracts/serve.ops.schema.json`; protocol stays 1). `access`/`writers` code queries consult `status.capabilities` before probing `--help`, and fall back to a per-binary probe cache.",
+  "migration_steps": [
+    "Install `devmap`, `dcverify`, `dcstore` and `dcgrep` built from DevCouncil `1d82b1cf` or later together with this Manvi; an older `devmap` (host contract 1) or `dcverify` (schema 1) is refused rather than read.",
+    "Upgrade every host sharing a workbench profile together; a profile upgraded to workbench schema 18 is refused by older builds."
+  ],
+  "pr": "#407, #447"
+}

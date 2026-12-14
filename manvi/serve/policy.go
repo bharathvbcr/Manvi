@@ -176,13 +176,7 @@ func (s *Server) governanceSummary(root string) GovernanceSummary {
 }
 
 // governanceStatus answers the read-only governance.status op.
-func (s *Server) governanceStatus(raw json.RawMessage) (any, *Error) {
-	var p GovernanceStatusParams
-	if len(raw) > 0 {
-		if err := json.Unmarshal(raw, &p); err != nil {
-			return nil, badRequest("governance.status params: %v", err)
-		}
-	}
+func (s *Server) governanceStatus(p GovernanceStatusParams) (GovernanceSummary, *Error) {
 	return s.governanceSummary(p.Root), nil
 }
 

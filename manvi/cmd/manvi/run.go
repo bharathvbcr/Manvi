@@ -211,6 +211,7 @@ func runHeadless(out, notes io.Writer, reg *flags.Registry, args []string) (err 
 	if err != nil {
 		return err
 	}
+	attachLeaseLogger(log, native)
 
 	// Bounded before the model is contacted, so a wedged server cannot hold the
 	// process open indefinitely, and interruptible, so Ctrl-C in a terminal and

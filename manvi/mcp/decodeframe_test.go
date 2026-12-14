@@ -45,6 +45,7 @@ func TestDecodeFrameMatchesTheTwoDecodeClassification(t *testing.T) {
 		`{"_meta":3}`,
 		`{"id":"abc","result":{}}`,
 		`{"id":12,"result":{},"_meta":{"k":"v"}}`,
+		`{"jsonrpc":"2.0","id":14,"result":{},"error":{"code":-32603,"message":"both"}}`,
 		`[1,2]`,
 		`not json`,
 		`{"id":13,"result":`,
@@ -59,6 +60,30 @@ func TestDecodeFrameMatchesTheTwoDecodeClassification(t *testing.T) {
 		if !reflect.DeepEqual(gotResp, wantResp) || gotMethod != wantMethod || gotPayload != wantPayload {
 			t.Errorf("%s: got (%+v, %q, %v), want (%+v, %q, %v)",
 				f, gotResp, gotMethod, gotPayload, wantResp, wantMethod, wantPayload)
+		}
+	}
+}
+
+func TestLooksLikeRPCFrameClassifiesObjectsAndBatchPrefixes(t *testing.T) {
+	cases := []struct {
+		line string
+		want bool
+	}{
+		{`{"jsonrpc":"2.0","id":1,"result":{}}`, true},
+		{`   {"id":1}`, true},
+		{`{`, true},
+		{`[{"jsonrpc":"2.0","id":1,"result":{}}]`, true},
+		{`  [  {"jsonrpc":"2.0","id":1,"result":`, true},
+		{`[INFO] server started`, false},
+		{`[1, 2, 3]`, false},
+		{`[]`, false},
+		{`[{"level":"info","msg":"structured log"}]`, false},
+		{`plain chatter`, false},
+		{``, false},
+	}
+	for _, tc := range cases {
+		if got := looksLikeRPCFrame([]byte(tc.line)); got != tc.want {
+			t.Errorf("looksLikeRPCFrame(%q) = %v, want %v", tc.line, got, tc.want)
 		}
 	}
 }

@@ -217,12 +217,6 @@ func batchToolWithheld(reg *flags.Registry) bool {
 	return err == nil && mode == batchToolOff
 }
 
-// harnessBool reads one of the boolean switches above; an unreadable key is off.
-func harnessBool(reg *flags.Registry, key string) bool {
-	on, _, err := reg.Bool(key)
-	return err == nil && on
-}
-
 // specIdentity is what the log records about the spec a prompt carried, plus
 // any declarative post-turn verification policy it attached. All fields are
 // empty when none was applied, including when one was named and refused.

@@ -39,6 +39,12 @@ type Config struct {
 	// armed from them, because this face has no other backstop. The line
 	// renderer and the JSON sink both take one for the same reason.
 	Scrubber *credentials.Scrubber
+	// PauseInterrupt suppresses process-level SIGINT cancellation while an
+	// external interactive program owns the terminal (so Ctrl+C stays inside
+	// the editor). Optional; when set, it is called before RunExternal leaves
+	// raw mode and the returned resume function is deferred to run after
+	// RunExternal re-enters raw mode.
+	PauseInterrupt func() (resume func())
 }
 
 // sessionCoordinator serializes turn execution, cancellation, and close
@@ -1050,6 +1056,11 @@ func (r *Runner) runEffect(ctx context.Context, e Effect) {
 		r.editors.Add(1)
 		go func() {
 			defer r.editors.Done()
+			if r.cfg.PauseInterrupt != nil {
+				if resume := r.cfg.PauseInterrupt(); resume != nil {
+					defer resume()
+				}
+			}
 			var edited string
 			runErr := r.term.RunExternal(func() error {
 				var err error

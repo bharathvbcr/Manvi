@@ -34,9 +34,11 @@ func run(args []string, stderr io.Writer) error {
 	fs.SetOutput(stderr)
 	binary := fs.String("binary", "", "path to the release binary")
 	tag := fs.String("tag", "", "release tag, for example v1.0.0")
-	cargoPath := fs.String("cargo-metadata", "", "cargo metadata JSON for the linked Rust engine (omit for a CGO_ENABLED=0 binary)")
+	name := fs.String("name", "", "root component name (defaults to manvi)")
+	rustOnly := fs.Bool("rust-only", false, "binary is a Rust executable with no Go build info")
+	cargoPath := fs.String("cargo-metadata", "", "cargo metadata JSON for the linked Rust engine or binary (omit for a CGO_ENABLED=0 Go binary)")
 	rustTarget := fs.String("rust-target", "", "Rust target triple the cargo metadata was resolved for")
-	pinsPath := fs.String("pins", "", "scripts/module-pins.txt: the pinned commit recorded on each replaced Go module and Rust path crate")
+	pinsPath := fs.String("pins", "", "scripts/module-pins.txt: the pinned commit recorded on each Rust path crate (and any replaced Go module)")
 	out := fs.String("o", "", "output file")
 	if err := fs.Parse(args); err != nil {
 		return fmt.Errorf("parse flags: %w", err)
@@ -49,16 +51,20 @@ func run(args []string, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	info, err := buildinfo.ReadFile(*binary)
-	if err != nil {
-		return fmt.Errorf("read Go build info from %s: %w", *binary, err)
-	}
 	in := Input{
-		Tag:          *tag,
-		BinaryName:   filepath.Base(*binary),
-		BinarySHA256: digest,
-		Build:        info,
-		RustTarget:   *rustTarget,
+		Tag:           *tag,
+		ComponentName: *name,
+		BinaryName:    filepath.Base(*binary),
+		BinarySHA256:  digest,
+		RustOnly:      *rustOnly,
+		RustTarget:    *rustTarget,
+	}
+	if !*rustOnly {
+		info, err := buildinfo.ReadFile(*binary)
+		if err != nil {
+			return fmt.Errorf("read Go build info from %s: %w", *binary, err)
+		}
+		in.Build = info
 	}
 	if *pinsPath != "" {
 		raw, err := os.ReadFile(*pinsPath)

@@ -22,8 +22,22 @@ person can make it.
 
 ## Supported versions
 
-Pre-1.0: fixes land on `main` and go out in the next tag. Older tags are not
-patched.
+MANVI supports the **current minor release line (`N`)** and the **previous minor
+release line (`N-1`)** on protected long-lived `release/vX.Y` branches:
+
+| Release line | Branch | Security & regression patches |
+|---|---|---|
+| Current minor (`N`, e.g. `v0.2.x`) | `release/vX.Y` | Supported — backported via `backport/vX.Y` PRs and published as signed patch tags |
+| Previous minor (`N-1`, e.g. `v0.1.x`) | `release/vX.(Y-1)` | Supported — backported via `backport/vX.(Y-1)` PRs and published as signed patch tags |
+| Older minor lines (`< N-1`) | — | End-of-life — not patched; upgrade to `N-1` or `N` |
+
+Security fixes land on `main` and are backported to both active `release/vX.Y`
+branches. Each backport PR runs the full cross-platform
+[`verify.yml`](.github/workflows/verify.yml) gate (including pinned module
+verification), and each patch tag (`vX.Y.Z`) publishes signed binaries, SBOMs,
+`PROVENANCE.json`, and automated `repository_dispatch` alerts to registered
+consumers (Waylode, Jarvis, and Vani) via
+[`release.yml`](.github/workflows/release.yml).
 
 ## What counts
 

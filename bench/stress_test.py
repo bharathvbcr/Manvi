@@ -2243,6 +2243,83 @@ else:
 shutil.rmtree(_wa, ignore_errors=True)
 shutil.rmtree(_wb, ignore_errors=True)
 
+print("tool_errors vs infra_errors separation")
+# ToolError -> tool_errors + errors, infra_errors empty
+_te_res, _, _ = run_with([
+    {"tool_calls": [call("summon_daemon", x=1)]},
+    {"tool_calls": [FIX]},
+    {"tool_calls": [call("finish", summary="ok")]},
+    {"tool_calls": [call("finish", summary="ok")]},
+])
+check("ToolError populates tool_errors and errors, not infra_errors",
+      len(_te_res.tool_errors) == 1 and len(_te_res.infra_errors) == 0
+      and _te_res.errors == _te_res.tool_errors,
+      f"tool={_te_res.tool_errors} infra={_te_res.infra_errors} all={_te_res.errors}")
+
+# Dispatch exception -> tool_errors + errors, infra_errors empty
+_sb_exp = tmpdir(); task.materialise(os.path.join(_sb_exp, "s"))
+_exp_res = Exploding(FakeClient([
+    {"tool_calls": [call("run_shell", cmd="x")]},
+    {"tool_calls": [FIX]},
+    {"tool_calls": [call("finish", summary="ok")]},
+    {"tool_calls": [call("finish", summary="ok")]},
+]), Config(), os.path.join(_sb_exp, "s"), task).run()
+check("dispatch exception populates tool_errors and errors, not infra_errors",
+      len(_exp_res.tool_errors) == 1 and len(_exp_res.infra_errors) == 0
+      and "RuntimeError: tool exploded" in _exp_res.tool_errors[0]
+      and _exp_res.errors == _exp_res.tool_errors,
+      f"tool={_exp_res.tool_errors} infra={_exp_res.infra_errors}")
+
+# context_exhausted -> infra_errors + errors, tool_errors empty
+_sb_ctx = tmpdir(); task.materialise(os.path.join(_sb_ctx, "s"))
+_ctx_res = Harness(FakeClient([{"tool_calls": [call("run_shell", cmd="echo hi")],
+                                "prompt_tokens": 31000}],
+                              options={"num_ctx": 32768}),
+                   Config(), os.path.join(_sb_ctx, "s"), task).run()
+check("context_exhausted populates infra_errors and errors, not tool_errors",
+      len(_ctx_res.infra_errors) == 1 and len(_ctx_res.tool_errors) == 0
+      and _ctx_res.errors == _ctx_res.infra_errors,
+      f"tool={_ctx_res.tool_errors} infra={_ctx_res.infra_errors}")
+
+# truncated_stall -> infra_errors + errors, tool_errors empty
+_trunc_res, _, _ = run_with([{"content": "long...", "done_reason": "length"}] * 10)
+check("truncated_stall populates infra_errors and errors, not tool_errors",
+      len(_trunc_res.infra_errors) == 1 and len(_trunc_res.tool_errors) == 0
+      and _trunc_res.errors == _trunc_res.infra_errors,
+      f"tool={_trunc_res.tool_errors} infra={_trunc_res.infra_errors}")
+
+# outer model exception -> infra_errors + errors, tool_errors empty
+class _RaisingClient:
+    options = {}
+    def chat(self, msgs, tools=None):
+        raise RuntimeError("transport failed")
+
+_sb_out = tmpdir(); task.materialise(os.path.join(_sb_out, "s"))
+_out_res = Harness(_RaisingClient(), Config(), os.path.join(_sb_out, "s"), task).run()
+check("outer exception populates infra_errors and errors, not tool_errors",
+      _out_res.stop_reason == "error:RuntimeError"
+      and len(_out_res.infra_errors) == 1 and len(_out_res.tool_errors) == 0
+      and _out_res.errors == _out_res.infra_errors,
+      f"stop={_out_res.stop_reason} tool={_out_res.tool_errors} infra={_out_res.infra_errors}")
+
+# wall_timeout -> infra_errors + errors, tool_errors empty
+class _SlowClient:
+    options = {}
+    def chat(self, msgs, tools=None):
+        time.sleep(0.05)
+        return Reply(content="", tool_calls=[call("run_shell", cmd="echo hi")],
+                     raw={}, prompt_tokens=10, output_tokens=5, latency_s=0.05,
+                     done_reason="stop", reasoning="")
+
+_sb_wall = tmpdir(); task.materialise(os.path.join(_sb_wall, "s"))
+_wall_res = Harness(_SlowClient(), Config(name="tinywall", wall_s=0.01),
+                    os.path.join(_sb_wall, "s"), task).run()
+check("wall_timeout populates infra_errors and errors, not tool_errors",
+      _wall_res.stop_reason == "wall_timeout"
+      and len(_wall_res.infra_errors) == 1 and len(_wall_res.tool_errors) == 0
+      and _wall_res.errors == _wall_res.infra_errors,
+      f"stop={_wall_res.stop_reason} tool={_wall_res.tool_errors} infra={_wall_res.infra_errors}")
+
 print(f"{len(PASS)} passed, {len(FAIL)} failed")
 if FAIL:
     print("FAILURES:")

@@ -1003,7 +1003,11 @@ func NewManagedRunner(client *store.Client, factory ManagedFactory, failureText 
 	if client == nil || factory == nil || failureText == nil {
 		return nil, errors.New("managed runner requires a store, provider factory and error scrubber")
 	}
-	return &ManagedRunner{client: client, factory: factory, failureText: failureText, jobs: make(map[string]*managedJob), follows: make(map[string]*armedFollow), history: make(map[string]*runHistoryEntry), historyOrder: list.New(), pool: NewBudgetPool(), maviSessions: make(map[string]*maviSessionEntry)}, nil
+	pool, err := NewBudgetPoolWithStore(context.Background(), client)
+	if err != nil {
+		return nil, err
+	}
+	return &ManagedRunner{client: client, factory: factory, failureText: failureText, jobs: make(map[string]*managedJob), follows: make(map[string]*armedFollow), history: make(map[string]*runHistoryEntry), historyOrder: list.New(), pool: pool, maviSessions: make(map[string]*maviSessionEntry)}, nil
 }
 func (r *ManagedRunner) run(ctx context.Context, id string) (managedRun, json.RawMessage, error) {
 	input, err := json.Marshal(struct {

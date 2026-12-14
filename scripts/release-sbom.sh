@@ -39,3 +39,24 @@ fi
 go -C manvi run ./cmd/sbomgen "${args[@]}"
 test -s "$sbom"
 echo "wrote ${sbom#"$root"/}"
+
+if [[ -n "${desktop_artifact:-}" ]]; then
+  : "${desktop_rust_target:?desktop_rust_target is required when desktop_artifact is set}"
+  desktop_binary="$root/dist/${desktop_artifact}"
+  test -s "$desktop_binary" || { echo "no binary at $desktop_binary" >&2; exit 1; }
+  desktop_sbom="${desktop_binary}.sbom.cdx.json"
+  desktop_manifest="$root/native/Cargo.toml"
+  test -f "$desktop_manifest" || { echo "missing $desktop_manifest" >&2; exit 1; }
+  cargo metadata --format-version 1 --locked --offline \
+    --manifest-path "$desktop_manifest" --filter-platform "$desktop_rust_target" > "$tmp/desktop-cargo.json"
+  go -C manvi run ./cmd/sbomgen \
+    -rust-only \
+    -name manvi-desktop \
+    -binary "$desktop_binary" \
+    -tag "$RELEASE_TAG" \
+    -cargo-metadata "$tmp/desktop-cargo.json" \
+    -rust-target "$desktop_rust_target" \
+    -o "$desktop_sbom"
+  test -s "$desktop_sbom"
+  echo "wrote ${desktop_sbom#"$root"/}"
+fi

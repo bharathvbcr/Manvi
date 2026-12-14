@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
+	dcredact "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
 	"github.com/bharathvbcr/Manvi/manvi/codingagent"
@@ -225,12 +226,20 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 	defer func() { _ = devmapPool.Close() }()
 	forRoot := func(root string) serve.DevmapClient { return devmapPool.ForRoot(root) }
 	resolver := serveHarnessResolver(reg)
+	prReviewScrubber := newArmedScrubber(nil)
+	redactBin := toolBinary("MANVI_REDACT_BINARY", dcredact.ComponentID)
+	if os.Getenv("MANVI_REDACT_BINARY") == "" && !isExecutableFile(redactBin) {
+		redactBin = ""
+	}
 	modules := []serve.Module{
 		serve.HarnessModule{Resolver: resolver},
 		&serve.PRReviewModule{
 			Deps: serve.PRReviewDeps{
-				VerifierBinary: toolBinary("MANVI_VERIFY_BINARY", "dcverify"),
-				Devmap:         forRoot,
+				VerifierBinary:      toolBinary("MANVI_VERIFY_BINARY", "dcverify"),
+				RedactBinary:        redactBin,
+				CredentialsScrubber: prReviewScrubber,
+				RearmCredentials:    func() { armScrubber(prReviewScrubber, nil) },
+				Devmap:              forRoot,
 			},
 		},
 	}
@@ -331,6 +340,11 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 		if err := managed.SetHarness(resolver); err != nil {
 			return err
 		}
+		var creditAuth serve.RelayCreditAuthorizer
+		if posture == serve.PostureHost && hostRPC.BudgetAuthorityEnabled() {
+			creditAuth = serve.NewHostRelayCreditAuthorizer(hostRPC, 0)
+			managed.SetCreditAuthorizer(creditAuth)
+		}
 		scan, err = serve.NewScanRunner(serve.ScanDeps{
 			// Every client is built for the root the scan validated, never for
 			// this process's working directory.
@@ -347,13 +361,14 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 		// names: both the command and the dcverify binary come from operator
 		// scope (environment), the same sources the end-of-turn sensor uses.
 		verify, err = serve.NewVerifyRunner(serve.VerifyDeps{
-			Client:         client,
-			Critic:         newServeCritic(reg),
-			Command:        operatorVerifyCommand(),
-			VerifierBinary: toolBinary("MANVI_VERIFY_BINARY", "dcverify"),
-			CoverageFile:   os.Getenv("MANVI_COVERAGE"),
-			Devmap:         func(worktree string) serve.DevmapClient { return devmapPool.ForRoot(worktree) },
-			Lease:          managed.Lease("verification"),
+			Client:           client,
+			Critic:           newServeCritic(reg),
+			Command:          operatorVerifyCommand(),
+			VerifierBinary:   toolBinary("MANVI_VERIFY_BINARY", "dcverify"),
+			CoverageFile:     os.Getenv("MANVI_COVERAGE"),
+			Devmap:           func(worktree string) serve.DevmapClient { return devmapPool.ForRoot(worktree) },
+			Lease:            managed.Lease("verification"),
+			CreditAuthorizer: creditAuth,
 		})
 		if err != nil {
 			return err
@@ -364,6 +379,9 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 		managed, err = serve.NewMaviManagedRunner(managedFactory, func(err error) string { return scrubber.Clean(err.Error()) })
 		if err != nil {
 			return err
+		}
+		if posture == serve.PostureHost && hostRPC.BudgetAuthorityEnabled() {
+			managed.SetCreditAuthorizer(serve.NewHostRelayCreditAuthorizer(hostRPC, 0))
 		}
 		modules = append(modules, serve.MaviModule{Managed: managed})
 	}

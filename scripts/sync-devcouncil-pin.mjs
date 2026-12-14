@@ -1,0 +1,187 @@
+#!/usr/bin/env node
+/**
+ * Sync Manvi's DevCouncil pins from a published DevCouncil release's
+ * `release-compat.json` manifest.
+ *
+ * Updates:
+ *   - scripts/module-pins.txt (DevCouncil commit SHA)
+ *   - scripts/install.sh (DEVCOUNCIL_RELEASE_TAG)
+ *
+ * Usage:
+ *   node scripts/sync-devcouncil-pin.mjs --tag v0.3.0 [--dry-run]
+ *   node scripts/sync-devcouncil-pin.mjs --manifest /path/to/release-compat.json [--root DIR] [--dry-run]
+ */
+import { readFileSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const DEFAULT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const DEVCOUNCIL_REPO = "https://github.com/bharathvbcr/DevCouncil";
+const TAG_RE = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+const SHA40_RE = /^[0-9a-f]{40}$/;
+const SHA64_RE = /^[0-9a-f]{64}$/;
+
+/**
+ * Validate release-compat.json structure and archive/installer digests.
+ * @param {any} manifest
+ * @param {string} [expectedTag]
+ */
+export function validateCompatManifest(manifest, expectedTag) {
+  if (!manifest || typeof manifest !== "object") {
+    throw new Error("release-compat.json must be a JSON object");
+  }
+  if (manifest.schema_version !== 1) {
+    throw new Error(`unsupported release-compat.json schema_version: ${manifest.schema_version}`);
+  }
+  if (typeof manifest.tag !== "string" || !TAG_RE.test(manifest.tag)) {
+    throw new Error(`invalid release tag in manifest: ${JSON.stringify(manifest.tag)}`);
+  }
+  if (expectedTag && manifest.tag !== expectedTag) {
+    throw new Error(`manifest tag ${manifest.tag} does not match requested tag ${expectedTag}`);
+  }
+  if (typeof manifest.commit !== "string" || !SHA40_RE.test(manifest.commit)) {
+    throw new Error(`invalid 40-char commit SHA in manifest: ${JSON.stringify(manifest.commit)}`);
+  }
+  if (
+    !manifest.schemas?.dc_store ||
+    typeof manifest.schemas.dc_store.schema_version !== "number" ||
+    typeof manifest.schemas.dc_store.workbench_schema !== "number"
+  ) {
+    throw new Error("manifest is missing schemas.dc_store version numbers");
+  }
+  if (!Array.isArray(manifest.installers) || !manifest.installers.some((i) => i?.name === "devmap-cli-installer.sh")) {
+    throw new Error("manifest does not list devmap-cli-installer.sh");
+  }
+  for (const inst of manifest.installers) {
+    if (!inst || typeof inst.name !== "string" || !SHA64_RE.test(inst.sha256)) {
+      throw new Error(`malformed installer entry in manifest: ${JSON.stringify(inst)}`);
+    }
+  }
+  if (!Array.isArray(manifest.archives) || manifest.archives.length === 0) {
+    throw new Error("manifest lists no archives");
+  }
+  for (const arch of manifest.archives) {
+    if (!arch || typeof arch.name !== "string" || !SHA64_RE.test(arch.sha256)) {
+      throw new Error(`malformed archive entry in manifest: ${JSON.stringify(arch)}`);
+    }
+  }
+}
+
+/**
+ * Apply DevCouncil pin updates to Manvi's scripts/module-pins.txt and scripts/install.sh.
+ * @param {object} opts
+ * @param {string} opts.root
+ * @param {any} opts.manifest
+ * @param {boolean} [opts.dryRun]
+ */
+export function applyPinSync({ root = DEFAULT_ROOT, manifest, dryRun = false }) {
+  validateCompatManifest(manifest);
+  const updated = [];
+
+  // 1. scripts/module-pins.txt
+  const pinsRel = "scripts/module-pins.txt";
+  const pinsPath = path.join(root, pinsRel);
+  const pinsText = readFileSync(pinsPath, "utf8");
+  const pinLineRe = /^(DevCouncil\thttps:\/\/github\.com\/bharathvbcr\/DevCouncil\.git\t)([0-9a-f]{40})$/m;
+  if (!pinLineRe.test(pinsText)) {
+    throw new Error(`could not locate DevCouncil pin line in ${pinsRel}`);
+  }
+  const nextPinsText = pinsText.replace(pinLineRe, `$1${manifest.commit}`);
+  if (nextPinsText !== pinsText) {
+    if (!dryRun) writeFileSync(pinsPath, nextPinsText, "utf8");
+    updated.push(pinsRel);
+  }
+
+  // 2. scripts/install.sh
+  const installRel = "scripts/install.sh";
+  const installPath = path.join(root, installRel);
+  const installText = readFileSync(installPath, "utf8");
+  const tagVarRe = /^(DEVCOUNCIL_RELEASE_TAG=")([^"]*)(")$/m;
+  if (!tagVarRe.test(installText)) {
+    throw new Error(`could not locate DEVCOUNCIL_RELEASE_TAG in ${installRel}`);
+  }
+  const nextInstallText = installText.replace(tagVarRe, `$1${manifest.tag}$3`);
+  if (nextInstallText !== installText) {
+    if (!dryRun) writeFileSync(installPath, nextInstallText, "utf8");
+    updated.push(installRel);
+  }
+
+  return {
+    tag: manifest.tag,
+    commit: manifest.commit,
+    dcStoreSchema: manifest.schemas.dc_store,
+    dryRun,
+    updated,
+  };
+}
+
+/**
+ * Fetch release-compat.json for a specific DevCouncil tag over HTTPS (never releases/latest).
+ * @param {string} tag
+ */
+export async function fetchCompatManifest(tag) {
+  if (!TAG_RE.test(tag)) {
+    throw new Error(`refusing invalid DevCouncil release tag: ${JSON.stringify(tag)}`);
+  }
+  const url = `${DEVCOUNCIL_REPO}/releases/download/${tag}/release-compat.json`;
+  const res = await fetch(url, { redirect: "follow" });
+  if (!res.ok) {
+    throw new Error(`failed to fetch ${url}: HTTP ${res.status}`);
+  }
+  return await res.json();
+}
+
+function parseCliArgs(argv) {
+  const opts = {
+    root: DEFAULT_ROOT,
+    tag: "",
+    manifestPath: "",
+    dryRun: false,
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    switch (arg) {
+      case "--tag":
+        opts.tag = argv[++i] ?? "";
+        break;
+      case "--manifest":
+        opts.manifestPath = argv[++i] ?? "";
+        break;
+      case "--root":
+        opts.root = path.resolve(argv[++i] ?? "");
+        break;
+      case "--dry-run":
+        opts.dryRun = true;
+        break;
+      default:
+        throw new Error(`unknown argument: ${arg}`);
+    }
+  }
+  if (!opts.tag && !opts.manifestPath) {
+    throw new Error("pass either --tag vX.Y.Z or --manifest /path/to/release-compat.json");
+  }
+  return opts;
+}
+
+async function main() {
+  const opts = parseCliArgs(process.argv.slice(2));
+  const manifest = opts.manifestPath
+    ? JSON.parse(readFileSync(opts.manifestPath, "utf8"))
+    : await fetchCompatManifest(opts.tag);
+  if (opts.tag) {
+    validateCompatManifest(manifest, opts.tag);
+  }
+  const summary = applyPinSync({
+    root: opts.root,
+    manifest,
+    dryRun: opts.dryRun,
+  });
+  process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`);
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch((err) => {
+    process.stderr.write(`sync-devcouncil-pin: ${err.message}\n`);
+    process.exit(1);
+  });
+}

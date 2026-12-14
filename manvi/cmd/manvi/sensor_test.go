@@ -286,8 +286,8 @@ func TestSensorBouncesATruncatedAnswer(t *testing.T) {
 	if e.Verdict != agent.SensorFailed {
 		t.Fatalf("verdict = %q, want failed", e.Verdict)
 	}
-	if e.Inject == "" {
-		t.Fatal("a cut-off answer closed the turn without being asked to finish")
+	if e.Inject == "" || !strings.Contains(e.Inject, "Do not restate what you already said") {
+		t.Fatalf("expected existing truncation continuation prompt, got %q", e.Inject)
 	}
 
 	// And only once. The second look does not re-bounce on the same fact — the
@@ -461,6 +461,161 @@ func TestSensorBouncesMutatedEmptyTurnBeforeVerification(t *testing.T) {
 	}
 	if v.calls != 1 {
 		t.Fatalf("verifier calls = %d, want 1", v.calls)
+	}
+}
+
+// Per-turn empty and truncated bounce flags reset when e.Turn advances, so a
+// bounce on turn 1 does not suppress recovery on turn 2.
+func TestSensorPerTurnBounceFlagsResetOnNewTurn(t *testing.T) {
+	t.Run("empty", func(t *testing.T) {
+		v := &fakeVerifier{}
+		s, _ := newSensor(t, v)
+
+		e1 := &agent.TurnStopping{Turn: 1, Empty: true}
+		if err := s.check(context.Background(), e1); err != nil {
+			t.Fatal(err)
+		}
+		if e1.Inject == "" {
+			t.Fatal("turn 1 first empty response did not bounce")
+		}
+
+		// Same turn does not repeat.
+		e1Repeat := &agent.TurnStopping{Turn: 1, Empty: true, Bounce: 1}
+		if err := s.check(context.Background(), e1Repeat); err != nil {
+			t.Fatal(err)
+		}
+		if e1Repeat.Inject != "" {
+			t.Fatalf("turn 1 repeated empty bounce: %q", e1Repeat.Inject)
+		}
+
+		// Advancing to turn 2 resets the flag and allows one bounce again.
+		e2 := &agent.TurnStopping{Turn: 2, Empty: true}
+		if err := s.check(context.Background(), e2); err != nil {
+			t.Fatal(err)
+		}
+		if e2.Verdict != agent.SensorFailed || !e2.Unexamined || e2.Inject != agent.EmptyBouncePrompt(false) {
+			t.Fatalf("turn 2 empty: verdict=%q unexamined=%v inject=%q", e2.Verdict, e2.Unexamined, e2.Inject)
+		}
+	})
+
+	t.Run("truncated", func(t *testing.T) {
+		v := &fakeVerifier{}
+		s, _ := newSensor(t, v)
+
+		e1 := &agent.TurnStopping{Turn: 1, Truncated: true}
+		if err := s.check(context.Background(), e1); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(e1.Inject, "Do not restate what you already said") {
+			t.Fatalf("turn 1 truncated inject = %q", e1.Inject)
+		}
+
+		e1Repeat := &agent.TurnStopping{Turn: 1, Truncated: true, Bounce: 1}
+		if err := s.check(context.Background(), e1Repeat); err != nil {
+			t.Fatal(err)
+		}
+		if e1Repeat.Inject != "" {
+			t.Fatalf("turn 1 repeated truncated bounce: %q", e1Repeat.Inject)
+		}
+
+		e2 := &agent.TurnStopping{Turn: 2, Truncated: true}
+		if err := s.check(context.Background(), e2); err != nil {
+			t.Fatal(err)
+		}
+		if e2.Verdict != agent.SensorFailed || !e2.Unexamined || !strings.Contains(e2.Inject, "Do not restate what you already said") {
+			t.Fatalf("turn 2 truncated: verdict=%q unexamined=%v inject=%q", e2.Verdict, e2.Unexamined, e2.Inject)
+		}
+	})
+
+	t.Run("truncated empty blocks subsequent empty and truncated on same turn then resets", func(t *testing.T) {
+		v := &fakeVerifier{}
+		s, _ := newSensor(t, v)
+
+		e1 := &agent.TurnStopping{Turn: 1, Truncated: true, Empty: true}
+		if err := s.check(context.Background(), e1); err != nil {
+			t.Fatal(err)
+		}
+		if e1.Inject != agent.EmptyBouncePrompt(true) {
+			t.Fatalf("turn 1 truncated-empty inject = %q", e1.Inject)
+		}
+
+		e1Empty := &agent.TurnStopping{Turn: 1, Empty: true, Bounce: 1}
+		if err := s.check(context.Background(), e1Empty); err != nil {
+			t.Fatal(err)
+		}
+		if e1Empty.Inject != "" {
+			t.Fatalf("turn 1 empty bounce fired after truncated-empty: %q", e1Empty.Inject)
+		}
+
+		e1Trunc := &agent.TurnStopping{Turn: 1, Truncated: true, Bounce: 1}
+		if err := s.check(context.Background(), e1Trunc); err != nil {
+			t.Fatal(err)
+		}
+		if e1Trunc.Inject != "" {
+			t.Fatalf("turn 1 truncated bounce fired after truncated-empty: %q", e1Trunc.Inject)
+		}
+
+		e2 := &agent.TurnStopping{Turn: 2, Truncated: true, Empty: true}
+		if err := s.check(context.Background(), e2); err != nil {
+			t.Fatal(err)
+		}
+		if e2.Inject != agent.EmptyBouncePrompt(true) {
+			t.Fatalf("turn 2 truncated-empty inject = %q", e2.Inject)
+		}
+	})
+}
+
+// A prior verification bounce on the same turn (Bounce > 0) must not prevent a
+// single empty-response recovery bounce, and path verification stays deferred
+// until the bounced step emits visible text.
+func TestSensorAllowsEmptyBounceAfterPriorVerificationBounce(t *testing.T) {
+	v := &fakeVerifier{
+		queue: []devcouncil.PathReport{
+			{Verdict: devcouncil.VerdictFailed, Findings: []string{"a.go: missing check"}, Examined: []string{"a.go"}},
+			{Verdict: devcouncil.VerdictPassed, Examined: []string{"a.go"}},
+		},
+	}
+	policy := &stubTurnStoppingPolicy{inject: "fix a.go"}
+	s, log := newSensor(t, v)
+	s.policy = policy
+
+	// Step 1: verification fails and policy bounces the turn.
+	e1 := &agent.TurnStopping{Turn: 1, Mutated: true, Wrote: []string{"a.go"}, Bounce: 0}
+	if err := s.check(context.Background(), e1); err != nil {
+		t.Fatal(err)
+	}
+	if e1.Inject != "fix a.go" || v.calls != 1 {
+		t.Fatalf("step 1: inject=%q verifier calls=%d", e1.Inject, v.calls)
+	}
+
+	// Step 2: model emits a reasoning-only empty response on Bounce == 1.
+	// sensor.check must bounce once for empty without running path verification.
+	e2 := &agent.TurnStopping{Turn: 1, Mutated: true, Wrote: []string{"a.go"}, Empty: true, Bounce: 1}
+	if err := s.check(context.Background(), e2); err != nil {
+		t.Fatal(err)
+	}
+	if e2.Verdict != agent.SensorFailed || !e2.Unexamined || e2.Inject != agent.EmptyBouncePrompt(false) {
+		t.Fatalf("step 2: verdict=%q unexamined=%v inject=%q", e2.Verdict, e2.Unexamined, e2.Inject)
+	}
+	if v.calls != 1 {
+		t.Fatalf("verifier ran during empty bounce after verification bounce: calls=%d, want 1", v.calls)
+	}
+
+	// Step 3: model emits visible text; path verification runs and passes.
+	e3 := &agent.TurnStopping{Turn: 1, Mutated: true, Wrote: []string{"a.go"}, Empty: false, Bounce: 2}
+	if err := s.check(context.Background(), e3); err != nil {
+		t.Fatal(err)
+	}
+	if e3.Verdict != agent.SensorPassed || e3.Unexamined || e3.Inject != "" {
+		t.Fatalf("step 3: verdict=%q unexamined=%v inject=%q", e3.Verdict, e3.Unexamined, e3.Inject)
+	}
+	if v.calls != 2 {
+		t.Fatalf("verifier calls = %d, want 2", v.calls)
+	}
+
+	got := reports(t, log)
+	if len(got) != 3 || got[1].Source != "empty response" || got[2].Verdict != string(agent.SensorPassed) {
+		t.Fatalf("reports = %+v, want [failed, empty response, passed]", got)
 	}
 }
 

@@ -62,115 +62,8 @@ type deprecatedDevmapQueryParams struct {
 	Content       string   `json:"content,omitempty"`
 }
 
-// contractTypes are the wire shapes a host sends or reads, by the name the
-// contract gives them. The map is the only hand-kept part of the contract; the
-// field sets are read from the Go types themselves.
-var contractTypes = map[string]reflect.Type{
-	// Wire envelopes.
-	"Request":  reflect.TypeFor[Request](),
-	"Response": reflect.TypeFor[Response](),
-	"Error":    reflect.TypeFor[Error](),
-	"RawJSON":  reflect.TypeFor[json.RawMessage](),
-	"OKResult": reflect.TypeFor[okResult](),
-	// Always-served core plane.
-	"HelloParams":        reflect.TypeFor[HelloParams](),
-	"HelloResult":        reflect.TypeFor[HelloResult](),
-	"OpLimit":            reflect.TypeFor[OpLimit](),
-	"DevmapStatusParams": reflect.TypeFor[deprecatedDevmapStatusParams](),
-	"DevmapQueryParams":  reflect.TypeFor[deprecatedDevmapQueryParams](),
-	"FileCheckParams":    reflect.TypeFor[FileCheckParams](),
-	"CommandCheckParams": reflect.TypeFor[CommandCheckParams](),
-	"HostScope":          reflect.TypeFor[HostScope](),
-	"PolicyDecision":     reflect.TypeFor[policy.Decision](),
-	"ProbeParams":        reflect.TypeFor[ProbeParams](),
-	"ProbeResult":        reflect.TypeFor[ProbeResult](),
-	"ScanParams":         reflect.TypeFor[ScanParams](),
-	"ScanResult":         reflect.TypeFor[ScanResult](),
-	"PrepareParams":      reflect.TypeFor[PrepareParams](),
-	"PrepareResult":      reflect.TypeFor[PrepareResult](),
-	"SettleParams":       reflect.TypeFor[SettleParams](),
-	"SettleResult":       reflect.TypeFor[SettleResult](),
-	"ForgetParams":       reflect.TypeFor[ForgetParams](),
-	"ForgetResult":       reflect.TypeFor[ForgetResult](),
-	// Workbench Go-owned ops.
-	"EnhancementConfiguration":         reflect.TypeFor[EnhancementConfiguration](),
-	"EnhancementGenerateParams":        reflect.TypeFor[generationRequest](),
-	"AutomaticStatus":                  reflect.TypeFor[AutomaticStatus](),
-	"RefineParams":                     reflect.TypeFor[refineRequest](),
-	"RefineResult":                     reflect.TypeFor[RefineResult](),
-	"GovernanceStatusParams":           reflect.TypeFor[GovernanceStatusParams](),
-	"GovernanceSummary":                reflect.TypeFor[GovernanceSummary](),
-	"ManagedPrepareParams":             reflect.TypeFor[ManagedPrepareParams](),
-	"ManagedPrepared":                  reflect.TypeFor[ManagedPrepared](),
-	"ManagedRun":                       reflect.TypeFor[managedRun](),
-	"ManagedActivateParams":            reflect.TypeFor[managedActivateParams](),
-	"ManagedStopParams":                reflect.TypeFor[managedStopParams](),
-	"ManagedWakeParams":                reflect.TypeFor[managedWakeParams](),
-	"ManagedFollowParams":              reflect.TypeFor[managedFollowParams](),
-	"ManagedFollowResult":              reflect.TypeFor[followResult](),
-	"ManagedContinueParams":            reflect.TypeFor[ManagedContinueParams](),
-	"ManagedContinueResult":            reflect.TypeFor[ManagedContinueResult](),
-	"GapScanParams":                    reflect.TypeFor[GapScanParams](),
-	"GapScanReadParams":                reflect.TypeFor[GapScanReadParams](),
-	"ScanView":                         reflect.TypeFor[ScanView](),
-	"VerifyTaskParams":                 reflect.TypeFor[VerifyTaskParams](),
-	"VerifyGetParams":                  reflect.TypeFor[VerifyGetParams](),
-	"VerifyCancelParams":               reflect.TypeFor[VerifyCancelParams](),
-	"VerifyCancelResult":               reflect.TypeFor[VerifyCancelResult](),
-	"VerifyResult":                     reflect.TypeFor[VerifyResult](),
-	"SuggestParams":                    reflect.TypeFor[SuggestParams](),
-	"SuggestResult":                    reflect.TypeFor[SuggestResult](),
-	"OrganizeParams":                   reflect.TypeFor[OrganizeParams](),
-	"OrganizeResult":                   reflect.TypeFor[OrganizeResult](),
-	"PolicyBundleVerifyAndApplyParams": reflect.TypeFor[PolicyBundleVerifyAndApplyParams](),
-	"PolicyBundleApplyResult":          reflect.TypeFor[PolicyBundleApplyResult](),
-	// The harness plane. PrepareParams and PrepareResult are the chat plane's
-	// existing shapes, declared here for the first time so that the optional
-	// harness_digest and prefix_moved fields are part of what a host mirrors.
-	"HarnessResolveParams": reflect.TypeFor[HarnessResolveParams](),
-	"HarnessResolveResult": reflect.TypeFor[HarnessResolveResult](),
-	// The ops of a socket-served server (`manvi serve --listen`): serve.status,
-	// serve.stop_all and serve.takeover, plus inline serve.cancel.
-	"ServeStatusResult":    reflect.TypeFor[ServeStatusResult](),
-	"ServeJob":             reflect.TypeFor[ServeJob](),
-	"ServeArmedFollow":     reflect.TypeFor[ServeArmedFollow](),
-	"ServeBlockedCheckout": reflect.TypeFor[ServeBlockedCheckout](),
-	"ServeStopAllParams":   reflect.TypeFor[ServeStopAllParams](),
-	"ServeStopAllResult":   reflect.TypeFor[ServeStopAllResult](),
-	"ServeTakeoverResult":  reflect.TypeFor[ServeTakeoverResult](),
-	"ServeCancelParams":    reflect.TypeFor[ServeCancelParams](),
-	"ServeCancelResult":    reflect.TypeFor[ServeCancelResult](),
-	// The host-only one-shot completion: work.assist.complete.
-	"AssistCompleteParams": reflect.TypeFor[AssistParams](),
-	"AssistCompleteResult": reflect.TypeFor[AssistResult](),
-	// Shared budget pool and Mavi session ops.
-	"BudgetRegisterParams":  reflect.TypeFor[BudgetRegisterParams](),
-	"BudgetStatusParams":    reflect.TypeFor[BudgetStatusParams](),
-	"BudgetRecordParams":    reflect.TypeFor[BudgetRecordParams](),
-	"BudgetReleaseParams":   reflect.TypeFor[BudgetReleaseParams](),
-	"BudgetGroupStatus":     reflect.TypeFor[BudgetGroupStatus](),
-	"MaviStartParams":       reflect.TypeFor[MaviStartParams](),
-	"MaviStartResult":       reflect.TypeFor[MaviStartResult](),
-	"MaviSendParams":        reflect.TypeFor[MaviSendParams](),
-	"MaviPollParams":        reflect.TypeFor[MaviPollParams](),
-	"MaviPollResult":        reflect.TypeFor[MaviPollResult](),
-	"MaviAnswerParams":      reflect.TypeFor[MaviAnswerParams](),
-	"MaviControlParams":     reflect.TypeFor[MaviControlParams](),
-	"MaviFingerprintParams": reflect.TypeFor[MaviFingerprintParams](),
-	"MaviFingerprintResult": reflect.TypeFor[MaviFingerprintResult](),
-	// The PR orchestration plane: pr.sync, pr.cluster, pr.plan, pr.execute.
-	"PRSyncParams":    reflect.TypeFor[PRSyncParams](),
-	"PRClusterParams": reflect.TypeFor[PRClusterParams](),
-	"PRPlanParams":    reflect.TypeFor[PRPlanParams](),
-	"PRExecuteParams": reflect.TypeFor[PRExecuteParams](),
-	"PRCommandResult": reflect.TypeFor[PRCommandResult](),
-	// Multi-persona PR review plane: work.review.pr.
-	"PRReviewParams": reflect.TypeFor[PRReviewParams](),
-	"PRReviewResult": reflect.TypeFor[PRReviewResult](),
-}
-
 // contractOpSpec binds a served operation to its parameter and result type
-// names in contractTypes, or marks it as an opaque passthrough to a downstream
+// names in the contract, or marks it as an opaque passthrough to a downstream
 // service (such as dc-store).
 type contractOpSpec struct {
 	Params      string `json:"params,omitempty"`
@@ -182,99 +75,33 @@ type contractOpSpec struct {
 // deprecatedProtocol1Operations preserves schema declarations for optional ops
 // retired at runtime within protocol 1 so protocol 1 consumers remain valid
 // until a major protocol 2 bump. No runtime handlers are registered for them.
-var deprecatedProtocol1Operations = map[string]contractOpSpec{
-	"devmap.query":  {Params: "DevmapQueryParams", Result: "RawJSON", Deprecated: true},
-	"devmap.status": {Params: "DevmapStatusParams", Result: "RawJSON", Deprecated: true},
+var deprecatedProtocol1Operations = map[string]struct {
+	spec       contractOpSpec
+	paramsType reflect.Type
+}{
+	"devmap.query":  {spec: contractOpSpec{Params: "DevmapQueryParams", Result: "RawJSON", Deprecated: true}, paramsType: reflect.TypeFor[deprecatedDevmapQueryParams]()},
+	"devmap.status": {spec: contractOpSpec{Params: "DevmapStatusParams", Result: "RawJSON", Deprecated: true}, paramsType: reflect.TypeFor[deprecatedDevmapStatusParams]()},
 }
 
-// contractOperations maps every Go-owned served operation (all always ops and
-// all Go-owned optional ops) to its parameter and result types. The 58 legacy
-// dc-store work.<crud> passthrough ops (gated behind --legacy-workbench-crud at
-// runtime) and retired devmap.* ops are emitted as deprecated optional ops in
-// protocol 1 to preserve additive-only compatibility.
-var contractOperations = map[string]contractOpSpec{
-	// Always ops (10).
-	OpHello:                      {Params: "HelloParams", Result: "HelloResult"},
-	OpPolicyCheckFile:            {Params: "FileCheckParams", Result: "PolicyDecision"},
-	OpPolicyCheckCommand:         {Params: "CommandCheckParams", Result: "PolicyDecision"},
-	OpCapabilityProbe:            {Params: "ProbeParams", Result: "ProbeResult"},
-	OpLocalScan:                  {Params: "ScanParams", Result: "ScanResult"},
-	OpChatPrepare:                {Params: "PrepareParams", Result: "PrepareResult"},
-	OpChatSettle:                 {Params: "SettleParams", Result: "SettleResult"},
-	OpChatForget:                 {Params: "ForgetParams", Result: "ForgetResult"},
-	OpServeCancel:                {Params: "ServeCancelParams", Result: "ServeCancelResult"},
-	OpGovernanceStatus:           {Params: "GovernanceStatusParams", Result: "GovernanceSummary"},
-	OpPolicyBundleVerifyAndApply: {Params: "PolicyBundleVerifyAndApplyParams", Result: "PolicyBundleApplyResult"},
-	// Go-owned optional ops (30).
-	OpBudgetRegister:                  {Params: "BudgetRegisterParams", Result: "BudgetGroupStatus"},
-	OpBudgetStatus:                    {Params: "BudgetStatusParams", Result: "BudgetGroupStatus"},
-	OpBudgetRecord:                    {Params: "BudgetRecordParams", Result: "BudgetGroupStatus"},
-	OpBudgetRelease:                   {Params: "BudgetReleaseParams", Result: "OKResult"},
-	OpMaviStart:                       {Params: "MaviStartParams", Result: "MaviStartResult"},
-	OpMaviSend:                        {Params: "MaviSendParams", Result: "OKResult"},
-	OpMaviPoll:                        {Params: "MaviPollParams", Result: "MaviPollResult"},
-	OpMaviAnswer:                      {Params: "MaviAnswerParams", Result: "OKResult"},
-	OpMaviInterrupt:                   {Params: "MaviControlParams", Result: "OKResult"},
-	OpMaviStop:                        {Params: "MaviControlParams", Result: "OKResult"},
-	OpMaviFingerprint:                 {Params: "MaviFingerprintParams", Result: "MaviFingerprintResult"},
-	OpHarnessResolve:                  {Params: "HarnessResolveParams", Result: "HarnessResolveResult"},
-	OpServeStatus:                     {Result: "ServeStatusResult"},
-	OpServeStopAll:                    {Params: "ServeStopAllParams", Result: "ServeStopAllResult"},
-	OpServeTakeover:                   {Result: "ServeTakeoverResult"},
-	OpWorkAssistComplete:              {Params: "AssistCompleteParams", Result: "AssistCompleteResult"},
-	"work.enhancements.configuration": {Result: "EnhancementConfiguration"},
-	"work.enhancements.generate":      {Params: "EnhancementGenerateParams", Result: "RawJSON"},
-	OpWorkRefine:                      {Params: "RefineParams", Result: "RefineResult"},
-	"work.enhancements.wake":          {Result: "AutomaticStatus"},
-	"work.enhancements.worker":        {Result: "AutomaticStatus"},
-	"work.runs.managed.activate":      {Params: "ManagedActivateParams", Result: "RawJSON"},
-	opManagedContinue:                 {Params: "ManagedContinueParams", Result: "ManagedContinueResult"},
-	opManagedFollow:                   {Params: "ManagedFollowParams", Result: "ManagedFollowResult"},
-	"work.runs.managed.prepare":       {Params: "ManagedPrepareParams", Result: "ManagedPrepared"},
-	"work.runs.managed.stop":          {Params: "ManagedStopParams", Result: "OKResult"},
-	opManagedWake:                     {Params: "ManagedWakeParams", Result: "OKResult"},
-	OpScanCancel:                      {Params: "GapScanReadParams", Result: "ScanView"},
-	OpScanGaps:                        {Params: "GapScanParams", Result: "ScanView"},
-	OpScanGet:                         {Params: "GapScanReadParams", Result: "ScanView"},
-	OpTasksOrganize:                   {Params: "OrganizeParams", Result: "OrganizeResult"},
-	OpTasksSuggest:                    {Params: "SuggestParams", Result: "SuggestResult"},
-	OpVerifyCancel:                    {Params: "VerifyCancelParams", Result: "VerifyCancelResult"},
-	OpVerifyGet:                       {Params: "VerifyGetParams", Result: "VerifyResult"},
-	OpPRSync:                          {Params: "PRSyncParams", Result: "PRCommandResult"},
-	OpPRCluster:                       {Params: "PRClusterParams", Result: "PRCommandResult"},
-	OpPRPlan:                          {Params: "PRPlanParams", Result: "PRCommandResult"},
-	OpPRExecute:                       {Params: "PRExecuteParams", Result: "PRCommandResult"},
-	OpVerifyTask:                      {Params: "VerifyTaskParams", Result: "VerifyResult"},
-	OpWorkReviewPR:                    {Params: "PRReviewParams", Result: "PRReviewResult"},
-}
-
-// contractErrorCodes is the canonical sorted list of all E_* wire error codes
-// defined in manvi/serve. Verified against the AST of manvi/serve/*.go.
-var contractErrorCodes = []string{
-	ErrBadRequest,
-	ErrBadRoot,
-	ErrBudgetExceeded,
-	ErrBusy,
-	ErrCancelled,
-	ErrContinueLimit,
-	ErrContinuePending,
-	ErrContinueRate,
-	ErrContinueUnresolved,
-	ErrContinueUnsupported,
-	ErrControllerBusy,
-	ErrDependency,
-	ErrHarnessBusy,
-	ErrHarnessMaterialise,
-	ErrHarnessNotFound,
-	ErrHarnessRefused,
-	ErrInternal,
-	ErrNotServed,
-	ErrProviderAuth,
-	ErrRunEnded,
-	ErrSignatureInvalid,
-	ErrTooLarge,
-	ErrTurnInFlight,
-	ErrUnreachable,
+// protocolCompatTopLevelTypes preserves wire envelope shapes and nested
+// sub-structs that protocol v1 host tests reference directly by top-level key
+// in serve.ops.schema.json. All operation request/response types are derived
+// automatically from Router.Metadata().
+var protocolCompatTopLevelTypes = []struct {
+	name string
+	typ  reflect.Type
+}{
+	// Wire envelopes.
+	{"Request", reflect.TypeFor[Request]()},
+	{"Response", reflect.TypeFor[Response]()},
+	{"Error", reflect.TypeFor[Error]()},
+	// Protocol v1 nested sub-structs preserved at top level for host test compatibility.
+	{"OpLimit", reflect.TypeFor[OpLimit]()},
+	{"HostScope", reflect.TypeFor[HostScope]()},
+	{"ManagedRun", reflect.TypeFor[managedRun]()},
+	{"ServeJob", reflect.TypeFor[ServeJob]()},
+	{"ServeArmedFollow", reflect.TypeFor[ServeArmedFollow]()},
+	{"ServeBlockedCheckout", reflect.TypeFor[ServeBlockedCheckout]()},
 }
 
 // contractTypeEnums records closed string enum domains by Go reflect.Type.
@@ -538,13 +365,20 @@ func currentContract(t *testing.T) serveContract {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = scan.Close() })
-	full := opsOf(t, Options{Modules: []Module{
+	fullOpts := Options{Modules: []Module{
 		WorkbenchModule{Client: client, Runner: runner, Managed: managed, Scan: scan, Verify: verify, Configuration: &EnhancementConfiguration{}, LegacyCRUDProxy: true},
 		HarnessModule{Resolver: &HarnessResolver{Reserved: func(string) []string { return nil }}},
 		ControlModule{Control: noServerControl{}},
 		PRModule{Workbench: client},
 		&PRReviewModule{},
-	}})
+	}}
+	fullSrv := New(io.Discard, fullOpts)
+	if fullSrv.configErr != nil {
+		t.Fatalf("configure full server: %v", fullSrv.configErr)
+	}
+	routerMeta := fullSrv.router.Metadata()
+
+	full := opsOf(t, fullOpts)
 	for op := range deprecatedProtocol1Operations {
 		if !slices.Contains(full, op) {
 			full = append(full, op)
@@ -557,25 +391,53 @@ func currentContract(t *testing.T) serveContract {
 			optional = append(optional, op)
 		}
 	}
+
 	opsMap := make(map[string]contractOpSpec, len(full))
-	for op, spec := range contractOperations {
-		opsMap[op] = spec
-	}
-	for _, method := range legacyWorkbenchCRUDMethods {
-		op := "work." + method
-		if _, exists := opsMap[op]; exists {
-			t.Fatalf("passthrough op %q collides with Go-owned contractOperations entry", op)
+	typesMap := map[string]*contractField{}
+	recordType := func(name string, typ reflect.Type) {
+		if name == "" || typ == nil {
+			return
 		}
-		opsMap[op] = contractOpSpec{Passthrough: "dc-store", Deprecated: true}
+		typesMap[name] = describeType(typ)
 	}
-	for op, spec := range deprecatedProtocol1Operations {
-		if _, exists := opsMap[op]; exists {
-			t.Fatalf("deprecated protocol 1 op %q collides with active contractOperations entry", op)
+	for _, compat := range protocolCompatTopLevelTypes {
+		recordType(compat.name, compat.typ)
+	}
+	noParamsType := reflect.TypeFor[NoParams]()
+	for _, op := range full {
+		if dep, isDep := deprecatedProtocol1Operations[op]; isDep {
+			opsMap[op] = dep.spec
+			recordType(dep.spec.Params, dep.paramsType)
+			continue
 		}
-		opsMap[op] = spec
+		meta, ok := routerMeta[op]
+		if !ok {
+			t.Errorf("served op %q was registered without RegisterTyped / RegisterTypedRaw metadata", op)
+			continue
+		}
+		if meta.Passthrough != "" {
+			opsMap[op] = contractOpSpec{Passthrough: meta.Passthrough, Deprecated: meta.Deprecated}
+			continue
+		}
+		var paramsName string
+		if meta.ReqType != nil && meta.ReqType != noParamsType {
+			paramsName = meta.ParamsName
+			if paramsName == "" {
+				paramsName = meta.ReqType.Name()
+			}
+			recordType(paramsName, meta.ReqType)
+		}
+		var resultName string
+		if meta.RespType != nil {
+			resultName = meta.ResultName
+			if resultName == "" {
+				resultName = meta.RespType.Name()
+			}
+			recordType(resultName, meta.RespType)
+		}
+		opsMap[op] = contractOpSpec{Params: paramsName, Result: resultName, Deprecated: meta.Deprecated}
 	}
-	errs := slices.Clone(contractErrorCodes)
-	slices.Sort(errs)
+	errs := scanServeErrorCodes(t)
 
 	unknownRequestFields := make(map[string]string, len(full))
 	for _, op := range full {
@@ -594,17 +456,14 @@ func currentContract(t *testing.T) serveContract {
 		Operations:           opsMap,
 		Errors:               errs,
 		UnknownRequestFields: unknownRequestFields,
-		Types:                map[string]*contractField{},
-	}
-	for name, typ := range contractTypes {
-		c.Types[name] = describeType(typ)
+		Types:                typesMap,
 	}
 	// Verify 100% coverage: every served op has an operations entry, no stale
 	// op exists, and every referenced params/result type is declared in Types.
 	for _, op := range full {
 		spec, ok := c.Operations[op]
 		if !ok {
-			t.Errorf("served op %q has no entry in contractOperations", op)
+			t.Errorf("served op %q has no operations entry from Router.Metadata()", op)
 			continue
 		}
 		if spec.Passthrough == "" && spec.Result == "" {

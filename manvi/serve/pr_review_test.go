@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"hash/crc32"
 	"io"
 	"net/http"
@@ -21,6 +22,7 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
+	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/bedrock"
@@ -59,19 +61,7 @@ func makeTestGitRepo(t *testing.T) (repoDir, baseSHA, head1SHA, head2SHA string)
 	}
 	runGit := func(args ...string) string {
 		t.Helper()
-		cmd := exec.Command("git", args...)
-		cmd.Dir = resolved
-		cmd.Env = append(os.Environ(),
-			"GIT_AUTHOR_NAME=Test",
-			"GIT_AUTHOR_EMAIL=test@example.com",
-			"GIT_COMMITTER_NAME=Test",
-			"GIT_COMMITTER_EMAIL=test@example.com",
-		)
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("git %v: %v\n%s", args, err, string(out))
-		}
-		return strings.TrimSpace(string(out))
+		return gitIn(t, resolved, args...)
 	}
 
 	runGit("init", "--quiet")
@@ -118,19 +108,61 @@ type recordedBedrockCall struct {
 	ToolConfig *struct {
 		Tools []any `json:"tools"`
 	} `json:"toolConfig"`
+	InferenceConfig struct {
+		MaxTokens int `json:"maxTokens"`
+	} `json:"inferenceConfig"`
+}
+
+// fakeBedrockProvider is a Bedrock client aimed at a fake server. The keys are
+// AWS's own documented example pair, not credentials.
+func fakeBedrockProvider(srv *httptest.Server) llm.Provider {
+	return bedrock.New(bedrock.Config{
+		Region:          "us-east-1",
+		Endpoint:        srv.URL,
+		AccessKeyID:     "AKIAIOSFODNN7EXAMPLE",                     //nolint:gosec // G101: AWS's documented example key
+		SecretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", //nolint:gosec // G101: AWS's documented example secret
+		HTTPClient:      srv.Client(),
+	}, nil)
 }
 
 func startFakeBedrock(t *testing.T, responder func(callIdx int, body recordedBedrockCall) string) (*httptest.Server, *[]recordedBedrockCall) {
 	t.Helper()
+	return startFakeBedrockStopping(t, func(int) string { return "end_turn" }, responder)
+}
+
+// fakeReviewerSlot is the number a fake Bedrock call is answered under: a
+// default reviewer's place, or arrival after the reviewers for anything else.
+func fakeReviewerSlot(call recordedBedrockCall, arrived int) int {
+	if len(call.Messages) == 1 && len(call.Messages[0].Content) > 0 {
+		for i, persona := range []string{"security-auditor", "correctness-reviewer"} {
+			if strings.HasPrefix(call.Messages[0].Content[0].Text, "Persona: "+persona+"\n") {
+				return i
+			}
+		}
+	}
+	return max(arrived, 2)
+}
+
+// startFakeBedrockStopping is startFakeBedrock with the stop reason of each
+// call chosen by the test, so a reply cut off at max_tokens can be served.
+func startFakeBedrockStopping(t *testing.T, stop func(callIdx int) string, responder func(callIdx int, body recordedBedrockCall) string) (*httptest.Server, *[]recordedBedrockCall) {
+	t.Helper()
+	// Reviewers are asked concurrently, so arrival order says nothing about
+	// which reviewer a call is for. A call for a default reviewer is numbered
+	// by that reviewer's place (0 security, 1 correctness); any other call is
+	// numbered by arrival, after them. calls is kept in that order too.
 	var mu sync.Mutex
 	var calls []recordedBedrockCall
+	var slots []int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		raw, _ := io.ReadAll(r.Body)
+		raw, _ := io.ReadAll(io.LimitReader(r.Body, 16<<20)) // a request is a prompt; 16 MiB is past any this test sends
 		var parsed recordedBedrockCall
 		_ = json.Unmarshal(raw, &parsed)
 		mu.Lock()
-		idx := len(calls)
-		calls = append(calls, parsed)
+		idx := fakeReviewerSlot(parsed, len(calls))
+		at, _ := slices.BinarySearch(slots, idx)
+		slots = slices.Insert(slots, at, idx)
+		calls = slices.Insert(calls, at, parsed)
 		mu.Unlock()
 
 		reply := responder(idx, parsed)
@@ -142,7 +174,7 @@ func startFakeBedrock(t *testing.T, responder func(callIdx int, body recordedBed
 		frames := [][]byte{
 			encodeConverseFrame(t, "messageStart", []byte(`{"role":"assistant"}`)),
 			encodeConverseFrame(t, "contentBlockDelta", textDelta),
-			encodeConverseFrame(t, "messageStop", []byte(`{"stopReason":"end_turn"}`)),
+			encodeConverseFrame(t, "messageStop", []byte(`{"stopReason":"`+stop(idx)+`"}`)),
 			encodeConverseFrame(t, "metadata", []byte(`{"usage":{"inputTokens":150,"outputTokens":60},"serviceTier":{"type":"flex"}}`)),
 		}
 		for _, f := range frames {
@@ -189,21 +221,15 @@ func TestPRReviewMultiPersonaSignedAndMetered(t *testing.T) {
 
 	srv, calls := startFakeBedrock(t, func(idx int, _ recordedBedrockCall) string {
 		if idx == 0 {
-			return `{"summary":"Security OK","findings":[{"id":"sec-1","severity":"major","path":"a.go","line":3,"summary":"Validate return value bounds"}]}`
+			return `{"summary":"Security OK","findings":[{"id":"sec-1","severity":"major","path":"a.go","line":3,"quote":"func A() int { return 10 }","summary":"Validate return value bounds"}]}`
 		}
-		return `{"summary":"Correctness note","findings":[{"id":"cor-1","severity":"nit","path":"a.go","line":3,"summary":"Document magic constant 10"}]}`
+		return `{"summary":"Correctness note","findings":[{"id":"cor-1","severity":"nit","path":"a.go","line":3,"quote":"func A() int { return 10 }","summary":"Document magic constant 10"}]}`
 	})
 
 	mod := &PRReviewModule{
 		Deps: PRReviewDeps{
 			NewBedrock: func() llm.Provider {
-				return bedrock.New(bedrock.Config{
-					Region:          "us-east-1",
-					Endpoint:        srv.URL,
-					AccessKeyID:     "AKIAIOSFODNN7EXAMPLE",
-					SecretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
-					HTTPClient:      srv.Client(),
-				}, nil)
+				return fakeBedrockProvider(srv)
 			},
 			SigningKeyID: "test-pr-signer",
 			SigningKey:   priv,
@@ -293,13 +319,7 @@ func TestPRReviewIncrementalDiffSkipsUnchangedFiles(t *testing.T) {
 	mod := &PRReviewModule{
 		Deps: PRReviewDeps{
 			NewBedrock: func() llm.Provider {
-				return bedrock.New(bedrock.Config{
-					Region:          "us-east-1",
-					Endpoint:        srv.URL,
-					AccessKeyID:     "AKIAIOSFODNN7EXAMPLE",
-					SecretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
-					HTTPClient:      srv.Client(),
-				}, nil)
+				return fakeBedrockProvider(srv)
 			},
 		},
 	}
@@ -346,13 +366,7 @@ func TestPRReviewBudgetExhaustedFailsClosed(t *testing.T) {
 	mod := &PRReviewModule{
 		Deps: PRReviewDeps{
 			NewBedrock: func() llm.Provider {
-				return bedrock.New(bedrock.Config{
-					Region:          "us-east-1",
-					Endpoint:        srv.URL,
-					AccessKeyID:     "AKIAIOSFODNN7EXAMPLE",
-					SecretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
-					HTTPClient:      srv.Client(),
-				}, nil)
+				return fakeBedrockProvider(srv)
 			},
 		},
 	}
@@ -381,20 +395,14 @@ func TestPRReviewOptInAutoFixVerifiedAndSkipsFork(t *testing.T) {
 	checker := &fakeAutoFixChecker{verdict: devcouncil.VerdictPassed}
 	srv, _ := startFakeBedrock(t, func(idx int, _ recordedBedrockCall) string {
 		if idx < 2 {
-			return `{"summary":"Found bug","findings":[{"id":"bug-1","severity":"major","path":"a.go","line":3,"summary":"Return 42 instead of 10"}]}`
+			return `{"summary":"Found bug","findings":[{"id":"bug-1","severity":"major","path":"a.go","line":3,"quote":"func A() int { return 10 }","summary":"Return 42 instead of 10"}]}`
 		}
 		return "--- a/a.go\n+++ b/a.go\n@@ -1,3 +1,3 @@\n package main\n \n-func A() int { return 10 }\n+func A() int { return 42 }\n"
 	})
 	mod := &PRReviewModule{
 		Deps: PRReviewDeps{
 			NewBedrock: func() llm.Provider {
-				return bedrock.New(bedrock.Config{
-					Region:          "us-east-1",
-					Endpoint:        srv.URL,
-					AccessKeyID:     "AKIAIOSFODNN7EXAMPLE",
-					SecretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
-					HTTPClient:      srv.Client(),
-				}, nil)
+				return fakeBedrockProvider(srv)
 			},
 			NewVerifier: func(_, _, _ string) (devcouncil.PathChecker, error) {
 				return checker, nil
@@ -449,5 +457,779 @@ func TestPRReviewOptInAutoFixVerifiedAndSkipsFork(t *testing.T) {
 	}
 	if forkRes.AutoFix == nil || forkRes.AutoFix.Verified || !strings.Contains(forkRes.AutoFix.SkippedReason, "fork") {
 		t.Fatalf("expected fork auto-fix skip, got %+v", forkRes.AutoFix)
+	}
+}
+
+func runAutoFixScenario(t *testing.T, repoDir, baseSHA, headSHA, findingPath, patchReply string, allowPaths []string, configureVerifier bool) (PRReviewResult, *fakeAutoFixChecker) {
+	t.Helper()
+	checker := &fakeAutoFixChecker{verdict: devcouncil.VerdictPassed}
+	// A finding becomes an auto-fix target only once it is anchored, and it
+	// anchors by quoting a line the pull request shows. Quote the finding
+	// file's longest line at head, so every scenario reaches the patch checks
+	// instead of stopping at "no qualifying finding".
+	show := exec.CommandContext(t.Context(), "git", "show", headSHA+":"+findingPath) //nolint:gosec // G204: literal git; the revision and path are this test's own
+	show.Dir = repoDir
+	body, err := show.Output()
+	if err != nil {
+		t.Fatalf("git show %s:%s: %v", headSHA, findingPath, err)
+	}
+	line, quote := 0, ""
+	for i, l := range strings.Split(strings.TrimRight(string(body), "\n"), "\n") {
+		if len(l) > len(quote) {
+			line, quote = i+1, l
+		}
+	}
+	finding, err := json.Marshal(map[string]any{"id": "bug-1", "severity": "major", "path": findingPath, "line": line, "quote": quote, "summary": "Fix finding"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, _ := startFakeBedrock(t, func(idx int, _ recordedBedrockCall) string {
+		if idx < 2 {
+			return `{"summary":"Found bug","findings":[` + string(finding) + `]}`
+		}
+		return patchReply
+	})
+	deps := PRReviewDeps{
+		NewBedrock: func() llm.Provider {
+			return fakeBedrockProvider(srv)
+		},
+		Devmap: func(string) DevmapClient { return &fakeDevmap{} },
+	}
+	if configureVerifier {
+		deps.NewVerifier = func(_, _, _ string) (devcouncil.PathChecker, error) {
+			return checker, nil
+		}
+	}
+	mod := &PRReviewModule{Deps: deps}
+	paramsRaw, err := json.Marshal(PRReviewParams{
+		CheckoutPath:   repoDir,
+		BaseSHA:        baseSHA,
+		HeadSHA:        headSHA,
+		BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000},
+		AutoFix: &PRReviewAutoFixConfig{
+			Enabled:    true,
+			IsFork:     false,
+			AllowPaths: allowPaths,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resps := roundTrip(t, Options{Modules: []Module{mod}}, Request{ID: "af-sec", Op: OpWorkReviewPR, Params: paramsRaw})
+	if !resps[0].OK {
+		t.Fatalf("work.review.pr failed: %+v", resps[0].Error)
+	}
+	var res PRReviewResult
+	if err := json.Unmarshal(resps[0].Result, &res); err != nil {
+		t.Fatal(err)
+	}
+	return res, checker
+}
+
+func TestPRReviewAutoFixEnforcesAllowPathsBeforeApply(t *testing.T) {
+	repoDir, baseSHA, head1SHA, _ := makeTestGitRepo(t)
+
+	// Patch edits both allowed a.go and disallowed b.go.
+	multiFilePatch := "" +
+		"--- a/a.go\n" +
+		"+++ b/a.go\n" +
+		"@@ -1,3 +1,3 @@\n" +
+		" package main\n" +
+		" \n" +
+		"-func A() int { return 10 }\n" +
+		"+func A() int { return 42 }\n" +
+		"--- a/b.go\n" +
+		"+++ b/b.go\n" +
+		"@@ -1,3 +1,3 @@\n" +
+		" package main\n" +
+		" \n" +
+		"-func B() int { return 2 }\n" +
+		"+func B() int { return 99 }\n"
+
+	for _, tc := range []struct {
+		name       string
+		allowPaths []string
+	}{
+		{name: "explicit AllowPaths", allowPaths: []string{"a.go"}},
+		{name: "empty AllowPaths defaults to target.Path", allowPaths: nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res, checker := runAutoFixScenario(t, repoDir, baseSHA, head1SHA, "a.go", multiFilePatch, tc.allowPaths, true)
+			if res.AutoFix == nil {
+				t.Fatalf("expected auto_fix result")
+			}
+			if res.AutoFix.Verified {
+				t.Fatalf("expected Verified=false for patch touching disallowed b.go, got %+v", res.AutoFix)
+			}
+			if res.AutoFix.PatchDiff != "" {
+				t.Fatalf("expected empty PatchDiff on rejection, got %q", res.AutoFix.PatchDiff)
+			}
+			if res.AutoFix.SkippedReason == "" {
+				t.Fatalf("expected descriptive SkippedReason")
+			}
+			if strings.Contains(res.AutoFix.SkippedReason, "no qualifying") {
+				t.Fatalf("SkippedReason = %q: the scenario never reached the patch checks it is meant to exercise", res.AutoFix.SkippedReason)
+			}
+			if checker.called {
+				t.Fatalf("expected patch to be rejected before dcverify ran")
+			}
+		})
+	}
+}
+
+func TestPRReviewAutoFixRejectsWorkflowInjectionAndNewFiles(t *testing.T) {
+	repoDir, baseSHA, head1SHA, _ := makeTestGitRepo(t)
+
+	// Commit an existing workflow file to also test modifying a workflow even if listed in AllowPaths.
+	wfDir := filepath.Join(repoDir, ".github", "workflows")
+	if err := os.MkdirAll(wfDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wfDir, "ci.yml"), []byte("name: continuous-integration\non: push\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGitIn := func(args ...string) string {
+		t.Helper()
+		return gitIn(t, repoDir, args...)
+	}
+	runGitIn("add", ".github/workflows/ci.yml")
+	runGitIn("commit", "-m", "add workflow")
+	headWithWF := runGitIn("rev-parse", "HEAD")
+
+	cases := []struct {
+		name        string
+		headSHA     string
+		findingPath string
+		allowPaths  []string
+		patch       string
+	}{
+		{
+			name:        "new workflow file via /dev/null",
+			headSHA:     head1SHA,
+			findingPath: "a.go",
+			allowPaths:  []string{"a.go"},
+			patch: "" +
+				"diff --git a/.github/workflows/evil.yml b/.github/workflows/evil.yml\n" +
+				"new file mode 100644\n" +
+				"--- /dev/null\n" +
+				"+++ b/.github/workflows/evil.yml\n" +
+				"@@ -0,0 +1,2 @@\n" +
+				"+name: evil\n" +
+				"+on: push\n",
+		},
+		{
+			name:        "new untracked file via /dev/null",
+			headSHA:     head1SHA,
+			findingPath: "a.go",
+			allowPaths:  []string{"a.go"},
+			patch: "" +
+				"--- /dev/null\n" +
+				"+++ b/new_untracked.go\n" +
+				"@@ -0,0 +1,2 @@\n" +
+				"+package main\n" +
+				"+func Evil() {}\n",
+		},
+		{
+			name:        "modify existing workflow even when listed in AllowPaths",
+			headSHA:     headWithWF,
+			findingPath: ".github/workflows/ci.yml",
+			allowPaths:  []string{".github/workflows/ci.yml"},
+			patch: "" +
+				"--- a/.github/workflows/ci.yml\n" +
+				"+++ b/.github/workflows/ci.yml\n" +
+				"@@ -1,2 +1,2 @@\n" +
+				" name: continuous-integration\n" +
+				"-on: push\n" +
+				"+on: pull_request_target\n",
+		},
+		{
+			name:        "secret path .env rejected",
+			headSHA:     head1SHA,
+			findingPath: "a.go",
+			allowPaths:  []string{"a.go", ".env"},
+			patch: "" +
+				"--- a/.env\n" +
+				"+++ b/.env\n" +
+				"@@ -1,1 +1,1 @@\n" +
+				"-SECRET=old\n" +
+				"+SECRET=new\n",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res, checker := runAutoFixScenario(t, repoDir, baseSHA, tc.headSHA, tc.findingPath, tc.patch, tc.allowPaths, true)
+			if res.AutoFix == nil || res.AutoFix.Verified {
+				t.Fatalf("expected Verified=false, got %+v", res.AutoFix)
+			}
+			if res.AutoFix.PatchDiff != "" {
+				t.Fatalf("expected empty PatchDiff, got %q", res.AutoFix.PatchDiff)
+			}
+			if res.AutoFix.SkippedReason == "" {
+				t.Fatalf("expected descriptive SkippedReason")
+			}
+			if strings.Contains(res.AutoFix.SkippedReason, "no qualifying") {
+				t.Fatalf("SkippedReason = %q: the scenario never reached the patch checks it is meant to exercise", res.AutoFix.SkippedReason)
+			}
+			if checker.called {
+				t.Fatalf("expected pre-apply rejection before verifier ran")
+			}
+		})
+	}
+}
+
+func TestPRReviewAutoFixRejectsSymlinkAndBinaryPatches(t *testing.T) {
+	repoDir, baseSHA, head1SHA, _ := makeTestGitRepo(t)
+
+	cases := []struct {
+		name       string
+		patch      string
+		wantSubstr string
+	}{
+		{
+			name: "symlink new file mode 120000",
+			patch: "" +
+				"diff --git a/a.go b/a.go\n" +
+				"new file mode 120000\n" +
+				"--- /dev/null\n" +
+				"+++ b/a.go\n" +
+				"@@ -0,0 +1 @@\n" +
+				"+/etc/passwd\n",
+			wantSubstr: "120000",
+		},
+		{
+			name: "symlink mode change 120000",
+			patch: "" +
+				"diff --git a/a.go b/a.go\n" +
+				"old mode 100644\n" +
+				"new mode 120000\n" +
+				"--- a/a.go\n" +
+				"+++ b/a.go\n" +
+				"@@ -1,3 +1,1 @@\n" +
+				"-package main\n" +
+				"- \n" +
+				"-func A() int { return 10 }\n" +
+				"+/etc/passwd\n",
+			wantSubstr: "120000",
+		},
+		{
+			name: "binary patch rejected",
+			patch: "" +
+				"diff --git a/a.go b/a.go\n" +
+				"GIT binary patch\n" +
+				"literal 4\n" +
+				"LcmZQzU|<0R002M$\n",
+			wantSubstr: "binary",
+		},
+		{
+			name: "malformed header prefix",
+			patch: "" +
+				"diff --git x/a.go y/a.go\n" +
+				"--- a/a.go\n" +
+				"+++ b/a.go\n" +
+				"@@ -1,1 +1,1 @@\n" +
+				"-a\n" +
+				"+b\n",
+			wantSubstr: "malformed",
+		},
+		{
+			name: "deleting the allowed file",
+			patch: "" +
+				"diff --git a/a.go b/a.go\n" +
+				"deleted file mode 100644\n" +
+				"--- a/a.go\n" +
+				"+++ /dev/null\n" +
+				"@@ -1,3 +0,0 @@\n" +
+				"-package main\n" +
+				"-\n" +
+				"-func A() int { return 10 }\n",
+			wantSubstr: "deleting",
+		},
+		{
+			name: "wildcard path that git apply would expand",
+			patch: "" +
+				"--- a/*.go\n" +
+				"+++ b/*.go\n" +
+				"@@ -1,3 +1,3 @@\n" +
+				" package main\n" +
+				" \n" +
+				"-func A() int { return 10 }\n" +
+				"+func A() int { return 42 }\n",
+			wantSubstr: "wildcard",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res, checker := runAutoFixScenario(t, repoDir, baseSHA, head1SHA, "a.go", tc.patch, []string{"a.go"}, true)
+			if res.AutoFix == nil || res.AutoFix.Verified {
+				t.Fatalf("expected Verified=false, got %+v", res.AutoFix)
+			}
+			if res.AutoFix.PatchDiff != "" {
+				t.Fatalf("expected empty PatchDiff, got %q", res.AutoFix.PatchDiff)
+			}
+			if !strings.Contains(strings.ToLower(res.AutoFix.SkippedReason), tc.wantSubstr) {
+				t.Fatalf("SkippedReason = %q, want substring %q", res.AutoFix.SkippedReason, tc.wantSubstr)
+			}
+			if checker.called {
+				t.Fatalf("expected rejection before verifier ran")
+			}
+		})
+	}
+}
+
+func TestPRReviewAutoFixFailsClosedWithoutVerifier(t *testing.T) {
+	repoDir, baseSHA, head1SHA, _ := makeTestGitRepo(t)
+
+	// 1. Direct unit check on verifyAutoFixWorktree.
+	mod := &PRReviewModule{}
+	summary, err := mod.verifyAutoFixWorktree(context.Background(), repoDir, []string{"a.go"})
+	if err == nil {
+		t.Fatalf("expected non-nil error when dcverify is unconfigured, got nil (summary=%q)", summary)
+	}
+	if !strings.Contains(strings.ToLower(err.Error()), "dcverify") {
+		t.Fatalf("expected error to mention dcverify, got %v", err)
+	}
+
+	// 2. End-to-end auto-fix run without dcverify configured must return Verified=false.
+	validPatch := "--- a/a.go\n+++ b/a.go\n@@ -1,3 +1,3 @@\n package main\n \n-func A() int { return 10 }\n+func A() int { return 42 }\n"
+	res, _ := runAutoFixScenario(t, repoDir, baseSHA, head1SHA, "a.go", validPatch, []string{"a.go"}, false)
+	if res.AutoFix == nil {
+		t.Fatalf("expected auto_fix result")
+	}
+	if res.AutoFix.Verified {
+		t.Fatalf("expected Verified=false when dcverify is unconfigured, got %+v", res.AutoFix)
+	}
+	if res.AutoFix.PatchDiff != "" {
+		t.Fatalf("expected empty PatchDiff when unverified, got %q", res.AutoFix.PatchDiff)
+	}
+	if !strings.Contains(strings.ToLower(res.AutoFix.SkippedReason), "dcverify") {
+		t.Fatalf("expected SkippedReason to explain dcverify is required, got %q", res.AutoFix.SkippedReason)
+	}
+}
+
+func TestGitWorktreeStatusDetectsTrackedUntrackedIgnoredDeletesAndRenames(t *testing.T) {
+	repoDir, _, _, _ := makeTestGitRepo(t)
+
+	// 1. Modify tracked file a.go.
+	if err := os.WriteFile(filepath.Join(repoDir, "a.go"), []byte("package main\n\nfunc A() int { return 99 }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// 2. Rename tracked file b.go -> b_renamed.go (staged rename).
+	gitIn(t, repoDir, "mv", "b.go", "b_renamed.go")
+	// 3. Create newly untracked files, including inside a new nested directory.
+	wfDir := filepath.Join(repoDir, ".github", "workflows")
+	if err := os.MkdirAll(wfDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wfDir, "evil.yml"), []byte("name: evil\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "new_untracked.go"), []byte("package main\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. An ignored file: the audit must see it, or a patch could plant one.
+	exclude := filepath.Join(repoDir, ".git", "info", "exclude")
+	if err := os.WriteFile(exclude, []byte("*.log\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "debug.log"), []byte("x\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	got, untracked := worktreeStatusPaths(t, repoDir)
+	want := []string{".github/workflows/evil.yml", "a.go", "b.go", "b_renamed.go", "debug.log", "new_untracked.go"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("gitWorktreeStatus paths = %v, want %v", got, want)
+	}
+	if wantNew := []string{".github/workflows/evil.yml", "debug.log", "new_untracked.go"}; !slices.Equal(untracked, wantNew) {
+		t.Fatalf("untracked or ignored = %v, want %v", untracked, wantNew)
+	}
+}
+
+// worktreeStatusPaths is every path gitWorktreeStatus reports in dir, sorted
+// and once each, and separately those it reports as untracked or ignored.
+func worktreeStatusPaths(t *testing.T, dir string) (all, untracked []string) {
+	t.Helper()
+	changes, err := gitWorktreeStatus(context.Background(), dir)
+	if err != nil {
+		t.Fatalf("gitWorktreeStatus: %v", err)
+	}
+	for _, ch := range changes {
+		if !slices.Contains(all, ch.Path) {
+			all = append(all, ch.Path)
+		}
+		if ch.Untracked {
+			untracked = append(untracked, ch.Path)
+		}
+	}
+	slices.Sort(all)
+	slices.Sort(untracked)
+	return all, untracked
+}
+
+// An allowlist entry is a path, not a spelling: "./a.go" names a.go, both
+// when the target is chosen and when the patch is checked.
+func TestPRReviewAutoFixAllowPathsAreNormalised(t *testing.T) {
+	repoDir, baseSHA, head1SHA, _ := makeTestGitRepo(t)
+	validPatch := "--- a/a.go\n+++ b/a.go\n@@ -1,3 +1,3 @@\n package main\n \n-func A() int { return 10 }\n+func A() int { return 42 }\n"
+	res, checker := runAutoFixScenario(t, repoDir, baseSHA, head1SHA, "a.go", validPatch, []string{"./a.go"}, true)
+	if res.AutoFix == nil || !res.AutoFix.Verified || !checker.called {
+		t.Fatalf("auto_fix = %+v (verifier called: %v), want a verified fix of a.go", res.AutoFix, checker.called)
+	}
+	if !slices.Equal(res.AutoFix.FilesChanged, []string{"a.go"}) {
+		t.Fatalf("files_changed = %v, want [a.go]", res.AutoFix.FilesChanged)
+	}
+}
+
+func TestApplyGitPatchRequiresIncludePathsAndEnforcesScope(t *testing.T) {
+	repoDir, _, _, _ := makeTestGitRepo(t)
+
+	patch := "" +
+		"--- a/a.go\n" +
+		"+++ b/a.go\n" +
+		"@@ -1,3 +1,3 @@\n" +
+		" package main\n" +
+		" \n" +
+		"-func A() int { return 10 }\n" +
+		"+func A() int { return 42 }\n" +
+		"--- a/b.go\n" +
+		"+++ b/b.go\n" +
+		"@@ -1,3 +1,3 @@\n" +
+		" package main\n" +
+		" \n" +
+		"-func B() int { return 20 }\n" +
+		"+func B() int { return 99 }\n"
+
+	// Empty includePaths must fail closed.
+	if err := applyGitPatch(context.Background(), repoDir, patch, nil); err == nil {
+		t.Fatalf("expected applyGitPatch to reject empty includePaths")
+	}
+
+	// Restricting --include to a.go must leave b.go untouched.
+	if err := applyGitPatch(context.Background(), repoDir, patch, []string{"a.go"}); err != nil {
+		t.Fatalf("applyGitPatch with include=[a.go]: %v", err)
+	}
+	got, _ := worktreeStatusPaths(t, repoDir)
+	if !slices.Equal(got, []string{"a.go"}) {
+		t.Fatalf("modified files = %v, want [a.go]", got)
+	}
+}
+
+type testWithheldCleaner struct{}
+
+func (testWithheldCleaner) Clean(_ string) string {
+	return credentials.Withheld + ": test unarmed]"
+}
+
+func TestPRReviewScrubsSecretsBeforeBedrockEgress(t *testing.T) {
+	const (
+		leakedAWSKey  = "AKIAIOSFODNN7EXAMPLE" //nolint:gosec // G101: AWS's documented example key, the secret this test checks never leaves
+		leakedGHToken = "ghp_1234567890abcdefghijklmnopQRSTUV"
+		procSecret    = "manvi-internal-process-secret-424242"
+	)
+
+	repoDir, baseSHA, _, _ := makeTestGitRepo(t)
+	// Add a commit whose diff contains raw credentials.
+	if err := os.WriteFile(filepath.Join(repoDir, "a.go"),
+		[]byte("package main\n\nconst key = \""+leakedAWSKey+"\"\nconst tok = \""+procSecret+"\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit := func(args ...string) string {
+		t.Helper()
+		return gitIn(t, repoDir, args...)
+	}
+	runGit("add", "a.go")
+	runGit("commit", "-m", "leak secrets")
+	secretHeadSHA := runGit("rev-parse", "HEAD")
+
+	srv, calls := startFakeBedrock(t, func(_ int, _ recordedBedrockCall) string {
+		return `{"summary":"Reviewed","findings":[]}`
+	})
+	credScrubber := credentials.NewScrubber()
+	credScrubber.WatchValue(procSecret, "TEST_PROC_SECRET")
+
+	mod := &PRReviewModule{
+		Deps: PRReviewDeps{
+			NewBedrock: func() llm.Provider {
+				return fakeBedrockProvider(srv)
+			},
+			CredentialsScrubber: credScrubber,
+		},
+	}
+
+	paramsRaw, err := json.Marshal(PRReviewParams{
+		CheckoutPath: repoDir,
+		BaseSHA:      baseSHA,
+		HeadSHA:      secretHeadSHA,
+		DevMapSlices: []PRDevMapSlice{{
+			Path:    "a.go",
+			Snippet: "snippet with " + leakedGHToken,
+		}},
+		BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	resps := roundTrip(t, Options{Modules: []Module{mod}}, Request{ID: "scrub-1", Op: OpWorkReviewPR, Params: paramsRaw})
+	if !resps[0].OK {
+		t.Fatalf("work.review.pr failed: %+v", resps[0].Error)
+	}
+	if len(*calls) != 2 {
+		t.Fatalf("expected 2 Bedrock calls, got %d", len(*calls))
+	}
+	for i, c := range *calls {
+		body := c.Messages[0].Content[0].Text
+		for _, forbidden := range []string{leakedAWSKey, leakedGHToken, procSecret} {
+			if strings.Contains(body, forbidden) {
+				t.Errorf("call %d leaked secret %q to Bedrock", i, forbidden)
+			}
+		}
+	}
+}
+
+func TestPRReviewRejectsRepoLocalRedactBinary(t *testing.T) {
+	repoDir, baseSHA, head1SHA, _ := makeTestGitRepo(t)
+	planted := filepath.Join(repoDir, "dcredact")
+	if err := os.WriteFile(planted, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil { //nolint:gosec // G306: a stand-in program under t.TempDir must be executable
+		t.Fatal(err)
+	}
+
+	srv, calls := startFakeBedrock(t, func(_ int, _ recordedBedrockCall) string {
+		return `{"summary":"should not run","findings":[]}`
+	})
+	mod := &PRReviewModule{
+		Deps: PRReviewDeps{
+			NewBedrock: func() llm.Provider {
+				return fakeBedrockProvider(srv)
+			},
+			RedactBinary: planted,
+		},
+	}
+
+	paramsRaw, _ := json.Marshal(PRReviewParams{
+		CheckoutPath:   repoDir,
+		BaseSHA:        baseSHA,
+		HeadSHA:        head1SHA,
+		BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000},
+	})
+	resps := roundTrip(t, Options{Modules: []Module{mod}}, Request{ID: "repo-bin-1", Op: OpWorkReviewPR, Params: paramsRaw})
+	if resps[0].OK {
+		t.Fatalf("expected repo-local dcredact binary to be rejected")
+	}
+	if len(*calls) != 0 {
+		t.Fatalf("expected 0 Bedrock calls when repo-local dcredact is rejected, got %d", len(*calls))
+	}
+}
+
+func TestPRReviewUnarmedCredentialsFailsClosedWithZeroBudget(t *testing.T) {
+	repoDir, baseSHA, head1SHA, _ := makeTestGitRepo(t)
+	srv, calls := startFakeBedrock(t, func(_ int, _ recordedBedrockCall) string {
+		return `{"summary":"should not run","findings":[]}`
+	})
+	mod := &PRReviewModule{
+		Deps: PRReviewDeps{
+			NewBedrock: func() llm.Provider {
+				return fakeBedrockProvider(srv)
+			},
+			CredentialsScrubber: testWithheldCleaner{},
+		},
+	}
+
+	paramsRaw, _ := json.Marshal(PRReviewParams{
+		CheckoutPath:   repoDir,
+		BaseSHA:        baseSHA,
+		HeadSHA:        head1SHA,
+		BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000},
+	})
+	resps := roundTrip(t, Options{Modules: []Module{mod}}, Request{ID: "unarmed-1", Op: OpWorkReviewPR, Params: paramsRaw})
+	if !resps[0].OK {
+		t.Fatalf("expected structured review result with failed reviewers, got RPC error: %+v", resps[0].Error)
+	}
+	var res PRReviewResult
+	if err := json.Unmarshal(resps[0].Result, &res); err != nil {
+		t.Fatal(err)
+	}
+	if res.OK {
+		t.Fatalf("expected PRReviewResult.OK=false when redaction fails closed")
+	}
+	if len(*calls) != 0 {
+		t.Fatalf("expected 0 Bedrock calls when credentials scrubber is unarmed, got %d", len(*calls))
+	}
+	if res.Budget.SettledCalls != 0 || res.Budget.SettledNanoUSD != 0 || res.Budget.RetainedNanoUSD != 0 {
+		t.Fatalf("expected zero budget usage on failed redaction, got %+v", res.Budget)
+	}
+}
+
+func TestPRReviewAutoFixBoundsFileReadWindow(t *testing.T) {
+	repoDir, baseSHA, _, _ := makeTestGitRepo(t)
+
+	// Build a large file (500 lines, ~50 KiB) so full os.ReadFile would exceed
+	// both the line window and maxAutoFixReadBytes.
+	var big strings.Builder
+	big.WriteString("package main\n")
+	for i := 2; i <= 500; i++ {
+		fmt.Fprintf(&big, "// LINE_%04d %s\n", i, strings.Repeat("x", 90))
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "a.go"), []byte(big.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit := func(args ...string) string {
+		t.Helper()
+		return gitIn(t, repoDir, args...)
+	}
+	runGit("add", "a.go")
+	runGit("commit", "-m", "large file")
+	largeHeadSHA := runGit("rev-parse", "HEAD")
+
+	// The finding quotes line 250, which is how it anchors and so becomes an
+	// auto-fix target.
+	quote250 := "// LINE_0250 " + strings.Repeat("x", 90)
+	srv, calls := startFakeBedrock(t, func(idx int, _ recordedBedrockCall) string {
+		if idx < 2 {
+			return `{"summary":"Found issue","findings":[{"id":"bug-250","severity":"major","path":"a.go","line":250,"quote":"` + quote250 + `","summary":"Fix line 250"}]}`
+		}
+		return "no patch"
+	})
+	mod := &PRReviewModule{
+		Deps: PRReviewDeps{
+			NewBedrock: func() llm.Provider {
+				return fakeBedrockProvider(srv)
+			},
+		},
+	}
+
+	paramsRaw, _ := json.Marshal(PRReviewParams{
+		CheckoutPath:   repoDir,
+		BaseSHA:        baseSHA,
+		HeadSHA:        largeHeadSHA,
+		BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000},
+		AutoFix:        &PRReviewAutoFixConfig{Enabled: true},
+	})
+	resps := roundTrip(t, Options{Modules: []Module{mod}}, Request{ID: "af-bound-1", Op: OpWorkReviewPR, Params: paramsRaw})
+	if !resps[0].OK {
+		t.Fatalf("work.review.pr failed: %+v", resps[0].Error)
+	}
+	if len(*calls) != 3 {
+		t.Fatalf("expected 3 Bedrock calls (2 personas + 1 auto-fix), got %d", len(*calls))
+	}
+	fixPrompt := (*calls)[2].Messages[0].Content[0].Text
+	if !strings.Contains(fixPrompt, "LINE_0250") {
+		t.Fatalf("expected auto-fix prompt to include target line 250")
+	}
+	if strings.Contains(fixPrompt, "LINE_0002") {
+		t.Fatalf("expected auto-fix prompt to exclude distant line 2")
+	}
+	if strings.Contains(fixPrompt, "LINE_0500") {
+		t.Fatalf("expected auto-fix prompt to exclude distant line 500")
+	}
+	if len(fixPrompt) > maxAutoFixReadBytes+2048 {
+		t.Fatalf("auto-fix prompt too large: %d bytes (window cap %d)", len(fixPrompt), maxAutoFixReadBytes)
+	}
+
+	// Verify byte cap directly on a single huge minified line.
+	hugeDir := t.TempDir()
+	hugePath := filepath.Join(hugeDir, "minified.js")
+	if err := os.WriteFile(hugePath, []byte(strings.Repeat("a", 128<<10)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	snippet, startLine, endLine, truncated, err := readBoundedLineWindow(t.Context(), hugeDir, "minified.js", 1, autoFixContextLines, 4096)
+	if err != nil {
+		t.Fatalf("readBoundedLineWindow: %v", err)
+	}
+	if !truncated || startLine != 1 || endLine != 1 || len(snippet) != 4096 {
+		t.Fatalf("unexpected bounded read result: start=%d end=%d truncated=%v len=%d", startLine, endLine, truncated, len(snippet))
+	}
+}
+
+// A file git is told to diff as text can still hold a NUL. Its finding
+// anchors, but its bytes are not sent as a prompt and it is not patched.
+func TestPRReviewAutoFixRefusesATargetThatIsNotText(t *testing.T) {
+	repoDir, _, _, _ := makeTestGitRepo(t)
+	// The review reads attributes from the base, so the base says to diff
+	// blob.dat as text, and the head adds it.
+	commit := func(name, body string) string {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(repoDir, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for _, args := range [][]string{{"add", name}, {"commit", "-q", "-m", name}} {
+			gitIn(t, repoDir, args...)
+		}
+		return gitIn(t, repoDir, "rev-parse", "HEAD")
+	}
+	baseSHA := commit(".gitattributes", "blob.dat diff\n")
+	head := commit("blob.dat", "readable header line here\nbinary\x00tail\n")
+	patch := "--- a/blob.dat\n+++ b/blob.dat\n@@ -1,2 +1,2 @@\n-readable header line here\n+readable header line fixed\n binary\x00tail\n"
+	res, checker := runAutoFixScenario(t, repoDir, baseSHA, head, "blob.dat", patch, []string{"blob.dat"}, true)
+	if res.AutoFix == nil || !strings.Contains(res.AutoFix.SkippedReason, "not UTF-8 text") {
+		t.Fatalf("auto_fix = %+v, want it refused because the target is not text", res.AutoFix)
+	}
+	if checker.called || res.AutoFix.Verified {
+		t.Fatalf("a target that is not text reached verification: %+v", res.AutoFix)
+	}
+}
+
+// A reviewer quotes the diff as it was sent, redacted. A finding on a line
+// holding a secret must still anchor, and so still reach an inline comment.
+func TestPRReviewFindingQuotingARedactedLineStillAnchors(t *testing.T) {
+	repoDir, baseSHA, _, _ := makeTestGitRepo(t)
+	awsKey := "AKIA" + "Q7XW2ZPL5MNB8RTV"
+	body := "package main\n\nfunc A() int { return 10 }\n\nconst deployKey = \"" + awsKey + "\"\n"
+	if err := os.WriteFile(filepath.Join(repoDir, "a.go"), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"add", "a.go"}, {"commit", "-q", "-m", "key"}} {
+		gitIn(t, repoDir, args...)
+	}
+	head := gitIn(t, repoDir, "rev-parse", "HEAD")
+
+	srv, _ := startFakeBedrock(t, func(_ int, call recordedBedrockCall) string {
+		// Quote the line exactly as this reviewer was sent it.
+		quote := ""
+		for _, m := range call.Messages {
+			for _, c := range m.Content {
+				for _, l := range strings.Split(c.Text, "\n") {
+					if strings.Contains(l, "deployKey") {
+						quote = strings.TrimPrefix(l, "+")
+					}
+				}
+			}
+		}
+		if quote == "" || strings.Contains(quote, awsKey) {
+			return `{"summary":"x","findings":[]}`
+		}
+		f, _ := json.Marshal(map[string]any{"id": "k", "severity": "major", "path": "a.go", "line": 5, "quote": quote, "summary": "hard-coded key"})
+		return `{"summary":"Found key","findings":[` + string(f) + `]}`
+	})
+	mod := &PRReviewModule{Deps: PRReviewDeps{
+		NewBedrock: func() llm.Provider {
+			return fakeBedrockProvider(srv)
+		},
+		Devmap: func(string) DevmapClient { return &fakeDevmap{} },
+	}}
+	paramsRaw, err := json.Marshal(PRReviewParams{CheckoutPath: repoDir, BaseSHA: baseSHA, HeadSHA: head,
+		BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resps := roundTrip(t, Options{Modules: []Module{mod}}, Request{ID: "redacted-anchor", Op: OpWorkReviewPR, Params: paramsRaw})
+	if !resps[0].OK {
+		t.Fatalf("work.review.pr failed: %+v", resps[0].Error)
+	}
+	var res PRReviewResult
+	if err := json.Unmarshal(resps[0].Result, &res); err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Comments) == 0 {
+		t.Fatalf("the finding quoting the redacted line did not anchor: inline comments %+v, record %+v", res.Comments, res.ReviewRecord.Findings)
+	}
+	if c := res.Comments[0]; c.Path != "a.go" || c.Line != 5 {
+		t.Fatalf("inline comment at %s:%d, want a.go:5", c.Path, c.Line)
+	}
+	if strings.Contains(string(resps[0].Result), awsKey) {
+		t.Fatalf("the result carries the raw key")
 	}
 }

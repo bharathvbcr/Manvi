@@ -72,7 +72,7 @@ that needed MANVI to run would stop being a building block.
 | | DevCouncil | MANVI | Waylode |
 |---|---|---|
 | **Is** | A set of components and modules, each answering one question well | The harness that wraps them into a working agent | A host that selects Manvi and DevCouncil modules for their jobs |
-| **Ships** | Standalone binaries and crates, one contract each | One static Go binary, plus `manvi serve` | Desktop app that vendors selected crates and runs `manvi serve` |
+| **Ships** | Standalone binaries and crates, one contract each | One self-contained Go binary (macOS/Linux releases link Gusset via cgo, static via musl on Linux; Windows builds `CGO_ENABLED=0` without Gusset), plus `manvi serve` | Desktop app that vendors selected crates and runs `manvi serve` |
 | **Owns** | Code intelligence, task/lease state, verification, search — and the planning council as it lands | Turn loop, provider seam, policy ladder, grants, session log, TUI, tool suite | Git UI, ledger, worktrees, and the surfaces that present Manvi/DevCouncil results |
 | **Consumed by** | MANVI, Waylode, and anything else that speaks JSON on stdio or links a crate | IDEs, editors, host applications, CI | Operators of the desktop app |
 | **Depends on** | Nothing in MANVI | DevCouncil's pure-Go `backend/go_orchestrator` module (`policy`, `gate`, `grants`, `flags`, `repomap`, `dc/*` clients), the Gusset policy archive, and every Rust DevCouncil component over the JSON/stdio process boundary | Selected modules only — not the whole suite |
@@ -129,7 +129,7 @@ consumer be written once against the contract instead of against a build.
 MANVI's reason to exist is that a set of good components is not a thing you can
 run. Somebody has to drive a turn, decide whether a write is allowed, keep the
 model's view of history honest, and hand results back. That is the harness, and
-because it is a single static Go binary (`CGO_ENABLED=0`) whose only external
+because it is a self-contained Go binary (macOS and Linux release binaries link the Gusset policy archive via cgo, statically via musl on Linux; only the Windows release binary and the `verify.sh` pure-Go check build with `CGO_ENABLED=0`) whose only external
 contract is `fork`/`exec` plus line-delimited JSON, it embeds into other
 applications without dragging an interpreter, a shared library, or a package
 manager behind it.
@@ -348,12 +348,14 @@ Ask in order. The first *yes* decides it.
 grammars takes minutes; the Go module builds in seconds. A component that changes
 weekly and does no heavy lifting belongs in Go even when Rust would work.
 
-**Constraint on the Go side: one archive.** Shipped builds link exactly one
-Rust staticlib, the Gusset umbrella, because policy matching runs on its dc-glob
-engine (amended 2026-09-28; it used to be `CGO_ENABLED=0` for every shipped
-build). Linux releases stay a single static binary by linking against musl;
-cross-compilation is gone, so each target builds on its own runner. The Go
-module itself is still gated `CGO_ENABLED=0` in `verify.sh`. A Go component needing
+**Constraint on the Go side: one archive.** Shipped macOS and Linux release builds link
+exactly one Rust staticlib via cgo, the Gusset umbrella, because policy matching
+runs on its dc-glob engine (amended 2026-09-28; previously every shipped build used
+`CGO_ENABLED=0`). Linux releases stay a single static binary by linking against
+musl; only the Windows release binary builds with `CGO_ENABLED=0` and no Gusset
+engine (see [`RELEASING.md`](RELEASING.md)). Cross-compilation is gone for cgo
+targets, so each target builds on its own runner. The Go module itself is still
+gated `CGO_ENABLED=0` in `verify.sh`. A Go component needing
 SQLite would therefore need a pure-Go driver, which is a large third-party
 dependency in a module that today has **zero**. That pushes anything touching the
 store to Rust, on dependency grounds rather than speed.
@@ -489,12 +491,14 @@ wrong. DevCouncil's capabilities stay **inside DevCouncil** as components. MANVI
 wraps them; it gains no subsystem it does not already own.
 
 **The `dc-*` crates are DevCouncil's, not MANVI's.** They were authored here and
-ported there, but authorship is history, not ownership. They are edited in
-DevCouncil now; MANVI's `crates/` copy is a development convenience. Note that
-only the *sources* are duplicated — nothing in MANVI links, so the deployed
+ported there, but authorship is history, not ownership. Canonical sources live in
+DevCouncil (`../DevCouncil/rust/dc-*`); MANVI's `crates/dc-*` entries are
+**symlinks** into that sibling checkout (see [`crates/README.md`](../crates/README.md)),
+not duplicated source files. Nothing in MANVI links Rust DevCouncil crates (only
+the Gusset archive is linked into macOS and Linux releases), so the deployed
 arrangement is already correct: one set of component binaries, one harness wrapping
-them. Waylode vendors selected crates from DevCouncil rather than from this
-mirror.
+them. Waylode vendors selected crates directly from DevCouncil rather than through
+these symlinks.
 
 **MANVI's `mcp/` being a client is correct, not a gap.** An earlier assessment
 called it a structural problem that MANVI has no MCP *server*. Under this
@@ -589,10 +593,12 @@ they drift.
 - **A contract change is a breaking change** for every consumer, not only MANVI.
   Version the payload — `dcverify` carries `schema_version`, `devmap` a store
   `user_version` — and fail closed on an unknown one rather than guessing.
-- **The `dc-*` crate sources currently exist in both repositories.** DevCouncil
-  is the component home and therefore upstream; MANVI's `crates/` copy is a
-  development convenience that lets the harness be built and tested without a
-  DevCouncil checkout. It is a duplication with a known end: when DevCouncil's
-  components are installed as a matter of course, MANVI's copy should go, and
-  `toolBinary`'s step 3 becomes the only thing that needs it. Until then, edit in
-  DevCouncil and mirror.
+- **The `crates/dc-*` entries are symlinks into DevCouncil, not copies.**
+  DevCouncil (`../DevCouncil/rust/dc-*`) is the sole canonical home of the
+  `dc-*` crate sources. MANVI's `crates/` workspace symlinks each member into
+  the sibling DevCouncil checkout so `cargo build --manifest-path crates/Cargo.toml`
+  and `./verify.sh` work in a sibling checkout without duplicating or mirroring
+  crate sources (see [`crates/README.md`](../crates/README.md)). Only workspace-level
+  metadata in `crates/Cargo.toml` is maintained here and verified against the
+  pinned DevCouncil commit by `TestCratePinsMatchDevCouncil`. Edit crate sources
+  in DevCouncil, never by committing copies on the Manvi side.

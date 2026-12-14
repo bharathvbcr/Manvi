@@ -1,0 +1,9 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "Unified tool-call admission, repeat/circling accounting, and fail-closed policy recording across top-level and `devcouncil_batch` inner calls (`manvi/agent`), and added a per-turn container failure circuit breaker (`containerBreaker`) that counts consecutive container failures (both zero-run invalid/refused batches and failing batches after inner lookups), marks no-progress and circling, charges `StallCost`, escalates reasoning effort, and trips after `NoProgressLimit` failures to steer the model back to direct lookups.",
+  "pr": 411
+}

@@ -91,13 +91,13 @@ func (m WorkbenchModule) Configure(r *Router) error {
 	}
 	if m.LegacyCRUDProxy {
 		for _, method := range legacyWorkbenchCRUDMethods {
-			if err := r.Register("work."+method, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
+			if err := RegisterTypedRaw[json.RawMessage, json.RawMessage](r, "work."+method, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
 				result, err := m.Client.Workbench(ctx, method, raw)
 				if err != nil {
 					return nil, workbenchHostError("workbench", err)
 				}
 				return result, nil
-			}); err != nil {
+			}, WithPassthrough("dc-store"), WithDeprecated()); err != nil {
 				return err
 			}
 		}
@@ -116,35 +116,33 @@ func (m WorkbenchModule) Configure(r *Router) error {
 			"mavi_session",
 			"mavi_fingerprint",
 		}
-		if err := r.Register(OpBudgetRegister, func(_ context.Context, raw json.RawMessage) (any, *Error) {
+		if err := RegisterTypedRaw[BudgetRegisterParams, BudgetGroupStatus](r, OpBudgetRegister, func(_ context.Context, raw json.RawMessage) (any, *Error) {
 			return m.Managed.BudgetRegister(raw)
 		}); err != nil {
 			return err
 		}
-		if err := r.Register(OpBudgetStatus, func(_ context.Context, raw json.RawMessage) (any, *Error) {
+		if err := RegisterTypedRaw[BudgetStatusParams, BudgetGroupStatus](r, OpBudgetStatus, func(_ context.Context, raw json.RawMessage) (any, *Error) {
 			return m.Managed.BudgetStatus(raw)
 		}); err != nil {
 			return err
 		}
-		if err := r.Register(OpBudgetRecord, func(_ context.Context, raw json.RawMessage) (any, *Error) {
+		if err := RegisterTypedRaw[BudgetRecordParams, BudgetGroupStatus](r, OpBudgetRecord, func(_ context.Context, raw json.RawMessage) (any, *Error) {
 			return m.Managed.BudgetRecord(raw)
 		}); err != nil {
 			return err
 		}
-		if err := r.Register(OpBudgetRelease, func(_ context.Context, raw json.RawMessage) (any, *Error) {
+		if err := RegisterTypedRaw[BudgetReleaseParams, okResult](r, OpBudgetRelease, func(_ context.Context, raw json.RawMessage) (any, *Error) {
 			if err := m.Managed.BudgetRelease(raw); err != nil {
 				return nil, err
 			}
-			return struct {
-				OK bool `json:"ok"`
-			}{true}, nil
-		}); err != nil {
+			return okResult{OK: true}, nil
+		}, WithResultName("OKResult")); err != nil {
 			return err
 		}
 		if err := registerMaviOps(r, m.Managed); err != nil {
 			return err
 		}
-		if err := r.Register("work.runs.managed.prepare", func(ctx context.Context, raw json.RawMessage) (any, *Error) {
+		if err := RegisterTypedRaw[ManagedPrepareParams, ManagedPrepared](r, "work.runs.managed.prepare", func(ctx context.Context, raw json.RawMessage) (any, *Error) {
 			result, err := m.Managed.Prepare(ctx, raw)
 			if err != nil {
 				return nil, workbenchHostError("managed preparation", err)
@@ -153,41 +151,41 @@ func (m WorkbenchModule) Configure(r *Router) error {
 		}); err != nil {
 			return err
 		}
-		if err := r.Register("work.runs.managed.activate", func(ctx context.Context, raw json.RawMessage) (any, *Error) {
+		if err := RegisterTypedRaw[managedActivateParams, json.RawMessage](r, "work.runs.managed.activate", func(ctx context.Context, raw json.RawMessage) (any, *Error) {
 			result, err := m.Managed.Activate(ctx, raw)
 			if err != nil {
 				return nil, workbenchHostError("managed activation", err)
 			}
 			return result, nil
-		}); err != nil {
+		}, WithParamsName("ManagedActivateParams"), WithResultName("RawJSON")); err != nil {
 			return err
 		}
-		if err := r.Register("work.runs.managed.stop", func(_ context.Context, raw json.RawMessage) (any, *Error) {
+		if err := RegisterTypedRaw[managedStopParams, okResult](r, "work.runs.managed.stop", func(_ context.Context, raw json.RawMessage) (any, *Error) {
 			if err := m.Managed.Stop(raw); err != nil {
 				return nil, workbenchHostError("managed stop", err)
 			}
 			return okResult{OK: true}, nil
-		}); err != nil {
+		}, WithParamsName("ManagedStopParams"), WithResultName("OKResult")); err != nil {
 			return err
 		}
-		if err := r.Register(opManagedWake, func(_ context.Context, raw json.RawMessage) (any, *Error) {
+		if err := RegisterTypedRaw[managedWakeParams, okResult](r, opManagedWake, func(_ context.Context, raw json.RawMessage) (any, *Error) {
 			if err := m.Managed.Wake(raw); err != nil {
 				return nil, workbenchHostError("managed wake", err)
 			}
 			return okResult{OK: true}, nil
-		}); err != nil {
+		}, WithParamsName("ManagedWakeParams"), WithResultName("OKResult")); err != nil {
 			return err
 		}
-		if err := r.Register(opManagedFollow, func(_ context.Context, raw json.RawMessage) (any, *Error) {
+		if err := RegisterTypedRaw[managedFollowParams, followResult](r, opManagedFollow, func(_ context.Context, raw json.RawMessage) (any, *Error) {
 			result, err := m.Managed.Follow(raw)
 			if err != nil {
 				return nil, workbenchHostError("managed follow", err)
 			}
 			return result, nil
-		}); err != nil {
+		}, WithParamsName("ManagedFollowParams"), WithResultName("ManagedFollowResult")); err != nil {
 			return err
 		}
-		if err := r.Register(opManagedContinue, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
+		if err := RegisterTypedRaw[ManagedContinueParams, ManagedContinueResult](r, opManagedContinue, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
 			result, err := m.Managed.Continue(ctx, raw)
 			if err != nil {
 				return nil, workbenchHostError("managed continue", err)
@@ -197,7 +195,7 @@ func (m WorkbenchModule) Configure(r *Router) error {
 			return err
 		}
 	}
-	if err := r.Register(OpTasksSuggest, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
+	if err := RegisterTypedRaw[SuggestParams, SuggestResult](r, OpTasksSuggest, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
 		result, err := Suggest(ctx, m.Client, raw)
 		if err != nil {
 			return nil, workbenchHostError("task suggestion", err)
@@ -206,7 +204,7 @@ func (m WorkbenchModule) Configure(r *Router) error {
 	}); err != nil {
 		return err
 	}
-	if err := r.Register(OpTasksOrganize, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
+	if err := RegisterTypedRaw[OrganizeParams, OrganizeResult](r, OpTasksOrganize, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
 		result, err := Organize(ctx, m.Client, raw)
 		if err != nil {
 			return nil, workbenchHostError("organising the board", err)
@@ -216,18 +214,22 @@ func (m WorkbenchModule) Configure(r *Router) error {
 		return err
 	}
 	if m.Scan != nil {
-		for op, handler := range map[string]func(context.Context, json.RawMessage) (any, *Error){
-			OpScanGaps:   m.Scan.Start,
-			OpScanGet:    func(_ context.Context, raw json.RawMessage) (any, *Error) { return m.Scan.Get(raw) },
-			OpScanCancel: func(_ context.Context, raw json.RawMessage) (any, *Error) { return m.Scan.Cancel(raw) },
-		} {
-			if err := r.Register(op, handler); err != nil {
-				return err
-			}
+		if err := RegisterTypedRaw[GapScanParams, ScanView](r, OpScanGaps, m.Scan.Start); err != nil {
+			return err
+		}
+		if err := RegisterTypedRaw[GapScanReadParams, ScanView](r, OpScanGet, func(_ context.Context, raw json.RawMessage) (any, *Error) {
+			return m.Scan.Get(raw)
+		}); err != nil {
+			return err
+		}
+		if err := RegisterTypedRaw[GapScanReadParams, ScanView](r, OpScanCancel, func(_ context.Context, raw json.RawMessage) (any, *Error) {
+			return m.Scan.Cancel(raw)
+		}); err != nil {
+			return err
 		}
 	}
 	if m.Verify != nil {
-		if err := r.Register(OpVerifyTask, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
+		if err := RegisterTypedRaw[VerifyTaskParams, VerifyResult](r, OpVerifyTask, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
 			result, err := m.Verify.Start(ctx, raw)
 			if err != nil {
 				return nil, workbenchHostError("verification", err)
@@ -236,7 +238,7 @@ func (m WorkbenchModule) Configure(r *Router) error {
 		}); err != nil {
 			return err
 		}
-		if err := r.Register(OpVerifyGet, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
+		if err := RegisterTypedRaw[VerifyGetParams, VerifyResult](r, OpVerifyGet, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
 			result, err := m.Verify.Get(ctx, raw)
 			if err != nil {
 				return nil, workbenchHostError("verification", err)
@@ -245,7 +247,7 @@ func (m WorkbenchModule) Configure(r *Router) error {
 		}); err != nil {
 			return err
 		}
-		if err := r.Register(OpVerifyCancel, func(_ context.Context, raw json.RawMessage) (any, *Error) {
+		if err := RegisterTypedRaw[VerifyCancelParams, VerifyCancelResult](r, OpVerifyCancel, func(_ context.Context, raw json.RawMessage) (any, *Error) {
 			result, err := m.Verify.Cancel(raw)
 			if err != nil {
 				return nil, workbenchHostError("verification", err)
@@ -260,7 +262,7 @@ func (m WorkbenchModule) Configure(r *Router) error {
 			configuration := *m.Configuration
 			configuration.Providers = append([]string(nil), m.Configuration.Providers...)
 			for _, op := range []string{"wake", "worker"} {
-				if err := r.Register("work.enhancements."+op, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
+				if err := RegisterTypedRaw[NoParams, AutomaticStatus](r, "work.enhancements."+op, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
 					if err := automaticInput(raw); err != nil {
 						return nil, &Error{Code: "invalid_input", Message: err.Error()}
 					}
@@ -276,7 +278,7 @@ func (m WorkbenchModule) Configure(r *Router) error {
 					return err
 				}
 			}
-			if err := r.Register(OpWorkRefine, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
+			if err := RegisterTypedRaw[refineRequest, RefineResult](r, OpWorkRefine, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
 				// The grounding lookups run in the repository the request names,
 				// never this process's working directory. A task record carries
 				// repository ids, not paths, so the host supplies the root.
@@ -299,10 +301,10 @@ func (m WorkbenchModule) Configure(r *Router) error {
 					return nil, workbenchHostError("refinement", err)
 				}
 				return result, nil
-			}); err != nil {
+			}, WithParamsName("RefineParams")); err != nil {
 				return err
 			}
-			if err := r.Register(OpWorkAssistComplete, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
+			if err := RegisterTypedRaw[AssistParams, AssistResult](r, OpWorkAssistComplete, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
 				params, refused := decodeAssistParams(raw)
 				if refused != nil {
 					return nil, refused
@@ -312,10 +314,10 @@ func (m WorkbenchModule) Configure(r *Router) error {
 					return nil, workbenchHostError("assist completion", err)
 				}
 				return result, nil
-			}); err != nil {
+			}, WithParamsName("AssistCompleteParams"), WithResultName("AssistCompleteResult")); err != nil {
 				return err
 			}
-			if err := r.Register("work.enhancements.configuration", func(_ context.Context, raw json.RawMessage) (any, *Error) {
+			if err := RegisterTypedRaw[NoParams, EnhancementConfiguration](r, "work.enhancements.configuration", func(_ context.Context, raw json.RawMessage) (any, *Error) {
 				if len(raw) == 0 {
 					raw = json.RawMessage(`{}`)
 				}
@@ -327,13 +329,13 @@ func (m WorkbenchModule) Configure(r *Router) error {
 				return err
 			}
 		}
-		return r.Register("work.enhancements.generate", func(ctx context.Context, raw json.RawMessage) (any, *Error) {
+		return RegisterTypedRaw[generationRequest, json.RawMessage](r, "work.enhancements.generate", func(ctx context.Context, raw json.RawMessage) (any, *Error) {
 			result, err := m.Runner.Generate(ctx, raw)
 			if err != nil {
 				return nil, workbenchHostError("enhancement", err)
 			}
 			return result, nil
-		})
+		}, WithParamsName("EnhancementGenerateParams"), WithResultName("RawJSON"))
 	}
 	return nil
 }

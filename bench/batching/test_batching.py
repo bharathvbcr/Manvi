@@ -40,6 +40,17 @@ class Parse(unittest.TestCase):
         m = rb.parse_stream([ev(kind="turn.usage", input_tokens=5, agent="child"), ev(kind="turn.usage", input_tokens=7)])
         self.assertEqual(m["input_tokens"], 7)
 
+    def test_counts_tool_result_is_error_and_ignores_non_errors_and_children(self):
+        lines = [
+            ev(kind="tool.result", text="ok"),
+            ev(kind="tool.result", text="ok", is_error=False),
+            ev(kind="tool.result", text="boom", is_error=True),
+            ev(kind="tool.result", text="child boom", is_error=True, agent="child"),
+            ev(kind="tool.result", text="boom 2", is_error=True),
+        ]
+        m = rb.parse_stream(lines)
+        self.assertEqual(m["tool_errors"], 2)
+
 
 class ParseMechanisms(unittest.TestCase):
     note = ("file contents\n\n[harness: 3 steps in a row each made a single lookup. Lookups that do not "
@@ -282,6 +293,29 @@ class Pairing(unittest.TestCase):
         self.assertEqual(len(rep["dropped_pairs"]), 2)
         d = rep["deltas"]["C-A"]["input_tokens"]
         self.assertEqual((d["mean"], d["negative"], d["n"]), (-200.0, 2, 2))
+
+    def test_analyze_reports_tool_errors_and_defaults_legacy_rows_to_zero(self):
+        rows = []
+        for rep in range(3):
+            # Arm A has tool_errors (2, 0, 1); Arm B has tool_errors (0, 0, 0);
+            # Arm C omits tool_errors entirely (legacy row format).
+            ra = self.row("t", rep, "A", 300)
+            ra["tool_errors"] = [2, 0, 1][rep]
+            rb_row = self.row("t", rep, "B", 200)
+            rb_row["tool_errors"] = 0
+            rc = self.row("t", rep, "C", 100)
+            rows.extend([ra, rb_row, rc])
+        rep = rb.analyze(rows)
+        self.assertEqual(rep["arms"]["A"]["tool_errors_total"], 3)
+        self.assertEqual(rep["arms"]["A"]["runs_with_tool_error"], 2)
+        self.assertAlmostEqual(rep["arms"]["A"]["tool_errors"]["mean"], 1.0)
+        self.assertEqual(rep["arms"]["B"]["tool_errors_total"], 0)
+        self.assertEqual(rep["arms"]["B"]["runs_with_tool_error"], 0)
+        self.assertEqual(rep["arms"]["C"]["tool_errors_total"], 0)
+        self.assertEqual(rep["arms"]["C"]["runs_with_tool_error"], 0)
+        self.assertAlmostEqual(rep["deltas"]["B-A"]["tool_errors"]["mean"], -1.0)
+        self.assertAlmostEqual(rep["deltas"]["C-A"]["tool_errors"]["mean"], -1.0)
+        self.assertAlmostEqual(rep["deltas"]["C-B"]["tool_errors"]["mean"], 0.0)
 
 
 if __name__ == "__main__":

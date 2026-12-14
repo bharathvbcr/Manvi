@@ -67,7 +67,8 @@ case "$cmd" in
     ;;
 
   sign)
-    file="${2:?usage: release-sign-macos.sh sign <file>}"
+    file="${2:?usage: release-sign-macos.sh sign <file> [env_var]}"
+    env_var="${3:-artifact}"
     test -s "$file" || { echo "no binary at $file" >&2; exit 1; }
     state="$(decide)"
     if [[ "$state" == unsigned ]]; then
@@ -75,7 +76,7 @@ case "$cmd" in
       mv "$file" "$renamed"
       echo "UNSIGNED: $renamed"
       if [[ -n "${GITHUB_ENV:-}" ]]; then
-        printf 'artifact=%s\n' "$(basename "$renamed")" >> "$GITHUB_ENV"
+        printf '%s=%s\n' "$env_var" "$(basename "$renamed")" >> "$GITHUB_ENV"
       fi
       exit 0
     fi
@@ -155,7 +156,11 @@ case "$cmd" in
     echo "notarized $(basename "$file") (submission $id)"
     # Signing rewrites the file. It must still start; darwin/amd64 runs
     # under Rosetta on the arm64 runner.
-    "$file" version >/dev/null
+    if [[ "$(basename "$file")" == manvi-desktop* ]]; then
+      "$file" probe >/dev/null
+    else
+      "$file" version >/dev/null
+    fi
     ;;
 
   *)

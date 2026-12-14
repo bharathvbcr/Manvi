@@ -30,7 +30,7 @@ name: verify
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'release/v*']
   pull_request:
   workflow_dispatch:
   # The opt-in gates below, once a day. Off-peak so a wedged fuzz run is not
@@ -884,3 +884,103 @@ jobs:
           path: ${{ runner.temp }}/step-times.tsv
           if-no-files-found: ignore
           retention-days: 14
+
+  # Nightly and on-demand downstream compatibility check against Manvi HEAD.
+  # Never runs on pull requests (latency budget); catches Waylode and Vani
+  # runtime regressions before release day and reports results in the summary.
+  consumer-compat:
+    name: downstream compatibility (Waylode & Vani)
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Dispatch and await Waylode and Vani compatibility checks
+        env:
+          CONSUMER_DISPATCH_TOKEN: ${{ secrets.MANVI_CONSUMER_DISPATCH_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_COMMIT: ${{ github.sha }}
+          MANVI_RUN_ID: ${{ github.run_id }}
+          MANVI_RUN_ATTEMPT: ${{ github.run_attempt }}
+          CONSUMER_GATE_TIMEOUT_SECONDS: "1800"
+        run: bash scripts/release-consumer-gate.sh
+
+  # Drift check against DevCouncil main. The gate job builds devmap and dcverify
+  # from the commit pinned in scripts/module-pins.txt; this job builds both
+  # binaries from DevCouncil's floating main branch and runs Manvi's live wire
+  # parity and devmap contract suites so breaking wire schema bumps in
+  # DevCouncil are caught before users install incompatible main binaries.
+  devcouncil-main-compat:
+    name: DevCouncil main contract parity
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CGO_ENABLED: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Module replacements
+        run: bash scripts/fetch-modules.sh
+
+      - name: Checkout DevCouncil main
+        run: |
+          git clone --depth 1 --branch main https://github.com/bharathvbcr/DevCouncil.git "${{ runner.temp }}/DevCouncil-main"
+          git -C "${{ runner.temp }}/DevCouncil-main" log -1 --format='DevCouncil main at %H (%cs): %s'
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: manvi/go.mod
+          cache: false
+
+      - name: Rust toolchain
+        run: |
+          . scripts/tool-versions.env
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
+          rustup default "$RUST_TOOLCHAIN"
+          rustc --version
+          cargo --version
+
+      - name: Restore DevCouncil main cargo cache
+        id: main-cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ${{ runner.temp }}/DevCouncil-main/rust/target
+          key: devcouncil-main-compat-ubuntu-latest-${{ hashFiles('scripts/tool-versions.env') }}
+          restore-keys: devcouncil-main-compat-ubuntu-latest-
+
+      - name: Build devmap and dcverify from DevCouncil main
+        id: build-main-bins
+        run: |
+          main_rust="${{ runner.temp }}/DevCouncil-main/rust"
+          (cd "$main_rust" && cargo build -p devmap-cli --bin devmap && cargo build -p dc-verify --bin dcverify)
+          test -x "$main_rust/target/debug/devmap"
+          test -x "$main_rust/target/debug/dcverify"
+          echo "MANVI_MAP_BINARY=$main_rust/target/debug/devmap" >> "$GITHUB_ENV"
+          echo "DCVERIFY_BIN=$main_rust/target/debug/dcverify" >> "$GITHUB_ENV"
+          "$main_rust/target/debug/devmap" --version
+          "$main_rust/target/debug/dcverify" health
+
+      - name: Save DevCouncil main cargo cache
+        if: ${{ !cancelled() && steps.build-main-bins.outcome == 'success' && steps.main-cargo-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ${{ runner.temp }}/DevCouncil-main/rust/target
+          key: devcouncil-main-compat-ubuntu-latest-${{ hashFiles('scripts/tool-versions.env') }}
+
+      - name: Run wire parity and live devmap contract tests
+        working-directory: manvi
+        run: |
+          go test -v -count=1 ./devcouncil -run '^(TestRigorWireParityDisallowUnknownFields|TestSplitDegradedAndRunRigorSurfaceASTAndBinaryDegradations|TestLiveDevmap)'

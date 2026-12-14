@@ -27,14 +27,26 @@ goes so that it reaches somebody who can answer it.
 ## What to include in a bug report
 
 `manvi --version`, your operating system, the model and provider you were using,
-and the output of `manvi doctor`. For a policy or gate question, the decision
-payload from the run report and the session log are usually the shortest path to
-an answer. Remove anything you would not want public before pasting it.
+and the output of `manvi doctor`. If you are reporting a regression in a pinned
+consumer (Waylode, Jarvis, or Vani), also include the consumer name, the last
+known good MANVI tag or commit, whether it blocks a consumer release, and which
+minor line(s) (`vX.Y`) need a backport. For a policy or gate question, the
+decision payload from the run report and the session log are usually the
+shortest path to an answer. Remove anything you would not want public before
+pasting it.
 
 ## Expectations
 
-There is no support contract and no response-time guarantee. This is a personal
-project, and a reply will be as fast as one person can make it. Security reports
-are read first.
+There is no formal support contract or SLA; this is a personal project, and
+replies are as fast as one maintainer can make them. Triage follows a clear
+priority order:
+
+1. **Security vulnerabilities** (reported privately via [SECURITY.md](SECURITY.md))
+   are read first and backported to both supported minor lines (`N` and `N-1`).
+2. **Consumer regressions and blockers** labelled `consumer-blocker` or
+   `regression` on supported `N` and `N-1` minor lines are exempt from stale
+   auto-closure ([`.github/workflows/stale.yml`](.github/workflows/stale.yml))
+   and prioritized for `backport/vX.Y` patch releases.
+3. **General defects and feature requests** are triaged on a best-effort basis.
 
 Do not report vulnerabilities in a public issue or a discussion.

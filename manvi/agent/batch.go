@@ -150,15 +150,15 @@ func decodeBatchItem(raw jsontext.Value) (batchItem, string) {
 	return batchItem{}, fmt.Sprintf(`invalid arguments for batch item: %v; put tool parameters inside "args"`, err)
 }
 
-func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, call tools.Call) tools.Result {
+func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, call tools.Call) (tools.Result, bool, error) {
 	var args struct {
 		Calls []jsontext.Value `json:"calls"`
 	}
 	if err := decodeStrictArgs(call.Arguments, &args); err != nil {
-		return tools.Errorf("bad arguments to %s: %v", tools.BatchToolName, err)
+		return tools.Errorf("bad arguments to %s: %v", tools.BatchToolName, err), false, nil
 	}
 	if len(args.Calls) == 0 || len(args.Calls) > tools.MaxBatchCalls {
-		return tools.Errorf("%s takes 1..%d calls, got %d", tools.BatchToolName, tools.MaxBatchCalls, len(args.Calls))
+		return tools.Errorf("%s takes 1..%d calls, got %d", tools.BatchToolName, tools.MaxBatchCalls, len(args.Calls)), false, nil
 	}
 
 	// Admission is serial and in order, because the repeat ledger and the
@@ -174,7 +174,7 @@ func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, cal
 			slot.refusal = refusal
 			continue
 		}
-		slot.refusal = l.admitBatchItem(slot)
+		slot.refusal = l.admitBatchItem(out, tally, slot)
 	}
 
 	// Run what was admitted, bounded. Only the handlers run concurrently;
@@ -231,6 +231,7 @@ func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, cal
 	remaining := min(maxBatchBytes, l.toolResultCapBytes())
 	var shown []func()
 	succeeded := 0
+	progressed := false
 	for i, slot := range slots {
 		fmt.Fprintf(&text, "\n## [%d] %s", i+1, slot.item.Tool)
 		if slot.refusal != "" {
@@ -239,9 +240,11 @@ func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, cal
 		}
 		if slot.ran {
 			out.ToolCalls++
-			l.account(out, tally, slot.item.Tool, []byte(slot.item.Args), slot.result)
-			if err := l.recordPolicy(out, slot.id, slot.item.Tool, slot.result); err != nil {
-				return tools.Errorf("recording batch call %d: %v", i+1, err)
+			if l.account(out, tally, slot.item.Tool, []byte(slot.item.Args), slot.result) {
+				progressed = true
+			}
+			if err := l.recordCallOutcome(out, scopeBatchInner, slot.id, slot.item.Tool, slot.result); err != nil {
+				return tools.Result{}, progressed, fmt.Errorf("recording batch call %d: %w", i+1, err)
 			}
 		}
 		if slot.result.IsError {
@@ -268,7 +271,7 @@ func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, cal
 			}
 		}
 	}
-	return res
+	return res, progressed, nil
 }
 
 // singleLookup reports whether a step's calls are one lookup: one batchable
@@ -292,12 +295,12 @@ func (l *Loop) singleLookup(calls []llm.ToolCallBlock) bool {
 }
 
 // admitBatchItem returns why one inner call may not run, or "" when it may.
-func (l *Loop) admitBatchItem(slot *batchSlot) string {
-	args, refusal := l.admitInner("a batch", slot.item.Tool, slot.item.Args)
-	if refusal != "" {
+func (l *Loop) admitBatchItem(out *Outcome, tally *stepTally, slot *batchSlot) string {
+	args, refusal, ok := l.admitCall(out, tally, scopeBatchInner, "a batch", slot.item.Tool, []byte(slot.item.Args))
+	if !ok {
 		return refusal
 	}
-	slot.item.Args = args
+	slot.item.Args = jsontext.Value(args)
 	if slot.item.MaxLines < 0 || slot.item.MaxLines > maxBatchLines {
 		return fmt.Sprintf("max_lines must be in 1..%d", maxBatchLines)
 	}
@@ -318,58 +321,11 @@ func (l *Loop) admitBatchItem(slot *batchSlot) string {
 	return ""
 }
 
-// admitInner is the admission every call made inside a batch passes: a tool the
-// registry has, offered this step, a read-only lookup, not a batch itself, and
-// within the repeat ledger a top-level call is counted in. where names the
-// container in the refusal ("a batch"). It returns the arguments to run with
-// (an absent object becomes {}) and the refusal, "" when the call may run.
+// admitInner delegates to the unified admitCall gate for direct unit tests
+// that inspect inner-call admission without a full step tally.
 func (l *Loop) admitInner(where, name string, args jsontext.Value) (jsontext.Value, string) {
-	switch {
-	case name == "":
-		return args, "a call needs a tool name"
-	case name == tools.BatchToolName:
-		return args, fmt.Sprintf("%s cannot contain a batch", where)
-	case !l.tools.Has(name):
-		// A model that read a short name somewhere sends it here; saying "not
-		// batchable" sent it off to make every lookup on its own.
-		if full := "devcouncil_" + name; l.tools.Batchable(full) && l.allows(full) {
-			return args, fmt.Sprintf("no tool is named %s; the lookup is %s", boundField(name), full)
-		}
-		return args, fmt.Sprintf("no tool is named %s", boundField(name))
-	case !l.tools.Batchable(name):
-		return args, fmt.Sprintf("%s cannot run inside %s: only read-only lookups can. Call it on its own.", boundField(name), where)
-	case !l.allows(name):
-		return args, l.notOfferedText(name)
-	}
-	trimmed := strings.TrimSpace(string(args))
-	if trimmed == "" {
-		args = jsontext.Value("{}")
-	} else {
-		if trimmed[0] == '"' {
-			var inner string
-			if err := json.Unmarshal([]byte(trimmed), &inner); err != nil {
-				return args, l.formatNonObjectArgsRefusal(name)
-			}
-			trimmed = strings.TrimSpace(inner)
-		}
-		v := jsontext.Value(trimmed)
-		if !v.IsValid() || v.Kind() != '{' {
-			return args, l.formatNonObjectArgsRefusal(name)
-		}
-		args = v
-	}
-	if schema, ok := l.tools.Schema(name); ok {
-		if refusal := validateInnerArgs(name, schema, args); refusal != "" {
-			return args, refusal
-		}
-	}
-	// The same ledger a top-level call is counted in, so a container is not a
-	// way round the repeat refusal.
-	if repeat := l.repeats.seen(name, []byte(args)); repeat > RepeatLimit {
-		return args, fmt.Sprintf("this exact call to %s was already made %d times since the last "+
-			"workspace change with the same arguments, so it was not run again", name, repeat-1)
-	}
-	return args, ""
+	normalized, refusal, _ := l.admitCall(nil, nil, scopeBatchInner, where, name, []byte(args))
+	return jsontext.Value(normalized), refusal
 }
 
 func (l *Loop) formatNonObjectArgsRefusal(name string) string {

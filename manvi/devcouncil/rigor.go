@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -78,43 +77,32 @@ type Substance struct {
 	Files            []FileSubstance `json:"files"`
 }
 
-// rigorResult is what the verifier returns.
-type rigorResult struct {
-	OK                    bool          `json:"ok"`
-	Error                 string        `json:"error"`
-	SchemaVersion         *int          `json:"schema_version,omitempty"`
-	Files                 int           `json:"files"`
-	StubASTParsedFiles    int           `json:"stub_ast_parsed_files"`
-	RunnerHijackChecked   bool          `json:"runner_hijack_checked"`
-	LeanTCBChecked        bool          `json:"lean_tcb_checked"`
-	InScope               []string      `json:"in_scope"`
-	Orphans               []string      `json:"orphans"`
-	UntouchedPlanned      []string      `json:"untouched_planned"`
-	Findings              []Finding     `json:"findings"`
-	CoverageUnmeasured    []string      `json:"coverage_unmeasured"`
-	CoverageGaps          []CoverageGap `json:"coverage_gaps"`
-	CoverageSkippedByType []string      `json:"coverage_skipped_by_type"`
-	Substance             *Substance    `json:"substance"`
-	StubASTDegraded       []string      `json:"stub_ast_degraded"`
+// BinaryScanDegradedEntry is a structured degradation record for a binary diff
+// path whose working-tree bytes could not be secret-scanned.
+type BinaryScanDegradedEntry struct {
+	Path   string `json:"path"`
+	Reason string `json:"reason"`
 }
 
-// BinaryScanSkippedMarker is what dcverify writes between a path and its
-// reason when the secret scan could not read a binary file. It mirrors
-// rust/dc-verify/src/bin/dcverify.rs (BINARY_SCAN_SKIPPED).
-const BinaryScanSkippedMarker = ": secret scan skipped ("
-
-// SplitDegraded separates StubASTDegraded into the files the stub checks read
-// with the weaker line checks and the binary files the secret scan could not
-// read.
-func SplitDegraded(entries []string) (stub, binaryScan []string) {
-	for _, entry := range entries {
-		if strings.Contains(entry, BinaryScanSkippedMarker) {
-			binaryScan = append(binaryScan, entry)
-		} else {
-			stub = append(stub, entry)
-		}
-	}
-	return stub, binaryScan
+// rigorResult is what the verifier returns.
+type rigorResult struct {
+	OK                    bool                      `json:"ok"`
+	Error                 string                    `json:"error"`
+	SchemaVersion         *int                      `json:"schema_version,omitempty"`
+	Files                 int                       `json:"files"`
+	StubASTParsedFiles    int                       `json:"stub_ast_parsed_files"`
+	RunnerHijackChecked   bool                      `json:"runner_hijack_checked"`
+	LeanTCBChecked        bool                      `json:"lean_tcb_checked"`
+	InScope               []string                  `json:"in_scope"`
+	Orphans               []string                  `json:"orphans"`
+	UntouchedPlanned      []string                  `json:"untouched_planned"`
+	Findings              []Finding                 `json:"findings"`
+	CoverageUnmeasured    []string                  `json:"coverage_unmeasured"`
+	CoverageGaps          []CoverageGap             `json:"coverage_gaps"`
+	CoverageSkippedByType []string                  `json:"coverage_skipped_by_type"`
+	Substance             *Substance                `json:"substance"`
+	StubASTDegraded       []string                  `json:"stub_ast_degraded"`
+	BinaryScanDegraded    []BinaryScanDegradedEntry `json:"binary_scan_degraded"`
 }
 
 // maxRigorOutput bounds the reply. Findings are one per added line at worst, so
@@ -278,6 +266,18 @@ func (c rigorClient) deadline(diff string) (time.Duration, *leanBound) {
 	return min(want, limit), &leanBound{files: files, importsPerFile: leanKernelMaxStaged}
 }
 
+// RigorLeanDeadline is the dcverify deadline Manvi allows for one diff when
+// the Lean kernel is on, and false when it is off. A caller that hands
+// DevCouncil's dcverify client to DevCouncil code (the PR gate's
+// verify.RunRange) sets the client's Timeout to it: left at zero, that client
+// budgets one Lean step plus 60s, and a check of several Lean files is killed
+// mid-sequence. With the kernel off the client's own default stands; Manvi's
+// shorter one is sized for a task's diff, not a pull request's.
+func RigorLeanDeadline(diff string) (time.Duration, bool) {
+	d, lean := rigorClient{}.deadline(diff)
+	return d, lean != nil
+}
+
 // run feeds a diff to the verifier and returns its findings.
 //
 // An unparseable diff is an error rather than an empty result, and the caller
@@ -338,16 +338,26 @@ func (c rigorClient) run(ctx context.Context, diff string, planned []string, cov
 		}
 		return nil, errors.New(reason)
 	}
-	if out.SchemaVersion != nil && *out.SchemaVersion != rigorSchemaVersion {
-		return nil, fmt.Errorf("%s check reply speaks schema %d, this harness speaks %d",
-			c.Binary, *out.SchemaVersion, rigorSchemaVersion)
+	if out.SchemaVersion == nil {
+		return nil, fmt.Errorf(
+			"the verifier at %s returned no schema_version in check reply; expected schema %d. "+
+				"Rebuild dcverify (`cargo build -p dc-verify --bin dcverify`) "+
+				"or point MANVI_VERIFY_BINARY at a v%d binary",
+			c.Binary, rigorSchemaVersion, rigorSchemaVersion)
+	}
+	if *out.SchemaVersion != rigorSchemaVersion {
+		return nil, fmt.Errorf(
+			"%s check reply speaks schema %d, this harness speaks %d; "+
+				"rebuild dcverify (`cargo build -p dc-verify --bin dcverify`) "+
+				"or point MANVI_VERIFY_BINARY at a v%d binary",
+			c.Binary, *out.SchemaVersion, rigorSchemaVersion, rigorSchemaVersion)
 	}
 	if out.Substance == nil {
 		return nil, fmt.Errorf(
-			"the verifier at %s returned no substance measurement (missing v1 capability %q); "+
+			"the verifier at %s returned no substance measurement; "+
 				"it predates the substance gate. Rebuild dcverify (`cargo build -p dc-verify --bin dcverify`) "+
-				"or point MANVI_VERIFY_BINARY at a newer binary",
-			c.Binary, "substance")
+				"or point MANVI_VERIFY_BINARY at a v%d binary",
+			c.Binary, rigorSchemaVersion)
 	}
 	if err := validateRigorResult(&out, coverage != ""); err != nil {
 		return nil, err
@@ -407,10 +417,10 @@ func validateRigorResult(out *rigorResult, coverageMeasured bool) error {
 		default:
 			if finding.Strength == "" {
 				return fmt.Errorf(
-					"finding from %s carries no strength (missing v1 capability %q); "+
+					"finding from %s carries no strength; "+
 						"the verifier predates finding strength — rebuild dcverify (`cargo build -p dc-verify --bin dcverify`) "+
-						"or point MANVI_VERIFY_BINARY at a newer binary",
-					finding.Gate, "strength")
+						"or point MANVI_VERIFY_BINARY at a v%d binary",
+					finding.Gate, rigorSchemaVersion)
 			}
 			return fmt.Errorf(
 				"finding from %s carries strength %q, which is none of %q, %q, %q",
@@ -434,7 +444,7 @@ func validateRigorResult(out *rigorResult, coverageMeasured bool) error {
 	}
 
 	if out.Substance == nil {
-		return fmt.Errorf("verifier returned no substance measurement (missing v1 capability %q)", "substance")
+		return fmt.Errorf("verifier returned no substance measurement")
 	}
 	s := *out.Substance
 	if s.AddedLines < 0 || s.SubstantiveLines < 0 {
@@ -510,23 +520,26 @@ func validateRigorResult(out *rigorResult, coverageMeasured bool) error {
 			}
 		}
 	}
+	for _, entry := range out.BinaryScanDegraded {
+		if strings.TrimSpace(entry.Path) == "" {
+			return errors.New("binary_scan_degraded entry has empty path")
+		}
+		if strings.TrimSpace(entry.Reason) == "" {
+			return fmt.Errorf("binary_scan_degraded entry for %s has empty reason", entry.Path)
+		}
+	}
 	return nil
 }
 
-// requiredRigorV1Capabilities are the additive v1 capabilities required when
-// `dcverify health` advertises its capabilities array.
-var requiredRigorV1Capabilities = []string{"strength", "substance"}
-
 type rigorHealthReply struct {
-	OK                     bool     `json:"ok"`
-	Error                  string   `json:"error,omitempty"`
-	ID                     string   `json:"id,omitempty"`
-	Component              string   `json:"component,omitempty"`
-	Version                string   `json:"version,omitempty"`
-	Verifier               string   `json:"verifier"`
-	SchemaVersion          *int     `json:"schema_version"`
-	EvidenceSchemaVersions []int    `json:"evidence_schema_versions,omitempty"`
-	Capabilities           []string `json:"capabilities,omitempty"`
+	OK                     bool   `json:"ok"`
+	Error                  string `json:"error,omitempty"`
+	ID                     string `json:"id,omitempty"`
+	Component              string `json:"component,omitempty"`
+	Version                string `json:"version,omitempty"`
+	Verifier               string `json:"verifier"`
+	SchemaVersion          *int   `json:"schema_version"`
+	EvidenceSchemaVersions []int  `json:"evidence_schema_versions,omitempty"`
 }
 
 // available reports whether the verifier can be reached, by asking it to
@@ -560,22 +573,11 @@ func (c rigorClient) available(ctx context.Context) error {
 			c.Binary, rigorSchemaVersion)
 	}
 	if *health.SchemaVersion != rigorSchemaVersion {
-		return fmt.Errorf("%s speaks schema %d, this harness speaks %d",
-			c.Binary, *health.SchemaVersion, rigorSchemaVersion)
-	}
-	if health.Capabilities != nil {
-		var missing []string
-		for _, req := range requiredRigorV1Capabilities {
-			if !slices.Contains(health.Capabilities, req) {
-				missing = append(missing, req)
-			}
-		}
-		if len(missing) > 0 {
-			return fmt.Errorf(
-				"%s speaks schema %d but is missing required v1 capabilities %v; "+
-					"rebuild dcverify (`cargo build -p dc-verify --bin dcverify`) or point MANVI_VERIFY_BINARY at a newer binary",
-				c.Binary, rigorSchemaVersion, missing)
-		}
+		return fmt.Errorf(
+			"%s speaks schema %d, this harness speaks %d; "+
+				"rebuild dcverify (`cargo build -p dc-verify --bin dcverify`) "+
+				"or point MANVI_VERIFY_BINARY at a v%d binary",
+			c.Binary, *health.SchemaVersion, rigorSchemaVersion, rigorSchemaVersion)
 	}
 	return nil
 }
@@ -589,7 +591,7 @@ func VerifierAvailable(ctx context.Context, binary string) error {
 
 // rigorSchemaVersion must match dcverify's. A mismatch is refused rather than
 // decoded through the wrong shape.
-const rigorSchemaVersion = 1
+const rigorSchemaVersion = 2
 
 // gapsFrom turns rigor findings into the typed gaps and next actions the rest
 // of the surface already routes on, so an agent does not learn a second

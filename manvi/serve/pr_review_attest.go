@@ -1,0 +1,125 @@
+package serve
+
+import (
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	json "encoding/json/v2"
+	"errors"
+	"fmt"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
+)
+
+// PRReviewAttestationSchema names the layout of PRReviewAttestation.
+const PRReviewAttestationSchema = "manvi.pr_review_attestation/v1"
+
+// PRReviewAttestation is the review's signed word on what the signed record
+// does not carry: DevCouncil's gate result, the verdict, and what the
+// reviewers were not shown. dc.ReviewRecord is DevCouncil's schema and has no
+// field for them, so without this a host could change the verdict or the gate
+// outcome in transit and nothing would tell. It is bound to the record by the
+// record's own signature and signed with the same key.
+type PRReviewAttestation struct {
+	Schema string `json:"schema"`
+	// RecordSignature is review_record.signature, so this attestation speaks
+	// for that record and no other.
+	RecordSignature string `json:"record_signature"`
+	Repository      string `json:"repository,omitempty"`
+	PullNumber      int    `json:"pull_number,omitempty"`
+	BaseSHA         string `json:"base_sha"`
+	MergeBaseSHA    string `json:"merge_base_sha"`
+	HeadSHA         string `json:"head_sha"`
+	// PRGateSHA256 is the digest of the pr_gate report as returned, in its
+	// canonical encoding; VerifyPRReviewAttestation recomputes it.
+	PRGateSHA256       string           `json:"pr_gate_sha256"`
+	PRGateOutcome      string           `json:"pr_gate_outcome"`
+	Verdict            PRReviewVerdict  `json:"verdict"`
+	FilesOmitted       []PRFileOmission `json:"files_omitted"`
+	UnanchoredFindings []string         `json:"unanchored_findings"`
+	FindingsOverCap    int              `json:"findings_over_cap"`
+	// ReviewersAtCap is signed with the rest, so a relay cannot drop the
+	// warning that reviewers may have held findings back.
+	ReviewersAtCap int `json:"reviewers_at_cap"`
+	// IncrementalFromSHA and FilesSkipped state the review's scope: an
+	// incremental review read only what changed since that commit, and the
+	// files it left out are named. Signed, so a relay cannot pass an
+	// incremental review off as a full one.
+	IncrementalFromSHA string   `json:"incremental_from_sha"`
+	FilesSkipped       []string `json:"files_skipped"`
+	KeyID              string   `json:"key_id"`
+	Signature          string   `json:"signature"`
+}
+
+// prGateDigest is the SHA-256 of a gate report's canonical encoding.
+func prGateDigest(r prgate.Report) (string, error) {
+	raw, err := json.Marshal(r, json.Deterministic(true))
+	if err != nil {
+		return "", fmt.Errorf("encode pr_gate report: %w", err)
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+// attestationSigningBytes is the canonical encoding of a with no signature:
+// the bytes the signature covers.
+func attestationSigningBytes(a PRReviewAttestation) ([]byte, error) {
+	a.Signature = ""
+	return json.Marshal(a, json.Deterministic(true))
+}
+
+// signPRReviewAttestation fills KeyID and Signature.
+func signPRReviewAttestation(a *PRReviewAttestation, keyID string, key ed25519.PrivateKey) error {
+	if len(key) != ed25519.PrivateKeySize || keyID == "" {
+		return errors.New("attestation needs a key id and an ed25519 private key")
+	}
+	a.KeyID = keyID
+	msg, err := attestationSigningBytes(*a)
+	if err != nil {
+		return err
+	}
+	a.Signature = base64.StdEncoding.EncodeToString(ed25519.Sign(key, msg))
+	return nil
+}
+
+// VerifyPRReviewAttestation checks a's signature against pub, that it speaks
+// for the record whose signature is recordSignature, and that gate is the
+// report it attests to. A host posting a review checks this before trusting
+// the verdict or the gate outcome.
+//
+// pub must be a key the host already trusts, pinned out of band: the
+// signing_public_key in the same reply proves nothing against whoever could
+// rewrite that reply, and a module with no configured key signs with an
+// ephemeral one (key id manvi-pr-review-ephemeral) that nothing outside the
+// process can vouch for.
+func VerifyPRReviewAttestation(a PRReviewAttestation, recordSignature string, gate prgate.Report, pub ed25519.PublicKey) error {
+	if a.Schema != PRReviewAttestationSchema {
+		return fmt.Errorf("attestation schema %q is not %q", a.Schema, PRReviewAttestationSchema)
+	}
+	if len(pub) != ed25519.PublicKeySize {
+		return errors.New("no ed25519 public key to verify the attestation with")
+	}
+	if a.RecordSignature == "" || a.RecordSignature != recordSignature {
+		return errors.New("the attestation speaks for a different review record")
+	}
+	digest, err := prGateDigest(gate)
+	if err != nil {
+		return err
+	}
+	if digest != a.PRGateSHA256 || gate.Outcome != a.PRGateOutcome {
+		return errors.New("the pr_gate report is not the one the attestation was signed over")
+	}
+	sig, err := base64.StdEncoding.DecodeString(a.Signature)
+	if err != nil || len(sig) != ed25519.SignatureSize {
+		return errors.New("the attestation signature is not an ed25519 signature")
+	}
+	msg, err := attestationSigningBytes(a)
+	if err != nil {
+		return err
+	}
+	if !ed25519.Verify(pub, msg, sig) {
+		return errors.New("the attestation signature does not verify")
+	}
+	return nil
+}

@@ -17,7 +17,7 @@ in [TRADE_OFFS.md](docs/TRADE_OFFS.md#2-two-toolchains-because-two-invariants-ha
 | **Go 1.27.5** (`manvi/go.mod`) | The execution plane. Built and tested with `CGO_ENABLED=0`, which the gate exports for you. |
 | **Rust, stable (`1.100.0`)** | The analysis plane. `scripts/tool-versions.env` pins `1.100.0` (with `clippy` and `rustfmt`); `crates/Cargo.toml` uses edition 2024 with resolver 3. |
 | **A C compiler (`cc`)** | `dc-store` takes `rusqlite` with the `bundled` feature and compiles SQLite from source, rather than linking whatever `libsqlite3` the host ships. |
-| **`python3`** | Runs the benchmark rig's 15 suites and parses the test run's skip report inside `verify.sh`. |
+| **`python3`** | Runs the benchmark rig's 16 suites and parses the test run's skip report inside `verify.sh`. |
 | **`git`** | Several tests build a repository to run against. |
 
 **Optional, and the gate says so when they are absent.** Each of these is a
@@ -208,6 +208,37 @@ the replacement, migrate Jarvis, then remove); the steps are in
 "Removing or renaming an export Jarvis calls". `verify.sh` builds Jarvis's
 main against your checkout in the `checks` leg, so a one-step removal fails
 there.
+
+### Deprecation policy (one-minor window)
+
+That same two-step migration discipline applies across the entire repository
+surface so pinned consumers (Waylode, Jarvis, and Vani) never hit silent or
+abrupt removals during a minor upgrade:
+
+- **CLI flags and subcommands:** Mark the old flag or subcommand deprecated in
+  minor release `vX.Y.x` (`N`), emit a deprecation warning to `stderr` naming
+  the replacement and target removal version, keep existing behavior working
+  across the entire `vX.Y.x` line, and remove it only in `vX.(Y+1).0`.
+- **Environment variables:** Continue honoring the legacy variable with a
+  `stderr` deprecation warning naming its replacement for one full minor release
+  line (`vX.Y.x`) before removing it in `vX.(Y+1).0`.
+- **`manvi serve` protocol and schemas:** Keep deprecated operations and fields
+  working (and documented as deprecated in
+  [`docs/SERVE_HOST_PLANE.md`](docs/SERVE_HOST_PLANE.md) and
+  [`CHANGELOG.md`](CHANGELOG.md)) for at least one full minor line before
+  removal or breaking changes.
+- **Downstream Go exports:** Follow the two-step pin-bump migration above so
+  `scripts/check-consumers.sh` stays green across consumer upgrades.
+- **Changelog requirement:** Every deprecation must be recorded under
+  `### Deprecated` in [`CHANGELOG.md`](CHANGELOG.md) with its replacement and
+  planned removal minor (`vX.(Y+1).0`).
+
+**Explicit exception — fail-closed safety tombstones.** Where keeping a retired
+name active would create a silent security or verification bypass (such as
+GAP-19 in [`docs/KNOWN_GAPS.md`](docs/KNOWN_GAPS.md), where honoring
+`MANVI_TEST_ALLOW_SKIP` would silently leave test seams uncovered), the old
+name is **not** honored for a deprecation window. Instead, it must fail closed
+as an explicit tombstone that refuses execution and names its replacement.
 
 ---
 

@@ -17,6 +17,10 @@ on:
         description: "Type the tag again to confirm (must equal the tag)"
         required: true
         type: string
+      reason:
+        description: "Why this release is being withdrawn (recorded in [YANKED] notes, CHANGELOG.md, notice issue, and consumer dispatches)"
+        required: true
+        type: string
       mode:
         description: "How to withdraw it"
         required: true
@@ -58,6 +62,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      issues: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -69,9 +74,12 @@ jobs:
           GH_REPO: ${{ github.repository }}
           ROLLBACK_TAG: ${{ inputs.tag }}
           CONFIRM_TAG: ${{ inputs.confirm }}
+          ROLLBACK_REASON: ${{ inputs.reason }}
           MODE: ${{ inputs.mode }}
           DELETE_ASSETS: ${{ inputs.delete_assets }}
           DELETE_TAG: ${{ inputs.delete_tag }}
           PREVIOUS_TAG: ${{ inputs.previous_tag }}
           ROLLBACK_DRY_RUN: ${{ inputs.dry_run && '1' || '0' }}
+          CONSUMER_DISPATCH_TOKEN: ${{ secrets.CONSUMER_DISPATCH_TOKEN }}
+          CONSUMER_REPOS: ${{ vars.MANVI_CONSUMER_REPOS || 'bharathvbcr/GitPulse,bharathvbcr/Jarvis,bharathvbcr/Vani' }}
         run: bash scripts/release-rollback.sh

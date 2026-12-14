@@ -70,22 +70,37 @@ same way.
 
 ## Branches and merging
 
-- **`main` is the only long-lived branch**, and it is protected by a repository
-  ruleset. Contributors change it only by pull request. A pull request needs one
-  approving review, a review from a code owner, every conversation resolved, and
-  these required status checks passing: `checks (ubuntu-latest)`,
+- **`main` and active `release/vX.Y` branches are long-lived**, and each is
+  protected by a repository ruleset. MANVI maintains protected release branches
+  for the current minor line (`N`, e.g. `release/v0.2`) and the previous minor
+  line (`N-1`, e.g. `release/v0.1`). Contributors change `main` or any
+  `release/vX.Y` branch only by pull request. A pull request needs one approving
+  review, a review from a code owner, every conversation resolved, and these
+  required status checks passing: `checks (ubuntu-latest)`,
   `checks (macos-latest)`, `bench (ubuntu-latest)` and `bench (macos-latest)`.
   Approvals are dismissed when new commits are pushed. Merge, squash and rebase
-  merges are all allowed. Force-pushes to `main` and deletion of `main` are
-  blocked.
+  merges are all allowed. Force-pushes to and deletion of `main` and active
+  `release/vX.Y` branches are blocked. Adopting or changing these repository
+  ruleset settings is discussed in a
+  [discussion](https://github.com/bharathvbcr/Manvi/discussions) first (see
+  [Changing this document](#changing-this-document)).
+- **Backport pull requests** targeting `release/vX.Y` are automatically labelled
+  (`backport` and `backport/vX.Y`) by [`.github/labeler.yml`](.github/labeler.yml)
+  and run the full cross-platform [`verify.yml`](.github/workflows/verify.yml)
+  gate, including `scripts/module-pins.txt` verification. Because `DevCouncil`
+  and `gusset` pins may diverge across `N` and `N-1` minor lines, backport PRs
+  must resolve pin conflicts explicitly without dragging unrelated minor-line
+  upgrades onto an older branch.
 - **The maintainer can bypass the ruleset.** As repository admin, the maintainer
-  may push to `main` directly. Contributors cannot; their changes land through
-  pull requests. The maintainer uses the pull request path for anything that
-  deserves review or a CI run first, and nothing is merged with `./verify.sh` red.
+  may push to `main` or `release/vX.Y` directly. Contributors cannot; their
+  changes land through pull requests. The maintainer uses the pull request path
+  for anything that deserves review or a CI run first, and nothing is merged
+  with `./verify.sh` red.
 - **Release tags (`v*`) are protected** against being moved or force-updated.
   Deleting a tag is not blocked, so the `delete_tag` option of the documented
   rollback below keeps working.
-- **Branches** are named by intent: `feat/`, `fix/`, `docs/`, `chore/`.
+- **Branches** are named by intent: `feat/`, `fix/`, `docs/`, `chore/`, and
+  `release/v<major>.<minor>` for active minor lines.
 - **Every commit is signed off** (`git commit -s`), certifying the
   [Developer Certificate of Origin](https://developercertificate.org/). This is
   required by policy and checked in review; GitHub itself enforces sign-off only
@@ -97,21 +112,32 @@ same way.
 
 A release is a `v<major>.<minor>.<patch>` tag on a commit that carries its notes
 in `docs/releases/<tag>.md`. Pushing the tag runs
-[`release.yml`](.github/workflows/release.yml), which builds the binaries from
+[`release.yml`](.github/workflows/release.yml), which verifies that `verify.yml`
+passed on that commit (on `main` or `release/vX.Y`), builds the binaries from
 the pinned DevCouncil and gusset commits, signs and notarizes the macOS ones,
-and publishes SBOMs, `SHA256SUMS` and `PROVENANCE.json`. A run that cannot sign
-does not publish. The procedure, including what each file in a release means, is
-in [`docs/RELEASING.md`](docs/RELEASING.md).
+publishes SBOMs, `SHA256SUMS` and `PROVENANCE.json`, and dispatches
+`repository_dispatch` release notifications to registered pinned consumers
+(Waylode, Jarvis, and Vani). A run that cannot sign does not publish. The
+procedure, including what each file in a release means, is in
+[`docs/RELEASING.md`](docs/RELEASING.md).
 
 A bad release is withdrawn with
 [`rollback-release.yml`](.github/workflows/rollback-release.yml), a manual
-workflow that marks the release as a pre-release or draft, optionally deletes its
-assets, and restores the previous release as latest. It never touches the git tag
-unless `delete_tag` is set, and it does nothing unless the tag is typed twice. A
-fixed release is published under a new tag.
+workflow that requires a rollback `reason`, marks the release `[YANKED]` in its
+GitHub Release notes and `CHANGELOG.md`, moves it to a pre-release or draft,
+optionally deletes its assets, restores the previous release as latest, opens a
+pinned notice issue, and dispatches `repository_dispatch` rollback alerts to
+registered consumer repositories. It never touches the git tag unless
+`delete_tag` is set, and it does nothing unless the tag is typed twice. A fixed
+release is published under a new patch tag on the affected `release/vX.Y` branch.
 
-Versions are pre-1.0. Fixes land on `main` and ship in the next tag; older tags
-are not patched (see [SECURITY.md](SECURITY.md)).
+MANVI operates an **N and N-1 minor release train**: security fixes and
+confirmed regressions land on `main` and are backported to both the current
+(`N`) and previous (`N-1`) `release/vX.Y` branches, shipping as signed patch
+tags (`vX.Y.Z`). Minor lines older than `N-1` are end-of-life and do not receive
+patches (see [SECURITY.md](SECURITY.md)). Breaking changes to CLI flags,
+environment variables, or `manvi serve` protocols follow the one-minor
+deprecation policy in [CONTRIBUTING.md](CONTRIBUTING.md#deprecation-policy-one-minor-window).
 
 ## Security and conduct
 

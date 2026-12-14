@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -91,11 +92,30 @@ func runTUI(reg *flags.Registry, args []string) error {
 	// printing provider error bodies unredacted.
 	_, scrubber := host.creds()
 
+	ctx, cancel := context.WithCancel(context.Background()) //nolint:gocritic // TUI entry point originates the interactive lifecycle root context
+	defer cancel()
+
+	// A stop signal ends the run the way a quit does. The terminal is raw, so a
+	// Ctrl-C from the keyboard is a key and never reaches here — except while an
+	// external editor owns the terminal in cooked mode, when pauseInterrupt
+	// suppresses SIGINT cancellation so Ctrl-C stays inside the editor. What
+	// does end the run is the window closing (SIGHUP), a supervisor (SIGTERM),
+	// or an interrupt sent to the process while raw mode is active. With no
+	// handler the default action killed the process on the spot: the alternate
+	// screen, mouse reporting and bracketed paste stayed on, the tty stayed raw,
+	// the sessions' leases were never released and a turn in flight never saved
+	// its log. Cancelling the run's context takes the loop's ordinary exit
+	// instead, whose deferred steps restore the terminal and wait for the turns,
+	// and the lease release below follows it.
+	stopped, pauseInterrupt, releaseSignals := cancelOnSignal(cancel, tuiStopSignals...)
+	defer releaseSignals()
+
 	runner, err := tui.New(tui.Config{
-		Host:         host,
-		Title:        "manvi",
-		FirstSession: true,
-		Scrubber:     scrubber,
+		Host:           host,
+		Title:          "manvi",
+		FirstSession:   true,
+		Scrubber:       scrubber,
+		PauseInterrupt: pauseInterrupt,
 	})
 	if errors.Is(err, term.ErrNotATerminal) {
 		// Named rather than generic. "not a terminal" sends an operator looking
@@ -107,21 +127,6 @@ func runTUI(reg *flags.Registry, args []string) error {
 		return err
 	}
 	host.runner = runner
-
-	ctx, cancel := context.WithCancel(context.Background()) //nolint:gocritic // TUI entry point originates the interactive lifecycle root context
-	defer cancel()
-
-	// A stop signal ends the run the way a quit does. The terminal is raw, so a
-	// Ctrl-C from the keyboard is a key and never reaches here; what does is the
-	// window closing (SIGHUP), a supervisor (SIGTERM) or an interrupt sent to
-	// the process. With no handler the default action killed the process on the
-	// spot: the alternate screen, mouse reporting and bracketed paste stayed on,
-	// the tty stayed raw, the sessions' leases were never released and a turn in
-	// flight never saved its log. Cancelling the run's context takes the loop's
-	// ordinary exit instead, whose deferred steps restore the terminal and wait
-	// for the turns, and the lease release below follows it.
-	stopped, releaseSignals := cancelOnSignal(cancel, tuiStopSignals...)
-	defer releaseSignals()
 
 	// Started before the loop and cancelled with it. The index is the one piece
 	// of startup whose cost scales with the repository rather than with the
@@ -228,39 +233,135 @@ func stoppedBy(sig os.Signal, runErr error) error {
 var tuiStopSignals = []os.Signal{os.Interrupt, syscall.SIGTERM, syscall.SIGHUP}
 
 // cancelOnSignal cancels the run on the first of sigs and returns which one
-// arrived (nil if none has) and a function that stops listening.
+// arrived (nil if none has), a pauseInterrupt function that temporarily
+// suppresses os.Interrupt cancellation while keeping SIGINT caught (not
+// SIG_IGN, so child processes inherit default SIGINT handling), and a function
+// that stops listening.
 //
-// Only the first is taken. Once it has been, the handler is removed, so a
-// second signal during the shutdown it started gets the default action: an
-// operator who sends another is asking for the process gone now, and the
-// bounded waits in the teardown are not a reason to refuse them.
-func cancelOnSignal(cancel context.CancelFunc, sigs ...os.Signal) (received func() os.Signal, release func()) {
-	ch := make(chan os.Signal, 1)
-	signal.Notify(ch, sigs...)
+// Only the first active signal is taken. Once it has been, the handler is
+// removed, so a second signal during the shutdown it started gets the default
+// action: an operator who sends another is asking for the process gone now, and
+// the bounded waits in the teardown are not a reason to refuse them.
+func cancelOnSignal(cancel context.CancelFunc, sigs ...os.Signal) (received func() os.Signal, pauseInterrupt func() (resume func()), release func()) {
+	var (
+		hasInterrupt bool
+		stopSigs     []os.Signal
+	)
+	for _, sig := range sigs {
+		if sig == os.Interrupt {
+			hasInterrupt = true
+		} else {
+			stopSigs = append(stopSigs, sig)
+		}
+	}
+
+	var interruptCh chan os.Signal
+	if hasInterrupt {
+		interruptCh = make(chan os.Signal, 1)
+		signal.Notify(interruptCh, os.Interrupt)
+	}
+	var stopCh chan os.Signal
+	if len(stopSigs) > 0 {
+		stopCh = make(chan os.Signal, 1)
+		signal.Notify(stopCh, stopSigs...)
+	}
+
+	stopAll := func() {
+		if interruptCh != nil {
+			signal.Stop(interruptCh)
+		}
+		if stopCh != nil {
+			signal.Stop(stopCh)
+		}
+	}
+
+	pauseReq := make(chan chan struct{})
+	resumeReq := make(chan chan struct{})
 	done := make(chan struct{})
+	stoppedCh := make(chan struct{})
 	var (
 		mu  sync.Mutex
 		got os.Signal
 	)
+
 	go func() {
-		select {
-		case sig := <-ch:
-			mu.Lock()
-			got = sig
-			mu.Unlock()
-			signal.Stop(ch)
-			cancel()
-		case <-done:
+		defer close(stoppedCh)
+		pauseDepth := 0
+		for {
+			select {
+			case ack := <-pauseReq:
+				pauseDepth++
+				close(ack)
+			case ack := <-resumeReq:
+				for drained := false; !drained; {
+					select {
+					case <-interruptCh:
+					default:
+						drained = true
+					}
+				}
+				if pauseDepth > 0 {
+					pauseDepth--
+				}
+				close(ack)
+			case sig := <-interruptCh:
+				if pauseDepth > 0 {
+					continue
+				}
+				mu.Lock()
+				got = sig
+				mu.Unlock()
+				stopAll()
+				cancel()
+				return
+			case sig := <-stopCh:
+				mu.Lock()
+				got = sig
+				mu.Unlock()
+				stopAll()
+				cancel()
+				return
+			case <-done:
+				return
+			}
 		}
 	}()
+
+	pauseInterrupt = func() func() {
+		ack := make(chan struct{})
+		select {
+		case pauseReq <- ack:
+			select {
+			case <-ack:
+			case <-stoppedCh:
+			}
+		case <-stoppedCh:
+			return func() {}
+		}
+		var resumeOnce sync.Once
+		return func() {
+			resumeOnce.Do(func() {
+				ack := make(chan struct{})
+				select {
+				case resumeReq <- ack:
+					select {
+					case <-ack:
+					case <-stoppedCh:
+					}
+				case <-stoppedCh:
+				}
+			})
+		}
+	}
+
 	var once sync.Once
 	return func() os.Signal {
 			mu.Lock()
 			defer mu.Unlock()
 			return got
-		}, func() {
+		}, pauseInterrupt, func() {
 			once.Do(func() {
-				signal.Stop(ch)
+				stopAll()
 				close(done)
 			})
 		}
@@ -302,6 +403,9 @@ type tuiSession struct {
 	// this face reports is the whole bill rather than the dispatching agent's
 	// share of it.
 	subMeter *subAgentMeter
+	// liveUsage tracks cumulative in-turn token spend from parent StepEnd
+	// records and s.subMeter deltas to post ActionLiveUsage to the TUI runner.
+	liveUsage *liveTurnUsage
 
 	// attachMu guards the resolved-provider block below.
 	//
@@ -714,13 +818,155 @@ func newSessionStateWithLog(reg *flags.Registry, id, storeID string, log *sessio
 		replayToolActivations(log, pipeline)
 	}
 	attachToolActivationLogger(log, pipeline)
+	attachLeaseLogger(log, native)
 	return &tuiSession{
 		id: id, title: "session " + id, storeID: storeID,
 		log:    log,
 		gate:   native.Gate(),
 		native: native, pipeline: pipeline,
-		subMeter: &subAgentMeter{},
+		subMeter:  &subAgentMeter{},
+		liveUsage: &liveTurnUsage{},
 	}, nil
+}
+
+// sessionLeaseSink persists task lease acquisitions and releases to the
+// session log so live sessions and resumed sessions project ui.KindLease.
+// The lease token is a credential and is deliberately never recorded.
+type sessionLeaseSink struct {
+	sess *devcouncil.Session
+	log  *session.Log
+}
+
+func (s sessionLeaseSink) HoldLease(taskID, _ string) {
+	if s.log == nil || taskID == "" {
+		return
+	}
+	owner := ""
+	if s.sess != nil {
+		owner = s.sess.State().Owner
+	}
+	_, _ = s.log.Append(session.LeaseChanged, session.LeaseChangedData{
+		TaskID: taskID,
+		Action: "acquired",
+		Owner:  owner,
+	})
+}
+
+func (s sessionLeaseSink) DropLease(taskID string) {
+	if s.log == nil || taskID == "" {
+		return
+	}
+	owner := ""
+	if s.sess != nil {
+		owner = s.sess.State().Owner
+	}
+	_, _ = s.log.Append(session.LeaseChanged, session.LeaseChangedData{
+		TaskID: taskID,
+		Action: "released",
+		Owner:  owner,
+	})
+}
+
+func attachLeaseLogger(log *session.Log, native *devcouncil.Registry) {
+	if log == nil || native == nil {
+		return
+	}
+	root := native.RootSession()
+	if root == nil {
+		return
+	}
+	root.SetLeaseSink(sessionLeaseSink{sess: root, log: log})
+}
+
+// liveTurnUsage tracks cumulative in-turn token spend across parent StepEnd
+// events and delegated sub-agent completions.
+type liveTurnUsage struct {
+	mu           sync.Mutex
+	parentIn     int
+	parentOut    int
+	subBeforeIn  int
+	subBeforeOut int
+}
+
+func (u *liveTurnUsage) start(subBaseline devcouncil.SubAgentUsage) {
+	if u == nil {
+		return
+	}
+	u.mu.Lock()
+	u.parentIn = 0
+	u.parentOut = 0
+	u.subBeforeIn = subBaseline.InputTokens
+	u.subBeforeOut = subBaseline.OutputTokens
+	u.mu.Unlock()
+}
+
+func (u *liveTurnUsage) addParent(in, out int, subNow devcouncil.SubAgentUsage) (int, int) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if in > 0 {
+		u.parentIn += in
+	}
+	if out > 0 {
+		u.parentOut += out
+	}
+	return u.totalsLocked(subNow)
+}
+
+func (u *liveTurnUsage) onSubAgent(subNow devcouncil.SubAgentUsage) (int, int) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.totalsLocked(subNow)
+}
+
+func (u *liveTurnUsage) totalsLocked(subNow devcouncil.SubAgentUsage) (int, int) {
+	subIn := subNow.InputTokens - u.subBeforeIn
+	if subIn < 0 {
+		subIn = 0
+	}
+	subOut := subNow.OutputTokens - u.subBeforeOut
+	if subOut < 0 {
+		subOut = 0
+	}
+	return u.parentIn + subIn, u.parentOut + subOut
+}
+
+func attachLiveUsageObserver(s *tuiSession, post func(tui.Action)) {
+	if s == nil || post == nil {
+		return
+	}
+	if s.liveUsage == nil {
+		s.liveUsage = &liveTurnUsage{}
+	}
+	if s.log != nil {
+		s.log.Observe(func(e session.Event) {
+			switch e.Type {
+			case session.TurnStart:
+				s.liveUsage.start(s.subMeter.Total())
+			case session.StepEnd:
+				if len(e.Data) == 0 {
+					return
+				}
+				var data session.StepEndData
+				if err := json.Unmarshal(e.Data, &data); err != nil {
+					return
+				}
+				if data.Usage.InputTokens <= 0 && data.Usage.OutputTokens <= 0 {
+					return
+				}
+				in, out := s.liveUsage.addParent(data.Usage.InputTokens, data.Usage.OutputTokens, s.subMeter.Total())
+				post(tui.ActionLiveUsage{SessionID: s.id, InputTokens: in, OutputTokens: out})
+			}
+		})
+	}
+	if s.subMeter != nil {
+		s.subMeter.SetObserver(func() {
+			in, out := s.liveUsage.onSubAgent(s.subMeter.Total())
+			if in <= 0 && out <= 0 {
+				return
+			}
+			post(tui.ActionLiveUsage{SessionID: s.id, InputTokens: in, OutputTokens: out})
+		})
+	}
 }
 
 // Settings reports the flag catalogue for the settings picker.
@@ -806,18 +1052,25 @@ func (h *harnessHost) NewSession(ctx context.Context) (string, string, error) {
 			return "", "", fmt.Errorf("this session could not be given a durable identifier: %w", err)
 		}
 	}
-	s, err := newSessionState(h.reg, id, storeID, h.runner.Approver(id)) //nolint:contextcheck // buildMCP's only context goes to mcp.Manager.Discover, which never reads it
+	var s *tuiSession
+	if resumedLog != nil {
+		s, err = newSessionStateWithLog(h.reg, id, storeID, resumedLog, h.runner.Approver(id)) //nolint:contextcheck // buildMCP's only context goes to mcp.Manager.Discover, which never reads it
+	} else {
+		s, err = newSessionState(h.reg, id, storeID, h.runner.Approver(id)) //nolint:contextcheck // buildMCP's only context goes to mcp.Manager.Discover, which never reads it
+	}
 	if err != nil {
 		return "", "", err
-	}
-	if resumedLog != nil {
-		s.log = resumedLog
 	}
 
 	sink := h.sinkFor(id)
 	// The face reads the log rather than a stream emitted beside it, so what
 	// the terminal shows is by construction what the model saw.
 	s.log.Observe(ui.ProjectSink(sink))
+	attachLiveUsageObserver(s, func(a tui.Action) {
+		if h.runner != nil {
+			h.runner.Send(a)
+		}
+	})
 
 	h.mu.Lock()
 	h.sessions[id] = s
@@ -849,7 +1102,47 @@ func (h *harnessHost) NewSession(ctx context.Context) (string, string, error) {
 			Degraded: []string{"a turn cannot be sent until a model is set"},
 		})
 	}
+	if resumedLog != nil {
+		held := ""
+		if s.native != nil {
+			held = s.native.Session().TaskID
+		}
+		replayResumedLeases(sink, resumedLog.Events(), held)
+	}
 	return s.id, s.title, nil
+}
+
+// replayResumedLeases projects the lease history a resumed log recorded, then
+// states the lease this session actually holds.
+//
+// A lease belongs to the process that checked it out. A resumed session's
+// registry starts out holding nothing, so an acquisition the earlier run never
+// released — it crashed, or was killed before shutdown gave the lease back — is
+// history rather than a lease this session can renew or release. Replayed on
+// its own it left the status bar, dashboard, switcher and inspector naming a
+// task this session does not hold, and closing the session released nothing
+// because nothing was held. The closing event settles every view on held.
+func replayResumedLeases(sink ui.Sink, events []session.Event, held string) {
+	shown := ""
+	for _, e := range events {
+		if e.Type != session.LeaseChanged {
+			continue
+		}
+		for _, out := range ui.Project(e) {
+			sink.Emit(out)
+			if out.Kind == ui.KindLease {
+				shown = out.TaskID
+			}
+		}
+	}
+	if shown == held {
+		return
+	}
+	text := "holding the lease on " + held
+	if shown != "" {
+		text = "the lease on " + shown + " was taken by the resumed run and is not held by this session"
+	}
+	sink.Emit(ui.Event{Kind: ui.KindLease, At: time.Now().UTC(), TaskID: held, Text: text})
 }
 
 // describeModel reports the model that would be used, and — when there is none
@@ -1616,6 +1909,7 @@ func (h *harnessHost) Submit(ctx context.Context, sessionID, text string) error 
 	// Taken before the turn runs, so what it spends on children can be told
 	// apart from what earlier turns of this session already spent.
 	before := s.subMeter.ByModel()
+	s.liveUsage.start(s.subMeter.Total())
 
 	loop, err := newTurnLoop(turnFace{
 		maxTokens: tuiMaxTokens(at.provider.Name()),
@@ -1678,10 +1972,15 @@ func (h *harnessHost) Submit(ctx context.Context, sessionID, text string) error 
 			Text: "this session is not being saved: " + persistErr.Error(),
 		})
 	}
+	own := turnUsage(at.provider, at.model, outcome)
+	delegated := s.subMeter.Since(before)
 	if err != nil {
+		if own.Any() || len(delegated) > 0 {
+			sink.Emit(usageEvent(own, delegated))
+		}
 		return err
 	}
-	h.reportTurn(sink, turnUsage(at.provider, at.model, outcome), s.subMeter.Since(before), outcome)
+	h.reportTurn(sink, own, delegated, outcome)
 	return nil
 }
 

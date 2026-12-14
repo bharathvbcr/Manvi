@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "Ctrl+C inside an external editor opened from the TUI (`manvi/ui/tui`, `manvi/cmd/manvi/tui.go`) no longer cancels the whole session. `tui.Config` gains an optional `PauseInterrupt` hook that the runner calls before the editor takes the terminal and releases after raw mode returns; `cancelOnSignal` honours nested pauses, drains SIGINTs delivered while paused, and still cancels on SIGTERM/SIGHUP at any time.",
+  "pr": 412
+}

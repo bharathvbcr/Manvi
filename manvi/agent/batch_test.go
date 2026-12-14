@@ -876,7 +876,7 @@ func TestBatchSchemaValidationRefusalsAndHints(t *testing.T) {
 		h.loop.offered = map[string]struct{}{"devcouncil_read_file": {}}
 		h.loop.candidates = h.loop.offered
 
-		res := h.loop.runBatch(context.Background(), &Outcome{}, &stepTally{}, tools.Call{
+		res, _, err := h.loop.runBatch(context.Background(), &Outcome{}, &stepTally{}, tools.Call{
 			ID:   "b1",
 			Name: tools.BatchToolName,
 			Arguments: []byte(`{"calls":[` +
@@ -884,6 +884,9 @@ func TestBatchSchemaValidationRefusalsAndHints(t *testing.T) {
 				`{"tool":"devcouncil_read_file","args":{"path":"main.go"}}` +
 				`]}`),
 		})
+		if err != nil {
+			t.Fatalf("runBatch err = %v, want nil", err)
+		}
 		if res.IsError {
 			t.Fatalf("expected IsError=false when valid sibling succeeded; text:\n%s", res.Text)
 		}

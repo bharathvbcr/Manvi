@@ -37,7 +37,32 @@ a containment of it.
   (Session-level scrubbers redact the operator's own credential values from
   transcripts; they do not know the repository's secret files.)
 
-## Redaction: no callable contract (verified)
+## Redaction: PR review egress (current)
+
+The contract this section asked for now exists and the pinned DevCouncil
+module carries it: a `dcredact` binary and the Go package
+`devcouncil/dc/redact`, whose `Scrubber` runs the binary when one is found and
+DevCouncil's own pattern table otherwise. Manvi uses it in one place so far,
+`work.review.pr` (`manvi serve`):
+
+- Every request a review sends, to a reviewer or to auto-fix, passes
+  `llm/redact.Provider`. It runs the operator's credential scrubber, then the
+  DevCouncil scrubber, on the system prompt and every text block, and fails
+  closed: an unarmed credential scrubber or a scrubber error stops the request
+  before the budget ledger reserves for it or anything is sent.
+- `MANVI_REDACT_BINARY` names the binary (default: `dcredact` on `PATH`). A
+  binary inside the checkout under review is refused. With none found, the
+  pattern table runs alone, and the review result says which ran
+  (`redaction`: `dcredact` or `builtin`).
+- Reviewers quote what they were sent, so findings are placed against the
+  redacted diff when the raw one does not hold their quote. A file where
+  redaction joined lines (a private key block) is left out of that fallback,
+  and a finding there stays unanchored.
+
+Command output from the agent's own tools is still not redacted; what follows
+is why, and it still holds for that path.
+
+## Redaction: no callable contract (verified, before dcredact)
 
 `dc-redact` (`DevCouncil/rust/dc-redact`) is a dependency-free Rust library
 exposing `find_secret`, `redact_secrets`, `contains_secret`. It has no binary,

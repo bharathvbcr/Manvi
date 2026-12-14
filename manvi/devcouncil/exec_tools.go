@@ -207,10 +207,16 @@ func runArgv(ctx context.Context, dir string, argv []string, extraFiles ...*os.F
 // What survives is what a build or a test genuinely needs: the interpreter
 // search path, a home to find tool config under, locale, a temp directory, and
 // the toolchain caches whose absence turns every command into a cold rebuild.
-// Nothing matching a credential shape is on the list, and a name not on the
-// list does not reach the child at all.
+// Nothing matching a credential shape or unsafe GIT_* variable is on the list,
+// and a name not on the list does not reach the child at all.
+//
+// For any git process spawned inside the shell, GIT_CONFIG_COUNT/KEY/VALUE
+// enforce core.hooksPath=<null device> and core.fsmonitor=false, matching
+// gitSpec in verify.go. That provides a runtime backstop so repository-writable
+// hook directories (.git/hooks, .husky, .githooks) and fsmonitor programs
+// cannot execute code outside the command gate.
 func sanitizedEnv(dir string) []string {
-	env := make([]string, 0, len(childEnvAllowlist)+1)
+	env := make([]string, 0, len(childEnvAllowlist)+6)
 	for _, name := range childEnvAllowlist {
 		if value, ok := os.LookupEnv(name); ok {
 			env = append(env, name+"="+value)
@@ -218,7 +224,16 @@ func sanitizedEnv(dir string) []string {
 	}
 	// PWD is the shell's own idea of where it is; leaving the operator's would
 	// contradict cmd.Dir.
-	env = append(env, "PWD="+dir)
+	// GIT_CONFIG_* override repository config for every git subprocess spawned
+	// under devcouncil_exec_command, disabling writable hooks and fsmonitor.
+	env = append(env,
+		"PWD="+dir,
+		"GIT_CONFIG_COUNT=2",
+		"GIT_CONFIG_KEY_0=core.hooksPath",
+		"GIT_CONFIG_VALUE_0="+os.DevNull,
+		"GIT_CONFIG_KEY_1=core.fsmonitor",
+		"GIT_CONFIG_VALUE_1=false",
+	)
 	return env
 }
 

@@ -23,15 +23,18 @@
 # only unix targets; it is labelled that way in the notes and its SBOM. It is
 # not Authenticode-signed. Details: docs/RELEASING.md.
 #
-# The Go module replaces DevCouncil and gusset with sibling checkouts. Those
-# directories are not in this repository, so the build fetches the commits in
-# scripts/module-pins.txt before compiling. Notes are published with
-# --notes-file. They are not placed in an environment variable.
+# Sibling checkouts (DevCouncil and gusset) are fetched at scripts/module-pins.txt
+# for the Rust crates, gusset-engine staticlib, and contracts/ mirror checks.
+# Notes are published with --notes-file. They are not placed in an environment
+# variable.
 name: release
 
 on:
   push:
     tags:
+      # Only root v* tags trigger artifact publication. The Go submodule tag
+      # manvi/vX.Y.Z must point to the same commit (checked by check-release.mjs
+      # --require-head) and intentionally does not trigger a duplicate build.
       - "v*"
   workflow_dispatch:
     inputs:
@@ -50,8 +53,10 @@ permissions:
 
 env:
   # One Rust, the same on every runner and every re-run, so a release can be
-  # rebuilt. Keep in step with verify.yml (docs/VERIFICATION_AND_PARITY.md).
+  # rebuilt. Keep in step with scripts/tool-versions.env and verify.yml.
   RUST_TOOLCHAIN: "1.100.0"
+  # Every patch tag from main or release/v* must match scripts/module-pins.txt.
+  MANVI_REQUIRE_MODULE_PINS: "1"
 
 concurrency:
   group: release-${{ github.ref }}
@@ -118,34 +123,39 @@ jobs:
             goarch: amd64
             runner: macos-15
             rust_target: x86_64-apple-darwin
+            desktop_rust_target: x86_64-apple-darwin
           - goos: darwin
             goarch: arm64
             runner: macos-15
             rust_target: aarch64-apple-darwin
+            desktop_rust_target: aarch64-apple-darwin
           - goos: linux
             goarch: amd64
             runner: ubuntu-latest
             rust_target: x86_64-unknown-linux-musl
+            desktop_rust_target: x86_64-unknown-linux-musl
           - goos: linux
             goarch: arm64
             runner: ubuntu-24.04-arm
             rust_target: aarch64-unknown-linux-musl
-          # No engine on Windows (gusset is unix-only): CGO_ENABLED=0, so no
-          # Rust target either.
+            desktop_rust_target: aarch64-unknown-linux-musl
+          # No Gusset engine on Windows (gusset is unix-only): manvi CLI uses
+          # CGO_ENABLED=0, while manvi-desktop builds with Rust (msvc).
           - goos: windows
             goarch: amd64
             runner: windows-latest
             rust_target: ""
+            desktop_rust_target: x86_64-pc-windows-msvc
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-tags: true
 
       - name: Module replacements
         run: bash scripts/fetch-modules.sh
 
-      # Node runs scripts/check-release.mjs. The same version as verify.yml,
-      # not whatever the runner image ships today.
+      # Node runs scripts/check-release.mjs. Keep in step with scripts/tool-versions.env.
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22.22.2
@@ -158,12 +168,13 @@ jobs:
       # No third-party action for Rust, as in verify.yml. rustup is on every
       # runner image used here. If an image ever lacks it the job stops with a
       # message; nothing is downloaded and piped into a shell. The toolchain is
-      # RUST_TOOLCHAIN above, never a floating channel. Windows builds without
-      # cgo and has no Rust to install.
+      # RUST_TOOLCHAIN above (matched to scripts/tool-versions.env), never a
+      # floating channel. All platforms need Rust for manvi-desktop; unix
+      # platforms also build the Gusset engine.
       - name: Rust toolchain
-        if: matrix.goos != 'windows'
         env:
           RUST_TARGET: ${{ matrix.rust_target }}
+          DESKTOP_RUST_TARGET: ${{ matrix.desktop_rust_target }}
         run: |
           if ! command -v rustup >/dev/null 2>&1; then
             echo "rustup is not on this runner image. Use an image that ships it; the release does not install it from the network." >&2
@@ -171,7 +182,12 @@ jobs:
           fi
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
           rustup default "$RUST_TOOLCHAIN"
-          rustup target add "$RUST_TARGET"
+          if [[ -n "$RUST_TARGET" ]]; then
+            rustup target add "$RUST_TARGET"
+          fi
+          if [[ -n "$DESKTOP_RUST_TARGET" && "$DESKTOP_RUST_TARGET" != "$RUST_TARGET" ]]; then
+            rustup target add "$DESKTOP_RUST_TARGET"
+          fi
           rustc --version
 
       - name: musl-gcc
@@ -188,8 +204,8 @@ jobs:
         run: bash scripts/release-build.sh
 
       # Sign and notarize in place, then write the SBOM, so the SBOM's digest
-      # is that of the file that ships. An unsigned dispatch run renames the
-      # file to ...-UNSIGNED and updates $artifact.
+      # is that of the file that ships. An unsigned dispatch run renames each
+      # file to ...-UNSIGNED and updates $artifact / $desktop_artifact.
       - name: Sign and notarize (macOS)
         if: matrix.goos == 'darwin'
         env:
@@ -200,7 +216,9 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
-        run: bash scripts/release-sign-macos.sh sign "dist/$artifact"
+        run: |
+          bash scripts/release-sign-macos.sh sign "dist/$artifact" artifact
+          bash scripts/release-sign-macos.sh sign "dist/$desktop_artifact" desktop_artifact
 
       - name: SBOM
         env:
@@ -213,12 +231,68 @@ jobs:
           path: |
             dist/${{ env.artifact }}
             dist/${{ env.artifact }}.sbom.cdx.json
+            dist/${{ env.desktop_artifact }}
+            dist/${{ env.desktop_artifact }}.sbom.cdx.json
           if-no-files-found: error
           retention-days: 14
 
+  # Dispatch downstream Waylode and Vani compatibility workflows against the
+  # built candidate binary and block publish until both pass (fail closed).
+  consumer-gate:
+    name: consumer compatibility gate
+    needs: [gate, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      waylode_run_url: ${{ steps.consumers.outputs.waylode_run_url }}
+      vani_run_url: ${{ steps.consumers.outputs.vani_run_url }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Compute candidate binary checksum
+        id: candidate
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          artifact="manvi-${RELEASE_TAG}-linux-amd64"
+          bin="dist/${artifact}"
+          if [[ ! -s "$bin" ]]; then
+            echo "missing candidate binary $bin" >&2
+            exit 1
+          fi
+          sha="$(sha256sum "$bin" | awk '{print $1}')"
+          {
+            printf 'artifact=%s\n' "$artifact"
+            printf 'sha256=%s\n' "$sha"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Run Waylode and Vani compatibility checks
+        id: consumers
+        env:
+          CONSUMER_DISPATCH_TOKEN: ${{ secrets.MANVI_CONSUMER_DISPATCH_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_COMMIT: ${{ github.sha }}
+          MANVI_RUN_ID: ${{ github.run_id }}
+          MANVI_RUN_ATTEMPT: ${{ github.run_attempt }}
+          MANVI_ARTIFACT_NAME: ${{ steps.candidate.outputs.artifact }}
+          MANVI_BINARY_SHA256: ${{ steps.candidate.outputs.sha256 }}
+          CONSUMER_GATE_TIMEOUT_SECONDS: "1800"
+        run: bash scripts/release-consumer-gate.sh
+
   publish:
     name: publish release
-    needs: [gate, build]
+    needs: [gate, build, consumer-gate]
     # A tag push publishes. workflow_dispatch runs the same job as a dry run:
     # every check, the checksums and the provenance, then it prints the
     # `gh release create` it would have run.
@@ -230,12 +304,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-tags: true
 
       # check-release.mjs compares contracts/ with DevCouncil at the pin and
       # requires the siblings to be at their pins; only the build jobs had them.
       - name: Module replacements
         run: bash scripts/fetch-modules.sh
 
+      # Keep in step with scripts/tool-versions.env.
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22.22.2
@@ -253,5 +329,20 @@ jobs:
           RELEASE_COMMIT: ${{ github.sha }}
           RELEASE_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && '1' || '0' }}
           VERIFY_RUN_URL: ${{ needs.gate.outputs.verify_run }}
+          WAYLODE_RUN_URL: ${{ needs.consumer-gate.outputs.waylode_run_url }}
+          VANI_RUN_URL: ${{ needs.consumer-gate.outputs.vani_run_url }}
           RELEASE_UNSIGNED: ${{ needs.gate.outputs.signing == 'unsigned' && '1' || '0' }}
         run: bash scripts/release-publish.sh
+
+      - name: Notify downstream consumers
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          CONSUMER_DISPATCH_TOKEN: ${{ secrets.CONSUMER_DISPATCH_TOKEN }}
+          CONSUMER_REPOS: ${{ vars.MANVI_CONSUMER_REPOS || 'bharathvbcr/GitPulse,bharathvbcr/Jarvis,bharathvbcr/Vani' }}
+          NOTIFY_EVENT_TYPE: manvi_release_published
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          NOTIFY_REASON: "Published MANVI release"
+          REPLACEMENT_TAG: ""
+          NOTIFY_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && '1' || '0' }}
+        run: bash scripts/release-notify-consumers.sh

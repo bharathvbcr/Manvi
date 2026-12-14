@@ -1,0 +1,5 @@
+{
+  "kind": "added",
+  "consumers": ["waylode", "jarvis", "vani", "cli", "serve"],
+  "summary": "Added machine-readable contract manifest `contracts/upgrade-surface.json` (verified against live budget `SchemaVersion`, CLI exit codes, and serve error codes), schema-validated `changelog.d/` fragments (`contracts/changelog-fragment.schema.json`), deterministic renderer `scripts/render-changelog.mjs`, and parity plus contract-diff gating in `scripts/check-release.mjs`."
+}

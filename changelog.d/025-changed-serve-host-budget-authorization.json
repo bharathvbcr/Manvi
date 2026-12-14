@@ -1,0 +1,9 @@
+{
+  "kind": "changed",
+  "consumers": [
+    "waylode",
+    "serve"
+  ],
+  "summary": "In host posture with budget RPC enabled, `manvi serve` asks the desktop host (`budget.authorize_credit` reverse RPC) before metered spawn and verification spend, and fails closed on a denial, an RPC error, a timeout or a missing host; Manvi still holds no relay credential. Budget checks for one root task are serialized across managed and verification requests, the default config-directory signing key now counts as configured, and `BudgetPool` groups survive a restart through dc-store evidence.",
+  "pr": 421
+}
