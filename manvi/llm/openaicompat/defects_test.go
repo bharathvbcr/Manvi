@@ -1879,6 +1879,206 @@ func TestOmittedIndexRepeatedIDWithoutNameOpensSeparateAccumulator(t *testing.T)
 	}
 }
 
+func TestOmittedIndexRepeatedIDWithEmptyArgumentsStayIsolatedAndRefused(t *testing.T) {
+	t.Run("both empty arguments", func(t *testing.T) {
+		body := strings.Join([]string{
+			`data: {"choices":[{"delta":{"tool_calls":[{"id":"dup","function":{"name":"get_time"}}]}}]}`,
+			`data: {"choices":[{"delta":{"tool_calls":[{"id":"dup","function":{"name":"list_files"}}]}}]}`,
+			`data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
+			`data: [DONE]`,
+		}, "\n\n") + "\n\n"
+
+		s := newStream(io.NopCloser(strings.NewReader(body)), "m", nil, Options{Name: "local"}, 0)
+		defer s.Close()
+
+		var starts []llm.Chunk
+		for {
+			c, err := s.Next()
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				t.Fatalf("Next: %v", err)
+			}
+			if c.Kind == llm.ChunkToolCallStart {
+				starts = append(starts, c)
+			}
+		}
+		if len(starts) != 2 || starts[0].ToolName != "get_time" || starts[1].ToolName != "list_files" {
+			t.Fatalf("starts = %+v, want [get_time, list_files]", starts)
+		}
+
+		resp, err := s.Response()
+		if err != nil {
+			t.Fatalf("Response: %v", err)
+		}
+		for _, b := range resp.Message.Content {
+			if tc, ok := b.(llm.ToolCallBlock); ok {
+				t.Fatalf("duplicate-id zero-arg call dispatched: %+v", tc)
+			}
+		}
+		if len(resp.Malformed) != 2 {
+			t.Fatalf("expected 2 refused calls, got %d: %+v", len(resp.Malformed), resp.Malformed)
+		}
+		if !resp.Decoding.DuplicateIDsRefused {
+			t.Errorf("expected Decoding.DuplicateIDsRefused=true, got %+v", resp.Decoding)
+		}
+	})
+
+	t.Run("first empty arguments second non-empty arguments", func(t *testing.T) {
+		body := strings.Join([]string{
+			`data: {"choices":[{"delta":{"tool_calls":[{"id":"dup","function":{"name":"get_time"}}]}}]}`,
+			`data: {"choices":[{"delta":{"tool_calls":[{"id":"dup","function":{"name":"read_file","arguments":"{\"path\":\"a.go\"}"}}]}}]}`,
+			`data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
+			`data: [DONE]`,
+		}, "\n\n") + "\n\n"
+
+		s := newStream(io.NopCloser(strings.NewReader(body)), "m", nil, Options{Name: "local"}, 0)
+		defer s.Close()
+
+		var starts []llm.Chunk
+		for {
+			c, err := s.Next()
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				t.Fatalf("Next: %v", err)
+			}
+			if c.Kind == llm.ChunkToolCallStart {
+				starts = append(starts, c)
+			}
+		}
+		if len(starts) != 2 || starts[0].ToolName != "get_time" || starts[1].ToolName != "read_file" {
+			t.Fatalf("starts = %+v, want [get_time, read_file]", starts)
+		}
+
+		resp, err := s.Response()
+		if err != nil {
+			t.Fatalf("Response: %v", err)
+		}
+		for _, b := range resp.Message.Content {
+			if tc, ok := b.(llm.ToolCallBlock); ok {
+				t.Fatalf("duplicate-id call dispatched: %+v", tc)
+			}
+		}
+		if len(resp.Malformed) != 2 {
+			t.Fatalf("expected 2 refused calls, got %d: %+v", len(resp.Malformed), resp.Malformed)
+		}
+		if !resp.Decoding.DuplicateIDsRefused {
+			t.Errorf("expected Decoding.DuplicateIDsRefused=true, got %+v", resp.Decoding)
+		}
+	})
+}
+
+func TestOmittedIndexNoIDZeroArgAndChunkedNameCallsStayIsolated(t *testing.T) {
+	t.Run("type separates zero-arg calls and preserves chunked name", func(t *testing.T) {
+		body := strings.Join([]string{
+			`data: {"choices":[{"delta":{"tool_calls":[{"type":"function","function":{"name":"get_"}}]}}]}`,
+			`data: {"choices":[{"delta":{"tool_calls":[{"function":{"name":"time"}}]}}]}`,
+			`data: {"choices":[{"delta":{"tool_calls":[{"type":"function","function":{"name":"list_files"}}]}}]}`,
+			`data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
+			`data: [DONE]`,
+		}, "\n\n") + "\n\n"
+
+		s := newStream(io.NopCloser(strings.NewReader(body)), "m", nil, Options{Name: "local"}, 0)
+		defer s.Close()
+
+		var starts []llm.Chunk
+		for {
+			c, err := s.Next()
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				t.Fatalf("Next: %v", err)
+			}
+			if c.Kind == llm.ChunkToolCallStart {
+				starts = append(starts, c)
+			}
+		}
+		if len(starts) != 2 {
+			t.Fatalf("got %d start chunks (%+v), want 2", len(starts), starts)
+		}
+		if starts[0].ToolName != "get_time" || starts[1].ToolName != "list_files" {
+			t.Fatalf("start names = [%q, %q], want [get_time, list_files]", starts[0].ToolName, starts[1].ToolName)
+		}
+
+		resp, err := s.Response()
+		if err != nil {
+			t.Fatalf("Response: %v", err)
+		}
+		if len(resp.Malformed) != 0 {
+			t.Fatalf("unexpected malformed calls: %+v", resp.Malformed)
+		}
+		var calls []llm.ToolCallBlock
+		for _, b := range resp.Message.Content {
+			if tc, ok := b.(llm.ToolCallBlock); ok {
+				calls = append(calls, tc)
+			}
+		}
+		if len(calls) != 2 || calls[0].Name != "get_time" || calls[1].Name != "list_files" {
+			t.Fatalf("calls = %+v, want [get_time, list_files]", calls)
+		}
+		if calls[0].ID == "" || calls[1].ID == "" || calls[0].ID == calls[1].ID {
+			t.Errorf("expected distinct synthesized ids, got %q and %q", calls[0].ID, calls[1].ID)
+		}
+	})
+
+	t.Run("zero-arg call followed by name and arguments flushes in order", func(t *testing.T) {
+		body := strings.Join([]string{
+			`data: {"choices":[{"delta":{"tool_calls":[{"function":{"name":"get_time"}}]}}]}`,
+			`data: {"choices":[{"delta":{"tool_calls":[{"function":{"name":"read_file","arguments":"{\"path\":\"a.go\"}"}}]}}]}`,
+			`data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
+			`data: [DONE]`,
+		}, "\n\n") + "\n\n"
+
+		s := newStream(io.NopCloser(strings.NewReader(body)), "m", nil, Options{Name: "local"}, 0)
+		defer s.Close()
+
+		var starts []llm.Chunk
+		for {
+			c, err := s.Next()
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				t.Fatalf("Next: %v", err)
+			}
+			if c.Kind == llm.ChunkToolCallStart {
+				starts = append(starts, c)
+			}
+		}
+		if len(starts) != 2 {
+			t.Fatalf("got %d start chunks (%+v), want 2", len(starts), starts)
+		}
+		if starts[0].ToolName != "get_time" || starts[0].ArgumentsRaw != "" {
+			t.Errorf("starts[0] = %+v, want get_time with empty args", starts[0])
+		}
+		if starts[1].ToolName != "read_file" || starts[1].ArgumentsRaw != `{"path":"a.go"}` {
+			t.Errorf("starts[1] = %+v, want read_file with args", starts[1])
+		}
+
+		resp, err := s.Response()
+		if err != nil {
+			t.Fatalf("Response: %v", err)
+		}
+		if len(resp.Malformed) != 0 {
+			t.Fatalf("unexpected malformed calls: %+v", resp.Malformed)
+		}
+		var calls []llm.ToolCallBlock
+		for _, b := range resp.Message.Content {
+			if tc, ok := b.(llm.ToolCallBlock); ok {
+				calls = append(calls, tc)
+			}
+		}
+		if len(calls) != 2 || calls[0].Name != "get_time" || string(calls[0].Arguments) != `{}` ||
+			calls[1].Name != "read_file" || string(calls[1].Arguments) != `{"path":"a.go"}` {
+			t.Fatalf("calls = %+v", calls)
+		}
+	})
+}
+
 func TestSynthesizeCallIDIncludesProcessHexNonceAndMonotonicCounter(t *testing.T) {
 	id1 := synthesizeCallID("local")
 	id2 := synthesizeCallID("fallback")
