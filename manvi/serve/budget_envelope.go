@@ -12,9 +12,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
+	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
 )
 
 const (
@@ -30,6 +32,9 @@ const (
 	BudgetKeyPathEnv = "WAYLODE_BUDGET_KEY_PATH"
 	// BudgetConsumptionEvidenceType is the dc-store evidence row type for durable consumption records.
 	BudgetConsumptionEvidenceType = "waylode.budget.consumption"
+	// OpHostBudgetAuthorizeCredit is the reverse RPC op sent to the desktop host
+	// to authorize metered spend against gitpulse-relay.
+	OpHostBudgetAuthorizeCredit = "budget.authorize_credit"
 
 	budgetHMACDomainPrefix     = "waylode-budget-envelope-v1:"
 	budgetEnvelopeVersion      = 1
@@ -93,6 +98,109 @@ type RelayCreditAuthResult struct {
 // (or a test double) before authorizing a budgeted spawn or verification.
 type RelayCreditAuthorizer interface {
 	AuthorizeSpend(ctx context.Context, req RelayCreditAuthRequest) (RelayCreditAuthResult, error)
+}
+
+type wireAuthorizeCreditParams struct {
+	RootTaskID        string `json:"root_task_id"`
+	Kind              string `json:"kind"`
+	RequestID         string `json:"request_id"`
+	ConsumedSpendNano uint64 `json:"consumed_spend_nano"`
+	EstimatedCostNano uint64 `json:"estimated_cost_nano"`
+	USDCeilingNano    uint64 `json:"usd_ceiling_nano"`
+}
+
+type wireAuthorizeCreditResult struct {
+	Allowed                  bool   `json:"allowed"`
+	AuthorizedUSDCeilingNano uint64 `json:"authorized_usd_ceiling_nano"`
+	ReasonCode               string `json:"reason_code,omitempty"`
+	Message                  string `json:"message,omitempty"`
+}
+
+// HostRelayCreditAuthorizer is the production RelayCreditAuthorizer that
+// delegates credit authorization to the controlling desktop host over the
+// reverse RPC channel (`budget.authorize_credit`). Manvi holds no billing
+// credentials; the host enforces consent and talks to gitpulse-relay.
+type HostRelayCreditAuthorizer struct {
+	rpc     *HostRPC
+	timeout time.Duration
+}
+
+// NewHostRelayCreditAuthorizer constructs a fail-closed HostRelayCreditAuthorizer.
+// A non-positive timeout defaults to budget.DefaultHostRPCTimeout.
+func NewHostRelayCreditAuthorizer(rpc *HostRPC, timeout time.Duration) *HostRelayCreditAuthorizer {
+	if timeout <= 0 {
+		timeout = budget.DefaultHostRPCTimeout
+	}
+	return &HostRelayCreditAuthorizer{
+		rpc:     rpc,
+		timeout: timeout,
+	}
+}
+
+// AuthorizeSpend sends a `budget.authorize_credit` reverse RPC over HostRPC.Call
+// and fails closed on nil RPC, disconnected host stream, timeout, or RPC error.
+func (a *HostRelayCreditAuthorizer) AuthorizeSpend(ctx context.Context, req RelayCreditAuthRequest) (RelayCreditAuthResult, error) {
+	if a == nil || a.rpc == nil {
+		return RelayCreditAuthResult{}, ErrHostUnavailable
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	callCtx, cancel := context.WithTimeout(ctx, a.timeout)
+	defer cancel()
+
+	var res wireAuthorizeCreditResult
+	err := a.rpc.Call(callCtx, OpHostBudgetAuthorizeCredit, wireAuthorizeCreditParams{
+		RootTaskID:        req.RootTaskID,
+		Kind:              req.Kind,
+		RequestID:         req.RequestID,
+		ConsumedSpendNano: req.ConsumedSpendNano,
+		EstimatedCostNano: req.EstimatedCostNano,
+		USDCeilingNano:    req.USDCeilingNano,
+	}, &res)
+	if err != nil {
+		return RelayCreditAuthResult{}, err
+	}
+	return RelayCreditAuthResult{
+		Allowed:                  res.Allowed,
+		AuthorizedUSDCeilingNano: res.AuthorizedUSDCeilingNano,
+		ReasonCode:               res.ReasonCode,
+		Message:                  res.Message,
+	}, nil
+}
+
+type rootTaskLockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
+var (
+	budgetRootTaskLocksMu sync.Mutex
+	budgetRootTaskLocks   = make(map[string]*rootTaskLockEntry)
+)
+
+// lockBudgetRootTask serializes budget reads, relay credit authorization, and
+// durable spend writes for rootTaskID across both ManagedRunner and VerifyRunner.
+func lockBudgetRootTask(rootTaskID string) func() {
+	budgetRootTaskLocksMu.Lock()
+	entry := budgetRootTaskLocks[rootTaskID]
+	if entry == nil {
+		entry = &rootTaskLockEntry{}
+		budgetRootTaskLocks[rootTaskID] = entry
+	}
+	entry.refs++
+	budgetRootTaskLocksMu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		budgetRootTaskLocksMu.Lock()
+		entry.refs--
+		if entry.refs == 0 && budgetRootTaskLocks[rootTaskID] == entry {
+			delete(budgetRootTaskLocks, rootTaskID)
+		}
+		budgetRootTaskLocksMu.Unlock()
+	}
 }
 
 type budgetEvidenceStore interface {
@@ -254,7 +362,7 @@ func resolveBudgetKey(override *[32]byte) ([32]byte, bool, error) {
 		candidate := filepath.Join(cfgDir, "waylode", BudgetKeyFile)
 		if _, statErr := os.Stat(candidate); statErr == nil {
 			k, err := LoadBudgetKeyAt(candidate)
-			return k, false, err
+			return k, true, err
 		}
 	}
 	return [32]byte{}, false, nil
@@ -410,7 +518,7 @@ func (r *ManagedRunner) authorizeBudgetEnvelope(ctx context.Context, requestID, 
 	}
 
 	key, configured, keyErr := resolveBudgetKey(keyOverride)
-	mustEnforce := rawEnvelope != "" || requireBudget || configured
+	mustEnforce := rawEnvelope != "" || requireBudget || creditAuth != nil || configured
 	if !mustEnforce {
 		return "", nil
 	}
@@ -430,6 +538,9 @@ func (r *ManagedRunner) authorizeBudgetEnvelope(ctx context.Context, requestID, 
 	if err != nil {
 		return "", err
 	}
+
+	unlockTask := lockBudgetRootTask(claims.RootTaskID)
+	defer unlockTask()
 
 	var consumed ConsumedBudget
 	var already bool
@@ -494,7 +605,7 @@ func (r *ManagedRunner) authorizeBudgetEnvelope(ctx context.Context, requestID, 
 func (r *VerifyRunner) authorizeVerifyBudget(ctx context.Context, params VerifyTaskParams) error {
 	rawEnvelope := strings.TrimSpace(params.BudgetEnvelope)
 	key, configured, keyErr := resolveBudgetKey(r.deps.BudgetKey)
-	mustEnforce := rawEnvelope != "" || r.deps.RequireBudgetEnvelope || r.deps.BudgetKey != nil || configured
+	mustEnforce := rawEnvelope != "" || r.deps.RequireBudgetEnvelope || r.deps.BudgetKey != nil || r.deps.CreditAuthorizer != nil || configured
 	if !mustEnforce {
 		return nil
 	}
@@ -519,6 +630,8 @@ func (r *VerifyRunner) authorizeVerifyBudget(ctx context.Context, params VerifyT
 	if claims.RemainingVerifications == 0 {
 		return &store.WorkbenchError{Code: "budget_refused", Message: "budget envelope verification ceiling exhausted"}
 	}
+	unlockTask := lockBudgetRootTask(claims.RootTaskID)
+	defer unlockTask()
 	consumed, err := ReadConsumedBudget(ctx, r.deps.Client, claims.RootTaskID)
 	if err != nil {
 		return &store.WorkbenchError{Code: "store_error", Message: err.Error()}

@@ -1,11 +1,16 @@
 package serve
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"math"
+	"slices"
 	"sync"
+	"time"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 )
 
 const (
@@ -22,7 +27,30 @@ const (
 	// ErrBudgetExceeded is returned when a run or budget group has reached its
 	// configured dollar ceiling. Not retryable without raising the cap.
 	ErrBudgetExceeded = "E_BUDGET_EXCEEDED"
+
+	// BudgetPoolEvidenceType is the dc-store evidence row type for durable
+	// BudgetPool group registrations, spend increments, and releases.
+	BudgetPoolEvidenceType = "waylode.budget.pool"
+	// BudgetPoolEvidenceTaskID is the synthetic task_id used to store and query
+	// durable BudgetPool evidence records in dc-store.
+	BudgetPoolEvidenceTaskID = "__waylode_budget_pool__"
 )
+
+const (
+	budgetPoolEvidenceVersion = 1
+	budgetPoolStoreTimeout    = 5 * time.Second
+)
+
+type budgetPoolRecord struct {
+	V            uint32  `json:"v"`
+	Action       string  `json:"action"` // "register" | "spend" | "release"
+	GroupID      string  `json:"group_id"`
+	MaxBudgetUSD float64 `json:"max_budget_usd,omitempty"`
+	SpentUSD     float64 `json:"spent_usd,omitempty"`
+	DeltaUSD     float64 `json:"delta_usd,omitempty"`
+	Exhausted    bool    `json:"exhausted,omitempty"`
+	RecordedAtMs uint64  `json:"recorded_at_ms"`
+}
 
 const maxBudgetUSD = 1_000_000.0
 
@@ -110,11 +138,115 @@ func (g *budgetGroup) status() BudgetGroupStatus {
 type BudgetPool struct {
 	mu     sync.Mutex
 	groups map[string]*budgetGroup
+	store  budgetEvidenceStore
 }
 
-// NewBudgetPool constructs an empty BudgetPool.
+// NewBudgetPool constructs an empty in-memory BudgetPool.
 func NewBudgetPool() *BudgetPool {
 	return &BudgetPool{groups: make(map[string]*budgetGroup)}
+}
+
+// NewBudgetPoolWithStore constructs a BudgetPool backed by dc-store evidence
+// records and hydrates any active groups persisted prior to restart.
+func NewBudgetPoolWithStore(ctx context.Context, evStore budgetEvidenceStore) (*BudgetPool, error) {
+	p := &BudgetPool{
+		groups: make(map[string]*budgetGroup),
+		store:  evStore,
+	}
+	if evStore != nil {
+		if err := p.hydrate(ctx); err != nil {
+			return nil, err
+		}
+	}
+	return p, nil
+}
+
+func (p *BudgetPool) hydrate(ctx context.Context) error {
+	if p.store == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	callCtx, cancel := context.WithTimeout(ctx, budgetPoolStoreTimeout)
+	defer cancel()
+	rows, _, err := p.store.EvidenceList(callCtx, BudgetPoolEvidenceTaskID)
+	if err != nil {
+		return fmt.Errorf("hydrate budget pool from dc-store: %w", err)
+	}
+	slices.SortFunc(rows, func(a, b store.EvidenceRow) int {
+		return cmp.Compare(a.ID, b.ID)
+	})
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, row := range rows {
+		if row.Type != BudgetPoolEvidenceType {
+			continue
+		}
+		var rec budgetPoolRecord
+		if err := json.Unmarshal(row.DataJSON, &rec); err != nil {
+			return fmt.Errorf("decode persisted budget pool record: %w", err)
+		}
+		if rec.GroupID == "" {
+			continue
+		}
+		switch rec.Action {
+		case "register":
+			g := p.groups[rec.GroupID]
+			if g == nil {
+				g = &budgetGroup{
+					id:           rec.GroupID,
+					maxBudgetUSD: rec.MaxBudgetUSD,
+					spentUSD:     rec.SpentUSD,
+					exhausted:    rec.Exhausted || rec.SpentUSD >= rec.MaxBudgetUSD,
+					lanes:        make(map[string]context.CancelFunc),
+				}
+				p.groups[rec.GroupID] = g
+			} else {
+				g.maxBudgetUSD = rec.MaxBudgetUSD
+				g.exhausted = rec.Exhausted || g.spentUSD >= g.maxBudgetUSD
+			}
+		case "spend":
+			g := p.groups[rec.GroupID]
+			if g == nil {
+				g = &budgetGroup{
+					id:           rec.GroupID,
+					maxBudgetUSD: rec.MaxBudgetUSD,
+					lanes:        make(map[string]context.CancelFunc),
+				}
+				p.groups[rec.GroupID] = g
+			}
+			if rec.SpentUSD > g.spentUSD {
+				g.spentUSD = rec.SpentUSD
+			} else if rec.DeltaUSD > 0 {
+				g.spentUSD += rec.DeltaUSD
+			}
+			if rec.Exhausted || (g.maxBudgetUSD > 0 && g.spentUSD >= g.maxBudgetUSD) {
+				g.exhausted = true
+			}
+		case "release":
+			delete(p.groups, rec.GroupID)
+		}
+	}
+	return nil
+}
+
+func (p *BudgetPool) persistRecordLocked(rec budgetPoolRecord) *Error {
+	if p.store == nil {
+		return nil
+	}
+	rec.V = budgetPoolEvidenceVersion
+	rec.RecordedAtMs = uint64(max(0, time.Now().UnixMilli()))
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		return &Error{Code: ErrInternal, Message: fmt.Sprintf("encode budget pool record: %v", err)}
+	}
+	callCtx, cancel := context.WithTimeout(context.Background(), budgetPoolStoreTimeout)
+	defer cancel()
+	if _, err := p.store.EvidenceAppend(callCtx, BudgetPoolEvidenceType, BudgetPoolEvidenceTaskID, "", "", raw); err != nil {
+		return &Error{Code: ErrInternal, Message: fmt.Sprintf("persist budget pool record in dc-store: %v", err)}
+	}
+	return nil
 }
 
 // Register creates or updates a budget group with the given dollar cap.
@@ -127,6 +259,9 @@ func (p *BudgetPool) Register(groupID string, maxUSD float64) (BudgetGroupStatus
 	}
 	p.mu.Lock()
 	g := p.groups[groupID]
+	var prevMax float64
+	var prevExhausted bool
+	existed := g != nil
 	if g == nil {
 		g = &budgetGroup{
 			id:           groupID,
@@ -135,8 +270,26 @@ func (p *BudgetPool) Register(groupID string, maxUSD float64) (BudgetGroupStatus
 		}
 		p.groups[groupID] = g
 	} else {
+		prevMax = g.maxBudgetUSD
+		prevExhausted = g.exhausted
 		g.maxBudgetUSD = maxUSD
 		g.exhausted = g.spentUSD >= g.maxBudgetUSD
+	}
+	if perr := p.persistRecordLocked(budgetPoolRecord{
+		Action:       "register",
+		GroupID:      groupID,
+		MaxBudgetUSD: g.maxBudgetUSD,
+		SpentUSD:     g.spentUSD,
+		Exhausted:    g.exhausted,
+	}); perr != nil {
+		if !existed {
+			delete(p.groups, groupID)
+		} else {
+			g.maxBudgetUSD = prevMax
+			g.exhausted = prevExhausted
+		}
+		p.mu.Unlock()
+		return BudgetGroupStatus{}, perr
 	}
 	var toCancel []context.CancelFunc
 	if g.exhausted {
@@ -173,6 +326,13 @@ func (p *BudgetPool) Release(groupID string) *Error {
 	g := p.groups[groupID]
 	var toCancel []context.CancelFunc
 	if g != nil {
+		if perr := p.persistRecordLocked(budgetPoolRecord{
+			Action:  "release",
+			GroupID: groupID,
+		}); perr != nil {
+			p.mu.Unlock()
+			return perr
+		}
 		toCancel = drainCancels(g)
 		delete(p.groups, groupID)
 	}
@@ -253,12 +413,29 @@ func (p *BudgetPool) RecordSpend(groupID, _ string, deltaUSD float64) (BudgetGro
 		p.mu.Unlock()
 		return BudgetGroupStatus{}, false, badRequest("unknown budget group %q", groupID)
 	}
+	prevSpent := g.spentUSD
+	prevExhausted := g.exhausted
 	g.spentUSD += deltaUSD
 	tripped := false
-	var toCancel []context.CancelFunc
 	if g.spentUSD >= g.maxBudgetUSD {
 		g.exhausted = true
 		tripped = true
+	}
+	if perr := p.persistRecordLocked(budgetPoolRecord{
+		Action:       "spend",
+		GroupID:      groupID,
+		MaxBudgetUSD: g.maxBudgetUSD,
+		SpentUSD:     g.spentUSD,
+		DeltaUSD:     deltaUSD,
+		Exhausted:    g.exhausted,
+	}); perr != nil {
+		g.spentUSD = prevSpent
+		g.exhausted = prevExhausted
+		p.mu.Unlock()
+		return BudgetGroupStatus{}, false, perr
+	}
+	var toCancel []context.CancelFunc
+	if tripped {
 		toCancel = drainCancels(g)
 	}
 	st := g.status()
