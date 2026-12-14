@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"reflect"
 	"sort"
@@ -1032,13 +1033,13 @@ func structuredContentMatchesText(raw json.RawMessage, blocks []mcp.ContentBlock
 		}
 		if !parsedReady {
 			parsedReady = true
-			parsedOK = json.Unmarshal(compactStructured.Bytes(), &parsedStructured) == nil
+			parsedOK = decodeJSONExactNumbers(compactStructured.Bytes(), &parsedStructured) == nil
 		}
 		if !parsedOK {
 			continue
 		}
 		var parsedText any
-		if json.Unmarshal(compactText.Bytes(), &parsedText) != nil {
+		if decodeJSONExactNumbers(compactText.Bytes(), &parsedText) != nil {
 			continue
 		}
 		if reflect.DeepEqual(parsedText, parsedStructured) {
@@ -1046,6 +1047,22 @@ func structuredContentMatchesText(raw json.RawMessage, blocks []mcp.ContentBlock
 		}
 	}
 	return false
+}
+
+// decodeJSONExactNumbers decodes data with numbers kept as json.Number
+// literals, so two distinct integers never collapse to the same float64 and
+// compare equal. Numbers spelled differently (1 and 1.0) compare unequal,
+// which errs toward keeping structuredContent rather than dropping it.
+func decodeJSONExactNumbers(data []byte, v any) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	if err := dec.Decode(v); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return errors.New("trailing data after JSON value")
+	}
+	return nil
 }
 
 func renderMCPStructuredContent(raw json.RawMessage) string {
