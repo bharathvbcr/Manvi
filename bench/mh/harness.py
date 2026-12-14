@@ -207,6 +207,8 @@ class Result:
         self.output_tokens = 0
         self.model_latency_s = 0.0
         self.errors = []
+        self.tool_errors = []
+        self.infra_errors = []
         self.events = []
         self.verify_output = ""
         self.verify_runs = 0
@@ -358,8 +360,9 @@ class Harness:
                 elapsed = time.time() - t0
                 if wall > 0 and elapsed >= wall:
                     self.res.stop_reason = "wall_timeout"
-                    self.res.errors.append(
-                        f"episode exceeded {wall:.0f}s wall clock and was failed")
+                    msg = f"episode exceeded {wall:.0f}s wall clock and was failed"
+                    self.res.infra_errors.append(msg)
+                    self.res.errors.append(msg)
                     self.res.events.append(
                         {"t": "wall_timeout", "elapsed_s": round(elapsed, 1),
                          "wall_s": wall})
@@ -395,10 +398,11 @@ class Harness:
                         {"t": "context_exhausted", "step": self.res.steps,
                          "prompt_tokens": reply.prompt_tokens,
                          "num_ctx": self.num_ctx})
-                    self.res.errors.append(
-                        f"prompt reached {reply.prompt_tokens} tokens against "
-                        f"num_ctx={self.num_ctx}; stopping rather than letting the "
-                        f"server silently drop context")
+                    msg = (f"prompt reached {reply.prompt_tokens} tokens against "
+                           f"num_ctx={self.num_ctx}; stopping rather than letting the "
+                           f"server silently drop context")
+                    self.res.infra_errors.append(msg)
+                    self.res.errors.append(msg)
                     self.res.stop_reason = "context_exhausted"
                     break
 
@@ -422,9 +426,10 @@ class Harness:
                         truncated_nudges += 1
                         if truncated_nudges > MAX_TRUNCATED_NUDGES:
                             self.res.stop_reason = "no_tool_call"
-                            self.res.errors.append(
-                                f"model hit the output limit {truncated_nudges} turns "
-                                f"in a row without making a tool call")
+                            msg = (f"model hit the output limit {truncated_nudges} turns "
+                                   f"in a row without making a tool call")
+                            self.res.infra_errors.append(msg)
+                            self.res.errors.append(msg)
                             self.res.events.append(
                                 {"t": "truncated_stall", "step": self.res.steps,
                                  "turns": truncated_nudges})
@@ -485,10 +490,14 @@ class Harness:
                         out = self.dispatch(call)
                     except ToolError as e:
                         out = f"error: {e}"
-                        self.res.errors.append(str(e))
+                        msg = str(e)
+                        self.res.tool_errors.append(msg)
+                        self.res.errors.append(msg)
                     except Exception as e:  # a tool bug must not kill the run
                         out = f"error: {type(e).__name__}: {e}"
-                        self.res.errors.append(f"{type(e).__name__}: {e}")
+                        msg = f"{type(e).__name__}: {e}"
+                        self.res.tool_errors.append(msg)
+                        self.res.errors.append(msg)
                     recent.append((sig, hashlib.sha256(
                         out.encode("utf-8", "replace")).hexdigest()))
                     if len(recent) > LOOP_WINDOW:
@@ -564,14 +573,17 @@ class Harness:
             wall = self.cfg.wall_s or 0
             if wall > 0 and elapsed >= wall:
                 self.res.stop_reason = "wall_timeout"
-                self.res.errors.append(
-                    f"episode exceeded {wall:.0f}s wall clock ({type(e).__name__}: {e})")
+                msg = f"episode exceeded {wall:.0f}s wall clock ({type(e).__name__}: {e})"
+                self.res.infra_errors.append(msg)
+                self.res.errors.append(msg)
                 self.res.events.append(
                     {"t": "wall_timeout", "elapsed_s": round(elapsed, 1),
                      "wall_s": wall, "cause": type(e).__name__})
             else:
                 self.res.stop_reason = f"error:{type(e).__name__}"
-                self.res.errors.append(f"{type(e).__name__}: {e}")
+                msg = f"{type(e).__name__}: {e}"
+                self.res.infra_errors.append(msg)
+                self.res.errors.append(msg)
 
         # The wall clock is a hard fail line, checked here and not only before a
         # model call: a turn whose tool dispatch crosses the wall and then
@@ -582,9 +594,10 @@ class Harness:
         if wall > 0 and (time.time() - t0) >= wall \
                 and self.res.stop_reason != "wall_timeout":
             self.res.stop_reason = "wall_timeout"
-            self.res.errors.append(
-                f"episode crossed the {wall:.0f}s wall clock during tool "
-                f"dispatch or the final gate and was failed")
+            msg = (f"episode crossed the {wall:.0f}s wall clock during tool "
+                   f"dispatch or the final gate and was failed")
+            self.res.infra_errors.append(msg)
+            self.res.errors.append(msg)
             self.res.events.append(
                 {"t": "wall_timeout", "elapsed_s": round(time.time() - t0, 1),
                  "wall_s": wall, "where": "post_loop"})

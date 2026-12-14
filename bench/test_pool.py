@@ -801,6 +801,79 @@ with tempfile.TemporaryDirectory() as root:
     check("two arms on the SAME protocol are not accused of differing",
           "different protocols" not in r.stdout, r.stdout[-400:])
 
+print("prompt_tokens, tool_errors, infra_errors and rates in compare.py")
+with tempfile.TemporaryDirectory() as root:
+    # Cell 1: full modern summary with prompt_tokens, tool_calls, tool_errors, infra_errors
+    c1 = src("m__full__m1", [0, 1], TASKS[:2], cfg="full")
+    for i, row in enumerate(c1["rows"]):
+        row["prompt_tokens"] = 1000 + i * 100
+        row["tool_calls"] = 4
+        row["tool_errors"] = 1 if i % 2 == 0 else 0
+        row["infra_errors"] = 1 if i == 3 else 0
+    c1_dir = os.path.join(root, c1["dir"])
+    os.makedirs(c1_dir, exist_ok=True)
+    with open(os.path.join(c1_dir, "summary.json"), "w") as f:
+        json.dump({
+            "model": MODEL, "config": c1["config"],
+            "n": len(c1["rows"]), "passed": len(c1["rows"]),
+            "pass_rate": 100.0, "wall_s": 40.0,
+            "prompt_tokens": sum(x["prompt_tokens"] for x in c1["rows"]),
+            "output_tokens": 400,
+            "tool_calls": 16, "tool_errors": 2, "infra_errors": 1,
+            "tool_error_rate_per_episode": 0.5,
+            "tool_error_rate_per_call": 0.125,
+            "protocol": c1["protocol"], "rows": c1["rows"],
+        }, f)
+
+    # Cell 2: legacy/frozen summary lacking top-level prompt_tokens/tool_errors,
+    # rows lacking infra_errors, and 0 tool_calls (must yield null per-call rate).
+    c2 = src("m__baseline__m1", [0, 1], TASKS[:2], cfg="baseline",
+             flags={"envboot": False})
+    for row in c2["rows"]:
+        row["prompt_tokens"] = 500
+        row["tool_calls"] = 0
+        row["tool_errors"] = 3
+    c2_dir = os.path.join(root, c2["dir"])
+    os.makedirs(c2_dir, exist_ok=True)
+    with open(os.path.join(c2_dir, "summary.json"), "w") as f:
+        json.dump({
+            "model": MODEL, "config": c2["config"],
+            "n": len(c2["rows"]), "passed": len(c2["rows"]),
+            "pass_rate": 100.0, "wall_s": 40.0,
+            "output_tokens": 400,
+            "protocol": c2["protocol"], "rows": c2["rows"],
+        }, f)
+
+    out = os.path.join(root, "metrics.json")
+    r = run_compare(root, "--tag", "m1", "--json-out", out)
+    check("compare.py succeeds on mixed modern + legacy summaries",
+          r.returncode == 0, r.stdout[-400:] + r.stderr[-400:])
+    rep = json.load(open(out))
+    cell_full = rep["cells"][f"{MODEL}|full"]
+    cell_base = rep["cells"][f"{MODEL}|baseline"]
+    check("stats_report records prompt_tokens, tool_errors, infra_errors, and rates",
+          cell_full["prompt_tokens"] == 4600
+          and cell_full["tool_calls"] == 16
+          and cell_full["tool_errors"] == 2
+          and cell_full["infra_errors"] == 1
+          and cell_full["tool_error_rate_per_episode"] == 0.5
+          and cell_full["tool_error_rate_per_call"] == 0.125,
+          str(cell_full))
+    check("stats_report defaults missing infra_errors to 0 and 0 tool_calls rate to null",
+          cell_base["prompt_tokens"] == 2000
+          and cell_base["tool_calls"] == 0
+          and cell_base["tool_errors"] == 12
+          and cell_base["infra_errors"] == 0
+          and cell_base["tool_error_rate_per_episode"] == 3.0
+          and cell_base["tool_error_rate_per_call"] is None,
+          str(cell_base))
+    check("summary table prints prompt_tokens and falls back to row sums for legacy summaries",
+          "prompt_tokens" in r.stdout and "4,600" in r.stdout and "2,000" in r.stdout,
+          r.stdout[:1200])
+    check("summary table prints tool_errors and falls back to row sums for legacy summaries",
+          "tool_errors" in r.stdout and "12" in r.stdout,
+          r.stdout[:1200])
+
 print()
 print(f"{len(PASS)} passed, {len(FAIL)} failed")
 if FAIL:
