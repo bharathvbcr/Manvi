@@ -248,35 +248,6 @@ var contractOperations = map[string]contractOpSpec{
 	OpWorkReviewPR:                    {Params: "PRReviewParams", Result: "PRReviewResult"},
 }
 
-// contractErrorCodes is the canonical sorted list of all E_* wire error codes
-// defined in manvi/serve. Verified against the AST of manvi/serve/*.go.
-var contractErrorCodes = []string{
-	ErrBadRequest,
-	ErrBadRoot,
-	ErrBudgetExceeded,
-	ErrBusy,
-	ErrCancelled,
-	ErrContinueLimit,
-	ErrContinuePending,
-	ErrContinueRate,
-	ErrContinueUnresolved,
-	ErrContinueUnsupported,
-	ErrControllerBusy,
-	ErrDependency,
-	ErrHarnessBusy,
-	ErrHarnessMaterialise,
-	ErrHarnessNotFound,
-	ErrHarnessRefused,
-	ErrInternal,
-	ErrNotServed,
-	ErrProviderAuth,
-	ErrRunEnded,
-	ErrSignatureInvalid,
-	ErrTooLarge,
-	ErrTurnInFlight,
-	ErrUnreachable,
-}
-
 // contractTypeEnums records closed string enum domains by Go reflect.Type.
 var contractTypeEnums = map[reflect.Type][]string{
 	reflect.TypeFor[policy.Action]():   {string(policy.Allow), string(policy.Warn), string(policy.Deny)},
@@ -574,8 +545,7 @@ func currentContract(t *testing.T) serveContract {
 		}
 		opsMap[op] = spec
 	}
-	errs := slices.Clone(contractErrorCodes)
-	slices.Sort(errs)
+	errs := scanServeErrorCodes(t)
 
 	unknownRequestFields := make(map[string]string, len(full))
 	for _, op := range full {

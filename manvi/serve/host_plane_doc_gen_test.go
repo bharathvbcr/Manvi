@@ -4,8 +4,12 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -16,6 +20,7 @@ const (
 	docMarkerGoEmbedding   = "go-embedding"
 	docMarkerPolicyFile    = "policy-check-file"
 	docMarkerPolicyCommand = "policy-check-command"
+	docMarkerErrorCodes    = "error-codes"
 	docCanonicalRepoRoot   = "/abs/repo"
 	docRegenerateCommand   = "(cd manvi && MANVI_UPDATE_SERVE_DOCS=1 go test ./serve -run '^TestServeHostPlaneDocMatchesGenerator$')"
 	embedSnippetStart      = "// [embed-snippet:start]"
@@ -91,6 +96,7 @@ func renderServeHostPlaneDoc(t *testing.T) []byte {
 		docMarkerGoEmbedding:   renderGoEmbeddingSection(t),
 		docMarkerPolicyFile:    renderPolicyFileSection(t, contract),
 		docMarkerPolicyCommand: renderPolicyCommandSection(t, contract),
+		docMarkerErrorCodes:    renderErrorCodesSection(t, contract),
 	}
 
 	out := string(rawDoc)
@@ -99,6 +105,7 @@ func renderServeHostPlaneDoc(t *testing.T) []byte {
 		docMarkerGoEmbedding,
 		docMarkerPolicyFile,
 		docMarkerPolicyCommand,
+		docMarkerErrorCodes,
 	} {
 		out = replaceMarkedSection(t, out, id, sections[id])
 	}
@@ -178,6 +185,8 @@ func renderHelloSection(t *testing.T, c serveContract) string {
 	b.WriteString(renderTypeFieldsTable(t, c, "HelloParams"))
 	b.WriteString("\n**`HelloResult` schema** (from `contracts/serve.ops.schema.json`):\n\n")
 	b.WriteString(renderTypeFieldsTable(t, c, "HelloResult"))
+	b.WriteString("\n**`OpLimit` schema** (from `contracts/serve.ops.schema.json`):\n\n")
+	b.WriteString(renderTypeFieldsTable(t, c, "OpLimit"))
 	return b.String()
 }
 
@@ -286,6 +295,110 @@ func renderPolicyCommandSection(t *testing.T, c serveContract) string {
 	b.WriteString("**`CommandCheckParams` schema** (from `contracts/serve.ops.schema.json`):\n\n")
 	b.WriteString(renderTypeFieldsTable(t, c, "CommandCheckParams"))
 	b.WriteString("\nReturns `PolicyDecision` (see schema table under `policy.check.file`).")
+	return b.String()
+}
+
+type serveErrorCodeDoc struct {
+	Code    string
+	Const   string
+	File    string
+	Summary string
+}
+
+func scanServeErrorCodeDocs(t *testing.T) map[string]serveErrorCodeDoc {
+	t.Helper()
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fset := token.NewFileSet()
+	docs := map[string]serveErrorCodeDoc{}
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		file, err := parser.ParseFile(fset, name, nil, parser.ParseComments)
+		if err != nil {
+			t.Fatalf("parse %s: %v", name, err)
+		}
+		for _, decl := range file.Decls {
+			gd, ok := decl.(*ast.GenDecl)
+			if !ok || gd.Tok != token.CONST {
+				continue
+			}
+			for _, spec := range gd.Specs {
+				vs, ok := spec.(*ast.ValueSpec)
+				if !ok {
+					continue
+				}
+				for i, val := range vs.Values {
+					lit, ok := val.(*ast.BasicLit)
+					if !ok || lit.Kind != token.STRING {
+						continue
+					}
+					code, err := strconv.Unquote(lit.Value)
+					if err != nil || !strings.HasPrefix(code, "E_") {
+						continue
+					}
+					constName := ""
+					if i < len(vs.Names) {
+						constName = vs.Names[i].Name
+					}
+					docGroup := vs.Doc
+					if docGroup == nil && len(gd.Specs) == 1 {
+						docGroup = gd.Doc
+					}
+					summary := summarizeErrorDoc(docGroup)
+					docs[code] = serveErrorCodeDoc{
+						Code:    code,
+						Const:   constName,
+						File:    "manvi/serve/" + name,
+						Summary: summary,
+					}
+				}
+			}
+		}
+	}
+	return docs
+}
+
+func summarizeErrorDoc(cg *ast.CommentGroup) string {
+	if cg == nil {
+		return "—"
+	}
+	raw := strings.TrimSpace(cg.Text())
+	if raw == "" {
+		return "—"
+	}
+	// Take the first paragraph so the table stays concise and single-line.
+	if idx := strings.Index(raw, "\n\n"); idx >= 0 {
+		raw = raw[:idx]
+	}
+	summary := strings.Join(strings.Fields(raw), " ")
+	summary = strings.ReplaceAll(summary, "|", "\\|")
+	return summary
+}
+
+func renderErrorCodesSection(t *testing.T, c serveContract) string {
+	t.Helper()
+	if len(c.Errors) == 0 {
+		t.Fatal("contract declares no E_* error codes")
+	}
+	docs := scanServeErrorCodeDocs(t)
+	codes := slices.Clone(c.Errors)
+	slices.Sort(codes)
+
+	var b strings.Builder
+	b.WriteString("| Code | Go constant | Source | Meaning |\n")
+	b.WriteString("|---|---|---|---|\n")
+	for _, code := range codes {
+		info, ok := docs[code]
+		if !ok {
+			t.Fatalf("error code %q in contract was not found in non-test manvi/serve/*.go", code)
+		}
+		fmt.Fprintf(&b, "| `%s` | `%s` | `%s` | %s |\n", info.Code, info.Const, info.File, info.Summary)
+	}
 	return b.String()
 }
 

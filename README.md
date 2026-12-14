@@ -391,14 +391,21 @@ Append-only compaction means warm requests reuse the cached KV prefix — **1.5s
 
 ### 1. Install `manvi`
 
-```bash
-# Option A: Install directly with Go (no clone required; needs Go matching manvi/go.mod)
-go install github.com/bharathvbcr/Manvi/manvi/cmd/manvi@latest
+`manvi/go.mod` resolves `DevCouncil` and `gusset` from sibling checkouts via local `replace` directives (pinned in `scripts/module-pins.txt`), so building from source requires those sibling repositories beside `Manvi/`:
 
-# Option B: Install from this checkout (checks Go, installs binary, verifies PATH)
+```bash
+# Option A: Install from a checkout with sibling DevCouncil and gusset checkouts
 git clone https://github.com/bharathvbcr/Manvi.git
 cd Manvi
+bash scripts/fetch-modules.sh              # clones pinned DevCouncil and gusset at ../DevCouncil and ../gusset
 bash scripts/install.sh                    # or: bash scripts/install.sh --prefix ~/.local
+```
+
+If you build or embed `github.com/bharathvbcr/Manvi/manvi` from your own Go module, keep sibling checkouts of `DevCouncil` and `gusset` and mirror `manvi/go.mod`'s `replace` directives in your consumer `go.mod` (adjusting relative paths to your module directory):
+
+```go
+replace github.com/bharathvbcr/DevCouncil/backend/go_orchestrator => ../../DevCouncil/backend/go_orchestrator
+replace github.com/bharathvbcr/gusset => ../../gusset
 ```
 
 Ensure Go's bin directory (`"$(go env GOPATH)/bin"`, or `~/.local/bin` if `--prefix ~/.local`) is on `PATH`, then confirm:
@@ -431,6 +438,8 @@ manvi probe local          # certify wire contract with a live tool call
 export ANTHROPIC_API_KEY="sk-ant-..."
 manvi use cloud            # persist cloud provider for CLI, scripts, and Waylode
 ```
+
+Hosts and scripts that avoid placing API keys in process environments can pass them over an inherited pipe using **credential fd v1** (`MANVI_CREDENTIAL_FD=<fd>` with a JSON payload up to 16 KiB, read once into memory at startup; `manvi version --json` advertises `"accepts_credential_fd": 1`). See [Child processes](docs/CLI_AND_CONFIGURATION.md#child-processes).
 
 #### Managed Claude & Antigravity terminal sign-in (`manvi serve` / Waylode)
 

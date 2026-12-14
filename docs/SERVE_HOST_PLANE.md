@@ -205,6 +205,13 @@ manvi serve --listen /absolute/private-dir/serve.sock [--idle-exit 5m] [--workbe
 | `protocol` | `integer` | yes | — |
 | `withheld_provider_env` | `string[]` | yes | nullable |
 | `withholds_provider_credentials` | `boolean` | yes | — |
+
+**`OpLimit` schema** (from `contracts/serve.ops.schema.json`):
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `deadline_ms` | `integer` | yes | — |
+| `lane` | `string` | yes | — |
 <!-- END GENERATED: hello -->
 
 ### Embedding and customization
@@ -238,6 +245,20 @@ if err := srv.Serve(ctx, stdin); err != nil {
 }
 ```
 <!-- END GENERATED: go-embedding -->
+
+**Go module resolution (`replace` directives):** `manvi/go.mod` requires local
+sibling checkouts of `DevCouncil` and `gusset` (pinned in
+`scripts/module-pins.txt` and fetched beside `Manvi/` by
+`scripts/fetch-modules.sh`). Because Go ignores `replace` directives in
+dependent modules, a consumer Go module importing
+`github.com/bharathvbcr/Manvi/manvi/serve` must keep sibling checkouts of
+`DevCouncil` and `gusset` and declare matching `replace` rules in its own
+`go.mod` (adjusting the relative paths to its directory):
+
+```go
+replace github.com/bharathvbcr/DevCouncil/backend/go_orchestrator => ../../DevCouncil/backend/go_orchestrator
+replace github.com/bharathvbcr/gusset => ../../gusset
+```
 
 Replacing `policy.check.file` or `policy.check.command` changes the host's
 security boundary. Manvi never replaces them by default; an embedding host
@@ -810,6 +831,41 @@ one of them.
 
 ---
 
+## Error Codes
+
+Every failed response sets `"ok": false` and returns an `Error` object (`{code, message, retryable?}`). Hosts should branch on `code` and `retryable`, never on `message`, and treat any unrecognised `E_*` code as a generic failure.
+
+<!-- BEGIN GENERATED: error-codes -->
+| Code | Go constant | Source | Meaning |
+|---|---|---|---|
+| `E_BAD_REQUEST` | `ErrBadRequest` | `manvi/serve/protocol.go` | ErrBadRequest is a malformed line, an unknown op, or params that do not decode. It is never retryable: the same bytes fail the same way. |
+| `E_BAD_ROOT` | `ErrBadRoot` | `manvi/serve/root.go` | ErrBadRoot means a repository root the request named is not usable: not absolute, missing, a symlink, or not the top of a git work tree. It is never retryable, and the server never substitutes its own working directory for it: a sidecar's cwd is wherever its host launched it, so an answer about that directory is an answer about the wrong tree. |
+| `E_BUDGET_EXCEEDED` | `ErrBudgetExceeded` | `manvi/serve/budget_pool.go` | ErrBudgetExceeded is returned when a run or budget group has reached its configured dollar ceiling. Not retryable without raising the cap. |
+| `E_BUSY` | `ErrBusy` | `manvi/serve/protocol.go` | ErrBusy means the request's lane already holds as many requests as it queues. Always retryable: nothing about the request was wrong. |
+| `E_CANCELLED` | `ErrCancelled` | `manvi/serve/protocol.go` | ErrCancelled means the host cancelled this request with serve.cancel before it finished. |
+| `E_CONTINUE_LIMIT` | `ErrContinueLimit` | `manvi/serve/managed_continue.go` | ErrContinueLimit means the run took all the turns it was prepared for, or its saved output has no room left for the claim. Not retryable. |
+| `E_CONTINUE_PENDING` | `ErrContinuePending` | `manvi/serve/managed_continue.go` | ErrContinuePending means the wait for the delivery's outcome ran out before it was known. Retrying with the same request id returns it. |
+| `E_CONTINUE_RATE` | `ErrContinueRate` | `manvi/serve/managed_continue.go` | ErrContinueRate means follow-ups came faster than one per continueMinInterval. Retryable. |
+| `E_CONTINUE_UNRESOLVED` | `ErrContinueUnresolved` | `manvi/serve/managed_continue.go` | ErrContinueUnresolved means a follow-up's delivery cannot be told from a lost one. It is never resent and the run ends unresolved. Not retryable, and the same request id answers the same way. |
+| `E_CONTINUE_UNSUPPORTED` | `ErrContinueUnsupported` | `manvi/serve/managed_continue.go` | ErrContinueUnsupported means the provider, or this run's preparation, cannot take a follow-up turn. Not retryable. |
+| `E_CONTROLLER_BUSY` | `ErrControllerBusy` | `manvi/serve/protocol.go` | ErrControllerBusy means a socket-served `manvi serve` already has a controlling client and this connection is not it. Retryable: the slot frees when that client disconnects, and serve.takeover replaces it on purpose. |
+| `E_DEPENDENCY` | `ErrDependency` | `manvi/serve/protocol.go` | ErrDependency means a configured local service was unavailable or its advertised contract was incompatible with this build. |
+| `E_HARNESS_BUSY` | `ErrHarnessBusy` | `manvi/serve/managed.go` | ErrHarnessBusy means the checkout is held: a managed run with a harness is live on it, or this attempt asks for a harness and another run is. Retryable once that run ends. |
+| `E_HARNESS_MATERIALISE` | `ErrHarnessMaterialise` | `manvi/serve/harness_materialise.go` | ErrHarnessMaterialise is the typed reason a managed run was aborted because its harness could not be written into the checkout, or taken out of it. |
+| `E_HARNESS_NOT_FOUND` | `ErrHarnessNotFound` | `manvi/serve/harness.go` | ErrHarnessNotFound means no spec has that name in the place named. |
+| `E_HARNESS_REFUSED` | `ErrHarnessRefused` | `manvi/serve/harness.go` | ErrHarnessRefused means the spec was found or supplied and is refused: it carries a field a spec may not carry, or fails validation. The message lists every problem. |
+| `E_INTERNAL` | `ErrInternal` | `manvi/serve/protocol.go` | ErrInternal is a defect in the harness rather than in the request. |
+| `E_NOT_SERVED` | `ErrNotServed` | `manvi/serve/protocol.go` | ErrNotServed is a model the server answered about and does not serve. Distinct from ErrUnreachable because the remedies differ: one is a process to start, the other a model to pull or a name to correct. |
+| `E_PROVIDER_AUTH` | `ErrProviderAuth` | `manvi/serve/assist.go` | ErrProviderAuth answers an assist call the model provider refused because it rejected the credential itself (Anthropic: HTTP 401, a wrong, revoked or disabled key). It is not retryable: the same key fails the same way until it is replaced. A host branches on the code, never on the message, which stays the runner's redacted provider text. |
+| `E_RUN_ENDED` | `ErrRunEnded` | `manvi/serve/managed_continue.go` | ErrRunEnded means the run no longer takes follow-ups: it ended, was stopped, or this host does not own it. |
+| `E_SIGNATURE_INVALID` | `ErrSignatureInvalid` | `manvi/serve/protocol.go` | ErrSignatureInvalid means cryptographic verification (such as an org policy bundle Ed25519 signature or SHA-256 digest) failed. Never retryable with the same bytes; enforcement fails closed. |
+| `E_TOO_LARGE` | `ErrTooLarge` | `manvi/serve/protocol.go` | ErrTooLarge is a request line past the wire cap. The session survives it; the remedy is a smaller request — fewer messages, or compaction. |
+| `E_TURN_IN_FLIGHT` | `ErrTurnInFlight` | `manvi/serve/managed_continue.go` | ErrTurnInFlight means a turn is running, or the run is not between turns. Retryable once the status read says parked. |
+| `E_UNREACHABLE` | `ErrUnreachable` | `manvi/serve/protocol.go` | ErrUnreachable is a server the harness could not reach. |
+<!-- END GENERATED: error-codes -->
+
+---
+
 ## Postures in `manvi serve`
 
 The `--posture` flag controls how the host server treats operations outside an active task scope:
@@ -830,3 +886,13 @@ To embed MANVI in a VS Code extension, JetBrains plugin, or Python script:
 4. Optionally call `local.scan` to discover runnable local servers before probing capabilities.
 5. Pass model completions through `chat.settle` to transparently recover function calls and sanitize chain-of-thought blocks.
 6. Do not rely on its stderr. `manvi serve` mirrors it, and the native broker's, into a redacted 7-day log (`manvi logs --path`; `MANVI_LOG_DIR`, `MANVI_FILE_LOG=0`). Set `MANVI_FILE_LOG=0` in the spawn environment if the host must leave no file. See [Logs](CLI_AND_CONFIGURATION.md#logs).
+
+### Credential handoff (`MANVI_CREDENTIAL_FD` v1)
+
+Hosts that do not want provider API keys in `manvi serve`'s process environment (where `/proc/<pid>/environ` or `ps e` can read them) should use **credential fd v1**:
+
+1. Probe `manvi version --json` and check for `"accepts_credential_fd": 1` (absent on older builds that only accept environment credentials).
+2. Write a single JSON object (for example `{"ANTHROPIC_API_KEY":"..."}`, at most 16 KiB) into a pipe, close the write end, and pass the inherited read descriptor number (`>= 3`) via `MANVI_CREDENTIAL_FD`.
+3. `manvi` reads the descriptor once at startup, closes it, unsets `MANVI_CREDENTIAL_FD`, keeps the credential in memory only, and exits non-zero without echoing the payload if it is malformed or names an unsupported key. Child processes never inherit provider credentials (`withholds_provider_credentials: true` and `withheld_provider_env` in `hello`).
+
+See [Child processes](CLI_AND_CONFIGURATION.md#child-processes) for the full credential-withholding and `MANVI_CREDENTIAL_FD` contract.
