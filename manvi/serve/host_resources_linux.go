@@ -10,6 +10,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// hostResourceSensorsSupported reports whether this platform has a sensor
+// implementation; without one the steward runs inactive.
+const hostResourceSensorsSupported = true
+
 func samplePlatformHostResources(_ context.Context, diskPath string) HostResourceSample {
 	var sample HostResourceSample
 

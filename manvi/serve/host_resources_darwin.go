@@ -11,6 +11,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// hostResourceSensorsSupported reports whether this platform has a sensor
+// implementation; without one the steward runs inactive.
+const hostResourceSensorsSupported = true
+
 func samplePlatformHostResources(ctx context.Context, diskPath string) HostResourceSample {
 	var sample HostResourceSample
 
@@ -38,7 +42,12 @@ func samplePlatformHostResources(ctx context.Context, diskPath string) HostResou
 	}
 
 	vmCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	out, err := exec.CommandContext(vmCtx, "/usr/bin/vm_stat").Output()
+	cmd := exec.CommandContext(vmCtx, "/usr/bin/vm_stat")
+	// vm_stat needs nothing from this process's environment, and a child must
+	// never inherit the provider keys it holds. LC_ALL=C keeps the output in the
+	// form parseDarwinVMStat reads.
+	cmd.Env = []string{"LC_ALL=C"}
+	out, err := cmd.Output()
 	cancel()
 	if err == nil {
 		if availMiB, ok := parseDarwinVMStat(string(out)); ok {

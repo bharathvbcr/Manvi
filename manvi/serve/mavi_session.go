@@ -646,7 +646,6 @@ func NewMaviManagedRunner(factory ManagedFactory, failureText func(error) string
 		jobs:         make(map[string]*managedJob),
 		follows:      make(map[string]*armedFollow),
 		pool:         NewBudgetPool(),
-		steward:      NewHostResourceSteward(HostResourceConfig{}),
 		maviSessions: make(map[string]*maviSessionEntry),
 	}, nil
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -437,12 +438,24 @@ type HostResourceSteward struct {
 	cancel  context.CancelFunc
 	done    chan struct{}
 	running bool
+	// inactive is set when the platform has no sensors and no sampler was
+	// injected; Start then does nothing and CheckAdmission never refuses.
+	inactive bool
 }
 
 // NewHostResourceSteward constructs an embedded host resource steward. Unless
 // SkipInitialSample is true, it captures one initial snapshot synchronously so
 // cached inline reads have live data immediately without blocking future calls.
+//
+// On a platform with no sensor implementation (anything but linux and darwin)
+// and no injected Sampler, the steward is inactive: it reports Active=false,
+// names every sensor as missing with the reason, never samples, and never
+// refuses admission. An unsupported platform is not a failed reading.
 func NewHostResourceSteward(cfg HostResourceConfig) *HostResourceSteward {
+	return newHostResourceSteward(cfg, hostResourceSensorsSupported)
+}
+
+func newHostResourceSteward(cfg HostResourceConfig, sensorsSupported bool) *HostResourceSteward {
 	cfg.Thresholds = cfg.Thresholds.withDefaults()
 	if cfg.EnterSamples <= 0 {
 		cfg.EnterSamples = defaultStewardEnterSamples
@@ -485,6 +498,15 @@ func NewHostResourceSteward(cfg HostResourceConfig) *HostResourceSteward {
 			Directives: []HostResourceDirective{},
 		},
 	}
+	if cfg.Sampler == nil && !sensorsSupported {
+		missing := []string{sensorDiskFreeGiB, sensorLoad1PerCPU, sensorMemAvailMiB, sensorSwapUsedMiB}
+		s.inactive = true
+		s.status.Active = false
+		s.status.MissingSensors = missing
+		s.status.Sample.Missing = slices.Clone(missing)
+		s.status.Reasons = []string{"sensors_unsupported: no host resource sensors on " + runtime.GOOS + "; launches are not gated"}
+		return s
+	}
 	if !cfg.SkipInitialSample {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		s.Tick(ctx)
@@ -497,6 +519,9 @@ func NewHostResourceSteward(cfg HostResourceConfig) *HostResourceSteward {
 // called. Calling Start while already running is a no-op.
 func (s *HostResourceSteward) Start(ctx context.Context) {
 	if s == nil {
+		return
+	}
+	if s.inactive {
 		return
 	}
 	s.runMu.Lock()
@@ -631,7 +656,7 @@ func (s *HostResourceSteward) Directives() HostResourceDirectivesResult {
 // tier is severe, pausing new managed and Mavi session launches until pressure
 // clears.
 func (s *HostResourceSteward) CheckAdmission() *Error {
-	if s == nil {
+	if s == nil || s.inactive {
 		return nil
 	}
 	s.mu.RLock()
