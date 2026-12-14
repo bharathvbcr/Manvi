@@ -112,7 +112,7 @@
       "why": "A re-exec helper, not a test of its own: TestMainClaimsTheCredentialFD runs it as a child to drive the real main() with the credential descriptor, and it skips when the suite reaches it directly."
     },
     {
-      "test": "github.com/bharathvbcr/Manvi/manvi/cmd/anthropic-account.TestExecCredentialFDRealExecHelper",
+      "test": "github.com/bharathvbcr/Manvi/manvi/anthropicaccount.TestExecCredentialFDRealExecHelper",
       "os": [
         "ubuntu-latest",
         "macos-latest"

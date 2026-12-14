@@ -1,6 +1,6 @@
 //go:build unix
 
-package main
+package anthropicaccount
 
 import (
 	"os"
@@ -14,7 +14,7 @@ import (
 // the write end is already closed, and the descriptor survives exec.
 func TestInheritablePipeCarriesThePayloadAcrossExec(t *testing.T) {
 	const payload = `{"ANTHROPIC_API_KEY":"sk-ant-pipe-test"}`
-	fd, err := inheritablePipe([]byte(payload))
+	fd, err := InheritablePipe([]byte(payload))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,7 +41,7 @@ func TestInheritablePipeCarriesThePayloadAcrossExec(t *testing.T) {
 }
 
 func TestInheritablePipeRefusesAPayloadThatMightBlock(t *testing.T) {
-	if _, err := inheritablePipe([]byte(strings.Repeat("x", 1<<20))); err == nil {
+	if _, err := InheritablePipe([]byte(strings.Repeat("x", 1<<20))); err == nil {
 		t.Fatal("an oversized payload was accepted")
 	}
 }

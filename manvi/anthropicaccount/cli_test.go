@@ -17,25 +17,6 @@ const (
 	testAltKey  = "test-alt-key-1111"
 )
 
-type fakeKeychain struct {
-	items map[string]string
-	reads []string
-}
-
-func (k *fakeKeychain) Read(service string) (string, error) {
-	k.reads = append(k.reads, service)
-	v, ok := k.items[service]
-	if !ok {
-		return "", ErrItemMissing
-	}
-	return v + "\n", nil
-}
-
-func (k *fakeKeychain) Has(service string) (bool, error) {
-	_, ok := k.items[service]
-	return ok, nil
-}
-
 type fakeLaunch struct {
 	path string
 	argv []string
@@ -222,26 +203,6 @@ func TestExecBaseEnvPreservesNonAnthropicAllowlistOnly(t *testing.T) {
 	}
 	if _, ok := env["ANTHROPIC_API_KEY"]; ok {
 		t.Fatalf("ExecBaseEnv must not restore ANTHROPIC_API_KEY: %v", env)
-	}
-}
-
-func TestIsAccountAlias(t *testing.T) {
-	for _, tc := range []struct {
-		argv0 string
-		want  bool
-	}{
-		{"anthropic-account", true},
-		{"/usr/local/bin/anthropic-account", true},
-		{"/home/u/.devcouncil/current/bin/anthropic-account", true},
-		{"anthropic-account.exe", true},
-		{"ANTHROPIC-ACCOUNT.EXE", true},
-		{"manvi", false},
-		{"/usr/local/bin/manvi", false},
-		{"", false},
-	} {
-		if got := IsAccountAlias(tc.argv0); got != tc.want {
-			t.Errorf("IsAccountAlias(%q) = %v, want %v", tc.argv0, got, tc.want)
-		}
 	}
 }
 

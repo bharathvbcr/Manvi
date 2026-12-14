@@ -1,4 +1,4 @@
-package main
+package anthropicaccount
 
 import (
 	"errors"
@@ -9,19 +9,19 @@ import (
 )
 
 // TestSecurityCLIMapsAMissingItem checks the one assumption about security(1)
-// the fake cannot: that a missing item exits 44 and reads as errItemMissing,
+// the fake cannot: that a missing item exits 44 and reads as ErrItemMissing,
 // not as a failure that would hide the "add it with" remedy. It asks for a
 // service nobody has, so no secret is read.
 func TestSecurityCLIMapsAMissingItem(t *testing.T) {
 	if _, err := os.Stat("/usr/bin/security"); err != nil {
 		t.Skip("no /usr/bin/security")
 	}
-	kc := securityCLI{user: "anthropic-account-test", timeout: 30 * time.Second}
+	kc := SecurityCLI{User: "anthropic-account-test", Timeout: 30 * time.Second}
 	service := "anthropic-account-test-absent-" + strconv.FormatInt(time.Now().UnixNano(), 36)
-	if _, err := kc.read(service); !errors.Is(err, errItemMissing) {
-		t.Fatalf("read of an absent item: %v, want errItemMissing", err)
+	if _, err := kc.Read(service); !errors.Is(err, ErrItemMissing) {
+		t.Fatalf("read of an absent item: %v, want ErrItemMissing", err)
 	}
-	ok, err := kc.has(service)
+	ok, err := kc.Has(service)
 	if err != nil || ok {
 		t.Fatalf("has of an absent item: %v, %v", ok, err)
 	}

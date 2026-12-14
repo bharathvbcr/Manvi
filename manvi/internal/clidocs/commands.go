@@ -246,14 +246,14 @@ var commands = []CommandSpec{
 	{
 		Name: "account",
 		UsageLines: []string{
-			"  manvi account <which|list|doctor|exec>",
+			"  manvi account <which|list|doctor|exec|version>",
 			"                                    Select an Anthropic account from ~/.anthropic-accounts or exec with its Keychain key",
 		},
 		DocRows: []CommandDocRow{
 			{
 				Title:       "Anthropic Account Selector",
-				Syntax:      "`manvi account <which\\|list\\|doctor\\|exec>`",
-				Description: "Select an Anthropic account from `~/.anthropic-accounts`, verify Keychain credentials, or exec a command with its Keychain key (also available via the `anthropic-account` Unix symlink).",
+				Syntax:      "`manvi account <which\\|list\\|doctor\\|exec\\|version>`",
+				Description: "Select an Anthropic account from `~/.anthropic-accounts`, verify Keychain credentials, or exec a command with its Keychain key. The standalone `anthropic-account` binary runs the same code.",
 			},
 		},
 		Prepare:     PrepareNever,

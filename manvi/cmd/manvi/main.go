@@ -169,15 +169,13 @@ func (a *answerWriter) Underlying() io.Writer { return a.to }
 func (a *answerWriter) Err() error { return a.err }
 
 func main() {
-	// Multi-call dispatch when invoked via an `anthropic-account` symlink, or
-	// directly as `manvi account ...`. Handled before ClaimFD so an inherited
-	// MANVI_CREDENTIAL_FD in the caller's environment is stripped and replaced
-	// by `exec --credential-fd` rather than claimed by the launcher itself.
-	if len(os.Args) > 0 && anthropicaccount.IsAccountAlias(os.Args[0]) {
-		os.Exit(anthropicaccount.RunMain("anthropic-account", os.Args[1:], os.Stdout, os.Stderr))
-	}
+	// `manvi account ...` is the anthropic-account launcher (package
+	// anthropicaccount, the same code the standalone binary runs). It is
+	// handled before ClaimFD so an inherited MANVI_CREDENTIAL_FD is stripped
+	// and replaced by `exec --credential-fd` rather than claimed by the
+	// launcher itself.
 	if len(os.Args) > 1 && os.Args[1] == "account" {
-		os.Exit(anthropicaccount.RunMain("manvi account", os.Args[2:], os.Stdout, os.Stderr))
+		os.Exit(anthropicaccount.RunMain("manvi account", accountVersion(), os.Args[2:], os.Stdout, os.Stderr))
 	}
 	// First, before any resolver exists or any child can be started: take the
 	// provider credentials a host handed over on a descriptor instead of in the
@@ -192,6 +190,10 @@ func main() {
 	os.Exit(exitStatus(os.Stdout, os.Stderr, os.Args[1:]))
 }
 
+// accountVersion is what `manvi account version` reports: this binary's
+// release stamp, read the way the standalone anthropic-account reads its own.
+func accountVersion() string { return anthropicaccount.VersionString(stampedVersion) }
+
 // exitStatus runs one invocation and returns the status the process exits with.
 //
 // It is separate from main so that the composition can be driven by a test:
@@ -201,7 +203,7 @@ func main() {
 // one line with nothing in it to get wrong.
 func exitStatus(stdout, notes io.Writer, args []string) int {
 	if len(args) > 0 && args[0] == "account" {
-		return anthropicaccount.RunMain("manvi account", args[1:], stdout, notes)
+		return anthropicaccount.RunMain("manvi account", accountVersion(), args[1:], stdout, notes)
 	}
 	// The one background mode keeps a durable log; every other command writes
 	// to the terminal that started it and nothing else. See durablelog.go.
@@ -602,7 +604,7 @@ var subcommandHelp = map[string]string{
 	"allow":        "usage: manvi allow PATH --reason TEXT\n\nGrant an audited human override for a soft-blocked write.",
 	"tool":         "usage: manvi tool NAME [--json ARGS]\n\nCall a native DevCouncil tool directly over the same path an agent takes.",
 	"providers":    "usage: manvi providers\n\nShow model providers, the active default provider, and whether each credential or server is ready.",
-	"account":      "usage: manvi account exec|which|list|doctor [options]\n\nSelect an Anthropic account from ~/.anthropic-accounts or exec a command with its Keychain key.",
+	"account":      "usage: manvi account exec|which|list|doctor|version [options]\n\nSelect an Anthropic account from ~/.anthropic-accounts or exec a command with its Keychain key.",
 	"agents":       "usage: manvi agents\n\nShow sub-agent roles: role → tier → model.",
 	"tiers":        "usage: manvi tiers\n\nShow the model and effort each tier runs at, and where each came from.",
 	"budget":       "usage: manvi budget [reconcile]\n\nShow Anthropic spend against MANVI_ANTHROPIC_BUDGET_USD, or reconcile exited reservations.",

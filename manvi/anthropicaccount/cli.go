@@ -9,7 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"os/user"
-	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"time"
 
@@ -30,7 +30,9 @@ type Keychain interface {
 type CLIDeps struct {
 	// Program is the display prefix for usage and diagnostics (for example
 	// "manvi account" or "anthropic-account").
-	Program  string
+	Program string
+	// Version is what the version subcommand prints after Program.
+	Version  string
 	Home     string
 	Cwd      string
 	Getenv   func(string) string
@@ -93,17 +95,11 @@ func (s *selector) choose(d CLIDeps, withFallback bool) (Selection, string, erro
 	return sel, path, err
 }
 
-// IsAccountAlias reports whether argv0 invokes the binary through an
-// anthropic-account compatibility symlink (or executable name).
-func IsAccountAlias(argv0 string) bool {
-	base := filepath.Base(argv0)
-	base = strings.TrimSuffix(strings.ToLower(base), ".exe")
-	return base == "anthropic-account"
-}
-
 // RunMain executes the account CLI with real OS dependencies and returns the
-// process exit status (0 ok, 1 error, 2 usage error).
-func RunMain(program string, args []string, stdout, stderr io.Writer) int {
+// process exit status (0 ok, 1 error, 2 usage error). It is the one
+// implementation behind both `manvi account` and the standalone
+// anthropic-account binary; version is what `version` prints.
+func RunMain(program, version string, args []string, stdout, stderr io.Writer) int {
 	if program == "" {
 		program = "manvi account"
 	}
@@ -123,6 +119,7 @@ func RunMain(program string, args []string, stdout, stderr io.Writer) int {
 	}
 	return RunCLI(args, CLIDeps{
 		Program: program,
+		Version: version,
 		Home:    home,
 		Cwd:     cwd,
 		Getenv:  os.Getenv,
@@ -141,7 +138,7 @@ func RunMain(program string, args []string, stdout, stderr io.Writer) int {
 	})
 }
 
-// RunCLI runs one account subcommand (exec, which, list, doctor, help) and
+// RunCLI runs one account subcommand (exec, which, list, doctor, version, help) and
 // returns its exit status.
 func RunCLI(args []string, d CLIDeps) int {
 	prog := d.Program
@@ -163,6 +160,8 @@ func RunCLI(args []string, d CLIDeps) int {
 		err = runList(args[1:], d)
 	case "doctor":
 		err = runDoctor(args[1:], d)
+	case "version", "--version":
+		err = runVersion(args[1:], d)
 	case "-h", "--help", "help":
 		out := printer{w: d.Stdout}
 		out.printf("%s\n", usageText)
@@ -192,7 +191,8 @@ func cliUsage(prog string) string {
   %s exec [--account NAME] [--repo DIR] [--no-fallback] [--credential-fd] [--keep-base-url] -- CMD [ARG...]
   %s which [--account NAME] [--repo DIR] [--json]
   %s list [--json]
-  %s doctor`, prog, prog, prog, prog)
+  %s doctor
+  %s version`, prog, prog, prog, prog, prog)
 }
 
 func diag(w io.Writer, format string, a ...any) {
@@ -367,6 +367,33 @@ func runDoctor(args []string, d CLIDeps) error {
 	if missing > 0 {
 		return fmt.Errorf("%d of %d accounts have no usable Keychain item", missing, len(accounts))
 	}
+	return out.err
+}
+
+// VersionString is the version a launcher binary reports: the link-time stamp
+// when there is one, else the module version, else "dev".
+func VersionString(stamped string) string {
+	if v := strings.TrimSpace(stamped); v != "" {
+		return v
+	}
+	if info, ok := debug.ReadBuildInfo(); ok && info != nil {
+		if v := strings.TrimSpace(info.Main.Version); v != "" && v != "(devel)" {
+			return v
+		}
+	}
+	return "dev"
+}
+
+func runVersion(args []string, d CLIDeps) error {
+	if len(args) > 0 {
+		return &usageError{msg: "version: unexpected arguments"}
+	}
+	v := strings.TrimSpace(d.Version)
+	if v == "" {
+		v = VersionString("")
+	}
+	out := printer{w: d.Stdout}
+	out.printf("%s %s\n", d.Program, v)
 	return out.err
 }
 

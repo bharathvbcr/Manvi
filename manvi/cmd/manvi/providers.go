@@ -830,7 +830,7 @@ func activeProviderLine(reg *flags.Registry, th tui.Theme) render.Line {
 // anthropicAccountsHint returns a hint when anthropic has no API key in the
 // environment but ~/.anthropic-accounts exists on this machine — the common
 // case when ~/.local/bin/manvi is invoked directly rather than through
-// `manvi account exec` or the `anthropic-account` symlink.
+// `manvi account exec` or the standalone `anthropic-account`.
 func anthropicAccountsHint() string {
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {

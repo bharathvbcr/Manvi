@@ -1,6 +1,6 @@
 //go:build unix
 
-package main
+package anthropicaccount
 
 import (
 	"bytes"
@@ -24,17 +24,18 @@ func TestExecCredentialFDRealExecHelper(t *testing.T) {
 		t.Skip("helper for TestExecCredentialFDDeliversTheKeyOnTheDescriptorAcrossARealExec")
 	}
 	script := os.Getenv(realExecEnv + "_SCRIPT")
-	os.Exit(run([]string{"exec", "--no-fallback", "--credential-fd", "--repo", home, "--", script}, deps{
-		home:         home,
-		cwd:          home,
-		getenv:       os.Getenv,
-		environ:      execBaseEnv(childenv.Inherit(), os.LookupEnv),
-		keychain:     &fakeKeychain{items: map[string]string{keychainPrefix + "main": mainKey}},
-		lookPath:     exec.LookPath,
-		execve:       syscall.Exec,
-		credentialFD: inheritablePipe,
-		stdout:       os.Stdout,
-		stderr:       os.Stderr,
+	os.Exit(RunCLI([]string{"exec", "--no-fallback", "--credential-fd", "--repo", home, "--", script}, CLIDeps{
+		Program:      "anthropic-account",
+		Home:         home,
+		Cwd:          home,
+		Getenv:       os.Getenv,
+		Environ:      ExecBaseEnv(childenv.Inherit(), os.LookupEnv),
+		Keychain:     &fakeKeychain{items: map[string]string{KeychainPrefix + "main": mainKey}},
+		LookPath:     exec.LookPath,
+		Execve:       syscall.Exec,
+		CredentialFD: InheritablePipe,
+		Stdout:       os.Stdout,
+		Stderr:       os.Stderr,
 	}))
 }
 
@@ -42,7 +43,7 @@ func TestExecCredentialFDRealExecHelper(t *testing.T) {
 // MANVI_CREDENTIAL_FD, reads it to EOF, and finds it nowhere in its environment.
 func TestExecCredentialFDDeliversTheKeyOnTheDescriptorAcrossARealExec(t *testing.T) {
 	home := t.TempDir()
-	write(t, filepath.Join(home, registryName), "main wrkspc_01Main\n")
+	write(t, filepath.Join(home, RegistryName), "main wrkspc_01Main\n")
 	script := filepath.Join(home, "probe.sh")
 	write(t, script, "#!/bin/sh\necho '--- env'\nenv\necho '--- fd'\neval \"cat <&$MANVI_CREDENTIAL_FD\"\necho\n")
 	if err := os.Chmod(script, 0o755); err != nil { //nolint:gosec // G302: the fake keychain program must be executable; it is written under t.TempDir()
