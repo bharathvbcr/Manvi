@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
+	"github.com/bharathvbcr/Manvi/manvi/internal/clidocs"
 )
 
 type serveOpsSchema struct {
@@ -523,36 +524,33 @@ func TestEveryRelativeDocLinkResolves(t *testing.T) {
 	t.Logf("resolved %d relative links", checked)
 }
 
-// TestEveryCLISubcommandIsDocumented pins the reference to the dispatch.
+// TestEveryCLISubcommandIsDocumented pins the reference to the structured
+// command registry.
 //
 // A command that exists and is documented nowhere is invisible; a command that
 // is documented and does not exist is a lie a reader discovers at the shell.
-// The dispatch switch is the arbiter for both directions.
+// clidocs.Commands() is the arbiter for both directions.
 func TestEveryCLISubcommandIsDocumented(t *testing.T) {
-	main := readDoc(t, filepath.Join(docRoot, "manvi", "cmd", "manvi", "main.go"))
+	specs := clidocs.Commands()
+	if len(specs) < 10 {
+		t.Fatalf("only %d subcommands in clidocs.Commands(); this check examined almost nothing", len(specs))
+	}
 
-	// Only the top-level dispatch, which runs from `switch args[0]` to its
-	// default. Anchoring on the literal keeps this from silently drifting onto
-	// some other switch if the file is reorganised.
-	start := strings.Index(main, "switch args[0] {")
-	if start < 0 {
-		t.Fatal("the top-level command switch was not found; this check examined nothing")
-	}
-	body := main[start:]
-	if end := strings.Index(body, "\n\tdefault:"); end > 0 {
-		body = body[:end]
-	}
 	var commands []string
-	for _, m := range regexp.MustCompile(`case "([a-z]+)":`).FindAllStringSubmatch(body, -1) {
-		commands = append(commands, m[1])
-	}
-	if len(commands) < 10 {
-		t.Fatalf("only %d subcommands parsed out of the dispatch; this check examined almost nothing", len(commands))
+	live := map[string]bool{}
+	for _, spec := range specs {
+		live[spec.Name] = true
+		if !spec.PreDispatch {
+			commands = append(commands, spec.Name)
+		}
+		for _, alias := range spec.Aliases {
+			live[alias] = true
+		}
 	}
 
 	ref := readDoc(t, filepath.Join(docRoot, "docs", "CLI_AND_CONFIGURATION.md"))
 	documented := map[string]bool{}
-	for _, m := range regexp.MustCompile("`manvi ([a-z]+)").FindAllStringSubmatch(ref, -1) {
+	for _, m := range regexp.MustCompile("`manvi ([a-z][a-z-]*)").FindAllStringSubmatch(ref, -1) {
 		documented[m[1]] = true
 	}
 
@@ -567,15 +565,9 @@ func TestEveryCLISubcommandIsDocumented(t *testing.T) {
 		t.Errorf("docs/CLI_AND_CONFIGURATION.md documents no `manvi <cmd>` line for: %v", missing)
 	}
 
-	live := map[string]bool{}
-	for _, c := range commands {
-		live[c] = true
-	}
-	// Sub-verbs (`manvi map build`, `manvi lease list`) are documented under
-	// their parent, so only flag a documented word that is neither.
 	for name := range documented {
-		if !live[name] && !strings.Contains(body, `"`+name+`"`) {
-			t.Errorf("docs/CLI_AND_CONFIGURATION.md documents `manvi %s`, which the dispatch does not handle", name)
+		if !live[name] {
+			t.Errorf("docs/CLI_AND_CONFIGURATION.md documents `manvi %s`, which the command registry does not handle", name)
 		}
 	}
 	t.Logf("checked %d subcommands against the reference", len(commands))

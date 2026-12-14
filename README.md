@@ -91,7 +91,7 @@ flowchart TB
 
     subgraph Storage["Persistent Storage"]
         SQLite[("state.sqlite<br/>partial unique index")]
-        CodeGraph[(".devcouncil/code_graph.json")]
+        CodeGraph[(".devcouncil/graph/code_graph.json")]
         SessionLog[("session log<br/>append-only")]
     end
 
