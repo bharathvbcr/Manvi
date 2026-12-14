@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -274,7 +275,14 @@ func TestPRReviewNamesANonUTF8PathWithoutFailing(t *testing.T) {
 		t.Fatal(err)
 	}
 	bad := "bad\\\xffname.go"
-	gitIn(t, root, "update-index", "--add", "--cacheinfo", "100644,"+blob+","+bad)
+	// The name goes to git on stdin, not as an argument: Windows converts
+	// arguments to UTF-16 and would turn the 0xff byte into U+FFFD.
+	// #nosec G204 -- the binary is the literal "git"; the arguments are this test's own.
+	idx := exec.CommandContext(t.Context(), "git", "-C", root, "update-index", "-z", "--index-info")
+	idx.Stdin = strings.NewReader("100644 " + blob + "\t" + bad + "\x00")
+	if out, err := idx.CombinedOutput(); err != nil {
+		t.Fatalf("update-index: %v\n%s", err, out)
+	}
 	gitIn(t, root, "commit", "-qm", "non-UTF-8 name")
 	head := gitIn(t, root, "rev-parse", "HEAD")
 
@@ -355,5 +363,34 @@ func TestPRReviewFromTheBaseIsAFullReview(t *testing.T) {
 	}
 	if res.Verdict != nil && slices.ContainsFunc(res.Verdict.DecidedBy, func(s string) bool { return strings.Contains(s, "incremental review") }) {
 		t.Fatalf("verdict %+v names an incremental scope", res.Verdict)
+	}
+}
+
+// A clean filter that leaves a background child holding git's stderr makes
+// Wait return exec.ErrWaitDelay although git exited 0. The output is complete
+// and is returned; before, it was dropped as a failure.
+func TestRunGitKeepsOutputWhenAFilterChildHoldsStderr(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the filter is a shell command")
+	}
+	root, _, _ := linearRepo(t, "package main\n\n// A returns two.\nfunc A() int { return 2 }\n")
+	gitIn(t, root, "config", "filter.lingers.clean", "(sleep 20 >&2 &); cat")
+	if err := os.WriteFile(filepath.Join(root, ".git", "info", "attributes"), []byte("*.go filter=lingers\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Same size, so git has to run the filter to see the edit.
+	if err := os.WriteFile(filepath.Join(root, "a.go"), []byte("package main\n\n// A returns two.\nfunc A() int { return 3 }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	out, _, err := runGit(t.Context(), root, 1<<20, "diff", "HEAD", "--", "a.go")
+	if err != nil {
+		t.Fatalf("runGit: %v", err)
+	}
+	if !strings.Contains(string(out), "+func A() int { return 3 }") {
+		t.Fatalf("diff = %q, want the edit", out)
+	}
+	if took := time.Since(start); took > 10*time.Second {
+		t.Fatalf("runGit took %v: it waited for the filter's child", took)
 	}
 }

@@ -3,6 +3,7 @@ package serve
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -68,8 +69,20 @@ func runGit(ctx context.Context, dir string, limit int, args ...string) (out []b
 	if len(out) > limit {
 		out, truncated = out[:limit], true
 		proc.KillGroup(cmd.Process.Pid)
+		// Where there are no process groups (Windows) KillGroup does nothing;
+		// git itself still has to go, or it blocks writing to a full pipe.
+		_ = cmd.Process.Kill()
 	}
 	waitErr := cmd.Wait()
+	// ErrWaitDelay means git exited 0 and something it started still held
+	// stderr when the wait bound ran out. Git's output is complete; only its
+	// stderr may not be, and that is read only on failure.
+	if errors.Is(waitErr, exec.ErrWaitDelay) {
+		waitErr = nil
+		// Whatever is left holding the pipe is still in git's group, which
+		// keeps the id from being reused while it lives.
+		proc.KillGroup(cmd.Process.Pid)
+	}
 	switch {
 	case ctx.Err() != nil:
 		return nil, false, ctx.Err()
