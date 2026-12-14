@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
+	mapclient "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/Manvi/manvi/internal/devmapext"
 )
@@ -120,7 +121,7 @@ func (m *PRReviewModule) buildPRContext(ctx context.Context, root, headSHA strin
 		return v
 	}
 	v.report.Clones, v.clones = m.prClones(ctx, blaster, root, headSHA, scope)
-	v.report.Skeletons, v.skeletons = prSkeletons(ctx, blaster, scope.FilesOmitted)
+	v.report.Skeletons, v.skeletons = prSkeletons(ctx, blaster, scope.Impact.index, scope.FilesOmitted)
 	return v
 }
 
@@ -168,6 +169,10 @@ func (m *PRReviewModule) prClones(ctx context.Context, b prReviewBlaster, root, 
 		res, err := b.Extended(ctx, q)
 		if err != nil {
 			failures = append(failures, f+": "+err.Error())
+			continue
+		}
+		if why := prSameSnapshot(scope.Impact.index, res.Index); why != "" {
+			failures = append(failures, f+": "+why)
 			continue
 		}
 		doc, err := decodePRClones(res.Data)
@@ -301,7 +306,7 @@ func cloneSpan(blob []byte, start, end int) (string, string) {
 
 // prSkeletons outlines the files the reviewers were not shown, or not in full,
 // so they know what is in them without judging contents they never read.
-func prSkeletons(ctx context.Context, b prReviewBlaster, omitted []PRFileOmission) (PRDevMapContextPart, []prSkeleton) {
+func prSkeletons(ctx context.Context, b prReviewBlaster, want *mapclient.Status, omitted []PRFileOmission) (PRDevMapContextPart, []prSkeleton) {
 	var files []string
 	for _, o := range omitted {
 		if o.Reason == PROmitBudget || o.Reason == PROmitTruncated {
@@ -329,6 +334,10 @@ func prSkeletons(ctx context.Context, b prReviewBlaster, omitted []PRFileOmissio
 		res, err := b.Extended(ctx, q)
 		if err != nil {
 			failures = append(failures, f+": "+err.Error())
+			continue
+		}
+		if why := prSameSnapshot(want, res.Index); why != "" {
+			failures = append(failures, f+": "+why)
 			continue
 		}
 		var doc struct {

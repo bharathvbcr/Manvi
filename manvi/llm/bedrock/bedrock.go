@@ -130,8 +130,9 @@ var catalogue = llm.Catalogue{
 		SupportsReasoning: false,
 	},
 
-	// Limits below are each model's published card: Anthropic's model table
-	// for Claude, the Amazon Bedrock model card for the rest. A card's "K" is
+	// Limits below are each model's Amazon Bedrock model card, Claude included:
+	// Bedrock enforces its own card, and it can differ from Anthropic's table
+	// (Sonnet 4.6 is 64K on Bedrock, 128K on the Claude API). A card's "K" is
 	// read as a thousand, the smaller reading, so a request never asks for
 	// more than the card allows. Kimi K3's card publishes a context window
 	// but no output ceiling; its 128,000 is the limit Bedrock itself states
@@ -144,11 +145,11 @@ var catalogue = llm.Catalogue{
 	// and the other providers' models take no Effort here at all; claiming it
 	// would turn an Effort request into a 400 from Bedrock instead of a
 	// refusal before the call.
-	"anthropic.claude-opus-5-5":                bedrockModel("anthropic.claude-opus-5-5", 1_000_000, 128_000, true, false),
-	"anthropic.claude-sonnet-5-5":              bedrockModel("anthropic.claude-sonnet-5-5", 1_000_000, 128_000, true, false),
-	"anthropic.claude-haiku-5-5":               bedrockModel("anthropic.claude-haiku-5-5", 1_000_000, 128_000, true, false),
+	"anthropic.claude-opus-5-5":                withoutSampling(bedrockModel("anthropic.claude-opus-5-5", 1_000_000, 128_000, true, false)),
+	"anthropic.claude-sonnet-5-5":              withoutSampling(bedrockModel("anthropic.claude-sonnet-5-5", 1_000_000, 128_000, true, false)),
+	"anthropic.claude-haiku-5-5":               withoutSampling(bedrockModel("anthropic.claude-haiku-5-5", 1_000_000, 128_000, true, false)),
 	"anthropic.claude-opus-4-6-v1":             bedrockModel("anthropic.claude-opus-4-6-v1", 1_000_000, 128_000, true, true),
-	"anthropic.claude-sonnet-4-6":              bedrockModel("anthropic.claude-sonnet-4-6", 1_000_000, 128_000, true, true),
+	"anthropic.claude-sonnet-4-6":              bedrockModel("anthropic.claude-sonnet-4-6", 1_000_000, 64_000, true, true),
 	"anthropic.claude-haiku-4-5-20251001-v1:0": bedrockModel("anthropic.claude-haiku-4-5-20251001-v1:0", 200_000, 64_000, true, true),
 	"amazon.ergo-1.0":                          bedrockModel("amazon.ergo-1.0", 1_000_000, 131_072, false, false),
 	"deepseek.v3.2":                            bedrockModel("deepseek.v3.2", 164_000, 8_000, false, false),
@@ -167,6 +168,17 @@ var catalogue = llm.Catalogue{
 
 // bedrockModel is one catalogue entry for a streaming, tool-calling model.
 // A model that takes Effort accepts the levels the adapter encodes.
+// withoutSampling marks a model that refuses a pinned temperature, top_p or
+// top_k, so a caller that would pin one for a repeatable answer sends none.
+// Claude Opus 5.5 and Haiku 5.5 return 400 for non-default sampling; Sonnet
+// 5.5 is marked with them, because sending no temperature to a model that
+// would take one only gives up the pin, while sending one to a model that
+// refuses it fails every request.
+func withoutSampling(c llm.Capability) llm.Capability {
+	c.RejectsSampling = true
+	return c
+}
+
 func bedrockModel(id string, window, maxOutput int, images, effort bool) llm.Capability {
 	c := llm.Capability{
 		Provider:          Name,

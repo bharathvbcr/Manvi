@@ -114,13 +114,17 @@ func TestParsePersonaResponseKeepsRawControlCharactersInStrings(t *testing.T) {
 }
 
 // A reply with no findings list did not answer the question asked. Reading
-// it as "no findings" would report an unexamined change as a clean one.
+// it as "no findings" would report an unexamined change as a clean one. Nor
+// did one whose finding carries no summary: dropping it read a blocker as no
+// finding at all.
 func TestParsePersonaResponseRefusesAReplyWithoutAFindingsList(t *testing.T) {
 	for _, reply := range []string{
 		`{"summary":"looks fine"}`,
 		`{}`,
 		`no JSON here at all`,
 		`{"summary": "cut off mid`,
+		`{"summary":"ok","findings":[{}]}`,
+		`{"summary":"ok","findings":[{"severity":"blocker","path":"a.go","line":3}]}`,
 	} {
 		if _, _, err := parsePersonaResponse("p", reply); err == nil {
 			t.Errorf("reply %q stood as a review", reply)

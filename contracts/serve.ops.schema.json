@@ -3461,11 +3461,24 @@
                 }
               }
             },
+            "files_skipped": {
+              "type": "array",
+              "required": true,
+              "nullable": true,
+              "items": {
+                "type": "string",
+                "required": false
+              }
+            },
             "findings_over_cap": {
               "type": "integer",
               "required": true
             },
             "head_sha": {
+              "type": "string",
+              "required": true
+            },
+            "incremental_from_sha": {
               "type": "string",
               "required": true
             },

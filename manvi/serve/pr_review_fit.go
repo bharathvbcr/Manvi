@@ -126,7 +126,10 @@ func fitOneCallAllowance(ctx context.Context, ledger *budget.Ledger, provider *b
 	if err != nil {
 		return false, fmt.Errorf("read budget ledger: %w", err)
 	}
-	left := ceiling - snap.SpentNanoUSD - snap.RetainedNanoUSD
+	// Committed counts reservations still in flight, as the ledger does when
+	// it admits the call; leaving them out let a call fit here and then be
+	// refused when a smaller allowance would have run.
+	left := ceiling - snap.CommittedNanoUSD()
 	limit := req.MaxTokens
 	fits := func(c int) bool {
 		r := *req
@@ -196,7 +199,9 @@ func (m *PRReviewModule) fitPRReviewToBudget(ctx context.Context, ledger *budget
 	if k := len(scope.Slices); k > 0 {
 		pctx.report.Slices = &PRDevMapContextPart{Status: PRDevMapImpactUsed, Files: k, Items: PRImpactCount{Shown: k, Total: k}}
 	}
-	available := ceiling - snap.SpentNanoUSD - snap.RetainedNanoUSD
+	// In-flight reservations count against the ceiling, as in
+	// fitOneCallAllowance.
+	available := ceiling - snap.CommittedNanoUSD()
 	n := int64(len(personas))
 	share := available / n
 

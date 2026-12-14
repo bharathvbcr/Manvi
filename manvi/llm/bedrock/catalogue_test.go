@@ -13,9 +13,26 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 )
 
-// Limits from each model's card: Anthropic's model table for Claude, the
-// Amazon Bedrock model cards for the rest, and for Kimi K3, whose card has
+// Limits from each model's Amazon Bedrock model card, Claude included, and
+// for Kimi K3, whose card has
 // no output ceiling, the limit Bedrock states when asked for more.
+// The Claude 5.5 models refuse a pinned temperature, so their capability says
+// so and a caller that pins one for a repeatable answer sends none; the
+// earlier models take one.
+func TestClaude55RefusesPinnedSampling(t *testing.T) {
+	for model, want := range map[string]bool{
+		"us.anthropic.claude-opus-5-5":   true,
+		"us.anthropic.claude-sonnet-5-5": true,
+		"us.anthropic.claude-haiku-5-5":  true,
+		"us.anthropic.claude-sonnet-4-6": false,
+	} {
+		got, ok := Capability(model)
+		if !ok || got.RejectsSampling != want {
+			t.Errorf("%s: ok=%v rejects_sampling=%v, want %v", model, ok, got.RejectsSampling, want)
+		}
+	}
+}
+
 func TestCatalogueLimitsAreTheModelCards(t *testing.T) {
 	cases := []struct {
 		model       string
@@ -25,7 +42,7 @@ func TestCatalogueLimitsAreTheModelCards(t *testing.T) {
 		{"us.anthropic.claude-sonnet-5-5", 1_000_000, 128_000},
 		{"us.anthropic.claude-haiku-5-5", 1_000_000, 128_000},
 		{"us.anthropic.claude-opus-4-6-v1", 1_000_000, 128_000},
-		{"us.anthropic.claude-sonnet-4-6", 1_000_000, 128_000},
+		{"us.anthropic.claude-sonnet-4-6", 1_000_000, 64_000},
 		{"us.anthropic.claude-haiku-4-5-20251001-v1:0", 200_000, 64_000},
 		{"us.amazon.ergo-1.0", 1_000_000, 131_072},
 		{"global.amazon.ergo-1.0", 1_000_000, 131_072},

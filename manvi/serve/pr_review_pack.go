@@ -185,7 +185,7 @@ func packPRDiff(sections [][]prDiffFile, headings []string, weight map[string]in
 	var b strings.Builder
 	headed := make([]bool, len(sections))
 	heading := func(gi int) string {
-		if headed[gi] || headings[gi] == "" {
+		if gi >= len(headings) || headed[gi] || headings[gi] == "" {
 			return ""
 		}
 		return "\n" + headings[gi] + "\n"
@@ -338,6 +338,48 @@ func prRedactedAnchors(raw prAnchors, redactedDiff string) prAnchors {
 		}
 	}
 	return out
+}
+
+// prFindingPlacer places a reviewer's quote on a line of the diff the reviewer
+// was sent. Where egress redaction changed a file, the redacted copy is the
+// only truth for it: a quote of a redacted line can also match some other
+// raw line, and placing it there would put the comment, and any auto-fix, on
+// the wrong line. A changed file whose numbering redaction broke is in no map,
+// so a quote there stays unanchored. Files redaction left alone are read raw.
+type prFindingPlacer struct {
+	raw, redacted prAnchors
+	scrubbed      map[string]bool
+}
+
+func newPRFindingPlacer(raw prAnchors, redactedDiff string) prFindingPlacer {
+	p := prFindingPlacer{raw: raw, redacted: prRedactedAnchors(raw, redactedDiff), scrubbed: map[string]bool{}}
+	red := prDiffAnchors(redactedDiff)
+	for path, lines := range raw {
+		rl, ok := red[path]
+		if !ok || len(rl) != len(lines) {
+			p.scrubbed[path] = true
+			continue
+		}
+		for n, text := range lines {
+			if got, ok := rl[n]; !ok || got != text {
+				p.scrubbed[path] = true
+				break
+			}
+		}
+	}
+	for path := range red {
+		if _, ok := raw[path]; !ok {
+			p.scrubbed[path] = true
+		}
+	}
+	return p
+}
+
+func (p prFindingPlacer) locate(path string, line int, quote string) (int, bool) {
+	if p.scrubbed[path] {
+		return p.redacted.locate(path, line, quote)
+	}
+	return p.raw.locate(path, line, quote)
 }
 
 // prHunkNewStart reads c from "@@ -a,b +c,d @@", or 0.

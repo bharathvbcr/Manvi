@@ -252,17 +252,21 @@ func TestCloneSpanBoundsAndRefusals(t *testing.T) {
 	}
 }
 
-type skeletonBlaster struct{ answers map[string]string }
+type skeletonBlaster struct {
+	answers map[string]string
+	index   *mapclient.Status
+}
 
 func (s skeletonBlaster) Extended(_ context.Context, q devmapext.Query) (mapclient.AdvancedResult, error) {
-	return mapclient.AdvancedResult{Data: json.RawMessage(s.answers[q.File])}, nil
+	return mapclient.AdvancedResult{Data: json.RawMessage(s.answers[q.File]), Index: s.index}, nil
 }
 
 // Files the reviewers were not shown in full are outlined, names only.
 func TestPRSkeletonsOutlineOnlyFilesNotShown(t *testing.T) {
 	sk := `{"file":"big.go","items":[{"kind":"File","qualified_name":"big.go","start_line":1,"end_line":900},{"kind":"Function","qualified_name":"big.go::Handle","start_line":10,"end_line":80}]}`
-	b := skeletonBlaster{answers: map[string]string{"big.go": sk}}
-	part, out := prSkeletons(context.Background(), b, []PRFileOmission{
+	snap := &mapclient.Status{DBPath: "/idx/devmap.sqlite", GenerationID: 7}
+	b := skeletonBlaster{answers: map[string]string{"big.go": sk}, index: snap}
+	part, out := prSkeletons(context.Background(), b, snap, []PRFileOmission{
 		{Path: "big.go", Reason: PROmitBudget}, {Path: "img.png", Reason: PROmitBinary}, {Path: ".env", Reason: PROmitTruncated},
 	})
 	if part.Files != 2 || part.Queried != 1 || part.Items != (PRImpactCount{Shown: 1, Total: 1}) {
@@ -330,5 +334,24 @@ func TestPromptTextQuotesControlCharacters(t *testing.T) {
 func TestTruncateReviewTextCutsOnARuneBoundary(t *testing.T) {
 	if got := truncateReviewText("ééé", 3); got != "é" {
 		t.Fatalf("truncateReviewText = %q", got)
+	}
+}
+
+// An outline is used only from the DevMap snapshot the blast answered from:
+// the blast is what proved the index describes the reviewed head, and an index
+// rebuilt since (or an answer naming no index) proves nothing.
+func TestPRSkeletonsFromAnotherSnapshotAreNotUsed(t *testing.T) {
+	sk := `{"file":"big.go","items":[{"kind":"Function","qualified_name":"big.go::Handle","start_line":10,"end_line":80}]}`
+	blastSnap := &mapclient.Status{DBPath: "/idx/devmap.sqlite", GenerationID: 7}
+	for name, answered := range map[string]*mapclient.Status{
+		"a later generation": {DBPath: "/idx/devmap.sqlite", GenerationID: 8},
+		"another database":   {DBPath: "/other/devmap.sqlite", GenerationID: 7},
+		"no index named":     nil,
+	} {
+		b := skeletonBlaster{answers: map[string]string{"big.go": sk}, index: answered}
+		part, out := prSkeletons(context.Background(), b, blastSnap, []PRFileOmission{{Path: "big.go", Reason: PROmitBudget}})
+		if len(out) != 0 || part.Status != PRDevMapImpactFailed {
+			t.Errorf("%s: outline used (%d), part = %+v", name, len(out), part)
+		}
 	}
 }

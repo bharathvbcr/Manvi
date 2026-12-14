@@ -623,14 +623,18 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 	// anyway: the reviewers could not have been sent the diff at all. Like the
 	// ledger read below, it runs after the reviewers whether or not the
 	// review's deadline has passed, so it has its own short bound.
-	var redactedAnchors prAnchors
+	place := prFindingPlacer{raw: anchors}
 	scrubCtx, scrubCancel := context.WithTimeout(context.WithoutCancel(ctx), prReviewLedgerReadTimeout)
 	redacted, scrubErr := egress.ScrubText(scrubCtx, diffScope.DiffText)
 	scrubCancel()
 	if scrubErr == nil && redacted != diffScope.DiffText {
-		redactedAnchors = prRedactedAnchors(anchors, redacted)
+		place = newPRFindingPlacer(anchors, redacted)
 	}
-	seenFindingKey := make(map[string]bool)
+	// seenFinding maps a finding's resolved location and summary to where it
+	// was recorded, so a second report of it can only raise its severity.
+	type recordedFinding struct{ record, inline int }
+	seenFinding := make(map[string]recordedFinding)
+	severityRank := map[dc.FindingSeverity]int{dc.SeverityNit: 0, dc.SeverityMajor: 1, dc.SeverityBlocker: 2}
 	for _, out := range outcomes {
 		reviewerRuns = append(reviewerRuns, out.run)
 		findingsOverCap += out.overCap
@@ -649,21 +653,30 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 			}
 		}
 		for _, f := range out.findings {
-			key := fmt.Sprintf("%s:%d:%s", f.Path, f.Line, strings.ToLower(strings.TrimSpace(f.Summary)))
-			if seenFindingKey[key] {
-				continue
-			}
-			seenFindingKey[key] = true
-			fid := fmt.Sprintf("f-%d", len(recordFindings)+1)
 			// The quote, not the reviewer's count, decides the line: the record
 			// and the inline comment both name where the quoted code is.
-			located, anchored := anchors.locate(f.Path, f.Line, f.Quote)
-			if !anchored && redactedAnchors != nil {
-				located, anchored = redactedAnchors.locate(f.Path, f.Line, f.Quote)
-			}
+			located, anchored := place.locate(f.Path, f.Line, f.Quote)
 			if anchored {
 				f.Line = located
 			}
+			// Duplicates are judged after the quote is resolved, by where the
+			// finding is: two reports quoting different lines are two findings,
+			// and an unanchored report, keyed apart, never hides an anchored one.
+			// A repeat keeps the stronger severity, so a nit reported first
+			// cannot stand in for a blocker reported second.
+			key := fmt.Sprintf("%t:%s:%d:%s", anchored, f.Path, f.Line, strings.ToLower(strings.TrimSpace(f.Summary)))
+			if seen, dup := seenFinding[key]; dup {
+				if severityRank[f.Severity] > severityRank[recordFindings[seen.record].Severity] {
+					recordFindings[seen.record].Severity = f.Severity
+					if seen.inline >= 0 {
+						inlineComments[seen.inline].Severity = string(f.Severity)
+						inlineComments[seen.inline].Persona = f.Persona
+						inlineComments[seen.inline].Body = fmt.Sprintf("**[%s · %s]** %s", f.Persona, f.Severity, f.Summary)
+					}
+				}
+				continue
+			}
+			fid := fmt.Sprintf("f-%d", len(recordFindings)+1)
 			loc := f.Path
 			if f.Path != "" && f.Line > 0 {
 				loc = fmt.Sprintf("%s:%d", f.Path, f.Line)
@@ -675,9 +688,11 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 				Location:   loc,
 				Resolution: dc.ResolutionOpen,
 			})
+			seen := recordedFinding{record: len(recordFindings) - 1, inline: -1}
 			if !anchored || checkPRReviewRepoPath(f.Path) != nil {
 				unanchored = append(unanchored, fid)
 			} else {
+				seen.inline = len(inlineComments)
 				inlineComments = append(inlineComments, PRInlineComment{
 					Path:     f.Path,
 					Line:     f.Line,
@@ -687,6 +702,7 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 					Body:     fmt.Sprintf("**[%s · %s]** %s", f.Persona, f.Severity, f.Summary),
 				})
 			}
+			seenFinding[key] = seen
 		}
 	}
 
@@ -733,7 +749,7 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 		return nil, &Error{Code: ErrInternal, Message: fmt.Sprintf("validate review record: %v", err)}
 	}
 
-	verdict := prVerdict(gate, completedCount, len(personas), recordFindings, prReviewIncomplete(diffScope.FilesOmitted), unanchored, reviewersAtCap)
+	verdict := prVerdict(gate, completedCount, len(personas), recordFindings, prReviewIncomplete(diffScope.FilesOmitted), unanchored, reviewersAtCap, len(diffScope.FilesSkipped))
 	gateDigest, err := prGateDigest(gate)
 	if err != nil {
 		return nil, &Error{Code: ErrInternal, Message: err.Error()}
@@ -753,6 +769,8 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 		UnanchoredFindings: unanchored,
 		FindingsOverCap:    findingsOverCap,
 		ReviewersAtCap:     reviewersAtCap,
+		IncrementalFromSHA: diffScope.IncrementalFromSHA,
+		FilesSkipped:       nonNil(diffScope.FilesSkipped),
 	}
 	if err := signPRReviewAttestation(&attestation, keyID, privKey); err != nil {
 		return nil, &Error{Code: ErrInternal, Message: fmt.Sprintf("sign review attestation: %v", err)}
@@ -1009,7 +1027,39 @@ func prReviewDiff(ctx context.Context, root, attrSource, fromSHA, toSHA string, 
 		args = append(args, "--")
 		args = append(args, paths...)
 	}
-	return scanGit(ctx, root, args...)
+	out, err := scanGit(ctx, root, args...)
+	if err != nil {
+		// --attr-source arrived in git 2.41. On an older git the diff fails
+		// before printing anything, and the error says why rather than
+		// falling back to the checkout's own attributes.
+		if v, verr := scanGit(ctx, root, "version"); verr == nil {
+			if ok, found := gitVersionAtLeast(string(v), 2, 41); !ok {
+				return nil, fmt.Errorf("PR review needs git 2.41 or newer (for --attr-source); found %s: %w", found, err)
+			}
+		}
+	}
+	return out, err
+}
+
+// gitVersionAtLeast reads `git version` output and reports whether it is at
+// least major.minor, with the version it read. Output it cannot read answers
+// false, naming what it got.
+func gitVersionAtLeast(out string, major, minor int) (bool, string) {
+	fields := strings.Fields(out)
+	if len(fields) < 3 || fields[0] != "git" || fields[1] != "version" {
+		return false, strings.TrimSpace(out)
+	}
+	ver := fields[2]
+	parts := strings.SplitN(ver, ".", 3)
+	if len(parts) < 2 {
+		return false, ver
+	}
+	gotMajor, err1 := strconv.Atoi(parts[0])
+	gotMinor, err2 := strconv.Atoi(parts[1])
+	if err1 != nil || err2 != nil {
+		return false, ver
+	}
+	return gotMajor > major || (gotMajor == major && gotMinor >= minor), ver
 }
 
 func gitChangedFiles(ctx context.Context, root, fromSHA, toSHA string) ([]string, error) {
@@ -1321,9 +1371,12 @@ func parsePersonaResponse(persona, raw string) (string, []personaFinding, error)
 		return truncateReviewText(strings.TrimSpace(raw), 512), nil, err
 	}
 	out := make([]personaFinding, 0, len(*parsed.Findings))
-	for _, f := range *parsed.Findings {
+	for i, f := range *parsed.Findings {
+		// An entry with no summary is a finding the reviewer meant to report
+		// and did not state. Dropping it would count the reply as fewer
+		// findings than it holds, or as a clean review; the reply is refused.
 		if strings.TrimSpace(f.Summary) == "" {
-			continue
+			return truncateReviewText(strings.TrimSpace(raw), 512), nil, fmt.Errorf("finding %d has no summary", i+1)
 		}
 		sev := dc.SeverityMajor
 		switch strings.ToLower(strings.TrimSpace(f.Severity)) {

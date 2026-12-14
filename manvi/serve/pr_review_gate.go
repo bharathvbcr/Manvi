@@ -70,8 +70,11 @@ func (m *PRReviewModule) runPRGate(ctx context.Context, root, baseSHA, mergeBase
 	if out, err := scanGit(ctx, root, "rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"); err != nil || strings.TrimSpace(string(out)) != headSHA {
 		return mismatch
 	}
+	// A report that is already an error (dirty_worktree among them) names its
+	// own cause and is kept; only an outcome read from the moved checkout is
+	// replaced.
 	defer func() {
-		if !prCheckoutIsClean(context.WithoutCancel(ctx), root, headSHA) {
+		if report.Outcome != prgate.OutcomeError && !prCheckoutIsClean(context.WithoutCancel(ctx), root, headSHA) {
 			report = mismatch
 		}
 	}()
@@ -223,7 +226,12 @@ func writePRGateSection(b *strings.Builder, r prgate.Report) {
 // reviewersAtCap is how many reviewers returned as many findings as the cap
 // allows: what they held back was never counted, so a review where any did
 // cannot say it found no concerns.
-func prVerdict(gate prgate.Report, completed, total int, findings []dc.ReviewFinding, filesOmitted int, unanchored []string, reviewersAtCap int) PRReviewVerdict {
+//
+// filesSkipped is how many files the pull request changed that an incremental
+// review left out because they did not change since the last review. This run
+// did not read them and cannot see what the earlier review found in them, so
+// it cannot say the pull request as a whole has no concerns.
+func prVerdict(gate prgate.Report, completed, total int, findings []dc.ReviewFinding, filesOmitted int, unanchored []string, reviewersAtCap, filesSkipped int) PRReviewVerdict {
 	rank := map[string]int{PRVerdictNoConcerns: 0, PRVerdictNeedsReview: 1, PRVerdictChangesRequired: 2}
 	v := PRReviewVerdict{Recommendation: PRVerdictNoConcerns, DecidedBy: []string{}}
 	raise := func(to, why string) {
@@ -270,6 +278,9 @@ func prVerdict(gate prgate.Report, completed, total int, findings []dc.ReviewFin
 	}
 	if filesOmitted > 0 {
 		raise(PRVerdictNeedsReview, fmt.Sprintf("%d changed file(s) were not shown to the reviewers", filesOmitted))
+	}
+	if filesSkipped > 0 {
+		raise(PRVerdictNeedsReview, fmt.Sprintf("incremental review: %d changed file(s) were reviewed earlier and not re-read; combine with that review", filesSkipped))
 	}
 	if reviewersAtCap > 0 {
 		raise(PRVerdictNeedsReview, fmt.Sprintf("%d reviewer(s) reached the findings cap, so findings may be missing", reviewersAtCap))

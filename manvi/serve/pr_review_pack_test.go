@@ -128,3 +128,27 @@ func TestPackPRDiffNamesBinaryDeletedAndLockfiles(t *testing.T) {
 		}
 	}
 }
+
+// Where redaction changed a file, a quote is placed against what the reviewer
+// was sent. Here the raw diff already holds, on line 5, the very text redaction
+// writes over the secret on line 3: a reviewer quoting line 3 as it saw it
+// must land on 3, not be moved to 5 because the raw copy holds the quote there.
+// A file redaction did not touch is still read raw.
+func TestPRFindingPlacerTrustsTheRedactedCopyOfAScrubbedFile(t *testing.T) {
+	header := "diff --git a/s.go b/s.go\n--- a/s.go\n+++ b/s.go\n@@ -0,0 +1,5 @@\n"
+	raw := header + "+package s\n+\n+var token = \"ghp_live_secret_value_123\"\n+\n+var token = \"[REDACTED:token]\"\n" +
+		"diff --git a/t.go b/t.go\n--- a/t.go\n+++ b/t.go\n@@ -0,0 +1,1 @@\n+package t\n"
+	redacted := strings.Replace(raw, "ghp_live_secret_value_123", "[REDACTED:token]", 1)
+	place := newPRFindingPlacer(prDiffAnchors(raw), redacted)
+
+	if got, ok := place.locate("s.go", 3, `var token = "[REDACTED:token]"`); !ok || got != 3 {
+		t.Fatalf("a quote of the redacted line 3 placed at %d (ok=%v), want 3", got, ok)
+	}
+	if got, ok := place.locate("t.go", 1, "package t"); !ok || got != 1 {
+		t.Fatalf("an untouched file: placed at %d (ok=%v), want 1", got, ok)
+	}
+	// The old placement, raw first: the raw copy moves the quote to line 5.
+	if got, ok := prDiffAnchors(raw).locate("s.go", 3, `var token = "[REDACTED:token]"`); !ok || got != 5 {
+		t.Fatalf("fixture no longer shows the hazard: raw placed it at %d (ok=%v)", got, ok)
+	}
+}

@@ -41,9 +41,15 @@ type PRReviewAttestation struct {
 	FindingsOverCap    int              `json:"findings_over_cap"`
 	// ReviewersAtCap is signed with the rest, so a relay cannot drop the
 	// warning that reviewers may have held findings back.
-	ReviewersAtCap int    `json:"reviewers_at_cap"`
-	KeyID          string `json:"key_id"`
-	Signature      string `json:"signature"`
+	ReviewersAtCap int `json:"reviewers_at_cap"`
+	// IncrementalFromSHA and FilesSkipped state the review's scope: an
+	// incremental review read only what changed since that commit, and the
+	// files it left out are named. Signed, so a relay cannot pass an
+	// incremental review off as a full one.
+	IncrementalFromSHA string   `json:"incremental_from_sha"`
+	FilesSkipped       []string `json:"files_skipped"`
+	KeyID              string   `json:"key_id"`
+	Signature          string   `json:"signature"`
 }
 
 // prGateDigest is the SHA-256 of a gate report's canonical encoding.

@@ -484,7 +484,7 @@ func TestOptionalInterfaceForwarding(t *testing.T) {
 		appliedMaxTok:  2048,
 		maxSearches:    3,
 		unbilledStatus: 429,
-		prices:         budget.Prices{Input: 100, Output: 200},
+		prices:         budget.Prices{Rates: budget.Rates{Input: 100, Output: 200}},
 		hasPrices:      true,
 		settledCost:    999,
 		hasSettledCost: true,

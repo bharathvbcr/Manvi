@@ -108,6 +108,47 @@ func parsePRBlast(raw []byte) (*mapclient.Blast, string, error) {
 	return b, envelope.Repository.Root, nil
 }
 
+// prBlastStart is where a blast report says its change starts: the part of
+// its `<since>..<head>` description before the last "..", or "" when it has
+// none.
+func prBlastStart(b *mapclient.Blast) string {
+	at := strings.LastIndex(b.Change, "..")
+	if at < 0 {
+		return ""
+	}
+	return b.Change[:at]
+}
+
+// prSameRevision reports whether got names want: equal, or an abbreviation
+// of it at least seven hex digits long, the shortest git prints.
+func prSameRevision(got, want string) bool {
+	if got == want {
+		return true
+	}
+	if len(got) < 7 || len(got) > len(want) {
+		return false
+	}
+	for _, r := range got {
+		if !strings.ContainsRune("0123456789abcdef", r) {
+			return false
+		}
+	}
+	return strings.HasPrefix(want, got)
+}
+
+// prSameSnapshot says why got cannot be tied to the DevMap snapshot want
+// describes, or "" when it is the same database at the same generation. An
+// answer that names no index cannot be tied to anything.
+func prSameSnapshot(want, got *mapclient.Status) string {
+	if want == nil || got == nil {
+		return "DevMap did not say which index answered, so the answer cannot be tied to the blast's"
+	}
+	if got.DBPath != want.DBPath || got.GenerationID != want.GenerationID {
+		return fmt.Sprintf("DevMap answered from index generation %d (%s), not generation %d (%s) that the blast used", got.GenerationID, got.DBPath, want.GenerationID, want.DBPath)
+	}
+	return ""
+}
+
 // prImpactView is what the prompt renders from a used blast report.
 type prImpactView struct {
 	report         PRDevMapImpact
@@ -120,6 +161,10 @@ type prImpactView struct {
 	// blast is the decoded document a used report was built from, kept so
 	// DevCouncil's gate qualifies the same answer instead of asking again.
 	blast *mapclient.Blast
+	// index is the DevMap snapshot (database and generation) blast answered
+	// from. Later clone and skeleton answers are used only when they come from
+	// the same one: the blast is what proved the index describes the head.
+	index *mapclient.Status
 }
 
 // prImpactRunner runs blast for one review. since is the revision the
@@ -165,6 +210,15 @@ func (m *PRReviewModule) devmapImpactRunner(root, headSHA string) prImpactRunner
 			view.report.Reason = truncateReviewText(fmt.Sprintf("the DevMap index is built at %q, not at the reviewed head %s; rebuild it at the head to use it", indexed, headSHA), maxPRImpactReasonBytes)
 			return view
 		}
+		// The answer must measure the change that was asked about. One
+		// measured from another start describes another diff, however
+		// well it matches the head. devmap names the start abbreviated, as
+		// git does, so an abbreviation of the asked-for SHA is the same start.
+		if start := prBlastStart(rep); !prSameRevision(start, since) {
+			view.report.Status = PRDevMapImpactSkipped
+			view.report.Reason = truncateReviewText(fmt.Sprintf("DevMap measured the change from %q, not from %s as asked", start, since), maxPRImpactReasonBytes)
+			return view
+		}
 		if !samePRReviewRoot(repoRoot, root) {
 			view.report.Status = PRDevMapImpactSkipped
 			view.report.Reason = truncateReviewText(fmt.Sprintf("DevMap answered for %q, not the review checkout %q", repoRoot, root), maxPRImpactReasonBytes)
@@ -173,6 +227,7 @@ func (m *PRReviewModule) devmapImpactRunner(root, headSHA string) prImpactRunner
 
 		view.report.Status = PRDevMapImpactUsed
 		view.blast = rep
+		view.index = res.Index
 		view.report.Complete = rep.Complete && len(rep.Unattributed) == 0 && len(rep.Unavailable) == 0
 		view.report.Unattributed = len(rep.Unattributed)
 		view.report.Unavailable = len(rep.Unavailable)
