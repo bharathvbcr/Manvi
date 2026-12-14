@@ -56,9 +56,16 @@ type Config struct {
 	SessionToken    string
 	HTTPClient      *http.Client
 	Now             func() time.Time
+	// HeaderTimeout bounds the wait for response headers: zero keeps the
+	// hosted default (transport.DefaultHostedHeaderTimeout), and negative
+	// disables the bound, leaving the request's context as the only limit.
+	// It is a time-to-first-byte limit and never cuts off a stream that is
+	// already flowing. A flex request can sit in Bedrock's queue for longer
+	// than the default before its first header.
+	HeaderTimeout time.Duration
 }
 
-// catalogue lists well-known Bedrock Claude model IDs with their capabilities.
+// catalogue lists well-known Bedrock model IDs with their capabilities.
 var catalogue = llm.Catalogue{
 	"anthropic.claude-3-7-sonnet-20250219-v1:0": {
 		Provider:          Name,
@@ -122,6 +129,59 @@ var catalogue = llm.Catalogue{
 		SupportsImages:    false,
 		SupportsReasoning: false,
 	},
+
+	// Limits below are each model's published card: Anthropic's model table
+	// for Claude, the Amazon Bedrock model card for the rest. A card's "K" is
+	// read as a thousand, the smaller reading, so a request never asks for
+	// more than the card allows. Kimi K3's card publishes a context window
+	// but no output ceiling; its 128,000 is the limit Bedrock itself states
+	// when Converse is asked for more (ValidationException, 2026-12-13), and
+	// a request for exactly 128,000 is accepted.
+	//
+	// SupportsReasoning says whether this adapter can drive the model's
+	// reasoning through Request.Effort. The Claude 5.5 models reason
+	// adaptively and refuse the budget_tokens setting Effort is encoded as,
+	// and the other providers' models take no Effort here at all; claiming it
+	// would turn an Effort request into a 400 from Bedrock instead of a
+	// refusal before the call.
+	"anthropic.claude-opus-5-5":                bedrockModel("anthropic.claude-opus-5-5", 1_000_000, 128_000, true, false),
+	"anthropic.claude-sonnet-5-5":              bedrockModel("anthropic.claude-sonnet-5-5", 1_000_000, 128_000, true, false),
+	"anthropic.claude-haiku-5-5":               bedrockModel("anthropic.claude-haiku-5-5", 1_000_000, 128_000, true, false),
+	"anthropic.claude-opus-4-6-v1":             bedrockModel("anthropic.claude-opus-4-6-v1", 1_000_000, 128_000, true, true),
+	"anthropic.claude-sonnet-4-6":              bedrockModel("anthropic.claude-sonnet-4-6", 1_000_000, 128_000, true, true),
+	"anthropic.claude-haiku-4-5-20251001-v1:0": bedrockModel("anthropic.claude-haiku-4-5-20251001-v1:0", 200_000, 64_000, true, true),
+	"amazon.ergo-1.0":                          bedrockModel("amazon.ergo-1.0", 1_000_000, 131_072, false, false),
+	"deepseek.v3.2":                            bedrockModel("deepseek.v3.2", 164_000, 8_000, false, false),
+	"qwen.qwen3-coder-next":                    bedrockModel("qwen.qwen3-coder-next", 256_000, 16_000, false, false),
+	"moonshotai.kimi-k3":                       bedrockModel("moonshotai.kimi-k3", 1_000_000, 128_000, true, false),
+	"openai.gpt-6.2-sol":                       bedrockModel("openai.gpt-6.2-sol", 1_050_000, 128_000, true, false),
+	"openai.gpt-6-luna":                        bedrockModel("openai.gpt-6-luna", 1_050_000, 128_000, true, false),
+	// Grok 4.7's card gives one 524,288-token window shared by prompt and
+	// output, so the output limit here is an upper bound the prompt eats into.
+	// Bedrock does not refuse an allowance that overruns the window with the
+	// prompt: max_tokens 524,288 with a 66,967-token prompt ended end_turn
+	// (2026-12-13). The budget therefore reserves more output than Grok can
+	// produce once the prompt is large, which only over-reserves.
+	"xai.grok-4.7": bedrockModel("xai.grok-4.7", 524_288, 524_288, true, false),
+}
+
+// bedrockModel is one catalogue entry for a streaming, tool-calling model.
+// A model that takes Effort accepts the levels the adapter encodes.
+func bedrockModel(id string, window, maxOutput int, images, effort bool) llm.Capability {
+	c := llm.Capability{
+		Provider:          Name,
+		Model:             id,
+		ContextWindow:     window,
+		MaxOutputTokens:   maxOutput,
+		SupportsTools:     true,
+		SupportsStreaming: true,
+		SupportsImages:    images,
+		SupportsReasoning: effort,
+	}
+	if effort {
+		c.EffortLevels = []string{"low", "medium", "high"}
+	}
+	return c
 }
 
 // Models returns the sorted list of built-in Bedrock model IDs.
@@ -208,6 +268,15 @@ func loadBedrockPrices() map[string]budget.Prices {
 	return cat.PricesForProvider(Name, nil)
 }
 
+// speaksAnthropicMessages reports whether InvokeModel takes the Anthropic
+// Messages body for model. InvokeModel's body is the model provider's own
+// schema, and a Bedrock model ID names its provider in its first segment
+// once any inference-profile prefix is removed. Converse is the one schema
+// every Bedrock model accepts.
+func speaksAnthropicMessages(model string) bool {
+	return strings.HasPrefix(normalizeModelID(model), "anthropic.")
+}
+
 func normalizeModelID(model string) string {
 	m := strings.TrimSpace(model)
 	for _, prefix := range []string{"us.", "eu.", "apac.", "global."} {
@@ -272,6 +341,12 @@ func New(cfg Config, resolve func() (credentials.Secret, error)) *Adapter {
 		return h, nil
 	})
 	client.RequestIDHeader = "x-amzn-requestid"
+	switch {
+	case cfg.HeaderTimeout > 0:
+		client.ResponseHeaderTimeout = cfg.HeaderTimeout
+	case cfg.HeaderTimeout < 0:
+		client.ResponseHeaderTimeout = 0
+	}
 	if cfg.HTTPClient != nil {
 		client.HTTP = cfg.HTTPClient
 	}
@@ -337,8 +412,9 @@ func (a *Adapter) AppliedMaxTokens(req llm.Request) int {
 
 // Stream begins a streaming Bedrock Runtime invocation for req.
 // Requests with ServiceTier "flex" use the Bedrock ConverseStream API with
-// serviceTier: {"type": "flex"}; standard/default requests use
-// InvokeModelWithResponseStream. Asynchronous "batch" requests are refused
+// serviceTier: {"type": "flex"}; standard/default requests to an anthropic.*
+// model use InvokeModelWithResponseStream, and to any other provider's model
+// ConverseStream with no tier. Asynchronous "batch" requests are refused
 // here and must use package batch/bedrock instead.
 func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, error) {
 	cap, ok := a.Capability(req.Model)
@@ -352,7 +428,12 @@ func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, erro
 	tier := strings.ToLower(strings.TrimSpace(req.ServiceTier))
 	switch tier {
 	case "", llm.ServiceTierDefault:
-		// Standard on-demand streaming via InvokeModelWithResponseStream.
+		// Standard on-demand streaming via InvokeModelWithResponseStream,
+		// whose body is the Anthropic Messages schema; every other provider's
+		// model goes through Converse.
+		if !speaksAnthropicMessages(req.Model) {
+			return a.streamConverse(ctx, req, "")
+		}
 	case llm.ServiceTierFlex:
 		return a.streamConverse(ctx, req, tier)
 	case llm.ServiceTierBatch:

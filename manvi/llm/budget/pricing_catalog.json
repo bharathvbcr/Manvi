@@ -471,11 +471,11 @@
       "model_id": "anthropic.claude-haiku-4-5-20251001-v1:0",
       "provider": "bedrock",
       "rates": {
-        "input": 1000,
-        "output": 5000,
-        "cache_write": 1250,
-        "cache_write_1h": 2000,
-        "cache_read": 100
+        "input": 1100,
+        "output": 5500,
+        "cache_write": 1375,
+        "cache_write_1h": 2200,
+        "cache_read": 110
       },
       "tier_rates": {
         "flex": {
@@ -492,6 +492,210 @@
           "cache_write_1h": 1000,
           "cache_read": 50
         }
+      },
+      "reasoning_in_output": true
+    },
+    {
+      "model_id": "anthropic.claude-opus-5-5",
+      "provider": "bedrock",
+      "rates": {
+        "input": 4400,
+        "output": 22000,
+        "cache_write": 5500,
+        "cache_write_1h": 8800,
+        "cache_read": 220
+      },
+      "reasoning_in_output": true
+    },
+    {
+      "model_id": "anthropic.claude-sonnet-5-5",
+      "provider": "bedrock",
+      "rates": {
+        "input": 2200,
+        "output": 11000,
+        "cache_write": 2750,
+        "cache_write_1h": 4400,
+        "cache_read": 110
+      },
+      "reasoning_in_output": true
+    },
+    {
+      "model_id": "anthropic.claude-haiku-5-5",
+      "provider": "bedrock",
+      "rates": {
+        "input": 110,
+        "output": 550,
+        "cache_write": 138,
+        "cache_write_1h": 220,
+        "cache_read": 11
+      },
+      "reasoning_in_output": true,
+      "long_prompt_above": 100000,
+      "long_rates": {
+        "input": 550,
+        "output": 2750,
+        "cache_write": 688,
+        "cache_write_1h": 1100,
+        "cache_read": 55
+      }
+    },
+    {
+      "model_id": "anthropic.claude-opus-4-6-v1",
+      "provider": "bedrock",
+      "rates": {
+        "input": 5500,
+        "output": 27500,
+        "cache_write": 6875,
+        "cache_write_1h": 11000,
+        "cache_read": 550
+      },
+      "reasoning_in_output": true
+    },
+    {
+      "model_id": "anthropic.claude-sonnet-4-6",
+      "provider": "bedrock",
+      "rates": {
+        "input": 3300,
+        "output": 16500,
+        "cache_write": 4125,
+        "cache_write_1h": 6600,
+        "cache_read": 330
+      },
+      "reasoning_in_output": true
+    },
+    {
+      "model_id": "amazon.ergo-1.0",
+      "provider": "bedrock",
+      "rates": {
+        "input": 1100,
+        "output": 3300,
+        "cache_write": 1375,
+        "cache_write_1h": 0,
+        "cache_read": 33
+      },
+      "reasoning_in_output": true,
+      "tier_rates": {
+        "flex": {
+          "input": 1100,
+          "output": 3300,
+          "cache_write": 1375,
+          "cache_write_1h": 0,
+          "cache_read": 33
+        }
+      }
+    },
+    {
+      "model_id": "deepseek.v3.2",
+      "provider": "bedrock",
+      "rates": {
+        "input": 620,
+        "output": 1850,
+        "cache_write": 620,
+        "cache_write_1h": 0,
+        "cache_read": 620
+      },
+      "reasoning_in_output": true,
+      "tier_rates": {
+        "flex": {
+          "input": 310,
+          "output": 925,
+          "cache_write": 310,
+          "cache_write_1h": 0,
+          "cache_read": 310
+        }
+      }
+    },
+    {
+      "model_id": "qwen.qwen3-coder-next",
+      "provider": "bedrock",
+      "rates": {
+        "input": 500,
+        "output": 1200,
+        "cache_write": 500,
+        "cache_write_1h": 0,
+        "cache_read": 500
+      },
+      "reasoning_in_output": true,
+      "tier_rates": {
+        "flex": {
+          "input": 250,
+          "output": 600,
+          "cache_write": 250,
+          "cache_write_1h": 0,
+          "cache_read": 250
+        }
+      }
+    },
+    {
+      "model_id": "moonshotai.kimi-k3",
+      "provider": "bedrock",
+      "rates": {
+        "input": 3300,
+        "output": 16500,
+        "cache_write": 4125,
+        "cache_write_1h": 0,
+        "cache_read": 330
+      },
+      "reasoning_in_output": true,
+      "tier_rates": {
+        "flex": {
+          "input": 1650,
+          "output": 8250,
+          "cache_write": 2063,
+          "cache_write_1h": 0,
+          "cache_read": 165
+        }
+      }
+    },
+    {
+      "model_id": "openai.gpt-6.2-sol",
+      "provider": "bedrock",
+      "rates": {
+        "input": 2200,
+        "output": 11000,
+        "cache_write": 2750,
+        "cache_write_1h": 0,
+        "cache_read": 110
+      },
+      "reasoning_in_output": true,
+      "long_prompt_above": 272000,
+      "long_rates": {
+        "input": 4400,
+        "output": 16500,
+        "cache_write": 5500,
+        "cache_write_1h": 0,
+        "cache_read": 220
+      }
+    },
+    {
+      "model_id": "openai.gpt-6-luna",
+      "provider": "bedrock",
+      "rates": {
+        "input": 110,
+        "output": 550,
+        "cache_write": 138,
+        "cache_write_1h": 0,
+        "cache_read": 11
+      },
+      "reasoning_in_output": true,
+      "long_prompt_above": 272000,
+      "long_rates": {
+        "input": 220,
+        "output": 825,
+        "cache_write": 275,
+        "cache_write_1h": 0,
+        "cache_read": 22
+      }
+    },
+    {
+      "model_id": "xai.grok-4.7",
+      "provider": "bedrock",
+      "rates": {
+        "input": 2200,
+        "output": 6600,
+        "cache_write": 2200,
+        "cache_write_1h": 0,
+        "cache_read": 550
       },
       "reasoning_in_output": true
     }
