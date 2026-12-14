@@ -105,16 +105,20 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 	cmdCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
 
-	// Containment is built after the gate and before anything runs, and an
-	// argv that could not be contained is never run uncontained.
-	wrapped, err := r.containedShellArgv(cmdCtx, args.Command)
-	if err != nil {
-		return tools.Errorf("%v", err)
-	}
-	defer func() { _ = wrapped.Close() }()
-
 	start := time.Now()
-	outText, exitCode, timedOut, runErr := runArgv(cmdCtx, r.deps.Root, wrapped.Argv, wrapped.ExtraFiles...)
+	outText, exitCode, timedOut, runErr, offloaded := r.tryForgeOffload(cmdCtx, args.Command)
+	if !offloaded {
+		// Containment is built after the gate and before anything runs, and an
+		// argv that could not be contained is never run uncontained.
+		wrapped, err := r.containedShellArgv(cmdCtx, args.Command)
+		if err != nil {
+			return tools.Errorf("%v", err)
+		}
+		defer func() { _ = wrapped.Close() }()
+
+		start = time.Now()
+		outText, exitCode, timedOut, runErr = runArgv(cmdCtx, r.deps.Root, wrapped.Argv, wrapped.ExtraFiles...)
+	}
 	elapsed := time.Since(start)
 
 	res := r.commandResult(args.Command, decision, outText, exitCode, timedOut, runErr, elapsed)
