@@ -3369,6 +3369,54 @@
                 "type": "string",
                 "required": true
               },
+              "slice_policy": {
+                "type": "object",
+                "required": false,
+                "omitempty": true,
+                "nullable": true,
+                "fields": {
+                  "focus_tags": {
+                    "type": "array",
+                    "required": false,
+                    "omitempty": true,
+                    "nullable": true,
+                    "items": {
+                      "type": "string",
+                      "required": false
+                    }
+                  },
+                  "include_tests": {
+                    "type": "boolean",
+                    "required": false,
+                    "omitempty": true
+                  },
+                  "max_caller_hops": {
+                    "type": "integer",
+                    "required": false,
+                    "omitempty": true
+                  },
+                  "max_input_tokens": {
+                    "type": "integer",
+                    "required": false,
+                    "omitempty": true
+                  },
+                  "path_globs": {
+                    "type": "array",
+                    "required": false,
+                    "omitempty": true,
+                    "nullable": true,
+                    "items": {
+                      "type": "string",
+                      "required": false
+                    }
+                  },
+                  "safety_reserve_tokens": {
+                    "type": "integer",
+                    "required": false,
+                    "omitempty": true
+                  }
+                }
+              },
               "system_prompt": {
                 "type": "string",
                 "required": false,

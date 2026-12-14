@@ -367,6 +367,17 @@ func (w *PooledDevmap) Advanced(ctx context.Context, q mapclient.AdvancedQuery) 
 	return c.Advanced(ctx, q)
 }
 
+// Blast runs `devmap blast --since <since>` against the pooled root, counted as
+// in flight.
+func (w *PooledDevmap) Blast(ctx context.Context, since string) (*mapclient.Blast, error) {
+	c, done, err := w.open()
+	if err != nil {
+		return nil, err
+	}
+	defer done()
+	return c.Blast(ctx, since)
+}
+
 // Close terminates every pooled warm `devmap mcp` subprocess and reports any
 // close failure the pool kept while evicting.
 func (p *WarmDevmapPool) Close() error {
@@ -416,6 +427,12 @@ func (p *WarmDevmapPool) SubsystemsForRoot(root string) policy.SubsystemMap {
 type DevmapClient interface {
 	Status(context.Context) (*mapclient.Status, error)
 	Advanced(context.Context, mapclient.AdvancedQuery) (mapclient.AdvancedResult, error)
+}
+
+// DevmapBlaster is the optional blast-radius capability implemented by
+// *PooledDevmap for Stage 1 PR review structural indexing.
+type DevmapBlaster interface {
+	Blast(ctx context.Context, since string) (*mapclient.Blast, error)
 }
 
 func dependencyError(operation string, err error) *Error {
