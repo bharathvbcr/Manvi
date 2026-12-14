@@ -5,6 +5,7 @@ package anthropicaccount
 import (
 	"errors"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -103,5 +104,36 @@ func TestReleaseInheritablePipeIgnoresOtherDescriptors(t *testing.T) {
 	ReleaseInheritablePipe(int(r.Fd()))
 	if _, err := unix.FcntlInt(r.Fd(), unix.F_GETFD, 0); err != nil {
 		t.Errorf("an unrelated descriptor was closed: %v", err)
+	}
+}
+
+// A descriptor a host handed this process under MANVI_CREDENTIAL_FD must not
+// cross exec into CMD: the launcher strips the variable, and seals the
+// descriptor close-on-exec.
+func TestSealInheritedCredentialFDMarksTheDescriptorCloseOnExec(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	fd := int(r.Fd())
+	if _, err := unix.FcntlInt(uintptr(fd), unix.F_SETFD, 0); err != nil {
+		t.Fatal(err)
+	}
+	SealInheritedCredentialFD(" " + strconv.Itoa(fd) + " ")
+	flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if flags&unix.FD_CLOEXEC == 0 {
+		t.Error("the inherited credential descriptor would cross exec into CMD")
+	}
+	// Nothing to seal: empty, not a number, a standard stream, nothing open.
+	for _, v := range []string{"", "x", "-1", "0", "2", "99999"} {
+		SealInheritedCredentialFD(v)
+	}
+	if flags, err := unix.FcntlInt(0, unix.F_GETFD, 0); err == nil && flags&unix.FD_CLOEXEC != 0 {
+		t.Error("stdin was marked close-on-exec")
 	}
 }

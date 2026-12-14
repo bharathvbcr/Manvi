@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
+	"github.com/bharathvbcr/Manvi/manvi/credentials"
 )
 
 // Keychain reads or checks an account's key. The real implementation is
@@ -121,6 +122,11 @@ func RunMain(program, version string, args []string, stdout, stderr io.Writer) i
 	if u, err := user.Current(); err == nil && u.Username != "" {
 		name = u.Username
 	}
+	// A descriptor a host handed this process under MANVI_CREDENTIAL_FD is not
+	// this launcher's to pass on: StrippedEnv drops the variable, and this
+	// keeps the descriptor itself (and the key on it) from crossing exec into
+	// CMD, which would otherwise inherit it unnamed.
+	SealInheritedCredentialFD(os.Getenv(credentials.CredentialFDEnv))
 	return RunCLI(args, CLIDeps{
 		Program: program,
 		Version: version,

@@ -5,6 +5,8 @@ package anthropicaccount
 import (
 	"errors"
 	"os"
+	"strconv"
+	"strings"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -64,6 +66,22 @@ func ReleaseInheritablePipe(fd int) {
 	}
 	_ = inheritedPipe.Close()
 	inheritedPipe = nil
+}
+
+// SealInheritedCredentialFD marks the descriptor named by an inherited
+// MANVI_CREDENTIAL_FD close-on-exec. That descriptor carries a key a host gave
+// this process; the launcher strips the variable from CMD's environment, and
+// this stops CMD inheriting the descriptor without the name. A value that does
+// not name an open descriptor above the standard streams has nothing to seal.
+func SealInheritedCredentialFD(value string) {
+	fd, err := strconv.Atoi(strings.TrimSpace(value))
+	if err != nil || fd < 3 {
+		return
+	}
+	if _, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0); err != nil {
+		return
+	}
+	syscall.CloseOnExec(fd)
 }
 
 func execProcess(path string, argv, env []string) error {

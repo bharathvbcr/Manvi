@@ -16,3 +16,7 @@ func execProcess(string, []string, []string) error {
 
 // ReleaseInheritablePipe has nothing to close where InheritablePipe makes nothing.
 func ReleaseInheritablePipe(int) {}
+
+// SealInheritedCredentialFD has no descriptor to seal where credential fd v1
+// is not supported.
+func SealInheritedCredentialFD(string) {}
