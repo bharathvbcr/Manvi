@@ -34,6 +34,7 @@ func runCLI(args []string) error {
 		resultsDir       string
 		workDir          string
 		provider         string
+		replayDir        string
 		model            string
 		configName       string
 		tag              string
@@ -45,6 +46,13 @@ func runCLI(args []string) error {
 		effort           string
 		effortCeiling    string
 		retrievalArm     string
+		seedVal          int
+		tempVal          float64
+		topPVal          float64
+		numCtx           int
+		numPredict       int
+		think            bool
+		baseURL          string
 		coreToolsOnly    bool
 		force            bool
 		shareGPU         bool
@@ -56,7 +64,8 @@ func runCLI(args []string) error {
 	fs.StringVar(&tasksDir, "tasks-dir", "", "Path to bench/tasks/ (default: <bench-root>/tasks)")
 	fs.StringVar(&resultsDir, "results-dir", "", "Path to bench/results/ (default: <bench-root>/results)")
 	fs.StringVar(&workDir, "work-dir", "", "Working directory for episode sandboxes")
-	fs.StringVar(&provider, "provider", "", "LLM provider adapter (anthropic, gemini, xai, local, labs, bedrock)")
+	fs.StringVar(&provider, "provider", "", "LLM provider adapter (anthropic, gemini, xai, local, labs, bedrock, replay)")
+	fs.StringVar(&replayDir, "replay-dir", "", "Directory of per-task replay JSON fixtures (implies --provider replay)")
 	fs.StringVar(&model, "model", "", "Model ID to evaluate")
 	fs.StringVar(&configName, "config", "manvi", "Benchmark cell config name")
 	fs.StringVar(&tag, "tag", "", "Benchmark cell tag (default: UTC timestamp)")
@@ -68,6 +77,13 @@ func runCLI(args []string) error {
 	fs.StringVar(&effort, "effort", "", "Initial reasoning effort tier")
 	fs.StringVar(&effortCeiling, "effort-ceiling", "", "Maximum reasoning effort escalation ceiling")
 	fs.StringVar(&retrievalArm, "retrieval-arm", "", "Paired retrieval benchmark arm (grep, ask, context_pack)")
+	fs.IntVar(&seedVal, "seed", 0, "Base RNG seed, repeat r uses seed + r (--provider local only)")
+	fs.Float64Var(&tempVal, "temperature", 0, "Sampling temperature (--provider local only)")
+	fs.Float64Var(&topPVal, "top-p", 0, "Nucleus sampling top_p (--provider local only)")
+	fs.IntVar(&numCtx, "num-ctx", 0, "Context window size in tokens, 0 uses the server default (--provider local only)")
+	fs.IntVar(&numPredict, "num-predict", 0, "Maximum output tokens per turn, 0 uses the server default (--provider local only)")
+	fs.BoolVar(&think, "think", false, "Declare the local server supports reasoning (--provider local only)")
+	fs.StringVar(&baseURL, "base-url", "", "Override the provider API base URL (local, xai and gemini only)")
 	fs.BoolVar(&coreToolsOnly, "core-tools-only", false, "Restrict offered tools to the core subset")
 	fs.BoolVar(&force, "force", false, "Re-run episodes even if {task}.rep{n}.json already exists")
 	fs.BoolVar(&shareGPU, "share-gpu", false, "Allow one peer local model to remain resident on GPU")
@@ -77,6 +93,24 @@ func runCLI(args []string) error {
 
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+
+	visited := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
+	var seedPtr *int
+	if visited["seed"] {
+		v := seedVal
+		seedPtr = &v
+	}
+	var tempPtr *float64
+	if visited["temperature"] {
+		v := tempVal
+		tempPtr = &v
+	}
+	var topPPtr *float64
+	if visited["top-p"] {
+		v := topPVal
+		topPPtr = &v
 	}
 
 	if cpuProfile != "" {
@@ -112,6 +146,7 @@ func runCLI(args []string) error {
 		ResultsDir:       resultsDir,
 		WorkDir:          workDir,
 		Provider:         provider,
+		ReplayDir:        replayDir,
 		Model:            model,
 		ConfigName:       configName,
 		Tag:              tag,
@@ -123,6 +158,13 @@ func runCLI(args []string) error {
 		Effort:           effort,
 		EffortCeiling:    effortCeiling,
 		RetrievalArm:     retrievalArm,
+		Seed:             seedPtr,
+		Temperature:      tempPtr,
+		TopP:             topPPtr,
+		NumCtx:           numCtx,
+		NumPredict:       numPredict,
+		Think:            think,
+		BaseURL:          baseURL,
 		CoreToolsOnly:    coreToolsOnly,
 		Force:            force,
 		ShareGPU:         shareGPU,
