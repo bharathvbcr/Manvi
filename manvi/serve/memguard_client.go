@@ -203,17 +203,6 @@ func (c *MemguardClient) PressureState() (level int, swapHot bool, connected boo
 	return c.pressureLevel, c.swapHot, c.connected
 }
 
-// PressureDetails returns the latest observed pressure level, swap fraction,
-// swap limit, swap-hot flag, and connection state.
-func (c *MemguardClient) PressureDetails() (level int, swapFrac, swapFracLimit float64, swapHot, connected bool) {
-	if c == nil {
-		return memguardPressureNormal, 0, 0, false, false
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.pressureLevel, c.swapFrac, c.swapFracLimit, c.swapHot, c.connected
-}
-
 // AdmissionError returns a retryable E_BUSY error when memguard reports warning
 // or critical memory pressure or elevated swap usage, pausing new managed runs
 // until pressure returns to normal. When unconfigured or disconnected, it

@@ -8,8 +8,6 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
-
-	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 )
 
 const (
@@ -160,66 +158,4 @@ func ReadCachedForgeStatus(path string, now time.Time, maxAge time.Duration) For
 		Reason:    fmt.Sprintf("forge tier %s available", tier),
 		FetchedAt: cp.FetchedAt,
 	}
-}
-
-// BuildPressureSnapshot synthesizes a versioned devcouncil.PressureSnapshot
-// from Manvi's HostResourceSteward and optional MemguardClient so forge-route
-// and local execution share one authoritative pressure view.
-func BuildPressureSnapshot(steward *HostResourceSteward, mg *MemguardClient, now time.Time) (devcouncil.PressureSnapshot, bool) {
-	if steward == nil && mg == nil {
-		return devcouncil.PressureSnapshot{}, false
-	}
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
-	snap := devcouncil.PressureSnapshot{
-		Version:       devcouncil.PressureSnapshotSchemaVersion,
-		Tier:          string(ResourceTierClear),
-		PressureLevel: memguardPressureNormal,
-		SampledAt:     now.UTC(),
-	}
-	var sources []string
-	if steward != nil {
-		st := steward.Status()
-		if st.Active {
-			sources = append(sources, "steward")
-			snap.Tier = string(st.Tier)
-			if st.Sample.Load1 != nil {
-				snap.Load1 = *st.Sample.Load1
-			}
-			for _, d := range st.Directives {
-				if d.Code == DirectiveThrottleConcurrency && d.RecommendedMaxParallel > 0 {
-					snap.RecommendedMaxParallel = d.RecommendedMaxParallel
-				}
-			}
-			if st.Sample.SampledAtUnixMS > 0 {
-				ts := time.UnixMilli(st.Sample.SampledAtUnixMS).UTC()
-				if now.Sub(ts) <= 30*time.Second && ts.Sub(now) <= 30*time.Second {
-					snap.SampledAt = ts
-				}
-			}
-		}
-	}
-	if mg != nil {
-		level, swapFrac, _, swapHot, connected := mg.PressureDetails()
-		if connected {
-			sources = append(sources, "memguard")
-			snap.PressureLevel = level
-			snap.SwapUsedFrac = swapFrac
-			snap.SwapHot = swapHot
-			if level >= memguardPressureCritical {
-				snap.Tier = string(ResourceTierSevere)
-			} else if (level >= memguardPressureWarning || swapHot) && snap.Tier == string(ResourceTierClear) {
-				snap.Tier = string(ResourceTierElevated)
-			}
-		}
-	}
-	if len(sources) == 0 {
-		return devcouncil.PressureSnapshot{}, false
-	}
-	if snap.RecommendedMaxParallel == 0 && (snap.Tier == string(ResourceTierElevated) || snap.Tier == string(ResourceTierSevere)) {
-		snap.RecommendedMaxParallel = 1
-	}
-	snap.Source = "manvi+" + strings.Join(sources, "+")
-	return snap, true
 }

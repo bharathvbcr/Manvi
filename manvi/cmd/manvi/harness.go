@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -89,17 +88,12 @@ func buildNativeTools(reg *flags.Registry, approver ui.Approver, work *devcounci
 	// behaviour that replaced it reporting completed work it never did.
 	subRunner := &subAgentRunner{}
 	mc := warmMapClient(root)
-	steward := serve.NewHostResourceSteward(serve.HostResourceConfig{DiskPath: root})
-	stewardCtx, stewardCancel := context.WithCancel(context.Background())
-	steward.Start(stewardCtx)
-	var mgClient *serve.MemguardClient
-	if sock := strings.TrimSpace(os.Getenv("MANVI_MEMGUARD_SOCKET")); sock != "" && filepath.IsAbs(sock) {
-		mgClient = serve.NewMemguardClient(sock, nil)
-	}
 
 	native, err := devcouncil.New(devcouncil.Deps{
+		// Read from memguard's published host state on each call: this
+		// process starts no steward and no memguard client of its own.
 		PressureSnapshot: func() (devcouncil.PressureSnapshot, bool) {
-			return serve.BuildPressureSnapshot(steward, mgClient, time.Now())
+			return serve.PressureSnapshotFromHostState("", time.Now())
 		},
 		Store:          storeClient(),
 		Gate:           g,
@@ -134,9 +128,6 @@ func buildNativeTools(reg *flags.Registry, approver ui.Approver, work *devcounci
 		Work:                      work,
 	})
 	if err != nil {
-		stewardCancel()
-		steward.Stop()
-		_ = mgClient.Close()
 		_ = mc.Close()
 		_ = core.plugins.Close()
 		return nil, nil, err
@@ -146,9 +137,6 @@ func buildNativeTools(reg *flags.Registry, approver ui.Approver, work *devcounci
 	// result the session log writes to disk, goes through this.
 	pipeline.SetScrubber(armedClean(toolScrubber, toolResolver))
 	if err := native.Register(pipeline); err != nil {
-		stewardCancel()
-		steward.Stop()
-		_ = mgClient.Close()
 		_ = mc.Close()
 		_ = core.plugins.Close()
 		return nil, nil, err
@@ -166,9 +154,6 @@ func buildNativeTools(reg *flags.Registry, approver ui.Approver, work *devcounci
 	// instead of outliving it. CloseAll existed and was tested, but nothing
 	// ever called it until this teardown was registered.
 	onProcessExit(func() {
-		stewardCancel()
-		steward.Stop()
-		_ = mgClient.Close()
 		native.Close()
 		_ = mc.Close()
 		_ = core.plugins.Close()
