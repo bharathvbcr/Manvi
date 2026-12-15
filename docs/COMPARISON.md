@@ -4,6 +4,8 @@ Most coding-agent frameworks and evaluation harnesses (e.g., SWE-agent, SWE-benc
 
 **MANVI is engineered from the ground up as a high-performance, deterministic dual-plane harness in pure Go and Rust.**
 
+> **Versioned Parity Matrix:** For the source-cited, CI-validated capability matrix comparing DevCouncil (DevMap) and Manvi against 10 leading competitors across 11 dimensions, see [`DevCouncil/docs/parity-matrix.md`](https://github.com/bharathvbcr/DevCouncil/blob/main/docs/parity-matrix.md).
+
 ---
 
 ## Architectural & Feature Comparison Matrix
