@@ -445,11 +445,13 @@ type (
 	}
 	// DecodingData records adapter-level compensation for a server's framing.
 	DecodingData struct {
-		FallbackFormat        string `json:"fallback_format,omitempty"`
-		ReasoningReclassified bool   `json:"reasoning_reclassified,omitempty"`
-		PrefillDisproved      bool   `json:"prefill_disproved,omitempty"`
-		ArgumentsRepaired     bool   `json:"arguments_repaired,omitempty"`
-		DuplicateIDsRefused   bool   `json:"duplicate_ids_refused,omitempty"`
+		FallbackFormat        string   `json:"fallback_format,omitempty"`
+		ReasoningReclassified bool     `json:"reasoning_reclassified,omitempty"`
+		PrefillDisproved      bool     `json:"prefill_disproved,omitempty"`
+		ArgumentsRepaired     bool     `json:"arguments_repaired,omitempty"`
+		DuplicateIDsRefused   bool     `json:"duplicate_ids_refused,omitempty"`
+		UnknownKinds          []string `json:"unknown_kinds,omitempty"`
+		UnknownKindsMore      int      `json:"unknown_kinds_more,omitempty"`
 	}
 	// ContextWindowData records a discovered effective runtime context window
 	// scoped to a specific provider and model.
