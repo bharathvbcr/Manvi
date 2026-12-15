@@ -385,20 +385,21 @@ func runOneEpisode(
 	}
 
 	row := EpisodeRow{
-		Task:         task.Meta.Name,
-		Rep:          rep,
-		Seed:         nil,
-		Passed:       passed,
-		Finished:     finished,
-		StopReason:   stopReason,
-		Steps:        outcome.Steps,
-		ToolCalls:    outcome.ToolCalls,
-		WallS:        wallS,
-		PromptTokens: outcome.Usage.InputTokens,
-		OutputTokens: outcome.Usage.OutputTokens,
-		ToolErrors:   toolErrors,
-		Errors:       errSamples,
-		Manvi:        tel,
+		Task:              task.Meta.Name,
+		Rep:               rep,
+		Seed:              nil,
+		Passed:            passed,
+		Finished:          finished,
+		StopReason:        stopReason,
+		Steps:             outcome.Steps,
+		ToolCalls:         outcome.ToolCalls,
+		WallS:             wallS,
+		PromptTokens:      outcome.Usage.InputTokens,
+		OutputTokens:      outcome.Usage.OutputTokens,
+		ToolErrors:        toolErrors,
+		ToolCallTelemetry: tel.ToolCalls,
+		Errors:            errSamples,
+		Manvi:             tel,
 	}
 
 	return EpisodePayload{

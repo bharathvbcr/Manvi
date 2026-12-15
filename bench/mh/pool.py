@@ -33,6 +33,7 @@ here is either checked or refused.
 PROTOCOL_KEYS = ("max_steps", "max_wall", "num_ctx", "num_predict",
                  "temperature", "top_p", "think", "reasoning_effort",
                  "share_gpu", "concurrency", "shell_env",
+                 "strict_tool_decoding",
                  "env_node", "env_gpu", "env_platform", "env_ollama_version",
                  "env_api_provider", "env_api_endpoint")
 
@@ -77,7 +78,18 @@ def protocol_drift(a, b):
         # both predate protocol recording are the case this module exists for:
         # the Metal and CUDA archives are indistinguishable without it.
         return list(PROTOCOL_KEYS)
-    return [k for k in PROTOCOL_KEYS if a.get(k) != b.get(k)]
+    diff = []
+    for k in PROTOCOL_KEYS:
+        va, vb = a.get(k), b.get(k)
+        # Historical stamps predate strict_tool_decoding (which defaults to off),
+        # so absent and False represent the same non-strict decoding mode, while
+        # True vs False/absent is always protocol drift.
+        if k == "strict_tool_decoding":
+            if bool(va) != bool(vb):
+                diff.append(k)
+        elif va != vb:
+            diff.append(k)
+    return diff
 
 
 def config_drift(a, b):

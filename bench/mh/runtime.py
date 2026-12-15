@@ -15,6 +15,8 @@ import tempfile
 import time
 import urllib.request
 
+from .telemetry import aggregate_tool_call_telemetry, tool_call_rates
+
 HOST = "http://127.0.0.1:11434"
 # One peer besides `model`. Qwen 27B Q4 (~21 GiB resident) + Ornith 35B Q8
 # (~39 GiB weights) leaves HBM headroom; three would not.
@@ -297,7 +299,8 @@ def cell_rows(outdir):
 
 def protocol_block(max_steps, max_wall, share_gpu, num_ctx, num_predict,
                    temperature, think, env=None, model=None, top_p=None,
-                   reasoning_effort=None, concurrency=None):
+                   reasoning_effort=None, concurrency=None,
+                   strict_tool_decoding=False):
     """The protocol stamp for one episode: intent plus the machine serving it.
 
     share_gpu is the value in force for THIS episode, not the flag as typed:
@@ -324,7 +327,8 @@ def protocol_block(max_steps, max_wall, share_gpu, num_ctx, num_predict,
              # alone even when every other setting matches. share_gpu already
              # records the two-models case; this records the N-episodes-one-
              # model case, which is the shape that actually saves rent.
-             "concurrency": None if concurrency is None else int(concurrency)}
+             "concurrency": None if concurrency is None else int(concurrency),
+             "strict_tool_decoding": bool(strict_tool_decoding)}
     block.update({f"env_{k}": v for k, v in (env or {}).items()})
     return block
 
@@ -365,7 +369,10 @@ def protocol_identity(stamp):
     """
     if not isinstance(stamp, dict):
         return None
-    return {k: v for k, v in stamp.items() if k not in PROVENANCE_KEYS}
+    out = {k: v for k, v in stamp.items() if k not in PROVENANCE_KEYS}
+    if "strict_tool_decoding" in out:
+        out["strict_tool_decoding"] = bool(out["strict_tool_decoding"])
+    return out
 
 
 def protocol_diff(a, b):
@@ -378,7 +385,14 @@ def protocol_diff(a, b):
     if not isinstance(a, dict) or not isinstance(b, dict):
         return ["<unrecorded>"]
     keys = (set(a) | set(b)) - set(PROVENANCE_KEYS)
-    return [k for k in sorted(keys) if a.get(k) != b.get(k)]
+    diff = []
+    for k in sorted(keys):
+        if k == "strict_tool_decoding":
+            if bool(a.get(k)) != bool(b.get(k)):
+                diff.append(k)
+        elif a.get(k) != b.get(k):
+            diff.append(k)
+    return diff
 
 
 def _peek_protocol(path):
@@ -609,6 +623,8 @@ def build_summary(outdir, model, config, protocol=None, outcomes=None):
     tool_calls = sum(r.get("tool_calls", 0) or 0 for r in rows)
     tool_errors = sum(r.get("tool_errors", 0) or 0 for r in rows)
     infra_errors = sum(r.get("infra_errors", 0) or 0 for r in rows)
+    tc_tel = aggregate_tool_call_telemetry(rows)
+    tc_rates = tool_call_rates(tool_calls, tc_tel)
     summary = {
         "model": model,
         "config": cfg,
@@ -623,6 +639,10 @@ def build_summary(outdir, model, config, protocol=None, outcomes=None):
         "infra_errors": infra_errors,
         "tool_error_rate_per_episode": (tool_errors / n) if n else None,
         "tool_error_rate_per_call": (tool_errors / tool_calls) if tool_calls else None,
+        "tool_call_telemetry": tc_tel,
+        "malformed_rate_per_call": tc_rates["malformed_rate_per_call"],
+        "fallback_rate_per_call": tc_rates["fallback_rate_per_call"],
+        "repair_rate_per_call": tc_rates["repair_rate_per_call"],
         "seed_base": _unanimous_run_field(cell, "seed_base"),
         "repeat": _unanimous_run_field(cell, "repeat"),
         "rep_offset": _unanimous_run_field(cell, "rep_offset"),

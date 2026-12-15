@@ -1093,6 +1093,133 @@ with tempfile.TemporaryDirectory() as root:
     check("malformed baseline JSON exits 2", r_badbase.returncode == 2,
           f"rc={r_badbase.returncode}")
 
+# ---------------------------------- tool-call taxonomy, strict drift & decoding gate
+print("tool-call taxonomy aggregation, strict_tool_decoding drift, and decoding gates")
+with tempfile.TemporaryDirectory() as root:
+    # 1. Pooling a strict cell with a non-strict cell triggers protocol drift in compare.py.
+    write_tree(root, [
+        src("m__full__nonstrict", [0, 1], TASKS,
+            proto=dict(PROTO, strict_tool_decoding=False)),
+        src("m__full__strict", [2, 3], TASKS,
+            proto=dict(PROTO, strict_tool_decoding=True)),
+    ])
+    r_strict_pool = run_compare(root, "--tag", "nonstrict,strict", "--no-coverage-audit")
+    check("pooling strict and non-strict cells is refused by compare.py",
+          r_strict_pool.returncode == 2
+          and "strict_tool_decoding" in (r_strict_pool.stderr + r_strict_pool.stdout),
+          f"rc={r_strict_pool.returncode} err={r_strict_pool.stderr[:300]}")
+    r_strict_pool_waived = run_compare(root, "--tag", "nonstrict,strict",
+                                       "--allow-drift", "--no-coverage-audit")
+    check("pooling strict and non-strict cells succeeds with --allow-drift",
+          r_strict_pool_waived.returncode == 0,
+          f"rc={r_strict_pool_waived.returncode} err={r_strict_pool_waived.stderr[:300]}")
+
+    # 2. Historical baseline (no strict_tool_decoding key) compares cleanly with non-strict default.
+    s_legacy_base = src("m__full__lbase", range(3), TASKS,
+                        passed=lambda t, r: t != "delta")
+    for row in s_legacy_base["rows"]:
+        row["tool_calls"] = 10
+        row["tool_errors"] = 0
+    write_tree(root, [s_legacy_base])
+    lbase_json = os.path.join(root, "lbase.json")
+    r_lbase = run_compare(root, "--tag", "lbase", "--no-coverage-audit",
+                          "--json-out", lbase_json)
+    check("legacy baseline report builds cleanly", r_lbase.returncode == 0,
+          r_lbase.stderr[-300:])
+
+    # Current run with strict_tool_decoding=False and flat pass rate, but clean decoding.
+    s_def_curr = src("m__full__defcurr", range(3), TASKS,
+                     proto=dict(PROTO, strict_tool_decoding=False),
+                     passed=lambda t, r: t != "delta")
+    for row in s_def_curr["rows"]:
+        row["tool_calls"] = 10
+        row["tool_errors"] = 0
+        row["tool_call_telemetry"] = {
+            "malformed_calls": 0, "fallback_parses": 0, "arguments_repaired": 0,
+        }
+    write_tree(root, [s_def_curr])
+    r_def_vs_leg = run_compare(root, "--tag", "defcurr", "--baseline", lbase_json,
+                               "--max-drop", "0.05", "--fail-on-regression",
+                               "--no-coverage-audit")
+    check("default non-strict cell compares cleanly against legacy baseline without drift",
+          r_def_vs_leg.returncode == 0,
+          f"rc={r_def_vs_leg.returncode} out={r_def_vs_leg.stdout[-400:]}")
+
+    # 3. Legacy manvi.loop row aggregation (without tool_call_telemetry) is surfaced by compare.py.
+    s_manvi_leg = src("m__full__manvileg", [0], TASKS, passed=lambda t, r: True)
+    for row in s_manvi_leg["rows"]:
+        row["tool_calls"] = 9
+        row["manvi"] = {"loop": {"malformed": 1, "malformed_exhausted": True,
+                                 "tool_surface_narrowed": True, "panicked": 1}}
+    write_tree(root, [s_manvi_leg])
+    mleg_json = os.path.join(root, "mleg.json")
+    r_mleg = run_compare(root, "--tag", "manvileg", "--no-coverage-audit",
+                         "--json-out", mleg_json)
+    mleg_cell = json.load(open(mleg_json))["cells"][f"{MODEL}|full"]
+    check("compare.py surfaces legacy manvi.loop malformed telemetry",
+          r_mleg.returncode == 0
+          and mleg_cell["tool_call_telemetry"]["malformed_calls"] == 4
+          and mleg_cell["tool_call_telemetry"]["malformed_exhausted"] is True
+          and mleg_cell["tool_call_telemetry"]["tool_surface_narrowed"] is True
+          and abs(mleg_cell["malformed_rate_per_call"] - 0.1) < 1e-9,
+          str(mleg_cell.get("tool_call_telemetry")))
+
+    # 4. Flat pass rate + decoding spike: warn-only when thresholds unset, fail-closed when set.
+    s_spike = src("m__full__spike", range(3), TASKS,
+                  proto=dict(PROTO, strict_tool_decoding=False),
+                  passed=lambda t, r: t != "delta")
+    for row in s_spike["rows"]:
+        row["tool_calls"] = 8
+        row["tool_errors"] = 0
+        row["tool_call_telemetry"] = {
+            "malformed_calls": 2,    # 2 / (8 + 2) = 0.20
+            "fallback_parses": 2,    # 2 / 10 = 0.20
+            "arguments_repaired": 3, # 3 / 10 = 0.30
+        }
+    write_tree(root, [s_spike])
+
+    # Default (no thresholds): warn-only, gate still passes!
+    warn_json = os.path.join(root, "warn.json")
+    r_warn = run_compare(root, "--tag", "spike", "--baseline", lbase_json,
+                         "--max-drop", "0.05", "--fail-on-regression",
+                         "--no-coverage-audit", "--json-out", warn_json)
+    wg = json.load(open(warn_json))["regression_gate"]
+    check("decoding spike without thresholds is warn-only and passes gate",
+          r_warn.returncode == 0 and wg["passed"] is True
+          and f"{MODEL}|full" in wg["decoding_warned_cells"]
+          and wg["decoding_regressed_cells"] == []
+          and "TOOL-CALL DECODING WARNINGS" in r_warn.stdout,
+          f"rc={r_warn.returncode} wg={wg}")
+
+    # With opt-in thresholds exceeded: fails closed with tool_call_decoding_regression,
+    # separate from pass-rate regression.
+    fail_json = os.path.join(root, "decfail.json")
+    r_decfail = run_compare(root, "--tag", "spike", "--baseline", lbase_json,
+                            "--max-drop", "0.05",
+                            "--max-malformed-rate-increase", "0.05",
+                            "--max-fallback-rate-increase", "0.05",
+                            "--max-repair-rate-increase", "0.10",
+                            "--fail-on-regression",
+                            "--no-coverage-audit", "--json-out", fail_json)
+    fg = json.load(open(fail_json))["regression_gate"]
+    fcell = fg["cells"][f"{MODEL}|full"]
+    check("decoding spike exceeding opt-in thresholds exits 1 with tool_call_decoding_regression",
+          r_decfail.returncode == 1 and fg["passed"] is False
+          and "tool_call_decoding_regression" in fg["failure_reasons"]
+          and "regression" not in fg["failure_reasons"]
+          and fg["regressed_cells"] == []
+          and fg["decoding_regressed_cells"] == [f"{MODEL}|full"]
+          and fcell["status"] == "decoding_regressed"
+          and set(fcell["tool_call_decoding"]["exceeded_metrics"]) == {"malformed", "fallback", "repair"}
+          and "TOOL-CALL DECODING REGRESSED CELLS" in r_decfail.stdout,
+          f"rc={r_decfail.returncode} fg={fg}")
+
+    # Invalid decoding threshold exits 2.
+    r_badthr = run_compare(root, "--tag", "spike", "--baseline", lbase_json,
+                           "--max-malformed-rate-increase", "1.5")
+    check("out-of-range --max-malformed-rate-increase exits 2",
+          r_badthr.returncode == 2, f"rc={r_badthr.returncode}")
+
 print()
 print(f"{len(PASS)} passed, {len(FAIL)} failed")
 if FAIL:
