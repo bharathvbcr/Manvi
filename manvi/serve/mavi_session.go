@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -25,11 +26,18 @@ const (
 )
 
 const (
-	maxMaviSessions         = 32
-	maxMaviPollWaitMS       = 100
-	defaultMaviWaitMS       = 25
-	maxMaviFingerprintBytes = 4 * 1024 * 1024
-	maxMaviFingerprintItems = 5000
+	maxMaviSessions                 = 32
+	maviFinishedTTL                 = 10 * time.Minute
+	maxRetainedFinishedMaviSessions = 64
+	maxMaviPollWaitMS               = 100
+	defaultMaviWaitMS               = 25
+	maxMaviRingEvents               = 1024
+	maxMaviRingBytes                = 8 * 1024 * 1024
+	defaultMaviPollMaxEvents        = 256
+	maxMaviPollEvents               = 1024
+	maxMaviPollBytes                = 2 * 1024 * 1024
+	maxMaviFingerprintBytes         = 4 * 1024 * 1024
+	maxMaviFingerprintItems         = 5000
 )
 
 // MaviStartParams starts a local Mavi interactive session behind Manvi's
@@ -62,10 +70,12 @@ type MaviSendParams struct {
 }
 
 // MaviPollParams polls buffered events from a supervised Mavi session with a
-// bounded sub-100ms long-poll wait.
+// bounded sub-100ms long-poll wait and optional cursor pagination.
 type MaviPollParams struct {
-	SessionID string `json:"session_id"`
-	WaitMS    int    `json:"wait_ms,omitempty"`
+	SessionID string  `json:"session_id"`
+	WaitMS    int     `json:"wait_ms,omitempty"`
+	AfterSeq  *uint64 `json:"after_seq,omitempty"`
+	MaxEvents int     `json:"max_events,omitempty"`
 }
 
 // MaviEvent is a wire-safe projection of codingagent.Event for Mavi streaming.
@@ -97,6 +107,9 @@ type MaviPollResult struct {
 	Pending            []MaviApprovalRequest `json:"pending,omitempty"`
 	Ended              bool                  `json:"ended"`
 	ExitError          string                `json:"exit_error,omitempty"`
+	NextSeq            uint64                `json:"next_seq,omitempty"`
+	HasMore            bool                  `json:"has_more,omitempty"`
+	DroppedEvents      int                   `json:"dropped_events,omitempty"`
 	Stalled            bool                  `json:"stalled,omitempty"`
 	NoProgressSteps    int                   `json:"no_progress_steps,omitempty"`
 	Repeated           bool                  `json:"repeated,omitempty"`
@@ -142,6 +155,12 @@ type MaviControlParams struct {
 	SessionID string `json:"session_id"`
 }
 
+type maviBufferedEvent struct {
+	seq   uint64
+	bytes int
+	event MaviEvent
+}
+
 type maviSessionEntry struct {
 	id           string
 	providerName string
@@ -150,30 +169,102 @@ type maviSessionEntry struct {
 	cancel       context.CancelFunc
 	provider     *supervisedSession
 
-	mu       sync.Mutex
-	started  bool
-	ended    bool
-	exitErr  string
-	pending  map[string]codingagent.Request
-	queue    []MaviEvent
-	notifyCh chan struct{}
-	done     chan struct{}
+	mu            sync.Mutex
+	started       bool
+	ended         bool
+	endedAt       time.Time
+	exitErr       string
+	pending       map[string]codingagent.Request
+	ring          []maviBufferedEvent
+	ringBytes     int
+	lastSeq       uint64
+	legacyCursor  uint64
+	maxRingEvents int
+	maxRingBytes  int
+	maxPollBytes  int
+	notifyCh      chan struct{}
+	done          chan struct{}
+}
+
+func (e *maviSessionEntry) ringEventLimit() int {
+	if e.maxRingEvents > 0 {
+		return e.maxRingEvents
+	}
+	return maxMaviRingEvents
+}
+
+func (e *maviSessionEntry) ringByteLimit() int {
+	if e.maxRingBytes > 0 {
+		return e.maxRingBytes
+	}
+	return maxMaviRingBytes
+}
+
+func (e *maviSessionEntry) pollByteLimit() int {
+	if e.maxPollBytes > 0 {
+		return e.maxPollBytes
+	}
+	return maxMaviPollBytes
+}
+
+func maviEventWireBytes(ev MaviEvent) int {
+	b, err := json.Marshal(ev)
+	if err != nil {
+		return len(ev.Text) + len(ev.Status) + 64
+	}
+	return len(b)
+}
+
+func (e *maviSessionEntry) isDone() bool {
+	select {
+	case <-e.done:
+		return true
+	default:
+		return false
+	}
+}
+
+func (e *maviSessionEntry) endedTime() time.Time {
+	e.mu.Lock()
+	t := e.endedAt
+	e.mu.Unlock()
+	return t
 }
 
 func (e *maviSessionEntry) pushEvent(ev MaviEvent) {
+	evBytes := maviEventWireBytes(ev)
 	e.mu.Lock()
-	e.queue = append(e.queue, ev)
+	e.lastSeq++
+	e.ring = append(e.ring, maviBufferedEvent{
+		seq:   e.lastSeq,
+		bytes: evBytes,
+		event: ev,
+	})
+	e.ringBytes += evBytes
+	maxEvents := e.ringEventLimit()
+	maxBytes := e.ringByteLimit()
+	drop := 0
+	for len(e.ring)-drop > 1 && (len(e.ring)-drop > maxEvents || e.ringBytes > maxBytes) {
+		e.ringBytes -= e.ring[drop].bytes
+		drop++
+	}
+	if drop > 0 {
+		rem := copy(e.ring, e.ring[drop:])
+		clear(e.ring[rem:])
+		e.ring = e.ring[:rem]
+	}
 	ch := e.notifyCh
 	e.notifyCh = make(chan struct{})
 	e.mu.Unlock()
 	close(ch)
 }
 
-func (e *maviSessionEntry) markEnded(reason string) {
+func (e *maviSessionEntry) markEnded(reason string, endedAt time.Time) {
 	e.mu.Lock()
 	if !e.ended {
 		e.ended = true
 		e.exitErr = reason
+		e.endedAt = endedAt
 		ch := e.notifyCh
 		e.notifyCh = make(chan struct{})
 		e.mu.Unlock()
@@ -188,6 +279,57 @@ func (r *ManagedRunner) maviSessionsMap() map[string]*maviSessionEntry {
 		r.maviSessions = make(map[string]*maviSessionEntry)
 	}
 	return r.maviSessions
+}
+
+// pruneFinishedMaviSessionsLocked removes expired finished Mavi sessions and
+// enforces the retained finished-entry cap. Caller must hold r.mu.
+func (r *ManagedRunner) pruneFinishedMaviSessionsLocked(now time.Time) {
+	if len(r.maviSessions) == 0 {
+		return
+	}
+	type finishedEntry struct {
+		id      string
+		endedAt time.Time
+	}
+	var retained []finishedEntry
+	for id, entry := range r.maviSessions {
+		if entry == nil {
+			delete(r.maviSessions, id)
+			continue
+		}
+		if !entry.isDone() {
+			continue
+		}
+		endedAt := entry.endedTime()
+		if !endedAt.IsZero() && now.Sub(endedAt) >= maviFinishedTTL {
+			delete(r.maviSessions, id)
+			continue
+		}
+		retained = append(retained, finishedEntry{id: id, endedAt: endedAt})
+	}
+	if len(retained) <= maxRetainedFinishedMaviSessions {
+		return
+	}
+	sort.Slice(retained, func(i, j int) bool {
+		if !retained[i].endedAt.Equal(retained[j].endedAt) {
+			return retained[i].endedAt.Before(retained[j].endedAt)
+		}
+		return retained[i].id < retained[j].id
+	})
+	excess := len(retained) - maxRetainedFinishedMaviSessions
+	for i := 0; i < excess; i++ {
+		delete(r.maviSessions, retained[i].id)
+	}
+}
+
+func (r *ManagedRunner) liveMaviSessionCountLocked() int {
+	live := 0
+	for _, entry := range r.maviSessions {
+		if entry != nil && !entry.isDone() {
+			live++
+		}
+	}
+	return live
 }
 
 // MaviStart opens a local Mavi session behind Manvi's progress-aware supervisor.
@@ -223,22 +365,23 @@ func (r *ManagedRunner) MaviStart(ctx context.Context, raw json.RawMessage) (Mav
 		return MaviStartResult{}, err
 	}
 
+	now := r.nowTime()
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
 		return MaviStartResult{}, runEnded("the managed runner is closed")
 	}
 	sessions := r.maviSessionsMap()
+	r.pruneFinishedMaviSessionsLocked(now)
 	if existing := sessions[in.SessionID]; existing != nil {
-		select {
-		case <-existing.done:
+		if existing.isDone() {
 			delete(sessions, in.SessionID)
-		default:
+		} else {
 			r.mu.Unlock()
 			return MaviStartResult{}, badRequest("mavi session %q already exists", in.SessionID)
 		}
 	}
-	if len(sessions) >= maxMaviSessions {
+	if r.liveMaviSessionCountLocked() >= maxMaviSessions {
 		r.mu.Unlock()
 		return MaviStartResult{}, badRequest("at most %d supervised mavi sessions may be active", maxMaviSessions)
 	}
@@ -301,7 +444,33 @@ func (r *ManagedRunner) MaviStart(ctx context.Context, raw json.RawMessage) (Mav
 	}
 
 	r.mu.Lock()
-	r.maviSessionsMap()[in.SessionID] = entry
+	if r.closed {
+		r.mu.Unlock()
+		r.budgetPool().DetachRun(in.BudgetGroup, in.SessionID)
+		_, _ = sup.Close()
+		cancel()
+		return MaviStartResult{}, runEnded("the managed runner is closed")
+	}
+	sessions = r.maviSessionsMap()
+	if existing := sessions[in.SessionID]; existing != nil {
+		if existing.isDone() {
+			delete(sessions, in.SessionID)
+		} else {
+			r.mu.Unlock()
+			r.budgetPool().DetachRun(in.BudgetGroup, in.SessionID)
+			_, _ = sup.Close()
+			cancel()
+			return MaviStartResult{}, badRequest("mavi session %q already exists", in.SessionID)
+		}
+	}
+	if r.liveMaviSessionCountLocked() >= maxMaviSessions {
+		r.mu.Unlock()
+		r.budgetPool().DetachRun(in.BudgetGroup, in.SessionID)
+		_, _ = sup.Close()
+		cancel()
+		return MaviStartResult{}, badRequest("at most %d supervised mavi sessions may be active", maxMaviSessions)
+	}
+	sessions[in.SessionID] = entry
 	r.mu.Unlock()
 
 	go r.pumpMaviSession(entry)
@@ -368,7 +537,7 @@ func (r *ManagedRunner) pumpMaviSession(entry *maviSessionEntry) {
 		entry.pushEvent(me)
 	}
 	_, _ = entry.provider.Close()
-	entry.markEnded(exitReason)
+	entry.markEnded(exitReason, r.nowTime())
 }
 
 func supervisorExitReason(snap SupervisorTelemetry) string {
@@ -459,12 +628,17 @@ func (r *ManagedRunner) MaviSend(ctx context.Context, raw json.RawMessage) (stru
 	}{OK: true}, nil
 }
 
-// MaviPoll drains buffered events from a supervised Mavi session, waiting up to
-// wait_ms (capped at 100ms) for new events when the queue is empty.
+// MaviPoll reads buffered events from a supervised Mavi session, waiting up to
+// wait_ms (capped at 100ms) for new events when caught up. Callers passing
+// after_seq paginate safely across reconnects without draining the ring buffer;
+// legacy callers omitting after_seq advance an internal per-session read cursor.
 func (r *ManagedRunner) MaviPoll(ctx context.Context, raw json.RawMessage) (MaviPollResult, *Error) {
 	var in MaviPollParams
 	if e := decodeParams(raw, OpMaviPoll, &in); e != nil {
 		return MaviPollResult{}, e
+	}
+	if in.MaxEvents < 0 {
+		return MaviPollResult{}, badRequest("max_events must be non-negative")
 	}
 	entry, e := r.getMaviSession(in.SessionID)
 	if e != nil {
@@ -477,9 +651,22 @@ func (r *ManagedRunner) MaviPoll(ctx context.Context, raw json.RawMessage) (Mavi
 	if waitMS > maxMaviPollWaitMS {
 		waitMS = maxMaviPollWaitMS
 	}
+	maxEvents := in.MaxEvents
+	if maxEvents == 0 {
+		maxEvents = defaultMaviPollMaxEvents
+	}
+	if maxEvents > maxMaviPollEvents {
+		maxEvents = maxMaviPollEvents
+	}
+
+	useLegacy := in.AfterSeq == nil
 
 	entry.mu.Lock()
-	if len(entry.queue) == 0 && !entry.ended {
+	cursor := entry.legacyCursor
+	if !useLegacy {
+		cursor = *in.AfterSeq
+	}
+	if entry.lastSeq <= cursor && !entry.ended {
 		ch := entry.notifyCh
 		entry.mu.Unlock()
 		timer := time.NewTimer(time.Duration(waitMS) * time.Millisecond)
@@ -490,9 +677,55 @@ func (r *ManagedRunner) MaviPoll(ctx context.Context, raw json.RawMessage) (Mavi
 		}
 		timer.Stop()
 		entry.mu.Lock()
+		if useLegacy {
+			cursor = entry.legacyCursor
+		}
 	}
-	events := entry.queue
-	entry.queue = nil
+
+	var (
+		events        []MaviEvent
+		nextSeq       uint64
+		hasMore       bool
+		droppedEvents int
+	)
+	if len(entry.ring) > 0 {
+		floorSeq := entry.ring[0].seq
+		startIdx := len(entry.ring)
+		if cursor+1 < floorSeq {
+			droppedEvents = int(floorSeq - (cursor + 1))
+			startIdx = 0
+		} else if cursor < entry.lastSeq {
+			startIdx = int((cursor + 1) - floorSeq)
+		}
+		byteLimit := entry.pollByteLimit()
+		totalBytes := 0
+		endIdx := startIdx
+		for endIdx < len(entry.ring) && len(events) < maxEvents {
+			item := entry.ring[endIdx]
+			if len(events) > 0 && totalBytes+item.bytes > byteLimit {
+				break
+			}
+			events = append(events, item.event)
+			totalBytes += item.bytes
+			endIdx++
+		}
+		hasMore = endIdx < len(entry.ring)
+		if endIdx > startIdx {
+			nextSeq = entry.ring[endIdx-1].seq
+		} else if cursor > entry.lastSeq {
+			nextSeq = entry.lastSeq
+		} else {
+			nextSeq = cursor
+		}
+	} else if cursor > entry.lastSeq {
+		nextSeq = entry.lastSeq
+	} else {
+		nextSeq = cursor
+	}
+	if useLegacy && nextSeq > entry.legacyCursor {
+		entry.legacyCursor = nextSeq
+	}
+
 	ended := entry.ended
 	exitErr := entry.exitErr
 	var pending []MaviApprovalRequest
@@ -520,6 +753,9 @@ func (r *ManagedRunner) MaviPoll(ctx context.Context, raw json.RawMessage) (Mavi
 		Pending:            pending,
 		Ended:              ended,
 		ExitError:          exitErr,
+		NextSeq:            nextSeq,
+		HasMore:            hasMore,
+		DroppedEvents:      droppedEvents,
 		Stalled:            snap.Stalled,
 		NoProgressSteps:    snap.NoProgressSteps,
 		Repeated:           snap.Repeated,
@@ -620,7 +856,7 @@ func (r *ManagedRunner) MaviInterrupt(raw json.RawMessage) (struct {
 	}{OK: true}, nil
 }
 
-func (r *ManagedRunner) closeMaviSessions() {
+func (r *ManagedRunner) closeMaviSessions() []*maviSessionEntry {
 	r.mu.Lock()
 	entries := make([]*maviSessionEntry, 0, len(r.maviSessions))
 	for id, entry := range r.maviSessions {
@@ -632,6 +868,7 @@ func (r *ManagedRunner) closeMaviSessions() {
 		entry.cancel()
 		r.budgetPool().DetachRun(entry.budgetGroup, entry.id)
 	}
+	return entries
 }
 
 // NewMaviManagedRunner builds a standalone ManagedRunner for interactive Mavi
@@ -673,6 +910,9 @@ func (m MaviModule) Configure(r *Router) error {
 	if steward := m.Managed.ResourceSteward(); steward != nil {
 		r.managedCapabilities = append(r.managedCapabilities, "host_resource_steward")
 		r.resourceSteward = steward
+	}
+	if err := registerBudgetOps(r, m.Managed); err != nil {
+		return err
 	}
 	return registerMaviOps(r, m.Managed)
 }

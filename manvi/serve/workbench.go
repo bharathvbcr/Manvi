@@ -120,27 +120,7 @@ func (m WorkbenchModule) Configure(r *Router) error {
 			r.managedCapabilities = append(r.managedCapabilities, "host_resource_steward")
 			r.resourceSteward = steward
 		}
-		if err := RegisterTypedRaw[BudgetRegisterParams, BudgetGroupStatus](r, OpBudgetRegister, func(_ context.Context, raw json.RawMessage) (any, *Error) {
-			return m.Managed.BudgetRegister(raw)
-		}); err != nil {
-			return err
-		}
-		if err := RegisterTypedRaw[BudgetStatusParams, BudgetGroupStatus](r, OpBudgetStatus, func(_ context.Context, raw json.RawMessage) (any, *Error) {
-			return m.Managed.BudgetStatus(raw)
-		}); err != nil {
-			return err
-		}
-		if err := RegisterTypedRaw[BudgetRecordParams, BudgetGroupStatus](r, OpBudgetRecord, func(_ context.Context, raw json.RawMessage) (any, *Error) {
-			return m.Managed.BudgetRecord(raw)
-		}); err != nil {
-			return err
-		}
-		if err := RegisterTypedRaw[BudgetReleaseParams, okResult](r, OpBudgetRelease, func(_ context.Context, raw json.RawMessage) (any, *Error) {
-			if err := m.Managed.BudgetRelease(raw); err != nil {
-				return nil, err
-			}
-			return okResult{OK: true}, nil
-		}, WithResultName("OKResult")); err != nil {
+		if err := registerBudgetOps(r, m.Managed); err != nil {
 			return err
 		}
 		if err := registerMaviOps(r, m.Managed); err != nil {
@@ -375,4 +355,28 @@ func workbenchHostError(dependency string, err error) *Error {
 		return &Error{Code: ErrHarnessMaterialise, Message: materialise.cause.Error()}
 	}
 	return dependencyError(dependency, err)
+}
+
+func registerBudgetOps(r *Router, managed *ManagedRunner) error {
+	if err := RegisterTypedRaw[BudgetRegisterParams, BudgetGroupStatus](r, OpBudgetRegister, func(_ context.Context, raw json.RawMessage) (any, *Error) {
+		return managed.BudgetRegister(raw)
+	}); err != nil {
+		return err
+	}
+	if err := RegisterTypedRaw[BudgetStatusParams, BudgetGroupStatus](r, OpBudgetStatus, func(_ context.Context, raw json.RawMessage) (any, *Error) {
+		return managed.BudgetStatus(raw)
+	}); err != nil {
+		return err
+	}
+	if err := RegisterTypedRaw[BudgetRecordParams, BudgetGroupStatus](r, OpBudgetRecord, func(_ context.Context, raw json.RawMessage) (any, *Error) {
+		return managed.BudgetRecord(raw)
+	}); err != nil {
+		return err
+	}
+	return RegisterTypedRaw[BudgetReleaseParams, okResult](r, OpBudgetRelease, func(_ context.Context, raw json.RawMessage) (any, *Error) {
+		if err := managed.BudgetRelease(raw); err != nil {
+			return nil, err
+		}
+		return okResult{OK: true}, nil
+	}, WithResultName("OKResult"))
 }

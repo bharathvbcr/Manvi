@@ -3137,6 +3137,17 @@
       "type": "object",
       "required": false,
       "fields": {
+        "after_seq": {
+          "type": "integer",
+          "required": false,
+          "omitempty": true,
+          "nullable": true
+        },
+        "max_events": {
+          "type": "integer",
+          "required": false,
+          "omitempty": true
+        },
         "session_id": {
           "type": "string",
           "required": true
@@ -3159,6 +3170,11 @@
         },
         "cost_usd": {
           "type": "number",
+          "required": false,
+          "omitempty": true
+        },
+        "dropped_events": {
+          "type": "integer",
           "required": false,
           "omitempty": true
         },
@@ -3290,6 +3306,16 @@
         },
         "exit_error": {
           "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "has_more": {
+          "type": "boolean",
+          "required": false,
+          "omitempty": true
+        },
+        "next_seq": {
+          "type": "integer",
           "required": false,
           "omitempty": true
         },

@@ -2932,7 +2932,6 @@ func (r *ManagedRunner) Stop(raw json.RawMessage) error {
 // closeMargin for the run's bookkeeping after it, so a run that is still within its
 // reap budget is not reported unresolved.
 func (r *ManagedRunner) Close() error {
-	r.closeMaviSessions()
 	r.mu.Lock()
 	r.closed = true
 	mg := r.memguard
@@ -2945,6 +2944,7 @@ func (r *ManagedRunner) Close() error {
 		j.cancel()
 	}
 	r.mu.Unlock()
+	maviEntries := r.closeMaviSessions()
 	if mg != nil {
 		_ = mg.Close()
 	}
@@ -2955,6 +2955,13 @@ func (r *ManagedRunner) Close() error {
 		case <-j.done:
 		case <-deadline.C:
 			return fmt.Errorf("managed shutdown remains unresolved for run %s", j.id)
+		}
+	}
+	for _, entry := range maviEntries {
+		select {
+		case <-entry.done:
+		case <-deadline.C:
+			return fmt.Errorf("managed shutdown remains unresolved for mavi session %s", entry.id)
 		}
 	}
 	return nil
