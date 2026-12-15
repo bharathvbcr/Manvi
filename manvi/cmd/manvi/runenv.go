@@ -74,7 +74,6 @@ func buildRunEnv(ctx context.Context, notes io.Writer, reg *flags.Registry, pipe
 			ArmAnthropicFallback: armAnthropicFallback,
 			ApplyWebSearch:       applyWebSearch,
 			MeterHosted:          meterHostedProvider,
-			LocalConfig:          localConfig,
 			ResolveLocalEndpoint: resolveLocalEndpoint,
 		},
 		AfterProvider: func(ctx context.Context, providerName string, provider llm.Provider, resolver *credentials.Resolver) (*llm.Registry, error) {

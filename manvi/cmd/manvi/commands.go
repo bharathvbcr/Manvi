@@ -121,6 +121,9 @@ var cliCommandHandlers = map[string]func(env *dispatchEnv, cmdName string, args 
 		// the complete list of commands.
 		return logsCommand(env.out, args)
 	},
+	"sandbox": func(env *dispatchEnv, _ string, args []string) error {
+		return sandboxCommand(context.Background(), os.Stdin, env.out, env.notes, args)
+	},
 }
 
 var cliCommands = buildCLICommands()
