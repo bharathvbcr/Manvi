@@ -5,7 +5,8 @@
  *
  * Updates:
  *   - scripts/module-pins.txt (DevCouncil commit SHA)
- *   - scripts/install.sh (DEVCOUNCIL_RELEASE_TAG)
+ *   - scripts/install.sh (DEVCOUNCIL_RELEASE_TAG and the expected dc_store,
+ *     workbench and devmap schema numbers)
  *
  * Usage:
  *   node scripts/sync-devcouncil-pin.mjs --tag v0.3.0 [--dry-run]
@@ -61,6 +62,12 @@ export function validateCompatManifest(manifest, expectedTag) {
     typeof manifest.schemas.dc_store.workbench_schema !== "number"
   ) {
     throw new Error("manifest is missing schemas.dc_store version numbers");
+  }
+  if (
+    !manifest.schemas.devmap_store ||
+    !Number.isInteger(manifest.schemas.devmap_store.current_schema_version)
+  ) {
+    throw new Error("manifest is missing schemas.devmap_store.current_schema_version");
   }
   if (!Array.isArray(manifest.analysis_binaries)) {
     throw new Error("manifest is missing analysis_binaries array");
@@ -137,6 +144,10 @@ export function applyPinSync({ root = DEFAULT_ROOT, manifest, dryRun = false }) 
   if (!workbenchVarRe.test(installText)) {
     throw new Error(`could not locate DEVCOUNCIL_EXPECTED_WORKBENCH_SCHEMA in ${installRel}`);
   }
+  const devmapVarRe = /^(DEVCOUNCIL_EXPECTED_DEVMAP_SCHEMA=")([^"]*)(")$/m;
+  if (!devmapVarRe.test(installText)) {
+    throw new Error(`could not locate DEVCOUNCIL_EXPECTED_DEVMAP_SCHEMA in ${installRel}`);
+  }
   let nextInstallText = installText.replace(tagVarRe, `$1${manifest.tag}$3`);
   nextInstallText = nextInstallText.replace(
     dcStoreVarRe,
@@ -145,6 +156,10 @@ export function applyPinSync({ root = DEFAULT_ROOT, manifest, dryRun = false }) 
   nextInstallText = nextInstallText.replace(
     workbenchVarRe,
     `$1${manifest.schemas.dc_store.workbench_schema}$3`,
+  );
+  nextInstallText = nextInstallText.replace(
+    devmapVarRe,
+    `$1${manifest.schemas.devmap_store.current_schema_version}$3`,
   );
   if (nextInstallText !== installText) {
     if (!dryRun) writeFileSync(installPath, nextInstallText, "utf8");

@@ -39,6 +39,12 @@ function sampleManifest(overrides = {}) {
 }
 
 describe("Manvi sync-devcouncil-pin", () => {
+  it("rejects a manifest with no devmap store schema, which would leave the installer's devmap gate stale", () => {
+    const m = sampleManifest();
+    delete m.schemas.devmap_store;
+    assert.throws(() => validateCompatManifest(m), /schemas\.devmap_store\.current_schema_version/);
+  });
+
   it("rejects manifests without devmap-cli-installer.sh, without dcredact, or with bad digests", () => {
     assert.throws(
       () => validateCompatManifest(sampleManifest({ installers: [] })),
@@ -100,6 +106,7 @@ describe("Manvi sync-devcouncil-pin", () => {
       assert.ok(installSh.includes('DEVCOUNCIL_RELEASE_TAG="v0.3.0"'));
       assert.ok(installSh.includes('DEVCOUNCIL_EXPECTED_DC_STORE_SCHEMA="11"'));
       assert.ok(installSh.includes('DEVCOUNCIL_EXPECTED_WORKBENCH_SCHEMA="18"'));
+      assert.ok(installSh.includes('DEVCOUNCIL_EXPECTED_DEVMAP_SCHEMA="34"'));
       // Verify there are no unpinned cargo install commands against main.
       for (const line of installSh.split("\n")) {
         if (line.includes("cargo install --git https://github.com/bharathvbcr/DevCouncil.git")) {

@@ -6,7 +6,7 @@
 #   sh scripts/install.sh --prefix ~/.devcouncil   # explicit managed prefix
 #   sh scripts/install.sh --manifest FILE          # resolve release tag, commit, and expected schemas from a local release-compat.json
 #   sh scripts/install.sh --with-components        # also stages all 5 DevCouncil analysis binaries in the same release before activating
-#   sh scripts/install.sh --clean-legacy           # remove conflicting legacy copies of all 7 binaries in ~/.local/bin, ~/.cargo/bin, ~/go/bin
+#   sh scripts/install.sh --clean-legacy           # remove legacy copies the new release replaces (only if <prefix>/current/bin is on PATH)
 #   sh scripts/install.sh --dry-run                # preview actions without changing anything
 #   sh scripts/install.sh --help                   # show this help
 
@@ -19,6 +19,7 @@ set -eu
 DEVCOUNCIL_RELEASE_TAG=""
 DEVCOUNCIL_EXPECTED_DC_STORE_SCHEMA="11"
 DEVCOUNCIL_EXPECTED_WORKBENCH_SCHEMA="19"
+DEVCOUNCIL_EXPECTED_DEVMAP_SCHEMA="39"
 
 read_devcouncil_pin_commit() {
   pins_file="$1"
@@ -182,8 +183,10 @@ Options:
   --manifest FILE      Path to a local release-compat.json manifest (or set DEVCOUNCIL_RELEASE_MANIFEST)
   --with-components    Also stage all 5 DevCouncil analysis components (devmap, dcstore, dcverify, dcgrep, dcredact)
                        into the same release before activating
-  --clean-legacy       Remove conflicting legacy copies of all 7 binaries (manvi, anthropic-account,
-                       devmap, dcstore, dcverify, dcgrep, dcredact) in ~/.local/bin, ~/.cargo/bin, ~/go/bin
+  --clean-legacy       Remove conflicting legacy copies of the 7 binaries (manvi, anthropic-account,
+                       devmap, dcstore, dcverify, dcgrep, dcredact) in ~/.local/bin, ~/.cargo/bin, ~/go/bin,
+                       but only a name the new release contains, and only when <prefix>/current/bin is on
+                       PATH; other copies are skipped and reported. With --dry-run, lists the exact paths.
   --dry-run            Print the commands that would run without modifying anything
   -h, --help           Show this help
 
@@ -276,7 +279,8 @@ effective_tag="$DEVCOUNCIL_RELEASE_TAG"
 effective_commit="$(read_devcouncil_pin_commit "$repo_root/scripts/module-pins.txt" || true)"
 expected_dc_store_schema="$DEVCOUNCIL_EXPECTED_DC_STORE_SCHEMA"
 expected_workbench_schema="$DEVCOUNCIL_EXPECTED_WORKBENCH_SCHEMA"
-expected_devmap_schema=""
+expected_devmap_schema="$DEVCOUNCIL_EXPECTED_DEVMAP_SCHEMA"
+pinned_commit="$effective_commit"
 
 if [ -n "$manifest_path" ]; then
   if [ ! -f "$manifest_path" ]; then
@@ -294,12 +298,25 @@ if [ -n "$manifest_path" ]; then
     echo "install.sh: invalid release-compat.json manifest (requires valid tag, 40-char commit, and schemas.dc_store): $manifest_path" >&2
     exit 1
   fi
+  # A manifest replaces the expected schema numbers the gate checks against, so it
+  # must describe the DevCouncil this checkout is pinned to, not any release.
+  if [ -z "$pinned_commit" ]; then
+    echo "install.sh: refusing --manifest: cannot read the pinned DevCouncil commit from $repo_root/scripts/module-pins.txt" >&2
+    exit 1
+  fi
+  if [ "$m_commit" != "$pinned_commit" ]; then
+    echo "install.sh: refusing manifest $manifest_path: its commit $m_commit differs from the DevCouncil commit pinned in scripts/module-pins.txt ($pinned_commit)" >&2
+    exit 1
+  fi
+  echo "install.sh: using release manifest $manifest_path ($m_tag @ $m_commit) for the expected schema numbers (replacing the numbers built into this script)" >&2
   effective_tag="$m_tag"
   effective_commit="$m_commit"
   expected_dc_store_schema="$m_dc_store"
   expected_workbench_schema="$m_workbench"
   if is_uint "$m_devmap"; then
     expected_devmap_schema="$m_devmap"
+  else
+    expected_devmap_schema=""
   fi
 fi
 
@@ -326,6 +343,82 @@ sibling_dc="$sibling_dc_root/scripts/install.sh"
 
 cgo_enabled="${CGO_ENABLED:-0}"
 
+# True when the release being installed carries an executable named $1 (or $1.exe).
+# In a dry run nothing is staged, so answer from what the real run would stage:
+# manvi and anthropic-account, the five analysis binaries under --with-components,
+# otherwise whatever is carried forward from the active release.
+legacy_release_has() {
+  lrh_name="$1"
+  if [ "$dry_run" -eq 1 ]; then
+    case "$lrh_name" in
+      manvi|anthropic-account) return 0 ;;
+      devmap|dcstore|dcverify|dcgrep|dcredact)
+        [ "$with_components" -eq 1 ] && return 0
+        ;;
+    esac
+    find_staged_bin "$active_bin_dir" "$lrh_name" >/dev/null 2>&1
+    return
+  fi
+  find_staged_bin "$stage_bin_dir" "$lrh_name" >/dev/null 2>&1
+}
+
+active_bin_on_path() {
+  case ":${PATH:-}:" in
+    *":$active_bin_dir:"*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Scan ~/.local/bin, ~/.cargo/bin and ~/go/bin for copies of the seven binaries.
+# Appends existing paths to legacy_found, and under --clean-legacy removes (or, in a
+# dry run, lists) only the names the new release contains while its bin dir is on PATH.
+# Anything else is skipped and reported in legacy_skipped.
+scan_legacy() {
+  for sl_dir in "${HOME:-}/.local/bin" "${HOME:-}/.cargo/bin" "${HOME:-}/go/bin"; do
+    for sl_name in manvi anthropic-account devmap dcstore dcverify dcgrep dcredact; do
+      for sl_ext in "" ".exe"; do
+        sl_cand="$sl_dir/$sl_name$sl_ext"
+        if [ ! -e "$sl_cand" ] && [ ! -L "$sl_cand" ]; then
+          continue
+        fi
+        # Never touch a link that already resolves to the active release.
+        if [ "$sl_cand" -ef "$active_bin_dir/$sl_name$sl_ext" ]; then
+          continue
+        fi
+        if [ "$clean_legacy" -ne 1 ]; then
+          legacy_found="${legacy_found}  - ${sl_cand}
+"
+          continue
+        fi
+        if ! legacy_release_has "$sl_name"; then
+          legacy_skipped="${legacy_skipped}  - ${sl_cand} (release has no ${sl_name})
+"
+        elif ! active_bin_on_path; then
+          legacy_skipped="${legacy_skipped}  - ${sl_cand} (${active_bin_dir} is not on PATH)
+"
+        elif [ "$dry_run" -eq 1 ]; then
+          echo "[dry-run] would remove legacy binary: $sl_cand"
+        else
+          rm -f "$sl_cand"
+          echo "Removed legacy binary: $sl_cand"
+        fi
+      done
+    done
+  done
+}
+
+report_legacy_skipped() {
+  if [ -n "$legacy_skipped" ]; then
+    echo "" >&2
+    echo "Skipped legacy copies (kept because removing them could leave no reader on PATH):" >&2
+    printf '%s' "$legacy_skipped" >&2
+    echo "Put $active_bin_dir on PATH and use a release that contains the binary, then re-run with --clean-legacy." >&2
+  fi
+}
+
+legacy_found=""
+legacy_skipped=""
+
 if [ "$dry_run" -eq 1 ]; then
   echo "[dry-run] managed prefix: $managed_prefix"
   echo "[dry-run] stage release:  $stage_bin_dir"
@@ -345,22 +438,29 @@ if [ "$dry_run" -eq 1 ]; then
   else
     echo "[dry-run] carry forward existing non-manvi binaries from \"$active_bin_dir\" into \"$stage_bin_dir\""
   fi
-  echo "[dry-run] pre-activation schema parity gate on \"$stage_bin_dir\""
+  echo "[dry-run] pre-activation schema parity gate on \"$stage_bin_dir\" (expected: dc_store=$expected_dc_store_schema workbench=$expected_workbench_schema devmap=${expected_devmap_schema:-none}; unchecked components print 'schema parity: NOT CHECKED (...)' and fail under --with-components)"
   echo "[dry-run] atomically switch \"$current_link\" -> \"releases/$release_id\""
   if [ "$clean_legacy" -eq 1 ]; then
-    echo "[dry-run] clean legacy copies of manvi anthropic-account devmap dcstore dcverify dcgrep dcredact from ~/.local/bin, ~/.cargo/bin, ~/go/bin"
+    echo "[dry-run] --clean-legacy removes a legacy copy only if the new release contains that executable and $active_bin_dir is on PATH:"
+    scan_legacy
+    report_legacy_skipped
   fi
   exit 0
 fi
 
+# Once current points at the stage dir it is the live release and must never be removed.
+activated=0
 cleanup_stage() {
-  if [ -n "${stage_dir:-}" ] && [ -d "$stage_dir" ]; then
+  if [ "$activated" -eq 0 ] && [ -n "${stage_dir:-}" ] && [ -d "$stage_dir" ]; then
     rm -rf "$stage_dir"
   fi
 }
+trap 'cleanup_stage; exit 130' INT
+trap 'cleanup_stage; exit 143' TERM
 
 verify_staged_schema_parity() {
   vsp_bin_dir="$1"
+  vsp_unchecked=""
 
   # 1. Run dc-parity if explicitly provided via DC_PARITY_BIN or staged in this release.
   vsp_parity_bin=""
@@ -413,11 +513,17 @@ verify_staged_schema_parity() {
       echo "Leaving $current_link untouched. Re-run with --with-components or install matching DevCouncil binaries." >&2
       return 1
     fi
+  else
+    vsp_unchecked="${vsp_unchecked}dcstore not staged; "
   fi
 
   # 3. Direct schema probe on staged/carried-forward devmap binary when manifest provides expected schema.
   vsp_devmap="$(find_staged_bin "$vsp_bin_dir" devmap || true)"
-  if [ -n "$vsp_devmap" ] && [ -n "$expected_devmap_schema" ]; then
+  if [ -z "$vsp_devmap" ]; then
+    vsp_unchecked="${vsp_unchecked}devmap not staged; "
+  elif [ -z "$expected_devmap_schema" ]; then
+    vsp_unchecked="${vsp_unchecked}no devmap schema expectation; "
+  else
     vsp_dm_ver="$("$vsp_devmap" --version 2>/dev/null || true)"
     vsp_got_dm="$(printf '%s\n' "$vsp_dm_ver" | awk '{ if (match($0, /[Ss]tore[[:space:]]+[Ss]chema[[:space:]]+[0-9]+/)) { s = substr($0, RSTART, RLENGTH); sub(/.*[[:space:]]/, "", s); print s; exit } }')"
     if [ -z "$vsp_got_dm" ]; then
@@ -431,6 +537,18 @@ verify_staged_schema_parity() {
       echo "Leaving $current_link untouched." >&2
       return 1
     fi
+  fi
+
+  # An unchecked component is not a passed one: say so, and refuse under --with-components.
+  if [ -n "$vsp_unchecked" ]; then
+    vsp_unchecked="${vsp_unchecked%; }"
+    echo "schema parity: NOT CHECKED ($vsp_unchecked)" >&2
+    if [ "$with_components" -eq 1 ]; then
+      echo "install.sh: --with-components requires a completed schema parity check; leaving $current_link untouched" >&2
+      return 1
+    fi
+  else
+    echo "schema parity: checked (dcstore, devmap)"
   fi
 
   return 0
@@ -523,6 +641,7 @@ if ! verify_staged_schema_parity "$stage_bin_dir"; then
 fi
 
 # Atomically switch <managed_prefix>/current -> releases/<release_id>.
+activated=1
 tmp_link="$managed_prefix/.current.tmp-$$"
 rm -f "$tmp_link"
 ln -s "releases/$release_id" "$tmp_link"
@@ -545,31 +664,9 @@ fi
 installed_bin="$active_bin_dir/$(basename "$staged_bin")"
 installed_account_bin="$active_bin_dir/$(basename "$staged_account_bin")"
 
-# Detect (and optionally clean) legacy copies of all 7 binaries in ~/.local/bin, ~/.cargo/bin, ~/go/bin.
-legacy_found=""
-for legacy_dir in "${HOME:-}/.local/bin" "${HOME:-}/.cargo/bin" "${HOME:-}/go/bin"; do
-  for bin_name in \
-    manvi manvi.exe \
-    anthropic-account anthropic-account.exe \
-    devmap devmap.exe \
-    dcstore dcstore.exe \
-    dcverify dcverify.exe \
-    dcgrep dcgrep.exe \
-    dcredact dcredact.exe; do
-    cand="$legacy_dir/$bin_name"
-    if [ -e "$cand" ] || [ -L "$cand" ]; then
-      if [ "$cand" != "$installed_bin" ] && [ "$cand" != "$installed_account_bin" ]; then
-        if [ "$clean_legacy" -eq 1 ]; then
-          rm -f "$cand"
-          echo "Removed legacy binary: $cand"
-        else
-          legacy_found="${legacy_found}  - ${cand}
-"
-        fi
-      fi
-    fi
-  done
-done
+# Detect (and, under --clean-legacy, guardedly remove) legacy copies of the 7 binaries.
+scan_legacy
+report_legacy_skipped
 
 if [ -n "$legacy_found" ]; then
   echo "" >&2
