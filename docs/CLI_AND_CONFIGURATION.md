@@ -413,6 +413,14 @@ not part of the shipped binary.
 | Variable | Default | Effect |
 |---|---|---|
 | `MANVIBENCH_PYTHON` | `python3` | Interpreter that runs the hidden-test grader (`-m mh.bench verify`); it needs Python 3.11 or later. |
+| `MANVIBENCH_MANVI_BIN` | `manvi` on `PATH` | Binary the `manvi-cli` harness runs. Only read when `--harnesses` names it. |
+| `MANVIBENCH_CLAUDE_BIN` | `MANVI_CLAUDE_BINARY`, then `claude` on `PATH` | Binary the `claude` harness runs. Only read when `--harnesses` names it. |
+| `MANVIBENCH_CODEX_BIN` | `codex` on `PATH` | Binary the `codex` harness runs. Only read when `--harnesses` names it. |
+| `MANVIBENCH_OPENCODE_BIN` | `opencode` on `PATH` | Binary the `opencode` harness would run. The harness is always reported unavailable while its CLI flags are undocumented. |
+| `MANVIBENCH_AIDER_BIN` | `aider` on `PATH` | Binary the `aider` harness runs. Only read when `--harnesses` names it; it has no OS containment, so the run also needs `--allow-uncontained`. |
+| `MANVIBENCH_PI_BIN` | `pi` on `PATH` | Binary the `pi` harness runs. Only read when `--harnesses` names it; it has no OS containment, so the run also needs `--allow-uncontained`. |
+
+Only the harnesses named in `--harnesses` run (default `manvi`); a CLI found on `PATH` is never added. Every external harness binary is resolved to an absolute path and must answer `--version` with exit 0 within 10 seconds, or it is recorded as unavailable and left out of the compared arms. The version it prints is stamped as `protocol.harness_version` on its episodes.
 | `MH_UNCONTAINED_SHELL` | unset | `1`, `true` or `yes` lets the runner start without a working OS containment backend (the same opt-out as `--allow-uncontained`), and is passed to the grader when that opt-out is in force. Unset, a failed containment self-probe stops the run. |
 
 <!-- BEGIN GENERATED: flag-catalog -->

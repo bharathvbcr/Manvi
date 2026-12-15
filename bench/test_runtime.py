@@ -1046,7 +1046,8 @@ runner.unload_all = lambda *a, **k: []
 # Signature tracks run.py's call site: results_root/pid arrived with the runner
 # lease that stops parallel cells evicting each other's weights.
 runner.ensure_sole_tenant = (lambda model, evict=True, share_gpu=False,
-                             results_root=None, pid=None:
+                             results_root=None, pid=None, runtime="ollama",
+                             base_url=None:
                              EVICTED.append(model) or [])
 runner.protocol_block = lambda **kw: _rt.protocol_block(env=ENV, **kw)
 
@@ -1549,6 +1550,218 @@ with tempfile.TemporaryDirectory() as tmp:
           and fr_summ["tool_error_rate_per_episode"] == 0.0
           and fr_summ["tool_error_rate_per_call"] is None,
           str(fr_summ))
+
+
+print("local runtime support: vLLM, LM Studio, discovery, ambiguity, and protocol isolation")
+import http.server
+import threading
+
+
+def _start_mock_server(routes):
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            payload = routes.get(self.path)
+            if payload is None:
+                self.send_response(404)
+                self.end_headers()
+                return
+            body = json.dumps(payload).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, fmt, *args):
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    return srv, f"http://127.0.0.1:{port}"
+
+
+vllm_srv, vllm_root = _start_mock_server({
+    "/v1/models": {"object": "list", "data": [{"id": "qwen-vllm", "max_model_len": 32768}]},
+})
+lms_srv, lms_root = _start_mock_server({
+    "/v1/models": {"object": "list", "data": [{"id": "qwen-lms"}]},
+    "/api/v1/models": {"models": [
+        {"key": "qwen-lms", "state": "loaded"},
+        {"key": "unloaded-lms", "state": "not-loaded"},
+    ]},
+})
+ollama_srv, ollama_root = _start_mock_server({
+    "/v1/models": {"object": "list", "data": [{"id": "qwen-vllm"}]},
+    "/api/version": {"version": "0.6.4"},
+    "/api/ps": {"models": [{"name": "qwen-vllm"}]},
+})
+notfound_srv, notfound_root = _start_mock_server({})
+
+try:
+    vllm_url = vllm_root + "/v1"
+    lms_url = lms_root + "/v1"
+    ollama_url = ollama_root + "/v1"
+
+    check("server_up detects vLLM via /v1/models",
+          _rt.server_up(base_url=vllm_url, runtime="vllm"))
+    check("server_up detects LM Studio via /api/v1/models",
+          _rt.server_up(base_url=lms_url, runtime="lm-studio"))
+    check("server_up detects Ollama via /api/version",
+          _rt.server_up(base_url=ollama_url, runtime="ollama"))
+    check("server_up returns False on HTTP 404 server",
+          not _rt.server_up(base_url=notfound_root + "/v1", runtime="vllm")
+          and not _rt.server_up(base_url=notfound_root + "/v1", runtime="lm-studio"))
+
+    check("resident_models lists vLLM served models",
+          _rt.resident_models(base_url=vllm_url, runtime="vllm") == ["qwen-vllm"])
+    check("resident_models lists only loaded LM Studio models",
+          _rt.resident_models(base_url=lms_url, runtime="lm-studio") == ["qwen-lms"])
+
+    # ensure_sole_tenant skips ollama stop on vLLM and LM Studio, enforces leases,
+    # and fails fast on missing/unloaded models or unreachable servers.
+    _unload_calls = []
+    _real_unload = _rt.unload_all
+    _rt.unload_all = lambda *a, **k: _unload_calls.append((a, k)) or []
+    try:
+        with tempfile.TemporaryDirectory() as lease_tmp:
+            check("ensure_sole_tenant succeeds on healthy vLLM without calling unload_all",
+                  _rt.ensure_sole_tenant("qwen-vllm", runtime="vllm",
+                                         base_url=vllm_url,
+                                         results_root=lease_tmp) == []
+                  and _unload_calls == [])
+            check("ensure_sole_tenant succeeds on loaded LM Studio model without unload_all",
+                  _rt.ensure_sole_tenant("qwen-lms", runtime="lm-studio",
+                                         base_url=lms_url,
+                                         results_root=lease_tmp) == []
+                  and _unload_calls == [])
+
+            # Missing model on vLLM fails fast
+            try:
+                _rt.ensure_sole_tenant("missing-model", runtime="vllm",
+                                       base_url=vllm_url, results_root=lease_tmp)
+                check("ensure_sole_tenant fails when vLLM lacks requested model", False)
+            except RuntimeError as e:
+                check("ensure_sole_tenant fails when vLLM lacks requested model",
+                      "missing-model" in str(e), str(e))
+
+            # Unloaded model on LM Studio fails fast
+            try:
+                _rt.ensure_sole_tenant("unloaded-lms", runtime="lm-studio",
+                                       base_url=lms_url, results_root=lease_tmp)
+                check("ensure_sole_tenant fails when LM Studio model is not loaded", False)
+            except RuntimeError as e:
+                check("ensure_sole_tenant fails when LM Studio model is not loaded",
+                      "unloaded-lms" in str(e), str(e))
+
+            # Unreachable/404 server fails fast
+            try:
+                _rt.ensure_sole_tenant("qwen-vllm", runtime="vllm",
+                                       base_url=notfound_root + "/v1",
+                                       results_root=lease_tmp)
+                check("ensure_sole_tenant fails on unreachable/404 vLLM server", False)
+            except RuntimeError as e:
+                check("ensure_sole_tenant fails on unreachable/404 vLLM server",
+                      "not reachable" in str(e), str(e))
+
+            # Cross-runner lease still blocks conflicting local model on vLLM
+            lease_path = _rt.register_runner(lease_tmp, "other-model", pid=os.getpid())
+            try:
+                _rt.ensure_sole_tenant("qwen-vllm", runtime="vllm",
+                                       base_url=vllm_url,
+                                       results_root=lease_tmp, pid=-1)
+                check("ensure_sole_tenant enforces runner lease on vLLM", False)
+            except RuntimeError as e:
+                check("ensure_sole_tenant enforces runner lease on vLLM",
+                      "other-model" in str(e), str(e))
+            finally:
+                _rt.release_runner(lease_path)
+    finally:
+        _rt.unload_all = _real_unload
+
+    # resolve_local_endpoint auto-discovery and ambiguity reporting
+    rt_single, url_single, _ = _rt.resolve_local_endpoint(
+        endpoints=[vllm_url, notfound_root + "/v1"])
+    check("resolve_local_endpoint auto-discovers single active vLLM server",
+          rt_single == "vllm" and url_single == vllm_url,
+          f"{rt_single} {url_single}")
+
+    rt_lms, url_lms, _ = _rt.resolve_local_endpoint(endpoints=[lms_url])
+    check("resolve_local_endpoint auto-discovers single active LM Studio server",
+          rt_lms == "lm-studio" and url_lms == lms_url,
+          f"{rt_lms} {url_lms}")
+
+    try:
+        _rt.resolve_local_endpoint(model="qwen-vllm",
+                                   endpoints=[ollama_url, vllm_url])
+        check("resolve_local_endpoint refuses ambiguity when multiple servers answer", False)
+    except RuntimeError as e:
+        msg = str(e)
+        check("resolve_local_endpoint refuses ambiguity naming both --base-url values",
+              "--base-url" in msg and ollama_root in msg and vllm_url in msg, msg)
+
+    # Protocol isolation across runtimes in compare.py / mh.pool
+    p_vllm = _rt.protocol_block(0, 1800, False, 32768, 4096, 0.6, True,
+                                env=ENV, local_runtime="vllm",
+                                local_base_url=vllm_url)
+    p_ollama = _rt.protocol_block(0, 1800, False, 32768, 4096, 0.6, True,
+                                  env=ENV, local_runtime="ollama",
+                                  local_base_url=ollama_root)
+    drift_rt = protocol_drift(p_vllm, p_ollama)
+    check("protocol_drift prevents pooling across vLLM and Ollama runtimes",
+          "local_runtime" in drift_rt and "local_base_url" in drift_rt,
+          str(drift_rt))
+finally:
+    for _s in (vllm_srv, lms_srv, ollama_srv, notfound_srv):
+        _s.shutdown()
+        _s.server_close()
+
+print("non-loopback local base URL (Fable #526)")
+from mh.runtime import base_url_class, require_loopback_base_url
+for _u, _want in (("http://127.0.0.1:8000/v1", "loopback"),
+                  ("http://127.9.8.7:11434", "loopback"),
+                  ("http://localhost:1234/v1", "loopback"),
+                  ("http://[::1]:8000/v1", "loopback"),
+                  ("http://192.168.1.20:8000/v1", "remote"),
+                  ("https://gpu.example.com/v1", "remote"),
+                  ("http://127.0.0.1.nip.io/v1", "remote"),
+                  ("127.0.0.1:8000/v1", "remote"),
+                  (None, None), ("", None)):
+    check(f"base_url_class({_u!r}) == {_want!r}", base_url_class(_u) == _want,
+          repr(base_url_class(_u)))
+try:
+    require_loopback_base_url("http://203.0.113.7:8000/v1")
+    check("a remote base URL is refused without --allow-remote-base-url", False)
+except RuntimeError as e:
+    check("a remote base URL is refused without --allow-remote-base-url",
+          "--allow-remote-base-url" in str(e), str(e))
+require_loopback_base_url("http://203.0.113.7:8000/v1", allow_remote=True)
+require_loopback_base_url("http://127.0.0.1:8000/v1")
+check("a remote base URL passes with --allow-remote-base-url; loopback always", True)
+_p_remote = protocol_block(0, 1800, False, 32768, 4096, 0.6, True, env={},
+                           local_runtime="vllm",
+                           local_base_url="http://203.0.113.7:8000/v1")
+_p_loop = protocol_block(0, 1800, False, 32768, 4096, 0.6, True, env={},
+                         local_runtime="vllm",
+                         local_base_url="http://127.0.0.1:8000/v1")
+check("the stamp records the base-URL class",
+      _p_remote.get("local_base_url_class") == "remote"
+      and _p_loop.get("local_base_url_class") == "loopback",
+      f"{_p_remote.get('local_base_url_class')} / {_p_loop.get('local_base_url_class')}")
+check("cells from a remote and a loopback server never pool",
+      "local_base_url_class" in protocol_drift(_p_remote, _p_loop),
+      str(protocol_drift(_p_remote, _p_loop)))
+import subprocess as _sp
+_run = _sp.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "run.py"),
+                "--model", "qwen2.5-coder:7b", "--base-url", "http://203.0.113.7:8000/v1",
+                "--runtime", "vllm", "--tasks", "binsearch"],
+               capture_output=True, text=True, timeout=120,
+               env=dict(os.environ, MH_RESULTS=tempfile.mkdtemp(prefix="mh-remote-"),
+                        MH_UNCONTAINED_SHELL="1"))
+check("run.py refuses a non-loopback --base-url before contacting it",
+      _run.returncode != 0 and "--allow-remote-base-url" in (_run.stdout + _run.stderr),
+      (_run.stdout + _run.stderr)[-400:])
 
 print()
 print(f"{len(PASS)} passed, {len(FAIL)} failed")

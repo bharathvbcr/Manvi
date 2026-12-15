@@ -25,6 +25,7 @@ from concurrent.futures import ThreadPoolExecutor
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
 from mh.stats import bootstrap_ci  # noqa: E402
+from mh.ergonomics import load_ergonomics_report  # noqa: E402,F401  (re-exported for callers)
 
 ARMS = {
     "A": {"MANVI_HARNESS_BATCH_TOOL": "off"},
@@ -366,6 +367,14 @@ def cmd_analyze(a):
     rep = analyze(rows)
     total = sum(r["cost_nano_usd"] for r in rows) / 1e9
     rep["total_spend_usd_all_runs"] = total
+    erg = load_ergonomics_report(
+        ergonomics_cli=getattr(a, "ergonomics_cli", None),
+        ergonomics_dir=getattr(a, "ergonomics_dir", None),
+        ergonomics_json=getattr(a, "ergonomics_json", None),
+        timeout_s=getattr(a, "ergonomics_timeout", 600.0),
+    )
+    if erg is not None:
+        rep["ergonomics"] = erg
     if a.json_out:
         with open(a.json_out, "w") as f:
             json.dump(rep, f, indent=1)
@@ -391,6 +400,11 @@ def main():
     n.add_argument("--out", required=True)
     n.add_argument("--json-out")
     n.add_argument("--max-rep", type=int, help="keep only reps 0..N (the pre-registered batch is reps 0-2)")
+    n.add_argument("--ergonomics-cli", help="optional path to unified ergonomics CLI binary")
+    n.add_argument("--ergonomics-dir", help="raw transcript directory to score with --ergonomics-cli")
+    n.add_argument("--ergonomics-json", help="optional precomputed ergonomics JSON report to merge")
+    n.add_argument("--ergonomics-timeout", type=float, default=600.0,
+                   help="wall-clock bound on --ergonomics-cli in seconds (default 600)")
     a = ap.parse_args()
     return {"run": cmd_run, "reparse": cmd_reparse, "analyze": cmd_analyze}[a.cmd](a)
 

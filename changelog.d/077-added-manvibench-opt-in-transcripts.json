@@ -1,0 +1,8 @@
+{
+  "kind": "added",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "manvibench writes raw per-episode NDJSON transcripts only with --transcripts: every line passes the episode's credential scrubber (an unarmed scrubber refuses the write), files are 0600 in a 0700 self-ignoring transcripts/ directory. bench/compare.py and bench/batching/run_batching.py share one optional ergonomics hook (bench/mh/ergonomics.py) whose CLI run is bounded by --ergonomics-timeout and fails on a timeout, non-zero exit or empty report.",
+  "pr": 522
+}

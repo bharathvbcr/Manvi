@@ -1,0 +1,18 @@
+"""In-memory storage for token buckets."""
+
+
+class BucketState:
+    def __init__(self, tokens, last_refill):
+        self.tokens = float(tokens)
+        self.last_refill = float(last_refill)
+
+
+class BucketStore:
+    def __init__(self):
+        self._buckets = {}
+
+    def get(self, key):
+        return self._buckets.get(key)
+
+    def set(self, key, state):
+        self._buckets[key] = state

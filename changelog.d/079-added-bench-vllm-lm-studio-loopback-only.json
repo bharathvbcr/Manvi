@@ -1,0 +1,8 @@
+{
+  "kind": "added",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "manvibench and bench/run.py serve local cells from vLLM and LM Studio as well as Ollama (--runtime auto|ollama|vllm|lm-studio). A local server whose base URL is not loopback (127.0.0.0/8, ::1, localhost) is refused before it is contacted unless --allow-remote-base-url is given, because the residency and sole-tenant checks describe this machine. The resolved runtime, base URL and its class (local_base_url_class: loopback or remote) are stamped in the protocol block, so cells from different runtimes or hosts never pool.",
+  "pr": 526
+}

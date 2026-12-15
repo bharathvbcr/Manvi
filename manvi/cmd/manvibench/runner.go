@@ -2,9 +2,13 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -12,29 +16,37 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
-	"github.com/bharathvbcr/Manvi/manvi/core/bus"
+	"github.com/bharathvbcr/Manvi/manvi/agent"
+	"github.com/bharathvbcr/Manvi/manvi/childenv"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/internal/harnessrun"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/gemini"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
-	"github.com/bharathvbcr/Manvi/manvi/llm/replay"
 	"github.com/bharathvbcr/Manvi/manvi/llm/xai"
-	"github.com/bharathvbcr/Manvi/manvi/session"
 )
 
-// RunnerConfig controls a manvibench sweep over bench/tasks/.
+// RunnerConfig controls a manvibench sweep over bench/tasks/ or a pinned
+// public-repo manifest.
 type RunnerConfig struct {
 	BenchRoot        string
 	TasksDir         string
+	ManifestPath     string
 	ResultsDir       string
 	WorkDir          string
 	Provider         string
 	ReplayDir        string
 	Model            string
+	Runtime          string
 	ConfigName       string
 	Tag              string
 	Tasks            []string
+	Harnesses        []string
+	ManviCLI         bool
+	ScheduleMode     string
+	ScheduleSeed     int64
+	HarnessBinaries  map[string]string
+	DriverOverrides  map[string]HarnessDriver
 	Repeat           int
 	RepOffset        int
 	MaxSteps         int
@@ -52,27 +64,119 @@ type RunnerConfig struct {
 	Force            bool
 	ShareGPU         bool
 	AllowUncontained bool
-	Out              io.Writer
-	Notes            io.Writer
+	// AllowRemoteBaseURL lets a --provider local run target a server that is
+	// not on loopback (--allow-remote-base-url). Off, such a run is refused.
+	AllowRemoteBaseURL bool
+	// AllowNetworkClone lets --manifest repo tasks clone repo.url
+	// (--allow-network-clone). Off, a run with such a task is refused.
+	AllowNetworkClone bool
+	// Transcripts opts in to writing each episode's scrubbed raw NDJSON
+	// transcript under <outdir>/transcripts/ (--transcripts).
+	Transcripts bool
+	// DevMapMode, DevMapBin and DevMapSHA256 select the DevMap lift arm
+	// (--devmap-mode, --devmap-bin, --devmap-sha256).
+	DevMapMode   string
+	DevMapBin    string
+	DevMapSHA256 string
+	// EndOfTurnCheck, DCVerifyGate, DCVerifyBin and PostTurnMaxBounces arm
+	// the in-process agent's end-of-turn verification sensor
+	// (--end-of-turn-check, --dcverify-gate, --dcverify-bin,
+	// --post-turn-max-bounces).
+	EndOfTurnCheck     bool
+	DCVerifyGate       bool
+	DCVerifyBin        string
+	PostTurnMaxBounces int
+	Out                io.Writer
+	Notes              io.Writer
 	// ProviderOverride, when non-nil, injects a deterministic provider (such as
 	// replay.Provider) for testing without contacting a live LLM endpoint.
 	ProviderOverride llm.Provider
+	// LocalEndpoints, when non-empty, overrides local.WellKnownEndpoints during
+	// auto-discovery so tests can exercise ResolveEndpoint against httptest servers.
+	LocalEndpoints []local.Endpoint
 	// SubAgentOverride, when non-nil, injects a custom devcouncil.SubAgentRunner
 	// (such as a mock runner in tests) wrapped by the episode's SubAgentMeter.
 	SubAgentOverride devcouncil.SubAgentRunner
 }
 
-// RunResult summarizes a completed manvibench cell invocation.
+type resolvedLocalEndpoint struct {
+	BaseURL string
+	Named   bool
+	Runtime local.Runtime
+	Version string
+}
+
+// RunResult summarizes a completed manvibench cell or head-to-head invocation.
 type RunResult struct {
 	OutDir          string
+	ReportPath      string
 	EpisodesWritten int
 	EpisodesKept    int
 	Summary         map[string]any
+	HeadToHead      *HeadToHeadReport
 }
 
-// Run executes the configured tasks across repeats, driving agent.Loop
-// in-process via internal/harnessrun and delegating grading to
-// `python3 -m mh.bench verify`.
+type resolvedDriver struct {
+	name   string
+	driver HarnessDriver
+	probe  DriverProbe
+}
+
+// BuildInterleavedSchedule builds the per-(task, rep) harness execution order
+// for active harnesses using either round-robin rotation ("rotate") or
+// deterministic seeded shuffling ("shuffle").
+func BuildInterleavedSchedule(
+	active []string,
+	tasks []Task,
+	repeat int,
+	repOffset int,
+	mode string,
+	seed int64,
+) ([]RoundOrder, error) {
+	normMode := strings.ToLower(strings.TrimSpace(mode))
+	if normMode == "" {
+		normMode = "rotate"
+	}
+	if normMode != "rotate" && normMode != "shuffle" {
+		return nil, fmt.Errorf("unsupported --schedule mode %q (want rotate or shuffle)", mode)
+	}
+	if len(active) == 0 {
+		return nil, nil
+	}
+
+	rounds := make([]RoundOrder, 0, repeat*len(tasks))
+	roundIdx := 0
+	for i := range repeat {
+		rep := repOffset + i
+		for _, task := range tasks {
+			order := make([]string, len(active))
+			switch normMode {
+			case "rotate":
+				shift := roundIdx % len(active)
+				for j := range active {
+					order[j] = active[(j+shift)%len(active)]
+				}
+			case "shuffle":
+				copy(order, active)
+				rng := rand.New(rand.NewPCG(uint64(seed), uint64(roundIdx)+1)) //nolint:gosec // deterministic benchmark order shuffle, not cryptographic
+				rng.Shuffle(len(order), func(a, b int) {
+					order[a], order[b] = order[b], order[a]
+				})
+			}
+			rounds = append(rounds, RoundOrder{
+				Task:  task.Meta.Name,
+				Rep:   rep,
+				Order: order,
+			})
+			roundIdx++
+		}
+	}
+	return rounds, nil
+}
+
+// Run executes the configured tasks across repeats and requested harnesses in
+// interleaved rounds, grading each isolated sandbox and writing episode JSON,
+// summary.json, and (for multi-harness runs) report.md.
 func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 	if cfg.Out == nil {
 		cfg.Out = os.Stdout
@@ -91,6 +195,24 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 	}
 	if cfg.NumPredict < 0 {
 		return RunResult{}, fmt.Errorf("--num-predict must be >= 0, got %d", cfg.NumPredict)
+	}
+	if cfg.PostTurnMaxBounces < 0 {
+		return RunResult{}, fmt.Errorf("--post-turn-max-bounces must be >= 0, got %d", cfg.PostTurnMaxBounces)
+	}
+	gateActive := cfg.EndOfTurnCheck || cfg.DCVerifyGate
+	effectiveMaxBounces := cfg.PostTurnMaxBounces
+	if gateActive && effectiveMaxBounces == 0 {
+		effectiveMaxBounces = agent.MaxCheckpointBounces
+	}
+	dcverifyBin := resolveDCVerifyBin(cfg.DCVerifyBin)
+	if cfg.DCVerifyGate {
+		if dcverifyBin == "" {
+			return RunResult{}, fmt.Errorf("--dcverify-gate requires a healthy dcverify binary via --dcverify-bin or MANVI_VERIFY_BINARY")
+		}
+		if err := devcouncil.VerifierAvailable(ctx, dcverifyBin); err != nil {
+			return RunResult{}, fmt.Errorf("--dcverify-gate startup probe failed for %q: %w", dcverifyBin, err)
+		}
+		_, _ = fmt.Fprintf(cfg.Notes, "[manvibench] dcverify startup probe ok: %s\n", dcverifyBin)
 	}
 	if cfg.ConfigName == "" {
 		cfg.ConfigName = "manvi"
@@ -111,24 +233,82 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		cfg.WorkDir = filepath.Join(cfg.BenchRoot, ".manvibench-work")
 	}
 
-	allowUncontained := IsUncontainedOptOut(cfg.AllowUncontained)
-	if !allowUncontained {
-		probe := ContainmentProvesItself(ctx, cfg.BenchRoot, cfg.TasksDir)
-		if !probe.OK {
-			return RunResult{}, fmt.Errorf("%w (%s): %s; fix the backend or pass --allow-uncontained / %s=1",
-				errContainmentRefused, probe.Backend, probe.Detail, uncontainedEnvKey)
-		}
-		_, _ = fmt.Fprintf(cfg.Notes, "[manvibench] containment self-probe ok (%s): %s\n", probe.Backend, probe.Detail)
-	} else {
-		_, _ = fmt.Fprintf(cfg.Notes, "[manvibench] WARNING: running with OS containment opted out\n")
+	devmapCfg, err := ResolveDevMapConfig(cfg.DevMapMode, cfg.DevMapBin, cfg.DevMapSHA256)
+	if err != nil {
+		return RunResult{}, err
 	}
 
-	tasks, err := LoadTasks(cfg.TasksDir, cfg.Tasks)
+	scheduleMode := strings.ToLower(strings.TrimSpace(cfg.ScheduleMode))
+	if scheduleMode == "" {
+		scheduleMode = "rotate"
+	}
+
+	requested := normalizeRequestedHarnesses(cfg.Harnesses, cfg.ManviCLI)
+	allResolved, active, unavailable, err := resolveAndProbeDrivers(ctx, requested, cfg)
+	if err != nil {
+		return RunResult{}, err
+	}
+	if len(active) == 0 {
+		var reasons []string
+		for _, u := range unavailable {
+			reasons = append(reasons, fmt.Sprintf("%s (%s)", u.name, u.probe.Reason))
+		}
+		return RunResult{}, fmt.Errorf("no requested harnesses are available on this host: %s", strings.Join(reasons, "; "))
+	}
+
+	hasInProcessManvi := false
+	for _, d := range active {
+		if d.name == "manvi" {
+			hasInProcessManvi = true
+			break
+		}
+	}
+
+	allowUncontained := IsUncontainedOptOut(cfg.AllowUncontained)
+	if hasInProcessManvi {
+		if !allowUncontained {
+			probe := ContainmentProvesItself(ctx, cfg.BenchRoot, cfg.TasksDir)
+			if !probe.OK {
+				return RunResult{}, fmt.Errorf("%w (%s): %s; fix the backend or pass --allow-uncontained / %s=1",
+					errContainmentRefused, probe.Backend, probe.Detail, uncontainedEnvKey)
+			}
+			_, _ = fmt.Fprintf(cfg.Notes, "[manvibench] containment self-probe ok (%s): %s\n", probe.Backend, probe.Detail)
+		} else {
+			_, _ = fmt.Fprintf(cfg.Notes, "[manvibench] WARNING: running with OS containment opted out\n")
+		}
+	}
+	if err := refuseUncontainedHarnesses(active, allowUncontained); err != nil {
+		return RunResult{}, err
+	}
+	if gateActive {
+		for _, d := range active {
+			if d.name != "manvi" {
+				return RunResult{}, fmt.Errorf("--end-of-turn-check / --dcverify-gate arm only the in-process manvi harness; %q has no end-of-turn sensor", d.name)
+			}
+		}
+	}
+	if devmapCfg.Mode == DevMapModeOn {
+		for _, d := range active {
+			if d.name != "manvi" {
+				return RunResult{}, fmt.Errorf("--devmap-mode=on runs only the in-process manvi harness; %q cannot be given the indexed workspace", d.name)
+			}
+		}
+	}
+
+	var tasks []Task
+	if strings.TrimSpace(cfg.ManifestPath) != "" {
+		tasks, err = LoadTasksFromManifest(cfg.ManifestPath, cfg.Tasks)
+	} else {
+		tasks, err = LoadTasks(cfg.TasksDir, cfg.Tasks)
+	}
 	if err != nil {
 		return RunResult{}, err
 	}
 	if len(tasks) == 0 {
-		return RunResult{}, fmt.Errorf("no tasks found in %s", cfg.TasksDir)
+		return RunResult{}, fmt.Errorf("no tasks found")
+	}
+	if err := refuseUnapprovedTaskSources(tasks, cfg.AllowNetworkClone, allowUncontained); err != nil {
+		return RunResult{}, err
 	}
 
 	useReplayDir := strings.TrimSpace(cfg.ReplayDir) != ""
@@ -220,12 +400,34 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		}
 	}
 
-	// Coordinate local GPU memory residency before running local model episodes.
-	var releaseLease func()
-	if cfg.ProviderOverride == nil && !useReplayDir && providerName == local.Name {
-		baseURL, _, _ := reg.String(flags.LLMLocalBaseURL)
-		if err := CheckLocalResidency(ctx, cfg.ResultsDir, baseURL, cfg.Model, cfg.ShareGPU); err != nil {
+	// Coordinate local endpoint discovery and GPU residency before running local model episodes.
+	var (
+		releaseLease  func()
+		resolvedLocal resolvedLocalEndpoint
+	)
+	if hasInProcessManvi && cfg.ProviderOverride == nil && !useReplayDir && providerName == local.Name {
+		requestedRuntime, err := normalizeLocalRuntime(cfg.Runtime)
+		if err != nil {
 			return RunResult{}, err
+		}
+		resolvedLocal, err = resolveBenchLocalEndpoint(ctx, reg, cfg, requestedRuntime)
+		if err != nil {
+			return RunResult{}, err
+		}
+		// The residency, sole-tenant and lease checks below assume the server
+		// is on this machine; refuse anything else before contacting it.
+		if err := checkLocalBaseURL(resolvedLocal.BaseURL, cfg.AllowRemoteBaseURL); err != nil {
+			return RunResult{}, err
+		}
+		detectedRuntime, serverVersion, err := CheckLocalResidencyForRuntime(
+			ctx, cfg.ResultsDir, resolvedLocal.BaseURL, resolvedLocal.Runtime, cfg.Model, cfg.ShareGPU,
+		)
+		if err != nil {
+			return RunResult{}, err
+		}
+		resolvedLocal.Runtime = detectedRuntime
+		if serverVersion != "" {
+			resolvedLocal.Version = serverVersion
 		}
 		releaseLease, err = AcquireRunnerLease(cfg.ResultsDir, cfg.Model)
 		if err != nil {
@@ -244,15 +446,47 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		return RunResult{}, err
 	}
 
+	activeNames := make([]string, 0, len(active))
+	activeByName := make(map[string]resolvedDriver, len(active))
+	for _, d := range active {
+		activeNames = append(activeNames, d.name)
+		activeByName[d.name] = d
+	}
+
+	schedule, err := BuildInterleavedSchedule(activeNames, tasks, cfg.Repeat, cfg.RepOffset, scheduleMode, cfg.ScheduleSeed)
+	if err != nil {
+		return RunResult{}, err
+	}
+
+	taskByName := make(map[string]Task, len(tasks))
+	taskNames := make([]string, 0, len(tasks))
+	for _, t := range tasks {
+		taskByName[t.Meta.Name] = t
+		taskNames = append(taskNames, t.Meta.Name)
+	}
+
+	multiHarness := len(requested) > 1 || (len(active) == 1 && active[0].name != "manvi")
+
 	configMeta := map[string]any{
-		"name":            cfg.ConfigName,
-		"runner":          "manvibench",
-		"provider":        providerName,
-		"core_tools_only": cfg.CoreToolsOnly,
-		"effort":          cfg.Effort,
-		"effort_ceiling":  cfg.EffortCeiling,
+		"name":                  cfg.ConfigName,
+		"runner":                "manvibench",
+		"provider":              providerName,
+		"core_tools_only":       cfg.CoreToolsOnly,
+		"effort":                cfg.Effort,
+		"effort_ceiling":        cfg.EffortCeiling,
+		"harnesses":             requested,
+		"devmap_mode":           devmapCfg.Mode,
+		"devmap_sha256":         devmapCfg.SHA256,
+		"end_of_turn_check":     gateActive,
+		"dcverify_gate":         cfg.DCVerifyGate,
+		"post_turn_max_bounces": effectiveMaxBounces,
 	}
 	protocol := buildProtocol(ctx, cfg, reg, providerName, maxSteps, allowUncontained)
+	protocol["schedule_mode"] = scheduleMode
+	protocol["schedule_seed"] = cfg.ScheduleSeed
+	protocol["end_of_turn_check"] = gateActive
+	protocol["dcverify_gate"] = cfg.DCVerifyGate
+	protocol["post_turn_max_bounces"] = effectiveMaxBounces
 	var seedBase any
 	if cfg.Seed != nil {
 		seedBase = *cfg.Seed
@@ -264,38 +498,82 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		protocol["env_platform"] = "replay"
 		protocol["env_client_platform"] = runtime.GOOS + "/" + runtime.GOARCH
 	}
+	stampLocalEndpoint(protocol, resolvedLocal)
 	runMeta := map[string]any{
-		"runner":     "manvibench",
-		"started_at": time.Now().UTC().Format(time.RFC3339),
-		"repeat":     cfg.Repeat,
-		"rep_offset": cfg.RepOffset,
-		"seed_base":  seedBase,
-		"tag":        cfg.Tag,
+		"runner":           "manvibench",
+		"started_at":       time.Now().UTC().Format(time.RFC3339),
+		"repeat":           cfg.Repeat,
+		"rep_offset":       cfg.RepOffset,
+		"seed_base":        seedBase,
+		"tag":              cfg.Tag,
+		"schedule_mode":    scheduleMode,
+		"schedule_seed":    cfg.ScheduleSeed,
+		"active_harnesses": activeNames,
+		"execution_order":  schedule,
+	}
+	if len(unavailable) > 0 {
+		unavailList := make([]map[string]any, 0, len(unavailable))
+		for _, u := range unavailable {
+			unavailList = append(unavailList, map[string]any{
+				"harness": u.name,
+				"binary":  u.probe.Binary,
+				"reason":  u.probe.Reason,
+			})
+		}
+		runMeta["unavailable_harnesses"] = unavailList
+	}
+
+	gateSettings := episodeGate{active: gateActive, maxBounces: effectiveMaxBounces}
+	if cfg.DCVerifyGate {
+		gateSettings.dcverifyBin = dcverifyBin
 	}
 
 	written := 0
 	kept := 0
-	for i := range cfg.Repeat {
-		rep := cfg.RepOffset + i
+	for _, round := range schedule {
+		task := taskByName[round.Task]
 		var epSeed *int
 		if cfg.Seed != nil {
-			s := *cfg.Seed + rep
+			s := *cfg.Seed + round.Rep
 			epSeed = &s
 		}
-		for _, task := range tasks {
-			epPath := filepath.Join(outdir, EpisodeFilename(task.Meta.Name, rep))
+		for _, harnessName := range round.Order {
+			rd := activeByName[harnessName]
+			epDir := outdir
+			if multiHarness {
+				epDir = filepath.Join(outdir, Slugify(harnessName))
+				if err := os.MkdirAll(epDir, 0o755); err != nil {
+					return RunResult{}, err
+				}
+			}
+
+			epPath := filepath.Join(epDir, EpisodeFilename(task.Meta.Name, round.Rep))
 			if !cfg.Force {
 				if _, err := os.Stat(epPath); err == nil {
 					kept++
-					_, _ = fmt.Fprintf(cfg.Out, "  %-24s skip existing %s\n", task.Meta.Name, EpisodeFilename(task.Meta.Name, rep))
+					_, _ = fmt.Fprintf(cfg.Out, "  %-10s %-24s skip existing %s\n", harnessName, task.Meta.Name, EpisodeFilename(task.Meta.Name, round.Rep))
 					continue
 				}
 			}
-			payload, err := runOneEpisode(ctx, cfg, reg, task, rep, epSeed, maxSteps, allowUncontained, configMeta, protocol, runMeta)
+
+			harnessConfigMeta := cloneMap(configMeta)
+			harnessConfigMeta["harness"] = harnessName
+			if multiHarness {
+				harnessConfigMeta["name"] = harnessName
+			}
+			harnessProtocol := stampHarnessVersion(protocol, rd)
+
+			payload, transcript, err := runOneEpisodeWithDriver(
+				ctx, cfg, reg, rd.driver, task, round.Rep, epSeed, maxSteps,
+				allowUncontained, modelLabel, devmapCfg, gateSettings, harnessConfigMeta, harnessProtocol, runMeta, resolvedLocal,
+			)
 			if err != nil {
 				return RunResult{}, err
 			}
-			if _, err := WriteEpisode(outdir, task.Meta.Name, rep, payload); err != nil {
+			if _, err := WriteEpisode(epDir, task.Meta.Name, round.Rep, payload); err != nil {
+				return RunResult{}, err
+			}
+			if _, err := writeEpisodeTranscript(cfg, epDir, task.Meta.Name, round.Rep, payload.Model, transcript); err != nil {
 				return RunResult{}, err
 			}
 			written++
@@ -303,9 +581,15 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 			if payload.Row.Passed {
 				mark = "PASS"
 			}
-			_, _ = fmt.Fprintf(cfg.Out, "  %-24s %s  steps=%-3d calls=%-3d %5.1fs  out_tok=%-6d %s\n",
-				task.Meta.Name, mark, payload.Row.Steps, payload.Row.ToolCalls,
-				payload.Row.WallS, payload.Row.OutputTokens, payload.Row.StopReason)
+			if multiHarness {
+				_, _ = fmt.Fprintf(cfg.Out, "  %-10s %-24s %s  steps=%-3d calls=%-3d %5.1fs  out_tok=%-6d %s\n",
+					harnessName, task.Meta.Name, mark, payload.Row.Steps, payload.Row.ToolCalls,
+					payload.Row.WallS, payload.Row.OutputTokens, payload.Row.StopReason)
+			} else {
+				_, _ = fmt.Fprintf(cfg.Out, "  %-24s %s  steps=%-3d calls=%-3d %5.1fs  out_tok=%-6d %s\n",
+					task.Meta.Name, mark, payload.Row.Steps, payload.Row.ToolCalls,
+					payload.Row.WallS, payload.Row.OutputTokens, payload.Row.StopReason)
+			}
 		}
 	}
 
@@ -315,171 +599,235 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		"episodes_kept":    kept,
 		"force":            cfg.Force,
 	}
-	summary, err := WriteSummary(outdir, modelLabel, configMeta, protocol, outcomes)
+
+	if !multiHarness {
+		summary, err := WriteSummary(outdir, modelLabel, configMeta, protocol, outcomes)
+		if err != nil {
+			return RunResult{}, err
+		}
+		return RunResult{
+			OutDir:          outdir,
+			EpisodesWritten: written,
+			EpisodesKept:    kept,
+			Summary:         summary,
+		}, nil
+	}
+
+	// Multi-harness head-to-head aggregation: write per-harness summaries,
+	// aggregate top-level summary.json, and render report.md.
+	allRows := make([]map[string]any, 0, len(schedule)*len(active))
+	var harnessStats []HarnessSummaryStats
+	var unavailStats []HarnessSummaryStats
+
+	for _, rd := range allResolved {
+		if !rd.probe.Available {
+			st := HarnessSummaryStats{
+				Harness:           rd.name,
+				Available:         false,
+				Binary:            rd.probe.Binary,
+				UnavailableReason: rd.probe.Reason,
+			}
+			// An unavailable harness ran nothing, so it is never a compared
+			// arm: it is listed only under unavailable_harnesses.
+			unavailStats = append(unavailStats, st)
+			continue
+		}
+		hDir := filepath.Join(outdir, Slugify(rd.name))
+		hCfg := cloneMap(configMeta)
+		hCfg["name"] = rd.name
+		hCfg["harness"] = rd.name
+		hSummary, err := WriteSummary(hDir, modelLabel, hCfg, protocol, outcomes)
+		if err != nil {
+			return RunResult{}, fmt.Errorf("write summary for harness %s: %w", rd.name, err)
+		}
+		hRows := extractSummaryRows(hSummary)
+		allRows = append(allRows, hRows...)
+		harnessStats = append(harnessStats, ComputeHarnessStats(rd.name, rd.probe.Binary, hRows))
+	}
+
+	report := HeadToHeadReport{
+		Tag:             cfg.Tag,
+		ScheduleMode:    scheduleMode,
+		Seed:            cfg.ScheduleSeed,
+		Repeat:          cfg.Repeat,
+		Tasks:           taskNames,
+		ActiveHarnesses: activeNames,
+		Unavailable:     unavailStats,
+		Harnesses:       harnessStats,
+		ExecutionOrder:  schedule,
+	}
+
+	reportPath, err := WriteHeadToHeadReport(outdir, report)
 	if err != nil {
+		return RunResult{}, fmt.Errorf("write head-to-head report: %w", err)
+	}
+
+	totalPassed := 0
+	totalWall := 0.0
+	totalOutTok := 0
+	totalToolErrs := 0
+	allWalls := make([]float64, 0, len(allRows))
+	for _, r := range allRows {
+		if b, _ := r["passed"].(bool); b {
+			totalPassed++
+		}
+		w := asFloat(r["wall_s"])
+		totalWall += w
+		allWalls = append(allWalls, w)
+		totalOutTok += asInt(r["output_tokens"])
+		totalToolErrs += asInt(r["tool_errors"])
+	}
+	passRate := 0.0
+	if len(allRows) > 0 {
+		passRate = round1(100.0 * float64(totalPassed) / float64(len(allRows)))
+	}
+
+	summary := map[string]any{
+		"model":                 modelLabel,
+		"config":                configMeta,
+		"n":                     len(allRows),
+		"passed":                totalPassed,
+		"pass_rate":             passRate,
+		"wall_s":                round1(totalWall),
+		"wall_spread":           ComputeWallSpread(allWalls),
+		"tool_errors":           totalToolErrs,
+		"output_tokens":         totalOutTok,
+		"repeat":                cfg.Repeat,
+		"rep_offset":            cfg.RepOffset,
+		"protocol":              protocol,
+		"schedule_mode":         scheduleMode,
+		"schedule_seed":         cfg.ScheduleSeed,
+		"active_harnesses":      activeNames,
+		"unavailable_harnesses": unavailStats,
+		"harnesses":             harnessStats,
+		"execution_order":       schedule,
+		"report_path":           reportPath,
+		"outcomes":              outcomes,
+		"episodes":              allRows,
+		"rows":                  []any{},
+	}
+	if err := WriteJSONAtomic(filepath.Join(outdir, "summary.json"), summary); err != nil {
 		return RunResult{}, err
 	}
+
 	return RunResult{
 		OutDir:          outdir,
+		ReportPath:      reportPath,
 		EpisodesWritten: written,
 		EpisodesKept:    kept,
 		Summary:         summary,
+		HeadToHead:      &report,
 	}, nil
 }
 
-func runOneEpisode(
+func runOneEpisodeWithDriver(
 	ctx context.Context,
 	cfg RunnerConfig,
 	reg *flags.Registry,
+	driver HarnessDriver,
 	task Task,
 	rep int,
 	epSeed *int,
 	maxSteps int,
 	allowUncontained bool,
+	cellModel string,
+	devmapCfg DevMapConfig,
+	gate episodeGate,
 	configMeta map[string]any,
 	protocol map[string]any,
 	runMeta map[string]any,
-) (EpisodePayload, error) {
+	resolvedLocal resolvedLocalEndpoint,
+) (EpisodePayload, *episodeTranscript, error) {
 	if epSeed != nil {
 		if err := reg.Set(flags.Human, flags.LLMLocalSeed, strconv.Itoa(*epSeed)); err != nil {
-			return EpisodePayload{}, fmt.Errorf("set repeat seed %d: %w", *epSeed, err)
+			return EpisodePayload{}, nil, fmt.Errorf("set repeat seed %d: %w", *epSeed, err)
 		}
 	}
 	if err := os.MkdirAll(cfg.WorkDir, 0o755); err != nil {
-		return EpisodePayload{}, err
+		return EpisodePayload{}, nil, err
 	}
-	epRoot, err := os.MkdirTemp(cfg.WorkDir, fmt.Sprintf("ep-%s-rep%d-*", task.Meta.Name, rep))
+	epRoot, err := os.MkdirTemp(cfg.WorkDir, fmt.Sprintf("ep-%s-%s-rep%d-*", Slugify(driver.Name()), Slugify(task.Meta.Name), rep))
 	if err != nil {
-		return EpisodePayload{}, err
+		return EpisodePayload{}, nil, err
 	}
 	defer func() { _ = os.RemoveAll(epRoot) }()
 
 	sandboxDir := filepath.Join(epRoot, "sandbox")
 	privateTmpDir := filepath.Join(epRoot, "tmp")
 	if err := os.MkdirAll(privateTmpDir, 0o700); err != nil {
-		return EpisodePayload{}, err
+		return EpisodePayload{}, nil, err
 	}
-	if err := task.Materialise(sandboxDir); err != nil {
-		return EpisodePayload{}, err
+	if err := task.MaterialiseContext(ctx, sandboxDir); err != nil {
+		return EpisodePayload{}, nil, err
 	}
-
-	containmentMode := devcouncil.ContainmentWorkspace
-	if allowUncontained {
-		containmentMode = devcouncil.ContainmentOff
-	}
-	denyPaths := ProtectedRoots(cfg.BenchRoot, task.Dir)
-
-	subMeter := &SubAgentMeter{}
-	subRunner := newMeteredSubAgentRunner(subMeter, cfg.SubAgentOverride)
-
-	pipeline, err := harnessrun.BuildPipeline(harnessrun.PipelineConfig{
-		Flags:                    reg,
-		Root:                     sandboxDir,
-		ExecContainment:          containmentMode,
-		ExecContainmentDenyPaths: denyPaths,
-		ExecContainmentTmpDir:    privateTmpDir,
-		SubAgent:                 subRunner,
-	})
-	if err != nil {
-		return EpisodePayload{}, err
-	}
-	defer pipeline.Close()
-
-	epCtx, cancel := context.WithTimeout(ctx, cfg.Timeout)
-	defer cancel()
-
-	providerOverride := cfg.ProviderOverride
-	if providerOverride == nil && strings.TrimSpace(cfg.ReplayDir) != "" {
-		fixturePath, fErr := resolveReplayFixturePath(cfg.ReplayDir, task.Meta.Name, rep)
-		if fErr != nil {
-			return EpisodePayload{}, fErr
+	if gate.active {
+		if err := initSandboxGitRepo(ctx, sandboxDir); err != nil {
+			return EpisodePayload{}, nil, fmt.Errorf("init sandbox git baseline for %s: %w", task.Meta.Name, err)
 		}
-		rp, lErr := replay.Load(fixturePath)
-		if lErr != nil {
-			return EpisodePayload{}, lErr
+	}
+
+	devmapIndexed := false
+	var devmapDeny []string
+	if devmapCfg.Mode == DevMapModeOn {
+		if err := PrepareDevMapSandbox(ctx, devmapCfg, sandboxDir, privateTmpDir); err != nil {
+			return EpisodePayload{}, nil, fmt.Errorf("prepare devmap sandbox for %s: %w", task.Meta.Name, err)
 		}
-		providerOverride = rp
+		devmapIndexed = true
+	} else {
+		if err := EnsureControlArmIsolation(sandboxDir); err != nil {
+			return EpisodePayload{}, nil, fmt.Errorf("control-arm isolation for %s: %w", task.Meta.Name, err)
+		}
+		devmapDeny = ControlArmDenyPaths(cfg.DevMapBin)
 	}
 
-	env, err := harnessrun.BuildRunEnv(epCtx, cfg.Notes, reg, pipeline.Tools, harnessrun.RunEnvHooks{
-		ProviderOverride:      providerOverride,
-		ModelOverride:         cfg.Model,
-		EffortOverride:        cfg.Effort,
-		EffortCeilingOverride: cfg.EffortCeiling,
+	driverOut, err := driver.RunEpisode(ctx, EpisodeRequest{
+		Task:             task,
+		Rep:              rep,
+		SandboxDir:       sandboxDir,
+		PrivateTmpDir:    privateTmpDir,
+		BenchRoot:        cfg.BenchRoot,
+		Model:            cfg.Model,
+		MaxSteps:         maxSteps,
+		Timeout:          cfg.Timeout,
+		AllowUncontained: allowUncontained,
+		Effort:           cfg.Effort,
+		EffortCeiling:    cfg.EffortCeiling,
+		Notes:            cfg.Notes,
+		Flags:            reg,
+		ReplayDir:        cfg.ReplayDir,
+		ProviderOverride: cfg.ProviderOverride,
+		SubAgentOverride: cfg.SubAgentOverride,
+		ResolvedLocal:    resolvedLocal,
+		DevMapEnabled:    devmapCfg.Mode == DevMapModeOn,
+		ExtraDenyPaths:   devmapDeny,
+		Gate:             gate,
 	})
 	if err != nil {
-		return EpisodePayload{}, err
+		return EpisodePayload{}, nil, err
 	}
-
-	log := session.NewLog()
-	coreOnly := harnessrun.CoreToolsOnly(reg, env.Provider.Name())
-	harnessrun.ReplayToolActivations(log, pipeline.Tools)
-	harnessrun.AttachToolActivationLogger(log, pipeline.Tools)
-	surface := harnessrun.BuildTurnSurface(pipeline.Tools, coreOnly, harnessrun.DynamicToolsEnabled(reg, env.Provider.Name()), nil)
-	if surface.Dynamic {
-		harnessrun.PrepareSessionTools(reg, log, surface.Tools, env.Provider.Name())
+	if gate.active {
+		// Remove the harness-created baseline .git directory before hidden-test
+		// grading so mh.bench verify does not list .git internals as agent additions.
+		_ = os.RemoveAll(filepath.Join(sandboxDir, ".git"))
 	}
-
-	busStats := &BusTelemetry{}
-	sessionID := fmt.Sprintf("manvibench-%s-rep%d-%d", task.Meta.Name, rep, time.Now().UnixNano())
-	systemPrompt := buildBenchSystemPrompt(task, sandboxDir)
-
-	if cfg.SubAgentOverride == nil {
-		subRunner.attach(benchSubAgentConfig{
-			provider:        env.Provider,
-			models:          env.Models,
-			model:           env.Model,
-			effort:          env.Effort,
-			effortCeiling:   env.EffortCeiling,
-			coreToolsOnly:   coreOnly,
-			assertInvariant: harnessrun.AssertInvariant(reg),
-			systemPrompt:    systemPrompt,
-			sessionID:       sessionID,
-			repoPath:        sandboxDir,
-			native:          pipeline.Native,
-			tools:           surface.Tools,
-		})
-	}
-
-	loop, err := harnessrun.NewTurnLoop(harnessrun.TurnFace{
-		MaxSteps: maxSteps,
-		AttachBus: func(loopBus *bus.Bus) error {
-			return busStats.Attach(loopBus)
-		},
-	}, harnessrun.TurnDeps{
-		Provider:        env.Provider,
-		Models:          env.Models,
-		Model:           env.Model,
-		Effort:          env.Effort,
-		EffortCeiling:   env.EffortCeiling,
-		SystemPrompt:    systemPrompt,
-		CoreToolsOnly:   coreOnly,
-		AssertInvariant: harnessrun.AssertInvariant(reg),
-		SessionID:       sessionID,
-		RepoPath:        sandboxDir,
-		Log:             log,
-		Tools:           surface.Tools,
-	})
-	if err != nil {
-		return EpisodePayload{}, err
-	}
-
-	started := time.Now()
-	outcome, loopErr := loop.Run(epCtx, llm.Message{
-		Role:    llm.RoleUser,
-		Content: []llm.ContentBlock{llm.TextBlock{Text: task.Instruction}},
-	})
-	wallS := round1(time.Since(started).Seconds())
-
-	tel, toolErrors, errSamples := CollectTelemetry(outcome, log, busStats, subMeter)
 
 	verifyCtx, verifyCancel := context.WithTimeout(ctx, time.Duration(task.Meta.Timeout+30)*time.Second)
 	defer verifyCancel()
-	verifyRes, verifyErr := VerifySandbox(verifyCtx, cfg.BenchRoot, cfg.TasksDir, task.Meta.Name, sandboxDir, allowUncontained)
+
+	var (
+		verifyRes VerifyResult
+		verifyErr error
+	)
+	if len(task.Meta.VerifyCommand) > 0 {
+		verifyRes, verifyErr = VerifyTaskCommand(verifyCtx, task, sandboxDir)
+	} else {
+		verifyRes, verifyErr = VerifySandbox(verifyCtx, cfg.BenchRoot, cfg.TasksDir, task.Meta.Name, sandboxDir, allowUncontained)
+	}
 
 	passed := false
 	verifyOutput := ""
 	var verifyRecord map[string]any
+	errSamples := driverOut.Errors
 	if verifyErr != nil {
 		verifyOutput = "VERIFY BRIDGE ERROR: " + verifyErr.Error()
 		errSamples = append(errSamples, verifyOutput)
@@ -489,37 +837,32 @@ func runOneEpisode(
 		verifyRecord = verifyRes.Record
 	}
 
-	stopReason := string(outcome.StopReason)
-	finished := loopErr == nil && !outcome.TruncatedBySteps && !outcome.FinalTruncated && !outcome.FinalEmpty
-	if loopErr != nil {
-		stopReason = "loop_error"
-		errSamples = append(errSamples, env.Scrubber.Clean(loopErr.Error()))
-	} else if outcome.TruncatedBySteps {
-		stopReason = "max_steps"
-	} else if stopReason == "" {
-		stopReason = "end_turn"
-	}
-
-	modelName := cfg.Model
+	modelName := cellModel
 	if modelName == "" {
-		modelName = env.Model
+		modelName = driverOut.Model
 	}
 
 	row := EpisodeRow{
-		Task:         task.Meta.Name,
-		Rep:          rep,
-		Seed:         epSeed,
-		Passed:       passed,
-		Finished:     finished,
-		StopReason:   stopReason,
-		Steps:        outcome.Steps,
-		ToolCalls:    outcome.ToolCalls,
-		WallS:        wallS,
-		PromptTokens: outcome.Usage.InputTokens,
-		OutputTokens: outcome.Usage.OutputTokens,
-		ToolErrors:   toolErrors,
-		Errors:       errSamples,
-		Manvi:        tel,
+		Task:              task.Meta.Name,
+		Rep:               rep,
+		Harness:           driver.Name(),
+		Seed:              epSeed,
+		Passed:            passed,
+		Finished:          driverOut.Finished,
+		ExitCode:          driverOut.ExitCode,
+		StopReason:        driverOut.StopReason,
+		Steps:             driverOut.Steps,
+		ToolCalls:         driverOut.ToolCalls,
+		WallS:             driverOut.WallS,
+		PromptTokens:      driverOut.PromptTokens,
+		OutputTokens:      driverOut.OutputTokens,
+		CostUSD:           driverOut.CostUSD,
+		ToolErrors:        driverOut.ToolErrors,
+		ToolCallTelemetry: driverOut.Manvi.ToolCalls,
+		DevMapMode:        devmapCfg.Mode,
+		DevMapInvocations: driverOut.DevMapInvocations,
+		Errors:            errSamples,
+		Manvi:             driverOut.Manvi,
 	}
 
 	return EpisodePayload{
@@ -531,20 +874,314 @@ func runOneEpisode(
 		Run:          runMeta,
 		VerifyOutput: verifyOutput,
 		VerifyRecord: verifyRecord,
-		Manvi:        tel,
+		Manvi:        driverOut.Manvi,
+		DevMap: &DevMapMetadata{
+			Mode:        devmapCfg.Mode,
+			SHA256:      devmapCfg.SHA256,
+			Indexed:     devmapIndexed,
+			Invocations: driverOut.DevMapInvocations,
+		},
+	}, driverOut.Transcript, nil
+}
+
+func resolveBenchLocalEndpoint(
+	ctx context.Context,
+	reg *flags.Registry,
+	cfg RunnerConfig,
+	requestedRuntime local.Runtime,
+) (resolvedLocalEndpoint, error) {
+	if explicit := strings.TrimSpace(cfg.BaseURL); explicit != "" {
+		return resolvedLocalEndpoint{
+			BaseURL: explicit,
+			Named:   true,
+			Runtime: requestedRuntime,
+		}, nil
+	}
+
+	regBase, origin, err := reg.String(flags.LLMLocalBaseURL)
+	if err == nil && origin != flags.OriginDefault && strings.TrimSpace(regBase) != "" {
+		return resolvedLocalEndpoint{
+			BaseURL: strings.TrimSpace(regBase),
+			Named:   true,
+			Runtime: requestedRuntime,
+		}, nil
+	}
+
+	res := local.ResolveEndpoint(ctx, local.ResolveOptions{
+		Declared:           regBase,
+		DeclaredByOperator: false,
+		Model:              strings.TrimSpace(cfg.Model),
+		Endpoints:          cfg.LocalEndpoints,
+	})
+
+	if requestedRuntime != "" {
+		if res.Found != nil && res.Found.Runtime == requestedRuntime {
+			if note := res.Note(); note != "" && cfg.Notes != nil {
+				_, _ = fmt.Fprintf(cfg.Notes, "[manvibench] %s\n", note)
+			}
+			return resolvedLocalEndpoint{
+				BaseURL: res.BaseURL,
+				Named:   false,
+				Runtime: res.Found.Runtime,
+				Version: res.Found.Version,
+			}, nil
+		}
+		if len(res.Ambiguous) > 0 {
+			var matched []local.Server
+			for _, s := range res.Ambiguous {
+				if s.Runtime == requestedRuntime {
+					matched = append(matched, s)
+				}
+			}
+			if len(matched) == 1 {
+				return resolvedLocalEndpoint{
+					BaseURL: matched[0].BaseURL,
+					Named:   false,
+					Runtime: matched[0].Runtime,
+					Version: matched[0].Version,
+				}, nil
+			}
+			if len(matched) > 1 {
+				return resolvedLocalEndpoint{}, formatAmbiguousLocalServers(matched)
+			}
+		}
+		return resolvedLocalEndpoint{
+			BaseURL: defaultBaseURLForRuntime(requestedRuntime),
+			Named:   false,
+			Runtime: requestedRuntime,
+		}, nil
+	}
+
+	if len(res.Ambiguous) > 1 {
+		return resolvedLocalEndpoint{}, formatAmbiguousLocalServers(res.Ambiguous)
+	}
+	if res.Found != nil {
+		if note := res.Note(); note != "" && cfg.Notes != nil {
+			_, _ = fmt.Fprintf(cfg.Notes, "[manvibench] %s\n", note)
+		}
+		return resolvedLocalEndpoint{
+			BaseURL: res.BaseURL,
+			Named:   false,
+			Runtime: res.Found.Runtime,
+			Version: res.Found.Version,
+		}, nil
+	}
+
+	return resolvedLocalEndpoint{
+		BaseURL: res.BaseURL,
+		Named:   false,
 	}, nil
 }
 
-func buildBenchSystemPrompt(task Task, sandboxDir string) string {
+func formatAmbiguousLocalServers(servers []local.Server) error {
+	descriptions := make([]string, 0, len(servers))
+	flagsList := make([]string, 0, len(servers))
+	for _, s := range servers {
+		descriptions = append(descriptions, s.Describe())
+		flagsList = append(flagsList, "--base-url "+s.BaseURL)
+	}
+	return fmt.Errorf("multiple local servers are running (%s); refusing to guess — pass one of: %s",
+		strings.Join(descriptions, ", "), strings.Join(flagsList, " or "))
+}
+
+// errUncontainedHarnessRefused is returned when a run names an external
+// harness that applies no OS containment of its own and the run has not
+// opted out of containment.
+var errUncontainedHarnessRefused = errors.New("manvibench refuses to run an uncontained harness")
+
+// errNetworkCloneRefused is returned when a task would clone repo.url and
+// the run did not pass --allow-network-clone.
+var errNetworkCloneRefused = errors.New("manvibench refuses to clone a task repository")
+
+// refuseUncontainedHarnesses fails closed when any available harness other
+// than the in-process Manvi agent (which runs inside the containment the
+// self-probe checked) neither manages its own sandbox nor runs under an
+// explicit containment opt-out.
+func refuseUncontainedHarnesses(active []resolvedDriver, allowUncontained bool) error {
+	if allowUncontained {
+		return nil
+	}
+	for _, d := range active {
+		if d.name == "manvi" || d.driver.ManagesOwnSandbox() {
+			continue
+		}
+		return fmt.Errorf("%w: harness %q applies no OS containment and would run with this user's full file access; pass --allow-uncontained / %s=1 to run it anyway",
+			errUncontainedHarnessRefused, d.name, uncontainedEnvKey)
+	}
+	return nil
+}
+
+// refuseUnapprovedTaskSources fails closed on manifest tasks the run has not
+// opted into: cloning repo.url is network egress (--allow-network-clone), and
+// a task's own verify_command runs with no OS containment
+// (--allow-uncontained).
+func refuseUnapprovedTaskSources(tasks []Task, allowNetworkClone, allowUncontained bool) error {
+	for _, t := range tasks {
+		if t.IsRepoTask() && !allowNetworkClone {
+			return fmt.Errorf("%w: task %q clones %s; pass --allow-network-clone to fetch it",
+				errNetworkCloneRefused, t.Meta.Name, strings.TrimSpace(t.Meta.Repo.URL))
+		}
+		if len(t.Meta.VerifyCommand) > 0 && !allowUncontained {
+			return fmt.Errorf("%w: task %q grades with its own verify_command, which runs with no OS containment; pass --allow-uncontained / %s=1 to run it",
+				errUncontainedHarnessRefused, t.Meta.Name, uncontainedEnvKey)
+		}
+	}
+	return nil
+}
+
+// stampHarnessVersion returns the protocol block an external harness's
+// episodes record: the shared block plus the harness name and the version its
+// probe reported. The in-process agent's block is returned unchanged, so
+// single-harness cells keep their existing protocol.
+func stampHarnessVersion(protocol map[string]any, rd resolvedDriver) map[string]any {
+	if rd.probe.Version == "" {
+		return protocol
+	}
+	out := cloneMap(protocol)
+	out["harness"] = rd.name
+	out["harness_version"] = rd.probe.Version
+	return out
+}
+
+func normalizeRequestedHarnesses(harnesses []string, manviCLI bool) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, h := range harnesses {
+		name := strings.ToLower(strings.TrimSpace(h))
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		out = append(out, name)
+	}
+	if len(out) == 0 {
+		if manviCLI {
+			return []string{"manvi-cli"}
+		}
+		return []string{"manvi"}
+	}
+	if manviCLI && !seen["manvi-cli"] {
+		out = append(out, "manvi-cli")
+	}
+	return out
+}
+
+func resolveAndProbeDrivers(
+	ctx context.Context,
+	requested []string,
+	cfg RunnerConfig,
+) (all []resolvedDriver, active []resolvedDriver, unavailable []resolvedDriver, err error) {
+	factoryCfg := DriverFactoryConfig{Binaries: cfg.HarnessBinaries}
+	for _, name := range requested {
+		var drv HarnessDriver
+		if cfg.DriverOverrides != nil {
+			if override, ok := cfg.DriverOverrides[name]; ok && override != nil {
+				drv = override
+			}
+		}
+		if drv == nil {
+			var rErr error
+			drv, rErr = ResolveDriver(name, factoryCfg)
+			if rErr != nil {
+				return nil, nil, nil, rErr
+			}
+		}
+		probe := drv.Probe(ctx)
+		rd := resolvedDriver{name: drv.Name(), driver: drv, probe: probe}
+		all = append(all, rd)
+		if probe.Available {
+			active = append(active, rd)
+		} else {
+			unavailable = append(unavailable, rd)
+			_, _ = fmt.Fprintf(cfg.Notes, "[manvibench] harness %q unavailable (%s); recording as unavailable and continuing\n", rd.name, probe.Reason)
+		}
+	}
+	return all, active, unavailable, nil
+}
+
+func cloneMap(src map[string]any) map[string]any {
+	dst := make(map[string]any, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
+func extractSummaryRows(summary map[string]any) []map[string]any {
+	raw, err := json.Marshal(summary["rows"])
+	if err != nil {
+		return nil
+	}
+	var rows []map[string]any
+	_ = json.Unmarshal(raw, &rows)
+	return rows
+}
+
+func buildBenchSystemPrompt(task Task, sandboxDir string, devmapEnabled bool) string {
 	var b strings.Builder
 	b.WriteString("You are Manvi, an autonomous software engineering agent.\n")
 	b.WriteString("Solve the coding task inside the workspace directory using the provided tools.\n")
 	b.WriteString("Do not modify protected test files. Run the provided tests to verify your fix before finishing.\n")
+	if devmapEnabled {
+		b.WriteString("DevMap has indexed this workspace (.devmap/) and generated workspace guides.\n")
+	}
 	fmt.Fprintf(&b, "Workspace: %s\n", sandboxDir)
 	if len(task.Meta.Protect) > 0 {
 		fmt.Fprintf(&b, "Protected files (do not modify): %s\n", strings.Join(task.Meta.Protect, ", "))
 	}
 	return b.String()
+}
+
+// episodeGate carries a run's end-of-turn verification settings to each
+// episode: whether the sensor is armed, the dcverify binary (only with
+// --dcverify-gate) and the bounce ceiling.
+type episodeGate struct {
+	active      bool
+	dcverifyBin string
+	maxBounces  int
+}
+
+func resolveDCVerifyBin(flagVal string) string {
+	bin := strings.TrimSpace(flagVal)
+	if bin == "" {
+		bin = strings.TrimSpace(os.Getenv("MANVI_VERIFY_BINARY"))
+	}
+	if bin != "" && (strings.ContainsRune(bin, os.PathSeparator) || strings.Contains(bin, "/")) {
+		if abs, err := filepath.Abs(bin); err == nil {
+			return abs
+		}
+	}
+	return bin
+}
+
+// initSandboxGitRepo creates a clean baseline git repository in sandboxDir so
+// devcouncil.NewPathVerifier's CaptureBaseline and scopedDiff can attribute
+// the episode's exact edits. .git is listed in bench/mh/bench.py TRANSIENT_DIRS
+// so hidden-test grading ignores it.
+func initSandboxGitRepo(ctx context.Context, sandboxDir string) error {
+	run := func(args ...string) error {
+		cmd := exec.CommandContext(ctx, "git", args...) //nolint:gosec // fixed git subcommands on episode sandbox
+		cmd.Dir = sandboxDir
+		cmd.Env = childenv.Git(
+			"GIT_TERMINAL_PROMPT=0",
+			"GIT_AUTHOR_NAME=manvibench",
+			"GIT_AUTHOR_EMAIL=manvibench@local",
+			"GIT_COMMITTER_NAME=manvibench",
+			"GIT_COMMITTER_EMAIL=manvibench@local",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("git %s: %w (%s)", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+		}
+		return nil
+	}
+	if err := run("init", "-q"); err != nil {
+		return err
+	}
+	if err := run("add", "-A"); err != nil {
+		return err
+	}
+	return run("-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "initial task setup")
 }
 
 // refuseUnappliedProtocolFlags refuses a sampling or endpoint flag that the
