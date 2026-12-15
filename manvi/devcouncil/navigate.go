@@ -352,28 +352,29 @@ func (r *Registry) fileContextFor(ctx context.Context, client *devmap.Client, fi
 // readers of devmap prose, the verify record and the test-selection caveat,
 // use DevmapNoteText, which ends in the same function.)
 func payload(body map[string]any, degraded []string, stale bool) tools.Result {
-	clean := make([]string, len(degraded))
-	for i, note := range degraded {
-		clean[i] = WithholdCallSiteSamples(note)
-	}
-	degraded = dedupe(clean)
-	if stale {
+	var completeness graphCompletenessCollector
+	completeness.observeNotes(degraded, stale)
+	report := completeness.report()
+	if report.Stale {
 		body["stale"] = true
 	}
-	if len(degraded) > 0 {
-		body["degraded"] = degraded
+	if report.Summary != nil {
+		body["completeness"] = report.Summary
+	}
+	if len(report.Notes) > 0 {
+		body["degraded"] = report.Notes
 	}
 	// Stated in the body as well as in the fields, because the model reads the
 	// text. A shorter answer that reads as a complete one is the failure mode
 	// these tools exist to avoid.
-	if len(degraded) > 0 {
+	if report.Partial {
 		body["answer_is_partial"] = true
 	}
 	raw, err := json.MarshalIndent(body, "", "  ")
 	if err != nil {
 		return tools.Errorf("rendering the answer: %v", err)
 	}
-	return tools.Result{Text: string(raw), Degraded: degraded}
+	return tools.Result{Text: string(raw), Degraded: report.ResultDegraded}
 }
 
 // split partitions edges touching a file into what it depends on and what

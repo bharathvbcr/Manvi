@@ -213,7 +213,7 @@ func (r *Registry) codeQuery(ctx context.Context, call tools.Call) tools.Result 
 		}
 	}
 	keys := r.graphKeyContract(ctx, client)
-	data, withheld, shared, err := processGraphAnswerWithKeys(res.Data, func(path string) string { return r.readRefusal(path) }, keys)
+	data, withheld, shared, completeness, err := processGraphAnswerWithKeys(res.Data, func(path string) string { return r.readRefusal(path) }, keys)
 	if err != nil {
 		return unavailable("code graph "+args.Kind, err)
 	}
@@ -221,39 +221,43 @@ func (r *Registry) codeQuery(ctx context.Context, call tools.Call) tools.Result 
 		return tools.Errorf("the %s answer is %d bytes after redaction, past the %d-byte bound; "+
 			"ask again with a smaller budget or depth", args.Kind, len(data), maxCodeAnswerBytes)
 	}
-	notes := cleanDegradedNotes(withheld.notes())
+	completeness.observeWithheld(withheld)
+	completeness.observeIndex(res.Index)
+	report := completeness.report()
 	resp := codeQueryResponse{
 		IndexNotice:     r.staleIndexNotice(res.Index),
 		Answer:          jsontext.Value(data),
-		AnswerIsPartial: len(notes) > 0,
-		Degraded:        notes,
+		AnswerIsPartial: report.Partial,
+		Completeness:    report.Summary,
+		Degraded:        report.Notes,
 		Kind:            args.Kind,
 		SharedEnvelope:  shared,
+		Stale:           report.Stale,
 	}
 	if res.Index != nil {
 		gen := res.Index.GenerationID
 		resp.IndexGeneration = &gen
-		resp.Stale = !res.Index.IsFresh
 	}
 	raw, err := json.Marshal(resp, jsontext.WithIndent("  "), json.Deterministic(true))
 	if err != nil {
 		return tools.Errorf("rendering the answer: %v", err)
 	}
-	return tools.Result{Text: string(raw), Degraded: notes}
+	return tools.Result{Text: string(raw), Degraded: report.ResultDegraded}
 }
 
 // codeQueryResponse is the ordered JSON envelope for devcouncil_code.
 // IndexNotice is first so a stale-index warning is read before the answer
 // without string-splicing serialized JSON.
 type codeQueryResponse struct {
-	IndexNotice     string         `json:"index_notice,omitempty"`
-	Answer          jsontext.Value `json:"answer"`
-	AnswerIsPartial bool           `json:"answer_is_partial,omitempty"`
-	Degraded        []string       `json:"degraded,omitempty"`
-	IndexGeneration *int           `json:"index_generation,omitempty"`
-	Kind            string         `json:"kind"`
-	SharedEnvelope  map[string]any `json:"shared_envelope,omitempty"`
-	Stale           bool           `json:"stale,omitempty"`
+	IndexNotice     string             `json:"index_notice,omitempty"`
+	Answer          jsontext.Value     `json:"answer"`
+	AnswerIsPartial bool               `json:"answer_is_partial,omitzero"`
+	Completeness    *graphCompleteness `json:"completeness,omitempty"`
+	Degraded        []string           `json:"degraded,omitempty"`
+	IndexGeneration *int               `json:"index_generation,omitempty"`
+	Kind            string             `json:"kind"`
+	SharedEnvelope  map[string]any     `json:"shared_envelope,omitempty"`
+	Stale           bool               `json:"stale,omitzero"`
 }
 
 func cleanDegradedNotes(notes []string) []string {
@@ -278,22 +282,22 @@ const envelopeMarker = "truncated"
 // processGraphAnswer runs read-gate source withholding, call-site prose
 // sanitization, and shared-envelope hoisting in a single JSON unmarshal, walk,
 // and deterministic marshal pass using the compiled-in default key contract.
-func processGraphAnswer(raw []byte, refuse func(string) string) ([]byte, graphWithheld, map[string]any, error) {
+func processGraphAnswer(raw []byte, refuse func(string) string) ([]byte, graphWithheld, map[string]any, graphCompletenessCollector, error) {
 	return processGraphAnswerWithKeys(raw, refuse, defaultGraphKeyContract())
 }
 
-func processGraphAnswerWithKeys(raw []byte, refuse func(string) string, keys graphKeyContract) ([]byte, graphWithheld, map[string]any, error) {
+func processGraphAnswerWithKeys(raw []byte, refuse func(string) string, keys graphKeyContract) ([]byte, graphWithheld, map[string]any, graphCompletenessCollector, error) {
 	var root any
 	if err := json.Unmarshal(raw, &root); err != nil {
-		return nil, graphWithheld{}, nil, fmt.Errorf("unparseable graph answer: %w", err)
+		return nil, graphWithheld{}, nil, graphCompletenessCollector{}, fmt.Errorf("unparseable graph answer: %w", err)
 	}
-	withheld, envelopes := walkGraphTree(root, refuse, true, keys.withDefaults())
+	withheld, envelopes, completeness := walkGraphTree(root, refuse, true, keys.withDefaults())
 	shared := hoistEnvelopes(envelopes)
 	out, err := json.Marshal(root, json.Deterministic(true))
 	if err != nil {
-		return nil, graphWithheld{}, nil, err
+		return nil, graphWithheld{}, nil, graphCompletenessCollector{}, err
 	}
-	return out, withheld, shared, nil
+	return out, withheld, shared, completeness, nil
 }
 
 // hoistSharedEnvelopeFields moves a repeated completeness field to one place.
@@ -309,7 +313,7 @@ func hoistSharedEnvelopeFields(raw []byte) ([]byte, map[string]any, error) {
 	if err := json.Unmarshal(raw, &root); err != nil {
 		return nil, nil, fmt.Errorf("unparseable graph answer: %w", err)
 	}
-	_, envelopes := walkGraphTree(root, nil, false, defaultGraphKeyContract())
+	_, envelopes, _ := walkGraphTree(root, nil, false, defaultGraphKeyContract())
 	shared := hoistEnvelopes(envelopes)
 	if shared == nil {
 		return raw, nil, nil
@@ -642,7 +646,7 @@ func withholdGraphSourcesWithKeys(raw []byte, refuse func(string) string, keys g
 	if err := json.Unmarshal(raw, &root); err != nil {
 		return nil, graphWithheld{}, fmt.Errorf("unparseable graph answer: %w", err)
 	}
-	withheld, _ := walkGraphTree(root, refuse, true, keys.withDefaults())
+	withheld, _, _ := walkGraphTree(root, refuse, true, keys.withDefaults())
 	out, err := json.Marshal(root, json.Deterministic(true))
 	if err != nil {
 		return nil, graphWithheld{}, err
@@ -652,11 +656,13 @@ func withholdGraphSourcesWithKeys(raw []byte, refuse func(string) string, keys g
 
 // walkGraphTree performs a single recursive pass over a decoded DevMap JSON
 // tree, optionally redacting source excerpts and call-site prose while
-// collecting completeness envelopes for shared-field hoisting.
-func walkGraphTree(root any, refuse func(string) string, redact bool, keys graphKeyContract) (graphWithheld, []map[string]any) {
+// collecting completeness envelopes for shared-field hoisting and unified
+// completeness signals.
+func walkGraphTree(root any, refuse func(string) string, redact bool, keys graphKeyContract) (graphWithheld, []map[string]any, graphCompletenessCollector) {
 	keys = keys.withDefaults()
 	var withheld graphWithheld
 	var envelopes []map[string]any
+	var completeness graphCompletenessCollector
 	var walk func(v any, parent, inheritedPath string)
 	walk = func(v any, parent, inheritedPath string) {
 		switch node := v.(type) {
@@ -706,6 +712,7 @@ func walkGraphTree(root any, refuse func(string) string, redact bool, keys graph
 					}
 				}
 			}
+			completeness.observeNode(node)
 			if _, ok := node[envelopeMarker]; ok {
 				envelopes = append(envelopes, node)
 			}
@@ -719,7 +726,7 @@ func walkGraphTree(root any, refuse func(string) string, redact bool, keys graph
 		}
 	}
 	walk(root, "", "")
-	return withheld, envelopes
+	return withheld, envelopes, completeness
 }
 
 // graphWithheld counts what withholdGraphSources removed, by kind: source

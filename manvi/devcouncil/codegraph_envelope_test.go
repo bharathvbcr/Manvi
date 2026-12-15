@@ -32,7 +32,7 @@ func TestCodeAnswerHoistsIdenticalEnvelopeFields(t *testing.T) {
 	if _, hoisted := shared["walk_incomplete"]; hoisted {
 		t.Errorf("walk_incomplete differs between envelopes and must not be hoisted")
 	}
-	if got := strings.Count(res.Text, "walk_incomplete"); got != 5 {
+	if got := strings.Count(res.Text, `"walk_incomplete":`); got != 5 {
 		t.Errorf("walk_incomplete fields = %d, want the 5 the producer wrote kept", got)
 	}
 }
