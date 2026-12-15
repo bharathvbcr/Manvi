@@ -45,17 +45,17 @@ import (
 
 // Group constants for logical categorization of tools.
 const (
-	GroupCore     = "core"
-	GroupTask     = "task"
-	GroupGit      = "git"
-	GroupDev      = "dev"
+	GroupCore      = "core"
+	GroupTask      = "task"
+	GroupGit       = "git"
+	GroupDev       = "dev"
 	GroupWork      = "work"
 	GroupNav       = "nav"
 	GroupNavLegacy = "nav_legacy"
 	GroupSubagent  = "subagent"
-	GroupMCP      = "mcp"
-	GroupArtifact = "artifact"
-	GroupQuestion = "question"
+	GroupMCP       = "mcp"
+	GroupArtifact  = "artifact"
+	GroupQuestion  = "question"
 	// GroupWeb is documentation lookup over the network. It is its own group
 	// because it is the only one whose results come from outside this machine,
 	// and an operator deciding what a child may reach needs to be able to name
