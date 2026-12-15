@@ -18,6 +18,7 @@ import re
 import queue
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -359,6 +360,33 @@ def analyze(rows, arms="ABC", comparisons=(("B", "A"), ("C", "A"), ("C", "B")), 
     return rep
 
 
+def load_ergonomics_report(ergonomics_cli=None, ergonomics_dir=None, ergonomics_json=None):
+    """Merge a precomputed ergonomics JSON report or invoke the unified ergonomics CLI.
+
+    Returns None when neither ergonomics_json nor ergonomics_cli is configured,
+    keeping existing output schemas backward compatible.
+    """
+    if ergonomics_json:
+        with open(ergonomics_json, encoding="utf-8") as f:
+            return json.load(f)
+    if not ergonomics_cli:
+        return None
+    if not ergonomics_dir:
+        raise ValueError("--ergonomics-dir is required when --ergonomics-cli is set")
+    with tempfile.NamedTemporaryFile(prefix="ergonomics-", suffix=".json", delete=False) as tmp:
+        tmp_path = tmp.name
+    try:
+        subprocess.run(
+            [ergonomics_cli, "analyze", "--input", ergonomics_dir, "--format", "manvi", "--json-out", tmp_path],
+            check=True,
+        )
+        with open(tmp_path, encoding="utf-8") as f:
+            return json.load(f)
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+
+
 def cmd_analyze(a):
     rows = [json.loads(l) for l in open(os.path.join(a.out, "runs.jsonl"))]
     if a.max_rep is not None:
@@ -366,6 +394,13 @@ def cmd_analyze(a):
     rep = analyze(rows)
     total = sum(r["cost_nano_usd"] for r in rows) / 1e9
     rep["total_spend_usd_all_runs"] = total
+    erg = load_ergonomics_report(
+        ergonomics_cli=getattr(a, "ergonomics_cli", None),
+        ergonomics_dir=getattr(a, "ergonomics_dir", None),
+        ergonomics_json=getattr(a, "ergonomics_json", None),
+    )
+    if erg is not None:
+        rep["ergonomics"] = erg
     if a.json_out:
         with open(a.json_out, "w") as f:
             json.dump(rep, f, indent=1)
@@ -391,6 +426,9 @@ def main():
     n.add_argument("--out", required=True)
     n.add_argument("--json-out")
     n.add_argument("--max-rep", type=int, help="keep only reps 0..N (the pre-registered batch is reps 0-2)")
+    n.add_argument("--ergonomics-cli", help="optional path to unified ergonomics CLI binary")
+    n.add_argument("--ergonomics-dir", help="raw transcript directory to score with --ergonomics-cli")
+    n.add_argument("--ergonomics-json", help="optional precomputed ergonomics JSON report to merge")
     a = ap.parse_args()
     return {"run": cmd_run, "reparse": cmd_reparse, "analyze": cmd_analyze}[a.cmd](a)
 

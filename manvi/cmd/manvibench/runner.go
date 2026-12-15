@@ -291,11 +291,14 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 					continue
 				}
 			}
-			payload, err := runOneEpisode(ctx, cfg, reg, task, rep, epSeed, maxSteps, allowUncontained, configMeta, protocol, runMeta)
+			payload, epLog, epUsage, err := runOneEpisode(ctx, cfg, reg, task, rep, epSeed, maxSteps, allowUncontained, configMeta, protocol, runMeta)
 			if err != nil {
 				return RunResult{}, err
 			}
 			if _, err := WriteEpisode(outdir, task.Meta.Name, rep, payload); err != nil {
+				return RunResult{}, err
+			}
+			if _, err := WriteTranscript(outdir, task.Meta.Name, rep, payload.Model, epLog, epUsage); err != nil {
 				return RunResult{}, err
 			}
 			written++
@@ -339,28 +342,28 @@ func runOneEpisode(
 	configMeta map[string]any,
 	protocol map[string]any,
 	runMeta map[string]any,
-) (EpisodePayload, error) {
+) (EpisodePayload, *session.Log, llm.Usage, error) {
 	if epSeed != nil {
 		if err := reg.Set(flags.Human, flags.LLMLocalSeed, strconv.Itoa(*epSeed)); err != nil {
-			return EpisodePayload{}, fmt.Errorf("set repeat seed %d: %w", *epSeed, err)
+			return EpisodePayload{}, nil, llm.Usage{}, fmt.Errorf("set repeat seed %d: %w", *epSeed, err)
 		}
 	}
 	if err := os.MkdirAll(cfg.WorkDir, 0o755); err != nil {
-		return EpisodePayload{}, err
+		return EpisodePayload{}, nil, llm.Usage{}, err
 	}
 	epRoot, err := os.MkdirTemp(cfg.WorkDir, fmt.Sprintf("ep-%s-rep%d-*", task.Meta.Name, rep))
 	if err != nil {
-		return EpisodePayload{}, err
+		return EpisodePayload{}, nil, llm.Usage{}, err
 	}
 	defer func() { _ = os.RemoveAll(epRoot) }()
 
 	sandboxDir := filepath.Join(epRoot, "sandbox")
 	privateTmpDir := filepath.Join(epRoot, "tmp")
 	if err := os.MkdirAll(privateTmpDir, 0o700); err != nil {
-		return EpisodePayload{}, err
+		return EpisodePayload{}, nil, llm.Usage{}, err
 	}
 	if err := task.Materialise(sandboxDir); err != nil {
-		return EpisodePayload{}, err
+		return EpisodePayload{}, nil, llm.Usage{}, err
 	}
 
 	containmentMode := devcouncil.ContainmentWorkspace
@@ -381,7 +384,7 @@ func runOneEpisode(
 		SubAgent:                 subRunner,
 	})
 	if err != nil {
-		return EpisodePayload{}, err
+		return EpisodePayload{}, nil, llm.Usage{}, err
 	}
 	defer pipeline.Close()
 
@@ -392,11 +395,11 @@ func runOneEpisode(
 	if providerOverride == nil && strings.TrimSpace(cfg.ReplayDir) != "" {
 		fixturePath, fErr := resolveReplayFixturePath(cfg.ReplayDir, task.Meta.Name, rep)
 		if fErr != nil {
-			return EpisodePayload{}, fErr
+			return EpisodePayload{}, nil, llm.Usage{}, fErr
 		}
 		rp, lErr := replay.Load(fixturePath)
 		if lErr != nil {
-			return EpisodePayload{}, lErr
+			return EpisodePayload{}, nil, llm.Usage{}, lErr
 		}
 		providerOverride = rp
 	}
@@ -408,7 +411,7 @@ func runOneEpisode(
 		EffortCeilingOverride: cfg.EffortCeiling,
 	})
 	if err != nil {
-		return EpisodePayload{}, err
+		return EpisodePayload{}, nil, llm.Usage{}, err
 	}
 
 	log := session.NewLog()
@@ -461,7 +464,7 @@ func runOneEpisode(
 		Tools:           surface.Tools,
 	})
 	if err != nil {
-		return EpisodePayload{}, err
+		return EpisodePayload{}, nil, llm.Usage{}, err
 	}
 
 	started := time.Now()
@@ -532,7 +535,7 @@ func runOneEpisode(
 		VerifyOutput: verifyOutput,
 		VerifyRecord: verifyRecord,
 		Manvi:        tel,
-	}, nil
+	}, log, outcome.Usage, nil
 }
 
 func buildBenchSystemPrompt(task Task, sandboxDir string) string {

@@ -94,6 +94,41 @@ def main():
         # 4. Missing sandbox returns non-zero CLI error.
         r4 = run_verify_cli("binsearch", os.path.join(tmp, "does-not-exist"), extra_env=extra_env)
         check("missing sandbox exits non-zero", r4.returncode != 0, f"rc={r4.returncode}")
+
+        # 5. compare.py ergonomics hook: disabled, JSON merge, and CLI invocation.
+        import compare as cmpmod
+        import stat
+        check("compare.load_ergonomics_report disabled returns None",
+              cmpmod.load_ergonomics_report() is None)
+        sample_erg = {
+            "schema_version": "ergonomics.v1",
+            "format": "manvi",
+            "summary": {
+                "n_runs": 2,
+                "total_bad_lines": 0,
+                "calls_to_first_useful_answer": {"n": 2, "mean": 3.0, "median": 3.0, "ci95": [2.0, 4.0], "ci_level": 0.95},
+                "wrong_tool_rate": {"n": 2, "mean": 0.0, "median": 0.0, "ci95": [0.0, 0.0], "ci_level": 0.95},
+                "grep_fallback_rate": {"n": 2, "mean": 0.25, "median": 0.25, "ci95": [0.0, 0.5], "ci_level": 0.95},
+                "tool_output_tokens": {"n": 2, "mean": 80.0, "median": 80.0, "ci95": [60.0, 100.0], "ci_level": 0.95},
+            },
+        }
+        erg_json = os.path.join(tmp, "erg.json")
+        with open(erg_json, "w", encoding="utf-8") as f:
+            json.dump(sample_erg, f)
+        loaded = cmpmod.load_ergonomics_report(ergonomics_json=erg_json)
+        check("compare.load_ergonomics_report loads JSON",
+              loaded is not None and loaded.get("schema_version") == "ergonomics.v1", loaded)
+
+        stub_cli = os.path.join(tmp, "erg-cli")
+        with open(stub_cli, "w", encoding="utf-8") as f:
+            f.write("#!/usr/bin/env python3\n"
+                    "import json, sys\n"
+                    "out = sys.argv[sys.argv.index('--json-out') + 1]\n"
+                    f"json.dump({json.dumps(sample_erg)}, open(out, 'w'))\n")
+        os.chmod(stub_cli, os.stat(stub_cli).st_mode | stat.S_IEXEC)
+        invoked = cmpmod.load_ergonomics_report(ergonomics_cli=stub_cli, ergonomics_dir=tmp)
+        check("compare.load_ergonomics_report invokes CLI",
+              invoked is not None and invoked["summary"]["n_runs"] == 2, invoked)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

@@ -10,6 +10,11 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
+
+	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/session"
+	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
 
 var episodeFileRe = regexp.MustCompile(`^(.+)\.rep(\d+)\.json$`)
@@ -133,6 +138,48 @@ func WriteJSONAtomic(path string, v any) error {
 func WriteEpisode(outdir, task string, rep int, payload EpisodePayload) (string, error) {
 	path := filepath.Join(outdir, EpisodeFilename(task, rep))
 	if err := WriteJSONAtomic(path, payload); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
+// WriteTranscript persists the episode's projected Manvi NDJSON event stream to
+// <outdir>/transcripts/{task}.rep{rep}.ndjson so offline analyzers (such as the
+// unified ergonomics CLI) can re-score runs without re-executing models.
+func WriteTranscript(outdir, task string, rep int, model string, log *session.Log, usage llm.Usage) (string, error) {
+	dir := filepath.Join(outdir, "transcripts")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	path := filepath.Join(dir, fmt.Sprintf("%s.rep%d.ndjson", task, rep))
+	var events []ui.Event
+	events = append(events, ui.Event{
+		Kind:  ui.KindSessionStart,
+		At:    time.Now().UTC(),
+		Model: model,
+	})
+	if log != nil {
+		for _, ev := range log.Events() {
+			events = append(events, ui.Project(ev)...)
+		}
+	}
+	events = append(events, ui.Event{
+		Kind:            ui.KindUsage,
+		At:              time.Now().UTC(),
+		InputTokens:     usage.InputTokens,
+		OutputTokens:    usage.OutputTokens,
+		CacheReadTokens: usage.CacheReadTokens,
+	})
+	var buf strings.Builder
+	for _, ev := range events {
+		raw, err := json.Marshal(ev)
+		if err != nil {
+			return "", err
+		}
+		buf.Write(raw)
+		buf.WriteByte('\n')
+	}
+	if err := os.WriteFile(path, []byte(buf.String()), 0o644); err != nil {
 		return "", err
 	}
 	return path, nil
