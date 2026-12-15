@@ -2,7 +2,9 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
@@ -12,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
@@ -143,12 +146,52 @@ func WriteEpisode(outdir, task string, rep int, payload EpisodePayload) (string,
 	return path, nil
 }
 
+// transcriptDirName is the cell subdirectory raw transcripts are written to.
+const transcriptDirName = "transcripts"
+
+// episodeTranscript carries what WriteTranscript needs from one episode: the
+// session log, the settled usage, and the credential scrubber the episode's
+// error samples already pass through.
+type episodeTranscript struct {
+	log   *session.Log
+	usage llm.Usage
+	scrub func(string) string
+}
+
+// writeEpisodeTranscript writes the episode's raw transcript only when the
+// run opted in with --transcripts; it returns "" and writes nothing otherwise.
+func writeEpisodeTranscript(cfg RunnerConfig, outdir, task string, rep int, model string, tr *episodeTranscript) (string, error) {
+	if !cfg.Transcripts || tr == nil {
+		return "", nil
+	}
+	return WriteTranscript(outdir, task, rep, model, tr.log, tr.usage, tr.scrub)
+}
+
 // WriteTranscript persists the episode's projected Manvi NDJSON event stream to
 // <outdir>/transcripts/{task}.rep{rep}.ndjson so offline analyzers (such as the
 // unified ergonomics CLI) can re-score runs without re-executing models.
-func WriteTranscript(outdir, task string, rep int, model string, log *session.Log, usage llm.Usage) (string, error) {
-	dir := filepath.Join(outdir, "transcripts")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+//
+// Transcripts quote tool output and model text verbatim, so every line passes
+// through scrub (the episode's credential scrubber) before it is written, a
+// scrubber that reports itself unarmed refuses the write, the directory is
+// 0700 with a self-ignoring .gitignore, and each file is 0600.
+func WriteTranscript(outdir, task string, rep int, model string, log *session.Log, usage llm.Usage, scrub func(string) string) (string, error) {
+	if scrub == nil {
+		return "", fmt.Errorf("write transcript %s.rep%d: no credential scrubber", task, rep)
+	}
+	dir := filepath.Join(outdir, transcriptDirName)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return "", err
+	}
+	ignore := filepath.Join(dir, ".gitignore")
+	if _, err := os.Stat(ignore); errors.Is(err, fs.ErrNotExist) {
+		if err := os.WriteFile(ignore, []byte("# Raw transcripts quote tool output verbatim; never commit them.\n*\n"), 0o600); err != nil {
+			return "", err
+		}
+	} else if err != nil {
 		return "", err
 	}
 	path := filepath.Join(dir, fmt.Sprintf("%s.rep%d.ndjson", task, rep))
@@ -176,10 +219,19 @@ func WriteTranscript(outdir, task string, rep int, model string, log *session.Lo
 		if err != nil {
 			return "", err
 		}
-		buf.Write(raw)
+		line := scrub(string(raw))
+		if strings.HasPrefix(line, credentials.Withheld) {
+			return "", fmt.Errorf("write transcript %s.rep%d: credential scrubber is not armed; transcript withheld", task, rep)
+		}
+		buf.WriteString(line)
 		buf.WriteByte('\n')
 	}
-	if err := os.WriteFile(path, []byte(buf.String()), 0o644); err != nil {
+	if err := os.WriteFile(path, []byte(buf.String()), 0o600); err != nil {
+		return "", err
+	}
+	// WriteFile keeps an existing file's mode; a rerun over an older 0644 file
+	// must not leave it readable.
+	if err := os.Chmod(path, 0o600); err != nil {
 		return "", err
 	}
 	return path, nil

@@ -24,6 +24,7 @@ from mh.pool import (arms_drift, contrast_conflicts, contrast_drift,
                      rep_denominators, reps_of, seed_conflicts, seed_reuse,
                      unseeded_cells)
 from mh.runtime import is_starved_episode, is_unserved_episode
+from mh.ergonomics import ErgonomicsError, load_ergonomics_report  # noqa: F401  (re-exported for callers)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 # Overridable so tests can build a throwaway grid instead of writing
@@ -1568,6 +1569,8 @@ def main():
                     help="raw transcript directory to score when --ergonomics-cli is set.")
     ap.add_argument("--ergonomics-json", default="", metavar="PATH",
                     help="optional precomputed ergonomics JSON report to merge into report['ergonomics'].")
+    ap.add_argument("--ergonomics-timeout", type=float, default=600.0, metavar="SECONDS",
+                    help="wall-clock bound on --ergonomics-cli (default 600); a timeout or non-zero exit fails the run.")
     args = ap.parse_args()
     ref_cfg = (args.reference_config or "").strip()
     if not ref_cfg:
@@ -1683,11 +1686,15 @@ def main():
             wall_s_abs_tolerance=args.max_wall_s_abs)
         report["regression_gate"] = gate
         _print_regression_gate(gate)
-    ergonomics = load_ergonomics_report(
-        ergonomics_cli=args.ergonomics_cli,
-        ergonomics_dir=args.ergonomics_dir,
-        ergonomics_json=args.ergonomics_json,
-    )
+    try:
+        ergonomics = load_ergonomics_report(
+            ergonomics_cli=args.ergonomics_cli,
+            ergonomics_dir=args.ergonomics_dir,
+            ergonomics_json=args.ergonomics_json,
+            timeout_s=args.ergonomics_timeout,
+        )
+    except ErgonomicsError as e:
+        raise SystemExit(f"error: {e}")
     if ergonomics is not None:
         report["ergonomics"] = ergonomics
         _print_ergonomics_summary(ergonomics)
@@ -1715,31 +1722,6 @@ def main():
             print("error: regression gate failed ("
                   + ", ".join(gate["failure_reasons"]) + ")", file=sys.stderr)
         raise SystemExit(1)
-
-
-def load_ergonomics_report(ergonomics_cli="", ergonomics_dir="", ergonomics_json=""):
-    """Load a precomputed ergonomics JSON report or invoke the unified ergonomics CLI."""
-    if ergonomics_json:
-        with open(ergonomics_json, encoding="utf-8") as f:
-            return json.load(f)
-    if not ergonomics_cli:
-        return None
-    if not ergonomics_dir:
-        raise SystemExit("error: --ergonomics-dir is required when --ergonomics-cli is set")
-    import subprocess
-    import tempfile
-    with tempfile.NamedTemporaryFile(prefix="ergonomics-", suffix=".json", delete=False) as tmp:
-        tmp_path = tmp.name
-    try:
-        subprocess.run(
-            [ergonomics_cli, "analyze", "--input", ergonomics_dir, "--format", "manvi", "--json-out", tmp_path],
-            check=True,
-        )
-        with open(tmp_path, encoding="utf-8") as f:
-            return json.load(f)
-    finally:
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
 
 
 def _print_ergonomics_summary(erg):

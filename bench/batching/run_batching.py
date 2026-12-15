@@ -18,7 +18,6 @@ import re
 import queue
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -26,6 +25,7 @@ from concurrent.futures import ThreadPoolExecutor
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
 from mh.stats import bootstrap_ci  # noqa: E402
+from mh.ergonomics import load_ergonomics_report  # noqa: E402,F401  (re-exported for callers)
 
 ARMS = {
     "A": {"MANVI_HARNESS_BATCH_TOOL": "off"},
@@ -360,33 +360,6 @@ def analyze(rows, arms="ABC", comparisons=(("B", "A"), ("C", "A"), ("C", "B")), 
     return rep
 
 
-def load_ergonomics_report(ergonomics_cli=None, ergonomics_dir=None, ergonomics_json=None):
-    """Merge a precomputed ergonomics JSON report or invoke the unified ergonomics CLI.
-
-    Returns None when neither ergonomics_json nor ergonomics_cli is configured,
-    keeping existing output schemas backward compatible.
-    """
-    if ergonomics_json:
-        with open(ergonomics_json, encoding="utf-8") as f:
-            return json.load(f)
-    if not ergonomics_cli:
-        return None
-    if not ergonomics_dir:
-        raise ValueError("--ergonomics-dir is required when --ergonomics-cli is set")
-    with tempfile.NamedTemporaryFile(prefix="ergonomics-", suffix=".json", delete=False) as tmp:
-        tmp_path = tmp.name
-    try:
-        subprocess.run(
-            [ergonomics_cli, "analyze", "--input", ergonomics_dir, "--format", "manvi", "--json-out", tmp_path],
-            check=True,
-        )
-        with open(tmp_path, encoding="utf-8") as f:
-            return json.load(f)
-    finally:
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
-
-
 def cmd_analyze(a):
     rows = [json.loads(l) for l in open(os.path.join(a.out, "runs.jsonl"))]
     if a.max_rep is not None:
@@ -398,6 +371,7 @@ def cmd_analyze(a):
         ergonomics_cli=getattr(a, "ergonomics_cli", None),
         ergonomics_dir=getattr(a, "ergonomics_dir", None),
         ergonomics_json=getattr(a, "ergonomics_json", None),
+        timeout_s=getattr(a, "ergonomics_timeout", 600.0),
     )
     if erg is not None:
         rep["ergonomics"] = erg
@@ -429,6 +403,8 @@ def main():
     n.add_argument("--ergonomics-cli", help="optional path to unified ergonomics CLI binary")
     n.add_argument("--ergonomics-dir", help="raw transcript directory to score with --ergonomics-cli")
     n.add_argument("--ergonomics-json", help="optional precomputed ergonomics JSON report to merge")
+    n.add_argument("--ergonomics-timeout", type=float, default=600.0,
+                   help="wall-clock bound on --ergonomics-cli in seconds (default 600)")
     a = ap.parse_args()
     return {"run": cmd_run, "reparse": cmd_reparse, "analyze": cmd_analyze}[a.cmd](a)
 

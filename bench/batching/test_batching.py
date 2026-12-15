@@ -3,6 +3,7 @@ No network, no binary. Run: python3 bench/batching/test_batching.py"""
 import json
 import os
 import sys
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -365,6 +366,46 @@ class Pairing(unittest.TestCase):
             os.chmod(stub_cli, os.stat(stub_cli).st_mode | stat.S_IEXEC)
             got = rb.load_ergonomics_report(ergonomics_cli=stub_cli, ergonomics_dir=d)
             self.assertEqual(got["summary"]["tool_output_tokens"]["mean"], 120.0)
+
+    def test_ergonomics_hook_has_one_owner(self):
+        # compare.py and run_batching.py both delegate to mh.ergonomics.
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+        import compare
+        from mh import ergonomics
+        self.assertIs(rb.load_ergonomics_report, ergonomics.load_ergonomics_report)
+        self.assertIs(compare.load_ergonomics_report, ergonomics.load_ergonomics_report)
+
+    def test_ergonomics_cli_failures_are_errors_not_empty_reports(self):
+        import stat
+        import tempfile
+        from mh.ergonomics import ErgonomicsError
+
+        def stub(d, name, body):
+            p = os.path.join(d, name)
+            with open(p, "w", encoding="utf-8") as f:
+                f.write("#!" + sys.executable + "\nimport sys, time, json\n" + body)
+            os.chmod(p, os.stat(p).st_mode | stat.S_IEXEC)
+            return p
+
+        with tempfile.TemporaryDirectory() as d:
+            failing = stub(d, "erg-fail", "sys.stderr.write('boom'); sys.exit(3)\n")
+            with self.assertRaisesRegex(ErgonomicsError, "exited 3"):
+                rb.load_ergonomics_report(ergonomics_cli=failing, ergonomics_dir=d)
+            # Exit 0 but no report written: not an empty report.
+            silent = stub(d, "erg-silent", "sys.exit(0)\n")
+            with self.assertRaisesRegex(ErgonomicsError, "no readable JSON"):
+                rb.load_ergonomics_report(ergonomics_cli=silent, ergonomics_dir=d)
+            empty = stub(d, "erg-empty",
+                         "out = sys.argv[sys.argv.index('--json-out') + 1]\njson.dump({}, open(out, 'w'))\n")
+            with self.assertRaisesRegex(ErgonomicsError, "empty"):
+                rb.load_ergonomics_report(ergonomics_cli=empty, ergonomics_dir=d)
+            hung = stub(d, "erg-hung", "time.sleep(30)\n")
+            t0 = time.time()
+            with self.assertRaisesRegex(ErgonomicsError, "timed out"):
+                rb.load_ergonomics_report(ergonomics_cli=hung, ergonomics_dir=d, timeout_s=0.5)
+            self.assertLess(time.time() - t0, 10)
+            with self.assertRaises(ErgonomicsError):
+                rb.load_ergonomics_report(ergonomics_cli=failing, ergonomics_dir=None)
 
 
 if __name__ == "__main__":

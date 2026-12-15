@@ -52,8 +52,11 @@ type RunnerConfig struct {
 	Force            bool
 	ShareGPU         bool
 	AllowUncontained bool
-	Out              io.Writer
-	Notes            io.Writer
+	// Transcripts opts in to writing each episode's scrubbed raw NDJSON
+	// transcript under <outdir>/transcripts/ (--transcripts).
+	Transcripts bool
+	Out         io.Writer
+	Notes       io.Writer
 	// ProviderOverride, when non-nil, injects a deterministic provider (such as
 	// replay.Provider) for testing without contacting a live LLM endpoint.
 	ProviderOverride llm.Provider
@@ -291,14 +294,14 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 					continue
 				}
 			}
-			payload, epLog, epUsage, err := runOneEpisode(ctx, cfg, reg, task, rep, epSeed, maxSteps, allowUncontained, configMeta, protocol, runMeta)
+			payload, transcript, err := runOneEpisode(ctx, cfg, reg, task, rep, epSeed, maxSteps, allowUncontained, configMeta, protocol, runMeta)
 			if err != nil {
 				return RunResult{}, err
 			}
 			if _, err := WriteEpisode(outdir, task.Meta.Name, rep, payload); err != nil {
 				return RunResult{}, err
 			}
-			if _, err := WriteTranscript(outdir, task.Meta.Name, rep, payload.Model, epLog, epUsage); err != nil {
+			if _, err := writeEpisodeTranscript(cfg, outdir, task.Meta.Name, rep, payload.Model, transcript); err != nil {
 				return RunResult{}, err
 			}
 			written++
@@ -342,28 +345,28 @@ func runOneEpisode(
 	configMeta map[string]any,
 	protocol map[string]any,
 	runMeta map[string]any,
-) (EpisodePayload, *session.Log, llm.Usage, error) {
+) (EpisodePayload, *episodeTranscript, error) {
 	if epSeed != nil {
 		if err := reg.Set(flags.Human, flags.LLMLocalSeed, strconv.Itoa(*epSeed)); err != nil {
-			return EpisodePayload{}, nil, llm.Usage{}, fmt.Errorf("set repeat seed %d: %w", *epSeed, err)
+			return EpisodePayload{}, nil, fmt.Errorf("set repeat seed %d: %w", *epSeed, err)
 		}
 	}
 	if err := os.MkdirAll(cfg.WorkDir, 0o755); err != nil {
-		return EpisodePayload{}, nil, llm.Usage{}, err
+		return EpisodePayload{}, nil, err
 	}
 	epRoot, err := os.MkdirTemp(cfg.WorkDir, fmt.Sprintf("ep-%s-rep%d-*", task.Meta.Name, rep))
 	if err != nil {
-		return EpisodePayload{}, nil, llm.Usage{}, err
+		return EpisodePayload{}, nil, err
 	}
 	defer func() { _ = os.RemoveAll(epRoot) }()
 
 	sandboxDir := filepath.Join(epRoot, "sandbox")
 	privateTmpDir := filepath.Join(epRoot, "tmp")
 	if err := os.MkdirAll(privateTmpDir, 0o700); err != nil {
-		return EpisodePayload{}, nil, llm.Usage{}, err
+		return EpisodePayload{}, nil, err
 	}
 	if err := task.Materialise(sandboxDir); err != nil {
-		return EpisodePayload{}, nil, llm.Usage{}, err
+		return EpisodePayload{}, nil, err
 	}
 
 	containmentMode := devcouncil.ContainmentWorkspace
@@ -384,7 +387,7 @@ func runOneEpisode(
 		SubAgent:                 subRunner,
 	})
 	if err != nil {
-		return EpisodePayload{}, nil, llm.Usage{}, err
+		return EpisodePayload{}, nil, err
 	}
 	defer pipeline.Close()
 
@@ -395,11 +398,11 @@ func runOneEpisode(
 	if providerOverride == nil && strings.TrimSpace(cfg.ReplayDir) != "" {
 		fixturePath, fErr := resolveReplayFixturePath(cfg.ReplayDir, task.Meta.Name, rep)
 		if fErr != nil {
-			return EpisodePayload{}, nil, llm.Usage{}, fErr
+			return EpisodePayload{}, nil, fErr
 		}
 		rp, lErr := replay.Load(fixturePath)
 		if lErr != nil {
-			return EpisodePayload{}, nil, llm.Usage{}, lErr
+			return EpisodePayload{}, nil, lErr
 		}
 		providerOverride = rp
 	}
@@ -411,7 +414,7 @@ func runOneEpisode(
 		EffortCeilingOverride: cfg.EffortCeiling,
 	})
 	if err != nil {
-		return EpisodePayload{}, nil, llm.Usage{}, err
+		return EpisodePayload{}, nil, err
 	}
 
 	log := session.NewLog()
@@ -464,7 +467,7 @@ func runOneEpisode(
 		Tools:           surface.Tools,
 	})
 	if err != nil {
-		return EpisodePayload{}, nil, llm.Usage{}, err
+		return EpisodePayload{}, nil, err
 	}
 
 	started := time.Now()
@@ -535,7 +538,7 @@ func runOneEpisode(
 		VerifyOutput: verifyOutput,
 		VerifyRecord: verifyRecord,
 		Manvi:        tel,
-	}, log, outcome.Usage, nil
+	}, &episodeTranscript{log: log, usage: outcome.Usage, scrub: env.Scrubber.Clean}, nil
 }
 
 func buildBenchSystemPrompt(task Task, sandboxDir string) string {
