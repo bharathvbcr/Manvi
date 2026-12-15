@@ -457,7 +457,12 @@ func TestClaimContinuationAndQueuedDequeueObeyPressureAdmission(t *testing.T) {
 		t.Fatalf("claimContinuation should refuse with retryable E_BUSY, got %v", err)
 	}
 
-	// 2. Queued follow-up in awaitContinuation pauses the queue under pressure instead of dequeuing.
+	// 2. A queued follow-up under pressure is held, not paused: the queue stays
+	// as it was (no queue_action needed later) and admission is asked again on
+	// a bounded timer.
+	wasRecheck := managedPressureRecheck
+	managedPressureRecheck = 20 * time.Millisecond
+	t.Cleanup(func() { managedPressureRecheck = wasRecheck })
 	rc := &continueReceipt{digest: digest, turn: 2, queued: true, done: make(chan struct{})}
 	c.receipts["req-q1"] = rc
 	c.queued = append(c.queued, &continueRequest{id: "req-q1", message: msg, fromQueue: true, receipt: rc})
@@ -472,23 +477,30 @@ func TestClaimContinuationAndQueuedDequeueObeyPressureAdmission(t *testing.T) {
 	waitUntil(t, func() bool {
 		job.mu.Lock()
 		defer job.mu.Unlock()
-		return c.queuePaused && c.lastRefusal != nil && c.lastRefusal.Code == ErrBusy && len(c.queued) == 1
-	}, "awaitContinuation did not pause queued follow-up under pressure")
-
-	// 3. When pressure clears and queue is resumed, awaitContinuation dequeues and delivers it.
-	srv.send(t, `{"type":"pressure","level":1,"swap_hot":false}`)
-	waitUntil(t, func() bool {
-		lvl, _, _ := mg.PressureState()
-		return lvl == 1
-	}, "client did not observe pressure recovery")
-
-	if _, err := job.applyQueueAction("resume"); err != nil {
-		t.Fatalf("applyQueueAction(resume) failed: %v", err)
+		return c.parked && len(c.queued) == 1
+	}, "awaitContinuation did not hold the queued follow-up under pressure")
+	// Several re-checks pass under pressure; the item is still queued and the
+	// queue was never paused or marked refused.
+	time.Sleep(5 * managedPressureRecheck)
+	job.mu.Lock()
+	paused, refused, queued := c.queuePaused, c.lastRefusal, len(c.queued)
+	job.mu.Unlock()
+	if paused || refused != nil || queued != 1 {
+		t.Fatalf("under pressure: queuePaused=%v lastRefusal=%+v queued=%d, want held (false, nil, 1)", paused, refused, queued)
 	}
+	select {
+	case <-rc.done:
+		t.Fatal("queued follow-up was delivered while pressure refused admission")
+	default:
+	}
+
+	// 3. When pressure clears, the held follow-up drains on its own: no
+	// queue_action "resume".
+	srv.send(t, `{"type":"pressure","level":1,"swap_hot":false}`)
 	select {
 	case <-doneAwait:
 	case <-time.After(2 * time.Second):
-		t.Fatal("awaitContinuation did not resume and deliver queued follow-up after pressure cleared")
+		t.Fatal("awaitContinuation did not deliver the held follow-up after pressure cleared")
 	}
 	select {
 	case <-rc.done:
