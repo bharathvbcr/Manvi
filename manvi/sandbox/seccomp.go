@@ -21,7 +21,6 @@ const (
 	seccompDataOffsetNR      uint32 = 0
 	seccompDataOffsetArch    uint32 = 4
 	seccompDataOffsetArg0Lo  uint32 = 16
-	seccompDataOffsetArg0Hi  uint32 = 20
 	seccompRetAllow          uint32 = 0x7fff0000
 	seccompRetErrno          uint32 = 0x00050000
 	linuxEACCES              uint32 = 13
@@ -69,23 +68,19 @@ func BuildDenyUnixSocketBPF(goarch string) ([]byte, error) {
 	prog := []sockFilter{
 		// [0] A = seccomp_data.arch
 		{code: ldW, k: seccompDataOffsetArch},
-		// [1] if A == auditArch -> [2], else -> [9] (deny)
-		{code: jeqK, jt: 0, jf: 7, k: auditArch},
+		// [1] if A == auditArch -> [2], else -> [7] (deny)
+		{code: jeqK, jt: 0, jf: 5, k: auditArch},
 		// [2] A = seccomp_data.nr
 		{code: ldW, k: seccompDataOffsetNR},
-		// [3] if A == SYS_SOCKET -> [4], else -> [8] (allow)
-		{code: jeqK, jt: 0, jf: 4, k: sysSocket},
+		// [3] if A == SYS_SOCKET -> [4], else -> [6] (allow)
+		{code: jeqK, jt: 0, jf: 2, k: sysSocket},
 		// [4] A = low32(args[0]) (domain)
 		{code: ldW, k: seccompDataOffsetArg0Lo},
-		// [5] if A == AF_UNIX -> [6], else -> [8] (allow)
-		{code: jeqK, jt: 0, jf: 2, k: linuxAFUnix},
-		// [6] A = high32(args[0])
-		{code: ldW, k: seccompDataOffsetArg0Hi},
-		// [7] if A == 0 -> [9] (deny), else -> [8] (allow)
-		{code: jeqK, jt: 1, jf: 0, k: 0},
-		// [8] ALLOW
+		// [5] if A == AF_UNIX -> [7] (deny), else -> [6] (allow)
+		{code: jeqK, jt: 1, jf: 0, k: linuxAFUnix},
+		// [6] ALLOW
 		{code: retK, k: seccompRetAllow},
-		// [9] ERRNO(EACCES)
+		// [7] ERRNO(EACCES)
 		{code: retK, k: denyOp},
 	}
 
