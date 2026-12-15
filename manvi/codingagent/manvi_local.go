@@ -169,7 +169,7 @@ func (m *ManviSession) Initialize(ctx context.Context) error {
 	if maxSteps <= 0 {
 		maxSteps = defaultManviMaxSteps
 	}
-	loop, err := agent.NewLoop(agent.Config{
+	loop, err := agent.NewLoopContext(ctx, agent.Config{
 		Provider:       obs,
 		Model:          model,
 		MaxSteps:       maxSteps,
@@ -421,8 +421,17 @@ type manviObservingProvider struct {
 
 func (p *manviObservingProvider) Name() string { return p.inner.Name() }
 
+var (
+	_ llm.ContextCapabilityProvider  = (*manviObservingProvider)(nil)
+	_ llm.ContextTextOnlyToolHistory = (*manviObservingProvider)(nil)
+)
+
 func (p *manviObservingProvider) Capability(model string) (llm.Capability, bool) {
 	return p.inner.Capability(model)
+}
+
+func (p *manviObservingProvider) CapabilityContext(ctx context.Context, model string) (llm.Capability, bool) {
+	return llm.CapabilityFor(ctx, p.inner, model)
 }
 
 // RequiresTextOnlyToolHistory forwards llm.TextOnlyToolHistory to the wrapped
@@ -430,6 +439,12 @@ func (p *manviObservingProvider) Capability(model string) (llm.Capability, bool)
 // text, and the openaicompat text-fallback wire refuses native tool blocks.
 func (p *manviObservingProvider) RequiresTextOnlyToolHistory(model string) bool {
 	return llm.RequiresTextOnlyToolHistory(p.inner, model)
+}
+
+// RequiresTextOnlyToolHistoryContext forwards llm.ContextTextOnlyToolHistory
+// to the wrapped provider.
+func (p *manviObservingProvider) RequiresTextOnlyToolHistoryContext(ctx context.Context, model string) bool {
+	return llm.RequiresTextOnlyToolHistoryContext(ctx, p.inner, model)
 }
 
 // ProbeRuntimeContext forwards llm.RuntimeContextProber to the wrapped

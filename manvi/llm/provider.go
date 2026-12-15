@@ -389,6 +389,29 @@ type RuntimeContextProber interface {
 	ProbeRuntimeContext(ctx context.Context, model string) (int, bool)
 }
 
+// ContextCapabilityProvider is optionally implemented by a Provider whose
+// capability lookup may perform network discovery and should honour a
+// caller-supplied context.
+type ContextCapabilityProvider interface {
+	CapabilityContext(ctx context.Context, model string) (Capability, bool)
+}
+
+// CapabilityFor queries p's capability for model, honouring ctx when p
+// implements ContextCapabilityProvider and falling back to p.Capability
+// otherwise.
+func CapabilityFor(ctx context.Context, p Provider, model string) (Capability, bool) {
+	if p == nil {
+		return Capability{}, false
+	}
+	if cp, ok := p.(ContextCapabilityProvider); ok {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		return cp.CapabilityContext(ctx, model)
+	}
+	return p.Capability(model)
+}
+
 // Provider is one model backend behind the seam.
 type Provider interface {
 	// Name is the adapter's stable identifier, e.g. "anthropic" or "xai". It is

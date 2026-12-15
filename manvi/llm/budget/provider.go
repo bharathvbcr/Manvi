@@ -142,8 +142,22 @@ func (p *Provider) SettledCost(model string, u llm.Usage) (int64, bool) {
 	return 0, false
 }
 
+var (
+	_ llm.ContextCapabilityProvider  = (*Provider)(nil)
+	_ llm.ContextTextOnlyToolHistory = (*Provider)(nil)
+)
+
 func (p *Provider) Name() string                                   { return p.Inner.Name() }
 func (p *Provider) Capability(model string) (llm.Capability, bool) { return p.Inner.Capability(model) }
+
+// CapabilityContext forwards llm.ContextCapabilityProvider to the inner
+// provider, honouring ctx when supported.
+func (p *Provider) CapabilityContext(ctx context.Context, model string) (llm.Capability, bool) {
+	if p == nil || p.Inner == nil {
+		return llm.Capability{}, false
+	}
+	return llm.CapabilityFor(ctx, p.Inner, model)
+}
 
 // ReplayableOn forwards the inner provider's rule, so metering a provider never
 // changes which reasoning it is handed back.
@@ -159,6 +173,15 @@ func (p *Provider) ReplayableOn(fromModel, toModel string) bool {
 // lowers tool calls and results.
 func (p *Provider) RequiresTextOnlyToolHistory(model string) bool {
 	return llm.RequiresTextOnlyToolHistory(p.Inner, model)
+}
+
+// RequiresTextOnlyToolHistoryContext forwards llm.ContextTextOnlyToolHistory
+// to the inner provider.
+func (p *Provider) RequiresTextOnlyToolHistoryContext(ctx context.Context, model string) bool {
+	if p == nil {
+		return false
+	}
+	return llm.RequiresTextOnlyToolHistoryContext(ctx, p.Inner, model)
 }
 
 // ProbeRuntimeContext forwards llm.RuntimeContextProber to the inner provider.
