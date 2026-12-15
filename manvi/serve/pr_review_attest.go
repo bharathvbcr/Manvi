@@ -76,9 +76,13 @@ type PRReviewAttestation struct {
 	Redaction string `json:"redaction,omitempty" contract:"enum=dcredact|builtin"`
 	// Degraded is the result's degraded list, signed so a relay cannot drop
 	// the notice that part of the review ran with less than it asked for.
-	Degraded  []PRReviewDegradation `json:"degraded,omitempty"`
-	KeyID     string                `json:"key_id"`
-	Signature string                `json:"signature"`
+	Degraded []PRReviewDegradation `json:"degraded,omitempty"`
+	// LearningsPath and LearningsSHA256 record the repo-scoped review learnings
+	// file digest when `.devcouncil/review_learnings.yaml` was loaded.
+	LearningsPath   string `json:"learnings_path,omitempty"`
+	LearningsSHA256 string `json:"learnings_sha256,omitempty"`
+	KeyID           string `json:"key_id"`
+	Signature       string `json:"signature"`
 }
 
 // prGateDigest is the SHA-256 of a gate report's canonical encoding.
