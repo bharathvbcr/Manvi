@@ -752,4 +752,3 @@ func TestComparePyPoolsDisjointSeededManvibenchRepeatsWithoutWarnings(t *testing
 		t.Fatalf("expected zero protocol_drift, got %#v", drift)
 	}
 }
-
