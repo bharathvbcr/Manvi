@@ -17,7 +17,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
-	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
+	"github.com/bharathvbcr/Manvi/manvi/internal/childgroup"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
 	"github.com/bharathvbcr/Manvi/manvi/session"
@@ -82,7 +82,7 @@ func StartManvi(ctx context.Context, options Options) (*ManviSession, error) {
 		return nil, beforeStart(err)
 	}
 	// The worker is this harness binary re-executed, and the host resolves
-	// which binary that is (serve passes its own os.Executable). Nothing here
+	// which binary that is (serve passes the path of its own running binary). Nothing here
 	// guesses: a PATH lookup could start a different manvi than the one that
 	// validated the run, so an empty or relative Program is refused.
 	program := strings.TrimSpace(opts.Program)
@@ -578,7 +578,7 @@ func (m *ManviSession) launchTurn(loop *agent.Loop, turnID, prompt string) {
 		turnCtx := m.ctx
 		if m.options.OnChildPGID != nil {
 			cb := m.options.OnChildPGID
-			turnCtx = devcouncil.WithChildPGIDHooks(turnCtx,
+			turnCtx = childgroup.With(turnCtx,
 				func(pgid int) { cb(pgid, true) },
 				func(pgid int) { cb(pgid, false) },
 			)

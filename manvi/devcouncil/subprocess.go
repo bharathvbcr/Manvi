@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
+
+	"github.com/bharathvbcr/Manvi/manvi/internal/childgroup"
 )
 
 // procWaitDelay bounds how long a descendant may hold the stdio pipes after
@@ -27,41 +29,6 @@ const procWaitDelay = 5 * time.Second
 // bound for a tool call and fail when a change quietly adds one: a subprocess
 // is the dominant cost of most tools here and is invisible in a diff.
 var procSpawns atomic.Int64
-
-// ChildPGIDHooks receives process-group lifecycle notifications whenever
-// runProc starts or finishes a child subprocess group. Because runProc calls
-// proc.ConfigureGroup(cmd), the child leads its own process group (PGID ==
-// child PID on Unix). Hosts use these hooks to register and unregister active
-// child build/test PGIDs with memguard without removing per-command group
-// reaping.
-type ChildPGIDHooks struct {
-	OnStart func(pgid int)
-	OnExit  func(pgid int)
-}
-
-type childPGIDHooksKey struct{}
-
-// WithChildPGIDHooks attaches child process-group lifecycle hooks to ctx. They
-// are the only way to observe a child's group: there is no process-wide
-// fallback, so a run sees the children started under its own context and never
-// another session's.
-func WithChildPGIDHooks(ctx context.Context, onStart, onExit func(pgid int)) context.Context {
-	if onStart == nil && onExit == nil {
-		return ctx
-	}
-	return context.WithValue(ctx, childPGIDHooksKey{}, &ChildPGIDHooks{
-		OnStart: onStart,
-		OnExit:  onExit,
-	})
-}
-
-func childPGIDHooksFor(ctx context.Context) *ChildPGIDHooks {
-	if ctx == nil {
-		return nil
-	}
-	h, _ := ctx.Value(childPGIDHooksKey{}).(*ChildPGIDHooks)
-	return h
-}
 
 // procSpec is one child process this package runs.
 type procSpec struct {
@@ -187,7 +154,7 @@ func runProc(ctx context.Context, spec procSpec) procResult {
 	}
 	cmd.Stderr = stderr
 
-	hooks := childPGIDHooksFor(ctx)
+	hooks := childgroup.From(ctx)
 
 	var exitCode int
 	runErr, timedOut := proc.RunBounded(ctx, func() error {

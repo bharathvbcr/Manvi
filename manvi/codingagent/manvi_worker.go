@@ -184,7 +184,7 @@ func runManviWorker(parent context.Context, stdin io.Reader, stdout io.Writer, i
 	}
 
 	// Child PGIDs reach the host through Options.OnChildPGID below: the session
-	// wraps each turn's context with devcouncil.WithChildPGIDHooks, so only
+	// wraps each turn's context with childgroup.With, so only
 	// children started by this worker's turns are reported.
 
 	type scanLine struct {

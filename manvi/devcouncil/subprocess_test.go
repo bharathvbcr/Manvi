@@ -18,6 +18,7 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
+	"github.com/bharathvbcr/Manvi/manvi/internal/childgroup"
 )
 
 // writeScript puts an executable shell script at dir/name.
@@ -398,7 +399,7 @@ func TestRunProcChildPGIDHooksObserveDistinctPGIDAndReapGroup(t *testing.T) {
 
 	var mu sync.Mutex
 	var startedPGIDs, exitedPGIDs []int
-	ctx := WithChildPGIDHooks(context.Background(),
+	ctx := childgroup.With(context.Background(),
 		func(pgid int) {
 			mu.Lock()
 			startedPGIDs = append(startedPGIDs, pgid)
@@ -446,7 +447,7 @@ func TestRunProcChildPGIDHooksAreScopedToTheirContext(t *testing.T) {
 	dir := t.TempDir()
 	var mu sync.Mutex
 	var seen []int
-	observed := WithChildPGIDHooks(context.Background(), func(pgid int) {
+	observed := childgroup.With(context.Background(), func(pgid int) {
 		mu.Lock()
 		seen = append(seen, pgid)
 		mu.Unlock()
