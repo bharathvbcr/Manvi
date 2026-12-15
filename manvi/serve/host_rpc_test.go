@@ -537,10 +537,8 @@ func TestHostRPCBudgetAuthorityResetOnUnbindAndHello(t *testing.T) {
 
 func TestHostRPCDynamicRelayCreditAuthorizer(t *testing.T) {
 	// Isolate budget key discovery so no ambient key exists on disk.
-	tmpCfg := t.TempDir()
 	t.Setenv(BudgetKeyPathEnv, "")
-	t.Setenv("XDG_CONFIG_HOME", tmpCfg)
-	t.Setenv("HOME", tmpCfg)
+	isolateUserConfigDir(t)
 
 	hostRPC := NewHostRPC(false)
 	hostCreditAuth := NewHostRelayCreditAuthorizer(hostRPC, 2*time.Second)
