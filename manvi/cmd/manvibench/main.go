@@ -34,6 +34,7 @@ func runCLI(args []string) error {
 		resultsDir       string
 		workDir          string
 		provider         string
+		replayDir        string
 		model            string
 		configName       string
 		tag              string
@@ -55,7 +56,8 @@ func runCLI(args []string) error {
 	fs.StringVar(&tasksDir, "tasks-dir", "", "Path to bench/tasks/ (default: <bench-root>/tasks)")
 	fs.StringVar(&resultsDir, "results-dir", "", "Path to bench/results/ (default: <bench-root>/results)")
 	fs.StringVar(&workDir, "work-dir", "", "Working directory for episode sandboxes")
-	fs.StringVar(&provider, "provider", "", "LLM provider adapter (anthropic, gemini, xai, local, labs, bedrock)")
+	fs.StringVar(&provider, "provider", "", "LLM provider adapter (anthropic, gemini, xai, local, labs, bedrock, replay)")
+	fs.StringVar(&replayDir, "replay-dir", "", "Directory of per-task replay JSON fixtures (implies --provider replay)")
 	fs.StringVar(&model, "model", "", "Model ID to evaluate")
 	fs.StringVar(&configName, "config", "manvi", "Benchmark cell config name")
 	fs.StringVar(&tag, "tag", "", "Benchmark cell tag (default: UTC timestamp)")
@@ -110,6 +112,7 @@ func runCLI(args []string) error {
 		ResultsDir:       resultsDir,
 		WorkDir:          workDir,
 		Provider:         provider,
+		ReplayDir:        replayDir,
 		Model:            model,
 		ConfigName:       configName,
 		Tag:              tag,

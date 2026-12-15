@@ -15,9 +15,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from mh.stats import (aligned_interaction, bootstrap_ci,
                       bootstrap_coverage, capability_arms_detail,
                       ci_degeneracy, deltas_by_repeat, denominators_of,
-                      interaction, is_infra_failure, multiplicity_report,
-                      pass_counts_by_repeat, pearson_r, rates_of,
-                      role_of, sensitivity_rows, sidak_alpha, usable_rows)
+                      interaction, is_infra_failure, metric_means_by_repeat,
+                      multiplicity_report, pass_counts_by_repeat, pearson_r,
+                      rates_of, role_of, sensitivity_rows, sidak_alpha,
+                      usable_rows)
 from mh.pool import (arms_drift, contrast_conflicts, contrast_drift,
                      merge_conflicts, pooled_drift, protocol_drift, ragged_reps,
                      rep_denominators, reps_of, seed_conflicts, seed_reuse,
@@ -31,6 +32,9 @@ RESULTS = os.environ.get("MH_RESULTS") or os.path.join(HERE, "results")
 ABLATIONS = ("baseline", "no-envboot", "no-verifygate",
              "no-checklist", "no-loopbreak", "no-outcap", "no-groundfs",
              "no-nativetools")
+CELL_METRIC_KEYS = ("prompt_tokens", "output_tokens", "wall_s", "tool_errors")
+RELATIVE_METRIC_KEYS = ("prompt_tokens", "output_tokens", "wall_s")
+ABSOLUTE_METRIC_KEYS = ("tool_errors",)
 
 
 class CellMergeError(RuntimeError):
@@ -583,6 +587,54 @@ def _cell_estimate(rows, sensitivity=False):
     return rates, dens, ci
 
 
+def _cell_metric_estimates(rows):
+    """Per-repeat means and weighted 95% bootstrap CIs for non-pass metrics.
+
+    Each metric in CELL_METRIC_KEYS is summarised per usable episode within
+    each repeat and weighted by that repeat's usable episode count, matching
+    `_cell_estimate`. Missing or invalid values are stored as None (not NaN or
+    fabricated zeros) so legacy reports stay clean while enabled metric gates
+    fail closed.
+    """
+    out = {}
+    for metric in CELL_METRIC_KEYS:
+        try:
+            by_rep = metric_means_by_repeat(rows, metric)
+        except ValueError as e:
+            out[metric] = {
+                "n_repeats": 0,
+                "n_usable": 0,
+                "by_repeat": {},
+                "mean": None,
+                "lo": None,
+                "hi": None,
+                "error": str(e),
+            }
+            continue
+        if not by_rep:
+            out[metric] = {
+                "n_repeats": 0,
+                "n_usable": 0,
+                "by_repeat": {},
+                "mean": None,
+                "lo": None,
+                "hi": None,
+            }
+            continue
+        means = {rep: m for rep, (m, _n) in by_rep.items()}
+        weights = [n for _m, n in by_rep.values()]
+        ci = bootstrap_ci(list(means.values()), weights=weights)
+        out[metric] = {
+            "n_repeats": len(means),
+            "n_usable": sum(weights),
+            "by_repeat": means,
+            "mean": ci[0],
+            "lo": ci[1],
+            "hi": ci[2],
+        }
+    return out
+
+
 def _pair_weights(cell_denoms):
     """pair_weights(model, abl, reps) over these per-cell denominators."""
     def pair_weights(model, abl, reps):
@@ -708,7 +760,8 @@ def stats_report(runs, allow_drift=False, coverage_trials=5000,
     # reproduction contract. New findings go in new sections.
     report = {"cells": {}, "deltas": {}, "interaction": {}, "per_task": {},
               "stops": {}, "provenance": prov,
-              "interaction_paired": {}, "degenerate_intervals": {}}
+              "interaction_paired": {}, "degenerate_intervals": {},
+              "cell_metrics": {}}
 
     pooled = [k for k, v in prov.items() if v["pooled"]]
     if pooled:
@@ -783,6 +836,7 @@ def stats_report(runs, allow_drift=False, coverage_trials=5000,
             "rates": rates,
             "mean": ci[0], "lo": ci[1], "hi": ci[2],
         }
+        report["cell_metrics"][f"{model}|{cfg}"] = _cell_metric_estimates(cell["rows"])
         if n_unserved:
             unserved_cells[f"{model}|{cfg}"] = n_unserved
         why = ci_degeneracy(xs)
@@ -990,7 +1044,8 @@ def load_baseline(path):
     return doc
 
 
-def evaluate_regression_gate(report, baseline, max_drop=0.0, allow_drift=False):
+def evaluate_regression_gate(report, baseline, max_drop=0.0, allow_drift=False,
+                             metric_thresholds=None, wall_s_abs_tolerance=0.0):
     """Evaluate a compare.py report against a baseline report, failing closed.
 
     Every gated cell uses the per-cell pass rate and weighted bootstrap 95% CI
@@ -999,18 +1054,36 @@ def evaluate_regression_gate(report, baseline, max_drop=0.0, allow_drift=False):
     `max_drop` when its upper 95% CI bound sits strictly below
     `baseline_mean - max_drop` (i.e. `drop_ci_lo = baseline_mean - cur_hi > max_drop`).
 
+    When `metric_thresholds` is provided (mapping metric names from
+    `CELL_METRIC_KEYS` to non-negative maximum allowed increases), each enabled
+    metric is checked against `baseline['cell_metrics']` and
+    `report['cell_metrics']`:
+      - `prompt_tokens`, `output_tokens`, `wall_s`: relative fractional increase
+        (`cur_lo > base_mean * (1 + max_increase)`, or `cur_lo > 0` if `base_mean == 0`).
+      - `tool_errors`: absolute per-episode increase
+        (`cur_lo - base_mean > max_increase`).
+
     Fails closed when:
       - any cell has `n_unserved > 0` (distinct infrastructure refusal failure),
       - protocol drift is detected without `allow_drift` (either contrast drift
         within this run or baseline-vs-current cell protocol drift),
       - any current cell is missing from the baseline (or no cells were scored),
-      - any gated cell has a non-finite current or baseline estimate, or
-      - any gated cell regresses beyond `max_drop`.
+      - any gated cell has a non-finite current or baseline estimate,
+      - any enabled metric is missing from the baseline or unmeasurable in current, or
+      - any gated cell regresses beyond `max_drop` or any enabled metric threshold.
     """
     base_cells = baseline.get("cells") or {}
     base_prov = baseline.get("provenance") or {}
+    base_cell_metrics = baseline.get("cell_metrics")
     cur_cells = report.get("cells") or {}
     cur_prov = report.get("provenance") or {}
+    cur_cell_metrics = report.get("cell_metrics") or {}
+
+    active_thresholds = {}
+    for metric in CELL_METRIC_KEYS:
+        val = (metric_thresholds or {}).get(metric)
+        if val is not None:
+            active_thresholds[metric] = float(val)
 
     unserved = dict(report.get("unserved_cells") or {})
     contrast_drifts = list(report.get("contrast_drift") or [])
@@ -1018,6 +1091,9 @@ def evaluate_regression_gate(report, baseline, max_drop=0.0, allow_drift=False):
     missing_baseline = []
     unmeasurable = []
     regressed = []
+    missing_baseline_metrics = []
+    unmeasurable_metrics = []
+    regressed_metrics = []
     cell_results = {}
 
     eps = 1e-12
@@ -1073,19 +1149,128 @@ def evaluate_regression_gate(report, baseline, max_drop=0.0, allow_drift=False):
         drop_ci_lo = base_mean - cur_hi
         drop_ci_hi = base_mean - cur_lo
         threshold = base_mean - max_drop
-        is_regressed = bool(drop_ci_lo > max_drop + eps)
+        pass_regressed = bool(drop_ci_lo > max_drop + eps)
 
+        metric_verdicts = {}
+        any_metric_regressed = False
+        any_metric_missing = False
+        any_metric_unmeasurable = False
+        if active_thresholds:
+            base_m_map = (base_cell_metrics.get(key)
+                          if isinstance(base_cell_metrics, dict) else None)
+            cur_m_map = (cur_cell_metrics.get(key)
+                         if isinstance(cur_cell_metrics, dict) else None)
+            for metric, max_inc in active_thresholds.items():
+                mode = "relative" if metric in RELATIVE_METRIC_KEYS else "absolute"
+                bm = (base_m_map.get(metric)
+                      if isinstance(base_m_map, dict) else None)
+                cm = (cur_m_map.get(metric)
+                      if isinstance(cur_m_map, dict) else None)
+                b_mean = _finite_number(bm.get("mean")) if isinstance(bm, dict) else None
+                b_lo = _finite_number(bm.get("lo")) if isinstance(bm, dict) else None
+                b_hi = _finite_number(bm.get("hi")) if isinstance(bm, dict) else None
+                c_mean = _finite_number(cm.get("mean")) if isinstance(cm, dict) else None
+                c_lo = _finite_number(cm.get("lo")) if isinstance(cm, dict) else None
+                c_hi = _finite_number(cm.get("hi")) if isinstance(cm, dict) else None
+
+                if b_mean is None:
+                    any_metric_missing = True
+                    missing_baseline_metrics.append({"cell": key, "metric": metric})
+                    metric_verdicts[metric] = {
+                        "status": "missing_baseline_metric",
+                        "mode": mode,
+                        "regressed": False,
+                        "max_increase": max_inc,
+                        "baseline_mean": b_mean,
+                        "current_mean": c_mean,
+                        "current_lo": c_lo,
+                        "current_hi": c_hi,
+                    }
+                    continue
+                if c_mean is None or c_lo is None or c_hi is None:
+                    any_metric_unmeasurable = True
+                    unmeasurable_metrics.append({"cell": key, "metric": metric})
+                    metric_verdicts[metric] = {
+                        "status": "unmeasurable",
+                        "mode": mode,
+                        "regressed": False,
+                        "max_increase": max_inc,
+                        "baseline_mean": b_mean,
+                        "baseline_lo": b_lo,
+                        "baseline_hi": b_hi,
+                        "current_mean": c_mean,
+                        "current_lo": c_lo,
+                        "current_hi": c_hi,
+                    }
+                    continue
+
+                inc = c_mean - b_mean
+                inc_ci_lo = c_lo - b_mean
+                inc_ci_hi = c_hi - b_mean
+                if mode == "relative":
+                    m_threshold = b_mean * (1.0 + max_inc)
+                    if metric == "wall_s" and wall_s_abs_tolerance > 0.0:
+                        m_threshold = max(m_threshold, b_mean + wall_s_abs_tolerance)
+                    if b_mean == 0.0:
+                        rel_inc = 0.0 if c_mean == 0.0 else None
+                        rel_inc_ci_lo = 0.0 if c_lo == 0.0 else None
+                        m_regressed = bool(c_lo > m_threshold + eps)
+                    else:
+                        rel_inc = inc / b_mean
+                        rel_inc_ci_lo = inc_ci_lo / b_mean
+                        m_regressed = bool(c_lo > m_threshold + eps)
+                else:
+                    m_threshold = b_mean + max_inc
+                    rel_inc = None
+                    rel_inc_ci_lo = None
+                    m_regressed = bool(inc_ci_lo > max_inc + eps)
+
+                if n_unserved > 0:
+                    m_status = "unserved"
+                elif m_regressed:
+                    m_status = "regressed"
+                    any_metric_regressed = True
+                    regressed_metrics.append({"cell": key, "metric": metric})
+                else:
+                    m_status = "pass"
+
+                metric_verdicts[metric] = {
+                    "status": m_status,
+                    "mode": mode,
+                    "regressed": m_regressed,
+                    "baseline_mean": b_mean,
+                    "baseline_lo": b_lo,
+                    "baseline_hi": b_hi,
+                    "current_mean": c_mean,
+                    "current_lo": c_lo,
+                    "current_hi": c_hi,
+                    "increase": inc,
+                    "increase_ci_lo": inc_ci_lo,
+                    "increase_ci_hi": inc_ci_hi,
+                    "relative_increase": rel_inc,
+                    "relative_increase_ci_lo": rel_inc_ci_lo,
+                    "max_increase": max_inc,
+                    "threshold": m_threshold,
+                }
+
+        is_regressed = pass_regressed or any_metric_regressed
         if n_unserved > 0:
             status = "unserved"
         elif is_regressed:
             status = "regressed"
-            regressed.append(key)
+            if pass_regressed:
+                regressed.append(key)
+        elif any_metric_missing:
+            status = "missing_baseline_metric"
+        elif any_metric_unmeasurable:
+            status = "unmeasurable"
         else:
             status = "pass"
 
-        cell_results[key] = {
+        entry = {
             "status": status,
             "regressed": is_regressed,
+            "pass_rate_regressed": pass_regressed,
             "baseline_mean": base_mean,
             "baseline_lo": base_lo,
             "baseline_hi": base_hi,
@@ -1101,6 +1286,9 @@ def evaluate_regression_gate(report, baseline, max_drop=0.0, allow_drift=False):
             "n_unserved": n_unserved,
             "protocol_drift": cell_drift,
         }
+        if metric_verdicts:
+            entry["metrics"] = metric_verdicts
+        cell_results[key] = entry
 
     has_drift = bool(contrast_drifts or baseline_drifts)
     failure_reasons = []
@@ -1114,12 +1302,19 @@ def evaluate_regression_gate(report, baseline, max_drop=0.0, allow_drift=False):
         failure_reasons.append("missing_baseline_cells")
     if unmeasurable:
         failure_reasons.append("unmeasurable_cells")
+    if missing_baseline_metrics:
+        failure_reasons.append("missing_baseline_metrics")
+    if unmeasurable_metrics:
+        failure_reasons.append("unmeasurable_metrics")
     if regressed:
         failure_reasons.append("regression")
+    if regressed_metrics:
+        failure_reasons.append("metric_regression")
 
     return {
         "passed": len(failure_reasons) == 0,
         "max_drop": float(max_drop),
+        "metric_thresholds": active_thresholds,
         "allow_drift": bool(allow_drift),
         "failure_reasons": failure_reasons,
         "unserved_cells": unserved,
@@ -1131,8 +1326,21 @@ def evaluate_regression_gate(report, baseline, max_drop=0.0, allow_drift=False):
         "missing_baseline_cells": missing_baseline,
         "unmeasurable_cells": unmeasurable,
         "regressed_cells": regressed,
+        "missing_baseline_metrics": missing_baseline_metrics,
+        "unmeasurable_metrics": unmeasurable_metrics,
+        "regressed_metrics": regressed_metrics,
         "cells": cell_results,
     }
+
+
+def _fmt_metric_val(metric, val):
+    if val is None:
+        return "n/a"
+    if metric in ("prompt_tokens", "output_tokens"):
+        return f"{val:,.1f}"
+    if metric == "wall_s":
+        return f"{val:.2f}s"
+    return f"{val:.3f}"
 
 
 def _print_regression_gate(gate):
@@ -1150,6 +1358,20 @@ def _print_regression_gate(gate):
         drop_s = (f"{100 * c['drop']:+6.1f}%"
                   if c.get("drop") is not None else "    n/a")
         print(f"{key:<46} {base_s:>6} {curr_s:<24} {drop_s:>7}  {c['status'].upper()}")
+        for metric, m in (c.get("metrics") or {}).items():
+            mb = _fmt_metric_val(metric, m.get("baseline_mean"))
+            if m.get("current_mean") is not None and m.get("current_lo") is not None:
+                mc = (f"{_fmt_metric_val(metric, m['current_mean'])} "
+                      f"[{_fmt_metric_val(metric, m['current_lo'])}, "
+                      f"{_fmt_metric_val(metric, m['current_hi'])}]")
+            else:
+                mc = "n/a"
+            if m.get("mode") == "relative":
+                lim = f"+{100 * m['max_increase']:.1f}%"
+            else:
+                lim = f"+{m['max_increase']:.3f}"
+            print(f"    metric {metric:<16} base={mb:<10} curr={mc:<32} "
+                  f"limit={lim:<8} {m['status'].upper()}")
     if gate["unserved_cells"]:
         total = sum(gate["unserved_cells"].values())
         print(f"\n  INFRASTRUCTURE FAILURE: {total} unserved episode(s) across "
@@ -1169,8 +1391,20 @@ def _print_regression_gate(gate):
     if gate["unmeasurable_cells"]:
         print("\n  UNMEASURABLE CELLS: "
               + ", ".join(gate["unmeasurable_cells"]))
+    if gate.get("missing_baseline_metrics"):
+        print("\n  MISSING BASELINE METRICS: "
+              + ", ".join(f"{x['cell']}:{x['metric']}"
+                          for x in gate["missing_baseline_metrics"]))
+    if gate.get("unmeasurable_metrics"):
+        print("\n  UNMEASURABLE METRICS: "
+              + ", ".join(f"{x['cell']}:{x['metric']}"
+                          for x in gate["unmeasurable_metrics"]))
     if gate["regressed_cells"]:
         print("\n  REGRESSED CELLS: " + ", ".join(gate["regressed_cells"]))
+    if gate.get("regressed_metrics"):
+        print("\n  REGRESSED METRICS: "
+              + ", ".join(f"{x['cell']}:{x['metric']}"
+                          for x in gate["regressed_metrics"]))
     verdict = "PASS" if gate["passed"] else f"FAIL ({', '.join(gate['failure_reasons'])})"
     print(f"\n  verdict: {verdict}")
 
@@ -1236,14 +1470,51 @@ def main():
                     help="maximum allowed pass-rate drop (fraction in [0.0, 1.0], "
                          "default 0.0) before a statistically confirmed drop fails "
                          "the regression gate.")
+    ap.add_argument("--max-prompt-tokens-increase", type=float, default=None,
+                    metavar="FLOAT",
+                    help="maximum allowed relative fractional increase in mean "
+                         "prompt_tokens per episode (>= 0.0, e.g. 0.15 for +15%%).")
+    ap.add_argument("--max-output-tokens-increase", type=float, default=None,
+                    metavar="FLOAT",
+                    help="maximum allowed relative fractional increase in mean "
+                         "output_tokens per episode (>= 0.0, e.g. 0.15 for +15%%).")
+    ap.add_argument("--max-wall-s-increase", type=float, default=None,
+                    metavar="FLOAT",
+                    help="maximum allowed relative fractional increase in mean "
+                         "wall_s per episode (>= 0.0, e.g. 0.25 for +25%%).")
+    ap.add_argument("--max-wall-s-abs", type=float, default=0.0,
+                    metavar="FLOAT",
+                    help="minimum absolute wall_s increase tolerance in seconds "
+                         "(>= 0.0, default 0.0) applied as a floor alongside "
+                         "--max-wall-s-increase for fast sub-second replay runs.")
+    ap.add_argument("--max-tool-errors-increase", type=float, default=None,
+                    metavar="FLOAT",
+                    help="maximum allowed absolute increase in mean tool_errors "
+                         "per episode (>= 0.0, e.g. 0.0 or 0.1).")
     ap.add_argument("--fail-on-regression", action="store_true",
                     help="exit 1 when the regression gate fails (confirmed drop "
-                         "beyond --max-drop, n_unserved > 0, protocol drift "
-                         "without --allow-drift, missing baseline cells, or empty "
+                         "beyond --max-drop, metric increase beyond configured "
+                         "thresholds, n_unserved > 0, protocol drift without "
+                         "--allow-drift, missing baseline cells/metrics, or empty "
                          "results). Requires --baseline.")
     args = ap.parse_args()
     if not math.isfinite(args.max_drop) or not (0.0 <= args.max_drop <= 1.0):
         print("--max-drop must be a finite number in [0.0, 1.0]", file=sys.stderr)
+        raise SystemExit(2)
+    metric_thresholds = {}
+    for flag, metric, val in (
+        ("--max-prompt-tokens-increase", "prompt_tokens", args.max_prompt_tokens_increase),
+        ("--max-output-tokens-increase", "output_tokens", args.max_output_tokens_increase),
+        ("--max-wall-s-increase", "wall_s", args.max_wall_s_increase),
+        ("--max-tool-errors-increase", "tool_errors", args.max_tool_errors_increase),
+    ):
+        if val is not None:
+            if not math.isfinite(val) or val < 0.0:
+                print(f"{flag} must be a finite number >= 0.0", file=sys.stderr)
+                raise SystemExit(2)
+            metric_thresholds[metric] = val
+    if not math.isfinite(args.max_wall_s_abs) or args.max_wall_s_abs < 0.0:
+        print("--max-wall-s-abs must be a finite number >= 0.0", file=sys.stderr)
         raise SystemExit(2)
     if args.fail_on_regression and not args.baseline:
         print("--fail-on-regression requires --baseline <path>", file=sys.stderr)
@@ -1330,7 +1601,9 @@ def main():
     if baseline is not None:
         gate = evaluate_regression_gate(
             report, baseline, max_drop=args.max_drop,
-            allow_drift=args.allow_drift)
+            allow_drift=args.allow_drift,
+            metric_thresholds=metric_thresholds,
+            wall_s_abs_tolerance=args.max_wall_s_abs)
         report["regression_gate"] = gate
         _print_regression_gate(gate)
     if args.json_out:

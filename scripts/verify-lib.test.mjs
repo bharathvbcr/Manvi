@@ -467,7 +467,7 @@ test("the pinned values are real versions, and node and rust match verify.yml an
 test("every job that runs verify.sh runs the log guards, and the long jobs are bounded", () => {
   const jobs = WORKFLOW.slice(WORKFLOW.indexOf("\njobs:\n")).split(/^  (?=[a-z-]+:\n)/m).filter((j) => /^[a-z-]+:\n/.test(j));
   const names = jobs.map((j) => j.split(":")[0]);
-  assert.deepEqual(names.sort(), ["consumer-compat", "deep", "devcouncil-main-compat", "gate", "windows"]);
+  assert.deepEqual(names.sort(), ["bench-live", "consumer-compat", "deep", "devcouncil-main-compat", "gate", "windows"]);
   for (const job of jobs) {
     const name = job.split(":")[0];
     if (/\.\/verify\.sh/.test(job)) {
@@ -476,6 +476,13 @@ test("every job that runs verify.sh runs the log guards, and the long jobs are b
     }
     assert.match(job, /timeout-minutes: \d+/, `${name} has no timeout`);
   }
+  const benchLive = jobs.find((j) => j.startsWith("bench-live:"));
+  assert.ok(benchLive, "bench-live job missing");
+  assert.match(benchLive, /github\.event_name == 'schedule'/);
+  assert.match(benchLive, /github\.event_name == 'workflow_dispatch'/);
+  assert.match(benchLive, /github\.ref == 'refs\/heads\/main'/);
+  assert.doesNotMatch(benchLive, /pull_request/);
+  assert.match(benchLive, /bench-live-gate-report/);
 });
 
 test("every job hands its leg to verify.sh and to the guard, and a deep job runs the leg that owns its mode", () => {
