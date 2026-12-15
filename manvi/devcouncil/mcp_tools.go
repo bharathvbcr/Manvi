@@ -16,6 +16,7 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/Manvi/manvi/internal/hygiene"
+	"github.com/bharathvbcr/Manvi/manvi/internal/schemaval"
 	"github.com/bharathvbcr/Manvi/manvi/mcp"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
@@ -35,7 +36,7 @@ func (r *Registry) mcpTools() []tools.Tool {
 		{
 			Schema: schema("mcp_call_tool",
 				"Call a tool on an external MCP 2.0 server or Open Plugin over stateless JSON-RPC.",
-				`{"type":"object","properties":{"server_name":{"type":"string","description":"target MCP server name"},"tool_name":{"type":"string","description":"tool name to invoke"},"arguments":{"type":"object","description":"tool arguments object"}},"required":["server_name","tool_name","arguments"],"additionalProperties":false}`),
+				`{"type":"object","properties":{"server_name":{"type":"string","description":"target MCP server name"},"tool_name":{"type":"string","description":"tool name to invoke"},"arguments":{"type":["object","string"],"description":"tool arguments object (optional; defaults to {})"}},"required":["server_name","tool_name"],"additionalProperties":false}`),
 			Group:      tools.GroupMCP,
 			ThirdParty: true,
 			Handler:    r.mcpCallTool,
@@ -712,6 +713,50 @@ func (r *Registry) gateMCPAccess(ctx context.Context, verb, target string) (poli
 	return decision, nil
 }
 
+// decodeMCPCallArguments decodes the arguments field of mcp_call_tool.
+// Omitted or empty arguments default to an empty JSON object ({}). A single
+// layer of stringified JSON object (e.g. "{\"k\":\"v\"}") is unwrapped and
+// strictly decoded; null, double-encoded strings, arrays, primitives, and
+// malformed or duplicate-key JSON are rejected.
+func decodeMCPCallArguments(raw json.RawMessage) (map[string]any, error) {
+	rawArgs := bytes.TrimSpace(raw)
+	if len(rawArgs) == 0 {
+		return map[string]any{}, nil
+	}
+	if bytes.Equal(rawArgs, []byte("null")) {
+		return nil, errors.New("arguments must be a JSON object, not null")
+	}
+	if rawArgs[0] == '"' {
+		var inner string
+		if err := json.Unmarshal(rawArgs, &inner); err != nil {
+			return nil, fmt.Errorf("bad arguments: %w", err)
+		}
+		innerTrimmed := strings.TrimSpace(inner)
+		if innerTrimmed == "" {
+			return nil, errors.New("arguments must be a JSON object")
+		}
+		if innerTrimmed == "null" {
+			return nil, errors.New("arguments must be a JSON object, not null")
+		}
+		if innerTrimmed[0] != '{' {
+			return nil, errors.New("arguments must be a JSON object")
+		}
+		rawArgs = []byte(innerTrimmed)
+	}
+	if rawArgs[0] != '{' {
+		return nil, errors.New("arguments must be a JSON object")
+	}
+	val, err := schemaval.DecodeStrictJSONValue(rawArgs)
+	if err != nil {
+		return nil, fmt.Errorf("bad arguments: %w", err)
+	}
+	toolArgs, ok := val.(map[string]any)
+	if !ok || toolArgs == nil {
+		return nil, errors.New("arguments must be a JSON object")
+	}
+	return toolArgs, nil
+}
+
 func (r *Registry) mcpCallTool(ctx context.Context, call tools.Call) tools.Result {
 	var args struct {
 		ServerName string          `json:"server_name"`
@@ -734,22 +779,9 @@ func (r *Registry) mcpCallTool(ctx context.Context, call tools.Call) tools.Resul
 		return tools.Errorf("%v", err)
 	}
 
-	rawArgs := bytes.TrimSpace(args.Arguments)
-	if len(rawArgs) == 0 {
-		return tools.Errorf("arguments is required and must be a JSON object")
-	}
-	if bytes.Equal(rawArgs, []byte("null")) {
-		return tools.Errorf("arguments must be a JSON object, not null")
-	}
-	if rawArgs[0] != '{' {
-		return tools.Errorf("arguments must be a JSON object")
-	}
-	var toolArgs map[string]any
-	if err := json.Unmarshal(rawArgs, &toolArgs); err != nil {
-		return tools.Errorf("bad arguments: %v", err)
-	}
-	if toolArgs == nil {
-		return tools.Errorf("arguments must be a JSON object")
+	toolArgs, err := decodeMCPCallArguments(args.Arguments)
+	if err != nil {
+		return tools.Errorf("%v", err)
 	}
 
 	mgr := r.getMCPManager()
@@ -770,8 +802,8 @@ func (r *Registry) mcpCallTool(ctx context.Context, call tools.Call) tools.Resul
 		inputSchema = cached.InputSchema
 	}
 	if len(inputSchema) > 0 {
-		if err := mcp.ValidateToolArguments(inputSchema, toolArgs); err != nil {
-			return tools.Errorf("invalid arguments for %s/%s: %v", args.ServerName, args.ToolName, err)
+		if err := mcp.ValidateToolArgumentsFor(args.ServerName, args.ToolName, inputSchema, toolArgs); err != nil {
+			return tools.Errorf("%s", err.Error())
 		}
 	}
 

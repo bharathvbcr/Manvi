@@ -5,9 +5,10 @@ import (
 	"testing"
 )
 
-// Integer bounds in a schema are decoded as float64. A bound beyond the int
-// range must saturate rather than wrap, so a huge upper bound never refuses
-// and a huge lower bound always refuses.
+// Valid integer bounds (including large int64 bounds) are enforced by the
+// shared jsonschema/v6 engine, while invalid schema bounds (negative or
+// non-integral minLength/maxLength/minItems) fail compilation and degrade
+// safely without blocking tool calls.
 func TestSchemaIntegerBoundsBeyondIntRange(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -23,14 +24,14 @@ func TestSchemaIntegerBoundsBeyondIntRange(t *testing.T) {
 		{"minLength int64 max refuses", `{"type":"string","minLength":9223372036854775807}`, "abc", false},
 		{"minItems 1e300 refuses", `{"type":"array","minItems":1e300}`, []any{"x"}, false},
 		{"minItems int64 max refuses", `{"type":"array","minItems":9223372036854775807}`, []any{"x"}, false},
-		{"maxLength -1e300 refuses", `{"type":"string","maxLength":-1e300}`, "", false},
-		{"minLength -1e300 accepts", `{"type":"string","minLength":-1e300}`, "", true},
+		{"negative maxLength uncompilable degrades safely", `{"type":"string","maxLength":-1}`, "", true},
+		{"negative minLength uncompilable degrades safely", `{"type":"string","minLength":-1}`, "", true},
 		{"small maxLength refuses", `{"type":"string","maxLength":2}`, "abc", false},
 		{"small maxLength accepts", `{"type":"string","maxLength":3}`, "abc", true},
 		{"small minItems refuses", `{"type":"array","minItems":2}`, []any{"x"}, false},
 		{"small minItems accepts", `{"type":"array","minItems":1}`, []any{"x"}, true},
-		{"non-integral maxLength ignored", `{"type":"string","maxLength":1.5}`, "abc", true},
-		{"non-integral minItems ignored", `{"type":"array","minItems":2.5}`, []any{"x"}, true},
+		{"non-integral maxLength uncompilable degrades safely", `{"type":"string","maxLength":1.5}`, "abc", true},
+		{"non-integral minItems uncompilable degrades safely", `{"type":"array","minItems":2.5}`, []any{"x"}, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -43,19 +44,5 @@ func TestSchemaIntegerBoundsBeyondIntRange(t *testing.T) {
 				t.Fatalf("expected refusal, got nil")
 			}
 		})
-	}
-}
-
-func TestAsJSONIntSaturates(t *testing.T) {
-	const maxInt = int(^uint(0) >> 1)
-	const minInt = -maxInt - 1
-	if got, ok := asJSONInt(1e300); !ok || got != maxInt {
-		t.Fatalf("asJSONInt(1e300) = %d, %v; want %d, true", got, ok, maxInt)
-	}
-	if got, ok := asJSONInt(-1e300); !ok || got != minInt {
-		t.Fatalf("asJSONInt(-1e300) = %d, %v; want %d, true", got, ok, minInt)
-	}
-	if got, ok := asJSONInt(float64(42)); !ok || got != 42 {
-		t.Fatalf("asJSONInt(42) = %d, %v", got, ok)
 	}
 }
