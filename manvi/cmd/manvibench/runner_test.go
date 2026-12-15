@@ -166,6 +166,18 @@ func TestEndToEndManvibenchBinsearchAndComparePy(t *testing.T) {
 	if _, err := os.Stat(summaryPath); err != nil {
 		t.Fatalf("missing summary.json: %v", err)
 	}
+	// Verify raw NDJSON transcript was persisted for offline ergonomics re-scoring.
+	transcriptPath := filepath.Join(res.OutDir, "transcripts", "binsearch.rep0.ndjson")
+	transcriptRaw, err := os.ReadFile(transcriptPath)
+	if err != nil {
+		t.Fatalf("missing raw transcript %s: %v", transcriptPath, err)
+	}
+	transcriptText := string(transcriptRaw)
+	for _, wantKind := range []string{`"kind":"session.start"`, `"kind":"tool.start"`, `"kind":"tool.result"`, `"kind":"turn.usage"`} {
+		if !strings.Contains(transcriptText, wantKind) {
+			t.Errorf("transcript %s missing %s:\n%s", transcriptPath, wantKind, transcriptText)
+		}
+	}
 	entries, err := os.ReadDir(res.OutDir)
 	if err != nil {
 		t.Fatal(err)
