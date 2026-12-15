@@ -35,6 +35,8 @@ func runCLI(args []string) error {
 		workDir          string
 		provider         string
 		model            string
+		baseURL          string
+		localRuntime     string
 		configName       string
 		tag              string
 		tasksCSV         string
@@ -57,6 +59,8 @@ func runCLI(args []string) error {
 	fs.StringVar(&workDir, "work-dir", "", "Working directory for episode sandboxes")
 	fs.StringVar(&provider, "provider", "", "LLM provider adapter (anthropic, gemini, xai, local, labs, bedrock)")
 	fs.StringVar(&model, "model", "", "Model ID to evaluate")
+	fs.StringVar(&baseURL, "base-url", "", "Local OpenAI-compatible server base URL (e.g. http://127.0.0.1:8000/v1)")
+	fs.StringVar(&localRuntime, "runtime", "auto", "Local server runtime (auto, ollama, vllm, lm-studio)")
 	fs.StringVar(&configName, "config", "manvi", "Benchmark cell config name")
 	fs.StringVar(&tag, "tag", "", "Benchmark cell tag (default: UTC timestamp)")
 	fs.StringVar(&tasksCSV, "tasks", "", "Comma-separated subset of task names (default: all 19 tasks)")
@@ -111,6 +115,8 @@ func runCLI(args []string) error {
 		WorkDir:          workDir,
 		Provider:         provider,
 		Model:            model,
+		BaseURL:          baseURL,
+		Runtime:          localRuntime,
 		ConfigName:       configName,
 		Tag:              tag,
 		Tasks:            taskNames,
