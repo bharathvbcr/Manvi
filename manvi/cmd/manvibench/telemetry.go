@@ -57,27 +57,28 @@ type SubAgentTelemetry struct {
 
 // LoopTelemetry captures internal agent.Outcome diagnostic counters.
 type LoopTelemetry struct {
-	Denied              int    `json:"denied"`
-	Qualified           int    `json:"qualified"`
-	Repeated            int    `json:"repeated"`
-	Stalled             int    `json:"stalled"`
-	NoProgressSteps     int    `json:"no_progress_steps"`
-	BudgetSpent         int    `json:"budget_spent"`
-	TruncatedBySteps    bool   `json:"truncated_by_steps"`
-	TruncatedByTokens   bool   `json:"truncated_by_tokens"`
-	FinalTruncated      bool   `json:"final_truncated"`
-	FinalEmpty          bool   `json:"final_empty"`
-	ContextOverflowed   bool   `json:"context_overflowed"`
-	Malformed           int    `json:"malformed"`
-	MalformedExhausted  bool   `json:"malformed_exhausted"`
-	ToolSurfaceNarrowed bool   `json:"tool_surface_narrowed"`
-	Mutated             bool   `json:"mutated"`
-	WroteCount          int    `json:"wrote_count"`
-	Bounces             int    `json:"bounces"`
-	BouncesExhausted    bool   `json:"bounces_exhausted"`
-	SensorVerdict       string `json:"sensor_verdict"`
-	ToolActivations     int    `json:"tool_activations"`
-	ToolDeactivations   int    `json:"tool_deactivations"`
+	Denied              int            `json:"denied"`
+	Qualified           int            `json:"qualified"`
+	Repeated            int            `json:"repeated"`
+	Stalled             int            `json:"stalled"`
+	NoProgressSteps     int            `json:"no_progress_steps"`
+	BudgetSpent         int            `json:"budget_spent"`
+	TruncatedBySteps    bool           `json:"truncated_by_steps"`
+	TruncatedByTokens   bool           `json:"truncated_by_tokens"`
+	FinalTruncated      bool           `json:"final_truncated"`
+	FinalEmpty          bool           `json:"final_empty"`
+	ContextOverflowed   bool           `json:"context_overflowed"`
+	Malformed           int            `json:"malformed"`
+	MalformedExhausted  bool           `json:"malformed_exhausted"`
+	ToolSurfaceNarrowed bool           `json:"tool_surface_narrowed"`
+	Mutated             bool           `json:"mutated"`
+	WroteCount          int            `json:"wrote_count"`
+	Bounces             int            `json:"bounces"`
+	BouncesExhausted    bool           `json:"bounces_exhausted"`
+	SensorVerdict       string         `json:"sensor_verdict"`
+	GateFindings        map[string]int `json:"gate_findings,omitempty"`
+	ToolActivations     int            `json:"tool_activations"`
+	ToolDeactivations   int            `json:"tool_deactivations"`
 }
 
 // ManviTelemetry is the complete white-box Go telemetry block recorded in
@@ -251,6 +252,16 @@ func CollectTelemetry(
 				tel.Loop.ToolActivations++
 			case session.ToolDeactivated:
 				tel.Loop.ToolDeactivations++
+			case session.VerifyReport:
+				var vr session.VerifyReportData
+				if err := json.Unmarshal(ev.Data, &vr); err == nil && len(vr.GateFindings) > 0 {
+					if tel.Loop.GateFindings == nil {
+						tel.Loop.GateFindings = map[string]int{}
+					}
+					for gate, count := range vr.GateFindings {
+						tel.Loop.GateFindings[gate] += count
+					}
+				}
 			case session.ToolResult:
 				var r session.ToolResultData
 				if err := json.Unmarshal(ev.Data, &r); err == nil && r.IsError {

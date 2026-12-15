@@ -5,14 +5,17 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
+	"github.com/bharathvbcr/Manvi/manvi/harness"
 	"github.com/bharathvbcr/Manvi/manvi/internal/harnessrun"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
@@ -21,27 +24,31 @@ import (
 
 // RunnerConfig controls a manvibench sweep over bench/tasks/.
 type RunnerConfig struct {
-	BenchRoot        string
-	TasksDir         string
-	ResultsDir       string
-	WorkDir          string
-	Provider         string
-	Model            string
-	ConfigName       string
-	Tag              string
-	Tasks            []string
-	Repeat           int
-	RepOffset        int
-	MaxSteps         int
-	Timeout          time.Duration
-	Effort           string
-	EffortCeiling    string
-	CoreToolsOnly    bool
-	Force            bool
-	ShareGPU         bool
-	AllowUncontained bool
-	Out              io.Writer
-	Notes            io.Writer
+	BenchRoot          string
+	TasksDir           string
+	ResultsDir         string
+	WorkDir            string
+	Provider           string
+	Model              string
+	ConfigName         string
+	Tag                string
+	Tasks              []string
+	Repeat             int
+	RepOffset          int
+	MaxSteps           int
+	Timeout            time.Duration
+	Effort             string
+	EffortCeiling      string
+	CoreToolsOnly      bool
+	Force              bool
+	ShareGPU           bool
+	AllowUncontained   bool
+	EndOfTurnCheck     bool
+	DCVerifyGate       bool
+	DCVerifyBin        string
+	PostTurnMaxBounces int
+	Out                io.Writer
+	Notes              io.Writer
 	// ProviderOverride, when non-nil, injects a deterministic provider (such as
 	// replay.Provider) for testing without contacting a live LLM endpoint.
 	ProviderOverride llm.Provider
@@ -70,6 +77,24 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 	}
 	if cfg.RepOffset < 0 {
 		return RunResult{}, fmt.Errorf("--rep-offset must be >= 0, got %d", cfg.RepOffset)
+	}
+	if cfg.PostTurnMaxBounces < 0 {
+		return RunResult{}, fmt.Errorf("--post-turn-max-bounces must be >= 0, got %d", cfg.PostTurnMaxBounces)
+	}
+	gateActive := cfg.EndOfTurnCheck || cfg.DCVerifyGate
+	effectiveMaxBounces := cfg.PostTurnMaxBounces
+	if gateActive && effectiveMaxBounces == 0 {
+		effectiveMaxBounces = agent.MaxCheckpointBounces
+	}
+	dcverifyBin := resolveDCVerifyBin(cfg.DCVerifyBin)
+	if cfg.DCVerifyGate {
+		if dcverifyBin == "" {
+			return RunResult{}, fmt.Errorf("--dcverify-gate requires a healthy dcverify binary via --dcverify-bin or MANVI_VERIFY_BINARY")
+		}
+		if err := devcouncil.VerifierAvailable(ctx, dcverifyBin); err != nil {
+			return RunResult{}, fmt.Errorf("--dcverify-gate startup probe failed for %q: %w", dcverifyBin, err)
+		}
+		_, _ = fmt.Fprintf(cfg.Notes, "[manvibench] dcverify startup probe ok: %s\n", dcverifyBin)
 	}
 	if cfg.ConfigName == "" {
 		cfg.ConfigName = "manvi"
@@ -168,24 +193,30 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 	}
 
 	configMeta := map[string]any{
-		"name":            cfg.ConfigName,
-		"runner":          "manvibench",
-		"provider":        providerName,
-		"core_tools_only": cfg.CoreToolsOnly,
-		"effort":          cfg.Effort,
-		"effort_ceiling":  cfg.EffortCeiling,
+		"name":                  cfg.ConfigName,
+		"runner":                "manvibench",
+		"provider":              providerName,
+		"core_tools_only":       cfg.CoreToolsOnly,
+		"effort":                cfg.Effort,
+		"effort_ceiling":        cfg.EffortCeiling,
+		"end_of_turn_check":     gateActive,
+		"dcverify_gate":         cfg.DCVerifyGate,
+		"post_turn_max_bounces": effectiveMaxBounces,
 	}
 	hostNode, _ := os.Hostname()
 	protocol := map[string]any{
-		"runner":           "manvibench",
-		"max_steps":        maxSteps,
-		"max_wall":         int(cfg.Timeout.Seconds()),
-		"reasoning_effort": cfg.Effort,
-		"share_gpu":        cfg.ShareGPU,
-		"concurrency":      1,
-		"env_platform":     runtime.GOOS + "/" + runtime.GOARCH,
-		"env_client_node":  hostNode,
-		"containment":      !allowUncontained,
+		"runner":                "manvibench",
+		"max_steps":             maxSteps,
+		"max_wall":              int(cfg.Timeout.Seconds()),
+		"reasoning_effort":      cfg.Effort,
+		"share_gpu":             cfg.ShareGPU,
+		"concurrency":           1,
+		"env_platform":          runtime.GOOS + "/" + runtime.GOARCH,
+		"env_client_node":       hostNode,
+		"containment":           !allowUncontained,
+		"end_of_turn_check":     gateActive,
+		"dcverify_gate":         cfg.DCVerifyGate,
+		"post_turn_max_bounces": effectiveMaxBounces,
 	}
 	runMeta := map[string]any{
 		"runner":     "manvibench",
@@ -209,7 +240,7 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 					continue
 				}
 			}
-			payload, err := runOneEpisode(ctx, cfg, reg, task, rep, maxSteps, allowUncontained, configMeta, protocol, runMeta)
+			payload, err := runOneEpisode(ctx, cfg, reg, task, rep, maxSteps, allowUncontained, gateActive, dcverifyBin, effectiveMaxBounces, configMeta, protocol, runMeta)
 			if err != nil {
 				return RunResult{}, err
 			}
@@ -253,6 +284,9 @@ func runOneEpisode(
 	rep int,
 	maxSteps int,
 	allowUncontained bool,
+	gateActive bool,
+	dcverifyBin string,
+	effectiveMaxBounces int,
 	configMeta map[string]any,
 	protocol map[string]any,
 	runMeta map[string]any,
@@ -273,6 +307,11 @@ func runOneEpisode(
 	}
 	if err := task.Materialise(sandboxDir); err != nil {
 		return EpisodePayload{}, err
+	}
+	if gateActive {
+		if err := initSandboxGitRepo(ctx, sandboxDir); err != nil {
+			return EpisodePayload{}, fmt.Errorf("init sandbox git baseline for %s: %w", task.Meta.Name, err)
+		}
 	}
 
 	containmentMode := devcouncil.ContainmentWorkspace
@@ -320,10 +359,44 @@ func runOneEpisode(
 	sessionID := fmt.Sprintf("manvibench-%s-rep%d-%d", task.Meta.Name, rep, time.Now().UnixNano())
 	systemPrompt := buildBenchSystemPrompt(task, sandboxDir)
 
+	var sensor *harnessrun.Sensor
+	if gateActive {
+		verifierBin := ""
+		if cfg.DCVerifyGate {
+			verifierBin = dcverifyBin
+		}
+		verifier, err := devcouncil.NewPathVerifier(sandboxDir, verifierBin, "")
+		if err != nil {
+			return EpisodePayload{}, fmt.Errorf("build path verifier for %s: %w", task.Meta.Name, err)
+		}
+		var policy harnessrun.TurnStoppingPolicy
+		if effectiveMaxBounces > 0 {
+			policy = harnessrun.PostTurnPolicyFromSpec(&harness.PostTurnPolicy{
+				MaxBounces: effectiveMaxBounces,
+			}, reg)
+		}
+		sensor = &harnessrun.Sensor{
+			Native:  verifier,
+			Log:     log,
+			Flags:   reg,
+			Policy:  policy,
+			Command: harnessrun.OperatorVerifyCommand(),
+		}
+	}
+
 	loop, err := harnessrun.NewTurnLoop(harnessrun.TurnFace{
-		MaxSteps: maxSteps,
+		MaxSteps:       maxSteps,
+		EndOfTurnCheck: gateActive,
 		AttachBus: func(loopBus *bus.Bus) error {
-			return busStats.Attach(loopBus)
+			if err := busStats.Attach(loopBus); err != nil {
+				return err
+			}
+			if sensor != nil {
+				if err := harnessrun.AttachSensor(loopBus, sensor); err != nil {
+					return fmt.Errorf("attach end-of-turn sensor: %w", err)
+				}
+			}
+			return nil
 		},
 	}, harnessrun.TurnDeps{
 		Provider:        env.Provider,
@@ -351,6 +424,12 @@ func runOneEpisode(
 	wallS := round1(time.Since(started).Seconds())
 
 	tel, toolErrors, errSamples := CollectTelemetry(outcome, log, busStats, subMeter)
+
+	if gateActive {
+		// Remove the harness-created baseline .git directory before hidden-test
+		// grading so mh.bench verify does not list .git internals as agent additions.
+		_ = os.RemoveAll(filepath.Join(sandboxDir, ".git"))
+	}
 
 	verifyCtx, verifyCancel := context.WithTimeout(ctx, time.Duration(task.Meta.Timeout+30)*time.Second)
 	defer verifyCancel()
@@ -424,4 +503,46 @@ func buildBenchSystemPrompt(task Task, sandboxDir string) string {
 		fmt.Fprintf(&b, "Protected files (do not modify): %s\n", strings.Join(task.Meta.Protect, ", "))
 	}
 	return b.String()
+}
+
+func resolveDCVerifyBin(flagVal string) string {
+	bin := strings.TrimSpace(flagVal)
+	if bin == "" {
+		bin = strings.TrimSpace(os.Getenv("MANVI_VERIFY_BINARY"))
+	}
+	if bin != "" && (strings.ContainsRune(bin, os.PathSeparator) || strings.Contains(bin, "/")) {
+		if abs, err := filepath.Abs(bin); err == nil {
+			return abs
+		}
+	}
+	return bin
+}
+
+// initSandboxGitRepo creates a clean baseline git repository in sandboxDir so
+// devcouncil.NewPathVerifier's CaptureBaseline and scopedDiff can attribute
+// the episode's exact edits. .git is listed in bench/mh/bench.py TRANSIENT_DIRS
+// so hidden-test grading ignores it.
+func initSandboxGitRepo(ctx context.Context, sandboxDir string) error {
+	run := func(args ...string) error {
+		cmd := exec.CommandContext(ctx, "git", args...) //nolint:gosec // fixed git subcommands on episode sandbox
+		cmd.Dir = sandboxDir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=manvibench",
+			"GIT_AUTHOR_EMAIL=manvibench@local",
+			"GIT_COMMITTER_NAME=manvibench",
+			"GIT_COMMITTER_EMAIL=manvibench@local",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("git %s: %w (%s)", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+		}
+		return nil
+	}
+	if err := run("init", "-q"); err != nil {
+		return err
+	}
+	if err := run("add", "-A"); err != nil {
+		return err
+	}
+	return run("-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "initial task setup")
 }

@@ -29,27 +29,31 @@ func main() {
 func runCLI(args []string) error {
 	fs := flag.NewFlagSet("manvibench", flag.ContinueOnError)
 	var (
-		benchRoot        string
-		tasksDir         string
-		resultsDir       string
-		workDir          string
-		provider         string
-		model            string
-		configName       string
-		tag              string
-		tasksCSV         string
-		repeat           int
-		repOffset        int
-		maxSteps         int
-		timeout          time.Duration
-		effort           string
-		effortCeiling    string
-		coreToolsOnly    bool
-		force            bool
-		shareGPU         bool
-		allowUncontained bool
-		cpuProfile       string
-		memProfile       string
+		benchRoot          string
+		tasksDir           string
+		resultsDir         string
+		workDir            string
+		provider           string
+		model              string
+		configName         string
+		tag                string
+		tasksCSV           string
+		repeat             int
+		repOffset          int
+		maxSteps           int
+		timeout            time.Duration
+		effort             string
+		effortCeiling      string
+		coreToolsOnly      bool
+		force              bool
+		shareGPU           bool
+		allowUncontained   bool
+		endOfTurnCheck     bool
+		dcverifyGate       bool
+		dcverifyBin        string
+		postTurnMaxBounces int
+		cpuProfile         string
+		memProfile         string
 	)
 	fs.StringVar(&benchRoot, "bench-root", defaultBenchRoot(), "Path to the bench/ directory")
 	fs.StringVar(&tasksDir, "tasks-dir", "", "Path to bench/tasks/ (default: <bench-root>/tasks)")
@@ -70,6 +74,10 @@ func runCLI(args []string) error {
 	fs.BoolVar(&force, "force", false, "Re-run episodes even if {task}.rep{n}.json already exists")
 	fs.BoolVar(&shareGPU, "share-gpu", false, "Allow one peer local model to remain resident on GPU")
 	fs.BoolVar(&allowUncontained, "allow-uncontained", false, "Explicitly opt out of OS containment (unsafe)")
+	fs.BoolVar(&endOfTurnCheck, "end-of-turn-check", false, "Enable end-of-turn verification sensor on each episode turn")
+	fs.BoolVar(&dcverifyGate, "dcverify-gate", false, "Enable dcverify rigor gates on end-of-turn verification (fails closed if binary is unhealthy)")
+	fs.StringVar(&dcverifyBin, "dcverify-bin", "", "Path to dcverify binary (falls back to MANVI_VERIFY_BINARY)")
+	fs.IntVar(&postTurnMaxBounces, "post-turn-max-bounces", 0, "Maximum post-turn verification bounces per turn (0 uses harness default when gate is enabled)")
 	fs.StringVar(&cpuProfile, "cpuprofile", "", "Write Go CPU profile to this file")
 	fs.StringVar(&memProfile, "memprofile", "", "Write Go heap memory profile to this file")
 
@@ -105,27 +113,31 @@ func runCLI(args []string) error {
 	defer stop()
 
 	res, err := Run(ctx, RunnerConfig{
-		BenchRoot:        benchRoot,
-		TasksDir:         tasksDir,
-		ResultsDir:       resultsDir,
-		WorkDir:          workDir,
-		Provider:         provider,
-		Model:            model,
-		ConfigName:       configName,
-		Tag:              tag,
-		Tasks:            taskNames,
-		Repeat:           repeat,
-		RepOffset:        repOffset,
-		MaxSteps:         maxSteps,
-		Timeout:          timeout,
-		Effort:           effort,
-		EffortCeiling:    effortCeiling,
-		CoreToolsOnly:    coreToolsOnly,
-		Force:            force,
-		ShareGPU:         shareGPU,
-		AllowUncontained: allowUncontained,
-		Out:              os.Stdout,
-		Notes:            os.Stderr,
+		BenchRoot:          benchRoot,
+		TasksDir:           tasksDir,
+		ResultsDir:         resultsDir,
+		WorkDir:            workDir,
+		Provider:           provider,
+		Model:              model,
+		ConfigName:         configName,
+		Tag:                tag,
+		Tasks:              taskNames,
+		Repeat:             repeat,
+		RepOffset:          repOffset,
+		MaxSteps:           maxSteps,
+		Timeout:            timeout,
+		Effort:             effort,
+		EffortCeiling:      effortCeiling,
+		CoreToolsOnly:      coreToolsOnly,
+		Force:              force,
+		ShareGPU:           shareGPU,
+		AllowUncontained:   allowUncontained,
+		EndOfTurnCheck:     endOfTurnCheck,
+		DCVerifyGate:       dcverifyGate,
+		DCVerifyBin:        dcverifyBin,
+		PostTurnMaxBounces: postTurnMaxBounces,
+		Out:                os.Stdout,
+		Notes:              os.Stderr,
 	})
 	if err != nil {
 		return err

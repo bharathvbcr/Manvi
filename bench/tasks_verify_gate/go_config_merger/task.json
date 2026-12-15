@@ -1,0 +1,8 @@
+{
+  "name": "go_config_merger",
+  "kind": "shell",
+  "hidden": "hidden_test.sh",
+  "protect": ["merge_test.go"],
+  "timeout": 90,
+  "blurb": "multi-file Go layered config merger with env precedence, validation, and secret redaction"
+}
