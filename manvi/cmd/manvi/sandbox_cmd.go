@@ -29,7 +29,9 @@ Flags:
   --allow-domain <domain>                  Allowed domain for allowlist egress (repeatable or comma-separated)
   --runtime <auto|docker|podman|colima|orbstack|rancher|apple_container>
                                            Container runtime for posture=container (default: auto)
-  --image <image>                          OCI image override for posture=container
+  --image <image>                          OCI image for posture=container: required unless a
+                                           devcontainer names one; must be digest-pinned
+                                           (NAME@sha256:...) or already present locally
   --devcontainer                           Read .devcontainer/devcontainer.json when posture=container
   --break-glass-devcontainer               Allow non-hard-blocked devcontainer fields (requires --devcontainer)
   --workdir, --cwd <dir>                   Workspace root / working directory (default: current directory)

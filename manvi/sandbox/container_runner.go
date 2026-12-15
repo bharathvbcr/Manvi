@@ -19,10 +19,6 @@ import (
 )
 
 const (
-	// DefaultContainerImage is the baseline OCI image used when PostureContainer
-	// is requested without an explicit image or devcontainer.json image.
-	DefaultContainerImage = "ubuntu:24.04"
-
 	// Default resource ceilings matching Waylode's Tier 2 container invariants.
 	defaultContainerMemoryMiB = 2048
 	defaultContainerCPUs      = 2.0
@@ -37,11 +33,17 @@ var ErrNoContainerRuntime = errors.New("sandbox: no supported OCI container runt
 
 var ephemeralEnvFileSeq atomic.Uint64
 
-// outerContainerMarkerPresent reports whether container marker files exist on
-// the host filesystem. Replaced only in tests.
+// outerContainerMarkers are the files an OCI runtime writes at the root of a
+// container's filesystem. They are absolute paths at /, so no file a checked-out
+// workspace contains can be one of them (a workspace rooted at / is not a
+// workspace).
+var outerContainerMarkers = []string{"/.dockerenv", "/run/.containerenv"}
+
+// outerContainerMarkerPresent reports whether a container marker file exists as
+// a regular file at the filesystem root. Replaced only in tests.
 var outerContainerMarkerPresent = func() bool {
-	for _, marker := range []string{"/.dockerenv", "/run/.containerenv"} {
-		if _, err := os.Stat(marker); err == nil {
+	for _, marker := range outerContainerMarkers {
+		if info, err := os.Lstat(marker); err == nil && info.Mode().IsRegular() {
 			return true
 		}
 	}
@@ -49,8 +51,15 @@ var outerContainerMarkerPresent = func() bool {
 }
 
 // DetectOuterContainer reports whether this process is already running inside a
-// verified outer container boundary (matching codingagent/claude.go).
+// verified outer container boundary. A caller that gets true skips its own
+// wrapper, so the answer must not be one the process environment or the
+// workspace can produce on its own: it is true only when a runtime-written
+// marker exists at the filesystem root. The WAYLODE_* variables then say which
+// kind of boundary it is; by themselves they establish nothing.
 func DetectOuterContainer() (SandboxOwner, bool) {
+	if !outerContainerMarkerPresent() {
+		return OwnerNone, false
+	}
 	switch SandboxOwner(strings.TrimSpace(os.Getenv("WAYLODE_SANDBOX_OWNER"))) {
 	case OwnerOCIContainer:
 		return OwnerOCIContainer, true
@@ -65,11 +74,38 @@ func DetectOuterContainer() (SandboxOwner, bool) {
 		}
 		return OwnerOCIContainer, true
 	}
-	if outerContainerMarkerPresent() {
-		return OwnerOCIContainer, true
-	}
-	return OwnerNone, false
+	return OwnerOCIContainer, true
 }
+
+// imageDigestPinned reports whether image names its content by a sha256 digest
+// (NAME@sha256:<64 hex>), so pulling it cannot fetch something else.
+func imageDigestPinned(image string) bool {
+	_, digest, ok := strings.Cut(image, "@sha256:")
+	if !ok || len(digest) != 64 {
+		return false
+	}
+	for _, r := range digest {
+		if (r < '0' || r > '9') && (r < 'a' || r > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// pullNeverSupported reports whether kind's CLI is docker- or podman-compatible
+// and accepts `run --pull=never`.
+func pullNeverSupported(kind ContainerRuntimeKind) bool {
+	switch kind {
+	case RuntimeDocker, RuntimeColima, RuntimeOrbstack, RuntimeRancher, RuntimePodman:
+		return true
+	}
+	return false
+}
+
+// errNoContainerImage refuses a container launch that names no image: no
+// default image is ever pulled on the caller's behalf.
+var errNoContainerImage = errors.New("sandbox: container isolation requires an explicit image, " +
+	"digest-pinned (NAME@sha256:...) or already present locally; no default image is pulled")
 
 // CurrentIsolationPosture returns the active containment posture of the current
 // process so monotonic containment (CanSpawnChild) can prevent contained or
@@ -526,7 +562,7 @@ func buildContainerRunArgsForOS(kind ContainerRuntimeKind, spec ContainerSpec, e
 	}
 	image := strings.TrimSpace(spec.Image)
 	if image == "" {
-		image = DefaultContainerImage
+		return nil, errNoContainerImage
 	}
 	if err := ValidateContainerImage(image); err != nil {
 		return nil, err
@@ -627,6 +663,11 @@ func buildContainerRunArgsForOS(kind ContainerRuntimeKind, spec ContainerSpec, e
 		args = append(args, "--env-file", envFilePath)
 	}
 
+	// An image that is not pinned by digest runs only from the local store: a
+	// mutable tag is never resolved against a registry here.
+	if !imageDigestPinned(image) && pullNeverSupported(kind) {
+		args = append(args, "--pull=never")
+	}
 	args = append(args, image)
 	args = append(args, argv...)
 
@@ -718,9 +759,30 @@ func WrapContainerCommand(ctx context.Context, spec ContainerSpec, argv []string
 		}
 	}
 
+	spec.Image = strings.TrimSpace(spec.Image)
+	if spec.Image == "" {
+		return nil, errNoContainerImage
+	}
+	if err := ValidateContainerImage(spec.Image); err != nil {
+		return nil, err
+	}
+
 	probe, err := ResolveAvailableContainerRuntime(ctx, spec.Runtime)
 	if err != nil {
 		return nil, err
+	}
+	if !imageDigestPinned(spec.Image) {
+		inspectCtx, cancel := context.WithTimeout(ctx, probeCommandTimeout)
+		_, inspectErr, inspectRunErr := containerExecRunner(inspectCtx, probe.Binary, []string{"image", "inspect", spec.Image})
+		cancel()
+		if inspectRunErr != nil {
+			detail := inspectRunErr.Error()
+			if inspectErr != "" {
+				detail = inspectErr
+			}
+			return nil, fmt.Errorf("sandbox: image %q is not digest-pinned and is not present locally (%s); "+
+				"pull it yourself or pin it as NAME@sha256:<digest>", spec.Image, detail)
+		}
 	}
 
 	envEntries := collectContainerEnv(spec.Env, devEnv, spec.ProxyAddr)

@@ -366,8 +366,24 @@ func TestDetectOuterContainerAndCurrentIsolationPosture(t *testing.T) {
 		t.Fatalf("CurrentIsolationPosture() = %q, want %q", got, PostureContained)
 	}
 
+	// The environment alone never establishes an outer container: a caller that
+	// believed it would skip its own wrapper.
 	t.Setenv("WAYLODE_ISOLATION_POSTURE", string(PostureContainer))
 	t.Setenv("WAYLODE_CONTAINER_RUNTIME", string(RuntimeAppleContainer))
+	if owner, ok := DetectOuterContainer(); ok || owner != OwnerNone {
+		t.Fatalf("environment alone was taken as an outer container: (%q, %v)", owner, ok)
+	}
+	for _, owner := range []string{string(OwnerOCIContainer), string(OwnerAppleMicroVM), string(OwnerRemoteContainer)} {
+		t.Setenv("WAYLODE_SANDBOX_OWNER", owner)
+		if got, ok := DetectOuterContainer(); ok {
+			t.Fatalf("WAYLODE_SANDBOX_OWNER=%s alone was taken as an outer container (%q)", owner, got)
+		}
+	}
+	t.Setenv("WAYLODE_SANDBOX_OWNER", "")
+
+	// With the runtime's own marker at the filesystem root, the environment
+	// names the kind of boundary.
+	outerContainerMarkerPresent = func() bool { return true }
 	if owner, ok := DetectOuterContainer(); !ok || owner != OwnerAppleMicroVM {
 		t.Fatalf("expected OwnerAppleMicroVM, got (%q, %v)", owner, ok)
 	}
@@ -397,5 +413,104 @@ func TestIsolationPolicyJSONWireCompatibility(t *testing.T) {
 	// EnforcedByProxy must stay omitted from JSON (`json:"-"`).
 	if strings.Contains(string(raw), "EnforcedByProxy") || strings.Contains(string(raw), "enforced_by_proxy") {
 		t.Fatalf("EnforcedByProxy leaked into JSON: %s", string(raw))
+	}
+}
+
+// A .dockerenv or run/.containerenv inside the workspace (the process's working
+// directory) is not the runtime's marker at the filesystem root.
+func TestDetectOuterContainerIgnoresWorkspaceMarkerFiles(t *testing.T) {
+	for _, m := range outerContainerMarkers {
+		if _, err := os.Lstat(m); err == nil {
+			t.Skipf("this host is inside a container (%s exists)", m)
+		}
+	}
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, ".dockerenv"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(ws, "run"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "run", ".containerenv"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(ws)
+	t.Setenv("WAYLODE_SANDBOX_OWNER", string(OwnerOCIContainer))
+	t.Setenv("WAYLODE_ISOLATION_POSTURE", string(PostureContainer))
+	if owner, ok := DetectOuterContainer(); ok {
+		t.Fatalf("workspace marker files plus environment were taken as an outer container (%q)", owner)
+	}
+}
+
+func TestContainerImageMustBeExplicitAndPinnedOrLocal(t *testing.T) {
+	ws := t.TempDir()
+	spec := ContainerSpec{WorktreeRoot: ws, Egress: EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true}}
+	if _, err := buildContainerRunArgsForOS(RuntimeDocker, spec, "", []string{"true"}, "linux"); !errors.Is(err, errNoContainerImage) {
+		t.Fatalf("an empty image was not refused: %v", err)
+	}
+
+	tagged := spec
+	tagged.Image = "alpine:3.20"
+	args, err := buildContainerRunArgsForOS(RuntimeDocker, tagged, "", []string{"true"}, "linux")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(args, "--pull=never") || slices.Index(args, "--pull=never") > slices.Index(args, "alpine:3.20") {
+		t.Fatalf("a tag-only image may be pulled: %v", args)
+	}
+
+	pinned := spec
+	pinned.Image = "alpine@sha256:" + strings.Repeat("ab", 32)
+	args, err = buildContainerRunArgsForOS(RuntimeDocker, pinned, "", []string{"true"}, "linux")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(args, "--pull=never") {
+		t.Fatalf("a digest-pinned image was barred from pulling: %v", args)
+	}
+
+	oldRunner := containerExecRunner
+	t.Cleanup(func() { containerExecRunner = oldRunner })
+	var inspected []string
+	present := false
+	containerExecRunner = func(_ context.Context, binary string, a []string) (string, string, error) {
+		if binary != "docker" {
+			return "", "not found", errors.New("not found")
+		}
+		if len(a) > 1 && a[0] == "image" && a[1] == "inspect" {
+			inspected = append(inspected, a[2])
+			if present {
+				return "[]", "", nil
+			}
+			return "", "No such image", errors.New("exit status 1")
+		}
+		return "27.0.0", "", nil
+	}
+	for _, s := range []ContainerSpec{spec} {
+		s.Runtime = RuntimeDocker
+		if _, err := WrapContainerCommand(context.Background(), s, []string{"true"}); !errors.Is(err, errNoContainerImage) {
+			t.Fatalf("WrapContainerCommand with no image: %v", err)
+		}
+	}
+	tagged.Runtime = RuntimeDocker
+	if _, err := WrapContainerCommand(context.Background(), tagged, []string{"true"}); err == nil || !strings.Contains(err.Error(), "not present locally") {
+		t.Fatalf("an absent tag-only image was not refused: %v", err)
+	}
+	present = true
+	w, err := WrapContainerCommand(context.Background(), tagged, []string{"true"})
+	if err != nil {
+		t.Fatalf("a locally present image was refused: %v", err)
+	}
+	_ = w.Close()
+	pinned.Runtime = RuntimeDocker
+	present = false
+	inspected = nil
+	w, err = WrapContainerCommand(context.Background(), pinned, []string{"true"})
+	if err != nil {
+		t.Fatalf("a digest-pinned image was refused: %v", err)
+	}
+	_ = w.Close()
+	if len(inspected) != 0 {
+		t.Fatalf("a digest-pinned image was probed locally: %v", inspected)
 	}
 }
