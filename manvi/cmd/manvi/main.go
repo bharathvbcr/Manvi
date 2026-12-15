@@ -356,13 +356,13 @@ func run(out, notes io.Writer, args []string) error {
 	// answered here, before any of them runs, from their lines in the usage text.
 	if len(args) > 1 && helpRequested(args[1:]) {
 		switch args[0] {
-		case "run", "reflect", "serve", "acp", "use", "global", "flags":
+		case "run", "reflect", "serve", "acp", "use", "global", "flags", "sandbox":
 		case "tools":
 			// Its stdout is parsed by hosts, so anything but --json is refused
 			// with nothing written (TestAdvB25ToolsRefusesLookAlikeAndFormVariants);
 			// the refusal names the usage.
 		default:
-			if lines := commandUsage(args[0]); lines != "" {
+			if lines := clidocs.FormatCommandUsage(args[0]); lines != "" {
 				_, err := fmt.Fprint(out, "usage:\n"+lines)
 				return err
 			}
@@ -375,10 +375,6 @@ func run(out, notes io.Writer, args []string) error {
 	// half-configured harness which binary it just ran must still get an
 	// answer.
 	if len(args) > 0 && (args[0] == "--version" || args[0] == "version") {
-		if wantsHelp(args[1:]) {
-			_, err := fmt.Fprintln(out, subcommandHelp["version"])
-			return err
-		}
 		v, err := parseVersionArgs(args[1:])
 		if err != nil {
 			return err
@@ -400,19 +396,6 @@ func run(out, notes io.Writer, args []string) error {
 	if len(args) > 0 && args[0] == localWorkerCommand {
 		return runLocalWorker(os.Stdin, out)
 	}
-
-	// Subcommands that do not parse -h/--help themselves get clean, read-only
-	// usage output before configuration loading or repository scaffolding.
-	// Subcommands with their own help handling (run, serve, reflect, use,
-	// global) and `tools` (whose strict contract refuses every unknown flag)
-	// are intentionally not intercepted here.
-	if len(args) > 1 && wantsHelp(args[1:]) {
-		if text, ok := subcommandHelp[args[0]]; ok {
-			_, err := fmt.Fprintln(out, text)
-			return err
-		}
-	}
-
 	// A setting that no longer applies must not look like a setting that did.
 	// This harness was called devharness until it was named manvi, and every
 	// variable it reads was renamed with it; an environment still exporting the
@@ -605,42 +588,6 @@ func flagValue(args []string, name string) string {
 	return ""
 }
 
-// wantsHelp reports whether a subcommand's argument list asks for help with -h
-// or --help as its first argument.
-func wantsHelp(args []string) bool {
-	return len(args) > 0 && (args[0] == "-h" || args[0] == "--help")
-}
-
-// subcommandHelp holds concise usage text for CLI subcommands that do not parse
-// -h/--help themselves. Subcommands with dedicated help parsers (run, serve,
-// reflect, use, global) and `tools` (which strictly refuses every flag other
-// than --json) are deliberately excluded.
-var subcommandHelp = map[string]string{
-	"doctor":       "usage: manvi doctor\n\nCheck configuration, store reachability, provider readiness, and weakened gates.",
-	"gusset-check": "usage: manvi gusset-check\n\nProve the linked Rust engine is dc-glob on Gusset.",
-	"flags":        "usage: manvi flags [--all] | manvi flags set KEY VALUE\n\nShow settings, their values, and where each came from, or move a setting on human authority.",
-	"lease":        "usage: manvi lease list | acquire TASK OWNER [--ttl 15m] | release TASK TOKEN\n\nInspect, acquire, or release task leases in the store.",
-	"check":        "usage: manvi check PATH [--task ID]\n\nEvaluate a write against policy, and say why (exits 0 allowed, 6 soft-blocked, 7 hard-blocked).",
-	"allow":        "usage: manvi allow PATH --reason TEXT\n\nGrant an audited human override for a soft-blocked write.",
-	"tool":         "usage: manvi tool NAME [--json ARGS]\n\nCall a native DevCouncil tool directly over the same path an agent takes.",
-	"providers":    "usage: manvi providers\n\nShow model providers, the active default provider, and whether each credential or server is ready.",
-	"account":      "usage: manvi account exec|which|list|doctor|version [options]\n\nSelect an Anthropic account from ~/.anthropic-accounts or exec a command with its Keychain key.",
-	"agents":       "usage: manvi agents\n\nShow sub-agent roles: role → tier → model.",
-	"tiers":        "usage: manvi tiers\n\nShow the model and effort each tier runs at, and where each came from.",
-	"budget":       "usage: manvi budget [reconcile]\n\nShow Anthropic spend against MANVI_ANTHROPIC_BUDGET_USD, or reconcile exited reservations.",
-	"local":        "usage: manvi local [--resolve] [--timeout DURATION]\n\nFind local model servers; --resolve prints the base URL and model a run would use.",
-	"pull":         "usage: manvi pull\n\nFast-forward the current branch (git pull --ff-only); refuses a dirty tree.",
-	"push":         "usage: manvi push\n\nPush the current branch to its configured upstream.",
-	"issues":       "usage: manvi issues\n\nReport open GitHub issues via gh, newest activity first.",
-	"watch":        "usage: manvi watch [--json]\n\nRender the event stream as a terminal face or NDJSON for CI.",
-	"tui":          "usage: manvi tui [--prompt TEXT] [--resume ID] [--permission-mode MODE]\n\nLaunch the full-screen interactive terminal face (same as running bare 'manvi').",
-	"acp":          "usage: manvi acp [--stdio] [--mode MODE] [--model ID]\n\nServe Manvi over the Open Agent Client Protocol (ACP v1) over stdio.",
-	"map":          "usage: manvi map status | build | rebuild\n\nInspect, build, or rebuild the repository code graph index.",
-	"probe":        "usage: manvi probe PROVIDER [--model NAME] [--effort LEVEL]\n\nMake one real live request to verify a provider's wire contract (anthropic, gemini, local, xai).",
-	"logo":         "usage: manvi logo [--svg]\n\nPrint the Fold M mark in the terminal, or emit it as SVG.",
-	"version":      "usage: manvi version [--json] [--check [--prerelease]]\n\nPrint build identity (version, revision, toolchain), or check GitHub releases for updates.",
-}
-
 // isLeadingTUIFlag reports whether the first argument is a TUI launch flag
 // (for example `manvi --prompt "..."` or `manvi --resume <id>`), so bare
 // invocations from Waylode terminals dispatch into the interactive TUI.
@@ -671,9 +618,6 @@ func takeYolo(args []string) ([]string, bool) {
 	return kept, found
 }
 
-// commandUsage is the usage text's lines for one command, with the lines that
-// continue them, or "" when it lists none. Taken from usage rather than written
-// a second time, so the two cannot disagree.
 // helpRequested reports whether args ask for help: '-h' or '--help' anywhere
 // before '--', which ends the options so that a file named --help can still be
 // named after it.
@@ -687,26 +631,4 @@ func helpRequested(args []string) bool {
 		}
 	}
 	return false
-}
-
-func commandUsage(cmd string) string {
-	var b strings.Builder
-	in := false
-	for _, line := range strings.Split(usage, "\n") {
-		rest, ok := strings.CutPrefix(line, "  manvi ")
-		switch {
-		case ok:
-			name, _, _ := strings.Cut(strings.TrimRight(rest, " "), " ")
-			name = strings.TrimSuffix(name, ",")
-			in = name == cmd
-		case in && strings.HasPrefix(line, "        "):
-			// A continuation, indented under the description column.
-		default:
-			in = false
-		}
-		if in {
-			b.WriteString(line + "\n")
-		}
-	}
-	return b.String()
 }

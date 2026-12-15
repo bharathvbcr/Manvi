@@ -17,6 +17,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/repomap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/safefile"
+	"github.com/bharathvbcr/Manvi/manvi/internal/clidocs"
 )
 
 // --- check / allow ---
@@ -80,10 +81,10 @@ func buildGate(reg *flags.Registry) (*gate.Gate, *repomap.Map, error) {
 // will actually decide the write.
 func check(out io.Writer, g *gate.Gate, args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: manvi check (PATH | --cmd COMMAND) [--task ID]")
+		return errors.New("usage: manvi check (PATH | " + clidocs.CheckFlagCmd.Flag() + " " + clidocs.CheckFlagCmd.Value + ") " + clidocs.CheckFlagTask.Syntax(false))
 	}
-	cmdStr := flagValue(args, "--cmd")
-	task := demoTask(flagValue(args, "--task"))
+	cmdStr := flagValue(args, clidocs.CheckFlagCmd.Flag())
+	task := demoTask(flagValue(args, clidocs.CheckFlagTask.Flag()))
 
 	var decision policy.Decision
 	var err error
@@ -142,17 +143,17 @@ var errCheckHardBlocked = errors.New("blocked by a hard rule")
 
 func allow(out io.Writer, g *gate.Gate, args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: manvi allow (PATH | --cmd COMMAND) --reason TEXT [--task ID]")
+		return errors.New("usage: manvi allow (PATH | " + clidocs.AllowFlagCmd.Flag() + " " + clidocs.AllowFlagCmd.Value + ") " + clidocs.AllowFlagReason.Syntax(false) + " " + clidocs.AllowFlagTask.Syntax(false))
 	}
-	reason := flagValue(args, "--reason")
+	reason := flagValue(args, clidocs.AllowFlagReason.Flag())
 	if strings.TrimSpace(reason) == "" {
 		// The reason is what makes an override reviewable. Without it there is
 		// nothing for a later reader to evaluate.
 		return errors.New("--reason is required: a grant nobody can review later is not worth recording")
 	}
 
-	task := demoTask(flagValue(args, "--task"))
-	cmdStr := flagValue(args, "--cmd")
+	task := demoTask(flagValue(args, clidocs.AllowFlagTask.Flag()))
+	cmdStr := flagValue(args, clidocs.AllowFlagCmd.Flag())
 
 	var decision policy.Decision
 	var err error

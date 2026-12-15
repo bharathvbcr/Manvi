@@ -16,11 +16,8 @@ func TestLocalWorkerStaysOutOfHelpAndClidocs(t *testing.T) {
 	if strings.Contains(usage, localWorkerCommand) {
 		t.Fatalf("usage text names %s", localWorkerCommand)
 	}
-	if _, ok := subcommandHelp[localWorkerCommand]; ok {
-		t.Fatalf("subcommandHelp has an entry for %s", localWorkerCommand)
-	}
-	if lines := commandUsage(localWorkerCommand); lines != "" {
-		t.Fatalf("commandUsage(%s) = %q, want nothing", localWorkerCommand, lines)
+	if lines := clidocs.FormatCommandUsage(localWorkerCommand); lines != "" {
+		t.Fatalf("clidocs.FormatCommandUsage(%s) = %q, want nothing", localWorkerCommand, lines)
 	}
 	if _, ok := clidocs.LookupCommand(localWorkerCommand); ok {
 		t.Fatalf("clidocs documents %s", localWorkerCommand)
