@@ -1,11 +1,13 @@
 package harnessrun
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
 	"time"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
@@ -14,6 +16,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/mcp"
+	"github.com/bharathvbcr/Manvi/manvi/sandbox"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
@@ -28,6 +31,8 @@ type PipelineConfig struct {
 	ExecContainmentAllowPaths []string
 	ExecContainmentDenyPaths  []string
 	ExecContainmentTmpDir     string
+	ExecCommandWrapper        func(ctx context.Context, argv []string) (*sandbox.WrappedCommand, error)
+	Map                       *devmap.Client
 	Approver                  ui.Approver
 	SubAgent                  devcouncil.SubAgentRunner
 	WithholdBatch             bool
@@ -122,6 +127,7 @@ func BuildPipeline(cfg PipelineConfig) (*Pipeline, error) {
 		Gate:                      g,
 		Root:                      cfg.Root,
 		LeaseTTL:                  15 * time.Minute,
+		Map:                       cfg.Map,
 		Approver:                  cfg.Approver,
 		MCP:                       mcp.NewDisabledManager(cfg.Root, "manvibench disables MCP servers"),
 		SubagentRegistry:          agents.NewRegistry(),
@@ -132,6 +138,7 @@ func BuildPipeline(cfg PipelineConfig) (*Pipeline, error) {
 		ExecContainmentAllowPaths: cfg.ExecContainmentAllowPaths,
 		ExecContainmentDenyPaths:  cfg.ExecContainmentDenyPaths,
 		ExecContainmentTmpDir:     cfg.ExecContainmentTmpDir,
+		ExecCommandWrapper:        cfg.ExecCommandWrapper,
 		KnownSecret: func(text string) bool {
 			return scrubber.Clean(text) != text
 		},

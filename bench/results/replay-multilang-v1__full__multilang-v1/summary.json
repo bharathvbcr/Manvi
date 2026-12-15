@@ -1,0 +1,1875 @@
+{
+ "config": {
+  "core_tools_only": false,
+  "devmap": true,
+  "effort": "",
+  "effort_ceiling": "",
+  "harness_posture": "dev",
+  "name": "full",
+  "provider": "replay",
+  "runner": "manvibench"
+ },
+ "derived_from": {
+  "episodes": 24,
+  "runs": [
+   {
+    "episodes": 24,
+    "run": {
+     "dataset": "manifest.jsonl",
+     "rep_offset": 0,
+     "repeat": 3,
+     "runner": "manvibench",
+     "seed_base": 100,
+     "started_at": "2026-12-15T21:08:21Z",
+     "tag": "multilang-v1"
+    }
+   }
+  ]
+ },
+ "model": "replay-multilang-v1",
+ "n": 24,
+ "outcomes": {
+  "episodes_kept": 0,
+  "episodes_written": 24,
+  "force": true,
+  "run": {
+   "dataset": "manifest.jsonl",
+   "rep_offset": 0,
+   "repeat": 3,
+   "runner": "manvibench",
+   "seed_base": 100,
+   "started_at": "2026-12-15T21:08:21Z",
+   "tag": "multilang-v1"
+  }
+ },
+ "output_tokens": 4440,
+ "pass_rate": 95.8,
+ "passed": 23,
+ "protocol": {
+  "concurrency": 1,
+  "containment": true,
+  "containment_backend": "container:docker-mock",
+  "dataset_digest": "sha256:d22e929776f3f260c03cd9df27345b6ff87526c3cccafbf5fdecadea07ee5a0c",
+  "dataset_format": "swebench-multilingual",
+  "env_client_node": "devbox",
+  "env_platform": "linux/amd64",
+  "image_digest": "sha256:9c40a0909c0ff34b36b0ba040ec8bb18a52514083f66bfca933c63b65923f9bf",
+  "isolated_eval_container": true,
+  "max_steps": 12,
+  "max_wall": 120,
+  "network_disabled": true,
+  "private_tmp": true,
+  "reasoning_effort": "",
+  "runner": "manvibench",
+  "share_gpu": false
+ },
+ "rep_offset": 0,
+ "repeat": 3,
+ "reps": [
+  0,
+  2
+ ],
+ "rows": [
+  {
+   "fail_to_pass_passed": 1,
+   "fail_to_pass_total": 1,
+   "finished": true,
+   "image_digest": "sha256:4a1e8f0b2c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccdd1",
+   "language": "go",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 2,
+     "pre_step_count": 3,
+     "tools_dispatching_count": 2,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 3,
+     "context_overflowed": false,
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": true,
+     "no_progress_steps": 0,
+     "qualified": 1,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 1
+    },
+    "policy_rules": {
+     "task.absent": 1
+    },
+    "policy_rungs": {
+     "soft": 1
+    },
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    }
+   },
+   "output_tokens": 185,
+   "pass_to_pass_passed": 2,
+   "pass_to_pass_total": 2,
+   "passed": true,
+   "patch_applied": true,
+   "prompt_tokens": 870,
+   "rep": 0,
+   "seed": 100,
+   "steps": 3,
+   "stop_reason": "end_turn",
+   "task": "go__cli-flagparse-101",
+   "tool_calls": 2,
+   "tool_errors": 0,
+   "wall_s": 0
+  },
+  {
+   "fail_to_pass_passed": 1,
+   "fail_to_pass_total": 1,
+   "finished": true,
+   "image_digest": "sha256:4a1e8f0b2c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccdd2",
+   "language": "go",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 2,
+     "pre_step_count": 3,
+     "tools_dispatching_count": 2,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 3,
+     "context_overflowed": false,
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": true,
+     "no_progress_steps": 0,
+     "qualified": 1,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 1
+    },
+    "policy_rules": {
+     "task.absent": 1
+    },
+    "policy_rungs": {
+     "soft": 1
+    },
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    }
+   },
+   "output_tokens": 185,
+   "pass_to_pass_passed": 2,
+   "pass_to_pass_total": 2,
+   "passed": true,
+   "patch_applied": true,
+   "prompt_tokens": 870,
+   "rep": 0,
+   "seed": 100,
+   "steps": 3,
+   "stop_reason": "end_turn",
+   "task": "go__http-router-102",
+   "tool_calls": 2,
+   "tool_errors": 0,
+   "wall_s": 0
+  },
+  {
+   "fail_to_pass_passed": 1,
+   "fail_to_pass_total": 1,
+   "finished": true,
+   "image_digest": "sha256:7d4b1c3e5f60718293a4b5c6d7e8f90112233445566778899aabbccdd0000001",
+   "language": "python",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 2,
+     "pre_step_count": 3,
+     "tools_dispatching_count": 2,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 3,
+     "context_overflowed": false,
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": true,
+     "no_progress_steps": 0,
+     "qualified": 1,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 1
+    },
+    "policy_rules": {
+     "task.absent": 1
+    },
+    "policy_rungs": {
+     "soft": 1
+    },
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    }
+   },
+   "output_tokens": 185,
+   "pass_to_pass_passed": 2,
+   "pass_to_pass_total": 2,
+   "passed": true,
+   "patch_applied": true,
+   "prompt_tokens": 870,
+   "rep": 0,
+   "seed": 100,
+   "steps": 3,
+   "stop_reason": "end_turn",
+   "task": "py__interval-merge-401",
+   "tool_calls": 2,
+   "tool_errors": 0,
+   "wall_s": 0
+  },
+  {
+   "fail_to_pass_passed": 1,
+   "fail_to_pass_total": 1,
+   "finished": true,
+   "image_digest": "sha256:7d4b1c3e5f60718293a4b5c6d7e8f90112233445566778899aabbccdd0000002",
+   "language": "python",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 2,
+     "pre_step_count": 3,
+     "tools_dispatching_count": 2,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 3,
+     "context_overflowed": false,
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": true,
+     "no_progress_steps": 0,
+     "qualified": 1,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 1
+    },
+    "policy_rules": {
+     "task.absent": 1
+    },
+    "policy_rungs": {
+     "soft": 1
+    },
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    }
+   },
+   "output_tokens": 185,
+   "pass_to_pass_passed": 2,
+   "pass_to_pass_total": 2,
+   "passed": true,
+   "patch_applied": true,
+   "prompt_tokens": 870,
+   "rep": 0,
+   "seed": 100,
+   "steps": 3,
+   "stop_reason": "end_turn",
+   "task": "py__lru-ttl-402",
+   "tool_calls": 2,
+   "tool_errors": 0,
+   "wall_s": 0
+  },
+  {
+   "fail_to_pass_passed": 1,
+   "fail_to_pass_total": 1,
+   "finished": true,
+   "image_digest": "sha256:5b2f9a1c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccdd002",
+   "language": "rust",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 2,
+     "pre_step_count": 3,
+     "tools_dispatching_count": 2,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 3,
+     "context_overflowed": false,
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": true,
+     "no_progress_steps": 0,
+     "qualified": 1,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 1
+    },
+    "policy_rules": {
+     "task.absent": 1
+    },
+    "policy_rungs": {
+     "soft": 1
+    },
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    }
+   },
+   "output_tokens": 185,
+   "pass_to_pass_passed": 2,
+   "pass_to_pass_total": 2,
+   "passed": true,
+   "patch_applied": true,
+   "prompt_tokens": 870,
+   "rep": 0,
+   "seed": 100,
+   "steps": 3,
+   "stop_reason": "end_turn",
+   "task": "rust__graph-topo-202",
+   "tool_calls": 2,
+   "tool_errors": 0,
+   "wall_s": 0
+  },
+  {
+   "fail_to_pass_passed": 1,
+   "fail_to_pass_total": 1,
+   "finished": true,
+   "image_digest": "sha256:5b2f9a1c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccdd001",
+   "language": "rust",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 2,
+     "pre_step_count": 3,
+     "tools_dispatching_count": 2,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 3,
+     "context_overflowed": false,
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": true,
+     "no_progress_steps": 0,
+     "qualified": 1,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 1
+    },
+    "policy_rules": {
+     "task.absent": 1
+    },
+    "policy_rungs": {
+     "soft": 1
+    },
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    }
+   },
+   "output_tokens": 185,
+   "pass_to_pass_passed": 2,
+   "pass_to_pass_total": 2,
+   "passed": true,
+   "patch_applied": true,
+   "prompt_tokens": 870,
+   "rep": 0,
+   "seed": 100,
+   "steps": 3,
+   "stop_reason": "end_turn",
+   "task": "rust__toml-span-201",
+   "tool_calls": 2,
+   "tool_errors": 0,
+   "wall_s": 0
+  },
+  {
+   "fail_to_pass_passed": 1,
+   "fail_to_pass_total": 1,
+   "finished": true,
+   "image_digest": "sha256:6c3a0b2d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccdd00002",
+   "language": "typescript",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 2,
+     "pre_step_count": 3,
+     "tools_dispatching_count": 2,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 3,
+     "context_overflowed": false,
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": true,
+     "no_progress_steps": 0,
+     "qualified": 1,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 1
+    },
+    "policy_rules": {
+     "task.absent": 1
+    },
+    "policy_rungs": {
+     "soft": 1
+    },
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    }
+   },
+   "output_tokens": 185,
+   "pass_to_pass_passed": 2,
+   "pass_to_pass_total": 2,
+   "passed": true,
+   "patch_applied": true,
+   "prompt_tokens": 870,
+   "rep": 0,
+   "seed": 100,
+   "steps": 3,
+   "stop_reason": "end_turn",
+   "task": "ts__async-queue-302",
+   "tool_calls": 2,
+   "tool_errors": 0,
+   "wall_s": 0
+  },
+  {
+   "fail_to_pass_passed": 1,
+   "fail_to_pass_total": 1,
+   "finished": true,
+   "image_digest": "sha256:6c3a0b2d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccdd00001",
+   "language": "typescript",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 2,
+     "pre_step_count": 3,
+     "tools_dispatching_count": 2,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 3,
+     "context_overflowed": false,
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": true,
+     "no_progress_steps": 0,
+     "qualified": 1,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 1
+    },
+    "policy_rules": {
+     "task.absent": 1
+    },
+    "policy_rungs": {
+     "soft": 1
+    },
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    }
+   },
+   "output_tokens": 185,
+   "pass_to_pass_passed": 2,
+   "pass_to_pass_total": 2,
+   "passed": true,
+   "patch_applied": true,
+   "prompt_tokens": 870,
+   "rep": 0,
+   "seed": 100,
+   "steps": 3,
+   "stop_reason": "end_turn",
+   "task": "ts__schema-narrow-301",
+   "tool_calls": 2,
+   "tool_errors": 0,
+   "wall_s": 0
+  },
+  {
+   "fail_to_pass_passed": 1,
+   "fail_to_pass_total": 1,
+   "finished": true,
+   "image_digest": "sha256:4a1e8f0b2c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccdd1",
+   "language": "go",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 2,
+     "pre_step_count": 3,
+     "tools_dispatching_count": 2,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 3,
+     "context_overflowed": false,
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": true,
+     "no_progress_steps": 0,
+     "qualified": 1,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 1
+    },
+    "policy_rules": {
+     "task.absent": 1
+    },
+    "policy_rungs": {
+     "soft": 1
+    },
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    }
+   },
+   "output_tokens": 185,
+   "pass_to_pass_passed": 2,
+   "pass_to_pass_total": 2,
+   "passed": true,
+   "patch_applied": true,
+   "prompt_tokens": 870,
+   "rep": 1,
+   "seed": 101,
+   "steps": 3,
+   "stop_reason": "end_turn",
+   "task": "go__cli-flagparse-101",
+   "tool_calls": 2,
+   "tool_errors": 0,
+   "wall_s": 0
+  },
+  {
+   "fail_to_pass_passed": 1,
+   "fail_to_pass_total": 1,
+   "finished": true,
+   "image_digest": "sha256:4a1e8f0b2c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccdd2",
+   "language": "go",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 2,
+     "pre_step_count": 3,
+     "tools_dispatching_count": 2,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 3,
+     "context_overflowed": false,
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": true,
+     "no_progress_steps": 0,
+     "qualified": 1,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 1
+    },
+    "policy_rules": {
+     "task.absent": 1
+    },
+    "policy_rungs": {
+     "soft": 1
+    },
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    }
+   },
+   "output_tokens": 185,
+   "pass_to_pass_passed": 2,
+   "pass_to_pass_total": 2,
+   "passed": true,
+   "patch_applied": true,
+   "prompt_tokens": 870,
+   "rep": 1,
+   "seed": 101,
+   "steps": 3,
+   "stop_reason": "end_turn",
+   "task": "go__http-router-102",
+   "tool_calls": 2,
+   "tool_errors": 0,
+   "wall_s": 0
+  },
+  {
+   "fail_to_pass_passed": 1,
+   "fail_to_pass_total": 1,
+   "finished": true,
+   "image_digest": "sha256:7d4b1c3e5f60718293a4b5c6d7e8f90112233445566778899aabbccdd0000001",
+   "language": "python",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 2,
+     "pre_step_count": 3,
+     "tools_dispatching_count": 2,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 3,
+     "context_overflowed": false,
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": true,
+     "no_progress_steps": 0,
+     "qualified": 1,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 1
+    },
+    "policy_rules": {
+     "task.absent": 1
+    },
+    "policy_rungs": {
+     "soft": 1
+    },
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    }
+   },
+   "output_tokens": 185,
+   "pass_to_pass_passed": 2,
+   "pass_to_pass_total": 2,
+   "passed": true,
+   "patch_applied": true,
+   "prompt_tokens": 870,
+   "rep": 1,
+   "seed": 101,
+   "steps": 3,
+   "stop_reason": "end_turn",
+   "task": "py__interval-merge-401",
+   "tool_calls": 2,
+   "tool_errors": 0,
+   "wall_s": 0
+  },
+  {
+   "fail_to_pass_passed": 1,
+   "fail_to_pass_total": 1,
+   "finished": true,
+   "image_digest": "sha256:7d4b1c3e5f60718293a4b5c6d7e8f90112233445566778899aabbccdd0000002",
+   "language": "python",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 2,
+     "pre_step_count": 3,
+     "tools_dispatching_count": 2,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 3,
+     "context_overflowed": false,
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": true,
+     "no_progress_steps": 0,
+     "qualified": 1,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 1
+    },
+    "policy_rules": {
+     "task.absent": 1
+    },
+    "policy_rungs": {
+     "soft": 1
+    },
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    }
+   },
+   "output_tokens": 185,
+   "pass_to_pass_passed": 2,
+   "pass_to_pass_total": 2,
+   "passed": true,
+   "patch_applied": true,
+   "prompt_tokens": 870,
+   "rep": 1,
+   "seed": 101,
+   "steps": 3,
+   "stop_reason": "end_turn",
+   "task": "py__lru-ttl-402",
+   "tool_calls": 2,
+   "tool_errors": 0,
+   "wall_s": 0
+  },
+  {
+   "fail_to_pass_passed": 1,
+   "fail_to_pass_total": 1,
+   "finished": true,
+   "image_digest": "sha256:5b2f9a1c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccdd002",
+   "language": "rust",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 2,
+     "pre_step_count": 3,
+     "tools_dispatching_count": 2,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 3,
+     "context_overflowed": false,
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": true,
+     "no_progress_steps": 0,
+     "qualified": 1,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 1
+    },
+    "policy_rules": {
+     "task.absent": 1
+    },
+    "policy_rungs": {
+     "soft": 1
+    },
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    }
+   },
+   "output_tokens": 185,
+   "pass_to_pass_passed": 2,
+   "pass_to_pass_total": 2,
+   "passed": true,
+   "patch_applied": true,
+   "prompt_tokens": 870,
+   "rep": 1,
+   "seed": 101,
+   "steps": 3,
+   "stop_reason": "end_turn",
+   "task": "rust__graph-topo-202",
+   "tool_calls": 2,
+   "tool_errors": 0,
+   "wall_s": 0
+  },
+  {
+   "fail_to_pass_passed": 1,
+   "fail_to_pass_total": 1,
+   "finished": true,
+   "image_digest": "sha256:5b2f9a1c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccdd001",
+   "language": "rust",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 2,
+     "pre_step_count": 3,
+     "tools_dispatching_count": 2,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 3,
+     "context_overflowed": false,
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": true,
+     "no_progress_steps": 0,
+     "qualified": 1,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 1
+    },
+    "policy_rules": {
+     "task.absent": 1
+    },
+    "policy_rungs": {
+     "soft": 1
+    },
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    }
+   },
+   "output_tokens": 185,
+   "pass_to_pass_passed": 2,
+   "pass_to_pass_total": 2,
+   "passed": true,
+   "patch_applied": true,
+   "prompt_tokens": 870,
+   "rep": 1,
+   "seed": 101,
+   "steps": 3,
+   "stop_reason": "end_turn",
+   "task": "rust__toml-span-201",
+   "tool_calls": 2,
+   "tool_errors": 0,
+   "wall_s": 0
+  },
+  {
+   "fail_to_pass_passed": 1,
+   "fail_to_pass_total": 1,
+   "finished": true,
+   "image_digest": "sha256:6c3a0b2d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccdd00002",
+   "language": "typescript",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 2,
+     "pre_step_count": 3,
+     "tools_dispatching_count": 2,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 3,
+     "context_overflowed": false,
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": true,
+     "no_progress_steps": 0,
+     "qualified": 1,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 1
+    },
+    "policy_rules": {
+     "task.absent": 1
+    },
+    "policy_rungs": {
+     "soft": 1
+    },
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    }
+   },
+   "output_tokens": 185,
+   "pass_to_pass_passed": 2,
+   "pass_to_pass_total": 2,
+   "passed": true,
+   "patch_applied": true,
+   "prompt_tokens": 870,
+   "rep": 1,
+   "seed": 101,
+   "steps": 3,
+   "stop_reason": "end_turn",
+   "task": "ts__async-queue-302",
+   "tool_calls": 2,
+   "tool_errors": 0,
+   "wall_s": 0
+  },
+  {
+   "fail_to_pass_passed": 1,
+   "fail_to_pass_total": 1,
+   "finished": true,
+   "image_digest": "sha256:6c3a0b2d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccdd00001",
+   "language": "typescript",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 2,
+     "pre_step_count": 3,
+     "tools_dispatching_count": 2,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 3,
+     "context_overflowed": false,
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": true,
+     "no_progress_steps": 0,
+     "qualified": 1,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 1
+    },
+    "policy_rules": {
+     "task.absent": 1
+    },
+    "policy_rungs": {
+     "soft": 1
+    },
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    }
+   },
+   "output_tokens": 185,
+   "pass_to_pass_passed": 2,
+   "pass_to_pass_total": 2,
+   "passed": true,
+   "patch_applied": true,
+   "prompt_tokens": 870,
+   "rep": 1,
+   "seed": 101,
+   "steps": 3,
+   "stop_reason": "end_turn",
+   "task": "ts__schema-narrow-301",
+   "tool_calls": 2,
+   "tool_errors": 0,
+   "wall_s": 0
+  },
+  {
+   "fail_to_pass_passed": 1,
+   "fail_to_pass_total": 1,
+   "finished": true,
+   "image_digest": "sha256:4a1e8f0b2c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccdd1",
+   "language": "go",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 2,
+     "pre_step_count": 3,
+     "tools_dispatching_count": 2,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 3,
+     "context_overflowed": false,
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": true,
+     "no_progress_steps": 0,
+     "qualified": 1,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 1
+    },
+    "policy_rules": {
+     "task.absent": 1
+    },
+    "policy_rungs": {
+     "soft": 1
+    },
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    }
+   },
+   "output_tokens": 185,
+   "pass_to_pass_passed": 2,
+   "pass_to_pass_total": 2,
+   "passed": true,
+   "patch_applied": true,
+   "prompt_tokens": 870,
+   "rep": 2,
+   "seed": 102,
+   "steps": 3,
+   "stop_reason": "end_turn",
+   "task": "go__cli-flagparse-101",
+   "tool_calls": 2,
+   "tool_errors": 0,
+   "wall_s": 0
+  },
+  {
+   "fail_to_pass_passed": 1,
+   "fail_to_pass_total": 1,
+   "finished": true,
+   "image_digest": "sha256:4a1e8f0b2c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccdd2",
+   "language": "go",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 2,
+     "pre_step_count": 3,
+     "tools_dispatching_count": 2,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 3,
+     "context_overflowed": false,
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": true,
+     "no_progress_steps": 0,
+     "qualified": 1,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 1
+    },
+    "policy_rules": {
+     "task.absent": 1
+    },
+    "policy_rungs": {
+     "soft": 1
+    },
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    }
+   },
+   "output_tokens": 185,
+   "pass_to_pass_passed": 2,
+   "pass_to_pass_total": 2,
+   "passed": true,
+   "patch_applied": true,
+   "prompt_tokens": 870,
+   "rep": 2,
+   "seed": 102,
+   "steps": 3,
+   "stop_reason": "end_turn",
+   "task": "go__http-router-102",
+   "tool_calls": 2,
+   "tool_errors": 0,
+   "wall_s": 0
+  },
+  {
+   "fail_to_pass_passed": 1,
+   "fail_to_pass_total": 1,
+   "finished": true,
+   "image_digest": "sha256:7d4b1c3e5f60718293a4b5c6d7e8f90112233445566778899aabbccdd0000001",
+   "language": "python",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 2,
+     "pre_step_count": 3,
+     "tools_dispatching_count": 2,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 3,
+     "context_overflowed": false,
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": true,
+     "no_progress_steps": 0,
+     "qualified": 1,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 1
+    },
+    "policy_rules": {
+     "task.absent": 1
+    },
+    "policy_rungs": {
+     "soft": 1
+    },
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    }
+   },
+   "output_tokens": 185,
+   "pass_to_pass_passed": 2,
+   "pass_to_pass_total": 2,
+   "passed": true,
+   "patch_applied": true,
+   "prompt_tokens": 870,
+   "rep": 2,
+   "seed": 102,
+   "steps": 3,
+   "stop_reason": "end_turn",
+   "task": "py__interval-merge-401",
+   "tool_calls": 2,
+   "tool_errors": 0,
+   "wall_s": 0
+  },
+  {
+   "fail_to_pass_passed": 1,
+   "fail_to_pass_total": 1,
+   "finished": true,
+   "image_digest": "sha256:7d4b1c3e5f60718293a4b5c6d7e8f90112233445566778899aabbccdd0000002",
+   "language": "python",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 2,
+     "pre_step_count": 3,
+     "tools_dispatching_count": 2,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 3,
+     "context_overflowed": false,
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": true,
+     "no_progress_steps": 0,
+     "qualified": 1,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 1
+    },
+    "policy_rules": {
+     "task.absent": 1
+    },
+    "policy_rungs": {
+     "soft": 1
+    },
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    }
+   },
+   "output_tokens": 185,
+   "pass_to_pass_passed": 2,
+   "pass_to_pass_total": 2,
+   "passed": true,
+   "patch_applied": true,
+   "prompt_tokens": 870,
+   "rep": 2,
+   "seed": 102,
+   "steps": 3,
+   "stop_reason": "end_turn",
+   "task": "py__lru-ttl-402",
+   "tool_calls": 2,
+   "tool_errors": 0,
+   "wall_s": 0
+  },
+  {
+   "fail_to_pass_total": 1,
+   "finished": true,
+   "image_digest": "sha256:5b2f9a1c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccdd002",
+   "language": "rust",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 2,
+     "pre_step_count": 3,
+     "tools_dispatching_count": 2,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 3,
+     "context_overflowed": false,
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": true,
+     "no_progress_steps": 0,
+     "qualified": 1,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 1
+    },
+    "policy_rules": {
+     "task.absent": 1
+    },
+    "policy_rungs": {
+     "soft": 1
+    },
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    }
+   },
+   "output_tokens": 185,
+   "pass_to_pass_passed": 2,
+   "pass_to_pass_total": 2,
+   "passed": false,
+   "patch_applied": true,
+   "prompt_tokens": 870,
+   "rep": 2,
+   "seed": 102,
+   "steps": 3,
+   "stop_reason": "end_turn",
+   "task": "rust__graph-topo-202",
+   "tool_calls": 2,
+   "tool_errors": 0,
+   "wall_s": 0
+  },
+  {
+   "fail_to_pass_passed": 1,
+   "fail_to_pass_total": 1,
+   "finished": true,
+   "image_digest": "sha256:5b2f9a1c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccdd001",
+   "language": "rust",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 2,
+     "pre_step_count": 3,
+     "tools_dispatching_count": 2,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 3,
+     "context_overflowed": false,
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": true,
+     "no_progress_steps": 0,
+     "qualified": 1,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 1
+    },
+    "policy_rules": {
+     "task.absent": 1
+    },
+    "policy_rungs": {
+     "soft": 1
+    },
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    }
+   },
+   "output_tokens": 185,
+   "pass_to_pass_passed": 2,
+   "pass_to_pass_total": 2,
+   "passed": true,
+   "patch_applied": true,
+   "prompt_tokens": 870,
+   "rep": 2,
+   "seed": 102,
+   "steps": 3,
+   "stop_reason": "end_turn",
+   "task": "rust__toml-span-201",
+   "tool_calls": 2,
+   "tool_errors": 0,
+   "wall_s": 0
+  },
+  {
+   "fail_to_pass_passed": 1,
+   "fail_to_pass_total": 1,
+   "finished": true,
+   "image_digest": "sha256:6c3a0b2d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccdd00002",
+   "language": "typescript",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 2,
+     "pre_step_count": 3,
+     "tools_dispatching_count": 2,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 3,
+     "context_overflowed": false,
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": true,
+     "no_progress_steps": 0,
+     "qualified": 1,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 1
+    },
+    "policy_rules": {
+     "task.absent": 1
+    },
+    "policy_rungs": {
+     "soft": 1
+    },
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    }
+   },
+   "output_tokens": 185,
+   "pass_to_pass_passed": 2,
+   "pass_to_pass_total": 2,
+   "passed": true,
+   "patch_applied": true,
+   "prompt_tokens": 870,
+   "rep": 2,
+   "seed": 102,
+   "steps": 3,
+   "stop_reason": "end_turn",
+   "task": "ts__async-queue-302",
+   "tool_calls": 2,
+   "tool_errors": 0,
+   "wall_s": 0
+  },
+  {
+   "fail_to_pass_passed": 1,
+   "fail_to_pass_total": 1,
+   "finished": true,
+   "image_digest": "sha256:6c3a0b2d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccdd00001",
+   "language": "typescript",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 2,
+     "pre_step_count": 3,
+     "tools_dispatching_count": 2,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 3,
+     "context_overflowed": false,
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": true,
+     "no_progress_steps": 0,
+     "qualified": 1,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 1
+    },
+    "policy_rules": {
+     "task.absent": 1
+    },
+    "policy_rungs": {
+     "soft": 1
+    },
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    }
+   },
+   "output_tokens": 185,
+   "pass_to_pass_passed": 2,
+   "pass_to_pass_total": 2,
+   "passed": true,
+   "patch_applied": true,
+   "prompt_tokens": 870,
+   "rep": 2,
+   "seed": 102,
+   "steps": 3,
+   "stop_reason": "end_turn",
+   "task": "ts__schema-narrow-301",
+   "tool_calls": 2,
+   "tool_errors": 0,
+   "wall_s": 0
+  }
+ ],
+ "seed_base": 100,
+ "wall_s": 0
+}

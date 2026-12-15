@@ -71,6 +71,10 @@ type Deps struct {
 	// temp/state directory permitted for writes under ContainmentWorkspace.
 	// When empty, Linux bwrap uses an ephemeral --tmpfs /tmp.
 	ExecContainmentTmpDir string
+	// ExecCommandWrapper, when non-nil, overrides host OS containment wrapping
+	// for shell commands (e.g. to execute commands inside a per-instance
+	// container with --network=none and private /tmp).
+	ExecCommandWrapper func(ctx context.Context, argv []string) (*sandbox.WrappedCommand, error)
 	// ForgeRouteBin overrides the path to the optional `forge-route` Mac-side
 	// offload router binary. When empty, execCommand reads MANVI_FORGE_ROUTE_BIN;
 	// PATH is never searched. Offload is strictly opt-in: nothing is sent to

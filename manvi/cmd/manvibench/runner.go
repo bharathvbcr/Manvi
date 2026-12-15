@@ -10,7 +10,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/cmd/manvibench/swebench"
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/internal/harnessrun"
@@ -37,6 +39,15 @@ type RunnerConfig struct {
 	Effort           string
 	EffortCeiling    string
 	CoreToolsOnly    bool
+	DevMap           bool
+	DevMapBin        string
+	HarnessPosture   string
+	DatasetPath      string
+	SplitPath        string
+	DatasetFormat    string
+	ContainerRuntime string
+	HostToolsDir     string
+	SeedBase         *int
 	Force            bool
 	ShareGPU         bool
 	AllowUncontained bool
@@ -45,6 +56,14 @@ type RunnerConfig struct {
 	// ProviderOverride, when non-nil, injects a deterministic provider (such as
 	// replay.Provider) for testing without contacting a live LLM endpoint.
 	ProviderOverride llm.Provider
+	// ProviderFactory, when non-nil, builds a per-episode provider in SWE-bench
+	// dataset mode (useful for deterministic multi-instance replay tests).
+	ProviderFactory func(inst swebench.Instance, rep int, devmapOn, coreOnly bool) llm.Provider
+	// ContainerRuntimeOverride, when non-nil, injects a custom container runtime
+	// implementation for testing.
+	ContainerRuntimeOverride swebench.Runtime
+	// DevMapBuilderOverride, when non-nil, overrides swebench.PrepareDevMap for testing.
+	DevMapBuilderOverride func(ctx context.Context, workspaceDir string) (*devmap.Client, swebench.DevMapReport, error)
 }
 
 // RunResult summarizes a completed manvibench cell invocation.
@@ -90,28 +109,13 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		cfg.WorkDir = filepath.Join(cfg.BenchRoot, ".manvibench-work")
 	}
 
-	allowUncontained := IsUncontainedOptOut(cfg.AllowUncontained)
-	if !allowUncontained {
-		probe := ContainmentProvesItself(ctx, cfg.BenchRoot, cfg.TasksDir)
-		if !probe.OK {
-			return RunResult{}, fmt.Errorf("%w (%s): %s; fix the backend or pass --allow-uncontained / %s=1",
-				errContainmentRefused, probe.Backend, probe.Detail, uncontainedEnvKey)
-		}
-		_, _ = fmt.Fprintf(cfg.Notes, "[manvibench] containment self-probe ok (%s): %s\n", probe.Backend, probe.Detail)
-	} else {
-		_, _ = fmt.Fprintf(cfg.Notes, "[manvibench] WARNING: running with OS containment opted out\n")
-	}
-
-	tasks, err := LoadTasks(cfg.TasksDir, cfg.Tasks)
+	posture, err := resolveHarnessPosture(cfg.HarnessPosture)
 	if err != nil {
 		return RunResult{}, err
 	}
-	if len(tasks) == 0 {
-		return RunResult{}, fmt.Errorf("no tasks found in %s", cfg.TasksDir)
-	}
 
 	flagOverrides := map[string]string{
-		flags.HarnessPosture: flags.PostureDev,
+		flags.HarnessPosture: posture,
 	}
 	if cfg.Provider != "" {
 		flagOverrides[flags.LLMDefaultProvider] = cfg.Provider
@@ -134,6 +138,31 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 	maxSteps := cfg.MaxSteps
 	if maxSteps <= 0 {
 		maxSteps = harnessrun.MaxSteps(reg)
+	}
+
+	// Containerized SWE-bench-Multilingual / Multi-SWE-bench adapter path.
+	if strings.TrimSpace(cfg.DatasetPath) != "" {
+		return runSWEBenchSweep(ctx, cfg, reg, posture, maxSteps)
+	}
+
+	allowUncontained := IsUncontainedOptOut(cfg.AllowUncontained)
+	if !allowUncontained {
+		probe := ContainmentProvesItself(ctx, cfg.BenchRoot, cfg.TasksDir)
+		if !probe.OK {
+			return RunResult{}, fmt.Errorf("%w (%s): %s; fix the backend or pass --allow-uncontained / %s=1",
+				errContainmentRefused, probe.Backend, probe.Detail, uncontainedEnvKey)
+		}
+		_, _ = fmt.Fprintf(cfg.Notes, "[manvibench] containment self-probe ok (%s): %s\n", probe.Backend, probe.Detail)
+	} else {
+		_, _ = fmt.Fprintf(cfg.Notes, "[manvibench] WARNING: running with OS containment opted out\n")
+	}
+
+	tasks, err := LoadTasks(cfg.TasksDir, cfg.Tasks)
+	if err != nil {
+		return RunResult{}, err
+	}
+	if len(tasks) == 0 {
+		return RunResult{}, fmt.Errorf("no tasks found in %s", cfg.TasksDir)
 	}
 
 	providerName := cfg.Provider
@@ -171,7 +200,9 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		"name":            cfg.ConfigName,
 		"runner":          "manvibench",
 		"provider":        providerName,
+		"devmap":          cfg.DevMap,
 		"core_tools_only": cfg.CoreToolsOnly,
+		"harness_posture": posture,
 		"effort":          cfg.Effort,
 		"effort_ceiling":  cfg.EffortCeiling,
 	}
@@ -281,12 +312,30 @@ func runOneEpisode(
 	}
 	denyPaths := ProtectedRoots(cfg.BenchRoot, task.Dir)
 
+	var mapClient *devmap.Client
+	if cfg.DevMap {
+		if cfg.DevMapBuilderOverride != nil {
+			var dmErr error
+			mapClient, _, dmErr = cfg.DevMapBuilderOverride(ctx, sandboxDir)
+			if dmErr != nil {
+				return EpisodePayload{}, dmErr
+			}
+		} else {
+			var dmErr error
+			mapClient, _, dmErr = swebench.PrepareDevMap(ctx, sandboxDir, cfg.DevMapBin, 3*time.Minute)
+			if dmErr != nil {
+				return EpisodePayload{}, dmErr
+			}
+		}
+	}
+
 	pipeline, err := harnessrun.BuildPipeline(harnessrun.PipelineConfig{
 		Flags:                    reg,
 		Root:                     sandboxDir,
 		ExecContainment:          containmentMode,
 		ExecContainmentDenyPaths: denyPaths,
 		ExecContainmentTmpDir:    privateTmpDir,
+		Map:                      mapClient,
 	})
 	if err != nil {
 		return EpisodePayload{}, err
@@ -412,6 +461,19 @@ func runOneEpisode(
 		VerifyRecord: verifyRecord,
 		Manvi:        tel,
 	}, nil
+}
+
+func resolveHarnessPosture(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", flags.PostureDev:
+		return flags.PostureDev, nil
+	case flags.PostureStrict:
+		return flags.PostureStrict, nil
+	case flags.PostureYolo:
+		return flags.PostureYolo, nil
+	default:
+		return "", fmt.Errorf("--harness-posture must be strict, dev, or yolo, got %q", raw)
+	}
 }
 
 func buildBenchSystemPrompt(task Task, sandboxDir string) string {

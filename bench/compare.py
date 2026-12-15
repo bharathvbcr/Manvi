@@ -30,7 +30,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 RESULTS = os.environ.get("MH_RESULTS") or os.path.join(HERE, "results")
 ABLATIONS = ("baseline", "no-envboot", "no-verifygate",
              "no-checklist", "no-loopbreak", "no-outcap", "no-groundfs",
-             "no-nativetools")
+             "no-nativetools", "no-devmap", "core-tools-only")
 
 
 class CellMergeError(RuntimeError):

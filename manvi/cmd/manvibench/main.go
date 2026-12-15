@@ -45,6 +45,15 @@ func runCLI(args []string) error {
 		effort           string
 		effortCeiling    string
 		coreToolsOnly    bool
+		devmapMode       string
+		devmapBin        string
+		harnessPosture   string
+		datasetPath      string
+		splitPath        string
+		datasetFormat    string
+		containerRuntime string
+		hostToolsDir     string
+		seedBase         int
 		force            bool
 		shareGPU         bool
 		allowUncontained bool
@@ -59,7 +68,7 @@ func runCLI(args []string) error {
 	fs.StringVar(&model, "model", "", "Model ID to evaluate")
 	fs.StringVar(&configName, "config", "manvi", "Benchmark cell config name")
 	fs.StringVar(&tag, "tag", "", "Benchmark cell tag (default: UTC timestamp)")
-	fs.StringVar(&tasksCSV, "tasks", "", "Comma-separated subset of task names (default: all 19 tasks)")
+	fs.StringVar(&tasksCSV, "tasks", "", "Comma-separated subset of task names (default: all 19 tasks or all dataset instances)")
 	fs.IntVar(&repeat, "repeat", 1, "Number of repeats per task")
 	fs.IntVar(&repOffset, "rep-offset", 0, "Starting repeat index")
 	fs.IntVar(&maxSteps, "max-steps", 0, "Maximum agent steps per episode (0 uses harness default)")
@@ -67,6 +76,15 @@ func runCLI(args []string) error {
 	fs.StringVar(&effort, "effort", "", "Initial reasoning effort tier")
 	fs.StringVar(&effortCeiling, "effort-ceiling", "", "Maximum reasoning effort escalation ceiling")
 	fs.BoolVar(&coreToolsOnly, "core-tools-only", false, "Restrict offered tools to the core subset")
+	fs.StringVar(&devmapMode, "devmap", "off", "Enable DevMap code-graph index (on|off)")
+	fs.StringVar(&devmapBin, "devmap-bin", "", "Path to devmap binary (default: MANVI_MAP_BINARY or PATH)")
+	fs.StringVar(&harnessPosture, "harness-posture", "dev", "Harness policy posture (strict|dev|yolo)")
+	fs.StringVar(&datasetPath, "dataset", "", "Path to SWE-bench-Multilingual or Multi-SWE-bench JSONL manifest")
+	fs.StringVar(&splitPath, "split", "", "Optional path to split file listing dataset instance IDs")
+	fs.StringVar(&datasetFormat, "dataset-format", "auto", "Dataset schema format (auto|swebench-multilingual|multi-swe-bench)")
+	fs.StringVar(&containerRuntime, "container-runtime", "auto", "Container runtime for dataset episodes (auto|docker|podman)")
+	fs.StringVar(&hostToolsDir, "host-tools-dir", "", "Optional host benchmark tooling directory mounted read-only into agent containers")
+	fs.IntVar(&seedBase, "seed-base", -1, "Optional base seed for paired repeats (>= 0 enables seed stamping)")
 	fs.BoolVar(&force, "force", false, "Re-run episodes even if {task}.rep{n}.json already exists")
 	fs.BoolVar(&shareGPU, "share-gpu", false, "Allow one peer local model to remain resident on GPU")
 	fs.BoolVar(&allowUncontained, "allow-uncontained", false, "Explicitly opt out of OS containment (unsafe)")
@@ -75,6 +93,16 @@ func runCLI(args []string) error {
 
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+
+	devmapEnabled, err := parseOnOffFlag("devmap", devmapMode)
+	if err != nil {
+		return err
+	}
+	var seedBasePtr *int
+	if seedBase >= 0 {
+		v := seedBase
+		seedBasePtr = &v
 	}
 
 	if cpuProfile != "" {
@@ -121,6 +149,15 @@ func runCLI(args []string) error {
 		Effort:           effort,
 		EffortCeiling:    effortCeiling,
 		CoreToolsOnly:    coreToolsOnly,
+		DevMap:           devmapEnabled,
+		DevMapBin:        devmapBin,
+		HarnessPosture:   harnessPosture,
+		DatasetPath:      datasetPath,
+		SplitPath:        splitPath,
+		DatasetFormat:    datasetFormat,
+		ContainerRuntime: containerRuntime,
+		HostToolsDir:     hostToolsDir,
+		SeedBase:         seedBasePtr,
 		Force:            force,
 		ShareGPU:         shareGPU,
 		AllowUncontained: allowUncontained,
@@ -148,6 +185,17 @@ func runCLI(args []string) error {
 		res.Summary["passed"], res.Summary["n"], res.Summary["pass_rate"],
 		res.EpisodesWritten, res.EpisodesKept, res.OutDir)
 	return nil
+}
+
+func parseOnOffFlag(name, raw string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "on", "true", "1":
+		return true, nil
+	case "off", "false", "0", "":
+		return false, nil
+	default:
+		return false, fmt.Errorf("--%s must be on or off, got %q", name, raw)
+	}
 }
 
 func defaultBenchRoot() string {

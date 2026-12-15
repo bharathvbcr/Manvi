@@ -1,0 +1,193 @@
+{
+ "model": "replay-multilang-v1",
+ "config": {
+  "core_tools_only": false,
+  "devmap": false,
+  "effort": "",
+  "effort_ceiling": "",
+  "harness_posture": "dev",
+  "name": "no-devmap",
+  "provider": "replay",
+  "runner": "manvibench"
+ },
+ "task": "py__lru-ttl-402",
+ "row": {
+  "task": "py__lru-ttl-402",
+  "rep": 2,
+  "seed": 102,
+  "passed": true,
+  "finished": true,
+  "stop_reason": "end_turn",
+  "steps": 3,
+  "tool_calls": 2,
+  "wall_s": 0,
+  "prompt_tokens": 1190,
+  "output_tokens": 255,
+  "tool_errors": 0,
+  "language": "python",
+  "fail_to_pass_total": 1,
+  "fail_to_pass_passed": 1,
+  "pass_to_pass_total": 2,
+  "pass_to_pass_passed": 2,
+  "patch_applied": true,
+  "image_digest": "sha256:7d4b1c3e5f60718293a4b5c6d7e8f90112233445566778899aabbccdd0000002",
+  "manvi": {
+   "compactions": {
+    "tool_results_compacted": 0,
+    "histories_evicted": 0,
+    "context_overflows": 0
+   },
+   "policy_rungs": {
+    "soft": 1
+   },
+   "policy_rules": {
+    "task.absent": 1
+   },
+   "effort": {
+    "from": "",
+    "to": "",
+    "raised": 0
+   },
+   "sub_agents": {
+    "invocations": 0,
+    "steps": 0,
+    "prompt_tokens": 0,
+    "output_tokens": 0,
+    "cost_nano_usd": 0
+   },
+   "bus": {
+    "pre_step_count": 3,
+    "tools_dispatching_count": 2,
+    "dispatched_calls": 2,
+    "turn_stopping_count": 1
+   },
+   "loop": {
+    "denied": 0,
+    "qualified": 1,
+    "repeated": 0,
+    "stalled": 0,
+    "no_progress_steps": 0,
+    "budget_spent": 3,
+    "truncated_by_steps": false,
+    "truncated_by_tokens": false,
+    "final_truncated": false,
+    "final_empty": false,
+    "context_overflowed": false,
+    "malformed": 0,
+    "malformed_exhausted": false,
+    "tool_surface_narrowed": false,
+    "mutated": true,
+    "wrote_count": 1,
+    "bounces": 0,
+    "bounces_exhausted": false,
+    "sensor_verdict": "",
+    "tool_activations": 0,
+    "tool_deactivations": 0
+   }
+  }
+ },
+ "protocol": {
+  "concurrency": 1,
+  "containment": true,
+  "containment_backend": "container:docker-mock",
+  "dataset_digest": "sha256:d22e929776f3f260c03cd9df27345b6ff87526c3cccafbf5fdecadea07ee5a0c",
+  "dataset_format": "swebench-multilingual",
+  "env_client_node": "devbox",
+  "env_platform": "linux/amd64",
+  "image_digest": "sha256:9c40a0909c0ff34b36b0ba040ec8bb18a52514083f66bfca933c63b65923f9bf",
+  "isolated_eval_container": true,
+  "max_steps": 12,
+  "max_wall": 120,
+  "network_disabled": true,
+  "private_tmp": true,
+  "reasoning_effort": "",
+  "runner": "manvibench",
+  "share_gpu": false
+ },
+ "run": {
+  "dataset": "manifest.jsonl",
+  "rep_offset": 0,
+  "repeat": 3,
+  "runner": "manvibench",
+  "seed_base": 100,
+  "started_at": "2026-12-15T21:08:23Z",
+  "tag": "multilang-v1"
+ },
+ "verify_output": "fresh eval container ok",
+ "verify_record": {
+  "agent_container_id": "agent-24",
+  "base_commit": "a0825c634c0f9a4d92edeb7f6056ff308513c1f0",
+  "devmap": {
+   "enabled": false,
+   "built": false
+  },
+  "engine": "docker-mock",
+  "eval_container_id": "eval-24",
+  "fail_to_pass_passed": 1,
+  "fail_to_pass_results": null,
+  "fail_to_pass_total": 1,
+  "image_digest": "sha256:7d4b1c3e5f60718293a4b5c6d7e8f90112233445566778899aabbccdd0000002",
+  "language": "python",
+  "pass_to_pass_passed": 2,
+  "pass_to_pass_regressions": 0,
+  "pass_to_pass_results": null,
+  "pass_to_pass_total": 2,
+  "patch_applied": true,
+  "patch_apply_error": "",
+  "patch_bytes": 116
+ },
+ "manvi": {
+  "compactions": {
+   "tool_results_compacted": 0,
+   "histories_evicted": 0,
+   "context_overflows": 0
+  },
+  "policy_rungs": {
+   "soft": 1
+  },
+  "policy_rules": {
+   "task.absent": 1
+  },
+  "effort": {
+   "from": "",
+   "to": "",
+   "raised": 0
+  },
+  "sub_agents": {
+   "invocations": 0,
+   "steps": 0,
+   "prompt_tokens": 0,
+   "output_tokens": 0,
+   "cost_nano_usd": 0
+  },
+  "bus": {
+   "pre_step_count": 3,
+   "tools_dispatching_count": 2,
+   "dispatched_calls": 2,
+   "turn_stopping_count": 1
+  },
+  "loop": {
+   "denied": 0,
+   "qualified": 1,
+   "repeated": 0,
+   "stalled": 0,
+   "no_progress_steps": 0,
+   "budget_spent": 3,
+   "truncated_by_steps": false,
+   "truncated_by_tokens": false,
+   "final_truncated": false,
+   "final_empty": false,
+   "context_overflowed": false,
+   "malformed": 0,
+   "malformed_exhausted": false,
+   "tool_surface_narrowed": false,
+   "mutated": true,
+   "wrote_count": 1,
+   "bounces": 0,
+   "bounces_exhausted": false,
+   "sensor_verdict": "",
+   "tool_activations": 0,
+   "tool_deactivations": 0
+  }
+ }
+}

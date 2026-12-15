@@ -18,20 +18,28 @@ var episodeFileRe = regexp.MustCompile(`^(.+)\.rep(\d+)\.json$`)
 // bench/compare.py and bench/mh/stats.py, extended with Go-internal Manvi
 // telemetry.
 type EpisodeRow struct {
-	Task         string         `json:"task"`
-	Rep          int            `json:"rep"`
-	Seed         *int           `json:"seed"`
-	Passed       bool           `json:"passed"`
-	Finished     bool           `json:"finished"`
-	StopReason   string         `json:"stop_reason"`
-	Steps        int            `json:"steps"`
-	ToolCalls    int            `json:"tool_calls"`
-	WallS        float64        `json:"wall_s"`
-	PromptTokens int            `json:"prompt_tokens"`
-	OutputTokens int            `json:"output_tokens"`
-	ToolErrors   int            `json:"tool_errors"`
-	Errors       []string       `json:"errors,omitempty"`
-	Manvi        ManviTelemetry `json:"manvi"`
+	Task                  string         `json:"task"`
+	Rep                   int            `json:"rep"`
+	Seed                  *int           `json:"seed"`
+	Passed                bool           `json:"passed"`
+	Finished              bool           `json:"finished"`
+	StopReason            string         `json:"stop_reason"`
+	Steps                 int            `json:"steps"`
+	ToolCalls             int            `json:"tool_calls"`
+	WallS                 float64        `json:"wall_s"`
+	PromptTokens          int            `json:"prompt_tokens"`
+	OutputTokens          int            `json:"output_tokens"`
+	ToolErrors            int            `json:"tool_errors"`
+	Errors                []string       `json:"errors,omitempty"`
+	Language              string         `json:"language,omitempty"`
+	FailToPassTotal       int            `json:"fail_to_pass_total,omitempty"`
+	FailToPassPassed      int            `json:"fail_to_pass_passed,omitempty"`
+	PassToPassTotal       int            `json:"pass_to_pass_total,omitempty"`
+	PassToPassPassed      int            `json:"pass_to_pass_passed,omitempty"`
+	PassToPassRegressions int            `json:"pass_to_pass_regressions,omitempty"`
+	PatchApplied          *bool          `json:"patch_applied,omitempty"`
+	ImageDigest           string         `json:"image_digest,omitempty"`
+	Manvi                 ManviTelemetry `json:"manvi"`
 }
 
 // EpisodePayload is the JSON object written to {task}.rep{n}.json.

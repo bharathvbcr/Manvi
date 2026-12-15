@@ -1,0 +1,10 @@
+# Pinned SWE-bench-Multilingual + Multi-SWE-bench verification split (v1)
+# 2 Go, 2 Rust, 2 TypeScript, 2 Python instances
+go__cli-flagparse-101
+go__http-router-102
+rust__toml-span-201
+rust__graph-topo-202
+ts__schema-narrow-301
+ts__async-queue-302
+py__interval-merge-401
+py__lru-ttl-402

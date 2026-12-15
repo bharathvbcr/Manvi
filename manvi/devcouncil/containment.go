@@ -485,6 +485,9 @@ func mergeContainmentDenyPaths(files, dirs, extra []string) ([]string, []string)
 // run, and the message says containment was unavailable.
 func (r *Registry) containedShellArgv(ctx context.Context, command string) (*sandbox.WrappedCommand, error) {
 	argv := []string{"sh", "-c", command}
+	if r.deps.ExecCommandWrapper != nil {
+		return r.deps.ExecCommandWrapper(ctx, argv)
+	}
 	switch r.deps.ExecContainment {
 	case "", ContainmentOff:
 		return &sandbox.WrappedCommand{Argv: argv}, nil
