@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -75,6 +76,29 @@ type memguardRegKey struct {
 	pgid  int
 }
 
+// Memguard peer verification outcomes reported by MemguardStatus.Peer.
+const (
+	MemguardPeerPending    = "pending"    // no connection has been verified yet
+	MemguardPeerVerified   = "verified"   // the socket's server runs as root or as this user
+	MemguardPeerUnverified = "unverified" // the platform cannot report the peer; the connection was used unverified
+	MemguardPeerRefused    = "refused"    // the server is another user (or its credentials could not be read): disconnected, so no memguard gate applies
+)
+
+// errMemguardPeerCredUnsupported is what memguardPeerUID returns on platforms
+// with no unix-socket peer credentials.
+var errMemguardPeerCredUnsupported = errors.New("unix socket peer credentials unavailable on this platform")
+
+// MemguardStatus is the memguard client's state as host.resources.status
+// reports it. A refused peer leaves the client disconnected, which admission
+// reads as "no memguard gate", so the refusal is reported here rather than
+// only logged.
+type MemguardStatus struct {
+	Socket     string `json:"socket"`
+	Connected  bool   `json:"connected"`
+	Peer       string `json:"peer"`
+	PeerDetail string `json:"peer_detail,omitempty"`
+}
+
 // MemguardClient maintains an optional, non-blocking connection to memguard's
 // local Unix domain socket. It tracks host memory pressure and swap status for
 // run admission control, registers active managed process groups, and forwards
@@ -91,6 +115,8 @@ type MemguardClient struct {
 	mu            sync.Mutex
 	closed        bool
 	connected     bool
+	peer          string // one of the MemguardPeer* values
+	peerDetail    string
 	pressureLevel int
 	swapHot       bool
 	swapFrac      float64
@@ -120,6 +146,7 @@ func NewMemguardClient(socketPath string, logOut io.Writer) *MemguardClient {
 		cancel:        cancel,
 		pressureLevel: memguardPressureNormal,
 		regs:          make(map[memguardRegKey]memguardReg),
+		peerUID:       memguardPeerUID,
 	}
 	if c.socketPath != "" {
 		c.wg.Add(1)
@@ -148,6 +175,21 @@ func (c *MemguardClient) Connected() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.connected
+}
+
+// Status reports the socket, whether it is connected, and how the server at
+// the other end was verified.
+func (c *MemguardClient) Status() MemguardStatus {
+	if c == nil {
+		return MemguardStatus{Peer: MemguardPeerPending}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	peer := c.peer
+	if peer == "" {
+		peer = MemguardPeerPending
+	}
+	return MemguardStatus{Socket: c.socketPath, Connected: c.connected, Peer: peer, PeerDetail: c.peerDetail}
 }
 
 // PressureState returns the latest observed pressure level, swap-hot flag, and
@@ -336,7 +378,6 @@ func (c *MemguardClient) run() {
 		}
 		if err := c.verifyPeer(conn); err != nil {
 			_ = conn.Close()
-			c.logf("refusing untrusted memguard socket %s: %v", c.socketPath, err)
 			select {
 			case <-c.ctx.Done():
 				return
@@ -350,27 +391,47 @@ func (c *MemguardClient) run() {
 	}
 }
 
+// verifyPeer accepts a memguard server running as root or as this user. It
+// records the outcome for Status and logs only when the outcome changes, so a
+// refused socket retried on backoff does not repeat the same line forever. A
+// platform with no peer credentials is used unverified and says so once.
 func (c *MemguardClient) verifyPeer(conn net.Conn) error {
 	peerFn := c.peerUID
 	if peerFn == nil {
-		if !memguardPeerCredSupported {
-			return nil
-		}
 		peerFn = memguardPeerUID
 	}
-	uconn, ok := conn.(*net.UnixConn)
-	if !ok {
-		return fmt.Errorf("expected unix socket connection, got %T", conn)
+	var (
+		state  string
+		detail string
+		err    error
+	)
+	if uconn, ok := conn.(*net.UnixConn); !ok {
+		err = fmt.Errorf("expected unix socket connection, got %T", conn)
+	} else if uid, perr := peerFn(uconn); errors.Is(perr, errMemguardPeerCredUnsupported) {
+		state, detail = MemguardPeerUnverified, perr.Error()
+	} else if perr != nil {
+		err = fmt.Errorf("verify server peer credentials: %w", perr)
+	} else if selfUID := uint32(os.Geteuid()); uid != 0 && uid != selfUID {
+		err = fmt.Errorf("server runs as uid %d (expected root or %d)", uid, selfUID)
+	} else {
+		state = MemguardPeerVerified
 	}
-	uid, err := peerFn(uconn)
 	if err != nil {
-		return fmt.Errorf("verify server peer credentials: %w", err)
+		state, detail = MemguardPeerRefused, err.Error()
 	}
-	selfUID := uint32(os.Geteuid())
-	if uid != 0 && uid != selfUID {
-		return fmt.Errorf("server runs as uid %d (expected root or %d)", uid, selfUID)
+	c.mu.Lock()
+	changed := c.peer != state || c.peerDetail != detail
+	c.peer, c.peerDetail = state, detail
+	c.mu.Unlock()
+	if changed {
+		switch state {
+		case MemguardPeerRefused:
+			c.logf("refusing untrusted memguard socket %s: %v (memguard admission is off until it is fixed)", c.socketPath, err)
+		case MemguardPeerUnverified:
+			c.logf("memguard socket %s used without verifying its server: %s", c.socketPath, detail)
+		}
 	}
-	return nil
+	return err
 }
 
 func (c *MemguardClient) serveConn(conn net.Conn) {

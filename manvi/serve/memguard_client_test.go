@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -630,3 +631,99 @@ func TestMemguardClientForwardsChildPGIDsAndDrainsOnlyTargetedSession(t *testing
 	}
 }
 
+// syncBuffer is a log sink safe to read while the client's goroutine writes.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func startPeerTestClient(t *testing.T, path string, log io.Writer, peer func(*net.UnixConn) (uint32, error)) *MemguardClient {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	client := &MemguardClient{
+		socketPath:    path,
+		log:           log,
+		peerUID:       peer,
+		ctx:           ctx,
+		cancel:        cancel,
+		pressureLevel: memguardPressureNormal,
+		regs:          make(map[memguardRegKey]memguardReg),
+	}
+	client.wg.Add(1)
+	go client.run()
+	t.Cleanup(func() { _ = client.Close() })
+	return client
+}
+
+// A refused peer leaves the client disconnected, which admission reads as no
+// memguard gate. host.resources.status must say so, and the refusal is logged
+// once rather than on every reconnect attempt.
+func TestMemguardRefusedPeerIsReportedInResourceStatus(t *testing.T) {
+	srv := startMockMemguardServer(t)
+	var logBuf syncBuffer
+	client := startPeerTestClient(t, srv.path, &logBuf, func(*net.UnixConn) (uint32, error) {
+		return uint32(os.Geteuid()) + 1234, nil
+	})
+	steward := NewHostResourceSteward(HostResourceConfig{SkipInitialSample: true})
+	steward.SetMemguardStatusSource(client.Status)
+
+	waitUntil(t, func() bool {
+		mg := steward.Status().Memguard
+		return mg != nil && mg.Peer == MemguardPeerRefused
+	}, "host.resources.status did not report the refused memguard peer")
+	mg := steward.Status().Memguard
+	if mg.Connected || mg.Socket != srv.path || !strings.Contains(mg.PeerDetail, "uid") {
+		t.Fatalf("memguard status = %+v, want disconnected, socket %q and the refused uid", mg, srv.path)
+	}
+	// Let several reconnect attempts pass; the refusal is logged once.
+	time.Sleep(4 * memguardMinReconnect)
+	if n := strings.Count(logBuf.String(), "refusing untrusted memguard socket"); n != 1 {
+		t.Fatalf("refusal logged %d times, want once:\n%s", n, logBuf.String())
+	}
+}
+
+// On a platform without unix peer credentials the connection is used, the
+// status says it was not verified, and the log says so once.
+func TestMemguardUnverifiablePeerIsUsedAndSaidOnce(t *testing.T) {
+	srv := startMockMemguardServer(t)
+	var logBuf syncBuffer
+	client := startPeerTestClient(t, srv.path, &logBuf, func(*net.UnixConn) (uint32, error) {
+		return 0, errMemguardPeerCredUnsupported
+	})
+	waitUntil(t, client.Connected, "client did not connect to an unverifiable peer")
+	st := client.Status()
+	if st.Peer != MemguardPeerUnverified || !st.Connected {
+		t.Fatalf("status = %+v, want connected and unverified", st)
+	}
+	if n := strings.Count(logBuf.String(), "without verifying its server"); n != 1 {
+		t.Fatalf("unverified peer logged %d times, want once:\n%s", n, logBuf.String())
+	}
+}
+
+// A trusted peer is reported verified, and a steward with no memguard source
+// leaves the field out.
+func TestMemguardVerifiedPeerStatus(t *testing.T) {
+	srv := startMockMemguardServer(t)
+	client := startPeerTestClient(t, srv.path, io.Discard, func(*net.UnixConn) (uint32, error) {
+		return uint32(os.Geteuid()), nil
+	})
+	waitUntil(t, client.Connected, "client did not connect to a trusted peer")
+	if st := client.Status(); st.Peer != MemguardPeerVerified {
+		t.Fatalf("status = %+v, want verified", st)
+	}
+	if got := NewHostResourceSteward(HostResourceConfig{SkipInitialSample: true}).Status().Memguard; got != nil {
+		t.Fatalf("steward without a memguard client reported %+v", got)
+	}
+}

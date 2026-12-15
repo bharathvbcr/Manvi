@@ -2,13 +2,8 @@
 
 package serve
 
-import (
-	"errors"
-	"net"
-)
-
-const memguardPeerCredSupported = false
+import "net"
 
 func memguardPeerUID(*net.UnixConn) (uint32, error) {
-	return 0, errors.New("unix socket peer credentials unavailable on this platform")
+	return 0, errMemguardPeerCredUnsupported
 }

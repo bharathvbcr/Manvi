@@ -9,8 +9,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const memguardPeerCredSupported = true
-
 // memguardPeerUID returns the kernel-verified effective peer UID of a Unix
 // socket connection via LOCAL_PEERCRED without requiring CGO.
 func memguardPeerUID(conn *net.UnixConn) (uint32, error) {

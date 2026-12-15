@@ -8,8 +8,6 @@ import (
 	"syscall"
 )
 
-const memguardPeerCredSupported = true
-
 // memguardPeerUID returns the kernel-verified peer UID of a Unix socket
 // connection via SO_PEERCRED.
 func memguardPeerUID(conn *net.UnixConn) (uint32, error) {
