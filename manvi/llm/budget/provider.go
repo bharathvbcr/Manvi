@@ -154,6 +154,13 @@ func (p *Provider) ReplayableOn(fromModel, toModel string) bool {
 	return fromModel == toModel
 }
 
+// RequiresTextOnlyToolHistory forwards the inner provider's text-only tool
+// history rule, so metering a provider never changes how PrepareHistoryFor
+// lowers tool calls and results.
+func (p *Provider) RequiresTextOnlyToolHistory(model string) bool {
+	return llm.RequiresTextOnlyToolHistory(p.Inner, model)
+}
+
 // Stream reserves before every HTTP attempt the inner provider makes, retries
 // included, and settles the attempt that answered from its reported usage.
 func (p *Provider) Stream(ctx context.Context, req llm.Request) (llm.Stream, error) {

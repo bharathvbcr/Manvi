@@ -17,6 +17,7 @@
 package llm
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -235,6 +236,36 @@ type ReasoningReplayer interface {
 	ReplayableOn(fromModel, toModel string) bool
 }
 
+// TextOnlyToolHistory is implemented by an adapter that can report whether a
+// target model requires historical tool calls and tool results to be lowered
+// into plain text blocks instead of native tool wire roles.
+//
+// Completion-only local models run in ToolModeTextFallback: tool schemas are
+// injected into the system prompt and <tool_call> blocks are recovered from
+// assistant text, so replaying native assistant.tool_calls or role:"tool"
+// messages on later turns fails on servers that do not support native tools.
+// Lowering tool history in PrepareHistoryFor keeps wire serialization, token
+// budgeting, and history inspection aligned on the exact text sent to the model.
+//
+// An adapter that does not implement this interface is treated as supporting
+// native tool history blocks (returning false).
+type TextOnlyToolHistory interface {
+	RequiresTextOnlyToolHistory(model string) bool
+}
+
+// RequiresTextOnlyToolHistory reports whether target/targetModel requires
+// historical ToolCallBlock and ToolResultBlock entries to be lowered into text
+// blocks by PrepareHistoryFor.
+func RequiresTextOnlyToolHistory(target Provider, targetModel string) bool {
+	if target == nil {
+		return false
+	}
+	if p, ok := target.(TextOnlyToolHistory); ok {
+		return p.RequiresTextOnlyToolHistory(targetModel)
+	}
+	return false
+}
+
 // providerAnthropic is the name the Anthropic adapter reports. It is repeated
 // here, not imported, because the adapter imports this package; a test in
 // llm/anthropic holds the two together.
@@ -356,6 +387,7 @@ func prepareHistory(messages []Message, target Provider, targetModel string) ([]
 	var drops []Drop
 	var pendingEmptied []int
 	targetProvider := target.Name()
+	lowerTools := RequiresTextOnlyToolHistory(target, targetModel)
 
 	appendNormalized := func(msg Message) {
 		if len(out) > 0 && isTextOnlyUser(out[len(out)-1]) && isTextOnlyUser(msg) {
@@ -379,6 +411,9 @@ func prepareHistory(messages []Message, target Provider, targetModel string) ([]
 
 	for i, msg := range messages {
 		if msg.Role != RoleAssistant || msg.Provenance == nil || MessageReasoningReplayable(msg, target, targetModel) {
+			if lowerTools {
+				msg = lowerMessageToolBlocks(msg)
+			}
 			appendNormalized(msg)
 			continue
 		}
@@ -438,6 +473,9 @@ func prepareHistory(messages []Message, target Provider, targetModel string) ([]
 			Provider: msg.Provenance.Provider,
 			Model:    msg.Provenance.Model,
 		}
+		if lowerTools {
+			kept = lowerMessageToolBlocks(kept)
+		}
 		appendNormalized(kept)
 
 		if len(drop.Blocks) > 0 || drop.ReplayState {
@@ -445,6 +483,130 @@ func prepareHistory(messages []Message, target Provider, targetModel string) ([]
 		}
 	}
 	return out, drops
+}
+
+// lowerMessageToolBlocks rewrites ToolCallBlock entries into <tool_call>
+// TextBlock content and ToolResultBlock entries into <tool_response> TextBlock
+// content without mutating msg.Content. Messages with no tool blocks are
+// returned untouched.
+func lowerMessageToolBlocks(msg Message) Message {
+	hasToolBlock := false
+	for _, block := range msg.Content {
+		switch block.(type) {
+		case ToolCallBlock, ToolResultBlock:
+			hasToolBlock = true
+		}
+		if hasToolBlock {
+			break
+		}
+	}
+	if !hasToolBlock {
+		return msg
+	}
+
+	lowered := make([]ContentBlock, 0, len(msg.Content))
+	prevWasLoweredCall := false
+	for _, block := range msg.Content {
+		switch b := block.(type) {
+		case ToolCallBlock:
+			text := formatTextToolCall(b)
+			if msg.Role == RoleAssistant && len(lowered) > 0 {
+				if prev, ok := lowered[len(lowered)-1].(TextBlock); ok && prev.Text != "" && !strings.HasSuffix(prev.Text, "\n") {
+					text = "\n" + text
+				}
+			}
+			lowered = append(lowered, TextBlock{Text: text})
+			prevWasLoweredCall = true
+		case ToolResultBlock:
+			text, extras := formatTextToolResult(b)
+			lowered = append(lowered, TextBlock{Text: text})
+			lowered = append(lowered, extras...)
+			prevWasLoweredCall = false
+		case TextBlock:
+			if msg.Role == RoleAssistant && prevWasLoweredCall && b.Text != "" && !strings.HasPrefix(b.Text, "\n") {
+				b = TextBlock{Text: "\n" + b.Text}
+			}
+			lowered = append(lowered, b)
+			prevWasLoweredCall = false
+		default:
+			lowered = append(lowered, block)
+			prevWasLoweredCall = false
+		}
+	}
+	out := msg
+	out.Content = lowered
+	return out
+}
+
+type textToolCallPayload struct {
+	Name      string          `json:"name"`
+	Arguments json.RawMessage `json:"arguments"`
+}
+
+// formatTextToolCall renders a ToolCallBlock in the deterministic <tool_call>
+// JSON format expected by text-fallback models and prompt instructions.
+func formatTextToolCall(call ToolCallBlock) string {
+	args := normalizeToolCallArguments(call.Arguments)
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(textToolCallPayload{
+		Name:      call.Name,
+		Arguments: args,
+	}); err != nil {
+		// Fallback should be unreachable because args is valid JSON.
+		return fmt.Sprintf("<tool_call>\n{\"name\":%q,\"arguments\":{}}\n</tool_call>", call.Name)
+	}
+	payload := strings.TrimRight(buf.String(), "\n")
+	return "<tool_call>\n" + payload + "\n</tool_call>"
+}
+
+func normalizeToolCallArguments(raw json.RawMessage) json.RawMessage {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return json.RawMessage(`{}`)
+	}
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, trimmed); err == nil {
+		return json.RawMessage(compact.Bytes())
+	}
+	// Preserve malformed raw arguments deterministically as a JSON string
+	// rather than failing or dropping them.
+	if encoded, err := json.Marshal(string(trimmed)); err == nil {
+		return json.RawMessage(encoded)
+	}
+	return json.RawMessage(`{}`)
+}
+
+// formatTextToolResult renders a ToolResultBlock in the deterministic
+// <tool_response> format paired with <tool_call> in text-fallback mode. Any
+// non-text inner blocks (such as images) are returned separately so capability
+// validation still observes them.
+func formatTextToolResult(result ToolResultBlock) (string, []ContentBlock) {
+	var body strings.Builder
+	var extras []ContentBlock
+	for _, inner := range result.Content {
+		if t, ok := inner.(TextBlock); ok {
+			body.WriteString(t.Text)
+		} else {
+			extras = append(extras, inner)
+		}
+	}
+	content := body.String()
+	if result.IsError {
+		if content == "" {
+			content = "ERROR:"
+		} else {
+			content = "ERROR: " + content
+		}
+	}
+	if content == "" {
+		return "<tool_response>\n</tool_response>", extras
+	}
+	if strings.HasSuffix(content, "\n") {
+		return "<tool_response>\n" + content + "</tool_response>", extras
+	}
+	return "<tool_response>\n" + content + "\n</tool_response>", extras
 }
 
 // isTextOnlyUser reports whether msg is a RoleUser message containing one or

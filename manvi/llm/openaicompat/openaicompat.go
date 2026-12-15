@@ -428,6 +428,14 @@ func (a *Adapter) buildRequestWithMode(req llm.Request, mode ToolMode) (*wireReq
 		out.Messages = append(out.Messages, wireMessage{Role: "system", Content: system})
 	}
 	for i, msg := range req.Messages {
+		if mode == ToolModeTextFallback {
+			for _, block := range msg.Content {
+				switch block.(type) {
+				case llm.ToolCallBlock, llm.ToolResultBlock:
+					return nil, fmt.Errorf("%s: message %d: %s blocks are not sendable in text-fallback mode and must be lowered by PrepareHistoryFor", a.opts.Name, i, block.Kind())
+				}
+			}
+		}
 		converted, err := toWireMessagesWithErrorFormatter(msg, a.opts.Name, a.opts.FormatToolError)
 		if err != nil {
 			return nil, fmt.Errorf("%s: message %d: %w", a.opts.Name, i, err)
@@ -463,7 +471,8 @@ func formatFallbackToolsPrompt(tools []llm.ToolSchema) string {
 	b.WriteString("You may call tools by emitting one or more blocks in this exact format:\n")
 	b.WriteString("<tool_call>\n")
 	b.WriteString(`{"name": "<tool_name>", "arguments": {<json_arguments>}}`)
-	b.WriteString("\n</tool_call>\n\nAvailable tools:")
+	b.WriteString("\n</tool_call>\n")
+	b.WriteString("Tool results will be provided in user messages wrapped in <tool_response>...</tool_response> blocks.\n\nAvailable tools:")
 	for _, tool := range tools {
 		b.WriteString("\n- ")
 		b.WriteString(tool.Name)
