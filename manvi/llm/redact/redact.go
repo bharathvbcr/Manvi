@@ -352,6 +352,15 @@ func cloneRequest(req llm.Request) (llm.Request, error) {
 	cloned.PresencePenalty = cloneFloatPtr(req.PresencePenalty)
 	cloned.FrequencyPenalty = cloneFloatPtr(req.FrequencyPenalty)
 	cloned.Seed = cloneIntPtr(req.Seed)
+	if req.ResponseFormat != nil {
+		rf := *req.ResponseFormat
+		if req.ResponseFormat.JSONSchema != nil {
+			js := *req.ResponseFormat.JSONSchema
+			js.Schema = cloneRawJSON(req.ResponseFormat.JSONSchema.Schema)
+			rf.JSONSchema = &js
+		}
+		cloned.ResponseFormat = &rf
+	}
 	return cloned, nil
 }
 
