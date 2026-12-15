@@ -727,3 +727,54 @@ func TestMemguardVerifiedPeerStatus(t *testing.T) {
 		t.Fatalf("steward without a memguard client reported %+v", got)
 	}
 }
+
+// Every unregister memguard receives names both the job and the group. A
+// child's unregister, a worker whose PID is unknown (0), and the job's final
+// sweep never send a job-only line, which memguard would apply to every
+// group of the job, the worker's included.
+func TestMemguardUnregistersAlwaysCarryJobAndPGID(t *testing.T) {
+	srv := startMockMemguardServer(t)
+	client := NewMemguardClient(srv.path, io.Discard)
+	t.Cleanup(func() { _ = client.Close() })
+	waitUntil(t, client.Connected, "memguard client did not connect")
+	r := &ManagedRunner{}
+	r.SetMemguardClient(client)
+
+	job := &managedJob{id: "run-pg", childPGIDs: map[int]struct{}{}}
+	r.memguardRegister(job.id, 100) // the worker
+	r.memguardRegister(job.id, 200) // a child group
+	job.childPGIDs[200] = struct{}{}
+	for range 2 {
+		srv.awaitMsg(t, "register")
+	}
+
+	r.memguardUnregister(job.id, 0)   // a worker with no known PID
+	r.memguardUnregister("", 200)     // no job
+	r.memguardUnregisterJob(job, 100) // the job's final sweep: worker, then children
+
+	var got []memguardMsg
+	for range 2 {
+		got = append(got, srv.awaitMsg(t, "unregister"))
+	}
+	select {
+	case m := <-srv.msgs:
+		t.Fatalf("unexpected extra message %+v", m)
+	case <-time.After(150 * time.Millisecond):
+	}
+	seen := map[int]bool{}
+	for _, m := range got {
+		if m.JobID != "run-pg" || m.PGID <= 0 {
+			t.Fatalf("unregister %+v lacks a job id or a pgid", m)
+		}
+		seen[m.PGID] = true
+	}
+	if !seen[100] || !seen[200] {
+		t.Fatalf("unregisters %+v, want one for the worker (100) and one for the child (200)", got)
+	}
+	client.mu.Lock()
+	left := len(client.regs)
+	client.mu.Unlock()
+	if left != 0 {
+		t.Fatalf("%d registrations left after the job's sweep", left)
+	}
+}

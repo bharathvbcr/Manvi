@@ -276,32 +276,18 @@ func (c *MemguardClient) Register(jobID string, pgid int, drainFor time.Duration
 	})
 }
 
-// Unregister removes a finished managed job's registration (for a specific
-// pgid, or all registrations for jobID when pgid <= 0) and notifies memguard
-// without blocking.
+// Unregister removes one (jobID, pgid) registration and notifies memguard
+// without blocking. Both are required: memguard reads an unregister without a
+// pgid as "every group of this job", so a child group's unregister sent
+// without its pgid would also drop the worker's own registration, and one
+// without a job id could drop another job's group that reused the number.
 func (c *MemguardClient) Unregister(jobID string, pgid int) {
 	jobID = strings.TrimSpace(jobID)
-	if c == nil || (jobID == "" && pgid <= 0) {
+	if c == nil || jobID == "" || pgid <= 0 {
 		return
 	}
 	c.mu.Lock()
-	if pgid > 0 {
-		if jobID != "" {
-			delete(c.regs, memguardRegKey{jobID: jobID, pgid: pgid})
-		} else {
-			for k := range c.regs {
-				if k.pgid == pgid {
-					delete(c.regs, k)
-				}
-			}
-		}
-	} else if jobID != "" {
-		for k := range c.regs {
-			if k.jobID == jobID {
-				delete(c.regs, k)
-			}
-		}
-	}
+	delete(c.regs, memguardRegKey{jobID: jobID, pgid: pgid})
 	sendCh := c.send
 	closed := c.closed
 	c.mu.Unlock()
