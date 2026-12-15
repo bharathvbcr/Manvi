@@ -470,7 +470,7 @@ func (s *stream) Response() (llm.Response, error) {
 	// A server that does parse them (every hosted provider) never leaves a call
 	// in the text, so anything in the text that looks like one is the model
 	// quoting an example, and running it would execute prose.
-	if s.textFallback && !s.assembler.hasCalls() && visibleText != "" {
+	if s.textFallback && len(s.tools) > 0 && !s.assembler.hasCalls() && visibleText != "" {
 		cleaned, extracted, fbMalformed, format := extractFallbackToolCallsWithIDs(visibleText, s.tools, s.idGen, effectiveStop)
 		if len(extracted) > 0 || len(fbMalformed) > 0 {
 			visibleText = cleaned
