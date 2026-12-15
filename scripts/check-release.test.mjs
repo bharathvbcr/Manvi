@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -16,6 +16,7 @@ import {
   expectedBinaries,
   expectedSboms,
   goModPinProblems,
+  inTreeModuleProblems,
   notesProblems,
   main,
   parsePins,
@@ -357,6 +358,65 @@ describe("go.mod pins", () => {
     const problems = goModPinProblems(root);
     assert.ok(problems.some((p) => p.includes("replace directive")), problems.join("\n"));
     assert.ok(problems.some((p) => p.includes("bare v0.0.0")), problems.join("\n"));
+  });
+});
+
+describe("in-tree Go modules", () => {
+  const MOD = "github.com/bharathvbcr/Manvi/hosttelemetry";
+
+  /** A copy of this repository's manvi/go.mod, go.sum, LICENSE and hosttelemetry/, in git. */
+  function copyFixture() {
+    const root = mkdtempSync(path.join(tmpdir(), "manvi-intree-"));
+    tempDirs.push(root);
+    mkdirSync(path.join(root, "manvi"), { recursive: true });
+    for (const f of ["go.mod", "go.sum"]) {
+      writeFileSync(path.join(root, "manvi", f), readFileSync(path.join(REPO_ROOT, "manvi", f)));
+    }
+    writeFileSync(path.join(root, "LICENSE"), readFileSync(path.join(REPO_ROOT, "LICENSE")));
+    const src = path.join(REPO_ROOT, "hosttelemetry");
+    mkdirSync(path.join(root, "hosttelemetry"), { recursive: true });
+    for (const f of readdirSync(src)) {
+      writeFileSync(path.join(root, "hosttelemetry", f), readFileSync(path.join(src, f)));
+    }
+    return root;
+  }
+
+  it("accepts this repository's hosttelemetry/ against the pin in manvi/go.mod", () => {
+    const { errors } = inTreeModuleProblems(REPO_ROOT);
+    assert.deepEqual(errors, []);
+  });
+
+  it("fails when hosttelemetry/ differs from the pinned module by one byte", () => {
+    const root = copyFixture();
+    const file = path.join(root, "hosttelemetry", "policy.go");
+    writeFileSync(file, readFileSync(file, "utf8") + "\n");
+    const { errors } = inTreeModuleProblems(root);
+    assert.equal(errors.length, 1, errors.join("\n"));
+    assert.match(errors[0], /hosttelemetry\/ is not byte-identical/);
+  });
+
+  it("fails when hosttelemetry/ gains a file the pinned module does not have", () => {
+    const root = copyFixture();
+    writeFileSync(path.join(root, "hosttelemetry", "extra.go"), "package hosttelemetry\n");
+    const { errors } = inTreeModuleProblems(root);
+    assert.ok(errors.some((e) => /not byte-identical/.test(e)), errors.join("\n"));
+  });
+
+  it("fails when manvi/go.sum has no hash for the pinned in-tree module", () => {
+    const root = copyFixture();
+    const sum = path.join(root, "manvi", "go.sum");
+    writeFileSync(sum, readFileSync(sum, "utf8").split("\n").filter((l) => !l.startsWith(MOD + " ")).join("\n"));
+    const { errors } = inTreeModuleProblems(root);
+    assert.ok(errors.some((e) => /has no h1 hash/.test(e)), errors.join("\n"));
+  });
+
+  it("reports the ancestry half NOT COVERED, not passed, in a clone without the pinned commit", () => {
+    const root = copyFixture();
+    execFileSync("git", ["-C", root, "init", "-q"]);
+    const { errors, notCovered } = inTreeModuleProblems(root);
+    assert.deepEqual(errors, []);
+    assert.equal(notCovered.length, 1, notCovered.join("\n"));
+    assert.match(notCovered[0], /does not have/);
   });
 });
 

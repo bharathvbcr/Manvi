@@ -16,12 +16,15 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
+	"github.com/bharathvbcr/Manvi/manvi/internal/harnessrun"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
 	"github.com/bharathvbcr/Manvi/manvi/llm/replay"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
+	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
 
 // These pin what each of the three faces hands the agent loop, observed from
@@ -247,7 +250,7 @@ func TestTheTUILocalAdapterClampsOutputToSmallDiscoveredWindow(t *testing.T) {
 			}
 
 			reg := registryWith(t, set)
-			cfg, err := localConfig(reg)
+			cfg, err := harnessrun.DefaultLocalConfig(reg)
 			if err != nil {
 				t.Fatalf("localConfig: %v", err)
 			}
@@ -275,16 +278,21 @@ func TestTheTUIsEndOfTurnCheckIsOnTheLoopsBus(t *testing.T) {
 // TestASubAgentLeavesTheOutputBoundToTheAdapterAndHasNoSensor: a child names no
 // output bound, and has no end-of-turn check of its own — its written paths
 // come back to the parent, whose check covers them (SubAgentResult.Wrote).
+// The loop's built-in truncated continuation still finishes a cut-off answer,
+// while the absence of any forwarded verify.report proves no sensor ran on the
+// child's bus.
 func TestASubAgentLeavesTheOutputBoundToTheAdapterAndHasNoSensor(t *testing.T) {
 	p := truncatedThenDone()
 	models := llm.NewRegistry()
 	if err := models.Register(p); err != nil {
 		t.Fatal(err)
 	}
+	sink := &capturingSink{}
 	r := &subAgentRunner{}
 	r.attach(subAgentConfig{
 		provider: p, models: models, model: "m",
 		registry: tools.NewRegistry(bus.New()), systemPrompt: "child prompt",
+		sink: sink,
 	})
 	if _, err := r.RunSubAgent(context.Background(), devcouncil.SubAgentRequest{
 		Label: "worker", Prompt: "answer me", ReadOnly: true,
@@ -292,9 +300,18 @@ func TestASubAgentLeavesTheOutputBoundToTheAdapterAndHasNoSensor(t *testing.T) {
 		t.Fatalf("RunSubAgent: %v", err)
 	}
 	reqs := p.Requests()
-	if len(reqs) != 1 {
-		t.Fatalf("the child was asked %d time(s), want 1: a child has no end-of-turn check, "+
-			"so nothing bounces its truncated answer", len(reqs))
+	if len(reqs) != 2 {
+		t.Fatalf("the child was asked %d time(s), want 2: the loop's built-in truncated "+
+			"continuation should bounce the cut-off answer once", len(reqs))
+	}
+	lastMsg := reqs[1].Messages[len(reqs[1].Messages)-1]
+	if got := lastMsg.Text(); got != agent.TruncatedBouncePrompt() {
+		t.Fatalf("bounce prompt = %q, want %q", got, agent.TruncatedBouncePrompt())
+	}
+	for _, ev := range sink.events {
+		if ev.Kind == ui.KindVerifyReport {
+			t.Fatalf("child emitted %s (%+v), want no end-of-turn sensor report", ev.Kind, ev)
+		}
 	}
 	if got := reqs[0].MaxTokens; got != 0 {
 		t.Fatalf("child request MaxTokens = %d, want 0 (left to the adapter)", got)

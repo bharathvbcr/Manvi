@@ -377,6 +377,18 @@ type UsageReporter interface {
 	UsageSoFar() (Usage, bool)
 }
 
+// RuntimeContextProber is optionally implemented by a Provider that can query
+// its backend for the active runtime context window of a model (for example
+// llama.cpp /props, Ollama /api/ps, vLLM /v1/models max_model_len, or MLX
+// /health).
+//
+// Implementations must honour ctx's deadline, degrade silently when the server
+// does not expose runtime context metadata, and return (0, false) rather than
+// a static fallback when no active runtime window could be verified.
+type RuntimeContextProber interface {
+	ProbeRuntimeContext(ctx context.Context, model string) (int, bool)
+}
+
 // Provider is one model backend behind the seam.
 type Provider interface {
 	// Name is the adapter's stable identifier, e.g. "anthropic" or "xai". It is

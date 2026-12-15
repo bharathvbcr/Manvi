@@ -1,0 +1,197 @@
+{
+  "cells": {
+    "replay-ci-model|manvi": {
+      "role": "unknown",
+      "n_repeats": 2,
+      "n": 8,
+      "n_usable": 8,
+      "n_starved": 0,
+      "n_unserved": 0,
+      "prompt_tokens": 9260,
+      "tool_calls": 16,
+      "tool_errors": 0,
+      "infra_errors": 0,
+      "tool_error_rate_per_episode": 0.0,
+      "tool_error_rate_per_call": 0.0,
+      "rates": {
+        "0": 1.0,
+        "1": 1.0
+      },
+      "mean": 1.0,
+      "lo": 1.0,
+      "hi": 1.0,
+      "finished": 0,
+      "finish_rate": 0.0
+    }
+  },
+  "deltas": {},
+  "interaction": {
+    "_note": "need two models with full+baseline"
+  },
+  "per_task": {
+    "replay-ci-model|manvi": {
+      "binsearch": {
+        "passed": 2,
+        "n": 2
+      },
+      "classfix": {
+        "passed": 2,
+        "n": 2
+      },
+      "intervals": {
+        "passed": 2,
+        "n": 2
+      },
+      "ttlcache": {
+        "passed": 2,
+        "n": 2
+      }
+    }
+  },
+  "stops": {
+    "replay-ci-model|manvi": {
+      "end_turn": 8
+    }
+  },
+  "provenance": {
+    "replay-ci-model|manvi": {
+      "dirs": [
+        "replay-ci-model__manvi__pr-replay"
+      ],
+      "pooled": false,
+      "reps": [
+        0,
+        1
+      ],
+      "rep_denominators": {
+        "0": 4,
+        "1": 4
+      },
+      "ragged_reps": [],
+      "protocol": {
+        "concurrency": 1,
+        "containment": true,
+        "env_api_endpoint": "replay",
+        "env_api_provider": "replay",
+        "env_client_node": "redacted-host",
+        "env_client_platform": "darwin/arm64",
+        "env_gpu": null,
+        "env_node": null,
+        "env_ollama_version": null,
+        "env_platform": "replay",
+        "max_steps": 10,
+        "max_wall": 120,
+        "num_ctx": null,
+        "num_predict": null,
+        "reasoning_effort": null,
+        "runner": "manvibench",
+        "share_gpu": false,
+        "shell_env": "scrubbed",
+        "temperature": null,
+        "think": false,
+        "top_p": null
+      },
+      "protocol_drift": [],
+      "protocol_drift_allowed": false
+    }
+  },
+  "interaction_paired": {
+    "_note": "need two models with full+baseline"
+  },
+  "degenerate_intervals": {
+    "cells:replay-ci-model|manvi": "no observed variance across 2 repeats (every repeat 1): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+  },
+  "cell_metrics": {
+    "replay-ci-model|manvi": {
+      "prompt_tokens": {
+        "n_repeats": 2,
+        "n_usable": 8,
+        "by_repeat": {
+          "0": 1157.5,
+          "1": 1157.5
+        },
+        "mean": 1157.5,
+        "lo": 1157.5,
+        "hi": 1157.5
+      },
+      "output_tokens": {
+        "n_repeats": 2,
+        "n_usable": 8,
+        "by_repeat": {
+          "0": 236.0,
+          "1": 236.0
+        },
+        "mean": 236.0,
+        "lo": 236.0,
+        "hi": 236.0
+      },
+      "wall_s": {
+        "n_repeats": 2,
+        "n_usable": 8,
+        "by_repeat": {
+          "0": 0.0,
+          "1": 0.0
+        },
+        "mean": 0.0,
+        "lo": 0.0,
+        "hi": 0.0
+      },
+      "tool_errors": {
+        "n_repeats": 2,
+        "n_usable": 8,
+        "by_repeat": {
+          "0": 0.0,
+          "1": 0.0
+        },
+        "mean": 0.0,
+        "lo": 0.0,
+        "hi": 0.0
+      }
+    }
+  },
+  "unseeded": [
+    "replay-ci-model [manvi]: 8 row(s) with no seed recorded; seed pairing is unverifiable for this cell"
+  ],
+  "sensitivity": {
+    "_rule": "Preregistration \u00a77 dual report. `cells.*` is the primary analysis (serving errors scored as failures). This section re-estimates every cell, paired delta and confirmatory test with non-timeout `error:*` episodes removed (mh.stats.is_infra_failure: stop_reason error:*, no timeout named in the stop reason or error text, not already excluded as starved). `infra_failure_rate` is n_infra / n_usable. Errored episodes are NOT assumed failed: the final verifier runs after an error, so `n_infra_passed` of them passed and are removed with the rest. Same estimator, same weights rule, same \u0160id\u00e1k family as the primary analysis.",
+    "cells": {
+      "replay-ci-model|manvi": {
+        "n_usable": 8,
+        "n_infra": 0,
+        "n_infra_passed": 0,
+        "infra_failure_rate": 0.0,
+        "n_scored": 8,
+        "n_repeats": 2,
+        "rates": {
+          "0": 1.0,
+          "1": 1.0
+        },
+        "mean": 1.0,
+        "lo": 1.0,
+        "hi": 1.0,
+        "primary_mean": 1.0,
+        "shift": 0.0,
+        "degenerate": "no observed variance across 2 repeats (every repeat 1): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+      }
+    },
+    "deltas": {},
+    "confirmatory": {}
+  },
+  "unserved_cells": {},
+  "coverage": {
+    "skipped": true,
+    "reason": "--no-coverage-audit was passed",
+    "nominal": 0.95,
+    "measured": null
+  },
+  "multiplicity": {
+    "n_intervals": 0,
+    "n_excluding_zero": 0,
+    "nominal_per_interval_coverage": 0.95,
+    "fwer_at_nominal_coverage": 0.0,
+    "sidak_alpha_for_fwer": 0.05,
+    "fwer_target": 0.05,
+    "correction_applied": false,
+    "note": "No multiplicity correction is applied to the reported intervals; these are the numbers needed to read them. With this many intervals, one excluding zero is the expected outcome under a global null, not a finding."
+  }
+}

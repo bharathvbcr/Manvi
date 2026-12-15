@@ -811,3 +811,84 @@ func TestNonOllamaServerReceivesNoNumCtxField(t *testing.T) {
 		})
 	}
 }
+
+// TestToolErrorResultsAreMarkedByDefault verifies that local.Adapter inherits
+// openaicompat's default transport.FormatToolError without extra wiring.
+func TestToolErrorResultsAreMarkedByDefault(t *testing.T) {
+	const model = "qwen-local"
+	var rawBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{{"id": model}},
+			})
+		case "/v1/chat/completions":
+			raw, _ := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+			rawBody = string(raw)
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n")
+			_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	a := New(Config{BaseURL: srv.URL + "/v1", SupportsTools: true}, noCredential)
+	stream, err := a.Stream(context.Background(), llm.Request{
+		Model: model,
+		Messages: []llm.Message{
+			{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "check files"}}},
+			{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
+				llm.ToolCallBlock{ID: "call_err", Name: "read_file", Arguments: json.RawMessage(`{"path":"missing.go"}`)},
+				llm.ToolCallBlock{ID: "call_empty_err", Name: "read_file", Arguments: json.RawMessage(`{"path":"denied.go"}`)},
+				llm.ToolCallBlock{ID: "call_ok", Name: "read_file", Arguments: json.RawMessage(`{"path":"ok.go"}`)},
+			}},
+			{Role: llm.RoleUser, Content: []llm.ContentBlock{
+				llm.ToolResultBlock{ToolCallID: "call_err", IsError: true, Content: []llm.ContentBlock{llm.TextBlock{Text: "permission denied"}}},
+				llm.ToolResultBlock{ToolCallID: "call_empty_err", IsError: true, Content: []llm.ContentBlock{llm.TextBlock{Text: ""}}},
+				llm.ToolResultBlock{ToolCallID: "call_ok", IsError: false, Content: []llm.ContentBlock{llm.TextBlock{Text: "package ok"}}},
+			}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	for {
+		if _, err := stream.Next(); err != nil {
+			break
+		}
+	}
+	_ = stream.Close()
+
+	if strings.Contains(rawBody, `"is_error"`) {
+		t.Fatalf("non-standard is_error field sent on wire:\n%s", rawBody)
+	}
+	var body struct {
+		Messages []struct {
+			Role       string `json:"role"`
+			Content    string `json:"content"`
+			ToolCallID string `json:"tool_call_id"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal([]byte(rawBody), &body); err != nil {
+		t.Fatalf("unmarshal request body: %v", err)
+	}
+	got := map[string]string{}
+	for _, m := range body.Messages {
+		if m.Role == "tool" {
+			got[m.ToolCallID] = m.Content
+		}
+	}
+	want := map[string]string{
+		"call_err":       "ERROR: permission denied",
+		"call_empty_err": "ERROR: (no output)",
+		"call_ok":        "package ok",
+	}
+	for id, w := range want {
+		if got[id] != w {
+			t.Errorf("tool result %s = %q, want %q", id, got[id], w)
+		}
+	}
+}

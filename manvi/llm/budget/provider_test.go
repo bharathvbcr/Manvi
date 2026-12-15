@@ -284,6 +284,23 @@ func TestMeteringKeepsTheInnerReplayRule(t *testing.T) {
 	}
 }
 
+type textOnlyToolInner struct{ llm.Provider }
+
+func (textOnlyToolInner) RequiresTextOnlyToolHistory(m string) bool { return m == "text-only" }
+
+func TestMeteringForwardsTextOnlyToolHistory(t *testing.T) {
+	var p llm.Provider = &budget.Provider{
+		Inner:  textOnlyToolInner{Provider: anthropic.New("", adaptertest.Secret("fixture-key"))},
+		Ledger: ledger(t, 1),
+	}
+	if !llm.RequiresTextOnlyToolHistory(p, "text-only") {
+		t.Fatal("budget.Provider hid inner TextOnlyToolHistory=true")
+	}
+	if llm.RequiresTextOnlyToolHistory(p, "native") {
+		t.Fatal("budget.Provider returned true for native model")
+	}
+}
+
 func TestARateLimitedAttemptIsNotCountedAsSpend(t *testing.T) {
 	l := ledger(t, 1_000_000_000)
 	var calls atomic.Int32

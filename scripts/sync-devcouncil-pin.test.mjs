@@ -32,16 +32,41 @@ function sampleManifest(overrides = {}) {
         sha256: "1".repeat(64),
       },
     ],
-    companion_binaries: ["dcstore", "dcverify", "dcgrep"],
+    analysis_binaries: ["devmap", "dcstore", "dcverify", "dcgrep", "dcredact"],
+    companion_binaries: ["dcstore", "dcverify", "dcgrep", "dcredact"],
     ...overrides,
   };
 }
 
 describe("Manvi sync-devcouncil-pin", () => {
-  it("rejects manifests without devmap-cli-installer.sh or with bad digests", () => {
+  it("rejects a manifest with no devmap store schema, which would leave the installer's devmap gate stale", () => {
+    const m = sampleManifest();
+    delete m.schemas.devmap_store;
+    assert.throws(() => validateCompatManifest(m), /schemas\.devmap_store\.current_schema_version/);
+  });
+
+  it("rejects manifests without devmap-cli-installer.sh, without dcredact, or with bad digests", () => {
     assert.throws(
       () => validateCompatManifest(sampleManifest({ installers: [] })),
       /does not list devmap-cli-installer\.sh/,
+    );
+    assert.throws(
+      () =>
+        validateCompatManifest(
+          sampleManifest({
+            analysis_binaries: ["devmap", "dcstore", "dcverify", "dcgrep"],
+          }),
+        ),
+      /missing required binary: dcredact/,
+    );
+    assert.throws(
+      () =>
+        validateCompatManifest(
+          sampleManifest({
+            companion_binaries: ["dcstore", "dcverify", "dcgrep"],
+          }),
+        ),
+      /missing required binary: dcredact/,
     );
     assert.throws(
       () =>
@@ -79,6 +104,9 @@ describe("Manvi sync-devcouncil-pin", () => {
 
       const installSh = readFileSync(path.join(dir, "scripts", "install.sh"), "utf8");
       assert.ok(installSh.includes('DEVCOUNCIL_RELEASE_TAG="v0.3.0"'));
+      assert.ok(installSh.includes('DEVCOUNCIL_EXPECTED_DC_STORE_SCHEMA="11"'));
+      assert.ok(installSh.includes('DEVCOUNCIL_EXPECTED_WORKBENCH_SCHEMA="18"'));
+      assert.ok(installSh.includes('DEVCOUNCIL_EXPECTED_DEVMAP_SCHEMA="34"'));
       // Verify there are no unpinned cargo install commands against main.
       for (const line of installSh.split("\n")) {
         if (line.includes("cargo install --git https://github.com/bharathvbcr/DevCouncil.git")) {

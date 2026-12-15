@@ -1210,6 +1210,12 @@ func scanServeErrorCodes(t *testing.T) []string {
 	}
 	fset := token.NewFileSet()
 	seen := map[string]struct{}{}
+	allConsts := map[string]string{}
+	type parsedFile struct {
+		name string
+		file *ast.File
+	}
+	var parsed []parsedFile
 	for _, entry := range entries {
 		name := entry.Name()
 		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
@@ -1219,6 +1225,7 @@ func scanServeErrorCodes(t *testing.T) []string {
 		if err != nil {
 			t.Fatalf("parse %s: %v", name, err)
 		}
+		parsed = append(parsed, parsedFile{name: name, file: file})
 		for _, decl := range file.Decls {
 			gd, ok := decl.(*ast.GenDecl)
 			if !ok || gd.Tok != token.CONST {
@@ -1229,17 +1236,28 @@ func scanServeErrorCodes(t *testing.T) []string {
 				if !ok {
 					continue
 				}
-				for _, val := range vs.Values {
+				for i, val := range vs.Values {
 					lit, ok := val.(*ast.BasicLit)
 					if !ok || lit.Kind != token.STRING {
 						continue
 					}
 					s, err := strconv.Unquote(lit.Value)
-					if err == nil && strings.HasPrefix(s, "E_") {
+					if err != nil {
+						continue
+					}
+					if i < len(vs.Names) {
+						allConsts[vs.Names[i].Name] = s
+					}
+					if strings.HasPrefix(s, "E_") {
 						seen[s] = struct{}{}
 					}
 				}
 			}
+		}
+	}
+	for _, pf := range parsed {
+		for _, violation := range verifyServeErrorLiteralsInFile(fset, pf.file, seen, allConsts) {
+			t.Errorf("%s: %s", pf.name, violation)
 		}
 	}
 	out := make([]string, 0, len(seen))
@@ -1248,6 +1266,113 @@ func scanServeErrorCodes(t *testing.T) []string {
 	}
 	slices.Sort(out)
 	return out
+}
+
+// verifyServeErrorLiteralsInFile inspects every Error{Code: ...} and
+// store.WorkbenchError{Code: ...} composite literal in a non-test serve file
+// and returns a list of violations for any literal or constant that does not
+// resolve to a declared E_* error code.
+func verifyServeErrorLiteralsInFile(fset *token.FileSet, file *ast.File, declared map[string]struct{}, allConsts map[string]string) []string {
+	var violations []string
+	ast.Inspect(file, func(n ast.Node) bool {
+		cl, ok := n.(*ast.CompositeLit)
+		if !ok {
+			return true
+		}
+		kind := compositeErrorKind(cl.Type)
+		if kind == "" {
+			return true
+		}
+		for _, elt := range cl.Elts {
+			kv, ok := elt.(*ast.KeyValueExpr)
+			if !ok {
+				continue
+			}
+			key, ok := kv.Key.(*ast.Ident)
+			if !ok || key.Name != "Code" {
+				continue
+			}
+			pos := fset.Position(kv.Value.Pos())
+			switch v := kv.Value.(type) {
+			case *ast.BasicLit:
+				if v.Kind != token.STRING {
+					continue
+				}
+				code, err := strconv.Unquote(v.Value)
+				if err != nil {
+					continue
+				}
+				if kind == "Error" {
+					if _, ok := declared[code]; !ok {
+						violations = append(violations, fmt.Sprintf("line %d: &Error{Code: %q} is not a declared E_* constant in contracts/serve.ops.schema.json", pos.Line, code))
+					} else {
+						violations = append(violations, fmt.Sprintf("line %d: &Error{Code: %q} uses a raw string literal instead of a declared E_* constant", pos.Line, code))
+					}
+				} else if kind == "WorkbenchError" {
+					wireCode, _, mapped := canonicalWorkbenchError(code)
+					if !mapped {
+						violations = append(violations, fmt.Sprintf("line %d: &store.WorkbenchError{Code: %q} is not mapped by canonicalWorkbenchError", pos.Line, code))
+					} else if _, ok := declared[wireCode]; !ok {
+						violations = append(violations, fmt.Sprintf("line %d: &store.WorkbenchError{Code: %q} maps to undeclared code %q", pos.Line, code, wireCode))
+					}
+				}
+			case *ast.Ident:
+				if kind == "Error" {
+					if constVal, isConst := allConsts[v.Name]; isConst {
+						if _, ok := declared[constVal]; !ok {
+							violations = append(violations, fmt.Sprintf("line %d: &Error{Code: %s} resolves to %q which is not a declared E_* constant", pos.Line, v.Name, constVal))
+						}
+					}
+				}
+			}
+		}
+		return true
+	})
+	return violations
+}
+
+func compositeErrorKind(expr ast.Expr) string {
+	switch t := expr.(type) {
+	case *ast.Ident:
+		if t.Name == "Error" {
+			return "Error"
+		}
+	case *ast.SelectorExpr:
+		if pkg, ok := t.X.(*ast.Ident); ok && pkg.Name == "store" && t.Sel.Name == "WorkbenchError" {
+			return "WorkbenchError"
+		}
+	}
+	return ""
+}
+
+func TestVerifyServeErrorLiteralsRejectsUndeclaredCodes(t *testing.T) {
+	src := `package serve
+
+const errBogus = "bogus_const"
+
+func bad() {
+	_ = &Error{Code: "invalid_input", Message: "nope"}
+	_ = &Error{Code: errBogus, Message: "nope"}
+	_ = &Error{Code: "E_BAD_REQUEST", Message: "raw literal"}
+	_ = &store.WorkbenchError{Code: "unmapped_workbench_code", Message: "nope"}
+}
+`
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "synthetic.go", src, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	declared := map[string]struct{}{
+		ErrBadRequest: {},
+	}
+	allConsts := map[string]string{
+		"ErrBadRequest": ErrBadRequest,
+		"errBogus":      "bogus_const",
+	}
+	violations := verifyServeErrorLiteralsInFile(fset, file, declared, allConsts)
+	if len(violations) != 4 {
+		t.Fatalf("got %d violations %v, want 4", len(violations), violations)
+	}
 }
 
 func TestServeContractDeclaresHelloNegotiationAdditively(t *testing.T) {
@@ -1669,6 +1794,11 @@ func TestServeContractUnknownRequestFieldsMatchRuntime(t *testing.T) {
 		strict := meta[op].StrictUnknownFields
 		rejectedUnknown := isUnknownFieldError(opErr)
 		if strict {
+			// Deprecated dc-store passthrough operations (WorkbenchModule.LegacyCRUDProxy)
+			// intentionally forward raw dc-store error codes (such as "not_found" and
+			// "invalid_input") during protocol 1 via legacyStorePassthroughError so
+			// legacy callers do not break before sunsetting. All Go-owned handlers emit
+			// canonical uppercase E_* error codes declared in contracts/serve.ops.schema.json.
 			if meta[op].Passthrough == "dc-store" && opErr != nil && opErr.Code == "not_found" {
 				// Deprecated dc-store passthrough mutations look up the target
 				// record before calling Input::fields; skip record seeding here.

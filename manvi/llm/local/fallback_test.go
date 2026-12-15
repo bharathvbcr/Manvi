@@ -144,12 +144,191 @@ func TestCompletionOnlyOllamaModelUsesTextToolFallbackWithoutWireTools(t *testin
 	// Operator Config.SupportsTools: false must still disable both native and
 	// text-fallback tools.
 	disabled := New(Config{BaseURL: srv.URL + "/v1", SupportsTools: false}, noCredential)
+	if disabled.RequiresTextOnlyToolHistory(model) {
+		t.Fatal("RequiresTextOnlyToolHistory() = true despite Config.SupportsTools=false")
+	}
 	if _, err := disabled.Stream(t.Context(), llm.Request{
 		Model:    model,
 		Messages: []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "hi"}}}},
 		Tools:    []llm.ToolSchema{{Name: "read_file"}},
 	}); err == nil {
 		t.Fatal("Stream accepted tools despite Config.SupportsTools=false")
+	}
+}
+
+// TestCompletionOnlyOllamaModelMultiTurnToolReplay verifies that a multi-turn
+// tool loop through PrepareHistoryFor lowers prior tool calls and tool results
+// into text blocks, uses cached dimensions without extra /api/show requests,
+// and sends zero native tools/tool_calls/tool_call_id/role:"tool" fields on
+// turn two.
+func TestCompletionOnlyOllamaModelMultiTurnToolReplay(t *testing.T) {
+	const model = "gemma-chat:9b"
+	turn1Text := "<tool_call>\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"a.go\"}}\n</tool_call>"
+	turn1Frame, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{
+		"delta": map[string]any{"content": turn1Text}, "finish_reason": "stop"}}})
+	turn2Frame, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{
+		"delta": map[string]any{"content": "a.go defines package main."}, "finish_reason": "stop"}}})
+
+	var showCalls int
+	var chatCalls int
+	var turn2Body map[string]any
+	var turn2Raw string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"id": model}}})
+		case "/api/show":
+			showCalls++
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"model_info":   map[string]any{"gemma.context_length": 65536},
+				"parameters":   "num_ctx 32768",
+				"capabilities": []string{"completion"},
+			})
+		case "/v1/chat/completions":
+			chatCalls++
+			raw, err := io.ReadAll(r.Body)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			var body map[string]any
+			if err := json.Unmarshal(raw, &body); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			// Reject any native tool wire fields just like a completion-only server.
+			if _, hasTools := body["tools"]; hasTools {
+				http.Error(w, `{"error":"tools not supported"}`, http.StatusBadRequest)
+				return
+			}
+			if msgs, ok := body["messages"].([]any); ok {
+				for _, m := range msgs {
+					mm, _ := m.(map[string]any)
+					if mm["role"] == "tool" || mm["tool_calls"] != nil || mm["tool_call_id"] != nil {
+						http.Error(w, `{"error":"native tool roles not supported"}`, http.StatusBadRequest)
+						return
+					}
+				}
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			if chatCalls == 1 {
+				_, _ = fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", turn1Frame)
+				return
+			}
+			turn2Body = body
+			turn2Raw = string(raw)
+			_, _ = fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", turn2Frame)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	tools := []llm.ToolSchema{{
+		Name:        "read_file",
+		Description: "Read a file from disk.",
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}`),
+	}}
+
+	a := New(Config{BaseURL: srv.URL + "/v1", SupportsTools: true}, noCredential)
+	history := []llm.Message{
+		{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "read a.go"}}},
+	}
+
+	// Turn 1.
+	prepared1, _ := llm.PrepareHistoryFor(history, a, model)
+	stream1, err := a.Stream(t.Context(), llm.Request{
+		Model:    model,
+		System:   "You are helpful.",
+		Messages: prepared1,
+		Tools:    tools,
+	})
+	if err != nil {
+		t.Fatalf("turn 1 Stream failed: %v", err)
+	}
+	for {
+		if _, err := stream1.Next(); errors.Is(err, io.EOF) {
+			break
+		} else if err != nil {
+			t.Fatal(err)
+		}
+	}
+	resp1, err := stream1.Response()
+	_ = stream1.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := resp1.Message.ToolCalls()
+	if len(calls) != 1 || calls[0].Name != "read_file" {
+		t.Fatalf("turn 1 calls = %+v, want 1 read_file call", calls)
+	}
+
+	// Record neutral history (unlowered) and prepare turn 2.
+	showBeforePrepare := showCalls
+	history = append(history,
+		resp1.Message,
+		llm.Message{
+			Role: llm.RoleUser,
+			Content: []llm.ContentBlock{
+				llm.ToolResultBlock{
+					ToolCallID: calls[0].ID,
+					Content:    []llm.ContentBlock{llm.TextBlock{Text: "package main\n"}},
+				},
+			},
+		},
+	)
+	if !a.RequiresTextOnlyToolHistory(model) {
+		t.Fatal("RequiresTextOnlyToolHistory() = false for completion-only Ollama model")
+	}
+	prepared2, _ := llm.PrepareHistoryFor(history, a, model)
+	if showCalls != showBeforePrepare {
+		t.Fatalf("PrepareHistoryFor triggered %d extra /api/show probes despite cached dimensions", showCalls-showBeforePrepare)
+	}
+
+	// Turn 2.
+	stream2, err := a.Stream(t.Context(), llm.Request{
+		Model:    model,
+		System:   "You are helpful.",
+		Messages: prepared2,
+		Tools:    tools,
+	})
+	if err != nil {
+		t.Fatalf("turn 2 Stream failed: %v", err)
+	}
+	for {
+		if _, err := stream2.Next(); errors.Is(err, io.EOF) {
+			break
+		} else if err != nil {
+			t.Fatal(err)
+		}
+	}
+	resp2, err := stream2.Response()
+	_ = stream2.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp2.Message.Text() != "a.go defines package main." {
+		t.Fatalf("turn 2 text = %q, want %q", resp2.Message.Text(), "a.go defines package main.")
+	}
+
+	// Verify zero native tool wire fields on turn 2.
+	for _, forbidden := range []string{`"tools"`, `"tool_calls"`, `"tool_call_id"`, `"role":"tool"`} {
+		if stringContains(turn2Raw, forbidden) {
+			t.Fatalf("turn 2 wire JSON contained forbidden native tool field %s:\n%s", forbidden, turn2Raw)
+		}
+	}
+	msgs, _ := turn2Body["messages"].([]any)
+	if len(msgs) != 4 {
+		t.Fatalf("turn 2 expected 4 wire messages (system, user, assistant, user), got %d: %+v", len(msgs), msgs)
+	}
+	asstMsg, _ := msgs[2].(map[string]any)
+	if asstMsg["role"] != "assistant" || !containsAll(asstMsg["content"].(string), "<tool_call>", `"read_file"`, `"a.go"`) {
+		t.Fatalf("turn 2 assistant message = %+v, want lowered <tool_call>", asstMsg)
+	}
+	toolRespMsg, _ := msgs[3].(map[string]any)
+	if toolRespMsg["role"] != "user" || !containsAll(toolRespMsg["content"].(string), "<tool_response>", "package main") {
+		t.Fatalf("turn 2 user tool response message = %+v, want lowered <tool_response>", toolRespMsg)
 	}
 }
 
@@ -201,6 +380,9 @@ func TestNativeToolsOllamaModelSendsWireTools(t *testing.T) {
 	sysMsg, _ := msgs[0].(map[string]any)
 	if sysMsg["content"] != "Base system." {
 		t.Fatalf("system prompt was modified for native-tools model: %q", sysMsg["content"])
+	}
+	if a.RequiresTextOnlyToolHistory(model) {
+		t.Fatal("RequiresTextOnlyToolHistory() = true for native-tools Ollama model")
 	}
 }
 

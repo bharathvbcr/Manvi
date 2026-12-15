@@ -103,6 +103,8 @@ jobs:
             go: true
             cargo: native/target
             tools: ~/go/bin
+          - leg: bench
+            go: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -311,6 +313,17 @@ jobs:
             fi
           fi
           echo "$HOME/go/bin" >> "$GITHUB_PATH"
+
+      # Standalone black-box NDJSON wire smoke against the compiled manvi binary,
+      # independent of the Jarvis consumer checkout in the checks leg.
+      - name: Serve NDJSON wire smoke
+        if: matrix.leg == 'go-test'
+        run: |
+          node --test scripts/smoke-serve-wire.test.mjs
+          smoke_bin="${{ runner.temp }}/manvi-wire-smoke"
+          (cd manvi && CGO_ENABLED=0 go build -ldflags "-X main.stampedVersion=ci-wire-smoke" -o "$smoke_bin" ./cmd/manvi)
+          node scripts/smoke-serve-wire.mjs "$smoke_bin"
+          rm -f "$smoke_bin"
 
       # Tee rather than pipe: the exit status being checked is verify.sh's own,
       # and `set -o pipefail` is not on by default in an Actions step. The two

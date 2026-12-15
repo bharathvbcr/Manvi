@@ -161,6 +161,28 @@ const (
 	// policy bundle Ed25519 signature or SHA-256 digest) failed. Never retryable
 	// with the same bytes; enforcement fails closed.
 	ErrSignatureInvalid = "E_SIGNATURE_INVALID"
+	// ErrClosed means the target workbench worker or subsystem has been closed
+	// and will not accept further work.
+	ErrClosed = "E_CLOSED"
+	// ErrNotFound means the requested workbench record or resource does not exist.
+	ErrNotFound = "E_NOT_FOUND"
+	// ErrRequestConflict means an idempotency key or request_id was reused with
+	// conflicting parameters.
+	ErrRequestConflict = "E_REQUEST_CONFLICT"
+	// ErrRevisionConflict means the target record's revision changed since the
+	// caller read it (optimistic concurrency conflict).
+	ErrRevisionConflict = "E_REVISION_CONFLICT"
+	// ErrUnavailable means a required workbench resource or backing service is
+	// transiently unavailable. Retryable.
+	ErrUnavailable = "E_UNAVAILABLE"
+	// ErrUnreadableRemainder means a paged workbench listing could not read the
+	// remaining records needed to complete the operation.
+	ErrUnreadableRemainder = "E_UNREADABLE_REMAINDER"
+	// ErrBudgetRefused means a capability budget envelope or credit
+	// authorization refused the operation.
+	ErrBudgetRefused = "E_BUDGET_REFUSED"
+	// ErrStoreError means a backing profile store read or write failed.
+	ErrStoreError = "E_STORE_ERROR"
 )
 
 // Operations.

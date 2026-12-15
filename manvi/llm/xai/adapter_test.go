@@ -265,3 +265,60 @@ func TestUnstrippedReasoningIsRefused(t *testing.T) {
 		t.Fatal("an unstripped reasoning block was sent")
 	}
 }
+
+// TestToolErrorResultsAreMarkedByDefault verifies that xai.Adapter inherits
+// openaicompat's default transport.FormatToolError without extra wiring.
+func TestToolErrorResultsAreMarkedByDefault(t *testing.T) {
+	adapter, server := adapterFor(t, happyStream)
+	req := request()
+	req.Messages = append(req.Messages,
+		llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
+			llm.ToolCallBlock{ID: "call_err", Name: "read_file", Arguments: json.RawMessage(`{"path":"missing.go"}`)},
+			llm.ToolCallBlock{ID: "call_empty_err", Name: "read_file", Arguments: json.RawMessage(`{"path":"denied.go"}`)},
+			llm.ToolCallBlock{ID: "call_ok", Name: "read_file", Arguments: json.RawMessage(`{"path":"ok.go"}`)},
+		}},
+		llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{
+			llm.ToolResultBlock{ToolCallID: "call_err", IsError: true, Content: []llm.ContentBlock{llm.TextBlock{Text: "no such file"}}},
+			llm.ToolResultBlock{ToolCallID: "call_empty_err", IsError: true, Content: []llm.ContentBlock{llm.TextBlock{Text: ""}}},
+			llm.ToolResultBlock{ToolCallID: "call_ok", IsError: false, Content: []llm.ContentBlock{llm.TextBlock{Text: "package ok"}}},
+		}},
+	)
+	stream, err := adapter.Stream(adaptertest.Ctx(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := adaptertest.Drain(stream); err != nil {
+		t.Fatal(err)
+	}
+
+	raw := server.Requests()[0]
+	if strings.Contains(raw, `"is_error"`) {
+		t.Fatalf("non-standard is_error field sent on wire:\n%s", raw)
+	}
+	var body struct {
+		Messages []struct {
+			Role       string `json:"role"`
+			Content    string `json:"content"`
+			ToolCallID string `json:"tool_call_id"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal([]byte(raw), &body); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, m := range body.Messages {
+		if m.Role == "tool" {
+			got[m.ToolCallID] = m.Content
+		}
+	}
+	want := map[string]string{
+		"call_err":       "ERROR: no such file",
+		"call_empty_err": "ERROR: (no output)",
+		"call_ok":        "package ok",
+	}
+	for id, w := range want {
+		if got[id] != w {
+			t.Errorf("tool result %s = %q, want %q", id, got[id], w)
+		}
+	}
+}
