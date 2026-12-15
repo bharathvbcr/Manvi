@@ -136,21 +136,24 @@ func TestPRReviewAutoFixWithoutAVerifierIsNotVerified(t *testing.T) {
 // The isolation probe used to check the request it had built two lines
 // earlier, so it could not fail. It now checks what reached the provider.
 func TestPRReviewIsolationProbeJudgesWhatReachedTheProvider(t *testing.T) {
-	clean := []llm.Request{
-		{Messages: make([]llm.Message, 1), NoToolCalls: true},
-		{Messages: make([]llm.Message, 1), NoToolCalls: true},
+	personas := []PRReviewPersona{{ID: "a", Persona: "a"}, {ID: "b", Persona: "b"}}
+	clean := []isolationRecord{
+		{reviewer: "a", req: llm.Request{Messages: make([]llm.Message, 1), NoToolCalls: true}},
+		{reviewer: "b", req: llm.Request{Messages: make([]llm.Message, 1), NoToolCalls: true}},
 	}
-	if ok, why := isolationHeld(clean, 2); !ok {
+	if ok, why := isolationHeld(clean, personas); !ok {
 		t.Fatalf("clean requests failed isolation: %s", why)
 	}
-	cases := map[string][]llm.Request{
-		"shared history": {clean[0], {Messages: make([]llm.Message, 3), NoToolCalls: true}},
-		"tools offered":  {clean[0], {Messages: make([]llm.Message, 1), Tools: make([]llm.ToolSchema, 1), NoToolCalls: true}},
-		"tool calls on":  {clean[0], {Messages: make([]llm.Message, 1)}},
-		"call missing":   {clean[0]},
+	cases := map[string][]isolationRecord{
+		"shared history":   {clean[0], {reviewer: "b", req: llm.Request{Messages: make([]llm.Message, 3), NoToolCalls: true}}},
+		"tools offered":    {clean[0], {reviewer: "b", req: llm.Request{Messages: make([]llm.Message, 1), Tools: make([]llm.ToolSchema, 1), NoToolCalls: true}}},
+		"tool calls on":    {clean[0], {reviewer: "b", req: llm.Request{Messages: make([]llm.Message, 1)}}},
+		"call missing":     {clean[0]},
+		"unattributed":     {clean[0], {req: llm.Request{Messages: make([]llm.Message, 1), NoToolCalls: true}}},
+		"unknown reviewer": {clean[0], {reviewer: "c", req: llm.Request{Messages: make([]llm.Message, 1), NoToolCalls: true}}},
 	}
-	for name, reqs := range cases {
-		if ok, _ := isolationHeld(reqs, 2); ok {
+	for name, recs := range cases {
+		if ok, _ := isolationHeld(recs, personas); ok {
 			t.Errorf("%s: isolation reported held", name)
 		}
 	}

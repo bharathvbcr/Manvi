@@ -241,6 +241,21 @@ type PRAutoFixResult struct {
 	VerifySummary string   `json:"verify_summary,omitempty"`
 }
 
+// PRReviewDegradation is one thing a review did with less than it asked
+// for, which a host should see before it trusts the review. Code is one of
+// the PRReviewDegraded* constants; ReviewerID names the reviewer when one
+// reviewer was affected.
+type PRReviewDegradation struct {
+	Code       string `json:"code" contract:"enum=response_format_dropped"`
+	ReviewerID string `json:"reviewer_id,omitempty"`
+	Detail     string `json:"detail,omitempty"`
+}
+
+// PRReviewDegradedResponseFormatDropped: the provider refused the review's
+// JSON Schema response_format, and the reviewer's reply was asked for again
+// without it.
+const PRReviewDegradedResponseFormatDropped = "response_format_dropped"
+
 // PRReviewResult is the structured answer from work.review.pr.
 type PRReviewResult struct {
 	OK                 bool              `json:"ok"`
@@ -279,6 +294,10 @@ type PRReviewResult struct {
 	// fallback alone, which recognises fewer kinds of secret. Every request
 	// is redacted either way; a request that could not be is not sent.
 	Redaction string `json:"redaction,omitempty" contract:"enum=dcredact|builtin"`
+	// Degraded names what the review did with less than it asked for (a
+	// reviewer's response_format refused, review learnings that could not be
+	// read). The same list is signed in the attestation.
+	Degraded []PRReviewDegradation `json:"degraded,omitempty"`
 	// PRGate is DevCouncil's deterministic `devcouncil.pr_gate/v1` report for
 	// merge-base..head, run in-process by the same functions as the CLI.
 	PRGate *prgate.Report `json:"pr_gate,omitempty"`
@@ -822,6 +841,9 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 	type recordedFinding struct{ record, inline int }
 	seenFinding := make(map[string]recordedFinding)
 	severityRank := map[dc.FindingSeverity]int{dc.SeverityNit: 0, dc.SeverityMajor: 1, dc.SeverityBlocker: 2}
+	// degraded names what this review did with less than it asked for; it
+	// is returned and signed in the attestation.
+	var degraded []PRReviewDegradation
 	for _, out := range outcomes {
 		reviewerRuns = append(reviewerRuns, out.run)
 		findingsOverCap += out.overCap
@@ -832,6 +854,13 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 		totalOutTok += out.outputTokens
 		if out.budgetHit {
 			anyBudgetHit = true
+		}
+		if out.formatDropped {
+			degraded = append(degraded, PRReviewDegradation{
+				Code:       PRReviewDegradedResponseFormatDropped,
+				ReviewerID: out.run.ID,
+				Detail:     "the provider rejected the review's JSON Schema response_format; the reply was asked for again without it and parsed unconstrained",
+			})
 		}
 		if out.run.Status == dc.ReviewerCompleted {
 			completedCount++
@@ -903,7 +932,7 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 	// Build and Ed25519-sign dc.ReviewRecord.
 	isoProbe := dc.IsolationPassed
 	isoDetail := "Each reviewer executed in a fresh single-turn read-only context with zero shared deliberation history and no write tools."
-	if ok, why := isolationHeld(probe.requests(), len(personas)); !ok {
+	if ok, why := isolationHeld(probe.records(), personas); !ok {
 		isoProbe = dc.IsolationFailed
 		isoDetail = "Isolation invariant check failed: " + why
 	}
@@ -975,6 +1004,7 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 		IncrementalFromSHA:    diffScope.IncrementalFromSHA,
 		FilesSkipped:          nonNil(diffScope.FilesSkipped),
 		Redaction:             redactionLayer,
+		Degraded:              degraded,
 	}
 	if err := signPRReviewAttestation(&attestation, keyID, privKey); err != nil {
 		return nil, &Error{Code: ErrInternal, Message: fmt.Sprintf("sign review attestation: %v", err)}
@@ -1021,6 +1051,7 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 		DevMapImpact:       &diffScope.Impact.report,
 		DevMapContext:      &prContext.report,
 		Redaction:          redactionLayer,
+		Degraded:           degraded,
 		FindingsOverCap:    findingsOverCap,
 		ReviewersAtCap:     reviewersAtCap,
 		PRGate:             &gate,
@@ -1407,6 +1438,9 @@ type personaOutcome struct {
 	inputTokens  int
 	outputTokens int
 	budgetHit    bool
+	// formatDropped is set when the provider rejected the review's
+	// response_format and the reply was asked for again without it.
+	formatDropped bool
 }
 
 // maxPRReviewRepairInputBytes caps how much of a malformed reviewer reply is
@@ -1417,9 +1451,9 @@ const maxPRReviewRepairInputBytes = 32 << 10
 // prReviewJSONRepairRequest builds a fresh single-message repair request
 // containing only the raw invalid reply and the schema instructions, bounded
 // to stay within contextWindow (when known).
-func prReviewJSONRepairRequest(persona PRReviewPersona, origReq llm.Request, invalidReply string, parseErr error, contextWindow int) llm.Request {
-	const repairSystem = `You repair malformed code review JSON into strictly valid JSON. Return ONLY a single valid JSON object matching {"summary":"...","findings":[{"id":"...","severity":"blocker|major|nit","path":"...","line":1,"quote":"...","summary":"..."}]}. Preserve all findings, paths, line numbers, quotes, and severities from the invalid reply without inventing new findings.`
-	prefix := fmt.Sprintf("Persona: %s\nYour previous review reply was not valid JSON (%v).\nRewrite ONLY the reply below into a single valid JSON object matching the required schema. Do not add markdown fences or commentary.\n\nInvalid reply:\n", persona.Persona, parseErr)
+func prReviewJSONRepairRequest(persona PRReviewPersona, origReq llm.Request, invalidReply string, contextWindow int) llm.Request {
+	repairSystem := prReviewRepairSystem
+	prefix := prReviewRepairHeader(persona)
 
 	maxRawBytes := maxPRReviewRepairInputBytes
 	if contextWindow > 0 {
@@ -1452,6 +1486,18 @@ func prReviewJSONRepairRequest(persona PRReviewPersona, origReq llm.Request, inv
 	}
 }
 
+// prReviewRepairSystem is the repair request's whole system prompt.
+const prReviewRepairSystem = `You repair malformed code review JSON into strictly valid JSON. Return ONLY a single valid JSON object matching {"summary":"...","findings":[{"id":"...","severity":"blocker|major|nit","path":"...","line":1,"quote":"...","summary":"..."}]}. Preserve all findings, paths, line numbers, quotes, and severities from the invalid reply without inventing new findings.`
+
+// prReviewRepairHeader is the fixed text ahead of the invalid reply in a
+// repair request. It carries nothing from the repository, from another
+// reviewer or from the parse error, so isolationHeld can check that a repair
+// request is this header followed by the reviewer's own reply and nothing
+// else.
+func prReviewRepairHeader(persona PRReviewPersona) string {
+	return fmt.Sprintf("Persona: %s\nYour previous review reply was not valid JSON.\nRewrite ONLY the reply below into a single valid JSON object matching the required schema. Do not add markdown fences or commentary.\n\nInvalid reply:\n", persona.Persona)
+}
+
 func truncateUTF8Bytes(s string, maxBytes int) string {
 	if maxBytes <= 0 {
 		return ""
@@ -1472,7 +1518,12 @@ func truncateUTF8Bytes(s string, maxBytes int) string {
 // the only shared state it touches, and both lock.
 func runIsolatedReviewer(runCtx context.Context, probe *isolationRecorder, persona PRReviewPersona, req llm.Request, contextWindow int, timeout time.Duration,
 	charge func(model string, usage llm.Usage), costUnknown func()) personaOutcome {
-	text, usage, stop, callErr := invokeMeteredReview(runCtx, probe, req)
+	// Every call this reviewer makes is attributed to it, so isolationHeld
+	// can judge each reviewer's calls on their own.
+	callCtx := withPRReviewer(runCtx, persona.ID)
+	text, resp, callErr := invokeMeteredReviewResponse(callCtx, probe, req)
+	usage, stop := resp.Usage, resp.StopReason
+	formatDropped := resp.Decoding.ResponseFormatDropped
 	switch {
 	case callErr == nil:
 		charge(persona.Model, usage)
@@ -1512,10 +1563,12 @@ func runIsolatedReviewer(runCtx context.Context, probe *isolationRecorder, perso
 	var budgetHit bool
 	parsedSummary, parsedFindings, parseErr := parsePersonaResponse(persona.Persona, text)
 	if stop == llm.StopEndTurn && parseErr != nil {
-		repairReq := prReviewJSONRepairRequest(persona, req, text, parseErr, contextWindow)
-		repairText, repairUsage, repairStop, repairErr := invokeMeteredReview(runCtx, probe, repairReq)
+		repairReq := prReviewJSONRepairRequest(persona, req, text, contextWindow)
+		repairText, repairResp, repairErr := invokeMeteredReviewResponse(callCtx, probe, repairReq)
+		repairUsage, repairStop := repairResp.Usage, repairResp.StopReason
 		switch {
 		case repairErr == nil:
+			formatDropped = formatDropped || repairResp.Decoding.ResponseFormatDropped
 			charge(persona.Model, repairUsage)
 			totalIn += repairUsage.InputTokens
 			totalOut += repairUsage.OutputTokens
@@ -1538,9 +1591,10 @@ func runIsolatedReviewer(runCtx context.Context, probe *isolationRecorder, perso
 				Status:  dc.ReviewerFailed,
 				Error:   truncateReviewText(failure, 512),
 			},
-			inputTokens:  totalIn,
-			outputTokens: totalOut,
-			budgetHit:    budgetHit,
+			inputTokens:   totalIn,
+			outputTokens:  totalOut,
+			budgetHit:     budgetHit,
+			formatDropped: formatDropped,
 		}
 	}
 	return personaOutcome{
@@ -1550,57 +1604,172 @@ func runIsolatedReviewer(runCtx context.Context, probe *isolationRecorder, perso
 			Model:   persona.Model,
 			Status:  dc.ReviewerCompleted,
 		},
-		findings:     capPersonaFindings(parsedFindings),
-		overCap:      max(0, len(parsedFindings)-maxPRReviewerFindings),
-		atCap:        len(parsedFindings) >= maxPRReviewerFindings,
-		summary:      parsedSummary,
-		inputTokens:  totalIn,
-		outputTokens: totalOut,
+		findings:      capPersonaFindings(parsedFindings),
+		overCap:       max(0, len(parsedFindings)-maxPRReviewerFindings),
+		atCap:         len(parsedFindings) >= maxPRReviewerFindings,
+		summary:       parsedSummary,
+		inputTokens:   totalIn,
+		outputTokens:  totalOut,
+		formatDropped: formatDropped,
 	}
+}
+
+// prReviewerKey carries the persona id of the reviewer a provider call is
+// made for, so the isolation probe can attribute each call.
+type prReviewerKey struct{}
+
+func withPRReviewer(ctx context.Context, personaID string) context.Context {
+	return context.WithValue(ctx, prReviewerKey{}, personaID)
+}
+
+func prReviewerOf(ctx context.Context) string {
+	id, _ := ctx.Value(prReviewerKey{}).(string)
+	return id
+}
+
+// isolationCall is one request a reviewer's provider was asked, the reviewer
+// it was made for ("" when the call carried none) and the text it returned.
+type isolationCall struct {
+	reviewer string
+	req      llm.Request
+	reply    strings.Builder
 }
 
 // isolationRecorder passes every request through and keeps a copy of what
-// the reviewers' provider was actually asked.
+// the reviewers' provider was actually asked, by reviewer, with the text each
+// call returned.
 type isolationRecorder struct {
 	llm.Provider
-	mu   sync.Mutex
-	seen []llm.Request
+	mu    sync.Mutex
+	calls []*isolationCall
 }
 
 func (r *isolationRecorder) Stream(ctx context.Context, req llm.Request) (llm.Stream, error) {
+	call := &isolationCall{reviewer: prReviewerOf(ctx), req: req}
 	r.mu.Lock()
-	r.seen = append(r.seen, req)
+	r.calls = append(r.calls, call)
 	r.mu.Unlock()
-	return r.Provider.Stream(ctx, req)
+	s, err := r.Provider.Stream(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	return &isolationStream{Stream: s, rec: r, call: call}, nil
 }
 
-func (r *isolationRecorder) requests() []llm.Request {
+// isolationStream copies the text a call returns into its isolationCall.
+type isolationStream struct {
+	llm.Stream
+	rec  *isolationRecorder
+	call *isolationCall
+}
+
+func (s *isolationStream) Next() (llm.Chunk, error) {
+	c, err := s.Stream.Next()
+	if err == nil && c.Kind == llm.ChunkText {
+		s.rec.mu.Lock()
+		s.call.reply.WriteString(c.Text)
+		s.rec.mu.Unlock()
+	}
+	return c, err
+}
+
+// isolationRecord is a settled copy of one call.
+type isolationRecord struct {
+	reviewer string
+	req      llm.Request
+	reply    string
+}
+
+func (r *isolationRecorder) records() []isolationRecord {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return slices.Clone(r.seen)
+	out := make([]isolationRecord, len(r.calls))
+	for i, c := range r.calls {
+		out[i] = isolationRecord{reviewer: c.reviewer, req: c.req, reply: c.reply.String()}
+	}
+	return out
+}
+
+// requests is every request the provider was asked, in order.
+func (r *isolationRecorder) requests() []llm.Request {
+	recs := r.records()
+	out := make([]llm.Request, len(recs))
+	for i, rec := range recs {
+		out[i] = rec.req
+	}
+	return out
 }
 
 // isolationHeld reports whether every reviewer was asked in a fresh
-// single-message context with no tools, whether every reviewer was asked, and
-// that at most one bounded single-message JSON repair retry ran per persona.
-func isolationHeld(reqs []llm.Request, reviewers int) (bool, string) {
-	if len(reqs) < reviewers {
-		return false, fmt.Sprintf("%d of %d reviewers reached the provider", len(reqs), reviewers)
+// single-message context with no tools, whether every reviewer was asked,
+// and, per reviewer, that it made at most one review request and at most one
+// JSON repair request, the repair carrying nothing but the fixed repair
+// header and (a prefix of) that reviewer's own first reply. A call that no
+// reviewer made, or one made for a reviewer not in personas, fails it.
+func isolationHeld(calls []isolationRecord, personas []PRReviewPersona) (bool, string) {
+	byReviewer := make(map[string][]isolationRecord, len(personas))
+	known := make(map[string]PRReviewPersona, len(personas))
+	for _, p := range personas {
+		known[p.ID] = p
 	}
-	if len(reqs) > 2*reviewers {
-		return false, fmt.Sprintf("%d requests reached the provider for %d reviewers (at most one repair retry per reviewer is allowed)", len(reqs), reviewers)
-	}
-	for i, req := range reqs {
+	for i, c := range calls {
+		if _, ok := known[c.reviewer]; !ok {
+			return false, fmt.Sprintf("request %d reached the provider for no reviewer of this review", i+1)
+		}
 		switch {
-		case len(req.Messages) != 1:
-			return false, fmt.Sprintf("reviewer %d was sent %d messages", i+1, len(req.Messages))
-		case len(req.Tools) != 0:
-			return false, fmt.Sprintf("reviewer %d was offered %d tools", i+1, len(req.Tools))
-		case !req.NoToolCalls:
-			return false, fmt.Sprintf("reviewer %d could call tools", i+1)
+		case len(c.req.Messages) != 1:
+			return false, fmt.Sprintf("reviewer %s was sent %d messages", c.reviewer, len(c.req.Messages))
+		case len(c.req.Tools) != 0:
+			return false, fmt.Sprintf("reviewer %s was offered %d tools", c.reviewer, len(c.req.Tools))
+		case !c.req.NoToolCalls:
+			return false, fmt.Sprintf("reviewer %s could call tools", c.reviewer)
+		}
+		byReviewer[c.reviewer] = append(byReviewer[c.reviewer], c)
+	}
+	asked := 0
+	for _, p := range personas {
+		own := byReviewer[p.ID]
+		if len(own) == 0 {
+			continue
+		}
+		asked++
+		if len(own) > 2 {
+			return false, fmt.Sprintf("reviewer %s made %d requests (one review and at most one repair are allowed)", p.ID, len(own))
+		}
+		if len(own) == 2 {
+			if why := repairCarriesOnlyOwnReply(p, own[1].req, own[0].reply); why != "" {
+				return false, fmt.Sprintf("reviewer %s's second request is not its own JSON repair: %s", p.ID, why)
+			}
 		}
 	}
+	if asked != len(personas) {
+		return false, fmt.Sprintf("%d of %d reviewers reached the provider", asked, len(personas))
+	}
 	return true, ""
+}
+
+// repairCarriesOnlyOwnReply says why req is not a repair request carrying
+// only the fixed header and a prefix of ownReply, or returns "".
+func repairCarriesOnlyOwnReply(p PRReviewPersona, req llm.Request, ownReply string) string {
+	if req.System != prReviewRepairSystem {
+		return "its system prompt is not the repair prompt"
+	}
+	content := req.Messages[0].Content
+	if req.Messages[0].Role != llm.RoleUser || len(content) != 1 {
+		return "it is not one user text block"
+	}
+	tb, ok := content[0].(llm.TextBlock)
+	if !ok {
+		return "it is not one user text block"
+	}
+	body, found := strings.CutPrefix(tb.Text, prReviewRepairHeader(p))
+	if !found {
+		return "it does not start with the repair header"
+	}
+	if !strings.HasPrefix(ownReply, body) {
+		return "it carries text other than the reviewer's own reply"
+	}
+	return ""
 }
 
 // reviewerReplyFailure names why a reviewer's reply cannot stand as a
@@ -1616,9 +1785,19 @@ func reviewerReplyFailure(stop llm.StopReason, parseErr error) string {
 }
 
 func invokeMeteredReview(ctx context.Context, provider llm.Provider, req llm.Request) (string, llm.Usage, llm.StopReason, error) {
-	stream, err := provider.Stream(ctx, req)
+	text, resp, err := invokeMeteredReviewResponse(ctx, provider, req)
 	if err != nil {
 		return "", llm.Usage{}, "", err
+	}
+	return text, resp.Usage, resp.StopReason, nil
+}
+
+// invokeMeteredReviewResponse is invokeMeteredReview returning the whole
+// settled response, for a caller that reads more than usage and stop reason.
+func invokeMeteredReviewResponse(ctx context.Context, provider llm.Provider, req llm.Request) (string, llm.Response, error) {
+	stream, err := provider.Stream(ctx, req)
+	if err != nil {
+		return "", llm.Response{}, err
 	}
 	defer func() { _ = stream.Close() }()
 
@@ -1629,7 +1808,7 @@ func invokeMeteredReview(ctx context.Context, provider llm.Provider, req llm.Req
 			break
 		}
 		if err != nil {
-			return "", llm.Usage{}, "", err
+			return "", llm.Response{}, err
 		}
 		// Only the answer is the reply. A reasoning model streams its thinking
 		// first, as reasoning chunks, and that prose put braces of its own
@@ -1641,9 +1820,9 @@ func invokeMeteredReview(ctx context.Context, provider llm.Provider, req llm.Req
 	// Call Response() before Close() so budget.Provider settles authoritative usage.
 	resp, err := stream.Response()
 	if err != nil {
-		return "", llm.Usage{}, "", err
+		return "", llm.Response{}, err
 	}
-	return text.String(), resp.Usage, resp.StopReason, nil
+	return text.String(), resp, nil
 }
 
 type personaFinding struct {

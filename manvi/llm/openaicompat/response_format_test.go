@@ -144,6 +144,13 @@ func TestStreamFallsBackOnceOnHTTP400And422ResponseFormatRejection(t *testing.T)
 			if got.String() != `{"summary":"ok","findings":[]}` {
 				t.Fatalf("got text %q", got.String())
 			}
+			resp, err := stream.Response()
+			if err != nil {
+				t.Fatalf("stream.Response: %v", err)
+			}
+			if !resp.Decoding.ResponseFormatDropped || resp.Decoding.Clean() {
+				t.Fatalf("decoding = %+v, want ResponseFormatDropped reported (and not clean)", resp.Decoding)
+			}
 			mu.Lock()
 			defer mu.Unlock()
 			if len(sawRF) != 2 || !sawRF[0] || sawRF[1] {

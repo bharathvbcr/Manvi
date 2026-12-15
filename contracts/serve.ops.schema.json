@@ -4176,6 +4176,35 @@
               "type": "string",
               "required": true
             },
+            "degraded": {
+              "type": "array",
+              "required": false,
+              "omitempty": true,
+              "nullable": true,
+              "items": {
+                "type": "object",
+                "required": false,
+                "fields": {
+                  "code": {
+                    "type": "string",
+                    "required": true,
+                    "enum": [
+                      "response_format_dropped"
+                    ]
+                  },
+                  "detail": {
+                    "type": "string",
+                    "required": false,
+                    "omitempty": true
+                  },
+                  "reviewer_id": {
+                    "type": "string",
+                    "required": false,
+                    "omitempty": true
+                  }
+                }
+              }
+            },
             "files_omitted": {
               "type": "array",
               "required": true,
@@ -4467,6 +4496,35 @@
                 "required": true
               },
               "side": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              }
+            }
+          }
+        },
+        "degraded": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "object",
+            "required": false,
+            "fields": {
+              "code": {
+                "type": "string",
+                "required": true,
+                "enum": [
+                  "response_format_dropped"
+                ]
+              },
+              "detail": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
+              "reviewer_id": {
                 "type": "string",
                 "required": false,
                 "omitempty": true

@@ -3,6 +3,7 @@ package serve
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -329,16 +330,47 @@ func TestPRReviewMalformedJSONTriggersOneShotRepairRetry(t *testing.T) {
 		}
 	})
 
+	// The cap is per reviewer: one review request and at most one repair
+	// request each, the repair carrying only that reviewer's own reply. An
+	// aggregate cap of 2×reviewers let one reviewer make three calls while
+	// another made one.
 	t.Run("isolationHeld caps at one repair per reviewer", func(t *testing.T) {
-		one := llm.Request{Messages: make([]llm.Message, 1), NoToolCalls: true}
-		if ok, why := isolationHeld([]llm.Request{one, one, one}, 2); !ok {
-			t.Fatalf("3 requests for 2 reviewers should pass isolationHeld: %s", why)
+		a := PRReviewPersona{ID: "a", Persona: "security-auditor"}
+		b := PRReviewPersona{ID: "b", Persona: "correctness-reviewer"}
+		personas := []PRReviewPersona{a, b}
+		review := llm.Request{Messages: []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "diff"}}}}, NoToolCalls: true}
+		replyA, replyB := "a's invalid {", "b's invalid {"
+		repairA := prReviewJSONRepairRequest(a, review, replyA, 0)
+		repairB := prReviewJSONRepairRequest(b, review, replyB, 0)
+		rec := func(reviewer string, req llm.Request, reply string) isolationRecord {
+			return isolationRecord{reviewer: reviewer, req: req, reply: reply}
 		}
-		if ok, why := isolationHeld([]llm.Request{one, one, one, one}, 2); !ok {
-			t.Fatalf("4 requests for 2 reviewers should pass isolationHeld: %s", why)
+
+		held := map[string][]isolationRecord{
+			"one repair":       {rec("a", review, replyA), rec("b", review, "{}"), rec("a", repairA, "{}")},
+			"a repair each":    {rec("a", review, replyA), rec("b", review, replyB), rec("a", repairA, "{}"), rec("b", repairB, "{}")},
+			"truncated repair": {rec("a", review, replyA), rec("b", review, "{}"), rec("a", prReviewJSONRepairRequest(a, review, replyA[:3], 0), "{}")},
 		}
-		if ok, _ := isolationHeld([]llm.Request{one, one, one, one, one}, 2); ok {
-			t.Fatal("5 requests for 2 reviewers should fail isolationHeld")
+		for name, recs := range held {
+			if ok, why := isolationHeld(recs, personas); !ok {
+				t.Errorf("%s: isolation should hold: %s", name, why)
+			}
+		}
+
+		repairOfB := prReviewJSONRepairRequest(a, review, replyB, 0)
+		withExtra := prReviewJSONRepairRequest(a, review, replyA, 0)
+		withExtra.Messages = []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: prReviewRepairHeader(a) + replyA + "\nand the diff"}}}}
+		notRepair := review
+		broken := map[string][]isolationRecord{
+			"three calls by one reviewer":     {rec("a", review, replyA), rec("b", review, "{}"), rec("a", repairA, replyA), rec("a", repairA, "{}")},
+			"repair carrying another's reply": {rec("a", review, replyA), rec("b", review, replyB), rec("a", repairOfB, "{}")},
+			"repair carrying extra text":      {rec("a", review, replyA), rec("b", review, "{}"), rec("a", withExtra, "{}")},
+			"second review, not a repair":     {rec("a", review, replyA), rec("b", review, "{}"), rec("a", notRepair, "{}")},
+		}
+		for name, recs := range broken {
+			if ok, _ := isolationHeld(recs, personas); ok {
+				t.Errorf("%s: isolation reported held", name)
+			}
 		}
 	})
 }
@@ -415,6 +447,23 @@ func TestPRReviewOpenAICompatWireResponseFormatAnd422Fallback(t *testing.T) {
 			}
 			if res.ReviewRecord.Isolation.Probe != dc.IsolationPassed {
 				t.Fatalf("expected IsolationPassed, got %s (%s)", res.ReviewRecord.Isolation.Probe, res.ReviewRecord.Isolation.Detail)
+			}
+			// A reply asked for again without its schema is degraded, per
+			// reviewer, in the result and in the signed attestation alike.
+			wantDegraded := 0
+			if rejectRF {
+				wantDegraded = len(res.ReviewRecord.Reviewers)
+			}
+			if got := len(res.Degraded); got != wantDegraded {
+				t.Fatalf("degraded = %+v, want %d response_format_dropped item(s)", res.Degraded, wantDegraded)
+			}
+			for _, d := range res.Degraded {
+				if d.Code != PRReviewDegradedResponseFormatDropped || d.ReviewerID == "" {
+					t.Fatalf("unexpected degraded item %+v", d)
+				}
+			}
+			if res.Attestation == nil || !slices.Equal(res.Attestation.Degraded, res.Degraded) {
+				t.Fatalf("attestation degraded = %+v, want %+v", res.Attestation, res.Degraded)
 			}
 
 			mu.Lock()
@@ -591,5 +640,72 @@ func TestPRReviewLocalResilienceBenchmarkMetrics(t *testing.T) {
 	}
 	if uHi > 100 {
 		t.Fatalf("window utilization exceeded 100%%: %.1f%%", uHi)
+	}
+}
+
+// The repair request is a reviewer call like any other: it passes the same
+// egress redaction as the first request, and its spend is reserved and
+// settled inside the review's envelope.
+func TestPRReviewRepairRequestIsRedactedAndMetered(t *testing.T) {
+	repo, baseSHA, headSHA, _ := makeTestGitRepo(t)
+	secret := "ghp_" + strings.Repeat("A1b2C3d4", 4) + "abcd"
+	isRepair := func(call recordedBedrockCall) bool {
+		return len(call.Messages) > 0 && len(call.Messages[0].Content) > 0 && strings.Contains(call.Messages[0].Content[0].Text, "Invalid reply:")
+	}
+
+	// The smallest of these is just above what this review's first calls
+	// need, so a repair's reservation may not fit beside them.
+	for _, ceiling := range []int64{5_000_000_000, 450_000_000, 410_000_000} {
+		t.Run(fmt.Sprintf("ceiling_%d", ceiling), func(t *testing.T) {
+			srv, calls := startFakeBedrock(t, func(_ int, call recordedBedrockCall) string {
+				if isRepair(call) {
+					return `{"summary":"repaired","findings":[]}`
+				}
+				return `{"summary":"token ` + secret + ` leaked", "findings": [`
+			})
+			mod := &PRReviewModule{Deps: PRReviewDeps{
+				NewBedrock:            func() llm.Provider { return fakeBedrockProvider(srv) },
+				AllowBuiltinRedaction: true,
+			}, noGateRigor: true}
+			raw, _ := json.Marshal(PRReviewParams{
+				CheckoutPath:   repo,
+				BaseSHA:        baseSHA,
+				HeadSHA:        headSHA,
+				BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: ceiling},
+				EgressConsent:  &PRReviewEgressConsent{Approved: true},
+			})
+			out, rpcErr := mod.handleReviewPR(t.Context(), raw)
+			if rpcErr != nil {
+				if len(*calls) == 0 {
+					t.Skipf("ceiling %d cannot carry this review at all: %s", ceiling, rpcErr.Message)
+				}
+				t.Fatalf("handleReviewPR: %+v", rpcErr)
+			}
+			res := out.(PRReviewResult)
+			if res.Budget.SettledNanoUSD > res.Budget.CeilingNanoUSD {
+				t.Fatalf("settled %d nano-USD past the %d ceiling", res.Budget.SettledNanoUSD, res.Budget.CeilingNanoUSD)
+			}
+			repairs := 0
+			for _, c := range *calls {
+				if !isRepair(c) {
+					continue
+				}
+				repairs++
+				if strings.Contains(c.Messages[0].Content[0].Text, secret) {
+					t.Fatalf("the repair request carried the reviewer's secret unredacted:\n%s", c.Messages[0].Content[0].Text)
+				}
+			}
+			if int64(len(*calls)) != res.Budget.SettledCalls {
+				t.Fatalf("%d calls reached the provider but %d were settled against the envelope", len(*calls), res.Budget.SettledCalls)
+			}
+			if ceiling == 5_000_000_000 {
+				if repairs != 2 || !res.OK {
+					t.Fatalf("with room in the envelope both reviewers should be repaired: repairs=%d ok=%v reviewers=%+v", repairs, res.OK, res.ReviewRecord.Reviewers)
+				}
+				if res.ReviewRecord.Isolation.Probe != dc.IsolationPassed {
+					t.Fatalf("isolation = %s (%s)", res.ReviewRecord.Isolation.Probe, res.ReviewRecord.Isolation.Detail)
+				}
+			}
+		})
 	}
 }

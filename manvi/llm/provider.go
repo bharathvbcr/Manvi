@@ -340,6 +340,10 @@ type DecodingReport struct {
 	// response shared a wire id and were refused at settlement so results
 	// answering them would not be mispaired.
 	DuplicateIDsRefused bool `json:"duplicate_ids_refused,omitempty"`
+	// ResponseFormatDropped reports that the server rejected the request's
+	// ResponseFormat and the adapter sent it again without one, so the reply
+	// was not constrained to the schema the caller asked for.
+	ResponseFormatDropped bool `json:"response_format_dropped,omitempty"`
 	// UnknownKinds names the block or step types the stream carried that this
 	// adapter has no reading for. Their content is absent from the message.
 	// Filled through NoteUnknown, which keeps it sorted, distinct and bounded.
@@ -355,7 +359,7 @@ type DecodingReport struct {
 // Clean reports whether the response decoded without compensating for anything.
 func (d DecodingReport) Clean() bool {
 	return d.FallbackFormat == "" && !d.ReasoningReclassified && !d.PrefillDisproved && !d.ArgumentsRepaired &&
-		!d.DuplicateIDsRefused && len(d.UnknownKinds) == 0 && d.UnknownKindsMore == 0
+		!d.DuplicateIDsRefused && !d.ResponseFormatDropped && len(d.UnknownKinds) == 0 && d.UnknownKindsMore == 0
 }
 
 // Response is the settled result of a stream.

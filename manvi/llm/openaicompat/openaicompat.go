@@ -546,13 +546,17 @@ func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, erro
 	// on each response, for a call that yields an unclosed response. The body
 	// is respBody, owned and closed by the stream newStream returns.
 	respBody, err := a.client.PostStream(ctx, ChatCompletionsPath, body, preflight(wait, a.opts.Name)) //nolint:bodyclose // see above
+	formatDropped := false
 	if err != nil && body.ResponseFormat != nil && isResponseFormatRejection(err) {
 		// Some OpenAI-compatible local servers reject response_format with HTTP
 		// 400 or 422. Fall back once without response_format rather than
 		// failing immediately; if this also fails, surface the error clearly.
+		// The settled response says the constraint was dropped
+		// (Decoding.ResponseFormatDropped), so a caller relying on it can tell.
 		fallbackBody := *body
 		fallbackBody.ResponseFormat = nil
 		respBody, err = a.client.PostStream(ctx, ChatCompletionsPath, &fallbackBody, preflight(wait, a.opts.Name)) //nolint:bodyclose // see above
+		formatDropped = err == nil
 	}
 	if err != nil {
 		return nil, err
@@ -561,9 +565,11 @@ func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, erro
 	if req.NoToolCalls {
 		streamTools = nil
 	}
-	return newStream(respBody, req.Model, streamTools, a.opts, a.appliedMaxTokens(req)).
+	st := newStream(respBody, req.Model, streamTools, a.opts, a.appliedMaxTokens(req)).
 		withCallIDPrefix(req.CallIDPrefix).
-		bindContext(ctx), nil
+		bindContext(ctx)
+	st.responseFormatDropped = formatDropped
+	return st, nil
 }
 
 // isResponseFormatRejection reports whether err is a non-overflow HTTP 400 or
