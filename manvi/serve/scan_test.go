@@ -119,11 +119,46 @@ func gitIn(t *testing.T, dir string, args ...string) string {
 	// #nosec G204 -- the binary is the literal "git"; the arguments are this test's own.
 	cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", dir, "-c", "commit.gpgsign=false"}, args...)...)
 	cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.com", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.com")
-	out, err := cmd.CombinedOutput()
+	// Only stdout is the answer: git writes warnings to stderr on success (Git
+	// for Windows warns that LF will become CRLF), and folded into the output a
+	// warning becomes part of an object name or path the caller uses.
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
 	if err != nil {
-		t.Fatalf("git %v: %v\n%s", args, err, out)
+		t.Fatalf("git %v: %v\n%s%s", args, err, out, stderr.String())
 	}
 	return strings.TrimSpace(string(out))
+}
+
+// TestGitHelpersReturnOnlyStdout pins that the git test helpers answer with
+// git's stdout alone. With core.autocrlf on (Git for Windows' default) git
+// prints an LF-to-CRLF warning on stderr even when it succeeds; folded into the
+// answer, that warning became part of the object name a test fed back to git
+// (TestPRReviewNamesANonUTF8PathWithoutFailing on Windows: "malformed index
+// info").
+func TestGitHelpersReturnOnlyStdout(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not on PATH")
+	}
+	root := t.TempDir()
+	gitIn(t, root, "init", "-q")
+	gitIn(t, root, "config", "core.autocrlf", "true")
+	gitIn(t, root, "config", "core.safecrlf", "warn")
+	if err := os.WriteFile(filepath.Join(root, "lf.txt"), []byte("one\ntwo\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for name, helper := range map[string]func(*testing.T, string, ...string) string{"gitIn": gitIn, "zadvSh": zadvSh} {
+		oid := helper(t, root, "hash-object", "-w", "lf.txt")
+		if len(oid) != 40 && len(oid) != 64 {
+			t.Fatalf("%s returned %q, want a bare object name", name, oid)
+		}
+		for _, c := range oid {
+			if !strings.ContainsRune("0123456789abcdef", c) {
+				t.Fatalf("%s returned %q, want a bare object name", name, oid)
+			}
+		}
+	}
 }
 
 // scanRepo makes a canonical (symlink-free) git work tree with one commit.
