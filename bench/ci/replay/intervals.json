@@ -1,0 +1,85 @@
+{
+  "provider": "replay",
+  "capabilities": [
+    {
+      "provider": "replay",
+      "model": "replay-ci-model",
+      "context_window": 65536,
+      "max_output_tokens": 8192,
+      "supports_tools": true,
+      "supports_streaming": false,
+      "supports_images": false,
+      "supports_reasoning": true,
+      "effort_levels": [
+        "low",
+        "medium",
+        "high"
+      ]
+    }
+  ],
+  "turns": [
+    {
+      "chunks": null,
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "kind": "tool_call",
+            "id": "call-1",
+            "name": "devcouncil_read_file",
+            "arguments": {
+              "path": "intervals.py"
+            }
+          }
+        ]
+      },
+      "stop_reason": "tool_use",
+      "usage": {
+        "input_tokens": 280,
+        "output_tokens": 42
+      },
+      "decoding": {}
+    },
+    {
+      "chunks": null,
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "kind": "tool_call",
+            "id": "call-2",
+            "name": "devcouncil_write_file",
+            "arguments": {
+              "content": "def _norm(intervals):\n    items = sorted((s, e) for s, e in intervals if s \u003c e)\n    out = []\n    for s, e in items:\n        if out and s \u003c= out[-1][1]:\n            out[-1] = (out[-1][0], max(out[-1][1], e))\n        else:\n            out.append((s, e))\n    return out\n\n\ndef merge(intervals):\n    return _norm(intervals)\n\n\ndef intersect(a, b):\n    A, B = _norm(a), _norm(b)\n    out = []\n    i = j = 0\n    while i \u003c len(A) and j \u003c len(B):\n        s = max(A[i][0], B[j][0])\n        e = min(A[i][1], B[j][1])\n        if s \u003c e:\n            out.append((s, e))\n        if A[i][1] \u003c B[j][1]:\n            i += 1\n        else:\n            j += 1\n    return _norm(out)\n\n\ndef subtract(a, b):\n    A, B = _norm(a), _norm(b)\n    out = []\n    for s, e in A:\n        cur = s\n        for bs, be in B:\n            if be \u003c= cur or bs \u003e= e:\n                continue\n            if bs \u003e cur:\n                out.append((cur, bs))\n            cur = max(cur, be)\n            if cur \u003e= e:\n                break\n        if cur \u003c e:\n            out.append((cur, e))\n    return _norm(out)\n",
+              "path": "intervals.py"
+            }
+          }
+        ]
+      },
+      "stop_reason": "tool_use",
+      "usage": {
+        "input_tokens": 510,
+        "output_tokens": 230
+      },
+      "decoding": {}
+    },
+    {
+      "chunks": null,
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "kind": "text",
+            "text": "Implemented half-open interval merge, intersect, and subtract in intervals.py."
+          }
+        ]
+      },
+      "stop_reason": "end_turn",
+      "usage": {
+        "input_tokens": 580,
+        "output_tokens": 35
+      },
+      "decoding": {}
+    }
+  ]
+}

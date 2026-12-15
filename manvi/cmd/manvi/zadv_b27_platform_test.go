@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/internal/harnessrun"
 )
 
 // Adversarial tests for b27-platform (41e38d29): what
@@ -63,7 +64,7 @@ func TestAdvB27AValidLocalConfigIsHonouredByTheTUIDefaultPath(t *testing.T) {
 		flags.LLMDefaultProvider:      "local",
 		flags.LLMLocalMaxOutputTokens: "1234",
 	})
-	cfg, err := localConfig(reg)
+	cfg, err := harnessrun.DefaultLocalConfig(reg)
 	if err != nil {
 		t.Fatalf("localConfig: %v", err)
 	}
@@ -120,7 +121,7 @@ func TestAdvB27ProductionRegistryHonoursAUserConfigFileAlone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg, err := localConfig(reg)
+	cfg, err := harnessrun.DefaultLocalConfig(reg)
 	if err != nil {
 		t.Fatalf("localConfig: %v", err)
 	}
@@ -150,7 +151,7 @@ func TestAdvB27ProductionRegistryHonoursACapInTheRepositoryConfig(t *testing.T) 
 	if v, _ := reg.Lookup(flags.LLMLocalMaxOutputTokens); v.Origin != flags.OriginConfig || v.Raw != "1234" {
 		t.Fatalf("cap = %q from %v, want 1234 from the config layer", v.Raw, v.Origin)
 	}
-	cfg, err := localConfig(reg)
+	cfg, err := harnessrun.DefaultLocalConfig(reg)
 	if err != nil {
 		t.Fatalf("localConfig: %v", err)
 	}
@@ -175,7 +176,7 @@ func TestAdvB27ProductionRegistryHonoursTheEnvironmentAlone(t *testing.T) {
 	if v, _ := reg.Lookup(flags.LLMDefaultProvider); v.Origin != flags.OriginEnv {
 		t.Fatalf("provider origin = %v, want env", v.Origin)
 	}
-	cfg, err := localConfig(reg)
+	cfg, err := harnessrun.DefaultLocalConfig(reg)
 	if err != nil {
 		t.Fatalf("localConfig: %v", err)
 	}
