@@ -8,8 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strconv"
@@ -98,6 +100,10 @@ type ServerConfig struct {
 	// tell an operator which file to go and look at. Also not settable from
 	// JSON, for the same reason.
 	Source string `json:"-"`
+	// Roots configures the initial workspace root URIs advertised in response
+	// to server "roots/list" requests. Not settable from JSON and excluded from
+	// authorization fingerprints.
+	Roots []Root `json:"-"`
 }
 
 // Client is a JSON-RPC 2.0 client connected to an MCP server process over stdio.
@@ -169,6 +175,9 @@ type Client struct {
 
 	toolsMu     sync.RWMutex
 	cachedTools map[string]Tool
+
+	rootsMu sync.RWMutex
+	roots   []Root
 }
 
 const (
@@ -381,6 +390,13 @@ func NewClient(cfg ServerConfig) (*Client, error) {
 		return nil, fmt.Errorf("mcp: starting process %s (%s): %w", cfg.Name, cfg.Command, startErr)
 	}
 
+	initialRoots := normalizeRoots(cfg.Roots)
+	if len(initialRoots) == 0 && cfg.Cwd != "" {
+		if root, ok := fileRootFromDir(cfg.Cwd); ok {
+			initialRoots = []Root{root}
+		}
+	}
+
 	c := &Client{
 		cfg:        cfg,
 		cmd:        cmd,
@@ -391,6 +407,7 @@ func NewClient(cfg ServerConfig) (*Client, error) {
 		doneCh:     make(chan struct{}),
 		exited:     make(chan struct{}),
 		stderrDone: make(chan struct{}),
+		roots:      initialRoots,
 	}
 
 	go c.readLoop()
@@ -997,15 +1014,15 @@ func (c *Client) dispatchBatch(trimmed []byte) {
 // answerServerFrame replies to a frame the server initiated. A notification
 // (no id) needs nothing. A request (an id, any JSON type) must be answered by
 // every party, or the server waits on it forever: "ping" gets the empty
-// result the ping utility specifies, and every other method gets -32601 —
-// roots/list included, because this client does not declare the roots
-// capability, and sampling/elicitation are not offered either. The id is
-// echoed byte for byte, so a string or large numeric id survives.
+// result the ping utility specifies, "roots/list" returns the client's active
+// workspace roots, and every other method (including sampling and elicitation,
+// which are not offered) gets -32601. The id is echoed byte for byte, so a
+// string or large numeric id survives.
 //
 // Spec: modelcontextprotocol.io/specification/2025-11-25/basic/utilities/ping
 // (the receiver MUST respond promptly with an empty response) and
-// .../client/roots (a server may only call roots/list on a client that
-// declared the capability).
+// .../client/roots (clients supporting roots answer roots/list with file://
+// URIs and notify on changes).
 func (c *Client) answerServerFrame(line []byte, method string) {
 	var probe struct {
 		ID     json.RawMessage `json:"id"`
@@ -1031,12 +1048,19 @@ func (c *Client) answerServerFrame(line []byte, method string) {
 	reply := struct {
 		JSONRPC string          `json:"jsonrpc"`
 		ID      json.RawMessage `json:"id"`
-		Result  *struct{}       `json:"result,omitempty"`
+		Result  any             `json:"result,omitempty"`
 		Error   *RPCError       `json:"error,omitempty"`
 	}{JSONRPC: JSONRPCVersion, ID: probe.ID}
-	if method == "ping" {
+	switch method {
+	case "ping":
 		reply.Result = &struct{}{}
-	} else {
+	case "roots/list":
+		roots := c.Roots()
+		if roots == nil {
+			roots = []Root{}
+		}
+		reply.Result = ListRootsResult{Roots: roots}
+	default:
 		reply.Error = &RPCError{Code: CodeMethodNotFound, Message: "method not supported by this client: " + truncateForMessage(method)}
 	}
 	data, err := json.Marshal(reply)
@@ -1046,6 +1070,81 @@ func (c *Client) answerServerFrame(line []byte, method string) {
 	if err != nil {
 		c.recordError(fmt.Sprintf("could not answer server request %q: %v", truncateForMessage(method), err))
 	}
+}
+
+// FileRoot converts a local filesystem directory path into an MCP Root with a
+// file:// URI.
+func FileRoot(dir string) Root {
+	root, _ := fileRootFromDir(dir)
+	return root
+}
+
+func fileRootFromDir(dir string) (Root, bool) {
+	trimmed := strings.TrimSpace(dir)
+	if trimmed == "" {
+		return Root{}, false
+	}
+	abs, err := filepath.Abs(trimmed)
+	if err != nil {
+		abs = filepath.Clean(trimmed)
+	}
+	slash := filepath.ToSlash(abs)
+	if len(slash) >= 2 && slash[1] == ':' && slash[0] != '/' {
+		slash = "/" + slash
+	}
+	if !strings.HasPrefix(slash, "/") {
+		slash = "/" + slash
+	}
+	u := url.URL{Scheme: "file", Path: slash}
+	name := filepath.Base(abs)
+	if name == "." || name == string(filepath.Separator) {
+		name = ""
+	}
+	return Root{URI: u.String(), Name: name}, true
+}
+
+func normalizeRoots(in []Root) []Root {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(in))
+	out := make([]Root, 0, len(in))
+	for _, r := range in {
+		uri := strings.TrimSpace(r.URI)
+		if uri == "" || seen[uri] {
+			continue
+		}
+		seen[uri] = true
+		out = append(out, Root{URI: uri, Name: strings.TrimSpace(r.Name)})
+	}
+	return out
+}
+
+// Roots returns a copy of the workspace roots currently advertised by this client.
+func (c *Client) Roots() []Root {
+	c.rootsMu.RLock()
+	defer c.rootsMu.RUnlock()
+	if len(c.roots) == 0 {
+		return nil
+	}
+	return slices.Clone(c.roots)
+}
+
+// SetRoots updates the client's active workspace roots and emits
+// notifications/roots/list_changed when the root list changes on a live session.
+func (c *Client) SetRoots(roots []Root) error {
+	next := normalizeRoots(roots)
+	c.rootsMu.Lock()
+	changed := !slices.Equal(c.roots, next)
+	c.roots = next
+	c.rootsMu.Unlock()
+	if !changed {
+		return nil
+	}
+	if c.stdin == nil || !c.Alive() {
+		return nil
+	}
+	return c.Notify("notifications/roots/list_changed", nil)
 }
 
 // errUnreadableFrame is a frame that decodes as a Response but whose envelope
@@ -1730,10 +1829,9 @@ func (c *Client) handshake(ctx context.Context, f *initFlight) (*InitializeResul
 func (c *Client) initializeAs(ctx context.Context, f *initFlight, version string) (*InitializeResult, error) {
 	params := InitializeParams{
 		ProtocolVersion: version,
-		// No roots capability: nothing here serves roots/list, and a server
-		// told otherwise would wait on a list that never comes. Roots is also
-		// deprecated as of protocol 2026-07-28.
-		Capabilities: ClientCapabilities{},
+		Capabilities: ClientCapabilities{
+			Roots: &RootsCapability{ListChanged: true},
+		},
 		ClientInfo: Implementation{
 			Name:    "manvi",
 			Version: "1.0.0",

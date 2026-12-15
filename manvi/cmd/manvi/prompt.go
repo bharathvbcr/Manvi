@@ -5,13 +5,17 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 
+	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
@@ -21,6 +25,29 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
+
+// WorkspacePaths carries the resolved repository root and process working
+// directory so prompt sections can state accurately how relative tool paths
+// resolve.
+type WorkspacePaths struct {
+	RepoRoot   string
+	WorkingDir string
+}
+
+func currentWorkspacePaths(repoRoot string) WorkspacePaths {
+	root := strings.TrimSpace(repoRoot)
+	if root == "" {
+		root = projectRoot()
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		cwd = ""
+	}
+	return WorkspacePaths{
+		RepoRoot:   root,
+		WorkingDir: cwd,
+	}
+}
 
 // PromptOptions is what the assembled prompt has to match.
 type PromptOptions struct {
@@ -103,6 +130,12 @@ type PromptOptions struct {
 	SpecSources []prompt.Source
 	// SpecNotices are the faults of that resolution.
 	SpecNotices []string
+	// Workspace carries the repository root and working directory for path
+	// resolution guidance.
+	Workspace WorkspacePaths
+	// NavTools holds the active offered GroupNav tool schemas used to generate
+	// nav-guidance deterministically without drifting from registered tools.
+	NavTools []llm.ToolSchema
 }
 
 // assemblePromptReported builds the system prompt and keeps the account of how
@@ -376,7 +409,10 @@ func promptRouter(reg *flags.Registry, opts PromptOptions) *prompt.Router {
 	// the sections whose absence shows up as malformed calls rather than as
 	// worse judgement.
 	onLocal := prompt.WhenProvider(local.Name)
-	r.Vary("environment", 15, true, func(prompt.RouterConfig) string { return environmentSection() }, onLocal)
+	r.Vary("environment", 15, true, func(prompt.RouterConfig) string { return environmentSection(opts.Workspace) }, onLocal)
+	if anchor := workspacePathsAnchorSection(opts.Workspace); anchor != "" {
+		r.Vary("workspace-paths", 16, true, func(prompt.RouterConfig) string { return anchor })
+	}
 	r.Vary("tool-contract", 45, true, func(prompt.RouterConfig) string {
 		return toolContractSection(opts.DynamicTools, opts.CodeMapAvailable)
 	}, onLocal)
@@ -407,13 +443,7 @@ func promptRouter(reg *flags.Registry, opts PromptOptions) *prompt.Router {
 	// list alone, so this section named devcouncil_graph_query to a model that
 	// had not been given it.
 	navGuidance := func(prompt.RouterConfig) string {
-		return "Dev map navigation:\n" +
-			"  - devcouncil_code answers from the code graph: explore (definitions with callers\n" +
-			"    and callees), impact (what depends on it), trace (how A reaches B) and affected\n" +
-			"    (which tests reach it). Ask it before grep for \"who calls this\", \"what\n" +
-			"    breaks\" and \"which tests cover this\".\n" +
-			"  - The graph is built from an index that can be stale. When it disagrees with\n" +
-			"    the file you just read, the file wins."
+		return navGuidanceSection(opts.NavTools)
 	}
 	if opts.CodeMapAvailable {
 		r.Vary("nav-guidance", 26, false, navGuidance, prompt.WhenGroupActive(tools.GroupNav))
@@ -621,17 +651,139 @@ func operatingContractSection(batch bool) string {
 
 // environmentSection states the facts a model cannot infer and will otherwise
 // invent: where it is, and what it is running on.
-func environmentSection() string {
-	cwd, err := os.Getwd()
-	if err != nil || cwd == "" {
-		cwd = "(unknown)"
+func environmentSection(wp WorkspacePaths) string {
+	repoRoot := strings.TrimSpace(wp.RepoRoot)
+	if repoRoot == "" {
+		repoRoot = projectRoot()
+	}
+	cwd := strings.TrimSpace(wp.WorkingDir)
+	if cwd == "" {
+		if wd, err := os.Getwd(); err == nil && wd != "" {
+			cwd = wd
+		} else {
+			cwd = "(unknown)"
+		}
 	}
 	return fmt.Sprintf(
 		"Environment:\n"+
+			"  repository root: %s\n"+
 			"  working directory: %s\n"+
 			"  platform: %s/%s\n"+
-			"Paths you pass to tools are relative to the working directory unless absolute.",
-		cwd, runtime.GOOS, runtime.GOARCH)
+			"Relative paths passed to file and code-graph tools resolve against the repository root unless absolute.",
+		repoRoot, cwd, runtime.GOOS, runtime.GOARCH)
+}
+
+// workspacePathsAnchorSection returns a compact path-anchor line for all
+// providers when the process working directory differs from the repository root.
+func workspacePathsAnchorSection(wp WorkspacePaths) string {
+	repoRoot := strings.TrimSpace(wp.RepoRoot)
+	cwd := strings.TrimSpace(wp.WorkingDir)
+	if repoRoot == "" || cwd == "" || sameWorkspacePath(repoRoot, cwd) {
+		return ""
+	}
+	if rel, inside := relativeWithin(repoRoot, cwd); inside && rel != "." {
+		return fmt.Sprintf(
+			"Workspace paths: repository root is %s (launched in subdirectory %s). "+
+				"Relative paths passed to file and code-graph tools resolve against the repository root unless absolute.",
+			filepath.Clean(repoRoot), rel)
+	}
+	return fmt.Sprintf(
+		"Workspace paths: repository root is %s (launched from %s). "+
+			"Relative paths passed to file and code-graph tools resolve against the repository root unless absolute.",
+		filepath.Clean(repoRoot), filepath.Clean(cwd))
+}
+
+func sameWorkspacePath(a, b string) bool {
+	resolve := func(p string) string {
+		if abs, err := filepath.Abs(p); err == nil {
+			p = abs
+		}
+		if real, err := filepath.EvalSymlinks(p); err == nil {
+			return filepath.Clean(real)
+		}
+		return filepath.Clean(p)
+	}
+	return resolve(a) == resolve(b)
+}
+
+// navGuidanceSection builds deterministic navigation guidance directly from the
+// active GroupNav tool schemas so prompt guidance cannot drift from registered
+// code-graph tools and remains byte-identical for prefix caching.
+func navGuidanceSection(navTools []llm.ToolSchema) string {
+	var b strings.Builder
+	b.WriteString("Dev map navigation:\n")
+	if len(navTools) == 0 {
+		b.WriteString("  - Use the active devmap navigation tools before grep for symbol and dependency queries.\n")
+	} else {
+		sorted := make([]llm.ToolSchema, 0, len(navTools))
+		seen := make(map[string]bool, len(navTools))
+		for _, t := range navTools {
+			name := strings.TrimSpace(t.Name)
+			if name == "" || seen[name] {
+				continue
+			}
+			seen[name] = true
+			sorted = append(sorted, t)
+		}
+		sort.Slice(sorted, func(i, j int) bool { return sorted[i].Name < sorted[j].Name })
+		for _, t := range sorted {
+			kinds := extractSchemaKindEnum(t.InputSchema)
+			summary := conciseToolSummary(t.Description)
+			b.WriteString("  - ")
+			b.WriteString(t.Name)
+			if len(kinds) > 0 {
+				b.WriteString(" (kinds: ")
+				b.WriteString(strings.Join(kinds, ", "))
+				b.WriteString(")")
+			}
+			if summary != "" {
+				b.WriteString(": ")
+				b.WriteString(summary)
+			}
+			b.WriteByte('\n')
+		}
+	}
+	b.WriteString("  - The graph is built from an index that can be stale. When it disagrees with\n" +
+		"    the file you just read, the file wins.")
+	return b.String()
+}
+
+func extractSchemaKindEnum(raw json.RawMessage) []string {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil
+	}
+	var doc struct {
+		Properties struct {
+			Kind struct {
+				Enum []string `json:"enum"`
+			} `json:"kind"`
+		} `json:"properties"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil || len(doc.Properties.Kind.Enum) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(doc.Properties.Kind.Enum))
+	out := make([]string, 0, len(doc.Properties.Kind.Enum))
+	for _, k := range doc.Properties.Kind.Enum {
+		k = strings.TrimSpace(k)
+		if k == "" || seen[k] {
+			continue
+		}
+		seen[k] = true
+		out = append(out, k)
+	}
+	return out
+}
+
+func conciseToolSummary(desc string) string {
+	s := strings.Join(strings.Fields(strings.TrimSpace(desc)), " ")
+	if s == "" {
+		return ""
+	}
+	if idx := strings.Index(s, ". "); idx >= 0 {
+		return s[:idx+1]
+	}
+	return s
 }
 
 // toolContractSection spells out the call contract.

@@ -49,9 +49,10 @@ const (
 	GroupTask     = "task"
 	GroupGit      = "git"
 	GroupDev      = "dev"
-	GroupWork     = "work"
-	GroupNav      = "nav"
-	GroupSubagent = "subagent"
+	GroupWork      = "work"
+	GroupNav       = "nav"
+	GroupNavLegacy = "nav_legacy"
+	GroupSubagent  = "subagent"
 	GroupMCP      = "mcp"
 	GroupArtifact = "artifact"
 	GroupQuestion = "question"
@@ -1064,6 +1065,32 @@ func (r *Registry) ActiveSchemas() []llm.ToolSchema {
 		return r.schemasLocked(func(t Tool) bool { return !t.DynamicOnly })
 	}
 	return r.activeSchemasLocked(func(t Tool) bool { return true })
+}
+
+// ActiveGroupSchemas returns schemas of all currently offered active tools
+// belonging to group, sorted deterministically by tool name.
+func (r *Registry) ActiveGroupSchemas(group string, coreOnly bool) []llm.ToolSchema {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	filter := func(t Tool) bool {
+		if !strings.EqualFold(t.Group, group) {
+			return false
+		}
+		if coreOnly {
+			if t.Extended || t.DynamicOnly {
+				return false
+			}
+			if r.dynamicMode && !r.active[t.Schema.Name] {
+				return false
+			}
+			return true
+		}
+		if !r.dynamicMode {
+			return !t.DynamicOnly
+		}
+		return r.active[t.Schema.Name]
+	}
+	return r.schemasLocked(filter)
 }
 
 // ActiveCoreSchemas returns core active schemas, omitting DynamicOnly tools and
