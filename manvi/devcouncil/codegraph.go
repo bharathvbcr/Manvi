@@ -213,7 +213,7 @@ func (r *Registry) codeQuery(ctx context.Context, call tools.Call) tools.Result 
 		}
 	}
 	keys := r.graphKeyContract(ctx, client)
-	data, withheld, shared, err := processGraphAnswerWithKeys(res.Data, func(path string) string { return r.readRefusal(path) }, keys)
+	data, withheld, shared, completeness, err := processGraphAnswerWithKeys(res.Data, func(path string) string { return r.readRefusal(path) }, keys)
 	if err != nil {
 		return unavailable("code graph "+args.Kind, err)
 	}
@@ -221,14 +221,30 @@ func (r *Registry) codeQuery(ctx context.Context, call tools.Call) tools.Result 
 		return tools.Errorf("the %s answer is %d bytes after redaction, past the %d-byte bound; "+
 			"ask again with a smaller budget or depth", args.Kind, len(data), maxCodeAnswerBytes)
 	}
-	notes := cleanDegradedNotes(withheld.notes())
+	var rawNotes []string
+	rawNotes = append(rawNotes, withheld.notes()...)
+	rawNotes = append(rawNotes, completeness.notes()...)
+	var indexDegradedReason string
+	if res.Index != nil {
+		if !res.Index.IsFresh {
+			rawNotes = append(rawNotes, fmt.Sprintf("code index (generation %d) is stale: built before the current working tree", res.Index.GenerationID))
+		}
+		if res.Index.DegradedReason != nil {
+			if reason := strings.TrimSpace(*res.Index.DegradedReason); reason != "" {
+				indexDegradedReason = WithholdCallSiteSamples(reason)
+				rawNotes = append(rawNotes, fmt.Sprintf("code index is degraded: %s", indexDegradedReason))
+			}
+		}
+	}
+	notes := cleanDegradedNotes(rawNotes)
 	resp := codeQueryResponse{
-		IndexNotice:     r.staleIndexNotice(res.Index),
-		Answer:          jsontext.Value(data),
-		AnswerIsPartial: len(notes) > 0,
-		Degraded:        notes,
-		Kind:            args.Kind,
-		SharedEnvelope:  shared,
+		IndexNotice:         r.staleIndexNotice(res.Index),
+		Answer:              jsontext.Value(data),
+		AnswerIsPartial:     len(notes) > 0,
+		Degraded:            notes,
+		IndexDegradedReason: indexDegradedReason,
+		Kind:                args.Kind,
+		SharedEnvelope:      shared,
 	}
 	if res.Index != nil {
 		gen := res.Index.GenerationID
@@ -246,14 +262,15 @@ func (r *Registry) codeQuery(ctx context.Context, call tools.Call) tools.Result 
 // IndexNotice is first so a stale-index warning is read before the answer
 // without string-splicing serialized JSON.
 type codeQueryResponse struct {
-	IndexNotice     string         `json:"index_notice,omitempty"`
-	Answer          jsontext.Value `json:"answer"`
-	AnswerIsPartial bool           `json:"answer_is_partial,omitempty"`
-	Degraded        []string       `json:"degraded,omitempty"`
-	IndexGeneration *int           `json:"index_generation,omitempty"`
-	Kind            string         `json:"kind"`
-	SharedEnvelope  map[string]any `json:"shared_envelope,omitempty"`
-	Stale           bool           `json:"stale,omitempty"`
+	IndexNotice         string         `json:"index_notice,omitempty"`
+	Answer              jsontext.Value `json:"answer"`
+	AnswerIsPartial     bool           `json:"answer_is_partial,omitzero"`
+	Degraded            []string       `json:"degraded,omitempty"`
+	IndexDegradedReason string         `json:"index_degraded_reason,omitempty"`
+	IndexGeneration     *int           `json:"index_generation,omitempty"`
+	Kind                string         `json:"kind"`
+	SharedEnvelope      map[string]any `json:"shared_envelope,omitempty"`
+	Stale               bool           `json:"stale,omitempty"`
 }
 
 func cleanDegradedNotes(notes []string) []string {
@@ -278,22 +295,22 @@ const envelopeMarker = "truncated"
 // processGraphAnswer runs read-gate source withholding, call-site prose
 // sanitization, and shared-envelope hoisting in a single JSON unmarshal, walk,
 // and deterministic marshal pass using the compiled-in default key contract.
-func processGraphAnswer(raw []byte, refuse func(string) string) ([]byte, graphWithheld, map[string]any, error) {
+func processGraphAnswer(raw []byte, refuse func(string) string) ([]byte, graphWithheld, map[string]any, graphCompleteness, error) {
 	return processGraphAnswerWithKeys(raw, refuse, defaultGraphKeyContract())
 }
 
-func processGraphAnswerWithKeys(raw []byte, refuse func(string) string, keys graphKeyContract) ([]byte, graphWithheld, map[string]any, error) {
+func processGraphAnswerWithKeys(raw []byte, refuse func(string) string, keys graphKeyContract) ([]byte, graphWithheld, map[string]any, graphCompleteness, error) {
 	var root any
 	if err := json.Unmarshal(raw, &root); err != nil {
-		return nil, graphWithheld{}, nil, fmt.Errorf("unparseable graph answer: %w", err)
+		return nil, graphWithheld{}, nil, graphCompleteness{}, fmt.Errorf("unparseable graph answer: %w", err)
 	}
-	withheld, envelopes := walkGraphTree(root, refuse, true, keys.withDefaults())
+	withheld, envelopes, completeness := walkGraphTree(root, refuse, true, keys.withDefaults())
 	shared := hoistEnvelopes(envelopes)
 	out, err := json.Marshal(root, json.Deterministic(true))
 	if err != nil {
-		return nil, graphWithheld{}, nil, err
+		return nil, graphWithheld{}, nil, graphCompleteness{}, err
 	}
-	return out, withheld, shared, nil
+	return out, withheld, shared, completeness, nil
 }
 
 // hoistSharedEnvelopeFields moves a repeated completeness field to one place.
@@ -309,7 +326,7 @@ func hoistSharedEnvelopeFields(raw []byte) ([]byte, map[string]any, error) {
 	if err := json.Unmarshal(raw, &root); err != nil {
 		return nil, nil, fmt.Errorf("unparseable graph answer: %w", err)
 	}
-	_, envelopes := walkGraphTree(root, nil, false, defaultGraphKeyContract())
+	_, envelopes, _ := walkGraphTree(root, nil, false, defaultGraphKeyContract())
 	shared := hoistEnvelopes(envelopes)
 	if shared == nil {
 		return raw, nil, nil
@@ -642,7 +659,7 @@ func withholdGraphSourcesWithKeys(raw []byte, refuse func(string) string, keys g
 	if err := json.Unmarshal(raw, &root); err != nil {
 		return nil, graphWithheld{}, fmt.Errorf("unparseable graph answer: %w", err)
 	}
-	withheld, _ := walkGraphTree(root, refuse, true, keys.withDefaults())
+	withheld, _, _ := walkGraphTree(root, refuse, true, keys.withDefaults())
 	out, err := json.Marshal(root, json.Deterministic(true))
 	if err != nil {
 		return nil, graphWithheld{}, err
@@ -652,11 +669,12 @@ func withholdGraphSourcesWithKeys(raw []byte, refuse func(string) string, keys g
 
 // walkGraphTree performs a single recursive pass over a decoded DevMap JSON
 // tree, optionally redacting source excerpts and call-site prose while
-// collecting completeness envelopes for shared-field hoisting.
-func walkGraphTree(root any, refuse func(string) string, redact bool, keys graphKeyContract) (graphWithheld, []map[string]any) {
+// collecting completeness envelopes and completeness gap signals.
+func walkGraphTree(root any, refuse func(string) string, redact bool, keys graphKeyContract) (graphWithheld, []map[string]any, graphCompleteness) {
 	keys = keys.withDefaults()
 	var withheld graphWithheld
 	var envelopes []map[string]any
+	var completeness graphCompleteness
 	var walk func(v any, parent, inheritedPath string)
 	walk = func(v any, parent, inheritedPath string) {
 		switch node := v.(type) {
@@ -706,6 +724,7 @@ func walkGraphTree(root any, refuse func(string) string, redact bool, keys graph
 					}
 				}
 			}
+			completeness.record(node)
 			if _, ok := node[envelopeMarker]; ok {
 				envelopes = append(envelopes, node)
 			}
@@ -719,7 +738,120 @@ func walkGraphTree(root any, refuse func(string) string, redact bool, keys graph
 		}
 	}
 	walk(root, "", "")
-	return withheld, envelopes
+	return withheld, envelopes, completeness
+}
+
+// graphCompleteness aggregates completeness gaps discovered across the root
+// and nested DevMap sub-envelopes during walkGraphTree.
+type graphCompleteness struct {
+	truncated           bool
+	walkIncompleteBool  bool
+	walkIncompleteNotes []string
+	coverageGapBool     bool
+	coverageGapNotes    []string
+	unrecordedSites     int
+}
+
+func (c *graphCompleteness) record(node map[string]any) {
+	if v, ok := node["truncated"].(bool); ok && v {
+		c.truncated = true
+	}
+	if raw, ok := node["walk_incomplete"]; ok && raw != nil {
+		switch v := raw.(type) {
+		case bool:
+			if v {
+				c.walkIncompleteBool = true
+			}
+		default:
+			c.walkIncompleteNotes = append(c.walkIncompleteNotes, collectProseStrings(v)...)
+		}
+	}
+	if raw, ok := node["coverage_gap"]; ok && raw != nil {
+		switch v := raw.(type) {
+		case bool:
+			if v {
+				c.coverageGapBool = true
+			}
+		default:
+			c.coverageGapNotes = append(c.coverageGapNotes, collectProseStrings(v)...)
+		}
+	}
+	if raw, ok := node["unrecorded_sites"]; ok && raw != nil {
+		c.unrecordedSites += countUnrecordedSites(raw)
+	}
+}
+
+func (c graphCompleteness) notes() []string {
+	var notes []string
+	if c.truncated {
+		notes = append(notes, "graph answer was truncated")
+	}
+	if c.walkIncompleteBool {
+		notes = append(notes, "graph walk was incomplete")
+	}
+	if len(c.walkIncompleteNotes) > 0 {
+		walkNotes := slices.Clone(c.walkIncompleteNotes)
+		slices.Sort(walkNotes)
+		notes = append(notes, walkNotes...)
+	}
+	if c.coverageGapBool {
+		notes = append(notes, "graph answer has a coverage gap")
+	}
+	if len(c.coverageGapNotes) > 0 {
+		gapNotes := slices.Clone(c.coverageGapNotes)
+		slices.Sort(gapNotes)
+		notes = append(notes, gapNotes...)
+	}
+	if c.unrecordedSites > 0 {
+		notes = append(notes, fmt.Sprintf("%d unrecorded site(s) omitted from the graph answer", c.unrecordedSites))
+	}
+	return notes
+}
+
+func collectProseStrings(v any) []string {
+	switch node := v.(type) {
+	case string:
+		if s := strings.TrimSpace(node); s != "" {
+			return []string{s}
+		}
+	case []any:
+		var out []string
+		for _, item := range node {
+			out = append(out, collectProseStrings(item)...)
+		}
+		return out
+	case map[string]any:
+		var out []string
+		for _, item := range node {
+			out = append(out, collectProseStrings(item)...)
+		}
+		return out
+	}
+	return nil
+}
+
+func countUnrecordedSites(v any) int {
+	switch node := v.(type) {
+	case float64:
+		if n := int(node); n > 0 {
+			return n
+		}
+	case int:
+		if node > 0 {
+			return node
+		}
+	case int64:
+		if node > 0 {
+			return int(node)
+		}
+	case uint64:
+		if node > 0 {
+			return int(node)
+		}
+	case []any:
+		return len(node)
+	}
+	return 0
 }
 
 // graphWithheld counts what withholdGraphSources removed, by kind: source
