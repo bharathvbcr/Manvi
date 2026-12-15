@@ -141,6 +141,169 @@ type nonReplayableStub struct{ silentProvider }
 
 func (nonReplayableStub) ReplayableOn(string, string) bool { return false }
 
+type textOnlyToolStub struct {
+	nonReplayableStub
+	textOnlyModels map[string]bool
+}
+
+func (s textOnlyToolStub) RequiresTextOnlyToolHistory(model string) bool {
+	return s.textOnlyModels[model]
+}
+
+func TestPrepareHistoryLowersToolHistoryForTextOnlyProviders(t *testing.T) {
+	target := textOnlyToolStub{
+		nonReplayableStub: nonReplayableStub{silentProvider: silentProvider{name: "local"}},
+		textOnlyModels:    map[string]bool{"gemma-chat": true},
+	}
+
+	assistantMsg := Message{
+		Role: RoleAssistant,
+		Content: []ContentBlock{
+			TextBlock{Text: "Let me inspect main.go."},
+			ToolCallBlock{
+				ID:        "call_1",
+				Name:      "read_file",
+				Arguments: json.RawMessage("{\n  \"path\": \"main.go\",\n  \"expr\": \"a && b > c\"\n}"),
+			},
+			ToolCallBlock{
+				ID:   "call_2",
+				Name: "list_dir",
+			},
+		},
+		Provenance: &AssistantProvenance{Provider: "local", Model: "gemma-chat"},
+	}
+	toolResultMsg := Message{
+		Role: RoleUser,
+		Content: []ContentBlock{
+			ToolResultBlock{
+				ToolCallID: "call_1",
+				Content:    []ContentBlock{TextBlock{Text: "package main\n"}},
+			},
+			ToolResultBlock{
+				ToolCallID: "call_2",
+				Content:    []ContentBlock{TextBlock{Text: "permission denied"}},
+				IsError:    true,
+			},
+		},
+	}
+	followUpUser := Message{
+		Role:    RoleUser,
+		Content: []ContentBlock{TextBlock{Text: "Summarize what you found."}},
+	}
+
+	history := []Message{
+		{Role: RoleUser, Content: []ContentBlock{TextBlock{Text: "check main.go"}}},
+		assistantMsg,
+		toolResultMsg,
+		followUpUser,
+	}
+
+	first, drops := PrepareHistoryFor(history, target, "gemma-chat")
+	second, _ := PrepareHistoryFor(history, target, "gemma-chat")
+	if len(drops) != 0 {
+		t.Fatalf("unexpected drops: %+v", drops)
+	}
+
+	// Lowered toolResultMsg and followUpUser must merge into a single RoleUser turn.
+	if len(first) != 3 {
+		t.Fatalf("expected 3 messages after lowering and user merge, got %d: %+v", len(first), first)
+	}
+	if first[1].Role != RoleAssistant {
+		t.Fatalf("message 1 role = %q, want assistant", first[1].Role)
+	}
+	wantAssistant := "Let me inspect main.go.\n" +
+		"<tool_call>\n{\"name\":\"read_file\",\"arguments\":{\"path\":\"main.go\",\"expr\":\"a && b > c\"}}\n</tool_call>\n" +
+		"<tool_call>\n{\"name\":\"list_dir\",\"arguments\":{}}\n</tool_call>"
+	if got := first[1].Text(); got != wantAssistant {
+		t.Fatalf("lowered assistant text =\n%s\nwant:\n%s", got, wantAssistant)
+	}
+	if len(first[1].ToolCalls()) != 0 {
+		t.Fatalf("lowered assistant message still has ToolCallBlock: %+v", first[1].Content)
+	}
+
+	if first[2].Role != RoleUser {
+		t.Fatalf("message 2 role = %q, want user", first[2].Role)
+	}
+	if len(first[2].Content) != 3 {
+		t.Fatalf("expected 3 merged user text blocks (2 tool responses + follow-up), got %d: %+v", len(first[2].Content), first[2].Content)
+	}
+	wantResp0 := "<tool_response>\npackage main\n</tool_response>"
+	wantResp1 := "<tool_response>\nERROR: permission denied\n</tool_response>"
+	for i, want := range []string{wantResp0, wantResp1, "Summarize what you found."} {
+		tb, ok := first[2].Content[i].(TextBlock)
+		if !ok || tb.Text != want {
+			t.Fatalf("merged user block %d = %#v, want TextBlock{%q}", i, first[2].Content[i], want)
+		}
+	}
+
+	// Determinism: repeated calls produce identical output.
+	b1, err := json.Marshal(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2, err := json.Marshal(second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(b1) != string(b2) {
+		t.Fatalf("PrepareHistoryFor output is not deterministic:\n%s\nvs\n%s", b1, b2)
+	}
+
+	// Pure transformation: caller slices must remain unmutated.
+	if len(history[1].ToolCalls()) != 2 {
+		t.Fatalf("PrepareHistoryFor mutated caller assistant message: %+v", history[1].Content)
+	}
+	if _, ok := history[2].Content[0].(ToolResultBlock); !ok {
+		t.Fatalf("PrepareHistoryFor mutated caller tool result message: %+v", history[2].Content)
+	}
+
+	// Native model on the same adapter receives unchanged neutral tool blocks.
+	nativeOut, _ := PrepareHistoryFor(history, target, "qwen3-native")
+	if len(nativeOut) != 4 {
+		t.Fatalf("native model expected 4 unmerged messages, got %d", len(nativeOut))
+	}
+	if len(nativeOut[1].ToolCalls()) != 2 {
+		t.Fatalf("native model lost ToolCallBlock: %+v", nativeOut[1].Content)
+	}
+	if _, ok := nativeOut[2].Content[0].(ToolResultBlock); !ok {
+		t.Fatalf("native model lost ToolResultBlock: %+v", nativeOut[2].Content)
+	}
+}
+
+func TestPrepareHistoryCrossProviderHandoffStripsReasoningAndLowersTools(t *testing.T) {
+	target := textOnlyToolStub{
+		nonReplayableStub: nonReplayableStub{silentProvider: silentProvider{name: "local"}},
+		textOnlyModels:    map[string]bool{"gemma-chat": true},
+	}
+
+	history := []Message{
+		{Role: RoleUser, Content: []ContentBlock{TextBlock{Text: "check file"}}},
+		assistantWith("anthropic", "claude-opus-5",
+			ReasoningBlock{Text: "private thoughts", Signature: "sig"},
+			ToolCallBlock{ID: "toolu_1", Name: "read_file", Arguments: json.RawMessage(`{"path":"a.go"}`)}),
+		{Role: RoleUser, Content: []ContentBlock{
+			ToolResultBlock{ToolCallID: "toolu_1", Content: []ContentBlock{TextBlock{Text: "ok"}}},
+		}},
+	}
+
+	out, drops := PrepareHistoryFor(history, target, "gemma-chat")
+	if len(drops) != 1 || drops[0].FromProvider != "anthropic" || !drops[0].ReplayState {
+		t.Fatalf("expected 1 cross-provider reasoning drop, got %+v", drops)
+	}
+	if len(out) != 3 {
+		t.Fatalf("expected 3 messages, got %d", len(out))
+	}
+	if len(out[1].Content) != 1 {
+		t.Fatalf("expected only lowered tool call text block, got %+v", out[1].Content)
+	}
+	if tb, ok := out[1].Content[0].(TextBlock); !ok || tb.Text != "<tool_call>\n{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.go\"}}\n</tool_call>" {
+		t.Fatalf("unexpected lowered assistant block: %#v", out[1].Content[0])
+	}
+	if tb, ok := out[2].Content[0].(TextBlock); !ok || tb.Text != "<tool_response>\nok\n</tool_response>" {
+		t.Fatalf("unexpected lowered tool result block: %#v", out[2].Content[0])
+	}
+}
+
 func TestPrepareHistoryEmptiedAssistantMergesAdjacentUsersAndRecordsDrop(t *testing.T) {
 	target := nonReplayableStub{silentProvider: silentProvider{name: "local"}}
 

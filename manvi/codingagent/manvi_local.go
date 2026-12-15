@@ -425,6 +425,22 @@ func (p *manviObservingProvider) Capability(model string) (llm.Capability, bool)
 	return p.inner.Capability(model)
 }
 
+// RequiresTextOnlyToolHistory forwards llm.TextOnlyToolHistory to the wrapped
+// provider: a completion-only local model needs its tool history lowered to
+// text, and the openaicompat text-fallback wire refuses native tool blocks.
+func (p *manviObservingProvider) RequiresTextOnlyToolHistory(model string) bool {
+	return llm.RequiresTextOnlyToolHistory(p.inner, model)
+}
+
+// ProbeRuntimeContext forwards llm.RuntimeContextProber to the wrapped
+// provider, so the loop sees the local server's active context window.
+func (p *manviObservingProvider) ProbeRuntimeContext(ctx context.Context, model string) (int, bool) {
+	if prober, ok := p.inner.(llm.RuntimeContextProber); ok {
+		return prober.ProbeRuntimeContext(ctx, model)
+	}
+	return 0, false
+}
+
 func (p *manviObservingProvider) Stream(ctx context.Context, req llm.Request) (llm.Stream, error) {
 	s, err := p.inner.Stream(ctx, req)
 	if err != nil {

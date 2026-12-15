@@ -660,3 +660,23 @@ func (a *Adapter) fetchModels(ctx context.Context) (map[string]struct{}, error) 
 func (a *Adapter) ReplayableOn(fromModel, toModel string) bool {
 	return ReplayableOn(fromModel, toModel)
 }
+
+var _ llm.TextOnlyToolHistory = (*Adapter)(nil)
+
+// RequiresTextOnlyToolHistory answers llm.TextOnlyToolHistory for this adapter.
+//
+// Returns true when tools are enabled on the adapter and the target model's
+// discovered capabilities report completion without native tool support
+// (TextToolFallbackOnly). When model dimensions are already cached within
+// DiscoveryTTL (the common case after Capability or Stream), this reads from
+// the in-memory cache with no network I/O. If discovery has not yet run, it
+// runs a bounded single-flight probe via dimensionsFor (using DiscoveryTimeout)
+// and caches the result; when probing is disabled (AssumeModelServed or
+// TrustDeclaredContext) or the server is unreachable, CapabilitiesKnown is
+// false and this returns false.
+func (a *Adapter) RequiresTextOnlyToolHistory(model string) bool {
+	if !a.cfg.SupportsTools || strings.TrimSpace(model) == "" {
+		return false
+	}
+	return a.dimensionsFor(context.Background(), model).TextToolFallbackOnly()
+}

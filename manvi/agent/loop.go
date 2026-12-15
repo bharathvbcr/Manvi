@@ -31,12 +31,15 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/rand/v2"
 	"os"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/llm/transport"
 	"github.com/bharathvbcr/Manvi/manvi/prompt"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
@@ -268,6 +271,22 @@ type Config struct {
 	// a single turn, protecting against intermittent malformed/no-op churn.
 	// Zero uses DefaultMaxMalformedTotal.
 	MaxMalformedTotal int
+	// MaxStreamRetriesPerStep bounds how many times a single step retries after
+	// a retryable mid-stream failure (such as TruncatedStream or ErrStalled).
+	// Zero uses DefaultMaxStreamRetriesPerStep.
+	MaxStreamRetriesPerStep int
+	// MaxStreamRetriesPerTurn bounds total mid-stream retries across a single
+	// turn. Zero uses DefaultMaxStreamRetriesPerTurn.
+	MaxStreamRetriesPerTurn int
+	// StreamRetryBaseDelay is the initial backoff before the first mid-stream
+	// retry on a step. Zero uses DefaultStreamRetryBaseDelay.
+	StreamRetryBaseDelay time.Duration
+	// StreamRetryMaxDelay caps exponential backoff between mid-stream retries.
+	// Zero uses DefaultStreamRetryMaxDelay.
+	StreamRetryMaxDelay time.Duration
+	// StreamRetryJitter is the jitter fraction in [0, 1] applied to mid-stream
+	// retry delays. Zero uses DefaultStreamRetryJitter.
+	StreamRetryJitter float64
 	// Effort is the reasoning tier a turn *starts* at. It is not necessarily
 	// the tier every request carries: see EffortCeiling.
 	Effort string
@@ -320,6 +339,10 @@ type Config struct {
 	MaxSteps int
 	// MaxTokens is passed through to the provider.
 	MaxTokens int
+	// ContextWindowOverride, when positive, explicitly sets the effective
+	// runtime context window for this loop and refreshes any stale persisted
+	// ceiling in session.Log for (Provider, Model).
+	ContextWindowOverride int
 	// ReadOnly offers only non-mutating tools, for search agents.
 	ReadOnly bool
 	// CoreToolsOnly omits tools marked Extended — task lifecycle, code graph,
@@ -469,6 +492,14 @@ type Loop struct {
 	// reports, so the budget converges on the tokenizer's answer instead of a
 	// heuristic's.
 	calib Calibrator
+	// effectiveWindow is a discovered or overridden runtime context ceiling for
+	// (cfg.Provider, cfg.Model), kept separate from calib.ratio so successful
+	// steps calling calib.Observe never decay a learned runtime window limit.
+	effectiveWindow int
+	// effectiveWindowAuthoritative is true when effectiveWindow came from a
+	// fresh server capability probe or explicit operator override, allowing it
+	// to raise the budget above a stale persisted ceiling or fallback default.
+	effectiveWindowAuthoritative bool
 	// lastEstimate is what the harness thought the request it just sent would
 	// cost, held so the server's reply can be compared against it.
 	lastEstimate int
@@ -517,6 +548,10 @@ type Loop struct {
 	// prepareHistoryFor overrides llm.PrepareHistoryFor in unit tests to
 	// instrument invocation counts without affecting production behavior.
 	prepareHistoryFor func([]llm.Message, llm.Provider, string) ([]llm.Message, []llm.Drop)
+	// streamRetrySleep and streamRetryRand override backoff sleep and jitter
+	// draws in unit tests. Nil in production.
+	streamRetrySleep func(context.Context, time.Duration) error
+	streamRetryRand  func() float64
 }
 
 type preparedHistory struct {
@@ -557,6 +592,36 @@ func NewLoop(cfg Config, b *bus.Bus, log *session.Log, registry *tools.Registry)
 	if cfg.MaxMalformedTotal == 0 {
 		cfg.MaxMalformedTotal = DefaultMaxMalformedTotal
 	}
+	if cfg.MaxStreamRetriesPerStep < 0 {
+		return nil, errors.New("agent: MaxStreamRetriesPerStep must not be negative")
+	}
+	if cfg.MaxStreamRetriesPerStep == 0 {
+		cfg.MaxStreamRetriesPerStep = DefaultMaxStreamRetriesPerStep
+	}
+	if cfg.MaxStreamRetriesPerTurn < 0 {
+		return nil, errors.New("agent: MaxStreamRetriesPerTurn must not be negative")
+	}
+	if cfg.MaxStreamRetriesPerTurn == 0 {
+		cfg.MaxStreamRetriesPerTurn = DefaultMaxStreamRetriesPerTurn
+	}
+	if cfg.StreamRetryBaseDelay < 0 {
+		return nil, errors.New("agent: StreamRetryBaseDelay must not be negative")
+	}
+	if cfg.StreamRetryBaseDelay == 0 {
+		cfg.StreamRetryBaseDelay = DefaultStreamRetryBaseDelay
+	}
+	if cfg.StreamRetryMaxDelay < 0 {
+		return nil, errors.New("agent: StreamRetryMaxDelay must not be negative")
+	}
+	if cfg.StreamRetryMaxDelay == 0 {
+		cfg.StreamRetryMaxDelay = DefaultStreamRetryMaxDelay
+	}
+	if math.IsNaN(cfg.StreamRetryJitter) || cfg.StreamRetryJitter < 0 || cfg.StreamRetryJitter > 1 {
+		return nil, errors.New("agent: StreamRetryJitter must be in [0, 1]")
+	}
+	if cfg.StreamRetryJitter == 0 {
+		cfg.StreamRetryJitter = DefaultStreamRetryJitter
+	}
 
 	plan, err := planEffort(cfg)
 	if err != nil {
@@ -584,6 +649,7 @@ func NewLoop(cfg Config, b *bus.Bus, log *session.Log, registry *tools.Registry)
 		repoPath:         repoPath,
 	}
 
+	var persistedWindow int
 	if log != nil {
 		samples, err := log.CalibrationSamples(cfg.Provider.Name(), cfg.Model)
 		if err != nil {
@@ -591,6 +657,48 @@ func NewLoop(cfg Config, b *bus.Bus, log *session.Log, registry *tools.Registry)
 		}
 		for _, sample := range samples {
 			l.calib.Observe(sample.Estimated, sample.Actual)
+		}
+		discovered, ok, err := log.EffectiveContextWindow(cfg.Provider.Name(), cfg.Model)
+		if err != nil {
+			return nil, fmt.Errorf("agent: reading effective context window: %w", err)
+		}
+		if ok && discovered.ContextWindow > 0 {
+			persistedWindow = discovered.ContextWindow
+			l.effectiveWindow = discovered.ContextWindow
+			l.effectiveWindowAuthoritative = discovered.Source == "probe" || discovered.Source == "override"
+		}
+	}
+
+	if cfg.ContextWindowOverride > 0 {
+		l.effectiveWindow = cfg.ContextWindowOverride
+		l.effectiveWindowAuthoritative = true
+		if log != nil && cfg.ContextWindowOverride != persistedWindow {
+			if _, err := l.appendEvent(session.ContextWindowDiscovered, session.ContextWindowData{
+				Provider:      cfg.Provider.Name(),
+				Model:         cfg.Model,
+				ContextWindow: cfg.ContextWindowOverride,
+				Source:        "override",
+			}); err != nil {
+				return nil, fmt.Errorf("agent: recording context window override: %w", err)
+			}
+		}
+	} else if prober, ok := cfg.Provider.(llm.RuntimeContextProber); ok {
+		probeCtx, cancel := context.WithTimeout(context.Background(), runtimeContextProbeTimeout)
+		probedWindow, probed := prober.ProbeRuntimeContext(probeCtx, cfg.Model)
+		cancel()
+		if probed && probedWindow > 0 {
+			l.effectiveWindow = probedWindow
+			l.effectiveWindowAuthoritative = true
+			if log != nil && probedWindow != persistedWindow {
+				if _, err := l.appendEvent(session.ContextWindowDiscovered, session.ContextWindowData{
+					Provider:      cfg.Provider.Name(),
+					Model:         cfg.Model,
+					ContextWindow: probedWindow,
+					Source:        "probe",
+				}); err != nil {
+					return nil, fmt.Errorf("agent: recording probed context window: %w", err)
+				}
+			}
 		}
 	}
 
@@ -624,6 +732,8 @@ func NewLoop(cfg Config, b *bus.Bus, log *session.Log, registry *tools.Registry)
 	return l, nil
 }
 
+const runtimeContextProbeTimeout = 1500 * time.Millisecond
+
 // Budget reports what this loop has to fit inside.
 //
 // A capability that does not state a context window is a gap in what the
@@ -641,6 +751,9 @@ func (l *Loop) Budget() Budget {
 	window := fallbackWindow
 	if ok && cap.ContextWindow > 0 {
 		window = cap.ContextWindow
+	}
+	if l.effectiveWindow > 0 && (l.effectiveWindowAuthoritative || l.effectiveWindow < window) {
+		window = l.effectiveWindow
 	}
 	reserved := l.effectiveMaxTokens()
 	if reserved <= 0 {
@@ -853,9 +966,12 @@ func (l *Loop) compactPrepared(messages []llm.Message) (preparedHistory, bool, e
 	return prep, true, err
 }
 
-// recoverFromOverflow tightens the token calibrator after a server
-// context-length refusal and runs emergency tiered compaction once.
-func (l *Loop) recoverFromOverflow(messages []llm.Message) (preparedHistory, bool, error) {
+// recoverFromOverflow updates the loop's effective runtime context ceiling
+// after a server context-length refusal (parsing an explicit limit from the
+// error body when available or inferring a safe ceiling below the failed
+// calibrated estimate), persists it to session.Log, and runs emergency tiered
+// compaction once.
+func (l *Loop) recoverFromOverflow(messages []llm.Message, overflowErr error) (preparedHistory, bool, error) {
 	schemas := l.wireSchemas()
 	if ServerSideClearing(l.cfg.Provider, schemas) {
 		return preparedHistory{}, false, nil
@@ -863,7 +979,51 @@ func (l *Loop) recoverFromOverflow(messages []llm.Message) (preparedHistory, boo
 	if ServerSideEditing(l.cfg.Provider) && !AtTurnBoundary(messages) {
 		return preparedHistory{}, false, nil
 	}
-	l.calib.Tighten(l.lastEstimate, l.Budget().Threshold())
+
+	currentWindow := l.Budget().ContextWindow
+	failedEst := l.calib.Calibrated(l.lastEstimate)
+
+	var nextCeiling int
+	var source string
+	parsedLimit, hasParsedLimit := parseContextLimitFromError(overflowErr)
+	if hasParsedLimit && parsedLimit > 0 {
+		nextCeiling = parsedLimit
+		if currentWindow > 0 && nextCeiling > currentWindow {
+			nextCeiling = currentWindow
+		}
+		source = "overflow_parsed"
+	} else {
+		if failedEst > 0 {
+			nextCeiling = int(float64(failedEst) * 0.85)
+		}
+		if currentWindow > 0 && (nextCeiling <= 0 || nextCeiling >= currentWindow) {
+			nextCeiling = int(float64(currentWindow) * 0.85)
+		}
+		if nextCeiling < minThreshold {
+			nextCeiling = minThreshold
+		}
+		source = "overflow_inferred"
+	}
+
+	if nextCeiling > 0 && (l.effectiveWindow <= 0 || nextCeiling < l.effectiveWindow) {
+		l.effectiveWindow = nextCeiling
+		l.effectiveWindowAuthoritative = false
+		if l.log != nil {
+			if _, err := l.appendEvent(session.ContextWindowDiscovered, session.ContextWindowData{
+				Provider:      l.cfg.Provider.Name(),
+				Model:         l.cfg.Model,
+				ContextWindow: nextCeiling,
+				Source:        source,
+			}); err != nil {
+				return preparedHistory{}, false, err
+			}
+		}
+	}
+
+	newThreshold := l.Budget().Threshold()
+	if !hasParsedLimit || l.calib.Calibrated(l.lastEstimate) <= newThreshold {
+		l.calib.Tighten(l.lastEstimate, newThreshold)
+	}
 	return l.compactPrepared(messages)
 }
 
@@ -1071,6 +1231,13 @@ func mergeDecoding(into, from llm.DecodingReport) llm.DecodingReport {
 	into.PrefillDisproved = into.PrefillDisproved || from.PrefillDisproved
 	into.ArgumentsRepaired = into.ArgumentsRepaired || from.ArgumentsRepaired
 	into.DuplicateIDsRefused = into.DuplicateIDsRefused || from.DuplicateIDsRefused
+	if len(into.UnknownKinds) > 0 {
+		into.UnknownKinds = append([]string(nil), into.UnknownKinds...)
+	}
+	for _, kind := range from.UnknownKinds {
+		into.NoteUnknown(kind)
+	}
+	into.UnknownKindsMore += from.UnknownKindsMore
 	return into
 }
 
@@ -1472,6 +1639,10 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 	// condition more attempts will fix, and an unbounded retry would spend the
 	// turn's budget on empty requests.
 	nullRetries := 0
+	// turnStreamRetries counts mid-stream retries across the whole turn, kept
+	// strictly separate from overflowRetries and nullRetries so one failure
+	// mode cannot exhaust another recovery budget.
+	turnStreamRetries := 0
 	// pauses counts continuations of a provider-hosted tool loop that paused,
 	// across the turn, for the same reason: a provider that keeps pausing is not
 	// a condition more requests will fix.
@@ -1484,6 +1655,10 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 	// empty-answer response (whether via a TurnStopping listener or the loop's
 	// own fallback), preventing repeated or double bounces on empty turns.
 	emptyBounced := false
+	// truncatedBounces counts how many times this turn has already bounced on a
+	// truncated non-empty answer, bounding built-in continuation alongside
+	// MaxCheckpointBounces.
+	truncatedBounces := 0
 	for step := 1; ; step++ {
 		if err := ctx.Err(); err != nil {
 			return l.endedByError(ctx, &out, err)
@@ -1521,7 +1696,7 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 		}
 
 		var response llm.Response
-		for overflowRetries := 0; ; overflowRetries++ {
+		for overflowRetries, stepStreamRetries := 0, 0; ; {
 			response, err = l.step(ctx, prepared)
 			if err == nil {
 				break
@@ -1529,28 +1704,52 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 			if hasUsage(response.Usage) {
 				l.recordUsage(&out, step, response.Usage)
 			}
-			if !isContextLengthError(err) {
-				return l.endedByError(ctx, &out, err)
-			}
-			if overflowRetries >= maxOverflowRetries {
-				if !l.overflowed {
-					est := l.calib.Calibrated(l.lastEstimate)
-					_ = l.reportOverflow(CompactionPlan{Before: est, After: est, Insufficient: true})
+			if isContextLengthError(err) {
+				if overflowRetries >= maxOverflowRetries {
+					if !l.overflowed {
+						est := l.calib.Calibrated(l.lastEstimate)
+						_ = l.reportOverflow(CompactionPlan{Before: est, After: est, Insufficient: true})
+					}
+					return l.endedByError(ctx, &out, err)
 				}
-				return l.endedByError(ctx, &out, err)
-			}
-			nextPrepared, recovered, compactErr := l.recoverFromOverflow(prepared.messages)
-			if compactErr != nil {
-				return l.endedByError(ctx, &out, compactErr)
-			}
-			if !recovered {
-				if !l.overflowed {
-					est := l.calib.Calibrated(l.lastEstimate)
-					_ = l.reportOverflow(CompactionPlan{Before: est, After: est, Insufficient: true})
+				nextPrepared, recovered, compactErr := l.recoverFromOverflow(prepared.messages, err)
+				if compactErr != nil {
+					return l.endedByError(ctx, &out, compactErr)
 				}
-				return l.endedByError(ctx, &out, err)
+				if !recovered {
+					if !l.overflowed {
+						est := l.calib.Calibrated(l.lastEstimate)
+						_ = l.reportOverflow(CompactionPlan{Before: est, After: est, Insufficient: true})
+					}
+					return l.endedByError(ctx, &out, err)
+				}
+				overflowRetries++
+				prepared = nextPrepared
+				continue
 			}
-			prepared = nextPrepared
+			if isRetryableStreamError(ctx, err) &&
+				stepStreamRetries < l.cfg.MaxStreamRetriesPerStep &&
+				turnStreamRetries < l.cfg.MaxStreamRetriesPerTurn {
+				stepStreamRetries++
+				turnStreamRetries++
+				delay := l.streamRetryDelay(stepStreamRetries)
+				if _, appendErr := l.log.Append(session.StreamRetried, session.StreamRetryData{
+					Step:        step,
+					Attempt:     stepStreamRetries,
+					Of:          l.cfg.MaxStreamRetriesPerStep,
+					TurnAttempt: turnStreamRetries,
+					TurnOf:      l.cfg.MaxStreamRetriesPerTurn,
+					Reason:      streamRetryReason(err),
+					DelayMS:     delay.Milliseconds(),
+				}); appendErr != nil {
+					return l.endedByError(ctx, &out, appendErr)
+				}
+				if waitErr := l.waitForStreamRetry(ctx, delay); waitErr != nil {
+					return l.endedByError(ctx, &out, waitErr)
+				}
+				continue
+			}
+			return l.endedByError(ctx, &out, err)
 		}
 		l.recordUsage(&out, step, response.Usage)
 		if err := l.appendAssistantMessage(response); err != nil {
@@ -1685,7 +1884,7 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 		}
 
 		if len(calls) == 0 {
-			stop, err := l.closeOrBounce(ctx, &out, currentTurn, response, &emptyBounced)
+			stop, err := l.closeOrBounce(ctx, &out, currentTurn, response, &emptyBounced, &truncatedBounces)
 			if err != nil {
 				return out, err
 			}
@@ -2004,17 +2203,49 @@ func (l *Loop) recordUsage(out *Outcome, step int, usage llm.Usage) {
 	if taskID != "" && out.TaskID == "" {
 		out.TaskID = taskID
 	}
-	l.spent = session.StepEndData{
-		Usage:                recorded,
-		CostNanoUSD:          charge,
-		SettledCostNanoUSD:   recorded.SettledCostNanoUSD,
-		PricingSource:        recorded.PricingSource,
-		WebSearchRequests:    recorded.WebSearchRequests,
-		TaskID:               taskID,
-		Priced:               priced,
-		EstimatedInputTokens: l.lastEstimate,
-		Provider:             l.cfg.Provider.Name(),
-		Model:                l.cfg.Model,
+	if l.spent.NoResponse {
+		l.spent = session.StepEndData{
+			Usage:                recorded,
+			CostNanoUSD:          charge,
+			SettledCostNanoUSD:   recorded.SettledCostNanoUSD,
+			PricingSource:        recorded.PricingSource,
+			WebSearchRequests:    recorded.WebSearchRequests,
+			TaskID:               taskID,
+			Priced:               priced,
+			EstimatedInputTokens: l.lastEstimate,
+			Provider:             l.cfg.Provider.Name(),
+			Model:                l.cfg.Model,
+		}
+	} else {
+		l.spent.Usage.InputTokens += recorded.InputTokens
+		l.spent.Usage.OutputTokens += recorded.OutputTokens
+		l.spent.Usage.ReasoningTokens += recorded.ReasoningTokens
+		l.spent.Usage.CacheReadTokens += recorded.CacheReadTokens
+		l.spent.Usage.CacheWriteTokens += recorded.CacheWriteTokens
+		l.spent.Usage.WebSearchRequests += recorded.WebSearchRequests
+		if recorded.OutputTokensPerSecond > 0 {
+			l.spent.Usage.OutputTokensPerSecond = recorded.OutputTokensPerSecond
+		}
+		if recorded.PromptTokensPerSecond > 0 {
+			l.spent.Usage.PromptTokensPerSecond = recorded.PromptTokensPerSecond
+		}
+		l.spent.WebSearchRequests += recorded.WebSearchRequests
+		if priced {
+			if l.spent.CostNanoUSD <= math.MaxInt64-charge {
+				l.spent.CostNanoUSD += charge
+			}
+			if recorded.SettledCostNanoUSD > 0 && l.spent.SettledCostNanoUSD <= math.MaxInt64-recorded.SettledCostNanoUSD {
+				l.spent.SettledCostNanoUSD += recorded.SettledCostNanoUSD
+			}
+			l.spent.Priced = true
+		}
+		if l.spent.PricingSource == "" && recorded.PricingSource != "" {
+			l.spent.PricingSource = recorded.PricingSource
+		}
+		if l.spent.TaskID == "" && taskID != "" {
+			l.spent.TaskID = taskID
+		}
+		l.spent.EstimatedInputTokens = l.lastEstimate
 	}
 	// Throughput is a rate, not a total: the last step's is what an
 	// operator wants to see, and summing them would be meaningless.
@@ -2051,6 +2282,8 @@ func (l *Loop) absorbResponse(out *Outcome, step int, response llm.Response) err
 			PrefillDisproved:      response.Decoding.PrefillDisproved,
 			ArgumentsRepaired:     response.Decoding.ArgumentsRepaired,
 			DuplicateIDsRefused:   response.Decoding.DuplicateIDsRefused,
+			UnknownKinds:          response.Decoding.UnknownKinds,
+			UnknownKindsMore:      response.Decoding.UnknownKindsMore,
 		}); err != nil {
 			return err
 		}
@@ -2433,11 +2666,29 @@ func EmptyBouncePrompt(truncated bool) string {
 		"Provide your final answer now, or call a tool if more work is needed."
 }
 
+// TruncatedBouncePrompt returns the harness continuation prompt used when a
+// model step stopped at the output limit after producing partial visible text.
+func TruncatedBouncePrompt() string {
+	return "Your previous answer stopped at the output limit, so it is cut off rather " +
+		"than complete. Finish it — briefly. Do not restate what you already said."
+}
+
+// emptyAssistantPlaceholder returns a concise, sendable assistant placeholder
+// logged before a bounce UserMessage when the model's step carried no sendable
+// non-reasoning blocks (for example, a reasoning-only turn), preserving
+// alternating user/assistant/user roles after reasoning is stripped.
+func emptyAssistantPlaceholder(truncated bool) string {
+	if truncated {
+		return "[no visible response; output limit reached during reasoning]"
+	}
+	return "[no visible response]"
+}
+
 // closeOrBounce handles a step whose response made no tool calls: the turn
 // looks finished, and the terminal checkpoint decides whether it is. It
 // reports stop when the turn ends here, and false when the checkpoint sent it
 // back for another step.
-func (l *Loop) closeOrBounce(ctx context.Context, out *Outcome, turn int, response llm.Response, emptyBounced *bool) (bool, error) {
+func (l *Loop) closeOrBounce(ctx context.Context, out *Outcome, turn int, response llm.Response, emptyBounced *bool, truncatedBounces *int) (bool, error) {
 	// Not always a natural stop. A response with no tool calls that
 	// stopped on the output cap did not finish — it ran out of room
 	// mid-sentence — and the break below would end the turn as though
@@ -2486,6 +2737,15 @@ func (l *Loop) closeOrBounce(ctx context.Context, out *Outcome, turn int, respon
 	if inject == "" && out.FinalEmpty && !isNullResponse(response) && !*emptyBounced {
 		inject = EmptyBouncePrompt(out.FinalTruncated)
 	}
+	// Bounded truncated-answer fallback: when a response stopped at the output
+	// cap with partial visible text and no TurnStopping listener injected a
+	// continuation prompt, ask the model to finish it. Bounded by both the
+	// per-turn counter and MaxCheckpointBounces; allowing the check through at
+	// *truncatedBounces == MaxCheckpointBounces lets the MaxCheckpointBounces
+	// guard below record BouncesExhausted when truncation persists.
+	if inject == "" && out.FinalTruncated && !out.FinalEmpty && !isNullResponse(response) && *truncatedBounces <= MaxCheckpointBounces {
+		inject = TruncatedBouncePrompt()
+	}
 	if inject == "" {
 		return true, nil
 	}
@@ -2504,6 +2764,23 @@ func (l *Loop) closeOrBounce(ctx context.Context, out *Outcome, turn int, respon
 		out.BouncesExhausted = true
 		return true, nil
 	}
+	// When the step carried no sendable non-reasoning blocks (e.g., a
+	// reasoning-only turn), stripping non-replayable reasoning would drop the
+	// assistant turn and merge the bounce UserMessage into the prior user turn.
+	// Logging a concise harness-origin assistant placeholder keeps alternating
+	// user/assistant/user roles in the durable log and on the wire, matching
+	// reportMalformed.
+	if !hasSendableNonReasoning(response.Message) {
+		if _, err := l.log.Append(session.AssistantMessage, session.MessageData{
+			Message: llm.Message{
+				Role:    llm.RoleAssistant,
+				Content: []llm.ContentBlock{llm.TextBlock{Text: emptyAssistantPlaceholder(out.FinalTruncated)}},
+			},
+			Origin: session.OriginHarness,
+		}); err != nil {
+			return false, err
+		}
+	}
 	// The loop appends, not the listener. A user-role message is the
 	// only model-visible slot a natural stop leaves — there is no tool
 	// call to answer, so an orphan tool result would break projection —
@@ -2520,6 +2797,8 @@ func (l *Loop) closeOrBounce(ctx context.Context, out *Outcome, turn int, respon
 	}
 	if out.FinalEmpty {
 		*emptyBounced = true
+	} else if out.FinalTruncated {
+		*truncatedBounces++
 	}
 	out.Bounces++
 	return false, nil
@@ -2702,6 +2981,114 @@ const maxMalformedRetries = DefaultMaxMalformedRetries
 // turn tolerates before terminating with Outcome.MalformedExhausted; it is what
 // Config.MaxMalformedRetries means when left at zero.
 const DefaultMaxMalformedRetries = 3
+
+const (
+	// DefaultMaxStreamRetriesPerStep bounds how many times one step retries
+	// after a retryable mid-stream failure.
+	DefaultMaxStreamRetriesPerStep = 2
+	// DefaultMaxStreamRetriesPerTurn bounds total mid-stream retries across a
+	// single turn.
+	DefaultMaxStreamRetriesPerTurn = 4
+	// DefaultStreamRetryBaseDelay is the initial exponential backoff delay
+	// before retrying a failed stream.
+	DefaultStreamRetryBaseDelay = 500 * time.Millisecond
+	// DefaultStreamRetryMaxDelay caps exponential backoff between stream
+	// retries.
+	DefaultStreamRetryMaxDelay = 8 * time.Second
+	// DefaultStreamRetryJitter is the symmetric jitter fraction applied to
+	// stream retry backoff delays.
+	DefaultStreamRetryJitter = 0.2
+)
+
+// isRetryableStreamError reports whether err is a transient mid-stream failure
+// (a retryable in-stream *transport.Error such as TruncatedStream, or a
+// *transport.ErrStalled timeout) that is safe to retry before the assistant
+// message is committed. Context cancellations and deadlines are never retried.
+func isRetryableStreamError(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() != nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var stalled *transport.ErrStalled
+	if errors.As(err, &stalled) {
+		return true
+	}
+	var te *transport.Error
+	if errors.As(err, &te) {
+		return te.Retryable() && te.InStream()
+	}
+	return false
+}
+
+// streamRetryReason produces a bounded, human-readable summary of a retried
+// mid-stream error for the durable session log and live UI notice.
+func streamRetryReason(err error) string {
+	var stalled *transport.ErrStalled
+	if errors.As(err, &stalled) {
+		if stalled.BeforeFirstToken {
+			return fmt.Sprintf("stream stalled before first token after %s", stalled.Idle)
+		}
+		return fmt.Sprintf("stream stalled between tokens after %s", stalled.Idle)
+	}
+	return boundField(err.Error())
+}
+
+// streamRetryDelay computes exponential backoff with symmetric jitter for a
+// 1-based mid-stream retry attempt.
+func (l *Loop) streamRetryDelay(attempt int) time.Duration {
+	if attempt < 1 {
+		attempt = 1
+	}
+	base := l.cfg.StreamRetryBaseDelay
+	if base <= 0 {
+		base = DefaultStreamRetryBaseDelay
+	}
+	delay := float64(base) * math.Pow(2, float64(attempt-1))
+	if maxDelay := l.cfg.StreamRetryMaxDelay; maxDelay > 0 && delay > float64(maxDelay) {
+		delay = float64(maxDelay)
+	}
+	j := l.cfg.StreamRetryJitter
+	if j < 0 || math.IsNaN(j) {
+		j = 0
+	} else if j > 1 {
+		j = 1
+	}
+	if j > 0 {
+		rand01 := l.streamRetryRand
+		if rand01 == nil {
+			rand01 = rand.Float64
+		}
+		spread := delay * j
+		delay = delay - spread/2 + rand01()*spread
+	}
+	if delay < 0 {
+		return 0
+	}
+	return time.Duration(delay)
+}
+
+// waitForStreamRetry waits for d or exits immediately if ctx is canceled.
+func (l *Loop) waitForStreamRetry(ctx context.Context, d time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if l.streamRetrySleep != nil {
+		return l.streamRetrySleep(ctx, d)
+	}
+	if d <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
 
 // isNullResponse reports a response the server completed having generated
 // nothing: no text, no tool call (valid or malformed), and no output tokens.

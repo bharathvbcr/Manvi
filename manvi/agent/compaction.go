@@ -2,6 +2,7 @@ package agent
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"image"
@@ -9,6 +10,8 @@ import (
 	_ "image/jpeg"
 	_ "image/png"
 	"net/http"
+	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/bharathvbcr/Manvi/manvi/llm"
@@ -1112,40 +1115,116 @@ func messageHasToolResult(msg llm.Message) bool {
 	return false
 }
 
-// isContextLengthError reports whether err is a provider HTTP error indicating
-// the request exceeded the model's context window.
+// isContextLengthError reports whether err is a provider transport error
+// indicating the request exceeded the model's context window, including HTTP
+// 400/413/422/500 responses and in-stream *transport.Error failures.
 func isContextLengthError(err error) bool {
 	var te *transport.Error
 	if !errors.As(err, &te) {
 		return false
 	}
-	switch te.Status {
-	case http.StatusBadRequest, http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity:
-	default:
-		return false
-	}
-	body := strings.ToLower(te.Body)
-	if body == "" && te.Err != nil {
-		body = strings.ToLower(te.Err.Error())
-	}
-	for _, marker := range []string{
-		"context_length_exceeded",
-		"context length",
-		"context window",
-		"maximum context",
-		"max context",
-		"too many tokens",
-		"prompt is too long",
-		"exceeds the available context",
-		"exceeds the context",
-		"n_ctx",
-		"token limit",
-		"input is too long",
-		"request too large",
-	} {
-		if strings.Contains(body, marker) {
-			return true
+	if !te.InStream() {
+		switch te.Status {
+		case http.StatusBadRequest,
+			http.StatusRequestEntityTooLarge,
+			http.StatusUnprocessableEntity,
+			http.StatusInternalServerError:
+		default:
+			return false
 		}
 	}
-	return false
+	body := te.Body
+	if body == "" && te.Err != nil {
+		body = te.Err.Error()
+	}
+	return transport.HasContextLengthMarker(body)
+}
+
+const (
+	minParsedContextWindow = 512
+	maxParsedContextWindow = 1 << 24
+)
+
+var contextLimitPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)\b(?:n_ctx|num_ctx|max_model_len|max_context_length|context_length)\b\s*[:=]\s*(\d+)`),
+	regexp.MustCompile(`(?i)\b(?:n_ctx|num_ctx)\s*\(\s*(\d+)\s*(?:tokens?)?\s*\)`),
+	regexp.MustCompile(`(?i)(?:available\s+context(?:\s+size)?|context\s+(?:window|length|size|limit)|maximum\s+context(?:\s+length)?|max\s+context(?:\s+length)?|token\s+limit)\s*(?:is|of|:|=|\()\s*(\d+)`),
+	regexp.MustCompile(`(?i)>\s*(\d+)\s*(?:tokens?\s+)?maximum\b`),
+}
+
+// parseContextLimitFromError extracts an explicit server-reported context
+// window limit from a transport error body when present (for example llama.cpp
+// n_ctx JSON/text, vLLM maximum context length, Ollama num_ctx, or Anthropic
+// maximum token diagnostics).
+func parseContextLimitFromError(err error) (int, bool) {
+	var te *transport.Error
+	if !errors.As(err, &te) {
+		return 0, false
+	}
+	body := strings.TrimSpace(te.Body)
+	if body == "" && te.Err != nil {
+		body = strings.TrimSpace(te.Err.Error())
+	}
+	if body == "" {
+		return 0, false
+	}
+	if n, ok := parseContextLimitJSON(body); ok {
+		return n, true
+	}
+	for _, re := range contextLimitPatterns {
+		if m := re.FindStringSubmatch(body); len(m) >= 2 {
+			if n, convErr := strconv.Atoi(m[1]); convErr == nil && n >= minParsedContextWindow && n <= maxParsedContextWindow {
+				return n, true
+			}
+		}
+	}
+	return 0, false
+}
+
+func parseContextLimitJSON(body string) (int, bool) {
+	start := strings.IndexByte(body, '{')
+	if start < 0 {
+		return 0, false
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(body[start:]), &obj); err != nil {
+		return 0, false
+	}
+	if n, ok := extractContextLimitFromMap(obj); ok {
+		return n, true
+	}
+	if nested, ok := obj["error"].(map[string]any); ok {
+		if n, ok := extractContextLimitFromMap(nested); ok {
+			return n, true
+		}
+	}
+	return 0, false
+}
+
+func extractContextLimitFromMap(m map[string]any) (int, bool) {
+	for _, key := range []string{"n_ctx", "num_ctx", "max_model_len", "max_context_length", "context_length"} {
+		raw, ok := m[key]
+		if !ok {
+			continue
+		}
+		var n int
+		switch v := raw.(type) {
+		case float64:
+			n = int(v)
+		case int:
+			n = v
+		case string:
+			parsed, err := strconv.Atoi(strings.TrimSpace(v))
+			if err != nil {
+				continue
+			}
+			n = parsed
+		default:
+			continue
+		}
+		if n >= minParsedContextWindow && n <= maxParsedContextWindow {
+			return n, true
+		}
+	}
+	return 0, false
 }
