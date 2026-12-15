@@ -835,9 +835,18 @@ const prReviewSigningKeyFileEnv = "MANVI_PR_REVIEW_SIGNING_KEY_FILE"
 // loadPRReviewSigningKeyFromEnv loads an operator-managed persistent Ed25519
 // signing key for `work.review.pr` from MANVI_PR_REVIEW_SIGNING_KEY_FILE when
 // set. Fails closed on relative paths, loose file permissions, malformed keys,
-// or the reserved ephemeral key ID.
+// or the reserved ephemeral key ID. The variable is removed from this
+// process's environment as soon as it is read, so no child of serve (a managed
+// agent, git, a verifier, all started from childenv.Inherit) learns where the
+// signing key lives.
 func loadPRReviewSigningKeyFromEnv() (string, ed25519.PrivateKey, error) {
-	raw := strings.TrimSpace(os.Getenv(prReviewSigningKeyFileEnv))
+	value, set := os.LookupEnv(prReviewSigningKeyFileEnv)
+	if set {
+		if err := os.Unsetenv(prReviewSigningKeyFileEnv); err != nil {
+			return "", nil, fmt.Errorf("withhold %s from child processes: %w", prReviewSigningKeyFileEnv, err)
+		}
+	}
+	raw := strings.TrimSpace(value)
 	if raw == "" {
 		return "", nil, nil
 	}
