@@ -247,7 +247,7 @@ type PRAutoFixResult struct {
 // the PRReviewDegraded* constants; ReviewerID names the reviewer when one
 // reviewer was affected.
 type PRReviewDegradation struct {
-	Code       string `json:"code" contract:"enum=response_format_dropped"`
+	Code       string `json:"code" contract:"enum=response_format_dropped|learnings_unreadable"`
 	ReviewerID string `json:"reviewer_id,omitempty"`
 	Detail     string `json:"detail,omitempty"`
 }
@@ -256,6 +256,11 @@ type PRReviewDegradation struct {
 // JSON Schema response_format, and the reviewer's reply was asked for again
 // without it.
 const PRReviewDegradedResponseFormatDropped = "response_format_dropped"
+
+// PRReviewDegradedLearningsUnreadable: .devcouncil/review_learnings.yaml at
+// the merge base could not be read or is outside the accepted subset, so the
+// reviewers were shown no learnings.
+const PRReviewDegradedLearningsUnreadable = "learnings_unreadable"
 
 // PRReviewResult is the structured answer from work.review.pr.
 type PRReviewResult struct {
@@ -484,6 +489,9 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 	// without the other binds the review to an unpinned or unnamed criterion.
 	if (params.AcceptanceCriterionID == "") != (params.CriterionSHA256 == "") {
 		return nil, badRequest("acceptance_criterion_id and criterion_sha256 must be given together")
+	}
+	if sarifErr := validatePRSARIFInputs(root, params.SARIFInputs); sarifErr != nil {
+		return nil, sarifErr
 	}
 
 	timeout := prReviewTimeout(m.Deps)
@@ -723,9 +731,19 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 	}
 	gateBlastDoc, gateBlastErr := gateBlast(gateImpact, mergeBase)
 	gate := m.runPRGate(runCtx, root, params.BaseSHA, mergeBase, params.HeadSHA, gateBlastDoc, gateBlastErr)
-	mergePRGateSARIFInputs(&gate, params.SARIFInputs)
+	mergePRGateSARIFInputs(&gate, root, params.SARIFInputs)
 	prContext := m.buildPRContext(runCtx, root, params.HeadSHA, diffScope)
-	if lv, lvErr := loadPRReviewLearnings(root, diffScope.FilesReviewed); lvErr == nil && lv != nil {
+	// Review learnings are read as they were at the merge base, so the pull
+	// request under review cannot add or edit one to quiet its own review. A
+	// file that cannot be read or parsed is reported, never skipped in
+	// silence.
+	var degraded []PRReviewDegradation
+	if lv, lvErr := loadPRReviewLearningsAt(runCtx, root, mergeBase, diffScope.FilesReviewed); lvErr != nil {
+		degraded = append(degraded, PRReviewDegradation{
+			Code:   PRReviewDegradedLearningsUnreadable,
+			Detail: truncateReviewText(fmt.Sprintf("%s at the merge base was not used: %v", defaultPRReviewLearningsPath, lvErr), 512),
+		})
+	} else if lv != nil {
 		prContext.learnings = lv
 	}
 	prIntent := prIntentText(params, prCommitMessages(runCtx, root, mergeBase, params.HeadSHA))
@@ -848,9 +866,9 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 	type recordedFinding struct{ record, inline int }
 	seenFinding := make(map[string]recordedFinding)
 	severityRank := map[dc.FindingSeverity]int{dc.SeverityNit: 0, dc.SeverityMajor: 1, dc.SeverityBlocker: 2}
-	// degraded names what this review did with less than it asked for; it
-	// is returned and signed in the attestation.
-	var degraded []PRReviewDegradation
+	// degraded (declared where the learnings are read) names what this review
+	// did with less than it asked for; it is returned and signed in the
+	// attestation.
 	for _, out := range outcomes {
 		reviewerRuns = append(reviewerRuns, out.run)
 		findingsOverCap += out.overCap

@@ -1,14 +1,13 @@
 package serve
 
 import (
-	"bufio"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
+	json "encoding/json/v2"
+	"errors"
 	"fmt"
-	"os"
 	"path"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -72,40 +71,60 @@ func isHardSafetyPRLearning(e prLearningEntry) bool {
 	return false
 }
 
-// loadPRReviewLearnings loads `.devcouncil/review_learnings.yaml` from root
-// (if present), verifies it stays inside root (no symlink escape), enforces
-// strict byte and entry caps, computes its SHA-256 digest, filters out any
-// entry targeting hard-safety gates, and matches entries against reviewedFiles.
-func loadPRReviewLearnings(root string, reviewedFiles []string) (*prReviewLearningsView, error) {
+// loadPRReviewLearningsAt loads `.devcouncil/review_learnings.yaml` as it
+// is at commit (the pull request's merge base), never from the checkout: a
+// pull request that adds or edits a learning cannot use it to quiet its own
+// review. The file must be a regular blob (a symlink or submodule entry is
+// refused) of at most maxPRLearningsFileBytes. It returns nil, nil when the
+// commit has no such file. Learnings are advisory prompt text only; nothing
+// here can change a gate finding, a reviewer's finding or the verdict.
+func loadPRReviewLearningsAt(ctx context.Context, root, commit string, reviewedFiles []string) (*prReviewLearningsView, error) {
 	if strings.TrimSpace(root) == "" {
 		return nil, nil
 	}
-	fullPath := filepath.Join(root, filepath.FromSlash(defaultPRReviewLearningsPath))
-	info, err := os.Lstat(fullPath)
+	if !isPRReviewSHA40(commit) {
+		return nil, fmt.Errorf("learnings commit %q is not a 40-hex commit", commit)
+	}
+	listing, err := scanGit(ctx, root, "ls-tree", "-l", "-z", "--full-tree", commit, "--", defaultPRReviewLearningsPath)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, err
+		return nil, fmt.Errorf("list %s at %s: %w", defaultPRReviewLearningsPath, commit, err)
 	}
-	if info.IsDir() {
-		return nil, fmt.Errorf("learnings path %s is a directory", defaultPRReviewLearningsPath)
+	entry := strings.TrimSuffix(string(listing), "\x00")
+	if entry == "" {
+		return nil, nil
 	}
-	// Refuse symlinks escaping root.
-	within, err := pathWithin(root, fullPath)
-	if err != nil || !within {
-		return nil, fmt.Errorf("learnings file %s resolves outside repository root", defaultPRReviewLearningsPath)
+	meta, name, ok := strings.Cut(entry, "\t")
+	if !ok || name != defaultPRReviewLearningsPath || strings.Contains(entry, "\x00") {
+		return nil, fmt.Errorf("unexpected tree entry for %s at %s", defaultPRReviewLearningsPath, commit)
 	}
-	if info.Size() > maxPRLearningsFileBytes {
+	fields := strings.Fields(meta)
+	if len(fields) != 4 {
+		return nil, fmt.Errorf("unexpected tree entry for %s at %s", defaultPRReviewLearningsPath, commit)
+	}
+	mode, kind, oid, sizeText := fields[0], fields[1], fields[2], fields[3]
+	if kind != "blob" || (mode != "100644" && mode != "100755") {
+		return nil, fmt.Errorf("%s at %s is not a regular file (mode %s, %s)", defaultPRReviewLearningsPath, commit, mode, kind)
+	}
+	size, err := strconv.ParseInt(sizeText, 10, 64)
+	if err != nil || size < 0 {
+		return nil, fmt.Errorf("unexpected size %q for %s at %s", sizeText, defaultPRReviewLearningsPath, commit)
+	}
+	if size > maxPRLearningsFileBytes {
 		return nil, fmt.Errorf("learnings file %s exceeds %d-byte cap", defaultPRReviewLearningsPath, maxPRLearningsFileBytes)
 	}
-	data, err := os.ReadFile(fullPath)
+	data, truncated, err := runGit(ctx, root, maxPRLearningsFileBytes, "cat-file", "blob", oid)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("read %s at %s: %w", defaultPRReviewLearningsPath, commit, err)
 	}
-	if len(data) > maxPRLearningsFileBytes {
+	if truncated || len(data) > maxPRLearningsFileBytes {
 		return nil, fmt.Errorf("learnings file %s exceeds %d-byte cap", defaultPRReviewLearningsPath, maxPRLearningsFileBytes)
 	}
+	return prReviewLearningsFromData(data, reviewedFiles)
+}
+
+// prReviewLearningsFromData digests, parses and scopes a learnings file's
+// bytes. Any parse error is returned; the caller reports it as degraded.
+func prReviewLearningsFromData(data []byte, reviewedFiles []string) (*prReviewLearningsView, error) {
 	sum := sha256.Sum256(data)
 	digest := hex.EncodeToString(sum[:])
 
@@ -124,9 +143,6 @@ func loadPRReviewLearnings(root string, reviewedFiles []string) (*prReviewLearni
 		if loadedCount >= maxPRLearningsEntries {
 			truncated = true
 			break
-		}
-		if strings.TrimSpace(e.Rule) == "" {
-			continue
 		}
 		loadedCount++
 		if isHardSafetyPRLearning(e) {
@@ -186,141 +202,314 @@ func matchPRLearningScope(scope, filePath string) bool {
 	return scope == filePath
 }
 
+// errPRLearningsSyntax wraps every refusal of a learnings file's shape.
+var errPRLearningsSyntax = errors.New("learnings file is outside the accepted subset")
+
+// parsePRLearnings reads a learnings file. It accepts exactly two shapes and
+// refuses everything else, so a file that a YAML library would read one way
+// and this reader another is never half-applied.
+//
+// JSON: a single object {"version": 1, "learnings": [ {entry}, ... ]} with no
+// member other than those and the entry fields below (encoding/json/v2,
+// unknown and duplicate members refused).
+//
+// YAML, the subset this reader implements (no YAML dependency):
+//
+//	# comment lines and blank lines anywhere
+//	version: 1
+//	learnings:
+//	  - id: lrn-1
+//	    scope: "backend/**"
+//	    category: style
+//	    rule: 'Text the reviewers are shown'
+//	    action: suppress
+//	    source_pr: 12
+//	    source_event: review_comment
+//	    author_role: MAINTAINER
+//
+// or "learnings: []". "version: 1" is required, at the top level, as are
+// "learnings" and, in every entry, "id" and "rule". Top-level keys start in
+// column 0; an entry starts with "  - " (two spaces, dash, space) and its
+// further keys are indented exactly four spaces. A value is a plain scalar
+// (not starting with any of [ ] { } & * ! | > ' " % @ ` # and not
+// containing " #"), a double-quoted scalar (Go string escapes) or a
+// single-quoted scalar (” for a quote), ending the line. action, when given,
+// is "suppress"; source_pr is a positive integer. Tabs, unknown or repeated
+// keys, flow collections, block scalars, anchors, aliases, tags, document
+// markers and any other indentation are refused.
 func parsePRLearnings(data []byte) (*prLearningsFile, error) {
+	if !utf8.Valid(data) {
+		return nil, fmt.Errorf("%w: not valid UTF-8", errPRLearningsSyntax)
+	}
 	content := strings.TrimSpace(string(data))
 	if content == "" {
-		return &prLearningsFile{Version: 1}, nil
+		return nil, fmt.Errorf("%w: the file is empty", errPRLearningsSyntax)
 	}
+	var lf *prLearningsFile
 	if strings.HasPrefix(content, "{") {
-		var lf prLearningsFile
-		if err := json.Unmarshal(data, &lf); err != nil {
-			return nil, fmt.Errorf("invalid learnings JSON: %w", err)
+		var parsed prLearningsFile
+		if err := json.Unmarshal([]byte(content), &parsed, json.RejectUnknownMembers(true)); err != nil {
+			return nil, fmt.Errorf("%w: invalid learnings JSON: %v", errPRLearningsSyntax, err)
 		}
-		if lf.Version == 0 {
-			lf.Version = 1
+		lf = &parsed
+	} else {
+		parsed, err := parsePRLearningsYAML(string(data))
+		if err != nil {
+			return nil, err
 		}
-		if lf.Version != 1 {
-			return nil, fmt.Errorf("unsupported learnings schema version %d", lf.Version)
-		}
-		return &lf, nil
-	}
-
-	lf := &prLearningsFile{Version: 1}
-	scanner := bufio.NewScanner(strings.NewReader(content))
-	scanner.Buffer(make([]byte, 0, 4096), maxPRLearningsFileBytes)
-
-	var section string
-	var current *prLearningEntry
-	flush := func() {
-		if current != nil {
-			lf.Learnings = append(lf.Learnings, *current)
-			current = nil
-		}
-	}
-
-	for scanner.Scan() {
-		raw := scanner.Text()
-		trimmed := strings.TrimSpace(raw)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-			continue
-		}
-		indent := len(raw) - len(strings.TrimLeft(raw, " "))
-		if indent == 0 && !strings.HasPrefix(trimmed, "-") {
-			flush()
-			idx := strings.IndexByte(trimmed, ':')
-			if idx <= 0 {
-				return nil, fmt.Errorf("invalid learnings YAML line: %q", trimmed)
-			}
-			k := strings.TrimSpace(trimmed[:idx])
-			v := strings.TrimSpace(trimmed[idx+1:])
-			switch k {
-			case "version":
-				if v != "" {
-					n, err := strconv.Atoi(unquotePRLearningYAML(v))
-					if err != nil {
-						return nil, fmt.Errorf("invalid learnings version %q: %w", v, err)
-					}
-					lf.Version = n
-				}
-				section = "version"
-			case "learnings":
-				section = "learnings"
-				if v == "[]" {
-					section = ""
-				}
-			default:
-				section = k
-			}
-			continue
-		}
-		if section != "learnings" {
-			continue
-		}
-		if strings.HasPrefix(trimmed, "- ") || trimmed == "-" {
-			flush()
-			current = &prLearningEntry{Action: "suppress"}
-			rest := strings.TrimSpace(strings.TrimPrefix(trimmed, "-"))
-			if rest != "" {
-				if idx := strings.IndexByte(rest, ':'); idx > 0 {
-					assignPRLearningField(current, strings.TrimSpace(rest[:idx]), strings.TrimSpace(rest[idx+1:]))
-				}
-			}
-			continue
-		}
-		if current != nil {
-			if idx := strings.IndexByte(trimmed, ':'); idx > 0 {
-				assignPRLearningField(current, strings.TrimSpace(trimmed[:idx]), strings.TrimSpace(trimmed[idx+1:]))
-			}
-		}
-	}
-	flush()
-	if err := scanner.Err(); err != nil {
-		return nil, err
+		lf = parsed
 	}
 	if lf.Version != 1 {
-		return nil, fmt.Errorf("unsupported learnings schema version %d", lf.Version)
+		return nil, fmt.Errorf("%w: unsupported learnings schema version %d (want 1)", errPRLearningsSyntax, lf.Version)
+	}
+	for i := range lf.Learnings {
+		if err := normalizePRLearningEntry(&lf.Learnings[i]); err != nil {
+			return nil, fmt.Errorf("%w: learning %d: %v", errPRLearningsSyntax, i+1, err)
+		}
 	}
 	return lf, nil
 }
 
-func unquotePRLearningYAML(s string) string {
-	s = strings.TrimSpace(s)
-	if len(s) >= 2 {
-		if strings.HasPrefix(s, `"`) && strings.HasSuffix(s, `"`) {
-			if u, err := strconv.Unquote(s); err == nil {
-				return u
-			}
-			return s[1 : len(s)-1]
-		}
-		if strings.HasPrefix(s, `'`) && strings.HasSuffix(s, `'`) {
-			return strings.ReplaceAll(s[1:len(s)-1], "''", "'")
-		}
+// normalizePRLearningEntry checks the fields every shape must carry and
+// bounds the free text.
+func normalizePRLearningEntry(e *prLearningEntry) error {
+	e.ID = strings.TrimSpace(e.ID)
+	if e.ID == "" {
+		return errors.New("id is required")
 	}
-	return s
+	if strings.TrimSpace(e.Rule) == "" {
+		return errors.New("rule is required")
+	}
+	e.Rule = boundPRLearningUTF8(e.Rule, maxPRLearningsRuleBytes)
+	e.Scope = boundPRLearningUTF8(e.Scope, maxPRLearningsScopeBytes)
+	e.Category = strings.ToLower(strings.TrimSpace(e.Category))
+	e.Action = strings.ToLower(strings.TrimSpace(e.Action))
+	switch e.Action {
+	case "":
+		e.Action = "suppress"
+	case "suppress":
+	default:
+		return fmt.Errorf("action %q is not \"suppress\"", e.Action)
+	}
+	if e.SourcePR < 0 {
+		return fmt.Errorf("source_pr %d is not positive", e.SourcePR)
+	}
+	e.SourceEvent = strings.TrimSpace(e.SourceEvent)
+	e.AuthorRole = strings.ToUpper(strings.TrimSpace(e.AuthorRole))
+	return nil
 }
 
-func assignPRLearningField(e *prLearningEntry, key, rawVal string) {
-	val := unquotePRLearningYAML(rawVal)
+// parsePRLearningsYAML reads the YAML subset parsePRLearnings documents.
+func parsePRLearningsYAML(content string) (*prLearningsFile, error) {
+	lf := &prLearningsFile{}
+	var (
+		sawVersion, sawLearnings, inLearnings, emptyList bool
+		current                                          *prLearningEntry
+		currentKeys                                      map[string]bool
+	)
+	fail := func(n int, why string) error {
+		return fmt.Errorf("%w: line %d: %s", errPRLearningsSyntax, n, why)
+	}
+	flush := func() {
+		if current != nil {
+			lf.Learnings = append(lf.Learnings, *current)
+			current, currentKeys = nil, nil
+		}
+	}
+	for i, raw := range strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n") {
+		n := i + 1
+		if strings.ContainsRune(raw, '\t') {
+			return nil, fail(n, "tab characters are not accepted")
+		}
+		if strings.ContainsRune(raw, '\r') {
+			return nil, fail(n, "a bare carriage return is not accepted")
+		}
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if trimmed == "---" || trimmed == "..." {
+			return nil, fail(n, "document markers are not accepted")
+		}
+		indent := len(raw) - len(strings.TrimLeft(raw, " "))
+		line := strings.TrimRight(raw[indent:], " ")
+		switch {
+		case indent == 0:
+			flush()
+			key, val, err := splitPRLearningsKey(line)
+			if err != nil {
+				return nil, fail(n, err.Error())
+			}
+			switch key {
+			case "version":
+				if sawVersion {
+					return nil, fail(n, "version is given twice")
+				}
+				sawVersion = true
+				v, err := parsePRLearningsScalar(val)
+				if err != nil {
+					return nil, fail(n, err.Error())
+				}
+				num, err := strconv.Atoi(v)
+				if err != nil {
+					return nil, fail(n, fmt.Sprintf("version %q is not an integer", v))
+				}
+				lf.Version = num
+				inLearnings = false
+			case "learnings":
+				if sawLearnings {
+					return nil, fail(n, "learnings is given twice")
+				}
+				sawLearnings = true
+				switch val {
+				case "":
+					inLearnings = true
+				case "[]":
+					emptyList = true
+					inLearnings = false
+				default:
+					return nil, fail(n, "learnings must be a block list or []")
+				}
+			default:
+				return nil, fail(n, fmt.Sprintf("unknown top-level key %q", key))
+			}
+		case indent == 2 && (strings.HasPrefix(line, "- ") || line == "-"):
+			if !inLearnings {
+				return nil, fail(n, "a list item outside learnings")
+			}
+			flush()
+			current, currentKeys = &prLearningEntry{}, map[string]bool{}
+			rest := strings.TrimSpace(strings.TrimPrefix(line, "-"))
+			if rest == "" {
+				return nil, fail(n, "an entry must start with a key on its dash line")
+			}
+			if err := assignPRLearningsLine(current, currentKeys, rest); err != nil {
+				return nil, fail(n, err.Error())
+			}
+		case indent == 4 && current != nil:
+			if err := assignPRLearningsLine(current, currentKeys, line); err != nil {
+				return nil, fail(n, err.Error())
+			}
+		default:
+			return nil, fail(n, fmt.Sprintf("indentation of %d spaces is not accepted here", indent))
+		}
+	}
+	flush()
+	if !sawVersion {
+		return nil, fmt.Errorf("%w: version is required", errPRLearningsSyntax)
+	}
+	if !sawLearnings {
+		return nil, fmt.Errorf("%w: learnings is required", errPRLearningsSyntax)
+	}
+	if emptyList && len(lf.Learnings) > 0 {
+		return nil, fmt.Errorf("%w: learnings is both [] and a list", errPRLearningsSyntax)
+	}
+	return lf, nil
+}
+
+// splitPRLearningsKey splits "key: value" (or "key:") with a bare key.
+func splitPRLearningsKey(line string) (key, val string, err error) {
+	k, v, ok := strings.Cut(line, ":")
+	if !ok {
+		return "", "", errors.New("expected key: value")
+	}
+	if !isPRLearningsKeyword(k) {
+		return "", "", fmt.Errorf("key %q is not a bare lowercase word", k)
+	}
+	if v != "" && !strings.HasPrefix(v, " ") {
+		return "", "", errors.New("expected a space after the colon")
+	}
+	return k, strings.TrimSpace(v), nil
+}
+
+func isPRLearningsKeyword(k string) bool {
+	if k == "" {
+		return false
+	}
+	for _, r := range k {
+		if !(r >= 'a' && r <= 'z' || r == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+// assignPRLearningsLine sets one "key: value" line of an entry.
+func assignPRLearningsLine(e *prLearningEntry, seen map[string]bool, line string) error {
+	key, raw, err := splitPRLearningsKey(line)
+	if err != nil {
+		return err
+	}
+	if seen[key] {
+		return fmt.Errorf("%s is given twice", key)
+	}
+	seen[key] = true
+	if raw == "" {
+		return fmt.Errorf("%s has no value (nested values are not accepted)", key)
+	}
+	val, err := parsePRLearningsScalar(raw)
+	if err != nil {
+		return fmt.Errorf("%s: %v", key, err)
+	}
 	switch key {
 	case "id":
-		e.ID = strings.TrimSpace(val)
+		e.ID = val
 	case "scope":
-		e.Scope = boundPRLearningUTF8(val, maxPRLearningsScopeBytes)
+		e.Scope = val
 	case "category":
-		e.Category = strings.ToLower(strings.TrimSpace(val))
+		e.Category = val
 	case "rule":
-		e.Rule = boundPRLearningUTF8(val, maxPRLearningsRuleBytes)
+		e.Rule = val
 	case "action":
-		e.Action = strings.ToLower(strings.TrimSpace(val))
+		e.Action = val
 	case "source_pr":
-		if n, err := strconv.Atoi(val); err == nil && n > 0 {
-			e.SourcePR = n
+		pr, err := strconv.Atoi(val)
+		if err != nil || pr <= 0 {
+			return fmt.Errorf("source_pr %q is not a positive integer", val)
 		}
+		e.SourcePR = pr
 	case "source_event":
-		e.SourceEvent = strings.TrimSpace(val)
+		e.SourceEvent = val
 	case "author_role":
-		e.AuthorRole = strings.ToUpper(strings.TrimSpace(val))
+		e.AuthorRole = val
+	default:
+		return fmt.Errorf("unknown entry key %q", key)
 	}
+	return nil
+}
+
+// parsePRLearningsScalar reads one value: a plain, double-quoted or
+// single-quoted scalar that ends the line.
+func parsePRLearningsScalar(raw string) (string, error) {
+	switch {
+	case raw == "":
+		return "", errors.New("empty value")
+	case raw[0] == '"':
+		if len(raw) < 2 || raw[len(raw)-1] != '"' {
+			return "", errors.New("a double-quoted value must end the line")
+		}
+		v, err := strconv.Unquote(raw)
+		if err != nil {
+			return "", fmt.Errorf("double-quoted value: %v", err)
+		}
+		return v, nil
+	case raw[0] == '\'':
+		if len(raw) < 2 || raw[len(raw)-1] != '\'' {
+			return "", errors.New("a single-quoted value must end the line")
+		}
+		inner := raw[1 : len(raw)-1]
+		if strings.Contains(strings.ReplaceAll(inner, "''", ""), "'") {
+			return "", errors.New("a single quote inside a single-quoted value must be doubled")
+		}
+		return strings.ReplaceAll(inner, "''", "'"), nil
+	case strings.ContainsRune("[]{}&*!|>%@`#", rune(raw[0])):
+		return "", fmt.Errorf("value starting with %q is not accepted", raw[0])
+	case strings.Contains(raw, " #"):
+		return "", errors.New("a plain value may not contain \" #\"; quote it")
+	case strings.Contains(raw, ": "):
+		return "", errors.New("a plain value may not contain \": \"; quote it")
+	}
+	return raw, nil
 }
 
 func boundPRLearningUTF8(s string, maxBytes int) string {

@@ -4137,6 +4137,16 @@
             }
           }
         },
+        "sarif_inputs": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        },
         "subject_hash": {
           "type": "string",
           "required": false,
@@ -4189,7 +4199,8 @@
                     "type": "string",
                     "required": true,
                     "enum": [
-                      "response_format_dropped"
+                      "response_format_dropped",
+                      "learnings_unreadable"
                     ]
                   },
                   "detail": {
@@ -4257,6 +4268,16 @@
             "key_id": {
               "type": "string",
               "required": true
+            },
+            "learnings_path": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "learnings_sha256": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
             },
             "merge_base_sha": {
               "type": "string",
@@ -4516,7 +4537,8 @@
                 "type": "string",
                 "required": true,
                 "enum": [
-                  "response_format_dropped"
+                  "response_format_dropped",
+                  "learnings_unreadable"
                 ]
               },
               "detail": {
@@ -4837,6 +4859,40 @@
           "type": "string",
           "required": false,
           "omitempty": true
+        },
+        "learnings": {
+          "type": "object",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "fields": {
+            "blocked_hard_safety_entries": {
+              "type": "integer",
+              "required": false,
+              "omitempty": true
+            },
+            "loaded_entries": {
+              "type": "integer",
+              "required": true
+            },
+            "matched_entries": {
+              "type": "integer",
+              "required": true
+            },
+            "path": {
+              "type": "string",
+              "required": true
+            },
+            "sha256": {
+              "type": "string",
+              "required": true
+            },
+            "truncated": {
+              "type": "boolean",
+              "required": false,
+              "omitempty": true
+            }
+          }
         },
         "ok": {
           "type": "boolean",

@@ -51,10 +51,11 @@ learnings:
 	if err := os.WriteFile(learningsPath, []byte(yamlBody), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	commit := commitLearningsRepo(t, root)
 	wantSum := sha256.Sum256([]byte(yamlBody))
 	wantSHA := hex.EncodeToString(wantSum[:])
 
-	lv, err := loadPRReviewLearnings(root, []string{"backend/auth/verify.go"})
+	lv, err := loadPRReviewLearningsAt(t.Context(), root, commit, []string{"backend/auth/verify.go"})
 	if err != nil {
 		t.Fatalf("loadPRReviewLearnings: %v", err)
 	}
@@ -112,8 +113,9 @@ func TestPRReviewLearningsRejectsSymlinkEscapeAndEnforcesCaps(t *testing.T) {
 	if err := os.Symlink(outsideFile, filepath.Join(dcDir, "review_learnings.yaml")); err != nil {
 		t.Skipf("symlinks unsupported: %v", err)
 	}
-	if _, err := loadPRReviewLearnings(root, nil); err == nil {
-		t.Fatal("expected symlink escaping root to fail")
+	commit := commitLearningsRepo(t, root)
+	if _, err := loadPRReviewLearningsAt(t.Context(), root, commit, nil); err == nil {
+		t.Fatal("expected a committed symlink in place of the learnings file to be refused")
 	}
 
 	// Verify byte cap on prompt rendering.
@@ -139,6 +141,7 @@ func TestPRReviewLearningsRejectsSymlinkEscapeAndEnforcesCaps(t *testing.T) {
 
 func TestPRReviewSARIFMergeCorroborationAndFailClosed(t *testing.T) {
 	dir := t.TempDir()
+	checkout := t.TempDir()
 	validSARIF := filepath.Join(dir, "semgrep.sarif")
 	payload := `{
   "version": "2.1.0",
@@ -179,7 +182,7 @@ func TestPRReviewSARIFMergeCorroborationAndFailClosed(t *testing.T) {
 		Outcome:  prgate.OutcomeSuccess,
 		ExitCode: prgate.ExitPass,
 	}
-	mergePRGateSARIFInputs(&gate, []string{validSARIF})
+	mergePRGateSARIFInputs(&gate, checkout, []string{validSARIF})
 	if gate.Outcome != prgate.OutcomeFailure || gate.ExitCode != prgate.ExitFail {
 		t.Fatalf("got outcome=%q exit=%d, want failure/1", gate.Outcome, gate.ExitCode)
 	}
@@ -221,7 +224,7 @@ func TestPRReviewSARIFMergeCorroborationAndFailClosed(t *testing.T) {
 		t.Fatal(err)
 	}
 	badGate := prgate.Report{Mode: "enforce", Outcome: prgate.OutcomeSuccess, ExitCode: prgate.ExitPass}
-	mergePRGateSARIFInputs(&badGate, []string{badSARIF})
+	mergePRGateSARIFInputs(&badGate, checkout, []string{badSARIF})
 	if badGate.Outcome != prgate.OutcomeError || badGate.ExitCode != prgate.ExitError {
 		t.Fatalf("bad SARIF: got outcome=%q exit=%d, want error/2", badGate.Outcome, badGate.ExitCode)
 	}

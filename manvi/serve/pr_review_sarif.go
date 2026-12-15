@@ -2,12 +2,14 @@ package serve
 
 import (
 	"bytes"
-	"encoding/json"
+	"encoding/json/jsontext"
+	json "encoding/json/v2"
 	"fmt"
 	"io"
 	"net/url"
 	"os"
 	"path"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -22,7 +24,68 @@ const (
 	prSARIFMaxResultsPerFile = 5000
 	prSARIFGapType           = "external_sast"
 	prSARIFFixedMessage      = "External static analysis or linter finding detected."
+	// prSARIFMaxInputs bounds sarif_inputs per review.
+	prSARIFMaxInputs = 8
 )
+
+// validatePRSARIFInputs refuses, before any work starts, a sarif_inputs list
+// the review will not read: more than prSARIFMaxInputs entries, or an entry
+// that is not an absolute path to an existing regular file reached without
+// a symlink in its last component, or a repeat, or a file that resolves
+// inside the checkout (where the pull request under review could have
+// written it). Each refusal is E_BAD_REQUEST.
+func validatePRSARIFInputs(root string, paths []string) *Error {
+	if len(paths) == 0 {
+		return nil
+	}
+	if len(paths) > prSARIFMaxInputs {
+		return badRequest("sarif_inputs names %d files; at most %d are accepted", len(paths), prSARIFMaxInputs)
+	}
+	rootResolved, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return badRequest("sarif_inputs cannot be checked against checkout_path: %v", err)
+	}
+	seen := make(map[string]bool, len(paths))
+	for i, p := range paths {
+		if _, err := prSARIFInputInfo(rootResolved, p); err != nil {
+			return badRequest("sarif_inputs[%d]: %v", i, err)
+		}
+		if seen[p] {
+			return badRequest("sarif_inputs[%d]: %q is named twice", i, p)
+		}
+		seen[p] = true
+	}
+	return nil
+}
+
+// prSARIFInputInfo checks one sarif_inputs entry against rootResolved (the
+// checkout root with its symlinks resolved) and returns its Lstat info.
+func prSARIFInputInfo(rootResolved, p string) (os.FileInfo, error) {
+	if p == "" || strings.TrimSpace(p) != p {
+		return nil, fmt.Errorf("%q is not a plain path", p)
+	}
+	if !filepath.IsAbs(p) || filepath.Clean(p) != p {
+		return nil, fmt.Errorf("%q is not an absolute, clean path", p)
+	}
+	info, err := os.Lstat(p)
+	if err != nil {
+		return nil, fmt.Errorf("%q cannot be read: %v", p, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("%q is a symlink", p)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%q is not a regular file", p)
+	}
+	resolved, err := filepath.EvalSymlinks(p)
+	if err != nil {
+		return nil, fmt.Errorf("%q cannot be resolved: %v", p, err)
+	}
+	if rel, err := filepath.Rel(rootResolved, resolved); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return nil, fmt.Errorf("%q resolves inside checkout_path; SARIF inputs must come from outside the reviewed checkout", p)
+	}
+	return info, nil
+}
 
 type prSARIFLog struct {
 	Version string       `json:"version"`
@@ -49,7 +112,7 @@ type prSARIFRule struct {
 		Level string `json:"level"`
 	} `json:"defaultConfiguration,omitempty"`
 	Properties *struct {
-		SecuritySeverity json.RawMessage `json:"security-severity,omitempty"`
+		SecuritySeverity jsontext.Value `json:"security-severity,omitempty"`
 	} `json:"properties,omitempty"`
 }
 
@@ -62,7 +125,7 @@ type prSARIFResult struct {
 		Status string `json:"status,omitempty"`
 	} `json:"suppressions,omitempty"`
 	Properties *struct {
-		SecuritySeverity json.RawMessage `json:"security-severity,omitempty"`
+		SecuritySeverity jsontext.Value `json:"security-severity,omitempty"`
 	} `json:"properties,omitempty"`
 	Locations []struct {
 		PhysicalLocation *struct {
@@ -76,14 +139,17 @@ type prSARIFResult struct {
 	} `json:"locations,omitempty"`
 }
 
-// mergePRGateSARIFInputs parses optional external SARIF 2.1.0 files and merges
+// mergePRGateSARIFInputs parses optional external SARIF 2.1.0 files (already
+// accepted by validatePRSARIFInputs; each is checked again here, and the
+// opened file must be the one checked) and merges
 // privacy-safe `external_sast` findings into gate. On any unreadable, malformed,
 // oversize, or unsupported SARIF file, it fails closed by recording a degraded
 // item and setting Outcome=error / ExitCode=2.
-func mergePRGateSARIFInputs(gate *prgate.Report, paths []string) {
+func mergePRGateSARIFInputs(gate *prgate.Report, root string, paths []string) {
 	if gate == nil || len(paths) == 0 {
 		return
 	}
+	rootResolved, rootErr := filepath.EvalSymlinks(root)
 	type parsedItem struct {
 		tool     string
 		ruleID   string
@@ -106,9 +172,13 @@ func mergePRGateSARIFInputs(gate *prgate.Report, paths []string) {
 	}
 
 	for _, rawPath := range paths {
-		p := strings.TrimSpace(rawPath)
-		info, err := os.Stat(p)
-		if err != nil || info.IsDir() {
+		p := rawPath
+		if rootErr != nil {
+			addDegraded("sarif_input_unreadable", p, "External SARIF input file could not be checked against the checkout.")
+			continue
+		}
+		info, err := prSARIFInputInfo(rootResolved, p)
+		if err != nil {
 			addDegraded("sarif_input_unreadable", p, "External SARIF input file could not be read.")
 			continue
 		}
@@ -121,9 +191,15 @@ func mergePRGateSARIFInputs(gate *prgate.Report, paths []string) {
 			addDegraded("sarif_input_unreadable", p, "External SARIF input file could not be read.")
 			continue
 		}
+		opened, statErr := f.Stat()
+		if statErr != nil || !os.SameFile(info, opened) {
+			_ = f.Close()
+			addDegraded("sarif_input_unreadable", p, "External SARIF input file changed between its check and its read.")
+			continue
+		}
 		data, readErr := io.ReadAll(io.LimitReader(f, prSARIFMaxInputBytes+1))
-		_ = f.Close()
-		if readErr != nil {
+		closeErr := f.Close()
+		if readErr != nil || closeErr != nil {
 			addDegraded("sarif_input_unreadable", p, "External SARIF input file could not be read.")
 			continue
 		}
@@ -280,7 +356,7 @@ func mergePRGateSARIFInputs(gate *prgate.Report, paths []string) {
 }
 
 func parsePRSARIFSecScore(props *struct {
-	SecuritySeverity json.RawMessage `json:"security-severity,omitempty"`
+	SecuritySeverity jsontext.Value `json:"security-severity,omitempty"`
 }) float64 {
 	if props == nil || len(props.SecuritySeverity) == 0 {
 		return -1
