@@ -65,3 +65,49 @@ func TestRecordForwardsContextCapabilityAndTextOnlyToolHistory(t *testing.T) {
 		t.Fatal("RequiresTextOnlyToolHistory(cancelled) = true, want false")
 	}
 }
+
+type probingReplayInner struct {
+	contextAwareReplayInner
+	probeCtx context.Context
+}
+
+func (p *probingReplayInner) ProbeRuntimeContext(ctx context.Context, model string) (int, bool) {
+	p.probeCtx = ctx
+	if ctx.Err() != nil || model != "m1" {
+		return 0, false
+	}
+	return 40960, true
+}
+
+// TestRecordForwardsRuntimeContextProbe: a recording wrapper must not hide the
+// local server's active context window from the loop, which asks for it
+// through llm.RuntimeContextProber with the turn's context.
+func TestRecordForwardsRuntimeContextProbe(t *testing.T) {
+	inner := &probingReplayInner{}
+	var wrapped llm.Provider = NewRecord(inner)
+	prober, ok := wrapped.(llm.RuntimeContextProber)
+	if !ok {
+		t.Fatal("replay.Record does not implement llm.RuntimeContextProber, so the inner probe is hidden")
+	}
+	ctx := context.WithValue(context.Background(), replayCtxKey{}, "turn-1")
+	if n, ok := prober.ProbeRuntimeContext(ctx, "m1"); !ok || n != 40960 {
+		t.Fatalf("ProbeRuntimeContext = (%d, %v), want (40960, true)", n, ok)
+	}
+	if inner.probeCtx != ctx {
+		t.Fatal("replay.Record did not forward ctx to the inner ProbeRuntimeContext")
+	}
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, ok := prober.ProbeRuntimeContext(cancelled, "m1"); ok {
+		t.Fatal("ProbeRuntimeContext(cancelled) = ok, want false")
+	}
+
+	// An inner provider with no probe answers "unknown", never a number.
+	plain, _ := llm.Provider(NewRecord(&contextAwareReplayInner{})).(llm.RuntimeContextProber)
+	if plain == nil {
+		t.Fatal("replay.Record does not implement llm.RuntimeContextProber")
+	}
+	if n, ok := plain.ProbeRuntimeContext(ctx, "m1"); ok || n != 0 {
+		t.Fatalf("ProbeRuntimeContext on a non-probing inner = (%d, %v), want (0, false)", n, ok)
+	}
+}

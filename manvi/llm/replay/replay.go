@@ -265,6 +265,7 @@ var (
 	_ llm.ReasoningReplayer          = (*Record)(nil)
 	_ llm.TextOnlyToolHistory        = (*Record)(nil)
 	_ llm.ContextCapabilityProvider  = (*Record)(nil)
+	_ llm.RuntimeContextProber       = (*Record)(nil)
 	_ budget.UsageReporter           = (*recordingStream)(nil)
 )
 
@@ -358,6 +359,16 @@ func (r *Record) ReplayableOn(fromModel, toModel string) bool {
 // history rule.
 func (r *Record) RequiresTextOnlyToolHistory(ctx context.Context, model string) bool {
 	return llm.RequiresTextOnlyToolHistory(ctx, r.inner, model)
+}
+
+// ProbeRuntimeContext forwards llm.RuntimeContextProber to the inner provider,
+// so recording a local session never hides the server's active context window
+// from the loop. An inner provider with no probe answers (0, false).
+func (r *Record) ProbeRuntimeContext(ctx context.Context, model string) (int, bool) {
+	if prober, ok := r.inner.(llm.RuntimeContextProber); ok {
+		return prober.ProbeRuntimeContext(ctx, model)
+	}
+	return 0, false
 }
 
 func (r *Record) Stream(ctx context.Context, req llm.Request) (llm.Stream, error) {
