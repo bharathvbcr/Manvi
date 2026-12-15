@@ -3906,6 +3906,11 @@
       "type": "object",
       "required": false,
       "fields": {
+        "acceptance_criterion_id": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
         "auto_fix": {
           "type": "object",
           "required": false,
@@ -3970,6 +3975,11 @@
         "checkout_path": {
           "type": "string",
           "required": true
+        },
+        "criterion_sha256": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
         },
         "description": {
           "type": "string",
@@ -4104,6 +4114,11 @@
               "required": true
             }
           }
+        },
+        "subject_hash": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
         },
         "task_id": {
           "type": "string",

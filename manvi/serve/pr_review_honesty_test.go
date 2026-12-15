@@ -1,12 +1,20 @@
 package serve
 
 import (
+	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/verify"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 )
 
@@ -188,4 +196,234 @@ func TestAReviewerAtTheFindingsCapIsReported(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPRReviewBindsAcceptanceCriterionAndPassesJudgeReview(t *testing.T) {
+	root, base, head, _ := makeTestGitRepo(t)
+	_, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const keyID = "manvi-serve-test"
+	signerLine, err := dc.PublicSignerLine(keyID, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rubricRel := ".devcouncil/review_rubric.md"
+	rubricBody := "# Review rubric\nVerify correctness and invariants.\n"
+	if err := os.MkdirAll(filepath.Join(root, ".devcouncil"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".devcouncil", "review_signers.json"), []byte(`{"signers":[`+signerLine+`]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, filepath.FromSlash(rubricRel)), []byte(rubricBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rubricSum := sha256.Sum256([]byte(rubricBody))
+	rubric := &dc.ReviewRubric{
+		Path:   rubricRel,
+		SHA256: hex.EncodeToString(rubricSum[:]),
+	}
+
+	criterion := dc.AcceptanceCriterion{
+		ID:          "AC-REVIEW-1",
+		Description: "Independent reviewers verify correctness and safety",
+		Method:      dc.VerifyLLMReview,
+		Required:    true,
+	}
+	critDigest := dc.CriterionDigest(criterion)
+	subjectHash := "tree-sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+	signers, err := dc.LoadReviewSigners(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runJudge := func(record dc.ReviewRecord) ([]verify.Gap, string) {
+		t.Helper()
+		in := verify.Input{
+			Task: &store.Task{
+				ID:                     "TASK-77",
+				RequirementIDs:         []string{"REQ-77"},
+				AcceptanceCriterionIDs: []string{criterion.ID},
+				PlannedFiles:           []dc.PlannedFile{{Path: "a.go", AllowedChange: dc.ChangeModify}},
+			},
+			GateMode:     "enforce",
+			ChangedFiles: []string{"a.go"},
+			DiffContent:  "diff --git a/a.go b/a.go\n",
+			WorkPresent:  true,
+			Commands:     []string{"go test ./..."},
+			RunCommand: func(string) verify.CommandOutcome {
+				return verify.CommandOutcome{ExitCode: 0}
+			},
+			Requirements: store.LinkedRequirements{Requirements: []dc.Requirement{{
+				ID:                 "REQ-77",
+				Priority:           dc.PriorityHigh,
+				Source:             dc.SourceUser,
+				AcceptanceCriteria: []dc.AcceptanceCriterion{criterion},
+			}}},
+			Reviews: verify.ReviewEvidence{
+				Subject: subjectHash,
+				ByCriterion: map[string][]store.StoredReview{
+					criterion.ID: {{
+						ID:          1,
+						SubjectHash: record.SubjectHash,
+						RecordedAt:  "2026-12-15T00:00:00Z",
+						Record:      record,
+					}},
+				},
+				Root:    root,
+				Signers: signers,
+			},
+		}
+		gaps, meta := verify.Run(context.Background(), in)
+		status, _ := verify.StatusFromGaps(gaps, meta.GateMode)
+		return gaps, status
+	}
+
+	t.Run("honest review binds criterion metadata and passes judgeReview", func(t *testing.T) {
+		mod := moduleAnswering(t, func(int) string { return "end_turn" }, func(int) string {
+			return `{"summary":"clean","findings":[]}`
+		})
+		mod.Deps.SigningKeyID = keyID
+		mod.Deps.SigningKey = priv
+
+		res := reviewOutcome(t, mod, PRReviewParams{
+			CheckoutPath:          root,
+			BaseSHA:               base,
+			HeadSHA:               head,
+			TaskID:                "TASK-77",
+			AcceptanceCriterionID: criterion.ID,
+			CriterionSHA256:       critDigest,
+			SubjectHash:           subjectHash,
+			Rubric:                rubric,
+		})
+		if !res.OK {
+			t.Fatalf("expected OK=true, got false: %+v", res)
+		}
+		rec := res.ReviewRecord
+		if rec.Harness != "manvi-serve" {
+			t.Fatalf("harness = %q, want manvi-serve", rec.Harness)
+		}
+		if rec.TaskID != "TASK-77" || rec.AcceptanceCriterionID != criterion.ID || rec.CriterionSHA256 != critDigest || rec.SubjectHash != subjectHash {
+			t.Fatalf("bound metadata mismatch: %+v", rec)
+		}
+		if rec.Isolation.Probe != dc.IsolationPassed {
+			t.Fatalf("isolation probe = %q, want %q", rec.Isolation.Probe, dc.IsolationPassed)
+		}
+		gaps, status := runJudge(rec)
+		if status != "verified" {
+			t.Fatalf("judgeReview status = %q, want verified; gaps=%+v", status, gaps)
+		}
+		for _, g := range gaps {
+			if g.GapType == "llm_review_unproven" {
+				t.Fatalf("unexpected llm_review_unproven gap: %+v", g)
+			}
+		}
+	})
+
+	t.Run("failed isolation probe sets IsolationFailed and blocks judgeReview", func(t *testing.T) {
+		mod := moduleAnswering(t, func(int) string { return "end_turn" }, func(int) string {
+			return `{"summary":"clean","findings":[]}`
+		})
+		mod.Deps.SigningKeyID = keyID
+		mod.Deps.SigningKey = priv
+		mod.mutateReviewerRequest = func(req llm.Request) llm.Request {
+			// Inject shared conversation history so isolationHeld fails honestly.
+			req.Messages = append(req.Messages, llm.Message{Role: llm.RoleAssistant})
+			return req
+		}
+
+		res := reviewOutcome(t, mod, PRReviewParams{
+			CheckoutPath:          root,
+			BaseSHA:               base,
+			HeadSHA:               head,
+			TaskID:                "TASK-77",
+			AcceptanceCriterionID: criterion.ID,
+			CriterionSHA256:       critDigest,
+			SubjectHash:           subjectHash,
+			Rubric:                rubric,
+		})
+		if res.OK {
+			t.Fatal("expected OK=false when isolationHeld fails")
+		}
+		if res.ReviewRecord.Isolation.Probe != dc.IsolationFailed {
+			t.Fatalf("isolation probe = %q, want %q", res.ReviewRecord.Isolation.Probe, dc.IsolationFailed)
+		}
+		gaps, status := runJudge(res.ReviewRecord)
+		if status != "blocked" {
+			t.Fatalf("judgeReview status = %q, want blocked; gaps=%+v", status, gaps)
+		}
+		foundIsolationBlock := false
+		for _, g := range gaps {
+			if g.GapType == "llm_review_unproven" && g.Blocking && strings.Contains(strings.Join(g.Evidence, " "), "isolation probe failed") {
+				foundIsolationBlock = true
+			}
+		}
+		if !foundIsolationBlock {
+			t.Fatalf("expected blocking llm_review_unproven gap naming isolation failure, got %+v", gaps)
+		}
+	})
+
+	t.Run("omitting optional criterion fields preserves PR defaults", func(t *testing.T) {
+		mod := moduleAnswering(t, func(int) string { return "end_turn" }, func(int) string {
+			return `{"summary":"clean","findings":[]}`
+		})
+		res := reviewOutcome(t, mod, PRReviewParams{
+			CheckoutPath: root,
+			BaseSHA:      base,
+			HeadSHA:      head,
+		})
+		if !res.OK {
+			t.Fatalf("expected OK=true, got false")
+		}
+		wantSubjSum := sha256.Sum256([]byte(head))
+		wantCritSum := sha256.Sum256([]byte("pr-review:" + base + ".." + head))
+		if res.ReviewRecord.AcceptanceCriterionID != "pr-multi-persona-review" {
+			t.Errorf("default acceptance_criterion_id = %q, want pr-multi-persona-review", res.ReviewRecord.AcceptanceCriterionID)
+		}
+		if res.ReviewRecord.SubjectHash != "commit-sha256:"+hex.EncodeToString(wantSubjSum[:]) {
+			t.Errorf("default subject_hash = %q", res.ReviewRecord.SubjectHash)
+		}
+		if res.ReviewRecord.CriterionSHA256 != hex.EncodeToString(wantCritSum[:]) {
+			t.Errorf("default criterion_sha256 = %q", res.ReviewRecord.CriterionSHA256)
+		}
+	})
+
+	t.Run("invalid optional criterion fields fail with bad_request", func(t *testing.T) {
+		mod := moduleAnswering(t, func(int) string { return "end_turn" }, func(int) string {
+			return `{"summary":"clean","findings":[]}`
+		})
+		for name, params := range map[string]PRReviewParams{
+			"bad criterion_sha256": {
+				CheckoutPath:    root,
+				BaseSHA:         base,
+				HeadSHA:         head,
+				CriterionSHA256: "not-a-sha256",
+				BudgetEnvelope:  PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000},
+			},
+			"bad subject_hash": {
+				CheckoutPath:   root,
+				BaseSHA:        base,
+				HeadSHA:        head,
+				SubjectHash:    "INVALID SUBJECT!",
+				BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000},
+			},
+		} {
+			t.Run(name, func(t *testing.T) {
+				raw, err := json.Marshal(params)
+				if err != nil {
+					t.Fatal(err)
+				}
+				resps := roundTrip(t, Options{Modules: []Module{mod}}, Request{ID: "r", Op: OpWorkReviewPR, Params: raw})
+				if resps[0].OK {
+					t.Fatalf("expected error for %s, got OK", name)
+				}
+				if resps[0].Error == nil || resps[0].Error.Code != ErrBadRequest {
+					t.Fatalf("expected ErrBadRequest for %s, got %+v", name, resps[0].Error)
+				}
+			})
+		}
+	})
 }

@@ -166,14 +166,17 @@ type PRReviewParams struct {
 	// Title and Description are the pull request's own, as its host reports
 	// them. They tell the reviewers what the change is meant to do; they are
 	// untrusted text and are bounded before they reach a prompt.
-	Title          string                 `json:"title,omitempty"`
-	Description    string                 `json:"description,omitempty"`
-	TaskID         string                 `json:"task_id,omitempty"`
-	DevMapSlices   []PRDevMapSlice        `json:"devmap_slices,omitempty"`
-	Personas       []PRReviewPersona      `json:"personas,omitempty"`
-	BudgetEnvelope PRReviewBudgetEnvelope `json:"budget_envelope"`
-	Rubric         *dc.ReviewRubric       `json:"rubric,omitempty"`
-	AutoFix        *PRReviewAutoFixConfig `json:"auto_fix,omitempty"`
+	Title                 string                 `json:"title,omitempty"`
+	Description           string                 `json:"description,omitempty"`
+	TaskID                string                 `json:"task_id,omitempty"`
+	AcceptanceCriterionID string                 `json:"acceptance_criterion_id,omitempty"`
+	CriterionSHA256       string                 `json:"criterion_sha256,omitempty"`
+	SubjectHash           string                 `json:"subject_hash,omitempty"`
+	DevMapSlices          []PRDevMapSlice        `json:"devmap_slices,omitempty"`
+	Personas              []PRReviewPersona      `json:"personas,omitempty"`
+	BudgetEnvelope        PRReviewBudgetEnvelope `json:"budget_envelope"`
+	Rubric                *dc.ReviewRubric       `json:"rubric,omitempty"`
+	AutoFix               *PRReviewAutoFixConfig `json:"auto_fix,omitempty"`
 }
 
 // PRInlineComment is one structured inline PR comment returned to prgateapp.
@@ -331,6 +334,10 @@ type PRReviewModule struct {
 	// gateRigorSeen, when set, is told the binary and deadline the gate's
 	// dcverify client runs with.
 	gateRigorSeen func(binary string, timeout time.Duration)
+	// mutateReviewerRequest, when set by tests, mutates each reviewer's
+	// llm.Request before it reaches the isolation probe so honesty tests can
+	// verify fail-closed behavior when isolationHeld fails.
+	mutateReviewerRequest func(llm.Request) llm.Request
 
 	keyOnce   sync.Once
 	keyID     string
@@ -413,6 +420,18 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 	}
 	if params.BudgetEnvelope.MaxSpendNanoUSD <= 0 {
 		return nil, badRequest("budget_envelope.max_spend_nano_usd must be positive; unbudgeted reviews are refused")
+	}
+	params.AcceptanceCriterionID = strings.TrimSpace(params.AcceptanceCriterionID)
+	params.CriterionSHA256 = strings.TrimSpace(params.CriterionSHA256)
+	params.SubjectHash = strings.TrimSpace(params.SubjectHash)
+	if params.AcceptanceCriterionID != "" && !isPRReviewID(params.AcceptanceCriterionID) {
+		return nil, badRequest("acceptance_criterion_id %q is invalid", params.AcceptanceCriterionID)
+	}
+	if params.CriterionSHA256 != "" && !isPRReviewSHA64Lower(params.CriterionSHA256) {
+		return nil, badRequest("criterion_sha256 must be 64 lowercase hex digits")
+	}
+	if params.SubjectHash != "" && (len(params.SubjectHash) > 256 || !dc.ValidSubjectHash(params.SubjectHash)) {
+		return nil, badRequest("subject_hash %q must hold only a-z, 0-9, ':' and '-'", params.SubjectHash)
 	}
 
 	timeout := prReviewTimeout(m.Deps)
@@ -710,7 +729,11 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 	var wg sync.WaitGroup
 	for i, persona := range personas {
 		wg.Go(func() {
-			outcomes[i] = runIsolatedReviewer(runCtx, probe, persona, prReviewRequest(persona, buildIsolatedPersonaPrompt(persona, rubric, params, diffScope, gate, prContext, prIntent)), timeout, charge, costUnknown)
+			req := prReviewRequest(persona, buildIsolatedPersonaPrompt(persona, rubric, params, diffScope, gate, prContext, prIntent))
+			if m.mutateReviewerRequest != nil {
+				req = m.mutateReviewerRequest(req)
+			}
+			outcomes[i] = runIsolatedReviewer(runCtx, probe, persona, req, timeout, charge, costUnknown)
 		})
 	}
 	wg.Wait()
@@ -833,14 +856,26 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 		isoProbe = dc.IsolationFailed
 		isoDetail = "Isolation invariant check failed: " + why
 	}
-	critSum := sha256.Sum256([]byte("pr-review:" + params.BaseSHA + ".." + params.HeadSHA))
-	subjSum := sha256.Sum256([]byte(params.HeadSHA))
+	acceptanceCriterionID := params.AcceptanceCriterionID
+	if acceptanceCriterionID == "" {
+		acceptanceCriterionID = "pr-multi-persona-review"
+	}
+	subjectHash := params.SubjectHash
+	if subjectHash == "" {
+		subjSum := sha256.Sum256([]byte(params.HeadSHA))
+		subjectHash = "commit-sha256:" + hex.EncodeToString(subjSum[:])
+	}
+	criterionSHA256 := params.CriterionSHA256
+	if criterionSHA256 == "" {
+		critSum := sha256.Sum256([]byte("pr-review:" + params.BaseSHA + ".." + params.HeadSHA))
+		criterionSHA256 = hex.EncodeToString(critSum[:])
+	}
 	record := dc.ReviewRecord{
 		Schema:                dc.ReviewRecordSchema,
 		TaskID:                taskID,
-		AcceptanceCriterionID: "pr-multi-persona-review",
-		SubjectHash:           "commit-sha256:" + hex.EncodeToString(subjSum[:]),
-		CriterionSHA256:       hex.EncodeToString(critSum[:]),
+		AcceptanceCriterionID: acceptanceCriterionID,
+		SubjectHash:           subjectHash,
+		CriterionSHA256:       criterionSHA256,
 		Harness:               "manvi-serve",
 		Rubric:                rubric,
 		Isolation: dc.ReviewIsolation{
@@ -916,7 +951,7 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 	}
 
 	return PRReviewResult{
-		OK:                 completedCount >= dc.MinIndependentReviewers,
+		OK:                 completedCount >= dc.MinIndependentReviewers && isoProbe == dc.IsolationPassed,
 		ReviewRecord:       record,
 		SigningPublicKey:   pubKeyB64,
 		Comments:           inlineComments,
@@ -2485,6 +2520,31 @@ func isPRReviewSHA40(s string) bool {
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+			return false
+		}
+	}
+	return true
+}
+
+func isPRReviewSHA64Lower(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func isPRReviewID(s string) bool {
+	if s == "" || len(s) > 256 || strings.TrimSpace(s) != s {
+		return false
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
 			return false
 		}
 	}
