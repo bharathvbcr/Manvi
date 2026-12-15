@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -82,15 +81,13 @@ func StartManvi(ctx context.Context, options Options) (*ManviSession, error) {
 	if err != nil {
 		return nil, beforeStart(err)
 	}
+	// The worker is this harness binary re-executed, and the host resolves
+	// which binary that is (serve passes its own os.Executable). Nothing here
+	// guesses: a PATH lookup could start a different manvi than the one that
+	// validated the run, so an empty or relative Program is refused.
 	program := strings.TrimSpace(opts.Program)
-	if program == "" {
-		if exe, exeErr := os.Executable(); exeErr == nil && exe != "" {
-			program = exe
-		} else if found, lookErr := exec.LookPath("manvi"); lookErr == nil {
-			program = found
-		} else {
-			return nil, beforeStart(errors.New("manvi managed session requires executable path"))
-		}
+	if program == "" || !filepath.IsAbs(program) {
+		return nil, beforeStart(fmt.Errorf("manvi managed session requires the absolute path of the manvi executable as Options.Program, got %q", program))
 	}
 	wire, err := startConnectionWithExtraEnv(ctx, program, []string{manviWorkerSubcommand}, opts.Cwd, opts.ExtraEnv, validateManviWorkerFrame)
 	if err != nil {

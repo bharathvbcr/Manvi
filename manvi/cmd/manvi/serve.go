@@ -300,6 +300,10 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 	var managed *serve.ManagedRunner
 	var scan *serve.ScanRunner
 	var verify *serve.VerifyRunner
+	// The native manvi session runs as this binary re-executed in an isolated
+	// worker process. Which binary that is gets resolved once, here, from the
+	// running executable: never from PATH, and never per run.
+	selfProgram := managedWorkerProgram()
 	managedFactory := func(ctx context.Context, options codingagent.Options) (serve.ManagedSession, error) {
 		// Routed on the stored run's provider. Returning a typed-nil
 		// session on error would let the runner dereference it, so each
@@ -338,7 +342,7 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 			}
 			return session, nil
 		case "manvi":
-			options.Program = toolBinary("MANVI_BIN", "manvi")
+			options.Program = selfProgram
 			session, err := codingagent.StartManvi(ctx, options)
 			if err != nil {
 				return nil, err
