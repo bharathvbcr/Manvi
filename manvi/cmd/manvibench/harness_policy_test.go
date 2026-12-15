@@ -254,3 +254,29 @@ func TestDevMapOnRunsOnlyTheInProcessHarness(t *testing.T) {
 		t.Fatalf("codex ran under --devmap-mode=on: %v", ran)
 	}
 }
+
+// TestEndOfTurnGateRunsOnlyTheInProcessHarness pins the refusal: the sensor is
+// attached inside ManviInProcessDriver, so an external harness under
+// --end-of-turn-check would publish rows labelled gated that no gate examined.
+func TestEndOfTurnGateRunsOnlyTheInProcessHarness(t *testing.T) {
+	var ran []string
+	tmp := t.TempDir()
+	_, err := Run(context.Background(), RunnerConfig{
+		BenchRoot:        repoBenchRoot(t),
+		ResultsDir:       filepath.Join(tmp, "results"),
+		WorkDir:          filepath.Join(tmp, "work"),
+		Harnesses:        []string{"codex"},
+		DriverOverrides:  map[string]HarnessDriver{"codex": &recordingMockDriver{name: "codex", available: true, mu: &sync.Mutex{}, log: &ran}},
+		EndOfTurnCheck:   true,
+		AllowUncontained: true,
+		Repeat:           1,
+		Out:              &bytes.Buffer{},
+		Notes:            &bytes.Buffer{},
+	})
+	if err == nil || !strings.Contains(err.Error(), "arm only the in-process manvi harness") {
+		t.Fatalf("Run with --end-of-turn-check and codex = %v, want a refusal", err)
+	}
+	if len(ran) != 0 {
+		t.Fatalf("codex ran under --end-of-turn-check: %v", ran)
+	}
+}
