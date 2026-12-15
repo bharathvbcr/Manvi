@@ -392,3 +392,281 @@ func FuzzCallAssemblerInvariants(f *testing.F) {
 		}
 	})
 }
+
+func TestWireCallFuncUnmarshalArguments(t *testing.T) {
+	t.Run("object arguments in stream", func(t *testing.T) {
+		body := strings.Join([]string{
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"read_file","arguments":{"path": "a.go", "limit": 10}}}]}}]}`,
+			`data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
+			`data: [DONE]`,
+		}, "\n\n") + "\n\n"
+
+		s := newStream(io.NopCloser(strings.NewReader(body)), "m", nil, Options{Name: "local"}, 0)
+		defer s.Close()
+
+		var chunks []llm.Chunk
+		for {
+			ch, err := s.Next()
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				t.Fatalf("Next: %v", err)
+			}
+			chunks = append(chunks, ch)
+		}
+
+		if len(chunks) != 1 || chunks[0].Kind != llm.ChunkToolCallStart || chunks[0].ToolName != "read_file" || chunks[0].ArgumentsRaw != `{"path":"a.go","limit":10}` {
+			t.Fatalf("chunks = %+v", chunks)
+		}
+
+		resp, err := s.Response()
+		if err != nil {
+			t.Fatalf("Response: %v", err)
+		}
+		if len(resp.Malformed) != 0 {
+			t.Fatalf("unexpected malformed calls: %+v", resp.Malformed)
+		}
+		var calls []llm.ToolCallBlock
+		for _, b := range resp.Message.Content {
+			if c, ok := b.(llm.ToolCallBlock); ok {
+				calls = append(calls, c)
+			}
+		}
+		if len(calls) != 1 || calls[0].ID != "c1" || calls[0].Name != "read_file" || string(calls[0].Arguments) != `{"path":"a.go","limit":10}` {
+			t.Fatalf("settled calls = %+v", calls)
+		}
+	})
+
+	t.Run("null arguments in stream", func(t *testing.T) {
+		body := strings.Join([]string{
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"list_files","arguments":null}}]}}]}`,
+			`data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
+			`data: [DONE]`,
+		}, "\n\n") + "\n\n"
+
+		s := newStream(io.NopCloser(strings.NewReader(body)), "m", nil, Options{Name: "local"}, 0)
+		defer s.Close()
+
+		for {
+			_, err := s.Next()
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				t.Fatalf("Next: %v", err)
+			}
+		}
+
+		resp, err := s.Response()
+		if err != nil {
+			t.Fatalf("Response: %v", err)
+		}
+		if len(resp.Malformed) != 0 {
+			t.Fatalf("unexpected malformed calls: %+v", resp.Malformed)
+		}
+		var calls []llm.ToolCallBlock
+		for _, b := range resp.Message.Content {
+			if c, ok := b.(llm.ToolCallBlock); ok {
+				calls = append(calls, c)
+			}
+		}
+		if len(calls) != 1 || calls[0].Name != "list_files" || string(calls[0].Arguments) != `{}` {
+			t.Fatalf("settled calls = %+v", calls)
+		}
+	})
+
+	t.Run("rejects non-string non-object arguments", func(t *testing.T) {
+		cases := []struct {
+			name string
+			raw  string
+		}{
+			{name: "array", raw: `{"name":"read_file","arguments":[1,2]}`},
+			{name: "number", raw: `{"name":"read_file","arguments":42}`},
+			{name: "boolean", raw: `{"name":"read_file","arguments":true}`},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var fn wireCallFunc
+				if err := json.Unmarshal([]byte(tc.raw), &fn); err == nil {
+					t.Fatalf("expected error for %s arguments, got %+v", tc.name, fn)
+				}
+			})
+		}
+	})
+
+	t.Run("marshal preserves string encoding for outgoing requests", func(t *testing.T) {
+		data, err := json.Marshal(wireCallFunc{Name: "read_file", Arguments: `{"path":"a.go"}`})
+		if err != nil {
+			t.Fatalf("Marshal: %v", err)
+		}
+		want := `{"name":"read_file","arguments":"{\"path\":\"a.go\"}"}`
+		if string(data) != want {
+			t.Fatalf("Marshal = %s, want %s", data, want)
+		}
+	})
+}
+
+func TestCallAssemblerRepeatedFunctionNameDeduplication(t *testing.T) {
+	t.Run("repeated name before call start does not double name or retainedBytes", func(t *testing.T) {
+		var a callAssembler
+		nextBlock := 0
+		alloc := func() int { b := nextBlock; nextBlock++; return b }
+
+		if ch := a.apply([]wireToolCall{{Index: wireIndex(0), ID: "c1", Function: wireCallFunc{Name: "read_file"}}}, alloc); len(ch) != 0 {
+			t.Fatalf("expected no chunks before args, got %+v", ch)
+		}
+		before := a.retainedBytes()
+		if ch := a.apply([]wireToolCall{{Index: wireIndex(0), ID: "c1", Function: wireCallFunc{Name: "read_file"}}}, alloc); len(ch) != 0 {
+			t.Fatalf("expected no chunks on repeated name before args, got %+v", ch)
+		}
+		if after := a.retainedBytes(); after != before {
+			t.Fatalf("retainedBytes changed on repeated identical name: %d -> %d", before, after)
+		}
+		got := a.apply([]wireToolCall{{Index: wireIndex(0), ID: "c1", Function: wireCallFunc{Name: "read_file", Arguments: `{"path":"a.go"}`}}}, alloc)
+		if len(got) != 1 || got[0].Kind != llm.ChunkToolCallStart || got[0].ToolName != "read_file" {
+			t.Fatalf("start chunk = %+v", got)
+		}
+		if a.count() != 1 {
+			t.Fatalf("expected 1 accumulator, got %d", a.count())
+		}
+		wantBytes := transport.RetainedAccumulatorBytes + len("c1") + len("read_file") + len(`{"path":"a.go"}`)
+		if gotBytes := a.retainedBytes(); gotBytes != wantBytes {
+			t.Fatalf("retainedBytes() = %d, want %d", gotBytes, wantBytes)
+		}
+	})
+
+	t.Run("repeated name after call start with matching wire ID continues explicit-index call", func(t *testing.T) {
+		body := strings.Join([]string{
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"read_file","arguments":"{\"path\":"}}]}}]}`,
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"read_file","arguments":"\"a.go\"}"}}]}}]}`,
+			`data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
+			`data: [DONE]`,
+		}, "\n\n") + "\n\n"
+
+		s := newStream(io.NopCloser(strings.NewReader(body)), "m", nil, Options{Name: "local"}, 0)
+		defer s.Close()
+
+		var chunks []llm.Chunk
+		for {
+			ch, err := s.Next()
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				t.Fatalf("Next: %v", err)
+			}
+			chunks = append(chunks, ch)
+		}
+
+		if len(chunks) != 2 {
+			t.Fatalf("expected 2 chunks (start + delta), got %d: %+v", len(chunks), chunks)
+		}
+		if chunks[0].Kind != llm.ChunkToolCallStart || chunks[0].ToolName != "read_file" || chunks[0].ArgumentsRaw != `{"path":` {
+			t.Errorf("start chunk = %+v", chunks[0])
+		}
+		if chunks[1].Kind != llm.ChunkToolCallDelta || chunks[1].ToolName != "read_file" || chunks[1].ArgumentsRaw != `"a.go"}` {
+			t.Errorf("delta chunk = %+v", chunks[1])
+		}
+
+		resp, err := s.Response()
+		if err != nil {
+			t.Fatalf("Response: %v", err)
+		}
+		if resp.Decoding.DuplicateIDsRefused {
+			t.Fatalf("unexpected DuplicateIDsRefused: %+v", resp.Decoding)
+		}
+		if len(resp.Malformed) != 0 {
+			t.Fatalf("unexpected malformed calls: %+v", resp.Malformed)
+		}
+		var calls []llm.ToolCallBlock
+		for _, b := range resp.Message.Content {
+			if c, ok := b.(llm.ToolCallBlock); ok {
+				calls = append(calls, c)
+			}
+		}
+		if len(calls) != 1 || calls[0].ID != "c1" || calls[0].Name != "read_file" || string(calls[0].Arguments) != `{"path":"a.go"}` {
+			t.Fatalf("settled calls = %+v", calls)
+		}
+		wantBytes := transport.RetainedAccumulatorBytes + len("c1") + len("read_file") + len(`{"path":"a.go"}`)
+		if gotBytes := s.assembler.retainedBytes(); gotBytes != wantBytes {
+			t.Fatalf("retainedBytes() = %d, want %d", gotBytes, wantBytes)
+		}
+	})
+
+	t.Run("different name on started explicit-index call with same ID still refuses duplicate IDs", func(t *testing.T) {
+		body := strings.Join([]string{
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"dup","function":{"name":"read_file","arguments":"{\"path\":\"a.go\"}"}}]}}]}`,
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"dup","function":{"name":"write_file","arguments":"{\"path\":\"b.go\"}"}}]}}]}`,
+			`data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
+			`data: [DONE]`,
+		}, "\n\n") + "\n\n"
+
+		s := newStream(io.NopCloser(strings.NewReader(body)), "m", nil, Options{Name: "local"}, 0)
+		defer s.Close()
+
+		for {
+			_, err := s.Next()
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				t.Fatalf("Next: %v", err)
+			}
+		}
+
+		resp, err := s.Response()
+		if err != nil {
+			t.Fatalf("Response: %v", err)
+		}
+		if !resp.Decoding.DuplicateIDsRefused {
+			t.Fatalf("expected DuplicateIDsRefused=true, got %+v", resp.Decoding)
+		}
+		if len(resp.Malformed) != 2 {
+			t.Fatalf("expected 2 refused calls, got %+v", resp.Malformed)
+		}
+		for _, b := range resp.Message.Content {
+			if tc, ok := b.(llm.ToolCallBlock); ok {
+				t.Fatalf("duplicate-id call dispatched: %+v", tc)
+			}
+		}
+	})
+
+	t.Run("omitted index repeating same name and ID still refuses duplicate IDs", func(t *testing.T) {
+		body := strings.Join([]string{
+			`data: {"choices":[{"delta":{"tool_calls":[{"id":"dup","function":{"name":"read_file","arguments":"{\"path\":\"a.go\"}"}}]}}]}`,
+			`data: {"choices":[{"delta":{"tool_calls":[{"id":"dup","function":{"name":"read_file","arguments":"{\"path\":\"b.go\"}"}}]}}]}`,
+			`data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
+			`data: [DONE]`,
+		}, "\n\n") + "\n\n"
+
+		s := newStream(io.NopCloser(strings.NewReader(body)), "m", nil, Options{Name: "local"}, 0)
+		defer s.Close()
+
+		for {
+			_, err := s.Next()
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				t.Fatalf("Next: %v", err)
+			}
+		}
+
+		resp, err := s.Response()
+		if err != nil {
+			t.Fatalf("Response: %v", err)
+		}
+		if !resp.Decoding.DuplicateIDsRefused {
+			t.Fatalf("expected DuplicateIDsRefused=true, got %+v", resp.Decoding)
+		}
+		if len(resp.Malformed) != 2 {
+			t.Fatalf("expected 2 refused calls, got %+v", resp.Malformed)
+		}
+		for _, b := range resp.Message.Content {
+			if tc, ok := b.(llm.ToolCallBlock); ok {
+				t.Fatalf("duplicate-id omitted-index call dispatched: %+v", tc)
+			}
+		}
+	})
+}
