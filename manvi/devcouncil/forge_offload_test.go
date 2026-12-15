@@ -221,6 +221,95 @@ func TestForgeOffloadIsStrictlyOptIn(t *testing.T) {
 	})
 }
 
+func TestTryForgeOffloadSerializesPressureSnapshotAndClampsLocalFallback(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fakes require unix")
+	}
+	dir := t.TempDir()
+	fakeBin := filepath.Join(t.TempDir(), "forge-route")
+	script := `#!/usr/bin/env bash
+set -euo pipefail
+printf 'PRESSURE=%s\n' "${FORGE_ROUTE_PRESSURE_STATE:-}"
+printf 'SECRET=%s\n' "${ANTHROPIC_API_KEY:-}"
+exit 0
+`
+	if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	snap := PressureSnapshot{
+		Version:                PressureSnapshotSchemaVersion,
+		Tier:                   "elevated",
+		PressureLevel:          2,
+		Load1:                  5.5,
+		SwapUsedFrac:           0.4,
+		SwapHot:                false,
+		RecommendedMaxParallel: 2,
+		Source:                 "manvi+steward+memguard",
+		SampledAt:              now,
+	}
+
+	t.Setenv("MANVI_FORGE_OFFLOAD", "1")
+	t.Setenv("ANTHROPIC_API_KEY", "sk-must-not-leak")
+	reg := &Registry{
+		deps: Deps{
+			Root:          dir,
+			ForgeRouteBin: fakeBin,
+			PressureSnapshot: func() (PressureSnapshot, bool) {
+				return snap, true
+			},
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, code, timedOut, runErr, offloaded := reg.tryForgeOffload(ctx, "go test ./...")
+	if !offloaded || timedOut || runErr != nil || code != 0 {
+		t.Fatalf("tryForgeOffload failed: offloaded=%v code=%d timedOut=%v err=%v out=%q", offloaded, code, timedOut, runErr, out)
+	}
+	if !strings.Contains(out, `"version":1`) || !strings.Contains(out, `"tier":"elevated"`) || !strings.Contains(out, `"pressure_level":2`) || !strings.Contains(out, `"recommended_max_parallel":2`) {
+		t.Fatalf("FORGE_ROUTE_PRESSURE_STATE missing expected snapshot fields: %q", out)
+	}
+	if strings.Contains(out, "sk-must-not-leak") {
+		t.Fatalf("tryForgeOffload leaked ANTHROPIC_API_KEY: %q", out)
+	}
+
+	// Verify local fallback env clamps GOMAXPROCS, CARGO_BUILD_JOBS, and MAKEFLAGS on elevated/severe tiers.
+	env := reg.localExecEnv(dir)
+	joined := "\n" + strings.Join(env, "\n") + "\n"
+	for _, want := range []string{"GOMAXPROCS=2", "CARGO_BUILD_JOBS=2", "MAKEFLAGS=-j2"} {
+		if !strings.Contains(joined, "\n"+want+"\n") {
+			t.Errorf("localExecEnv missing %s under elevated pressure; env=%v", want, env)
+		}
+	}
+	if strings.Contains(joined, "ANTHROPIC_API_KEY=") {
+		t.Errorf("localExecEnv leaked ANTHROPIC_API_KEY")
+	}
+
+	// Verify clear pressure does not clamp local build env vars.
+	clearReg := &Registry{
+		deps: Deps{
+			Root: dir,
+			PressureSnapshot: func() (PressureSnapshot, bool) {
+				return PressureSnapshot{
+					Version:       PressureSnapshotSchemaVersion,
+					Tier:          "clear",
+					PressureLevel: 1,
+					Load1:         1.0,
+					SampledAt:     now,
+				}, true
+			},
+		},
+	}
+	clearJoined := "\n" + strings.Join(clearReg.localExecEnv(dir), "\n") + "\n"
+	for _, unexpected := range []string{"GOMAXPROCS=", "CARGO_BUILD_JOBS=", "MAKEFLAGS="} {
+		if strings.Contains(clearJoined, "\n"+unexpected) {
+			t.Errorf("localExecEnv unexpectedly set %s under clear pressure", unexpected)
+		}
+	}
+}
+
 func TestForgeRouteEnvForwardsValidatedSSHAuthSock(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("unix domain sockets require unix")
