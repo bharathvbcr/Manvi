@@ -225,6 +225,16 @@ func answerStatus(stdout, notes io.Writer, args []string) int {
 		err = nil
 	}
 
+	// `manvi sandbox` propagates the wrapped child's exact exit code without
+	// adding a `manvi:` diagnostic line on stderr.
+	var sbExit *sandboxExitError
+	if errors.As(err, &sbExit) {
+		if answer.Err() != nil {
+			return statusFor(outputStatus(nil, notes, nil, answer.Err()), notes)
+		}
+		return sbExit.code
+	}
+
 	// The backstop under every command's answer, and placed after the last of
 	// those writes — the usage text above is one of them. A command that knows
 	// which of its own writes was lost reports that itself and this rung stays

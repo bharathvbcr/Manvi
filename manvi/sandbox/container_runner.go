@@ -1,0 +1,820 @@
+package sandbox
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	// Default resource ceilings matching Waylode's Tier 2 container invariants.
+	defaultContainerMemoryMiB = 2048
+	defaultContainerCPUs      = 2.0
+	defaultContainerPidsLimit = 512
+
+	probeCommandTimeout = 5 * time.Second
+)
+
+// ErrNoContainerRuntime is returned when PostureContainer is requested and no
+// supported local OCI container runtime is installed or reachable.
+var ErrNoContainerRuntime = errors.New("sandbox: no supported OCI container runtime is available")
+
+var ephemeralEnvFileSeq atomic.Uint64
+
+// outerContainerMarkers are the files an OCI runtime writes at the root of a
+// container's filesystem. They are absolute paths at /, so no file a checked-out
+// workspace contains can be one of them (a workspace rooted at / is not a
+// workspace).
+var outerContainerMarkers = []string{"/.dockerenv", "/run/.containerenv"}
+
+// outerContainerMarkerPresent reports whether a container marker file exists as
+// a regular file at the filesystem root. Replaced only in tests.
+var outerContainerMarkerPresent = func() bool {
+	for _, marker := range outerContainerMarkers {
+		if info, err := os.Lstat(marker); err == nil && info.Mode().IsRegular() {
+			return true
+		}
+	}
+	return false
+}
+
+// DetectOuterContainer reports whether this process is already running inside a
+// verified outer container boundary. A caller that gets true skips its own
+// wrapper, so the answer must not be one the process environment or the
+// workspace can produce on its own: it is true only when a runtime-written
+// marker exists at the filesystem root. The WAYLODE_* variables then say which
+// kind of boundary it is; by themselves they establish nothing.
+func DetectOuterContainer() (SandboxOwner, bool) {
+	if !outerContainerMarkerPresent() {
+		return OwnerNone, false
+	}
+	switch SandboxOwner(strings.TrimSpace(os.Getenv("WAYLODE_SANDBOX_OWNER"))) {
+	case OwnerOCIContainer:
+		return OwnerOCIContainer, true
+	case OwnerAppleMicroVM:
+		return OwnerAppleMicroVM, true
+	case OwnerRemoteContainer:
+		return OwnerRemoteContainer, true
+	}
+	if strings.TrimSpace(os.Getenv("WAYLODE_ISOLATION_POSTURE")) == string(PostureContainer) {
+		if strings.TrimSpace(os.Getenv("WAYLODE_CONTAINER_RUNTIME")) == string(RuntimeAppleContainer) {
+			return OwnerAppleMicroVM, true
+		}
+		return OwnerOCIContainer, true
+	}
+	return OwnerOCIContainer, true
+}
+
+// imageDigestPinned reports whether image names its content by a sha256 digest
+// (NAME@sha256:<64 hex>), so pulling it cannot fetch something else.
+func imageDigestPinned(image string) bool {
+	_, digest, ok := strings.Cut(image, "@sha256:")
+	if !ok || len(digest) != 64 {
+		return false
+	}
+	for _, r := range digest {
+		if (r < '0' || r > '9') && (r < 'a' || r > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// pullNeverSupported reports whether kind's CLI is docker- or podman-compatible
+// and accepts `run --pull=never`.
+func pullNeverSupported(kind ContainerRuntimeKind) bool {
+	switch kind {
+	case RuntimeDocker, RuntimeColima, RuntimeOrbstack, RuntimeRancher, RuntimePodman:
+		return true
+	}
+	return false
+}
+
+// errNoContainerImage refuses a container launch that names no image: no
+// default image is ever pulled on the caller's behalf.
+var errNoContainerImage = errors.New("sandbox: container isolation requires an explicit image, " +
+	"digest-pinned (NAME@sha256:...) or already present locally; no default image is pulled")
+
+// CurrentIsolationPosture returns the active containment posture of the current
+// process so monotonic containment (CanSpawnChild) can prevent contained or
+// container parents from spawning less-isolated children.
+func CurrentIsolationPosture() IsolationPosture {
+	if _, ok := DetectOuterContainer(); ok {
+		return PostureContainer
+	}
+	if raw := IsolationPosture(strings.TrimSpace(os.Getenv("WAYLODE_ISOLATION_POSTURE"))); raw.Valid() {
+		return raw
+	}
+	if owner := SandboxOwner(strings.TrimSpace(os.Getenv("WAYLODE_SANDBOX_OWNER"))); owner.Valid() && owner != OwnerNone {
+		switch owner {
+		case OwnerOCIContainer, OwnerAppleMicroVM, OwnerRemoteContainer:
+			return PostureContainer
+		default:
+			return PostureContained
+		}
+	}
+	return PostureNative
+}
+
+// ContainerRuntimeProbe describes the availability of a local OCI container runtime.
+type ContainerRuntimeProbe struct {
+	Kind      ContainerRuntimeKind `json:"kind"`
+	Binary    string               `json:"binary"`
+	Available bool                 `json:"available"`
+	Version   string               `json:"version,omitempty"`
+	Detail    string               `json:"detail"`
+}
+
+// containerExecRunner executes bounded CLI probes. Replaced only in tests.
+var containerExecRunner = func(ctx context.Context, binary string, args []string) (stdout, stderr string, err error) {
+	resolved, lookErr := exec.LookPath(binary)
+	if lookErr != nil {
+		return "", "", lookErr
+	}
+	cmd := exec.CommandContext(ctx, resolved, args...)
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	runErr := cmd.Run()
+	return strings.TrimSpace(outBuf.String()), strings.TrimSpace(errBuf.String()), runErr
+}
+
+// containerRuntimeBinary returns the CLI binary name for a supported local OCI
+// container runtime kind.
+func containerRuntimeBinary(kind ContainerRuntimeKind) (string, bool) {
+	switch kind {
+	case RuntimeDocker, RuntimeColima, RuntimeOrbstack, RuntimeRancher:
+		return "docker", true
+	case RuntimePodman:
+		return "podman", true
+	case RuntimeAppleContainer:
+		return "container", true
+	default:
+		return "", false
+	}
+}
+
+// ProbeContainerRuntime probes a single local OCI container runtime using a
+// bounded subprocess check.
+func ProbeContainerRuntime(ctx context.Context, kind ContainerRuntimeKind) ContainerRuntimeProbe {
+	return probeContainerRuntimeForOS(ctx, kind, runtime.GOOS)
+}
+
+func probeContainerRuntimeForOS(ctx context.Context, kind ContainerRuntimeKind, goos string) ContainerRuntimeProbe {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if kind == RuntimeAppleContainer && goos != "darwin" {
+		return ContainerRuntimeProbe{
+			Kind:      kind,
+			Binary:    "container",
+			Available: false,
+			Detail:    "apple_container is only supported on macOS",
+		}
+	}
+	binary, ok := containerRuntimeBinary(kind)
+	if !ok {
+		return ContainerRuntimeProbe{
+			Kind:      kind,
+			Available: false,
+			Detail:    fmt.Sprintf("unsupported local container runtime %q", kind),
+		}
+	}
+
+	probeCtx, cancel := context.WithTimeout(ctx, probeCommandTimeout)
+	defer cancel()
+
+	var versionArgs []string
+	switch kind {
+	case RuntimeAppleContainer:
+		versionArgs = []string{"--version"}
+	case RuntimePodman:
+		versionArgs = []string{"version", "--format", "{{.Client.Version}}"}
+	default:
+		versionArgs = []string{"version", "--format", "{{.Server.Version}}"}
+	}
+
+	out, errOut, err := containerExecRunner(probeCtx, binary, versionArgs)
+	if err != nil {
+		detail := err.Error()
+		if errOut != "" {
+			detail = errOut
+		}
+		return ContainerRuntimeProbe{
+			Kind:      kind,
+			Binary:    binary,
+			Available: false,
+			Detail:    detail,
+		}
+	}
+
+	// For Docker-compatible wrappers (colima, orbstack, rancher), verify the
+	// active docker context or server info mentions the requested engine.
+	if kind == RuntimeColima || kind == RuntimeOrbstack || kind == RuntimeRancher {
+		infoCtx, infoCancel := context.WithTimeout(ctx, probeCommandTimeout)
+		defer infoCancel()
+		ctxOut, ctxErrOut, ctxErr := containerExecRunner(infoCtx, binary, []string{"context", "show"})
+		if ctxErr != nil {
+			detail := ctxErr.Error()
+			if ctxErrOut != "" {
+				detail = ctxErrOut
+			}
+			return ContainerRuntimeProbe{
+				Kind:      kind,
+				Binary:    binary,
+				Available: false,
+				Detail:    detail,
+			}
+		}
+		if !strings.Contains(strings.ToLower(ctxOut), string(kind)) {
+			return ContainerRuntimeProbe{
+				Kind:      kind,
+				Binary:    binary,
+				Available: false,
+				Detail:    fmt.Sprintf("active docker context %q does not match %s", ctxOut, kind),
+			}
+		}
+	}
+
+	// For podman, confirm the machine/daemon is reachable with `podman info`.
+	if kind == RuntimePodman {
+		infoCtx, infoCancel := context.WithTimeout(ctx, probeCommandTimeout)
+		defer infoCancel()
+		if _, infoErrOut, infoErr := containerExecRunner(infoCtx, binary, []string{"info", "--format", "{{.Host.Os}}"}); infoErr != nil {
+			detail := infoErr.Error()
+			if infoErrOut != "" {
+				detail = infoErrOut
+			}
+			return ContainerRuntimeProbe{
+				Kind:      kind,
+				Binary:    binary,
+				Available: false,
+				Detail:    detail,
+			}
+		}
+	}
+
+	return ContainerRuntimeProbe{
+		Kind:      kind,
+		Binary:    binary,
+		Available: true,
+		Version:   out,
+		Detail:    "available",
+	}
+}
+
+// ProbeContainerRuntimes probes all supported local container runtimes for the
+// current host OS.
+func ProbeContainerRuntimes(ctx context.Context) []ContainerRuntimeProbe {
+	return probeContainerRuntimesForOS(ctx, runtime.GOOS)
+}
+
+func probeContainerRuntimesForOS(ctx context.Context, goos string) []ContainerRuntimeProbe {
+	candidates := candidateRuntimesForOS(goos)
+	out := make([]ContainerRuntimeProbe, 0, len(candidates))
+	for _, kind := range candidates {
+		out = append(out, probeContainerRuntimeForOS(ctx, kind, goos))
+	}
+	return out
+}
+
+func candidateRuntimesForOS(goos string) []ContainerRuntimeKind {
+	if goos == "darwin" {
+		return []ContainerRuntimeKind{
+			RuntimeAppleContainer,
+			RuntimeOrbstack,
+			RuntimeColima,
+			RuntimeRancher,
+			RuntimeDocker,
+			RuntimePodman,
+		}
+	}
+	return []ContainerRuntimeKind{
+		RuntimeDocker,
+		RuntimePodman,
+		RuntimeColima,
+		RuntimeRancher,
+	}
+}
+
+// ResolveAvailableContainerRuntime probes and selects an available local OCI
+// container runtime. When preferred is empty or RuntimeAuto, it checks the
+// OS-ordered candidates; otherwise it probes only the requested runtime. It
+// always fails closed with ErrNoContainerRuntime if no runtime is reachable.
+func ResolveAvailableContainerRuntime(ctx context.Context, preferred ContainerRuntimeKind) (ContainerRuntimeProbe, error) {
+	return resolveAvailableContainerRuntimeForOS(ctx, preferred, runtime.GOOS)
+}
+
+func resolveAvailableContainerRuntimeForOS(ctx context.Context, preferred ContainerRuntimeKind, goos string) (ContainerRuntimeProbe, error) {
+	if preferred != "" && preferred != RuntimeAuto {
+		if !preferred.Valid() {
+			return ContainerRuntimeProbe{}, fmt.Errorf("sandbox: unknown container runtime %q", preferred)
+		}
+		probe := probeContainerRuntimeForOS(ctx, preferred, goos)
+		if !probe.Available {
+			return ContainerRuntimeProbe{}, fmt.Errorf("%w: %s is unavailable (%s); install or start %s to run container-isolated workloads",
+				ErrNoContainerRuntime, preferred, probe.Detail, preferred)
+		}
+		return probe, nil
+	}
+
+	var details []string
+	for _, kind := range candidateRuntimesForOS(goos) {
+		probe := probeContainerRuntimeForOS(ctx, kind, goos)
+		if probe.Available {
+			return probe, nil
+		}
+		details = append(details, fmt.Sprintf("%s: %s", kind, probe.Detail))
+	}
+	return ContainerRuntimeProbe{}, fmt.Errorf("%w (%s); install and start Docker or Podman (%s)",
+		ErrNoContainerRuntime, goos, strings.Join(details, "; "))
+}
+
+// EphemeralEnvFile is a temporary 0600 --env-file deleted on Close so secrets,
+// proxy URLs, and EnvPassthrough values never appear on container CLI argv.
+type EphemeralEnvFile struct {
+	Path   string
+	closed atomic.Bool
+}
+
+// CreateEphemeralEnvFile writes environ ("KEY=VALUE" entries) to a newly
+// created 0600 file in os.TempDir(). Call Close after the container exits.
+func CreateEphemeralEnvFile(prefix string, environ []string) (*EphemeralEnvFile, error) {
+	cleanPrefix := sanitizeContainerToken(prefix, 24)
+	if cleanPrefix == "" {
+		cleanPrefix = "sandbox"
+	}
+
+	var body strings.Builder
+	for _, entry := range environ {
+		k, v, ok := strings.Cut(entry, "=")
+		if !ok || k == "" ||
+			strings.ContainsAny(k, "=\n\r\x00") ||
+			strings.ContainsAny(v, "\n\r\x00") {
+			return nil, fmt.Errorf("sandbox: invalid container environment entry for key %q", k)
+		}
+		body.WriteString(k)
+		body.WriteByte('=')
+		body.WriteString(v)
+		body.WriteByte('\n')
+	}
+
+	seq := ephemeralEnvFileSeq.Add(1)
+	name := fmt.Sprintf("manvi-env-%s-%d-%d.env", cleanPrefix, os.Getpid(), seq)
+	envPath := filepath.Join(os.TempDir(), name)
+
+	// #nosec G304 -- envPath is constructed from os.TempDir() and a sanitized fixed template with O_EXCL.
+	f, err := os.OpenFile(envPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("sandbox: create ephemeral env file: %w", err)
+	}
+	if _, err := f.WriteString(body.String()); err != nil {
+		_ = f.Close()
+		_ = os.Remove(envPath)
+		return nil, fmt.Errorf("sandbox: write ephemeral env file: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(envPath)
+		return nil, fmt.Errorf("sandbox: close ephemeral env file: %w", err)
+	}
+	return &EphemeralEnvFile{Path: envPath}, nil
+}
+
+// Close removes the ephemeral env file. It is safe to call more than once.
+func (e *EphemeralEnvFile) Close() error {
+	if e == nil || e.closed.Swap(true) {
+		return nil
+	}
+	if err := os.Remove(e.Path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+// ValidateContainerImage rejects empty, flag-like (leading '-'), whitespace, or
+// control-character container image references.
+func ValidateContainerImage(image string) error {
+	trimmed := strings.TrimSpace(image)
+	if trimmed == "" || strings.HasPrefix(trimmed, "-") {
+		return fmt.Errorf("sandbox: invalid container image %q: must be non-empty and must not start with '-'", image)
+	}
+	for _, r := range trimmed {
+		if r == 0 || r <= 0x20 || r == 0x7f {
+			return fmt.Errorf("sandbox: invalid container image %q: contains whitespace or control characters", image)
+		}
+	}
+	return nil
+}
+
+// ValidateContainerArgs enforces Waylode's defense-in-depth container flag
+// invariants: zero --privileged, zero --net=host/--network=host, zero --pid=host.
+func ValidateContainerArgs(args []string) error {
+	for i, arg := range args {
+		low := strings.ToLower(strings.TrimSpace(arg))
+		if low == "--privileged" || strings.HasPrefix(low, "--privileged=") {
+			return errors.New("sandbox: security violation: --privileged is forbidden")
+		}
+		if low == "--net=host" || low == "--network=host" ||
+			((low == "--net" || low == "--network") && i+1 < len(args) && strings.EqualFold(strings.TrimSpace(args[i+1]), "host")) {
+			return errors.New("sandbox: security violation: host networking (--network=host) is forbidden")
+		}
+		if low == "--pid=host" ||
+			(low == "--pid" && i+1 < len(args) && strings.EqualFold(strings.TrimSpace(args[i+1]), "host")) {
+			return errors.New("sandbox: security violation: --pid=host is forbidden")
+		}
+	}
+	return nil
+}
+
+// ValidateContainerMounts refuses any writable bind mount targeting or
+// overlapping gitCommonDir so container workloads cannot tamper with host git
+// hooks or repository configuration.
+func ValidateContainerMounts(mounts []string, gitCommonDir string) error {
+	if strings.TrimSpace(gitCommonDir) == "" {
+		return nil
+	}
+	cleanCommon := filepath.Clean(gitCommonDir)
+	if realCommon, err := filepath.EvalSymlinks(cleanCommon); err == nil {
+		cleanCommon = realCommon
+	}
+	for _, mount := range mounts {
+		src, _, readonly := parseBindMountSpec(mount)
+		if src == "" || readonly {
+			continue
+		}
+		cleanSrc := filepath.Clean(src)
+		if realSrc, err := filepath.EvalSymlinks(cleanSrc); err == nil {
+			cleanSrc = realSrc
+		}
+		if cleanSrc == cleanCommon || isPathWithin(cleanSrc, cleanCommon) {
+			return fmt.Errorf("sandbox: security violation: refusing writable container mount %q touching git common dir %q", mount, cleanCommon)
+		}
+	}
+	return nil
+}
+
+func parseBindMountSpec(mount string) (src, dst string, readonly bool) {
+	// Handle Windows drive letters (e.g. C:\repo:/workspace:rw) and POSIX paths.
+	parts := strings.Split(mount, ":")
+	if len(parts) < 2 {
+		return "", "", false
+	}
+	idx := 0
+	if len(parts[0]) == 1 && ((parts[0][0] >= 'A' && parts[0][0] <= 'Z') || (parts[0][0] >= 'a' && parts[0][0] <= 'z')) && len(parts) >= 3 {
+		src = parts[0] + ":" + parts[1]
+		idx = 2
+	} else {
+		src = parts[0]
+		idx = 1
+	}
+	if idx >= len(parts) {
+		return "", "", false
+	}
+	dst = parts[idx]
+	if idx+1 < len(parts) {
+		opts := strings.Split(parts[idx+1], ",")
+		for _, o := range opts {
+			if strings.EqualFold(strings.TrimSpace(o), "ro") || strings.EqualFold(strings.TrimSpace(o), "readonly") {
+				readonly = true
+			}
+		}
+	}
+	return src, dst, readonly
+}
+
+func sanitizeContainerToken(raw string, maxLen int) string {
+	var b strings.Builder
+	for _, r := range raw {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('-')
+		}
+		if maxLen > 0 && b.Len() >= maxLen {
+			break
+		}
+	}
+	return strings.Trim(b.String(), "-")
+}
+
+func shortWorkspaceHash(workspace string) string {
+	sum := sha256.Sum256([]byte(filepath.Clean(workspace)))
+	return hex.EncodeToString(sum[:6])
+}
+
+func sanitizeResourceLimits(limits ResourceLimits) ResourceLimits {
+	out := limits
+	if out.MemoryMiB <= 0 {
+		out.MemoryMiB = defaultContainerMemoryMiB
+	}
+	if out.CPUs <= 0 {
+		out.CPUs = defaultContainerCPUs
+	}
+	if out.PidsLimit <= 0 {
+		out.PidsLimit = defaultContainerPidsLimit
+	}
+	return out
+}
+
+// ContainerSpec configures a Tier 2 OCI / devcontainer launch.
+type ContainerSpec struct {
+	WorktreeRoot           string
+	ReadOnly               bool
+	WritableRoots          []string
+	GitCommonDir           string
+	GitDir                 string
+	HooksPath              string
+	Runtime                ContainerRuntimeKind
+	Image                  string
+	Limits                 ResourceLimits
+	Egress                 EgressPolicy
+	ProxyAddr              string
+	Env                    []string
+	AllowDevcontainer      bool
+	BreakGlassDevcontainer bool
+	WorkspaceFolder        string
+}
+
+// BuildContainerRunArgs constructs validated OCI CLI arguments for `run`.
+// Secrets and environment variables are passed only via envFilePath (`--env-file`).
+func BuildContainerRunArgs(kind ContainerRuntimeKind, spec ContainerSpec, envFilePath string, argv []string) ([]string, error) {
+	return buildContainerRunArgsForOS(kind, spec, envFilePath, argv, runtime.GOOS)
+}
+
+func buildContainerRunArgsForOS(kind ContainerRuntimeKind, spec ContainerSpec, envFilePath string, argv []string, goos string) ([]string, error) {
+	if len(argv) == 0 {
+		return nil, errors.New("sandbox: command argv must not be empty")
+	}
+	if strings.TrimSpace(spec.WorktreeRoot) == "" {
+		return nil, errors.New("sandbox: worktree root is required for container isolation")
+	}
+	image := strings.TrimSpace(spec.Image)
+	if image == "" {
+		return nil, errNoContainerImage
+	}
+	if err := ValidateContainerImage(image); err != nil {
+		return nil, err
+	}
+
+	egress := spec.Egress
+	if egress.Mode == "" {
+		egress.Mode = EgressDenyAll
+	}
+	if !egress.Mode.Valid() {
+		return nil, fmt.Errorf("sandbox: unknown egress mode %q", egress.Mode)
+	}
+	if egress.Mode == EgressAllowlist && strings.TrimSpace(spec.ProxyAddr) == "" {
+		return nil, errors.New("sandbox: container allowlist egress requires an enforcing egress proxy address")
+	}
+
+	workspaceFolder := strings.TrimSpace(spec.WorkspaceFolder)
+	if workspaceFolder == "" {
+		workspaceFolder = "/workspace"
+	}
+
+	wsMode := "rw"
+	if spec.ReadOnly {
+		wsMode = "ro"
+	}
+	workspaceMount := fmt.Sprintf("%s:%s:%s", spec.WorktreeRoot, workspaceFolder, wsMode)
+	mounts := []string{workspaceMount}
+
+	if !spec.ReadOnly {
+		for _, extra := range dedupeSorted(spec.WritableRoots) {
+			if extra == "" || extra == spec.WorktreeRoot {
+				continue
+			}
+			mounts = append(mounts, fmt.Sprintf("%s:%s:rw", extra, extra))
+		}
+	}
+
+	// Overlay git admin paths read-only inside the container workspace.
+	if !spec.ReadOnly {
+		for _, rel := range []string{".git/hooks", ".git/config", ".git/commondir", ".git/modules"} {
+			hostPath := filepath.Join(spec.WorktreeRoot, filepath.FromSlash(rel))
+			if _, err := os.Lstat(hostPath); err == nil {
+				containerPath := workspaceFolder + "/" + rel
+				mounts = append(mounts, fmt.Sprintf("%s:%s:ro", hostPath, containerPath))
+			}
+		}
+		if spec.HooksPath != "" && isPathWithin(spec.HooksPath, spec.WorktreeRoot) {
+			if rel, err := filepath.Rel(spec.WorktreeRoot, spec.HooksPath); err == nil && !strings.HasPrefix(rel, "..") {
+				if _, err := os.Lstat(spec.HooksPath); err == nil {
+					mounts = append(mounts, fmt.Sprintf("%s:%s/%s:ro", spec.HooksPath, workspaceFolder, filepath.ToSlash(rel)))
+				}
+			}
+		}
+	}
+
+	if err := ValidateContainerMounts(mounts, spec.GitCommonDir); err != nil {
+		return nil, err
+	}
+
+	limits := sanitizeResourceLimits(spec.Limits)
+	memFlag := fmt.Sprintf("%dm", limits.MemoryMiB)
+	cpuFlag := strconv.FormatFloat(limits.CPUs, 'f', -1, 64)
+	pidsFlag := strconv.FormatInt(limits.PidsLimit, 10)
+	repoHash := shortWorkspaceHash(spec.WorktreeRoot)
+
+	args := []string{
+		"run",
+		"--rm",
+		"--interactive",
+		"--workdir", workspaceFolder,
+		"--label", "manvi.managed=true",
+		"--label", "manvi.posture=container",
+		"--label", "manvi.workspace_hash=" + repoHash,
+		"--memory", memFlag,
+		"--memory-swap", memFlag,
+		"--cpus", cpuFlag,
+		"--pids-limit", pidsFlag,
+		"--cap-drop=ALL",
+		"--security-opt=no-new-privileges:true",
+	}
+
+	switch egress.Mode {
+	case EgressDenyAll:
+		args = append(args, "--network=none")
+	case EgressAllowlist:
+		if goos == "linux" && (kind == RuntimeDocker || kind == RuntimePodman || kind == RuntimeColima || kind == RuntimeOrbstack || kind == RuntimeRancher) {
+			args = append(args, "--add-host=host.docker.internal:host-gateway")
+		}
+	case EgressOpen:
+		// Default bridge network.
+	}
+
+	for _, m := range mounts {
+		args = append(args, "--volume", m)
+	}
+
+	if strings.TrimSpace(envFilePath) != "" {
+		args = append(args, "--env-file", envFilePath)
+	}
+
+	// An image that is not pinned by digest runs only from the local store: a
+	// mutable tag is never resolved against a registry here.
+	if !imageDigestPinned(image) && pullNeverSupported(kind) {
+		args = append(args, "--pull=never")
+	}
+	args = append(args, image)
+	args = append(args, argv...)
+
+	if err := ValidateContainerArgs(args); err != nil {
+		return nil, err
+	}
+	return args, nil
+}
+
+// collectContainerEnv merges sanitized caller env, devcontainer env, and
+// container-routed egress proxy variables into a deduplicated KEY=VALUE slice.
+func collectContainerEnv(baseEnv []string, extraEnv map[string]string, proxyAddr string) []string {
+	ordered := make(map[string]string)
+	for _, entry := range SanitizedSandboxEnv(baseEnv) {
+		k, v, ok := strings.Cut(entry, "=")
+		if !ok || k == "" {
+			continue
+		}
+		ordered[k] = v
+	}
+	for k, v := range extraEnv {
+		if k == "" {
+			continue
+		}
+		if _, exists := ordered[k]; !exists {
+			ordered[k] = v
+		}
+	}
+	if strings.TrimSpace(proxyAddr) != "" {
+		gatewayAddr := strings.Replace(proxyAddr, "127.0.0.1", "host.docker.internal", 1)
+		proxyURL := "http://" + gatewayAddr
+		for _, k := range []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"} {
+			ordered[k] = proxyURL
+		}
+	}
+	keys := make([]string, 0, len(ordered))
+	for k := range ordered {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]string, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, k+"="+ordered[k])
+	}
+	return out
+}
+
+// WrapContainerCommand wraps argv for Tier 2 OCI / devcontainer execution.
+// It probes an available container runtime, evaluates .devcontainer/devcontainer.json
+// when AllowDevcontainer is enabled, writes sanitized env vars to an ephemeral
+// 0600 --env-file, validates all OCI flags and mounts, and returns a WrappedCommand
+// whose Close() deletes the ephemeral --env-file.
+func WrapContainerCommand(ctx context.Context, spec ContainerSpec, argv []string) (*WrappedCommand, error) {
+	if len(argv) == 0 {
+		return nil, errors.New("sandbox: command argv must not be empty")
+	}
+	if strings.TrimSpace(spec.WorktreeRoot) == "" {
+		return nil, errors.New("sandbox: worktree root is required for container isolation")
+	}
+	if realRoot, err := filepath.EvalSymlinks(spec.WorktreeRoot); err == nil {
+		spec.WorktreeRoot = realRoot
+	} else {
+		spec.WorktreeRoot = filepath.Clean(spec.WorktreeRoot)
+	}
+
+	if spec.GitDir == "" && spec.GitCommonDir == "" {
+		homeDir, _ := os.UserHomeDir()
+		if gb, err := ResolveGitBoundary(spec.WorktreeRoot, homeDir); err == nil {
+			spec.GitDir = gb.GitDir
+			spec.GitCommonDir = gb.GitCommonDir
+			spec.HooksPath = gb.HooksPath
+		}
+	}
+
+	var devEnv map[string]string
+	if spec.AllowDevcontainer {
+		res, err := ResolveDevcontainer(spec.WorktreeRoot, spec.AllowDevcontainer, spec.BreakGlassDevcontainer)
+		if err != nil {
+			return nil, err
+		}
+		if res != nil {
+			if spec.Image == "" && res.Image != "" {
+				spec.Image = res.Image
+			}
+			if spec.WorkspaceFolder == "" && res.WorkspaceFolder != "" {
+				spec.WorkspaceFolder = res.WorkspaceFolder
+			}
+			devEnv = res.Env
+		}
+	}
+
+	spec.Image = strings.TrimSpace(spec.Image)
+	if spec.Image == "" {
+		return nil, errNoContainerImage
+	}
+	if err := ValidateContainerImage(spec.Image); err != nil {
+		return nil, err
+	}
+
+	probe, err := ResolveAvailableContainerRuntime(ctx, spec.Runtime)
+	if err != nil {
+		return nil, err
+	}
+	if !imageDigestPinned(spec.Image) {
+		inspectCtx, cancel := context.WithTimeout(ctx, probeCommandTimeout)
+		_, inspectErr, inspectRunErr := containerExecRunner(inspectCtx, probe.Binary, []string{"image", "inspect", spec.Image})
+		cancel()
+		if inspectRunErr != nil {
+			detail := inspectRunErr.Error()
+			if inspectErr != "" {
+				detail = inspectErr
+			}
+			return nil, fmt.Errorf("sandbox: image %q is not digest-pinned and is not present locally (%s); "+
+				"pull it yourself or pin it as NAME@sha256:<digest>", spec.Image, detail)
+		}
+	}
+
+	envEntries := collectContainerEnv(spec.Env, devEnv, spec.ProxyAddr)
+	var envFile *EphemeralEnvFile
+	envFilePath := ""
+	if len(envEntries) > 0 {
+		envFile, err = CreateEphemeralEnvFile("oci", envEntries)
+		if err != nil {
+			return nil, err
+		}
+		envFilePath = envFile.Path
+	}
+
+	runArgs, err := BuildContainerRunArgs(probe.Kind, spec, envFilePath, argv)
+	if err != nil {
+		if envFile != nil {
+			_ = envFile.Close()
+		}
+		return nil, err
+	}
+
+	fullArgv := make([]string, 0, 1+len(runArgs))
+	fullArgv = append(fullArgv, probe.Binary)
+	fullArgv = append(fullArgv, runArgs...)
+
+	return &WrappedCommand{
+		Argv: fullArgv,
+		cleanup: func() error {
+			if envFile != nil {
+				return envFile.Close()
+			}
+			return nil
+		},
+	}, nil
+}

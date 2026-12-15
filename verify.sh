@@ -1480,6 +1480,18 @@ else
   notcovered 'node not on PATH — hardening ledger tag metadata was not checked'
 fi
 
+step "Docs — gap registry matches docs/gaps.md"
+if have node; then
+  node --test scripts/render-gaps.test.mjs scripts/gaps-sync.test.mjs || fail "gap registry unit tests failed"
+  node scripts/render-gaps.mjs --check || fail "docs/gaps.yaml or docs/gaps.md failed validation (run: node scripts/render-gaps.mjs)"
+  # A last_verified past its freshness window prints a warning above and does
+  # not fail: an untouched main must not turn red on a calendar date. The
+  # scheduled gaps-sync workflow reports the same warnings in its summary.
+  printf '    covered: docs/gaps.yaml passes schema, evidence and verify-expected-gaps coverage checks and matches docs/gaps.md (freshness is a warning)\n'
+else
+  notcovered 'node not on PATH — gap registry was not checked'
+fi
+
 # GitHub's dependency graph does not read bun.lock, so Dependabot raises no
 # alert for anything under mermaid or jsdom. bun audit reads the lockfile
 # itself — no install needed — against the GitHub advisory database.
@@ -1645,6 +1657,28 @@ if command -v script >/dev/null; then
   printf '    covered: alternate screen, mouse, bracketed paste and the cursor are all restored on exit\n'
 else
   notcovered 'script(1) not available — TUI terminal restoration is unverified here'
+fi
+
+step "Sandbox — a real stdio MCP server runs under the OS sandbox"
+# The sandbox unit tests replace the wrapper through package seams, so nothing
+# else here shows that a declaration with a sandbox block actually starts and
+# answers under Seatbelt or bubblewrap. This starts the test stub as a stdio MCP
+# server under the real wrapper, lists its tools, and checks that the profile
+# refused a write into .git/hooks while allowing one into the worktree.
+# -sandbox-live turns "wrapper unavailable" from a skip into a failure, so a
+# run that could not start the wrapper is not reported as one that passed.
+case "$(uname -s)" in
+  Darwin) sandbox_wrapper=/usr/bin/sandbox-exec ;;
+  Linux) sandbox_wrapper=/usr/bin/bwrap ;;
+  *) sandbox_wrapper="" ;;
+esac
+if [[ -z "$sandbox_wrapper" ]]; then
+  notcovered "no local OS sandbox on $(uname -s) — a stdio MCP server under containment was not started"
+elif [[ ! -x "$sandbox_wrapper" ]]; then
+  notcovered "$sandbox_wrapper is not installed — a stdio MCP server under containment was not started"
+else
+  (cd manvi && go test -count=1 -run '^TestSandboxLiveStdioServer$' ./mcp/ -args -sandbox-live) \
+    || fail "a stdio MCP server under $sandbox_wrapper"
 fi
 
 # The benchmark is the instrument the paper's numbers come from, and it was
