@@ -20,18 +20,90 @@ var episodeFileRe = regexp.MustCompile(`^(.+)\.rep(\d+)\.json$`)
 type EpisodeRow struct {
 	Task         string         `json:"task"`
 	Rep          int            `json:"rep"`
+	Harness      string         `json:"harness,omitempty"`
 	Seed         *int           `json:"seed"`
 	Passed       bool           `json:"passed"`
 	Finished     bool           `json:"finished"`
+	ExitCode     int            `json:"exit_code,omitempty"`
 	StopReason   string         `json:"stop_reason"`
 	Steps        int            `json:"steps"`
 	ToolCalls    int            `json:"tool_calls"`
 	WallS        float64        `json:"wall_s"`
 	PromptTokens int            `json:"prompt_tokens"`
 	OutputTokens int            `json:"output_tokens"`
+	CostUSD      float64        `json:"cost_usd,omitempty"`
 	ToolErrors   int            `json:"tool_errors"`
 	Errors       []string       `json:"errors,omitempty"`
 	Manvi        ManviTelemetry `json:"manvi"`
+}
+
+// WallSpread summarizes wall-clock latency distribution across samples.
+type WallSpread struct {
+	Min    float64 `json:"min"`
+	Q1     float64 `json:"q1"`
+	Median float64 `json:"median"`
+	Q3     float64 `json:"q3"`
+	Max    float64 `json:"max"`
+	IQR    float64 `json:"iqr"`
+	MinOfN float64 `json:"min_of_n"`
+	Count  int     `json:"count"`
+}
+
+// TaskHarnessStats holds aggregated metrics for one (harness, task) pair across
+// all repeats.
+type TaskHarnessStats struct {
+	Task         string     `json:"task"`
+	N            int        `json:"n"`
+	Passed       int        `json:"passed"`
+	PassRate     float64    `json:"pass_rate"`
+	MinOfNWallS  float64    `json:"min_of_n_wall_s"`
+	WallSpread   WallSpread `json:"wall_spread"`
+	ToolErrors   int        `json:"tool_errors"`
+	PromptTokens int        `json:"prompt_tokens"`
+	OutputTokens int        `json:"output_tokens"`
+	CostUSD      float64    `json:"cost_usd,omitempty"`
+}
+
+// HarnessSummaryStats holds aggregated metrics for one harness across all tasks
+// and repeats in a head-to-head run.
+type HarnessSummaryStats struct {
+	Harness           string                      `json:"harness"`
+	Available         bool                        `json:"available"`
+	Binary            string                      `json:"binary,omitempty"`
+	UnavailableReason string                      `json:"unavailable_reason,omitempty"`
+	N                 int                         `json:"n"`
+	Passed            int                         `json:"passed"`
+	PassRate          float64                     `json:"pass_rate"`
+	MinOfNWallS       float64                     `json:"min_of_n_wall_s"`
+	WallTotalS        float64                     `json:"wall_total_s"`
+	WallSpread        WallSpread                  `json:"wall_spread"`
+	ToolErrors        int                         `json:"tool_errors"`
+	PromptTokens      int                         `json:"prompt_tokens"`
+	OutputTokens      int                         `json:"output_tokens"`
+	CostUSD           float64                     `json:"cost_usd,omitempty"`
+	PerTask           map[string]TaskHarnessStats `json:"per_task,omitempty"`
+}
+
+// RoundOrder records the interleaved execution order of harnesses for one
+// (task, rep) round.
+type RoundOrder struct {
+	Task  string   `json:"task"`
+	Rep   int      `json:"rep"`
+	Order []string `json:"order"`
+}
+
+// HeadToHeadReport is the complete cross-harness benchmark comparison payload
+// written to summary.json (as additive fields) and rendered to report.md.
+type HeadToHeadReport struct {
+	Tag             string                `json:"tag"`
+	ScheduleMode    string                `json:"schedule_mode"`
+	Seed            int64                 `json:"seed"`
+	Repeat          int                   `json:"repeat"`
+	Tasks           []string              `json:"tasks"`
+	ActiveHarnesses []string              `json:"active_harnesses"`
+	Unavailable     []HarnessSummaryStats `json:"unavailable_harnesses,omitempty"`
+	Harnesses       []HarnessSummaryStats `json:"harnesses"`
+	ExecutionOrder  []RoundOrder          `json:"execution_order,omitempty"`
 }
 
 // EpisodePayload is the JSON object written to {task}.rep{n}.json.
@@ -193,15 +265,24 @@ func BuildSummary(
 	passed := 0
 	wallTotal := 0.0
 	outTokens := 0
+	toolErrors := 0
 	repSet := map[int]bool{}
+	walls := make([]float64, 0, n)
 	for _, r := range rows {
 		if b, _ := r["passed"].(bool); b {
 			passed++
 		}
-		wallTotal += asFloat(r["wall_s"])
+		w := asFloat(r["wall_s"])
+		wallTotal += w
+		walls = append(walls, w)
 		outTokens += asInt(r["output_tokens"])
+		toolErrors += asInt(r["tool_errors"])
 		repSet[asInt(r["rep"])] = true
 	}
+
+	perTask := computePerTaskStats(rows)
+	wallSpread := ComputeWallSpread(walls)
+	minOfNWallS := meanTaskMinOfN(perTask)
 
 	reps := make([]int, 0, len(repSet))
 	for rep := range repSet {
@@ -219,18 +300,22 @@ func BuildSummary(
 	}
 
 	summary := map[string]any{
-		"model":         model,
-		"config":        cfg,
-		"n":             n,
-		"passed":        passed,
-		"pass_rate":     passRate,
-		"wall_s":        round1(wallTotal),
-		"output_tokens": outTokens,
-		"seed_base":     unanimousRunField(cell, "seed_base"),
-		"repeat":        unanimousRunField(cell, "repeat"),
-		"rep_offset":    unanimousRunField(cell, "rep_offset"),
-		"reps":          repBounds,
-		"protocol":      proto,
+		"model":           model,
+		"config":          cfg,
+		"n":               n,
+		"passed":          passed,
+		"pass_rate":       passRate,
+		"wall_s":          round1(wallTotal),
+		"min_of_n_wall_s": minOfNWallS,
+		"wall_spread":     wallSpread,
+		"tool_errors":     toolErrors,
+		"output_tokens":   outTokens,
+		"per_task":        perTask,
+		"seed_base":       unanimousRunField(cell, "seed_base"),
+		"repeat":          unanimousRunField(cell, "repeat"),
+		"rep_offset":      unanimousRunField(cell, "rep_offset"),
+		"reps":            repBounds,
+		"protocol":        proto,
 		"derived_from": map[string]any{
 			"episodes": n,
 			"runs":     groupRuns(cell),
@@ -406,6 +491,254 @@ func groupRuns(cell []episodeEntry) []map[string]any {
 
 func round1(v float64) float64 {
 	return math.Round(v*10) / 10
+}
+
+func round2(v float64) float64 {
+	return math.Round(v*100) / 100
+}
+
+// ComputeWallSpread computes min, Q1, median, Q3, max, IQR (Q3-Q1), and
+// min-of-N over a slice of wall-clock durations (in seconds).
+func ComputeWallSpread(samples []float64) WallSpread {
+	if len(samples) == 0 {
+		return WallSpread{}
+	}
+	sorted := append([]float64(nil), samples...)
+	sort.Float64s(sorted)
+	q1 := percentile(sorted, 0.25)
+	med := percentile(sorted, 0.50)
+	q3 := percentile(sorted, 0.75)
+	return WallSpread{
+		Min:    round2(sorted[0]),
+		Q1:     round2(q1),
+		Median: round2(med),
+		Q3:     round2(q3),
+		Max:    round2(sorted[len(sorted)-1]),
+		IQR:    round2(q3 - q1),
+		MinOfN: round2(sorted[0]),
+		Count:  len(sorted),
+	}
+}
+
+func percentile(sorted []float64, p float64) float64 {
+	n := len(sorted)
+	if n == 0 {
+		return 0
+	}
+	if n == 1 {
+		return sorted[0]
+	}
+	idx := p * float64(n-1)
+	lo := int(math.Floor(idx))
+	hi := int(math.Ceil(idx))
+	if lo == hi {
+		return sorted[lo]
+	}
+	frac := idx - float64(lo)
+	return sorted[lo]*(1-frac) + sorted[hi]*frac
+}
+
+func computePerTaskStats(rows []map[string]any) map[string]TaskHarnessStats {
+	byTask := map[string][]map[string]any{}
+	for _, r := range rows {
+		task := asString(r["task"])
+		byTask[task] = append(byTask[task], r)
+	}
+	out := make(map[string]TaskHarnessStats, len(byTask))
+	for task, taskRows := range byTask {
+		passed := 0
+		toolErrors := 0
+		promptTok := 0
+		outTok := 0
+		costUSD := 0.0
+		walls := make([]float64, 0, len(taskRows))
+		for _, r := range taskRows {
+			if b, _ := r["passed"].(bool); b {
+				passed++
+			}
+			walls = append(walls, asFloat(r["wall_s"]))
+			toolErrors += asInt(r["tool_errors"])
+			promptTok += asInt(r["prompt_tokens"])
+			outTok += asInt(r["output_tokens"])
+			costUSD += asFloat(r["cost_usd"])
+		}
+		spread := ComputeWallSpread(walls)
+		passRate := 0.0
+		if len(taskRows) > 0 {
+			passRate = round1(100.0 * float64(passed) / float64(len(taskRows)))
+		}
+		out[task] = TaskHarnessStats{
+			Task:         task,
+			N:            len(taskRows),
+			Passed:       passed,
+			PassRate:     passRate,
+			MinOfNWallS:  spread.MinOfN,
+			WallSpread:   spread,
+			ToolErrors:   toolErrors,
+			PromptTokens: promptTok,
+			OutputTokens: outTok,
+			CostUSD:      math.Round(costUSD*10000) / 10000,
+		}
+	}
+	return out
+}
+
+func meanTaskMinOfN(perTask map[string]TaskHarnessStats) float64 {
+	if len(perTask) == 0 {
+		return 0
+	}
+	sum := 0.0
+	for _, st := range perTask {
+		sum += st.MinOfNWallS
+	}
+	return round2(sum / float64(len(perTask)))
+}
+
+// ComputeHarnessStats builds HarnessSummaryStats for one harness from its
+// episode rows.
+func ComputeHarnessStats(harness, binary string, rows []map[string]any) HarnessSummaryStats {
+	perTask := computePerTaskStats(rows)
+	passed := 0
+	wallTotal := 0.0
+	toolErrors := 0
+	promptTok := 0
+	outTok := 0
+	costUSD := 0.0
+	walls := make([]float64, 0, len(rows))
+	for _, r := range rows {
+		if b, _ := r["passed"].(bool); b {
+			passed++
+		}
+		w := asFloat(r["wall_s"])
+		wallTotal += w
+		walls = append(walls, w)
+		toolErrors += asInt(r["tool_errors"])
+		promptTok += asInt(r["prompt_tokens"])
+		outTok += asInt(r["output_tokens"])
+		costUSD += asFloat(r["cost_usd"])
+	}
+	passRate := 0.0
+	if len(rows) > 0 {
+		passRate = round1(100.0 * float64(passed) / float64(len(rows)))
+	}
+	return HarnessSummaryStats{
+		Harness:      harness,
+		Available:    true,
+		Binary:       binary,
+		N:            len(rows),
+		Passed:       passed,
+		PassRate:     passRate,
+		MinOfNWallS:  meanTaskMinOfN(perTask),
+		WallTotalS:   round1(wallTotal),
+		WallSpread:   ComputeWallSpread(walls),
+		ToolErrors:   toolErrors,
+		PromptTokens: promptTok,
+		OutputTokens: outTok,
+		CostUSD:      math.Round(costUSD*10000) / 10000,
+		PerTask:      perTask,
+	}
+}
+
+// RenderHeadToHeadMarkdown formats a HeadToHeadReport as a reproducible
+// Markdown comparison report with summary and per-task tables.
+func RenderHeadToHeadMarkdown(report HeadToHeadReport) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "# ManviBench Head-to-Head Report (%s)\n\n", report.Tag)
+	fmt.Fprintf(&b, "- **Schedule**: `%s` (seed=%d, repeat=%d)\n", report.ScheduleMode, report.Seed, report.Repeat)
+	fmt.Fprintf(&b, "- **Tasks**: %s\n", strings.Join(report.Tasks, ", "))
+	fmt.Fprintf(&b, "- **Active harnesses**: %s\n\n", strings.Join(report.ActiveHarnesses, ", "))
+
+	b.WriteString("## Harness Summary\n\n")
+	b.WriteString("| Harness | Status | Passed | Pass Rate | Min-of-N (s) | Wall Min / Med / Max (s) | IQR (s) | Tool Errors | Cost ($) |\n")
+	b.WriteString("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n")
+	for _, h := range report.Harnesses {
+		if !h.Available {
+			fmt.Fprintf(&b, "| %s | unavailable (%s) | - | - | - | - | - | - | - |\n",
+				h.Harness, h.UnavailableReason)
+			continue
+		}
+		fmt.Fprintf(&b, "| %s | ok | %d/%d | %.1f%% | %.2f | %.2f / %.2f / %.2f | %.2f | %d | %.4f |\n",
+			h.Harness, h.Passed, h.N, h.PassRate, h.MinOfNWallS,
+			h.WallSpread.Min, h.WallSpread.Median, h.WallSpread.Max, h.WallSpread.IQR,
+			h.ToolErrors, h.CostUSD)
+	}
+
+	if len(report.Tasks) > 0 {
+		b.WriteString("\n## Per-Task Breakdown\n\n")
+		b.WriteString("| Task | Harness | Passed | Pass Rate | Min-of-N (s) | Median (s) | Max (s) | IQR (s) | Tool Errors |\n")
+		b.WriteString("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n")
+		for _, taskName := range report.Tasks {
+			for _, h := range report.Harnesses {
+				if !h.Available {
+					continue
+				}
+				ts, ok := h.PerTask[taskName]
+				if !ok {
+					continue
+				}
+				fmt.Fprintf(&b, "| %s | %s | %d/%d | %.1f%% | %.2f | %.2f | %.2f | %.2f | %d |\n",
+					taskName, h.Harness, ts.Passed, ts.N, ts.PassRate,
+					ts.MinOfNWallS, ts.WallSpread.Median, ts.WallSpread.Max, ts.WallSpread.IQR,
+					ts.ToolErrors)
+			}
+		}
+	}
+
+	if len(report.Unavailable) > 0 {
+		b.WriteString("\n## Unavailable Harnesses\n\n")
+		for _, u := range report.Unavailable {
+			fmt.Fprintf(&b, "- `%s`: %s\n", u.Harness, u.UnavailableReason)
+		}
+	}
+
+	if len(report.ExecutionOrder) > 0 {
+		b.WriteString("\n## Interleaved Execution Order\n\n")
+		for _, r := range report.ExecutionOrder {
+			fmt.Fprintf(&b, "- `%s` rep %d: %s\n", r.Task, r.Rep, strings.Join(r.Order, " -> "))
+		}
+	}
+
+	return b.String()
+}
+
+// WriteHeadToHeadReport atomically writes report.md into outdir.
+func WriteHeadToHeadReport(outdir string, report HeadToHeadReport) (string, error) {
+	path := filepath.Join(outdir, "report.md")
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	dir := filepath.Dir(absPath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	tmp, err := os.CreateTemp(dir, ".tmp-report-*.md")
+	if err != nil {
+		return "", err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.WriteString(RenderHeadToHeadMarkdown(report)); err != nil {
+		_ = tmp.Close()
+		return "", err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return "", err
+	}
+	if err := tmp.Close(); err != nil {
+		return "", err
+	}
+	if err := os.Rename(tmpName, absPath); err != nil {
+		return "", err
+	}
+	cleanup = false
+	return path, nil
 }
 
 func asFloat(v any) float64 {

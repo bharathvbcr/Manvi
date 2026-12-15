@@ -31,6 +31,7 @@ func runCLI(args []string) error {
 	var (
 		benchRoot        string
 		tasksDir         string
+		manifestPath     string
 		resultsDir       string
 		workDir          string
 		provider         string
@@ -38,6 +39,10 @@ func runCLI(args []string) error {
 		configName       string
 		tag              string
 		tasksCSV         string
+		harnessesCSV     string
+		manviCLI         bool
+		scheduleMode     string
+		scheduleSeed     int64
 		repeat           int
 		repOffset        int
 		maxSteps         int
@@ -53,6 +58,7 @@ func runCLI(args []string) error {
 	)
 	fs.StringVar(&benchRoot, "bench-root", defaultBenchRoot(), "Path to the bench/ directory")
 	fs.StringVar(&tasksDir, "tasks-dir", "", "Path to bench/tasks/ (default: <bench-root>/tasks)")
+	fs.StringVar(&manifestPath, "manifest", "", "Path to a pinned public-repo task manifest JSON")
 	fs.StringVar(&resultsDir, "results-dir", "", "Path to bench/results/ (default: <bench-root>/results)")
 	fs.StringVar(&workDir, "work-dir", "", "Working directory for episode sandboxes")
 	fs.StringVar(&provider, "provider", "", "LLM provider adapter (anthropic, gemini, xai, local, labs, bedrock)")
@@ -60,6 +66,10 @@ func runCLI(args []string) error {
 	fs.StringVar(&configName, "config", "manvi", "Benchmark cell config name")
 	fs.StringVar(&tag, "tag", "", "Benchmark cell tag (default: UTC timestamp)")
 	fs.StringVar(&tasksCSV, "tasks", "", "Comma-separated subset of task names (default: all 19 tasks)")
+	fs.StringVar(&harnessesCSV, "harnesses", "manvi", "Comma-separated harness drivers to run (manvi,manvi-cli,claude,codex,opencode,aider,pi)")
+	fs.BoolVar(&manviCLI, "manvi-cli", false, "Include or run Manvi in CLI subprocess mode (manvi-cli)")
+	fs.StringVar(&scheduleMode, "schedule", "rotate", "Interleaved round ordering: rotate or shuffle")
+	fs.Int64Var(&scheduleSeed, "seed", 0, "Deterministic seed for --schedule=shuffle")
 	fs.IntVar(&repeat, "repeat", 1, "Number of repeats per task")
 	fs.IntVar(&repOffset, "rep-offset", 0, "Starting repeat index")
 	fs.IntVar(&maxSteps, "max-steps", 0, "Maximum agent steps per episode (0 uses harness default)")
@@ -101,12 +111,22 @@ func runCLI(args []string) error {
 		}
 	}
 
+	var harnessNames []string
+	if strings.TrimSpace(harnessesCSV) != "" {
+		for _, part := range strings.Split(harnessesCSV, ",") {
+			if h := strings.TrimSpace(part); h != "" {
+				harnessNames = append(harnessNames, h)
+			}
+		}
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	res, err := Run(ctx, RunnerConfig{
 		BenchRoot:        benchRoot,
 		TasksDir:         tasksDir,
+		ManifestPath:     manifestPath,
 		ResultsDir:       resultsDir,
 		WorkDir:          workDir,
 		Provider:         provider,
@@ -114,6 +134,10 @@ func runCLI(args []string) error {
 		ConfigName:       configName,
 		Tag:              tag,
 		Tasks:            taskNames,
+		Harnesses:        harnessNames,
+		ManviCLI:         manviCLI,
+		ScheduleMode:     scheduleMode,
+		ScheduleSeed:     scheduleSeed,
 		Repeat:           repeat,
 		RepOffset:        repOffset,
 		MaxSteps:         maxSteps,
@@ -147,6 +171,9 @@ func runCLI(args []string) error {
 	_, _ = fmt.Fprintf(os.Stdout, "[manvibench] cell %v/%v passed (%v%%)  written=%d kept=%d  -> %s\n",
 		res.Summary["passed"], res.Summary["n"], res.Summary["pass_rate"],
 		res.EpisodesWritten, res.EpisodesKept, res.OutDir)
+	if res.ReportPath != "" {
+		_, _ = fmt.Fprintf(os.Stdout, "[manvibench] head-to-head report -> %s\n", res.ReportPath)
+	}
 	return nil
 }
 
