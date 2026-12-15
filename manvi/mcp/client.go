@@ -64,11 +64,12 @@ type ServerConfig struct {
 	Env     map[string]string `json:"env,omitempty"`
 	Cwd     string            `json:"cwd,omitempty"`
 	// Timeout is the upper bound on how long any call to this server may wait,
-	// even when the caller context carries a longer deadline. It is bounded to
-	// [0, maxTimeoutSeconds] seconds and covered by the authorization
-	// fingerprint when non-zero. It decodes as a time.Duration (nanoseconds),
-	// so `"timeout": 30` is thirty nanoseconds; TimeoutSeconds is the
-	// whole-second field.
+	// even when the caller context carries a longer deadline. It decodes as a
+	// time.Duration (nanoseconds), so `"timeout": 30` is thirty nanoseconds; a
+	// declaration read from a file that sets it is therefore refused and pointed
+	// at TimeoutSeconds. Only a program declaration may set it, bounded to
+	// [0, maxTimeoutSeconds] seconds; it is covered by the authorization
+	// fingerprint when non-zero.
 	Timeout time.Duration `json:"timeout,omitempty"`
 	// TimeoutSeconds is Timeout in whole seconds, bounded by maxTimeoutSeconds
 	// and covered by the authorization fingerprint. It applies when Timeout is

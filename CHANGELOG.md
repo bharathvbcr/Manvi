@@ -36,6 +36,9 @@ under **Unreleased** in the same commit as the code.
   - Migration: Hosts that relied on `allowed_commands` to authorise `gh pr merge` / `gh pr close` through `policy.check.command` must run those outside the gate: no Manvi path carries the signed approval ticket DevCouncil now requires.
   - Migration: Agents and scripts that committed with `--no-verify` or through `commit-tree` + `update-ref` inside `devcouncil_exec_command` are now refused before the shell runs.
   - Migration: Re-vendor `contracts/serve.ops.schema.json` into Waylode and run `check:schema-parity`.
+- [waylode, jarvis, cli, serve] An MCP server declaration read from a file (`.devcouncil/mcp.json`, `./mcp.json`, `./.mcp.json`, or an on-disk plugin manifest) that sets the legacy `timeout` field is now refused at load. `timeout` decodes as nanoseconds, so `"timeout": 30` meant thirty nanoseconds; the refusal names `timeout_seconds`. Declarations made through the Go API may still set `Timeout`, bounded to 0-3600 s and covered by the authorization fingerprint. (#494)
+  - Migration: Replace `"timeout": N` with `"timeout_seconds": S` (whole seconds, 0 to 3600) in every MCP declaration file.
+  - Migration: Authorize the server again: a non-zero `timeout_seconds` is covered by the fingerprint, so the edited declaration has a new fingerprint, which the refusal prints.
 
 ### Migration
 

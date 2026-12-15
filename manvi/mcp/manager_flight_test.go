@@ -229,9 +229,46 @@ func TestStartupTimeoutSecondsValidationAndFingerprint(t *testing.T) {
 func TestTimeoutDurationValidationFingerprintAndReapproval(t *testing.T) {
 	maxDur := time.Duration(maxTimeoutSeconds) * time.Second
 
-	t.Run("validation bounds", func(t *testing.T) {
+	t.Run("a file-decoded declaration may not set the legacy timeout at all", func(t *testing.T) {
 		m := NewManager(t.TempDir())
+		cases := []struct {
+			name    string
+			timeout time.Duration
+		}{
+			{name: "neg-ns", timeout: -1},
+			{name: "thirty-ns", timeout: 30},
+			{name: "subsecond", timeout: 50 * time.Millisecond},
+			{name: "exact-max", timeout: maxDur},
+			{name: "over-by-1ns", timeout: maxDur + time.Nanosecond},
+		}
+		for _, tc := range cases {
+			err := m.register(ServerConfig{
+				Name:    tc.name,
+				Command: "echo",
+				Timeout: tc.timeout,
+			}, OriginWorkspace, "mcp.json")
+			if err == nil {
+				t.Fatalf("%s (timeout=%s) was accepted from a declaration file", tc.name, tc.timeout)
+			}
+			for _, want := range []string{tc.name, "legacy", "timeout_seconds", strconv.Itoa(maxTimeoutSeconds)} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("%s error %q does not mention %q", tc.name, err.Error(), want)
+				}
+			}
+		}
+		if got := len(m.Skipped()); got != len(cases) {
+			t.Fatalf("Skipped() has %d entries, want %d: %+v", got, len(cases), m.Skipped())
+		}
+		if names := m.ServerNames(); len(names) != 0 {
+			t.Fatalf("refused declarations were registered: %v", names)
+		}
+		if err := m.register(ServerConfig{Name: "zero", Command: "echo"}, OriginWorkspace, "mcp.json"); err != nil {
+			t.Fatalf("a declaration that leaves timeout unset was refused: %v", err)
+		}
+	})
 
+	t.Run("a program declaration keeps the [0, max] bound", func(t *testing.T) {
+		m := NewManager(t.TempDir())
 		for _, tc := range []struct {
 			name    string
 			timeout time.Duration
@@ -241,11 +278,7 @@ func TestTimeoutDurationValidationFingerprintAndReapproval(t *testing.T) {
 			{name: "over-by-1ns", timeout: maxDur + time.Nanosecond},
 			{name: "over-by-1s", timeout: maxDur + time.Second},
 		} {
-			err := m.register(ServerConfig{
-				Name:    tc.name,
-				Command: "echo",
-				Timeout: tc.timeout,
-			}, OriginWorkspace, "mcp.json")
+			err := m.RegisterServer(ServerConfig{Name: tc.name, Command: "echo", Timeout: tc.timeout})
 			if err == nil {
 				t.Fatalf("%s (timeout=%s) was accepted", tc.name, tc.timeout)
 			}
@@ -255,10 +288,6 @@ func TestTimeoutDurationValidationFingerprintAndReapproval(t *testing.T) {
 				}
 			}
 		}
-		if got := len(m.Skipped()); got != 4 {
-			t.Fatalf("Skipped() has %d entries, want 4: %+v", got, m.Skipped())
-		}
-
 		for _, tc := range []struct {
 			name    string
 			timeout time.Duration
@@ -267,11 +296,7 @@ func TestTimeoutDurationValidationFingerprintAndReapproval(t *testing.T) {
 			{name: "subsecond", timeout: 50 * time.Millisecond},
 			{name: "exact-max", timeout: maxDur},
 		} {
-			if err := m.RegisterServer(ServerConfig{
-				Name:    tc.name,
-				Command: "echo",
-				Timeout: tc.timeout,
-			}); err != nil {
+			if err := m.RegisterServer(ServerConfig{Name: tc.name, Command: "echo", Timeout: tc.timeout}); err != nil {
 				t.Fatalf("%s (timeout=%s) was rejected: %v", tc.name, tc.timeout, err)
 			}
 		}
@@ -287,16 +312,11 @@ func TestTimeoutDurationValidationFingerprintAndReapproval(t *testing.T) {
 		if Fingerprint(base) != legacyFingerprint(base) {
 			t.Fatal("omitting Timeout changed the legacy fingerprint baseline")
 		}
-
 		withTimeout := base
 		withTimeout.Timeout = 50 * time.Millisecond
 		if Fingerprint(base) == Fingerprint(withTimeout) {
 			t.Fatal("non-zero Timeout did not change the authorization fingerprint")
 		}
-		if legacyFingerprint(withTimeout) != legacyFingerprint(base) {
-			t.Fatal("legacyFingerprint must ignore Timeout so prior approvals trigger authChanged")
-		}
-
 		withOtherTimeout := base
 		withOtherTimeout.Timeout = maxDur
 		if Fingerprint(withTimeout) == Fingerprint(withOtherTimeout) {
@@ -304,44 +324,26 @@ func TestTimeoutDurationValidationFingerprintAndReapproval(t *testing.T) {
 		}
 	})
 
-	t.Run("authChanged re-approval when timeout is set", func(t *testing.T) {
-		cfg := ServerConfig{
-			Name:    "legacy-timeout",
-			Command: "echo",
-			Timeout: 30 * time.Second,
-		}
-		old := legacyFingerprint(cfg)
-		cur := Fingerprint(cfg)
-		if old == cur {
-			t.Fatal("expected legacy and current fingerprints to differ when Timeout is set")
-		}
-
+	t.Run("an earlier approval does not let a legacy timeout load", func(t *testing.T) {
+		cfg := ServerConfig{Name: "legacy-timeout", Command: "echo", Timeout: 30 * time.Second}
 		for name, approve := range map[string]func(t *testing.T){
 			"in the environment": func(t *testing.T) {
 				isolateTrust(t)
-				t.Setenv(TrustListEnv, old)
+				t.Setenv(TrustListEnv, legacyFingerprint(cfg)+","+Fingerprint(cfg))
 			},
 			"in the trust file": func(t *testing.T) {
-				writeTrust(t, isolateTrust(t), old)
+				writeTrust(t, isolateTrust(t), legacyFingerprint(cfg), Fingerprint(cfg))
 			},
 		} {
 			t.Run(name, func(t *testing.T) {
 				approve(t)
 				m := NewManager(t.TempDir())
-				if err := m.register(cfg, OriginWorkspace, "mcp.json"); err != nil {
-					t.Fatal(err)
-				}
-				err := m.authorize(mustConfig(t, m, cfg.Name))
+				err := m.register(cfg, OriginWorkspace, "mcp.json")
 				if err == nil {
-					t.Fatal("declaration authorized only under legacyFingerprint was accepted")
+					t.Fatal("an approved declaration that sets the legacy timeout was registered")
 				}
-				if strings.Contains(err.Error(), "no operator has authorized it") {
-					t.Errorf("expected authChanged prompt, got never-authorized error: %v", err)
-				}
-				for _, want := range []string{"fingerprint rule", "timeout,", old, "approving again", cur} {
-					if !strings.Contains(err.Error(), want) {
-						t.Errorf("refusal does not contain %q: %v", want, err)
-					}
+				if !strings.Contains(err.Error(), "timeout_seconds") {
+					t.Errorf("refusal does not name timeout_seconds: %v", err)
 				}
 			})
 		}

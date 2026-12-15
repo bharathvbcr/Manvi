@@ -723,6 +723,21 @@ repository. What a fingerprint cannot establish is that the program named by the
 command still contains what it contained when you read it: `node server.js`
 fingerprints the same however `server.js` changes.
 
+**Call ceiling: `timeout_seconds`, not `timeout`.** A declaration sets how long
+any call to its server may wait with `timeout_seconds` (whole seconds, 0 to
+3600; 0 means the default). The legacy `timeout` field decodes as a Go
+`time.Duration`, so `"timeout": 30` meant thirty *nanoseconds*. **Breaking:** a
+declaration read from a file (`.devcouncil/mcp.json`, `./mcp.json`,
+`./.mcp.json`, or an on-disk plugin manifest) that sets a non-zero `timeout` is
+now refused at load, with a reason naming `timeout_seconds`, and the server does
+not start. To migrate, replace `"timeout": N` with `"timeout_seconds": S` where
+`S` is the ceiling you meant in seconds. That edit changes the declaration's
+fingerprint (non-zero `timeout_seconds` is covered by it), so the server needs
+one fresh authorization: the refusal prints the new fingerprint. There is no path
+on which a declaration using `timeout` keeps loading. Only a declaration made by
+the embedding program through the Go API may still set `Timeout`, bounded to
+the same 0–3600 s, and a non-zero value is covered by the fingerprint.
+
 **Where authorizations live:**
 
 | Location | Notes |
