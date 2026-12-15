@@ -29,6 +29,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -140,6 +141,14 @@ type Options struct {
 	// the bound. It is a time-to-first-byte limit and never cuts off a stream
 	// that is already flowing.
 	HeaderTimeout time.Duration
+	// ProbeRuntimeContext, when set, queries the backend for the active runtime
+	// context window of model. Nil disables custom probing.
+	ProbeRuntimeContext func(ctx context.Context, model string) (int, bool)
+	// EnableRuntimeContextProbe enables built-in short-timeout probing of local
+	// OpenAI-compatible runtime metadata endpoints (/props, /health, /models)
+	// when ProbeRuntimeContext is nil. Off by default so hosted providers with
+	// static catalogues never issue probe requests.
+	EnableRuntimeContextProbe bool
 
 	// stallClock drives the stall watchdog. Unexported because production has
 	// exactly one clock and a nil value is it; the seam exists so a test can
@@ -231,6 +240,148 @@ func (a *Adapter) BaseURL() string { return a.opts.BaseURL }
 // Client exposes the underlying transport so a provider can add endpoints this
 // package does not model, such as model discovery.
 func (a *Adapter) Client() *transport.Client { return a.client }
+
+const (
+	defaultRuntimeProbeTimeout = 1500 * time.Millisecond
+	maxRuntimeProbeBytes       = 1 << 20
+	maxPlausibleRuntimeWindow  = 1 << 24
+)
+
+// ProbeRuntimeContext queries the server for the active runtime context window
+// of model when runtime probing is enabled on Options. It honours ctx's
+// deadline (applying a strict short timeout if ctx has none) and degrades
+// silently to (0, false) when the server does not expose runtime metadata.
+func (a *Adapter) ProbeRuntimeContext(ctx context.Context, model string) (int, bool) {
+	if a == nil || strings.TrimSpace(model) == "" {
+		return 0, false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, defaultRuntimeProbeTimeout)
+		defer cancel()
+	}
+	if a.opts.ProbeRuntimeContext != nil {
+		n, ok := a.opts.ProbeRuntimeContext(ctx, model)
+		if ok && n > 0 && n <= maxPlausibleRuntimeWindow {
+			return n, true
+		}
+		return 0, false
+	}
+	if !a.opts.EnableRuntimeContextProbe {
+		return 0, false
+	}
+	return a.probeLocalMetadata(ctx, model)
+}
+
+func (a *Adapter) probeLocalMetadata(ctx context.Context, model string) (int, bool) {
+	base := strings.TrimRight(a.opts.BaseURL, "/")
+	root := strings.TrimSuffix(base, "/v1")
+
+	if root != "" {
+		if n, ok := a.probeLlamaProps(ctx, root+"/props"); ok {
+			return n, true
+		}
+		if ctx.Err() != nil {
+			return 0, false
+		}
+		if n, ok := a.probeMLXHealth(ctx, root+"/health", model); ok {
+			return n, true
+		}
+		if ctx.Err() != nil {
+			return 0, false
+		}
+	}
+	if base != "" {
+		if n, ok := a.probeModelsWindow(ctx, base+ModelsPath, model); ok {
+			return n, true
+		}
+	}
+	return 0, false
+}
+
+func (a *Adapter) readProbeJSON(ctx context.Context, url string, dst any) bool {
+	resp, err := a.client.Probe(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxRuntimeProbeBytes))
+	if err != nil {
+		return false
+	}
+	return json.Unmarshal(body, dst) == nil
+}
+
+func (a *Adapter) probeLlamaProps(ctx context.Context, url string) (int, bool) {
+	var props struct {
+		DefaultGenerationSettings struct {
+			NCtx int `json:"n_ctx"`
+		} `json:"default_generation_settings"`
+		NCtx int `json:"n_ctx"`
+	}
+	if !a.readProbeJSON(ctx, url, &props) {
+		return 0, false
+	}
+	n := props.DefaultGenerationSettings.NCtx
+	if n <= 0 {
+		n = props.NCtx
+	}
+	if n <= 0 || n > maxPlausibleRuntimeWindow {
+		return 0, false
+	}
+	return n, true
+}
+
+func (a *Adapter) probeMLXHealth(ctx context.Context, url, model string) (int, bool) {
+	var health struct {
+		LoadedModel           string `json:"loaded_model"`
+		EffectiveContextLimit int    `json:"effective_context_limit"`
+		LoadedContextSize     int    `json:"loaded_context_size"`
+	}
+	if !a.readProbeJSON(ctx, url, &health) {
+		return 0, false
+	}
+	if health.LoadedModel != "" && health.LoadedModel != model {
+		return 0, false
+	}
+	n := health.EffectiveContextLimit
+	if n <= 0 {
+		n = health.LoadedContextSize
+	}
+	if n <= 0 || n > maxPlausibleRuntimeWindow {
+		return 0, false
+	}
+	return n, true
+}
+
+func (a *Adapter) probeModelsWindow(ctx context.Context, url, model string) (int, bool) {
+	var list struct {
+		Data []struct {
+			ID            string `json:"id"`
+			MaxModelLen   int    `json:"max_model_len"`
+			ContextLength int    `json:"context_length"`
+		} `json:"data"`
+	}
+	if !a.readProbeJSON(ctx, url, &list) {
+		return 0, false
+	}
+	for _, entry := range list.Data {
+		if entry.ID != model {
+			continue
+		}
+		n := entry.MaxModelLen
+		if n <= 0 {
+			n = entry.ContextLength
+		}
+		if n > 0 && n <= maxPlausibleRuntimeWindow {
+			return n, true
+		}
+	}
+	return 0, false
+}
 
 type wireRequest struct {
 	Model         string        `json:"model"`

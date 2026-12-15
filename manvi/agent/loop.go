@@ -34,6 +34,7 @@ import (
 	"os"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
@@ -320,6 +321,10 @@ type Config struct {
 	MaxSteps int
 	// MaxTokens is passed through to the provider.
 	MaxTokens int
+	// ContextWindowOverride, when positive, explicitly sets the effective
+	// runtime context window for this loop and refreshes any stale persisted
+	// ceiling in session.Log for (Provider, Model).
+	ContextWindowOverride int
 	// ReadOnly offers only non-mutating tools, for search agents.
 	ReadOnly bool
 	// CoreToolsOnly omits tools marked Extended — task lifecycle, code graph,
@@ -469,6 +474,14 @@ type Loop struct {
 	// reports, so the budget converges on the tokenizer's answer instead of a
 	// heuristic's.
 	calib Calibrator
+	// effectiveWindow is a discovered or overridden runtime context ceiling for
+	// (cfg.Provider, cfg.Model), kept separate from calib.ratio so successful
+	// steps calling calib.Observe never decay a learned runtime window limit.
+	effectiveWindow int
+	// effectiveWindowAuthoritative is true when effectiveWindow came from a
+	// fresh server capability probe or explicit operator override, allowing it
+	// to raise the budget above a stale persisted ceiling or fallback default.
+	effectiveWindowAuthoritative bool
 	// lastEstimate is what the harness thought the request it just sent would
 	// cost, held so the server's reply can be compared against it.
 	lastEstimate int
@@ -584,6 +597,7 @@ func NewLoop(cfg Config, b *bus.Bus, log *session.Log, registry *tools.Registry)
 		repoPath:         repoPath,
 	}
 
+	var persistedWindow int
 	if log != nil {
 		samples, err := log.CalibrationSamples(cfg.Provider.Name(), cfg.Model)
 		if err != nil {
@@ -591,6 +605,48 @@ func NewLoop(cfg Config, b *bus.Bus, log *session.Log, registry *tools.Registry)
 		}
 		for _, sample := range samples {
 			l.calib.Observe(sample.Estimated, sample.Actual)
+		}
+		discovered, ok, err := log.EffectiveContextWindow(cfg.Provider.Name(), cfg.Model)
+		if err != nil {
+			return nil, fmt.Errorf("agent: reading effective context window: %w", err)
+		}
+		if ok && discovered.ContextWindow > 0 {
+			persistedWindow = discovered.ContextWindow
+			l.effectiveWindow = discovered.ContextWindow
+			l.effectiveWindowAuthoritative = discovered.Source == "probe" || discovered.Source == "override"
+		}
+	}
+
+	if cfg.ContextWindowOverride > 0 {
+		l.effectiveWindow = cfg.ContextWindowOverride
+		l.effectiveWindowAuthoritative = true
+		if log != nil && cfg.ContextWindowOverride != persistedWindow {
+			if _, err := l.appendEvent(session.ContextWindowDiscovered, session.ContextWindowData{
+				Provider:      cfg.Provider.Name(),
+				Model:         cfg.Model,
+				ContextWindow: cfg.ContextWindowOverride,
+				Source:        "override",
+			}); err != nil {
+				return nil, fmt.Errorf("agent: recording context window override: %w", err)
+			}
+		}
+	} else if prober, ok := cfg.Provider.(llm.RuntimeContextProber); ok {
+		probeCtx, cancel := context.WithTimeout(context.Background(), runtimeContextProbeTimeout)
+		probedWindow, probed := prober.ProbeRuntimeContext(probeCtx, cfg.Model)
+		cancel()
+		if probed && probedWindow > 0 {
+			l.effectiveWindow = probedWindow
+			l.effectiveWindowAuthoritative = true
+			if log != nil && probedWindow != persistedWindow {
+				if _, err := l.appendEvent(session.ContextWindowDiscovered, session.ContextWindowData{
+					Provider:      cfg.Provider.Name(),
+					Model:         cfg.Model,
+					ContextWindow: probedWindow,
+					Source:        "probe",
+				}); err != nil {
+					return nil, fmt.Errorf("agent: recording probed context window: %w", err)
+				}
+			}
 		}
 	}
 
@@ -624,6 +680,8 @@ func NewLoop(cfg Config, b *bus.Bus, log *session.Log, registry *tools.Registry)
 	return l, nil
 }
 
+const runtimeContextProbeTimeout = 1500 * time.Millisecond
+
 // Budget reports what this loop has to fit inside.
 //
 // A capability that does not state a context window is a gap in what the
@@ -641,6 +699,9 @@ func (l *Loop) Budget() Budget {
 	window := fallbackWindow
 	if ok && cap.ContextWindow > 0 {
 		window = cap.ContextWindow
+	}
+	if l.effectiveWindow > 0 && (l.effectiveWindowAuthoritative || l.effectiveWindow < window) {
+		window = l.effectiveWindow
 	}
 	reserved := l.effectiveMaxTokens()
 	if reserved <= 0 {
@@ -853,9 +914,12 @@ func (l *Loop) compactPrepared(messages []llm.Message) (preparedHistory, bool, e
 	return prep, true, err
 }
 
-// recoverFromOverflow tightens the token calibrator after a server
-// context-length refusal and runs emergency tiered compaction once.
-func (l *Loop) recoverFromOverflow(messages []llm.Message) (preparedHistory, bool, error) {
+// recoverFromOverflow updates the loop's effective runtime context ceiling
+// after a server context-length refusal (parsing an explicit limit from the
+// error body when available or inferring a safe ceiling below the failed
+// calibrated estimate), persists it to session.Log, and runs emergency tiered
+// compaction once.
+func (l *Loop) recoverFromOverflow(messages []llm.Message, overflowErr error) (preparedHistory, bool, error) {
 	schemas := l.wireSchemas()
 	if ServerSideClearing(l.cfg.Provider, schemas) {
 		return preparedHistory{}, false, nil
@@ -863,7 +927,51 @@ func (l *Loop) recoverFromOverflow(messages []llm.Message) (preparedHistory, boo
 	if ServerSideEditing(l.cfg.Provider) && !AtTurnBoundary(messages) {
 		return preparedHistory{}, false, nil
 	}
-	l.calib.Tighten(l.lastEstimate, l.Budget().Threshold())
+
+	currentWindow := l.Budget().ContextWindow
+	failedEst := l.calib.Calibrated(l.lastEstimate)
+
+	var nextCeiling int
+	var source string
+	parsedLimit, hasParsedLimit := parseContextLimitFromError(overflowErr)
+	if hasParsedLimit && parsedLimit > 0 {
+		nextCeiling = parsedLimit
+		if currentWindow > 0 && nextCeiling > currentWindow {
+			nextCeiling = currentWindow
+		}
+		source = "overflow_parsed"
+	} else {
+		if failedEst > 0 {
+			nextCeiling = int(float64(failedEst) * 0.85)
+		}
+		if currentWindow > 0 && (nextCeiling <= 0 || nextCeiling >= currentWindow) {
+			nextCeiling = int(float64(currentWindow) * 0.85)
+		}
+		if nextCeiling < minThreshold {
+			nextCeiling = minThreshold
+		}
+		source = "overflow_inferred"
+	}
+
+	if nextCeiling > 0 && (l.effectiveWindow <= 0 || nextCeiling < l.effectiveWindow) {
+		l.effectiveWindow = nextCeiling
+		l.effectiveWindowAuthoritative = false
+		if l.log != nil {
+			if _, err := l.appendEvent(session.ContextWindowDiscovered, session.ContextWindowData{
+				Provider:      l.cfg.Provider.Name(),
+				Model:         l.cfg.Model,
+				ContextWindow: nextCeiling,
+				Source:        source,
+			}); err != nil {
+				return preparedHistory{}, false, err
+			}
+		}
+	}
+
+	newThreshold := l.Budget().Threshold()
+	if !hasParsedLimit || l.calib.Calibrated(l.lastEstimate) <= newThreshold {
+		l.calib.Tighten(l.lastEstimate, newThreshold)
+	}
 	return l.compactPrepared(messages)
 }
 
@@ -1539,7 +1647,7 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 				}
 				return l.endedByError(ctx, &out, err)
 			}
-			nextPrepared, recovered, compactErr := l.recoverFromOverflow(prepared.messages)
+			nextPrepared, recovered, compactErr := l.recoverFromOverflow(prepared.messages, err)
 			if compactErr != nil {
 				return l.endedByError(ctx, &out, compactErr)
 			}

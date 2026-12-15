@@ -47,7 +47,7 @@ func judgeFrame(name, frame string) (preamble bool, failure *transport.Error) {
 		return false, nil //nolint:nilerr // the decoder reports it; see above
 	}
 	if chunk.Error != nil {
-		message := fmt.Sprintf("%s: stream error: %s", name, chunk.Error.Message)
+		message := formatWireError(name, chunk.Error)
 		return false, transport.StreamFailure(name, message, 0, retryableWireError(chunk.Error))
 	}
 	if chunk.Usage != nil {
@@ -65,10 +65,46 @@ func judgeFrame(name, frame string) (preamble bool, failure *transport.Error) {
 	return true, nil
 }
 
+// formatWireError formats an in-stream error frame for transport.StreamFailure,
+// preserving structured code or type values when not already present in Message
+// so downstream classifiers (such as context-length overflow recovery) see them.
+func formatWireError(name string, e *wireError) string {
+	if e == nil {
+		return fmt.Sprintf("%s: stream error", name)
+	}
+	msg := strings.TrimSpace(e.Message)
+	code := ""
+	if e.Code != nil {
+		if c := strings.TrimSpace(fmt.Sprint(e.Code)); c != "" && c != "<nil>" {
+			code = c
+		}
+	}
+	typ := strings.TrimSpace(e.Type)
+	tag := code
+	if tag == "" {
+		tag = typ
+	}
+	if tag != "" && !strings.Contains(strings.ToLower(msg), strings.ToLower(tag)) {
+		if msg == "" {
+			return fmt.Sprintf("%s: stream error: %s", name, tag)
+		}
+		return fmt.Sprintf("%s: stream error (%s): %s", name, tag, msg)
+	}
+	return fmt.Sprintf("%s: stream error: %s", name, msg)
+}
+
 // retryableWireError reports whether an in-stream error names a transient
 // service condition. The vocabulary is OpenAI's documented error `type`/`code`
 // values for server-side and capacity faults; everything else is permanent.
 func retryableWireError(e *wireError) bool {
+	if e == nil {
+		return false
+	}
+	if transport.HasContextLengthMarker(e.Message) ||
+		transport.HasContextLengthMarker(e.Type) ||
+		(e.Code != nil && transport.HasContextLengthMarker(fmt.Sprint(e.Code))) {
+		return false
+	}
 	for _, v := range []string{e.Type, fmt.Sprint(e.Code)} {
 		switch strings.ToLower(v) {
 		case "server_error", "overloaded_error", "overloaded", "service_unavailable",
