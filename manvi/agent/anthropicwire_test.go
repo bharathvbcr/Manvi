@@ -48,13 +48,17 @@ data: {"type":"content_block_stop","index":%d}
 }
 
 func wireFinish(stop string) string {
-	return `event: message_delta
-data: {"type":"message_delta","delta":{"stop_reason":"` + stop + `"},"usage":{"output_tokens":4096}}
+	outTokens := 16
+	if stop == "max_tokens" {
+		outTokens = 4096
+	}
+	return fmt.Sprintf(`event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":%q},"usage":{"output_tokens":%d}}
 
 event: message_stop
 data: {"type":"message_stop"}
 
-`
+`, stop, outTokens)
 }
 
 const wireAnswer = `event: content_block_start
