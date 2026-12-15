@@ -9,7 +9,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
 )
 
@@ -216,7 +215,7 @@ func (s *assistState) begin(r *EnhancementRunner, cancel context.CancelFunc, enf
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.closed {
-		return 0, &store.WorkbenchError{Code: "busy", Message: "the enhancement worker is busy or closed"}
+		return 0, &Error{Code: ErrBusy, Retryable: true, Message: "the enhancement worker is busy or closed"}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -343,7 +342,7 @@ func (r *EnhancementRunner) assistDryRun(ctx context.Context, params AssistParam
 	closed := r.closed
 	r.mu.Unlock()
 	if closed {
-		return nil, &store.WorkbenchError{Code: "busy", Message: "the enhancement worker is busy or closed"}
+		return nil, &Error{Code: ErrBusy, Retryable: true, Message: "the enhancement worker is busy or closed"}
 	}
 	_, capability, err := r.resolveModel(ctx, selection.Provider, selection.Model, assistUnavailable)
 	if err != nil {
