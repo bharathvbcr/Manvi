@@ -283,6 +283,8 @@ func appendStructural(t *testing.T, l *Log) {
 	mustAppend(t, l, PolicyDenied, DenialData{ToolCallID: "c1", Tool: "read", Rule: "r", Severity: "block", Reason: "no"})
 	mustAppend(t, l, StepEnd, StepEndData{Usage: llm.Usage{InputTokens: 1, OutputTokens: 2}})
 	mustAppend(t, l, LeaseChanged, LeaseChangedData{TaskID: "TASK-1", Action: "acquired", Owner: "manvi"})
+	mustAppend(t, l, StreamRetried, StreamRetryData{Step: 1, Attempt: 1, Of: 2, TurnAttempt: 1, TurnOf: 4, Reason: "stream truncated", DelayMS: 500})
+	mustAppend(t, l, ContextWindowDiscovered, ContextWindowData{Provider: "local", Model: "m", ContextWindow: 8192, Source: "probe"})
 }
 
 // shapeOf lists every key path in a JSON document, leaving out what sits under
