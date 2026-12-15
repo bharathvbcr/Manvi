@@ -124,6 +124,20 @@ type ManagedRunner struct {
 	// memguard is the optional Unix socket client for memguard telemetry and
 	// pre-termination coordination; guarded by mu.
 	memguard *MemguardClient
+	// forgeStatus reads cached Forge availability without blocking on SSH;
+	// defaults to ReadCachedForgeStatus when nil; guarded by mu.
+	forgeStatus func() ForgeStatus
+}
+
+// SetForgeStatusReader overrides how ManagedRunner reads cached Forge
+// availability during pressure admission (for deterministic testing).
+func (r *ManagedRunner) SetForgeStatusReader(fn func() ForgeStatus) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.forgeStatus = fn
+	r.mu.Unlock()
 }
 
 // SetMemguardClient attaches an optional memguard socket client to the runner.
@@ -145,11 +159,28 @@ func (r *ManagedRunner) SetMemguardClient(c *MemguardClient) {
 func (r *ManagedRunner) memguardAdmission() *Error {
 	r.mu.Lock()
 	mg := r.memguard
+	forgeReader := r.forgeStatus
+	nowFn := r.now
 	r.mu.Unlock()
 	if mg == nil {
 		return nil
 	}
-	return mg.AdmissionError()
+	// Forge-aware admission relaxes this gate, so it takes its own opt-in on
+	// top of offload itself; with offload alone the gate is exactly main's.
+	if !ForgeOffloadEnabled() || !ForgePressureAdmitEnabled() {
+		return mg.AdmissionError()
+	}
+	var st ForgeStatus
+	if forgeReader != nil {
+		st = forgeReader()
+	} else {
+		now := time.Now()
+		if nowFn != nil {
+			now = nowFn()
+		}
+		st = ReadCachedForgeStatus("", now, defaultForgeCacheMaxAge)
+	}
+	return mg.AdmissionErrorWithForge(st.Available, st.Reason)
 }
 
 func (r *ManagedRunner) memguardRegister(jobID string, pgid int) {
@@ -173,6 +204,58 @@ func (r *ManagedRunner) memguardUnregister(jobID string, pgid int) {
 	}
 }
 
+// jobChildPGID records a child process group the job's worker started
+// (active) or reaped, and registers or unregisters it with memguard. A start
+// reported after the job's final sweep is dropped: registering it then would
+// leave memguard holding a group number no unregister will ever clear, which a
+// later, unrelated process group could reuse.
+func (r *ManagedRunner) jobChildPGID(job *managedJob, pgid int, active bool) {
+	if job == nil || pgid <= 0 {
+		return
+	}
+	job.mu.Lock()
+	if active && job.memguardSwept {
+		job.mu.Unlock()
+		return
+	}
+	if active {
+		if job.childPGIDs == nil {
+			job.childPGIDs = make(map[int]struct{})
+		}
+		job.childPGIDs[pgid] = struct{}{}
+	} else {
+		delete(job.childPGIDs, pgid)
+	}
+	job.mu.Unlock()
+	if active {
+		r.memguardRegister(job.id, pgid)
+	} else {
+		r.memguardUnregister(job.id, pgid)
+	}
+}
+
+func (r *ManagedRunner) memguardUnregisterJob(job *managedJob, workerPGID int) {
+	if job == nil {
+		return
+	}
+	job.mu.Lock()
+	job.memguardSwept = true
+	var childPGIDs []int
+	if len(job.childPGIDs) > 0 {
+		childPGIDs = make([]int, 0, len(job.childPGIDs))
+		for pgid := range job.childPGIDs {
+			childPGIDs = append(childPGIDs, pgid)
+		}
+		clear(job.childPGIDs)
+	}
+	job.mu.Unlock()
+
+	r.memguardUnregister(job.id, workerPGID)
+	for _, pgid := range childPGIDs {
+		r.memguardUnregister(job.id, pgid)
+	}
+}
+
 func (r *ManagedRunner) handleMemguardPreTerminate(ev MemguardPreTerminate) {
 	r.mu.Lock()
 	mg := r.memguard
@@ -187,8 +270,9 @@ func (r *ManagedRunner) handleMemguardPreTerminate(ev MemguardPreTerminate) {
 			if candidate.provider != nil {
 				pid = candidate.provider.PID()
 			}
+			_, childMatch := candidate.childPGIDs[ev.PGID]
 			candidate.mu.Unlock()
-			if pid == ev.PGID {
+			if pid == ev.PGID || childMatch {
 				job = candidate
 				break
 			}
@@ -250,6 +334,16 @@ func (r *ManagedRunner) checkResourceAdmission() *Error {
 	return r.ResourceSteward().CheckAdmission()
 }
 
+// checkPressureAdmission enforces the unified Forge-aware Mac pressure
+// admission gate across managed launches, continuations, and Mavi sessions.
+// It never runs synchronous SSH probes and must be called without holding job.mu.
+func (r *ManagedRunner) checkPressureAdmission() *Error {
+	if err := r.memguardAdmission(); err != nil {
+		return err
+	}
+	return r.checkResourceAdmission()
+}
+
 type managedRun struct {
 	ID             string `json:"id"`
 	Revision       int64  `json:"revision"`
@@ -307,12 +401,16 @@ type managedJob struct {
 	// ctx is the job's lifetime and cancel ends it: Stop, Close and the
 	// two-hour bound all act through it. Every provider call derives from it,
 	// so a session that owns no process still ends when the job does.
-	ctx             context.Context
-	cancel          context.CancelFunc
-	cancelReason    error
-	ready, done     chan struct{}
-	initDone        chan struct{}
-	provider        ManagedSession
+	ctx          context.Context
+	cancel       context.CancelFunc
+	cancelReason error
+	ready, done  chan struct{}
+	initDone     chan struct{}
+	provider     ManagedSession
+	childPGIDs   map[int]struct{}
+	// memguardSwept is set by memguardUnregisterJob; child groups reported
+	// after it are not registered.
+	memguardSwept   bool
 	configuration   string
 	phase           string
 	err             error
@@ -1411,6 +1509,7 @@ func (r *ManagedRunner) prepare(ctx context.Context, job *managedJob) {
 			MaxTurns:          job.maxTurns,
 			MaxBudgetUSD:      job.maxBudgetUSD,
 			ExtraEnv:          extraEnv,
+			OnChildPGID:       func(pgid int, active bool) { r.jobChildPGID(job, pgid, active) },
 		})
 	}
 	// The slot was taken so a second poll cannot start a second process. A
@@ -1470,7 +1569,7 @@ func (r *ManagedRunner) prepare(ctx context.Context, job *managedJob) {
 	}
 	if err != nil {
 		if provider != nil {
-			r.memguardUnregister(job.id, provider.PID())
+			r.memguardUnregisterJob(job, provider.PID())
 			_, closeErr := provider.Close()
 			err = errors.Join(err, closeErr)
 		}
@@ -1514,7 +1613,7 @@ func (r *ManagedRunner) prepare(ctx context.Context, job *managedJob) {
 		job.mu.Unlock()
 		if !activated {
 			exit, closeErr := provider.Close()
-			r.memguardUnregister(job.id, provider.PID())
+			r.memguardUnregisterJob(job, provider.PID())
 			// The store error, if any, is kept on the job by finish.
 			_ = r.finish(job, "unresolved", nil, errors.Join(errors.New("managed preparation ended before activation"), closeErr), "interrupted", unconfirmedSession(provider, exit))
 			job.endContinuation()
@@ -1731,7 +1830,7 @@ const managedGuidanceHeading = "\n## Agent guidance\n"
 
 func (r *ManagedRunner) abandon(job *managedJob, cause error) {
 	exit, err := job.provider.Close()
-	r.memguardUnregister(job.id, job.provider.PID())
+	r.memguardUnregisterJob(job, job.provider.PID())
 	// The store error, if any, is kept on the job by finish.
 	_ = r.finish(job, "unresolved", nil, errors.Join(cause, err), "interrupted", unconfirmedSession(job.provider, exit))
 	job.endContinuation()
@@ -1827,7 +1926,7 @@ func (r *ManagedRunner) drive(job *managedJob, brief string) {
 	defer close(job.done)
 	defer job.notifyStream()
 	defer r.budgetPool().DetachRun(job.budgetGroup, job.id)
-	defer r.memguardUnregister(job.id, job.provider.PID())
+	defer r.memguardUnregisterJob(job, job.provider.PID())
 	defer job.cancel()
 	// Runs before done closes: no follow-up is taken once this loop is gone,
 	// one that was claimed in the same instant is answered rather than left,
