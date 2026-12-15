@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -69,6 +70,11 @@ type memguardReg struct {
 	drainMS int64
 }
 
+type memguardRegKey struct {
+	jobID string
+	pgid  int
+}
+
 // MemguardClient maintains an optional, non-blocking connection to memguard's
 // local Unix domain socket. It tracks host memory pressure and swap status for
 // run admission control, registers active managed process groups, and forwards
@@ -76,6 +82,7 @@ type memguardReg struct {
 type MemguardClient struct {
 	socketPath string
 	log        io.Writer
+	peerUID    func(*net.UnixConn) (uint32, error)
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -89,7 +96,7 @@ type MemguardClient struct {
 	swapFrac      float64
 	swapFracLimit float64
 	onPreTerm     func(MemguardPreTerminate)
-	regs          map[string]memguardReg // jobID -> reg
+	regs          map[memguardRegKey]memguardReg // (jobID, pgid) -> reg
 	// send is the current connection's outbound queue. It is never closed:
 	// Register and Unregister read it under mu and then send without the lock,
 	// so closing it on disconnect would panic a caller that still holds it.
@@ -112,7 +119,7 @@ func NewMemguardClient(socketPath string, logOut io.Writer) *MemguardClient {
 		ctx:           ctx,
 		cancel:        cancel,
 		pressureLevel: memguardPressureNormal,
-		regs:          make(map[string]memguardReg),
+		regs:          make(map[memguardRegKey]memguardReg),
 	}
 	if c.socketPath != "" {
 		c.wg.Add(1)
@@ -209,12 +216,13 @@ func (c *MemguardClient) Register(jobID string, pgid int, drainFor time.Duration
 		drainFor = memguardMaxDrain
 	}
 	reg := memguardReg{jobID: jobID, pgid: pgid, drainMS: drainFor.Milliseconds()}
+	key := memguardRegKey{jobID: jobID, pgid: pgid}
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
 		return
 	}
-	c.regs[jobID] = reg
+	c.regs[key] = reg
 	sendCh := c.send
 	c.mu.Unlock()
 
@@ -226,18 +234,31 @@ func (c *MemguardClient) Register(jobID string, pgid int, drainFor time.Duration
 	})
 }
 
-// Unregister removes a finished managed job's registration and notifies
-// memguard without blocking.
+// Unregister removes a finished managed job's registration (for a specific
+// pgid, or all registrations for jobID when pgid <= 0) and notifies memguard
+// without blocking.
 func (c *MemguardClient) Unregister(jobID string, pgid int) {
-	if c == nil || (strings.TrimSpace(jobID) == "" && pgid <= 0) {
+	jobID = strings.TrimSpace(jobID)
+	if c == nil || (jobID == "" && pgid <= 0) {
 		return
 	}
 	c.mu.Lock()
-	if prev, ok := c.regs[jobID]; ok {
-		if pgid <= 0 {
-			pgid = prev.pgid
+	if pgid > 0 {
+		if jobID != "" {
+			delete(c.regs, memguardRegKey{jobID: jobID, pgid: pgid})
+		} else {
+			for k := range c.regs {
+				if k.pgid == pgid {
+					delete(c.regs, k)
+				}
+			}
 		}
-		delete(c.regs, jobID)
+	} else if jobID != "" {
+		for k := range c.regs {
+			if k.jobID == jobID {
+				delete(c.regs, k)
+			}
+		}
 	}
 	sendCh := c.send
 	closed := c.closed
@@ -313,9 +334,43 @@ func (c *MemguardClient) run() {
 			backoff = min(backoff*2, memguardMaxReconnect)
 			continue
 		}
+		if err := c.verifyPeer(conn); err != nil {
+			_ = conn.Close()
+			c.logf("refusing untrusted memguard socket %s: %v", c.socketPath, err)
+			select {
+			case <-c.ctx.Done():
+				return
+			case <-time.After(backoff):
+			}
+			backoff = min(backoff*2, memguardMaxReconnect)
+			continue
+		}
 		backoff = memguardMinReconnect
 		c.serveConn(conn)
 	}
+}
+
+func (c *MemguardClient) verifyPeer(conn net.Conn) error {
+	peerFn := c.peerUID
+	if peerFn == nil {
+		if !memguardPeerCredSupported {
+			return nil
+		}
+		peerFn = memguardPeerUID
+	}
+	uconn, ok := conn.(*net.UnixConn)
+	if !ok {
+		return fmt.Errorf("expected unix socket connection, got %T", conn)
+	}
+	uid, err := peerFn(uconn)
+	if err != nil {
+		return fmt.Errorf("verify server peer credentials: %w", err)
+	}
+	selfUID := uint32(os.Geteuid())
+	if uid != 0 && uid != selfUID {
+		return fmt.Errorf("server runs as uid %d (expected root or %d)", uid, selfUID)
+	}
+	return nil
 }
 
 func (c *MemguardClient) serveConn(conn net.Conn) {

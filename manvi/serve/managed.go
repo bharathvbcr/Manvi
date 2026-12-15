@@ -168,6 +168,27 @@ func (r *ManagedRunner) memguardUnregister(jobID string, pgid int) {
 	}
 }
 
+func (r *ManagedRunner) memguardUnregisterJob(job *managedJob, workerPGID int) {
+	if job == nil {
+		return
+	}
+	job.mu.Lock()
+	var childPGIDs []int
+	if len(job.childPGIDs) > 0 {
+		childPGIDs = make([]int, 0, len(job.childPGIDs))
+		for pgid := range job.childPGIDs {
+			childPGIDs = append(childPGIDs, pgid)
+		}
+		clear(job.childPGIDs)
+	}
+	job.mu.Unlock()
+
+	r.memguardUnregister(job.id, workerPGID)
+	for _, pgid := range childPGIDs {
+		r.memguardUnregister(job.id, pgid)
+	}
+}
+
 func (r *ManagedRunner) handleMemguardPreTerminate(ev MemguardPreTerminate) {
 	r.mu.Lock()
 	mg := r.memguard
@@ -182,8 +203,9 @@ func (r *ManagedRunner) handleMemguardPreTerminate(ev MemguardPreTerminate) {
 			if candidate.provider != nil {
 				pid = candidate.provider.PID()
 			}
+			_, childMatch := candidate.childPGIDs[ev.PGID]
 			candidate.mu.Unlock()
-			if pid == ev.PGID {
+			if pid == ev.PGID || childMatch {
 				job = candidate
 				break
 			}
@@ -308,6 +330,7 @@ type managedJob struct {
 	ready, done     chan struct{}
 	initDone        chan struct{}
 	provider        ManagedSession
+	childPGIDs      map[int]struct{}
 	configuration   string
 	phase           string
 	err             error
@@ -1406,6 +1429,26 @@ func (r *ManagedRunner) prepare(ctx context.Context, job *managedJob) {
 			MaxTurns:          job.maxTurns,
 			MaxBudgetUSD:      job.maxBudgetUSD,
 			ExtraEnv:          extraEnv,
+			OnChildPGID: func(pgid int, active bool) {
+				if pgid <= 0 {
+					return
+				}
+				job.mu.Lock()
+				if active {
+					if job.childPGIDs == nil {
+						job.childPGIDs = make(map[int]struct{})
+					}
+					job.childPGIDs[pgid] = struct{}{}
+				} else {
+					delete(job.childPGIDs, pgid)
+				}
+				job.mu.Unlock()
+				if active {
+					r.memguardRegister(job.id, pgid)
+				} else {
+					r.memguardUnregister(job.id, pgid)
+				}
+			},
 		})
 	}
 	// The slot was taken so a second poll cannot start a second process. A
@@ -1465,7 +1508,7 @@ func (r *ManagedRunner) prepare(ctx context.Context, job *managedJob) {
 	}
 	if err != nil {
 		if provider != nil {
-			r.memguardUnregister(job.id, provider.PID())
+			r.memguardUnregisterJob(job, provider.PID())
 			_, closeErr := provider.Close()
 			err = errors.Join(err, closeErr)
 		}
@@ -1509,7 +1552,7 @@ func (r *ManagedRunner) prepare(ctx context.Context, job *managedJob) {
 		job.mu.Unlock()
 		if !activated {
 			exit, closeErr := provider.Close()
-			r.memguardUnregister(job.id, provider.PID())
+			r.memguardUnregisterJob(job, provider.PID())
 			// The store error, if any, is kept on the job by finish.
 			_ = r.finish(job, "unresolved", nil, errors.Join(errors.New("managed preparation ended before activation"), closeErr), "interrupted", unconfirmedSession(provider, exit))
 			job.endContinuation()
@@ -1726,7 +1769,7 @@ const managedGuidanceHeading = "\n## Agent guidance\n"
 
 func (r *ManagedRunner) abandon(job *managedJob, cause error) {
 	exit, err := job.provider.Close()
-	r.memguardUnregister(job.id, job.provider.PID())
+	r.memguardUnregisterJob(job, job.provider.PID())
 	// The store error, if any, is kept on the job by finish.
 	_ = r.finish(job, "unresolved", nil, errors.Join(cause, err), "interrupted", unconfirmedSession(job.provider, exit))
 	job.endContinuation()
@@ -1822,7 +1865,7 @@ func (r *ManagedRunner) drive(job *managedJob, brief string) {
 	defer close(job.done)
 	defer job.notifyStream()
 	defer r.budgetPool().DetachRun(job.budgetGroup, job.id)
-	defer r.memguardUnregister(job.id, job.provider.PID())
+	defer r.memguardUnregisterJob(job, job.provider.PID())
 	defer job.cancel()
 	// Runs before done closes: no follow-up is taken once this loop is gone,
 	// one that was claimed in the same instant is answered rather than left,

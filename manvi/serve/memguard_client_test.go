@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
+	"github.com/bharathvbcr/Manvi/manvi/codingagent"
 )
 
 // fakeMemguardStore is a minimal in-memory managedStore for testing ManagedRunner
@@ -392,3 +393,240 @@ func TestMemguardClientUnreachableDoesNotBlockManagedRunner(t *testing.T) {
 		t.Fatal("Close blocked on unreachable memguard socket")
 	}
 }
+
+func TestMemguardClientRejectsUntrustedPeerUID(t *testing.T) {
+	srv := startMockMemguardServer(t)
+	var logBuf bytes.Buffer
+	ctx, cancel := context.WithCancel(context.Background())
+	client := &MemguardClient{
+		socketPath:    srv.path,
+		log:           &logBuf,
+		peerUID:       func(*net.UnixConn) (uint32, error) { return uint32(os.Geteuid()) + 1234, nil },
+		ctx:           ctx,
+		cancel:        cancel,
+		pressureLevel: memguardPressureNormal,
+		regs:          make(map[memguardRegKey]memguardReg),
+	}
+	client.wg.Add(1)
+	go client.run()
+	t.Cleanup(func() { _ = client.Close() })
+
+	waitUntil(t, func() bool {
+		return strings.Contains(logBuf.String(), "refusing untrusted memguard socket")
+	}, "client did not log refusal of untrusted peer UID")
+
+	if client.Connected() {
+		t.Fatal("client connected to a socket served by an unauthorized peer UID")
+	}
+}
+
+type multiSessionStore struct {
+	mu   sync.Mutex
+	runs map[string]managedRun
+}
+
+func newMultiSessionStore(runs ...managedRun) *multiSessionStore {
+	m := make(map[string]managedRun, len(runs))
+	for _, r := range runs {
+		m[r.ID] = r
+	}
+	return &multiSessionStore{runs: m}
+}
+
+func (s *multiSessionStore) Workbench(_ context.Context, method string, input json.RawMessage) (json.RawMessage, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var idIn struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(input, &idIn)
+	run := s.runs[idIn.ID]
+	switch method {
+	case "runs.get":
+		return json.Marshal(struct {
+			Item managedRun `json:"item"`
+		}{Item: run})
+	case "runs.claim":
+		var in struct {
+			Owner   string `json:"owner_id"`
+			Session string `json:"session_id"`
+		}
+		_ = json.Unmarshal(input, &in)
+		run.Owner = in.Owner
+		run.Session = in.Session
+		run.State = "claimed"
+		run.Revision++
+		s.runs[run.ID] = run
+		return json.Marshal(struct {
+			Item managedRun `json:"item"`
+		}{Item: run})
+	case "runs.started":
+		run.State = "running"
+		run.Revision++
+		s.runs[run.ID] = run
+		return json.Marshal(struct {
+			Item managedRun `json:"item"`
+		}{Item: run})
+	case "runs.protocol":
+		run.Revision++
+		s.runs[run.ID] = run
+		return json.Marshal(struct {
+			Item managedRun `json:"item"`
+		}{Item: run})
+	case "runs.finish":
+		var in struct {
+			Outcome       string `json:"outcome"`
+			ProviderState string `json:"provider_state"`
+		}
+		_ = json.Unmarshal(input, &in)
+		run.State = in.Outcome
+		if in.ProviderState != "" {
+			run.ProviderState = in.ProviderState
+		}
+		run.Revision++
+		s.runs[run.ID] = run
+		return json.Marshal(struct {
+			Item managedRun `json:"item"`
+		}{Item: run})
+	case "decisions.list":
+		return json.RawMessage(`{"items":[]}`), nil
+	default:
+		return json.RawMessage(`{}`), nil
+	}
+}
+
+func (s *multiSessionStore) CreateDecision(_ context.Context, _ store.DecisionRequest) (json.RawMessage, error) {
+	return json.RawMessage(`{}`), nil
+}
+
+func (s *multiSessionStore) ClaimDecision(_ context.Context, _ store.DecisionRequest, _ string, _ int64) (json.RawMessage, error) {
+	return json.RawMessage(`{}`), nil
+}
+
+type pidSession struct {
+	*ctxOnlySession
+	pid int
+}
+
+func (p *pidSession) PID() int { return p.pid }
+
+func TestMemguardClientForwardsChildPGIDsAndDrainsOnlyTargetedSession(t *testing.T) {
+	srv := startMockMemguardServer(t)
+	rootA := t.TempDir()
+	rootB := t.TempDir()
+	runA := managedRun{ID: "run-a", Revision: 1, Kind: "managed", State: "prepared", Provider: "manvi", Mode: "ask", Cwd: rootA, SourceRevision: 1}
+	runA.Brief.Markdown = "task A"
+	runB := managedRun{ID: "run-b", Revision: 1, Kind: "managed", State: "prepared", Provider: "manvi", Mode: "ask", Cwd: rootB, SourceRevision: 1}
+	runB.Brief.Markdown = "task B"
+	st := newMultiSessionStore(runA, runB)
+
+	var (
+		mu       sync.Mutex
+		nextPID  = 2000
+		hooks    = map[string]func(int, bool){}
+		sessions = map[string]*pidSession{}
+	)
+	factory := func(ctx context.Context, opts codingagent.Options) (ManagedSession, error) {
+		mu.Lock()
+		nextPID++
+		pid := nextPID
+		s := &pidSession{ctxOnlySession: &ctxOnlySession{}, pid: pid}
+		if opts.Cwd == rootA {
+			hooks["run-a"] = opts.OnChildPGID
+			sessions["run-a"] = s
+		} else {
+			hooks["run-b"] = opts.OnChildPGID
+			sessions["run-b"] = s
+		}
+		mu.Unlock()
+		return s, nil
+	}
+
+	runner := newTestManagedRunnerWithStore(t, st, factory)
+	var logBuf bytes.Buffer
+	client := NewMemguardClient(srv.path, &logBuf)
+	runner.SetMemguardClient(client)
+	waitUntil(t, client.Connected, "memguard client did not connect")
+
+	prepA, err := runner.Prepare(context.Background(), json.RawMessage(`{"id":"run-a","request_id":"req-a","expected_revision":1}`))
+	if err != nil {
+		t.Fatalf("Prepare(run-a): %v", err)
+	}
+	regA := srv.awaitMsg(t, "register")
+	if regA.JobID != "run-a" || regA.PGID != prepA.PID {
+		t.Fatalf("unexpected register for run-a: %+v", regA)
+	}
+
+	prepB, err := runner.Prepare(context.Background(), json.RawMessage(`{"id":"run-b","request_id":"req-b","expected_revision":1}`))
+	if err != nil {
+		t.Fatalf("Prepare(run-b): %v", err)
+	}
+	regB := srv.awaitMsg(t, "register")
+	if regB.JobID != "run-b" || regB.PGID != prepB.PID {
+		t.Fatalf("unexpected register for run-b: %+v", regB)
+	}
+	if prepA.PID == prepB.PID {
+		t.Fatalf("concurrent runs collided on PID %d", prepA.PID)
+	}
+
+	if _, err := runner.Activate(context.Background(), json.RawMessage(fmt.Sprintf(`{"id":"run-a","owner_id":%q,"session_id":%q,"process_id":%d,"process_start":"b-a"}`, prepA.Owner, prepA.Session, prepA.PID))); err != nil {
+		t.Fatalf("Activate(run-a): %v", err)
+	}
+	if _, err := runner.Activate(context.Background(), json.RawMessage(fmt.Sprintf(`{"id":"run-b","owner_id":%q,"session_id":%q,"process_id":%d,"process_start":"b-b"}`, prepB.Owner, prepB.Session, prepB.PID))); err != nil {
+		t.Fatalf("Activate(run-b): %v", err)
+	}
+
+	// Simulate devcouncil_exec_command spawning child PGID 3001 inside run-a's worker.
+	mu.Lock()
+	hookA := hooks["run-a"]
+	mu.Unlock()
+	if hookA == nil {
+		t.Fatal("OnChildPGID was not passed to factory")
+	}
+	hookA(3001, true)
+	regChild := srv.awaitMsg(t, "register")
+	if regChild.JobID != "run-a" || regChild.PGID != 3001 {
+		t.Fatalf("unexpected child PGID register: %+v", regChild)
+	}
+
+	// Memguard sends pre_terminate targeting child PGID 3001 of run-a.
+	srv.send(t, `{"type":"pre_terminate","job_id":"run-a","pgid":3001,"pid":3001,"name":"go-build","reason":"over-cap","drain_ms":3000}`)
+
+	runner.mu.Lock()
+	jobA := runner.jobs["run-a"]
+	jobB := runner.jobs["run-b"]
+	runner.mu.Unlock()
+
+	select {
+	case <-jobA.done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("run-a did not drain after pre_terminate on its child build PGID")
+	}
+
+	// Both run-a's worker PGID and child build PGID must be unregistered.
+	unregSeen := map[int]bool{}
+	for len(unregSeen) < 2 {
+		m := srv.awaitMsg(t, "unregister")
+		if m.JobID != "run-a" {
+			t.Fatalf("unexpected unregister for non-targeted job: %+v", m)
+		}
+		unregSeen[m.PGID] = true
+	}
+	if !unregSeen[prepA.PID] || !unregSeen[3001] {
+		t.Fatalf("expected unregisters for worker %d and child 3001, got %+v", prepA.PID, unregSeen)
+	}
+
+	// Sibling session run-b must still be running and unclosed.
+	select {
+	case <-jobB.done:
+		t.Fatal("sibling session run-b was unexpectedly terminated")
+	default:
+	}
+	mu.Lock()
+	bClosed := sessions["run-b"].closed.Load()
+	mu.Unlock()
+	if bClosed {
+		t.Fatal("sibling session run-b provider was unexpectedly closed")
+	}
+}
+
