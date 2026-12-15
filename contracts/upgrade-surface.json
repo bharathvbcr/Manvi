@@ -68,6 +68,7 @@
     "E_BAD_REQUEST",
     "E_BAD_ROOT",
     "E_BUDGET_EXCEEDED",
+    "E_BUDGET_EXHAUSTED",
     "E_BUSY",
     "E_CANCELLED",
     "E_CONTINUE_LIMIT",

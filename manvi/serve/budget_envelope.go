@@ -100,7 +100,9 @@ type RelayCreditAuthorizer interface {
 	AuthorizeSpend(ctx context.Context, req RelayCreditAuthRequest) (RelayCreditAuthResult, error)
 }
 
-type wireAuthorizeCreditParams struct {
+// BudgetAuthorizeCreditParams is the wire parameter shape for the
+// budget.authorize_credit reverse RPC sent from Manvi to the desktop host.
+type BudgetAuthorizeCreditParams struct {
 	RootTaskID        string `json:"root_task_id"`
 	Kind              string `json:"kind"`
 	RequestID         string `json:"request_id"`
@@ -109,7 +111,9 @@ type wireAuthorizeCreditParams struct {
 	USDCeilingNano    uint64 `json:"usd_ceiling_nano"`
 }
 
-type wireAuthorizeCreditResult struct {
+// BudgetAuthorizeCreditResult is the wire result shape returned by the desktop
+// host for the budget.authorize_credit reverse RPC.
+type BudgetAuthorizeCreditResult struct {
 	Allowed                  bool   `json:"allowed"`
 	AuthorizedUSDCeilingNano uint64 `json:"authorized_usd_ceiling_nano"`
 	ReasonCode               string `json:"reason_code,omitempty"`
@@ -149,8 +153,8 @@ func (a *HostRelayCreditAuthorizer) AuthorizeSpend(ctx context.Context, req Rela
 	callCtx, cancel := context.WithTimeout(ctx, a.timeout)
 	defer cancel()
 
-	var res wireAuthorizeCreditResult
-	err := a.rpc.Call(callCtx, OpHostBudgetAuthorizeCredit, wireAuthorizeCreditParams{
+	var res BudgetAuthorizeCreditResult
+	err := a.rpc.Call(callCtx, OpHostBudgetAuthorizeCredit, BudgetAuthorizeCreditParams{
 		RootTaskID:        req.RootTaskID,
 		Kind:              req.Kind,
 		RequestID:         req.RequestID,
@@ -517,10 +521,14 @@ func (r *ManagedRunner) authorizeBudgetEnvelope(ctx context.Context, requestID, 
 	keyOverride := r.budgetKey
 	requireBudget := r.requireBudget
 	nowFn := r.now
-	creditAuth := r.creditAuthorizer
+	creditAuthFn := r.creditAuthorizer
 	r.mu.Unlock()
 	if nowFn == nil {
 		nowFn = time.Now
+	}
+	var creditAuth RelayCreditAuthorizer
+	if creditAuthFn != nil {
+		creditAuth = creditAuthFn()
 	}
 
 	key, configured, keyErr := resolveBudgetKey(keyOverride)
@@ -608,10 +616,18 @@ func (r *ManagedRunner) authorizeBudgetEnvelope(ctx context.Context, requestID, 
 	return childToken, nil
 }
 
+func (r *VerifyRunner) resolveCreditAuthorizer() RelayCreditAuthorizer {
+	if r.deps.CreditAuthorizerProvider != nil {
+		return r.deps.CreditAuthorizerProvider()
+	}
+	return r.deps.CreditAuthorizer
+}
+
 func (r *VerifyRunner) authorizeVerifyBudget(ctx context.Context, params VerifyTaskParams) error {
 	rawEnvelope := strings.TrimSpace(params.BudgetEnvelope)
+	creditAuth := r.resolveCreditAuthorizer()
 	key, configured, keyErr := resolveBudgetKey(r.deps.BudgetKey)
-	mustEnforce := rawEnvelope != "" || r.deps.RequireBudgetEnvelope || r.deps.BudgetKey != nil || r.deps.CreditAuthorizer != nil || configured
+	mustEnforce := rawEnvelope != "" || r.deps.RequireBudgetEnvelope || r.deps.BudgetKey != nil || creditAuth != nil || configured
 	if !mustEnforce {
 		return nil
 	}
@@ -661,8 +677,8 @@ func (r *VerifyRunner) authorizeVerifyBudget(ctx context.Context, params VerifyT
 			}
 		}
 	}
-	if r.deps.CreditAuthorizer != nil && !already {
-		authRes, authErr := r.deps.CreditAuthorizer.AuthorizeSpend(ctx, RelayCreditAuthRequest{
+	if creditAuth != nil && !already {
+		authRes, authErr := creditAuth.AuthorizeSpend(ctx, RelayCreditAuthRequest{
 			RootTaskID:        claims.RootTaskID,
 			Kind:              "verification",
 			RequestID:         params.RequestID,
