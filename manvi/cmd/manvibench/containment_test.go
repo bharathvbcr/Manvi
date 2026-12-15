@@ -18,6 +18,9 @@ import (
 )
 
 func TestContainmentProfilesDenyTasksGitAndEnvOnDarwinAndLinux(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the Seatbelt profile and bwrap arguments are built only for macOS and Linux (sandbox has no Windows backend), and this test matches native paths against them: a Windows path's backslashes are escaped inside the profile's string literals")
+	}
 	tmp := t.TempDir()
 	repoRoot := filepath.Join(tmp, "repo")
 	benchRoot := filepath.Join(repoRoot, "bench")
@@ -195,6 +198,9 @@ func TestContainmentSelfProbeDetectsLeaksAndUnavailableBackend(t *testing.T) {
 	}
 
 	// 3. Confining backend (blocks reads and host writes) must pass probe.
+	if runtime.GOOS == "windows" {
+		t.Skip("the probe is a POSIX shell script (cat, /dev/null) and the confining stand-in runs /bin/sh; manvibench has no Windows containment backend for it to prove")
+	}
 	confining := runContainmentProbe(context.Background(), benchRoot, tasksDir,
 		func(_ context.Context, _ sandbox.WorkspaceSpec, _ []string) (*sandbox.WrappedCommand, error) {
 			return &sandbox.WrappedCommand{Argv: []string{"/bin/sh", "-c", "echo PROBE_RAN"}}, nil

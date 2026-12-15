@@ -50,7 +50,7 @@ func TestServerRequestsAreAnswered(t *testing.T) {
 		wantCode            int
 	}{
 		{"ping", `{"jsonrpc":"2.0","id":7,"method":"ping"}`, `7`, true, 0},
-		{"roots", `{"jsonrpc":"2.0","id":"r-1","method":"roots/list"}`, `"r-1"`, false, CodeMethodNotFound},
+		{"roots", `{"jsonrpc":"2.0","id":"r-1","method":"roots/list"}`, `"r-1"`, true, 0},
 		{"sampling without jsonrpc member", `{"method":"sampling/createMessage","id":1}`, `1`, false, CodeMethodNotFound},
 	}
 	for _, tc := range cases {
@@ -72,8 +72,14 @@ func TestServerRequestsAreAnswered(t *testing.T) {
 			if string(got.ID) != tc.wantID {
 				t.Fatalf("reply id %s, want %s", got.ID, tc.wantID)
 			}
-			if tc.wantResult && (string(got.Result) != "{}" || got.Error != nil) {
+			if tc.wantResult && (len(got.Result) == 0 || got.Error != nil) {
+				t.Fatalf("%s must get a result, got %s", tc.name, fr[0])
+			}
+			if tc.name == "ping" && string(got.Result) != "{}" {
 				t.Fatalf("ping must get an empty result, got %s", fr[0])
+			}
+			if tc.name == "roots" && string(got.Result) != `{"roots":[]}` {
+				t.Fatalf("roots/list with no roots must get empty roots array, got %s", fr[0])
 			}
 			if !tc.wantResult && (got.Error == nil || got.Error.Code != tc.wantCode) {
 				t.Fatalf("want error %d, got %s", tc.wantCode, fr[0])
@@ -91,15 +97,78 @@ func TestServerNotificationsGetNoReply(t *testing.T) {
 	}
 }
 
-func TestInitializeDoesNotAdvertiseRoots(t *testing.T) {
+func TestInitializeAdvertisesRootsAndServesRootsLifecycle(t *testing.T) {
 	c, in := newWiredClient()
+	initial := []Root{{URI: "file:///workspace/repo", Name: "repo"}}
+	c.roots = initial
+
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	_, _ = c.Initialize(ctx)
-	for _, f := range in.frames() {
-		if strings.Contains(f, `"roots"`) {
-			t.Fatalf("initialize advertises roots though roots/list is not served: %s", f)
-		}
+
+	frames := in.frames()
+	if len(frames) == 0 {
+		t.Fatal("expected initialize request frame")
+	}
+	var initReq struct {
+		Method string           `json:"method"`
+		Params InitializeParams `json:"params"`
+	}
+	if err := json.Unmarshal([]byte(frames[0]), &initReq); err != nil {
+		t.Fatalf("decode initialize request: %v", err)
+	}
+	if initReq.Method != "initialize" {
+		t.Fatalf("first frame method = %q, want initialize", initReq.Method)
+	}
+	if initReq.Params.Capabilities.Roots == nil || !initReq.Params.Capabilities.Roots.ListChanged {
+		t.Fatalf("initialize must advertise capabilities.roots.listChanged=true, got: %s", frames[0])
+	}
+	if initReq.Params.Capabilities.Sampling != nil {
+		t.Fatalf("initialize must not advertise sampling capability: %s", frames[0])
+	}
+
+	// Answer roots/list with active file:// roots.
+	c.dispatch([]byte(`{"jsonrpc":"2.0","id":"r-42","method":"roots/list"}`))
+	frames = in.frames()
+	var listResp struct {
+		ID     json.RawMessage `json:"id"`
+		Result ListRootsResult `json:"result"`
+		Error  *RPCError       `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(frames[len(frames)-1]), &listResp); err != nil {
+		t.Fatalf("decode roots/list response: %v", err)
+	}
+	if listResp.Error != nil || string(listResp.ID) != `"r-42"` {
+		t.Fatalf("unexpected roots/list reply: %s", frames[len(frames)-1])
+	}
+	if len(listResp.Result.Roots) != 1 || listResp.Result.Roots[0] != initial[0] {
+		t.Fatalf("roots/list = %+v, want %+v", listResp.Result.Roots, initial)
+	}
+
+	// Updating roots emits notifications/roots/list_changed and updates subsequent roots/list.
+	updated := []Root{
+		{URI: "file:///workspace/repo", Name: "repo"},
+		{URI: "file:///workspace/other", Name: "other"},
+	}
+	if err := c.SetRoots(updated); err != nil {
+		t.Fatalf("SetRoots: %v", err)
+	}
+	frames = in.frames()
+	var notif Notification
+	if err := json.Unmarshal([]byte(frames[len(frames)-1]), &notif); err != nil {
+		t.Fatalf("decode roots notification: %v", err)
+	}
+	if notif.Method != "notifications/roots/list_changed" {
+		t.Fatalf("last frame method = %q, want notifications/roots/list_changed", notif.Method)
+	}
+
+	// Setting identical roots again does not emit a duplicate notification.
+	before := len(in.frames())
+	if err := c.SetRoots(updated); err != nil {
+		t.Fatalf("SetRoots idempotent: %v", err)
+	}
+	if after := len(in.frames()); after != before {
+		t.Fatalf("idempotent SetRoots emitted %d extra frame(s)", after-before)
 	}
 }
 
