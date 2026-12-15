@@ -19,6 +19,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
+	"github.com/bharathvbcr/Manvi/manvi/internal/harnessrun"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
 	"github.com/bharathvbcr/Manvi/manvi/llm/replay"
@@ -249,7 +250,7 @@ func TestTheTUILocalAdapterClampsOutputToSmallDiscoveredWindow(t *testing.T) {
 			}
 
 			reg := registryWith(t, set)
-			cfg, err := localConfig(reg)
+			cfg, err := harnessrun.DefaultLocalConfig(reg)
 			if err != nil {
 				t.Fatalf("localConfig: %v", err)
 			}
