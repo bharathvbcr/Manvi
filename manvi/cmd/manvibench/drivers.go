@@ -22,6 +22,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/internal/harnessrun"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/llm/replay"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 )
 
@@ -52,7 +53,9 @@ type EpisodeRequest struct {
 	EffortCeiling    string
 	Notes            io.Writer
 	Flags            *flags.Registry
+	ReplayDir        string
 	ProviderOverride llm.Provider
+	SubAgentOverride devcouncil.SubAgentRunner
 }
 
 // DriverOutcome is the normalized result of executing one episode under any
@@ -198,12 +201,16 @@ func (d *ManviInProcessDriver) RunEpisode(ctx context.Context, req EpisodeReques
 	}
 	denyPaths := ProtectedRoots(req.BenchRoot, req.Task.Dir)
 
+	subMeter := &SubAgentMeter{}
+	subRunner := newMeteredSubAgentRunner(subMeter, req.SubAgentOverride)
+
 	pipeline, err := harnessrun.BuildPipeline(harnessrun.PipelineConfig{
 		Flags:                    req.Flags,
 		Root:                     req.SandboxDir,
 		ExecContainment:          containmentMode,
 		ExecContainmentDenyPaths: denyPaths,
 		ExecContainmentTmpDir:    req.PrivateTmpDir,
+		SubAgent:                 subRunner,
 	})
 	if err != nil {
 		return DriverOutcome{}, err
@@ -213,8 +220,21 @@ func (d *ManviInProcessDriver) RunEpisode(ctx context.Context, req EpisodeReques
 	epCtx, cancel := context.WithTimeout(ctx, req.Timeout)
 	defer cancel()
 
+	providerOverride := req.ProviderOverride
+	if providerOverride == nil && strings.TrimSpace(req.ReplayDir) != "" {
+		fixturePath, fErr := resolveReplayFixturePath(req.ReplayDir, req.Task.Meta.Name, req.Rep)
+		if fErr != nil {
+			return DriverOutcome{}, fErr
+		}
+		rp, lErr := replay.Load(fixturePath)
+		if lErr != nil {
+			return DriverOutcome{}, lErr
+		}
+		providerOverride = rp
+	}
+
 	env, err := harnessrun.BuildRunEnv(epCtx, req.Notes, req.Flags, pipeline.Tools, harnessrun.RunEnvHooks{
-		ProviderOverride:      req.ProviderOverride,
+		ProviderOverride:      providerOverride,
 		ModelOverride:         req.Model,
 		EffortOverride:        req.Effort,
 		EffortCeilingOverride: req.EffortCeiling,
@@ -233,9 +253,25 @@ func (d *ManviInProcessDriver) RunEpisode(ctx context.Context, req EpisodeReques
 	}
 
 	busStats := &BusTelemetry{}
-	subMeter := &SubAgentMeter{}
 	sessionID := fmt.Sprintf("manvibench-%s-rep%d-%d", req.Task.Meta.Name, req.Rep, time.Now().UnixNano())
 	systemPrompt := buildBenchSystemPrompt(req.Task, req.SandboxDir)
+
+	if req.SubAgentOverride == nil {
+		subRunner.attach(benchSubAgentConfig{
+			provider:        env.Provider,
+			models:          env.Models,
+			model:           env.Model,
+			effort:          env.Effort,
+			effortCeiling:   env.EffortCeiling,
+			coreToolsOnly:   coreOnly,
+			assertInvariant: harnessrun.AssertInvariant(req.Flags),
+			systemPrompt:    systemPrompt,
+			sessionID:       sessionID,
+			repoPath:        req.SandboxDir,
+			native:          pipeline.Native,
+			tools:           surface.Tools,
+		})
+	}
 
 	loop, err := harnessrun.NewTurnLoop(harnessrun.TurnFace{
 		MaxSteps: req.MaxSteps,

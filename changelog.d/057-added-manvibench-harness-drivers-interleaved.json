@@ -1,7 +1,0 @@
-{
-  "kind": "added",
-  "consumers": [
-    "cli"
-  ],
-  "summary": "`manvibench` now supports pluggable `HarnessDriver` adapters (`manvi` in-process, `manvi-cli`, managed `claude` and `codex` via `codingagent` without nested sandboxes, and non-interactive `opencode`, `aider`, and `pi` CLI drivers with `childenv.Inherit()` credential hygiene and process-group teardown), pinned public git repository tasks (`repo.url`, `repo.commit`, `verify_command`, and `--manifest`), interleaved per-`(task, rep)` scheduling (`--harnesses`, `--schedule=rotate|shuffle`, `--seed`) with unavailable-harness probing and skipping, and per-harness/per-task min-of-N wall time and spread (min, median, max, IQR) reporting in `summary.json` and `report.md`."
-}
