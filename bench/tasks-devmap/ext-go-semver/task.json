@@ -1,0 +1,16 @@
+{
+  "name": "ext-go-semver",
+  "kind": "shell",
+  "language": "go",
+  "repo": {
+    "url": "https://github.com/Masterminds/semver",
+    "commit": "1f3615472a76f40743f093c4223a29c1c05f37e2",
+    "language": "go",
+    "license": "MIT"
+  },
+  "hidden": "hidden_test.sh",
+  "protect": ["version_test.go", "constraint_test.go"],
+  "regression_commands": ["go test ./..."],
+  "timeout": 60,
+  "blurb": "fix SemVer 2.0.0 numeric prerelease identifier comparison without breaking constraint evaluation"
+}

@@ -42,6 +42,8 @@ type EpisodeRow struct {
 	CostUSD           float64           `json:"cost_usd,omitempty"`
 	ToolErrors        int               `json:"tool_errors"`
 	ToolCallTelemetry ToolCallTelemetry `json:"tool_call_telemetry"`
+	DevMapMode        string            `json:"devmap_mode,omitempty"`
+	DevMapInvocations int               `json:"devmap_invocations"`
 	Errors            []string          `json:"errors,omitempty"`
 	Manvi             ManviTelemetry    `json:"manvi"`
 }
@@ -117,15 +119,16 @@ type HeadToHeadReport struct {
 
 // EpisodePayload is the JSON object written to {task}.rep{n}.json.
 type EpisodePayload struct {
-	Model        string         `json:"model"`
-	Config       map[string]any `json:"config"`
-	Task         string         `json:"task"`
-	Row          EpisodeRow     `json:"row"`
-	Protocol     map[string]any `json:"protocol"`
-	Run          map[string]any `json:"run"`
-	VerifyOutput string         `json:"verify_output"`
-	VerifyRecord map[string]any `json:"verify_record,omitempty"`
-	Manvi        ManviTelemetry `json:"manvi"`
+	Model        string          `json:"model"`
+	Config       map[string]any  `json:"config"`
+	Task         string          `json:"task"`
+	Row          EpisodeRow      `json:"row"`
+	Protocol     map[string]any  `json:"protocol"`
+	Run          map[string]any  `json:"run"`
+	VerifyOutput string          `json:"verify_output"`
+	VerifyRecord map[string]any  `json:"verify_record,omitempty"`
+	Manvi        ManviTelemetry  `json:"manvi"`
+	DevMap       *DevMapMetadata `json:"devmap,omitempty"`
 }
 
 type episodeEntry struct {
@@ -369,6 +372,8 @@ func BuildSummary(
 	toolCalls := 0
 	toolErrors := 0
 	aggTel := ToolCallTelemetry{}
+	devmapInvocations := 0
+	devmapExercised := 0
 	repSet := map[int]bool{}
 	walls := make([]float64, 0, n)
 	for _, r := range rows {
@@ -383,6 +388,11 @@ func BuildSummary(
 		toolCalls += asInt(r["tool_calls"])
 		toolErrors += asInt(r["tool_errors"])
 		mergeRowToolCallTelemetry(&aggTel, r)
+		inv := asInt(r["devmap_invocations"])
+		devmapInvocations += inv
+		if inv > 0 {
+			devmapExercised++
+		}
 		repSet[asInt(r["rep"])] = true
 	}
 
@@ -444,6 +454,8 @@ func BuildSummary(
 		"malformed_rate_per_call":     malformedRate,
 		"fallback_rate_per_call":      fallbackRate,
 		"repair_rate_per_call":        repairRate,
+		"devmap_invocations":          devmapInvocations,
+		"devmap_exercised":            devmapExercised,
 		"seed_base":                   unanimousRunField(cell, "seed_base"),
 		"repeat":                      unanimousRunField(cell, "repeat"),
 		"rep_offset":                  unanimousRunField(cell, "rep_offset"),

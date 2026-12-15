@@ -22,11 +22,13 @@ const maxVerifyOutputBytes = 4 << 20 // 4 MiB cap on verifier JSON stdout/stderr
 // VerifyResult is the structured JSON payload emitted by
 // `python3 -m mh.bench verify --task <name> --sandbox <dir>`.
 type VerifyResult struct {
-	Task        string         `json:"task"`
-	Passed      bool           `json:"passed"`
-	Output      string         `json:"output"`
-	ModelFacing string         `json:"model_facing"`
-	Record      map[string]any `json:"record"`
+	Task             string         `json:"task"`
+	Passed           bool           `json:"passed"`
+	HiddenPassed     *bool          `json:"hidden_passed,omitempty"`
+	RegressionPassed *bool          `json:"regression_passed,omitempty"`
+	Output           string         `json:"output"`
+	ModelFacing      string         `json:"model_facing"`
+	Record           map[string]any `json:"record"`
 }
 
 // VerifySandbox delegates hidden-test verification exclusively to

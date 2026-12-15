@@ -8,6 +8,7 @@ import argparse
 import json
 import math
 import os
+import random
 import sys
 from collections import OrderedDict
 
@@ -944,6 +945,10 @@ def stats_report(runs, allow_drift=False, coverage_trials=5000,
         _confirmatory_block(report, delta_by_rep, pair_weights, cell_denoms)
     report["sensitivity"] = _sensitivity(cells, report,
                                          reference_config=reference_config)
+    devmap_lift = evaluate_devmap_lift(cells)
+    if devmap_lift:
+        report["devmap_lift"] = devmap_lift
+        _print_devmap_lift(devmap_lift)
 
     if reference_config == "full":
         print("\n## Interaction  Δ_weaker > Δ_stronger  (empirical full-harness means)\n")
@@ -1095,6 +1100,306 @@ def _finite_number(val):
         return None
     x = float(val)
     return x if math.isfinite(x) else None
+
+
+def bootstrap_ratio_ci(num_xs, den_xs, n_boot=10000, alpha=0.05, rng_seed=0):
+    """Paired percentile bootstrap CI for sum(num_xs) / sum(den_xs).
+
+    Returns (ratio, lo, hi). Resamples paired repeat indices together so
+    on/off measurements from the same repeat stay coupled.
+    """
+    if len(num_xs) != len(den_xs):
+        raise ValueError(f"paired ratio requires equal lengths, got {len(num_xs)} vs {len(den_xs)}")
+    n = len(num_xs)
+    if n == 0:
+        return (float("nan"), float("nan"), float("nan"))
+    nums = [float(x) for x in num_xs]
+    dens = [float(x) for x in den_xs]
+    total_den = sum(dens)
+    if total_den <= 0.0:
+        return (float("nan"), float("nan"), float("nan"))
+    ratio = sum(nums) / total_den
+    if n == 1:
+        return (ratio, ratio, ratio)
+    rng = random.Random(rng_seed)
+    getrandbits = rng.getrandbits
+    k = n.bit_length()
+    boots = []
+    for _ in range(n_boot):
+        s_num = 0.0
+        s_den = 0.0
+        for _ in range(n):
+            i = getrandbits(k)
+            while i >= n:
+                i = getrandbits(k)
+            s_num += nums[i]
+            s_den += dens[i]
+        boots.append(s_num / s_den if s_den > 0.0 else float("nan"))
+    finite_boots = sorted(b for b in boots if math.isfinite(b))
+    if not finite_boots:
+        return (ratio, float("nan"), float("nan"))
+    lo_i = int((alpha / 2.0) * len(finite_boots))
+    hi_i = min(int((1.0 - alpha / 2.0) * len(finite_boots)), len(finite_boots) - 1)
+    return (ratio, finite_boots[lo_i], finite_boots[hi_i])
+
+
+def _sample_cv(xs):
+    """Sample coefficient of variation (std / mean), or None if undefined."""
+    vals = [float(x) for x in xs if isinstance(x, (int, float)) and math.isfinite(x)]
+    if len(vals) < 2:
+        return None
+    m = sum(vals) / len(vals)
+    if m <= 0.0:
+        return None
+    var = sum((x - m) ** 2 for x in vals) / (len(vals) - 1)
+    return math.sqrt(var) / m
+
+
+def _devmap_arm_of(cfg_name, config):
+    """Return 'on', 'off', or None for a cell's DevMap arm."""
+    mode = str((config or {}).get("devmap_mode") or "").strip().lower()
+    if mode in ("on", "off"):
+        return mode
+    low = str(cfg_name or "").strip().lower()
+    if low in ("devmap-on", "devmap_on"):
+        return "on"
+    if low in ("devmap-off", "devmap_off"):
+        return "off"
+    return None
+
+
+def _row_tokens(row):
+    return float((row.get("prompt_tokens") or 0) + (row.get("output_tokens") or 0))
+
+
+def _row_wall_s(row):
+    v = _finite_number(row.get("wall_s"))
+    return v if v is not None else 0.0
+
+
+def _row_cost(row):
+    return _finite_number(row.get("cost_usd"))
+
+
+def evaluate_devmap_lift(cells, n_boot=10000):
+    """Compute paired DevMap-on vs DevMap-off lift statistics and enforce the
+    identical-repeat noise-floor gate for every model with both arms.
+    """
+    by_model = OrderedDict()
+    for (model, cfg), cell in cells.items():
+        arm = _devmap_arm_of(cfg, cell.get("config"))
+        if arm is None:
+            continue
+        by_model.setdefault(model, {})[arm] = cell
+
+    out = OrderedDict()
+    for model, arms in by_model.items():
+        if "on" not in arms or "off" not in arms:
+            continue
+        on_rows = usable_rows(arms["on"]["rows"])
+        off_rows = usable_rows(arms["off"]["rows"])
+
+        on_by_rep = {}
+        for r in on_rows:
+            on_by_rep.setdefault(r.get("rep", 0), {})[r.get("task")] = r
+        off_by_rep = {}
+        for r in off_rows:
+            off_by_rep.setdefault(r.get("rep", 0), {})[r.get("task")] = r
+
+        shared_reps = sorted(set(on_by_rep) & set(off_by_rep))
+        if not shared_reps:
+            continue
+
+        pass_on_rates, pass_off_rates, pass_deltas = [], [], []
+        wall_on_reps, wall_off_reps = [], []
+        tok_on_reps, tok_off_reps = [], []
+        cost_on_reps, cost_off_reps = [], []
+        has_cost = True
+        pair_weights = []
+        n_paired_episodes = 0
+
+        for rep in shared_reps:
+            shared_tasks = sorted(set(on_by_rep[rep]) & set(off_by_rep[rep]))
+            if not shared_tasks:
+                continue
+            p_on = sum(1 for t in shared_tasks if on_by_rep[rep][t].get("passed") is True)
+            p_off = sum(1 for t in shared_tasks if off_by_rep[rep][t].get("passed") is True)
+            n_t = len(shared_tasks)
+            n_paired_episodes += n_t
+            pair_weights.append(n_t)
+            pass_on_rates.append(p_on / n_t)
+            pass_off_rates.append(p_off / n_t)
+            pass_deltas.append((p_on - p_off) / n_t)
+            wall_on_reps.append(sum(_row_wall_s(on_by_rep[rep][t]) for t in shared_tasks))
+            wall_off_reps.append(sum(_row_wall_s(off_by_rep[rep][t]) for t in shared_tasks))
+            tok_on_reps.append(sum(_row_tokens(on_by_rep[rep][t]) for t in shared_tasks))
+            tok_off_reps.append(sum(_row_tokens(off_by_rep[rep][t]) for t in shared_tasks))
+            c_on = [_row_cost(on_by_rep[rep][t]) for t in shared_tasks]
+            c_off = [_row_cost(off_by_rep[rep][t]) for t in shared_tasks]
+            if any(v is None for v in c_on) or any(v is None for v in c_off):
+                has_cost = False
+            else:
+                cost_on_reps.append(sum(c_on))
+                cost_off_reps.append(sum(c_off))
+
+        n_rep = len(pair_weights)
+        if n_rep == 0:
+            continue
+
+        pass_delta_ci = bootstrap_ci(pass_deltas, n_boot=n_boot, weights=pair_weights)
+        pass_ratio_ci = bootstrap_ratio_ci(pass_on_rates, pass_off_rates, n_boot=n_boot)
+        wall_ratio_ci = bootstrap_ratio_ci(wall_on_reps, wall_off_reps, n_boot=n_boot)
+        tok_ratio_ci = bootstrap_ratio_ci(tok_on_reps, tok_off_reps, n_boot=n_boot)
+        cost_ratio_ci = (
+            bootstrap_ratio_ci(cost_on_reps, cost_off_reps, n_boot=n_boot)
+            if has_cost and len(cost_on_reps) == n_rep
+            else None
+        )
+
+        # Identical-repeat noise-floor gate:
+        # 1. Require >= 2 repeats so resampling is meaningful.
+        # 2. Flag zero-variance identical repeats (degenerate zero-width CIs).
+        # 3. Compute within-arm control repeat CV (noise floor) for wall_s and tokens.
+        # 4. Refuse if control arm recorded any DevMap invocations.
+        degenerate_metrics = {}
+        if why := ci_degeneracy(pass_deltas):
+            degenerate_metrics["pass_rate_delta"] = why
+        wall_per_rep_ratios = [
+            (a / b) for a, b in zip(wall_on_reps, wall_off_reps) if b > 0.0
+        ]
+        if wall_per_rep_ratios:
+            if why := ci_degeneracy(wall_per_rep_ratios):
+                degenerate_metrics["wall_s_ratio"] = why
+        tok_per_rep_ratios = [
+            (a / b) for a, b in zip(tok_on_reps, tok_off_reps) if b > 0.0
+        ]
+        if tok_per_rep_ratios:
+            if why := ci_degeneracy(tok_per_rep_ratios):
+                degenerate_metrics["tokens_ratio"] = why
+
+        ctrl_wall_cv = _sample_cv(wall_off_reps)
+        ctrl_tok_cv = _sample_cv(tok_off_reps)
+
+        inv_on = sum(int(r.get("devmap_invocations") or 0) for r in on_rows)
+        ex_on = sum(1 for r in on_rows if int(r.get("devmap_invocations") or 0) > 0)
+        inv_off = sum(int(r.get("devmap_invocations") or 0) for r in off_rows)
+
+        gate_reasons = []
+        if n_rep < 2:
+            gate_reasons.append("insufficient_repeats")
+        if degenerate_metrics:
+            gate_reasons.append("identical_repeats_zero_variance")
+        if inv_off > 0:
+            gate_reasons.append("control_arm_contaminated")
+
+        def _clears_ratio(ci_trip, noise_cv, metric_name):
+            r, lo, hi = ci_trip
+            if metric_name in degenerate_metrics or not (math.isfinite(r) and math.isfinite(lo) and math.isfinite(hi)):
+                return False
+            excludes_one = (hi < 1.0) or (lo > 1.0)
+            floor = noise_cv if noise_cv is not None else 0.0
+            return bool(excludes_one and abs(1.0 - r) > floor)
+
+        pass_clears = bool(
+            "pass_rate_delta" not in degenerate_metrics
+            and math.isfinite(pass_delta_ci[1])
+            and math.isfinite(pass_delta_ci[2])
+            and (pass_delta_ci[1] > 0.0 or pass_delta_ci[2] < 0.0)
+        )
+
+        gate = {
+            "passed": len(gate_reasons) == 0,
+            "reasons": gate_reasons,
+            "n_repeats": n_rep,
+            "control_wall_s_cv": ctrl_wall_cv,
+            "control_tokens_cv": ctrl_tok_cv,
+            "degenerate_metrics": degenerate_metrics,
+            "above_noise_floor": {
+                "pass_rate": pass_clears,
+                "wall_s": _clears_ratio(wall_ratio_ci, ctrl_wall_cv, "wall_s_ratio"),
+                "tokens": _clears_ratio(tok_ratio_ci, ctrl_tok_cv, "tokens_ratio"),
+            },
+        }
+
+        out[model] = {
+            "n_repeats": n_rep,
+            "reps": shared_reps,
+            "n_paired_episodes": n_paired_episodes,
+            "pass_rate_on": sum(pass_on_rates) / n_rep,
+            "pass_rate_off": sum(pass_off_rates) / n_rep,
+            "pass_rate_delta": {
+                "mean": pass_delta_ci[0],
+                "lo": pass_delta_ci[1],
+                "hi": pass_delta_ci[2],
+            },
+            "pass_rate_ratio": {
+                "ratio": pass_ratio_ci[0],
+                "lo": pass_ratio_ci[1],
+                "hi": pass_ratio_ci[2],
+            },
+            "wall_s_ratio": {
+                "ratio": wall_ratio_ci[0],
+                "lo": wall_ratio_ci[1],
+                "hi": wall_ratio_ci[2],
+                "total_on": sum(wall_on_reps),
+                "total_off": sum(wall_off_reps),
+            },
+            "tokens_ratio": {
+                "ratio": tok_ratio_ci[0],
+                "lo": tok_ratio_ci[1],
+                "hi": tok_ratio_ci[2],
+                "total_on": sum(tok_on_reps),
+                "total_off": sum(tok_off_reps),
+            },
+            "cost_ratio": (
+                {
+                    "ratio": cost_ratio_ci[0],
+                    "lo": cost_ratio_ci[1],
+                    "hi": cost_ratio_ci[2],
+                    "total_on": sum(cost_on_reps),
+                    "total_off": sum(cost_off_reps),
+                }
+                if cost_ratio_ci is not None
+                else None
+            ),
+            "adoption": {
+                "devmap_invocations_on": inv_on,
+                "devmap_exercised_on": ex_on,
+                "n_on": len(on_rows),
+                "adoption_rate_on": (ex_on / len(on_rows)) if on_rows else 0.0,
+                "devmap_invocations_off": inv_off,
+            },
+            "noise_floor_gate": gate,
+        }
+    return out
+
+
+def _fmt_ratio(entry):
+    if not entry:
+        return "n/a"
+    r, lo, hi = entry.get("ratio"), entry.get("lo"), entry.get("hi")
+    if r is None or lo is None or hi is None or not (math.isfinite(r) and math.isfinite(lo) and math.isfinite(hi)):
+        return "n/a"
+    return f"{r:5.3f}x [{lo:.3f}, {hi:.3f}]"
+
+
+def _print_devmap_lift(lift):
+    print("\n## DevMap lift comparison (on vs off, paired by repeat)\n")
+    print(f"{'model':<28} {'n':>2}  {'Δpass [95% CI]':<22} {'tokens on/off':<22} {'wall_s on/off':<22} gate")
+    print("-" * 112)
+    for model, v in lift.items():
+        pd = v["pass_rate_delta"]
+        pd_s = _fmt_ci((pd["mean"], pd["lo"], pd["hi"]), as_pct=False)
+        tok_s = _fmt_ratio(v["tokens_ratio"])
+        wall_s = _fmt_ratio(v["wall_s_ratio"])
+        gate = v["noise_floor_gate"]
+        gate_s = "PASS" if gate["passed"] else "FAIL(" + ",".join(gate["reasons"]) + ")"
+        print(f"{model:<28} {v['n_repeats']:>2}  {pd_s:<22} {tok_s:<22} {wall_s:<22} {gate_s}")
+        ad = v["adoption"]
+        print(f"  adoption: {ad['devmap_exercised_on']}/{ad['n_on']} episodes "
+              f"({ad['devmap_invocations_on']} calls on, {ad['devmap_invocations_off']} calls off)")
+        if v.get("cost_ratio"):
+            print(f"  cost on/off: {_fmt_ratio(v['cost_ratio'])}")
 
 
 def load_baseline(path):
@@ -1739,6 +2044,9 @@ def main():
                     help="optional precomputed ergonomics JSON report to merge into report['ergonomics'].")
     ap.add_argument("--ergonomics-timeout", type=float, default=600.0, metavar="SECONDS",
                     help="wall-clock bound on --ergonomics-cli (default 600); a timeout or non-zero exit fails the run.")
+    ap.add_argument("--fail-on-noise-floor", action="store_true",
+                    help="exit 1 when any DevMap lift comparison fails the "
+                         "identical-repeat noise-floor gate.")
     args = ap.parse_args()
     ref_cfg = (args.reference_config or "").strip()
     if not ref_cfg:
@@ -1908,6 +2216,17 @@ def main():
             print("error: regression gate failed ("
                   + ", ".join(gate["failure_reasons"]) + ")", file=sys.stderr)
         raise SystemExit(1)
+    if args.fail_on_noise_floor:
+        lift = report.get("devmap_lift") or {}
+        failed_models = [
+            f"{m} ({','.join(v['noise_floor_gate']['reasons'])})"
+            for m, v in lift.items()
+            if not v["noise_floor_gate"]["passed"]
+        ]
+        if failed_models:
+            print("error: DevMap identical-repeat noise-floor gate failed: "
+                  + "; ".join(failed_models), file=sys.stderr)
+            raise SystemExit(1)
 
 
 def _print_ergonomics_summary(erg):

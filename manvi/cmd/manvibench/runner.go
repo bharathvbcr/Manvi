@@ -70,8 +70,13 @@ type RunnerConfig struct {
 	// Transcripts opts in to writing each episode's scrubbed raw NDJSON
 	// transcript under <outdir>/transcripts/ (--transcripts).
 	Transcripts bool
-	Out         io.Writer
-	Notes       io.Writer
+	// DevMapMode, DevMapBin and DevMapSHA256 select the DevMap lift arm
+	// (--devmap-mode, --devmap-bin, --devmap-sha256).
+	DevMapMode   string
+	DevMapBin    string
+	DevMapSHA256 string
+	Out          io.Writer
+	Notes        io.Writer
 	// ProviderOverride, when non-nil, injects a deterministic provider (such as
 	// replay.Provider) for testing without contacting a live LLM endpoint.
 	ProviderOverride llm.Provider
@@ -198,6 +203,12 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 	if cfg.WorkDir == "" {
 		cfg.WorkDir = filepath.Join(cfg.BenchRoot, ".manvibench-work")
 	}
+
+	devmapCfg, err := ResolveDevMapConfig(cfg.DevMapMode, cfg.DevMapBin, cfg.DevMapSHA256)
+	if err != nil {
+		return RunResult{}, err
+	}
+
 	scheduleMode := strings.ToLower(strings.TrimSpace(cfg.ScheduleMode))
 	if scheduleMode == "" {
 		scheduleMode = "rotate"
@@ -239,6 +250,13 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 	}
 	if err := refuseUncontainedHarnesses(active, allowUncontained); err != nil {
 		return RunResult{}, err
+	}
+	if devmapCfg.Mode == DevMapModeOn {
+		for _, d := range active {
+			if d.name != "manvi" {
+				return RunResult{}, fmt.Errorf("--devmap-mode=on runs only the in-process manvi harness; %q cannot be given the indexed workspace", d.name)
+			}
+		}
 	}
 
 	var tasks []Task
@@ -421,6 +439,8 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		"effort":          cfg.Effort,
 		"effort_ceiling":  cfg.EffortCeiling,
 		"harnesses":       requested,
+		"devmap_mode":     devmapCfg.Mode,
+		"devmap_sha256":   devmapCfg.SHA256,
 	}
 	protocol := buildProtocol(ctx, cfg, reg, providerName, maxSteps, allowUncontained)
 	protocol["schedule_mode"] = scheduleMode
@@ -498,7 +518,7 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 
 			payload, transcript, err := runOneEpisodeWithDriver(
 				ctx, cfg, reg, rd.driver, task, round.Rep, epSeed, maxSteps,
-				allowUncontained, modelLabel, harnessConfigMeta, harnessProtocol, runMeta, resolvedLocal,
+				allowUncontained, modelLabel, devmapCfg, harnessConfigMeta, harnessProtocol, runMeta, resolvedLocal,
 			)
 			if err != nil {
 				return RunResult{}, err
@@ -664,6 +684,7 @@ func runOneEpisodeWithDriver(
 	maxSteps int,
 	allowUncontained bool,
 	cellModel string,
+	devmapCfg DevMapConfig,
 	configMeta map[string]any,
 	protocol map[string]any,
 	runMeta map[string]any,
@@ -692,6 +713,20 @@ func runOneEpisodeWithDriver(
 		return EpisodePayload{}, nil, err
 	}
 
+	devmapIndexed := false
+	var devmapDeny []string
+	if devmapCfg.Mode == DevMapModeOn {
+		if err := PrepareDevMapSandbox(ctx, devmapCfg, sandboxDir, privateTmpDir); err != nil {
+			return EpisodePayload{}, nil, fmt.Errorf("prepare devmap sandbox for %s: %w", task.Meta.Name, err)
+		}
+		devmapIndexed = true
+	} else {
+		if err := EnsureControlArmIsolation(sandboxDir); err != nil {
+			return EpisodePayload{}, nil, fmt.Errorf("control-arm isolation for %s: %w", task.Meta.Name, err)
+		}
+		devmapDeny = ControlArmDenyPaths(cfg.DevMapBin)
+	}
+
 	driverOut, err := driver.RunEpisode(ctx, EpisodeRequest{
 		Task:             task,
 		Rep:              rep,
@@ -710,6 +745,8 @@ func runOneEpisodeWithDriver(
 		ProviderOverride: cfg.ProviderOverride,
 		SubAgentOverride: cfg.SubAgentOverride,
 		ResolvedLocal:    resolvedLocal,
+		DevMapEnabled:    devmapCfg.Mode == DevMapModeOn,
+		ExtraDenyPaths:   devmapDeny,
 	})
 	if err != nil {
 		return EpisodePayload{}, nil, err
@@ -763,6 +800,8 @@ func runOneEpisodeWithDriver(
 		CostUSD:           driverOut.CostUSD,
 		ToolErrors:        driverOut.ToolErrors,
 		ToolCallTelemetry: driverOut.Manvi.ToolCalls,
+		DevMapMode:        devmapCfg.Mode,
+		DevMapInvocations: driverOut.DevMapInvocations,
 		Errors:            errSamples,
 		Manvi:             driverOut.Manvi,
 	}
@@ -777,6 +816,12 @@ func runOneEpisodeWithDriver(
 		VerifyOutput: verifyOutput,
 		VerifyRecord: verifyRecord,
 		Manvi:        driverOut.Manvi,
+		DevMap: &DevMapMetadata{
+			Mode:        devmapCfg.Mode,
+			SHA256:      devmapCfg.SHA256,
+			Indexed:     devmapIndexed,
+			Invocations: driverOut.DevMapInvocations,
+		},
 	}, driverOut.Transcript, nil
 }
 
@@ -1013,11 +1058,14 @@ func extractSummaryRows(summary map[string]any) []map[string]any {
 	return rows
 }
 
-func buildBenchSystemPrompt(task Task, sandboxDir string) string {
+func buildBenchSystemPrompt(task Task, sandboxDir string, devmapEnabled bool) string {
 	var b strings.Builder
 	b.WriteString("You are Manvi, an autonomous software engineering agent.\n")
 	b.WriteString("Solve the coding task inside the workspace directory using the provided tools.\n")
 	b.WriteString("Do not modify protected test files. Run the provided tests to verify your fix before finishing.\n")
+	if devmapEnabled {
+		b.WriteString("DevMap has indexed this workspace (.devmap/) and generated workspace guides.\n")
+	}
 	fmt.Fprintf(&b, "Workspace: %s\n", sandboxDir)
 	if len(task.Meta.Protect) > 0 {
 		fmt.Fprintf(&b, "Protected files (do not modify): %s\n", strings.Join(task.Meta.Protect, ", "))

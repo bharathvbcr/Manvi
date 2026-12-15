@@ -10,12 +10,15 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
 )
+
+var pinnedCommitRe = regexp.MustCompile(`^[0-9a-fA-F]{7,40}$`)
 
 // RepoSpec pins a public git repository by URL and commit SHA for reproducible
 // benchmark episodes.
@@ -38,6 +41,10 @@ type TaskMeta struct {
 	Repo          *RepoSpec `json:"repo,omitempty"`
 	VerifyCommand []string  `json:"verify_command,omitempty"`
 	Prompt        string    `json:"prompt,omitempty"`
+	// Language and RegressionCommands describe multi-language fixtures:
+	// mh.bench verify runs each regression command after the hidden test.
+	Language           string   `json:"language,omitempty"`
+	RegressionCommands []string `json:"regression_commands,omitempty"`
 }
 
 // TaskManifest is the JSON schema for a standalone public-repo task manifest
@@ -220,6 +227,11 @@ func loadOneTask(dir string) (Task, error) {
 	}
 	if meta.Timeout <= 0 {
 		meta.Timeout = 120
+	}
+	if meta.Repo != nil && strings.TrimSpace(meta.Repo.Commit) != "" {
+		if !pinnedCommitRe.MatchString(strings.TrimSpace(meta.Repo.Commit)) {
+			return Task{}, fmt.Errorf("task %s has unpinned repo.commit %q: must be a 7-40 hex commit SHA", meta.Name, meta.Repo.Commit)
+		}
 	}
 
 	var instruction string

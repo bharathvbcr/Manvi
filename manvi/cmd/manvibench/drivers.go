@@ -73,6 +73,11 @@ type EpisodeRequest struct {
 	// ResolvedLocal is the local endpoint Run resolved and vetted for a
 	// --provider local cell; the in-process driver serves the episode from it.
 	ResolvedLocal resolvedLocalEndpoint
+	// DevMapEnabled tells the in-process agent the sandbox carries a DevMap
+	// index (--devmap-mode=on); ExtraDenyPaths are further paths its OS
+	// containment denies (the control arm's host devmap binaries).
+	DevMapEnabled  bool
+	ExtraDenyPaths []string
 }
 
 // DriverOutcome is the normalized result of executing one episode under any
@@ -95,6 +100,8 @@ type DriverOutcome struct {
 	// Transcript is set by the in-process driver only: the episode's session
 	// log, usage and credential scrubber, for --transcripts.
 	Transcript *episodeTranscript
+	// DevMapInvocations counts the in-process agent's DevMap tool calls.
+	DevMapInvocations int
 }
 
 // HarnessDriver executes one task episode inside an isolated sandbox and
@@ -221,7 +228,7 @@ func (d *ManviInProcessDriver) RunEpisode(ctx context.Context, req EpisodeReques
 	if req.AllowUncontained {
 		containmentMode = devcouncil.ContainmentOff
 	}
-	denyPaths := ProtectedRoots(req.BenchRoot, req.Task.Dir)
+	denyPaths := append(ProtectedRoots(req.BenchRoot, req.Task.Dir), req.ExtraDenyPaths...)
 
 	subMeter := &SubAgentMeter{}
 	subRunner := newMeteredSubAgentRunner(subMeter, req.SubAgentOverride)
@@ -287,7 +294,7 @@ func (d *ManviInProcessDriver) RunEpisode(ctx context.Context, req EpisodeReques
 
 	busStats := &BusTelemetry{}
 	sessionID := fmt.Sprintf("manvibench-%s-rep%d-%d", req.Task.Meta.Name, req.Rep, time.Now().UnixNano())
-	systemPrompt := buildBenchSystemPrompt(req.Task, req.SandboxDir)
+	systemPrompt := buildBenchSystemPrompt(req.Task, req.SandboxDir, req.DevMapEnabled)
 
 	if req.SubAgentOverride == nil {
 		subRunner.attach(benchSubAgentConfig{
@@ -371,6 +378,8 @@ func (d *ManviInProcessDriver) RunEpisode(ctx context.Context, req EpisodeReques
 		Model:        modelName,
 		Manvi:        tel,
 		Transcript:   &episodeTranscript{log: log, usage: outcome.Usage, scrub: env.Scrubber.Clean},
+
+		DevMapInvocations: CountDevMapInvocations(log),
 	}, nil
 }
 

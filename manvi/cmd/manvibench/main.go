@@ -65,6 +65,9 @@ func runCLI(args []string) error {
 		transcripts      bool
 		allowRemoteBase  bool
 		allowClone       bool
+		devmapMode       string
+		devmapBin        string
+		devmapSHA256     string
 		cpuProfile       string
 		memProfile       string
 	)
@@ -104,6 +107,9 @@ func runCLI(args []string) error {
 	fs.BoolVar(&allowClone, "allow-network-clone", false, "Allow --manifest repo tasks to clone repo.url over the network (each checkout is verified against repo.commit)")
 	fs.BoolVar(&allowRemoteBase, "allow-remote-base-url", false, "Allow --provider local to target a server that is not on loopback (residency checks then describe that host, not this one)")
 	fs.BoolVar(&transcripts, "transcripts", false, "Write each episode's scrubbed raw NDJSON transcript (0600) under <cell>/transcripts/")
+	fs.StringVar(&devmapMode, "devmap-mode", DevMapModeOff, "DevMap lift evaluation arm mode (off or on)")
+	fs.StringVar(&devmapBin, "devmap-bin", "", "Path to pinned devmap binary (used when --devmap-mode=on)")
+	fs.StringVar(&devmapSHA256, "devmap-sha256", "", "Expected hex SHA-256 checksum of the devmap binary")
 	fs.StringVar(&cpuProfile, "cpuprofile", "", "Write Go CPU profile to this file")
 	fs.StringVar(&memProfile, "memprofile", "", "Write Go heap memory profile to this file")
 
@@ -202,6 +208,9 @@ func runCLI(args []string) error {
 		Transcripts:        transcripts,
 		AllowRemoteBaseURL: allowRemoteBase,
 		AllowNetworkClone:  allowClone,
+		DevMapMode:         devmapMode,
+		DevMapBin:          devmapBin,
+		DevMapSHA256:       devmapSHA256,
 		Out:                os.Stdout,
 		Notes:              os.Stderr,
 	})
