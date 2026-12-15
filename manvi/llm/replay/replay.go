@@ -265,7 +265,6 @@ var (
 	_ llm.ReasoningReplayer          = (*Record)(nil)
 	_ llm.TextOnlyToolHistory        = (*Record)(nil)
 	_ llm.ContextCapabilityProvider  = (*Record)(nil)
-	_ llm.ContextTextOnlyToolHistory = (*Record)(nil)
 	_ budget.UsageReporter           = (*recordingStream)(nil)
 )
 
@@ -357,14 +356,8 @@ func (r *Record) ReplayableOn(fromModel, toModel string) bool {
 
 // RequiresTextOnlyToolHistory forwards the inner provider's text-only tool
 // history rule.
-func (r *Record) RequiresTextOnlyToolHistory(model string) bool {
-	return llm.RequiresTextOnlyToolHistory(r.inner, model)
-}
-
-// RequiresTextOnlyToolHistoryContext forwards llm.ContextTextOnlyToolHistory
-// to the inner provider.
-func (r *Record) RequiresTextOnlyToolHistoryContext(ctx context.Context, model string) bool {
-	return llm.RequiresTextOnlyToolHistoryContext(ctx, r.inner, model)
+func (r *Record) RequiresTextOnlyToolHistory(ctx context.Context, model string) bool {
+	return llm.RequiresTextOnlyToolHistory(ctx, r.inner, model)
 }
 
 func (r *Record) Stream(ctx context.Context, req llm.Request) (llm.Stream, error) {

@@ -25,8 +25,7 @@ func (p *contextAwareReplayInner) CapabilityContext(ctx context.Context, model s
 	}
 	return llm.Capability{Provider: "ctx-inner", Model: model, ContextWindow: 65536}, true
 }
-func (p *contextAwareReplayInner) RequiresTextOnlyToolHistory(string) bool { return false }
-func (p *contextAwareReplayInner) RequiresTextOnlyToolHistoryContext(ctx context.Context, model string) bool {
+func (p *contextAwareReplayInner) RequiresTextOnlyToolHistory(ctx context.Context, model string) bool {
 	p.textOnlyCtx = ctx
 	return ctx.Err() == nil && model == "text-only"
 }
@@ -50,11 +49,11 @@ func TestRecordForwardsContextCapabilityAndTextOnlyToolHistory(t *testing.T) {
 		t.Fatalf("recorded capabilities = %+v, want 1 entry with window 65536", rec.Fixture().Capabilities)
 	}
 
-	if !llm.RequiresTextOnlyToolHistoryContext(ctx, rec, "text-only") {
-		t.Fatal("RequiresTextOnlyToolHistoryContext = false, want true")
+	if !llm.RequiresTextOnlyToolHistory(ctx, rec, "text-only") {
+		t.Fatal("RequiresTextOnlyToolHistory = false, want true")
 	}
 	if inner.textOnlyCtx != ctx {
-		t.Fatal("replay.Record did not forward ctx to inner RequiresTextOnlyToolHistoryContext")
+		t.Fatal("replay.Record did not forward ctx to inner RequiresTextOnlyToolHistory")
 	}
 
 	cancelled, cancel := context.WithCancel(context.Background())
@@ -62,7 +61,7 @@ func TestRecordForwardsContextCapabilityAndTextOnlyToolHistory(t *testing.T) {
 	if _, ok := llm.CapabilityFor(cancelled, rec, "m1"); ok {
 		t.Fatal("CapabilityFor(cancelled) = ok, want false")
 	}
-	if llm.RequiresTextOnlyToolHistoryContext(cancelled, rec, "text-only") {
-		t.Fatal("RequiresTextOnlyToolHistoryContext(cancelled) = true, want false")
+	if llm.RequiresTextOnlyToolHistory(cancelled, rec, "text-only") {
+		t.Fatal("RequiresTextOnlyToolHistory(cancelled) = true, want false")
 	}
 }

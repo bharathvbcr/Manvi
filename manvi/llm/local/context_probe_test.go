@@ -87,7 +87,7 @@ func TestCapabilityContextReturnsImmediatelyWhenCancelled(t *testing.T) {
 	}
 }
 
-func TestRequiresTextOnlyToolHistoryContextReturnsImmediatelyWhenCancelled(t *testing.T) {
+func TestRequiresTextOnlyToolHistoryReturnsImmediatelyWhenCancelled(t *testing.T) {
 	const model = "completion-only"
 	var allowRespond atomic.Bool
 	allowRespond.Store(true)
@@ -130,17 +130,17 @@ func TestRequiresTextOnlyToolHistoryContextReturnsImmediatelyWhenCancelled(t *te
 	// Cold cache against hung server.
 	allowRespond.Store(false)
 	start := time.Now()
-	if llm.RequiresTextOnlyToolHistoryContext(cancelled, a, model) {
-		t.Fatal("cold RequiresTextOnlyToolHistoryContext(cancelled) = true, want false")
+	if llm.RequiresTextOnlyToolHistory(cancelled, a, model) {
+		t.Fatal("cold RequiresTextOnlyToolHistory(cancelled) = true, want false")
 	}
 	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
-		t.Fatalf("cold RequiresTextOnlyToolHistoryContext(cancelled) took %s, want <200ms", elapsed)
+		t.Fatalf("cold RequiresTextOnlyToolHistory(cancelled) took %s, want <200ms", elapsed)
 	}
 
 	// Warm cache: should detect text-only tool history.
 	allowRespond.Store(true)
-	if !llm.RequiresTextOnlyToolHistoryContext(context.Background(), a, model) {
-		t.Fatal("warm RequiresTextOnlyToolHistoryContext = false, want true")
+	if !llm.RequiresTextOnlyToolHistory(context.Background(), a, model) {
+		t.Fatal("warm RequiresTextOnlyToolHistory = false, want true")
 	}
 
 	// Expire TTL and hang server: PrepareHistoryForContext with cancelled ctx

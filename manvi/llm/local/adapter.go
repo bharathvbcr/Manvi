@@ -672,10 +672,7 @@ func (a *Adapter) ReplayableOn(fromModel, toModel string) bool {
 	return ReplayableOn(fromModel, toModel)
 }
 
-var (
-	_ llm.TextOnlyToolHistory        = (*Adapter)(nil)
-	_ llm.ContextTextOnlyToolHistory = (*Adapter)(nil)
-)
+var _ llm.TextOnlyToolHistory = (*Adapter)(nil)
 
 // RequiresTextOnlyToolHistory answers llm.TextOnlyToolHistory for this adapter.
 //
@@ -687,15 +684,9 @@ var (
 // runs a bounded single-flight probe via dimensionsFor (using DiscoveryTimeout)
 // and caches the result; when probing is disabled (AssumeModelServed or
 // TrustDeclaredContext) or the server is unreachable, CapabilitiesKnown is
-// false and this returns false.
-func (a *Adapter) RequiresTextOnlyToolHistory(model string) bool {
-	return a.RequiresTextOnlyToolHistoryContext(context.Background(), model)
-}
-
-// RequiresTextOnlyToolHistoryContext answers llm.ContextTextOnlyToolHistory for
-// this adapter, propagating ctx to dimensionsFor so cancelled callers exit
-// immediately without waiting for DiscoveryTimeout.
-func (a *Adapter) RequiresTextOnlyToolHistoryContext(ctx context.Context, model string) bool {
+// false and this returns false. ctx is propagated to dimensionsFor, so a
+// cancelled caller stops waiting at once instead of for DiscoveryTimeout.
+func (a *Adapter) RequiresTextOnlyToolHistory(ctx context.Context, model string) bool {
 	if !a.cfg.SupportsTools || strings.TrimSpace(model) == "" {
 		return false
 	}

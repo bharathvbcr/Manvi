@@ -25,8 +25,7 @@ func (p *contextAwareObservingInner) CapabilityContext(ctx context.Context, mode
 	}
 	return llm.Capability{Provider: "ctx-inner", Model: model, ContextWindow: 65536}, true
 }
-func (p *contextAwareObservingInner) RequiresTextOnlyToolHistory(string) bool { return false }
-func (p *contextAwareObservingInner) RequiresTextOnlyToolHistoryContext(ctx context.Context, model string) bool {
+func (p *contextAwareObservingInner) RequiresTextOnlyToolHistory(ctx context.Context, model string) bool {
 	p.textOnlyCtx = ctx
 	return ctx.Err() == nil && model == "text-only"
 }
@@ -47,11 +46,11 @@ func TestManviObservingProviderForwardsContextCapabilityAndTextOnlyToolHistory(t
 		t.Fatal("manviObservingProvider did not forward ctx to inner CapabilityContext")
 	}
 
-	if !llm.RequiresTextOnlyToolHistoryContext(ctx, wrapped, "text-only") {
-		t.Fatal("RequiresTextOnlyToolHistoryContext = false, want true")
+	if !llm.RequiresTextOnlyToolHistory(ctx, wrapped, "text-only") {
+		t.Fatal("RequiresTextOnlyToolHistory = false, want true")
 	}
 	if inner.textOnlyCtx != ctx {
-		t.Fatal("manviObservingProvider did not forward ctx to inner RequiresTextOnlyToolHistoryContext")
+		t.Fatal("manviObservingProvider did not forward ctx to inner RequiresTextOnlyToolHistory")
 	}
 
 	cancelled, cancel := context.WithCancel(context.Background())
@@ -59,7 +58,7 @@ func TestManviObservingProviderForwardsContextCapabilityAndTextOnlyToolHistory(t
 	if _, ok := llm.CapabilityFor(cancelled, wrapped, "m1"); ok {
 		t.Fatal("CapabilityFor(cancelled) = ok, want false")
 	}
-	if llm.RequiresTextOnlyToolHistoryContext(cancelled, wrapped, "text-only") {
-		t.Fatal("RequiresTextOnlyToolHistoryContext(cancelled) = true, want false")
+	if llm.RequiresTextOnlyToolHistory(cancelled, wrapped, "text-only") {
+		t.Fatal("RequiresTextOnlyToolHistory(cancelled) = true, want false")
 	}
 }

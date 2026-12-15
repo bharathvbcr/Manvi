@@ -79,7 +79,6 @@ var (
 	_ llm.TextOnlyToolHistory        = (*Provider)(nil)
 	_ llm.RuntimeContextProber       = (*Provider)(nil)
 	_ llm.ContextCapabilityProvider  = (*Provider)(nil)
-	_ llm.ContextTextOnlyToolHistory = (*Provider)(nil)
 	_ budget.MaxTokensReporter       = (*Provider)(nil)
 	_ budget.SearchBounder           = (*Provider)(nil)
 	_ budget.UnbilledRejector        = (*Provider)(nil)
@@ -125,20 +124,11 @@ func (p *Provider) ReplayableOn(fromModel, toModel string) bool {
 // RequiresTextOnlyToolHistory forwards llm.TextOnlyToolHistory to the inner
 // provider, so wrapping a completion-only local adapter for egress scrubbing
 // never changes how PrepareHistoryFor lowers tool calls and results.
-func (p *Provider) RequiresTextOnlyToolHistory(model string) bool {
+func (p *Provider) RequiresTextOnlyToolHistory(ctx context.Context, model string) bool {
 	if p == nil {
 		return false
 	}
-	return llm.RequiresTextOnlyToolHistory(p.Inner, model)
-}
-
-// RequiresTextOnlyToolHistoryContext forwards llm.ContextTextOnlyToolHistory
-// to the inner provider.
-func (p *Provider) RequiresTextOnlyToolHistoryContext(ctx context.Context, model string) bool {
-	if p == nil {
-		return false
-	}
-	return llm.RequiresTextOnlyToolHistoryContext(ctx, p.Inner, model)
+	return llm.RequiresTextOnlyToolHistory(ctx, p.Inner, model)
 }
 
 // ProbeRuntimeContext forwards llm.RuntimeContextProber to the inner provider.

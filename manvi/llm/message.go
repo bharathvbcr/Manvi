@@ -248,48 +248,32 @@ type ReasoningReplayer interface {
 // Lowering tool history in PrepareHistoryFor keeps wire serialization, token
 // budgeting, and history inspection aligned on the exact text sent to the model.
 //
+// The answer may need network discovery (a local server's model listing), so
+// it takes the caller's context: a cancelled turn stops waiting on it. A
+// wrapping provider forwards ctx unchanged through RequiresTextOnlyToolHistory.
+//
 // An adapter that does not implement this interface is treated as supporting
 // native tool history blocks (returning false).
 type TextOnlyToolHistory interface {
-	RequiresTextOnlyToolHistory(model string) bool
-}
-
-// ContextTextOnlyToolHistory is optionally implemented by a Provider whose
-// text-only tool history check may perform network discovery and should honour
-// a caller-supplied context.
-type ContextTextOnlyToolHistory interface {
-	RequiresTextOnlyToolHistoryContext(ctx context.Context, model string) bool
+	RequiresTextOnlyToolHistory(ctx context.Context, model string) bool
 }
 
 // RequiresTextOnlyToolHistory reports whether target/targetModel requires
 // historical ToolCallBlock and ToolResultBlock entries to be lowered into text
-// blocks by PrepareHistoryFor.
-func RequiresTextOnlyToolHistory(target Provider, targetModel string) bool {
+// blocks by PrepareHistoryFor. ctx bounds any discovery the target does to
+// answer; a nil ctx is treated as context.Background().
+func RequiresTextOnlyToolHistory(ctx context.Context, target Provider, targetModel string) bool {
 	if target == nil {
 		return false
 	}
-	if p, ok := target.(TextOnlyToolHistory); ok {
-		return p.RequiresTextOnlyToolHistory(targetModel)
-	}
-	return false
-}
-
-// RequiresTextOnlyToolHistoryContext reports whether target/targetModel
-// requires historical ToolCallBlock and ToolResultBlock entries to be lowered
-// into text blocks, honouring ctx when target implements
-// ContextTextOnlyToolHistory and falling back to RequiresTextOnlyToolHistory
-// otherwise.
-func RequiresTextOnlyToolHistoryContext(ctx context.Context, target Provider, targetModel string) bool {
-	if target == nil {
+	p, ok := target.(TextOnlyToolHistory)
+	if !ok {
 		return false
 	}
-	if p, ok := target.(ContextTextOnlyToolHistory); ok {
-		if ctx == nil {
-			ctx = context.Background()
-		}
-		return p.RequiresTextOnlyToolHistoryContext(ctx, targetModel)
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	return RequiresTextOnlyToolHistory(target, targetModel)
+	return p.RequiresTextOnlyToolHistory(ctx, targetModel)
 }
 
 // providerAnthropic is the name the Anthropic adapter reports. It is repeated
@@ -402,7 +386,7 @@ func PrepareHistoryFor(messages []Message, target Provider, targetModel string) 
 
 // PrepareHistoryForContext adapts a message history for a target adapter and
 // model, propagating ctx to context-aware provider checks such as
-// ContextTextOnlyToolHistory.
+// TextOnlyToolHistory.
 func PrepareHistoryForContext(ctx context.Context, messages []Message, target Provider, targetModel string) ([]Message, []Drop) {
 	if target == nil {
 		// A nil provider is a programming error, not a history transformation.
@@ -423,7 +407,7 @@ func prepareHistory(ctx context.Context, messages []Message, target Provider, ta
 	var drops []Drop
 	var pendingEmptied []int
 	targetProvider := target.Name()
-	lowerTools := RequiresTextOnlyToolHistoryContext(ctx, target, targetModel)
+	lowerTools := RequiresTextOnlyToolHistory(ctx, target, targetModel)
 
 	appendNormalized := func(msg Message) {
 		if len(out) > 0 && isTextOnlyUser(out[len(out)-1]) && isTextOnlyUser(msg) {
