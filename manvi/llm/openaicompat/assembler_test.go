@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -476,20 +477,78 @@ func TestWireCallFuncUnmarshalArguments(t *testing.T) {
 		}
 	})
 
-	t.Run("rejects non-string non-object arguments", func(t *testing.T) {
+	t.Run("compacts non-string non-object arguments", func(t *testing.T) {
 		cases := []struct {
 			name string
 			raw  string
+			want string
 		}{
-			{name: "array", raw: `{"name":"read_file","arguments":[1,2]}`},
-			{name: "number", raw: `{"name":"read_file","arguments":42}`},
-			{name: "boolean", raw: `{"name":"read_file","arguments":true}`},
+			{name: "array", raw: `{"name":"read_file","arguments":[1, 2]}`, want: `[1,2]`},
+			{name: "number", raw: `{"name":"read_file","arguments":42}`, want: `42`},
+			{name: "boolean", raw: `{"name":"read_file","arguments":true}`, want: `true`},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				var fn wireCallFunc
-				if err := json.Unmarshal([]byte(tc.raw), &fn); err == nil {
-					t.Fatalf("expected error for %s arguments, got %+v", tc.name, fn)
+				if err := json.Unmarshal([]byte(tc.raw), &fn); err != nil {
+					t.Fatalf("unexpected error for %s arguments: %v", tc.name, err)
+				}
+				if fn.Name != "read_file" || fn.Arguments != tc.want {
+					t.Fatalf("got %+v, want name=read_file arguments=%q", fn, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("non-object arguments in stream settle as malformed and preserve sibling calls", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			rawArgs string
+		}{
+			{name: "array", rawArgs: `[1, 2]`},
+			{name: "number", rawArgs: `42`},
+			{name: "boolean", rawArgs: `true`},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				body := strings.Join([]string{
+					fmt.Sprintf(`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"bad","type":"function","function":{"name":"read_file","arguments":%s}}]}}]}`, tc.rawArgs),
+					`data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"good","type":"function","function":{"name":"list_files","arguments":{"path":"."}}}]}}]}`,
+					`data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
+					`data: [DONE]`,
+				}, "\n\n") + "\n\n"
+
+				s := newStream(io.NopCloser(strings.NewReader(body)), "m", nil, Options{Name: "local"}, 0)
+				defer s.Close()
+
+				for {
+					_, err := s.Next()
+					if errors.Is(err, io.EOF) {
+						break
+					}
+					if err != nil {
+						t.Fatalf("Next: %v", err)
+					}
+				}
+
+				resp, err := s.Response()
+				if err != nil {
+					t.Fatalf("Response: %v", err)
+				}
+				if len(resp.Malformed) != 1 {
+					t.Fatalf("Malformed = %+v, want 1 entry", resp.Malformed)
+				}
+				if resp.Malformed[0].ID != "bad" || resp.Malformed[0].Name != "read_file" || !strings.Contains(resp.Malformed[0].Reason, "not a JSON object") {
+					t.Fatalf("Malformed[0] = %+v", resp.Malformed[0])
+				}
+				var calls []llm.ToolCallBlock
+				for _, b := range resp.Message.Content {
+					if c, ok := b.(llm.ToolCallBlock); ok {
+						calls = append(calls, c)
+					}
+				}
+				if len(calls) != 1 || calls[0].ID != "good" || calls[0].Name != "list_files" || string(calls[0].Arguments) != `{"path":"."}` {
+					t.Fatalf("settled calls = %+v, want only sibling valid call", calls)
 				}
 			})
 		}
