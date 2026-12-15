@@ -110,6 +110,10 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 		}
 		memguardSocket = filepath.Clean(memguardSocket)
 	}
+	hostResourceCfg, err := parseHostResourceEnv()
+	if err != nil {
+		return err
+	}
 	// The socket flags are taken out first, so the loop below reads exactly the
 	// arguments it always has.
 	listenPath, attachPath, idleExit, args, err := takeSocketFlags(args)
@@ -172,8 +176,19 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 			}
 			memguardSocket = filepath.Clean(args[i])
 		default:
+			nextIdx, handled, herr := applyHostResourceFlag(args, i, &hostResourceCfg)
+			if herr != nil {
+				return herr
+			}
+			if handled {
+				i = nextIdx
+				continue
+			}
 			return fmt.Errorf("unknown argument %q\n\n%s", args[i], serveUsage)
 		}
+	}
+	if err := serve.ValidateHostResourceConfig(hostResourceCfg); err != nil {
+		return err
 	}
 
 	// Read through the same accessor the gate uses, so `manvi serve` and
@@ -420,7 +435,7 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 		}
 		modules = append(modules, serve.MaviModule{Managed: managed})
 	}
-	resourceSteward := serve.NewHostResourceSteward(serve.HostResourceConfig{})
+	resourceSteward := serve.NewHostResourceSteward(hostResourceCfg)
 	resourceSteward.Start(ctx)
 	if managed != nil {
 		managed.SetResourceSteward(resourceSteward)
