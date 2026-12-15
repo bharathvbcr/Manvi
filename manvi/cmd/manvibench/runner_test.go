@@ -792,3 +792,88 @@ func TestRunRefusesProtocolFlagsTheProviderWouldNotReceive(t *testing.T) {
 		})
 	}
 }
+func TestReplayDirEndToEndAndValidation(t *testing.T) {
+	benchRoot := repoBenchRoot(t)
+	replayDir := filepath.Join(benchRoot, "ci", "replay")
+	tmp := t.TempDir()
+
+	// Validation: --provider replay without --replay-dir fails closed.
+	_, err := Run(context.Background(), RunnerConfig{
+		BenchRoot:        benchRoot,
+		ResultsDir:       filepath.Join(tmp, "r1"),
+		WorkDir:          filepath.Join(tmp, "w1"),
+		Provider:         "replay",
+		Model:            "replay-ci-model",
+		Tasks:            []string{"binsearch"},
+		Repeat:           1,
+		AllowUncontained: !hasLiveOSBackend(),
+	})
+	if err == nil || !strings.Contains(err.Error(), "--replay-dir") {
+		t.Fatalf("expected --provider replay without --replay-dir to fail, got: %v", err)
+	}
+
+	// Validation: --replay-dir with conflicting provider fails closed.
+	_, err = Run(context.Background(), RunnerConfig{
+		BenchRoot:        benchRoot,
+		ResultsDir:       filepath.Join(tmp, "r2"),
+		WorkDir:          filepath.Join(tmp, "w2"),
+		Provider:         "anthropic",
+		ReplayDir:        replayDir,
+		Model:            "replay-ci-model",
+		Tasks:            []string{"binsearch"},
+		Repeat:           1,
+		AllowUncontained: !hasLiveOSBackend(),
+	})
+	if err == nil || !strings.Contains(err.Error(), "cannot be combined") {
+		t.Fatalf("expected conflicting provider with --replay-dir to fail, got: %v", err)
+	}
+
+	// Validation: missing fixture for a selected task fails closed before running.
+	_, err = Run(context.Background(), RunnerConfig{
+		BenchRoot:        benchRoot,
+		ResultsDir:       filepath.Join(tmp, "r3"),
+		WorkDir:          filepath.Join(tmp, "w3"),
+		Provider:         "replay",
+		ReplayDir:        replayDir,
+		Model:            "replay-ci-model",
+		Tasks:            []string{"perf"},
+		Repeat:           1,
+		AllowUncontained: !hasLiveOSBackend(),
+	})
+	if err == nil || !strings.Contains(err.Error(), "replay fixture not found") {
+		t.Fatalf("expected missing replay fixture to fail, got: %v", err)
+	}
+
+	// End-to-end: committed replay cassettes pass hidden-test verification and stamp replay protocol.
+	var outBuf, notesBuf bytes.Buffer
+	res, err := Run(context.Background(), RunnerConfig{
+		BenchRoot:        benchRoot,
+		ResultsDir:       filepath.Join(tmp, "r4"),
+		WorkDir:          filepath.Join(tmp, "w4"),
+		Provider:         "replay",
+		ReplayDir:        replayDir,
+		Model:            "replay-ci-model",
+		ConfigName:       "manvi",
+		Tag:              "test-replay",
+		Tasks:            []string{"binsearch", "classfix"},
+		Repeat:           1,
+		MaxSteps:         10,
+		Timeout:          2 * time.Minute,
+		AllowUncontained: !hasLiveOSBackend(),
+		Out:              &outBuf,
+		Notes:            &notesBuf,
+	})
+	if err != nil {
+		t.Fatalf("Run with --replay-dir failed: %v\nnotes:\n%s", err, notesBuf.String())
+	}
+	if res.EpisodesWritten != 2 {
+		t.Fatalf("EpisodesWritten = %d, want 2", res.EpisodesWritten)
+	}
+	if got := res.Summary["passed"]; got != 2 {
+		t.Fatalf("Summary[passed] = %v, want 2", got)
+	}
+	proto, _ := res.Summary["protocol"].(map[string]any)
+	if proto["env_platform"] != "replay" || proto["env_api_provider"] != "replay" {
+		t.Fatalf("expected replay protocol stamps, got: %+v", proto)
+	}
+}

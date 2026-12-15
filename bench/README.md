@@ -56,19 +56,49 @@ python3 grid.py --smoke             # CUDA host: one cell, prove the box
 python3 grid.py --tag hard --models mid --configs full,baseline --hard
 ```
 
-### Pull-request regression gate
+### Multi-metric regression gate (PR replay & nightly live CI)
 
 `compare.py --baseline <path> --max-drop <float> --fail-on-regression` compares
 each cell's pass rate and weighted bootstrap 95% CI against a committed
-`compare.py` JSON report, writing gate results under the top-level
-`regression_gate` section without altering the frozen `cells`, `deltas`,
-`interaction`, `per_task`, or `stops` sections. It exits `0` on passing runs,
-`1` on statistically confirmed pass-rate drops beyond `--max-drop`, unserved
-provider refusals (`n_unserved > 0`), protocol drift without `--allow-drift`,
-or missing baseline cells, and `2` on cell-assembly conflicts or invalid input.
+`compare.py` JSON report, writing per-repeat non-pass metric intervals under
+`cell_metrics` and gate verdicts under `regression_gate` without altering the
+frozen `cells`, `deltas`, `interaction`, `per_task`, or `stops` sections.
 
-The gate is a local/manual command: it is not wired into CI, because a PR-triggered
-live run would hand provider API keys and paid runs to PR branches.
+Optional multi-metric thresholds enforce fail-closed upper bounds on cost,
+latency, and tool errors alongside `--max-drop`:
+
+- `--max-prompt-tokens-increase FLOAT`: max allowed relative fractional increase
+  in mean `prompt_tokens` per episode (e.g. `0.15` for +15%).
+- `--max-output-tokens-increase FLOAT`: max allowed relative fractional increase
+  in mean `output_tokens` per episode (e.g. `0.15` for +15%).
+- `--max-wall-s-increase FLOAT`: max allowed relative fractional increase in
+  mean `wall_s` per episode (with optional `--max-wall-s-abs FLOAT` absolute
+  seconds floor for fast sub-second replay runs).
+- `--max-tool-errors-increase FLOAT`: max allowed absolute increase in mean
+  `tool_errors` per episode.
+
+When only `--max-drop` is requested, legacy baselines without `cell_metrics`
+(such as `paper/stats-ext-cerebras.json`) continue to work. When any non-pass
+metric threshold is enabled and the baseline lacks that metric, the gate fails
+closed and names the missing baseline metric. It exits `0` on passing runs, `1`
+on statistically confirmed pass-rate drops or metric regressions, unserved
+provider refusals (`n_unserved > 0`), protocol drift without `--allow-drift`,
+or missing baseline cells/metrics, and `2` on cell-assembly conflicts or
+invalid input.
+
+CI enforces the gate in two tiers without exposing paid provider keys to pull
+requests:
+
+- **Pull-request offline replay gate (`./verify.sh --leg bench`)**: runs
+  `manvibench --provider replay --replay-dir bench/ci/replay` over a committed
+  4-task × 2-repeat cassette subset with zero network access or API keys, then
+  enforces `compare.py --fail-on-regression` against `bench/ci/replay-baseline.json`
+  across pass rate, `prompt_tokens`, `output_tokens`, `wall_s`, and `tool_errors`.
+- **Nightly / manual live gate (`.github/workflows/verify.yml`, `bench-live`)**:
+  runs only on `schedule` and `workflow_dispatch` on `main` (never on
+  `pull_request`), executes a live `manvibench` sweep against the configured
+  provider, enforces all multi-metric thresholds against `bench/ci/live-baseline.json`,
+  and uploads the JSON gate report as the `bench-live-gate-report` artifact.
 
 `--config` selects a harness variant: `full`, `baseline`, or a single-component
 ablation (`no-envboot`, `no-verifygate`, `no-checklist`, `no-loopbreak`,

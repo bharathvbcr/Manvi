@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/gemini"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
+	"github.com/bharathvbcr/Manvi/manvi/llm/replay"
 	"github.com/bharathvbcr/Manvi/manvi/llm/xai"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 )
@@ -28,6 +30,7 @@ type RunnerConfig struct {
 	ResultsDir       string
 	WorkDir          string
 	Provider         string
+	ReplayDir        string
 	Model            string
 	ConfigName       string
 	Tag              string
@@ -128,10 +131,28 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		return RunResult{}, fmt.Errorf("no tasks found in %s", cfg.TasksDir)
 	}
 
+	useReplayDir := strings.TrimSpace(cfg.ReplayDir) != ""
+	if cfg.Provider == "replay" && !useReplayDir && cfg.ProviderOverride == nil {
+		return RunResult{}, fmt.Errorf("--provider replay requires --replay-dir")
+	}
+	if useReplayDir && cfg.Provider != "" && cfg.Provider != "replay" {
+		return RunResult{}, fmt.Errorf("--replay-dir cannot be combined with --provider %q", cfg.Provider)
+	}
+	if useReplayDir && cfg.ProviderOverride == nil {
+		for i := range cfg.Repeat {
+			rep := cfg.RepOffset + i
+			for _, task := range tasks {
+				if _, err := resolveReplayFixturePath(cfg.ReplayDir, task.Meta.Name, rep); err != nil {
+					return RunResult{}, err
+				}
+			}
+		}
+	}
+
 	flagOverrides := map[string]string{
 		flags.HarnessPosture: flags.PostureDev,
 	}
-	if cfg.Provider != "" {
+	if cfg.Provider != "" && cfg.Provider != "replay" {
 		flagOverrides[flags.LLMDefaultProvider] = cfg.Provider
 	}
 	if cfg.CoreToolsOnly {
@@ -172,6 +193,8 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 	providerName := cfg.Provider
 	if cfg.ProviderOverride != nil {
 		providerName = cfg.ProviderOverride.Name()
+	} else if useReplayDir {
+		providerName = "replay"
 	} else if providerName == "" {
 		providerName, _, _ = reg.String(flags.LLMDefaultProvider)
 	}
@@ -199,7 +222,7 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 
 	// Coordinate local GPU memory residency before running local model episodes.
 	var releaseLease func()
-	if cfg.ProviderOverride == nil && providerName == local.Name {
+	if cfg.ProviderOverride == nil && !useReplayDir && providerName == local.Name {
 		baseURL, _, _ := reg.String(flags.LLMLocalBaseURL)
 		if err := CheckLocalResidency(ctx, cfg.ResultsDir, baseURL, cfg.Model, cfg.ShareGPU); err != nil {
 			return RunResult{}, err
@@ -233,6 +256,13 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 	var seedBase any
 	if cfg.Seed != nil {
 		seedBase = *cfg.Seed
+	}
+	if providerName == "replay" {
+		// Deterministic offline replay is host-OS independent; record the client
+		// platform as provenance so Linux and macOS CI runners share one baseline.
+		protocol["env_api_provider"] = "replay"
+		protocol["env_platform"] = "replay"
+		protocol["env_client_platform"] = runtime.GOOS + "/" + runtime.GOARCH
 	}
 	runMeta := map[string]any{
 		"runner":     "manvibench",
@@ -358,8 +388,21 @@ func runOneEpisode(
 	epCtx, cancel := context.WithTimeout(ctx, cfg.Timeout)
 	defer cancel()
 
+	providerOverride := cfg.ProviderOverride
+	if providerOverride == nil && strings.TrimSpace(cfg.ReplayDir) != "" {
+		fixturePath, fErr := resolveReplayFixturePath(cfg.ReplayDir, task.Meta.Name, rep)
+		if fErr != nil {
+			return EpisodePayload{}, fErr
+		}
+		rp, lErr := replay.Load(fixturePath)
+		if lErr != nil {
+			return EpisodePayload{}, lErr
+		}
+		providerOverride = rp
+	}
+
 	env, err := harnessrun.BuildRunEnv(epCtx, cfg.Notes, reg, pipeline.Tools, harnessrun.RunEnvHooks{
-		ProviderOverride:      cfg.ProviderOverride,
+		ProviderOverride:      providerOverride,
 		ModelOverride:         cfg.Model,
 		EffortOverride:        cfg.Effort,
 		EffortCeilingOverride: cfg.EffortCeiling,
@@ -517,7 +560,7 @@ func buildBenchSystemPrompt(task Task, sandboxDir string) string {
 // comparable. An injected provider (ProviderOverride, the replay fixtures) is
 // exempt: it answers from a script and records what it was configured with.
 func refuseUnappliedProtocolFlags(cfg RunnerConfig, providerName string) error {
-	if cfg.ProviderOverride != nil {
+	if cfg.ProviderOverride != nil || strings.TrimSpace(cfg.ReplayDir) != "" {
 		return nil
 	}
 	if providerName != local.Name {
@@ -554,4 +597,17 @@ func refuseUnappliedProtocolFlags(cfg RunnerConfig, providerName string) error {
 		}
 	}
 	return nil
+}
+
+func resolveReplayFixturePath(replayDir, taskName string, rep int) (string, error) {
+	repPath := filepath.Join(replayDir, fmt.Sprintf("%s.rep%d.json", taskName, rep))
+	if info, err := os.Stat(repPath); err == nil && !info.IsDir() {
+		return repPath, nil
+	}
+	taskPath := filepath.Join(replayDir, taskName+".json")
+	if info, err := os.Stat(taskPath); err == nil && !info.IsDir() {
+		return taskPath, nil
+	}
+	return "", fmt.Errorf("replay fixture not found for task %q rep %d in %s (expected %s or %s)",
+		taskName, rep, replayDir, filepath.Base(repPath), filepath.Base(taskPath))
 }

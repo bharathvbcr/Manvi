@@ -103,6 +103,8 @@ jobs:
             go: true
             cargo: native/target
             tools: ~/go/bin
+          - leg: bench
+            go: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -910,6 +912,114 @@ jobs:
           MANVI_RUN_ATTEMPT: ${{ github.run_attempt }}
           CONSUMER_GATE_TIMEOUT_SECONDS: "1800"
         run: bash scripts/release-consumer-gate.sh
+
+  # Nightly and on-demand live benchmark multi-metric regression gate on main.
+  # Never runs on pull_request events so paid LLM provider credentials stay
+  # strictly off PR branches; pull requests run the deterministic offline replay
+  # sweep in the bench leg of verify.sh instead.
+  bench-live:
+    name: nightly live benchmark gate
+    if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      MANVI_REQUIRE_MODULE_PINS: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Module replacements
+        run: bash scripts/fetch-modules.sh
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: manvi/go.mod
+          cache: false
+
+      - name: Go cache locations
+        id: go
+        run: |
+          {
+            echo "build=$(go env GOCACHE)"
+            echo "mod=$(go env GOMODCACHE)"
+            echo "version=$(go env GOVERSION)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Restore Go caches
+        id: go-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ steps.go.outputs.build }}
+            ${{ steps.go.outputs.mod }}
+          key: go-ubuntu-latest-bench-${{ hashFiles('manvi/go.mod', 'manvi/go.sum') }}
+          restore-keys: go-ubuntu-latest-bench-
+
+      - name: Sandbox and PATH
+        run: |
+          if ! command -v bwrap >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y bubblewrap
+          fi
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+
+      - name: Run live manvibench multi-metric regression gate
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          XAI_API_KEY: ${{ secrets.XAI_API_KEY }}
+          LIVE_PROVIDER: ${{ vars.MANVI_BENCH_LIVE_PROVIDER || 'anthropic' }}
+          LIVE_MODEL: ${{ vars.MANVI_BENCH_LIVE_MODEL || 'claude-sonnet-4-5' }}
+          LIVE_TASKS: ${{ vars.MANVI_BENCH_LIVE_TASKS || 'binsearch,classfix,ttlcache,intervals' }}
+          LIVE_REPEAT: ${{ vars.MANVI_BENCH_LIVE_REPEAT || '3' }}
+          LIVE_BASELINE: ${{ vars.MANVI_BENCH_LIVE_BASELINE || 'bench/ci/live-baseline.json' }}
+        run: |
+          set -euo pipefail
+          case "$LIVE_PROVIDER" in
+            anthropic) test -n "${ANTHROPIC_API_KEY:-}" || { echo "ANTHROPIC_API_KEY secret is required for live bench gate" >&2; exit 1; } ;;
+            gemini)    test -n "${GEMINI_API_KEY:-}"    || { echo "GEMINI_API_KEY secret is required for live bench gate" >&2; exit 1; } ;;
+            xai)       test -n "${XAI_API_KEY:-}"       || { echo "XAI_API_KEY secret is required for live bench gate" >&2; exit 1; } ;;
+          esac
+          results_dir="${RUNNER_TEMP}/bench-live-results"
+          work_dir="${RUNNER_TEMP}/bench-live-work"
+          report_out="${RUNNER_TEMP}/bench-live-gate.json"
+          mkdir -p "$results_dir" "$work_dir"
+          (cd manvi && go run ./cmd/manvibench \
+            --bench-root "$PWD/../bench" \
+            --results-dir "$results_dir" \
+            --work-dir "$work_dir" \
+            --provider "$LIVE_PROVIDER" \
+            --model "$LIVE_MODEL" \
+            --config manvi \
+            --tag nightly-live \
+            --tasks "$LIVE_TASKS" \
+            --repeat "$LIVE_REPEAT" \
+            --max-steps 30 \
+            --timeout 10m)
+          MH_RESULTS="$results_dir" python3 bench/compare.py \
+            --tag nightly-live \
+            --baseline "$LIVE_BASELINE" \
+            --max-drop 0.05 \
+            --max-prompt-tokens-increase 0.20 \
+            --max-output-tokens-increase 0.20 \
+            --max-wall-s-increase 0.30 \
+            --max-tool-errors-increase 0.25 \
+            --fail-on-regression \
+            --no-coverage-audit \
+            --json-out "$report_out"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: bench-live-gate-report
+          path: ${{ runner.temp }}/bench-live-gate.json
+          if-no-files-found: ignore
+          retention-days: 14
 
   # Drift check against DevCouncil main. The gate job builds devmap and dcverify
   # from the commit pinned in scripts/module-pins.txt; this job builds both
