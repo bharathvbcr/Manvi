@@ -1,8 +1,8 @@
 package tools
 
 import (
-	"bytes"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"fmt"
 	"strconv"
 	"strings"
@@ -173,28 +173,32 @@ type jsonShrinkField struct {
 	key        string
 	origBytes  int
 	isArray    bool
-	elems      []json.RawMessage
+	elems      []jsontext.Value
 	elemPrefix []int // elemPrefix[i] is total bytes of elems[:i]
 	strVal     string
 	shrunk     bool
 }
 
-func marshalJSONWithCapMeta(obj map[string]json.RawMessage, omittedItems, omittedBytes int, hintRaw json.RawMessage) ([]byte, error) {
-	obj["output_truncated"] = json.RawMessage("true")
+func marshalJSONWithCapMeta(obj map[string]jsontext.Value, omittedItems, omittedBytes int, hintRaw jsontext.Value) ([]byte, error) {
+	obj["output_truncated"] = jsontext.Value("true")
 	if omittedItems > 0 {
-		obj["output_omitted_items"] = json.RawMessage(strconv.Itoa(omittedItems))
+		obj["output_omitted_items"] = jsontext.Value(strconv.Itoa(omittedItems))
 	} else {
 		delete(obj, "output_omitted_items")
 	}
 	if omittedBytes > 0 {
-		obj["output_omitted_bytes"] = json.RawMessage(strconv.Itoa(omittedBytes))
+		obj["output_omitted_bytes"] = jsontext.Value(strconv.Itoa(omittedBytes))
 	} else {
 		delete(obj, "output_omitted_bytes")
 	}
 	if len(hintRaw) > 0 {
 		obj["output_truncation_hint"] = hintRaw
 	}
-	return json.Marshal(obj)
+	// Deterministic: map keys in sorted order, so the same oversized answer
+	// always caps to the same bytes. encoding/json/v2 does not HTML-escape, so
+	// `&&`, `<-` and `<T>` in code excerpts keep their bytes instead of growing
+	// to \u0026-style escapes that spend the budget the cap is protecting.
+	return json.Marshal(obj, json.Deterministic(true))
 }
 
 // capJSONObjectToBytes shrinks an oversized JSON object payload to at most
@@ -210,16 +214,16 @@ func capJSONObjectToBytes(toolName, text string, maxBytes int) (string, bool) {
 	if len(trimmed) < 2 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
 		return "", false
 	}
-	var compactBuf bytes.Buffer
-	if err := json.Compact(&compactBuf, []byte(trimmed)); err != nil {
+	compact := jsontext.Value(trimmed)
+	if err := compact.Compact(); err != nil {
 		return "", false
 	}
-	if compactBuf.Len() <= maxBytes {
-		return compactBuf.String(), true
+	if len(compact) <= maxBytes {
+		return string(compact), true
 	}
 
-	var obj map[string]json.RawMessage
-	if err := json.Unmarshal(compactBuf.Bytes(), &obj); err != nil || len(obj) == 0 {
+	var obj map[string]jsontext.Value
+	if err := json.Unmarshal(compact, &obj); err != nil || len(obj) == 0 {
 		return "", false
 	}
 
@@ -230,7 +234,7 @@ func capJSONObjectToBytes(toolName, text string, maxBytes int) (string, bool) {
 		}
 		switch raw[0] {
 		case '[':
-			var elems []json.RawMessage
+			var elems []jsontext.Value
 			if err := json.Unmarshal(raw, &elems); err != nil || len(elems) == 0 {
 				continue
 			}
@@ -261,7 +265,7 @@ func capJSONObjectToBytes(toolName, text string, maxBytes int) (string, bool) {
 		return "", false
 	}
 
-	var hintRaw json.RawMessage
+	var hintRaw jsontext.Value
 	if hint := toolTruncationHint(toolName); hint != "" {
 		b, err := json.Marshal(hint)
 		if err != nil {
@@ -272,7 +276,7 @@ func capJSONObjectToBytes(toolName, text string, maxBytes int) (string, bool) {
 
 	// Verify the minimal metadata envelope fits before mutating obj. If even
 	// emptying every shrinkable field exceeds maxBytes, let the caller fall back.
-	minObj := make(map[string]json.RawMessage, len(obj)+4)
+	minObj := make(map[string]jsontext.Value, len(obj)+4)
 	for k, v := range obj {
 		minObj[k] = v
 	}
@@ -280,11 +284,11 @@ func capJSONObjectToBytes(toolName, text string, maxBytes int) (string, bool) {
 	maxOmittedBytes := 0
 	for _, f := range fields {
 		if f.isArray {
-			minObj[f.key] = json.RawMessage("[]")
+			minObj[f.key] = jsontext.Value("[]")
 			maxOmittedItems += len(f.elems)
 			maxOmittedBytes += f.elemPrefix[len(f.elems)]
 		} else {
-			minObj[f.key] = json.RawMessage(`""`)
+			minObj[f.key] = jsontext.Value(`""`)
 			maxOmittedBytes += len(f.strVal)
 		}
 	}
@@ -313,7 +317,7 @@ func capJSONObjectToBytes(toolName, text string, maxBytes int) (string, bool) {
 			totalElemBytes := target.elemPrefix[n]
 			emptyItems := omittedItems + n
 			emptyBytes := omittedBytes + totalElemBytes
-			obj[target.key] = json.RawMessage("[]")
+			obj[target.key] = jsontext.Value("[]")
 			out, err := marshalJSONWithCapMeta(obj, emptyItems, emptyBytes, hintRaw)
 			if err != nil {
 				return "", false
@@ -349,7 +353,7 @@ func capJSONObjectToBytes(toolName, text string, maxBytes int) (string, bool) {
 		}
 
 		emptyBytes := omittedBytes + len(target.strVal)
-		obj[target.key] = json.RawMessage(`""`)
+		obj[target.key] = jsontext.Value(`""`)
 		out, err := marshalJSONWithCapMeta(obj, omittedItems, emptyBytes, hintRaw)
 		if err != nil {
 			return "", false
