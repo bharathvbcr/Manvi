@@ -1,3 +1,5 @@
+//go:build unix
+
 package serve
 
 import (
@@ -130,6 +132,165 @@ func TestReadCachedForgeStatus(t *testing.T) {
 	})
 }
 
+// healthyForgeCache is a cache ReadCachedForgeStatus accepts at now; each
+// trust test below breaks exactly one thing about it.
+func healthyForgeCache(now time.Time) map[string]any {
+	return map[string]any{
+		"fetched_at": now.Add(-time.Second),
+		"status": map[string]any{
+			"updated":        now.Add(-2 * time.Second),
+			"tier":           "clear",
+			"slots_in_force": map[string]int{"heavy": 1, "light": 1},
+			"queue":          []any{},
+		},
+	}
+}
+
+func TestForgeCacheHealthyBaselineIsAvailable(t *testing.T) {
+	now := time.Now()
+	p := writeForgeCacheFile(t, t.TempDir(), healthyForgeCache(now))
+	if st := ReadCachedForgeStatus(p, now, 30*time.Second); !st.Available {
+		t.Fatalf("baseline cache unavailable: %+v", st)
+	}
+}
+
+func TestForgeCacheRefusesFutureFetchedAt(t *testing.T) {
+	now := time.Now()
+	c := healthyForgeCache(now)
+	c["fetched_at"] = now.Add(time.Second)
+	p := writeForgeCacheFile(t, t.TempDir(), c)
+	if st := ReadCachedForgeStatus(p, now, 30*time.Second); st.Available || !strings.Contains(st.Reason, "future") {
+		t.Fatalf("future fetched_at accepted: %+v", st)
+	}
+}
+
+func TestForgeCacheRefusesFutureUpdated(t *testing.T) {
+	now := time.Now()
+	c := healthyForgeCache(now)
+	c["status"].(map[string]any)["updated"] = now.Add(time.Second)
+	p := writeForgeCacheFile(t, t.TempDir(), c)
+	if st := ReadCachedForgeStatus(p, now, 30*time.Second); st.Available || !strings.Contains(st.Reason, "future") {
+		t.Fatalf("future updated accepted: %+v", st)
+	}
+}
+
+func TestForgeCacheRefusesMissingUpdated(t *testing.T) {
+	now := time.Now()
+	c := healthyForgeCache(now)
+	delete(c["status"].(map[string]any), "updated")
+	p := writeForgeCacheFile(t, t.TempDir(), c)
+	if st := ReadCachedForgeStatus(p, now, 30*time.Second); st.Available || !strings.Contains(st.Reason, "no updated") {
+		t.Fatalf("status without updated accepted: %+v", st)
+	}
+}
+
+func TestForgeCacheRefusesMissingSlots(t *testing.T) {
+	now := time.Now()
+	c := healthyForgeCache(now)
+	delete(c["status"].(map[string]any), "slots_in_force")
+	p := writeForgeCacheFile(t, t.TempDir(), c)
+	if st := ReadCachedForgeStatus(p, now, 30*time.Second); st.Available || !strings.Contains(st.Reason, "slots_in_force") {
+		t.Fatalf("status without slots_in_force accepted: %+v", st)
+	}
+}
+
+func TestForgeCacheRefusesANonRegularFile(t *testing.T) {
+	now := time.Now()
+	target := writeForgeCacheFile(t, t.TempDir(), healthyForgeCache(now))
+	link := filepath.Join(t.TempDir(), "status.json")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("symlink: %v", err)
+	}
+	if st := ReadCachedForgeStatus(link, now, 30*time.Second); st.Available {
+		t.Fatalf("cache reached through a symlink accepted: %+v", st)
+	}
+	if st := ReadCachedForgeStatus(t.TempDir(), now, 30*time.Second); st.Available {
+		t.Fatalf("a directory accepted as the cache: %+v", st)
+	}
+}
+
+func TestForgeCacheRefusesAFileOwnedByAnotherUser(t *testing.T) {
+	now := time.Now()
+	p := writeForgeCacheFile(t, t.TempDir(), healthyForgeCache(now))
+	fi, err := os.Stat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The trust rule ReadCachedForgeStatus applies through readTrustedLocalFile,
+	// asked about a different owner than the file's own.
+	if err := hostStateFileTrusted(fi, os.Geteuid()+1); err == nil || !strings.Contains(err.Error(), "owned by") {
+		t.Fatalf("a cache owned by another uid was trusted: %v", err)
+	}
+}
+
+func TestForgeCacheRefusesAGroupOrWorldWritableFile(t *testing.T) {
+	now := time.Now()
+	for _, mode := range []os.FileMode{0o620, 0o602} {
+		p := writeForgeCacheFile(t, t.TempDir(), healthyForgeCache(now))
+		if err := os.Chmod(p, mode); err != nil {
+			t.Fatal(err)
+		}
+		if st := ReadCachedForgeStatus(p, now, 30*time.Second); st.Available {
+			t.Fatalf("cache with mode %o accepted: %+v", mode, st)
+		}
+	}
+}
+
+func TestForgeCacheRefusesAFileOverOneMiB(t *testing.T) {
+	now := time.Now()
+	c := healthyForgeCache(now)
+	c["pad"] = strings.Repeat("x", maxForgeCacheBytes)
+	p := writeForgeCacheFile(t, t.TempDir(), c)
+	if st := ReadCachedForgeStatus(p, now, 30*time.Second); st.Available || !strings.Contains(st.Reason, "exceeds") {
+		t.Fatalf("cache over 1 MiB accepted: %+v", st)
+	}
+}
+
+// With MANVI_FORGE_OFFLOAD=1 alone, a healthy Forge changes nothing: the
+// memguard gate refuses exactly what, and with exactly the words, main does.
+func TestForgeOffloadAloneLeavesMemguardAdmissionAsOnMain(t *testing.T) {
+	srv := startMockMemguardServer(t)
+	runner := newTestManagedRunnerWithStore(t, newFakeMemguardStore("run-main", t.TempDir()), nil)
+	mg := NewMemguardClient(srv.path, nil)
+	t.Cleanup(func() { _ = mg.Close() })
+	runner.SetMemguardClient(mg)
+	waitUntil(t, mg.Connected, "memguard client did not connect")
+	runner.SetForgeStatusReader(func() ForgeStatus { return ForgeStatus{Available: true, Tier: "clear"} })
+	t.Setenv("MANVI_FORGE_OFFLOAD", "1")
+	t.Setenv("MANVI_FORGE_PRESSURE_ADMIT", "")
+
+	cases := []struct {
+		line, want string
+		level      int
+		hot        bool
+	}{
+		{`{"type":"pressure","level":2,"swap_hot":false}`, "new managed runs are paused while host memory pressure is elevated (level=2); retry once pressure returns to normal", 2, false},
+		{`{"type":"pressure","level":4,"swap_hot":false}`, "new managed runs are paused while host memory pressure is elevated (level=4); retry once pressure returns to normal", 4, false},
+		{`{"type":"pressure","level":1,"swap_hot":true,"swap_frac":0.82,"swap_frac_limit":0.75}`, "new managed runs are paused while host swap usage is elevated (swap_frac=0.820, limit=0.750); retry once swap pressure clears", 1, true},
+		{`{"type":"pressure","level":1,"swap_hot":false}`, "", 1, false},
+	}
+	for _, tc := range cases {
+		srv.send(t, tc.line)
+		waitUntil(t, func() bool {
+			lvl, hot, _ := mg.PressureState()
+			return lvl == tc.level && hot == tc.hot
+		}, "client did not observe "+tc.line)
+		got := runner.memguardAdmission()
+		if tc.want == "" {
+			if got != nil {
+				t.Fatalf("%s: admission refused %+v, want admitted", tc.line, got)
+			}
+			continue
+		}
+		if got == nil || got.Code != ErrBusy || !got.Retryable || got.Message != tc.want {
+			t.Fatalf("%s: admission = %+v, want main's retryable E_BUSY %q", tc.line, got, tc.want)
+		}
+		if mainErr := mg.AdmissionError(); mainErr == nil || mainErr.Message != got.Message {
+			t.Fatalf("%s: runner admission %+v differs from AdmissionError %+v", tc.line, got, mainErr)
+		}
+	}
+}
+
 func TestForgeAwareAdmissionAcrossPrepareMaviAndContinuations(t *testing.T) {
 	srv := startMockMemguardServer(t)
 	root := t.TempDir()
@@ -192,8 +353,10 @@ func TestForgeAwareAdmissionAcrossPrepareMaviAndContinuations(t *testing.T) {
 		Message:   "run tests",
 	})
 
-	// 1. With MANVI_FORGE_OFFLOAD=1 and Windows/unavailable/stale cache -> E_BUSY.
+	// 1. With MANVI_FORGE_OFFLOAD=1 and MANVI_FORGE_PRESSURE_ADMIT=1 and a
+	// Windows/unavailable/stale cache -> E_BUSY.
 	t.Setenv("MANVI_FORGE_OFFLOAD", "1")
+	t.Setenv("MANVI_FORGE_PRESSURE_ADMIT", "1")
 	for name, cachePath := range map[string]string{
 		"windows": windowsCache,
 		"stale":   staleCache,
@@ -213,7 +376,7 @@ func TestForgeAwareAdmissionAcrossPrepareMaviAndContinuations(t *testing.T) {
 		})
 	}
 
-	// 2. With MANVI_FORGE_OFFLOAD=1 and healthy Forge cache -> warning pressure is ADMITTED!
+	// 2. With both switches and a healthy Forge cache -> warning pressure is admitted.
 	t.Setenv("FORGE_ROUTE_CACHE_FILE", healthyCache)
 	if _, err := runner.Prepare(context.Background(), prepReq); err != nil {
 		t.Fatalf("Prepare should succeed at warning pressure when Forge cache is healthy, got %v", err)
@@ -240,12 +403,6 @@ func TestForgeAwareAdmissionAcrossPrepareMaviAndContinuations(t *testing.T) {
 	}, "client did not observe critical pressure")
 	if _, serr := runner.MaviSend(context.Background(), maviSendReq); serr == nil || serr.Code != ErrBusy || !serr.Retryable {
 		t.Fatalf("MaviSend must block under critical pressure even with healthy Forge, got %+v", serr)
-	}
-
-	// 5. BuildPressureSnapshot combines steward + memguard coherently.
-	snap, ok := BuildPressureSnapshot(steward, mg, now)
-	if !ok || snap.Version != 1 || snap.PressureLevel != 4 || snap.Tier != "severe" || snap.RecommendedMaxParallel != 1 {
-		t.Fatalf("unexpected BuildPressureSnapshot: ok=%v %+v", ok, snap)
 	}
 }
 

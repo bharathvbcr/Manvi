@@ -1,7 +1,8 @@
 package serve
 
 import (
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -15,6 +16,8 @@ const (
 	defaultForgeCacheMaxAge  = 30 * time.Second
 	defaultForgeStatusMaxAge = 20 * time.Second
 	defaultForgeMaxQueue     = 6
+	// maxForgeCacheBytes bounds one read of forge-route's status cache.
+	maxForgeCacheBytes = 1 << 20
 )
 
 // ForgeStatus summarizes Forge availability derived strictly from forge-route's
@@ -32,18 +35,33 @@ type forgeCachedProbe struct {
 	Error     string            `json:"error,omitempty"`
 }
 
+// forgeSpoolStatus is forge-route's view of the Forge spool. Updated and
+// Slots are pointers/maps so a cache that leaves them out is told apart from
+// one that reports them: either missing makes Forge unavailable.
 type forgeSpoolStatus struct {
-	Updated time.Time         `json:"updated"`
-	Tier    string            `json:"tier"`
-	Reasons []string          `json:"reasons,omitempty"`
-	Slots   map[string]int    `json:"slots_in_force"`
-	Queue   []json.RawMessage `json:"queue"`
+	Updated *time.Time       `json:"updated"`
+	Tier    string           `json:"tier"`
+	Reasons []string         `json:"reasons,omitempty"`
+	Slots   map[string]int   `json:"slots_in_force"`
+	Queue   []jsontext.Value `json:"queue"`
 }
 
 // ForgeOffloadEnabled reports whether the operator enabled forge-route offload
 // via MANVI_FORGE_OFFLOAD.
 func ForgeOffloadEnabled() bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv("MANVI_FORGE_OFFLOAD"))) {
+	return envSwitchOn("MANVI_FORGE_OFFLOAD")
+}
+
+// ForgePressureAdmitEnabled reports the second, separate opt-in
+// MANVI_FORGE_PRESSURE_ADMIT. Only with both it and MANVI_FORGE_OFFLOAD on
+// does a healthy Forge let warning memory pressure or hot swap admit new work;
+// with offload alone the memguard gate is exactly what it is without Forge.
+func ForgePressureAdmitEnabled() bool {
+	return envSwitchOn("MANVI_FORGE_PRESSURE_ADMIT")
+}
+
+func envSwitchOn(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(name))) {
 	case "1", "true", "on", "yes":
 		return true
 	}
@@ -62,10 +80,18 @@ func defaultForgeCacheFile() string {
 	return filepath.Join(os.TempDir(), "forge-route-status.json")
 }
 
+func forgeUnavailable(reason string, fetched time.Time, tier string) ForgeStatus {
+	return ForgeStatus{Available: false, Reason: reason, FetchedAt: fetched, Tier: tier}
+}
+
 // ReadCachedForgeStatus reads forge-route's cached status JSON file and
 // evaluates whether Forge currently has available capacity. It never performs
-// network or SSH I/O, and treats missing, corrupt, or stale caches as
-// unavailable.
+// network or SSH I/O. Because a healthy answer relaxes the memguard gate, the
+// file is trusted only under the rules the host state file is: opened without
+// following a symlink, a regular file owned by this user and writable by no one
+// else, at most 1 MiB. A missing, untrusted, corrupt or stale cache, a
+// fetched_at or updated in the future, and a status without updated or without
+// slots_in_force all read as unavailable.
 func ReadCachedForgeStatus(path string, now time.Time, maxAge time.Duration) ForgeStatus {
 	if strings.TrimSpace(path) == "" {
 		path = defaultForgeCacheFile()
@@ -76,52 +102,39 @@ func ReadCachedForgeStatus(path string, now time.Time, maxAge time.Duration) For
 	if now.IsZero() {
 		now = time.Now()
 	}
-	b, err := os.ReadFile(path)
+	b, err := readTrustedLocalFile(path, maxForgeCacheBytes)
 	if err != nil {
-		return ForgeStatus{Available: false, Reason: "forge status cache unavailable"}
+		return forgeUnavailable(fmt.Sprintf("forge status cache unavailable: %v", err), time.Time{}, "")
 	}
 	var cp forgeCachedProbe
 	if err := json.Unmarshal(b, &cp); err != nil {
-		return ForgeStatus{Available: false, Reason: "forge status cache unreadable"}
+		return forgeUnavailable("forge status cache unreadable", time.Time{}, "")
 	}
 	if cp.FetchedAt.IsZero() {
-		return ForgeStatus{Available: false, Reason: "forge status cache missing fetched_at"}
+		return forgeUnavailable("forge status cache missing fetched_at", time.Time{}, "")
 	}
-	age := now.Sub(cp.FetchedAt)
-	if age > maxAge || -age > maxAge {
-		return ForgeStatus{
-			Available: false,
-			Reason:    fmt.Sprintf("forge status cache is stale (%s old)", age.Round(time.Second)),
-			FetchedAt: cp.FetchedAt,
-		}
+	if cp.FetchedAt.After(now) {
+		return forgeUnavailable("forge status cache fetched_at is in the future", cp.FetchedAt, "")
 	}
-	if strings.TrimSpace(cp.Error) != "" {
-		return ForgeStatus{
-			Available: false,
-			Reason:    strings.TrimSpace(cp.Error),
-			FetchedAt: cp.FetchedAt,
-		}
+	if age := now.Sub(cp.FetchedAt); age > maxAge {
+		return forgeUnavailable(fmt.Sprintf("forge status cache is stale (%s old)", age.Round(time.Second)), cp.FetchedAt, "")
+	}
+	if e := strings.TrimSpace(cp.Error); e != "" {
+		return forgeUnavailable(e, cp.FetchedAt, "")
 	}
 	if cp.Status == nil {
-		return ForgeStatus{
-			Available: false,
-			Reason:    "no forge status in cache",
-			FetchedAt: cp.FetchedAt,
-		}
+		return forgeUnavailable("no forge status in cache", cp.FetchedAt, "")
 	}
 	st := cp.Status
-	if !st.Updated.IsZero() {
-		stAge := now.Sub(st.Updated)
-		if stAge > defaultForgeStatusMaxAge || -stAge > defaultForgeStatusMaxAge {
-			return ForgeStatus{
-				Available: false,
-				Tier:      strings.ToLower(strings.TrimSpace(st.Tier)),
-				Reason:    fmt.Sprintf("forge status is stale (%s old)", stAge.Round(time.Second)),
-				FetchedAt: cp.FetchedAt,
-			}
-		}
-	}
 	tier := strings.ToLower(strings.TrimSpace(st.Tier))
+	switch {
+	case st.Updated == nil || st.Updated.IsZero():
+		return forgeUnavailable("forge status has no updated time", cp.FetchedAt, tier)
+	case st.Updated.After(now):
+		return forgeUnavailable("forge status updated time is in the future", cp.FetchedAt, tier)
+	case now.Sub(*st.Updated) > defaultForgeStatusMaxAge:
+		return forgeUnavailable(fmt.Sprintf("forge status is stale (%s old)", now.Sub(*st.Updated).Round(time.Second)), cp.FetchedAt, tier)
+	}
 	if tier != "clear" && tier != "elevated" {
 		reason := fmt.Sprintf("forge tier is %s", tier)
 		if tier == "" {
@@ -130,28 +143,16 @@ func ReadCachedForgeStatus(path string, now time.Time, maxAge time.Duration) For
 		if len(st.Reasons) > 0 {
 			reason += " (" + strings.Join(st.Reasons, "; ") + ")"
 		}
-		return ForgeStatus{
-			Available: false,
-			Tier:      tier,
-			Reason:    reason,
-			FetchedAt: cp.FetchedAt,
-		}
+		return forgeUnavailable(reason, cp.FetchedAt, tier)
 	}
-	if len(st.Slots) > 0 && st.Slots["heavy"] <= 0 && st.Slots["light"] <= 0 {
-		return ForgeStatus{
-			Available: false,
-			Tier:      tier,
-			Reason:    fmt.Sprintf("forge has 0 slots available at tier %s", tier),
-			FetchedAt: cp.FetchedAt,
-		}
+	if st.Slots == nil {
+		return forgeUnavailable("forge status has no slots_in_force", cp.FetchedAt, tier)
+	}
+	if st.Slots["heavy"] <= 0 && st.Slots["light"] <= 0 {
+		return forgeUnavailable(fmt.Sprintf("forge has 0 slots available at tier %s", tier), cp.FetchedAt, tier)
 	}
 	if len(st.Queue) >= defaultForgeMaxQueue {
-		return ForgeStatus{
-			Available: false,
-			Tier:      tier,
-			Reason:    fmt.Sprintf("forge queue is full (%d/%d)", len(st.Queue), defaultForgeMaxQueue),
-			FetchedAt: cp.FetchedAt,
-		}
+		return forgeUnavailable(fmt.Sprintf("forge queue is full (%d/%d)", len(st.Queue), defaultForgeMaxQueue), cp.FetchedAt, tier)
 	}
 	return ForgeStatus{
 		Available: true,

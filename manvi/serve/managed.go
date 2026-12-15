@@ -165,25 +165,22 @@ func (r *ManagedRunner) memguardAdmission() *Error {
 	if mg == nil {
 		return nil
 	}
-	forgeAvailable := false
-	forgeReason := ""
-	if ForgeOffloadEnabled() {
-		var st ForgeStatus
-		if forgeReader != nil {
-			st = forgeReader()
-		} else {
-			now := time.Now()
-			if nowFn != nil {
-				now = nowFn()
-			}
-			st = ReadCachedForgeStatus("", now, defaultForgeCacheMaxAge)
-		}
-		forgeAvailable = st.Available
-		if !st.Available {
-			forgeReason = st.Reason
-		}
+	// Forge-aware admission relaxes this gate, so it takes its own opt-in on
+	// top of offload itself; with offload alone the gate is exactly main's.
+	if !ForgeOffloadEnabled() || !ForgePressureAdmitEnabled() {
+		return mg.AdmissionError()
 	}
-	return mg.AdmissionErrorWithForge(forgeAvailable, forgeReason)
+	var st ForgeStatus
+	if forgeReader != nil {
+		st = forgeReader()
+	} else {
+		now := time.Now()
+		if nowFn != nil {
+			now = nowFn()
+		}
+		st = ReadCachedForgeStatus("", now, defaultForgeCacheMaxAge)
+	}
+	return mg.AdmissionErrorWithForge(st.Available, st.Reason)
 }
 
 func (r *ManagedRunner) memguardRegister(jobID string, pgid int) {

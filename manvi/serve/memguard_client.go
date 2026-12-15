@@ -219,17 +219,38 @@ func (c *MemguardClient) PressureDetails() (level int, swapFrac, swapFracLimit f
 // until pressure returns to normal. When unconfigured or disconnected, it
 // returns nil so Manvi remains usable standalone.
 func (c *MemguardClient) AdmissionError() *Error {
-	return c.AdmissionErrorWithForge(false, "")
+	err, _ := c.admission()
+	return err
 }
 
-// AdmissionErrorWithForge evaluates memguard admission while honoring Forge
-// offload availability for warning-level pressure. Critical memory pressure
-// (level >= 4) always blocks with retryable E_BUSY regardless of Forge status;
-// warning pressure (level == 2) or elevated swap is admitted only when
-// forgeAvailable is true.
+// AdmissionErrorWithForge is AdmissionError when Forge-aware admission is on
+// (MANVI_FORGE_OFFLOAD and MANVI_FORGE_PRESSURE_ADMIT both set): warning
+// pressure or hot swap is admitted while forgeAvailable is true, because the
+// heavy work is meant to run on Forge. Critical pressure is refused whatever
+// Forge says. A refusal names why Forge did not admit it.
 func (c *MemguardClient) AdmissionErrorWithForge(forgeAvailable bool, forgeReason string) *Error {
-	if c == nil {
+	err, level := c.admission()
+	if err == nil {
 		return nil
+	}
+	if level >= memguardPressureCritical {
+		err.Message += " (forge offload does not admit critical memory pressure)"
+		return err
+	}
+	if forgeAvailable {
+		return nil
+	}
+	if r := strings.TrimSpace(forgeReason); r != "" {
+		err.Message += " (forge offload unavailable: " + r + ")"
+	}
+	return err
+}
+
+// admission is the memguard gate as it stands without Forge, with the pressure
+// level it was decided on.
+func (c *MemguardClient) admission() (*Error, int) {
+	if c == nil {
+		return nil, memguardPressureNormal
 	}
 	c.mu.Lock()
 	connected := c.connected
@@ -240,53 +261,29 @@ func (c *MemguardClient) AdmissionErrorWithForge(forgeAvailable bool, forgeReaso
 	c.mu.Unlock()
 
 	if !connected {
-		return nil
+		return nil, level
 	}
-	if level >= memguardPressureCritical {
+	if level >= memguardPressureWarning {
 		return &Error{
 			Code: ErrBusy,
 			Message: fmt.Sprintf(
-				"new managed runs are paused while host memory pressure is critical (level=%d); retry once pressure returns to normal",
+				"new managed runs are paused while host memory pressure is elevated (level=%d); retry once pressure returns to normal",
 				level,
 			),
 			Retryable: true,
-		}
-	}
-	if level >= memguardPressureWarning {
-		if forgeAvailable {
-			return nil
-		}
-		msg := fmt.Sprintf(
-			"new managed runs are paused while host memory pressure is elevated (level=%d); retry once pressure returns to normal",
-			level,
-		)
-		if strings.TrimSpace(forgeReason) != "" {
-			msg = fmt.Sprintf("%s (forge offload unavailable: %s)", msg, strings.TrimSpace(forgeReason))
-		}
-		return &Error{
-			Code:      ErrBusy,
-			Message:   msg,
-			Retryable: true,
-		}
+		}, level
 	}
 	if swapHot {
-		if forgeAvailable {
-			return nil
-		}
-		msg := fmt.Sprintf(
-			"new managed runs are paused while host swap usage is elevated (swap_frac=%.3f, limit=%.3f); retry once swap pressure clears",
-			swapFrac, swapLimit,
-		)
-		if strings.TrimSpace(forgeReason) != "" {
-			msg = fmt.Sprintf("%s (forge offload unavailable: %s)", msg, strings.TrimSpace(forgeReason))
-		}
 		return &Error{
-			Code:      ErrBusy,
-			Message:   msg,
+			Code: ErrBusy,
+			Message: fmt.Sprintf(
+				"new managed runs are paused while host swap usage is elevated (swap_frac=%.3f, limit=%.3f); retry once swap pressure clears",
+				swapFrac, swapLimit,
+			),
 			Retryable: true,
-		}
+		}, level
 	}
-	return nil
+	return nil, level
 }
 
 // Register records an active managed job's process group and non-blockingly
