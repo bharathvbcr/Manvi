@@ -302,7 +302,7 @@ func writeImpactLine(ctx context.Context, client *devmap.Client, target string) 
 	}
 	var caveats []string
 	if answer.WalkIncomplete != "" {
-		caveats = append(caveats, "walk incomplete: "+clipLine(answer.WalkIncomplete, 140))
+		caveats = append(caveats, "walk incomplete: "+clipLine(WithholdCallSiteSamples(answer.WalkIncomplete), 140))
 	}
 	if ns := answer.UnresolvedNamesakes; ns != nil {
 		totalSites := len(ns.Sites) + ns.SitesOmitted
@@ -452,41 +452,6 @@ func writeImpactWritersCaveat(ctx context.Context, client *devmap.Client, status
 		msg += " (partial)"
 	}
 	return msg
-}
-
-func countJSONValueItems(raw jsontext.Value) int {
-	trimmed := strings.TrimSpace(string(raw))
-	if trimmed == "" || trimmed == "null" {
-		return 0
-	}
-	if strings.HasPrefix(trimmed, "[") {
-		var items []jsontext.Value
-		if err := json.Unmarshal(raw, &items); err == nil {
-			return len(items)
-		}
-		return 0
-	}
-	var n int
-	if err := json.Unmarshal(raw, &n); err == nil && n > 0 {
-		return n
-	}
-	return 0
-}
-
-func jsonValueTruthy(raw jsontext.Value) bool {
-	trimmed := strings.TrimSpace(string(raw))
-	if trimmed == "" || trimmed == "null" {
-		return false
-	}
-	var b bool
-	if err := json.Unmarshal(raw, &b); err == nil {
-		return b
-	}
-	var s string
-	if err := json.Unmarshal(raw, &s); err == nil {
-		return strings.TrimSpace(s) != ""
-	}
-	return false
 }
 
 func truncatedNote(truncated bool) string {

@@ -13,6 +13,9 @@ import (
 // dispatchEnv carries the shared runtime dependencies for every CLI command
 // handler registered in cliCommands.
 type dispatchEnv struct {
+	// ctx is the root context run originates for the command; handlers pass it
+	// on rather than minting a detached one, so cancellation reaches them.
+	ctx          context.Context
 	out          io.Writer
 	notes        io.Writer
 	reg          *flags.Registry
@@ -29,7 +32,7 @@ type cliCommand struct {
 
 var cliCommandHandlers = map[string]func(env *dispatchEnv, cmdName string, args []string) error{
 	"doctor": func(env *dispatchEnv, _ string, _ []string) error {
-		return doctorWithState(context.Background(), env.out, env.reg, env.stateRefusal)
+		return doctorWithState(env.ctx, env.out, env.reg, env.stateRefusal)
 	},
 	"gusset-check": func(env *dispatchEnv, _ string, _ []string) error {
 		return gussetCheck(env.out)
@@ -39,7 +42,7 @@ var cliCommandHandlers = map[string]func(env *dispatchEnv, cmdName string, args 
 		return err
 	},
 	"lease": func(env *dispatchEnv, _ string, args []string) error {
-		return lease(context.Background(), env.out, args)
+		return lease(env.ctx, env.out, args)
 	},
 	"check": func(env *dispatchEnv, _ string, args []string) error {
 		return withGate(env.out, env.reg, args, check)
@@ -56,10 +59,10 @@ var cliCommandHandlers = map[string]func(env *dispatchEnv, cmdName string, args 
 			return err
 		}
 		scrubber := newArmedScrubber(nil)
-		return callTool(context.Background(), env.out, os.Stderr, scrubber, pipeline, args)
+		return callTool(env.ctx, env.out, os.Stderr, scrubber, pipeline, args)
 	},
 	"providers": func(env *dispatchEnv, _ string, _ []string) error {
-		return showProviders(context.Background(), env.out, env.reg)
+		return showProviders(env.ctx, env.out, env.reg)
 	},
 	"agents": func(env *dispatchEnv, _ string, _ []string) error {
 		return showAgents(env.out, env.reg)
@@ -68,25 +71,25 @@ var cliCommandHandlers = map[string]func(env *dispatchEnv, cmdName string, args 
 		return showTiers(env.out, env.reg)
 	},
 	"budget": func(env *dispatchEnv, _ string, args []string) error {
-		return budgetCommand(context.Background(), env.out, args)
+		return budgetCommand(env.ctx, env.out, args)
 	},
 	"use": func(env *dispatchEnv, _ string, args []string) error {
 		return runUse(env.out, env.reg, args, func() (*flags.Registry, error) { return newRegistry(configPath()) })
 	},
 	"local": func(env *dispatchEnv, _ string, args []string) error {
-		return showLocal(context.Background(), env.out, env.reg, args)
+		return showLocal(env.ctx, env.out, env.reg, args)
 	},
 	"pull": func(env *dispatchEnv, cmdName string, args []string) error {
-		return runQuickAction(context.Background(), env.out, projectRoot(), cmdName, args, osQuickCommandRunner{})
+		return runQuickAction(env.ctx, env.out, projectRoot(), cmdName, args, osQuickCommandRunner{})
 	},
 	"push": func(env *dispatchEnv, cmdName string, args []string) error {
-		return runQuickAction(context.Background(), env.out, projectRoot(), cmdName, args, osQuickCommandRunner{})
+		return runQuickAction(env.ctx, env.out, projectRoot(), cmdName, args, osQuickCommandRunner{})
 	},
 	"issues": func(env *dispatchEnv, cmdName string, args []string) error {
-		return runQuickAction(context.Background(), env.out, projectRoot(), cmdName, args, osQuickCommandRunner{})
+		return runQuickAction(env.ctx, env.out, projectRoot(), cmdName, args, osQuickCommandRunner{})
 	},
 	"reflect": func(env *dispatchEnv, _ string, args []string) error {
-		return reflectCommand(context.Background(), env.out, env.notes, env.reg, args)
+		return reflectCommand(env.ctx, env.out, env.notes, env.reg, args)
 	},
 	"watch": func(env *dispatchEnv, _ string, args []string) error {
 		return watch(env.out, env.reg, args)
@@ -101,10 +104,10 @@ var cliCommandHandlers = map[string]func(env *dispatchEnv, cmdName string, args 
 		return runTUI(env.reg, args)
 	},
 	"map": func(env *dispatchEnv, _ string, args []string) error {
-		return mapCommand(context.Background(), env.out, env.reg, args)
+		return mapCommand(env.ctx, env.out, env.reg, args)
 	},
 	"probe": func(env *dispatchEnv, _ string, args []string) error {
-		return probe(context.Background(), env.out, env.reg, args)
+		return probe(env.ctx, env.out, env.reg, args)
 	},
 	"acp": func(env *dispatchEnv, _ string, args []string) error {
 		return acpCommand(os.Stdin, env.out, env.notes, env.reg, args)
@@ -122,7 +125,7 @@ var cliCommandHandlers = map[string]func(env *dispatchEnv, cmdName string, args 
 		return logsCommand(env.out, args)
 	},
 	"sandbox": func(env *dispatchEnv, _ string, args []string) error {
-		return sandboxCommand(context.Background(), os.Stdin, env.out, env.notes, args)
+		return sandboxCommand(env.ctx, os.Stdin, env.out, env.notes, args)
 	},
 }
 

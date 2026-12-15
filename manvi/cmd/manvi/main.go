@@ -9,6 +9,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -392,6 +393,14 @@ func run(out, notes io.Writer, args []string) error {
 		return logsCommand(out, args[1:])
 	}
 
+	// Internal isolated worker subprocess for local ManviSession runs. Handled
+	// before flag loading and repository scaffolding so startup latency stays
+	// bounded and the working tree is untouched. It is deliberately absent from
+	// the usage text and clidocs (TestLocalWorkerStaysOutOfHelpAndClidocs).
+	if len(args) > 0 && args[0] == localWorkerCommand {
+		return runLocalWorker(os.Stdin, out)
+	}
+
 	// Subcommands that do not parse -h/--help themselves get clean, read-only
 	// usage output before configuration loading or repository scaffolding.
 	// Subcommands with their own help handling (run, serve, reflect, use,
@@ -501,6 +510,7 @@ func run(out, notes io.Writer, args []string) error {
 	}
 
 	return dispatchCommand(&dispatchEnv{
+		ctx:          context.Background(), // CLI entry point originates the root context
 		out:          out,
 		notes:        notes,
 		reg:          reg,

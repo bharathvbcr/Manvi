@@ -2,12 +2,16 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/sandbox"
 )
@@ -150,7 +154,7 @@ func TestDoctorReportsContainmentModeOriginAndLauncherReadiness(t *testing.T) {
 
 	// 1. Strict posture on Linux with /usr/bin/bwrap ready and an allow path.
 	containmentDoctorOS = func() string { return "linux" }
-	probeContainmentLauncher = func(path string) error {
+	probeContainmentLauncher = func(_ context.Context, path string) error {
 		if path != sandbox.BwrapPath {
 			t.Errorf("probed %q on linux, want %q", path, sandbox.BwrapPath)
 		}
@@ -184,7 +188,7 @@ func TestDoctorReportsContainmentModeOriginAndLauncherReadiness(t *testing.T) {
 
 	// 2. Strict posture on darwin with /usr/bin/sandbox-exec unavailable.
 	containmentDoctorOS = func() string { return "darwin" }
-	probeContainmentLauncher = func(path string) error {
+	probeContainmentLauncher = func(_ context.Context, path string) error {
 		if path != sandbox.SandboxExecPath {
 			t.Errorf("probed %q on darwin, want %q", path, sandbox.SandboxExecPath)
 		}
@@ -202,5 +206,170 @@ func TestDoctorReportsContainmentModeOriginAndLauncherReadiness(t *testing.T) {
 		if !strings.Contains(text, want) {
 			t.Errorf("doctor output missing %q:\n%s", want, text)
 		}
+	}
+}
+
+// TestDoctorExecContainmentReportsLiveProbeFailure verifies that when the
+// launcher binary exists and is executable but its live execution probe fails
+// (e.g. unprivileged user namespaces blocked), reportExecContainment reports
+// UNAVAILABLE and never prints launcher ready.
+func TestDoctorExecContainmentReportsLiveProbeFailure(t *testing.T) {
+	isolatedUserConfig(t)
+	t.Setenv(flags.EnvKey(flags.LLMLocalBaseURL), "http://127.0.0.1:1/v1")
+
+	oldOS := containmentDoctorOS
+	oldProbe := probeContainmentLauncher
+	t.Cleanup(func() {
+		containmentDoctorOS = oldOS
+		probeContainmentLauncher = oldProbe
+	})
+
+	containmentDoctorOS = func() string { return "linux" }
+	probeContainmentLauncher = func(_ context.Context, path string) error {
+		return fmt.Errorf("sandbox: %s live probe failed: exit status 1: bwrap: setting up uid map: Permission denied", path)
+	}
+
+	reg, err := newRegistry("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Set(flags.Human, flags.HarnessPosture, flags.PostureStrict); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	reportExecContainment(t.Context(), &out, reg)
+	text := out.String()
+	if !strings.Contains(text, "UNAVAILABLE:") || !strings.Contains(text, "setting up uid map: Permission denied") {
+		t.Fatalf("reportExecContainment did not report live probe failure:\n%s", text)
+	}
+	if strings.Contains(text, "launcher ready") {
+		t.Fatalf("reportExecContainment falsely reported launcher ready on live probe failure:\n%s", text)
+	}
+
+	// Verify the default probeContainmentLauncher delegates to sandbox.ProbeLauncher.
+	containmentDoctorOS = oldOS
+	probeContainmentLauncher = oldProbe
+	if runtime.GOOS == "linux" || runtime.GOOS == "darwin" {
+		liveErr := sandbox.ProbeLauncher(t.Context())
+		out.Reset()
+		reportExecContainment(t.Context(), &out, reg)
+		text = out.String()
+		if liveErr != nil {
+			if !strings.Contains(text, "UNAVAILABLE:") || strings.Contains(text, "launcher ready") {
+				t.Fatalf("default probeContainmentLauncher disagreed with sandbox.ProbeLauncher (%v):\n%s", liveErr, text)
+			}
+		} else {
+			if !strings.Contains(text, "launcher ready:") {
+				t.Fatalf("default probeContainmentLauncher did not report launcher ready when sandbox.ProbeLauncher succeeded:\n%s", text)
+			}
+		}
+	}
+}
+
+// TestDoctorStoreActiveLeasesErrorReportedAsDegraded verifies that when dcstore
+// answers Available (health) successfully but ActiveLeases returns an error,
+// doctor reports active leases as DEGRADED/UNAVAILABLE and never prints
+// "0 active lease(s)".
+func TestDoctorStoreActiveLeasesErrorReportedAsDegraded(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell stub for dcstore requires unix")
+	}
+	root := t.TempDir()
+	t.Chdir(root)
+	defer setProjectRootForTest(root)()
+	isolatedUserConfig(t)
+	t.Setenv(flags.EnvKey(flags.LLMLocalBaseURL), "http://127.0.0.1:1/v1")
+
+	stubDir := t.TempDir()
+	stub := filepath.Join(stubDir, "dcstore")
+	script := fmt.Sprintf(`#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "serve" ]; then
+    printf '{"ok":false,"error":"serve unsupported"}\n'
+    exit 1
+  fi
+  if [ "$arg" = "health" ]; then
+    printf '{"ok":true,"store":"dc-store","schema_version":%d,"exclusion_index":"verified"}\n'
+    exit 0
+  fi
+done
+printf '{"ok":false,"error":"database is locked"}\n'
+exit 1
+`, store.SchemaVersion)
+	if err := os.WriteFile(stub, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MANVI_STORE_BINARY", stub)
+
+	reg, err := newRegistry("")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	if err := doctor(t.Context(), &out, reg); err != nil {
+		t.Fatal(err)
+	}
+	text := out.String()
+	if strings.Contains(text, "0 active lease(s)") {
+		t.Fatalf("doctor silently printed 0 active lease(s) when ActiveLeases failed:\n%s", text)
+	}
+	if !strings.Contains(text, "DEGRADED:") || !strings.Contains(text, "active leases UNAVAILABLE") {
+		t.Fatalf("doctor did not report ActiveLeases failure as DEGRADED/UNAVAILABLE:\n%s", text)
+	}
+}
+
+// TestDoctorHelperToolsEmitUntrustedNote verifies that all four companion
+// binaries (dcverify, dcgrep, dcstore, devmap) route through reportHelperTool
+// and emit the agent-writable untrustedNote when resolved via unresolvedTool.
+func TestDoctorHelperToolsEmitUntrustedNote(t *testing.T) {
+	cases := []struct {
+		name   string
+		label  string
+		envKey string
+	}{
+		{name: "dcverify", label: "verifier", envKey: "MANVI_VERIFY_BINARY"},
+		{name: "dcgrep", label: "searcher", envKey: "DEVCOUNCIL_GREP_BINARY"},
+		{name: "dcstore", label: "store", envKey: "MANVI_STORE_BINARY"},
+		{name: "devmap", label: "devmap", envKey: "MANVI_MAP_BINARY"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			inRepo := filepath.Join(root, "bin")
+			marker := filepath.Join(root, "marker-"+tc.name)
+			advWriteScript(t, filepath.Join(inRepo, exe(tc.name)), marker)
+			t.Chdir(root)
+			defer setProjectRootForTest(root)()
+			isolatedUserConfig(t)
+			t.Setenv(flags.EnvKey(flags.LLMLocalBaseURL), "http://127.0.0.1:1/v1")
+			releaseStandIn(t, filepath.Join(t.TempDir(), "install"))
+			t.Setenv("PATH", inRepo)
+			t.Setenv(tc.envKey, "")
+
+			reg, err := newRegistry("")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var out bytes.Buffer
+			if err := doctor(t.Context(), &out, reg); err != nil {
+				t.Fatal(err)
+			}
+			text := out.String()
+
+			// Find the section for this helper tool and verify the untrusted note appears right beneath it.
+			wantHeader := fmt.Sprintf("  %-15s %s", tc.label, unresolvedTool(tc.name))
+			idx := strings.Index(text, wantHeader)
+			if idx < 0 {
+				t.Fatalf("doctor output missing header %q:\n%s", wantHeader, text)
+			}
+			afterHeader := text[idx+len(wantHeader):]
+			lines := strings.Split(afterHeader, "\n")
+			if len(lines) < 2 || !strings.Contains(lines[1], "agent-writable") {
+				t.Fatalf("doctor output for %s missing agent-writable untrustedNote directly after header:\n%s", tc.name, text[idx:])
+			}
+		})
 	}
 }
