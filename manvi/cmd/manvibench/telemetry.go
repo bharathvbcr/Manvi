@@ -10,6 +10,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
+	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 )
 
@@ -57,27 +58,53 @@ type SubAgentTelemetry struct {
 
 // LoopTelemetry captures internal agent.Outcome diagnostic counters.
 type LoopTelemetry struct {
-	Denied              int    `json:"denied"`
-	Qualified           int    `json:"qualified"`
-	Repeated            int    `json:"repeated"`
-	Stalled             int    `json:"stalled"`
-	NoProgressSteps     int    `json:"no_progress_steps"`
-	BudgetSpent         int    `json:"budget_spent"`
-	TruncatedBySteps    bool   `json:"truncated_by_steps"`
-	TruncatedByTokens   bool   `json:"truncated_by_tokens"`
-	FinalTruncated      bool   `json:"final_truncated"`
-	FinalEmpty          bool   `json:"final_empty"`
-	ContextOverflowed   bool   `json:"context_overflowed"`
-	Malformed           int    `json:"malformed"`
-	MalformedExhausted  bool   `json:"malformed_exhausted"`
-	ToolSurfaceNarrowed bool   `json:"tool_surface_narrowed"`
-	Mutated             bool   `json:"mutated"`
-	WroteCount          int    `json:"wrote_count"`
-	Bounces             int    `json:"bounces"`
-	BouncesExhausted    bool   `json:"bounces_exhausted"`
-	SensorVerdict       string `json:"sensor_verdict"`
-	ToolActivations     int    `json:"tool_activations"`
-	ToolDeactivations   int    `json:"tool_deactivations"`
+	Denied                   int                `json:"denied"`
+	Qualified                int                `json:"qualified"`
+	Repeated                 int                `json:"repeated"`
+	Stalled                  int                `json:"stalled"`
+	NoProgressSteps          int                `json:"no_progress_steps"`
+	BudgetSpent              int                `json:"budget_spent"`
+	TruncatedBySteps         bool               `json:"truncated_by_steps"`
+	TruncatedByTokens        bool               `json:"truncated_by_tokens"`
+	FinalTruncated           bool               `json:"final_truncated"`
+	FinalEmpty               bool               `json:"final_empty"`
+	ContextOverflowed        bool               `json:"context_overflowed"`
+	Malformed                int                `json:"malformed"`
+	MalformedExhausted       bool               `json:"malformed_exhausted"`
+	MalformedExhaustedReason string             `json:"malformed_exhausted_reason,omitempty"`
+	ToolSurfaceNarrowed      bool               `json:"tool_surface_narrowed"`
+	Panicked                 int                `json:"panicked"`
+	Decoding                 llm.DecodingReport `json:"decoding,omitempty"`
+	Mutated                  bool               `json:"mutated"`
+	WroteCount               int                `json:"wrote_count"`
+	Bounces                  int                `json:"bounces"`
+	BouncesExhausted         bool               `json:"bounces_exhausted"`
+	SensorVerdict            string             `json:"sensor_verdict"`
+	ToolActivations          int                `json:"tool_activations"`
+	ToolDeactivations        int                `json:"tool_deactivations"`
+}
+
+// ToolCallTelemetry is the shared cross-harness tool-call decoding and
+// execution taxonomy written onto every episode row alongside legacy flat
+// tool_errors.
+type ToolCallTelemetry struct {
+	MalformedCalls           int            `json:"malformed_calls"`
+	MalformedExhausted       bool           `json:"malformed_exhausted"`
+	MalformedExhaustedReason string         `json:"malformed_exhausted_reason,omitempty"`
+	ToolSurfaceNarrowed      bool           `json:"tool_surface_narrowed"`
+	FallbackParses           int            `json:"fallback_parses"`
+	FallbackFormats          map[string]int `json:"fallback_formats,omitempty"`
+	ArgumentsRepaired        int            `json:"arguments_repaired"`
+	DuplicateIDsRefused      int            `json:"duplicate_ids_refused"`
+	ReasoningReclassified    int            `json:"reasoning_reclassified"`
+	PrefillDisproved         int            `json:"prefill_disproved"`
+	UnknownKinds             int            `json:"unknown_kinds"`
+	UnknownToolErrors        int            `json:"unknown_tool_errors"`
+	DisabledToolErrors       int            `json:"disabled_tool_errors"`
+	InvalidArgErrors         int            `json:"invalid_arg_errors"`
+	ExecutionErrors          int            `json:"execution_errors"`
+	Panicked                 int            `json:"panicked"`
+	MalformedReasons         map[string]int `json:"malformed_reasons,omitempty"`
 }
 
 // ManviTelemetry is the complete white-box Go telemetry block recorded in
@@ -90,6 +117,7 @@ type ManviTelemetry struct {
 	SubAgents   SubAgentTelemetry   `json:"sub_agents"`
 	Bus         BusSnapshot         `json:"bus"`
 	Loop        LoopTelemetry       `json:"loop"`
+	ToolCalls   ToolCallTelemetry   `json:"tool_calls"`
 }
 
 // SubAgentMeter accumulates usage from sub-agent dispatches within an episode.
@@ -202,31 +230,45 @@ func CollectTelemetry(
 		SubAgents: subMeter.Snapshot(),
 		Bus:       busStats.Snapshot(),
 		Loop: LoopTelemetry{
-			Denied:              outcome.Denied,
-			Qualified:           outcome.Qualified,
-			Repeated:            outcome.Repeated,
-			Stalled:             outcome.Stalled,
-			NoProgressSteps:     outcome.NoProgressSteps,
-			BudgetSpent:         outcome.BudgetSpent,
-			TruncatedBySteps:    outcome.TruncatedBySteps,
-			TruncatedByTokens:   outcome.TruncatedByTokens,
-			FinalTruncated:      outcome.FinalTruncated,
-			FinalEmpty:          outcome.FinalEmpty,
-			ContextOverflowed:   outcome.ContextOverflowed,
-			Malformed:           outcome.Malformed,
-			MalformedExhausted:  outcome.MalformedExhausted,
-			ToolSurfaceNarrowed: outcome.ToolSurfaceNarrowed,
-			Mutated:             outcome.Mutated,
-			WroteCount:          len(outcome.Wrote),
-			Bounces:             outcome.Bounces,
-			BouncesExhausted:    outcome.BouncesExhausted,
-			SensorVerdict:       string(outcome.Sensor),
+			Denied:                   outcome.Denied,
+			Qualified:                outcome.Qualified,
+			Repeated:                 outcome.Repeated,
+			Stalled:                  outcome.Stalled,
+			NoProgressSteps:          outcome.NoProgressSteps,
+			BudgetSpent:              outcome.BudgetSpent,
+			TruncatedBySteps:         outcome.TruncatedBySteps,
+			TruncatedByTokens:        outcome.TruncatedByTokens,
+			FinalTruncated:           outcome.FinalTruncated,
+			FinalEmpty:               outcome.FinalEmpty,
+			ContextOverflowed:        outcome.ContextOverflowed,
+			Malformed:                outcome.Malformed,
+			MalformedExhausted:       outcome.MalformedExhausted,
+			MalformedExhaustedReason: outcome.MalformedExhaustedReason,
+			ToolSurfaceNarrowed:      outcome.ToolSurfaceNarrowed,
+			Panicked:                 outcome.Panicked,
+			Decoding:                 outcome.Decoding,
+			Mutated:                  outcome.Mutated,
+			WroteCount:               len(outcome.Wrote),
+			Bounces:                  outcome.Bounces,
+			BouncesExhausted:         outcome.BouncesExhausted,
+			SensorVerdict:            string(outcome.Sensor),
+		},
+		ToolCalls: ToolCallTelemetry{
+			MalformedCalls:           outcome.Malformed,
+			MalformedExhausted:       outcome.MalformedExhausted,
+			MalformedExhaustedReason: outcome.MalformedExhaustedReason,
+			ToolSurfaceNarrowed:      outcome.ToolSurfaceNarrowed,
+			Panicked:                 outcome.Panicked,
 		},
 	}
 
 	var (
-		toolErrors int
-		errSamples []string
+		toolErrors          int
+		errSamples          []string
+		malformedEvents     int
+		decodingEventsFound bool
+		unknownKindSet      = map[string]struct{}{}
+		unknownKindsMore    int
 	)
 	if log != nil {
 		for _, ev := range log.Events() {
@@ -265,10 +307,68 @@ func CollectTelemetry(
 				tel.Loop.ToolActivations++
 			case session.ToolDeactivated:
 				tel.Loop.ToolDeactivations++
+			case session.MalformedToolCall:
+				malformedEvents++
+				var m session.MalformedCallData
+				reason := "malformed"
+				if err := json.Unmarshal(ev.Data, &m); err == nil && strings.TrimSpace(m.Reason) != "" {
+					reason = strings.TrimSpace(m.Reason)
+				}
+				if tel.ToolCalls.MalformedReasons == nil {
+					tel.ToolCalls.MalformedReasons = map[string]int{}
+				}
+				tel.ToolCalls.MalformedReasons[reason]++
+			case session.MalformedRecovery:
+				var r session.MalformedRecoveryData
+				if err := json.Unmarshal(ev.Data, &r); err == nil {
+					switch strings.TrimSpace(strings.ToLower(r.Action)) {
+					case "narrow_surface", "narrowed", "narrow_tool_surface":
+						tel.ToolCalls.ToolSurfaceNarrowed = true
+						tel.Loop.ToolSurfaceNarrowed = true
+					case "exhausted", "abort":
+						tel.ToolCalls.MalformedExhausted = true
+						tel.Loop.MalformedExhausted = true
+						if tel.ToolCalls.MalformedExhaustedReason == "" && r.Reason != "" {
+							tel.ToolCalls.MalformedExhaustedReason = r.Reason
+							tel.Loop.MalformedExhaustedReason = r.Reason
+						}
+					}
+				}
+			case session.DecodingCompensated:
+				decodingEventsFound = true
+				var d session.DecodingData
+				if err := json.Unmarshal(ev.Data, &d); err == nil {
+					if d.FallbackFormat != "" {
+						tel.ToolCalls.FallbackParses++
+						if tel.ToolCalls.FallbackFormats == nil {
+							tel.ToolCalls.FallbackFormats = map[string]int{}
+						}
+						tel.ToolCalls.FallbackFormats[d.FallbackFormat]++
+					}
+					if d.ArgumentsRepaired {
+						tel.ToolCalls.ArgumentsRepaired++
+					}
+					if d.DuplicateIDsRefused {
+						tel.ToolCalls.DuplicateIDsRefused++
+					}
+					if d.ReasoningReclassified {
+						tel.ToolCalls.ReasoningReclassified++
+					}
+					if d.PrefillDisproved {
+						tel.ToolCalls.PrefillDisproved++
+					}
+					for _, k := range d.UnknownKinds {
+						if k != "" {
+							unknownKindSet[k] = struct{}{}
+						}
+					}
+					unknownKindsMore += d.UnknownKindsMore
+				}
 			case session.ToolResult:
 				var r session.ToolResultData
 				if err := json.Unmarshal(ev.Data, &r); err == nil && r.IsError {
 					toolErrors++
+					tel.ToolCalls.ExecutionErrors++
 					if len(errSamples) < 8 {
 						msg := strings.TrimSpace(r.Text)
 						if len(msg) > 200 {
@@ -279,6 +379,37 @@ func CollectTelemetry(
 				}
 			}
 		}
+	}
+	if malformedEvents > tel.ToolCalls.MalformedCalls {
+		tel.ToolCalls.MalformedCalls = malformedEvents
+	}
+	if decodingEventsFound {
+		tel.ToolCalls.UnknownKinds = len(unknownKindSet) + unknownKindsMore
+	}
+	// Backfill from outcome.Decoding when session.Log did not carry
+	// DecodingCompensated events (for example, unit tests or synthetic outcomes).
+	dec := outcome.Decoding
+	if dec.FallbackFormat != "" && tel.ToolCalls.FallbackParses == 0 {
+		tel.ToolCalls.FallbackParses = 1
+		if tel.ToolCalls.FallbackFormats == nil {
+			tel.ToolCalls.FallbackFormats = map[string]int{}
+		}
+		tel.ToolCalls.FallbackFormats[dec.FallbackFormat] = 1
+	}
+	if dec.ArgumentsRepaired && tel.ToolCalls.ArgumentsRepaired == 0 {
+		tel.ToolCalls.ArgumentsRepaired = 1
+	}
+	if dec.DuplicateIDsRefused && tel.ToolCalls.DuplicateIDsRefused == 0 {
+		tel.ToolCalls.DuplicateIDsRefused = 1
+	}
+	if dec.ReasoningReclassified && tel.ToolCalls.ReasoningReclassified == 0 {
+		tel.ToolCalls.ReasoningReclassified = 1
+	}
+	if dec.PrefillDisproved && tel.ToolCalls.PrefillDisproved == 0 {
+		tel.ToolCalls.PrefillDisproved = 1
+	}
+	if outcomeUnknown := len(dec.UnknownKinds) + dec.UnknownKindsMore; outcomeUnknown > tel.ToolCalls.UnknownKinds {
+		tel.ToolCalls.UnknownKinds = outcomeUnknown
 	}
 	return tel, toolErrors, errSamples
 }

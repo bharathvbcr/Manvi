@@ -28,6 +28,7 @@ from mh.runtime import (STARVE_ABORT_DEFAULT, CellError, cell_rows,
                         protocol_block, read_episode, resume_conflicts,
                         should_retry_starved, sibling_overlap, unserved_count,
                         unstick_server, unload_all, write_episode, write_summary)
+from mh.telemetry import empty_tool_call_telemetry
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 # Overridable so tests can build a throwaway grid instead of writing
@@ -186,6 +187,10 @@ def main():
     ap.add_argument("--starve-abort", type=int, default=STARVE_ABORT_DEFAULT,
                     help="abort the cell after this many consecutive 0-token timeouts "
                          "(0 disables). Prevents burning 40×30 min on a wedged GPU.")
+    ap.add_argument("--strict-tool-decoding", action="store_true", default=False,
+                    help="disable <tool_call> regex extraction, raw JSON content fallback, "
+                         "and _raw argument wrapping; record each rejected call as a "
+                         "malformed tool-call error and stamp the episode protocol.")
     args = ap.parse_args()
 
     # Before makedirs, before eviction. `--repeat 0` used to get as far as
@@ -258,7 +263,8 @@ def main():
                               temperature=temperature,
                               think=bool(args.think), model=args.model,
                               top_p=top_p, reasoning_effort=effort,
-                              concurrency=args.concurrency)
+                              concurrency=args.concurrency,
+                              strict_tool_decoding=bool(args.strict_tool_decoding))
     # The shell and verifier children run with an allow-listed environment and
     # a private per-episode temp (mh.tools.ChildScope). A run made before that
     # existed did not, so it is a different instrument and the stamp says so;
@@ -333,7 +339,8 @@ def main():
                         top_k=spec["top_k"], num_ctx=num_ctx,
                         num_predict=num_predict, think=args.think,
                         seed=args.seed, reasoning_effort=effort,
-                        timeout=args.max_wall if args.max_wall > 0 else 1800)
+                        timeout=args.max_wall if args.max_wall > 0 else 1800,
+                        strict_tool_decoding=bool(args.strict_tool_decoding))
     except ModelError as e:
         raise SystemExit(f"[runner] {e}")
     # Whether a pinned seed actually reaches the model is a property of the
@@ -455,6 +462,7 @@ def main():
                            "passed": False, "steps": 0, "output_tokens": 0,
                            "stop_reason": f"runner_error:{type(e).__name__}",
                            "tool_errors": 0, "infra_errors": 1,
+                           "tool_call_telemetry": empty_tool_call_telemetry(),
                            "errors": [str(e)]}
                     break
                 compute = sampler.stop()
@@ -466,6 +474,9 @@ def main():
                     tool_errs = res.errors
                 if infra_errs is None:
                     infra_errs = []
+                tool_call_tel = getattr(res, "tool_call_telemetry", None)
+                if not isinstance(tool_call_tel, dict):
+                    tool_call_tel = empty_tool_call_telemetry()
                 row = {"task": task.name, "rep": rep, "seed": recorded_seed,
                        "passed": res.passed,
                        "finished": res.finished, "stop_reason": res.stop_reason,
@@ -476,6 +487,7 @@ def main():
                        "output_tokens": res.output_tokens,
                        "tool_errors": len(tool_errs),
                        "infra_errors": len(infra_errs),
+                       "tool_call_telemetry": tool_call_tel,
                        "errors": res.errors[:8],
                        "peak_prompt_tokens": res.peak_prompt_tokens,
                        "eval_duration_ns": res.eval_duration_ns,

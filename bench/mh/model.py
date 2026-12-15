@@ -18,6 +18,7 @@ import urllib.request
 
 from . import keystore
 from .runtime import api_model_id, api_provider
+from .telemetry import empty_tool_call_telemetry
 
 DEFAULT_HOST = "http://127.0.0.1:11434"
 CEREBRAS_URL = "https://api.cerebras.ai/v1/chat/completions"
@@ -162,11 +163,11 @@ class Reply:
 
     __slots__ = ("content", "reasoning", "tool_calls", "raw",
                  "prompt_tokens", "output_tokens", "latency_s", "done_reason",
-                 "eval_duration_ns", "prompt_eval_duration_ns")
+                 "eval_duration_ns", "prompt_eval_duration_ns", "decoding")
 
     def __init__(self, content, reasoning, tool_calls, raw,
                  prompt_tokens, output_tokens, latency_s, done_reason,
-                 eval_duration_ns=0, prompt_eval_duration_ns=0):
+                 eval_duration_ns=0, prompt_eval_duration_ns=0, decoding=None):
         self.content = content
         self.reasoning = reasoning
         self.tool_calls = tool_calls
@@ -177,6 +178,7 @@ class Reply:
         self.done_reason = done_reason
         self.eval_duration_ns = eval_duration_ns or 0
         self.prompt_eval_duration_ns = prompt_eval_duration_ns or 0
+        self.decoding = decoding if isinstance(decoding, dict) else empty_tool_call_telemetry()
 
     @property
     def truncated(self):
@@ -184,22 +186,74 @@ class Reply:
         return self.done_reason == "length"
 
 
+def _record_malformed(telemetry, reason):
+    if telemetry is None:
+        return
+    telemetry["malformed_calls"] = telemetry.get("malformed_calls", 0) + 1
+    reasons = telemetry.setdefault("malformed_reasons", {})
+    reasons[reason] = reasons.get(reason, 0) + 1
+
+
+def _record_fallback(telemetry, fmt):
+    if telemetry is None:
+        return
+    telemetry["fallback_parses"] = telemetry.get("fallback_parses", 0) + 1
+    formats = telemetry.setdefault("fallback_formats", {})
+    formats[fmt] = formats.get(fmt, 0) + 1
+
+
+def _decode_args(args, strict=False):
+    """Decode tool-call arguments and classify repairs or malformed payloads.
+
+    Returns `(parsed_dict_or_none, repaired, malformed_reason)`.
+    Single-layer JSON string decoding to a dict is normal OpenAI wire format
+    (not a repair). Multi-layer string unwrapping or `_raw` wrapping counts as
+    `repaired=True` in non-strict mode, and is rejected as malformed in strict
+    mode.
+    """
+    if args is None:
+        return {}, False, None
+    if isinstance(args, dict):
+        return args, False, None
+    if isinstance(args, str):
+        stripped = args.strip()
+        if not stripped:
+            return {}, False, None
+        cur = args
+        seen = 0
+        while isinstance(cur, str) and seen < 3:
+            s = cur.strip()
+            if not s:
+                return {}, seen > 0, None
+            try:
+                cur = json.loads(s)
+            except json.JSONDecodeError:
+                if strict:
+                    return None, False, "invalid_json_args"
+                return {"_raw": cur}, True, None
+            seen += 1
+            if strict:
+                if isinstance(cur, dict):
+                    return cur, False, None
+                if isinstance(cur, str):
+                    return None, False, "double_encoded_args"
+                return None, False, "non_object_args"
+        if isinstance(cur, dict):
+            return cur, seen > 1, None
+        if strict:
+            return None, False, "non_object_args"
+        return {"_raw": cur}, True, None
+    if strict:
+        return None, False, "non_object_args"
+    return {"_raw": args}, True, None
+
+
 def _coerce_args(args):
     """Tool arguments arrive as a parsed dict on ollama native, but as a JSON
     string on OpenAI-compatible endpoints, and occasionally as a double-encoded
     string when a model emits JSON inside JSON."""
-    seen = 0
-    while isinstance(args, str) and seen < 3:
-        stripped = args.strip()
-        if not stripped:
-            return {}
-        try:
-            args = json.loads(stripped)
-        except json.JSONDecodeError:
-            # A model sometimes emits a bare value for a single-parameter tool.
-            return {"_raw": args}
-        seen += 1
-    return args if isinstance(args, dict) else {"_raw": args}
+    parsed, _, _ = _decode_args(args, strict=False)
+    return parsed
 
 
 def _extract_reasoning(msg):
@@ -210,44 +264,95 @@ def _extract_reasoning(msg):
     return ""
 
 
-def _extract_tool_calls(msg):
+def _extract_tool_calls(msg, *, strict=False, telemetry=None):
     calls = []
-    for i, tc in enumerate(msg.get("tool_calls") or []):
+    native_entries = msg.get("tool_calls") or []
+    saw_native = bool(native_entries)
+    for i, tc in enumerate(native_entries):
+        if not isinstance(tc, dict):
+            _record_malformed(telemetry, "invalid_tool_call_entry")
+            continue
         fn = tc.get("function") or {}
+        if not isinstance(fn, dict):
+            _record_malformed(telemetry, "invalid_tool_call_function")
+            continue
         name = fn.get("name") or ""
         if not name:
+            _record_malformed(telemetry, "missing_name")
             continue
+        parsed_args, repaired, malformed_reason = _decode_args(
+            fn.get("arguments"), strict=strict)
+        if malformed_reason is not None:
+            _record_malformed(telemetry, malformed_reason)
+            continue
+        if repaired and telemetry is not None:
+            telemetry["arguments_repaired"] = telemetry.get("arguments_repaired", 0) + 1
         calls.append({
             "id": tc.get("id") or f"call_{i}",
             "name": name,
-            "args": _coerce_args(fn.get("arguments")),
+            "args": parsed_args,
         })
-    if not calls and msg.get("content"):
+    if not calls and not saw_native and msg.get("content"):
         c = msg["content"].strip()
         if c.startswith("{") and c.endswith("}"):
             try:
                 parsed = json.loads(c)
                 if isinstance(parsed, dict) and "name" in parsed:
-                    calls.append({
-                        "id": "call_0",
-                        "name": parsed["name"],
-                        "args": _coerce_args(parsed.get("arguments") or parsed.get("parameters") or {}),
-                    })
+                    if strict:
+                        _record_malformed(telemetry, "fallback_raw_json_rejected")
+                    else:
+                        raw_args = parsed.get("arguments")
+                        if raw_args is None:
+                            raw_args = parsed.get("parameters")
+                        if raw_args is None:
+                            raw_args = {}
+                        parsed_args, repaired, _ = _decode_args(raw_args, strict=False)
+                        _record_fallback(telemetry, "raw_json_content")
+                        if repaired and telemetry is not None:
+                            telemetry["arguments_repaired"] = (
+                                telemetry.get("arguments_repaired", 0) + 1)
+                        calls.append({
+                            "id": "call_0",
+                            "name": parsed["name"],
+                            "args": parsed_args,
+                        })
             except Exception:
-                pass
+                if '"name"' in c:
+                    _record_malformed(telemetry, "malformed_raw_json_content")
         elif "<tool_call>" in c:
             import re
-            for i, match in enumerate(re.finditer(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", c, re.DOTALL)):
-                try:
-                    parsed = json.loads(match.group(1))
-                    if isinstance(parsed, dict) and "name" in parsed:
-                        calls.append({
-                            "id": f"call_{i}",
-                            "name": parsed["name"],
-                            "args": _coerce_args(parsed.get("arguments") or parsed.get("parameters") or {}),
-                        })
-                except Exception:
-                    pass
+            matches = list(re.finditer(
+                r"<tool_call>\s*(\{.*?\})\s*</tool_call>", c, re.DOTALL))
+            if strict:
+                count = max(1, len(matches))
+                for _ in range(count):
+                    _record_malformed(telemetry, "fallback_tool_call_tag_rejected")
+            else:
+                if not matches:
+                    _record_malformed(telemetry, "malformed_tool_call_tag")
+                for i, match in enumerate(matches):
+                    try:
+                        parsed = json.loads(match.group(1))
+                        if isinstance(parsed, dict) and "name" in parsed:
+                            raw_args = parsed.get("arguments")
+                            if raw_args is None:
+                                raw_args = parsed.get("parameters")
+                            if raw_args is None:
+                                raw_args = {}
+                            parsed_args, repaired, _ = _decode_args(raw_args, strict=False)
+                            _record_fallback(telemetry, "tool_call_tag")
+                            if repaired and telemetry is not None:
+                                telemetry["arguments_repaired"] = (
+                                    telemetry.get("arguments_repaired", 0) + 1)
+                            calls.append({
+                                "id": f"call_{i}",
+                                "name": parsed["name"],
+                                "args": parsed_args,
+                            })
+                        else:
+                            _record_malformed(telemetry, "malformed_tool_call_tag")
+                    except Exception:
+                        _record_malformed(telemetry, "malformed_tool_call_tag")
     return calls
 
 
@@ -329,7 +434,8 @@ class GeminiClient:
 
     def __init__(self, model="gemini-3.7-flash", temperature=0.6, top_p=0.95,
                  top_k=20, num_ctx=32768, num_predict=16384, think=True,
-                 timeout=1800, seed=None, reasoning_effort=None):
+                 timeout=1800, seed=None, reasoning_effort=None,
+                 strict_tool_decoding=False):
         if model == "live-gemini":
             model = "gemini-3.7-flash"
         self.model = model
@@ -338,6 +444,7 @@ class GeminiClient:
         self.num_predict = num_predict or 16384
         self.timeout = timeout
         self.seed = seed
+        self.strict_tool_decoding = bool(strict_tool_decoding)
         # The endpoint takes a discrete thinking level, not a temperature.
         if reasoning_effort is None:
             self.thinking_level = "high" if think else "low"
@@ -518,9 +625,25 @@ class GeminiClient:
             call_name = None
             call_args = ""
             tool_calls = []
+            decoding = empty_tool_call_telemetry()
             total_in = 0
             total_out = 0
             saw_completion = False
+
+            def _append_gemini_call(cid, cname, cargs, tsig):
+                parsed_args, repaired, malformed_reason = _decode_args(
+                    cargs, strict=self.strict_tool_decoding)
+                if malformed_reason is not None:
+                    _record_malformed(decoding, malformed_reason)
+                    return
+                if repaired:
+                    decoding["arguments_repaired"] += 1
+                tool_calls.append({
+                    "id": cid or f"call_{len(tool_calls)}",
+                    "name": cname,
+                    "args": parsed_args,
+                    "signature": tsig,
+                })
 
             try:
                 with urllib.request.urlopen(req, timeout=self.timeout) as resp:
@@ -557,12 +680,7 @@ class GeminiClient:
 
                         if step.get("type") == "function_call":
                             if call_name:
-                                tool_calls.append({
-                                    "id": call_id or f"call_{len(tool_calls)}",
-                                    "name": call_name,
-                                    "args": _coerce_args(call_args),
-                                    "signature": thought_sig,
-                                })
+                                _append_gemini_call(call_id, call_name, call_args, thought_sig)
                             call_id = step.get("id")
                             call_name = step.get("name")
                             call_args = ""
@@ -574,12 +692,7 @@ class GeminiClient:
                             content_parts.append(str(delta["text"]))
 
                         if ev_type == "step.stop" and call_name:
-                            tool_calls.append({
-                                "id": call_id or f"call_{len(tool_calls)}",
-                                "name": call_name,
-                                "args": _coerce_args(call_args),
-                                "signature": thought_sig,
-                            })
+                            _append_gemini_call(call_id, call_name, call_args, thought_sig)
                             call_id = None
                             call_name = None
                             call_args = ""
@@ -592,12 +705,7 @@ class GeminiClient:
                             break
 
                 if call_name:
-                    tool_calls.append({
-                        "id": call_id or f"call_{len(tool_calls)}",
-                        "name": call_name,
-                        "args": _coerce_args(call_args),
-                        "signature": thought_sig,
-                    })
+                    _append_gemini_call(call_id, call_name, call_args, thought_sig)
 
                 # A completed interaction that produced no tool call, no text
                 # and zero output tokens is a degenerate response, not the model
@@ -609,7 +717,8 @@ class GeminiClient:
                 # (minimum output was 13 tokens), so treating this as retryable
                 # matches what a healthy stream looks like.
                 content_text = "".join(content_parts)
-                if not tool_calls and not content_text.strip() and not total_out:
+                if (not tool_calls and not content_text.strip()
+                        and not total_out and not decoding["malformed_calls"]):
                     last = ModelError(
                         "empty interaction: completed with no tool call, no text "
                         "and 0 output tokens")
@@ -628,6 +737,7 @@ class GeminiClient:
                     output_tokens=total_out,
                     latency_s=time.time() - t0,
                     done_reason="stop" if not tool_calls else "tool_calls",
+                    decoding=decoding,
                 )
             except urllib.error.HTTPError as e:
                 detail = e.read()[:400].decode("utf-8", "replace")
@@ -725,11 +835,13 @@ class CerebrasClient:
 
     def __init__(self, model, host=None, temperature=0.6, top_p=0.95,
                  top_k=None, num_ctx=65536, num_predict=16384, think=True,
-                 timeout=1800, seed=None, reasoning_effort=None):
+                 timeout=1800, seed=None, reasoning_effort=None,
+                 strict_tool_decoding=False):
         self.model = api_model_id(model)
         self.qualified = model
         self.timeout = timeout
         self.think = think
+        self.strict_tool_decoding = bool(strict_tool_decoding)
         spec = model_spec(model)
         self.reasoning_effort = (reasoning_effort if reasoning_effort is not None
                                  else spec["effort"].get(bool(think)))
@@ -874,8 +986,10 @@ class CerebrasClient:
         usage = raw.get("usage") or {}
         out_tok = usage.get("completion_tokens") or 0
         content = msg.get("content") or ""
-        calls = _extract_tool_calls(msg)
-        if not calls and not content.strip() and not out_tok:
+        decoding = empty_tool_call_telemetry()
+        calls = _extract_tool_calls(
+            msg, strict=self.strict_tool_decoding, telemetry=decoding)
+        if not calls and not content.strip() and not out_tok and not decoding["malformed_calls"]:
             return None
         # The endpoint reports its own queue/prompt/completion split. These are
         # the provider's timings, exactly as decode_tok_s on a local arm is
@@ -899,6 +1013,7 @@ class CerebrasClient:
             done_reason=choice.get("finish_reason") or "",
             eval_duration_ns=int((info.get("completion_time") or 0) * 1e9),
             prompt_eval_duration_ns=int((info.get("prompt_time") or 0) * 1e9),
+            decoding=decoding,
         )
 
 
@@ -923,7 +1038,8 @@ class Client:
 
     def __init__(self, model, host=DEFAULT_HOST, temperature=0.6, top_p=0.95,
                  top_k=20, num_ctx=32768, num_predict=4096, think=True,
-                 timeout=1800, seed=None, reasoning_effort=None):
+                 timeout=1800, seed=None, reasoning_effort=None,
+                 strict_tool_decoding=False):
         if reasoning_effort is not None:
             # ollama takes a boolean `think`, not an effort level. Accepting the
             # argument and ignoring it would let the protocol stamp record an
@@ -936,6 +1052,7 @@ class Client:
         self.think = think
         self.timeout = timeout
         self.http_timeout = timeout
+        self.strict_tool_decoding = bool(strict_tool_decoding)
         self.options = {
             "temperature": temperature,
             "top_p": top_p,
@@ -1018,10 +1135,13 @@ class Client:
         if not isinstance(msg, dict):
             raise ModelError(
                 f"expected an object for 'message', got {type(msg).__name__}")
+        decoding = empty_tool_call_telemetry()
+        calls = _extract_tool_calls(
+            msg, strict=self.strict_tool_decoding, telemetry=decoding)
         return Reply(
             content=msg.get("content") or "",
             reasoning=_extract_reasoning(msg),
-            tool_calls=_extract_tool_calls(msg),
+            tool_calls=calls,
             raw=raw,
             prompt_tokens=raw.get("prompt_eval_count") or 0,
             output_tokens=raw.get("eval_count") or 0,
@@ -1029,4 +1149,5 @@ class Client:
             done_reason=raw.get("done_reason") or "",
             eval_duration_ns=raw.get("eval_duration") or 0,
             prompt_eval_duration_ns=raw.get("prompt_eval_duration") or 0,
+            decoding=decoding,
         )

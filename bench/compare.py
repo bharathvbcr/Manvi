@@ -25,6 +25,7 @@ from mh.pool import (arms_drift, contrast_conflicts, contrast_drift,
                      unseeded_cells)
 from mh.runtime import is_starved_episode, is_unserved_episode
 from mh.ergonomics import ErgonomicsError, load_ergonomics_report  # noqa: F401  (re-exported for callers)
+from mh.telemetry import aggregate_tool_call_telemetry, tool_call_rates
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 # Overridable so tests can build a throwaway grid instead of writing
@@ -846,6 +847,8 @@ def stats_report(runs, allow_drift=False, coverage_trials=5000,
         cell_tool_calls = sum(r.get("tool_calls", 0) or 0 for r in cell["rows"])
         cell_tool_errors = sum(r.get("tool_errors", 0) or 0 for r in cell["rows"])
         cell_infra_errors = sum(r.get("infra_errors", 0) or 0 for r in cell["rows"])
+        cell_tc_tel = aggregate_tool_call_telemetry(cell["rows"])
+        cell_tc_rates = tool_call_rates(cell_tool_calls, cell_tc_tel)
         report["cells"][f"{model}|{cfg}"] = {
             "role": role_of(model),
             "n_repeats": len(xs),
@@ -859,6 +862,10 @@ def stats_report(runs, allow_drift=False, coverage_trials=5000,
             "infra_errors": cell_infra_errors,
             "tool_error_rate_per_episode": (cell_tool_errors / n_cell_rows) if n_cell_rows else None,
             "tool_error_rate_per_call": (cell_tool_errors / cell_tool_calls) if cell_tool_calls else None,
+            "tool_call_telemetry": cell_tc_tel,
+            "malformed_rate_per_call": cell_tc_rates["malformed_rate_per_call"],
+            "fallback_rate_per_call": cell_tc_rates["fallback_rate_per_call"],
+            "repair_rate_per_call": cell_tc_rates["repair_rate_per_call"],
             "rates": rates,
             "mean": ci[0], "lo": ci[1], "hi": ci[2],
         }
@@ -1105,8 +1112,42 @@ def load_baseline(path):
     return doc
 
 
-def evaluate_regression_gate(report, baseline, max_drop=0.0, allow_drift=False,
-                             metric_thresholds=None, wall_s_abs_tolerance=0.0):
+def _cell_decoding_rates(cell):
+    """Extract (malformed, fallback, repair) per-call rates for a report cell."""
+    if not isinstance(cell, dict):
+        return {"malformed": None, "fallback": None, "repair": None}
+    mal = _finite_number(cell.get("malformed_rate_per_call"))
+    fb = _finite_number(cell.get("fallback_rate_per_call"))
+    rep = _finite_number(cell.get("repair_rate_per_call"))
+    if mal is not None or fb is not None or rep is not None:
+        return {"malformed": mal, "fallback": fb, "repair": rep}
+    tc_tel = cell.get("tool_call_telemetry")
+    tool_calls = cell.get("tool_calls", 0) or 0
+    if isinstance(tc_tel, dict):
+        computed = tool_call_rates(tool_calls, tc_tel)
+        return {
+            "malformed": _finite_number(computed["malformed_rate_per_call"]),
+            "fallback": _finite_number(computed["fallback_rate_per_call"]),
+            "repair": _finite_number(computed["repair_rate_per_call"]),
+        }
+    # Legacy baseline cell without tool_call_telemetry: treat recorded calls as
+    # having 0.0 baseline decoding degradation so spikes in new runs are caught.
+    if tool_calls > 0:
+        return {"malformed": 0.0, "fallback": 0.0, "repair": 0.0}
+    return {"malformed": None, "fallback": None, "repair": None}
+
+
+def evaluate_regression_gate(
+    report,
+    baseline,
+    max_drop=0.0,
+    allow_drift=False,
+    metric_thresholds=None,
+    wall_s_abs_tolerance=0.0,
+    max_malformed_rate_increase=None,
+    max_fallback_rate_increase=None,
+    max_repair_rate_increase=None,
+):
     """Evaluate a compare.py report against a baseline report, failing closed.
 
     Every gated cell uses the per-cell pass rate and weighted bootstrap 95% CI
@@ -1124,14 +1165,21 @@ def evaluate_regression_gate(report, baseline, max_drop=0.0, allow_drift=False,
       - `tool_errors`: absolute per-episode increase
         (`cur_lo - base_mean > max_increase`).
 
+    Optional tool-call decoding thresholds (`max_malformed_rate_increase`,
+    `max_fallback_rate_increase`, `max_repair_rate_increase`) compare current vs
+    baseline per-call rates. When configured, exceeding a threshold fails closed
+    with `tool_call_decoding_regression` (separate from pass-rate `regression`);
+    when unset (`None`), increases are surfaced as warn-only diagnostics.
+
     Fails closed when:
       - any cell has `n_unserved > 0` (distinct infrastructure refusal failure),
       - protocol drift is detected without `allow_drift` (either contrast drift
         within this run or baseline-vs-current cell protocol drift),
       - any current cell is missing from the baseline (or no cells were scored),
       - any gated cell has a non-finite current or baseline estimate,
-      - any enabled metric is missing from the baseline or unmeasurable in current, or
-      - any gated cell regresses beyond `max_drop` or any enabled metric threshold.
+      - any enabled metric is missing from the baseline or unmeasurable in current,
+      - any gated cell regresses beyond `max_drop` or any enabled metric threshold, or
+      - any gated cell exceeds a configured tool-call decoding rate threshold.
     """
     base_cells = baseline.get("cells") or {}
     base_prov = baseline.get("provenance") or {}
@@ -1146,6 +1194,15 @@ def evaluate_regression_gate(report, baseline, max_drop=0.0, allow_drift=False,
         if val is not None:
             active_thresholds[metric] = float(val)
 
+    thresholds = {
+        "malformed": (float(max_malformed_rate_increase)
+                      if max_malformed_rate_increase is not None else None),
+        "fallback": (float(max_fallback_rate_increase)
+                     if max_fallback_rate_increase is not None else None),
+        "repair": (float(max_repair_rate_increase)
+                   if max_repair_rate_increase is not None else None),
+    }
+
     unserved = dict(report.get("unserved_cells") or {})
     contrast_drifts = list(report.get("contrast_drift") or [])
     baseline_drifts = []
@@ -1155,6 +1212,8 @@ def evaluate_regression_gate(report, baseline, max_drop=0.0, allow_drift=False,
     missing_baseline_metrics = []
     unmeasurable_metrics = []
     regressed_metrics = []
+    decoding_regressed = []
+    decoding_warned = []
     cell_results = {}
 
     eps = 1e-12
@@ -1164,6 +1223,7 @@ def evaluate_regression_gate(report, baseline, max_drop=0.0, allow_drift=False,
             cell_results[key] = {
                 "status": "missing_baseline",
                 "regressed": False,
+                "decoding_regressed": False,
                 "current_mean": _finite_number(cur.get("mean")),
                 "current_lo": _finite_number(cur.get("lo")),
                 "current_hi": _finite_number(cur.get("hi")),
@@ -1189,11 +1249,49 @@ def evaluate_regression_gate(report, baseline, max_drop=0.0, allow_drift=False,
         cur_hi = _finite_number(cur.get("hi"))
         n_unserved = int(cur.get("n_unserved", 0) or 0)
 
+        base_dec = _cell_decoding_rates(base)
+        cur_dec = _cell_decoding_rates(cur)
+        dec_metrics = {}
+        exceeded_metrics = []
+        warned_metrics = []
+        for mname in ("malformed", "fallback", "repair"):
+            b_rate = base_dec[mname]
+            c_rate = cur_dec[mname]
+            if b_rate is None and c_rate is not None:
+                b_rate = 0.0
+            inc = (c_rate - b_rate) if (b_rate is not None and c_rate is not None) else None
+            max_inc = thresholds[mname]
+            exceeded = bool(max_inc is not None and inc is not None and inc > max_inc + eps)
+            warned = bool(max_inc is None and inc is not None and inc > eps)
+            if exceeded:
+                exceeded_metrics.append(mname)
+            elif warned:
+                warned_metrics.append(mname)
+            dec_metrics[mname] = {
+                "baseline_rate": b_rate,
+                "current_rate": c_rate,
+                "increase": inc,
+                "max_increase": max_inc,
+                "exceeded": exceeded,
+                "warned": warned,
+            }
+        is_dec_regressed = bool(exceeded_metrics)
+        is_dec_warned = bool(warned_metrics)
+        dec_diag = {
+            "regressed": is_dec_regressed,
+            "warned": is_dec_warned,
+            "exceeded_metrics": exceeded_metrics,
+            "warned_metrics": warned_metrics,
+            "metrics": dec_metrics,
+        }
+
         if base_mean is None or cur_mean is None or cur_lo is None or cur_hi is None:
             unmeasurable.append(key)
             cell_results[key] = {
                 "status": "unmeasurable",
                 "regressed": False,
+                "decoding_regressed": is_dec_regressed,
+                "tool_call_decoding": dec_diag,
                 "baseline_mean": base_mean,
                 "baseline_lo": base_lo,
                 "baseline_hi": base_hi,
@@ -1211,6 +1309,11 @@ def evaluate_regression_gate(report, baseline, max_drop=0.0, allow_drift=False,
         drop_ci_hi = base_mean - cur_lo
         threshold = base_mean - max_drop
         pass_regressed = bool(drop_ci_lo > max_drop + eps)
+
+        if is_dec_regressed and n_unserved == 0:
+            decoding_regressed.append(key)
+        elif is_dec_warned and n_unserved == 0:
+            decoding_warned.append(key)
 
         metric_verdicts = {}
         any_metric_regressed = False
@@ -1321,6 +1424,8 @@ def evaluate_regression_gate(report, baseline, max_drop=0.0, allow_drift=False,
             status = "regressed"
             if pass_regressed:
                 regressed.append(key)
+        elif is_dec_regressed:
+            status = "decoding_regressed"
         elif any_metric_missing:
             status = "missing_baseline_metric"
         elif any_metric_unmeasurable:
@@ -1332,6 +1437,8 @@ def evaluate_regression_gate(report, baseline, max_drop=0.0, allow_drift=False,
             "status": status,
             "regressed": is_regressed,
             "pass_rate_regressed": pass_regressed,
+            "decoding_regressed": is_dec_regressed,
+            "tool_call_decoding": dec_diag,
             "baseline_mean": base_mean,
             "baseline_lo": base_lo,
             "baseline_hi": base_hi,
@@ -1371,12 +1478,19 @@ def evaluate_regression_gate(report, baseline, max_drop=0.0, allow_drift=False,
         failure_reasons.append("regression")
     if regressed_metrics:
         failure_reasons.append("metric_regression")
+    if decoding_regressed:
+        failure_reasons.append("tool_call_decoding_regression")
 
     return {
         "passed": len(failure_reasons) == 0,
         "max_drop": float(max_drop),
         "metric_thresholds": active_thresholds,
         "allow_drift": bool(allow_drift),
+        "tool_call_thresholds": {
+            "max_malformed_rate_increase": thresholds["malformed"],
+            "max_fallback_rate_increase": thresholds["fallback"],
+            "max_repair_rate_increase": thresholds["repair"],
+        },
         "failure_reasons": failure_reasons,
         "unserved_cells": unserved,
         "protocol_drift": {
@@ -1387,11 +1501,27 @@ def evaluate_regression_gate(report, baseline, max_drop=0.0, allow_drift=False,
         "missing_baseline_cells": missing_baseline,
         "unmeasurable_cells": unmeasurable,
         "regressed_cells": regressed,
+        "pass_rate_regressed_cells": list(regressed),
+        "decoding_regressed_cells": decoding_regressed,
+        "decoding_warned_cells": decoding_warned,
         "missing_baseline_metrics": missing_baseline_metrics,
         "unmeasurable_metrics": unmeasurable_metrics,
         "regressed_metrics": regressed_metrics,
         "cells": cell_results,
     }
+
+
+def _fmt_rate_delta(metric):
+    b = metric.get("baseline_rate")
+    c = metric.get("current_rate")
+    inc = metric.get("increase")
+    mx = metric.get("max_increase")
+    b_s = f"{100 * b:.1f}%" if b is not None else "n/a"
+    c_s = f"{100 * c:.1f}%" if c is not None else "n/a"
+    i_s = f"{100 * inc:+.1f}%" if inc is not None else "n/a"
+    if mx is not None:
+        return f"{b_s}->{c_s} ({i_s}, max {100 * mx:+.1f}%)"
+    return f"{b_s}->{c_s} ({i_s})"
 
 
 def _fmt_metric_val(metric, val):
@@ -1461,11 +1591,33 @@ def _print_regression_gate(gate):
               + ", ".join(f"{x['cell']}:{x['metric']}"
                           for x in gate["unmeasurable_metrics"]))
     if gate["regressed_cells"]:
-        print("\n  REGRESSED CELLS: " + ", ".join(gate["regressed_cells"]))
+        print("\n  PASS-RATE REGRESSED CELLS: " + ", ".join(gate["regressed_cells"]))
     if gate.get("regressed_metrics"):
         print("\n  REGRESSED METRICS: "
               + ", ".join(f"{x['cell']}:{x['metric']}"
                           for x in gate["regressed_metrics"]))
+    if gate.get("decoding_regressed_cells"):
+        print("\n  TOOL-CALL DECODING REGRESSED CELLS:")
+        for key in gate["decoding_regressed_cells"]:
+            dec = (gate["cells"].get(key) or {}).get("tool_call_decoding") or {}
+            metrics = dec.get("metrics") or {}
+            parts = [
+                f"{m}={_fmt_rate_delta(metrics[m])}"
+                for m in dec.get("exceeded_metrics") or []
+                if m in metrics
+            ]
+            print(f"    {key}: {', '.join(parts)}")
+    if gate.get("decoding_warned_cells"):
+        print("\n  TOOL-CALL DECODING WARNINGS (warn-only, no threshold set):")
+        for key in gate["decoding_warned_cells"]:
+            dec = (gate["cells"].get(key) or {}).get("tool_call_decoding") or {}
+            metrics = dec.get("metrics") or {}
+            parts = [
+                f"{m}={_fmt_rate_delta(metrics[m])}"
+                for m in dec.get("warned_metrics") or []
+                if m in metrics
+            ]
+            print(f"    {key}: {', '.join(parts)}")
     verdict = "PASS" if gate["passed"] else f"FAIL ({', '.join(gate['failure_reasons'])})"
     print(f"\n  verdict: {verdict}")
 
@@ -1557,11 +1709,27 @@ def main():
                     metavar="FLOAT",
                     help="maximum allowed absolute increase in mean tool_errors "
                          "per episode (>= 0.0, e.g. 0.0 or 0.1).")
+    ap.add_argument("--max-malformed-rate-increase", type=float, default=None,
+                    metavar="FLOAT",
+                    help="opt-in maximum allowed increase in per-call malformed "
+                         "tool-call rate relative to baseline (fraction in [0.0, 1.0]). "
+                         "When unset, increases are warn-only.")
+    ap.add_argument("--max-fallback-rate-increase", type=float, default=None,
+                    metavar="FLOAT",
+                    help="opt-in maximum allowed increase in per-call fallback-parse "
+                         "rate relative to baseline (fraction in [0.0, 1.0]). "
+                         "When unset, increases are warn-only.")
+    ap.add_argument("--max-repair-rate-increase", type=float, default=None,
+                    metavar="FLOAT",
+                    help="opt-in maximum allowed increase in per-call argument-repair "
+                         "rate relative to baseline (fraction in [0.0, 1.0]). "
+                         "When unset, increases are warn-only.")
     ap.add_argument("--fail-on-regression", action="store_true",
                     help="exit 1 when the regression gate fails (confirmed drop "
-                         "beyond --max-drop, metric increase beyond configured "
-                         "thresholds, n_unserved > 0, protocol drift without "
-                         "--allow-drift, missing baseline cells/metrics, or empty "
+                         "beyond --max-drop, metric or tool-call decoding increase "
+                         "beyond configured thresholds, n_unserved > 0, protocol "
+                         "drift without --allow-drift, missing baseline cells/metrics, "
+                         "or empty "
                          "results). Requires --baseline.")
     ap.add_argument("--ergonomics-cli", default="", metavar="PATH",
                     help="optional path to unified ergonomics CLI binary to score raw transcripts.")
@@ -1595,6 +1763,14 @@ def main():
     if not math.isfinite(args.max_wall_s_abs) or args.max_wall_s_abs < 0.0:
         print("--max-wall-s-abs must be a finite number >= 0.0", file=sys.stderr)
         raise SystemExit(2)
+    for flag_name, flag_val in (
+        ("--max-malformed-rate-increase", args.max_malformed_rate_increase),
+        ("--max-fallback-rate-increase", args.max_fallback_rate_increase),
+        ("--max-repair-rate-increase", args.max_repair_rate_increase),
+    ):
+        if flag_val is not None and (not math.isfinite(flag_val) or not (0.0 <= flag_val <= 1.0)):
+            print(f"{flag_name} must be a finite number in [0.0, 1.0]", file=sys.stderr)
+            raise SystemExit(2)
     if args.fail_on_regression and not args.baseline:
         print("--fail-on-regression requires --baseline <path>", file=sys.stderr)
         raise SystemExit(2)
@@ -1642,14 +1818,21 @@ def main():
             line += f"{cell:<{w}}"
         print(line)
     print("-" * (24 + w * len(labels)))
+    run_tels = [aggregate_tool_call_telemetry(r.get("rows", [])) for r in runs]
     for key, fmt in (("pass_rate", "{:.1f}%"), ("wall_s", "{:.0f}s"),
                      ("prompt_tokens", "{:,}"), ("output_tokens", "{:,}"),
-                     ("tool_errors", "{:,}")):
+                     ("tool_errors", "{:,}"),
+                     ("malformed_calls", "{:,}"),
+                     ("fallback_parses", "{:,}"),
+                     ("arguments_repaired", "{:,}")):
         line = f"{key:<24}"
-        for r in runs:
-            v = r.get(key)
-            if v is None and key in ("prompt_tokens", "tool_errors"):
-                v = sum(row.get(key, 0) or 0 for row in r.get("rows", []))
+        for r, tel in zip(runs, run_tels):
+            if key in ("malformed_calls", "fallback_parses", "arguments_repaired"):
+                v = tel.get(key, 0)
+            else:
+                v = r.get(key)
+                if v is None and key in ("prompt_tokens", "tool_errors"):
+                    v = sum(row.get(key, 0) or 0 for row in r.get("rows", []))
             line += f"{(fmt.format(v) if isinstance(v, (int, float)) else 'n/a'):<{w}}"
         print(line)
     print()
@@ -1683,7 +1866,10 @@ def main():
             report, baseline, max_drop=args.max_drop,
             allow_drift=args.allow_drift,
             metric_thresholds=metric_thresholds,
-            wall_s_abs_tolerance=args.max_wall_s_abs)
+            wall_s_abs_tolerance=args.max_wall_s_abs,
+            max_malformed_rate_increase=args.max_malformed_rate_increase,
+            max_fallback_rate_increase=args.max_fallback_rate_increase,
+            max_repair_rate_increase=args.max_repair_rate_increase)
         report["regression_gate"] = gate
         _print_regression_gate(gate)
     try:

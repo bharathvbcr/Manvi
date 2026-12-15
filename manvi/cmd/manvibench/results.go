@@ -26,20 +26,21 @@ var episodeFileRe = regexp.MustCompile(`^(.+)\.rep(\d+)\.json$`)
 // bench/compare.py and bench/mh/stats.py, extended with Go-internal Manvi
 // telemetry.
 type EpisodeRow struct {
-	Task         string         `json:"task"`
-	Rep          int            `json:"rep"`
-	Seed         *int           `json:"seed"`
-	Passed       bool           `json:"passed"`
-	Finished     bool           `json:"finished"`
-	StopReason   string         `json:"stop_reason"`
-	Steps        int            `json:"steps"`
-	ToolCalls    int            `json:"tool_calls"`
-	WallS        float64        `json:"wall_s"`
-	PromptTokens int            `json:"prompt_tokens"`
-	OutputTokens int            `json:"output_tokens"`
-	ToolErrors   int            `json:"tool_errors"`
-	Errors       []string       `json:"errors,omitempty"`
-	Manvi        ManviTelemetry `json:"manvi"`
+	Task              string            `json:"task"`
+	Rep               int               `json:"rep"`
+	Seed              *int              `json:"seed"`
+	Passed            bool              `json:"passed"`
+	Finished          bool              `json:"finished"`
+	StopReason        string            `json:"stop_reason"`
+	Steps             int               `json:"steps"`
+	ToolCalls         int               `json:"tool_calls"`
+	WallS             float64           `json:"wall_s"`
+	PromptTokens      int               `json:"prompt_tokens"`
+	OutputTokens      int               `json:"output_tokens"`
+	ToolErrors        int               `json:"tool_errors"`
+	ToolCallTelemetry ToolCallTelemetry `json:"tool_call_telemetry"`
+	Errors            []string          `json:"errors,omitempty"`
+	Manvi             ManviTelemetry    `json:"manvi"`
 }
 
 // EpisodePayload is the JSON object written to {task}.rep{n}.json.
@@ -291,14 +292,22 @@ func BuildSummary(
 	n := len(rows)
 	passed := 0
 	wallTotal := 0.0
+	promptTokens := 0
 	outTokens := 0
+	toolCalls := 0
+	toolErrors := 0
+	aggTel := ToolCallTelemetry{}
 	repSet := map[int]bool{}
 	for _, r := range rows {
 		if b, _ := r["passed"].(bool); b {
 			passed++
 		}
 		wallTotal += asFloat(r["wall_s"])
+		promptTokens += asInt(r["prompt_tokens"])
 		outTokens += asInt(r["output_tokens"])
+		toolCalls += asInt(r["tool_calls"])
+		toolErrors += asInt(r["tool_errors"])
+		mergeRowToolCallTelemetry(&aggTel, r)
 		repSet[asInt(r["rep"])] = true
 	}
 
@@ -317,19 +326,47 @@ func BuildSummary(
 		passRate = round1(100.0 * float64(passed) / float64(n))
 	}
 
+	var (
+		toolErrPerEp   any
+		toolErrPerCall any
+		malformedRate  any
+		fallbackRate   any
+		repairRate     any
+	)
+	if n > 0 {
+		toolErrPerEp = float64(toolErrors) / float64(n)
+	}
+	if toolCalls > 0 {
+		toolErrPerCall = float64(toolErrors) / float64(toolCalls)
+	}
+	if totalAttempts := toolCalls + aggTel.MalformedCalls; totalAttempts > 0 {
+		malformedRate = float64(aggTel.MalformedCalls) / float64(totalAttempts)
+		fallbackRate = float64(aggTel.FallbackParses) / float64(totalAttempts)
+		repairRate = float64(aggTel.ArgumentsRepaired) / float64(totalAttempts)
+	}
+
 	summary := map[string]any{
-		"model":         model,
-		"config":        cfg,
-		"n":             n,
-		"passed":        passed,
-		"pass_rate":     passRate,
-		"wall_s":        round1(wallTotal),
-		"output_tokens": outTokens,
-		"seed_base":     unanimousRunField(cell, "seed_base"),
-		"repeat":        unanimousRunField(cell, "repeat"),
-		"rep_offset":    unanimousRunField(cell, "rep_offset"),
-		"reps":          repBounds,
-		"protocol":      proto,
+		"model":                       model,
+		"config":                      cfg,
+		"n":                           n,
+		"passed":                      passed,
+		"pass_rate":                   passRate,
+		"wall_s":                      round1(wallTotal),
+		"prompt_tokens":               promptTokens,
+		"output_tokens":               outTokens,
+		"tool_calls":                  toolCalls,
+		"tool_errors":                 toolErrors,
+		"tool_error_rate_per_episode": toolErrPerEp,
+		"tool_error_rate_per_call":    toolErrPerCall,
+		"tool_call_telemetry":         aggTel,
+		"malformed_rate_per_call":     malformedRate,
+		"fallback_rate_per_call":      fallbackRate,
+		"repair_rate_per_call":        repairRate,
+		"seed_base":                   unanimousRunField(cell, "seed_base"),
+		"repeat":                      unanimousRunField(cell, "repeat"),
+		"rep_offset":                  unanimousRunField(cell, "rep_offset"),
+		"reps":                        repBounds,
+		"protocol":                    proto,
 		"derived_from": map[string]any{
 			"episodes": n,
 			"runs":     groupRuns(cell),
@@ -536,6 +573,82 @@ func asInt(v any) int {
 func asString(v any) string {
 	s, _ := v.(string)
 	return s
+}
+
+func asBool(v any) bool {
+	b, _ := v.(bool)
+	return b
+}
+
+func mergeIntMap(dst *map[string]int, raw any) {
+	m, ok := raw.(map[string]any)
+	if !ok || len(m) == 0 {
+		return
+	}
+	if *dst == nil {
+		*dst = map[string]int{}
+	}
+	for k, v := range m {
+		if n := asInt(v); n != 0 {
+			(*dst)[k] += n
+		}
+	}
+}
+
+func mergeRowToolCallTelemetry(dst *ToolCallTelemetry, row map[string]any) {
+	if dst == nil || row == nil {
+		return
+	}
+	if raw, ok := row["tool_call_telemetry"].(map[string]any); ok {
+		dst.MalformedCalls += asInt(raw["malformed_calls"])
+		if asBool(raw["malformed_exhausted"]) {
+			dst.MalformedExhausted = true
+		}
+		if dst.MalformedExhaustedReason == "" {
+			if reason := asString(raw["malformed_exhausted_reason"]); reason != "" {
+				dst.MalformedExhaustedReason = reason
+			}
+		}
+		if asBool(raw["tool_surface_narrowed"]) {
+			dst.ToolSurfaceNarrowed = true
+		}
+		dst.FallbackParses += asInt(raw["fallback_parses"])
+		mergeIntMap(&dst.FallbackFormats, raw["fallback_formats"])
+		dst.ArgumentsRepaired += asInt(raw["arguments_repaired"])
+		dst.DuplicateIDsRefused += asInt(raw["duplicate_ids_refused"])
+		dst.ReasoningReclassified += asInt(raw["reasoning_reclassified"])
+		dst.PrefillDisproved += asInt(raw["prefill_disproved"])
+		dst.UnknownKinds += asInt(raw["unknown_kinds"])
+		dst.UnknownToolErrors += asInt(raw["unknown_tool_errors"])
+		dst.DisabledToolErrors += asInt(raw["disabled_tool_errors"])
+		dst.InvalidArgErrors += asInt(raw["invalid_arg_errors"])
+		dst.ExecutionErrors += asInt(raw["execution_errors"])
+		dst.Panicked += asInt(raw["panicked"])
+		mergeIntMap(&dst.MalformedReasons, raw["malformed_reasons"])
+		return
+	}
+	// Legacy manvibench row fallback: extract what manvi.loop recorded.
+	manvi, ok := row["manvi"].(map[string]any)
+	if !ok {
+		return
+	}
+	loop, ok := manvi["loop"].(map[string]any)
+	if !ok {
+		return
+	}
+	dst.MalformedCalls += asInt(loop["malformed"])
+	if asBool(loop["malformed_exhausted"]) {
+		dst.MalformedExhausted = true
+	}
+	if dst.MalformedExhaustedReason == "" {
+		if reason := asString(loop["malformed_exhausted_reason"]); reason != "" {
+			dst.MalformedExhaustedReason = reason
+		}
+	}
+	if asBool(loop["tool_surface_narrowed"]) {
+		dst.ToolSurfaceNarrowed = true
+	}
+	dst.Panicked += asInt(loop["panicked"])
 }
 
 // Slugify produces a filesystem-safe cell directory slug matching bench/run.py.
