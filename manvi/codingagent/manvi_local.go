@@ -349,14 +349,7 @@ func (m *ManviSession) Initialize(ctx context.Context) error {
 	m.mu.Unlock()
 
 	if wire != nil {
-		raw, err := m.callWorker(ctx, manviMethodInitialize, manviWorkerInitParams{
-			Cwd:               opts.Cwd,
-			Mode:              opts.Mode,
-			AcknowledgeBypass: opts.AcknowledgeBypass,
-			MaxTurns:          opts.MaxTurns,
-			Model:             model,
-			BaseURL:           baseURL,
-		})
+		raw, err := m.callWorker(ctx, manviMethodInitialize, manviWorkerInitParamsFor(opts, model, baseURL))
 		if err != nil {
 			return err
 		}
@@ -392,19 +385,7 @@ func (m *ManviSession) Initialize(ctx context.Context) error {
 		emit:  m.emitEvent,
 	}
 
-	maxSteps := opts.MaxTurns
-	if maxSteps <= 0 {
-		maxSteps = defaultManviMaxSteps
-	}
-	loop, err := agent.NewLoop(agent.Config{
-		Provider:       obs,
-		Model:          model,
-		MaxSteps:       maxSteps,
-		ReadOnly:       opts.Mode == "inspect",
-		EndOfTurnCheck: false,
-		RepoPath:       opts.Cwd,
-		SystemPrompt:   "You are Manvi running a managed local coding session inside Waylode.",
-	}, b, log, nil)
+	loop, err := agent.NewLoop(manviLoopConfig(opts, obs, model), b, log, nil)
 	if err != nil {
 		return fmt.Errorf("manvi agent loop: %w", err)
 	}
@@ -438,6 +419,27 @@ func (m *ManviSession) Initialize(ctx context.Context) error {
 	m.ready = true
 	m.mu.Unlock()
 	return nil
+}
+
+// manviLoopConfig is the one place a managed native session's agent loop is
+// configured. The in-process session and the isolated worker both reach it
+// through Initialize, so the worker cannot drift from the in-process loop: the
+// only inputs are the options the worker receives in its initialize request
+// (manviWorkerInitParamsFor) and the provider.
+func manviLoopConfig(opts Options, provider llm.Provider, model string) agent.Config {
+	maxSteps := opts.MaxTurns
+	if maxSteps <= 0 {
+		maxSteps = defaultManviMaxSteps
+	}
+	return agent.Config{
+		Provider:       provider,
+		Model:          model,
+		MaxSteps:       maxSteps,
+		ReadOnly:       opts.Mode == "inspect",
+		EndOfTurnCheck: false,
+		RepoPath:       opts.Cwd,
+		SystemPrompt:   "You are Manvi running a managed local coding session inside Waylode.",
+	}
 }
 
 func discoverLocalProvider(ctx context.Context, baseURL, wantedModel string) (llm.Provider, string, string, error) {

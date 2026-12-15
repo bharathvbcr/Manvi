@@ -31,6 +31,37 @@ type manviWorkerInitParams struct {
 	BaseURL           string `json:"base_url,omitempty"`
 }
 
+// manviWorkerInitParamsFor is what the host sends the worker: every Options
+// field the session's loop reads (see manviLoopConfig). Fields it leaves out
+// are host-side only: Provider and Program pick and start the worker,
+// ExtraEnv becomes the worker's environment, OnChildPGID is relayed over the
+// wire, and Resume, McpServers and MaxBudgetUSD are not read by a native
+// session. TestManviWorkerOptionsAreAccountedFor keeps that list complete.
+func manviWorkerInitParamsFor(opts Options, model, baseURL string) manviWorkerInitParams {
+	return manviWorkerInitParams{
+		Cwd:               opts.Cwd,
+		Mode:              opts.Mode,
+		AcknowledgeBypass: opts.AcknowledgeBypass,
+		MaxTurns:          opts.MaxTurns,
+		Model:             model,
+		BaseURL:           baseURL,
+	}
+}
+
+// options rebuilds, inside the worker, the Options the host validated.
+func (p manviWorkerInitParams) options(onChildPGID func(pgid int, active bool)) Options {
+	return Options{
+		Provider:          "manvi",
+		Cwd:               p.Cwd,
+		Mode:              p.Mode,
+		AcknowledgeBypass: p.AcknowledgeBypass,
+		MaxTurns:          p.MaxTurns,
+		Model:             p.Model,
+		BaseURL:           p.BaseURL,
+		OnChildPGID:       onChildPGID,
+	}
+}
+
 type manviWorkerInitResult struct {
 	Effective Effective `json:"effective"`
 }
@@ -224,16 +255,7 @@ func runManviWorker(parent context.Context, stdin io.Reader, stdout io.Writer, i
 					}
 					continue
 				}
-				opts := Options{
-					Provider:          "manvi",
-					Cwd:               params.Cwd,
-					Mode:              params.Mode,
-					AcknowledgeBypass: params.AcknowledgeBypass,
-					MaxTurns:          params.MaxTurns,
-					Model:             params.Model,
-					BaseURL:           params.BaseURL,
-					OnChildPGID:       onChildPGID,
-				}
+				opts := params.options(onChildPGID)
 				model := injectedModel
 				if model == "" {
 					model = params.Model
