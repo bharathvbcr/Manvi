@@ -65,7 +65,7 @@ func TestCodeToolAdvertisesAll14DevmapKinds(t *testing.T) {
 	}
 	wantExt := []string{
 		"blast", "suspects", "skeleton", "literals", "doc_drift",
-		"routes", "api_impact", "cypher", "preview", "access", "writers", "clones",
+		"routes", "api_impact", "cypher", "preview", "access", "writers", "clones", "dead",
 	}
 	for _, k := range wantExt {
 		if !slices.Contains(extSchema.Properties.Kind.Enum, k) {

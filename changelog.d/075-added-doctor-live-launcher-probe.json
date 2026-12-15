@@ -1,0 +1,8 @@
+{
+  "kind": "added",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "`manvi doctor` now runs a bounded live probe of the OS containment launcher (`sandbox-exec` on macOS, `bwrap` on Linux) instead of only checking that the file is executable, and reports each companion tool (verifier, searcher, store, devmap) through one fail-closed probe framework with ready, DEGRADED and UNAVAILABLE verdicts. A dangling symbolic link above a probed path is refused rather than skipped. The probe child runs with a fixed minimal environment.",
+  "pr": 500
+}

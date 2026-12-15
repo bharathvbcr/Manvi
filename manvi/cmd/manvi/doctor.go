@@ -99,7 +99,7 @@ func doctorWithState(ctx context.Context, out io.Writer, reg *flags.Registry, st
 		_, _ = fmt.Fprintln(out, "                  anywhere, and every decision is recorded as unchecked")
 	}
 
-	reportExecContainment(out, reg)
+	reportExecContainment(ctx, out, reg)
 
 	agentGrants, _, err := reg.Bool(flags.GrantsAgentEnabled)
 	if err != nil {
@@ -140,25 +140,44 @@ func doctorWithState(ctx context.Context, out io.Writer, reg *flags.Registry, st
 	reportConfigFiles(out)
 
 	verifier := toolBinary("MANVI_VERIFY_BINARY", "dcverify")
-	_, _ = fmt.Fprintf(out, "  verifier        %s\n", verifier)
-	if note := untrustedNote("dcverify", verifier); note != "" {
-		_, _ = fmt.Fprintf(out, "                  %s\n", note)
-	}
-	if err := (rigorProbe{verifier}).check(ctx); err != nil {
-		_, _ = fmt.Fprintf(out, "                  UNAVAILABLE: %v\n", err)
-		_, _ = fmt.Fprintln(out, "                  secret_scan, stub_detection, and diff_coverage will report as degraded")
-	} else {
-		_, _ = fmt.Fprintln(out, "                  reachable — secret_scan, stub_detection, diff_coverage will run")
-	}
+	reportHelperTool(ctx, out, helperToolSpec{
+		Label:  "verifier",
+		Name:   "dcverify",
+		Binary: verifier,
+		Probe: func(probeCtx context.Context) probeVerdict {
+			if err := (rigorProbe{verifier}).check(probeCtx); err != nil {
+				return probeVerdict{
+					Status:  probeUnavailable,
+					Err:     err,
+					Details: []string{"secret_scan, stub_detection, and diff_coverage will report as degraded"},
+				}
+			}
+			return probeVerdict{
+				Status:  probeReady,
+				Summary: "reachable — secret_scan, stub_detection, diff_coverage will run",
+			}
+		},
+	})
 
 	searcher := grepClient(projectRoot())
-	_, _ = fmt.Fprintf(out, "  searcher        %s\n", searcher.Binary)
-	if err := searcher.Available(ctx); err != nil {
-		_, _ = fmt.Fprintf(out, "                  UNAVAILABLE: %v\n", err)
-		_, _ = fmt.Fprintln(out, "                  devcouncil_grep will refuse rather than report zero matches")
-	} else {
-		_, _ = fmt.Fprintln(out, "                  reachable — devcouncil_grep will search, honouring ignore rules")
-	}
+	reportHelperTool(ctx, out, helperToolSpec{
+		Label:  "searcher",
+		Name:   "dcgrep",
+		Binary: searcher.Binary,
+		Probe: func(probeCtx context.Context) probeVerdict {
+			if err := searcher.Available(probeCtx); err != nil {
+				return probeVerdict{
+					Status:  probeUnavailable,
+					Err:     err,
+					Details: []string{"devcouncil_grep will refuse rather than report zero matches"},
+				}
+			}
+			return probeVerdict{
+				Status:  probeReady,
+				Summary: "reachable — devcouncil_grep will search, honouring ignore rules",
+			}
+		},
+	})
 
 	probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -176,14 +195,34 @@ func doctorWithState(ctx context.Context, out io.Writer, reg *flags.Registry, st
 		// process, but the client's child outlives it for a minute otherwise, and
 		// a test binary that runs doctor sees it as a leak.
 		defer client.Close()
-		_, _ = fmt.Fprintf(out, "  store           %s -> %s\n", client.Binary, client.DB)
-		if err := client.Available(probeCtx); err != nil {
-			_, _ = fmt.Fprintf(out, "                  UNAVAILABLE: %v\n", err)
-			_, _ = fmt.Fprintln(out, "                  lease checks cannot run; writes that need one will be refused")
-		} else {
-			leases, _ := client.ActiveLeases(probeCtx)
-			_, _ = fmt.Fprintf(out, "                  reachable, %d active lease(s)\n", len(leases))
-		}
+		reportHelperTool(probeCtx, out, helperToolSpec{
+			Label:   "store",
+			Name:    "dcstore",
+			Binary:  client.Binary,
+			Display: fmt.Sprintf("%s -> %s", client.Binary, client.DB),
+			Probe: func(ctx context.Context) probeVerdict {
+				if err := client.Available(ctx); err != nil {
+					return probeVerdict{
+						Status:  probeUnavailable,
+						Err:     err,
+						Details: []string{"lease checks cannot run; writes that need one will be refused"},
+					}
+				}
+				leases, err := client.ActiveLeases(ctx)
+				if err != nil {
+					return probeVerdict{
+						Status:  probeDegraded,
+						Summary: "reachable, active leases UNAVAILABLE",
+						Err:     err,
+						Details: []string{"lease checks may fail; writes that need one will be refused"},
+					}
+				}
+				return probeVerdict{
+					Status:  probeReady,
+					Summary: fmt.Sprintf("reachable, %d active lease(s)", len(leases)),
+				}
+			},
+		})
 
 		reportDevMap(out, probeCtx, mapClient(projectRoot()))
 
@@ -427,6 +466,82 @@ func wrapNotice(notice string, width int) []string {
 	return lines
 }
 
+// probeStatus is the fail-closed outcome of a single doctor probe.
+type probeStatus string
+
+const (
+	probeReady       probeStatus = "ready"
+	probeDegraded    probeStatus = "degraded"
+	probeUnavailable probeStatus = "unavailable"
+)
+
+// probeVerdict is the structured verdict returned by a doctor helper probe.
+// Every helper tool returns a typed verdict rather than printing ad hoc so
+// secondary check errors cannot be silently discarded, and an unset status
+// fails closed as UNAVAILABLE.
+type probeVerdict struct {
+	Status  probeStatus
+	Summary string
+	Err     error
+	Details []string
+}
+
+// helperToolSpec describes one companion binary probed by doctor. Every helper
+// routes through reportHelperTool so the binary path, untrustedNote trust check,
+// and fail-closed verdict rendering cannot drift or be omitted for any tool.
+type helperToolSpec struct {
+	Label   string
+	Name    string
+	Binary  string
+	Display string
+	Probe   func(context.Context) probeVerdict
+}
+
+// reportHelperTool renders one companion binary row: its resolved binary path,
+// any release-build untrustedNote explanation, and its structured probe verdict.
+func reportHelperTool(ctx context.Context, out io.Writer, spec helperToolSpec) {
+	display := spec.Display
+	if display == "" {
+		display = spec.Binary
+	}
+	_, _ = fmt.Fprintf(out, "  %-15s %s\n", spec.Label, display)
+	if note := untrustedNote(spec.Name, spec.Binary); note != "" {
+		_, _ = fmt.Fprintf(out, "                  %s\n", note)
+	}
+	verdict := spec.Probe(ctx)
+	switch verdict.Status {
+	case probeReady:
+		if verdict.Summary != "" {
+			_, _ = fmt.Fprintf(out, "                  %s\n", verdict.Summary)
+		}
+	case probeDegraded:
+		switch {
+		case verdict.Summary != "" && verdict.Err != nil:
+			_, _ = fmt.Fprintf(out, "                  DEGRADED: %s: %v\n", verdict.Summary, verdict.Err)
+		case verdict.Summary != "":
+			_, _ = fmt.Fprintf(out, "                  DEGRADED: %s\n", verdict.Summary)
+		case verdict.Err != nil:
+			_, _ = fmt.Fprintf(out, "                  DEGRADED: %v\n", verdict.Err)
+		default:
+			_, _ = fmt.Fprintln(out, "                  DEGRADED")
+		}
+	default:
+		switch {
+		case verdict.Summary != "" && verdict.Err != nil:
+			_, _ = fmt.Fprintf(out, "                  UNAVAILABLE: %s: %v\n", verdict.Summary, verdict.Err)
+		case verdict.Summary != "":
+			_, _ = fmt.Fprintf(out, "                  UNAVAILABLE: %s\n", verdict.Summary)
+		case verdict.Err != nil:
+			_, _ = fmt.Fprintf(out, "                  UNAVAILABLE: %v\n", verdict.Err)
+		default:
+			_, _ = fmt.Fprintln(out, "                  UNAVAILABLE")
+		}
+	}
+	for _, detail := range verdict.Details {
+		_, _ = fmt.Fprintf(out, "                  %s\n", detail)
+	}
+}
+
 // reportDevMap states the index and the code graph as the two separate things
 // they are.
 //
@@ -442,38 +557,64 @@ func wrapNotice(notice string, width int) []string {
 // when there was something to read. Both halves now always report, including
 // when what they have to report is that they could not look.
 func reportDevMap(out io.Writer, ctx context.Context, mc *devmap.Client) {
-	status, err := mc.Status(ctx)
-	switch {
-	case err != nil:
-		_, _ = fmt.Fprintf(out, "  devmap          index UNAVAILABLE: %v\n", err)
-		_, _ = fmt.Fprintln(out, "                  navigation tools will report unavailable; the scope rung falls back to same-directory")
-	case status.NodeCount <= 0:
-		_, _ = fmt.Fprintln(out, "  devmap          index holds no symbols — run `manvi map build`")
-	default:
-		_, _ = fmt.Fprintf(out, "  devmap          index generation %d (%d symbols, %d edges)%s\n",
-			status.GenerationID, status.NodeCount, status.EdgeCount, staleSuffix(status))
-	}
+	reportHelperTool(ctx, out, helperToolSpec{
+		Label:  "devmap",
+		Name:   "devmap",
+		Binary: mc.Binary,
+		Probe: func(probeCtx context.Context) probeVerdict {
+			status, err := mc.Status(probeCtx)
+			graphLines := devMapGraphLines(status)
+			switch {
+			case err != nil:
+				details := make([]string, 0, 1+len(graphLines))
+				details = append(details, "navigation tools will report unavailable; the scope rung falls back to same-directory")
+				details = append(details, graphLines...)
+				return probeVerdict{
+					Status:  probeUnavailable,
+					Summary: "index",
+					Err:     err,
+					Details: details,
+				}
+			case status.NodeCount <= 0:
+				return probeVerdict{
+					Status:  probeDegraded,
+					Summary: "index holds no symbols — run `manvi map build`",
+					Details: graphLines,
+				}
+			default:
+				return probeVerdict{
+					Status: probeReady,
+					Summary: fmt.Sprintf("index generation %d (%d symbols, %d edges)%s",
+						status.GenerationID, status.NodeCount, status.EdgeCount, staleSuffix(status)),
+					Details: graphLines,
+				}
+			}
+		},
+	})
+}
 
+func devMapGraphLines(status *devmap.Status) []string {
 	graph := graphArtifactPath()
 	m, loadErr := loadGraph(graph)
 	switch {
 	case loadErr != nil:
-		_, _ = fmt.Fprintf(out, "                  %s UNREADABLE: %v\n", graph, loadErr)
+		return []string{fmt.Sprintf("%s UNREADABLE: %v", graph, loadErr)}
 	case m == nil:
-		_, _ = fmt.Fprintf(out, "                  no %s — the scope rung will record repo_map.unavailable\n", graph)
+		return []string{fmt.Sprintf("no %s — the scope rung will record repo_map.unavailable", graph)}
 	default:
 		p := m.Provenance()
 		generation := "unstamped"
 		if p.Stamped {
 			generation = fmt.Sprintf("generation %d", p.GenerationID)
 		}
-		_, _ = fmt.Fprintf(out, "                  %s (%d symbols over %d files, %s)\n",
-			graph, p.Nodes, m.Stats().Files, generation)
+		lines := []string{fmt.Sprintf("%s (%d symbols over %d files, %s)",
+			graph, p.Nodes, m.Stats().Files, generation)}
 		if status != nil {
 			for _, note := range m.DisagreementsWith(status.GenerationID, status.NodeCount) {
-				_, _ = fmt.Fprintf(out, "                  DIVERGED: %s\n", note)
+				lines = append(lines, fmt.Sprintf("DIVERGED: %s", note))
 			}
 		}
+		return lines
 	}
 }
 
@@ -489,26 +630,15 @@ func staleSuffix(status *devmap.Status) string {
 // verify doctor's containment output across platforms and launcher states.
 var (
 	containmentDoctorOS      = func() string { return runtime.GOOS }
-	probeContainmentLauncher = checkFixedLauncher
+	probeContainmentLauncher = func(ctx context.Context, _ string) error {
+		return sandbox.ProbeLauncher(ctx)
+	}
 )
-
-// checkFixedLauncher verifies that a fixed absolute launcher binary exists and
-// is executable, never consulting PATH.
-func checkFixedLauncher(path string) error {
-	info, err := os.Stat(path)
-	if err != nil {
-		return fmt.Errorf("%s is missing: %w", path, err)
-	}
-	if info.IsDir() || info.Mode().Perm()&0o111 == 0 {
-		return fmt.Errorf("%s is not an executable file", path)
-	}
-	return nil
-}
 
 // reportExecContainment prints the effective containment mode, its origin, any
 // operator-allowlisted paths, and host launcher readiness for
 // /usr/bin/sandbox-exec or /usr/bin/bwrap.
-func reportExecContainment(out io.Writer, reg *flags.Registry) {
+func reportExecContainment(ctx context.Context, out io.Writer, reg *flags.Registry) {
 	goos := containmentDoctorOS()
 	mode, origin := effectiveExecContainmentForOS(reg, goos)
 	_, _ = fmt.Fprintf(out, "  containment     %s (%s)\n", mode, origin)
@@ -517,7 +647,7 @@ func reportExecContainment(out io.Writer, reg *flags.Registry) {
 	}
 
 	reportLauncher := func(path string, active bool) {
-		if err := probeContainmentLauncher(path); err != nil {
+		if err := probeContainmentLauncher(ctx, path); err != nil {
 			if active {
 				_, _ = fmt.Fprintf(out, "                  UNAVAILABLE: %v — contained shell and verify commands will be refused\n", err)
 			} else {

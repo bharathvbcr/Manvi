@@ -786,6 +786,8 @@ func (s *acpServer) executeTurn(ctx context.Context, sess *acpSession, promptTex
 		CodeMapAvailable:   codeMapAvailable(caps, pipeline, dynamic, coreOnly),
 		DocLookupAvailable: caps.DocLookup,
 		Areas:              caps.Areas,
+		Workspace:          currentWorkspacePaths(native.Root()),
+		NavTools:           pipeline.ActiveGroupSchemas(tools.GroupNav, coreOnly),
 	}
 	spec := resolveTurnInputs(ctx, s.reg, turnInputs{
 		skills: native, repoRead: native.RepoReader, root: native.Root(), roles: native.Roles(), pipeline: pipeline,

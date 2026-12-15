@@ -2011,6 +2011,8 @@ func (h *harnessHost) prepareTurn(ctx context.Context, s *tuiSession, sessionID 
 		CodeMapAvailable:     codeMapAvailable(caps, turnTools, dynamic, coreOnly),
 		DocLookupAvailable:   caps.DocLookup,
 		Areas:                caps.Areas,
+		Workspace:            currentWorkspacePaths(s.native.Root()),
+		NavTools:             turnTools.ActiveGroupSchemas(tools.GroupNav, coreOnly),
 	}
 	spec := resolveTurnInputs(ctx, h.reg, turnInputs{
 		skills: s.native, repoRead: s.native.RepoReader, root: s.native.Root(), roles: s.native.Roles(), pipeline: turnTools,

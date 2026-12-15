@@ -1,0 +1,9 @@
+{
+  "kind": "added",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "`devcouncil_code`, `devcouncil_code_extended` and the navigation tools (`devcouncil_graph_context` and the other file-context answers) now carry a `completeness` object on any partial answer: `reasons` lists the canonical codes (`truncated`, `walk_incomplete`, `unrecorded_sites`, `stale_index`, `index_degraded`, `source_withheld`) and `index_degraded_reason` repeats the index's own degraded reason. A stale index, a degraded index, a `coverage_gap` and a non-zero `unrecorded_sites` anywhere in the answer now set `answer_is_partial`; before, only read-gate withholding did. Complete answers omit `completeness`, `answer_is_partial`, `degraded` and `stale` as before.",
+  "pr": 528
+}
