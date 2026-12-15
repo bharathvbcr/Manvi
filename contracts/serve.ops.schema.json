@@ -4084,6 +4084,11 @@
           "required": false,
           "omitempty": true
         },
+        "refresh_devmap_index": {
+          "type": "boolean",
+          "required": false,
+          "omitempty": true
+        },
         "repository": {
           "type": "string",
           "required": false,

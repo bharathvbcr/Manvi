@@ -27,6 +27,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
+	mapclient "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	dcredact "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
@@ -175,6 +176,10 @@ type PRReviewParams struct {
 	BudgetEnvelope PRReviewBudgetEnvelope `json:"budget_envelope"`
 	Rubric         *dc.ReviewRubric       `json:"rubric,omitempty"`
 	AutoFix        *PRReviewAutoFixConfig `json:"auto_fix,omitempty"`
+	// RefreshDevMapIndex opts in to refreshing a stale per-worktree DevMap
+	// index before blast (bounded by prIndexRefreshTimeout). Off by default
+	// because refreshing writes into the reviewed checkout.
+	RefreshDevMapIndex bool `json:"refresh_devmap_index,omitempty"`
 }
 
 // PRInlineComment is one structured inline PR comment returned to prgateapp.
@@ -624,7 +629,7 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 	}
 
 	// Compute diff scope (supporting incremental re-push diffing + DevMap slicing).
-	impactRunner := m.devmapImpactRunner(root, params.HeadSHA)
+	impactRunner := m.devmapImpactRunner(root, params.HeadSHA, params.RefreshDevMapIndex)
 	diffScope, err := buildPRDiffScope(runCtx, root, mergeBase, params.HeadSHA, params.LastReviewedSHA, params.DevMapSlices, impactRunner)
 	if err != nil {
 		return nil, &Error{Code: ErrInternal, Message: fmt.Sprintf("compute review diff scope: %v", err)}
@@ -893,7 +898,7 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 	// Optional opt-in auto-fix workflow (never holds GitHub credentials).
 	var autoFixRes *PRAutoFixResult
 	if params.AutoFix != nil && params.AutoFix.Enabled {
-		afRes, afIn, afOut := m.runAutoFix(runCtx, root, params, ledger, meteredProvider, baseProvider, defaultModel, defaultTier, egress, inlineComments)
+		afRes, afIn, afOut := m.runAutoFix(runCtx, root, params, ledger, meteredProvider, baseProvider, defaultModel, defaultTier, egress, inlineComments, diffScope.Impact.index)
 		totalInTok += afIn
 		totalOutTok += afOut
 		autoFixRes = afRes
@@ -1627,7 +1632,7 @@ func scanJSONObject(s string) (string, bool) {
 	return "", false
 }
 
-func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRReviewParams, ledger *budget.Ledger, provider *budget.Provider, baseProvider llm.Provider, defaultModel, defaultTier string, egress llm.Provider, comments []PRInlineComment) (*PRAutoFixResult, int, int) {
+func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRReviewParams, ledger *budget.Ledger, provider *budget.Provider, baseProvider llm.Provider, defaultModel, defaultTier string, egress llm.Provider, comments []PRInlineComment, blastIndex *mapclient.Status) (*PRAutoFixResult, int, int) {
 	res := &PRAutoFixResult{Requested: true}
 	if params.AutoFix.IsFork {
 		res.SkippedReason = "fork pull requests are not eligible for auto-fix"
@@ -1785,7 +1790,7 @@ func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRR
 	}
 
 	// Re-run deterministic dcverify + devmap preview checks on the patched worktree.
-	verifySummary, verifyErr := m.verifyAutoFixWorktreeWithRoot(ctx, root, wtDir, changed)
+	verifySummary, verifyErr := m.verifyAutoFixWorktreeWithDevmap(ctx, root, wtDir, changed, blastIndex)
 	res.VerifySummary = verifySummary
 	res.Verified = verifyErr == nil
 	if !res.Verified {
@@ -1800,10 +1805,14 @@ func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRR
 }
 
 func (m *PRReviewModule) verifyAutoFixWorktree(ctx context.Context, wtDir string, changed []string) (string, error) {
-	return m.verifyAutoFixWorktreeWithRoot(ctx, wtDir, wtDir, changed)
+	return m.verifyAutoFixWorktreeWithDevmap(ctx, wtDir, wtDir, changed, nil)
 }
 
 func (m *PRReviewModule) verifyAutoFixWorktreeWithRoot(ctx context.Context, devmapRoot, wtDir string, changed []string) (string, error) {
+	return m.verifyAutoFixWorktreeWithDevmap(ctx, devmapRoot, wtDir, changed, nil)
+}
+
+func (m *PRReviewModule) verifyAutoFixWorktreeWithDevmap(ctx context.Context, devmapRoot, wtDir string, changed []string, expectedIndex *mapclient.Status) (string, error) {
 	var notes []string
 	// Deterministic dcverify path-scoped rigor checks. Nothing else checks the
 	// patch, so with no verifier configured it is not verified: reporting it
@@ -1830,7 +1839,7 @@ func (m *PRReviewModule) verifyAutoFixWorktreeWithRoot(ctx context.Context, devm
 	}
 	notes = append(notes, "dcverify:passed")
 
-	if previewNote, previewErr := m.previewAutoFixChanges(ctx, devmapRoot, wtDir, changed); previewErr != nil {
+	if previewNote, previewErr := m.previewAutoFixChanges(ctx, devmapRoot, wtDir, changed, expectedIndex); previewErr != nil {
 		notes = append(notes, previewNote)
 		return strings.Join(notes, ", "), previewErr
 	} else if previewNote != "" {
@@ -1842,18 +1851,22 @@ func (m *PRReviewModule) verifyAutoFixWorktreeWithRoot(ctx context.Context, devm
 // previewAutoFixChanges validates unsaved candidate file buffers in wtDir
 // against the DevMap graph at devmapRoot via devmapext.QueryPreview, rejecting
 // patches whose delta is unavailable or that introduce broken call edges.
-func (m *PRReviewModule) previewAutoFixChanges(ctx context.Context, devmapRoot, wtDir string, changed []string) (string, error) {
+// Whenever preview cannot run, it reports devmap_preview:not_run rather than
+// returning an empty string.
+func (m *PRReviewModule) previewAutoFixChanges(ctx context.Context, devmapRoot, wtDir string, changed []string, expectedIndex *mapclient.Status) (string, error) {
 	if m.Deps.Devmap == nil {
-		return "", nil
+		return "devmap_preview:not_run", nil
 	}
 	client := m.Deps.Devmap(devmapRoot)
 	blaster, ok := client.(prReviewBlaster)
 	if client == nil || !ok {
-		return "", nil
+		return "devmap_preview:not_run", nil
 	}
 	checked := 0
+	skipped := 0
 	for _, relPath := range changed {
 		if policy.SecretPathSpelling(relPath) {
+			skipped++
 			continue
 		}
 		absPath := filepath.Join(wtDir, filepath.FromSlash(relPath))
@@ -1870,6 +1883,7 @@ func (m *PRReviewModule) previewAutoFixChanges(ctx context.Context, devmapRoot, 
 			return "devmap_preview:failed", fmt.Errorf("devmap preview %s exceeds %d byte bound", relPath, devmapext.DefaultMaxPreviewBytes)
 		}
 		if len(raw) == 0 {
+			skipped++
 			continue
 		}
 		q, err := devmapext.Validate(devmapext.Query{
@@ -1884,6 +1898,11 @@ func (m *PRReviewModule) previewAutoFixChanges(ctx context.Context, devmapRoot, 
 		if err != nil {
 			return "devmap_preview:failed", fmt.Errorf("devmap preview %s: %w", relPath, err)
 		}
+		if expectedIndex != nil {
+			if why := prSameSnapshot(expectedIndex, res.Index); why != "" {
+				return "devmap_preview:not_run", fmt.Errorf("devmap preview %s: %s", relPath, why)
+			}
+		}
 		var preview struct {
 			ParseStatus    string `json:"parse_status"`
 			DeltaAvailable *bool  `json:"delta_available"`
@@ -1895,13 +1914,24 @@ func (m *PRReviewModule) previewAutoFixChanges(ctx context.Context, devmapRoot, 
 					CallerSymbol string  `json:"caller_symbol"`
 					Confidence   float64 `json:"confidence"`
 				} `json:"items"`
-				Hidden         int    `json:"hidden"`
-				Truncated      bool   `json:"truncated"`
-				WalkIncomplete string `json:"walk_incomplete"`
+				Hidden          int    `json:"hidden"`
+				Truncated       bool   `json:"truncated"`
+				WalkIncomplete  string `json:"walk_incomplete"`
+				SourceFreshness *struct {
+					Fresh  *bool  `json:"fresh"`
+					Reason string `json:"reason"`
+				} `json:"source_freshness"`
 			} `json:"broken_callers"`
 		}
 		if err := json.Unmarshal(res.Data, &preview); err != nil || preview.DeltaAvailable == nil {
 			return "devmap_preview:failed", fmt.Errorf("devmap preview %s returned malformed report", relPath)
+		}
+		if sf := preview.BrokenCallers.SourceFreshness; sf != nil && (sf.Fresh == nil || !*sf.Fresh) {
+			reason := strings.TrimSpace(sf.Reason)
+			if reason == "" {
+				reason = "source freshness unverified or stale"
+			}
+			return "devmap_preview:not_run", fmt.Errorf("devmap preview %s: %s", relPath, reason)
 		}
 		if !*preview.DeltaAvailable {
 			detail := preview.ParseStatus
@@ -1926,8 +1956,8 @@ func (m *PRReviewModule) previewAutoFixChanges(ctx context.Context, devmapRoot, 
 		}
 		checked++
 	}
-	if checked == 0 {
-		return "", nil
+	if checked == 0 || skipped > 0 {
+		return "devmap_preview:not_run", nil
 	}
 	return "devmap_preview:passed", nil
 }

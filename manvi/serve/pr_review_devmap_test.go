@@ -399,7 +399,7 @@ func TestPRReviewDevMapImpactFromARealCaptureCarriesItsDepth(t *testing.T) {
 	dm := &fakeBlastDevmap{data: string(raw)}
 	mod := &PRReviewModule{Deps: PRReviewDeps{Devmap: func(string) DevmapClient { return dm }}}
 	root := "/work/DevCouncil"
-	view := mod.devmapImpactRunner(root, "bb6632834d46635f76b333bf6b680f57f344f589")(context.Background(), "e5eff6852c3df8e243bd74e851554dadcde5d03f")
+	view := mod.devmapImpactRunner(root, "bb6632834d46635f76b333bf6b680f57f344f589", false)(context.Background(), "e5eff6852c3df8e243bd74e851554dadcde5d03f")
 
 	if len(dm.queries) != 1 || dm.queries[0].Depth != prImpactBlastDepth {
 		t.Fatalf("blast queries = %+v, want depth %d", dm.queries, prImpactBlastDepth)

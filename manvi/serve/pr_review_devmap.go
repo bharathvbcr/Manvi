@@ -36,9 +36,9 @@ const (
 	maxPRImpactCalleeFiles    = 6
 	maxPRImpactTests          = 15
 	prImpactBlastDepth        = 3
-	maxPRImpactReasonBytes    = 512
-	prLowConfidenceThreshold  = 0.7
-	prIndexRefreshTimeout     = 2 * time.Minute
+	maxPRImpactReasonBytes   = 512
+	prLowConfidenceThreshold = 0.7
+	prIndexRefreshTimeout    = 1 * time.Minute
 )
 
 // prWidenedDiffHeading opens the block that shows, from the PR base, the
@@ -210,7 +210,7 @@ type prImpactView struct {
 // reviewed diff starts from.
 type prImpactRunner func(ctx context.Context, since string) prImpactView
 
-func (m *PRReviewModule) devmapImpactRunner(root, headSHA string) prImpactRunner {
+func (m *PRReviewModule) devmapImpactRunner(root, headSHA string, allowRefresh bool) prImpactRunner {
 	return func(ctx context.Context, since string) prImpactView {
 		notAvailable := func(status, reason string) prImpactView {
 			return prImpactView{report: PRDevMapImpact{Status: status, Reason: truncateReviewText(reason, maxPRImpactReasonBytes), Since: since}}
@@ -241,37 +241,38 @@ func (m *PRReviewModule) devmapImpactRunner(root, headSHA string) prImpactRunner
 		}
 		// blast measures the change up to the revision the index was built
 		// at, never anything else. An index at another revision describes a
-		// different program, so when a per-worktree refresher is available we
-		// refresh this worktree's index via devmap seed / build --seed-from /
-		// build (never copying another worktree's devmap.sqlite directly) and
-		// re-run blast once; otherwise we refuse the stale answer.
+		// different program. Refreshing writes into the reviewed checkout, so
+		// it only runs when the caller explicitly opted in via
+		// refresh_devmap_index and is bounded by prIndexRefreshTimeout.
 		indexed := rep.Head()
 		view.report.IndexedHead = indexed
 		if indexed != headSHA {
-			if refresher, ok := client.(prReviewIndexRefresher); ok {
-				if refreshErr := refreshPRWorktreeIndex(ctx, refresher, root); refreshErr == nil {
-					if retryRes, retryErr := blaster.Extended(ctx, q); retryErr == nil {
-						if retryRep, retryRoot, parseErr := parsePRBlast(retryRes.Data); parseErr == nil {
-							res, rep, repoRoot = retryRes, retryRep, retryRoot
-							indexed = rep.Head()
-							view.report.IndexedHead = indexed
-							if res.Index != nil {
-								view.report.GenerationID = res.Index.GenerationID
-							}
-							if indexed == headSHA {
-								view.report.Refreshed = true
+			if allowRefresh {
+				if refresher, ok := client.(prReviewIndexRefresher); ok {
+					if refreshErr := refreshPRWorktreeIndex(ctx, refresher, root); refreshErr == nil {
+						if retryRes, retryErr := blaster.Extended(ctx, q); retryErr == nil {
+							if retryRep, retryRoot, parseErr := parsePRBlast(retryRes.Data); parseErr == nil {
+								res, rep, repoRoot = retryRes, retryRep, retryRoot
+								indexed = rep.Head()
+								view.report.IndexedHead = indexed
+								if res.Index != nil {
+									view.report.GenerationID = res.Index.GenerationID
+								}
+								if indexed == headSHA {
+									view.report.Refreshed = true
+								}
 							}
 						}
+					} else {
+						view.report.Status = PRDevMapImpactSkipped
+						view.report.Reason = truncateReviewText(fmt.Sprintf("the DevMap index is built at %q, not at the reviewed head %s; per-worktree refresh failed: %v", indexed, headSHA, refreshErr), maxPRImpactReasonBytes)
+						return view
 					}
-				} else {
-					view.report.Status = PRDevMapImpactSkipped
-					view.report.Reason = truncateReviewText(fmt.Sprintf("the DevMap index is built at %q, not at the reviewed head %s; automatic per-worktree refresh failed: %v", indexed, headSHA, refreshErr), maxPRImpactReasonBytes)
-					return view
 				}
 			}
 			if indexed != headSHA {
 				view.report.Status = PRDevMapImpactSkipped
-				view.report.Reason = truncateReviewText(fmt.Sprintf("the DevMap index is built at %q, not at the reviewed head %s; rebuild it at the head to use it", indexed, headSHA), maxPRImpactReasonBytes)
+				view.report.Reason = truncateReviewText(fmt.Sprintf("the DevMap index is built at %q, not at the reviewed head %s; rebuild it at the head or opt in with refresh_devmap_index to use it", indexed, headSHA), maxPRImpactReasonBytes)
 				return view
 			}
 		}
@@ -376,17 +377,44 @@ func prMainWorktreeRoot(ctx context.Context, root string) string {
 // refreshPRWorktreeIndex updates the per-worktree DevMap index without ever
 // copying another worktree's devmap.sqlite directly. Linked worktrees prefer
 // `devmap seed` then `devmap build --seed-from <donor>`, falling back to
-// `devmap build`.
+// `devmap build`. The entire fallback sequence shares one bounded deadline.
 func refreshPRWorktreeIndex(ctx context.Context, r prReviewIndexRefresher, root string) error {
-	if donor := prMainWorktreeRoot(ctx, root); donor != "" {
-		if _, err := r.Seed(ctx, mapclient.SeedOptions{From: donor, Timeout: prIndexRefreshTimeout}); err == nil {
+	return refreshPRWorktreeIndexWithTimeout(ctx, r, root, prIndexRefreshTimeout)
+}
+
+func refreshPRWorktreeIndexWithTimeout(ctx context.Context, r prReviewIndexRefresher, root string, timeout time.Duration) error {
+	if timeout <= 0 {
+		timeout = prIndexRefreshTimeout
+	}
+	refreshCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	remaining := func() time.Duration {
+		if dl, ok := refreshCtx.Deadline(); ok {
+			if d := time.Until(dl); d > 0 {
+				return d
+			}
+			return time.Millisecond
+		}
+		return timeout
+	}
+	if donor := prMainWorktreeRoot(refreshCtx, root); donor != "" {
+		if refreshCtx.Err() != nil {
+			return refreshCtx.Err()
+		}
+		if _, err := r.Seed(refreshCtx, mapclient.SeedOptions{From: donor, Timeout: remaining()}); err == nil {
 			return nil
 		}
-		if _, err := r.BuildSeedFrom(ctx, donor, prIndexRefreshTimeout); err == nil {
+		if refreshCtx.Err() != nil {
+			return refreshCtx.Err()
+		}
+		if _, err := r.BuildSeedFrom(refreshCtx, donor, remaining()); err == nil {
 			return nil
 		}
 	}
-	_, err := r.Build(ctx, prIndexRefreshTimeout)
+	if refreshCtx.Err() != nil {
+		return refreshCtx.Err()
+	}
+	_, err := r.Build(refreshCtx, remaining())
 	return err
 }
 
@@ -438,6 +466,11 @@ func collectPRDirectCallees(ctx context.Context, client prReviewDepsClient, want
 			gaps = append(gaps, fmt.Sprintf("direct callees for %s degraded: %s", promptText(f), d))
 		}
 		for _, e := range res.Items {
+			if policy.SecretPathSpelling(e.SourceFile) || policy.SecretPathSpelling(e.TargetFile) ||
+				policy.SecretPathSpelling(extractPathFromSliceRef(e.SourceSymbol)) ||
+				policy.SecretPathSpelling(extractPathFromSliceRef(e.TargetSymbol)) {
+				continue
+			}
 			if e.SourceSymbol != "" && len(seedNames) > 0 && !seedNames[e.SourceSymbol] {
 				continue
 			}

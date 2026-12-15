@@ -382,7 +382,7 @@ const prContextBudgetReason = "left out so the budget could carry more of the di
 // withoutSkeletons is c with the outlines of left-out files dropped for the
 // budget, and the report saying so.
 func (c prContextView) withoutSkeletons() prContextView {
-	if len(c.skeletons) == 0 {
+	if len(c.skeletons) == 0 && !hasPRPromptCoverageGap(c.report.Skeletons) {
 		return c
 	}
 	c.skeletons = nil
@@ -392,7 +392,7 @@ func (c prContextView) withoutSkeletons() prContextView {
 
 // withoutSuspects is c with commit suspects dropped for the budget.
 func (c prContextView) withoutSuspects() prContextView {
-	if len(c.suspects) == 0 {
+	if len(c.suspects) == 0 && (c.report.Suspects == nil || !hasPRPromptCoverageGap(*c.report.Suspects)) {
 		return c
 	}
 	c.suspects = nil
@@ -405,7 +405,7 @@ func (c prContextView) withoutSuspects() prContextView {
 
 // withoutDead is c with dead-symbol context dropped for the budget.
 func (c prContextView) withoutDead() prContextView {
-	if len(c.dead) == 0 {
+	if len(c.dead) == 0 && (c.report.Dead == nil || !hasPRPromptCoverageGap(*c.report.Dead)) {
 		return c
 	}
 	c.dead = nil
@@ -418,7 +418,7 @@ func (c prContextView) withoutDead() prContextView {
 
 // withoutTraces is c with call-graph traces dropped for the budget.
 func (c prContextView) withoutTraces() prContextView {
-	if len(c.traces) == 0 {
+	if len(c.traces) == 0 && (c.report.Traces == nil || !hasPRPromptCoverageGap(*c.report.Traces)) {
 		return c
 	}
 	c.traces = nil
@@ -432,7 +432,7 @@ func (c prContextView) withoutTraces() prContextView {
 // withoutClones is c with the copies of the changed code dropped for the
 // budget, and the report saying so.
 func (c prContextView) withoutClones() prContextView {
-	if len(c.clones) == 0 {
+	if len(c.clones) == 0 && !hasPRPromptCoverageGap(c.report.Clones) {
 		return c
 	}
 	c.clones = nil
