@@ -210,7 +210,7 @@ var commands = []CommandSpec{
 			{
 				Title:       "Native Tools List",
 				Syntax:      "`manvi tools [--json]`",
-				Description: `List all 58 native tools (57 in a repository with no skills) with a read/write class and a one-sentence description. ` + "`--json`" + ` prints the same list as one JSON array of ` + "`{\"name\": string, \"class\": \"read\"\\|\"write\", \"description\": string}`" + ` objects, in the table's order, and exits 0. Any other argument is refused with exit 1.`,
+				Description: `List all 59 native tools (58 in a repository with no skills) with a read/write class and a one-sentence description. ` + "`--json`" + ` prints the same list as one JSON array of ` + "`{\"name\": string, \"class\": \"read\"\\|\"write\", \"description\": string}`" + ` objects, in the table's order, and exits 0. Any other argument is refused with exit 1.`,
 			},
 		},
 		Prepare: PrepareNever,

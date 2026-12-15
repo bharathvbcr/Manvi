@@ -95,7 +95,6 @@ func requireViolation(t *testing.T, res shellResult, root, headBefore string) {
 func TestShellCommitOfALeakIsRolledBack(t *testing.T) {
 	for _, command := range []string{
 		"git commit -m x",
-		"git commit --no-verify -m x",
 		"git add notes.txt && git commit -m x",
 		"git commit -am x",
 		"git commit -m x | tail -1",
@@ -115,11 +114,38 @@ func TestShellCommitOfALeakIsRolledBack(t *testing.T) {
 	}
 }
 
+// Skipping hooks (`--no-verify`, `-n`) and committing through raw plumbing
+// (`commit-tree` + `update-ref`) are hard command.bypass_flag refusals in the
+// command gate since DevCouncil cc203919, so the gate stops them before the
+// shell runs and the ref guard never has a commit to judge. The guard still
+// covers the same routes when the gate cannot read them: a script does both in
+// TestShellCommitRoutesBeyondCommitAreCaught and
+// TestLeakOnAPerWorktreeRefOfALinkedWorktreeIsRestored.
+func TestShellHookSkippingAndPlumbingCommitsAreRefusedBeforeTheyRun(t *testing.T) {
+	for _, command := range []string{
+		"git commit --no-verify -m x",
+		"git commit -n -m x",
+		"git commit -anm x",
+		`git update-ref refs/heads/zz "$(git commit-tree "$(git rev-parse side^{tree})" -p HEAD -m x)"`,
+	} {
+		t.Run(command, func(t *testing.T) {
+			f := shellCommitFixture(t, true)
+			before := gitOut(t, f.root, "for-each-ref", "--format=%(objectname) %(refname)")
+			res := shell(f, command)
+			if !res.IsError || !res.Blocked || res.Rule != string(policy.RuleCommandBypassFlag) || !strings.Contains(res.Text, `"severity":"hard"`) {
+				t.Fatalf("not refused as a hard bypass: %+v", res)
+			}
+			if after := gitOut(t, f.root, "for-each-ref", "--format=%(objectname) %(refname)"); after != before {
+				t.Fatalf("a refused command moved refs:\nbefore %s\nafter  %s", before, after)
+			}
+		})
+	}
+}
+
 // A clean commit is not a violation and stays, however it is spelled.
 func TestShellCommitOfCleanContentStays(t *testing.T) {
 	for _, command := range []string{
 		"git commit -m clean",
-		"git commit --no-verify -m clean",
 		"git add app.js && git commit -m clean",
 		"git commit -m clean | tail -1",
 		`git commit -m "$(cat msg.txt)"`,
@@ -158,11 +184,16 @@ func TestShellCommitRoutesBeyondCommitAreCaught(t *testing.T) {
 	cases := map[string]string{
 		"cherry-pick": "git cherry-pick side",
 		"rebase":      "git rebase main side",
-		"commit-tree": `git update-ref refs/heads/zz "$(git commit-tree "$(git rev-parse side^{tree})" -p HEAD -m x)"`,
+		// Written inline, commit-tree + update-ref is a hard command.bypass_flag
+		// refusal (DevCouncil cc203919; see
+		// TestShellHookSkippingAndPlumbingCommitsAreRefusedBeforeTheyRun). From a
+		// script the gate cannot read the route, which is what the guard is for.
+		"commit-tree": "sh plumb.sh",
 	}
 	for name, command := range cases {
 		t.Run(name, func(t *testing.T) {
 			f := setup(t)
+			write(t, f.root, "plumb.sh", "#!/bin/sh\nset -e\ngit update-ref refs/heads/zz \"$(git commit-tree \"$(git rev-parse side^{tree})\" -p HEAD -m x)\"\n")
 			headBefore := headOf(t, f.root)
 			refs := gitOut(t, f.root, "for-each-ref", "--format=%(objectname) %(refname)")
 			res := shell(f, command)

@@ -30,7 +30,8 @@ const flagsModulePath = "github.com/bharathvbcr/DevCouncil/backend/go_orchestrat
 // describe the present.
 var (
 	allowedFlags = map[string]string{
-		// (empty — every flag in the catalogue is read by production code)
+		"MalformedMaxConsecutive": "Added in DevCouncil@cc203919b flags/catalog.go; not yet wired into Manvi turnloop.",
+		"MalformedMaxTotal":       "Added in DevCouncil@cc203919b flags/catalog.go; not yet wired into Manvi turnloop.",
 	}
 	allowedRoleFields = map[string]string{
 		// (empty — every field of agents.Definition is load-bearing)

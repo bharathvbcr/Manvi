@@ -205,12 +205,15 @@ func TestEveryContentReaderAppliesTheReadGate(t *testing.T) {
 		"devcouncil_pr_plan":            "merge ordering, conflict and hash metadata from the waylode-worktree CLI; no file bytes",
 		"devcouncil_pr_sync":            "ref names and counts from the waylode-worktree CLI; no file bytes",
 		"devcouncil_policy_check_write": "a decision, no bytes",
-		"devcouncil_search_tools":       "tool catalogue",
-		"devcouncil_verify_task":        "verifier report; evidence is redacted by the verifier",
-		"devcouncil_fetch_url":          "the network, not the tree",
-		"mcp_list_resources":            "a third-party server's data, not the tree",
-		"mcp_list_tools":                "a third-party server's data, not the tree",
-		"mcp_read_resource":             "a third-party server's data, not the tree",
+		// The decision's target is the command line the caller sent; no file
+		// bytes are read to answer it.
+		"devcouncil_policy_check_command": "a decision on the caller's own command line, no bytes",
+		"devcouncil_search_tools":         "tool catalogue",
+		"devcouncil_verify_task":          "verifier report; evidence is redacted by the verifier",
+		"devcouncil_fetch_url":            "the network, not the tree",
+		"mcp_list_resources":              "a third-party server's data, not the tree",
+		"mcp_list_tools":                  "a third-party server's data, not the tree",
+		"mcp_read_resource":               "a third-party server's data, not the tree",
 	}
 
 	var unclassified []string

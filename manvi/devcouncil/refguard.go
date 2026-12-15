@@ -20,8 +20,10 @@ import (
 
 // The post-exec ref guard.
 //
-// devcouncil_exec_command may run `git commit` (the owner's policy: hooks and
-// --no-verify included), and a command string is not a security boundary: sh
+// devcouncil_exec_command may run `git commit` (hooks included; since
+// DevCouncil cc203919 the gate refuses --no-verify and inline commit-tree /
+// update-ref as hard command.bypass_flag), and a command string is not a
+// security boundary: sh
 // builds the words it runs at run time (`git \<nl>commit`, `git${IFS}commit`,
 // `{git,commit}`, positional parameters, `xargs git`, `| sh`), and anything
 // else can commit for it (a renamed git, an interpreter, make, a script, a
