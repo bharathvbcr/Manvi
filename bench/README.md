@@ -56,7 +56,7 @@ python3 grid.py --smoke             # CUDA host: one cell, prove the box
 python3 grid.py --tag hard --models mid --configs full,baseline --hard
 ```
 
-### Multi-metric regression gate (PR replay & nightly live CI)
+### Multi-metric regression gate (offline PR replay)
 
 `compare.py --baseline <path> --max-drop <float> --fail-on-regression` compares
 each cell's pass rate and weighted bootstrap 95% CI against a committed
@@ -86,19 +86,18 @@ provider refusals (`n_unserved > 0`), protocol drift without `--allow-drift`,
 or missing baseline cells/metrics, and `2` on cell-assembly conflicts or
 invalid input.
 
-CI enforces the gate in two tiers without exposing paid provider keys to pull
-requests:
+CI enforces the gate offline, with no provider credential anywhere:
 
 - **Pull-request offline replay gate (`./verify.sh --leg bench`)**: runs
   `manvibench --provider replay --replay-dir bench/ci/replay` over a committed
   4-task × 2-repeat cassette subset with zero network access or API keys, then
   enforces `compare.py --fail-on-regression` against `bench/ci/replay-baseline.json`
   across pass rate, `prompt_tokens`, `output_tokens`, `wall_s`, and `tool_errors`.
-- **Nightly / manual live gate (`.github/workflows/verify.yml`, `bench-live`)**:
-  runs only on `schedule` and `workflow_dispatch` on `main` (never on
-  `pull_request`), executes a live `manvibench` sweep against the configured
-  provider, enforces all multi-metric thresholds against `bench/ci/live-baseline.json`,
-  and uploads the JSON gate report as the `bench-live-gate-report` artifact.
+- **No live gate yet.** A scheduled live-provider gate is deliberately not
+  wired: it needs an opt-in repository variable, workflow_dispatch first, only
+  the selected provider's secret, a hard spend cap, a model id checked against
+  current provider docs, and a baseline committed from a real run with its run
+  id. Until then no live baseline is committed.
 
 `--config` selects a harness variant: `full`, `baseline`, or a single-component
 ablation (`no-envboot`, `no-verifygate`, `no-checklist`, `no-loopbreak`,
