@@ -1,0 +1,165 @@
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, it } from "node:test";
+import {
+  checkResearchLedger,
+  expectedStudyPathForFlag,
+  parseCargoFeatures,
+  validateStudyDocument,
+} from "./check-research-ledger.mjs";
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const REAL_SCHEMA = readFileSync(path.join(REPO_ROOT, "contracts", "research-ledger.schema.json"), "utf8");
+
+function validStudyMarkdown(title = "Sample Study") {
+  return [
+    `# ${title}`,
+    "",
+    "## Pre-stated hypothesis",
+    "Prototype improves turn latency by 10%.",
+    "",
+    "## Refuting result",
+    "Parity fixtures fail or latency regresses.",
+    "",
+    "## Baseline comparison",
+    "Compared against default Manvi agent loop.",
+    "",
+    "## Decision",
+    "Active evaluation.",
+    "",
+    "## Owning-loop handover spec",
+    "Owned by manvi-agent-loop.",
+    "",
+  ].join("\n");
+}
+
+function makeFixture(entries = []) {
+  const dir = mkdtempSync(path.join(tmpdir(), "manvi-research-ledger-"));
+  mkdirSync(path.join(dir, "contracts"), { recursive: true });
+  mkdirSync(path.join(dir, "docs", "research"), { recursive: true });
+  writeFileSync(path.join(dir, "contracts", "research-ledger.schema.json"), REAL_SCHEMA);
+  writeFileSync(
+    path.join(dir, "docs", "research", "ledger.json"),
+    JSON.stringify({ schema_version: 1, repository: "Manvi", entries }, null, 2),
+  );
+  return dir;
+}
+
+describe("Manvi check-research-ledger", () => {
+  it("passes on the real Manvi repository with zero unlinked experimental flags", () => {
+    const res = checkResearchLedger(REPO_ROOT);
+    assert.deepEqual(res.errors, []);
+    assert.equal(res.scannedFlags, 0);
+  });
+
+  it("fails with the missing docs/research/<topic>.md path when an unregistered MANVI_EXP_* env var is added to Go", () => {
+    const dir = makeFixture([]);
+    try {
+      mkdirSync(path.join(dir, "manvi", "agent"), { recursive: true });
+      writeFileSync(
+        path.join(dir, "manvi", "agent", "policy.go"),
+        'package agent\nimport "os"\nfunc f() bool { return os.Getenv("MANVI_EXP_ADAPTIVE_COMPACT") == "1" }\n',
+      );
+      const res = checkResearchLedger(dir);
+      const joined = res.errors.join("\n");
+      assert.match(joined, /MANVI_EXP_ADAPTIVE_COMPACT/);
+      assert.match(joined, /docs\/research\/adaptive-compact\.md/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("fails with the missing docs/research/<topic>.md path when an unregistered Cargo exp-* feature is declared", () => {
+    const dir = makeFixture([]);
+    try {
+      mkdirSync(path.join(dir, "native", "crates", "manvi-desktop"), { recursive: true });
+      writeFileSync(
+        path.join(dir, "native", "crates", "manvi-desktop", "Cargo.toml"),
+        '[package]\nname = "manvi-desktop"\n\n[features]\ndefault = []\nexp-vision-cache = []\n',
+      );
+      const res = checkResearchLedger(dir);
+      const joined = res.errors.join("\n");
+      assert.match(joined, /exp-vision-cache/);
+      assert.match(joined, /docs\/research\/vision-cache\.md/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects enabling any exp-* feature in Cargo default features", () => {
+    const parsed = parseCargoFeatures('[features]\ndefault = ["exp-vision-cache"]\nexp-vision-cache = []\n');
+    assert.deepEqual(parsed.defaultExpFeatures, ["exp-vision-cache"]);
+
+    const dir = makeFixture([
+      {
+        study_id: "vision-cache",
+        repository: "Manvi",
+        flag_name: "exp-vision-cache",
+        flag_kind: "cargo_feature",
+        status: "active",
+        hypothesis_summary: "Cache vision embeddings.",
+        owning_loop: "manvi-desktop",
+        study_path: "docs/research/vision-cache.md",
+      },
+    ]);
+    try {
+      writeFileSync(path.join(dir, "docs", "research", "vision-cache.md"), validStudyMarkdown());
+      mkdirSync(path.join(dir, "native", "crates", "manvi-desktop"), { recursive: true });
+      writeFileSync(
+        path.join(dir, "native", "crates", "manvi-desktop", "Cargo.toml"),
+        '[package]\nname = "manvi-desktop"\n\n[features]\ndefault = ["exp-vision-cache"]\nexp-vision-cache = []\n',
+      );
+      const res = checkResearchLedger(dir);
+      assert.ok(res.errors.some((e) => e.includes("default features must not enable") && e.includes("exp-vision-cache")));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("passes when an active MANVI_EXP_* flag has a valid study and fails if dangling after adopt", () => {
+    const entries = [
+      {
+        study_id: "adaptive-compact",
+        repository: "Manvi",
+        flag_name: "MANVI_EXP_ADAPTIVE_COMPACT",
+        flag_kind: "env",
+        status: "active",
+        hypothesis_summary: "Adaptive context compaction.",
+        owning_loop: "manvi-agent-loop",
+        study_path: "docs/research/adaptive-compact.md",
+      },
+    ];
+    const dir = makeFixture(entries);
+    try {
+      writeFileSync(path.join(dir, "docs", "research", "adaptive-compact.md"), validStudyMarkdown());
+      mkdirSync(path.join(dir, "manvi", "agent"), { recursive: true });
+      writeFileSync(
+        path.join(dir, "manvi", "agent", "policy.go"),
+        'package agent\nimport "os"\nfunc f() bool { return os.Getenv("MANVI_EXP_ADAPTIVE_COMPACT") == "1" }\n',
+      );
+      assert.deepEqual(checkResearchLedger(dir).errors, []);
+
+      entries[0].status = "adopt";
+      writeFileSync(
+        path.join(dir, "docs", "research", "ledger.json"),
+        JSON.stringify({ schema_version: 1, repository: "Manvi", entries }, null, 2),
+      );
+      const adopted = checkResearchLedger(dir);
+      assert.ok(adopted.errors.some((e) => e.includes("dangling experimental") && e.includes("MANVI_EXP_ADAPTIVE_COMPACT")));
+
+      writeFileSync(path.join(dir, "manvi", "agent", "policy.go"), "package agent\nfunc f() bool { return true }\n");
+      assert.deepEqual(checkResearchLedger(dir).errors, []);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects study documents missing required sections", () => {
+    const errs = validateStudyDocument("# Incomplete\n\n## Pre-stated hypothesis\nOnly one.\n", "docs/research/x.md");
+    assert.ok(errs.some((e) => e.includes("Refuting result")));
+    assert.equal(expectedStudyPathForFlag("MANVI_EXP_TURN_POLICY"), "docs/research/turn-policy.md");
+  });
+});

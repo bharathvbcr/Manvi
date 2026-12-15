@@ -1480,6 +1480,15 @@ else
   notcovered 'node not on PATH — hardening ledger tag metadata was not checked'
 fi
 
+step "Docs — research ledger and experimental flag contract"
+if have node; then
+  node --test scripts/check-research-ledger.test.mjs || fail "research ledger contract unit tests failed"
+  node scripts/check-research-ledger.mjs || fail "docs/research/ledger.json or experimental flag contract check failed"
+  printf '    covered: docs/research/ledger.json and MANVI_EXP_*/exp-* flag namespaces satisfy contracts/research-ledger.schema.json\n'
+else
+  notcovered 'node not on PATH — research ledger and experimental flag contract was not checked'
+fi
+
 # GitHub's dependency graph does not read bun.lock, so Dependabot raises no
 # alert for anything under mermaid or jsdom. bun audit reads the lockfile
 # itself — no install needed — against the GitHub advisory database.

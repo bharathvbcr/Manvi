@@ -1,5 +1,9 @@
 [workspace]
 resolver = "3"
+# Experimental Cargo features in member crates must use the reserved `exp-*`
+# prefix, remain disabled in `default` features so release builds never enable
+# unverified prototypes, and map to a registered study in docs/research/ledger.json
+# (enforced by scripts/check-research-ledger.mjs).
 # Canonical sources live in DevCouncil rust/. These members are
 # symlinks for local `cargo build` / verify.sh; release consumers pin or vendor
 # from DevCouncil (see README note below and Waylode vendor-crates.mjs).

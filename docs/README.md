@@ -92,6 +92,8 @@ Welcome to the MANVI technical documentation. MANVI (*of Manu*) is a high-perfor
   Cross-language testing methodology, 1,031 parity fixtures (`fnmatch-parity.tsv`, `command-parity.tsv`), diff-coverage intersection, anti-stub rigor gates, and the master `./verify.sh` gate.
 - [**Hardening Ledger & Defect Catalogue**](HARDENING_LEDGER.md)  
   Complete catalogue of 30+ hardened invariants, defect patterns, failure modes, and automated regression tests.
+- [**Research Ledger**](research/README.md)  
+  Cross-repo research prototype registry (`docs/research/ledger.json`), reserved `MANVI_EXP_*` / Cargo `exp-*` flag namespaces, and required study sections.
 
 ---
 
