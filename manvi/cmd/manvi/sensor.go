@@ -31,6 +31,18 @@ type sensor struct {
 	policy  TurnStoppingPolicy
 	command string
 	inner   *harnessrun.Sensor
+
+	// captureTurn and capture mirror the shared sensor's most recent
+	// baseline capture (set through its OnCaptureStart hook), so callers in
+	// this package can wait on it as they did before the sensor moved.
+	captureTurn int
+	capture     *baselineCapture
+}
+
+// baselineCapture is this package's view of one pre-turn baseline capture:
+// done is closed when the capture finishes.
+type baselineCapture struct {
+	done <-chan struct{}
 }
 
 func (s *sensor) shared() *harnessrun.Sensor {
@@ -45,6 +57,9 @@ func (s *sensor) shared() *harnessrun.Sensor {
 	s.inner.Flags = s.flags
 	s.inner.Policy = s.policy
 	s.inner.Command = s.command
+	s.inner.OnCaptureStart = func(turn int, done <-chan struct{}) {
+		s.captureTurn, s.capture = turn, &baselineCapture{done: done}
+	}
 	return s.inner
 }
 

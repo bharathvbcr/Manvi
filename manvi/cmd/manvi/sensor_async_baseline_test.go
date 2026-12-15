@@ -219,7 +219,7 @@ func TestFirstResponseWriteIsNotInTheBaseline(t *testing.T) {
 		t.Fatal("the write never ran")
 	}
 
-	baseline, err := s.await(context.Background(), s.shared().CaptureTurn())
+	baseline, err := s.await(context.Background(), s.captureTurn)
 	if err != nil || !baseline.Captured() {
 		t.Fatalf("no baseline: %+v, %v", baseline, err)
 	}
@@ -253,7 +253,7 @@ func TestCancelledTurnEndsItsBaselineCapture(t *testing.T) {
 	waitFor(t, hold.finished, "the capture to stop after the turn was cancelled")
 	// finished is closed by the capture itself; the sensor's goroutine is gone
 	// once the capture's own done channel is closed.
-	waitFor(t, s.shared().CaptureDone(), "the capture goroutine to exit")
+	waitFor(t, s.capture.done, "the capture goroutine to exit")
 
 	b := s.baselineFor(context.Background(), 1)
 	if b.Captured() || b.Note == "" {

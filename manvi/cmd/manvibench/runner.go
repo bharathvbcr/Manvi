@@ -17,6 +17,7 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agent"
+	"github.com/bharathvbcr/Manvi/manvi/childenv"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/internal/harnessrun"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
@@ -1161,7 +1162,8 @@ func initSandboxGitRepo(ctx context.Context, sandboxDir string) error {
 	run := func(args ...string) error {
 		cmd := exec.CommandContext(ctx, "git", args...) //nolint:gosec // fixed git subcommands on episode sandbox
 		cmd.Dir = sandboxDir
-		cmd.Env = append(os.Environ(),
+		cmd.Env = childenv.Git(
+			"GIT_TERMINAL_PROMPT=0",
 			"GIT_AUTHOR_NAME=manvibench",
 			"GIT_AUTHOR_EMAIL=manvibench@local",
 			"GIT_COMMITTER_NAME=manvibench",

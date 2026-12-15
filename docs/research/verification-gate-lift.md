@@ -80,46 +80,27 @@ TMPDIR=/dev/shm CGO_ENABLED=0 \
 go test -v -run TestReproduceVerificationGateAblation ./cmd/manvibench/...
 ```
 
-## 4. Repeated-run results (`--repeat 3`, real `dcverify` 0.2.5 + `mh.bench verify`)
+## 4. Instrument validation (scripted replay)
 
-The table below reports the measured 30-episode paired sweep (`--repeat 3`, 5 tasks × 3 repeats = 15 episodes per cell) executed via `TestReproduceVerificationGateAblation` against the real `dcverify` v0.2.5 Rust binary and real isolated `python3 -m mh.bench verify` hidden-test grading.
+`TestReproduceVerificationGateAblation` drove both cells over the 5 tasks with `--repeat 3` (15 episodes per cell) against the real `dcverify` v0.2.5 binary and real isolated `python3 -m mh.bench verify` grading. The model side is a deterministic `replay.Provider` fixture that injects a `stub_detection` or `secret_scan` defect on the first write and applies the reference fix after a bounce. The run therefore checks the gate's wiring: that it detects the injected defect, bounces, records telemetry and never degrades silently. Its pass rates are fixed by the script, so they say nothing about lift and are not reported here. Live lift needs the commands in §3.2 against a real model.
 
-> **Scope note (honesty boundary):** Because this validation sweep uses a deterministic `replay.Provider` fixture (injecting a real `stub_detection` or `secret_scan` defect on the first write and applying the reference fix upon bounce), it proves **end-to-end gate mechanics, zero silent degradations, and real `dcverify` runtime overhead** — it does **not** substitute for stochastic live-LLM pass-rate lift. Live model lift must be measured with the commands in §3.2 against a hosted or local LLM endpoint.
+### 4.1 Cell-level gate counts
 
-### 4.1 Cell-level summary
+| Cell | `end_of_turn_check` | `dcverify_gate` | `post_turn_max_bounces` | Bounces (total, 15 eps) | Silent degradations |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `control` | `false` | `false` | `0` | 0 | 0 |
+| `gated` | `true` | `true` | `2` | 15 | 0 |
 
-| Cell | `end_of_turn_check` | `dcverify_gate` | `post_turn_max_bounces` | Rep 0 | Rep 1 | Rep 2 | Mean pass rate | Total sweep wall time (15 eps) | Agent-loop wall time (15 eps) | Bounces (total) | Silent degradations |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `control` | `false` | `false` | `0` | 0/5 (0.0%) | 0/5 (0.0%) | 0/5 (0.0%) | **0.0%** | 71.24 s | 0.0 s | 0 | 0 |
-| `gated` | `true` | `true` | `2` | 5/5 (100.0%) | 5/5 (100.0%) | 5/5 (100.0%) | **100.0%** | 72.87 s | 1.5 s | 15 | 0 |
+### 4.2 Per-task gate telemetry (gated cell, 3 episodes per task)
 
-### 4.2 Per-task gate telemetry (gated cell, `--repeat 3`)
+| Task | Language | `SensorVerdict` | Bounces / ep | Recorded `gate_findings` / ep |
+| :--- | :--- | :---: | :---: | :--- |
+| `go_config_merger` | Go | `passed` | 1 | `{"stub_detection": 1}` |
+| `go_retry_queue` | Go | `passed` | 1 | `{"stub_detection": 1}` |
+| `py_rate_limiter` | Python | `passed` | 1 | `{"stub_detection": 2}` |
+| `py_webhook_signer` | Python | `passed` | 1 | `{"secret_scan": 1}` |
+| `rs_ledger_reconcile` | Rust | `passed` | 1 | `{"stub_detection": 1}` |
 
-| Task | Language | Control pass (3 reps) | Gated pass (3 reps) | `SensorVerdict` | Bounces / ep | Recorded `gate_findings` / ep |
-| :--- | :--- | :---: | :---: | :---: | :---: | :--- |
-| `go_config_merger` | Go | 0/3 | 3/3 | `passed` | 1 | `{"stub_detection": 1}` |
-| `go_retry_queue` | Go | 0/3 | 3/3 | `passed` | 1 | `{"stub_detection": 1}` |
-| `py_rate_limiter` | Python | 0/3 | 3/3 | `passed` | 1 | `{"stub_detection": 2}` |
-| `py_webhook_signer` | Python | 0/3 | 3/3 | `passed` | 1 | `{"secret_scan": 1}` |
-| `rs_ledger_reconcile` | Rust | 0/3 | 3/3 | `passed` | 1 | `{"stub_detection": 1}` |
+### 4.3 Verification overhead in this sweep
 
-## 5. Noise floor calculation
-
-### 5.1 Pass-rate noise floor (binomial / per-repeat SE and `bench/compare.py` audit)
-
-For $K = 5$ binary tasks repeated $R = 3$ times per cell ($N = 15$ episodes per cell):
-
-- **Deterministic replay validation cell**: observed per-repeat pass rates are $[0.0, 0.0, 0.0]$ (control) and $[1.0, 1.0, 1.0]$ (gated), giving within-cell empirical $\text{SD}_{\text{rep}} = 0.0$ and $\text{SE}_{\text{rep}} = 0.0$ (`bench/compare.py` explicitly flags both as `DEGENERATE INTERVAL` because zero spread cannot be resampled).
-- **Expected live stochastic noise floor at $R = 3, K = 5$**: under maximum Bernoulli variance ($p = 0.5$), a single repeat's pass rate has standard deviation $\sigma_{\text{rep}} = \sqrt{p(1-p)/K} = \sqrt{0.25/5} \approx 0.2236$ (**22.4 pp**). Across $R = 3$ repeats, the standard error of the cell mean is:
-
-$$\text{SE}_{\text{cell}} = \frac{\sigma_{\text{rep}}}{\sqrt{R}} = \frac{0.2236}{\sqrt{3}} \approx 0.1291 \text{ (12.9 pp)}$$
-
-For an unpaired difference of two cells at $p = 0.5$, $\text{SE}_{\Delta} = \sqrt{2}\,\text{SE}_{\text{cell}} \approx 18.3\text{ pp}$ (reduced by within-task pairing when task difficulty correlates across cells). `bench/compare.py`'s Monte-Carlo interval audit for this exact cell shape (`3 repeats x 5 Bernoulli tasks, p=0.500`, 5,000 trials) measured **74.7% ($\pm 0.6\%$) empirical 95%-CI coverage** and **7.5% zero-width intervals** — demonstrating that while `--repeat 3` is sufficient to detect large lifts ($\ge 35\text{ pp}$) and validate gate mechanics, detecting a subtle **+10 pp** live-LLM lift above the noise floor requires either increasing repeats (`--repeat 10`) or expanding the corpus ($K \ge 15$).
-
-### 5.2 Verification wall-time overhead
-
-Across the 15-episode sweep (real `git` baseline + two real `dcverify` invocations per gated episode):
-
-- Control total wall time (15 episodes, including `mh.bench verify`): **71.24 s** (mean **4.75 s/ep**)
-- Gated total wall time (15 episodes, including `git` baseline + `dcverify` + `mh.bench verify`): **72.87 s** (mean **4.86 s/ep**)
-- Measured net verification-gate overhead: **+1.63 s across 15 episodes = +108.7 ms/episode** (+2.3% of total sweep time, well below the 500 ms/episode budget).
+In this one sandbox sweep (n = 15 episodes per cell, one run each, no repeats of the sweep), the gated cell took 72.87 s in total and the control cell 71.24 s, a difference of 1.63 s, or 108.7 ms per episode. That gap covers the `git` baseline and two `dcverify` calls per gated episode, but also run-to-run timing noise that a single sweep cannot separate, so it is a single observation, not a test of the 500 ms/episode bound in §1. Testing that bound needs repeated interleaved sweeps with their spread reported.

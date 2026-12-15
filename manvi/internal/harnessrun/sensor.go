@@ -59,6 +59,11 @@ type Sensor struct {
 	// Command is the operator's own verification command. See
 	// OperatorVerifyCommand for why it may only come from operator scope.
 	Command string
+	// OnCaptureStart, when set, is called by Begin once a turn's baseline
+	// capture has started, with the turn and the channel closed when that
+	// capture finishes. It lets a caller observe the capture without
+	// reaching into the sensor's state.
+	OnCaptureStart func(turn int, done <-chan struct{})
 
 	baselineMu       sync.Mutex
 	capture          *baselineCapture
@@ -230,6 +235,9 @@ func (s *Sensor) Begin(ctx context.Context, e *agent.TurnStarting) error {
 	if previous != nil {
 		previous.cancel()
 	}
+	if s.OnCaptureStart != nil {
+		s.OnCaptureStart(e.Turn, c.done)
+	}
 	return nil
 }
 
@@ -284,25 +292,6 @@ func (s *Sensor) Ended(_ context.Context, e *agent.TurnEnded) error {
 }
 
 const captureStopWait = 10 * time.Second
-
-// CaptureTurn returns the turn number of the most recent baseline capture.
-func (s *Sensor) CaptureTurn() int {
-	s.baselineMu.Lock()
-	defer s.baselineMu.Unlock()
-	return s.captureTurn
-}
-
-// CaptureDone returns the completion channel of the current baseline capture,
-// or nil if no capture has been started.
-func (s *Sensor) CaptureDone() <-chan struct{} {
-	s.baselineMu.Lock()
-	c := s.capture
-	s.baselineMu.Unlock()
-	if c == nil {
-		return nil
-	}
-	return c.done
-}
 
 // BaselineFor returns the baseline recorded when turn began, waiting for the
 // recording if it is still running.
