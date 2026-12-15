@@ -752,3 +752,43 @@ func TestComparePyPoolsDisjointSeededManvibenchRepeatsWithoutWarnings(t *testing
 		t.Fatalf("expected zero protocol_drift, got %#v", drift)
 	}
 }
+
+// A sampling flag the selected provider never receives must be refused, not
+// recorded: #486 wrote --seed into EpisodeRow.Seed and --temperature into the
+// protocol block for every provider, while only the local adapter reads them.
+func TestRunRefusesProtocolFlagsTheProviderWouldNotReceive(t *testing.T) {
+	benchRoot := repoBenchRoot(t)
+	seed := 3
+	temp := 0.4
+	for _, tc := range []struct {
+		name string
+		cfg  RunnerConfig
+		want string
+	}{
+		{"seed for xai", RunnerConfig{Provider: "xai", Seed: &seed}, "--seed"},
+		{"temperature for gemini", RunnerConfig{Provider: "gemini", Temperature: &temp}, "--temperature"},
+		{"think and num-ctx for anthropic", RunnerConfig{Provider: "anthropic", Think: true, NumCtx: 8192}, "--num-ctx, --think"},
+		{"base-url for anthropic", RunnerConfig{Provider: "anthropic", BaseURL: "https://example.test"}, "--base-url"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tmp := t.TempDir()
+			cfg := tc.cfg
+			cfg.BenchRoot = benchRoot
+			cfg.ResultsDir = filepath.Join(tmp, "results")
+			cfg.WorkDir = filepath.Join(tmp, "work")
+			cfg.Model = "unused-model"
+			cfg.Tasks = []string{"binsearch"}
+			cfg.Repeat = 1
+			cfg.AllowUncontained = !hasLiveOSBackend()
+			var outBuf, notesBuf bytes.Buffer
+			cfg.Out, cfg.Notes = &outBuf, &notesBuf
+			_, err := Run(context.Background(), cfg)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Run error = %v, want a refusal naming %s", err, tc.want)
+			}
+			if entries, _ := os.ReadDir(cfg.ResultsDir); len(entries) != 0 {
+				t.Fatalf("a refused run wrote results: %v", entries)
+			}
+		})
+	}
+}

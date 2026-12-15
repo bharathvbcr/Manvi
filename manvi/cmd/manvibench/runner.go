@@ -176,6 +176,10 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		providerName, _, _ = reg.String(flags.LLMDefaultProvider)
 	}
 
+	if err := refuseUnappliedProtocolFlags(cfg, providerName); err != nil {
+		return RunResult{}, err
+	}
+
 	if baseURL := strings.TrimSpace(cfg.BaseURL); baseURL != "" {
 		switch providerName {
 		case local.Name:
@@ -498,4 +502,56 @@ func buildBenchSystemPrompt(task Task, sandboxDir string) string {
 		fmt.Fprintf(&b, "Protected files (do not modify): %s\n", strings.Join(task.Meta.Protect, ", "))
 	}
 	return b.String()
+}
+
+// refuseUnappliedProtocolFlags refuses a sampling or endpoint flag that the
+// selected provider would never receive.
+//
+// --seed, --temperature, --top-p, --num-ctx, --num-predict and --think are
+// written to the llm.local.* settings, which only the local adapter reads, and
+// --base-url is applied only to the local, xAI and Gemini adapters. Yet every
+// one of them is also recorded in the episode's protocol block and, for the
+// seed, in EpisodeRow.Seed. Accepting them for a provider that ignores them
+// would publish a run as seeded and sampled at values that were never sent,
+// which is exactly the mislabelled baseline compare.py would then pool as
+// comparable. An injected provider (ProviderOverride, the replay fixtures) is
+// exempt: it answers from a script and records what it was configured with.
+func refuseUnappliedProtocolFlags(cfg RunnerConfig, providerName string) error {
+	if cfg.ProviderOverride != nil {
+		return nil
+	}
+	if providerName != local.Name {
+		var unapplied []string
+		if cfg.Seed != nil {
+			unapplied = append(unapplied, "--seed")
+		}
+		if cfg.Temperature != nil {
+			unapplied = append(unapplied, "--temperature")
+		}
+		if cfg.TopP != nil {
+			unapplied = append(unapplied, "--top-p")
+		}
+		if cfg.NumCtx > 0 {
+			unapplied = append(unapplied, "--num-ctx")
+		}
+		if cfg.NumPredict > 0 {
+			unapplied = append(unapplied, "--num-predict")
+		}
+		if cfg.Think {
+			unapplied = append(unapplied, "--think")
+		}
+		if len(unapplied) > 0 {
+			return fmt.Errorf("%s apply only to --provider %s; provider %q would not receive them, so recording them in the run's protocol would mislabel it",
+				strings.Join(unapplied, ", "), local.Name, providerName)
+		}
+	}
+	if strings.TrimSpace(cfg.BaseURL) != "" {
+		switch providerName {
+		case local.Name, xai.Name, gemini.Name:
+		default:
+			return fmt.Errorf("--base-url is not applied to provider %q (only %s, %s and %s accept it); refusing rather than recording an endpoint the run did not use",
+				providerName, local.Name, xai.Name, gemini.Name)
+		}
+	}
+	return nil
 }
