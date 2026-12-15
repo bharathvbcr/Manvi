@@ -412,6 +412,12 @@ type WorkspaceSpec struct {
 	Provider string
 	// WorktreeRoot is the lane's writable directory (checkout root or subdir).
 	WorktreeRoot string
+	// ReadOnly, when true, denies writes to WorktreeRoot and WritableRoots
+	// (only session TmpDir and stdio devices remain writable).
+	ReadOnly bool
+	// WritableRoots lists additional directories permitted for writes when
+	// ReadOnly is false.
+	WritableRoots []string
 	// GitRepoRoot is the git toplevel holding .git (resolved automatically when
 	// empty so starting inside a subdirectory still protects <repo>/.git).
 	GitRepoRoot string
@@ -533,6 +539,22 @@ func PrepareWorkspaceSpec(ctx context.Context, spec WorkspaceSpec, m policy.Matc
 	}
 	spec.WorktreeRoot = realRoot
 
+	if len(spec.WritableRoots) > 0 {
+		resolvedRoots := make([]string, 0, len(spec.WritableRoots))
+		for _, r := range spec.WritableRoots {
+			trimmed := strings.TrimSpace(r)
+			if trimmed == "" {
+				continue
+			}
+			if realR, rErr := filepath.EvalSymlinks(trimmed); rErr == nil {
+				resolvedRoots = append(resolvedRoots, realR)
+			} else {
+				resolvedRoots = append(resolvedRoots, filepath.Clean(trimmed))
+			}
+		}
+		spec.WritableRoots = dedupeSorted(resolvedRoots)
+	}
+
 	if spec.TmpDir == "" {
 		spec.TmpDir = os.TempDir()
 	}
@@ -594,15 +616,17 @@ func PrepareWorkspaceSpec(ctx context.Context, spec WorkspaceSpec, m policy.Matc
 }
 
 // WrappedCommand holds a sandboxed command's argv along with any inherited
-// file descriptors (such as a Linux bwrap --seccomp filter pipe) that must be
-// attached to exec.Cmd.ExtraFiles and closed after command execution.
+// file descriptors (such as a Linux bwrap --seccomp filter pipe) and cleanup
+// hooks (such as ephemeral container --env-file removal) that must be attached
+// to exec.Cmd.ExtraFiles and closed after command execution.
 type WrappedCommand struct {
 	Argv       []string
 	ExtraFiles []*os.File
+	cleanup    func() error
 }
 
-// Close closes any inherited file descriptors attached to w. It is safe to call
-// on a nil receiver or more than once.
+// Close closes any inherited file descriptors and runs any cleanup hooks
+// attached to w. It is safe to call on a nil receiver or more than once.
 func (w *WrappedCommand) Close() error {
 	if w == nil {
 		return nil
@@ -618,6 +642,13 @@ func (w *WrappedCommand) Close() error {
 		w.ExtraFiles[i] = nil
 	}
 	w.ExtraFiles = nil
+	if w.cleanup != nil {
+		fn := w.cleanup
+		w.cleanup = nil
+		if err := fn(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
 	return firstErr
 }
 
@@ -790,7 +821,11 @@ func BuildSeatbeltProfile(spec WorkspaceSpec) (string, error) {
 	// Restrict all filesystem writes, then re-allow worktree + session tmpdir + stdio devices.
 	b.WriteString("(deny file-write* (subpath \"/\"))\n")
 
-	writable := []string{spec.WorktreeRoot}
+	var writable []string
+	if !spec.ReadOnly {
+		writable = append(writable, spec.WorktreeRoot)
+		writable = append(writable, spec.WritableRoots...)
+	}
 	if spec.TmpDir != "" {
 		writable = append(writable, spec.TmpDir)
 	}
@@ -927,7 +962,7 @@ func buildBwrapArgs(spec WorkspaceSpec, seccompFD int) ([]string, error) {
 	if egressMode == EgressAllowlist && strings.TrimSpace(spec.ProxySocketPath) == "" {
 		return nil, ErrUnsupportedLinuxAllowlist
 	}
-	writableRoots := []string{spec.WorktreeRoot}
+	var writableRoots []string
 	args := []string{
 		"--ro-bind", "/", "/",
 		"--dev", "/dev",
@@ -942,10 +977,16 @@ func buildBwrapArgs(spec WorkspaceSpec, seccompFD int) ([]string, error) {
 			args = append(args, "--tmpfs", runDir)
 		}
 	}
-	args = append(args, "--bind", spec.WorktreeRoot, spec.WorktreeRoot)
+	if !spec.ReadOnly {
+		bindRoots := dedupeSorted(append([]string{spec.WorktreeRoot}, spec.WritableRoots...))
+		for _, root := range bindRoots {
+			args = append(args, "--bind", root, root)
+			writableRoots = append(writableRoots, root)
+		}
+	}
 	// Only bind-mount TmpDir when the caller supplies a dedicated per-session
 	// directory distinct from the shared host /tmp directory.
-	if !isSharedHostTmpDir(spec.TmpDir) && spec.TmpDir != spec.WorktreeRoot {
+	if !isSharedHostTmpDir(spec.TmpDir) && !slices.Contains(writableRoots, spec.TmpDir) {
 		args = append(args, "--bind", spec.TmpDir, spec.TmpDir)
 		writableRoots = append(writableRoots, spec.TmpDir)
 	}

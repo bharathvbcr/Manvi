@@ -42,6 +42,7 @@ This document provides a complete reference for MANVI's command-line interface, 
 | **Stdio / Socket Host Server** | `manvi serve [--posture host\|devcouncil] [--workbench-db /abs/profile.sqlite] [--listen /abs/dir/serve.sock [--idle-exit 5m]]` | Expose policy evaluation, context preparation, completion parsing, and opt-in `work.*` workbench operations over NDJSON stdio or a detached Unix socket for IDE extensions and host apps. |
 | **Mark** | `manvi logo [--svg]` | Draw the Fold M mark in the terminal from block characters, or print the published SVG. |
 | **Durable Log** | `manvi logs [--path] [--tail N] [--json]` | Print where `manvi serve` keeps its redacted, 7-day log, list its files, and with `--tail N` print the last N lines. `--json` prints one object. Reads a directory only; never opens or creates a log. See [Logs](#logs). |
+| **Sandbox Wrapper** | `manvi sandbox [--posture contained|container] [--profile workspace-write|read-only] [--writable-root PATH] [--egress deny_all|allowlist|open] [--allow-domain DOMAIN] [--runtime auto|docker|podman|...] [--image IMAGE] [--devcontainer] [--break-glass-devcontainer] -- CMD [ARGS...]` | Execute an arbitrary command or stdio MCP server inside Tier 1 OS containment (macOS Seatbelt / Linux bubblewrap + seccomp) or Tier 2 OCI/devcontainer isolation. Forwards stdin, stdout, stderr, and the child exit code transparently so external agent configs can wrap MCP servers directly. Fails closed on conflicting flags, missing runtimes, or monotonic containment violations. `--posture container` needs an explicit image (`--image` or a devcontainer's `image`) that is digest-pinned (`NAME@sha256:...`) or already present locally; no default image is pulled. |
 | **Build Identity** | `manvi --version [--json]` (or `version`) | Print which build this is: version and where it came from, Git revision and tree state, commit time, toolchain, platform. `--json` prints the same as one object (`name`, `version`, `version_from`, `revision`, `tree_state`, `committed`, `module`, `go`, `platform`; an identity fact the binary does not record is omitted) plus `withholds_provider_credentials` (boolean) and `withheld_provider_env` (sorted array of variable names): the provider credentials no child of this build inherits. A host deciding whether to start `manvi` with a credential in its environment checks that every name it would inject is in `withheld_provider_env`; a build that omits the two keys predates the guarantee and does not withhold. See [Child processes](#child-processes). |
 | **Update Check** | `manvi --version --check [--json] [--prerelease]` (or `version`) | Ask the GitHub releases of this project whether a newer release than this build exists, and print its version and release page. **Explicit only**: nothing runs it at startup or on a timer, and it is not an agent tool. It downloads and installs nothing, sends no credentials or identifiers (only `User-Agent: manvi/<version>`), and has a 10 s timeout and a 1 MiB response cap. Drafts are ignored; prereleases only with `--prerelease`. With `--json` the object gains `update_check` (`status`: `up_to_date`, `update_available`, `cannot_compare` or `check_failed`; `current`, `latest`, `url`, `source`, `skipped_tags`, `error`). Exit `0` means the comparison completed (up to date or update available; read the output). Exits `8` and `9` are listed under [Headless Exit Codes](#headless-exit-codes-manvi-run). The releases API source can be overridden via the update API environment variable (see [Environment Variables](#environment-variables)). |
 <!-- END GENERATED: cli-command-reference -->
@@ -732,6 +733,21 @@ repository. What a fingerprint cannot establish is that the program named by the
 command still contains what it contained when you read it: `node server.js`
 fingerprints the same however `server.js` changes.
 
+**Call ceiling: `timeout_seconds`, not `timeout`.** A declaration sets how long
+any call to its server may wait with `timeout_seconds` (whole seconds, 0 to
+3600; 0 means the default). The legacy `timeout` field decodes as a Go
+`time.Duration`, so `"timeout": 30` meant thirty *nanoseconds*. **Breaking:** a
+declaration read from a file (`.devcouncil/mcp.json`, `./mcp.json`,
+`./.mcp.json`, or an on-disk plugin manifest) that sets a non-zero `timeout` is
+now refused at load, with a reason naming `timeout_seconds`, and the server does
+not start. To migrate, replace `"timeout": N` with `"timeout_seconds": S` where
+`S` is the ceiling you meant in seconds. That edit changes the declaration's
+fingerprint (non-zero `timeout_seconds` is covered by it), so the server needs
+one fresh authorization: the refusal prints the new fingerprint. There is no path
+on which a declaration using `timeout` keeps loading. Only a declaration made by
+the embedding program through the Go API may still set `Timeout`, bounded to
+the same 0–3600 s, and a non-zero value is covered by the fingerprint.
+
 **Where authorizations live:**
 
 | Location | Notes |
@@ -761,6 +777,31 @@ authorize it by adding that fingerprint to <trust file path>, as {"authorized":[
 or by listing it in MANVI_MCP_TRUST. Read the command above before you do: authorizing it lets that repository run it with your account's privileges.
 ```
 
+**Containment is opt-in.** A declaration with no `sandbox` block starts exactly
+as before, whatever its origin. A declaration may add one to run its server under
+the OS sandbox (Seatbelt on macOS, bubblewrap on Linux) or in a container:
+
+```json
+{"mcpServers": {"docs": {"command": "node", "args": ["server.js"],
+  "sandbox": {"posture": "contained", "egress": {"mode": "deny_all"},
+              "writable_roots": ["build-cache"]}}}}
+```
+
+| Field | Meaning |
+|---|---|
+| `posture` | `contained` (OS sandbox; the default when the block is present) or `container`. Containment never weakens: a process that is itself contained cannot start a less-isolated server. |
+| `egress` | `mode`: `deny_all` (the default), `allowlist` with `allowed_domains` (through a local enforcing proxy), or `open`. |
+| `writable_roots` | Directories writable besides the server's working directory. In a workspace declaration each must lie inside the repository once symbolic links are followed, checked at load and again at launch. |
+| `image` | Required for `container` posture: digest-pinned (`NAME@sha256:...`) or already present locally. No default image is pulled. |
+| `runtime`, `limits` | Container runtime and memory/CPU/PID ceilings. |
+
+A **workspace** declaration may not set `egress.inject_credential_origins`,
+`allow_devcontainer` or `break_glass_devcontainer`: each is refused at load.
+The block is covered by the fingerprint, so any change to it needs authorizing
+again, and the refusal prints the requested posture, egress mode, allowed domains
+and writable roots under `sandbox:` next to the command. Containment is not
+available on Windows (`posture: contained` fails closed there).
+
 ---
 
 ## Repository Auto-Preparation Lifecycle
@@ -768,7 +809,7 @@ or by listing it in MANVI_MCP_TRUST. Read the command above before you do: autho
 <!-- BEGIN GENERATED: repo-auto-preparation -->
 Commands that keep state prepare the repository in which they run, so there is no separate init step: the bare `manvi` face, `tui`, `lease list|acquire|release`, `allow`, `tool`, `watch`, `run`, `reflect`, `map build|rebuild`, and `acp`.
 
-Every other command leaves the working tree exactly as it found it: `doctor`, `gusset-check`, `flags`, `check`, `tools`, `providers`, `account`, `agents`, `budget`, `tiers`, `local`, `use`/`global`, `pull`, `push`, `issues`, `map status`, `probe`, `serve`, `logo`, `logs`, `version`, `help`, `<command> --help`, an unknown command, and a missing or unknown subcommand. An agent can probe a checkout with any of them without dirtying it.
+Every other command leaves the working tree exactly as it found it: `doctor`, `gusset-check`, `flags`, `check`, `tools`, `providers`, `account`, `agents`, `budget`, `tiers`, `local`, `use`/`global`, `pull`, `push`, `issues`, `map status`, `probe`, `serve`, `logo`, `logs`, `sandbox`, `version`, `help`, `<command> --help`, an unknown command, and a missing or unknown subcommand. An agent can probe a checkout with any of them without dirtying it.
 <!-- END GENERATED: repo-auto-preparation -->
 
 | Step | Behavior |
