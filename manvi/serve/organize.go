@@ -125,7 +125,7 @@ type OrganizeResult struct {
 // items.list and items.get only.
 func Organize(ctx context.Context, board SuggestStore, raw json.RawMessage) (OrganizeResult, error) {
 	var params OrganizeParams
-	if err := decodeStrict(raw, &params); err != nil {
+	if err := decodeOptionalWireParams(raw, &params); err != nil {
 		return OrganizeResult{}, &store.WorkbenchError{Code: "invalid_input", Message: err.Error()}
 	}
 	if len(params.RequestID) > 128 || len(params.RepositoryID) > 128 {

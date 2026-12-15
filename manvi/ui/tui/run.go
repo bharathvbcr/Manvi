@@ -1056,28 +1056,30 @@ func (r *Runner) runEffect(ctx context.Context, e Effect) {
 		r.editors.Add(1)
 		go func() {
 			defer r.editors.Done()
-			if r.cfg.PauseInterrupt != nil {
-				if resume := r.cfg.PauseInterrupt(); resume != nil {
-					defer resume()
-				}
-			}
 			var edited string
-			runErr := r.term.RunExternal(func() error {
-				var err error
-				edited, err = editInExternalEditor(t.Initial, os.Getenv, func(name string, args ...string) error {
-					cmd := exec.CommandContext(ctx, name, args...) //nolint:gosec // resolved via trusted resolveExternalEditor
-					cmd.Env = childenv.Inherit()
-					cmd.Stdin = r.cfg.In
-					cmd.Stdout = r.cfg.Out
-					if stderr := r.realStderr(); stderr != nil {
-						cmd.Stderr = stderr
-					} else {
-						cmd.Stderr = os.Stderr
+			runErr := func() error {
+				if r.cfg.PauseInterrupt != nil {
+					if resume := r.cfg.PauseInterrupt(); resume != nil {
+						defer resume()
 					}
-					return cmd.Run()
+				}
+				return r.term.RunExternal(func() error {
+					var err error
+					edited, err = editInExternalEditor(t.Initial, os.Getenv, func(name string, args ...string) error {
+						cmd := exec.CommandContext(ctx, name, args...) //nolint:gosec // resolved via trusted resolveExternalEditor
+						cmd.Env = childenv.Inherit()
+						cmd.Stdin = r.cfg.In
+						cmd.Stdout = r.cfg.Out
+						if stderr := r.realStderr(); stderr != nil {
+							cmd.Stderr = stderr
+						} else {
+							cmd.Stderr = os.Stderr
+						}
+						return cmd.Run()
+					})
+					return err
 				})
-				return err
-			})
+			}()
 			r.post(actionEditorDone{
 				SessionID: t.SessionID,
 				Initial:   t.Initial,

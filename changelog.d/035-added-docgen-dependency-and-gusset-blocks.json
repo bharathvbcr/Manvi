@@ -1,0 +1,8 @@
+{
+  "kind": "added",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "Standard-library Go documentation generator `manvi/cmd/docgen` (`--check` / `--fix`) renders deterministic direct-dependency and Gusset linking blocks from `manvi/go.mod`, `verify.sh` and Go policy metadata into `README.md`, `CONTRIBUTING.md`, `docs/ARCHITECTURE.md` and `docs/04-visual-architecture-guide.html`; `docs/TRADE_OFFS.md`, `docs/PHILOSOPHY.md` and `docs/COMPONENTS_AND_HARNESS.md` now describe Go `fnmatch` as the only production policy matcher; `verify.sh` runs `docgen` in the `checks` leg (with `--fix` support), and `TestDocsContainNoStaleGussetPolicyClaims` in `manvi/internal/contract` guards free-form prose against retired Gusset policy claims.",
+  "pr": 452
+}

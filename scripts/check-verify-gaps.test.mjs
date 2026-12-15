@@ -109,7 +109,7 @@ test("the macos verdict CI produced is fully expected", () => {
     // Since 2026-12-02 (credential fd v1, bca2a7db and 100aba95): the two
     // re-exec helpers skip when the suite reaches them directly.
     "github.com/bharathvbcr/Manvi/manvi/cmd/manvi.TestCredentialFDMainHelper",
-    "github.com/bharathvbcr/Manvi/manvi/cmd/anthropic-account.TestExecCredentialFDRealExecHelper",
+    "github.com/bharathvbcr/Manvi/manvi/anthropicaccount.TestExecCredentialFDRealExecHelper",
   ];
   const log = [
     "PASS with gates that did not run:",

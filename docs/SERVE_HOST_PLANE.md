@@ -13,6 +13,12 @@
 - **Zero Cgo / Cross-Language Boundary**: Non-Go host applications (TypeScript/Node, Rust, Python, Kotlin, C#) integrate directly without C shared libraries (`.so`/`.dylib`/`.dll`) or FFI overhead.
 - **Graceful Shutdown**: The server handles `SIGINT`, `SIGTERM`, and clean `EOF` on `stdin` without writing truncated lines.
 - **Line Cap**: A request line past 8 MiB is refused with `E_TOO_LARGE` — correlated by id where one can be recovered from the line's head — and the session **continues**; other in-flight calls are unaffected.
+- **Forward Compatibility (Protocol 1)**: Responses always ignore unknown fields, and requests ignore unknown additive fields by default on all non-security v1 operations while still enforcing valid UTF-8, single JSON object framing, no duplicate keys, no trailing data, and per-operation byte caps. Narrow security-sensitive surfaces fail closed on unknown fields so a policy or harness widening is never silently dropped:
+  - `harness.resolve` (top-level params and nested `spec`) rejects unknown fields with `E_BAD_REQUEST`.
+  - The nested `harness` object in `work.runs.managed.prepare` rejects unknown fields with `E_BAD_REQUEST` (while the top-level `work.runs.managed.prepare` object remains lenient).
+  - `work.review.pr` rejects unknown fields with `E_BAD_REQUEST`.
+  - Deprecated `--legacy-workbench-crud` `dc-store` passthrough operations reject unknown fields with `invalid_input` in `dc-store`.
+  - `hello.strict_ops` advertises the exact list of served operations that reject unknown top-level request fields (populated directly from the router's registered metadata), and `contracts/serve.ops.schema.json` publishes the per-operation `unknown_request_fields` map (`"ignore"` or `"reject"`). When `strict_ops` is absent from an older v1 binary, hosts must treat strictness as unknown rather than assuming no strict operations exist.
 
 ```bash
 # Launch the host plane server
@@ -37,6 +43,8 @@ manvi serve --listen /absolute/private-dir/serve.sock [--idle-exit 5m] [--workbe
 | `chat.prepare` | Computes token budgets, applies self-calibration, and plans one-way compaction. |
 | `chat.settle` | Parses completed model responses: reclassifies `<think>` tags, recovers tool calls, and handles truncations. |
 | `chat.forget` | Explicitly drops a conversation's compaction and calibration ledger. |
+| `host.resources.status` | Returns the embedded host resource steward's cached CPU load, available memory, swap usage, free disk space, current pressure tier (`clear`, `elevated`, `severe`), per-sensor readings, and any missing-sensor names inline without blocking the read loop. |
+| `host.resources.directives` | Returns the embedded host resource steward's active tier, directive codes (`throttle_concurrency`, `pause_new_launches`), concurrency guidance hint, and whether new managed/Mavi launches are currently paused inline. |
 | `harness.resolve` (optional) | Resolves a harness spec (`repo`, `named` or `inline`) into sections, roles, a bounded skills listing and a digest for the host to compose into its own `System`. Listed in `hello.ops` only when served; a host that does not see it runs with no harness. See [Host harness](#host-harness). |
 | `serve.status` / `serve.stop_all` / `serve.takeover` (optional, socket mode only) | Registered only by `manvi serve --listen`, so a stdio server's `hello.ops` is unchanged. `serve.status` reports the server's `owner_id` (`manvi-{pid}-{nanos}-{token}`), its pid, whether the asking connection is the controller, the live managed jobs and the idle period; `serve.stop_all {wait_ms?}` cancels every live managed job and says which ended and which are still ending; `serve.takeover` replaces the controlling client. See [Socket-served mode](#socket-served-mode-manvi-serve---listen). |
 | `work.scan.gaps` / `work.scan.get` / `work.scan.cancel` (with `work.*`) | `work.scan.gaps {repo_root, since?, max_proposals?}` claims a no-model repository gap scan and answers at once with a `scan_id`; `work.scan.get {scan_id}` reads its `coverage`, `complete` flag and `proposals` (each with a `fingerprint`, a `new`/`known`/`attached` status and, for dead code, both signals); `work.scan.cancel` stops it. `repo_root` must be absolute, free of symlinks and the top of a git work tree, else `E_BAD_ROOT`; an unbuilt or degraded DevMap index is refused with `E_DEPENDENCY` naming `devmap status`. The scan never writes the board: the host files a proposal with its `scan:<fp>` label and the `manvi-scan:` description line. Later scans dedupe on the label alone, because item cards omit descriptions; the description line is a trace for people and is not read back. Only open cards hold a finding (`archived:false` and not Done), so a finished or archived card does not silence a gap that has come back. `work.scan.cancel` frees the root at once: a `work.scan.gaps` for it afterwards starts a new scan, while the cancelled one, if still unwinding, keeps counting against the limit of two concurrent scans (`E_BUSY`, retryable). The claim is in-process (it does not survive a sidecar restart). |
@@ -114,6 +122,14 @@ manvi serve --listen /absolute/private-dir/serve.sock [--idle-exit 5m] [--workbe
         "deadline_ms": 0,
         "lane": "inline"
       },
+      "host.resources.directives": {
+        "deadline_ms": 0,
+        "lane": "inline"
+      },
+      "host.resources.status": {
+        "deadline_ms": 0,
+        "lane": "inline"
+      },
       "local.scan": {
         "deadline_ms": 45000,
         "lane": "local"
@@ -143,6 +159,8 @@ manvi serve --listen /absolute/private-dir/serve.sock [--idle-exit 5m] [--workbe
       "governance.status",
       "harness.resolve",
       "hello",
+      "host.resources.directives",
+      "host.resources.status",
       "local.scan",
       "policy.bundle.verify_and_apply",
       "policy.check.command",
@@ -151,6 +169,9 @@ manvi serve --listen /absolute/private-dir/serve.sock [--idle-exit 5m] [--workbe
     ],
     "posture": "host",
     "protocol": 1,
+    "strict_ops": [
+      "harness.resolve"
+    ],
     "withheld_provider_env": [
       "ANTHROPIC_API_KEY",
       "ANTHROPIC_API_KEY_FALLBACK",
@@ -203,6 +224,7 @@ manvi serve --listen /absolute/private-dir/serve.sock [--idle-exit 5m] [--workbe
 | `ops` | `string[]` | yes | nullable |
 | `posture` | `string` | yes | enum: `devcouncil`, `host` |
 | `protocol` | `integer` | yes | — |
+| `strict_ops` | `string[]` | no | omitempty; nullable |
 | `withheld_provider_env` | `string[]` | yes | nullable |
 | `withholds_provider_credentials` | `boolean` | yes | — |
 
@@ -598,8 +620,11 @@ A spec only adds text and narrows roles. It is decoded strictly (exact lowercase
 duplicates, no unknown field) and validated like a repository spec, so a `write_exceptions`,
 flag, tier, posture, MCP, verify or fetch field, or a section named like one the prompt owns, is
 refused with `E_HARNESS_REFUSED` and every problem is listed. Params this build does not know
-are refused for the same reason: a widening a host believes was applied must not be dropped.
-`E_HARNESS_NOT_FOUND` says no such spec exists.
+on `harness.resolve` — and on the nested `harness` object in `work.runs.managed.prepare` — are
+refused with `E_BAD_REQUEST` for the same reason: a widening a host believes was applied must
+not be dropped. `harness.resolve` is advertised in `hello.strict_ops` (and marked `"reject"` in
+`contracts/serve.ops.schema.json`), while the top-level `work.runs.managed.prepare` object
+remains lenient under protocol 1. `E_HARNESS_NOT_FOUND` says no such spec exists.
 
 Bounds, as enforced: a spec document, inline or read from a repository file, is at most
 256 KiB (`harness.MaxSpecBytes`); the request line carrying it is at most 8 MiB (the serve line

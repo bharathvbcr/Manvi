@@ -195,7 +195,7 @@ var suggestNow = time.Now
 // Suggest ranks the open board and returns the best few with their reasons.
 func Suggest(ctx context.Context, board SuggestStore, raw json.RawMessage) (SuggestResult, error) {
 	var params SuggestParams
-	if err := decodeStrict(raw, &params); err != nil {
+	if err := decodeOptionalWireParams(raw, &params); err != nil {
 		return SuggestResult{}, &store.WorkbenchError{Code: "invalid_input", Message: err.Error()}
 	}
 	if len(params.RequestID) > 128 || len(params.RepositoryID) > 128 {

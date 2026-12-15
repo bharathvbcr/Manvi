@@ -71,8 +71,15 @@ type Deps struct {
 	// temp/state directory permitted for writes under ContainmentWorkspace.
 	// When empty, Linux bwrap uses an ephemeral --tmpfs /tmp.
 	ExecContainmentTmpDir string
-	Store                 *store.Client
-	Gate                  *gate.Gate
+	// ForgeRouteBin overrides the path to the optional `forge-route` Mac-side
+	// offload router binary. When empty, execCommand reads MANVI_FORGE_ROUTE_BIN;
+	// PATH is never searched. Offload is strictly opt-in: nothing is sent to
+	// forge-route unless MANVI_FORGE_OFFLOAD is set true, and the path must be
+	// absolute and outside Root. Otherwise the command runs locally under
+	// containment.
+	ForgeRouteBin string
+	Store         *store.Client
+	Gate          *gate.Gate
 	// Root is the repository the tools read and write inside.
 	Root string
 	// LeaseTTL is how long a checkout lasts before it must be renewed.

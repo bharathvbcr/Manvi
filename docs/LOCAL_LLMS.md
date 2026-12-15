@@ -128,7 +128,7 @@ Local server inference throughput relies heavily on prompt-prefix KV cache reuse
 MANVI records one-way compactions in the session log and projects them deterministically so that the token prefix **only ever grows**, reducing step latency to **1.5s warm**.
 
 ### 5. Self-Calibrating Token Budget
-Token estimators can diverge from model tokenizers (e.g. ~25% high on Qwen, up to 58% on structured JSON tool outputs). MANVI reads the exact `prompt_tokens` returned by the server on each response and self-calibrates its estimation over successive steps. Tool schemas are explicitly budgeted (measured ~1,755 tokens on the earlier 44-tool surface; scales with the current 51-tool surface).
+Token estimators can diverge from model tokenizers (e.g. ~25% high on Qwen, up to 58% on structured JSON tool outputs). MANVI reads the exact `prompt_tokens` returned by the server on each response and self-calibrates its estimation over successive steps. Tool schemas are explicitly budgeted (measured ~1,755 tokens on the earlier 44-tool surface; scales with the current 58-tool surface).
 
 ### 6. Server Telemetry Ingestion
 MANVI parses `prompt_tokens_details.cached_tokens` and server `timings` blocks from SSE streams, tracking prefix cache hit ratios and generation tokens/second directly on `llm.Usage`.
@@ -151,10 +151,10 @@ Local servers frequently enforce output token caps (e.g. MLX defaults to 2048). 
 The delay between streamed tokens is bounded separately from overall turn timeout (`llm.local.stall_timeout`, default `5m`). If a local server emits one token and freezes due to GPU lockups, the turn fails fast with actionable diagnostics rather than hanging indefinitely.
 
 ### 11. Model-Aware Prompting
-Local open-weight models receive explicit environment descriptions, tool contracts, and stopping conditions that larger frontier models infer automatically. The `llm.local.core_tools_only` flag allows restricting the offered tools to a minimal subset for smaller parameter models.
+Local open-weight models receive explicit environment descriptions, tool contracts, and stopping conditions that larger frontier models infer automatically. The `llm.local.tool_surface` flag (`full`, `dynamic`, or `core_only`; replacing the deprecated `llm.local.core_tools_only` and `llm.local.dynamic_tools` booleans) allows restricting the offered tools to a minimal subset (`core_only`) or loading extended tools on demand (`dynamic`) for smaller parameter models.
 
-### 12. Bounded Concurrency & Loopback Transport
-Sub-agent concurrency is clamped to 2 for `local` providers to prevent GPU/Unified Memory starvation. Loopback connections bypass proxy lookups and decompression overhead.
+### 12. Local Delegation Guard & Loopback Transport
+When the default provider is `local`, `agents.max_spawn_depth` is forced to `0` so a local session delegates nothing and never contends with child models for one device's weights and memory. When a frontier parent explicitly places sub-agents on `local`, pool concurrency is narrowed automatically. Loopback connections bypass proxy lookups and decompression overhead.
 
 ### 13. Fail-Closed Actionable Diagnostics
 Connection refusals, missing models, and context overflows produce specific error messages with remediation commands rather than generic network timeouts.

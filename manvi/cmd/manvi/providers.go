@@ -829,8 +829,8 @@ func activeProviderLine(reg *flags.Registry, th tui.Theme) render.Line {
 
 // anthropicAccountsHint returns a hint when anthropic has no API key in the
 // environment but ~/.anthropic-accounts exists on this machine — the common
-// case when ~/.local/bin/manvi is invoked directly rather than through the
-// shell wrapper or anthropic-account exec.
+// case when ~/.local/bin/manvi is invoked directly rather than through
+// `manvi account exec` or the standalone `anthropic-account`.
 func anthropicAccountsHint() string {
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
@@ -841,7 +841,7 @@ func anthropicAccountsHint() string {
 	if err != nil || info.IsDir() {
 		return ""
 	}
-	return fmt.Sprintf("accounts found in %s; run via 'manvi' shell wrapper or 'anthropic-account exec -- manvi ...' to inject Keychain credentials", path)
+	return fmt.Sprintf("accounts found in %s; run via 'manvi account exec -- manvi ...' (or 'anthropic-account exec -- manvi ...') to inject Keychain credentials", path)
 }
 
 // stateNotSet is a provider whose credential is simply absent: not a fault,

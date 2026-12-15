@@ -659,8 +659,9 @@ func (a *Adapter) buildRequest(req llm.Request) (*wireRequest, error) {
 }
 
 // emptyErrorResultText stands in for the content of an error tool_result that
-// has none.
-const emptyErrorResultText = "(no output)"
+// has none. It aliases transport.EmptyToolErrorText rather than keeping a
+// second copy of the same literal.
+const emptyErrorResultText = transport.EmptyToolErrorText
 
 // toWireMessage converts one neutral message. keep is false for an assistant
 // message that has nothing left to send once its empty text blocks are dropped.

@@ -3,11 +3,14 @@ package devcouncil
 import (
 	"io/fs"
 	"os"
+	"path"
 	"regexp"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcverify"
 )
 
 // pinnedDevCouncil is the archive go.mod's replace directive points at, seen
@@ -216,10 +219,13 @@ func TestAdvB29ResidueDevCouncilTableRowsAreArithmeticallyRight(t *testing.T) {
 }
 
 // Attack 2: which code reaches DevCouncil's Client (step+60s) instead of
-// rigorClient. Nothing under manvi/ may import dc/dcverify, or a caller could
-// get the shorter deadline and be killed mid-sequence.
+// rigorClient. Only Manvi's adapter package (devcouncil/rigor.go among
+// non-test files, plus devcouncil/*_test.go) may import dc/dcverify, and
+// devcouncil/rigor.go must wire TimeoutFunc through rigorClient.deadline and
+// Runner through runProc + childenv.Inherit so no caller can get the shorter
+// deadline or bypass the scrubbed process-group runner.
 func TestAdvB29ResidueNoCallerReachesDevCouncilDcverifyClient(t *testing.T) {
-	var hits []string
+	var badImports []string
 	tree := os.DirFS("..")
 	err := fs.WalkDir(tree, ".", func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -232,16 +238,30 @@ func TestAdvB29ResidueNoCallerReachesDevCouncilDcverifyClient(t *testing.T) {
 		if rerr != nil {
 			return rerr
 		}
-		if strings.Contains(string(raw), "go_orchestrator/dc/dcverify\"") {
-			hits = append(hits, p)
+		if !strings.Contains(string(raw), "go_orchestrator/dc/dcverify\"") {
+			return nil
+		}
+		inAdapterPkg := path.Dir(p) == "devcouncil"
+		allowed := inAdapterPkg && (p == "devcouncil/rigor.go" || strings.HasSuffix(p, "_test.go"))
+		if !allowed {
+			badImports = append(badImports, p)
 		}
 		return nil
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(hits) != 0 {
-		t.Errorf("these files import DevCouncil's dcverify client and bypass rigorClient.deadline: %v", hits)
+	if len(badImports) != 0 {
+		t.Errorf("these files import DevCouncil's dcverify client outside Manvi's adapter and bypass rigorClient.deadline: %v", badImports)
+	}
+	adapterSrc, err := fs.ReadFile(tree, "devcouncil/rigor.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"cl.TimeoutFunc =", "c.deadline(", "cl.Runner =", "runProc(", "childenv.Inherit()"} {
+		if !strings.Contains(string(adapterSrc), want) {
+			t.Errorf("devcouncil/rigor.go must wire %q on dcverify.Client", want)
+		}
 	}
 }
 
@@ -280,7 +300,7 @@ func TestAdvB29ResidueGapsFromWordingMatchesDevCouncilForEveryGate(t *testing.T)
 	}
 	for _, tc := range cases {
 		t.Run(tc.gate, func(t *testing.T) {
-			_, actions := gapsFrom("T", &rigorResult{Findings: []Finding{
+			_, actions := gapsFrom("T", &dcverify.Result{Findings: []Finding{
 				{Gate: tc.gate, Severity: "blocking", Path: path, Line: 7, Message: "dc-verify says so", Evidence: "e"},
 			}})
 			if len(actions) != 1 || actions[0].Action != tc.want {
@@ -293,7 +313,7 @@ func TestAdvB29ResidueGapsFromWordingMatchesDevCouncilForEveryGate(t *testing.T)
 // Attack 5b: DevCouncil names "the affected file" when a finding has no path.
 func TestAdvB29ResidueGapsFromEmptyPathUsesAffectedFile(t *testing.T) {
 	for _, gate := range []string{"runner_hijack", "lean_tcb"} {
-		_, actions := gapsFrom("T", &rigorResult{Findings: []Finding{{Gate: gate, Severity: "blocking", Path: "", Line: 0}}})
+		_, actions := gapsFrom("T", &dcverify.Result{Findings: []Finding{{Gate: gate, Severity: "blocking", Path: "", Line: 0}}})
 		if len(actions) != 1 || !strings.Contains(actions[0].Action, "the affected file") {
 			t.Errorf("gate %s with empty path: %q does not say \"the affected file\" as next_actions.go does", gate, firstAction(actions))
 		}

@@ -1,10 +1,13 @@
 //go:build unix
 
-package main
+package anthropicaccount
 
 import (
 	"errors"
 	"os"
+	"strconv"
+	"strings"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 
@@ -16,11 +19,11 @@ import (
 // has to survive until syscall.Exec replaces this process.
 var inheritedPipe *os.File
 
-// inheritablePipe writes payload into a new pipe, closes the write end, and
+// InheritablePipe writes payload into a new pipe, closes the write end, and
 // leaves the read end open across exec, returning its descriptor number. The
 // payload is written before any child exists, so it must fit the pipe buffer;
 // a larger one is refused rather than left to block.
-func inheritablePipe(payload []byte) (int, error) {
+func InheritablePipe(payload []byte) (int, error) {
 	// credential fd v1 caps the payload at 16 KiB, which fits the smallest
 	// pipe buffer this runs on (macOS and the BSDs 16 KiB, Linux 64 KiB).
 	if len(payload) > credentials.MaxCredentialFDPayload {
@@ -51,4 +54,37 @@ func inheritablePipe(payload []byte) (int, error) {
 	}
 	inheritedPipe = r
 	return fd, nil
+}
+
+// ReleaseInheritablePipe closes the read end InheritablePipe left open for
+// exec, when the exec it was made for did not happen. The key is still in the
+// pipe buffer until then, readable by anything in this process holding the
+// number. A descriptor other than the one InheritablePipe made is left alone.
+func ReleaseInheritablePipe(fd int) {
+	if inheritedPipe == nil || int(inheritedPipe.Fd()) != fd {
+		return
+	}
+	_ = inheritedPipe.Close()
+	inheritedPipe = nil
+}
+
+// SealInheritedCredentialFD marks the descriptor named by an inherited
+// MANVI_CREDENTIAL_FD close-on-exec. That descriptor carries a key a host gave
+// this process; the launcher strips the variable from CMD's environment, and
+// this stops CMD inheriting the descriptor without the name. A value that does
+// not name an open descriptor above the standard streams has nothing to seal.
+func SealInheritedCredentialFD(value string) {
+	fd, err := strconv.Atoi(strings.TrimSpace(value))
+	if err != nil || fd < 3 {
+		return
+	}
+	if _, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0); err != nil {
+		return
+	}
+	syscall.CloseOnExec(fd)
+}
+
+func execProcess(path string, argv, env []string) error {
+	// #nosec G204 -- exec intentionally replaces this process with the operator-specified command.
+	return syscall.Exec(path, argv, env)
 }

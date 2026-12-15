@@ -33,8 +33,8 @@ A full source build requires:
 ### The Zero-Cgo Guarantee
 
 **"No cgo" was a property of the shipped Go binary; since 2026-09-28 it has one exception.**
-- The shipped binary links the Gusset umbrella archive, whose engine makes every policy pattern decision. Linux releases are still a single static artifact (musl); cross-compilation is traded for a native build per target, each of which runs `gusset-check` before upload.
-- `CGO_ENABLED=0` still builds, is still gated in `verify.sh`, and decides with Go's fnmatch.
+- macOS and Linux release binaries link the Gusset umbrella archive for the `manvi gusset-check` boundary self-test. Linux releases are still a single static artifact (musl); cross-compilation is traded for a native build per target, each of which runs `gusset-check` before upload.
+- Policy pattern matching itself runs in Go's `fnmatch` on every platform — in both cgo release binaries and `CGO_ENABLED=0` builds (including Windows). `CGO_ENABLED=0` still builds, is still gated in `verify.sh`, and omits only the Gusset archive (`manvi gusset-check` returns `ErrNotLinked`).
 - The process boundary is what preserves this property: Rust pays the C compilation cost once, at build time, on its side of the process boundary.
 
 ### Runtime Asymmetry

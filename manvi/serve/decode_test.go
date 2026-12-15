@@ -123,7 +123,6 @@ func TestAllWireOperationsIgnoreUnknownFields(t *testing.T) {
 		{ID: "policy_file", Op: OpPolicyCheckFile, Params: json.RawMessage(`{"root":` + quote(root) + `,"path":"a.go","op":"write","unknown_additive":true}`)},
 		{ID: "policy_cmd", Op: OpPolicyCheckCommand, Params: json.RawMessage(`{"root":` + quote(root) + `,"command":"go test ./...","unknown_additive":true}`)},
 		{ID: "chat_forget", Op: OpChatForget, Params: json.RawMessage(`{"session_id":"s1","unknown_additive":true}`)},
-		{ID: "harness_resolve", Op: OpHarnessResolve, Params: json.RawMessage(`{"session_id":"s1","provider":"local","spec":{"kind":"named","name":"registered","unknown_nested":1},"unknown_additive":true}`)},
 		{ID: "serve_status", Op: OpServeStatus, Params: json.RawMessage(`{"unknown_additive":true}`)},
 		{ID: "serve_stop_all", Op: OpServeStopAll, Params: json.RawMessage(`{"wait_ms":10,"unknown_additive":true}`)},
 		{ID: "serve_takeover", Op: OpServeTakeover, Params: json.RawMessage(`{"unknown_additive":true}`)},
@@ -134,6 +133,16 @@ func TestAllWireOperationsIgnoreUnknownFields(t *testing.T) {
 		if !resp.OK {
 			t.Errorf("op %s rejected request with unknown field: %+v", resp.ID, resp.Error)
 		}
+	}
+
+	// Declared strict security-widening harness surface must fail closed on unknown fields.
+	strictResp := roundTrip(t, opts, Request{
+		ID:     "harness_resolve_strict",
+		Op:     OpHarnessResolve,
+		Params: json.RawMessage(`{"session_id":"s1","provider":"local","spec":{"kind":"named","name":"registered","unknown_nested":1},"unknown_additive":true}`),
+	})[0]
+	if strictResp.OK || strictResp.Error == nil || strictResp.Error.Code != ErrBadRequest {
+		t.Errorf("harness.resolve accepted unknown field: %+v", strictResp)
 	}
 
 	// Non-wire untrusted model output decoders must remain strict.

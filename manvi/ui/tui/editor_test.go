@@ -581,8 +581,11 @@ func TestEffectExternalEditorPauseInterruptLifecycle(t *testing.T) {
 		defer func() { _ = f.Close() }()
 
 		app, _ := newTestApp()
-		app.AddSession("s1", "session 1")
-		r := &Runner{
+		if app.AddSession("s1", "session 1") == nil {
+			t.Fatal("AddSession returned nil")
+		}
+		var r *Runner
+		r = &Runner{
 			cfg: Config{
 				In:  f,
 				Out: f,
@@ -595,6 +598,12 @@ func TestEffectExternalEditorPauseInterruptLifecycle(t *testing.T) {
 					return func() {
 						if _, statErr := os.Stat(marker); statErr == nil {
 							events = append(events, "editor-ran")
+						}
+						// Interrupt cancellation must be re-armed before the
+						// completion is posted: once the loop sees
+						// actionEditorDone the user may press Ctrl-C again.
+						if len(r.actions) > 0 {
+							events = append(events, "done-posted-before-resume")
 						}
 						events = append(events, "resume")
 					}

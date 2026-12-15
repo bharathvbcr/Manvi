@@ -371,7 +371,11 @@ func TestTier3EvictsOlderExchangesDurablyAndReplaysIdentically(t *testing.T) {
 	}
 
 	// Send via step to confirm the wire request matches RestoreLog + DeriveMessages.
-	if _, err := loop.step(context.Background(), compacted); err != nil {
+	prep, err := loop.prepareHistory(compacted)
+	if err != nil {
+		t.Fatalf("prepareHistory failed: %v", err)
+	}
+	if _, err := loop.step(context.Background(), prep); err != nil {
 		t.Fatalf("step failed: %v", err)
 	}
 	restored, err := session.RestoreLog(log.Events())

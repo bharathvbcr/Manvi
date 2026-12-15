@@ -75,7 +75,7 @@ that needed MANVI to run would stop being a building block.
 | **Ships** | Standalone binaries and crates, one contract each | One self-contained Go binary (macOS/Linux releases link Gusset via cgo, static via musl on Linux; Windows builds `CGO_ENABLED=0` without Gusset), plus `manvi serve` | Desktop app that vendors selected crates and runs `manvi serve` |
 | **Owns** | Code intelligence, task/lease state, verification, search — and the planning council as it lands | Turn loop, provider seam, policy ladder, grants, session log, TUI, tool suite | Git UI, ledger, worktrees, and the surfaces that present Manvi/DevCouncil results |
 | **Consumed by** | MANVI, Waylode, and anything else that speaks JSON on stdio or links a crate | IDEs, editors, host applications, CI | Operators of the desktop app |
-| **Depends on** | Nothing in MANVI | DevCouncil's pure-Go `backend/go_orchestrator` module (`policy`, `gate`, `grants`, `flags`, `repomap`, `dc/*` clients), the Gusset policy archive, and every Rust DevCouncil component over the JSON/stdio process boundary | Selected modules only — not the whole suite |
+| **Depends on** | Nothing in MANVI | DevCouncil's pure-Go `backend/go_orchestrator` module (`policy`, `gate`, `grants`, `flags`, `fnmatch`, `repomap`, `dc/*` clients), the Gusset umbrella archive (on macOS/Linux releases for `manvi gusset-check`), and every Rust DevCouncil component over the JSON/stdio process boundary | Selected modules only — not the whole suite |
 
 That one-way dependency is what keeps the components reusable: a component that
 had to be told about the harness would be a harness feature wearing a
@@ -98,7 +98,9 @@ make a component consumable by an agent that is not MANVI.
    MANVI imports DevCouncil's pure-Go module
    (`github.com/bharathvbcr/DevCouncil/backend/go_orchestrator` — `policy`,
    `gate`, `grants`, `flags`, `repomap`, and the typed `dc/*` IPC clients) and
-   links the Gusset policy archive (statically on Linux), while reaching every
+   links the Gusset umbrella archive on macOS/Linux (statically on Linux) for
+   `manvi gusset-check`, while running all policy pattern matching in Go's
+   `fnmatch` and reaching every
    Rust DevCouncil component (`devmap`, `dcstore`, `dcverify`, `dcgrep`) strictly
    as JSON on stdio — one call per process, or a warm `serve`/`mcp` session
    answering many over one. MANVI never links Rust DevCouncil crates directly;
@@ -129,7 +131,7 @@ consumer be written once against the contract instead of against a build.
 MANVI's reason to exist is that a set of good components is not a thing you can
 run. Somebody has to drive a turn, decide whether a write is allowed, keep the
 model's view of history honest, and hand results back. That is the harness, and
-because it is a self-contained Go binary (macOS and Linux release binaries link the Gusset policy archive via cgo, statically via musl on Linux; only the Windows release binary and the `verify.sh` pure-Go check build with `CGO_ENABLED=0`) whose only external
+because it is a self-contained Go binary (macOS and Linux release binaries link the Gusset umbrella archive via cgo for `manvi gusset-check`, statically via musl on Linux; only the Windows release binary and the `verify.sh` pure-Go check build with `CGO_ENABLED=0`, while Go's `fnmatch` runs all policy pattern matching on every platform) whose only external
 contract is `fork`/`exec` plus line-delimited JSON, it embeds into other
 applications without dragging an interpreter, a shared library, or a package
 manager behind it.
@@ -349,16 +351,17 @@ grammars takes minutes; the Go module builds in seconds. A component that change
 weekly and does no heavy lifting belongs in Go even when Rust would work.
 
 **Constraint on the Go side: one archive.** Shipped macOS and Linux release builds link
-exactly one Rust staticlib via cgo, the Gusset umbrella, because policy matching
-runs on its dc-glob engine (amended 2026-09-28; previously every shipped build used
-`CGO_ENABLED=0`). Linux releases stay a single static binary by linking against
-musl; only the Windows release binary builds with `CGO_ENABLED=0` and no Gusset
-engine (see [`RELEASING.md`](RELEASING.md)). Cross-compilation is gone for cgo
-targets, so each target builds on its own runner. The Go module itself is still
-gated `CGO_ENABLED=0` in `verify.sh`. A Go component needing
-SQLite would therefore need a pure-Go driver, which is a large third-party
-dependency in a module that today has **zero**. That pushes anything touching the
-store to Rust, on dependency grounds rather than speed.
+exactly one Rust staticlib via cgo, the Gusset umbrella archive, for the
+`manvi gusset-check` boundary self-test (policy pattern matching itself moved
+back to Go's `fnmatch` on 2026-10-08 and runs in Go on every platform; no policy
+gate calls the Gusset engine). Linux releases stay a single static binary by
+linking against musl; the Windows release binary builds with `CGO_ENABLED=0` and
+no Gusset archive (see [`RELEASING.md`](RELEASING.md)). Cross-compilation is
+gone for cgo targets, so each target builds on its own runner. The Go module
+itself is still gated `CGO_ENABLED=0` in `verify.sh` with a strict dependency
+allowlist. A Go component needing SQLite would therefore need a pure-Go driver,
+which is a large third-party dependency outside that allowlist. That pushes
+anything touching the store to Rust, on dependency grounds rather than speed.
 
 ### Already ported — was the choice right?
 

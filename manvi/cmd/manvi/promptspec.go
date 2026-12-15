@@ -15,6 +15,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/agents"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/harness"
+	"github.com/bharathvbcr/Manvi/manvi/internal/clidocs"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
 	"github.com/bharathvbcr/Manvi/manvi/prompt"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
@@ -34,95 +35,31 @@ import (
 // spec file itself, which only the operator's selection brings into a prompt.
 
 // harnessSpecKey is the setting naming the spec a session runs with.
-const harnessSpecKey = "harness.spec"
+const harnessSpecKey = clidocs.HarnessSpecKey
 
-// harnessFlagDefs declares the spec selector: a string, human-only like the
-// tier keys, and not a safety flag. Empty selects no spec, which is the
-// behaviour of every release before this one.
+// harnessFlagDefs declares the Manvi-owned harness settings.
 func harnessFlagDefs() []flags.Def {
-	return append(webSearchFlagDefs(), []flags.Def{{
-		Key: harnessSpecKey, Kind: flags.KindString, Default: "", Mutable: flags.HumanOnly,
-		Description: "Name of the harness spec this session runs with: extra prompt sections, a skills " +
-			"selection, a lessons library, sub-agent roles, and an optional post-turn verification policy " +
-			"(bounce limits and declarative review skill), from a spec the process registered or " +
-			".devcouncil/harness/<name>.json. Empty runs none. A spec cannot set flags, tiers, posture, " +
-			"the verify command, fetch hosts or MCP servers, and cannot widen a role. Operator scope: " +
-			"never read from the repository's config.yaml.",
-	}, {
-		Key: execContainmentKey, Kind: flags.KindEnum, Default: execContainmentOff,
-		Values: []string{execContainmentOff, execContainmentSecrets, execContainmentWorkspace}, Mutable: flags.HumanOnly,
-		Description: "Whether devcouncil_exec_command and runVerifyCommand run under OS containment. " +
-			"secrets uses a macOS seatbelt profile (/usr/bin/sandbox-exec) denying access to the repository's " +
-			"secret files (DevCouncil's policy.SecretPathPatterns). workspace uses workspace-level OS containment " +
-			"(/usr/bin/sandbox-exec on macOS, /usr/bin/bwrap on Linux). Under harness.posture=strict when unset, " +
-			"defaults to secrets on darwin and workspace on linux; under dev and yolo defaults to off. " +
-			"Explicit values always win. When containment is enabled and the host launcher is unavailable, " +
-			"commands fail closed and never run uncontained. Operator scope: never read from the repository's config.yaml.",
-	}, {
-		Key: execContainmentAllowPathsKey, Kind: flags.KindString, Default: "", Mutable: flags.HumanOnly,
-		Description: "Comma-separated list of repository-relative paths (files or directories) exempted from " +
-			"secret-file denials under harness.exec_containment (for example a test fixture .env file). " +
-			"Paths outside the repository root are rejected. Operator scope: never read from the repository's config.yaml.",
-	}, {
-		Key: toolProfileKey, Kind: flags.KindEnum, Default: string(tools.ProfileMinimal),
-		Values:  []string{string(tools.ProfileMinimal), string(tools.ProfileStandard), string(tools.ProfileFull)},
-		Mutable: flags.HumanOnly,
-		Description: "Tool schema exposure profile for every provider: minimal starts in dynamic mode with " +
-			"bootstrap and discovery tools only; standard adds common everyday groups (git, nav) while " +
-			"keeping the rest on demand; full disables dynamic mode, exposes every tool up front, and " +
-			"omits discovery tools. Operator scope: never read from the repository's config.yaml.",
-	}, {
-		Key: toolIdleTurnsKey, Kind: flags.KindInt, Default: "6", Mutable: flags.HumanOnly,
-		Description: "Number of consecutive user turns an activated extended tool group may go unused before " +
-			"being evicted at the next turn boundary (0 disables idle eviction). Operator scope: never read " +
-			"from the repository's config.yaml.",
-	}, {
-		Key: coreToolsOnlyKey, Kind: flags.KindBool, Default: "false", Mutable: flags.HumanOnly,
-		Description: "Offer only the core tool set, whichever provider is in use: task lifecycle, sub-agent, " +
-			"artifact and other extended tools are left out of every request. Takes precedence over " +
-			"harness.dynamic_tools and llm.local.dynamic_tools: when enabled, dynamic on-demand tool loading " +
-			"and its discovery/activation tools are disabled. llm.local.core_tools_only does the " +
-			"same for the local provider alone; either one turns it on. Operator scope: never read from the " +
-			"repository's config.yaml.",
-	}, {
-		Key: dynamicToolsKey, Kind: flags.KindBool, Default: "false", Mutable: flags.HumanOnly,
-		Description: "Backward-compatible alias for harness.tool_profile: when harness.tool_profile is unset, " +
-			"true selects minimal (dynamic) and false selects full. llm.local.dynamic_tools acts as the " +
-			"local-provider alias. harness.core_tools_only (and llm.local.core_tools_only on the local provider) " +
-			"takes precedence over this setting and disables dynamic loading when enabled. " +
-			"Operator scope: never read from the repository's config.yaml.",
-	}, {
-		Key: batchToolKey, Kind: flags.KindEnum, Default: batchToolOn,
-		Values: []string{batchToolOn, batchToolOff}, Mutable: flags.HumanOnly,
-		Description: "Whether devcouncil_batch is offered. off removes the tool from every tool set and drops the " +
-			"prompt's line about it. Operator scope: never read from the repository's config.yaml.",
-	}, {
-		Key: bedrockRegionKey, Kind: flags.KindString, Default: "us-east-1", Mutable: flags.HumanOnly,
-		Description: "AWS region for Amazon Bedrock Runtime requests (for example us-east-1 or us-west-2).",
-	}, {
-		Key: bedrockModelKey, Kind: flags.KindString, Default: "anthropic.claude-3-7-sonnet-20250219-v1:0", Mutable: flags.HumanOnly,
-		Description: "Amazon Bedrock model ID or inference profile ID to invoke when llm.provider.default is bedrock.",
-	}}...)
+	return clidocs.HarnessFlagDefs()
 }
 
 const (
-	bedrockRegionKey = "llm.bedrock.region"
-	bedrockModelKey  = "llm.bedrock.model"
+	bedrockRegionKey = clidocs.BedrockRegionKey
+	bedrockModelKey  = clidocs.BedrockModelKey
 )
 
 // execContainmentKey names the switch for OS containment of shell and verify
 // commands; see devcouncil.Deps.ExecContainment.
-const execContainmentKey = "harness.exec_containment"
+const execContainmentKey = clidocs.ExecContainmentKey
 
 // execContainmentAllowPathsKey names the operator-scope allowlist of
 // repository-relative paths exempted from secret-file containment.
-const execContainmentAllowPathsKey = "harness.exec_containment_allow_paths"
+const execContainmentAllowPathsKey = clidocs.ExecContainmentAllowPathsKey
 
 // Values of execContainmentKey.
 const (
-	execContainmentOff       = "off"
-	execContainmentSecrets   = "secrets"
-	execContainmentWorkspace = "workspace"
+	execContainmentOff       = clidocs.ExecContainmentOff
+	execContainmentSecrets   = clidocs.ExecContainmentSecrets
+	execContainmentWorkspace = clidocs.ExecContainmentWorkspace
 )
 
 // isExecContainmentKey reports whether key is one of the operator-scope
