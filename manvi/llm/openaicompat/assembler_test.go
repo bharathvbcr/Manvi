@@ -290,6 +290,7 @@ func TestCallIDGeneratorSessionScopedAndFallback(t *testing.T) {
 		`<tool_call>{"name":"read_file","arguments":{"path":"c.go"}}</tool_call>`,
 		[]llm.ToolSchema{{Name: "read_file"}},
 		fbGen,
+		"",
 	)
 	if format != FallbackHermes || len(fbCalls) != 1 || fbCalls[0].ID != "call_fallback_sess_abc_t2_s1_1" {
 		t.Errorf("fallback call = format=%v calls=%+v", format, fbCalls)
