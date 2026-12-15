@@ -499,12 +499,10 @@ func (r *Registry) untrackedAmong(ctx context.Context, paths []string) ([]string
 // installed" are different facts, and collapsing them teaches an operator to
 // ignore the one that matters.
 func (r *Registry) runVerifyCommand(ctx context.Context, command string, report *PathReport) {
-	cmdCtx, cancel := context.WithTimeout(ctx, verifyCommandTimeout)
-	defer cancel()
-
 	// Acquire a PID-bound Mac host build lease outside containedShellArgv when
-	// the broker is active, queuing verify runs at "gate" priority.
-	releaseLease, leaseNote, leaseErr := r.acquireMacLease(cmdCtx, command, "gate", "manvi:verify")
+	// the broker is configured, queuing verify runs at "gate" priority with its
+	// own capped wait independent of verifyCommandTimeout.
+	releaseLease, leaseAcquired, leaseNote, leaseErr := r.acquireMacLease(ctx, command, "gate", "manvi:verify")
 	if leaseErr != nil {
 		report.Verdict = VerdictDegraded
 		report.Degraded = append(report.Degraded, fmt.Sprintf("acquiring Mac build lease failed (%v)", leaseErr))
@@ -515,6 +513,9 @@ func (r *Registry) runVerifyCommand(ctx context.Context, command string, report 
 	}
 	defer releaseLease()
 
+	cmdCtx, cancel := context.WithTimeout(ctx, verifyCommandTimeout)
+	defer cancel()
+
 	wrapped, err := r.containedShellArgv(cmdCtx, command)
 	if err != nil {
 		report.Verdict = VerdictDegraded
@@ -523,7 +524,7 @@ func (r *Registry) runVerifyCommand(ctx context.Context, command string, report 
 	}
 	defer func() { _ = wrapped.Close() }()
 
-	out, exit, timedOut, err := r.runContainedArgv(cmdCtx, r.deps.Root, wrapped.Argv, wrapped.ExtraFiles...)
+	out, exit, timedOut, err := runArgvWithEnv(cmdCtx, r.deps.Root, wrapped.Argv, sanitizedEnvFor(r.deps.Root, leaseAcquired), wrapped.ExtraFiles...)
 	switch {
 	case timedOut:
 		report.Verdict = VerdictDegraded

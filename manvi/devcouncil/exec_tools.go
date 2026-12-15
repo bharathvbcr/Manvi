@@ -101,17 +101,24 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 	if err != nil {
 		return unavailable("the ref snapshot taken before the command", err)
 	}
+	guardFinished := false
+	defer func() {
+		if !guardFinished {
+			_, _ = r.guardFinish(context.WithoutCancel(ctx), run, args.Command)
+		}
+	}()
 
-	cmdCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
-	defer cancel()
+	offloadCtx, cancelOffload := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancelOffload()
 
 	start := time.Now()
-	outText, exitCode, timedOut, runErr, offloaded := r.tryForgeOffload(cmdCtx, args.Command)
+	outText, exitCode, timedOut, runErr, offloaded := r.tryForgeOffload(offloadCtx, args.Command)
 	var leaseNotes []string
 	if !offloaded {
 		// Acquire a PID-bound Mac host build lease outside containedShellArgv
-		// (never inside the Seatbelt/bwrap sandbox) when the broker is active.
-		releaseLease, leaseNote, leaseErr := r.acquireMacLease(cmdCtx, args.Command, "adhoc", "manvi:exec")
+		// (never inside the Seatbelt/bwrap sandbox) using its own capped wait
+		// independent of the 5-minute command execution timeout.
+		releaseLease, leaseAcquired, leaseNote, leaseErr := r.acquireMacLease(ctx, args.Command, "adhoc", "manvi:exec")
 		if leaseErr != nil {
 			return tools.Errorf("acquiring Mac build lease: %v", leaseErr)
 		}
@@ -119,6 +126,9 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 			leaseNotes = append(leaseNotes, leaseNote)
 		}
 		defer releaseLease()
+
+		cmdCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+		defer cancel()
 
 		// Containment is built after the gate and before anything runs, and an
 		// argv that could not be contained is never run uncontained.
@@ -129,12 +139,13 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 		defer func() { _ = wrapped.Close() }()
 
 		start = time.Now()
-		outText, exitCode, timedOut, runErr = r.runContainedArgv(cmdCtx, r.deps.Root, wrapped.Argv, wrapped.ExtraFiles...)
+		outText, exitCode, timedOut, runErr = runArgvWithEnv(cmdCtx, r.deps.Root, wrapped.Argv, sanitizedEnvFor(r.deps.Root, leaseAcquired), wrapped.ExtraFiles...)
 	}
 	elapsed := time.Since(start)
 
 	res := r.commandResult(args.Command, decision, outText, exitCode, timedOut, runErr, elapsed)
 	// After the command however it ended, including a timeout or a failure.
+	guardFinished = true
 	violation, between := r.guardFinish(ctx, run, args.Command)
 	if violation != nil {
 		res = violation.withViolation(res)
@@ -194,14 +205,10 @@ func runShell(ctx context.Context, dir, command string) (string, int, bool, erro
 // runArgv is runShell for an argv the caller has already built, which is how a
 // contained command reaches the one child-process owner.
 func runArgv(ctx context.Context, dir string, argv []string, extraFiles ...*os.File) (string, int, bool, error) {
-	return runArgvWithEnv(ctx, dir, sanitizedEnv(dir), argv, extraFiles...)
+	return runArgvWithEnv(ctx, dir, argv, sanitizedEnv(dir), extraFiles...)
 }
 
-func (r *Registry) runContainedArgv(ctx context.Context, dir string, argv []string, extraFiles ...*os.File) (string, int, bool, error) {
-	return runArgvWithEnv(ctx, dir, sanitizedEnvFor(dir, r.macLeaseBrokerActive()), argv, extraFiles...)
-}
-
-func runArgvWithEnv(ctx context.Context, dir string, env, argv []string, extraFiles ...*os.File) (string, int, bool, error) {
+func runArgvWithEnv(ctx context.Context, dir string, argv, env []string, extraFiles ...*os.File) (string, int, bool, error) {
 	res := runProc(ctx, procSpec{
 		argv: argv, dir: dir, env: env,
 		extraFiles:  extraFiles,

@@ -86,17 +86,20 @@ func forgeRouteEnv(dir string) []string {
 
 func forgeRouteEnvFor(dir string, hostBrokerActive bool, brokerSock string) []string {
 	env := sanitizedEnvFor(dir, hostBrokerActive)
-	hasMacSock := false
+	brokerSock = strings.TrimSpace(brokerSock)
 	for _, name := range forgeRouteEnvAllowlist {
+		if brokerSock != "" && (name == "FORGE_MAC_LEASE_SOCK" || name == "MANVI_LEASE_SOCK") {
+			continue
+		}
 		if value, ok := os.LookupEnv(name); ok {
-			if name == "FORGE_MAC_LEASE_SOCK" {
-				hasMacSock = true
-			}
 			env = append(env, name+"="+value)
 		}
 	}
-	if brokerSock != "" && !hasMacSock {
-		env = append(env, "FORGE_MAC_LEASE_SOCK="+brokerSock)
+	if brokerSock != "" {
+		env = append(env,
+			"FORGE_MAC_LEASE_SOCK="+brokerSock,
+			"MANVI_LEASE_SOCK="+brokerSock,
+		)
 	}
 	return env
 }
@@ -114,10 +117,14 @@ func (r *Registry) tryForgeOffload(ctx context.Context, command string) (outText
 	if bin == "" {
 		return "", 0, false, nil, false
 	}
+	brokerSock := r.macLeaseBrokerSock()
+	if brokerSock != "" && validateMacLeaseSockPath(brokerSock, r.deps.Root) != nil {
+		brokerSock = ""
+	}
 	res := runProc(ctx, procSpec{
 		argv:        []string{bin, "--no-local-fallback", "--dir", r.deps.Root, "--shell", command},
 		dir:         r.deps.Root,
-		env:         forgeRouteEnvFor(r.deps.Root, r.macLeaseBrokerActive(), r.macLeaseBrokerSock()),
+		env:         forgeRouteEnvFor(r.deps.Root, brokerSock != "", brokerSock),
 		stdoutLimit: 1024 * 1024,
 		combined:    true,
 	})
