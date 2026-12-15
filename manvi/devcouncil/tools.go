@@ -78,6 +78,11 @@ type Deps struct {
 	// absolute and outside Root. Otherwise the command runs locally under
 	// containment.
 	ForgeRouteBin string
+	// ForgeOffloadTimeout overrides the deadline for commands offloaded via
+	// forge-route. When zero or negative, execCommand reads
+	// MANVI_FORGE_OFFLOAD_TIMEOUT and falls back to 45 minutes. Local
+	// non-offloaded commands keep the 5-minute local timeout.
+	ForgeOffloadTimeout time.Duration
 	Store         *store.Client
 	Gate          *gate.Gate
 	// Root is the repository the tools read and write inside.

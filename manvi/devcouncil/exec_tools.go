@@ -102,12 +102,19 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 		return unavailable("the ref snapshot taken before the command", err)
 	}
 
-	cmdCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
-	defer cancel()
+	const localExecTimeout = 5 * time.Minute
+	offloadTimeout := r.forgeOffloadTimeout()
+	offloadCtx, offloadCancel := context.WithTimeout(ctx, offloadTimeout)
+	defer offloadCancel()
 
+	activeTimeout := offloadTimeout
 	start := time.Now()
-	outText, exitCode, timedOut, runErr, offloaded := r.tryForgeOffload(cmdCtx, args.Command)
+	outText, exitCode, timedOut, runErr, offloaded := r.tryForgeOffload(offloadCtx, args.Command)
 	if !offloaded {
+		activeTimeout = localExecTimeout
+		cmdCtx, cancel := context.WithTimeout(ctx, localExecTimeout)
+		defer cancel()
+
 		// Containment is built after the gate and before anything runs, and an
 		// argv that could not be contained is never run uncontained.
 		wrapped, err := r.containedShellArgv(cmdCtx, args.Command)
@@ -121,7 +128,7 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 	}
 	elapsed := time.Since(start)
 
-	res := r.commandResult(args.Command, decision, outText, exitCode, timedOut, runErr, elapsed)
+	res := r.commandResult(args.Command, decision, outText, exitCode, timedOut, runErr, elapsed, activeTimeout)
 	// After the command however it ended, including a timeout or a failure.
 	violation, between := r.guardFinish(ctx, run, args.Command)
 	if violation != nil {
@@ -134,11 +141,18 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 	return res
 }
 
+func formatExecTimeout(d time.Duration) string {
+	if d >= time.Minute && d%time.Minute == 0 {
+		return fmt.Sprintf("%dm", d/time.Minute)
+	}
+	return d.String()
+}
+
 // commandResult is what the model is told about a command that ran.
-func (r *Registry) commandResult(command string, decision policy.Decision, outText string, exitCode int, timedOut bool, runErr error, elapsed time.Duration) tools.Result {
+func (r *Registry) commandResult(command string, decision policy.Decision, outText string, exitCode int, timedOut bool, runErr error, elapsed, timeout time.Duration) tools.Result {
 	if timedOut {
 		return annotate(tools.Result{
-			Text:    "command timed out after 5m:\n" + outText,
+			Text:    fmt.Sprintf("command timed out after %s:\n%s", formatExecTimeout(timeout), outText),
 			IsError: true,
 		}, decision)
 	}
