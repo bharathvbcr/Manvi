@@ -89,13 +89,14 @@ func (r *Registry) codeExtendedTool() tools.Tool {
 				"preview (unsaved edit impact for file+content), "+
 				"access (read/write access provenance for symbol or file), "+
 				"writers (writer set for symbol, field, or global), "+
-				"and clones (duplicated symbol bodies, optionally only groups touching file). "+
+				"clones (duplicated symbol bodies, optionally only groups touching file), "+
+				"and repo_map (token-budgeted PageRank whole-repository symbol map, optionally boosted by targets as focus_paths). "+
 				"Every answer says what it left out (truncated, walk_incomplete, unresolved namesakes, unrecorded_sites): "+
 				"an empty list on a truncated answer or non-zero unrecorded_sites is not 'read-only' or 'nothing exists'.",
 			`{"type":"object","properties":{`+
-				`"kind":{"type":"string","enum":["blast","suspects","skeleton","literals","doc_drift","routes","api_impact","cypher","preview","access","writers","clones"]},`+
+				`"kind":{"type":"string","enum":["blast","suspects","skeleton","literals","doc_drift","routes","api_impact","cypher","preview","access","writers","clones","repo_map"]},`+
 				`"query":{"type":"string","description":"symptom, symbol, field, file, literal, route, or Cypher query"},`+
-				`"targets":{"type":"array","items":{"type":"string"},"description":"files or symbols (doc_drift)"},`+
+				`"targets":{"type":"array","items":{"type":"string"},"description":"files or symbols (doc_drift, or focus_paths for repo_map)"},`+
 				`"since":{"type":"string","description":"base revision for blast or suspects"},`+
 				`"at":{"type":"string","description":"path:line or path:start-end for blast"},`+
 				`"file":{"type":"string","description":"repo-relative file path (skeleton, preview; optional filter for clones)"},`+
@@ -104,7 +105,7 @@ func (r *Registry) codeExtendedTool() tools.Tool {
 				`"filter":{"type":"string","description":"optional route filter (routes)"},`+
 				`"exact":{"type":"boolean","description":"exact match flag (literals)"},`+
 				`"limit":{"type":"integer","minimum":1,"maximum":500,"description":"row limit (cypher, access, writers)"},`+
-				`"min_confidence":{"type":"number","minimum":0,"maximum":1,"description":"minimum edge confidence (preview)"},`+
+				`"min_confidence":{"type":"number","minimum":0,"maximum":1,"description":"minimum edge confidence (preview, repo_map)"},`+
 				`"depth":{"type":"integer","minimum":1,"maximum":8,"description":"walk depth, default 2"},`+
 				`"budget":{"type":"integer","minimum":1,"maximum":20000,"description":"token budget, default 3000"}`+
 				`},"required":["kind"],"additionalProperties":false}`),
@@ -122,7 +123,7 @@ func (r *Registry) codeExtendedQuery(ctx context.Context, call tools.Call) tools
 		return tools.Errorf("bad arguments: %v", err)
 	}
 	if !isExtendedCodeKind(args.Kind) {
-		return tools.Errorf("kind must be one of blast, suspects, skeleton, literals, doc_drift, routes, api_impact, cypher, preview, access, writers, or clones; got %q", args.Kind)
+		return tools.Errorf("kind must be one of blast, suspects, skeleton, literals, doc_drift, routes, api_impact, cypher, preview, access, writers, clones, or repo_map; got %q", args.Kind)
 	}
 	return r.codeQuery(ctx, call)
 }
