@@ -4040,7 +4040,12 @@
             "provider": {
               "type": "string",
               "required": false,
-              "omitempty": true
+              "omitempty": true,
+              "enum": [
+                "aws_bedrock",
+                "anthropic_api",
+                "loopback"
+              ]
             }
           }
         },

@@ -1,0 +1,15 @@
+{
+  "kind": "breaking",
+  "consumers": [
+    "serve",
+    "waylode"
+  ],
+  "summary": "`work.review.pr` now requires explicit egress consent for every review whose endpoint class is not `loopback`, Amazon Bedrock included: the request must carry `egress_consent: {\"approved\": true}`, or it is refused with `E_BAD_REQUEST` before any provider call. A `budget_envelope.envelope_token` is spend authority, not egress consent: it is still verified whenever it is sent (a malformed or expired token, or a `max_spend_nano_usd` above its ceiling, is refused for every provider), but it no longer authorizes egress on its own. `egress_consent.provider`, when given, must equal the endpoint class exactly (`aws_bedrock`, `anthropic_api` or `loopback`); a provider's own name is not accepted. A non-`loopback` review also requires the `dcredact` binary and is refused when none is found, unless the operator sets `MANVI_PR_REVIEW_ALLOW_BUILTIN_REDACTION=1`, which falls back to DevCouncil's built-in patterns, prints a `WEAKENED` notice at startup and records `redaction: \"builtin\"` in the result and in the signed attestation. DevMap slices whose path matches DevCouncil's secret-path rules are withheld from reviewer prompts and listed as omitted. `VerifyPRReviewAttestation` now rejects an attestation signed with the ephemeral key (`manvi-pr-review-ephemeral`) or one with no `redaction` layer; `VerifyPRReviewAttestationWithOptions{AllowEphemeralKey: true}` is the explicit opt-in for local tests. Security impact: this narrows access; nothing is widened. No landed consumer calls `work.review.pr` in the local Waylode or DevCouncil checkouts; DevCouncil #505 and #552 must send the field. Protocol stays 1; the schema change is additive (`egress_consent`, attestation `redaction`).",
+  "migration_steps": [
+    "Hosts calling `work.review.pr` against Bedrock or the Anthropic API: add `\"egress_consent\": {\"approved\": true}` to the params once the operator has agreed that the redacted diff, DevMap context, commit messages and pull request text may leave the machine. Optionally scope it with `\"provider\": \"aws_bedrock\"` or `\"anthropic_api\"` (the exact endpoint class, as reported in the result's `provider.endpoint_class`).",
+    "Hosts that relied on a valid `budget_envelope.envelope_token` alone to authorize egress: keep sending the token for spend authority and add `egress_consent` as above.",
+    "Operators running `manvi serve` for non-local reviews: install DevCouncil's `dcredact` where `manvi serve` resolves tool binaries (or set `MANVI_REDACT_BINARY`). Only if that is impossible, set `MANVI_PR_REVIEW_ALLOW_BUILTIN_REDACTION=1`, and have hosts refuse or flag attestations with `redaction: \"builtin\"`.",
+    "Hosts that verify attestations with `VerifyPRReviewAttestation`: configure `MANVI_PR_REVIEW_SIGNING_KEY_FILE` so reviews are signed with a pinned key; an ephemeral-key attestation is now rejected."
+  ],
+  "pr": 529
+}

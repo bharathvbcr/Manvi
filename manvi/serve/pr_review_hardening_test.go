@@ -88,9 +88,11 @@ func TestPRReviewDiffRunsNoTextconvDriver(t *testing.T) {
 
 // Non-local LLM providers (Bedrock, Anthropic) must reject work.review.pr
 // before making any outbound LLM call unless the caller supplies explicit
-// EgressConsent (Approved: true) or a cryptographically valid EnvelopeToken.
-// Local loopback providers may bypass third-party egress consent.
-func TestPRReviewNonLocalRequiresExplicitConsentOrEnvelopeToken(t *testing.T) {
+// EgressConsent (Approved: true) naming, when it names one, the endpoint class
+// exactly. A valid EnvelopeToken is spend authority, not egress consent: it is
+// verified when present but never authorizes egress on its own. Local
+// loopback providers need no third-party egress consent.
+func TestPRReviewNonLocalRequiresExplicitEgressConsent(t *testing.T) {
 	root, base, head1, _ := makeTestGitRepo(t)
 	var key [32]byte
 	for i := range key {
@@ -180,6 +182,51 @@ func TestPRReviewNonLocalRequiresExplicitConsentOrEnvelopeToken(t *testing.T) {
 			},
 		},
 		{
+			name: "valid envelope token without consent",
+			params: PRReviewParams{
+				CheckoutPath: root,
+				BaseSHA:      base,
+				HeadSHA:      head1,
+				BudgetEnvelope: PRReviewBudgetEnvelope{
+					MaxSpendNanoUSD: 5_000_000_000,
+					EnvelopeToken:   validToken,
+				},
+			},
+		},
+		{
+			name: "consent names the provider, not the endpoint class",
+			params: PRReviewParams{
+				CheckoutPath:   root,
+				BaseSHA:        base,
+				HeadSHA:        head1,
+				BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000},
+				EgressConsent:  &PRReviewEgressConsent{Approved: true, Provider: "bedrock"},
+			},
+		},
+		{
+			name: "consent endpoint class differs in case",
+			params: PRReviewParams{
+				CheckoutPath:   root,
+				BaseSHA:        base,
+				HeadSHA:        head1,
+				BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000},
+				EgressConsent:  &PRReviewEgressConsent{Approved: true, Provider: "AWS_Bedrock"},
+			},
+		},
+		{
+			name: "approved consent with a malformed envelope token",
+			params: PRReviewParams{
+				CheckoutPath: root,
+				BaseSHA:      base,
+				HeadSHA:      head1,
+				BudgetEnvelope: PRReviewBudgetEnvelope{
+					MaxSpendNanoUSD: 5_000_000_000,
+					EnvelopeToken:   "not-a-valid-token",
+				},
+				EgressConsent: &PRReviewEgressConsent{Approved: true},
+			},
+		},
+		{
 			name: "malformed envelope token",
 			params: PRReviewParams{
 				CheckoutPath: root,
@@ -234,8 +281,8 @@ func TestPRReviewNonLocalRequiresExplicitConsentOrEnvelopeToken(t *testing.T) {
 		})
 	}
 
-	// Valid signed EnvelopeToken authorizes Bedrock egress without EgressConsent.
-	t.Run("valid envelope token succeeds", func(t *testing.T) {
+	// A valid signed EnvelopeToken together with approved EgressConsent succeeds.
+	t.Run("valid envelope token with consent succeeds", func(t *testing.T) {
 		mod, calls := newMod()
 		raw, _ := json.Marshal(PRReviewParams{
 			CheckoutPath: root,
@@ -245,10 +292,11 @@ func TestPRReviewNonLocalRequiresExplicitConsentOrEnvelopeToken(t *testing.T) {
 				MaxSpendNanoUSD: 5_000_000_000,
 				EnvelopeToken:   validToken,
 			},
+			EgressConsent: &PRReviewEgressConsent{Approved: true},
 		})
 		out, rpcErr := mod.handleReviewPR(t.Context(), raw)
 		if rpcErr != nil {
-			t.Fatalf("handleReviewPR with valid EnvelopeToken failed: %+v", rpcErr)
+			t.Fatalf("handleReviewPR with valid EnvelopeToken and consent failed: %+v", rpcErr)
 		}
 		if res := out.(PRReviewResult); !res.OK || len(*calls) != 2 {
 			t.Fatalf("expected OK=true and 2 Bedrock calls, got OK=%v calls=%d", res.OK, len(*calls))

@@ -161,9 +161,10 @@ type PRReviewAutoFixConfig struct {
 type PRReviewEgressConsent struct {
 	// Approved must be true to authorize third-party LLM egress.
 	Approved bool `json:"approved"`
-	// Provider, when non-empty, scopes consent to a specific endpoint class
-	// (such as "aws_bedrock" or "anthropic_api") or provider name.
-	Provider string `json:"provider,omitempty"`
+	// Provider, when non-empty, scopes consent to one endpoint class and must
+	// equal it exactly: "aws_bedrock", "anthropic_api" or "loopback". A
+	// provider's own name is not accepted.
+	Provider string `json:"provider,omitempty" contract:"enum=aws_bedrock|anthropic_api|loopback"`
 }
 
 // PRReviewParams are the wire parameters for work.review.pr.
@@ -485,7 +486,7 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 		defaultModel = bedrock.DefaultModel
 	}
 	isBedrock := endpointClass == PRReviewEndpointAWSBedrock
-	if consentErr := m.validatePRReviewEgressConsent(endpointClass, baseProvider.Name(), params); consentErr != nil {
+	if consentErr := m.validatePRReviewEgressConsent(endpointClass, params); consentErr != nil {
 		return nil, consentErr
 	}
 	defaultTier := llm.ServiceTierDefault
@@ -2538,12 +2539,16 @@ func isPRReviewSHA40(s string) bool {
 	return true
 }
 
-func (m *PRReviewModule) validatePRReviewEgressConsent(endpointClass, providerName string, params PRReviewParams) *Error {
-	var (
-		tokenValid   bool
-		consentValid bool
-	)
-
+// validatePRReviewEgressConsent refuses a review whose requests would leave
+// the machine without the caller's explicit consent. A budget envelope token
+// is spend authority, never egress consent: it is verified whenever it is
+// present (so a forged or expired token is refused for every provider), but
+// only egress_consent.approved authorizes sending repository text to a
+// non-loopback provider. egress_consent.provider, when given, must name the
+// endpoint class exactly (aws_bedrock, anthropic_api, loopback); a provider's
+// self-reported name is not accepted, because it says nothing about where the
+// requests go.
+func (m *PRReviewModule) validatePRReviewEgressConsent(endpointClass string, params PRReviewParams) *Error {
 	if token := strings.TrimSpace(params.BudgetEnvelope.EnvelopeToken); token != "" {
 		key, configured, keyErr := resolveBudgetKey(m.Deps.BudgetKey)
 		if keyErr != nil {
@@ -2564,17 +2569,15 @@ func (m *PRReviewModule) validatePRReviewEgressConsent(endpointClass, providerNa
 		if claims.USDCeilingNano > 0 && uint64(params.BudgetEnvelope.MaxSpendNanoUSD) > claims.USDCeilingNano {
 			return badRequest("budget_envelope.max_spend_nano_usd (%d) exceeds envelope_token usd_ceiling_nano (%d)", params.BudgetEnvelope.MaxSpendNanoUSD, claims.USDCeilingNano)
 		}
-		tokenValid = true
 	}
 
+	consentValid := false
 	if params.EgressConsent != nil {
 		if !params.EgressConsent.Approved {
 			return badRequest("egress_consent.approved must be true to authorize third-party LLM egress")
 		}
-		if want := strings.TrimSpace(params.EgressConsent.Provider); want != "" {
-			if !strings.EqualFold(want, endpointClass) && !strings.EqualFold(want, providerName) {
-				return badRequest("egress_consent.provider %q does not match review provider %q (%s)", want, providerName, endpointClass)
-			}
+		if want := params.EgressConsent.Provider; want != "" && want != endpointClass {
+			return badRequest("egress_consent.provider %q does not match the review's endpoint class %q", want, endpointClass)
 		}
 		consentValid = true
 	}
@@ -2582,8 +2585,8 @@ func (m *PRReviewModule) validatePRReviewEgressConsent(endpointClass, providerNa
 	if endpointClass == PRReviewEndpointLoopback {
 		return nil
 	}
-	if !tokenValid && !consentValid {
-		return badRequest("third-party LLM egress to %s requires explicit egress_consent (approved: true) or a valid budget_envelope.envelope_token", endpointClass)
+	if !consentValid {
+		return badRequest("third-party LLM egress to %s requires egress_consent with approved: true; a budget_envelope.envelope_token is spend authority, not egress consent", endpointClass)
 	}
 	return nil
 }
