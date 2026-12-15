@@ -130,9 +130,10 @@ type Options struct {
 	ResolveToolMode func(ctx context.Context, req llm.Request) ToolMode
 	// FormatToolError formats the content of a failed tool result (IsError: true)
 	// for the OpenAI-compatible role:"tool" wire message, which has no native
-	// is_error field. Nil (the default) sends the result text unchanged;
-	// transport.FormatToolError is available for hosts that want the "ERROR: "
-	// marker the Gemini wire carries.
+	// is_error field. Nil defaults to transport.FormatToolError, which marks
+	// failed results with "ERROR: " (and empty failures with "ERROR: (no output)").
+	// Callers that require raw, unformatted error text can opt out by passing
+	// PassthroughToolError (or another identity func(string) string).
 	FormatToolError func(string) string
 	// HeaderTimeout bounds the wait for response headers: zero keeps the
 	// transport's default for the endpoint (see transport.Client) unless
@@ -149,6 +150,11 @@ type Options struct {
 	// TestASlowButLiveStreamOutlivesTheStallTimeout.
 	stallClock transport.StallClock
 }
+
+// PassthroughToolError returns a failed tool result's text unchanged. Pass it
+// as Options.FormatToolError to opt out of the default transport.FormatToolError
+// "ERROR: " prefixing when raw error payloads are required on the wire.
+func PassthroughToolError(text string) string { return text }
 
 // MaxDecodedResponseBytes bounds how much of one response a stream will hold.
 //
@@ -210,6 +216,9 @@ func New(opts Options) *Adapter {
 	}
 	if opts.StallTimeout == 0 {
 		opts.StallTimeout = DefaultStallTimeout
+	}
+	if opts.FormatToolError == nil {
+		opts.FormatToolError = transport.FormatToolError
 	}
 	client := transport.New(opts.Name, opts.BaseURL, opts.Header)
 	switch {
@@ -495,7 +504,7 @@ func compactSchemaJSON(raw json.RawMessage) string {
 // requires one message per result, each naming its call id. Flattening them
 // into a single message would pair every result with the first call.
 func toWireMessages(msg llm.Message, name string) ([]wireMessage, error) {
-	return toWireMessagesWithErrorFormatter(msg, name, nil)
+	return toWireMessagesWithErrorFormatter(msg, name, transport.FormatToolError)
 }
 
 func toWireMessagesWithErrorFormatter(msg llm.Message, name string, formatToolError func(string) string) ([]wireMessage, error) {
