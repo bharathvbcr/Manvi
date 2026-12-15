@@ -1,0 +1,8 @@
+{
+  "kind": "changed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "`scripts/install.sh` now stages a release, runs a pre-activation schema parity gate on the staged `dcstore` and `devmap`, and only then switches `<prefix>/current`, so a stale reader can no longer be activated. Unchecked components print `schema parity: NOT CHECKED (<reason>)` and the install fails under `--with-components`. `--manifest` is announced on stderr and refused when its commit differs from the DevCouncil commit in `scripts/module-pins.txt`. INT/TERM remove the half-staged release. `--clean-legacy` stays opt-in and removes a legacy copy only when the new release contains that executable and `<prefix>/current/bin` is on PATH (other copies are skipped and reported); `--dry-run --clean-legacy` lists the exact paths. `scripts/sync-devcouncil-pin.mjs` now also syncs the expected devmap store schema.",
+  "pr": 497
+}
