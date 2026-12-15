@@ -105,8 +105,8 @@ MANVI offers three distinct interaction surfaces:
  
 In addition to heavyweight agent platforms, lightweight terminal harnesses (such as Pi, Oh My Pi, and Kon) have explored minimalist agent loops. MANVI incorporates design lessons from local-model harness engineering, and exposes a reproducible external-suite evaluation path (Section 8) for head-to-head measurement:
  
-- **Step Horizon & Stall Accounting**: Rigid step ceilings (e.g., 24 steps) prematurely terminate legitimate local multi-step repair workflows. MANVI sets a 500-step ceiling coupled with `agent.StallCost` (charging 3× budget for zero-progress turns) and repeat-loop limiters to safely bound runaways without killing active work.
-- **Prefix Cache vs Ad-Hoc History Compaction**: Lightweight harnesses often rebuild or mutate conversation history between turns, dropping Ollama / vLLM / llama.cpp KV cache state. MANVI enforces strict append-only log projection so the token prefix only grows forward, reducing warm-step prefill latency on 27B local models compared to cold re-prefill.
+- **Step Horizon & Stall Accounting**: MANVI sets a 500-step ceiling coupled with `agent.StallCost` (charging 3× budget for zero-progress turns) and repeat-loop limiters to safely bound runaways without killing active work.
+- **Prefix Cache Stability**: MANVI enforces strict append-only log projection so the token prefix only grows forward between turns, which is what lets an Ollama / vLLM / llama.cpp server reuse its KV cache state. No committed benchmark in this repository measures the resulting prefill latency, so none is claimed here.
 - **Structural Invariants vs Ad-Hoc Shell Scripts**: Where script-based tools rely on unconstrained subprocess shells, MANVI enforces hard workspace containment, 6-rung policy verification, and unshadowable test verification so local models cannot cheat evaluations.
 
 ---
