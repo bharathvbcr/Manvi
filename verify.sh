@@ -1647,6 +1647,23 @@ else
   notcovered 'script(1) not available — TUI terminal restoration is unverified here'
 fi
 
+step "Go - footprint and benchmark gate"
+# Guard the single-binary footprint, cold startup, peak RSS, and deterministic
+# hot-path Go benchmark allocation budgets before merge.
+fp_dir="$(mktemp -d)"
+fp_bin="$fp_dir/manvi"
+if ! (cd manvi && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.stampedVersion=verify-footprint" -o "$fp_bin" ./cmd/manvi); then
+  rm -rf "$fp_dir"
+  fail "building stripped manvi binary for footprint and benchmark gate"
+fi
+fp_status=0
+scripts/check-footprint-perf.sh --binary "$fp_bin" || fp_status=$?
+rm -rf "$fp_dir"
+if (( fp_status != 0 )); then
+  fail "footprint and benchmark gate failed (scripts/check-footprint-perf.sh)"
+fi
+printf '    covered: binary size, cold startup (min of 5), peak RSS, and core hot-path Go benchmark allocs/op within budget\n'
+
 # The benchmark is the instrument the paper's numbers come from, and it was
 # outside every gate: `grep bench verify.sh` returned nothing. Its suites cover
 # the bootstrap and the paired deltas, the seed pinning a delta depends on,

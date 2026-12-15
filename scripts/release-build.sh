@@ -137,6 +137,7 @@ else
   # artifact. darwin/amd64 runs under Rosetta on an arm64 runner.
   "dist/${out}" gusset-check
 fi
+bash scripts/check-footprint-perf.sh --binary "dist/${out}" --os "$goos" --arch "$goarch" --skip-bench
 
 case "${goos}/${goarch}" in
   linux/amd64) desktop_triple=x86_64-unknown-linux-musl ;;
@@ -167,6 +168,7 @@ if [[ "$goos" == darwin ]]; then
   fi
 fi
 "dist/${desktop_out}" probe >/dev/null
+bash scripts/check-footprint-perf.sh --binary "dist/${desktop_out}" --kind desktop --os "$goos" --arch "$goarch" --skip-startup --skip-bench
 
 # anthropic-account is pure Go and does not link the Gusset Rust engine.
 account_out="anthropic-account-${version}-${goos}-${goarch}"
@@ -195,6 +197,7 @@ if [[ "$goos" == darwin ]]; then
   fi
 fi
 "dist/${account_out}" version >/dev/null
+bash scripts/check-footprint-perf.sh --binary "dist/${account_out}" --kind account --os "$goos" --arch "$goarch" --skip-startup --skip-bench
 
 if [[ -n "${GITHUB_ENV:-}" ]]; then
   printf 'artifact=%s\n' "$out" >> "$GITHUB_ENV"

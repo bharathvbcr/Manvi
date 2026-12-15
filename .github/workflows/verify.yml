@@ -332,6 +332,7 @@ jobs:
         env:
           MANVI_STEP_TIMES: ${{ runner.temp }}/step-times.tsv
           MANVI_GO_TEST_JSON_OUT: ${{ runner.temp }}/go-test.json
+          MANVI_FOOTPRINT_SUMMARY: ${{ runner.temp }}/footprint-summary.md
         run: ./verify.sh --leg ${{ matrix.leg }} 2>&1 | tee verify.log; exit "${PIPESTATUS[0]}"
 
       # Saved only when verify.sh itself succeeded — which is not the same as the
@@ -420,6 +421,9 @@ jobs:
             # Only this leg runs the Go suite; saying it of the others would be noise.
             echo 'The Go test run left no event stream, so there is no slowest-test report.' >> "$GITHUB_STEP_SUMMARY"
           fi
+          if [ -s "$RUNNER_TEMP/footprint-summary.md" ]; then
+            cat "$RUNNER_TEMP/footprint-summary.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
@@ -438,6 +442,7 @@ jobs:
           path: |
             ${{ runner.temp }}/step-times.tsv
             ${{ runner.temp }}/go-test.json
+            ${{ runner.temp }}/footprint-summary.md
           if-no-files-found: ignore
           retention-days: 14
 
