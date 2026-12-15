@@ -41,7 +41,8 @@ PROTOCOL_KEYS = ("max_steps", "max_wall", "num_ctx", "num_predict",
 # ride in the config dict (max_steps, wall_s) are protocol, checked above, and
 # are deliberately not duplicated here.
 CONFIG_FLAGS = ("envboot", "nativetools", "outcap", "checklist",
-                "verifygate", "loopbreak", "groundfs")
+                "verifygate", "loopbreak", "groundfs",
+                "devmap_mode", "devmap_sha256")
 
 
 def _rep_order(rep):

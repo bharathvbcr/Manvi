@@ -48,6 +48,9 @@ func runCLI(args []string) error {
 		force            bool
 		shareGPU         bool
 		allowUncontained bool
+		devmapMode       string
+		devmapBin        string
+		devmapSHA256     string
 		cpuProfile       string
 		memProfile       string
 	)
@@ -70,6 +73,9 @@ func runCLI(args []string) error {
 	fs.BoolVar(&force, "force", false, "Re-run episodes even if {task}.rep{n}.json already exists")
 	fs.BoolVar(&shareGPU, "share-gpu", false, "Allow one peer local model to remain resident on GPU")
 	fs.BoolVar(&allowUncontained, "allow-uncontained", false, "Explicitly opt out of OS containment (unsafe)")
+	fs.StringVar(&devmapMode, "devmap-mode", DevMapModeOff, "DevMap lift evaluation arm mode (off or on)")
+	fs.StringVar(&devmapBin, "devmap-bin", "", "Path to pinned devmap binary (used when --devmap-mode=on)")
+	fs.StringVar(&devmapSHA256, "devmap-sha256", "", "Expected hex SHA-256 checksum of the devmap binary")
 	fs.StringVar(&cpuProfile, "cpuprofile", "", "Write Go CPU profile to this file")
 	fs.StringVar(&memProfile, "memprofile", "", "Write Go heap memory profile to this file")
 
@@ -124,6 +130,9 @@ func runCLI(args []string) error {
 		Force:            force,
 		ShareGPU:         shareGPU,
 		AllowUncontained: allowUncontained,
+		DevMapMode:       devmapMode,
+		DevMapBin:        devmapBin,
+		DevMapSHA256:     devmapSHA256,
 		Out:              os.Stdout,
 		Notes:            os.Stderr,
 	})

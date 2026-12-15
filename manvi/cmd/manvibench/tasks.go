@@ -7,19 +7,34 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 )
 
+var pinnedCommitRe = regexp.MustCompile(`^[0-9a-fA-F]{7,40}$`)
+
+// RepoFixtureMeta identifies an external repository fixture pinned to a
+// specific commit SHA.
+type RepoFixtureMeta struct {
+	URL      string `json:"url,omitempty"`
+	Commit   string `json:"commit,omitempty"`
+	Language string `json:"language,omitempty"`
+	License  string `json:"license,omitempty"`
+}
+
 // TaskMeta is the JSON schema of bench/tasks/<name>/task.json.
 type TaskMeta struct {
-	Name     string   `json:"name"`
-	Kind     string   `json:"kind"`
-	Hidden   string   `json:"hidden"`
-	Protect  []string `json:"protect"`
-	Timeout  int      `json:"timeout"`
-	Blurb    string   `json:"blurb"`
-	AllowNew []string `json:"allow_new"`
+	Name               string           `json:"name"`
+	Kind               string           `json:"kind"`
+	Hidden             string           `json:"hidden"`
+	Protect            []string         `json:"protect"`
+	Timeout            int              `json:"timeout"`
+	Blurb              string           `json:"blurb"`
+	AllowNew           []string         `json:"allow_new"`
+	Language           string           `json:"language,omitempty"`
+	Repo               *RepoFixtureMeta `json:"repo,omitempty"`
+	RegressionCommands []string         `json:"regression_commands,omitempty"`
 }
 
 // Task is one coding benchmark task loaded from bench/tasks/<name>/.
@@ -107,6 +122,11 @@ func loadOneTask(dir string) (Task, error) {
 	}
 	if meta.Timeout <= 0 {
 		meta.Timeout = 120
+	}
+	if meta.Repo != nil && strings.TrimSpace(meta.Repo.Commit) != "" {
+		if !pinnedCommitRe.MatchString(strings.TrimSpace(meta.Repo.Commit)) {
+			return Task{}, fmt.Errorf("task %s has unpinned repo.commit %q: must be a 7-40 hex commit SHA", meta.Name, meta.Repo.Commit)
+		}
 	}
 	taskMD, err := os.ReadFile(filepath.Join(dir, "TASK.md"))
 	if err != nil {

@@ -1,0 +1,284 @@
+{
+  "cells": {
+    "replay-devmap-parity|devmap-off": {
+      "role": "unknown",
+      "n_repeats": 3,
+      "n": 6,
+      "n_usable": 6,
+      "n_starved": 0,
+      "n_unserved": 0,
+      "prompt_tokens": 4800,
+      "tool_calls": 12,
+      "tool_errors": 0,
+      "infra_errors": 0,
+      "tool_error_rate_per_episode": 0.0,
+      "tool_error_rate_per_call": 0.0,
+      "rates": {
+        "0": 1.0,
+        "1": 1.0,
+        "2": 1.0
+      },
+      "mean": 1.0,
+      "lo": 1.0,
+      "hi": 1.0,
+      "finished": 0,
+      "finish_rate": 0.0
+    },
+    "replay-devmap-parity|devmap-on": {
+      "role": "unknown",
+      "n_repeats": 3,
+      "n": 6,
+      "n_usable": 6,
+      "n_starved": 0,
+      "n_unserved": 0,
+      "prompt_tokens": 5910,
+      "tool_calls": 18,
+      "tool_errors": 0,
+      "infra_errors": 0,
+      "tool_error_rate_per_episode": 0.0,
+      "tool_error_rate_per_call": 0.0,
+      "rates": {
+        "0": 1.0,
+        "1": 1.0,
+        "2": 1.0
+      },
+      "mean": 1.0,
+      "lo": 1.0,
+      "hi": 1.0,
+      "finished": 0,
+      "finish_rate": 0.0
+    }
+  },
+  "deltas": {},
+  "interaction": {
+    "_note": "need two models with full+baseline"
+  },
+  "per_task": {
+    "replay-devmap-parity|devmap-off": {
+      "ext-go-semver": {
+        "passed": 3,
+        "n": 3
+      },
+      "ext-py-urlnorm": {
+        "passed": 3,
+        "n": 3
+      }
+    },
+    "replay-devmap-parity|devmap-on": {
+      "ext-go-semver": {
+        "passed": 3,
+        "n": 3
+      },
+      "ext-py-urlnorm": {
+        "passed": 3,
+        "n": 3
+      }
+    }
+  },
+  "stops": {
+    "replay-devmap-parity|devmap-off": {
+      "end_turn": 6
+    },
+    "replay-devmap-parity|devmap-on": {
+      "end_turn": 6
+    }
+  },
+  "provenance": {
+    "replay-devmap-parity|devmap-off": {
+      "dirs": [
+        "replay-devmap-parity__devmap-off__parity-v1"
+      ],
+      "pooled": false,
+      "reps": [
+        0,
+        1,
+        2
+      ],
+      "rep_denominators": {
+        "0": 2,
+        "1": 2,
+        "2": 2
+      },
+      "ragged_reps": [],
+      "protocol": {
+        "concurrency": 1,
+        "containment": true,
+        "env_client_node": "redacted",
+        "env_platform": "linux/amd64",
+        "max_steps": 10,
+        "max_wall": 120,
+        "reasoning_effort": "",
+        "runner": "manvibench",
+        "share_gpu": false
+      },
+      "protocol_drift": [],
+      "protocol_drift_allowed": false
+    },
+    "replay-devmap-parity|devmap-on": {
+      "dirs": [
+        "replay-devmap-parity__devmap-on__parity-v1"
+      ],
+      "pooled": false,
+      "reps": [
+        0,
+        1,
+        2
+      ],
+      "rep_denominators": {
+        "0": 2,
+        "1": 2,
+        "2": 2
+      },
+      "ragged_reps": [],
+      "protocol": {
+        "concurrency": 1,
+        "containment": true,
+        "env_client_node": "redacted",
+        "env_platform": "linux/amd64",
+        "max_steps": 10,
+        "max_wall": 120,
+        "reasoning_effort": "",
+        "runner": "manvibench",
+        "share_gpu": false
+      },
+      "protocol_drift": [],
+      "protocol_drift_allowed": false
+    }
+  },
+  "interaction_paired": {
+    "_note": "need two models with full+baseline"
+  },
+  "degenerate_intervals": {
+    "cells:replay-devmap-parity|devmap-off": "no observed variance across 3 repeats (every repeat 1): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain",
+    "cells:replay-devmap-parity|devmap-on": "no observed variance across 3 repeats (every repeat 1): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+  },
+  "unseeded": [
+    "replay-devmap-parity [devmap-off]: 6 row(s) with no seed recorded; seed pairing is unverifiable for this cell",
+    "replay-devmap-parity [devmap-on]: 6 row(s) with no seed recorded; seed pairing is unverifiable for this cell"
+  ],
+  "sensitivity": {
+    "_rule": "Preregistration \u00a77 dual report. `cells.*` is the primary analysis (serving errors scored as failures). This section re-estimates every cell, paired delta and confirmatory test with non-timeout `error:*` episodes removed (mh.stats.is_infra_failure: stop_reason error:*, no timeout named in the stop reason or error text, not already excluded as starved). `infra_failure_rate` is n_infra / n_usable. Errored episodes are NOT assumed failed: the final verifier runs after an error, so `n_infra_passed` of them passed and are removed with the rest. Same estimator, same weights rule, same \u0160id\u00e1k family as the primary analysis.",
+    "cells": {
+      "replay-devmap-parity|devmap-off": {
+        "n_usable": 6,
+        "n_infra": 0,
+        "n_infra_passed": 0,
+        "infra_failure_rate": 0.0,
+        "n_scored": 6,
+        "n_repeats": 3,
+        "rates": {
+          "0": 1.0,
+          "1": 1.0,
+          "2": 1.0
+        },
+        "mean": 1.0,
+        "lo": 1.0,
+        "hi": 1.0,
+        "primary_mean": 1.0,
+        "shift": 0.0,
+        "degenerate": "no observed variance across 3 repeats (every repeat 1): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+      },
+      "replay-devmap-parity|devmap-on": {
+        "n_usable": 6,
+        "n_infra": 0,
+        "n_infra_passed": 0,
+        "infra_failure_rate": 0.0,
+        "n_scored": 6,
+        "n_repeats": 3,
+        "rates": {
+          "0": 1.0,
+          "1": 1.0,
+          "2": 1.0
+        },
+        "mean": 1.0,
+        "lo": 1.0,
+        "hi": 1.0,
+        "primary_mean": 1.0,
+        "shift": 0.0,
+        "degenerate": "no observed variance across 3 repeats (every repeat 1): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+      }
+    },
+    "deltas": {},
+    "confirmatory": {}
+  },
+  "devmap_lift": {
+    "replay-devmap-parity": {
+      "n_repeats": 3,
+      "reps": [
+        0,
+        1,
+        2
+      ],
+      "n_paired_episodes": 6,
+      "pass_rate_on": 1.0,
+      "pass_rate_off": 1.0,
+      "pass_rate_delta": {
+        "mean": 0.0,
+        "lo": 0.0,
+        "hi": 0.0
+      },
+      "pass_rate_ratio": {
+        "ratio": 1.0,
+        "lo": 1.0,
+        "hi": 1.0
+      },
+      "wall_s_ratio": {
+        "ratio": 1.3088235294117647,
+        "lo": 1.3043478260869565,
+        "hi": 1.318181818181818,
+        "total_on": 8.9,
+        "total_off": 6.8
+      },
+      "tokens_ratio": {
+        "ratio": 1.2236842105263157,
+        "lo": 1.2236842105263157,
+        "hi": 1.2236842105263157,
+        "total_on": 6975.0,
+        "total_off": 5700.0
+      },
+      "cost_ratio": null,
+      "adoption": {
+        "devmap_invocations_on": 6,
+        "devmap_exercised_on": 6,
+        "n_on": 6,
+        "adoption_rate_on": 1.0,
+        "devmap_invocations_off": 0
+      },
+      "noise_floor_gate": {
+        "passed": false,
+        "reasons": [
+          "identical_repeats_zero_variance"
+        ],
+        "n_repeats": 3,
+        "control_wall_s_cv": 0.025471335405424577,
+        "control_tokens_cv": 0.0,
+        "degenerate_metrics": {
+          "pass_rate_delta": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain",
+          "tokens_ratio": "no observed variance across 3 repeats (every repeat 1.22368): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        },
+        "above_noise_floor": {
+          "pass_rate": false,
+          "wall_s": true,
+          "tokens": false
+        }
+      }
+    }
+  },
+  "unserved_cells": {},
+  "coverage": {
+    "skipped": true,
+    "reason": "--no-coverage-audit was passed",
+    "nominal": 0.95,
+    "measured": null
+  },
+  "multiplicity": {
+    "n_intervals": 0,
+    "n_excluding_zero": 0,
+    "nominal_per_interval_coverage": 0.95,
+    "fwer_at_nominal_coverage": 0.0,
+    "sidak_alpha_for_fwer": 0.05,
+    "fwer_target": 0.05,
+    "correction_applied": false,
+    "note": "No multiplicity correction is applied to the reported intervals; these are the numbers needed to read them. With this many intervals, one excluding zero is the expected outcome under a global null, not a finding."
+  }
+}

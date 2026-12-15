@@ -27,24 +27,27 @@ type EpisodeRow struct {
 	Steps        int            `json:"steps"`
 	ToolCalls    int            `json:"tool_calls"`
 	WallS        float64        `json:"wall_s"`
-	PromptTokens int            `json:"prompt_tokens"`
-	OutputTokens int            `json:"output_tokens"`
-	ToolErrors   int            `json:"tool_errors"`
-	Errors       []string       `json:"errors,omitempty"`
-	Manvi        ManviTelemetry `json:"manvi"`
+	PromptTokens      int            `json:"prompt_tokens"`
+	OutputTokens      int            `json:"output_tokens"`
+	ToolErrors        int            `json:"tool_errors"`
+	DevMapMode        string         `json:"devmap_mode,omitempty"`
+	DevMapInvocations int            `json:"devmap_invocations"`
+	Errors            []string       `json:"errors,omitempty"`
+	Manvi             ManviTelemetry `json:"manvi"`
 }
 
 // EpisodePayload is the JSON object written to {task}.rep{n}.json.
 type EpisodePayload struct {
-	Model        string         `json:"model"`
-	Config       map[string]any `json:"config"`
-	Task         string         `json:"task"`
-	Row          EpisodeRow     `json:"row"`
-	Protocol     map[string]any `json:"protocol"`
-	Run          map[string]any `json:"run"`
-	VerifyOutput string         `json:"verify_output"`
-	VerifyRecord map[string]any `json:"verify_record,omitempty"`
-	Manvi        ManviTelemetry `json:"manvi"`
+	Model        string          `json:"model"`
+	Config       map[string]any  `json:"config"`
+	Task         string          `json:"task"`
+	Row          EpisodeRow      `json:"row"`
+	Protocol     map[string]any  `json:"protocol"`
+	Run          map[string]any  `json:"run"`
+	VerifyOutput string          `json:"verify_output"`
+	VerifyRecord map[string]any  `json:"verify_record,omitempty"`
+	Manvi        ManviTelemetry  `json:"manvi"`
+	DevMap       *DevMapMetadata `json:"devmap,omitempty"`
 }
 
 type episodeEntry struct {
@@ -192,14 +195,23 @@ func BuildSummary(
 	n := len(rows)
 	passed := 0
 	wallTotal := 0.0
+	promptTokens := 0
 	outTokens := 0
+	devmapInvocations := 0
+	devmapExercised := 0
 	repSet := map[int]bool{}
 	for _, r := range rows {
 		if b, _ := r["passed"].(bool); b {
 			passed++
 		}
 		wallTotal += asFloat(r["wall_s"])
+		promptTokens += asInt(r["prompt_tokens"])
 		outTokens += asInt(r["output_tokens"])
+		inv := asInt(r["devmap_invocations"])
+		devmapInvocations += inv
+		if inv > 0 {
+			devmapExercised++
+		}
 		repSet[asInt(r["rep"])] = true
 	}
 
@@ -219,14 +231,17 @@ func BuildSummary(
 	}
 
 	summary := map[string]any{
-		"model":         model,
-		"config":        cfg,
-		"n":             n,
-		"passed":        passed,
-		"pass_rate":     passRate,
-		"wall_s":        round1(wallTotal),
-		"output_tokens": outTokens,
-		"seed_base":     unanimousRunField(cell, "seed_base"),
+		"model":              model,
+		"config":             cfg,
+		"n":                  n,
+		"passed":             passed,
+		"pass_rate":          passRate,
+		"wall_s":             round1(wallTotal),
+		"prompt_tokens":      promptTokens,
+		"output_tokens":      outTokens,
+		"devmap_invocations": devmapInvocations,
+		"devmap_exercised":   devmapExercised,
+		"seed_base":          unanimousRunField(cell, "seed_base"),
 		"repeat":        unanimousRunField(cell, "repeat"),
 		"rep_offset":    unanimousRunField(cell, "rep_offset"),
 		"reps":          repBounds,
