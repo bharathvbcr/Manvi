@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -180,12 +181,35 @@ func TestHostRelayCreditAuthorizerReverseRPC(t *testing.T) {
 	<-hostDone
 }
 
+// isolateUserConfigDir points os.UserConfigDir at a fresh temporary directory
+// on every platform and returns it: XDG_CONFIG_HOME on Linux, HOME on macOS
+// (HOME/Library/Application Support) and APPDATA on Windows. Setting only HOME
+// and XDG_CONFIG_HOME leaves Windows resolving the real %AppData%, so a budget
+// key a test writes there outlives the test: every later managed run and
+// verification in the process then finds a configured key and refuses to start
+// without a signed envelope. It fails the test rather than run unisolated.
+func isolateUserConfigDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	t.Setenv("HOME", dir)
+	t.Setenv("APPDATA", dir)
+	got, err := os.UserConfigDir()
+	if err != nil {
+		t.Fatalf("os.UserConfigDir: %v", err)
+	}
+	rel, err := filepath.Rel(dir, got)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		t.Fatalf("os.UserConfigDir() = %q is outside the isolated directory %q", got, dir)
+	}
+	return dir
+}
+
 func TestResolveBudgetKeyConfigDirAndMeteredFailClosed(t *testing.T) {
-	// Set up an isolated XDG_CONFIG_HOME / HOME so os.UserConfigDir points to tempDir.
-	tmpCfg := t.TempDir()
+	// Isolate os.UserConfigDir: the key this test writes must not reach any
+	// other test, or the machine's own Waylode config.
 	t.Setenv(BudgetKeyPathEnv, "")
-	t.Setenv("XDG_CONFIG_HOME", tmpCfg)
-	t.Setenv("HOME", tmpCfg)
+	isolateUserConfigDir(t)
 
 	// 1. When no key exists anywhere, metered mode (CreditAuthorizer != nil) must fail closed.
 	client := storeguard.NewClient(t, testsupport.DCStore(t), filepath.Join(t.TempDir(), "profile.sqlite"))
