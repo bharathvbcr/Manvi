@@ -1,0 +1,53 @@
+# Reconciles docs/gaps.yaml against linked GitHub issues on a daily schedule.
+# Comment-only by default: posts a deduplicated reminder comment when a gap's
+# status disagrees with its linked GitHub issue state, and NEVER auto-closes
+# issues without maintainer confirmation.
+name: gaps-sync
+
+on:
+  schedule:
+    - cron: '47 4 * * *'
+  workflow_dispatch:
+    inputs:
+      post_comments:
+        description: 'Post deduplicated reminder comments on drifted issues (never auto-closes)'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  gaps-sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '20'
+
+      - name: Check gap registry drift against GitHub issues
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          POST_COMMENTS: ${{ github.event_name == 'schedule' || inputs.post_comments }}
+        run: |
+          set -euo pipefail
+          if [ "${POST_COMMENTS}" = "true" ]; then
+            node scripts/gaps-sync.mjs --comment
+          else
+            node scripts/gaps-sync.mjs
+          fi
