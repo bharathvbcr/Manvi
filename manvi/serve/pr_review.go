@@ -164,6 +164,7 @@ type PRReviewParams struct {
 	Personas       []PRReviewPersona      `json:"personas,omitempty"`
 	BudgetEnvelope PRReviewBudgetEnvelope `json:"budget_envelope"`
 	Rubric         *dc.ReviewRubric       `json:"rubric,omitempty"`
+	SARIFInputs    []string               `json:"sarif_inputs,omitempty"`
 	AutoFix        *PRReviewAutoFixConfig `json:"auto_fix,omitempty"`
 }
 
@@ -250,6 +251,8 @@ type PRReviewResult struct {
 	// PRGate is DevCouncil's deterministic `devcouncil.pr_gate/v1` report for
 	// merge-base..head, run in-process by the same functions as the CLI.
 	PRGate *prgate.Report `json:"pr_gate,omitempty"`
+	// Learnings summarizes `.devcouncil/review_learnings.yaml` when loaded.
+	Learnings *PRReviewLearningsSummary `json:"learnings,omitempty"`
 	// Verdict combines PRGate, the reviewers and what the reviewers were
 	// shown; deterministic facts set a floor the reviewers cannot lift.
 	// Optional within protocol 1 (older hosts never sent it); this version
@@ -538,7 +541,11 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 	}
 	gateBlastDoc, gateBlastErr := gateBlast(gateImpact, mergeBase)
 	gate := m.runPRGate(runCtx, root, params.BaseSHA, mergeBase, params.HeadSHA, gateBlastDoc, gateBlastErr)
+	mergePRGateSARIFInputs(&gate, params.SARIFInputs)
 	prContext := m.buildPRContext(runCtx, root, params.HeadSHA, diffScope)
+	if lv, lvErr := loadPRReviewLearnings(root, diffScope.FilesReviewed); lvErr == nil && lv != nil {
+		prContext.learnings = lv
+	}
 	prIntent := prIntentText(params, prCommitMessages(runCtx, root, mergeBase, params.HeadSHA))
 
 	rubric := resolvePRRubric(params.Rubric)
@@ -715,6 +722,9 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 	// Build and Ed25519-sign dc.ReviewRecord.
 	isoProbe := dc.IsolationPassed
 	isoDetail := "Each reviewer executed in a fresh single-turn read-only context with zero shared deliberation history and no write tools."
+	if prContext.learnings != nil {
+		isoDetail += fmt.Sprintf(" Learnings: %s (sha256:%s).", prContext.learnings.Summary.Path, prContext.learnings.Summary.SHA256)
+	}
 	if ok, why := isolationHeld(probe.requests(), len(personas)); !ok {
 		isoProbe = dc.IsolationFailed
 		isoDetail = "Isolation invariant check failed: " + why
@@ -771,6 +781,10 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 		IncrementalFromSHA: diffScope.IncrementalFromSHA,
 		FilesSkipped:       nonNil(diffScope.FilesSkipped),
 	}
+	if prContext.learnings != nil {
+		attestation.LearningsPath = prContext.learnings.Summary.Path
+		attestation.LearningsSHA256 = prContext.learnings.Summary.SHA256
+	}
 	if err := signPRReviewAttestation(&attestation, keyID, privKey); err != nil {
 		return nil, &Error{Code: ErrInternal, Message: fmt.Sprintf("sign review attestation: %v", err)}
 	}
@@ -801,6 +815,12 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 		overallSummary += "\n\n" + strings.Join(summaries, "\n")
 	}
 
+	var learningsSummary *PRReviewLearningsSummary
+	if prContext.learnings != nil {
+		s := prContext.learnings.Summary
+		learningsSummary = &s
+	}
+
 	return PRReviewResult{
 		OK:                 completedCount >= dc.MinIndependentReviewers,
 		ReviewRecord:       record,
@@ -819,6 +839,7 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 		FindingsOverCap:    findingsOverCap,
 		ReviewersAtCap:     reviewersAtCap,
 		PRGate:             &gate,
+		Learnings:          learningsSummary,
 		Verdict:            &verdict,
 		Attestation:        &attestation,
 		Budget: PRReviewBudgetSummary{
@@ -1130,6 +1151,9 @@ func resolvePRRubric(in *dc.ReviewRubric) dc.ReviewRubric {
 func buildIsolatedPersonaPrompt(persona PRReviewPersona, rubric dc.ReviewRubric, params PRReviewParams, scope prDiffScope, gate prgate.Report, pctx prContextView, intent string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Persona: %s\nRubric: %s (sha256:%s)\n", persona.Persona, rubric.Path, rubric.SHA256)
+	if pctx.learnings != nil {
+		fmt.Fprintf(&b, "Learnings: %s (sha256:%s)\n", pctx.learnings.Summary.Path, pctx.learnings.Summary.SHA256)
+	}
 	if params.Repository != "" {
 		fmt.Fprintf(&b, "Repository: %s (PR #%d)\n", promptText(params.Repository), params.PullNumber)
 	}
@@ -1156,6 +1180,7 @@ func buildIsolatedPersonaPrompt(persona PRReviewPersona, rubric dc.ReviewRubric,
 		}
 	}
 	writePRGateSection(&b, gate)
+	writePRLearningsSection(&b, pctx.learnings)
 	writePROmissionsSection(&b, scope.FilesOmitted)
 	if scope.Impact.report.Status != "" {
 		writePRImpactSection(&b, scope.Impact, scope.FilesReviewed)

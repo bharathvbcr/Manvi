@@ -48,8 +48,12 @@ type PRReviewAttestation struct {
 	// incremental review off as a full one.
 	IncrementalFromSHA string   `json:"incremental_from_sha"`
 	FilesSkipped       []string `json:"files_skipped"`
-	KeyID              string   `json:"key_id"`
-	Signature          string   `json:"signature"`
+	// LearningsPath and LearningsSHA256 record the repo-scoped review learnings
+	// file digest when `.devcouncil/review_learnings.yaml` was loaded.
+	LearningsPath   string `json:"learnings_path,omitempty"`
+	LearningsSHA256 string `json:"learnings_sha256,omitempty"`
+	KeyID           string `json:"key_id"`
+	Signature       string `json:"signature"`
 }
 
 // prGateDigest is the SHA-256 of a gate report's canonical encoding.

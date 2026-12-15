@@ -212,9 +212,17 @@ func writePRGateSection(b *strings.Builder, r prgate.Report) {
 	}
 	writeCapped("Sensitive paths changed", r.SensitivePaths)
 	writeCapped("Dependency manifests changed", r.DependencyPaths)
-	for i, f := range r.Findings {
+	var internalFindings, externalSAST []prgate.FindingItem
+	for _, f := range r.Findings {
+		if f.GapType == prSARIFGapType {
+			externalSAST = append(externalSAST, f)
+		} else {
+			internalFindings = append(internalFindings, f)
+		}
+	}
+	for i, f := range internalFindings {
 		if i == maxPRGatePromptFindings {
-			fmt.Fprintf(b, "... %d more gate finding(s) not listed\n", len(r.Findings)-i)
+			fmt.Fprintf(b, "... %d more gate finding(s) not listed\n", len(internalFindings)-i)
 			break
 		}
 		loc := promptText(f.Path)
@@ -222,6 +230,25 @@ func writePRGateSection(b *strings.Builder, r prgate.Report) {
 			loc = fmt.Sprintf("%s:%d", loc, f.Line)
 		}
 		fmt.Fprintf(b, "- [%s%s] %s %s\n", f.GapType, map[bool]string{true: ", blocking"}[f.Blocking], loc, f.Message)
+	}
+	if len(externalSAST) > 0 {
+		b.WriteString("External SAST / linter findings (deterministic SARIF; corroborate with root-cause context rather than duplicating or contradicting):\n")
+		for i, f := range externalSAST {
+			if i == maxPRGatePromptFindings {
+				fmt.Fprintf(b, "... %d more external SARIF finding(s) not listed\n", len(externalSAST)-i)
+				break
+			}
+			loc := promptText(f.Path)
+			if f.Line > 0 {
+				loc = fmt.Sprintf("%s:%d", loc, f.Line)
+			}
+			fmt.Fprintf(b, "- [external_sast%s | %s | id:%s] %s %s\n",
+				map[bool]string{true: ", blocking"}[f.Blocking],
+				promptText(f.Severity),
+				promptText(f.ID),
+				loc,
+				f.Message)
+		}
 	}
 	for _, d := range r.Degraded {
 		fmt.Fprintf(b, "Not verified: %s %s\n", d.Code, promptText(d.Path))
