@@ -396,6 +396,7 @@ type wireRequest struct {
 	Model         string        `json:"model"`
 	Messages      []wireMessage `json:"messages"`
 	Tools         []wireTool    `json:"tools,omitempty"`
+	ToolChoice    string        `json:"tool_choice,omitempty"`
 	Stream        bool          `json:"stream"`
 	StreamOptions *streamOpts   `json:"stream_options,omitempty"`
 	// Both spellings of the output cap are sent.
@@ -542,7 +543,11 @@ func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, erro
 	if err != nil {
 		return nil, err
 	}
-	return newStream(respBody, req.Model, req.Tools, a.opts, a.appliedMaxTokens(req)).
+	streamTools := req.Tools
+	if req.NoToolCalls {
+		streamTools = nil
+	}
+	return newStream(respBody, req.Model, streamTools, a.opts, a.appliedMaxTokens(req)).
 		withCallIDPrefix(req.CallIDPrefix).
 		bindContext(ctx), nil
 }
@@ -610,7 +615,7 @@ func (a *Adapter) buildRequestWithMode(req llm.Request, mode ToolMode) (*wireReq
 		out.Options = &ollamaOptions{NumCtx: req.NumCtx}
 	}
 	system := req.System
-	if mode == ToolModeTextFallback && len(req.Tools) > 0 {
+	if mode == ToolModeTextFallback && !req.NoToolCalls && len(req.Tools) > 0 {
 		toolPrompt := formatFallbackToolsPrompt(req.Tools)
 		if system != "" {
 			system += "\n\n" + toolPrompt
@@ -652,6 +657,9 @@ func (a *Adapter) buildRequestWithMode(req llm.Request, mode ToolMode) (*wireReq
 				Type:     "function",
 				Function: wireFunction{Name: tool.Name, Description: tool.Description, Parameters: params},
 			})
+		}
+		if req.NoToolCalls && len(req.Tools) > 0 {
+			out.ToolChoice = "none"
 		}
 	}
 	return out, nil
