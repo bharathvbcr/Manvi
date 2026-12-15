@@ -548,6 +548,9 @@ type Loop struct {
 	// prepareHistoryFor overrides llm.PrepareHistoryFor in unit tests to
 	// instrument invocation counts without affecting production behavior.
 	prepareHistoryFor func([]llm.Message, llm.Provider, string) ([]llm.Message, []llm.Drop)
+	// batchWaitCap overrides the package batchWaitCap in unit tests, so a
+	// test can reach the cap without waiting minutes. Zero in production.
+	batchWaitCap time.Duration
 	// streamRetrySleep and streamRetryRand override backoff sleep and jitter
 	// draws in unit tests. Nil in production.
 	streamRetrySleep func(context.Context, time.Duration) error
