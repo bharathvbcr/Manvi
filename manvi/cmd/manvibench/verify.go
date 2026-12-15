@@ -4,12 +4,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
+	"time"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
 )
 
@@ -92,6 +96,95 @@ func VerifySandbox(
 			err, strings.TrimSpace(stdoutBuf.String()))
 	}
 	return res, nil
+}
+
+// VerifyTaskCommand executes a task's configured verify_command inside
+// sandboxDir using childenv.Inherit() credential hygiene and process-group
+// teardown. Exit code 0 indicates pass.
+func VerifyTaskCommand(
+	ctx context.Context,
+	task Task,
+	sandboxDir string,
+) (VerifyResult, error) {
+	if len(task.Meta.VerifyCommand) == 0 {
+		return VerifyResult{}, fmt.Errorf("task %s has no verify_command", task.Meta.Name)
+	}
+	workDir := sandboxDir
+	if task.Meta.Repo != nil && strings.TrimSpace(task.Meta.Repo.Subdir) != "" {
+		workDir = filepath.Join(sandboxDir, filepath.Clean(task.Meta.Repo.Subdir))
+	}
+
+	timeout := time.Duration(task.Meta.Timeout) * time.Second
+	if timeout <= 0 {
+		timeout = 120 * time.Second
+	}
+	vCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	argv := task.Meta.VerifyCommand
+	cmd := exec.CommandContext(vCtx, argv[0], argv[1:]...) //nolint:gosec // task verify_command is operator-configured benchmark manifest data
+	cmd.Dir = workDir
+	cmd.Env = setEnvVar(childenv.Inherit(), "PYTHONDONTWRITEBYTECODE", "1")
+	cmd.WaitDelay = driverWaitDelay
+	proc.ConfigureGroup(cmd)
+
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return VerifyResult{}, fmt.Errorf("verify_command stdout pipe: %w", err)
+	}
+	stderrPipe, err := cmd.StderrPipe()
+	if err != nil {
+		return VerifyResult{}, fmt.Errorf("verify_command stderr pipe: %w", err)
+	}
+	started := time.Now()
+	if err := cmd.Start(); err != nil {
+		return VerifyResult{}, fmt.Errorf("start verify_command %q: %w", argv[0], err)
+	}
+	pid := cmd.Process.Pid
+
+	var stdoutBuf, stderrBuf bytes.Buffer
+	outDone := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(&stdoutBuf, io.LimitReader(stdoutPipe, maxVerifyOutputBytes))
+		close(outDone)
+	}()
+	_, _ = io.Copy(&stderrBuf, io.LimitReader(stderrPipe, maxVerifyOutputBytes))
+	<-outDone
+
+	waitErr := cmd.Wait()
+	proc.KillGroup(pid)
+
+	exitCode := 0
+	if errors.Is(vCtx.Err(), context.DeadlineExceeded) {
+		exitCode = 124
+	} else if waitErr != nil {
+		var exitErr *exec.ExitError
+		if errors.As(waitErr, &exitErr) {
+			exitCode = exitErr.ExitCode()
+		} else {
+			exitCode = 1
+		}
+	}
+
+	combined := strings.TrimSpace(stdoutBuf.String())
+	if errStr := strings.TrimSpace(stderrBuf.String()); errStr != "" {
+		if combined != "" {
+			combined += "\n" + errStr
+		} else {
+			combined = errStr
+		}
+	}
+
+	return VerifyResult{
+		Task:   task.Meta.Name,
+		Passed: exitCode == 0,
+		Output: combined,
+		Record: map[string]any{
+			"command":   argv,
+			"exit_code": exitCode,
+			"wall_s":    round1(time.Since(started).Seconds()),
+		},
+	}, nil
 }
 
 func setEnvVar(env []string, key, value string) []string {

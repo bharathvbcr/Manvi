@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -12,22 +14,20 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
-	"github.com/bharathvbcr/Manvi/manvi/core/bus"
-	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/internal/harnessrun"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/gemini"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
-	"github.com/bharathvbcr/Manvi/manvi/llm/replay"
 	"github.com/bharathvbcr/Manvi/manvi/llm/xai"
-	"github.com/bharathvbcr/Manvi/manvi/session"
 )
 
-// RunnerConfig controls a manvibench sweep over bench/tasks/.
+// RunnerConfig controls a manvibench sweep over bench/tasks/ or a pinned
+// public-repo manifest.
 type RunnerConfig struct {
 	BenchRoot        string
 	TasksDir         string
+	ManifestPath     string
 	ResultsDir       string
 	WorkDir          string
 	Provider         string
@@ -37,6 +37,12 @@ type RunnerConfig struct {
 	ConfigName       string
 	Tag              string
 	Tasks            []string
+	Harnesses        []string
+	ManviCLI         bool
+	ScheduleMode     string
+	ScheduleSeed     int64
+	HarnessBinaries  map[string]string
+	DriverOverrides  map[string]HarnessDriver
 	Repeat           int
 	RepOffset        int
 	MaxSteps         int
@@ -80,17 +86,77 @@ type resolvedLocalEndpoint struct {
 	Version string
 }
 
-// RunResult summarizes a completed manvibench cell invocation.
+// RunResult summarizes a completed manvibench cell or head-to-head invocation.
 type RunResult struct {
 	OutDir          string
+	ReportPath      string
 	EpisodesWritten int
 	EpisodesKept    int
 	Summary         map[string]any
+	HeadToHead      *HeadToHeadReport
 }
 
-// Run executes the configured tasks across repeats, driving agent.Loop
-// in-process via internal/harnessrun and delegating grading to
-// `python3 -m mh.bench verify`.
+type resolvedDriver struct {
+	name   string
+	driver HarnessDriver
+	probe  DriverProbe
+}
+
+// BuildInterleavedSchedule builds the per-(task, rep) harness execution order
+// for active harnesses using either round-robin rotation ("rotate") or
+// deterministic seeded shuffling ("shuffle").
+func BuildInterleavedSchedule(
+	active []string,
+	tasks []Task,
+	repeat int,
+	repOffset int,
+	mode string,
+	seed int64,
+) ([]RoundOrder, error) {
+	normMode := strings.ToLower(strings.TrimSpace(mode))
+	if normMode == "" {
+		normMode = "rotate"
+	}
+	if normMode != "rotate" && normMode != "shuffle" {
+		return nil, fmt.Errorf("unsupported --schedule mode %q (want rotate or shuffle)", mode)
+	}
+	if len(active) == 0 {
+		return nil, nil
+	}
+
+	rounds := make([]RoundOrder, 0, repeat*len(tasks))
+	roundIdx := 0
+	for i := range repeat {
+		rep := repOffset + i
+		for _, task := range tasks {
+			order := make([]string, len(active))
+			switch normMode {
+			case "rotate":
+				shift := roundIdx % len(active)
+				for j := range active {
+					order[j] = active[(j+shift)%len(active)]
+				}
+			case "shuffle":
+				copy(order, active)
+				rng := rand.New(rand.NewPCG(uint64(seed), uint64(roundIdx)+1)) //nolint:gosec // deterministic benchmark order shuffle, not cryptographic
+				rng.Shuffle(len(order), func(a, b int) {
+					order[a], order[b] = order[b], order[a]
+				})
+			}
+			rounds = append(rounds, RoundOrder{
+				Task:  task.Meta.Name,
+				Rep:   rep,
+				Order: order,
+			})
+			roundIdx++
+		}
+	}
+	return rounds, nil
+}
+
+// Run executes the configured tasks across repeats and requested harnesses in
+// interleaved rounds, grading each isolated sandbox and writing episode JSON,
+// summary.json, and (for multi-harness runs) report.md.
 func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 	if cfg.Out == nil {
 		cfg.Out = os.Stdout
@@ -128,25 +194,57 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 	if cfg.WorkDir == "" {
 		cfg.WorkDir = filepath.Join(cfg.BenchRoot, ".manvibench-work")
 	}
-
-	allowUncontained := IsUncontainedOptOut(cfg.AllowUncontained)
-	if !allowUncontained {
-		probe := ContainmentProvesItself(ctx, cfg.BenchRoot, cfg.TasksDir)
-		if !probe.OK {
-			return RunResult{}, fmt.Errorf("%w (%s): %s; fix the backend or pass --allow-uncontained / %s=1",
-				errContainmentRefused, probe.Backend, probe.Detail, uncontainedEnvKey)
-		}
-		_, _ = fmt.Fprintf(cfg.Notes, "[manvibench] containment self-probe ok (%s): %s\n", probe.Backend, probe.Detail)
-	} else {
-		_, _ = fmt.Fprintf(cfg.Notes, "[manvibench] WARNING: running with OS containment opted out\n")
+	scheduleMode := strings.ToLower(strings.TrimSpace(cfg.ScheduleMode))
+	if scheduleMode == "" {
+		scheduleMode = "rotate"
 	}
 
-	tasks, err := LoadTasks(cfg.TasksDir, cfg.Tasks)
+	requested := normalizeRequestedHarnesses(cfg.Harnesses, cfg.ManviCLI)
+	allResolved, active, unavailable, err := resolveAndProbeDrivers(ctx, requested, cfg)
+	if err != nil {
+		return RunResult{}, err
+	}
+	if len(active) == 0 {
+		var reasons []string
+		for _, u := range unavailable {
+			reasons = append(reasons, fmt.Sprintf("%s (%s)", u.name, u.probe.Reason))
+		}
+		return RunResult{}, fmt.Errorf("no requested harnesses are available on this host: %s", strings.Join(reasons, "; "))
+	}
+
+	hasInProcessManvi := false
+	for _, d := range active {
+		if d.name == "manvi" {
+			hasInProcessManvi = true
+			break
+		}
+	}
+
+	allowUncontained := IsUncontainedOptOut(cfg.AllowUncontained)
+	if hasInProcessManvi {
+		if !allowUncontained {
+			probe := ContainmentProvesItself(ctx, cfg.BenchRoot, cfg.TasksDir)
+			if !probe.OK {
+				return RunResult{}, fmt.Errorf("%w (%s): %s; fix the backend or pass --allow-uncontained / %s=1",
+					errContainmentRefused, probe.Backend, probe.Detail, uncontainedEnvKey)
+			}
+			_, _ = fmt.Fprintf(cfg.Notes, "[manvibench] containment self-probe ok (%s): %s\n", probe.Backend, probe.Detail)
+		} else {
+			_, _ = fmt.Fprintf(cfg.Notes, "[manvibench] WARNING: running with OS containment opted out\n")
+		}
+	}
+
+	var tasks []Task
+	if strings.TrimSpace(cfg.ManifestPath) != "" {
+		tasks, err = LoadTasksFromManifest(cfg.ManifestPath, cfg.Tasks)
+	} else {
+		tasks, err = LoadTasks(cfg.TasksDir, cfg.Tasks)
+	}
 	if err != nil {
 		return RunResult{}, err
 	}
 	if len(tasks) == 0 {
-		return RunResult{}, fmt.Errorf("no tasks found in %s", cfg.TasksDir)
+		return RunResult{}, fmt.Errorf("no tasks found")
 	}
 
 	useReplayDir := strings.TrimSpace(cfg.ReplayDir) != ""
@@ -243,7 +341,7 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		releaseLease  func()
 		resolvedLocal resolvedLocalEndpoint
 	)
-	if cfg.ProviderOverride == nil && !useReplayDir && providerName == local.Name {
+	if hasInProcessManvi && cfg.ProviderOverride == nil && !useReplayDir && providerName == local.Name {
 		requestedRuntime, err := normalizeLocalRuntime(cfg.Runtime)
 		if err != nil {
 			return RunResult{}, err
@@ -284,6 +382,27 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		return RunResult{}, err
 	}
 
+	activeNames := make([]string, 0, len(active))
+	activeByName := make(map[string]resolvedDriver, len(active))
+	for _, d := range active {
+		activeNames = append(activeNames, d.name)
+		activeByName[d.name] = d
+	}
+
+	schedule, err := BuildInterleavedSchedule(activeNames, tasks, cfg.Repeat, cfg.RepOffset, scheduleMode, cfg.ScheduleSeed)
+	if err != nil {
+		return RunResult{}, err
+	}
+
+	taskByName := make(map[string]Task, len(tasks))
+	taskNames := make([]string, 0, len(tasks))
+	for _, t := range tasks {
+		taskByName[t.Meta.Name] = t
+		taskNames = append(taskNames, t.Meta.Name)
+	}
+
+	multiHarness := len(requested) > 1 || (len(active) == 1 && active[0].name != "manvi")
+
 	configMeta := map[string]any{
 		"name":            cfg.ConfigName,
 		"runner":          "manvibench",
@@ -291,8 +410,11 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		"core_tools_only": cfg.CoreToolsOnly,
 		"effort":          cfg.Effort,
 		"effort_ceiling":  cfg.EffortCeiling,
+		"harnesses":       requested,
 	}
 	protocol := buildProtocol(ctx, cfg, reg, providerName, maxSteps, allowUncontained)
+	protocol["schedule_mode"] = scheduleMode
+	protocol["schedule_seed"] = cfg.ScheduleSeed
 	var seedBase any
 	if cfg.Seed != nil {
 		seedBase = *cfg.Seed
@@ -306,40 +428,74 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 	}
 	stampLocalEndpoint(protocol, resolvedLocal)
 	runMeta := map[string]any{
-		"runner":     "manvibench",
-		"started_at": time.Now().UTC().Format(time.RFC3339),
-		"repeat":     cfg.Repeat,
-		"rep_offset": cfg.RepOffset,
-		"seed_base":  seedBase,
-		"tag":        cfg.Tag,
+		"runner":           "manvibench",
+		"started_at":       time.Now().UTC().Format(time.RFC3339),
+		"repeat":           cfg.Repeat,
+		"rep_offset":       cfg.RepOffset,
+		"seed_base":        seedBase,
+		"tag":              cfg.Tag,
+		"schedule_mode":    scheduleMode,
+		"schedule_seed":    cfg.ScheduleSeed,
+		"active_harnesses": activeNames,
+		"execution_order":  schedule,
+	}
+	if len(unavailable) > 0 {
+		unavailList := make([]map[string]any, 0, len(unavailable))
+		for _, u := range unavailable {
+			unavailList = append(unavailList, map[string]any{
+				"harness": u.name,
+				"binary":  u.probe.Binary,
+				"reason":  u.probe.Reason,
+			})
+		}
+		runMeta["unavailable_harnesses"] = unavailList
 	}
 
 	written := 0
 	kept := 0
-	for i := range cfg.Repeat {
-		rep := cfg.RepOffset + i
+	for _, round := range schedule {
+		task := taskByName[round.Task]
 		var epSeed *int
 		if cfg.Seed != nil {
-			s := *cfg.Seed + rep
+			s := *cfg.Seed + round.Rep
 			epSeed = &s
 		}
-		for _, task := range tasks {
-			epPath := filepath.Join(outdir, EpisodeFilename(task.Meta.Name, rep))
+		for _, harnessName := range round.Order {
+			rd := activeByName[harnessName]
+			epDir := outdir
+			if multiHarness {
+				epDir = filepath.Join(outdir, Slugify(harnessName))
+				if err := os.MkdirAll(epDir, 0o755); err != nil {
+					return RunResult{}, err
+				}
+			}
+
+			epPath := filepath.Join(epDir, EpisodeFilename(task.Meta.Name, round.Rep))
 			if !cfg.Force {
 				if _, err := os.Stat(epPath); err == nil {
 					kept++
-					_, _ = fmt.Fprintf(cfg.Out, "  %-24s skip existing %s\n", task.Meta.Name, EpisodeFilename(task.Meta.Name, rep))
+					_, _ = fmt.Fprintf(cfg.Out, "  %-10s %-24s skip existing %s\n", harnessName, task.Meta.Name, EpisodeFilename(task.Meta.Name, round.Rep))
 					continue
 				}
 			}
-			payload, transcript, err := runOneEpisode(ctx, cfg, reg, task, rep, epSeed, maxSteps, allowUncontained, configMeta, protocol, runMeta, resolvedLocal)
+
+			harnessConfigMeta := cloneMap(configMeta)
+			harnessConfigMeta["harness"] = harnessName
+			if multiHarness {
+				harnessConfigMeta["name"] = harnessName
+			}
+
+			payload, transcript, err := runOneEpisodeWithDriver(
+				ctx, cfg, reg, rd.driver, task, round.Rep, epSeed, maxSteps,
+				allowUncontained, modelLabel, harnessConfigMeta, protocol, runMeta, resolvedLocal,
+			)
 			if err != nil {
 				return RunResult{}, err
 			}
-			if _, err := WriteEpisode(outdir, task.Meta.Name, rep, payload); err != nil {
+			if _, err := WriteEpisode(epDir, task.Meta.Name, round.Rep, payload); err != nil {
 				return RunResult{}, err
 			}
-			if _, err := writeEpisodeTranscript(cfg, outdir, task.Meta.Name, rep, payload.Model, transcript); err != nil {
+			if _, err := writeEpisodeTranscript(cfg, epDir, task.Meta.Name, round.Rep, payload.Model, transcript); err != nil {
 				return RunResult{}, err
 			}
 			written++
@@ -347,9 +503,15 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 			if payload.Row.Passed {
 				mark = "PASS"
 			}
-			_, _ = fmt.Fprintf(cfg.Out, "  %-24s %s  steps=%-3d calls=%-3d %5.1fs  out_tok=%-6d %s\n",
-				task.Meta.Name, mark, payload.Row.Steps, payload.Row.ToolCalls,
-				payload.Row.WallS, payload.Row.OutputTokens, payload.Row.StopReason)
+			if multiHarness {
+				_, _ = fmt.Fprintf(cfg.Out, "  %-10s %-24s %s  steps=%-3d calls=%-3d %5.1fs  out_tok=%-6d %s\n",
+					harnessName, task.Meta.Name, mark, payload.Row.Steps, payload.Row.ToolCalls,
+					payload.Row.WallS, payload.Row.OutputTokens, payload.Row.StopReason)
+			} else {
+				_, _ = fmt.Fprintf(cfg.Out, "  %-24s %s  steps=%-3d calls=%-3d %5.1fs  out_tok=%-6d %s\n",
+					task.Meta.Name, mark, payload.Row.Steps, payload.Row.ToolCalls,
+					payload.Row.WallS, payload.Row.OutputTokens, payload.Row.StopReason)
+			}
 		}
 	}
 
@@ -359,27 +521,137 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		"episodes_kept":    kept,
 		"force":            cfg.Force,
 	}
-	summary, err := WriteSummary(outdir, modelLabel, configMeta, protocol, outcomes)
+
+	if !multiHarness {
+		summary, err := WriteSummary(outdir, modelLabel, configMeta, protocol, outcomes)
+		if err != nil {
+			return RunResult{}, err
+		}
+		return RunResult{
+			OutDir:          outdir,
+			EpisodesWritten: written,
+			EpisodesKept:    kept,
+			Summary:         summary,
+		}, nil
+	}
+
+	// Multi-harness head-to-head aggregation: write per-harness summaries,
+	// aggregate top-level summary.json, and render report.md.
+	allRows := make([]map[string]any, 0, len(schedule)*len(active))
+	var harnessStats []HarnessSummaryStats
+	var unavailStats []HarnessSummaryStats
+
+	for _, rd := range allResolved {
+		if !rd.probe.Available {
+			st := HarnessSummaryStats{
+				Harness:           rd.name,
+				Available:         false,
+				Binary:            rd.probe.Binary,
+				UnavailableReason: rd.probe.Reason,
+			}
+			harnessStats = append(harnessStats, st)
+			unavailStats = append(unavailStats, st)
+			continue
+		}
+		hDir := filepath.Join(outdir, Slugify(rd.name))
+		hCfg := cloneMap(configMeta)
+		hCfg["name"] = rd.name
+		hCfg["harness"] = rd.name
+		hSummary, err := WriteSummary(hDir, modelLabel, hCfg, protocol, outcomes)
+		if err != nil {
+			return RunResult{}, fmt.Errorf("write summary for harness %s: %w", rd.name, err)
+		}
+		hRows := extractSummaryRows(hSummary)
+		allRows = append(allRows, hRows...)
+		harnessStats = append(harnessStats, ComputeHarnessStats(rd.name, rd.probe.Binary, hRows))
+	}
+
+	report := HeadToHeadReport{
+		Tag:             cfg.Tag,
+		ScheduleMode:    scheduleMode,
+		Seed:            cfg.ScheduleSeed,
+		Repeat:          cfg.Repeat,
+		Tasks:           taskNames,
+		ActiveHarnesses: activeNames,
+		Unavailable:     unavailStats,
+		Harnesses:       harnessStats,
+		ExecutionOrder:  schedule,
+	}
+
+	reportPath, err := WriteHeadToHeadReport(outdir, report)
 	if err != nil {
+		return RunResult{}, fmt.Errorf("write head-to-head report: %w", err)
+	}
+
+	totalPassed := 0
+	totalWall := 0.0
+	totalOutTok := 0
+	totalToolErrs := 0
+	allWalls := make([]float64, 0, len(allRows))
+	for _, r := range allRows {
+		if b, _ := r["passed"].(bool); b {
+			totalPassed++
+		}
+		w := asFloat(r["wall_s"])
+		totalWall += w
+		allWalls = append(allWalls, w)
+		totalOutTok += asInt(r["output_tokens"])
+		totalToolErrs += asInt(r["tool_errors"])
+	}
+	passRate := 0.0
+	if len(allRows) > 0 {
+		passRate = round1(100.0 * float64(totalPassed) / float64(len(allRows)))
+	}
+
+	summary := map[string]any{
+		"model":                 modelLabel,
+		"config":                configMeta,
+		"n":                     len(allRows),
+		"passed":                totalPassed,
+		"pass_rate":             passRate,
+		"wall_s":                round1(totalWall),
+		"wall_spread":           ComputeWallSpread(allWalls),
+		"tool_errors":           totalToolErrs,
+		"output_tokens":         totalOutTok,
+		"repeat":                cfg.Repeat,
+		"rep_offset":            cfg.RepOffset,
+		"protocol":              protocol,
+		"schedule_mode":         scheduleMode,
+		"schedule_seed":         cfg.ScheduleSeed,
+		"active_harnesses":      activeNames,
+		"unavailable_harnesses": unavailStats,
+		"harnesses":             harnessStats,
+		"execution_order":       schedule,
+		"report_path":           reportPath,
+		"outcomes":              outcomes,
+		"episodes":              allRows,
+		"rows":                  []any{},
+	}
+	if err := WriteJSONAtomic(filepath.Join(outdir, "summary.json"), summary); err != nil {
 		return RunResult{}, err
 	}
+
 	return RunResult{
 		OutDir:          outdir,
+		ReportPath:      reportPath,
 		EpisodesWritten: written,
 		EpisodesKept:    kept,
 		Summary:         summary,
+		HeadToHead:      &report,
 	}, nil
 }
 
-func runOneEpisode(
+func runOneEpisodeWithDriver(
 	ctx context.Context,
 	cfg RunnerConfig,
 	reg *flags.Registry,
+	driver HarnessDriver,
 	task Task,
 	rep int,
 	epSeed *int,
 	maxSteps int,
 	allowUncontained bool,
+	cellModel string,
 	configMeta map[string]any,
 	protocol map[string]any,
 	runMeta map[string]any,
@@ -393,7 +665,7 @@ func runOneEpisode(
 	if err := os.MkdirAll(cfg.WorkDir, 0o755); err != nil {
 		return EpisodePayload{}, nil, err
 	}
-	epRoot, err := os.MkdirTemp(cfg.WorkDir, fmt.Sprintf("ep-%s-rep%d-*", task.Meta.Name, rep))
+	epRoot, err := os.MkdirTemp(cfg.WorkDir, fmt.Sprintf("ep-%s-%s-rep%d-*", Slugify(driver.Name()), Slugify(task.Meta.Name), rep))
 	if err != nil {
 		return EpisodePayload{}, nil, err
 	}
@@ -404,138 +676,50 @@ func runOneEpisode(
 	if err := os.MkdirAll(privateTmpDir, 0o700); err != nil {
 		return EpisodePayload{}, nil, err
 	}
-	if err := task.Materialise(sandboxDir); err != nil {
+	if err := task.MaterialiseContext(ctx, sandboxDir); err != nil {
 		return EpisodePayload{}, nil, err
 	}
 
-	containmentMode := devcouncil.ContainmentWorkspace
-	if allowUncontained {
-		containmentMode = devcouncil.ContainmentOff
-	}
-	denyPaths := ProtectedRoots(cfg.BenchRoot, task.Dir)
-
-	subMeter := &SubAgentMeter{}
-	subRunner := newMeteredSubAgentRunner(subMeter, cfg.SubAgentOverride)
-
-	pipeline, err := harnessrun.BuildPipeline(harnessrun.PipelineConfig{
-		Flags:                    reg,
-		Root:                     sandboxDir,
-		ExecContainment:          containmentMode,
-		ExecContainmentDenyPaths: denyPaths,
-		ExecContainmentTmpDir:    privateTmpDir,
-		SubAgent:                 subRunner,
+	driverOut, err := driver.RunEpisode(ctx, EpisodeRequest{
+		Task:             task,
+		Rep:              rep,
+		SandboxDir:       sandboxDir,
+		PrivateTmpDir:    privateTmpDir,
+		BenchRoot:        cfg.BenchRoot,
+		Model:            cfg.Model,
+		MaxSteps:         maxSteps,
+		Timeout:          cfg.Timeout,
+		AllowUncontained: allowUncontained,
+		Effort:           cfg.Effort,
+		EffortCeiling:    cfg.EffortCeiling,
+		Notes:            cfg.Notes,
+		Flags:            reg,
+		ReplayDir:        cfg.ReplayDir,
+		ProviderOverride: cfg.ProviderOverride,
+		SubAgentOverride: cfg.SubAgentOverride,
+		ResolvedLocal:    resolvedLocal,
 	})
 	if err != nil {
 		return EpisodePayload{}, nil, err
 	}
-	defer pipeline.Close()
-
-	epCtx, cancel := context.WithTimeout(ctx, cfg.Timeout)
-	defer cancel()
-
-	providerOverride := cfg.ProviderOverride
-	if providerOverride == nil && strings.TrimSpace(cfg.ReplayDir) != "" {
-		fixturePath, fErr := resolveReplayFixturePath(cfg.ReplayDir, task.Meta.Name, rep)
-		if fErr != nil {
-			return EpisodePayload{}, nil, fErr
-		}
-		rp, lErr := replay.Load(fixturePath)
-		if lErr != nil {
-			return EpisodePayload{}, nil, lErr
-		}
-		providerOverride = rp
-	}
-
-	env, err := harnessrun.BuildRunEnv(epCtx, cfg.Notes, reg, pipeline.Tools, harnessrun.RunEnvHooks{
-		ProviderOverride:      providerOverride,
-		ModelOverride:         cfg.Model,
-		EffortOverride:        cfg.Effort,
-		EffortCeilingOverride: cfg.EffortCeiling,
-		ProviderHooks: harnessrun.ProviderHooks{
-			ResolveLocalEndpoint: func(_ context.Context, _ *flags.Registry, declared string, resolve func() (credentials.Secret, error), _ io.Writer, _ string) (string, func() (credentials.Secret, error)) {
-				if resolvedLocal.BaseURL == "" {
-					return declared, resolve
-				}
-				if resolvedLocal.Named {
-					return resolvedLocal.BaseURL, resolve
-				}
-				return resolvedLocal.BaseURL, nil
-			},
-		},
-	})
-	if err != nil {
-		return EpisodePayload{}, nil, err
-	}
-
-	log := session.NewLog()
-	coreOnly := harnessrun.CoreToolsOnly(reg, env.Provider.Name())
-	harnessrun.ReplayToolActivations(log, pipeline.Tools)
-	harnessrun.AttachToolActivationLogger(log, pipeline.Tools)
-	surface := harnessrun.BuildTurnSurface(pipeline.Tools, coreOnly, harnessrun.DynamicToolsEnabled(reg, env.Provider.Name()), nil)
-	if surface.Dynamic {
-		harnessrun.PrepareSessionTools(reg, log, surface.Tools, env.Provider.Name())
-	}
-
-	busStats := &BusTelemetry{}
-	sessionID := fmt.Sprintf("manvibench-%s-rep%d-%d", task.Meta.Name, rep, time.Now().UnixNano())
-	systemPrompt := buildBenchSystemPrompt(task, sandboxDir)
-
-	if cfg.SubAgentOverride == nil {
-		subRunner.attach(benchSubAgentConfig{
-			provider:        env.Provider,
-			models:          env.Models,
-			model:           env.Model,
-			effort:          env.Effort,
-			effortCeiling:   env.EffortCeiling,
-			coreToolsOnly:   coreOnly,
-			assertInvariant: harnessrun.AssertInvariant(reg),
-			systemPrompt:    systemPrompt,
-			sessionID:       sessionID,
-			repoPath:        sandboxDir,
-			native:          pipeline.Native,
-			tools:           surface.Tools,
-		})
-	}
-
-	loop, err := harnessrun.NewTurnLoop(harnessrun.TurnFace{
-		MaxSteps: maxSteps,
-		AttachBus: func(loopBus *bus.Bus) error {
-			return busStats.Attach(loopBus)
-		},
-	}, harnessrun.TurnDeps{
-		Provider:        env.Provider,
-		Models:          env.Models,
-		Model:           env.Model,
-		Effort:          env.Effort,
-		EffortCeiling:   env.EffortCeiling,
-		SystemPrompt:    systemPrompt,
-		CoreToolsOnly:   coreOnly,
-		AssertInvariant: harnessrun.AssertInvariant(reg),
-		SessionID:       sessionID,
-		RepoPath:        sandboxDir,
-		Log:             log,
-		Tools:           surface.Tools,
-	})
-	if err != nil {
-		return EpisodePayload{}, nil, err
-	}
-
-	started := time.Now()
-	outcome, loopErr := loop.Run(epCtx, llm.Message{
-		Role:    llm.RoleUser,
-		Content: []llm.ContentBlock{llm.TextBlock{Text: task.Instruction}},
-	})
-	wallS := round1(time.Since(started).Seconds())
-
-	tel, toolErrors, errSamples := CollectTelemetry(outcome, log, busStats, subMeter)
 
 	verifyCtx, verifyCancel := context.WithTimeout(ctx, time.Duration(task.Meta.Timeout+30)*time.Second)
 	defer verifyCancel()
-	verifyRes, verifyErr := VerifySandbox(verifyCtx, cfg.BenchRoot, cfg.TasksDir, task.Meta.Name, sandboxDir, allowUncontained)
+
+	var (
+		verifyRes VerifyResult
+		verifyErr error
+	)
+	if len(task.Meta.VerifyCommand) > 0 {
+		verifyRes, verifyErr = VerifyTaskCommand(verifyCtx, task, sandboxDir)
+	} else {
+		verifyRes, verifyErr = VerifySandbox(verifyCtx, cfg.BenchRoot, cfg.TasksDir, task.Meta.Name, sandboxDir, allowUncontained)
+	}
 
 	passed := false
 	verifyOutput := ""
 	var verifyRecord map[string]any
+	errSamples := driverOut.Errors
 	if verifyErr != nil {
 		verifyOutput = "VERIFY BRIDGE ERROR: " + verifyErr.Error()
 		errSamples = append(errSamples, verifyOutput)
@@ -545,38 +729,30 @@ func runOneEpisode(
 		verifyRecord = verifyRes.Record
 	}
 
-	stopReason := string(outcome.StopReason)
-	finished := loopErr == nil && !outcome.TruncatedBySteps && !outcome.FinalTruncated && !outcome.FinalEmpty
-	if loopErr != nil {
-		stopReason = "loop_error"
-		errSamples = append(errSamples, env.Scrubber.Clean(loopErr.Error()))
-	} else if outcome.TruncatedBySteps {
-		stopReason = "max_steps"
-	} else if stopReason == "" {
-		stopReason = "end_turn"
-	}
-
-	modelName := cfg.Model
+	modelName := cellModel
 	if modelName == "" {
-		modelName = env.Model
+		modelName = driverOut.Model
 	}
 
 	row := EpisodeRow{
 		Task:              task.Meta.Name,
 		Rep:               rep,
+		Harness:           driver.Name(),
 		Seed:              epSeed,
 		Passed:            passed,
-		Finished:          finished,
-		StopReason:        stopReason,
-		Steps:             outcome.Steps,
-		ToolCalls:         outcome.ToolCalls,
-		WallS:             wallS,
-		PromptTokens:      outcome.Usage.InputTokens,
-		OutputTokens:      outcome.Usage.OutputTokens,
-		ToolErrors:        toolErrors,
-		ToolCallTelemetry: tel.ToolCalls,
+		Finished:          driverOut.Finished,
+		ExitCode:          driverOut.ExitCode,
+		StopReason:        driverOut.StopReason,
+		Steps:             driverOut.Steps,
+		ToolCalls:         driverOut.ToolCalls,
+		WallS:             driverOut.WallS,
+		PromptTokens:      driverOut.PromptTokens,
+		OutputTokens:      driverOut.OutputTokens,
+		CostUSD:           driverOut.CostUSD,
+		ToolErrors:        driverOut.ToolErrors,
+		ToolCallTelemetry: driverOut.Manvi.ToolCalls,
 		Errors:            errSamples,
-		Manvi:             tel,
+		Manvi:             driverOut.Manvi,
 	}
 
 	return EpisodePayload{
@@ -588,8 +764,8 @@ func runOneEpisode(
 		Run:          runMeta,
 		VerifyOutput: verifyOutput,
 		VerifyRecord: verifyRecord,
-		Manvi:        tel,
-	}, &episodeTranscript{log: log, usage: outcome.Usage, scrub: env.Scrubber.Clean}, nil
+		Manvi:        driverOut.Manvi,
+	}, driverOut.Transcript, nil
 }
 
 func resolveBenchLocalEndpoint(
@@ -690,6 +866,80 @@ func formatAmbiguousLocalServers(servers []local.Server) error {
 	}
 	return fmt.Errorf("multiple local servers are running (%s); refusing to guess — pass one of: %s",
 		strings.Join(descriptions, ", "), strings.Join(flagsList, " or "))
+}
+
+func normalizeRequestedHarnesses(harnesses []string, manviCLI bool) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, h := range harnesses {
+		name := strings.ToLower(strings.TrimSpace(h))
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		out = append(out, name)
+	}
+	if len(out) == 0 {
+		if manviCLI {
+			return []string{"manvi-cli"}
+		}
+		return []string{"manvi"}
+	}
+	if manviCLI && !seen["manvi-cli"] {
+		out = append(out, "manvi-cli")
+	}
+	return out
+}
+
+func resolveAndProbeDrivers(
+	ctx context.Context,
+	requested []string,
+	cfg RunnerConfig,
+) (all []resolvedDriver, active []resolvedDriver, unavailable []resolvedDriver, err error) {
+	factoryCfg := DriverFactoryConfig{Binaries: cfg.HarnessBinaries}
+	for _, name := range requested {
+		var drv HarnessDriver
+		if cfg.DriverOverrides != nil {
+			if override, ok := cfg.DriverOverrides[name]; ok && override != nil {
+				drv = override
+			}
+		}
+		if drv == nil {
+			var rErr error
+			drv, rErr = ResolveDriver(name, factoryCfg)
+			if rErr != nil {
+				return nil, nil, nil, rErr
+			}
+		}
+		probe := drv.Probe(ctx)
+		rd := resolvedDriver{name: drv.Name(), driver: drv, probe: probe}
+		all = append(all, rd)
+		if probe.Available {
+			active = append(active, rd)
+		} else {
+			unavailable = append(unavailable, rd)
+			_, _ = fmt.Fprintf(cfg.Notes, "[manvibench] harness %q unavailable (%s); recording as unavailable and continuing\n", rd.name, probe.Reason)
+		}
+	}
+	return all, active, unavailable, nil
+}
+
+func cloneMap(src map[string]any) map[string]any {
+	dst := make(map[string]any, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
+func extractSummaryRows(summary map[string]any) []map[string]any {
+	raw, err := json.Marshal(summary["rows"])
+	if err != nil {
+		return nil
+	}
+	var rows []map[string]any
+	_ = json.Unmarshal(raw, &rows)
+	return rows
 }
 
 func buildBenchSystemPrompt(task Task, sandboxDir string) string {
