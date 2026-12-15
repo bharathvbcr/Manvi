@@ -731,15 +731,25 @@ export function changelogProblems(root, opts = {}) {
 
 /**
  * Collect repository-relative paths changed relative to `baseRef` (if set)
- * and/or in the working tree. Returns an empty array if `root` is not a git
- * checkout.
+ * and/or in the working tree. When `baseRef` (or `GITHUB_BASE_REF`) is set
+ * and cannot be diffed, returns a non-null `error` so callers fail closed
+ * instead of silently treating the diff as empty.
  *
  * @param {string} root
  * @param {string} [baseRef]
- * @returns {string[]}
+ * @returns {{ files: string[], error: string | null }}
  */
 function gitChangedFiles(root, baseRef) {
-  if (!existsSync(path.join(root, ".git"))) return [];
+  const effectiveBase = baseRef || process.env.GITHUB_BASE_REF || "";
+  if (!existsSync(path.join(root, ".git"))) {
+    if (effectiveBase) {
+      return {
+        files: [],
+        error: `cannot diff against base ref ${JSON.stringify(effectiveBase)}: ${root} is not a git checkout`,
+      };
+    }
+    return { files: [], error: null };
+  }
   /** @type {Set<string>} */
   const files = new Set();
   const git = (/** @type {string[]} */ args) =>
@@ -758,29 +768,40 @@ function gitChangedFiles(root, baseRef) {
     // Ignore non-git or unreadable status.
   }
 
-  const effectiveBase = baseRef || process.env.GITHUB_BASE_REF || "";
   if (effectiveBase) {
-    for (const candidate of [`origin/${effectiveBase}`, effectiveBase]) {
+    const candidates = [`origin/${effectiveBase}`, effectiveBase];
+    let resolved = false;
+    /** @type {unknown} */
+    let lastErr = null;
+    for (const candidate of candidates) {
       try {
         const out = git(["diff", "--name-only", `${candidate}...HEAD`]);
         for (const line of out.split(/\r?\n/)) {
           const trimmed = line.trim();
           if (trimmed) files.add(trimmed.replace(/\\/g, "/"));
         }
+        resolved = true;
         break;
-      } catch {
+      } catch (err) {
+        lastErr = err;
         // Try next candidate ref.
       }
     }
+    if (!resolved) {
+      return {
+        files: [...files].sort(),
+        error: `cannot diff against base ref ${JSON.stringify(effectiveBase)} (tried ${candidates.join(", ")}): ${firstLine(lastErr)}; ensure full git history is fetched (fetch-depth: 0)`,
+      };
+    }
   }
 
-  return [...files].sort();
+  return { files: [...files].sort(), error: null };
 }
 
 /**
  * Fail when any tracked contract surface (`contracts/upgrade-surface.json` or
  * `contracts/serve.ops.schema.json`) changed without a corresponding `breaking`
- * or `migration` fragment under `changelog.d/`.
+ * or `migration` fragment in the changed files under `changelog.d/`.
  *
  * @param {string} root
  * @param {{
@@ -791,19 +812,30 @@ function gitChangedFiles(root, baseRef) {
  * @returns {string[]}
  */
 export function contractDiffProblems(root, opts = {}) {
-  const changed = Array.isArray(opts.changedFiles)
-    ? opts.changedFiles.map((f) => f.replace(/\\/g, "/"))
-    : gitChangedFiles(root, opts.baseRef);
+  /** @type {string[]} */
+  let changed;
+  if (Array.isArray(opts.changedFiles)) {
+    changed = opts.changedFiles.map((f) => f.replace(/\\/g, "/"));
+  } else {
+    const diff = gitChangedFiles(root, opts.baseRef);
+    if (diff.error) {
+      return [`contract diff check could not run: ${diff.error}`];
+    }
+    changed = diff.files;
+  }
 
-  const touchedContracts = CONTRACT_GATED_PATHS.filter((p) => changed.includes(p));
+  const changedSet = new Set(changed);
+  const touchedContracts = CONTRACT_GATED_PATHS.filter((p) => changedSet.has(p));
   if (touchedContracts.length === 0) return [];
 
   const fragments = Array.isArray(opts.fragments) ? opts.fragments : loadFragments(root).fragments;
-  const hasUpgradeNotice = fragments.some((f) => f.kind === "breaking" || f.kind === "migration");
+  const hasUpgradeNotice = fragments.some(
+    (f) => changedSet.has(`changelog.d/${f.file.replace(/\\/g, "/")}`) && (f.kind === "breaking" || f.kind === "migration"),
+  );
   if (hasUpgradeNotice) return [];
 
   return [
-    `contract surface changed (${touchedContracts.join(", ")}) without a \`breaking\` or \`migration\` fragment under changelog.d/`,
+    `contract surface changed (${touchedContracts.join(", ")}) without a \`breaking\` or \`migration\` fragment in changed files under changelog.d/`,
   ];
 }
 

@@ -39,6 +39,7 @@ import (
 
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/internal/hygiene"
+	"github.com/bharathvbcr/Manvi/manvi/internal/schemaval"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 )
 
@@ -371,7 +372,7 @@ type Tool struct {
 	// dynamic mode is off or the loop is narrowed to core tools only.
 	DynamicOnly bool
 
-	compiled *compiledSchema
+	compiled *schemaval.CompiledSchema
 	// Discovery marks a tool that searches or activates other tools under
 	// dynamic mode (devcouncil_search_tools, devcouncil_activate_tools).
 	// Discovery tools are omitted from offered schemas under ProfileFull.
@@ -512,7 +513,7 @@ func (r *Registry) Register(t Tool) error {
 	if t.Handler == nil {
 		return fmt.Errorf("tools: %q has no handler", t.Schema.Name)
 	}
-	compiled, err := compileInputSchema(t.Schema.Name, t.Schema.InputSchema)
+	compiled, err := schemaval.CompileInputSchema(t.Schema.Name, t.Schema.InputSchema)
 	if err != nil {
 		return err
 	}

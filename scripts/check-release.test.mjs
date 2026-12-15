@@ -917,7 +917,7 @@ describe("changelog fragments and renderer", () => {
     assert.ok(notesDrift.some((e) => e.includes("does not match rendered changelog.d/")), notesDrift.join("\n"));
   });
 
-  it("gates changes to contracts/upgrade-surface.json and serve.ops.schema.json on a breaking or migration fragment", () => {
+  it("gates changes to contracts/upgrade-surface.json and serve.ops.schema.json on a breaking or migration fragment in changed files", () => {
     const fixedOnly = [{ file: "001.json", kind: /** @type {const} */ ("fixed"), consumers: ["cli"], summary: "fix" }];
     const withBreaking = [
       ...fixedOnly,
@@ -947,14 +947,127 @@ describe("changelog fragments and renderer", () => {
     assert.equal(serveFail.length, 1);
     assert.match(serveFail[0], /contracts\/serve\.ops\.schema\.json/);
 
-    // Passes when a breaking or migration fragment is present.
+    // Pre-existing unedited breaking/migration fragments in changelog.d/ do NOT satisfy the gate.
+    const preexistingBreakingFail = contractDiffProblems(REPO_ROOT, {
+      changedFiles: ["contracts/upgrade-surface.json"],
+      fragments: withBreaking,
+    });
+    assert.equal(preexistingBreakingFail.length, 1);
+    assert.match(preexistingBreakingFail[0], /contracts\/upgrade-surface\.json/);
+
+    const preexistingMigrationFail = contractDiffProblems(REPO_ROOT, {
+      changedFiles: ["contracts/serve.ops.schema.json"],
+      fragments: withMigration,
+    });
+    assert.equal(preexistingMigrationFail.length, 1);
+    assert.match(preexistingMigrationFail[0], /contracts\/serve\.ops\.schema\.json/);
+
+    // A non-upgrade (fixed) fragment in changedFiles does NOT satisfy the gate even with a pre-existing breaking fragment.
+    const nonUpgradeChangedFail = contractDiffProblems(REPO_ROOT, {
+      changedFiles: ["contracts/upgrade-surface.json", "changelog.d/001.json"],
+      fragments: withBreaking,
+    });
+    assert.equal(nonUpgradeChangedFail.length, 1);
+    assert.match(nonUpgradeChangedFail[0], /contracts\/upgrade-surface\.json/);
+
+    // A deleted breaking fragment (present in changedFiles, absent from loaded fragments) does NOT satisfy the gate.
+    const deletedFragmentFail = contractDiffProblems(REPO_ROOT, {
+      changedFiles: ["contracts/upgrade-surface.json", "changelog.d/999-deleted.json"],
+      fragments: fixedOnly,
+    });
+    assert.equal(deletedFragmentFail.length, 1);
+    assert.match(deletedFragmentFail[0], /contracts\/upgrade-surface\.json/);
+
+    // Passes when a breaking or migration fragment is in changedFiles.
     assert.deepEqual(
-      contractDiffProblems(REPO_ROOT, { changedFiles: ["contracts/upgrade-surface.json"], fragments: withBreaking }),
+      contractDiffProblems(REPO_ROOT, {
+        changedFiles: ["contracts/upgrade-surface.json", "changelog.d/002.json"],
+        fragments: withBreaking,
+      }),
       [],
     );
     assert.deepEqual(
-      contractDiffProblems(REPO_ROOT, { changedFiles: ["contracts/serve.ops.schema.json"], fragments: withMigration }),
+      contractDiffProblems(REPO_ROOT, {
+        changedFiles: ["contracts/serve.ops.schema.json", "changelog.d/003.json"],
+        fragments: withMigration,
+      }),
       [],
     );
+
+    // Normalizes Windows path separators when matching changedFiles against changelog.d/<file>.
+    assert.deepEqual(
+      contractDiffProblems(REPO_ROOT, {
+        changedFiles: ["contracts\\upgrade-surface.json", "changelog.d\\002.json"],
+        fragments: withBreaking,
+      }),
+      [],
+    );
+  });
+
+  it("fails closed on unresolved baseRef and respects local/diffed git history", () => {
+    const repo = mkdtempSync(path.join(tmpdir(), "manvi-contract-diff-"));
+    tempDirs.push(repo);
+    const git = (/** @type {string[]} */ args) =>
+      execFileSync("git", ["-C", repo, ...args], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: "Test",
+          GIT_AUTHOR_EMAIL: "test@example.com",
+          GIT_COMMITTER_NAME: "Test",
+          GIT_COMMITTER_EMAIL: "test@example.com",
+        },
+      });
+
+    git(["init", "-b", "main"]);
+    mkdirSync(path.join(repo, "contracts"), { recursive: true });
+    mkdirSync(path.join(repo, "changelog.d"), { recursive: true });
+    writeFileSync(path.join(repo, "contracts", "upgrade-surface.json"), '{"version":1}\n');
+    writeFileSync(
+      path.join(repo, "changelog.d", "001-existing-breaking.json"),
+      JSON.stringify({ kind: "breaking", consumers: ["cli"], summary: "Pre-existing breaking change." }, null, 2) + "\n",
+    );
+    git(["add", "."]);
+    git(["commit", "-m", "base"]);
+
+    // Unresolved baseRef must fail closed instead of returning [].
+    const unresolved = contractDiffProblems(repo, { baseRef: "does-not-exist" });
+    assert.equal(unresolved.length, 1);
+    assert.match(unresolved[0], /cannot diff against base ref/);
+    assert.match(unresolved[0], /does-not-exist/);
+
+    // Empty baseRef with GITHUB_BASE_REF unset checks working tree without failing on missing base ref.
+    const prevBaseRef = process.env.GITHUB_BASE_REF;
+    delete process.env.GITHUB_BASE_REF;
+    try {
+      assert.deepEqual(contractDiffProblems(repo), []);
+
+      // Uncommitted contract edit without a changed fragment fails even with pre-existing breaking fragment.
+      writeFileSync(path.join(repo, "contracts", "upgrade-surface.json"), '{"version":2}\n');
+      const dirtyFail = contractDiffProblems(repo);
+      assert.equal(dirtyFail.length, 1);
+      assert.match(dirtyFail[0], /contracts\/upgrade-surface\.json/);
+    } finally {
+      if (prevBaseRef === undefined) delete process.env.GITHUB_BASE_REF;
+      else process.env.GITHUB_BASE_REF = prevBaseRef;
+    }
+
+    // Commit contract edit on a feature branch without adding a new fragment -> fails against baseRef main.
+    git(["checkout", "-b", "feature"]);
+    git(["add", "contracts/upgrade-surface.json"]);
+    git(["commit", "-m", "update contract without fragment"]);
+    const branchFail = contractDiffProblems(repo, { baseRef: "main" });
+    assert.equal(branchFail.length, 1);
+    assert.match(branchFail[0], /contracts\/upgrade-surface\.json/);
+
+    // Adding a migration fragment in the same branch satisfies the gate against baseRef main.
+    writeFileSync(
+      path.join(repo, "changelog.d", "002-migration.json"),
+      JSON.stringify({ kind: "migration", consumers: ["serve"], summary: "Migrate upgrade surface." }, null, 2) + "\n",
+    );
+    git(["add", "changelog.d/002-migration.json"]);
+    git(["commit", "-m", "add migration fragment"]);
+    assert.deepEqual(contractDiffProblems(repo, { baseRef: "main" }), []);
   });
 });
