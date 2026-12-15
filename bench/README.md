@@ -27,10 +27,13 @@ selftest.py     proves the suite is valid before any GPU time is spent
 stress_test.py  adversarial tests of the harness itself, no GPU needed
 test_stats.py   bootstrap / Δ / seed unit tests, no GPU needed
 test_pool.py    cell-assembly guards and pooling refusals, no GPU needed
+test_external.py Terminal-Bench adapter, importer, and --reference-config tests
 test_runtime.py resume, extension and starvation semantics, no GPU needed
 test_compute.py nvidia-smi parse + tok/s, no GPU needed
 test_gemini_wire.py    Gemini request shape, no network or credential
 test_cerebras_wire.py  Cerebras request/response shape, no network or credential
+import_external.py     stdlib-only Terminal-Bench verdict/telemetry importer
+external/manvi_tb_agent.py Terminal-Bench agent adapter + tb-smoke-v1 runner
 ```
 
 ## Use
@@ -40,12 +43,14 @@ python3 selftest.py                 # every task starts broken, accepts its refe
 python3 stress_test.py              # harness defences, mock model, seconds
 python3 test_stats.py               # bootstrap CIs, paired Δ, seed pinning
 python3 test_pool.py                # cell assembly, pooling refusals, CLI end-to-end
+python3 test_external.py            # Terminal-Bench adapter, importer, --reference-config
 python3 test_runtime.py             # resume, extensions, starvation classification
 python3 test_compute.py             # nvidia-smi parse, decode tok/s
 python3 test_gemini_wire.py         # Gemini wire shape, no network
 python3 test_cerebras_wire.py       # Cerebras wire shape, no network
 python3 run.py --model qwen3.8:27b --config full --repeat 5 --seed 0 --tag grid
 python3 compare.py --tag grid --json-out results/stats.json
+python3 compare.py --tag tb-core-0.1.1 --reference-config manvi --json-out results/tb-compare.json
 python3 compare.py --tag pr-gate --baseline paper/stats-ext-cerebras.json --max-drop 0.05 --fail-on-regression --json-out results/pr-gate.json
 python3 grid.py --smoke             # CUDA host: one cell, prove the box
 python3 grid.py --tag hard --models mid --configs full,baseline --hard

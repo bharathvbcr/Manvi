@@ -135,7 +135,7 @@ def _fmt_ci(trip, as_pct=True):
     return f"{m:+.3f}  [{lo:+.3f}, {hi:+.3f}]"
 
 
-def grouped(runs, allow_drift=False):
+def grouped(runs, allow_drift=False, reference_config="full"):
     """(model, config_name) -> merged rows, refusing an unsound merge.
 
     Two directories only pool into one cell when they agree on config flags
@@ -174,7 +174,7 @@ def grouped(runs, allow_drift=False):
         problems.append(f"seed/rep mismatch -- deltas pair by rep: {c}")
     for c in seed_reuse(rows_by_cell):
         problems.append(f"duplicated sample: {c}")
-    for c in contrast_conflicts(rows_by_cell):
+    for c in contrast_conflicts(rows_by_cell, reference_config=reference_config):
         problems.append(f"unpairable contrast: {c}")
 
     if problems:
@@ -583,7 +583,7 @@ def _cell_estimate(rows, sensitivity=False):
     return rates, dens, ci
 
 
-def _pair_weights(cell_denoms):
+def _pair_weights(cell_denoms, reference_config="full"):
     """pair_weights(model, abl, reps) over these per-cell denominators."""
     def pair_weights(model, abl, reps):
         """Episodes behind each paired repeat: the thinner arm bounds the pair.
@@ -593,23 +593,40 @@ def _pair_weights(cell_denoms):
         minimum keeps a pair no stronger than its weaker half when they do
         not, which the §7 sensitivity pass (rows removed per arm) produces.
         """
-        f = cell_denoms.get(f"{model}|full", {})
+        f = cell_denoms.get(f"{model}|{reference_config}", {})
         a = cell_denoms.get(f"{model}|{abl}", {})
         return [min(f.get(r, 0), a.get(r, 0)) for r in reps]
     return pair_weights
 
 
-def _delta_ladder(by_model, pair_weights):
+def _comparators_for(cfgs, reference_config="full"):
+    """Ordered comparator config names present in `cfgs` for `reference_config`.
+
+    When `reference_config` is `full`, the eight internal `ABLATIONS` keep
+    their canonical order so frozen paper reports are bit-identical, followed
+    by any additional non-reference configs sorted alphabetically. For any
+    other reference config (e.g. `manvi` against external harnesses), all
+    non-reference configs are discovered dynamically in sorted order.
+    """
+    if reference_config == "full":
+        ordered = [a for a in ABLATIONS if a in cfgs and a != reference_config]
+        seen = set(ordered)
+        extras = sorted(c for c in cfgs if c != reference_config and c not in seen)
+        return ordered + extras
+    return sorted(c for c in cfgs if c != reference_config)
+
+
+def _delta_ladder(by_model, pair_weights, reference_config="full"):
     """Yield (model, abl, by_rep, keys, deltas, ci) for every paired contrast."""
     for model, cfgs in by_model.items():
-        full = cfgs.get("full")
-        if not full:
+        ref = cfgs.get(reference_config)
+        if not ref:
             continue
-        for abl in ABLATIONS:
+        for abl in _comparators_for(cfgs, reference_config=reference_config):
             other = cfgs.get(abl)
             if not other:
                 continue
-            by_rep = deltas_by_repeat(full, other)
+            by_rep = deltas_by_repeat(ref, other)
             keys = sorted(by_rep)
             deltas = [by_rep[k] for k in keys]
             ci = bootstrap_ci(deltas, weights=pair_weights(model, abl, keys))
@@ -629,7 +646,7 @@ SENSITIVITY_RULE = (
     "primary analysis.")
 
 
-def _sensitivity(cells, report):
+def _sensitivity(cells, report, reference_config="full"):
     """The §7 sensitivity section, beside (never instead of) the primary one."""
     out_cells, sdens, by_model = {}, {}, {}
     for (model, cfg), cell in cells.items():
@@ -657,21 +674,25 @@ def _sensitivity(cells, report):
             entry["degenerate"] = why
         out_cells[key] = entry
 
-    pw = _pair_weights(sdens)
+    pw = _pair_weights(sdens, reference_config=reference_config)
     out_deltas, delta_by_rep = {}, {}
-    for model, abl, by_rep, keys, deltas, ci in _delta_ladder(by_model, pw):
+    for model, abl, by_rep, keys, deltas, ci in _delta_ladder(
+            by_model, pw, reference_config=reference_config):
         key = f"{model}|{abl}"
         delta_by_rep[(model, abl)] = by_rep
         out_deltas[key] = {"n": len(deltas), "reps": keys,
                            "mean": ci[0], "lo": ci[1], "hi": ci[2],
                            "primary_mean": report["deltas"][key]["mean"],
                            "sign_flipped": (ci[0] * report["deltas"][key]["mean"]) < 0}
-    conf, (k, alpha, level) = _confirmatory(delta_by_rep, pw)
-    primary_conf = report.get("confirmatory") or {}
-    for key, v in conf.items():
-        was = primary_conf.get(key, {}).get("supported")
-        v["primary_supported"] = was
-        v["verdict_changed"] = (was is not None and was != v["supported"])
+    if reference_config == "full":
+        conf, (k, alpha, level) = _confirmatory(delta_by_rep, pw)
+        primary_conf = report.get("confirmatory") or {}
+        for key, v in conf.items():
+            was = primary_conf.get(key, {}).get("supported")
+            v["primary_supported"] = was
+            v["verdict_changed"] = (was is not None and was != v["supported"])
+    else:
+        conf, (k, alpha, level) = {}, (0, None, None)
 
     affected = {k_: v for k_, v in out_cells.items() if v["n_infra"]}
     print("\n## §7 sensitivity: non-timeout serving errors removed\n")
@@ -699,8 +720,9 @@ def _sensitivity(cells, report):
 
 
 def stats_report(runs, allow_drift=False, coverage_trials=5000,
-                 coverage_skip_reason=None):
-    cells, prov = grouped(runs, allow_drift=allow_drift)
+                 coverage_skip_reason=None, reference_config="full"):
+    cells, prov = grouped(runs, allow_drift=allow_drift,
+                          reference_config=reference_config)
     if not cells:
         return {}
     # `cells`, `deltas`, `interaction`, `per_task` and `stops` are the sections
@@ -709,6 +731,8 @@ def stats_report(runs, allow_drift=False, coverage_trials=5000,
     report = {"cells": {}, "deltas": {}, "interaction": {}, "per_task": {},
               "stops": {}, "provenance": prov,
               "interaction_paired": {}, "degenerate_intervals": {}}
+    if reference_config != "full":
+        report["reference_config"] = reference_config
 
     pooled = [k for k, v in prov.items() if v["pooled"]]
     if pooled:
@@ -720,7 +744,8 @@ def stats_report(runs, allow_drift=False, coverage_trials=5000,
             print(f"  {k}\n      dirs {', '.join(v['dirs'])}\n"
                   f"      reps {v['reps']}{drift}")
     drift = contrast_drift({(m, c): prov[f"{m}|{c}"]["protocol"]
-                            for (m, c) in cells})
+                            for (m, c) in cells},
+                           reference_config=reference_config)
     if drift:
         print("\n## WARNING: the two arms of a paired contrast ran under "
               "different protocols\n")
@@ -821,18 +846,23 @@ def stats_report(runs, allow_drift=False, coverage_trials=5000,
         report["cells"][key]["finished"] = n_fin
         report["cells"][key]["finish_rate"] = (n_fin / n_rows) if n_rows else None
 
-    print("\n## Ablation deltas  Δ = full − ablation  (paired by repeat)\n")
-    print(f"{'model':<42} {'ablation':<16} {'n':>3}  Δ mean [95% CI]")
+    if reference_config == "full":
+        print("\n## Ablation deltas  Δ = full − ablation  (paired by repeat)\n")
+        print(f"{'model':<42} {'ablation':<16} {'n':>3}  Δ mean [95% CI]")
+    else:
+        print(f"\n## Paired deltas  Δ = {reference_config} − comparator  "
+              "(paired by repeat)\n")
+        print(f"{'model':<42} {'comparator':<16} {'n':>3}  Δ mean [95% CI]")
     print("-" * 88)
     by_model = {}
     for (model, cfg), rates in rates_by_cell.items():
         by_model.setdefault(model, {})[cfg] = rates
 
-    pair_weights = _pair_weights(cell_denoms)
+    pair_weights = _pair_weights(cell_denoms, reference_config=reference_config)
     delta_by_rep = {}
     ladder_shapes = {}
-    for model, abl, by_rep, keys, deltas, ci in _delta_ladder(by_model,
-                                                              pair_weights):
+    for model, abl, by_rep, keys, deltas, ci in _delta_ladder(
+            by_model, pair_weights, reference_config=reference_config):
         delta_by_rep[(model, abl)] = by_rep
         ladder_shapes[f"{model}|{abl}"] = (
             len(deltas), _modal(pair_weights(model, abl, keys), 8) or 8)
@@ -848,11 +878,18 @@ def stats_report(runs, allow_drift=False, coverage_trials=5000,
         print(f"{model:<42} {abl:<16} {len(deltas):>3}  "
               f"{_fmt_ci(ci, as_pct=False)}{flag}")
 
-    _confirmatory_block(report, delta_by_rep, pair_weights, cell_denoms)
-    report["sensitivity"] = _sensitivity(cells, report)
+    if reference_config == "full":
+        _confirmatory_block(report, delta_by_rep, pair_weights, cell_denoms)
+    report["sensitivity"] = _sensitivity(cells, report,
+                                         reference_config=reference_config)
 
-    print("\n## Interaction  Δ_weaker > Δ_stronger  (empirical full-harness means)\n")
-    print(f"{'ablation':<16} {'Δw−Δs':>8}  95% CI                verdict")
+    if reference_config == "full":
+        print("\n## Interaction  Δ_weaker > Δ_stronger  (empirical full-harness means)\n")
+        print(f"{'ablation':<16} {'Δw−Δs':>8}  95% CI                verdict")
+    else:
+        print(f"\n## Interaction  Δ_weaker > Δ_stronger  "
+              f"(empirical {reference_config} means)\n")
+        print(f"{'comparator':<16} {'Δw−Δs':>8}  95% CI                verdict")
     print("-" * 70)
     # Ranked by the cell's own weighted mean -- the number the pass-rate table
     # prints for that cell -- not by an unweighted mean of its per-repeat
@@ -861,15 +898,28 @@ def stats_report(runs, allow_drift=False, coverage_trials=5000,
     # "weaker".
     full_means = {}
     for model, cfgs in by_model.items():
-        if "full" in cfgs and "baseline" in cfgs:
-            full_means[model] = report["cells"][f"{model}|full"]["mean"]
+        if reference_config == "full":
+            if "full" in cfgs and "baseline" in cfgs:
+                full_means[model] = report["cells"][f"{model}|full"]["mean"]
+        else:
+            if (reference_config in cfgs
+                    and any(c != reference_config for c in cfgs)):
+                full_means[model] = report["cells"][
+                    f"{model}|{reference_config}"]["mean"]
     detail = capability_arms_detail(full_means)
     if not detail:
-        print("need ≥2 models with both full and baseline in this tag")
-        print("arms are ranked by full-harness mean, not parameter count")
-        report["interaction"]["_note"] = "need two models with full+baseline"
-        report["interaction_paired"]["_note"] = (
-            "need two models with full+baseline")
+        if reference_config == "full":
+            print("need ≥2 models with both full and baseline in this tag")
+            print("arms are ranked by full-harness mean, not parameter count")
+            report["interaction"]["_note"] = "need two models with full+baseline"
+            report["interaction_paired"]["_note"] = (
+                "need two models with full+baseline")
+        else:
+            print(f"need ≥2 models with {reference_config} and a comparator in this tag")
+            print(f"arms are ranked by {reference_config} mean, not parameter count")
+            note = f"need two models with {reference_config}+comparator"
+            report["interaction"]["_note"] = note
+            report["interaction_paired"]["_note"] = note
         return _finish(report, degenerate, cell_denoms, coverage_trials,
                        coverage_skip_reason, unserved_cells, ladder_shapes)
     weak, strong = detail["weaker"], detail["stronger"]
@@ -879,8 +929,9 @@ def stats_report(runs, allow_drift=False, coverage_trials=5000,
     # declared, and the pass-rate table above must not be read across arms.
     # Every arm in the pool, not just the two the interaction happens to pick.
     # Comparing only (weak, strong) missed a divergent arm ranked between them.
-    protos = {m: prov.get(f"{m}|full", {}).get("protocol")
-              for m in by_model if prov.get(f"{m}|full", {}).get("protocol")}
+    protos = {m: prov.get(f"{m}|{reference_config}", {}).get("protocol")
+              for m in by_model
+              if prov.get(f"{m}|{reference_config}", {}).get("protocol")}
     pairs = arms_drift(protos)
     arm_keys = sorted({k for _, _, ks in pairs for k in ks})
     report["arm_protocol_drift"] = arm_keys
@@ -911,8 +962,8 @@ def stats_report(runs, allow_drift=False, coverage_trials=5000,
         "which is what the published intervals were computed with and what "
         "this file therefore keeps reproducing. Where the arms correlate, the "
         "unpaired interval is the wider one and the paired one is correct.")
-    print(f"weaker={weak}  (full mean {full_means[weak]:.3f})")
-    print(f"stronger={strong}  (full mean {full_means[strong]:.3f})")
+    print(f"weaker={weak}  ({reference_config} mean {full_means[weak]:.3f})")
+    print(f"stronger={strong}  ({reference_config} mean {full_means[strong]:.3f})")
     if detail["tied"]:
         print("\n## WARNING: the two arms have identical measured capability "
               f"({detail['capability_gap']:+.3f} gap); an interaction across "
@@ -920,7 +971,16 @@ def stats_report(runs, allow_drift=False, coverage_trials=5000,
     for note in detail["ignored"]:
         print(f"  arm dropped, not ranked: {note}")
 
-    for abl in ABLATIONS:
+    if reference_config == "full":
+        inter_comparators = _comparators_for(
+            set(by_model.get(weak, {})) | set(by_model.get(strong, {})),
+            reference_config="full")
+    else:
+        inter_comparators = sorted(
+            (set(by_model.get(weak, {})) & set(by_model.get(strong, {})))
+            - {reference_config})
+
+    for abl in inter_comparators:
         dw = report["deltas"].get(f"{weak}|{abl}")
         ds = report["deltas"].get(f"{strong}|{abl}")
         if not (dw and ds):
@@ -1228,6 +1288,11 @@ def main():
                          "An arm excluded from a reported grid must be declared in "
                          "the writeup -- silently dropping one is how a capped "
                          "sample gets presented as complete coverage.")
+    ap.add_argument("--reference-config", default="full", metavar="CONFIG",
+                    help="reference config name for paired deltas, contrast "
+                         "validation, and protocol-drift checks (default: "
+                         "'full'). Pass e.g. 'manvi' when comparing imported "
+                         "external-agent cells against Manvi.")
     ap.add_argument("--baseline", default="", metavar="PATH",
                     help="compare per-cell pass rates and weighted bootstrap CIs "
                          "against a committed compare.py JSON report; records "
@@ -1242,6 +1307,11 @@ def main():
                          "without --allow-drift, missing baseline cells, or empty "
                          "results). Requires --baseline.")
     args = ap.parse_args()
+    ref_cfg = (args.reference_config or "").strip()
+    if not ref_cfg:
+        print("--reference-config must be a non-empty config name",
+              file=sys.stderr)
+        raise SystemExit(2)
     if not math.isfinite(args.max_drop) or not (0.0 <= args.max_drop <= 1.0):
         print("--max-drop must be a finite number in [0.0, 1.0]", file=sys.stderr)
         raise SystemExit(2)
@@ -1323,7 +1393,8 @@ def main():
             runs, allow_drift=args.allow_drift,
             coverage_trials=args.coverage_trials,
             coverage_skip_reason=("--no-coverage-audit was passed"
-                                  if args.no_coverage_audit else None))
+                                  if args.no_coverage_audit else None),
+            reference_config=ref_cfg)
     except CellMergeError as e:
         _refuse(e)
     gate = None
