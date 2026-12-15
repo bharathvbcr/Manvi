@@ -43,8 +43,16 @@ func TestPostureHostDoesNotDemoteRemotePRMutations(t *testing.T) {
 			t.Errorf("%q: action = %q rule = %q demoted = %q, want deny", cmd, d.Action, d.Rule, d.Demoted)
 			continue
 		}
-		if d.Rule != policy.RuleCommandNotAllowed {
-			t.Errorf("%q: rule = %q, want %q", cmd, d.Rule, policy.RuleCommandNotAllowed)
+		// DevCouncil cc203919 refuses the forms its parser reads under the
+		// hard command.remote_pr_mutation. The forms it does not read (a full
+		// API URL, a global -R before api, a GraphQL payload in a file) still
+		// reach command.not_allowed, which Manvi's own guard raises to Hard.
+		// Either way the refusal is hard and never demoted.
+		if d.Rule != policy.RuleCommandRemotePrMutation && d.Rule != policy.RuleCommandNotAllowed {
+			t.Errorf("%q: rule = %q, want %q or %q", cmd, d.Rule, policy.RuleCommandRemotePrMutation, policy.RuleCommandNotAllowed)
+		}
+		if d.Severity != policy.Hard {
+			t.Errorf("%q: severity = %q, want %q", cmd, d.Severity, policy.Hard)
 		}
 		if d.Demoted != "" {
 			t.Errorf("%q: demoted = %q, want empty", cmd, d.Demoted)
@@ -52,7 +60,7 @@ func TestPostureHostDoesNotDemoteRemotePRMutations(t *testing.T) {
 	}
 }
 
-func TestPostureHostStillDemotesNonMutatingGhPrCommandsAndAllowsExplicitAllowlist(t *testing.T) {
+func TestPostureHostStillDemotesNonMutatingGhPrCommandsAndRefusesTicketlessMutations(t *testing.T) {
 	for _, cmd := range []string{
 		"gh pr view 7",
 		"gh pr list",
@@ -63,7 +71,6 @@ func TestPostureHostStillDemotesNonMutatingGhPrCommandsAndAllowsExplicitAllowlis
 		"gh api repos/acme/gitpulse/pulls/7",
 		"gh api -X GET repos/acme/gitpulse/pulls/7",
 		"gh api repos/acme/gitpulse/issues",
-		"gh api -X PATCH repos/acme/gitpulse/pulls/7 -f title=updated",
 		`gh api graphql -f query='query { viewer { login } }'`,
 	} {
 		d := decodeDecision(t, roundTrip(t, hostOpts(), commandCheckWith(t, CommandCheckParams{
@@ -74,14 +81,29 @@ func TestPostureHostStillDemotesNonMutatingGhPrCommandsAndAllowsExplicitAllowlis
 		}
 	}
 
-	// An explicitly allowlisted gh pr merge is cleanly allowed (never demoted).
-	explicit := "gh pr merge 9 --squash --match-head-commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --repo acme/gitpulse"
-	d := decodeDecision(t, roundTrip(t, hostOpts(), commandCheckWith(t, CommandCheckParams{
-		Command:         explicit,
-		AllowedCommands: []string{explicit},
-	}))[0])
-	if d.Action != policy.Allow || d.Rule != policy.RuleNone || d.Demoted != "" {
-		t.Errorf("explicit allowlisted merge: got action=%q rule=%q demoted=%q, want clean allow", d.Action, d.Rule, d.Demoted)
+	// Since DevCouncil cc203919 every mutating method on a pull-request
+	// endpoint is a remote PR mutation, an edit of the title included, and an
+	// allowlist entry no longer authorises a merge: only a verified, single-use
+	// signed approval ticket does, and policy.check.command carries none. So
+	// both are hard refusals the host posture does not demote.
+	for _, tc := range []struct {
+		command string
+		allowed []string
+	}{
+		{"gh api -X PATCH repos/acme/gitpulse/pulls/7 -f title=updated", nil},
+		{
+			"gh pr merge 9 --squash --match-head-commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --repo acme/gitpulse",
+			[]string{"gh pr merge 9 --squash --match-head-commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --repo acme/gitpulse"},
+		},
+	} {
+		d := decodeDecision(t, roundTrip(t, hostOpts(), commandCheckWith(t, CommandCheckParams{
+			Command:         tc.command,
+			AllowedCommands: tc.allowed,
+		}))[0])
+		if d.Action != policy.Deny || d.Rule != policy.RuleCommandRemotePrMutation || d.Severity != policy.Hard || d.Demoted != "" {
+			t.Errorf("%q (allowlisted=%v): got action=%q rule=%q severity=%q demoted=%q, want hard %q",
+				tc.command, tc.allowed != nil, d.Action, d.Rule, d.Severity, d.Demoted, policy.RuleCommandRemotePrMutation)
+		}
 	}
 }
 

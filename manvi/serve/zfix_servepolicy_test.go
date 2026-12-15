@@ -147,10 +147,13 @@ func TestServeCommandsWithoutARedirectAreUnchanged(t *testing.T) {
 		{"ls -la", policy.Allow, policy.RuleCommandNotAllowed},
 		{"git status", policy.Allow, policy.RuleNone},
 		{"git push --force origin main", policy.Deny, policy.RuleCommandForcePush},
-		// Skipping the repository's hooks is allowed (owner decision,
-		// 2026-10-24): the command is in no allowlist, which the host posture
-		// demotes. Skipping signing is still a hard refusal.
-		{"git commit --no-verify -m x", policy.Allow, policy.RuleCommandNotAllowed},
+		// Skipping the repository's hooks was allowed by owner decision
+		// (2026-10-24) until DevCouncil cc203919 made it a hard
+		// command.bypass_flag again, with -n, core.hooksPath, git config
+		// writes and raw plumbing beside it. Hard, so the host posture never
+		// demotes it. Skipping signing stays a hard refusal.
+		{"git commit --no-verify -m x", policy.Deny, policy.RuleCommandBypassFlag},
+		{"git commit -n -m x", policy.Deny, policy.RuleCommandBypassFlag},
 		{"git commit --no-gpg-sign -m x", policy.Deny, policy.RuleCommandBypassFlag},
 		// A read-only git command whose arguments do more than read is refused
 		// under its own rule. It used to be reported as command.bypass_flag, so
