@@ -4,12 +4,14 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,18 +19,21 @@ import (
 )
 
 type fakeMaviProvider struct {
-	mu        sync.Mutex
-	pid       int
-	events    chan codingagent.Event
-	responses chan codingagent.Response
-	done      chan struct{}
-	closed    bool
+	mu          sync.Mutex
+	pid         int
+	events      chan codingagent.Event
+	responses   chan codingagent.Response
+	done        chan struct{}
+	closed      bool
+	nextErr     error
+	onClose     func()
+	closeCalled atomic.Bool
 }
 
 func newFakeMaviProvider(pid int) *fakeMaviProvider {
 	return &fakeMaviProvider{
 		pid:       pid,
-		events:    make(chan codingagent.Event, 16),
+		events:    make(chan codingagent.Event, 64),
 		responses: make(chan codingagent.Response, 4),
 		done:      make(chan struct{}),
 	}
@@ -50,6 +55,12 @@ func (f *fakeMaviProvider) Next(ctx context.Context) (codingagent.Event, error) 
 	case <-ctx.Done():
 		return codingagent.Event{}, ctx.Err()
 	case <-f.done:
+		f.mu.Lock()
+		err := f.nextErr
+		f.mu.Unlock()
+		if err != nil {
+			return codingagent.Event{}, err
+		}
 		return codingagent.Event{}, context.Canceled
 	}
 }
@@ -67,6 +78,10 @@ func (f *fakeMaviProvider) Respond(_ context.Context, _ codingagent.Request, res
 }
 
 func (f *fakeMaviProvider) Close() (codingagent.Exit, error) {
+	if f.onClose != nil {
+		f.onClose()
+	}
+	f.closeCalled.Store(true)
 	f.mu.Lock()
 	if !f.closed {
 		f.closed = true
@@ -284,5 +299,453 @@ func TestMaviSocketSessionSurvivesReconnectAndPreservesApproval(t *testing.T) {
 	rpc(c2, r2, "5", OpMaviStop, MaviControlParams{SessionID: "sess-remote-1"})
 	if !strings.Contains(status.OwnerID, "manvi-") {
 		t.Fatalf("unexpected owner_id %q", status.OwnerID)
+	}
+}
+
+func TestMaviSessionSequentialCompletionAndEviction(t *testing.T) {
+	var mu sync.Mutex
+	providers := map[string]*fakeMaviProvider{}
+	var nextPID atomic.Int32
+	nextPID.Store(1000)
+
+	managed, err := NewMaviManagedRunner(
+		func(_ context.Context, _ codingagent.Options) (ManagedSession, error) {
+			p := newFakeMaviProvider(int(nextPID.Add(1)))
+			mu.Lock()
+			providers[fmt.Sprintf("p-%d", p.pid)] = p
+			mu.Unlock()
+			return p, nil
+		},
+		func(err error) string { return err.Error() },
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = managed.Close() }()
+
+	currentTime := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	var clockMu sync.Mutex
+	managed.now = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return currentTime
+	}
+
+	cwd := t.TempDir()
+	// Run 70 sequential sessions (> maxMaviSessions=32 and > maxRetainedFinishedMaviSessions=64).
+	const totalRuns = 70
+	for i := 1; i <= totalRuns; i++ {
+		sessID := fmt.Sprintf("sess-seq-%03d", i)
+		startRaw, _ := json.Marshal(MaviStartParams{
+			SessionID: sessID,
+			Provider:  "claude",
+			Cwd:       cwd,
+			Mode:      "ask",
+		})
+		res, serr := managed.MaviStart(context.Background(), startRaw)
+		if serr != nil {
+			t.Fatalf("session %d (%s) failed to start: %+v", i, sessID, serr)
+		}
+		mu.Lock()
+		p := providers[fmt.Sprintf("p-%d", res.PID)]
+		mu.Unlock()
+		p.mu.Lock()
+		p.nextErr = fmt.Errorf("completed-%03d", i)
+		p.mu.Unlock()
+		_, _ = p.Close()
+
+		// Wait for pumpMaviSession to finish.
+		managed.mu.Lock()
+		entry := managed.maviSessions[sessID]
+		managed.mu.Unlock()
+		select {
+		case <-entry.done:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("session %s did not finish", sessID)
+		}
+
+		// Verify recently completed session can still be polled for final exit_error.
+		pollRaw, _ := json.Marshal(MaviPollParams{SessionID: sessID, WaitMS: 10})
+		pollRes, perr := managed.MaviPoll(context.Background(), pollRaw)
+		if perr != nil {
+			t.Fatalf("poll after completion for %s: %+v", sessID, perr)
+		}
+		if !pollRes.Ended || pollRes.ExitError != fmt.Sprintf("completed-%03d", i) {
+			t.Fatalf("expected ended=true exit_error=completed-%03d, got %+v", i, pollRes)
+		}
+
+		clockMu.Lock()
+		currentTime = currentTime.Add(time.Second)
+		clockMu.Unlock()
+	}
+
+	if got := managed.ActiveCount(); got != 0 {
+		t.Fatalf("expected ActiveCount=0 after sequential completions, got %d", got)
+	}
+	managed.mu.Lock()
+	retainedCount := len(managed.maviSessions)
+	managed.mu.Unlock()
+	if retainedCount > maxRetainedFinishedMaviSessions+1 {
+		t.Fatalf("expected retained finished sessions <= %d, got %d", maxRetainedFinishedMaviSessions+1, retainedCount)
+	}
+
+	// Advance past maviFinishedTTL and start one more session; all expired finished entries must be pruned.
+	clockMu.Lock()
+	currentTime = currentTime.Add(maviFinishedTTL + time.Minute)
+	clockMu.Unlock()
+
+	startRaw, _ := json.Marshal(MaviStartParams{
+		SessionID: "sess-after-ttl",
+		Provider:  "claude",
+		Cwd:       cwd,
+		Mode:      "ask",
+	})
+	if _, serr := managed.MaviStart(context.Background(), startRaw); serr != nil {
+		t.Fatalf("start after TTL failed: %+v", serr)
+	}
+	managed.mu.Lock()
+	afterTTLCount := len(managed.maviSessions)
+	managed.mu.Unlock()
+	if afterTTLCount != 1 {
+		t.Fatalf("expected only 1 live session after TTL prune, got %d", afterTTLCount)
+	}
+}
+
+func TestMaviPollRingBufferCursorPaginationAndReplay(t *testing.T) {
+	provider := newFakeMaviProvider(5151)
+	managed, err := NewMaviManagedRunner(
+		func(_ context.Context, _ codingagent.Options) (ManagedSession, error) {
+			return provider, nil
+		},
+		func(err error) string { return err.Error() },
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = managed.Close() }()
+
+	startRaw, _ := json.Marshal(MaviStartParams{
+		SessionID: "sess-ring-1",
+		Provider:  "claude",
+		Cwd:       t.TempDir(),
+		Mode:      "ask",
+	})
+	if _, serr := managed.MaviStart(context.Background(), startRaw); serr != nil {
+		t.Fatalf("MaviStart: %+v", serr)
+	}
+
+	managed.mu.Lock()
+	entry := managed.maviSessions["sess-ring-1"]
+	managed.mu.Unlock()
+	entry.mu.Lock()
+	entry.maxRingEvents = 8
+	entry.maxRingBytes = 4096
+	entry.maxPollBytes = 512
+	entry.mu.Unlock()
+
+	// Push 12 events (exceeding ring capacity of 8 -> seqs 1..4 dropped, 5..12 retained).
+	for i := 1; i <= 12; i++ {
+		provider.events <- codingagent.Event{Text: fmt.Sprintf("ev-%02d", i)}
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		entry.mu.Lock()
+		last := entry.lastSeq
+		entry.mu.Unlock()
+		if last >= 12 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for 12 events to be buffered (lastSeq=%d)", last)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	poll := func(afterSeq *uint64, maxEvents int) MaviPollResult {
+		t.Helper()
+		raw, _ := json.Marshal(MaviPollParams{
+			SessionID: "sess-ring-1",
+			WaitMS:    10,
+			AfterSeq:  afterSeq,
+			MaxEvents: maxEvents,
+		})
+		res, perr := managed.MaviPoll(context.Background(), raw)
+		if perr != nil {
+			t.Fatalf("MaviPoll: %+v", perr)
+		}
+		return res
+	}
+
+	// Cursor poll from 0 with max_events=3 reports 4 dropped events and returns seqs 5..7.
+	zero := uint64(0)
+	p1 := poll(&zero, 3)
+	if p1.DroppedEvents != 4 || p1.NextSeq != 7 || !p1.HasMore || len(p1.Events) != 3 {
+		t.Fatalf("unexpected first cursor page: %+v", p1)
+	}
+	if p1.Events[0].Text != "ev-05" || p1.Events[2].Text != "ev-07" {
+		t.Fatalf("unexpected first page texts: %+v", p1.Events)
+	}
+
+	// Re-polling with the same after_seq=0 replays the exact same page (disconnect-safe).
+	p1Replay := poll(&zero, 3)
+	if p1Replay.DroppedEvents != 4 || p1Replay.NextSeq != 7 || !p1Replay.HasMore || len(p1Replay.Events) != 3 || p1Replay.Events[0].Text != "ev-05" {
+		t.Fatalf("expected identical replay for after_seq=0, got %+v", p1Replay)
+	}
+
+	// Paginate forward to the tail.
+	c7 := p1.NextSeq
+	p2 := poll(&c7, 3)
+	if p2.DroppedEvents != 0 || p2.NextSeq != 10 || !p2.HasMore || len(p2.Events) != 3 || p2.Events[0].Text != "ev-08" {
+		t.Fatalf("unexpected second cursor page: %+v", p2)
+	}
+	c10 := p2.NextSeq
+	p3 := poll(&c10, 3)
+	if p3.DroppedEvents != 0 || p3.NextSeq != 12 || p3.HasMore || len(p3.Events) != 2 || p3.Events[1].Text != "ev-12" {
+		t.Fatalf("unexpected third cursor page: %+v", p3)
+	}
+
+	// Legacy callers omitting after_seq advance their internal cursor without breaking cursor callers.
+	leg1 := poll(nil, 4)
+	if leg1.DroppedEvents != 4 || leg1.NextSeq != 8 || !leg1.HasMore || len(leg1.Events) != 4 {
+		t.Fatalf("unexpected legacy page 1: %+v", leg1)
+	}
+	leg2 := poll(nil, 10)
+	if leg2.DroppedEvents != 0 || leg2.NextSeq != 12 || leg2.HasMore || len(leg2.Events) != 4 {
+		t.Fatalf("unexpected legacy page 2: %+v", leg2)
+	}
+	leg3 := poll(nil, 10)
+	if len(leg3.Events) != 0 || leg3.NextSeq != 12 || leg3.HasMore {
+		t.Fatalf("expected empty caught-up legacy poll, got %+v", leg3)
+	}
+
+	// A single event larger than maxPollBytes must still be returned so polling never stalls.
+	bigText := strings.Repeat("A", 1024)
+	provider.events <- codingagent.Event{Text: bigText}
+	provider.events <- codingagent.Event{Text: "after-big"}
+	deadline = time.Now().Add(2 * time.Second)
+	for {
+		entry.mu.Lock()
+		last := entry.lastSeq
+		entry.mu.Unlock()
+		if last >= 14 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for oversized event (lastSeq=%d)", last)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	c12 := uint64(12)
+	bigPage := poll(&c12, 10)
+	if len(bigPage.Events) != 1 || bigPage.Events[0].Text != bigText || bigPage.NextSeq != 13 || !bigPage.HasMore {
+		t.Fatalf("expected single oversized event with has_more=true, got len=%d next=%d has_more=%t", len(bigPage.Events), bigPage.NextSeq, bigPage.HasMore)
+	}
+	c13 := bigPage.NextSeq
+	afterBig := poll(&c13, 10)
+	if len(afterBig.Events) != 1 || afterBig.Events[0].Text != "after-big" || afterBig.NextSeq != 14 || afterBig.HasMore {
+		t.Fatalf("expected trailing event after oversized event, got %+v", afterBig)
+	}
+}
+
+func TestMaviManagedRunnerCloseWaitsForSlowProviderAndRejectsConcurrentStart(t *testing.T) {
+	closeStarted := make(chan struct{})
+	releaseClose := make(chan struct{})
+	var closeFinished atomic.Bool
+
+	provider := newFakeMaviProvider(6161)
+	provider.onClose = func() {
+		select {
+		case <-closeStarted:
+		default:
+			close(closeStarted)
+		}
+		<-releaseClose
+		closeFinished.Store(true)
+	}
+
+	managed, err := NewMaviManagedRunner(
+		func(_ context.Context, _ codingagent.Options) (ManagedSession, error) {
+			return provider, nil
+		},
+		func(err error) string { return err.Error() },
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	startRaw, _ := json.Marshal(MaviStartParams{
+		SessionID: "sess-slow-close",
+		Provider:  "claude",
+		Cwd:       t.TempDir(),
+		Mode:      "ask",
+	})
+	if _, serr := managed.MaviStart(context.Background(), startRaw); serr != nil {
+		t.Fatalf("MaviStart: %+v", serr)
+	}
+
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- managed.Close()
+	}()
+
+	select {
+	case <-closeStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for provider Close to start")
+	}
+
+	// ManagedRunner.Close must wait while provider.Close is still in flight.
+	select {
+	case err := <-closeDone:
+		t.Fatalf("ManagedRunner.Close returned early before provider Close finished: %v", err)
+	case <-time.After(60 * time.Millisecond):
+	}
+
+	close(releaseClose)
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("ManagedRunner.Close failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for ManagedRunner.Close")
+	}
+	if !closeFinished.Load() {
+		t.Fatal("expected provider Close to have completed before ManagedRunner.Close returned")
+	}
+
+	// Concurrent MaviStart racing with Close must not orphan a newly created provider.
+	factoryEntered := make(chan struct{})
+	releaseFactory := make(chan struct{})
+	racedProvider := newFakeMaviProvider(6262)
+
+	managed2, err := NewMaviManagedRunner(
+		func(_ context.Context, _ codingagent.Options) (ManagedSession, error) {
+			close(factoryEntered)
+			<-releaseFactory
+			return racedProvider, nil
+		},
+		func(err error) string { return err.Error() },
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	startErrCh := make(chan *Error, 1)
+	go func() {
+		raw, _ := json.Marshal(MaviStartParams{
+			SessionID: "sess-race",
+			Provider:  "claude",
+			Cwd:       t.TempDir(),
+			Mode:      "ask",
+		})
+		_, serr := managed2.MaviStart(context.Background(), raw)
+		startErrCh <- serr
+	}()
+
+	<-factoryEntered
+	if err := managed2.Close(); err != nil {
+		t.Fatalf("managed2.Close: %v", err)
+	}
+	close(releaseFactory)
+
+	serr := <-startErrCh
+	if serr == nil || serr.Code != ErrRunEnded {
+		t.Fatalf("expected ErrRunEnded for MaviStart racing with Close, got %+v", serr)
+	}
+	if !racedProvider.closeCalled.Load() {
+		t.Fatal("expected raced provider to be closed when MaviStart detected runner closed")
+	}
+	managed2.mu.Lock()
+	remaining := len(managed2.maviSessions)
+	managed2.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected no orphaned maviSessions after race, got %d", remaining)
+	}
+}
+
+func TestMaviModuleStandaloneBudgetOperations(t *testing.T) {
+	provider := newFakeMaviProvider(7171)
+	managed, err := NewMaviManagedRunner(
+		func(_ context.Context, _ codingagent.Options) (ManagedSession, error) {
+			return provider, nil
+		},
+		func(err error) string { return err.Error() },
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = managed.Close() }()
+
+	opts := Options{Modules: []Module{MaviModule{Managed: managed}}}
+	call := func(id, op string, params any) Response {
+		t.Helper()
+		resps := roundTrip(t, opts, Request{ID: id, Op: op, Params: mustJSON(t, params)})
+		if len(resps) != 1 {
+			t.Fatalf("%s: expected 1 response, got %d", op, len(resps))
+		}
+		return resps[0]
+	}
+
+	r1 := call("1", OpMaviStart, MaviStartParams{
+		SessionID:   "sess-unreg",
+		Provider:    "claude",
+		Cwd:         t.TempDir(),
+		Mode:        "ask",
+		BudgetGroup: "team-alpha",
+	})
+	if r1.OK || r1.Error == nil || !strings.Contains(r1.Error.Message, OpBudgetRegister) {
+		t.Fatalf("expected unregistered budget_group rejection, got %+v", r1)
+	}
+
+	r2 := call("2", OpBudgetRegister, BudgetRegisterParams{
+		GroupID:      "team-alpha",
+		MaxBudgetUSD: 5.0,
+	})
+	if !r2.OK {
+		t.Fatalf("work.budget.register failed: %+v", r2.Error)
+	}
+
+	r3 := call("3", OpBudgetStatus, BudgetStatusParams{GroupID: "team-alpha"})
+	if !r3.OK {
+		t.Fatalf("work.budget.status failed: %+v", r3.Error)
+	}
+
+	r4 := call("4", OpMaviStart, MaviStartParams{
+		SessionID:   "sess-reg",
+		Provider:    "claude",
+		Cwd:         t.TempDir(),
+		Mode:        "ask",
+		BudgetGroup: "team-alpha",
+	})
+	if !r4.OK {
+		t.Fatalf("work.mavi.start with registered budget_group failed: %+v", r4.Error)
+	}
+
+	r5 := call("5", OpBudgetRecord, BudgetRecordParams{
+		GroupID: "team-alpha",
+		CostUSD: 1.25,
+	})
+	if !r5.OK {
+		t.Fatalf("work.budget.record failed: %+v", r5.Error)
+	}
+	var status BudgetGroupStatus
+	b, _ := json.Marshal(r5.Result)
+	if err := json.Unmarshal(b, &status); err != nil {
+		t.Fatal(err)
+	}
+	if status.GroupID != "team-alpha" || status.SpentUSD != 1.25 || status.RemainingUSD != 3.75 || status.Exhausted {
+		t.Fatalf("unexpected budget status after record: %+v", status)
+	}
+
+	r6 := call("6", OpMaviStop, MaviControlParams{SessionID: "sess-reg"})
+	if !r6.OK {
+		t.Fatalf("work.mavi.stop failed: %+v", r6.Error)
+	}
+
+	r7 := call("7", OpBudgetRelease, BudgetReleaseParams{GroupID: "team-alpha"})
+	if !r7.OK {
+		t.Fatalf("work.budget.release failed: %+v", r7.Error)
 	}
 }
