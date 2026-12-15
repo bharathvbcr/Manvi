@@ -97,6 +97,7 @@ type ManviTelemetry struct {
 type SubAgentMeter struct {
 	mu          sync.Mutex
 	invocations int
+	steps       int
 	total       devcouncil.SubAgentUsage
 }
 
@@ -111,6 +112,18 @@ func (m *SubAgentMeter) Add(u devcouncil.SubAgentUsage) {
 	m.total.Add(u)
 }
 
+// Record records one sub-agent result, capturing both steps and token/cost usage.
+func (m *SubAgentMeter) Record(res devcouncil.SubAgentResult) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.invocations++
+	m.steps += res.Steps
+	m.total.Add(res.Usage)
+}
+
 // Snapshot returns the accumulated sub-agent telemetry.
 func (m *SubAgentMeter) Snapshot() SubAgentTelemetry {
 	if m == nil {
@@ -120,6 +133,7 @@ func (m *SubAgentMeter) Snapshot() SubAgentTelemetry {
 	defer m.mu.Unlock()
 	return SubAgentTelemetry{
 		Invocations:  m.invocations,
+		Steps:        m.steps,
 		PromptTokens: m.total.InputTokens,
 		OutputTokens: m.total.OutputTokens,
 		CostNanoUSD:  m.total.CostNanoUSD,
