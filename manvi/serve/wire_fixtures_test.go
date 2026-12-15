@@ -73,7 +73,10 @@ func TestServeReplayNDJSONWireFixtures(t *testing.T) {
 			}
 
 			workDir := t.TempDir()
-			reqText := strings.ReplaceAll(string(reqBytes), "{{WORKDIR}}", workDir)
+			reqText, err := substituteFixtureWorkDir(string(reqBytes), workDir)
+			if err != nil {
+				t.Fatalf("substitute workdir: %v", err)
+			}
 			for _, line := range nonEmptyLines(reqText) {
 				var parsed struct {
 					Op string `json:"op"`
@@ -220,9 +223,41 @@ func TestServeReplayNDJSONWireFixtures(t *testing.T) {
 	}
 }
 
+func substituteFixtureWorkDir(raw, workDir string) (string, error) {
+	encoded, err := json.Marshal(workDir)
+	if err != nil {
+		return "", err
+	}
+	// Strip surrounding JSON quotes so the JSON-escaped path can be substituted
+	// inside `"{{WORKDIR}}"` without breaking on Windows backslashes.
+	escaped := string(encoded[1 : len(encoded)-1])
+	return strings.ReplaceAll(raw, "{{WORKDIR}}", escaped), nil
+}
+
+func TestSubstituteFixtureWorkDirEscapesWindowsPaths(t *testing.T) {
+	winPath := `C:\Users\runneradmin\AppData\Local\Temp\TestServeReplayNDJSONWireFixtures123\001`
+	line := `{"id":"fx-file-ok","op":"policy.check.file","params":{"root":"{{WORKDIR}}","path":"hello.txt","op":"write"}}`
+	got, err := substituteFixtureWorkDir(line, winPath)
+	if err != nil {
+		t.Fatalf("substituteFixtureWorkDir: %v", err)
+	}
+	var parsed struct {
+		Params struct {
+			Root string `json:"root"`
+		} `json:"params"`
+	}
+	if err := json.Unmarshal([]byte(got), &parsed); err != nil {
+		t.Fatalf("substituted line is not valid JSON (%v): %s", err, got)
+	}
+	if parsed.Params.Root != winPath {
+		t.Fatalf("params.root = %q, want %q", parsed.Params.Root, winPath)
+	}
+}
+
 func nonEmptyLines(s string) []string {
 	var out []string
 	for _, line := range strings.Split(s, "\n") {
+		line = strings.TrimRight(line, "\r")
 		if strings.TrimSpace(line) != "" {
 			out = append(out, line)
 		}
