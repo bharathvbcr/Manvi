@@ -235,9 +235,16 @@ func rulesForThresholds(th HostResourceThresholds) []resourceRule {
 }
 
 // ClassifyHostResources evaluates one sample against thresholds and returns the
-// raw tier, per-sensor readings, human-readable reasons, normalized missing
-// sensor list, and whether fail-closed immediate escalation applies.
-func ClassifyHostResources(sample HostResourceSample, th HostResourceThresholds) (ResourceTier, []HostResourceReading, []string, []string, bool) {
+// raw tier, per-sensor readings, human-readable threshold reasons, and the
+// normalized, sorted missing-sensor list.
+//
+// A missing sensor (nil, NaN or infinite value, or named in sample.Missing)
+// raises the raw tier to elevated and its reading is marked Missing with tier
+// elevated: a sample with a sensor missing is never clear. Whether the miss is
+// severe depends on that sensor's history (how long it has been missing, and
+// what its last successful reading was), which one sample cannot show; the
+// steward applies that rule in Observe.
+func ClassifyHostResources(sample HostResourceSample, th HostResourceThresholds) (ResourceTier, []HostResourceReading, []string, []string) {
 	rules := rulesForThresholds(th)
 	missingSet := make(map[string]struct{}, len(sample.Missing))
 	var missing []string
@@ -260,13 +267,14 @@ func ClassifyHostResources(sample HostResourceSample, th HostResourceThresholds)
 	readings := make([]HostResourceReading, 0, len(rules))
 	for _, r := range rules {
 		ptr := r.value(sample)
-		if ptr == nil || math.IsNaN(*ptr) || math.IsInf(*ptr, 0) {
+		_, listedMissing := missingSet[r.name]
+		if listedMissing || ptr == nil || math.IsNaN(*ptr) || math.IsInf(*ptr, 0) {
 			addMissing(r.name)
-			worstRank = max(worstRank, ResourceTierSevere.rank())
+			worstRank = max(worstRank, ResourceTierElevated.rank())
 			readings = append(readings, HostResourceReading{
 				Name:    r.name,
 				Missing: true,
-				Tier:    ResourceTierSevere,
+				Tier:    ResourceTierElevated,
 			})
 			continue
 		}
@@ -296,23 +304,91 @@ func ClassifyHostResources(sample HostResourceSample, th HostResourceThresholds)
 		})
 	}
 
-	failClosed := len(missing) > 0
-	if failClosed {
+	if len(missing) > 0 {
 		slices.Sort(missing)
-		worstRank = ResourceTierSevere.rank()
-		reasons = append([]string{"sensor_unavailable: " + strings.Join(missing, ",")}, reasons...)
+		worstRank = max(worstRank, ResourceTierElevated.rank())
 	}
-	return tierFromRank(worstRank), readings, reasons, missing, failClosed
+	return tierFromRank(worstRank), readings, reasons, missing
+}
+
+// sensorHistory is what the steward remembers about one sensor between samples.
+type sensorHistory struct {
+	// missingRun counts consecutive samples in which the sensor was missing.
+	missingRun int
+	// read is set once the sensor has produced a successful reading.
+	read bool
+	// lastTier is the tier of the sensor's last successful reading.
+	lastTier ResourceTier
+}
+
+// escalateMissingSensors applies the missing-sensor rule to one classified
+// sample and updates each sensor's history. Every missing sensor gets a
+// "sensor_unavailable: <name> (k/n)" reason, where k is how many consecutive
+// samples it has been missing and n is enterSamples. A missing sensor is severe
+// (its reading's tier is raised to severe and severe is returned true) when it
+// has been missing for enterSamples consecutive samples, when it has never been
+// read since the steward started, or when its last successful reading was
+// already elevated or severe; otherwise it stays elevated, as classified.
+func escalateMissingSensors(hist map[string]*sensorHistory, enterSamples int, readings []HostResourceReading, missing []string) (reasons []string, severe bool) {
+	entry := func(name string) *sensorHistory {
+		h, ok := hist[name]
+		if !ok {
+			h = &sensorHistory{}
+			hist[name] = h
+		}
+		return h
+	}
+	for _, rd := range readings {
+		if rd.Missing {
+			continue
+		}
+		h := entry(rd.Name)
+		h.missingRun = 0
+		h.read = true
+		h.lastTier = rd.Tier
+	}
+	for _, name := range missing {
+		h := entry(name)
+		h.missingRun++
+		var cause string
+		switch {
+		case h.missingRun >= enterSamples:
+			cause = fmt.Sprintf("missing for %d consecutive samples", h.missingRun)
+		case !h.read:
+			cause = "no successful reading since the steward started"
+		case h.lastTier.rank() >= ResourceTierElevated.rank():
+			cause = fmt.Sprintf("last reading was %s", h.lastTier)
+		}
+		reason := fmt.Sprintf("sensor_unavailable: %s (%d/%d)", name, h.missingRun, enterSamples)
+		if cause != "" {
+			severe = true
+			reason += "; severe: " + cause
+			for i := range readings {
+				if readings[i].Name == name {
+					readings[i].Tier = ResourceTierSevere
+				}
+			}
+		}
+		reasons = append(reasons, reason)
+	}
+	return reasons, severe
 }
 
 // resourceGovernor applies 3-sample enter / 5-sample exit hysteresis, matching
-// forge-sched's verdict.Governor. Fail-closed samples (missing sensors) escalate
-// immediately without waiting for EnterSamples.
+// forge-sched's verdict.Governor. An incomplete sample (a sensor missing)
+// escalates immediately without waiting for EnterSamples, and never counts
+// toward the ExitSamples run: leaving a tier takes ExitSamples consecutive
+// complete samples below it.
 type resourceGovernor struct {
 	enterSamples int
 	exitSamples  int
 	cur          ResourceTier
-	hist         []ResourceTier
+	hist         []governorSample
+}
+
+type governorSample struct {
+	tier     ResourceTier
+	complete bool
 }
 
 func newResourceGovernor(enterSamples, exitSamples int) *resourceGovernor {
@@ -336,24 +412,27 @@ func (g *resourceGovernor) current() ResourceTier {
 	return g.cur
 }
 
-func (g *resourceGovernor) observe(t ResourceTier, immediate bool) ResourceTier {
+// observe feeds one sample's raw tier into the governor. complete is false
+// when any sensor was missing: such a sample escalates to its tier at once and
+// resets the exit run.
+func (g *resourceGovernor) observe(t ResourceTier, complete bool) ResourceTier {
 	n := max(g.enterSamples, g.exitSamples)
-	g.hist = append(g.hist, t)
+	g.hist = append(g.hist, governorSample{tier: t, complete: complete})
 	if len(g.hist) > n {
 		g.hist = g.hist[len(g.hist)-n:]
 	}
-	if immediate && t.rank() > g.current().rank() {
+	if !complete && t.rank() > g.current().rank() {
 		g.cur = t
 		return g.cur
 	}
 	if run, ok := g.tail(g.enterSamples); ok {
-		lo := run[0]
+		lo := run[0].tier
 		allAbove := true
 		for _, x := range run {
-			if x.rank() < lo.rank() {
-				lo = x
+			if x.tier.rank() < lo.rank() {
+				lo = x.tier
 			}
-			if x.rank() <= g.current().rank() {
+			if x.tier.rank() <= g.current().rank() {
 				allAbove = false
 			}
 		}
@@ -363,13 +442,13 @@ func (g *resourceGovernor) observe(t ResourceTier, immediate bool) ResourceTier 
 		}
 	}
 	if run, ok := g.tail(g.exitSamples); ok {
-		hi := run[0]
+		hi := run[0].tier
 		allBelow := true
 		for _, x := range run {
-			if x.rank() > hi.rank() {
-				hi = x
+			if x.tier.rank() > hi.rank() {
+				hi = x.tier
 			}
-			if x.rank() >= g.current().rank() {
+			if !x.complete || x.tier.rank() >= g.current().rank() {
 				allBelow = false
 			}
 		}
@@ -380,7 +459,7 @@ func (g *resourceGovernor) observe(t ResourceTier, immediate bool) ResourceTier 
 	return g.current()
 }
 
-func (g *resourceGovernor) tail(k int) ([]ResourceTier, bool) {
+func (g *resourceGovernor) tail(k int) ([]governorSample, bool) {
 	if k <= 0 || len(g.hist) < k {
 		return nil, false
 	}
@@ -432,6 +511,7 @@ type HostResourceSteward struct {
 
 	mu      sync.RWMutex
 	gov     *resourceGovernor
+	sensors map[string]*sensorHistory
 	status  HostResourceStatusResult
 	dirs    HostResourceDirectivesResult
 	runMu   sync.Mutex
@@ -486,6 +566,7 @@ func newHostResourceSteward(cfg HostResourceConfig, sensorsSupported bool) *Host
 		sampler: sampler,
 		now:     nowFn,
 		gov:     newResourceGovernor(cfg.EnterSamples, cfg.ExitSamples),
+		sensors: make(map[string]*sensorHistory),
 		status: HostResourceStatusResult{
 			Active:     true,
 			Tier:       ResourceTierClear,
@@ -584,17 +665,25 @@ func (s *HostResourceSteward) Tick(ctx context.Context) HostResourceStatusResult
 	return s.Observe(sample)
 }
 
-// Observe classifies one sample, advances the hysteresis governor, and atomically
-// updates the cached status and directives snapshots.
+// Observe classifies one sample, applies the per-sensor missing-sensor rule,
+// advances the hysteresis governor, and atomically updates the cached status
+// and directives snapshots.
 func (s *HostResourceSteward) Observe(sample HostResourceSample) HostResourceStatusResult {
 	if sample.SampledAtUnixMS == 0 {
 		sample.SampledAtUnixMS = s.now().UnixMilli()
 	}
-	rawTier, readings, reasons, missing, failClosed := ClassifyHostResources(sample, s.cfg.Thresholds)
+	rawTier, readings, reasons, missing := ClassifyHostResources(sample, s.cfg.Thresholds)
 	sampleCopy := cloneSample(sample, missing)
 
 	s.mu.Lock()
-	tier := s.gov.observe(rawTier, failClosed)
+	missReasons, missSevere := escalateMissingSensors(s.sensors, s.cfg.EnterSamples, readings, missing)
+	if missSevere {
+		rawTier = ResourceTierSevere
+	}
+	if len(missReasons) > 0 {
+		reasons = append(missReasons, reasons...)
+	}
+	tier := s.gov.observe(rawTier, len(missing) == 0)
 	directives, codes, hint := directivesForTier(tier)
 	status := HostResourceStatusResult{
 		Active:         true,

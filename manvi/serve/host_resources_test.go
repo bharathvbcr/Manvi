@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"runtime"
 	"slices"
 	"strings"
@@ -229,6 +230,101 @@ func TestHostResourceMissingSensorFailClosed(t *testing.T) {
 	if got := steward.Observe(calmSample()).Tier; got != ResourceTierClear {
 		t.Fatalf("5th recovery sample: tier=%q, want clear", got)
 	}
+}
+
+// TestHostResourceTransientSensorMissIsElevatedThenSevere pins how a missing
+// sensor escalates once that sensor has been read. A single transient miss
+// (vm_stat timing out under load, a failed exec, a parse failure) after a calm
+// reading is elevated at once, never clear, but does not pause launches; the
+// sensor going missing for EnterSamples consecutive samples, or going missing
+// right after a reading that was already elevated, is severe. Recovery still
+// takes ExitSamples consecutive complete samples, and a miss resets that run.
+func TestHostResourceTransientSensorMissIsElevatedThenSevere(t *testing.T) {
+	steward := NewHostResourceSteward(HostResourceConfig{SkipInitialSample: true})
+	miss := func() HostResourceSample {
+		s := calmSample()
+		s.MemAvailMiB = nil
+		return s
+	}
+	wantBusy := func(step string) {
+		t.Helper()
+		if err := steward.CheckAdmission(); err == nil || err.Code != ErrBusy || !err.Retryable {
+			t.Fatalf("%s: expected retryable E_BUSY, got %+v", step, err)
+		}
+	}
+	wantAdmitted := func(step string) {
+		t.Helper()
+		if err := steward.CheckAdmission(); err != nil {
+			t.Fatalf("%s: expected admission, got %+v", step, err)
+		}
+	}
+	wantTier := func(step string, st HostResourceStatusResult, want ResourceTier) {
+		t.Helper()
+		if st.Tier != want {
+			t.Fatalf("%s: tier=%q, want %q (reasons=%v)", step, st.Tier, want, st.Reasons)
+		}
+	}
+	wantReason := func(step string, st HostResourceStatusResult, want string) {
+		t.Helper()
+		for _, r := range st.Reasons {
+			if strings.HasPrefix(r, want) {
+				return
+			}
+		}
+		t.Fatalf("%s: reasons=%v, want one starting %q", step, st.Reasons, want)
+	}
+
+	wantTier("calm", steward.Observe(calmSample()), ResourceTierClear)
+
+	// First miss after a calm reading: elevated at once, not severe.
+	st := steward.Observe(miss())
+	wantTier("miss 1", st, ResourceTierElevated)
+	if !slices.Contains(st.MissingSensors, sensorMemAvailMiB) {
+		t.Fatalf("miss 1: missing_sensors=%v, want %q", st.MissingSensors, sensorMemAvailMiB)
+	}
+	wantReason("miss 1", st, "sensor_unavailable: mem_avail_mib (1/3)")
+	if dirs := steward.Directives(); dirs.PauseNewLaunches || !slices.Contains(dirs.Codes, DirectiveThrottleConcurrency) {
+		t.Fatalf("miss 1: directives=%+v, want throttle without pause", dirs)
+	}
+	wantAdmitted("miss 1")
+
+	st = steward.Observe(miss())
+	wantTier("miss 2", st, ResourceTierElevated)
+	wantReason("miss 2", st, "sensor_unavailable: mem_avail_mib (2/3)")
+	wantAdmitted("miss 2")
+
+	// Third consecutive miss of the same sensor: severe, launches paused.
+	st = steward.Observe(miss())
+	wantTier("miss 3", st, ResourceTierSevere)
+	wantReason("miss 3", st, "sensor_unavailable: mem_avail_mib (3/3)")
+	if !steward.Directives().PauseNewLaunches {
+		t.Fatal("miss 3: severe tier must pause new launches")
+	}
+	wantBusy("miss 3")
+
+	// Recovery needs 5 consecutive complete samples; a miss inside the run resets it.
+	for i := range 3 {
+		wantTier(fmt.Sprintf("recovery calm %d", i+1), steward.Observe(calmSample()), ResourceTierSevere)
+	}
+	wantTier("miss inside recovery", steward.Observe(miss()), ResourceTierSevere)
+	wantBusy("miss inside recovery")
+	for i := range 4 {
+		wantTier(fmt.Sprintf("restarted recovery calm %d", i+1), steward.Observe(calmSample()), ResourceTierSevere)
+	}
+	wantTier("restarted recovery calm 5", steward.Observe(calmSample()), ResourceTierClear)
+	wantAdmitted("recovered")
+
+	// A miss right after an elevated memory reading (below 2048 MiB) is severe at once.
+	wantTier("elevated reading", steward.Observe(elevatedMemSample()), ResourceTierClear)
+	st = steward.Observe(miss())
+	wantTier("miss after elevated reading", st, ResourceTierSevere)
+	wantReason("miss after elevated reading", st, "sensor_unavailable: mem_avail_mib (1/3)")
+	wantBusy("miss after elevated reading")
+	for i := range 4 {
+		wantTier(fmt.Sprintf("calm %d after elevated-miss", i+1), steward.Observe(calmSample()), ResourceTierSevere)
+	}
+	wantTier("calm 5 after elevated-miss", steward.Observe(calmSample()), ResourceTierClear)
+	wantAdmitted("recovered after elevated-miss")
 }
 
 func TestHostResourceHelloAndInlineOps(t *testing.T) {
