@@ -52,7 +52,17 @@ describe("Manvi check-research-ledger", () => {
   it("passes on the real Manvi repository with zero unlinked experimental flags", () => {
     const res = checkResearchLedger(REPO_ROOT);
     assert.deepEqual(res.errors, []);
-    assert.equal(res.scannedFlags, 0);
+  });
+
+  it("reports zero scanned flags on an empty fixture", () => {
+    const dir = makeFixture([]);
+    try {
+      const res = checkResearchLedger(dir);
+      assert.deepEqual(res.errors, []);
+      assert.equal(res.scannedFlags, 0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("fails with the missing docs/research/<topic>.md path when an unregistered MANVI_EXP_* env var is added to Go", () => {
@@ -161,5 +171,78 @@ describe("Manvi check-research-ledger", () => {
     const errs = validateStudyDocument("# Incomplete\n\n## Pre-stated hypothesis\nOnly one.\n", "docs/research/x.md");
     assert.ok(errs.some((e) => e.includes("Refuting result")));
     assert.equal(expectedStudyPathForFlag("MANVI_EXP_TURN_POLICY"), "docs/research/turn-policy.md");
+  });
+
+  it("recognizes single-quoted TOML keys and values in Cargo features", () => {
+    const parsed = parseCargoFeatures("[features]\ndefault = ['exp-cache']\n'exp-cache' = []\n");
+    assert.deepEqual(parsed.expFeatures, ["exp-cache"]);
+    assert.deepEqual(parsed.defaultExpFeatures, ["exp-cache"]);
+  });
+
+  it("rejects transitive default-feature activation of exp-* features", () => {
+    const parsed = parseCargoFeatures(
+      [
+        "[features]",
+        'default = ["stable"]',
+        'stable = ["intermediate"]',
+        "intermediate = ['exp-cache']",
+        "'exp-cache' = []",
+      ].join("\n"),
+    );
+    assert.deepEqual(parsed.expFeatures, ["exp-cache"]);
+    assert.deepEqual(parsed.defaultExpFeatures, ["exp-cache"]);
+
+    const dir = makeFixture([
+      {
+        study_id: "cache",
+        repository: "Manvi",
+        flag_name: "exp-cache",
+        flag_kind: "cargo_feature",
+        status: "active",
+        hypothesis_summary: "Cache results.",
+        owning_loop: "manvi-desktop",
+        study_path: "docs/research/cache.md",
+      },
+    ]);
+    try {
+      writeFileSync(path.join(dir, "docs", "research", "cache.md"), validStudyMarkdown());
+      mkdirSync(path.join(dir, "native", "crates", "manvi-desktop"), { recursive: true });
+      writeFileSync(
+        path.join(dir, "native", "crates", "manvi-desktop", "Cargo.toml"),
+        '[package]\nname = "manvi-desktop"\n\n[features]\ndefault = ["stable"]\nstable = ["exp-cache"]\nexp-cache = []\n',
+      );
+      const res = checkResearchLedger(dir);
+      assert.ok(res.errors.some((e) => e.includes("default features must not enable") && e.includes("exp-cache")));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("scans hosttelemetry Go sources for unregistered MANVI_EXP_* flags", () => {
+    const dir = makeFixture([]);
+    try {
+      mkdirSync(path.join(dir, "hosttelemetry"), { recursive: true });
+      writeFileSync(
+        path.join(dir, "hosttelemetry", "trace.go"),
+        'package hosttelemetry\nimport "os"\nfunc trace() bool { return os.Getenv("MANVI_EXP_TRACE") == "1" }\n',
+      );
+      const res = checkResearchLedger(dir);
+      const joined = res.errors.join("\n");
+      assert.match(joined, /MANVI_EXP_TRACE/);
+      assert.match(joined, /docs\/research\/trace\.md/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("returns a validation error without throwing when ledger.json is null", () => {
+    const dir = makeFixture([]);
+    try {
+      writeFileSync(path.join(dir, "docs", "research", "ledger.json"), "null\n");
+      const res = checkResearchLedger(dir);
+      assert.ok(res.errors.some((e) => e.includes("must be a JSON object")));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

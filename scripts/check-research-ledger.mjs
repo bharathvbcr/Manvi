@@ -30,6 +30,7 @@ export const REPO_NAME = "Manvi";
 export const SCHEMA_REL = "contracts/research-ledger.schema.json";
 export const LEDGER_REL = "docs/research/ledger.json";
 export const ENV_PREFIX = "MANVI_EXP_";
+export const DEFAULT_SCAN_ROOTS = Object.freeze(["manvi", "hosttelemetry", "crates", "native"]);
 
 export const REQUIRED_SECTIONS = Object.freeze([
   "Pre-stated hypothesis",
@@ -241,63 +242,118 @@ export function validateStudyDocument(markdown, relPath) {
 }
 
 /**
+ * Unquote a TOML basic ("...") or literal ('...') feature key.
+ * @param {string} rawKey
+ * @returns {string}
+ */
+function unquoteTomlKey(rawKey) {
+  const trimmed = rawKey.trim();
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("'") && trimmed.endsWith("'")))
+  ) {
+    return trimmed.slice(1, -1);
+  }
+  return trimmed;
+}
+
+/**
+ * Extract double-quoted and single-quoted TOML string elements from an array buffer.
+ * @param {string} buf
+ * @returns {string[]}
+ */
+function extractTomlStrings(buf) {
+  /** @type {string[]} */
+  const values = [];
+  for (const m of buf.matchAll(/"([^"]+)"|'([^']+)'/g)) {
+    values.push(m[1] ?? m[2]);
+  }
+  return values;
+}
+
+/**
  * Parse the [features] table of a Cargo.toml file, returning declared `exp-*`
- * feature names and any `exp-*` features mistakenly enabled in `default = [...]`.
+ * feature names and any `exp-*` features reachable (directly or transitively)
+ * from `default = [...]`.
  * @param {string} tomlText
  * @returns {{ expFeatures: string[], defaultExpFeatures: string[] }}
  */
 export function parseCargoFeatures(tomlText) {
-  /** @type {string[]} */
-  const expFeatures = [];
-  /** @type {string[]} */
-  const defaultExpFeatures = [];
+  /** @type {Set<string>} */
+  const expFeatureSet = new Set();
+  /** @type {Map<string, string[]>} */
+  const featureDeps = new Map();
   const lines = tomlText.split(/\r?\n/);
   let inFeatures = false;
-  let collectingDefault = false;
-  let defaultBuf = "";
+  /** @type {string | null} */
+  let collectingKey = null;
+  let collectingBuf = "";
 
-  const flushDefault = () => {
-    const matches = defaultBuf.matchAll(/"([^"]+)"/g);
-    for (const m of matches) {
-      if (CARGO_EXP_FEATURE_RE.test(m[1])) {
-        defaultExpFeatures.push(m[1]);
-      }
-    }
-    collectingDefault = false;
-    defaultBuf = "";
+  const flushFeature = () => {
+    if (collectingKey === null) return;
+    featureDeps.set(collectingKey, extractTomlStrings(collectingBuf));
+    collectingKey = null;
+    collectingBuf = "";
   };
 
   for (const raw of lines) {
     const line = raw.replace(/#.*$/, "").trim();
     if (!line) continue;
     if (line.startsWith("[")) {
-      if (collectingDefault) flushDefault();
+      if (collectingKey !== null) flushFeature();
       inFeatures = line === "[features]";
       continue;
     }
     if (!inFeatures) continue;
 
-    if (collectingDefault) {
-      defaultBuf += " " + line;
-      if (line.includes("]")) flushDefault();
+    if (collectingKey !== null) {
+      collectingBuf += " " + line;
+      if (line.includes("]")) flushFeature();
       continue;
     }
 
     const eq = line.indexOf("=");
     if (eq < 0) continue;
-    const key = line.slice(0, eq).trim().replace(/^"|"$/g, "");
+    const key = unquoteTomlKey(line.slice(0, eq));
     const val = line.slice(eq + 1).trim();
     if (CARGO_EXP_FEATURE_RE.test(key)) {
-      expFeatures.push(key);
+      expFeatureSet.add(key);
     }
-    if (key === "default") {
-      defaultBuf = val;
-      if (val.includes("]")) flushDefault();
-      else collectingDefault = true;
+    collectingKey = key;
+    collectingBuf = val;
+    if (val.includes("]") || !val.includes("[")) {
+      flushFeature();
     }
   }
-  if (collectingDefault) flushDefault();
-  return { expFeatures, defaultExpFeatures };
+  if (collectingKey !== null) flushFeature();
+
+  /** @type {Set<string>} */
+  const defaultExpSet = new Set();
+  if (featureDeps.has("default")) {
+    /** @type {Set<string>} */
+    const visited = new Set(["default"]);
+    /** @type {string[]} */
+    const queue = [...(featureDeps.get("default") ?? [])];
+    while (queue.length > 0) {
+      const feat = queue.shift();
+      if (!feat || visited.has(feat)) continue;
+      visited.add(feat);
+      if (CARGO_EXP_FEATURE_RE.test(feat)) {
+        defaultExpSet.add(feat);
+      }
+      const next = featureDeps.get(feat);
+      if (next) {
+        for (const dep of next) {
+          if (!visited.has(dep)) queue.push(dep);
+        }
+      }
+    }
+  }
+
+  return {
+    expFeatures: [...expFeatureSet],
+    defaultExpFeatures: [...defaultExpSet],
+  };
 }
 
 /**
@@ -355,7 +411,7 @@ function walkTree(dir, opts = {}) {
  */
 export function scanExperimentalFlags(root, opts = {}) {
   const envPrefix = opts.envPrefix ?? ENV_PREFIX;
-  const scanRoots = opts.scanRoots ?? ["manvi", "crates", "native"];
+  const scanRoots = opts.scanRoots ?? DEFAULT_SCAN_ROOTS;
   const followSymlinks = opts.followSymlinks ?? false;
   const envRe = new RegExp(`\\b(${envPrefix}[A-Z0-9_]+)\\b`, "g");
 
@@ -422,7 +478,7 @@ export function checkResearchLedger(root = DEFAULT_ROOT, opts = {}) {
   const repo = opts.repo ?? REPO_NAME;
   const schemaRel = opts.schemaRel ?? SCHEMA_REL;
   const envPrefix = opts.envPrefix ?? ENV_PREFIX;
-  const scanRoots = opts.scanRoots ?? ["manvi", "crates", "native"];
+  const scanRoots = opts.scanRoots ?? DEFAULT_SCAN_ROOTS;
   const followSymlinks = opts.followSymlinks ?? false;
 
   /** @type {string[]} */
@@ -460,7 +516,7 @@ export function checkResearchLedger(root = DEFAULT_ROOT, opts = {}) {
 
   /** @type {Map<string, any>} */
   const byFlag = new Map();
-  const entries = Array.isArray(ledger.entries) ? ledger.entries : [];
+  const entries = ledger && typeof ledger === "object" && Array.isArray(ledger.entries) ? ledger.entries : [];
   for (const entry of entries) {
     if (!entry || typeof entry !== "object") continue;
     if (typeof entry.flag_name === "string") {
