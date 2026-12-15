@@ -390,11 +390,20 @@ func TestHostRPCSocketTakeover(t *testing.T) {
 }
 
 func TestHostRPCBudgetAuthorityResetOnUnbindAndHello(t *testing.T) {
-	t.Run("initialEnabled false: authority survives detach, the next non-budget hello clears it", func(t *testing.T) {
+	t.Run("initialEnabled false: hello-negotiated authority is sticky for the process", func(t *testing.T) {
 		hostRPC := NewHostRPC(false)
+		hostCreditAuth := NewHostRelayCreditAuthorizer(hostRPC, 300*time.Millisecond)
+		creditAuthProvider := func() RelayCreditAuthorizer {
+			if hostRPC.BudgetAuthorityEnabled() {
+				return hostCreditAuth
+			}
+			return nil
+		}
 		srv := New(io.Discard, Options{Posture: PostureHost, HostRPC: hostRPC})
 
-		runSession := func(helloPayloads ...string) []bool {
+		// attachSilent attaches a controller that answers hello but never
+		// serves a budget.* reverse RPC.
+		attachSilent := func() (*mockHostController, io.WriteCloser, chan error) {
 			inR, inW := io.Pipe()
 			outR, outW := io.Pipe()
 			done := make(chan error, 1)
@@ -402,19 +411,26 @@ func TestHostRPCBudgetAuthorityResetOnUnbindAndHello(t *testing.T) {
 				done <- srv.Attach(context.Background(), inR, outW)
 				_ = outW.Close()
 			}()
-			hc := startMockHostController(t, outR, inW, 1)
-			states := make([]bool, 0, len(helloPayloads))
-			for i, params := range helloPayloads {
-				resp := hc.send(t, Request{
-					ID:     "h-" + string(rune('a'+i)),
-					Op:     OpHello,
-					Params: json.RawMessage(params),
-				})
-				if !resp.OK {
-					t.Fatalf("hello %d failed: %+v", i, resp.Error)
+			hc := &mockHostController{w: inW, responses: make(chan Response, 8)}
+			go func() {
+				sc := bufio.NewScanner(outR)
+				for sc.Scan() {
+					var frame struct {
+						ID     string          `json:"id"`
+						Op     string          `json:"op"`
+						OK     *bool           `json:"ok"`
+						Result json.RawMessage `json:"result"`
+						Error  *Error          `json:"error"`
+					}
+					if err := json.Unmarshal(sc.Bytes(), &frame); err != nil || frame.Op != "" || frame.OK == nil {
+						continue
+					}
+					hc.responses <- Response{ID: frame.ID, OK: *frame.OK, Result: frame.Result, Error: frame.Error}
 				}
-				states = append(states, hostRPC.BudgetAuthorityEnabled())
-			}
+			}()
+			return hc, inW, done
+		}
+		detach := func(inW io.WriteCloser, done chan error) {
 			_ = inW.Close()
 			select {
 			case err := <-done:
@@ -424,35 +440,62 @@ func TestHostRPCBudgetAuthorityResetOnUnbindAndHello(t *testing.T) {
 			case <-time.After(3 * time.Second):
 				t.Fatal("Attach did not exit after EOF")
 			}
-			return states
+		}
+		hello := func(hc *mockHostController, id, params string) map[string]json.RawMessage {
+			resp := hc.send(t, Request{ID: id, Op: OpHello, Params: json.RawMessage(params)})
+			if !resp.OK {
+				t.Fatalf("hello %s failed: %+v", id, resp.Error)
+			}
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal(resp.Result, &fields); err != nil {
+				t.Fatalf("decode hello %s result: %v", id, err)
+			}
+			return fields
+		}
+		wantEnforced := func(id string, fields map[string]json.RawMessage) {
+			if got := string(fields["budget_authority_enforced"]); got != "true" {
+				t.Fatalf("hello %s result budget_authority_enforced = %q, want true", id, got)
+			}
 		}
 
-		// Controller A enables budget_authority: true.
-		gotA := runSession(`{"protocol":1,"host":"a","budget_authority":true}`)
-		if !gotA[0] {
+		// Controller A negotiates budget authority, then detaches.
+		hcA, inA, doneA := attachSilent()
+		resA := hello(hcA, "a", `{"protocol":1,"host":"a","budget_authority":true}`)
+		if !hostRPC.BudgetAuthorityEnabled() {
 			t.Fatal("expected controller A to enable budget authority")
 		}
-		// Detached, A's authority stays in force (fail closed) until the next
-		// controller's hello says otherwise.
+		detach(inA, doneA)
 		if !hostRPC.BudgetAuthorityEnabled() {
 			t.Fatal("expected BudgetAuthorityEnabled() == true while detached after controller A")
 		}
 
-		// Controller B omits budget_authority, then enables it, then disables it.
-		gotB := runSession(
+		// Controller B omits the field, then sends true, then false: none of
+		// them lowers the authority this process has already negotiated.
+		hcB, inB, doneB := attachSilent()
+		for i, params := range []string{
 			`{"protocol":1,"host":"b"}`,
 			`{"protocol":1,"host":"b","budget_authority":true}`,
 			`{"protocol":1,"host":"b","budget_authority":false}`,
-		)
-		if gotB[0] {
-			t.Fatal("controller B omitting budget_authority must not inherit controller A's authority")
+		} {
+			id := "b" + string(rune('0'+i))
+			res := hello(hcB, id, params)
+			if !hostRPC.BudgetAuthorityEnabled() {
+				t.Fatalf("hello %s (%s) lowered budget authority; it is sticky for the process", id, params)
+			}
+			wantEnforced(id, res)
 		}
-		if !gotB[1] {
-			t.Fatal("controller B setting budget_authority:true must enable authority")
+		wantEnforced("a", resA)
+
+		// B is attached but does not serve budget.authorize_credit: spend is
+		// still routed to the host broker and refused, never run unbrokered.
+		auth := creditAuthProvider()
+		if auth == nil {
+			t.Fatal("credit authorizer resolved to nil under a non-budget controller; spend would run unbrokered")
 		}
-		if gotB[2] {
-			t.Fatal("controller B setting budget_authority:false must clear session authority")
+		if _, err := auth.AuthorizeSpend(context.Background(), RelayCreditAuthRequest{RootTaskID: "t", Kind: "spawn", RequestID: "r", EstimatedCostNano: 1}); err == nil {
+			t.Fatal("AuthorizeSpend succeeded although the attached controller never answered budget.authorize_credit")
 		}
+		detach(inB, doneB)
 	})
 
 	t.Run("initialEnabled true remains startup floor across reconnects", func(t *testing.T) {
@@ -672,11 +715,11 @@ func TestHostRPCBudgetAuthorityFailsClosedWhileDetached(t *testing.T) {
 		t.Fatalf("AuthorizeSpend while detached = %v, want ErrHostUnavailable", err)
 	}
 
-	// The next controller declaring it does not broker budget is what ends
-	// enforcement, not the previous host's departure.
+	// A later controller that does not claim budget authority cannot lower
+	// it: authority negotiated once is sticky for the life of the process.
 	_, inB, doneB := attach(`{"protocol":1,"host":"plain-cli"}`)
-	if creditAuthProvider() != nil {
-		t.Fatal("controller B's hello without budget_authority must clear session authority")
+	if creditAuthProvider() == nil {
+		t.Fatal("controller B's hello without budget_authority lowered the negotiated authority")
 	}
 	detach(inB, doneB)
 }

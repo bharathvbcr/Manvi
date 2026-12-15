@@ -285,6 +285,13 @@ type HelloResult struct {
 	// BudgetRPC reports whether this serve process supports routing hosted
 	// provider budget checks over the host RPC channel.
 	BudgetRPC bool `json:"budget_rpc,omitempty"`
+	// BudgetAuthorityEnforced is the effective host budget authority after this
+	// hello was applied, not an echo of the request: true when the process was
+	// started with host budget RPC enabled or any hello has claimed
+	// budget_authority. It is sticky for the life of the process, so a host
+	// that did not claim authority but reads true here must answer budget.*
+	// reverse RPCs or its spend is refused. BudgetRPC is capability only.
+	BudgetAuthorityEnforced bool `json:"budget_authority_enforced" contract:"optional"`
 	// Governance is the authoritative cross-surface governance summary matching
 	// tui.Status.StrictSummary, emitted so graphical and terminal surfaces
 	// report identical posture tiers, non-strict warnings, and grant counts.

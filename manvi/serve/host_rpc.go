@@ -24,7 +24,11 @@ type HostRPC struct {
 	mu             sync.Mutex
 	active         *Server
 	initialEnabled bool
-	sessionEnabled atomic.Bool
+	// latched is the hello-negotiated budget authority. It is a one-way latch
+	// for the life of the process: once a host has claimed budget authority,
+	// spend stays host-brokered across detaches and later controllers, and
+	// only a restart clears it.
+	latched atomic.Bool
 }
 
 // NewHostRPC creates a HostRPC broker. When initialEnabled is true (for
@@ -48,8 +52,7 @@ func (h *HostRPC) Bind(s *Server) {
 // Unbind detaches s if it is still the active host transport. It leaves the
 // negotiated budget authority in place: while no host is attached, spend that
 // a budget-authority host was brokering must fail closed with
-// ErrHostUnavailable rather than run unbrokered. Only the next controller's
-// hello (SetSessionBudgetAuthority) replaces that state.
+// ErrHostUnavailable rather than run unbrokered.
 func (h *HostRPC) Unbind(s *Server) {
 	if h == nil || s == nil {
 		return
@@ -61,24 +64,26 @@ func (h *HostRPC) Unbind(s *Server) {
 	h.mu.Unlock()
 }
 
-// EnableBudgetAuthority marks the active host session as supporting budget.*
-// reverse RPCs.
+// EnableBudgetAuthority latches host budget authority for this process.
 func (h *HostRPC) EnableBudgetAuthority() {
 	h.SetSessionBudgetAuthority(true)
 }
 
-// SetSessionBudgetAuthority sets the per-connection budget authority state
-// negotiated via hello. Startup default authority (initialEnabled) remains
-// the floor.
+// SetSessionBudgetAuthority applies a hello's budget_authority claim. true
+// latches host budget authority for the life of the process; false (or an
+// omitted field) is a no-op, so no later controller can lower authority that a
+// host has negotiated: a controller that does not answer budget.* reverse RPCs
+// gets its spend refused rather than run unbrokered. Only a restart clears it.
 func (h *HostRPC) SetSessionBudgetAuthority(enabled bool) {
-	if h != nil {
-		h.sessionEnabled.Store(enabled)
+	if h != nil && enabled {
+		h.latched.Store(true)
 	}
 }
 
-// BudgetAuthorityEnabled reports whether host budget RPC enforcement is active.
+// BudgetAuthorityEnabled reports whether host budget RPC enforcement is active:
+// the startup floor (initialEnabled) or a hello-negotiated latch.
 func (h *HostRPC) BudgetAuthorityEnabled() bool {
-	return h != nil && (h.initialEnabled || h.sessionEnabled.Load())
+	return h != nil && (h.initialEnabled || h.latched.Load())
 }
 
 // Call sends a reverse RPC request to the currently attached host and decodes

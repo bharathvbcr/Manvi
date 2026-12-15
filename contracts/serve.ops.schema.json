@@ -1923,6 +1923,10 @@
             "required": false
           }
         },
+        "budget_authority_enforced": {
+          "type": "boolean",
+          "required": false
+        },
         "budget_rpc": {
           "type": "boolean",
           "required": false,

@@ -1,0 +1,13 @@
+{
+  "kind": "migration",
+  "consumers": [
+    "serve",
+    "waylode"
+  ],
+  "summary": "`manvi serve` host budget authority is now sticky for the life of the process: once started with `MANVI_HOST_BUDGET_RPC=1` or once any `hello` sends `budget_authority: true`, a host disconnect or a later `hello` with the field false or omitted no longer lowers it, so spend stays host-brokered and is refused (`ErrHostUnavailable` while detached, an error or timeout while attached) rather than run unbrokered. The `hello` result gains `budget_authority_enforced` (protocol 1, additive), the effective state after the hello; `budget_rpc` is capability only. The `budget.*` reverse operations and `E_BUDGET_EXHAUSTED` are published under `reverse_operations` in `contracts/serve.ops.schema.json`. A reattached controller on a reused server can again complete reverse RPCs.",
+  "migration_steps": [
+    "Hosts: read `budget_authority_enforced` from the `hello` result. When it is true, answer the `budget.*` reverse RPCs even if this connection did not send `budget_authority: true`, or every metered spend on this process is refused.",
+    "To run a `manvi serve` process without host budget brokering after a host has claimed it, restart the process."
+  ],
+  "pr": 470
+}

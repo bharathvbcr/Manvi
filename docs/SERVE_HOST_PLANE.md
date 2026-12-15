@@ -77,6 +77,7 @@ manvi serve --listen /absolute/private-dir/serve.sock [--idle-exit 5m] [--workbe
   "result": {
     "allow_neighbors": false,
     "allow_same_dir": false,
+    "budget_authority_enforced": false,
     "command_allowlist_default": "demote",
     "governance": {
       "active_grant_count": 0,
@@ -211,6 +212,7 @@ manvi serve --listen /absolute/private-dir/serve.sock [--idle-exit 5m] [--workbe
 | `allow_neighbors` | `boolean` | no | omitempty; nullable |
 | `allow_same_dir` | `boolean` | no | omitempty; nullable |
 | `assist_caller_classes` | `string[]` | no | omitempty; nullable |
+| `budget_authority_enforced` | `boolean` | no | — |
 | `budget_rpc` | `boolean` | no | omitempty |
 | `command_allowlist_default` | `string` | no | omitempty |
 | `governance` | `object` | no | omitempty; nullable |
@@ -235,6 +237,21 @@ manvi serve --listen /absolute/private-dir/serve.sock [--idle-exit 5m] [--workbe
 | `deadline_ms` | `integer` | yes | — |
 | `lane` | `string` | yes | — |
 <!-- END GENERATED: hello -->
+
+**Host budget authority is sticky.** `budget_rpc` in the `hello` result is a
+capability only: this process can route hosted-provider budget checks and
+`budget.authorize_credit` over the reverse RPC channel. `budget_authority_enforced`
+is the effective state after the `hello` was applied, not an echo of the
+request. It is true when the process was started with `MANVI_HOST_BUDGET_RPC=1`
+or when any `hello` in this process's life has sent `budget_authority: true`;
+from then on only a restart clears it. A later `hello` with `budget_authority`
+false or omitted still succeeds, but does not lower it (the server writes one
+diagnostics line saying so), and spend stays host-brokered: while no host is
+attached a `budget.*` reverse RPC fails with `ErrHostUnavailable`, and an attached
+host that does not answer it gets an error or a timeout. Either way the spend is
+refused and never runs unbrokered. A host that reads `budget_authority_enforced:
+true` must answer the `budget.*` reverse operations listed under
+`reverse_operations` in `contracts/serve.ops.schema.json`.
 
 ### Embedding and customization
 

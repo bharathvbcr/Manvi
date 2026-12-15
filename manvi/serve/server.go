@@ -688,8 +688,13 @@ func (s *Server) hello(raw json.RawMessage) (any, *Error) {
 	if host != "" {
 		_, _ = fmt.Fprintf(s.diagnosticsWriter(), "manvi serve: hello host=%q protocol=%d\n", host, high)
 	}
+	budgetEnforced := false
 	if s.hostRPC != nil {
 		s.hostRPC.SetSessionBudgetAuthority(p.BudgetAuthority)
+		budgetEnforced = s.hostRPC.BudgetAuthorityEnabled()
+		if budgetEnforced && !p.BudgetAuthority {
+			_, _ = fmt.Fprintf(s.diagnosticsWriter(), "manvi serve: hello host=%q did not claim budget_authority, but host budget authority was already negotiated for this process and cannot be lowered; budget.* spend stays host-brokered and is refused unless this host answers it\n", host)
+		}
 	}
 	capability := childenv.Advertised()
 	governance := s.governanceSummary("")
@@ -712,6 +717,7 @@ func (s *Server) hello(raw json.RawMessage) (any, *Error) {
 		AllowSameDir:                 &allowSameDir,
 		CommandAllowlistDefault:      s.posture.commandAllowlistDefault(),
 		BudgetRPC:                    s.hostRPC != nil,
+		BudgetAuthorityEnforced:      budgetEnforced,
 		Governance:                   &governance,
 		ManagedProviders:             s.router.managed(),
 		ManagedCapabilities:          s.router.managedCaps(),
