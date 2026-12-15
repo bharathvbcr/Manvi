@@ -1071,6 +1071,13 @@ func mergeDecoding(into, from llm.DecodingReport) llm.DecodingReport {
 	into.PrefillDisproved = into.PrefillDisproved || from.PrefillDisproved
 	into.ArgumentsRepaired = into.ArgumentsRepaired || from.ArgumentsRepaired
 	into.DuplicateIDsRefused = into.DuplicateIDsRefused || from.DuplicateIDsRefused
+	if len(into.UnknownKinds) > 0 {
+		into.UnknownKinds = append([]string(nil), into.UnknownKinds...)
+	}
+	for _, kind := range from.UnknownKinds {
+		into.NoteUnknown(kind)
+	}
+	into.UnknownKindsMore += from.UnknownKindsMore
 	return into
 }
 
@@ -2051,6 +2058,8 @@ func (l *Loop) absorbResponse(out *Outcome, step int, response llm.Response) err
 			PrefillDisproved:      response.Decoding.PrefillDisproved,
 			ArgumentsRepaired:     response.Decoding.ArgumentsRepaired,
 			DuplicateIDsRefused:   response.Decoding.DuplicateIDsRefused,
+			UnknownKinds:          response.Decoding.UnknownKinds,
+			UnknownKindsMore:      response.Decoding.UnknownKindsMore,
 		}); err != nil {
 			return err
 		}
