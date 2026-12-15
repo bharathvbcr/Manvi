@@ -35,6 +35,30 @@ func TestPostureHostDoesNotDemoteRemotePRMutations(t *testing.T) {
 		"gh api graphql --input mutation.json",
 		"gh api graphql -F query=@mutation.graphql",
 		"echo $(gh api -X PUT repos/acme/gitpulse/pulls/42/merge)",
+		// Flags between `gh pr` and `merge`/`close`
+		"gh pr -R acme/gitpulse merge 42",
+		"gh pr --repo acme/gitpulse close 42",
+		"gh pr --repo=acme/gitpulse merge 42",
+		"gh pr -Racme/gitpulse close 42",
+		"gh pr -- merge 42",
+		// Wrapper flags with value operands, chained wrappers, exec, env -S, and .EXE casing
+		"env -u FOO gh pr merge 12",
+		"env --unset FOO gh pr close 12",
+		"env --unset=FOO gh pr merge 12",
+		"env -C /tmp gh pr close 12",
+		"env --chdir /tmp gh pr merge 12",
+		"env -u FOO command -p gh pr -R acme/gitpulse merge 12",
+		`env -S "gh pr merge 12"`,
+		`env --split-string="gh pr close 12"`,
+		`env -S ""`,
+		"env -S",
+		"exec gh pr merge 12",
+		"exec -a fake gh pr close 12",
+		"exec -la fake gh pr merge 12",
+		"builtin exec gh pr close 12",
+		"GH.EXE pr merge 12",
+		`'C:\Tools\GH.EXE' pr -R acme/gitpulse close 12`,
+		"/usr/bin/env -i -u GH_HOST -- gh.exe pr --repo acme/gitpulse merge 12",
 	} {
 		d := decodeDecision(t, roundTrip(t, hostOpts(), commandCheckWith(t, CommandCheckParams{
 			Command: cmd,
@@ -63,6 +87,9 @@ func TestPostureHostDoesNotDemoteRemotePRMutations(t *testing.T) {
 func TestPostureHostStillDemotesNonMutatingGhPrCommandsAndRefusesTicketlessMutations(t *testing.T) {
 	for _, cmd := range []string{
 		"gh pr view 7",
+		"gh pr -R acme/gitpulse view 7",
+		"gh pr --repo=acme/gitpulse list",
+		"env -u FOO gh pr view 7",
 		"gh pr list",
 		"gh pr create --title test --body body --base main --head feat",
 		"gh pr review 7 --approve",
@@ -155,6 +182,8 @@ func TestBranchPinnedPushPolicyBlocksUnsafeTargetsAndMergesAsHardUnderPostureHos
 		"git push origin HEAD:refs/heads/" + pinned,
 		"git push origin " + pinned + ":refs/heads/" + pinned,
 		"git -c user.name=bot push origin refs/heads/" + pinned,
+		"env -u FOO git -c user.name=bot push origin refs/heads/" + pinned,
+		"git.exe -c user.name=bot push origin refs/heads/" + pinned,
 	} {
 		d := decodeDecision(t, roundTrip(t, hostOpts(), commandCheckWith(t, CommandCheckParams{
 			Command:           cmd,
@@ -187,6 +216,30 @@ func TestBranchPinnedPushPolicyBlocksUnsafeTargetsAndMergesAsHardUnderPostureHos
 		"echo $(git push --force origin refs/heads/" + pinned + ")",
 		"gh pr merge 42 --squash",
 		"gh pr close 42",
+		"gh pr -R acme/gitpulse merge 42",
+		// Wrapper flags, chained wrappers, exec, env -S, .exe/case, and inline git aliases
+		"env -u FOO git push origin main",
+		"env --unset=FOO git push origin main",
+		"env -C /tmp git push origin main",
+		"env -u FOO command -p git push origin main",
+		`env -S "git push origin main"`,
+		`env --split-string="git push origin main"`,
+		`env -S ""`,
+		`env -S "$CMD"`,
+		"exec git push origin main",
+		"exec -a g git push origin main",
+		"/usr/bin/env -i git push origin main",
+		"git.exe push origin main",
+		"GIT.EXE push origin main",
+		`'C:\Git\bin\GIT.EXE' push origin refs/heads/main`,
+		"git -c alias.p=push p origin main",
+		"git -calias.p=push p origin main",
+		"git -c ALIAS.p=push p origin main",
+		"git --config-env alias.p=GIT_PUSH_CMD p origin main",
+		"git --config-env=alias.p=GIT_PUSH_CMD p origin main",
+		"git --config-env= p origin main",
+		"git -c",
+		"git --config-env",
 	} {
 		d := decodeDecision(t, roundTrip(t, hostOpts(), commandCheckWith(t, CommandCheckParams{
 			Command:           cmd,
@@ -196,6 +249,58 @@ func TestBranchPinnedPushPolicyBlocksUnsafeTargetsAndMergesAsHardUnderPostureHos
 		if d.Action != policy.Deny || d.Severity != policy.Hard || d.Demoted != "" {
 			t.Errorf("blocked command %q: got action=%q severity=%q rule=%q demoted=%q, want Hard deny",
 				cmd, d.Action, d.Severity, d.Rule, d.Demoted)
+		}
+	}
+}
+
+func TestPostureHostBlocksNormalizedGitForcePushWithoutBranchPin(t *testing.T) {
+	for _, cmd := range []string{
+		"git.exe push --force origin main",
+		"GIT.EXE push -f origin main",
+		`'C:\Git\bin\git.exe' push --force-with-lease origin main`,
+		"git.exe push --force-with-lease=refs/heads/main:abc123 origin main",
+		"git.exe push --force-if-includes origin main",
+		"git.exe push -uf origin main",
+		"git.exe push origin +HEAD:main",
+		"git.exe push --repo=origin +main",
+		"env -u FOO git.exe push --force origin main",
+		"env -u FOO command -p git.exe push -f origin main",
+		"exec -a g git.exe push --force-with-lease origin main",
+		`env -S "git.exe push --force origin main"`,
+		"echo $(git.exe push -f origin main)",
+		"echo ok && GIT.EXE push origin +HEAD:refs/heads/main",
+	} {
+		d := decodeDecision(t, roundTrip(t, hostOpts(), commandCheckWith(t, CommandCheckParams{
+			Command:         cmd,
+			AllowedCommands: []string{cmd}, // Hard force-push rule must block even if allowlisted
+		}))[0])
+		if d.Action != policy.Deny || d.Rule != policy.RuleCommandForcePush || d.Severity != policy.Hard || d.Demoted != "" {
+			t.Errorf("%q: got action=%q rule=%q severity=%q demoted=%q, want Hard deny %q",
+				cmd, d.Action, d.Rule, d.Severity, d.Demoted, policy.RuleCommandForcePush)
+		}
+	}
+
+	// Non-force pushes and -o push options must not be misclassified as force pushes.
+	for _, cmd := range []string{
+		"git.exe push origin feat/ok",
+		"git.exe push -o +opt origin feat/ok",
+		"git.exe push -ofoo origin feat/ok",
+		"git push --no-force-with-lease origin feat/ok",
+	} {
+		if isForcePushCommand(cmd) {
+			t.Errorf("isForcePushCommand(%q) = true, want false", cmd)
+		}
+	}
+
+	// PostureHost.demote must never demote RuleCommandForcePush or soft denials targeting a force push.
+	for _, d := range []policy.Decision{
+		{Action: policy.Deny, Severity: policy.Soft, Rule: policy.RuleCommandForcePush, Target: "git.exe push --force origin main"},
+		{Action: policy.Deny, Severity: policy.Soft, Rule: policy.RuleCommandNotAllowed, Target: "git.exe push -f origin main"},
+		{Action: policy.Deny, Severity: policy.Soft, Rule: policy.RuleCommandRemotePush, Target: "env -u FOO git.exe push origin +main"},
+	} {
+		got := PostureHost.demote(d, "host")
+		if got.Action != policy.Deny || got.Demoted != "" {
+			t.Fatalf("PostureHost.demote demoted force push %+v -> %+v", d, got)
 		}
 	}
 }
