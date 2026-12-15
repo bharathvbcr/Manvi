@@ -50,6 +50,14 @@ const (
 	defaultStewardPollInterval = 5 * time.Second
 )
 
+// MinHostResourceEnterSamples and MinHostResourceExitSamples are the least
+// hysteresis an operator may configure: the 3-sample enter and 5-sample exit
+// runs #467 set. Operators may raise them, never lower them.
+const (
+	MinHostResourceEnterSamples = defaultStewardEnterSamples
+	MinHostResourceExitSamples  = defaultStewardExitSamples
+)
+
 // HostResourceStatusParams is host.resources.status's request (currently empty).
 type HostResourceStatusParams struct{}
 
@@ -233,6 +241,11 @@ type HostResourceConfig struct {
 	// SkipInitialSample skips the synchronous initial sample in
 	// NewHostResourceSteward so tests can drive samples deterministically.
 	SkipInitialSample bool
+
+	// directSample and diskFreeGiB replace the kernel sampler and the
+	// statfs of DiskPath in tests; nil means the platform implementation.
+	directSample func(ctx context.Context, diskPath string) hosttelemetry.HostSnapshot
+	diskFreeGiB  func(diskPath string) (float64, bool)
 }
 
 // ValidateHostResourceConfig validates an operator-supplied HostResourceConfig
@@ -252,11 +265,11 @@ func ValidateHostResourceConfig(cfg HostResourceConfig) error {
 	if cfg.StateMaxAge < 0 {
 		return fmt.Errorf("host resource state max age must be positive, got %s", cfg.StateMaxAge)
 	}
-	if cfg.EnterSamples < 0 {
-		return fmt.Errorf("host resource enter samples must be >= 1, got %d", cfg.EnterSamples)
+	if cfg.EnterSamples != 0 && cfg.EnterSamples < MinHostResourceEnterSamples {
+		return fmt.Errorf("host resource enter samples must be >= %d, got %d", MinHostResourceEnterSamples, cfg.EnterSamples)
 	}
-	if cfg.ExitSamples < 0 {
-		return fmt.Errorf("host resource exit samples must be >= 1, got %d", cfg.ExitSamples)
+	if cfg.ExitSamples != 0 && cfg.ExitSamples < MinHostResourceExitSamples {
+		return fmt.Errorf("host resource exit samples must be >= %d, got %d", MinHostResourceExitSamples, cfg.ExitSamples)
 	}
 	return cfg.Thresholds.ToPolicy(cfg.EnterSamples, cfg.ExitSamples).Validate()
 }
@@ -325,6 +338,10 @@ type HostResourceSteward struct {
 	// inactive is set when the platform has no sensors and no sampler was
 	// injected; Start then does nothing and CheckAdmission never refuses.
 	inactive bool
+	// lastObservedMS is the newest sampled_at fed to the governor (under mu).
+	// A state-file snapshot no newer than it is not fed again, so re-reading
+	// one published snapshot cannot count toward the enter or exit runs.
+	lastObservedMS int64
 }
 
 // NewHostResourceSteward constructs an embedded host resource steward. Unless
@@ -341,10 +358,12 @@ func NewHostResourceSteward(cfg HostResourceConfig) *HostResourceSteward {
 
 func newHostResourceSteward(cfg HostResourceConfig, sensorsSupported bool) *HostResourceSteward {
 	cfg.Thresholds = cfg.Thresholds.withDefaults()
-	if cfg.EnterSamples <= 0 {
+	// The #467 hysteresis counts are floors: a config may only make the
+	// steward slower to enter or leave a tier, never quicker.
+	if cfg.EnterSamples < defaultStewardEnterSamples {
 		cfg.EnterSamples = defaultStewardEnterSamples
 	}
-	if cfg.ExitSamples <= 0 {
+	if cfg.ExitSamples < defaultStewardExitSamples {
 		cfg.ExitSamples = defaultStewardExitSamples
 	}
 	if cfg.PollInterval <= 0 {
@@ -368,24 +387,11 @@ func newHostResourceSteward(cfg HostResourceConfig, sensorsSupported bool) *Host
 	if nowFn == nil {
 		nowFn = time.Now
 	}
-	sampler := cfg.Sampler
-	if sampler == nil {
-		maxAge := cfg.StateMaxAge
-		disableState := cfg.DisableStateFile
-		sampler = func(ctx context.Context) HostResourceSample {
-			if !disableState && stateFile != "" {
-				if snap, fresh, err := hosttelemetry.ReadSnapshotFresh(stateFile, nowFn(), maxAge); err == nil && fresh {
-					return SampleFromSnapshot(snap)
-				}
-			}
-			return SampleFromSnapshot(hosttelemetry.Sample(ctx, diskPath))
-		}
-	}
 	policy := cfg.Thresholds.ToPolicy(cfg.EnterSamples, cfg.ExitSamples)
 	s := &HostResourceSteward{
 		cfg:     cfg,
 		policy:  policy,
-		sampler: sampler,
+		sampler: cfg.Sampler,
 		now:     nowFn,
 		gov:     hosttelemetry.NewGovernor(policy),
 		status: HostResourceStatusResult{
@@ -399,6 +405,9 @@ func newHostResourceSteward(cfg HostResourceConfig, sensorsSupported bool) *Host
 			Tier:       ResourceTierClear,
 			Directives: []HostResourceDirective{},
 		},
+	}
+	if s.sampler == nil {
+		s.sampler = s.defaultSample
 	}
 	if cfg.Sampler == nil && !sensorsSupported {
 		missing := []string{sensorDiskFreeGiB, sensorLoad1PerCPU, sensorMemAvailMiB, sensorSwapUsedMiB}
@@ -496,6 +505,9 @@ func (s *HostResourceSteward) Observe(sample HostResourceSample) HostResourceSta
 	snap := sample.ToSnapshot()
 
 	s.mu.Lock()
+	if sample.SampledAtUnixMS > s.lastObservedMS {
+		s.lastObservedMS = sample.SampledAtUnixMS
+	}
 	obs := s.gov.Observe(snap)
 	sampleCopy := cloneSample(sample, obs.Missing)
 	directives, codes, hint := directivesForTier(obs.Tier)
