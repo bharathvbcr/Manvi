@@ -1,0 +1,13 @@
+{
+  "kind": "changed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "`devcouncil_graph_query`, `devcouncil_code_dead` and `devcouncil_graph_context` moved from the `nav` tool group to a new `nav_legacy` group, so the `standard` tool profile (`harness.tool_profile=standard`) no longer offers them up front; `devcouncil_code` (kind explore or impact) and `devcouncil_code_extended` (new kind `dead`, with `include_exempt`) answer the same questions. The system prompt's dev-map section is now generated from the navigation tools actually offered that turn, listing each tool's kinds, and every provider's prompt states the repository root when the session was launched from another directory (relative tool paths resolve against the repository root).",
+  "migration_steps": [
+    "To get the three legacy tools back in a dynamic profile, activate the group: call `devcouncil_activate_tools` with `nav_legacy`.",
+    "Or set `harness.tool_profile=full`, which offers every registered tool, the legacy ones included."
+  ],
+  "pr": 532
+}

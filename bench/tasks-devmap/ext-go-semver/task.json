@@ -1,0 +1,15 @@
+{
+  "name": "ext-go-semver",
+  "kind": "shell",
+  "language": "go",
+  "hidden": "hidden_test.sh",
+  "protect": [
+    "version_test.go",
+    "constraint_test.go"
+  ],
+  "regression_commands": [
+    "go test ./..."
+  ],
+  "timeout": 60,
+  "blurb": "fix SemVer 2.0.0 numeric prerelease identifier comparison without breaking constraint evaluation"
+}

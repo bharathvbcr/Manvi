@@ -202,7 +202,10 @@ func TestPRReviewDeduplicatesResolvedFindingsKeepingTheStrongest(t *testing.T) {
 		}
 		return `{"summary":"ok","findings":[]}`
 	})
-	mod := &PRReviewModule{Deps: PRReviewDeps{NewBedrock: func() llm.Provider { return fakeBedrockProvider(srv) }}, noGateRigor: true}
+	mod := &PRReviewModule{Deps: PRReviewDeps{
+		NewBedrock:            func() llm.Provider { return fakeBedrockProvider(srv) },
+		AllowBuiltinRedaction: true,
+	}, noGateRigor: true}
 	res := runReview(t, mod, PRReviewParams{CheckoutPath: root, BaseSHA: base, HeadSHA: head2})
 
 	var aFindings []dc.ReviewFinding

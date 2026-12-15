@@ -2219,6 +2219,31 @@
             }
           }
         },
+        "memguard": {
+          "type": "object",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "fields": {
+            "connected": {
+              "type": "boolean",
+              "required": true
+            },
+            "peer": {
+              "type": "string",
+              "required": true
+            },
+            "peer_detail": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "socket": {
+              "type": "string",
+              "required": true
+            }
+          }
+        },
         "missing_sensors": {
           "type": "array",
           "required": false,
@@ -3906,6 +3931,11 @@
       "type": "object",
       "required": false,
       "fields": {
+        "acceptance_criterion_id": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
         "auto_fix": {
           "type": "object",
           "required": false,
@@ -3971,6 +4001,11 @@
           "type": "string",
           "required": true
         },
+        "criterion_sha256": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
         "description": {
           "type": "string",
           "required": false,
@@ -4024,6 +4059,28 @@
                 "required": false,
                 "omitempty": true
               }
+            }
+          }
+        },
+        "egress_consent": {
+          "type": "object",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "fields": {
+            "approved": {
+              "type": "boolean",
+              "required": true
+            },
+            "provider": {
+              "type": "string",
+              "required": false,
+              "omitempty": true,
+              "enum": [
+                "aws_bedrock",
+                "anthropic_api",
+                "loopback"
+              ]
             }
           }
         },
@@ -4110,6 +4167,21 @@
             }
           }
         },
+        "sarif_inputs": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        },
+        "subject_hash": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
         "task_id": {
           "type": "string",
           "required": false,
@@ -4132,9 +4204,47 @@
           "omitempty": true,
           "nullable": true,
           "fields": {
+            "acceptance_criterion_id": {
+              "type": "string",
+              "required": true
+            },
             "base_sha": {
               "type": "string",
               "required": true
+            },
+            "criterion_sha256": {
+              "type": "string",
+              "required": true
+            },
+            "degraded": {
+              "type": "array",
+              "required": false,
+              "omitempty": true,
+              "nullable": true,
+              "items": {
+                "type": "object",
+                "required": false,
+                "fields": {
+                  "code": {
+                    "type": "string",
+                    "required": true,
+                    "enum": [
+                      "response_format_dropped",
+                      "learnings_unreadable"
+                    ]
+                  },
+                  "detail": {
+                    "type": "string",
+                    "required": false,
+                    "omitempty": true
+                  },
+                  "reviewer_id": {
+                    "type": "string",
+                    "required": false,
+                    "omitempty": true
+                  }
+                }
+              }
             },
             "files_omitted": {
               "type": "array",
@@ -4189,6 +4299,16 @@
               "type": "string",
               "required": true
             },
+            "learnings_path": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "learnings_sha256": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
             "merge_base_sha": {
               "type": "string",
               "required": true
@@ -4210,6 +4330,15 @@
               "type": "string",
               "required": true
             },
+            "redaction": {
+              "type": "string",
+              "required": false,
+              "omitempty": true,
+              "enum": [
+                "dcredact",
+                "builtin"
+              ]
+            },
             "repository": {
               "type": "string",
               "required": false,
@@ -4224,6 +4353,10 @@
               "required": true
             },
             "signature": {
+              "type": "string",
+              "required": true
+            },
+            "subject_hash": {
               "type": "string",
               "required": true
             },
@@ -4414,6 +4547,36 @@
                 "required": true
               },
               "side": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              }
+            }
+          }
+        },
+        "degraded": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "object",
+            "required": false,
+            "fields": {
+              "code": {
+                "type": "string",
+                "required": true,
+                "enum": [
+                  "response_format_dropped",
+                  "learnings_unreadable"
+                ]
+              },
+              "detail": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
+              "reviewer_id": {
                 "type": "string",
                 "required": false,
                 "omitempty": true
@@ -5047,6 +5210,40 @@
           "type": "string",
           "required": false,
           "omitempty": true
+        },
+        "learnings": {
+          "type": "object",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "fields": {
+            "blocked_hard_safety_entries": {
+              "type": "integer",
+              "required": false,
+              "omitempty": true
+            },
+            "loaded_entries": {
+              "type": "integer",
+              "required": true
+            },
+            "matched_entries": {
+              "type": "integer",
+              "required": true
+            },
+            "path": {
+              "type": "string",
+              "required": true
+            },
+            "sha256": {
+              "type": "string",
+              "required": true
+            },
+            "truncated": {
+              "type": "boolean",
+              "required": false,
+              "omitempty": true
+            }
+          }
         },
         "ok": {
           "type": "boolean",

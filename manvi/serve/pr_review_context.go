@@ -130,6 +130,7 @@ type prContextView struct {
 	traces    []prTracePath
 	dead      []prDeadItem
 	suspects  []prSuspectItem
+	learnings *prReviewLearningsView
 }
 
 // prContextBlaster resolves the extended-query client for root, or says why

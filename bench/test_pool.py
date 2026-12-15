@@ -1093,6 +1093,277 @@ with tempfile.TemporaryDirectory() as root:
     check("malformed baseline JSON exits 2", r_badbase.returncode == 2,
           f"rc={r_badbase.returncode}")
 
+# ---------------------------------- tool-call taxonomy, strict drift & decoding gate
+print("tool-call taxonomy aggregation, strict_tool_decoding drift, and decoding gates")
+with tempfile.TemporaryDirectory() as root:
+    # 1. Pooling a strict cell with a non-strict cell triggers protocol drift in compare.py.
+    write_tree(root, [
+        src("m__full__nonstrict", [0, 1], TASKS,
+            proto=dict(PROTO, strict_tool_decoding=False)),
+        src("m__full__strict", [2, 3], TASKS,
+            proto=dict(PROTO, strict_tool_decoding=True)),
+    ])
+    r_strict_pool = run_compare(root, "--tag", "nonstrict,strict", "--no-coverage-audit")
+    check("pooling strict and non-strict cells is refused by compare.py",
+          r_strict_pool.returncode == 2
+          and "strict_tool_decoding" in (r_strict_pool.stderr + r_strict_pool.stdout),
+          f"rc={r_strict_pool.returncode} err={r_strict_pool.stderr[:300]}")
+    r_strict_pool_waived = run_compare(root, "--tag", "nonstrict,strict",
+                                       "--allow-drift", "--no-coverage-audit")
+    check("pooling strict and non-strict cells succeeds with --allow-drift",
+          r_strict_pool_waived.returncode == 0,
+          f"rc={r_strict_pool_waived.returncode} err={r_strict_pool_waived.stderr[:300]}")
+
+    # 2. Historical baseline (no strict_tool_decoding key) compares cleanly with non-strict default.
+    s_legacy_base = src("m__full__lbase", range(3), TASKS,
+                        passed=lambda t, r: t != "delta")
+    for row in s_legacy_base["rows"]:
+        row["tool_calls"] = 10
+        row["tool_errors"] = 0
+    write_tree(root, [s_legacy_base])
+    lbase_json = os.path.join(root, "lbase.json")
+    r_lbase = run_compare(root, "--tag", "lbase", "--no-coverage-audit",
+                          "--json-out", lbase_json)
+    check("legacy baseline report builds cleanly", r_lbase.returncode == 0,
+          r_lbase.stderr[-300:])
+
+    # Current run with strict_tool_decoding=False and flat pass rate, but clean decoding.
+    s_def_curr = src("m__full__defcurr", range(3), TASKS,
+                     proto=dict(PROTO, strict_tool_decoding=False),
+                     passed=lambda t, r: t != "delta")
+    for row in s_def_curr["rows"]:
+        row["tool_calls"] = 10
+        row["tool_errors"] = 0
+        row["tool_call_telemetry"] = {
+            "malformed_calls": 0, "fallback_parses": 0, "arguments_repaired": 0,
+        }
+    write_tree(root, [s_def_curr])
+    r_def_vs_leg = run_compare(root, "--tag", "defcurr", "--baseline", lbase_json,
+                               "--max-drop", "0.05", "--fail-on-regression",
+                               "--no-coverage-audit")
+    check("default non-strict cell compares cleanly against legacy baseline without drift",
+          r_def_vs_leg.returncode == 0,
+          f"rc={r_def_vs_leg.returncode} out={r_def_vs_leg.stdout[-400:]}")
+
+    # 3. Legacy manvi.loop row aggregation (without tool_call_telemetry) is surfaced by compare.py.
+    s_manvi_leg = src("m__full__manvileg", [0], TASKS, passed=lambda t, r: True)
+    for row in s_manvi_leg["rows"]:
+        row["tool_calls"] = 9
+        row["manvi"] = {"loop": {"malformed": 1, "malformed_exhausted": True,
+                                 "tool_surface_narrowed": True, "panicked": 1}}
+    write_tree(root, [s_manvi_leg])
+    mleg_json = os.path.join(root, "mleg.json")
+    r_mleg = run_compare(root, "--tag", "manvileg", "--no-coverage-audit",
+                         "--json-out", mleg_json)
+    mleg_cell = json.load(open(mleg_json))["cells"][f"{MODEL}|full"]
+    check("compare.py surfaces legacy manvi.loop malformed telemetry",
+          r_mleg.returncode == 0
+          and mleg_cell["tool_call_telemetry"]["malformed_calls"] == 4
+          and mleg_cell["tool_call_telemetry"]["malformed_exhausted"] is True
+          and mleg_cell["tool_call_telemetry"]["tool_surface_narrowed"] is True
+          and abs(mleg_cell["malformed_rate_per_call"] - 0.1) < 1e-9,
+          str(mleg_cell.get("tool_call_telemetry")))
+
+    # 4. Flat pass rate + decoding spike: warn-only when thresholds unset, fail-closed when set.
+    s_spike = src("m__full__spike", range(3), TASKS,
+                  proto=dict(PROTO, strict_tool_decoding=False),
+                  passed=lambda t, r: t != "delta")
+    for row in s_spike["rows"]:
+        row["tool_calls"] = 8
+        row["tool_errors"] = 0
+        row["tool_call_telemetry"] = {
+            "malformed_calls": 2,    # 2 / (8 + 2) = 0.20
+            "fallback_parses": 2,    # 2 / 10 = 0.20
+            "arguments_repaired": 3, # 3 / 10 = 0.30
+        }
+    write_tree(root, [s_spike])
+
+    # Default (no thresholds): warn-only, gate still passes!
+    warn_json = os.path.join(root, "warn.json")
+    r_warn = run_compare(root, "--tag", "spike", "--baseline", lbase_json,
+                         "--max-drop", "0.05", "--fail-on-regression",
+                         "--no-coverage-audit", "--json-out", warn_json)
+    wg = json.load(open(warn_json))["regression_gate"]
+    check("decoding spike without thresholds is warn-only and passes gate",
+          r_warn.returncode == 0 and wg["passed"] is True
+          and f"{MODEL}|full" in wg["decoding_warned_cells"]
+          and wg["decoding_regressed_cells"] == []
+          and "TOOL-CALL DECODING WARNINGS" in r_warn.stdout,
+          f"rc={r_warn.returncode} wg={wg}")
+
+    # With opt-in thresholds exceeded: fails closed with tool_call_decoding_regression,
+    # separate from pass-rate regression.
+    fail_json = os.path.join(root, "decfail.json")
+    r_decfail = run_compare(root, "--tag", "spike", "--baseline", lbase_json,
+                            "--max-drop", "0.05",
+                            "--max-malformed-rate-increase", "0.05",
+                            "--max-fallback-rate-increase", "0.05",
+                            "--max-repair-rate-increase", "0.10",
+                            "--fail-on-regression",
+                            "--no-coverage-audit", "--json-out", fail_json)
+    fg = json.load(open(fail_json))["regression_gate"]
+    fcell = fg["cells"][f"{MODEL}|full"]
+    check("decoding spike exceeding opt-in thresholds exits 1 with tool_call_decoding_regression",
+          r_decfail.returncode == 1 and fg["passed"] is False
+          and "tool_call_decoding_regression" in fg["failure_reasons"]
+          and "regression" not in fg["failure_reasons"]
+          and fg["regressed_cells"] == []
+          and fg["decoding_regressed_cells"] == [f"{MODEL}|full"]
+          and fcell["status"] == "decoding_regressed"
+          and set(fcell["tool_call_decoding"]["exceeded_metrics"]) == {"malformed", "fallback", "repair"}
+          and "TOOL-CALL DECODING REGRESSED CELLS" in r_decfail.stdout,
+          f"rc={r_decfail.returncode} fg={fg}")
+
+    # Invalid decoding threshold exits 2.
+    r_badthr = run_compare(root, "--tag", "spike", "--baseline", lbase_json,
+                           "--max-malformed-rate-increase", "1.5")
+    check("out-of-range --max-malformed-rate-increase exits 2",
+          r_badthr.returncode == 2, f"rc={r_badthr.returncode}")
+
+# ------------------------------------------------ multi-metric regression gate
+print("multi-metric regression gate (prompt_tokens, output_tokens, wall_s, tool_errors)")
+with tempfile.TemporaryDirectory() as root:
+    def _mk_metric_src(dirname, prompt_tok=1000, out_tok=200, wall_s=10.0,
+                       tool_err=0.5, include_prompt=True):
+        s = src(dirname, range(5), TASKS, passed=lambda t, r: t != "delta")
+        for idx, row in enumerate(s["rows"]):
+            if include_prompt:
+                row["prompt_tokens"] = prompt_tok
+            row["output_tokens"] = out_tok
+            row["wall_s"] = wall_s
+            row["tool_errors"] = 1 if (idx % 2 == 0 and tool_err == 0.5) else int(tool_err)
+        return s
+
+    write_tree(root, [_mk_metric_src("m__full__mmbase")])
+    mm_base = os.path.join(root, "mm-base.json")
+    r_mmbase = run_compare(root, "--tag", "mmbase", "--no-coverage-audit",
+                           "--json-out", mm_base)
+    check("multi-metric baseline builds cleanly", r_mmbase.returncode == 0,
+          r_mmbase.stdout[-300:] + r_mmbase.stderr[-300:])
+    mm_base_doc = json.load(open(mm_base))
+    cm = (mm_base_doc.get("cell_metrics") or {}).get(f"{MODEL}|full") or {}
+    check("cell_metrics records bootstrap CIs for all four metrics",
+          all(
+              isinstance(cm.get(k), dict)
+              and cm[k].get("mean") is not None
+              and cm[k].get("lo") is not None
+              and cm[k].get("hi") is not None
+              and cm[k].get("n_repeats") == 5
+              for k in ("prompt_tokens", "output_tokens", "wall_s", "tool_errors")
+          ),
+          str(cm))
+
+    # 1. Passing candidate within all thresholds exits 0
+    write_tree(root, [_mk_metric_src("m__full__mmpass",
+                                     prompt_tok=1050, out_tok=210,
+                                     wall_s=10.5, tool_err=0.5)])
+    mm_pass_json = os.path.join(root, "mm-pass.json")
+    r_mmpass = run_compare(
+        root, "--tag", "mmpass", "--baseline", mm_base,
+        "--max-drop", "0.0",
+        "--max-prompt-tokens-increase", "0.10",
+        "--max-output-tokens-increase", "0.10",
+        "--max-wall-s-increase", "0.10",
+        "--max-tool-errors-increase", "0.10",
+        "--fail-on-regression", "--no-coverage-audit",
+        "--json-out", mm_pass_json,
+    )
+    check("multi-metric passing run exits 0", r_mmpass.returncode == 0,
+          r_mmpass.stdout[-400:] + r_mmpass.stderr[-400:])
+    mp_gate = json.load(open(mm_pass_json)).get("regression_gate") or {}
+    check("multi-metric passing run records per-metric pass verdicts",
+          mp_gate.get("passed") is True
+          and all(
+              (mp_gate["cells"][f"{MODEL}|full"]["metrics"][k]["status"] == "pass")
+              for k in ("prompt_tokens", "output_tokens", "wall_s", "tool_errors")
+          ),
+          str(mp_gate))
+
+    # 2. Synthetic 2x regression on each metric fails with exit 1 even with unchanged pass rate
+    for metric, flag, kwargs in (
+        ("prompt_tokens", "--max-prompt-tokens-increase", {"prompt_tok": 2000}),
+        ("output_tokens", "--max-output-tokens-increase", {"out_tok": 400}),
+        ("wall_s", "--max-wall-s-increase", {"wall_s": 20.0}),
+        ("tool_errors", "--max-tool-errors-increase", {"tool_err": 1.0}),
+    ):
+        tag = f"mmreg_{metric}"
+        write_tree(root, [_mk_metric_src(f"m__full__{tag}", **kwargs)])
+        out_j = os.path.join(root, f"{tag}.json")
+        r_mr = run_compare(
+            root, "--tag", tag, "--baseline", mm_base,
+            "--max-drop", "0.0", flag, "0.20",
+            "--fail-on-regression", "--no-coverage-audit",
+            "--json-out", out_j,
+        )
+        check(f"2x {metric} regression exits 1 with unchanged pass rate",
+              r_mr.returncode == 1,
+              f"rc={r_mr.returncode} out={r_mr.stdout[-300:]} err={r_mr.stderr}")
+        g = json.load(open(out_j)).get("regression_gate") or {}
+        check(f"{metric} regression recorded in regression_gate",
+              g.get("passed") is False
+              and "metric_regression" in (g.get("failure_reasons") or [])
+              and any(x.get("metric") == metric for x in (g.get("regressed_metrics") or []))
+              and g["cells"][f"{MODEL}|full"]["metrics"][metric]["status"] == "regressed",
+              str(g))
+        check(f"{metric} regression printed to console output",
+              metric in r_mr.stdout and "REGRESSED" in r_mr.stdout,
+              r_mr.stdout[-500:])
+
+    # 3. Legacy baseline without cell_metrics: pass-rate-only passes, metric threshold fails closed
+    legacy_doc = {k: v for k, v in mm_base_doc.items() if k != "cell_metrics"}
+    legacy_base = os.path.join(root, "legacy-base.json")
+    with open(legacy_base, "w") as f:
+        json.dump(legacy_doc, f)
+    r_leg_ok = run_compare(
+        root, "--tag", "mmpass", "--baseline", legacy_base,
+        "--max-drop", "0.05", "--fail-on-regression", "--no-coverage-audit",
+    )
+    check("legacy baseline without cell_metrics still passes pass-rate-only gate",
+          r_leg_ok.returncode == 0,
+          f"rc={r_leg_ok.returncode} err={r_leg_ok.stderr}")
+    leg_fail_json = os.path.join(root, "leg-fail.json")
+    r_leg_fail = run_compare(
+        root, "--tag", "mmpass", "--baseline", legacy_base,
+        "--max-drop", "0.05", "--max-prompt-tokens-increase", "0.20",
+        "--fail-on-regression", "--no-coverage-audit",
+        "--json-out", leg_fail_json,
+    )
+    check("legacy baseline fails closed when non-pass metric threshold is enabled",
+          r_leg_fail.returncode == 1, f"rc={r_leg_fail.returncode}")
+    lg = json.load(open(leg_fail_json)).get("regression_gate") or {}
+    check("missing baseline metric is named in regression_gate and stdout",
+          "missing_baseline_metrics" in (lg.get("failure_reasons") or [])
+          and any(x.get("metric") == "prompt_tokens"
+                  for x in (lg.get("missing_baseline_metrics") or []))
+          and "prompt_tokens" in r_leg_fail.stdout,
+          str(lg))
+
+    # 4. Candidate missing metric fails closed as unmeasurable_metrics
+    write_tree(root, [_mk_metric_src("m__full__mmunmeas", include_prompt=False)])
+    unmeas_json = os.path.join(root, "mm-unmeas.json")
+    r_unm = run_compare(
+        root, "--tag", "mmunmeas", "--baseline", mm_base,
+        "--max-prompt-tokens-increase", "0.20",
+        "--fail-on-regression", "--no-coverage-audit",
+        "--json-out", unmeas_json,
+    )
+    check("candidate missing required metric exits 1",
+          r_unm.returncode == 1, f"rc={r_unm.returncode}")
+    ug2 = json.load(open(unmeas_json)).get("regression_gate") or {}
+    check("unmeasurable_metrics names missing candidate metric",
+          "unmeasurable_metrics" in (ug2.get("failure_reasons") or [])
+          and any(x.get("metric") == "prompt_tokens"
+                  for x in (ug2.get("unmeasurable_metrics") or [])),
+          str(ug2))
+
+    # 5. Negative metric threshold exits 2
+    for flag in ("--max-prompt-tokens-increase", "--max-output-tokens-increase",
+                 "--max-wall-s-increase", "--max-tool-errors-increase"):
+        r_neg = run_compare(root, "--tag", "mmpass", "--baseline", mm_base,
+                            flag, "-0.05", "--fail-on-regression")
+        check(f"negative {flag} exits 2", r_neg.returncode == 2,
+              f"rc={r_neg.returncode}")
+
 print()
 print(f"{len(PASS)} passed, {len(FAIL)} failed")
 if FAIL:
