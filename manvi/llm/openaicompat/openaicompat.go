@@ -324,6 +324,40 @@ type wireCallFunc struct {
 	Arguments string `json:"arguments,omitempty"`
 }
 
+// UnmarshalJSON accepts function.arguments as either a JSON string (the
+// OpenAI specification) or a JSON object (emitted by some local servers),
+// normalizing objects into compact JSON text. Empty or null arguments decode
+// to "". Other JSON types fail decoding rather than silently producing invalid
+// tool arguments.
+func (f *wireCallFunc) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Name      string          `json:"name"`
+		Arguments json.RawMessage `json:"arguments"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	f.Name = raw.Name
+	trimmed := bytes.TrimSpace(raw.Arguments)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		f.Arguments = ""
+		return nil
+	}
+	switch trimmed[0] {
+	case '"':
+		return json.Unmarshal(trimmed, &f.Arguments)
+	case '{':
+		var buf bytes.Buffer
+		if err := json.Compact(&buf, trimmed); err != nil {
+			return err
+		}
+		f.Arguments = buf.String()
+		return nil
+	default:
+		return fmt.Errorf("openaicompat: unsupported function.arguments JSON token %q", trimmed[0])
+	}
+}
+
 // Stream begins a model call.
 func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, error) {
 	if a.opts.ValidateContext != nil {
