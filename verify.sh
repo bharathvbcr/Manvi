@@ -1703,7 +1703,7 @@ step "Bench — instrument, statistics and cell assembly"
 # zero in it — so the one number that distinguishes a suite that ran from one
 # that did not was the number being discarded. It is read and totalled instead.
 bench_ran=0
-for t in test_stats.py test_pool.py test_runtime.py test_compute.py test_tools.py stress_test.py \
+for t in test_stats.py test_pool.py test_external.py test_runtime.py test_compute.py test_tools.py stress_test.py \
          test_gemini_wire.py test_cerebras_wire.py test_audit.py selftest.py test_adv_b25.py test_adv_b26.py test_bench_cli.py paper/test_supplement.py \
          batching/test_batching.py batching2/test_batching2.py; do
   bench_out="$( (cd bench && python3 "$t") 2>&1 )" || { printf '%s\n' "$bench_out" >&2; fail "bench/$t"; }
@@ -1735,6 +1735,45 @@ if command -v ruff >/dev/null 2>&1; then
 else
   notcovered 'ruff is not installed — bench/ and scripts/*.py are unlinted here'
 fi
+
+step "Bench — offline manvibench replay regression gate"
+replay_tmp="$(mktemp -d "${TMPDIR:-/tmp}/manvibench-replay.XXXXXX")"
+replay_root="$PWD"
+replay_status=0
+(cd manvi && go run ./cmd/manvibench \
+  --bench-root "$replay_root/bench" \
+  --results-dir "$replay_tmp/results" \
+  --work-dir "$replay_tmp/work" \
+  --provider replay \
+  --replay-dir "$replay_root/bench/ci/replay" \
+  --model replay-ci-model \
+  --config manvi \
+  --tag pr-replay \
+  --tasks binsearch,classfix,ttlcache,intervals \
+  --repeat 2 \
+  --max-steps 10 \
+  --timeout 2m) || replay_status=$?
+if (( replay_status != 0 )); then
+  rm -rf "$replay_tmp"
+  fail "offline manvibench replay sweep failed (exit ${replay_status})"
+fi
+MH_RESULTS="$replay_tmp/results" python3 bench/compare.py \
+  --tag pr-replay \
+  --baseline bench/ci/replay-baseline.json \
+  --max-drop 0.0 \
+  --max-prompt-tokens-increase 0.05 \
+  --max-output-tokens-increase 0.05 \
+  --max-wall-s-increase 0.50 \
+  --max-wall-s-abs 5.0 \
+  --max-tool-errors-increase 0.0 \
+  --fail-on-regression \
+  --no-coverage-audit \
+  --json-out "$replay_tmp/pr-replay-gate.json" || replay_status=$?
+rm -rf "$replay_tmp"
+if (( replay_status != 0 )); then
+  fail "offline replay multi-metric regression gate failed (exit ${replay_status})"
+fi
+printf '    covered: 4-task x 2-repeat offline manvibench replay sweep + compare.py multi-metric gate (pass_rate, prompt_tokens, output_tokens, wall_s, tool_errors)\n'
 fi # end leg bench
 
 if [[ -n "$LEG" ]] && (( STEPS_RUN == 0 )); then
