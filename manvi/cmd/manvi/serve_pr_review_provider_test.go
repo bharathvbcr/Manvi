@@ -50,3 +50,28 @@ func TestPRReviewProviderOutsideTheAllowlistIsRefused(t *testing.T) {
 		}
 	}
 }
+
+// TestPRReviewRedactionConfigFailsClosedForNonLocalProviders verifies that
+// manvi serve defaults RequireRedactBinary to true for non-local providers
+// (unset/bedrock/anthropic) and only relaxes it for local-only providers or
+// when MANVI_PR_REVIEW_ALLOW_BUILTIN_REDACTION is explicitly enabled.
+func TestPRReviewRedactionConfigFailsClosedForNonLocalProviders(t *testing.T) {
+	for _, provider := range []string{"", "bedrock", "BEDROCK", "anthropic"} {
+		req, allow := prReviewRedactionConfig(provider, "")
+		if !req || allow {
+			t.Errorf("provider=%q allowBuiltin=\"\": got (require=%v, allow=%v), want (true, false)", provider, req, allow)
+		}
+	}
+
+	req, allow := prReviewRedactionConfig("local", "")
+	if req || allow {
+		t.Errorf("provider=local allowBuiltin=\"\": got (require=%v, allow=%v), want (false, false)", req, allow)
+	}
+
+	for _, optIn := range []string{"1", "true", "TRUE", "yes"} {
+		req, allow := prReviewRedactionConfig("bedrock", optIn)
+		if req || !allow {
+			t.Errorf("provider=bedrock allowBuiltin=%q: got (require=%v, allow=%v), want (false, true)", optIn, req, allow)
+		}
+	}
+}
