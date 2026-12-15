@@ -81,6 +81,7 @@ type prContextView struct {
 	report    PRDevMapContext
 	clones    []prCloneGroup
 	skeletons []prSkeleton
+	learnings *prReviewLearningsView
 }
 
 // prContextBlaster resolves the extended-query client for root, or says why

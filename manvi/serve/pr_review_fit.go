@@ -2,6 +2,7 @@ package serve
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -30,6 +31,10 @@ const (
 	minPRReviewOutputTokens = 16_384
 	// prReviewOutputStep is the granularity an allowance is searched in.
 	prReviewOutputStep = 1 << 10
+	// prReviewWindowSafetyMargin reserves headroom for chat template framing,
+	// role tokens, and tokenizer variance when fitting against a model's
+	// ContextWindow.
+	prReviewWindowSafetyMargin = 512
 )
 
 // PRReviewerAllowance is the output allowance one reviewer was given.
@@ -111,7 +116,7 @@ func lowerOutputAllowances(personas []PRReviewPersona, allowances []PRReviewerAl
 	for i := range personas {
 		if !allowances[i].Requested {
 			allowances[i].MaxTokens = personas[i].MaxTokens
-			allowances[i].LoweredForBudget = personas[i].MaxTokens < limits[i]
+			allowances[i].LoweredForBudget = allowances[i].LoweredForBudget || personas[i].MaxTokens < limits[i]
 		}
 	}
 	return ok
@@ -158,16 +163,34 @@ func fitOneCallAllowance(ctx context.Context, ledger *budget.Ledger, provider *b
 // after whatever format the persona spells out.
 const prQuoteRequirement = `Every finding object must also carry "quote": the exact text of the line it is about, copied from the diff as shown (without the leading + or space). A finding without a quote cannot be placed on the code.`
 
+// prReviewJSONSchema is the strict JSON Schema matching reviewReply.
+var prReviewJSONSchema = json.RawMessage(`{"type":"object","additionalProperties":false,"required":["summary","findings"],"properties":{"summary":{"type":"string"},"findings":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["id","severity","path","line","quote","summary"],"properties":{"id":{"type":"string"},"severity":{"type":"string","enum":["blocker","major","nit"]},"path":{"type":"string"},"line":{"type":"integer"},"quote":{"type":"string"},"summary":{"type":"string"}}}}}}`)
+
+// prReviewResponseFormat returns the structured-output schema for a PR review
+// reply. Providers that support OpenAI-compatible json_schema enforce it on
+// the wire; adapters that do not support it ignore it.
+func prReviewResponseFormat() *llm.ResponseFormat {
+	return &llm.ResponseFormat{
+		Type: "json_schema",
+		JSONSchema: &llm.JSONSchemaSpec{
+			Name:   "pr_review_reply",
+			Strict: true,
+			Schema: append(json.RawMessage(nil), prReviewJSONSchema...),
+		},
+	}
+}
+
 // prReviewRequest is the request one reviewer is sent: the only place it is
 // built, so what is sized for the budget is what is sent.
 func prReviewRequest(p PRReviewPersona, userPrompt string) llm.Request {
 	return llm.Request{
-		Model:       p.Model,
-		System:      strings.TrimRight(p.SystemPrompt, " \n") + "\n\n" + prQuoteRequirement,
-		Messages:    []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: userPrompt}}}},
-		MaxTokens:   p.MaxTokens,
-		NoToolCalls: true,
-		ServiceTier: p.InferenceTier,
+		Model:          p.Model,
+		System:         strings.TrimRight(p.SystemPrompt, " \n") + "\n\n" + prQuoteRequirement,
+		Messages:       []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: userPrompt}}}},
+		MaxTokens:      p.MaxTokens,
+		NoToolCalls:    true,
+		ServiceTier:    p.InferenceTier,
+		ResponseFormat: prReviewResponseFormat(),
 	}
 }
 
@@ -243,7 +266,18 @@ func prReviewPromptTokens(r llm.Request) int64 {
 			}
 		}
 	}
+	if r.ResponseFormat != nil && r.ResponseFormat.JSONSchema != nil {
+		n += len(r.ResponseFormat.JSONSchema.Schema)
+	}
 	return int64(n+2) / 3
+}
+
+// prReviewEffectiveWindow subtracts a modest prompt-overhead safety margin
+// from window so chat-template framing and tokenizer variance never push an
+// outbound request past the model's context limit.
+func prReviewEffectiveWindow(window int64) int64 {
+	margin := min(int64(prReviewWindowSafetyMargin), window/16)
+	return window - margin
 }
 
 // fitPRReviewToContextWindow bounds an unpriced review (a loopback local
@@ -261,13 +295,35 @@ func (m *PRReviewModule) fitPRReviewToContextWindow(provider llm.Provider, perso
 			return scope, pctx, badRequest("persona %q model %q on provider %q has no known context window, so its review could not be bounded; declare it (llm.local.context_window) or pick a model the server reports one for",
 				p.ID, p.Model, provider.Name())
 		}
-		windows[p.Model] = int64(c.ContextWindow)
+		windows[p.Model] = prReviewEffectiveWindow(int64(c.ContextWindow))
 	}
+	return m.fitPRReviewToWindowMap(windows, personas, allowances, rubric, params, scope, gate, pctx, intent)
+}
+
+// fitPRReviewToKnownContextWindows enforces ContextWindow bounds for metered
+// providers whose models declare a positive ContextWindow. Models without a
+// declared window are left unconstrained so budget-only stubs remain valid.
+func (m *PRReviewModule) fitPRReviewToKnownContextWindows(provider llm.Provider, personas []PRReviewPersona, allowances []PRReviewerAllowance,
+	rubric dc.ReviewRubric, params PRReviewParams, scope prDiffScope, gate prgate.Report, pctx prContextView, intent string) (prDiffScope, prContextView, *Error) {
+	windows := make(map[string]int64, len(personas))
+	for _, p := range personas {
+		if c, ok := provider.Capability(p.Model); ok && c.ContextWindow > 0 {
+			windows[p.Model] = prReviewEffectiveWindow(int64(c.ContextWindow))
+		}
+	}
+	if len(windows) == 0 {
+		return scope, pctx, nil
+	}
+	return m.fitPRReviewToWindowMap(windows, personas, allowances, rubric, params, scope, gate, pctx, intent)
+}
+
+func (m *PRReviewModule) fitPRReviewToWindowMap(windows map[string]int64, personas []PRReviewPersona, allowances []PRReviewerAllowance,
+	rubric dc.ReviewRubric, params PRReviewParams, scope prDiffScope, gate prgate.Report, pctx prContextView, intent string) (prDiffScope, prContextView, *Error) {
 	sizer := prReviewSizer{
 		over: func(r llm.Request) (int64, bool) {
 			window, ok := windows[r.Model]
 			if !ok {
-				return 0, false
+				return 0, true
 			}
 			return prReviewPromptTokens(r) + int64(r.MaxTokens) - window, true
 		},

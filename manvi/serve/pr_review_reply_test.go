@@ -179,9 +179,10 @@ func TestATimedOutReviewReportsItsDeadlineAndSpend(t *testing.T) {
 		NewBedrock: func() llm.Provider {
 			return fakeBedrockProvider(srv)
 		},
-		SigningKeyID: "test-pr-signer",
-		SigningKey:   priv,
-		Timeout:      timeout,
+		AllowBuiltinRedaction: true,
+		SigningKeyID:          "test-pr-signer",
+		SigningKey:            priv,
+		Timeout:               timeout,
 	}}
 	paramsRaw, err := json.Marshal(PRReviewParams{
 		CheckoutPath:   repoDir,
@@ -190,6 +191,7 @@ func TestATimedOutReviewReportsItsDeadlineAndSpend(t *testing.T) {
 		Repository:     "acme/widget",
 		PullNumber:     7,
 		BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000},
+		EgressConsent:  &PRReviewEgressConsent{Approved: true},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -236,9 +238,10 @@ func TestAStalledReviewerDoesNotStarveTheOthers(t *testing.T) {
 		NewBedrock: func() llm.Provider {
 			return fakeBedrockProvider(srv)
 		},
-		SigningKeyID: "test-pr-signer",
-		SigningKey:   priv,
-		Timeout:      timeout,
+		AllowBuiltinRedaction: true,
+		SigningKeyID:          "test-pr-signer",
+		SigningKey:            priv,
+		Timeout:               timeout,
 	}}
 	paramsRaw, err := json.Marshal(PRReviewParams{
 		CheckoutPath:   repoDir,
@@ -247,6 +250,7 @@ func TestAStalledReviewerDoesNotStarveTheOthers(t *testing.T) {
 		Repository:     "acme/widget",
 		PullNumber:     7,
 		BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000},
+		EgressConsent:  &PRReviewEgressConsent{Approved: true},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -292,8 +296,9 @@ func TestDefaultReviewerOutputIsTheModelsCeiling(t *testing.T) {
 		NewBedrock: func() llm.Provider {
 			return fakeBedrockProvider(srv)
 		},
-		SigningKeyID: "test-pr-signer",
-		SigningKey:   priv,
+		AllowBuiltinRedaction: true,
+		SigningKeyID:          "test-pr-signer",
+		SigningKey:            priv,
 	}}
 	model := "us.amazon.ergo-1.0"
 	paramsRaw, err := json.Marshal(PRReviewParams{
@@ -307,6 +312,7 @@ func TestDefaultReviewerOutputIsTheModelsCeiling(t *testing.T) {
 			{ID: "cor", Persona: "correctness-reviewer", Model: model},
 		},
 		BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000},
+		EgressConsent:  &PRReviewEgressConsent{Approved: true},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -344,6 +350,7 @@ func TestAReviewOnATierTheModelLacksIsRefusedUpFront(t *testing.T) {
 		NewBedrock: func() llm.Provider {
 			return fakeBedrockProvider(srv)
 		},
+		AllowBuiltinRedaction: true,
 	}}
 	model := "us.anthropic.claude-haiku-5-5"
 	paramsRaw, err := json.Marshal(PRReviewParams{
@@ -353,6 +360,7 @@ func TestAReviewOnATierTheModelLacksIsRefusedUpFront(t *testing.T) {
 			{ID: "cor", Persona: "correctness-reviewer", Model: model},
 		},
 		BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000},
+		EgressConsent:  &PRReviewEgressConsent{Approved: true},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -388,6 +396,7 @@ func TestAnAllowanceAboveTheModelsLimitIsRefusedUpFront(t *testing.T) {
 		NewBedrock: func() llm.Provider {
 			return fakeBedrockProvider(srv)
 		},
+		AllowBuiltinRedaction: true,
 	}, noGateRigor: true}
 	model := "deepseek.v3.2"
 	c, ok := bedrock.Capability(model)
@@ -409,6 +418,7 @@ func TestAnAllowanceAboveTheModelsLimitIsRefusedUpFront(t *testing.T) {
 					{ID: "cor", Persona: "correctness-reviewer", Model: model},
 				},
 				BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000},
+				EgressConsent:  &PRReviewEgressConsent{Approved: true},
 			})
 			if err != nil {
 				t.Fatal(err)
