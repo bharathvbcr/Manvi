@@ -124,20 +124,23 @@ func TestPRReviewAutoFixWithoutAVerifierIsNotVerified(t *testing.T) {
 // earlier, so it could not fail. It now checks what reached the provider.
 func TestPRReviewIsolationProbeJudgesWhatReachedTheProvider(t *testing.T) {
 	clean := []llm.Request{
-		{Messages: make([]llm.Message, 1), NoToolCalls: true},
-		{Messages: make([]llm.Message, 1), NoToolCalls: true},
+		{Messages: []llm.Message{{Role: llm.RoleUser}}, Tools: []llm.ToolSchema{{Name: toolReviewGrep}}},
+		{Messages: []llm.Message{{Role: llm.RoleUser}}, Tools: []llm.ToolSchema{{Name: toolReviewDevmapOutline}}},
 	}
-	if ok, why := isolationHeld(clean, 2); !ok {
+	if ok, why := isolationHeldWithSessions(clean, []string{"sess-1", "sess-2"}, 2); !ok {
 		t.Fatalf("clean requests failed isolation: %s", why)
 	}
-	cases := map[string][]llm.Request{
-		"shared history": {clean[0], {Messages: make([]llm.Message, 3), NoToolCalls: true}},
-		"tools offered":  {clean[0], {Messages: make([]llm.Message, 1), Tools: make([]llm.ToolSchema, 1), NoToolCalls: true}},
-		"tool calls on":  {clean[0], {Messages: make([]llm.Message, 1)}},
-		"call missing":   {clean[0]},
+	cases := map[string]struct {
+		reqs     []llm.Request
+		sessions []string
+	}{
+		"non-user first message": {reqs: []llm.Request{clean[0], {Messages: []llm.Message{{Role: llm.RoleAssistant}}}}, sessions: []string{"s1", "s2"}},
+		"write tool offered":     {reqs: []llm.Request{clean[0], {Messages: []llm.Message{{Role: llm.RoleUser}}, Tools: []llm.ToolSchema{{Name: "write_file"}}}}, sessions: []string{"s1", "s2"}},
+		"shared session log":     {reqs: clean, sessions: []string{"s1", "s1"}},
+		"call missing":           {reqs: []llm.Request{clean[0]}, sessions: []string{"s1", "s2"}},
 	}
-	for name, reqs := range cases {
-		if ok, _ := isolationHeld(reqs, 2); ok {
+	for name, tc := range cases {
+		if ok, _ := isolationHeldWithSessions(tc.reqs, tc.sessions, 2); ok {
 			t.Errorf("%s: isolation reported held", name)
 		}
 	}

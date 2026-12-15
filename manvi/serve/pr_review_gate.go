@@ -61,6 +61,17 @@ func prMergeBase(ctx context.Context, root, baseSHA, headSHA string) (string, er
 // blast is the DevMap blast already measured from the merge base, or nil
 // with the reason in blastErr; the gate qualifies either.
 func (m *PRReviewModule) runPRGate(ctx context.Context, root, baseSHA, mergeBase, headSHA string, blast *mapclient.Blast, blastErr error) (report prgate.Report) {
+	rep, _ := m.runPRGateWithCoverage(ctx, root, baseSHA, mergeBase, headSHA, "", blast, blastErr)
+	return rep
+}
+
+func (m *PRReviewModule) runPRGateWithCoverage(ctx context.Context, root, baseSHA, mergeBase, headSHA, coveragePath string, blast *mapclient.Blast, blastErr error) (report prgate.Report, cov PRReviewCoverage) {
+	cov = PRReviewCoverage{
+		Measured:      false,
+		Status:        PRCheckNotRun,
+		CoveragePath:  strings.TrimSpace(coveragePath),
+		SkippedReason: "coverage not measured",
+	}
 	// dcverify reads post-image bytes from the working tree, so the checkout
 	// must be the reviewed head, as `devcouncil pr-gate` requires (a tracked
 	// edit on top of it, DevCouncil's range check reports as dirty_worktree).
@@ -69,7 +80,8 @@ func (m *PRReviewModule) runPRGate(ctx context.Context, root, baseSHA, mergeBase
 	// run describes no commit.
 	mismatch := prgate.Evaluate(prgate.EvalInput{Mode: prGateMode, BaseSHA: baseSHA, HeadSHA: headSHA, MergeBaseSHA: mergeBase, CheckoutMismatch: true})
 	if out, err := scanGit(ctx, root, "rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"); err != nil || strings.TrimSpace(string(out)) != headSHA {
-		return mismatch
+		cov.SkippedReason = "checkout HEAD mismatch"
+		return mismatch, cov
 	}
 	// A report that is already an error (dirty_worktree among them) names its
 	// own cause and is kept; only an outcome read from the moved checkout is
@@ -84,6 +96,9 @@ func (m *PRReviewModule) runPRGate(ctx context.Context, root, baseSHA, mergeBase
 		defer cancel()
 		if !prCheckoutIsClean(checkCtx, root, headSHA) {
 			report = mismatch
+			cov.Measured = false
+			cov.Status = PRCheckNotRun
+			cov.SkippedReason = "checkout changed during verification"
 		}
 	}()
 	state, gitErr := verify.CollectRangeState(ctx, root, mergeBase, headSHA)
@@ -110,16 +125,37 @@ func (m *PRReviewModule) runPRGate(ctx context.Context, root, baseSHA, mergeBase
 		}
 	}
 	rangeRes := verify.RunRange(ctx, verify.RangeInput{
-		Root:     root,
-		BaseSHA:  mergeBase,
-		HeadSHA:  headSHA,
-		GateMode: prGateMode,
-		State:    state,
-		GitErr:   gitErr,
+		Root:         root,
+		BaseSHA:      mergeBase,
+		HeadSHA:      headSHA,
+		GateMode:     prGateMode,
+		State:        state,
+		GitErr:       gitErr,
+		CoveragePath: strings.TrimSpace(coveragePath),
 		// A nil client makes RunRange record dcverify as missing, which the
 		// gate reports as degraded: a check that did not run never passes.
 		Rigor: rigor,
 	})
+	cov.Measured = rangeRes.CoverageMeasured
+	cov.SkippedReason = strings.TrimSpace(rangeRes.CoverageSkippedReason)
+	if rangeRes.CoverageMeasured {
+		cov.Status = PRCheckPassed
+		for _, g := range rangeRes.Gaps {
+			if g.GapType == "diff_not_exercised" && g.Blocking {
+				cov.Status = PRCheckFailed
+				break
+			}
+		}
+	} else {
+		cov.Status = PRCheckNotRun
+		if cov.SkippedReason == "" {
+			if strings.TrimSpace(coveragePath) == "" {
+				cov.SkippedReason = "no coverage profile provided"
+			} else {
+				cov.SkippedReason = "coverage could not be measured"
+			}
+		}
+	}
 	return prgate.Evaluate(prgate.EvalInput{
 		Mode:         prGateMode,
 		BaseSHA:      baseSHA,
@@ -128,7 +164,7 @@ func (m *PRReviewModule) runPRGate(ctx context.Context, root, baseSHA, mergeBase
 		Range:        rangeRes,
 		Blast:        blast,
 		BlastErr:     blastErr,
-	})
+	}), cov
 }
 
 // prCheckoutRecheckTimeout bounds the after-run checkout check. git status runs
@@ -244,6 +280,10 @@ func writePRGateSection(b *strings.Builder, r prgate.Report) {
 // did not read them and cannot see what the earlier review found in them, so
 // it cannot say the pull request as a whole has no concerns.
 func prVerdict(gate prgate.Report, completed, total int, findings []dc.ReviewFinding, filesOmitted int, unanchored []string, reviewersAtCap int, incrementalFrom string, filesSkipped int) PRReviewVerdict {
+	return prVerdictWithVerification(gate, completed, total, findings, filesOmitted, unanchored, reviewersAtCap, incrementalFrom, filesSkipped, nil)
+}
+
+func prVerdictWithVerification(gate prgate.Report, completed, total int, findings []dc.ReviewFinding, filesOmitted int, unanchored []string, reviewersAtCap int, incrementalFrom string, filesSkipped int, checks []PRVerificationCheck) PRReviewVerdict {
 	rank := map[string]int{PRVerdictNoConcerns: 0, PRVerdictNeedsReview: 1, PRVerdictChangesRequired: 2}
 	v := PRReviewVerdict{Recommendation: PRVerdictNoConcerns, DecidedBy: []string{}}
 	raise := func(to, why string) {
@@ -267,6 +307,22 @@ func prVerdict(gate prgate.Report, completed, total int, findings []dc.ReviewFin
 			why += " (" + gate.ErrorCode + ")"
 		}
 		raise(PRVerdictNeedsReview, "devcouncil pr-gate could not verify the change: "+why)
+	}
+	for _, chk := range checks {
+		switch chk.Status {
+		case PRCheckFailed:
+			why := fmt.Sprintf("verification check %s failed", chk.Name)
+			if chk.Reason != "" {
+				why += ": " + chk.Reason
+			}
+			raise(PRVerdictChangesRequired, why)
+		case PRCheckNotRun:
+			why := fmt.Sprintf("verification check %s not_run", chk.Name)
+			if chk.Reason != "" {
+				why += ": " + chk.Reason
+			}
+			raise(PRVerdictNeedsReview, why)
+		}
 	}
 	if n := len(gate.Degraded); n > 0 {
 		codes := make([]string, 0, n)

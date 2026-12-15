@@ -260,7 +260,11 @@ func TestPRReviewGateRunsDCVerifyEndToEnd(t *testing.T) {
 			}.json(t)}
 			mod, _ := reviewModuleWith(t, func(string) DevmapClient { return dm })
 			mod.noGateRigor = false
-			res := runReview(t, mod, PRReviewParams{CheckoutPath: root, BaseSHA: base, HeadSHA: head})
+			covPath := filepath.Join(t.TempDir(), "cover.out")
+			if err := os.WriteFile(covPath, []byte("mode: set\na.go:1.1,5.1 1 1\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			res := runReview(t, mod, PRReviewParams{CheckoutPath: root, BaseSHA: base, HeadSHA: head, CoveragePath: covPath})
 			g := res.PRGate
 			if g == nil {
 				t.Fatal("no gate report")

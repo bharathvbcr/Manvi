@@ -166,7 +166,6 @@ func prReviewRequest(p PRReviewPersona, userPrompt string) llm.Request {
 		System:      strings.TrimRight(p.SystemPrompt, " \n") + "\n\n" + prQuoteRequirement,
 		Messages:    []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: userPrompt}}}},
 		MaxTokens:   p.MaxTokens,
-		NoToolCalls: true,
 		ServiceTier: p.InferenceTier,
 	}
 }

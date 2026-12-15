@@ -1,0 +1,39 @@
+name: PR Review Trigger
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  trigger:
+    name: Emit PR metadata for trusted review
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Write PR metadata artifact (zero checkout)
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          REPOSITORY: ${{ github.repository }}
+          IS_FORK: ${{ github.event.pull_request.head.repo.fork }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/pr-meta"
+          jq -n \
+            --argjson pull_number "${PR_NUMBER}" \
+            --arg base_sha "${BASE_SHA}" \
+            --arg head_sha "${HEAD_SHA}" \
+            --arg repository "${REPOSITORY}" \
+            --argjson is_fork "${IS_FORK:-false}" \
+            '{pull_number: $pull_number, base_sha: $base_sha, head_sha: $head_sha, repository: $repository, is_fork: $is_fork}' \
+            > "$RUNNER_TEMP/pr-meta/pr-meta.json"
+
+      - name: Upload PR metadata
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pr-review-meta
+          path: ${{ runner.temp }}/pr-meta/pr-meta.json
+          retention-days: 1

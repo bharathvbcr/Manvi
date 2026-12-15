@@ -29,6 +29,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
+	"github.com/bharathvbcr/Manvi/manvi/session"
 )
 
 const serveUsage = `manvi serve — expose the harness's planes to a host process over stdio
@@ -280,20 +281,24 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 	if err != nil {
 		return err
 	}
+	prReviewMod := &serve.PRReviewModule{
+		Deps: serve.PRReviewDeps{
+			NewProvider:         prReviewProviderFactory(reg, prReviewScrubber),
+			VerifierBinary:      toolBinary("MANVI_VERIFY_BINARY", "dcverify"),
+			RedactBinary:        redactBin,
+			GrepBinary:          toolBinary("MANVI_GREP_BINARY", "dcgrep"),
+			CredentialsScrubber: prReviewScrubber,
+			RearmCredentials:    func() { armScrubber(prReviewScrubber, nil) },
+			Devmap:              forRoot,
+			NewSessionLog:       newSessionLog,
+			SessionStore:        session.NewStore(sessionsDir()),
+			SigningKeyID:        prReviewKeyID,
+			SigningKey:          prReviewPrivKey,
+		},
+	}
 	modules := []serve.Module{
 		serve.HarnessModule{Resolver: resolver},
-		&serve.PRReviewModule{
-			Deps: serve.PRReviewDeps{
-				NewProvider:         prReviewProviderFactory(reg, prReviewScrubber),
-				VerifierBinary:      toolBinary("MANVI_VERIFY_BINARY", "dcverify"),
-				RedactBinary:        redactBin,
-				CredentialsScrubber: prReviewScrubber,
-				RearmCredentials:    func() { armScrubber(prReviewScrubber, nil) },
-				Devmap:              forRoot,
-				SigningKeyID:        prReviewKeyID,
-				SigningKey:          prReviewPrivKey,
-			},
-		},
+		prReviewMod,
 	}
 	var client *store.Client
 	var runner *serve.EnhancementRunner
@@ -351,6 +356,7 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 	if workbenchDB != "" {
 		client = store.New(toolBinary("MANVI_STORE_BINARY", "dcstore"), workbenchDB)
 		defer client.Close()
+		prReviewMod.Deps.Store = client
 		scrubber := newArmedScrubber(nil)
 		runner, err = serve.NewEnhancementRunner(client, func(ctx context.Context, name, model string) (llm.Provider, error) {
 			if err := ctx.Err(); err != nil {
