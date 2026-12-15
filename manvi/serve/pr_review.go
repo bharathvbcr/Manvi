@@ -46,6 +46,10 @@ const (
 
 	defaultPRReviewRubricPath = ".devcouncil/pr_review_rubric.md"
 	defaultPRReviewRubricBody = "Evaluate correctness, security, blast radius, error handling, and adherence to repository invariants."
+	maxPRReviewRubricBytes    = 64 << 10
+	// prFindingDedupLineWindow is the maximum line distance within which two
+	// findings on the same path and category are treated as duplicates.
+	prFindingDedupLineWindow = 3
 	// fallbackPRReviewMaxTokens is the output allowance for a model Bedrock
 	// cannot describe; a known model gets its own ceiling (prReviewOutputTokens).
 	fallbackPRReviewMaxTokens = 2048
@@ -178,12 +182,15 @@ type PRReviewParams struct {
 
 // PRInlineComment is one structured inline PR comment returned to prgateapp.
 type PRInlineComment struct {
-	Path     string `json:"path"`
-	Line     int    `json:"line"`
-	Side     string `json:"side,omitempty"`
-	Severity string `json:"severity"`
-	Persona  string `json:"persona"`
-	Body     string `json:"body"`
+	Path       string `json:"path"`
+	Line       int    `json:"line"`
+	Side       string `json:"side,omitempty"`
+	Severity   string `json:"severity"`
+	Persona    string `json:"persona"`
+	Quote      string `json:"quote,omitempty"`
+	Category   string `json:"category,omitempty"`
+	Confidence string `json:"confidence,omitempty"`
+	Body       string `json:"body"`
 }
 
 // PRReviewBudgetSummary reports authoritative budget ledger settlement for the run.
@@ -210,6 +217,8 @@ type PRReviewBudgetSummary struct {
 	// absent, and settled_nano_usd counts none of its calls. It was bounded
 	// by the model's context window instead of the ceiling.
 	Unpriced bool `json:"unpriced,omitempty"`
+	// DurationMS is the total wall-clock duration of the review in milliseconds.
+	DurationMS *int64 `json:"duration_ms,omitempty"`
 }
 
 // PRAutoFixResult describes the verified patch returned for opt-in auto-fix.
@@ -278,6 +287,11 @@ type PRReviewResult struct {
 	// Provider names where the reviewers' requests went: the provider and
 	// its endpoint class (aws_bedrock, anthropic_api or loopback).
 	Provider *PRReviewProviderInfo `json:"provider,omitempty"`
+	// DurationMS is the total wall-clock duration of the review in milliseconds.
+	DurationMS *int64 `json:"duration_ms,omitempty"`
+	// PersonaLatenciesMS reports wall-clock latency in milliseconds per reviewer
+	// persona run, keyed by persona ID.
+	PersonaLatenciesMS map[string]int64 `json:"persona_latencies_ms,omitempty"`
 }
 
 // PRReviewDeps configures PRReviewModule's runtime dependencies.
@@ -381,14 +395,14 @@ func defaultPRReviewPersonasFor(model, tier string) []PRReviewPersona {
 		{
 			ID:            "security-auditor-1",
 			Persona:       "security-auditor",
-			SystemPrompt:  "You are an independent read-only security auditor reviewing a pull request diff. Identify injection, auth, secret exposure, privilege escalation, or unsafe boundary issues. Return ONLY valid JSON matching {\"summary\":\"...\",\"findings\":[{\"id\":\"...\",\"severity\":\"blocker|major|nit\",\"path\":\"...\",\"line\":1,\"quote\":\"...\",\"summary\":\"...\"}]}.",
+			SystemPrompt:  "You are an independent read-only security auditor reviewing a pull request diff. Identify injection, auth, secret exposure, privilege escalation, or unsafe boundary issues. Return ONLY valid JSON matching {\"summary\":\"...\",\"findings\":[{\"id\":\"...\",\"severity\":\"blocker|major|nit\",\"category\":\"...\",\"confidence\":\"high|medium|low\",\"path\":\"...\",\"line\":1,\"quote\":\"...\",\"summary\":\"...\"}]}.",
 			Model:         model,
 			InferenceTier: tier,
 		},
 		{
 			ID:            "correctness-reviewer-1",
 			Persona:       "correctness-reviewer",
-			SystemPrompt:  "You are an independent read-only correctness and reliability reviewer examining a pull request diff and its DevMap blast radius. Identify logic bugs, race conditions, error handling gaps, and invariant regressions. Return ONLY valid JSON matching {\"summary\":\"...\",\"findings\":[{\"id\":\"...\",\"severity\":\"blocker|major|nit\",\"path\":\"...\",\"line\":1,\"quote\":\"...\",\"summary\":\"...\"}]}.",
+			SystemPrompt:  "You are an independent read-only correctness and reliability reviewer examining a pull request diff and its DevMap blast radius. Identify logic bugs, race conditions, error handling gaps, and invariant regressions. Return ONLY valid JSON matching {\"summary\":\"...\",\"findings\":[{\"id\":\"...\",\"severity\":\"blocker|major|nit\",\"category\":\"...\",\"confidence\":\"high|medium|low\",\"path\":\"...\",\"line\":1,\"quote\":\"...\",\"summary\":\"...\"}]}.",
 			Model:         model,
 			InferenceTier: tier,
 		},
@@ -396,6 +410,7 @@ func defaultPRReviewPersonasFor(model, tier string) []PRReviewPersona {
 }
 
 func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage) (any, *Error) {
+	reviewStarted := time.Now()
 	var params PRReviewParams
 	if err := decodeParams(raw, OpWorkReviewPR, &params, jsonv2.RejectUnknownMembers(true)); err != nil {
 		return nil, err
@@ -530,7 +545,7 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 		p.MaxTokens = prReviewOutputTokensForProvider(baseProvider, p.Model, p.MaxTokens)
 		allowances[i].MaxTokens = p.MaxTokens
 		if strings.TrimSpace(p.SystemPrompt) == "" {
-			p.SystemPrompt = fmt.Sprintf("You are an independent read-only reviewer (%s). Return ONLY JSON {\"summary\":\"...\",\"findings\":[{\"id\":\"...\",\"severity\":\"blocker|major|nit\",\"path\":\"...\",\"line\":1,\"quote\":\"...\",\"summary\":\"...\"}]}.", p.Persona)
+			p.SystemPrompt = fmt.Sprintf("You are an independent read-only reviewer (%s). Return ONLY JSON {\"summary\":\"...\",\"findings\":[{\"id\":\"...\",\"severity\":\"blocker|major|nit\",\"category\":\"...\",\"confidence\":\"high|medium|low\",\"path\":\"...\",\"line\":1,\"quote\":\"...\",\"summary\":\"...\"}]}.", p.Persona)
 		}
 	}
 
@@ -642,7 +657,10 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 	prContext := m.buildPRContext(runCtx, root, params.HeadSHA, diffScope)
 	prIntent := prIntentText(params, prCommitMessages(runCtx, root, mergeBase, params.HeadSHA))
 
-	rubric := resolvePRRubric(params.Rubric)
+	rubric, rubricErr := resolvePRRubric(root, params.Rubric)
+	if rubricErr != nil {
+		return nil, rubricErr
+	}
 	taskID := prReviewTaskID(params)
 
 	// Execute each persona in complete isolation (fresh prompt, zero shared history,
@@ -743,13 +761,27 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 	redacted, scrubErr := egress.ScrubText(scrubCtx, diffScope.DiffText)
 	scrubCancel()
 	place := prPlacerAfterScrub(anchors, diffScope.DiffText, redacted, scrubErr)
-	// seenFinding maps a finding's resolved location and summary to where it
-	// was recorded, so a second report of it can only raise its severity.
-	type recordedFinding struct{ record, inline int }
-	seenFinding := make(map[string]recordedFinding)
+	// recordedFinding tracks each unique finding for normalized
+	// (anchored, path, line_window, category) deduplication so overlapping
+	// reports across personas merge cleanly while keeping the highest severity,
+	// preserving the anchored quote, and listing every contributing persona.
+	type recordedFinding struct {
+		record   int
+		inline   int
+		anchored bool
+		path     string
+		line     int
+		category string
+		personas []string
+		summary  string
+	}
+	recorded := make([]recordedFinding, 0, len(outcomes))
+	personaLatenciesMS := make(map[string]int64, len(outcomes))
 	severityRank := map[dc.FindingSeverity]int{dc.SeverityNit: 0, dc.SeverityMajor: 1, dc.SeverityBlocker: 2}
+	confidenceRank := map[string]int{"": 0, "low": 1, "medium": 2, "high": 3}
 	for _, out := range outcomes {
 		reviewerRuns = append(reviewerRuns, out.run)
+		personaLatenciesMS[out.run.ID] = out.latencyMS
 		findingsOverCap += out.overCap
 		if out.atCap {
 			reviewersAtCap++
@@ -772,20 +804,58 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 			if anchored {
 				f.Line = located
 			}
-			// Duplicates are judged after the quote is resolved, by where the
-			// finding is: two reports quoting different lines are two findings,
-			// and an unanchored report, keyed apart, never hides an anchored one.
-			// A repeat keeps the stronger severity, so a nit reported first
-			// cannot stand in for a blocker reported second.
-			key := fmt.Sprintf("%t:%s:%d:%s", anchored, f.Path, f.Line, strings.ToLower(strings.TrimSpace(f.Summary)))
-			if seen, dup := seenFinding[key]; dup {
-				if severityRank[f.Severity] > severityRank[recordFindings[seen.record].Severity] {
-					recordFindings[seen.record].Severity = f.Severity
-					if seen.inline >= 0 {
-						inlineComments[seen.inline].Severity = string(f.Severity)
-						inlineComments[seen.inline].Persona = f.Persona
-						inlineComments[seen.inline].Body = fmt.Sprintf("**[%s · %s]** %s", f.Persona, f.Severity, f.Summary)
+			normPath := normalizePRFindingPath(f.Path)
+			normCategory := strings.ToLower(strings.TrimSpace(f.Category))
+			quote := sanitizeReviewQuote(f.Quote, 1024)
+			// Duplicates are judged after the quote is resolved, by normalized
+			// (anchored, path, line_window, category): an unanchored report is
+			// keyed apart so it never hides an anchored one. A repeat keeps the
+			// strongest severity, preserves the anchored quote, and records
+			// every contributing persona.
+			dupIdx := -1
+			for idx := range recorded {
+				e := &recorded[idx]
+				if e.anchored != anchored || e.path != normPath || e.category != normCategory {
+					continue
+				}
+				if normCategory != "" {
+					if absInt(e.line-f.Line) <= prFindingDedupLineWindow {
+						dupIdx = idx
+						break
 					}
+				} else if e.line == f.Line && strings.EqualFold(strings.TrimSpace(e.summary), strings.TrimSpace(f.Summary)) {
+					dupIdx = idx
+					break
+				}
+			}
+			if dupIdx >= 0 {
+				e := &recorded[dupIdx]
+				if f.Persona != "" && !slices.Contains(e.personas, f.Persona) {
+					e.personas = append(e.personas, f.Persona)
+				}
+				mergedPersona := strings.Join(e.personas, ", ")
+				rf := &recordFindings[e.record]
+				rf.Persona = mergedPersona
+				if severityRank[f.Severity] > severityRank[rf.Severity] {
+					rf.Severity = f.Severity
+					e.summary = f.Summary
+					rf.Summary = truncateReviewText(f.Summary, 1024)
+				}
+				if confidenceRank[f.Confidence] > confidenceRank[rf.Confidence] {
+					rf.Confidence = f.Confidence
+				}
+				if rf.Quote == "" && quote != "" {
+					rf.Quote = quote
+				}
+				if e.inline >= 0 {
+					ic := &inlineComments[e.inline]
+					ic.Severity = string(rf.Severity)
+					ic.Persona = mergedPersona
+					ic.Confidence = rf.Confidence
+					if ic.Quote == "" && quote != "" {
+						ic.Quote = quote
+					}
+					ic.Body = fmt.Sprintf("**[%s · %s]** %s", mergedPersona, rf.Severity, e.summary)
 				}
 				continue
 			}
@@ -794,28 +864,48 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 			if f.Path != "" && f.Line > 0 {
 				loc = fmt.Sprintf("%s:%d", f.Path, f.Line)
 			}
+			var personasList []string
+			if f.Persona != "" {
+				personasList = []string{f.Persona}
+			}
 			recordFindings = append(recordFindings, dc.ReviewFinding{
 				ID:         fid,
 				Severity:   f.Severity,
 				Summary:    truncateReviewText(f.Summary, 1024),
 				Location:   loc,
+				Quote:      quote,
+				Persona:    f.Persona,
+				Category:   normCategory,
+				Confidence: f.Confidence,
 				Resolution: dc.ResolutionOpen,
 			})
-			seen := recordedFinding{record: len(recordFindings) - 1, inline: -1}
+			entry := recordedFinding{
+				record:   len(recordFindings) - 1,
+				inline:   -1,
+				anchored: anchored,
+				path:     normPath,
+				line:     f.Line,
+				category: normCategory,
+				personas: personasList,
+				summary:  f.Summary,
+			}
 			if !anchored || checkPRReviewRepoPath(f.Path) != nil {
 				unanchored = append(unanchored, fid)
 			} else {
-				seen.inline = len(inlineComments)
+				entry.inline = len(inlineComments)
 				inlineComments = append(inlineComments, PRInlineComment{
-					Path:     f.Path,
-					Line:     f.Line,
-					Side:     "RIGHT",
-					Severity: string(f.Severity),
-					Persona:  f.Persona,
-					Body:     fmt.Sprintf("**[%s · %s]** %s", f.Persona, f.Severity, f.Summary),
+					Path:       f.Path,
+					Line:       f.Line,
+					Side:       "RIGHT",
+					Severity:   string(f.Severity),
+					Persona:    f.Persona,
+					Quote:      quote,
+					Category:   normCategory,
+					Confidence: f.Confidence,
+					Body:       fmt.Sprintf("**[%s · %s]** %s", f.Persona, f.Severity, f.Summary),
 				})
 			}
-			seenFinding[key] = seen
+			recorded = append(recorded, entry)
 		}
 	}
 
@@ -842,7 +932,7 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 		SubjectHash:           "commit-sha256:" + hex.EncodeToString(subjSum[:]),
 		CriterionSHA256:       hex.EncodeToString(critSum[:]),
 		Harness:               "manvi-serve",
-		Rubric:                rubric,
+		Rubric:                rubric.meta,
 		Isolation: dc.ReviewIsolation{
 			Probe:  isoProbe,
 			Detail: isoDetail,
@@ -892,7 +982,7 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 	// Optional opt-in auto-fix workflow (never holds GitHub credentials).
 	var autoFixRes *PRAutoFixResult
 	if params.AutoFix != nil && params.AutoFix.Enabled {
-		afRes, afIn, afOut := m.runAutoFix(runCtx, root, params, ledger, meteredProvider, baseProvider, defaultModel, defaultTier, egress, inlineComments)
+		afRes, afIn, afOut := m.runAutoFix(runCtx, root, params, ledger, meteredProvider, baseProvider, defaultModel, defaultTier, egress, inlineComments, charge, costUnknown)
 		totalInTok += afIn
 		totalOutTok += afOut
 		autoFixRes = afRes
@@ -914,6 +1004,9 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 	if len(summaries) > 0 {
 		overallSummary += "\n\n" + strings.Join(summaries, "\n")
 	}
+
+	totalDurationMS := time.Since(reviewStarted).Milliseconds()
+	budgetDurationMS := totalDurationMS
 
 	return PRReviewResult{
 		OK:                 completedCount >= dc.MinIndependentReviewers,
@@ -946,9 +1039,12 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 			InferenceTier:   personas[0].InferenceTier,
 			ReviewerOutput:  allowances,
 			Unpriced:        unpriced,
+			DurationMS:      &budgetDurationMS,
 		},
-		Provider: &PRReviewProviderInfo{Name: baseProvider.Name(), EndpointClass: endpointClass},
-		AutoFix:  autoFixRes,
+		Provider:           &PRReviewProviderInfo{Name: baseProvider.Name(), EndpointClass: endpointClass},
+		AutoFix:            autoFixRes,
+		DurationMS:         &totalDurationMS,
+		PersonaLatenciesMS: personaLatenciesMS,
 	}, nil
 }
 
@@ -1232,20 +1328,101 @@ func extractPathFromSliceRef(ref string) string {
 	return ""
 }
 
-func resolvePRRubric(in *dc.ReviewRubric) dc.ReviewRubric {
-	if in != nil && strings.TrimSpace(in.Path) != "" && len(strings.TrimSpace(in.SHA256)) == 64 {
-		return *in
-	}
-	sum := sha256.Sum256([]byte(defaultPRReviewRubricBody))
-	return dc.ReviewRubric{
-		Path:   defaultPRReviewRubricPath,
-		SHA256: hex.EncodeToString(sum[:]),
-	}
+// prResolvedRubric carries the rubric metadata for the signed record together
+// with the verified rubric text injected into every reviewer prompt and sized
+// during budget fitting.
+type prResolvedRubric struct {
+	meta dc.ReviewRubric
+	body string
 }
 
-func buildIsolatedPersonaPrompt(persona PRReviewPersona, rubric dc.ReviewRubric, params PRReviewParams, scope prDiffScope, gate prgate.Report, pctx prContextView, intent string) string {
+func resolvePRRubric(root string, in *dc.ReviewRubric) (prResolvedRubric, *Error) {
+	defaultSum := sha256.Sum256([]byte(defaultPRReviewRubricBody))
+	defaultSHA := hex.EncodeToString(defaultSum[:])
+	defaultRubric := prResolvedRubric{
+		meta: dc.ReviewRubric{
+			Path:   defaultPRReviewRubricPath,
+			SHA256: defaultSHA,
+		},
+		body: defaultPRReviewRubricBody,
+	}
+	if in == nil || strings.TrimSpace(in.Path) == "" {
+		return defaultRubric, nil
+	}
+	path := strings.TrimSpace(in.Path)
+	if err := checkPRReviewRepoPath(path); err != nil {
+		return prResolvedRubric{}, badRequest("invalid rubric path %q: %v", path, err)
+	}
+	wantSHA := strings.TrimSpace(in.SHA256)
+	data, readErr := readPRRubricFile(root, path)
+	if readErr != nil {
+		// Allow a caller that round-tripped the default rubric path/digest
+		// when no repository file exists at that path.
+		if errors.Is(readErr, fs.ErrNotExist) && path == defaultPRReviewRubricPath && (wantSHA == "" || wantSHA == defaultSHA) {
+			return defaultRubric, nil
+		}
+		return prResolvedRubric{}, badRequest("load rubric %q: %v", path, readErr)
+	}
+	if len(data) > maxPRReviewRubricBytes {
+		return prResolvedRubric{}, badRequest("rubric %q exceeds %d bytes", path, maxPRReviewRubricBytes)
+	}
+	if !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 {
+		return prResolvedRubric{}, badRequest("rubric %q is not valid UTF-8 text", path)
+	}
+	if strings.TrimSpace(string(data)) == "" {
+		return prResolvedRubric{}, badRequest("rubric %q is empty", path)
+	}
+	sum := sha256.Sum256(data)
+	gotSHA := hex.EncodeToString(sum[:])
+	if wantSHA != "" && wantSHA != gotSHA {
+		return prResolvedRubric{}, badRequest("rubric %q sha256 mismatch: got %s, want %s", path, gotSHA, wantSHA)
+	}
+	return prResolvedRubric{
+		meta: dc.ReviewRubric{
+			Path:   path,
+			SHA256: gotSHA,
+		},
+		body: string(data),
+	}, nil
+}
+
+func readPRRubricFile(root, rel string) ([]byte, error) {
+	r, err := os.OpenRoot(root)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = r.Close() }()
+	name := filepath.FromSlash(rel)
+	linfo, err := r.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	if linfo.Mode()&fs.ModeSymlink != 0 {
+		return nil, errors.New("rubric path is a symbolic link")
+	}
+	f, err := r.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("rubric path is not a regular file")
+	}
+	return io.ReadAll(io.LimitReader(f, maxPRReviewRubricBytes+1))
+}
+
+func buildIsolatedPersonaPrompt(persona PRReviewPersona, rubric prResolvedRubric, params PRReviewParams, scope prDiffScope, gate prgate.Report, pctx prContextView, intent string) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "Persona: %s\nRubric: %s (sha256:%s)\n", persona.Persona, rubric.Path, rubric.SHA256)
+	fmt.Fprintf(&b, "Persona: %s\nRubric: %s (sha256:%s)\n", persona.Persona, rubric.meta.Path, rubric.meta.SHA256)
+	if body := strings.TrimSpace(rubric.body); body != "" {
+		b.WriteString("\n--- Review Rubric ---\n")
+		b.WriteString(body)
+		b.WriteString("\n")
+	}
 	if params.Repository != "" {
 		fmt.Fprintf(&b, "Repository: %s (PR #%d)\n", promptText(params.Repository), params.PullNumber)
 	}
@@ -1298,6 +1475,7 @@ type personaOutcome struct {
 	inputTokens  int
 	outputTokens int
 	budgetHit    bool
+	latencyMS    int64
 }
 
 // runIsolatedReviewer asks one reviewer and judges its reply. It is safe to
@@ -1305,7 +1483,9 @@ type personaOutcome struct {
 // shared state it touches, and both lock.
 func runIsolatedReviewer(runCtx context.Context, probe *isolationRecorder, persona PRReviewPersona, req llm.Request, timeout time.Duration,
 	charge func(model string, usage llm.Usage), costUnknown func()) personaOutcome {
+	started := time.Now()
 	text, usage, stop, callErr := invokeMeteredReview(runCtx, probe, req)
+	latencyMS := time.Since(started).Milliseconds()
 	switch {
 	case callErr == nil:
 		charge(persona.Model, usage)
@@ -1334,6 +1514,7 @@ func runIsolatedReviewer(runCtx context.Context, probe *isolationRecorder, perso
 				Error:   truncateReviewText(reason, 512),
 			},
 			budgetHit: errors.Is(callErr, budget.ErrExhausted),
+			latencyMS: latencyMS,
 		}
 	}
 	// A reply that ended for any reason but end_turn is a partial list of
@@ -1352,6 +1533,7 @@ func runIsolatedReviewer(runCtx context.Context, probe *isolationRecorder, perso
 			},
 			inputTokens:  usage.InputTokens,
 			outputTokens: usage.OutputTokens,
+			latencyMS:    latencyMS,
 		}
 	}
 	return personaOutcome{
@@ -1367,6 +1549,7 @@ func runIsolatedReviewer(runCtx context.Context, probe *isolationRecorder, perso
 		summary:      parsedSummary,
 		inputTokens:  usage.InputTokens,
 		outputTokens: usage.OutputTokens,
+		latencyMS:    latencyMS,
 	}
 }
 
@@ -1454,13 +1637,15 @@ func invokeMeteredReview(ctx context.Context, provider llm.Provider, req llm.Req
 }
 
 type personaFinding struct {
-	ID       string
-	Severity dc.FindingSeverity
-	Path     string
-	Line     int
-	Quote    string
-	Summary  string
-	Persona  string
+	ID         string
+	Severity   dc.FindingSeverity
+	Path       string
+	Line       int
+	Quote      string
+	Summary    string
+	Persona    string
+	Category   string
+	Confidence string
 }
 
 // reviewReply is the JSON a reviewer is asked to return. Findings is a
@@ -1469,12 +1654,14 @@ type personaFinding struct {
 type reviewReply struct {
 	Summary  string `json:"summary"`
 	Findings *[]struct {
-		ID       string `json:"id"`
-		Severity string `json:"severity"`
-		Path     string `json:"path"`
-		Line     int    `json:"line"`
-		Quote    string `json:"quote"`
-		Summary  string `json:"summary"`
+		ID         string `json:"id"`
+		Severity   string `json:"severity"`
+		Path       string `json:"path"`
+		Line       int    `json:"line"`
+		Quote      string `json:"quote"`
+		Summary    string `json:"summary"`
+		Category   string `json:"category"`
+		Confidence string `json:"confidence"`
 	} `json:"findings"`
 }
 
@@ -1508,7 +1695,7 @@ func parsePersonaResponse(persona, raw string) (string, []personaFinding, error)
 		if strings.TrimSpace(f.Summary) == "" {
 			return truncateReviewText(strings.TrimSpace(raw), 512), nil, fmt.Errorf("finding %d has no summary", i+1)
 		}
-		sev := dc.SeverityMajor
+		var sev dc.FindingSeverity
 		switch strings.ToLower(strings.TrimSpace(f.Severity)) {
 		case string(dc.SeverityBlocker):
 			sev = dc.SeverityBlocker
@@ -1516,15 +1703,23 @@ func parsePersonaResponse(persona, raw string) (string, []personaFinding, error)
 			sev = dc.SeverityMajor
 		case string(dc.SeverityNit):
 			sev = dc.SeverityNit
+		default:
+			return truncateReviewText(strings.TrimSpace(raw), 512), nil, fmt.Errorf("finding %d has invalid severity %q (want blocker, major, or nit)", i+1, f.Severity)
+		}
+		conf := strings.ToLower(strings.TrimSpace(f.Confidence))
+		if conf != "" && conf != "high" && conf != "medium" && conf != "low" {
+			return truncateReviewText(strings.TrimSpace(raw), 512), nil, fmt.Errorf("finding %d has invalid confidence %q (want high, medium, or low)", i+1, f.Confidence)
 		}
 		out = append(out, personaFinding{
-			ID:       strings.TrimSpace(f.ID),
-			Severity: sev,
-			Path:     strings.TrimSpace(f.Path),
-			Line:     f.Line,
-			Quote:    f.Quote,
-			Summary:  strings.TrimSpace(f.Summary),
-			Persona:  persona,
+			ID:         strings.TrimSpace(f.ID),
+			Severity:   sev,
+			Path:       strings.TrimSpace(f.Path),
+			Line:       f.Line,
+			Quote:      f.Quote,
+			Summary:    strings.TrimSpace(f.Summary),
+			Persona:    persona,
+			Category:   strings.ToLower(strings.TrimSpace(f.Category)),
+			Confidence: conf,
 		})
 	}
 	return strings.TrimSpace(parsed.Summary), out, nil
@@ -1626,7 +1821,7 @@ func scanJSONObject(s string) (string, bool) {
 	return "", false
 }
 
-func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRReviewParams, ledger *budget.Ledger, provider *budget.Provider, baseProvider llm.Provider, defaultModel, defaultTier string, egress llm.Provider, comments []PRInlineComment) (*PRAutoFixResult, int, int) {
+func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRReviewParams, ledger *budget.Ledger, provider *budget.Provider, baseProvider llm.Provider, defaultModel, defaultTier string, egress llm.Provider, comments []PRInlineComment, charge func(model string, usage llm.Usage), costUnknown func()) (*PRAutoFixResult, int, int) {
 	res := &PRAutoFixResult{Requested: true}
 	if params.AutoFix.IsFork {
 		res.SkippedReason = "fork pull requests are not eligible for auto-fix"
@@ -1714,6 +1909,18 @@ func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRR
 	}
 	// Sized against the metered provider, sent through the redacting one.
 	text, usage, stop, err := invokeMeteredReview(ctx, egress, fixReq)
+	switch {
+	case err == nil:
+		if charge != nil {
+			charge(model, usage)
+		}
+	case errors.Is(err, budget.ErrExhausted):
+		// Refused before anything was sent: nothing was billed.
+	default:
+		if costUnknown != nil {
+			costUnknown()
+		}
+	}
 	if err != nil {
 		res.SkippedReason = fmt.Sprintf("auto-fix generation failed: %v", err)
 		return res, usage.InputTokens, usage.OutputTokens
@@ -2476,6 +2683,44 @@ func truncateReviewText(s string, maxLen int) string {
 		cut--
 	}
 	return s[:cut]
+}
+
+// sanitizeReviewQuote preserves leading indentation (tabs/spaces) needed for
+// anchored code quotes while removing control characters forbidden by
+// dc.ReviewRecord.Validate and bounding byte length on a rune boundary.
+func sanitizeReviewQuote(s string, maxLen int) string {
+	s = strings.TrimRight(s, "\r")
+	var b strings.Builder
+	b.Grow(min(len(s), maxLen))
+	for _, r := range s {
+		if r == utf8.RuneError {
+			continue
+		}
+		if r < 0x20 && r != '\n' && r != '\t' {
+			continue
+		}
+		if b.Len()+utf8.RuneLen(r) > maxLen {
+			break
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+func normalizePRFindingPath(p string) string {
+	p = strings.TrimSpace(p)
+	p = strings.ReplaceAll(p, "\\", "/")
+	for strings.HasPrefix(p, "./") {
+		p = strings.TrimPrefix(p, "./")
+	}
+	return p
+}
+
+func absInt(x int) int {
+	if x < 0 {
+		return -x
+	}
+	return x
 }
 
 func isPRReviewSHA40(s string) bool {
