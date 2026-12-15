@@ -47,7 +47,7 @@ func TestServeHostResourceEnvAndFlagOverrides(t *testing.T) {
 	args := []string{
 		"--host-resource-state-file", stateFlag,
 		"--host-resource-poll-interval", "2s",
-		"--host-resource-enter-samples", "2",
+		"--host-resource-enter-samples", "7",
 		"--host-resource-mem-avail-severe-mib", "1024",
 	}
 	for i := 0; i < len(args); i++ {
@@ -57,7 +57,7 @@ func TestServeHostResourceEnvAndFlagOverrides(t *testing.T) {
 		}
 		i = next
 	}
-	if cfg.StateFile != stateFlag || cfg.PollInterval != 2*time.Second || cfg.EnterSamples != 2 || cfg.Thresholds.MemAvailSevereMiB != 1024 {
+	if cfg.StateFile != stateFlag || cfg.PollInterval != 2*time.Second || cfg.EnterSamples != 7 || cfg.Thresholds.MemAvailSevereMiB != 1024 {
 		t.Fatalf("CLI flags did not override env: %+v", cfg)
 	}
 	if err := serve.ValidateHostResourceConfig(cfg); err != nil {
@@ -92,4 +92,48 @@ func TestServeHostResourceStartupValidationRejectsBadConfig(t *testing.T) {
 			t.Fatalf("want error naming --host-resource-poll-interval, got %v", err)
 		}
 	})
+}
+
+// TestServeHostResourceSampleCountsCannotGoBelowTheFloor pins the #467
+// hysteresis as a floor: 3 samples to enter a tier and 5 to leave it.
+// Operators may raise either, never lower it.
+func TestServeHostResourceSampleCountsCannotGoBelowTheFloor(t *testing.T) {
+	for _, tc := range []struct {
+		env, value string
+	}{
+		{"MANVI_HOST_RESOURCE_ENTER_SAMPLES", "1"},
+		{"MANVI_HOST_RESOURCE_ENTER_SAMPLES", "2"},
+		{"MANVI_HOST_RESOURCE_EXIT_SAMPLES", "1"},
+		{"MANVI_HOST_RESOURCE_EXIT_SAMPLES", "4"},
+	} {
+		t.Run(tc.env+"="+tc.value, func(t *testing.T) {
+			t.Setenv(tc.env, tc.value)
+			if _, err := parseHostResourceEnv(); err == nil || !strings.Contains(err.Error(), tc.env) {
+				t.Fatalf("want %s=%s refused, got %v", tc.env, tc.value, err)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		flag, value string
+	}{
+		{"--host-resource-enter-samples", "2"},
+		{"--host-resource-exit-samples", "4"},
+	} {
+		var cfg serve.HostResourceConfig
+		if _, _, err := applyHostResourceFlag([]string{tc.flag, tc.value}, 0, &cfg); err == nil || !strings.Contains(err.Error(), tc.flag) {
+			t.Fatalf("want %s %s refused, got %v", tc.flag, tc.value, err)
+		}
+	}
+	t.Setenv("MANVI_HOST_RESOURCE_ENTER_SAMPLES", "3")
+	t.Setenv("MANVI_HOST_RESOURCE_EXIT_SAMPLES", "5")
+	cfg, err := parseHostResourceEnv()
+	if err != nil || cfg.EnterSamples != 3 || cfg.ExitSamples != 5 {
+		t.Fatalf("the floor values themselves must be accepted: cfg=%+v err=%v", cfg, err)
+	}
+	if err := serve.ValidateHostResourceConfig(serve.HostResourceConfig{EnterSamples: 2}); err == nil {
+		t.Fatal("ValidateHostResourceConfig accepted enter samples below the floor")
+	}
+	if err := serve.ValidateHostResourceConfig(serve.HostResourceConfig{ExitSamples: 4}); err == nil {
+		t.Fatal("ValidateHostResourceConfig accepted exit samples below the floor")
+	}
 }

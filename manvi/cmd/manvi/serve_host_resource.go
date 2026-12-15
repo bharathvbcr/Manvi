@@ -36,10 +36,10 @@ func parseHostResourceEnv() (serve.HostResourceConfig, error) {
 	if err := parseEnvDuration("MANVI_HOST_RESOURCE_STATE_MAX_AGE", &cfg.StateMaxAge); err != nil {
 		return cfg, err
 	}
-	if err := parseEnvPosInt("MANVI_HOST_RESOURCE_ENTER_SAMPLES", &cfg.EnterSamples); err != nil {
+	if err := parseEnvSamples("MANVI_HOST_RESOURCE_ENTER_SAMPLES", serve.MinHostResourceEnterSamples, &cfg.EnterSamples); err != nil {
 		return cfg, err
 	}
-	if err := parseEnvPosInt("MANVI_HOST_RESOURCE_EXIT_SAMPLES", &cfg.ExitSamples); err != nil {
+	if err := parseEnvSamples("MANVI_HOST_RESOURCE_EXIT_SAMPLES", serve.MinHostResourceExitSamples, &cfg.ExitSamples); err != nil {
 		return cfg, err
 	}
 	if err := parseEnvPosInt("MANVI_HOST_RESOURCE_PRESSURE_ELEVATED", &cfg.Thresholds.PressureLevelElevated); err != nil {
@@ -128,7 +128,7 @@ func applyHostResourceFlag(args []string, i int, cfg *serve.HostResourceConfig) 
 		if err != nil {
 			return i, true, err
 		}
-		n, err := parsePosInt(flagName, v)
+		n, err := parseSamples(flagName, v, serve.MinHostResourceEnterSamples)
 		if err != nil {
 			return i, true, err
 		}
@@ -139,7 +139,7 @@ func applyHostResourceFlag(args []string, i int, cfg *serve.HostResourceConfig) 
 		if err != nil {
 			return i, true, err
 		}
-		n, err := parsePosInt(flagName, v)
+		n, err := parseSamples(flagName, v, serve.MinHostResourceExitSamples)
 		if err != nil {
 			return i, true, err
 		}
@@ -275,6 +275,29 @@ func parseEnvPosFloat(name string, dst *float64) error {
 	}
 	*dst = f
 	return nil
+}
+
+// parseEnvSamples reads a hysteresis sample count that may not go below
+// floor, the value #467 set; an operator may only make it stricter.
+func parseEnvSamples(name string, floor int, dst *int) error {
+	v := strings.TrimSpace(os.Getenv(name))
+	if v == "" {
+		return nil
+	}
+	n, err := parseSamples(name, v, floor)
+	if err != nil {
+		return err
+	}
+	*dst = n
+	return nil
+}
+
+func parseSamples(name, raw string, floor int) (int, error) {
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < floor {
+		return 0, fmt.Errorf("%s must be an integer >= %d (the default; it may only be raised), got %q", name, floor, raw)
+	}
+	return n, nil
 }
 
 func parsePosDuration(name, raw string) (time.Duration, error) {
