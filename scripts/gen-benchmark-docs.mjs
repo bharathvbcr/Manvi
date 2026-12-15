@@ -2,7 +2,7 @@
 /**
  * Generate marker-delimited benchmark status and result blocks in Manvi
  * documentation from committed v1 benchmark manifests under
- * `benchmarks/results/<run_id>/summary.json`.
+ * `bench/published/<run_id>/summary.json`.
  *
  * While no head-to-head MANVI benchmark artifacts exist, renders explicit
  * unverified disclosures rather than unbacked comparative latency claims.
@@ -21,10 +21,15 @@ import { fileURLToPath } from "node:url";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 export const REPO_ROOT = path.resolve(__dirname, "..");
-export const RESULTS_DIR = path.join(REPO_ROOT, "benchmarks", "results");
+export const RESULTS_DIR = path.join(REPO_ROOT, "bench", "published");
 
 const VALID_UNITS = new Set(["s", "ms", "B_instr"]);
 const VALID_PRIMARY_STATS = new Set(["min", "median"]);
+// A manifest whose provider is a replay, fixture or scripted stand-in measured
+// nothing about a model or a harness, so it can never be rendered as a measured
+// result. The provider is named in the manifest; anything that is not a real
+// provider adapter is refused rather than guessed at.
+const SYNTHETIC_PROVIDER_RE = /(^|[^a-z])(replay|fixture|fake|mock|scripted|stub|synthetic|simulated)([^a-z]|$)/i;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 /**
@@ -47,6 +52,14 @@ export function validateManifest(manifest, sourceLabel = "manifest") {
   }
   if (typeof m.run_date !== "string" || !DATE_RE.test(m.run_date)) {
     throw new Error(`${sourceLabel}: run_date must match YYYY-MM-DD (got ${JSON.stringify(m.run_date)})`);
+  }
+  if (typeof m.provider !== "string" || m.provider.trim().length === 0) {
+    throw new Error(`${sourceLabel}: missing or empty required string field "provider" (the provider adapter that produced the run)`);
+  }
+  if (SYNTHETIC_PROVIDER_RE.test(m.provider)) {
+    throw new Error(
+      `${sourceLabel}: provider ${JSON.stringify(m.provider)} is a replay or fixture provider; its cells are synthetic and cannot be published as measured results`
+    );
   }
   if (!Array.isArray(m.raw_paths) || m.raw_paths.length === 0) {
     throw new Error(`${sourceLabel}: raw_paths must be a non-empty array`);
@@ -239,7 +252,7 @@ export function renderBenchmarkStatusBlock(runs, { benchReadmeLink, schemaLink, 
     return [
       "> **Benchmark status: unverified (no committed head-to-head MANVI runs yet).**",
       ">",
-      `> No committed head-to-head MANVI benchmark manifests currently exist under \`benchmarks/results/\`. Startup latency, loopback endpoint discovery latency, local-model warm-vs-cold prefill latency, tool-dispatch latency, and head-to-head comparisons against other coding-agent harnesses (such as SWE-agent, OpenHands, Aider, Claude Code, Pi, Oh My Pi, or Kon) are **unmeasured / unverified** in this repository. Note that [\`bench/\`](${benchReadmeLink}) is a stdlib-only Python Meta-Harness ablation rig ("deliberately *not* MANVI") rather than a head-to-head benchmark of MANVI. To publish measured figures here, commit a validated v1 manifest matching [\`bench/summary.schema.json\`](${schemaLink}) under \`benchmarks/results/<run_id>/summary.json\` and run \`npm run gen:benchmark-docs\`.`,
+      `> No committed head-to-head MANVI benchmark manifests currently exist under \`bench/published/\`. Startup latency, loopback endpoint discovery latency, local-model warm-vs-cold prefill latency, tool-dispatch latency, and head-to-head comparisons against other coding-agent harnesses (such as SWE-agent, OpenHands, Aider, Claude Code, Pi, Oh My Pi, or Kon) are **unmeasured / unverified** in this repository. Note that [\`bench/\`](${benchReadmeLink}) is a stdlib-only Python Meta-Harness ablation rig ("deliberately *not* MANVI") rather than a head-to-head benchmark of MANVI. To publish measured figures here, commit a validated v1 manifest matching [\`bench/summary.schema.json\`](${schemaLink}) under \`bench/published/<run_id>/summary.json\` and run \`npm run gen:benchmark-docs\`.`,
     ].join("\n");
   }
 
@@ -303,7 +316,7 @@ export function replaceGeneratedBlock(content, blockId, renderedBody) {
  * @param {string} [repoRoot]
  */
 export function renderAllTargets(repoRoot = REPO_ROOT) {
-  const resultsDir = path.join(repoRoot, "benchmarks", "results");
+  const resultsDir = path.join(repoRoot, "bench", "published");
   const runs = discoverRuns(resultsDir);
 
   const targets = [
@@ -315,7 +328,7 @@ export function renderAllTargets(repoRoot = REPO_ROOT) {
           body: renderBenchmarkStatusBlock(runs, {
             benchReadmeLink: "bench/README.md",
             schemaLink: "bench/summary.schema.json",
-            relResultsBase: "benchmarks/results",
+            relResultsBase: "bench/published",
           }),
         },
       ],
@@ -328,7 +341,7 @@ export function renderAllTargets(repoRoot = REPO_ROOT) {
           body: renderBenchmarkStatusBlock(runs, {
             benchReadmeLink: "../bench/README.md",
             schemaLink: "../bench/summary.schema.json",
-            relResultsBase: "../benchmarks/results",
+            relResultsBase: "../bench/published",
           }),
         },
       ],

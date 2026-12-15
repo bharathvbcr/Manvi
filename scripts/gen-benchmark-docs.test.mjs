@@ -23,6 +23,7 @@ function makeValidManifest(overrides = {}) {
     run_date: "2026-12-01",
     session_id: "20261201-manvi-startup",
     title: "MANVI startup and dispatch benchmark",
+    provider: "local",
     report_path: "REPORT.md",
     raw_paths: ["measure.jsonl", "provenance.json"],
     host: "Test Host",
@@ -102,12 +103,42 @@ describe("spread formatting and session separation", () => {
   });
 });
 
+describe("synthetic providers are never published as measured", () => {
+  for (const provider of ["replay", "fixture", "scripted-replay", "mock", "fake-provider", "stub", "synthetic", "Replay"]) {
+    it(`refuses a manifest from the ${provider} provider`, () => {
+      assert.throws(() => validateManifest(makeValidManifest({ provider })), /replay or fixture provider/);
+    });
+  }
+  it("refuses a manifest that names no provider", () => {
+    const m = makeValidManifest();
+    delete m.provider;
+    assert.throws(() => validateManifest(m), /"provider"/);
+    assert.throws(() => validateManifest(makeValidManifest({ provider: "  " })), /"provider"/);
+  });
+  it("accepts a real provider adapter name", () => {
+    for (const provider of ["local", "anthropic", "gemini", "xai", "bedrock"]) {
+      assert.equal(validateManifest(makeValidManifest({ provider })).provider, provider);
+    }
+  });
+  it("refuses a replay manifest found on disk, so discoverRuns cannot render it", () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "manvi-bench-synth-"));
+    try {
+      const dir = path.join(tmp, "20261201-replay");
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, "summary.json"), JSON.stringify(makeValidManifest({ provider: "replay" })));
+      assert.throws(() => discoverRuns(tmp), /replay or fixture provider/);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("unverified default and manifest rendering", () => {
   it("defaults to explicit unverified disclosure when no MANVI manifests exist", () => {
     const rendered = renderBenchmarkStatusBlock([], {
       benchReadmeLink: "bench/README.md",
       schemaLink: "bench/summary.schema.json",
-      relResultsBase: "benchmarks/results",
+      relResultsBase: "bench/published",
     });
     assert.match(rendered, /Benchmark status: unverified/i);
     assert.match(rendered, /deliberately \*not\* MANVI/);
@@ -117,7 +148,7 @@ describe("unverified default and manifest rendering", () => {
     const rendered = renderBenchmarkStatusBlock([makeValidManifest()], {
       benchReadmeLink: "bench/README.md",
       schemaLink: "bench/summary.schema.json",
-      relResultsBase: "benchmarks/results",
+      relResultsBase: "bench/published",
     });
     assert.match(rendered, /Session `20261201-manvi-startup`/);
     assert.match(rendered, /12\.4 ms \(med 13\.1, max 15\.2\)/);
@@ -133,7 +164,7 @@ describe("unverified default and manifest rendering", () => {
 
 describe("drift detection (--check)", () => {
   it("passes against the committed Manvi checkout", () => {
-    const runs = discoverRuns(path.join(REPO_ROOT, "benchmarks", "results"));
+    const runs = discoverRuns(path.join(REPO_ROOT, "bench", "published"));
     assert.equal(runs.length, 0);
     const res = run({ check: true, repoRoot: REPO_ROOT });
     assert.equal(res.ok, true, res.message);
@@ -164,7 +195,7 @@ describe("drift detection (--check)", () => {
       assert.equal(run({ check: true, repoRoot: tmp }).ok, true);
 
       // 2. Add a valid v1 manifest without regenerating docs -> both docs drift
-      const runDir = path.join(tmp, "benchmarks", "results", "20261201-manvi-startup");
+      const runDir = path.join(tmp, "bench", "published", "20261201-manvi-startup");
       fs.mkdirSync(runDir, { recursive: true });
       fs.writeFileSync(path.join(runDir, "summary.json"), JSON.stringify(makeValidManifest(), null, 2));
       const newManifestRes = run({ check: true, repoRoot: tmp });

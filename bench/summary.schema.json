@@ -11,6 +11,7 @@
     "run_date",
     "session_id",
     "title",
+    "provider",
     "report_path",
     "raw_paths",
     "repeat_count",
@@ -40,6 +41,11 @@
     "title": {
       "type": "string",
       "minLength": 1
+    },
+    "provider": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Provider adapter that produced the run (for example local or anthropic). scripts/gen-benchmark-docs.mjs refuses a replay, fixture or scripted provider: its cells are synthetic, not measured."
     },
     "report_path": {
       "type": "string",
