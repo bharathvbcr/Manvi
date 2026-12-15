@@ -447,43 +447,43 @@ func TestValidateToolArguments(t *testing.T) {
 			name:    "missing required",
 			schema:  schema,
 			args:    map[string]any{"name": "alpha"},
-			wantErr: `missing required argument "count"`,
+			wantErr: `missing required field "count"`,
 		},
 		{
 			name:    "wrong string type",
 			schema:  schema,
 			args:    map[string]any{"name": 123, "count": 1},
-			wantErr: `argument "name": expected string`,
+			wantErr: `field "name" must be string`,
 		},
 		{
 			name:    "float for integer",
 			schema:  schema,
 			args:    map[string]any{"name": "a", "count": 1.5},
-			wantErr: `argument "count": expected integer`,
+			wantErr: `field "count" must be integer`,
 		},
 		{
 			name:    "string for number",
 			schema:  schema,
 			args:    map[string]any{"name": "a", "count": 1, "ratio": "1.5"},
-			wantErr: `argument "ratio": expected number`,
+			wantErr: `field "ratio" must be number`,
 		},
 		{
 			name:    "additionalProperties false",
 			schema:  schema,
 			args:    map[string]any{"name": "a", "count": 1, "extra": true},
-			wantErr: `unexpected argument "extra"`,
+			wantErr: `unknown field "extra" (allowed: active, count, meta, name, nullable, ratio, tags)`,
 		},
 		{
 			name:    "non-object top-level schema",
 			schema:  json.RawMessage(`{"type":"string"}`),
 			args:    map[string]any{},
-			wantErr: `schema expects top-level type string`,
+			wantErr: `expected string, got object`,
 		},
 		{
 			name:    "boolean false schema",
 			schema:  json.RawMessage(`false`),
 			args:    map[string]any{},
-			wantErr: `does not accept any arguments`,
+			wantErr: `false schema`,
 		},
 	}
 
@@ -499,10 +499,23 @@ func TestValidateToolArguments(t *testing.T) {
 		})
 	}
 
-	// Unsupported Draft 2020-12 keywords (e.g., $ref, oneOf, pattern) are not rejected locally.
-	draft2020 := json.RawMessage(`{"type":"object","properties":{"x":{"oneOf":[{"type":"string"},{"type":"integer"}],"pattern":"^[a-z]+$"}}}`)
-	if err := ValidateToolArguments(draft2020, map[string]any{"x": "ANY"}); err != nil {
-		t.Errorf("Draft 2020-12 keywords should be left to server, got error: %v", err)
+	// Draft 2020-12 keywords supported by jsonschema/v6 (oneOf, anyOf, pattern, local $ref)
+	// are validated locally.
+	draft2020 := json.RawMessage(`{
+		"$defs": {"lower": {"type": "string", "pattern": "^[a-z]+$"}},
+		"type": "object",
+		"properties": {
+			"x": {"oneOf": [{"$ref": "#/$defs/lower"}, {"type": "integer"}]}
+		}
+	}`)
+	if err := ValidateToolArguments(draft2020, map[string]any{"x": "ANY"}); err == nil {
+		t.Errorf("Draft 2020-12 oneOf/pattern/$ref violation should be rejected locally, got nil")
+	}
+	if err := ValidateToolArguments(draft2020, map[string]any{"x": "abc"}); err != nil {
+		t.Errorf("valid Draft 2020-12 value rejected: %v", err)
+	}
+	if err := ValidateToolArguments(draft2020, map[string]any{"x": 42}); err != nil {
+		t.Errorf("valid Draft 2020-12 integer branch rejected: %v", err)
 	}
 }
 
@@ -563,77 +576,77 @@ func TestValidateToolArgumentsRecursiveConstraints(t *testing.T) {
 		{
 			name:    "const mismatch",
 			args:    map[string]any{"mode": "fast", "version": 3},
-			wantErr: `argument "version": must equal 2`,
+			wantErr: `field "version" value must be 2`,
 		},
 		{
 			name:    "enum mismatch",
 			args:    map[string]any{"mode": "turbo"},
-			wantErr: `argument "mode": value turbo is not one of the allowed enum values`,
+			wantErr: `field "mode" must be one of "fast", "full", got "turbo"`,
 		},
 		{
 			name:    "minimum violation",
 			args:    map[string]any{"mode": "fast", "budget": 0},
-			wantErr: `argument "budget": value 0 is less than minimum 1`,
+			wantErr: `field "budget" must be >= 1, got 0`,
 		},
 		{
 			name:    "maximum violation",
 			args:    map[string]any{"mode": "fast", "budget": 101},
-			wantErr: `argument "budget": value 101 exceeds maximum 100`,
+			wantErr: `field "budget" must be <= 100, got 101`,
 		},
 		{
 			name:    "float maximum violation",
 			args:    map[string]any{"mode": "fast", "confidence": 1.5},
-			wantErr: `argument "confidence": value 1.5 exceeds maximum 1`,
+			wantErr: `field "confidence" must be <= 1, got 1.5`,
 		},
 		{
 			name:    "minLength violation",
 			args:    map[string]any{"mode": "fast", "query": "a"},
-			wantErr: `argument "query": string length 1 is less than minLength 2`,
+			wantErr: `field "query" must be at least 2 character(s), got 1`,
 		},
 		{
 			name:    "maxLength violation counts runes",
 			args:    map[string]any{"mode": "fast", "query": "abcdef"},
-			wantErr: `argument "query": string length 6 exceeds maxLength 5`,
+			wantErr: `field "query" must be at most 5 character(s), got 6`,
 		},
 		{
 			name:    "minItems violation",
 			args:    map[string]any{"mode": "fast", "kinds": []any{}},
-			wantErr: `argument "kinds": array length 0 is less than minItems 1`,
+			wantErr: `field "kinds" must have at least 1 item(s), got 0`,
 		},
 		{
 			name:    "maxItems violation",
 			args:    map[string]any{"mode": "fast", "kinds": []any{"fn", "type", "mod", "fn"}},
-			wantErr: `argument "kinds": array length 4 exceeds maxItems 3`,
+			wantErr: `field "kinds" must have at most 3 item(s), got 4`,
 		},
 		{
 			name:    "array item enum violation",
 			args:    map[string]any{"mode": "fast", "kinds": []any{"fn", "bad"}},
-			wantErr: `argument "kinds[1]": value bad is not one of the allowed enum values`,
+			wantErr: `field "kinds[1]" must be one of "fn", "type", "mod", got "bad"`,
 		},
 		{
 			name:    "nested missing required property",
 			args:    map[string]any{"mode": "fast", "filter": map[string]any{"depth": 2}},
-			wantErr: `argument "filter": missing required property "path"`,
+			wantErr: `filter: missing required field "path"`,
 		},
 		{
 			name:    "nested additionalProperties false",
 			args:    map[string]any{"mode": "fast", "filter": map[string]any{"path": "a", "unknown": true}},
-			wantErr: `argument "filter": unexpected property "unknown"`,
+			wantErr: `filter: unknown field "unknown" (allowed: depth, path)`,
 		},
 		{
 			name:    "nested numeric maximum violation",
 			args:    map[string]any{"mode": "fast", "filter": map[string]any{"path": "a", "depth": 11}},
-			wantErr: `argument "filter.depth": value 11 exceeds maximum 10`,
+			wantErr: `field "filter.depth" must be <= 10, got 11`,
 		},
 		{
 			name:    "additionalProperties schema violation",
 			args:    map[string]any{"mode": "fast", "labels": map[string]any{"env": ""}},
-			wantErr: `argument "labels.env": string length 0 is less than minLength 1`,
+			wantErr: `field "labels.env" must be at least 1 character(s), got 0`,
 		},
 		{
 			name:    "boolean false subschema",
 			args:    map[string]any{"mode": "fast", "forbidden": "anything"},
-			wantErr: `argument "forbidden": value is disallowed by schema`,
+			wantErr: `field "forbidden" false schema`,
 		},
 	}
 
@@ -660,10 +673,10 @@ func TestValidateToolArgumentsRecursiveConstraints(t *testing.T) {
 		}
 	})
 
-	t.Run("depth cap stops recursion past 32 levels", func(t *testing.T) {
+	t.Run("deeply nested schema validates accurately", func(t *testing.T) {
 		deepSchema := map[string]any{"type": "string"}
-		deepVal := any(123) // intentionally wrong type at depth > 32
-		for range maxSchemaDepth + 3 {
+		deepVal := any(123) // wrong type at depth 35
+		for range 35 {
 			deepSchema = map[string]any{
 				"type":       "object",
 				"properties": map[string]any{"n": deepSchema},
@@ -674,8 +687,8 @@ func TestValidateToolArgumentsRecursiveConstraints(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := ValidateToolArguments(raw, deepVal.(map[string]any)); err != nil {
-			t.Fatalf("expected validation to stop past depth %d, got error: %v", maxSchemaDepth, err)
+		if err := ValidateToolArguments(raw, deepVal.(map[string]any)); err == nil {
+			t.Fatal("expected deep type violation to be rejected by jsonschema/v6, got nil")
 		}
 	})
 }

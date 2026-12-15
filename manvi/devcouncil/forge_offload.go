@@ -2,10 +2,12 @@ package devcouncil
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 )
 
 // forgeRouteFallbackCode matches forge-route's ExitLocalFallback (78):
@@ -13,6 +15,15 @@ import (
 // command, Forge Severe/unreachable/Windows) so Manvi runs the command
 // locally inside its own containment.
 const forgeRouteFallbackCode = 78
+
+// defaultForgeOffloadTimeout is the default deadline for commands offloaded to
+// Forge, matching forge-sched's light-class runtime and decoupled from the
+// 5-minute local execution timeout.
+const defaultForgeOffloadTimeout = 45 * time.Minute
+
+// maxForgeOffloadTimeout caps any configured offload deadline so a typo cannot
+// leave an agent-authored command running unattended for days.
+const maxForgeOffloadTimeout = 4 * time.Hour
 
 // forgeRouteEnvAllowlist are non-secret configuration variables passed to
 // forge-route on top of sanitizedEnv. Operator credentials and API keys are
@@ -80,6 +91,66 @@ func (r *Registry) resolveForgeRouteBin() string {
 	return bin
 }
 
+// forgeOffloadTimeout returns the active deadline for commands offloaded via
+// forge-route: Deps.ForgeOffloadTimeout if positive, else
+// MANVI_FORGE_OFFLOAD_TIMEOUT, else 45 minutes. A set but unparseable or
+// non-positive MANVI_FORGE_OFFLOAD_TIMEOUT is an error, never a silent
+// fallback to the default. Any value above 4 hours is capped to 4 hours.
+func (r *Registry) forgeOffloadTimeout() (time.Duration, error) {
+	if r.deps.ForgeOffloadTimeout > 0 {
+		return min(r.deps.ForgeOffloadTimeout, maxForgeOffloadTimeout), nil
+	}
+	raw := strings.TrimSpace(os.Getenv("MANVI_FORGE_OFFLOAD_TIMEOUT"))
+	if raw == "" {
+		return defaultForgeOffloadTimeout, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("MANVI_FORGE_OFFLOAD_TIMEOUT=%q is not a duration such as 45m: %w", raw, err)
+	}
+	if d <= 0 {
+		return 0, fmt.Errorf("MANVI_FORGE_OFFLOAD_TIMEOUT=%q must be a positive duration", raw)
+	}
+	return min(d, maxForgeOffloadTimeout), nil
+}
+
+// willOffload reports whether this command would be handed to forge-route:
+// it looks like a heavy build or test and offload is enabled with a usable
+// binary. It lets execCommand validate offload-only settings before anything
+// runs, without tripping on them for commands that stay local.
+func (r *Registry) willOffload(command string) bool {
+	return looksOffloadableCommand(command) && r.resolveForgeRouteBin() != ""
+}
+
+// forgeSSHAgentEnabled reports the second, separate opt-in for forwarding
+// SSH_AUTH_SOCK to forge-route. MANVI_FORGE_OFFLOAD alone never forwards it.
+func forgeSSHAgentEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("MANVI_FORGE_OFFLOAD_SSH_AGENT"))) {
+	case "1", "true", "on", "yes":
+		return true
+	}
+	return false
+}
+
+// validSSHAuthSock returns SSH_AUTH_SOCK when it names an existing Unix domain
+// socket, owned by the current user, at an absolute path outside dir (the
+// agent-writable repository root), or "" otherwise. It is forwarded exclusively to forge-route so ssh-agent
+// keys work without exposing SSH_AUTH_SOCK to local agent-authored commands.
+func validSSHAuthSock(dir string) string {
+	sock, ok := os.LookupEnv("SSH_AUTH_SOCK")
+	if !ok || sock == "" || !filepath.IsAbs(sock) {
+		return ""
+	}
+	if dir != "" && pathWithin(dir, sock) {
+		return ""
+	}
+	info, err := os.Stat(sock)
+	if err != nil || info.Mode()&os.ModeSocket == 0 || !ownedByCurrentUser(info) {
+		return ""
+	}
+	return sock
+}
+
 func forgeRouteEnv(dir string) []string {
 	return forgeRouteEnvFor(dir, macLeaseBrokerEnvActive(), "")
 }
@@ -100,6 +171,12 @@ func forgeRouteEnvFor(dir string, hostBrokerActive bool, brokerSock string) []st
 			"FORGE_MAC_LEASE_SOCK="+brokerSock,
 			"MANVI_LEASE_SOCK="+brokerSock,
 		)
+	}
+	if !forgeSSHAgentEnabled() {
+		return env
+	}
+	if sock := validSSHAuthSock(dir); sock != "" {
+		env = append(env, "SSH_AUTH_SOCK="+sock)
 	}
 	return env
 }

@@ -78,14 +78,19 @@ type Deps struct {
 	// absolute and outside Root. Otherwise the command runs locally under
 	// containment.
 	ForgeRouteBin string
+	// ForgeOffloadTimeout overrides the deadline for commands offloaded via
+	// forge-route. When zero or negative, execCommand reads
+	// MANVI_FORGE_OFFLOAD_TIMEOUT and falls back to 45 minutes. Local
+	// non-offloaded commands keep the 5-minute local timeout.
+	ForgeOffloadTimeout time.Duration
 	// LeaseBrokerSock overrides the Unix socket path of the Mac host build-slot
 	// lease broker (speaking forge-sched's internal/lease v1 protocol). When
 	// empty, Manvi checks MANVI_LEASE_SOCK then FORGE_MAC_LEASE_SOCK. When
 	// active, execCommand and runVerifyCommand acquire PID-bound leases outside
 	// containedShellArgv and stop prepending WAYLODE_LEASE_BIN to child PATH.
 	LeaseBrokerSock string
-	Store         *store.Client
-	Gate          *gate.Gate
+	Store           *store.Client
+	Gate            *gate.Gate
 	// Root is the repository the tools read and write inside.
 	Root string
 	// LeaseTTL is how long a checkout lasts before it must be renewed.
