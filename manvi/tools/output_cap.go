@@ -1,7 +1,10 @@
 package tools
 
 import (
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"fmt"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -109,11 +112,28 @@ func clipUTF8Bytes(s string, maxBytes int) string {
 	return s[:i]
 }
 
+// toolTruncationHint returns an actionable narrowing hint for toolName when its
+// output is truncated by PostExecute.
+func toolTruncationHint(toolName string) string {
+	switch toolName {
+	case "devcouncil_read_file":
+		return "use offset and limit or devcouncil_grep to inspect omitted sections"
+	case "devcouncil_grep":
+		return "narrow with a more specific pattern, restrict path, or lower max_results"
+	case "devcouncil_find_files":
+		return "narrow with a more specific pattern, restrict path, or lower max_results"
+	case "devcouncil_list_dir":
+		return "restrict path to a subdirectory or set recursive=false"
+	default:
+		return ""
+	}
+}
+
 // outputCapMarker builds the PostExecute omission notice for toolName.
 func outputCapMarker(toolName string) func(omittedLines, omittedBytes int) string {
 	hint := ""
-	if toolName == "devcouncil_read_file" {
-		hint = "; use offset and limit or devcouncil_grep to inspect omitted sections"
+	if h := toolTruncationHint(toolName); h != "" {
+		hint = "; " + h
 	}
 	return func(omittedLines, omittedBytes int) string {
 		if omittedLines > 0 {
@@ -125,12 +145,271 @@ func outputCapMarker(toolName string) func(omittedLines, omittedBytes int) strin
 	}
 }
 
-// capTextToBytes truncates text to fit within maxBytes using TruncateHeadTail,
-// falling back to a compact marker or UTF-8 clip when maxBytes is too small for
-// the full notice.
+// protectedJSONKeys are completeness and metadata keys that JSON-aware output
+// capping never drops or shrinks in favor of keeping extra data items.
+var protectedJSONKeys = map[string]bool{
+	"truncated":              true,
+	"withheld":               true,
+	"skipped":                true,
+	"note":                   true,
+	"degraded":               true,
+	"searched_nothing":       true,
+	"candidates_truncated":   true,
+	"limit":                  true,
+	"count":                  true,
+	"files_searched":         true,
+	"files_listed":           true,
+	"files_considered":       true,
+	"ignore_rules_applied":   true,
+	"pattern":                true,
+	"path":                   true,
+	"output_truncated":       true,
+	"output_omitted_items":   true,
+	"output_omitted_bytes":   true,
+	"output_truncation_hint": true,
+	// devcouncil_code / devcouncil_code_extended / navigation envelopes: the
+	// statement that an answer is partial, and why, outranks its rows.
+	"answer_is_partial":    true,
+	"completeness":         true,
+	"stale":                true,
+	"index_notice":         true,
+	"index_generation":     true,
+	"kind":                 true,
+	"walk_incomplete":      true,
+	"coverage_gap":         true,
+	"unrecorded_sites":     true,
+	"unresolved_namesakes": true,
+	"shared_envelope":      true,
+}
+
+type jsonShrinkField struct {
+	key        string
+	origBytes  int
+	isArray    bool
+	elems      []jsontext.Value
+	elemPrefix []int // elemPrefix[i] is total bytes of elems[:i]
+	strVal     string
+	shrunk     bool
+}
+
+func marshalJSONWithCapMeta(obj map[string]jsontext.Value, omittedItems, omittedBytes int, hintRaw jsontext.Value) ([]byte, error) {
+	obj["output_truncated"] = jsontext.Value("true")
+	if omittedItems > 0 {
+		obj["output_omitted_items"] = jsontext.Value(strconv.Itoa(omittedItems))
+	} else {
+		delete(obj, "output_omitted_items")
+	}
+	if omittedBytes > 0 {
+		obj["output_omitted_bytes"] = jsontext.Value(strconv.Itoa(omittedBytes))
+	} else {
+		delete(obj, "output_omitted_bytes")
+	}
+	if len(hintRaw) > 0 {
+		obj["output_truncation_hint"] = hintRaw
+	}
+	// Deterministic: map keys in sorted order, so the same oversized answer
+	// always caps to the same bytes. encoding/json/v2 does not HTML-escape, so
+	// `&&`, `<-` and `<T>` in code excerpts keep their bytes instead of growing
+	// to \u0026-style escapes that spend the budget the cap is protecting.
+	return json.Marshal(obj, json.Deterministic(true))
+}
+
+// capJSONObjectToBytes shrinks an oversized JSON object payload to at most
+// maxBytes by trimming the largest non-protected array or string fields on
+// whole-item / valid UTF-8 rune boundaries while preserving all scalar and
+// completeness metadata fields intact.
+//
+// It returns ("", false) when text is not a JSON object, has no shrinkable
+// fields, or maxBytes is too small to fit the metadata envelope, allowing the
+// caller to fall back to TruncateHeadTail / clipUTF8Bytes.
+func capJSONObjectToBytes(toolName, text string, maxBytes int) (string, bool) {
+	trimmed := strings.TrimSpace(text)
+	if len(trimmed) < 2 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
+		return "", false
+	}
+	compact := jsontext.Value(trimmed)
+	if err := compact.Compact(); err != nil {
+		return "", false
+	}
+	if len(compact) <= maxBytes {
+		return string(compact), true
+	}
+
+	var obj map[string]jsontext.Value
+	if err := json.Unmarshal(compact, &obj); err != nil || len(obj) == 0 {
+		return "", false
+	}
+
+	var fields []*jsonShrinkField
+	for k, raw := range obj {
+		if protectedJSONKeys[k] || len(raw) == 0 {
+			continue
+		}
+		switch raw[0] {
+		case '[':
+			var elems []jsontext.Value
+			if err := json.Unmarshal(raw, &elems); err != nil || len(elems) == 0 {
+				continue
+			}
+			prefix := make([]int, len(elems)+1)
+			for i, el := range elems {
+				prefix[i+1] = prefix[i] + len(el)
+			}
+			fields = append(fields, &jsonShrinkField{
+				key:        k,
+				origBytes:  len(raw),
+				isArray:    true,
+				elems:      elems,
+				elemPrefix: prefix,
+			})
+		case '"':
+			var s string
+			if err := json.Unmarshal(raw, &s); err != nil || len(s) == 0 {
+				continue
+			}
+			fields = append(fields, &jsonShrinkField{
+				key:       k,
+				origBytes: len(raw),
+				strVal:    s,
+			})
+		}
+	}
+	if len(fields) == 0 {
+		return "", false
+	}
+
+	var hintRaw jsontext.Value
+	if hint := toolTruncationHint(toolName); hint != "" {
+		b, err := json.Marshal(hint)
+		if err != nil {
+			return "", false
+		}
+		hintRaw = b
+	}
+
+	// Verify the minimal metadata envelope fits before mutating obj. If even
+	// emptying every shrinkable field exceeds maxBytes, let the caller fall back.
+	minObj := make(map[string]jsontext.Value, len(obj)+4)
+	for k, v := range obj {
+		minObj[k] = v
+	}
+	maxOmittedItems := 0
+	maxOmittedBytes := 0
+	for _, f := range fields {
+		if f.isArray {
+			minObj[f.key] = jsontext.Value("[]")
+			maxOmittedItems += len(f.elems)
+			maxOmittedBytes += f.elemPrefix[len(f.elems)]
+		} else {
+			minObj[f.key] = jsontext.Value(`""`)
+			maxOmittedBytes += len(f.strVal)
+		}
+	}
+	if minOut, err := marshalJSONWithCapMeta(minObj, maxOmittedItems, maxOmittedBytes, hintRaw); err != nil || len(minOut) > maxBytes {
+		return "", false
+	}
+
+	omittedItems := 0
+	omittedBytes := 0
+	for {
+		var target *jsonShrinkField
+		for _, f := range fields {
+			if f.shrunk {
+				continue
+			}
+			if target == nil || f.origBytes > target.origBytes || (f.origBytes == target.origBytes && f.key < target.key) {
+				target = f
+			}
+		}
+		if target == nil {
+			return "", false
+		}
+
+		if target.isArray {
+			n := len(target.elems)
+			totalElemBytes := target.elemPrefix[n]
+			emptyItems := omittedItems + n
+			emptyBytes := omittedBytes + totalElemBytes
+			obj[target.key] = jsontext.Value("[]")
+			out, err := marshalJSONWithCapMeta(obj, emptyItems, emptyBytes, hintRaw)
+			if err != nil {
+				return "", false
+			}
+			if len(out) > maxBytes {
+				omittedItems = emptyItems
+				omittedBytes = emptyBytes
+				target.shrunk = true
+				continue
+			}
+
+			bestOut := out
+			lo, hi := 0, n-1
+			for lo < hi {
+				mid := lo + (hi-lo+1)/2
+				arrRaw, err := json.Marshal(target.elems[:mid])
+				if err != nil {
+					hi = mid - 1
+					continue
+				}
+				obj[target.key] = arrRaw
+				candItems := omittedItems + (n - mid)
+				candBytes := omittedBytes + (totalElemBytes - target.elemPrefix[mid])
+				candOut, err := marshalJSONWithCapMeta(obj, candItems, candBytes, hintRaw)
+				if err == nil && len(candOut) <= maxBytes {
+					lo = mid
+					bestOut = candOut
+				} else {
+					hi = mid - 1
+				}
+			}
+			return string(bestOut), true
+		}
+
+		emptyBytes := omittedBytes + len(target.strVal)
+		obj[target.key] = jsontext.Value(`""`)
+		out, err := marshalJSONWithCapMeta(obj, omittedItems, emptyBytes, hintRaw)
+		if err != nil {
+			return "", false
+		}
+		if len(out) > maxBytes {
+			omittedBytes = emptyBytes
+			target.shrunk = true
+			continue
+		}
+
+		bestOut := out
+		lo, hi := 0, len(target.strVal)-1
+		for lo < hi {
+			mid := lo + (hi-lo+1)/2
+			prefix := clipUTF8Bytes(target.strVal, mid)
+			strRaw, err := json.Marshal(prefix)
+			if err != nil {
+				hi = mid - 1
+				continue
+			}
+			obj[target.key] = strRaw
+			candBytes := omittedBytes + (len(target.strVal) - len(prefix))
+			candOut, err := marshalJSONWithCapMeta(obj, omittedItems, candBytes, hintRaw)
+			if err == nil && len(candOut) <= maxBytes {
+				lo = mid
+				bestOut = candOut
+			} else {
+				hi = mid - 1
+			}
+		}
+		return string(bestOut), true
+	}
+}
+
+// capTextToBytes truncates text to fit within maxBytes, preferring JSON-aware
+// trimming for JSON objects before falling back to TruncateHeadTail, a compact
+// marker, or UTF-8 clipping when maxBytes is too small for the full notice.
 func capTextToBytes(toolName, text string, maxBytes int) (string, bool) {
 	if maxBytes <= 0 || len(text) <= maxBytes {
 		return text, false
+	}
+	if out, truncated := capJSONObjectToBytes(toolName, text, maxBytes); truncated && len(out) <= maxBytes {
+		return out, true
 	}
 	if out, truncated := TruncateHeadTail(text, maxBytes, outputCapMarker(toolName)); truncated && len(out) <= maxBytes {
 		return out, true

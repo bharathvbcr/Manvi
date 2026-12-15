@@ -30,6 +30,8 @@
     "check-mermaid": "./scripts/check-mermaid.mjs"
   },
   "scripts": {
+    "gen:benchmark-docs": "node scripts/gen-benchmark-docs.mjs",
+    "check:benchmark-docs": "node scripts/gen-benchmark-docs.mjs --check",
     "check:docs-a11y": "node scripts/check-docs-a11y.mjs",
     "check:mermaid": "node scripts/check-mermaid.mjs",
     "check:research-ledger": "node scripts/check-research-ledger.mjs",

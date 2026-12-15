@@ -25,6 +25,19 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
 
+# footprint_gate runs scripts/check-footprint-perf.sh. Exit 3 means nothing failed
+# but no measured ceiling exists for this target, so the check did not run: that
+# is said out loud and is not a failure, and it is never reported as a pass.
+footprint_gate() {
+  local rc=0
+  bash scripts/check-footprint-perf.sh "$@" || rc=$?
+  if (( rc == 3 )); then
+    printf 'release-build: footprint gate NOT COVERED for %s/%s (no measured ceiling in scripts/footprint-budgets.env)\n' "$goos" "$goarch" >&2
+    return 0
+  fi
+  return "$rc"
+}
+
 event="${EVENT_NAME:-}"
 if [[ "$event" == "workflow_dispatch" ]]; then
   version="${INPUT_TAG:-}"
@@ -137,6 +150,7 @@ else
   # artifact. darwin/amd64 runs under Rosetta on an arm64 runner.
   "dist/${out}" gusset-check
 fi
+footprint_gate --binary "dist/${out}" --kind manvi-release --os "$goos" --arch "$goarch" --skip-bench
 
 case "${goos}/${goarch}" in
   linux/amd64) desktop_triple=x86_64-unknown-linux-musl ;;
@@ -167,6 +181,7 @@ if [[ "$goos" == darwin ]]; then
   fi
 fi
 "dist/${desktop_out}" probe >/dev/null
+footprint_gate --binary "dist/${desktop_out}" --kind desktop --os "$goos" --arch "$goarch" --skip-startup --skip-bench
 
 # anthropic-account is pure Go and does not link the Gusset Rust engine.
 account_out="anthropic-account-${version}-${goos}-${goarch}"
@@ -195,6 +210,7 @@ if [[ "$goos" == darwin ]]; then
   fi
 fi
 "dist/${account_out}" version >/dev/null
+footprint_gate --binary "dist/${account_out}" --kind account --os "$goos" --arch "$goarch" --skip-startup --skip-bench
 
 if [[ -n "${GITHUB_ENV:-}" ]]; then
   printf 'artifact=%s\n' "$out" >> "$GITHUB_ENV"
