@@ -310,9 +310,14 @@ with tempfile.TemporaryDirectory() as tmp:
     )
     check("smoke suite runs 3 tasks x 3 repeats = 9 trials",
           len(smoke_res["results"]) == 9)
-    check("smoke suite resolves 6/9 (2 solved, 1 exit-2 step_ceiling per repeat)",
+    check("mock-CLI plumbing check: the scripted mock resolves 6/9 by construction "
+          "(2 solved, 1 exit-2 step_ceiling per repeat); not a score",
           smoke_res["n_resolved"] == 6 and smoke_res["n_unresolved"] == 3,
           str((smoke_res["n_resolved"], smoke_res["n_unresolved"])))
+    check("smoke results are labelled as a scripted-mock plumbing check",
+          smoke_res.get("manvi_binary") == "scripted-mock"
+          and smoke_res.get("plumbing_check") is True,
+          str((smoke_res.get("manvi_binary"), smoke_res.get("plumbing_check"))))
     exit2_trials = [t for t in smoke_res["results"] if t["exit_code"] == 2]
     check("smoke suite records non-zero exit code 2 cleanly",
           len(exit2_trials) == 3

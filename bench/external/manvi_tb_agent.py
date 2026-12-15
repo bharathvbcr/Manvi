@@ -683,6 +683,10 @@ def run_smoke_suite(
         else:
             raise FileNotFoundError("manvi binary not found on PATH and mock disabled")
 
+    # Which binary ran is part of the result: with no --manvi-bin the suite
+    # runs a scripted mock CLI that answers from the prompt text, so its
+    # resolved count measures the adapter/importer plumbing, never a model.
+    manvi_binary = "scripted-mock" if tmp_mock_dir is not None else str(resolved_bin)
     trials: List[Dict[str, Any]] = []
     run_id = datetime.now(timezone.utc).strftime("%Y-%m-%d__%H-%M-%S")
     try:
@@ -776,6 +780,8 @@ def run_smoke_suite(
         "model_name": model_name,
         "n_resolved": n_resolved,
         "n_unresolved": len(trials) - n_resolved,
+        "manvi_binary": manvi_binary,
+        "plumbing_check": manvi_binary == "scripted-mock",
         "accuracy": (n_resolved / len(trials)) if trials else 0.0,
         "results": trials,
     }
@@ -829,9 +835,11 @@ def main() -> None:
         timeout_s=args.timeout,
         use_mock_when_missing=not bool(args.manvi_bin),
     )
+    label = (" -- scripted mock manvi CLI: a plumbing check of the adapter "
+             "and importer, not a score" if res["plumbing_check"] else "")
     print(
         f"smoke complete: {res['n_resolved']}/{len(res['results'])} resolved "
-        f"(split={res['dataset_version']}, out={args.out})"
+        f"(split={res['dataset_version']}, out={args.out}){label}"
     )
 
 

@@ -12,7 +12,9 @@ This directory integrates **MANVI** into **Terminal-Bench** (`terminal-bench==0.
 ### 1. Offline End-to-End Smoke Verification
 
 ```bash
-# Run the pinned 3-task smoke subset (tb-smoke-v1)
+# Run the pinned 3-task smoke subset (tb-smoke-v1). Without --manvi-bin this runs
+# a scripted mock manvi CLI: its resolved count (6/9 by construction) is a
+# mock-endpoint plumbing check of the adapter and importer, not a score.
 python3 bench/external/manvi_tb_agent.py --smoke --out /tmp/tb-smoke-manvi --repeats 3
 
 # Import into bench/results (or a temporary MH_RESULTS directory)

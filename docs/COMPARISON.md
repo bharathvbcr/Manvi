@@ -124,7 +124,9 @@ To support vendor-fair, externally verifiable head-to-head comparisons against C
 #### Reproducing the Offline Smoke Pipeline
 
 ```bash
-# 1. Execute the pinned 3-task smoke subset (tb-smoke-v1) through the Manvi adapter
+# 1. Execute the pinned 3-task smoke subset (tb-smoke-v1) through the Manvi adapter.
+#    Without --manvi-bin this runs a scripted mock manvi CLI: its resolved count
+#    is a plumbing check of the adapter and importer, not a score.
 python3 bench/external/manvi_tb_agent.py --smoke --out /tmp/tb-smoke-manvi --repeats 3
 
 # 2. Import Manvi and external-agent Terminal-Bench outputs
@@ -170,7 +172,7 @@ python3 bench/compare.py --tag tb-core-0.1.1 --reference-config manvi
 
 #### Verified Smoke Status & Protocol Boundaries
 
-- **Verified locally (`bench/test_external.py`)**: End-to-end smoke execution on `tb-smoke-v1` (3 tasks × 3 repeats = 9 trials; 6/9 resolved, 3/9 cleanly recorded as `exit_code=2` / `step_ceiling`), deterministic import into `summary.json`, and paired delta + protocol-drift computation via `bench/compare.py --reference-config manvi`. Full leaderboard numbers against Claude Code, Aider, and OpenHands on `terminal-bench-core==0.1.1` are intentionally not fabricated in-repo and must be produced by running the commands above against matching live endpoints.
+- **Verified locally (`bench/test_external.py`), as a plumbing check only**: End-to-end smoke execution on `tb-smoke-v1` against a scripted mock `manvi` CLI with no model behind it (3 tasks × 3 repeats = 9 trials; the mock resolves 6/9 by construction and exits 2 / `step_ceiling` on the other 3 — a mock-endpoint plumbing check of the adapter and importer, not a score), deterministic import into `summary.json`, and paired delta + protocol-drift computation via `bench/compare.py --reference-config manvi`. Full leaderboard numbers against Claude Code, Aider, and OpenHands on `terminal-bench-core==0.1.1` are intentionally not fabricated in-repo and must be produced by running the commands above against matching live endpoints.
 - **Containment boundary**: Container-based external suites (Docker/Terminal-Bench) do not replicate Manvi's host-level `bwrap` or `sandbox-exec` containment (`bench/mh/tools.py`).
 - **GPU residency boundary**: External suites do not enforce `bench/run.py`'s single-resident-GPU memory check for local models.
 - **Parity & isolation guards**: `bench/mh/pool.py` automatically flags mismatches in `external_suite`, `external_suite_version`, `external_split_id`, `env_api_provider`, and `env_api_endpoint`, and `bench/import_external.py` refuses mixed splits, malformed verdicts, or task IDs colliding with the 19 local tasks in `bench/tasks/`.
