@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 )
 
 // forgeRouteFallbackCode matches forge-route's ExitLocalFallback (78):
@@ -13,6 +14,11 @@ import (
 // command, Forge Severe/unreachable/Windows) so Manvi runs the command
 // locally inside its own containment.
 const forgeRouteFallbackCode = 78
+
+// defaultForgeOffloadTimeout is the default deadline for commands offloaded to
+// Forge, matching forge-sched's light-class runtime and decoupled from the
+// 5-minute local execution timeout.
+const defaultForgeOffloadTimeout = 45 * time.Minute
 
 // forgeRouteEnvAllowlist are non-secret configuration variables passed to
 // forge-route on top of sanitizedEnv. Operator credentials and API keys are
@@ -78,12 +84,49 @@ func (r *Registry) resolveForgeRouteBin() string {
 	return bin
 }
 
+// forgeOffloadTimeout returns the active deadline for commands offloaded via
+// forge-route: Deps.ForgeOffloadTimeout if positive, else
+// MANVI_FORGE_OFFLOAD_TIMEOUT if a valid positive duration, else 45 minutes.
+func (r *Registry) forgeOffloadTimeout() time.Duration {
+	if r.deps.ForgeOffloadTimeout > 0 {
+		return r.deps.ForgeOffloadTimeout
+	}
+	if raw := strings.TrimSpace(os.Getenv("MANVI_FORGE_OFFLOAD_TIMEOUT")); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+			return d
+		}
+	}
+	return defaultForgeOffloadTimeout
+}
+
+// validSSHAuthSock returns SSH_AUTH_SOCK when it names an existing Unix domain
+// socket at an absolute path outside dir (the agent-writable repository root),
+// or "" otherwise. It is forwarded exclusively to forge-route so ssh-agent
+// keys work without exposing SSH_AUTH_SOCK to local agent-authored commands.
+func validSSHAuthSock(dir string) string {
+	sock, ok := os.LookupEnv("SSH_AUTH_SOCK")
+	if !ok || sock == "" || !filepath.IsAbs(sock) {
+		return ""
+	}
+	if dir != "" && pathWithin(dir, sock) {
+		return ""
+	}
+	info, err := os.Stat(sock)
+	if err != nil || info.Mode()&os.ModeSocket == 0 {
+		return ""
+	}
+	return sock
+}
+
 func forgeRouteEnv(dir string) []string {
 	env := sanitizedEnv(dir)
 	for _, name := range forgeRouteEnvAllowlist {
 		if value, ok := os.LookupEnv(name); ok {
 			env = append(env, name+"="+value)
 		}
+	}
+	if sock := validSSHAuthSock(dir); sock != "" {
+		env = append(env, "SSH_AUTH_SOCK="+sock)
 	}
 	return env
 }
