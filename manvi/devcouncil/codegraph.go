@@ -94,7 +94,7 @@ func (r *Registry) codeExtendedTool() tools.Tool {
 				"Every answer says what it left out (truncated, walk_incomplete, unresolved namesakes, unrecorded_sites): "+
 				"an empty list on a truncated answer or non-zero unrecorded_sites is not 'read-only' or 'nothing exists'.",
 			`{"type":"object","properties":{`+
-				`"kind":{"type":"string","enum":["blast","suspects","skeleton","literals","doc_drift","routes","api_impact","cypher","preview","access","writers","clones","dead"]},`+
+				`"kind":{"type":"string","enum":`+extendedKindEnumJSON()+`},`+
 				`"query":{"type":"string","description":"symptom, symbol, field, file, literal, route, or Cypher query"},`+
 				`"targets":{"type":"array","items":{"type":"string"},"description":"files or symbols (doc_drift)"},`+
 				`"since":{"type":"string","description":"base revision for blast or suspects"},`+
@@ -123,11 +123,11 @@ func (r *Registry) codeExtendedQuery(ctx context.Context, call tools.Call) tools
 	if err := decode(call, &args); err != nil {
 		return tools.Errorf("bad arguments: %v", err)
 	}
-	if args.Kind == "dead" {
+	if args.Kind == codeDeadKind {
 		return r.codeDeadFor(ctx, args.IncludeExempt)
 	}
 	if !isExtendedCodeKind(args.Kind) {
-		return tools.Errorf("kind must be one of blast, suspects, skeleton, literals, doc_drift, routes, api_impact, cypher, preview, access, writers, clones, or dead; got %q", args.Kind)
+		return tools.Errorf("kind must be one of %s; got %q", joinKindsWithOr(extendedCodeToolKinds()), args.Kind)
 	}
 	return r.codeQuery(ctx, call)
 }
@@ -181,7 +181,7 @@ func (r *Registry) codeQuery(ctx context.Context, call tools.Call) tools.Result 
 	if strings.TrimSpace(args.Kind) == "" {
 		return tools.Errorf("kind is required")
 	}
-	if args.Kind == "dead" {
+	if args.Kind == codeDeadKind {
 		return r.codeDeadFor(ctx, args.IncludeExempt)
 	}
 	client, err := r.navigator()
@@ -417,6 +417,36 @@ var extendedCodeBounds = devmapext.Bounds{
 	MaxLimit:        devmapext.DefaultMaxLimit,
 	MaxTargets:      devmapext.DefaultMaxTargets,
 	MaxPreviewBytes: devmapext.DefaultMaxPreviewBytes,
+}
+
+// codeDeadKind is answered by codeDeadFor rather than the devmap CLI, so it
+// is not one of devmapext's kinds; devcouncil_code_extended lists it last.
+const codeDeadKind = "dead"
+
+// extendedCodeToolKinds is devcouncil_code_extended's kind enum: devmapext's
+// list, then dead. The schema and the refusal both read it, so a kind added
+// to devmapext is advertised without touching this file.
+func extendedCodeToolKinds() []string {
+	kinds := devmapext.ExtendedKinds()
+	out := make([]string, 0, len(kinds)+1)
+	for _, k := range kinds {
+		out = append(out, string(k))
+	}
+	return append(out, codeDeadKind)
+}
+
+// extendedKindEnumJSON renders the kind enum as a JSON array. The kinds are
+// fixed lower-case identifiers, so quoting each is the whole encoding.
+func extendedKindEnumJSON() string {
+	return `["` + strings.Join(extendedCodeToolKinds(), `","`) + `"]`
+}
+
+// joinKindsWithOr renders "a, b, or c".
+func joinKindsWithOr(kinds []string) string {
+	if len(kinds) < 2 {
+		return strings.Join(kinds, "")
+	}
+	return strings.Join(kinds[:len(kinds)-1], ", ") + ", or " + kinds[len(kinds)-1]
 }
 
 func isExtendedCodeKind(kind string) bool {

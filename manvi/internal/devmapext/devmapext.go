@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -108,17 +109,23 @@ func (b Bounds) withDefaults() Bounds {
 	return b
 }
 
+// extendedKinds is every extended DevMap operation executed via CLI, in the
+// order devcouncil_code_extended advertises them. It is the one list: the
+// tool's schema enum, its refusal text and IsExtendedKind all read it, so a
+// new kind is added here and nowhere else.
+var extendedKinds = []devmap.QueryKind{
+	QueryBlast, QuerySuspects, QuerySkeleton, QueryLiterals,
+	QueryDocDrift, QueryRoutes, QueryAPIImpact, QueryCypher, QueryPreview,
+	QueryAccess, QueryWriters, QueryClones,
+}
+
+// ExtendedKinds returns the extended DevMap operations, in advertised order.
+func ExtendedKinds() []devmap.QueryKind { return slices.Clone(extendedKinds) }
+
 // IsExtendedKind reports whether kind is one of the extended DevMap
 // operations executed via CLI.
 func IsExtendedKind(kind devmap.QueryKind) bool {
-	switch kind {
-	case QueryBlast, QuerySuspects, QuerySkeleton, QueryLiterals,
-		QueryDocDrift, QueryRoutes, QueryAPIImpact, QueryCypher, QueryPreview,
-		QueryAccess, QueryWriters, QueryClones:
-		return true
-	default:
-		return false
-	}
+	return slices.Contains(extendedKinds, kind)
 }
 
 func safeToken(name, value string, allowLeadingDash bool) (string, error) {
