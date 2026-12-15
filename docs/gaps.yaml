@@ -1,0 +1,101 @@
+# Canonical Manvi gap registry.
+# Validate and render docs/gaps.md with: node scripts/render-gaps.mjs
+schema_version: 1
+repository: bharathvbcr/Manvi
+freshness_days: 90
+gaps:
+  - id: MANVI-GAP-001
+    title: "Agent settlement merge decoding and outcome reporting drop unknown settlement kinds (TestOpenB31Settle*)"
+    status: open
+    owning_loop: agent-loop
+    evidence:
+      - manvi/agent/advb31settle_test.go:L15-L45
+      - manvi/cmd/manvi/advb31settle_test.go:L13-L30
+      - TestOpenB31SettleMergeDecodingKeepsUnknownKinds
+      - TestOpenB31SettleLoopReportsUnknownKindsOnTheOutcomeAndLog
+      - TestOpenB31SettleOutcomeNoticeNamesUnknownKinds
+    last_verified: "2026-12-15"
+    notes: "Known-open (ft-efcfd01a): three pinned regression tests skip unconditionally until agent/loop.go settlement handling lands."
+    verify_gaps:
+      - github.com/bharathvbcr/Manvi/manvi/agent.TestOpenB31SettleMergeDecodingKeepsUnknownKinds
+      - github.com/bharathvbcr/Manvi/manvi/agent.TestOpenB31SettleLoopReportsUnknownKindsOnTheOutcomeAndLog
+      - github.com/bharathvbcr/Manvi/manvi/cmd/manvi.TestOpenB31SettleOutcomeNoticeNamesUnknownKinds
+
+  - id: MANVI-GAP-002
+    title: "Legacy MCP time.Duration timeout field handling awaits owner decision (TestZadvW23TimeoutDuration*)"
+    status: parked
+    owning_loop: mcp-plane
+    evidence:
+      - manvi/mcp/zadv_w23_mcp_unix_test.go:L183-L215
+      - TestZadvW23TimeoutDurationIsInsideTheFingerprint
+      - TestZadvW23TimeoutDurationIsBoundedLikeTimeoutSeconds
+    last_verified: "2026-12-15"
+    notes: "Owner decision pending (ft-efcc471a) on whether to reinterpret, bound, or refuse the legacy time.Duration timeout field."
+    verify_gaps:
+      - github.com/bharathvbcr/Manvi/manvi/mcp.TestZadvW23TimeoutDurationIsInsideTheFingerprint
+      - github.com/bharathvbcr/Manvi/manvi/mcp.TestZadvW23TimeoutDurationIsBoundedLikeTimeoutSeconds
+
+  - id: MANVI-GAP-003
+    title: "doctor containment launcher probes and artifact-fs dangling-link diagnostics"
+    status: open
+    owning_loop: cli-doctor
+    evidence:
+      - manvi/cmd/manvi/doctor.go:L488-L600
+      - manvi/cmd/manvi/doctor_artifact_fs_test.go
+    last_verified: "2026-12-15"
+    notes: "Containment launcher availability checks and artifact-fs ancestor probing (including dangling-link UNDETERMINED handling tracked with issue #45) need follow-up coverage."
+
+  - id: MANVI-GAP-004
+    title: "treefile post-merge follow-ups: QuotePath collisions, cannotConfirm ErrRefused pass-through, nlink_other wrapping, and probe/Windows coverage"
+    status: open
+    owning_loop: storage-hardening
+    evidence:
+      - manvi/internal/treefile/treefile.go
+      - manvi/internal/treefile/probe.go
+      - manvi/internal/treefile/nlink_other.go
+      - manvi/internal/treefile/nlink_windows.go
+      - manvi/internal/treefile/publish_windows_test.go
+    last_verified: "2026-12-15"
+    github_issue: 45
+    notes: "Seven should-fix items from post-merge review of #40 tracked in issue #45."
+
+  - id: MANVI-GAP-005
+    title: "Managed codingagent real-binary qualification tests skip on hosted CI runners (ft-2550b25d)"
+    status: parked
+    owning_loop: codingagent-plane
+    evidence:
+      - scripts/verify-expected-gaps.json
+    last_verified: "2026-12-15"
+    notes: "Hosted CI images do not preinstall Codex, Agy, or native Claude Code binaries; live handshakes are qualified locally under ft-2550b25d."
+    verify_gaps:
+      - github.com/bharathvbcr/Manvi/manvi/codingagent.TestInstalledCodexHandshakeWithoutModelTurn
+      - github.com/bharathvbcr/Manvi/manvi/codingagent.TestInstalledCodexReadOnlyTurn
+      - github.com/bharathvbcr/Manvi/manvi/codingagent.TestAgyRealBinaryACPHandshakeAndCrossProcessResume
+      - github.com/bharathvbcr/Manvi/manvi/codingagent.TestRealClaudeBinaryStreamJSONHandshake
+
+  - id: MANVI-GAP-006
+    title: "In-process MCP Manager.RegisterServer collision test skips while method has no production caller"
+    status: parked
+    owning_loop: mcp-plane
+    evidence:
+      - manvi/mcp/zadv_w23_mcp_unix_test.go
+      - scripts/verify-expected-gaps.json
+    last_verified: "2026-12-15"
+    notes: "Unreachable in production today; re-enable if Manager.RegisterServer gains a live caller."
+    verify_gaps:
+      - github.com/bharathvbcr/Manvi/manvi/mcp.TestZadvW23AProgramRegistrationIsNotRefusedBecauseTheTreeDeclaredTheNameFirst
+
+  - id: MANVI-GAP-007
+    title: "Hosted CI gate degradations: live provider wire probes, Linux bwrap C6 fork denial, and dc-parity pin availability"
+    status: parked
+    owning_loop: verify-ci
+    evidence:
+      - verify.sh
+      - scripts/verify-expected-gaps.json
+    last_verified: "2026-12-15"
+    notes: "Expected NOT COVERED CI gates tracked in scripts/verify-expected-gaps.json until hosted runners provide seccomp bwrap fork denial, live provider credentials, or an updated dc-parity pin."
+    verify_gaps:
+      - "local — this gate makes no request. The harness reports:"
+      - "anthropic, gemini and xai are verified against scripted servers only."
+      - "bench/stress_test.py: C6 fork denial — the bwrap profile has no seccomp filter, so a Linux worker can fork (the macOS sandbox-exec profile denies it)"
+      - "dc-parity not available — cross-repo schema parity was not checked"

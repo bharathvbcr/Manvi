@@ -1466,6 +1466,15 @@ else
   notcovered 'node not on PATH — hardening ledger tag metadata was not checked'
 fi
 
+step "Docs — gap registry matches docs/gaps.md"
+if have node; then
+  node --test scripts/render-gaps.test.mjs scripts/gaps-sync.test.mjs || fail "gap registry unit tests failed"
+  node scripts/render-gaps.mjs --check || fail "docs/gaps.yaml or docs/gaps.md failed validation (run: node scripts/render-gaps.mjs)"
+  printf '    covered: docs/gaps.yaml passes schema, evidence, freshness, and verify-expected-gaps coverage checks and matches docs/gaps.md\n'
+else
+  notcovered 'node not on PATH — gap registry was not checked'
+fi
+
 # GitHub's dependency graph does not read bun.lock, so Dependabot raises no
 # alert for anything under mermaid or jsdom. bun audit reads the lockfile
 # itself — no install needed — against the GitHub advisory database.
