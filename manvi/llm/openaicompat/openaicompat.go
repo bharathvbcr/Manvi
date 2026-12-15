@@ -103,6 +103,10 @@ type Options struct {
 	// Request.NumCtx is positive. Off by default so hosted providers (xAI) and
 	// non-Ollama servers never receive Ollama-specific keys.
 	SendOllamaNumCtx bool
+	// DisableResponseFormat suppresses the wire response_format field even when
+	// Request.ResponseFormat is set. False by default so OpenAI-compatible
+	// servers that support structured JSON Schema outputs receive it.
+	DisableResponseFormat bool
 	// StallTimeout abandons a stream that stops producing bytes without
 	// ending. It bounds the gap between tokens, not the length of the stream,
 	// which is the only bound that works for a local model whose legitimate
@@ -425,6 +429,9 @@ type wireRequest struct {
 	// Populated only when Options.SendOllamaNumCtx is enabled and Request.NumCtx
 	// is positive, so non-Ollama servers never see the key.
 	Options *ollamaOptions `json:"options,omitempty"`
+	// ResponseFormat carries optional structured-output constraints (such as
+	// json_schema). Omitted when nil or disabled on Options.
+	ResponseFormat *llm.ResponseFormat `json:"response_format,omitempty"`
 }
 
 type ollamaOptions struct {
@@ -539,12 +546,34 @@ func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, erro
 	// on each response, for a call that yields an unclosed response. The body
 	// is respBody, owned and closed by the stream newStream returns.
 	respBody, err := a.client.PostStream(ctx, ChatCompletionsPath, body, preflight(wait, a.opts.Name)) //nolint:bodyclose // see above
+	if err != nil && body.ResponseFormat != nil && isResponseFormatRejection(err) {
+		// Some OpenAI-compatible local servers reject response_format with HTTP
+		// 400 or 422. Fall back once without response_format rather than
+		// failing immediately; if this also fails, surface the error clearly.
+		fallbackBody := *body
+		fallbackBody.ResponseFormat = nil
+		respBody, err = a.client.PostStream(ctx, ChatCompletionsPath, &fallbackBody, preflight(wait, a.opts.Name)) //nolint:bodyclose // see above
+	}
 	if err != nil {
 		return nil, err
 	}
 	return newStream(respBody, req.Model, req.Tools, a.opts, a.appliedMaxTokens(req)).
 		withCallIDPrefix(req.CallIDPrefix).
 		bindContext(ctx), nil
+}
+
+// isResponseFormatRejection reports whether err is a non-overflow HTTP 400 or
+// 422 client rejection, which local OpenAI-compatible servers emit when they
+// do not support response_format / json_schema.
+func isResponseFormatRejection(err error) bool {
+	var te *transport.Error
+	if !errors.As(err, &te) {
+		return false
+	}
+	if transport.HasContextLengthMarker(te.Body) {
+		return false
+	}
+	return te.Status == http.StatusBadRequest || te.Status == http.StatusUnprocessableEntity
 }
 
 func (a *Adapter) resolveToolMode(ctx context.Context, req llm.Request) ToolMode {
@@ -608,6 +637,9 @@ func (a *Adapter) buildRequestWithMode(req llm.Request, mode ToolMode) (*wireReq
 	}
 	if a.opts.SendOllamaNumCtx && req.NumCtx > 0 {
 		out.Options = &ollamaOptions{NumCtx: req.NumCtx}
+	}
+	if !a.opts.DisableResponseFormat && req.ResponseFormat != nil {
+		out.ResponseFormat = req.ResponseFormat
 	}
 	system := req.System
 	if mode == ToolModeTextFallback && len(req.Tools) > 0 {

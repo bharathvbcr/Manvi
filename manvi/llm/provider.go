@@ -22,6 +22,22 @@ type ToolSchema struct {
 	InputSchema json.RawMessage `json:"input_schema"`
 }
 
+// ResponseFormat constrains a model's output format (for example, OpenAI-style
+// Structured Outputs json_schema). Adapters that do not support structured
+// outputs ignore it; callers still parse and validate the returned text.
+type ResponseFormat struct {
+	Type       string          `json:"type"`
+	JSONSchema *JSONSchemaSpec `json:"json_schema,omitempty"`
+}
+
+// JSONSchemaSpec defines a JSON Schema for ResponseFormat type "json_schema".
+type JSONSchemaSpec struct {
+	Name        string          `json:"name"`
+	Description string          `json:"description,omitempty"`
+	Schema      json.RawMessage `json:"schema"`
+	Strict      bool            `json:"strict,omitempty"`
+}
+
 // Request is one model call, in neutral terms.
 type Request struct {
 	Model string `json:"model"`
@@ -83,6 +99,10 @@ type Request struct {
 	// control ignores it; the loop refuses a call outside the offered set
 	// either way.
 	NoToolCalls bool `json:"no_tool_calls,omitempty"`
+	// ResponseFormat optionally constrains the model's output format (such as
+	// JSON Schema structured outputs). Adapters that do not support it ignore
+	// it; callers must still parse and validate the returned text.
+	ResponseFormat *ResponseFormat `json:"response_format,omitempty"`
 }
 
 // Capability describes what a model can actually do, so an impossible request
