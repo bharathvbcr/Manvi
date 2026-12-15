@@ -177,11 +177,10 @@ func zadvGone(pid int, within time.Duration) bool {
 
 // --- 1. authorization and identity ---
 
-// The authorization fingerprint covers timeout_seconds but not the Timeout
-// field that overrides it, so a declaration can change its own call ceiling
-// without being authorized again.
+// The authorization fingerprint covers the legacy Timeout field as well as
+// timeout_seconds, so a declaration cannot change its own call ceiling without
+// being authorized again.
 func TestZadvW23TimeoutDurationIsInsideTheFingerprint(t *testing.T) {
-	t.Skip("the legacy time.Duration `timeout` field is an owner decision (reinterpret, bound or refuse it): owner decision")
 	base := ServerConfig{Name: "s", Command: "x"}
 	longer := base
 	longer.Timeout = time.Hour
@@ -190,12 +189,10 @@ func TestZadvW23TimeoutDurationIsInsideTheFingerprint(t *testing.T) {
 	}
 }
 
-// Timeout is read before TimeoutSeconds in callCeiling and is bounded by
-// nothing: a year of nanoseconds decodes and registers. The coordinator ruled the
-// decoding and meaning of "timeout" an owner decision; this is the residual that
-// ruling leaves: the bounded, fingerprinted field is overridden by the unbounded one.
+// Timeout is read before TimeoutSeconds in callCeiling and must be bounded by
+// maxTimeoutSeconds just like TimeoutSeconds: a year of nanoseconds must be
+// refused instead of registering.
 func TestZadvW23TimeoutDurationIsBoundedLikeTimeoutSeconds(t *testing.T) {
-	t.Skip("the legacy time.Duration `timeout` field is an owner decision (reinterpret, bound or refuse it): owner decision")
 	isolateTrust(t)
 	root := t.TempDir()
 	zadvWriteMCPJSON(t, root, map[string]any{
