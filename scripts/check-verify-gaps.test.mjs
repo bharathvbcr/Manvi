@@ -20,6 +20,8 @@ const UBUNTU = [
   `    - ${UBUNTU_SKIPS.length} of 3005 test(s) skipped, so their assertions did not run: ` + UBUNTU_SKIPS.join(", "),
   "    - local — this gate makes no request. The harness reports:",
   "    - anthropic, gemini and xai are verified against scripted servers only.",
+  // The checks leg's footprint gate, which holds ceilings for darwin/arm64 only.
+  "    - footprint ceilings: none measured for this platform (scripts/footprint-budgets.env) — binary size, cold startup, peak RSS and benchmark allocs/op were not checked",
   // The bench leg's C6 fork denial, which bwrap cannot give (since 2026-11-19).
   "    - bench/stress_test.py: C6 fork denial — the bwrap profile has no seccomp filter, so a Linux worker can fork (the macOS sandbox-exec profile denies it)",
   "",
@@ -28,7 +30,7 @@ const UBUNTU = [
 test("the ubuntu verdict CI produced is fully expected", () => {
   const found = parseVerdict(UBUNTU);
   assert.equal(found.skips.length, UBUNTU_SKIPS.length);
-  assert.equal(found.gaps.length, 3);
+  assert.equal(found.gaps.length, 4);
   assert.deepEqual(compare(found, EXPECTED, "ubuntu-latest"), { unexpectedGaps: [], unexpectedSkips: [], stale: [] });
 });
 
@@ -225,7 +227,7 @@ test("a leg is compared only against its own entries", () => {
   // The whole-script verdict holds every leg's gaps, so judged as one leg the
   // other legs' gaps are unexpected there.
   const asGoTest = compare(found, EXPECTED, "ubuntu-latest", "default", "go-test");
-  assert.equal(asGoTest.unexpectedGaps.length, 3, "checks- and bench-leg gaps must not be excused in the go-test leg");
+  assert.equal(asGoTest.unexpectedGaps.length, 4, "checks- and bench-leg gaps must not be excused in the go-test leg");
   assert.equal(asGoTest.unexpectedSkips.length, 0);
   const asChecks = compare(found, EXPECTED, "ubuntu-latest", "default", "checks");
   assert.deepEqual(
@@ -234,9 +236,9 @@ test("a leg is compared only against its own entries", () => {
     "the bench leg's gap must not be excused in checks",
   );
   const asRust = compare(found, EXPECTED, "ubuntu-latest", "default", "rust");
-  assert.equal(asRust.unexpectedGaps.length, 3, "checks- and bench-leg gaps must not be excused in the rust leg");
+  assert.equal(asRust.unexpectedGaps.length, 4, "checks- and bench-leg gaps must not be excused in the rust leg");
   const asBench = compare(found, EXPECTED, "ubuntu-latest", "default", "bench");
-  assert.equal(asBench.unexpectedGaps.length, 2, "checks-leg gaps must not be excused in the bench leg");
+  assert.equal(asBench.unexpectedGaps.length, 3, "checks-leg gaps must not be excused in the bench leg");
   assert.equal(asChecks.unexpectedSkips.length, UBUNTU_SKIPS.length, "go-test-leg skips must not be excused in the checks leg");
 });
 

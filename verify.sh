@@ -1702,10 +1702,15 @@ fi
 fp_status=0
 scripts/check-footprint-perf.sh --binary "$fp_bin" || fp_status=$?
 rm -rf "$fp_dir"
-if (( fp_status != 0 )); then
+if (( fp_status == 3 )); then
+  # Exit 3: nothing failed, but the budgets file holds no measured ceiling for
+  # this platform, so the checks did not run. Said as a gap, never as a pass.
+  notcovered 'footprint ceilings: none measured for this platform (scripts/footprint-budgets.env) — binary size, cold startup, peak RSS and benchmark allocs/op were not checked'
+elif (( fp_status != 0 )); then
   fail "footprint and benchmark gate failed (scripts/check-footprint-perf.sh)"
+else
+  printf '    covered: binary size, cold startup (min of 5), peak RSS, and core hot-path Go benchmark allocs/op within the measured ceilings\n'
 fi
-printf '    covered: binary size, cold startup (min of 5), peak RSS, and core hot-path Go benchmark allocs/op within budget\n'
 
 # The benchmark is the instrument the paper's numbers come from, and it was
 # outside every gate: `grep bench verify.sh` returned nothing. Its suites cover

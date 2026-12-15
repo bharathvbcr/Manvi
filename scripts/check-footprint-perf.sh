@@ -6,7 +6,7 @@
 #
 #   usage: check-footprint-perf.sh [options]
 #     --binary PATH         Binary to measure (required unless --bench-only)
-#     --kind KIND           Artifact kind: manvi (default), desktop, account
+#     --kind KIND           Artifact kind: manvi (default), manvi-release, desktop, account
 #     --os GOOS             Target OS (default: go env GOOS / uname)
 #     --arch GOARCH         Target arch (default: go env GOARCH / uname)
 #     --budgets PATH        Budgets env file (default: scripts/footprint-budgets.env)
@@ -16,6 +16,12 @@
 #     --skip-rss            Skip peak RSS check (automatic on --os windows)
 #     --skip-bench          Skip Go hot-path benchmarks
 #     --bench-only          Run only Go hot-path benchmarks
+#
+# A ceiling is enforced only for a platform whose budgets file carries one, and
+# the budgets file records the measured value and date beside every ceiling. A
+# check with no ceiling for the target platform is reported as NOT COVERED, never
+# as passed. Exit status: 0 = every check ran and passed, 1 = a check failed,
+# 2 = usage error, 3 = nothing failed but at least one check was NOT COVERED.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -37,7 +43,7 @@ usage() {
   cat >&2 <<'USAGE'
 usage: check-footprint-perf.sh [options]
   --binary PATH         Binary to measure (required unless --bench-only)
-  --kind KIND           Artifact kind: manvi (default), desktop, account
+  --kind KIND           Artifact kind: manvi (default), manvi-release, desktop, account
   --os GOOS             Target OS (default: detected)
   --arch GOARCH         Target arch (default: detected)
   --budgets PATH        Budgets env file (default: scripts/footprint-budgets.env)
@@ -99,9 +105,9 @@ if (( BENCH_ONLY == 0 )) && [[ -z "$BINARY" ]]; then
 fi
 
 case "$KIND" in
-  manvi|desktop|account) ;;
+  manvi|manvi-release|desktop|account) ;;
   *)
-    printf 'check-footprint-perf: unsupported --kind: %s (expected manvi, desktop, or account)\n' "$KIND" >&2
+    printf 'check-footprint-perf: unsupported --kind: %s (expected manvi, manvi-release, desktop, or account)\n' "$KIND" >&2
     exit 2 ;;
 esac
 
@@ -186,9 +192,17 @@ cleanup() {
 trap cleanup EXIT
 
 FAILURES=0
+NOT_COVERED=0
 record_fail() {
   printf 'FAIL: %s\n' "$1" >&2
   FAILURES=$(( FAILURES + 1 ))
+}
+# not_covered WHAT BUDGET_VAR: the budgets file holds no measured ceiling for
+# this platform, so the check did not run. It is named, not passed.
+not_covered() {
+  printf 'footprint: NOT COVERED: %s has no measured ceiling for %s/%s (%s); the check did not run\n' "$1" "$TARGET_OS" "$TARGET_ARCH" "$2"
+  printf '| %s | not measured | none (%s) | NOT COVERED |\n' "$1" "$2" >>"$SUMMARY_ROWS"
+  NOT_COVERED=$(( NOT_COVERED + 1 ))
 }
 
 # ------------------------------------------------------------------ 1. Binary size, startup, RSS
@@ -199,16 +213,15 @@ if (( BENCH_ONLY == 0 )); then
   fi
 
   case "$KIND" in
-    manvi)   size_var="MANVI_MAX_BYTES_${target_key}" ;;
+    manvi)         size_var="MANVI_MAX_BYTES_${target_key}" ;;
+    manvi-release) size_var="MANVI_RELEASE_MAX_BYTES_${target_key}" ;;
     desktop) size_var="MANVI_DESKTOP_MAX_BYTES_${target_key}" ;;
     account) size_var="ANTHROPIC_ACCOUNT_MAX_BYTES_${target_key}" ;;
   esac
   max_bytes="$(lookup_budget "$size_var")"
   if [[ -z "$max_bytes" ]]; then
-    printf 'check-footprint-perf: no binary size budget defined for %s (%s)\n' "$KIND" "$size_var" >&2
-    exit 2
-  fi
-
+    not_covered "${KIND} binary size" "$size_var"
+  else
   size_bytes="$("$PYTHON_BIN" -c 'import os, sys; print(os.path.getsize(sys.argv[1]))' "$BINARY")"
   size_mib="$("$PYTHON_BIN" -c 'import sys; print(f"{int(sys.argv[1]) / (1024*1024):.2f}")' "$size_bytes")"
   max_mib="$("$PYTHON_BIN" -c 'import sys; print(f"{int(sys.argv[1]) / (1024*1024):.2f}")' "$max_bytes")"
@@ -220,22 +233,30 @@ if (( BENCH_ONLY == 0 )); then
     printf 'footprint: %s binary size = %s B (%s MiB) <= %s B (%s MiB) [OK]\n' "$KIND" "$size_bytes" "$size_mib" "$max_bytes" "$max_mib"
     printf '| %s binary size | %s B (%s MiB) | <= %s B (%s MiB) | PASS |\n' "$KIND" "$size_bytes" "$size_mib" "$max_bytes" "$max_mib" >>"$SUMMARY_ROWS"
   fi
+  fi
 
   if (( SKIP_STARTUP == 0 )); then
-    startup_var="MANVI_MAX_STARTUP_MS_${target_key}"
+    case "$KIND" in
+      manvi-release) startup_var="MANVI_RELEASE_MAX_STARTUP_MS_${target_key}"; rss_var="MANVI_RELEASE_MAX_RSS_KIB_${target_key}" ;;
+      *)             startup_var="MANVI_MAX_STARTUP_MS_${target_key}"; rss_var="MANVI_MAX_RSS_KIB_${target_key}" ;;
+    esac
     max_startup_ms="$(lookup_budget "$startup_var")"
     if [[ -z "$max_startup_ms" ]]; then
-      printf 'check-footprint-perf: no startup latency budget defined for %s\n' "$startup_var" >&2
-      exit 2
+      not_covered "${KIND} cold startup" "$startup_var"
+      if (( SKIP_RSS == 0 )); then
+        not_covered "${KIND} peak RSS" "$rss_var"
+      fi
+      SKIP_STARTUP=1
     fi
+  fi
 
+  if (( SKIP_STARTUP == 0 )); then
     max_rss_kib=""
     if (( SKIP_RSS == 0 )); then
-      rss_var="MANVI_MAX_RSS_KIB_${target_key}"
       max_rss_kib="$(lookup_budget "$rss_var")"
       if [[ -z "$max_rss_kib" ]]; then
-        printf 'check-footprint-perf: no peak RSS budget defined for %s\n' "$rss_var" >&2
-        exit 2
+        not_covered "${KIND} peak RSS" "$rss_var"
+        SKIP_RSS=1
       fi
     fi
 
@@ -311,6 +332,15 @@ PY
 fi
 
 # ------------------------------------------------------------------ 2. Go hot-path benchmarks
+bench_budgets=""
+if (( SKIP_BENCH == 0 )); then
+  bench_budgets_var="BENCH_BUDGETS_${target_key}"
+  bench_budgets="$(lookup_budget "$bench_budgets_var")"
+  if [[ -z "$bench_budgets" ]]; then
+    not_covered "Go hot-path benchmarks (allocs/op)" "$bench_budgets_var"
+    SKIP_BENCH=1
+  fi
+fi
 if (( SKIP_BENCH == 0 )); then
   if [[ ! -d "$MODULE_DIR" ]]; then
     printf 'check-footprint-perf: Go module directory not found: %s\n' "$MODULE_DIR" >&2
@@ -318,7 +348,7 @@ if (( SKIP_BENCH == 0 )); then
   fi
 
   bench_status=0
-  "$PYTHON_BIN" - "$MODULE_DIR" "$BENCH_ROWS" "$BENCH_BUDGETS" <<'PY' || bench_status=$?
+  "$PYTHON_BIN" - "$MODULE_DIR" "$BENCH_ROWS" "$bench_budgets" <<'PY' || bench_status=$?
 import os, re, subprocess, sys
 
 module_dir = sys.argv[1]
@@ -433,4 +463,8 @@ fi
 if (( FAILURES > 0 )); then
   printf 'check-footprint-perf: %d gate check(s) failed\n' "$FAILURES" >&2
   exit 1
+fi
+if (( NOT_COVERED > 0 )); then
+  printf 'check-footprint-perf: NOT COVERED: %d check(s) had no measured ceiling for %s/%s and did not run\n' "$NOT_COVERED" "$TARGET_OS" "$TARGET_ARCH" >&2
+  exit 3
 fi
