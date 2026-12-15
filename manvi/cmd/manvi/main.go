@@ -225,6 +225,16 @@ func answerStatus(stdout, notes io.Writer, args []string) int {
 		err = nil
 	}
 
+	// `manvi sandbox` propagates the wrapped child's exact exit code without
+	// adding a `manvi:` diagnostic line on stderr.
+	var sbExit *sandboxExitError
+	if errors.As(err, &sbExit) {
+		if answer.Err() != nil {
+			return statusFor(outputStatus(nil, notes, nil, answer.Err()), notes)
+		}
+		return sbExit.code
+	}
+
 	// The backstop under every command's answer, and placed after the last of
 	// those writes — the usage text above is one of them. A command that knows
 	// which of its own writes was lost reports that itself and this rung stays
@@ -345,7 +355,7 @@ func run(out, notes io.Writer, args []string) error {
 	// answered here, before any of them runs, from their lines in the usage text.
 	if len(args) > 1 && helpRequested(args[1:]) {
 		switch args[0] {
-		case "run", "reflect", "serve", "acp", "use", "global", "flags":
+		case "run", "reflect", "serve", "acp", "use", "global", "flags", "sandbox":
 		case "tools":
 			// Its stdout is parsed by hosts, so anything but --json is refused
 			// with nothing written (TestAdvB25ToolsRefusesLookAlikeAndFormVariants);

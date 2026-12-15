@@ -396,6 +396,7 @@ type wireRequest struct {
 	Model         string        `json:"model"`
 	Messages      []wireMessage `json:"messages"`
 	Tools         []wireTool    `json:"tools,omitempty"`
+	ToolChoice    string        `json:"tool_choice,omitempty"`
 	Stream        bool          `json:"stream"`
 	StreamOptions *streamOpts   `json:"stream_options,omitempty"`
 	// Both spellings of the output cap are sent.
@@ -485,10 +486,11 @@ type wireCallFunc struct {
 }
 
 // UnmarshalJSON accepts function.arguments as either a JSON string (the
-// OpenAI specification) or a JSON object (emitted by some local servers),
-// normalizing objects into compact JSON text. Empty or null arguments decode
-// to "". Other JSON types fail decoding rather than silently producing invalid
-// tool arguments.
+// OpenAI specification) or any other valid JSON value (such as objects,
+// arrays, numbers, or booleans emitted by some local servers), normalizing
+// non-string values into compact JSON text so llm.SettleCall handles
+// malformed-call recovery for non-object arguments. Empty or null arguments
+// decode to "".
 func (f *wireCallFunc) UnmarshalJSON(data []byte) error {
 	var raw struct {
 		Name      string          `json:"name"`
@@ -506,15 +508,13 @@ func (f *wireCallFunc) UnmarshalJSON(data []byte) error {
 	switch trimmed[0] {
 	case '"':
 		return json.Unmarshal(trimmed, &f.Arguments)
-	case '{':
+	default:
 		var buf bytes.Buffer
 		if err := json.Compact(&buf, trimmed); err != nil {
 			return err
 		}
 		f.Arguments = buf.String()
 		return nil
-	default:
-		return fmt.Errorf("openaicompat: unsupported function.arguments JSON token %q", trimmed[0])
 	}
 }
 
@@ -542,7 +542,11 @@ func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, erro
 	if err != nil {
 		return nil, err
 	}
-	return newStream(respBody, req.Model, req.Tools, a.opts, a.appliedMaxTokens(req)).
+	streamTools := req.Tools
+	if req.NoToolCalls {
+		streamTools = nil
+	}
+	return newStream(respBody, req.Model, streamTools, a.opts, a.appliedMaxTokens(req)).
 		withCallIDPrefix(req.CallIDPrefix).
 		bindContext(ctx), nil
 }
@@ -610,7 +614,7 @@ func (a *Adapter) buildRequestWithMode(req llm.Request, mode ToolMode) (*wireReq
 		out.Options = &ollamaOptions{NumCtx: req.NumCtx}
 	}
 	system := req.System
-	if mode == ToolModeTextFallback && len(req.Tools) > 0 {
+	if mode == ToolModeTextFallback && !req.NoToolCalls && len(req.Tools) > 0 {
 		toolPrompt := formatFallbackToolsPrompt(req.Tools)
 		if system != "" {
 			system += "\n\n" + toolPrompt
@@ -652,6 +656,9 @@ func (a *Adapter) buildRequestWithMode(req llm.Request, mode ToolMode) (*wireReq
 				Type:     "function",
 				Function: wireFunction{Name: tool.Name, Description: tool.Description, Parameters: params},
 			})
+		}
+		if req.NoToolCalls && len(req.Tools) > 0 {
+			out.ToolChoice = "none"
 		}
 	}
 	return out, nil
