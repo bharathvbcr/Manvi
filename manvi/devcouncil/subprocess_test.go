@@ -391,3 +391,51 @@ func TestSetsidSleeperExitsWhenItsOwnerIsGone(t *testing.T) {
 	}
 	confirmedGone.Store(pid, true)
 }
+
+func TestRunProcChildPGIDHooksObserveDistinctPGIDAndReapGroup(t *testing.T) {
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "descendant.pid")
+
+	var mu sync.Mutex
+	var startedPGIDs, exitedPGIDs []int
+	ctx := WithChildPGIDHooks(context.Background(),
+		func(pgid int) {
+			mu.Lock()
+			startedPGIDs = append(startedPGIDs, pgid)
+			mu.Unlock()
+		},
+		func(pgid int) {
+			mu.Lock()
+			exitedPGIDs = append(exitedPGIDs, pgid)
+			mu.Unlock()
+		},
+	)
+
+	res := runProc(ctx, procSpec{
+		argv:        []string{"sh", "-c", "sleep 60 </dev/null >/dev/null 2>&1 & echo $! > " + pidFile + "; echo ok"},
+		dir:         dir,
+		env:         childenv.Inherit(),
+		timeout:     5 * time.Second,
+		stdoutLimit: 4096,
+		stderrLimit: 4096,
+	})
+	if res.err != nil {
+		t.Fatalf("runProc failed: %v", res.err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(startedPGIDs) != 1 || len(exitedPGIDs) != 1 {
+		t.Fatalf("got started=%v exited=%v, want 1 start and 1 exit", startedPGIDs, exitedPGIDs)
+	}
+	if startedPGIDs[0] <= 0 || startedPGIDs[0] == os.Getpid() {
+		t.Fatalf("child pgid = %d, want distinct positive pgid != self (%d)", startedPGIDs[0], os.Getpid())
+	}
+	if startedPGIDs[0] != exitedPGIDs[0] {
+		t.Fatalf("started pgid %d != exited pgid %d", startedPGIDs[0], exitedPGIDs[0])
+	}
+	if alive(t, pidFile) {
+		t.Fatal("backgrounded descendant survived runProc; proc.ConfigureGroup reaping regressed")
+	}
+}
+

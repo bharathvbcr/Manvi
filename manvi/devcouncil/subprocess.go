@@ -28,6 +28,56 @@ const procWaitDelay = 5 * time.Second
 // is the dominant cost of most tools here and is invisible in a diff.
 var procSpawns atomic.Int64
 
+// ChildPGIDHooks receives process-group lifecycle notifications whenever
+// runProc starts or finishes a child subprocess group. Because runProc calls
+// proc.ConfigureGroup(cmd), the child leads its own process group (PGID ==
+// child PID on Unix). Hosts use these hooks to register and unregister active
+// child build/test PGIDs with memguard without removing per-command group
+// reaping.
+type ChildPGIDHooks struct {
+	OnStart func(pgid int)
+	OnExit  func(pgid int)
+}
+
+type childPGIDHooksKey struct{}
+
+var defaultChildPGIDHooks atomic.Pointer[ChildPGIDHooks]
+
+// WithChildPGIDHooks attaches child process-group lifecycle hooks to ctx.
+// Context-scoped hooks take precedence over process-level hooks installed via
+// SetChildPGIDHooks.
+func WithChildPGIDHooks(ctx context.Context, onStart, onExit func(pgid int)) context.Context {
+	if onStart == nil && onExit == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, childPGIDHooksKey{}, &ChildPGIDHooks{
+		OnStart: onStart,
+		OnExit:  onExit,
+	})
+}
+
+// SetChildPGIDHooks installs process-level fallback child PGID hooks (used by
+// isolated worker processes) and returns a restore function.
+func SetChildPGIDHooks(onStart, onExit func(pgid int)) func() {
+	var next *ChildPGIDHooks
+	if onStart != nil || onExit != nil {
+		next = &ChildPGIDHooks{OnStart: onStart, OnExit: onExit}
+	}
+	prev := defaultChildPGIDHooks.Swap(next)
+	return func() {
+		defaultChildPGIDHooks.Store(prev)
+	}
+}
+
+func childPGIDHooksFor(ctx context.Context) *ChildPGIDHooks {
+	if ctx != nil {
+		if h, ok := ctx.Value(childPGIDHooksKey{}).(*ChildPGIDHooks); ok && h != nil {
+			return h
+		}
+	}
+	return defaultChildPGIDHooks.Load()
+}
+
 // procSpec is one child process this package runs.
 type procSpec struct {
 	argv []string
@@ -152,9 +202,26 @@ func runProc(ctx context.Context, spec procSpec) procResult {
 	}
 	cmd.Stderr = stderr
 
+	hooks := childPGIDHooksFor(ctx)
+
 	var exitCode int
 	runErr, timedOut := proc.RunBounded(ctx, func() error {
-		err := cmd.Run()
+		err := cmd.Start()
+		if err == nil {
+			pgid := 0
+			if cmd.Process != nil {
+				pgid = cmd.Process.Pid
+			}
+			if hooks != nil && pgid > 0 {
+				if hooks.OnStart != nil {
+					hooks.OnStart(pgid)
+				}
+				if hooks.OnExit != nil {
+					defer hooks.OnExit(pgid)
+				}
+			}
+			err = cmd.Wait()
+		}
 		// Reaped on a clean or failed exit as well as on the deadline. Read
 		// here, inside the goroutine that owns cmd, because on a timeout this
 		// goroutine may still be writing it.
