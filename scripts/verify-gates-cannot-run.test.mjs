@@ -58,6 +58,12 @@ const STUBS = {
   // Behaviour is chosen per scenario by environment variables, so one stub
   // serves the healthy control and every way of failing.
   go: String.raw`
+# hosttelemetry/ is a module of its own that verify.sh enters with cd; a fault
+# injected there applies only to go run inside that directory.
+if [ "\${PWD##*/}" = hosttelemetry ]; then
+  [ "\${GO_HOSTTELEMETRY:-ok}" = 127 ] && exit 127
+  [ "\${GO_HOSTTELEMETRY:-ok}" = testfail ] && [ "$1" = test ] && { echo "--- FAIL: TestSampler" >&2; exit 1; }
+fi
 case "$1" in
   list)
     [ "\${GO_LIST:-ok}" = 127 ] && exit 127
@@ -186,14 +192,19 @@ const ENGINE_STUB = "#!/usr/bin/env bash\necho 'export CGO_ENABLED=1'\n";
  * Runs `segments` of the real verify.sh, then its verdict block, in a scratch
  * tree, with `tools` (names from STUBS) on a PATH that otherwise holds only
  * system utilities. Returns the exit status and combined output.
+ * `omit` names top-level directories of the real tree to leave out of the
+ * scratch tree, to show that a step whose target is missing does not pass.
  */
-function runGate(segments, tools, env = {}) {
+function runGate(segments, tools, env = {}, { omit = [] } = {}) {
   const base = mkdtempSync(path.join(tmpdir(), "gate-e2e-"));
   const root = path.join(base, "Manvi");
   mkdirSync(path.join(root, "manvi"), { recursive: true });
   mkdirSync(path.join(root, "crates"), { recursive: true });
   mkdirSync(path.join(root, "native"), { recursive: true });
   mkdirSync(path.join(root, "bench", "paper"), { recursive: true });
+  // The standalone Go module verify.sh vets and tests from inside its own
+  // directory; the go stub stands in for the toolchain there.
+  if (!omit.includes("hosttelemetry")) mkdirSync(path.join(root, "hosttelemetry"), { recursive: true });
   mkdirSync(path.join(base, "DevCouncil", "backend", "go_orchestrator", "gate"), { recursive: true });
   symlinkSync(SCRIPTS, path.join(root, "scripts"));
   writeFileSync(path.join(root, "manvi", ".golangci-debt.counts"), "gosec 255\nnoctx 21\n");
@@ -252,7 +263,9 @@ test("control: with every tool healthy the surface steps pass, so a failure belo
 });
 
 test("control: the test and command-gate segments pass against a healthy stub", () => {
-  assert.equal(runGate([SEGMENTS.test], ["go"]).status, 0);
+  const tested = runGate([SEGMENTS.test], ["go"]);
+  assert.equal(tested.status, 0, tested.out);
+  assert.match(tested.out, /covered: hosttelemetry vet/);
   const run = runGate([SEGMENTS.commandgate], ["go"]);
   assert.equal(run.status, 0, run.out);
 });
@@ -341,6 +354,19 @@ for (const [mode, desc] of [
     const run = runGate([SEGMENTS.test], ["go"], { GO_TEST: mode });
     assert.notEqual(run.status, 0, run.out);
     assertNotAPass(run, desc);
+  });
+}
+
+for (const [setup, desc] of [
+  [{ env: { GO_HOSTTELEMETRY: "127" } }, "the hosttelemetry module's go exits 127"],
+  [{ env: { GO_HOSTTELEMETRY: "testfail" } }, "a hosttelemetry test fails under the race detector"],
+  [{ opts: { omit: ["hosttelemetry"] } }, "the hosttelemetry module is missing from the tree"],
+]) {
+  test(`hosttelemetry: ${desc}`, () => {
+    const run = runGate([SEGMENTS.test], ["go"], setup.env ?? {}, setup.opts ?? {});
+    assert.notEqual(run.status, 0, run.out);
+    assertNotAPass(run, desc);
+    assert.doesNotMatch(run.out, /covered: hosttelemetry/, `${desc}: reported hosttelemetry as covered\n${run.out}`);
   });
 }
 

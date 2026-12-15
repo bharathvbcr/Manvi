@@ -1,0 +1,8 @@
+{
+  "kind": "added",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "`manvibench` records every pooling key `bench/mh/pool.py` compares (all 17 `PROTOCOL_KEYS`, with `env_client_node` as provenance only), pins a per-repeat seed (`--seed` base, repeat r uses seed + r) recorded in `seed_base` and each episode's `seed`, accepts `--temperature`, `--top-p`, `--num-ctx`, `--num-predict`, `--think` and `--base-url`, and meters sub-agent invocations, steps, tokens and cost into `SubAgents` telemetry. The sampling and seed flags apply only to `--provider local` and are refused for any other provider rather than recorded unapplied; `--base-url` is accepted for local, xai and gemini only. Local-adapter settings are now read by one implementation (`harnessrun.DefaultLocalConfig`) shared by `manvi` and `manvibench`.",
+  "pr": 486
+}
