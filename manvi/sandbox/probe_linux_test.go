@@ -1,0 +1,85 @@
+package sandbox
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func writeProbeScript(t *testing.T, body string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "bwrap-stub")
+	if err := os.WriteFile(p, []byte("#!/bin/sh\n"+body+"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestProbeLauncherLinuxFailsWhenExecutableExitsNonZero(t *testing.T) {
+	stub := writeProbeScript(t, `echo "bwrap: setting up uid map: Permission denied" >&2; exit 1`)
+	saved := bwrapLookup
+	t.Cleanup(func() { bwrapLookup = saved })
+	bwrapLookup = func() (string, error) { return stub, nil }
+
+	err := ProbeLauncher(t.Context())
+	if err == nil {
+		t.Fatal("ProbeLauncher succeeded for executable launcher that exited non-zero; want error")
+	}
+	if !strings.Contains(err.Error(), "setting up uid map: Permission denied") {
+		t.Fatalf("ProbeLauncher error = %q; want stderr detail", err)
+	}
+}
+
+func TestProbeLauncherLinuxPassesFixedArgsOnSuccess(t *testing.T) {
+	argsFile := filepath.Join(t.TempDir(), "args.txt")
+	stub := writeProbeScript(t, `printf '%s\n' "$@" > "`+argsFile+`"; exit 0`)
+	saved := bwrapLookup
+	t.Cleanup(func() { bwrapLookup = saved })
+	bwrapLookup = func() (string, error) { return stub, nil }
+
+	if err := ProbeLauncher(t.Context()); err != nil {
+		t.Fatalf("ProbeLauncher failed for succeeding stub: %v", err)
+	}
+	got, err := os.ReadFile(argsFile) // #nosec G304 -- test-created temp file
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := strings.Join([]string{"--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--", "true"}, "\n") + "\n"
+	if string(got) != want {
+		t.Fatalf("ProbeLauncher args =\n%q\nwant:\n%q", string(got), want)
+	}
+}
+
+func TestProbeLauncherLinuxHonorsContextTimeout(t *testing.T) {
+	stub := writeProbeScript(t, `sleep 10`)
+	saved := bwrapLookup
+	t.Cleanup(func() { bwrapLookup = saved })
+	bwrapLookup = func() (string, error) { return stub, nil }
+
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err := ProbeLauncher(ctx)
+	if err == nil {
+		t.Fatal("ProbeLauncher succeeded despite context timeout; want error")
+	}
+	if time.Since(start) > 3*time.Second {
+		t.Fatalf("ProbeLauncher took %v; did not honor 50ms context timeout", time.Since(start))
+	}
+}
+
+func TestProbeLauncherLinuxPropagatesLookupFailure(t *testing.T) {
+	wantErr := errors.New("sandbox: /usr/bin/bwrap is missing")
+	saved := bwrapLookup
+	t.Cleanup(func() { bwrapLookup = saved })
+	bwrapLookup = func() (string, error) { return "", wantErr }
+
+	err := ProbeLauncher(t.Context())
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("ProbeLauncher error = %v; want %v", err, wantErr)
+	}
+}

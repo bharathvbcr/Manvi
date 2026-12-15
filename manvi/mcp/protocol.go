@@ -108,6 +108,17 @@ type RootsCapability struct {
 	ListChanged bool `json:"listChanged,omitempty"`
 }
 
+// Root describes a workspace root URI exposed to an MCP server.
+type Root struct {
+	URI  string `json:"uri"`
+	Name string `json:"name,omitempty"`
+}
+
+// ListRootsResult is returned in response to a server's "roots/list" request.
+type ListRootsResult struct {
+	Roots []Root `json:"roots"`
+}
+
 // SamplingCapability configures sampling support.
 type SamplingCapability struct{}
 

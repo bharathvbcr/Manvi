@@ -1,0 +1,11 @@
+{
+  "kind": "added",
+  "consumers": [
+    "cli",
+    "serve",
+    "waylode",
+    "jarvis"
+  ],
+  "summary": "MCP server declarations can opt into containment with a `sandbox` block (`posture` contained or container, `egress`, `writable_roots`, `image`, `runtime`, `limits`); without one a server launches exactly as before, for every origin. A workspace declaration may not set `egress.inject_credential_origins`, `allow_devcontainer`, `break_glass_devcontainer`, or a writable root outside the repository. Container posture requires an explicit image, digest-pinned or already present locally; no default image is pulled. New `manvi sandbox [FLAGS] -- CMD` wraps any command or stdio MCP server in the same containment. The authorization refusal now prints the requested sandbox.",
+  "pr": 496
+}

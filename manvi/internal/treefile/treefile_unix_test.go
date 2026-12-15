@@ -479,6 +479,40 @@ func TestAProbeNeverAnswersThroughWhatTheStoreWouldRefuse(t *testing.T) {
 	}
 }
 
+// A dangling symbolic link at or above the anchor (or below it) must be refused
+// with ErrRefused — never skipped as a missing path and answered for an
+// ancestor directory.
+func TestAProbeRefusesDanglingSymlinkAtOrAboveAnchor(t *testing.T) {
+	base := t.TempDir()
+	missingTarget := filepath.Join(base, "does-not-exist")
+	dangling := filepath.Join(base, "dangling")
+	if err := os.Symlink(missingTarget, dangling); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	var typed *UnsupportedFileSystemError
+	assertRefused := func(name string, probe FileSystemProbe, err error) {
+		t.Helper()
+		if err == nil || !errors.Is(err, ErrRefused) || errors.Is(err, ErrFileSystemUnknown) || errors.As(err, &typed) || probe.Ancestor {
+			t.Fatalf("%s: probe=%+v, err=%v; want ErrRefused without ErrFileSystemUnknown or Ancestor", name, probe, err)
+		}
+	}
+
+	// Dangling symlink AT the anchor itself.
+	probe, err := ProbeSingleLinkFileSystemUnder(dangling, ".")
+	assertRefused("dangling symlink at anchor (rel=.)", probe, err)
+	probe, err = ProbeSingleLinkFileSystemUnder(dangling, "artifacts")
+	assertRefused("dangling symlink at anchor (rel=artifacts)", probe, err)
+
+	// Dangling symlink ABOVE the anchor.
+	probe, err = ProbeSingleLinkFileSystemUnder(filepath.Join(dangling, "sub"), "artifacts")
+	assertRefused("dangling symlink above anchor", probe, err)
+
+	// Dangling symlink BELOW the anchor (in rel).
+	probe, err = ProbeSingleLinkFileSystemUnder(base, filepath.Join("dangling", "artifacts"))
+	assertRefused("dangling symlink below anchor", probe, err)
+}
+
 func TestSingleLinkFileSystemAndPublishNormalizeUnsupportedToCannotConfirm(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "doc.txt"), []byte("hello"), 0o600); err != nil {

@@ -7,7 +7,7 @@ MANVI features a dedicated, highly optimized `local` provider designed specifica
 ## Quickstart
 
 ```bash
-# 1. Discover local LLM servers running on your machine (~30ms)
+# 1. Discover local LLM servers running on your machine
 manvi local
 
 # 2. Switch MANVI (CLI, scripts, and Waylode) to local models persistently
@@ -89,7 +89,7 @@ manvi probe local
 
 ## Key Local LLM Optimizations in MANVI
 
-### 1. Zero-Config Loopback Endpoint Discovery (~30ms)
+### 1. Zero-Config Loopback Endpoint Discovery
 `llm.local.base_url` defaults to vLLM's standard port (8000), but if untouched, MANVI automatically scans loopback ports commonly used by local servers:
 - Ollama: `11434`
 - vLLM: `8000`
@@ -97,7 +97,7 @@ manvi probe local
 - llama.cpp & `mlx_lm.server`: `8080`
 - Jan: `1337`
 
-Unused loopback ports refuse connections instantly, completing the entire scan in **~30ms**. The runtime is identified by querying native capability endpoints (`/api/version` on Ollama, `/props` on llama.cpp, `max_model_len` on vLLM model cards), never by guessing based on port numbers.
+Unused loopback ports refuse connections immediately during the local scan. The runtime is identified by querying native capability endpoints (`/api/version` on Ollama, `/props` on llama.cpp, `max_model_len` on vLLM model cards), never by guessing based on port numbers.
 
 **Credentials go only where you sent them.** The scan sends no credential to any address: a key exported for another service (`OPENAI_API_KEY`) is never offered to whatever happens to listen on a well-known port. A `401`/`403` from a port still counts as "a server is here", and `manvi local` lists it as requiring a credential. Adopting a listener the scan found is a proposal, not a decision: MANVI says which server it used and, because a key goes only to an address you named, prints the command that names it:
 
@@ -122,10 +122,10 @@ If the server exposes no runtime window, MANVI falls back to `llm.local.context_
 > [!NOTE]
 > Changing `num_ctx` causes Ollama to reload the model and reallocate KV-cache VRAM. Declaring a `llm.local.context_window` larger than available GPU memory can fail with an out-of-memory error from Ollama. When a model is already loaded in `/api/ps`, MANVI prefers its active `context_length` to avoid unnecessary reloads.
 
-### 4. Prefix-Cache-Preserving Compaction (1.5s vs 120s)
-Local server inference throughput relies heavily on prompt-prefix KV cache reuse. Rewriting history on every turn invalidates the KV cache, triggering a full prompt re-prefill (**120s for a 14.7k-token prompt on a 4-bit 27B model**). 
+### 4. Prefix-Cache-Preserving Compaction
+Local server inference throughput relies heavily on prompt-prefix KV cache reuse. Rewriting history on every turn invalidates the KV cache, triggering a full prompt re-prefill.
 
-MANVI records one-way compactions in the session log and projects them deterministically so that the token prefix **only ever grows**, reducing step latency to **1.5s warm**.
+MANVI records one-way compactions in the session log and projects them deterministically so that the token prefix **only ever grows**, preserving KV prefix cache reuse across warm turns.
 
 ### 5. Self-Calibrating Token Budget
 Token estimators can diverge from model tokenizers (e.g. ~25% high on Qwen, up to 58% on structured JSON tool outputs). MANVI reads the exact `prompt_tokens` returned by the server on each response and self-calibrates its estimation over successive steps. Tool schemas are explicitly budgeted (measured ~1,755 tokens on the earlier 44-tool surface; scales with the current 58-tool surface).

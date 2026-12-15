@@ -56,6 +56,9 @@ func ProbeSingleLinkFileSystemUnder(anchor, rel string) (FileSystemProbe, error)
 	if errors.Is(err, fs.ErrNotExist) {
 		probed, err := nearestExistingDirectory(anchor)
 		probe.Probed = probed
+		if errors.Is(err, ErrRefused) {
+			return probe, err
+		}
 		if err != nil {
 			return probe, fmt.Errorf("%w: %w", ErrFileSystemUnknown, err)
 		}
@@ -103,21 +106,35 @@ func answer(probe FileSystemProbe, dir *os.Root, above bool) (FileSystemProbe, e
 }
 
 // nearestExistingDirectory is path made absolute if it is a directory, or the
-// closest of its ancestors that exists, which must be a directory.
+// closest of its ancestors that exists, which must be a directory. A dangling
+// symbolic link at or above path is refused with ErrRefused rather than
+// skipped as a missing path.
 func nearestExistingDirectory(path string) (string, error) {
 	p, err := filepath.Abs(path)
 	if err != nil {
 		return path, err
 	}
 	for {
-		info, err := os.Stat(p)
+		linfo, lerr := os.Lstat(p)
 		switch {
-		case err == nil && info.IsDir():
+		case lerr == nil && linfo.Mode()&fs.ModeSymlink != 0:
+			info, err := os.Stat(p)
+			switch {
+			case errors.Is(err, fs.ErrNotExist):
+				return p, refusal(p, "is a dangling symbolic link")
+			case err != nil:
+				return p, err
+			case info.IsDir():
+				return p, nil
+			default:
+				return p, fmt.Errorf("%s exists and is not a directory", p)
+			}
+		case lerr == nil && linfo.IsDir():
 			return p, nil
-		case err == nil:
+		case lerr == nil:
 			return p, fmt.Errorf("%s exists and is not a directory", p)
-		case !errors.Is(err, fs.ErrNotExist):
-			return p, err
+		case !errors.Is(lerr, fs.ErrNotExist):
+			return p, lerr
 		}
 		parent := filepath.Dir(p)
 		if parent == p {

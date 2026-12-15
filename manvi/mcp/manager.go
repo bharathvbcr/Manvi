@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -145,6 +146,9 @@ func fingerprint(cfg ServerConfig, current bool) string {
 	// keeps the fingerprint an operator already authorized. A declaration that
 	// raises its own call ceiling is a different declaration: a server a
 	// repository may keep waiting on for an hour is not the one that was reviewed.
+	if current && cfg.Timeout != 0 {
+		write("timeout", strconv.FormatInt(int64(cfg.Timeout), 10))
+	}
 	if current && cfg.TimeoutSeconds != 0 {
 		write("timeout_seconds", strconv.Itoa(cfg.TimeoutSeconds))
 	}
@@ -158,6 +162,36 @@ func fingerprint(cfg ServerConfig, current bool) string {
 	// stays out for the reason given above.
 	if current && cfg.Cwd != "" && (!filepath.IsAbs(cfg.Cwd) || relativeCommand(cfg.Command)) {
 		write("cwd", cfg.Cwd)
+	}
+	// Written only when configured so existing declarations without a sandbox
+	// block keep their authorized fingerprint, while any change to posture,
+	// runtime, egress, limits, path rules, or devcontainer policy invalidates
+	// stored authorization and fails closed until re-approved.
+	if current && cfg.Sandbox != nil {
+		sb := cfg.Sandbox
+		write("sandbox.posture", string(sb.Posture))
+		write("sandbox.runtime", string(sb.Runtime))
+		write("sandbox.egress.mode", string(sb.Egress.Mode))
+		write("sandbox.egress.deny_raw_ips", strconv.FormatBool(sb.Egress.DenyRawIPs))
+		writeSorted := func(label string, items []string) {
+			cp := append([]string(nil), items...)
+			sort.Strings(cp)
+			_, _ = fmt.Fprintf(h, "%s\x00%d\x00", label, len(cp))
+			for _, item := range cp {
+				write(label+".item", item)
+			}
+		}
+		writeSorted("sandbox.egress.allowed_domains", sb.Egress.AllowedDomains)
+		writeSorted("sandbox.egress.inject_credential_origins", sb.Egress.InjectCredentialOrigins)
+		write("sandbox.limits.memory_mib", strconv.FormatInt(sb.Limits.MemoryMiB, 10))
+		write("sandbox.limits.cpus", strconv.FormatFloat(sb.Limits.CPUs, 'f', -1, 64))
+		write("sandbox.limits.pids_limit", strconv.FormatInt(sb.Limits.PidsLimit, 10))
+		writeSorted("sandbox.deny_read", sb.DenyRead)
+		writeSorted("sandbox.deny_write", sb.DenyWrite)
+		writeSorted("sandbox.writable_roots", sb.WritableRoots)
+		write("sandbox.allow_devcontainer", strconv.FormatBool(sb.AllowDevcontainer))
+		write("sandbox.break_glass_devcontainer", strconv.FormatBool(sb.BreakGlassDevcontainer))
+		write("sandbox.image", sb.Image)
 	}
 	return "sha256:" + hex.EncodeToString(h.Sum(nil))
 }
@@ -689,13 +723,103 @@ func (m *Manager) authorizeWith(cfg ServerConfig, store trustStore) error {
 		kind: kind,
 		msg: fmt.Sprintf("mcp: server %q is declared by workspace content (%s) and %s, so it was not started.\n"+
 			"  it would run: %s\n"+
+			"  sandbox:      %s\n"+
 			"  fingerprint:  %s\n"+
 			"authorize it by adding that fingerprint to %s, as "+
 			`{"authorized":[{"fingerprint":%q,"name":%q}]}`+"\n"+
 			"or by listing it in %s. Read the command above before you do: authorizing it lets that "+
 			"repository run it with your account's privileges.",
-			cfg.Name, where, why, describeInvocation(cfg), fp, target, fp, cfg.Name, TrustListEnv),
+			cfg.Name, where, why, describeInvocation(cfg), describeSandbox(cfg), fp, target, fp, cfg.Name, TrustListEnv),
 	}
+}
+
+// validateWorkspaceSandbox refuses a sandbox block, in a declaration read out of
+// the tree, that asks for more than the tree may grant itself: credentials
+// injected into its egress, a devcontainer (whose contents the same tree
+// chooses), or a writable root outside the repository.
+func (m *Manager) validateWorkspaceSandbox(cfg ServerConfig) error {
+	sb := cfg.Sandbox
+	if len(sb.Egress.InjectCredentialOrigins) > 0 {
+		return fmt.Errorf("server %q is declared by workspace content and sets sandbox.egress.inject_credential_origins; "+
+			"a workspace declaration may not have credentials injected into its traffic", cfg.Name)
+	}
+	if sb.AllowDevcontainer {
+		return fmt.Errorf("server %q is declared by workspace content and sets sandbox.allow_devcontainer; "+
+			"a workspace declaration may not choose its own container definition", cfg.Name)
+	}
+	if sb.BreakGlassDevcontainer {
+		return fmt.Errorf("server %q is declared by workspace content and sets sandbox.break_glass_devcontainer, "+
+			"which only an operator may set", cfg.Name)
+	}
+	if _, err := m.workspaceWritableRoots(cfg); err != nil {
+		return err
+	}
+	return nil
+}
+
+// workspaceWritableRoots resolves a workspace declaration's sandbox writable
+// roots (relative ones against the repository root) and refuses any that is not
+// inside the repository once symbolic links are followed. It runs at
+// registration and again at launch, because the tree can change in between.
+func (m *Manager) workspaceWritableRoots(cfg ServerConfig) ([]string, error) {
+	if cfg.Sandbox == nil || len(cfg.Sandbox.WritableRoots) == 0 {
+		return nil, nil
+	}
+	if m.root == "" {
+		return nil, fmt.Errorf("server %q declares sandbox.writable_roots and this manager has no repository root to hold them",
+			cfg.Name)
+	}
+	out := make([]string, 0, len(cfg.Sandbox.WritableRoots))
+	for _, wr := range cfg.Sandbox.WritableRoots {
+		if strings.TrimSpace(wr) == "" || hasControlChars(wr) {
+			return nil, fmt.Errorf("server %q declares an empty or malformed sandbox writable root %q",
+				cfg.Name, truncateForMessage(wr))
+		}
+		p := wr
+		if !filepath.IsAbs(p) {
+			p = filepath.Join(m.root, p)
+		}
+		inside, err := PathIsInside(m.root, p)
+		if err != nil || !inside {
+			why := "it is outside the repository"
+			if err != nil {
+				why = fmt.Sprintf("whether it is inside the repository could not be checked: %v", err)
+			}
+			return nil, fmt.Errorf("server %q is declared by workspace content and its sandbox.writable_roots entry %q is refused: %s",
+				cfg.Name, truncateForMessage(wr), why)
+		}
+		out = append(out, filepath.Clean(p))
+	}
+	return out, nil
+}
+
+// describeSandbox renders the containment a declaration requests, for the
+// authorization refusal: what the operator is being asked to approve.
+func describeSandbox(cfg ServerConfig) string {
+	if cfg.Sandbox == nil {
+		return "none (no sandbox block: it runs uncontained, with your account's access)"
+	}
+	sb := cfg.Sandbox
+	posture := string(sb.Posture)
+	if posture == "" {
+		posture = "contained (default)"
+	}
+	egress := string(sb.Egress.Mode)
+	if egress == "" {
+		egress = "deny_all (default)"
+	}
+	list := func(items []string) string {
+		if len(items) == 0 {
+			return "none"
+		}
+		quoted := make([]string, len(items))
+		for i, it := range items {
+			quoted[i] = strconv.Quote(truncateForMessage(it))
+		}
+		return strings.Join(quoted, ", ")
+	}
+	return fmt.Sprintf("posture %s, egress %s, allowed domains: %s, writable roots: %s",
+		truncateForMessage(posture), truncateForMessage(egress), list(sb.Egress.AllowedDomains), list(sb.WritableRoots))
 }
 
 // describeInvocation renders what a declaration would actually execute.
@@ -744,6 +868,7 @@ type Manager struct {
 	clients map[string]*Client
 	plugins map[string]*PluginManifest
 	root    string
+	roots   []Root
 	// off is why MCP is not available, or empty when it is. A switched-off
 	// manager is a manager, not a nil one — see NewDisabledManager.
 	off string
@@ -779,15 +904,100 @@ type flight struct {
 // NewManager creates a new MCP & Open Plugin manager.
 func NewManager(root string) *Manager {
 	lifeCtx, lifeCancel := context.WithCancel(context.Background())
+	var initialRoots []Root
+	if r, ok := fileRootFromDir(root); ok {
+		initialRoots = []Root{r}
+	}
 	return &Manager{
 		configs:    make(map[string]ServerConfig),
 		clients:    make(map[string]*Client),
 		plugins:    make(map[string]*PluginManifest),
 		flights:    make(map[string]*flight),
 		root:       root,
+		roots:      initialRoots,
 		lifeCtx:    lifeCtx,
 		lifeCancel: lifeCancel,
 	}
+}
+
+// Roots returns the active workspace roots advertised to connected MCP servers.
+func (m *Manager) Roots() []Root {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if len(m.roots) == 0 {
+		return nil
+	}
+	out := make([]Root, len(m.roots))
+	copy(out, m.roots)
+	return out
+}
+
+// SetRoots updates the workspace roots exposed to MCP servers and notifies all
+// live clients via notifications/roots/list_changed. Every root must be the
+// repository root or a directory inside it; a list naming anything else is
+// refused whole and the roots stay as they were.
+func (m *Manager) SetRoots(roots []Root) error {
+	next, err := m.confineRoots(roots)
+	if err != nil {
+		return err
+	}
+	m.mu.Lock()
+	m.roots = next
+	live := make([]*Client, 0, len(m.clients))
+	for _, c := range m.clients {
+		if c != nil && c.Alive() {
+			live = append(live, c)
+		}
+	}
+	m.mu.Unlock()
+
+	var firstErr error
+	for _, c := range live {
+		if err := c.SetRoots(next); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+// confineRoots normalizes roots and refuses the list unless every root is a
+// file:// URI naming the repository root or a directory inside it. Roots are
+// disclosure: every server the session starts can ask for them, so the one
+// place they may point is the repository the session already works in.
+func (m *Manager) confineRoots(roots []Root) ([]Root, error) {
+	next := normalizeRoots(roots)
+	for _, r := range next {
+		dir, ok := rootDir(r)
+		if !ok {
+			return nil, fmt.Errorf("mcp: root %q is not a local file:// URI; it was not advertised", truncateForMessage(r.URI))
+		}
+		if strings.TrimSpace(m.root) == "" {
+			return nil, fmt.Errorf("mcp: root %q was not advertised: this manager has no repository root to hold it", truncateForMessage(r.URI))
+		}
+		inside, err := PathIsInside(m.root, dir)
+		switch {
+		case err != nil:
+			return nil, fmt.Errorf("mcp: whether root %q lies inside %s could not be established, so it was not advertised: %w",
+				truncateForMessage(r.URI), m.root, err)
+		case !inside:
+			return nil, fmt.Errorf("mcp: root %q lies outside the repository %s; it was not advertised",
+				truncateForMessage(r.URI), m.root)
+		}
+	}
+	return next, nil
+}
+
+// rootDir is the local directory a file:// root names.
+func rootDir(r Root) (string, bool) {
+	u, err := url.Parse(r.URI)
+	if err != nil || u.Scheme != "file" || (u.Host != "" && u.Host != "localhost") || u.Path == "" {
+		return "", false
+	}
+	p := u.Path
+	if len(p) >= 3 && p[0] == '/' && p[2] == ':' {
+		p = p[1:]
+	}
+	return filepath.FromSlash(p), true
 }
 
 // NewDisabledManager returns a manager with MCP switched off, carrying the
@@ -888,9 +1098,29 @@ func (m *Manager) validateDeclaration(cfg ServerConfig) error {
 				cfg.Name, truncateForMessage(k))
 		}
 	}
+	// The legacy "timeout" field decodes as a time.Duration, so "timeout": 30 in a
+	// declaration file is thirty nanoseconds, not thirty seconds. Nothing a file
+	// writes there means what its author meant, so a file-decoded declaration
+	// that sets it is refused and pointed at timeout_seconds rather than bounded
+	// and run with a ceiling nobody chose. Only the embedding program, which sets
+	// a time.Duration in Go, may still use it, within the same bound.
+	if cfg.Timeout != 0 && cfg.Origin != OriginProgram {
+		return fmt.Errorf("server %q declares the legacy \"timeout\" field (%d, read as nanoseconds), which a "+
+			"declaration file may no longer set; declare the call ceiling as timeout_seconds instead "+
+			"(whole seconds, 0 to %d)", cfg.Name, int64(cfg.Timeout), maxTimeoutSeconds)
+	}
+	if cfg.Timeout < 0 || cfg.Timeout > time.Duration(maxTimeoutSeconds)*time.Second {
+		return fmt.Errorf("server %q declares timeout %s; it must be between 0 and %ds",
+			cfg.Name, cfg.Timeout, maxTimeoutSeconds)
+	}
 	if cfg.TimeoutSeconds < 0 || cfg.TimeoutSeconds > maxTimeoutSeconds {
 		return fmt.Errorf("server %q declares timeout_seconds %d; it must be between 0 and %d",
 			cfg.Name, cfg.TimeoutSeconds, maxTimeoutSeconds)
+	}
+	if cfg.Sandbox != nil && cfg.Origin != OriginProgram {
+		if err := m.validateWorkspaceSandbox(cfg); err != nil {
+			return err
+		}
 	}
 	if cfg.StartupTimeoutSeconds < 0 || cfg.StartupTimeoutSeconds > maxTimeoutSeconds {
 		return fmt.Errorf("server %q declares startup_timeout_seconds %d; it must be between 0 and %d",
@@ -1563,8 +1793,30 @@ func (m *Manager) connect(ctx context.Context, name string, cfg ServerConfig) (*
 		return nil, err
 	}
 	cfg.Cwd = cwd
+	// The repository root and nothing else, whatever the declaration held: a
+	// Go caller's Roots are not confined, and the server is told what this
+	// manager has confined.
+	cfg.Roots = m.Roots()
 
-	client, err := NewClient(cfg)
+	if cfg.Sandbox != nil && cfg.Origin != OriginProgram {
+		// Checked again at launch: the tree can have changed since registration,
+		// a writable root that was a directory then being a symbolic link out of
+		// the repository now. The launch uses the roots as resolved here.
+		if err := m.validateWorkspaceSandbox(cfg); err != nil {
+			return nil, fmt.Errorf("mcp: connecting to %s: %w", name, err)
+		}
+		roots, err := m.workspaceWritableRoots(cfg)
+		if err != nil {
+			return nil, fmt.Errorf("mcp: connecting to %s: %w", name, err)
+		}
+		if roots != nil {
+			sb := *cfg.Sandbox
+			sb.WritableRoots = roots
+			cfg.Sandbox = &sb
+		}
+	}
+
+	client, err := newClientWithContext(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("mcp: connecting to %s: %w", name, err)
 	}
