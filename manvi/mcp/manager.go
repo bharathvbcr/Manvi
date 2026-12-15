@@ -159,6 +159,35 @@ func fingerprint(cfg ServerConfig, current bool) string {
 	if current && cfg.Cwd != "" && (!filepath.IsAbs(cfg.Cwd) || relativeCommand(cfg.Command)) {
 		write("cwd", cfg.Cwd)
 	}
+	// Written only when configured so existing declarations without a sandbox
+	// block keep their authorized fingerprint, while any change to posture,
+	// runtime, egress, limits, path rules, or devcontainer policy invalidates
+	// stored authorization and fails closed until re-approved.
+	if current && cfg.Sandbox != nil {
+		sb := cfg.Sandbox
+		write("sandbox.posture", string(sb.Posture))
+		write("sandbox.runtime", string(sb.Runtime))
+		write("sandbox.egress.mode", string(sb.Egress.Mode))
+		write("sandbox.egress.deny_raw_ips", strconv.FormatBool(sb.Egress.DenyRawIPs))
+		writeSorted := func(label string, items []string) {
+			cp := append([]string(nil), items...)
+			sort.Strings(cp)
+			_, _ = fmt.Fprintf(h, "%s\x00%d\x00", label, len(cp))
+			for _, item := range cp {
+				write(label+".item", item)
+			}
+		}
+		writeSorted("sandbox.egress.allowed_domains", sb.Egress.AllowedDomains)
+		writeSorted("sandbox.egress.inject_credential_origins", sb.Egress.InjectCredentialOrigins)
+		write("sandbox.limits.memory_mib", strconv.FormatInt(sb.Limits.MemoryMiB, 10))
+		write("sandbox.limits.cpus", strconv.FormatFloat(sb.Limits.CPUs, 'f', -1, 64))
+		write("sandbox.limits.pids_limit", strconv.FormatInt(sb.Limits.PidsLimit, 10))
+		writeSorted("sandbox.deny_read", sb.DenyRead)
+		writeSorted("sandbox.deny_write", sb.DenyWrite)
+		writeSorted("sandbox.writable_roots", sb.WritableRoots)
+		write("sandbox.allow_devcontainer", strconv.FormatBool(sb.AllowDevcontainer))
+		write("sandbox.break_glass_devcontainer", strconv.FormatBool(sb.BreakGlassDevcontainer))
+	}
 	return "sha256:" + hex.EncodeToString(h.Sum(nil))
 }
 
@@ -1564,7 +1593,7 @@ func (m *Manager) connect(ctx context.Context, name string, cfg ServerConfig) (*
 	}
 	cfg.Cwd = cwd
 
-	client, err := NewClient(cfg)
+	client, err := newClientWithContext(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("mcp: connecting to %s: %w", name, err)
 	}

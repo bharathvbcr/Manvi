@@ -517,6 +517,20 @@ var commands = []CommandSpec{
 		Prepare: PrepareNever,
 	},
 	{
+		Name: "sandbox",
+		UsageLines: []string{
+			"  manvi sandbox [FLAGS] -- CMD [ARGS...]  Run a command or MCP server inside Manvi's sandbox",
+		},
+		DocRows: []CommandDocRow{
+			{
+				Title:       "Sandbox Wrapper",
+				Syntax:      "`manvi sandbox [--posture contained|container] [--profile workspace-write|read-only] [--writable-root PATH] [--egress deny_all|allowlist|open] [--allow-domain DOMAIN] [--runtime auto|docker|podman|...] [--image IMAGE] [--devcontainer] [--break-glass-devcontainer] -- CMD [ARGS...]`",
+				Description: "Execute an arbitrary command or stdio MCP server inside Tier 1 OS containment (macOS Seatbelt / Linux bubblewrap + seccomp) or Tier 2 OCI/devcontainer isolation. Forwards stdin, stdout, stderr, and the child exit code transparently so external agent configs can wrap MCP servers directly. Fails closed on conflicting flags, missing runtimes, or monotonic containment violations.",
+			},
+		},
+		Prepare: PrepareNever,
+	},
+	{
 		Name:    "version",
 		Aliases: []string{"--version"},
 		UsageLines: []string{

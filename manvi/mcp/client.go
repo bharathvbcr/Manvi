@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -22,6 +23,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
 	"github.com/bharathvbcr/Manvi/manvi/internal/hygiene"
+	"github.com/bharathvbcr/Manvi/manvi/sandbox"
 )
 
 // serverError is a JSON-RPC error a server answered a call with. It unwraps to
@@ -89,6 +91,11 @@ type ServerConfig struct {
 	// covered by the authorization fingerprint — so a declaration cannot start
 	// forwarding a new variable without being authorized again.
 	EnvPassthrough []string `json:"env_passthrough,omitempty"`
+	// Sandbox optionally overrides the isolation policy for this MCP server.
+	// Covered by the authorization fingerprint when present so any weakening of
+	// posture or egress rules requires re-authorization. Workspace declarations
+	// default to PostureContained with EgressDenyAll when nil.
+	Sandbox *sandbox.IsolationPolicy `json:"sandbox,omitempty"`
 
 	// Origin says where this declaration came from, and it is deliberately not
 	// settable from JSON: a file in a checked-out tree must not be able to
@@ -102,12 +109,14 @@ type ServerConfig struct {
 
 // Client is a JSON-RPC 2.0 client connected to an MCP server process over stdio.
 type Client struct {
-	cfg      ServerConfig
-	cmd      *exec.Cmd
-	stdin    io.WriteCloser
-	stdout   io.ReadCloser
-	stderr   io.ReadCloser
-	writerMu sync.Mutex
+	cfg         ServerConfig
+	cmd         *exec.Cmd
+	wrapped     *sandbox.WrappedCommand
+	egressProxy *sandbox.EgressProxy
+	stdin       io.WriteCloser
+	stdout      io.ReadCloser
+	stderr      io.ReadCloser
+	writerMu    sync.Mutex
 	// writeWedged latches once a stdin write has run past writeTimeout. See
 	// writeFrame: after that the framing on stdin can no longer be accounted
 	// for, so the connection is finished rather than reused.
@@ -331,23 +340,213 @@ func buildEnvKeyed(cfg ServerConfig, workdir string, nameKey func(string) string
 	return env
 }
 
+// Package-level sandbox seams overridden only in unit tests.
+var (
+	wrapSandboxExec             = sandbox.WrapExecCommand
+	wrapSandboxContainer        = sandbox.WrapContainerCommand
+	startSandboxEgressProxy     = sandbox.StartEgressProxy
+	detectSandboxOuterContainer = sandbox.DetectOuterContainer
+	currentSandboxPosture       = sandbox.CurrentIsolationPosture
+)
+
+// resolveMCPIsolationPolicy determines the effective sandbox policy for an MCP
+// server launch and whether a local sandbox wrapper should be applied.
+func resolveMCPIsolationPolicy(cfg ServerConfig, inOuterContainer bool) (sandbox.IsolationPolicy, bool, error) {
+	if cfg.Sandbox != nil {
+		p := *cfg.Sandbox
+		if p.Posture == "" {
+			if inOuterContainer {
+				p.Posture = sandbox.PostureContainer
+			} else {
+				p.Posture = sandbox.PostureContained
+			}
+		}
+		if !p.Posture.Valid() {
+			return sandbox.IsolationPolicy{}, false, fmt.Errorf("mcp: server %q has invalid sandbox posture %q", cfg.Name, p.Posture)
+		}
+		if p.Runtime != "" && !p.Runtime.Valid() {
+			return sandbox.IsolationPolicy{}, false, fmt.Errorf("mcp: server %q has invalid sandbox runtime %q", cfg.Name, p.Runtime)
+		}
+		if p.Egress.Mode == "" {
+			p.Egress.Mode = sandbox.EgressDenyAll
+			p.Egress.DenyRawIPs = true
+		}
+		if !p.Egress.Mode.Valid() {
+			return sandbox.IsolationPolicy{}, false, fmt.Errorf("mcp: server %q has invalid egress mode %q", cfg.Name, p.Egress.Mode)
+		}
+		return p, p.Posture != sandbox.PostureNative, nil
+	}
+	if cfg.Origin == OriginWorkspace {
+		posture := sandbox.PostureContained
+		if inOuterContainer {
+			posture = sandbox.PostureContainer
+		}
+		return sandbox.IsolationPolicy{
+			Posture: posture,
+			Egress: sandbox.EgressPolicy{
+				Mode:       sandbox.EgressDenyAll,
+				DenyRawIPs: true,
+			},
+		}, true, nil
+	}
+	// In-process programmatic declarations without an explicit Sandbox field
+	// inherit the outer container posture when inside one, or stay native when
+	// the parent is native.
+	if inOuterContainer {
+		return sandbox.IsolationPolicy{
+			Posture: sandbox.PostureContainer,
+			Egress: sandbox.EgressPolicy{
+				Mode: sandbox.EgressOpen,
+			},
+		}, false, nil
+	}
+	return sandbox.IsolationPolicy{
+		Posture: sandbox.PostureNative,
+		Egress: sandbox.EgressPolicy{
+			Mode: sandbox.EgressOpen,
+		},
+	}, false, nil
+}
+
 // NewClient spawns a new MCP server subprocess and connects stdio pipes.
 func NewClient(cfg ServerConfig) (*Client, error) {
+	return newClientWithContext(context.Background(), cfg)
+}
+
+func newClientWithContext(ctx context.Context, cfg ServerConfig) (*Client, error) {
 	if cfg.Command == "" {
 		return nil, errors.New("mcp: server command is required")
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 
-	cmd := exec.Command(cfg.Command, cfg.Args...)
+	_, inOuterContainer := detectSandboxOuterContainer()
+	effPolicy, enforceSandbox, err := resolveMCPIsolationPolicy(cfg, inOuterContainer)
+	if err != nil {
+		return nil, err
+	}
+
+	// Enforce monotonic containment: a contained or container parent can never
+	// spawn a less-isolated MCP server.
+	parentPosture := currentSandboxPosture()
+	if !sandbox.CanSpawnChild(parentPosture, effPolicy.Posture) {
+		return nil, fmt.Errorf("mcp: monotonic containment refusal for %s: parent posture %q cannot spawn child with posture %q",
+			cfg.Name, parentPosture, effPolicy.Posture)
+	}
+
+	// The child's environment is constructed, never inherited, and sanitized to
+	// strip socket-forwarding / daemon-control variables.
+	childEnv := sandbox.SanitizedSandboxEnv(buildEnv(cfg, cfg.Cwd))
+
+	var (
+		cmd         *exec.Cmd
+		wrapped     *sandbox.WrappedCommand
+		egressProxy *sandbox.EgressProxy
+	)
+	cleanupSandbox := func() {
+		if wrapped != nil {
+			_ = wrapped.Close()
+		}
+		if egressProxy != nil {
+			_ = egressProxy.Close()
+		}
+	}
+
+	if enforceSandbox && !inOuterContainer {
+		worktreeRoot := cfg.Cwd
+		if worktreeRoot == "" {
+			if wd, wdErr := os.Getwd(); wdErr == nil {
+				worktreeRoot = wd
+			}
+		}
+
+		egressPolicy := effPolicy.Egress
+		if egressPolicy.Mode == sandbox.EgressAllowlist {
+			proxy, pErr := startSandboxEgressProxy(ctx, egressPolicy)
+			if pErr != nil {
+				return nil, fmt.Errorf("mcp: starting egress proxy for %s: %w", cfg.Name, pErr)
+			}
+			egressProxy = proxy
+			egressPolicy.EnforcedByProxy = true
+		}
+
+		childArgv := make([]string, 0, 1+len(cfg.Args))
+		childArgv = append(childArgv, cfg.Command)
+		childArgv = append(childArgv, cfg.Args...)
+
+		switch effPolicy.Posture {
+		case sandbox.PostureContained:
+			wsSpec := sandbox.WorkspaceSpec{
+				WorktreeRoot:        worktreeRoot,
+				WritableRoots:       effPolicy.WritableRoots,
+				AutoDiscoverSecrets: true,
+				EgressMode:          egressPolicy.Mode,
+				EgressPolicy:        &egressPolicy,
+			}
+			if egressProxy != nil {
+				if runtime.GOOS == "linux" {
+					wsSpec.ProxySocketPath = egressProxy.UnixSocketPath()
+				} else {
+					wsSpec.ProxyPort = egressProxy.Port()
+					childEnv = egressProxy.Env(childEnv)
+				}
+			}
+			w, wErr := wrapSandboxExec(ctx, wsSpec, childArgv)
+			if wErr != nil {
+				cleanupSandbox()
+				return nil, fmt.Errorf("mcp: sandboxing %s: %w", cfg.Name, wErr)
+			}
+			wrapped = w
+
+		case sandbox.PostureContainer:
+			cSpec := sandbox.ContainerSpec{
+				WorktreeRoot:           worktreeRoot,
+				WritableRoots:          effPolicy.WritableRoots,
+				Runtime:                effPolicy.Runtime,
+				Limits:                 effPolicy.Limits,
+				Egress:                 egressPolicy,
+				Env:                    childEnv,
+				AllowDevcontainer:      effPolicy.AllowDevcontainer,
+				BreakGlassDevcontainer: effPolicy.BreakGlassDevcontainer,
+			}
+			if egressProxy != nil {
+				cSpec.ProxyAddr = egressProxy.Addr()
+			}
+			w, wErr := wrapSandboxContainer(ctx, cSpec, childArgv)
+			if wErr != nil {
+				cleanupSandbox()
+				return nil, fmt.Errorf("mcp: container-isolating %s: %w", cfg.Name, wErr)
+			}
+			wrapped = w
+
+		default:
+			cleanupSandbox()
+			return nil, fmt.Errorf("mcp: unsupported sandbox posture %q for %s", effPolicy.Posture, cfg.Name)
+		}
+
+		if len(wrapped.Argv) == 0 {
+			cleanupSandbox()
+			return nil, fmt.Errorf("mcp: sandbox wrapper produced empty argv for %s", cfg.Name)
+		}
+		cmd = exec.Command(wrapped.Argv[0], wrapped.Argv[1:]...)
+		if len(wrapped.ExtraFiles) > 0 {
+			cmd.ExtraFiles = append(cmd.ExtraFiles, wrapped.ExtraFiles...)
+		}
+	} else {
+		cmd = exec.Command(cfg.Command, cfg.Args...)
+	}
+
 	if cfg.Cwd != "" {
 		cmd.Dir = cfg.Cwd
 	}
 
-	// The child's environment is constructed, never inherited. See buildEnv.
-	cmd.Env = buildEnv(cfg, cmd.Dir)
+	cmd.Env = childEnv
 	proc.ConfigureOwnGroup(cmd)
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
+		cleanupSandbox()
 		return nil, fmt.Errorf("mcp: creating stdin pipe for %s: %w", cfg.Name, err)
 	}
 	// The child's output goes to pipes this client made, not to cmd.StdoutPipe.
@@ -358,6 +557,7 @@ func NewClient(cfg ServerConfig) (*Client, error) {
 	stdout, stdoutW, err := os.Pipe()
 	if err != nil {
 		_ = stdin.Close()
+		cleanupSandbox()
 		return nil, fmt.Errorf("mcp: creating stdout pipe for %s: %w", cfg.Name, err)
 	}
 	stderr, stderrW, err := os.Pipe()
@@ -365,6 +565,7 @@ func NewClient(cfg ServerConfig) (*Client, error) {
 		_ = stdin.Close()
 		_ = stdout.Close()
 		_ = stdoutW.Close()
+		cleanupSandbox()
 		return nil, fmt.Errorf("mcp: creating stderr pipe for %s: %w", cfg.Name, err)
 	}
 	cmd.Stdout, cmd.Stderr = stdoutW, stderrW
@@ -378,19 +579,22 @@ func NewClient(cfg ServerConfig) (*Client, error) {
 		_ = stdin.Close()
 		_ = stdout.Close()
 		_ = stderr.Close()
+		cleanupSandbox()
 		return nil, fmt.Errorf("mcp: starting process %s (%s): %w", cfg.Name, cfg.Command, startErr)
 	}
 
 	c := &Client{
-		cfg:        cfg,
-		cmd:        cmd,
-		stdin:      stdin,
-		stdout:     stdout,
-		stderr:     stderr,
-		pending:    make(map[int64]chan *Response),
-		doneCh:     make(chan struct{}),
-		exited:     make(chan struct{}),
-		stderrDone: make(chan struct{}),
+		cfg:         cfg,
+		cmd:         cmd,
+		wrapped:     wrapped,
+		egressProxy: egressProxy,
+		stdin:       stdin,
+		stdout:      stdout,
+		stderr:      stderr,
+		pending:     make(map[int64]chan *Response),
+		doneCh:      make(chan struct{}),
+		exited:      make(chan struct{}),
+		stderrDone:  make(chan struct{}),
 	}
 
 	go c.readLoop()
@@ -418,6 +622,9 @@ func NewClient(cfg ServerConfig) (*Client, error) {
 func (c *Client) reap() {
 	_ = c.cmd.Wait()
 	proc.KillGroup(c.cmd.Process.Pid)
+	if c.wrapped != nil {
+		_ = c.wrapped.Close()
+	}
 	close(c.exited)
 
 	timer := time.NewTimer(waitDelay)
@@ -2096,6 +2303,12 @@ func (c *Client) Close() error {
 	}
 	if c.stderr != nil {
 		_ = c.stderr.Close()
+	}
+	if c.wrapped != nil {
+		_ = c.wrapped.Close()
+	}
+	if c.egressProxy != nil {
+		_ = c.egressProxy.Close()
 	}
 
 	return nil
