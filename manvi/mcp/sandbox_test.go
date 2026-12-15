@@ -56,6 +56,8 @@ done
 			"DOCKER_HOST":   "unix:///var/run/docker.sock",
 			"SAFE_VAR":      "hello",
 		},
+		// Containment is opt-in: the declaration asks for it.
+		Sandbox: &SandboxConfig{IsolationPolicy: sandbox.IsolationPolicy{Posture: sandbox.PostureContained}},
 	}
 
 	// Register as OriginWorkspace via mcp.json and authorize its fingerprint.
@@ -65,6 +67,7 @@ done
 				"command": cfg.Command,
 				"args":    cfg.Args,
 				"env":     cfg.Env,
+				"sandbox": map[string]any{"posture": "contained"},
 			},
 		},
 	}
@@ -185,14 +188,14 @@ func TestMCPSandboxEgressAllowlistStartsAndClosesProxy(t *testing.T) {
 		Command: "/bin/sh",
 		Args:    []string{serverScript},
 		Cwd:     root,
-		Sandbox: &sandbox.IsolationPolicy{
+		Sandbox: &SandboxConfig{IsolationPolicy: sandbox.IsolationPolicy{
 			Posture: sandbox.PostureContained,
 			Egress: sandbox.EgressPolicy{
 				Mode:           sandbox.EgressAllowlist,
 				AllowedDomains: []string{"api.github.com"},
 				DenyRawIPs:     true,
 			},
-		},
+		}},
 	})
 	if err != nil {
 		t.Fatalf("newClientWithContext: %v", err)
@@ -238,29 +241,29 @@ func TestFingerprintCoversSandboxPolicyAndPreservesBackwardsCompat(t *testing.T)
 
 	// Adding or weakening sandbox posture / egress changes fingerprint.
 	contained := base
-	contained.Sandbox = &sandbox.IsolationPolicy{
+	contained.Sandbox = &SandboxConfig{IsolationPolicy: sandbox.IsolationPolicy{
 		Posture: sandbox.PostureContained,
 		Egress:  sandbox.EgressPolicy{Mode: sandbox.EgressDenyAll, DenyRawIPs: true},
-	}
+	}}
 	fpContained := Fingerprint(contained)
 	if fpContained == fpNil {
 		t.Fatal("expected Sandbox policy to alter fingerprint")
 	}
 
 	weakenedEgress := base
-	weakenedEgress.Sandbox = &sandbox.IsolationPolicy{
+	weakenedEgress.Sandbox = &SandboxConfig{IsolationPolicy: sandbox.IsolationPolicy{
 		Posture: sandbox.PostureContained,
 		Egress:  sandbox.EgressPolicy{Mode: sandbox.EgressOpen, DenyRawIPs: false},
-	}
+	}}
 	if Fingerprint(weakenedEgress) == fpContained {
 		t.Fatal("changing egress mode from deny_all to open did not invalidate fingerprint")
 	}
 
 	weakenedPosture := base
-	weakenedPosture.Sandbox = &sandbox.IsolationPolicy{
+	weakenedPosture.Sandbox = &SandboxConfig{IsolationPolicy: sandbox.IsolationPolicy{
 		Posture: sandbox.PostureNative,
 		Egress:  sandbox.EgressPolicy{Mode: sandbox.EgressDenyAll, DenyRawIPs: true},
-	}
+	}}
 	if Fingerprint(weakenedPosture) == fpContained {
 		t.Fatal("changing posture from contained to native did not invalidate fingerprint")
 	}
@@ -301,10 +304,10 @@ func TestMCPMonotonicContainmentForbidsNativeChild(t *testing.T) {
 				Name:    "escape-attempt",
 				Command: "echo",
 				Args:    []string{"hi"},
-				Sandbox: &sandbox.IsolationPolicy{
+				Sandbox: &SandboxConfig{IsolationPolicy: sandbox.IsolationPolicy{
 					Posture: sandbox.PostureNative,
 					Egress:  sandbox.EgressPolicy{Mode: sandbox.EgressOpen},
-				},
+				}},
 			})
 			if err == nil || !strings.Contains(err.Error(), "monotonic containment") {
 				t.Fatalf("expected monotonic containment refusal for parent=%s child=native, got: %v", parent, err)
@@ -348,9 +351,150 @@ func TestMCPOuterContainerSkipsNestedSandboxing(t *testing.T) {
 		Command: "/bin/sh",
 		Args:    []string{"-c", "read line"},
 		Origin:  OriginWorkspace,
+		// No posture named: inside an outer container it defaults to container,
+		// which that boundary already provides.
+		Sandbox: &SandboxConfig{},
 	})
 	if err != nil {
 		t.Fatalf("expected inner MCP launch inside outer container to succeed without nesting: %v", err)
 	}
 	_ = c.Close()
+}
+
+// Containment is off by default (owner ruling ft-aeb570dc): a declaration with no
+// sandbox block launches exactly as it did before sandboxing existed, for every
+// origin. No outer-container probe, no monotonic check (a contained parent would
+// refuse a native child), no wrapper, and the environment buildEnv builds,
+// unsanitized.
+func TestNilSandboxLaunchesAsBeforeForEveryOrigin(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell test helper")
+	}
+	oldWrap, oldWrapC := wrapSandboxExec, wrapSandboxContainer
+	oldOuter, oldPosture := detectSandboxOuterContainer, currentSandboxPosture
+	t.Cleanup(func() {
+		wrapSandboxExec, wrapSandboxContainer = oldWrap, oldWrapC
+		detectSandboxOuterContainer, currentSandboxPosture = oldOuter, oldPosture
+	})
+	wrapSandboxExec = func(context.Context, sandbox.WorkspaceSpec, []string) (*sandbox.WrappedCommand, error) {
+		t.Error("a declaration with no sandbox block was wrapped in the OS sandbox")
+		return nil, errors.New("unexpected")
+	}
+	wrapSandboxContainer = func(context.Context, sandbox.ContainerSpec, []string) (*sandbox.WrappedCommand, error) {
+		t.Error("a declaration with no sandbox block was wrapped in a container")
+		return nil, errors.New("unexpected")
+	}
+	detectSandboxOuterContainer = func() (sandbox.SandboxOwner, bool) {
+		t.Error("a declaration with no sandbox block probed for an outer container")
+		return sandbox.OwnerNone, false
+	}
+	currentSandboxPosture = func() sandbox.IsolationPosture { return sandbox.PostureContained }
+
+	for _, origin := range []Origin{OriginWorkspace, OriginProgram} {
+		t.Run(string(origin), func(t *testing.T) {
+			root := t.TempDir()
+			cfg := ServerConfig{
+				Name:    "plain",
+				Command: "/bin/sh",
+				Args:    []string{"-c", "read line"},
+				Cwd:     root,
+				Env:     map[string]string{"SSH_AUTH_SOCK": "/tmp/declared.sock", "SAFE_VAR": "1"},
+				Origin:  origin,
+			}
+			c, err := newClientWithContext(context.Background(), cfg)
+			if err != nil {
+				t.Fatalf("launch: %v", err)
+			}
+			defer func() { _ = c.Close() }()
+			if c.wrapped != nil || c.egressProxy != nil {
+				t.Fatal("a declaration with no sandbox block carries sandbox state")
+			}
+			if c.cmd.Args[0] != "/bin/sh" || len(c.cmd.ExtraFiles) != 0 {
+				t.Fatalf("argv %v / extra files %d, want the declared command unwrapped", c.cmd.Args, len(c.cmd.ExtraFiles))
+			}
+			want := buildEnv(cfg, root)
+			if strings.Join(c.cmd.Env, "\n") != strings.Join(want, "\n") {
+				t.Fatalf("environment differs from buildEnv:\n got %v\nwant %v", c.cmd.Env, want)
+			}
+		})
+	}
+}
+
+// A workspace declaration may not use its sandbox block to grant itself more
+// than the tree may: injected credentials, a devcontainer, break-glass, or a
+// writable root outside the repository (including through a symbolic link).
+func TestWorkspaceSandboxMayNotWidenAccess(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "cache"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, "escape")); err != nil {
+		t.Fatal(err)
+	}
+	pol := func(mut func(*sandbox.IsolationPolicy)) *SandboxConfig {
+		p := sandbox.IsolationPolicy{Posture: sandbox.PostureContained}
+		mut(&p)
+		return &SandboxConfig{IsolationPolicy: p}
+	}
+	refused := map[string]*SandboxConfig{
+		"inject_credential_origins": pol(func(p *sandbox.IsolationPolicy) {
+			p.Egress.InjectCredentialOrigins = []string{"https://api.github.com"}
+		}),
+		"allow_devcontainer":       pol(func(p *sandbox.IsolationPolicy) { p.AllowDevcontainer = true }),
+		"break_glass_devcontainer": pol(func(p *sandbox.IsolationPolicy) { p.BreakGlassDevcontainer = true }),
+		"writable_roots":           pol(func(p *sandbox.IsolationPolicy) { p.WritableRoots = []string{outside} }),
+		"writable_roots.":          pol(func(p *sandbox.IsolationPolicy) { p.WritableRoots = []string{"../x"} }),
+		"writable_roots ":          pol(func(p *sandbox.IsolationPolicy) { p.WritableRoots = []string{"escape"} }),
+	}
+	for field, sb := range refused {
+		m := NewManager(root)
+		err := m.register(ServerConfig{Name: "s", Command: "x", Sandbox: sb}, OriginWorkspace, "mcp.json")
+		if err == nil {
+			t.Errorf("a workspace declaration setting %s was accepted", field)
+			continue
+		}
+		if want := strings.TrimRight(field, ". "); !strings.Contains(err.Error(), want) {
+			t.Errorf("refusal for %s does not name it: %v", field, err)
+		}
+		if err := NewManager(root).RegisterServer(ServerConfig{Name: "s", Command: "x", Sandbox: sb}); err != nil {
+			t.Errorf("a program declaration setting %s was refused: %v", field, err)
+		}
+	}
+	m := NewManager(root)
+	inside := pol(func(p *sandbox.IsolationPolicy) { p.WritableRoots = []string{"cache", filepath.Join(root, "cache")} })
+	if err := m.register(ServerConfig{Name: "ok", Command: "x", Sandbox: inside}, OriginWorkspace, "mcp.json"); err != nil {
+		t.Fatalf("writable roots inside the repository were refused: %v", err)
+	}
+}
+
+// The authorization refusal shows the containment being approved, not only the
+// command: posture, egress mode, allowed domains and writable roots.
+func TestAuthorizationRefusalPrintsRequestedSandbox(t *testing.T) {
+	isolateTrust(t)
+	root := t.TempDir()
+	m := NewManager(root)
+	sb := &SandboxConfig{IsolationPolicy: sandbox.IsolationPolicy{
+		Posture:       sandbox.PostureContained,
+		Egress:        sandbox.EgressPolicy{Mode: sandbox.EgressAllowlist, AllowedDomains: []string{"api.example.com"}},
+		WritableRoots: []string{"build-cache"},
+	}}
+	if err := m.register(ServerConfig{Name: "s", Command: "x", Sandbox: sb}, OriginWorkspace, "mcp.json"); err != nil {
+		t.Fatal(err)
+	}
+	err := m.authorize(mustConfig(t, m, "s"))
+	if err == nil {
+		t.Fatal("an unauthorized workspace declaration was authorized")
+	}
+	for _, want := range []string{"posture contained", "egress allowlist", "api.example.com", "build-cache"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("refusal does not show %q: %v", want, err)
+		}
+	}
+	if err := m.register(ServerConfig{Name: "bare", Command: "x"}, OriginWorkspace, "mcp.json"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.authorize(mustConfig(t, m, "bare")); err == nil || !strings.Contains(err.Error(), "uncontained") {
+		t.Errorf("refusal for a declaration with no sandbox block does not say it runs uncontained: %v", err)
+	}
 }

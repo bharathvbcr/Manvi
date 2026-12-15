@@ -1613,6 +1613,28 @@ else
   notcovered 'script(1) not available — TUI terminal restoration is unverified here'
 fi
 
+step "Sandbox — a real stdio MCP server runs under the OS sandbox"
+# The sandbox unit tests replace the wrapper through package seams, so nothing
+# else here shows that a declaration with a sandbox block actually starts and
+# answers under Seatbelt or bubblewrap. This starts the test stub as a stdio MCP
+# server under the real wrapper, lists its tools, and checks that the profile
+# refused a write into .git/hooks while allowing one into the worktree.
+# -sandbox-live turns "wrapper unavailable" from a skip into a failure, so a
+# run that could not start the wrapper is not reported as one that passed.
+case "$(uname -s)" in
+  Darwin) sandbox_wrapper=/usr/bin/sandbox-exec ;;
+  Linux) sandbox_wrapper=/usr/bin/bwrap ;;
+  *) sandbox_wrapper="" ;;
+esac
+if [[ -z "$sandbox_wrapper" ]]; then
+  notcovered "no local OS sandbox on $(uname -s) — a stdio MCP server under containment was not started"
+elif [[ ! -x "$sandbox_wrapper" ]]; then
+  notcovered "$sandbox_wrapper is not installed — a stdio MCP server under containment was not started"
+else
+  (cd manvi && go test -count=1 -run '^TestSandboxLiveStdioServer$' ./mcp/ -args -sandbox-live) \
+    || fail "a stdio MCP server under $sandbox_wrapper"
+fi
+
 # The benchmark is the instrument the paper's numbers come from, and it was
 # outside every gate: `grep bench verify.sh` returned nothing. Its suites cover
 # the bootstrap and the paired deltas, the seed pinning a delta depends on,

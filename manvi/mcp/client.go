@@ -93,11 +93,13 @@ type ServerConfig struct {
 	// covered by the authorization fingerprint — so a declaration cannot start
 	// forwarding a new variable without being authorized again.
 	EnvPassthrough []string `json:"env_passthrough,omitempty"`
-	// Sandbox optionally overrides the isolation policy for this MCP server.
-	// Covered by the authorization fingerprint when present so any weakening of
-	// posture or egress rules requires re-authorization. Workspace declarations
-	// default to PostureContained with EgressDenyAll when nil.
-	Sandbox *sandbox.IsolationPolicy `json:"sandbox,omitempty"`
+	// Sandbox opts this server into containment. Containment is off by default
+	// (owner ruling ft-aeb570dc): with no sandbox block a server launches exactly
+	// as it did before sandboxing existed, whatever its origin. When present it
+	// is covered by the authorization fingerprint, so any change to posture or
+	// egress needs authorizing again; a workspace declaration may not use it to
+	// widen access (see validateDeclaration).
+	Sandbox *SandboxConfig `json:"sandbox,omitempty"`
 
 	// Origin says where this declaration came from, and it is deliberately not
 	// settable from JSON: a file in a checked-out tree must not be able to
@@ -351,11 +353,23 @@ var (
 	currentSandboxPosture       = sandbox.CurrentIsolationPosture
 )
 
-// resolveMCPIsolationPolicy determines the effective sandbox policy for an MCP
-// server launch and whether a local sandbox wrapper should be applied.
+// SandboxConfig is a declaration's sandbox block: the isolation policy, plus
+// the image a container posture runs in. There is no default image: container
+// posture needs one, digest-pinned or already present locally.
+type SandboxConfig struct {
+	sandbox.IsolationPolicy
+	Image string `json:"image,omitempty"`
+}
+
+// resolveMCPIsolationPolicy determines the effective sandbox policy for a
+// declaration that carries a sandbox block, and whether a local sandbox wrapper
+// should be applied. A declaration without one is never routed here.
 func resolveMCPIsolationPolicy(cfg ServerConfig, inOuterContainer bool) (sandbox.IsolationPolicy, bool, error) {
-	if cfg.Sandbox != nil {
-		p := *cfg.Sandbox
+	if cfg.Sandbox == nil {
+		return sandbox.IsolationPolicy{}, false, fmt.Errorf("mcp: server %q has no sandbox block", cfg.Name)
+	}
+	{
+		p := cfg.Sandbox.IsolationPolicy
 		if p.Posture == "" {
 			if inOuterContainer {
 				p.Posture = sandbox.PostureContainer
@@ -378,36 +392,6 @@ func resolveMCPIsolationPolicy(cfg ServerConfig, inOuterContainer bool) (sandbox
 		}
 		return p, p.Posture != sandbox.PostureNative, nil
 	}
-	if cfg.Origin == OriginWorkspace {
-		posture := sandbox.PostureContained
-		if inOuterContainer {
-			posture = sandbox.PostureContainer
-		}
-		return sandbox.IsolationPolicy{
-			Posture: posture,
-			Egress: sandbox.EgressPolicy{
-				Mode:       sandbox.EgressDenyAll,
-				DenyRawIPs: true,
-			},
-		}, true, nil
-	}
-	// In-process programmatic declarations without an explicit Sandbox field
-	// inherit the outer container posture when inside one, or stay native when
-	// the parent is native.
-	if inOuterContainer {
-		return sandbox.IsolationPolicy{
-			Posture: sandbox.PostureContainer,
-			Egress: sandbox.EgressPolicy{
-				Mode: sandbox.EgressOpen,
-			},
-		}, false, nil
-	}
-	return sandbox.IsolationPolicy{
-		Posture: sandbox.PostureNative,
-		Egress: sandbox.EgressPolicy{
-			Mode: sandbox.EgressOpen,
-		},
-	}, false, nil
 }
 
 // NewClient spawns a new MCP server subprocess and connects stdio pipes.
@@ -421,6 +405,18 @@ func newClientWithContext(ctx context.Context, cfg ServerConfig) (*Client, error
 	}
 	if ctx == nil {
 		ctx = context.Background()
+	}
+
+	if cfg.Sandbox == nil {
+		// Containment is opt-in. With no sandbox block the server launches
+		// exactly as it did before sandboxing existed: no outer-container probe,
+		// no monotonic check, no wrapper, and the environment buildEnv builds.
+		cmd := exec.Command(cfg.Command, cfg.Args...)
+		if cfg.Cwd != "" {
+			cmd.Dir = cfg.Cwd
+		}
+		// The child's environment is constructed, never inherited. See buildEnv.
+		return startClient(cfg, cmd, buildEnv(cfg, cmd.Dir), nil, nil)
 	}
 
 	_, inOuterContainer := detectSandboxOuterContainer()
@@ -506,6 +502,7 @@ func newClientWithContext(ctx context.Context, cfg ServerConfig) (*Client, error
 				WorktreeRoot:           worktreeRoot,
 				WritableRoots:          effPolicy.WritableRoots,
 				Runtime:                effPolicy.Runtime,
+				Image:                  cfg.Sandbox.Image,
 				Limits:                 effPolicy.Limits,
 				Egress:                 egressPolicy,
 				Env:                    childEnv,
@@ -542,8 +539,22 @@ func newClientWithContext(ctx context.Context, cfg ServerConfig) (*Client, error
 	if cfg.Cwd != "" {
 		cmd.Dir = cfg.Cwd
 	}
+	return startClient(cfg, cmd, childEnv, wrapped, egressProxy)
+}
 
-	cmd.Env = childEnv
+// startClient starts cmd with env as its whole environment and connects its
+// stdio. wrapped and egressProxy, when set, belong to the client from here on:
+// they are released on every failure path and by Close and reap.
+func startClient(cfg ServerConfig, cmd *exec.Cmd, env []string, wrapped *sandbox.WrappedCommand, egressProxy *sandbox.EgressProxy) (*Client, error) {
+	cleanupSandbox := func() {
+		if wrapped != nil {
+			_ = wrapped.Close()
+		}
+		if egressProxy != nil {
+			_ = egressProxy.Close()
+		}
+	}
+	cmd.Env = env
 	proc.ConfigureOwnGroup(cmd)
 
 	stdin, err := cmd.StdinPipe()
