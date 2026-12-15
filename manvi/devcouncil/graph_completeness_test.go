@@ -109,12 +109,12 @@ func TestGraphCompletenessAllFiveGapClassesAcrossTools(t *testing.T) {
 		skipGraphContext   bool // unrecorded_sites is not part of legacy devmap deps wire shape
 	}{
 		{
-			name:             "truncated true",
-			statusJSON:       completenessStatusJSON(true, ""),
-			exploreJSON:      `{"definitions":{"hidden":3,"items":[],"resolution":"Available","shown":0,"total":3,"tokens_used":10,"truncated":true},"blast_radius":{"layers":{"hidden":0,"items":[],"resolution":"Available","shown":0,"total":0,"tokens_used":0,"truncated":false},"seeds":[],"seeds_total":0,"total_impacted":0,"unmatched_targets":[]},"budget":{"total":3000},"limit":10,"query":"Foo"}`,
-			writersJSON:      `{"symbol":"pkg/a.go::Counter","writers":[],"shown":0,"total":2,"hidden":2,"truncated":true,"walk_incomplete":false,"unrecorded_sites":0}`,
-			depsJSON:         `{"items":[{"source_file":"pkg/a.go","target_file":"pkg/b.go"}],"hidden":4}`,
-			wantReason:       "truncated",
+			name:        "truncated true",
+			statusJSON:  completenessStatusJSON(true, ""),
+			exploreJSON: `{"definitions":{"hidden":3,"items":[],"resolution":"Available","shown":0,"total":3,"tokens_used":10,"truncated":true},"blast_radius":{"layers":{"hidden":0,"items":[],"resolution":"Available","shown":0,"total":0,"tokens_used":0,"truncated":false},"seeds":[],"seeds_total":0,"total_impacted":0,"unmatched_targets":[]},"budget":{"total":3000},"limit":10,"query":"Foo"}`,
+			writersJSON: `{"symbol":"pkg/a.go::Counter","writers":[],"shown":0,"total":2,"hidden":2,"truncated":true,"walk_incomplete":false,"unrecorded_sites":0}`,
+			depsJSON:    `{"items":[{"source_file":"pkg/a.go","target_file":"pkg/b.go"}],"hidden":4}`,
+			wantReason:  "truncated",
 		},
 		{
 			name:        "walk_incomplete",
