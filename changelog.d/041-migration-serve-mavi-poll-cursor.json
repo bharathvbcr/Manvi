@@ -1,0 +1,13 @@
+{
+  "kind": "migration",
+  "consumers": [
+    "serve",
+    "waylode"
+  ],
+  "summary": "`work.mavi.poll` now reads from a bounded per-session ring buffer (1024 events, 8 MiB) instead of an unbounded queue, and pages its answer (256 events by default, `max_events` up to 1024, 2 MiB per page). The request gains optional `after_seq` and `max_events`; the result gains optional `next_seq`, `has_more` and `dropped_events` (protocol 1, additive). A caller that omits `after_seq` keeps the old drain-style behaviour through a per-session read cursor. `ended` (and `exit_error`) are reported only on the page that delivers a finished session's last buffered event, so a caller that stops polling on `ended` still receives the whole backlog. Finished sessions no longer count toward the 32-session limit; they stay pollable for 10 minutes (at most 64 are kept). `ManagedRunner.Close` now waits for Mavi sessions to exit, and standalone `manvi serve --listen` registers the `work.budget.*` operations it already advertised.",
+  "migration_steps": [
+    "Hosts that poll a session with more than 256 queued events: pass `after_seq` (start at 0, then the previous `next_seq`) and keep polling while `has_more` is true; a retried poll with the same `after_seq` returns the same page.",
+    "Treat a non-zero `dropped_events` as a gap: events older than the ring buffer were discarded before this poll read them."
+  ],
+  "pr": 481
+}
