@@ -80,6 +80,7 @@ type LoopTelemetry struct {
 	Bounces                  int                `json:"bounces"`
 	BouncesExhausted         bool               `json:"bounces_exhausted"`
 	SensorVerdict            string             `json:"sensor_verdict"`
+	GateFindings             map[string]int     `json:"gate_findings,omitempty"`
 	ToolActivations          int                `json:"tool_activations"`
 	ToolDeactivations        int                `json:"tool_deactivations"`
 }
@@ -363,6 +364,16 @@ func CollectTelemetry(
 						}
 					}
 					unknownKindsMore += d.UnknownKindsMore
+				}
+			case session.VerifyReport:
+				var vr session.VerifyReportData
+				if err := json.Unmarshal(ev.Data, &vr); err == nil && len(vr.GateFindings) > 0 {
+					if tel.Loop.GateFindings == nil {
+						tel.Loop.GateFindings = map[string]int{}
+					}
+					for gate, count := range vr.GateFindings {
+						tel.Loop.GateFindings[gate] += count
+					}
 				}
 			case session.ToolResult:
 				var r session.ToolResultData

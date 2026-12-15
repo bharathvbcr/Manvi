@@ -1,0 +1,8 @@
+{
+  "name": "go_retry_queue",
+  "kind": "shell",
+  "hidden": "hidden_test.sh",
+  "protect": ["queue_test.go"],
+  "timeout": 90,
+  "blurb": "multi-file Go retry queue with capped exponential backoff and dead-letter routing"
+}

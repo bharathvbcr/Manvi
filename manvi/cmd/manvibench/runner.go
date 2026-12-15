@@ -8,6 +8,7 @@ import (
 	"io"
 	"math/rand/v2"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/internal/harnessrun"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
@@ -75,8 +77,16 @@ type RunnerConfig struct {
 	DevMapMode   string
 	DevMapBin    string
 	DevMapSHA256 string
-	Out          io.Writer
-	Notes        io.Writer
+	// EndOfTurnCheck, DCVerifyGate, DCVerifyBin and PostTurnMaxBounces arm
+	// the in-process agent's end-of-turn verification sensor
+	// (--end-of-turn-check, --dcverify-gate, --dcverify-bin,
+	// --post-turn-max-bounces).
+	EndOfTurnCheck     bool
+	DCVerifyGate       bool
+	DCVerifyBin        string
+	PostTurnMaxBounces int
+	Out                io.Writer
+	Notes              io.Writer
 	// ProviderOverride, when non-nil, injects a deterministic provider (such as
 	// replay.Provider) for testing without contacting a live LLM endpoint.
 	ProviderOverride llm.Provider
@@ -185,6 +195,24 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 	if cfg.NumPredict < 0 {
 		return RunResult{}, fmt.Errorf("--num-predict must be >= 0, got %d", cfg.NumPredict)
 	}
+	if cfg.PostTurnMaxBounces < 0 {
+		return RunResult{}, fmt.Errorf("--post-turn-max-bounces must be >= 0, got %d", cfg.PostTurnMaxBounces)
+	}
+	gateActive := cfg.EndOfTurnCheck || cfg.DCVerifyGate
+	effectiveMaxBounces := cfg.PostTurnMaxBounces
+	if gateActive && effectiveMaxBounces == 0 {
+		effectiveMaxBounces = agent.MaxCheckpointBounces
+	}
+	dcverifyBin := resolveDCVerifyBin(cfg.DCVerifyBin)
+	if cfg.DCVerifyGate {
+		if dcverifyBin == "" {
+			return RunResult{}, fmt.Errorf("--dcverify-gate requires a healthy dcverify binary via --dcverify-bin or MANVI_VERIFY_BINARY")
+		}
+		if err := devcouncil.VerifierAvailable(ctx, dcverifyBin); err != nil {
+			return RunResult{}, fmt.Errorf("--dcverify-gate startup probe failed for %q: %w", dcverifyBin, err)
+		}
+		_, _ = fmt.Fprintf(cfg.Notes, "[manvibench] dcverify startup probe ok: %s\n", dcverifyBin)
+	}
 	if cfg.ConfigName == "" {
 		cfg.ConfigName = "manvi"
 	}
@@ -250,6 +278,13 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 	}
 	if err := refuseUncontainedHarnesses(active, allowUncontained); err != nil {
 		return RunResult{}, err
+	}
+	if gateActive {
+		for _, d := range active {
+			if d.name != "manvi" {
+				return RunResult{}, fmt.Errorf("--end-of-turn-check / --dcverify-gate arm only the in-process manvi harness; %q has no end-of-turn sensor", d.name)
+			}
+		}
 	}
 	if devmapCfg.Mode == DevMapModeOn {
 		for _, d := range active {
@@ -432,19 +467,25 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 	multiHarness := len(requested) > 1 || (len(active) == 1 && active[0].name != "manvi")
 
 	configMeta := map[string]any{
-		"name":            cfg.ConfigName,
-		"runner":          "manvibench",
-		"provider":        providerName,
-		"core_tools_only": cfg.CoreToolsOnly,
-		"effort":          cfg.Effort,
-		"effort_ceiling":  cfg.EffortCeiling,
-		"harnesses":       requested,
-		"devmap_mode":     devmapCfg.Mode,
-		"devmap_sha256":   devmapCfg.SHA256,
+		"name":                  cfg.ConfigName,
+		"runner":                "manvibench",
+		"provider":              providerName,
+		"core_tools_only":       cfg.CoreToolsOnly,
+		"effort":                cfg.Effort,
+		"effort_ceiling":        cfg.EffortCeiling,
+		"harnesses":             requested,
+		"devmap_mode":           devmapCfg.Mode,
+		"devmap_sha256":         devmapCfg.SHA256,
+		"end_of_turn_check":     gateActive,
+		"dcverify_gate":         cfg.DCVerifyGate,
+		"post_turn_max_bounces": effectiveMaxBounces,
 	}
 	protocol := buildProtocol(ctx, cfg, reg, providerName, maxSteps, allowUncontained)
 	protocol["schedule_mode"] = scheduleMode
 	protocol["schedule_seed"] = cfg.ScheduleSeed
+	protocol["end_of_turn_check"] = gateActive
+	protocol["dcverify_gate"] = cfg.DCVerifyGate
+	protocol["post_turn_max_bounces"] = effectiveMaxBounces
 	var seedBase any
 	if cfg.Seed != nil {
 		seedBase = *cfg.Seed
@@ -479,6 +520,11 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 			})
 		}
 		runMeta["unavailable_harnesses"] = unavailList
+	}
+
+	gateSettings := episodeGate{active: gateActive, maxBounces: effectiveMaxBounces}
+	if cfg.DCVerifyGate {
+		gateSettings.dcverifyBin = dcverifyBin
 	}
 
 	written := 0
@@ -518,7 +564,7 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 
 			payload, transcript, err := runOneEpisodeWithDriver(
 				ctx, cfg, reg, rd.driver, task, round.Rep, epSeed, maxSteps,
-				allowUncontained, modelLabel, devmapCfg, harnessConfigMeta, harnessProtocol, runMeta, resolvedLocal,
+				allowUncontained, modelLabel, devmapCfg, gateSettings, harnessConfigMeta, harnessProtocol, runMeta, resolvedLocal,
 			)
 			if err != nil {
 				return RunResult{}, err
@@ -685,6 +731,7 @@ func runOneEpisodeWithDriver(
 	allowUncontained bool,
 	cellModel string,
 	devmapCfg DevMapConfig,
+	gate episodeGate,
 	configMeta map[string]any,
 	protocol map[string]any,
 	runMeta map[string]any,
@@ -711,6 +758,11 @@ func runOneEpisodeWithDriver(
 	}
 	if err := task.MaterialiseContext(ctx, sandboxDir); err != nil {
 		return EpisodePayload{}, nil, err
+	}
+	if gate.active {
+		if err := initSandboxGitRepo(ctx, sandboxDir); err != nil {
+			return EpisodePayload{}, nil, fmt.Errorf("init sandbox git baseline for %s: %w", task.Meta.Name, err)
+		}
 	}
 
 	devmapIndexed := false
@@ -747,9 +799,15 @@ func runOneEpisodeWithDriver(
 		ResolvedLocal:    resolvedLocal,
 		DevMapEnabled:    devmapCfg.Mode == DevMapModeOn,
 		ExtraDenyPaths:   devmapDeny,
+		Gate:             gate,
 	})
 	if err != nil {
 		return EpisodePayload{}, nil, err
+	}
+	if gate.active {
+		// Remove the harness-created baseline .git directory before hidden-test
+		// grading so mh.bench verify does not list .git internals as agent additions.
+		_ = os.RemoveAll(filepath.Join(sandboxDir, ".git"))
 	}
 
 	verifyCtx, verifyCancel := context.WithTimeout(ctx, time.Duration(task.Meta.Timeout+30)*time.Second)
@@ -1071,6 +1129,57 @@ func buildBenchSystemPrompt(task Task, sandboxDir string, devmapEnabled bool) st
 		fmt.Fprintf(&b, "Protected files (do not modify): %s\n", strings.Join(task.Meta.Protect, ", "))
 	}
 	return b.String()
+}
+
+// episodeGate carries a run's end-of-turn verification settings to each
+// episode: whether the sensor is armed, the dcverify binary (only with
+// --dcverify-gate) and the bounce ceiling.
+type episodeGate struct {
+	active      bool
+	dcverifyBin string
+	maxBounces  int
+}
+
+func resolveDCVerifyBin(flagVal string) string {
+	bin := strings.TrimSpace(flagVal)
+	if bin == "" {
+		bin = strings.TrimSpace(os.Getenv("MANVI_VERIFY_BINARY"))
+	}
+	if bin != "" && (strings.ContainsRune(bin, os.PathSeparator) || strings.Contains(bin, "/")) {
+		if abs, err := filepath.Abs(bin); err == nil {
+			return abs
+		}
+	}
+	return bin
+}
+
+// initSandboxGitRepo creates a clean baseline git repository in sandboxDir so
+// devcouncil.NewPathVerifier's CaptureBaseline and scopedDiff can attribute
+// the episode's exact edits. .git is listed in bench/mh/bench.py TRANSIENT_DIRS
+// so hidden-test grading ignores it.
+func initSandboxGitRepo(ctx context.Context, sandboxDir string) error {
+	run := func(args ...string) error {
+		cmd := exec.CommandContext(ctx, "git", args...) //nolint:gosec // fixed git subcommands on episode sandbox
+		cmd.Dir = sandboxDir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=manvibench",
+			"GIT_AUTHOR_EMAIL=manvibench@local",
+			"GIT_COMMITTER_NAME=manvibench",
+			"GIT_COMMITTER_EMAIL=manvibench@local",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("git %s: %w (%s)", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+		}
+		return nil
+	}
+	if err := run("init", "-q"); err != nil {
+		return err
+	}
+	if err := run("add", "-A"); err != nil {
+		return err
+	}
+	return run("-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "initial task setup")
 }
 
 // refuseUnappliedProtocolFlags refuses a sampling or endpoint flag that the

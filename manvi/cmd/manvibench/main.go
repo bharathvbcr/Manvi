@@ -29,47 +29,51 @@ func main() {
 func runCLI(args []string) error {
 	fs := flag.NewFlagSet("manvibench", flag.ContinueOnError)
 	var (
-		benchRoot        string
-		tasksDir         string
-		manifestPath     string
-		resultsDir       string
-		workDir          string
-		provider         string
-		replayDir        string
-		model            string
-		localRuntime     string
-		configName       string
-		tag              string
-		tasksCSV         string
-		harnessesCSV     string
-		manviCLI         bool
-		scheduleMode     string
-		scheduleSeed     int64
-		repeat           int
-		repOffset        int
-		maxSteps         int
-		timeout          time.Duration
-		effort           string
-		effortCeiling    string
-		seedVal          int
-		tempVal          float64
-		topPVal          float64
-		numCtx           int
-		numPredict       int
-		think            bool
-		baseURL          string
-		coreToolsOnly    bool
-		force            bool
-		shareGPU         bool
-		allowUncontained bool
-		transcripts      bool
-		allowRemoteBase  bool
-		allowClone       bool
-		devmapMode       string
-		devmapBin        string
-		devmapSHA256     string
-		cpuProfile       string
-		memProfile       string
+		benchRoot          string
+		tasksDir           string
+		manifestPath       string
+		resultsDir         string
+		workDir            string
+		provider           string
+		replayDir          string
+		model              string
+		localRuntime       string
+		configName         string
+		tag                string
+		tasksCSV           string
+		harnessesCSV       string
+		manviCLI           bool
+		scheduleMode       string
+		scheduleSeed       int64
+		repeat             int
+		repOffset          int
+		maxSteps           int
+		timeout            time.Duration
+		effort             string
+		effortCeiling      string
+		seedVal            int
+		tempVal            float64
+		topPVal            float64
+		numCtx             int
+		numPredict         int
+		think              bool
+		baseURL            string
+		coreToolsOnly      bool
+		force              bool
+		shareGPU           bool
+		allowUncontained   bool
+		transcripts        bool
+		allowRemoteBase    bool
+		allowClone         bool
+		devmapMode         string
+		devmapBin          string
+		devmapSHA256       string
+		endOfTurnCheck     bool
+		dcverifyGate       bool
+		dcverifyBin        string
+		postTurnMaxBounces int
+		cpuProfile         string
+		memProfile         string
 	)
 	fs.StringVar(&benchRoot, "bench-root", defaultBenchRoot(), "Path to the bench/ directory")
 	fs.StringVar(&tasksDir, "tasks-dir", "", "Path to bench/tasks/ (default: <bench-root>/tasks)")
@@ -110,6 +114,10 @@ func runCLI(args []string) error {
 	fs.StringVar(&devmapMode, "devmap-mode", DevMapModeOff, "DevMap lift evaluation arm mode (off or on)")
 	fs.StringVar(&devmapBin, "devmap-bin", "", "Path to pinned devmap binary (used when --devmap-mode=on)")
 	fs.StringVar(&devmapSHA256, "devmap-sha256", "", "Expected hex SHA-256 checksum of the devmap binary")
+	fs.BoolVar(&endOfTurnCheck, "end-of-turn-check", false, "Enable end-of-turn verification sensor on each episode turn")
+	fs.BoolVar(&dcverifyGate, "dcverify-gate", false, "Enable dcverify rigor gates on end-of-turn verification (fails closed if binary is unhealthy)")
+	fs.StringVar(&dcverifyBin, "dcverify-bin", "", "Path to dcverify binary (falls back to MANVI_VERIFY_BINARY)")
+	fs.IntVar(&postTurnMaxBounces, "post-turn-max-bounces", 0, "Maximum post-turn verification bounces per turn (0 uses harness default when gate is enabled)")
 	fs.StringVar(&cpuProfile, "cpuprofile", "", "Write Go CPU profile to this file")
 	fs.StringVar(&memProfile, "memprofile", "", "Write Go heap memory profile to this file")
 
@@ -211,6 +219,10 @@ func runCLI(args []string) error {
 		DevMapMode:         devmapMode,
 		DevMapBin:          devmapBin,
 		DevMapSHA256:       devmapSHA256,
+		EndOfTurnCheck:     endOfTurnCheck,
+		DCVerifyGate:       dcverifyGate,
+		DCVerifyBin:        dcverifyBin,
+		PostTurnMaxBounces: postTurnMaxBounces,
 		Out:                os.Stdout,
 		Notes:              os.Stderr,
 	})

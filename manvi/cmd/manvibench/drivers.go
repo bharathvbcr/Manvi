@@ -21,6 +21,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
+	"github.com/bharathvbcr/Manvi/manvi/harness"
 	"github.com/bharathvbcr/Manvi/manvi/internal/harnessrun"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/replay"
@@ -78,6 +79,8 @@ type EpisodeRequest struct {
 	// containment denies (the control arm's host devmap binaries).
 	DevMapEnabled  bool
 	ExtraDenyPaths []string
+	// Gate arms the in-process agent's end-of-turn verification sensor.
+	Gate episodeGate
 }
 
 // DriverOutcome is the normalized result of executing one episode under any
@@ -296,6 +299,27 @@ func (d *ManviInProcessDriver) RunEpisode(ctx context.Context, req EpisodeReques
 	sessionID := fmt.Sprintf("manvibench-%s-rep%d-%d", req.Task.Meta.Name, req.Rep, time.Now().UnixNano())
 	systemPrompt := buildBenchSystemPrompt(req.Task, req.SandboxDir, req.DevMapEnabled)
 
+	var sensor *harnessrun.Sensor
+	if req.Gate.active {
+		verifier, err := devcouncil.NewPathVerifier(req.SandboxDir, req.Gate.dcverifyBin, "")
+		if err != nil {
+			return DriverOutcome{}, fmt.Errorf("build path verifier for %s: %w", req.Task.Meta.Name, err)
+		}
+		var policy harnessrun.TurnStoppingPolicy
+		if req.Gate.maxBounces > 0 {
+			policy = harnessrun.PostTurnPolicyFromSpec(&harness.PostTurnPolicy{
+				MaxBounces: req.Gate.maxBounces,
+			}, req.Flags)
+		}
+		sensor = &harnessrun.Sensor{
+			Native:  verifier,
+			Log:     log,
+			Flags:   req.Flags,
+			Policy:  policy,
+			Command: harnessrun.OperatorVerifyCommand(),
+		}
+	}
+
 	if req.SubAgentOverride == nil {
 		subRunner.attach(benchSubAgentConfig{
 			provider:        env.Provider,
@@ -314,9 +338,18 @@ func (d *ManviInProcessDriver) RunEpisode(ctx context.Context, req EpisodeReques
 	}
 
 	loop, err := harnessrun.NewTurnLoop(harnessrun.TurnFace{
-		MaxSteps: req.MaxSteps,
+		MaxSteps:       req.MaxSteps,
+		EndOfTurnCheck: req.Gate.active,
 		AttachBus: func(loopBus *bus.Bus) error {
-			return busStats.Attach(loopBus)
+			if err := busStats.Attach(loopBus); err != nil {
+				return err
+			}
+			if sensor != nil {
+				if err := harnessrun.AttachSensor(loopBus, sensor); err != nil {
+					return fmt.Errorf("attach end-of-turn sensor: %w", err)
+				}
+			}
+			return nil
 		},
 	}, harnessrun.TurnDeps{
 		Provider:        env.Provider,
