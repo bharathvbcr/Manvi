@@ -300,6 +300,11 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 	var managed *serve.ManagedRunner
 	var scan *serve.ScanRunner
 	var verify *serve.VerifyRunner
+	var memguardClient *serve.MemguardClient
+	// The native manvi session runs as this binary re-executed in an isolated
+	// worker process. Which binary that is gets resolved once, here, from the
+	// running executable: never from PATH, and never per run.
+	selfProgram := managedWorkerProgram()
 	managedFactory := func(ctx context.Context, options codingagent.Options) (serve.ManagedSession, error) {
 		// Routed on the stored run's provider. Returning a typed-nil
 		// session on error would let the runner dereference it, so each
@@ -338,7 +343,7 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 			}
 			return session, nil
 		case "manvi":
-			options.Program = toolBinary("MANVI_BIN", "manvi")
+			options.Program = selfProgram
 			session, err := codingagent.StartManvi(ctx, options)
 			if err != nil {
 				return nil, err
@@ -393,7 +398,8 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 			return err
 		}
 		if memguardSocket != "" {
-			managed.SetMemguardClient(serve.NewMemguardClient(memguardSocket, notes))
+			memguardClient = serve.NewMemguardClient(memguardSocket, notes)
+			managed.SetMemguardClient(memguardClient)
 		}
 		if creditAuthProvider != nil {
 			managed.SetCreditAuthorizerProvider(creditAuthProvider)
@@ -442,6 +448,9 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 	resourceSteward.Start(ctx)
 	if managed != nil {
 		managed.SetResourceSteward(resourceSteward)
+	}
+	if memguardClient != nil {
+		resourceSteward.SetMemguardStatusSource(memguardClient.Status)
 	}
 	options := serve.Options{
 		HardRules:       hardRules,

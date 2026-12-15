@@ -1,0 +1,8 @@
+{
+  "kind": "added",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "Open gaps now live in the schema-validated `docs/gaps.yaml`, rendered deterministically to `docs/gaps.md` by `scripts/render-gaps.mjs` and checked offline by `./verify.sh` (a stale `last_verified` is a warning, never a failure). The frozen `docs/KNOWN_GAPS.md` moved to `docs/archive/KNOWN_GAPS.md` with an archive banner; its still-open items became MANVI-GAP-008 and MANVI-GAP-009. A scheduled `gaps-sync` workflow reports drift between the registry and linked GitHub issues read-only; posting reminder comments is a separate manual `workflow_dispatch` job (`post_comments`, default false) that only comments, deduplicated, at most 10 per run.",
+  "pr": 498
+}

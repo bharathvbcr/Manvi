@@ -2219,6 +2219,31 @@
             }
           }
         },
+        "memguard": {
+          "type": "object",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "fields": {
+            "connected": {
+              "type": "boolean",
+              "required": true
+            },
+            "peer": {
+              "type": "string",
+              "required": true
+            },
+            "peer_detail": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "socket": {
+              "type": "string",
+              "required": true
+            }
+          }
+        },
         "missing_sensors": {
           "type": "array",
           "required": false,

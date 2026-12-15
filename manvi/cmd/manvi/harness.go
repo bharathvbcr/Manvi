@@ -19,6 +19,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/harness"
 	"github.com/bharathvbcr/Manvi/manvi/mcp"
+	"github.com/bharathvbcr/Manvi/manvi/serve"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
@@ -89,6 +90,11 @@ func buildNativeTools(reg *flags.Registry, approver ui.Approver, work *devcounci
 	mc := warmMapClient(root)
 
 	native, err := devcouncil.New(devcouncil.Deps{
+		// Read from memguard's published host state on each call: this
+		// process starts no steward and no memguard client of its own.
+		PressureSnapshot: func() (devcouncil.PressureSnapshot, bool) {
+			return serve.PressureSnapshotFromHostState("", time.Now())
+		},
 		Store:          storeClient(),
 		Gate:           g,
 		Root:           root,

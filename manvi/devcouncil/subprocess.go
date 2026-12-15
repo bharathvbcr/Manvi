@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
+
+	"github.com/bharathvbcr/Manvi/manvi/internal/childgroup"
 )
 
 // procWaitDelay bounds how long a descendant may hold the stdio pipes after
@@ -152,9 +154,26 @@ func runProc(ctx context.Context, spec procSpec) procResult {
 	}
 	cmd.Stderr = stderr
 
+	hooks := childgroup.From(ctx)
+
 	var exitCode int
 	runErr, timedOut := proc.RunBounded(ctx, func() error {
-		err := cmd.Run()
+		err := cmd.Start()
+		if err == nil {
+			pgid := 0
+			if cmd.Process != nil {
+				pgid = cmd.Process.Pid
+			}
+			if hooks != nil && pgid > 0 {
+				if hooks.OnStart != nil {
+					hooks.OnStart(pgid)
+				}
+				if hooks.OnExit != nil {
+					defer hooks.OnExit(pgid)
+				}
+			}
+			err = cmd.Wait()
+		}
 		// Reaped on a clean or failed exit as well as on the deadline. Read
 		// here, inside the goroutine that owns cmd, because on a timeout this
 		// goroutine may still be writing it.

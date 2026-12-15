@@ -2,7 +2,6 @@ package serve
 
 import (
 	"net"
-	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -15,11 +14,7 @@ import (
 // queue; a queue that is closed while a caller still holds it panics the whole
 // serve process with "send on closed channel".
 func TestMemguardClientSurvivesRegisterDuringDisconnect(t *testing.T) {
-	dir, err := os.MkdirTemp("/tmp", "manvi-mgr-*")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	dir := shortSocketDir(t, "manvi-mgr-*")
 	sock := filepath.Join(dir, "mg.sock")
 	ln, err := net.Listen("unix", sock)
 	if err != nil {
