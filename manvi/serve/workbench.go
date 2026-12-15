@@ -94,7 +94,7 @@ func (m WorkbenchModule) Configure(r *Router) error {
 			if err := RegisterTypedRaw[json.RawMessage, json.RawMessage](r, "work."+method, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
 				result, err := m.Client.Workbench(ctx, method, raw)
 				if err != nil {
-					return nil, workbenchHostError("workbench", err)
+					return nil, legacyStorePassthroughError("workbench", err)
 				}
 				return result, nil
 			}, WithPassthrough("dc-store"), WithDeprecated(), WithStrictUnknownFields()); err != nil {
@@ -248,7 +248,7 @@ func (m WorkbenchModule) Configure(r *Router) error {
 			for _, op := range []string{"wake", "worker"} {
 				if err := RegisterTypedRaw[NoParams, AutomaticStatus](r, "work.enhancements."+op, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
 					if err := automaticInput(raw); err != nil {
-						return nil, &Error{Code: "invalid_input", Message: err.Error()}
+						return nil, &Error{Code: ErrBadRequest, Message: err.Error()}
 					}
 					if op == "worker" {
 						return m.Runner.AutomaticStatus(), nil
@@ -306,7 +306,7 @@ func (m WorkbenchModule) Configure(r *Router) error {
 					raw = json.RawMessage(`{}`)
 				}
 				if _, err := decodeWireObject(raw, 1024); err != nil {
-					return nil, &Error{Code: "invalid_input", Message: err.Error()}
+					return nil, &Error{Code: ErrBadRequest, Message: err.Error()}
 				}
 				return configuration, nil
 			}); err != nil {
@@ -324,24 +324,68 @@ func (m WorkbenchModule) Configure(r *Router) error {
 	return nil
 }
 
-func retryableForWorkbenchCode(code string) bool {
+// canonicalWorkbenchError maps a lowercase store.WorkbenchError.Code onto its
+// canonical uppercase E_* wire code and explicit retryability. Every Go-owned
+// workbench handler routes store.WorkbenchError values through this table so
+// no undocumented lowercase code escapes onto the serve wire.
+func canonicalWorkbenchError(code string) (wireCode string, retryable bool, ok bool) {
 	switch code {
-	case "busy", "unavailable":
-		return true
-	case "invalid_input", "not_found", "revision_conflict", "request_conflict", "closed", "unreadable_remainder":
-		return false
+	case "invalid_input":
+		return ErrBadRequest, false, true
+	case "busy":
+		return ErrBusy, true, true
+	case "closed":
+		return ErrClosed, false, true
+	case "not_found":
+		return ErrNotFound, false, true
+	case "request_conflict":
+		return ErrRequestConflict, false, true
+	case "revision_conflict":
+		return ErrRevisionConflict, false, true
+	case "unavailable":
+		return ErrUnavailable, true, true
+	case "unreadable_remainder":
+		return ErrUnreadableRemainder, false, true
+	case "budget_exceeded":
+		return ErrBudgetExceeded, false, true
+	case "budget_refused":
+		return ErrBudgetRefused, false, true
+	case "store_error":
+		return ErrStoreError, false, true
 	default:
-		return false
+		return ErrInternal, false, false
 	}
 }
 
-func workbenchHostError(dependency string, err error) *Error {
+func retryableForWorkbenchCode(code string) bool {
+	_, retryable, _ := canonicalWorkbenchError(code)
+	return retryable
+}
+
+// legacyStorePassthroughError is used exclusively by the deprecated, off-by-default
+// dc-store CRUD passthrough operations (WorkbenchModule.LegacyCRUDProxy) during
+// protocol 1 so legacy callers that branch on raw dc-store error codes do not
+// break before sunsetting.
+func legacyStorePassthroughError(dependency string, err error) *Error {
 	var refusal *store.WorkbenchError
 	if errors.As(err, &refusal) {
 		return &Error{
 			Code:      refusal.Code,
 			Message:   refusal.Message,
 			Retryable: retryableForWorkbenchCode(refusal.Code),
+		}
+	}
+	return workbenchHostError(dependency, err)
+}
+
+func workbenchHostError(dependency string, err error) *Error {
+	var refusal *store.WorkbenchError
+	if errors.As(err, &refusal) {
+		wireCode, retryable, _ := canonicalWorkbenchError(refusal.Code)
+		return &Error{
+			Code:      wireCode,
+			Message:   refusal.Message,
+			Retryable: retryable,
 		}
 	}
 	// A typed refusal from this package, a harness one for instance, keeps its
