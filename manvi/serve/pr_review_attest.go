@@ -46,6 +46,13 @@ type PRReviewAttestation struct {
 	BaseSHA         string `json:"base_sha"`
 	MergeBaseSHA    string `json:"merge_base_sha"`
 	HeadSHA         string `json:"head_sha"`
+	// AcceptanceCriterionID, CriterionSHA256 and SubjectHash repeat the
+	// signed record's criterion binding beside head_sha, so the attestation
+	// alone says which criterion, at which wording, was answered for which
+	// content at which commit.
+	AcceptanceCriterionID string `json:"acceptance_criterion_id"`
+	CriterionSHA256       string `json:"criterion_sha256"`
+	SubjectHash           string `json:"subject_hash"`
 	// PRGateSHA256 is the digest of the pr_gate report as returned, in its
 	// canonical encoding; VerifyPRReviewAttestation recomputes it.
 	PRGateSHA256       string           `json:"pr_gate_sha256"`

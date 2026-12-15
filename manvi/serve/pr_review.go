@@ -458,10 +458,25 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 	if params.SubjectHash != "" && (len(params.SubjectHash) > 256 || !dc.ValidSubjectHash(params.SubjectHash)) {
 		return nil, badRequest("subject_hash %q must hold only a-z, 0-9, ':' and '-'", params.SubjectHash)
 	}
+	// A criterion id names the question and its digest pins the wording; one
+	// without the other binds the review to an unpinned or unnamed criterion.
+	if (params.AcceptanceCriterionID == "") != (params.CriterionSHA256 == "") {
+		return nil, badRequest("acceptance_criterion_id and criterion_sha256 must be given together")
+	}
 
 	timeout := prReviewTimeout(m.Deps)
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+
+	// A caller-named subject is signed into the record as the content that
+	// was reviewed, so it is recomputed from the checkout, never taken on
+	// trust: the checkout must be the reviewed head with no tracked edit, and
+	// its working-tree subject must be the one named.
+	if params.SubjectHash != "" {
+		if subjErr := checkPRReviewSubject(runCtx, root, params.HeadSHA, params.SubjectHash); subjErr != nil {
+			return nil, subjErr
+		}
+	}
 
 	var (
 		baseProvider llm.Provider
@@ -932,23 +947,26 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 	}
 	redactionLayer := prReviewRedactionLayer(egress.DCRedact)
 	attestation := PRReviewAttestation{
-		Schema:             PRReviewAttestationSchema,
-		RecordSignature:    record.Signature,
-		Repository:         params.Repository,
-		PullNumber:         params.PullNumber,
-		BaseSHA:            params.BaseSHA,
-		MergeBaseSHA:       mergeBase,
-		HeadSHA:            params.HeadSHA,
-		PRGateSHA256:       gateDigest,
-		PRGateOutcome:      gate.Outcome,
-		Verdict:            verdict,
-		FilesOmitted:       diffScope.FilesOmitted,
-		UnanchoredFindings: unanchored,
-		FindingsOverCap:    findingsOverCap,
-		ReviewersAtCap:     reviewersAtCap,
-		IncrementalFromSHA: diffScope.IncrementalFromSHA,
-		FilesSkipped:       nonNil(diffScope.FilesSkipped),
-		Redaction:          redactionLayer,
+		Schema:                PRReviewAttestationSchema,
+		RecordSignature:       record.Signature,
+		Repository:            params.Repository,
+		PullNumber:            params.PullNumber,
+		BaseSHA:               params.BaseSHA,
+		MergeBaseSHA:          mergeBase,
+		HeadSHA:               params.HeadSHA,
+		AcceptanceCriterionID: record.AcceptanceCriterionID,
+		CriterionSHA256:       record.CriterionSHA256,
+		SubjectHash:           record.SubjectHash,
+		PRGateSHA256:          gateDigest,
+		PRGateOutcome:         gate.Outcome,
+		Verdict:               verdict,
+		FilesOmitted:          diffScope.FilesOmitted,
+		UnanchoredFindings:    unanchored,
+		FindingsOverCap:       findingsOverCap,
+		ReviewersAtCap:        reviewersAtCap,
+		IncrementalFromSHA:    diffScope.IncrementalFromSHA,
+		FilesSkipped:          nonNil(diffScope.FilesSkipped),
+		Redaction:             redactionLayer,
 	}
 	if err := signPRReviewAttestation(&attestation, keyID, privKey); err != nil {
 		return nil, &Error{Code: ErrInternal, Message: fmt.Sprintf("sign review attestation: %v", err)}

@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -203,7 +204,9 @@ func TestAReviewerAtTheFindingsCapIsReported(t *testing.T) {
 }
 
 func TestPRReviewBindsAcceptanceCriterionAndPassesJudgeReview(t *testing.T) {
-	root, base, head, _ := makeTestGitRepo(t)
+	// The checkout is at its last commit, which is the reviewed head: a
+	// caller-named subject is recomputed from it and must match.
+	root, base, _, head := makeTestGitRepo(t)
 	_, priv, err := ed25519.GenerateKey(nil)
 	if err != nil {
 		t.Fatal(err)
@@ -237,7 +240,10 @@ func TestPRReviewBindsAcceptanceCriterionAndPassesJudgeReview(t *testing.T) {
 		Required:    true,
 	}
 	critDigest := dc.CriterionDigest(criterion)
-	subjectHash := "tree-sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	subjectHash, err := verify.WorkingTreeSubject(t.Context(), root)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	signers, err := dc.LoadReviewSigners(root)
 	if err != nil {
@@ -428,6 +434,114 @@ func TestPRReviewBindsAcceptanceCriterionAndPassesJudgeReview(t *testing.T) {
 					t.Fatalf("expected ErrBadRequest for %s, got %+v", name, resps[0].Error)
 				}
 			})
+		}
+	})
+}
+
+// work.review.pr signs subject_hash and the criterion binding into the review
+// record, so it must not sign what it did not check: a subject that does not
+// name the checkout as reviewed is refused, a criterion id travels only with
+// its digest, and the attestation repeats the binding beside head_sha.
+func TestPRReviewRefusesUnboundSubjectAndCriterion(t *testing.T) {
+	root, base, head1, head2 := makeTestGitRepo(t)
+	subject, err := verify.WorkingTreeSubject(t.Context(), root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const otherSubject = "tree-sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	critDigest := strings.Repeat("ab", 32)
+
+	refused := []struct {
+		name   string
+		params PRReviewParams
+		want   string
+	}{
+		{"subject that is not the checkout's", PRReviewParams{CheckoutPath: root, BaseSHA: base, HeadSHA: head2, SubjectHash: otherSubject}, "does not match"},
+		{"subject while the checkout is not at head_sha", PRReviewParams{CheckoutPath: root, BaseSHA: base, HeadSHA: head1, SubjectHash: subject}, "not at head_sha"},
+		{"criterion id without its digest", PRReviewParams{CheckoutPath: root, BaseSHA: base, HeadSHA: head2, AcceptanceCriterionID: "AC-1"}, "given together"},
+		{"criterion digest without its id", PRReviewParams{CheckoutPath: root, BaseSHA: base, HeadSHA: head2, CriterionSHA256: critDigest}, "given together"},
+	}
+	for _, tc := range refused {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, calls := startFakeBedrock(t, func(int, recordedBedrockCall) string { return `{"summary":"ok","findings":[]}` })
+			mod := &PRReviewModule{Deps: PRReviewDeps{
+				NewBedrock:            func() llm.Provider { return fakeBedrockProvider(srv) },
+				AllowBuiltinRedaction: true,
+			}, noGateRigor: true}
+			tc.params.BudgetEnvelope = PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000}
+			tc.params.EgressConsent = &PRReviewEgressConsent{Approved: true}
+			raw, err := json.Marshal(tc.params)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, rpcErr := mod.handleReviewPR(t.Context(), raw)
+			if rpcErr == nil || rpcErr.Code != ErrBadRequest || !strings.Contains(rpcErr.Message, tc.want) {
+				t.Fatalf("got %+v, want %s mentioning %q", rpcErr, ErrBadRequest, tc.want)
+			}
+			if len(*calls) != 0 {
+				t.Fatalf("made %d reviewer call(s) for a refused binding, want 0", len(*calls))
+			}
+		})
+	}
+
+	t.Run("a dirty tracked tree is refused", func(t *testing.T) {
+		dirtyRoot, dBase, _, dHead := makeTestGitRepo(t)
+		dSubject, err := verify.WorkingTreeSubject(t.Context(), dirtyRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dirtyRoot, "a.go"), []byte("package main\n\nfunc A() int { return 99 }\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		mod := moduleAnswering(t, func(int) string { return "end_turn" }, func(int) string { return `{"summary":"ok","findings":[]}` })
+		raw, _ := json.Marshal(PRReviewParams{CheckoutPath: dirtyRoot, BaseSHA: dBase, HeadSHA: dHead, SubjectHash: dSubject,
+			BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000}, EgressConsent: &PRReviewEgressConsent{Approved: true}})
+		if _, rpcErr := mod.handleReviewPR(t.Context(), raw); rpcErr == nil || rpcErr.Code != ErrBadRequest {
+			t.Fatalf("got %+v, want %s for a subject named over an edited checkout", rpcErr, ErrBadRequest)
+		}
+	})
+
+	t.Run("a subject that cannot be computed is refused", func(t *testing.T) {
+		orig := prReviewWorkingTreeSubject
+		t.Cleanup(func() { prReviewWorkingTreeSubject = orig })
+		prReviewWorkingTreeSubject = func(context.Context, string) (string, error) {
+			return "", errors.New("sparse checkout")
+		}
+		mod := moduleAnswering(t, func(int) string { return "end_turn" }, func(int) string { return `{"summary":"ok","findings":[]}` })
+		raw, _ := json.Marshal(PRReviewParams{CheckoutPath: root, BaseSHA: base, HeadSHA: head2, SubjectHash: subject,
+			BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000}, EgressConsent: &PRReviewEgressConsent{Approved: true}})
+		if _, rpcErr := mod.handleReviewPR(t.Context(), raw); rpcErr == nil || rpcErr.Code != ErrBadRequest {
+			t.Fatalf("got %+v, want %s when the subject cannot be computed", rpcErr, ErrBadRequest)
+		}
+	})
+
+	t.Run("the attestation carries the binding beside head_sha", func(t *testing.T) {
+		pub, priv, err := ed25519.GenerateKey(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mod := moduleAnswering(t, func(int) string { return "end_turn" }, func(int) string { return `{"summary":"ok","findings":[]}` })
+		mod.Deps.SigningKeyID = "manvi-serve-test"
+		mod.Deps.SigningKey = priv
+		res := reviewOutcome(t, mod, PRReviewParams{CheckoutPath: root, BaseSHA: base, HeadSHA: head2,
+			AcceptanceCriterionID: "AC-1", CriterionSHA256: critDigest, SubjectHash: subject})
+		a := res.Attestation
+		if a == nil {
+			t.Fatal("no attestation")
+		}
+		if a.HeadSHA != head2 || a.AcceptanceCriterionID != "AC-1" || a.CriterionSHA256 != critDigest || a.SubjectHash != subject {
+			t.Fatalf("attestation binding = head %q criterion %q/%q subject %q", a.HeadSHA, a.AcceptanceCriterionID, a.CriterionSHA256, a.SubjectHash)
+		}
+		if res.ReviewRecord.SubjectHash != subject {
+			t.Fatalf("record subject = %q, want %q", res.ReviewRecord.SubjectHash, subject)
+		}
+		if err := VerifyPRReviewAttestation(*a, res.ReviewRecord.Signature, *res.PRGate, pub); err != nil {
+			t.Fatalf("attestation does not verify: %v", err)
+		}
+		tampered := *a
+		tampered.SubjectHash = otherSubject
+		if err := VerifyPRReviewAttestation(tampered, res.ReviewRecord.Signature, *res.PRGate, pub); err == nil {
+			t.Fatal("an attestation whose subject_hash was rewritten still verifies")
 		}
 	})
 }

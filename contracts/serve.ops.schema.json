@@ -4164,7 +4164,15 @@
           "omitempty": true,
           "nullable": true,
           "fields": {
+            "acceptance_criterion_id": {
+              "type": "string",
+              "required": true
+            },
             "base_sha": {
+              "type": "string",
+              "required": true
+            },
+            "criterion_sha256": {
               "type": "string",
               "required": true
             },
@@ -4265,6 +4273,10 @@
               "required": true
             },
             "signature": {
+              "type": "string",
+              "required": true
+            },
+            "subject_hash": {
               "type": "string",
               "required": true
             },
