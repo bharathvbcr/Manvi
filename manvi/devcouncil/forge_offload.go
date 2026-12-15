@@ -2,7 +2,6 @@ package devcouncil
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,25 +9,6 @@ import (
 	"strings"
 	"time"
 )
-
-// PressureSnapshotSchemaVersion matches forge-route's versioned
-// FORGE_ROUTE_PRESSURE_STATE JSON schema.
-const PressureSnapshotSchemaVersion = 1
-
-// PressureSnapshot is the versioned JSON pressure contract passed from Manvi
-// to forge-route via FORGE_ROUTE_PRESSURE_STATE and consulted by exec_tools.go
-// when clamping local build parallelism.
-type PressureSnapshot struct {
-	Version                int       `json:"version"`
-	Tier                   string    `json:"tier,omitempty"`
-	PressureLevel          int       `json:"pressure_level"`
-	Load1                  float64   `json:"load1"`
-	SwapUsedFrac           float64   `json:"swap_used_frac"`
-	SwapHot                bool      `json:"swap_hot"`
-	RecommendedMaxParallel int       `json:"recommended_max_parallel,omitempty"`
-	Source                 string    `json:"source,omitempty"`
-	SampledAt              time.Time `json:"sampled_at"`
-}
 
 // forgeRouteFallbackCode matches forge-route's ExitLocalFallback (78):
 // returned when forge-route decides not to offload (calm Mac, ineligible
@@ -62,7 +42,6 @@ var forgeRouteEnvAllowlist = []string{
 	"FORGE_ROUTE_CACHE_FILE",
 	"FORGE_ROUTE_CACHE_TTL",
 	"FORGE_ROUTE_MEMGUARD_LOG",
-	"FORGE_ROUTE_PRESSURE_STATE",
 	"CLAUDE_CONFIG_DIR",
 }
 
@@ -176,29 +155,19 @@ func forgeRouteEnv(dir string) []string {
 
 func forgeRouteEnvWithPressure(dir string, snap *PressureSnapshot) []string {
 	env := sanitizedEnv(dir)
-	var snapJSON string
-	if snap != nil {
-		cp := *snap
-		if cp.Version == 0 {
-			cp.Version = PressureSnapshotSchemaVersion
-		}
-		if cp.SampledAt.IsZero() {
-			cp.SampledAt = time.Now().UTC()
-		}
-		if b, err := json.Marshal(cp); err == nil {
-			snapJSON = string(b)
-		}
-	}
 	for _, name := range forgeRouteEnvAllowlist {
-		if name == "FORGE_ROUTE_PRESSURE_STATE" && snapJSON != "" {
-			continue
-		}
 		if value, ok := os.LookupEnv(name); ok {
 			env = append(env, name+"="+value)
 		}
 	}
-	if snapJSON != "" {
-		env = append(env, "FORGE_ROUTE_PRESSURE_STATE="+snapJSON)
+	// FORGE_ROUTE_PRESSURE_STATE is never copied from this process's
+	// environment: it is Manvi's own reading of the host, written only from a
+	// snapshot Manvi took, so an inherited or stale value cannot stand in for
+	// one.
+	if snap != nil {
+		if value, ok := snap.envValue(time.Now()); ok {
+			env = append(env, pressureStateEnv+"="+value)
+		}
 	}
 	if !forgeSSHAgentEnabled() {
 		return env
