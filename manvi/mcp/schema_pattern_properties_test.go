@@ -27,8 +27,8 @@ func TestValidateToolArgumentsPatternPropertiesStillRefusesUnmatchedKeys(t *test
 	if err == nil {
 		t.Fatal("key matching no property and no patternProperties pattern was accepted under additionalProperties:false")
 	}
-	if !strings.Contains(err.Error(), `unexpected argument "bogus"`) {
-		t.Errorf("error = %q, want unexpected argument \"bogus\"", err.Error())
+	if !strings.Contains(err.Error(), `unknown field "bogus" (allowed: mode)`) {
+		t.Errorf("error = %q, want unknown field \"bogus\" (allowed: mode)", err.Error())
 	}
 
 	nested := json.RawMessage(`{
@@ -48,8 +48,8 @@ func TestValidateToolArgumentsPatternPropertiesStillRefusesUnmatchedKeys(t *test
 	if err == nil {
 		t.Fatal("nested key matching no pattern was accepted under additionalProperties:false")
 	}
-	if !strings.Contains(err.Error(), `unexpected property "Env-1"`) {
-		t.Errorf("error = %q, want unexpected property \"Env-1\"", err.Error())
+	if !strings.Contains(err.Error(), `labels: unknown field "Env-1"`) {
+		t.Errorf("error = %q, want labels: unknown field \"Env-1\"", err.Error())
 	}
 }
 
