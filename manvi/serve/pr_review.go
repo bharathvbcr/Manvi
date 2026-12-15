@@ -31,6 +31,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
+	"github.com/bharathvbcr/Manvi/manvi/internal/devmapext"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/bedrock"
 	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
@@ -1783,8 +1784,8 @@ func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRR
 		return res, usage.InputTokens, usage.OutputTokens
 	}
 
-	// Re-run deterministic dcverify + devmap checks on the patched worktree.
-	verifySummary, verifyErr := m.verifyAutoFixWorktree(ctx, wtDir, changed)
+	// Re-run deterministic dcverify + devmap preview checks on the patched worktree.
+	verifySummary, verifyErr := m.verifyAutoFixWorktreeWithRoot(ctx, root, wtDir, changed)
 	res.VerifySummary = verifySummary
 	res.Verified = verifyErr == nil
 	if !res.Verified {
@@ -1799,6 +1800,10 @@ func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRR
 }
 
 func (m *PRReviewModule) verifyAutoFixWorktree(ctx context.Context, wtDir string, changed []string) (string, error) {
+	return m.verifyAutoFixWorktreeWithRoot(ctx, wtDir, wtDir, changed)
+}
+
+func (m *PRReviewModule) verifyAutoFixWorktreeWithRoot(ctx context.Context, devmapRoot, wtDir string, changed []string) (string, error) {
 	var notes []string
 	// Deterministic dcverify path-scoped rigor checks. Nothing else checks the
 	// patch, so with no verifier configured it is not verified: reporting it
@@ -1824,7 +1829,107 @@ func (m *PRReviewModule) verifyAutoFixWorktree(ctx context.Context, wtDir string
 		return fmt.Sprintf("dcverify verdict=%s", res.Verdict), fmt.Errorf("dcverify verdict %s", res.Verdict)
 	}
 	notes = append(notes, "dcverify:passed")
+
+	if previewNote, previewErr := m.previewAutoFixChanges(ctx, devmapRoot, wtDir, changed); previewErr != nil {
+		notes = append(notes, previewNote)
+		return strings.Join(notes, ", "), previewErr
+	} else if previewNote != "" {
+		notes = append(notes, previewNote)
+	}
 	return strings.Join(notes, ", "), nil
+}
+
+// previewAutoFixChanges validates unsaved candidate file buffers in wtDir
+// against the DevMap graph at devmapRoot via devmapext.QueryPreview, rejecting
+// patches whose delta is unavailable or that introduce broken call edges.
+func (m *PRReviewModule) previewAutoFixChanges(ctx context.Context, devmapRoot, wtDir string, changed []string) (string, error) {
+	if m.Deps.Devmap == nil {
+		return "", nil
+	}
+	client := m.Deps.Devmap(devmapRoot)
+	blaster, ok := client.(prReviewBlaster)
+	if client == nil || !ok {
+		return "", nil
+	}
+	checked := 0
+	for _, relPath := range changed {
+		if policy.SecretPathSpelling(relPath) {
+			continue
+		}
+		absPath := filepath.Join(wtDir, filepath.FromSlash(relPath))
+		f, err := os.Open(absPath)
+		if err != nil {
+			return "devmap_preview:failed", fmt.Errorf("devmap preview read %s: %w", relPath, err)
+		}
+		raw, readErr := io.ReadAll(io.LimitReader(f, devmapext.DefaultMaxPreviewBytes+1))
+		_ = f.Close()
+		if readErr != nil {
+			return "devmap_preview:failed", fmt.Errorf("devmap preview read %s: %w", relPath, readErr)
+		}
+		if len(raw) > devmapext.DefaultMaxPreviewBytes {
+			return "devmap_preview:failed", fmt.Errorf("devmap preview %s exceeds %d byte bound", relPath, devmapext.DefaultMaxPreviewBytes)
+		}
+		if len(raw) == 0 {
+			continue
+		}
+		q, err := devmapext.Validate(devmapext.Query{
+			Kind:    devmapext.QueryPreview,
+			File:    relPath,
+			Content: string(raw),
+		}, devmapext.Bounds{})
+		if err != nil {
+			return "devmap_preview:failed", fmt.Errorf("devmap preview validate %s: %w", relPath, err)
+		}
+		res, err := blaster.Extended(ctx, q)
+		if err != nil {
+			return "devmap_preview:failed", fmt.Errorf("devmap preview %s: %w", relPath, err)
+		}
+		var preview struct {
+			ParseStatus    string `json:"parse_status"`
+			DeltaAvailable *bool  `json:"delta_available"`
+			DegradedReason string `json:"degraded_reason"`
+			BrokenCallers  struct {
+				Items []struct {
+					TargetSymbol string  `json:"target_symbol"`
+					CallerFile   string  `json:"caller_file"`
+					CallerSymbol string  `json:"caller_symbol"`
+					Confidence   float64 `json:"confidence"`
+				} `json:"items"`
+				Hidden         int    `json:"hidden"`
+				Truncated      bool   `json:"truncated"`
+				WalkIncomplete string `json:"walk_incomplete"`
+			} `json:"broken_callers"`
+		}
+		if err := json.Unmarshal(res.Data, &preview); err != nil || preview.DeltaAvailable == nil {
+			return "devmap_preview:failed", fmt.Errorf("devmap preview %s returned malformed report", relPath)
+		}
+		if !*preview.DeltaAvailable {
+			detail := preview.ParseStatus
+			if preview.DegradedReason != "" {
+				detail += ": " + preview.DegradedReason
+			}
+			return "devmap_preview:delta_unavailable", fmt.Errorf("devmap preview %s: delta unavailable (parse_status=%s)", relPath, detail)
+		}
+		if preview.DegradedReason != "" {
+			return "devmap_preview:degraded", fmt.Errorf("devmap preview %s degraded: %s", relPath, preview.DegradedReason)
+		}
+		if broken := len(preview.BrokenCallers.Items) + preview.BrokenCallers.Hidden; broken > 0 {
+			first := ""
+			if len(preview.BrokenCallers.Items) > 0 {
+				it := preview.BrokenCallers.Items[0]
+				first = fmt.Sprintf(" (%s -> %s)", it.CallerSymbol, it.TargetSymbol)
+			}
+			return fmt.Sprintf("devmap_preview:broken_callers=%d", broken), fmt.Errorf("devmap preview %s detected %d broken call edge(s)%s", relPath, broken, first)
+		}
+		if preview.BrokenCallers.Truncated || preview.BrokenCallers.WalkIncomplete != "" {
+			return "devmap_preview:incomplete", fmt.Errorf("devmap preview %s broken-caller walk incomplete (%s)", relPath, preview.BrokenCallers.WalkIncomplete)
+		}
+		checked++
+	}
+	if checked == 0 {
+		return "", nil
+	}
+	return "devmap_preview:passed", nil
 }
 
 type worktreeChange struct {

@@ -3,6 +3,7 @@ package serve
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
@@ -343,6 +344,9 @@ func (m *PRReviewModule) fitPRReview(sizer prReviewSizer, personas []PRReviewPer
 	lean, leanScope := pctx, scope
 	for _, drop := range []func(prDiffScope, prContextView) (prDiffScope, prContextView){
 		func(s prDiffScope, c prContextView) (prDiffScope, prContextView) { return s, c.withoutSkeletons() },
+		func(s prDiffScope, c prContextView) (prDiffScope, prContextView) { return s, c.withoutSuspects() },
+		func(s prDiffScope, c prContextView) (prDiffScope, prContextView) { return s, c.withoutDead() },
+		func(s prDiffScope, c prContextView) (prDiffScope, prContextView) { return s, c.withoutTraces() },
 		func(s prDiffScope, c prContextView) (prDiffScope, prContextView) { return s, c.withoutClones() },
 		withoutSlices,
 	} {
@@ -386,6 +390,45 @@ func (c prContextView) withoutSkeletons() prContextView {
 	return c
 }
 
+// withoutSuspects is c with commit suspects dropped for the budget.
+func (c prContextView) withoutSuspects() prContextView {
+	if len(c.suspects) == 0 {
+		return c
+	}
+	c.suspects = nil
+	if c.report.Suspects != nil {
+		dropped := droppedForBudget(*c.report.Suspects)
+		c.report.Suspects = &dropped
+	}
+	return c
+}
+
+// withoutDead is c with dead-symbol context dropped for the budget.
+func (c prContextView) withoutDead() prContextView {
+	if len(c.dead) == 0 {
+		return c
+	}
+	c.dead = nil
+	if c.report.Dead != nil {
+		dropped := droppedForBudget(*c.report.Dead)
+		c.report.Dead = &dropped
+	}
+	return c
+}
+
+// withoutTraces is c with call-graph traces dropped for the budget.
+func (c prContextView) withoutTraces() prContextView {
+	if len(c.traces) == 0 {
+		return c
+	}
+	c.traces = nil
+	if c.report.Traces != nil {
+		dropped := droppedForBudget(*c.report.Traces)
+		c.report.Traces = &dropped
+	}
+	return c
+}
+
 // withoutClones is c with the copies of the changed code dropped for the
 // budget, and the report saying so.
 func (c prContextView) withoutClones() prContextView {
@@ -398,11 +441,16 @@ func (c prContextView) withoutClones() prContextView {
 }
 
 // droppedForBudget reports a part that was found but not shown: what DevMap
-// found stays counted in Total, and nothing is shown.
+// found stays counted in Total, nothing is shown, and the omission is recorded
+// as an explicit coverage gap.
 func droppedForBudget(p PRDevMapContextPart) PRDevMapContextPart {
 	p.Status = PRDevMapImpactSkipped
 	p.Reason = prContextBudgetReason
 	p.Items.Shown = 0
+	const gap = "shed for token budget: " + prContextBudgetReason
+	if !slices.Contains(p.CoverageGaps, gap) {
+		p.CoverageGaps = append(p.CoverageGaps, gap)
+	}
 	return p
 }
 
