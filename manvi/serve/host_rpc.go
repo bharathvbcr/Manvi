@@ -45,8 +45,11 @@ func (h *HostRPC) Bind(s *Server) {
 	h.mu.Unlock()
 }
 
-// Unbind detaches s if it is still the active host transport and clears any
-// per-session budget authority negotiated on that connection.
+// Unbind detaches s if it is still the active host transport. It leaves the
+// negotiated budget authority in place: while no host is attached, spend that
+// a budget-authority host was brokering must fail closed with
+// ErrHostUnavailable rather than run unbrokered. Only the next controller's
+// hello (SetSessionBudgetAuthority) replaces that state.
 func (h *HostRPC) Unbind(s *Server) {
 	if h == nil || s == nil {
 		return
@@ -54,7 +57,6 @@ func (h *HostRPC) Unbind(s *Server) {
 	h.mu.Lock()
 	if h.active == s {
 		h.active = nil
-		h.sessionEnabled.Store(false)
 	}
 	h.mu.Unlock()
 }

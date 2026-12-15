@@ -264,8 +264,10 @@ func TestHostRPCMultiAttachReconnect(t *testing.T) {
 	if err := hostRPC.Call(context.Background(), budget.OpBudgetReserve, nil, nil); !errors.Is(err, ErrHostUnavailable) {
 		t.Fatalf("Call after controller A disconnect = %v, want ErrHostUnavailable", err)
 	}
-	if hostRPC.BudgetAuthorityEnabled() {
-		t.Fatal("expected BudgetAuthorityEnabled() == false after controller A unbind")
+	// Detached, the authority controller A negotiated stays in force so spend
+	// fails closed (ErrHostUnavailable above) instead of running unbrokered.
+	if !hostRPC.BudgetAuthorityEnabled() {
+		t.Fatal("expected BudgetAuthorityEnabled() == true while detached after controller A")
 	}
 
 	// Controller B attaches to the same Server and completes a reverse RPC without ErrHostUnavailable.
@@ -388,7 +390,7 @@ func TestHostRPCSocketTakeover(t *testing.T) {
 }
 
 func TestHostRPCBudgetAuthorityResetOnUnbindAndHello(t *testing.T) {
-	t.Run("initialEnabled false resets on unbind and non-budget hello", func(t *testing.T) {
+	t.Run("initialEnabled false: authority survives detach, the next non-budget hello clears it", func(t *testing.T) {
 		hostRPC := NewHostRPC(false)
 		srv := New(io.Discard, Options{Posture: PostureHost, HostRPC: hostRPC})
 
@@ -430,8 +432,10 @@ func TestHostRPCBudgetAuthorityResetOnUnbindAndHello(t *testing.T) {
 		if !gotA[0] {
 			t.Fatal("expected controller A to enable budget authority")
 		}
-		if hostRPC.BudgetAuthorityEnabled() {
-			t.Fatal("expected BudgetAuthorityEnabled() == false after controller A unbind")
+		// Detached, A's authority stays in force (fail closed) until the next
+		// controller's hello says otherwise.
+		if !hostRPC.BudgetAuthorityEnabled() {
+			t.Fatal("expected BudgetAuthorityEnabled() == true while detached after controller A")
 		}
 
 		// Controller B omits budget_authority, then enables it, then disables it.
@@ -610,4 +614,69 @@ func TestHostRPCDynamicRelayCreditAuthorizer(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("Attach did not exit after EOF")
 	}
+}
+
+// TestHostRPCBudgetAuthorityFailsClosedWhileDetached pins the fail-closed rule
+// for the gap between a budget-authority host leaving and the next controller's
+// hello: spend in that gap must go to the host broker and fail with
+// ErrHostUnavailable, never fall back to running unbrokered. Only the next
+// controller's own hello decides whether it brokers budget.
+func TestHostRPCBudgetAuthorityFailsClosedWhileDetached(t *testing.T) {
+	hostRPC := NewHostRPC(false)
+	hostCreditAuth := NewHostRelayCreditAuthorizer(hostRPC, 2*time.Second)
+	creditAuthProvider := func() RelayCreditAuthorizer {
+		if hostRPC.BudgetAuthorityEnabled() {
+			return hostCreditAuth
+		}
+		return nil
+	}
+	srv := New(io.Discard, Options{Posture: PostureHost, HostRPC: hostRPC})
+
+	attach := func(hello string) (*mockHostController, io.WriteCloser, chan error) {
+		inR, inW := io.Pipe()
+		outR, outW := io.Pipe()
+		done := make(chan error, 1)
+		go func() {
+			done <- srv.Attach(context.Background(), inR, outW)
+			_ = outW.Close()
+		}()
+		hc := startMockHostController(t, outR, inW, 7)
+		if hello != "" {
+			if resp := hc.send(t, Request{ID: "hello", Op: OpHello, Params: json.RawMessage(hello)}); !resp.OK {
+				t.Fatalf("hello failed: %+v", resp.Error)
+			}
+		}
+		return hc, inW, done
+	}
+	detach := func(inW io.WriteCloser, done chan error) {
+		_ = inW.Close()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("Attach returned error: %v", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("Attach did not exit after EOF")
+		}
+	}
+
+	_, inA, doneA := attach(`{"protocol":1,"host":"gitpulse","budget_authority":true}`)
+	detach(inA, doneA)
+
+	auth := creditAuthProvider()
+	if auth == nil {
+		t.Fatal("budget authority host detached: credit authorizer resolved to nil, so spend would run unbrokered")
+	}
+	_, err := auth.AuthorizeSpend(context.Background(), RelayCreditAuthRequest{RootTaskID: "t", Kind: "spawn", RequestID: "r", EstimatedCostNano: 1})
+	if !errors.Is(err, ErrHostUnavailable) {
+		t.Fatalf("AuthorizeSpend while detached = %v, want ErrHostUnavailable", err)
+	}
+
+	// The next controller declaring it does not broker budget is what ends
+	// enforcement, not the previous host's departure.
+	_, inB, doneB := attach(`{"protocol":1,"host":"plain-cli"}`)
+	if creditAuthProvider() != nil {
+		t.Fatal("controller B's hello without budget_authority must clear session authority")
+	}
+	detach(inB, doneB)
 }
