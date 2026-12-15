@@ -89,11 +89,12 @@ func (r *Registry) codeExtendedTool() tools.Tool {
 				"preview (unsaved edit impact for file+content), "+
 				"access (read/write access provenance for symbol or file), "+
 				"writers (writer set for symbol, field, or global), "+
-				"and clones (duplicated symbol bodies, optionally only groups touching file). "+
+				"clones (duplicated symbol bodies, optionally only groups touching file), "+
+				"and dead (symbols with no discovered callers; pass include_exempt to include exempt symbols). "+
 				"Every answer says what it left out (truncated, walk_incomplete, unresolved namesakes, unrecorded_sites): "+
 				"an empty list on a truncated answer or non-zero unrecorded_sites is not 'read-only' or 'nothing exists'.",
 			`{"type":"object","properties":{`+
-				`"kind":{"type":"string","enum":["blast","suspects","skeleton","literals","doc_drift","routes","api_impact","cypher","preview","access","writers","clones"]},`+
+				`"kind":{"type":"string","enum":["blast","suspects","skeleton","literals","doc_drift","routes","api_impact","cypher","preview","access","writers","clones","dead"]},`+
 				`"query":{"type":"string","description":"symptom, symbol, field, file, literal, route, or Cypher query"},`+
 				`"targets":{"type":"array","items":{"type":"string"},"description":"files or symbols (doc_drift)"},`+
 				`"since":{"type":"string","description":"base revision for blast or suspects"},`+
@@ -103,6 +104,7 @@ func (r *Registry) codeExtendedTool() tools.Tool {
 				`"route":{"type":"string","description":"HTTP route path or VERB /path (api_impact)"},`+
 				`"filter":{"type":"string","description":"optional route filter (routes)"},`+
 				`"exact":{"type":"boolean","description":"exact match flag (literals)"},`+
+				`"include_exempt":{"type":"boolean","description":"include symbols already judged exempt (dead, default false)"},`+
 				`"limit":{"type":"integer","minimum":1,"maximum":500,"description":"row limit (cypher, access, writers)"},`+
 				`"min_confidence":{"type":"number","minimum":0,"maximum":1,"description":"minimum edge confidence (preview)"},`+
 				`"depth":{"type":"integer","minimum":1,"maximum":8,"description":"walk depth, default 2"},`+
@@ -121,8 +123,11 @@ func (r *Registry) codeExtendedQuery(ctx context.Context, call tools.Call) tools
 	if err := decode(call, &args); err != nil {
 		return tools.Errorf("bad arguments: %v", err)
 	}
+	if args.Kind == "dead" {
+		return r.codeDeadFor(ctx, args.IncludeExempt)
+	}
 	if !isExtendedCodeKind(args.Kind) {
-		return tools.Errorf("kind must be one of blast, suspects, skeleton, literals, doc_drift, routes, api_impact, cypher, preview, access, writers, or clones; got %q", args.Kind)
+		return tools.Errorf("kind must be one of blast, suspects, skeleton, literals, doc_drift, routes, api_impact, cypher, preview, access, writers, clones, or dead; got %q", args.Kind)
 	}
 	return r.codeQuery(ctx, call)
 }
@@ -139,6 +144,7 @@ type codeQueryArgs struct {
 	Route         string   `json:"route"`
 	Filter        string   `json:"filter"`
 	Exact         bool     `json:"exact"`
+	IncludeExempt bool     `json:"include_exempt"`
 	Limit         int      `json:"limit"`
 	MinConfidence float64  `json:"min_confidence"`
 	Depth         int      `json:"depth"`
@@ -174,6 +180,9 @@ func (r *Registry) codeQuery(ctx context.Context, call tools.Call) tools.Result 
 	}
 	if strings.TrimSpace(args.Kind) == "" {
 		return tools.Errorf("kind is required")
+	}
+	if args.Kind == "dead" {
+		return r.codeDeadFor(ctx, args.IncludeExempt)
 	}
 	client, err := r.navigator()
 	if err != nil {

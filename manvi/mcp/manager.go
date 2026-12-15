@@ -867,6 +867,7 @@ type Manager struct {
 	clients map[string]*Client
 	plugins map[string]*PluginManifest
 	root    string
+	roots   []Root
 	// off is why MCP is not available, or empty when it is. A switched-off
 	// manager is a manager, not a nil one — see NewDisabledManager.
 	off string
@@ -902,15 +903,55 @@ type flight struct {
 // NewManager creates a new MCP & Open Plugin manager.
 func NewManager(root string) *Manager {
 	lifeCtx, lifeCancel := context.WithCancel(context.Background())
+	var initialRoots []Root
+	if r, ok := fileRootFromDir(root); ok {
+		initialRoots = []Root{r}
+	}
 	return &Manager{
 		configs:    make(map[string]ServerConfig),
 		clients:    make(map[string]*Client),
 		plugins:    make(map[string]*PluginManifest),
 		flights:    make(map[string]*flight),
 		root:       root,
+		roots:      initialRoots,
 		lifeCtx:    lifeCtx,
 		lifeCancel: lifeCancel,
 	}
+}
+
+// Roots returns the active workspace roots advertised to connected MCP servers.
+func (m *Manager) Roots() []Root {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if len(m.roots) == 0 {
+		return nil
+	}
+	out := make([]Root, len(m.roots))
+	copy(out, m.roots)
+	return out
+}
+
+// SetRoots updates the workspace roots exposed to MCP servers and notifies all
+// live clients via notifications/roots/list_changed.
+func (m *Manager) SetRoots(roots []Root) error {
+	next := normalizeRoots(roots)
+	m.mu.Lock()
+	m.roots = next
+	live := make([]*Client, 0, len(m.clients))
+	for _, c := range m.clients {
+		if c != nil && c.Alive() {
+			live = append(live, c)
+		}
+	}
+	m.mu.Unlock()
+
+	var firstErr error
+	for _, c := range live {
+		if err := c.SetRoots(next); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
 // NewDisabledManager returns a manager with MCP switched off, carrying the
@@ -1706,6 +1747,9 @@ func (m *Manager) connect(ctx context.Context, name string, cfg ServerConfig) (*
 		return nil, err
 	}
 	cfg.Cwd = cwd
+	if len(cfg.Roots) == 0 {
+		cfg.Roots = m.Roots()
+	}
 
 	if cfg.Sandbox != nil && cfg.Origin != OriginProgram {
 		// Checked again at launch: the tree can have changed since registration,
