@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/childenv"
 	"github.com/bharathvbcr/Manvi/manvi/internal/harnessrun"
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
 	"github.com/bharathvbcr/Manvi/manvi/llm/bedrock"
@@ -201,7 +202,12 @@ func resolveAPIEndpoint(providerName, baseURLOverride string, reg *flags.Registr
 func detectLocalGPU(ctx context.Context) string {
 	cmdCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(cmdCtx, "nvidia-smi", "--query-gpu=name", "--format=csv,noheader").Output()
+	cmd := exec.CommandContext(cmdCtx, "nvidia-smi", "--query-gpu=name", "--format=csv,noheader")
+	// The probe is a child like any other: it gets this process's environment
+	// minus the provider credentials, never the keys the harness holds for
+	// its own adapter.
+	cmd.Env = childenv.Inherit()
+	out, err := cmd.Output()
 	if err == nil {
 		var names []string
 		for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
