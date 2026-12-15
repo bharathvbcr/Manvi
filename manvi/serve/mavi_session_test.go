@@ -749,3 +749,102 @@ func TestMaviModuleStandaloneBudgetOperations(t *testing.T) {
 		t.Fatalf("work.budget.release failed: %+v", r7.Error)
 	}
 }
+
+func TestMaviPollReportsEndedOnlyAfterBacklogIsDelivered(t *testing.T) {
+	provider := newFakeMaviProvider(5252)
+	managed, err := NewMaviManagedRunner(
+		func(_ context.Context, _ codingagent.Options) (ManagedSession, error) {
+			return provider, nil
+		},
+		func(err error) string { return err.Error() },
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = managed.Close() }()
+
+	startRaw, _ := json.Marshal(MaviStartParams{
+		SessionID: "sess-ended-backlog",
+		Provider:  "claude",
+		Cwd:       t.TempDir(),
+		Mode:      "ask",
+	})
+	if _, serr := managed.MaviStart(context.Background(), startRaw); serr != nil {
+		t.Fatalf("MaviStart: %+v", serr)
+	}
+	managed.mu.Lock()
+	entry := managed.maviSessions["sess-ended-backlog"]
+	managed.mu.Unlock()
+
+	for i := 1; i <= 5; i++ {
+		provider.events <- codingagent.Event{Text: fmt.Sprintf("tail-%d", i)}
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		entry.mu.Lock()
+		last := entry.lastSeq
+		entry.mu.Unlock()
+		if last >= 5 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for 5 buffered events (lastSeq=%d)", last)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	provider.mu.Lock()
+	provider.nextErr = fmt.Errorf("session finished")
+	provider.mu.Unlock()
+	_, _ = provider.Close()
+	select {
+	case <-entry.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("session did not finish")
+	}
+
+	poll := func(afterSeq *uint64) MaviPollResult {
+		t.Helper()
+		raw, _ := json.Marshal(MaviPollParams{SessionID: "sess-ended-backlog", WaitMS: 10, AfterSeq: afterSeq, MaxEvents: 2})
+		res, perr := managed.MaviPoll(context.Background(), raw)
+		if perr != nil {
+			t.Fatalf("MaviPoll: %+v", perr)
+		}
+		return res
+	}
+
+	// Legacy caller: a caller that stops on ended must still see all five events.
+	var got []string
+	for page := 0; page < 10; page++ {
+		res := poll(nil)
+		for _, ev := range res.Events {
+			got = append(got, ev.Text)
+		}
+		if res.Ended {
+			if res.HasMore {
+				t.Fatalf("ended reported with has_more on page %d: %+v", page, res)
+			}
+			if res.ExitError != "session finished" {
+				t.Fatalf("final page exit_error = %q, want %q", res.ExitError, "session finished")
+			}
+			break
+		}
+		if res.ExitError != "" {
+			t.Fatalf("exit_error reported before ended on page %d: %+v", page, res)
+		}
+	}
+	if strings.Join(got, ",") != "tail-1,tail-2,tail-3,tail-4,tail-5" {
+		t.Fatalf("legacy caller that stops on ended received %v", got)
+	}
+
+	// Cursor caller: the same rule holds for an explicit after_seq.
+	zero := uint64(0)
+	first := poll(&zero)
+	if first.Ended || !first.HasMore || len(first.Events) != 2 {
+		t.Fatalf("cursor page 1 = %+v, want 2 events, has_more, not ended", first)
+	}
+	four := uint64(4)
+	last := poll(&four)
+	if !last.Ended || last.HasMore || len(last.Events) != 1 || last.Events[0].Text != "tail-5" {
+		t.Fatalf("cursor last page = %+v, want tail-5 and ended", last)
+	}
+}

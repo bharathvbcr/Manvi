@@ -726,8 +726,15 @@ func (r *ManagedRunner) MaviPoll(ctx context.Context, raw json.RawMessage) (Mavi
 		entry.legacyCursor = nextSeq
 	}
 
-	ended := entry.ended
-	exitErr := entry.exitErr
+	// A session is reported ended only once this page delivers its last
+	// buffered event. Reporting ended alongside has_more would tell a caller
+	// that stops polling on ended (every caller written before pagination) to
+	// drop the backlog the session left behind.
+	ended := entry.ended && !hasMore
+	exitErr := ""
+	if ended {
+		exitErr = entry.exitErr
+	}
 	var pending []MaviApprovalRequest
 	if len(entry.pending) > 0 {
 		pending = make([]MaviApprovalRequest, 0, len(entry.pending))
