@@ -164,6 +164,11 @@ type VerifyDeps struct {
 	// CreditAuthorizer, when set, authorizes metered verification spend
 	// fail-closed against `gitpulse-relay`.
 	CreditAuthorizer RelayCreditAuthorizer
+	// CreditAuthorizerProvider, when set, dynamically resolves the fail-closed
+	// relay credit authorizer on each verification call. Returning nil disables
+	// relay credit enforcement for that call. Takes precedence over
+	// CreditAuthorizer when non-nil.
+	CreditAuthorizerProvider func() RelayCreditAuthorizer
 }
 
 // VerifyRunner owns verification jobs. Storage claims make a request replay

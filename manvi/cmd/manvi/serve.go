@@ -215,6 +215,7 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 	defer stop()
 
 	var hostRPC *serve.HostRPC
+	var creditAuthProvider func() serve.RelayCreditAuthorizer
 	if posture == serve.PostureHost {
 		hostRPC = serve.NewHostRPC(hostBudgetRPCEnvEnabled())
 		hostAuth := budget.NewHostAuthorizer(func(callCtx context.Context, op string, params any, result any) error {
@@ -234,6 +235,13 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 			}
 			return nil
 		})()
+		hostCreditAuth := serve.NewHostRelayCreditAuthorizer(hostRPC, 0)
+		creditAuthProvider = func() serve.RelayCreditAuthorizer {
+			if hostRPC.BudgetAuthorityEnabled() {
+				return hostCreditAuth
+			}
+			return nil
+		}
 	}
 
 	// Every devmap client is built for a root the request named and the server
@@ -361,10 +369,8 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 		if memguardSocket != "" {
 			managed.SetMemguardClient(serve.NewMemguardClient(memguardSocket, notes))
 		}
-		var creditAuth serve.RelayCreditAuthorizer
-		if posture == serve.PostureHost && hostRPC.BudgetAuthorityEnabled() {
-			creditAuth = serve.NewHostRelayCreditAuthorizer(hostRPC, 0)
-			managed.SetCreditAuthorizer(creditAuth)
+		if creditAuthProvider != nil {
+			managed.SetCreditAuthorizerProvider(creditAuthProvider)
 		}
 		scan, err = serve.NewScanRunner(serve.ScanDeps{
 			// Every client is built for the root the scan validated, never for
@@ -382,14 +388,14 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 		// names: both the command and the dcverify binary come from operator
 		// scope (environment), the same sources the end-of-turn sensor uses.
 		verify, err = serve.NewVerifyRunner(serve.VerifyDeps{
-			Client:           client,
-			Critic:           newServeCritic(reg),
-			Command:          operatorVerifyCommand(),
-			VerifierBinary:   toolBinary("MANVI_VERIFY_BINARY", "dcverify"),
-			CoverageFile:     os.Getenv("MANVI_COVERAGE"),
-			Devmap:           func(worktree string) serve.DevmapClient { return devmapPool.ForRoot(worktree) },
-			Lease:            managed.Lease("verification"),
-			CreditAuthorizer: creditAuth,
+			Client:                   client,
+			Critic:                   newServeCritic(reg),
+			Command:                  operatorVerifyCommand(),
+			VerifierBinary:           toolBinary("MANVI_VERIFY_BINARY", "dcverify"),
+			CoverageFile:             os.Getenv("MANVI_COVERAGE"),
+			Devmap:                   func(worktree string) serve.DevmapClient { return devmapPool.ForRoot(worktree) },
+			Lease:                    managed.Lease("verification"),
+			CreditAuthorizerProvider: creditAuthProvider,
 		})
 		if err != nil {
 			return err
@@ -401,8 +407,8 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 		if err != nil {
 			return err
 		}
-		if posture == serve.PostureHost && hostRPC.BudgetAuthorityEnabled() {
-			managed.SetCreditAuthorizer(serve.NewHostRelayCreditAuthorizer(hostRPC, 0))
+		if creditAuthProvider != nil {
+			managed.SetCreditAuthorizerProvider(creditAuthProvider)
 		}
 		modules = append(modules, serve.MaviModule{Managed: managed})
 	}

@@ -364,6 +364,7 @@ func (s *Server) attach(ctx context.Context, r io.Reader, w io.Writer, onAbort f
 	s.host = ""
 	s.mu.Unlock()
 
+	s.openHostCalls()
 	if s.hostRPC != nil {
 		s.hostRPC.Bind(s)
 		defer s.hostRPC.Unbind(s)
@@ -687,8 +688,8 @@ func (s *Server) hello(raw json.RawMessage) (any, *Error) {
 	if host != "" {
 		_, _ = fmt.Fprintf(s.diagnosticsWriter(), "manvi serve: hello host=%q protocol=%d\n", host, high)
 	}
-	if p.BudgetAuthority && s.hostRPC != nil {
-		s.hostRPC.EnableBudgetAuthority()
+	if s.hostRPC != nil {
+		s.hostRPC.SetSessionBudgetAuthority(p.BudgetAuthority)
 	}
 	capability := childenv.Advertised()
 	governance := s.governanceSummary("")

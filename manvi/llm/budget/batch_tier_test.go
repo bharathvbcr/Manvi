@@ -84,17 +84,17 @@ func TestHostAuthorizerForwardsServiceTier(t *testing.T) {
 	auth := NewHostAuthorizer(func(_ context.Context, op string, params any, result any) error {
 		switch op {
 		case OpBudgetReserve:
-			p := params.(wireReserveParams)
+			p := params.(HostReserveParams)
 			seenReserveTier = p.ServiceTier
-			*(result.(*wireReserveResult)) = wireReserveResult{AttemptID: 42, ReservedNanoUSD: 1000}
+			*(result.(*HostReserveResult)) = HostReserveResult{AttemptID: 42, ReservedNanoUSD: 1000}
 		case OpBudgetSettle:
-			p := params.(wireSettleParams)
+			p := params.(HostSettleParams)
 			seenSettleTier = p.ServiceTier
-			*(result.(*wireSettleResult)) = wireSettleResult{CostNanoUSD: 500}
+			*(result.(*HostSettleResult)) = HostSettleResult{CostNanoUSD: 500}
 		case OpBudgetRetain:
-			p := params.(wireRetainParams)
+			p := params.(HostRetainParams)
 			seenRetainTier = p.ServiceTier
-			*(result.(*wireRetainResult)) = wireRetainResult{RetainedNanoUSD: 1000}
+			*(result.(*HostRetainResult)) = HostRetainResult{RetainedNanoUSD: 1000}
 		}
 		return nil
 	}, 0)
