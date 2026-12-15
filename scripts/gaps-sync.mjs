@@ -3,7 +3,9 @@
  * Reconciles docs/gaps.yaml entries against GitHub issue states.
  *
  * Read-only by default; with --comment, posts a deduplicated reminder comment
- * on drifted issues and NEVER closes or edits issues automatically.
+ * on drifted issues, at most MAX_COMMENTS_PER_RUN per run, and NEVER closes,
+ * edits or labels issues. A gap whose last_verified has aged past its freshness
+ * window is reported in the summary as a warning.
  *
  * Usage:
  *   node scripts/gaps-sync.mjs [--root dir] [--issues-file path] [--json] [--comment] [--fail-on-drift]
@@ -11,11 +13,29 @@
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { parseGapsYaml, validateGapsData } from "./render-gaps.mjs";
+import { parseGapsYaml, validateFreshness, validateGapsData } from "./render-gaps.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 export const DRIFT_COMMENT_MARKER = "<!-- gaps-sync:drift:v1 -->";
+
+/** The most reminder comments one run may post, across all issues. */
+export const MAX_COMMENTS_PER_RUN = 10;
+
+/** Pages of an issue's comments read before dedupe gives up (100 per page). */
+export const MAX_COMMENT_PAGES = 50;
+
+/**
+ * The dedupe key a reminder carries: marker + gap id + drift kind. A reminder
+ * for the same gap and the same kind of drift is not posted twice, however its
+ * wording or the issue state text changes between runs.
+ *
+ * @param {{ gap_id: string, kind: string }} finding
+ * @returns {string}
+ */
+export function driftKey(finding) {
+  return `<!-- gaps-sync:key gap=${finding.gap_id} kind=${finding.kind} -->`;
+}
 
 /**
  * @typedef {{
@@ -96,12 +116,16 @@ export function detectIssueDrift(gaps, issuesByNumber) {
  * @param {number} linkedCount
  * @returns {string}
  */
-export function formatDriftReport(repository, findings, linkedCount) {
+export function formatDriftReport(repository, findings, linkedCount, staleWarnings = []) {
   const lines = [
     `## Gap Registry Issue Sync — \`${repository}\``,
     "",
     `Checked **${linkedCount}** gap(s) linked to GitHub issues.`,
   ];
+  if (staleWarnings.length > 0) {
+    lines.push("", `**Warning:** ${staleWarnings.length} gap(s) are past their freshness window and need re-verifying:`, "");
+    for (const w of staleWarnings) lines.push(`- ${w}`);
+  }
   if (findings.length === 0) {
     lines.push("", "No drift detected between `docs/gaps.yaml` and linked GitHub issues.");
     return `${lines.join("\n")}\n`;
@@ -139,6 +163,7 @@ export function buildReminderComment(finding) {
       : "Please update `docs/gaps.yaml` (and re-run `node scripts/render-gaps.mjs`) or reopen this issue if the gap is still active.";
   return [
     DRIFT_COMMENT_MARKER,
+    driftKey(finding),
     `**Gap registry sync notice (\`${finding.gap_id}\`)**`,
     "",
     finding.message,
@@ -157,8 +182,10 @@ export function buildReminderComment(finding) {
  * @returns {boolean}
  */
 export function hasMatchingDriftComment(comments, finding) {
-  const expected = buildReminderComment(finding);
-  return comments.some((c) => typeof c.body === "string" && c.body.trim() === expected.trim());
+  const key = driftKey(finding);
+  return comments.some(
+    (c) => typeof c.body === "string" && c.body.includes(DRIFT_COMMENT_MARKER) && c.body.includes(key),
+  );
 }
 
 /**
@@ -187,31 +214,59 @@ async function fetchGitHubIssue(repository, issueNumber, token) {
 }
 
 /**
- * Post a deduplicated reminder comment on a drifted GitHub issue (never closes).
+ * Read every comment on an issue, page by page. It fails rather than return a
+ * partial list: dedupe that saw only the first pages would post again.
+ *
+ * @param {string} repository
+ * @param {number} issueNumber
+ * @param {Record<string, string>} headers
+ * @param {typeof fetch} fetchImpl
+ * @returns {Promise<Array<{ body?: string }>>}
+ */
+export async function listAllIssueComments(repository, issueNumber, headers, fetchImpl = fetch) {
+  /** @type {Array<{ body?: string }>} */
+  const all = [];
+  for (let page = 1; page <= MAX_COMMENT_PAGES; page += 1) {
+    const url = `https://api.github.com/repos/${repository}/issues/${issueNumber}/comments?per_page=100&page=${page}`;
+    const res = await fetchImpl(url, { headers });
+    if (!res.ok) {
+      throw new Error(`GitHub API GET ${url} failed with HTTP ${res.status}`);
+    }
+    const batch = await res.json();
+    if (!Array.isArray(batch)) {
+      throw new Error(`GitHub API GET ${url} did not return a list`);
+    }
+    all.push(...batch);
+    if (batch.length < 100) return all;
+  }
+  throw new Error(
+    `issue #${issueNumber} has more than ${MAX_COMMENT_PAGES * 100} comments; not commenting, because dedupe could not read them all`,
+  );
+}
+
+/**
+ * Post a deduplicated reminder comment on a drifted GitHub issue. It only ever
+ * lists and creates comments: it never closes, edits or labels an issue.
  * @param {string} repository
  * @param {DriftFinding} finding
  * @param {string} token
+ * @param {typeof fetch} [fetchImpl]
  * @returns {Promise<"posted" | "skipped_duplicate">}
  */
-async function postReminderComment(repository, finding, token) {
+export async function postReminderComment(repository, finding, token, fetchImpl = fetch) {
   const baseHeaders = {
     Accept: "application/vnd.github+json",
     Authorization: `Bearer ${token}`,
     "User-Agent": "gaps-sync",
     "X-GitHub-Api-Version": "2022-11-28",
   };
-  const listUrl = `https://api.github.com/repos/${repository}/issues/${finding.github_issue}/comments?per_page=100`;
-  const listRes = await fetch(listUrl, { headers: baseHeaders });
-  if (!listRes.ok) {
-    throw new Error(`GitHub API GET ${listUrl} failed with HTTP ${listRes.status}`);
-  }
-  const comments = await listRes.json();
-  if (Array.isArray(comments) && hasMatchingDriftComment(comments, finding)) {
+  const comments = await listAllIssueComments(repository, finding.github_issue, baseHeaders, fetchImpl);
+  if (hasMatchingDriftComment(comments, finding)) {
     return "skipped_duplicate";
   }
 
   const postUrl = `https://api.github.com/repos/${repository}/issues/${finding.github_issue}/comments`;
-  const postRes = await fetch(postUrl, {
+  const postRes = await fetchImpl(postUrl, {
     method: "POST",
     headers: { ...baseHeaders, "Content-Type": "application/json" },
     body: JSON.stringify({ body: buildReminderComment(finding) }),
@@ -220,6 +275,37 @@ async function postReminderComment(repository, finding, token) {
     throw new Error(`GitHub API POST ${postUrl} failed with HTTP ${postRes.status}`);
   }
   return "posted";
+}
+
+/**
+ * Post reminders for drifted issues, deduplicated, at most maxComments per run.
+ *
+ * @param {string} repository
+ * @param {DriftFinding[]} findings
+ * @param {string} token
+ * @param {{ fetchImpl?: typeof fetch, maxComments?: number, log?: (line: string) => void }} [opts]
+ * @returns {Promise<{ posted: number, skipped: number, capped: number }>}
+ */
+export async function postDriftComments(repository, findings, token, opts = {}) {
+  const fetchImpl = opts.fetchImpl ?? fetch;
+  const maxComments = Math.min(opts.maxComments ?? MAX_COMMENTS_PER_RUN, MAX_COMMENTS_PER_RUN);
+  const log = opts.log ?? ((line) => console.error(line));
+  let posted = 0;
+  let skipped = 0;
+  let capped = 0;
+  for (const f of findings) {
+    if (f.kind === "issue_not_found") continue;
+    if (posted >= maxComments) {
+      capped += 1;
+      log(`gaps-sync: issue #${f.github_issue} (${f.gap_id}): not posted, the ${maxComments}-comment cap for this run is reached`);
+      continue;
+    }
+    const result = await postReminderComment(repository, f, token, fetchImpl);
+    if (result === "posted") posted += 1;
+    else skipped += 1;
+    log(`gaps-sync: issue #${f.github_issue} (${f.gap_id}): ${result}`);
+  }
+  return { posted, skipped, capped };
 }
 
 /**
@@ -319,14 +405,11 @@ export async function main(argv = process.argv.slice(2)) {
 
   if (args.comment && !args.issuesFile) {
     const token = process.env.GITHUB_TOKEN || "";
-    for (const f of findings) {
-      if (f.kind === "issue_not_found") continue;
-      const result = await postReminderComment(repository, f, token);
-      console.error(`gaps-sync: issue #${f.github_issue} (${f.gap_id}): ${result}`);
-    }
+    await postDriftComments(repository, findings, token);
   }
 
-  const report = formatDriftReport(repository, findings, linked.length);
+  const staleWarnings = validateFreshness(data);
+  const report = formatDriftReport(repository, findings, linked.length, staleWarnings);
   if (process.env.GITHUB_STEP_SUMMARY) {
     appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${report}\n`);
   }

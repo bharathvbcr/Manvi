@@ -245,3 +245,23 @@ test("renderGapsMarkdown is deterministic and main --check detects drift", () =>
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("an aged last_verified is a warning: --check still passes on an untouched tree", () => {
+  const root = makeTempRepo(VALID_YAML, {
+    "src/alpha.go": "package src\n",
+    "src/beta.rs": "fn check_beta() {}\n",
+  });
+  try {
+    assert.equal(main(["--root", root, "--today", "2026-12-15"]), 0);
+    // Long past every 90-day window: the registry asks to be re-checked, and
+    // the gate does not turn red on a calendar date.
+    const { errors, warnings } = loadAndValidateGaps(root, { today: "2027-06-01" });
+    assert.deepEqual(errors, []);
+    assert.ok(warnings.some((w) => /exceeding freshness window/.test(w)), JSON.stringify(warnings));
+    assert.equal(main(["--check", "--root", root, "--today", "2027-06-01"]), 0);
+    // A malformed --today is still an error.
+    assert.equal(main(["--check", "--root", root, "--today", "not-a-date"]), 1);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

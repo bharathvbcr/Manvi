@@ -8,8 +8,11 @@ import {
   buildReminderComment,
   detectIssueDrift,
   formatDriftReport,
+  MAX_COMMENTS_PER_RUN,
+  driftKey,
   hasMatchingDriftComment,
   main,
+  postDriftComments,
 } from "./gaps-sync.mjs";
 
 test("detectIssueDrift catches open/closed mismatches in both directions and missing issues", () => {
@@ -111,4 +114,70 @@ gaps:
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+/** A fake GitHub API: comments per issue, served 100 per page; records POSTs. */
+function fakeGitHub(commentsByIssue) {
+  const posts = [];
+  const methods = [];
+  const fetchImpl = async (url, init = {}) => {
+    const method = init.method ?? "GET";
+    methods.push(method);
+    const m = /\/issues\/(\d+)\/comments(?:\?per_page=100&page=(\d+))?$/.exec(url);
+    if (!m) return { ok: false, status: 404, json: async () => ({}) };
+    const issue = Number(m[1]);
+    if (method === "POST") {
+      posts.push({ issue, body: JSON.parse(init.body).body });
+      return { ok: true, status: 201, json: async () => ({}) };
+    }
+    const page = Number(m[2] ?? 1);
+    const all = commentsByIssue.get(issue) ?? [];
+    return { ok: true, status: 200, json: async () => all.slice((page - 1) * 100, page * 100) };
+  };
+  return { fetchImpl, posts, methods };
+}
+
+const finding = (n, kind = "issue_closed_but_gap_active") => ({
+  gap_id: `G-${n}`,
+  title: "t",
+  gap_status: "open",
+  github_issue: n,
+  issue_state: "closed",
+  kind,
+  message: `Issue #${n} drifted (${Date.now()})`,
+});
+
+test("dedupe reads every comment page and keys on marker + gap id + kind, not wording", async () => {
+  const f = finding(7);
+  // The earlier reminder is on page 3, and its wording differs from today's.
+  const filler = Array.from({ length: 250 }, (_, i) => ({ body: `comment ${i}` }));
+  const earlier = { body: `${buildReminderComment({ ...f, message: "older wording" })}` };
+  const gh = fakeGitHub(new Map([[7, [...filler, earlier]]]));
+  const r = await postDriftComments("o/r", [f], "t", { fetchImpl: gh.fetchImpl, log: () => {} });
+  assert.deepEqual(r, { posted: 0, skipped: 1, capped: 0 });
+  assert.equal(gh.posts.length, 0);
+
+  // A different kind of drift on the same gap is a different reminder.
+  assert.equal(hasMatchingDriftComment([earlier], { ...f, kind: "gap_closed_but_issue_open" }), false);
+  assert.ok(buildReminderComment(f).includes(driftKey(f)));
+});
+
+test("a run posts at most MAX_COMMENTS_PER_RUN reminders and only ever lists and creates comments", async () => {
+  assert.equal(MAX_COMMENTS_PER_RUN, 10);
+  const findings = Array.from({ length: 13 }, (_, i) => finding(i + 1));
+  const gh = fakeGitHub(new Map());
+  const r = await postDriftComments("o/r", findings, "t", { fetchImpl: gh.fetchImpl, log: () => {} });
+  assert.deepEqual(r, { posted: 10, skipped: 0, capped: 3 });
+  assert.equal(gh.posts.length, 10);
+  assert.deepEqual([...new Set(gh.methods)].sort(), ["GET", "POST"]);
+  // A caller cannot raise the cap.
+  const gh2 = fakeGitHub(new Map());
+  const r2 = await postDriftComments("o/r", findings, "t", { fetchImpl: gh2.fetchImpl, maxComments: 50, log: () => {} });
+  assert.equal(r2.posted, 10);
+});
+
+test("the summary reports stale entries as a warning", () => {
+  const report = formatDriftReport("o/r", [], 0, ["G-1: last_verified (2026-01-01) is 400 days old, exceeding freshness window of 90 days"]);
+  assert.match(report, /\*\*Warning:\*\* 1 gap\(s\) are past their freshness window/);
+  assert.match(report, /G-1: last_verified/);
 });

@@ -1,7 +1,11 @@
-# Reconciles docs/gaps.yaml against linked GitHub issues on a daily schedule.
-# Comment-only by default: posts a deduplicated reminder comment when a gap's
-# status disagrees with its linked GitHub issue state, and NEVER auto-closes
-# issues without maintainer confirmation.
+# Reconciles docs/gaps.yaml against linked GitHub issues.
+#
+# The scheduled run is read-only: it writes a drift and freshness report to the
+# step summary and changes nothing. Posting reminder comments is a separate job
+# that runs only when a maintainer dispatches the workflow with post_comments
+# (default false). That job is the only one with issues: write, uses the default
+# GITHUB_TOKEN, posts at most 10 deduplicated comments per run, and never
+# closes, edits or labels an issue.
 name: gaps-sync
 
 on:
@@ -10,19 +14,43 @@ on:
   workflow_dispatch:
     inputs:
       post_comments:
-        description: 'Post deduplicated reminder comments on drifted issues (never auto-closes)'
+        description: 'Also post deduplicated reminder comments on drifted issues (at most 10; never closes, edits or labels)'
         type: boolean
-        default: true
+        default: false
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
   group: ${{ github.workflow }}
   cancel-in-progress: false
 
 jobs:
-  gaps-sync:
+  report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22.22.2
+
+      - name: Report gap registry drift and freshness (read-only)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: node scripts/gaps-sync.mjs
+
+  comment:
+    if: github.event_name == 'workflow_dispatch' && inputs.post_comments
+    needs: report
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -30,24 +58,17 @@ jobs:
       issues: write
     steps:
       - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '20'
+          node-version: 22.22.2
 
-      - name: Check gap registry drift against GitHub issues
+      - name: Post deduplicated reminder comments (at most 10)
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
-          POST_COMMENTS: ${{ github.event_name == 'schedule' || inputs.post_comments }}
-        run: |
-          set -euo pipefail
-          if [ "${POST_COMMENTS}" = "true" ]; then
-            node scripts/gaps-sync.mjs --comment
-          else
-            node scripts/gaps-sync.mjs
-          fi
+        run: node scripts/gaps-sync.mjs --comment

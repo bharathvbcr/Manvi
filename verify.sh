@@ -1470,7 +1470,10 @@ step "Docs — gap registry matches docs/gaps.md"
 if have node; then
   node --test scripts/render-gaps.test.mjs scripts/gaps-sync.test.mjs || fail "gap registry unit tests failed"
   node scripts/render-gaps.mjs --check || fail "docs/gaps.yaml or docs/gaps.md failed validation (run: node scripts/render-gaps.mjs)"
-  printf '    covered: docs/gaps.yaml passes schema, evidence, freshness, and verify-expected-gaps coverage checks and matches docs/gaps.md\n'
+  # A last_verified past its freshness window prints a warning above and does
+  # not fail: an untouched main must not turn red on a calendar date. The
+  # scheduled gaps-sync workflow reports the same warnings in its summary.
+  printf '    covered: docs/gaps.yaml passes schema, evidence and verify-expected-gaps coverage checks and matches docs/gaps.md (freshness is a warning)\n'
 else
   notcovered 'node not on PATH — gap registry was not checked'
 fi

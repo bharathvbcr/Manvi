@@ -660,14 +660,21 @@ export function renderGapsMarkdown(data) {
  * Load, parse, and validate `docs/gaps.yaml` from `root`.
  *
  * @param {string} root
+ * Freshness is reported in `warnings`, never in `errors`: an entry whose
+ * last_verified has aged past its window asks to be re-checked, and a gate that
+ * turned an untouched main red on a calendar date would fail for no change.
+ *
+ * @param {string} root
  * @param {{ today?: string, maxAgeDays?: number, checkVerifyGaps?: boolean }} [opts]
- * @returns {{ data: any | null, errors: string[] }}
+ * @returns {{ data: any | null, errors: string[], warnings: string[] }}
  */
 export function loadAndValidateGaps(root, opts = {}) {
   const yamlPath = path.join(root, "docs", "gaps.yaml");
   const schemaPath = path.join(root, "docs", "gaps.schema.json");
   /** @type {string[]} */
   const errors = [];
+  /** @type {string[]} */
+  const warnings = [];
 
   if (!existsSync(schemaPath)) {
     errors.push("missing docs/gaps.schema.json");
@@ -681,7 +688,7 @@ export function loadAndValidateGaps(root, opts = {}) {
 
   if (!existsSync(yamlPath)) {
     errors.push("missing docs/gaps.yaml");
-    return { data: null, errors };
+    return { data: null, errors, warnings };
   }
 
   let parsed;
@@ -689,23 +696,27 @@ export function loadAndValidateGaps(root, opts = {}) {
     parsed = parseGapsYaml(readFileSync(yamlPath, "utf8"));
   } catch (err) {
     errors.push(`docs/gaps.yaml: ${err instanceof Error ? err.message : String(err)}`);
-    return { data: null, errors };
+    return { data: null, errors, warnings };
   }
 
   const schemaErrors = validateGapsData(parsed);
   errors.push(...schemaErrors);
   if (schemaErrors.length > 0) {
-    return { data: null, errors };
+    return { data: null, errors, warnings };
   }
 
   const data = /** @type {any} */ (parsed);
   errors.push(...validateEvidencePaths(data.gaps, root));
-  errors.push(...validateFreshness(data, opts));
+  for (const problem of validateFreshness(data, opts)) {
+    // A malformed --today is the caller's error, not an aged entry.
+    if (problem.startsWith("invalid --today")) errors.push(problem);
+    else warnings.push(problem);
+  }
   if (opts.checkVerifyGaps !== false) {
     errors.push(...validateVerifyExpectedGaps(data.gaps, root));
   }
 
-  return { data, errors };
+  return { data, errors, warnings };
 }
 
 /**
@@ -758,10 +769,11 @@ export function main(argv = process.argv.slice(2)) {
     return 0;
   }
 
-  const { data, errors } = loadAndValidateGaps(args.root, {
+  const { data, errors, warnings } = loadAndValidateGaps(args.root, {
     today: args.today || undefined,
     maxAgeDays: args.maxAgeDays,
   });
+  for (const w of warnings) console.error(`render-gaps: warning: ${w} (re-verify it and update last_verified)`);
   if (errors.length > 0 || !data) {
     for (const e of errors) console.error(`render-gaps: ${e}`);
     return 1;
