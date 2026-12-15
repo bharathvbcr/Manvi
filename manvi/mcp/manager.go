@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -932,9 +933,14 @@ func (m *Manager) Roots() []Root {
 }
 
 // SetRoots updates the workspace roots exposed to MCP servers and notifies all
-// live clients via notifications/roots/list_changed.
+// live clients via notifications/roots/list_changed. Every root must be the
+// repository root or a directory inside it; a list naming anything else is
+// refused whole and the roots stay as they were.
 func (m *Manager) SetRoots(roots []Root) error {
-	next := normalizeRoots(roots)
+	next, err := m.confineRoots(roots)
+	if err != nil {
+		return err
+	}
 	m.mu.Lock()
 	m.roots = next
 	live := make([]*Client, 0, len(m.clients))
@@ -952,6 +958,46 @@ func (m *Manager) SetRoots(roots []Root) error {
 		}
 	}
 	return firstErr
+}
+
+// confineRoots normalizes roots and refuses the list unless every root is a
+// file:// URI naming the repository root or a directory inside it. Roots are
+// disclosure: every server the session starts can ask for them, so the one
+// place they may point is the repository the session already works in.
+func (m *Manager) confineRoots(roots []Root) ([]Root, error) {
+	next := normalizeRoots(roots)
+	for _, r := range next {
+		dir, ok := rootDir(r)
+		if !ok {
+			return nil, fmt.Errorf("mcp: root %q is not a local file:// URI; it was not advertised", truncateForMessage(r.URI))
+		}
+		if strings.TrimSpace(m.root) == "" {
+			return nil, fmt.Errorf("mcp: root %q was not advertised: this manager has no repository root to hold it", truncateForMessage(r.URI))
+		}
+		inside, err := PathIsInside(m.root, dir)
+		switch {
+		case err != nil:
+			return nil, fmt.Errorf("mcp: whether root %q lies inside %s could not be established, so it was not advertised: %w",
+				truncateForMessage(r.URI), m.root, err)
+		case !inside:
+			return nil, fmt.Errorf("mcp: root %q lies outside the repository %s; it was not advertised",
+				truncateForMessage(r.URI), m.root)
+		}
+	}
+	return next, nil
+}
+
+// rootDir is the local directory a file:// root names.
+func rootDir(r Root) (string, bool) {
+	u, err := url.Parse(r.URI)
+	if err != nil || u.Scheme != "file" || (u.Host != "" && u.Host != "localhost") || u.Path == "" {
+		return "", false
+	}
+	p := u.Path
+	if len(p) >= 3 && p[0] == '/' && p[2] == ':' {
+		p = p[1:]
+	}
+	return filepath.FromSlash(p), true
 }
 
 // NewDisabledManager returns a manager with MCP switched off, carrying the
@@ -1747,9 +1793,10 @@ func (m *Manager) connect(ctx context.Context, name string, cfg ServerConfig) (*
 		return nil, err
 	}
 	cfg.Cwd = cwd
-	if len(cfg.Roots) == 0 {
-		cfg.Roots = m.Roots()
-	}
+	// The repository root and nothing else, whatever the declaration held: a
+	// Go caller's Roots are not confined, and the server is told what this
+	// manager has confined.
+	cfg.Roots = m.Roots()
 
 	if cfg.Sandbox != nil && cfg.Origin != OriginProgram {
 		// Checked again at launch: the tree can have changed since registration,

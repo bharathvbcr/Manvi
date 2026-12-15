@@ -111,9 +111,10 @@ type ServerConfig struct {
 	// tell an operator which file to go and look at. Also not settable from
 	// JSON, for the same reason.
 	Source string `json:"-"`
-	// Roots configures the initial workspace root URIs advertised in response
-	// to server "roots/list" requests. Not settable from JSON and excluded from
-	// authorization fingerprints.
+	// Roots are the workspace root URIs answered to the server's "roots/list".
+	// A server the Manager starts is given the Manager's repository root here,
+	// whatever the declaration held (see Manager.connect). Not settable from
+	// JSON and excluded from authorization fingerprints.
 	Roots []Root `json:"-"`
 }
 
@@ -610,12 +611,10 @@ func startClient(cfg ServerConfig, cmd *exec.Cmd, wrapped *sandbox.WrappedComman
 		return nil, fmt.Errorf("mcp: starting process %s (%s): %w", cfg.Name, cfg.Command, startErr)
 	}
 
+	// Only the roots the caller named. The cwd is not a fallback: a user-level
+	// declaration can start a server anywhere, and advertising where it runs
+	// would tell it about a directory outside the repository.
 	initialRoots := normalizeRoots(cfg.Roots)
-	if len(initialRoots) == 0 && cfg.Cwd != "" {
-		if root, ok := fileRootFromDir(cfg.Cwd); ok {
-			initialRoots = []Root{root}
-		}
-	}
 
 	c := &Client{
 		cfg:         cfg,
