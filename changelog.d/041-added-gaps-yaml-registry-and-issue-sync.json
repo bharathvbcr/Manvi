@@ -1,5 +1,0 @@
-{
-  "kind": "added",
-  "consumers": ["cli"],
-  "summary": "Replaced frozen docs/KNOWN_GAPS.md with schema-validated docs/gaps.yaml, deterministic renderer scripts/render-gaps.mjs generating docs/gaps.md, offline ./verify.sh checks, and scheduled GitHub issue drift reconciliation (.github/workflows/gaps-sync.yml)."
-}

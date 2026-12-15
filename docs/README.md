@@ -47,7 +47,9 @@ Welcome to the MANVI technical documentation. MANVI (*of Manu*) is a high-perfor
 - [**Known Gaps Registry**](gaps.md) ([`gaps.yaml`](gaps.yaml), [`gaps.schema.json`](gaps.schema.json))  
   Live machine-readable registry of open, parked, and recently closed MANVI
   defects and expected CI gate gaps, validated offline in `./verify.sh` and
-  reconciled daily against GitHub issues.
+  reported daily against linked GitHub issues. The frozen earlier ledger,
+  including the 28 Python baseline defects a porter must not reproduce, is
+  archived at [`archive/KNOWN_GAPS.md`](archive/KNOWN_GAPS.md).
 - [**Port Work Packages**](https://github.com/bharathvbcr/Manvi/blob/7aed735d1335c97c3981c8844d851f1a0934275b/docs/PORTING_TASKS.md)  
   **For anyone assigned a piece of the port.** Goals, ground rules, the cautions
   earned from real defects, the mandatory testing protocol, a definition of done,
