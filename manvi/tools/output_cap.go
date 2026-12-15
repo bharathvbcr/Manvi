@@ -167,6 +167,19 @@ var protectedJSONKeys = map[string]bool{
 	"output_omitted_items":   true,
 	"output_omitted_bytes":   true,
 	"output_truncation_hint": true,
+	// devcouncil_code / devcouncil_code_extended / navigation envelopes: the
+	// statement that an answer is partial, and why, outranks its rows.
+	"answer_is_partial":    true,
+	"completeness":         true,
+	"stale":                true,
+	"index_notice":         true,
+	"index_generation":     true,
+	"kind":                 true,
+	"walk_incomplete":      true,
+	"coverage_gap":         true,
+	"unrecorded_sites":     true,
+	"unresolved_namesakes": true,
+	"shared_envelope":      true,
 }
 
 type jsonShrinkField struct {

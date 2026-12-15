@@ -35,3 +35,46 @@ func TestCapJSONObjectKeepsCodeBytesUnescaped(t *testing.T) {
 		t.Fatalf("output_truncated missing: %s", out)
 	}
 }
+
+// Graph completeness keys are protected like the listing tools' metadata: an
+// oversized devcouncil_code answer whose walk_incomplete prose is its largest
+// string field must lose result rows, never the statement that the walk did
+// not finish.
+func TestCapJSONObjectKeepsGraphCompletenessFields(t *testing.T) {
+	walk := "the walk did not complete: stopped at depth 2 " + strings.Repeat("because the budget ran out ", 36)
+	notice := "index generation 9 is older than the working tree " + strings.Repeat("x", 300)
+	var items []string
+	for i := range 20 {
+		items = append(items, fmt.Sprintf(`{"file":"pkg/f%02d.go","line":%d}`, i, i))
+	}
+	walkRaw, _ := json.Marshal(walk)
+	noticeRaw, _ := json.Marshal(notice)
+	text := `{"kind":"impact","items":[` + strings.Join(items, ",") + `],"walk_incomplete":` + string(walkRaw) +
+		`,"index_notice":` + string(noticeRaw) + `,"answer_is_partial":true,"completeness":{"reasons":["walk_incomplete"]}}`
+	const capBytes = 1900
+	if len(text) <= capBytes {
+		t.Fatalf("fixture is %d bytes, want it past the %d-byte cap", len(text), capBytes)
+	}
+	out, truncated := capTextToBytes(codeToolNameForCapTest, text, capBytes)
+	if !truncated || len(out) > capBytes {
+		t.Fatalf("capTextToBytes truncated=%v len=%d, want a capped answer within %d bytes", truncated, len(out), capBytes)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(out), &payload); err != nil {
+		t.Fatalf("capped output is not valid JSON: %v\n%s", err, out)
+	}
+	if got, _ := payload["walk_incomplete"].(string); got != walk {
+		t.Errorf("walk_incomplete was cut to %d of %d bytes", len(got), len(walk))
+	}
+	if got, _ := payload["index_notice"].(string); got != notice {
+		t.Errorf("index_notice was cut to %d of %d bytes", len(got), len(notice))
+	}
+	if partial, _ := payload["answer_is_partial"].(bool); !partial {
+		t.Errorf("answer_is_partial dropped: %s", out)
+	}
+	if kept, _ := payload["items"].([]any); len(kept) >= 20 {
+		t.Errorf("items kept %d of 20, want the rows to be what was trimmed", len(kept))
+	}
+}
+
+const codeToolNameForCapTest = "devcouncil_code"
