@@ -17,6 +17,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
+	"github.com/bharathvbcr/Manvi/manvi/internal/clidocs"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
@@ -27,17 +28,12 @@ const acpProtocolVersion = 1
 
 const maxACPLineBytes = 4 * 1024 * 1024
 
-const acpUsage = `manvi acp — serve Manvi over the Open Agent Client Protocol (ACP v1)
-
-Usage:
-  manvi acp [--stdio] [--mode MODE] [--model ID]
-
-Options:
-  --stdio             Communicate using NDJSON JSON-RPC 2.0 over stdin/stdout (default)
-  --mode MODE         Permission mode hint (plan, ask, auto, full-access)
-  --model ID          Model ID override for this ACP server process
-  -h, --help          Show this help
-`
+var acpUsage = "manvi acp — serve Manvi over the Open Agent Client Protocol (ACP v1)\n\n" +
+	"Usage:\n" +
+	"  manvi acp " + clidocs.FormatFlagsSyntax(clidocs.ACPFlags, false) + "\n\n" +
+	"Options:\n" +
+	clidocs.FormatOptionLines(clidocs.ACPFlags, 30) +
+	"  -h, --help                    Show this help\n"
 
 type acpOptions struct {
 	stdio bool
@@ -51,10 +47,10 @@ func parseACPArgs(args []string) (acpOptions, bool, error) {
 	}
 	fs := flag.NewFlagSet("acp", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	stdio := fs.Bool("stdio", true, "serve ACP over stdio")
-	mode := fs.String("mode", "", "permission mode hint")
-	permMode := fs.String("permission-mode", "", "alias for --mode")
-	model := fs.String("model", "", "model override")
+	stdio := fs.Bool(clidocs.ACPFlagStdio.Name, true, clidocs.ACPFlagStdio.Description)
+	mode := fs.String(clidocs.ACPFlagMode.Name, "", clidocs.ACPFlagMode.Description)
+	permMode := fs.String(clidocs.ACPFlagMode.Aliases[0], "", "alias for "+clidocs.ACPFlagMode.Flag())
+	model := fs.String(clidocs.ACPFlagModel.Name, "", clidocs.ACPFlagModel.Description)
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return acpOptions{}, true, nil

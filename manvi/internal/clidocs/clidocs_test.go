@@ -155,3 +155,69 @@ func TestRenderCLIAndConfigDocErrorsOnMissingMarker(t *testing.T) {
 		t.Fatal("expected error for missing marker")
 	}
 }
+
+func TestSharedCLIFlagsAppearInRenderedDocs(t *testing.T) {
+	skeleton := strings.Join([]string{
+		"<!-- BEGIN GENERATED: cli-command-reference -->",
+		"<!-- END GENERATED: cli-command-reference -->",
+		"<!-- BEGIN GENERATED: headless-exit-codes -->",
+		"<!-- END GENERATED: headless-exit-codes -->",
+		"<!-- BEGIN GENERATED: flag-catalog -->",
+		"<!-- END GENERATED: flag-catalog -->",
+		"<!-- BEGIN GENERATED: user-config-allowlist -->",
+		"<!-- END GENERATED: user-config-allowlist -->",
+		"<!-- BEGIN GENERATED: repo-auto-preparation -->",
+		"<!-- END GENERATED: repo-auto-preparation -->",
+	}, "\n") + "\n"
+
+	rendered, err := RenderCLIAndConfigDoc(skeleton)
+	if err != nil {
+		t.Fatalf("RenderCLIAndConfigDoc: %v", err)
+	}
+
+	for _, cmd := range Commands() {
+		for _, fl := range cmd.CLIFlags {
+			if !strings.Contains(rendered, fl.Flag()) {
+				t.Errorf("rendered CLI docs missing flag %s for command %s", fl.Flag(), cmd.Name)
+			}
+			for _, alias := range fl.Aliases {
+				if !strings.Contains(rendered, "--"+alias) {
+					t.Errorf("rendered CLI docs missing flag alias --%s for command %s", alias, cmd.Name)
+				}
+			}
+		}
+	}
+
+	for _, want := range []string{
+		"bedrock",
+		"--region",
+		"--cmd",
+		"--task",
+		"--timeout",
+		"--model",
+		"--effort",
+		"--attach",
+		"--legacy-workbench-crud",
+		"--memguard-socket",
+		"--permission-mode",
+	} {
+		if !strings.Contains(rendered, want) {
+			t.Errorf("rendered CLI docs missing %q", want)
+		}
+	}
+}
+
+func TestFormatCommandUsageSupportsPrimaryNamesAndAliases(t *testing.T) {
+	if got := FormatCommandUsage("version"); !strings.Contains(got, "manvi version, --version") {
+		t.Errorf("FormatCommandUsage(version) = %q", got)
+	}
+	if got := FormatCommandUsage("--version"); !strings.Contains(got, "manvi version, --version") {
+		t.Errorf("FormatCommandUsage(--version) = %q", got)
+	}
+	if got := FormatCommandUsage("global"); !strings.Contains(got, "manvi use|global") {
+		t.Errorf("FormatCommandUsage(global) = %q", got)
+	}
+	if got := FormatCommandUsage("unknown-command"); got != "" {
+		t.Errorf("FormatCommandUsage(unknown-command) = %q, want empty", got)
+	}
+}

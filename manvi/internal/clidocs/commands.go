@@ -49,6 +49,9 @@ type CommandSpec struct {
 	UsageLines []string
 	// DocRows are the rows rendered into the CLI Command Reference table.
 	DocRows []CommandDocRow
+	// CLIFlags lists the structured CLI options for commands whose parsers share
+	// flag specs with clidocs.
+	CLIFlags []CLIFlagSpec
 	// Prepare governs whether preparesRepository returns true for this command.
 	Prepare PrepareMode
 	// PrepareSubcommands lists the sub-verbs that prepare the repository when
@@ -175,30 +178,34 @@ var commands = []CommandSpec{
 	{
 		Name: "check",
 		UsageLines: []string{
-			"  manvi check PATH [--task ID]      Evaluate a write against policy, and say why",
+			"  manvi check (PATH | --cmd COMMAND) [--task ID]",
+			"                                    Evaluate a write or command against policy, and say why",
 		},
 		DocRows: []CommandDocRow{
 			{
 				Title:       "Policy Pre-Check",
-				Syntax:      "`manvi check PATH [--task ID]`",
-				Description: "Probe write gate policy for a file path without touching the filesystem; outputs decision, fired rules, and explanation.",
+				Syntax:      "`manvi check (PATH \\| " + CheckFlagCmd.Flag() + " " + CheckFlagCmd.Value + ") " + CheckFlagTask.Syntax(true) + "`",
+				Description: "Probe write or command gate policy for a file path or shell command (`--cmd`) without touching the filesystem; outputs decision, fired rules, and explanation.",
 			},
 		},
-		Prepare: PrepareNever,
+		CLIFlags: CheckFlags,
+		Prepare:  PrepareNever,
 	},
 	{
 		Name: "allow",
 		UsageLines: []string{
-			"  manvi allow PATH --reason TEXT    Grant a human override for a blocked write",
+			"  manvi allow (PATH | --cmd COMMAND) --reason TEXT [--task ID]",
+			"                                    Grant a human override for a blocked write or command",
 		},
 		DocRows: []CommandDocRow{
 			{
 				Title:       "Human Override",
-				Syntax:      "`manvi allow PATH --reason TEXT`",
-				Description: "Record an audited human grant in the ledger to unblock a soft policy denial.",
+				Syntax:      "`manvi allow (PATH \\| " + AllowFlagCmd.Flag() + " " + AllowFlagCmd.Value + ") " + AllowFlagReason.Syntax(true) + " " + AllowFlagTask.Syntax(true) + "`",
+				Description: "Record an audited human grant in the ledger to unblock a soft policy denial for a file path or shell command (`--cmd`), optionally scoped to `--task ID`.",
 			},
 		},
-		Prepare: PrepareWithArg,
+		CLIFlags: AllowFlags,
+		Prepare:  PrepareWithArg,
 	},
 	{
 		Name: "tools",
@@ -321,18 +328,19 @@ var commands = []CommandSpec{
 		Name:    "use",
 		Aliases: []string{"global"},
 		UsageLines: []string{
-			"  manvi use|global [cloud|local] [--json]",
-			"                                    Choose, for every app that runs manvi, the cloud (Claude) or a local model server;",
-			"                                    cloud takes --model, local takes --base-url and --model",
+			"  manvi use|global [" + strings.Join(UseModes, "|") + "] [--json]",
+			"                                    Choose, for every app that runs manvi, cloud (Claude), local, or Bedrock;",
+			"                                    cloud takes --model, local takes --base-url and --model, bedrock takes --region and --model",
 		},
 		DocRows: []CommandDocRow{
 			{
 				Title:       "Cloud or Local",
-				Syntax:      "`manvi use [cloud\\|local] [--model ID] [--base-url URL] [--json]` (alias `manvi global`)",
-				Description: "Make Manvi's own user config the one cloud/local switch for every app that runs manvi (a shell, Waylode, a script). Bare, report which is in force, where that came from (`default`, `config`, `env`, `flag`), the model each mode would use, any environment variable that shadows the saved choice, and the user config path; `--json` prints the same as a host contract (fields are added, never renamed). `use cloud` saves `llm.provider.default: anthropic`, and with `--model` the main tier `llm.tier.main` (checked against the Anthropic catalogue). `use local` saves `llm.provider.default: local` and optionally `llm.local.base_url` (an http(s) URL with a host, no credentials, query or fragment) and `llm.local.model`. The write goes to the user config (refused when that path is inside the repository), is atomic (temporary file and rename, `0600`), keeps every other line, and is read back through the real loader so the status printed is what the next run sees. It touches no credential: the key is whatever the host already supplies, and the status carries no credential state.",
+				Syntax:      "`manvi use [" + strings.Join(UseModes, `\|`) + "] " + FormatFlagsSyntax(UseFlags, true) + "` (alias `manvi global`)",
+				Description: "Make Manvi's own user config the one cloud/local/bedrock switch for every app that runs manvi (a shell, Waylode, a script). Bare, report which is in force, where that came from (`default`, `config`, `env`, `flag`), the model each mode would use, any environment variable that shadows the saved choice, and the user config path; `--json` prints the same as a host contract (fields are added, never renamed). `use cloud` saves `llm.provider.default: anthropic`, and with `--model` the main tier `llm.tier.main` (checked against the Anthropic catalogue). `use local` saves `llm.provider.default: local` and optionally `llm.local.base_url` (an http(s) URL with a host, no credentials, query or fragment) and `llm.local.model`. `use bedrock` saves `llm.provider.default: bedrock` and optionally `llm.bedrock.region` (`--region`) and `llm.bedrock.model` (`--model`). The write goes to the user config (refused when that path is inside the repository), is atomic (temporary file and rename, `0600`), keeps every other line, and is read back through the real loader so the status printed is what the next run sees. It touches no credential: the key is whatever the host already supplies, and the status carries no credential state.",
 			},
 		},
-		Prepare: PrepareNever,
+		CLIFlags: UseFlags,
+		Prepare:  PrepareNever,
 	},
 	{
 		Name: "pull",
@@ -407,16 +415,18 @@ var commands = []CommandSpec{
 	{
 		Name: "reflect",
 		UsageLines: []string{
-			"  manvi reflect --session ID        Turn one finished session into at most one lesson, filed under .devcouncil/artifacts/lessons/",
+			"  manvi reflect " + FormatFlagsSyntax(ReflectFlags, false),
+			"                                    Turn one finished session into at most one lesson, filed under .devcouncil/artifacts/lessons/",
 		},
 		DocRows: []CommandDocRow{
 			{
 				Title:       "Session Reflection",
-				Syntax:      "`manvi reflect --session ID [--library NAME]`",
+				Syntax:      "`manvi reflect " + FormatFlagsSyntax(ReflectFlags, true) + "`",
 				Description: "Build an evidence packet from one session log (verify reports, prompt assembly and dropped sections, per-step usage, outcome counters; never message text or the checkpoint critic verdict) and run the read-only `reflector` role on it. The answer is read strictly: `<edits>` rows each attributed `helped`, `hurt`, `no observed effect` or `confounded`, then one `<experience>` (cue, lesson, evidence, confidence) or the line `NO_ENTRY`. An accepted lesson is stored as Markdown under `.devcouncil/artifacts/lessons/<library>/`; `NO_ENTRY` stores nothing; anything unreadable is refused, nothing is stored, the reason is printed and the status is 1. Lessons are never injected into a prompt: a person promotes them.",
 			},
 		},
-		Prepare: PrepareAlways,
+		CLIFlags: ReflectFlags,
+		Prepare:  PrepareAlways,
 	},
 	{
 		Name: "map",
@@ -449,16 +459,18 @@ var commands = []CommandSpec{
 	{
 		Name: "probe",
 		UsageLines: []string{
-			"  manvi probe PROVIDER              Make one real request and check the live wire contract",
+			"  manvi probe PROVIDER " + FormatFlagsSyntax(ProbeFlags, false),
+			"                                    Make one real request and check the live wire contract",
 		},
 		DocRows: []CommandDocRow{
 			{
 				Title:       "Wire Probe",
-				Syntax:      "`manvi probe PROVIDER`",
-				Description: "Dispatch a live test request with a real tool call to certify provider wire contracts.",
+				Syntax:      "`manvi probe PROVIDER " + FormatFlagsSyntax(ProbeFlags, true) + "`",
+				Description: "Dispatch a live test request with a real tool call to certify provider wire contracts, optionally overriding `--model` or reasoning `--effort`.",
 			},
 		},
-		Prepare: PrepareNever,
+		CLIFlags: ProbeFlags,
+		Prepare:  PrepareNever,
 	},
 	{
 		Name: "acp",
@@ -468,11 +480,12 @@ var commands = []CommandSpec{
 		DocRows: []CommandDocRow{
 			{
 				Title:       "ACP Server",
-				Syntax:      "`manvi acp [--stdio] [--mode MODE] [--model ID]`",
+				Syntax:      "`manvi acp " + FormatFlagsSyntax(ACPFlags, true) + "`",
 				Description: "Serve Manvi over the Agent Client Protocol (ACP v1) as NDJSON JSON-RPC 2.0 on stdin/stdout: `initialize`, `session/new`, `session/prompt` with streamed `session/update` notifications (message and thought chunks, tool calls and their updates), `session/request_permission` (fail-closed: hard policy denials are never asked about) and `session/cancel`.",
 			},
 		},
-		Prepare: PrepareAlways,
+		CLIFlags: ACPFlags,
+		Prepare:  PrepareAlways,
 	},
 	{
 		Name: "serve",
@@ -482,11 +495,12 @@ var commands = []CommandSpec{
 		DocRows: []CommandDocRow{
 			{
 				Title:       "Stdio / Socket Host Server",
-				Syntax:      "`manvi serve [--posture host\\|devcouncil] [--workbench-db /abs/profile.sqlite] [--listen /abs/dir/serve.sock [--idle-exit 5m]]`",
-				Description: "Expose policy evaluation, context preparation, completion parsing, and opt-in `work.*` workbench operations over NDJSON stdio or a detached Unix socket for IDE extensions and host apps.",
+				Syntax:      "`manvi serve " + FormatFlagsSyntax(ServeFlags, true) + "`",
+				Description: "Expose policy evaluation, context preparation, completion parsing, and opt-in `work.*` workbench operations over NDJSON stdio or a detached Unix socket (`--listen` / `--attach`, optional `--idle-exit`, `--memguard-socket`, or deprecated `--legacy-workbench-crud`) for IDE extensions and host apps.",
 			},
 		},
-		Prepare: PrepareNever,
+		CLIFlags: ServeFlags,
+		Prepare:  PrepareNever,
 	},
 	{
 		Name: "logo",
@@ -667,5 +681,20 @@ func FormatUsage(header, footer string) string {
 		}
 	}
 	b.WriteString(footer)
+	return b.String()
+}
+
+// FormatCommandUsage returns the usage lines for one command (by primary name
+// or alias), or "" if the command is unknown.
+func FormatCommandUsage(name string) string {
+	spec, ok := LookupCommand(name)
+	if !ok || len(spec.UsageLines) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for _, line := range spec.UsageLines {
+		b.WriteString(line)
+		b.WriteByte('\n')
+	}
 	return b.String()
 }

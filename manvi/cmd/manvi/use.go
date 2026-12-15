@@ -15,6 +15,7 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
+	"github.com/bharathvbcr/Manvi/manvi/internal/clidocs"
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
 	"github.com/bharathvbcr/Manvi/manvi/llm/bedrock"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
@@ -133,10 +134,10 @@ func applyUse(out io.Writer, reg *flags.Registry, args []string, rebuild func() 
 	}
 	fs := flag.NewFlagSet("use", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	asJSON := fs.Bool("json", false, "print the status as JSON")
-	model := fs.String("model", "", "the model: the main tier for cloud, llm.local.model for local, llm.bedrock.model for bedrock")
-	baseURL := fs.String("base-url", "", "the local server's base URL (local only)")
-	region := fs.String("region", "", "the AWS region (bedrock only)")
+	asJSON := fs.Bool(clidocs.UseFlagJSON.Name, false, clidocs.UseFlagJSON.Description)
+	model := fs.String(clidocs.UseFlagModel.Name, "", clidocs.UseFlagModel.Description)
+	baseURL := fs.String(clidocs.UseFlagBaseURL.Name, "", clidocs.UseFlagBaseURL.Description)
+	region := fs.String(clidocs.UseFlagRegion.Name, "", clidocs.UseFlagRegion.Description)
 	// The mode may come before or after the flags.
 	var mode string
 	rest := args
