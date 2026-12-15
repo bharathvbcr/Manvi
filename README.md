@@ -32,10 +32,17 @@ A lightweight, high-performance coding-agent harness in pure Go and Rust — pur
 
 MANVI was created as a new lightweight coding harness designed for local models, customizable for other tools and use cases, and featuring additional capabilities from the architecture:
 
-- **Designed for Local Models**: Sub-30ms auto-discovery across local runners (Ollama, LM Studio, vLLM, llama.cpp, Jan), append-only context compaction preserving KV prefix caching (**1.5s warm vs 120s cold prefill on 27B models**), wire-level parser recovery (Hermes, Qwen3 XML), and prefilled `<think>` sanitization.
+- **Designed for Local Models**: Automatic loopback discovery across local runners (Ollama, LM Studio, vLLM, llama.cpp, Jan), append-only context compaction preserving KV prefix caching, wire-level parser recovery (Hermes, Qwen3 XML), and prefilled `<think>` sanitization.
 - **Customizable for Other Tools & Use Cases**: Zero-runtime overhead extension model, native tool execution (59 native tools, 58 in a repository with no skills; MCP 2.0 client, and tool bridges), and an embedded stdio host server (`manvi serve`) for embedding into custom IDEs, editors, and external toolchains.
 - **Additional Architectural Capabilities**: Dual-plane process partition (Go concurrency + Rust CPU determinism, with the Rust components reached over a process boundary rather than cgo), a 6-rung non-cheating policy ladder with audited override grants, and SQLite-backed multi-agent task concurrency that survives process termination.
+- **Bounded Agent Loop & Stall Accounting**: Uses a 500-step ceiling backed by progress stall-cost tracking (`agent.StallCost`), append-only session-log projection instead of volatile in-memory state, and prefix-cache-preserving compaction.
 - **Reproducible External Benchmarking**: Integrates with **Terminal-Bench** (`terminal-bench==0.2.18`) via `bench/external/manvi_tb_agent.py` and the stdlib-only importer `bench/import_external.py`, enabling paired bootstrap comparisons against external harnesses (Claude Code, Aider, OpenHands, SWE-agent) via `bench/compare.py --reference-config manvi` with automatic split and endpoint drift checks (see [`docs/COMPARISON.md`](docs/COMPARISON.md#8-reproducible-external-benchmark-suite-integration-terminal-bench)).
+
+<!-- BEGIN GENERATED: readme-benchmark-status -->
+> **Benchmark status: unverified (no committed head-to-head MANVI runs yet).**
+>
+> No committed head-to-head MANVI benchmark manifests currently exist under `bench/published/`. Startup latency, loopback endpoint discovery latency, local-model warm-vs-cold prefill latency, tool-dispatch latency, and head-to-head comparisons against other coding-agent harnesses (such as SWE-agent, OpenHands, Aider, Claude Code, Pi, Oh My Pi, or Kon) are **unmeasured / unverified** in this repository. Note that [`bench/`](bench/README.md) is a stdlib-only Python Meta-Harness ablation rig ("deliberately *not* MANVI") rather than a head-to-head benchmark of MANVI. To publish measured figures here, commit a validated v1 manifest matching [`bench/summary.schema.json`](bench/summary.schema.json) under `bench/published/<run_id>/summary.json` and run `npm run gen:benchmark-docs`.
+<!-- END GENERATED: readme-benchmark-status -->
 
 ---
 
@@ -388,7 +395,7 @@ is still the gate every subsequent tool call passes.
 
 ```mermaid
 flowchart LR
-    Discover["30ms zero-config discovery<br/>Ollama · LM Studio · vLLM · llama.cpp · Jan"] --> Prep["Context preparation"]
+    Discover["Zero-config loopback discovery<br/>Ollama · LM Studio · vLLM · llama.cpp · Jan"] --> Prep["Context preparation"]
     Prep --> Compact["Append-only compaction<br/>preserves KV prefix reuse"]
     Compact --> Stream["Streaming"]
     Stream --> Recover{"Wire-level recovery"}
@@ -398,7 +405,7 @@ flowchart LR
     Recover --> Trunc["Recoverable output truncation"]
 ```
 
-Append-only compaction means warm requests reuse the cached KV prefix — **1.5s vs 120s cold prefill on 27B models**. Certify the wire contract against a real endpoint with `manvi probe local`.
+Append-only compaction keeps the prompt prefix growing forward so local servers can reuse their cached KV prefix across warm turns (warm vs cold prefill latency is not yet backed by a committed benchmark artifact). Certify the wire contract against a real endpoint with `manvi probe local`.
 
 ---
 
@@ -453,7 +460,7 @@ bash scripts/install.sh --with-components
 
 ```bash
 # Local models (Ollama, LM Studio, vLLM, llama.cpp, Jan)
-manvi local                # discover running local servers (~30ms)
+manvi local                # discover running local servers on loopback ports
 manvi use local            # persist local provider for CLI, scripts, and Waylode
 manvi probe local          # certify wire contract with a live tool call
 
@@ -515,7 +522,7 @@ that does not exist is refused rather than searched past.
 | `manvi doctor` | Check configuration, store reachability, weakened gates |
 | `manvi use [cloud\|local]` | Choose once for CLI and host apps between Claude cloud and local servers |
 | `manvi run -p "..."` | One headless turn; exit 2 = step ceiling, 3 = output cap, 4 = no answer, 5 = unfinished, 10 = verification failed, 11 = verification did not run |
-| `manvi local` | Discover local model servers (~30ms) |
+| `manvi local` | Discover local model servers on loopback ports |
 | `manvi providers` / `manvi tiers` | Show configured model providers, credentials, and resolved model tiers |
 | `manvi map build` | Index the repository with DevMap for code navigation and scope checks |
 | `manvi pull` | Fast-forward the current branch; refuses a dirty tree |
@@ -576,7 +583,7 @@ Full specifications live in [`docs/`](docs/README.md):
 ## Topics, Ecosystem & Search Tags
 
 - **GitHub Topics**: `coding-agent` · `ai-coding-agent` · `local-llm` · `autonomous-agents` · `go` · `rust` · `devcouncil` · `mcp` · `model-context-protocol` · `tui` · `developer-tools` · `ollama` · `vllm` · `lm-studio` · `swe-bench` · `code-generation` · `code-repair` · `cli` · `dual-plane` · `static-analysis`
-- **Supported Local Runners**: Ollama, LM Studio, vLLM, llama.cpp, Jan (sub-30ms auto-discovery via `manvi local`)
+- **Supported Local Runners**: Ollama, LM Studio, vLLM, llama.cpp, Jan (automatic loopback discovery via `manvi local`)
 - **Supported Frontier Providers**: Anthropic Claude, Google Gemini, xAI Grok (standardized across the multi-provider seam)
 - **Protocol Interop**: Model Context Protocol (MCP 2.0 client & dynamic tool bridges), NDJSON stdio host protocol (`manvi serve`)
 
