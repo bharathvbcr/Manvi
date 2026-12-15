@@ -6,6 +6,7 @@ On GH200 (~96 GiB HBM) two models fit; `--share-gpu` allows exactly one
 peer so Qwen and Ornith can decode at the same time. A third model is
 still refused.
 """
+import ipaddress
 import json
 import os
 import platform
@@ -13,6 +14,7 @@ import re
 import subprocess
 import tempfile
 import time
+import urllib.parse
 import urllib.request
 
 from .telemetry import aggregate_tool_call_telemetry, tool_call_rates
@@ -346,6 +348,7 @@ def protocol_block(max_steps, max_wall, share_gpu, num_ctx, num_predict,
              "concurrency": None if concurrency is None else int(concurrency),
              "local_runtime": local_runtime,
              "local_base_url": local_base_url,
+             "local_base_url_class": base_url_class(local_base_url),
              "strict_tool_decoding": bool(strict_tool_decoding)}
     block.update({f"env_{k}": v for k, v in (env or {}).items()})
     return block
@@ -903,6 +906,40 @@ def is_first_turn_failure(row):
     return (stop.startswith("error:")
             or stop.startswith("runner_error:")
             or is_starved_episode(row))
+
+
+def base_url_class(url):
+    """'loopback' when url's host is localhost or in 127.0.0.0/8 or ::1,
+    'remote' for any other host (or one that cannot be parsed), None when no
+    url was given. Mirrors localBaseURLClass in manvi/cmd/manvibench."""
+    if url is None or not str(url).strip():
+        return None
+    try:
+        host = urllib.parse.urlsplit(str(url).strip()).hostname
+    except ValueError:
+        host = None
+    if not host:
+        return "remote"
+    if host.lower() == "localhost":
+        return "loopback"
+    try:
+        return "loopback" if ipaddress.ip_address(host).is_loopback else "remote"
+    except ValueError:
+        return "remote"
+
+
+def require_loopback_base_url(url, allow_remote=False):
+    """Refuse a non-loopback local server unless allow_remote.
+
+    ensure_sole_tenant and the residency probes ask the server what this
+    machine has loaded; pointed at another host they would vouch for the
+    wrong machine."""
+    if url and base_url_class(url) == "remote" and not allow_remote:
+        raise RuntimeError(
+            f"refusing non-loopback local server base URL {url!r}: the "
+            f"residency and sole-tenant checks assume a server on this machine "
+            f"(127.0.0.0/8, ::1, localhost); pass --allow-remote-base-url to "
+            f"run against it anyway")
 
 
 def _native_root(url):

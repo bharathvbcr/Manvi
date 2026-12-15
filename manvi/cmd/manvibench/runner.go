@@ -54,6 +54,9 @@ type RunnerConfig struct {
 	Force            bool
 	ShareGPU         bool
 	AllowUncontained bool
+	// AllowRemoteBaseURL lets a --provider local run target a server that is
+	// not on loopback (--allow-remote-base-url). Off, such a run is refused.
+	AllowRemoteBaseURL bool
 	// Transcripts opts in to writing each episode's scrubbed raw NDJSON
 	// transcript under <outdir>/transcripts/ (--transcripts).
 	Transcripts bool
@@ -249,6 +252,11 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		if err != nil {
 			return RunResult{}, err
 		}
+		// The residency, sole-tenant and lease checks below assume the server
+		// is on this machine; refuse anything else before contacting it.
+		if err := checkLocalBaseURL(resolvedLocal.BaseURL, cfg.AllowRemoteBaseURL); err != nil {
+			return RunResult{}, err
+		}
 		detectedRuntime, serverVersion, err := CheckLocalResidencyForRuntime(
 			ctx, cfg.ResultsDir, resolvedLocal.BaseURL, resolvedLocal.Runtime, cfg.Model, cfg.ShareGPU,
 		)
@@ -296,13 +304,7 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		protocol["env_platform"] = "replay"
 		protocol["env_client_platform"] = runtime.GOOS + "/" + runtime.GOARCH
 	}
-	if resolvedLocal.BaseURL != "" {
-		protocol["local_runtime"] = string(resolvedLocal.Runtime)
-		protocol["local_base_url"] = resolvedLocal.BaseURL
-		if resolvedLocal.Version != "" {
-			protocol["local_server_version"] = resolvedLocal.Version
-		}
-	}
+	stampLocalEndpoint(protocol, resolvedLocal)
 	runMeta := map[string]any{
 		"runner":     "manvibench",
 		"started_at": time.Now().UTC().Format(time.RFC3339),

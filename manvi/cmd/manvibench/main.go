@@ -58,6 +58,7 @@ func runCLI(args []string) error {
 		shareGPU         bool
 		allowUncontained bool
 		transcripts      bool
+		allowRemoteBase  bool
 		cpuProfile       string
 		memProfile       string
 	)
@@ -89,6 +90,7 @@ func runCLI(args []string) error {
 	fs.BoolVar(&force, "force", false, "Re-run episodes even if {task}.rep{n}.json already exists")
 	fs.BoolVar(&shareGPU, "share-gpu", false, "Allow one peer local model to remain resident on GPU")
 	fs.BoolVar(&allowUncontained, "allow-uncontained", false, "Explicitly opt out of OS containment (unsafe)")
+	fs.BoolVar(&allowRemoteBase, "allow-remote-base-url", false, "Allow --provider local to target a server that is not on loopback (residency checks then describe that host, not this one)")
 	fs.BoolVar(&transcripts, "transcripts", false, "Write each episode's scrubbed raw NDJSON transcript (0600) under <cell>/transcripts/")
 	fs.StringVar(&cpuProfile, "cpuprofile", "", "Write Go CPU profile to this file")
 	fs.StringVar(&memProfile, "memprofile", "", "Write Go heap memory profile to this file")
@@ -143,37 +145,38 @@ func runCLI(args []string) error {
 	defer stop()
 
 	res, err := Run(ctx, RunnerConfig{
-		BenchRoot:        benchRoot,
-		TasksDir:         tasksDir,
-		ResultsDir:       resultsDir,
-		WorkDir:          workDir,
-		Provider:         provider,
-		ReplayDir:        replayDir,
-		Model:            model,
-		Runtime:          localRuntime,
-		ConfigName:       configName,
-		Tag:              tag,
-		Tasks:            taskNames,
-		Repeat:           repeat,
-		RepOffset:        repOffset,
-		MaxSteps:         maxSteps,
-		Timeout:          timeout,
-		Effort:           effort,
-		EffortCeiling:    effortCeiling,
-		Seed:             seedPtr,
-		Temperature:      tempPtr,
-		TopP:             topPPtr,
-		NumCtx:           numCtx,
-		NumPredict:       numPredict,
-		Think:            think,
-		BaseURL:          baseURL,
-		CoreToolsOnly:    coreToolsOnly,
-		Force:            force,
-		ShareGPU:         shareGPU,
-		AllowUncontained: allowUncontained,
-		Transcripts:      transcripts,
-		Out:              os.Stdout,
-		Notes:            os.Stderr,
+		BenchRoot:          benchRoot,
+		TasksDir:           tasksDir,
+		ResultsDir:         resultsDir,
+		WorkDir:            workDir,
+		Provider:           provider,
+		ReplayDir:          replayDir,
+		Model:              model,
+		Runtime:            localRuntime,
+		ConfigName:         configName,
+		Tag:                tag,
+		Tasks:              taskNames,
+		Repeat:             repeat,
+		RepOffset:          repOffset,
+		MaxSteps:           maxSteps,
+		Timeout:            timeout,
+		Effort:             effort,
+		EffortCeiling:      effortCeiling,
+		Seed:               seedPtr,
+		Temperature:        tempPtr,
+		TopP:               topPPtr,
+		NumCtx:             numCtx,
+		NumPredict:         numPredict,
+		Think:              think,
+		BaseURL:            baseURL,
+		CoreToolsOnly:      coreToolsOnly,
+		Force:              force,
+		ShareGPU:           shareGPU,
+		AllowUncontained:   allowUncontained,
+		Transcripts:        transcripts,
+		AllowRemoteBaseURL: allowRemoteBase,
+		Out:                os.Stdout,
+		Notes:              os.Stderr,
 	})
 	if err != nil {
 		return err

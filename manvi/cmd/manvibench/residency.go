@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -44,6 +46,63 @@ func normalizeLocalRuntime(raw string) (local.Runtime, error) {
 		return local.RuntimeLMStudio, nil
 	default:
 		return "", fmt.Errorf("unsupported --runtime %q (expected auto, ollama, vllm, or lm-studio)", raw)
+	}
+}
+
+// Base-URL classes stamped as protocol.local_base_url_class, so cells served
+// from this machine never pool with cells served from another one.
+const (
+	baseURLClassLoopback = "loopback"
+	baseURLClassRemote   = "remote"
+)
+
+// errRemoteBaseURLRefused reports a local-provider base URL whose host is not
+// loopback while --allow-remote-base-url is off.
+var errRemoteBaseURLRefused = errors.New("refusing a non-loopback local server base URL")
+
+// localBaseURLClass returns "loopback" for a URL whose host is localhost or an
+// address in 127.0.0.0/8 or ::1, and "remote" for anything else, including a
+// URL with no parseable host (it cannot be shown to be local).
+func localBaseURLClass(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return baseURLClassRemote
+	}
+	host := u.Hostname()
+	if host == "" {
+		return baseURLClassRemote
+	}
+	if strings.EqualFold(host, "localhost") {
+		return baseURLClassLoopback
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return baseURLClassLoopback
+	}
+	return baseURLClassRemote
+}
+
+// checkLocalBaseURL refuses a non-loopback local server unless allowRemote.
+// The residency and sole-tenant checks query the server about what this
+// machine has loaded; against another host they would vouch for the wrong one.
+func checkLocalBaseURL(baseURL string, allowRemote bool) error {
+	if localBaseURLClass(baseURL) == baseURLClassLoopback || allowRemote {
+		return nil
+	}
+	return fmt.Errorf("%w %q: the residency and sole-tenant checks assume a server on this machine (127.0.0.0/8, ::1, localhost); pass --allow-remote-base-url to run against it anyway", errRemoteBaseURLRefused, baseURL)
+}
+
+// stampLocalEndpoint records the resolved local runtime, base URL and its
+// loopback/remote class in the protocol block, so cells served by different
+// runtimes or from different hosts are never pooled.
+func stampLocalEndpoint(protocol map[string]any, resolved resolvedLocalEndpoint) {
+	if resolved.BaseURL == "" {
+		return
+	}
+	protocol["local_runtime"] = string(resolved.Runtime)
+	protocol["local_base_url"] = resolved.BaseURL
+	protocol["local_base_url_class"] = localBaseURLClass(resolved.BaseURL)
+	if resolved.Version != "" {
+		protocol["local_server_version"] = resolved.Version
 	}
 }
 

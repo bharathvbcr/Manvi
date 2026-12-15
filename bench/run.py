@@ -25,7 +25,8 @@ from mh.runtime import (STARVE_ABORT_DEFAULT, CellError, cell_rows,
                         ensure_sole_tenant, register_runner, release_runner,
                         episode_name, extension_guard, extension_reps,
                         is_api_model, is_starved_episode, keep_existing_episode,
-                        protocol_block, read_episode, resolve_local_endpoint,
+                        protocol_block, read_episode, require_loopback_base_url,
+                        resolve_local_endpoint,
                         resume_conflicts, should_retry_starved, sibling_overlap,
                         unserved_count, unstick_server, unload_all,
                         write_episode, write_summary)
@@ -134,6 +135,10 @@ def main():
     ap.add_argument("--model", required=True)
     ap.add_argument("--base-url", default=None,
                     help="local model server base URL (e.g. http://127.0.0.1:8000/v1)")
+    ap.add_argument("--allow-remote-base-url", action="store_true", default=False,
+                    help="allow a local model server that is not on loopback "
+                         "(127.0.0.0/8, ::1, localhost); the residency and "
+                         "sole-tenant checks then describe that host, not this one")
     ap.add_argument("--runtime", default="auto",
                     choices=["auto", "ollama", "vllm", "lm-studio"],
                     help="local model server runtime (default: auto)")
@@ -264,6 +269,8 @@ def main():
                 runtime=args.runtime,
                 model=args.model,
             )
+            require_loopback_base_url(
+                local_base_url, allow_remote=bool(args.allow_remote_base_url))
         except RuntimeError as e:
             raise SystemExit(f"[runner] {e}")
 

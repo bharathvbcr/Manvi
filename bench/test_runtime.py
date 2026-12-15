@@ -1717,6 +1717,52 @@ finally:
         _s.shutdown()
         _s.server_close()
 
+print("non-loopback local base URL (Fable #526)")
+from mh.runtime import base_url_class, require_loopback_base_url
+for _u, _want in (("http://127.0.0.1:8000/v1", "loopback"),
+                  ("http://127.9.8.7:11434", "loopback"),
+                  ("http://localhost:1234/v1", "loopback"),
+                  ("http://[::1]:8000/v1", "loopback"),
+                  ("http://192.168.1.20:8000/v1", "remote"),
+                  ("https://gpu.example.com/v1", "remote"),
+                  ("http://127.0.0.1.nip.io/v1", "remote"),
+                  ("127.0.0.1:8000/v1", "remote"),
+                  (None, None), ("", None)):
+    check(f"base_url_class({_u!r}) == {_want!r}", base_url_class(_u) == _want,
+          repr(base_url_class(_u)))
+try:
+    require_loopback_base_url("http://203.0.113.7:8000/v1")
+    check("a remote base URL is refused without --allow-remote-base-url", False)
+except RuntimeError as e:
+    check("a remote base URL is refused without --allow-remote-base-url",
+          "--allow-remote-base-url" in str(e), str(e))
+require_loopback_base_url("http://203.0.113.7:8000/v1", allow_remote=True)
+require_loopback_base_url("http://127.0.0.1:8000/v1")
+check("a remote base URL passes with --allow-remote-base-url; loopback always", True)
+_p_remote = protocol_block(0, 1800, False, 32768, 4096, 0.6, True, env={},
+                           local_runtime="vllm",
+                           local_base_url="http://203.0.113.7:8000/v1")
+_p_loop = protocol_block(0, 1800, False, 32768, 4096, 0.6, True, env={},
+                         local_runtime="vllm",
+                         local_base_url="http://127.0.0.1:8000/v1")
+check("the stamp records the base-URL class",
+      _p_remote.get("local_base_url_class") == "remote"
+      and _p_loop.get("local_base_url_class") == "loopback",
+      f"{_p_remote.get('local_base_url_class')} / {_p_loop.get('local_base_url_class')}")
+check("cells from a remote and a loopback server never pool",
+      "local_base_url_class" in protocol_drift(_p_remote, _p_loop),
+      str(protocol_drift(_p_remote, _p_loop)))
+import subprocess as _sp
+_run = _sp.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "run.py"),
+                "--model", "qwen2.5-coder:7b", "--base-url", "http://203.0.113.7:8000/v1",
+                "--runtime", "vllm", "--tasks", "binsearch"],
+               capture_output=True, text=True, timeout=120,
+               env=dict(os.environ, MH_RESULTS=tempfile.mkdtemp(prefix="mh-remote-"),
+                        MH_UNCONTAINED_SHELL="1"))
+check("run.py refuses a non-loopback --base-url before contacting it",
+      _run.returncode != 0 and "--allow-remote-base-url" in (_run.stdout + _run.stderr),
+      (_run.stdout + _run.stderr)[-400:])
+
 print()
 print(f"{len(PASS)} passed, {len(FAIL)} failed")
 if FAIL:
