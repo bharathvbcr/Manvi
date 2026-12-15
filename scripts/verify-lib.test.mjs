@@ -717,3 +717,223 @@ test("verify.sh names no Rust binary under a hard-coded crates/target", () => {
   const hard = body.split("\n").map((l, i) => [i + 1, l]).filter(([, l]) => /crates\/target\/(debug|release)\//.test(l) && !/^\s*#/.test(l));
   assert.deepEqual(hard, [], "resolve it through crates_target_dir");
 });
+
+// ---------------------------------------------------------------- footprint & benchmark gate
+
+const FOOTPRINT_SCRIPT = path.join(HERE, "check-footprint-perf.sh");
+
+function footprintBudgets(overrides = {}) {
+  const cfg = {
+    STARTUP_RUNS: 5,
+    MANVI_MAX_BYTES_LINUX_AMD64: 1024,
+    MANVI_DESKTOP_MAX_BYTES_LINUX_AMD64: 512,
+    ANTHROPIC_ACCOUNT_MAX_BYTES_LINUX_AMD64: 256,
+    MANVI_MAX_BYTES_WINDOWS_AMD64: 1024,
+    MANVI_MAX_STARTUP_MS_LINUX_AMD64: 5000,
+    MANVI_MAX_STARTUP_MS_WINDOWS_AMD64: 5000,
+    MANVI_MAX_RSS_KIB_LINUX_AMD64: 524288,
+    BENCH_BUDGETS_LINUX_AMD64: "./tools ^BenchmarkSchemas$ BenchmarkSchemas 8",
+    ...overrides,
+  };
+  return [
+    `STARTUP_RUNS=${cfg.STARTUP_RUNS}`,
+    `MANVI_MAX_BYTES_LINUX_AMD64=${cfg.MANVI_MAX_BYTES_LINUX_AMD64}`,
+    `MANVI_DESKTOP_MAX_BYTES_LINUX_AMD64=${cfg.MANVI_DESKTOP_MAX_BYTES_LINUX_AMD64}`,
+    `ANTHROPIC_ACCOUNT_MAX_BYTES_LINUX_AMD64=${cfg.ANTHROPIC_ACCOUNT_MAX_BYTES_LINUX_AMD64}`,
+    `MANVI_MAX_BYTES_WINDOWS_AMD64=${cfg.MANVI_MAX_BYTES_WINDOWS_AMD64}`,
+    `MANVI_MAX_STARTUP_MS_LINUX_AMD64=${cfg.MANVI_MAX_STARTUP_MS_LINUX_AMD64}`,
+    `MANVI_MAX_STARTUP_MS_WINDOWS_AMD64=${cfg.MANVI_MAX_STARTUP_MS_WINDOWS_AMD64}`,
+    `MANVI_MAX_RSS_KIB_LINUX_AMD64=${cfg.MANVI_MAX_RSS_KIB_LINUX_AMD64}`,
+    `BENCH_BUDGETS_LINUX_AMD64='\n${cfg.BENCH_BUDGETS_LINUX_AMD64}\n'`,
+  ].join("\n");
+}
+
+test("footprint gate rejects oversized manvi, desktop, and account binaries", () => {
+  const budgets = footprintBudgets({
+    MANVI_MAX_BYTES_LINUX_AMD64: 32,
+    MANVI_DESKTOP_MAX_BYTES_LINUX_AMD64: 32,
+    ANTHROPIC_ACCOUNT_MAX_BYTES_LINUX_AMD64: 32,
+  });
+  for (const kind of ["manvi", "desktop", "account"]) {
+    const r = gate(
+      [
+        `cat > budgets.env <<'ENV'\n${budgets}\nENV`,
+        `python3 -c 'open("fakebin", "wb").write(b"x" * 128)'`,
+        `chmod +x fakebin`,
+        capture(`bash "${FOOTPRINT_SCRIPT}" --binary "$PWD/fakebin" --kind ${kind} --os linux --arch amd64 --budgets "$PWD/budgets.env" --skip-startup --skip-bench`),
+      ].join("\n"),
+    );
+    assert.match(r.out, /^status=1$/m, `${kind}: ${r.out}${r.err}`);
+    assert.match(r.err, new RegExp(`FAIL: ${kind} binary size 128 B .* exceeds linux/amd64 ceiling 32 B`));
+  }
+});
+
+test("footprint gate rejects slow cold startups exceeding min-of-5 ceiling", () => {
+  const budgets = footprintBudgets({
+    STARTUP_RUNS: 5,
+    MANVI_MAX_BYTES_LINUX_AMD64: 4096,
+    MANVI_MAX_STARTUP_MS_LINUX_AMD64: 5,
+  });
+  const r = gate(
+    [
+      `cat > budgets.env <<'ENV'\n${budgets}\nENV`,
+      `cat > fakebin <<'SH'\n#!/usr/bin/env bash\nsleep 0.03\necho manvi\nSH`,
+      `chmod +x fakebin`,
+      capture(`bash "${FOOTPRINT_SCRIPT}" --binary "$PWD/fakebin" --os linux --arch amd64 --budgets "$PWD/budgets.env" --skip-bench`),
+    ].join("\n"),
+  );
+  assert.match(r.out, /^status=1$/m, r.out + r.err);
+  assert.match(r.err, /FAIL: manvi cold startup min-of-5 .* exceeds linux\/amd64 ceiling 5 ms/);
+});
+
+test("footprint gate rejects peak RSS regressions on Unix and skips RSS on windows/amd64", () => {
+  const unixBudgets = footprintBudgets({
+    STARTUP_RUNS: 2,
+    MANVI_MAX_BYTES_LINUX_AMD64: 4096,
+    MANVI_MAX_RSS_KIB_LINUX_AMD64: 1,
+  });
+  const unixRun = gate(
+    [
+      `cat > budgets.env <<'ENV'\n${unixBudgets}\nENV`,
+      `cat > fakebin <<'SH'\n#!/usr/bin/env bash\necho manvi\nSH`,
+      `chmod +x fakebin`,
+      capture(`bash "${FOOTPRINT_SCRIPT}" --binary "$PWD/fakebin" --os linux --arch amd64 --budgets "$PWD/budgets.env" --skip-bench`),
+    ].join("\n"),
+  );
+  assert.match(unixRun.out, /^status=1$/m, unixRun.out + unixRun.err);
+  assert.match(unixRun.err, /FAIL: manvi peak RSS .* exceeds linux\/amd64 ceiling 1 KiB/);
+
+  const winBudgets = footprintBudgets({
+    STARTUP_RUNS: 2,
+    MANVI_MAX_BYTES_WINDOWS_AMD64: 4096,
+    MANVI_MAX_STARTUP_MS_WINDOWS_AMD64: 5000,
+  });
+  const winRun = gate(
+    [
+      `cat > budgets.env <<'ENV'\n${winBudgets}\nENV`,
+      `cat > fakebin <<'SH'\n#!/usr/bin/env bash\necho manvi\nSH`,
+      `chmod +x fakebin`,
+      capture(`bash "${FOOTPRINT_SCRIPT}" --binary "$PWD/fakebin" --os windows --arch amd64 --budgets "$PWD/budgets.env" --skip-bench`),
+    ].join("\n"),
+  );
+  assert.match(winRun.out, /^status=0$/m, winRun.out + winRun.err);
+  assert.doesNotMatch(winRun.out, /peak RSS/);
+});
+
+test("footprint gate rejects failing Go benchmarks", () => {
+  const budgets = footprintBudgets();
+  const r = gate(
+    [
+      `cat > budgets.env <<'ENV'\n${budgets}\nENV`,
+      `mkdir -p mod`,
+      capture(`bash "${FOOTPRINT_SCRIPT}" --bench-only --os linux --arch amd64 --module-dir "$PWD/mod" --budgets "$PWD/budgets.env"`),
+    ].join("\n"),
+    {
+      go: `echo 'FAIL\tgithub.com/bharathvbcr/Manvi/manvi/tools [build failed]'\nexit 1`,
+    },
+  );
+  assert.match(r.out, /^status=1$/m, r.out + r.err);
+  assert.match(r.err, /FAIL: go benchmark \.\/tools .* exited 1/);
+});
+
+test("footprint gate rejects benchmark allocs/op regressions and writes summary table on pass", () => {
+  const budgets = footprintBudgets({
+    BENCH_BUDGETS_LINUX_AMD64: "./tools ^BenchmarkSchemas$ BenchmarkSchemas 8",
+  });
+  const regressed = gate(
+    [
+      `cat > budgets.env <<'ENV'\n${budgets}\nENV`,
+      `mkdir -p mod`,
+      capture(`bash "${FOOTPRINT_SCRIPT}" --bench-only --os linux --arch amd64 --module-dir "$PWD/mod" --budgets "$PWD/budgets.env"`),
+    ].join("\n"),
+    {
+      go: `echo 'BenchmarkSchemas-4   1   25000 ns/op   8000 B/op   42 allocs/op'\necho PASS`,
+    },
+  );
+  assert.match(regressed.out, /^status=1$/m, regressed.out + regressed.err);
+  assert.match(regressed.err, /FAIL: benchmark BenchmarkSchemas allocated 42 allocs\/op \(ceiling 8/);
+
+  const passing = gate(
+    [
+      `cat > budgets.env <<'ENV'\n${footprintBudgets({ STARTUP_RUNS: 2, MANVI_MAX_BYTES_LINUX_AMD64: 4096 })}\nENV`,
+      `cat > fakebin <<'SH'\n#!/usr/bin/env bash\necho manvi\nSH`,
+      `chmod +x fakebin`,
+      `mkdir -p mod`,
+      `bash "${FOOTPRINT_SCRIPT}" --binary "$PWD/fakebin" --os linux --arch amd64 --module-dir "$PWD/mod" --budgets "$PWD/budgets.env" --summary-file "$PWD/summary.md"`,
+      `cat "$PWD/summary.md"`,
+    ].join("\n"),
+    {
+      go: `echo 'BenchmarkSchemas-4   1   25000 ns/op   5000 B/op   4 allocs/op'\necho PASS`,
+    },
+  );
+  assert.equal(passing.status, 0, passing.out + passing.err);
+  assert.match(passing.out, /### Footprint and benchmark gate \(linux\/amd64\)/);
+  assert.match(passing.out, /\| manvi binary size \|.*\| PASS \|/);
+  assert.match(passing.out, /\| `BenchmarkSchemas` \| 4 allocs\/op \(5000 B\/op\) \| <= 8 allocs\/op \| PASS \|/);
+});
+
+test("footprint gate reports NOT COVERED, exit 3, for a platform with no measured ceiling, never a pass", () => {
+  // The budgets file defines linux/amd64 only; the target is darwin/arm64.
+  const r = gate(
+    [
+      `cat > budgets.env <<'ENV'\n${footprintBudgets()}\nENV`,
+      `cat > fakebin <<'SH'\n#!/usr/bin/env bash\necho manvi\nSH`,
+      `chmod +x fakebin`,
+      `mkdir -p mod`,
+      capture(`bash "${FOOTPRINT_SCRIPT}" --binary "$PWD/fakebin" --os darwin --arch arm64 --module-dir "$PWD/mod" --budgets "$PWD/budgets.env" --summary-file "$PWD/summary.md"`),
+      `cat "$PWD/summary.md"`,
+    ].join("\n"),
+    { go: `echo 'BenchmarkSchemas-4   1   25000 ns/op   5000 B/op   4 allocs/op'\necho PASS` },
+  );
+  assert.match(r.out, /^status=3$/m, r.out + r.err);
+  assert.match(r.out, /NOT COVERED: manvi binary size has no measured ceiling for darwin\/arm64/);
+  assert.match(r.out, /NOT COVERED: manvi cold startup has no measured ceiling/);
+  assert.match(r.out, /NOT COVERED: manvi peak RSS has no measured ceiling/);
+  assert.match(r.out, /NOT COVERED: Go hot-path benchmarks \(allocs\/op\) has no measured ceiling/);
+  assert.doesNotMatch(r.out, /\[OK\]/, "no check ran, so none may print OK");
+  assert.match(r.out, /\| manvi binary size \| not measured \| none \(MANVI_MAX_BYTES_DARWIN_ARM64\) \| NOT COVERED \|/);
+});
+
+test("footprint gate: a failure outranks NOT COVERED, and a release kind has its own ceilings", () => {
+  const budgets = footprintBudgets({ MANVI_MAX_BYTES_LINUX_AMD64: 32 });
+  const failing = gate(
+    [
+      `cat > budgets.env <<'ENV'\n${budgets}\nENV`,
+      `python3 -c 'open("fakebin", "wb").write(b"x" * 128)'`,
+      capture(`bash "${FOOTPRINT_SCRIPT}" --binary "$PWD/fakebin" --os linux --arch amd64 --budgets "$PWD/budgets.env" --skip-startup --skip-bench`),
+    ].join("\n"),
+  );
+  assert.match(failing.out, /^status=1$/m, failing.out + failing.err);
+  // manvi-release reads MANVI_RELEASE_* names, which the budgets file does not define.
+  const release = gate(
+    [
+      `cat > budgets.env <<'ENV'\n${footprintBudgets()}\nENV`,
+      `python3 -c 'open("fakebin", "wb").write(b"x" * 128)'`,
+      capture(`bash "${FOOTPRINT_SCRIPT}" --binary "$PWD/fakebin" --kind manvi-release --os linux --arch amd64 --budgets "$PWD/budgets.env" --skip-startup --skip-bench`),
+    ].join("\n"),
+  );
+  assert.match(release.out, /^status=3$/m, release.out + release.err);
+  assert.match(release.out, /NOT COVERED: manvi-release binary size has no measured ceiling for linux\/amd64 \(MANVI_RELEASE_MAX_BYTES_LINUX_AMD64\)/);
+});
+
+test("the committed budgets file enforces only darwin/arm64 and records a measurement date beside it", () => {
+  const body = readFileSync(path.join(HERE, "footprint-budgets.env"), "utf8");
+  const defined = body.split("\n").filter((l) => /^[A-Z0-9_]+=/.test(l) && !/^STARTUP_RUNS=/.test(l)).map((l) => l.split("=")[0]);
+  assert.ok(defined.length > 0);
+  for (const name of defined) {
+    assert.match(name, /_DARWIN_ARM64$/, `${name} is defined for a platform with no recorded measurement`);
+  }
+  assert.match(body, /Measured 2026-12-15 on a darwin\/arm64/);
+});
+
+test("footprint and benchmark gate step lives in the checks leg and keeps ALL_LEGS unchanged", () => {
+  assert.deepEqual(listLegs(), ["go-test", "rust", "checks", "bench"]);
+  const checksSteps = legRegions()
+    .filter((r) => r.leg === "checks")
+    .flatMap((r) => r.steps);
+  assert.ok(
+    checksSteps.some((s) => s === 'step "Go - footprint and benchmark gate"'),
+    `expected footprint gate step inside checks leg, got: ${checksSteps.join(", ")}`,
+  );
+});
+

@@ -66,10 +66,27 @@ func TestManagedFactoryStartsExactlyTheAdvertisedAdapterSet(t *testing.T) {
 	// nobody can point at a different install. The managed agents with a
 	// launch-shape check (claude, agy) go through managedAgentBinary, which is
 	// toolBinary plus the typed wrapper refusal in a release build.
+	//
+	// The one exception is "manvi": its worker is this binary re-executed
+	// (manvi _local-worker), so there is nothing to override and no PATH to
+	// search. It must start selfProgram, and selfProgram must be resolved once,
+	// before the factory, by managedWorkerProgram (the running executable, or
+	// "" so StartManvi fails closed).
 	for _, provider := range routed {
+		if provider == "manvi" {
+			continue
+		}
 		pattern := regexp.MustCompile(`case "` + regexp.QuoteMeta(provider) + `":\s*\n\s*options\.Program = (toolBinary|managedAgentBinary)\(`)
 		if !pattern.Match(factory[1]) {
 			t.Errorf("the %q case does not resolve its program through toolBinary", provider)
+		}
+	}
+	if slices.Contains(routed, "manvi") {
+		if !regexp.MustCompile(`case "manvi":\s*\n\s*options\.Program = selfProgram\n`).Match(factory[1]) {
+			t.Error("the \"manvi\" case does not start selfProgram, the running executable")
+		}
+		if !regexp.MustCompile(`(?m)^\tselfProgram := managedWorkerProgram\(\)\n\tmanagedFactory := func\(`).Match(source) {
+			t.Error("selfProgram is not resolved once by managedWorkerProgram just before the managed factory")
 		}
 	}
 }

@@ -192,6 +192,7 @@ func TestAdvToolResolverSweepRatchet(t *testing.T) {
 		"anthropicaccount/cli.go":         "lookPath injection for exec, the one implementation behind manvi account and cmd/anthropic-account",
 		"internal/contract/env.go":        "comment",
 		"sandbox/netns_bridge.go":         "python3 for the in-namespace forwarder: the fixed absolute /usr/bin/python3 is preferred and LookPath is only the fallback when it is absent",
+		"sandbox/container_runner.go":     "LookPath of a fixed container CLI name (docker, podman, container), only for a container posture an operator or an authorized declaration opted into; Go's LookPath refuses a result in the current directory, so a relative PATH entry cannot make the workspace's own file the runtime",
 		"ui/tui/trustedtool.go":           "hardened LookPath over absolute non-CWD/non-workspace PATH entries for audited clipboard tools and external $VISUAL/$EDITOR",
 	}
 	var found []string

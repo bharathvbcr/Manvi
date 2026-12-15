@@ -389,9 +389,10 @@ func reservedPromptNames(reg *flags.Registry, opts PromptOptions) []string {
 	full.TaskToolsOffered, full.DynamicTools = true, true
 	full.ArtifactToolsOffered, full.SubagentToolsOffered = true, true
 	full.CodeMapAvailable, full.DocLookupAvailable = true, true
-	full.ActiveGroups = []string{tools.GroupCore, tools.GroupTask, tools.GroupWork, tools.GroupNav, tools.GroupSubagent,
+	full.ActiveGroups = []string{tools.GroupCore, tools.GroupTask, tools.GroupWork, tools.GroupNav, tools.GroupNavLegacy, tools.GroupSubagent,
 		tools.GroupMCP, tools.GroupArtifact, tools.GroupQuestion, tools.GroupWeb}
 	full.Areas = []repomap.AreaSummary{{Name: "area", Files: 1}}
+	full.Workspace = WorkspacePaths{RepoRoot: "/repo", WorkingDir: "/repo/sub"}
 	full.Skills = prompt.Static(skillsSourceName, skillsSectionOrder, false, "x")
 	names := []string{skillsSourceName, projectInstructionsName}
 	for _, provider := range []string{opts.Provider, local.Name, "anthropic"} {
