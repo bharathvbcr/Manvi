@@ -124,7 +124,49 @@ func (e *Error) Retryable() bool {
 	if e.cancelled || e.permanent {
 		return false
 	}
+	if e.Status == http.StatusInternalServerError {
+		body := e.Body
+		if body == "" && e.Err != nil {
+			body = e.Err.Error()
+		}
+		if HasContextLengthMarker(body) {
+			return false
+		}
+	}
 	return retryableStatus(e.Status) || e.Status == 0
+}
+
+// HasContextLengthMarker reports whether an error body or message matches
+// known provider context-window overflow diagnostics. Shared by transport
+// (so HTTP 500 context-length refusals fail fast without retry backoff) and
+// agent overflow recovery.
+func HasContextLengthMarker(text string) bool {
+	if text == "" {
+		return false
+	}
+	lower := strings.ToLower(text)
+	for _, marker := range []string{
+		"context_length_exceeded",
+		"exceed_context_size",
+		"context length",
+		"context window",
+		"maximum context",
+		"max context",
+		"too many tokens",
+		"prompt is too long",
+		"exceeds the available context",
+		"exceeds the context",
+		"n_ctx",
+		"num_ctx",
+		"token limit",
+		"input is too long",
+		"request too large",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 // retryableStatus classifies a status code.

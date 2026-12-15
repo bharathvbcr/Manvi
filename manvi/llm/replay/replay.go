@@ -263,6 +263,7 @@ var (
 	_ budget.MaxTokensReporter       = (*Record)(nil)
 	_ budget.SearchBounder           = (*Record)(nil)
 	_ llm.ReasoningReplayer          = (*Record)(nil)
+	_ llm.TextOnlyToolHistory        = (*Record)(nil)
 	_ budget.UsageReporter           = (*recordingStream)(nil)
 )
 
@@ -336,6 +337,12 @@ func (r *Record) ReplayableOn(fromModel, toModel string) bool {
 		return replayer.ReplayableOn(fromModel, toModel)
 	}
 	return fromModel == toModel
+}
+
+// RequiresTextOnlyToolHistory forwards the inner provider's text-only tool
+// history rule.
+func (r *Record) RequiresTextOnlyToolHistory(model string) bool {
+	return llm.RequiresTextOnlyToolHistory(r.inner, model)
 }
 
 func (r *Record) Stream(ctx context.Context, req llm.Request) (llm.Stream, error) {

@@ -76,6 +76,8 @@ type Provider struct {
 var (
 	_ llm.Provider                   = (*Provider)(nil)
 	_ llm.ReasoningReplayer          = (*Provider)(nil)
+	_ llm.TextOnlyToolHistory        = (*Provider)(nil)
+	_ llm.RuntimeContextProber       = (*Provider)(nil)
 	_ budget.MaxTokensReporter       = (*Provider)(nil)
 	_ budget.SearchBounder           = (*Provider)(nil)
 	_ budget.UnbilledRejector        = (*Provider)(nil)
@@ -108,6 +110,27 @@ func (p *Provider) ReplayableOn(fromModel, toModel string) bool {
 		}
 	}
 	return fromModel == toModel
+}
+
+// RequiresTextOnlyToolHistory forwards llm.TextOnlyToolHistory to the inner
+// provider, so wrapping a completion-only local adapter for egress scrubbing
+// never changes how PrepareHistoryFor lowers tool calls and results.
+func (p *Provider) RequiresTextOnlyToolHistory(model string) bool {
+	if p == nil {
+		return false
+	}
+	return llm.RequiresTextOnlyToolHistory(p.Inner, model)
+}
+
+// ProbeRuntimeContext forwards llm.RuntimeContextProber to the inner provider.
+func (p *Provider) ProbeRuntimeContext(ctx context.Context, model string) (int, bool) {
+	if p == nil || p.Inner == nil {
+		return 0, false
+	}
+	if prober, ok := p.Inner.(llm.RuntimeContextProber); ok {
+		return prober.ProbeRuntimeContext(ctx, model)
+	}
+	return 0, false
 }
 
 // AppliedMaxTokens forwards budget.MaxTokensReporter to the inner provider.

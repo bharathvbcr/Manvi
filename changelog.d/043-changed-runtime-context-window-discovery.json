@@ -1,0 +1,9 @@
+{
+  "kind": "changed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "Decoupled discovered runtime context window ceilings from `Calibrator.ratio` in `agent.Loop`, persisted effective context windows scoped by `(provider, model)` in `session.Log` (`context/window_discovered`), added optional short-timeout server runtime context probing (`llm.RuntimeContextProber`) for local OpenAI-compatible adapters to refresh ceilings across turns and server restarts, wrapped in-stream `openaicompat` error frames with `transport.StreamFailure`, marked HTTP 500 context-length refusals non-retryable in `transport.Client`, and extended `isContextLengthError` to trigger overflow recovery on HTTP 500 and in-stream context-length errors.",
+  "pr": 485
+}

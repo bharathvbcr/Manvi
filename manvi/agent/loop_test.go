@@ -1198,9 +1198,8 @@ func cutOffTurn(text string) replay.Turn {
 // that is byte-identical in shape to a complete one, which is the whole reason
 // the outcome has to say which it was.
 func TestATruncatedFinalAnswerIsNotAFinishedTurn(t *testing.T) {
-	h := build(t, []replay.Turn{
-		cutOffTurn("The fix is to change the loop so that it"),
-	}, nil)
+	cut := cutOffTurn("The fix is to change the loop so that it")
+	h := build(t, []replay.Turn{cut, cut, cut}, nil)
 
 	out, err := h.loop.Run(context.Background(), userMsg("explain the fix"))
 	if err != nil {
@@ -1212,6 +1211,9 @@ func TestATruncatedFinalAnswerIsNotAFinishedTurn(t *testing.T) {
 	if !out.FinalTruncated {
 		t.Fatal("FinalTruncated was not set: a turn that ended mid-sentence " +
 			"is indistinguishable from one that finished")
+	}
+	if !out.BouncesExhausted {
+		t.Error("BouncesExhausted was not set when truncation persisted past MaxCheckpointBounces")
 	}
 }
 
@@ -1493,7 +1495,7 @@ func TestTheOutputCapIsDetectedWhenTheBudgetCameFromTheAdapter(t *testing.T) {
 	// the model's capability.
 	declared := caps("test-model")
 	declared.MaxOutputTokens = 16384
-	h := buildOn(t, declared, []replay.Turn{capped}, func(c *Config) { c.MaxTokens = 0 })
+	h := buildOn(t, declared, []replay.Turn{capped, capped, capped}, func(c *Config) { c.MaxTokens = 0 })
 
 	out, err := h.loop.Run(context.Background(), userMsg("fix the failing test"))
 	if err != nil {
@@ -1604,7 +1606,7 @@ func TestTheAppliedCapIsPreferredOverTheDeclaredCeiling(t *testing.T) {
 	// The declared ceiling is far higher, exactly as anthropic's is.
 	declared := caps("test-model")
 	declared.MaxOutputTokens = 128000
-	h := buildOn(t, declared, []replay.Turn{capped}, func(c *Config) { c.MaxTokens = 0 })
+	h := buildOn(t, declared, []replay.Turn{capped, capped, capped}, func(c *Config) { c.MaxTokens = 0 })
 
 	out, err := h.loop.Run(context.Background(), userMsg("write something long"))
 	if err != nil {
@@ -1877,16 +1879,20 @@ func TestEmptyReasoningTurnBouncesOnceAndRecoversWithoutListener(t *testing.T) {
 		t.Fatalf("seen %d requests, want 2", len(seen))
 	}
 	step2Msgs := seen[1].Messages
-	if len(step2Msgs) != 1 || step2Msgs[0].Role != llm.RoleUser {
-		t.Fatalf("step 2 messages = %+v, want single coalesced RoleUser message", step2Msgs)
+	if len(step2Msgs) != 3 ||
+		step2Msgs[0].Role != llm.RoleUser ||
+		step2Msgs[1].Role != llm.RoleAssistant ||
+		step2Msgs[2].Role != llm.RoleUser {
+		t.Fatalf("step 2 messages = %+v, want alternating [user, assistant, user]", step2Msgs)
 	}
-	if len(step2Msgs[0].Content) != 2 {
-		t.Fatalf("step 2 user content blocks = %d, want 2", len(step2Msgs[0].Content))
+	if step2Msgs[0].Text() != "fix the bug" {
+		t.Fatalf("step 2 msg[0] = %q, want %q", step2Msgs[0].Text(), "fix the bug")
 	}
-	b0, ok0 := step2Msgs[0].Content[0].(llm.TextBlock)
-	b1, ok1 := step2Msgs[0].Content[1].(llm.TextBlock)
-	if !ok0 || !ok1 || b0.Text != "fix the bug" || b1.Text != EmptyBouncePrompt(false) {
-		t.Fatalf("step 2 user content = %#v, want [fix the bug, EmptyBouncePrompt(false)]", step2Msgs[0].Content)
+	if step2Msgs[1].Text() != emptyAssistantPlaceholder(false) {
+		t.Fatalf("step 2 msg[1] = %q, want %q", step2Msgs[1].Text(), emptyAssistantPlaceholder(false))
+	}
+	if step2Msgs[2].Text() != EmptyBouncePrompt(false) {
+		t.Fatalf("step 2 msg[2] = %q, want %q", step2Msgs[2].Text(), EmptyBouncePrompt(false))
 	}
 }
 

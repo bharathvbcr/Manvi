@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agent"
@@ -272,6 +273,27 @@ func outcomeNotices(o agent.Outcome, maxSteps int) []outcomeNotice {
 				Text: "tool calls sharing a duplicate wire id were refused so their results would not " +
 					"be mispaired",
 				Degraded: []string{"duplicate tool call ids refused"},
+			})
+		}
+		if len(o.Decoding.UnknownKinds) > 0 || o.Decoding.UnknownKindsMore > 0 {
+			var text string
+			switch {
+			case len(o.Decoding.UnknownKinds) > 0 && o.Decoding.UnknownKindsMore > 0:
+				text = fmt.Sprintf("unrecognised block type(s) were dropped from the response (%s, and %d more): "+
+					"their content is absent from the settled message",
+					strings.Join(o.Decoding.UnknownKinds, ", "), o.Decoding.UnknownKindsMore)
+			case len(o.Decoding.UnknownKinds) > 0:
+				text = fmt.Sprintf("unrecognised block type(s) were dropped from the response (%s): "+
+					"their content is absent from the settled message",
+					strings.Join(o.Decoding.UnknownKinds, ", "))
+			default:
+				text = fmt.Sprintf("%d unrecognised block type(s) were dropped from the response: "+
+					"their content is absent from the settled message",
+					o.Decoding.UnknownKindsMore)
+			}
+			out = append(out, outcomeNotice{
+				Text:     text,
+				Degraded: []string{"unrecognised block types dropped"},
 			})
 		}
 	}

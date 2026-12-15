@@ -117,28 +117,34 @@ data: [DONE]
 
 func TestToolErrorResultsRoundTripAcrossAllWireAdapters(t *testing.T) {
 	cases := []struct {
-		name             string
-		text             string
-		wantAnthropic    string
-		wantGemini       string
-		wantOpenAICompat string
-		forbidSubstrings []string
+		name                        string
+		text                        string
+		wantAnthropic               string
+		wantGemini                  string
+		wantOpenAICompat            string
+		wantOpenAICompatPassthrough string
+		forbidGemini                []string
+		forbidOpenAICompat          []string
 	}{
 		{
-			name:             "empty error result",
-			text:             "",
-			wantAnthropic:    `"content":[{"type":"text","text":"(no output)"}],"is_error":true`,
-			wantGemini:       `"text":"ERROR: "`,
-			wantOpenAICompat: `{"role":"tool","tool_call_id":"call_1","content":""}`,
-			forbidSubstrings: []string{`(no output)`},
+			name:                        "empty error result",
+			text:                        "",
+			wantAnthropic:               `"content":[{"type":"text","text":"(no output)"}],"is_error":true`,
+			wantGemini:                  `"text":"ERROR: "`,
+			wantOpenAICompat:            `{"role":"tool","tool_call_id":"call_1","content":"ERROR: (no output)"}`,
+			wantOpenAICompatPassthrough: `{"role":"tool","tool_call_id":"call_1","content":""}`,
+			forbidGemini:                []string{`(no output)`},
+			forbidOpenAICompat:          []string{`"is_error"`, `ERROR: ERROR: `},
 		},
 		{
-			name:             "non-empty error result",
-			text:             "permission denied",
-			wantAnthropic:    `"content":[{"type":"text","text":"permission denied"}],"is_error":true`,
-			wantGemini:       `"text":"ERROR: permission denied"`,
-			wantOpenAICompat: `{"role":"tool","tool_call_id":"call_1","content":"permission denied"}`,
-			forbidSubstrings: []string{`ERROR: ERROR: `},
+			name:                        "non-empty error result",
+			text:                        "permission denied",
+			wantAnthropic:               `"content":[{"type":"text","text":"permission denied"}],"is_error":true`,
+			wantGemini:                  `"text":"ERROR: permission denied"`,
+			wantOpenAICompat:            `{"role":"tool","tool_call_id":"call_1","content":"ERROR: permission denied"}`,
+			wantOpenAICompatPassthrough: `{"role":"tool","tool_call_id":"call_1","content":"permission denied"}`,
+			forbidGemini:                []string{`ERROR: ERROR: `},
+			forbidOpenAICompat:          []string{`"is_error"`, `ERROR: ERROR: `},
 		},
 	}
 
@@ -176,7 +182,7 @@ func TestToolErrorResultsRoundTripAcrossAllWireAdapters(t *testing.T) {
 				if !strings.Contains(body, tc.wantGemini) {
 					t.Errorf("gemini request missing %s:\n%s", tc.wantGemini, body)
 				}
-				for _, bad := range tc.forbidSubstrings {
+				for _, bad := range tc.forbidGemini {
 					if strings.Contains(body, bad) {
 						t.Errorf("gemini request contains forbidden %s:\n%s", bad, body)
 					}
@@ -201,12 +207,43 @@ func TestToolErrorResultsRoundTripAcrossAllWireAdapters(t *testing.T) {
 				if !strings.Contains(body, tc.wantOpenAICompat) {
 					t.Errorf("openaicompat request missing %s:\n%s", tc.wantOpenAICompat, body)
 				}
-				for _, bad := range tc.forbidSubstrings {
+				for _, bad := range tc.forbidOpenAICompat {
 					if strings.Contains(body, bad) {
 						t.Errorf("openaicompat request contains forbidden %s:\n%s", bad, body)
 					}
 				}
 			})
+
+			t.Run("openaicompat_passthrough", func(t *testing.T) {
+				server := adaptertest.NewServer(t, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+				adapter := openaicompat.New(openaicompat.Options{
+					Name:            "test-provider",
+					BaseURL:         server.URL,
+					Validate:        func(llm.Request) error { return nil },
+					Header:          func() (http.Header, error) { return http.Header{}, nil },
+					FormatToolError: openaicompat.PassthroughToolError,
+				})
+				stream, err := adapter.Stream(context.Background(), llm.Request{Model: "m", Messages: msgs})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, _, err := adaptertest.Drain(stream); err != nil {
+					t.Fatal(err)
+				}
+				body := server.Requests()[0]
+				if !strings.Contains(body, tc.wantOpenAICompatPassthrough) {
+					t.Errorf("openaicompat passthrough request missing %s:\n%s", tc.wantOpenAICompatPassthrough, body)
+				}
+				if strings.Contains(body, `"is_error"`) {
+					t.Errorf("openaicompat passthrough request sent non-standard is_error:\n%s", body)
+				}
+			})
+
+			// Outbound wire encoding must not mutate the derived session history.
+			gotStored := msgs[2].Content[0].(llm.ToolResultBlock).Content[0].(llm.TextBlock).Text
+			if gotStored != tc.text {
+				t.Errorf("derived session history was mutated: got %q, want %q", gotStored, tc.text)
+			}
 		})
 	}
 }
