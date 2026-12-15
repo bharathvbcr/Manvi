@@ -15,7 +15,7 @@ var allSessionTypes = []session.Type{
 	session.ToolCall, session.ToolResult, session.PolicyDenied, session.PolicyQualified,
 	session.GrantApplied, session.ProvenanceDropped, session.ToolResultCompacted,
 	session.ContextOverflow, session.MalformedToolCall, session.MalformedRecovery, session.DecodingCompensated,
-	session.NullResponseRetried, session.VerifyReport, session.PromptAssembled,
+	session.NullResponseRetried, session.StreamRetried, session.VerifyReport, session.PromptAssembled,
 	session.ToolActivated, session.ToolDeactivated,
 	"unknown/type", "",
 }
@@ -81,6 +81,7 @@ func TestAdversarialNoSecretOnTheWireFromAnyNewRecord(t *testing.T) {
 			ToolCallID: "c-FAKE", Text: "t-" + k})},
 		{Type: session.ContextOverflow, Data: raw(map[string]any{"anything-" + k: "v-" + k})},
 		{Type: session.DecodingCompensated, Data: raw(session.DecodingData{FallbackFormat: "ff-" + k})},
+		{Type: session.StreamRetried, Data: raw(session.StreamRetryData{Step: 1, Attempt: 1, Of: 2, TurnAttempt: 1, TurnOf: 4, Reason: "r-" + k})},
 	}
 	for _, e := range events {
 		for _, o := range Project(e) {

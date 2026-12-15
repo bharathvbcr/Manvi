@@ -196,7 +196,7 @@ func (a *callAssembler) apply(deltas []wireToolCall, allocBlock func() int) []ll
 			acc.id = a.idGen.next("local")
 			a.callBytes += len(acc.id)
 		}
-		if delta.Function.Name != "" {
+		if delta.Function.Name != "" && delta.Function.Name != acc.name {
 			acc.name += delta.Function.Name
 			a.callBytes += len(delta.Function.Name)
 		}
@@ -364,7 +364,7 @@ func (a *callAssembler) canContinue(acc *callAccumulator, delta wireToolCall, ha
 		}
 		return true
 	}
-	if delta.Function.Name != "" && acc.name != "" && acc.started {
+	if delta.Function.Name != "" && acc.name != "" && acc.started && delta.Function.Name != acc.name {
 		return false
 	}
 	return true
