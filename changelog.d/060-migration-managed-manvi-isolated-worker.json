@@ -1,0 +1,13 @@
+{
+  "kind": "migration",
+  "consumers": [
+    "serve",
+    "waylode"
+  ],
+  "summary": "Managed native `manvi` sessions in `manvi serve` now run in an isolated worker process (`manvi _local-worker`, internal and undocumented) with its own process group, so memguard can register, warn and reap each session separately; child process groups are registered under the same job, and every memguard unregister names both the job and the group. Serve resolves its own executable once and starts that as the worker; with no resolvable absolute executable the run fails closed instead of searching PATH. The worker refuses a terminal on stdin. memguard sockets served by a user other than root or the current user are refused, and `host.resources.status` gains an optional `memguard` object (`socket`, `connected`, `peer`: pending | verified | unverified | refused, `peer_detail`) so a refused or unverified memguard peer is visible to the host instead of reading as no gate.",
+  "migration_steps": [
+    "`MANVI_BIN` is no longer read: the native `manvi` provider always re-executes the running `manvi serve` binary. Remove it from host environments.",
+    "Hosts that parse `host.resources.status` may read the new optional `memguard` object; it is absent when serve has no memguard socket."
+  ],
+  "pr": 492
+}
