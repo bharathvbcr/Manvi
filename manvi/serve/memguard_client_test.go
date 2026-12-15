@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -131,13 +132,27 @@ type mockMemguardServer struct {
 	msgs chan memguardMsg
 }
 
-func startMockMemguardServer(t *testing.T) *mockMemguardServer {
+// shortSocketDir makes a directory short enough to hold a unix socket and
+// removes it when the test ends. macOS caps a socket path at 104 bytes, which a
+// t.TempDir() path can exceed, so POSIX hosts use /tmp; Windows has no /tmp, and
+// its own temp directory is short enough for its 108-byte limit.
+func shortSocketDir(t *testing.T, pattern string) string {
 	t.Helper()
-	dir, err := os.MkdirTemp("/tmp", "manvi-mg-*")
+	parent := "/tmp"
+	if runtime.GOOS == "windows" {
+		parent = ""
+	}
+	dir, err := os.MkdirTemp(parent, pattern)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
+func startMockMemguardServer(t *testing.T) *mockMemguardServer {
+	t.Helper()
+	dir := shortSocketDir(t, "manvi-mg-*")
 	sockPath := filepath.Join(dir, "memguard.sock")
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {

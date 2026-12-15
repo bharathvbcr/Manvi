@@ -38,7 +38,7 @@ func driveOpenAICompatFallback(
 	var mu sync.Mutex
 	var idx int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		raw, _ := io.ReadAll(r.Body)
+		raw, _ := io.ReadAll(io.LimitReader(r.Body, 16<<20)) // a request is a prompt; 16 MiB is past any this test sends
 		mu.Lock()
 		requests = append(requests, string(raw))
 		i := idx
@@ -272,5 +272,44 @@ func TestOpenAICompatFallbackMixedValidAndMalformedDispatchesAndContinues(t *tes
 	}
 	if !strings.Contains(reqs[1], "could not read") || !strings.Contains(reqs[1], "output limit") {
 		t.Errorf("second request missing malformed report for truncated sibling:\n%s", reqs[1])
+	}
+}
+
+// 6. Unterminated fenced JSON call under StopMaxTokens -> reportMalformed with output-cap message and no leaked fence markup.
+func TestOpenAICompatFallbackUnterminatedFencedCallTriggersOutputCapReportMalformed(t *testing.T) {
+	bodies := []string{
+		openAICompatSSE(t, "Writing now.\n```json\n{\"name\":\"write_file\",\"arguments\":{\"path\":\"a.go\",\"content\":\"cut", "length"),
+		openAICompatSSE(t, "Done.", "stop"),
+	}
+
+	reqs, log, out, err := driveOpenAICompatFallback(t, bodies, func(reg *tools.Registry) {
+		countingTool(t, reg, tools.Tool{Schema: llm.ToolSchema{Name: "write_file"}})
+	})
+	if err != nil {
+		t.Fatalf("Loop.Run: %v", err)
+	}
+	if out.Malformed != 1 {
+		t.Errorf("out.Malformed = %d, want 1", out.Malformed)
+	}
+	if len(reqs) != 2 {
+		t.Fatalf("requests = %d, want 2 (turn should continue after malformed report)", len(reqs))
+	}
+	if !strings.Contains(reqs[1], "could not read") || !strings.Contains(reqs[1], "output limit") {
+		t.Errorf("second request did not include output-cap malformed prompt:\n%s", reqs[1])
+	}
+	if strings.Contains(reqs[1], "```") {
+		t.Errorf("raw fence markup leaked into second request:\n%s", reqs[1])
+	}
+	if out.Final.Text() != "Done." {
+		t.Errorf("Final.Text() = %q, want %q", out.Final.Text(), "Done.")
+	}
+	var loggedMalformed int
+	for _, ev := range log.Events() {
+		if ev.Type == session.MalformedToolCall {
+			loggedMalformed++
+		}
+	}
+	if loggedMalformed != 1 {
+		t.Errorf("logged MalformedToolCall events = %d, want 1", loggedMalformed)
 	}
 }

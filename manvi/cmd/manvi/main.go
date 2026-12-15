@@ -9,6 +9,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -223,6 +224,16 @@ func answerStatus(stdout, notes io.Writer, args []string) int {
 		// A request for help is not a failure.
 		_, _ = fmt.Fprint(answer, runUsage)
 		err = nil
+	}
+
+	// `manvi sandbox` propagates the wrapped child's exact exit code without
+	// adding a `manvi:` diagnostic line on stderr.
+	var sbExit *sandboxExitError
+	if errors.As(err, &sbExit) {
+		if answer.Err() != nil {
+			return statusFor(outputStatus(nil, notes, nil, answer.Err()), notes)
+		}
+		return sbExit.code
 	}
 
 	// The backstop under every command's answer, and placed after the last of
@@ -499,6 +510,7 @@ func run(out, notes io.Writer, args []string) error {
 	}
 
 	return dispatchCommand(&dispatchEnv{
+		ctx:          context.Background(), // CLI entry point originates the root context
 		out:          out,
 		notes:        notes,
 		reg:          reg,

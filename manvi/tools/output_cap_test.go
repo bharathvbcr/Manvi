@@ -2,6 +2,8 @@ package tools
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -215,5 +217,355 @@ func TestPostExecuteScrubsAndEscapesAfterTruncation(t *testing.T) {
 	}
 	if !strings.Contains(res.Text, "output truncated") {
 		t.Errorf("expected truncation marker in output: %q", res.Text)
+	}
+}
+
+func TestPostExecuteJSONAwareTruncationPreservesMetadataAndHints(t *testing.T) {
+	type testCase struct {
+		name           string
+		toolName       string
+		payload        map[string]any
+		arrayKey       string
+		requiredKeys   []string
+		hintSubstrings []string
+	}
+
+	grepMatches := make([]map[string]any, 0, 120)
+	for i := range 120 {
+		grepMatches = append(grepMatches, map[string]any{
+			"path": fmt.Sprintf("pkg/module%03d/handler.go", i),
+			"line": i + 1,
+			"text": fmt.Sprintf("func HandleRequest%03d(ctx context.Context) error { return processNeedle(%d) }", i, i),
+		})
+	}
+	findFiles := make([]string, 0, 200)
+	for i := range 200 {
+		findFiles = append(findFiles, fmt.Sprintf("internal/services/subsystem_%03d/component_%03d_implementation.go", i, i))
+	}
+	listEntries := make([]map[string]any, 0, 200)
+	for i := range 200 {
+		listEntries = append(listEntries, map[string]any{
+			"name":   fmt.Sprintf("dir_%03d/file_%03d_source.go", i, i),
+			"is_dir": i%10 == 0,
+		})
+	}
+
+	cases := []testCase{
+		{
+			name:     "devcouncil_grep",
+			toolName: "devcouncil_grep",
+			payload: map[string]any{
+				"pattern":              "processNeedle",
+				"count":                len(grepMatches),
+				"matches":              grepMatches,
+				"files_searched":       420,
+				"ignore_rules_applied": true,
+				"truncated":            true,
+				"limit":                len(grepMatches),
+				"withheld": map[string]any{
+					"files": []string{".env", "secrets/prod.key"},
+					"rules": map[string]string{".env": "secret-file", "secrets/prod.key": "secret-file"},
+					"note":  "2 file(s) under the searched path are withheld by the read gate",
+				},
+				"skipped": map[string]any{
+					"too_large":            1,
+					"binary":               3,
+					"unreadable":           0,
+					"unrepresentable_name": 0,
+					"note":                 "4 file(s) were not searched, so this result does not cover them",
+				},
+				"note": "partial search coverage note",
+			},
+			arrayKey:       "matches",
+			requiredKeys:   []string{"pattern", "count", "files_searched", "truncated", "limit", "withheld", "skipped", "note"},
+			hintSubstrings: []string{"pattern", "path", "max_results"},
+		},
+		{
+			name:     "devcouncil_find_files",
+			toolName: "devcouncil_find_files",
+			payload: map[string]any{
+				"pattern":              "**/*.go",
+				"path":                 ".",
+				"count":                len(findFiles),
+				"files":                findFiles,
+				"files_considered":     200000,
+				"ignore_rules_applied": true,
+				"truncated":            true,
+				"limit":                len(findFiles),
+				"candidates_truncated": true,
+				"skipped": map[string]any{
+					"unreadable":           2,
+					"unrepresentable_name": 1,
+				},
+				"note": "only the first 200000 files were considered, so this list may be incomplete",
+			},
+			arrayKey:       "files",
+			requiredKeys:   []string{"pattern", "path", "count", "truncated", "limit", "candidates_truncated", "skipped", "note"},
+			hintSubstrings: []string{"pattern", "path", "max_results"},
+		},
+		{
+			name:     "devcouncil_list_dir",
+			toolName: "devcouncil_list_dir",
+			payload: map[string]any{
+				"path":                 "internal",
+				"count":                len(listEntries),
+				"entries":              listEntries,
+				"ignore_rules_applied": true,
+				"truncated":            true,
+				"limit":                len(listEntries),
+				"files_listed":         len(listEntries),
+				"note":                 "listing reached file cap",
+			},
+			arrayKey:       "entries",
+			requiredKeys:   []string{"path", "count", "truncated", "limit", "note"},
+			hintSubstrings: []string{"path", "recursive"},
+		},
+	}
+
+	const capBytes = 2048
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := json.Marshal(tc.payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(raw) <= capBytes {
+				t.Fatalf("test fixture too small: %d <= %d", len(raw), capBytes)
+			}
+
+			r := NewRegistry(bus.New())
+			var shown atomic.Int64
+			if err := r.Register(Tool{
+				Schema: llm.ToolSchema{Name: tc.toolName, Description: tc.toolName},
+				Handler: func(context.Context, Call) Result {
+					return Result{
+						Text:    string(raw),
+						OnShown: func() { shown.Add(1) },
+					}
+				},
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			res := r.Run(WithView(context.Background(), View{MaxBytes: capBytes}), Call{ID: "c1", Name: tc.toolName})
+			if res.IsError {
+				t.Fatalf("unexpected error: %s", res.Text)
+			}
+			if len(res.Text) > capBytes {
+				t.Fatalf("len(res.Text) = %d, want <= %d", len(res.Text), capBytes)
+			}
+			if !utf8.ValidString(res.Text) {
+				t.Fatal("capped output is not valid UTF-8")
+			}
+			if !json.Valid([]byte(res.Text)) {
+				t.Fatalf("capped output is not valid JSON: %q", res.Text)
+			}
+			if res.OnShown != nil {
+				t.Error("OnShown must be nil after JSON truncation")
+			}
+			if shown.Load() != 0 {
+				t.Errorf("OnShown was invoked %d times", shown.Load())
+			}
+
+			var got map[string]any
+			if err := json.Unmarshal([]byte(res.Text), &got); err != nil {
+				t.Fatalf("unmarshal capped output: %v", err)
+			}
+
+			for _, key := range tc.requiredKeys {
+				wantJSON, err := json.Marshal(tc.payload[key])
+				if err != nil {
+					t.Fatal(err)
+				}
+				gotVal, present := got[key]
+				if !present {
+					t.Errorf("missing preserved metadata key %q in %s", key, res.Text)
+					continue
+				}
+				gotJSON, err := json.Marshal(gotVal)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if string(gotJSON) != string(wantJSON) {
+					t.Errorf("metadata key %q altered: got %s, want %s", key, gotJSON, wantJSON)
+				}
+			}
+
+			if trunc, _ := got["output_truncated"].(bool); !trunc {
+				t.Errorf("expected output_truncated=true, got %v", got["output_truncated"])
+			}
+			if omittedItems, _ := got["output_omitted_items"].(float64); omittedItems <= 0 {
+				t.Errorf("expected output_omitted_items > 0, got %v", got["output_omitted_items"])
+			}
+			if omittedBytes, _ := got["output_omitted_bytes"].(float64); omittedBytes <= 0 {
+				t.Errorf("expected output_omitted_bytes > 0, got %v", got["output_omitted_bytes"])
+			}
+			hint, _ := got["output_truncation_hint"].(string)
+			for _, sub := range tc.hintSubstrings {
+				if !strings.Contains(hint, sub) {
+					t.Errorf("output_truncation_hint %q missing %q", hint, sub)
+				}
+			}
+			arr, ok := got[tc.arrayKey].([]any)
+			if !ok {
+				t.Fatalf("expected %q to remain a JSON array, got %T", tc.arrayKey, got[tc.arrayKey])
+			}
+			if len(arr) == 0 {
+				t.Errorf("expected at least 1 whole item kept in %q under %d byte budget", tc.arrayKey, capBytes)
+			}
+		})
+	}
+}
+
+func TestPostExecuteJSONAwareTruncationGenericObjectAndStringField(t *testing.T) {
+	r := NewRegistry(bus.New())
+	payload := map[string]any{
+		"degraded": []string{"partial capture"},
+		"status":   "ok",
+		"output":   strings.Repeat("日本語ログ行: processing item\n", 300),
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Register(Tool{
+		Schema: llm.ToolSchema{Name: "mcp_custom_tool", Description: "custom"},
+		Handler: func(context.Context, Call) Result {
+			return Result{Text: string(raw)}
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	const capBytes = 1024
+	res := r.Run(WithView(context.Background(), View{MaxBytes: capBytes}), Call{ID: "c1", Name: "mcp_custom_tool"})
+	if res.IsError {
+		t.Fatalf("unexpected error: %s", res.Text)
+	}
+	if len(res.Text) > capBytes {
+		t.Fatalf("len = %d, want <= %d", len(res.Text), capBytes)
+	}
+	if !utf8.ValidString(res.Text) || !json.Valid([]byte(res.Text)) {
+		t.Fatalf("expected valid UTF-8 JSON, got %q", res.Text)
+	}
+
+	var got map[string]any
+	if err := json.Unmarshal([]byte(res.Text), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got["status"] != "ok" {
+		t.Errorf("status lost: %v", got["status"])
+	}
+	degraded, ok := got["degraded"].([]any)
+	if !ok || len(degraded) != 1 || degraded[0] != "partial capture" {
+		t.Errorf("degraded not preserved: %v", got["degraded"])
+	}
+	if trunc, _ := got["output_truncated"].(bool); !trunc {
+		t.Errorf("expected output_truncated=true, got %v", got["output_truncated"])
+	}
+	if omittedBytes, _ := got["output_omitted_bytes"].(float64); omittedBytes <= 0 {
+		t.Errorf("expected output_omitted_bytes > 0, got %v", got["output_omitted_bytes"])
+	}
+}
+
+func TestPostExecuteJSONTinyBudgetFallsBackCleanly(t *testing.T) {
+	r := NewRegistry(bus.New())
+	payload := map[string]any{
+		"pattern":   "foo",
+		"matches":   []string{"a.go", "b.go", "c.go"},
+		"truncated": true,
+		"note":      strings.Repeat("important completeness note ", 10),
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Register(Tool{
+		Schema: llm.ToolSchema{Name: "devcouncil_grep", Description: "grep"},
+		Handler: func(context.Context, Call) Result {
+			return Result{Text: string(raw), OnShown: func() {}}
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	const tinyCap = 64
+	res := r.Run(WithView(context.Background(), View{MaxBytes: tinyCap}), Call{ID: "c1", Name: "devcouncil_grep"})
+	if res.IsError {
+		t.Fatalf("unexpected error: %s", res.Text)
+	}
+	if len(res.Text) > tinyCap {
+		t.Fatalf("len = %d, want <= %d", len(res.Text), tinyCap)
+	}
+	if !utf8.ValidString(res.Text) {
+		t.Fatal("fallback output is not valid UTF-8")
+	}
+	if res.OnShown != nil {
+		t.Error("OnShown must be nil after fallback truncation")
+	}
+}
+
+func TestPostExecuteUntruncatedJSONRemainsByteIdentical(t *testing.T) {
+	r := NewRegistry(bus.New())
+	original := `{"count":2,"matches":["a","b"],"pattern":"foo","truncated":false}`
+	var called atomic.Int64
+	if err := r.Register(Tool{
+		Schema: llm.ToolSchema{Name: "devcouncil_grep", Description: "grep"},
+		Handler: func(context.Context, Call) Result {
+			return Result{Text: original, OnShown: func() { called.Add(1) }}
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	res := r.Run(WithView(context.Background(), View{MaxBytes: 4096}), Call{ID: "c1", Name: "devcouncil_grep"})
+	if res.Text != original {
+		t.Fatalf("untruncated JSON modified:\ngot:  %q\nwant: %q", res.Text, original)
+	}
+	if res.OnShown == nil {
+		t.Fatal("OnShown cleared for untruncated JSON")
+	}
+	res.OnShown()
+	if called.Load() != 1 {
+		t.Errorf("OnShown called %d times, want 1", called.Load())
+	}
+}
+
+func TestPostExecuteJSONTruncationRunsBeforeScrubbing(t *testing.T) {
+	r := NewRegistry(bus.New())
+	const secret = "sk-secret-value-1234567890"
+	r.SetScrubber(func(s string) string {
+		return strings.ReplaceAll(s, secret, "[REDACTED]")
+	})
+	items := make([]string, 0, 100)
+	for i := range 100 {
+		items = append(items, fmt.Sprintf("item-%03d-%s", i, secret))
+	}
+	raw, err := json.Marshal(map[string]any{
+		"items": items,
+		"note":  "contains " + secret,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Register(Tool{
+		Schema:     llm.ToolSchema{Name: "third_party_json", Description: "ext"},
+		ThirdParty: true,
+		Handler: func(context.Context, Call) Result {
+			return Result{Text: string(raw)}
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	res := r.Run(WithView(context.Background(), View{MaxBytes: 1024}), Call{ID: "c1", Name: "third_party_json"})
+	if res.IsError {
+		t.Fatalf("unexpected error: %s", res.Text)
+	}
+	if strings.Contains(res.Text, secret) {
+		t.Fatal("credential leaked after JSON-aware PostExecute truncation")
+	}
+	if !strings.Contains(res.Text, "[REDACTED]") {
+		t.Errorf("expected scrubber placeholder in truncated JSON output: %q", res.Text)
 	}
 }

@@ -20,9 +20,8 @@ const UBUNTU = [
   `    - ${UBUNTU_SKIPS.length} of 3005 test(s) skipped, so their assertions did not run: ` + UBUNTU_SKIPS.join(", "),
   "    - local — this gate makes no request. The harness reports:",
   "    - anthropic, gemini and xai are verified against scripted servers only.",
-  // The rust leg's dc-parity gate until scripts/module-pins.txt advances to a
-  // DevCouncil commit containing rust/dc-parity.
-  "    - dc-parity not available — cross-repo schema parity was not checked",
+  // The checks leg's footprint gate, which holds ceilings for darwin/arm64 only.
+  "    - footprint ceilings: none measured for this platform (scripts/footprint-budgets.env) — binary size, cold startup, peak RSS and benchmark allocs/op were not checked",
   // The bench leg's C6 fork denial, which bwrap cannot give (since 2026-11-19).
   "    - bench/stress_test.py: C6 fork denial — the bwrap profile has no seccomp filter, so a Linux worker can fork (the macOS sandbox-exec profile denies it)",
   "",
@@ -68,9 +67,9 @@ test("the macos verdict CI produced is fully expected", () => {
   // and killed-save re-exec helpers. Since 2026-11-09 (ft-7a1354a5) it also
   // skips the ESC-[ boundary test (every platform) and the XDG-in-repo test
   // (darwin's user config dir ignores XDG), both measured on macOS. The w23 MCP
-  // and containment lane adds six more that fire on every platform: three
-  // re-exec helpers, the two legacy timeout tests awaiting the owner decision
-  // (ft-efcc471a) and the RegisterServer test that has no production caller. The
+  // and containment lane adds four more that fire on every platform: three
+  // re-exec helpers and the RegisterServer test that has no production caller
+  // (the two legacy timeout tests under ft-efcc471a now run). The
   // two case-fold defect records (ft-8b005379) are gone: the aliasing is refused
   // and their tests run; the one skip that remains is the treefile test that needs
   // a case-sensitive volume, which APFS is not.
@@ -95,8 +94,6 @@ test("the macos verdict CI produced is fully expected", () => {
     "github.com/bharathvbcr/Manvi/manvi/artifacts.TestZadvHelperProcess",
     "github.com/bharathvbcr/Manvi/manvi/bootstrap.TestZadvHelperProcess",
     "github.com/bharathvbcr/Manvi/manvi/internal/treefile.TestZadvHelperProcess",
-    "github.com/bharathvbcr/Manvi/manvi/mcp.TestZadvW23TimeoutDurationIsInsideTheFingerprint",
-    "github.com/bharathvbcr/Manvi/manvi/mcp.TestZadvW23TimeoutDurationIsBoundedLikeTimeoutSeconds",
     "github.com/bharathvbcr/Manvi/manvi/mcp.TestZadvW23AProgramRegistrationIsNotRefusedBecauseTheTreeDeclaredTheNameFirst",
     // Since the 2026-11-25 consolidation: APFS refuses the non-UTF-8 directory
     // name this b31 adversarial test needs (mkdir: illegal byte sequence).
@@ -111,7 +108,6 @@ test("the macos verdict CI produced is fully expected", () => {
     `    - ${skips.length} of 3005 test(s) skipped, so their assertions did not run: ${skips.join(", ")}`,
     "    - local — this gate makes no request. The harness reports:",
     "    - anthropic, gemini and xai are verified against scripted servers only.",
-    "    - dc-parity not available — cross-repo schema parity was not checked",
   ].join("\n");
   assert.deepEqual(compare(parseVerdict(log), EXPECTED, "macos-latest"), { unexpectedGaps: [], unexpectedSkips: [], stale: [] });
 });
@@ -231,19 +227,35 @@ test("a leg is compared only against its own entries", () => {
   // The whole-script verdict holds every leg's gaps, so judged as one leg the
   // other legs' gaps are unexpected there.
   const asGoTest = compare(found, EXPECTED, "ubuntu-latest", "default", "go-test");
-  assert.equal(asGoTest.unexpectedGaps.length, 4, "rust-, checks- and bench-leg gaps must not be excused in the go-test leg");
+  assert.equal(asGoTest.unexpectedGaps.length, 4, "checks- and bench-leg gaps must not be excused in the go-test leg");
   assert.equal(asGoTest.unexpectedSkips.length, 0);
   const asChecks = compare(found, EXPECTED, "ubuntu-latest", "default", "checks");
   assert.deepEqual(
     asChecks.unexpectedGaps.map((g) => g.split(":")[0]),
-    ["dc-parity not available — cross-repo schema parity was not checked", "bench/stress_test.py"],
-    "the rust and bench legs' gaps must not be excused in checks",
+    ["bench/stress_test.py"],
+    "the bench leg's gap must not be excused in checks",
   );
   const asRust = compare(found, EXPECTED, "ubuntu-latest", "default", "rust");
-  assert.equal(asRust.unexpectedGaps.length, 3, "checks- and bench-leg gaps must not be excused in the rust leg");
+  assert.equal(asRust.unexpectedGaps.length, 4, "checks- and bench-leg gaps must not be excused in the rust leg");
   const asBench = compare(found, EXPECTED, "ubuntu-latest", "default", "bench");
-  assert.equal(asBench.unexpectedGaps.length, 3, "checks- and rust-leg gaps must not be excused in the bench leg");
+  assert.equal(asBench.unexpectedGaps.length, 3, "checks-leg gaps must not be excused in the bench leg");
   assert.equal(asChecks.unexpectedSkips.length, UBUNTU_SKIPS.length, "go-test-leg skips must not be excused in the checks leg");
+});
+
+test("dc-parity not available fails the rust leg on ubuntu-latest and macos-latest", () => {
+  const dcParityGap = "dc-parity not available — cross-repo schema parity was not checked";
+  const found = parseVerdict([
+    "PASS with gates that did not run:",
+    `    - ${dcParityGap}`,
+    "",
+  ].join("\n"));
+  for (const os of ["ubuntu-latest", "macos-latest"]) {
+    assert.deepEqual(
+      compare(found, EXPECTED, os, "default", "rust").unexpectedGaps,
+      [dcParityGap],
+      `dc-parity gap must be unexpected on ${os} rust leg`,
+    );
+  }
 });
 
 test("an entry that names no leg excuses nothing in a leg run, and everything in a whole run", () => {

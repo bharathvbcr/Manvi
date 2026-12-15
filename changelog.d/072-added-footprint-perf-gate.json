@@ -1,0 +1,8 @@
+{
+  "kind": "added",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "`scripts/check-footprint-perf.sh` gates the stripped manvi binary size, cold startup (min of 5 `manvi version` runs), peak RSS and the allocs/op of 16 Go hot-path benchmarks against `scripts/footprint-budgets.env`, as a step of the verify.sh checks leg, and `scripts/release-build.sh` runs it on each release binary. A ceiling exists only for a platform where it was measured, with the value and date recorded beside it; today that is darwin/arm64 (measured 2026-12-15). Every other platform and every release binary reports `NOT COVERED` (exit 3, a named verify.sh gap) rather than a pass, until a measurement supplies a ceiling.",
+  "pr": 510
+}

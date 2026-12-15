@@ -187,7 +187,7 @@ func TestCompletionOnlyOllamaModelMultiTurnToolReplay(t *testing.T) {
 			})
 		case "/v1/chat/completions":
 			chatCalls++
-			raw, err := io.ReadAll(r.Body)
+			raw, err := io.ReadAll(io.LimitReader(r.Body, 16<<20)) // a request is a prompt; 16 MiB is past any this test sends
 			if err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
