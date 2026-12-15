@@ -9,7 +9,6 @@ import (
 	"io"
 	"sync"
 
-	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 )
 
@@ -153,13 +152,9 @@ func runManviWorker(parent context.Context, stdin io.Reader, stdout io.Writer, i
 		}
 	}
 
-	// Forward every devcouncil subprocess PGID (including devcouncil_exec_command)
-	// back to the host so memguard can emit pre_terminate before SIGTERM.
-	restoreHooks := devcouncil.SetChildPGIDHooks(
-		func(pgid int) { onChildPGID(pgid, true) },
-		func(pgid int) { onChildPGID(pgid, false) },
-	)
-	defer restoreHooks()
+	// Child PGIDs reach the host through Options.OnChildPGID below: the session
+	// wraps each turn's context with devcouncil.WithChildPGIDHooks, so only
+	// children started by this worker's turns are reported.
 
 	type scanLine struct {
 		data []byte

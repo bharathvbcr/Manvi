@@ -439,3 +439,45 @@ func TestRunProcChildPGIDHooksObserveDistinctPGIDAndReapGroup(t *testing.T) {
 	}
 }
 
+// Child PGID hooks are scoped to the context that started the child. Two runs
+// in one process, one observing and one not, never see each other's children:
+// there is no process-wide hook a second session could inherit.
+func TestRunProcChildPGIDHooksAreScopedToTheirContext(t *testing.T) {
+	dir := t.TempDir()
+	var mu sync.Mutex
+	var seen []int
+	observed := WithChildPGIDHooks(context.Background(), func(pgid int) {
+		mu.Lock()
+		seen = append(seen, pgid)
+		mu.Unlock()
+	}, nil)
+
+	spec := func() procSpec {
+		return procSpec{
+			argv:        []string{"sh", "-c", "echo $$"},
+			dir:         dir,
+			env:         childenv.Inherit(),
+			timeout:     5 * time.Second,
+			stdoutLimit: 4096,
+			stderrLimit: 4096,
+		}
+	}
+	var wg sync.WaitGroup
+	var observedRes, plainRes procResult
+	wg.Add(2)
+	go func() { defer wg.Done(); observedRes = runProc(observed, spec()) }()
+	go func() { defer wg.Done(); plainRes = runProc(context.Background(), spec()) }()
+	wg.Wait()
+	if observedRes.err != nil || plainRes.err != nil {
+		t.Fatalf("runProc: observed=%v plain=%v", observedRes.err, plainRes.err)
+	}
+	want, err := strconv.Atoi(strings.TrimSpace(string(observedRes.stdout)))
+	if err != nil {
+		t.Fatalf("observed child pid %q: %v", observedRes.stdout, err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seen) != 1 || seen[0] != want {
+		t.Fatalf("hooks saw %v, want only the observed run's child group [%d]", seen, want)
+	}
+}

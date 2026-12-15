@@ -41,11 +41,10 @@ type ChildPGIDHooks struct {
 
 type childPGIDHooksKey struct{}
 
-var defaultChildPGIDHooks atomic.Pointer[ChildPGIDHooks]
-
-// WithChildPGIDHooks attaches child process-group lifecycle hooks to ctx.
-// Context-scoped hooks take precedence over process-level hooks installed via
-// SetChildPGIDHooks.
+// WithChildPGIDHooks attaches child process-group lifecycle hooks to ctx. They
+// are the only way to observe a child's group: there is no process-wide
+// fallback, so a run sees the children started under its own context and never
+// another session's.
 func WithChildPGIDHooks(ctx context.Context, onStart, onExit func(pgid int)) context.Context {
 	if onStart == nil && onExit == nil {
 		return ctx
@@ -56,26 +55,12 @@ func WithChildPGIDHooks(ctx context.Context, onStart, onExit func(pgid int)) con
 	})
 }
 
-// SetChildPGIDHooks installs process-level fallback child PGID hooks (used by
-// isolated worker processes) and returns a restore function.
-func SetChildPGIDHooks(onStart, onExit func(pgid int)) func() {
-	var next *ChildPGIDHooks
-	if onStart != nil || onExit != nil {
-		next = &ChildPGIDHooks{OnStart: onStart, OnExit: onExit}
-	}
-	prev := defaultChildPGIDHooks.Swap(next)
-	return func() {
-		defaultChildPGIDHooks.Store(prev)
-	}
-}
-
 func childPGIDHooksFor(ctx context.Context) *ChildPGIDHooks {
-	if ctx != nil {
-		if h, ok := ctx.Value(childPGIDHooksKey{}).(*ChildPGIDHooks); ok && h != nil {
-			return h
-		}
+	if ctx == nil {
+		return nil
 	}
-	return defaultChildPGIDHooks.Load()
+	h, _ := ctx.Value(childPGIDHooksKey{}).(*ChildPGIDHooks)
+	return h
 }
 
 // procSpec is one child process this package runs.
