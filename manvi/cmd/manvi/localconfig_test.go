@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/internal/harnessrun"
 	"github.com/bharathvbcr/Manvi/manvi/llm/openaicompat"
 )
 
@@ -51,7 +52,7 @@ func registryWith(t *testing.T, settings map[string]string) *flags.Registry {
 func TestStallTimeoutOffActuallyDisablesTheWatchdog(t *testing.T) {
 	for _, raw := range []string{"0", "0s", "off", "OFF", "none"} {
 		t.Run(raw, func(t *testing.T) {
-			cfg, err := localConfig(registryWith(t, map[string]string{
+			cfg, err := harnessrun.DefaultLocalConfig(registryWith(t, map[string]string{
 				flags.LLMLocalStallTimeout: raw,
 			}))
 			if err != nil {
@@ -68,7 +69,7 @@ func TestStallTimeoutOffActuallyDisablesTheWatchdog(t *testing.T) {
 // TestStallTimeoutUnsetArmsTheDefault. An unconfigured harness must still not
 // wait forever on a wedged server, so unset is the armed direction.
 func TestStallTimeoutUnsetArmsTheDefault(t *testing.T) {
-	cfg, err := localConfig(registryWith(t, map[string]string{
+	cfg, err := harnessrun.DefaultLocalConfig(registryWith(t, map[string]string{
 		flags.LLMLocalStallTimeout: "",
 	}))
 	if err != nil {
@@ -86,7 +87,7 @@ func TestStallTimeoutUnsetArmsTheDefault(t *testing.T) {
 
 // TestStallTimeoutExplicitDurationSurvives.
 func TestStallTimeoutExplicitDurationSurvives(t *testing.T) {
-	cfg, err := localConfig(registryWith(t, map[string]string{
+	cfg, err := harnessrun.DefaultLocalConfig(registryWith(t, map[string]string{
 		flags.LLMLocalStallTimeout: "90s",
 	}))
 	if err != nil {
@@ -101,7 +102,7 @@ func TestStallTimeoutExplicitDurationSurvives(t *testing.T) {
 // negative internally, but an operator typing one is guessing at an internal
 // contract; the refusal must point at the supported spelling.
 func TestStallTimeoutNegativeIsRefusedAndNamesTheWayToDisable(t *testing.T) {
-	_, err := localConfig(registryWith(t, map[string]string{
+	_, err := harnessrun.DefaultLocalConfig(registryWith(t, map[string]string{
 		flags.LLMLocalStallTimeout: "-5m",
 	}))
 	if err == nil {
@@ -115,7 +116,7 @@ func TestStallTimeoutNegativeIsRefusedAndNamesTheWayToDisable(t *testing.T) {
 // TestStallTimeoutGarbageIsRefusedNotIgnored. A setting that does not take
 // effect and does not complain is worse than one that refuses.
 func TestStallTimeoutGarbageIsRefusedNotIgnored(t *testing.T) {
-	_, err := localConfig(registryWith(t, map[string]string{
+	_, err := harnessrun.DefaultLocalConfig(registryWith(t, map[string]string{
 		flags.LLMLocalStallTimeout: "5 minutes",
 	}))
 	if err == nil {
@@ -145,7 +146,7 @@ func TestSamplingValueThatCannotBeEncodedIsRefused(t *testing.T) {
 	for _, key := range keys {
 		for _, raw := range values {
 			t.Run(key+"="+raw, func(t *testing.T) {
-				_, err := localConfig(registryWith(t, map[string]string{key: raw}))
+				_, err := harnessrun.DefaultLocalConfig(registryWith(t, map[string]string{key: raw}))
 				if err == nil {
 					t.Fatalf("%s=%q was accepted; it cannot be encoded into a request "+
 						"and would fail as a transport error on every turn", key, raw)
@@ -167,7 +168,7 @@ func TestSamplingValueThatCannotBeEncodedIsRefused(t *testing.T) {
 func TestSamplingValueMustBePlainDecimal(t *testing.T) {
 	for _, raw := range []string{"0x1p-2", "1_0", "0x1P+3", "1_000"} {
 		t.Run(raw, func(t *testing.T) {
-			_, err := localConfig(registryWith(t, map[string]string{
+			_, err := harnessrun.DefaultLocalConfig(registryWith(t, map[string]string{
 				flags.LLMLocalTemperature: raw,
 			}))
 			if err == nil {
@@ -205,7 +206,7 @@ func TestSamplingValueOutOfRangeIsRefused(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.key+"="+tc.raw, func(t *testing.T) {
-			_, err := localConfig(registryWith(t, map[string]string{tc.key: tc.raw}))
+			_, err := harnessrun.DefaultLocalConfig(registryWith(t, map[string]string{tc.key: tc.raw}))
 			if err == nil {
 				t.Fatalf("%s=%q is outside the range local servers accept and was "+
 					"applied anyway", tc.key, tc.raw)
@@ -244,7 +245,7 @@ func TestSamplingValuesAtTheEdgesAreAccepted(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.key+"="+tc.raw, func(t *testing.T) {
-			if _, err := localConfig(registryWith(t, map[string]string{tc.key: tc.raw})); err != nil {
+			if _, err := harnessrun.DefaultLocalConfig(registryWith(t, map[string]string{tc.key: tc.raw})); err != nil {
 				t.Fatalf("%s=%q is inside the accepted range and was refused: %v", tc.key, tc.raw, err)
 			}
 		})
@@ -255,7 +256,7 @@ func TestSamplingValuesAtTheEdgesAreAccepted(t *testing.T) {
 // the wire. Every default must survive the same journey a set value does,
 // because a default that cannot be encoded is a harness that cannot start.
 func TestShippedSamplingDefaultsProduceAnEncodableRequest(t *testing.T) {
-	cfg, err := localConfig(newTestRegistry(t))
+	cfg, err := harnessrun.DefaultLocalConfig(newTestRegistry(t))
 	if err != nil {
 		t.Fatalf("the shipped defaults do not assemble: %v", err)
 	}

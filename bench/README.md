@@ -27,10 +27,13 @@ selftest.py     proves the suite is valid before any GPU time is spent
 stress_test.py  adversarial tests of the harness itself, no GPU needed
 test_stats.py   bootstrap / Δ / seed unit tests, no GPU needed
 test_pool.py    cell-assembly guards and pooling refusals, no GPU needed
+test_external.py Terminal-Bench adapter, importer, and --reference-config tests
 test_runtime.py resume, extension and starvation semantics, no GPU needed
 test_compute.py nvidia-smi parse + tok/s, no GPU needed
 test_gemini_wire.py    Gemini request shape, no network or credential
 test_cerebras_wire.py  Cerebras request/response shape, no network or credential
+import_external.py     stdlib-only Terminal-Bench verdict/telemetry importer
+external/manvi_tb_agent.py Terminal-Bench agent adapter + tb-smoke-v1 runner
 ```
 
 ## Use
@@ -40,30 +43,61 @@ python3 selftest.py                 # every task starts broken, accepts its refe
 python3 stress_test.py              # harness defences, mock model, seconds
 python3 test_stats.py               # bootstrap CIs, paired Δ, seed pinning
 python3 test_pool.py                # cell assembly, pooling refusals, CLI end-to-end
+python3 test_external.py            # Terminal-Bench adapter, importer, --reference-config
 python3 test_runtime.py             # resume, extensions, starvation classification
 python3 test_compute.py             # nvidia-smi parse, decode tok/s
 python3 test_gemini_wire.py         # Gemini wire shape, no network
 python3 test_cerebras_wire.py       # Cerebras wire shape, no network
 python3 run.py --model qwen3.8:27b --config full --repeat 5 --seed 0 --tag grid
 python3 compare.py --tag grid --json-out results/stats.json
+python3 compare.py --tag tb-core-0.1.1 --reference-config manvi --json-out results/tb-compare.json
 python3 compare.py --tag pr-gate --baseline paper/stats-ext-cerebras.json --max-drop 0.05 --fail-on-regression --json-out results/pr-gate.json
 python3 grid.py --smoke             # CUDA host: one cell, prove the box
 python3 grid.py --tag hard --models mid --configs full,baseline --hard
 ```
 
-### Pull-request regression gate
+### Multi-metric regression gate (offline PR replay)
 
 `compare.py --baseline <path> --max-drop <float> --fail-on-regression` compares
 each cell's pass rate and weighted bootstrap 95% CI against a committed
-`compare.py` JSON report, writing gate results under the top-level
-`regression_gate` section without altering the frozen `cells`, `deltas`,
-`interaction`, `per_task`, or `stops` sections. It exits `0` on passing runs,
-`1` on statistically confirmed pass-rate drops beyond `--max-drop`, unserved
-provider refusals (`n_unserved > 0`), protocol drift without `--allow-drift`,
-or missing baseline cells, and `2` on cell-assembly conflicts or invalid input.
+`compare.py` JSON report, writing per-repeat non-pass metric intervals under
+`cell_metrics` and gate verdicts under `regression_gate` without altering the
+frozen `cells`, `deltas`, `interaction`, `per_task`, or `stops` sections.
 
-The gate is a local/manual command: it is not wired into CI, because a PR-triggered
-live run would hand provider API keys and paid runs to PR branches.
+Optional multi-metric thresholds enforce fail-closed upper bounds on cost,
+latency, and tool errors alongside `--max-drop`:
+
+- `--max-prompt-tokens-increase FLOAT`: max allowed relative fractional increase
+  in mean `prompt_tokens` per episode (e.g. `0.15` for +15%).
+- `--max-output-tokens-increase FLOAT`: max allowed relative fractional increase
+  in mean `output_tokens` per episode (e.g. `0.15` for +15%).
+- `--max-wall-s-increase FLOAT`: max allowed relative fractional increase in
+  mean `wall_s` per episode (with optional `--max-wall-s-abs FLOAT` absolute
+  seconds floor for fast sub-second replay runs).
+- `--max-tool-errors-increase FLOAT`: max allowed absolute increase in mean
+  `tool_errors` per episode.
+
+When only `--max-drop` is requested, legacy baselines without `cell_metrics`
+(such as `paper/stats-ext-cerebras.json`) continue to work. When any non-pass
+metric threshold is enabled and the baseline lacks that metric, the gate fails
+closed and names the missing baseline metric. It exits `0` on passing runs, `1`
+on statistically confirmed pass-rate drops or metric regressions, unserved
+provider refusals (`n_unserved > 0`), protocol drift without `--allow-drift`,
+or missing baseline cells/metrics, and `2` on cell-assembly conflicts or
+invalid input.
+
+CI enforces the gate offline, with no provider credential anywhere:
+
+- **Pull-request offline replay gate (`./verify.sh --leg bench`)**: runs
+  `manvibench --provider replay --replay-dir bench/ci/replay` over a committed
+  4-task × 2-repeat cassette subset with zero network access or API keys, then
+  enforces `compare.py --fail-on-regression` against `bench/ci/replay-baseline.json`
+  across pass rate, `prompt_tokens`, `output_tokens`, `wall_s`, and `tool_errors`.
+- **No live gate yet.** A scheduled live-provider gate is deliberately not
+  wired: it needs an opt-in repository variable, workflow_dispatch first, only
+  the selected provider's secret, a hard spend cap, a model id checked against
+  current provider docs, and a baseline committed from a real run with its run
+  id. Until then no live baseline is committed.
 
 `--config` selects a harness variant: `full`, `baseline`, or a single-component
 ablation (`no-envboot`, `no-verifygate`, `no-checklist`, `no-loopbreak`,

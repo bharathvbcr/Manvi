@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -15,7 +16,10 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/internal/harnessrun"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/llm/gemini"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
+	"github.com/bharathvbcr/Manvi/manvi/llm/replay"
+	"github.com/bharathvbcr/Manvi/manvi/llm/xai"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 )
 
@@ -26,6 +30,7 @@ type RunnerConfig struct {
 	ResultsDir       string
 	WorkDir          string
 	Provider         string
+	ReplayDir        string
 	Model            string
 	ConfigName       string
 	Tag              string
@@ -36,6 +41,13 @@ type RunnerConfig struct {
 	Timeout          time.Duration
 	Effort           string
 	EffortCeiling    string
+	Seed             *int
+	Temperature      *float64
+	TopP             *float64
+	NumCtx           int
+	NumPredict       int
+	Think            bool
+	BaseURL          string
 	CoreToolsOnly    bool
 	Force            bool
 	ShareGPU         bool
@@ -45,6 +57,9 @@ type RunnerConfig struct {
 	// ProviderOverride, when non-nil, injects a deterministic provider (such as
 	// replay.Provider) for testing without contacting a live LLM endpoint.
 	ProviderOverride llm.Provider
+	// SubAgentOverride, when non-nil, injects a custom devcouncil.SubAgentRunner
+	// (such as a mock runner in tests) wrapped by the episode's SubAgentMeter.
+	SubAgentOverride devcouncil.SubAgentRunner
 }
 
 // RunResult summarizes a completed manvibench cell invocation.
@@ -70,6 +85,12 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 	}
 	if cfg.RepOffset < 0 {
 		return RunResult{}, fmt.Errorf("--rep-offset must be >= 0, got %d", cfg.RepOffset)
+	}
+	if cfg.NumCtx < 0 {
+		return RunResult{}, fmt.Errorf("--num-ctx must be >= 0, got %d", cfg.NumCtx)
+	}
+	if cfg.NumPredict < 0 {
+		return RunResult{}, fmt.Errorf("--num-predict must be >= 0, got %d", cfg.NumPredict)
 	}
 	if cfg.ConfigName == "" {
 		cfg.ConfigName = "manvi"
@@ -110,10 +131,28 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		return RunResult{}, fmt.Errorf("no tasks found in %s", cfg.TasksDir)
 	}
 
+	useReplayDir := strings.TrimSpace(cfg.ReplayDir) != ""
+	if cfg.Provider == "replay" && !useReplayDir && cfg.ProviderOverride == nil {
+		return RunResult{}, fmt.Errorf("--provider replay requires --replay-dir")
+	}
+	if useReplayDir && cfg.Provider != "" && cfg.Provider != "replay" {
+		return RunResult{}, fmt.Errorf("--replay-dir cannot be combined with --provider %q", cfg.Provider)
+	}
+	if useReplayDir && cfg.ProviderOverride == nil {
+		for i := range cfg.Repeat {
+			rep := cfg.RepOffset + i
+			for _, task := range tasks {
+				if _, err := resolveReplayFixturePath(cfg.ReplayDir, task.Meta.Name, rep); err != nil {
+					return RunResult{}, err
+				}
+			}
+		}
+	}
+
 	flagOverrides := map[string]string{
 		flags.HarnessPosture: flags.PostureDev,
 	}
-	if cfg.Provider != "" {
+	if cfg.Provider != "" && cfg.Provider != "replay" {
 		flagOverrides[flags.LLMDefaultProvider] = cfg.Provider
 	}
 	if cfg.CoreToolsOnly {
@@ -124,6 +163,21 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 	}
 	if cfg.EffortCeiling != "" {
 		flagOverrides[flags.LLMEffortCeiling] = cfg.EffortCeiling
+	}
+	if cfg.NumCtx > 0 {
+		flagOverrides[flags.LLMLocalContextWindow] = strconv.Itoa(cfg.NumCtx)
+	}
+	if cfg.NumPredict > 0 {
+		flagOverrides[flags.LLMLocalMaxOutputTokens] = strconv.Itoa(cfg.NumPredict)
+	}
+	if cfg.Temperature != nil {
+		flagOverrides[flags.LLMLocalTemperature] = strconv.FormatFloat(*cfg.Temperature, 'g', -1, 64)
+	}
+	if cfg.TopP != nil {
+		flagOverrides[flags.LLMLocalTopP] = strconv.FormatFloat(*cfg.TopP, 'g', -1, 64)
+	}
+	if cfg.Think {
+		flagOverrides[flags.LLMLocalSupportsReasoning] = "true"
 	}
 
 	reg, err := harnessrun.BuildFlagRegistry(flagOverrides)
@@ -139,13 +193,36 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 	providerName := cfg.Provider
 	if cfg.ProviderOverride != nil {
 		providerName = cfg.ProviderOverride.Name()
+	} else if useReplayDir {
+		providerName = "replay"
 	} else if providerName == "" {
 		providerName, _, _ = reg.String(flags.LLMDefaultProvider)
 	}
 
+	if err := refuseUnappliedProtocolFlags(cfg, providerName); err != nil {
+		return RunResult{}, err
+	}
+
+	if baseURL := strings.TrimSpace(cfg.BaseURL); baseURL != "" {
+		switch providerName {
+		case local.Name:
+			if err := reg.Set(flags.Human, flags.LLMLocalBaseURL, baseURL); err != nil {
+				return RunResult{}, err
+			}
+		case xai.Name:
+			if err := reg.Set(flags.Human, flags.LLMXAIBaseURL, baseURL); err != nil {
+				return RunResult{}, err
+			}
+		case gemini.Name:
+			if err := reg.Set(flags.Human, flags.LLMGeminiBaseURL, baseURL); err != nil {
+				return RunResult{}, err
+			}
+		}
+	}
+
 	// Coordinate local GPU memory residency before running local model episodes.
 	var releaseLease func()
-	if cfg.ProviderOverride == nil && providerName == local.Name {
+	if cfg.ProviderOverride == nil && !useReplayDir && providerName == local.Name {
 		baseURL, _, _ := reg.String(flags.LLMLocalBaseURL)
 		if err := CheckLocalResidency(ctx, cfg.ResultsDir, baseURL, cfg.Model, cfg.ShareGPU); err != nil {
 			return RunResult{}, err
@@ -175,24 +252,24 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		"effort":          cfg.Effort,
 		"effort_ceiling":  cfg.EffortCeiling,
 	}
-	hostNode, _ := os.Hostname()
-	protocol := map[string]any{
-		"runner":           "manvibench",
-		"max_steps":        maxSteps,
-		"max_wall":         int(cfg.Timeout.Seconds()),
-		"reasoning_effort": cfg.Effort,
-		"share_gpu":        cfg.ShareGPU,
-		"concurrency":      1,
-		"env_platform":     runtime.GOOS + "/" + runtime.GOARCH,
-		"env_client_node":  hostNode,
-		"containment":      !allowUncontained,
+	protocol := buildProtocol(ctx, cfg, reg, providerName, maxSteps, allowUncontained)
+	var seedBase any
+	if cfg.Seed != nil {
+		seedBase = *cfg.Seed
+	}
+	if useReplayDir {
+		// Deterministic offline replay is host-OS independent; record the client
+		// platform as provenance so Linux and macOS CI runners share one baseline.
+		protocol["env_api_provider"] = "replay"
+		protocol["env_platform"] = "replay"
+		protocol["env_client_platform"] = runtime.GOOS + "/" + runtime.GOARCH
 	}
 	runMeta := map[string]any{
 		"runner":     "manvibench",
 		"started_at": time.Now().UTC().Format(time.RFC3339),
 		"repeat":     cfg.Repeat,
 		"rep_offset": cfg.RepOffset,
-		"seed_base":  nil,
+		"seed_base":  seedBase,
 		"tag":        cfg.Tag,
 	}
 
@@ -200,6 +277,11 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 	kept := 0
 	for i := range cfg.Repeat {
 		rep := cfg.RepOffset + i
+		var epSeed *int
+		if cfg.Seed != nil {
+			s := *cfg.Seed + rep
+			epSeed = &s
+		}
 		for _, task := range tasks {
 			epPath := filepath.Join(outdir, EpisodeFilename(task.Meta.Name, rep))
 			if !cfg.Force {
@@ -209,7 +291,7 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 					continue
 				}
 			}
-			payload, epLog, epUsage, err := runOneEpisode(ctx, cfg, reg, task, rep, maxSteps, allowUncontained, configMeta, protocol, runMeta)
+			payload, epLog, epUsage, err := runOneEpisode(ctx, cfg, reg, task, rep, epSeed, maxSteps, allowUncontained, configMeta, protocol, runMeta)
 			if err != nil {
 				return RunResult{}, err
 			}
@@ -254,12 +336,18 @@ func runOneEpisode(
 	reg *flags.Registry,
 	task Task,
 	rep int,
+	epSeed *int,
 	maxSteps int,
 	allowUncontained bool,
 	configMeta map[string]any,
 	protocol map[string]any,
 	runMeta map[string]any,
 ) (EpisodePayload, *session.Log, llm.Usage, error) {
+	if epSeed != nil {
+		if err := reg.Set(flags.Human, flags.LLMLocalSeed, strconv.Itoa(*epSeed)); err != nil {
+			return EpisodePayload{}, nil, llm.Usage{}, fmt.Errorf("set repeat seed %d: %w", *epSeed, err)
+		}
+	}
 	if err := os.MkdirAll(cfg.WorkDir, 0o755); err != nil {
 		return EpisodePayload{}, nil, llm.Usage{}, err
 	}
@@ -284,12 +372,16 @@ func runOneEpisode(
 	}
 	denyPaths := ProtectedRoots(cfg.BenchRoot, task.Dir)
 
+	subMeter := &SubAgentMeter{}
+	subRunner := newMeteredSubAgentRunner(subMeter, cfg.SubAgentOverride)
+
 	pipeline, err := harnessrun.BuildPipeline(harnessrun.PipelineConfig{
 		Flags:                    reg,
 		Root:                     sandboxDir,
 		ExecContainment:          containmentMode,
 		ExecContainmentDenyPaths: denyPaths,
 		ExecContainmentTmpDir:    privateTmpDir,
+		SubAgent:                 subRunner,
 	})
 	if err != nil {
 		return EpisodePayload{}, nil, llm.Usage{}, err
@@ -299,8 +391,21 @@ func runOneEpisode(
 	epCtx, cancel := context.WithTimeout(ctx, cfg.Timeout)
 	defer cancel()
 
+	providerOverride := cfg.ProviderOverride
+	if providerOverride == nil && strings.TrimSpace(cfg.ReplayDir) != "" {
+		fixturePath, fErr := resolveReplayFixturePath(cfg.ReplayDir, task.Meta.Name, rep)
+		if fErr != nil {
+			return EpisodePayload{}, nil, llm.Usage{}, fErr
+		}
+		rp, lErr := replay.Load(fixturePath)
+		if lErr != nil {
+			return EpisodePayload{}, nil, llm.Usage{}, lErr
+		}
+		providerOverride = rp
+	}
+
 	env, err := harnessrun.BuildRunEnv(epCtx, cfg.Notes, reg, pipeline.Tools, harnessrun.RunEnvHooks{
-		ProviderOverride:      cfg.ProviderOverride,
+		ProviderOverride:      providerOverride,
 		ModelOverride:         cfg.Model,
 		EffortOverride:        cfg.Effort,
 		EffortCeilingOverride: cfg.EffortCeiling,
@@ -319,9 +424,25 @@ func runOneEpisode(
 	}
 
 	busStats := &BusTelemetry{}
-	subMeter := &SubAgentMeter{}
 	sessionID := fmt.Sprintf("manvibench-%s-rep%d-%d", task.Meta.Name, rep, time.Now().UnixNano())
 	systemPrompt := buildBenchSystemPrompt(task, sandboxDir)
+
+	if cfg.SubAgentOverride == nil {
+		subRunner.attach(benchSubAgentConfig{
+			provider:        env.Provider,
+			models:          env.Models,
+			model:           env.Model,
+			effort:          env.Effort,
+			effortCeiling:   env.EffortCeiling,
+			coreToolsOnly:   coreOnly,
+			assertInvariant: harnessrun.AssertInvariant(reg),
+			systemPrompt:    systemPrompt,
+			sessionID:       sessionID,
+			repoPath:        sandboxDir,
+			native:          pipeline.Native,
+			tools:           surface.Tools,
+		})
+	}
 
 	loop, err := harnessrun.NewTurnLoop(harnessrun.TurnFace{
 		MaxSteps: maxSteps,
@@ -390,7 +511,7 @@ func runOneEpisode(
 	row := EpisodeRow{
 		Task:         task.Meta.Name,
 		Rep:          rep,
-		Seed:         nil,
+		Seed:         epSeed,
 		Passed:       passed,
 		Finished:     finished,
 		StopReason:   stopReason,
@@ -427,4 +548,69 @@ func buildBenchSystemPrompt(task Task, sandboxDir string) string {
 		fmt.Fprintf(&b, "Protected files (do not modify): %s\n", strings.Join(task.Meta.Protect, ", "))
 	}
 	return b.String()
+}
+
+// refuseUnappliedProtocolFlags refuses a sampling or endpoint flag that the
+// selected provider would never receive.
+//
+// --seed, --temperature, --top-p, --num-ctx, --num-predict and --think are
+// written to the llm.local.* settings, which only the local adapter reads, and
+// --base-url is applied only to the local, xAI and Gemini adapters. Yet every
+// one of them is also recorded in the episode's protocol block and, for the
+// seed, in EpisodeRow.Seed. Accepting them for a provider that ignores them
+// would publish a run as seeded and sampled at values that were never sent,
+// which is exactly the mislabelled baseline compare.py would then pool as
+// comparable. An injected provider (ProviderOverride, the replay fixtures) is
+// exempt: it answers from a script and records what it was configured with.
+func refuseUnappliedProtocolFlags(cfg RunnerConfig, providerName string) error {
+	if cfg.ProviderOverride != nil || strings.TrimSpace(cfg.ReplayDir) != "" {
+		return nil
+	}
+	if providerName != local.Name {
+		var unapplied []string
+		if cfg.Seed != nil {
+			unapplied = append(unapplied, "--seed")
+		}
+		if cfg.Temperature != nil {
+			unapplied = append(unapplied, "--temperature")
+		}
+		if cfg.TopP != nil {
+			unapplied = append(unapplied, "--top-p")
+		}
+		if cfg.NumCtx > 0 {
+			unapplied = append(unapplied, "--num-ctx")
+		}
+		if cfg.NumPredict > 0 {
+			unapplied = append(unapplied, "--num-predict")
+		}
+		if cfg.Think {
+			unapplied = append(unapplied, "--think")
+		}
+		if len(unapplied) > 0 {
+			return fmt.Errorf("%s apply only to --provider %s; provider %q would not receive them, so recording them in the run's protocol would mislabel it",
+				strings.Join(unapplied, ", "), local.Name, providerName)
+		}
+	}
+	if strings.TrimSpace(cfg.BaseURL) != "" {
+		switch providerName {
+		case local.Name, xai.Name, gemini.Name:
+		default:
+			return fmt.Errorf("--base-url is not applied to provider %q (only %s, %s and %s accept it); refusing rather than recording an endpoint the run did not use",
+				providerName, local.Name, xai.Name, gemini.Name)
+		}
+	}
+	return nil
+}
+
+func resolveReplayFixturePath(replayDir, taskName string, rep int) (string, error) {
+	repPath := filepath.Join(replayDir, fmt.Sprintf("%s.rep%d.json", taskName, rep))
+	if info, err := os.Stat(repPath); err == nil && !info.IsDir() {
+		return repPath, nil
+	}
+	taskPath := filepath.Join(replayDir, taskName+".json")
+	if info, err := os.Stat(taskPath); err == nil && !info.IsDir() {
+		return taskPath, nil
+	}
+	return "", fmt.Errorf("replay fixture not found for task %q rep %d in %s (expected %s or %s)",
+		taskName, rep, replayDir, filepath.Base(repPath), filepath.Base(taskPath))
 }
