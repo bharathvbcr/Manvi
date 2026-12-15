@@ -1,6 +1,6 @@
 # DevCouncil Native Tool Suite Reference
 
-MANVI implements the DevCouncil development tool suite natively in Go and Rust â€” **57 core tools**, as reported by `manvi tools` in a repository with no skills: 47 `devcouncil_*` tools, 4 `mcp_*` tools and 6 `work_*` board tools, plus `devcouncil_load_skill` when the repository has skills (58 with it). That is the parity core, a native git integration, one optional inspect pin (`MANVI_DEVCOUNCIL_BINARY`; the Python `dev` CLI is deleted), PR orchestration (`devcouncil_pr_*` delegating to `waylode-worktree pr --json`), and the dynamically activated surface (search/activation, MCP, artifacts, questions, sub-agent management). Unlike traditional harnesses that shell out to Python scripts or external interpreters, native execution provides sub-millisecond dispatch, eliminates shell injection vectors, and enforces strict memory-safe parameter validation.
+MANVI implements the DevCouncil development tool suite natively in Go and Rust â€” **58 core tools**, as reported by `manvi tools` in a repository with no skills: 48 `devcouncil_*` tools, 4 `mcp_*` tools and 6 `work_*` board tools, plus `devcouncil_load_skill` when the repository has skills (59 with it). That is the parity core, a native git integration, one optional inspect pin (`MANVI_DEVCOUNCIL_BINARY`; the Python `dev` CLI is deleted), PR orchestration (`devcouncil_pr_*` delegating to `waylode-worktree pr --json`), and the dynamically activated surface (search/activation, MCP, artifacts, questions, sub-agent management). Unlike traditional harnesses that shell out to Python scripts or external interpreters, native execution provides sub-millisecond dispatch, eliminates shell injection vectors, and enforces strict memory-safe parameter validation.
 
 ---
 
@@ -9,7 +9,7 @@ MANVI implements the DevCouncil development tool suite natively in Go and Rust â
 | Category | Count | Primary Purpose |
 |---|---|---|
 | **Task Lifecycle** | 5 | Discover tasks, manage exclusive SQLite leases, and track progress. |
-| **Guarded Mutation & Workspace** | 11 | Read/write files, apply exact-match patches, run audited commands, query directories, and batch independent lookups into one step. |
+| **Guarded Mutation & Workspace** | 12 | Read/write files, apply exact-match patches, run audited commands, query directories, and batch independent lookups into one step. |
 | **Multi-Agent Coordination** | 1 | Dispatch and coordinate concurrent sub-agent execution pools. |
 | **Override Seam** | 1 | Request audited Human or Agent overrides for soft policy denials. |
 | **Verification & Evidence** | 4 | Inspect git diffs, run verification rigor gates, and obtain typed repair actions. |
@@ -25,7 +25,7 @@ MANVI implements the DevCouncil development tool suite natively in Go and Rust â
 
 One further tool is **conditional and not counted above**: `devcouncil_fetch_url` is registered only when an operator sets `MANVI_FETCH_HOSTS`, so an unconfigured harness offers the counted set and a configured one offers one more. See [Documentation lookup](#documentation-lookup).
 
-The fourteen rows above sum to the 58 tools `manvi tools` reports when the repository has skills: the 57 core tools, plus `devcouncil_load_skill`.
+The fourteen rows above sum to the 59 tools `manvi tools` reports when the repository has skills: the 58 core tools, plus `devcouncil_load_skill`.
 
 `devcouncil_load_skill` is the one tool counted above that is **registered only
 when the repository has skills**. It is decided once, when a session opens: the
@@ -67,6 +67,7 @@ schema means.
 | Native Tool | Access | Parameters | Description |
 |---|---|---|---|
 | `devcouncil_policy_check_write` | Read-only | `path` (string), `task_id` (string, optional) | Probes the write gate policy without touching the filesystem. Returns decision and rule provenance. |
+| `devcouncil_policy_check_command` | Read-only | `command` (string) | Previews `devcouncil_exec_command`'s gate decision (same task resolution, same gate, redirect targets included) without running the command. Returns decision and rule provenance. Extended profile. |
 | `devcouncil_read_file` | Read-only | `path` (string), `offset` (int, opt), `limit` (int, opt) | Reads file contents safely from within the workspace root. |
 | `devcouncil_load_skill` | Read-only | `name` (string) | Registered only when the repository has skills (decided at session open; see above). Loads one repository skill, the body of `.agents/skills/<name>/SKILL.md`, bounded to 32,000 runes. The name must match `[a-z0-9][a-z0-9_-]*`; an unknown name is refused with the skill directories that exist (at most 20 named), and a skill the loader rejected (no `description:`, `name:` not equal to its directory, a control or format character in a value, over 64 KiB, outside the repository) is refused with the reason. The body is untrusted repository content, like AGENTS.md. Agents cannot author skills under any posture: DevCouncil's prompt-input rule write-denies the `.agents/skills` roots at any depth, and yolo does not switch it off. |
 | `devcouncil_write_file` | Write | `path` (string), `content` (string), `task_id` (string, optional) | Performs an atomic write passing the 6-rung policy gate. Requires active lease under strict posture. An existing file is overwritten only if this session read it in full and it is unchanged on disk since (a SHA-256 of the bytes shown or written is compared); otherwise the write is refused and asks for a fresh read. With a code index attached, the result ends with one impact line: up to 10 callers outside the file, labelled with the index generation (and stated stale when the index has not seen the write), or a line saying the impact check did not run. |

@@ -399,6 +399,17 @@ func (r *Registry) Tools() []tools.Tool {
 				return errRes
 			},
 		}),
+		sharedTool(tools.Tool{
+			Schema: schema("devcouncil_policy_check_command",
+				"Ask whether a shell command would be allowed, without running it. "+
+					"It is judged exactly as devcouncil_exec_command would judge it (same gate, same task, "+
+					"redirect targets included), so a refusal here is the refusal the run would get.",
+				`{"type":"object","properties":{"command":{"type":"string"}},"required":["command"],"additionalProperties":false}`),
+			ReadOnly: true,
+			Group:    tools.GroupCore,
+			Handler:  r.policyCheckCommand,
+			Extended: true,
+		}),
 		{
 			Schema: schema("devcouncil_read_file",
 				"Read a file from the repository. Pass offset and limit to read only a line range; "+

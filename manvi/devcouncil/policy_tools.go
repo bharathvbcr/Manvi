@@ -80,6 +80,36 @@ func (r *Registry) policyCheck(ctx context.Context, call tools.Call) tools.Resul
 	return ok(r.decisionPayload(decision))
 }
 
+// policyCheckCommand previews devcouncil_exec_command's gate decision for a
+// command line without running it.
+//
+// It resolves the task through authorisingTask and asks Gate.EvaluateCommand,
+// the same two calls execCommand makes before it runs anything, for the reason
+// policyCheck gives: a preview stricter or looser than the action it previews
+// tells an agent something the action then contradicts. What it cannot preview
+// is an escalation a person would be asked for at run time; the payload's
+// overridable and agent_grantable fields say whether one could clear a refusal.
+func (r *Registry) policyCheckCommand(ctx context.Context, call tools.Call) tools.Result {
+	var args struct {
+		Command string `json:"command"`
+	}
+	if err := decode(call, &args); err != nil {
+		return tools.Errorf("bad arguments: %v", err)
+	}
+	if strings.TrimSpace(args.Command) == "" {
+		return tools.Errorf("command is required")
+	}
+	task, refusal := r.authorisingTask(ctx, "checking a command")
+	if refusal != nil {
+		return *refusal
+	}
+	decision, err := r.deps.Gate.EvaluateCommand(args.Command, task)
+	if err != nil {
+		return unavailable("command policy decision", err)
+	}
+	return ok(r.decisionPayload(decision))
+}
+
 // decisionPayload renders a decision so an agent can branch without reading
 // prose — including, when the block is overridable, the exact call that would
 // clear it.

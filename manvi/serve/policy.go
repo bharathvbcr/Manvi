@@ -188,9 +188,11 @@ func (s *Server) governanceStatus(p GovernanceStatusParams) (GovernanceSummary, 
 // gate *for*. A Warn already allows and is passed through with its note.
 //
 // Remote pull-request mutations (`gh pr merge` and `gh pr close`) are never
-// demoted under PostureHost: an embedding host must explicitly authorise them
-// through its allowlist rather than letting soft `command.not_allowed` denials
-// turn into allows.
+// demoted under PostureHost. DevCouncil refuses the forms it parses under the
+// hard command.remote_pr_mutation, which no allowlist entry clears (only a
+// signed approval ticket would); for the forms it does not parse, the soft
+// `command.not_allowed` they reach is kept here rather than turned into an
+// allow.
 func (p Posture) demote(d policy.Decision, reason string) policy.Decision {
 	if p != PostureHost || d.Action != policy.Deny || d.Severity != policy.Soft {
 		return d
@@ -1121,8 +1123,9 @@ func (s *Server) checkCommand(raw json.RawMessage) (any, *Error) {
 	d := cmdGate.EvaluateCommand(p.Command, scope)
 	s.recordDegraded(d.Degraded)
 
-	// Remote PR mutations (`gh pr merge` / `gh pr close`) that are not explicitly
-	// allowlisted are upgraded to policy.Hard so Posture.demote never relaxes them.
+	// Remote PR mutations (`gh pr merge` / `gh pr close`) that DevCouncil's
+	// command.remote_pr_mutation did not read, and that are not allowlisted,
+	// are upgraded to policy.Hard so Posture.demote never relaxes them.
 	if d.Action == policy.Deny && d.Rule == policy.RuleCommandNotAllowed && isRemotePRMutationCommand(d.Target) {
 		d.Severity = policy.Hard
 	}

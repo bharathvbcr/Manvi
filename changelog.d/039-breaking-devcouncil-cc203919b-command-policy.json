@@ -1,0 +1,15 @@
+{
+  "kind": "breaking",
+  "consumers": [
+    "waylode",
+    "cli",
+    "serve"
+  ],
+  "summary": "DevCouncil `cc203919b` tightens the command gate, and Manvi follows it: `git commit --no-verify` / `-n`, `core.hooksPath` and `GIT_CONFIG_*` overrides, `git config` writes, `env -i git` and raw plumbing (`update-ref`, `commit-tree`, `send-pack`, `fast-import`) are hard `command.bypass_flag` refusals (reversing the 2026-10-24 `--no-verify` allowance), non-dry-run `git push` is a soft `command.remote_push`, and `gh pr merge|close|reopen` plus mutating `gh api` pull-request calls (a PATCH of the title included) are hard `command.remote_pr_mutation` refusals that no allowlist entry or posture clears. In `manvi serve`, `policy.check.command` therefore refuses an allowlisted `gh pr merge` that it used to allow; Manvi's own guard still keeps the forms DevCouncil does not parse hard. The new shared `devcouncil_policy_check_command` tool (extended profile) previews `devcouncil_exec_command`'s gate decision against the session's task, without `task_id`, `repo_path` or `root` arguments. `contracts/serve.ops.schema.json` gains DevCouncil's additive verify fields (`affected_subsystems`, `breaking`, completeness tiers); re-vendor it into Waylode.",
+  "migration_steps": [
+    "Hosts that relied on `allowed_commands` to authorise `gh pr merge` / `gh pr close` through `policy.check.command` must run those outside the gate: no Manvi path carries the signed approval ticket DevCouncil now requires.",
+    "Agents and scripts that committed with `--no-verify` or through `commit-tree` + `update-ref` inside `devcouncil_exec_command` are now refused before the shell runs.",
+    "Re-vendor `contracts/serve.ops.schema.json` into Waylode and run `check:schema-parity`."
+  ],
+  "pr": "#455"
+}

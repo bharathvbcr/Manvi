@@ -113,7 +113,7 @@ the structural refusals (`command.substitution`, `command.heredoc`,
 flowchart TD
     subgraph HardCmdRules["Command Gate Hard Rules"]
         C1["command.force_push: Rejects push -f, push --force-with-lease, +refs/heads/*"]
-        C2["command.bypass_flag: Rejects --no-gpg-sign (--no-verify is allowed)"]
+        C2["command.bypass_flag: Rejects --no-verify / commit -n, --no-gpg-sign, core.hooksPath and GIT_CONFIG_* overrides, git config writes, env -i git, and raw plumbing (update-ref, commit-tree, send-pack, fast-import)"]
         C3["command.git_read_argument: Rejects a read-only git command whose arguments do more than read: a command substitution, a path outside the root or a secret path, --output/--no-index/-O, a -c key or GIT_* assignment that can run a program or point git elsewhere"]
         C4["command.secret_read: Rejects a command whose operand or input redirection names a secret path"]
         C5["command.protected_reset: Rejects a hard reset of a protected branch"]
@@ -232,11 +232,11 @@ Command policy normalization is pinned across 256 test vectors in `testdata/comm
 - Unwraps `uv run`, `poetry run`, `bundle exec`, `npx`.
 - Decodes shell chaining (`&&`, `||`, `;`, `|`).
 - Detects refspec force pushes (e.g. `git push origin +main:main`).
-- Intercepts `--no-gpg-sign` on git commit and push (`--no-verify` is allowed).
+- Intercepts `--no-gpg-sign` on git commit and push. (Since DevCouncil cc203919 the live gate also refuses `--no-verify`; this frozen fixture predates that.)
 
 ### Shell commits and the post-exec ref guard
 
-The command policy allows `git commit` in the shell (hooks and `--no-verify` included), and a command string is not a boundary the harness can read: sh builds words at run time (`git${IFS}commit`, `{git,commit}`, `xargs git`, `| sh`), and a renamed git, an interpreter, `make`, a script, a pre-commit hook or `commit-tree` + `update-ref` can commit without the line saying so. Manvi's staged-content secret scan is not a hook, so it is not waived. `devcouncil_exec_command` therefore checks the outcome rather than the command (`manvi/devcouncil/refguard.go`):
+The command policy allows `git commit` in the shell. Since DevCouncil cc203919 it refuses `--no-verify`/`-n` and inline `commit-tree`/`update-ref` plumbing as hard `command.bypass_flag`, but a command string is not a boundary the harness can read: sh builds words at run time (`git${IFS}commit`, `{git,commit}`, `xargs git`, `| sh`), and a renamed git, an interpreter, `make`, a script, a pre-commit hook or `commit-tree` + `update-ref` can commit without the line saying so. Manvi's staged-content secret scan is not a hook, so it is not waived. `devcouncil_exec_command` therefore checks the outcome rather than the command (`manvi/devcouncil/refguard.go`):
 
 1. Before the shell runs, every ref (including `refs/stash`, the detached `HEAD` of every worktree from `git worktree list --porcelain`, and the per-worktree `refs/worktree`, `refs/bisect` and `refs/rewritten` of linked worktrees) is recorded. If the refs cannot be recorded in a repository, the command is not run. A directory that is not a git repository is not guarded.
 2. After it returns, however it ended, each ref that changed or appeared is read and the commits newly reachable from it and from no recorded oid are listed (more than 200 is reported as an unscanned set, never scanned in part).

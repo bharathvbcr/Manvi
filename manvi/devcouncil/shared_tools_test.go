@@ -41,6 +41,10 @@ func TestEverySharedDevCouncilToolIsRegistered(t *testing.T) {
 		"devcouncil_verify_task":        append([]string{"task_id", "lease_token"}, repoRoot...),
 		"devcouncil_get_gaps":           append([]string{"task_id"}, repoRoot...),
 		"devcouncil_policy_check_write": append([]string{"task_id"}, repoRoot...),
+		// The command preview judges against the session's own task, exactly
+		// as devcouncil_exec_command does; a task_id argument would let it
+		// answer for a scope the run would not use (DevCouncil cc203919).
+		"devcouncil_policy_check_command": append([]string{"task_id"}, repoRoot...),
 	}
 
 	for _, name := range dc.SharedToolNames() {
@@ -110,6 +114,35 @@ func TestPolicyCheckWriteSupportsOperation(t *testing.T) {
 	})
 	if !bad.IsError || !strings.Contains(bad.Text, "invalid operation") {
 		t.Fatalf("expected error on unknown operation, got %+v", bad)
+	}
+}
+
+// TestPolicyCheckCommandAnswersWhatExecWouldAnswer pins the property the
+// command preview exists for: what it reports as allowed is what
+// devcouncil_exec_command then does, refusal rule included, from the same
+// session state.
+func TestPolicyCheckCommandAnswersWhatExecWouldAnswer(t *testing.T) {
+	f := shellCommitFixture(t, false)
+	for _, command := range []string{
+		"git status",
+		"git commit --no-verify -m x",
+		"git push --force origin main",
+	} {
+		preview := f.payload("devcouncil_policy_check_command", map[string]string{"command": command})
+		allowed, isBool := preview["allowed"].(bool)
+		if !isBool {
+			t.Fatalf("%q: preview carries no allowed verdict: %v", command, preview)
+		}
+		res := shell(f, command)
+		if allowed == res.Blocked {
+			t.Errorf("%q: preview allowed=%v but exec blocked=%v (%s)", command, allowed, res.Blocked, res.Text)
+		}
+		if !allowed && preview["rule"] != res.Rule {
+			t.Errorf("%q: preview rule %v, exec rule %q", command, preview["rule"], res.Rule)
+		}
+	}
+	if res := f.call("devcouncil_policy_check_command", map[string]string{"command": "  "}); !res.IsError {
+		t.Fatalf("an empty command was answered: %+v", res)
 	}
 }
 
