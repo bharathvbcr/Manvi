@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	dcredact "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
@@ -249,6 +251,10 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 	if os.Getenv("MANVI_REDACT_BINARY") == "" && !isExecutableFile(redactBin) {
 		redactBin = ""
 	}
+	prReviewKeyID, prReviewPrivKey, err := loadPRReviewSigningKeyFromEnv()
+	if err != nil {
+		return err
+	}
 	modules := []serve.Module{
 		serve.HarnessModule{Resolver: resolver},
 		&serve.PRReviewModule{
@@ -258,6 +264,8 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 				CredentialsScrubber: prReviewScrubber,
 				RearmCredentials:    func() { armScrubber(prReviewScrubber, nil) },
 				Devmap:              forRoot,
+				SigningKeyID:        prReviewKeyID,
+				SigningKey:          prReviewPrivKey,
 			},
 		},
 	}
@@ -814,4 +822,28 @@ func resolveWaylodeMcpBinary() (resolved, bin string) {
 
 func isUsableMcpBinary(resolved, bin string) bool {
 	return filepath.IsAbs(resolved) && resolved != unresolvedTool(bin) && isExecutableFile(resolved)
+}
+
+const prReviewSigningKeyFileEnv = "MANVI_PR_REVIEW_SIGNING_KEY_FILE"
+
+// loadPRReviewSigningKeyFromEnv loads an operator-managed persistent Ed25519
+// signing key for `work.review.pr` from MANVI_PR_REVIEW_SIGNING_KEY_FILE when
+// set. Fails closed on relative paths, loose file permissions, malformed keys,
+// or the reserved ephemeral key ID.
+func loadPRReviewSigningKeyFromEnv() (string, ed25519.PrivateKey, error) {
+	raw := strings.TrimSpace(os.Getenv(prReviewSigningKeyFileEnv))
+	if raw == "" {
+		return "", nil, nil
+	}
+	if !filepath.IsAbs(raw) || strings.ContainsRune(raw, '\x00') {
+		return "", nil, fmt.Errorf("%s needs an absolute path to a mode-restricted Ed25519 signing key file", prReviewSigningKeyFileEnv)
+	}
+	keyID, privKey, err := dc.LoadSigningKey(filepath.Clean(raw))
+	if err != nil {
+		return "", nil, fmt.Errorf("load %s: %w", prReviewSigningKeyFileEnv, err)
+	}
+	if strings.TrimSpace(keyID) == "manvi-pr-review-ephemeral" {
+		return "", nil, fmt.Errorf("%s: key_id %q is reserved for ephemeral keys", prReviewSigningKeyFileEnv, keyID)
+	}
+	return keyID, privKey, nil
 }
