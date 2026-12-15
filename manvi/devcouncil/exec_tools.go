@@ -107,7 +107,19 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 
 	start := time.Now()
 	outText, exitCode, timedOut, runErr, offloaded := r.tryForgeOffload(cmdCtx, args.Command)
+	var leaseNotes []string
 	if !offloaded {
+		// Acquire a PID-bound Mac host build lease outside containedShellArgv
+		// (never inside the Seatbelt/bwrap sandbox) when the broker is active.
+		releaseLease, leaseNote, leaseErr := r.acquireMacLease(cmdCtx, args.Command, "adhoc", "manvi:exec")
+		if leaseErr != nil {
+			return tools.Errorf("acquiring Mac build lease: %v", leaseErr)
+		}
+		if leaseNote != "" {
+			leaseNotes = append(leaseNotes, leaseNote)
+		}
+		defer releaseLease()
+
 		// Containment is built after the gate and before anything runs, and an
 		// argv that could not be contained is never run uncontained.
 		wrapped, err := r.containedShellArgv(cmdCtx, args.Command)
@@ -117,7 +129,7 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 		defer func() { _ = wrapped.Close() }()
 
 		start = time.Now()
-		outText, exitCode, timedOut, runErr = runArgv(cmdCtx, r.deps.Root, wrapped.Argv, wrapped.ExtraFiles...)
+		outText, exitCode, timedOut, runErr = r.runContainedArgv(cmdCtx, r.deps.Root, wrapped.Argv, wrapped.ExtraFiles...)
 	}
 	elapsed := time.Since(start)
 
@@ -130,6 +142,7 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 	if between != nil {
 		res = between.withViolation(res)
 	}
+	res.Degraded = append(res.Degraded, leaseNotes...)
 	res.Degraded = append(res.Degraded, run.notes...)
 	return res
 }
@@ -181,8 +194,16 @@ func runShell(ctx context.Context, dir, command string) (string, int, bool, erro
 // runArgv is runShell for an argv the caller has already built, which is how a
 // contained command reaches the one child-process owner.
 func runArgv(ctx context.Context, dir string, argv []string, extraFiles ...*os.File) (string, int, bool, error) {
+	return runArgvWithEnv(ctx, dir, sanitizedEnv(dir), argv, extraFiles...)
+}
+
+func (r *Registry) runContainedArgv(ctx context.Context, dir string, argv []string, extraFiles ...*os.File) (string, int, bool, error) {
+	return runArgvWithEnv(ctx, dir, sanitizedEnvFor(dir, r.macLeaseBrokerActive()), argv, extraFiles...)
+}
+
+func runArgvWithEnv(ctx context.Context, dir string, env, argv []string, extraFiles ...*os.File) (string, int, bool, error) {
 	res := runProc(ctx, procSpec{
-		argv: argv, dir: dir, env: sanitizedEnv(dir),
+		argv: argv, dir: dir, env: env,
 		extraFiles:  extraFiles,
 		stdoutLimit: 1024 * 1024, combined: true,
 	})
@@ -221,39 +242,51 @@ func runArgv(ctx context.Context, dir string, argv []string, extraFiles ...*os.F
 // hook directories (.git/hooks, .husky, .githooks) and fsmonitor programs
 // cannot execute code outside the command gate.
 func sanitizedEnv(dir string) []string {
+	return sanitizedEnvFor(dir, macLeaseBrokerEnvActive())
+}
+
+func sanitizedEnvFor(dir string, hostBrokerActive bool) []string {
 	env := make([]string, 0, len(childEnvAllowlist)+6)
 	pathIdx := -1
 	for _, name := range childEnvAllowlist {
+		if hostBrokerActive && (name == "WAYLODE_LEASE_BIN" || name == "GITPULSE_LEASE_BIN") {
+			continue
+		}
 		if value, ok := os.LookupEnv(name); ok {
 			if name == "PATH" {
+				if hostBrokerActive {
+					value = stripLeaseShimDirsFromPATH(value, os.Getenv("WAYLODE_LEASE_BIN"), os.Getenv("GITPULSE_LEASE_BIN"))
+				}
 				pathIdx = len(env)
 			}
 			env = append(env, name+"="+value)
 		}
 	}
 	// Preserve Waylode's lease-shim directory ahead of raw toolchain binaries on
-	// PATH so Manvi inherits lease-shim routing without Forge client dependencies.
-	// Only that one directory is added, and only when it is one the operator's
-	// environment could name honestly; see leaseShimDir.
-	if leaseBin := leaseShimDir(dir); leaseBin != "" {
-		if pathIdx >= 0 {
-			curPath := strings.TrimPrefix(env[pathIdx], "PATH=")
-			found := false
-			for _, p := range filepath.SplitList(curPath) {
-				if p == leaseBin {
-					found = true
-					break
+	// PATH only when the Mac host lease broker is NOT active (legacy fallback).
+	// When the host broker is active, leases are coordinated on the host outside
+	// containment, so child PATH never carries WAYLODE_LEASE_BIN.
+	if !hostBrokerActive {
+		if leaseBin := leaseShimDir(dir); leaseBin != "" {
+			if pathIdx >= 0 {
+				curPath := strings.TrimPrefix(env[pathIdx], "PATH=")
+				found := false
+				for _, p := range filepath.SplitList(curPath) {
+					if p == leaseBin {
+						found = true
+						break
+					}
 				}
-			}
-			if !found {
-				if curPath == "" {
-					env[pathIdx] = "PATH=" + leaseBin
-				} else {
-					env[pathIdx] = "PATH=" + leaseBin + string(os.PathListSeparator) + curPath
+				if !found {
+					if curPath == "" {
+						env[pathIdx] = "PATH=" + leaseBin
+					} else {
+						env[pathIdx] = "PATH=" + leaseBin + string(os.PathListSeparator) + curPath
+					}
 				}
+			} else {
+				env = append(env, "PATH="+leaseBin)
 			}
-		} else {
-			env = append(env, "PATH="+leaseBin)
 		}
 	}
 	// PWD is the shell's own idea of where it is; leaving the operator's would

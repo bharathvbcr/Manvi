@@ -502,14 +502,28 @@ func (r *Registry) runVerifyCommand(ctx context.Context, command string, report 
 	cmdCtx, cancel := context.WithTimeout(ctx, verifyCommandTimeout)
 	defer cancel()
 
+	// Acquire a PID-bound Mac host build lease outside containedShellArgv when
+	// the broker is active, queuing verify runs at "gate" priority.
+	releaseLease, leaseNote, leaseErr := r.acquireMacLease(cmdCtx, command, "gate", "manvi:verify")
+	if leaseErr != nil {
+		report.Verdict = VerdictDegraded
+		report.Degraded = append(report.Degraded, fmt.Sprintf("acquiring Mac build lease failed (%v)", leaseErr))
+		return
+	}
+	if leaseNote != "" {
+		report.Degraded = append(report.Degraded, leaseNote)
+	}
+	defer releaseLease()
+
 	wrapped, err := r.containedShellArgv(cmdCtx, command)
 	if err != nil {
 		report.Verdict = VerdictDegraded
 		report.Degraded = append(report.Degraded, err.Error())
 		return
 	}
+	defer func() { _ = wrapped.Close() }()
 
-	out, exit, timedOut, err := runArgv(cmdCtx, r.deps.Root, wrapped.Argv, wrapped.ExtraFiles...)
+	out, exit, timedOut, err := r.runContainedArgv(cmdCtx, r.deps.Root, wrapped.Argv, wrapped.ExtraFiles...)
 	switch {
 	case timedOut:
 		report.Verdict = VerdictDegraded

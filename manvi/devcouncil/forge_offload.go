@@ -31,6 +31,8 @@ var forgeRouteEnvAllowlist = []string{
 	"FORGE_ROUTE_CACHE_FILE",
 	"FORGE_ROUTE_CACHE_TTL",
 	"FORGE_ROUTE_MEMGUARD_LOG",
+	"FORGE_MAC_LEASE_SOCK",
+	"MANVI_LEASE_SOCK",
 	"CLAUDE_CONFIG_DIR",
 }
 
@@ -79,11 +81,22 @@ func (r *Registry) resolveForgeRouteBin() string {
 }
 
 func forgeRouteEnv(dir string) []string {
-	env := sanitizedEnv(dir)
+	return forgeRouteEnvFor(dir, macLeaseBrokerEnvActive(), "")
+}
+
+func forgeRouteEnvFor(dir string, hostBrokerActive bool, brokerSock string) []string {
+	env := sanitizedEnvFor(dir, hostBrokerActive)
+	hasMacSock := false
 	for _, name := range forgeRouteEnvAllowlist {
 		if value, ok := os.LookupEnv(name); ok {
+			if name == "FORGE_MAC_LEASE_SOCK" {
+				hasMacSock = true
+			}
 			env = append(env, name+"="+value)
 		}
+	}
+	if brokerSock != "" && !hasMacSock {
+		env = append(env, "FORGE_MAC_LEASE_SOCK="+brokerSock)
 	}
 	return env
 }
@@ -104,7 +117,7 @@ func (r *Registry) tryForgeOffload(ctx context.Context, command string) (outText
 	res := runProc(ctx, procSpec{
 		argv:        []string{bin, "--no-local-fallback", "--dir", r.deps.Root, "--shell", command},
 		dir:         r.deps.Root,
-		env:         forgeRouteEnv(r.deps.Root),
+		env:         forgeRouteEnvFor(r.deps.Root, r.macLeaseBrokerActive(), r.macLeaseBrokerSock()),
 		stdoutLimit: 1024 * 1024,
 		combined:    true,
 	})

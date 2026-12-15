@@ -78,6 +78,12 @@ type Deps struct {
 	// absolute and outside Root. Otherwise the command runs locally under
 	// containment.
 	ForgeRouteBin string
+	// LeaseBrokerSock overrides the Unix socket path of the Mac host build-slot
+	// lease broker (speaking forge-sched's internal/lease v1 protocol). When
+	// empty, Manvi checks MANVI_LEASE_SOCK then FORGE_MAC_LEASE_SOCK. When
+	// active, execCommand and runVerifyCommand acquire PID-bound leases outside
+	// containedShellArgv and stop prepending WAYLODE_LEASE_BIN to child PATH.
+	LeaseBrokerSock string
 	Store         *store.Client
 	Gate          *gate.Gate
 	// Root is the repository the tools read and write inside.
