@@ -503,10 +503,9 @@ func (a *Adapter) canServeStaleLocked(now time.Time) bool {
 // verified listing within the bounded stale-while-error window during brief
 // server restarts.
 func (a *Adapter) discover(ctx context.Context) (map[string]struct{}, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-
+	// A fresh cached listing (or a stale one served through an error backoff)
+	// costs no I/O, so it is answered whatever the caller's context; only a
+	// network fetch is refused to a cancelled caller.
 	a.mu.Lock()
 	now := a.now()
 	if a.lastErr == nil && a.served != nil && now.Sub(a.fetched) < a.cfg.DiscoveryTTL {
@@ -521,6 +520,10 @@ func (a *Adapter) discover(ctx context.Context) (map[string]struct{}, error) {
 			return served, nil
 		}
 		err := a.lastErr
+		a.mu.Unlock()
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		a.mu.Unlock()
 		return nil, err
 	}

@@ -306,3 +306,70 @@ func TestProbeRuntimeContextCancelledDoesNotClearCachedTimestamps(t *testing.T) 
 		t.Fatalf("/props calls = %d, want %d (cached)", propsCalls.Load(), beforeProps)
 	}
 }
+
+// TestCancelledCallerStillGetsFreshCachedAnswers: the turn context now reaches
+// Capability and the text-only tool history check, and a turn that was just
+// cancelled still records what it learned on the way out (output-cap
+// truncation, overflow thresholds). A fresh cached answer costs no I/O, so a
+// cancelled caller must get it rather than "not served" or "unknown".
+func TestCancelledCallerStillGetsFreshCachedAnswers(t *testing.T) {
+	const model = "completion-only"
+	var hung atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hung.Load() {
+			select {
+			case <-r.Context().Done():
+			case <-time.After(5 * time.Second):
+			}
+			return
+		}
+		switch r.URL.Path {
+		case "/v1/models":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"id": model}}})
+		case "/api/show":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"model_info":   map[string]any{"qwen.context_length": 32768},
+				"capabilities": []string{"completion"},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	now := time.Now()
+	a := New(Config{
+		BaseURL:          srv.URL + "/v1",
+		SupportsTools:    true,
+		DiscoveryTTL:     60 * time.Second,
+		DiscoveryTimeout: 5 * time.Second,
+	}, noCredential)
+	a.now = func() time.Time { return now }
+
+	warm, ok := llm.CapabilityFor(context.Background(), a, model)
+	if !ok || warm.ContextWindow != 32768 {
+		t.Fatalf("warm CapabilityFor = (%+v, %v), want window 32768", warm, ok)
+	}
+	if !llm.RequiresTextOnlyToolHistory(context.Background(), a, model) {
+		t.Fatal("warm RequiresTextOnlyToolHistory = false, want true")
+	}
+
+	// Still inside DiscoveryTTL; the server now hangs, so any answer below
+	// can only have come from the cache.
+	hung.Store(true)
+	now = now.Add(10 * time.Second)
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	start := time.Now()
+	got, ok := llm.CapabilityFor(cancelled, a, model)
+	if !ok || got.ContextWindow != 32768 {
+		t.Fatalf("cached CapabilityFor(cancelled) = (%+v, %v), want the cached window 32768", got, ok)
+	}
+	if !llm.RequiresTextOnlyToolHistory(cancelled, a, model) {
+		t.Fatal("cached RequiresTextOnlyToolHistory(cancelled) = false, want the cached true")
+	}
+	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+		t.Fatalf("cached answers for a cancelled caller took %s, want no I/O", elapsed)
+	}
+}

@@ -803,14 +803,17 @@ type dimFlight struct {
 // question — what is this server serving right now — and a model pulled or
 // restarted changes both together.
 func (a *Adapter) dimensionsFor(ctx context.Context, model string) Dimensions {
-	if ctx.Err() != nil {
-		return a.unprobedDimensions()
-	}
-
+	// A fresh cached answer costs no I/O, so it is served whatever the
+	// caller's context: a cancelled turn still needs the right answer for
+	// what it records on the way out. Only a probe is refused to it.
 	a.dimMu.Lock()
 	if entry, ok := a.dims[model]; ok && a.now().Sub(entry.at) < entry.ttl(a.cfg.DiscoveryTTL) {
 		a.dimMu.Unlock()
 		return entry.dims
+	}
+	if ctx.Err() != nil {
+		a.dimMu.Unlock()
+		return a.unprobedDimensions()
 	}
 	// Holding the lock across the probe would serialise every caller behind one
 	// network round trip, but releasing it unguarded lets a cold fan-out issue
