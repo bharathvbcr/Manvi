@@ -363,6 +363,20 @@ done
 gate_go_test_json manvi "$GO_TEST_JSON" -timeout 20m -coverpkg=./... -coverprofile="$GO_COVER_PROFILE" -covermode=set ./... \
   || fail "go test"
 
+# hosttelemetry/ is a Go module of its own, so ./... from manvi/ never reaches
+# it: manvi builds the proxy's copy of the commit manvi/go.mod pins, and
+# check-release.mjs holds this tree byte-identical to that commit. Its tests
+# run here, with the race detector (it needs cgo, and the module has no cgo of
+# its own), and it is vetted for every OS it has a sampler for plus Windows,
+# where it has none.
+step "Go — hosttelemetry module"
+(cd hosttelemetry && go vet ./...) || fail "go vet in hosttelemetry"
+for goos in darwin linux windows; do
+  (cd hosttelemetry && GOOS="$goos" go vet ./...) || fail "go vet for GOOS=$goos in hosttelemetry"
+done
+(cd hosttelemetry && CGO_ENABLED=1 go test -race -count=1 ./...) || fail "go test -race in hosttelemetry"
+printf '    covered: hosttelemetry vet (host, darwin, linux, windows) and its tests under the race detector\n'
+
 # A package whose tests all skip still prints "ok". Count what actually ran in
 # the packages that cross the process boundary, so a silent skip cannot pass.
 # The race detector needs cgo, which the default gate deliberately turns off:
@@ -1500,6 +1514,26 @@ if ! diff -q <(MANVI_HARNESS_INIT_ENABLED=false "$logo_bin" logo --svg) assets/m
   fail "assets/manvi-mark.svg differs from \`manvi logo --svg\` — regenerate it"
 fi
 printf '    covered: assets/manvi-mark.svg is byte-identical to the generator\n'
+
+step "Serve wire — live NDJSON smoke against compiled manvi"
+if have node; then
+  node --test scripts/smoke-serve-wire.test.mjs || fail "wire smoke unit tests failed (scripts/smoke-serve-wire.test.mjs)"
+  smoke_dir="$(mktemp -d)"
+  smoke_bin="$smoke_dir/manvi"
+  if ! (cd manvi && CGO_ENABLED=0 go build -ldflags "-X main.stampedVersion=wire-smoke" -o "$smoke_bin" ./cmd/manvi); then
+    rm -rf "$smoke_dir"
+    fail "building manvi for live NDJSON wire smoke"
+  fi
+  wire_status=0
+  node scripts/smoke-serve-wire.mjs "$smoke_bin" || wire_status=$?
+  rm -rf "$smoke_dir"
+  if (( wire_status != 0 )); then
+    fail "live NDJSON wire smoke failed against compiled manvi (scripts/smoke-serve-wire.mjs)"
+  fi
+  printf '    covered: scripts/smoke-serve-wire.mjs verified all ops.always operations and error envelopes against compiled manvi\n'
+else
+  notcovered "node is not installed — live NDJSON wire smoke did not run"
+fi
 
 step "Consumers — Jarvis builds and vets against this checkout"
 # workflow, workflow/catalog, computer, llm/budget and the session privacy API

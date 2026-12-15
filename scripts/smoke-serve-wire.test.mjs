@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 
-import { runSmoke } from "./smoke-serve-wire.mjs";
+import { ALWAYS_OPS, runSmoke } from "./smoke-serve-wire.mjs";
 
 function makeFakeServeBinary(jsBody) {
   const dir = mkdtempSync(path.join(tmpdir(), "fake-manvi-serve-"));
@@ -53,7 +53,7 @@ test("smoke-serve-wire fails when an always op returns an unexpected error code"
           ok: true,
           result: {
             protocol: 1,
-            ops: ["capability.probe","chat.forget","chat.prepare","chat.settle","hello","local.scan","policy.check.command","policy.check.file"],
+            ops: ${JSON.stringify(ALWAYS_OPS)},
             posture: "host",
             op_limits: {},
           },
@@ -69,6 +69,45 @@ test("smoke-serve-wire fails when an always op returns an unexpected error code"
   `);
   try {
     await assert.rejects(() => runSmoke(bin), /unexpected hello mismatch error code: E_INTERNAL/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("smoke-serve-wire fails if non-hello request succeeds while protocol mismatch should be latched", async () => {
+  const { dir, bin } = makeFakeServeBinary(`
+    rl.on("line", (line) => {
+      const req = JSON.parse(line);
+      if (req.op === "hello" && req.params && req.params.protocol === 1) {
+        process.stdout.write(JSON.stringify({
+          id: req.id,
+          ok: true,
+          result: {
+            protocol: 1,
+            ops: ${JSON.stringify(ALWAYS_OPS)},
+            posture: "host",
+            op_limits: {},
+          },
+        }) + "\\n");
+        return;
+      }
+      if (req.op === "hello") {
+        process.stdout.write(JSON.stringify({
+          id: req.id,
+          ok: false,
+          error: { code: "E_BAD_REQUEST", message: "protocol mismatch" },
+        }) + "\\n");
+        return;
+      }
+      process.stdout.write(JSON.stringify({
+        id: req.id,
+        ok: true,
+        result: { action: "allow", rule: "none", severity: "none" },
+      }) + "\\n");
+    });
+  `);
+  try {
+    await assert.rejects(() => runSmoke(bin), /non-hello request must fail while protocol mismatch is latched/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

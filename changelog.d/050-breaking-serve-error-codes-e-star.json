@@ -1,0 +1,16 @@
+{
+  "kind": "breaking",
+  "consumers": [
+    "waylode",
+    "jarvis",
+    "vani",
+    "serve"
+  ],
+  "summary": "`manvi serve` no longer puts lowercase workbench store codes on the wire: every Go-owned workbench, verification, board, enhancement and budget-envelope refusal now answers with the canonical uppercase `E_*` code (with explicit retryability: only `E_BUSY` and `E_UNAVAILABLE` are retryable), and a store code outside the table answers `E_INTERNAL` instead of passing through. There is no alias field. The deprecated, off-by-default dc-store CRUD passthrough (`WorkbenchModule.LegacyCRUDProxy`) keeps the raw dc-store codes for protocol 1. Protocol stays 1; `contracts/serve.ops.schema.json` documents the codes. Wire fixtures (`manvi/serve/testdata/wire`) and `scripts/smoke-serve-wire.mjs` now pin them. Waylode accepts both spellings since GitPulse PR #1912; Jarvis and Vani do not branch on these codes.",
+  "migration_steps": [
+    "Hosts that branch on `error.code` from `work.*` operations: match the new codes. Old → new: `invalid_input` → `E_BAD_REQUEST`, `busy` → `E_BUSY`, `closed` → `E_CLOSED`, `not_found` → `E_NOT_FOUND`, `request_conflict` → `E_REQUEST_CONFLICT`, `revision_conflict` → `E_REVISION_CONFLICT`, `unavailable` → `E_UNAVAILABLE`, `unreadable_remainder` → `E_UNREADABLE_REMAINDER`, `budget_exceeded` → `E_BUDGET_EXCEEDED`, `budget_refused` → `E_BUDGET_REFUSED`, `store_error` → `E_STORE_ERROR`; any other store code → `E_INTERNAL`.",
+    "Hosts that read `retryable` keep doing so: it is set from the same table (`E_BUSY` and `E_UNAVAILABLE` true, the rest false).",
+    "Hosts still calling the legacy dc-store CRUD passthrough see unchanged raw codes until that passthrough is removed."
+  ],
+  "pr": 479
+}

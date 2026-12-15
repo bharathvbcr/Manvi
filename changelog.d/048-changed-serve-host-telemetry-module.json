@@ -1,0 +1,10 @@
+{
+  "kind": "changed",
+  "consumers": [
+    "cli",
+    "serve",
+    "waylode"
+  ],
+  "summary": "The serve host resource steward now reads its sensors through the in-tree `github.com/bharathvbcr/Manvi/hosttelemetry` Go module (one snapshot type and tier policy shared with memguard and forge-route), samples the macOS memory pressure level (2 elevated, 4 severe), and uses a memguard-published host snapshot when one is trustworthy: a regular file owned by this user and writable by no one else, stamped no later than now and no more than 10 s ago, and not already observed. Free disk space is always the steward's own measurement. `manvi serve` gains `--host-resource-*` flags and `MANVI_HOST_RESOURCE_*` variables for the state file, disk path, poll interval, snapshot age and thresholds; invalid values are refused at startup, and the 3-sample enter and 5-sample exit runs are floors an operator may only raise. memguard's own admission gate (warning pressure or hot swap refuses new managed runs with retryable `E_BUSY`) is unchanged and still runs beside the steward's.",
+  "pr": 474
+}
