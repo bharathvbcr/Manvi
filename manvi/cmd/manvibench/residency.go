@@ -106,7 +106,7 @@ func CheckLocalResidencyForRuntime(
 			return "", "", fmt.Errorf("ollama server at %s is not reachable (/api/ps): %w", baseURL, err)
 		}
 		if version == "" {
-			if v, ok := queryOllamaVersion(ctx, baseURL); ok {
+			if v, ok := probeOllamaVersion(ctx, baseURL); ok {
 				version = v
 			}
 		}
@@ -200,7 +200,7 @@ func detectLocalRuntime(ctx context.Context, baseURL string) (local.Runtime, str
 	// If /v1/models returned an empty list or 404 (e.g. Ollama with no models
 	// pulled, LM Studio native-only, or an Ollama /api/ps-only mock), probe the
 	// runtime-native endpoints before failing.
-	if v, ok := queryOllamaVersion(probeCtx, baseURL); ok {
+	if v, ok := probeOllamaVersion(probeCtx, baseURL); ok {
 		return local.RuntimeOllama, v, nil
 	}
 	if _, psErr := queryOllamaResidentModels(probeCtx, baseURL); psErr == nil {
@@ -330,7 +330,7 @@ func httpGetBounded(ctx context.Context, rawURL string) ([]byte, error) {
 	return io.ReadAll(io.LimitReader(resp.Body, maxLocalProbeBytes))
 }
 
-func queryOllamaVersion(ctx context.Context, baseURL string) (string, bool) {
+func probeOllamaVersion(ctx context.Context, baseURL string) (string, bool) {
 	raw, err := httpGetBounded(ctx, nativeRootURL(baseURL)+"/api/version")
 	if err != nil {
 		return "", false
