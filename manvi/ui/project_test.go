@@ -537,4 +537,3 @@ func TestProjectStreamRetriedNotice(t *testing.T) {
 		t.Fatalf("corrupt StreamRetried projected to %#v, want single KindError", got)
 	}
 }
-
