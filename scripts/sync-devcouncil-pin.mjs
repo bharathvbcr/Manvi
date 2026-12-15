@@ -20,6 +20,19 @@ const DEVCOUNCIL_REPO = "https://github.com/bharathvbcr/DevCouncil";
 const TAG_RE = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 const SHA40_RE = /^[0-9a-f]{40}$/;
 const SHA64_RE = /^[0-9a-f]{64}$/;
+export const REQUIRED_ANALYSIS_BINARIES = Object.freeze([
+  "devmap",
+  "dcstore",
+  "dcverify",
+  "dcgrep",
+  "dcredact",
+]);
+export const REQUIRED_COMPANION_BINARIES = Object.freeze([
+  "dcstore",
+  "dcverify",
+  "dcgrep",
+  "dcredact",
+]);
 
 /**
  * Validate release-compat.json structure and archive/installer digests.
@@ -48,6 +61,22 @@ export function validateCompatManifest(manifest, expectedTag) {
     typeof manifest.schemas.dc_store.workbench_schema !== "number"
   ) {
     throw new Error("manifest is missing schemas.dc_store version numbers");
+  }
+  if (!Array.isArray(manifest.analysis_binaries)) {
+    throw new Error("manifest is missing analysis_binaries array");
+  }
+  for (const bin of REQUIRED_ANALYSIS_BINARIES) {
+    if (!manifest.analysis_binaries.includes(bin)) {
+      throw new Error(`manifest analysis_binaries is missing required binary: ${bin}`);
+    }
+  }
+  if (!Array.isArray(manifest.companion_binaries)) {
+    throw new Error("manifest is missing companion_binaries array");
+  }
+  for (const bin of REQUIRED_COMPANION_BINARIES) {
+    if (!manifest.companion_binaries.includes(bin)) {
+      throw new Error(`manifest companion_binaries is missing required binary: ${bin}`);
+    }
   }
   if (!Array.isArray(manifest.installers) || !manifest.installers.some((i) => i?.name === "devmap-cli-installer.sh")) {
     throw new Error("manifest does not list devmap-cli-installer.sh");
@@ -100,7 +129,23 @@ export function applyPinSync({ root = DEFAULT_ROOT, manifest, dryRun = false }) 
   if (!tagVarRe.test(installText)) {
     throw new Error(`could not locate DEVCOUNCIL_RELEASE_TAG in ${installRel}`);
   }
-  const nextInstallText = installText.replace(tagVarRe, `$1${manifest.tag}$3`);
+  const dcStoreVarRe = /^(DEVCOUNCIL_EXPECTED_DC_STORE_SCHEMA=")([^"]*)(")$/m;
+  if (!dcStoreVarRe.test(installText)) {
+    throw new Error(`could not locate DEVCOUNCIL_EXPECTED_DC_STORE_SCHEMA in ${installRel}`);
+  }
+  const workbenchVarRe = /^(DEVCOUNCIL_EXPECTED_WORKBENCH_SCHEMA=")([^"]*)(")$/m;
+  if (!workbenchVarRe.test(installText)) {
+    throw new Error(`could not locate DEVCOUNCIL_EXPECTED_WORKBENCH_SCHEMA in ${installRel}`);
+  }
+  let nextInstallText = installText.replace(tagVarRe, `$1${manifest.tag}$3`);
+  nextInstallText = nextInstallText.replace(
+    dcStoreVarRe,
+    `$1${manifest.schemas.dc_store.schema_version}$3`,
+  );
+  nextInstallText = nextInstallText.replace(
+    workbenchVarRe,
+    `$1${manifest.schemas.dc_store.workbench_schema}$3`,
+  );
   if (nextInstallText !== installText) {
     if (!dryRun) writeFileSync(installPath, nextInstallText, "utf8");
     updated.push(installRel);
