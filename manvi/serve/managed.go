@@ -137,6 +137,21 @@ func (r *ManagedRunner) SetMemguardClient(c *MemguardClient) {
 	}
 }
 
+// memguardAdmission refuses a new managed run with a retryable E_BUSY while an
+// attached memguard reports warning or critical pressure or hot swap. It runs
+// beside HostResourceSteward's severe-tier gate, not instead of it: warning
+// pressure and swap_hot are an immediate refusal here, while the steward only
+// reaches severe after its hysteresis.
+func (r *ManagedRunner) memguardAdmission() *Error {
+	r.mu.Lock()
+	mg := r.memguard
+	r.mu.Unlock()
+	if mg == nil {
+		return nil
+	}
+	return mg.AdmissionError()
+}
+
 func (r *ManagedRunner) memguardRegister(jobID string, pgid int) {
 	if pgid <= 0 {
 		return
@@ -1154,6 +1169,9 @@ func (r *ManagedRunner) run(ctx context.Context, id string) (managedRun, json.Ra
 // native host must inspect the returned PID's OS creation identity, then call
 // Activate. Merely reading a run or its status never starts a model turn.
 func (r *ManagedRunner) Prepare(ctx context.Context, raw json.RawMessage) (ManagedPrepared, error) {
+	if e := r.memguardAdmission(); e != nil {
+		return ManagedPrepared{}, e
+	}
 	fields, err := decodeWireObject(raw, 8192)
 	if err != nil {
 		return ManagedPrepared{}, err

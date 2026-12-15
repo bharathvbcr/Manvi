@@ -243,7 +243,7 @@ func waitUntil(t *testing.T, cond func() bool, msg string) {
 	t.Fatal(msg)
 }
 
-func TestMemguardClientTracksPressureWithoutSeparateLevel2Gate(t *testing.T) {
+func TestMemguardClientPausesAdmissionOnWarningAndSwap(t *testing.T) {
 	srv := startMockMemguardServer(t)
 	root := t.TempDir()
 	st := newFakeMemguardStore("run-admit", root)
@@ -258,39 +258,41 @@ func TestMemguardClientTracksPressureWithoutSeparateLevel2Gate(t *testing.T) {
 
 	prepReq := json.RawMessage(`{"id":"run-admit","request_id":"req-1","expected_revision":1}`)
 
-	// 1. MemguardClient observes warning pressure and hot swap via IPC for observability,
-	// without enforcing a separate level-2 admission gate (consolidated into HostResourceSteward).
+	// 1. Warning pressure pauses new runs with a retryable E_BUSY error.
 	srv.send(t, `{"type":"pressure","level":2,"swap_hot":false}`)
 	waitUntil(t, func() bool {
 		lvl, _, _ := client.PressureState()
 		return lvl == 2
 	}, "client did not observe warning pressure")
 
+	_, err := runner.Prepare(context.Background(), prepReq)
+	var se *Error
+	if !errors.As(err, &se) || se.Code != ErrBusy || !se.Retryable {
+		t.Fatalf("want retryable E_BUSY under warning pressure, got %v", err)
+	}
+
+	// 2. Normal pressure but hot swap still pauses new runs.
 	srv.send(t, `{"type":"pressure","level":1,"swap_hot":true,"swap_frac":0.82,"swap_frac_limit":0.75}`)
 	waitUntil(t, func() bool {
 		lvl, hot, _ := client.PressureState()
 		return lvl == 1 && hot
 	}, "client did not observe swap_hot")
 
-	// 2. HostResourceSteward owns admission gating: severe tier pauses launches with E_BUSY.
-	steward := NewHostResourceSteward(HostResourceConfig{SkipInitialSample: true})
-	runner.SetResourceSteward(steward)
-	for range 3 {
-		steward.Observe(severeMemSample())
-	}
-	_, err := runner.Prepare(context.Background(), prepReq)
-	var se *Error
-	if !errors.As(err, &se) || se.Code != ErrBusy || !se.Retryable {
-		t.Fatalf("want retryable E_BUSY from HostResourceSteward under severe pressure, got %v", err)
+	_, err = runner.Prepare(context.Background(), prepReq)
+	if !errors.As(err, &se) || se.Code != ErrBusy || !se.Retryable || !strings.Contains(se.Message, "swap") {
+		t.Fatalf("want retryable E_BUSY naming swap under hot swap, got %v", err)
 	}
 
-	// 3. Once HostResourceSteward clears (5 calm samples), admission resumes.
-	for range 5 {
-		steward.Observe(calmSample())
-	}
+	// 3. Pressure and swap return to normal: admission resumes.
+	srv.send(t, `{"type":"pressure","level":1,"swap_hot":false}`)
+	waitUntil(t, func() bool {
+		lvl, hot, _ := client.PressureState()
+		return lvl == 1 && !hot
+	}, "client did not observe pressure recovery")
+
 	prepared, err := runner.Prepare(context.Background(), prepReq)
 	if err != nil {
-		t.Fatalf("Prepare failed after steward cleared: %v", err)
+		t.Fatalf("Prepare failed after pressure cleared: %v", err)
 	}
 	if prepared.ID != "run-admit" || prepared.PID != 123 {
 		t.Fatalf("unexpected prepared result: %+v", prepared)
@@ -376,8 +378,8 @@ func TestMemguardPreTerminateCancelsCleanlyWithoutHoldingCheckout(t *testing.T) 
 
 func TestMemguardClientUnreachableDoesNotBlockManagedRunner(t *testing.T) {
 	client := NewMemguardClient(filepath.Join(t.TempDir(), "does-not-exist.sock"), nil)
-	if client.Connected() {
-		t.Fatal("unreachable client should not report connected")
+	if err := client.AdmissionError(); err != nil {
+		t.Fatalf("disconnected client should not block admission, got %v", err)
 	}
 	done := make(chan struct{})
 	go func() {
