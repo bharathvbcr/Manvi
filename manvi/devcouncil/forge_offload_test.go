@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -275,13 +276,23 @@ exit 0
 		t.Fatalf("tryForgeOffload leaked ANTHROPIC_API_KEY: %q", out)
 	}
 
-	// Verify local fallback env clamps GOMAXPROCS, CARGO_BUILD_JOBS, and MAKEFLAGS on elevated/severe tiers.
-	env := reg.localExecEnv(dir)
+	// The local env under elevated pressure caps cargo, go and make
+	// parallelism, says so, and never sets GOMAXPROCS.
+	env, note := reg.localExecEnv(dir)
 	joined := "\n" + strings.Join(env, "\n") + "\n"
-	for _, want := range []string{"GOMAXPROCS=2", "CARGO_BUILD_JOBS=2", "MAKEFLAGS=-j2"} {
+	for _, want := range []string{"CARGO_BUILD_JOBS=2", "MAKEFLAGS=-j2"} {
 		if !strings.Contains(joined, "\n"+want+"\n") {
 			t.Errorf("localExecEnv missing %s under elevated pressure; env=%v", want, env)
 		}
+	}
+	if !strings.Contains(joined, "-p=2") {
+		t.Errorf("localExecEnv did not put -p=2 in GOFLAGS; env=%v", env)
+	}
+	if strings.Contains(joined, "\nGOMAXPROCS=") {
+		t.Errorf("localExecEnv set GOMAXPROCS, which changes the runtime of the tests it runs; env=%v", env)
+	}
+	if !strings.Contains(note, "capped build parallelism at 2") {
+		t.Errorf("clamp note = %q, want it to say what was capped", note)
 	}
 	if strings.Contains(joined, "ANTHROPIC_API_KEY=") {
 		t.Errorf("localExecEnv leaked ANTHROPIC_API_KEY")
@@ -302,11 +313,85 @@ exit 0
 			},
 		},
 	}
-	clearJoined := "\n" + strings.Join(clearReg.localExecEnv(dir), "\n") + "\n"
+	clearEnv, clearNote := clearReg.localExecEnv(dir)
+	clearJoined := "\n" + strings.Join(clearEnv, "\n") + "\n"
 	for _, unexpected := range []string{"GOMAXPROCS=", "CARGO_BUILD_JOBS=", "MAKEFLAGS="} {
 		if strings.Contains(clearJoined, "\n"+unexpected) {
 			t.Errorf("localExecEnv unexpectedly set %s under clear pressure", unexpected)
 		}
+	}
+	if clearNote != "" {
+		t.Errorf("clear pressure produced a clamp note %q", clearNote)
+	}
+}
+
+// The clamp only ever lowers: an operator's lower CARGO_BUILD_JOBS or GOFLAGS
+// -p survives, a higher one is cut to the limit with the rest of GOFLAGS kept,
+// and MAKEFLAGS is written only when there is none.
+func TestClampBuildParallelismNeverRaisesOperatorValues(t *testing.T) {
+	get := func(env []string, name string) (string, bool) {
+		for i := len(env) - 1; i >= 0; i-- {
+			if k, v, ok := strings.Cut(env[i], "="); ok && k == name {
+				return v, true
+			}
+		}
+		return "", false
+	}
+
+	lower := []string{"CARGO_BUILD_JOBS=1", "GOFLAGS=-mod=mod -p=1", "MAKEFLAGS=-j8 -k"}
+	env, changed := clampBuildParallelism(slices.Clone(lower), 2)
+	if len(changed) != 0 || !slices.Equal(env, lower) {
+		t.Fatalf("lower operator values were changed: env=%v changed=%v", env, changed)
+	}
+
+	higher := []string{"CARGO_BUILD_JOBS=16", "GOFLAGS=-p=8 -mod=mod"}
+	env, changed = clampBuildParallelism(slices.Clone(higher), 2)
+	if v, _ := get(env, "CARGO_BUILD_JOBS"); v != "2" {
+		t.Fatalf("CARGO_BUILD_JOBS = %q, want 2", v)
+	}
+	if v, _ := get(env, "GOFLAGS"); v != "-p=2 -mod=mod" {
+		t.Fatalf("GOFLAGS = %q, want -p=2 with -mod=mod kept", v)
+	}
+	if v, _ := get(env, "MAKEFLAGS"); v != "-j2" {
+		t.Fatalf("MAKEFLAGS = %q, want -j2 when unset", v)
+	}
+	if len(changed) != 3 {
+		t.Fatalf("changed = %v, want three entries", changed)
+	}
+
+	env, _ = clampBuildParallelism(nil, 3)
+	for name, want := range map[string]string{"CARGO_BUILD_JOBS": "3", "GOFLAGS": "-p=3", "MAKEFLAGS": "-j3"} {
+		if v, ok := get(env, name); !ok || v != want {
+			t.Fatalf("%s = %q (set=%v), want %q", name, v, ok, want)
+		}
+	}
+	if _, ok := get(env, "GOMAXPROCS"); ok {
+		t.Fatal("clamp set GOMAXPROCS")
+	}
+}
+
+// The operator's verification command runs under the same capped environment
+// as devcouncil_exec_command, and the cap is reported as degraded.
+func TestRunVerifyCommandIsClampedUnderPressureAndSaysSo(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell command requires unix")
+	}
+	dir := t.TempDir()
+	reg := &Registry{deps: Deps{
+		Root: dir,
+		PressureSnapshot: func() (PressureSnapshot, bool) {
+			return PressureSnapshot{Version: PressureSnapshotSchemaVersion, Tier: "severe", PressureLevel: 4, RecommendedMaxParallel: 1}, true
+		},
+	}}
+	report := PathReport{Verdict: VerdictPassed}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	reg.runVerifyCommand(ctx, `test "$CARGO_BUILD_JOBS" = 1 && test "$MAKEFLAGS" = -j1 && test -z "$GOMAXPROCS" && case " $GOFLAGS " in *" -p=1 "*) exit 0;; esac; exit 3`, &report)
+	if len(report.Findings) != 0 {
+		t.Fatalf("verification command did not see the capped environment: %v", report.Findings)
+	}
+	if !slices.ContainsFunc(report.Degraded, func(s string) bool { return strings.Contains(s, "capped build parallelism at 1") }) {
+		t.Fatalf("Degraded = %v, want the clamp named", report.Degraded)
 	}
 }
 
