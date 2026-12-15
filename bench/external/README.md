@@ -44,8 +44,8 @@ PYTHONPATH="$PWD" tb run \
   --output-path /tmp/tb-manvi
 
 # Local OpenAI-compatible endpoint (e.g. vLLM / Ollama / llama.cpp)
-export MANVI_PROVIDER=local
-export MANVI_LOCAL_BASE_URL="http://127.0.0.1:8000/v1"
+export MANVI_LLM_PROVIDER_DEFAULT=local
+export MANVI_LLM_LOCAL_BASE_URL="http://127.0.0.1:8000/v1"
 PYTHONPATH="$PWD" tb run \
   --dataset-name terminal-bench-core \
   --dataset-version 0.1.1 \

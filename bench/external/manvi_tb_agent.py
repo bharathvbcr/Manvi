@@ -52,6 +52,20 @@ MANVI_EXIT_CODES: Dict[int, Tuple[str, str]] = {
     11: ("unknown_agent_error", "verify_not_run"),
 }
 
+# The settings `manvi` actually reads for routing, as documented in
+# docs/CLI_AND_CONFIGURATION.md (llm.provider.default, llm.local.base_url,
+# llm.local.model, max_steps; MANVI_MODEL is read directly). The adapter used to
+# set MANVI_PROVIDER and MANVI_LOCAL_BASE_URL, which manvi never reads: a run
+# asked to use a local endpoint silently went to the default provider while its
+# trajectory recorded the local routing.
+ENV_PROVIDER = "MANVI_LLM_PROVIDER_DEFAULT"
+ENV_LOCAL_BASE_URL = "MANVI_LLM_LOCAL_BASE_URL"
+ENV_LOCAL_MODEL = "MANVI_LLM_LOCAL_MODEL"
+ENV_MODEL = "MANVI_MODEL"
+ENV_MAX_STEPS = "MANVI_MAX_STEPS"
+ROUTING_ENV = (ENV_PROVIDER, ENV_MODEL, ENV_LOCAL_BASE_URL, ENV_LOCAL_MODEL,
+               ENV_MAX_STEPS)
+
 # Environment variable names that may carry secrets and must never be recorded
 # into trajectory or metadata artifacts.
 _SECRET_ENV_PATTERNS = ("KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL", "AUTH")
@@ -320,16 +334,12 @@ class ManviTerminalBenchAgent(_TBBaseAgent):
         workdir: Optional[str] = None,
         **kwargs: Any,
     ) -> None:
-        self.model_name = model_name or os.environ.get("MANVI_MODEL") or ""
+        self.model_name = model_name or os.environ.get(ENV_MODEL) or ""
         self.manvi_bin = manvi_bin or os.environ.get("MANVI_BIN") or "manvi"
         self.max_steps = int(max_steps)
         self.timeout_s = int(timeout_s)
-        self.provider = provider or os.environ.get("MANVI_PROVIDER")
-        self.api_base = (
-            api_base
-            or os.environ.get("MANVI_LOCAL_BASE_URL")
-            or os.environ.get("OPENAI_BASE_URL")
-        )
+        self.provider = provider or os.environ.get(ENV_PROVIDER)
+        self.api_base = api_base or os.environ.get(ENV_LOCAL_BASE_URL)
         self.extra_args = list(extra_args or [])
         self.env_overrides = dict(env_overrides or {})
         self.workdir = workdir
@@ -345,21 +355,20 @@ class ManviTerminalBenchAgent(_TBBaseAgent):
     def build_env(self, base_env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
         """Build child environment supporting cloud and local OpenAI-compatible endpoints."""
         env = dict(os.environ if base_env is None else base_env)
-        env["MANVI_MAX_STEPS"] = str(self.max_steps)
+        env[ENV_MAX_STEPS] = str(self.max_steps)
 
         if self.provider:
-            env["MANVI_PROVIDER"] = self.provider
+            env[ENV_PROVIDER] = self.provider
 
         if self.api_base:
-            env["MANVI_LOCAL_BASE_URL"] = self.api_base
-            env["OPENAI_BASE_URL"] = self.api_base
+            env[ENV_LOCAL_BASE_URL] = self.api_base
             if not self.provider:
-                env["MANVI_PROVIDER"] = "local"
+                env[ENV_PROVIDER] = "local"
 
         if self.model_name:
-            env["MANVI_MODEL"] = self.model_name
-            if env.get("MANVI_PROVIDER") == "local" or self.api_base:
-                env["MANVI_LOCAL_MODEL"] = self.model_name
+            env[ENV_MODEL] = self.model_name
+            if env.get(ENV_PROVIDER) == "local" or self.api_base:
+                env[ENV_LOCAL_MODEL] = self.model_name
 
         for k, v in self.env_overrides.items():
             if v is not None:
@@ -389,8 +398,7 @@ class ManviTerminalBenchAgent(_TBBaseAgent):
         """Execute `manvi run --json` inside a Terminal-Bench container session."""
         cmd_str = " ".join(shlex.quote(arg) for arg in self.build_command())
         env_exports = []
-        for k in ("MANVI_PROVIDER", "MANVI_MODEL", "MANVI_LOCAL_BASE_URL",
-                  "MANVI_LOCAL_MODEL", "OPENAI_BASE_URL", "MANVI_MAX_STEPS"):
+        for k in ROUTING_ENV:
             if k in env and env[k]:
                 env_exports.append(f"{k}={shlex.quote(env[k])}")
         prefix = (" ".join(env_exports) + " ") if env_exports else ""
@@ -790,7 +798,8 @@ def main() -> None:
     ap.add_argument("--model", default="smoke-mock-model",
                     help="model identifier to stamp and pass to manvi")
     ap.add_argument("--provider", default="",
-                    help="optional MANVI_PROVIDER override (e.g. cloud, local)")
+                    help="optional provider override, written to "
+                         "MANVI_LLM_PROVIDER_DEFAULT (e.g. anthropic, local)")
     ap.add_argument("--api-base", default="",
                     help="optional OpenAI-compatible local endpoint URL")
     ap.add_argument("--repeats", type=int, default=1,

@@ -6,6 +6,7 @@ Stdlib only; no network, no Docker, no GPU required.
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -236,23 +237,34 @@ local_agent = ManviTerminalBenchAgent(
     timeout_s=120,
 )
 local_env = local_agent.build_env({"PATH": "/usr/bin", "OPENAI_API_KEY": "sk-secret-value"})
-check("local OpenAI-compatible endpoint sets MANVI_LOCAL_BASE_URL and provider=local",
-      local_env.get("MANVI_LOCAL_BASE_URL") == "http://127.0.0.1:8000/v1"
-      and local_env.get("OPENAI_BASE_URL") == "http://127.0.0.1:8000/v1"
-      and local_env.get("MANVI_PROVIDER") == "local"
-      and local_env.get("MANVI_LOCAL_MODEL") == "qwen3.8:27b")
+check("local OpenAI-compatible endpoint sets MANVI_LLM_LOCAL_BASE_URL and provider=local",
+      local_env.get("MANVI_LLM_LOCAL_BASE_URL") == "http://127.0.0.1:8000/v1"
+      and local_env.get("MANVI_LLM_PROVIDER_DEFAULT") == "local"
+      and local_env.get("MANVI_LLM_LOCAL_MODEL") == "qwen3.8:27b")
+
+# The adapter routes manvi through environment variables, so a name manvi does
+# not read is a run that silently goes to the default provider while the
+# trajectory records the requested routing. Every MANVI_ name it writes must be
+# one docs/CLI_AND_CONFIGURATION.md documents (that file is the documented set
+# of variables manvi reads, enforced by the Go env-doc ratchet).
+_cli_doc = (Path(HERE).parent / "docs" / "CLI_AND_CONFIGURATION.md").read_text(encoding="utf-8")
+_documented_env = set(re.findall(r"`(MANVI_[A-Z0-9_]+)`", _cli_doc))
+_written_env = {k for k in local_env if k.startswith("MANVI_")}
+check("every MANVI_ variable the adapter writes is one manvi documents and reads",
+      bool(_documented_env) and _written_env <= _documented_env,
+      str(sorted(_written_env - _documented_env)))
 
 cloud_agent = ManviTerminalBenchAgent(
     model_name="anthropic/claude-sonnet-4-20250514",
-    provider="cloud",
+    provider="anthropic",
     max_steps=50,
     timeout_s=300,
 )
 cloud_env = cloud_agent.build_env({"PATH": "/usr/bin", "ANTHROPIC_API_KEY": "sk-ant-secret"})
-check("cloud endpoint sets MANVI_PROVIDER=cloud and MANVI_MODEL",
-      cloud_env.get("MANVI_PROVIDER") == "cloud"
+check("cloud provider sets MANVI_LLM_PROVIDER_DEFAULT and MANVI_MODEL",
+      cloud_env.get("MANVI_LLM_PROVIDER_DEFAULT") == "anthropic"
       and cloud_env.get("MANVI_MODEL") == "anthropic/claude-sonnet-4-20250514"
-      and "MANVI_LOCAL_BASE_URL" not in cloud_env)
+      and "MANVI_LLM_LOCAL_BASE_URL" not in cloud_env)
 
 
 class _FakeSession:
