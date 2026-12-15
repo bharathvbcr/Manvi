@@ -8,6 +8,7 @@ import (
 	json "encoding/json/v2"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
 )
@@ -15,12 +16,26 @@ import (
 // PRReviewAttestationSchema names the layout of PRReviewAttestation.
 const PRReviewAttestationSchema = "manvi.pr_review_attestation/v1"
 
+// PRReviewEphemeralKeyID is the key_id assigned when PRReviewModule has no
+// configured signing key and generates an ephemeral per-process Ed25519 keypair.
+const PRReviewEphemeralKeyID = "manvi-pr-review-ephemeral"
+
+// PRReviewAttestationVerifyOptions configures optional overrides for
+// VerifyPRReviewAttestationWithOptions.
+type PRReviewAttestationVerifyOptions struct {
+	// AllowEphemeralKey permits attestations signed with PRReviewEphemeralKeyID
+	// ("manvi-pr-review-ephemeral"). Intended only for local development and
+	// tests; production hosts should verify against a pinned out-of-band key.
+	AllowEphemeralKey bool
+}
+
 // PRReviewAttestation is the review's signed word on what the signed record
-// does not carry: DevCouncil's gate result, the verdict, and what the
-// reviewers were not shown. dc.ReviewRecord is DevCouncil's schema and has no
-// field for them, so without this a host could change the verdict or the gate
-// outcome in transit and nothing would tell. It is bound to the record by the
-// record's own signature and signed with the same key.
+// does not carry: DevCouncil's gate result, the verdict, the egress redaction
+// layer, and what the reviewers were not shown. dc.ReviewRecord is DevCouncil's
+// schema and has no field for them, so without this a host could change the
+// verdict, redaction metadata, or the gate outcome in transit and nothing would
+// tell. It is bound to the record by the record's own signature and signed with
+// the same key.
 type PRReviewAttestation struct {
 	Schema string `json:"schema"`
 	// RecordSignature is review_record.signature, so this attestation speaks
@@ -48,8 +63,12 @@ type PRReviewAttestation struct {
 	// incremental review off as a full one.
 	IncrementalFromSHA string   `json:"incremental_from_sha"`
 	FilesSkipped       []string `json:"files_skipped"`
-	KeyID              string   `json:"key_id"`
-	Signature          string   `json:"signature"`
+	// Redaction names the egress redaction layer ("dcredact" or "builtin")
+	// applied to every outbound reviewer request. Signed with the rest of the
+	// attestation so a relay cannot strip or misrepresent redaction coverage.
+	Redaction string `json:"redaction,omitempty" contract:"enum=dcredact|builtin"`
+	KeyID     string `json:"key_id"`
+	Signature string `json:"signature"`
 }
 
 // prGateDigest is the SHA-256 of a gate report's canonical encoding.
@@ -84,18 +103,37 @@ func signPRReviewAttestation(a *PRReviewAttestation, keyID string, key ed25519.P
 }
 
 // VerifyPRReviewAttestation checks a's signature against pub, that it speaks
-// for the record whose signature is recordSignature, and that gate is the
-// report it attests to. A host posting a review checks this before trusting
-// the verdict or the gate outcome.
+// for the record whose signature is recordSignature, that gate is the report it
+// attests to, that a valid egress redaction layer is signed, and that the key
+// is not the fallback ephemeral key (manvi-pr-review-ephemeral). A host posting
+// a review checks this before trusting the verdict or the gate outcome.
 //
 // pub must be a key the host already trusts, pinned out of band: the
 // signing_public_key in the same reply proves nothing against whoever could
 // rewrite that reply, and a module with no configured key signs with an
 // ephemeral one (key id manvi-pr-review-ephemeral) that nothing outside the
-// process can vouch for.
+// process can vouch for. Local development or test callers that explicitly want
+// to verify an ephemeral key may use VerifyPRReviewAttestationWithOptions with
+// AllowEphemeralKey: true.
 func VerifyPRReviewAttestation(a PRReviewAttestation, recordSignature string, gate prgate.Report, pub ed25519.PublicKey) error {
+	return VerifyPRReviewAttestationWithOptions(a, recordSignature, gate, pub, PRReviewAttestationVerifyOptions{})
+}
+
+// VerifyPRReviewAttestationWithOptions verifies a like VerifyPRReviewAttestation
+// while allowing explicit opt-in overrides such as AllowEphemeralKey for local
+// tests.
+func VerifyPRReviewAttestationWithOptions(a PRReviewAttestation, recordSignature string, gate prgate.Report, pub ed25519.PublicKey, opts PRReviewAttestationVerifyOptions) error {
 	if a.Schema != PRReviewAttestationSchema {
 		return fmt.Errorf("attestation schema %q is not %q", a.Schema, PRReviewAttestationSchema)
+	}
+	if strings.TrimSpace(a.KeyID) == "" {
+		return errors.New("attestation has no key_id")
+	}
+	if a.KeyID == PRReviewEphemeralKeyID && !opts.AllowEphemeralKey {
+		return fmt.Errorf("attestation signed with ephemeral key %q is rejected by default; configure a pinned signing key", a.KeyID)
+	}
+	if a.Redaction != "dcredact" && a.Redaction != "builtin" {
+		return fmt.Errorf("attestation redaction layer %q is missing or unsupported", a.Redaction)
 	}
 	if len(pub) != ed25519.PublicKeySize {
 		return errors.New("no ed25519 public key to verify the attestation with")

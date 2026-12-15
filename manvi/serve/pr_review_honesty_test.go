@@ -17,6 +17,7 @@ func moduleAnswering(t *testing.T, stop func(int) string, reply func(int) string
 		NewBedrock: func() llm.Provider {
 			return fakeBedrockProvider(srv)
 		},
+		AllowBuiltinRedaction: true,
 	}, noGateRigor: true}
 }
 
@@ -24,6 +25,9 @@ func moduleAnswering(t *testing.T, stop func(int) string, reply func(int) string
 func reviewOutcome(t *testing.T, mod *PRReviewModule, params PRReviewParams) PRReviewResult {
 	t.Helper()
 	params.BudgetEnvelope = PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000}
+	if params.EgressConsent == nil {
+		params.EgressConsent = &PRReviewEgressConsent{Approved: true}
+	}
 	raw, err := json.Marshal(params)
 	if err != nil {
 		t.Fatal(err)

@@ -11,7 +11,13 @@ import (
 // Before, neither was signed: a host could rewrite either in transit.
 func TestPRReviewAttestationVerifiesAndCatchesTampering(t *testing.T) {
 	root, base, _, head := makeTestGitRepo(t)
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	mod, _ := reviewModuleWith(t, nil)
+	mod.Deps.SigningKeyID = "pinned-test-key"
+	mod.Deps.SigningKey = priv
 	res := runReview(t, mod, PRReviewParams{CheckoutPath: root, BaseSHA: base, HeadSHA: head, Repository: "o/r", PullNumber: 7})
 	if res.Attestation == nil || res.PRGate == nil || res.Verdict == nil {
 		t.Fatalf("attestation=%v gate=%v verdict=%v", res.Attestation, res.PRGate, res.Verdict)
@@ -20,12 +26,14 @@ func TestPRReviewAttestationVerifiesAndCatchesTampering(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pub := ed25519.PublicKey(raw)
+	if !pub.Equal(ed25519.PublicKey(raw)) {
+		t.Fatalf("signing_public_key does not match configured pinned key")
+	}
 	a, gate, recSig := *res.Attestation, *res.PRGate, res.ReviewRecord.Signature
 	if err := VerifyPRReviewAttestation(a, recSig, gate, pub); err != nil {
 		t.Fatalf("an untouched attestation does not verify: %v", err)
 	}
-	if a.Verdict.Recommendation != res.Verdict.Recommendation || a.PRGateOutcome != gate.Outcome || a.MergeBaseSHA != gate.MergeBaseSHA {
+	if a.Verdict.Recommendation != res.Verdict.Recommendation || a.PRGateOutcome != gate.Outcome || a.MergeBaseSHA != gate.MergeBaseSHA || a.Redaction != res.Redaction {
 		t.Fatalf("attestation does not carry what the result says: %+v", a)
 	}
 
@@ -48,5 +56,82 @@ func TestPRReviewAttestationVerifiesAndCatchesTampering(t *testing.T) {
 	other, _, _ := ed25519.GenerateKey(nil)
 	if err := VerifyPRReviewAttestation(a, recSig, gate, other); err == nil {
 		t.Fatal("the attestation verified under another key")
+	}
+}
+
+// PRReviewAttestation must sign the egress redaction layer and reject tampered
+// or missing Redaction values. It must also reject the fallback ephemeral key
+// (manvi-pr-review-ephemeral) by default unless the caller explicitly opts in
+// via VerifyPRReviewAttestationWithOptions.
+func TestPRReviewAttestationCoversRedactionAndRejectsEphemeralByDefault(t *testing.T) {
+	root, base, _, head := makeTestGitRepo(t)
+
+	// 1. Pinned key: Redaction is signed and tampering with it fails verification.
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pinnedMod, _ := reviewModuleWith(t, nil)
+	pinnedMod.Deps.SigningKeyID = "org-pinned-key-1"
+	pinnedMod.Deps.SigningKey = priv
+	res := runReview(t, pinnedMod, PRReviewParams{CheckoutPath: root, BaseSHA: base, HeadSHA: head})
+	if res.Attestation == nil || res.PRGate == nil {
+		t.Fatalf("expected attestation and pr_gate")
+	}
+	a, gate, recSig := *res.Attestation, *res.PRGate, res.ReviewRecord.Signature
+	if a.Redaction != res.Redaction || (a.Redaction != "dcredact" && a.Redaction != "builtin") {
+		t.Fatalf("attestation.Redaction = %q (result %q), want dcredact or builtin", a.Redaction, res.Redaction)
+	}
+	if err := VerifyPRReviewAttestation(a, recSig, gate, pub); err != nil {
+		t.Fatalf("pinned attestation failed verification: %v", err)
+	}
+
+	flipped := a
+	if flipped.Redaction == "builtin" {
+		flipped.Redaction = "dcredact"
+	} else {
+		flipped.Redaction = "builtin"
+	}
+	if err := VerifyPRReviewAttestation(flipped, recSig, gate, pub); err == nil {
+		t.Fatal("tampered attestation.Redaction (flipped layer) verified")
+	}
+
+	cleared := a
+	cleared.Redaction = ""
+	if err := VerifyPRReviewAttestation(cleared, recSig, gate, pub); err == nil {
+		t.Fatal("tampered attestation.Redaction (empty) verified")
+	}
+
+	bogus := a
+	bogus.Redaction = "none"
+	if err := VerifyPRReviewAttestation(bogus, recSig, gate, pub); err == nil {
+		t.Fatal("tampered attestation.Redaction (unsupported value) verified")
+	}
+
+	// 2. Ephemeral key: rejected by default, accepted only with explicit opt-in.
+	ephemeralMod, _ := reviewModuleWith(t, nil)
+	ephRes := runReview(t, ephemeralMod, PRReviewParams{CheckoutPath: root, BaseSHA: base, HeadSHA: head})
+	ephPubRaw, err := base64.StdEncoding.DecodeString(ephRes.SigningPublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ephPub := ed25519.PublicKey(ephPubRaw)
+	ephA, ephGate, ephSig := *ephRes.Attestation, *ephRes.PRGate, ephRes.ReviewRecord.Signature
+	if ephA.KeyID != PRReviewEphemeralKeyID {
+		t.Fatalf("ephemeral attestation KeyID = %q, want %q", ephA.KeyID, PRReviewEphemeralKeyID)
+	}
+	if err := VerifyPRReviewAttestation(ephA, ephSig, ephGate, ephPub); err == nil {
+		t.Fatal("ephemeral attestation verified by default; expected rejection")
+	}
+	if err := VerifyPRReviewAttestationWithOptions(ephA, ephSig, ephGate, ephPub, PRReviewAttestationVerifyOptions{AllowEphemeralKey: true}); err != nil {
+		t.Fatalf("ephemeral attestation failed with AllowEphemeralKey=true: %v", err)
+	}
+	ephTampered := ephA
+	ephTampered.Redaction = "dcredact"
+	if ephA.Redaction == "dcredact" {
+		ephTampered.Redaction = "builtin"
+	}
+	if err := VerifyPRReviewAttestationWithOptions(ephTampered, ephSig, ephGate, ephPub, PRReviewAttestationVerifyOptions{AllowEphemeralKey: true}); err == nil {
+		t.Fatal("tampered Redaction on ephemeral attestation verified even with AllowEphemeralKey=true")
 	}
 }

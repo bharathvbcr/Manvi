@@ -4027,6 +4027,23 @@
             }
           }
         },
+        "egress_consent": {
+          "type": "object",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "fields": {
+            "approved": {
+              "type": "boolean",
+              "required": true
+            },
+            "provider": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            }
+          }
+        },
         "head_sha": {
           "type": "string",
           "required": true
@@ -4204,6 +4221,15 @@
             "record_signature": {
               "type": "string",
               "required": true
+            },
+            "redaction": {
+              "type": "string",
+              "required": false,
+              "omitempty": true,
+              "enum": [
+                "dcredact",
+                "builtin"
+              ]
             },
             "repository": {
               "type": "string",
