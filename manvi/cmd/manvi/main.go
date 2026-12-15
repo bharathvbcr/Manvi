@@ -356,7 +356,22 @@ func run(out, notes io.Writer, args []string) error {
 	// answered here, before any of them runs, from their lines in the usage text.
 	if len(args) > 1 && helpRequested(args[1:]) {
 		switch args[0] {
-		case "run", "reflect", "serve", "acp", "use", "global", "flags", "sandbox":
+		case "run", "reflect", "serve", "use", "global":
+		case "acp", "sandbox", "flags":
+			// Their parsers own the full help text, but those parsers run after
+			// configuration loading; help must not depend on it, so the same text
+			// is printed here, before any config or repository work.
+			switch args[0] {
+			case "acp":
+				_, err := fmt.Fprint(out, acpUsage)
+				return err
+			case "sandbox":
+				_, err := fmt.Fprint(out, sandboxUsage)
+				return err
+			default:
+				_, err := fmt.Fprint(out, "usage:\n"+clidocs.FormatCommandUsage("flags"))
+				return err
+			}
 		case "tools":
 			// Its stdout is parsed by hosts, so anything but --json is refused
 			// with nothing written (TestAdvB25ToolsRefusesLookAlikeAndFormVariants);

@@ -259,6 +259,29 @@ func TestACPHelpOutputsFullUsageIncludingPermissionMode(t *testing.T) {
 	}
 }
 
+// A command whose parser owns its help text must still answer -h/--help before
+// configuration loading: a retired env var that fails config boot is exactly
+// when an operator reaches for help.
+func TestParserOwnedHelpWorksWithoutConfigLoading(t *testing.T) {
+	t.Setenv("MANVI_LLM_PROVIDER_LOCAL_ENABLED", "1") // retired env var that fails config boot
+	want := map[string]string{
+		"flags":   "manvi flags set KEY VALUE",
+		"acp":     acpUsage,
+		"sandbox": sandboxUsage,
+	}
+	for cmd, marker := range want {
+		for _, flag := range []string{"--help", "-h"} {
+			var out, notes bytes.Buffer
+			if st := exitStatus(&out, &notes, []string{cmd, flag}); st != 0 {
+				t.Fatalf("manvi %s %s exited %d (stdout=%q stderr=%q)", cmd, flag, st, out.String(), notes.String())
+			}
+			if !strings.Contains(out.String(), marker) {
+				t.Errorf("manvi %s %s = %q, want it to contain %q", cmd, flag, out.String(), marker)
+			}
+		}
+	}
+}
+
 func TestVersionHelpWorksWithoutConfigLoading(t *testing.T) {
 	t.Setenv("MANVI_LLM_PROVIDER_LOCAL_ENABLED", "1") // retired env var that fails config boot
 	for _, cmd := range []string{"version", "--version"} {
