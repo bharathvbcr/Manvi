@@ -496,12 +496,9 @@ func TestBwrapWorkspaceIsolationLive(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skipf("live bwrap test skipped on non-linux OS %s", runtime.GOOS)
 	}
-	if _, err := os.Stat(BwrapPath); err != nil {
-		t.Skipf("live bwrap test skipped: %s unavailable: %v", BwrapPath, err)
-	}
 	probeCtx, cancelProbe := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancelProbe()
-	if err := exec.CommandContext(probeCtx, BwrapPath, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--", "true").Run(); err != nil {
+	if err := ProbeLauncher(probeCtx); err != nil {
 		t.Skipf("live bwrap test skipped: user namespaces/bwrap unsupported here: %v", err)
 	}
 
@@ -1029,12 +1026,9 @@ func TestSeatbeltWorkspaceIsolationLive(t *testing.T) {
 	if runtime.GOOS != "darwin" {
 		t.Skipf("live seatbelt test skipped on non-darwin OS %s", runtime.GOOS)
 	}
-	if _, err := os.Stat(SandboxExecPath); err != nil {
-		t.Skipf("live seatbelt test skipped: %s unavailable: %v", SandboxExecPath, err)
-	}
 	probeCtx, cancelProbe := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancelProbe()
-	if err := exec.CommandContext(probeCtx, SandboxExecPath, "-p", "(version 1)(allow default)", "true").Run(); err != nil {
+	if err := ProbeLauncher(probeCtx); err != nil {
 		t.Skipf("live seatbelt test skipped: nested sandbox-exec unsupported here: %v", err)
 	}
 
