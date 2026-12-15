@@ -25,7 +25,9 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/gussetcheck"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
+	"github.com/bharathvbcr/Manvi/manvi/llm/bedrock"
 	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
+	"github.com/bharathvbcr/Manvi/manvi/llm/local"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
 )
 
@@ -110,6 +112,10 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 		}
 		memguardSocket = filepath.Clean(memguardSocket)
 	}
+	hostResourceCfg, err := parseHostResourceEnv()
+	if err != nil {
+		return err
+	}
 	// The socket flags are taken out first, so the loop below reads exactly the
 	// arguments it always has.
 	listenPath, attachPath, idleExit, args, err := takeSocketFlags(args)
@@ -172,8 +178,19 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 			}
 			memguardSocket = filepath.Clean(args[i])
 		default:
+			nextIdx, handled, herr := applyHostResourceFlag(args, i, &hostResourceCfg)
+			if herr != nil {
+				return herr
+			}
+			if handled {
+				i = nextIdx
+				continue
+			}
 			return fmt.Errorf("unknown argument %q\n\n%s", args[i], serveUsage)
 		}
+	}
+	if err := serve.ValidateHostResourceConfig(hostResourceCfg); err != nil {
+		return err
 	}
 
 	// Read through the same accessor the gate uses, so `manvi serve` and
@@ -267,6 +284,7 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 		serve.HarnessModule{Resolver: resolver},
 		&serve.PRReviewModule{
 			Deps: serve.PRReviewDeps{
+				NewProvider:         prReviewProviderFactory(reg, prReviewScrubber),
 				VerifierBinary:      toolBinary("MANVI_VERIFY_BINARY", "dcverify"),
 				RedactBinary:        redactBin,
 				CredentialsScrubber: prReviewScrubber,
@@ -420,7 +438,7 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 		}
 		modules = append(modules, serve.MaviModule{Managed: managed})
 	}
-	resourceSteward := serve.NewHostResourceSteward(serve.HostResourceConfig{})
+	resourceSteward := serve.NewHostResourceSteward(hostResourceCfg)
 	resourceSteward.Start(ctx)
 	if managed != nil {
 		managed.SetResourceSteward(resourceSteward)
@@ -723,6 +741,73 @@ func workbenchEnhancementConfiguration(ctx context.Context, notes io.Writer, reg
 		}
 	}
 	return configuration, nil
+}
+
+// prReviewProviderFactory builds the provider `work.review.pr` sends a pull
+// request to, as MANVI_PR_REVIEW_PROVIDER selects it: unset or "bedrock" is
+// Amazon Bedrock, built by the review op itself exactly as with no selection;
+// "anthropic" is the Anthropic API under the operator's key; "local" is the
+// configured local model server, which the op accepts only on loopback. The
+// harness's default provider (`manvi use`, llm.default_provider) is never
+// read here: where pull request content goes is chosen for this op alone.
+// Any other value is refused, wrapping serve.ErrPRReviewProviderNotAllowed.
+// The provider keeps whatever metering buildProvider put around it; the op
+// adds its per-review envelope inside that authority.
+func prReviewProviderFactory(reg *flags.Registry, scrubber *credentials.Scrubber) func(context.Context) (llm.Provider, string, error) {
+	return func(ctx context.Context) (llm.Provider, string, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, "", err
+		}
+		choice, err := prReviewProviderChoice(os.Getenv("MANVI_PR_REVIEW_PROVIDER"))
+		if err != nil {
+			return nil, "", err
+		}
+		var model string
+		switch choice {
+		case bedrock.Name:
+			return nil, "", nil
+		case anthropic.Name:
+			resolved, _, err := resolveModelFor(ctx, anthropic.Name, nil, reg)
+			if err != nil {
+				return nil, "", err
+			}
+			model = resolved
+			if err := checkMainTierFor(reg, anthropic.Name, model); err != nil {
+				return nil, "", err
+			}
+		case local.Name:
+			if envModel := strings.TrimSpace(os.Getenv("MANVI_MODEL")); envModel != "" {
+				model = envModel
+			} else {
+				m, _, err := reg.String(flags.LLMLocalModel)
+				if err != nil {
+					return nil, "", err
+				}
+				model = strings.TrimSpace(m)
+			}
+		}
+		credResolver := credentials.NewResolver()
+		armScrubber(scrubber, credResolver)
+		provider, err := buildProvider(ctx, choice, reg, credResolver, io.Discard, model)
+		armScrubber(scrubber, credResolver)
+		if err != nil {
+			return nil, "", err
+		}
+		return provider, model, nil
+	}
+}
+
+// prReviewProviderChoice reads MANVI_PR_REVIEW_PROVIDER's value: blank is
+// bedrock, and only bedrock, anthropic and local are accepted.
+func prReviewProviderChoice(raw string) (string, error) {
+	switch v := strings.ToLower(strings.TrimSpace(raw)); v {
+	case "", bedrock.Name:
+		return bedrock.Name, nil
+	case anthropic.Name, local.Name:
+		return v, nil
+	default:
+		return "", fmt.Errorf("MANVI_PR_REVIEW_PROVIDER=%q: %w", raw, serve.ErrPRReviewProviderNotAllowed)
+	}
 }
 
 // scanGapSource opens the verification store a repository keeps under its own

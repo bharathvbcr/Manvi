@@ -55,7 +55,7 @@ func TestEnhancementConfigurationIsNegotiatedWithoutOpeningStorageOrProviders(t 
 		}
 	}
 	for _, response := range responses[4:] {
-		if response.OK || response.Error == nil || response.Error.Code != "invalid_input" {
+		if response.OK || response.Error == nil || response.Error.Code != ErrBadRequest {
 			t.Fatalf("configuration accepted malformed input: %+v", response)
 		}
 	}
@@ -239,22 +239,26 @@ func TestEnhancementLifecycleUsesTheHostBoundaryAndPreservesTaskEvidence(t *test
 func TestWorkbenchHostErrorSetsRetryableByStoreCode(t *testing.T) {
 	cases := []struct {
 		code      string
+		wantCode  string
 		retryable bool
 	}{
-		{"busy", true},
-		{"unavailable", true},
-		{"invalid_input", false},
-		{"not_found", false},
-		{"revision_conflict", false},
-		{"request_conflict", false},
-		{"closed", false},
-		{"unreadable_remainder", false},
-		{"unknown_code", false},
+		{"busy", ErrBusy, true},
+		{"unavailable", ErrUnavailable, true},
+		{"invalid_input", ErrBadRequest, false},
+		{"not_found", ErrNotFound, false},
+		{"revision_conflict", ErrRevisionConflict, false},
+		{"request_conflict", ErrRequestConflict, false},
+		{"closed", ErrClosed, false},
+		{"unreadable_remainder", ErrUnreadableRemainder, false},
+		{"budget_exceeded", ErrBudgetExceeded, false},
+		{"budget_refused", ErrBudgetRefused, false},
+		{"store_error", ErrStoreError, false},
+		{"unknown_code", ErrInternal, false},
 	}
 	for _, tc := range cases {
 		got := workbenchHostError("workbench", &store.WorkbenchError{Code: tc.code, Message: "detail"})
-		if got.Code != tc.code || got.Message != "detail" || got.Retryable != tc.retryable {
-			t.Errorf("code %q: got %+v, want retryable=%v", tc.code, got, tc.retryable)
+		if got.Code != tc.wantCode || got.Message != "detail" || got.Retryable != tc.retryable {
+			t.Errorf("code %q: got %+v, want code=%q retryable=%v", tc.code, got, tc.wantCode, tc.retryable)
 		}
 	}
 

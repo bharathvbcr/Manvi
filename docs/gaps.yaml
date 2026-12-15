@@ -6,7 +6,7 @@ freshness_days: 90
 gaps:
   - id: MANVI-GAP-001
     title: "Agent settlement merge decoding and outcome reporting drop unknown settlement kinds (TestOpenB31Settle*)"
-    status: open
+    status: verified_closed
     owning_loop: agent-loop
     evidence:
       - manvi/agent/advb31settle_test.go:L15-L45
@@ -15,11 +15,7 @@ gaps:
       - TestOpenB31SettleLoopReportsUnknownKindsOnTheOutcomeAndLog
       - TestOpenB31SettleOutcomeNoticeNamesUnknownKinds
     last_verified: "2026-12-15"
-    notes: "Known-open (ft-efcfd01a): three pinned regression tests skip unconditionally until agent/loop.go settlement handling lands."
-    verify_gaps:
-      - github.com/bharathvbcr/Manvi/manvi/agent.TestOpenB31SettleMergeDecodingKeepsUnknownKinds
-      - github.com/bharathvbcr/Manvi/manvi/agent.TestOpenB31SettleLoopReportsUnknownKindsOnTheOutcomeAndLog
-      - github.com/bharathvbcr/Manvi/manvi/cmd/manvi.TestOpenB31SettleOutcomeNoticeNamesUnknownKinds
+    notes: "Resolved in commit 905911d9 (PR #495): unknown settlement block kinds are propagated through settlement, logs, and CLI notices, and the three pinned regression tests now run without skipping."
 
   - id: MANVI-GAP-002
     title: "Legacy MCP time.Duration timeout field handling awaits owner decision (TestZadvW23TimeoutDuration*)"

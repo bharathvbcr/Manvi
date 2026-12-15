@@ -597,8 +597,10 @@
     "E_BAD_ROOT",
     "E_BUDGET_EXCEEDED",
     "E_BUDGET_EXHAUSTED",
+    "E_BUDGET_REFUSED",
     "E_BUSY",
     "E_CANCELLED",
+    "E_CLOSED",
     "E_CONTINUE_LIMIT",
     "E_CONTINUE_PENDING",
     "E_CONTINUE_RATE",
@@ -611,13 +613,19 @@
     "E_HARNESS_NOT_FOUND",
     "E_HARNESS_REFUSED",
     "E_INTERNAL",
+    "E_NOT_FOUND",
     "E_NOT_SERVED",
     "E_PROVIDER_AUTH",
+    "E_REQUEST_CONFLICT",
+    "E_REVISION_CONFLICT",
     "E_RUN_ENDED",
     "E_SIGNATURE_INVALID",
+    "E_STORE_ERROR",
     "E_TOO_LARGE",
     "E_TURN_IN_FLIGHT",
-    "E_UNREACHABLE"
+    "E_UNAVAILABLE",
+    "E_UNREACHABLE",
+    "E_UNREADABLE_REMAINDER"
   ],
   "unknown_request_fields": {
     "capability.probe": "ignore",
@@ -2279,6 +2287,11 @@
           "type": "object",
           "required": true,
           "fields": {
+            "cpus": {
+              "type": "integer",
+              "required": false,
+              "omitempty": true
+            },
             "disk_free_gib": {
               "type": "number",
               "required": false,
@@ -2313,10 +2326,34 @@
                 "required": false
               }
             },
+            "phys_bytes": {
+              "type": "integer",
+              "required": false,
+              "omitempty": true,
+              "nullable": true
+            },
+            "pressure_level": {
+              "type": "integer",
+              "required": false,
+              "omitempty": true,
+              "nullable": true
+            },
             "sampled_at_unix_ms": {
               "type": "integer",
               "required": false,
               "omitempty": true
+            },
+            "swap_used_bytes": {
+              "type": "integer",
+              "required": false,
+              "omitempty": true,
+              "nullable": true
+            },
+            "swap_used_frac": {
+              "type": "number",
+              "required": false,
+              "omitempty": true,
+              "nullable": true
             },
             "swap_used_mib": {
               "type": "number",
@@ -3137,6 +3174,17 @@
       "type": "object",
       "required": false,
       "fields": {
+        "after_seq": {
+          "type": "integer",
+          "required": false,
+          "omitempty": true,
+          "nullable": true
+        },
+        "max_events": {
+          "type": "integer",
+          "required": false,
+          "omitempty": true
+        },
         "session_id": {
           "type": "string",
           "required": true
@@ -3159,6 +3207,11 @@
         },
         "cost_usd": {
           "type": "number",
+          "required": false,
+          "omitempty": true
+        },
+        "dropped_events": {
+          "type": "integer",
           "required": false,
           "omitempty": true
         },
@@ -3290,6 +3343,16 @@
         },
         "exit_error": {
           "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "has_more": {
+          "type": "boolean",
+          "required": false,
+          "omitempty": true
+        },
+        "next_seq": {
+          "type": "integer",
           "required": false,
           "omitempty": true
         },
@@ -4308,6 +4371,11 @@
             "settled_nano_usd": {
               "type": "integer",
               "required": true
+            },
+            "unpriced": {
+              "type": "boolean",
+              "required": false,
+              "omitempty": true
             }
           }
         },
@@ -5309,6 +5377,27 @@
                 "type": "string",
                 "required": false
               }
+            }
+          }
+        },
+        "provider": {
+          "type": "object",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "fields": {
+            "endpoint_class": {
+              "type": "string",
+              "required": true,
+              "enum": [
+                "aws_bedrock",
+                "anthropic_api",
+                "loopback"
+              ]
+            },
+            "name": {
+              "type": "string",
+              "required": true
             }
           }
         },

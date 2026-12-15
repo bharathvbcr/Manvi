@@ -9,27 +9,22 @@ Canonical gap inventory rendered deterministically from [`docs/gaps.yaml`](gaps.
 
 | Status | Count |
 |---|---|
-| `open` | 3 |
+| `open` | 2 |
 | `in_progress` | 0 |
 | `parked` | 4 |
-| `verified_closed` | 0 |
+| `verified_closed` | 1 |
 | **Total** | **7** |
 
 Default verification freshness window for active gaps: **90 days**.
 
-## Open (3)
+## Open (2)
 
 | ID | Title | Owning Loop | Issue | Last Verified | Evidence |
 |---|---|---|---|---|---|
-| `MANVI-GAP-001` | Agent settlement merge decoding and outcome reporting drop unknown settlement kinds (TestOpenB31Settle*) | `agent-loop` | — | `2026-12-15` | `manvi/agent/advb31settle_test.go:L15-L45`<br>`manvi/cmd/manvi/advb31settle_test.go:L13-L30`<br>`TestOpenB31SettleMergeDecodingKeepsUnknownKinds`<br>`TestOpenB31SettleLoopReportsUnknownKindsOnTheOutcomeAndLog`<br>`TestOpenB31SettleOutcomeNoticeNamesUnknownKinds` |
 | `MANVI-GAP-003` | doctor containment launcher probes and artifact-fs dangling-link diagnostics | `cli-doctor` | — | `2026-12-15` | `manvi/cmd/manvi/doctor.go:L488-L600`<br>`manvi/cmd/manvi/doctor_artifact_fs_test.go` |
 | `MANVI-GAP-004` | treefile post-merge follow-ups: QuotePath collisions, cannotConfirm ErrRefused pass-through, nlink_other wrapping, and probe/Windows coverage | `storage-hardening` | [#45](https://github.com/bharathvbcr/Manvi/issues/45) | `2026-12-15` | `manvi/internal/treefile/treefile.go`<br>`manvi/internal/treefile/probe.go`<br>`manvi/internal/treefile/nlink_other.go`<br>`manvi/internal/treefile/nlink_windows.go`<br>`manvi/internal/treefile/publish_windows_test.go` |
 
 ### Details
-
-- **`MANVI-GAP-001`** (Agent settlement merge decoding and outcome reporting drop unknown settlement kinds (TestOpenB31Settle*))
-  - Notes: Known-open (ft-efcfd01a): three pinned regression tests skip unconditionally until agent/loop.go settlement handling lands.
-  - Covered CI expected gaps: `github.com/bharathvbcr/Manvi/manvi/agent.TestOpenB31SettleMergeDecodingKeepsUnknownKinds`, `github.com/bharathvbcr/Manvi/manvi/agent.TestOpenB31SettleLoopReportsUnknownKindsOnTheOutcomeAndLog`, `github.com/bharathvbcr/Manvi/manvi/cmd/manvi.TestOpenB31SettleOutcomeNoticeNamesUnknownKinds`
 
 - **`MANVI-GAP-003`** (doctor containment launcher probes and artifact-fs dangling-link diagnostics)
   - Notes: Containment launcher availability checks and artifact-fs ancestor probing (including dangling-link UNDETERMINED handling tracked with issue #45) need follow-up coverage.
@@ -68,6 +63,13 @@ _None._
   - Notes: Expected NOT COVERED CI gates tracked in scripts/verify-expected-gaps.json until hosted runners provide seccomp bwrap fork denial, live provider credentials, or an updated dc-parity pin.
   - Covered CI expected gaps: `local — this gate makes no request. The harness reports:`, `anthropic, gemini and xai are verified against scripted servers only.`, `bench/stress_test.py: C6 fork denial — the bwrap profile has no seccomp filter, so a Linux worker can fork (the macOS sandbox-exec profile denies it)`, `dc-parity not available — cross-repo schema parity was not checked`
 
-## Verified Closed (0)
+## Verified Closed (1)
 
-_None._
+| ID | Title | Owning Loop | Issue | Last Verified | Evidence |
+|---|---|---|---|---|---|
+| `MANVI-GAP-001` | Agent settlement merge decoding and outcome reporting drop unknown settlement kinds (TestOpenB31Settle*) | `agent-loop` | — | `2026-12-15` | `manvi/agent/advb31settle_test.go:L15-L45`<br>`manvi/cmd/manvi/advb31settle_test.go:L13-L30`<br>`TestOpenB31SettleMergeDecodingKeepsUnknownKinds`<br>`TestOpenB31SettleLoopReportsUnknownKindsOnTheOutcomeAndLog`<br>`TestOpenB31SettleOutcomeNoticeNamesUnknownKinds` |
+
+### Details
+
+- **`MANVI-GAP-001`** (Agent settlement merge decoding and outcome reporting drop unknown settlement kinds (TestOpenB31Settle*))
+  - Notes: Resolved in commit 905911d9 (PR #495): unknown settlement block kinds are propagated through settlement, logs, and CLI notices, and the three pinned regression tests now run without skipping.

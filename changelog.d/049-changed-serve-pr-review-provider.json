@@ -1,0 +1,9 @@
+{
+  "kind": "changed",
+  "consumers": [
+    "serve",
+    "waylode"
+  ],
+  "summary": "`work.review.pr` can send a review to a provider other than Amazon Bedrock, strictly opt-in: `MANVI_PR_REVIEW_PROVIDER=anthropic` uses the Anthropic API under the operator's own key, and `MANVI_PR_REVIEW_PROVIDER=local` uses the configured local model server, accepted only when its base URL's host is `localhost`, in `127.0.0.0/8`, or `::1`. Unset (or `bedrock`) is Bedrock exactly as before, and `llm.default_provider` is not consulted; any other value is refused with `E_BAD_REQUEST`. Security impact: with `anthropic`, the pull request diff, DevMap context and commit messages leave the machine for api.anthropic.com under the operator's key, after DevCouncil redaction and the credentials scrubber; nothing changes for an operator who does not set the variable. The per-review `max_spend_nano_usd` envelope is enforced inside the process-wide or host-negotiated budget authority, which stays in force. A local model, which publishes no prices, is bounded by its context window (refused when the window is unknown) and reported `budget.unpriced: true` with no `review_nano_usd`, never as zero cost. The result gains optional `provider` (`name`, `endpoint_class`: `aws_bedrock`, `anthropic_api` or `loopback`) and `budget.unpriced` (protocol 1, additive).",
+  "pr": 475
+}

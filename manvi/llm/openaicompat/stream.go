@@ -280,7 +280,8 @@ func (s *stream) Next() (llm.Chunk, error) {
 			return llm.Chunk{}, s.failure
 		}
 		if chunk.Error != nil {
-			s.failure = fmt.Errorf("%s: stream error: %s", s.name, chunk.Error.Message)
+			message := formatWireError(s.name, chunk.Error)
+			s.failure = transport.StreamFailure(s.name, message, 0, retryableWireError(chunk.Error))
 			return llm.Chunk{}, s.failure
 		}
 		if chunk.Usage != nil {

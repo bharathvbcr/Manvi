@@ -254,6 +254,36 @@ def denominators_of(counts_by_rep):
     return {rep: n for rep, (_p, n) in counts_by_rep.items()}
 
 
+def metric_means_by_repeat(rows, field):
+    """Map rep -> (per_episode_mean, scored_count) for a numeric episode metric.
+
+    Operates over `usable_rows(rows)` so denominators match `pass_counts_by_repeat`.
+    Returns None when any usable row omits `field` (or has None), so callers
+    distinguish an unrecorded metric from a measured zero. Raises ValueError on
+    non-numeric, boolean, or non-finite values so corrupt measurements fail closed.
+    """
+    usable = usable_rows(rows)
+    if not usable:
+        return {}
+    by = {}
+    for r in usable:
+        if field not in r or r[field] is None:
+            return None
+        val = r[field]
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            raise ValueError(f"row {r.get('task')!r} rep {r.get('rep')!r}: "
+                             f"{field} is {val!r}, not a finite number")
+        fval = float(val)
+        if not math.isfinite(fval):
+            raise ValueError(f"row {r.get('task')!r} rep {r.get('rep')!r}: "
+                             f"{field} is non-finite ({val!r})")
+        rep = r.get("rep", 0)
+        rec = by.setdefault(rep, [0.0, 0])
+        rec[0] += fval
+        rec[1] += 1
+    return {rep: (total / n, n) for rep, (total, n) in sorted(by.items())}
+
+
 def aligned_deltas(full_by_rep, abl_by_rep):
     """Paired Δ = full - ablation on the intersection of repeat indices.
 
