@@ -9,6 +9,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -501,6 +502,7 @@ func run(out, notes io.Writer, args []string) error {
 	}
 
 	return dispatchCommand(&dispatchEnv{
+		ctx:          context.Background(), // CLI entry point originates the root context
 		out:          out,
 		notes:        notes,
 		reg:          reg,
