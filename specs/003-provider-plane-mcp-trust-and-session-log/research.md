@@ -12,7 +12,7 @@
 
 ## 2. Open work
 
-No open work item is recorded for these packages: `docs/KNOWN_GAPS.md` has no entry for `llm`, `mcp` or `session`, and `BRANCH_REPORT*.md` / `BUILD_REPORT.md` name none. Every task in `tasks.md` is therefore a shipped capability. The only uncommitted activity that touches cited files is another session's edit of `manvi/llm/local/{adapter,capability,endpoints}.go` and `manvi/mcp/plugin.go` (also present in the `fix/tui-slash-audit` worktree for the `local` files); this spec describes them as read, and they were not edited.
+No open work item is recorded for these packages: `docs/KNOWN_GAPS.md` (since archived to `docs/archive/KNOWN_GAPS.md`) had no entry for `llm`, `mcp` or `session`, and `BRANCH_REPORT*.md` / `BUILD_REPORT.md` name none. Every task in `tasks.md` is therefore a shipped capability. The only uncommitted activity that touches cited files is another session's edit of `manvi/llm/local/{adapter,capability,endpoints}.go` and `manvi/mcp/plugin.go` (also present in the `fix/tui-slash-audit` worktree for the `local` files); this spec describes them as read, and they were not edited.
 
 ## 3. Packages still uncovered by any spec
 

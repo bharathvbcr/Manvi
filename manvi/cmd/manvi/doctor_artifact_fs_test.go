@@ -110,6 +110,33 @@ func TestDoctorNeverReportsAStoreThroughALinkAsSupported(t *testing.T) {
 	}
 }
 
+// A dangling symlink at or above the artifact store anchor must be reported as
+// REFUSED, never falling back to an ancestor directory and printing supported.
+func TestDoctorRefusesDanglingSymlinkAtOrAboveArtifactAnchor(t *testing.T) {
+	base := t.TempDir()
+	dangling := filepath.Join(base, "dangling")
+	if err := os.Symlink(filepath.Join(base, "missing-target"), dangling); err != nil {
+		t.Skipf("cannot make a symlink here: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name   string
+		anchor string
+		rel    string
+	}{
+		{name: "dangling at anchor", anchor: dangling, rel: "artifacts"},
+		{name: "dangling above anchor", anchor: filepath.Join(dangling, "nested"), rel: "artifacts"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			text := reportFor(t, tc.anchor, tc.rel)
+			if !strings.Contains(text, "REFUSED:") || strings.Contains(text, "supported:") ||
+				strings.Contains(text, "UNDETERMINED") || strings.Contains(text, "does not exist yet") {
+				t.Fatalf("%s:\n%s", tc.name, text)
+			}
+		})
+	}
+}
+
 // A path-escape or containment refusal (treefile.ErrRefused) prints REFUSED
 // with the refusal reason rather than UNDETERMINED.
 func TestDoctorReportsContainmentRefusalAsRefused(t *testing.T) {

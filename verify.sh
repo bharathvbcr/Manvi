@@ -1480,6 +1480,27 @@ else
   notcovered 'node not on PATH — hardening ledger tag metadata was not checked'
 fi
 
+step "Docs — gap registry matches docs/gaps.md"
+if have node; then
+  node --test scripts/render-gaps.test.mjs scripts/gaps-sync.test.mjs || fail "gap registry unit tests failed"
+  node scripts/render-gaps.mjs --check || fail "docs/gaps.yaml or docs/gaps.md failed validation (run: node scripts/render-gaps.mjs)"
+  # A last_verified past its freshness window prints a warning above and does
+  # not fail: an untouched main must not turn red on a calendar date. The
+  # scheduled gaps-sync workflow reports the same warnings in its summary.
+  printf '    covered: docs/gaps.yaml passes schema, evidence and verify-expected-gaps coverage checks and matches docs/gaps.md (freshness is a warning)\n'
+else
+  notcovered 'node not on PATH — gap registry was not checked'
+fi
+
+step "Docs — benchmark blocks match committed artifacts"
+if have node; then
+  node --test scripts/gen-benchmark-docs.test.mjs || fail "benchmark docs generator unit tests failed"
+  node scripts/gen-benchmark-docs.mjs --check || fail "benchmark documentation blocks drifted from committed artifacts — run npm run gen:benchmark-docs"
+  printf '    covered: generated benchmark blocks in README.md and docs/COMPARISON.md match committed artifacts\n'
+else
+  notcovered 'node not on PATH — benchmark documentation drift was not checked'
+fi
+
 # GitHub's dependency graph does not read bun.lock, so Dependabot raises no
 # alert for anything under mermaid or jsdom. bun audit reads the lockfile
 # itself — no install needed — against the GitHub advisory database.
@@ -1645,6 +1666,50 @@ if command -v script >/dev/null; then
   printf '    covered: alternate screen, mouse, bracketed paste and the cursor are all restored on exit\n'
 else
   notcovered 'script(1) not available — TUI terminal restoration is unverified here'
+fi
+
+step "Sandbox — a real stdio MCP server runs under the OS sandbox"
+# The sandbox unit tests replace the wrapper through package seams, so nothing
+# else here shows that a declaration with a sandbox block actually starts and
+# answers under Seatbelt or bubblewrap. This starts the test stub as a stdio MCP
+# server under the real wrapper, lists its tools, and checks that the profile
+# refused a write into .git/hooks while allowing one into the worktree.
+# -sandbox-live turns "wrapper unavailable" from a skip into a failure, so a
+# run that could not start the wrapper is not reported as one that passed.
+case "$(uname -s)" in
+  Darwin) sandbox_wrapper=/usr/bin/sandbox-exec ;;
+  Linux) sandbox_wrapper=/usr/bin/bwrap ;;
+  *) sandbox_wrapper="" ;;
+esac
+if [[ -z "$sandbox_wrapper" ]]; then
+  notcovered "no local OS sandbox on $(uname -s) — a stdio MCP server under containment was not started"
+elif [[ ! -x "$sandbox_wrapper" ]]; then
+  notcovered "$sandbox_wrapper is not installed — a stdio MCP server under containment was not started"
+else
+  (cd manvi && go test -count=1 -run '^TestSandboxLiveStdioServer$' ./mcp/ -args -sandbox-live) \
+    || fail "a stdio MCP server under $sandbox_wrapper"
+fi
+
+step "Go - footprint and benchmark gate"
+# Guard the single-binary footprint, cold startup, peak RSS, and deterministic
+# hot-path Go benchmark allocation budgets before merge.
+fp_dir="$(mktemp -d)"
+fp_bin="$fp_dir/manvi"
+if ! (cd manvi && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.stampedVersion=verify-footprint" -o "$fp_bin" ./cmd/manvi); then
+  rm -rf "$fp_dir"
+  fail "building stripped manvi binary for footprint and benchmark gate"
+fi
+fp_status=0
+scripts/check-footprint-perf.sh --binary "$fp_bin" || fp_status=$?
+rm -rf "$fp_dir"
+if (( fp_status == 3 )); then
+  # Exit 3: nothing failed, but the budgets file holds no measured ceiling for
+  # this platform, so the checks did not run. Said as a gap, never as a pass.
+  notcovered 'footprint ceilings: none measured for this platform (scripts/footprint-budgets.env) — binary size, cold startup, peak RSS and benchmark allocs/op were not checked'
+elif (( fp_status != 0 )); then
+  fail "footprint and benchmark gate failed (scripts/check-footprint-perf.sh)"
+else
+  printf '    covered: binary size, cold startup (min of 5), peak RSS, and core hot-path Go benchmark allocs/op within the measured ceilings\n'
 fi
 
 # The benchmark is the instrument the paper's numbers come from, and it was

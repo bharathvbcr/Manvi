@@ -1,6 +1,7 @@
 package sandbox
 
 import (
+	"context"
 	"fmt"
 	"os"
 )
@@ -16,6 +17,16 @@ var seatbeltLookup = func() (string, error) {
 		return "", fmt.Errorf("sandbox: %s is not an executable file", SandboxExecPath)
 	}
 	return SandboxExecPath, nil
+}
+
+// ProbeLauncher checks /usr/bin/sandbox-exec metadata and runs a bounded live
+// probe confirming that Seatbelt execution works on this host.
+func ProbeLauncher(ctx context.Context) error {
+	path, err := seatbeltLookup()
+	if err != nil {
+		return err
+	}
+	return runLauncherProbe(ctx, path, "-p", "(version 1)(allow default)", "true")
 }
 
 func wrapWorkspace(spec WorkspaceSpec, argv []string) ([]string, error) {

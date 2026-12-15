@@ -370,3 +370,245 @@ func TestRecoverFromTextSurfacesFallbackMalformedCalls(t *testing.T) {
 		t.Error("Malformed[0].Reason is empty")
 	}
 }
+
+func TestFallbackUnterminatedFencedCallReportsMalformedAndStripsMarkup(t *testing.T) {
+	offered := []llm.ToolSchema{{Name: "write_file"}}
+	longContent := strings.Repeat("x", 400)
+	cases := []struct {
+		name     string
+		content  string
+		wantName string
+		wantText string
+	}{
+		{
+			name:     "truncated fenced json with language tag",
+			content:  "Working on it.\n```json\n{\"name\":\"write_file\",\"arguments\":{\"path\":\"a.go\",\"content\":\"pack",
+			wantName: "write_file",
+			wantText: "Working on it.",
+		},
+		{
+			name:     "truncated fenced json without language tag",
+			content:  "Starting.\n```\n{\"name\":\"write_file\",\"arguments\":{\"path\":\"a.go\",\"content\":\"pack",
+			wantName: "write_file",
+			wantText: "Starting.",
+		},
+		{
+			name:     "long truncated fenced json is bounded",
+			content:  "Writing.\n```json\n{\"name\":\"write_file\",\"arguments\":{\"path\":\"a.go\",\"content\":\"" + longContent,
+			wantName: "write_file",
+			wantText: "Writing.",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a := sseFallbackAdapter(t,
+				sseContentChunk(t, tc.content),
+				`data: {"choices":[{"finish_reason":"length"}]}`,
+				`data: [DONE]`,
+			)
+			s, err := a.Stream(t.Context(), llm.Request{Model: "m", Tools: offered})
+			if err != nil {
+				t.Fatalf("Stream: %v", err)
+			}
+			defer func() { _ = s.Close() }()
+			for {
+				if _, err := s.Next(); err != nil {
+					break
+				}
+			}
+
+			first, err := s.Response()
+			if err != nil {
+				t.Fatalf("Response: %v", err)
+			}
+			if first.StopReason != llm.StopMaxTokens {
+				t.Errorf("StopReason = %q, want %q", first.StopReason, llm.StopMaxTokens)
+			}
+			if len(first.Message.ToolCalls()) != 0 {
+				t.Fatalf("expected 0 valid calls, got %+v", first.Message.ToolCalls())
+			}
+			if len(first.Malformed) != 1 {
+				t.Fatalf("expected 1 malformed call, got %d: %+v", len(first.Malformed), first.Malformed)
+			}
+			if first.Malformed[0].ID == "" {
+				t.Error("malformed call has empty ID")
+			}
+			if first.Malformed[0].Name != tc.wantName {
+				t.Errorf("malformed Name = %q, want %q", first.Malformed[0].Name, tc.wantName)
+			}
+			if !strings.Contains(first.Malformed[0].Reason, "unterminated fenced tool call") {
+				t.Errorf("malformed Reason = %q, want mention of unterminated fenced tool call", first.Malformed[0].Reason)
+			}
+			if len(first.Malformed[0].Reason) > 256 {
+				t.Errorf("Reason was not bounded (%d bytes): %q", len(first.Malformed[0].Reason), first.Malformed[0].Reason)
+			}
+			if got := first.Message.Text(); got != tc.wantText {
+				t.Errorf("Message.Text() = %q, want %q", got, tc.wantText)
+			}
+			if strings.Contains(first.Message.Text(), "```") {
+				t.Errorf("raw fence leaked into Message.Text(): %q", first.Message.Text())
+			}
+
+			second, err := s.Response()
+			if err != nil {
+				t.Fatalf("Response (second call): %v", err)
+			}
+			if len(second.Malformed) != len(first.Malformed) || second.Message.Text() != first.Message.Text() {
+				t.Errorf("Response not idempotent between calls")
+			}
+		})
+	}
+}
+
+func TestFallbackValidFencedCallFollowedByUnterminatedFencedCall(t *testing.T) {
+	offered := []llm.ToolSchema{{Name: "read_file"}, {Name: "write_file"}}
+
+	t.Run("adjacent valid and unterminated fenced calls", func(t *testing.T) {
+		content := "Doing both.\n```json\n{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.go\"}}\n```\n```json\n{\"name\":\"write_file\",\"arguments\":{\"path\":\"b.go\",\"content\":\"cut"
+		a := sseFallbackAdapter(t,
+			sseContentChunk(t, content),
+			`data: {"choices":[{"finish_reason":"length"}]}`,
+			`data: [DONE]`,
+		)
+		resp, _ := drain(t, a, llm.Request{Model: "m", Tools: offered})
+		if resp.StopReason != llm.StopMaxTokens {
+			t.Errorf("StopReason = %q, want %q", resp.StopReason, llm.StopMaxTokens)
+		}
+		if resp.Decoding.FallbackFormat != string(FallbackFencedJSON) {
+			t.Errorf("FallbackFormat = %q, want %q", resp.Decoding.FallbackFormat, FallbackFencedJSON)
+		}
+		calls := resp.Message.ToolCalls()
+		if len(calls) != 1 || calls[0].Name != "read_file" {
+			t.Fatalf("calls = %+v, want 1 read_file call", calls)
+		}
+		if len(resp.Malformed) != 1 || resp.Malformed[0].Name != "write_file" {
+			t.Fatalf("malformed = %+v, want 1 write_file malformed call", resp.Malformed)
+		}
+		if resp.Malformed[0].ID == "" || resp.Malformed[0].ID == calls[0].ID {
+			t.Errorf("malformed ID = %q, valid call ID = %q (want distinct non-empty IDs)", resp.Malformed[0].ID, calls[0].ID)
+		}
+		if resp.Message.Text() != "Doing both." {
+			t.Errorf("Message.Text() = %q, want %q", resp.Message.Text(), "Doing both.")
+		}
+		if strings.Contains(resp.Message.Text(), "```") {
+			t.Errorf("raw fence leaked into Message.Text(): %q", resp.Message.Text())
+		}
+	})
+
+	t.Run("prose between valid fenced call and unterminated fenced call fails closed", func(t *testing.T) {
+		content := "Example:\n```json\n{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.go\"}}\n```\nAnd another example:\n```json\n{\"name\":\"write_file\",\"arguments\":{\"path\":\"b.go\",\"content\":\"cut"
+		a := sseFallbackAdapter(t,
+			sseContentChunk(t, content),
+			`data: {"choices":[{"finish_reason":"length"}]}`,
+			`data: [DONE]`,
+		)
+		resp, _ := drain(t, a, llm.Request{Model: "m", Tools: offered})
+		if len(resp.Message.ToolCalls()) != 0 {
+			t.Fatalf("expected 0 calls when prose separates fences, got %+v", resp.Message.ToolCalls())
+		}
+		if len(resp.Malformed) != 0 {
+			t.Fatalf("expected 0 malformed calls when prose separates fences, got %+v", resp.Malformed)
+		}
+		if resp.Message.Text() != content {
+			t.Errorf("text was altered: got %q, want %q", resp.Message.Text(), content)
+		}
+	})
+}
+
+func TestFallbackUnterminatedNonToolFenceLeftAsProse(t *testing.T) {
+	offered := []llm.ToolSchema{{Name: "read_file"}}
+	cases := []struct {
+		name  string
+		text  string
+		tools []llm.ToolSchema
+	}{
+		{
+			name:  "unclosed json fence with unoffered name",
+			text:  "Here is package.json:\n```json\n{\"name\":\"my-pkg\",\"version\":\"1.0",
+			tools: offered,
+		},
+		{
+			name:  "unclosed code fence without tool name",
+			text:  "Code snippet:\n```go\nfunc main() {\n\tfmt.Println(\"hi",
+			tools: offered,
+		},
+		{
+			name:  "unclosed offered tool fence in chat-only mode",
+			text:  "Example:\n```json\n{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.go",
+			tools: nil,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a := sseFallbackAdapter(t,
+				sseContentChunk(t, tc.text),
+				`data: {"choices":[{"finish_reason":"length"}]}`,
+				`data: [DONE]`,
+			)
+			resp, _ := drain(t, a, llm.Request{Model: "m", Tools: tc.tools})
+			if len(resp.Message.ToolCalls()) != 0 {
+				t.Fatalf("unexpected calls: %+v", resp.Message.ToolCalls())
+			}
+			if len(resp.Malformed) != 0 {
+				t.Fatalf("unexpected malformed calls: %+v", resp.Malformed)
+			}
+			if resp.Message.Text() != tc.text {
+				t.Errorf("text was altered: got %q, want %q", resp.Message.Text(), tc.text)
+			}
+		})
+	}
+}
+
+func TestFallbackSkipsJSONRepairUnderStopMaxTokens(t *testing.T) {
+	offered := []llm.ToolSchema{{Name: "read_file"}}
+	cases := []struct {
+		name    string
+		content string
+	}{
+		{
+			name:    "trailing comma in tagged call",
+			content: `<tool_call>{"name":"read_file","arguments":{"path":"a.go",}}</tool_call>`,
+		},
+		{
+			name:    "stringified arguments in tagged call",
+			content: `<tool_call>{"name":"read_file","arguments":"{\"path\":\"a.go\"}"}</tool_call>`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name+" under length cap", func(t *testing.T) {
+			a := sseFallbackAdapter(t,
+				sseContentChunk(t, tc.content),
+				`data: {"choices":[{"finish_reason":"length"}]}`,
+				`data: [DONE]`,
+			)
+			resp, _ := drain(t, a, llm.Request{Model: "m", Tools: offered})
+			if len(resp.Message.ToolCalls()) != 0 {
+				t.Fatalf("expected 0 valid calls when repair is skipped under StopMaxTokens, got %+v", resp.Message.ToolCalls())
+			}
+			if len(resp.Malformed) != 1 {
+				t.Fatalf("expected 1 malformed call, got %d: %+v", len(resp.Malformed), resp.Malformed)
+			}
+			if resp.Malformed[0].Name != "read_file" {
+				t.Errorf("Malformed[0].Name = %q, want %q", resp.Malformed[0].Name, "read_file")
+			}
+		})
+
+		t.Run(tc.name+" under usage output cap with stop finish_reason", func(t *testing.T) {
+			a := sseFallbackAdapter(t,
+				sseContentChunk(t, tc.content),
+				`data: {"choices":[{"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":64}}`,
+				`data: [DONE]`,
+			)
+			resp, _ := drain(t, a, llm.Request{Model: "m", Tools: offered, MaxTokens: 64})
+			if len(resp.Message.ToolCalls()) != 0 {
+				t.Fatalf("expected 0 valid calls when usage hits MaxTokens, got %+v", resp.Message.ToolCalls())
+			}
+			if len(resp.Malformed) != 1 {
+				t.Fatalf("expected 1 malformed call, got %d: %+v", len(resp.Malformed), resp.Malformed)
+			}
+		})
+	}
+}

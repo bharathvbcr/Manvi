@@ -234,8 +234,9 @@ abrupt removals during a minor upgrade:
 
 **Explicit exception — fail-closed safety tombstones.** Where keeping a retired
 name active would create a silent security or verification bypass (such as
-GAP-19 in [`docs/KNOWN_GAPS.md`](docs/KNOWN_GAPS.md), where honoring
-`MANVI_TEST_ALLOW_SKIP` would silently leave test seams uncovered), the old
+the retired `MANVI_TEST_ALLOW_SKIP` tombstone — historically GAP-19 — where
+honoring the old name would silently leave test seams uncovered; live gaps are
+tracked in [`docs/gaps.md`](docs/gaps.md)), the old
 name is **not** honored for a deprecation window. Instead, it must fail closed
 as an explicit tombstone that refuses execution and names its replacement.
 
