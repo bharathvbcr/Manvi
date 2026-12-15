@@ -50,10 +50,10 @@ if [ "$cmd" = "health" ]; then
 fi
 diff_input=$(cat)
 if printf '%s' "$diff_input" | grep -q 'NotImplementedError'; then
-  printf '{"schema_version":2,"findings":[{"gate":"stub_detection","severity":"blocking","path":"searchlib.py","line":2,"message":"stub implementation detected","evidence":"raise NotImplementedError"}],"coverage":{"unmeasured":[],"gaps":[]},"substance":{"judged":false}}\n'
+  printf '{"ok":true,"schema_version":2,"files":1,"in_scope":["searchlib.py"],"orphans":[],"untouched_planned":[],"findings":[{"gate":"stub_detection","severity":"blocking","strength":"derived","path":"searchlib.py","line":2,"message":"stub implementation detected","evidence":"raise NotImplementedError"}],"coverage_unmeasured":[],"coverage_gaps":[],"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]}}\n'
   exit 0
 fi
-printf '{"schema_version":2,"findings":[],"coverage":{"unmeasured":[],"gaps":[]},"substance":{"judged":false}}\n'
+printf '{"ok":true,"schema_version":2,"files":1,"in_scope":["searchlib.py"],"orphans":[],"untouched_planned":[],"findings":[],"coverage_unmeasured":[],"coverage_gaps":[],"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]}}\n'
 `
 	p := filepath.Join(t.TempDir(), "dcverify-standin")
 	if err := os.WriteFile(p, []byte(script), 0o755); err != nil {

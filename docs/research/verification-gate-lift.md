@@ -76,9 +76,12 @@ To verify gate wiring, real `dcverify` detection, bounce recovery, telemetry per
 cd manvi
 MANVIBENCH_REPRODUCE_ABLATION=1 \
 MANVI_VERIFY_BINARY=/path/to/dcverify \
+RUSTUP_HOME="$HOME/.rustup" CARGO_HOME="$HOME/.cargo" \
 TMPDIR=/dev/shm CGO_ENABLED=0 \
 go test -v -run TestReproduceVerificationGateAblation ./cmd/manvibench/...
 ```
+
+The grader gives each child a private `HOME` and passes the toolchain homes through only when they are set, so on a rustup install `RUSTUP_HOME` and `CARGO_HOME` must be exported or `rs_ledger_reconcile` fails with "rustup could not choose a version of rustc".
 
 ## 4. Instrument validation (scripted replay)
 
