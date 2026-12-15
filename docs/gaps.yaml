@@ -85,6 +85,7 @@ gaps:
       - "anthropic, gemini and xai are verified against scripted servers only."
       - "bench/stress_test.py: C6 fork denial — the bwrap profile has no seccomp filter, so a Linux worker can fork (the macOS sandbox-exec profile denies it)"
       - "dc-parity not available — cross-repo schema parity was not checked"
+      - "footprint ceilings: none measured for this platform (scripts/footprint-budgets.env) — binary size, cold startup, peak RSS and benchmark allocs/op were not checked"
 
   - id: MANVI-GAP-008
     title: "Call graph still blind or partial for some languages (archived GAP-1 residue): vb, cobol, cfml and hcl have no call extraction; Ruby methods defined without def are not symbols; Scala bare member sends are refused"

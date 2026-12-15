@@ -1294,3 +1294,281 @@ func TestOpenAICompatToolModeTextFallbackRejectsUnloweredToolBlocks(t *testing.T
 		}
 	})
 }
+
+func TestOpenAICompatNoToolCallsWireRequest(t *testing.T) {
+	frozenTools := []llm.ToolSchema{
+		{
+			Name:        "read_file",
+			Description: "Read a file.",
+			InputSchema: json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"}}}`),
+		},
+	}
+
+	newNativeAdapter := func() *Adapter {
+		return New(Options{
+			Name:             "local",
+			BaseURL:          "http://127.0.0.1:11434/v1",
+			Validate:         func(llm.Request) error { return nil },
+			Header:           func() (http.Header, error) { return http.Header{}, nil },
+			TextToolFallback: true,
+			ResolveToolMode: func(context.Context, llm.Request) ToolMode {
+				return ToolModeNative
+			},
+		})
+	}
+
+	newTextFallbackAdapter := func() *Adapter {
+		return New(Options{
+			Name:             "local",
+			BaseURL:          "http://127.0.0.1:11434/v1",
+			Validate:         func(llm.Request) error { return nil },
+			Header:           func() (http.Header, error) { return http.Header{}, nil },
+			TextToolFallback: true,
+			ResolveToolMode: func(context.Context, llm.Request) ToolMode {
+				return ToolModeTextFallback
+			},
+		})
+	}
+
+	t.Run("native mode with NoToolCalls keeps tools and sets tool_choice none", func(t *testing.T) {
+		wire, err := newNativeAdapter().buildRequest(llm.Request{
+			Model:       "qwen3",
+			System:      "Base prompt.",
+			Messages:    []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "summarize"}}}},
+			Tools:       frozenTools,
+			NoToolCalls: true,
+		})
+		if err != nil {
+			t.Fatalf("buildRequest failed: %v", err)
+		}
+		if len(wire.Tools) != 1 || wire.Tools[0].Function.Name != "read_file" {
+			t.Fatalf("expected frozen tools preserved for prefix caching, got %+v", wire.Tools)
+		}
+		if wire.ToolChoice != "none" {
+			t.Fatalf("ToolChoice = %q, want %q", wire.ToolChoice, "none")
+		}
+		raw, err := json.Marshal(wire)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(raw, &payload); err != nil {
+			t.Fatal(err)
+		}
+		if payload["tool_choice"] != "none" {
+			t.Fatalf("wire tool_choice = %v, want %q", payload["tool_choice"], "none")
+		}
+		if _, ok := payload["tools"]; !ok {
+			t.Fatalf("wire payload omitted tools: %s", raw)
+		}
+	})
+
+	t.Run("native mode with NoToolCalls and empty tools omits tool_choice", func(t *testing.T) {
+		wire, err := newNativeAdapter().buildRequest(llm.Request{
+			Model:       "qwen3",
+			System:      "Base prompt.",
+			Messages:    []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "summarize"}}}},
+			NoToolCalls: true,
+		})
+		if err != nil {
+			t.Fatalf("buildRequest failed: %v", err)
+		}
+		if len(wire.Tools) != 0 {
+			t.Fatalf("expected no tools, got %+v", wire.Tools)
+		}
+		if wire.ToolChoice != "" {
+			t.Fatalf("ToolChoice = %q, want empty", wire.ToolChoice)
+		}
+		raw, err := json.Marshal(wire)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(raw), `"tool_choice"`) {
+			t.Fatalf("wire payload must omit tool_choice when tools are empty: %s", raw)
+		}
+		if strings.Contains(string(raw), `"tools"`) {
+			t.Fatalf("wire payload must omit tools when empty: %s", raw)
+		}
+	})
+
+	t.Run("text-fallback mode with NoToolCalls suppresses fallback prompt and omits tool_choice", func(t *testing.T) {
+		adapter := newTextFallbackAdapter()
+
+		wire, err := adapter.buildRequest(llm.Request{
+			Model:       "chat-only",
+			System:      "Base prompt.",
+			Messages:    []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "summarize"}}}},
+			Tools:       frozenTools,
+			NoToolCalls: true,
+		})
+		if err != nil {
+			t.Fatalf("buildRequest failed: %v", err)
+		}
+		if len(wire.Tools) != 0 {
+			t.Fatalf("expected no wire tools, got %+v", wire.Tools)
+		}
+		if wire.ToolChoice != "" {
+			t.Fatalf("ToolChoice = %q, want empty in text-fallback mode", wire.ToolChoice)
+		}
+		if len(wire.Messages) != 2 || wire.Messages[0].Role != "system" || wire.Messages[0].Content != "Base prompt." {
+			t.Fatalf("system prompt unexpectedly modified: %+v", wire.Messages)
+		}
+		raw, err := json.Marshal(wire)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(raw), `"tool_choice"`) || strings.Contains(string(raw), `"tools"`) {
+			t.Fatalf("text-fallback NoToolCalls wire payload leaked tool fields: %s", raw)
+		}
+
+		// Without req.System, no synthetic system message should be added.
+		noSysWire, err := adapter.buildRequest(llm.Request{
+			Model:       "chat-only",
+			Messages:    []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "summarize"}}}},
+			Tools:       frozenTools,
+			NoToolCalls: true,
+		})
+		if err != nil {
+			t.Fatalf("buildRequest without System failed: %v", err)
+		}
+		if len(noSysWire.Messages) != 1 || noSysWire.Messages[0].Role != "user" {
+			t.Fatalf("expected only user message when System is empty and NoToolCalls is true, got %+v", noSysWire.Messages)
+		}
+	})
+
+	t.Run("normal turn with NoToolCalls false omits tool_choice and keeps tools", func(t *testing.T) {
+		wire, err := newNativeAdapter().buildRequest(llm.Request{
+			Model:    "qwen3",
+			System:   "Base prompt.",
+			Messages: []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "read main.go"}}}},
+			Tools:    frozenTools,
+		})
+		if err != nil {
+			t.Fatalf("buildRequest failed: %v", err)
+		}
+		if len(wire.Tools) != 1 {
+			t.Fatalf("expected 1 wire tool, got %d", len(wire.Tools))
+		}
+		if wire.ToolChoice != "" {
+			t.Fatalf("ToolChoice = %q, want empty on normal turn", wire.ToolChoice)
+		}
+		raw, err := json.Marshal(wire)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(raw), `"tool_choice"`) {
+			t.Fatalf("normal turn wire payload must omit tool_choice: %s", raw)
+		}
+	})
+}
+
+func TestOpenAICompatNoToolCallsStreamPreservesProse(t *testing.T) {
+	frozenTools := []llm.ToolSchema{
+		{
+			Name:        "read_file",
+			Description: "Read a file.",
+			InputSchema: json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"}}}`),
+		},
+	}
+
+	proseWithQuotedCalls := "Example call:\n<tool_call>\n{\"name\":\"read_file\",\"arguments\":{\"path\":\"main.go\"}}\n</tool_call>\nMalformed example:\n<tool_call>{broken</tool_call>\nAnd fenced:\n```json\n{\"name\":\"read_file\",\"arguments\":{\"path\":\"main.go\"}}\n```"
+
+	for _, tc := range []struct {
+		name           string
+		mode           ToolMode
+		wantWireTools  bool
+		wantToolChoice string
+	}{
+		{
+			name:           "native mode",
+			mode:           ToolModeNative,
+			wantWireTools:  true,
+			wantToolChoice: "none",
+		},
+		{
+			name:           "text-fallback mode",
+			mode:           ToolModeTextFallback,
+			wantWireTools:  false,
+			wantToolChoice: "",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var receivedBody map[string]any
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&receivedBody)
+				w.Header().Set("Content-Type", "text/event-stream")
+				chunkPayload, _ := json.Marshal(map[string]any{
+					"choices": []map[string]any{
+						{
+							"delta":         map[string]any{"content": proseWithQuotedCalls},
+							"finish_reason": "stop",
+						},
+					},
+				})
+				_, _ = w.Write([]byte("data: " + string(chunkPayload) + "\n\n"))
+				_, _ = w.Write([]byte("data: [DONE]\n\n"))
+			}))
+			defer server.Close()
+
+			adapter := New(Options{
+				Name:             "local",
+				BaseURL:          server.URL,
+				Validate:         func(llm.Request) error { return nil },
+				Header:           func() (http.Header, error) { return http.Header{}, nil },
+				TextToolFallback: true,
+				ResolveToolMode: func(context.Context, llm.Request) ToolMode {
+					return tc.mode
+				},
+			})
+
+			st, err := adapter.Stream(context.Background(), llm.Request{
+				Model:       "local-coder",
+				System:      "Base prompt.",
+				Messages:    []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "explain the format"}}}},
+				Tools:       frozenTools,
+				NoToolCalls: true,
+			})
+			if err != nil {
+				t.Fatalf("Stream failed: %v", err)
+			}
+			defer func() { _ = st.Close() }()
+
+			for {
+				if _, err := st.Next(); errors.Is(err, io.EOF) {
+					break
+				} else if err != nil {
+					t.Fatalf("Next failed: %v", err)
+				}
+			}
+
+			resp, err := st.Response()
+			if err != nil {
+				t.Fatalf("Response failed: %v", err)
+			}
+
+			_, hasTools := receivedBody["tools"]
+			if hasTools != tc.wantWireTools {
+				t.Fatalf("outbound tools present = %v, want %v", hasTools, tc.wantWireTools)
+			}
+			gotChoice, _ := receivedBody["tool_choice"].(string)
+			if gotChoice != tc.wantToolChoice {
+				t.Fatalf("outbound tool_choice = %q, want %q", gotChoice, tc.wantToolChoice)
+			}
+			if resp.Message.Text() != proseWithQuotedCalls {
+				t.Fatalf("prose was modified on NoToolCalls turn:\ngot:  %q\nwant: %q", resp.Message.Text(), proseWithQuotedCalls)
+			}
+			if calls := resp.Message.ToolCalls(); len(calls) != 0 {
+				t.Fatalf("expected 0 tool calls on NoToolCalls turn, got %+v", calls)
+			}
+			if resp.Decoding.FallbackFormat != "" {
+				t.Fatalf("FallbackFormat = %q, want empty", resp.Decoding.FallbackFormat)
+			}
+			if len(resp.Malformed) != 0 {
+				t.Fatalf("Malformed = %+v, want empty", resp.Malformed)
+			}
+			if resp.StopReason != llm.StopEndTurn {
+				t.Fatalf("StopReason = %s, want %s", resp.StopReason, llm.StopEndTurn)
+			}
+		})
+	}
+}

@@ -1492,6 +1492,15 @@ else
   notcovered 'node not on PATH — gap registry was not checked'
 fi
 
+step "Docs — benchmark blocks match committed artifacts"
+if have node; then
+  node --test scripts/gen-benchmark-docs.test.mjs || fail "benchmark docs generator unit tests failed"
+  node scripts/gen-benchmark-docs.mjs --check || fail "benchmark documentation blocks drifted from committed artifacts — run npm run gen:benchmark-docs"
+  printf '    covered: generated benchmark blocks in README.md and docs/COMPARISON.md match committed artifacts\n'
+else
+  notcovered 'node not on PATH — benchmark documentation drift was not checked'
+fi
+
 # GitHub's dependency graph does not read bun.lock, so Dependabot raises no
 # alert for anything under mermaid or jsdom. bun audit reads the lockfile
 # itself — no install needed — against the GitHub advisory database.
@@ -1679,6 +1688,28 @@ elif [[ ! -x "$sandbox_wrapper" ]]; then
 else
   (cd manvi && go test -count=1 -run '^TestSandboxLiveStdioServer$' ./mcp/ -args -sandbox-live) \
     || fail "a stdio MCP server under $sandbox_wrapper"
+fi
+
+step "Go - footprint and benchmark gate"
+# Guard the single-binary footprint, cold startup, peak RSS, and deterministic
+# hot-path Go benchmark allocation budgets before merge.
+fp_dir="$(mktemp -d)"
+fp_bin="$fp_dir/manvi"
+if ! (cd manvi && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.stampedVersion=verify-footprint" -o "$fp_bin" ./cmd/manvi); then
+  rm -rf "$fp_dir"
+  fail "building stripped manvi binary for footprint and benchmark gate"
+fi
+fp_status=0
+scripts/check-footprint-perf.sh --binary "$fp_bin" || fp_status=$?
+rm -rf "$fp_dir"
+if (( fp_status == 3 )); then
+  # Exit 3: nothing failed, but the budgets file holds no measured ceiling for
+  # this platform, so the checks did not run. Said as a gap, never as a pass.
+  notcovered 'footprint ceilings: none measured for this platform (scripts/footprint-budgets.env) — binary size, cold startup, peak RSS and benchmark allocs/op were not checked'
+elif (( fp_status != 0 )); then
+  fail "footprint and benchmark gate failed (scripts/check-footprint-perf.sh)"
+else
+  printf '    covered: binary size, cold startup (min of 5), peak RSS, and core hot-path Go benchmark allocs/op within the measured ceilings\n'
 fi
 
 # The benchmark is the instrument the paper's numbers come from, and it was
