@@ -219,7 +219,7 @@ func (r *ManagedRunner) MaviStart(ctx context.Context, raw json.RawMessage) (Mav
 			return MaviStartResult{}, err
 		}
 	}
-	if err := r.checkResourceAdmission(); err != nil {
+	if err := r.checkPressureAdmission(); err != nil {
 		return MaviStartResult{}, err
 	}
 
@@ -431,6 +431,11 @@ func (r *ManagedRunner) MaviSend(ctx context.Context, raw json.RawMessage) (stru
 		return struct {
 			OK bool `json:"ok"`
 		}{}, budgetExceeded("session %q exceeded its dollar budget ($%.4f)", entry.id, snap.CostUSD)
+	}
+	if perr := r.checkPressureAdmission(); perr != nil {
+		return struct {
+			OK bool `json:"ok"`
+		}{}, perr
 	}
 	entry.mu.Lock()
 	if entry.ended {

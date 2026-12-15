@@ -6,6 +6,7 @@ import (
 	"errors"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -170,6 +171,89 @@ func TestManagedSupervisorRepeatCancelsSession(t *testing.T) {
 	if !snap.Repeated || !snap.Stalled {
 		t.Fatalf("expected Repeated=true and Stalled=true, got %+v", snap)
 	}
+}
+
+type recordingTurnSession struct {
+	*scriptedSupervisorSession
+	startPrompts     []string
+	continueMessages []string
+}
+
+func (r *recordingTurnSession) StartTurn(_ context.Context, prompt string) error {
+	r.mu.Lock()
+	r.startPrompts = append(r.startPrompts, prompt)
+	r.mu.Unlock()
+	return nil
+}
+
+func (r *recordingTurnSession) ContinueTurn(_ context.Context, message string) error {
+	r.mu.Lock()
+	r.continueMessages = append(r.continueMessages, message)
+	r.mu.Unlock()
+	return nil
+}
+
+func TestSupervisedSessionInjectsThrottleConcurrencyWithoutMutatingDigests(t *testing.T) {
+	steward := NewHostResourceSteward(HostResourceConfig{SkipInitialSample: true})
+	steward.Observe(calmSample())
+
+	inner := &recordingTurnSession{scriptedSupervisorSession: newScriptedSupervisorSession(9001)}
+	sup := newSupervisedSession(inner, SupervisorConfig{
+		RunID:   "run-throttle-1",
+		Steward: steward,
+	})
+
+	// 1. Clear tier: prompt and follow-up pass through unmodified.
+	if err := sup.StartTurn(context.Background(), "initial prompt"); err != nil {
+		t.Fatal(err)
+	}
+	if err := sup.ContinueTurn(context.Background(), "follow-up 1"); err != nil {
+		t.Fatal(err)
+	}
+	if inner.startPrompts[0] != "initial prompt" || inner.continueMessages[0] != "follow-up 1" {
+		t.Fatalf("clear tier mutated turn inputs: start=%q cont=%q", inner.startPrompts[0], inner.continueMessages[0])
+	}
+
+	// 2. Elevated tier: injects throttle_concurrency + recommended_max_parallel=1.
+	for range 3 {
+		steward.Observe(elevatedMemSample())
+	}
+	origMsg := "run targeted tests"
+	if err := sup.StartTurn(context.Background(), "start elevated"); err != nil {
+		t.Fatal(err)
+	}
+	if err := sup.ContinueTurn(context.Background(), origMsg); err != nil {
+		t.Fatal(err)
+	}
+	for label, got := range map[string]string{
+		"StartTurn(elevated)":    inner.startPrompts[1],
+		"ContinueTurn(elevated)": inner.continueMessages[1],
+	} {
+		if !containsAll(got, DirectiveThrottleConcurrency, "tier=elevated", "recommended_max_parallel=1") {
+			t.Fatalf("%s missing throttle directive: %q", label, got)
+		}
+	}
+
+	// 3. Severe tier: injects throttle_concurrency + recommended_max_parallel=1.
+	for range 3 {
+		steward.Observe(severeMemSample())
+	}
+	if err := sup.ContinueTurn(context.Background(), origMsg); err != nil {
+		t.Fatal(err)
+	}
+	gotSevere := inner.continueMessages[2]
+	if !containsAll(gotSevere, DirectiveThrottleConcurrency, "tier=severe", "recommended_max_parallel=1", origMsg) {
+		t.Fatalf("ContinueTurn(severe) missing throttle directive: %q", gotSevere)
+	}
+}
+
+func containsAll(s string, subs ...string) bool {
+	for _, sub := range subs {
+		if !strings.Contains(s, sub) {
+			return false
+		}
+	}
+	return true
 }
 
 func TestBudgetPoolHaltsAllLanesAndRefusesAdmission(t *testing.T) {

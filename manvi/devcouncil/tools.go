@@ -78,7 +78,13 @@ type Deps struct {
 	// absolute and outside Root. Otherwise the command runs locally under
 	// containment.
 	ForgeRouteBin string
-	Store         *store.Client
+	// PressureSnapshot supplies the current host pressure snapshot derived from
+	// Manvi's HostResourceSteward and MemguardClient. When non-nil,
+	// tryForgeOffload serializes it into FORGE_ROUTE_PRESSURE_STATE for
+	// forge-route, and local execution in exec_tools.go clamps build parallelism
+	// during elevated or severe pressure.
+	PressureSnapshot func() (PressureSnapshot, bool)
+	Store            *store.Client
 	Gate          *gate.Gate
 	// Root is the repository the tools read and write inside.
 	Root string

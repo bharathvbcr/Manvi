@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -117,7 +118,7 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 		defer func() { _ = wrapped.Close() }()
 
 		start = time.Now()
-		outText, exitCode, timedOut, runErr = runArgv(cmdCtx, r.deps.Root, wrapped.Argv, wrapped.ExtraFiles...)
+		outText, exitCode, timedOut, runErr = runArgvWithEnv(cmdCtx, r.deps.Root, wrapped.Argv, r.localExecEnv(r.deps.Root), wrapped.ExtraFiles...)
 	}
 	elapsed := time.Since(start)
 
@@ -181,8 +182,12 @@ func runShell(ctx context.Context, dir, command string) (string, int, bool, erro
 // runArgv is runShell for an argv the caller has already built, which is how a
 // contained command reaches the one child-process owner.
 func runArgv(ctx context.Context, dir string, argv []string, extraFiles ...*os.File) (string, int, bool, error) {
+	return runArgvWithEnv(ctx, dir, argv, sanitizedEnv(dir), extraFiles...)
+}
+
+func runArgvWithEnv(ctx context.Context, dir string, argv, env []string, extraFiles ...*os.File) (string, int, bool, error) {
 	res := runProc(ctx, procSpec{
-		argv: argv, dir: dir, env: sanitizedEnv(dir),
+		argv: argv, dir: dir, env: env,
 		extraFiles:  extraFiles,
 		stdoutLimit: 1024 * 1024, combined: true,
 	})
@@ -197,6 +202,36 @@ func runArgv(ctx context.Context, dir string, argv []string, extraFiles ...*os.F
 		return output, 0, false, res.err
 	}
 	return output, res.exitCode, false, nil
+}
+
+// localExecEnv builds the sanitized environment for local command execution and
+// clamps build/test parallelism when the host pressure snapshot indicates
+// elevated or severe pressure.
+func (r *Registry) localExecEnv(dir string) []string {
+	env := sanitizedEnv(dir)
+	if r == nil || r.deps.PressureSnapshot == nil {
+		return env
+	}
+	snap, ok := r.deps.PressureSnapshot()
+	if !ok {
+		return env
+	}
+	tier := strings.ToLower(strings.TrimSpace(snap.Tier))
+	throttled := tier == "elevated" || tier == "severe" || snap.PressureLevel >= 2 || snap.SwapHot
+	if !throttled {
+		return env
+	}
+	limit := snap.RecommendedMaxParallel
+	if limit <= 0 {
+		limit = 1
+	}
+	n := strconv.Itoa(limit)
+	env = append(env,
+		"GOMAXPROCS="+n,
+		"CARGO_BUILD_JOBS="+n,
+		"MAKEFLAGS=-j"+n,
+	)
+	return env
 }
 
 // sanitizedEnv builds the environment an agent-authored command runs under.
