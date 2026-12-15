@@ -68,7 +68,7 @@ func TestHostRelayCreditAuthorizerReverseRPC(t *testing.T) {
 	// correlated Response frames back to inW.
 	var mode atomic.Int32 // 0=allow, 1=deny, 2=rpc_err, 3=timeout
 	var lastReqMu sync.Mutex
-	var lastReq wireAuthorizeCreditParams
+	var lastReq BudgetAuthorizeCreditParams
 	hostDone := make(chan struct{})
 	go func() {
 		defer close(hostDone)
@@ -81,7 +81,7 @@ func TestHostRelayCreditAuthorizerReverseRPC(t *testing.T) {
 			if req.Op != OpHostBudgetAuthorizeCredit {
 				continue
 			}
-			var p wireAuthorizeCreditParams
+			var p BudgetAuthorizeCreditParams
 			_ = json.Unmarshal(req.Params, &p)
 			lastReqMu.Lock()
 			lastReq = p
@@ -90,14 +90,14 @@ func TestHostRelayCreditAuthorizerReverseRPC(t *testing.T) {
 			var resp Response
 			switch mode.Load() {
 			case 0:
-				raw, _ := json.Marshal(wireAuthorizeCreditResult{
+				raw, _ := json.Marshal(BudgetAuthorizeCreditResult{
 					Allowed:                  true,
 					AuthorizedUSDCeilingNano: 2_000_000_000,
 					ReasonCode:               "ok",
 				})
 				resp = Response{ID: req.ID, OK: true, Result: raw}
 			case 1:
-				raw, _ := json.Marshal(wireAuthorizeCreditResult{
+				raw, _ := json.Marshal(BudgetAuthorizeCreditResult{
 					Allowed:    false,
 					ReasonCode: "insufficient_credits",
 					Message:    "Labs grant exhausted",

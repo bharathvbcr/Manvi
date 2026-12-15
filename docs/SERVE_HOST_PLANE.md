@@ -77,6 +77,7 @@ manvi serve --listen /absolute/private-dir/serve.sock [--idle-exit 5m] [--workbe
   "result": {
     "allow_neighbors": false,
     "allow_same_dir": false,
+    "budget_authority_enforced": false,
     "command_allowlist_default": "demote",
     "governance": {
       "active_grant_count": 0,
@@ -211,6 +212,7 @@ manvi serve --listen /absolute/private-dir/serve.sock [--idle-exit 5m] [--workbe
 | `allow_neighbors` | `boolean` | no | omitempty; nullable |
 | `allow_same_dir` | `boolean` | no | omitempty; nullable |
 | `assist_caller_classes` | `string[]` | no | omitempty; nullable |
+| `budget_authority_enforced` | `boolean` | no | — |
 | `budget_rpc` | `boolean` | no | omitempty |
 | `command_allowlist_default` | `string` | no | omitempty |
 | `governance` | `object` | no | omitempty; nullable |
@@ -235,6 +237,21 @@ manvi serve --listen /absolute/private-dir/serve.sock [--idle-exit 5m] [--workbe
 | `deadline_ms` | `integer` | yes | — |
 | `lane` | `string` | yes | — |
 <!-- END GENERATED: hello -->
+
+**Host budget authority is sticky.** `budget_rpc` in the `hello` result is a
+capability only: this process can route hosted-provider budget checks and
+`budget.authorize_credit` over the reverse RPC channel. `budget_authority_enforced`
+is the effective state after the `hello` was applied, not an echo of the
+request. It is true when the process was started with `MANVI_HOST_BUDGET_RPC=1`
+or when any `hello` in this process's life has sent `budget_authority: true`;
+from then on only a restart clears it. A later `hello` with `budget_authority`
+false or omitted still succeeds, but does not lower it (the server writes one
+diagnostics line saying so), and spend stays host-brokered: while no host is
+attached a `budget.*` reverse RPC fails with `ErrHostUnavailable`, and an attached
+host that does not answer it gets an error or a timeout. Either way the spend is
+refused and never runs unbrokered. A host that reads `budget_authority_enforced:
+true` must answer the `budget.*` reverse operations listed under
+`reverse_operations` in `contracts/serve.ops.schema.json`.
 
 ### Embedding and customization
 
@@ -866,6 +883,7 @@ Every failed response sets `"ok": false` and returns an `Error` object (`{code, 
 | `E_BAD_REQUEST` | `ErrBadRequest` | `manvi/serve/protocol.go` | ErrBadRequest is a malformed line, an unknown op, or params that do not decode. It is never retryable: the same bytes fail the same way. |
 | `E_BAD_ROOT` | `ErrBadRoot` | `manvi/serve/root.go` | ErrBadRoot means a repository root the request named is not usable: not absolute, missing, a symlink, or not the top of a git work tree. It is never retryable, and the server never substitutes its own working directory for it: a sidecar's cwd is wherever its host launched it, so an answer about that directory is an answer about the wrong tree. |
 | `E_BUDGET_EXCEEDED` | `ErrBudgetExceeded` | `manvi/serve/budget_pool.go` | ErrBudgetExceeded is returned when a run or budget group has reached its configured dollar ceiling. Not retryable without raising the cap. |
+| `E_BUDGET_EXHAUSTED` | `ErrBudgetExhausted` | `manvi/serve/host_rpc.go` | ErrBudgetExhausted is the wire error code returned by the host on a budget.* reverse RPC when a pre-flight reservation would exceed a daily or per-session spend cap. Matches budget.ErrCodeBudgetExhausted. |
 | `E_BUSY` | `ErrBusy` | `manvi/serve/protocol.go` | ErrBusy means the request's lane already holds as many requests as it queues. Always retryable: nothing about the request was wrong. |
 | `E_CANCELLED` | `ErrCancelled` | `manvi/serve/protocol.go` | ErrCancelled means the host cancelled this request with serve.cancel before it finished. |
 | `E_CONTINUE_LIMIT` | `ErrContinueLimit` | `manvi/serve/managed_continue.go` | ErrContinueLimit means the run took all the turns it was prepared for, or its saved output has no room left for the claim. Not retryable. |

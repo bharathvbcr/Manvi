@@ -24,6 +24,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/codingagent"
 	"github.com/bharathvbcr/Manvi/manvi/internal/storeguard"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
 )
 
 // contractPath is the serve seam contract, committed beside the verdict, event
@@ -156,11 +157,60 @@ const (
 	unknownRequestFieldsReject = "reject"
 )
 
+type reverseRPCOpDef struct {
+	op         string
+	paramsName string
+	paramsType reflect.Type
+	resultName string
+	resultType reflect.Type
+}
+
+// reverseRPCOperations lists harness-to-host reverse-RPC operations invoked by
+// Manvi over HostRPC. They are published under reverse_operations (separate
+// from host-to-harness ops.always / ops.optional) so hosts can validate their
+// handlers without treating them as operations served by Manvi.
+var reverseRPCOperations = []reverseRPCOpDef{
+	{
+		op:         budget.OpBudgetReserve,
+		paramsName: "BudgetReserveParams",
+		paramsType: reflect.TypeFor[budget.HostReserveParams](),
+		resultName: "BudgetReserveResult",
+		resultType: reflect.TypeFor[budget.HostReserveResult](),
+	},
+	{
+		op:         budget.OpBudgetTransportResult,
+		paramsName: "BudgetTransportResultParams",
+		paramsType: reflect.TypeFor[budget.HostTransportResultParams](),
+	},
+	{
+		op:         budget.OpBudgetSettle,
+		paramsName: "BudgetSettleParams",
+		paramsType: reflect.TypeFor[budget.HostSettleParams](),
+		resultName: "BudgetSettleResult",
+		resultType: reflect.TypeFor[budget.HostSettleResult](),
+	},
+	{
+		op:         budget.OpBudgetRetain,
+		paramsName: "BudgetRetainParams",
+		paramsType: reflect.TypeFor[budget.HostRetainParams](),
+		resultName: "BudgetRetainResult",
+		resultType: reflect.TypeFor[budget.HostRetainResult](),
+	},
+	{
+		op:         OpHostBudgetAuthorizeCredit,
+		paramsName: "BudgetAuthorizeCreditParams",
+		paramsType: reflect.TypeFor[BudgetAuthorizeCreditParams](),
+		resultName: "BudgetAuthorizeCreditResult",
+		resultType: reflect.TypeFor[BudgetAuthorizeCreditResult](),
+	},
+}
+
 type serveContract struct {
 	Comment              string                    `json:"$comment"`
 	Protocol             int                       `json:"protocol"`
 	Ops                  contractOps               `json:"ops"`
 	Operations           map[string]contractOpSpec `json:"operations"`
+	ReverseOperations    map[string]contractOpSpec `json:"reverse_operations,omitempty"`
 	Errors               []string                  `json:"errors"`
 	UnknownRequestFields map[string]string         `json:"unknown_request_fields"`
 	Types                map[string]*contractField `json:"types"`
@@ -419,6 +469,12 @@ func currentContract(t *testing.T) serveContract {
 		}
 		opsMap[op] = contractOpSpec{Params: paramsName, Result: resultName, Deprecated: meta.Deprecated}
 	}
+	reverseOpsMap := make(map[string]contractOpSpec, len(reverseRPCOperations))
+	for _, rev := range reverseRPCOperations {
+		recordType(rev.paramsName, rev.paramsType)
+		recordType(rev.resultName, rev.resultType)
+		reverseOpsMap[rev.op] = contractOpSpec{Params: rev.paramsName, Result: rev.resultName}
+	}
 	errs := scanServeErrorCodes(t)
 
 	unknownRequestFields := make(map[string]string, len(full))
@@ -436,6 +492,7 @@ func currentContract(t *testing.T) serveContract {
 		Protocol:             ProtocolVersion,
 		Ops:                  contractOps{Always: always, Optional: optional},
 		Operations:           opsMap,
+		ReverseOperations:    reverseOpsMap,
 		Errors:               errs,
 		UnknownRequestFields: unknownRequestFields,
 		Types:                typesMap,
@@ -461,6 +518,17 @@ func currentContract(t *testing.T) serveContract {
 	for op := range c.Operations {
 		if !slices.Contains(full, op) {
 			t.Errorf("operations entry %q is not advertised by any serve module", op)
+		}
+	}
+	for op, spec := range c.ReverseOperations {
+		if slices.Contains(always, op) || slices.Contains(optional, op) {
+			t.Errorf("reverse op %q must not appear in host-to-harness ops.always or ops.optional", op)
+		}
+		if spec.Params == "" || c.Types[spec.Params] == nil {
+			t.Errorf("reverse op %q references undeclared params type %q", op, spec.Params)
+		}
+		if spec.Result != "" && c.Types[spec.Result] == nil {
+			t.Errorf("reverse op %q references undeclared result type %q", op, spec.Result)
 		}
 	}
 	return c
@@ -1630,5 +1698,56 @@ func TestServeContractUnknownRequestFieldsMatchRuntime(t *testing.T) {
 	})
 	if nestedErr == nil || nestedErr.Code != ErrBadRequest || !isUnknownFieldError(nestedErr) {
 		t.Fatalf("work.runs.managed.prepare nested harness unknown field = %v, want E_BAD_REQUEST rejecting unknown field", nestedErr)
+	}
+}
+
+// TestServeContractDeclaresReverseBudgetRPCsAdditively verifies that all five
+// harness-to-host budget.* reverse-RPC operations, their parameter/result types,
+// and E_BUDGET_EXHAUSTED are declared in contracts/serve.ops.schema.json under
+// reverse_operations (separate from host-to-harness ops.always / ops.optional)
+// without moving ProtocolVersion.
+func TestServeContractDeclaresReverseBudgetRPCsAdditively(t *testing.T) {
+	if ErrBudgetExhausted != budget.ErrCodeBudgetExhausted {
+		t.Fatalf("ErrBudgetExhausted = %q, want %q", ErrBudgetExhausted, budget.ErrCodeBudgetExhausted)
+	}
+	committed := loadCommittedContract(t)
+	if committed.Protocol != ProtocolVersion || ProtocolVersion != 1 {
+		t.Fatalf("protocol = %d: reverse_operations is additive within protocol 1", committed.Protocol)
+	}
+	if !slices.Contains(committed.Errors, budget.ErrCodeBudgetExhausted) {
+		t.Fatalf("committed contract errors missing %q", budget.ErrCodeBudgetExhausted)
+	}
+	for _, rev := range reverseRPCOperations {
+		if slices.Contains(committed.Ops.Always, rev.op) || slices.Contains(committed.Ops.Optional, rev.op) {
+			t.Errorf("reverse op %q must not be listed in ops.always or ops.optional", rev.op)
+		}
+		if _, ok := committed.Operations[rev.op]; ok {
+			t.Errorf("reverse op %q must not be listed in host-to-harness operations", rev.op)
+		}
+		spec, ok := committed.ReverseOperations[rev.op]
+		if !ok {
+			t.Errorf("reverse op %q missing from reverse_operations in %s", rev.op, contractPath)
+			continue
+		}
+		if spec.Params != rev.paramsName {
+			t.Errorf("reverse op %q params = %q, want %q", rev.op, spec.Params, rev.paramsName)
+		}
+		if spec.Result != rev.resultName {
+			t.Errorf("reverse op %q result = %q, want %q", rev.op, spec.Result, rev.resultName)
+		}
+		if rev.paramsType != nil {
+			want, _ := json.Marshal(describeType(rev.paramsType))
+			got, _ := json.Marshal(committed.Types[rev.paramsName])
+			if !bytes.Equal(want, got) {
+				t.Errorf("%s in %s differs from Go type:\n got  %s\n want %s", rev.paramsName, contractPath, got, want)
+			}
+		}
+		if rev.resultType != nil {
+			want, _ := json.Marshal(describeType(rev.resultType))
+			got, _ := json.Marshal(committed.Types[rev.resultName])
+			if !bytes.Equal(want, got) {
+				t.Errorf("%s in %s differs from Go type:\n got  %s\n want %s", rev.resultName, contractPath, got, want)
+			}
+		}
 	}
 }

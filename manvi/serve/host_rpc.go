@@ -9,6 +9,11 @@ import (
 	"sync/atomic"
 )
 
+// ErrBudgetExhausted is the wire error code returned by the host on a budget.*
+// reverse RPC when a pre-flight reservation would exceed a daily or per-session
+// spend cap. Matches budget.ErrCodeBudgetExhausted.
+const ErrBudgetExhausted = "E_BUDGET_EXHAUSTED"
+
 // ErrHostUnavailable is returned when a reverse RPC to the host cannot be sent
 // because no controlling host connection is currently attached.
 var ErrHostUnavailable = errors.New("host rpc channel unavailable")
@@ -16,18 +21,22 @@ var ErrHostUnavailable = errors.New("host rpc channel unavailable")
 // HostRPC coordinates reverse (harness -> host) RPC calls across either a
 // single stdio Server or a SocketServer's active controller connection.
 type HostRPC struct {
-	mu      sync.Mutex
-	active  *Server
-	enabled atomic.Bool
+	mu             sync.Mutex
+	active         *Server
+	initialEnabled bool
+	// latched is the hello-negotiated budget authority. It is a one-way latch
+	// for the life of the process: once a host has claimed budget authority,
+	// spend stays host-brokered across detaches and later controllers, and
+	// only a restart clears it.
+	latched atomic.Bool
 }
 
 // NewHostRPC creates a HostRPC broker. When initialEnabled is true (for
 // example when GitPulse sets MANVI_HOST_BUDGET_RPC=1), budget authority is
-// active immediately from process start even before a hello handshake.
+// active immediately from process start even before a hello handshake and
+// remains the floor across reconnects.
 func NewHostRPC(initialEnabled bool) *HostRPC {
-	h := &HostRPC{}
-	h.enabled.Store(initialEnabled)
-	return h
+	return &HostRPC{initialEnabled: initialEnabled}
 }
 
 // Bind attaches s as the currently active host transport.
@@ -40,7 +49,10 @@ func (h *HostRPC) Bind(s *Server) {
 	h.mu.Unlock()
 }
 
-// Unbind detaches s if it is still the active host transport.
+// Unbind detaches s if it is still the active host transport. It leaves the
+// negotiated budget authority in place: while no host is attached, spend that
+// a budget-authority host was brokering must fail closed with
+// ErrHostUnavailable rather than run unbrokered.
 func (h *HostRPC) Unbind(s *Server) {
 	if h == nil || s == nil {
 		return
@@ -52,16 +64,26 @@ func (h *HostRPC) Unbind(s *Server) {
 	h.mu.Unlock()
 }
 
-// EnableBudgetAuthority marks the host as supporting budget.* reverse RPCs.
+// EnableBudgetAuthority latches host budget authority for this process.
 func (h *HostRPC) EnableBudgetAuthority() {
-	if h != nil {
-		h.enabled.Store(true)
+	h.SetSessionBudgetAuthority(true)
+}
+
+// SetSessionBudgetAuthority applies a hello's budget_authority claim. true
+// latches host budget authority for the life of the process; false (or an
+// omitted field) is a no-op, so no later controller can lower authority that a
+// host has negotiated: a controller that does not answer budget.* reverse RPCs
+// gets its spend refused rather than run unbrokered. Only a restart clears it.
+func (h *HostRPC) SetSessionBudgetAuthority(enabled bool) {
+	if h != nil && enabled {
+		h.latched.Store(true)
 	}
 }
 
-// BudgetAuthorityEnabled reports whether host budget RPC enforcement is active.
+// BudgetAuthorityEnabled reports whether host budget RPC enforcement is active:
+// the startup floor (initialEnabled) or a hello-negotiated latch.
 func (h *HostRPC) BudgetAuthorityEnabled() bool {
-	return h != nil && h.enabled.Load()
+	return h != nil && (h.initialEnabled || h.latched.Load())
 }
 
 // Call sends a reverse RPC request to the currently attached host and decodes
@@ -167,6 +189,12 @@ func (s *Server) deliverHostResponse(resp Response) {
 		default:
 		}
 	}
+}
+
+func (s *Server) openHostCalls() {
+	s.hostCallMu.Lock()
+	s.hostClosed = false
+	s.hostCallMu.Unlock()
 }
 
 func (s *Server) closePendingHostCalls() {

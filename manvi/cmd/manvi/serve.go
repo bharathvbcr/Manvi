@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	dcredact "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
@@ -215,6 +217,7 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 	defer stop()
 
 	var hostRPC *serve.HostRPC
+	var creditAuthProvider func() serve.RelayCreditAuthorizer
 	if posture == serve.PostureHost {
 		hostRPC = serve.NewHostRPC(hostBudgetRPCEnvEnabled())
 		hostAuth := budget.NewHostAuthorizer(func(callCtx context.Context, op string, params any, result any) error {
@@ -234,6 +237,13 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 			}
 			return nil
 		})()
+		hostCreditAuth := serve.NewHostRelayCreditAuthorizer(hostRPC, 0)
+		creditAuthProvider = func() serve.RelayCreditAuthorizer {
+			if hostRPC.BudgetAuthorityEnabled() {
+				return hostCreditAuth
+			}
+			return nil
+		}
 	}
 
 	// Every devmap client is built for a root the request named and the server
@@ -249,6 +259,10 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 	if os.Getenv("MANVI_REDACT_BINARY") == "" && !isExecutableFile(redactBin) {
 		redactBin = ""
 	}
+	prReviewKeyID, prReviewPrivKey, err := loadPRReviewSigningKeyFromEnv()
+	if err != nil {
+		return err
+	}
 	modules := []serve.Module{
 		serve.HarnessModule{Resolver: resolver},
 		&serve.PRReviewModule{
@@ -258,6 +272,8 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 				CredentialsScrubber: prReviewScrubber,
 				RearmCredentials:    func() { armScrubber(prReviewScrubber, nil) },
 				Devmap:              forRoot,
+				SigningKeyID:        prReviewKeyID,
+				SigningKey:          prReviewPrivKey,
 			},
 		},
 	}
@@ -361,10 +377,8 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 		if memguardSocket != "" {
 			managed.SetMemguardClient(serve.NewMemguardClient(memguardSocket, notes))
 		}
-		var creditAuth serve.RelayCreditAuthorizer
-		if posture == serve.PostureHost && hostRPC.BudgetAuthorityEnabled() {
-			creditAuth = serve.NewHostRelayCreditAuthorizer(hostRPC, 0)
-			managed.SetCreditAuthorizer(creditAuth)
+		if creditAuthProvider != nil {
+			managed.SetCreditAuthorizerProvider(creditAuthProvider)
 		}
 		scan, err = serve.NewScanRunner(serve.ScanDeps{
 			// Every client is built for the root the scan validated, never for
@@ -382,14 +396,14 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 		// names: both the command and the dcverify binary come from operator
 		// scope (environment), the same sources the end-of-turn sensor uses.
 		verify, err = serve.NewVerifyRunner(serve.VerifyDeps{
-			Client:           client,
-			Critic:           newServeCritic(reg),
-			Command:          operatorVerifyCommand(),
-			VerifierBinary:   toolBinary("MANVI_VERIFY_BINARY", "dcverify"),
-			CoverageFile:     os.Getenv("MANVI_COVERAGE"),
-			Devmap:           func(worktree string) serve.DevmapClient { return devmapPool.ForRoot(worktree) },
-			Lease:            managed.Lease("verification"),
-			CreditAuthorizer: creditAuth,
+			Client:                   client,
+			Critic:                   newServeCritic(reg),
+			Command:                  operatorVerifyCommand(),
+			VerifierBinary:           toolBinary("MANVI_VERIFY_BINARY", "dcverify"),
+			CoverageFile:             os.Getenv("MANVI_COVERAGE"),
+			Devmap:                   func(worktree string) serve.DevmapClient { return devmapPool.ForRoot(worktree) },
+			Lease:                    managed.Lease("verification"),
+			CreditAuthorizerProvider: creditAuthProvider,
 		})
 		if err != nil {
 			return err
@@ -401,8 +415,8 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 		if err != nil {
 			return err
 		}
-		if posture == serve.PostureHost && hostRPC.BudgetAuthorityEnabled() {
-			managed.SetCreditAuthorizer(serve.NewHostRelayCreditAuthorizer(hostRPC, 0))
+		if creditAuthProvider != nil {
+			managed.SetCreditAuthorizerProvider(creditAuthProvider)
 		}
 		modules = append(modules, serve.MaviModule{Managed: managed})
 	}
@@ -814,4 +828,37 @@ func resolveWaylodeMcpBinary() (resolved, bin string) {
 
 func isUsableMcpBinary(resolved, bin string) bool {
 	return filepath.IsAbs(resolved) && resolved != unresolvedTool(bin) && isExecutableFile(resolved)
+}
+
+const prReviewSigningKeyFileEnv = "MANVI_PR_REVIEW_SIGNING_KEY_FILE"
+
+// loadPRReviewSigningKeyFromEnv loads an operator-managed persistent Ed25519
+// signing key for `work.review.pr` from MANVI_PR_REVIEW_SIGNING_KEY_FILE when
+// set. Fails closed on relative paths, loose file permissions, malformed keys,
+// or the reserved ephemeral key ID. The variable is removed from this
+// process's environment as soon as it is read, so no child of serve (a managed
+// agent, git, a verifier, all started from childenv.Inherit) learns where the
+// signing key lives.
+func loadPRReviewSigningKeyFromEnv() (string, ed25519.PrivateKey, error) {
+	value, set := os.LookupEnv(prReviewSigningKeyFileEnv)
+	if set {
+		if err := os.Unsetenv(prReviewSigningKeyFileEnv); err != nil {
+			return "", nil, fmt.Errorf("withhold %s from child processes: %w", prReviewSigningKeyFileEnv, err)
+		}
+	}
+	raw := strings.TrimSpace(value)
+	if raw == "" {
+		return "", nil, nil
+	}
+	if !filepath.IsAbs(raw) || strings.ContainsRune(raw, '\x00') {
+		return "", nil, fmt.Errorf("%s needs an absolute path to a mode-restricted Ed25519 signing key file", prReviewSigningKeyFileEnv)
+	}
+	keyID, privKey, err := dc.LoadSigningKey(filepath.Clean(raw))
+	if err != nil {
+		return "", nil, fmt.Errorf("load %s: %w", prReviewSigningKeyFileEnv, err)
+	}
+	if strings.TrimSpace(keyID) == "manvi-pr-review-ephemeral" {
+		return "", nil, fmt.Errorf("%s: key_id %q is reserved for ephemeral keys", prReviewSigningKeyFileEnv, keyID)
+	}
+	return keyID, privKey, nil
 }

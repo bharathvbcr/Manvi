@@ -46,7 +46,9 @@ func (e *HostRPCError) Error() string {
 // sidecar channel (stdio or Unix domain socket).
 type HostRPCCaller func(ctx context.Context, op string, params any, result any) error
 
-type wireTokenUsage struct {
+// HostTokenUsage is the wire token-usage payload sent in budget.settle and
+// budget.retain reverse RPCs to the desktop host.
+type HostTokenUsage struct {
 	Input             int64 `json:"input"`
 	Output            int64 `json:"output"`
 	CacheRead         int64 `json:"cache_read"`
@@ -55,7 +57,8 @@ type wireTokenUsage struct {
 	WebSearchRequests int64 `json:"web_search_requests,omitempty"`
 }
 
-type wireReserveParams struct {
+// HostReserveParams is the wire parameter shape for the budget.reserve reverse RPC.
+type HostReserveParams struct {
 	Provider      string `json:"provider"`
 	Model         string `json:"model"`
 	ServiceTier   string `json:"service_tier,omitempty"`
@@ -66,45 +69,51 @@ type wireReserveParams struct {
 	SessionID     string `json:"session_id,omitempty"`
 }
 
-type wireReserveResult struct {
+// HostReserveResult is the wire result shape returned by the host for budget.reserve.
+type HostReserveResult struct {
 	AttemptID       uint64 `json:"attempt_id"`
 	ReservedNanoUSD int64  `json:"reserved_nano_usd"`
 }
 
-type wireTransportResultParams struct {
+// HostTransportResultParams is the wire parameter shape for the budget.transport_result reverse RPC.
+type HostTransportResultParams struct {
 	AttemptID uint64 `json:"attempt_id"`
 	State     string `json:"state"`
 	Status    int    `json:"status,omitempty"`
 	Refund    bool   `json:"refund,omitempty"`
 }
 
-type wireSettleParams struct {
+// HostSettleParams is the wire parameter shape for the budget.settle reverse RPC.
+type HostSettleParams struct {
 	AttemptID     uint64         `json:"attempt_id"`
 	Provider      string         `json:"provider"`
 	Model         string         `json:"model"`
 	ServiceTier   string         `json:"service_tier,omitempty"`
-	Usage         wireTokenUsage `json:"usage"`
+	Usage         HostTokenUsage `json:"usage"`
 	ChargeNanoUSD int64          `json:"charge_nano_usd"`
 	SessionID     string         `json:"session_id,omitempty"`
 }
 
-type wireSettleResult struct {
+// HostSettleResult is the wire result shape returned by the host for budget.settle.
+type HostSettleResult struct {
 	CostNanoUSD int64 `json:"cost_nano_usd"`
 }
 
-type wireRetainParams struct {
+// HostRetainParams is the wire parameter shape for the budget.retain reverse RPC.
+type HostRetainParams struct {
 	AttemptID    uint64          `json:"attempt_id"`
 	Provider     string          `json:"provider"`
 	Model        string          `json:"model"`
 	ServiceTier  string          `json:"service_tier,omitempty"`
 	BoundNanoUSD int64           `json:"bound_nano_usd"`
-	PartialUsage *wireTokenUsage `json:"partial_usage,omitempty"`
+	PartialUsage *HostTokenUsage `json:"partial_usage,omitempty"`
 	OutputTokens int             `json:"output_tokens,omitempty"`
 	MaxSearches  int             `json:"max_searches,omitempty"`
 	SessionID    string          `json:"session_id,omitempty"`
 }
 
-type wireRetainResult struct {
+// HostRetainResult is the wire result shape returned by the host for budget.retain.
+type HostRetainResult struct {
 	RetainedNanoUSD int64 `json:"retained_nano_usd"`
 }
 
@@ -178,8 +187,8 @@ func (h *HostAuthorizer) Reserve(ctx context.Context, req ReserveRequest) (uint6
 	}
 	callCtx, cancel := h.withTimeout(ctx)
 	defer cancel()
-	var res wireReserveResult
-	err := h.call(callCtx, OpBudgetReserve, wireReserveParams{
+	var res HostReserveResult
+	err := h.call(callCtx, OpBudgetReserve, HostReserveParams{
 		Provider:      req.Provider,
 		Model:         req.Model,
 		ServiceTier:   req.ServiceTier,
@@ -206,7 +215,7 @@ func (h *HostAuthorizer) TransportResult(ctx context.Context, id uint64, r trans
 	}
 	callCtx, cancel := h.withResolveTimeout(ctx)
 	defer cancel()
-	err := h.call(callCtx, OpBudgetTransportResult, wireTransportResultParams{
+	err := h.call(callCtx, OpBudgetTransportResult, HostTransportResultParams{
 		AttemptID: id,
 		State:     string(r.State),
 		Status:    r.Status,
@@ -227,8 +236,8 @@ func (h *HostAuthorizer) Settle(ctx context.Context, req SettleRequest) (int64, 
 	if tier == "" {
 		tier = req.Usage.ServiceTier
 	}
-	var res wireSettleResult
-	err := h.call(callCtx, OpBudgetSettle, wireSettleParams{
+	var res HostSettleResult
+	err := h.call(callCtx, OpBudgetSettle, HostSettleParams{
 		AttemptID:     req.AttemptID,
 		Provider:      req.Provider,
 		Model:         req.Model,
@@ -255,13 +264,13 @@ func (h *HostAuthorizer) Retain(ctx context.Context, req RetainRequest) error {
 	}
 	callCtx, cancel := h.withResolveTimeout(ctx)
 	defer cancel()
-	var partial *wireTokenUsage
+	var partial *HostTokenUsage
 	if req.PartialUsage != nil {
 		u := toWireTokenUsage(req.Provider, *req.PartialUsage)
 		partial = &u
 	}
-	var res wireRetainResult
-	err := h.call(callCtx, OpBudgetRetain, wireRetainParams{
+	var res HostRetainResult
+	err := h.call(callCtx, OpBudgetRetain, HostRetainParams{
 		AttemptID:    req.AttemptID,
 		Provider:     req.Provider,
 		Model:        req.Model,
@@ -309,7 +318,7 @@ func makeSettledCostKey(model string, u llm.Usage) settledCostKey {
 	}
 }
 
-func toWireTokenUsage(provider string, u llm.Usage) wireTokenUsage {
+func toWireTokenUsage(provider string, u llm.Usage) HostTokenUsage {
 	uncached := u.InputTokens - u.CacheReadTokens - u.CacheWriteTokens
 	if uncached < 0 {
 		uncached = 0
@@ -321,7 +330,7 @@ func toWireTokenUsage(provider string, u llm.Usage) wireTokenUsage {
 	if !reasoningIncludedInOutput(provider) && u.ReasoningTokens > 0 {
 		out += u.ReasoningTokens
 	}
-	return wireTokenUsage{
+	return HostTokenUsage{
 		Input:             int64(uncached),
 		Output:            int64(out),
 		CacheRead:         int64(u.CacheReadTokens),

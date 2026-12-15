@@ -111,7 +111,7 @@ type ManagedRunner struct {
 	// is configured, Prepare fails closed on missing/invalid/exhausted envelopes.
 	budgetKey        *[32]byte
 	requireBudget    bool
-	creditAuthorizer RelayCreditAuthorizer
+	creditAuthorizer func() RelayCreditAuthorizer
 	now              func() time.Time
 	// pool enforces aggregate dollar budgets across grouped managed and Mavi runs.
 	pool *BudgetPool
@@ -1010,7 +1010,20 @@ func (r *ManagedRunner) SetBudgetKey(key [32]byte) {
 func (r *ManagedRunner) SetCreditAuthorizer(auth RelayCreditAuthorizer) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.creditAuthorizer = auth
+	if auth == nil {
+		r.creditAuthorizer = nil
+		return
+	}
+	r.creditAuthorizer = func() RelayCreditAuthorizer { return auth }
+}
+
+// SetCreditAuthorizerProvider wires a dynamic resolver for the fail-closed
+// relay credit authorizer consulted during authorizeBudgetEnvelope. Returning
+// nil disables relay credit enforcement for the current call.
+func (r *ManagedRunner) SetCreditAuthorizerProvider(fn func() RelayCreditAuthorizer) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.creditAuthorizer = fn
 }
 
 // SetHarness gives the runner the means to resolve a harness. Without it an

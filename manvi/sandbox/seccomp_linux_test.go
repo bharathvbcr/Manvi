@@ -49,7 +49,7 @@ func TestDenyUnixSocketBPFKernelEnforcement(t *testing.T) {
 		}
 		insCount := len(bpf) / sockFilterInstructionLen
 		prog := unix.SockFprog{
-			Len:    uint16(insCount), // #nosec G115 -- fixed 10-instruction BPF program
+			Len:    uint16(insCount), // #nosec G115 -- fixed 8-instruction BPF program
 			Filter: (*unix.SockFilter)(unsafe.Pointer(&bpf[0])),
 		}
 		if err := unix.Prctl(unix.PR_SET_SECCOMP, unix.SECCOMP_MODE_FILTER, uintptr(unsafe.Pointer(&prog)), 0, 0); err != nil {
@@ -62,6 +62,22 @@ func TestDenyUnixSocketBPFKernelEnforcement(t *testing.T) {
 			t.Fatalf("socket(AF_UNIX) unexpectedly succeeded under seccomp filter")
 		} else if !errors.Is(err, unix.EACCES) {
 			t.Fatalf("socket(AF_UNIX) err = %v, want EACCES", err)
+		}
+
+		// Raw SYS_SOCKET with non-zero upper 32 bits in args[0] must also fail with EACCES,
+		// because the Linux kernel truncates the domain argument to a 32-bit int.
+		for _, domain := range []uintptr{
+			(1 << 32) | uintptr(unix.AF_UNIX),
+			(0xffffffff << 32) | uintptr(unix.AF_UNIX),
+		} {
+			r1, _, errno := unix.Syscall(unix.SYS_SOCKET, domain, unix.SOCK_STREAM, 0)
+			if errno == 0 {
+				_ = unix.Close(int(r1)) // #nosec G115 -- valid file descriptor returned by SYS_SOCKET
+				t.Fatalf("raw SYS_SOCKET(domain=%#x) unexpectedly succeeded under seccomp filter", domain)
+			}
+			if !errors.Is(errno, unix.EACCES) {
+				t.Fatalf("raw SYS_SOCKET(domain=%#x) errno = %v, want EACCES", domain, errno)
+			}
 		}
 
 		// Non-AF_UNIX sockets (AF_INET) must remain allowed by this filter.
