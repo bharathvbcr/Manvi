@@ -166,18 +166,26 @@ pub fn compute_answer(x: i32) -> i32 {
 	})
 
 	// Second commit so `blast --since HEAD~1` and `suspects --since HEAD~1`
-	// exercise a real commit diff.
+	// exercise a real commit diff while retaining TotalCalls and RecordCall for
+	// live `access` and `writers` assertions.
 	writeLiveFixtureFile(t, root, "pkg/calc.go", `package pkg
 
 const SentinelLabel = "`+liveDevmapLiteralSentinel+`"
+
+var TotalCalls int
+
+func RecordCall() {
+	TotalCalls++
+}
 
 func ComputeBase(x int) int {
 	return x * 2
 }
 
 func ComputeAnswer(x int) int {
+	RecordCall()
 	base := ComputeBase(x)
-	return base
+	return base + TotalCalls*0
 }
 `)
 	runLiveGit(ctx, t, root, "add", "pkg/calc.go")
@@ -479,13 +487,37 @@ func TestLiveDevmapCoreAndExtendedCodeQueries(t *testing.T) {
 						}
 					}
 				}
-				if writers, ok := ansMap["writers"].([]any); ok {
-					for i, rawWriter := range writers {
-						w, _ := rawWriter.(map[string]any)
-						if fp, _ := w["file_path"].(string); fp == "" {
-							t.Errorf("%s writers[%d] missing file_path: %v", tc.name, i, w)
+				writers, ok := ansMap["writers"].([]any)
+				if !ok || len(writers) == 0 {
+					t.Fatalf("%s returned no writers for TotalCalls (fixture missing?): %s", tc.name, res.Text)
+				}
+				var foundRecordCall bool
+				for i, rawWriter := range writers {
+					w, _ := rawWriter.(map[string]any)
+					fp, _ := w["file_path"].(string)
+					if fp == "" {
+						t.Errorf("%s writers[%d] missing file_path: %v", tc.name, i, w)
+					}
+					if name, _ := w["symbol"].(string); name == "RecordCall" || strings.HasSuffix(name, "::RecordCall") || strings.HasSuffix(name, ".RecordCall") {
+						foundRecordCall = true
+						if fp != "pkg/calc.go" {
+							t.Errorf("%s RecordCall writer file_path = %q, want pkg/calc.go", tc.name, fp)
 						}
 					}
+				}
+				if !foundRecordCall {
+					t.Errorf("%s writers did not include expected RecordCall writer: %s", tc.name, res.Text)
+				}
+			case "ext_clones":
+				if len(res.Degraded) != 0 {
+					t.Fatalf("ext_clones unexpectedly degraded (fallback?): %v\n%s", res.Degraded, res.Text)
+				}
+				ansMap, ok := answer.(map[string]any)
+				if !ok {
+					t.Fatalf("ext_clones answer is not a JSON object: %s", res.Text)
+				}
+				if unavailable, _ := ansMap["unavailable"].(bool); unavailable {
+					t.Fatalf("ext_clones returned unavailable fallback: %s", res.Text)
 				}
 			}
 		})

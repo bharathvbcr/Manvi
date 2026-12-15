@@ -1,0 +1,17 @@
+{
+  "kind": "migration",
+  "consumers": [
+    "waylode",
+    "jarvis",
+    "cli",
+    "serve"
+  ],
+  "summary": "DevCouncil pin advances from `1d82b1cf` to `cc203919b`: workbench schema 18 -> 19 (adds atomic store-native `agent.propose_item` and `agent.update_item` RPCs; `dc-store` stays 11), `devmap-store` `CURRENT_SCHEMA_VERSION` 34 -> 39 (`MIN_READER` stays 30, `HOST_CONTRACT_VERSION` stays 2), `devmap` MCP schema drops the legacy `root` alias in favor of required `repo_path`, `devmap.Client.Dead` / `ScanDevmap.Dead` returns `devmap.DeadResult`, and live contract tests cover all 12 `devcouncil_code_extended` kinds (`access`, `writers`, `clones`, etc.) with schema enum parity.",
+  "migration_steps": [
+    "Cutover (workbench 18 -> 19): Stop all writers sharing a workbench profile before the first schema-19 write or explicit `work.store.upgrade`, install `devmap`, `dcverify`, `dcstore`, and `dcgrep` built from the pinned DevCouncil commit, and upgrade every host sharing the profile together. Older schema-18 builds refuse an upgraded schema-19 profile with `schema_unsupported`.",
+    "Rollback (workbench 19 -> 18): A binary-only downgrade cannot reopen a schema-19 profile. Before reopening writes, verify `<profile>.pre-schema-18.bak` was written by `dc-store`; to roll back, stop all writers, confirm `<profile>.pre-schema-18.bak` opens cleanly with the schema-18 `dcstore`, replace the profile with that backup (removing stale `-wal`/`-shm` sidecars), and reconcile any tasks, leases, or outbox deliveries acknowledged after cutover.",
+    "Update direct `devmap` MCP callers to pass `repo_path` instead of `root`, and update Go callers of `ScanDevmap.Dead` / `devmap.Client.Dead` to handle `devmap.DeadResult`.",
+    "Consumer pass: Reinstall `devmap`/`dcstore`, re-vendor Waylode, update the Jarvis pin, and run `check:schema-parity`."
+  ],
+  "pr": "#455"
+}

@@ -788,10 +788,27 @@ Seventeen adds a cross-repository execution queue (`work_queue`,
 two-way GitHub issue sync state, an opt-in confirmed durable outbox, and the
 `items.readiness` op. A schema sixteen host does not know these tables and
 cannot enforce their lease or delivery invariants, so it must refuse the
-profile. The release pin
+profile. Nineteen adds dedicated store-native agent workbench RPCs (`agent.propose_item`
+and `agent.update_item`) enforcing field bounds, per-task budgets,
+per-repository caps, replay detection, and agent log-region appends in one
+transaction. It changes no table, and is a hard fence because older hosts do
+not know these event kinds and must refuse the profile. The release pin
 (`scripts/module-pins.txt`, DevCouncil) carries workbench 19 with
 `dc-store` 11, as recorded in `CHANGELOG.md`; a Manvi built before that move
 refuses an upgraded profile.
+
+**Schema 18 to 19 cutover and rollback.** Before the first schema-19 write or
+explicit `store.upgrade` (`work.store.upgrade`), stop every writer sharing the
+workbench profile (Manvi, Waylode, and direct `dcstore` callers) and upgrade
+all hosts sharing that profile together. Before advancing `work_meta.version`
+from 18 to 19, `dc-store` writes and verifies `<profile>.pre-schema-18.bak`
+(`VACUUM INTO`, `PRAGMA quick_check`, and schema-version match). A binary-only
+downgrade to a schema-18 build cannot reopen an upgraded schema-19 profile
+(`schema_unsupported`). To roll back after cutover, stop all writers, confirm
+`<profile>.pre-schema-18.bak` opens cleanly under the schema-18 `dcstore`,
+replace the profile with that backup (removing any stale `-wal`/`-shm`
+sidecars), and reconcile any tasks, leases, or confirmed outbox deliveries
+acknowledged after cutover before reopening writes.
 
 `enhancements.create` requires the normal mutation identity plus `task_id`,
 `source_revision`, a nonempty `fields` subset of title/description, and nonblank
