@@ -132,6 +132,10 @@ func buildProtocol(
 	if strings.TrimSpace(cfg.Effort) != "" {
 		reasoningEffort = cfg.Effort
 	}
+	var retrievalArm any
+	if strings.TrimSpace(cfg.RetrievalArm) != "" {
+		retrievalArm = cfg.RetrievalArm
+	}
 
 	return map[string]any{
 		"runner":             "manvibench",
@@ -143,6 +147,7 @@ func buildProtocol(
 		"top_p":              topP,
 		"think":              cfg.Think,
 		"reasoning_effort":   reasoningEffort,
+		"retrieval_arm":      retrievalArm,
 		"share_gpu":          cfg.ShareGPU,
 		"concurrency":        1,
 		"shell_env":          "scrubbed",

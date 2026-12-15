@@ -71,6 +71,11 @@ type Deps struct {
 	// temp/state directory permitted for writes under ContainmentWorkspace.
 	// When empty, Linux bwrap uses an ephemeral --tmpfs /tmp.
 	ExecContainmentTmpDir string
+	// ExecExtraEnv supplies explicit KEY=VALUE entries merged into the
+	// allowlisted child environment of devcouncil_exec_command without mutating
+	// the parent process environment or broadening childEnvAllowlist. Entries
+	// naming withheld provider credentials, PWD, or GIT_CONFIG_* are ignored.
+	ExecExtraEnv []string
 	// ForgeRouteBin overrides the path to the optional `forge-route` Mac-side
 	// offload router binary. When empty, execCommand reads MANVI_FORGE_ROUTE_BIN;
 	// PATH is never searched. Offload is strictly opt-in: nothing is sent to

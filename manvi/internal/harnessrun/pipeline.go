@@ -28,6 +28,7 @@ type PipelineConfig struct {
 	ExecContainmentAllowPaths []string
 	ExecContainmentDenyPaths  []string
 	ExecContainmentTmpDir     string
+	ExecExtraEnv              []string
 	Approver                  ui.Approver
 	SubAgent                  devcouncil.SubAgentRunner
 	WithholdBatch             bool
@@ -132,6 +133,7 @@ func BuildPipeline(cfg PipelineConfig) (*Pipeline, error) {
 		ExecContainmentAllowPaths: cfg.ExecContainmentAllowPaths,
 		ExecContainmentDenyPaths:  cfg.ExecContainmentDenyPaths,
 		ExecContainmentTmpDir:     cfg.ExecContainmentTmpDir,
+		ExecExtraEnv:              cfg.ExecExtraEnv,
 		KnownSecret: func(text string) bool {
 			return scrubber.Clean(text) != text
 		},

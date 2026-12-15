@@ -12,6 +12,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
+	"github.com/bharathvbcr/Manvi/manvi/childenv"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
@@ -144,7 +145,7 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 		defer func() { _ = wrapped.Close() }()
 
 		start = time.Now()
-		outText, exitCode, timedOut, runErr = runArgv(cmdCtx, r.deps.Root, wrapped.Argv, wrapped.ExtraFiles...)
+		outText, exitCode, timedOut, runErr = runArgvWithEnv(cmdCtx, r.deps.Root, wrapped.Argv, r.deps.ExecExtraEnv, wrapped.ExtraFiles...)
 	}
 	elapsed := time.Since(start)
 
@@ -215,8 +216,14 @@ func runShell(ctx context.Context, dir, command string) (string, int, bool, erro
 // runArgv is runShell for an argv the caller has already built, which is how a
 // contained command reaches the one child-process owner.
 func runArgv(ctx context.Context, dir string, argv []string, extraFiles ...*os.File) (string, int, bool, error) {
+	return runArgvWithEnv(ctx, dir, argv, nil, extraFiles...)
+}
+
+// runArgvWithEnv runs argv with sanitizedEnv(dir) plus any caller-scoped
+// extraEnv entries merged safely onto the child environment.
+func runArgvWithEnv(ctx context.Context, dir string, argv []string, extraEnv []string, extraFiles ...*os.File) (string, int, bool, error) {
 	res := runProc(ctx, procSpec{
-		argv: argv, dir: dir, env: sanitizedEnv(dir),
+		argv: argv, dir: dir, env: sanitizedEnvWithExtra(dir, extraEnv),
 		extraFiles:  extraFiles,
 		stdoutLimit: 1024 * 1024, combined: true,
 	})
@@ -231,6 +238,45 @@ func runArgv(ctx context.Context, dir string, argv []string, extraFiles ...*os.F
 		return output, 0, false, res.err
 	}
 	return output, res.exitCode, false, nil
+}
+
+// sanitizedEnvWithExtra merges explicit caller-scoped KEY=VALUE entries into
+// sanitizedEnv(dir) without mutating the parent process environment or
+// broadening childEnvAllowlist. Withheld provider credentials, PWD, and
+// GIT_CONFIG_* entries are refused and ignored.
+func sanitizedEnvWithExtra(dir string, extra []string) []string {
+	env := sanitizedEnv(dir)
+	if len(extra) == 0 {
+		return env
+	}
+	withheld := make(map[string]bool)
+	for _, name := range childenv.Withheld() {
+		withheld[childenv.Key(name)] = true
+	}
+	index := make(map[string]int, len(env))
+	for i, entry := range env {
+		if k, _, ok := strings.Cut(entry, "="); ok {
+			index[childenv.Key(k)] = i
+		}
+	}
+	for _, entry := range extra {
+		k, _, ok := strings.Cut(entry, "=")
+		if !ok || strings.TrimSpace(k) == "" {
+			continue
+		}
+		folded := childenv.Key(k)
+		upper := strings.ToUpper(k)
+		if withheld[folded] || upper == "PWD" || strings.HasPrefix(upper, "GIT_CONFIG_") {
+			continue
+		}
+		if pos, exists := index[folded]; exists {
+			env[pos] = entry
+		} else {
+			index[folded] = len(env)
+			env = append(env, entry)
+		}
+	}
+	return env
 }
 
 // sanitizedEnv builds the environment an agent-authored command runs under.

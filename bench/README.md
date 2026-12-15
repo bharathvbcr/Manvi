@@ -108,6 +108,33 @@ except in `no-nativetools`.
 what makes a cell reproducible; omitting `--seed` on a multi-repeat run still
 pins to `0 .. repeat-1`.
 
+### Paired retrieval arms (`manvibench --retrieval-arm`)
+
+`manvibench` supports `--retrieval-arm` (`grep`, `ask`, `context_pack`) to run
+paired retrieval comparisons without altering default benchmark behavior when
+omitted:
+
+- **Tool-registry enforcement**: `grep` removes DevMap navigation tools
+  (`GroupNav` / `devmap_*`) from the episode's tool registry; `ask` removes
+  `devcouncil_grep` (and `devmap_context_pack`) so each arm exercises its
+  assigned retrieval surface rather than differing by prompt text alone.
+- **Per-arm dispatch telemetry**: each episode records per-tool and per-arm
+  dispatch counts (`arm`, `dispatch_counts`, `arm_dispatches`,
+  `grep_dispatches`, `ask_dispatches`, `pack_dispatches`, `nav_dispatches`)
+  under `manvi.retrieval`.
+- **Protocol & pooling isolation**: `retrieval_arm` is recorded in the episode
+  `protocol` block (`null` when omitted) and included in
+  `mh.pool.PROTOCOL_KEYS`. `compare.py` refuses to pool runs with different
+  `retrieval_arm` values under the same `(model, config)` cell while preserving
+  pooling for same-arm repeat extensions.
+- **Child-only environment propagation**: `manvibench` never mutates its own
+  process environment with `os.Setenv`; `DEVMAP_EXP_CONTEXT_PACK=1` is wired
+  only through the child-process `ExecExtraEnv` boundary for `context_pack`.
+- **Availability**: `--retrieval-arm context_pack` is currently refused until
+  `devmap_context_pack` (DevCouncil #567) merges and Manvi's DevCouncil pin is
+  bumped. Do not publish paired retrieval conclusions until real paired runs
+  are recorded.
+
 ### API-served arms (Cerebras)
 
 Two hosted models are addressable, in addition to local ollama:

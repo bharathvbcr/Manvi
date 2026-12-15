@@ -14,10 +14,12 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/agent"
+	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/replay"
 	"github.com/bharathvbcr/Manvi/manvi/session"
+	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
 func TestLoadAll19Tasks(t *testing.T) {
@@ -256,25 +258,261 @@ func TestNormalizeRetrievalArmAndPromptGuidance(t *testing.T) {
 		want string
 		sub  string
 	}{
-		{"", RetrievalArmDefault, ""},
-		{"grep", RetrievalArmGrep, "Retrieval arm (grep)"},
-		{"ASK", RetrievalArmAsk, "Retrieval arm (ask)"},
-		{" context_pack ", RetrievalArmContextPack, "devmap_context_pack"},
+		{"", retrievalArmDefault, ""},
+		{"grep", retrievalArmGrep, "Retrieval arm (grep)"},
+		{"ASK", retrievalArmAsk, "Retrieval arm (ask)"},
+		{" context_pack ", retrievalArmContextPack, "devmap_context_pack"},
 	} {
-		got, err := NormalizeRetrievalArm(tc.in)
+		got, err := normalizeRetrievalArm(tc.in)
 		if err != nil {
-			t.Fatalf("NormalizeRetrievalArm(%q) unexpected error: %v", tc.in, err)
+			t.Fatalf("normalizeRetrievalArm(%q) unexpected error: %v", tc.in, err)
 		}
 		if got != tc.want {
-			t.Fatalf("NormalizeRetrievalArm(%q) = %q, want %q", tc.in, got, tc.want)
+			t.Fatalf("normalizeRetrievalArm(%q) = %q, want %q", tc.in, got, tc.want)
 		}
 		prompt := buildBenchSystemPrompt(Task{}, "/tmp/ws", got)
 		if tc.sub != "" && !strings.Contains(prompt, tc.sub) {
 			t.Fatalf("prompt for arm %q missing %q: %s", got, tc.sub, prompt)
 		}
 	}
-	if _, err := NormalizeRetrievalArm("vector_db"); err == nil {
-		t.Fatal("expected NormalizeRetrievalArm to reject unknown arm")
+	if _, err := normalizeRetrievalArm("vector_db"); err == nil {
+		t.Fatal("expected normalizeRetrievalArm to reject unknown arm")
+	}
+	if got := childEnvForRetrievalArm(retrievalArmContextPack); len(got) != 1 || got[0] != "DEVMAP_EXP_CONTEXT_PACK=1" {
+		t.Fatalf("childEnvForRetrievalArm(context_pack) = %v, want [DEVMAP_EXP_CONTEXT_PACK=1]", got)
+	}
+	for _, arm := range []string{retrievalArmDefault, retrievalArmGrep, retrievalArmAsk} {
+		if got := childEnvForRetrievalArm(arm); len(got) != 0 {
+			t.Fatalf("childEnvForRetrievalArm(%q) = %v, want empty", arm, got)
+		}
+	}
+}
+
+func TestRetrievalArmRefusesContextPackUntilDevCouncil567(t *testing.T) {
+	t.Setenv("DEVMAP_EXP_CONTEXT_PACK", "")
+	_ = os.Unsetenv("DEVMAP_EXP_CONTEXT_PACK")
+
+	benchRoot := repoBenchRoot(t)
+	tmp := t.TempDir()
+	_, err := Run(context.Background(), RunnerConfig{
+		BenchRoot:        benchRoot,
+		ResultsDir:       filepath.Join(tmp, "results"),
+		WorkDir:          filepath.Join(tmp, "work"),
+		Model:            "replay-test-model",
+		Tasks:            []string{"binsearch"},
+		Repeat:           1,
+		RetrievalArm:     retrievalArmContextPack,
+		AllowUncontained: true,
+		ProviderOverride: newBinsearchReplayProvider(1),
+	})
+	if err == nil {
+		t.Fatal("expected Run to refuse --retrieval-arm context_pack until DevCouncil #567 merges")
+	}
+	if !strings.Contains(err.Error(), "DevCouncil #567") || !strings.Contains(err.Error(), "pin bump") {
+		t.Fatalf("unexpected error for context_pack refusal: %v", err)
+	}
+	if _, exists := os.LookupEnv("DEVMAP_EXP_CONTEXT_PACK"); exists {
+		t.Fatal("Run must not set DEVMAP_EXP_CONTEXT_PACK in the runner process environment")
+	}
+}
+
+func TestRetrievalArmRegistryEnforcementAndDispatchCounts(t *testing.T) {
+	// Unit-check tool registry enforcement directly.
+	reg := tools.NewRegistry(bus.New())
+	for _, spec := range []struct {
+		name  string
+		group string
+	}{
+		{"devcouncil_read_file", tools.GroupCore},
+		{"devcouncil_grep", tools.GroupCore},
+		{"devcouncil_code", tools.GroupNav},
+		{"devcouncil_code_extended", tools.GroupNav},
+		{"devcouncil_graph_query", tools.GroupNav},
+		{"devmap_context_pack", tools.GroupNav},
+	} {
+		if err := reg.Register(tools.Tool{
+			Schema: llm.ToolSchema{Name: spec.name, InputSchema: json.RawMessage(`{"type":"object"}`)},
+			Group:  spec.group,
+			Handler: func(_ context.Context, _ tools.Call) tools.Result {
+				return tools.Result{Text: "ok"}
+			},
+		}); err != nil {
+			t.Fatalf("register %s: %v", spec.name, err)
+		}
+	}
+	grepReg := applyRetrievalArmToRegistry(reg, retrievalArmGrep)
+	if !grepReg.Has("devcouncil_grep") || !grepReg.Has("devcouncil_read_file") {
+		t.Fatal("grep arm must keep devcouncil_grep and devcouncil_read_file")
+	}
+	for _, excluded := range []string{"devcouncil_code", "devcouncil_code_extended", "devcouncil_graph_query", "devmap_context_pack"} {
+		if grepReg.Has(excluded) {
+			t.Fatalf("grep arm must exclude %s from tool registry", excluded)
+		}
+	}
+	askReg := applyRetrievalArmToRegistry(reg, retrievalArmAsk)
+	if askReg.Has("devcouncil_grep") || askReg.Has("devmap_context_pack") {
+		t.Fatal("ask arm must exclude devcouncil_grep and devmap_context_pack from tool registry")
+	}
+	if !askReg.Has("devcouncil_code") || !askReg.Has("devcouncil_read_file") {
+		t.Fatal("ask arm must keep devcouncil_code and devcouncil_read_file")
+	}
+
+	// End-to-end replay check: grep arm dispatches devcouncil_grep and records
+	// protocol.retrieval_arm + per-arm dispatch counts; ask arm rejects
+	// devcouncil_grep and records devcouncil_code(ask_evidence) dispatches;
+	// compare.py refuses to pool grep and ask into one cell.
+	benchRoot := repoBenchRoot(t)
+	tmp := t.TempDir()
+	resultsDir := filepath.Join(tmp, "results")
+	workDir := filepath.Join(tmp, "work")
+
+	grepArgs, _ := json.Marshal(map[string]any{"pattern": "merge_intervals"})
+	askArgs, _ := json.Marshal(map[string]any{"kind": "ask_evidence", "query": "merge_intervals"})
+	makeArmProvider := func(toolName string, args json.RawMessage) llm.Provider {
+		return replay.New(replay.Fixture{
+			Provider: "replay",
+			Capabilities: []llm.Capability{{
+				Provider:        "replay",
+				Model:           "replay-test-model",
+				ContextWindow:   65536,
+				MaxOutputTokens: 8192,
+				SupportsTools:   true,
+			}},
+			Turns: []replay.Turn{
+				{
+					Message: llm.Message{
+						Role: llm.RoleAssistant,
+						Content: []llm.ContentBlock{
+							llm.ToolCallBlock{ID: "call-1", Name: toolName, Arguments: args},
+						},
+					},
+					StopReason: llm.StopToolUse,
+					Usage:      llm.Usage{InputTokens: 120, OutputTokens: 20},
+				},
+				{
+					Message: llm.Message{
+						Role:    llm.RoleAssistant,
+						Content: []llm.ContentBlock{llm.TextBlock{Text: "Done."}},
+					},
+					StopReason: llm.StopEndTurn,
+					Usage:      llm.Usage{InputTokens: 140, OutputTokens: 15},
+				},
+			},
+		})
+	}
+
+	seedBase := 50
+	var outBuf, notesBuf bytes.Buffer
+	grepRes, err := Run(context.Background(), RunnerConfig{
+		BenchRoot:        benchRoot,
+		ResultsDir:       resultsDir,
+		WorkDir:          workDir,
+		Model:            "replay-test-model",
+		ConfigName:       "manvi",
+		Tag:              "arm-grep",
+		Tasks:            []string{"intervals"},
+		Repeat:           1,
+		RepOffset:        0,
+		MaxSteps:         5,
+		Timeout:          1 * time.Minute,
+		Seed:             &seedBase,
+		RetrievalArm:     retrievalArmGrep,
+		AllowUncontained: !hasLiveOSBackend(),
+		Out:              &outBuf,
+		Notes:            &notesBuf,
+		ProviderOverride: makeArmProvider("devcouncil_grep", grepArgs),
+	})
+	if err != nil {
+		t.Fatalf("grep arm Run failed: %v\nnotes:\n%s", err, notesBuf.String())
+	}
+	grepRaw, err := os.ReadFile(filepath.Join(grepRes.OutDir, "intervals.rep0.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var grepEp EpisodePayload
+	if err := json.Unmarshal(grepRaw, &grepEp); err != nil {
+		t.Fatal(err)
+	}
+	if grepEp.Protocol["retrieval_arm"] != retrievalArmGrep {
+		t.Fatalf("grep protocol.retrieval_arm = %#v, want %q", grepEp.Protocol["retrieval_arm"], retrievalArmGrep)
+	}
+	if grepEp.Manvi.Retrieval.Arm != retrievalArmGrep || grepEp.Manvi.Retrieval.GrepDispatches != 1 || grepEp.Manvi.Retrieval.ArmDispatches != 1 {
+		t.Fatalf("unexpected grep retrieval telemetry: %+v", grepEp.Manvi.Retrieval)
+	}
+
+	// Resuming the same cell dir with a different arm must be refused.
+	if _, err := Run(context.Background(), RunnerConfig{
+		BenchRoot:        benchRoot,
+		ResultsDir:       resultsDir,
+		WorkDir:          workDir,
+		Model:            "replay-test-model",
+		ConfigName:       "manvi",
+		Tag:              "arm-grep",
+		Tasks:            []string{"intervals"},
+		Repeat:           1,
+		RepOffset:        0,
+		MaxSteps:         5,
+		Timeout:          1 * time.Minute,
+		Seed:             &seedBase,
+		RetrievalArm:     retrievalArmAsk,
+		AllowUncontained: !hasLiveOSBackend(),
+		Out:              &outBuf,
+		Notes:            &notesBuf,
+		ProviderOverride: makeArmProvider("devcouncil_code", askArgs),
+	}); err == nil || !strings.Contains(err.Error(), "refusing to mix retrieval_arm") {
+		t.Fatalf("expected mixed-arm resume refusal, got: %v", err)
+	}
+
+	askRes, err := Run(context.Background(), RunnerConfig{
+		BenchRoot:        benchRoot,
+		ResultsDir:       resultsDir,
+		WorkDir:          workDir,
+		Model:            "replay-test-model",
+		ConfigName:       "manvi",
+		Tag:              "arm-ask",
+		Tasks:            []string{"intervals"},
+		Repeat:           1,
+		RepOffset:        1,
+		MaxSteps:         5,
+		Timeout:          1 * time.Minute,
+		Seed:             &seedBase,
+		RetrievalArm:     retrievalArmAsk,
+		AllowUncontained: !hasLiveOSBackend(),
+		Out:              &outBuf,
+		Notes:            &notesBuf,
+		ProviderOverride: makeArmProvider("devcouncil_code", askArgs),
+	})
+	if err != nil {
+		t.Fatalf("ask arm Run failed: %v\nnotes:\n%s", err, notesBuf.String())
+	}
+	askRaw, err := os.ReadFile(filepath.Join(askRes.OutDir, "intervals.rep1.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var askEp EpisodePayload
+	if err := json.Unmarshal(askRaw, &askEp); err != nil {
+		t.Fatal(err)
+	}
+	if askEp.Protocol["retrieval_arm"] != retrievalArmAsk {
+		t.Fatalf("ask protocol.retrieval_arm = %#v, want %q", askEp.Protocol["retrieval_arm"], retrievalArmAsk)
+	}
+	if askEp.Manvi.Retrieval.Arm != retrievalArmAsk || askEp.Manvi.Retrieval.AskDispatches != 1 || askEp.Manvi.Retrieval.NavDispatches != 1 || askEp.Manvi.Retrieval.ArmDispatches != 1 {
+		t.Fatalf("unexpected ask retrieval telemetry: %+v", askEp.Manvi.Retrieval)
+	}
+
+	// bench/compare.py must refuse to pool grep (rep 0) and ask (rep 1) under
+	// the same (model, config) key because protocol.retrieval_arm differs.
+	cmpCmd := exec.CommandContext(context.Background(), "python3", filepath.Join(benchRoot, "compare.py"),
+		"--tag", "arm-grep,arm-ask",
+		"--no-coverage-audit",
+	)
+	cmpCmd.Env = append(os.Environ(), "MH_RESULTS="+resultsDir)
+	cmpOut, err := cmpCmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected compare.py to refuse pooling grep and ask arms, but it succeeded:\n%s", string(cmpOut))
+	}
+	if !strings.Contains(string(cmpOut), "retrieval_arm") {
+		t.Fatalf("expected compare.py refusal to name retrieval_arm drift, got:\n%s", string(cmpOut))
 	}
 }
 
@@ -287,6 +525,7 @@ var expectedProtocolKeys = []string{
 	"top_p",
 	"think",
 	"reasoning_effort",
+	"retrieval_arm",
 	"share_gpu",
 	"concurrency",
 	"shell_env",

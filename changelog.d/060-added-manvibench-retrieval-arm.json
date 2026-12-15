@@ -1,0 +1,8 @@
+{
+  "kind": "added",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "`manvibench` accepts `--retrieval-arm` (`grep`, `ask`, `context_pack`) to run paired retrieval comparisons with tool-registry enforcement (hiding DevMap navigation tools on `grep` and hiding `devcouncil_grep` on `ask`), per-arm tool dispatch counts in `manvi.retrieval`, `protocol.retrieval_arm` recorded and checked by `bench/mh/pool.py` / `bench/compare.py`, and child-process-only `DEVMAP_EXP_CONTEXT_PACK` environment propagation without mutating the runner process environment. `--retrieval-arm context_pack` is refused until `devmap_context_pack` (DevCouncil #567) merges and the DevCouncil pin in Manvi is bumped.",
+  "pr": 538
+}

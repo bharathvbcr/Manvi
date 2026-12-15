@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -21,25 +22,88 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/llm/replay"
 	"github.com/bharathvbcr/Manvi/manvi/llm/xai"
 	"github.com/bharathvbcr/Manvi/manvi/session"
+	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
-// Retrieval arm constants for paired DevMap retrieval experiments.
+// Retrieval arm values for paired DevMap retrieval experiments.
 const (
-	RetrievalArmDefault     = ""
-	RetrievalArmGrep        = "grep"
-	RetrievalArmAsk         = "ask"
-	RetrievalArmContextPack = "context_pack"
+	retrievalArmDefault     = ""
+	retrievalArmGrep        = "grep"
+	retrievalArmAsk         = "ask"
+	retrievalArmContextPack = "context_pack"
 )
 
-// NormalizeRetrievalArm validates and normalizes a --retrieval-arm value.
-func NormalizeRetrievalArm(raw string) (string, error) {
+// normalizeRetrievalArm validates and normalizes a --retrieval-arm value.
+func normalizeRetrievalArm(raw string) (string, error) {
 	arm := strings.ToLower(strings.TrimSpace(raw))
 	switch arm {
-	case RetrievalArmDefault, RetrievalArmGrep, RetrievalArmAsk, RetrievalArmContextPack:
+	case retrievalArmDefault, retrievalArmGrep, retrievalArmAsk, retrievalArmContextPack:
 		return arm, nil
 	default:
 		return "", fmt.Errorf("invalid --retrieval-arm %q (expected grep, ask, or context_pack)", raw)
 	}
+}
+
+// refuseUnavailableRetrievalArm rejects arms whose backing DevMap tool is not
+// yet present in the pinned DevCouncil version.
+func refuseUnavailableRetrievalArm(arm string) error {
+	if arm == retrievalArmContextPack {
+		return fmt.Errorf("--retrieval-arm %q is not available yet: devmap_context_pack is pending DevCouncil #567 and a subsequent DevCouncil pin bump in Manvi", arm)
+	}
+	return nil
+}
+
+// childEnvForRetrievalArm returns per-episode child environment entries for
+// devcouncil_exec_command without mutating the runner's own process env.
+func childEnvForRetrievalArm(arm string) []string {
+	if arm == retrievalArmContextPack {
+		return []string{"DEVMAP_EXP_CONTEXT_PACK=1"}
+	}
+	return nil
+}
+
+// applyRetrievalArmToRegistry enforces the selected retrieval arm in the tool
+// registry so arms differ by their actual offered/dispatchable tool surface
+// rather than by prompt wording alone.
+func applyRetrievalArmToRegistry(reg *tools.Registry, arm string) *tools.Registry {
+	if reg == nil {
+		return nil
+	}
+	switch arm {
+	case retrievalArmGrep:
+		return reg.Subset(func(t tools.Tool) bool {
+			return t.Group != tools.GroupNav && !strings.HasPrefix(t.Schema.Name, "devmap_")
+		})
+	case retrievalArmAsk:
+		return reg.Subset(func(t tools.Tool) bool {
+			return t.Schema.Name != "devcouncil_grep" && t.Schema.Name != "devmap_context_pack"
+		})
+	case retrievalArmContextPack:
+		return reg.Subset(func(t tools.Tool) bool {
+			return t.Schema.Name != "devcouncil_grep" && t.Schema.Name != "devmap_ask"
+		})
+	default:
+		return reg
+	}
+}
+
+func checkExistingEpisodeArm(epPath, wantArm string) error {
+	raw, err := os.ReadFile(epPath)
+	if err != nil {
+		return nil
+	}
+	var existing struct {
+		Protocol map[string]any `json:"protocol"`
+	}
+	if err := json.Unmarshal(raw, &existing); err != nil {
+		return nil
+	}
+	gotArm, _ := existing.Protocol["retrieval_arm"].(string)
+	if gotArm != wantArm {
+		return fmt.Errorf("refusing to mix retrieval_arm %q with existing episode %s recorded under %q; use a distinct --config/--tag or --force",
+			wantArm, filepath.Base(epPath), gotArm)
+	}
+	return nil
 }
 
 // RunnerConfig controls a manvibench sweep over bench/tasks/.
@@ -131,27 +195,14 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		cfg.WorkDir = filepath.Join(cfg.BenchRoot, ".manvibench-work")
 	}
 
-	retrievalArm, err := NormalizeRetrievalArm(cfg.RetrievalArm)
+	retrievalArm, err := normalizeRetrievalArm(cfg.RetrievalArm)
 	if err != nil {
 		return RunResult{}, err
 	}
-	cfg.RetrievalArm = retrievalArm
-
-	// Gate experimental devmap_context_pack explicitly for the context_pack arm
-	// and keep it disabled for paired baseline arms (grep, ask).
-	prevExp, hadExp := os.LookupEnv("DEVMAP_EXP_CONTEXT_PACK")
-	if retrievalArm == RetrievalArmContextPack {
-		_ = os.Setenv("DEVMAP_EXP_CONTEXT_PACK", "1")
-	} else if retrievalArm == RetrievalArmGrep || retrievalArm == RetrievalArmAsk {
-		_ = os.Unsetenv("DEVMAP_EXP_CONTEXT_PACK")
+	if err := refuseUnavailableRetrievalArm(retrievalArm); err != nil {
+		return RunResult{}, err
 	}
-	defer func() {
-		if hadExp {
-			_ = os.Setenv("DEVMAP_EXP_CONTEXT_PACK", prevExp)
-		} else {
-			_ = os.Unsetenv("DEVMAP_EXP_CONTEXT_PACK")
-		}
-	}()
+	cfg.RetrievalArm = retrievalArm
 
 	allowUncontained := IsUncontainedOptOut(cfg.AllowUncontained)
 	if !allowUncontained {
@@ -329,6 +380,9 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 			epPath := filepath.Join(outdir, EpisodeFilename(task.Meta.Name, rep))
 			if !cfg.Force {
 				if _, err := os.Stat(epPath); err == nil {
+					if armErr := checkExistingEpisodeArm(epPath, cfg.RetrievalArm); armErr != nil {
+						return RunResult{}, armErr
+					}
 					kept++
 					_, _ = fmt.Fprintf(cfg.Out, "  %-24s skip existing %s\n", task.Meta.Name, EpisodeFilename(task.Meta.Name, rep))
 					continue
@@ -421,12 +475,15 @@ func runOneEpisode(
 		ExecContainment:          containmentMode,
 		ExecContainmentDenyPaths: denyPaths,
 		ExecContainmentTmpDir:    privateTmpDir,
+		ExecExtraEnv:             childEnvForRetrievalArm(cfg.RetrievalArm),
 		SubAgent:                 subRunner,
 	})
 	if err != nil {
 		return EpisodePayload{}, err
 	}
 	defer pipeline.Close()
+
+	episodeTools := applyRetrievalArmToRegistry(pipeline.Tools, cfg.RetrievalArm)
 
 	epCtx, cancel := context.WithTimeout(ctx, cfg.Timeout)
 	defer cancel()
@@ -444,7 +501,7 @@ func runOneEpisode(
 		providerOverride = rp
 	}
 
-	env, err := harnessrun.BuildRunEnv(epCtx, cfg.Notes, reg, pipeline.Tools, harnessrun.RunEnvHooks{
+	env, err := harnessrun.BuildRunEnv(epCtx, cfg.Notes, reg, episodeTools, harnessrun.RunEnvHooks{
 		ProviderOverride:      providerOverride,
 		ModelOverride:         cfg.Model,
 		EffortOverride:        cfg.Effort,
@@ -456,9 +513,9 @@ func runOneEpisode(
 
 	log := session.NewLog()
 	coreOnly := harnessrun.CoreToolsOnly(reg, env.Provider.Name())
-	harnessrun.ReplayToolActivations(log, pipeline.Tools)
-	harnessrun.AttachToolActivationLogger(log, pipeline.Tools)
-	surface := harnessrun.BuildTurnSurface(pipeline.Tools, coreOnly, harnessrun.DynamicToolsEnabled(reg, env.Provider.Name()), nil)
+	harnessrun.ReplayToolActivations(log, episodeTools)
+	harnessrun.AttachToolActivationLogger(log, episodeTools)
+	surface := harnessrun.BuildTurnSurface(episodeTools, coreOnly, harnessrun.DynamicToolsEnabled(reg, env.Provider.Name()), nil)
 	if surface.Dynamic {
 		harnessrun.PrepareSessionTools(reg, log, surface.Tools, env.Provider.Name())
 	}
@@ -515,6 +572,7 @@ func runOneEpisode(
 	wallS := round1(time.Since(started).Seconds())
 
 	tel, toolErrors, errSamples := CollectTelemetry(outcome, log, busStats, subMeter)
+	setRetrievalArmTelemetry(&tel.Retrieval, cfg.RetrievalArm)
 
 	verifyCtx, verifyCancel := context.WithTimeout(ctx, time.Duration(task.Meta.Timeout+30)*time.Second)
 	defer verifyCancel()
@@ -584,12 +642,12 @@ func buildBenchSystemPrompt(task Task, sandboxDir, retrievalArm string) string {
 	b.WriteString("Solve the coding task inside the workspace directory using the provided tools.\n")
 	b.WriteString("Do not modify protected test files. Run the provided tests to verify your fix before finishing.\n")
 	switch retrievalArm {
-	case RetrievalArmGrep:
-		b.WriteString("Retrieval arm (grep): locate relevant files using standard text search/grep and file reads; do not invoke devmap ask or devmap context-pack.\n")
-	case RetrievalArmAsk:
-		b.WriteString("Retrieval arm (ask): prefer devmap_ask / `devmap ask` for initial code discovery before reading full files.\n")
-	case RetrievalArmContextPack:
-		b.WriteString("Retrieval arm (context_pack): prefer devmap_context_pack / `devmap context-pack` (with DEVMAP_EXP_CONTEXT_PACK=1) to obtain bounded focal bodies and neighbor skeletons in one call.\n")
+	case retrievalArmGrep:
+		b.WriteString("Retrieval arm (grep): locate relevant files using standard text search/grep (`devcouncil_grep`) and file reads; DevMap code-graph tools are disabled for this arm.\n")
+	case retrievalArmAsk:
+		b.WriteString("Retrieval arm (ask): locate relevant files using DevMap code-graph tools (`devcouncil_code` with `kind=ask_evidence` / `explore` or `devmap ask`); `devcouncil_grep` is disabled for this arm.\n")
+	case retrievalArmContextPack:
+		b.WriteString("Retrieval arm (context_pack): prefer `devmap_context_pack` / `devmap context-pack` (with `DEVMAP_EXP_CONTEXT_PACK=1` set in the child environment) to obtain bounded focal bodies and neighbor skeletons in one call.\n")
 	}
 	fmt.Fprintf(&b, "Workspace: %s\n", sandboxDir)
 	if len(task.Meta.Protect) > 0 {

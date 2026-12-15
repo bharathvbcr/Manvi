@@ -179,3 +179,37 @@ func TestSanitizedEnvRefusesALeaseShimDirectoryTheAgentCouldControl(t *testing.T
 		}
 	})
 }
+
+func TestSanitizedEnvWithExtraScopesChildOnlyAndRefusesProtectedKeys(t *testing.T) {
+	t.Setenv("DEVMAP_EXP_CONTEXT_PACK", "")
+	_ = os.Unsetenv("DEVMAP_EXP_CONTEXT_PACK")
+
+	dir := t.TempDir()
+	env := sanitizedEnvWithExtra(dir, []string{
+		"DEVMAP_EXP_CONTEXT_PACK=1",
+		"ANTHROPIC_API_KEY=sk-ant-must-not-pass",
+		"PWD=/evil",
+		"GIT_CONFIG_COUNT=0",
+		"GIT_CONFIG_VALUE_0=/evil",
+	})
+
+	if _, inParent := os.LookupEnv("DEVMAP_EXP_CONTEXT_PACK"); inParent {
+		t.Fatal("sanitizedEnvWithExtra mutated parent process environment")
+	}
+	foundExp := false
+	for _, kv := range env {
+		switch {
+		case kv == "DEVMAP_EXP_CONTEXT_PACK=1":
+			foundExp = true
+		case strings.HasPrefix(kv, "ANTHROPIC_API_KEY="):
+			t.Fatalf("withheld credential leaked through extra env: %s", kv)
+		case kv == "PWD=/evil":
+			t.Fatalf("PWD override leaked through extra env: %s", kv)
+		case kv == "GIT_CONFIG_COUNT=0" || kv == "GIT_CONFIG_VALUE_0=/evil":
+			t.Fatalf("GIT_CONFIG_* override leaked through extra env: %s", kv)
+		}
+	}
+	if !foundExp {
+		t.Fatalf("expected DEVMAP_EXP_CONTEXT_PACK=1 in child env, got %v", env)
+	}
+}

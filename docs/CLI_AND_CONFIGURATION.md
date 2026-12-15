@@ -405,6 +405,16 @@ not part of the shipped binary.
 |---|---|---|
 | `MANVIBENCH_PYTHON` | `python3` | Interpreter that runs the hidden-test grader (`-m mh.bench verify`); it needs Python 3.11 or later. |
 | `MH_UNCONTAINED_SHELL` | unset | `1`, `true` or `yes` lets the runner start without a working OS containment backend (the same opt-out as `--allow-uncontained`), and is passed to the grader when that opt-out is in force. Unset, a failed containment self-probe stops the run. |
+| `DEVMAP_EXP_CONTEXT_PACK` | unset (child-only) | Experimental DevMap context-pack gate. `manvibench` never calls `os.Setenv` on its own process; when the `context_pack` retrieval arm is enabled, `DEVMAP_EXP_CONTEXT_PACK=1` is passed solely via `Deps.ExecExtraEnv` into the allowlisted child environment of `devcouncil_exec_command`. |
+
+**Paired retrieval arms (`--retrieval-arm`)**:
+
+- `""` (omitted, default): preserves the standard tool surface and records `protocol.retrieval_arm: null`.
+- `grep`: removes DevMap code-graph navigation tools (`GroupNav` / `devmap_*`) from the episode's tool registry so the agent retrieves via `devcouncil_grep` and file reads.
+- `ask`: removes `devcouncil_grep` (and `devmap_context_pack`) from the episode's tool registry so the agent retrieves via DevMap code-graph tools (`devcouncil_code`).
+- `context_pack`: reserved for `devmap_context_pack` and **currently refused** until DevCouncil #567 merges and Manvi's DevCouncil pin is bumped.
+
+Every episode records `protocol.retrieval_arm` (enforced by `bench/mh/pool.py` and `bench/compare.py` so different arms cannot be pooled into the same cell) and per-arm tool dispatch counts under `manvi.retrieval`.
 
 <!-- BEGIN GENERATED: flag-catalog -->
 | Flag Key | Environment Variable | Default | Safety Critical | Mutability | Description |

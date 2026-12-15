@@ -1237,6 +1237,24 @@ with tempfile.TemporaryDirectory() as root:
         check(f"negative {flag} exits 2", r_neg.returncode == 2,
               f"rc={r_neg.returncode}")
 
+print("retrieval_arm cell compatibility")
+_arm_grep_0 = src("d-grep-0", [0], proto=dict(PROTO, retrieval_arm="grep"))
+_arm_grep_1 = src("d-grep-1", [1], proto=dict(PROTO, retrieval_arm="grep"))
+_arm_ask_1 = src("d-ask-1", [1], proto=dict(PROTO, retrieval_arm="ask"))
+_arm_default_1 = src("d-default-1", [1], proto=dict(PROTO, retrieval_arm=None))
+check("retrieval_arm is in PROTOCOL_KEYS", "retrieval_arm" in PROTOCOL_KEYS)
+check("same retrieval_arm extensions pool cleanly",
+      merge_conflicts([_arm_grep_0, _arm_grep_1]) == [],
+      str(merge_conflicts([_arm_grep_0, _arm_grep_1])))
+_arm_diff = merge_conflicts([_arm_grep_0, _arm_ask_1])
+check("different retrieval_arm values refuse to pool",
+      len(_arm_diff) == 1 and "retrieval_arm" in _arm_diff[0],
+      str(_arm_diff))
+_arm_vs_default = merge_conflicts([_arm_grep_0, _arm_default_1])
+check("named retrieval_arm and default refuse to pool",
+      len(_arm_vs_default) == 1 and "retrieval_arm" in _arm_vs_default[0],
+      str(_arm_vs_default))
+
 print()
 print(f"{len(PASS)} passed, {len(FAIL)} failed")
 if FAIL:

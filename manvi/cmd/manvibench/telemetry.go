@@ -80,6 +80,19 @@ type LoopTelemetry struct {
 	ToolDeactivations   int    `json:"tool_deactivations"`
 }
 
+// retrievalTelemetry records per-tool and per-arm retrieval dispatch counts
+// observed in the episode so paired comparisons can verify that each arm
+// exercised its assigned retrieval surface.
+type retrievalTelemetry struct {
+	Arm            string         `json:"arm,omitempty"`
+	DispatchCounts map[string]int `json:"dispatch_counts,omitempty"`
+	ArmDispatches  int            `json:"arm_dispatches"`
+	GrepDispatches int            `json:"grep_dispatches"`
+	AskDispatches  int            `json:"ask_dispatches"`
+	PackDispatches int            `json:"pack_dispatches"`
+	NavDispatches  int            `json:"nav_dispatches"`
+}
+
 // ManviTelemetry is the complete white-box Go telemetry block recorded in
 // every episode alongside the standard bench/results/ row fields.
 type ManviTelemetry struct {
@@ -90,6 +103,7 @@ type ManviTelemetry struct {
 	SubAgents   SubAgentTelemetry   `json:"sub_agents"`
 	Bus         BusSnapshot         `json:"bus"`
 	Loop        LoopTelemetry       `json:"loop"`
+	Retrieval   retrievalTelemetry  `json:"retrieval"`
 }
 
 // SubAgentMeter accumulates usage from sub-agent dispatches within an episode.
@@ -265,6 +279,11 @@ func CollectTelemetry(
 				tel.Loop.ToolActivations++
 			case session.ToolDeactivated:
 				tel.Loop.ToolDeactivations++
+			case session.ToolCall:
+				var tc session.ToolCallData
+				if err := json.Unmarshal(ev.Data, &tc); err == nil {
+					recordRetrievalCall(&tel.Retrieval, tc.Name, tc.Arguments)
+				}
 			case session.ToolResult:
 				var r session.ToolResultData
 				if err := json.Unmarshal(ev.Data, &r); err == nil && r.IsError {
@@ -289,4 +308,66 @@ func normalizeRung(severity, fallback string) string {
 		return fallback
 	}
 	return s
+}
+
+func recordRetrievalCall(r *retrievalTelemetry, name string, rawArgs json.RawMessage) {
+	if r == nil || name == "" {
+		return
+	}
+	if r.DispatchCounts == nil {
+		r.DispatchCounts = map[string]int{}
+	}
+	r.DispatchCounts[name]++
+	switch name {
+	case "devcouncil_grep":
+		r.GrepDispatches++
+	case "devcouncil_code":
+		r.NavDispatches++
+		var args struct {
+			Kind string `json:"kind"`
+		}
+		if err := json.Unmarshal(rawArgs, &args); err == nil && args.Kind == "ask_evidence" {
+			r.AskDispatches++
+			r.DispatchCounts["devcouncil_code:ask_evidence"]++
+		}
+	case "devcouncil_code_extended", "devcouncil_graph_query", "devcouncil_code_dead", "devcouncil_graph_context":
+		r.NavDispatches++
+	case "devmap_ask":
+		r.AskDispatches++
+		r.NavDispatches++
+	case "devmap_context_pack":
+		r.PackDispatches++
+		r.NavDispatches++
+	case "devcouncil_batch":
+		var batch struct {
+			Calls []struct {
+				Name      string          `json:"name"`
+				Arguments json.RawMessage `json:"arguments"`
+			} `json:"calls"`
+		}
+		if err := json.Unmarshal(rawArgs, &batch); err == nil {
+			for _, sub := range batch.Calls {
+				if sub.Name != "" && sub.Name != "devcouncil_batch" {
+					recordRetrievalCall(r, sub.Name, sub.Arguments)
+				}
+			}
+		}
+	}
+}
+
+func setRetrievalArmTelemetry(r *retrievalTelemetry, arm string) {
+	if r == nil {
+		return
+	}
+	r.Arm = arm
+	switch arm {
+	case retrievalArmGrep:
+		r.ArmDispatches = r.GrepDispatches
+	case retrievalArmAsk:
+		r.ArmDispatches = r.NavDispatches
+	case retrievalArmContextPack:
+		r.ArmDispatches = r.PackDispatches
+	default:
+		r.ArmDispatches = r.GrepDispatches + r.NavDispatches
+	}
 }
