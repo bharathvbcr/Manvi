@@ -137,16 +137,6 @@ func (r *ManagedRunner) SetMemguardClient(c *MemguardClient) {
 	}
 }
 
-func (r *ManagedRunner) memguardAdmission() *Error {
-	r.mu.Lock()
-	mg := r.memguard
-	r.mu.Unlock()
-	if mg == nil {
-		return nil
-	}
-	return mg.AdmissionError()
-}
-
 func (r *ManagedRunner) memguardRegister(jobID string, pgid int) {
 	if pgid <= 0 {
 		return
@@ -1164,9 +1154,6 @@ func (r *ManagedRunner) run(ctx context.Context, id string) (managedRun, json.Ra
 // native host must inspect the returned PID's OS creation identity, then call
 // Activate. Merely reading a run or its status never starts a model turn.
 func (r *ManagedRunner) Prepare(ctx context.Context, raw json.RawMessage) (ManagedPrepared, error) {
-	if e := r.memguardAdmission(); e != nil {
-		return ManagedPrepared{}, e
-	}
 	fields, err := decodeWireObject(raw, 8192)
 	if err != nil {
 		return ManagedPrepared{}, err

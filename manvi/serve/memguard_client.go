@@ -71,8 +71,9 @@ type memguardReg struct {
 
 // MemguardClient maintains an optional, non-blocking connection to memguard's
 // local Unix domain socket. It tracks host memory pressure and swap status for
-// run admission control, registers active managed process groups, and forwards
-// pre-termination warnings to ManagedRunner so runs can drain cleanly.
+// observability, registers active managed process groups, and forwards
+// pre-termination warnings to ManagedRunner so runs can drain cleanly. Run
+// admission gating is consolidated in HostResourceSteward.
 type MemguardClient struct {
 	socketPath string
 	log        io.Writer
@@ -152,48 +153,6 @@ func (c *MemguardClient) PressureState() (level int, swapHot bool, connected boo
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.pressureLevel, c.swapHot, c.connected
-}
-
-// AdmissionError returns a retryable E_BUSY error when memguard reports warning
-// or critical memory pressure or elevated swap usage, pausing new managed runs
-// until pressure returns to normal. When unconfigured or disconnected, it
-// returns nil so Manvi remains usable standalone.
-func (c *MemguardClient) AdmissionError() *Error {
-	if c == nil {
-		return nil
-	}
-	c.mu.Lock()
-	connected := c.connected
-	level := c.pressureLevel
-	swapHot := c.swapHot
-	swapFrac := c.swapFrac
-	swapLimit := c.swapFracLimit
-	c.mu.Unlock()
-
-	if !connected {
-		return nil
-	}
-	if level >= memguardPressureWarning {
-		return &Error{
-			Code: ErrBusy,
-			Message: fmt.Sprintf(
-				"new managed runs are paused while host memory pressure is elevated (level=%d); retry once pressure returns to normal",
-				level,
-			),
-			Retryable: true,
-		}
-	}
-	if swapHot {
-		return &Error{
-			Code: ErrBusy,
-			Message: fmt.Sprintf(
-				"new managed runs are paused while host swap usage is elevated (swap_frac=%.3f, limit=%.3f); retry once swap pressure clears",
-				swapFrac, swapLimit,
-			),
-			Retryable: true,
-		}
-	}
-	return nil
 }
 
 // Register records an active managed job's process group and non-blockingly
