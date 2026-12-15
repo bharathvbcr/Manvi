@@ -478,12 +478,17 @@ func TestSensorLocalNonTruncatedReasoningOnlyBouncesAndCoalescesWireUser(t *test
 	if len(reqs) != 2 {
 		t.Fatalf("sent %d requests, want 2", len(reqs))
 	}
-	if got := wireRoles(reqs[1]); !slices.Equal(got, []string{"system", "user"}) {
-		t.Fatalf("step 2 roles = %v, want [system user]", got)
+	if got := wireRoles(reqs[1]); !slices.Equal(got, []string{"system", "user", "assistant", "user"}) {
+		t.Fatalf("step 2 roles = %v, want [system user assistant user]", got)
 	}
-	if !strings.Contains(reqs[1].Messages[1].Content, "what is the answer?") ||
-		!strings.Contains(reqs[1].Messages[1].Content, "visible answer") {
-		t.Fatalf("step 2 coalesced user content = %q", reqs[1].Messages[1].Content)
+	if reqs[1].Messages[1].Content != "what is the answer?" {
+		t.Fatalf("step 2 original user content = %q", reqs[1].Messages[1].Content)
+	}
+	if strings.TrimSpace(reqs[1].Messages[2].Content) == "" {
+		t.Fatalf("step 2 assistant placeholder content is empty")
+	}
+	if !strings.Contains(reqs[1].Messages[3].Content, "visible answer") {
+		t.Fatalf("step 2 bounce user content = %q", reqs[1].Messages[3].Content)
 	}
 }
 
@@ -518,10 +523,16 @@ func TestSensorLocalTruncatedReasoningOnlyBouncesWithEmptyAwarePromptAndCoalesce
 	if len(reqs) != 2 {
 		t.Fatalf("sent %d requests, want 2", len(reqs))
 	}
-	if got := wireRoles(reqs[1]); !slices.Equal(got, []string{"system", "user"}) {
-		t.Fatalf("step 2 roles = %v, want [system user]", got)
+	if got := wireRoles(reqs[1]); !slices.Equal(got, []string{"system", "user", "assistant", "user"}) {
+		t.Fatalf("step 2 roles = %v, want [system user assistant user]", got)
 	}
-	step2User := reqs[1].Messages[1].Content
+	if reqs[1].Messages[1].Content != "explain briefly" {
+		t.Fatalf("step 2 original user content = %q", reqs[1].Messages[1].Content)
+	}
+	if strings.TrimSpace(reqs[1].Messages[2].Content) == "" {
+		t.Fatalf("step 2 assistant placeholder content is empty")
+	}
+	step2User := reqs[1].Messages[3].Content
 	if !strings.Contains(step2User, "output limit") || strings.Contains(step2User, "already said") {
 		t.Fatalf("step 2 user content should be empty-aware and not reference prior text: %q", step2User)
 	}

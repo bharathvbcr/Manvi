@@ -1541,6 +1541,10 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 	// empty-answer response (whether via a TurnStopping listener or the loop's
 	// own fallback), preventing repeated or double bounces on empty turns.
 	emptyBounced := false
+	// truncatedBounces counts how many times this turn has already bounced on a
+	// truncated non-empty answer, bounding built-in continuation alongside
+	// MaxCheckpointBounces.
+	truncatedBounces := 0
 	for step := 1; ; step++ {
 		if err := ctx.Err(); err != nil {
 			return l.endedByError(ctx, &out, err)
@@ -1766,7 +1770,7 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 		}
 
 		if len(calls) == 0 {
-			stop, err := l.closeOrBounce(ctx, &out, currentTurn, response, &emptyBounced)
+			stop, err := l.closeOrBounce(ctx, &out, currentTurn, response, &emptyBounced, &truncatedBounces)
 			if err != nil {
 				return out, err
 			}
@@ -2546,11 +2550,29 @@ func EmptyBouncePrompt(truncated bool) string {
 		"Provide your final answer now, or call a tool if more work is needed."
 }
 
+// TruncatedBouncePrompt returns the harness continuation prompt used when a
+// model step stopped at the output limit after producing partial visible text.
+func TruncatedBouncePrompt() string {
+	return "Your previous answer stopped at the output limit, so it is cut off rather " +
+		"than complete. Finish it — briefly. Do not restate what you already said."
+}
+
+// emptyAssistantPlaceholder returns a concise, sendable assistant placeholder
+// logged before a bounce UserMessage when the model's step carried no sendable
+// non-reasoning blocks (for example, a reasoning-only turn), preserving
+// alternating user/assistant/user roles after reasoning is stripped.
+func emptyAssistantPlaceholder(truncated bool) string {
+	if truncated {
+		return "[no visible response; output limit reached during reasoning]"
+	}
+	return "[no visible response]"
+}
+
 // closeOrBounce handles a step whose response made no tool calls: the turn
 // looks finished, and the terminal checkpoint decides whether it is. It
 // reports stop when the turn ends here, and false when the checkpoint sent it
 // back for another step.
-func (l *Loop) closeOrBounce(ctx context.Context, out *Outcome, turn int, response llm.Response, emptyBounced *bool) (bool, error) {
+func (l *Loop) closeOrBounce(ctx context.Context, out *Outcome, turn int, response llm.Response, emptyBounced *bool, truncatedBounces *int) (bool, error) {
 	// Not always a natural stop. A response with no tool calls that
 	// stopped on the output cap did not finish — it ran out of room
 	// mid-sentence — and the break below would end the turn as though
@@ -2599,6 +2621,15 @@ func (l *Loop) closeOrBounce(ctx context.Context, out *Outcome, turn int, respon
 	if inject == "" && out.FinalEmpty && !isNullResponse(response) && !*emptyBounced {
 		inject = EmptyBouncePrompt(out.FinalTruncated)
 	}
+	// Bounded truncated-answer fallback: when a response stopped at the output
+	// cap with partial visible text and no TurnStopping listener injected a
+	// continuation prompt, ask the model to finish it. Bounded by both the
+	// per-turn counter and MaxCheckpointBounces; allowing the check through at
+	// *truncatedBounces == MaxCheckpointBounces lets the MaxCheckpointBounces
+	// guard below record BouncesExhausted when truncation persists.
+	if inject == "" && out.FinalTruncated && !out.FinalEmpty && !isNullResponse(response) && *truncatedBounces <= MaxCheckpointBounces {
+		inject = TruncatedBouncePrompt()
+	}
 	if inject == "" {
 		return true, nil
 	}
@@ -2617,6 +2648,23 @@ func (l *Loop) closeOrBounce(ctx context.Context, out *Outcome, turn int, respon
 		out.BouncesExhausted = true
 		return true, nil
 	}
+	// When the step carried no sendable non-reasoning blocks (e.g., a
+	// reasoning-only turn), stripping non-replayable reasoning would drop the
+	// assistant turn and merge the bounce UserMessage into the prior user turn.
+	// Logging a concise harness-origin assistant placeholder keeps alternating
+	// user/assistant/user roles in the durable log and on the wire, matching
+	// reportMalformed.
+	if !hasSendableNonReasoning(response.Message) {
+		if _, err := l.log.Append(session.AssistantMessage, session.MessageData{
+			Message: llm.Message{
+				Role:    llm.RoleAssistant,
+				Content: []llm.ContentBlock{llm.TextBlock{Text: emptyAssistantPlaceholder(out.FinalTruncated)}},
+			},
+			Origin: session.OriginHarness,
+		}); err != nil {
+			return false, err
+		}
+	}
 	// The loop appends, not the listener. A user-role message is the
 	// only model-visible slot a natural stop leaves — there is no tool
 	// call to answer, so an orphan tool result would break projection —
@@ -2633,6 +2681,8 @@ func (l *Loop) closeOrBounce(ctx context.Context, out *Outcome, turn int, respon
 	}
 	if out.FinalEmpty {
 		*emptyBounced = true
+	} else if out.FinalTruncated {
+		*truncatedBounces++
 	}
 	out.Bounces++
 	return false, nil

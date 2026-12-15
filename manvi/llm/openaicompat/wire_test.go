@@ -244,3 +244,100 @@ func TestToolErrorFormattingThroughStream(t *testing.T) {
 		})
 	}
 }
+
+// TestReasoningOnlyBounceWithAssistantPlaceholderPreservesWireAlternation
+// verifies that after PrepareHistoryFor strips a non-replayable reasoning-only
+// assistant turn, an intervening harness-origin assistant placeholder prevents
+// openaicompat from merging the bounce prompt into the prior user message.
+func TestReasoningOnlyBounceWithAssistantPlaceholderPreservesWireAlternation(t *testing.T) {
+	var wireReq struct {
+		Messages []struct {
+			Role    string `json:"role"`
+			Content string `json:"content"`
+		} `json:"messages"`
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&wireReq); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"final answer\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))
+	}))
+	defer server.Close()
+
+	adapter := New(Options{
+		Name:     "local",
+		BaseURL:  server.URL,
+		Validate: func(llm.Request) error { return nil },
+		Header:   func() (http.Header, error) { return http.Header{}, nil },
+	})
+	provider := struct {
+		*Adapter
+		wireTestCapabilities
+	}{Adapter: adapter}
+
+	history := []llm.Message{
+		{
+			Role:    llm.RoleUser,
+			Content: []llm.ContentBlock{llm.TextBlock{Text: "fix the bug"}},
+		},
+		{
+			Role:    llm.RoleAssistant,
+			Content: []llm.ContentBlock{llm.ReasoningBlock{Text: "internal chain of thought"}},
+			Provenance: &llm.AssistantProvenance{
+				Provider: "local",
+				Model:    "qwen-think",
+			},
+		},
+		{
+			Role:    llm.RoleAssistant,
+			Content: []llm.ContentBlock{llm.TextBlock{Text: "[no visible response]"}},
+		},
+		{
+			Role:    llm.RoleUser,
+			Content: []llm.ContentBlock{llm.TextBlock{Text: "Provide your final answer now."}},
+		},
+	}
+
+	prepared, drops := llm.PrepareHistoryFor(history, provider, "qwen-think")
+	if len(drops) != 1 || !drops[0].Emptied || drops[0].MergedAdjacentUser {
+		t.Fatalf("drops = %+v, want single Emptied drop with MergedAdjacentUser=false", drops)
+	}
+
+	stream, err := adapter.Stream(context.Background(), llm.Request{
+		Model:    "qwen-think",
+		Messages: prepared,
+	})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	for {
+		if _, err := stream.Next(); err != nil {
+			break
+		}
+	}
+	_ = stream.Close()
+
+	if len(wireReq.Messages) != 3 {
+		t.Fatalf("wire messages = %+v, want 3 separate [user, assistant, user] messages", wireReq.Messages)
+	}
+	wantRoles := []string{"user", "assistant", "user"}
+	wantContents := []string{"fix the bug", "[no visible response]", "Provide your final answer now."}
+	for i := range wantRoles {
+		if wireReq.Messages[i].Role != wantRoles[i] {
+			t.Errorf("wire message[%d].Role = %q, want %q", i, wireReq.Messages[i].Role, wantRoles[i])
+		}
+		if wireReq.Messages[i].Content != wantContents[i] {
+			t.Errorf("wire message[%d].Content = %q, want %q", i, wireReq.Messages[i].Content, wantContents[i])
+		}
+	}
+}
+
+type wireTestCapabilities struct{}
+
+func (wireTestCapabilities) Capability(string) (llm.Capability, bool) {
+	return llm.Capability{ContextWindow: 32768, MaxOutputTokens: 4096}, true
+}
+
+func (wireTestCapabilities) ReplayableOn(string, string) bool { return false }
