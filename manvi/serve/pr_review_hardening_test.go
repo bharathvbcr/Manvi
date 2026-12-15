@@ -349,6 +349,16 @@ func TestPRReviewNonLocalRequiresExplicitEgressConsent(t *testing.T) {
 	})
 }
 
+// isolateHomeForDCRedact points the home directory at an empty temporary
+// directory, so DevCouncil's dcredact resolver (PATH, then ~/.local/bin)
+// finds no binary installed on the host running the test.
+func isolateHomeForDCRedact(t *testing.T) {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+}
+
 // Non-local reviews must fail closed before LLM egress when dcredact is absent,
 // instead of silently downgrading to the narrower builtin Go scrubber.
 func TestPRReviewNonLocalFailsClosedWithoutDCRedactBinary(t *testing.T) {
@@ -376,6 +386,9 @@ func TestPRReviewNonLocalFailsClosedWithoutDCRedactBinary(t *testing.T) {
 	t.Run("non-local fails closed when dcredact is absent", func(t *testing.T) {
 		t.Setenv("PATH", pathDir)
 		t.Setenv("DCREDACT_BIN", "")
+		// DevCouncil's resolver also searches ~/.local/bin, so a host with
+		// dcredact installed there would otherwise satisfy the lookup.
+		isolateHomeForDCRedact(t)
 
 		srv, calls := startFakeBedrock(t, func(int, recordedBedrockCall) string {
 			return `{"summary":"ok","findings":[]}`
@@ -403,6 +416,9 @@ func TestPRReviewNonLocalFailsClosedWithoutDCRedactBinary(t *testing.T) {
 	t.Run("local loopback without dcredact falls back to builtin", func(t *testing.T) {
 		t.Setenv("PATH", pathDir)
 		t.Setenv("DCREDACT_BIN", "")
+		// DevCouncil's resolver also searches ~/.local/bin, so a host with
+		// dcredact installed there would otherwise satisfy the lookup.
+		isolateHomeForDCRedact(t)
 
 		localProv := &stubBYOKProvider{name: "local", model: "qwen", reply: `{"summary":"ok","findings":[]}`}
 		localMod := &PRReviewModule{
