@@ -1,0 +1,35 @@
+{"id":"fx-hello","op":"hello","params":{"protocol":1,"host":"wire-fixture"}}
+{"id":"fx-hello-bad","op":"hello","params":{"protocol":999}}
+{"id":"fx-latched","op":"policy.check.file","params":{"root":"{{WORKDIR}}","path":"hello.txt","op":"write"}}
+{"id":"fx-hello-recover","op":"hello","params":{"protocol":1,"host":"wire-fixture"}}
+{"id":"fx-file-ok","op":"policy.check.file","params":{"root":"{{WORKDIR}}","path":"hello.txt","op":"write"}}
+{"id":"fx-file-secret","op":"policy.check.file","params":{"root":"{{WORKDIR}}","path":".env","op":"write"}}
+{"id":"fx-file-bad","op":"policy.check.file","params":{"path":"hello.txt"}}
+{"id":"fx-cmd-ok","op":"policy.check.command","params":{"command":"echo hello"}}
+{"id":"fx-cmd-deny","op":"policy.check.command","params":{"command":"git push --force origin main"}}
+{"id":"fx-cmd-bad","op":"policy.check.command","params":{"command":"echo x > out.txt"}}
+{"id":"fx-gov-ok","op":"governance.status","params":{}}
+{"id":"fx-gov-bad","op":"governance.status","params":"not-an-object"}
+{"id":"fx-res-status-ok","op":"host.resources.status","params":{}}
+{"id":"fx-res-status-bad","op":"host.resources.status","params":"not-an-object"}
+{"id":"fx-res-dir-ok","op":"host.resources.directives","params":{}}
+{"id":"fx-res-dir-bad","op":"host.resources.directives","params":"not-an-object"}
+{"id":"fx-bundle-ok","op":"policy.bundle.verify_and_apply","params":{"space_id":"fixture-space","version":1,"signer_device_id":"fixture-device","sha256":"5b4556705b22eb0ea73ffd44256c3ae979808cd0c65a5581eff7a651ce736782","bundle_json":"{\"id\":\"fixture-bundle-1\",\"name\":\"Fixture Bundle\",\"version\":\"1.0.0\",\"allowed_commands\":[\"echo *\"]}","signature_b64":"ylYpg2WWdo4AN+PQBgmppKJGxTyzy95iZPbTwp3d/gxbb+9lBR33g8mZ09axygN4XzetED6G1925zynq/9h+AA==","pinned_public_key_b64":"iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w="}}
+{"id":"fx-bundle-badsig","op":"policy.bundle.verify_and_apply","params":{"space_id":"fixture-space","version":1,"signer_device_id":"fixture-device","sha256":"5b4556705b22eb0ea73ffd44256c3ae979808cd0c65a5581eff7a651ce736782","bundle_json":"{\"id\":\"fixture-bundle-1\",\"name\":\"Fixture Bundle\",\"version\":\"1.0.0\",\"allowed_commands\":[\"echo *\"]}","signature_b64":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ==","pinned_public_key_b64":"iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w="}}
+{"id":"fx-bundle-bad","op":"policy.bundle.verify_and_apply","params":{}}
+{"id":"fx-probe-ok","op":"capability.probe","params":{"model":"fixture-model","declared_context_window":8192,"trust_declared":true,"assume_model_served":true}}
+{"id":"fx-probe-unreachable","op":"capability.probe","params":{"base_url":"http://127.0.0.1:1/v1","model":"fixture-model","timeout_ms":200}}
+{"id":"fx-probe-bad","op":"capability.probe","params":{}}
+{"id":"fx-scan-ok","op":"local.scan","params":{"endpoints":["http://127.0.0.1:1"],"timeout_ms":200}}
+{"id":"fx-scan-bad","op":"local.scan","params":{"timeout_ms":-1}}
+{"id":"fx-prepare-ok","op":"chat.prepare","params":{"session_id":"fx-session","context_window":8192,"messages":[{"role":"user","text":"hello"}]}}
+{"id":"fx-prepare-bad","op":"chat.prepare","params":{"context_window":8192,"messages":[]}}
+{"id":"fx-settle-ok","op":"chat.settle","params":{"content":"<think>plan</think>answer"}}
+{"id":"fx-settle-bad","op":"chat.settle","params":"not-an-object"}
+{"id":"fx-forget-ok","op":"chat.forget","params":{"session_id":"fx-session"}}
+{"id":"fx-forget-bad","op":"chat.forget","params":{}}
+{"id":"fx-cancel-ok","op":"serve.cancel","params":{"id":"nonexistent-wire-id"}}
+{"id":"fx-cancel-bad","op":"serve.cancel","params":{}}
+{"id":"fx-unknown","op":"no.such.op","params":{}}
+{not valid json
+{"id":"fx-after-malformed","op":"hello","params":{"protocol":1}}

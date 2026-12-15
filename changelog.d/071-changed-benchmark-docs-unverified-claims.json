@@ -1,0 +1,8 @@
+{
+  "kind": "changed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "README.md and docs/COMPARISON.md no longer state unmeasured startup, discovery and prefill figures (30 ms discovery, 1.5 s warm vs 120 s cold prefill, sub-millisecond startup). A generated benchmark-status block, rendered by `node scripts/gen-benchmark-docs.mjs` (`npm run gen:benchmark-docs`) and checked in the verify.sh checks leg, says so until a measured manifest is committed under `bench/published/<run_id>/summary.json` (schema `bench/summary.schema.json`, which now requires `provider`). The generator refuses a manifest whose provider is a replay, fixture or scripted stand-in, so synthetic cells cannot render as measured.",
+  "pr": 516
+}

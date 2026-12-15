@@ -280,7 +280,8 @@ func (s *stream) Next() (llm.Chunk, error) {
 			return llm.Chunk{}, s.failure
 		}
 		if chunk.Error != nil {
-			s.failure = fmt.Errorf("%s: stream error: %s", s.name, chunk.Error.Message)
+			message := formatWireError(s.name, chunk.Error)
+			s.failure = transport.StreamFailure(s.name, message, 0, retryableWireError(chunk.Error))
 			return llm.Chunk{}, s.failure
 		}
 		if chunk.Usage != nil {
@@ -462,14 +463,15 @@ func (s *stream) Response() (llm.Response, error) {
 
 	var visibleText = s.text.String()
 	var fallbackCalls []llm.ToolCallBlock
+	effectiveStop := s.effectiveStopReason()
 
 	// If no wire tool calls were accumulated, inspect the visible text for
 	// fallback tool calls — but only for a server declared not to parse them.
 	// A server that does parse them (every hosted provider) never leaves a call
 	// in the text, so anything in the text that looks like one is the model
 	// quoting an example, and running it would execute prose.
-	if s.textFallback && !s.assembler.hasCalls() && visibleText != "" {
-		cleaned, extracted, fbMalformed, format := extractFallbackToolCallsWithIDs(visibleText, s.tools, s.idGen)
+	if s.textFallback && len(s.tools) > 0 && !s.assembler.hasCalls() && visibleText != "" {
+		cleaned, extracted, fbMalformed, format := extractFallbackToolCallsWithIDs(visibleText, s.tools, s.idGen, effectiveStop)
 		if len(extracted) > 0 || len(fbMalformed) > 0 {
 			visibleText = cleaned
 			fallbackCalls = extracted
@@ -498,7 +500,6 @@ func (s *stream) Response() (llm.Response, error) {
 	accs := make([]*callAccumulator, len(ordered))
 	ids := make([]llm.CallID, len(ordered))
 	settlements := make([]llm.CallSettlement, len(ordered))
-	effectiveStop := s.effectiveStopReason()
 	for i, acc := range ordered {
 		if acc == nil {
 			// callOrder holds only slots that were opened; refuse rather than

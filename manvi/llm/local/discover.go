@@ -737,6 +737,59 @@ func (a *Adapter) postBoundedAbsolute(ctx context.Context, url string, payload [
 	return body, err
 }
 
+// ProbeRuntimeContext queries the local server for model's active runtime
+// context window, bypassing the discovery TTL cache so a server restarted with
+// a different context size refreshes the session ceiling immediately.
+//
+// When TrustDeclaredContext is set, the operator's declared ContextWindow is
+// returned as an explicit override. When AssumeModelServed is set or the server
+// exposes no runtime context metadata, it degrades silently to (0, false).
+func (a *Adapter) ProbeRuntimeContext(ctx context.Context, model string) (int, bool) {
+	if a == nil || strings.TrimSpace(model) == "" {
+		return 0, false
+	}
+	if a.cfg.TrustDeclaredContext {
+		if a.cfg.ContextWindow > 0 {
+			return a.cfg.ContextWindow, true
+		}
+		return 0, false
+	}
+	if a.cfg.AssumeModelServed {
+		return 0, false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	timeout := min(a.cfg.DiscoveryTimeout, 2*time.Second)
+	if timeout <= 0 {
+		timeout = 1500 * time.Millisecond
+	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+
+	// Clear cached runtime/listing timestamps so a server restarted with a new
+	// context size within DiscoveryTTL is re-probed rather than serving stale
+	// dimensions. Stale-while-error fallback (a.served) is left intact.
+	a.dimMu.Lock()
+	a.runtimeAt = time.Time{}
+	a.dimMu.Unlock()
+	a.mu.Lock()
+	a.fetched = time.Time{}
+	a.mu.Unlock()
+
+	d := a.probeDimensions(ctx, model)
+	if !d.Discovered() || d.ContextWindow <= 0 {
+		return 0, false
+	}
+	a.dimMu.Lock()
+	a.rememberDimensionsLocked(model, d)
+	a.dimMu.Unlock()
+	return d.ContextWindow, true
+}
+
 type dimFlight struct {
 	done chan struct{}
 	dims Dimensions

@@ -1,0 +1,15 @@
+{
+  "kind": "breaking",
+  "consumers": [
+    "cli",
+    "serve",
+    "waylode",
+    "jarvis"
+  ],
+  "summary": "An MCP server declaration read from a file (`.devcouncil/mcp.json`, `./mcp.json`, `./.mcp.json`, or an on-disk plugin manifest) that sets the legacy `timeout` field is now refused at load. `timeout` decodes as nanoseconds, so `\"timeout\": 30` meant thirty nanoseconds; the refusal names `timeout_seconds`. Declarations made through the Go API may still set `Timeout`, bounded to 0-3600 s and covered by the authorization fingerprint.",
+  "migration_steps": [
+    "Replace `\"timeout\": N` with `\"timeout_seconds\": S` (whole seconds, 0 to 3600) in every MCP declaration file.",
+    "Authorize the server again: a non-zero `timeout_seconds` is covered by the fingerprint, so the edited declaration has a new fingerprint, which the refusal prints."
+  ],
+  "pr": 494
+}

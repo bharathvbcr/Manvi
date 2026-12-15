@@ -39,21 +39,23 @@ import (
 
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/internal/hygiene"
+	"github.com/bharathvbcr/Manvi/manvi/internal/schemaval"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 )
 
 // Group constants for logical categorization of tools.
 const (
-	GroupCore     = "core"
-	GroupTask     = "task"
-	GroupGit      = "git"
-	GroupDev      = "dev"
-	GroupWork     = "work"
-	GroupNav      = "nav"
-	GroupSubagent = "subagent"
-	GroupMCP      = "mcp"
-	GroupArtifact = "artifact"
-	GroupQuestion = "question"
+	GroupCore      = "core"
+	GroupTask      = "task"
+	GroupGit       = "git"
+	GroupDev       = "dev"
+	GroupWork      = "work"
+	GroupNav       = "nav"
+	GroupNavLegacy = "nav_legacy"
+	GroupSubagent  = "subagent"
+	GroupMCP       = "mcp"
+	GroupArtifact  = "artifact"
+	GroupQuestion  = "question"
 	// GroupWeb is documentation lookup over the network. It is its own group
 	// because it is the only one whose results come from outside this machine,
 	// and an operator deciding what a child may reach needs to be able to name
@@ -371,7 +373,7 @@ type Tool struct {
 	// dynamic mode is off or the loop is narrowed to core tools only.
 	DynamicOnly bool
 
-	compiled *compiledSchema
+	compiled *schemaval.CompiledSchema
 	// Discovery marks a tool that searches or activates other tools under
 	// dynamic mode (devcouncil_search_tools, devcouncil_activate_tools).
 	// Discovery tools are omitted from offered schemas under ProfileFull.
@@ -512,7 +514,7 @@ func (r *Registry) Register(t Tool) error {
 	if t.Handler == nil {
 		return fmt.Errorf("tools: %q has no handler", t.Schema.Name)
 	}
-	compiled, err := compileInputSchema(t.Schema.Name, t.Schema.InputSchema)
+	compiled, err := schemaval.CompileInputSchema(t.Schema.Name, t.Schema.InputSchema)
 	if err != nil {
 		return err
 	}
@@ -1063,6 +1065,32 @@ func (r *Registry) ActiveSchemas() []llm.ToolSchema {
 		return r.schemasLocked(func(t Tool) bool { return !t.DynamicOnly })
 	}
 	return r.activeSchemasLocked(func(t Tool) bool { return true })
+}
+
+// ActiveGroupSchemas returns schemas of all currently offered active tools
+// belonging to group, sorted deterministically by tool name.
+func (r *Registry) ActiveGroupSchemas(group string, coreOnly bool) []llm.ToolSchema {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	filter := func(t Tool) bool {
+		if !strings.EqualFold(t.Group, group) {
+			return false
+		}
+		if coreOnly {
+			if t.Extended || t.DynamicOnly {
+				return false
+			}
+			if r.dynamicMode && !r.active[t.Schema.Name] {
+				return false
+			}
+			return true
+		}
+		if !r.dynamicMode {
+			return !t.DynamicOnly
+		}
+		return r.active[t.Schema.Name]
+	}
+	return r.schemasLocked(filter)
 }
 
 // ActiveCoreSchemas returns core active schemas, omitting DynamicOnly tools and

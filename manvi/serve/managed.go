@@ -137,6 +137,11 @@ func (r *ManagedRunner) SetMemguardClient(c *MemguardClient) {
 	}
 }
 
+// memguardAdmission refuses a new managed run with a retryable E_BUSY while an
+// attached memguard reports warning or critical pressure or hot swap. It runs
+// beside HostResourceSteward's severe-tier gate, not instead of it: warning
+// pressure and swap_hot are an immediate refusal here, while the steward only
+// reaches severe after its hysteresis.
 func (r *ManagedRunner) memguardAdmission() *Error {
 	r.mu.Lock()
 	mg := r.memguard
@@ -2932,7 +2937,6 @@ func (r *ManagedRunner) Stop(raw json.RawMessage) error {
 // closeMargin for the run's bookkeeping after it, so a run that is still within its
 // reap budget is not reported unresolved.
 func (r *ManagedRunner) Close() error {
-	r.closeMaviSessions()
 	r.mu.Lock()
 	r.closed = true
 	mg := r.memguard
@@ -2945,6 +2949,7 @@ func (r *ManagedRunner) Close() error {
 		j.cancel()
 	}
 	r.mu.Unlock()
+	maviEntries := r.closeMaviSessions()
 	if mg != nil {
 		_ = mg.Close()
 	}
@@ -2955,6 +2960,13 @@ func (r *ManagedRunner) Close() error {
 		case <-j.done:
 		case <-deadline.C:
 			return fmt.Errorf("managed shutdown remains unresolved for run %s", j.id)
+		}
+	}
+	for _, entry := range maviEntries {
+		select {
+		case <-entry.done:
+		case <-deadline.C:
+			return fmt.Errorf("managed shutdown remains unresolved for mavi session %s", entry.id)
 		}
 	}
 	return nil

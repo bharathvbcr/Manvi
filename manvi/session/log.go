@@ -96,6 +96,12 @@ const (
 	// in [FromSeq, ThroughSeq] and inserts a single harness notice in their
 	// place.
 	HistoryEvicted Type = "context/history_evicted"
+	// ContextWindowDiscovered records an effective runtime context window
+	// ceiling discovered for a specific provider and model (from a server
+	// metadata probe, an operator override, or an overflow refusal), so
+	// subsequent turns and resumed sessions compact proactively without
+	// repeating the overflow.
+	ContextWindowDiscovered Type = "context/window_discovered"
 	// MalformedToolCall records a tool call the adapter could not reconstruct.
 	// It is not a policy denial and not a tool result: nothing ran, and the
 	// evidence trail must not imply that something did.
@@ -118,6 +124,14 @@ const (
 	// turn that quietly re-requested its way past four of them is a turn whose
 	// cost and latency need an explanation.
 	NullResponseRetried Type = "llm/null_response_retried"
+	// StreamRetried records a mid-stream provider failure (such as a truncated
+	// stream or stall timeout) that the loop retried on the same step,
+	// discarding any partial chunks already streamed from the failed attempt.
+	//
+	// It is durable so live UI projectors and audit trails clearly separate
+	// discarded partial output from the replacement attempt and explain the
+	// extra latency and partial usage recorded on the step.
+	StreamRetried Type = "llm/stream_retried"
 	// VerifyReport records what the harness's own end-of-turn check found, and
 	// is the only durable trace of it.
 	//
@@ -176,6 +190,17 @@ type (
 		Step    int `json:"step"`
 		Attempt int `json:"attempt"`
 		Of      int `json:"of"`
+	}
+	// StreamRetryData records one retried mid-stream failure and the retry
+	// budget state at the time of the retry.
+	StreamRetryData struct {
+		Step        int    `json:"step"`
+		Attempt     int    `json:"attempt"`
+		Of          int    `json:"of"`
+		TurnAttempt int    `json:"turn_attempt"`
+		TurnOf      int    `json:"turn_of"`
+		Reason      string `json:"reason"`
+		DelayMS     int64  `json:"delay_ms,omitempty"`
 	}
 	// VerifyReportData is one end-of-turn check, as it was decided.
 	//
@@ -420,11 +445,23 @@ type (
 	}
 	// DecodingData records adapter-level compensation for a server's framing.
 	DecodingData struct {
-		FallbackFormat        string `json:"fallback_format,omitempty"`
-		ReasoningReclassified bool   `json:"reasoning_reclassified,omitempty"`
-		PrefillDisproved      bool   `json:"prefill_disproved,omitempty"`
-		ArgumentsRepaired     bool   `json:"arguments_repaired,omitempty"`
-		DuplicateIDsRefused   bool   `json:"duplicate_ids_refused,omitempty"`
+		FallbackFormat        string   `json:"fallback_format,omitempty"`
+		ReasoningReclassified bool     `json:"reasoning_reclassified,omitempty"`
+		PrefillDisproved      bool     `json:"prefill_disproved,omitempty"`
+		ArgumentsRepaired     bool     `json:"arguments_repaired,omitempty"`
+		DuplicateIDsRefused   bool     `json:"duplicate_ids_refused,omitempty"`
+		UnknownKinds          []string `json:"unknown_kinds,omitempty"`
+		UnknownKindsMore      int      `json:"unknown_kinds_more,omitempty"`
+	}
+	// ContextWindowData records a discovered effective runtime context window
+	// scoped to a specific provider and model.
+	ContextWindowData struct {
+		Provider      string `json:"provider"`
+		Model         string `json:"model"`
+		ContextWindow int    `json:"context_window"`
+		// Source names how the effective window was learned (for example
+		// "probe", "override", "overflow_parsed", or "overflow_inferred").
+		Source string `json:"source,omitempty"`
 	}
 	// OverflowData records history that could not be made to fit.
 	OverflowData struct {
@@ -1226,6 +1263,14 @@ func (l *Log) Append(t Type, payload any) (Event, error) {
 		if err := validateEviction(data); err != nil {
 			return Event{}, err
 		}
+	case ContextWindowDiscovered:
+		var data ContextWindowData
+		if err := json.Unmarshal(raw, &data); err != nil {
+			return Event{}, fmt.Errorf("session: decoding %s: %w", t, err)
+		}
+		if data.Provider == "" || data.Model == "" || data.ContextWindow <= 0 {
+			return Event{}, fmt.Errorf("session: %s requires provider, model, and positive context_window", t)
+		}
 	case UserMessage, AssistantMessage:
 		var data MessageData
 		if err := json.Unmarshal(raw, &data); err != nil {
@@ -1716,6 +1761,40 @@ func (l *Log) CalibrationSamples(provider, model string) ([]CalibrationSample, e
 		})
 	}
 	return samples, nil
+}
+
+// EffectiveContextWindow returns the most recently recorded effective runtime
+// context window for (provider, model), or (ContextWindowData{}, false, nil)
+// when none has been recorded.
+//
+// Records for other providers or models are ignored so switching models in the
+// same session does not apply a prior model's cap. Logs written before
+// ContextWindowDiscovered existed return (ContextWindowData{}, false, nil).
+func (l *Log) EffectiveContextWindow(provider, model string) (ContextWindowData, bool, error) {
+	if l == nil || provider == "" || model == "" {
+		return ContextWindowData{}, false, nil
+	}
+	l.mu.RLock()
+	events := append([]Event(nil), l.events...)
+	l.mu.RUnlock()
+
+	var latest ContextWindowData
+	found := false
+	for _, event := range events {
+		if event.Type != ContextWindowDiscovered || len(event.Data) == 0 {
+			continue
+		}
+		var data ContextWindowData
+		if err := json.Unmarshal(event.Data, &data); err != nil {
+			return ContextWindowData{}, false, fmt.Errorf("session: event %d: %w", event.Seq, err)
+		}
+		if data.Provider != provider || data.Model != model || data.ContextWindow <= 0 {
+			continue
+		}
+		latest = data
+		found = true
+	}
+	return latest, found, nil
 }
 
 // withProjection runs read against the projection once it is warm, building it

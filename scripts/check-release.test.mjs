@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -16,6 +16,7 @@ import {
   expectedBinaries,
   expectedSboms,
   goModPinProblems,
+  inTreeModuleProblems,
   notesProblems,
   main,
   parsePins,
@@ -357,6 +358,65 @@ describe("go.mod pins", () => {
     const problems = goModPinProblems(root);
     assert.ok(problems.some((p) => p.includes("replace directive")), problems.join("\n"));
     assert.ok(problems.some((p) => p.includes("bare v0.0.0")), problems.join("\n"));
+  });
+});
+
+describe("in-tree Go modules", () => {
+  const MOD = "github.com/bharathvbcr/Manvi/hosttelemetry";
+
+  /** A copy of this repository's manvi/go.mod, go.sum, LICENSE and hosttelemetry/, in git. */
+  function copyFixture() {
+    const root = mkdtempSync(path.join(tmpdir(), "manvi-intree-"));
+    tempDirs.push(root);
+    mkdirSync(path.join(root, "manvi"), { recursive: true });
+    for (const f of ["go.mod", "go.sum"]) {
+      writeFileSync(path.join(root, "manvi", f), readFileSync(path.join(REPO_ROOT, "manvi", f)));
+    }
+    writeFileSync(path.join(root, "LICENSE"), readFileSync(path.join(REPO_ROOT, "LICENSE")));
+    const src = path.join(REPO_ROOT, "hosttelemetry");
+    mkdirSync(path.join(root, "hosttelemetry"), { recursive: true });
+    for (const f of readdirSync(src)) {
+      writeFileSync(path.join(root, "hosttelemetry", f), readFileSync(path.join(src, f)));
+    }
+    return root;
+  }
+
+  it("accepts this repository's hosttelemetry/ against the pin in manvi/go.mod", () => {
+    const { errors } = inTreeModuleProblems(REPO_ROOT);
+    assert.deepEqual(errors, []);
+  });
+
+  it("fails when hosttelemetry/ differs from the pinned module by one byte", () => {
+    const root = copyFixture();
+    const file = path.join(root, "hosttelemetry", "policy.go");
+    writeFileSync(file, readFileSync(file, "utf8") + "\n");
+    const { errors } = inTreeModuleProblems(root);
+    assert.equal(errors.length, 1, errors.join("\n"));
+    assert.match(errors[0], /hosttelemetry\/ is not byte-identical/);
+  });
+
+  it("fails when hosttelemetry/ gains a file the pinned module does not have", () => {
+    const root = copyFixture();
+    writeFileSync(path.join(root, "hosttelemetry", "extra.go"), "package hosttelemetry\n");
+    const { errors } = inTreeModuleProblems(root);
+    assert.ok(errors.some((e) => /not byte-identical/.test(e)), errors.join("\n"));
+  });
+
+  it("fails when manvi/go.sum has no hash for the pinned in-tree module", () => {
+    const root = copyFixture();
+    const sum = path.join(root, "manvi", "go.sum");
+    writeFileSync(sum, readFileSync(sum, "utf8").split("\n").filter((l) => !l.startsWith(MOD + " ")).join("\n"));
+    const { errors } = inTreeModuleProblems(root);
+    assert.ok(errors.some((e) => /has no h1 hash/.test(e)), errors.join("\n"));
+  });
+
+  it("reports the ancestry half NOT COVERED, not passed, in a clone without the pinned commit", () => {
+    const root = copyFixture();
+    execFileSync("git", ["-C", root, "init", "-q"]);
+    const { errors, notCovered } = inTreeModuleProblems(root);
+    assert.deepEqual(errors, []);
+    assert.equal(notCovered.length, 1, notCovered.join("\n"));
+    assert.match(notCovered[0], /does not have/);
   });
 });
 
@@ -857,7 +917,7 @@ describe("changelog fragments and renderer", () => {
     assert.ok(notesDrift.some((e) => e.includes("does not match rendered changelog.d/")), notesDrift.join("\n"));
   });
 
-  it("gates changes to contracts/upgrade-surface.json and serve.ops.schema.json on a breaking or migration fragment", () => {
+  it("gates changes to contracts/upgrade-surface.json and serve.ops.schema.json on a breaking or migration fragment in changed files", () => {
     const fixedOnly = [{ file: "001.json", kind: /** @type {const} */ ("fixed"), consumers: ["cli"], summary: "fix" }];
     const withBreaking = [
       ...fixedOnly,
@@ -887,14 +947,127 @@ describe("changelog fragments and renderer", () => {
     assert.equal(serveFail.length, 1);
     assert.match(serveFail[0], /contracts\/serve\.ops\.schema\.json/);
 
-    // Passes when a breaking or migration fragment is present.
+    // Pre-existing unedited breaking/migration fragments in changelog.d/ do NOT satisfy the gate.
+    const preexistingBreakingFail = contractDiffProblems(REPO_ROOT, {
+      changedFiles: ["contracts/upgrade-surface.json"],
+      fragments: withBreaking,
+    });
+    assert.equal(preexistingBreakingFail.length, 1);
+    assert.match(preexistingBreakingFail[0], /contracts\/upgrade-surface\.json/);
+
+    const preexistingMigrationFail = contractDiffProblems(REPO_ROOT, {
+      changedFiles: ["contracts/serve.ops.schema.json"],
+      fragments: withMigration,
+    });
+    assert.equal(preexistingMigrationFail.length, 1);
+    assert.match(preexistingMigrationFail[0], /contracts\/serve\.ops\.schema\.json/);
+
+    // A non-upgrade (fixed) fragment in changedFiles does NOT satisfy the gate even with a pre-existing breaking fragment.
+    const nonUpgradeChangedFail = contractDiffProblems(REPO_ROOT, {
+      changedFiles: ["contracts/upgrade-surface.json", "changelog.d/001.json"],
+      fragments: withBreaking,
+    });
+    assert.equal(nonUpgradeChangedFail.length, 1);
+    assert.match(nonUpgradeChangedFail[0], /contracts\/upgrade-surface\.json/);
+
+    // A deleted breaking fragment (present in changedFiles, absent from loaded fragments) does NOT satisfy the gate.
+    const deletedFragmentFail = contractDiffProblems(REPO_ROOT, {
+      changedFiles: ["contracts/upgrade-surface.json", "changelog.d/999-deleted.json"],
+      fragments: fixedOnly,
+    });
+    assert.equal(deletedFragmentFail.length, 1);
+    assert.match(deletedFragmentFail[0], /contracts\/upgrade-surface\.json/);
+
+    // Passes when a breaking or migration fragment is in changedFiles.
     assert.deepEqual(
-      contractDiffProblems(REPO_ROOT, { changedFiles: ["contracts/upgrade-surface.json"], fragments: withBreaking }),
+      contractDiffProblems(REPO_ROOT, {
+        changedFiles: ["contracts/upgrade-surface.json", "changelog.d/002.json"],
+        fragments: withBreaking,
+      }),
       [],
     );
     assert.deepEqual(
-      contractDiffProblems(REPO_ROOT, { changedFiles: ["contracts/serve.ops.schema.json"], fragments: withMigration }),
+      contractDiffProblems(REPO_ROOT, {
+        changedFiles: ["contracts/serve.ops.schema.json", "changelog.d/003.json"],
+        fragments: withMigration,
+      }),
       [],
     );
+
+    // Normalizes Windows path separators when matching changedFiles against changelog.d/<file>.
+    assert.deepEqual(
+      contractDiffProblems(REPO_ROOT, {
+        changedFiles: ["contracts\\upgrade-surface.json", "changelog.d\\002.json"],
+        fragments: withBreaking,
+      }),
+      [],
+    );
+  });
+
+  it("fails closed on unresolved baseRef and respects local/diffed git history", () => {
+    const repo = mkdtempSync(path.join(tmpdir(), "manvi-contract-diff-"));
+    tempDirs.push(repo);
+    const git = (/** @type {string[]} */ args) =>
+      execFileSync("git", ["-C", repo, ...args], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: "Test",
+          GIT_AUTHOR_EMAIL: "test@example.com",
+          GIT_COMMITTER_NAME: "Test",
+          GIT_COMMITTER_EMAIL: "test@example.com",
+        },
+      });
+
+    git(["init", "-b", "main"]);
+    mkdirSync(path.join(repo, "contracts"), { recursive: true });
+    mkdirSync(path.join(repo, "changelog.d"), { recursive: true });
+    writeFileSync(path.join(repo, "contracts", "upgrade-surface.json"), '{"version":1}\n');
+    writeFileSync(
+      path.join(repo, "changelog.d", "001-existing-breaking.json"),
+      JSON.stringify({ kind: "breaking", consumers: ["cli"], summary: "Pre-existing breaking change." }, null, 2) + "\n",
+    );
+    git(["add", "."]);
+    git(["commit", "-m", "base"]);
+
+    // Unresolved baseRef must fail closed instead of returning [].
+    const unresolved = contractDiffProblems(repo, { baseRef: "does-not-exist" });
+    assert.equal(unresolved.length, 1);
+    assert.match(unresolved[0], /cannot diff against base ref/);
+    assert.match(unresolved[0], /does-not-exist/);
+
+    // Empty baseRef with GITHUB_BASE_REF unset checks working tree without failing on missing base ref.
+    const prevBaseRef = process.env.GITHUB_BASE_REF;
+    delete process.env.GITHUB_BASE_REF;
+    try {
+      assert.deepEqual(contractDiffProblems(repo), []);
+
+      // Uncommitted contract edit without a changed fragment fails even with pre-existing breaking fragment.
+      writeFileSync(path.join(repo, "contracts", "upgrade-surface.json"), '{"version":2}\n');
+      const dirtyFail = contractDiffProblems(repo);
+      assert.equal(dirtyFail.length, 1);
+      assert.match(dirtyFail[0], /contracts\/upgrade-surface\.json/);
+    } finally {
+      if (prevBaseRef === undefined) delete process.env.GITHUB_BASE_REF;
+      else process.env.GITHUB_BASE_REF = prevBaseRef;
+    }
+
+    // Commit contract edit on a feature branch without adding a new fragment -> fails against baseRef main.
+    git(["checkout", "-b", "feature"]);
+    git(["add", "contracts/upgrade-surface.json"]);
+    git(["commit", "-m", "update contract without fragment"]);
+    const branchFail = contractDiffProblems(repo, { baseRef: "main" });
+    assert.equal(branchFail.length, 1);
+    assert.match(branchFail[0], /contracts\/upgrade-surface\.json/);
+
+    // Adding a migration fragment in the same branch satisfies the gate against baseRef main.
+    writeFileSync(
+      path.join(repo, "changelog.d", "002-migration.json"),
+      JSON.stringify({ kind: "migration", consumers: ["serve"], summary: "Migrate upgrade surface." }, null, 2) + "\n",
+    );
+    git(["add", "changelog.d/002-migration.json"]);
+    git(["commit", "-m", "add migration fragment"]);
+    assert.deepEqual(contractDiffProblems(repo, { baseRef: "main" }), []);
   });
 });

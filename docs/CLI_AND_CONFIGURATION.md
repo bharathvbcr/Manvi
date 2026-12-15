@@ -42,6 +42,7 @@ This document provides a complete reference for MANVI's command-line interface, 
 | **Stdio / Socket Host Server** | `manvi serve [--posture host\|devcouncil] [--workbench-db /abs/profile.sqlite] [--listen /abs/dir/serve.sock [--idle-exit 5m]]` | Expose policy evaluation, context preparation, completion parsing, and opt-in `work.*` workbench operations over NDJSON stdio or a detached Unix socket for IDE extensions and host apps. |
 | **Mark** | `manvi logo [--svg]` | Draw the Fold M mark in the terminal from block characters, or print the published SVG. |
 | **Durable Log** | `manvi logs [--path] [--tail N] [--json]` | Print where `manvi serve` keeps its redacted, 7-day log, list its files, and with `--tail N` print the last N lines. `--json` prints one object. Reads a directory only; never opens or creates a log. See [Logs](#logs). |
+| **Sandbox Wrapper** | `manvi sandbox [--posture contained|container] [--profile workspace-write|read-only] [--writable-root PATH] [--egress deny_all|allowlist|open] [--allow-domain DOMAIN] [--runtime auto|docker|podman|...] [--image IMAGE] [--devcontainer] [--break-glass-devcontainer] -- CMD [ARGS...]` | Execute an arbitrary command or stdio MCP server inside Tier 1 OS containment (macOS Seatbelt / Linux bubblewrap + seccomp) or Tier 2 OCI/devcontainer isolation. Forwards stdin, stdout, stderr, and the child exit code transparently so external agent configs can wrap MCP servers directly. Fails closed on conflicting flags, missing runtimes, or monotonic containment violations. `--posture container` needs an explicit image (`--image` or a devcontainer's `image`) that is digest-pinned (`NAME@sha256:...`) or already present locally; no default image is pulled. |
 | **Build Identity** | `manvi --version [--json]` (or `version`) | Print which build this is: version and where it came from, Git revision and tree state, commit time, toolchain, platform. `--json` prints the same as one object (`name`, `version`, `version_from`, `revision`, `tree_state`, `committed`, `module`, `go`, `platform`; an identity fact the binary does not record is omitted) plus `withholds_provider_credentials` (boolean) and `withheld_provider_env` (sorted array of variable names): the provider credentials no child of this build inherits. A host deciding whether to start `manvi` with a credential in its environment checks that every name it would inject is in `withheld_provider_env`; a build that omits the two keys predates the guarantee and does not withhold. See [Child processes](#child-processes). |
 | **Update Check** | `manvi --version --check [--json] [--prerelease]` (or `version`) | Ask the GitHub releases of this project whether a newer release than this build exists, and print its version and release page. **Explicit only**: nothing runs it at startup or on a timer, and it is not an agent tool. It downloads and installs nothing, sends no credentials or identifiers (only `User-Agent: manvi/<version>`), and has a 10 s timeout and a 1 MiB response cap. Drafts are ignored; prereleases only with `--prerelease`. With `--json` the object gains `update_check` (`status`: `up_to_date`, `update_available`, `cannot_compare` or `check_failed`; `current`, `latest`, `url`, `source`, `skipped_tags`, `error`). Exit `0` means the comparison completed (up to date or update available; read the output). Exits `8` and `9` are listed under [Headless Exit Codes](#headless-exit-codes-manvi-run). The releases API source can be overridden via the update API environment variable (see [Environment Variables](#environment-variables)). |
 <!-- END GENERATED: cli-command-reference -->
@@ -223,8 +224,15 @@ held in the harness's credential store ahead of the environment outranks all of 
 | `ANTHROPIC_WORKSPACE_ID` | Workspace an `anthropic` API key that is not scoped to one acts in (`wrkspc_...`), sent as the `anthropic-workspace-id` header. Unset or blank sends no header. A value that is not letters, digits, `_` and `-`, or is too long, refuses to build the provider, naming the variable, and `manvi providers` reports the key as misconfigured. |
 | `ANTHROPIC_API_KEY_FALLBACK` | A second `anthropic` key, from a different Console organisation. Credit belongs to an organisation and cannot be pooled, so this is how a second funded organisation is used. When the primary key's request is refused with a 400 `invalid_request_error` saying the credit balance is too low, that same request is sent once on this key, and every later request in the process goes straight to it. Nothing else fails over: not a rate limit (429), a spend limit you set (also a 400, with a different message), a 402, a 404 workspace or a 5xx, and never an error that arrives inside a stream the API already accepted, so no tool call or partial response is ever replayed. `manvi run` and `manvi probe` print a line naming the variable when the switch happens; the TUI and `manvi serve` do not surface it yet. `manvi providers` and `manvi doctor` report the key's source and length beneath the `anthropic` row, never its value. Unset means no failover. |
 | `ANTHROPIC_WORKSPACE_ID_FALLBACK` | Workspace the fallback key acts in, under the same rules as `ANTHROPIC_WORKSPACE_ID`. It is the fallback's own: the primary's workspace belongs to the primary's organisation and is a 404 `Workspace not found` under any other key. Set without `ANTHROPIC_API_KEY_FALLBACK`, it is reported as misconfigured. |
-| `MANVI_MEMGUARD_SOCKET` | Absolute Unix domain socket path of a local `memguard` memory-pressure daemon for `manvi serve` (the `--memguard-socket` flag overrides it). Unset, and no flag, means no client is started and nothing changes. When set, `manvi serve` connects in the background with bounded reconnects; while connected, new managed runs are refused with retryable `E_BUSY` under warning or critical memory pressure or hot swap, active managed process groups are registered with the daemon, and a `pre_terminate` notice cancels that run with the reason recorded. Disconnected or unreachable, admission is not gated. A relative path is refused at startup. |
+| `MANVI_MEMGUARD_SOCKET` | Absolute Unix domain socket path of a local `memguard` memory-pressure daemon for `manvi serve` (the `--memguard-socket` flag overrides it). Unset, and no flag, means no client is started and nothing changes. When set, `manvi serve` connects in the background with bounded reconnects; while connected, new managed runs are refused with retryable `E_BUSY` under warning or critical memory pressure or hot swap, active managed process groups are registered with the daemon, and a `pre_terminate` notice cancels that run with the reason recorded. Disconnected or unreachable, memguard does not gate admission. This gate runs beside the host resource steward's own (a severe tier refuses new launches with retryable `E_BUSY`; see `MANVI_HOST_RESOURCE_*` below), not instead of it. A relative path is refused at startup. |
 | `MANVI_LABS_PROXY_SOCKET` | Absolute local Unix domain socket path for the `labs-vm` metered Bedrock proxy (`waylode-bedrock-proxy`). Unset defaults to `/run/waylode-bedrock-proxy/proxy.sock`. Network URLs, relative paths, and non-socket paths are refused so `labs-vm` only runs inside a sandboxed Waylode Labs VM. |
+| `MANVI_HOST_RESOURCE_STATE_FILE` | Absolute path of the host snapshot a local `memguard` publishes for `manvi serve`'s host resource steward (`--host-resource-state-file` overrides it). Unset means memguard's default, `~/Library/Caches/memguard/state.json` on macOS and `$XDG_CACHE_HOME/memguard/state.json` (else `~/.cache/memguard/state.json`) on Linux. A snapshot is used in place of sampling the kernel only when the file, opened without following a symlink, is a regular file owned by this user and writable by no one else, and its `sampled_at_unix_ms` is not in the future and no older than the maximum age; a snapshot already fed to the steward is not fed again, and disk space is always the steward's own reading of its disk path. Anything else falls back to sampling the kernel. A relative path is refused at startup. Not read on platforms without host sensors. |
+| `MANVI_HOST_RESOURCE_DISK_PATH` | Path whose volume the steward measures for free disk space (`--host-resource-disk-path`). Unset means the serve process's working directory. |
+| `MANVI_HOST_RESOURCE_POLL_INTERVAL` | How often the steward samples, as a positive Go duration (`--host-resource-poll-interval`). Default `5s`. |
+| `MANVI_HOST_RESOURCE_STATE_MAX_AGE` | Oldest a published snapshot may be and still be used, as a positive Go duration (`--host-resource-state-max-age`). Default `10s`. |
+| `MANVI_HOST_RESOURCE_ENTER_SAMPLES`, `MANVI_HOST_RESOURCE_EXIT_SAMPLES` | Consecutive samples needed to enter a worse tier and to leave it (`--host-resource-enter-samples`, `--host-resource-exit-samples`). The defaults, 3 and 5, are also the floor: a lower value is refused at startup, so an operator can only make the steward slower to change tier. |
+| `MANVI_HOST_RESOURCE_PRESSURE_ELEVATED`, `MANVI_HOST_RESOURCE_PRESSURE_SEVERE`, `MANVI_HOST_RESOURCE_LOAD1_PER_CPU_ELEVATED`, `MANVI_HOST_RESOURCE_MEM_AVAIL_ELEVATED_MIB`, `MANVI_HOST_RESOURCE_MEM_AVAIL_SEVERE_MIB`, `MANVI_HOST_RESOURCE_SWAP_USED_ELEVATED_MIB`, `MANVI_HOST_RESOURCE_DISK_FREE_ELEVATED_GIB`, `MANVI_HOST_RESOURCE_DISK_FREE_SEVERE_GIB` | The steward's tier thresholds, each with a matching `--host-resource-*` flag (the flag wins): macOS memory pressure level (defaults 2 elevated, 4 severe), 1-minute load per CPU (3.0, elevated only), available memory in MiB (2048 / 1024), swap used in MiB (2048, elevated only) and free disk in GiB (10 / 2). Each must be a positive number, and a severe threshold may not be milder than its elevated one; an invalid value is refused at startup, naming the variable or flag. |
+| `MANVI_PR_REVIEW_PROVIDER` | Where `manvi serve`'s `work.review.pr` sends a pull request for review: `bedrock` (Amazon Bedrock under your AWS credentials), `anthropic` (the Anthropic API under your own key, resolved as for `manvi use anthropic`), or `local` (the configured local model server, accepted only when `llm.local.base_url`'s host is `localhost`, an address in `127.0.0.0/8`, or `::1`). Unset means `bedrock`, exactly as before this variable existed; `llm.default_provider` is never consulted. Any other value is refused with `E_BAD_REQUEST`. What leaves the machine for `anthropic`: the diff, DevMap context and commit messages, after DevCouncil redaction and the credentials scrubber. The review's `max_spend_nano_usd` envelope is enforced inside any process-wide or host-negotiated budget, never in place of it. A local model publishes no prices: its review is bounded by the model's context window instead, refused when the window is unknown, and reported with `budget.unpriced: true` and no `review_nano_usd`. The result's `provider` names the provider and its endpoint class (`aws_bedrock`, `anthropic_api`, `loopback`). |
 | `MANVI_PR_REVIEW_SIGNING_KEY_FILE` | Absolute path to a mode-restricted (`0600` on Unix, owner-only DACL on Windows) JSON Ed25519 signing key file (`{"key_id":"...","private_key":"<base64>"}`) used by `manvi serve` to sign `work.review.pr` `dc.ReviewRecord` and `PRReviewAttestation` payloads. Unset falls back to an ephemeral key (`manvi-pr-review-ephemeral`). A relative path, loose permissions, invalid key, or reserved `manvi-pr-review-ephemeral` key ID is refused fail-closed at startup. `manvi serve` removes the variable from its own environment once read, so no child process inherits the key path. |
 
 **Binaries.** Each names a path and is used as given when set; it is never second-guessed.
@@ -295,6 +303,8 @@ is still honoured, because naming a root is a deliberate act.
 | `GITPULSE_LEASE_BIN` | Legacy name for `WAYLODE_LEASE_BIN` during the rename, read only when `WAYLODE_LEASE_BIN` is unset or empty, under the same rules. |
 | `MANVI_FORGE_OFFLOAD` | Opt-in for sending heavy build and test commands (`go test`, `cargo test`/`clippy`, `verify.sh`, `ci-local`) to the `forge-route` offload router instead of running them locally. Off unless set to `1`, `true`, `on` or `yes`. An offloaded command runs on the executor `forge-route` chooses, outside this process's containment; only the command gate and redirect checks that precede it apply. When `forge-route` cannot start, or exits 78 (its "run it locally" answer), the command runs locally under containment; any other exit is the command's result and nothing is rerun. |
 | `MANVI_FORGE_ROUTE_BIN` | Absolute path of the `forge-route` binary, read only when `MANVI_FORGE_OFFLOAD` is on. `PATH` is never searched: unset, relative, or inside the repository means no offload. `forge-route` receives the command's sanitized environment plus the non-secret routing names on `forgeRouteEnvAllowlist` (`FORGE_HOST`, `FORGE_ACCOUNT`, `FORGE_SCHED_*`, `FORGE_ROUTE_*`, `CLAUDE_CONFIG_DIR`). |
+| `MANVI_FORGE_OFFLOAD_SSH_AGENT` | Second, separate opt-in (`1`, `true`, `on` or `yes`; read only when `MANVI_FORGE_OFFLOAD` is on) that passes `SSH_AUTH_SOCK` to `forge-route` and to nothing else; local commands never see it. With `MANVI_FORGE_OFFLOAD=1` alone, `forge-route`'s environment is unchanged and carries no `SSH_AUTH_SOCK`. The socket must be an absolute path outside the repository, a Unix domain socket owned by the current user; anything else is dropped (and it is never forwarded on Windows). **Security impact:** with this on, the operator-named `forge-route` binary can ask the agent to sign with every key it holds, and if ssh `ForwardAgent` is enabled for the Forge host, agent-authored commands running there can too. Load only the keys you accept that for, and set `ForwardAgent no` for the Forge host. Off by default; turning it on widens what an offloaded command can reach. |
+| `MANVI_FORGE_OFFLOAD_TIMEOUT` | Deadline for a command offloaded through `forge-route`, as a Go duration (`45m`, `2h`). Default `45m`, capped at `4h`. It applies only to commands that are actually offloaded; local commands keep the 5-minute limit. A set value that is unparseable or not positive makes the offloaded command fail with an error before anything runs, rather than falling back to the default. |
 
 **Claude sandbox (isolation tiers).** Read when Manvi launches Claude Code as a coding agent (`codingagent/claude.go`). All of them are opt-in: with none set, Claude is launched exactly as before and reported as uncontained.
 
@@ -723,6 +733,21 @@ repository. What a fingerprint cannot establish is that the program named by the
 command still contains what it contained when you read it: `node server.js`
 fingerprints the same however `server.js` changes.
 
+**Call ceiling: `timeout_seconds`, not `timeout`.** A declaration sets how long
+any call to its server may wait with `timeout_seconds` (whole seconds, 0 to
+3600; 0 means the default). The legacy `timeout` field decodes as a Go
+`time.Duration`, so `"timeout": 30` meant thirty *nanoseconds*. **Breaking:** a
+declaration read from a file (`.devcouncil/mcp.json`, `./mcp.json`,
+`./.mcp.json`, or an on-disk plugin manifest) that sets a non-zero `timeout` is
+now refused at load, with a reason naming `timeout_seconds`, and the server does
+not start. To migrate, replace `"timeout": N` with `"timeout_seconds": S` where
+`S` is the ceiling you meant in seconds. That edit changes the declaration's
+fingerprint (non-zero `timeout_seconds` is covered by it), so the server needs
+one fresh authorization: the refusal prints the new fingerprint. There is no path
+on which a declaration using `timeout` keeps loading. Only a declaration made by
+the embedding program through the Go API may still set `Timeout`, bounded to
+the same 0–3600 s, and a non-zero value is covered by the fingerprint.
+
 **Where authorizations live:**
 
 | Location | Notes |
@@ -752,6 +777,31 @@ authorize it by adding that fingerprint to <trust file path>, as {"authorized":[
 or by listing it in MANVI_MCP_TRUST. Read the command above before you do: authorizing it lets that repository run it with your account's privileges.
 ```
 
+**Containment is opt-in.** A declaration with no `sandbox` block starts exactly
+as before, whatever its origin. A declaration may add one to run its server under
+the OS sandbox (Seatbelt on macOS, bubblewrap on Linux) or in a container:
+
+```json
+{"mcpServers": {"docs": {"command": "node", "args": ["server.js"],
+  "sandbox": {"posture": "contained", "egress": {"mode": "deny_all"},
+              "writable_roots": ["build-cache"]}}}}
+```
+
+| Field | Meaning |
+|---|---|
+| `posture` | `contained` (OS sandbox; the default when the block is present) or `container`. Containment never weakens: a process that is itself contained cannot start a less-isolated server. |
+| `egress` | `mode`: `deny_all` (the default), `allowlist` with `allowed_domains` (through a local enforcing proxy), or `open`. |
+| `writable_roots` | Directories writable besides the server's working directory. In a workspace declaration each must lie inside the repository once symbolic links are followed, checked at load and again at launch. |
+| `image` | Required for `container` posture: digest-pinned (`NAME@sha256:...`) or already present locally. No default image is pulled. |
+| `runtime`, `limits` | Container runtime and memory/CPU/PID ceilings. |
+
+A **workspace** declaration may not set `egress.inject_credential_origins`,
+`allow_devcontainer` or `break_glass_devcontainer`: each is refused at load.
+The block is covered by the fingerprint, so any change to it needs authorizing
+again, and the refusal prints the requested posture, egress mode, allowed domains
+and writable roots under `sandbox:` next to the command. Containment is not
+available on Windows (`posture: contained` fails closed there).
+
 ---
 
 ## Repository Auto-Preparation Lifecycle
@@ -759,7 +809,7 @@ or by listing it in MANVI_MCP_TRUST. Read the command above before you do: autho
 <!-- BEGIN GENERATED: repo-auto-preparation -->
 Commands that keep state prepare the repository in which they run, so there is no separate init step: the bare `manvi` face, `tui`, `lease list|acquire|release`, `allow`, `tool`, `watch`, `run`, `reflect`, `map build|rebuild`, and `acp`.
 
-Every other command leaves the working tree exactly as it found it: `doctor`, `gusset-check`, `flags`, `check`, `tools`, `providers`, `account`, `agents`, `budget`, `tiers`, `local`, `use`/`global`, `pull`, `push`, `issues`, `map status`, `probe`, `serve`, `logo`, `logs`, `version`, `help`, `<command> --help`, an unknown command, and a missing or unknown subcommand. An agent can probe a checkout with any of them without dirtying it.
+Every other command leaves the working tree exactly as it found it: `doctor`, `gusset-check`, `flags`, `check`, `tools`, `providers`, `account`, `agents`, `budget`, `tiers`, `local`, `use`/`global`, `pull`, `push`, `issues`, `map status`, `probe`, `serve`, `logo`, `logs`, `sandbox`, `version`, `help`, `<command> --help`, an unknown command, and a missing or unknown subcommand. An agent can probe a checkout with any of them without dirtying it.
 <!-- END GENERATED: repo-auto-preparation -->
 
 | Step | Behavior |

@@ -16,11 +16,10 @@
 #   MANVI_CONSUMER_REPLACES    file of extra `replace` lines for the scratch
 #                              go.work, for a checkout whose siblings are not
 #                              where manvi/go.mod expects them
-#   MANVI_SMOKE_BIN            Prebuilt manvi binary for the NDJSON wire smoke test
 #
-# Exit: 0 every consumer builds and vets and wire smoke passes; 1 a consumer or
-# wire smoke check fails; 2 the check could not run (Jarvis missing). 2 is not a
-# pass: a gate that cannot reach its consumer must not read as one that checked it.
+# Exit: 0 every consumer builds and vets; 1 a consumer check fails; 2 the check
+# could not run (Jarvis missing). 2 is not a pass: a gate that cannot reach its
+# consumer must not read as one that checked it.
 set -euo pipefail
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -30,18 +29,7 @@ vani=${MANVI_CONSUMER_VANI:-$root/../Vani}
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 
-# 1. Live NDJSON wire smoke test against a compiled `manvi serve` binary.
-if [ -n "${MANVI_SMOKE_BIN:-}" ]; then
-	echo "check-consumers: wire smoke against $MANVI_SMOKE_BIN"
-	node "$root/scripts/smoke-serve-wire.mjs" "$MANVI_SMOKE_BIN"
-elif [ -d "$root/manvi/cmd/manvi" ]; then
-	smoke_bin="$scratch/manvi"
-	echo "check-consumers: building manvi for live NDJSON wire smoke"
-	(cd "$root/manvi" && CGO_ENABLED=0 go build -ldflags "-X main.stampedVersion=consumer-smoke" -o "$smoke_bin" ./cmd/manvi)
-	node "$root/scripts/smoke-serve-wire.mjs" "$smoke_bin"
-fi
-
-# 2. Required Jarvis consumer build & vet check.
+# 1. Required Jarvis consumer build & vet check.
 if [ ! -f "$jarvis/go.mod" ]; then
 	echo "check-consumers: Jarvis checkout not found at $jarvis (set MANVI_CONSUMER_JARVIS); consumers NOT checked" >&2
 	exit 2
@@ -64,7 +52,7 @@ jarvis=$(cd "$jarvis" && pwd)
 	go vet ./...
 )
 
-# 3. Optional Vani consumer check hook when a Vani checkout is present.
+# 2. Optional Vani consumer check hook when a Vani checkout is present.
 if [ -f "$vani/go.mod" ]; then
 	vani=$(cd "$vani" && pwd)
 	if [ -n "${MANVI_CONSUMER_VANI_CMD:-}" ]; then
