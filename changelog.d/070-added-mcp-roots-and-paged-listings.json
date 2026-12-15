@@ -1,0 +1,11 @@
+{
+  "kind": "added",
+  "consumers": [
+    "cli",
+    "serve",
+    "waylode",
+    "jarvis"
+  ],
+  "summary": "MCP servers can now ask for workspace roots: Manvi declares the `roots` capability (with `listChanged`) and answers `roots/list` with exactly one `file://` root, the session's repository root; a manager with no repository answers an empty list, and a root outside the repository is never listed (a request to set one is refused). Security impact: this is new disclosure, since every MCP server the session starts, including user-level ones that run outside the repository, can learn the repository's absolute path; it does not widen file access, which stays governed by each server's own launch and sandbox settings. `mcp_list_tools` takes `tool_name` (one tool with its full schema) and `cursor`, and pages instead of dropping tools past its byte budget (`total`, `next_cursor`); `mcp_list_resources` takes `cursor`; `mcp_read_resource` takes `offset` and `limit`, continues large text with `next_offset`, and reports a binary blob by its size instead of inlining it.",
+  "pr": 532
+}

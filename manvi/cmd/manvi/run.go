@@ -319,6 +319,8 @@ func runHeadless(out, notes io.Writer, reg *flags.Registry, args []string) (err 
 		// checked.
 		DocLookupAvailable: caps.DocLookup,
 		Areas:              caps.Areas,
+		Workspace:          currentWorkspacePaths(native.Root()),
+		NavTools:           turnTools.ActiveGroupSchemas(tools.GroupNav, coreOnly),
 	}
 	var turn turnState
 	spec := resolveTurnInputs(ctx, reg, turnInputs{

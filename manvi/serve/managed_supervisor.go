@@ -114,12 +114,38 @@ func (s *supervisedSession) Close() (codingagent.Exit, error) { return s.inner.C
 
 func (s *supervisedSession) StartTurn(ctx context.Context, prompt string) error {
 	s.resetTurn()
-	return s.inner.StartTurn(ctx, prompt)
+	return s.inner.StartTurn(ctx, s.applyResourceDirectives(prompt))
 }
 
 func (s *supervisedSession) ContinueTurn(ctx context.Context, message string) error {
 	s.resetTurn()
-	return s.inner.ContinueTurn(ctx, message)
+	return s.inner.ContinueTurn(ctx, s.applyResourceDirectives(message))
+}
+
+// applyResourceDirectives prepends active host throttle guidance to the prompt
+// or follow-up message delivered to the underlying provider session. Because
+// this runs inside supervisedSession rather than claimContinuation, stored
+// continuation SHA-256 idempotency digests remain untouched.
+func (s *supervisedSession) applyResourceDirectives(text string) string {
+	if s == nil || s.cfg.Steward == nil {
+		return text
+	}
+	dirs := s.cfg.Steward.Directives()
+	for _, d := range dirs.Directives {
+		if d.Code != DirectiveThrottleConcurrency {
+			continue
+		}
+		maxParallel := d.RecommendedMaxParallel
+		if maxParallel <= 0 {
+			maxParallel = 1
+		}
+		header := fmt.Sprintf(
+			"[host-resource-directive: code=%s tier=%s recommended_max_parallel=%d] %s\n\n",
+			d.Code, dirs.Tier, maxParallel, d.Message,
+		)
+		return header + text
+	}
+	return text
 }
 
 func (s *supervisedSession) resetTurn() {

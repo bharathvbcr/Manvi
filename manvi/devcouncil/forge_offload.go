@@ -150,10 +150,23 @@ func validSSHAuthSock(dir string) string {
 }
 
 func forgeRouteEnv(dir string) []string {
+	return forgeRouteEnvWithPressure(dir, nil)
+}
+
+func forgeRouteEnvWithPressure(dir string, snap *PressureSnapshot) []string {
 	env := sanitizedEnv(dir)
 	for _, name := range forgeRouteEnvAllowlist {
 		if value, ok := os.LookupEnv(name); ok {
 			env = append(env, name+"="+value)
+		}
+	}
+	// FORGE_ROUTE_PRESSURE_STATE is never copied from this process's
+	// environment: it is Manvi's own reading of the host, written only from a
+	// snapshot Manvi took, so an inherited or stale value cannot stand in for
+	// one.
+	if snap != nil {
+		if value, ok := snap.envValue(time.Now()); ok {
+			env = append(env, pressureStateEnv+"="+value)
 		}
 	}
 	if !forgeSSHAgentEnabled() {
@@ -178,10 +191,16 @@ func (r *Registry) tryForgeOffload(ctx context.Context, command string) (outText
 	if bin == "" {
 		return "", 0, false, nil, false
 	}
+	var snapPtr *PressureSnapshot
+	if r.deps.PressureSnapshot != nil {
+		if snap, ok := r.deps.PressureSnapshot(); ok {
+			snapPtr = &snap
+		}
+	}
 	res := runProc(ctx, procSpec{
 		argv:        []string{bin, "--no-local-fallback", "--dir", r.deps.Root, "--shell", command},
 		dir:         r.deps.Root,
-		env:         forgeRouteEnv(r.deps.Root),
+		env:         forgeRouteEnvWithPressure(r.deps.Root, snapPtr),
 		stdoutLimit: 1024 * 1024,
 		combined:    true,
 	})

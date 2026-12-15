@@ -18,6 +18,19 @@ import (
 // the harness somewhere other than the test binary's temp directory.
 var toolExecutable = os.Executable
 
+// managedWorkerProgram is the absolute path of the running binary, which a
+// managed native manvi session re-executes as its isolated worker, or "" when
+// the platform cannot name it. "" is passed on rather than replaced: StartManvi
+// refuses it, so a run fails closed instead of starting whichever manvi PATH
+// holds.
+func managedWorkerProgram() string {
+	exe, err := toolExecutable()
+	if err != nil || !filepath.IsAbs(exe) {
+		return ""
+	}
+	return filepath.Clean(exe)
+}
+
 // buildInfo reads the binary's build info, as currentBuild does. A variable so a
 // test can present the main-module version `go install module@vX` records.
 var buildInfo = debug.ReadBuildInfo

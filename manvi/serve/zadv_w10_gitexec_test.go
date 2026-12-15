@@ -36,9 +36,14 @@ func zadvSh(t *testing.T, dir string, args ...string) string {
 	// #nosec G204 -- the binary is the literal "git"; the arguments are this test's own.
 	cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", dir, "-c", "commit.gpgsign=false"}, args...)...)
 	cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.com", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.com")
-	out, err := cmd.CombinedOutput()
+	// Only stdout is the answer: git writes warnings to stderr on success (Git
+	// for Windows warns that LF will become CRLF), and folded into the output a
+	// warning becomes part of an object name or path the caller uses.
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
 	if err != nil {
-		t.Fatalf("git %v: %v\n%s", args, err, out)
+		t.Fatalf("git %v: %v\n%s%s", args, err, out, stderr.String())
 	}
 	return strings.TrimSpace(string(out))
 }
