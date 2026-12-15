@@ -64,6 +64,7 @@ func runCLI(args []string) error {
 		allowUncontained bool
 		transcripts      bool
 		allowRemoteBase  bool
+		allowClone       bool
 		cpuProfile       string
 		memProfile       string
 	)
@@ -100,6 +101,7 @@ func runCLI(args []string) error {
 	fs.BoolVar(&force, "force", false, "Re-run episodes even if {task}.rep{n}.json already exists")
 	fs.BoolVar(&shareGPU, "share-gpu", false, "Allow one peer local model to remain resident on GPU")
 	fs.BoolVar(&allowUncontained, "allow-uncontained", false, "Explicitly opt out of OS containment (unsafe)")
+	fs.BoolVar(&allowClone, "allow-network-clone", false, "Allow --manifest repo tasks to clone repo.url over the network (each checkout is verified against repo.commit)")
 	fs.BoolVar(&allowRemoteBase, "allow-remote-base-url", false, "Allow --provider local to target a server that is not on loopback (residency checks then describe that host, not this one)")
 	fs.BoolVar(&transcripts, "transcripts", false, "Write each episode's scrubbed raw NDJSON transcript (0600) under <cell>/transcripts/")
 	fs.StringVar(&cpuProfile, "cpuprofile", "", "Write Go CPU profile to this file")
@@ -199,6 +201,7 @@ func runCLI(args []string) error {
 		AllowUncontained:   allowUncontained,
 		Transcripts:        transcripts,
 		AllowRemoteBaseURL: allowRemoteBase,
+		AllowNetworkClone:  allowClone,
 		Out:                os.Stdout,
 		Notes:              os.Stderr,
 	})

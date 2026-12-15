@@ -1,0 +1,227 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json/v2"
+	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+)
+
+// uncontainedMockDriver is an available harness that, like aider and pi,
+// applies no OS containment of its own.
+type uncontainedMockDriver struct {
+	recordingMockDriver
+}
+
+func (m *uncontainedMockDriver) ManagesOwnSandbox() bool { return false }
+
+func TestRunRefusesUncontainedHarnessWithoutOptOut(t *testing.T) {
+	t.Setenv(uncontainedEnvKey, "")
+	var ran []string
+	drv := &uncontainedMockDriver{recordingMockDriver{name: "aider", available: true, mu: &sync.Mutex{}, log: &ran}}
+	tmp := t.TempDir()
+	_, err := Run(context.Background(), RunnerConfig{
+		BenchRoot:       repoBenchRoot(t),
+		ResultsDir:      filepath.Join(tmp, "results"),
+		WorkDir:         filepath.Join(tmp, "work"),
+		Harnesses:       []string{"aider"},
+		DriverOverrides: map[string]HarnessDriver{"aider": drv},
+		Repeat:          1,
+		Out:             &bytes.Buffer{},
+		Notes:           &bytes.Buffer{},
+	})
+	if !errors.Is(err, errUncontainedHarnessRefused) {
+		t.Fatalf("Run error = %v, want errUncontainedHarnessRefused", err)
+	}
+	if len(ran) != 0 {
+		t.Fatalf("refused harness still ran episodes: %v", ran)
+	}
+}
+
+func TestRefuseUncontainedHarnesses(t *testing.T) {
+	generic := resolvedDriver{name: "pi", driver: &GenericCLIDriver{DriverName: "pi"}}
+	inProcess := resolvedDriver{name: "manvi", driver: &ManviInProcessDriver{}}
+	ownSandbox := resolvedDriver{name: "codex", driver: &CodexDriver{}}
+
+	if err := refuseUncontainedHarnesses([]resolvedDriver{inProcess, ownSandbox, generic}, false); !errors.Is(err, errUncontainedHarnessRefused) {
+		t.Fatalf("generic CLI without opt-out: err = %v, want errUncontainedHarnessRefused", err)
+	}
+	if err := refuseUncontainedHarnesses([]resolvedDriver{generic}, true); err != nil {
+		t.Fatalf("generic CLI with --allow-uncontained: %v", err)
+	}
+	if err := refuseUncontainedHarnesses([]resolvedDriver{inProcess, ownSandbox}, false); err != nil {
+		t.Fatalf("contained harnesses refused: %v", err)
+	}
+}
+
+func TestOpencodeIsUnavailableUntilItsFlagsAreDocumented(t *testing.T) {
+	drv, err := ResolveDriver("opencode", DriverFactoryConfig{Binaries: map[string]string{"opencode": "/bin/sh"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe := drv.Probe(context.Background())
+	if probe.Available {
+		t.Fatalf("opencode probe = %+v, want unavailable", probe)
+	}
+	if !strings.Contains(probe.Reason, "not documented") {
+		t.Fatalf("opencode reason = %q, want the undocumented-flags reason", probe.Reason)
+	}
+	if _, err := drv.RunEpisode(context.Background(), EpisodeRequest{}); err == nil {
+		t.Fatal("opencode RunEpisode ran despite unverified flags")
+	}
+}
+
+func writeScript(t *testing.T, name, body string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), name)
+	if err := os.WriteFile(p, []byte("#!/bin/sh\n"+body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestProbeRecordsVersionAndFailsClosed(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell-script mock binaries need POSIX /bin/sh")
+	}
+	ok := writeScript(t, "aider", "[ \"$1\" = --version ] && { echo 'aider 0.86.1'; exit 0; }\nexit 2\n")
+	probe := probeBinary(context.Background(), ok, "aider")
+	if !probe.Available || probe.Version != "aider 0.86.1" || !filepath.IsAbs(probe.Binary) {
+		t.Fatalf("probe = %+v, want available with version and absolute binary", probe)
+	}
+
+	failing := writeScript(t, "aider", "exit 3\n")
+	if probe := probeBinary(context.Background(), failing, "aider"); probe.Available {
+		t.Fatalf("probe of a binary whose --version fails = %+v, want unavailable", probe)
+	}
+	silent := writeScript(t, "aider", "exit 0\n")
+	if probe := probeBinary(context.Background(), silent, "aider"); probe.Available {
+		t.Fatalf("probe of a binary that prints no version = %+v, want unavailable", probe)
+	}
+	if probe := probeBinary(context.Background(), filepath.Join(t.TempDir(), "missing"), "aider"); probe.Available {
+		t.Fatalf("probe of a missing binary = %+v, want unavailable", probe)
+	}
+}
+
+func TestStampHarnessVersion(t *testing.T) {
+	base := map[string]any{"max_steps": 10}
+	got := stampHarnessVersion(base, resolvedDriver{name: "pi", probe: DriverProbe{Version: "pi 1.2.3"}})
+	if got["harness"] != "pi" || got["harness_version"] != "pi 1.2.3" {
+		t.Fatalf("stamped protocol = %v", got)
+	}
+	if _, leaked := base["harness_version"]; leaked {
+		t.Fatal("stampHarnessVersion mutated the shared protocol block")
+	}
+	if same := stampHarnessVersion(base, resolvedDriver{name: "manvi"}); len(same) != 1 {
+		t.Fatalf("in-process protocol changed: %v", same)
+	}
+}
+
+func TestOnlyNamedHarnessesRun(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		// A competitor CLI on PATH must not be pulled into the run.
+		bin := t.TempDir()
+		for _, name := range []string{"aider", "pi", "claude", "codex"} {
+			if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\necho 1.0\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	}
+	if got := normalizeRequestedHarnesses(nil, false); !slices.Equal(got, []string{"manvi"}) {
+		t.Fatalf("no --harnesses = %v, want [manvi]", got)
+	}
+	if got := normalizeRequestedHarnesses([]string{" Pi ", "pi"}, false); !slices.Equal(got, []string{"pi"}) {
+		t.Fatalf("--harnesses pi = %v, want [pi]", got)
+	}
+	if got := normalizeRequestedHarnesses([]string{"manvi"}, true); !slices.Equal(got, []string{"manvi", "manvi-cli"}) {
+		t.Fatalf("--harnesses manvi --manvi-cli = %v, want [manvi manvi-cli]", got)
+	}
+}
+
+func writeRepoManifest(t *testing.T, repoDir, commit string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "manifest.json")
+	raw, err := json.Marshal(TaskManifest{Tasks: []TaskMeta{{
+		Name:          "pinned-calc",
+		Timeout:       30,
+		Prompt:        "Fix calc.py",
+		Repo:          &RepoSpec{URL: repoDir, Commit: commit},
+		VerifyCommand: []string{"python3", "test_calc.py"},
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestRepoTasksNeedNetworkCloneAndUncontainedGrading(t *testing.T) {
+	t.Setenv(uncontainedEnvKey, "")
+	repoDir, commit1, _ := createTestGitRepo(t)
+	manifest := writeRepoManifest(t, repoDir, commit1)
+
+	run := func(allowClone, allowUncontained bool) ([]string, error) {
+		var ran []string
+		tmp := t.TempDir()
+		_, err := Run(context.Background(), RunnerConfig{
+			BenchRoot:         repoBenchRoot(t),
+			ManifestPath:      manifest,
+			ResultsDir:        filepath.Join(tmp, "results"),
+			WorkDir:           filepath.Join(tmp, "work"),
+			Harnesses:         []string{"codex"},
+			DriverOverrides:   map[string]HarnessDriver{"codex": &recordingMockDriver{name: "codex", available: true, mu: &sync.Mutex{}, log: &ran}},
+			Repeat:            1,
+			AllowNetworkClone: allowClone,
+			AllowUncontained:  allowUncontained,
+			Out:               &bytes.Buffer{},
+			Notes:             &bytes.Buffer{},
+		})
+		return ran, err
+	}
+
+	if ran, err := run(false, true); !errors.Is(err, errNetworkCloneRefused) || len(ran) != 0 {
+		t.Fatalf("no --allow-network-clone: err = %v ran = %v, want errNetworkCloneRefused before any episode", err, ran)
+	}
+	if ran, err := run(true, false); !errors.Is(err, errUncontainedHarnessRefused) || len(ran) != 0 {
+		t.Fatalf("verify_command without --allow-uncontained: err = %v ran = %v, want refusal before any episode", err, ran)
+	}
+}
+
+func TestTasksDirRefusesRepoTasks(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "remote-task")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	meta := `{"name":"remote-task","prompt":"x","repo":{"url":"https://example.invalid/r.git","commit":"0123456789abcdef0123456789abcdef01234567"}}`
+	if err := os.WriteFile(filepath.Join(dir, "task.json"), []byte(meta), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadOneTask(dir); err == nil || !strings.Contains(err.Error(), "--manifest") {
+		t.Fatalf("loadOneTask with a repo = %v, want a refusal naming --manifest", err)
+	}
+}
+
+func TestRepoCommitMustBeAFullSHA(t *testing.T) {
+	full := "0123456789abcdef0123456789abcdef01234567"
+	if err := validateRepoSpec("t", &RepoSpec{URL: "https://example.invalid/r.git", Commit: full}); err != nil {
+		t.Fatalf("full SHA-1 refused: %v", err)
+	}
+	if err := validateRepoSpec("t", &RepoSpec{URL: "https://example.invalid/r.git", Commit: full + strings.Repeat("a", 24)}); err != nil {
+		t.Fatalf("full SHA-256 refused: %v", err)
+	}
+	for _, short := range []string{full[:7], full[:12], full[:39]} {
+		if err := validateRepoSpec("t", &RepoSpec{URL: "https://example.invalid/r.git", Commit: short}); err == nil {
+			t.Errorf("abbreviated commit %q accepted", short)
+		}
+	}
+}

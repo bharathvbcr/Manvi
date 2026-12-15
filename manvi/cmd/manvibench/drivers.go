@@ -4,7 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -30,13 +30,26 @@ import (
 const (
 	maxDriverOutputBytes = 4 << 20 // 4 MiB cap on subprocess stdout/stderr
 	driverWaitDelay      = 2 * time.Second
+	// versionProbeTimeout bounds the "<binary> --version" probe each external
+	// harness must answer before a sweep starts.
+	versionProbeTimeout = 10 * time.Second
+	maxVersionLen       = 200
 )
+
+// opencodeUnverified is why the opencode driver is never available: its
+// documentation (opencode.ai/docs/cli, checked 2026-12-15) shows only
+// "opencode run <prompt>" and documents neither a model flag nor --version,
+// so the arguments this driver would pass cannot be confirmed.
+const opencodeUnverified = "opencode CLI flags (run --model, --version) are not documented at opencode.ai/docs/cli; refusing to guess its command line"
 
 // DriverProbe records whether a harness driver can run on the current host.
 type DriverProbe struct {
 	Available bool   `json:"available"`
 	Binary    string `json:"binary,omitempty"`
-	Reason    string `json:"reason,omitempty"`
+	// Version is the first line the binary printed for its version flag; it
+	// is stamped as protocol.harness_version on every episode it runs.
+	Version string `json:"version,omitempty"`
+	Reason  string `json:"reason,omitempty"`
 }
 
 // EpisodeRequest describes a single isolated task episode to execute.
@@ -116,19 +129,20 @@ var KnownHarnesses = []string{
 	"pi",
 }
 
-// ResolveDriver constructs a built-in HarnessDriver by name.
+// ResolveDriver constructs a built-in HarnessDriver by name. A binary named in
+// cfg.Binaries wins over the MANVIBENCH_<NAME>_BIN variable, which wins over
+// the default name looked up on PATH. Resolving a driver never adds it to a
+// run: only the names passed in --harnesses are run.
 func ResolveDriver(name string, cfg DriverFactoryConfig) (HarnessDriver, error) {
 	key := strings.ToLower(strings.TrimSpace(name))
-	binOverride := func(envKey, defaultBin string) string {
+	pick := func(fromEnv, defaultBin string) string {
 		if cfg.Binaries != nil {
 			if b := strings.TrimSpace(cfg.Binaries[key]); b != "" {
 				return b
 			}
 		}
-		if envKey != "" {
-			if b := strings.TrimSpace(os.Getenv(envKey)); b != "" {
-				return b
-			}
+		if b := strings.TrimSpace(fromEnv); b != "" {
+			return b
 		}
 		return defaultBin
 	}
@@ -137,9 +151,9 @@ func ResolveDriver(name string, cfg DriverFactoryConfig) (HarnessDriver, error) 
 	case "manvi":
 		return &ManviInProcessDriver{}, nil
 	case "manvi-cli":
-		return &ManviCLIDriver{Binary: binOverride("MANVIBENCH_MANVI_BIN", "manvi")}, nil
+		return &ManviCLIDriver{Binary: pick(os.Getenv("MANVIBENCH_MANVI_BIN"), "manvi")}, nil
 	case "claude":
-		bin := binOverride("MANVIBENCH_CLAUDE_BIN", "")
+		bin := pick(os.Getenv("MANVIBENCH_CLAUDE_BIN"), "")
 		if bin == "" {
 			bin = strings.TrimSpace(os.Getenv(codingagent.ClaudeBinaryVariable))
 		}
@@ -148,41 +162,42 @@ func ResolveDriver(name string, cfg DriverFactoryConfig) (HarnessDriver, error) 
 		}
 		return &ClaudeDriver{Binary: bin}, nil
 	case "codex":
-		return &CodexDriver{Binary: binOverride("MANVIBENCH_CODEX_BIN", "codex")}, nil
+		return &CodexDriver{Binary: pick(os.Getenv("MANVIBENCH_CODEX_BIN"), "codex")}, nil
 	case "opencode":
 		return &GenericCLIDriver{
 			DriverName: "opencode",
-			Binary:     binOverride("MANVIBENCH_OPENCODE_BIN", "opencode"),
-			BuildArgs: func(req EpisodeRequest, prompt string) []string {
-				args := []string{"run"}
-				if req.Model != "" {
-					args = append(args, "--model", req.Model)
-				}
-				return append(args, prompt)
-			},
+			Binary:     pick(os.Getenv("MANVIBENCH_OPENCODE_BIN"), "opencode"),
+			Unverified: opencodeUnverified,
 		}, nil
 	case "aider":
+		// Flags checked against aider.chat/docs/config/options.html
+		// (2026-12-15): --yes-always, --no-auto-commits, --model, --message,
+		// --version. The prompt is joined to --message so one that begins
+		// with "-" is not read as an option.
 		return &GenericCLIDriver{
 			DriverName: "aider",
-			Binary:     binOverride("MANVIBENCH_AIDER_BIN", "aider"),
+			Binary:     pick(os.Getenv("MANVIBENCH_AIDER_BIN"), "aider"),
 			BuildArgs: func(req EpisodeRequest, prompt string) []string {
 				args := []string{"--yes-always", "--no-auto-commits"}
 				if req.Model != "" {
 					args = append(args, "--model", req.Model)
 				}
-				return append(args, "--message", prompt)
+				return append(args, "--message="+prompt)
 			},
 		}, nil
 	case "pi":
+		// Flags checked against pi-mono packages/coding-agent/docs/cli.md
+		// (2026-12-15): -p/--print, --model, -v/--version, and "--" to stop
+		// option parsing before the prompt.
 		return &GenericCLIDriver{
 			DriverName: "pi",
-			Binary:     binOverride("MANVIBENCH_PI_BIN", "pi"),
+			Binary:     pick(os.Getenv("MANVIBENCH_PI_BIN"), "pi"),
 			BuildArgs: func(req EpisodeRequest, prompt string) []string {
 				args := []string{"--print"}
 				if req.Model != "" {
 					args = append(args, "--model", req.Model)
 				}
-				return append(args, prompt)
+				return append(args, "--", prompt)
 			},
 		}, nil
 	default:
@@ -368,8 +383,8 @@ type ManviCLIDriver struct {
 func (d *ManviCLIDriver) Name() string            { return "manvi-cli" }
 func (d *ManviCLIDriver) ManagesOwnSandbox() bool { return true }
 
-func (d *ManviCLIDriver) Probe(_ context.Context) DriverProbe {
-	return probeBinary(d.Binary, "manvi")
+func (d *ManviCLIDriver) Probe(ctx context.Context) DriverProbe {
+	return probeBinary(ctx, d.Binary, "manvi")
 }
 
 func (d *ManviCLIDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (DriverOutcome, error) {
@@ -459,8 +474,8 @@ type ClaudeDriver struct {
 func (d *ClaudeDriver) Name() string            { return "claude" }
 func (d *ClaudeDriver) ManagesOwnSandbox() bool { return true }
 
-func (d *ClaudeDriver) Probe(_ context.Context) DriverProbe {
-	return probeBinary(d.Binary, "claude")
+func (d *ClaudeDriver) Probe(ctx context.Context) DriverProbe {
+	return probeBinary(ctx, d.Binary, "claude")
 }
 
 func (d *ClaudeDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (DriverOutcome, error) {
@@ -534,8 +549,8 @@ type CodexDriver struct {
 func (d *CodexDriver) Name() string            { return "codex" }
 func (d *CodexDriver) ManagesOwnSandbox() bool { return true }
 
-func (d *CodexDriver) Probe(_ context.Context) DriverProbe {
-	return probeBinary(d.Binary, "codex")
+func (d *CodexDriver) Probe(ctx context.Context) DriverProbe {
+	return probeBinary(ctx, d.Binary, "codex")
 }
 
 func (d *CodexDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (DriverOutcome, error) {
@@ -715,23 +730,34 @@ func drainManagedSession(
 	}, nil
 }
 
-// GenericCLIDriver runs a non-interactive competitor CLI (such as opencode,
-// aider, or pi) via os/exec using childenv.Inherit() credential hygiene and
-// process-group teardown.
+// GenericCLIDriver runs a non-interactive competitor CLI (such as aider or pi)
+// via os/exec using childenv.Inherit() credential hygiene and process-group
+// teardown. It applies no OS containment of its own, so Run refuses it unless
+// the run opted out of containment (--allow-uncontained).
 type GenericCLIDriver struct {
 	DriverName string
 	Binary     string
 	BuildArgs  func(req EpisodeRequest, prompt string) []string
+	// Unverified, when set, names why this harness's command line could not
+	// be checked against its documentation; the driver is then never
+	// available rather than run with guessed flags.
+	Unverified string
 }
 
 func (d *GenericCLIDriver) Name() string            { return d.DriverName }
 func (d *GenericCLIDriver) ManagesOwnSandbox() bool { return false }
 
-func (d *GenericCLIDriver) Probe(_ context.Context) DriverProbe {
-	return probeBinary(d.Binary, d.DriverName)
+func (d *GenericCLIDriver) Probe(ctx context.Context) DriverProbe {
+	if d.Unverified != "" {
+		return DriverProbe{Available: false, Binary: d.Binary, Reason: d.Unverified}
+	}
+	return probeBinary(ctx, d.Binary, d.DriverName)
 }
 
 func (d *GenericCLIDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (DriverOutcome, error) {
+	if d.Unverified != "" {
+		return DriverOutcome{}, fmt.Errorf("harness %s: %s", d.DriverName, d.Unverified)
+	}
 	bin, err := resolveBinary(d.Binary, d.DriverName)
 	if err != nil {
 		return DriverOutcome{}, err
@@ -854,25 +880,55 @@ func runSubprocess(ctx context.Context, bin string, args []string, cwd string, t
 	return res
 }
 
-func probeBinary(configured, fallback string) DriverProbe {
-	target := strings.TrimSpace(configured)
-	if target == "" {
-		target = fallback
-	}
-	resolved, err := exec.LookPath(target)
+// probeBinary resolves an external harness binary to an absolute path and
+// asks it for its version. A binary that is missing, resolves to a relative
+// path, or does not answer "--version" with exit 0 within versionProbeTimeout
+// is unavailable; the version it prints is recorded on every episode.
+func probeBinary(ctx context.Context, configured, fallback string) DriverProbe {
+	resolved, err := resolveBinary(configured, fallback)
 	if err != nil {
-		return DriverProbe{
-			Available: false,
-			Binary:    target,
-			Reason:    fmt.Sprintf("binary %q not found on PATH", target),
+		target := strings.TrimSpace(configured)
+		if target == "" {
+			target = fallback
 		}
+		return DriverProbe{Available: false, Binary: target, Reason: err.Error()}
 	}
-	return DriverProbe{
-		Available: true,
-		Binary:    resolved,
+	version, err := probeVersion(ctx, resolved)
+	if err != nil {
+		return DriverProbe{Available: false, Binary: resolved, Reason: err.Error()}
 	}
+	return DriverProbe{Available: true, Binary: resolved, Version: version}
 }
 
+// probeVersion runs "<bin> --version" from the system temp directory (never a
+// task sandbox or this checkout) with the scrubbed child environment and
+// returns the first non-empty line it printed.
+func probeVersion(ctx context.Context, bin string) (string, error) {
+	res := runSubprocess(ctx, bin, []string{"--version"}, os.TempDir(), versionProbeTimeout)
+	if res.exitCode != 0 {
+		detail := res.errMsg
+		if detail == "" {
+			detail = res.stopReason
+		}
+		return "", fmt.Errorf("version probe %q --version failed (exit %d): %s", bin, res.exitCode, detail)
+	}
+	for _, out := range []string{res.stdout, res.stderr} {
+		for _, line := range strings.Split(out, "\n") {
+			if v := strings.TrimSpace(line); v != "" {
+				if len(v) > maxVersionLen {
+					v = v[:maxVersionLen]
+				}
+				return v, nil
+			}
+		}
+	}
+	return "", fmt.Errorf("version probe %q --version printed nothing", bin)
+}
+
+// resolveBinary turns a configured name or path into the absolute path that
+// will be run. Go's LookPath already refuses a match in the current
+// directory; the absolute-path check also refuses a relative PATH entry, so
+// the working directory can never choose the binary.
 func resolveBinary(configured, fallback string) (string, error) {
 	target := strings.TrimSpace(configured)
 	if target == "" {
@@ -881,6 +937,9 @@ func resolveBinary(configured, fallback string) (string, error) {
 	resolved, err := exec.LookPath(target)
 	if err != nil {
 		return "", fmt.Errorf("resolve harness binary %q: %w", target, err)
+	}
+	if !filepath.IsAbs(resolved) {
+		return "", fmt.Errorf("resolve harness binary %q: resolved to relative path %q", target, resolved)
 	}
 	return resolved, nil
 }

@@ -298,20 +298,21 @@ func TestUnavailableHarnessesSkippedAndRecorded(t *testing.T) {
 	tmp := t.TempDir()
 	var outBuf, notesBuf bytes.Buffer
 	res, err := Run(context.Background(), RunnerConfig{
-		BenchRoot:        repoBenchRoot(t),
-		ManifestPath:     manifestPath,
-		ResultsDir:       filepath.Join(tmp, "results"),
-		WorkDir:          filepath.Join(tmp, "work"),
-		Model:            "test-model",
-		ConfigName:       "h2h",
-		Tag:              "skip-unavail",
-		Harnesses:        []string{"opencode", "claude", "aider"},
-		HarnessBinaries:  map[string]string{"claude": "/definitely/missing/claude-bin", "aider": "/definitely/missing/aider-bin"},
-		DriverOverrides:  map[string]HarnessDriver{"opencode": &recordingMockDriver{name: "opencode", available: true, wallS: 1.5, fixFile: true}},
-		Repeat:           2,
-		AllowUncontained: true,
-		Out:              &outBuf,
-		Notes:            &notesBuf,
+		BenchRoot:         repoBenchRoot(t),
+		ManifestPath:      manifestPath,
+		AllowNetworkClone: true,
+		ResultsDir:        filepath.Join(tmp, "results"),
+		WorkDir:           filepath.Join(tmp, "work"),
+		Model:             "test-model",
+		ConfigName:        "h2h",
+		Tag:               "skip-unavail",
+		Harnesses:         []string{"opencode", "claude", "aider"},
+		HarnessBinaries:   map[string]string{"claude": "/definitely/missing/claude-bin", "aider": "/definitely/missing/aider-bin"},
+		DriverOverrides:   map[string]HarnessDriver{"opencode": &recordingMockDriver{name: "opencode", available: true, wallS: 1.5, fixFile: true}},
+		Repeat:            2,
+		AllowUncontained:  true,
+		Out:               &outBuf,
+		Notes:             &notesBuf,
 	})
 	if err != nil {
 		t.Fatalf("Run failed: %v\nnotes:\n%s", err, notesBuf.String())
@@ -328,19 +329,52 @@ func TestUnavailableHarnessesSkippedAndRecorded(t *testing.T) {
 	if !strings.Contains(notesBuf.String(), "unavailable") {
 		t.Errorf("expected notes to log unavailable harnesses, got:\n%s", notesBuf.String())
 	}
+	// An unavailable harness ran nothing, so it must never be a compared arm.
+	for _, h := range res.HeadToHead.Harnesses {
+		if h.Harness != "opencode" {
+			t.Errorf("report.Harnesses lists %q as a compared arm; only opencode ran", h.Harness)
+		}
+	}
+	sumRaw, err := os.ReadFile(filepath.Join(res.OutDir, "summary.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sum struct {
+		Harnesses   []HarnessSummaryStats `json:"harnesses"`
+		Unavailable []HarnessSummaryStats `json:"unavailable_harnesses"`
+	}
+	if err := json.Unmarshal(sumRaw, &sum); err != nil {
+		t.Fatal(err)
+	}
+	if len(sum.Harnesses) != 1 || sum.Harnesses[0].Harness != "opencode" {
+		t.Errorf("summary.json harnesses = %+v, want only opencode", sum.Harnesses)
+	}
+	if len(sum.Unavailable) != 2 {
+		t.Errorf("summary.json unavailable_harnesses = %+v, want claude and aider", sum.Unavailable)
+	}
+	reportRaw, err := os.ReadFile(res.ReportPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range []string{"| claude |", "| aider |"} {
+		if strings.Contains(string(reportRaw), row) {
+			t.Errorf("report.md has a %q table row for a harness that never ran:\n%s", row, reportRaw)
+		}
+	}
 
 	// If ALL requested harnesses are unavailable, Run must return an error.
 	_, err = Run(context.Background(), RunnerConfig{
-		BenchRoot:        repoBenchRoot(t),
-		ManifestPath:     manifestPath,
-		ResultsDir:       filepath.Join(tmp, "results2"),
-		WorkDir:          filepath.Join(tmp, "work2"),
-		Harnesses:        []string{"claude", "aider"},
-		HarnessBinaries:  map[string]string{"claude": "/no/such/claude", "aider": "/no/such/aider"},
-		Repeat:           1,
-		AllowUncontained: true,
-		Out:              &bytes.Buffer{},
-		Notes:            &bytes.Buffer{},
+		BenchRoot:         repoBenchRoot(t),
+		ManifestPath:      manifestPath,
+		AllowNetworkClone: true,
+		ResultsDir:        filepath.Join(tmp, "results2"),
+		WorkDir:           filepath.Join(tmp, "work2"),
+		Harnesses:         []string{"claude", "aider"},
+		HarnessBinaries:   map[string]string{"claude": "/no/such/claude", "aider": "/no/such/aider"},
+		Repeat:            1,
+		AllowUncontained:  true,
+		Out:               &bytes.Buffer{},
+		Notes:             &bytes.Buffer{},
 	})
 	if err == nil {
 		t.Fatal("expected error when zero requested harnesses are available")
@@ -366,11 +400,16 @@ func TestInterleavedHeadToHeadEndToEndWithManviAndCLI(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Create a real executable mock competitor CLI for "opencode" that fixes
-	// calc.py and verifies ANTHROPIC_API_KEY is withheld by childenv.Inherit().
-	mockBin := filepath.Join(t.TempDir(), "mock-opencode")
+	// Create a real executable mock competitor CLI for "pi" that answers the
+	// version probe, fixes calc.py, and verifies ANTHROPIC_API_KEY is withheld
+	// by childenv.Inherit().
+	mockBin := filepath.Join(t.TempDir(), "mock-pi")
 	mockScript := `#!/bin/sh
 set -eu
+if [ "${1:-}" = "--version" ]; then
+  echo "pi 0.0.0-mock"
+  exit 0
+fi
 if [ -n "${ANTHROPIC_API_KEY:-}" ]; then
   echo "LEAKED_CREDENTIAL" >&2
   exit 99
@@ -446,20 +485,23 @@ echo "fixed calc.py"
 	var outBuf, notesBuf bytes.Buffer
 
 	res, err := Run(context.Background(), RunnerConfig{
-		BenchRoot:        repoBenchRoot(t),
-		ManifestPath:     manifestPath,
-		ResultsDir:       resultsDir,
-		WorkDir:          workDir,
-		Model:            "replay-h2h-model",
-		ConfigName:       "h2h",
-		Tag:              "e2e-interleaved",
-		Harnesses:        []string{"manvi", "opencode", "pi"},
-		HarnessBinaries:  map[string]string{"opencode": mockBin, "pi": "/no/such/pi-bin"},
-		ScheduleMode:     "rotate",
-		Repeat:           3,
-		MaxSteps:         10,
-		Timeout:          time.Minute,
-		AllowUncontained: !hasLiveOSBackend(),
+		BenchRoot:         repoBenchRoot(t),
+		ManifestPath:      manifestPath,
+		AllowNetworkClone: true,
+		ResultsDir:        resultsDir,
+		WorkDir:           workDir,
+		Model:             "replay-h2h-model",
+		ConfigName:        "h2h",
+		Tag:               "e2e-interleaved",
+		Harnesses:         []string{"manvi", "pi", "opencode"},
+		HarnessBinaries:   map[string]string{"pi": mockBin},
+		ScheduleMode:      "rotate",
+		Repeat:            3,
+		MaxSteps:          10,
+		Timeout:           time.Minute,
+		// pi applies no OS containment and the manifest task grades with its
+		// own verify_command, so the run must opt out explicitly.
+		AllowUncontained: true,
 		Out:              &outBuf,
 		Notes:            &notesBuf,
 		ProviderOverride: provider,
@@ -477,18 +519,18 @@ echo "fixed calc.py"
 	}
 
 	// Check interleaved rotation order recorded in HeadToHeadReport:
-	// rep 0: [manvi, opencode], rep 1: [opencode, manvi], rep 2: [manvi, opencode]
+	// rep 0: [manvi, pi], rep 1: [pi, manvi], rep 2: [manvi, pi]
 	if len(res.HeadToHead.ExecutionOrder) != 3 {
 		t.Fatalf("ExecutionOrder len = %d, want 3", len(res.HeadToHead.ExecutionOrder))
 	}
-	if strings.Join(res.HeadToHead.ExecutionOrder[0].Order, ",") != "manvi,opencode" ||
-		strings.Join(res.HeadToHead.ExecutionOrder[1].Order, ",") != "opencode,manvi" ||
-		strings.Join(res.HeadToHead.ExecutionOrder[2].Order, ",") != "manvi,opencode" {
+	if strings.Join(res.HeadToHead.ExecutionOrder[0].Order, ",") != "manvi,pi" ||
+		strings.Join(res.HeadToHead.ExecutionOrder[1].Order, ",") != "pi,manvi" ||
+		strings.Join(res.HeadToHead.ExecutionOrder[2].Order, ",") != "manvi,pi" {
 		t.Fatalf("unexpected interleaved rotation order: %+v", res.HeadToHead.ExecutionOrder)
 	}
 
 	// Verify episode JSONs, summary.json, and report.md exist and are valid.
-	for _, h := range []string{"manvi", "opencode"} {
+	for _, h := range []string{"manvi", "pi"} {
 		for rep := range 3 {
 			epPath := filepath.Join(res.OutDir, h, EpisodeFilename("pinned-calc", rep))
 			rawEp, err := os.ReadFile(epPath)
@@ -504,6 +546,10 @@ echo "fixed calc.py"
 			}
 			if ep.Row.Harness != h {
 				t.Errorf("%s rep%d row.harness = %q, want %q", h, rep, ep.Row.Harness, h)
+			}
+			wantVersion := map[string]any{"manvi": nil, "pi": "pi 0.0.0-mock"}[h]
+			if got := ep.Protocol["harness_version"]; got != wantVersion {
+				t.Errorf("%s rep%d protocol.harness_version = %v, want %v", h, rep, got, wantVersion)
 			}
 		}
 	}
@@ -534,8 +580,9 @@ echo "fixed calc.py"
 	for _, want := range []string{
 		"| Harness | Status | Passed | Pass Rate | Min-of-N (s) | Wall Min / Med / Max (s) | IQR (s) | Tool Errors | Cost ($) |",
 		"| manvi | ok | 3/3 | 100.0% |",
-		"| opencode | ok | 3/3 | 100.0% |",
-		"| pi | unavailable (",
+		"| pi | ok | 3/3 | 100.0% |",
+		"## Unavailable Harnesses",
+		"- `opencode`: ",
 		"## Per-Task Breakdown",
 		"## Interleaved Execution Order",
 	} {

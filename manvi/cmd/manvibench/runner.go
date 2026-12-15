@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
@@ -63,6 +64,9 @@ type RunnerConfig struct {
 	// AllowRemoteBaseURL lets a --provider local run target a server that is
 	// not on loopback (--allow-remote-base-url). Off, such a run is refused.
 	AllowRemoteBaseURL bool
+	// AllowNetworkClone lets --manifest repo tasks clone repo.url
+	// (--allow-network-clone). Off, a run with such a task is refused.
+	AllowNetworkClone bool
 	// Transcripts opts in to writing each episode's scrubbed raw NDJSON
 	// transcript under <outdir>/transcripts/ (--transcripts).
 	Transcripts bool
@@ -233,6 +237,9 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 			_, _ = fmt.Fprintf(cfg.Notes, "[manvibench] WARNING: running with OS containment opted out\n")
 		}
 	}
+	if err := refuseUncontainedHarnesses(active, allowUncontained); err != nil {
+		return RunResult{}, err
+	}
 
 	var tasks []Task
 	if strings.TrimSpace(cfg.ManifestPath) != "" {
@@ -245,6 +252,9 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 	}
 	if len(tasks) == 0 {
 		return RunResult{}, fmt.Errorf("no tasks found")
+	}
+	if err := refuseUnapprovedTaskSources(tasks, cfg.AllowNetworkClone, allowUncontained); err != nil {
+		return RunResult{}, err
 	}
 
 	useReplayDir := strings.TrimSpace(cfg.ReplayDir) != ""
@@ -484,10 +494,11 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 			if multiHarness {
 				harnessConfigMeta["name"] = harnessName
 			}
+			harnessProtocol := stampHarnessVersion(protocol, rd)
 
 			payload, transcript, err := runOneEpisodeWithDriver(
 				ctx, cfg, reg, rd.driver, task, round.Rep, epSeed, maxSteps,
-				allowUncontained, modelLabel, harnessConfigMeta, protocol, runMeta, resolvedLocal,
+				allowUncontained, modelLabel, harnessConfigMeta, harnessProtocol, runMeta, resolvedLocal,
 			)
 			if err != nil {
 				return RunResult{}, err
@@ -549,7 +560,8 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 				Binary:            rd.probe.Binary,
 				UnavailableReason: rd.probe.Reason,
 			}
-			harnessStats = append(harnessStats, st)
+			// An unavailable harness ran nothing, so it is never a compared
+			// arm: it is listed only under unavailable_harnesses.
 			unavailStats = append(unavailStats, st)
 			continue
 		}
@@ -866,6 +878,65 @@ func formatAmbiguousLocalServers(servers []local.Server) error {
 	}
 	return fmt.Errorf("multiple local servers are running (%s); refusing to guess — pass one of: %s",
 		strings.Join(descriptions, ", "), strings.Join(flagsList, " or "))
+}
+
+// errUncontainedHarnessRefused is returned when a run names an external
+// harness that applies no OS containment of its own and the run has not
+// opted out of containment.
+var errUncontainedHarnessRefused = errors.New("manvibench refuses to run an uncontained harness")
+
+// errNetworkCloneRefused is returned when a task would clone repo.url and
+// the run did not pass --allow-network-clone.
+var errNetworkCloneRefused = errors.New("manvibench refuses to clone a task repository")
+
+// refuseUncontainedHarnesses fails closed when any available harness other
+// than the in-process Manvi agent (which runs inside the containment the
+// self-probe checked) neither manages its own sandbox nor runs under an
+// explicit containment opt-out.
+func refuseUncontainedHarnesses(active []resolvedDriver, allowUncontained bool) error {
+	if allowUncontained {
+		return nil
+	}
+	for _, d := range active {
+		if d.name == "manvi" || d.driver.ManagesOwnSandbox() {
+			continue
+		}
+		return fmt.Errorf("%w: harness %q applies no OS containment and would run with this user's full file access; pass --allow-uncontained / %s=1 to run it anyway",
+			errUncontainedHarnessRefused, d.name, uncontainedEnvKey)
+	}
+	return nil
+}
+
+// refuseUnapprovedTaskSources fails closed on manifest tasks the run has not
+// opted into: cloning repo.url is network egress (--allow-network-clone), and
+// a task's own verify_command runs with no OS containment
+// (--allow-uncontained).
+func refuseUnapprovedTaskSources(tasks []Task, allowNetworkClone, allowUncontained bool) error {
+	for _, t := range tasks {
+		if t.IsRepoTask() && !allowNetworkClone {
+			return fmt.Errorf("%w: task %q clones %s; pass --allow-network-clone to fetch it",
+				errNetworkCloneRefused, t.Meta.Name, strings.TrimSpace(t.Meta.Repo.URL))
+		}
+		if len(t.Meta.VerifyCommand) > 0 && !allowUncontained {
+			return fmt.Errorf("%w: task %q grades with its own verify_command, which runs with no OS containment; pass --allow-uncontained / %s=1 to run it",
+				errUncontainedHarnessRefused, t.Meta.Name, uncontainedEnvKey)
+		}
+	}
+	return nil
+}
+
+// stampHarnessVersion returns the protocol block an external harness's
+// episodes record: the shared block plus the harness name and the version its
+// probe reported. The in-process agent's block is returned unchanged, so
+// single-harness cells keep their existing protocol.
+func stampHarnessVersion(protocol map[string]any, rd resolvedDriver) map[string]any {
+	if rd.probe.Version == "" {
+		return protocol
+	}
+	out := cloneMap(protocol)
+	out["harness"] = rd.name
+	out["harness_version"] = rd.probe.Version
+	return out
 }
 
 func normalizeRequestedHarnesses(harnesses []string, manviCLI bool) []string {

@@ -786,8 +786,8 @@ func RenderHeadToHeadMarkdown(report HeadToHeadReport) string {
 	b.WriteString("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n")
 	for _, h := range report.Harnesses {
 		if !h.Available {
-			fmt.Fprintf(&b, "| %s | unavailable (%s) | - | - | - | - | - | - | - |\n",
-				h.Harness, h.UnavailableReason)
+			// Unavailable harnesses ran nothing; they are listed under
+			// "Unavailable Harnesses", never as a compared arm.
 			continue
 		}
 		fmt.Fprintf(&b, "| %s | ok | %d/%d | %.1f%% | %.2f | %.2f / %.2f / %.2f | %.2f | %d | %.4f |\n",

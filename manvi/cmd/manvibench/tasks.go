@@ -231,15 +231,10 @@ func loadOneTask(dir string) (Task, error) {
 		return Task{}, fmt.Errorf("read %s/TASK.md: %w", dir, err)
 	}
 
-	if meta.Repo != nil && strings.TrimSpace(meta.Repo.URL) != "" {
-		if err := validateRepoSpec(meta.Name, meta.Repo); err != nil {
-			return Task{}, err
-		}
-		return Task{
-			Meta:        meta,
-			Dir:         dir,
-			Instruction: instruction,
-		}, nil
+	if meta.Repo != nil {
+		// A repo task clones over the network; it is accepted only from an
+		// explicit --manifest, never picked up from a tasks directory.
+		return Task{}, fmt.Errorf("task %s: %s/task.json declares a repo; repository tasks load only from --manifest", meta.Name, dir)
 	}
 
 	setupDir := filepath.Join(dir, "setup")
@@ -294,7 +289,7 @@ func validateRepoSpec(taskName string, repo *RepoSpec) error {
 		return fmt.Errorf("task %s: repo.commit is required", taskName)
 	}
 	if strings.HasPrefix(commit, "-") || !isValidCommitRef(commit) {
-		return fmt.Errorf("task %s: invalid pinned repo.commit %q (must be a hex commit SHA)", taskName, commit)
+		return fmt.Errorf("task %s: invalid pinned repo.commit %q (must be a full 40- or 64-character hex commit SHA)", taskName, commit)
 	}
 	if repo.Subdir != "" {
 		cleaned := filepath.Clean(repo.Subdir)
@@ -305,8 +300,10 @@ func validateRepoSpec(taskName string, repo *RepoSpec) error {
 	return nil
 }
 
+// isValidCommitRef accepts only a full SHA-1 (40) or SHA-256 (64) object
+// name: an abbreviation can become ambiguous, so it does not pin a commit.
 func isValidCommitRef(s string) bool {
-	if len(s) < 7 || len(s) > 64 {
+	if len(s) != 40 && len(s) != 64 {
 		return false
 	}
 	for _, r := range s {
@@ -342,6 +339,13 @@ func materializeGitRepo(ctx context.Context, taskName string, repo *RepoSpec, de
 	if err := runGit(ctx, dest, "checkout", "--detach", commit); err != nil {
 		return fmt.Errorf("task %s: git checkout %s: %w", taskName, commit, err)
 	}
+	head, err := gitOutput(ctx, dest, "rev-parse", "HEAD")
+	if err != nil {
+		return fmt.Errorf("task %s: git rev-parse HEAD: %w", taskName, err)
+	}
+	if !strings.EqualFold(head, commit) {
+		return fmt.Errorf("task %s: checked-out commit %s is not the pinned repo.commit %s", taskName, head, commit)
+	}
 	// Strip the remote so the sandbox cannot push or leak host remote paths.
 	_ = runGit(ctx, dest, "remote", "remove", "origin")
 
@@ -353,6 +357,25 @@ func materializeGitRepo(ctx context.Context, taskName string, repo *RepoSpec, de
 		}
 	}
 	return nil
+}
+
+// gitOutput runs git like runGit and returns its trimmed stdout.
+func gitOutput(ctx context.Context, dir string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, "git", args...) //nolint:gosec // fixed git subcommands; no operator input in args
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	cmd.Env = childenv.Git("GIT_TERMINAL_PROMPT=0")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		if detail := strings.TrimSpace(stderr.String()); detail != "" {
+			return "", fmt.Errorf("%w: %s", err, detail)
+		}
+		return "", err
+	}
+	return strings.TrimSpace(stdout.String()), nil
 }
 
 func runGit(ctx context.Context, dir string, args ...string) error {
