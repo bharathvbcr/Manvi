@@ -13,6 +13,7 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
+	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/internal/harnessrun"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
@@ -32,6 +33,7 @@ type RunnerConfig struct {
 	Provider         string
 	ReplayDir        string
 	Model            string
+	Runtime          string
 	ConfigName       string
 	Tag              string
 	Tasks            []string
@@ -60,9 +62,19 @@ type RunnerConfig struct {
 	// ProviderOverride, when non-nil, injects a deterministic provider (such as
 	// replay.Provider) for testing without contacting a live LLM endpoint.
 	ProviderOverride llm.Provider
+	// LocalEndpoints, when non-empty, overrides local.WellKnownEndpoints during
+	// auto-discovery so tests can exercise ResolveEndpoint against httptest servers.
+	LocalEndpoints []local.Endpoint
 	// SubAgentOverride, when non-nil, injects a custom devcouncil.SubAgentRunner
 	// (such as a mock runner in tests) wrapped by the episode's SubAgentMeter.
 	SubAgentOverride devcouncil.SubAgentRunner
+}
+
+type resolvedLocalEndpoint struct {
+	BaseURL string
+	Named   bool
+	Runtime local.Runtime
+	Version string
 }
 
 // RunResult summarizes a completed manvibench cell invocation.
@@ -223,12 +235,29 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		}
 	}
 
-	// Coordinate local GPU memory residency before running local model episodes.
-	var releaseLease func()
+	// Coordinate local endpoint discovery and GPU residency before running local model episodes.
+	var (
+		releaseLease  func()
+		resolvedLocal resolvedLocalEndpoint
+	)
 	if cfg.ProviderOverride == nil && !useReplayDir && providerName == local.Name {
-		baseURL, _, _ := reg.String(flags.LLMLocalBaseURL)
-		if err := CheckLocalResidency(ctx, cfg.ResultsDir, baseURL, cfg.Model, cfg.ShareGPU); err != nil {
+		requestedRuntime, err := normalizeLocalRuntime(cfg.Runtime)
+		if err != nil {
 			return RunResult{}, err
+		}
+		resolvedLocal, err = resolveBenchLocalEndpoint(ctx, reg, cfg, requestedRuntime)
+		if err != nil {
+			return RunResult{}, err
+		}
+		detectedRuntime, serverVersion, err := CheckLocalResidencyForRuntime(
+			ctx, cfg.ResultsDir, resolvedLocal.BaseURL, resolvedLocal.Runtime, cfg.Model, cfg.ShareGPU,
+		)
+		if err != nil {
+			return RunResult{}, err
+		}
+		resolvedLocal.Runtime = detectedRuntime
+		if serverVersion != "" {
+			resolvedLocal.Version = serverVersion
 		}
 		releaseLease, err = AcquireRunnerLease(cfg.ResultsDir, cfg.Model)
 		if err != nil {
@@ -267,6 +296,13 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		protocol["env_platform"] = "replay"
 		protocol["env_client_platform"] = runtime.GOOS + "/" + runtime.GOARCH
 	}
+	if resolvedLocal.BaseURL != "" {
+		protocol["local_runtime"] = string(resolvedLocal.Runtime)
+		protocol["local_base_url"] = resolvedLocal.BaseURL
+		if resolvedLocal.Version != "" {
+			protocol["local_server_version"] = resolvedLocal.Version
+		}
+	}
 	runMeta := map[string]any{
 		"runner":     "manvibench",
 		"started_at": time.Now().UTC().Format(time.RFC3339),
@@ -294,7 +330,7 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 					continue
 				}
 			}
-			payload, transcript, err := runOneEpisode(ctx, cfg, reg, task, rep, epSeed, maxSteps, allowUncontained, configMeta, protocol, runMeta)
+			payload, transcript, err := runOneEpisode(ctx, cfg, reg, task, rep, epSeed, maxSteps, allowUncontained, configMeta, protocol, runMeta, resolvedLocal)
 			if err != nil {
 				return RunResult{}, err
 			}
@@ -345,6 +381,7 @@ func runOneEpisode(
 	configMeta map[string]any,
 	protocol map[string]any,
 	runMeta map[string]any,
+	resolvedLocal resolvedLocalEndpoint,
 ) (EpisodePayload, *episodeTranscript, error) {
 	if epSeed != nil {
 		if err := reg.Set(flags.Human, flags.LLMLocalSeed, strconv.Itoa(*epSeed)); err != nil {
@@ -412,6 +449,17 @@ func runOneEpisode(
 		ModelOverride:         cfg.Model,
 		EffortOverride:        cfg.Effort,
 		EffortCeilingOverride: cfg.EffortCeiling,
+		ProviderHooks: harnessrun.ProviderHooks{
+			ResolveLocalEndpoint: func(_ context.Context, _ *flags.Registry, declared string, resolve func() (credentials.Secret, error), _ io.Writer, _ string) (string, func() (credentials.Secret, error)) {
+				if resolvedLocal.BaseURL == "" {
+					return declared, resolve
+				}
+				if resolvedLocal.Named {
+					return resolvedLocal.BaseURL, resolve
+				}
+				return resolvedLocal.BaseURL, nil
+			},
+		},
 	})
 	if err != nil {
 		return EpisodePayload{}, nil, err
@@ -540,6 +588,106 @@ func runOneEpisode(
 		VerifyRecord: verifyRecord,
 		Manvi:        tel,
 	}, &episodeTranscript{log: log, usage: outcome.Usage, scrub: env.Scrubber.Clean}, nil
+}
+
+func resolveBenchLocalEndpoint(
+	ctx context.Context,
+	reg *flags.Registry,
+	cfg RunnerConfig,
+	requestedRuntime local.Runtime,
+) (resolvedLocalEndpoint, error) {
+	if explicit := strings.TrimSpace(cfg.BaseURL); explicit != "" {
+		return resolvedLocalEndpoint{
+			BaseURL: explicit,
+			Named:   true,
+			Runtime: requestedRuntime,
+		}, nil
+	}
+
+	regBase, origin, err := reg.String(flags.LLMLocalBaseURL)
+	if err == nil && origin != flags.OriginDefault && strings.TrimSpace(regBase) != "" {
+		return resolvedLocalEndpoint{
+			BaseURL: strings.TrimSpace(regBase),
+			Named:   true,
+			Runtime: requestedRuntime,
+		}, nil
+	}
+
+	res := local.ResolveEndpoint(ctx, local.ResolveOptions{
+		Declared:           regBase,
+		DeclaredByOperator: false,
+		Model:              strings.TrimSpace(cfg.Model),
+		Endpoints:          cfg.LocalEndpoints,
+	})
+
+	if requestedRuntime != "" {
+		if res.Found != nil && res.Found.Runtime == requestedRuntime {
+			if note := res.Note(); note != "" && cfg.Notes != nil {
+				_, _ = fmt.Fprintf(cfg.Notes, "[manvibench] %s\n", note)
+			}
+			return resolvedLocalEndpoint{
+				BaseURL: res.BaseURL,
+				Named:   false,
+				Runtime: res.Found.Runtime,
+				Version: res.Found.Version,
+			}, nil
+		}
+		if len(res.Ambiguous) > 0 {
+			var matched []local.Server
+			for _, s := range res.Ambiguous {
+				if s.Runtime == requestedRuntime {
+					matched = append(matched, s)
+				}
+			}
+			if len(matched) == 1 {
+				return resolvedLocalEndpoint{
+					BaseURL: matched[0].BaseURL,
+					Named:   false,
+					Runtime: matched[0].Runtime,
+					Version: matched[0].Version,
+				}, nil
+			}
+			if len(matched) > 1 {
+				return resolvedLocalEndpoint{}, formatAmbiguousLocalServers(matched)
+			}
+		}
+		return resolvedLocalEndpoint{
+			BaseURL: defaultBaseURLForRuntime(requestedRuntime),
+			Named:   false,
+			Runtime: requestedRuntime,
+		}, nil
+	}
+
+	if len(res.Ambiguous) > 1 {
+		return resolvedLocalEndpoint{}, formatAmbiguousLocalServers(res.Ambiguous)
+	}
+	if res.Found != nil {
+		if note := res.Note(); note != "" && cfg.Notes != nil {
+			_, _ = fmt.Fprintf(cfg.Notes, "[manvibench] %s\n", note)
+		}
+		return resolvedLocalEndpoint{
+			BaseURL: res.BaseURL,
+			Named:   false,
+			Runtime: res.Found.Runtime,
+			Version: res.Found.Version,
+		}, nil
+	}
+
+	return resolvedLocalEndpoint{
+		BaseURL: res.BaseURL,
+		Named:   false,
+	}, nil
+}
+
+func formatAmbiguousLocalServers(servers []local.Server) error {
+	descriptions := make([]string, 0, len(servers))
+	flagsList := make([]string, 0, len(servers))
+	for _, s := range servers {
+		descriptions = append(descriptions, s.Describe())
+		flagsList = append(flagsList, "--base-url "+s.BaseURL)
+	}
+	return fmt.Errorf("multiple local servers are running (%s); refusing to guess — pass one of: %s",
+		strings.Join(descriptions, ", "), strings.Join(flagsList, " or "))
 }
 
 func buildBenchSystemPrompt(task Task, sandboxDir string) string {

@@ -25,9 +25,10 @@ from mh.runtime import (STARVE_ABORT_DEFAULT, CellError, cell_rows,
                         ensure_sole_tenant, register_runner, release_runner,
                         episode_name, extension_guard, extension_reps,
                         is_api_model, is_starved_episode, keep_existing_episode,
-                        protocol_block, read_episode, resume_conflicts,
-                        should_retry_starved, sibling_overlap, unserved_count,
-                        unstick_server, unload_all, write_episode, write_summary)
+                        protocol_block, read_episode, resolve_local_endpoint,
+                        resume_conflicts, should_retry_starved, sibling_overlap,
+                        unserved_count, unstick_server, unload_all,
+                        write_episode, write_summary)
 from mh.telemetry import empty_tool_call_telemetry
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -131,6 +132,11 @@ def require_containment():
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
+    ap.add_argument("--base-url", default=None,
+                    help="local model server base URL (e.g. http://127.0.0.1:8000/v1)")
+    ap.add_argument("--runtime", default="auto",
+                    choices=["auto", "ollama", "vllm", "lm-studio"],
+                    help="local model server runtime (default: auto)")
     ap.add_argument("--config", default="full", choices=sorted(CONFIGS))
     ap.add_argument("--tasks", default="")
     ap.add_argument("--max-steps", type=int, default=0,
@@ -249,6 +255,18 @@ def main():
     cfg.max_steps = args.max_steps
     cfg.wall_s = args.max_wall
 
+    local_runtime = None
+    local_base_url = None
+    if not is_api_model(args.model):
+        try:
+            local_runtime, local_base_url, _ = resolve_local_endpoint(
+                base_url=args.base_url,
+                runtime=args.runtime,
+                model=args.model,
+            )
+        except RuntimeError as e:
+            raise SystemExit(f"[runner] {e}")
+
     slug = args.model.replace("/", "_").replace(":", "_")
     tag = args.tag or time.strftime("%Y%m%d-%H%M%S")
     outdir = os.path.join(RESULTS, f"{slug}__{cfg.name}__{tag}")
@@ -264,6 +282,8 @@ def main():
                               think=bool(args.think), model=args.model,
                               top_p=top_p, reasoning_effort=effort,
                               concurrency=args.concurrency,
+                              local_runtime=local_runtime,
+                              local_base_url=local_base_url,
                               strict_tool_decoding=bool(args.strict_tool_decoding))
     # The shell and verifier children run with an allow-listed environment and
     # a private per-episode temp (mh.tools.ChildScope). A run made before that
@@ -323,9 +343,16 @@ def main():
     # as stale and deletes it instead of believing it.
     atexit.register(release_runner, lease)
     try:
-        evicted = ensure_sole_tenant(args.model, evict=not args.keep_resident,
-                                     share_gpu=args.share_gpu,
-                                     results_root=RESULTS)
+        est_kwargs = {"evict": not args.keep_resident,
+                      "share_gpu": args.share_gpu,
+                      "results_root": RESULTS}
+        if local_runtime and local_runtime != "ollama":
+            est_kwargs["runtime"] = local_runtime
+            est_kwargs["base_url"] = local_base_url
+        elif args.base_url:
+            est_kwargs["runtime"] = local_runtime or "ollama"
+            est_kwargs["base_url"] = local_base_url
+        evicted = ensure_sole_tenant(args.model, **est_kwargs)
     except RuntimeError as e:
         release_runner(lease)
         raise SystemExit(f"[runner] {e}")
@@ -340,6 +367,7 @@ def main():
                         num_predict=num_predict, think=args.think,
                         seed=args.seed, reasoning_effort=effort,
                         timeout=args.max_wall if args.max_wall > 0 else 1800,
+                        base_url=local_base_url, runtime=local_runtime,
                         strict_tool_decoding=bool(args.strict_tool_decoding))
     except ModelError as e:
         raise SystemExit(f"[runner] {e}")
@@ -505,6 +533,11 @@ def main():
                         print(f"[runner] first-turn failure on {task.name} "
                               f"({args.model} is API-served); retrying without "
                               f"touching the local server", flush=True)
+                        continue
+                    if local_runtime and local_runtime != "ollama":
+                        print(f"[runner] starved first turn on {task.name} "
+                              f"({local_runtime}); retrying without ollama stop",
+                              flush=True)
                         continue
                     print(f"[runner] starved first turn on {task.name}; "
                           f"unsticking server and retrying as sole tenant",

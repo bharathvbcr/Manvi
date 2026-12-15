@@ -1017,8 +1017,131 @@ class CerebrasClient:
         )
 
 
+class LocalOpenAIClient:
+    """Local OpenAI-compatible Chat Completions client for vLLM and LM Studio.
+
+    Routes turns to `<base_url>/chat/completions` while reusing the same
+    message serialization, tool-call coercion, and Reply shape as the other
+    bench clients.
+    """
+
+    ACCEPTS_SEED = True
+
+    def __init__(self, model, host=None, base_url=None, runtime="vllm",
+                 temperature=0.6, top_p=0.95, top_k=20, num_ctx=32768,
+                 num_predict=4096, think=True, timeout=1800, seed=None,
+                 reasoning_effort=None, api_key=None):
+        raw_base = (base_url or host or "http://127.0.0.1:8000/v1").strip().rstrip("/")
+        if raw_base.endswith("/chat/completions"):
+            self.url = raw_base
+        else:
+            self.url = raw_base + "/chat/completions"
+        self.base_url = raw_base
+        self.runtime = runtime
+        self.model = model
+        self.think = think
+        self.reasoning_effort = reasoning_effort
+        self.timeout = timeout
+        self.http_timeout = timeout
+        self.api_key = api_key
+        self.options = {
+            "temperature": temperature,
+            "top_p": top_p,
+            "num_ctx": num_ctx,
+            "num_predict": num_predict,
+        }
+        if seed is not None:
+            self.options["seed"] = seed
+
+    def _body(self, messages, tools):
+        opts = self.options
+        body = {
+            "model": self.model,
+            "messages": _openai_messages(messages),
+            "stream": False,
+            "temperature": opts["temperature"],
+            "top_p": opts["top_p"],
+            "max_tokens": opts["num_predict"],
+        }
+        if opts.get("seed") is not None:
+            body["seed"] = opts["seed"]
+        if self.reasoning_effort:
+            body["reasoning_effort"] = self.reasoning_effort
+        if tools:
+            body["tools"] = tools
+            body["tool_choice"] = "auto"
+        return body
+
+    def chat(self, messages, tools=None, retries=2):
+        payload = json.dumps(self._body(messages, tools)).encode()
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        last = None
+        for attempt in range(retries + 1):
+            req = urllib.request.Request(self.url, data=payload, headers=headers)
+            t0 = time.time()
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                    body_bytes = r.read(MAX_RESPONSE_BYTES + 1)
+                if len(body_bytes) > MAX_RESPONSE_BYTES:
+                    raise ModelError(
+                        f"response exceeded {MAX_RESPONSE_BYTES} bytes")
+                try:
+                    raw = json.loads(body_bytes)
+                except ValueError as e:
+                    raise ModelError(
+                        f"malformed JSON from {self.url}: {e}; "
+                        f"body starts {body_bytes[:120]!r}")
+                if not isinstance(raw, dict):
+                    raise ModelError(
+                        f"expected a JSON object from {self.url}, got "
+                        f"{type(raw).__name__}: {body_bytes[:120]!r}")
+                break
+            except urllib.error.HTTPError as e:
+                detail = e.read()[:400].decode("utf-8", "replace")
+                last = ModelError(f"HTTP {e.code}: {detail}")
+                if e.code != 429 and 400 <= e.code < 500:
+                    raise last
+            except ModelError as e:
+                raise e
+            except (urllib.error.URLError, TimeoutError, OSError) as e:
+                last = ModelError(f"{type(e).__name__}: {e}")
+                timed_out = (
+                    isinstance(e, TimeoutError)
+                    or "timed out" in str(e).lower())
+                if timed_out:
+                    raise last
+            if attempt < retries:
+                time.sleep(2 ** attempt)
+        else:
+            raise last or ModelError("chat failed")
+
+        choices = raw.get("choices") or []
+        if not choices or not isinstance(choices[0], dict):
+            raise ModelError(f"no choices in response: {str(raw)[:200]}")
+        choice = choices[0]
+        msg = choice.get("message")
+        if not isinstance(msg, dict):
+            raise ModelError(
+                f"expected an object for 'message', got {type(msg).__name__}")
+        usage = raw.get("usage") or {}
+        return Reply(
+            content=msg.get("content") or "",
+            reasoning=_extract_reasoning(msg),
+            tool_calls=_extract_tool_calls(msg),
+            raw=raw,
+            prompt_tokens=usage.get("prompt_tokens") or 0,
+            output_tokens=usage.get("completion_tokens") or 0,
+            latency_s=time.time() - t0,
+            done_reason=choice.get("finish_reason") or "",
+            eval_duration_ns=0,
+            prompt_eval_duration_ns=0,
+        )
+
+
 class Client:
-    """Local ollama, or the provider `mh.runtime.api_provider` names.
+    """Local ollama, local OpenAI-compatible (vLLM/LM Studio), or API provider.
 
     One canonical owner for the routing decision. It picks both which client is
     built and whether the runner may evict a local model for it; two copies of
@@ -1029,9 +1152,16 @@ class Client:
     def __new__(cls, model, *args, **kwargs):
         provider = api_provider(model)
         if provider == "gemini":
+            kwargs.pop("base_url", None)
+            kwargs.pop("runtime", None)
             return GeminiClient(model, *args, **kwargs)
         if provider == "cerebras":
+            kwargs.pop("base_url", None)
+            kwargs.pop("runtime", None)
             return CerebrasClient(model, *args, **kwargs)
+        rt = (kwargs.get("runtime") or "").strip().lower()
+        if rt in ("vllm", "lm-studio", "openai-compatible"):
+            return LocalOpenAIClient(model, *args, **kwargs)
         return super().__new__(cls)
 
     ACCEPTS_SEED = True
@@ -1039,7 +1169,7 @@ class Client:
     def __init__(self, model, host=DEFAULT_HOST, temperature=0.6, top_p=0.95,
                  top_k=20, num_ctx=32768, num_predict=4096, think=True,
                  timeout=1800, seed=None, reasoning_effort=None,
-                 strict_tool_decoding=False):
+                 base_url=None, runtime=None, strict_tool_decoding=False):
         if reasoning_effort is not None:
             # ollama takes a boolean `think`, not an effort level. Accepting the
             # argument and ignoring it would let the protocol stamp record an
@@ -1048,7 +1178,11 @@ class Client:
                 f"reasoning_effort={reasoning_effort!r} is not a setting local "
                 f"ollama has; use --think / --no-think for {model}")
         self.model = model
-        self.host = host.rstrip("/")
+        effective_host = base_url or host
+        effective_host = effective_host.rstrip("/")
+        if effective_host.endswith("/v1"):
+            effective_host = effective_host[:-3].rstrip("/")
+        self.host = effective_host
         self.think = think
         self.timeout = timeout
         self.http_timeout = timeout

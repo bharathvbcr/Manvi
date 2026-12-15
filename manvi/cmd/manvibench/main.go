@@ -36,6 +36,7 @@ func runCLI(args []string) error {
 		provider         string
 		replayDir        string
 		model            string
+		localRuntime     string
 		configName       string
 		tag              string
 		tasksCSV         string
@@ -67,6 +68,7 @@ func runCLI(args []string) error {
 	fs.StringVar(&provider, "provider", "", "LLM provider adapter (anthropic, gemini, xai, local, labs, bedrock, replay)")
 	fs.StringVar(&replayDir, "replay-dir", "", "Directory of per-task replay JSON fixtures (implies --provider replay)")
 	fs.StringVar(&model, "model", "", "Model ID to evaluate")
+	fs.StringVar(&localRuntime, "runtime", "auto", "Local server runtime (auto, ollama, vllm, lm-studio)")
 	fs.StringVar(&configName, "config", "manvi", "Benchmark cell config name")
 	fs.StringVar(&tag, "tag", "", "Benchmark cell tag (default: UTC timestamp)")
 	fs.StringVar(&tasksCSV, "tasks", "", "Comma-separated subset of task names (default: all 19 tasks)")
@@ -82,7 +84,7 @@ func runCLI(args []string) error {
 	fs.IntVar(&numCtx, "num-ctx", 0, "Context window size in tokens, 0 uses the server default (--provider local only)")
 	fs.IntVar(&numPredict, "num-predict", 0, "Maximum output tokens per turn, 0 uses the server default (--provider local only)")
 	fs.BoolVar(&think, "think", false, "Declare the local server supports reasoning (--provider local only)")
-	fs.StringVar(&baseURL, "base-url", "", "Override the provider API base URL (local, xai and gemini only)")
+	fs.StringVar(&baseURL, "base-url", "", "Override the provider API base URL (local, xai and gemini only; e.g. http://127.0.0.1:8000/v1)")
 	fs.BoolVar(&coreToolsOnly, "core-tools-only", false, "Restrict offered tools to the core subset")
 	fs.BoolVar(&force, "force", false, "Re-run episodes even if {task}.rep{n}.json already exists")
 	fs.BoolVar(&shareGPU, "share-gpu", false, "Allow one peer local model to remain resident on GPU")
@@ -148,6 +150,7 @@ func runCLI(args []string) error {
 		Provider:         provider,
 		ReplayDir:        replayDir,
 		Model:            model,
+		Runtime:          localRuntime,
 		ConfigName:       configName,
 		Tag:              tag,
 		Tasks:            taskNames,
