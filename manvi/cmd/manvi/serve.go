@@ -276,6 +276,15 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 	if os.Getenv("MANVI_REDACT_BINARY") == "" && !isExecutableFile(redactBin) {
 		redactBin = ""
 	}
+	requireRedactBinary, allowBuiltinRedaction := prReviewRedactionConfig(
+		os.Getenv("MANVI_PR_REVIEW_PROVIDER"),
+		os.Getenv("MANVI_PR_REVIEW_ALLOW_BUILTIN_REDACTION"),
+	)
+	if allowBuiltinRedaction {
+		_, _ = fmt.Fprintf(notes,
+			"manvi serve: WEAKENED — MANVI_PR_REVIEW_ALLOW_BUILTIN_REDACTION is set; "+
+				"work.review.pr may fall back to the narrower built-in scrubber when dcredact is unavailable.\n")
+	}
 	prReviewKeyID, prReviewPrivKey, err := loadPRReviewSigningKeyFromEnv()
 	if err != nil {
 		return err
@@ -284,14 +293,16 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 		serve.HarnessModule{Resolver: resolver},
 		&serve.PRReviewModule{
 			Deps: serve.PRReviewDeps{
-				NewProvider:         prReviewProviderFactory(reg, prReviewScrubber),
-				VerifierBinary:      toolBinary("MANVI_VERIFY_BINARY", "dcverify"),
-				RedactBinary:        redactBin,
-				CredentialsScrubber: prReviewScrubber,
-				RearmCredentials:    func() { armScrubber(prReviewScrubber, nil) },
-				Devmap:              forRoot,
-				SigningKeyID:        prReviewKeyID,
-				SigningKey:          prReviewPrivKey,
+				NewProvider:           prReviewProviderFactory(reg, prReviewScrubber),
+				VerifierBinary:        toolBinary("MANVI_VERIFY_BINARY", "dcverify"),
+				RedactBinary:          redactBin,
+				RequireRedactBinary:   requireRedactBinary,
+				AllowBuiltinRedaction: allowBuiltinRedaction,
+				CredentialsScrubber:   prReviewScrubber,
+				RearmCredentials:      func() { armScrubber(prReviewScrubber, nil) },
+				Devmap:                forRoot,
+				SigningKeyID:          prReviewKeyID,
+				SigningKey:            prReviewPrivKey,
 			},
 		},
 	}
@@ -300,6 +311,11 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 	var managed *serve.ManagedRunner
 	var scan *serve.ScanRunner
 	var verify *serve.VerifyRunner
+	var memguardClient *serve.MemguardClient
+	// The native manvi session runs as this binary re-executed in an isolated
+	// worker process. Which binary that is gets resolved once, here, from the
+	// running executable: never from PATH, and never per run.
+	selfProgram := managedWorkerProgram()
 	managedFactory := func(ctx context.Context, options codingagent.Options) (serve.ManagedSession, error) {
 		// Routed on the stored run's provider. Returning a typed-nil
 		// session on error would let the runner dereference it, so each
@@ -338,7 +354,7 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 			}
 			return session, nil
 		case "manvi":
-			options.Program = toolBinary("MANVI_BIN", "manvi")
+			options.Program = selfProgram
 			session, err := codingagent.StartManvi(ctx, options)
 			if err != nil {
 				return nil, err
@@ -393,7 +409,8 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 			return err
 		}
 		if memguardSocket != "" {
-			managed.SetMemguardClient(serve.NewMemguardClient(memguardSocket, notes))
+			memguardClient = serve.NewMemguardClient(memguardSocket, notes)
+			managed.SetMemguardClient(memguardClient)
 		}
 		if creditAuthProvider != nil {
 			managed.SetCreditAuthorizerProvider(creditAuthProvider)
@@ -442,6 +459,9 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 	resourceSteward.Start(ctx)
 	if managed != nil {
 		managed.SetResourceSteward(resourceSteward)
+	}
+	if memguardClient != nil {
+		resourceSteward.SetMemguardStatusSource(memguardClient.Status)
 	}
 	options := serve.Options{
 		HardRules:       hardRules,
@@ -808,6 +828,21 @@ func prReviewProviderChoice(raw string) (string, error) {
 	default:
 		return "", fmt.Errorf("MANVI_PR_REVIEW_PROVIDER=%q: %w", raw, serve.ErrPRReviewProviderNotAllowed)
 	}
+}
+
+// prReviewRedactionConfig returns (requireRedactBinary, allowBuiltinRedaction)
+// for PRReviewDeps. Non-local providers default to requiring dcredact (fail
+// closed) unless MANVI_PR_REVIEW_ALLOW_BUILTIN_REDACTION is explicitly set.
+// Local loopback providers may run without dcredact unless MANVI_REDACT_BINARY
+// is explicitly configured.
+func prReviewRedactionConfig(providerEnv, allowBuiltinEnv string) (requireBinary, allowBuiltin bool) {
+	switch strings.ToLower(strings.TrimSpace(allowBuiltinEnv)) {
+	case "1", "true", "yes":
+		allowBuiltin = true
+	}
+	choice, err := prReviewProviderChoice(providerEnv)
+	isLocal := err == nil && choice == local.Name
+	return !allowBuiltin && !isLocal, allowBuiltin
 }
 
 // scanGapSource opens the verification store a repository keeps under its own

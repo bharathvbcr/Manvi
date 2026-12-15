@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/internal/harnessrun"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 )
@@ -129,7 +130,7 @@ func TestLocalConfigSamplingParsing(t *testing.T) {
 	_ = reg.Set(flags.Human, flags.LLMLocalTopP, "0.9")
 	_ = reg.Set(flags.Human, flags.LLMLocalRepetitionPenalty, "1.1")
 
-	cfg, err := localConfig(reg)
+	cfg, err := harnessrun.DefaultLocalConfig(reg)
 	if err != nil {
 		t.Fatalf("localConfig: %v", err)
 	}

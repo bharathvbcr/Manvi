@@ -73,30 +73,44 @@ func readHostStateSnapshot(path string, now time.Time, maxAge time.Duration) (ho
 	if maxAge <= 0 {
 		maxAge = hosttelemetry.DefaultMaxAge
 	}
-	f, err := openHostStateFile(path)
+	data, err := readTrustedLocalFile(path, maxHostStateFileBytes)
 	if err != nil {
 		return hosttelemetry.HostSnapshot{}, err
-	}
-	defer f.Close()
-	fi, err := f.Stat()
-	if err != nil {
-		return hosttelemetry.HostSnapshot{}, err
-	}
-	if err := hostStateFileTrusted(fi, os.Geteuid()); err != nil {
-		return hosttelemetry.HostSnapshot{}, err
-	}
-	data, err := io.ReadAll(io.LimitReader(f, maxHostStateFileBytes+1))
-	if err != nil {
-		return hosttelemetry.HostSnapshot{}, err
-	}
-	if len(data) > maxHostStateFileBytes {
-		return hosttelemetry.HostSnapshot{}, fmt.Errorf("%w: %q exceeds %d bytes", errHostStateUntrusted, path, maxHostStateFileBytes)
 	}
 	var snap hosttelemetry.HostSnapshot
 	if err := json.Unmarshal(data, &snap); err != nil {
 		return hosttelemetry.HostSnapshot{}, fmt.Errorf("decode host state file %q: %w", path, err)
 	}
 	return snap, checkHostStateSampledAt(snap.SampledAtUnixMS, now, maxAge)
+}
+
+// readTrustedLocalFile reads a file another local process publishes for this
+// one to act on (memguard's host state, forge-route's status cache). It is
+// opened without following a symlink, and the opened file must be a regular
+// file owned by this user and writable by neither its group nor anyone else; it
+// is read up to limit bytes and refused when larger. Platforms without the
+// ownership check refuse every file.
+func readTrustedLocalFile(path string, limit int) ([]byte, error) {
+	f, err := openHostStateFile(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if err := hostStateFileTrusted(fi, os.Geteuid()); err != nil {
+		return nil, err
+	}
+	data, err := io.ReadAll(io.LimitReader(f, int64(limit)+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > limit {
+		return nil, fmt.Errorf("%w: %q exceeds %d bytes", errHostStateUntrusted, path, limit)
+	}
+	return data, nil
 }
 
 // checkHostStateSampledAt accepts a snapshot time that is positive, not after

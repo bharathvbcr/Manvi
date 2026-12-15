@@ -417,7 +417,7 @@ func TestUnsupportedSchemaFallsBackCleanlyToBaselineRecovery(t *testing.T) {
 				Tools: unsupportedTools,
 			}
 			adapter.applyConstrainedTools(&req)
-			if req.Grammar != "" || len(req.GuidedJSON) > 0 || len(req.ResponseFormat) > 0 {
+			if req.Grammar != "" || len(req.GuidedJSON) > 0 || req.ResponseFormat != nil {
 				t.Fatalf("expected clean fallback with no constraints for unsupported schema on %s", rt)
 			}
 

@@ -11,18 +11,17 @@ import (
 
 func TestNeutralRequestJSONOmitsLocalConstraintFields(t *testing.T) {
 	req := llm.Request{
-		Model:          "qwen3:8b",
-		Messages:       []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "hi"}}}},
-		Grammar:        `root ::= "ok"`,
-		GuidedJSON:     json.RawMessage(`{"type":"object"}`),
-		ResponseFormat: json.RawMessage(`{"type":"json_object"}`),
+		Model:      "qwen3:8b",
+		Messages:   []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "hi"}}}},
+		Grammar:    `root ::= "ok"`,
+		GuidedJSON: json.RawMessage(`{"type":"object"}`),
 	}
 	raw, err := json.Marshal(req)
 	if err != nil {
 		t.Fatalf("json.Marshal(llm.Request) failed: %v", err)
 	}
 	s := string(raw)
-	for _, forbidden := range []string{"grammar", "guided_json", "response_format", "Grammar", "GuidedJSON", "ResponseFormat"} {
+	for _, forbidden := range []string{"grammar", "guided_json", "Grammar", "GuidedJSON"} {
 		if strings.Contains(s, forbidden) {
 			t.Errorf("neutral llm.Request JSON leaked %q: %s", forbidden, s)
 		}
@@ -36,12 +35,11 @@ func TestBuildRequestWithModeConstrainedFields(t *testing.T) {
 		InputSchema: json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}`),
 	}
 	baseReq := llm.Request{
-		Model:          "local-model",
-		Messages:       []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "read main.go"}}}},
-		Tools:          []llm.ToolSchema{sampleTool},
-		Grammar:        `root ::= "ok"`,
-		GuidedJSON:     json.RawMessage(`{"type":"object"}`),
-		ResponseFormat: json.RawMessage(`{"type":"json_schema"}`),
+		Model:      "local-model",
+		Messages:   []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "read main.go"}}}},
+		Tools:      []llm.ToolSchema{sampleTool},
+		Grammar:    `root ::= "ok"`,
+		GuidedJSON: json.RawMessage(`{"type":"object"}`),
 	}
 
 	t.Run("default and hosted adapters omit all constraint fields", func(t *testing.T) {
@@ -78,7 +76,6 @@ func TestBuildRequestWithModeConstrainedFields(t *testing.T) {
 
 		reqGrammar := baseReq
 		reqGrammar.GuidedJSON = nil
-		reqGrammar.ResponseFormat = nil
 		wire, err := localAdapter.buildRequestWithMode(reqGrammar, ToolModeNative)
 		if err != nil {
 			t.Fatalf("buildRequestWithMode failed: %v", err)
@@ -128,7 +125,6 @@ func TestBuildRequestWithModeConstrainedFields(t *testing.T) {
 
 		reqGuided := baseReq
 		reqGuided.Grammar = ""
-		reqGuided.ResponseFormat = nil
 		wire, err := localAdapter.buildRequestWithMode(reqGuided, ToolModeNative)
 		if err != nil {
 			t.Fatalf("buildRequestWithMode failed: %v", err)

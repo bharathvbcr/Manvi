@@ -104,10 +104,14 @@ type Options struct {
 	// non-Ollama servers never receive Ollama-specific keys.
 	SendOllamaNumCtx bool
 	// SendConstrainedTools permits local constrained-decoding wire fields
-	// (grammar, guided_json, response_format) when populated on llm.Request.
+	// (grammar, guided_json) when populated on llm.Request.
 	// Off by default so hosted providers (xAI) and default openaicompat
 	// adapters never emit them.
 	SendConstrainedTools bool
+	// DisableResponseFormat suppresses the wire response_format field even when
+	// Request.ResponseFormat is set. False by default so OpenAI-compatible
+	// servers that support structured JSON Schema outputs receive it.
+	DisableResponseFormat bool
 	// StallTimeout abandons a stream that stops producing bytes without
 	// ending. It bounds the gap between tokens, not the length of the stream,
 	// which is the only bound that works for a local model whose legitimate
@@ -401,6 +405,7 @@ type wireRequest struct {
 	Model         string        `json:"model"`
 	Messages      []wireMessage `json:"messages"`
 	Tools         []wireTool    `json:"tools,omitempty"`
+	ToolChoice    string        `json:"tool_choice,omitempty"`
 	Stream        bool          `json:"stream"`
 	StreamOptions *streamOpts   `json:"stream_options,omitempty"`
 	// Both spellings of the output cap are sent.
@@ -438,10 +443,9 @@ type wireRequest struct {
 	// decoding. Populated only when Options.SendConstrainedTools is enabled
 	// and Request.GuidedJSON is non-empty.
 	GuidedJSON json.RawMessage `json:"guided_json,omitempty"`
-	// ResponseFormat carries an optional structured-output response_format
-	// payload. Populated only when Options.SendConstrainedTools is enabled and
-	// Request.ResponseFormat is non-empty.
-	ResponseFormat json.RawMessage `json:"response_format,omitempty"`
+	// ResponseFormat carries optional structured-output constraints (such as
+	// json_schema). Omitted when nil or disabled on Options.
+	ResponseFormat *llm.ResponseFormat `json:"response_format,omitempty"`
 }
 
 type ollamaOptions struct {
@@ -502,10 +506,11 @@ type wireCallFunc struct {
 }
 
 // UnmarshalJSON accepts function.arguments as either a JSON string (the
-// OpenAI specification) or a JSON object (emitted by some local servers),
-// normalizing objects into compact JSON text. Empty or null arguments decode
-// to "". Other JSON types fail decoding rather than silently producing invalid
-// tool arguments.
+// OpenAI specification) or any other valid JSON value (such as objects,
+// arrays, numbers, or booleans emitted by some local servers), normalizing
+// non-string values into compact JSON text so llm.SettleCall handles
+// malformed-call recovery for non-object arguments. Empty or null arguments
+// decode to "".
 func (f *wireCallFunc) UnmarshalJSON(data []byte) error {
 	var raw struct {
 		Name      string          `json:"name"`
@@ -523,15 +528,13 @@ func (f *wireCallFunc) UnmarshalJSON(data []byte) error {
 	switch trimmed[0] {
 	case '"':
 		return json.Unmarshal(trimmed, &f.Arguments)
-	case '{':
+	default:
 		var buf bytes.Buffer
 		if err := json.Compact(&buf, trimmed); err != nil {
 			return err
 		}
 		f.Arguments = buf.String()
 		return nil
-	default:
-		return fmt.Errorf("openaicompat: unsupported function.arguments JSON token %q", trimmed[0])
 	}
 }
 
@@ -556,12 +559,44 @@ func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, erro
 	// on each response, for a call that yields an unclosed response. The body
 	// is respBody, owned and closed by the stream newStream returns.
 	respBody, err := a.client.PostStream(ctx, ChatCompletionsPath, body, preflight(wait, a.opts.Name)) //nolint:bodyclose // see above
+	formatDropped := false
+	if err != nil && body.ResponseFormat != nil && isResponseFormatRejection(err) {
+		// Some OpenAI-compatible local servers reject response_format with HTTP
+		// 400 or 422. Fall back once without response_format rather than
+		// failing immediately; if this also fails, surface the error clearly.
+		// The settled response says the constraint was dropped
+		// (Decoding.ResponseFormatDropped), so a caller relying on it can tell.
+		fallbackBody := *body
+		fallbackBody.ResponseFormat = nil
+		respBody, err = a.client.PostStream(ctx, ChatCompletionsPath, &fallbackBody, preflight(wait, a.opts.Name)) //nolint:bodyclose // see above
+		formatDropped = err == nil
+	}
 	if err != nil {
 		return nil, err
 	}
-	return newStream(respBody, req.Model, req.Tools, a.opts, a.appliedMaxTokens(req)).
+	streamTools := req.Tools
+	if req.NoToolCalls {
+		streamTools = nil
+	}
+	st := newStream(respBody, req.Model, streamTools, a.opts, a.appliedMaxTokens(req)).
 		withCallIDPrefix(req.CallIDPrefix).
-		bindContext(ctx), nil
+		bindContext(ctx)
+	st.responseFormatDropped = formatDropped
+	return st, nil
+}
+
+// isResponseFormatRejection reports whether err is a non-overflow HTTP 400 or
+// 422 client rejection, which local OpenAI-compatible servers emit when they
+// do not support response_format / json_schema.
+func isResponseFormatRejection(err error) bool {
+	var te *transport.Error
+	if !errors.As(err, &te) {
+		return false
+	}
+	if transport.HasContextLengthMarker(te.Body) {
+		return false
+	}
+	return te.Status == http.StatusBadRequest || te.Status == http.StatusUnprocessableEntity
 }
 
 func (a *Adapter) resolveToolMode(ctx context.Context, req llm.Request) ToolMode {
@@ -633,12 +668,12 @@ func (a *Adapter) buildRequestWithMode(req llm.Request, mode ToolMode) (*wireReq
 		if gj := bytes.TrimSpace(req.GuidedJSON); len(gj) > 0 {
 			out.GuidedJSON = gj
 		}
-		if rf := bytes.TrimSpace(req.ResponseFormat); len(rf) > 0 {
-			out.ResponseFormat = rf
-		}
+	}
+	if !a.opts.DisableResponseFormat && req.ResponseFormat != nil {
+		out.ResponseFormat = req.ResponseFormat
 	}
 	system := req.System
-	if mode == ToolModeTextFallback && len(req.Tools) > 0 {
+	if mode == ToolModeTextFallback && !req.NoToolCalls && len(req.Tools) > 0 {
 		toolPrompt := formatFallbackToolsPrompt(req.Tools)
 		if system != "" {
 			system += "\n\n" + toolPrompt
@@ -680,6 +715,9 @@ func (a *Adapter) buildRequestWithMode(req llm.Request, mode ToolMode) (*wireReq
 				Type:     "function",
 				Function: wireFunction{Name: tool.Name, Description: tool.Description, Parameters: params},
 			})
+		}
+		if req.NoToolCalls && len(req.Tools) > 0 {
+			out.ToolChoice = "none"
 		}
 	}
 	return out, nil

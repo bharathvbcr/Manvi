@@ -184,7 +184,7 @@ func (a *Adapter) applyConstrainedTools(req *llm.Request) {
 			req.Grammar = compiled.grammar
 		}
 	case RuntimeVLLM:
-		if len(bytes.TrimSpace(req.GuidedJSON)) > 0 || len(bytes.TrimSpace(req.ResponseFormat)) > 0 {
+		if len(bytes.TrimSpace(req.GuidedJSON)) > 0 || req.ResponseFormat != nil {
 			return
 		}
 		compiled := a.constrainedCache.getOrCompile(RuntimeVLLM, a.cfg.AssumeReasoningPrefill, req.Tools)
@@ -197,7 +197,6 @@ func (a *Adapter) applyConstrainedTools(req *llm.Request) {
 func clearConstraintFields(req *llm.Request) {
 	req.Grammar = ""
 	req.GuidedJSON = nil
-	req.ResponseFormat = nil
 }
 
 // compileLlamaCPPGrammar compiles offered tool schemas into a CRANE-style GBNF

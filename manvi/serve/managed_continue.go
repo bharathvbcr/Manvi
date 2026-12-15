@@ -87,6 +87,9 @@ var (
 	// managedIdleBudget is how long a parked run waits for its next message
 	// before it ends as completed. A variable so a test can shorten it.
 	managedIdleBudget = 10 * time.Minute
+	// managedPressureRecheck is how often a queued follow-up held back by host
+	// pressure asks admission again. A variable so a test can shorten it.
+	managedPressureRecheck = 5 * time.Second
 	// continueMinInterval is the least time between two follow-ups of one run.
 	continueMinInterval = 2 * time.Second
 	// continueSendBudget bounds a delivery: the claim's checkpoint and the
@@ -507,6 +510,9 @@ func (j *managedJob) applyQueueAction(action string) (ManagedContinueResult, err
 // Everything that can refuse a follow-up without sending anything is decided
 // here, under the job's lock, in one step with taking the slot.
 func (r *ManagedRunner) claimContinuation(ctx context.Context, job *managedJob, requestID, message, digest string, queueIfBusy bool) (ManagedContinueResult, error) {
+	// Evaluate pressure admission before taking job.mu to preserve r.mu -> job.mu
+	// lock ordering and avoid blocking under the job lock.
+	pressureErr := r.checkPressureAdmission()
 	job.mu.Lock()
 	c := job.cont
 	if c == nil {
@@ -555,6 +561,8 @@ func (r *ManagedRunner) claimContinuation(ctx context.Context, job *managedJob, 
 			refusal = &Error{Code: ErrContinueUnresolved, Message: "an earlier follow-up's delivery is unresolved, so no further follow-up is sent"}
 		case c.ended:
 			refusal = runEnded("the managed run no longer takes follow-ups")
+		case pressureErr != nil:
+			refusal = pressureErr
 		case c.queuePaused:
 			refusal = &Error{Code: ErrBusy, Message: "the follow-up queue is paused after a refusal; send queue_action \"resume\" or \"clear\" first", Retryable: true}
 		case effectiveTurns+len(c.queued) >= 1+c.max:
@@ -666,24 +674,51 @@ func (r *ManagedRunner) awaitContinuation(job *managedJob, thread string, turn *
 	// seen here and nowhere else. A nil channel (a session with no process of its
 	// own) never fires.
 	exited := job.provider.Done()
+	// recheck fires while a queued follow-up is held back by host pressure, so
+	// admission is asked again and the queue drains once pressure clears.
+	var recheck *time.Timer
+	defer func() {
+		if recheck != nil {
+			recheck.Stop()
+		}
+	}()
 	for {
 		if job.ctx.Err() != nil {
 			return false, false, nil
 		}
+		// Check pressure admission outside job.mu before dequeuing any queued
+		// follow-up so lock ordering remains r.mu -> job.mu.
+		pressureErr := r.checkPressureAdmission()
 		var req *continueRequest
+		held := false
 		job.mu.Lock()
 		if len(c.queued) > 0 && !c.queuePaused && !c.unresolved && !c.ended && c.turns < 1+c.max {
-			req = c.queued[0]
-			c.queued = c.queued[1:]
-			c.turns++
-			req.receipt.turn = c.turns
-			req.receipt.queued = false
-			req.prevLast = c.last
-			c.last = time.Now()
-			c.parked = false
-			select {
-			case <-c.queueWake:
-			default:
+			if pressureErr != nil {
+				// Held, not paused: queuePaused is cleared only by an explicit
+				// queue_action, so pausing here would strand the queue after a
+				// transient spike. The follow-up stays queued and admission is
+				// asked again after managedPressureRecheck; the idle budget still
+				// bounds the whole wait.
+				held = true
+				if idle == nil {
+					idleDeadline = time.Now().Add(managedIdleBudget)
+					idle = time.NewTimer(managedIdleBudget)
+					idleC = idle.C
+				}
+				c.parked, c.idleUntil = true, idleDeadline
+			} else {
+				req = c.queued[0]
+				c.queued = c.queued[1:]
+				c.turns++
+				req.receipt.turn = c.turns
+				req.receipt.queued = false
+				req.prevLast = c.last
+				c.last = time.Now()
+				c.parked = false
+				select {
+				case <-c.queueWake:
+				default:
+				}
 			}
 		} else {
 			if idle == nil {
@@ -694,11 +729,22 @@ func (r *ManagedRunner) awaitContinuation(job *managedJob, thread string, turn *
 			c.parked, c.idleUntil = true, idleDeadline
 		}
 		job.mu.Unlock()
+		var recheckC <-chan time.Time
+		if held {
+			if recheck == nil {
+				recheck = time.NewTimer(managedPressureRecheck)
+			} else {
+				recheck.Reset(managedPressureRecheck)
+			}
+			recheckC = recheck.C
+		}
 		if req == nil {
 			var woke bool
 			select {
 			case req = <-c.requests:
 			case <-c.queueWake:
+				woke = true
+			case <-recheckC:
 				woke = true
 			case <-idleC:
 			case <-exited:

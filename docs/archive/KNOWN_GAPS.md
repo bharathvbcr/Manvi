@@ -1,3 +1,13 @@
+> **ARCHIVED 2026-12-15.** This ledger is frozen and no longer maintained. Live
+> gaps are tracked in [`docs/gaps.yaml`](../gaps.yaml), rendered to
+> [`docs/gaps.md`](../gaps.md). Of the entries below, the GAP-1 residue
+> (call-blind languages and Ruby/Scala resolution) moved there as
+> `MANVI-GAP-008` and GAP-18 (thin Linux/Windows coverage) as
+> `MANVI-GAP-009`. GAP-7 to GAP-13 and GAP-21 are DevCouncil's to track (§2);
+> §3 and the closed rows of §5 are closed; §4 (Python baseline defects) is
+> porting guidance kept here as a record. Links and line numbers below are as
+> they were when the file was frozen.
+
 # DevCouncil — Known Gaps and Defects
 
 > **Status (2026-09):** DevCouncil's Python package (`src/devcouncil/`) has been

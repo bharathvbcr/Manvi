@@ -4,9 +4,11 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -69,6 +71,34 @@ type memguardReg struct {
 	drainMS int64
 }
 
+type memguardRegKey struct {
+	jobID string
+	pgid  int
+}
+
+// Memguard peer verification outcomes reported by MemguardStatus.Peer.
+const (
+	MemguardPeerPending    = "pending"    // no connection has been verified yet
+	MemguardPeerVerified   = "verified"   // the socket's server runs as root or as this user
+	MemguardPeerUnverified = "unverified" // the platform cannot report the peer; the connection was used unverified
+	MemguardPeerRefused    = "refused"    // the server is another user (or its credentials could not be read): disconnected, so no memguard gate applies
+)
+
+// errMemguardPeerCredUnsupported is what memguardPeerUID returns on platforms
+// with no unix-socket peer credentials.
+var errMemguardPeerCredUnsupported = errors.New("unix socket peer credentials unavailable on this platform")
+
+// MemguardStatus is the memguard client's state as host.resources.status
+// reports it. A refused peer leaves the client disconnected, which admission
+// reads as "no memguard gate", so the refusal is reported here rather than
+// only logged.
+type MemguardStatus struct {
+	Socket     string `json:"socket"`
+	Connected  bool   `json:"connected"`
+	Peer       string `json:"peer"`
+	PeerDetail string `json:"peer_detail,omitempty"`
+}
+
 // MemguardClient maintains an optional, non-blocking connection to memguard's
 // local Unix domain socket. It tracks host memory pressure and swap status for
 // run admission control, registers active managed process groups, and forwards
@@ -76,6 +106,7 @@ type memguardReg struct {
 type MemguardClient struct {
 	socketPath string
 	log        io.Writer
+	peerUID    func(*net.UnixConn) (uint32, error)
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -84,12 +115,14 @@ type MemguardClient struct {
 	mu            sync.Mutex
 	closed        bool
 	connected     bool
+	peer          string // one of the MemguardPeer* values
+	peerDetail    string
 	pressureLevel int
 	swapHot       bool
 	swapFrac      float64
 	swapFracLimit float64
 	onPreTerm     func(MemguardPreTerminate)
-	regs          map[string]memguardReg // jobID -> reg
+	regs          map[memguardRegKey]memguardReg // (jobID, pgid) -> reg
 	// send is the current connection's outbound queue. It is never closed:
 	// Register and Unregister read it under mu and then send without the lock,
 	// so closing it on disconnect would panic a caller that still holds it.
@@ -112,7 +145,8 @@ func NewMemguardClient(socketPath string, logOut io.Writer) *MemguardClient {
 		ctx:           ctx,
 		cancel:        cancel,
 		pressureLevel: memguardPressureNormal,
-		regs:          make(map[string]memguardReg),
+		regs:          make(map[memguardRegKey]memguardReg),
+		peerUID:       memguardPeerUID,
 	}
 	if c.socketPath != "" {
 		c.wg.Add(1)
@@ -143,6 +177,21 @@ func (c *MemguardClient) Connected() bool {
 	return c.connected
 }
 
+// Status reports the socket, whether it is connected, and how the server at
+// the other end was verified.
+func (c *MemguardClient) Status() MemguardStatus {
+	if c == nil {
+		return MemguardStatus{Peer: MemguardPeerPending}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	peer := c.peer
+	if peer == "" {
+		peer = MemguardPeerPending
+	}
+	return MemguardStatus{Socket: c.socketPath, Connected: c.connected, Peer: peer, PeerDetail: c.peerDetail}
+}
+
 // PressureState returns the latest observed pressure level, swap-hot flag, and
 // whether the client is currently connected.
 func (c *MemguardClient) PressureState() (level int, swapHot bool, connected bool) {
@@ -159,8 +208,38 @@ func (c *MemguardClient) PressureState() (level int, swapHot bool, connected boo
 // until pressure returns to normal. When unconfigured or disconnected, it
 // returns nil so Manvi remains usable standalone.
 func (c *MemguardClient) AdmissionError() *Error {
-	if c == nil {
+	err, _ := c.admission()
+	return err
+}
+
+// AdmissionErrorWithForge is AdmissionError when Forge-aware admission is on
+// (MANVI_FORGE_OFFLOAD and MANVI_FORGE_PRESSURE_ADMIT both set): warning
+// pressure or hot swap is admitted while forgeAvailable is true, because the
+// heavy work is meant to run on Forge. Critical pressure is refused whatever
+// Forge says. A refusal names why Forge did not admit it.
+func (c *MemguardClient) AdmissionErrorWithForge(forgeAvailable bool, forgeReason string) *Error {
+	err, level := c.admission()
+	if err == nil {
 		return nil
+	}
+	if level >= memguardPressureCritical {
+		err.Message += " (forge offload does not admit critical memory pressure)"
+		return err
+	}
+	if forgeAvailable {
+		return nil
+	}
+	if r := strings.TrimSpace(forgeReason); r != "" {
+		err.Message += " (forge offload unavailable: " + r + ")"
+	}
+	return err
+}
+
+// admission is the memguard gate as it stands without Forge, with the pressure
+// level it was decided on.
+func (c *MemguardClient) admission() (*Error, int) {
+	if c == nil {
+		return nil, memguardPressureNormal
 	}
 	c.mu.Lock()
 	connected := c.connected
@@ -171,7 +250,7 @@ func (c *MemguardClient) AdmissionError() *Error {
 	c.mu.Unlock()
 
 	if !connected {
-		return nil
+		return nil, level
 	}
 	if level >= memguardPressureWarning {
 		return &Error{
@@ -181,7 +260,7 @@ func (c *MemguardClient) AdmissionError() *Error {
 				level,
 			),
 			Retryable: true,
-		}
+		}, level
 	}
 	if swapHot {
 		return &Error{
@@ -191,9 +270,9 @@ func (c *MemguardClient) AdmissionError() *Error {
 				swapFrac, swapLimit,
 			),
 			Retryable: true,
-		}
+		}, level
 	}
-	return nil
+	return nil, level
 }
 
 // Register records an active managed job's process group and non-blockingly
@@ -209,12 +288,13 @@ func (c *MemguardClient) Register(jobID string, pgid int, drainFor time.Duration
 		drainFor = memguardMaxDrain
 	}
 	reg := memguardReg{jobID: jobID, pgid: pgid, drainMS: drainFor.Milliseconds()}
+	key := memguardRegKey{jobID: jobID, pgid: pgid}
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
 		return
 	}
-	c.regs[jobID] = reg
+	c.regs[key] = reg
 	sendCh := c.send
 	c.mu.Unlock()
 
@@ -226,19 +306,18 @@ func (c *MemguardClient) Register(jobID string, pgid int, drainFor time.Duration
 	})
 }
 
-// Unregister removes a finished managed job's registration and notifies
-// memguard without blocking.
+// Unregister removes one (jobID, pgid) registration and notifies memguard
+// without blocking. Both are required: memguard reads an unregister without a
+// pgid as "every group of this job", so a child group's unregister sent
+// without its pgid would also drop the worker's own registration, and one
+// without a job id could drop another job's group that reused the number.
 func (c *MemguardClient) Unregister(jobID string, pgid int) {
-	if c == nil || (strings.TrimSpace(jobID) == "" && pgid <= 0) {
+	jobID = strings.TrimSpace(jobID)
+	if c == nil || jobID == "" || pgid <= 0 {
 		return
 	}
 	c.mu.Lock()
-	if prev, ok := c.regs[jobID]; ok {
-		if pgid <= 0 {
-			pgid = prev.pgid
-		}
-		delete(c.regs, jobID)
-	}
+	delete(c.regs, memguardRegKey{jobID: jobID, pgid: pgid})
 	sendCh := c.send
 	closed := c.closed
 	c.mu.Unlock()
@@ -313,9 +392,62 @@ func (c *MemguardClient) run() {
 			backoff = min(backoff*2, memguardMaxReconnect)
 			continue
 		}
+		if err := c.verifyPeer(conn); err != nil {
+			_ = conn.Close()
+			select {
+			case <-c.ctx.Done():
+				return
+			case <-time.After(backoff):
+			}
+			backoff = min(backoff*2, memguardMaxReconnect)
+			continue
+		}
 		backoff = memguardMinReconnect
 		c.serveConn(conn)
 	}
+}
+
+// verifyPeer accepts a memguard server running as root or as this user. It
+// records the outcome for Status and logs only when the outcome changes, so a
+// refused socket retried on backoff does not repeat the same line forever. A
+// platform with no peer credentials is used unverified and says so once.
+func (c *MemguardClient) verifyPeer(conn net.Conn) error {
+	peerFn := c.peerUID
+	if peerFn == nil {
+		peerFn = memguardPeerUID
+	}
+	var (
+		state  string
+		detail string
+		err    error
+	)
+	if uconn, ok := conn.(*net.UnixConn); !ok {
+		err = fmt.Errorf("expected unix socket connection, got %T", conn)
+	} else if uid, perr := peerFn(uconn); errors.Is(perr, errMemguardPeerCredUnsupported) {
+		state, detail = MemguardPeerUnverified, perr.Error()
+	} else if perr != nil {
+		err = fmt.Errorf("verify server peer credentials: %w", perr)
+	} else if selfUID := uint32(os.Geteuid()); uid != 0 && uid != selfUID {
+		err = fmt.Errorf("server runs as uid %d (expected root or %d)", uid, selfUID)
+	} else {
+		state = MemguardPeerVerified
+	}
+	if err != nil {
+		state, detail = MemguardPeerRefused, err.Error()
+	}
+	c.mu.Lock()
+	changed := c.peer != state || c.peerDetail != detail
+	c.peer, c.peerDetail = state, detail
+	c.mu.Unlock()
+	if changed {
+		switch state {
+		case MemguardPeerRefused:
+			c.logf("refusing untrusted memguard socket %s: %v (memguard admission is off until it is fixed)", c.socketPath, err)
+		case MemguardPeerUnverified:
+			c.logf("memguard socket %s used without verifying its server: %s", c.socketPath, detail)
+		}
+	}
+	return err
 }
 
 func (c *MemguardClient) serveConn(conn net.Conn) {
