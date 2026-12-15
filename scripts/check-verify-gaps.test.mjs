@@ -68,9 +68,9 @@ test("the macos verdict CI produced is fully expected", () => {
   // and killed-save re-exec helpers. Since 2026-11-09 (ft-7a1354a5) it also
   // skips the ESC-[ boundary test (every platform) and the XDG-in-repo test
   // (darwin's user config dir ignores XDG), both measured on macOS. The w23 MCP
-  // and containment lane adds six more that fire on every platform: three
-  // re-exec helpers, the two legacy timeout tests awaiting the owner decision
-  // (ft-efcc471a) and the RegisterServer test that has no production caller. The
+  // and containment lane adds four more that fire on every platform: three
+  // re-exec helpers and the RegisterServer test that has no production caller
+  // (the two legacy timeout tests under ft-efcc471a now run). The
   // two case-fold defect records (ft-8b005379) are gone: the aliasing is refused
   // and their tests run; the one skip that remains is the treefile test that needs
   // a case-sensitive volume, which APFS is not.
@@ -95,8 +95,6 @@ test("the macos verdict CI produced is fully expected", () => {
     "github.com/bharathvbcr/Manvi/manvi/artifacts.TestZadvHelperProcess",
     "github.com/bharathvbcr/Manvi/manvi/bootstrap.TestZadvHelperProcess",
     "github.com/bharathvbcr/Manvi/manvi/internal/treefile.TestZadvHelperProcess",
-    "github.com/bharathvbcr/Manvi/manvi/mcp.TestZadvW23TimeoutDurationIsInsideTheFingerprint",
-    "github.com/bharathvbcr/Manvi/manvi/mcp.TestZadvW23TimeoutDurationIsBoundedLikeTimeoutSeconds",
     "github.com/bharathvbcr/Manvi/manvi/mcp.TestZadvW23AProgramRegistrationIsNotRefusedBecauseTheTreeDeclaredTheNameFirst",
     // Since the 2026-11-25 consolidation: APFS refuses the non-UTF-8 directory
     // name this b31 adversarial test needs (mkdir: illegal byte sequence).

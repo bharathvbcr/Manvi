@@ -5,7 +5,9 @@ import (
 	"io"
 	"slices"
 	"testing"
+	"time"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
@@ -144,5 +146,92 @@ func TestProviderNamesAreSorted(t *testing.T) {
 	}
 	if KnownProvider("not-a-provider") {
 		t.Error("KnownProvider accepted an unlisted name")
+	}
+}
+
+func TestDefaultLocalConfigReadsSeedSamplingAndPenalties(t *testing.T) {
+	reg, err := BuildFlagRegistry(map[string]string{
+		flags.LLMLocalBaseURL:           "http://127.0.0.1:11434/v1",
+		flags.LLMLocalContextWindow:     "32768",
+		flags.LLMLocalMaxOutputTokens:   "4096",
+		flags.LLMLocalSeed:              "42",
+		flags.LLMLocalTemperature:       "0.6",
+		flags.LLMLocalTopP:              "0.95",
+		flags.LLMLocalMinP:              "0.05",
+		flags.LLMLocalTopK:              "20",
+		flags.LLMLocalRepetitionPenalty: "1.1",
+		flags.LLMLocalPresencePenalty:   "0.2",
+		flags.LLMLocalFrequencyPenalty:  "-0.2",
+		flags.LLMLocalStop:              "END, <|eot|>",
+		flags.LLMLocalStallTimeout:      "90s",
+	})
+	if err != nil {
+		t.Fatalf("BuildFlagRegistry: %v", err)
+	}
+	cfg, err := DefaultLocalConfig(reg)
+	if err != nil {
+		t.Fatalf("DefaultLocalConfig: %v", err)
+	}
+	if cfg.Seed == nil || *cfg.Seed != 42 {
+		t.Fatalf("Seed = %v, want 42", cfg.Seed)
+	}
+	if cfg.Temperature == nil || *cfg.Temperature != 0.6 {
+		t.Fatalf("Temperature = %v, want 0.6", cfg.Temperature)
+	}
+	if cfg.TopP == nil || *cfg.TopP != 0.95 {
+		t.Fatalf("TopP = %v, want 0.95", cfg.TopP)
+	}
+	if cfg.MinP == nil || *cfg.MinP != 0.05 {
+		t.Fatalf("MinP = %v, want 0.05", cfg.MinP)
+	}
+	if cfg.TopK == nil || *cfg.TopK != 20 {
+		t.Fatalf("TopK = %v, want 20", cfg.TopK)
+	}
+	if cfg.RepetitionPenalty == nil || *cfg.RepetitionPenalty != 1.1 {
+		t.Fatalf("RepetitionPenalty = %v, want 1.1", cfg.RepetitionPenalty)
+	}
+	if cfg.PresencePenalty == nil || *cfg.PresencePenalty != 0.2 {
+		t.Fatalf("PresencePenalty = %v, want 0.2", cfg.PresencePenalty)
+	}
+	if cfg.FrequencyPenalty == nil || *cfg.FrequencyPenalty != -0.2 {
+		t.Fatalf("FrequencyPenalty = %v, want -0.2", cfg.FrequencyPenalty)
+	}
+	if cfg.StallTimeout != 90*time.Second {
+		t.Fatalf("StallTimeout = %v, want 90s", cfg.StallTimeout)
+	}
+	if !slices.Equal(cfg.Stop, []string{"END", "<|eot|>"}) {
+		t.Fatalf("Stop = %v, want [END <|eot|>]", cfg.Stop)
+	}
+
+	// Verify invalid sampling values are rejected.
+	badTempReg, err := BuildFlagRegistry(map[string]string{
+		flags.LLMLocalTemperature: "3.5",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DefaultLocalConfig(badTempReg); err == nil {
+		t.Fatal("expected out-of-range temperature to be rejected")
+	}
+
+	badSeedReg, err := BuildFlagRegistry(map[string]string{
+		flags.LLMLocalSeed: "not-an-int",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DefaultLocalConfig(badSeedReg); err == nil {
+		t.Fatal("expected non-integer seed to be rejected")
+	}
+
+	badCapReg, err := BuildFlagRegistry(map[string]string{
+		flags.LLMLocalContextWindow:   "4096",
+		flags.LLMLocalMaxOutputTokens: "8192",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DefaultLocalConfig(badCapReg); err == nil {
+		t.Fatal("expected max_output_tokens > context_window to be rejected")
 	}
 }

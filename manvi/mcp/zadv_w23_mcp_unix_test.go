@@ -177,41 +177,57 @@ func zadvGone(pid int, within time.Duration) bool {
 
 // --- 1. authorization and identity ---
 
-// The authorization fingerprint covers timeout_seconds but not the Timeout
-// field that overrides it, so a declaration can change its own call ceiling
-// without being authorized again.
+// The authorization fingerprint covers the legacy Timeout field as well as
+// timeout_seconds, so a program declaration cannot change its own call ceiling
+// without being authorized again; a declaration file may not set it at all.
 func TestZadvW23TimeoutDurationIsInsideTheFingerprint(t *testing.T) {
-	t.Skip("the legacy time.Duration `timeout` field is an owner decision (reinterpret, bound or refuse it): owner decision")
 	base := ServerConfig{Name: "s", Command: "x"}
 	longer := base
 	longer.Timeout = time.Hour
 	if Fingerprint(base) == Fingerprint(longer) {
 		t.Fatal("changing the declared timeout (a time.Duration) does not change the fingerprint, so it takes effect without re-authorization")
 	}
-}
-
-// Timeout is read before TimeoutSeconds in callCeiling and is bounded by
-// nothing: a year of nanoseconds decodes and registers. The coordinator ruled the
-// decoding and meaning of "timeout" an owner decision; this is the residual that
-// ruling leaves: the bounded, fingerprinted field is overridden by the unbounded one.
-func TestZadvW23TimeoutDurationIsBoundedLikeTimeoutSeconds(t *testing.T) {
-	t.Skip("the legacy time.Duration `timeout` field is an owner decision (reinterpret, bound or refuse it): owner decision")
 	isolateTrust(t)
 	root := t.TempDir()
 	zadvWriteMCPJSON(t, root, map[string]any{
-		"s": map[string]any{"command": "x", "timeout": int64(365 * 24 * time.Hour)},
+		"s": map[string]any{"command": "x", "timeout": int64(time.Hour)},
 	})
 	m := NewManager(root)
 	if err := m.LoadConfigFile("mcp.json"); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range m.ServerNames() {
-		cfg := mustConfig(t, m, name)
-		ceiling := (&Client{cfg: cfg}).callCeiling()
-		if ceiling > maxTimeoutSeconds*time.Second {
-			t.Fatalf("a workspace declaration set its own call ceiling to %v, past the %ds bound; Skipped=%v",
-				ceiling, maxTimeoutSeconds, m.Skipped())
-		}
+	if names := m.ServerNames(); len(names) != 0 {
+		t.Fatalf("a declaration file set the legacy timeout and was registered: %v", names)
+	}
+}
+
+// Timeout is read before TimeoutSeconds in callCeiling and decodes as
+// nanoseconds, so neither a year of nanoseconds nor "timeout": 30 (thirty
+// nanoseconds, not seconds) may register from a declaration file: each is
+// refused with a reason that names timeout_seconds.
+func TestZadvW23TimeoutDurationIsBoundedLikeTimeoutSeconds(t *testing.T) {
+	for name, timeout := range map[string]int64{
+		"a-year-of-nanoseconds": int64(365 * 24 * time.Hour),
+		"thirty":                30,
+	} {
+		t.Run(name, func(t *testing.T) {
+			isolateTrust(t)
+			root := t.TempDir()
+			zadvWriteMCPJSON(t, root, map[string]any{
+				"s": map[string]any{"command": "x", "timeout": timeout},
+			})
+			m := NewManager(root)
+			if err := m.LoadConfigFile("mcp.json"); err != nil {
+				t.Fatal(err)
+			}
+			if names := m.ServerNames(); len(names) != 0 {
+				t.Fatalf("a declaration file set the legacy timeout %d and was registered: %v", timeout, names)
+			}
+			skipped := m.Skipped()
+			if len(skipped) != 1 || !strings.Contains(fmt.Sprint(skipped[0]), "timeout_seconds") {
+				t.Fatalf("want one refusal naming timeout_seconds, got %+v", skipped)
+			}
+		})
 	}
 }
 

@@ -1,0 +1,8 @@
+{
+  "kind": "added",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "`bench/compare.py --baseline` gains multi-metric regression thresholds (`--max-prompt-tokens-increase`, `--max-output-tokens-increase`, `--max-wall-s-increase` with `--max-wall-s-abs`, `--max-tool-errors-increase`) recorded per cell under `cell_metrics`, failing closed when an enabled metric is missing from the baseline. `manvibench --provider replay --replay-dir DIR` runs episodes from committed per-task replay fixtures with no network or credential, and `./verify.sh --leg bench` runs a 4-task x 2-repeat offline replay sweep gated against `bench/ci/replay-baseline.json`. No live-provider CI gate is wired.",
+  "pr": 488
+}
