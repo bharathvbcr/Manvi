@@ -34,7 +34,9 @@ PROTOCOL_KEYS = ("max_steps", "max_wall", "num_ctx", "num_predict",
                  "temperature", "top_p", "think", "reasoning_effort",
                  "share_gpu", "concurrency", "shell_env",
                  "env_node", "env_gpu", "env_platform", "env_ollama_version",
-                 "env_api_provider", "env_api_endpoint")
+                 "env_api_provider", "env_api_endpoint",
+                 "external_suite", "external_suite_version",
+                 "external_split_id")
 
 # The ablation flags themselves, mirroring harness.Config.FLAGS. A config name
 # is a label; these are what it is supposed to mean. Runtime settings that also
@@ -327,38 +329,39 @@ def _tasks_by_rep(rows):
     return {rep: sorted(ts) for rep, ts in out.items()}
 
 
-def contrast_conflicts(cells):
+def contrast_conflicts(cells, reference_config="full"):
     """Reasons a model's configs cannot form a valid paired contrast.
 
-    A delta pairs `full` against an ablation repeat by repeat. If the two arms
-    scored different tasks, the per-repeat rates have different denominators
-    and their difference is not a measurement of the flag.
+    A delta pairs `reference_config` (default `full`) against each comparator
+    repeat by repeat. If the two arms scored different tasks, the per-repeat
+    rates have different denominators and their difference is not a valid
+    paired measurement.
 
     Checked per cell AND per shared repeat. The cell-level check alone passed
-    a `full` repeat that scored {a, b} against an ablation repeat that scored
-    {a, b, c, d}: both cells hold all four tasks somewhere, and the delta for
-    that repeat compared two different samples. A repeat held by one arm only
-    is not a conflict here -- it never enters the pairing (`aligned_deltas`
-    pairs on the intersection) and `ragged_reps` reports it. A per-repeat
-    conflict is only reported when the cell-level sets agree, so one fault is
-    one message.
+    a reference repeat that scored {a, b} against a comparator repeat that
+    scored {a, b, c, d}: both cells hold all four tasks somewhere, and the
+    delta for that repeat compared two different samples. A repeat held by one
+    arm only is not a conflict here -- it never enters the pairing
+    (`aligned_deltas` pairs on the intersection) and `ragged_reps` reports it.
+    A per-repeat conflict is only reported when the cell-level sets agree, so
+    one fault is one message.
     """
     by_model = {}
     for (model, cfg), rows in cells.items():
         by_model.setdefault(model, {})[cfg] = rows
     out = []
     for model, cfgs in sorted(by_model.items(), key=lambda kv: str(kv[0])):
-        if "full" not in cfgs:
+        if reference_config not in cfgs:
             continue
-        ref = tasks_of(cfgs["full"])
-        ref_by_rep = _tasks_by_rep(cfgs["full"])
+        ref = tasks_of(cfgs[reference_config])
+        ref_by_rep = _tasks_by_rep(cfgs[reference_config])
         for cfg, rows in sorted(cfgs.items()):
-            if cfg == "full":
+            if cfg == reference_config:
                 continue
             ts = tasks_of(rows)
             if ts != ref:
                 diff = sorted(set(ref) ^ set(ts))
-                out.append(f"{model}: `full` and `{cfg}` scored different tasks "
+                out.append(f"{model}: `{reference_config}` and `{cfg}` scored different tasks "
                            f"({', '.join(diff)}); their paired delta is not a "
                            f"measurement of the flag")
                 continue
@@ -367,14 +370,14 @@ def contrast_conflicts(cells):
             for rep in shared:
                 if ref_by_rep[rep] != by_rep[rep]:
                     diff = sorted(set(ref_by_rep[rep]) ^ set(by_rep[rep]))
-                    out.append(f"{model}: `full` and `{cfg}` scored different "
+                    out.append(f"{model}: `{reference_config}` and `{cfg}` scored different "
                                f"tasks in rep {rep} ({', '.join(diff)}); that "
                                f"repeat's paired delta compares two different "
                                f"samples")
     return out
 
 
-def contrast_drift(cell_protocols):
+def contrast_drift(cell_protocols, reference_config="full"):
     """Protocol drift BETWEEN a model's configs, as (label, keys) pairs.
 
     Reported rather than refused: the frozen grid is itself asymmetric here
@@ -387,15 +390,15 @@ def contrast_drift(cell_protocols):
         by_model.setdefault(model, {})[cfg] = proto
     out = []
     for model, cfgs in sorted(by_model.items(), key=lambda kv: str(kv[0])):
-        ref = cfgs.get("full")
+        ref = cfgs.get(reference_config)
         if ref is None:
             continue
         for cfg, proto in sorted(cfgs.items()):
-            if cfg == "full":
+            if cfg == reference_config:
                 continue
             drift = protocol_drift(ref, proto)
             if drift:
-                out.append((f"{model}: full vs {cfg}", drift))
+                out.append((f"{model}: {reference_config} vs {cfg}", drift))
     return out
 
 
