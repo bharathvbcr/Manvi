@@ -197,10 +197,13 @@ func (p Posture) demote(d policy.Decision, reason string) policy.Decision {
 	if p != PostureHost || d.Action != policy.Deny || d.Severity != policy.Soft {
 		return d
 	}
-	if d.Rule == RuleBranchPinnedPush {
+	if d.Rule == RuleBranchPinnedPush || d.Rule == policy.RuleCommandForcePush {
 		return d
 	}
 	if d.Rule == policy.RuleCommandNotAllowed && isRemotePRMutationCommand(d.Target) {
+		return d
+	}
+	if (d.Rule == policy.RuleCommandNotAllowed || d.Rule == policy.RuleCommandRemotePush) && isForcePushCommand(d.Target) {
 		return d
 	}
 	demoted := d
@@ -426,53 +429,47 @@ func splitShellClauses(command string) [][]string {
 // closes a pull request on the remote: `gh pr merge`, `gh pr close`, or a
 // `gh api` call that does the same through the REST or GraphQL surface.
 func clauseInvokesRemotePRMutation(tokens []string) bool {
-	i := 0
-	for i < len(tokens) {
-		t := tokens[i]
-		if isEnvAssignment(t) {
-			i++
-			continue
-		}
-		base := commandBasename(t)
-		if base == "env" {
-			i++
-			for i < len(tokens) && (strings.HasPrefix(tokens[i], "-") || isEnvAssignment(tokens[i])) {
-				i++
-			}
-			continue
-		}
-		if base == "command" {
-			i++
-			for i < len(tokens) && strings.HasPrefix(tokens[i], "-") {
-				i++
-			}
-			continue
-		}
-		break
+	unwrapped, failClosed := unwrapCommandWrappers(tokens)
+	if failClosed {
+		return true
 	}
-	if i >= len(tokens) {
+	if len(unwrapped) == 0 {
 		return false
 	}
-	prog := commandBasename(tokens[i])
-	if prog != "gh" && prog != "gh.exe" {
+	if commandBasename(unwrapped[0]) != "gh" {
 		return false
 	}
-	i++
+	i := 1
 	// gh's repository selector may precede the command: `gh -R owner/repo api ...`.
-	for i < len(tokens) && strings.HasPrefix(tokens[i], "-") {
-		if (tokens[i] == "-R" || tokens[i] == "--repo") && i+1 < len(tokens) {
+	for i < len(unwrapped) && strings.HasPrefix(unwrapped[i], "-") {
+		if unwrapped[i] == "--" {
+			i++
+			break
+		}
+		if (unwrapped[i] == "-R" || unwrapped[i] == "--repo") && i+1 < len(unwrapped) {
 			i++
 		}
 		i++
 	}
-	if i >= len(tokens) {
+	if i >= len(unwrapped) {
 		return false
 	}
-	switch tokens[i] {
+	switch unwrapped[i] {
 	case "pr":
-		return i+1 < len(tokens) && (tokens[i+1] == "merge" || tokens[i+1] == "close")
+		i++
+		for i < len(unwrapped) && strings.HasPrefix(unwrapped[i], "-") {
+			if unwrapped[i] == "--" {
+				i++
+				break
+			}
+			if (unwrapped[i] == "-R" || unwrapped[i] == "--repo") && i+1 < len(unwrapped) {
+				i++
+			}
+			i++
+		}
+		return i < len(unwrapped) && (unwrapped[i] == "merge" || unwrapped[i] == "close")
 	case "api":
-		return ghAPIMutatesPullRequest(tokens[i+1:])
+		return ghAPIMutatesPullRequest(unwrapped[i+1:])
 	}
 	return false
 }
@@ -599,11 +596,313 @@ func isEnvAssignment(token string) bool {
 }
 
 func commandBasename(token string) string {
-	idx := strings.LastIndexAny(token, `/\\`)
+	idx := strings.LastIndexAny(token, `/\`)
 	if idx >= 0 {
 		token = token[idx+1:]
 	}
-	return strings.ToLower(token)
+	base := strings.ToLower(token)
+	return strings.TrimSuffix(base, ".exe")
+}
+
+const maxEnvSplitDepth = 4
+
+// splitEnvSplitString tokenizes an `env -S` / `--split-string` payload into
+// simple words. It fails closed (returns ok=false) if the payload is empty,
+// has unclosed quotes or trailing escapes, or contains shell metacharacters /
+// variable expansions whose runtime expansion cannot be statically verified.
+func splitEnvSplitString(payload string) ([]string, bool) {
+	if strings.TrimSpace(payload) == "" {
+		return nil, false
+	}
+	var out []string
+	var cur strings.Builder
+	var quote rune
+	inToken := false
+	runes := []rune(payload)
+	for i := 0; i < len(runes); i++ {
+		r := runes[i]
+		if quote == '\'' {
+			if r == '\'' {
+				quote = 0
+				continue
+			}
+			cur.WriteRune(r)
+			continue
+		}
+		if quote == '"' {
+			if r == '"' {
+				quote = 0
+				continue
+			}
+			if r == '$' || r == '`' || r == '\\' {
+				return nil, false
+			}
+			cur.WriteRune(r)
+			continue
+		}
+		switch r {
+		case '\'', '"':
+			quote = r
+			inToken = true
+		case ' ', '\t', '\r':
+			if inToken {
+				out = append(out, cur.String())
+				cur.Reset()
+				inToken = false
+			}
+		case '$', '`', '\\', ';', '&', '|', '\n':
+			return nil, false
+		default:
+			cur.WriteRune(r)
+			inToken = true
+		}
+	}
+	if quote != 0 {
+		return nil, false
+	}
+	if inToken {
+		out = append(out, cur.String())
+	}
+	if len(out) == 0 {
+		return nil, false
+	}
+	return out, true
+}
+
+// unwrapCommandWrappers strips leading K=V environment assignments and
+// normalized command wrappers (`env`, `command`, `builtin`, `exec`),
+// consuming their flags and flag operands and stopping flag parsing at `--`.
+//
+// When `env -S` / `--split-string` is encountered, its payload is re-parsed
+// and spliced into the token stream so wrapped commands are still inspected;
+// unreadable or deeply nested `-S` payloads set failClosed=true.
+func unwrapCommandWrappers(tokens []string) ([]string, bool) {
+	work := tokens
+	splitDepth := 0
+	for len(work) > 0 {
+		t := work[0]
+		if isEnvAssignment(t) {
+			work = work[1:]
+			continue
+		}
+		switch commandBasename(t) {
+		case "env":
+			work = work[1:]
+			for len(work) > 0 {
+				arg := work[0]
+				if arg == "--" {
+					work = work[1:]
+					break
+				}
+				if isEnvAssignment(arg) {
+					work = work[1:]
+					continue
+				}
+				if arg == "-" {
+					work = work[1:]
+					continue
+				}
+				if !strings.HasPrefix(arg, "-") {
+					break
+				}
+				if strings.HasPrefix(arg, "--") {
+					switch {
+					case arg == "--unset" || arg == "--chdir" || arg == "--argv0":
+						if len(work) < 2 {
+							return nil, false
+						}
+						work = work[2:]
+					case arg == "--split-string":
+						if len(work) < 2 {
+							return nil, true
+						}
+						splitDepth++
+						if splitDepth > maxEnvSplitDepth {
+							return nil, true
+						}
+						expanded, ok := splitEnvSplitString(work[1])
+						if !ok {
+							return nil, true
+						}
+						work = append(expanded, work[2:]...)
+					case strings.HasPrefix(arg, "--split-string="):
+						splitDepth++
+						if splitDepth > maxEnvSplitDepth {
+							return nil, true
+						}
+						expanded, ok := splitEnvSplitString(strings.TrimPrefix(arg, "--split-string="))
+						if !ok {
+							return nil, true
+						}
+						work = append(expanded, work[1:]...)
+					default:
+						work = work[1:]
+					}
+					continue
+				}
+				// Short flags (possibly bundled, e.g. -iu FOO or -iS "cmd args").
+				short := arg[1:]
+				consumed := false
+				for idx := 0; idx < len(short); idx++ {
+					switch short[idx] {
+					case 'u', 'C', 'P', 'a':
+						if idx+1 < len(short) {
+							work = work[1:]
+						} else if len(work) >= 2 {
+							work = work[2:]
+						} else {
+							return nil, false
+						}
+						consumed = true
+					case 'S':
+						var payload string
+						var rest []string
+						if idx+1 < len(short) {
+							payload = short[idx+1:]
+							rest = work[1:]
+						} else if len(work) >= 2 {
+							payload = work[1]
+							rest = work[2:]
+						} else {
+							return nil, true
+						}
+						splitDepth++
+						if splitDepth > maxEnvSplitDepth {
+							return nil, true
+						}
+						expanded, ok := splitEnvSplitString(payload)
+						if !ok {
+							return nil, true
+						}
+						work = append(expanded, rest...)
+						consumed = true
+					}
+					if consumed {
+						break
+					}
+				}
+				if !consumed {
+					work = work[1:]
+				}
+			}
+			continue
+		case "command", "builtin":
+			work = work[1:]
+			for len(work) > 0 && strings.HasPrefix(work[0], "-") {
+				if work[0] == "--" {
+					work = work[1:]
+					break
+				}
+				work = work[1:]
+			}
+			continue
+		case "exec":
+			work = work[1:]
+			for len(work) > 0 && strings.HasPrefix(work[0], "-") {
+				arg := work[0]
+				if arg == "--" {
+					work = work[1:]
+					break
+				}
+				if strings.HasPrefix(arg, "--") {
+					work = work[1:]
+					continue
+				}
+				short := arg[1:]
+				consumed := false
+				for idx := 0; idx < len(short); idx++ {
+					if short[idx] == 'a' {
+						if idx+1 < len(short) {
+							work = work[1:]
+						} else if len(work) >= 2 {
+							work = work[2:]
+						} else {
+							return nil, false
+						}
+						consumed = true
+						break
+					}
+				}
+				if !consumed {
+					work = work[1:]
+				}
+			}
+			continue
+		default:
+			return work, false
+		}
+	}
+	return nil, false
+}
+
+func isGitAliasConfig(kv string) bool {
+	key, _, _ := strings.Cut(kv, "=")
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(key)), "alias.")
+}
+
+// parseGitGlobalOptions skips git top-level options before the subcommand and
+// returns the index of the subcommand token in tokens. When blockAliases is
+// true, any `-c` or `--config-env` defining an `alias.*` key (case-insensitive)
+// or lacking its value token returns a non-empty error string.
+func parseGitGlobalOptions(tokens []string, blockAliases bool) (int, string) {
+	i := 0
+	for i < len(tokens) {
+		tok := tokens[i]
+		if !strings.HasPrefix(tok, "-") {
+			break
+		}
+		if tok == "--" {
+			i++
+			break
+		}
+		switch {
+		case tok == "-c":
+			if i+1 >= len(tokens) {
+				if blockAliases {
+					return i, "branch-pinned push policy blocks incomplete git -c config flag"
+				}
+				i++
+				continue
+			}
+			if blockAliases && isGitAliasConfig(tokens[i+1]) {
+				return i, fmt.Sprintf("branch-pinned push policy blocks inline git alias %q", tokens[i+1])
+			}
+			i += 2
+		case strings.HasPrefix(tok, "-c") && len(tok) > 2:
+			val := tok[2:]
+			if blockAliases && isGitAliasConfig(val) {
+				return i, fmt.Sprintf("branch-pinned push policy blocks inline git alias %q", val)
+			}
+			i++
+		case tok == "--config-env":
+			if i+1 >= len(tokens) {
+				if blockAliases {
+					return i, "branch-pinned push policy blocks incomplete git --config-env flag"
+				}
+				i++
+				continue
+			}
+			if blockAliases && isGitAliasConfig(tokens[i+1]) {
+				return i, fmt.Sprintf("branch-pinned push policy blocks inline git alias %q", tokens[i+1])
+			}
+			i += 2
+		case strings.HasPrefix(tok, "--config-env="):
+			val := strings.TrimPrefix(tok, "--config-env=")
+			if blockAliases && (strings.TrimSpace(val) == "" || isGitAliasConfig(val)) {
+				return i, fmt.Sprintf("branch-pinned push policy blocks inline git alias %q", val)
+			}
+			i++
+		case tok == "-C" || tok == "--git-dir" || tok == "--work-tree" || tok == "--namespace" || tok == "--super-prefix":
+			if i+1 < len(tokens) {
+				i += 2
+			} else {
+				i++
+			}
+		default:
+			i++
+		}
+	}
+	return i, ""
 }
 
 // FileCheckParams is one file-write evaluation.
@@ -1120,6 +1419,11 @@ func (s *Server) checkCommand(raw json.RawMessage) (any, *Error) {
 			return refusal, nil
 		}
 	}
+	if s.hardRules {
+		if refusal, blocked := forcePushRefusal(p.Command, id); blocked {
+			return refusal, nil
+		}
+	}
 	d := cmdGate.EvaluateCommand(p.Command, scope)
 	s.recordDegraded(d.Degraded)
 
@@ -1297,49 +1601,118 @@ func checkBranchPinnedPushRecursive(command, allowedBranch string) (string, bool
 	return "", false
 }
 
+// isForcePushCommand reports whether any shell clause (or command substitution
+// inside it) invokes a normalized `git` force push.
+func isForcePushCommand(command string) bool {
+	_, blocked := checkForcePushRecursive(command)
+	return blocked
+}
+
+// forcePushRefusal evaluates every shell clause (and command substitution) in
+// command for a normalized `git` (including `git.exe` / case variants) force
+// push, returning a Hard `policy.RuleCommandForcePush` denial when matched.
+func forcePushRefusal(command, taskID string) (policy.Decision, bool) {
+	if reason, blocked := checkForcePushRecursive(command); blocked {
+		return policy.Decision{
+			Action:   policy.Deny,
+			Rule:     policy.RuleCommandForcePush,
+			Severity: policy.Hard,
+			Reason:   reason,
+			Target:   command,
+			TaskID:   taskID,
+		}, true
+	}
+	return policy.Decision{}, false
+}
+
+func checkForcePushRecursive(command string) (string, bool) {
+	for _, clause := range splitShellClauses(command) {
+		if reason, blocked := clauseInvokesForcePush(clause); blocked {
+			return reason, true
+		}
+	}
+	for _, sub := range extractCommandSubstitutions(command) {
+		if reason, blocked := checkForcePushRecursive(sub); blocked {
+			return reason, true
+		}
+	}
+	return "", false
+}
+
+func clauseInvokesForcePush(tokens []string) (string, bool) {
+	unwrapped, _ := unwrapCommandWrappers(tokens)
+	if len(unwrapped) == 0 {
+		return "", false
+	}
+	if commandBasename(unwrapped[0]) != "git" {
+		return "", false
+	}
+	subIdx, _ := parseGitGlobalOptions(unwrapped[1:], false)
+	i := 1 + subIdx
+	if i >= len(unwrapped) || unwrapped[i] != "push" {
+		return "", false
+	}
+	pushArgs := unwrapped[i+1:]
+
+	afterDoubleDash := false
+	for j := 0; j < len(pushArgs); j++ {
+		arg := pushArgs[j]
+		if !afterDoubleDash && arg == "--" {
+			afterDoubleDash = true
+			continue
+		}
+		if !afterDoubleDash && strings.HasPrefix(arg, "-") {
+			switch {
+			case arg == "-f", arg == "--force",
+				arg == "--force-with-lease", strings.HasPrefix(arg, "--force-with-lease="),
+				arg == "--force-if-includes":
+				return "Force pushes are not allowed.", true
+			case arg == "-o", arg == "--push-option", arg == "--repo", arg == "--receive-pack", arg == "--exec":
+				j++ // consume flag value
+				continue
+			case strings.HasPrefix(arg, "-o"):
+				// Attached push option (-o<option>), not a bundled short flag.
+				continue
+			case strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") && len(arg) > 2:
+				if strings.ContainsRune(arg[1:], 'f') {
+					return fmt.Sprintf("Force pushes are not allowed (flag bundle %q).", arg), true
+				}
+				continue
+			default:
+				continue
+			}
+		}
+		if strings.HasPrefix(arg, "+") {
+			return "Force pushes are not allowed (force refspec +).", true
+		}
+	}
+	return "", false
+}
+
 func checkClauseBranchPinnedPush(tokens []string, allowedBranch string) (string, bool) {
 	if len(tokens) == 0 {
 		return "", false
 	}
-	i := 0
-	for i < len(tokens) {
-		tok := tokens[i]
-		if tok == "env" || tok == "command" || tok == "builtin" {
-			i++
-			continue
-		}
-		if strings.Contains(tok, "=") && !strings.HasPrefix(tok, "-") && !strings.HasPrefix(tok, "/") {
-			i++
-			continue
-		}
-		break
+	unwrapped, failClosed := unwrapCommandWrappers(tokens)
+	if failClosed {
+		return "branch-pinned push policy blocks unreadable env -S wrapper payload", true
 	}
-	if i >= len(tokens) {
+	if len(unwrapped) == 0 {
 		return "", false
 	}
-	exe := filepath.Base(tokens[i])
-	if exe != "git" {
+	if commandBasename(unwrapped[0]) != "git" {
 		return "", false
 	}
-	i++
 
-	// Skip git global options before the subcommand.
-	for i < len(tokens) {
-		tok := tokens[i]
-		if !strings.HasPrefix(tok, "-") {
-			break
-		}
-		switch tok {
-		case "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env":
-			i += 2
-		default:
-			i++
-		}
+	subIdx, aliasErr := parseGitGlobalOptions(unwrapped[1:], true)
+	if aliasErr != "" {
+		return aliasErr, true
 	}
-	if i >= len(tokens) || tokens[i] != "push" {
+	i := 1 + subIdx
+	if i >= len(unwrapped) || unwrapped[i] != "push" {
 		return "", false
 	}
-	pushArgs := tokens[i+1:]
+	pushArgs := unwrapped[i+1:]
 
 	var positionals []string
 	afterDoubleDash := false

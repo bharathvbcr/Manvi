@@ -1,0 +1,9 @@
+{
+  "kind": "changed",
+  "consumers": [
+    "jarvis",
+    "cli",
+    "serve"
+  ],
+  "summary": "MCP client-side argument validation now shares the `jsonschema/v6` compiler and multi-error formatter with native tools (`manvi/internal/schemaval`), adding bounded `(server_name, tool_name, schema_hash)` compiled-schema caching, Draft 2020-12 keyword enforcement (`oneOf`, `anyOf`, `pattern`, local `$ref`), sorted allowed-key and JSON-formatted enum hints, and safe compile-failure fallback for uncompilable third-party schemas. `mcp_call_tool` now treats `arguments` as optional (defaulting omitted arguments to `{}`) and unwraps single-layer stringified JSON object arguments while still rejecting `null` and non-object values."
+}
