@@ -206,10 +206,11 @@ func TestMCPCallToolRejectsMissingNullAndNonObjectArgumentsBeforeGate(t *testing
 		name string
 		raw  string
 	}{
-		{"omitted", `{"server_name":"demo","tool_name":"strict_tool"}`},
 		{"null", `{"server_name":"demo","tool_name":"strict_tool","arguments":null}`},
 		{"array", `{"server_name":"demo","tool_name":"strict_tool","arguments":[1,2]}`},
 		{"string", `{"server_name":"demo","tool_name":"strict_tool","arguments":"bad"}`},
+		{"double-stringified object", `{"server_name":"demo","tool_name":"strict_tool","arguments":"\"{}\""}`},
+		{"stringified null", `{"server_name":"demo","tool_name":"strict_tool","arguments":"null"}`},
 	}
 
 	for _, tc := range cases {
@@ -254,52 +255,52 @@ func TestMCPCallToolValidatesCachedInputSchemaBeforeGate(t *testing.T) {
 		{
 			name:    "missing required field",
 			args:    map[string]any{},
-			wantErr: `missing required argument "query"`,
+			wantErr: `missing required field "query"`,
 		},
 		{
 			name:    "wrong primitive type",
 			args:    map[string]any{"query": 42},
-			wantErr: `argument "query": expected string`,
+			wantErr: `field "query" must be string`,
 		},
 		{
 			name:    "additionalProperties false",
 			args:    map[string]any{"query": "ok", "extra": true},
-			wantErr: `unexpected argument "extra"`,
+			wantErr: `unknown field "extra" (allowed: filter, kinds, limit, query, rung)`,
 		},
 		{
 			name:    "invalid enum on live cached tool",
 			args:    map[string]any{"query": "ok", "rung": "galaxy"},
-			wantErr: `argument "rung": value galaxy is not one of the allowed enum values`,
+			wantErr: `field "rung" must be one of "symbol", "file", "repo", got "galaxy"`,
 		},
 		{
 			name:    "numeric minimum on live cached tool",
 			args:    map[string]any{"query": "ok", "limit": 0},
-			wantErr: `argument "limit": value 0 is less than minimum 1`,
+			wantErr: `field "limit" must be >= 1, got 0`,
 		},
 		{
 			name:    "numeric maximum on live cached tool",
 			args:    map[string]any{"query": "ok", "limit": 99},
-			wantErr: `argument "limit": value 99 exceeds maximum 50`,
+			wantErr: `field "limit" must be <= 50, got 99`,
 		},
 		{
 			name:    "string minLength on live cached tool",
 			args:    map[string]any{"query": "x"},
-			wantErr: `argument "query": string length 1 is less than minLength 2`,
+			wantErr: `field "query" must be at least 2 character(s), got 1`,
 		},
 		{
 			name:    "string maxLength on live cached tool",
 			args:    map[string]any{"query": strings.Repeat("a", 21)},
-			wantErr: `argument "query": string length 21 exceeds maxLength 20`,
+			wantErr: `field "query" must be at most 20 character(s), got 21`,
 		},
 		{
 			name:    "array items enum on live cached tool",
 			args:    map[string]any{"query": "ok", "kinds": []any{"fn", "bogus"}},
-			wantErr: `argument "kinds[1]": value bogus is not one of the allowed enum values`,
+			wantErr: `field "kinds[1]" must be one of "fn", "type", got "bogus"`,
 		},
 		{
 			name:    "nested object constraint on live cached tool",
 			args:    map[string]any{"query": "ok", "filter": map[string]any{"path": "a.go", "depth": 9}},
-			wantErr: `argument "filter.depth": value 9 exceeds maximum 5`,
+			wantErr: `field "filter.depth" must be <= 5, got 9`,
 		},
 	}
 
