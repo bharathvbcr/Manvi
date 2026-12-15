@@ -44,6 +44,13 @@ func runCLI(args []string) error {
 		timeout          time.Duration
 		effort           string
 		effortCeiling    string
+		seedVal          int
+		tempVal          float64
+		topPVal          float64
+		numCtx           int
+		numPredict       int
+		think            bool
+		baseURL          string
 		coreToolsOnly    bool
 		force            bool
 		shareGPU         bool
@@ -66,6 +73,13 @@ func runCLI(args []string) error {
 	fs.DurationVar(&timeout, "timeout", 10*time.Minute, "Wall-clock timeout per episode")
 	fs.StringVar(&effort, "effort", "", "Initial reasoning effort tier")
 	fs.StringVar(&effortCeiling, "effort-ceiling", "", "Maximum reasoning effort escalation ceiling")
+	fs.IntVar(&seedVal, "seed", 0, "Base RNG seed (repeat r uses seed + r)")
+	fs.Float64Var(&tempVal, "temperature", 0, "Sampling temperature")
+	fs.Float64Var(&topPVal, "top-p", 0, "Nucleus sampling top_p")
+	fs.IntVar(&numCtx, "num-ctx", 0, "Context window size in tokens (0 uses provider default)")
+	fs.IntVar(&numPredict, "num-predict", 0, "Maximum output tokens per turn (0 uses provider default)")
+	fs.BoolVar(&think, "think", false, "Enable reasoning/thinking mode")
+	fs.StringVar(&baseURL, "base-url", "", "Override provider API base URL")
 	fs.BoolVar(&coreToolsOnly, "core-tools-only", false, "Restrict offered tools to the core subset")
 	fs.BoolVar(&force, "force", false, "Re-run episodes even if {task}.rep{n}.json already exists")
 	fs.BoolVar(&shareGPU, "share-gpu", false, "Allow one peer local model to remain resident on GPU")
@@ -75,6 +89,24 @@ func runCLI(args []string) error {
 
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+
+	visited := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
+	var seedPtr *int
+	if visited["seed"] {
+		v := seedVal
+		seedPtr = &v
+	}
+	var tempPtr *float64
+	if visited["temperature"] {
+		v := tempVal
+		tempPtr = &v
+	}
+	var topPPtr *float64
+	if visited["top-p"] {
+		v := topPVal
+		topPPtr = &v
 	}
 
 	if cpuProfile != "" {
@@ -120,6 +152,13 @@ func runCLI(args []string) error {
 		Timeout:          timeout,
 		Effort:           effort,
 		EffortCeiling:    effortCeiling,
+		Seed:             seedPtr,
+		Temperature:      tempPtr,
+		TopP:             topPPtr,
+		NumCtx:           numCtx,
+		NumPredict:       numPredict,
+		Think:            think,
+		BaseURL:          baseURL,
 		CoreToolsOnly:    coreToolsOnly,
 		Force:            force,
 		ShareGPU:         shareGPU,

@@ -6,7 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -15,7 +15,9 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/internal/harnessrun"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/llm/gemini"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
+	"github.com/bharathvbcr/Manvi/manvi/llm/xai"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 )
 
@@ -36,6 +38,13 @@ type RunnerConfig struct {
 	Timeout          time.Duration
 	Effort           string
 	EffortCeiling    string
+	Seed             *int
+	Temperature      *float64
+	TopP             *float64
+	NumCtx           int
+	NumPredict       int
+	Think            bool
+	BaseURL          string
 	CoreToolsOnly    bool
 	Force            bool
 	ShareGPU         bool
@@ -45,6 +54,9 @@ type RunnerConfig struct {
 	// ProviderOverride, when non-nil, injects a deterministic provider (such as
 	// replay.Provider) for testing without contacting a live LLM endpoint.
 	ProviderOverride llm.Provider
+	// SubAgentOverride, when non-nil, injects a custom devcouncil.SubAgentRunner
+	// (such as a mock runner in tests) wrapped by the episode's SubAgentMeter.
+	SubAgentOverride devcouncil.SubAgentRunner
 }
 
 // RunResult summarizes a completed manvibench cell invocation.
@@ -70,6 +82,12 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 	}
 	if cfg.RepOffset < 0 {
 		return RunResult{}, fmt.Errorf("--rep-offset must be >= 0, got %d", cfg.RepOffset)
+	}
+	if cfg.NumCtx < 0 {
+		return RunResult{}, fmt.Errorf("--num-ctx must be >= 0, got %d", cfg.NumCtx)
+	}
+	if cfg.NumPredict < 0 {
+		return RunResult{}, fmt.Errorf("--num-predict must be >= 0, got %d", cfg.NumPredict)
 	}
 	if cfg.ConfigName == "" {
 		cfg.ConfigName = "manvi"
@@ -125,6 +143,21 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 	if cfg.EffortCeiling != "" {
 		flagOverrides[flags.LLMEffortCeiling] = cfg.EffortCeiling
 	}
+	if cfg.NumCtx > 0 {
+		flagOverrides[flags.LLMLocalContextWindow] = strconv.Itoa(cfg.NumCtx)
+	}
+	if cfg.NumPredict > 0 {
+		flagOverrides[flags.LLMLocalMaxOutputTokens] = strconv.Itoa(cfg.NumPredict)
+	}
+	if cfg.Temperature != nil {
+		flagOverrides[flags.LLMLocalTemperature] = strconv.FormatFloat(*cfg.Temperature, 'g', -1, 64)
+	}
+	if cfg.TopP != nil {
+		flagOverrides[flags.LLMLocalTopP] = strconv.FormatFloat(*cfg.TopP, 'g', -1, 64)
+	}
+	if cfg.Think {
+		flagOverrides[flags.LLMLocalSupportsReasoning] = "true"
+	}
 
 	reg, err := harnessrun.BuildFlagRegistry(flagOverrides)
 	if err != nil {
@@ -141,6 +174,23 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		providerName = cfg.ProviderOverride.Name()
 	} else if providerName == "" {
 		providerName, _, _ = reg.String(flags.LLMDefaultProvider)
+	}
+
+	if baseURL := strings.TrimSpace(cfg.BaseURL); baseURL != "" {
+		switch providerName {
+		case local.Name:
+			if err := reg.Set(flags.Human, flags.LLMLocalBaseURL, baseURL); err != nil {
+				return RunResult{}, err
+			}
+		case xai.Name:
+			if err := reg.Set(flags.Human, flags.LLMXAIBaseURL, baseURL); err != nil {
+				return RunResult{}, err
+			}
+		case gemini.Name:
+			if err := reg.Set(flags.Human, flags.LLMGeminiBaseURL, baseURL); err != nil {
+				return RunResult{}, err
+			}
+		}
 	}
 
 	// Coordinate local GPU memory residency before running local model episodes.
@@ -175,24 +225,17 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		"effort":          cfg.Effort,
 		"effort_ceiling":  cfg.EffortCeiling,
 	}
-	hostNode, _ := os.Hostname()
-	protocol := map[string]any{
-		"runner":           "manvibench",
-		"max_steps":        maxSteps,
-		"max_wall":         int(cfg.Timeout.Seconds()),
-		"reasoning_effort": cfg.Effort,
-		"share_gpu":        cfg.ShareGPU,
-		"concurrency":      1,
-		"env_platform":     runtime.GOOS + "/" + runtime.GOARCH,
-		"env_client_node":  hostNode,
-		"containment":      !allowUncontained,
+	protocol := buildProtocol(ctx, cfg, reg, providerName, maxSteps, allowUncontained)
+	var seedBase any
+	if cfg.Seed != nil {
+		seedBase = *cfg.Seed
 	}
 	runMeta := map[string]any{
 		"runner":     "manvibench",
 		"started_at": time.Now().UTC().Format(time.RFC3339),
 		"repeat":     cfg.Repeat,
 		"rep_offset": cfg.RepOffset,
-		"seed_base":  nil,
+		"seed_base":  seedBase,
 		"tag":        cfg.Tag,
 	}
 
@@ -200,6 +243,11 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 	kept := 0
 	for i := range cfg.Repeat {
 		rep := cfg.RepOffset + i
+		var epSeed *int
+		if cfg.Seed != nil {
+			s := *cfg.Seed + rep
+			epSeed = &s
+		}
 		for _, task := range tasks {
 			epPath := filepath.Join(outdir, EpisodeFilename(task.Meta.Name, rep))
 			if !cfg.Force {
@@ -209,7 +257,7 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 					continue
 				}
 			}
-			payload, err := runOneEpisode(ctx, cfg, reg, task, rep, maxSteps, allowUncontained, configMeta, protocol, runMeta)
+			payload, err := runOneEpisode(ctx, cfg, reg, task, rep, epSeed, maxSteps, allowUncontained, configMeta, protocol, runMeta)
 			if err != nil {
 				return RunResult{}, err
 			}
@@ -251,12 +299,18 @@ func runOneEpisode(
 	reg *flags.Registry,
 	task Task,
 	rep int,
+	epSeed *int,
 	maxSteps int,
 	allowUncontained bool,
 	configMeta map[string]any,
 	protocol map[string]any,
 	runMeta map[string]any,
 ) (EpisodePayload, error) {
+	if epSeed != nil {
+		if err := reg.Set(flags.Human, flags.LLMLocalSeed, strconv.Itoa(*epSeed)); err != nil {
+			return EpisodePayload{}, fmt.Errorf("set repeat seed %d: %w", *epSeed, err)
+		}
+	}
 	if err := os.MkdirAll(cfg.WorkDir, 0o755); err != nil {
 		return EpisodePayload{}, err
 	}
@@ -281,12 +335,16 @@ func runOneEpisode(
 	}
 	denyPaths := ProtectedRoots(cfg.BenchRoot, task.Dir)
 
+	subMeter := &SubAgentMeter{}
+	subRunner := newMeteredSubAgentRunner(subMeter, cfg.SubAgentOverride)
+
 	pipeline, err := harnessrun.BuildPipeline(harnessrun.PipelineConfig{
 		Flags:                    reg,
 		Root:                     sandboxDir,
 		ExecContainment:          containmentMode,
 		ExecContainmentDenyPaths: denyPaths,
 		ExecContainmentTmpDir:    privateTmpDir,
+		SubAgent:                 subRunner,
 	})
 	if err != nil {
 		return EpisodePayload{}, err
@@ -316,9 +374,25 @@ func runOneEpisode(
 	}
 
 	busStats := &BusTelemetry{}
-	subMeter := &SubAgentMeter{}
 	sessionID := fmt.Sprintf("manvibench-%s-rep%d-%d", task.Meta.Name, rep, time.Now().UnixNano())
 	systemPrompt := buildBenchSystemPrompt(task, sandboxDir)
+
+	if cfg.SubAgentOverride == nil {
+		subRunner.attach(benchSubAgentConfig{
+			provider:        env.Provider,
+			models:          env.Models,
+			model:           env.Model,
+			effort:          env.Effort,
+			effortCeiling:   env.EffortCeiling,
+			coreToolsOnly:   coreOnly,
+			assertInvariant: harnessrun.AssertInvariant(reg),
+			systemPrompt:    systemPrompt,
+			sessionID:       sessionID,
+			repoPath:        sandboxDir,
+			native:          pipeline.Native,
+			tools:           surface.Tools,
+		})
+	}
 
 	loop, err := harnessrun.NewTurnLoop(harnessrun.TurnFace{
 		MaxSteps: maxSteps,
@@ -387,7 +461,7 @@ func runOneEpisode(
 	row := EpisodeRow{
 		Task:         task.Meta.Name,
 		Rep:          rep,
-		Seed:         nil,
+		Seed:         epSeed,
 		Passed:       passed,
 		Finished:     finished,
 		StopReason:   stopReason,

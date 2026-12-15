@@ -1,0 +1,254 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"runtime"
+	"strings"
+	"time"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/internal/harnessrun"
+	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
+	"github.com/bharathvbcr/Manvi/manvi/llm/bedrock"
+	"github.com/bharathvbcr/Manvi/manvi/llm/gemini"
+	"github.com/bharathvbcr/Manvi/manvi/llm/labs"
+	"github.com/bharathvbcr/Manvi/manvi/llm/local"
+	"github.com/bharathvbcr/Manvi/manvi/llm/xai"
+)
+
+const (
+	defaultAnthropicEndpoint = "https://api.anthropic.com"
+	maxOllamaVersionBytes    = 64 * 1024
+)
+
+// buildProtocol constructs the episode/summary protocol map with all 17
+// PROTOCOL_KEYS required by bench/mh/pool.py, plus provenance (env_client_node)
+// and manvibench metadata (runner, containment).
+//
+// Local vs hosted serving semantics match bench/mh/runtime.py:serving_env:
+//   - For local models, env_node / env_gpu / env_platform / env_ollama_version
+//     identify the serving hardware and env_api_provider / env_api_endpoint are nil.
+//   - For hosted/API models, env_api_provider / env_api_endpoint identify the
+//     serving side and env_node / env_gpu / env_platform / env_ollama_version are
+//     nil so identical remote runs launched from different client hosts pool cleanly.
+//   - env_client_node is always recorded as provenance and is NOT a pooling key.
+func buildProtocol(
+	ctx context.Context,
+	cfg RunnerConfig,
+	reg *flags.Registry,
+	providerName string,
+	maxSteps int,
+	allowUncontained bool,
+) map[string]any {
+	hostNode, _ := os.Hostname()
+	var clientNode any
+	if strings.TrimSpace(hostNode) != "" {
+		clientNode = hostNode
+	}
+
+	var (
+		numCtx      any
+		numPredict  any
+		temperature any
+		topP        any
+	)
+
+	if cfg.NumCtx > 0 {
+		numCtx = cfg.NumCtx
+	}
+	if cfg.NumPredict > 0 {
+		numPredict = cfg.NumPredict
+	}
+	if cfg.Temperature != nil {
+		temperature = *cfg.Temperature
+	}
+	if cfg.TopP != nil {
+		topP = *cfg.TopP
+	}
+
+	if providerName == local.Name && reg != nil {
+		if localCfg, err := harnessrun.DefaultLocalConfig(reg); err == nil {
+			if numCtx == nil {
+				if localCfg.ContextWindow > 0 {
+					numCtx = localCfg.ContextWindow
+				} else {
+					numCtx = local.DefaultContextWindow
+				}
+			}
+			if numPredict == nil {
+				if localCfg.MaxOutputTokens > 0 {
+					numPredict = localCfg.MaxOutputTokens
+				} else {
+					numPredict = local.DefaultMaxOutputTokens
+				}
+			}
+			if temperature == nil && localCfg.Temperature != nil {
+				temperature = *localCfg.Temperature
+			}
+			if topP == nil && localCfg.TopP != nil {
+				topP = *localCfg.TopP
+			}
+		}
+	}
+
+	var (
+		envNode          any
+		envGPU           any
+		envPlatform      any
+		envOllamaVersion any
+		envAPIProvider   any
+		envAPIEndpoint   any
+	)
+
+	if providerName == local.Name {
+		envNode = clientNode
+		envPlatform = runtime.GOOS + "/" + runtime.GOARCH
+		if gpu := detectLocalGPU(ctx); gpu != "" {
+			envGPU = gpu
+		}
+		baseURL := cfg.BaseURL
+		if baseURL == "" && reg != nil {
+			baseURL, _, _ = reg.String(flags.LLMLocalBaseURL)
+		}
+		if ver := queryOllamaVersion(ctx, baseURL); ver != "" {
+			envOllamaVersion = ver
+		}
+	} else {
+		if providerName != "" {
+			envAPIProvider = providerName
+		}
+		if ep := resolveAPIEndpoint(providerName, cfg.BaseURL, reg); ep != "" {
+			envAPIEndpoint = ep
+		}
+	}
+
+	var reasoningEffort any
+	if strings.TrimSpace(cfg.Effort) != "" {
+		reasoningEffort = cfg.Effort
+	}
+
+	return map[string]any{
+		"runner":             "manvibench",
+		"max_steps":          maxSteps,
+		"max_wall":           int(cfg.Timeout.Seconds()),
+		"num_ctx":            numCtx,
+		"num_predict":        numPredict,
+		"temperature":        temperature,
+		"top_p":              topP,
+		"think":              cfg.Think,
+		"reasoning_effort":   reasoningEffort,
+		"share_gpu":          cfg.ShareGPU,
+		"concurrency":        1,
+		"shell_env":          "scrubbed",
+		"env_node":           envNode,
+		"env_gpu":            envGPU,
+		"env_platform":       envPlatform,
+		"env_ollama_version": envOllamaVersion,
+		"env_api_provider":   envAPIProvider,
+		"env_api_endpoint":   envAPIEndpoint,
+		"env_client_node":    clientNode,
+		"containment":        !allowUncontained,
+	}
+}
+
+func resolveAPIEndpoint(providerName, baseURLOverride string, reg *flags.Registry) string {
+	if s := strings.TrimSpace(baseURLOverride); s != "" {
+		return s
+	}
+	switch providerName {
+	case anthropic.Name:
+		if s := strings.TrimSpace(os.Getenv("ANTHROPIC_BASE_URL")); s != "" {
+			return s
+		}
+		return defaultAnthropicEndpoint
+	case xai.Name:
+		if reg != nil {
+			if s, _, err := reg.String(flags.LLMXAIBaseURL); err == nil && strings.TrimSpace(s) != "" {
+				return strings.TrimSpace(s)
+			}
+		}
+		return "https://api.x.ai/v1"
+	case gemini.Name:
+		if reg != nil {
+			if s, _, err := reg.String(flags.LLMGeminiBaseURL); err == nil && strings.TrimSpace(s) != "" {
+				return strings.TrimSpace(s)
+			}
+		}
+		return "https://generativelanguage.googleapis.com"
+	case bedrock.Name:
+		region := bedrock.DefaultRegion
+		if reg != nil {
+			if r, _, err := reg.String(harnessrun.BedrockRegionKey); err == nil && strings.TrimSpace(r) != "" {
+				region = strings.TrimSpace(r)
+			}
+		}
+		return "bedrock://" + region
+	case labs.Name:
+		if s := strings.TrimSpace(os.Getenv(labs.SocketEnvVar)); s != "" {
+			return s
+		}
+		return labs.DefaultSocketPath
+	default:
+		return providerName
+	}
+}
+
+func detectLocalGPU(ctx context.Context) string {
+	cmdCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(cmdCtx, "nvidia-smi", "--query-gpu=name", "--format=csv,noheader").Output()
+	if err == nil {
+		var names []string
+		for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+			if s := strings.TrimSpace(line); s != "" {
+				names = append(names, s)
+			}
+		}
+		if len(names) > 0 {
+			return strings.Join(names, ", ")
+		}
+	}
+	if runtime.GOOS == "darwin" {
+		return "apple-metal/" + runtime.GOARCH
+	}
+	return ""
+}
+
+func queryOllamaVersion(ctx context.Context, baseURL string) string {
+	u := strings.TrimSpace(baseURL)
+	if u == "" {
+		return ""
+	}
+	u = strings.TrimRight(u, "/")
+	u = strings.TrimSuffix(u, "/v1")
+	reqCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, u+"/api/version", nil)
+	if err != nil {
+		return ""
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return ""
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxOllamaVersionBytes))
+	if err != nil {
+		return ""
+	}
+	var body struct {
+		Version string `json:"version"`
+	}
+	if err := json.Unmarshal(raw, &body); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(body.Version)
+}
