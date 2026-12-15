@@ -1492,6 +1492,15 @@ else
   notcovered 'node not on PATH — gap registry was not checked'
 fi
 
+step "Docs — benchmark blocks match committed artifacts"
+if have node; then
+  node --test scripts/gen-benchmark-docs.test.mjs || fail "benchmark docs generator unit tests failed"
+  node scripts/gen-benchmark-docs.mjs --check || fail "benchmark documentation blocks drifted from committed artifacts — run npm run gen:benchmark-docs"
+  printf '    covered: generated benchmark blocks in README.md and docs/COMPARISON.md match committed artifacts\n'
+else
+  notcovered 'node not on PATH — benchmark documentation drift was not checked'
+fi
+
 # GitHub's dependency graph does not read bun.lock, so Dependabot raises no
 # alert for anything under mermaid or jsdom. bun audit reads the lockfile
 # itself — no install needed — against the GitHub advisory database.
