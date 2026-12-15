@@ -380,6 +380,13 @@ func Project(e session.Event) []Event {
 			Text:  "compacting context",
 		})
 
+	case session.ContextWindowDiscovered:
+		var data session.ContextWindowData
+		if err := json.Unmarshal(e.Data, &data); err != nil {
+			return []Event{decodeFailure(e, err)}
+		}
+		return diagnostic(e, base, data)
+
 	case session.MalformedToolCall:
 		var data session.MalformedCallData
 		if err := json.Unmarshal(e.Data, &data); err != nil {

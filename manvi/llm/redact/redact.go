@@ -110,6 +110,17 @@ func (p *Provider) ReplayableOn(fromModel, toModel string) bool {
 	return fromModel == toModel
 }
 
+// ProbeRuntimeContext forwards llm.RuntimeContextProber to the inner provider.
+func (p *Provider) ProbeRuntimeContext(ctx context.Context, model string) (int, bool) {
+	if p == nil || p.Inner == nil {
+		return 0, false
+	}
+	if prober, ok := p.Inner.(llm.RuntimeContextProber); ok {
+		return prober.ProbeRuntimeContext(ctx, model)
+	}
+	return 0, false
+}
+
 // AppliedMaxTokens forwards budget.MaxTokensReporter to the inner provider.
 func (p *Provider) AppliedMaxTokens(req llm.Request) int {
 	if p == nil || p.Inner == nil {

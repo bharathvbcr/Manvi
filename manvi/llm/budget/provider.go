@@ -161,6 +161,17 @@ func (p *Provider) RequiresTextOnlyToolHistory(model string) bool {
 	return llm.RequiresTextOnlyToolHistory(p.Inner, model)
 }
 
+// ProbeRuntimeContext forwards llm.RuntimeContextProber to the inner provider.
+func (p *Provider) ProbeRuntimeContext(ctx context.Context, model string) (int, bool) {
+	if p == nil || p.Inner == nil {
+		return 0, false
+	}
+	if prober, ok := p.Inner.(llm.RuntimeContextProber); ok {
+		return prober.ProbeRuntimeContext(ctx, model)
+	}
+	return 0, false
+}
+
 // Stream reserves before every HTTP attempt the inner provider makes, retries
 // included, and settles the attempt that answered from its reported usage.
 func (p *Provider) Stream(ctx context.Context, req llm.Request) (llm.Stream, error) {
