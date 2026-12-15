@@ -83,8 +83,8 @@ type Deps struct {
 	// MANVI_FORGE_OFFLOAD_TIMEOUT and falls back to 45 minutes. Local
 	// non-offloaded commands keep the 5-minute local timeout.
 	ForgeOffloadTimeout time.Duration
-	Store         *store.Client
-	Gate          *gate.Gate
+	Store               *store.Client
+	Gate                *gate.Gate
 	// Root is the repository the tools read and write inside.
 	Root string
 	// LeaseTTL is how long a checkout lasts before it must be renewed.

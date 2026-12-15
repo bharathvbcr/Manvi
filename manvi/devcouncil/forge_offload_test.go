@@ -250,6 +250,8 @@ func TestForgeRouteEnvForwardsValidatedSSHAuthSock(t *testing.T) {
 		return "", false
 	}
 
+	t.Setenv("MANVI_FORGE_OFFLOAD_SSH_AGENT", "1")
+
 	// 1) Valid absolute socket outside repoRoot is forwarded by forgeRouteEnv,
 	//    but NEVER by sanitizedEnv (local agent-authored commands).
 	t.Setenv("SSH_AUTH_SOCK", validSock)
@@ -314,29 +316,35 @@ func TestForgeOffloadTimeoutConfigAndExecCommand(t *testing.T) {
 	t.Run("timeout resolution order", func(t *testing.T) {
 		t.Setenv("MANVI_FORGE_OFFLOAD_TIMEOUT", "")
 		reg := &Registry{}
-		if got := reg.forgeOffloadTimeout(); got != 45*time.Minute {
-			t.Fatalf("default timeout = %v, want 45m", got)
+		if got, err := reg.forgeOffloadTimeout(); err != nil || got != 45*time.Minute {
+			t.Fatalf("default timeout = %v, %v, want 45m", got, err)
 		}
 
 		t.Setenv("MANVI_FORGE_OFFLOAD_TIMEOUT", "20m")
-		if got := reg.forgeOffloadTimeout(); got != 20*time.Minute {
-			t.Fatalf("env timeout = %v, want 20m", got)
+		if got, err := reg.forgeOffloadTimeout(); err != nil || got != 20*time.Minute {
+			t.Fatalf("env timeout = %v, %v, want 20m", got, err)
 		}
 
-		t.Setenv("MANVI_FORGE_OFFLOAD_TIMEOUT", "not-a-duration")
-		if got := reg.forgeOffloadTimeout(); got != 45*time.Minute {
-			t.Fatalf("invalid env timeout = %v, want 45m", got)
+		for _, bad := range []string{"not-a-duration", "-5s", "0", "0s"} {
+			t.Setenv("MANVI_FORGE_OFFLOAD_TIMEOUT", bad)
+			if got, err := reg.forgeOffloadTimeout(); err == nil {
+				t.Fatalf("MANVI_FORGE_OFFLOAD_TIMEOUT=%q = %v, want an error", bad, got)
+			}
 		}
 
-		t.Setenv("MANVI_FORGE_OFFLOAD_TIMEOUT", "-5s")
-		if got := reg.forgeOffloadTimeout(); got != 45*time.Minute {
-			t.Fatalf("negative env timeout = %v, want 45m", got)
+		t.Setenv("MANVI_FORGE_OFFLOAD_TIMEOUT", "100h")
+		if got, err := reg.forgeOffloadTimeout(); err != nil || got != 4*time.Hour {
+			t.Fatalf("over-cap env timeout = %v, %v, want 4h", got, err)
 		}
 
 		t.Setenv("MANVI_FORGE_OFFLOAD_TIMEOUT", "20m")
 		regWithDeps := &Registry{deps: Deps{ForgeOffloadTimeout: 12 * time.Minute}}
-		if got := regWithDeps.forgeOffloadTimeout(); got != 12*time.Minute {
-			t.Fatalf("deps timeout = %v, want 12m", got)
+		if got, err := regWithDeps.forgeOffloadTimeout(); err != nil || got != 12*time.Minute {
+			t.Fatalf("deps timeout = %v, %v, want 12m", got, err)
+		}
+		regBig := &Registry{deps: Deps{ForgeOffloadTimeout: 9 * time.Hour}}
+		if got, err := regBig.forgeOffloadTimeout(); err != nil || got != 4*time.Hour {
+			t.Fatalf("over-cap deps timeout = %v, %v, want 4h", got, err)
 		}
 	})
 
@@ -419,6 +427,30 @@ func TestForgeOffloadTimeoutConfigAndExecCommand(t *testing.T) {
 		}
 	})
 
+	t.Run("invalid env timeout fails loud before anything runs, only for offloaded commands", func(t *testing.T) {
+		marker := filepath.Join(t.TempDir(), "ran")
+		fakeBin := filepath.Join(t.TempDir(), "forge-route-marker")
+		if err := os.WriteFile(fakeBin, []byte("#!/bin/sh\ntouch "+marker+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("MANVI_FORGE_OFFLOAD", "1")
+		t.Setenv("MANVI_FORGE_OFFLOAD_TIMEOUT", "soon")
+		reg := newExecReg(t, fakeBin, 0)
+
+		res := execCall(t, reg, "go test ./...")
+		if !res.IsError || !strings.Contains(res.Text, "MANVI_FORGE_OFFLOAD_TIMEOUT") {
+			t.Fatalf("want a loud timeout error, got IsError=%v %q", res.IsError, res.Text)
+		}
+		if _, err := os.Stat(marker); err == nil {
+			t.Fatal("forge-route ran despite an invalid timeout")
+		}
+
+		// A command that is never offloaded is unaffected by the setting.
+		if res := execCall(t, reg, "echo local"); res.IsError || strings.Contains(res.Text, "MANVI_FORGE_OFFLOAD_TIMEOUT") {
+			t.Fatalf("non-offloaded command affected by the offload timeout: %q", res.Text)
+		}
+	})
+
 	t.Run("Deps.ForgeOffloadTimeout overrides env in execCommand", func(t *testing.T) {
 		fakeBin := filepath.Join(t.TempDir(), "forge-route-slow2")
 		if err := os.WriteFile(fakeBin, []byte("#!/bin/sh\nsleep 10\n"), 0o755); err != nil {
@@ -433,4 +465,60 @@ func TestForgeOffloadTimeoutConfigAndExecCommand(t *testing.T) {
 			t.Fatalf("expected 200ms timeout error, got IsError=%v text=%q", res.IsError, res.Text)
 		}
 	})
+}
+
+// With MANVI_FORGE_OFFLOAD alone (no second switch) forge-route's environment
+// is byte-identical to what it was before SSH agent forwarding existed.
+func TestForgeRouteEnvOmitsSSHAuthSockWithoutSecondSwitch(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix domain sockets require unix")
+	}
+	sockDir, err := os.MkdirTemp("", "manvi-ssh-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sock := filepath.Join(sockDir, "agent.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	root := t.TempDir()
+	t.Setenv("MANVI_FORGE_OFFLOAD", "1")
+	t.Setenv("MANVI_FORGE_OFFLOAD_SSH_AGENT", "")
+	t.Setenv("FORGE_HOST", "ci@forge")
+	t.Setenv("CLAUDE_CONFIG_DIR", "/cfg")
+	t.Setenv("SSH_AUTH_SOCK", sock)
+	want := append(sanitizedEnv(root), "FORGE_HOST=ci@forge", "CLAUDE_CONFIG_DIR=/cfg")
+	got := forgeRouteEnv(root)
+	if strings.Join(got, "\x00") != strings.Join(want, "\x00") {
+		t.Fatalf("forgeRouteEnv differs from the pre-forwarding environment:\n got %q\nwant %q", got, want)
+	}
+
+	t.Setenv("MANVI_FORGE_OFFLOAD_SSH_AGENT", "1")
+	if joined := strings.Join(forgeRouteEnv(root), "\n"); !strings.Contains(joined, "SSH_AUTH_SOCK="+sock) {
+		t.Fatalf("second switch on but socket not forwarded: %q", joined)
+	}
+}
+
+func TestOwnedByCurrentUser(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uid ownership is unix only")
+	}
+	info, err := os.Stat(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ownedByCurrentUser(info) {
+		t.Fatal("a directory this process just created is not reported as owned by it")
+	}
+	root, err := os.Stat("/")
+	if err != nil {
+		t.Skip(err)
+	}
+	if os.Getuid() != 0 && ownedByCurrentUser(root) {
+		t.Fatal("/ is reported as owned by a non-root current user")
+	}
 }
