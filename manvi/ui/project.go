@@ -183,6 +183,28 @@ func Project(e session.Event) []Event {
 		base.Degraded = []string{"empty response from the provider"}
 		return []Event{base}
 
+	case session.StreamRetried:
+		var data session.StreamRetryData
+		if err := json.Unmarshal(e.Data, &data); err != nil {
+			return []Event{decodeFailure(e, err)}
+		}
+		// Degraded and visible live: partial AssistantChunk text from the failed
+		// attempt was already streamed to the terminal, so the notice tells the
+		// operator that partial output was discarded before the replacement
+		// attempt begins.
+		base.Kind = KindNotice
+		if data.Reason != "" {
+			base.Text = fmt.Sprintf(
+				"stream interrupted on step %d (%s) — discarded partial output; retrying (%d of %d)",
+				data.Step, data.Reason, data.Attempt, data.Of)
+		} else {
+			base.Text = fmt.Sprintf(
+				"stream interrupted on step %d — discarded partial output; retrying (%d of %d)",
+				data.Step, data.Attempt, data.Of)
+		}
+		base.Degraded = []string{"mid-stream failure from the provider"}
+		return []Event{base}
+
 	case session.ProvenanceDropped:
 		var data session.DropData
 		if err := json.Unmarshal(e.Data, &data); err != nil {

@@ -507,3 +507,34 @@ func TestProjectSuppressesHarnessAssistantPlaceholders(t *testing.T) {
 		t.Fatalf("corrupt AssistantMessage projected to %#v, want single KindError", got)
 	}
 }
+
+func TestProjectStreamRetriedNotice(t *testing.T) {
+	ev := record(t, session.StreamRetried, session.StreamRetryData{
+		Step:        2,
+		Attempt:     1,
+		Of:          2,
+		TurnAttempt: 1,
+		TurnOf:      4,
+		Reason:      "stream stalled between tokens after 2m0s",
+		DelayMS:     500,
+	})
+	got := Project(ev)
+	if len(got) != 1 {
+		t.Fatalf("got %d events, want 1 (%#v)", len(got), got)
+	}
+	if got[0].Kind != KindNotice {
+		t.Fatalf("Kind = %q, want %q", got[0].Kind, KindNotice)
+	}
+	if !strings.Contains(got[0].Text, "discarded partial output") || !strings.Contains(got[0].Text, "1 of 2") {
+		t.Errorf("unexpected notice text: %q", got[0].Text)
+	}
+	if len(got[0].Degraded) == 0 || !got[0].Qualified() {
+		t.Errorf("stream retry notice should be marked degraded: %#v", got[0])
+	}
+
+	bad := session.Event{Seq: 3, Type: session.StreamRetried, Data: json.RawMessage(`{"step":`)}
+	if got := Project(bad); len(got) != 1 || got[0].Kind != KindError {
+		t.Fatalf("corrupt StreamRetried projected to %#v, want single KindError", got)
+	}
+}
+

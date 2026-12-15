@@ -118,6 +118,14 @@ const (
 	// turn that quietly re-requested its way past four of them is a turn whose
 	// cost and latency need an explanation.
 	NullResponseRetried Type = "llm/null_response_retried"
+	// StreamRetried records a mid-stream provider failure (such as a truncated
+	// stream or stall timeout) that the loop retried on the same step,
+	// discarding any partial chunks already streamed from the failed attempt.
+	//
+	// It is durable so live UI projectors and audit trails clearly separate
+	// discarded partial output from the replacement attempt and explain the
+	// extra latency and partial usage recorded on the step.
+	StreamRetried Type = "llm/stream_retried"
 	// VerifyReport records what the harness's own end-of-turn check found, and
 	// is the only durable trace of it.
 	//
@@ -176,6 +184,17 @@ type (
 		Step    int `json:"step"`
 		Attempt int `json:"attempt"`
 		Of      int `json:"of"`
+	}
+	// StreamRetryData records one retried mid-stream failure and the retry
+	// budget state at the time of the retry.
+	StreamRetryData struct {
+		Step        int    `json:"step"`
+		Attempt     int    `json:"attempt"`
+		Of          int    `json:"of"`
+		TurnAttempt int    `json:"turn_attempt"`
+		TurnOf      int    `json:"turn_of"`
+		Reason      string `json:"reason"`
+		DelayMS     int64  `json:"delay_ms,omitempty"`
 	}
 	// VerifyReportData is one end-of-turn check, as it was decided.
 	//
