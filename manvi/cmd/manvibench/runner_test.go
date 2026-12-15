@@ -249,3 +249,31 @@ func TestLocalResidencyRefusesConflictingModel(t *testing.T) {
 		t.Fatalf("expected share-gpu=true to allow 1 peer model, got: %v", err)
 	}
 }
+
+func TestNormalizeRetrievalArmAndPromptGuidance(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want string
+		sub  string
+	}{
+		{"", RetrievalArmDefault, ""},
+		{"grep", RetrievalArmGrep, "Retrieval arm (grep)"},
+		{"ASK", RetrievalArmAsk, "Retrieval arm (ask)"},
+		{" context_pack ", RetrievalArmContextPack, "devmap_context_pack"},
+	} {
+		got, err := NormalizeRetrievalArm(tc.in)
+		if err != nil {
+			t.Fatalf("NormalizeRetrievalArm(%q) unexpected error: %v", tc.in, err)
+		}
+		if got != tc.want {
+			t.Fatalf("NormalizeRetrievalArm(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+		prompt := buildBenchSystemPrompt(Task{}, "/tmp/ws", got)
+		if tc.sub != "" && !strings.Contains(prompt, tc.sub) {
+			t.Fatalf("prompt for arm %q missing %q: %s", got, tc.sub, prompt)
+		}
+	}
+	if _, err := NormalizeRetrievalArm("vector_db"); err == nil {
+		t.Fatal("expected NormalizeRetrievalArm to reject unknown arm")
+	}
+}

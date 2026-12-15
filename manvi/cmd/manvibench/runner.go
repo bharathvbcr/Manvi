@@ -19,6 +19,25 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/session"
 )
 
+// Retrieval arm constants for paired DevMap retrieval experiments.
+const (
+	RetrievalArmDefault     = ""
+	RetrievalArmGrep        = "grep"
+	RetrievalArmAsk         = "ask"
+	RetrievalArmContextPack = "context_pack"
+)
+
+// NormalizeRetrievalArm validates and normalizes a --retrieval-arm value.
+func NormalizeRetrievalArm(raw string) (string, error) {
+	arm := strings.ToLower(strings.TrimSpace(raw))
+	switch arm {
+	case RetrievalArmDefault, RetrievalArmGrep, RetrievalArmAsk, RetrievalArmContextPack:
+		return arm, nil
+	default:
+		return "", fmt.Errorf("invalid --retrieval-arm %q (expected grep, ask, or context_pack)", raw)
+	}
+}
+
 // RunnerConfig controls a manvibench sweep over bench/tasks/.
 type RunnerConfig struct {
 	BenchRoot        string
@@ -36,6 +55,7 @@ type RunnerConfig struct {
 	Timeout          time.Duration
 	Effort           string
 	EffortCeiling    string
+	RetrievalArm     string
 	CoreToolsOnly    bool
 	Force            bool
 	ShareGPU         bool
@@ -89,6 +109,28 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 	if cfg.WorkDir == "" {
 		cfg.WorkDir = filepath.Join(cfg.BenchRoot, ".manvibench-work")
 	}
+
+	retrievalArm, err := NormalizeRetrievalArm(cfg.RetrievalArm)
+	if err != nil {
+		return RunResult{}, err
+	}
+	cfg.RetrievalArm = retrievalArm
+
+	// Gate experimental devmap_context_pack explicitly for the context_pack arm
+	// and keep it disabled for paired baseline arms (grep, ask).
+	prevExp, hadExp := os.LookupEnv("DEVMAP_EXP_CONTEXT_PACK")
+	if retrievalArm == RetrievalArmContextPack {
+		_ = os.Setenv("DEVMAP_EXP_CONTEXT_PACK", "1")
+	} else if retrievalArm == RetrievalArmGrep || retrievalArm == RetrievalArmAsk {
+		_ = os.Unsetenv("DEVMAP_EXP_CONTEXT_PACK")
+	}
+	defer func() {
+		if hadExp {
+			_ = os.Setenv("DEVMAP_EXP_CONTEXT_PACK", prevExp)
+		} else {
+			_ = os.Unsetenv("DEVMAP_EXP_CONTEXT_PACK")
+		}
+	}()
 
 	allowUncontained := IsUncontainedOptOut(cfg.AllowUncontained)
 	if !allowUncontained {
@@ -174,6 +216,7 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		"core_tools_only": cfg.CoreToolsOnly,
 		"effort":          cfg.Effort,
 		"effort_ceiling":  cfg.EffortCeiling,
+		"retrieval_arm":   cfg.RetrievalArm,
 	}
 	hostNode, _ := os.Hostname()
 	protocol := map[string]any{
@@ -318,7 +361,7 @@ func runOneEpisode(
 	busStats := &BusTelemetry{}
 	subMeter := &SubAgentMeter{}
 	sessionID := fmt.Sprintf("manvibench-%s-rep%d-%d", task.Meta.Name, rep, time.Now().UnixNano())
-	systemPrompt := buildBenchSystemPrompt(task, sandboxDir)
+	systemPrompt := buildBenchSystemPrompt(task, sandboxDir, cfg.RetrievalArm)
 
 	loop, err := harnessrun.NewTurnLoop(harnessrun.TurnFace{
 		MaxSteps: maxSteps,
@@ -414,11 +457,19 @@ func runOneEpisode(
 	}, nil
 }
 
-func buildBenchSystemPrompt(task Task, sandboxDir string) string {
+func buildBenchSystemPrompt(task Task, sandboxDir, retrievalArm string) string {
 	var b strings.Builder
 	b.WriteString("You are Manvi, an autonomous software engineering agent.\n")
 	b.WriteString("Solve the coding task inside the workspace directory using the provided tools.\n")
 	b.WriteString("Do not modify protected test files. Run the provided tests to verify your fix before finishing.\n")
+	switch retrievalArm {
+	case RetrievalArmGrep:
+		b.WriteString("Retrieval arm (grep): locate relevant files using standard text search/grep and file reads; do not invoke devmap ask or devmap context-pack.\n")
+	case RetrievalArmAsk:
+		b.WriteString("Retrieval arm (ask): prefer devmap_ask / `devmap ask` for initial code discovery before reading full files.\n")
+	case RetrievalArmContextPack:
+		b.WriteString("Retrieval arm (context_pack): prefer devmap_context_pack / `devmap context-pack` (with DEVMAP_EXP_CONTEXT_PACK=1) to obtain bounded focal bodies and neighbor skeletons in one call.\n")
+	}
 	fmt.Fprintf(&b, "Workspace: %s\n", sandboxDir)
 	if len(task.Meta.Protect) > 0 {
 		fmt.Fprintf(&b, "Protected files (do not modify): %s\n", strings.Join(task.Meta.Protect, ", "))

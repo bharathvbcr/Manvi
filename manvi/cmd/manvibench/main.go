@@ -44,6 +44,7 @@ func runCLI(args []string) error {
 		timeout          time.Duration
 		effort           string
 		effortCeiling    string
+		retrievalArm     string
 		coreToolsOnly    bool
 		force            bool
 		shareGPU         bool
@@ -66,6 +67,7 @@ func runCLI(args []string) error {
 	fs.DurationVar(&timeout, "timeout", 10*time.Minute, "Wall-clock timeout per episode")
 	fs.StringVar(&effort, "effort", "", "Initial reasoning effort tier")
 	fs.StringVar(&effortCeiling, "effort-ceiling", "", "Maximum reasoning effort escalation ceiling")
+	fs.StringVar(&retrievalArm, "retrieval-arm", "", "Paired retrieval benchmark arm (grep, ask, context_pack)")
 	fs.BoolVar(&coreToolsOnly, "core-tools-only", false, "Restrict offered tools to the core subset")
 	fs.BoolVar(&force, "force", false, "Re-run episodes even if {task}.rep{n}.json already exists")
 	fs.BoolVar(&shareGPU, "share-gpu", false, "Allow one peer local model to remain resident on GPU")
@@ -120,6 +122,7 @@ func runCLI(args []string) error {
 		Timeout:          timeout,
 		Effort:           effort,
 		EffortCeiling:    effortCeiling,
+		RetrievalArm:     retrievalArm,
 		CoreToolsOnly:    coreToolsOnly,
 		Force:            force,
 		ShareGPU:         shareGPU,
