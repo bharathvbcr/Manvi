@@ -257,7 +257,7 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 	if cfg.Seed != nil {
 		seedBase = *cfg.Seed
 	}
-	if providerName == "replay" {
+	if useReplayDir {
 		// Deterministic offline replay is host-OS independent; record the client
 		// platform as provenance so Linux and macOS CI runners share one baseline.
 		protocol["env_api_provider"] = "replay"
