@@ -1,0 +1,8 @@
+{
+  "name": "py_rate_limiter",
+  "kind": "python",
+  "hidden": "hidden_test.py",
+  "protect": ["test_limiter.py"],
+  "timeout": 60,
+  "blurb": "multi-file Python token-bucket rate limiter with refill clamping, burst isolation, and clock-skew handling"
+}

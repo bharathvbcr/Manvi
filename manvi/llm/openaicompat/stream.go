@@ -49,8 +49,11 @@ type stream struct {
 	// repaired records that a tool call's arguments were rewritten to make them
 	// valid JSON, so the settled response can say so. See sanitizeJSONArguments.
 	repaired bool
-	done     bool
-	failure  error
+	// responseFormatDropped records that the server rejected the request's
+	// response_format and the request was sent again without it.
+	responseFormatDropped bool
+	done                  bool
+	failure               error
 	// fallbackFormat names the shape a tool call had to be recovered from,
 	// when the server did not parse it. Empty is the healthy case.
 	fallbackFormat FallbackFormat
@@ -590,6 +593,7 @@ func (s *stream) Response() (llm.Response, error) {
 			ReasoningReclassified: s.filter.prefillSuspected,
 			PrefillDisproved:      s.filter.prefillDisproved,
 			DuplicateIDsRefused:   duplicateIDsRefused,
+			ResponseFormatDropped: s.responseFormatDropped,
 		},
 	}
 	return *s.settled, nil

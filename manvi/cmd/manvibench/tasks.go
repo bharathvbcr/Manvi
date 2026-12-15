@@ -1,33 +1,150 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
+
+	"github.com/bharathvbcr/Manvi/manvi/childenv"
 )
 
-// TaskMeta is the JSON schema of bench/tasks/<name>/task.json.
-type TaskMeta struct {
-	Name     string   `json:"name"`
-	Kind     string   `json:"kind"`
-	Hidden   string   `json:"hidden"`
-	Protect  []string `json:"protect"`
-	Timeout  int      `json:"timeout"`
-	Blurb    string   `json:"blurb"`
-	AllowNew []string `json:"allow_new"`
+// RepoSpec pins a public git repository by URL and commit SHA for reproducible
+// benchmark episodes.
+type RepoSpec struct {
+	URL    string `json:"url"`
+	Commit string `json:"commit"`
+	Subdir string `json:"subdir,omitempty"`
 }
 
-// Task is one coding benchmark task loaded from bench/tasks/<name>/.
+// TaskMeta is the JSON schema of bench/tasks/<name>/task.json or an entry in a
+// public-repo task manifest.
+type TaskMeta struct {
+	Name          string    `json:"name"`
+	Kind          string    `json:"kind"`
+	Hidden        string    `json:"hidden"`
+	Protect       []string  `json:"protect"`
+	Timeout       int       `json:"timeout"`
+	Blurb         string    `json:"blurb"`
+	AllowNew      []string  `json:"allow_new"`
+	Repo          *RepoSpec `json:"repo,omitempty"`
+	VerifyCommand []string  `json:"verify_command,omitempty"`
+	Prompt        string    `json:"prompt,omitempty"`
+	// Language and RegressionCommands describe multi-language fixtures:
+	// mh.bench verify runs each regression command after the hidden test.
+	Language           string   `json:"language,omitempty"`
+	RegressionCommands []string `json:"regression_commands,omitempty"`
+}
+
+// TaskManifest is the JSON schema for a standalone public-repo task manifest
+// passed via --manifest.
+type TaskManifest struct {
+	Tasks []TaskMeta `json:"tasks"`
+}
+
+// Task is one coding benchmark task loaded from bench/tasks/<name>/ or a
+// public-repo manifest.
 type Task struct {
 	Meta        TaskMeta
 	Dir         string
 	SetupDir    string
 	Instruction string
+}
+
+// IsRepoTask reports whether this task materializes from a pinned git
+// repository rather than a local setup/ directory.
+func (t Task) IsRepoTask() bool {
+	return t.Meta.Repo != nil && strings.TrimSpace(t.Meta.Repo.URL) != ""
+}
+
+// LoadTasksFromManifest loads pinned public-repo (or local) tasks from a JSON
+// manifest file, optionally filtered by task name.
+func LoadTasksFromManifest(manifestPath string, names []string) ([]Task, error) {
+	absManifest, err := filepath.Abs(manifestPath)
+	if err != nil {
+		return nil, fmt.Errorf("resolve manifest %q: %w", manifestPath, err)
+	}
+	raw, err := os.ReadFile(absManifest)
+	if err != nil {
+		return nil, fmt.Errorf("read manifest %q: %w", absManifest, err)
+	}
+	var manifest TaskManifest
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		// Also accept a bare JSON array of TaskMeta for convenience.
+		var list []TaskMeta
+		if listErr := json.Unmarshal(raw, &list); listErr != nil {
+			return nil, fmt.Errorf("parse manifest %q: %w", absManifest, err)
+		}
+		manifest.Tasks = list
+	}
+
+	want := map[string]bool{}
+	for _, n := range names {
+		if trimmed := strings.TrimSpace(n); trimmed != "" {
+			want[trimmed] = true
+		}
+	}
+
+	manifestDir := filepath.Dir(absManifest)
+	var tasks []Task
+	found := map[string]bool{}
+	for i, meta := range manifest.Tasks {
+		if strings.TrimSpace(meta.Name) == "" {
+			return nil, fmt.Errorf("manifest %s: task[%d] missing name", absManifest, i)
+		}
+		if len(want) > 0 && !want[meta.Name] {
+			continue
+		}
+		if meta.Timeout <= 0 {
+			meta.Timeout = 120
+		}
+		if meta.Repo != nil {
+			if err := validateRepoSpec(meta.Name, meta.Repo); err != nil {
+				return nil, err
+			}
+		} else {
+			return nil, fmt.Errorf("manifest %s: task %q missing repo specification", absManifest, meta.Name)
+		}
+		instruction := strings.TrimSpace(meta.Prompt)
+		if instruction == "" {
+			return nil, fmt.Errorf("manifest %s: task %q missing prompt", absManifest, meta.Name)
+		}
+		if len(meta.VerifyCommand) == 0 {
+			return nil, fmt.Errorf("manifest %s: task %q missing verify_command", absManifest, meta.Name)
+		}
+		tasks = append(tasks, Task{
+			Meta:        meta,
+			Dir:         manifestDir,
+			Instruction: instruction,
+		})
+		found[meta.Name] = true
+	}
+
+	sort.Slice(tasks, func(i, j int) bool {
+		return tasks[i].Meta.Name < tasks[j].Meta.Name
+	})
+
+	if len(want) > 0 {
+		var missing []string
+		for name := range want {
+			if !found[name] {
+				missing = append(missing, name)
+			}
+		}
+		if len(missing) > 0 {
+			sort.Strings(missing)
+			return nil, fmt.Errorf("no such task(s) in manifest: %s", strings.Join(missing, ", "))
+		}
+	}
+	return tasks, nil
 }
 
 // LoadTasks loads all tasks (or the requested subset) from tasksDir in sorted
@@ -108,10 +225,22 @@ func loadOneTask(dir string) (Task, error) {
 	if meta.Timeout <= 0 {
 		meta.Timeout = 120
 	}
-	taskMD, err := os.ReadFile(filepath.Join(dir, "TASK.md"))
-	if err != nil {
+
+	var instruction string
+	if taskMD, err := os.ReadFile(filepath.Join(dir, "TASK.md")); err == nil {
+		instruction = strings.TrimSpace(string(taskMD))
+	} else if strings.TrimSpace(meta.Prompt) != "" {
+		instruction = strings.TrimSpace(meta.Prompt)
+	} else {
 		return Task{}, fmt.Errorf("read %s/TASK.md: %w", dir, err)
 	}
+
+	if meta.Repo != nil {
+		// A repo task clones over the network; it is accepted only from an
+		// explicit --manifest, never picked up from a tasks directory.
+		return Task{}, fmt.Errorf("task %s: %s/task.json declares a repo; repository tasks load only from --manifest", meta.Name, dir)
+	}
+
 	setupDir := filepath.Join(dir, "setup")
 	info, err := os.Stat(setupDir)
 	if err != nil || !info.IsDir() {
@@ -121,19 +250,155 @@ func loadOneTask(dir string) (Task, error) {
 		Meta:        meta,
 		Dir:         dir,
 		SetupDir:    setupDir,
-		Instruction: strings.TrimSpace(string(taskMD)),
+		Instruction: instruction,
 	}, nil
 }
 
-// Materialise replaces dest with a pristine copy of the task's setup/ tree.
+// Materialise replaces dest with a pristine copy of the task's setup/ tree or
+// a clean checkout of its pinned git repository.
 func (t Task) Materialise(dest string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	return t.MaterialiseContext(ctx, dest)
+}
+
+// MaterialiseContext replaces dest with a pristine sandbox for this task,
+// respecting ctx cancellation during git clone/checkout.
+func (t Task) MaterialiseContext(ctx context.Context, dest string) error {
 	if err := os.RemoveAll(dest); err != nil {
 		return fmt.Errorf("clean sandbox %s: %w", dest, err)
+	}
+	if t.IsRepoTask() {
+		return materializeGitRepo(ctx, t.Meta.Name, t.Meta.Repo, dest)
 	}
 	if err := os.MkdirAll(dest, 0o755); err != nil {
 		return fmt.Errorf("create sandbox %s: %w", dest, err)
 	}
 	return copyTree(t.SetupDir, dest)
+}
+
+func validateRepoSpec(taskName string, repo *RepoSpec) error {
+	if repo == nil {
+		return fmt.Errorf("task %s: nil repo spec", taskName)
+	}
+	url := strings.TrimSpace(repo.URL)
+	commit := strings.TrimSpace(repo.Commit)
+	if url == "" {
+		return fmt.Errorf("task %s: repo.url is required", taskName)
+	}
+	if strings.HasPrefix(url, "-") {
+		return fmt.Errorf("task %s: repo.url must not start with '-'", taskName)
+	}
+	if commit == "" {
+		return fmt.Errorf("task %s: repo.commit is required", taskName)
+	}
+	if strings.HasPrefix(commit, "-") || !isValidCommitRef(commit) {
+		return fmt.Errorf("task %s: invalid pinned repo.commit %q (must be a full 40- or 64-character hex commit SHA)", taskName, commit)
+	}
+	if repo.Subdir != "" {
+		cleaned := filepath.Clean(repo.Subdir)
+		if filepath.IsAbs(cleaned) || cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
+			return fmt.Errorf("task %s: repo.subdir %q escapes repository root", taskName, repo.Subdir)
+		}
+	}
+	return nil
+}
+
+// isValidCommitRef accepts only a full SHA-1 (40) or SHA-256 (64) object
+// name: an abbreviation can become ambiguous, so it does not pin a commit.
+func isValidCommitRef(s string) bool {
+	if len(s) != 40 && len(s) != 64 {
+		return false
+	}
+	for _, r := range s {
+		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func materializeGitRepo(ctx context.Context, taskName string, repo *RepoSpec, dest string) error {
+	if err := validateRepoSpec(taskName, repo); err != nil {
+		return err
+	}
+	parent := filepath.Dir(dest)
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		return fmt.Errorf("create sandbox parent %s: %w", parent, err)
+	}
+
+	url := strings.TrimSpace(repo.URL)
+	commit := strings.TrimSpace(repo.Commit)
+
+	if err := runGit(ctx, "", "clone", "--no-checkout", "--", url, dest); err != nil {
+		return fmt.Errorf("task %s: git clone %s: %w", taskName, url, err)
+	}
+	// If the pinned commit is not already present locally (e.g. non-default ref),
+	// fetch it explicitly by SHA.
+	if err := runGit(ctx, dest, "cat-file", "-e", commit+"^{commit}"); err != nil {
+		if fetchErr := runGit(ctx, dest, "fetch", "--depth=1", "origin", commit); fetchErr != nil {
+			return fmt.Errorf("task %s: git fetch %s: %w", taskName, commit, fetchErr)
+		}
+	}
+	if err := runGit(ctx, dest, "checkout", "--detach", commit); err != nil {
+		return fmt.Errorf("task %s: git checkout %s: %w", taskName, commit, err)
+	}
+	head, err := gitOutput(ctx, dest, "rev-parse", "HEAD")
+	if err != nil {
+		return fmt.Errorf("task %s: git rev-parse HEAD: %w", taskName, err)
+	}
+	if !strings.EqualFold(head, commit) {
+		return fmt.Errorf("task %s: checked-out commit %s is not the pinned repo.commit %s", taskName, head, commit)
+	}
+	// Strip the remote so the sandbox cannot push or leak host remote paths.
+	_ = runGit(ctx, dest, "remote", "remove", "origin")
+
+	if repo.Subdir != "" {
+		sub := filepath.Join(dest, filepath.Clean(repo.Subdir))
+		info, err := os.Stat(sub)
+		if err != nil || !info.IsDir() {
+			return fmt.Errorf("task %s: repo.subdir %q does not exist at commit %s", taskName, repo.Subdir, commit)
+		}
+	}
+	return nil
+}
+
+// gitOutput runs git like runGit and returns its trimmed stdout.
+func gitOutput(ctx context.Context, dir string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, "git", args...) //nolint:gosec // fixed git subcommands; no operator input in args
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	cmd.Env = childenv.Git("GIT_TERMINAL_PROMPT=0")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		if detail := strings.TrimSpace(stderr.String()); detail != "" {
+			return "", fmt.Errorf("%w: %s", err, detail)
+		}
+		return "", err
+	}
+	return strings.TrimSpace(stdout.String()), nil
+}
+
+func runGit(ctx context.Context, dir string, args ...string) error {
+	cmd := exec.CommandContext(ctx, "git", args...) //nolint:gosec // git args are validated and use -- separator
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	cmd.Env = childenv.Git("GIT_TERMINAL_PROMPT=0")
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	if err := cmd.Run(); err != nil {
+		detail := strings.TrimSpace(out.String())
+		if detail != "" {
+			return fmt.Errorf("%w: %s", err, detail)
+		}
+		return err
+	}
+	return nil
 }
 
 func copyTree(src, dst string) error {

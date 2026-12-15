@@ -129,6 +129,7 @@ func TestPRReviewWithConfiguredAnthropicProvider(t *testing.T) {
 			NewProvider: func(_ context.Context) (llm.Provider, string, error) {
 				return adapter, "claude-sonnet-5-5", nil
 			},
+			AllowBuiltinRedaction: true,
 		},
 		noGateRigor: true,
 	}
@@ -140,6 +141,7 @@ func TestPRReviewWithConfiguredAnthropicProvider(t *testing.T) {
 		BudgetEnvelope: PRReviewBudgetEnvelope{
 			MaxSpendNanoUSD: 5_000_000_000, // $5.00 ceiling covers default output allowance reservation
 		},
+		EgressConsent: &PRReviewEgressConsent{Approved: true},
 	}
 	raw, err := json.Marshal(params)
 	if err != nil {
@@ -172,8 +174,8 @@ func TestPRReviewWithConfiguredAnthropicProvider(t *testing.T) {
 	if res.Attestation == nil || res.PRGate == nil {
 		t.Fatalf("expected attestation and pr_gate to be populated")
 	}
-	if err := VerifyPRReviewAttestation(*res.Attestation, res.ReviewRecord.Signature, *res.PRGate, ed25519.PublicKey(pub)); err != nil {
-		t.Fatalf("VerifyPRReviewAttestation failed: %v", err)
+	if err := VerifyPRReviewAttestationWithOptions(*res.Attestation, res.ReviewRecord.Signature, *res.PRGate, ed25519.PublicKey(pub), PRReviewAttestationVerifyOptions{AllowEphemeralKey: true}); err != nil {
+		t.Fatalf("VerifyPRReviewAttestationWithOptions failed: %v", err)
 	}
 	seenModels := seen()
 	if len(seenModels) != 2 {
@@ -243,8 +245,8 @@ func TestPRReviewWithConfiguredLocalLoopbackProvider(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := VerifyPRReviewAttestation(*res.Attestation, res.ReviewRecord.Signature, *res.PRGate, ed25519.PublicKey(pub)); err != nil {
-		t.Fatalf("VerifyPRReviewAttestation failed: %v", err)
+	if err := VerifyPRReviewAttestationWithOptions(*res.Attestation, res.ReviewRecord.Signature, *res.PRGate, ed25519.PublicKey(pub), PRReviewAttestationVerifyOptions{AllowEphemeralKey: true}); err != nil {
+		t.Fatalf("VerifyPRReviewAttestationWithOptions failed: %v", err)
 	}
 }
 
@@ -299,6 +301,7 @@ func prReviewTestParams(t *testing.T, maxSpend int64) json.RawMessage {
 		BaseSHA:        baseSHA,
 		HeadSHA:        head1SHA,
 		BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: maxSpend},
+		EgressConsent:  &PRReviewEgressConsent{Approved: true},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -403,9 +406,12 @@ func TestPRReviewKeepsTheOuterBudgetAuthority(t *testing.T) {
 		t.Fatal(err)
 	}
 	outer := &recordingAuthorizer{Authorizer: outerLedger}
-	mod := &PRReviewModule{Deps: PRReviewDeps{NewProvider: func(context.Context) (llm.Provider, string, error) {
-		return &budget.Provider{Inner: adapter, Authorizer: outer}, "claude-sonnet-5-5", nil
-	}}, noGateRigor: true}
+	mod := &PRReviewModule{Deps: PRReviewDeps{
+		NewProvider: func(context.Context) (llm.Provider, string, error) {
+			return &budget.Provider{Inner: adapter, Authorizer: outer}, "claude-sonnet-5-5", nil
+		},
+		AllowBuiltinRedaction: true,
+	}, noGateRigor: true}
 	out, rpcErr := mod.handleReviewPR(t.Context(), prReviewTestParams(t, 5_000_000_000))
 	if rpcErr != nil {
 		t.Fatalf("handleReviewPR: %+v", rpcErr)
@@ -429,9 +435,12 @@ func TestPRReviewKeepsTheOuterBudgetAuthority(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mod = &PRReviewModule{Deps: PRReviewDeps{NewProvider: func(context.Context) (llm.Provider, string, error) {
-		return &budget.Provider{Inner: adapter, Ledger: refusing}, "claude-sonnet-5-5", nil
-	}}, noGateRigor: true}
+	mod = &PRReviewModule{Deps: PRReviewDeps{
+		NewProvider: func(context.Context) (llm.Provider, string, error) {
+			return &budget.Provider{Inner: adapter, Ledger: refusing}, "claude-sonnet-5-5", nil
+		},
+		AllowBuiltinRedaction: true,
+	}, noGateRigor: true}
 	out, rpcErr = mod.handleReviewPR(t.Context(), prReviewTestParams(t, 5_000_000_000))
 	if rpcErr == nil && out.(PRReviewResult).OK {
 		t.Fatal("a review ran to OK under an outer authority with a 1 nano-USD ceiling")

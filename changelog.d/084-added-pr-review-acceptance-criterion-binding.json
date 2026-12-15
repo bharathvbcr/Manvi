@@ -1,0 +1,9 @@
+{
+  "kind": "added",
+  "consumers": [
+    "serve",
+    "waylode"
+  ],
+  "summary": "`work.review.pr` accepts optional `acceptance_criterion_id`, `criterion_sha256` and `subject_hash`, so a review can discharge a DevCouncil acceptance criterion (`llm_review`) instead of always recording the fixed `pr-multi-persona-review` criterion and a head-commit subject. The criterion id and its digest are accepted only together. A caller-named `subject_hash` is never signed unchecked: the checkout must be at `head_sha` with no tracked edit, and DevCouncil's `verify.WorkingTreeSubject` for it must equal the value sent, or the review is refused with `E_BAD_REQUEST` before any provider call (also when the subject cannot be computed, for example in a sparse checkout). The signed attestation gains `acceptance_criterion_id`, `criterion_sha256` and `subject_hash` beside `head_sha`, and `ok` stays false whenever the isolation probe did not pass. Omitting all three fields keeps the previous record exactly. Protocol stays 1; the schema change is additive. Security impact: no access is widened; the change narrows what a caller can get signed. DevCouncil #546 retires the DevCouncil-side shim that this replaces.",
+  "pr": 514
+}

@@ -111,3 +111,87 @@ func TestPRWithholdSecretSectionsJudgesEveryHeaderName(t *testing.T) {
 		}
 	}
 }
+
+// Caller-supplied DevMapSlices matching DevCouncil's secret-path rules (.env,
+// id_rsa, *.pem, ...) must be dropped before reaching any reviewer prompt and
+// named in FilesOmitted under secret_path, even when those files are not part
+// of the git diff.
+func TestPRReviewDevMapSlicesWithholdSecretPaths(t *testing.T) {
+	root, base, head1, _ := makeTestGitRepo(t)
+	slicesIn := []PRDevMapSlice{
+		{
+			Path:            "a.go",
+			ImpactedSymbols: []string{"A"},
+			Snippet:         "func A() int { return 10 }",
+		},
+		{
+			Path:            ".env",
+			ImpactedSymbols: []string{"DOTENV_SYMBOL"},
+			Snippet:         "DB_PASSWORD=UNIQUE-SLICE-DOTENV-SECRET",
+		},
+		{
+			Path:            "deploy/id_rsa",
+			ImpactedSymbols: []string{"SSH_KEY_SYMBOL"},
+			Snippet:         "UNIQUE-SLICE-ID-RSA-SECRET",
+		},
+	}
+
+	scope, err := buildPRDiffScope(context.Background(), root, base, head1, "", slicesIn, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(scope.Slices) != 1 || scope.Slices[0].Path != "a.go" {
+		t.Fatalf("scope.Slices = %+v, want only a.go", scope.Slices)
+	}
+	withheld := map[string]bool{}
+	for _, o := range scope.FilesOmitted {
+		if o.Reason == PROmitSecretPath {
+			withheld[o.Path] = true
+		}
+	}
+	for _, p := range []string{".env", "deploy/id_rsa"} {
+		if !withheld[p] {
+			t.Errorf("%s not recorded in FilesOmitted as %q; got %+v", p, PROmitSecretPath, scope.FilesOmitted)
+		}
+	}
+
+	// End-to-end through handleReviewPR: no persona prompt may see the secret
+	// slice paths, symbols, or snippets, and FilesOmitted must report them.
+	mod, calls := reviewModuleWith(t, nil)
+	res := runReview(t, mod, PRReviewParams{
+		CheckoutPath: root,
+		BaseSHA:      base,
+		HeadSHA:      head1,
+		DevMapSlices: slicesIn,
+	})
+	if len(*calls) < 2 {
+		t.Fatalf("expected at least 2 reviewer calls, got %d", len(*calls))
+	}
+	for i, c := range *calls {
+		prompt := c.Messages[0].Content[0].Text
+		for _, leak := range []string{
+			"UNIQUE-SLICE-DOTENV-SECRET",
+			"UNIQUE-SLICE-ID-RSA-SECRET",
+			"DOTENV_SYMBOL",
+			"SSH_KEY_SYMBOL",
+		} {
+			if strings.Contains(prompt, leak) {
+				t.Errorf("reviewer %d prompt leaked secret-path DevMapSlice content %q", i, leak)
+			}
+		}
+		if !strings.Contains(prompt, "File: a.go") {
+			t.Errorf("reviewer %d prompt missing ordinary a.go DevMapSlice", i)
+		}
+	}
+	resWithheld := map[string]bool{}
+	for _, o := range res.FilesOmitted {
+		if o.Reason == PROmitSecretPath {
+			resWithheld[o.Path] = true
+		}
+	}
+	for _, p := range []string{".env", "deploy/id_rsa"} {
+		if !resWithheld[p] {
+			t.Errorf("result FilesOmitted missing %q with reason %q; got %+v", p, PROmitSecretPath, res.FilesOmitted)
+		}
+	}
+}

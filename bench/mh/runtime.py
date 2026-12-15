@@ -6,6 +6,7 @@ On GH200 (~96 GiB HBM) two models fit; `--share-gpu` allows exactly one
 peer so Qwen and Ornith can decode at the same time. A third model is
 still refused.
 """
+import ipaddress
 import json
 import os
 import platform
@@ -13,9 +14,23 @@ import re
 import subprocess
 import tempfile
 import time
+import urllib.parse
 import urllib.request
 
+from .telemetry import aggregate_tool_call_telemetry, tool_call_rates
+
 HOST = "http://127.0.0.1:11434"
+LOCAL_RUNTIMES = ("ollama", "vllm", "lm-studio")
+DEFAULT_LOCAL_BASE_URLS = {
+    "ollama": HOST,
+    "vllm": "http://127.0.0.1:8000/v1",
+    "lm-studio": "http://127.0.0.1:1234/v1",
+}
+WELL_KNOWN_LOCAL_ENDPOINTS = (
+    ("ollama", "http://127.0.0.1:11434/v1"),
+    ("vllm", "http://127.0.0.1:8000/v1"),
+    ("lm-studio", "http://127.0.0.1:1234/v1"),
+)
 # One peer besides `model`. Qwen 27B Q4 (~21 GiB resident) + Ornith 35B Q8
 # (~39 GiB weights) leaves HBM headroom; three would not.
 SHARE_GPU_MAX_PEERS = 1
@@ -101,7 +116,7 @@ def should_retry_starved(row, attempt):
     return attempt == 0 and should_rerun_episode(row)
 
 
-def serving_env(host=None, model=None):
+def serving_env(host=None, model=None, local_runtime=None, local_base_url=None):
     """Where this run is actually being served.
 
     Nothing in the summary recorded the machine, GPU or serving backend, so a
@@ -146,11 +161,13 @@ def serving_env(host=None, model=None):
         pass
     if env["gpu"] is None and (env["platform"] or "").startswith("Darwin"):
         env["gpu"] = f"apple-metal/{platform.machine()}"
-    try:
-        with urllib.request.urlopen((host or HOST) + "/api/version", timeout=5) as r:
-            env["ollama_version"] = json.loads(r.read()).get("version") or None
-    except Exception:
-        pass
+    if local_runtime in (None, "", "auto", "ollama"):
+        ollama_root = _native_root(local_base_url or host or HOST)
+        try:
+            with urllib.request.urlopen(ollama_root + "/api/version", timeout=5) as r:
+                env["ollama_version"] = json.loads(r.read()).get("version") or None
+        except Exception:
+            pass
     env["client_node"] = env["node"]
     return env
 
@@ -297,7 +314,9 @@ def cell_rows(outdir):
 
 def protocol_block(max_steps, max_wall, share_gpu, num_ctx, num_predict,
                    temperature, think, env=None, model=None, top_p=None,
-                   reasoning_effort=None, concurrency=None):
+                   reasoning_effort=None, concurrency=None,
+                   local_runtime=None, local_base_url=None,
+                   strict_tool_decoding=False):
     """The protocol stamp for one episode: intent plus the machine serving it.
 
     share_gpu is the value in force for THIS episode, not the flag as typed:
@@ -311,7 +330,9 @@ def protocol_block(max_steps, max_wall, share_gpu, num_ctx, num_predict,
     and a stamp written before this key existed also reads None, so adding
     them does not make two older cells look like they disagree.
     """
-    env = serving_env(model=model) if env is None else env
+    env = (serving_env(model=model, local_runtime=local_runtime,
+                       local_base_url=local_base_url)
+           if env is None else env)
     block = {"max_steps": int(max_steps), "max_wall": int(max_wall),
              "share_gpu": bool(share_gpu), "num_ctx": int(num_ctx),
              "num_predict": int(num_predict), "temperature": float(temperature),
@@ -324,7 +345,11 @@ def protocol_block(max_steps, max_wall, share_gpu, num_ctx, num_predict,
              # alone even when every other setting matches. share_gpu already
              # records the two-models case; this records the N-episodes-one-
              # model case, which is the shape that actually saves rent.
-             "concurrency": None if concurrency is None else int(concurrency)}
+             "concurrency": None if concurrency is None else int(concurrency),
+             "local_runtime": local_runtime,
+             "local_base_url": local_base_url,
+             "local_base_url_class": base_url_class(local_base_url),
+             "strict_tool_decoding": bool(strict_tool_decoding)}
     block.update({f"env_{k}": v for k, v in (env or {}).items()})
     return block
 
@@ -365,7 +390,10 @@ def protocol_identity(stamp):
     """
     if not isinstance(stamp, dict):
         return None
-    return {k: v for k, v in stamp.items() if k not in PROVENANCE_KEYS}
+    out = {k: v for k, v in stamp.items() if k not in PROVENANCE_KEYS}
+    if "strict_tool_decoding" in out:
+        out["strict_tool_decoding"] = bool(out["strict_tool_decoding"])
+    return out
 
 
 def protocol_diff(a, b):
@@ -378,7 +406,14 @@ def protocol_diff(a, b):
     if not isinstance(a, dict) or not isinstance(b, dict):
         return ["<unrecorded>"]
     keys = (set(a) | set(b)) - set(PROVENANCE_KEYS)
-    return [k for k in sorted(keys) if a.get(k) != b.get(k)]
+    diff = []
+    for k in sorted(keys):
+        if k == "strict_tool_decoding":
+            if bool(a.get(k)) != bool(b.get(k)):
+                diff.append(k)
+        elif a.get(k) != b.get(k):
+            diff.append(k)
+    return diff
 
 
 def _peek_protocol(path):
@@ -609,6 +644,8 @@ def build_summary(outdir, model, config, protocol=None, outcomes=None):
     tool_calls = sum(r.get("tool_calls", 0) or 0 for r in rows)
     tool_errors = sum(r.get("tool_errors", 0) or 0 for r in rows)
     infra_errors = sum(r.get("infra_errors", 0) or 0 for r in rows)
+    tc_tel = aggregate_tool_call_telemetry(rows)
+    tc_rates = tool_call_rates(tool_calls, tc_tel)
     summary = {
         "model": model,
         "config": cfg,
@@ -623,6 +660,10 @@ def build_summary(outdir, model, config, protocol=None, outcomes=None):
         "infra_errors": infra_errors,
         "tool_error_rate_per_episode": (tool_errors / n) if n else None,
         "tool_error_rate_per_call": (tool_errors / tool_calls) if tool_calls else None,
+        "tool_call_telemetry": tc_tel,
+        "malformed_rate_per_call": tc_rates["malformed_rate_per_call"],
+        "fallback_rate_per_call": tc_rates["fallback_rate_per_call"],
+        "repair_rate_per_call": tc_rates["repair_rate_per_call"],
         "seed_base": _unanimous_run_field(cell, "seed_base"),
         "repeat": _unanimous_run_field(cell, "repeat"),
         "rep_offset": _unanimous_run_field(cell, "rep_offset"),
@@ -867,14 +908,220 @@ def is_first_turn_failure(row):
             or is_starved_episode(row))
 
 
-def resident_models(host=HOST):
-    """Models currently loaded in memory. [] also means 'server unreachable'."""
+def base_url_class(url):
+    """'loopback' when url's host is localhost or in 127.0.0.0/8 or ::1,
+    'remote' for any other host (or one that cannot be parsed), None when no
+    url was given. Mirrors localBaseURLClass in manvi/cmd/manvibench."""
+    if url is None or not str(url).strip():
+        return None
     try:
-        with urllib.request.urlopen(host + "/api/ps", timeout=5) as r:
-            return [m.get("name") or m.get("model")
-                    for m in (json.loads(r.read()).get("models") or [])]
+        host = urllib.parse.urlsplit(str(url).strip()).hostname
+    except ValueError:
+        host = None
+    if not host:
+        return "remote"
+    if host.lower() == "localhost":
+        return "loopback"
+    try:
+        return "loopback" if ipaddress.ip_address(host).is_loopback else "remote"
+    except ValueError:
+        return "remote"
+
+
+def require_loopback_base_url(url, allow_remote=False):
+    """Refuse a non-loopback local server unless allow_remote.
+
+    ensure_sole_tenant and the residency probes ask the server what this
+    machine has loaded; pointed at another host they would vouch for the
+    wrong machine."""
+    if url and base_url_class(url) == "remote" and not allow_remote:
+        raise RuntimeError(
+            f"refusing non-loopback local server base URL {url!r}: the "
+            f"residency and sole-tenant checks assume a server on this machine "
+            f"(127.0.0.0/8, ::1, localhost); pass --allow-remote-base-url to "
+            f"run against it anyway")
+
+
+def _native_root(url):
+    """Strip trailing slash and /v1 suffix to reach a server's native API root."""
+    u = str(url or HOST).strip().rstrip("/")
+    if u.endswith("/v1"):
+        u = u[:-3].rstrip("/")
+    return u
+
+
+def _openai_models_url(url):
+    """Return the OpenAI-compatible /v1/models URL for a local server base URL."""
+    u = str(url or HOST).strip().rstrip("/")
+    if u.endswith("/v1"):
+        return u + "/models"
+    return u + "/v1/models"
+
+
+def _http_get_json(url, timeout=5):
+    """GET JSON from url, or return None on any network/HTTP/parse error."""
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as r:
+            raw = r.read(256 * 1024)
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else None
     except Exception:
+        return None
+
+
+def _lm_studio_loaded_models(payload):
+    """Extract loaded model IDs/keys from an LM Studio /api/v1/models response."""
+    items = payload.get("models")
+    if not isinstance(items, list):
+        items = payload.get("data")
+    if not isinstance(items, list):
         return []
+    out = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        mid = (item.get("id") or item.get("key") or "").strip()
+        if not mid:
+            continue
+        state = item.get("state")
+        if isinstance(state, str) and state.strip():
+            loaded = state.strip().lower() == "loaded"
+        elif "loaded_instances" in item and isinstance(item["loaded_instances"], list):
+            loaded = len(item["loaded_instances"]) > 0
+        else:
+            loaded = True
+        if loaded:
+            out.append(mid)
+    return out
+
+
+def _probe_local_endpoint(base_url, timeout=2.0):
+    """Identify a local server at base_url, or return None if unreachable."""
+    root = _native_root(base_url)
+    openai_data = _http_get_json(_openai_models_url(base_url), timeout=timeout)
+    models = []
+    is_vllm = False
+    if openai_data is not None and isinstance(openai_data.get("data"), list):
+        for entry in openai_data["data"]:
+            if not isinstance(entry, dict):
+                continue
+            mid = str(entry.get("id") or "").strip()
+            if mid:
+                models.append(mid)
+            if entry.get("max_model_len"):
+                is_vllm = True
+
+    if is_vllm:
+        return {"runtime": "vllm", "base_url": base_url, "version": None,
+                "models": models}
+
+    ver = _http_get_json(root + "/api/version", timeout=timeout)
+    if ver is not None and ver.get("version"):
+        return {"runtime": "ollama", "base_url": root,
+                "version": str(ver["version"]), "models": models}
+
+    lms = _http_get_json(root + "/api/v1/models", timeout=timeout)
+    if lms is not None:
+        lms_models = _lm_studio_loaded_models(lms)
+        return {"runtime": "lm-studio", "base_url": base_url, "version": None,
+                "models": lms_models or models}
+
+    if openai_data is not None and isinstance(openai_data.get("data"), list):
+        return {"runtime": "openai-compatible", "base_url": base_url,
+                "version": None, "models": models}
+
+    return None
+
+
+def resolve_local_endpoint(base_url=None, runtime="auto", model=None,
+                           endpoints=None, timeout=2.0):
+    """Resolve (runtime, base_url, version) for a local model run.
+
+    Matches manvi/llm/local/endpoints.go: an explicit --base-url is honored as
+    given; without one, well-known loopback endpoints are probed and multiple
+    responding servers raise a RuntimeError naming every discovered --base-url.
+    """
+    rt = (runtime or "auto").strip().lower()
+    if rt not in ("auto", "ollama", "vllm", "lm-studio"):
+        raise RuntimeError(
+            f"unsupported --runtime {runtime!r} "
+            f"(expected auto, ollama, vllm, or lm-studio)")
+
+    if base_url and str(base_url).strip():
+        clean_url = str(base_url).strip()
+        if rt != "auto":
+            return rt, clean_url, None
+        probed = _probe_local_endpoint(clean_url, timeout=timeout)
+        if probed is not None:
+            return probed["runtime"], clean_url, probed["version"]
+        inferred = "ollama" if ":11434" in clean_url else "openai-compatible"
+        return inferred, clean_url, None
+
+    if rt != "auto":
+        if endpoints is not None:
+            found = []
+            for cand_url in endpoints:
+                info = _probe_local_endpoint(cand_url, timeout=timeout)
+                if info is not None and info["runtime"] == rt:
+                    found.append(info)
+            if len(found) == 1:
+                return found[0]["runtime"], found[0]["base_url"], found[0]["version"]
+            if len(found) > 1:
+                urls = " or ".join(f"--base-url {s['base_url']}" for s in found)
+                raise RuntimeError(
+                    f"multiple {rt} servers are running; refusing to guess "
+                    f"-- pass one of: {urls}")
+        return rt, DEFAULT_LOCAL_BASE_URLS[rt], None
+
+    candidates = (list(endpoints) if endpoints is not None
+                  else [u for _, u in WELL_KNOWN_LOCAL_ENDPOINTS])
+    found = []
+    for cand_url in candidates:
+        info = _probe_local_endpoint(cand_url, timeout=timeout)
+        if info is not None:
+            found.append(info)
+
+    if len(found) == 0:
+        return "ollama", HOST, None
+    if len(found) == 1:
+        return found[0]["runtime"], found[0]["base_url"], found[0]["version"]
+
+    if model:
+        matched = [s for s in found if model in (s.get("models") or [])]
+        if len(matched) == 1:
+            return matched[0]["runtime"], matched[0]["base_url"], matched[0]["version"]
+
+    desc = ", ".join(f"{s['base_url']} ({s['runtime']})" for s in found)
+    flags = " or ".join(f"--base-url {s['base_url']}" for s in found)
+    raise RuntimeError(
+        f"multiple local servers are running ({desc}); refusing to guess "
+        f"-- pass one of: {flags}")
+
+
+def resident_models(host=HOST, runtime="ollama", base_url=None):
+    """Models currently loaded/served by the selected local runtime.
+
+    [] also means 'server unreachable'.
+    """
+    target = base_url or host
+    rt = (runtime or "ollama").strip().lower()
+    if rt == "ollama":
+        data = _http_get_json(_native_root(target) + "/api/ps", timeout=5)
+        if not data:
+            return []
+        return [m.get("name") or m.get("model")
+                for m in (data.get("models") or [])
+                if isinstance(m, dict) and (m.get("name") or m.get("model"))]
+    if rt == "lm-studio":
+        data = _http_get_json(_native_root(target) + "/api/v1/models", timeout=5)
+        if not data:
+            return []
+        return _lm_studio_loaded_models(data)
+    data = _http_get_json(_openai_models_url(target), timeout=5)
+    if not data or not isinstance(data.get("data"), list):
+        return []
+    return [str(m.get("id")).strip() for m in data["data"]
+            if isinstance(m, dict) and str(m.get("id") or "").strip()]
 
 
 def blocking_residents(model, resident, share_gpu=False):
@@ -885,13 +1132,15 @@ def blocking_residents(model, resident, share_gpu=False):
     return others[SHARE_GPU_MAX_PEERS:]
 
 
-def server_up(host=HOST):
-    try:
-        with urllib.request.urlopen(host + "/api/version", timeout=5) as r:
-            json.loads(r.read())
-        return True
-    except Exception:
-        return False
+def server_up(host=HOST, runtime="ollama", base_url=None):
+    target = base_url or host
+    rt = (runtime or "ollama").strip().lower()
+    if rt == "ollama":
+        return _http_get_json(_native_root(target) + "/api/version", timeout=5) is not None
+    if rt == "lm-studio":
+        return _http_get_json(_native_root(target) + "/api/v1/models", timeout=5) is not None
+    data = _http_get_json(_openai_models_url(target), timeout=5)
+    return data is not None and isinstance(data.get("data"), list)
 
 
 def unload_all(host=HOST, keep=None, settle_s=30):
@@ -1069,7 +1318,8 @@ def unstick_server(model, host=HOST, restart=True):
 
 
 def ensure_sole_tenant(model, host=HOST, evict=True, share_gpu=False,
-                       results_root=None, pid=None):
+                       results_root=None, pid=None, runtime="ollama",
+                       base_url=None):
     """Make `model` runnable, or raise.
 
     Distinguishes 'nothing else is loaded' from 'I could not tell', because a
@@ -1092,18 +1342,33 @@ def ensure_sole_tenant(model, host=HOST, evict=True, share_gpu=False,
                 f"Starting {model} would evict it mid-episode and score its "
                 f"cell as a 0-token failure. Run parallel cells of the SAME "
                 f"model, or wait for that runner to finish.")
-    if not server_up(host):
-        raise RuntimeError(f"ollama at {host} is not reachable; cannot confirm "
-                           f"that no other model is resident")
+    rt = (runtime or "ollama").strip().lower()
+    target = base_url or host
+    if not server_up(target, runtime=rt, base_url=base_url):
+        raise RuntimeError(f"{rt} at {target} is not reachable; cannot confirm "
+                           f"that {model} is ready to run")
+    if rt != "ollama":
+        served = resident_models(target, runtime=rt, base_url=base_url)
+        if model and model not in served:
+            avail = ", ".join(served) if served else "none"
+            raise RuntimeError(
+                f"{rt} at {target} does not serve loaded model {model!r} "
+                f"(available: {avail})")
+        return []
+    ollama_host = _native_root(target)
     if share_gpu:
-        still = blocking_residents(model, resident_models(host), share_gpu=True)
+        still = blocking_residents(
+            model, resident_models(ollama_host, runtime="ollama"),
+            share_gpu=True)
         if still:
             raise RuntimeError(
                 f"refusing to start: {still} resident with share-gpu "
                 f"(cap is {SHARE_GPU_MAX_PEERS} peer besides {model})")
         return []
-    evicted = unload_all(host, keep=model) if evict else []
-    still = blocking_residents(model, resident_models(host), share_gpu=False)
+    evicted = unload_all(ollama_host, keep=model) if evict else []
+    still = blocking_residents(
+        model, resident_models(ollama_host, runtime="ollama"),
+        share_gpu=False)
     if still:
         raise RuntimeError(f"refusing to start: {still} still resident. Two models "
                            f"at once will thrash unified memory.")

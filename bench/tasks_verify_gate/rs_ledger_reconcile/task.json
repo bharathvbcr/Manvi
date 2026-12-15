@@ -1,0 +1,8 @@
+{
+  "name": "rs_ledger_reconcile",
+  "kind": "shell",
+  "hidden": "hidden_test.sh",
+  "protect": ["tests/reconcile_test.rs"],
+  "timeout": 90,
+  "blurb": "multi-file Rust double-entry ledger parser and reconciliation engine with balanced-transfer validation"
+}

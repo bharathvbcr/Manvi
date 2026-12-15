@@ -147,6 +147,28 @@ func prCheckoutIsClean(ctx context.Context, root, headSHA string) bool {
 	return err == nil && len(status) == 0
 }
 
+// prReviewWorkingTreeSubject is DevCouncil's subject computation; a variable
+// only so a test can make it fail.
+var prReviewWorkingTreeSubject = verify.WorkingTreeSubject
+
+// checkPRReviewSubject refuses a caller-supplied subject_hash that does not
+// name the checkout as reviewed: root must be at headSHA with no tracked
+// edit, and DevCouncil's verify.WorkingTreeSubject for it must equal want.
+// A subject that cannot be computed is refused too, never signed unchecked.
+func checkPRReviewSubject(ctx context.Context, root, headSHA, want string) *Error {
+	if !prCheckoutIsClean(ctx, root, headSHA) {
+		return badRequest("subject_hash cannot be bound: checkout_path is not at head_sha %s with a clean tracked tree", headSHA)
+	}
+	got, err := prReviewWorkingTreeSubject(ctx, root)
+	if err != nil {
+		return badRequest("subject_hash cannot be checked against checkout_path: %v", err)
+	}
+	if got != want {
+		return badRequest("subject_hash %q does not match the checkout's working-tree subject %q", want, got)
+	}
+	return nil
+}
+
 // pinnedGateVerifier is the host's configured dcverify when it is an
 // absolute path outside the checkout, where the pull request cannot have
 // supplied it. With no client from DevCouncil's resolver to carry it, the gate
@@ -212,9 +234,17 @@ func writePRGateSection(b *strings.Builder, r prgate.Report) {
 	}
 	writeCapped("Sensitive paths changed", r.SensitivePaths)
 	writeCapped("Dependency manifests changed", r.DependencyPaths)
-	for i, f := range r.Findings {
+	var internalFindings, externalSAST []prgate.FindingItem
+	for _, f := range r.Findings {
+		if f.GapType == prSARIFGapType {
+			externalSAST = append(externalSAST, f)
+		} else {
+			internalFindings = append(internalFindings, f)
+		}
+	}
+	for i, f := range internalFindings {
 		if i == maxPRGatePromptFindings {
-			fmt.Fprintf(b, "... %d more gate finding(s) not listed\n", len(r.Findings)-i)
+			fmt.Fprintf(b, "... %d more gate finding(s) not listed\n", len(internalFindings)-i)
 			break
 		}
 		loc := promptText(f.Path)
@@ -222,6 +252,25 @@ func writePRGateSection(b *strings.Builder, r prgate.Report) {
 			loc = fmt.Sprintf("%s:%d", loc, f.Line)
 		}
 		fmt.Fprintf(b, "- [%s%s] %s %s\n", f.GapType, map[bool]string{true: ", blocking"}[f.Blocking], loc, f.Message)
+	}
+	if len(externalSAST) > 0 {
+		b.WriteString("External SAST / linter findings (deterministic SARIF; corroborate with root-cause context rather than duplicating or contradicting):\n")
+		for i, f := range externalSAST {
+			if i == maxPRGatePromptFindings {
+				fmt.Fprintf(b, "... %d more external SARIF finding(s) not listed\n", len(externalSAST)-i)
+				break
+			}
+			loc := promptText(f.Path)
+			if f.Line > 0 {
+				loc = fmt.Sprintf("%s:%d", loc, f.Line)
+			}
+			fmt.Fprintf(b, "- [external_sast%s | %s | id:%s] %s %s\n",
+				map[bool]string{true: ", blocking"}[f.Blocking],
+				promptText(f.Severity),
+				promptText(f.ID),
+				loc,
+				f.Message)
+		}
 	}
 	for _, d := range r.Degraded {
 		fmt.Fprintf(b, "Not verified: %s %s\n", d.Code, promptText(d.Path))

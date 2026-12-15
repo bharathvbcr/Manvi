@@ -125,6 +125,7 @@ func TestAutoFixIsSkippedWhenTheBudgetLeftCannotCarryIt(t *testing.T) {
 		NewBedrock: func() llm.Provider {
 			return fakeBedrockProvider(srv)
 		},
+		AllowBuiltinRedaction: true,
 	}, noGateRigor: true}
 	raw, err := json.Marshal(PRReviewParams{
 		CheckoutPath: root, BaseSHA: base, HeadSHA: head,
@@ -135,6 +136,7 @@ func TestAutoFixIsSkippedWhenTheBudgetLeftCannotCarryIt(t *testing.T) {
 		},
 		AutoFix:        &PRReviewAutoFixConfig{Enabled: true},
 		BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: reserveWith(t, 1, minPRReviewOutputTokens) - 1},
+		EgressConsent:  &PRReviewEgressConsent{Approved: true},
 	})
 	if err != nil {
 		t.Fatal(err)
