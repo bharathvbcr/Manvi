@@ -363,6 +363,20 @@ done
 gate_go_test_json manvi "$GO_TEST_JSON" -timeout 20m -coverpkg=./... -coverprofile="$GO_COVER_PROFILE" -covermode=set ./... \
   || fail "go test"
 
+# hosttelemetry/ is a Go module of its own, so ./... from manvi/ never reaches
+# it: manvi builds the proxy's copy of the commit manvi/go.mod pins, and
+# check-release.mjs holds this tree byte-identical to that commit. Its tests
+# run here, with the race detector (it needs cgo, and the module has no cgo of
+# its own), and it is vetted for every OS it has a sampler for plus Windows,
+# where it has none.
+step "Go — hosttelemetry module"
+(cd hosttelemetry && go vet ./...) || fail "go vet in hosttelemetry"
+for goos in darwin linux windows; do
+  (cd hosttelemetry && GOOS="$goos" go vet ./...) || fail "go vet for GOOS=$goos in hosttelemetry"
+done
+(cd hosttelemetry && CGO_ENABLED=1 go test -race -count=1 ./...) || fail "go test -race in hosttelemetry"
+printf '    covered: hosttelemetry vet (host, darwin, linux, windows) and its tests under the race detector\n'
+
 # A package whose tests all skip still prints "ok". Count what actually ran in
 # the packages that cross the process boundary, so a silent skip cannot pass.
 # The race detector needs cgo, which the default gate deliberately turns off:
@@ -1466,6 +1480,27 @@ else
   notcovered 'node not on PATH — hardening ledger tag metadata was not checked'
 fi
 
+step "Docs — gap registry matches docs/gaps.md"
+if have node; then
+  node --test scripts/render-gaps.test.mjs scripts/gaps-sync.test.mjs || fail "gap registry unit tests failed"
+  node scripts/render-gaps.mjs --check || fail "docs/gaps.yaml or docs/gaps.md failed validation (run: node scripts/render-gaps.mjs)"
+  # A last_verified past its freshness window prints a warning above and does
+  # not fail: an untouched main must not turn red on a calendar date. The
+  # scheduled gaps-sync workflow reports the same warnings in its summary.
+  printf '    covered: docs/gaps.yaml passes schema, evidence and verify-expected-gaps coverage checks and matches docs/gaps.md (freshness is a warning)\n'
+else
+  notcovered 'node not on PATH — gap registry was not checked'
+fi
+
+step "Docs — benchmark blocks match committed artifacts"
+if have node; then
+  node --test scripts/gen-benchmark-docs.test.mjs || fail "benchmark docs generator unit tests failed"
+  node scripts/gen-benchmark-docs.mjs --check || fail "benchmark documentation blocks drifted from committed artifacts — run npm run gen:benchmark-docs"
+  printf '    covered: generated benchmark blocks in README.md and docs/COMPARISON.md match committed artifacts\n'
+else
+  notcovered 'node not on PATH — benchmark documentation drift was not checked'
+fi
+
 # GitHub's dependency graph does not read bun.lock, so Dependabot raises no
 # alert for anything under mermaid or jsdom. bun audit reads the lockfile
 # itself — no install needed — against the GitHub advisory database.
@@ -1488,6 +1523,26 @@ if ! diff -q <(MANVI_HARNESS_INIT_ENABLED=false "$logo_bin" logo --svg) assets/m
   fail "assets/manvi-mark.svg differs from \`manvi logo --svg\` — regenerate it"
 fi
 printf '    covered: assets/manvi-mark.svg is byte-identical to the generator\n'
+
+step "Serve wire — live NDJSON smoke against compiled manvi"
+if have node; then
+  node --test scripts/smoke-serve-wire.test.mjs || fail "wire smoke unit tests failed (scripts/smoke-serve-wire.test.mjs)"
+  smoke_dir="$(mktemp -d)"
+  smoke_bin="$smoke_dir/manvi"
+  if ! (cd manvi && CGO_ENABLED=0 go build -ldflags "-X main.stampedVersion=wire-smoke" -o "$smoke_bin" ./cmd/manvi); then
+    rm -rf "$smoke_dir"
+    fail "building manvi for live NDJSON wire smoke"
+  fi
+  wire_status=0
+  node scripts/smoke-serve-wire.mjs "$smoke_bin" || wire_status=$?
+  rm -rf "$smoke_dir"
+  if (( wire_status != 0 )); then
+    fail "live NDJSON wire smoke failed against compiled manvi (scripts/smoke-serve-wire.mjs)"
+  fi
+  printf '    covered: scripts/smoke-serve-wire.mjs verified all ops.always operations and error envelopes against compiled manvi\n'
+else
+  notcovered "node is not installed — live NDJSON wire smoke did not run"
+fi
 
 step "Consumers — Jarvis builds and vets against this checkout"
 # workflow, workflow/catalog, computer, llm/budget and the session privacy API
@@ -1613,6 +1668,50 @@ else
   notcovered 'script(1) not available — TUI terminal restoration is unverified here'
 fi
 
+step "Sandbox — a real stdio MCP server runs under the OS sandbox"
+# The sandbox unit tests replace the wrapper through package seams, so nothing
+# else here shows that a declaration with a sandbox block actually starts and
+# answers under Seatbelt or bubblewrap. This starts the test stub as a stdio MCP
+# server under the real wrapper, lists its tools, and checks that the profile
+# refused a write into .git/hooks while allowing one into the worktree.
+# -sandbox-live turns "wrapper unavailable" from a skip into a failure, so a
+# run that could not start the wrapper is not reported as one that passed.
+case "$(uname -s)" in
+  Darwin) sandbox_wrapper=/usr/bin/sandbox-exec ;;
+  Linux) sandbox_wrapper=/usr/bin/bwrap ;;
+  *) sandbox_wrapper="" ;;
+esac
+if [[ -z "$sandbox_wrapper" ]]; then
+  notcovered "no local OS sandbox on $(uname -s) — a stdio MCP server under containment was not started"
+elif [[ ! -x "$sandbox_wrapper" ]]; then
+  notcovered "$sandbox_wrapper is not installed — a stdio MCP server under containment was not started"
+else
+  (cd manvi && go test -count=1 -run '^TestSandboxLiveStdioServer$' ./mcp/ -args -sandbox-live) \
+    || fail "a stdio MCP server under $sandbox_wrapper"
+fi
+
+step "Go - footprint and benchmark gate"
+# Guard the single-binary footprint, cold startup, peak RSS, and deterministic
+# hot-path Go benchmark allocation budgets before merge.
+fp_dir="$(mktemp -d)"
+fp_bin="$fp_dir/manvi"
+if ! (cd manvi && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.stampedVersion=verify-footprint" -o "$fp_bin" ./cmd/manvi); then
+  rm -rf "$fp_dir"
+  fail "building stripped manvi binary for footprint and benchmark gate"
+fi
+fp_status=0
+scripts/check-footprint-perf.sh --binary "$fp_bin" || fp_status=$?
+rm -rf "$fp_dir"
+if (( fp_status == 3 )); then
+  # Exit 3: nothing failed, but the budgets file holds no measured ceiling for
+  # this platform, so the checks did not run. Said as a gap, never as a pass.
+  notcovered 'footprint ceilings: none measured for this platform (scripts/footprint-budgets.env) — binary size, cold startup, peak RSS and benchmark allocs/op were not checked'
+elif (( fp_status != 0 )); then
+  fail "footprint and benchmark gate failed (scripts/check-footprint-perf.sh)"
+else
+  printf '    covered: binary size, cold startup (min of 5), peak RSS, and core hot-path Go benchmark allocs/op within the measured ceilings\n'
+fi
+
 # The benchmark is the instrument the paper's numbers come from, and it was
 # outside every gate: `grep bench verify.sh` returned nothing. Its suites cover
 # the bootstrap and the paired deltas, the seed pinning a delta depends on,
@@ -1635,7 +1734,7 @@ step "Bench — instrument, statistics and cell assembly"
 # zero in it — so the one number that distinguishes a suite that ran from one
 # that did not was the number being discarded. It is read and totalled instead.
 bench_ran=0
-for t in test_stats.py test_pool.py test_runtime.py test_compute.py test_tools.py stress_test.py \
+for t in test_stats.py test_pool.py test_external.py test_runtime.py test_compute.py test_tools.py stress_test.py \
          test_gemini_wire.py test_cerebras_wire.py test_audit.py selftest.py test_adv_b25.py test_adv_b26.py test_bench_cli.py paper/test_supplement.py \
          batching/test_batching.py batching2/test_batching2.py; do
   bench_out="$( (cd bench && python3 "$t") 2>&1 )" || { printf '%s\n' "$bench_out" >&2; fail "bench/$t"; }
@@ -1667,6 +1766,45 @@ if command -v ruff >/dev/null 2>&1; then
 else
   notcovered 'ruff is not installed — bench/ and scripts/*.py are unlinted here'
 fi
+
+step "Bench — offline manvibench replay regression gate"
+replay_tmp="$(mktemp -d "${TMPDIR:-/tmp}/manvibench-replay.XXXXXX")"
+replay_root="$PWD"
+replay_status=0
+(cd manvi && go run ./cmd/manvibench \
+  --bench-root "$replay_root/bench" \
+  --results-dir "$replay_tmp/results" \
+  --work-dir "$replay_tmp/work" \
+  --provider replay \
+  --replay-dir "$replay_root/bench/ci/replay" \
+  --model replay-ci-model \
+  --config manvi \
+  --tag pr-replay \
+  --tasks binsearch,classfix,ttlcache,intervals \
+  --repeat 2 \
+  --max-steps 10 \
+  --timeout 2m) || replay_status=$?
+if (( replay_status != 0 )); then
+  rm -rf "$replay_tmp"
+  fail "offline manvibench replay sweep failed (exit ${replay_status})"
+fi
+MH_RESULTS="$replay_tmp/results" python3 bench/compare.py \
+  --tag pr-replay \
+  --baseline bench/ci/replay-baseline.json \
+  --max-drop 0.0 \
+  --max-prompt-tokens-increase 0.05 \
+  --max-output-tokens-increase 0.05 \
+  --max-wall-s-increase 0.50 \
+  --max-wall-s-abs 5.0 \
+  --max-tool-errors-increase 0.0 \
+  --fail-on-regression \
+  --no-coverage-audit \
+  --json-out "$replay_tmp/pr-replay-gate.json" || replay_status=$?
+rm -rf "$replay_tmp"
+if (( replay_status != 0 )); then
+  fail "offline replay multi-metric regression gate failed (exit ${replay_status})"
+fi
+printf '    covered: 4-task x 2-repeat offline manvibench replay sweep + compare.py multi-metric gate (pass_rate, prompt_tokens, output_tokens, wall_s, tool_errors)\n'
 fi # end leg bench
 
 if [[ -n "$LEG" ]] && (( STEPS_RUN == 0 )); then

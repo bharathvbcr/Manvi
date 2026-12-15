@@ -24,6 +24,16 @@
       "why": "CI holds no provider credentials; live endpoints are `manvi probe` with one."
     },
     {
+      "text": "footprint ceilings: none measured for this platform (scripts/footprint-budgets.env) — binary size, cold startup, peak RSS and benchmark allocs/op were not checked",
+      "os": [
+        "ubuntu-latest"
+      ],
+      "legs": [
+        "checks"
+      ],
+      "why": "scripts/footprint-budgets.env holds ceilings only for darwin/arm64, the one platform measured (2026-12-15). linux/amd64 has no recorded measurement, so the gate reports NOT COVERED there until a CI run supplies one."
+    },
+    {
       "text": "bench/stress_test.py: C6 fork denial — the bwrap profile has no seccomp filter, so a Linux worker can fork (the macOS sandbox-exec profile denies it)",
       "os": [
         "ubuntu-latest"
@@ -32,17 +42,6 @@
         "bench"
       ],
       "why": "Denying fork under bwrap needs a seccomp filter the bench does not build. The Linux worker's helpers stay inside its pid and network namespaces and die with it, and C6 shows they cannot read the hidden tests or signal the harness."
-    },
-    {
-      "text": "dc-parity not available — cross-repo schema parity was not checked",
-      "os": [
-        "ubuntu-latest",
-        "macos-latest"
-      ],
-      "legs": [
-        "rust"
-      ],
-      "why": "dc-parity lives in DevCouncil rust/dc-parity; until scripts/module-pins.txt advances to a DevCouncil commit containing dc-parity, CI degrades this gate to NOT COVERED."
     }
   ],
   "skips": [
@@ -553,28 +552,6 @@
       "why": "A re-exec helper, not a test of its own: the publish tests run it as a child process, and it skips when the suite reaches it directly."
     },
     {
-      "test": "github.com/bharathvbcr/Manvi/manvi/mcp.TestZadvW23TimeoutDurationIsInsideTheFingerprint",
-      "os": [
-        "ubuntu-latest",
-        "macos-latest"
-      ],
-      "legs": [
-        "go-test"
-      ],
-      "why": "The legacy time.Duration `timeout` field is an owner decision (reinterpret, bound or refuse it), so the test stays skipped until it is made (ft-efcc471a)."
-    },
-    {
-      "test": "github.com/bharathvbcr/Manvi/manvi/mcp.TestZadvW23TimeoutDurationIsBoundedLikeTimeoutSeconds",
-      "os": [
-        "ubuntu-latest",
-        "macos-latest"
-      ],
-      "legs": [
-        "go-test"
-      ],
-      "why": "The legacy time.Duration `timeout` field is an owner decision (reinterpret, bound or refuse it), so the test stays skipped until it is made (ft-efcc471a)."
-    },
-    {
       "test": "github.com/bharathvbcr/Manvi/manvi/mcp.TestZadvW23AProgramRegistrationIsNotRefusedBecauseTheTreeDeclaredTheNameFirst",
       "os": [
         "ubuntu-latest",
@@ -604,39 +581,6 @@
         "go-test"
       ],
       "why": "Needs a case-sensitive volume, where Foo and foo are two directories and both stay reachable by their own spelling. APFS cannot hold both, so the test skips on macos-latest; ubuntu-latest runs it."
-    },
-    {
-      "test": "github.com/bharathvbcr/Manvi/manvi/agent.TestOpenB31SettleMergeDecodingKeepsUnknownKinds",
-      "os": [
-        "ubuntu-latest",
-        "macos-latest"
-      ],
-      "legs": [
-        "go-test"
-      ],
-      "why": "Known-open (card ft-efcfd01a): the settlement fix it pins needs agent/loop.go, which the w24-verdicts-b lane holds; the test skips unconditionally until that lands."
-    },
-    {
-      "test": "github.com/bharathvbcr/Manvi/manvi/agent.TestOpenB31SettleLoopReportsUnknownKindsOnTheOutcomeAndLog",
-      "os": [
-        "ubuntu-latest",
-        "macos-latest"
-      ],
-      "legs": [
-        "go-test"
-      ],
-      "why": "Known-open (card ft-efcfd01a): the settlement fix it pins needs agent/loop.go, which the w24-verdicts-b lane holds; the test skips unconditionally until that lands."
-    },
-    {
-      "test": "github.com/bharathvbcr/Manvi/manvi/cmd/manvi.TestOpenB31SettleOutcomeNoticeNamesUnknownKinds",
-      "os": [
-        "ubuntu-latest",
-        "macos-latest"
-      ],
-      "legs": [
-        "go-test"
-      ],
-      "why": "Known-open (card ft-efcfd01a): the settlement fix it pins needs agent/loop.go, which the w24-verdicts-b lane holds; the test skips unconditionally until that lands."
     },
     {
       "test": "github.com/bharathvbcr/Manvi/manvi/cmd/geminiproxy.TestAdvB31OpsTransportErrorsOfEveryKindOmitTheKey/tls_handshake_to_http",

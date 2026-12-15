@@ -3,9 +3,15 @@
 package sandbox
 
 import (
+	"context"
 	"fmt"
 	"runtime"
 )
+
+// ProbeLauncher reports that local OS containment is unsupported on this OS.
+func ProbeLauncher(_ context.Context) error {
+	return fmt.Errorf("%w (%s); use Tier 2 container isolation instead", ErrUnsupportedOS, runtime.GOOS)
+}
 
 func wrapWorkspace(_ WorkspaceSpec, _ []string) ([]string, error) {
 	return nil, fmt.Errorf("%w (%s); use Tier 2 container isolation instead", ErrUnsupportedOS, runtime.GOOS)

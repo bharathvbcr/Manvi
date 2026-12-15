@@ -11,21 +11,52 @@
 //   MANVI_SMOKE_BIN=/path/to/manvi node scripts/smoke-serve-wire.mjs
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { createHash, generateKeyPairSync, sign } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import readline from "node:readline";
+import { fileURLToPath } from "node:url";
 
-const ALWAYS_OPS = [
-  "capability.probe",
-  "chat.forget",
-  "chat.prepare",
-  "chat.settle",
-  "hello",
-  "local.scan",
-  "policy.check.command",
-  "policy.check.file",
-];
+const SCHEMA_PATH = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "..",
+  "contracts",
+  "serve.ops.schema.json",
+);
+const SERVE_CONTRACT = JSON.parse(readFileSync(SCHEMA_PATH, "utf8"));
+export const ALWAYS_OPS = SERVE_CONTRACT.ops.always;
+assert.ok(
+  Array.isArray(ALWAYS_OPS) && ALWAYS_OPS.length > 0,
+  `contracts/serve.ops.schema.json must declare a non-empty ops.always list`,
+);
+
+const POLICY_BUNDLE_SIGNING_PREFIX = "gitpulse-policy-bundle/v1\0";
+
+function makeSignedPolicyBundleParams(spaceId, version) {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  // Raw 32-byte Ed25519 public key is the last 32 bytes of SPKI DER encoding.
+  const spkiDer = publicKey.export({ format: "der", type: "spki" });
+  const rawPub = spkiDer.subarray(spkiDer.length - 32);
+  const bundleJson = JSON.stringify({
+    id: `bundle-${spaceId}-v${version}`,
+    name: "Wire Smoke Bundle",
+    version: `${version}.0.0`,
+    allowed_commands: ["echo *"],
+  });
+  const sha256Hex = createHash("sha256").update(bundleJson, "utf8").digest("hex");
+  const signingMsg = Buffer.from(`${POLICY_BUNDLE_SIGNING_PREFIX}${spaceId}\0${version}\0${sha256Hex}`, "utf8");
+  const sig = sign(null, signingMsg, privateKey);
+  return {
+    space_id: spaceId,
+    version,
+    signer_device_id: "smoke-device",
+    sha256: sha256Hex,
+    bundle_json: bundleJson,
+    signature_b64: sig.toString("base64"),
+    pinned_public_key_b64: rawPub.toString("base64"),
+  };
+}
 
 const REQUEST_TIMEOUT_MS = Number(process.env.MANVI_SMOKE_TIMEOUT_MS || "15000");
 
@@ -118,7 +149,10 @@ export async function runSmoke(binaryPath) {
     });
   }
 
+  const exercisedOps = new Set();
+
   async function call(id, op, params) {
+    exercisedOps.add(op);
     const req = params === undefined ? { id, op } : { id, op, params };
     child.stdin.write(`${JSON.stringify(req)}\n`);
     const raw = await readLine(`${op} (${id})`);
@@ -146,6 +180,17 @@ export async function runSmoke(binaryPath) {
     const badHello = await call("smoke-hello-bad", "hello", { protocol: 999 });
     assert.equal(badHello.ok, false, "mismatched protocol must fail");
     assert.equal(badHello.error.code, "E_BAD_REQUEST", `unexpected hello mismatch error code: ${badHello.error.code}`);
+
+    // While protocolMismatch is latched, any non-hello request must be refused.
+    const latched = await call("smoke-hello-latched", "policy.check.file", { root: workDir, path: "hello.txt", op: "write" });
+    assert.equal(latched.ok, false, "non-hello request must fail while protocol mismatch is latched");
+    assert.equal(latched.error.code, "E_BAD_REQUEST", `unexpected latched error code: ${latched.error.code}`);
+    assert.match(latched.error.message, /protocol mismatch latched/i, `unexpected latched error message: ${latched.error.message}`);
+
+    // A subsequent valid hello (protocol: 1) clears the protocol mismatch latch.
+    const recoveredHello = await call("smoke-hello-recover", "hello", { protocol: 1, host: "smoke-serve-wire" });
+    assert.equal(recoveredHello.ok, true, `hello recovery after mismatch failed: ${JSON.stringify(recoveredHello.error)}`);
+    assert.equal(recoveredHello.result.protocol, 1, "recovered hello.protocol must be 1");
 
     // 2. policy.check.file (allow, hard-deny secret, bad request)
     const fileOk = await call("smoke-file-ok", "policy.check.file", { root: workDir, path: "hello.txt", op: "write" });
@@ -255,7 +300,66 @@ export async function runSmoke(binaryPath) {
     assert.equal(forgetBad.ok, false, "chat.forget without session_id must fail");
     assert.equal(forgetBad.error.code, "E_BAD_REQUEST", `unexpected chat.forget error code: ${forgetBad.error.code}`);
 
-    // 9. Unknown op + malformed NDJSON line resilience (errors do not terminate connection)
+    // 9. governance.status (happy path + malformed params error)
+    const govOk = await call("smoke-gov-ok", "governance.status", {});
+    assert.equal(govOk.ok, true, `governance.status failed: ${JSON.stringify(govOk.error)}`);
+    assert.equal(typeof govOk.result.posture_tier, "string", "governance.status posture_tier must be string");
+    assert.equal(typeof govOk.result.serve_posture, "string", "governance.status serve_posture must be string");
+    assert.equal(typeof govOk.result.strict_run, "boolean", "governance.status strict_run must be boolean");
+
+    const govBad = await call("smoke-gov-bad", "governance.status", "not-an-object");
+    assert.equal(govBad.ok, false, "governance.status with non-object params must fail");
+    assert.equal(govBad.error.code, "E_BAD_REQUEST", `unexpected governance.status error code: ${govBad.error.code}`);
+
+    // 10. host.resources.status (happy path + malformed params error)
+    const resStatusOk = await call("smoke-res-status-ok", "host.resources.status", {});
+    assert.equal(resStatusOk.ok, true, `host.resources.status failed: ${JSON.stringify(resStatusOk.error)}`);
+    assert.equal(typeof resStatusOk.result.tier, "string", "host.resources.status tier must be string");
+
+    const resStatusBad = await call("smoke-res-status-bad", "host.resources.status", "not-an-object");
+    assert.equal(resStatusBad.ok, false, "host.resources.status with non-object params must fail");
+    assert.equal(resStatusBad.error.code, "E_BAD_REQUEST", `unexpected host.resources.status error code: ${resStatusBad.error.code}`);
+
+    // 11. host.resources.directives (happy path + malformed params error)
+    const resDirOk = await call("smoke-res-dir-ok", "host.resources.directives", {});
+    assert.equal(resDirOk.ok, true, `host.resources.directives failed: ${JSON.stringify(resDirOk.error)}`);
+    assert.equal(typeof resDirOk.result.tier, "string", "host.resources.directives tier must be string");
+    assert.equal(typeof resDirOk.result.pause_new_launches, "boolean", "host.resources.directives pause_new_launches must be boolean");
+
+    const resDirBad = await call("smoke-res-dir-bad", "host.resources.directives", "not-an-object");
+    assert.equal(resDirBad.ok, false, "host.resources.directives with non-object params must fail");
+    assert.equal(resDirBad.error.code, "E_BAD_REQUEST", `unexpected host.resources.directives error code: ${resDirBad.error.code}`);
+
+    // 12. policy.bundle.verify_and_apply (valid Ed25519 signed bundle, E_SIGNATURE_INVALID, E_BAD_REQUEST)
+    const bundleParams = makeSignedPolicyBundleParams("smoke-space", 1);
+    const bundleOk = await call("smoke-bundle-ok", "policy.bundle.verify_and_apply", bundleParams);
+    assert.equal(bundleOk.ok, true, `policy.bundle.verify_and_apply failed: ${JSON.stringify(bundleOk.error)}`);
+    assert.equal(bundleOk.result.applied, true, "policy.bundle.verify_and_apply must report applied:true");
+    assert.equal(bundleOk.result.space_id, "smoke-space");
+    assert.equal(bundleOk.result.version, 1);
+
+    const bundleBadSig = await call("smoke-bundle-badsig", "policy.bundle.verify_and_apply", {
+      ...bundleParams,
+      signature_b64: Buffer.alloc(64, 1).toString("base64"),
+    });
+    assert.equal(bundleBadSig.ok, false, "policy.bundle.verify_and_apply with bad signature must fail");
+    assert.equal(bundleBadSig.error.code, "E_SIGNATURE_INVALID", `unexpected bad signature error code: ${bundleBadSig.error.code}`);
+
+    const bundleBadParams = await call("smoke-bundle-bad", "policy.bundle.verify_and_apply", {});
+    assert.equal(bundleBadParams.ok, false, "policy.bundle.verify_and_apply with empty params must fail");
+    assert.equal(bundleBadParams.error.code, "E_BAD_REQUEST", `unexpected policy.bundle.verify_and_apply error code: ${bundleBadParams.error.code}`);
+
+    // 13. serve.cancel (happy path for unknown id + missing id error)
+    const cancelOk = await call("smoke-cancel-ok", "serve.cancel", { id: "nonexistent-wire-id" });
+    assert.equal(cancelOk.ok, true, `serve.cancel failed: ${JSON.stringify(cancelOk.error)}`);
+    assert.equal(cancelOk.result.id, "nonexistent-wire-id");
+    assert.equal(cancelOk.result.cancelled, false);
+
+    const cancelBad = await call("smoke-cancel-bad", "serve.cancel", {});
+    assert.equal(cancelBad.ok, false, "serve.cancel without id must fail");
+    assert.equal(cancelBad.error.code, "E_BAD_REQUEST", `unexpected serve.cancel error code: ${cancelBad.error.code}`);
+
+    // 14. Unknown op + malformed NDJSON line resilience (errors do not terminate connection)
     const unknownOp = await call("smoke-unknown", "no.such.op", {});
     assert.equal(unknownOp.ok, false, "unknown op must fail");
     assert.equal(unknownOp.error.code, "E_BAD_REQUEST", `unexpected unknown op error code: ${unknownOp.error.code}`);
@@ -266,6 +370,11 @@ export async function runSmoke(binaryPath) {
 
     const alive = await call("smoke-after-malformed", "hello", { protocol: 1 });
     assert.equal(alive.ok, true, "server must stay alive after malformed JSON line");
+
+    // Verify every op declared in contracts/serve.ops.schema.json ops.always was exercised.
+    for (const op of ALWAYS_OPS) {
+      assert.ok(exercisedOps.has(op), `smoke-serve-wire did not exercise ops.always entry ${op}`);
+    }
 
     child.stdin.end();
     const { code, signal } = await exitPromise;

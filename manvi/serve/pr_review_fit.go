@@ -180,6 +180,16 @@ func knownCost(n int64, known bool) *int64 {
 	return &n
 }
 
+// prReviewSizer is what fitPRReview fits a review to. over is how far one
+// reviewer request's reservation exceeds what that reviewer may use (zero or
+// less fits), and false when the request cannot be sized; refuse is the
+// error when even the smallest useful diff does not fit, given the overshoot
+// of that diff and of the whole one.
+type prReviewSizer struct {
+	over   func(llm.Request) (int64, bool)
+	refuse func(leastOver, fullOver int64) *Error
+}
+
 // fitPRReviewToBudget cuts the diff until every reviewer's reservation fits
 // its equal share of what the ceiling has left. The share assumes each
 // reviewer spends its whole reservation, so no reviewer can be refused for
@@ -196,29 +206,105 @@ func (m *PRReviewModule) fitPRReviewToBudget(ctx context.Context, ledger *budget
 	if err != nil {
 		return scope, pctx, &Error{Code: ErrInternal, Message: fmt.Sprintf("read budget ledger: %v", err)}
 	}
-	if k := len(scope.Slices); k > 0 {
-		pctx.report.Slices = &PRDevMapContextPart{Status: PRDevMapImpactUsed, Files: k, Items: PRImpactCount{Shown: k, Total: k}}
-	}
 	// In-flight reservations count against the ceiling, as in
 	// fitOneCallAllowance.
 	available := ceiling - snap.CommittedNanoUSD()
 	n := int64(len(personas))
 	share := available / n
-
-	// worst is the largest reservation any reviewer's request would make.
-	worst := func(s prDiffScope, c prContextView) (int64, bool) {
-		var w int64
-		for _, p := range personas {
-			r, err := provider.Estimate(prReviewRequest(p, buildIsolatedPersonaPrompt(p, rubric, params, s, gate, c, intent)))
+	sizer := prReviewSizer{
+		over: func(r llm.Request) (int64, bool) {
+			reserve, err := provider.Estimate(r)
 			if err != nil {
 				return 0, false
 			}
-			w = max(w, r)
+			return reserve - share, true
+		},
+		refuse: func(leastOver, fullOver int64) *Error {
+			least, full := leastOver+share, fullOver+share
+			return &Error{Code: ErrBudgetExceeded, Message: fmt.Sprintf(
+				"budget ceiling %d nano-USD leaves %d for %d reviewer(s), %d each; a review of the smallest useful diff (%d bytes) needs about %d each, "+
+					"and the whole diff needs about %d each (%d in total), with every default output allowance lowered to %d tokens or its model's limit "+
+					"and DevMap's clones, outlines and call-graph slices left out",
+				ceiling, max(available, 0), n, max(share, 0), minPRReviewFitDiffBytes, least, full, full*n, minPRReviewOutputTokens)}
+		},
+	}
+	return m.fitPRReview(sizer, personas, allowances, rubric, params, scope, gate, pctx, intent)
+}
+
+// prReviewPromptTokens is a conservative token count for a request's prompt:
+// one token per three bytes, rounded up, the estimate the enhancement calls
+// make against a local model's window.
+func prReviewPromptTokens(r llm.Request) int64 {
+	n := len(r.System)
+	for _, msg := range r.Messages {
+		for _, block := range msg.Content {
+			if t, ok := block.(llm.TextBlock); ok {
+				n += len(t.Text)
+			}
+		}
+	}
+	return int64(n+2) / 3
+}
+
+// fitPRReviewToContextWindow bounds an unpriced review (a loopback local
+// model server, which publishes no prices for the ledger to size by) by each
+// reviewer model's context window instead: every request's prompt plus its
+// output allowance must fit the window, cut the same way a budget cuts it. A
+// model whose window is not known is refused rather than sent an unbounded
+// payload.
+func (m *PRReviewModule) fitPRReviewToContextWindow(provider llm.Provider, personas []PRReviewPersona, allowances []PRReviewerAllowance,
+	rubric dc.ReviewRubric, params PRReviewParams, scope prDiffScope, gate prgate.Report, pctx prContextView, intent string) (prDiffScope, prContextView, *Error) {
+	windows := make(map[string]int64, len(personas))
+	for _, p := range personas {
+		c, ok := provider.Capability(p.Model)
+		if !ok || c.ContextWindow <= 0 {
+			return scope, pctx, badRequest("persona %q model %q on provider %q has no known context window, so its review could not be bounded; declare it (llm.local.context_window) or pick a model the server reports one for",
+				p.ID, p.Model, provider.Name())
+		}
+		windows[p.Model] = int64(c.ContextWindow)
+	}
+	sizer := prReviewSizer{
+		over: func(r llm.Request) (int64, bool) {
+			window, ok := windows[r.Model]
+			if !ok {
+				return 0, false
+			}
+			return prReviewPromptTokens(r) + int64(r.MaxTokens) - window, true
+		},
+		refuse: func(leastOver, fullOver int64) *Error {
+			return badRequest("the review does not fit the reviewer model's context window: the smallest useful diff (%d bytes) overshoots it by about %d tokens and the whole diff by about %d, "+
+				"with every default output allowance lowered to %d tokens or its model's limit and DevMap's clones, outlines and call-graph slices left out",
+				minPRReviewFitDiffBytes, leastOver, fullOver, minPRReviewOutputTokens)
+		},
+	}
+	return m.fitPRReview(sizer, personas, allowances, rubric, params, scope, gate, pctx, intent)
+}
+
+// fitPRReview cuts the diff until every reviewer's request fits sizer. A
+// request that cannot be sized leaves the scope as it is.
+func (m *PRReviewModule) fitPRReview(sizer prReviewSizer, personas []PRReviewPersona, allowances []PRReviewerAllowance, rubric dc.ReviewRubric,
+	params PRReviewParams, scope prDiffScope, gate prgate.Report, pctx prContextView, intent string) (prDiffScope, prContextView, *Error) {
+	if k := len(scope.Slices); k > 0 {
+		pctx.report.Slices = &PRDevMapContextPart{Status: PRDevMapImpactUsed, Files: k, Items: PRImpactCount{Shown: k, Total: k}}
+	}
+
+	// worst is the largest overshoot any reviewer's request would make.
+	worst := func(s prDiffScope, c prContextView) (int64, bool) {
+		var w int64
+		first := true
+		for _, p := range personas {
+			o, ok := sizer.over(prReviewRequest(p, buildIsolatedPersonaPrompt(p, rubric, params, s, gate, c, intent)))
+			if !ok {
+				return 0, false
+			}
+			if first || o > w {
+				w, first = o, false
+			}
 		}
 		return w, true
 	}
-	full, priced := worst(scope, pctx)
-	if !priced || full <= share {
+	full, sized := worst(scope, pctx)
+	if !sized || full <= 0 {
 		return scope, pctx, nil
 	}
 	// A default allowance is the model's whole output limit; lowering it
@@ -236,12 +322,12 @@ func (m *PRReviewModule) fitPRReviewToBudget(ctx context.Context, ledger *budget
 		}
 		if lowerOutputAllowances(personas, allowances, func() bool {
 			w, ok := worst(s, c)
-			return ok && w <= share
+			return ok && w <= 0
 		}) {
 			return true
 		}
 		w, ok := worst(s, c)
-		return ok && w <= share
+		return ok && w <= 0
 	}
 	if fitsWhole(scope, pctx) {
 		return scope, pctx, nil
@@ -273,7 +359,7 @@ func (m *PRReviewModule) fitPRReviewToBudget(ctx context.Context, ledger *budget
 	lo, top := 0, len(leanScope.DiffText)/prReviewFitStep
 	for lo <= top {
 		mid := (lo + top) / 2
-		if w, ok := worst(leanScope.repacked(mid*prReviewFitStep), lean); ok && w <= share {
+		if w, ok := worst(leanScope.repacked(mid*prReviewFitStep), lean); ok && w <= 0 {
 			best, lo = mid*prReviewFitStep, mid+1
 		} else {
 			top = mid - 1
@@ -281,11 +367,7 @@ func (m *PRReviewModule) fitPRReviewToBudget(ctx context.Context, ledger *budget
 	}
 	if best < minPRReviewFitDiffBytes {
 		least, _ := worst(leanScope.repacked(minPRReviewFitDiffBytes), lean)
-		return scope, pctx, &Error{Code: ErrBudgetExceeded, Message: fmt.Sprintf(
-			"budget ceiling %d nano-USD leaves %d for %d reviewer(s), %d each; a review of the smallest useful diff (%d bytes) needs about %d each, "+
-				"and the whole diff needs about %d each (%d in total), with every default output allowance lowered to %d tokens or its model's limit "+
-				"and DevMap's clones, outlines and call-graph slices left out",
-			ceiling, max(available, 0), n, max(share, 0), minPRReviewFitDiffBytes, least, full, full*n, minPRReviewOutputTokens)}
+		return scope, pctx, sizer.refuse(least, full)
 	}
 	return leanScope.repacked(best), lean, nil
 }

@@ -103,10 +103,13 @@ jobs:
             go: true
             cargo: native/target
             tools: ~/go/bin
+          - leg: bench
+            go: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
 
       # manvi/go.mod replaces DevCouncil and gusset with sibling directories
       # that are not in this checkout. go vet fails closed on that absence;
@@ -311,6 +314,17 @@ jobs:
           fi
           echo "$HOME/go/bin" >> "$GITHUB_PATH"
 
+      # Standalone black-box NDJSON wire smoke against the compiled manvi binary,
+      # independent of the Jarvis consumer checkout in the checks leg.
+      - name: Serve NDJSON wire smoke
+        if: matrix.leg == 'go-test'
+        run: |
+          node --test scripts/smoke-serve-wire.test.mjs
+          smoke_bin="${{ runner.temp }}/manvi-wire-smoke"
+          (cd manvi && CGO_ENABLED=0 go build -ldflags "-X main.stampedVersion=ci-wire-smoke" -o "$smoke_bin" ./cmd/manvi)
+          node scripts/smoke-serve-wire.mjs "$smoke_bin"
+          rm -f "$smoke_bin"
+
       # Tee rather than pipe: the exit status being checked is verify.sh's own,
       # and `set -o pipefail` is not on by default in an Actions step. The two
       # MANVI_ variables ask verify.sh for a per-step time table and the Go
@@ -320,6 +334,7 @@ jobs:
         env:
           MANVI_STEP_TIMES: ${{ runner.temp }}/step-times.tsv
           MANVI_GO_TEST_JSON_OUT: ${{ runner.temp }}/go-test.json
+          MANVI_FOOTPRINT_SUMMARY: ${{ runner.temp }}/footprint-summary.md
         run: ./verify.sh --leg ${{ matrix.leg }} 2>&1 | tee verify.log; exit "${PIPESTATUS[0]}"
 
       # Saved only when verify.sh itself succeeded — which is not the same as the
@@ -408,6 +423,9 @@ jobs:
             # Only this leg runs the Go suite; saying it of the others would be noise.
             echo 'The Go test run left no event stream, so there is no slowest-test report.' >> "$GITHUB_STEP_SUMMARY"
           fi
+          if [ -s "$RUNNER_TEMP/footprint-summary.md" ]; then
+            cat "$RUNNER_TEMP/footprint-summary.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
@@ -426,6 +444,7 @@ jobs:
           path: |
             ${{ runner.temp }}/step-times.tsv
             ${{ runner.temp }}/go-test.json
+            ${{ runner.temp }}/footprint-summary.md
           if-no-files-found: ignore
           retention-days: 14
 

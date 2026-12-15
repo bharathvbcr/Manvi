@@ -1,6 +1,6 @@
 # DevCouncil Native Tool Suite Reference
 
-MANVI implements the DevCouncil development tool suite natively in Go and Rust — **58 core tools**, as reported by `manvi tools` in a repository with no skills: 48 `devcouncil_*` tools, 4 `mcp_*` tools and 6 `work_*` board tools, plus `devcouncil_load_skill` when the repository has skills (59 with it). That is the parity core, a native git integration, one optional inspect pin (`MANVI_DEVCOUNCIL_BINARY`; the Python `dev` CLI is deleted), PR orchestration (`devcouncil_pr_*` delegating to `waylode-worktree pr --json`), and the dynamically activated surface (search/activation, MCP, artifacts, questions, sub-agent management). Unlike traditional harnesses that shell out to Python scripts or external interpreters, native execution provides sub-millisecond dispatch, eliminates shell injection vectors, and enforces strict memory-safe parameter validation.
+MANVI implements the DevCouncil development tool suite natively in Go and Rust — **58 core tools**, as reported by `manvi tools` in a repository with no skills: 48 `devcouncil_*` tools, 4 `mcp_*` tools and 6 `work_*` board tools, plus `devcouncil_load_skill` when the repository has skills (59 with it). That is the parity core, a native git integration, one optional inspect pin (`MANVI_DEVCOUNCIL_BINARY`; the Python `dev` CLI is deleted), PR orchestration (`devcouncil_pr_*` delegating to `waylode-worktree pr --json`), and the dynamically activated surface (search/activation, MCP, artifacts, questions, sub-agent management). Unlike harnesses that shell out through ad-hoc shell strings, structured tool dispatch eliminates shell injection vectors and enforces typed parameter validation (companion Rust components `dcstore`, `dcverify`, `devmap`, and `dcgrep` run over stdio process boundaries; see [`TRADE_OFFS.md`](TRADE_OFFS.md)).
 
 ---
 
@@ -233,7 +233,7 @@ the refusal `mcp.enabled=false` produces, because the remedies differ.
 | Native Tool | Access | Parameters | Description |
 |---|---|---|---|
 | `mcp_list_tools` | Read-only | `server_name` (string, optional) | Lists tools from configured MCP 2.0 servers and Open Plugins. With a server named, returns that server's tools; without one, returns every server's. |
-| `mcp_call_tool` | Write | `server_name` (string), `tool_name` (string), `arguments` (object) | Calls a tool on an external server over stateless JSON-RPC, through the command gate and the approver, with the result bounded as above. |
+| `mcp_call_tool` | Write | `server_name` (string), `tool_name` (string), `arguments` (optional object or JSON-encoded object string; defaults to `{}`) | Calls a tool on an external server over stateless JSON-RPC, through the command gate and the approver, with the result bounded as above. |
 | `mcp_list_resources` | Read-only | `server_name` (string) | Lists the resources a target server exposes. |
 | `mcp_read_resource` | Read-only | `server_name` (string), `uri` (string) | Reads one resource's contents from a target server by URI. |
 

@@ -48,13 +48,17 @@ data: {"type":"content_block_stop","index":%d}
 }
 
 func wireFinish(stop string) string {
-	return `event: message_delta
-data: {"type":"message_delta","delta":{"stop_reason":"` + stop + `"},"usage":{"output_tokens":4096}}
+	outTokens := 16
+	if stop == "max_tokens" {
+		outTokens = 4096
+	}
+	return fmt.Sprintf(`event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":%q},"usage":{"output_tokens":%d}}
 
 event: message_stop
 data: {"type":"message_stop"}
 
-`
+`, stop, outTokens)
 }
 
 const wireAnswer = `event: content_block_start
@@ -232,6 +236,32 @@ func TestToolErrorWireEncodingAcrossAdapters(t *testing.T) {
 						BaseURL:  url,
 						Validate: func(llm.Request) error { return nil },
 						Header:   func() (http.Header, error) { return http.Header{}, nil },
+					}),
+					cap: llm.Capability{
+						Provider:          "test-provider",
+						Model:             "local-model",
+						ContextWindow:     128000,
+						MaxOutputTokens:   8192,
+						SupportsTools:     true,
+						SupportsStreaming: true,
+					},
+				}
+			},
+			bodies:    []string{openaiWireToolCall, openaiWireAnswer},
+			wantEmpty: `{"role":"tool","tool_call_id":"call_A","content":"ERROR: (no output)"}`,
+			wantText:  `{"role":"tool","tool_call_id":"call_A","content":"ERROR: boom"}`,
+		},
+		{
+			name:  "openaicompat_passthrough",
+			model: "local-model",
+			newProvider: func(url string) llm.Provider {
+				return &openAICompatTestProvider{
+					Adapter: openaicompat.New(openaicompat.Options{
+						Name:            "test-provider",
+						BaseURL:         url,
+						Validate:        func(llm.Request) error { return nil },
+						Header:          func() (http.Header, error) { return http.Header{}, nil },
+						FormatToolError: openaicompat.PassthroughToolError,
 					}),
 					cap: llm.Capability{
 						Provider:          "test-provider",

@@ -65,16 +65,16 @@ const (
 // *failure* to compensate is worse: the call surfaces as prose, the loop sees no
 // tool calls, and a turn that did nothing reports success.
 func extractFallbackToolCalls(rawText string, tools []llm.ToolSchema) (string, []llm.ToolCallBlock, []MalformedCall, FallbackFormat) {
-	return extractFallbackToolCallsWithIDs(rawText, tools, nil)
+	return extractFallbackToolCallsWithIDs(rawText, tools, nil, "")
 }
 
-func extractFallbackToolCallsWithIDs(rawText string, tools []llm.ToolSchema, idGen *callIDGenerator) (string, []llm.ToolCallBlock, []MalformedCall, FallbackFormat) {
+func extractFallbackToolCallsWithIDs(rawText string, tools []llm.ToolSchema, idGen *callIDGenerator, stop llm.StopReason) (string, []llm.ToolCallBlock, []MalformedCall, FallbackFormat) {
 	trimmed := strings.TrimSpace(rawText)
 	if trimmed == "" {
 		return rawText, nil, nil, FallbackNone
 	}
 
-	if cleaned, calls, malformed := extractTaggedCalls(trimmed, tools, idGen); len(calls) > 0 || len(malformed) > 0 {
+	if cleaned, calls, malformed := extractTaggedCalls(trimmed, tools, idGen, stop); len(calls) > 0 || len(malformed) > 0 {
 		format := FallbackNone
 		var blocks []llm.ToolCallBlock
 		if len(calls) > 0 {
@@ -97,8 +97,12 @@ func extractFallbackToolCallsWithIDs(rawText string, tools []llm.ToolSchema, idG
 		return cleaned, blocks, malformed, format
 	}
 
-	if cleaned, calls := extractFencedCalls(trimmed, tools, idGen); len(calls) > 0 {
-		return cleaned, calls, nil, FallbackFencedJSON
+	if cleaned, calls, malformed := extractFencedCalls(trimmed, tools, idGen, stop); len(calls) > 0 || len(malformed) > 0 {
+		format := FallbackNone
+		if len(calls) > 0 {
+			format = FallbackFencedJSON
+		}
+		return cleaned, calls, malformed, format
 	}
 
 	return rawText, nil, nil, FallbackNone
@@ -123,7 +127,7 @@ type parsedCall struct {
 // can prompt the model to retry. When no tools are offered (chat-only mode),
 // <tool_call> markup is left untouched as prose with zero calls and zero
 // malformed entries.
-func extractTaggedCalls(data string, tools []llm.ToolSchema, idGen *callIDGenerator) (string, []parsedCall, []MalformedCall) {
+func extractTaggedCalls(data string, tools []llm.ToolSchema, idGen *callIDGenerator, stop llm.StopReason) (string, []parsedCall, []MalformedCall) {
 	const open, close = "<tool_call>", "</tool_call>"
 	if !strings.Contains(data, open) {
 		return data, nil, nil
@@ -165,7 +169,7 @@ func extractTaggedCalls(data string, tools []llm.ToolSchema, idGen *callIDGenera
 		payload := strings.TrimSpace(body[:end])
 		rest = body[end+len(close):]
 
-		parsed, failName, failReason, ok := parseCallPayload(payload, tools)
+		parsed, failName, failReason, ok := parseCallPayload(payload, tools, stop)
 		if ok {
 			calls = append(calls, parsed...)
 			continue
@@ -211,7 +215,7 @@ func extractTaggedCalls(data string, tools []llm.ToolSchema, idGen *callIDGenera
 // calls are returned even if the tool name is not in tools; Loop.runCall
 // enforces the offered set and returns InactiveNote for registered inactive
 // tools.
-func parseCallPayload(payload string, tools []llm.ToolSchema) ([]parsedCall, string, string, bool) {
+func parseCallPayload(payload string, tools []llm.ToolSchema, stop llm.StopReason) ([]parsedCall, string, string, bool) {
 	if len(tools) == 0 {
 		return nil, "", "", false
 	}
@@ -222,14 +226,14 @@ func parseCallPayload(payload string, tools []llm.ToolSchema) ([]parsedCall, str
 		}
 		return xml, "", "", true
 	}
-	name, args, failReason, ok := parseJSONCall(payload)
+	name, args, failReason, ok := parseJSONCall(payload, stop)
 	if !ok {
 		return nil, name, failReason, false
 	}
 	return []parsedCall{{name: name, args: args}}, "", "", true
 }
 
-func parseJSONCall(payload string) (string, json.RawMessage, string, bool) {
+func parseJSONCall(payload string, stop llm.StopReason) (string, json.RawMessage, string, bool) {
 	var body struct {
 		Name       string          `json:"name"`
 		Tool       string          `json:"tool"`
@@ -237,6 +241,9 @@ func parseJSONCall(payload string) (string, json.RawMessage, string, bool) {
 		Parameters json.RawMessage `json:"parameters"`
 	}
 	if err := json.Unmarshal([]byte(payload), &body); err != nil {
+		if stop == llm.StopMaxTokens {
+			return extractBestEffortName(payload), nil, "malformed JSON", false
+		}
 		// Models emit Python literals and trailing commas often enough that
 		// refusing them means dropping real calls. Repair, then insist the
 		// result is valid JSON — a payload that still will not parse is not a
@@ -260,7 +267,11 @@ func parseJSONCall(payload string) (string, json.RawMessage, string, bool) {
 			return name, json.RawMessage("{}"), "", true
 		}
 	}
-	object, ok := argumentsAsObject(sanitizeJSONArguments(string(args)))
+	rawArgs := args
+	if stop != llm.StopMaxTokens {
+		rawArgs = sanitizeJSONArguments(string(args))
+	}
+	object, ok := argumentsAsObject(rawArgs)
 	if !ok {
 		return name, nil, "arguments are not a JSON object", false
 	}
@@ -592,8 +603,9 @@ func typedParam(value, declared string) json.RawMessage {
 // is, and the rule fails closed: a fence followed by prose, or by a fence that
 // is not itself a call, makes the whole message prose and recovers nothing. The
 // <tag> form, which no explanation produces by accident, has no such rule.
-func extractFencedCalls(data string, tools []llm.ToolSchema, idGen *callIDGenerator) (string, []llm.ToolCallBlock) {
+func extractFencedCalls(data string, tools []llm.ToolSchema, idGen *callIDGenerator, stop llm.StopReason) (string, []llm.ToolCallBlock, []MalformedCall) {
 	var calls []llm.ToolCallBlock
+	var malformed []MalformedCall
 	var clean strings.Builder
 	rest := data
 	// proseAfterCall is set once anything other than another recovered call
@@ -611,6 +623,25 @@ func extractFencedCalls(data string, tools []llm.ToolSchema, idGen *callIDGenera
 		body := rest[start+3:]
 		end := strings.Index(body, "```")
 		if end < 0 {
+			if len(tools) > 0 {
+				inner := strings.TrimSpace(body)
+				inner = strings.TrimPrefix(inner, "json")
+				inner = strings.TrimSpace(inner)
+				if name := extractBestEffortName(inner); schemaOffers(tools, name) {
+					if len(calls) > 0 && strings.TrimSpace(rest[:start]) != "" {
+						proseAfterCall = true
+					}
+					clean.WriteString(rest[:start])
+					reason := fmt.Sprintf("unterminated fenced tool call (%d bytes): %q",
+						len(body), llm.TruncateForMessage(inner))
+					malformed = append(malformed, MalformedCall{
+						ID:     llm.CallID(idGen.next("fallback")),
+						Name:   llm.TruncateForMessage(name),
+						Reason: reason,
+					})
+					break
+				}
+			}
 			if len(calls) > 0 {
 				proseAfterCall = true
 			}
@@ -625,7 +656,7 @@ func extractFencedCalls(data string, tools []llm.ToolSchema, idGen *callIDGenera
 		if len(calls) > 0 && strings.TrimSpace(rest[:start]) != "" {
 			proseAfterCall = true
 		}
-		if name, args, _, ok := parseJSONCall(inner); ok && schemaOffers(tools, name) {
+		if name, args, _, ok := parseJSONCall(inner, stop); ok && schemaOffers(tools, name) {
 			clean.WriteString(rest[:start])
 			calls = append(calls, llm.ToolCallBlock{
 				ID:        llm.CallID(idGen.next("fallback")),
@@ -640,8 +671,8 @@ func extractFencedCalls(data string, tools []llm.ToolSchema, idGen *callIDGenera
 		}
 		rest = after
 	}
-	if len(calls) == 0 || proseAfterCall {
-		return data, nil
+	if (len(calls) == 0 && len(malformed) == 0) || proseAfterCall {
+		return data, nil, nil
 	}
-	return strings.TrimSpace(clean.String()), calls
+	return strings.TrimSpace(clean.String()), calls, malformed
 }

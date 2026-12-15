@@ -3,6 +3,7 @@ package devcouncil
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,12 +11,14 @@ import (
 	"net/url"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"unicode/utf8"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/Manvi/manvi/internal/hygiene"
+	"github.com/bharathvbcr/Manvi/manvi/internal/schemaval"
 	"github.com/bharathvbcr/Manvi/manvi/mcp"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
@@ -25,7 +28,7 @@ func (r *Registry) mcpTools() []tools.Tool {
 		{
 			Schema: schema("mcp_list_tools",
 				"List available tools from configured Model Context Protocol (MCP 2.0) servers and Open Plugins.",
-				`{"type":"object","properties":{"server_name":{"type":"string","description":"optional server name to filter by"},"include_schemas":{"type":"boolean","description":"include full inputSchema payloads (defaults to true for single-server listings and false for multi-server listings)"}},"required":[],"additionalProperties":false}`),
+				`{"type":"object","properties":{"server_name":{"type":"string","description":"optional server name to filter by"},"tool_name":{"type":"string","description":"optional exact tool name to inspect with its full schema"},"include_schemas":{"type":"boolean","description":"include full inputSchema payloads (defaults to true for single-server or tool_name lookups and false for multi-server listings)"},"cursor":{"type":"string","description":"optional pagination cursor returned by a previous mcp_list_tools call"}},"required":[],"additionalProperties":false}`),
 			Group:      tools.GroupMCP,
 			ThirdParty: true,
 			ReadOnly:   true,
@@ -35,7 +38,7 @@ func (r *Registry) mcpTools() []tools.Tool {
 		{
 			Schema: schema("mcp_call_tool",
 				"Call a tool on an external MCP 2.0 server or Open Plugin over stateless JSON-RPC.",
-				`{"type":"object","properties":{"server_name":{"type":"string","description":"target MCP server name"},"tool_name":{"type":"string","description":"tool name to invoke"},"arguments":{"type":"object","description":"tool arguments object"}},"required":["server_name","tool_name","arguments"],"additionalProperties":false}`),
+				`{"type":"object","properties":{"server_name":{"type":"string","description":"target MCP server name"},"tool_name":{"type":"string","description":"tool name to invoke"},"arguments":{"type":["object","string"],"description":"tool arguments object (optional; defaults to {})"}},"required":["server_name","tool_name"],"additionalProperties":false}`),
 			Group:      tools.GroupMCP,
 			ThirdParty: true,
 			Handler:    r.mcpCallTool,
@@ -44,7 +47,7 @@ func (r *Registry) mcpTools() []tools.Tool {
 		{
 			Schema: schema("mcp_list_resources",
 				"List resources exposed by a target MCP server.",
-				`{"type":"object","properties":{"server_name":{"type":"string","description":"target MCP server name"}},"required":["server_name"],"additionalProperties":false}`),
+				`{"type":"object","properties":{"server_name":{"type":"string","description":"target MCP server name"},"cursor":{"type":"string","description":"optional pagination cursor returned by a previous mcp_list_resources call"}},"required":["server_name"],"additionalProperties":false}`),
 			Group:      tools.GroupMCP,
 			ThirdParty: true,
 			ReadOnly:   true,
@@ -54,7 +57,7 @@ func (r *Registry) mcpTools() []tools.Tool {
 		{
 			Schema: schema("mcp_read_resource",
 				"Read the contents of a resource from a target MCP server by URI.",
-				`{"type":"object","properties":{"server_name":{"type":"string","description":"target MCP server name"},"uri":{"type":"string","description":"resource URI"}},"required":["server_name","uri"],"additionalProperties":false}`),
+				`{"type":"object","properties":{"server_name":{"type":"string","description":"target MCP server name"},"uri":{"type":"string","description":"resource URI"},"offset":{"type":"integer","minimum":0,"description":"optional byte offset for continuing a large text resource"},"limit":{"type":"integer","minimum":1,"description":"optional maximum byte budget for a text resource chunk"}},"required":["server_name","uri"],"additionalProperties":false}`),
 			Group:      tools.GroupMCP,
 			ThirdParty: true,
 			ReadOnly:   true,
@@ -275,58 +278,161 @@ func formatMCPListedTools(list []mcp.Tool, includeSchemas bool) []mcpListedTool 
 }
 
 // maxMCPListBudget reserves headroom inside maxMCPResultBytes for the degraded
-// note array and any policy demotion suffix appended by annotate.
+// note array, pagination metadata, and any policy demotion suffix appended by annotate.
 const maxMCPListBudget = maxMCPResultBytes - 1024
 
-func buildSingleServerListResult(server string, tList []mcp.Tool, includeSchemas bool) tools.Result {
-	listed := formatMCPListedTools(tList, includeSchemas)
-	payload := map[string]any{
-		"server": server,
-		"tools":  listed,
+func parseMCPCursor(cursor string) (int, error) {
+	trimmed := strings.TrimSpace(cursor)
+	if trimmed == "" {
+		return 0, nil
 	}
-	if data, err := json.Marshal(payload); err == nil && len(data) <= maxMCPResultBytes {
-		return tools.Result{Text: string(data)}
+	n, err := strconv.Atoi(trimmed)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("invalid pagination cursor %q: must be a non-negative integer offset", cursor)
 	}
-
-	stripped := formatMCPListedTools(tList, false)
-	if includeSchemas {
-		note := fmt.Sprintf("mcp_list_tools for %q exceeded the %d-byte budget with schemas; omitted inputSchema payloads",
-			server, maxMCPResultBytes)
-		strippedPayload := map[string]any{
-			"server": server,
-			"tools":  stripped,
-		}
-		res := okDegraded(strippedPayload, []string{note})
-		if !res.IsError && len(res.Text) <= maxMCPListBudget {
-			return res
-		}
-	}
-
-	kept := make([]mcpListedTool, 0, len(stripped))
-	used := len(server) + 64
-	for _, item := range stripped {
-		encoded, err := json.Marshal(item)
-		if err != nil {
-			continue
-		}
-		if used+len(encoded)+1 > maxMCPListBudget {
-			break
-		}
-		kept = append(kept, item)
-		used += len(encoded) + 1
-	}
-	note := fmt.Sprintf("mcp_list_tools for %q exceeded the %d-byte budget; showing %d of %d tools without inputSchema payloads",
-		server, maxMCPResultBytes, len(kept), len(tList))
-	return okDegraded(map[string]any{
-		"server": server,
-		"tools":  kept,
-	}, []string{note})
+	return n, nil
 }
 
-func buildMultiServerListResult(servers []mcp.ServerTools, includeSchemas bool) tools.Result {
+func brokerMCPToolListSingle(server string, tList []mcp.Tool, toolName string, includeSchemas bool, cursor string) tools.Result {
+	if toolName != "" {
+		var matched []mcp.Tool
+		for _, t := range tList {
+			if t.Name == toolName {
+				matched = append(matched, t)
+				break
+			}
+		}
+		if len(matched) == 0 {
+			return tools.Errorf("tool %q not found on MCP server %q", toolName, server)
+		}
+		listed := formatMCPListedTools(matched, includeSchemas)
+		payload := map[string]any{
+			"server": server,
+			"tools":  listed,
+		}
+		if data, err := json.Marshal(payload); err == nil && len(data) <= maxMCPListBudget {
+			return tools.Result{Text: string(data)}
+		}
+		stripped := formatMCPListedTools(matched, false)
+		note := fmt.Sprintf("mcp_list_tools for %q/%q exceeded the %d-byte budget with schema; omitted inputSchema payload",
+			server, toolName, maxMCPResultBytes)
+		return okDegraded(map[string]any{
+			"server": server,
+			"tools":  stripped,
+		}, []string{note})
+	}
+
+	start, err := parseMCPCursor(cursor)
+	if err != nil {
+		return tools.Errorf("%v", err)
+	}
+	if start > len(tList) {
+		start = len(tList)
+	}
+
+	if start == 0 {
+		listed := formatMCPListedTools(tList, includeSchemas)
+		payload := map[string]any{
+			"server": server,
+			"tools":  listed,
+		}
+		if data, err := json.Marshal(payload); err == nil && len(data) <= maxMCPListBudget {
+			return tools.Result{Text: string(data)}
+		}
+	}
+
+	pack := func(withSchemas bool) ([]mcpListedTool, int) {
+		slice := formatMCPListedTools(tList[start:], withSchemas)
+		kept := make([]mcpListedTool, 0, len(slice))
+		used := len(server) + 128
+		for _, item := range slice {
+			encoded, err := json.Marshal(item)
+			if err != nil {
+				continue
+			}
+			if len(kept) > 0 && used+len(encoded)+1 > maxMCPListBudget {
+				break
+			}
+			if len(kept) == 0 && used+len(encoded)+1 > maxMCPListBudget {
+				return nil, 0
+			}
+			kept = append(kept, item)
+			used += len(encoded) + 1
+		}
+		return kept, start + len(kept)
+	}
+
+	schemasOmitted := false
+	kept, nextIdx := pack(includeSchemas)
+	if len(kept) == 0 && start < len(tList) && includeSchemas {
+		kept, nextIdx = pack(false)
+		schemasOmitted = true
+	}
+	if len(kept) == 0 && start < len(tList) {
+		// Even a single schema-less entry exceeded the budget; truncate its description.
+		item := formatMCPListedTools(tList[start:start+1], false)[0]
+		item.Description = truncateUTF8Bytes(item.Description, 1024)
+		kept = []mcpListedTool{item}
+		nextIdx = start + 1
+		schemasOmitted = true
+	}
+
+	payload := map[string]any{
+		"server": server,
+		"tools":  kept,
+		"total":  len(tList),
+	}
+	var notes []string
+	if nextIdx < len(tList) {
+		nextCursor := strconv.Itoa(nextIdx)
+		payload["next_cursor"] = nextCursor
+		notes = append(notes, fmt.Sprintf("mcp_list_tools for %q returned %d of %d tools (offset %d); pass cursor=%q for the next page or tool_name to inspect one tool",
+			server, len(kept), len(tList), start, nextCursor))
+	}
+	if schemasOmitted {
+		notes = append(notes, fmt.Sprintf("mcp_list_tools for %q omitted inputSchema payloads on this page to stay within the %d-byte budget (pass tool_name to inspect one tool's schema)",
+			server, maxMCPResultBytes))
+	}
+	if len(notes) > 0 {
+		return okDegraded(payload, notes)
+	}
+	return ok(payload)
+}
+
+func brokerMCPToolListMulti(servers []mcp.ServerTools, toolName string, includeSchemas bool, cursor string) tools.Result {
+	filtered := servers
+	if toolName != "" {
+		filtered = make([]mcp.ServerTools, 0, len(servers))
+		for _, s := range servers {
+			if s.Error != "" {
+				filtered = append(filtered, s)
+				continue
+			}
+			var matched []mcp.Tool
+			for _, t := range s.Tools {
+				if t.Name == toolName {
+					matched = append(matched, t)
+					break
+				}
+			}
+			if len(matched) > 0 {
+				filtered = append(filtered, mcp.ServerTools{
+					Server: s.Server,
+					Tools:  matched,
+					Static: s.Static,
+				})
+			}
+		}
+	}
+
+	start, err := parseMCPCursor(cursor)
+	if err != nil {
+		return tools.Errorf("%v", err)
+	}
+
 	formatAll := func(withSchemas bool) []mcpListedServer {
-		out := make([]mcpListedServer, len(servers))
-		for i, s := range servers {
+		out := make([]mcpListedServer, len(filtered))
+		for i, s := range filtered {
 			out[i] = mcpListedServer{
 				Server: s.Server,
 				Tools:  formatMCPListedTools(s.Tools, withSchemas),
@@ -337,69 +443,130 @@ func buildMultiServerListResult(servers []mcp.ServerTools, includeSchemas bool) 
 		return out
 	}
 
-	listed := formatAll(includeSchemas)
-	payload := map[string]any{"servers": listed}
-	if data, err := json.Marshal(payload); err == nil && len(data) <= maxMCPResultBytes {
-		return tools.Result{Text: string(data)}
-	}
-
-	stripped := formatAll(false)
-	if includeSchemas {
-		note := fmt.Sprintf("mcp_list_tools exceeded the %d-byte budget with schemas; omitted inputSchema payloads (pass server_name with include_schemas: true to inspect one server)",
-			maxMCPResultBytes)
-		res := okDegraded(map[string]any{"servers": stripped}, []string{note})
-		if !res.IsError && len(res.Text) <= maxMCPListBudget {
-			return res
+	if start == 0 {
+		listed := formatAll(includeSchemas)
+		payload := map[string]any{"servers": listed}
+		if data, err := json.Marshal(payload); err == nil && len(data) <= maxMCPListBudget {
+			return tools.Result{Text: string(data)}
 		}
 	}
 
 	totalTools := 0
-	for _, s := range stripped {
+	for _, s := range filtered {
 		totalTools += len(s.Tools)
 	}
-	keptServers := make([]mcpListedServer, 0, len(stripped))
-	shownTools := 0
-	used := 64
-	for _, s := range stripped {
-		entry := mcpListedServer{
-			Server: s.Server,
-			Error:  s.Error,
-			Static: s.Static,
-		}
-		headerBytes, err := json.Marshal(entry)
-		if err != nil {
-			continue
-		}
-		if used+len(headerBytes)+2 > maxMCPListBudget {
-			break
-		}
-		used += len(headerBytes) + 2
-		for _, t := range s.Tools {
-			tb, err := json.Marshal(t)
-			if err != nil {
+
+	pack := func(withSchemas bool) ([]mcpListedServer, int, int) {
+		all := formatAll(withSchemas)
+		keptServers := make([]mcpListedServer, 0, len(all))
+		used := 128
+		flatIdx := 0
+		shownTools := 0
+		nextFlatIdx := start
+		budgetHit := false
+
+		for _, s := range all {
+			if len(s.Tools) == 0 {
+				if start == 0 && !budgetHit {
+					entry := mcpListedServer{Server: s.Server, Error: s.Error, Static: s.Static}
+					hb, err := json.Marshal(entry)
+					if err == nil && used+len(hb)+2 <= maxMCPListBudget {
+						keptServers = append(keptServers, entry)
+						used += len(hb) + 2
+					}
+				}
 				continue
 			}
-			if used+len(tb)+1 > maxMCPListBudget {
+			if flatIdx+len(s.Tools) <= start {
+				flatIdx += len(s.Tools)
+				continue
+			}
+			entry := mcpListedServer{Server: s.Server, Error: s.Error, Static: s.Static}
+			hb, err := json.Marshal(entry)
+			if err != nil {
+				flatIdx += len(s.Tools)
+				continue
+			}
+			if used+len(hb)+2 > maxMCPListBudget {
+				budgetHit = true
 				break
 			}
-			entry.Tools = append(entry.Tools, t)
-			used += len(tb) + 1
-			shownTools++
+			used += len(hb) + 2
+			for _, t := range s.Tools {
+				if flatIdx < start {
+					flatIdx++
+					continue
+				}
+				tb, err := json.Marshal(t)
+				if err != nil {
+					flatIdx++
+					continue
+				}
+				if used+len(tb)+1 > maxMCPListBudget {
+					budgetHit = true
+					break
+				}
+				entry.Tools = append(entry.Tools, t)
+				used += len(tb) + 1
+				shownTools++
+				flatIdx++
+				nextFlatIdx = flatIdx
+			}
+			if len(entry.Tools) > 0 || entry.Error != "" {
+				keptServers = append(keptServers, entry)
+			}
+			if budgetHit {
+				break
+			}
 		}
-		keptServers = append(keptServers, entry)
+		return keptServers, shownTools, nextFlatIdx
 	}
-	note := fmt.Sprintf("mcp_list_tools exceeded the %d-byte budget; showing %d of %d tools across %d of %d servers (pass server_name to inspect one server)",
-		maxMCPResultBytes, shownTools, totalTools, len(keptServers), len(servers))
-	return okDegraded(map[string]any{"servers": keptServers}, []string{note})
+
+	schemasOmitted := false
+	keptServers, shownTools, nextIdx := pack(includeSchemas)
+	if shownTools == 0 && start < totalTools && includeSchemas {
+		keptServers, shownTools, nextIdx = pack(false)
+		schemasOmitted = true
+	}
+
+	payload := map[string]any{
+		"servers": keptServers,
+		"total":   totalTools,
+	}
+	var notes []string
+	if nextIdx < totalTools {
+		nextCursor := strconv.Itoa(nextIdx)
+		payload["next_cursor"] = nextCursor
+		notes = append(notes, fmt.Sprintf("mcp_list_tools returned %d of %d tools across %d server(s); pass cursor=%q for the next page (or server_name + tool_name to inspect one tool)",
+			shownTools, totalTools, len(keptServers), nextCursor))
+	}
+	if schemasOmitted {
+		notes = append(notes, fmt.Sprintf("mcp_list_tools exceeded the %d-byte budget with schemas; omitted inputSchema payloads (pass server_name and tool_name to inspect one tool's schema)",
+			maxMCPResultBytes))
+	}
+	if len(notes) > 0 {
+		return okDegraded(payload, notes)
+	}
+	return ok(payload)
 }
 
 func (r *Registry) mcpListTools(ctx context.Context, call tools.Call) tools.Result {
 	var args struct {
 		ServerName     string `json:"server_name,omitempty"`
+		ToolName       string `json:"tool_name,omitempty"`
 		IncludeSchemas *bool  `json:"include_schemas,omitempty"`
+		Cursor         string `json:"cursor,omitempty"`
 	}
 	if err := decode(call, &args); err != nil {
 		return tools.Errorf("bad arguments: %v", err)
+	}
+	if args.ToolName != "" {
+		if err := mcp.ValidateToolName(args.ToolName); err != nil {
+			return tools.Errorf("%v", err)
+		}
+	}
+	if _, err := parseMCPCursor(args.Cursor); err != nil {
+		return tools.Errorf("%v", err)
 	}
 
 	mgr := r.getMCPManager()
@@ -442,17 +609,17 @@ func (r *Registry) mcpListTools(ctx context.Context, call tools.Call) tools.Resu
 		if args.IncludeSchemas != nil {
 			includeSchemas = *args.IncludeSchemas
 		}
-		return annotate(buildSingleServerListResult(args.ServerName, tList, includeSchemas), decision)
+		return annotate(brokerMCPToolListSingle(args.ServerName, tList, args.ToolName, includeSchemas, args.Cursor), decision)
 	}
 
 	if err := mgr.Unavailable(); err != nil {
 		return tools.Errorf("listing MCP tools: %v", err)
 	}
-	includeSchemas := false
+	includeSchemas := args.ToolName != ""
 	if args.IncludeSchemas != nil {
 		includeSchemas = *args.IncludeSchemas
 	}
-	return r.listAllMCPTools(ctx, mgr, includeSchemas)
+	return r.listAllMCPTools(ctx, mgr, args.ToolName, includeSchemas, args.Cursor)
 }
 
 // listAllMCPTools surveys every server, consulting the gate first for each one
@@ -460,7 +627,7 @@ func (r *Registry) mcpListTools(ctx context.Context, call tools.Call) tools.Resu
 // the refusal as its Error, so it is not mistaken for a server with no tools;
 // the servers that need no process (a manifest's static list) and the ones that
 // cannot start (their own refusal says why) are surveyed as before.
-func (r *Registry) listAllMCPTools(ctx context.Context, mgr *mcp.Manager, includeSchemas bool) tools.Result {
+func (r *Registry) listAllMCPTools(ctx context.Context, mgr *mcp.Manager, toolName string, includeSchemas bool, cursor string) tools.Result {
 	names := mgr.ServerNames()
 	// One read of the authorization list for the whole survey: the gate is asked
 	// about the servers this read says would start, and the same read decides
@@ -520,7 +687,7 @@ func (r *Registry) listAllMCPTools(ctx context.Context, mgr *mcp.Manager, includ
 		servers = append(servers, byName[name])
 	}
 
-	result := buildMultiServerListResult(servers, includeSchemas)
+	result := brokerMCPToolListMulti(servers, toolName, includeSchemas, cursor)
 	if len(denials) > 0 {
 		result.Denials = denials
 		if gatedCount > 0 && len(denials) == gatedCount && !succeeded {
@@ -712,6 +879,50 @@ func (r *Registry) gateMCPAccess(ctx context.Context, verb, target string) (poli
 	return decision, nil
 }
 
+// decodeMCPCallArguments decodes the arguments field of mcp_call_tool.
+// Omitted or empty arguments default to an empty JSON object ({}). A single
+// layer of stringified JSON object (e.g. "{\"k\":\"v\"}") is unwrapped and
+// strictly decoded; null, double-encoded strings, arrays, primitives, and
+// malformed or duplicate-key JSON are rejected.
+func decodeMCPCallArguments(raw json.RawMessage) (map[string]any, error) {
+	rawArgs := bytes.TrimSpace(raw)
+	if len(rawArgs) == 0 {
+		return map[string]any{}, nil
+	}
+	if bytes.Equal(rawArgs, []byte("null")) {
+		return nil, errors.New("arguments must be a JSON object, not null")
+	}
+	if rawArgs[0] == '"' {
+		var inner string
+		if err := json.Unmarshal(rawArgs, &inner); err != nil {
+			return nil, fmt.Errorf("bad arguments: %w", err)
+		}
+		innerTrimmed := strings.TrimSpace(inner)
+		if innerTrimmed == "" {
+			return nil, errors.New("arguments must be a JSON object")
+		}
+		if innerTrimmed == "null" {
+			return nil, errors.New("arguments must be a JSON object, not null")
+		}
+		if innerTrimmed[0] != '{' {
+			return nil, errors.New("arguments must be a JSON object")
+		}
+		rawArgs = []byte(innerTrimmed)
+	}
+	if rawArgs[0] != '{' {
+		return nil, errors.New("arguments must be a JSON object")
+	}
+	val, err := schemaval.DecodeStrictJSONValue(rawArgs)
+	if err != nil {
+		return nil, fmt.Errorf("bad arguments: %w", err)
+	}
+	toolArgs, ok := val.(map[string]any)
+	if !ok || toolArgs == nil {
+		return nil, errors.New("arguments must be a JSON object")
+	}
+	return toolArgs, nil
+}
+
 func (r *Registry) mcpCallTool(ctx context.Context, call tools.Call) tools.Result {
 	var args struct {
 		ServerName string          `json:"server_name"`
@@ -734,22 +945,9 @@ func (r *Registry) mcpCallTool(ctx context.Context, call tools.Call) tools.Resul
 		return tools.Errorf("%v", err)
 	}
 
-	rawArgs := bytes.TrimSpace(args.Arguments)
-	if len(rawArgs) == 0 {
-		return tools.Errorf("arguments is required and must be a JSON object")
-	}
-	if bytes.Equal(rawArgs, []byte("null")) {
-		return tools.Errorf("arguments must be a JSON object, not null")
-	}
-	if rawArgs[0] != '{' {
-		return tools.Errorf("arguments must be a JSON object")
-	}
-	var toolArgs map[string]any
-	if err := json.Unmarshal(rawArgs, &toolArgs); err != nil {
-		return tools.Errorf("bad arguments: %v", err)
-	}
-	if toolArgs == nil {
-		return tools.Errorf("arguments must be a JSON object")
+	toolArgs, err := decodeMCPCallArguments(args.Arguments)
+	if err != nil {
+		return tools.Errorf("%v", err)
 	}
 
 	mgr := r.getMCPManager()
@@ -770,8 +968,8 @@ func (r *Registry) mcpCallTool(ctx context.Context, call tools.Call) tools.Resul
 		inputSchema = cached.InputSchema
 	}
 	if len(inputSchema) > 0 {
-		if err := mcp.ValidateToolArguments(inputSchema, toolArgs); err != nil {
-			return tools.Errorf("invalid arguments for %s/%s: %v", args.ServerName, args.ToolName, err)
+		if err := mcp.ValidateToolArgumentsFor(args.ServerName, args.ToolName, inputSchema, toolArgs); err != nil {
+			return tools.Errorf("%s", err.Error())
 		}
 	}
 
@@ -1116,9 +1314,186 @@ func truncateUTF8Bytes(s string, maxBytes int) string {
 	return cut
 }
 
+type mcpBrokeredResourceContent struct {
+	URI        string `json:"uri,omitempty"`
+	MIMEType   string `json:"mimeType,omitempty"`
+	Text       string `json:"text,omitempty"`
+	Summary    string `json:"summary,omitempty"`
+	BlobBytes  int    `json:"blob_bytes,omitempty"`
+	Truncated  bool   `json:"truncated,omitempty"`
+	NextOffset *int   `json:"next_offset,omitempty"`
+}
+
+func brokerMCPResourceList(server string, resources []mcp.Resource, cursor string) tools.Result {
+	start, err := parseMCPCursor(cursor)
+	if err != nil {
+		return tools.Errorf("%v", err)
+	}
+	if start > len(resources) {
+		start = len(resources)
+	}
+
+	if start == 0 {
+		payload := map[string]any{
+			"server":    server,
+			"resources": resources,
+		}
+		if data, err := json.Marshal(payload); err == nil && len(data) <= maxMCPListBudget {
+			return tools.Result{Text: string(data)}
+		}
+	}
+
+	kept := make([]mcp.Resource, 0, len(resources)-start)
+	used := len(server) + 128
+	for _, res := range resources[start:] {
+		encoded, err := json.Marshal(res)
+		if err != nil {
+			continue
+		}
+		if len(kept) > 0 && used+len(encoded)+1 > maxMCPListBudget {
+			break
+		}
+		if len(kept) == 0 && used+len(encoded)+1 > maxMCPListBudget {
+			trimmed := res
+			trimmed.Description = truncateUTF8Bytes(trimmed.Description, 1024)
+			kept = append(kept, trimmed)
+			break
+		}
+		kept = append(kept, res)
+		used += len(encoded) + 1
+	}
+
+	nextIdx := start + len(kept)
+	payload := map[string]any{
+		"server":    server,
+		"resources": kept,
+		"total":     len(resources),
+	}
+	if nextIdx < len(resources) {
+		nextCursor := strconv.Itoa(nextIdx)
+		payload["next_cursor"] = nextCursor
+		note := fmt.Sprintf("mcp_list_resources for %q returned %d of %d resources (offset %d); pass cursor=%q for the next page",
+			server, len(kept), len(resources), start, nextCursor)
+		return okDegraded(payload, []string{note})
+	}
+	return ok(payload)
+}
+
+func advanceUTF8Offset(s string, offset int) int {
+	if offset <= 0 {
+		return 0
+	}
+	if offset >= len(s) {
+		return len(s)
+	}
+	for offset < len(s) && !utf8.RuneStart(s[offset]) {
+		offset++
+	}
+	return offset
+}
+
+func fitJSONTextChunk(s string, maxEncodedBytes int) string {
+	if maxEncodedBytes <= 2 || s == "" {
+		return ""
+	}
+	if enc, err := json.Marshal(s); err == nil && len(enc) <= maxEncodedBytes {
+		return s
+	}
+	// Binary search the largest valid UTF-8 prefix whose JSON encoding fits.
+	lo, hi := 0, min(len(s), maxEncodedBytes)
+	for lo < hi {
+		mid := lo + (hi-lo+1)/2
+		cand := truncateUTF8Bytes(s, mid)
+		if enc, err := json.Marshal(cand); err == nil && len(enc) <= maxEncodedBytes {
+			lo = len(cand)
+		} else {
+			hi = mid - 1
+		}
+	}
+	return truncateUTF8Bytes(s, lo)
+}
+
+func brokerMCPResourceRead(server, uri string, contents []mcp.ResourceContent, offset, limit int) tools.Result {
+	budget := maxMCPListBudget
+	if limit > 0 && limit < budget {
+		budget = limit
+	}
+	overhead := len(server) + len(uri) + 256
+	remaining := budget - overhead
+	if remaining < 64 {
+		remaining = 64
+	}
+	if limit > 0 && limit < remaining {
+		remaining = limit
+	}
+
+	rendered := make([]mcpBrokeredResourceContent, 0, len(contents))
+	var notes []string
+
+	for _, c := range contents {
+		item := mcpBrokeredResourceContent{
+			URI:      c.URI,
+			MIMEType: c.MIMEType,
+		}
+		if c.Blob != "" {
+			blobBytes := len(c.Blob)
+			if decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(c.Blob)); err == nil {
+				blobBytes = len(decoded)
+			}
+			item.Summary = fmt.Sprintf("[blob: %d bytes]", blobBytes)
+			item.BlobBytes = blobBytes
+		}
+		if c.Text != "" {
+			escaped := hygiene.Escape(c.Text)
+			start := advanceUTF8Offset(escaped, offset)
+			if start >= len(escaped) {
+				if offset > 0 {
+					notes = append(notes, fmt.Sprintf("offset %d is at or past the end of resource %q (%d bytes)", offset, uri, len(escaped)))
+				}
+			} else {
+				rem := escaped[start:]
+				maxTextBytes := remaining
+				if limit > 0 && limit < maxTextBytes {
+					maxTextBytes = limit
+				}
+				chunk := fitJSONTextChunk(rem, maxTextBytes+2)
+				if limit > 0 && len(chunk) > limit {
+					chunk = truncateUTF8Bytes(chunk, limit)
+				}
+				item.Text = chunk
+				if enc, err := json.Marshal(chunk); err == nil {
+					remaining -= len(enc)
+					if remaining < 0 {
+						remaining = 0
+					}
+				}
+				if len(chunk) < len(rem) {
+					next := start + len(chunk)
+					item.Truncated = true
+					item.NextOffset = &next
+					notes = append(notes, fmt.Sprintf("resource %q text was truncated at %d bytes; pass offset=%d to continue",
+						uri, len(chunk), next))
+				}
+			}
+		}
+		rendered = append(rendered, item)
+	}
+
+	payload := map[string]any{
+		"server":   server,
+		"uri":      uri,
+		"contents": rendered,
+	}
+	if len(notes) > 0 {
+		return okDegraded(payload, notes)
+	}
+	return ok(payload)
+}
+
 func (r *Registry) mcpListResources(ctx context.Context, call tools.Call) tools.Result {
 	var args struct {
 		ServerName string `json:"server_name"`
+		Cursor     string `json:"cursor,omitempty"`
 	}
 	if err := decode(call, &args); err != nil {
 		return tools.Errorf("bad arguments: %v", err)
@@ -1128,6 +1503,9 @@ func (r *Registry) mcpListResources(ctx context.Context, call tools.Call) tools.
 	}
 
 	if err := mcp.ValidateServerName(args.ServerName); err != nil {
+		return tools.Errorf("%v", err)
+	}
+	if _, err := parseMCPCursor(args.Cursor); err != nil {
 		return tools.Errorf("%v", err)
 	}
 
@@ -1153,16 +1531,15 @@ func (r *Registry) mcpListResources(ctx context.Context, call tools.Call) tools.
 		return annotate(tools.Errorf("listing resources on %s: %v", args.ServerName, err), decision)
 	}
 
-	return annotate(ok(map[string]any{
-		"server":    args.ServerName,
-		"resources": res,
-	}), decision)
+	return annotate(brokerMCPResourceList(args.ServerName, res, args.Cursor), decision)
 }
 
 func (r *Registry) mcpReadResource(ctx context.Context, call tools.Call) tools.Result {
 	var args struct {
 		ServerName string `json:"server_name"`
 		URI        string `json:"uri"`
+		Offset     int    `json:"offset,omitempty"`
+		Limit      int    `json:"limit,omitempty"`
 	}
 	if err := decode(call, &args); err != nil {
 		return tools.Errorf("bad arguments: %v", err)
@@ -1172,6 +1549,12 @@ func (r *Registry) mcpReadResource(ctx context.Context, call tools.Call) tools.R
 	}
 	if strings.TrimSpace(args.URI) == "" {
 		return tools.Errorf("uri is required")
+	}
+	if args.Offset < 0 {
+		return tools.Errorf("offset must be >= 0, got %d", args.Offset)
+	}
+	if args.Limit < 0 {
+		return tools.Errorf("limit must be >= 1, got %d", args.Limit)
 	}
 
 	if err := mcp.ValidateServerName(args.ServerName); err != nil {
@@ -1200,9 +1583,5 @@ func (r *Registry) mcpReadResource(ctx context.Context, call tools.Call) tools.R
 			decision)
 	}
 
-	return annotate(ok(map[string]any{
-		"server":   args.ServerName,
-		"uri":      args.URI,
-		"contents": contents,
-	}), decision)
+	return annotate(brokerMCPResourceRead(args.ServerName, args.URI, contents, args.Offset, args.Limit), decision)
 }

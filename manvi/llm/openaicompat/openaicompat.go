@@ -29,6 +29,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -130,9 +131,10 @@ type Options struct {
 	ResolveToolMode func(ctx context.Context, req llm.Request) ToolMode
 	// FormatToolError formats the content of a failed tool result (IsError: true)
 	// for the OpenAI-compatible role:"tool" wire message, which has no native
-	// is_error field. Nil (the default) sends the result text unchanged;
-	// transport.FormatToolError is available for hosts that want the "ERROR: "
-	// marker the Gemini wire carries.
+	// is_error field. Nil defaults to transport.FormatToolError, which marks
+	// failed results with "ERROR: " (and empty failures with "ERROR: (no output)").
+	// Callers that require raw, unformatted error text can opt out by passing
+	// PassthroughToolError (or another identity func(string) string).
 	FormatToolError func(string) string
 	// HeaderTimeout bounds the wait for response headers: zero keeps the
 	// transport's default for the endpoint (see transport.Client) unless
@@ -140,6 +142,14 @@ type Options struct {
 	// the bound. It is a time-to-first-byte limit and never cuts off a stream
 	// that is already flowing.
 	HeaderTimeout time.Duration
+	// ProbeRuntimeContext, when set, queries the backend for the active runtime
+	// context window of model. Nil disables custom probing.
+	ProbeRuntimeContext func(ctx context.Context, model string) (int, bool)
+	// EnableRuntimeContextProbe enables built-in short-timeout probing of local
+	// OpenAI-compatible runtime metadata endpoints (/props, /health, /models)
+	// when ProbeRuntimeContext is nil. Off by default so hosted providers with
+	// static catalogues never issue probe requests.
+	EnableRuntimeContextProbe bool
 
 	// stallClock drives the stall watchdog. Unexported because production has
 	// exactly one clock and a nil value is it; the seam exists so a test can
@@ -149,6 +159,11 @@ type Options struct {
 	// TestASlowButLiveStreamOutlivesTheStallTimeout.
 	stallClock transport.StallClock
 }
+
+// PassthroughToolError returns a failed tool result's text unchanged. Pass it
+// as Options.FormatToolError to opt out of the default transport.FormatToolError
+// "ERROR: " prefixing when raw error payloads are required on the wire.
+func PassthroughToolError(text string) string { return text }
 
 // MaxDecodedResponseBytes bounds how much of one response a stream will hold.
 //
@@ -211,6 +226,9 @@ func New(opts Options) *Adapter {
 	if opts.StallTimeout == 0 {
 		opts.StallTimeout = DefaultStallTimeout
 	}
+	if opts.FormatToolError == nil {
+		opts.FormatToolError = transport.FormatToolError
+	}
 	client := transport.New(opts.Name, opts.BaseURL, opts.Header)
 	switch {
 	case opts.HeaderTimeout > 0:
@@ -232,10 +250,153 @@ func (a *Adapter) BaseURL() string { return a.opts.BaseURL }
 // package does not model, such as model discovery.
 func (a *Adapter) Client() *transport.Client { return a.client }
 
+const (
+	defaultRuntimeProbeTimeout = 1500 * time.Millisecond
+	maxRuntimeProbeBytes       = 1 << 20
+	maxPlausibleRuntimeWindow  = 1 << 24
+)
+
+// ProbeRuntimeContext queries the server for the active runtime context window
+// of model when runtime probing is enabled on Options. It honours ctx's
+// deadline (applying a strict short timeout if ctx has none) and degrades
+// silently to (0, false) when the server does not expose runtime metadata.
+func (a *Adapter) ProbeRuntimeContext(ctx context.Context, model string) (int, bool) {
+	if a == nil || strings.TrimSpace(model) == "" {
+		return 0, false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, defaultRuntimeProbeTimeout)
+		defer cancel()
+	}
+	if a.opts.ProbeRuntimeContext != nil {
+		n, ok := a.opts.ProbeRuntimeContext(ctx, model)
+		if ok && n > 0 && n <= maxPlausibleRuntimeWindow {
+			return n, true
+		}
+		return 0, false
+	}
+	if !a.opts.EnableRuntimeContextProbe {
+		return 0, false
+	}
+	return a.probeLocalMetadata(ctx, model)
+}
+
+func (a *Adapter) probeLocalMetadata(ctx context.Context, model string) (int, bool) {
+	base := strings.TrimRight(a.opts.BaseURL, "/")
+	root := strings.TrimSuffix(base, "/v1")
+
+	if root != "" {
+		if n, ok := a.probeLlamaProps(ctx, root+"/props"); ok {
+			return n, true
+		}
+		if ctx.Err() != nil {
+			return 0, false
+		}
+		if n, ok := a.probeMLXHealth(ctx, root+"/health", model); ok {
+			return n, true
+		}
+		if ctx.Err() != nil {
+			return 0, false
+		}
+	}
+	if base != "" {
+		if n, ok := a.probeModelsWindow(ctx, base+ModelsPath, model); ok {
+			return n, true
+		}
+	}
+	return 0, false
+}
+
+func (a *Adapter) readProbeJSON(ctx context.Context, url string, dst any) bool {
+	resp, err := a.client.Probe(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxRuntimeProbeBytes))
+	if err != nil {
+		return false
+	}
+	return json.Unmarshal(body, dst) == nil
+}
+
+func (a *Adapter) probeLlamaProps(ctx context.Context, url string) (int, bool) {
+	var props struct {
+		DefaultGenerationSettings struct {
+			NCtx int `json:"n_ctx"`
+		} `json:"default_generation_settings"`
+		NCtx int `json:"n_ctx"`
+	}
+	if !a.readProbeJSON(ctx, url, &props) {
+		return 0, false
+	}
+	n := props.DefaultGenerationSettings.NCtx
+	if n <= 0 {
+		n = props.NCtx
+	}
+	if n <= 0 || n > maxPlausibleRuntimeWindow {
+		return 0, false
+	}
+	return n, true
+}
+
+func (a *Adapter) probeMLXHealth(ctx context.Context, url, model string) (int, bool) {
+	var health struct {
+		LoadedModel           string `json:"loaded_model"`
+		EffectiveContextLimit int    `json:"effective_context_limit"`
+		LoadedContextSize     int    `json:"loaded_context_size"`
+	}
+	if !a.readProbeJSON(ctx, url, &health) {
+		return 0, false
+	}
+	if health.LoadedModel != "" && health.LoadedModel != model {
+		return 0, false
+	}
+	n := health.EffectiveContextLimit
+	if n <= 0 {
+		n = health.LoadedContextSize
+	}
+	if n <= 0 || n > maxPlausibleRuntimeWindow {
+		return 0, false
+	}
+	return n, true
+}
+
+func (a *Adapter) probeModelsWindow(ctx context.Context, url, model string) (int, bool) {
+	var list struct {
+		Data []struct {
+			ID            string `json:"id"`
+			MaxModelLen   int    `json:"max_model_len"`
+			ContextLength int    `json:"context_length"`
+		} `json:"data"`
+	}
+	if !a.readProbeJSON(ctx, url, &list) {
+		return 0, false
+	}
+	for _, entry := range list.Data {
+		if entry.ID != model {
+			continue
+		}
+		n := entry.MaxModelLen
+		if n <= 0 {
+			n = entry.ContextLength
+		}
+		if n > 0 && n <= maxPlausibleRuntimeWindow {
+			return n, true
+		}
+	}
+	return 0, false
+}
+
 type wireRequest struct {
 	Model         string        `json:"model"`
 	Messages      []wireMessage `json:"messages"`
 	Tools         []wireTool    `json:"tools,omitempty"`
+	ToolChoice    string        `json:"tool_choice,omitempty"`
 	Stream        bool          `json:"stream"`
 	StreamOptions *streamOpts   `json:"stream_options,omitempty"`
 	// Both spellings of the output cap are sent.
@@ -324,6 +485,39 @@ type wireCallFunc struct {
 	Arguments string `json:"arguments,omitempty"`
 }
 
+// UnmarshalJSON accepts function.arguments as either a JSON string (the
+// OpenAI specification) or any other valid JSON value (such as objects,
+// arrays, numbers, or booleans emitted by some local servers), normalizing
+// non-string values into compact JSON text so llm.SettleCall handles
+// malformed-call recovery for non-object arguments. Empty or null arguments
+// decode to "".
+func (f *wireCallFunc) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Name      string          `json:"name"`
+		Arguments json.RawMessage `json:"arguments"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	f.Name = raw.Name
+	trimmed := bytes.TrimSpace(raw.Arguments)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		f.Arguments = ""
+		return nil
+	}
+	switch trimmed[0] {
+	case '"':
+		return json.Unmarshal(trimmed, &f.Arguments)
+	default:
+		var buf bytes.Buffer
+		if err := json.Compact(&buf, trimmed); err != nil {
+			return err
+		}
+		f.Arguments = buf.String()
+		return nil
+	}
+}
+
 // Stream begins a model call.
 func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, error) {
 	if a.opts.ValidateContext != nil {
@@ -348,7 +542,11 @@ func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, erro
 	if err != nil {
 		return nil, err
 	}
-	return newStream(respBody, req.Model, req.Tools, a.opts, a.appliedMaxTokens(req)).
+	streamTools := req.Tools
+	if req.NoToolCalls {
+		streamTools = nil
+	}
+	return newStream(respBody, req.Model, streamTools, a.opts, a.appliedMaxTokens(req)).
 		withCallIDPrefix(req.CallIDPrefix).
 		bindContext(ctx), nil
 }
@@ -416,7 +614,7 @@ func (a *Adapter) buildRequestWithMode(req llm.Request, mode ToolMode) (*wireReq
 		out.Options = &ollamaOptions{NumCtx: req.NumCtx}
 	}
 	system := req.System
-	if mode == ToolModeTextFallback && len(req.Tools) > 0 {
+	if mode == ToolModeTextFallback && !req.NoToolCalls && len(req.Tools) > 0 {
 		toolPrompt := formatFallbackToolsPrompt(req.Tools)
 		if system != "" {
 			system += "\n\n" + toolPrompt
@@ -428,6 +626,14 @@ func (a *Adapter) buildRequestWithMode(req llm.Request, mode ToolMode) (*wireReq
 		out.Messages = append(out.Messages, wireMessage{Role: "system", Content: system})
 	}
 	for i, msg := range req.Messages {
+		if mode == ToolModeTextFallback {
+			for _, block := range msg.Content {
+				switch block.(type) {
+				case llm.ToolCallBlock, llm.ToolResultBlock:
+					return nil, fmt.Errorf("%s: message %d: %s blocks are not sendable in text-fallback mode and must be lowered by PrepareHistoryFor", a.opts.Name, i, block.Kind())
+				}
+			}
+		}
 		converted, err := toWireMessagesWithErrorFormatter(msg, a.opts.Name, a.opts.FormatToolError)
 		if err != nil {
 			return nil, fmt.Errorf("%s: message %d: %w", a.opts.Name, i, err)
@@ -451,6 +657,9 @@ func (a *Adapter) buildRequestWithMode(req llm.Request, mode ToolMode) (*wireReq
 				Function: wireFunction{Name: tool.Name, Description: tool.Description, Parameters: params},
 			})
 		}
+		if req.NoToolCalls && len(req.Tools) > 0 {
+			out.ToolChoice = "none"
+		}
 	}
 	return out, nil
 }
@@ -463,7 +672,8 @@ func formatFallbackToolsPrompt(tools []llm.ToolSchema) string {
 	b.WriteString("You may call tools by emitting one or more blocks in this exact format:\n")
 	b.WriteString("<tool_call>\n")
 	b.WriteString(`{"name": "<tool_name>", "arguments": {<json_arguments>}}`)
-	b.WriteString("\n</tool_call>\n\nAvailable tools:")
+	b.WriteString("\n</tool_call>\n")
+	b.WriteString("Tool results will be provided in user messages wrapped in <tool_response>...</tool_response> blocks.\n\nAvailable tools:")
 	for _, tool := range tools {
 		b.WriteString("\n- ")
 		b.WriteString(tool.Name)
@@ -495,7 +705,7 @@ func compactSchemaJSON(raw json.RawMessage) string {
 // requires one message per result, each naming its call id. Flattening them
 // into a single message would pair every result with the first call.
 func toWireMessages(msg llm.Message, name string) ([]wireMessage, error) {
-	return toWireMessagesWithErrorFormatter(msg, name, nil)
+	return toWireMessagesWithErrorFormatter(msg, name, transport.FormatToolError)
 }
 
 func toWireMessagesWithErrorFormatter(msg llm.Message, name string, formatToolError func(string) string) ([]wireMessage, error) {

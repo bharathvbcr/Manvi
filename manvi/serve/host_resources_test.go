@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
+	"github.com/bharathvbcr/Manvi/hosttelemetry"
 	"github.com/bharathvbcr/Manvi/manvi/codingagent"
 )
 
@@ -589,5 +591,58 @@ func TestHostResourceSevereGatesManagedPrepareAndMaviStartUntilRecovery(t *testi
 	}
 	if factoryCalls != 1 {
 		t.Fatalf("expected 1 provider launch after recovery, got %d", factoryCalls)
+	}
+}
+
+func TestHostResourceStateFileFreshAndStaleFallback(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skipf("live fallback targets linux and darwin, got %s", runtime.GOOS)
+	}
+	statePath := filepath.Join(t.TempDir(), "memguard", "state.json")
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+
+	// Write a fresh snapshot with a distinctive pressure_level=2 and mem_avail_mib=1536.
+	snap := hosttelemetry.HostSnapshot{
+		PressureLevel:   hosttelemetry.IntPtr(hosttelemetry.PressureWarning),
+		Load1:           hosttelemetry.Float64Ptr(2.0),
+		Load1PerCPU:     hosttelemetry.Float64Ptr(0.5),
+		CPUs:            4,
+		SwapUsedBytes:   hosttelemetry.Uint64Ptr(256 * 1024 * 1024),
+		SwapUsedFrac:    hosttelemetry.Float64Ptr(0.01),
+		PhysBytes:       hosttelemetry.Uint64Ptr(64 * 1024 * 1024 * 1024),
+		MemAvailMiB:     hosttelemetry.Float64Ptr(1536),
+		DiskFreeGiB:     hosttelemetry.Float64Ptr(50),
+		SampledAtUnixMS: now.UnixMilli(),
+	}
+	if err := hosttelemetry.WriteSnapshotAtomic(statePath, snap); err != nil {
+		t.Fatalf("WriteSnapshotAtomic: %v", err)
+	}
+
+	// 1. Fresh state file (< 10s) is read directly by HostResourceSteward.
+	curNow := now.Add(3 * time.Second)
+	steward := NewHostResourceSteward(HostResourceConfig{
+		StateFile: statePath,
+		DiskPath:  ".",
+		Now:       func() time.Time { return curNow },
+	})
+	st := steward.Status()
+	if st.Sample.PressureLevel == nil || *st.Sample.PressureLevel != hosttelemetry.PressureWarning {
+		t.Fatalf("expected fresh state file pressure_level=2, got %+v", st.Sample.PressureLevel)
+	}
+	if st.Sample.MemAvailMiB == nil || *st.Sample.MemAvailMiB != 1536 {
+		t.Fatalf("expected fresh state file mem_avail_mib=1536, got %+v", st.Sample.MemAvailMiB)
+	}
+	if st.RawTier != ResourceTierElevated {
+		t.Fatalf("expected raw tier elevated from state file, got %q", st.RawTier)
+	}
+
+	// 2. Stale state file (> 10s) falls back to live direct kernel sampling.
+	curNow = now.Add(15 * time.Second)
+	st2 := steward.Tick(context.Background())
+	if st2.Sample.SampledAtUnixMS == now.UnixMilli() {
+		t.Fatal("expected stale state file (>10s) to fall back to direct kernel sampler")
+	}
+	if len(st2.MissingSensors) != 0 {
+		t.Fatalf("expected live fallback to read all sensors on %s, got missing=%v", runtime.GOOS, st2.MissingSensors)
 	}
 }

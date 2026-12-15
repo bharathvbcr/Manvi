@@ -978,13 +978,13 @@ func TestVerifyStartPreservesTypedErrorRetryableAndRefusesClosed(t *testing.T) {
 		t.Fatalf("wire lease refusal = %+v, want retryable %s", wire, ErrHarnessBusy)
 	}
 
-	// Closed runner returns a non-retryable "closed" refusal.
+	// Closed runner returns a non-retryable E_CLOSED refusal.
 	if err := h.runner.Close(); err != nil {
 		t.Fatal(err)
 	}
 	_, err = h.runner.Start(context.Background(), h.params("t", "req-closed"))
 	wire := workbenchHostError("verification", err)
-	if wire.Code != "closed" || wire.Retryable {
-		t.Fatalf("closed refusal = %+v, want non-retryable closed", wire)
+	if wire.Code != ErrClosed || wire.Retryable {
+		t.Fatalf("closed refusal = %+v, want non-retryable %s", wire, ErrClosed)
 	}
 }
