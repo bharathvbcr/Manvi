@@ -1,0 +1,9 @@
+{
+  "kind": "added",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "When a tool's JSON object answer is larger than the turn's output budget, the cap now trims whole items from its largest arrays (or the tail of its largest strings) instead of cutting the text mid-JSON, and adds `output_truncated: true`, `output_omitted_items`, `output_omitted_bytes` and, for `devcouncil_read_file`, `devcouncil_grep`, `devcouncil_find_files` and `devcouncil_list_dir`, an `output_truncation_hint` naming how to narrow the call. Completeness and metadata fields (`truncated`, `withheld`, `skipped`, `degraded`, `answer_is_partial`, `completeness`, `walk_incomplete`, `coverage_gap`, `unrecorded_sites` and the like) are never trimmed. Answers that are not JSON objects, or whose metadata alone does not fit, are capped head-and-tail as before.",
+  "pr": 521
+}
