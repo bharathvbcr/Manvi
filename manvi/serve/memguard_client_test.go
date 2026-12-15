@@ -778,3 +778,36 @@ func TestMemguardUnregistersAlwaysCarryJobAndPGID(t *testing.T) {
 		t.Fatalf("%d registrations left after the job's sweep", left)
 	}
 }
+
+// A child group the worker reports after the job's final sweep is not
+// registered: nothing would ever unregister it.
+func TestMemguardChildStartAfterSweepIsNotRegistered(t *testing.T) {
+	srv := startMockMemguardServer(t)
+	client := NewMemguardClient(srv.path, io.Discard)
+	t.Cleanup(func() { _ = client.Close() })
+	waitUntil(t, client.Connected, "memguard client did not connect")
+	r := &ManagedRunner{}
+	r.SetMemguardClient(client)
+
+	job := &managedJob{id: "run-late"}
+	r.jobChildPGID(job, 300, true)
+	if m := srv.awaitMsg(t, "register"); m.PGID != 300 || m.JobID != "run-late" {
+		t.Fatalf("register = %+v, want run-late/300", m)
+	}
+	r.memguardUnregisterJob(job, 100)
+	for range 2 {
+		srv.awaitMsg(t, "unregister")
+	}
+	r.jobChildPGID(job, 301, true) // late: the job is gone
+	select {
+	case m := <-srv.msgs:
+		t.Fatalf("late child start reached memguard: %+v", m)
+	case <-time.After(150 * time.Millisecond):
+	}
+	client.mu.Lock()
+	left := len(client.regs)
+	client.mu.Unlock()
+	if left != 0 {
+		t.Fatalf("%d registrations left after the sweep and a late child start", left)
+	}
+}

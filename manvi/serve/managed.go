@@ -173,11 +173,42 @@ func (r *ManagedRunner) memguardUnregister(jobID string, pgid int) {
 	}
 }
 
+// jobChildPGID records a child process group the job's worker started
+// (active) or reaped, and registers or unregisters it with memguard. A start
+// reported after the job's final sweep is dropped: registering it then would
+// leave memguard holding a group number no unregister will ever clear, which a
+// later, unrelated process group could reuse.
+func (r *ManagedRunner) jobChildPGID(job *managedJob, pgid int, active bool) {
+	if job == nil || pgid <= 0 {
+		return
+	}
+	job.mu.Lock()
+	if active && job.memguardSwept {
+		job.mu.Unlock()
+		return
+	}
+	if active {
+		if job.childPGIDs == nil {
+			job.childPGIDs = make(map[int]struct{})
+		}
+		job.childPGIDs[pgid] = struct{}{}
+	} else {
+		delete(job.childPGIDs, pgid)
+	}
+	job.mu.Unlock()
+	if active {
+		r.memguardRegister(job.id, pgid)
+	} else {
+		r.memguardUnregister(job.id, pgid)
+	}
+}
+
 func (r *ManagedRunner) memguardUnregisterJob(job *managedJob, workerPGID int) {
 	if job == nil {
 		return
 	}
 	job.mu.Lock()
+	job.memguardSwept = true
 	var childPGIDs []int
 	if len(job.childPGIDs) > 0 {
 		childPGIDs = make([]int, 0, len(job.childPGIDs))
@@ -329,13 +360,16 @@ type managedJob struct {
 	// ctx is the job's lifetime and cancel ends it: Stop, Close and the
 	// two-hour bound all act through it. Every provider call derives from it,
 	// so a session that owns no process still ends when the job does.
-	ctx             context.Context
-	cancel          context.CancelFunc
-	cancelReason    error
-	ready, done     chan struct{}
-	initDone        chan struct{}
-	provider        ManagedSession
-	childPGIDs      map[int]struct{}
+	ctx          context.Context
+	cancel       context.CancelFunc
+	cancelReason error
+	ready, done  chan struct{}
+	initDone     chan struct{}
+	provider     ManagedSession
+	childPGIDs   map[int]struct{}
+	// memguardSwept is set by memguardUnregisterJob; child groups reported
+	// after it are not registered.
+	memguardSwept   bool
 	configuration   string
 	phase           string
 	err             error
@@ -1434,26 +1468,7 @@ func (r *ManagedRunner) prepare(ctx context.Context, job *managedJob) {
 			MaxTurns:          job.maxTurns,
 			MaxBudgetUSD:      job.maxBudgetUSD,
 			ExtraEnv:          extraEnv,
-			OnChildPGID: func(pgid int, active bool) {
-				if pgid <= 0 {
-					return
-				}
-				job.mu.Lock()
-				if active {
-					if job.childPGIDs == nil {
-						job.childPGIDs = make(map[int]struct{})
-					}
-					job.childPGIDs[pgid] = struct{}{}
-				} else {
-					delete(job.childPGIDs, pgid)
-				}
-				job.mu.Unlock()
-				if active {
-					r.memguardRegister(job.id, pgid)
-				} else {
-					r.memguardUnregister(job.id, pgid)
-				}
-			},
+			OnChildPGID:       func(pgid int, active bool) { r.jobChildPGID(job, pgid, active) },
 		})
 	}
 	// The slot was taken so a second poll cannot start a second process. A
