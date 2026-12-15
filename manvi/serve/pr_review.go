@@ -721,6 +721,10 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 		if fitErr != nil {
 			return nil, fitErr
 		}
+		diffScope, prContext, fitErr = m.fitPRReviewToKnownContextWindows(baseProvider, personas, allowances, rubric, params, diffScope, gate, prContext, prIntent)
+		if fitErr != nil {
+			return nil, fitErr
+		}
 	} else {
 		var fitErr *Error
 		diffScope, prContext, fitErr = m.fitPRReviewToContextWindow(baseProvider, personas, allowances, rubric, params, diffScope, gate, prContext, prIntent)
@@ -771,12 +775,16 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 	// their whole reservation, and the ledger still admits every attempt.
 	var wg sync.WaitGroup
 	for i, persona := range personas {
+		var contextWindow int
+		if c, ok := baseProvider.Capability(persona.Model); ok && c.ContextWindow > 0 {
+			contextWindow = c.ContextWindow
+		}
 		wg.Go(func() {
 			req := prReviewRequest(persona, buildIsolatedPersonaPrompt(persona, rubric, params, diffScope, gate, prContext, prIntent))
 			if m.mutateReviewerRequest != nil {
 				req = m.mutateReviewerRequest(req)
 			}
-			outcomes[i] = runIsolatedReviewer(runCtx, probe, persona, req, timeout, charge, costUnknown)
+			outcomes[i] = runIsolatedReviewer(runCtx, probe, persona, req, contextWindow, timeout, charge, costUnknown)
 		})
 	}
 	wg.Wait()
@@ -1401,10 +1409,68 @@ type personaOutcome struct {
 	budgetHit    bool
 }
 
-// runIsolatedReviewer asks one reviewer and judges its reply. It is safe to
-// run for several reviewers at once: charge and costUnknown are the only
-// shared state it touches, and both lock.
-func runIsolatedReviewer(runCtx context.Context, probe *isolationRecorder, persona PRReviewPersona, req llm.Request, timeout time.Duration,
+// maxPRReviewRepairInputBytes caps how much of a malformed reviewer reply is
+// echoed into the one-shot JSON repair prompt when no tighter context window
+// bound applies.
+const maxPRReviewRepairInputBytes = 32 << 10
+
+// prReviewJSONRepairRequest builds a fresh single-message repair request
+// containing only the raw invalid reply and the schema instructions, bounded
+// to stay within contextWindow (when known).
+func prReviewJSONRepairRequest(persona PRReviewPersona, origReq llm.Request, invalidReply string, parseErr error, contextWindow int) llm.Request {
+	const repairSystem = `You repair malformed code review JSON into strictly valid JSON. Return ONLY a single valid JSON object matching {"summary":"...","findings":[{"id":"...","severity":"blocker|major|nit","path":"...","line":1,"quote":"...","summary":"..."}]}. Preserve all findings, paths, line numbers, quotes, and severities from the invalid reply without inventing new findings.`
+	prefix := fmt.Sprintf("Persona: %s\nYour previous review reply was not valid JSON (%v).\nRewrite ONLY the reply below into a single valid JSON object matching the required schema. Do not add markdown fences or commentary.\n\nInvalid reply:\n", persona.Persona, parseErr)
+
+	maxRawBytes := maxPRReviewRepairInputBytes
+	if contextWindow > 0 {
+		effWindow := prReviewEffectiveWindow(int64(contextWindow))
+		baseReq := llm.Request{
+			Model:          origReq.Model,
+			System:         repairSystem,
+			Messages:       []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: prefix}}}},
+			MaxTokens:      origReq.MaxTokens,
+			NoToolCalls:    true,
+			ServiceTier:    origReq.ServiceTier,
+			ResponseFormat: origReq.ResponseFormat,
+		}
+		availTokens := effWindow - prReviewPromptTokens(baseReq) - int64(origReq.MaxTokens)
+		if availTokens <= 0 {
+			maxRawBytes = 0
+		} else if capBytes := int(availTokens * 3); capBytes < maxRawBytes {
+			maxRawBytes = capBytes
+		}
+	}
+	boundedReply := truncateUTF8Bytes(invalidReply, maxRawBytes)
+	return llm.Request{
+		Model:          origReq.Model,
+		System:         repairSystem,
+		Messages:       []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: prefix + boundedReply}}}},
+		MaxTokens:      origReq.MaxTokens,
+		NoToolCalls:    true,
+		ServiceTier:    origReq.ServiceTier,
+		ResponseFormat: origReq.ResponseFormat,
+	}
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	for maxBytes > 0 && !utf8.RuneStart(s[maxBytes]) {
+		maxBytes--
+	}
+	return s[:maxBytes]
+}
+
+// runIsolatedReviewer asks one reviewer and judges its reply. When the initial
+// reply completes at end_turn but fails JSON parsing, it performs at most one
+// bounded single-message JSON repair retry before marking the reviewer failed.
+// It is safe to run for several reviewers at once: charge and costUnknown are
+// the only shared state it touches, and both lock.
+func runIsolatedReviewer(runCtx context.Context, probe *isolationRecorder, persona PRReviewPersona, req llm.Request, contextWindow int, timeout time.Duration,
 	charge func(model string, usage llm.Usage), costUnknown func()) personaOutcome {
 	text, usage, stop, callErr := invokeMeteredReview(runCtx, probe, req)
 	switch {
@@ -1439,9 +1505,30 @@ func runIsolatedReviewer(runCtx context.Context, probe *isolationRecorder, perso
 	}
 	// A reply that ended for any reason but end_turn is a partial list of
 	// findings, and one that is not the JSON asked for is no list at all.
-	// Either reviewer examined nothing the record can stand on, so it
-	// failed; the tokens it spent still count.
+	// When stop is end_turn and JSON parsing fails, attempt one bounded
+	// single-message repair retry containing only the raw invalid reply and
+	// schema instructions; if that also fails, mark the reviewer failed.
+	totalIn, totalOut := usage.InputTokens, usage.OutputTokens
+	var budgetHit bool
 	parsedSummary, parsedFindings, parseErr := parsePersonaResponse(persona.Persona, text)
+	if stop == llm.StopEndTurn && parseErr != nil {
+		repairReq := prReviewJSONRepairRequest(persona, req, text, parseErr, contextWindow)
+		repairText, repairUsage, repairStop, repairErr := invokeMeteredReview(runCtx, probe, repairReq)
+		switch {
+		case repairErr == nil:
+			charge(persona.Model, repairUsage)
+			totalIn += repairUsage.InputTokens
+			totalOut += repairUsage.OutputTokens
+			stop = repairStop
+			parsedSummary, parsedFindings, parseErr = parsePersonaResponse(persona.Persona, repairText)
+		case errors.Is(repairErr, budget.ErrExhausted):
+			budgetHit = true
+			parseErr = fmt.Errorf("%w (JSON repair retry refused by budget)", parseErr)
+		default:
+			costUnknown()
+			parseErr = fmt.Errorf("%w (JSON repair retry failed: %v)", parseErr, repairErr)
+		}
+	}
 	if failure := reviewerReplyFailure(stop, parseErr); failure != "" {
 		return personaOutcome{
 			run: dc.ReviewerRun{
@@ -1451,8 +1538,9 @@ func runIsolatedReviewer(runCtx context.Context, probe *isolationRecorder, perso
 				Status:  dc.ReviewerFailed,
 				Error:   truncateReviewText(failure, 512),
 			},
-			inputTokens:  usage.InputTokens,
-			outputTokens: usage.OutputTokens,
+			inputTokens:  totalIn,
+			outputTokens: totalOut,
+			budgetHit:    budgetHit,
 		}
 	}
 	return personaOutcome{
@@ -1466,8 +1554,8 @@ func runIsolatedReviewer(runCtx context.Context, probe *isolationRecorder, perso
 		overCap:      max(0, len(parsedFindings)-maxPRReviewerFindings),
 		atCap:        len(parsedFindings) >= maxPRReviewerFindings,
 		summary:      parsedSummary,
-		inputTokens:  usage.InputTokens,
-		outputTokens: usage.OutputTokens,
+		inputTokens:  totalIn,
+		outputTokens: totalOut,
 	}
 }
 
@@ -1493,10 +1581,14 @@ func (r *isolationRecorder) requests() []llm.Request {
 }
 
 // isolationHeld reports whether every reviewer was asked in a fresh
-// single-message context with no tools, and whether every reviewer was asked.
+// single-message context with no tools, whether every reviewer was asked, and
+// that at most one bounded single-message JSON repair retry ran per persona.
 func isolationHeld(reqs []llm.Request, reviewers int) (bool, string) {
-	if len(reqs) != reviewers {
+	if len(reqs) < reviewers {
 		return false, fmt.Sprintf("%d of %d reviewers reached the provider", len(reqs), reviewers)
+	}
+	if len(reqs) > 2*reviewers {
+		return false, fmt.Sprintf("%d requests reached the provider for %d reviewers (at most one repair retry per reviewer is allowed)", len(reqs), reviewers)
 	}
 	for i, req := range reqs {
 		switch {
