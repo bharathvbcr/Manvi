@@ -323,6 +323,12 @@ jobs:
           node scripts/smoke-serve-wire.mjs "$smoke_bin"
           rm -f "$smoke_bin"
 
+      - name: Benchmark docs
+        if: matrix.leg == 'checks'
+        run: |
+          node --test scripts/gen-benchmark-docs.test.mjs
+          node scripts/gen-benchmark-docs.mjs --check
+
       # Tee rather than pipe: the exit status being checked is verify.sh's own,
       # and `set -o pipefail` is not on by default in an Actions step. The two
       # MANVI_ variables ask verify.sh for a per-step time table and the Go
