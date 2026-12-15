@@ -3,11 +3,12 @@ package main
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	json "encoding/json/v2"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -47,14 +48,27 @@ func TestReviewCommandRegisteredAndHelp(t *testing.T) {
 	}
 }
 
-func TestReviewCommandRequiresExplicitEgressConsent(t *testing.T) {
-	t.Setenv("MANVI_PR_REVIEW_ALLOW_EGRESS", "")
-	var out, notes bytes.Buffer
-	err := reviewCommandWithModule(context.Background(), &out, &notes, nil, []string{"--base", "HEAD"}, nil)
-	if err == nil {
-		t.Fatal("expected error without --allow-egress or MANVI_PR_REVIEW_ALLOW_EGRESS=1")
+func TestReviewCommandRequiresExplicitEgressConsentForNonLocalProvider(t *testing.T) {
+	repoDir, base, head := initReviewTestRepo(t)
+	mod := &serve.PRReviewModule{
+		Deps: serve.PRReviewDeps{
+			NewProvider: func(context.Context) (llm.Provider, string, error) {
+				return &fakeReviewCLIProvider{reply: `{"summary":"ok","findings":[]}`}, "fake-model", nil
+			},
+			NewSessionLog: newSessionLog,
+			SessionStore:  session.NewStore(t.TempDir()),
+		},
 	}
-	if !strings.Contains(err.Error(), "explicit consent") {
+	var out, notes bytes.Buffer
+	err := reviewCommandWithModule(context.Background(), &out, &notes, nil, []string{
+		"--checkout", repoDir,
+		"--base", base,
+		"--head", head,
+	}, mod)
+	if err == nil {
+		t.Fatal("expected error without --allow-egress for non-local provider")
+	}
+	if !strings.Contains(err.Error(), "egress_consent") {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if got := statusFor(err, &notes); got != 1 {
@@ -62,13 +76,41 @@ func TestReviewCommandRequiresExplicitEgressConsent(t *testing.T) {
 	}
 }
 
+func TestReviewCommandArgumentParsingAndSpendValidation(t *testing.T) {
+	args, err := splitCheckArgs(`go test -run "TestFoo Bar" ./...`)
+	if err != nil {
+		t.Fatalf("splitCheckArgs: %v", err)
+	}
+	want := []string{"go", "test", "-run", "TestFoo Bar", "./..."}
+	if !slices.Equal(args, want) {
+		t.Fatalf("splitCheckArgs = %q, want %q", args, want)
+	}
+	if _, err := splitCheckArgs(`go test "unterminated`); err == nil {
+		t.Fatal("expected error for unterminated quote")
+	}
+
+	var out, notes bytes.Buffer
+	if err := reviewCommandWithModule(context.Background(), &out, &notes, nil, []string{"--max-spend-usd=0"}, nil); err == nil || !strings.Contains(err.Error(), "--max-spend-usd") {
+		t.Fatalf("expected error for --max-spend-usd=0, got %v", err)
+	}
+	if err := reviewCommandWithModule(context.Background(), &out, &notes, nil, []string{"--max-spend-nano-usd=-1"}, nil); err == nil || !strings.Contains(err.Error(), "--max-spend-nano-usd") {
+		t.Fatalf("expected error for --max-spend-nano-usd=-1, got %v", err)
+	}
+
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	sessDir := reviewSessionsDir()
+	if !filepath.IsAbs(sessDir) || !strings.HasSuffix(sessDir, filepath.Join("manvi", "review-sessions")) {
+		t.Fatalf("reviewSessionsDir() = %q, want absolute state path ending in manvi/review-sessions", sessDir)
+	}
+}
+
 type staticLLMStream struct {
 	resp llm.Response
 }
 
-func (s *staticLLMStream) Next() (llm.Chunk, error)      { return llm.Chunk{}, io.EOF }
+func (s *staticLLMStream) Next() (llm.Chunk, error)        { return llm.Chunk{}, io.EOF }
 func (s *staticLLMStream) Response() (llm.Response, error) { return s.resp, nil }
-func (s *staticLLMStream) Close() error                  { return nil }
+func (s *staticLLMStream) Close() error                    { return nil }
 
 type fakeReviewCLIProvider struct {
 	reply string
@@ -150,7 +192,7 @@ func TestReviewCommandEndToEndAndExitCodes(t *testing.T) {
 			"--json",
 		}, mod)
 		if got := statusFor(err, &notes); got != 11 {
-			t.Fatalf("statusFor = %d (err=%v), want 11 (needs_review when verifier/coverage not run)", got, err)
+			t.Fatalf("statusFor = %d (err=%v), want 11 (needs_review when verifier not run)", got, err)
 		}
 		var res serve.PRReviewResult
 		if decErr := json.Unmarshal(out.Bytes(), &res); decErr != nil {

@@ -160,6 +160,17 @@ type PRReviewAutoFixConfig struct {
 	AllowPaths []string `json:"allow_paths,omitempty"`
 }
 
+// PRReviewEgressConsent records explicit caller consent to send redacted
+// repository code, diffs, and review context to a third-party (non-local)
+// LLM provider (matches #529).
+type PRReviewEgressConsent struct {
+	// Approved must be true to authorize third-party LLM egress.
+	Approved bool `json:"approved"`
+	// Provider, when non-empty, scopes consent to a specific endpoint class
+	// (such as "aws_bedrock" or "anthropic_api") or provider name.
+	Provider string `json:"provider,omitempty"`
+}
+
 // PRReviewParams are the wire parameters for work.review.pr.
 type PRReviewParams struct {
 	CheckoutPath    string `json:"checkout_path"`
@@ -177,17 +188,20 @@ type PRReviewParams struct {
 	DevMapSlices   []PRDevMapSlice        `json:"devmap_slices,omitempty"`
 	Personas       []PRReviewPersona      `json:"personas,omitempty"`
 	BudgetEnvelope PRReviewBudgetEnvelope `json:"budget_envelope"`
-	Rubric         *dc.ReviewRubric       `json:"rubric,omitempty"`
-	AutoFix        *PRReviewAutoFixConfig `json:"auto_fix,omitempty"`
+	// EgressConsent explicitly authorizes sending redacted repository diffs
+	// and review context to a non-local third-party LLM provider.
+	EgressConsent *PRReviewEgressConsent `json:"egress_consent,omitempty"`
+	Rubric        *dc.ReviewRubric       `json:"rubric,omitempty"`
+	AutoFix       *PRReviewAutoFixConfig `json:"auto_fix,omitempty"`
 	// CoveragePath is an optional path to a coverage profile passed through to
 	// verify.RangeInput.CoveragePath so dcverify diff coverage runs alongside
 	// diff and rigor checks.
 	CoveragePath string `json:"coverage_path,omitempty"`
 	// RequiredChecks are configured repository check commands executed inside
-	// bounded sandboxes during the review.
+	// OS-contained sandboxes during the review when host execution is opted in.
 	RequiredChecks []PRRequiredCheck `json:"required_checks,omitempty"`
 	// RunAffectedTests controls whether DevMap-selected affected tests execute
-	// during the review. Nil defaults to true.
+	// during the review. Opt-in: nil defaults to false.
 	RunAffectedTests *bool `json:"run_affected_tests,omitempty"`
 }
 
@@ -369,11 +383,22 @@ type PRReviewDeps struct {
 	// Store optionally acquires a dcstore review lease per PR target and
 	// persists the signed dc.ReviewRecord via ReviewAppend.
 	Store PRReviewStore
-	// RunVerificationCmd optionally overrides bounded sandboxed command
-	// execution for affected tests and required checks in unit tests.
+	// RunVerificationCmd optionally overrides OS-contained command execution
+	// for affected tests and required checks in unit tests.
 	RunVerificationCmd PRVerifyCmdRunner
+	// AllowVerificationExec explicitly opts in to executing repository
+	// affected tests and required_checks inside OS containment. Defaults to
+	// false so untrusted PR-head code is never executed by default.
+	AllowVerificationExec bool
+	// BudgetKey optionally overrides the HMAC key used to verify
+	// BudgetEnvelope.EnvelopeToken. When nil, resolveBudgetKey reads the
+	// configured environment or profile key.
+	BudgetKey *[32]byte
+	// Now optionally overrides the clock used for EnvelopeToken expiry checks.
+	Now func() time.Time
 	// MaxReviewerSteps bounds the number of agent.Loop steps per reviewer
-	// persona. Zero defaults to 6.
+	// persona. Zero defaults to 6 when read-only tools are available (1 when
+	// no tools are registered).
 	MaxReviewerSteps int
 }
 
@@ -481,6 +506,14 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 	if params.BudgetEnvelope.MaxSpendNanoUSD <= 0 {
 		return zero, badRequest("budget_envelope.max_spend_nano_usd must be positive; unbudgeted reviews are refused")
 	}
+	if len(params.RequiredChecks) > maxPRRequiredChecks {
+		return zero, badRequest("required_checks count (%d) exceeds maximum of %d", len(params.RequiredChecks), maxPRRequiredChecks)
+	}
+	for _, rc := range params.RequiredChecks {
+		if rc.TimeoutSec < 0 || rc.TimeoutSec > int(maxPRVerifyCheckTimeout/time.Second) {
+			return zero, badRequest("required_check %q timeout_sec (%d) must be between 0 and %d", rc.Name, rc.TimeoutSec, int(maxPRVerifyCheckTimeout/time.Second))
+		}
+	}
 
 	timeout := prReviewTimeout(m.Deps)
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
@@ -528,6 +561,9 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		defaultModel = bedrock.DefaultModel
 	}
 	isBedrock := endpointClass == PRReviewEndpointAWSBedrock
+	if consentErr := m.validatePRReviewEgressConsent(endpointClass, baseProvider.Name(), params); consentErr != nil {
+		return zero, consentErr
+	}
 	defaultTier := llm.ServiceTierDefault
 	if isBedrock {
 		defaultTier = llm.ServiceTierFlex
@@ -730,7 +766,7 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		gateImpact = impactRunner(runCtx, mergeBase)
 	}
 	gateBlastDoc, gateBlastErr := gateBlast(gateImpact, mergeBase)
-	gate, coverage := m.runPRGateWithCoverage(runCtx, root, params.BaseSHA, mergeBase, params.HeadSHA, params.CoveragePath, gateBlastDoc, gateBlastErr)
+	gate, coverage := m.runPRGate(runCtx, root, params.BaseSHA, mergeBase, params.HeadSHA, params.CoveragePath, gateBlastDoc, gateBlastErr)
 	grepClient, grepStatus, grepReason := m.resolvePRReviewGrepClient(root)
 	verification := m.runPRVerificationChecks(runCtx, root, coverage, gateBlastDoc, params.DevMapSlices, params, grepStatus, grepReason)
 	prContext := m.buildPRContext(runCtx, root, params.HeadSHA, diffScope)
@@ -738,17 +774,34 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 
 	rubric := resolvePRRubric(params.Rubric)
 
+	var devmapClient DevmapClient
+	if m.Deps.Devmap != nil {
+		devmapClient = m.Deps.Devmap(root)
+	}
+	maxSteps := m.Deps.MaxReviewerSteps
+	if maxSteps <= 0 {
+		if grepClient != nil || devmapClient != nil {
+			maxSteps = 6
+		} else {
+			maxSteps = 1
+		}
+	}
+	const maxPRReviewerSteps = 12
+	if maxSteps > maxPRReviewerSteps {
+		maxSteps = maxPRReviewerSteps
+	}
+
 	// Execute each persona in complete isolation (fresh armed session.Log,
 	// zero shared history, strictly read-only tool allowlist, no write tools).
 	//
 	// The diff is cut, before any reviewer runs, to what every reviewer's
-	// reservation fits within its share of the ceiling: a review the ceiling
-	// cannot cover in full reviews part of the change and names the rest,
-	// rather than being refused after the first reservation fails.
+	// max-steps reservation fits within its share of the ceiling: a review the
+	// ceiling cannot cover in full reviews part of the change and names the
+	// rest, rather than being refused after the first reservation fails.
 	if meteredProvider != nil {
 		var fitErr *Error
 		diffScope, prContext, fitErr = m.fitPRReviewToBudget(runCtx, ledger, meteredProvider, params.BudgetEnvelope.MaxSpendNanoUSD,
-			personas, allowances, rubric, params, diffScope, gate, prContext, prIntent, root)
+			maxSteps, personas, allowances, rubric, params, diffScope, gate, prContext, prIntent, root)
 		if fitErr != nil {
 			return zero, fitErr
 		}
@@ -760,20 +813,11 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		}
 	}
 
-	var devmapClient DevmapClient
-	if m.Deps.Devmap != nil {
-		devmapClient = m.Deps.Devmap(root)
-	}
-	maxSteps := m.Deps.MaxReviewerSteps
-	if maxSteps <= 0 {
-		maxSteps = 6
-	}
-
 	outcomes := make([]personaOutcome, len(personas))
 	sessionIDs := make([]string, len(personas))
 	// The isolation claim in the signed record is judged from what reached
-	// the provider, not from the request this loop builds.
-	probe := &isolationRecorder{Provider: egress}
+	// the provider, attributed per reviewer and bounded by maxSteps.
+	probe := newIsolationRecorder(egress, len(personas))
 	// reviewCost is what this review's reviewer calls cost, priced from the
 	// usage each reply reported; it stays unknown when any call that may
 	// have been billed has no usage to price.
@@ -808,7 +852,7 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		wg.Go(func() {
 			userPrompt := buildIsolatedPersonaPromptWithVerification(persona, rubric, params, diffScope, gate, coverage, verification, prContext, prIntent)
 			req := prReviewRequest(persona, userPrompt)
-			out, sessID := m.runIsolatedReviewerAgent(runCtx, root, taskID, probe, persona, req, timeout, maxSteps, grepClient, devmapClient, priceModel, addCost, costUnknown)
+			out, sessID := m.runIsolatedReviewerAgent(runCtx, root, taskID, probe.forReviewer(i), persona, req, timeout, maxSteps, grepClient, devmapClient, dcScrubber, priceModel, addCost, costUnknown)
 			outcomes[i] = out
 			sessionIDs[i] = sessID
 		})
@@ -928,8 +972,8 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 
 	// Build and Ed25519-sign dc.ReviewRecord.
 	isoProbe := dc.IsolationPassed
-	isoDetail := "Each reviewer executed in a fresh armed immutable session.Log inside Manvi's agent.Loop with zero shared deliberation history and a strictly read-only tool allowlist."
-	if ok, why := isolationHeldWithSessions(probe.requests(), sessionIDs, len(personas)); !ok {
+	isoDetail := "Each reviewer executed in a fresh armed immutable session.Log inside Manvi's agent.Loop with zero shared deliberation history, bounded steps, and a strictly read-only tool allowlist."
+	if ok, why := isolationHeld(probe.requestsByReviewer(), sessionIDs, len(personas), maxSteps); !ok {
 		isoProbe = dc.IsolationFailed
 		isoDetail = "Isolation invariant check failed: " + why
 	}
@@ -941,7 +985,7 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		AcceptanceCriterionID: "pr-multi-persona-review",
 		SubjectHash:           "commit-sha256:" + hex.EncodeToString(subjSum[:]),
 		CriterionSHA256:       hex.EncodeToString(critSum[:]),
-		Harness:               "manvi-agent",
+		Harness:               "manvi-serve",
 		Rubric:                rubric,
 		Isolation: dc.ReviewIsolation{
 			Probe:  isoProbe,
@@ -973,15 +1017,7 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		storeReviewID = id
 	}
 
-	// Coverage check raises verdict floor when coverage was explicitly requested
-	// or failed, or when any verification check failed or could not run.
-	verdictChecks := make([]PRVerificationCheck, 0, len(verification.Checks))
-	for _, chk := range verification.Checks {
-		// Preserve clean verdicts only when coverage was measured; when coverage
-		// is not_run it raises the verdict floor to needs_review.
-		verdictChecks = append(verdictChecks, chk)
-	}
-	verdict := prVerdictWithVerification(gate, completedCount, len(personas), recordFindings, prReviewIncomplete(diffScope.FilesOmitted), unanchored, reviewersAtCap, diffScope.IncrementalFromSHA, len(diffScope.FilesSkipped), verdictChecks)
+	verdict := prVerdict(gate, completedCount, len(personas), recordFindings, prReviewIncomplete(diffScope.FilesOmitted), unanchored, reviewersAtCap, diffScope.IncrementalFromSHA, len(diffScope.FilesSkipped), verification.Checks)
 	gateDigest, err := prGateDigest(gate)
 	if err != nil {
 		return zero, &Error{Code: ErrInternal, Message: err.Error()}
@@ -1438,13 +1474,14 @@ type personaOutcome struct {
 func (m *PRReviewModule) runIsolatedReviewerAgent(
 	runCtx context.Context,
 	root, taskID string,
-	probe *isolationRecorder,
+	probe llm.Provider,
 	persona PRReviewPersona,
 	req llm.Request,
 	timeout time.Duration,
 	maxSteps int,
 	grepClient PRReviewGrepClient,
 	devmapClient DevmapClient,
+	dcScrubber *dcredact.Scrubber,
 	priceModel func(model string, usage llm.Usage) (int64, error),
 	addCost func(int64),
 	costUnknown func(),
@@ -1463,7 +1500,7 @@ func (m *PRReviewModule) runIsolatedReviewerAgent(
 		}
 	}
 	b := bus.New()
-	reg, regErr := buildPRReviewToolRegistry(b, grepClient, devmapClient, m.Deps.CredentialsScrubber)
+	reg, regErr := buildPRReviewToolRegistry(b, grepClient, devmapClient, dcScrubber, m.Deps.CredentialsScrubber)
 	if regErr != nil {
 		return personaOutcome{
 			run: dc.ReviewerRun{
@@ -1601,65 +1638,127 @@ func (m *PRReviewModule) runIsolatedReviewerAgent(
 	}, sessID
 }
 
-// isolationRecorder passes every request through and keeps a copy of what
-// the reviewers' provider was actually asked.
+// isolationRecorder passes every request through and records a per-reviewer
+// slice of what actually reached the provider so isolationHeld can attribute
+// and bound every reviewer's steps independently.
 type isolationRecorder struct {
+	inner       llm.Provider
+	mu          sync.Mutex
+	perReviewer [][]llm.Request
+}
+
+func newIsolationRecorder(inner llm.Provider, reviewers int) *isolationRecorder {
+	return &isolationRecorder{
+		inner:       inner,
+		perReviewer: make([][]llm.Request, reviewers),
+	}
+}
+
+type reviewerIsolationProvider struct {
 	llm.Provider
-	mu   sync.Mutex
-	seen []llm.Request
+	parent *isolationRecorder
+	slot   int
 }
 
-func (r *isolationRecorder) Stream(ctx context.Context, req llm.Request) (llm.Stream, error) {
-	r.mu.Lock()
-	r.seen = append(r.seen, req)
-	r.mu.Unlock()
-	return r.Provider.Stream(ctx, req)
+func (r *isolationRecorder) forReviewer(slot int) llm.Provider {
+	return &reviewerIsolationProvider{
+		Provider: r.inner,
+		parent:   r,
+		slot:     slot,
+	}
 }
 
-func (r *isolationRecorder) requests() []llm.Request {
+func (p *reviewerIsolationProvider) Stream(ctx context.Context, req llm.Request) (llm.Stream, error) {
+	p.parent.mu.Lock()
+	if p.slot >= 0 && p.slot < len(p.parent.perReviewer) {
+		p.parent.perReviewer[p.slot] = append(p.parent.perReviewer[p.slot], req)
+	}
+	p.parent.mu.Unlock()
+	return p.Provider.Stream(ctx, req)
+}
+
+func (r *isolationRecorder) requestsByReviewer() [][]llm.Request {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return slices.Clone(r.seen)
+	out := make([][]llm.Request, len(r.perReviewer))
+	for i, reqs := range r.perReviewer {
+		out[i] = slices.Clone(reqs)
+	}
+	return out
 }
 
 // isolationHeld reports whether every reviewer ran under the read-only review
-// posture (at least one request per reviewer, every offered tool strictly in
-// prReviewAllowedReadOnlyTools, and fresh single-user-message starts).
-func isolationHeld(reqs []llm.Request, reviewers int) (bool, string) {
-	return isolationHeldWithSessions(reqs, nil, reviewers)
-}
-
-func isolationHeldWithSessions(reqs []llm.Request, sessionIDs []string, reviewers int) (bool, string) {
-	if len(reqs) < reviewers {
-		return false, fmt.Sprintf("%d of %d reviewers reached the provider", len(reqs), reviewers)
+// posture: distinct non-empty session logs, every reviewer attributed to
+// [1, maxSteps] requests, fresh single-user-message starts with monotonic
+// per-reviewer history (zero cross-persona leakage), and every offered tool
+// strictly within prReviewAllowedReadOnlyTools.
+func isolationHeld(perReviewer [][]llm.Request, sessionIDs []string, reviewers, maxSteps int) (bool, string) {
+	if reviewers <= 0 {
+		return false, "no reviewers configured"
 	}
-	if len(sessionIDs) > 0 {
-		if len(sessionIDs) != reviewers {
-			return false, fmt.Sprintf("expected %d distinct per-persona session logs, got %d", reviewers, len(sessionIDs))
-		}
-		seenSess := make(map[string]bool, len(sessionIDs))
-		for i, id := range sessionIDs {
-			id = strings.TrimSpace(id)
-			if id == "" {
-				return false, fmt.Sprintf("reviewer %d had an empty session log id", i+1)
-			}
-			if seenSess[id] {
-				return false, fmt.Sprintf("reviewer %d shared session log id %q with another reviewer", i+1, id)
-			}
-			seenSess[id] = true
-		}
+	if maxSteps <= 0 {
+		maxSteps = 1
 	}
-	for i, req := range reqs {
-		if len(req.Messages) == 0 || req.Messages[0].Role != llm.RoleUser {
-			return false, fmt.Sprintf("request %d did not start with a fresh user message", i+1)
+	if len(perReviewer) != reviewers {
+		return false, fmt.Sprintf("expected %d reviewer request slots, got %d", reviewers, len(perReviewer))
+	}
+	if len(sessionIDs) != reviewers {
+		return false, fmt.Sprintf("expected %d distinct per-persona session logs, got %d", reviewers, len(sessionIDs))
+	}
+	seenSess := make(map[string]bool, len(sessionIDs))
+	for i, id := range sessionIDs {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			return false, fmt.Sprintf("reviewer %d had an empty session log id", i+1)
 		}
-		for _, tool := range req.Tools {
-			if !isPRReviewToolAllowed(tool.Name) {
-				return false, fmt.Sprintf("request %d offered non-allowlisted tool %q", i+1, tool.Name)
+		if seenSess[id] {
+			return false, fmt.Sprintf("reviewer %d shared session log id %q with another reviewer", i+1, id)
+		}
+		seenSess[id] = true
+	}
+	for i, reqs := range perReviewer {
+		if len(reqs) == 0 {
+			return false, fmt.Sprintf("reviewer %d made 0 provider requests", i+1)
+		}
+		if len(reqs) > maxSteps {
+			return false, fmt.Sprintf("reviewer %d made %d requests, exceeding maxSteps=%d", i+1, len(reqs), maxSteps)
+		}
+		first := reqs[0]
+		if len(first.Messages) != 1 || first.Messages[0].Role != llm.RoleUser {
+			return false, fmt.Sprintf("reviewer %d initial request had %d message(s) (expected 1 fresh user message)", i+1, len(first.Messages))
+		}
+		firstPrompt := firstUserMessageText(first.Messages[0])
+		for step, req := range reqs {
+			if req.System != first.System {
+				return false, fmt.Sprintf("reviewer %d step %d mutated system prompt (possible cross-persona leakage)", i+1, step+1)
+			}
+			if len(req.Messages) == 0 || req.Messages[0].Role != llm.RoleUser {
+				return false, fmt.Sprintf("reviewer %d step %d did not start with a user message", i+1, step+1)
+			}
+			if firstUserMessageText(req.Messages[0]) != firstPrompt {
+				return false, fmt.Sprintf("reviewer %d step %d mutated initial user prompt (possible cross-persona leakage)", i+1, step+1)
+			}
+			if step > 0 && len(req.Messages) <= len(reqs[step-1].Messages) {
+				return false, fmt.Sprintf("reviewer %d step %d history did not grow monotonically (%d <= %d)", i+1, step+1, len(req.Messages), len(reqs[step-1].Messages))
+			}
+			for _, tool := range req.Tools {
+				if !isPRReviewToolAllowed(tool.Name) {
+					return false, fmt.Sprintf("reviewer %d step %d offered non-allowlisted tool %q", i+1, step+1, tool.Name)
+				}
 			}
 		}
 	}
 	return true, ""
+}
+
+func firstUserMessageText(msg llm.Message) string {
+	var b strings.Builder
+	for _, block := range msg.Content {
+		if tb, ok := block.(llm.TextBlock); ok {
+			b.WriteString(tb.Text)
+		}
+	}
+	return b.String()
 }
 
 // reviewerReplyFailure names why a reviewer's reply cannot stand as a
@@ -2035,9 +2134,12 @@ func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRR
 		return res, usage.InputTokens, usage.OutputTokens
 	}
 
-	// Re-run deterministic dcverify + DevMap-selected affected tests on the patched worktree.
-	affectedTests := collectAffectedTestPaths(blast, params.DevMapSlices)
-	verifySummary, verifyErr := m.verifyAutoFixWorktreeWithTests(ctx, wtDir, changed, affectedTests)
+	// Re-run deterministic dcverify (and opt-in DevMap-selected affected tests) on the patched worktree.
+	var affectedTests []string
+	if params.RunAffectedTests != nil && *params.RunAffectedTests {
+		affectedTests = collectAffectedTestPaths(blast, params.DevMapSlices)
+	}
+	verifySummary, verifyErr := m.verifyAutoFixWorktree(ctx, wtDir, changed, affectedTests)
 	res.VerifySummary = verifySummary
 	res.Verified = verifyErr == nil
 	if !res.Verified {
@@ -2051,11 +2153,7 @@ func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRR
 	return res, usage.InputTokens, usage.OutputTokens
 }
 
-func (m *PRReviewModule) verifyAutoFixWorktree(ctx context.Context, wtDir string, changed []string) (string, error) {
-	return m.verifyAutoFixWorktreeWithTests(ctx, wtDir, changed, nil)
-}
-
-func (m *PRReviewModule) verifyAutoFixWorktreeWithTests(ctx context.Context, wtDir string, changed []string, affectedTests []string) (string, error) {
+func (m *PRReviewModule) verifyAutoFixWorktree(ctx context.Context, wtDir string, changed []string, affectedTests []string) (string, error) {
 	var notes []string
 	// Deterministic dcverify path-scoped rigor checks. Nothing else checks the
 	// patch, so with no verifier configured it is not verified: reporting it
@@ -2082,12 +2180,17 @@ func (m *PRReviewModule) verifyAutoFixWorktreeWithTests(ctx context.Context, wtD
 	}
 	notes = append(notes, "dcverify:passed")
 
-	// Also run DevMap-selected affected tests inside the patched worktree.
-	// Reject the candidate patch if any affected test fails or cannot run.
+	// Also run opt-in DevMap-selected affected tests inside the patched worktree.
+	// Reject the candidate patch if execution is not opted in, or if any
+	// affected test fails or cannot run.
 	if len(affectedTests) > 0 {
+		if !m.Deps.AllowVerificationExec && m.Deps.RunVerificationCmd == nil {
+			notes = append(notes, "affected_tests:not_run")
+			return strings.Join(notes, ", "), errors.New("affected test execution is disabled by default; opt in via AllowVerificationExec")
+		}
 		runner := m.Deps.RunVerificationCmd
 		if runner == nil {
-			runner = defaultPRVerifyCmdRunner
+			runner = defaultPRVerifyCmdRunnerForRoot(wtDir)
 		}
 		testChecks := runAffectedTestsInDir(ctx, wtDir, affectedTests, runner)
 		for _, tc := range testChecks {
@@ -2762,6 +2865,56 @@ func isPRReviewSHA40(s string) bool {
 		}
 	}
 	return true
+}
+
+func (m *PRReviewModule) validatePRReviewEgressConsent(endpointClass, providerName string, params PRReviewParams) *Error {
+	var (
+		tokenValid   bool
+		consentValid bool
+	)
+
+	if token := strings.TrimSpace(params.BudgetEnvelope.EnvelopeToken); token != "" {
+		key, configured, keyErr := resolveBudgetKey(m.Deps.BudgetKey)
+		if keyErr != nil {
+			return badRequest("budget_envelope.envelope_token cannot be verified: %v", keyErr)
+		}
+		if !configured && m.Deps.BudgetKey == nil {
+			return badRequest("budget_envelope.envelope_token cannot be verified: budget envelope signing key is not configured")
+		}
+		nowFn := m.Deps.Now
+		if nowFn == nil {
+			nowFn = time.Now
+		}
+		nowMs := uint64(max(0, nowFn().UnixMilli()))
+		claims, err := VerifyBudgetEnvelopeAt(token, key, nowMs)
+		if err != nil {
+			return badRequest("invalid budget_envelope.envelope_token: %s", ScrubBudgetEnvelopes(err.Error()))
+		}
+		if claims.USDCeilingNano > 0 && uint64(params.BudgetEnvelope.MaxSpendNanoUSD) > claims.USDCeilingNano {
+			return badRequest("budget_envelope.max_spend_nano_usd (%d) exceeds envelope_token usd_ceiling_nano (%d)", params.BudgetEnvelope.MaxSpendNanoUSD, claims.USDCeilingNano)
+		}
+		tokenValid = true
+	}
+
+	if params.EgressConsent != nil {
+		if !params.EgressConsent.Approved {
+			return badRequest("egress_consent.approved must be true to authorize third-party LLM egress")
+		}
+		if want := strings.TrimSpace(params.EgressConsent.Provider); want != "" {
+			if !strings.EqualFold(want, endpointClass) && !strings.EqualFold(want, providerName) {
+				return badRequest("egress_consent.provider %q does not match review provider %q (%s)", want, providerName, endpointClass)
+			}
+		}
+		consentValid = true
+	}
+
+	if endpointClass == PRReviewEndpointLoopback {
+		return nil
+	}
+	if !tokenValid && !consentValid {
+		return badRequest("third-party LLM egress to %s requires explicit egress_consent (approved: true) or a valid budget_envelope.envelope_token", endpointClass)
+	}
+	return nil
 }
 
 func (m *PRReviewModule) resolvePRReviewScrubber(root string) (*dcredact.Scrubber, error) {

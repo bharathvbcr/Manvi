@@ -1,0 +1,16 @@
+{
+  "kind": "migration",
+  "consumers": [
+    "cli",
+    "serve",
+    "waylode",
+    "jarvis"
+  ],
+  "summary": "Unified PR review execution in `serve.PRReviewModule` (`work.review.pr`) and added the `manvi review` CLI command. Each reviewer persona now runs inside Manvi's read-only `agent.Loop` with per-persona armed immutable `session.Log` persistence (stored outside the reviewed checkout), per-reviewer attributed and step-bounded isolation verification, secret-path-filtered and `dcredact`-scrubbed read-only `dcgrep`/DevMap tools, max-steps budget reservation sizing, optional `dcstore` lease and signed `dc.ReviewRecord` persistence (`Harness: \"manvi-serve\"`), `dcverify` diff coverage reporting, and opt-in (default-off) OS-contained affected-test and `required_checks` execution with external `argv[0]` validation and count/timeout caps. Non-local providers require explicit `egress_consent` (`approved: true`) or a valid `budget_envelope.envelope_token`.",
+  "migration_steps": [
+    "Upgrade `manvi serve` before sending the additive `work.review.pr` request fields (`egress_consent`, `coverage_path`, `required_checks`, `run_affected_tests`).",
+    "Pass `egress_consent: {\"approved\": true}` (or `--allow-egress` on `manvi review`, or a valid `budget_envelope.envelope_token`) when invoking `work.review.pr` against non-local providers.",
+    "Opt in explicitly (`run_affected_tests: true` / `--affected-tests` or `--required-check`, plus host `AllowVerificationExec`) if you want PR review to execute repository test/check commands inside OS containment."
+  ],
+  "pr": 536
+}

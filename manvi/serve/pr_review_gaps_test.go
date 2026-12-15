@@ -13,6 +13,9 @@ import (
 // the response as the wire carries it, success or not.
 func reviewRaw(t *testing.T, mod *PRReviewModule, params PRReviewParams) Response {
 	t.Helper()
+	if params.EgressConsent == nil {
+		params.EgressConsent = &PRReviewEgressConsent{Approved: true}
+	}
 	raw, err := json.Marshal(params)
 	if err != nil {
 		t.Fatal(err)

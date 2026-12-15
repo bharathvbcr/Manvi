@@ -2,7 +2,8 @@ package serve
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
+	json "encoding/json/v2"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,6 +11,8 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcgrep"
 	mapclient "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
+	dcredact "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/redact"
@@ -75,10 +78,89 @@ func (m *PRReviewModule) resolvePRReviewGrepClient(root string) (PRReviewGrepCli
 	return dcgrep.New(bin, root), PRCheckPassed, ""
 }
 
+// scrubReviewToolOutput passes read-only review tool output through dcredact
+// and the process credential scrubber before it can enter session logs or LLM
+// egress. Any dcredact failure fails closed.
+func scrubReviewToolOutput(ctx context.Context, text string, dcScrubber *dcredact.Scrubber, credScrubber redact.CredentialCleaner) (string, error) {
+	if dcScrubber != nil && text != "" {
+		clean, err := dcScrubber.Scrub(ctx, text)
+		if err != nil {
+			return "", fmt.Errorf("dcredact tool output redaction failed: %w", err)
+		}
+		text = clean
+	}
+	if credScrubber != nil && text != "" {
+		text = credScrubber.Clean(text)
+	}
+	return text, nil
+}
+
+// filterSecretPathsInDevmapJSON removes any entry referencing a path matching
+// policy.SecretPathSpelling from a DevMap JSON payload before it is returned
+// to a reviewer persona.
+func filterSecretPathsInDevmapJSON(raw []byte) (string, error) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return "", nil
+	}
+	var doc any
+	if err := json.Unmarshal([]byte(trimmed), &doc); err != nil {
+		return "", fmt.Errorf("invalid devmap JSON payload: %w", err)
+	}
+	filtered, _ := filterSecretPathsValue(doc)
+	encoded, err := json.Marshal(filtered)
+	if err != nil {
+		return "", fmt.Errorf("re-encode filtered devmap payload: %w", err)
+	}
+	return string(encoded), nil
+}
+
+func filterSecretPathsValue(v any) (any, bool) {
+	switch x := v.(type) {
+	case map[string]any:
+		for _, k := range []string{"path", "file", "file_path", "Path", "File", "FilePath"} {
+			if rawPath, ok := x[k].(string); ok && policy.SecretPathSpelling(rawPath) {
+				return nil, false
+			}
+		}
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			if policy.SecretPathSpelling(k) {
+				continue
+			}
+			fv, keep := filterSecretPathsValue(val)
+			if keep {
+				out[k] = fv
+			}
+		}
+		return out, true
+	case []any:
+		out := make([]any, 0, len(x))
+		for _, item := range x {
+			if s, ok := item.(string); ok && policy.SecretPathSpelling(s) {
+				continue
+			}
+			fv, keep := filterSecretPathsValue(item)
+			if keep {
+				out = append(out, fv)
+			}
+		}
+		return out, true
+	case string:
+		if policy.SecretPathSpelling(x) {
+			return "[WITHHELD_SECRET_PATH]", true
+		}
+		return x, true
+	default:
+		return v, true
+	}
+}
+
 // buildPRReviewToolRegistry builds a fresh, strictly read-only tools.Registry
 // exposing only bounded dcgrep and DevMap tools for a reviewer persona. No
-// write, edit, delete, or shell-mutation tools are ever registered.
-func buildPRReviewToolRegistry(b *bus.Bus, grepClient PRReviewGrepClient, devmapClient DevmapClient, scrubber redact.CredentialCleaner) (*tools.Registry, error) {
+// write, edit, delete, or shell-mutation tools are ever registered. Every tool
+// enforces policy.SecretPathSpelling and dcredact scrubbing before egress.
+func buildPRReviewToolRegistry(b *bus.Bus, grepClient PRReviewGrepClient, devmapClient DevmapClient, dcScrubber *dcredact.Scrubber, scrubber redact.CredentialCleaner) (*tools.Registry, error) {
 	reg := tools.NewRegistry(b)
 	if scrubber != nil {
 		reg.SetScrubber(scrubber.Clean)
@@ -92,7 +174,7 @@ func buildPRReviewToolRegistry(b *bus.Bus, grepClient PRReviewGrepClient, devmap
 			Schema: llm.ToolSchema{
 				Name:        toolReviewGrep,
 				Description: "Search repository files using bounded lexical regex/literal grep (dcgrep) to verify call sites, definitions, and references.",
-				InputSchema: json.RawMessage(`{
+				InputSchema: []byte(jsontext.Value(`{
 					"type": "object",
 					"properties": {
 						"pattern": {"type": "string", "description": "Regex or literal pattern to search for"},
@@ -102,7 +184,7 @@ func buildPRReviewToolRegistry(b *bus.Bus, grepClient PRReviewGrepClient, devmap
 					},
 					"required": ["pattern"],
 					"additionalProperties": false
-				}`),
+				}`)),
 			},
 			Handler: func(ctx context.Context, call tools.Call) tools.Result {
 				var args struct {
@@ -121,6 +203,9 @@ func buildPRReviewToolRegistry(b *bus.Bus, grepClient PRReviewGrepClient, devmap
 				if args.Path != "" {
 					if err := checkPRReviewRepoPath(args.Path); err != nil {
 						return tools.Result{Text: fmt.Sprintf("invalid path %q: %v", args.Path, err), IsError: true}
+					}
+					if policy.SecretPathSpelling(args.Path) {
+						return tools.Result{Text: fmt.Sprintf("refused: path %q matches secret-path policy", args.Path), IsError: true}
 					}
 				}
 				limit := args.MaxMatches
@@ -144,16 +229,29 @@ func buildPRReviewToolRegistry(b *bus.Bus, grepClient PRReviewGrepClient, devmap
 					return tools.Result{Text: msg, IsError: true}
 				}
 				var out strings.Builder
-				fmt.Fprintf(&out, "dcgrep matches=%d truncated=%t\n", len(res.Matches), res.Truncated)
+				kept := 0
+				withheld := 0
+				var body strings.Builder
 				for _, m := range res.Matches {
+					if policy.SecretPathSpelling(m.Path) {
+						withheld++
+						continue
+					}
 					line := fmt.Sprintf("%s:%d: %s\n", m.Path, m.LineNumber, strings.TrimRight(m.Line, "\r\n"))
-					if out.Len()+len(line) > maxReviewGrepOutputBytes {
-						out.WriteString("... (output truncated)\n")
+					if body.Len()+len(line) > maxReviewGrepOutputBytes {
+						body.WriteString("... (output truncated)\n")
 						break
 					}
-					out.WriteString(line)
+					body.WriteString(line)
+					kept++
 				}
-				return tools.Result{Text: out.String()}
+				fmt.Fprintf(&out, "dcgrep matches=%d withheld_secret_paths=%d truncated=%t\n", kept, withheld, res.Truncated)
+				out.WriteString(body.String())
+				scrubbed, scrubErr := scrubReviewToolOutput(ctx, out.String(), dcScrubber, scrubber)
+				if scrubErr != nil {
+					return tools.Result{Text: scrubErr.Error(), IsError: true}
+				}
+				return tools.Result{Text: scrubbed}
 			},
 		}); err != nil {
 			return nil, fmt.Errorf("register %s: %w", toolReviewGrep, err)
@@ -168,14 +266,14 @@ func buildPRReviewToolRegistry(b *bus.Bus, grepClient PRReviewGrepClient, devmap
 			Schema: llm.ToolSchema{
 				Name:        toolReviewDevmapOutline,
 				Description: "Inspect the symbol outline of a repository-relative file via DevMap (read-only).",
-				InputSchema: json.RawMessage(`{
+				InputSchema: []byte(jsontext.Value(`{
 					"type": "object",
 					"properties": {
 						"path": {"type": "string", "description": "Repository-relative file path"}
 					},
 					"required": ["path"],
 					"additionalProperties": false
-				}`),
+				}`)),
 			},
 			Handler: func(ctx context.Context, call tools.Call) tools.Result {
 				var args struct {
@@ -186,6 +284,9 @@ func buildPRReviewToolRegistry(b *bus.Bus, grepClient PRReviewGrepClient, devmap
 				}
 				if err := checkPRReviewRepoPath(args.Path); err != nil {
 					return tools.Result{Text: fmt.Sprintf("invalid path %q: %v", args.Path, err), IsError: true}
+				}
+				if policy.SecretPathSpelling(args.Path) {
+					return tools.Result{Text: fmt.Sprintf("refused: path %q matches secret-path policy", args.Path), IsError: true}
 				}
 				adv, err := devmapClient.Advanced(ctx, mapclient.AdvancedQuery{
 					Kind: mapclient.QuerySkeleton,
@@ -198,7 +299,11 @@ func buildPRReviewToolRegistry(b *bus.Bus, grepClient PRReviewGrepClient, devmap
 				if len(out) > maxReviewDevmapBytes {
 					out = out[:maxReviewDevmapBytes] + "\n... (truncated)"
 				}
-				return tools.Result{Text: out}
+				scrubbed, scrubErr := scrubReviewToolOutput(ctx, out, dcScrubber, scrubber)
+				if scrubErr != nil {
+					return tools.Result{Text: scrubErr.Error(), IsError: true}
+				}
+				return tools.Result{Text: scrubbed}
 			},
 		}); err != nil {
 			return nil, fmt.Errorf("register %s: %w", toolReviewDevmapOutline, err)
@@ -211,7 +316,7 @@ func buildPRReviewToolRegistry(b *bus.Bus, grepClient PRReviewGrepClient, devmap
 			Schema: llm.ToolSchema{
 				Name:        toolReviewDevmapImpact,
 				Description: "Inspect DevMap call-graph blast impact since a commit SHA (read-only).",
-				InputSchema: json.RawMessage(`{
+				InputSchema: []byte(jsontext.Value(`{
 					"type": "object",
 					"properties": {
 						"since": {"type": "string", "description": "40-hex base commit SHA"},
@@ -219,7 +324,7 @@ func buildPRReviewToolRegistry(b *bus.Bus, grepClient PRReviewGrepClient, devmap
 					},
 					"required": ["since"],
 					"additionalProperties": false
-				}`),
+				}`)),
 			},
 			Handler: func(ctx context.Context, call tools.Call) tools.Result {
 				var args struct {
@@ -244,11 +349,19 @@ func buildPRReviewToolRegistry(b *bus.Bus, grepClient PRReviewGrepClient, devmap
 				if err != nil {
 					return tools.Result{Text: fmt.Sprintf("devmap blast failed: %v", err), IsError: true}
 				}
-				out := string(adv.Data)
+				filtered, filterErr := filterSecretPathsInDevmapJSON(adv.Data)
+				if filterErr != nil {
+					return tools.Result{Text: fmt.Sprintf("devmap blast filtering failed: %v", filterErr), IsError: true}
+				}
+				out := filtered
 				if len(out) > maxReviewDevmapBytes {
 					out = out[:maxReviewDevmapBytes] + "\n... (truncated)"
 				}
-				return tools.Result{Text: out}
+				scrubbed, scrubErr := scrubReviewToolOutput(ctx, out, dcScrubber, scrubber)
+				if scrubErr != nil {
+					return tools.Result{Text: scrubErr.Error(), IsError: true}
+				}
+				return tools.Result{Text: scrubbed}
 			},
 		}); err != nil {
 			return nil, fmt.Errorf("register %s: %w", toolReviewDevmapImpact, err)

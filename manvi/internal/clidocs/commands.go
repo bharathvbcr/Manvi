@@ -413,7 +413,7 @@ var commands = []CommandSpec{
 			{
 				Title:       "Pull Request Review",
 				Syntax:      "`manvi review --base SHA [--head SHA] [--checkout PATH] [--json] [--allow-egress]`",
-				Description: "Run the unified read-only Manvi PR review agent over a git commit range using isolated persona sessions, `dc-redact` egress scrubbing, `dcverify` diff+rigor+coverage gates, DevMap-selected affected tests, and optional `dcstore` lease + signed `dc.ReviewRecord` persistence. Strictly read-only on the reviewed checkout (never mutates `.devcouncil` or `.gitignore`). Requires explicit egress consent via `--allow-egress` or `MANVI_PR_REVIEW_ALLOW_EGRESS=1`. Exits `0` on `no_concerns_found`, `10` on `changes_required`, `11` on `needs_review` / unrun checks, and `1` on invocation or runtime error.",
+				Description: "Run the unified read-only Manvi PR review agent over a git commit range using isolated persona sessions, `dc-redact` egress scrubbing, `dcverify` diff+rigor+coverage gates, opt-in OS-contained affected tests and required checks, and optional `dcstore` lease + signed `dc.ReviewRecord` persistence. Strictly read-only on the reviewed checkout (never mutates `.devcouncil` or `.gitignore`). Non-local providers require explicit `egress_consent` via `--allow-egress`. Exits `0` on `no_concerns_found`, `10` on `changes_required`, `11` on `needs_review` / unrun checks, and `1` on invocation or runtime error.",
 			},
 		},
 		Prepare: PrepareNever,

@@ -126,6 +126,9 @@ func reviewModuleWith(t *testing.T, devmap func(string) DevmapClient) (*PRReview
 func runReview(t *testing.T, mod *PRReviewModule, params PRReviewParams) PRReviewResult {
 	t.Helper()
 	params.BudgetEnvelope = PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000}
+	if params.EgressConsent == nil {
+		params.EgressConsent = &PRReviewEgressConsent{Approved: true}
+	}
 	raw, err := json.Marshal(params)
 	if err != nil {
 		t.Fatal(err)

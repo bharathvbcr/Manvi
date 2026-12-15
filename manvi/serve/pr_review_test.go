@@ -237,12 +237,13 @@ func TestPRReviewMultiPersonaSignedAndMetered(t *testing.T) {
 	}
 
 	paramsRaw, err := json.Marshal(PRReviewParams{
-		CheckoutPath: repoDir,
-		BaseSHA:      baseSHA,
-		HeadSHA:      head1SHA,
-		Repository:   "acme/widget",
-		PullNumber:   42,
-		DevMapSlices: []PRDevMapSlice{{Path: "a.go", ImpactedSymbols: []string{"A"}, AffectedTests: []string{"TestA"}}},
+		EgressConsent: &PRReviewEgressConsent{Approved: true},
+		CheckoutPath:  repoDir,
+		BaseSHA:       baseSHA,
+		HeadSHA:       head1SHA,
+		Repository:    "acme/widget",
+		PullNumber:    42,
+		DevMapSlices:  []PRDevMapSlice{{Path: "a.go", ImpactedSymbols: []string{"A"}, AffectedTests: []string{"TestA"}}},
 		BudgetEnvelope: PRReviewBudgetEnvelope{
 			MaxSpendNanoUSD: 5_000_000_000, // $5
 		},
@@ -325,6 +326,7 @@ func TestPRReviewIncrementalDiffSkipsUnchangedFiles(t *testing.T) {
 	}
 
 	paramsRaw, _ := json.Marshal(PRReviewParams{
+		EgressConsent:   &PRReviewEgressConsent{Approved: true},
 		CheckoutPath:    repoDir,
 		BaseSHA:         baseSHA,
 		HeadSHA:         head2SHA,
@@ -373,6 +375,7 @@ func TestPRReviewBudgetExhaustedFailsClosed(t *testing.T) {
 
 	// 1 nano-USD is below any reservation bound -> zero provider calls admitted.
 	paramsRaw, _ := json.Marshal(PRReviewParams{
+		EgressConsent:  &PRReviewEgressConsent{Approved: true},
 		CheckoutPath:   repoDir,
 		BaseSHA:        baseSHA,
 		HeadSHA:        head1SHA,
@@ -413,6 +416,7 @@ func TestPRReviewOptInAutoFixVerifiedAndSkipsFork(t *testing.T) {
 
 	// Non-fork auto-fix succeeds and verifies in isolated worktree.
 	paramsRaw, _ := json.Marshal(PRReviewParams{
+		EgressConsent:  &PRReviewEgressConsent{Approved: true},
 		CheckoutPath:   repoDir,
 		BaseSHA:        baseSHA,
 		HeadSHA:        head1SHA,
@@ -441,6 +445,7 @@ func TestPRReviewOptInAutoFixVerifiedAndSkipsFork(t *testing.T) {
 
 	// Fork PR must skip auto-fix safely.
 	forkParamsRaw, _ := json.Marshal(PRReviewParams{
+		EgressConsent:  &PRReviewEgressConsent{Approved: true},
 		CheckoutPath:   repoDir,
 		BaseSHA:        baseSHA,
 		HeadSHA:        head1SHA,
@@ -502,6 +507,7 @@ func runAutoFixScenario(t *testing.T, repoDir, baseSHA, headSHA, findingPath, pa
 	}
 	mod := &PRReviewModule{Deps: deps}
 	paramsRaw, err := json.Marshal(PRReviewParams{
+		EgressConsent:  &PRReviewEgressConsent{Approved: true},
 		CheckoutPath:   repoDir,
 		BaseSHA:        baseSHA,
 		HeadSHA:        headSHA,
@@ -783,7 +789,7 @@ func TestPRReviewAutoFixFailsClosedWithoutVerifier(t *testing.T) {
 
 	// 1. Direct unit check on verifyAutoFixWorktree.
 	mod := &PRReviewModule{}
-	summary, err := mod.verifyAutoFixWorktree(context.Background(), repoDir, []string{"a.go"})
+	summary, err := mod.verifyAutoFixWorktree(context.Background(), repoDir, []string{"a.go"}, nil)
 	if err == nil {
 		t.Fatalf("expected non-nil error when dcverify is unconfigured, got nil (summary=%q)", summary)
 	}
@@ -960,9 +966,10 @@ func TestPRReviewScrubsSecretsBeforeBedrockEgress(t *testing.T) {
 	}
 
 	paramsRaw, err := json.Marshal(PRReviewParams{
-		CheckoutPath: repoDir,
-		BaseSHA:      baseSHA,
-		HeadSHA:      secretHeadSHA,
+		EgressConsent: &PRReviewEgressConsent{Approved: true},
+		CheckoutPath:  repoDir,
+		BaseSHA:       baseSHA,
+		HeadSHA:       secretHeadSHA,
 		DevMapSlices: []PRDevMapSlice{{
 			Path:    "a.go",
 			Snippet: "snippet with " + leakedGHToken,
@@ -1010,6 +1017,7 @@ func TestPRReviewRejectsRepoLocalRedactBinary(t *testing.T) {
 	}
 
 	paramsRaw, _ := json.Marshal(PRReviewParams{
+		EgressConsent:  &PRReviewEgressConsent{Approved: true},
 		CheckoutPath:   repoDir,
 		BaseSHA:        baseSHA,
 		HeadSHA:        head1SHA,
@@ -1039,6 +1047,7 @@ func TestPRReviewUnarmedCredentialsFailsClosedWithZeroBudget(t *testing.T) {
 	}
 
 	paramsRaw, _ := json.Marshal(PRReviewParams{
+		EgressConsent:  &PRReviewEgressConsent{Approved: true},
 		CheckoutPath:   repoDir,
 		BaseSHA:        baseSHA,
 		HeadSHA:        head1SHA,
@@ -1102,6 +1111,7 @@ func TestPRReviewAutoFixBoundsFileReadWindow(t *testing.T) {
 	}
 
 	paramsRaw, _ := json.Marshal(PRReviewParams{
+		EgressConsent:  &PRReviewEgressConsent{Approved: true},
 		CheckoutPath:   repoDir,
 		BaseSHA:        baseSHA,
 		HeadSHA:        largeHeadSHA,
@@ -1210,7 +1220,7 @@ func TestPRReviewFindingQuotingARedactedLineStillAnchors(t *testing.T) {
 		},
 		Devmap: func(string) DevmapClient { return &fakeDevmap{} },
 	}}
-	paramsRaw, err := json.Marshal(PRReviewParams{CheckoutPath: repoDir, BaseSHA: baseSHA, HeadSHA: head,
+	paramsRaw, err := json.Marshal(PRReviewParams{EgressConsent: &PRReviewEgressConsent{Approved: true}, CheckoutPath: repoDir, BaseSHA: baseSHA, HeadSHA: head,
 		BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000}})
 	if err != nil {
 		t.Fatal(err)

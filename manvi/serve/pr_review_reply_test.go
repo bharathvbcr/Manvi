@@ -184,6 +184,7 @@ func TestATimedOutReviewReportsItsDeadlineAndSpend(t *testing.T) {
 		Timeout:      timeout,
 	}}
 	paramsRaw, err := json.Marshal(PRReviewParams{
+		EgressConsent:  &PRReviewEgressConsent{Approved: true},
 		CheckoutPath:   repoDir,
 		BaseSHA:        baseSHA,
 		HeadSHA:        head1SHA,
@@ -241,6 +242,7 @@ func TestAStalledReviewerDoesNotStarveTheOthers(t *testing.T) {
 		Timeout:      timeout,
 	}}
 	paramsRaw, err := json.Marshal(PRReviewParams{
+		EgressConsent:  &PRReviewEgressConsent{Approved: true},
 		CheckoutPath:   repoDir,
 		BaseSHA:        baseSHA,
 		HeadSHA:        head1SHA,
@@ -297,11 +299,12 @@ func TestDefaultReviewerOutputIsTheModelsCeiling(t *testing.T) {
 	}}
 	model := "us.amazon.ergo-1.0"
 	paramsRaw, err := json.Marshal(PRReviewParams{
-		CheckoutPath: repoDir,
-		BaseSHA:      baseSHA,
-		HeadSHA:      head1SHA,
-		Repository:   "acme/widget",
-		PullNumber:   8,
+		EgressConsent: &PRReviewEgressConsent{Approved: true},
+		CheckoutPath:  repoDir,
+		BaseSHA:       baseSHA,
+		HeadSHA:       head1SHA,
+		Repository:    "acme/widget",
+		PullNumber:    8,
 		Personas: []PRReviewPersona{
 			{ID: "sec", Persona: "security-auditor", Model: model},
 			{ID: "cor", Persona: "correctness-reviewer", Model: model},
@@ -347,7 +350,8 @@ func TestAReviewOnATierTheModelLacksIsRefusedUpFront(t *testing.T) {
 	}}
 	model := "us.anthropic.claude-haiku-5-5"
 	paramsRaw, err := json.Marshal(PRReviewParams{
-		CheckoutPath: repoDir, BaseSHA: baseSHA, HeadSHA: head1SHA,
+		EgressConsent: &PRReviewEgressConsent{Approved: true},
+		CheckoutPath:  repoDir, BaseSHA: baseSHA, HeadSHA: head1SHA,
 		Personas: []PRReviewPersona{
 			{ID: "sec", Persona: "security-auditor", Model: model},
 			{ID: "cor", Persona: "correctness-reviewer", Model: model},
@@ -403,7 +407,8 @@ func TestAnAllowanceAboveTheModelsLimitIsRefusedUpFront(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			paramsRaw, err := json.Marshal(PRReviewParams{
-				CheckoutPath: repoDir, BaseSHA: baseSHA, HeadSHA: head1SHA,
+				EgressConsent: &PRReviewEgressConsent{Approved: true},
+				CheckoutPath:  repoDir, BaseSHA: baseSHA, HeadSHA: head1SHA,
 				Personas: []PRReviewPersona{
 					{ID: "sec", Persona: "security-auditor", Model: model, MaxTokens: tc.maxTokens},
 					{ID: "cor", Persona: "correctness-reviewer", Model: model},

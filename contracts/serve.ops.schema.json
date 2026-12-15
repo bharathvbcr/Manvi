@@ -4032,6 +4032,23 @@
             }
           }
         },
+        "egress_consent": {
+          "type": "object",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "fields": {
+            "approved": {
+              "type": "boolean",
+              "required": true
+            },
+            "provider": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            }
+          }
+        },
         "head_sha": {
           "type": "string",
           "required": true

@@ -2,14 +2,17 @@ package main
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
+	json "encoding/json/v2"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -38,16 +41,15 @@ Flags:
   --task ID                  Task ID for dcstore lease and ReviewRecord persistence
   --store-db PATH            Path to dcstore SQLite database (optional)
   --coverage PATH            Coverage profile for dcverify diff coverage (default: $MANVI_COVERAGE)
-  --affected-tests           Run DevMap-selected affected tests
-  --required-check NAME=CMD  Required verification check (repeatable)
+  --affected-tests           Opt in to running DevMap-selected affected tests inside OS containment
+  --required-check NAME=CMD  Opt in to running a required verification check inside OS containment (repeatable)
   --rubric PATH              Trusted review rubric file outside the checkout
   --rubric-sha256 HEX        Expected SHA-256 of the rubric file
   --max-spend-usd FLOAT      Spend ceiling in USD (default: 2.0)
   --max-spend-nano-usd INT   Spend ceiling in nano-USD (overrides --max-spend-usd)
   --ledger PATH              Budget ledger path (optional)
   --timeout D                Overall review timeout (default: 10m)
-  --allow-egress             Explicit consent to send redacted diff/context to remote LLM
-                             (or set MANVI_PR_REVIEW_ALLOW_EGRESS=1)
+  --allow-egress             Set egress_consent.approved=true for non-local LLM providers
   --json                     Emit serve.PRReviewResult as JSON on stdout
   -h, --help                 Show this help
 
@@ -71,7 +73,10 @@ func (l *reviewCheckList) Set(val string) error {
 	if !ok || name == "" || cmdStr == "" {
 		return fmt.Errorf("required-check %q must be NAME=COMMAND", val)
 	}
-	parts := strings.Fields(cmdStr)
+	parts, err := splitCheckArgs(cmdStr)
+	if err != nil {
+		return fmt.Errorf("required-check %q: %w", val, err)
+	}
 	if len(parts) == 0 {
 		return fmt.Errorf("required-check %q has empty command", val)
 	}
@@ -82,9 +87,96 @@ func (l *reviewCheckList) Set(val string) error {
 	return nil
 }
 
+// splitCheckArgs splits a command string into argv tokens respecting single
+// quotes, double quotes, and backslash escapes without invoking a shell.
+func splitCheckArgs(s string) ([]string, error) {
+	var (
+		args    []string
+		cur     strings.Builder
+		inToken bool
+		quote   byte
+		escaped bool
+	)
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if escaped {
+			cur.WriteByte(c)
+			escaped = false
+			inToken = true
+			continue
+		}
+		if quote == '\'' {
+			if c == '\'' {
+				quote = 0
+			} else {
+				cur.WriteByte(c)
+			}
+			inToken = true
+			continue
+		}
+		if quote == '"' {
+			switch c {
+			case '\\':
+				escaped = true
+			case '"':
+				quote = 0
+			default:
+				cur.WriteByte(c)
+			}
+			inToken = true
+			continue
+		}
+		switch c {
+		case '\\':
+			escaped = true
+			inToken = true
+		case '\'', '"':
+			quote = c
+			inToken = true
+		case ' ', '\t', '\n', '\r':
+			if inToken {
+				args = append(args, cur.String())
+				cur.Reset()
+				inToken = false
+			}
+		default:
+			cur.WriteByte(c)
+			inToken = true
+		}
+	}
+	if escaped {
+		return nil, errors.New("trailing backslash in command")
+	}
+	if quote != 0 {
+		return nil, fmt.Errorf("unclosed %c quote in command", quote)
+	}
+	if inToken {
+		args = append(args, cur.String())
+	}
+	return args, nil
+}
+
+// reviewSessionsDir returns a trusted user state directory strictly outside
+// any reviewed checkout so read-only reviews never create `.devcouncil/sessions`
+// inside the target repository.
+func reviewSessionsDir() string {
+	if runtime.GOOS == "windows" {
+		if dir := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); dir != "" {
+			return filepath.Join(dir, "Manvi", "review-sessions")
+		}
+	}
+	if dir := strings.TrimSpace(os.Getenv("XDG_STATE_HOME")); dir != "" && filepath.IsAbs(dir) {
+		return filepath.Join(dir, "manvi", "review-sessions")
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return filepath.Join(home, ".local", "state", "manvi", "review-sessions")
+	}
+	return filepath.Join(os.TempDir(), "manvi-review-sessions")
+}
+
 // reviewCommand runs `manvi review` using the shared serve.PRReviewModule
-// engine so CLI, `manvi serve`, GitHub Actions, and DevCouncil prgateapp all
-// execute the same review pipeline.
+// engine so CLI, `manvi serve`, and DevCouncil prgateapp all execute the same
+// review pipeline.
 func reviewCommand(ctx context.Context, out, notes io.Writer, reg *flags.Registry, args []string) error {
 	return reviewCommandWithModule(ctx, out, notes, reg, args, nil)
 }
@@ -127,15 +219,15 @@ func reviewCommandWithModule(ctx context.Context, out, notes io.Writer, reg *fla
 	fs.StringVar(&taskID, "task", "", "task ID for dcstore lease and review persistence")
 	fs.StringVar(&storeDB, "store-db", "", "dcstore SQLite database path")
 	fs.StringVar(&coveragePath, "coverage", "", "coverage profile path")
-	fs.BoolVar(&affectedTests, "affected-tests", false, "run DevMap-selected affected tests")
-	fs.Var(&requiredChecks, "required-check", "required check in NAME=COMMAND format")
+	fs.BoolVar(&affectedTests, "affected-tests", false, "opt in to running DevMap-selected affected tests inside OS containment")
+	fs.Var(&requiredChecks, "required-check", "opt in to running a required check in NAME=COMMAND format inside OS containment")
 	fs.StringVar(&rubricPath, "rubric", "", "trusted rubric file path")
 	fs.StringVar(&rubricSHA, "rubric-sha256", "", "expected rubric SHA-256")
 	fs.Float64Var(&maxSpendUSD, "max-spend-usd", 2.0, "max spend in USD")
 	fs.Int64Var(&maxSpendNano, "max-spend-nano-usd", 0, "max spend in nano-USD")
 	fs.StringVar(&ledgerPath, "ledger", "", "budget ledger path")
 	fs.DurationVar(&timeout, "timeout", 10*time.Minute, "review timeout")
-	fs.BoolVar(&allowEgress, "allow-egress", false, "consent to send redacted diff/context to remote LLM")
+	fs.BoolVar(&allowEgress, "allow-egress", false, "set egress_consent.approved=true for non-local LLM providers")
 	fs.BoolVar(&asJSON, "json", false, "emit PRReviewResult as JSON")
 	fs.BoolVar(&showHelp, "help", false, "show help")
 	fs.BoolVar(&showHelp, "h", false, "show help")
@@ -151,10 +243,33 @@ func reviewCommandWithModule(ctx context.Context, out, notes io.Writer, reg *fla
 		return fmt.Errorf("review: unexpected positional arguments: %s", strings.Join(fs.Args(), " "))
 	}
 
-	// Explicit egress consent gate: fail closed before contacting any remote
-	// LLM provider unless the operator or trusted CI workflow opted in.
-	if !allowEgress && !reviewEgressEnvAllowed() {
-		return errors.New("review: remote LLM egress requires explicit consent (--allow-egress or MANVI_PR_REVIEW_ALLOW_EGRESS=1)")
+	var maxSpendUSDSet, maxSpendNanoSet bool
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "max-spend-usd":
+			maxSpendUSDSet = true
+		case "max-spend-nano-usd":
+			maxSpendNanoSet = true
+		}
+	})
+
+	var spendCeiling int64
+	switch {
+	case maxSpendNanoSet:
+		if maxSpendNano <= 0 {
+			return fmt.Errorf("review: --max-spend-nano-usd must be positive (got %d)", maxSpendNano)
+		}
+		spendCeiling = maxSpendNano
+	case maxSpendUSDSet:
+		if math.IsNaN(maxSpendUSD) || math.IsInf(maxSpendUSD, 0) || maxSpendUSD <= 0 {
+			return fmt.Errorf("review: --max-spend-usd must be positive (got %v)", maxSpendUSD)
+		}
+		spendCeiling = int64(maxSpendUSD * 1e9)
+		if spendCeiling <= 0 {
+			return fmt.Errorf("review: --max-spend-usd (%v) rounds to non-positive nano-USD", maxSpendUSD)
+		}
+	default:
+		spendCeiling = defaultReviewMaxSpendNanoUSD
 	}
 
 	if strings.TrimSpace(checkoutPath) == "" {
@@ -183,22 +298,20 @@ func reviewCommandWithModule(ctx context.Context, out, notes io.Writer, reg *fla
 	if coveragePath == "" {
 		coveragePath = strings.TrimSpace(os.Getenv("MANVI_COVERAGE"))
 	}
-	spendCeiling := maxSpendNano
-	if spendCeiling <= 0 {
-		if maxSpendUSD > 0 {
-			spendCeiling = int64(maxSpendUSD * 1e9)
-		} else {
-			spendCeiling = defaultReviewMaxSpendNanoUSD
-		}
-	}
 
 	var rubric *dc.ReviewRubric
 	if rubricPath != "" || rubricSHA != "" {
 		rubric = &dc.ReviewRubric{Path: rubricPath, SHA256: rubricSHA}
 	}
 
+	var egressConsent *serve.PRReviewEgressConsent
+	if allowEgress {
+		egressConsent = &serve.PRReviewEgressConsent{Approved: true}
+	}
+
 	if mod == nil {
-		built, cleanup, buildErr := buildCLIReviewModule(reg, storeDB)
+		allowExec := affectedTests || len(requiredChecks) > 0
+		built, cleanup, buildErr := buildCLIReviewModule(reg, storeDB, allowExec)
 		if buildErr != nil {
 			return buildErr
 		}
@@ -223,6 +336,7 @@ func reviewCommandWithModule(ctx context.Context, out, notes io.Writer, reg *fla
 		Description:      description,
 		TaskID:           strings.TrimSpace(taskID),
 		Rubric:           rubric,
+		EgressConsent:    egressConsent,
 		CoveragePath:     coveragePath,
 		RequiredChecks:   requiredChecks,
 		RunAffectedTests: &affectedTests,
@@ -238,22 +352,18 @@ func reviewCommandWithModule(ctx context.Context, out, notes io.Writer, reg *fla
 	}
 
 	if asJSON {
-		enc := json.NewEncoder(out)
-		enc.SetEscapeHTML(false)
-		enc.SetIndent("", "  ")
-		if err := enc.Encode(res); err != nil {
+		raw, err := json.Marshal(res, jsontext.WithIndent("  "), jsontext.EscapeForHTML(false))
+		if err != nil {
 			return fmt.Errorf("review: encode JSON output: %w", err)
+		}
+		if _, err := out.Write(append(raw, '\n')); err != nil {
+			return fmt.Errorf("review: write JSON output: %w", err)
 		}
 	} else {
 		writeReviewProse(out, res)
 	}
 
 	return reviewExitError(res)
-}
-
-func reviewEgressEnvAllowed() bool {
-	v := strings.ToLower(strings.TrimSpace(os.Getenv("MANVI_PR_REVIEW_ALLOW_EGRESS")))
-	return v == "1" || v == "true" || v == "yes"
 }
 
 func resolveGitCommitSHA(ctx context.Context, repoDir, ref string) (string, error) {
@@ -274,7 +384,7 @@ func resolveGitCommitSHA(ctx context.Context, repoDir, ref string) (string, erro
 	return sha, nil
 }
 
-func buildCLIReviewModule(reg *flags.Registry, storeDB string) (*serve.PRReviewModule, func(), error) {
+func buildCLIReviewModule(reg *flags.Registry, storeDB string, allowVerificationExec bool) (*serve.PRReviewModule, func(), error) {
 	devmapPool := serve.NewWarmDevmapPool(toolBinary("MANVI_MAP_BINARY", "devmap"))
 	cleanups := []func(){func() { _ = devmapPool.Close() }}
 	cleanup := func() {
@@ -310,18 +420,19 @@ func buildCLIReviewModule(reg *flags.Registry, storeDB string) (*serve.PRReviewM
 
 	mod := &serve.PRReviewModule{
 		Deps: serve.PRReviewDeps{
-			NewProvider:         prReviewProviderFactory(reg, scrubber),
-			VerifierBinary:      toolBinary("MANVI_VERIFY_BINARY", "dcverify"),
-			RedactBinary:        redactBin,
-			GrepBinary:          toolBinary("MANVI_GREP_BINARY", "dcgrep"),
-			CredentialsScrubber: scrubber,
-			RearmCredentials:    func() { armScrubber(scrubber, nil) },
-			Devmap:              func(root string) serve.DevmapClient { return devmapPool.ForRoot(root) },
-			NewSessionLog:       newSessionLog,
-			SessionStore:        session.NewStore(sessionsDir()),
-			Store:               reviewStore,
-			SigningKeyID:        keyID,
-			SigningKey:          privKey,
+			NewProvider:           prReviewProviderFactory(reg, scrubber),
+			VerifierBinary:        toolBinary("MANVI_VERIFY_BINARY", "dcverify"),
+			RedactBinary:          redactBin,
+			GrepBinary:            toolBinary("MANVI_GREP_BINARY", "dcgrep"),
+			CredentialsScrubber:   scrubber,
+			RearmCredentials:      func() { armScrubber(scrubber, nil) },
+			Devmap:                func(root string) serve.DevmapClient { return devmapPool.ForRoot(root) },
+			NewSessionLog:         newSessionLog,
+			SessionStore:          session.NewStore(reviewSessionsDir()),
+			Store:                 reviewStore,
+			AllowVerificationExec: allowVerificationExec,
+			SigningKeyID:          keyID,
+			SigningKey:            privKey,
 		},
 	}
 	return mod, cleanup, nil

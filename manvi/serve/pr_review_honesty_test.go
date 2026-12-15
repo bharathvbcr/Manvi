@@ -24,6 +24,9 @@ func moduleAnswering(t *testing.T, stop func(int) string, reply func(int) string
 func reviewOutcome(t *testing.T, mod *PRReviewModule, params PRReviewParams) PRReviewResult {
 	t.Helper()
 	params.BudgetEnvelope = PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000}
+	if params.EgressConsent == nil {
+		params.EgressConsent = &PRReviewEgressConsent{Approved: true}
+	}
 	raw, err := json.Marshal(params)
 	if err != nil {
 		t.Fatal(err)
@@ -123,24 +126,86 @@ func TestPRReviewAutoFixWithoutAVerifierIsNotVerified(t *testing.T) {
 // The isolation probe used to check the request it had built two lines
 // earlier, so it could not fail. It now checks what reached the provider.
 func TestPRReviewIsolationProbeJudgesWhatReachedTheProvider(t *testing.T) {
-	clean := []llm.Request{
-		{Messages: []llm.Message{{Role: llm.RoleUser}}, Tools: []llm.ToolSchema{{Name: toolReviewGrep}}},
-		{Messages: []llm.Message{{Role: llm.RoleUser}}, Tools: []llm.ToolSchema{{Name: toolReviewDevmapOutline}}},
+	u1 := llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "review diff"}}}
+	a1 := llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock{Text: "calling grep"}}}
+	u2 := llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "grep result"}}}
+	clean := [][]llm.Request{
+		{
+			{System: "persona-0", Messages: []llm.Message{u1}, Tools: []llm.ToolSchema{{Name: toolReviewGrep}}},
+			{System: "persona-0", Messages: []llm.Message{u1, a1, u2}, Tools: []llm.ToolSchema{{Name: toolReviewGrep}}},
+		},
+		{
+			{System: "persona-1", Messages: []llm.Message{u1}, Tools: []llm.ToolSchema{{Name: toolReviewDevmapOutline}}},
+		},
 	}
-	if ok, why := isolationHeldWithSessions(clean, []string{"sess-1", "sess-2"}, 2); !ok {
+	if ok, why := isolationHeld(clean, []string{"sess-1", "sess-2"}, 2, 2); !ok {
 		t.Fatalf("clean requests failed isolation: %s", why)
 	}
 	cases := map[string]struct {
-		reqs     []llm.Request
+		reqs     [][]llm.Request
 		sessions []string
+		maxSteps int
 	}{
-		"non-user first message": {reqs: []llm.Request{clean[0], {Messages: []llm.Message{{Role: llm.RoleAssistant}}}}, sessions: []string{"s1", "s2"}},
-		"write tool offered":     {reqs: []llm.Request{clean[0], {Messages: []llm.Message{{Role: llm.RoleUser}}, Tools: []llm.ToolSchema{{Name: "write_file"}}}}, sessions: []string{"s1", "s2"}},
-		"shared session log":     {reqs: clean, sessions: []string{"s1", "s1"}},
-		"call missing":           {reqs: []llm.Request{clean[0]}, sessions: []string{"s1", "s2"}},
+		"non-user first message": {
+			reqs:     [][]llm.Request{clean[0], {{System: "persona-1", Messages: []llm.Message{{Role: llm.RoleAssistant}}}}},
+			sessions: []string{"s1", "s2"},
+			maxSteps: 2,
+		},
+		"pre-seeded multi-message start": {
+			reqs:     [][]llm.Request{clean[0], {{System: "persona-1", Messages: []llm.Message{u1, a1}}}},
+			sessions: []string{"s1", "s2"},
+			maxSteps: 2,
+		},
+		"write tool offered": {
+			reqs:     [][]llm.Request{clean[0], {{System: "persona-1", Messages: []llm.Message{u1}, Tools: []llm.ToolSchema{{Name: "write_file"}}}}},
+			sessions: []string{"s1", "s2"},
+			maxSteps: 2,
+		},
+		"shared session log": {
+			reqs:     clean,
+			sessions: []string{"s1", "s1"},
+			maxSteps: 2,
+		},
+		"empty session id": {
+			reqs:     clean,
+			sessions: []string{"s1", ""},
+			maxSteps: 2,
+		},
+		"reviewer made zero calls": {
+			reqs:     [][]llm.Request{clean[0], nil},
+			sessions: []string{"s1", "s2"},
+			maxSteps: 2,
+		},
+		"exceeded maxSteps": {
+			reqs:     clean,
+			sessions: []string{"s1", "s2"},
+			maxSteps: 1,
+		},
+		"system prompt mutated mid-loop": {
+			reqs: [][]llm.Request{
+				{
+					{System: "persona-0", Messages: []llm.Message{u1}},
+					{System: "persona-1", Messages: []llm.Message{u1, a1, u2}},
+				},
+				clean[1],
+			},
+			sessions: []string{"s1", "s2"},
+			maxSteps: 2,
+		},
+		"non-monotonic history": {
+			reqs: [][]llm.Request{
+				{
+					{System: "persona-0", Messages: []llm.Message{u1}},
+					{System: "persona-0", Messages: []llm.Message{u1}},
+				},
+				clean[1],
+			},
+			sessions: []string{"s1", "s2"},
+			maxSteps: 2,
+		},
 	}
 	for name, tc := range cases {
-		if ok, _ := isolationHeldWithSessions(tc.reqs, tc.sessions, 2); ok {
+		if ok, _ := isolationHeld(tc.reqs, tc.sessions, 2, tc.maxSteps); ok {
 			t.Errorf("%s: isolation reported held", name)
 		}
 	}

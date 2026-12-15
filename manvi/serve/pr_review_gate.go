@@ -60,12 +60,7 @@ func prMergeBase(ctx context.Context, root, baseSHA, headSHA string) (string, er
 // review reports DevCouncil's answer rather than a second derivation of it.
 // blast is the DevMap blast already measured from the merge base, or nil
 // with the reason in blastErr; the gate qualifies either.
-func (m *PRReviewModule) runPRGate(ctx context.Context, root, baseSHA, mergeBase, headSHA string, blast *mapclient.Blast, blastErr error) (report prgate.Report) {
-	rep, _ := m.runPRGateWithCoverage(ctx, root, baseSHA, mergeBase, headSHA, "", blast, blastErr)
-	return rep
-}
-
-func (m *PRReviewModule) runPRGateWithCoverage(ctx context.Context, root, baseSHA, mergeBase, headSHA, coveragePath string, blast *mapclient.Blast, blastErr error) (report prgate.Report, cov PRReviewCoverage) {
+func (m *PRReviewModule) runPRGate(ctx context.Context, root, baseSHA, mergeBase, headSHA, coveragePath string, blast *mapclient.Blast, blastErr error) (report prgate.Report, cov PRReviewCoverage) {
 	cov = PRReviewCoverage{
 		Measured:      false,
 		Status:        PRCheckNotRun,
@@ -279,11 +274,7 @@ func writePRGateSection(b *strings.Builder, r prgate.Report) {
 // review left out because they did not change since the last review. This run
 // did not read them and cannot see what the earlier review found in them, so
 // it cannot say the pull request as a whole has no concerns.
-func prVerdict(gate prgate.Report, completed, total int, findings []dc.ReviewFinding, filesOmitted int, unanchored []string, reviewersAtCap int, incrementalFrom string, filesSkipped int) PRReviewVerdict {
-	return prVerdictWithVerification(gate, completed, total, findings, filesOmitted, unanchored, reviewersAtCap, incrementalFrom, filesSkipped, nil)
-}
-
-func prVerdictWithVerification(gate prgate.Report, completed, total int, findings []dc.ReviewFinding, filesOmitted int, unanchored []string, reviewersAtCap int, incrementalFrom string, filesSkipped int, checks []PRVerificationCheck) PRReviewVerdict {
+func prVerdict(gate prgate.Report, completed, total int, findings []dc.ReviewFinding, filesOmitted int, unanchored []string, reviewersAtCap int, incrementalFrom string, filesSkipped int, checks []PRVerificationCheck) PRReviewVerdict {
 	rank := map[string]int{PRVerdictNoConcerns: 0, PRVerdictNeedsReview: 1, PRVerdictChangesRequired: 2}
 	v := PRReviewVerdict{Recommendation: PRVerdictNoConcerns, DecidedBy: []string{}}
 	raise := func(to, why string) {

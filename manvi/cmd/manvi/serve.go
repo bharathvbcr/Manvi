@@ -291,7 +291,7 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 			RearmCredentials:    func() { armScrubber(prReviewScrubber, nil) },
 			Devmap:              forRoot,
 			NewSessionLog:       newSessionLog,
-			SessionStore:        session.NewStore(sessionsDir()),
+			SessionStore:        session.NewStore(reviewSessionsDir()),
 			SigningKeyID:        prReviewKeyID,
 			SigningKey:          prReviewPrivKey,
 		},

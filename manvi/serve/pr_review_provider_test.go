@@ -134,9 +134,10 @@ func TestPRReviewWithConfiguredAnthropicProvider(t *testing.T) {
 	}
 
 	params := PRReviewParams{
-		CheckoutPath: repo,
-		BaseSHA:      baseSHA,
-		HeadSHA:      head1SHA,
+		EgressConsent: &PRReviewEgressConsent{Approved: true},
+		CheckoutPath:  repo,
+		BaseSHA:       baseSHA,
+		HeadSHA:       head1SHA,
 		BudgetEnvelope: PRReviewBudgetEnvelope{
 			MaxSpendNanoUSD: 5_000_000_000, // $5.00 ceiling covers default output allowance reservation
 		},
@@ -206,9 +207,10 @@ func TestPRReviewWithConfiguredLocalLoopbackProvider(t *testing.T) {
 
 	// Unbudgeted requests are still rejected even on a local provider.
 	zeroParams, _ := json.Marshal(PRReviewParams{
-		CheckoutPath: repo,
-		BaseSHA:      baseSHA,
-		HeadSHA:      head1SHA,
+		EgressConsent: &PRReviewEgressConsent{Approved: true},
+		CheckoutPath:  repo,
+		BaseSHA:       baseSHA,
+		HeadSHA:       head1SHA,
 		BudgetEnvelope: PRReviewBudgetEnvelope{
 			MaxSpendNanoUSD: 0,
 		},
@@ -218,9 +220,10 @@ func TestPRReviewWithConfiguredLocalLoopbackProvider(t *testing.T) {
 	}
 
 	params, _ := json.Marshal(PRReviewParams{
-		CheckoutPath: repo,
-		BaseSHA:      baseSHA,
-		HeadSHA:      head1SHA,
+		EgressConsent: &PRReviewEgressConsent{Approved: true},
+		CheckoutPath:  repo,
+		BaseSHA:       baseSHA,
+		HeadSHA:       head1SHA,
 		BudgetEnvelope: PRReviewBudgetEnvelope{
 			MaxSpendNanoUSD: 100_000_000,
 		},
@@ -295,6 +298,7 @@ func prReviewTestParams(t *testing.T, maxSpend int64) json.RawMessage {
 	t.Helper()
 	repo, baseSHA, head1SHA, _ := makeTestGitRepo(t)
 	raw, err := json.Marshal(PRReviewParams{
+		EgressConsent:  &PRReviewEgressConsent{Approved: true},
 		CheckoutPath:   repo,
 		BaseSHA:        baseSHA,
 		HeadSHA:        head1SHA,

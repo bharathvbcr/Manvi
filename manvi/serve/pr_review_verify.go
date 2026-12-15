@@ -13,8 +13,9 @@ import (
 	"time"
 
 	mapclient "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
-	"github.com/bharathvbcr/Manvi/manvi/childenv"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
+	"github.com/bharathvbcr/Manvi/manvi/childenv"
+	"github.com/bharathvbcr/Manvi/manvi/sandbox"
 )
 
 // Verification check statuses. A check that could not run is always PRCheckNotRun,
@@ -30,11 +31,19 @@ const (
 	PRCheckKindTool          = "tool"
 
 	defaultPRVerifyCheckTimeout = 2 * time.Minute
+	maxPRVerifyCheckTimeout     = 5 * time.Minute
+	maxPRRequiredChecks         = 8
+	maxPRAffectedTestRuns       = 8
+	maxPRAffectedTestPaths      = 64
 	maxPRVerifyOutputExcerpt    = 4096
 )
 
+// prVerifyWrapExec is the OS containment hook used by the default verification
+// command runner. Replaced only in unit tests.
+var prVerifyWrapExec = sandbox.WrapExecCommand
+
 // PRRequiredCheck defines one configured repository check command to run inside
-// a bounded sandbox during PR review.
+// an OS-contained sandbox during PR review when explicitly opted in.
 type PRRequiredCheck struct {
 	Name       string   `json:"name"`
 	Command    []string `json:"command"`
@@ -78,48 +87,137 @@ type PRVerifyCmdResult struct {
 	Err        error
 }
 
-// PRVerifyCmdRunner executes a bounded sandboxed command inside dir.
+// PRVerifyCmdRunner executes a bounded OS-contained command inside dir.
 type PRVerifyCmdRunner func(ctx context.Context, dir string, argv []string, timeout time.Duration) PRVerifyCmdResult
 
-// defaultPRVerifyCmdRunner runs argv inside dir with a minimal allowlisted
-// environment (no GitHub tokens, AWS keys, or LLM credentials) and a process
-// group timeout bound.
-func defaultPRVerifyCmdRunner(ctx context.Context, dir string, argv []string, timeout time.Duration) PRVerifyCmdResult {
-	if len(argv) == 0 {
-		return PRVerifyCmdResult{ExitCode: -1, Err: errors.New("empty command")}
+// resolveExternalVerifyBinary resolves argv0 to a canonical absolute path
+// strictly outside the untrusted checkout root and verifies it is an executable
+// regular file. Relative paths into the checkout, checkout-local binaries, and
+// symlinks resolving inside root are refused.
+func resolveExternalVerifyBinary(root, argv0 string) (string, error) {
+	raw := strings.TrimSpace(argv0)
+	if raw == "" || strings.ContainsRune(raw, 0) {
+		return "", errors.New("verification command executable is empty or invalid")
 	}
-	if timeout <= 0 {
-		timeout = defaultPRVerifyCheckTimeout
-	}
-	runCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	start := time.Now()
-	cmd := exec.CommandContext(runCtx, argv[0], argv[1:]...) //nolint:gosec // bounded verification command in sandboxed env
-	proc.ConfigureGroup(cmd)
-	cmd.Dir = dir
-	cmd.Env = prVerifyAllowlistedEnv()
-	var buf bytes.Buffer
-	cmd.Stdout = &buf
-	cmd.Stderr = &buf
-	err, timedOut := proc.RunBounded(runCtx, cmd.Run)
-	dur := time.Since(start).Milliseconds()
-
-	exitCode := 0
-	if err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
-			exitCode = exitErr.ExitCode()
-		} else {
-			exitCode = -1
+	var candidate string
+	if filepath.IsAbs(raw) {
+		candidate = raw
+	} else if strings.ContainsRune(raw, filepath.Separator) || strings.ContainsRune(raw, '/') {
+		return "", fmt.Errorf("verification command %q must be a bare executable name on PATH or an absolute path outside the checkout", raw)
+	} else {
+		found, err := exec.LookPath(raw)
+		if err != nil {
+			return "", fmt.Errorf("resolve verification command %q on PATH: %w", raw, err)
 		}
+		abs, absErr := filepath.Abs(found)
+		if absErr != nil {
+			return "", fmt.Errorf("resolve absolute path for %q: %w", raw, absErr)
+		}
+		candidate = abs
 	}
-	return PRVerifyCmdResult{
-		ExitCode:   exitCode,
-		Output:     truncateReviewText(buf.String(), maxPRVerifyOutputExcerpt),
-		DurationMS: dur,
-		TimedOut:   timedOut,
-		Err:        err,
+	canonical, err := filepath.EvalSymlinks(candidate)
+	if err != nil {
+		return "", fmt.Errorf("resolve symlinks for verification command %q: %w", candidate, err)
+	}
+	if !filepath.IsAbs(canonical) {
+		return "", fmt.Errorf("verification command %q did not resolve to an absolute path", candidate)
+	}
+	within, err := pathWithin(root, canonical)
+	if err != nil {
+		return "", fmt.Errorf("validate verification command %q against checkout root: %w", canonical, err)
+	}
+	if within {
+		return "", fmt.Errorf("refusing verification command %q inside untrusted checkout root", canonical)
+	}
+	info, statErr := os.Stat(canonical)
+	if statErr != nil {
+		return "", fmt.Errorf("stat verification command %q: %w", canonical, statErr)
+	}
+	if info.IsDir() || info.Mode()&0o111 == 0 {
+		return "", fmt.Errorf("verification command %q is not an executable file", canonical)
+	}
+	return canonical, nil
+}
+
+// defaultPRVerifyCmdRunnerForRoot returns a PRVerifyCmdRunner that resolves
+// argv[0] to an absolute path strictly outside root, wraps execution in Manvi's
+// Tier 1 OS sandbox (read-only workspace, deny-all network egress, auto-discovered
+// secret hides), strips credentials from the child environment, and bounds
+// execution with a capped process-group timeout. Fails closed if containment is
+// unavailable.
+func defaultPRVerifyCmdRunnerForRoot(root string) PRVerifyCmdRunner {
+	return func(ctx context.Context, dir string, argv []string, timeout time.Duration) PRVerifyCmdResult {
+		if len(argv) == 0 {
+			return PRVerifyCmdResult{ExitCode: -1, Err: errors.New("empty command")}
+		}
+		if timeout <= 0 {
+			timeout = defaultPRVerifyCheckTimeout
+		}
+		if timeout > maxPRVerifyCheckTimeout {
+			timeout = maxPRVerifyCheckTimeout
+		}
+
+		canonicalBin, binErr := resolveExternalVerifyBinary(root, argv[0])
+		if binErr != nil {
+			return PRVerifyCmdResult{ExitCode: -1, Err: binErr}
+		}
+		resolvedArgv := make([]string, len(argv))
+		resolvedArgv[0] = canonicalBin
+		copy(resolvedArgv[1:], argv[1:])
+
+		runCtx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+
+		egressPolicy := sandbox.EgressPolicy{
+			Mode:       sandbox.EgressDenyAll,
+			DenyRawIPs: true,
+		}
+		wsSpec := sandbox.WorkspaceSpec{
+			WorktreeRoot:        root,
+			ReadOnly:            true,
+			AutoDiscoverSecrets: true,
+			EgressMode:          sandbox.EgressDenyAll,
+			EgressPolicy:        &egressPolicy,
+		}
+		wrapped, wrapErr := prVerifyWrapExec(runCtx, wsSpec, resolvedArgv)
+		if wrapErr != nil {
+			return PRVerifyCmdResult{ExitCode: -1, Err: fmt.Errorf("OS containment unavailable for verification command: %w", wrapErr)}
+		}
+		defer func() { _ = wrapped.Close() }()
+		if len(wrapped.Argv) == 0 {
+			return PRVerifyCmdResult{ExitCode: -1, Err: errors.New("OS containment wrapper produced empty argv")}
+		}
+
+		start := time.Now()
+		cmd := exec.CommandContext(runCtx, wrapped.Argv[0], wrapped.Argv[1:]...) //nolint:gosec // OS-contained verification command with validated external argv[0]
+		if len(wrapped.ExtraFiles) > 0 {
+			cmd.ExtraFiles = append(cmd.ExtraFiles, wrapped.ExtraFiles...)
+		}
+		proc.ConfigureGroup(cmd)
+		cmd.Dir = dir
+		cmd.Env = sandbox.SanitizedSandboxEnv(prVerifyAllowlistedEnv())
+		var buf bytes.Buffer
+		cmd.Stdout = &buf
+		cmd.Stderr = &buf
+		err, timedOut := proc.RunBounded(runCtx, cmd.Run)
+		dur := time.Since(start).Milliseconds()
+
+		exitCode := 0
+		if err != nil {
+			var exitErr *exec.ExitError
+			if errors.As(err, &exitErr) {
+				exitCode = exitErr.ExitCode()
+			} else {
+				exitCode = -1
+			}
+		}
+		return PRVerifyCmdResult{
+			ExitCode:   exitCode,
+			Output:     truncateReviewText(buf.String(), maxPRVerifyOutputExcerpt),
+			DurationMS: dur,
+			TimedOut:   timedOut,
+			Err:        err,
+		}
 	}
 }
 
@@ -276,10 +374,15 @@ func findCargoCrateForTest(root, rel string) (wsDir string, crateName string, ok
 	return "", "", false
 }
 
+// parseCargoPackageName extracts [package].name from a Cargo.toml file,
+// stripping inline TOML comments outside quotes.
 func parseCargoPackageName(tomlText string) string {
 	inPkg := false
 	for _, rawLine := range strings.Split(tomlText, "\n") {
-		line := strings.TrimSpace(rawLine)
+		line := strings.TrimSpace(stripTOMLComment(rawLine))
+		if line == "" {
+			continue
+		}
 		if strings.HasPrefix(line, "[") {
 			inPkg = line == "[package]"
 			continue
@@ -293,16 +396,46 @@ func parseCargoPackageName(tomlText string) string {
 		}
 		if strings.TrimSpace(k) == "name" {
 			v = strings.TrimSpace(v)
-			v = strings.Trim(v, `"'`)
-			return v
+			if len(v) >= 2 && ((v[0] == '"' && v[len(v)-1] == '"') || (v[0] == '\'' && v[len(v)-1] == '\'')) {
+				return v[1 : len(v)-1]
+			}
+			return ""
 		}
 	}
 	return ""
 }
 
-// runPRVerificationChecks executes DevMap-selected affected tests and configured
-// required repository checks inside bounded sandboxes, and records coverage and
-// dcgrep availability checks. Unrun checks are always reported as not_run.
+func stripTOMLComment(line string) string {
+	var quote byte
+	escaped := false
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if quote != 0 {
+			if quote == '"' && c == '\\' && !escaped {
+				escaped = true
+				continue
+			}
+			if c == quote && !escaped {
+				quote = 0
+			}
+			escaped = false
+			continue
+		}
+		if c == '"' || c == '\'' {
+			quote = c
+			continue
+		}
+		if c == '#' {
+			return line[:i]
+		}
+	}
+	return line
+}
+
+// runPRVerificationChecks executes opt-in DevMap-selected affected tests and
+// configured required repository checks inside OS-contained sandboxes, and
+// records requested coverage and dcgrep availability checks. Unrun requested
+// checks are always reported as not_run.
 func (m *PRReviewModule) runPRVerificationChecks(
 	ctx context.Context,
 	root string,
@@ -312,44 +445,73 @@ func (m *PRReviewModule) runPRVerificationChecks(
 	params PRReviewParams,
 	grepStatus, grepReason string,
 ) PRReviewVerification {
+	execAllowed := m.Deps.AllowVerificationExec || m.Deps.RunVerificationCmd != nil
 	runner := m.Deps.RunVerificationCmd
 	if runner == nil {
-		runner = defaultPRVerifyCmdRunner
+		runner = defaultPRVerifyCmdRunnerForRoot(root)
 	}
 
 	var checks []PRVerificationCheck
 
-	// 1. Coverage check record (only when coverage was requested or measured;
-	// if coverage_path was supplied and failed to measure, or if coverage
-	// measurement was skipped with a reason, record explicitly).
-	covCheck := PRVerificationCheck{
-		Name:   "dcverify:diff_coverage",
-		Kind:   PRCheckKindCoverage,
-		Status: coverage.Status,
-		Reason: coverage.SkippedReason,
+	// 1. Coverage check record: only raise verdict-affecting checks when
+	// coverage was explicitly requested (CoveragePath != "") or measured.
+	// When omitted, res.Coverage still reports Measured: false / not_run
+	// without poisoning clean verdicts on optional-coverage runs.
+	if strings.TrimSpace(params.CoveragePath) != "" || coverage.Measured {
+		covCheck := PRVerificationCheck{
+			Name:   "dcverify:diff_coverage",
+			Kind:   PRCheckKindCoverage,
+			Status: coverage.Status,
+			Reason: coverage.SkippedReason,
+		}
+		if coverage.CoveragePath != "" {
+			covCheck.Targets = []string{coverage.CoveragePath}
+		}
+		checks = append(checks, covCheck)
 	}
-	if coverage.CoveragePath != "" {
-		covCheck.Targets = []string{coverage.CoveragePath}
-	}
-	checks = append(checks, covCheck)
 
-	// 2. DevMap-selected affected tests.
-	runAffected := params.RunAffectedTests == nil || *params.RunAffectedTests
+	// 2. Opt-in, default-off DevMap-selected affected tests.
+	runAffected := params.RunAffectedTests != nil && *params.RunAffectedTests
 	testPaths := collectAffectedTestPaths(blast, slicesIn)
 	if runAffected && len(testPaths) > 0 {
-		checks = append(checks, runAffectedTestsInDir(ctx, root, testPaths, runner)...)
-	} else if !runAffected && len(testPaths) > 0 {
-		checks = append(checks, PRVerificationCheck{
-			Name:    "affected_tests",
-			Kind:    PRCheckKindAffectedTests,
-			Status:  PRCheckNotRun,
-			Reason:  "affected test execution disabled by caller",
-			Targets: testPaths,
-		})
+		if !execAllowed {
+			checks = append(checks, PRVerificationCheck{
+				Name:    "affected_tests",
+				Kind:    PRCheckKindAffectedTests,
+				Status:  PRCheckNotRun,
+				Reason:  "repository verification command execution is disabled by default; opt in via AllowVerificationExec",
+				Targets: testPaths,
+			})
+		} else {
+			checks = append(checks, runAffectedTestsInDir(ctx, root, testPaths, runner)...)
+		}
 	}
 
-	// 3. Configured required repository checks.
-	for _, rc := range params.RequiredChecks {
+	// 3. Opt-in configured required repository checks (bounded by maxPRRequiredChecks).
+	for i, rc := range params.RequiredChecks {
+		if i >= maxPRRequiredChecks {
+			checks = append(checks, PRVerificationCheck{
+				Name:   "required_checks:cap",
+				Kind:   PRCheckKindRequiredCheck,
+				Status: PRCheckNotRun,
+				Reason: fmt.Sprintf("required_checks count (%d) exceeds cap (%d)", len(params.RequiredChecks), maxPRRequiredChecks),
+			})
+			break
+		}
+		if !execAllowed {
+			name := strings.TrimSpace(rc.Name)
+			if name == "" {
+				name = "required_check"
+			}
+			checks = append(checks, PRVerificationCheck{
+				Name:    name,
+				Kind:    PRCheckKindRequiredCheck,
+				Status:  PRCheckNotRun,
+				Reason:  "repository verification command execution is disabled by default; opt in via AllowVerificationExec",
+				Targets: rc.Command,
+			})
+			continue
+		}
 		checks = append(checks, runOneRequiredCheck(ctx, root, rc, runner))
 	}
 
@@ -368,8 +530,19 @@ func (m *PRReviewModule) runPRVerificationChecks(
 }
 
 func runAffectedTestsInDir(ctx context.Context, root string, testPaths []string, runner PRVerifyCmdRunner) []PRVerificationCheck {
-	plan := planAffectedTests(root, testPaths)
 	var checks []PRVerificationCheck
+	if len(testPaths) > maxPRAffectedTestPaths {
+		checks = append(checks, PRVerificationCheck{
+			Name:   "affected_tests:cap",
+			Kind:   PRCheckKindAffectedTests,
+			Status: PRCheckNotRun,
+			Reason: fmt.Sprintf("affected test path count (%d) exceeds cap (%d)", len(testPaths), maxPRAffectedTestPaths),
+		})
+		testPaths = testPaths[:maxPRAffectedTestPaths]
+	}
+
+	plan := planAffectedTests(root, testPaths)
+	runsExecuted := 0
 
 	goModDirs := make([]string, 0, len(plan.GoModules))
 	for d := range plan.GoModules {
@@ -378,21 +551,22 @@ func runAffectedTestsInDir(ctx context.Context, root string, testPaths []string,
 	slices.Sort(goModDirs)
 	for _, modDir := range goModDirs {
 		pkgs := plan.GoModules[modDir]
-		workDir := filepath.Join(root, filepath.FromSlash(modDir))
 		name := "affected_tests:go"
 		if modDir != "." && modDir != "" {
 			name += ":" + modDir
 		}
-		if _, err := exec.LookPath("go"); err != nil && runner == nil {
+		if runsExecuted >= maxPRAffectedTestRuns {
 			checks = append(checks, PRVerificationCheck{
 				Name:    name,
 				Kind:    PRCheckKindAffectedTests,
 				Status:  PRCheckNotRun,
-				Reason:  "go toolchain not found on PATH",
+				Reason:  fmt.Sprintf("affected test invocation cap (%d) reached", maxPRAffectedTestRuns),
 				Targets: pkgs,
 			})
 			continue
 		}
+		runsExecuted++
+		workDir := filepath.Join(root, filepath.FromSlash(modDir))
 		argv := append([]string{"go", "test", "-count=1"}, pkgs...)
 		res := runner(ctx, workDir, argv, defaultPRVerifyCheckTimeout)
 		checks = append(checks, verifyCmdResultToCheck(name, PRCheckKindAffectedTests, pkgs, res))
@@ -405,11 +579,22 @@ func runAffectedTestsInDir(ctx context.Context, root string, testPaths []string,
 	slices.Sort(rustDirs)
 	for _, wsDir := range rustDirs {
 		crates := plan.RustCrates[wsDir]
-		workDir := filepath.Join(root, filepath.FromSlash(wsDir))
 		name := "affected_tests:rust"
 		if wsDir != "." && wsDir != "" {
 			name += ":" + wsDir
 		}
+		if runsExecuted >= maxPRAffectedTestRuns {
+			checks = append(checks, PRVerificationCheck{
+				Name:    name,
+				Kind:    PRCheckKindAffectedTests,
+				Status:  PRCheckNotRun,
+				Reason:  fmt.Sprintf("affected test invocation cap (%d) reached", maxPRAffectedTestRuns),
+				Targets: crates,
+			})
+			continue
+		}
+		runsExecuted++
+		workDir := filepath.Join(root, filepath.FromSlash(wsDir))
 		argv := []string{"cargo", "test", "--locked"}
 		for _, c := range crates {
 			argv = append(argv, "-p", c)
@@ -444,8 +629,9 @@ func runOneRequiredCheck(ctx context.Context, root string, rc PRRequiredCheck, r
 		}
 	}
 	workDir := root
-	if strings.TrimSpace(rc.WorkDir) != "" {
-		if err := checkPRReviewRepoPath(rc.WorkDir); err != nil {
+	trimmedWorkDir := strings.TrimSpace(rc.WorkDir)
+	if trimmedWorkDir != "" && trimmedWorkDir != "." {
+		if err := checkPRReviewRepoPath(trimmedWorkDir); err != nil {
 			return PRVerificationCheck{
 				Name:   name,
 				Kind:   PRCheckKindRequiredCheck,
@@ -453,11 +639,11 @@ func runOneRequiredCheck(ctx context.Context, root string, rc PRRequiredCheck, r
 				Reason: fmt.Sprintf("invalid required check work_dir %q: %v", rc.WorkDir, err),
 			}
 		}
-		workDir = filepath.Join(root, filepath.FromSlash(rc.WorkDir))
+		workDir = filepath.Join(root, filepath.FromSlash(trimmedWorkDir))
 	}
 	timeout := defaultPRVerifyCheckTimeout
 	if rc.TimeoutSec > 0 {
-		timeout = time.Duration(rc.TimeoutSec) * time.Second
+		timeout = min(time.Duration(rc.TimeoutSec)*time.Second, maxPRVerifyCheckTimeout)
 	}
 	res := runner(ctx, workDir, rc.Command, timeout)
 	return verifyCmdResultToCheck(name, PRCheckKindRequiredCheck, rc.Command, res)
