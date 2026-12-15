@@ -760,6 +760,9 @@ func (a *Adapter) ProbeRuntimeContext(ctx context.Context, model string) (int, b
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if ctx.Err() != nil {
+		return 0, false
+	}
 	timeout := min(a.cfg.DiscoveryTimeout, 2*time.Second)
 	if timeout <= 0 {
 		timeout = 1500 * time.Millisecond

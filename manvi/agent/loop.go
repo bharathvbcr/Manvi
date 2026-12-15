@@ -568,6 +568,15 @@ type pendingShown struct {
 
 // NewLoop builds a driver.
 func NewLoop(cfg Config, b *bus.Bus, log *session.Log, registry *tools.Registry) (*Loop, error) {
+	return NewLoopContext(context.Background(), cfg, b, log, registry)
+}
+
+// NewLoopContext builds a driver while honouring ctx for startup capability
+// checks and runtime context probing.
+func NewLoopContext(ctx context.Context, cfg Config, b *bus.Bus, log *session.Log, registry *tools.Registry) (*Loop, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if b == nil {
 		return nil, errors.New("agent: no bus")
 	}
@@ -623,7 +632,7 @@ func NewLoop(cfg Config, b *bus.Bus, log *session.Log, registry *tools.Registry)
 		cfg.StreamRetryJitter = DefaultStreamRetryJitter
 	}
 
-	plan, err := planEffort(cfg)
+	plan, err := planEffort(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -683,20 +692,22 @@ func NewLoop(cfg Config, b *bus.Bus, log *session.Log, registry *tools.Registry)
 			}
 		}
 	} else if prober, ok := cfg.Provider.(llm.RuntimeContextProber); ok {
-		probeCtx, cancel := context.WithTimeout(context.Background(), runtimeContextProbeTimeout)
-		probedWindow, probed := prober.ProbeRuntimeContext(probeCtx, cfg.Model)
-		cancel()
-		if probed && probedWindow > 0 {
-			l.effectiveWindow = probedWindow
-			l.effectiveWindowAuthoritative = true
-			if log != nil && probedWindow != persistedWindow {
-				if _, err := l.appendEvent(session.ContextWindowDiscovered, session.ContextWindowData{
-					Provider:      cfg.Provider.Name(),
-					Model:         cfg.Model,
-					ContextWindow: probedWindow,
-					Source:        "probe",
-				}); err != nil {
-					return nil, fmt.Errorf("agent: recording probed context window: %w", err)
+		if ctx.Err() == nil {
+			probeCtx, cancel := context.WithTimeout(ctx, runtimeContextProbeTimeout)
+			probedWindow, probed := prober.ProbeRuntimeContext(probeCtx, cfg.Model)
+			cancel()
+			if probed && probedWindow > 0 {
+				l.effectiveWindow = probedWindow
+				l.effectiveWindowAuthoritative = true
+				if log != nil && probedWindow != persistedWindow {
+					if _, err := l.appendEvent(session.ContextWindowDiscovered, session.ContextWindowData{
+						Provider:      cfg.Provider.Name(),
+						Model:         cfg.Model,
+						ContextWindow: probedWindow,
+						Source:        "probe",
+					}); err != nil {
+						return nil, fmt.Errorf("agent: recording probed context window: %w", err)
+					}
 				}
 			}
 		}
@@ -712,7 +723,7 @@ func NewLoop(cfg Config, b *bus.Bus, log *session.Log, registry *tools.Registry)
 				e.Reject = e.Ctx.Err()
 				return next(e)
 			}
-			prep, _, err := l.compactPrepared(e.Messages)
+			prep, _, err := l.compactPrepared(e.Ctx, e.Messages)
 			if err != nil {
 				e.Reject = err
 				return next(e)
@@ -741,13 +752,17 @@ const runtimeContextProbeTimeout = 1500 * time.Millisecond
 // enough that being wrong costs an early compaction rather than a request the
 // server truncates mid-turn.
 func (l *Loop) Budget() Budget {
+	return l.budgetFor(context.Background())
+}
+
+func (l *Loop) budgetFor(ctx context.Context) Budget {
 	const fallbackWindow = 32768
 	const fallbackOutput = 8192
 	// Chat-template scaffolding, tool-call framing and the generation prompt
 	// are not modelled token for token; this covers them.
 	const templateOverhead = 2048
 
-	cap, ok := l.cfg.Provider.Capability(l.cfg.Model)
+	cap, ok := llm.CapabilityFor(ctx, l.cfg.Provider, l.cfg.Model)
 	window := fallbackWindow
 	if ok && cap.ContextWindow > 0 {
 		window = cap.ContextWindow
@@ -755,7 +770,7 @@ func (l *Loop) Budget() Budget {
 	if l.effectiveWindow > 0 && (l.effectiveWindowAuthoritative || l.effectiveWindow < window) {
 		window = l.effectiveWindow
 	}
-	reserved := l.effectiveMaxTokens()
+	reserved := l.effectiveMaxTokensFor(ctx)
 	if reserved <= 0 {
 		reserved = fallbackOutput
 	}
@@ -788,7 +803,11 @@ const (
 // toolResultCapBytes computes the per-result byte cap from the loop's context
 // budget, static prompt and tool schemas, and tokenizer calibration ratio.
 func (l *Loop) toolResultCapBytes() int {
-	budget := l.Budget()
+	return l.toolResultCapBytesFor(context.Background())
+}
+
+func (l *Loop) toolResultCapBytesFor(ctx context.Context) int {
+	budget := l.budgetFor(ctx)
 	threshold := budget.Threshold()
 	staticTokens := prompt.EstimateTokens(l.cfg.SystemPrompt) + CountToolTokens(l.wireSchemas())
 	remainingTokens := threshold - l.calib.Calibrated(staticTokens)
@@ -831,7 +850,7 @@ func (l *Loop) toolResultCapBytes() int {
 // the last message is a tool result. The edit is then followed by the strip in
 // assembleRequest.
 func (l *Loop) compact(messages []llm.Message) ([]llm.Message, error) {
-	_, changed, err := l.compactPrepared(messages)
+	_, changed, err := l.compactPrepared(context.Background(), messages)
 	if err != nil {
 		return nil, err
 	}
@@ -841,21 +860,30 @@ func (l *Loop) compact(messages []llm.Message) ([]llm.Message, error) {
 	return l.log.DeriveMessagesView()
 }
 
-func (l *Loop) compactPrepared(messages []llm.Message) (preparedHistory, bool, error) {
+func (l *Loop) compactPrepared(ctx context.Context, messages []llm.Message) (preparedHistory, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	schemas := l.wireSchemas()
 	if ServerSideClearing(l.cfg.Provider, schemas) {
-		prep, err := l.prepareHistory(messages)
+		prep, err := l.prepareHistoryContext(ctx, messages)
 		if err != nil {
 			return preparedHistory{}, false, err
 		}
-		if err := l.reportServerSideOverflow(prep.messages, schemas); err != nil {
+		if err := ctx.Err(); err != nil {
+			return preparedHistory{}, false, err
+		}
+		if err := l.reportServerSideOverflow(ctx, prep.messages, schemas); err != nil {
 			return preparedHistory{}, false, err
 		}
 		return prep, false, nil
 	}
 	if ServerSideEditing(l.cfg.Provider) && !AtTurnBoundary(messages) {
-		prep, err := l.prepareHistory(messages)
+		prep, err := l.prepareHistoryContext(ctx, messages)
 		if err != nil {
+			return preparedHistory{}, false, err
+		}
+		if err := ctx.Err(); err != nil {
 			return preparedHistory{}, false, err
 		}
 		return prep, false, nil
@@ -891,12 +919,18 @@ func (l *Loop) compactPrepared(messages []llm.Message) (preparedHistory, bool, e
 		return preparedHistory{}, false, err
 	}
 
-	planned, err := l.prepareHistory(plannedRaw)
+	planned, err := l.prepareHistoryContext(ctx, plannedRaw)
 	if err != nil {
 		return preparedHistory{}, false, err
 	}
+	if err := ctx.Err(); err != nil {
+		return preparedHistory{}, false, err
+	}
 
-	budget := l.Budget()
+	budget := l.budgetFor(ctx)
+	if err := ctx.Err(); err != nil {
+		return preparedHistory{}, false, err
+	}
 	target := CompactionTarget{Provider: l.cfg.Provider, Model: l.cfg.Model}
 	plan := PlanCompactionFor(planned.messages, l.cfg.SystemPrompt, schemas, budget, already, &l.calib, target, done...)
 	changed := false
@@ -939,14 +973,14 @@ func (l *Loop) compactPrepared(messages []llm.Message) (preparedHistory, bool, e
 	}
 
 	if plan.Insufficient {
-		if err := l.reportOverflow(plan); err != nil {
+		if err := l.reportOverflow(ctx, plan); err != nil {
 			return preparedHistory{}, false, err
 		}
 	}
 
 	if !changed {
 		if !holds {
-			prep, err := l.prepareHistory(messages)
+			prep, err := l.prepareHistoryContext(ctx, messages)
 			if err != nil {
 				return preparedHistory{}, false, err
 			}
@@ -962,7 +996,7 @@ func (l *Loop) compactPrepared(messages []llm.Message) (preparedHistory, bool, e
 	if err != nil {
 		return preparedHistory{}, true, err
 	}
-	prep, err := l.prepareHistory(derived)
+	prep, err := l.prepareHistoryContext(ctx, derived)
 	return prep, true, err
 }
 
@@ -971,7 +1005,7 @@ func (l *Loop) compactPrepared(messages []llm.Message) (preparedHistory, bool, e
 // error body when available or inferring a safe ceiling below the failed
 // calibrated estimate), persists it to session.Log, and runs emergency tiered
 // compaction once.
-func (l *Loop) recoverFromOverflow(messages []llm.Message, overflowErr error) (preparedHistory, bool, error) {
+func (l *Loop) recoverFromOverflow(ctx context.Context, messages []llm.Message, overflowErr error) (preparedHistory, bool, error) {
 	schemas := l.wireSchemas()
 	if ServerSideClearing(l.cfg.Provider, schemas) {
 		return preparedHistory{}, false, nil
@@ -980,7 +1014,10 @@ func (l *Loop) recoverFromOverflow(messages []llm.Message, overflowErr error) (p
 		return preparedHistory{}, false, nil
 	}
 
-	currentWindow := l.Budget().ContextWindow
+	currentWindow := l.budgetFor(ctx).ContextWindow
+	if err := ctx.Err(); err != nil {
+		return preparedHistory{}, false, err
+	}
 	failedEst := l.calib.Calibrated(l.lastEstimate)
 
 	var nextCeiling int
@@ -1020,11 +1057,11 @@ func (l *Loop) recoverFromOverflow(messages []llm.Message, overflowErr error) (p
 		}
 	}
 
-	newThreshold := l.Budget().Threshold()
+	newThreshold := l.budgetFor(ctx).Threshold()
 	if !hasParsedLimit || l.calib.Calibrated(l.lastEstimate) <= newThreshold {
 		l.calib.Tighten(l.lastEstimate, newThreshold)
 	}
-	return l.compactPrepared(messages)
+	return l.compactPrepared(ctx, messages)
 }
 
 // prepareHistory runs the wire-shaping history filters once: stripping stale
@@ -1036,6 +1073,13 @@ func (l *Loop) recoverFromOverflow(messages []llm.Message, overflowErr error) (p
 // It does not write to the log; assembleRequest commits staleDrops and drops
 // once per step via recordPreparedDrops from the final prepared slice.
 func (l *Loop) prepareHistory(messages []llm.Message) (preparedHistory, error) {
+	return l.prepareHistoryContext(context.Background(), messages)
+}
+
+func (l *Loop) prepareHistoryContext(ctx context.Context, messages []llm.Message) (preparedHistory, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	// A log written by a build that compacted client-side still holds edits,
 	// and the projection replays them. Where thinking is bound to the history
 	// that is a 400 on every block signed behind an edit, so those blocks go
@@ -1043,8 +1087,8 @@ func (l *Loop) prepareHistory(messages []llm.Message) (preparedHistory, error) {
 	// Settle the wire frame first when it has not yet opened (for example when
 	// openTurn deferred a pre-frame log mid tool round until the new user
 	// message landed), so StripStale sees any frame boundary it records.
-	if l.wire.Frame == nil && l.freezes() {
-		if err := l.settleFrame(); err != nil {
+	if l.wire.Frame == nil && l.freezesContext(ctx) {
+		if err := l.settleFrameContext(ctx); err != nil {
 			return preparedHistory{}, err
 		}
 	}
@@ -1062,18 +1106,20 @@ func (l *Loop) prepareHistory(messages []llm.Message) (preparedHistory, error) {
 	// messages still holds the notices an earlier target was sent. Those are
 	// addressed to the provider that took them, and a target that cannot carry
 	// one gets the history without it.
-	if !l.freezes() {
+	if !l.freezesContext(ctx) {
 		messages = withoutSystemMessages(messages)
 	}
 
 	// Provider-private state that this target cannot replay is stripped here,
 	// and the removal is logged once from the final prepared slice before
 	// streaming. Cross-provider handoff is explicitly lossy.
-	prepareFn := l.prepareHistoryFor
-	if prepareFn == nil {
-		prepareFn = llm.PrepareHistoryFor
+	var prepared []llm.Message
+	var drops []llm.Drop
+	if l.prepareHistoryFor != nil {
+		prepared, drops = l.prepareHistoryFor(messages, l.cfg.Provider, l.cfg.Model)
+	} else {
+		prepared, drops = llm.PrepareHistoryForContext(ctx, messages, l.cfg.Provider, l.cfg.Model)
 	}
-	prepared, drops := prepareFn(messages, l.cfg.Provider, l.cfg.Model)
 	return preparedHistory{
 		messages:   prepared,
 		staleDrops: staleDrops,
@@ -1178,8 +1224,8 @@ func (l *Loop) commitPendingShown() {
 // is still over Manvi's own threshold. That is the same condition the
 // client-side planner reports as Insufficient, and it is recorded and flagged
 // the same way.
-func (l *Loop) reportServerSideOverflow(prepared []llm.Message, schemas []llm.ToolSchema) error {
-	budget := l.Budget()
+func (l *Loop) reportServerSideOverflow(ctx context.Context, prepared []llm.Message, schemas []llm.ToolSchema) error {
+	budget := l.budgetFor(ctx)
 	target := CompactionTarget{Provider: l.cfg.Provider, Model: l.cfg.Model}
 	if CountRequestTokensFor(l.cfg.SystemPrompt, schemas, prepared, target) <= budget.Threshold() {
 		return nil
@@ -1188,7 +1234,7 @@ func (l *Loop) reportServerSideOverflow(prepared []llm.Message, schemas []llm.To
 	if after <= budget.Threshold() {
 		return nil
 	}
-	return l.reportOverflow(CompactionPlan{Before: after, After: after, Insufficient: true})
+	return l.reportOverflow(ctx, CompactionPlan{Before: after, After: after, Insufficient: true})
 }
 
 // reportOverflow records that history still exceeds the window after
@@ -1206,12 +1252,13 @@ func (l *Loop) reportServerSideOverflow(prepared []llm.Message, schemas []llm.To
 // leaves the turn marked: the overflow happened either way. The Append's own
 // failure is returned, since a record that silently failed to write is exactly
 // the "must not happen silently" this function exists for.
-func (l *Loop) reportOverflow(plan CompactionPlan) error {
+func (l *Loop) reportOverflow(ctx context.Context, plan CompactionPlan) error {
 	l.overflowed = true
+	budget := l.budgetFor(ctx)
 	_, err := l.log.Append(session.ContextOverflow, session.OverflowData{
 		EstimatedTokens: plan.After,
-		Threshold:       l.Budget().Threshold(),
-		ContextWindow:   l.Budget().ContextWindow,
+		Threshold:       budget.Threshold(),
+		ContextWindow:   budget.ContextWindow,
 	})
 	return err
 }
@@ -1257,7 +1304,7 @@ func mergeDecoding(into, from llm.DecodingReport) llm.DecodingReport {
 // was actually set — a zero MaxTokens means the adapter picked its own default
 // and the loop does not know the number to compare against, so that case still
 // rests on the stop reason.
-func (l *Loop) hitOutputCap(response llm.Response) bool {
+func (l *Loop) hitOutputCap(ctx context.Context, response llm.Response) bool {
 	if response.StopReason == llm.StopMaxTokens {
 		return true
 	}
@@ -1268,7 +1315,7 @@ func (l *Loop) hitOutputCap(response llm.Response) bool {
 	// four providers is a different number from the one actually sent.
 	budget := response.MaxTokensApplied
 	if budget <= 0 {
-		budget = l.effectiveMaxTokens()
+		budget = l.effectiveMaxTokensFor(ctx)
 	}
 	return budget > 0 && response.Usage.OutputTokens >= budget
 }
@@ -1287,10 +1334,14 @@ func (l *Loop) hitOutputCap(response llm.Response) bool {
 // Zero here means genuinely unknown — no configured value and no declared
 // capability — and callers treat it as "cannot say" rather than "no limit".
 func (l *Loop) effectiveMaxTokens() int {
+	return l.effectiveMaxTokensFor(context.Background())
+}
+
+func (l *Loop) effectiveMaxTokensFor(ctx context.Context) int {
 	if l.cfg.MaxTokens > 0 {
 		return l.cfg.MaxTokens
 	}
-	if cap, ok := l.cfg.Provider.Capability(l.cfg.Model); ok && cap.MaxOutputTokens > 0 {
+	if cap, ok := llm.CapabilityFor(ctx, l.cfg.Provider, l.cfg.Model); ok && cap.MaxOutputTokens > 0 {
 		return cap.MaxOutputTokens
 	}
 	return 0
@@ -1350,7 +1401,7 @@ func malformedAssistantPlaceholder(malformed []llm.MalformedCall) string {
 // it, as a user message rather than a tool result: a tool result must name a
 // call id the assistant message actually contains, and a call that could not be
 // reconstructed was never surfaced as one.
-func (l *Loop) reportMalformed(response llm.Response, narrowedNow bool) error {
+func (l *Loop) reportMalformed(ctx context.Context, response llm.Response, narrowedNow bool) error {
 	var b strings.Builder
 	b.WriteString("Your last message contained tool call(s) this harness could not read:\n")
 	for _, m := range response.Malformed {
@@ -1360,7 +1411,7 @@ func (l *Loop) reportMalformed(response llm.Response, narrowedNow bool) error {
 		}
 		fmt.Fprintf(&b, "  - %s: %s\n", name, boundField(m.Reason))
 	}
-	if l.hitOutputCap(response) {
+	if l.hitOutputCap(ctx, response) {
 		b.WriteString("\nThe response hit its output limit, which is what cut them off. ")
 		b.WriteString("Make one call at a time, or pass smaller arguments.")
 	} else {
@@ -1708,18 +1759,18 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 				if overflowRetries >= maxOverflowRetries {
 					if !l.overflowed {
 						est := l.calib.Calibrated(l.lastEstimate)
-						_ = l.reportOverflow(CompactionPlan{Before: est, After: est, Insufficient: true})
+						_ = l.reportOverflow(ctx, CompactionPlan{Before: est, After: est, Insufficient: true})
 					}
 					return l.endedByError(ctx, &out, err)
 				}
-				nextPrepared, recovered, compactErr := l.recoverFromOverflow(prepared.messages, err)
+				nextPrepared, recovered, compactErr := l.recoverFromOverflow(ctx, prepared.messages, err)
 				if compactErr != nil {
 					return l.endedByError(ctx, &out, compactErr)
 				}
 				if !recovered {
 					if !l.overflowed {
 						est := l.calib.Calibrated(l.lastEstimate)
-						_ = l.reportOverflow(CompactionPlan{Before: est, After: est, Insufficient: true})
+						_ = l.reportOverflow(ctx, CompactionPlan{Before: est, After: est, Insufficient: true})
 					}
 					return l.endedByError(ctx, &out, err)
 				}
@@ -1755,7 +1806,7 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 		if err := l.appendAssistantMessage(response); err != nil {
 			return l.endedByError(ctx, &out, err)
 		}
-		if err := l.absorbResponse(&out, step, response); err != nil {
+		if err := l.absorbResponse(ctx, &out, step, response); err != nil {
 			return out, err
 		}
 
@@ -1800,7 +1851,7 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 			return l.endedByError(ctx, &out, err)
 		}
 		malformedDecision := malformedCtrl.observe(
-			len(calls), len(response.Malformed), l.hitOutputCap(response), l.coreToolsOnly(),
+			len(calls), len(response.Malformed), l.hitOutputCap(ctx, response), l.coreToolsOnly(),
 		)
 		if malformedDecision.escalateEffort {
 			tally.circling = true
@@ -1862,7 +1913,7 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 					l.turnCoreToolsOnly.Store(false)
 				}
 			}
-			if err := l.reportMalformed(response, narrowedNow); err != nil {
+			if err := l.reportMalformed(ctx, response, narrowedNow); err != nil {
 				return out, err
 			}
 			if err := l.endStep(); err != nil {
@@ -2081,7 +2132,7 @@ func (l *Loop) enterStep(ctx context.Context, turn, step int) (preparedHistory, 
 	if pre.prepared != nil && sameMessageSlice(pre.Messages, pre.prepared.messages) {
 		prep = *pre.prepared
 	} else {
-		prep, err = l.prepareHistory(pre.Messages)
+		prep, err = l.prepareHistoryContext(ctx, pre.Messages)
 		if err != nil {
 			return preparedHistory{}, err
 		}
@@ -2261,7 +2312,7 @@ func (l *Loop) recordUsage(out *Outcome, step int, usage llm.Usage) {
 // stop reason, message, the decoding compensations it needed, and whether it
 // hit the output cap. Usage and cost are recorded earlier by recordUsage before
 // appending the assistant message.
-func (l *Loop) absorbResponse(out *Outcome, step int, response llm.Response) error {
+func (l *Loop) absorbResponse(ctx context.Context, out *Outcome, step int, response llm.Response) error {
 	out.Steps = step
 	out.StopReason = response.StopReason
 	out.Final = response.Message
@@ -2289,7 +2340,7 @@ func (l *Loop) absorbResponse(out *Outcome, step int, response llm.Response) err
 		}
 	}
 
-	if l.hitOutputCap(response) {
+	if l.hitOutputCap(ctx, response) {
 		out.TruncatedByTokens = true
 	}
 	return nil
@@ -2414,7 +2465,10 @@ func (l *Loop) runCall(ctx context.Context, out *Outcome, tally *stepTally, call
 		return result, nil
 	}
 
-	callCtx := tools.WithView(ctx, tools.View{MaxBytes: l.toolResultCapBytes()})
+	callCtx := ctx
+	if ctx.Err() == nil {
+		callCtx = tools.WithView(ctx, tools.View{MaxBytes: l.toolResultCapBytesFor(ctx)})
+	}
 	result := l.tools.Run(tools.WithDeferredShown(callCtx), tools.Call{
 		ID: call.ID, Name: call.Name, Arguments: call.Arguments,
 	})
@@ -2694,7 +2748,7 @@ func (l *Loop) closeOrBounce(ctx context.Context, out *Outcome, turn int, respon
 	// mid-sentence — and the break below would end the turn as though
 	// it had. Recorded before the checkpoint, which may yet keep the
 	// turn open and let a later step finish the answer properly.
-	out.FinalTruncated = l.hitOutputCap(response)
+	out.FinalTruncated = l.hitOutputCap(ctx, response)
 	// Asked of the response itself rather than of the stop reason, so
 	// a server that mislabels why it stopped cannot turn a dead end
 	// into a clean finish. Reasoning does not count as an answer: it is

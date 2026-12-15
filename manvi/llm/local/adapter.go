@@ -189,21 +189,32 @@ func checkCredentialDestination(baseURL string, secret credentials.Secret) error
 // needs to tell them apart is Stream, which reports the distinction through
 // validate; Capability keeps llm.Provider's contract, under which false means
 // only "this adapter does not serve it".
+var _ llm.ContextCapabilityProvider = (*Adapter)(nil)
+
 func (a *Adapter) Capability(model string) (llm.Capability, bool) {
+	return a.CapabilityContext(context.Background(), model)
+}
+
+// CapabilityContext describes a model this adapter serves while honouring ctx
+// for any model listing or dimension discovery probes.
+func (a *Adapter) CapabilityContext(ctx context.Context, model string) (llm.Capability, bool) {
 	if strings.TrimSpace(model) == "" {
 		return llm.Capability{}, false
 	}
-	if a.cfg.AssumeModelServed {
-		return a.capabilityFor(context.Background(), model), true
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	served, err := a.discover(context.Background())
+	if a.cfg.AssumeModelServed {
+		return a.capabilityFor(ctx, model), true
+	}
+	served, err := a.discover(ctx)
 	if err != nil {
 		return llm.Capability{}, false
 	}
 	if _, ok := served[model]; !ok {
 		return llm.Capability{}, false
 	}
-	return a.capabilityFor(context.Background(), model), true
+	return a.capabilityFor(ctx, model), true
 }
 
 // capabilityFor merges what the server published with what the operator
@@ -661,7 +672,10 @@ func (a *Adapter) ReplayableOn(fromModel, toModel string) bool {
 	return ReplayableOn(fromModel, toModel)
 }
 
-var _ llm.TextOnlyToolHistory = (*Adapter)(nil)
+var (
+	_ llm.TextOnlyToolHistory        = (*Adapter)(nil)
+	_ llm.ContextTextOnlyToolHistory = (*Adapter)(nil)
+)
 
 // RequiresTextOnlyToolHistory answers llm.TextOnlyToolHistory for this adapter.
 //
@@ -675,8 +689,18 @@ var _ llm.TextOnlyToolHistory = (*Adapter)(nil)
 // TrustDeclaredContext) or the server is unreachable, CapabilitiesKnown is
 // false and this returns false.
 func (a *Adapter) RequiresTextOnlyToolHistory(model string) bool {
+	return a.RequiresTextOnlyToolHistoryContext(context.Background(), model)
+}
+
+// RequiresTextOnlyToolHistoryContext answers llm.ContextTextOnlyToolHistory for
+// this adapter, propagating ctx to dimensionsFor so cancelled callers exit
+// immediately without waiting for DiscoveryTimeout.
+func (a *Adapter) RequiresTextOnlyToolHistoryContext(ctx context.Context, model string) bool {
 	if !a.cfg.SupportsTools || strings.TrimSpace(model) == "" {
 		return false
 	}
-	return a.dimensionsFor(context.Background(), model).TextToolFallbackOnly()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return a.dimensionsFor(ctx, model).TextToolFallbackOnly()
 }
