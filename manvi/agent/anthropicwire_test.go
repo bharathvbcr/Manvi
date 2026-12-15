@@ -248,6 +248,32 @@ func TestToolErrorWireEncodingAcrossAdapters(t *testing.T) {
 				}
 			},
 			bodies:    []string{openaiWireToolCall, openaiWireAnswer},
+			wantEmpty: `{"role":"tool","tool_call_id":"call_A","content":"ERROR: (no output)"}`,
+			wantText:  `{"role":"tool","tool_call_id":"call_A","content":"ERROR: boom"}`,
+		},
+		{
+			name:  "openaicompat_passthrough",
+			model: "local-model",
+			newProvider: func(url string) llm.Provider {
+				return &openAICompatTestProvider{
+					Adapter: openaicompat.New(openaicompat.Options{
+						Name:            "test-provider",
+						BaseURL:         url,
+						Validate:        func(llm.Request) error { return nil },
+						Header:          func() (http.Header, error) { return http.Header{}, nil },
+						FormatToolError: openaicompat.PassthroughToolError,
+					}),
+					cap: llm.Capability{
+						Provider:          "test-provider",
+						Model:             "local-model",
+						ContextWindow:     128000,
+						MaxOutputTokens:   8192,
+						SupportsTools:     true,
+						SupportsStreaming: true,
+					},
+				}
+			},
+			bodies:    []string{openaiWireToolCall, openaiWireAnswer},
 			wantEmpty: `{"role":"tool","tool_call_id":"call_A","content":""}`,
 			wantText:  `{"role":"tool","tool_call_id":"call_A","content":"boom"}`,
 		},

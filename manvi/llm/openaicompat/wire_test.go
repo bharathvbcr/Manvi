@@ -34,16 +34,16 @@ func TestAToolMessageAlwaysCarriesContent(t *testing.T) {
 		}}, `[{"role":"tool","tool_call_id":"call_1","content":"out"}]`},
 		{"empty error tool output", llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{
 			llm.ToolResultBlock{ToolCallID: "call_1", IsError: true, Content: []llm.ContentBlock{llm.TextBlock{Text: ""}}},
-		}}, `[{"role":"tool","tool_call_id":"call_1","content":""}]`},
+		}}, `[{"role":"tool","tool_call_id":"call_1","content":"ERROR: (no output)"}]`},
 		{"error tool output without content blocks", llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{
 			llm.ToolResultBlock{ToolCallID: "call_1", IsError: true},
-		}}, `[{"role":"tool","tool_call_id":"call_1","content":""}]`},
+		}}, `[{"role":"tool","tool_call_id":"call_1","content":"ERROR: (no output)"}]`},
 		{"whitespace-only error tool output", llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{
 			llm.ToolResultBlock{ToolCallID: "call_1", IsError: true, Content: []llm.ContentBlock{llm.TextBlock{Text: "  \n\t"}}},
-		}}, `[{"role":"tool","tool_call_id":"call_1","content":"  \n\t"}]`},
+		}}, `[{"role":"tool","tool_call_id":"call_1","content":"ERROR: (no output)"}]`},
 		{"non-empty error tool output", llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{
 			llm.ToolResultBlock{ToolCallID: "call_1", IsError: true, Content: []llm.ContentBlock{llm.TextBlock{Text: "permission denied"}}},
-		}}, `[{"role":"tool","tool_call_id":"call_1","content":"permission denied"}]`},
+		}}, `[{"role":"tool","tool_call_id":"call_1","content":"ERROR: permission denied"}]`},
 		{"already-prefixed error tool output", llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{
 			llm.ToolResultBlock{ToolCallID: "call_1", IsError: true, Content: []llm.ContentBlock{llm.TextBlock{Text: "ERROR: permission denied"}}},
 		}}, `[{"role":"tool","tool_call_id":"call_1","content":"ERROR: permission denied"}]`},
@@ -129,26 +129,58 @@ func TestToolErrorFormattingThroughStream(t *testing.T) {
 		want      string
 	}{
 		{
-			name:    "default empty error is sent unchanged",
+			name:    "default marks an empty error",
 			isError: true,
 			text:    "",
-			want:    `{"role":"tool","tool_call_id":"call_1","content":""}`,
+			want:    `{"role":"tool","tool_call_id":"call_1","content":"ERROR: (no output)"}`,
 		},
 		{
-			name:    "default non-empty error is sent unchanged",
+			name:    "default marks a whitespace-only error",
+			isError: true,
+			text:    " \t\n ",
+			want:    `{"role":"tool","tool_call_id":"call_1","content":"ERROR: (no output)"}`,
+		},
+		{
+			name:    "default marks a non-empty error",
 			isError: true,
 			text:    "no such file",
-			want:    `{"role":"tool","tool_call_id":"call_1","content":"no such file"}`,
+			want:    `{"role":"tool","tool_call_id":"call_1","content":"ERROR: no such file"}`,
 		},
 		{
-			name:      "opt-in transport.FormatToolError marks an empty error",
+			name:    "default does not double-prefix an already-prefixed error",
+			isError: true,
+			text:    "ERROR: no such file",
+			want:    `{"role":"tool","tool_call_id":"call_1","content":"ERROR: no such file"}`,
+		},
+		{
+			name:    "default leaves non-error result untouched",
+			isError: false,
+			text:    "ok",
+			want:    `{"role":"tool","tool_call_id":"call_1","content":"ok"}`,
+		},
+		{
+			name:      "opt-out PassthroughToolError sends an empty error unchanged",
+			formatter: PassthroughToolError,
+			isError:   true,
+			text:      "",
+			want:      `{"role":"tool","tool_call_id":"call_1","content":""}`,
+		},
+		{
+			name:      "opt-out PassthroughToolError sends a non-empty error unchanged",
+			formatter: PassthroughToolError,
+			isError:   true,
+			text:      "no such file",
+			want:      `{"role":"tool","tool_call_id":"call_1","content":"no such file"}`,
+		},
+		{
+			name:      "explicit transport.FormatToolError marks an empty error",
 			formatter: transport.FormatToolError,
 			isError:   true,
 			text:      "",
 			want:      `{"role":"tool","tool_call_id":"call_1","content":"ERROR: (no output)"}`,
 		},
 		{
-			name:      "opt-in transport.FormatToolError marks a non-empty error",
+			name:      "explicit transport.FormatToolError marks a non-empty error",
 			formatter: transport.FormatToolError,
 			isError:   true,
 			text:      "no such file",
@@ -216,7 +248,7 @@ func TestToolErrorFormattingThroughStream(t *testing.T) {
 				Header:          func() (http.Header, error) { return http.Header{}, nil },
 				FormatToolError: tc.formatter,
 			})
-			stream, err := adapter.Stream(context.Background(), llm.Request{Model: "m", Messages: []llm.Message{
+			messages := []llm.Message{
 				{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "run"}}},
 				{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.ToolCallBlock{ID: "call_1", Name: "run_cmd", Arguments: json.RawMessage(`{}`)}}},
 				{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.ToolResultBlock{
@@ -224,7 +256,8 @@ func TestToolErrorFormattingThroughStream(t *testing.T) {
 					IsError:    tc.isError,
 					Content:    []llm.ContentBlock{llm.TextBlock{Text: tc.text}},
 				}}},
-			}})
+			}
+			stream, err := adapter.Stream(context.Background(), llm.Request{Model: "m", Messages: messages})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -240,6 +273,10 @@ func TestToolErrorFormattingThroughStream(t *testing.T) {
 			}
 			if !strings.Contains(body, tc.want) {
 				t.Errorf("request body missing %s:\n%s", tc.want, body)
+			}
+			gotStored := messages[2].Content[0].(llm.ToolResultBlock).Content[0].(llm.TextBlock).Text
+			if gotStored != tc.text {
+				t.Errorf("input message text mutated: got %q, want %q", gotStored, tc.text)
 			}
 		})
 	}
