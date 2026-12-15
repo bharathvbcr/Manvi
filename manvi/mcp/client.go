@@ -416,7 +416,8 @@ func newClientWithContext(ctx context.Context, cfg ServerConfig) (*Client, error
 			cmd.Dir = cfg.Cwd
 		}
 		// The child's environment is constructed, never inherited. See buildEnv.
-		return startClient(cfg, cmd, buildEnv(cfg, cmd.Dir), nil, nil)
+		cmd.Env = buildEnv(cfg, cmd.Dir)
+		return startClient(cfg, cmd, nil, nil)
 	}
 
 	_, inOuterContainer := detectSandboxOuterContainer()
@@ -539,13 +540,14 @@ func newClientWithContext(ctx context.Context, cfg ServerConfig) (*Client, error
 	if cfg.Cwd != "" {
 		cmd.Dir = cfg.Cwd
 	}
-	return startClient(cfg, cmd, childEnv, wrapped, egressProxy)
+	cmd.Env = childEnv
+	return startClient(cfg, cmd, wrapped, egressProxy)
 }
 
-// startClient starts cmd with env as its whole environment and connects its
-// stdio. wrapped and egressProxy, when set, belong to the client from here on:
-// they are released on every failure path and by Close and reap.
-func startClient(cfg ServerConfig, cmd *exec.Cmd, env []string, wrapped *sandbox.WrappedCommand, egressProxy *sandbox.EgressProxy) (*Client, error) {
+// startClient starts cmd, whose Env the caller has already constructed, and
+// connects its stdio. wrapped and egressProxy, when set, belong to the client
+// from here on: they are released on every failure path and by Close and reap.
+func startClient(cfg ServerConfig, cmd *exec.Cmd, wrapped *sandbox.WrappedCommand, egressProxy *sandbox.EgressProxy) (*Client, error) {
 	cleanupSandbox := func() {
 		if wrapped != nil {
 			_ = wrapped.Close()
@@ -554,7 +556,10 @@ func startClient(cfg ServerConfig, cmd *exec.Cmd, env []string, wrapped *sandbox
 			_ = egressProxy.Close()
 		}
 	}
-	cmd.Env = env
+	if cmd.Env == nil {
+		cleanupSandbox()
+		return nil, fmt.Errorf("mcp: %s has no constructed environment; refusing to let it inherit this process's", cfg.Name)
+	}
 	proc.ConfigureOwnGroup(cmd)
 
 	stdin, err := cmd.StdinPipe()
