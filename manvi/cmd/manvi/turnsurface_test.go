@@ -208,14 +208,14 @@ func TestTUITurnTransitionsDoNotMutateBasePipelineAndPreserveDynamicActivations(
 	if !strings.Contains(prompt1, "Loading more tools:") {
 		t.Error("turn 1 dynamic prompt omitted toolDiscoverySection")
 	}
-	if hasActive(turn1, "devcouncil_graph_query") {
-		t.Fatal("devcouncil_graph_query should start inactive in dynamic mode")
+	if hasActive(turn1, "devcouncil_code_extended") {
+		t.Fatal("devcouncil_code_extended should start inactive in dynamic mode")
 	}
 	if _, err := turn1.Activate(tools.GroupNav); err != nil {
 		t.Fatalf("activate nav on turn 1: %v", err)
 	}
-	if !hasActive(turn1, "devcouncil_graph_query") {
-		t.Fatal("devcouncil_graph_query not active after Activate(nav)")
+	if !hasActive(turn1, "devcouncil_code_extended") {
+		t.Fatal("devcouncil_code_extended not active after Activate(nav)")
 	}
 
 	// Turn 2: consecutive dynamic turn preserves nav activation.
@@ -229,7 +229,7 @@ func TestTUITurnTransitionsDoNotMutateBasePipelineAndPreserveDynamicActivations(
 	if !turn2.IsDynamic() {
 		t.Fatal("turn 2 registry is not dynamic")
 	}
-	if !hasActive(turn2, "devcouncil_graph_query") {
+	if !hasActive(turn2, "devcouncil_code_extended") {
 		t.Error("turn 2 lost nav group activation across consecutive dynamic turns")
 	}
 
@@ -251,7 +251,7 @@ func TestTUITurnTransitionsDoNotMutateBasePipelineAndPreserveDynamicActivations(
 	if strings.Contains(prompt3, "Loading more tools:") {
 		t.Error("turn 3 core-only prompt included toolDiscoverySection")
 	}
-	if turn3.Has("devcouncil_graph_query") || turn3.Has(tools.SearchToolName) || turn3.Has(tools.ActivateToolName) {
+	if turn3.Has("devcouncil_code_extended") || turn3.Has(tools.SearchToolName) || turn3.Has(tools.ActivateToolName) {
 		t.Error("turn 3 core-only registry retained extended or discovery tools")
 	}
 
@@ -286,7 +286,7 @@ func TestTUITurnTransitionsDoNotMutateBasePipelineAndPreserveDynamicActivations(
 	if !turn5.IsDynamic() {
 		t.Fatal("turn 5 registry is not dynamic")
 	}
-	if hasActive(turn5, "devcouncil_graph_query") {
+	if hasActive(turn5, "devcouncil_code_extended") {
 		t.Error("turn 5 leaked nav activation across mode switch")
 	}
 }

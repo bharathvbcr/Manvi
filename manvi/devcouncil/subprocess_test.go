@@ -18,6 +18,7 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
+	"github.com/bharathvbcr/Manvi/manvi/internal/childgroup"
 )
 
 // writeScript puts an executable shell script at dir/name.
@@ -390,4 +391,94 @@ func TestSetsidSleeperExitsWhenItsOwnerIsGone(t *testing.T) {
 		t.Fatalf("sleeper %d outlived its owner by %s", pid, g.bound)
 	}
 	confirmedGone.Store(pid, true)
+}
+
+func TestRunProcChildPGIDHooksObserveDistinctPGIDAndReapGroup(t *testing.T) {
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "descendant.pid")
+
+	var mu sync.Mutex
+	var startedPGIDs, exitedPGIDs []int
+	ctx := childgroup.With(context.Background(),
+		func(pgid int) {
+			mu.Lock()
+			startedPGIDs = append(startedPGIDs, pgid)
+			mu.Unlock()
+		},
+		func(pgid int) {
+			mu.Lock()
+			exitedPGIDs = append(exitedPGIDs, pgid)
+			mu.Unlock()
+		},
+	)
+
+	res := runProc(ctx, procSpec{
+		argv:        []string{"sh", "-c", "sleep 60 </dev/null >/dev/null 2>&1 & echo $! > " + pidFile + "; echo ok"},
+		dir:         dir,
+		env:         childenv.Inherit(),
+		timeout:     5 * time.Second,
+		stdoutLimit: 4096,
+		stderrLimit: 4096,
+	})
+	if res.err != nil {
+		t.Fatalf("runProc failed: %v", res.err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(startedPGIDs) != 1 || len(exitedPGIDs) != 1 {
+		t.Fatalf("got started=%v exited=%v, want 1 start and 1 exit", startedPGIDs, exitedPGIDs)
+	}
+	if startedPGIDs[0] <= 0 || startedPGIDs[0] == os.Getpid() {
+		t.Fatalf("child pgid = %d, want distinct positive pgid != self (%d)", startedPGIDs[0], os.Getpid())
+	}
+	if startedPGIDs[0] != exitedPGIDs[0] {
+		t.Fatalf("started pgid %d != exited pgid %d", startedPGIDs[0], exitedPGIDs[0])
+	}
+	if alive(t, pidFile) {
+		t.Fatal("backgrounded descendant survived runProc; proc.ConfigureGroup reaping regressed")
+	}
+}
+
+// Child PGID hooks are scoped to the context that started the child. Two runs
+// in one process, one observing and one not, never see each other's children:
+// there is no process-wide hook a second session could inherit.
+func TestRunProcChildPGIDHooksAreScopedToTheirContext(t *testing.T) {
+	dir := t.TempDir()
+	var mu sync.Mutex
+	var seen []int
+	observed := childgroup.With(context.Background(), func(pgid int) {
+		mu.Lock()
+		seen = append(seen, pgid)
+		mu.Unlock()
+	}, nil)
+
+	spec := func() procSpec {
+		return procSpec{
+			argv:        []string{"sh", "-c", "echo $$"},
+			dir:         dir,
+			env:         childenv.Inherit(),
+			timeout:     5 * time.Second,
+			stdoutLimit: 4096,
+			stderrLimit: 4096,
+		}
+	}
+	var wg sync.WaitGroup
+	var observedRes, plainRes procResult
+	wg.Add(2)
+	go func() { defer wg.Done(); observedRes = runProc(observed, spec()) }()
+	go func() { defer wg.Done(); plainRes = runProc(context.Background(), spec()) }()
+	wg.Wait()
+	if observedRes.err != nil || plainRes.err != nil {
+		t.Fatalf("runProc: observed=%v plain=%v", observedRes.err, plainRes.err)
+	}
+	want, err := strconv.Atoi(strings.TrimSpace(string(observedRes.stdout)))
+	if err != nil {
+		t.Fatalf("observed child pid %q: %v", observedRes.stdout, err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seen) != 1 || seen[0] != want {
+		t.Fatalf("hooks saw %v, want only the observed run's child group [%d]", seen, want)
+	}
 }

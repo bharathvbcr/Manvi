@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -180,12 +182,83 @@ func TestHostRelayCreditAuthorizerReverseRPC(t *testing.T) {
 	<-hostDone
 }
 
+// isolateUserConfigDir points os.UserConfigDir at a fresh temporary directory
+// on every platform and returns it: XDG_CONFIG_HOME on Linux, HOME on macOS
+// (HOME/Library/Application Support) and APPDATA on Windows. Setting only HOME
+// and XDG_CONFIG_HOME leaves Windows resolving the real %AppData%, so a budget
+// key a test writes there outlives the test: every later managed run and
+// verification in the process then finds a configured key and refuses to start
+// without a signed envelope. It fails the test rather than run unisolated.
+//
+// Moving HOME also moves where rustup and cargo look for their state
+// (~/.rustup, ~/.cargo) unless RUSTUP_HOME and CARGO_HOME say otherwise, and a
+// test that builds dcstore after isolating (testsupport.DCStore) then finds no
+// default toolchain. pinRustToolchainHomes fixes both to the real homes first.
+func isolateUserConfigDir(t *testing.T) string {
+	t.Helper()
+	pinRustToolchainHomes(t)
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	t.Setenv("HOME", dir)
+	t.Setenv("APPDATA", dir)
+	got, err := os.UserConfigDir()
+	if err != nil {
+		t.Fatalf("os.UserConfigDir: %v", err)
+	}
+	rel, err := filepath.Rel(dir, got)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		t.Fatalf("os.UserConfigDir() = %q is outside the isolated directory %q", got, dir)
+	}
+	return dir
+}
+
+// pinRustToolchainHomes sets RUSTUP_HOME and CARGO_HOME, for the rest of the
+// test, to the directories rustup and cargo use now: the variable's own value
+// when it is set, else the default under the real home directory when that
+// exists. A home that does not exist is left unset, as it was.
+func pinRustToolchainHomes(t *testing.T) {
+	t.Helper()
+	home, homeErr := os.UserHomeDir()
+	for _, pin := range []struct{ env, dir string }{{"RUSTUP_HOME", ".rustup"}, {"CARGO_HOME", ".cargo"}} {
+		if v := os.Getenv(pin.env); v != "" {
+			t.Setenv(pin.env, v)
+			continue
+		}
+		if homeErr != nil || home == "" {
+			continue
+		}
+		p := filepath.Join(home, pin.dir)
+		if info, err := os.Stat(p); err == nil && info.IsDir() {
+			t.Setenv(pin.env, p)
+		}
+	}
+}
+
+// TestIsolateUserConfigDirKeepsTheRustToolchain pins that isolating the user
+// config directory leaves cargo runnable: tests isolate and then build
+// dcstore, which failed with "rustup could not choose a version of cargo to
+// run" once HOME pointed at a temporary directory.
+func TestIsolateUserConfigDirKeepsTheRustToolchain(t *testing.T) {
+	cargoVersion := func() ([]byte, error) {
+		// #nosec G204 -- the binary is the literal "cargo"; the argument is fixed.
+		cmd := exec.CommandContext(t.Context(), "cargo", "--version")
+		cmd.Env = os.Environ()
+		return cmd.CombinedOutput()
+	}
+	if out, err := cargoVersion(); err != nil {
+		t.Skipf("cargo does not run on this host before isolation, so there is nothing to keep: %v\n%s", err, out)
+	}
+	isolateUserConfigDir(t)
+	if out, err := cargoVersion(); err != nil {
+		t.Fatalf("cargo stopped running once the user config directory was isolated: %v\n%s", err, out)
+	}
+}
+
 func TestResolveBudgetKeyConfigDirAndMeteredFailClosed(t *testing.T) {
-	// Set up an isolated XDG_CONFIG_HOME / HOME so os.UserConfigDir points to tempDir.
-	tmpCfg := t.TempDir()
+	// Isolate os.UserConfigDir: the key this test writes must not reach any
+	// other test, or the machine's own Waylode config.
 	t.Setenv(BudgetKeyPathEnv, "")
-	t.Setenv("XDG_CONFIG_HOME", tmpCfg)
-	t.Setenv("HOME", tmpCfg)
+	isolateUserConfigDir(t)
 
 	// 1. When no key exists anywhere, metered mode (CreditAuthorizer != nil) must fail closed.
 	client := storeguard.NewClient(t, testsupport.DCStore(t), filepath.Join(t.TempDir(), "profile.sqlite"))

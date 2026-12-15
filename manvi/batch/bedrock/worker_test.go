@@ -54,7 +54,7 @@ func (m *mockS3) handler() http.Handler {
 
 		switch r.Method {
 		case http.MethodPut:
-			body, _ := io.ReadAll(r.Body)
+			body, _ := io.ReadAll(io.LimitReader(r.Body, 16<<20)) // a stored object; 16 MiB is past any this test puts
 			m.put(bucket, key, body)
 			w.WriteHeader(http.StatusOK)
 

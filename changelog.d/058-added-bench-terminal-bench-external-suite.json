@@ -1,0 +1,8 @@
+{
+  "kind": "added",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "Terminal-Bench external-suite integration for the bench research tree: `bench/external/manvi_tb_agent.py` (agent adapter for an operator-installed `terminal-bench==0.2.18`, nothing added to repository dependencies) runs `manvi run --json` and routes it through `MANVI_LLM_PROVIDER_DEFAULT`, `MANVI_LLM_LOCAL_BASE_URL`, `MANVI_LLM_LOCAL_MODEL` and `MANVI_MODEL`; `bench/import_external.py` imports Terminal-Bench results with suite/split/model/harness provenance and refuses mixed splits and local-task collisions; `bench/compare.py --reference-config` (default `full`) pairs deltas against any reference config, with `external_suite`, `external_suite_version` and `external_split_id` added to the pooling protocol keys. The offline `tb-smoke-v1` run uses a scripted mock `manvi` CLI unless `--manvi-bin` is given; its resolved count is a plumbing check, not a score.",
+  "pr": 482
+}
