@@ -25,7 +25,9 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/gussetcheck"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
+	"github.com/bharathvbcr/Manvi/manvi/llm/bedrock"
 	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
+	"github.com/bharathvbcr/Manvi/manvi/llm/local"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
 )
 
@@ -282,6 +284,7 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 		serve.HarnessModule{Resolver: resolver},
 		&serve.PRReviewModule{
 			Deps: serve.PRReviewDeps{
+				NewProvider:         prReviewProviderFactory(reg, prReviewScrubber),
 				VerifierBinary:      toolBinary("MANVI_VERIFY_BINARY", "dcverify"),
 				RedactBinary:        redactBin,
 				CredentialsScrubber: prReviewScrubber,
@@ -738,6 +741,62 @@ func workbenchEnhancementConfiguration(ctx context.Context, notes io.Writer, reg
 		}
 	}
 	return configuration, nil
+}
+
+// prReviewProviderFactory builds the BYOK provider for `work.review.pr` from
+// the user's configured `manvi use` selection (Anthropic API, loopback local
+// model server, or AWS Bedrock) and arms the egress credentials scrubber before
+// any request is made.
+func prReviewProviderFactory(reg *flags.Registry, scrubber *credentials.Scrubber) func(context.Context) (llm.Provider, string, error) {
+	return func(ctx context.Context) (llm.Provider, string, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, "", err
+		}
+		providerName, _, err := reg.String(flags.LLMDefaultProvider)
+		if err != nil {
+			return nil, "", err
+		}
+		providerName = strings.TrimSpace(providerName)
+		if providerName == "" || providerName == bedrock.Name {
+			model := strings.TrimSpace(os.Getenv("MANVI_MODEL"))
+			if model == "" {
+				model = bedrock.DefaultModel
+			}
+			return bedrock.New(bedrock.Config{HeaderTimeout: -1}, nil), model, nil
+		}
+		var model string
+		switch providerName {
+		case anthropic.Name:
+			resolved, _, err := resolveModelFor(ctx, anthropic.Name, nil, reg)
+			if err != nil {
+				return nil, "", err
+			}
+			model = resolved
+			if err := checkMainTierFor(reg, anthropic.Name, model); err != nil {
+				return nil, "", err
+			}
+		case local.Name:
+			if envModel := strings.TrimSpace(os.Getenv("MANVI_MODEL")); envModel != "" {
+				model = envModel
+			} else {
+				m, _, err := reg.String(flags.LLMLocalModel)
+				if err != nil {
+					return nil, "", err
+				}
+				model = strings.TrimSpace(m)
+			}
+		default:
+			model = strings.TrimSpace(os.Getenv("MANVI_MODEL"))
+		}
+		credResolver := credentials.NewResolver()
+		armScrubber(scrubber, credResolver)
+		provider, err := buildProvider(ctx, providerName, reg, credResolver, io.Discard, model)
+		armScrubber(scrubber, credResolver)
+		if err != nil {
+			return nil, "", err
+		}
+		return provider, model, nil
+	}
 }
 
 // scanGapSource opens the verification store a repository keeps under its own
