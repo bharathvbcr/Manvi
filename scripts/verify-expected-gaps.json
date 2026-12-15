@@ -553,28 +553,6 @@
       "why": "A re-exec helper, not a test of its own: the publish tests run it as a child process, and it skips when the suite reaches it directly."
     },
     {
-      "test": "github.com/bharathvbcr/Manvi/manvi/mcp.TestZadvW23TimeoutDurationIsInsideTheFingerprint",
-      "os": [
-        "ubuntu-latest",
-        "macos-latest"
-      ],
-      "legs": [
-        "go-test"
-      ],
-      "why": "The legacy time.Duration `timeout` field is an owner decision (reinterpret, bound or refuse it), so the test stays skipped until it is made (ft-efcc471a)."
-    },
-    {
-      "test": "github.com/bharathvbcr/Manvi/manvi/mcp.TestZadvW23TimeoutDurationIsBoundedLikeTimeoutSeconds",
-      "os": [
-        "ubuntu-latest",
-        "macos-latest"
-      ],
-      "legs": [
-        "go-test"
-      ],
-      "why": "The legacy time.Duration `timeout` field is an owner decision (reinterpret, bound or refuse it), so the test stays skipped until it is made (ft-efcc471a)."
-    },
-    {
       "test": "github.com/bharathvbcr/Manvi/manvi/mcp.TestZadvW23AProgramRegistrationIsNotRefusedBecauseTheTreeDeclaredTheNameFirst",
       "os": [
         "ubuntu-latest",

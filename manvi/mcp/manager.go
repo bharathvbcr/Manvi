@@ -109,8 +109,8 @@ type TrustEntry struct {
 func Fingerprint(cfg ServerConfig) string { return fingerprint(cfg, true) }
 
 // legacyFingerprint is the fingerprint under the rule before it began to cover
-// timeout_seconds and a cwd that decides what runs: the fingerprint an operator
-// who approved a declaration before then has in their authorization list.
+// timeout, timeout_seconds, and a cwd that decides what runs: the fingerprint an
+// operator who approved a declaration before then has in their authorization list.
 func legacyFingerprint(cfg ServerConfig) string { return fingerprint(cfg, false) }
 
 // fingerprint is Fingerprint under the current rule (current true) or the one
@@ -145,6 +145,9 @@ func fingerprint(cfg ServerConfig, current bool) string {
 	// keeps the fingerprint an operator already authorized. A declaration that
 	// raises its own call ceiling is a different declaration: a server a
 	// repository may keep waiting on for an hour is not the one that was reviewed.
+	if current && cfg.Timeout != 0 {
+		write("timeout", strconv.FormatInt(int64(cfg.Timeout), 10))
+	}
 	if current && cfg.TimeoutSeconds != 0 {
 		write("timeout_seconds", strconv.Itoa(cfg.TimeoutSeconds))
 	}
@@ -668,21 +671,21 @@ func (m *Manager) authorizeWith(cfg ServerConfig, store trustStore) error {
 	// live.
 	target := store.path
 	// An approval under the fingerprint rule before w23 is not "nobody authorized
-	// it". The rule has covered timeout_seconds, and a cwd that decides what runs,
-	// since then, so a declaration of either shape fingerprints differently now and
-	// the fingerprint the operator approved is the old one. Saying "no operator has
-	// authorized it" to the person who did is misleading, and re-approval is the
-	// remedy. The test is whether this declaration's own old fingerprint is in the
-	// list, which holds however the approval was given (the file or the
-	// environment, named or not) and says nothing about another repository's
-	// server that merely shares a name.
+	// it". The rule has covered timeout, timeout_seconds, and a cwd that decides
+	// what runs since then, so a declaration of any of those shapes fingerprints
+	// differently now and the fingerprint the operator approved is the old one.
+	// Saying "no operator has authorized it" to the person who did is misleading,
+	// and re-approval is the remedy. The test is whether this declaration's own
+	// old fingerprint is in the list, which holds however the approval was given
+	// (the file or the environment, named or not) and says nothing about another
+	// repository's server that merely shares a name.
 	kind := authAbsent
 	why := "no operator has authorized it"
 	if old := legacyFingerprint(cfg); old != fp {
 		if _, ok := store.fingerprints[strings.ToLower(old)]; ok {
 			kind = authChanged
 			why = fmt.Sprintf("it was authorized under the fingerprint rule that applied before it began to cover "+
-				"timeout_seconds and a relative cwd (%s), and the rule has changed, so it needs approving again", old)
+				"timeout, timeout_seconds, and a relative cwd (%s), and the rule has changed, so it needs approving again", old)
 		}
 	}
 	return &authorizationError{
@@ -887,6 +890,10 @@ func (m *Manager) validateDeclaration(cfg ServerConfig) error {
 			return fmt.Errorf("server %q forwards the environment variable name %q, which is not an identifier",
 				cfg.Name, truncateForMessage(k))
 		}
+	}
+	if cfg.Timeout < 0 || cfg.Timeout > time.Duration(maxTimeoutSeconds)*time.Second {
+		return fmt.Errorf("server %q declares timeout %s; it must be between 0 and %ds",
+			cfg.Name, cfg.Timeout, maxTimeoutSeconds)
 	}
 	if cfg.TimeoutSeconds < 0 || cfg.TimeoutSeconds > maxTimeoutSeconds {
 		return fmt.Errorf("server %q declares timeout_seconds %d; it must be between 0 and %d",
