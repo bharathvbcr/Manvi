@@ -2279,6 +2279,11 @@
           "type": "object",
           "required": true,
           "fields": {
+            "cpus": {
+              "type": "integer",
+              "required": false,
+              "omitempty": true
+            },
             "disk_free_gib": {
               "type": "number",
               "required": false,
@@ -2313,10 +2318,34 @@
                 "required": false
               }
             },
+            "phys_bytes": {
+              "type": "integer",
+              "required": false,
+              "omitempty": true,
+              "nullable": true
+            },
+            "pressure_level": {
+              "type": "integer",
+              "required": false,
+              "omitempty": true,
+              "nullable": true
+            },
             "sampled_at_unix_ms": {
               "type": "integer",
               "required": false,
               "omitempty": true
+            },
+            "swap_used_bytes": {
+              "type": "integer",
+              "required": false,
+              "omitempty": true,
+              "nullable": true
+            },
+            "swap_used_frac": {
+              "type": "number",
+              "required": false,
+              "omitempty": true,
+              "nullable": true
             },
             "swap_used_mib": {
               "type": "number",
@@ -4334,6 +4363,11 @@
             "settled_nano_usd": {
               "type": "integer",
               "required": true
+            },
+            "unpriced": {
+              "type": "boolean",
+              "required": false,
+              "omitempty": true
             }
           }
         },
@@ -5335,6 +5369,27 @@
                 "type": "string",
                 "required": false
               }
+            }
+          }
+        },
+        "provider": {
+          "type": "object",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "fields": {
+            "endpoint_class": {
+              "type": "string",
+              "required": true,
+              "enum": [
+                "aws_bedrock",
+                "anthropic_api",
+                "loopback"
+              ]
+            },
+            "name": {
+              "type": "string",
+              "required": true
             }
           }
         },

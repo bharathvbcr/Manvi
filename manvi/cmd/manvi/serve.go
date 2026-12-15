@@ -743,29 +743,29 @@ func workbenchEnhancementConfiguration(ctx context.Context, notes io.Writer, reg
 	return configuration, nil
 }
 
-// prReviewProviderFactory builds the BYOK provider for `work.review.pr` from
-// the user's configured `manvi use` selection (Anthropic API, loopback local
-// model server, or AWS Bedrock) and arms the egress credentials scrubber before
-// any request is made.
+// prReviewProviderFactory builds the provider `work.review.pr` sends a pull
+// request to, as MANVI_PR_REVIEW_PROVIDER selects it: unset or "bedrock" is
+// Amazon Bedrock, built by the review op itself exactly as with no selection;
+// "anthropic" is the Anthropic API under the operator's key; "local" is the
+// configured local model server, which the op accepts only on loopback. The
+// harness's default provider (`manvi use`, llm.default_provider) is never
+// read here: where pull request content goes is chosen for this op alone.
+// Any other value is refused, wrapping serve.ErrPRReviewProviderNotAllowed.
+// The provider keeps whatever metering buildProvider put around it; the op
+// adds its per-review envelope inside that authority.
 func prReviewProviderFactory(reg *flags.Registry, scrubber *credentials.Scrubber) func(context.Context) (llm.Provider, string, error) {
 	return func(ctx context.Context) (llm.Provider, string, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, "", err
 		}
-		providerName, _, err := reg.String(flags.LLMDefaultProvider)
+		choice, err := prReviewProviderChoice(os.Getenv("MANVI_PR_REVIEW_PROVIDER"))
 		if err != nil {
 			return nil, "", err
 		}
-		providerName = strings.TrimSpace(providerName)
-		if providerName == "" || providerName == bedrock.Name {
-			model := strings.TrimSpace(os.Getenv("MANVI_MODEL"))
-			if model == "" {
-				model = bedrock.DefaultModel
-			}
-			return bedrock.New(bedrock.Config{HeaderTimeout: -1}, nil), model, nil
-		}
 		var model string
-		switch providerName {
+		switch choice {
+		case bedrock.Name:
+			return nil, "", nil
 		case anthropic.Name:
 			resolved, _, err := resolveModelFor(ctx, anthropic.Name, nil, reg)
 			if err != nil {
@@ -785,17 +785,28 @@ func prReviewProviderFactory(reg *flags.Registry, scrubber *credentials.Scrubber
 				}
 				model = strings.TrimSpace(m)
 			}
-		default:
-			model = strings.TrimSpace(os.Getenv("MANVI_MODEL"))
 		}
 		credResolver := credentials.NewResolver()
 		armScrubber(scrubber, credResolver)
-		provider, err := buildProvider(ctx, providerName, reg, credResolver, io.Discard, model)
+		provider, err := buildProvider(ctx, choice, reg, credResolver, io.Discard, model)
 		armScrubber(scrubber, credResolver)
 		if err != nil {
 			return nil, "", err
 		}
 		return provider, model, nil
+	}
+}
+
+// prReviewProviderChoice reads MANVI_PR_REVIEW_PROVIDER's value: blank is
+// bedrock, and only bedrock, anthropic and local are accepted.
+func prReviewProviderChoice(raw string) (string, error) {
+	switch v := strings.ToLower(strings.TrimSpace(raw)); v {
+	case "", bedrock.Name:
+		return bedrock.Name, nil
+	case anthropic.Name, local.Name:
+		return v, nil
+	default:
+		return "", fmt.Errorf("MANVI_PR_REVIEW_PROVIDER=%q: %w", raw, serve.ErrPRReviewProviderNotAllowed)
 	}
 }
 

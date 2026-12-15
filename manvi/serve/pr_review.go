@@ -205,6 +205,11 @@ type PRReviewBudgetSummary struct {
 	// model's whole limit by default, lowered when the ceiling could not
 	// otherwise carry the review.
 	ReviewerOutput []PRReviewerAllowance `json:"reviewer_output,omitempty"`
+	// Unpriced is true when the review ran on a loopback model server that
+	// publishes no prices: no call of it was metered, review_nano_usd is
+	// absent, and settled_nano_usd counts none of its calls. It was bounded
+	// by the model's context window instead of the ceiling.
+	Unpriced bool `json:"unpriced,omitempty"`
 }
 
 // PRAutoFixResult describes the verified patch returned for opt-in auto-fix.
@@ -270,6 +275,9 @@ type PRReviewResult struct {
 	Attestation *PRReviewAttestation  `json:"attestation,omitempty"`
 	Budget      PRReviewBudgetSummary `json:"budget"`
 	AutoFix     *PRAutoFixResult      `json:"auto_fix,omitempty"`
+	// Provider names where the reviewers' requests went: the provider and
+	// its endpoint class (aws_bedrock, anthropic_api or loopback).
+	Provider *PRReviewProviderInfo `json:"provider,omitempty"`
 }
 
 // PRReviewDeps configures PRReviewModule's runtime dependencies.
@@ -414,25 +422,34 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 	var (
 		baseProvider llm.Provider
 		defaultModel string
+		// endpointClass is where the review's requests go. NewBedrock and the
+		// built-in default are Bedrock whatever the provider calls itself.
+		endpointClass = PRReviewEndpointAWSBedrock
 	)
 	switch {
 	case m.Deps.NewBedrock != nil:
 		baseProvider = m.Deps.NewBedrock()
 		defaultModel = bedrock.DefaultModel
 	case m.Deps.NewProvider != nil:
-		var provErr error
-		baseProvider, defaultModel, provErr = m.Deps.NewProvider(runCtx)
-		if provErr != nil {
+		selected, model, provErr := m.Deps.NewProvider(runCtx)
+		switch {
+		case errors.Is(provErr, ErrPRReviewProviderNotAllowed):
+			return nil, badRequest("%v", provErr)
+		case provErr != nil:
 			return nil, &Error{Code: ErrInternal, Message: fmt.Sprintf("configure PR review provider: %v", provErr)}
-		}
-		if baseProvider == nil {
+		case selected == nil:
+			// No operator selection: Bedrock, built exactly as below.
 			baseProvider = bedrock.New(bedrock.Config{HeaderTimeout: -1}, nil)
-		}
-		if bp, ok := baseProvider.(*budget.Provider); ok && bp.Inner != nil {
-			baseProvider = bp.Inner
-		}
-		if strings.TrimSpace(defaultModel) == "" && baseProvider.Name() == bedrock.Name {
 			defaultModel = bedrock.DefaultModel
+		default:
+			class, classErr := prReviewEndpointClass(selected)
+			if classErr != nil {
+				return nil, classErr
+			}
+			baseProvider, defaultModel, endpointClass = selected, strings.TrimSpace(model), class
+			if defaultModel == "" && endpointClass == PRReviewEndpointAWSBedrock {
+				defaultModel = bedrock.DefaultModel
+			}
 		}
 	default:
 		// No separate header bound: a flex request can queue past the
@@ -443,7 +460,7 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 		baseProvider = bedrock.New(bedrock.Config{HeaderTimeout: -1}, nil)
 		defaultModel = bedrock.DefaultModel
 	}
-	isBedrock := baseProvider.Name() == bedrock.Name
+	isBedrock := endpointClass == PRReviewEndpointAWSBedrock
 	defaultTier := llm.ServiceTierDefault
 	if isBedrock {
 		defaultTier = llm.ServiceTierFlex
@@ -534,21 +551,37 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 		return nil, &Error{Code: ErrInternal, Message: fmt.Sprintf("open budget ledger: %v", err)}
 	}
 
-	_, hasPricer := baseProvider.(budget.Pricer)
-	isUnpricedLocal := baseProvider.Name() == "local" && !hasPricer
+	// The review's own envelope (this ledger, at max_spend_nano_usd) is added
+	// inside whatever authority already meters the provider (the process's
+	// spend caps, or the host's brokered budget), so both admit every attempt.
+	metered, outerAuthority := prReviewMetering(baseProvider)
+	// A loopback model server publishes no prices, so nothing it serves can be
+	// reserved against a USD ceiling. Its review is bounded by the model's
+	// context window instead, and its cost is reported unpriced, never zero.
+	unpriced := false
+	if endpointClass == PRReviewEndpointLoopback {
+		probe := &budget.Provider{Inner: metered}
+		for _, p := range personas {
+			if _, ok := probe.PriceOf(p.Model); !ok {
+				unpriced = true
+			}
+		}
+	}
 	var (
 		meteredProvider *budget.Provider
 		egressInner     llm.Provider
 	)
-	if isUnpricedLocal {
-		// Loopback local model servers carry zero API spend and publish no
-		// token prices; egress redaction still wraps every outbound request.
+	if unpriced {
 		egressInner = baseProvider
 	} else {
+		authority := budget.Authorizer(ledger)
+		if outerAuthority != nil {
+			authority = budget.Stack(outerAuthority, ledger)
+		}
 		meteredProvider = &budget.Provider{
-			Inner:  baseProvider,
-			Ledger: ledger,
-			TaskID: prReviewTaskID(params),
+			Inner:      metered,
+			Authorizer: authority,
+			TaskID:     prReviewTaskID(params),
 		}
 		egressInner = meteredProvider
 	}
@@ -626,8 +659,12 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 		if fitErr != nil {
 			return nil, fitErr
 		}
-	} else if k := len(diffScope.Slices); k > 0 {
-		prContext.report.Slices = &PRDevMapContextPart{Status: PRDevMapImpactUsed, Files: k, Items: PRImpactCount{Shown: k, Total: k}}
+	} else {
+		var fitErr *Error
+		diffScope, prContext, fitErr = m.fitPRReviewToContextWindow(baseProvider, personas, allowances, rubric, params, diffScope, gate, prContext, prIntent)
+		if fitErr != nil {
+			return nil, fitErr
+		}
 	}
 
 	outcomes := make([]personaOutcome, len(personas))
@@ -648,6 +685,7 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 	}
 	charge := func(model string, usage llm.Usage) {
 		if meteredProvider == nil {
+			costUnknown()
 			return
 		}
 		prices, ok := meteredProvider.PriceOf(model)
@@ -907,8 +945,10 @@ func (m *PRReviewModule) handleReviewPR(ctx context.Context, raw json.RawMessage
 			OutputTokens:    totalOutTok,
 			InferenceTier:   personas[0].InferenceTier,
 			ReviewerOutput:  allowances,
+			Unpriced:        unpriced,
 		},
-		AutoFix: autoFixRes,
+		Provider: &PRReviewProviderInfo{Name: baseProvider.Name(), EndpointClass: endpointClass},
+		AutoFix:  autoFixRes,
 	}, nil
 }
 
@@ -1665,6 +1705,12 @@ func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRR
 			res.SkippedReason = fmt.Sprintf("the budget left after the reviewers cannot carry an auto-fix call of %d output tokens", outputFloor(fixReq.MaxTokens))
 			return res, 0, 0
 		}
+	} else if c, ok := baseProvider.Capability(model); !ok || c.ContextWindow <= 0 ||
+		prReviewPromptTokens(fixReq)+int64(fixReq.MaxTokens) > int64(c.ContextWindow) {
+		// Unpriced (a loopback model server): the window bounds the call, as
+		// it bounds the reviewers.
+		res.SkippedReason = fmt.Sprintf("the auto-fix call does not fit model %s's context window", model)
+		return res, 0, 0
 	}
 	// Sized against the metered provider, sent through the redacting one.
 	text, usage, stop, err := invokeMeteredReview(ctx, egress, fixReq)
