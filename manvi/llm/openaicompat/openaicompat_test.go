@@ -1062,6 +1062,7 @@ func TestOpenAICompatToolModeTextFallbackOmitsWireToolsAndInjectsDeterministicPr
 	for _, want := range []string{
 		"You are a coding assistant.",
 		"<tool_call>",
+		"<tool_response>",
 		"read_file: Read a file.",
 		`parameters: {"type":"object","properties":{"path":{"type":"string"}}}`,
 		"- list_dir\n  parameters: {\"type\":\"object\",\"properties\":{}}",
@@ -1170,4 +1171,126 @@ func TestOpenAICompatToolModeTextFallbackStreamRecoversAndValidatesTools(t *test
 	if resp.Decoding.FallbackFormat != string(FallbackFencedJSON) {
 		t.Fatalf("FallbackFormat = %q, want %q", resp.Decoding.FallbackFormat, FallbackFencedJSON)
 	}
+}
+
+type textOnlyToolCompatProvider struct {
+	*Adapter
+}
+
+func (p textOnlyToolCompatProvider) Capability(model string) (llm.Capability, bool) {
+	return llm.Capability{Provider: p.Name(), Model: model, SupportsTools: true}, true
+}
+
+func (textOnlyToolCompatProvider) RequiresTextOnlyToolHistory(string) bool { return true }
+
+func TestOpenAICompatToolModeTextFallbackMultiTurnEmitsNoNativeToolFields(t *testing.T) {
+	adapter := New(Options{
+		Name:             "local",
+		BaseURL:          "http://127.0.0.1:11434/v1",
+		Validate:         func(llm.Request) error { return nil },
+		Header:           func() (http.Header, error) { return http.Header{}, nil },
+		TextToolFallback: true,
+		ResolveToolMode: func(context.Context, llm.Request) ToolMode {
+			return ToolModeTextFallback
+		},
+	})
+
+	rawHistory := []llm.Message{
+		{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "read main.go"}}},
+		{
+			Role: llm.RoleAssistant,
+			Content: []llm.ContentBlock{
+				llm.ToolCallBlock{ID: "call_1", Name: "read_file", Arguments: json.RawMessage(`{"path":"main.go"}`)},
+			},
+			Provenance: &llm.AssistantProvenance{Provider: "local", Model: "chat-only"},
+		},
+		{
+			Role: llm.RoleUser,
+			Content: []llm.ContentBlock{
+				llm.ToolResultBlock{ToolCallID: "call_1", Content: []llm.ContentBlock{llm.TextBlock{Text: "package main"}}},
+			},
+		},
+	}
+
+	prepared, drops := llm.PrepareHistoryFor(rawHistory, textOnlyToolCompatProvider{Adapter: adapter}, "chat-only")
+	if len(drops) != 0 {
+		t.Fatalf("unexpected drops: %+v", drops)
+	}
+
+	wire, err := adapter.buildRequest(llm.Request{
+		Model:    "chat-only",
+		System:   "You are a coding assistant.",
+		Messages: prepared,
+		Tools:    []llm.ToolSchema{{Name: "read_file", InputSchema: json.RawMessage(`{"type":"object"}`)}},
+	})
+	if err != nil {
+		t.Fatalf("buildRequest failed: %v", err)
+	}
+	rawJSON, err := json.Marshal(wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, forbidden := range []string{`"tools"`, `"tool_calls"`, `"tool_call_id"`, `"role":"tool"`} {
+		if strings.Contains(string(rawJSON), forbidden) {
+			t.Fatalf("multi-turn text-fallback wire JSON leaked native tool field %s:\n%s", forbidden, rawJSON)
+		}
+	}
+	if len(wire.Messages) != 4 {
+		t.Fatalf("expected 4 wire messages, got %d: %+v", len(wire.Messages), wire.Messages)
+	}
+	if wire.Messages[2].Role != "assistant" || !strings.Contains(wire.Messages[2].Content, "<tool_call>") {
+		t.Fatalf("wire.Messages[2] = %+v, want lowered assistant <tool_call>", wire.Messages[2])
+	}
+	if wire.Messages[3].Role != "user" || !strings.Contains(wire.Messages[3].Content, "<tool_response>") {
+		t.Fatalf("wire.Messages[3] = %+v, want lowered user <tool_response>", wire.Messages[3])
+	}
+}
+
+func TestOpenAICompatToolModeTextFallbackRejectsUnloweredToolBlocks(t *testing.T) {
+	adapter := New(Options{
+		Name:             "local",
+		BaseURL:          "http://127.0.0.1:11434/v1",
+		Validate:         func(llm.Request) error { return nil },
+		Header:           func() (http.Header, error) { return http.Header{}, nil },
+		TextToolFallback: true,
+		ResolveToolMode: func(context.Context, llm.Request) ToolMode {
+			return ToolModeTextFallback
+		},
+	})
+
+	t.Run("unlowered ToolCallBlock", func(t *testing.T) {
+		_, err := adapter.buildRequest(llm.Request{
+			Model: "chat-only",
+			Messages: []llm.Message{
+				{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
+					llm.ToolCallBlock{ID: "call_1", Name: "read_file", Arguments: json.RawMessage(`{}`)},
+				}},
+			},
+			Tools: []llm.ToolSchema{{Name: "read_file"}},
+		})
+		if err == nil {
+			t.Fatal("buildRequest silently accepted unlowered ToolCallBlock in ToolModeTextFallback")
+		}
+		if !strings.Contains(err.Error(), "PrepareHistoryFor") {
+			t.Fatalf("error = %q, want guidance mentioning PrepareHistoryFor", err)
+		}
+	})
+
+	t.Run("unlowered ToolResultBlock", func(t *testing.T) {
+		_, err := adapter.buildRequest(llm.Request{
+			Model: "chat-only",
+			Messages: []llm.Message{
+				{Role: llm.RoleUser, Content: []llm.ContentBlock{
+					llm.ToolResultBlock{ToolCallID: "call_1", Content: []llm.ContentBlock{llm.TextBlock{Text: "ok"}}},
+				}},
+			},
+			Tools: []llm.ToolSchema{{Name: "read_file"}},
+		})
+		if err == nil {
+			t.Fatal("buildRequest silently accepted unlowered ToolResultBlock in ToolModeTextFallback")
+		}
+		if !strings.Contains(err.Error(), "PrepareHistoryFor") {
+			t.Fatalf("error = %q, want guidance mentioning PrepareHistoryFor", err)
+		}
+	})
 }
