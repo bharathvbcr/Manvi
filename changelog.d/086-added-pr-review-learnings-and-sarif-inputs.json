@@ -1,0 +1,9 @@
+{
+  "kind": "added",
+  "consumers": [
+    "serve",
+    "waylode"
+  ],
+  "summary": "`work.review.pr` accepts `sarif_inputs` (at most 8 absolute paths to regular, non-symlink SARIF 2.1.0 files that resolve outside `checkout_path`; anything else is refused with `E_BAD_REQUEST` before the review starts) and merges their results into the deterministic gate as `external_sast` findings with a fixed message, secret-shaped paths withheld; a file that changes between its check and its read, or is malformed, oversize or another SARIF version, fails the gate closed (`outcome: error`). It also reads repository review learnings from `.devcouncil/review_learnings.yaml` **as committed at the merge base** (a regular blob of at most 64 KiB; never the pull request's own working tree, so a pull request cannot add or edit a learning to quiet its own review) and shows the in-scope ones to reviewers as untrusted advisory text; learnings that name `security_risk`, `runner_hijack` or `lean_tcb` are dropped, and no learning can remove a gate finding, lower a reviewer's severity or change the verdict. The file is JSON or a strict documented YAML subset (see `parsePRLearnings`); anything outside it is refused. A learnings file that cannot be read or parsed is reported as a `learnings_unreadable` item in the result's `degraded` list, signed in the attestation, instead of being skipped in silence. The attestation (one payload shared with the egress-consent and acceptance-criterion fields) carries `learnings_path` and `learnings_sha256`. Protocol stays 1; schema changes are additive. Security impact: no access is widened. SARIF files are read only from outside the checkout, by explicit caller-named path; learnings come from a commit the pull request did not write; neither reaches the provider except through the same egress redaction and consent as the rest of the review.",
+  "pr": 502
+}

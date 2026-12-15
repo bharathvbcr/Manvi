@@ -155,10 +155,11 @@ func TestPRReviewAgentSessionStoreLeaseAndReadOnlyTools(t *testing.T) {
 
 	mod := &PRReviewModule{
 		Deps: PRReviewDeps{
-			NewBedrock:   func() llm.Provider { return fakeBedrockProvider(srv) },
-			GrepClient:   func(string) PRReviewGrepClient { return fakeGrep },
-			Store:        fakeStore,
-			SessionStore: sessStore,
+			NewBedrock:            func() llm.Provider { return fakeBedrockProvider(srv) },
+			AllowBuiltinRedaction: true,
+			GrepClient:            func(string) PRReviewGrepClient { return fakeGrep },
+			Store:                 fakeStore,
+			SessionStore:          sessStore,
 		},
 		noGateRigor: true,
 	}

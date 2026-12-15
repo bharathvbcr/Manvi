@@ -1,0 +1,9 @@
+{
+  "kind": "added",
+  "consumers": [
+    "serve",
+    "waylode"
+  ],
+  "summary": "`work.review.pr` asks each reviewer for its reply under a strict JSON Schema (`llm.ResponseFormat`, sent as OpenAI-compatible `response_format` by `manvi/llm/openaicompat`; adapters without structured output ignore it), sizes reviews against every model's declared context window with a safety margin, and gives a reviewer whose reply ends normally but is not valid JSON one bounded repair request. The repair request carries only a fixed header and that reviewer's own reply (no repository text, no other reviewer's reply), passes the same egress redaction as the review request, and is reserved and settled inside the same budget envelope. The isolation probe now judges each reviewer on its own: at most one review request and one repair request per reviewer, the repair matching that shape exactly, so one reviewer making three calls fails it even when the total is within twice the reviewer count. When a local server rejects `response_format` (HTTP 400/422) and the request is sent again without it, `llm.Response.Decoding.response_format_dropped` is set and the review lists a `response_format_dropped` item per affected reviewer in the result's new `degraded` list, which is also signed in the attestation. Protocol stays 1; the schema change is additive. Security impact: no access is widened; the repair request is one more provider call per reviewer at most, under the same consent, redaction and spend ceiling.",
+  "pr": 518
+}

@@ -119,7 +119,8 @@ func reviewModuleWith(t *testing.T, devmap func(string) DevmapClient) (*PRReview
 		NewBedrock: func() llm.Provider {
 			return fakeBedrockProvider(srv)
 		},
-		Devmap: devmap,
+		AllowBuiltinRedaction: true,
+		Devmap:                devmap,
 	}, noGateRigor: true}, calls
 }
 

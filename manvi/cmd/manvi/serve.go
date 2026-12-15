@@ -277,23 +277,34 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 	if os.Getenv("MANVI_REDACT_BINARY") == "" && !isExecutableFile(redactBin) {
 		redactBin = ""
 	}
+	requireRedactBinary, allowBuiltinRedaction := prReviewRedactionConfig(
+		os.Getenv("MANVI_PR_REVIEW_PROVIDER"),
+		os.Getenv("MANVI_PR_REVIEW_ALLOW_BUILTIN_REDACTION"),
+	)
+	if allowBuiltinRedaction {
+		_, _ = fmt.Fprintf(notes,
+			"manvi serve: WEAKENED — MANVI_PR_REVIEW_ALLOW_BUILTIN_REDACTION is set; "+
+				"work.review.pr may fall back to the narrower built-in scrubber when dcredact is unavailable.\n")
+	}
 	prReviewKeyID, prReviewPrivKey, err := loadPRReviewSigningKeyFromEnv()
 	if err != nil {
 		return err
 	}
 	prReviewMod := &serve.PRReviewModule{
 		Deps: serve.PRReviewDeps{
-			NewProvider:         prReviewProviderFactory(reg, prReviewScrubber),
-			VerifierBinary:      toolBinary("MANVI_VERIFY_BINARY", "dcverify"),
-			RedactBinary:        redactBin,
-			GrepBinary:          toolBinary("MANVI_GREP_BINARY", "dcgrep"),
-			CredentialsScrubber: prReviewScrubber,
-			RearmCredentials:    func() { armScrubber(prReviewScrubber, nil) },
-			Devmap:              forRoot,
-			NewSessionLog:       newSessionLog,
-			SessionStore:        session.NewStore(reviewSessionsDir()),
-			SigningKeyID:        prReviewKeyID,
-			SigningKey:          prReviewPrivKey,
+			NewProvider:           prReviewProviderFactory(reg, prReviewScrubber),
+			VerifierBinary:        toolBinary("MANVI_VERIFY_BINARY", "dcverify"),
+			RedactBinary:          redactBin,
+			RequireRedactBinary:   requireRedactBinary,
+			AllowBuiltinRedaction: allowBuiltinRedaction,
+			GrepBinary:            toolBinary("MANVI_GREP_BINARY", "dcgrep"),
+			CredentialsScrubber:   prReviewScrubber,
+			RearmCredentials:      func() { armScrubber(prReviewScrubber, nil) },
+			Devmap:                forRoot,
+			NewSessionLog:         newSessionLog,
+			SessionStore:          session.NewStore(reviewSessionsDir()),
+			SigningKeyID:          prReviewKeyID,
+			SigningKey:            prReviewPrivKey,
 		},
 	}
 	modules := []serve.Module{
@@ -823,6 +834,21 @@ func prReviewProviderChoice(raw string) (string, error) {
 	default:
 		return "", fmt.Errorf("MANVI_PR_REVIEW_PROVIDER=%q: %w", raw, serve.ErrPRReviewProviderNotAllowed)
 	}
+}
+
+// prReviewRedactionConfig returns (requireRedactBinary, allowBuiltinRedaction)
+// for PRReviewDeps. Non-local providers default to requiring dcredact (fail
+// closed) unless MANVI_PR_REVIEW_ALLOW_BUILTIN_REDACTION is explicitly set.
+// Local loopback providers may run without dcredact unless MANVI_REDACT_BINARY
+// is explicitly configured.
+func prReviewRedactionConfig(providerEnv, allowBuiltinEnv string) (requireBinary, allowBuiltin bool) {
+	switch strings.ToLower(strings.TrimSpace(allowBuiltinEnv)) {
+	case "1", "true", "yes":
+		allowBuiltin = true
+	}
+	choice, err := prReviewProviderChoice(providerEnv)
+	isLocal := err == nil && choice == local.Name
+	return !allowBuiltin && !isLocal, allowBuiltin
 }
 
 // scanGapSource opens the verification store a repository keeps under its own

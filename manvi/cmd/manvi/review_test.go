@@ -179,8 +179,9 @@ func TestReviewCommandEndToEndAndExitCodes(t *testing.T) {
 						reply: `{"summary":"Looks clean.","findings":[]}`,
 					}, "fake-model", nil
 				},
-				NewSessionLog: newSessionLog,
-				SessionStore:  sessStore,
+				AllowBuiltinRedaction: true,
+				NewSessionLog:         newSessionLog,
+				SessionStore:          sessStore,
 			},
 		}
 		var out, notes bytes.Buffer

@@ -179,18 +179,19 @@ func TestATimedOutReviewReportsItsDeadlineAndSpend(t *testing.T) {
 		NewBedrock: func() llm.Provider {
 			return fakeBedrockProvider(srv)
 		},
-		SigningKeyID: "test-pr-signer",
-		SigningKey:   priv,
-		Timeout:      timeout,
+		AllowBuiltinRedaction: true,
+		SigningKeyID:          "test-pr-signer",
+		SigningKey:            priv,
+		Timeout:               timeout,
 	}}
 	paramsRaw, err := json.Marshal(PRReviewParams{
-		EgressConsent:  &PRReviewEgressConsent{Approved: true},
 		CheckoutPath:   repoDir,
 		BaseSHA:        baseSHA,
 		HeadSHA:        head1SHA,
 		Repository:     "acme/widget",
 		PullNumber:     7,
 		BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000},
+		EgressConsent:  &PRReviewEgressConsent{Approved: true},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -237,18 +238,19 @@ func TestAStalledReviewerDoesNotStarveTheOthers(t *testing.T) {
 		NewBedrock: func() llm.Provider {
 			return fakeBedrockProvider(srv)
 		},
-		SigningKeyID: "test-pr-signer",
-		SigningKey:   priv,
-		Timeout:      timeout,
+		AllowBuiltinRedaction: true,
+		SigningKeyID:          "test-pr-signer",
+		SigningKey:            priv,
+		Timeout:               timeout,
 	}}
 	paramsRaw, err := json.Marshal(PRReviewParams{
-		EgressConsent:  &PRReviewEgressConsent{Approved: true},
 		CheckoutPath:   repoDir,
 		BaseSHA:        baseSHA,
 		HeadSHA:        head1SHA,
 		Repository:     "acme/widget",
 		PullNumber:     7,
 		BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000},
+		EgressConsent:  &PRReviewEgressConsent{Approved: true},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -294,22 +296,23 @@ func TestDefaultReviewerOutputIsTheModelsCeiling(t *testing.T) {
 		NewBedrock: func() llm.Provider {
 			return fakeBedrockProvider(srv)
 		},
-		SigningKeyID: "test-pr-signer",
-		SigningKey:   priv,
+		AllowBuiltinRedaction: true,
+		SigningKeyID:          "test-pr-signer",
+		SigningKey:            priv,
 	}}
 	model := "us.amazon.ergo-1.0"
 	paramsRaw, err := json.Marshal(PRReviewParams{
-		EgressConsent: &PRReviewEgressConsent{Approved: true},
-		CheckoutPath:  repoDir,
-		BaseSHA:       baseSHA,
-		HeadSHA:       head1SHA,
-		Repository:    "acme/widget",
-		PullNumber:    8,
+		CheckoutPath: repoDir,
+		BaseSHA:      baseSHA,
+		HeadSHA:      head1SHA,
+		Repository:   "acme/widget",
+		PullNumber:   8,
 		Personas: []PRReviewPersona{
 			{ID: "sec", Persona: "security-auditor", Model: model},
 			{ID: "cor", Persona: "correctness-reviewer", Model: model},
 		},
 		BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000},
+		EgressConsent:  &PRReviewEgressConsent{Approved: true},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -347,16 +350,17 @@ func TestAReviewOnATierTheModelLacksIsRefusedUpFront(t *testing.T) {
 		NewBedrock: func() llm.Provider {
 			return fakeBedrockProvider(srv)
 		},
+		AllowBuiltinRedaction: true,
 	}}
 	model := "us.anthropic.claude-haiku-5-5"
 	paramsRaw, err := json.Marshal(PRReviewParams{
-		EgressConsent: &PRReviewEgressConsent{Approved: true},
-		CheckoutPath:  repoDir, BaseSHA: baseSHA, HeadSHA: head1SHA,
+		CheckoutPath: repoDir, BaseSHA: baseSHA, HeadSHA: head1SHA,
 		Personas: []PRReviewPersona{
 			{ID: "sec", Persona: "security-auditor", Model: model},
 			{ID: "cor", Persona: "correctness-reviewer", Model: model},
 		},
 		BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000},
+		EgressConsent:  &PRReviewEgressConsent{Approved: true},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -392,6 +396,7 @@ func TestAnAllowanceAboveTheModelsLimitIsRefusedUpFront(t *testing.T) {
 		NewBedrock: func() llm.Provider {
 			return fakeBedrockProvider(srv)
 		},
+		AllowBuiltinRedaction: true,
 	}, noGateRigor: true}
 	model := "deepseek.v3.2"
 	c, ok := bedrock.Capability(model)
@@ -407,13 +412,13 @@ func TestAnAllowanceAboveTheModelsLimitIsRefusedUpFront(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			paramsRaw, err := json.Marshal(PRReviewParams{
-				EgressConsent: &PRReviewEgressConsent{Approved: true},
-				CheckoutPath:  repoDir, BaseSHA: baseSHA, HeadSHA: head1SHA,
+				CheckoutPath: repoDir, BaseSHA: baseSHA, HeadSHA: head1SHA,
 				Personas: []PRReviewPersona{
 					{ID: "sec", Persona: "security-auditor", Model: model, MaxTokens: tc.maxTokens},
 					{ID: "cor", Persona: "correctness-reviewer", Model: model},
 				},
 				BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000},
+				EgressConsent:  &PRReviewEgressConsent{Approved: true},
 			})
 			if err != nil {
 				t.Fatal(err)
