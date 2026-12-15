@@ -1010,6 +1010,128 @@ function pseudoVersionCommit(version) {
 }
 
 /**
+ * Go modules that live in this repository's own tree and that manvi/go.mod
+ * requires by pseudo-version through the module proxy, keyed by module path,
+ * with the directory each one is in.
+ */
+export const IN_TREE_GO_MODULES = Object.freeze({
+  "github.com/bharathvbcr/Manvi/hosttelemetry": "hosttelemetry",
+});
+
+/**
+ * Go's h1 directory hash (golang.org/x/mod/sumdb/dirhash Hash1) over
+ * name→bytes entries, each named under "<module>@<version>/".
+ *
+ * @param {string} prefix
+ * @param {Array<[string, Buffer]>} entries
+ * @returns {string}
+ */
+export function goDirHash1(prefix, entries) {
+  const lines = entries
+    .map(([name, bytes]) => [prefix + name, createHash("sha256").update(bytes).digest("hex")])
+    .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  const summary = lines.map(([name, hash]) => `${hash}  ${name}\n`).join("");
+  return `h1:${createHash("sha256").update(summary).digest("base64")}`;
+}
+
+/**
+ * The files Go's module zip holds for a module in a subdirectory of this
+ * repository: every regular file under dir, plus the repository's root
+ * LICENSE when the module has none of its own (cmd/go adds it).
+ *
+ * @param {string} root
+ * @param {string} dir
+ * @returns {Array<[string, Buffer]>}
+ */
+function inTreeModuleFiles(root, dir) {
+  /** @type {Array<[string, Buffer]>} */
+  const entries = [];
+  const walk = (/** @type {string} */ abs, /** @type {string} */ rel) => {
+    for (const entry of readdirSync(abs, { withFileTypes: true })) {
+      const name = rel ? `${rel}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) walk(path.join(abs, entry.name), name);
+      else if (entry.isFile()) entries.push([name, readFileSync(path.join(abs, entry.name))]);
+    }
+  };
+  walk(path.join(root, dir), "");
+  if (!entries.some(([name]) => name === "LICENSE") && existsSync(path.join(root, "LICENSE"))) {
+    entries.push(["LICENSE", readFileSync(path.join(root, "LICENSE"))]);
+  }
+  return entries;
+}
+
+/**
+ * An in-tree module that manvi/go.mod requires by pseudo-version is built
+ * from the proxy's copy of the pinned commit, not from the tree beside it. So
+ * the tree must be byte-identical to that commit, or an edit to it would ship
+ * nowhere while looking reviewed. Checked against manvi/go.sum's h1 hash,
+ * which is the pinned commit's module zip and needs no git history (CI checks
+ * out one commit). When the pinned commit is in this clone, it must also be
+ * an ancestor of HEAD: a squash or rebase merge would leave go.mod pinning a
+ * commit no branch keeps. A clone without it reports that half NOT COVERED.
+ *
+ * @param {string} root
+ * @returns {{ errors: string[], notCovered: string[] }}
+ */
+export function inTreeModuleProblems(root) {
+  /** @type {string[]} */
+  const errors = [];
+  /** @type {string[]} */
+  const notCovered = [];
+  const goModFile = path.join(root, "manvi", "go.mod");
+  const goSumFile = path.join(root, "manvi", "go.sum");
+  if (!existsSync(goModFile)) return { errors: ["missing manvi/go.mod"], notCovered };
+  const { requires } = parseGoMod(readFileSync(goModFile, "utf8"));
+  const goSum = existsSync(goSumFile) ? readFileSync(goSumFile, "utf8") : "";
+  for (const [modPath, dir] of Object.entries(IN_TREE_GO_MODULES)) {
+    const ver = requires.get(modPath);
+    if (!ver) continue;
+    if (!existsSync(path.join(root, dir, "go.mod"))) {
+      errors.push(`manvi/go.mod requires ${modPath} ${ver}, but ${dir}/go.mod is not in this tree`);
+      continue;
+    }
+    const want = goSum
+      .split(/\r?\n/)
+      .map((l) => l.trim().split(/\s+/))
+      .find((parts) => parts.length === 3 && parts[0] === modPath && parts[1] === ver && parts[2].startsWith("h1:"));
+    if (!want) {
+      errors.push(`manvi/go.sum has no h1 hash for ${modPath} ${ver}, so ${dir}/ cannot be compared with the pinned module`);
+      continue;
+    }
+    const got = goDirHash1(`${modPath}@${ver}/`, inTreeModuleFiles(root, dir));
+    if (got !== want[2]) {
+      errors.push(
+        `${dir}/ is not byte-identical to ${modPath} ${ver} (go.sum ${want[2]}, tree ${got}); ` +
+          `manvi builds the pinned commit, so commit the change to ${dir}/ and re-pin manvi/go.mod to that commit`,
+      );
+    }
+    const rev12 = pseudoVersionCommit(ver);
+    if (!rev12) {
+      errors.push(`manvi/go.mod requires in-tree module ${modPath} at ${ver}, which is not a pseudo-version naming a commit of this repository`);
+      continue;
+    }
+    const git = (/** @type {string[]} */ ...args) =>
+      execFileSync("git", ["-C", root, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+    let sha = "";
+    try {
+      sha = git("rev-parse", "--verify", "--quiet", `${rev12}^{commit}`);
+    } catch {
+      sha = "";
+    }
+    if (!sha) {
+      notCovered.push(`${modPath} pins commit ${rev12}, which this clone does not have, so whether HEAD keeps it was not checked`);
+      continue;
+    }
+    try {
+      git("merge-base", "--is-ancestor", sha, "HEAD");
+    } catch {
+      errors.push(`${modPath} pins commit ${rev12}, which is not an ancestor of HEAD; land it with a merge commit, not a squash or rebase`);
+    }
+  }
+  return { errors, notCovered };
+}
+
+/**
  * Verifies that manvi/go.mod pins DevCouncil and gusset to the exact commits
  * recorded in scripts/module-pins.txt, with no replace directives and no bare
  * v0.0.0 requirements.
@@ -1176,6 +1298,9 @@ export function main(argv = process.argv.slice(2)) {
   errors.push(...pins.errors);
   for (const line of pins.notCovered) console.error(`check-release: NOT COVERED: ${line}`);
   errors.push(...goModPinProblems(root));
+  const inTree = inTreeModuleProblems(root);
+  errors.push(...inTree.errors);
+  for (const line of inTree.notCovered) console.error(`check-release: NOT COVERED: ${line}`);
   errors.push(...contractMirrorProblems(root));
 
   if (args.tag) {

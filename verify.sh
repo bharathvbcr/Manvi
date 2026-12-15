@@ -363,6 +363,20 @@ done
 gate_go_test_json manvi "$GO_TEST_JSON" -timeout 20m -coverpkg=./... -coverprofile="$GO_COVER_PROFILE" -covermode=set ./... \
   || fail "go test"
 
+# hosttelemetry/ is a Go module of its own, so ./... from manvi/ never reaches
+# it: manvi builds the proxy's copy of the commit manvi/go.mod pins, and
+# check-release.mjs holds this tree byte-identical to that commit. Its tests
+# run here, with the race detector (it needs cgo, and the module has no cgo of
+# its own), and it is vetted for every OS it has a sampler for plus Windows,
+# where it has none.
+step "Go — hosttelemetry module"
+(cd hosttelemetry && go vet ./...) || fail "go vet in hosttelemetry"
+for goos in darwin linux windows; do
+  (cd hosttelemetry && GOOS="$goos" go vet ./...) || fail "go vet for GOOS=$goos in hosttelemetry"
+done
+(cd hosttelemetry && CGO_ENABLED=1 go test -race -count=1 ./...) || fail "go test -race in hosttelemetry"
+printf '    covered: hosttelemetry vet (host, darwin, linux, windows) and its tests under the race detector\n'
+
 # A package whose tests all skip still prints "ok". Count what actually ran in
 # the packages that cross the process boundary, so a silent skip cannot pass.
 # The race detector needs cgo, which the default gate deliberately turns off:
