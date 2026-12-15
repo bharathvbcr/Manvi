@@ -9,15 +9,12 @@
 package main
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
-	"os/signal"
 	"strings"
 	"sync"
-	"syscall"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcgrep"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
@@ -25,7 +22,6 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/anthropicaccount"
 	"github.com/bharathvbcr/Manvi/manvi/bootstrap"
-	"github.com/bharathvbcr/Manvi/manvi/codingagent"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/internal/clidocs"
 )
@@ -388,11 +384,10 @@ func run(out, notes io.Writer, args []string) error {
 
 	// Internal isolated worker subprocess for local ManviSession runs. Handled
 	// before flag loading and repository scaffolding so startup latency stays
-	// bounded and the working tree is untouched.
-	if len(args) > 0 && args[0] == "_local-worker" {
-		wctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-		defer stop()
-		return codingagent.RunManviWorker(wctx, os.Stdin, out)
+	// bounded and the working tree is untouched. It is deliberately absent from
+	// the usage text and clidocs (TestLocalWorkerStaysOutOfHelpAndClidocs).
+	if len(args) > 0 && args[0] == localWorkerCommand {
+		return runLocalWorker(os.Stdin, out)
 	}
 
 	// Subcommands that do not parse -h/--help themselves get clean, read-only
