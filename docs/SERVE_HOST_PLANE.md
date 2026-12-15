@@ -884,8 +884,10 @@ Every failed response sets `"ok": false` and returns an `Error` object (`{code, 
 | `E_BAD_ROOT` | `ErrBadRoot` | `manvi/serve/root.go` | ErrBadRoot means a repository root the request named is not usable: not absolute, missing, a symlink, or not the top of a git work tree. It is never retryable, and the server never substitutes its own working directory for it: a sidecar's cwd is wherever its host launched it, so an answer about that directory is an answer about the wrong tree. |
 | `E_BUDGET_EXCEEDED` | `ErrBudgetExceeded` | `manvi/serve/budget_pool.go` | ErrBudgetExceeded is returned when a run or budget group has reached its configured dollar ceiling. Not retryable without raising the cap. |
 | `E_BUDGET_EXHAUSTED` | `ErrBudgetExhausted` | `manvi/serve/host_rpc.go` | ErrBudgetExhausted is the wire error code returned by the host on a budget.* reverse RPC when a pre-flight reservation would exceed a daily or per-session spend cap. Matches budget.ErrCodeBudgetExhausted. |
+| `E_BUDGET_REFUSED` | `ErrBudgetRefused` | `manvi/serve/protocol.go` | ErrBudgetRefused means a capability budget envelope or credit authorization refused the operation. |
 | `E_BUSY` | `ErrBusy` | `manvi/serve/protocol.go` | ErrBusy means the request's lane already holds as many requests as it queues. Always retryable: nothing about the request was wrong. |
 | `E_CANCELLED` | `ErrCancelled` | `manvi/serve/protocol.go` | ErrCancelled means the host cancelled this request with serve.cancel before it finished. |
+| `E_CLOSED` | `ErrClosed` | `manvi/serve/protocol.go` | ErrClosed means the target workbench worker or subsystem has been closed and will not accept further work. |
 | `E_CONTINUE_LIMIT` | `ErrContinueLimit` | `manvi/serve/managed_continue.go` | ErrContinueLimit means the run took all the turns it was prepared for, or its saved output has no room left for the claim. Not retryable. |
 | `E_CONTINUE_PENDING` | `ErrContinuePending` | `manvi/serve/managed_continue.go` | ErrContinuePending means the wait for the delivery's outcome ran out before it was known. Retrying with the same request id returns it. |
 | `E_CONTINUE_RATE` | `ErrContinueRate` | `manvi/serve/managed_continue.go` | ErrContinueRate means follow-ups came faster than one per continueMinInterval. Retryable. |
@@ -898,13 +900,19 @@ Every failed response sets `"ok": false` and returns an `Error` object (`{code, 
 | `E_HARNESS_NOT_FOUND` | `ErrHarnessNotFound` | `manvi/serve/harness.go` | ErrHarnessNotFound means no spec has that name in the place named. |
 | `E_HARNESS_REFUSED` | `ErrHarnessRefused` | `manvi/serve/harness.go` | ErrHarnessRefused means the spec was found or supplied and is refused: it carries a field a spec may not carry, or fails validation. The message lists every problem. |
 | `E_INTERNAL` | `ErrInternal` | `manvi/serve/protocol.go` | ErrInternal is a defect in the harness rather than in the request. |
+| `E_NOT_FOUND` | `ErrNotFound` | `manvi/serve/protocol.go` | ErrNotFound means the requested workbench record or resource does not exist. |
 | `E_NOT_SERVED` | `ErrNotServed` | `manvi/serve/protocol.go` | ErrNotServed is a model the server answered about and does not serve. Distinct from ErrUnreachable because the remedies differ: one is a process to start, the other a model to pull or a name to correct. |
 | `E_PROVIDER_AUTH` | `ErrProviderAuth` | `manvi/serve/assist.go` | ErrProviderAuth answers an assist call the model provider refused because it rejected the credential itself (Anthropic: HTTP 401, a wrong, revoked or disabled key). It is not retryable: the same key fails the same way until it is replaced. A host branches on the code, never on the message, which stays the runner's redacted provider text. |
+| `E_REQUEST_CONFLICT` | `ErrRequestConflict` | `manvi/serve/protocol.go` | ErrRequestConflict means an idempotency key or request_id was reused with conflicting parameters. |
+| `E_REVISION_CONFLICT` | `ErrRevisionConflict` | `manvi/serve/protocol.go` | ErrRevisionConflict means the target record's revision changed since the caller read it (optimistic concurrency conflict). |
 | `E_RUN_ENDED` | `ErrRunEnded` | `manvi/serve/managed_continue.go` | ErrRunEnded means the run no longer takes follow-ups: it ended, was stopped, or this host does not own it. |
 | `E_SIGNATURE_INVALID` | `ErrSignatureInvalid` | `manvi/serve/protocol.go` | ErrSignatureInvalid means cryptographic verification (such as an org policy bundle Ed25519 signature or SHA-256 digest) failed. Never retryable with the same bytes; enforcement fails closed. |
+| `E_STORE_ERROR` | `ErrStoreError` | `manvi/serve/protocol.go` | ErrStoreError means a backing profile store read or write failed. |
 | `E_TOO_LARGE` | `ErrTooLarge` | `manvi/serve/protocol.go` | ErrTooLarge is a request line past the wire cap. The session survives it; the remedy is a smaller request — fewer messages, or compaction. |
 | `E_TURN_IN_FLIGHT` | `ErrTurnInFlight` | `manvi/serve/managed_continue.go` | ErrTurnInFlight means a turn is running, or the run is not between turns. Retryable once the status read says parked. |
+| `E_UNAVAILABLE` | `ErrUnavailable` | `manvi/serve/protocol.go` | ErrUnavailable means a required workbench resource or backing service is transiently unavailable. Retryable. |
 | `E_UNREACHABLE` | `ErrUnreachable` | `manvi/serve/protocol.go` | ErrUnreachable is a server the harness could not reach. |
+| `E_UNREADABLE_REMAINDER` | `ErrUnreadableRemainder` | `manvi/serve/protocol.go` | ErrUnreadableRemainder means a paged workbench listing could not read the remaining records needed to complete the operation. |
 <!-- END GENERATED: error-codes -->
 
 ---
