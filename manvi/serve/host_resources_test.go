@@ -16,6 +16,15 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/codingagent"
 )
 
+// newSyntheticHostResourceSteward builds a steward that classifies the samples
+// a test hands to Observe, on every platform. NewHostResourceSteward leaves the
+// steward inactive where there are no platform sensors (Windows), and an
+// inactive steward never gates admission whatever it observes, so a test that
+// drives the governor with synthetic samples must not depend on the host OS.
+func newSyntheticHostResourceSteward(cfg HostResourceConfig) *HostResourceSteward {
+	return newHostResourceSteward(cfg, true)
+}
+
 func newTestManagedRunnerForSteward(factory ManagedFactory, steward *HostResourceSteward) (*store.Client, *ManagedRunner) {
 	client := &store.Client{}
 	runner := &ManagedRunner{
@@ -143,7 +152,7 @@ func TestHostResourceParsersLinuxAndDarwin(t *testing.T) {
 }
 
 func TestHostResourceHysteresisTransitions(t *testing.T) {
-	steward := NewHostResourceSteward(HostResourceConfig{SkipInitialSample: true})
+	steward := newSyntheticHostResourceSteward(HostResourceConfig{SkipInitialSample: true})
 
 	// 2 elevated samples must NOT enter elevated yet (3-sample enter hysteresis).
 	for i := range 2 {
@@ -199,7 +208,7 @@ func TestHostResourceHysteresisTransitions(t *testing.T) {
 }
 
 func TestHostResourceMissingSensorFailClosed(t *testing.T) {
-	steward := NewHostResourceSteward(HostResourceConfig{SkipInitialSample: true})
+	steward := newSyntheticHostResourceSteward(HostResourceConfig{SkipInitialSample: true})
 
 	// One unreadable memory sensor (nil pointer, not zero) must fail closed immediately.
 	broken := calmSample()
@@ -240,7 +249,7 @@ func TestHostResourceMissingSensorFailClosed(t *testing.T) {
 // right after a reading that was already elevated, is severe. Recovery still
 // takes ExitSamples consecutive complete samples, and a miss resets that run.
 func TestHostResourceTransientSensorMissIsElevatedThenSevere(t *testing.T) {
-	steward := NewHostResourceSteward(HostResourceConfig{SkipInitialSample: true})
+	steward := newSyntheticHostResourceSteward(HostResourceConfig{SkipInitialSample: true})
 	miss := func() HostResourceSample {
 		s := calmSample()
 		s.MemAvailMiB = nil
@@ -328,7 +337,7 @@ func TestHostResourceTransientSensorMissIsElevatedThenSevere(t *testing.T) {
 }
 
 func TestHostResourceHelloAndInlineOps(t *testing.T) {
-	steward := NewHostResourceSteward(HostResourceConfig{SkipInitialSample: true})
+	steward := newSyntheticHostResourceSteward(HostResourceConfig{SkipInitialSample: true})
 	steward.Observe(calmSample())
 	client, managed := newTestManagedRunnerForSteward(func(context.Context, codingagent.Options) (ManagedSession, error) {
 		return nil, errors.New("unused")
@@ -427,7 +436,7 @@ func TestHostResourceInlineDispatchLatency(t *testing.T) {
 }
 
 func TestHostResourceElevatedDirectivesInSupervisorManagedAndMavi(t *testing.T) {
-	steward := NewHostResourceSteward(HostResourceConfig{SkipInitialSample: true})
+	steward := newSyntheticHostResourceSteward(HostResourceConfig{SkipInitialSample: true})
 	steward.Observe(calmSample())
 
 	// 1. Direct SupervisorTelemetry check: elevated pressure must NOT cancel the turn.
@@ -503,7 +512,7 @@ func TestHostResourceElevatedDirectivesInSupervisorManagedAndMavi(t *testing.T) 
 }
 
 func TestHostResourceSevereGatesManagedPrepareAndMaviStartUntilRecovery(t *testing.T) {
-	steward := NewHostResourceSteward(HostResourceConfig{SkipInitialSample: true})
+	steward := newSyntheticHostResourceSteward(HostResourceConfig{SkipInitialSample: true})
 	factoryCalls := 0
 	client, runner := newTestManagedRunnerForSteward(func(context.Context, codingagent.Options) (ManagedSession, error) {
 		factoryCalls++
