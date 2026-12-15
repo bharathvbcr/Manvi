@@ -191,6 +191,7 @@ func TestAdvToolResolverSweepRatchet(t *testing.T) {
 		"serve/verify_checks.go":          "LookPath of the configured VerifierBinary",
 		"anthropicaccount/cli.go":         "lookPath injection for exec, the one implementation behind manvi account and cmd/anthropic-account",
 		"internal/contract/env.go":        "comment",
+		"sandbox/container_runner.go":     "resolveOCIExecutable looks up only fixed OCI runtime CLI names (docker, podman, container) and rejects path separators, ErrDot, and non-absolute paths",
 		"sandbox/netns_bridge.go":         "python3 for the in-namespace forwarder: the fixed absolute /usr/bin/python3 is preferred and LookPath is only the fallback when it is absent",
 		"ui/tui/trustedtool.go":           "hardened LookPath over absolute non-CWD/non-workspace PATH entries for audited clipboard tools and external $VISUAL/$EDITOR",
 	}

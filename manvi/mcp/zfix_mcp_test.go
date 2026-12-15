@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
+	"github.com/bharathvbcr/Manvi/manvi/sandbox"
 )
 
 // A hostile MCP server, built once for this package's tests and driven by argv
@@ -251,12 +252,20 @@ func stubConfig(t *testing.T, name, mode, aux string) ServerConfig {
 
 // isolateTrust points the authorization list at an empty file location outside
 // any repository, so a test's verdict does not depend on what the developer
-// running it happens to have authorized.
+// running it happens to have authorized. It also installs a passthrough
+// wrapSandboxExec hook because these trust-store tests compile their stub
+// binary into os.TempDir() and write marker files outside WorktreeRoot; OS
+// sandbox wrapping is verified directly in sandbox_test.go.
 func isolateTrust(t *testing.T) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "mcp-trust.json")
 	t.Setenv(TrustFileEnv, path)
 	t.Setenv(TrustListEnv, "")
+	oldWrap := wrapSandboxExec
+	wrapSandboxExec = func(_ context.Context, _ sandbox.WorkspaceSpec, argv []string) (*sandbox.WrappedCommand, error) {
+		return &sandbox.WrappedCommand{Argv: argv}, nil
+	}
+	t.Cleanup(func() { wrapSandboxExec = oldWrap })
 	return path
 }
 

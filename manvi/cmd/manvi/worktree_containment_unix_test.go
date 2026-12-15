@@ -20,6 +20,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/mcp"
+	"github.com/bharathvbcr/Manvi/manvi/sandbox"
 )
 
 const wtMCPStubSource = `package main
@@ -111,11 +112,16 @@ func TestWorktreeChildMCPRunsAtWorktreeRootAndClosesOnExit(t *testing.T) {
 	if err := os.MkdirAll(mcpDir, 0o750); err != nil {
 		t.Fatal(err)
 	}
+	wtSandbox := &sandbox.IsolationPolicy{
+		Posture: sandbox.PostureNative,
+		Egress:  sandbox.EgressPolicy{Mode: sandbox.EgressOpen},
+	}
 	mcpJSON, err := json.Marshal(map[string]any{
 		"mcpServers": map[string]any{
 			"wtprobe": map[string]any{
 				"command": stubBin,
 				"args":    []string{pidFile},
+				"sandbox": wtSandbox,
 			},
 		},
 	})
@@ -136,6 +142,7 @@ func TestWorktreeChildMCPRunsAtWorktreeRootAndClosesOnExit(t *testing.T) {
 				Name:    "wtprobe",
 				Command: stubBin,
 				Args:    []string{pidFile},
+				Sandbox: wtSandbox,
 			}),
 			Name: "wtprobe",
 		}},

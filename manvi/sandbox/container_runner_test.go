@@ -305,6 +305,15 @@ func TestReadOnlyAndWritableRootsInSeatbeltAndBwrap(t *testing.T) {
 	ws := t.TempDir()
 	extra := t.TempDir()
 
+	wsQ, err := sbplString(ws)
+	if err != nil {
+		t.Fatalf("sbplString(ws): %v", err)
+	}
+	extraQ, err := sbplString(extra)
+	if err != nil {
+		t.Fatalf("sbplString(extra): %v", err)
+	}
+
 	// ReadOnly Seatbelt profile must not allow writes to WorktreeRoot.
 	roProfile, err := BuildSeatbeltProfile(WorkspaceSpec{
 		WorktreeRoot: ws,
@@ -314,7 +323,7 @@ func TestReadOnlyAndWritableRootsInSeatbeltAndBwrap(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildSeatbeltProfile(ReadOnly): %v", err)
 	}
-	if strings.Contains(roProfile, "(subpath \""+ws+"\")") {
+	if strings.Contains(roProfile, "(subpath "+wsQ+")") {
 		t.Errorf("read-only seatbelt profile should not allow writes to worktree %q", ws)
 	}
 
@@ -327,8 +336,8 @@ func TestReadOnlyAndWritableRootsInSeatbeltAndBwrap(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildSeatbeltProfile(WritableRoots): %v", err)
 	}
-	if !strings.Contains(rwProfile, ws) || !strings.Contains(rwProfile, extra) {
-		t.Errorf("workspace-write seatbelt profile missing worktree or extra writable root")
+	if !strings.Contains(rwProfile, wsQ) || !strings.Contains(rwProfile, extraQ) {
+		t.Errorf("workspace-write seatbelt profile missing worktree %s or extra writable root %s", wsQ, extraQ)
 	}
 
 	// ReadOnly bwrap args must not --bind WorktreeRoot.

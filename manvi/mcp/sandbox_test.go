@@ -354,3 +354,42 @@ func TestMCPOuterContainerSkipsNestedSandboxing(t *testing.T) {
 	}
 	_ = c.Close()
 }
+
+func TestResolveMCPIsolationPolicyByOS(t *testing.T) {
+	wsCfg := ServerConfig{Name: "ws", Command: "node", Origin: OriginWorkspace}
+
+	// Linux and macOS default workspace MCP servers to PostureContained + EgressDenyAll.
+	for _, goos := range []string{"linux", "darwin"} {
+		pol, enforce, err := resolveMCPIsolationPolicyForOS(wsCfg, false, goos)
+		if err != nil {
+			t.Fatalf("resolveMCPIsolationPolicyForOS(%s): %v", goos, err)
+		}
+		if !enforce || pol.Posture != sandbox.PostureContained || pol.Egress.Mode != sandbox.EgressDenyAll {
+			t.Errorf("%s default workspace policy = (%+v, enforce=%v), want PostureContained + EgressDenyAll + enforce=true", goos, pol, enforce)
+		}
+	}
+
+	// Windows has no Tier 1 OS containment, so implicit workspace default stays native.
+	pol, enforce, err := resolveMCPIsolationPolicyForOS(wsCfg, false, "windows")
+	if err != nil {
+		t.Fatalf("resolveMCPIsolationPolicyForOS(windows): %v", err)
+	}
+	if enforce || pol.Posture != sandbox.PostureNative {
+		t.Errorf("windows default workspace policy = (%+v, enforce=%v), want PostureNative + enforce=false", pol, enforce)
+	}
+
+	// Explicit Sandbox policies on Windows still enforce (fail closed for contained, route for container).
+	explicitContained := wsCfg
+	explicitContained.Sandbox = &sandbox.IsolationPolicy{Posture: sandbox.PostureContained}
+	pol, enforce, err = resolveMCPIsolationPolicyForOS(explicitContained, false, "windows")
+	if err != nil || !enforce || pol.Posture != sandbox.PostureContained {
+		t.Errorf("windows explicit contained = (%+v, enforce=%v, err=%v), want PostureContained + enforce=true", pol, enforce, err)
+	}
+
+	explicitContainer := wsCfg
+	explicitContainer.Sandbox = &sandbox.IsolationPolicy{Posture: sandbox.PostureContainer}
+	pol, enforce, err = resolveMCPIsolationPolicyForOS(explicitContainer, false, "windows")
+	if err != nil || !enforce || pol.Posture != sandbox.PostureContainer {
+		t.Errorf("windows explicit container = (%+v, enforce=%v, err=%v), want PostureContainer + enforce=true", pol, enforce, err)
+	}
+}

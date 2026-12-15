@@ -352,6 +352,10 @@ var (
 // resolveMCPIsolationPolicy determines the effective sandbox policy for an MCP
 // server launch and whether a local sandbox wrapper should be applied.
 func resolveMCPIsolationPolicy(cfg ServerConfig, inOuterContainer bool) (sandbox.IsolationPolicy, bool, error) {
+	return resolveMCPIsolationPolicyForOS(cfg, inOuterContainer, runtime.GOOS)
+}
+
+func resolveMCPIsolationPolicyForOS(cfg ServerConfig, inOuterContainer bool, goos string) (sandbox.IsolationPolicy, bool, error) {
 	if cfg.Sandbox != nil {
 		p := *cfg.Sandbox
 		if p.Posture == "" {
@@ -377,12 +381,28 @@ func resolveMCPIsolationPolicy(cfg ServerConfig, inOuterContainer bool) (sandbox
 		return p, p.Posture != sandbox.PostureNative, nil
 	}
 	if cfg.Origin == OriginWorkspace {
-		posture := sandbox.PostureContained
 		if inOuterContainer {
-			posture = sandbox.PostureContainer
+			return sandbox.IsolationPolicy{
+				Posture: sandbox.PostureContainer,
+				Egress: sandbox.EgressPolicy{
+					Mode:       sandbox.EgressDenyAll,
+					DenyRawIPs: true,
+				},
+			}, true, nil
+		}
+		// Windows has no Tier 1 OS sandbox (WrapExecCommand returns ErrUnsupportedOS).
+		// Match effectiveExecContainmentForOS by leaving implicit workspace defaults
+		// uncontained on Windows while keeping explicit cfg.Sandbox policies fail-closed.
+		if goos == "windows" {
+			return sandbox.IsolationPolicy{
+				Posture: sandbox.PostureNative,
+				Egress: sandbox.EgressPolicy{
+					Mode: sandbox.EgressOpen,
+				},
+			}, false, nil
 		}
 		return sandbox.IsolationPolicy{
-			Posture: posture,
+			Posture: sandbox.PostureContained,
 			Egress: sandbox.EgressPolicy{
 				Mode:       sandbox.EgressDenyAll,
 				DenyRawIPs: true,

@@ -101,9 +101,26 @@ type ContainerRuntimeProbe struct {
 	Detail    string               `json:"detail"`
 }
 
+// resolveOCIExecutable resolves a fixed OCI runtime CLI name (docker, podman,
+// container) via PATH while rejecting path separators, ErrDot, and any
+// non-absolute result so an agent-writable working directory cannot hijack it.
+func resolveOCIExecutable(binary string) (string, error) {
+	if binary == "" || strings.ContainsAny(binary, "/\\") {
+		return "", fmt.Errorf("sandbox: invalid OCI runtime binary name %q", binary)
+	}
+	resolved, err := exec.LookPath(binary)
+	if err != nil {
+		return "", err
+	}
+	if !filepath.IsAbs(resolved) {
+		return "", fmt.Errorf("sandbox: refusing relative OCI runtime path %q", resolved)
+	}
+	return resolved, nil
+}
+
 // containerExecRunner executes bounded CLI probes. Replaced only in tests.
 var containerExecRunner = func(ctx context.Context, binary string, args []string) (stdout, stderr string, err error) {
-	resolved, lookErr := exec.LookPath(binary)
+	resolved, lookErr := resolveOCIExecutable(binary)
 	if lookErr != nil {
 		return "", "", lookErr
 	}
