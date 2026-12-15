@@ -1,0 +1,8 @@
+{
+  "kind": "changed",
+  "consumers": [
+    "serve",
+    "waylode"
+  ],
+  "summary": "The serve host resource steward no longer treats every missing sensor reading as severe. A sample with a sensor missing (timeout, exec error or parse failure, for any sensor) is at once at least `elevated` (never `clear`), with `sensor_unavailable: <name> (k/3)` in `reasons` and the sensor in `missing_sensors`, and it resets the 5-sample exit run. It is `severe` (`pause_new_launches`, retryable `E_BUSY`) only when that sensor has been missing for 3 consecutive samples, has never been read since the steward started, or its last successful reading was already elevated or severe. Recovery from severe still takes 5 consecutive complete samples below severe, and an OS without sensors still leaves the steward inactive."
+}
