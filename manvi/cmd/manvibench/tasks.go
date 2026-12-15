@@ -10,15 +10,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
 )
-
-var pinnedCommitRe = regexp.MustCompile(`^[0-9a-fA-F]{7,40}$`)
 
 // RepoSpec pins a public git repository by URL and commit SHA for reproducible
 // benchmark episodes.
@@ -227,11 +224,6 @@ func loadOneTask(dir string) (Task, error) {
 	}
 	if meta.Timeout <= 0 {
 		meta.Timeout = 120
-	}
-	if meta.Repo != nil && strings.TrimSpace(meta.Repo.Commit) != "" {
-		if !pinnedCommitRe.MatchString(strings.TrimSpace(meta.Repo.Commit)) {
-			return Task{}, fmt.Errorf("task %s has unpinned repo.commit %q: must be a 7-40 hex commit SHA", meta.Name, meta.Repo.Commit)
-		}
 	}
 
 	var instruction string

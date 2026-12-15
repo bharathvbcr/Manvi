@@ -33,7 +33,7 @@ DevMap lift evaluation is now unified inside `bharathvbcr/Manvi`'s `manvibench` 
 
 - **Single multi-provider CLI:** `--devmap-mode=off|on`, `--devmap-bin`, and `--devmap-sha256` work across all supported Manvi providers (`anthropic`, `gemini`, `xai`, `local`, `labs`, `bedrock`).
 - **OS containment preserved:** `ContainmentProvesItself` runs before both arms on Linux (`bwrap`) and macOS (`sandbox-exec`). Control arms (`--devmap-mode=off`) strip `.devmap/`, `.devcouncil/`, `.mcp.json`, `AGENTS.md`, `CLAUDE.md`, and deny host `devmap` binaries.
-- **Multi-language external repo fixtures with pinned commits:** `bench/tasks-devmap/` defines external Go (`ext-go-semver`, pinned commit `1f3615472a76f40743f093c4223a29c1c05f37e2`) and Python (`ext-py-urlnorm`, pinned commit `72472289b03f6763858486258360623338411f21`) fixtures.
+- **Multi-language in-tree fixtures:** `bench/tasks-devmap/` holds a Go fixture (`ext-go-semver`) and a Python fixture (`ext-py-urlnorm`). Both are small modules written in this repository for the benchmark; they are not copies of an upstream repository, so they carry no upstream URL or commit. (An earlier draft named `Masterminds/semver` and `urllib3/urllib3` commits for them; GitHub reports neither commit exists in those repositories, so the claim was removed.)
 - **Hidden + repository regression grading:** `python3 -m mh.bench verify` executes both hidden tests and `regression_commands` under OS containment and fails the episode whenever either suite fails.
 - **Statistical lift & noise-floor gate:** `bench/compare.py` computes paired per-repeat bootstrapped ratios for `wall_s`, total tokens, cost (when present), and pass rate, and enforces an identical-repeat noise-floor gate (`--fail-on-noise-floor`) that refuses zero-variance or sub-noise-floor lift claims.
 
@@ -44,7 +44,7 @@ DevMap lift evaluation is now unified inside `bharathvbcr/Manvi`'s `manvibench` 
 go -C manvi run ./cmd/manvibench \
   --tasks-dir bench/tasks-devmap \
   --provider anthropic \
-  --model claude-sonnet-4-6 \
+  --model <model> \
   --config devmap-off \
   --devmap-mode off \
   --repeat 5 \
@@ -55,7 +55,7 @@ DEVMAP_SHA=$(shasum -a 256 /path/to/devmap | awk '{print $1}')
 go -C manvi run ./cmd/manvibench \
   --tasks-dir bench/tasks-devmap \
   --provider anthropic \
-  --model claude-sonnet-4-6 \
+  --model <model> \
   --config devmap-on \
   --devmap-mode on \
   --devmap-bin /path/to/devmap \
@@ -67,16 +67,16 @@ go -C manvi run ./cmd/manvibench \
 python3 bench/compare.py --tag devmap-lift-v1 --fail-on-noise-floor --json-out bench/results/devmap-lift-v1.json
 ```
 
-## 5. Versioned study artifacts
+## 5. Pipeline fixtures
 
-Sanitized, schema-verified `manvibench` parity outputs (`summary.json`, per-episode summaries, and `compare.py` output) are committed under `bench/studies/devmap-agent-lift/`:
+Two replay-provider `manvibench` cells and their `bench/compare.py` output are committed as pipeline fixtures under `bench/testdata/devmap-agent-lift-pipeline/`:
 
-- `bench/studies/devmap-agent-lift/replay-devmap-parity__devmap-off__parity-v1/summary.json`
-- `bench/studies/devmap-agent-lift/replay-devmap-parity__devmap-on__parity-v1/summary.json`
-- `bench/studies/devmap-agent-lift/comparison.json`
+- `bench/testdata/devmap-agent-lift-pipeline/replay-devmap-parity__devmap-off__parity-v1/summary.json`
+- `bench/testdata/devmap-agent-lift-pipeline/replay-devmap-parity__devmap-on__parity-v1/summary.json`
+- `bench/testdata/devmap-agent-lift-pipeline/comparison.json`
 
-These committed artifacts verify the end-to-end `manvibench` -> `mh.bench verify` (hidden + regression) -> `bench/compare.py` pipeline (including `wall_s`, token, cost, pass-rate ratios, and the identical-repeat noise-floor gate) without leaking host paths, secrets, or API keys.
+They come from scripted replay episodes, not from a live model, so they are not a study result and say nothing about DevMap lift. They show only that the `manvibench` -> `mh.bench verify` (hidden + regression) -> `bench/compare.py` pipeline produces the expected fields (`wall_s`, token, cost and pass-rate ratios, and the identical-repeat noise-floor gate) without host paths, secrets or API keys.
 
-## 6. Deprecation of legacy harness
+## 6. Status of the legacy harness
 
-With parity verified inside `manvibench`, `bharathvbcr/DevCouncil: benchmarks/agenttokens/` is marked **deprecated**; `benchmarks/agenttokens/PREREG.md` remains preserved as the historical record of the `cl-main` refutation.
+`bharathvbcr/DevCouncil: benchmarks/agenttokens/` is **not deprecated** by this change. It is to be marked deprecated only once DevCouncil #551 merges; until then it remains the harness of record, and `benchmarks/agenttokens/PREREG.md` remains the record of the `cl-main` refutation.

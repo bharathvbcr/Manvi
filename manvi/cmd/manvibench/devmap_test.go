@@ -116,8 +116,10 @@ func TestLoadExternalMultiLanguageFixturesAndRejectUnpinned(t *testing.T) {
 	}
 	langs := map[string]bool{}
 	for _, task := range tasks {
-		if task.Meta.Repo == nil || task.Meta.Repo.Commit == "" {
-			t.Errorf("task %s missing pinned repo.commit", task.Meta.Name)
+		// These fixtures are in-tree code written for the benchmark, not
+		// copies of an upstream commit, so they must not claim a repo.
+		if task.Meta.Repo != nil {
+			t.Errorf("task %s claims an upstream repo %+v; tasks-devmap fixtures are in-tree", task.Meta.Name, task.Meta.Repo)
 		}
 		if len(task.Meta.RegressionCommands) == 0 {
 			t.Errorf("task %s missing regression_commands", task.Meta.Name)
@@ -128,7 +130,8 @@ func TestLoadExternalMultiLanguageFixturesAndRejectUnpinned(t *testing.T) {
 		t.Errorf("expected both go and python fixtures, got languages=%v", langs)
 	}
 
-	// Unpinned commit SHA must be rejected.
+	// A tasks-directory task that declares a repo (pinned or not) is refused:
+	// repository tasks load only from --manifest.
 	badDir := t.TempDir()
 	badTask := filepath.Join(badDir, "bad-unpinned")
 	if err := os.MkdirAll(filepath.Join(badTask, "setup"), 0o755); err != nil {
@@ -137,7 +140,7 @@ func TestLoadExternalMultiLanguageFixturesAndRejectUnpinned(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(badTask, "TASK.md"), []byte("task"), 0o644)
 	_ = os.WriteFile(filepath.Join(badTask, "task.json"), []byte(`{"name":"bad-unpinned","kind":"python","hidden":"h.py","repo":{"url":"https://example.com/r","commit":"main"}}`), 0o644)
 	if _, err := LoadTasks(badDir, nil); err == nil {
-		t.Fatal("expected unpinned repo.commit='main' to be rejected")
+		t.Fatal("expected a tasks-directory task declaring repo.commit='main' to be rejected")
 	}
 }
 

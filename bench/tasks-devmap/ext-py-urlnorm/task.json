@@ -2,15 +2,14 @@
   "name": "ext-py-urlnorm",
   "kind": "python",
   "language": "python",
-  "repo": {
-    "url": "https://github.com/urllib3/urllib3",
-    "commit": "72472289b03f6763858486258360623338411f21",
-    "language": "python",
-    "license": "MIT"
-  },
   "hidden": "hidden_test.py",
-  "protect": ["tests/test_parse.py", "tests/test_normalize.py"],
-  "regression_commands": ["python3 -m unittest discover -s tests"],
+  "protect": [
+    "tests/test_parse.py",
+    "tests/test_normalize.py"
+  ],
+  "regression_commands": [
+    "python3 -m unittest discover -s tests"
+  ],
   "timeout": 45,
   "blurb": "strip default HTTP/HTTPS ports and collapse RFC 3986 dot segments in URL normalization"
 }
