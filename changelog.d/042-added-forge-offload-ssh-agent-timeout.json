@@ -1,0 +1,9 @@
+{
+  "kind": "added",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "Forge offload gains two settings. `MANVI_FORGE_OFFLOAD_SSH_AGENT=1`, a second opt-in beside `MANVI_FORGE_OFFLOAD=1`, forwards a validated `SSH_AUTH_SOCK` (absolute, outside the repository, a Unix socket owned by the current user) to forge-route only; with `MANVI_FORGE_OFFLOAD=1` alone the forge-route environment is unchanged. `MANVI_FORGE_OFFLOAD_TIMEOUT` sets the deadline for offloaded commands only (default 45m, capped at 4h); a set value that is not a positive duration makes the offloaded command fail with an error instead of falling back. Commands run locally keep the 5-minute limit.",
+  "pr": 473
+}
