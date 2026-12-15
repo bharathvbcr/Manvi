@@ -51,6 +51,11 @@ type Options struct {
 	// runnable local server via local.Scan and capability probing.
 	Model   string
 	BaseURL string
+	// OnChildPGID, when set, is invoked when a managed worker spawns (active=true)
+	// or reaps (active=false) a child command process group (such as
+	// devcouncil_exec_command) so the host can register/unregister that PGID
+	// with memguard alongside the worker's own PGID.
+	OnChildPGID func(pgid int, active bool)
 }
 
 // McpEnvVar is a single environment variable passed to an explicit ACP MCP server.

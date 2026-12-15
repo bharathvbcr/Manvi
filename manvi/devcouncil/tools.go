@@ -89,8 +89,14 @@ type Deps struct {
 	// active, execCommand and runVerifyCommand acquire PID-bound leases outside
 	// containedShellArgv and stop prepending WAYLODE_LEASE_BIN to child PATH.
 	LeaseBrokerSock string
-	Store           *store.Client
-	Gate            *gate.Gate
+	// PressureSnapshot supplies the current host pressure snapshot derived from
+	// Manvi's HostResourceSteward and MemguardClient. When non-nil,
+	// tryForgeOffload serializes it into FORGE_ROUTE_PRESSURE_STATE for
+	// forge-route, and local execution in exec_tools.go clamps build parallelism
+	// during elevated or severe pressure.
+	PressureSnapshot func() (PressureSnapshot, bool)
+	Store            *store.Client
+	Gate             *gate.Gate
 	// Root is the repository the tools read and write inside.
 	Root string
 	// LeaseTTL is how long a checkout lasts before it must be renewed.

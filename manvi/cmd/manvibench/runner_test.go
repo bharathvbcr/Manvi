@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -32,6 +33,9 @@ func TestLoadAll19Tasks(t *testing.T) {
 }
 
 func TestEndToEndManvibenchBinsearchAndComparePy(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the hidden-test checker (bench/mh/rpc.py) talks to its worker over socket.socketpair(AF_UNIX) and hands descriptors over with pass_fds, neither of which CPython offers on Windows")
+	}
 	benchRoot := repoBenchRoot(t)
 	tmp := t.TempDir()
 	resultsDir := filepath.Join(tmp, "results")
@@ -845,6 +849,9 @@ func TestReplayDirEndToEndAndValidation(t *testing.T) {
 	}
 
 	// End-to-end: committed replay cassettes pass hidden-test verification and stamp replay protocol.
+	if runtime.GOOS == "windows" {
+		t.Skip("the validation cases above ran; the end-to-end half needs the hidden-test checker (bench/mh/rpc.py), which uses socket.socketpair(AF_UNIX) and pass_fds, neither of which CPython offers on Windows")
+	}
 	var outBuf, notesBuf bytes.Buffer
 	res, err := Run(context.Background(), RunnerConfig{
 		BenchRoot:        benchRoot,

@@ -471,7 +471,7 @@ func TestPreflightStreamAcceptsByteCapExhaustion(t *testing.T) {
 		t.Fatalf("byte-cap preamble was rejected: %v", failure)
 	}
 	defer func() { _ = accepted.Body.Close() }()
-	got, err := io.ReadAll(accepted.Body)
+	got, err := io.ReadAll(io.LimitReader(accepted.Body, int64(len(padding))+1<<20))
 	if err != nil || string(got) != padding {
 		t.Fatalf("replayed len=%d err=%v, want exact %d bytes", len(got), err, len(padding))
 	}
@@ -497,7 +497,7 @@ func TestPreflightStreamAcceptsFrameCapExhaustion(t *testing.T) {
 		t.Fatalf("frame-cap preamble was rejected: %v", failure)
 	}
 	defer func() { _ = accepted.Body.Close() }()
-	got, err := io.ReadAll(accepted.Body)
+	got, err := io.ReadAll(io.LimitReader(accepted.Body, int64(len(preamble)+len(tail))+1<<20))
 	if err != nil || string(got) != preamble+tail {
 		t.Fatalf("replayed=%q err=%v, want full stream", got, err)
 	}
@@ -552,7 +552,7 @@ func TestPreflightLateTimerDoesNotCloseAcceptedBody(t *testing.T) {
 				t.Fatal("late preflight timer callback closed an accepted body")
 			}
 
-			got, err := io.ReadAll(accepted.Body)
+			got, err := io.ReadAll(io.LimitReader(accepted.Body, int64(len(payload))+1<<20))
 			if err != nil || string(got) != payload {
 				t.Fatalf("body=%q err=%v, want intact accepted body", got, err)
 			}

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -163,7 +164,7 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 		defer func() { _ = wrapped.Close() }()
 
 		start = time.Now()
-		outText, exitCode, timedOut, runErr = runArgvWithEnv(cmdCtx, r.deps.Root, wrapped.Argv, sanitizedEnvFor(r.deps.Root, leaseAcquired), wrapped.ExtraFiles...)
+		outText, exitCode, timedOut, runErr = runArgvWithEnv(cmdCtx, r.deps.Root, wrapped.Argv, r.localEnvOnlyFor(r.deps.Root, leaseAcquired), wrapped.ExtraFiles...)
 	}
 	elapsed := time.Since(start)
 
@@ -256,6 +257,116 @@ func runArgvWithEnv(ctx context.Context, dir string, argv, env []string, extraFi
 		return output, 0, false, res.err
 	}
 	return output, res.exitCode, false, nil
+}
+
+// localExecEnv is the environment a local agent command or verification
+// command runs under: sanitizedEnv, with build parallelism capped while the
+// host pressure snapshot says the host is elevated or severe (or memguard
+// reports warning pressure or hot swap). note says what was capped, and is ""
+// when nothing was. GOMAXPROCS is never set: it would change the runtime of the
+// very tests being run.
+func (r *Registry) localExecEnv(dir string) (env []string, note string) {
+	return r.localExecEnvFor(dir, macLeaseBrokerEnvActive())
+}
+
+func (r *Registry) localExecEnvFor(dir string, hostBrokerActive bool) (env []string, note string) {
+	env = sanitizedEnvFor(dir, hostBrokerActive)
+	if r == nil || r.deps.PressureSnapshot == nil {
+		return env, ""
+	}
+	snap, ok := r.deps.PressureSnapshot()
+	if !ok {
+		return env, ""
+	}
+	tier := strings.ToLower(strings.TrimSpace(snap.Tier))
+	if tier != "elevated" && tier != "severe" && snap.PressureLevel < 2 && !snap.SwapHot {
+		return env, ""
+	}
+	limit := snap.RecommendedMaxParallel
+	if limit <= 0 {
+		limit = 1
+	}
+	env, changed := clampBuildParallelism(env, limit)
+	if len(changed) == 0 {
+		return env, ""
+	}
+	return env, fmt.Sprintf("host pressure (tier %s, memory pressure level %d) capped build parallelism at %d: %s",
+		cmpOr(tier, "unknown"), snap.PressureLevel, limit, strings.Join(changed, ", "))
+}
+
+// localEnvOnly is localExecEnv for a caller with nowhere to put the note.
+func (r *Registry) localEnvOnly(dir string) []string {
+	return r.localEnvOnlyFor(dir, macLeaseBrokerEnvActive())
+}
+
+func (r *Registry) localEnvOnlyFor(dir string, hostBrokerActive bool) []string {
+	env, _ := r.localExecEnvFor(dir, hostBrokerActive)
+	return env
+}
+
+func cmpOr(s, fallback string) string {
+	if s == "" {
+		return fallback
+	}
+	return s
+}
+
+// clampBuildParallelism caps cargo, go and make parallelism in env at limit
+// and returns what it changed. It only ever lowers: CARGO_BUILD_JOBS and a -p
+// in GOFLAGS that are already at or below limit are kept, a higher (or
+// unparseable) value is replaced, and MAKEFLAGS is set only when env has none,
+// since its syntax is make's own and a value an operator chose is not
+// rewritten.
+func clampBuildParallelism(env []string, limit int) ([]string, []string) {
+	n := strconv.Itoa(limit)
+	var changed []string
+	lookup := func(name string) (int, string, bool) {
+		for i := len(env) - 1; i >= 0; i-- {
+			if k, v, ok := strings.Cut(env[i], "="); ok && k == name {
+				return i, v, true
+			}
+		}
+		return -1, "", false
+	}
+	set := func(idx int, name, value string) {
+		if idx >= 0 {
+			env[idx] = name + "=" + value
+		} else {
+			env = append(env, name+"="+value)
+		}
+		changed = append(changed, name+"="+value)
+	}
+
+	if idx, v, ok := lookup("CARGO_BUILD_JOBS"); !ok {
+		set(-1, "CARGO_BUILD_JOBS", n)
+	} else if cur, err := strconv.Atoi(strings.TrimSpace(v)); err != nil || cur <= 0 || cur > limit {
+		set(idx, "CARGO_BUILD_JOBS", n)
+	}
+
+	idx, goflags, _ := lookup("GOFLAGS")
+	fields := strings.Fields(goflags)
+	pAt := -1
+	for i, f := range fields {
+		if strings.HasPrefix(f, "-p=") || strings.HasPrefix(f, "--p=") {
+			pAt = i
+		}
+	}
+	switch {
+	case pAt < 0:
+		fields = append(fields, "-p="+n)
+		set(idx, "GOFLAGS", strings.Join(fields, " "))
+	default:
+		_, v, _ := strings.Cut(fields[pAt], "=")
+		if cur, err := strconv.Atoi(v); err != nil || cur <= 0 || cur > limit {
+			fields[pAt] = "-p=" + n
+			set(idx, "GOFLAGS", strings.Join(fields, " "))
+		}
+	}
+
+	if _, _, ok := lookup("MAKEFLAGS"); !ok {
+		set(-1, "MAKEFLAGS", "-j"+n)
+	}
+	return env, changed
 }
 
 // sanitizedEnv builds the environment an agent-authored command runs under.

@@ -524,7 +524,14 @@ func (r *Registry) runVerifyCommand(ctx context.Context, command string, report 
 	}
 	defer func() { _ = wrapped.Close() }()
 
-	out, exit, timedOut, err := runArgvWithEnv(cmdCtx, r.deps.Root, wrapped.Argv, sanitizedEnvFor(r.deps.Root, leaseAcquired), wrapped.ExtraFiles...)
+	// The same environment devcouncil_exec_command gets, parallelism cap
+	// included. A capped run is not the run the operator configured, so the
+	// cap is reported as degraded rather than passed over.
+	env, clampNote := r.localExecEnvFor(r.deps.Root, leaseAcquired)
+	if clampNote != "" {
+		report.Degraded = append(report.Degraded, clampNote)
+	}
+	out, exit, timedOut, err := runArgvWithEnv(cmdCtx, r.deps.Root, wrapped.Argv, env, wrapped.ExtraFiles...)
 	switch {
 	case timedOut:
 		report.Verdict = VerdictDegraded

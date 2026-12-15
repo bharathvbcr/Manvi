@@ -1,0 +1,10 @@
+{
+  "kind": "changed",
+  "consumers": [
+    "cli",
+    "serve",
+    "waylode"
+  ],
+  "summary": "Pressure admission now covers more of serve: `work.runs.managed.continue` follow-up claims, `work.mavi.start` and `work.mavi.send` are answered with retryable `E_BUSY` under the same memguard and host-resource gate as new managed runs, and a queued follow-up held back by pressure stays queued and is sent by itself once pressure clears (no `queue_action` resume needed). A new second opt-in, `MANVI_FORGE_PRESSURE_ADMIT` (read only with `MANVI_FORGE_OFFLOAD` on), lets a healthy Forge, read only from a trusted `forge-route` status cache, admit work that memguard's warning pressure or hot swap would refuse; critical pressure and the steward's severe tier still refuse, and with `MANVI_FORGE_OFFLOAD` alone admission is unchanged. Under host pressure, local agent and verification commands run with `CARGO_BUILD_JOBS`, `GOFLAGS -p` and (when unset) `MAKEFLAGS` capped, never raised and without `GOMAXPROCS`; a capped verification says so in `degraded`. `forge-route` receives Manvi's own reading as `FORGE_ROUTE_PRESSURE_STATE` and never an inherited value.",
+  "pr": 490
+}
