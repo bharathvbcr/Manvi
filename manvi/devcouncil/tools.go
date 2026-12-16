@@ -212,6 +212,13 @@ type Registry struct {
 	verifyReportRuns atomic.Int64
 	// mcpIndex caches MCP tool metadata from completed server listings; see mcp_tools.go.
 	mcpIndex mcpToolIndex
+	// mcpHookMu guards mcpHooked, mcpUnhook and mcpHookClosed so Registry
+	// registers its invalidation listener on one *mcp.Manager at a time, and
+	// takes it off again when it moves to another manager or closes.
+	mcpHookMu     sync.Mutex
+	mcpHooked     *mcp.Manager
+	mcpUnhook     func()
+	mcpHookClosed bool
 	// graphKeys caches content-bearing and path key lists probed from devmap status; see codegraph.go.
 	graphKeys graphKeyCache
 }
@@ -233,7 +240,9 @@ func New(deps Deps) (*Registry, error) {
 	if deps.LeaseTTL <= 0 {
 		deps.LeaseTTL = 15 * time.Minute
 	}
-	return &Registry{deps: deps, session: &Session{}}, nil
+	reg := &Registry{deps: deps, session: &Session{}}
+	reg.ensureMCPInvalidationHook(deps.MCP)
+	return reg, nil
 }
 
 // Close cancels any in-flight background write-impact lookups and waits for
@@ -243,6 +252,7 @@ func (r *Registry) Close() {
 		return
 	}
 	r.impact.close()
+	r.releaseMCPInvalidationHook()
 }
 
 // Gate is the gate that decides this surface's writes.
