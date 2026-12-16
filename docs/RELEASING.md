@@ -21,6 +21,12 @@ None of the workflows below has been run on GitHub yet. They are validated with 
 | `SHA256SUMS` | SHA-256 of every binary and every SBOM, for `shasum -c`. |
 | `PROVENANCE.json` | Commit, run, verify run, Waylode and Vani compatibility runs, module pins, toolchain (Go, Rust, Node), digests. A record, not a signature. |
 
+### Live hosted & local GPU benchmark gate (`bench-gate`)
+
+Between `build` and `publish`, `release.yml` also invokes `.github/workflows/bench-live.yml` (`bench-gate`) to run multi-repeat `manvibench` sweeps over all 19 tasks on both a hosted API provider and a self-hosted Linux GPU runner (`[self-hosted, linux, gpu]` with OS containment, single-model residency, and pinned `--seed`; see `docs/SELF_HOSTED_GPU_RUNNER.md`). Each cell is evaluated via `scripts/release-bench-gate.sh` (`bench/compare.py --strict-gate --fail-on-regression`) against committed versioned baselines in `bench/ci/live-baselines/`. Any pass-rate drop, metric regression, tool-call decoding spike, protocol drift, missing baseline telemetry, unseeded local row, or unserved episode blocks `publish`.
+
+When an external provider outage causes `n_unserved > 0` with no other failure, a maintainer may trigger a release `workflow_dispatch` with `break_glass_unserved_override: true` and a non-empty `break_glass_reason`, which records an auditable override artifact; pass-rate, metric, decoding-rate, and protocol-drift failures can never be waived by break-glass.
+
 ### Downstream consumer gate (Waylode & Vani)
 
 Between `build` and `publish`, `release.yml` runs a `consumer-gate` job (`scripts/release-consumer-gate.sh`) that computes the SHA-256 of the candidate `linux-amd64` binary and dispatches `.github/workflows/manvi-compat.yml` in both Waylode (`bharathvbcr/GitPulse`) and Vani (`bharathvbcr/Vani`). Each downstream workflow verifies the candidate binary's SHA-256 before executing it, runs its live compatibility and integration tests against that binary, and reports pass or fail. `consumer-gate` polls with a bounded 30-minute timeout and fails closed on any non-success, timeout, or API error, blocking `publish` until both consumers pass. The passing run URLs are recorded as `waylode_run` and `vani_run` in `PROVENANCE.json`.

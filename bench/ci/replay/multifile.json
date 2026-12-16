@@ -1,0 +1,85 @@
+{
+  "provider": "replay",
+  "capabilities": [
+    {
+      "provider": "replay",
+      "model": "replay-ci-model",
+      "context_window": 65536,
+      "max_output_tokens": 8192,
+      "supports_tools": true,
+      "supports_streaming": false,
+      "supports_images": false,
+      "supports_reasoning": true,
+      "effort_levels": [
+        "low",
+        "medium",
+        "high"
+      ]
+    }
+  ],
+  "turns": [
+    {
+      "chunks": null,
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "kind": "tool_call",
+            "id": "call-1",
+            "name": "devcouncil_read_file",
+            "arguments": {
+              "path": "store/db.py"
+            }
+          }
+        ]
+      },
+      "stop_reason": "tool_use",
+      "usage": {
+        "input_tokens": 220,
+        "output_tokens": 34
+      },
+      "decoding": {}
+    },
+    {
+      "chunks": null,
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "kind": "tool_call",
+            "id": "call-2",
+            "name": "devcouncil_write_file",
+            "arguments": {
+              "content": "from .index import Index\n\n\ndef tokenize(text):\n    return text.lower().split()\n\n\nclass DocStore:\n    def __init__(self):\n        self.docs = {}\n        self.index = Index()\n        self._next = 1\n\n    def add(self, text):\n        doc_id = self._next\n        self._next += 1\n        self.docs[doc_id] = text\n        self.index.add(doc_id, tokenize(text))\n        return doc_id\n\n    def update(self, doc_id, text):\n        old = self.docs.get(doc_id)\n        if old is not None:\n            self.index.remove(doc_id, tokenize(old))\n        self.docs[doc_id] = text\n        self.index.add(doc_id, tokenize(text))\n\n    def delete(self, doc_id):\n        text = self.docs.pop(doc_id, None)\n        if text is not None:\n            self.index.remove(doc_id, tokenize(text))\n\n    def search(self, token):\n        return sorted(self.index.lookup(token.lower()))\n",
+              "path": "store/db.py"
+            }
+          }
+        ]
+      },
+      "stop_reason": "tool_use",
+      "usage": {
+        "input_tokens": 380,
+        "output_tokens": 213
+      },
+      "decoding": {}
+    },
+    {
+      "chunks": null,
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "kind": "text",
+            "text": "Applied the fix for multifile (store/db.py)."
+          }
+        ]
+      },
+      "stop_reason": "end_turn",
+      "usage": {
+        "input_tokens": 480,
+        "output_tokens": 28
+      },
+      "decoding": {}
+    }
+  ]
+}

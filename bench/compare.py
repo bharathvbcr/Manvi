@@ -1417,7 +1417,19 @@ def load_baseline(path):
     return doc
 
 
-def _cell_decoding_rates(cell):
+def _has_explicit_decoding_telemetry(cell):
+    """Return True iff cell carries explicit tool-call decoding telemetry or rates."""
+    if not isinstance(cell, dict):
+        return False
+    if isinstance(cell.get("tool_call_telemetry"), dict):
+        return True
+    for k in ("malformed_rate_per_call", "fallback_rate_per_call", "repair_rate_per_call"):
+        if _finite_number(cell.get(k)) is not None:
+            return True
+    return False
+
+
+def _cell_decoding_rates(cell, allow_legacy_zero=True):
     """Extract (malformed, fallback, repair) per-call rates for a report cell."""
     if not isinstance(cell, dict):
         return {"malformed": None, "fallback": None, "repair": None}
@@ -1436,8 +1448,8 @@ def _cell_decoding_rates(cell):
             "repair": _finite_number(computed["repair_rate_per_call"]),
         }
     # Legacy baseline cell without tool_call_telemetry: treat recorded calls as
-    # having 0.0 baseline decoding degradation so spikes in new runs are caught.
-    if tool_calls > 0:
+    # having 0.0 baseline decoding degradation only when legacy fallback is allowed.
+    if allow_legacy_zero and tool_calls > 0:
         return {"malformed": 0.0, "fallback": 0.0, "repair": 0.0}
     return {"malformed": None, "fallback": None, "repair": None}
 
@@ -1452,6 +1464,7 @@ def evaluate_regression_gate(
     max_malformed_rate_increase=None,
     max_fallback_rate_increase=None,
     max_repair_rate_increase=None,
+    strict_gate=False,
 ):
     """Evaluate a compare.py report against a baseline report, failing closed.
 
@@ -1499,14 +1512,18 @@ def evaluate_regression_gate(
         if val is not None:
             active_thresholds[metric] = float(val)
 
+    default_dec_threshold = 0.0 if strict_gate else None
     thresholds = {
         "malformed": (float(max_malformed_rate_increase)
-                      if max_malformed_rate_increase is not None else None),
+                      if max_malformed_rate_increase is not None else default_dec_threshold),
         "fallback": (float(max_fallback_rate_increase)
-                     if max_fallback_rate_increase is not None else None),
+                     if max_fallback_rate_increase is not None else default_dec_threshold),
         "repair": (float(max_repair_rate_increase)
-                   if max_repair_rate_increase is not None else None),
+                   if max_repair_rate_increase is not None else default_dec_threshold),
     }
+    require_decoding_telemetry = bool(
+        strict_gate or any(v is not None for v in thresholds.values())
+    )
 
     unserved = dict(report.get("unserved_cells") or {})
     contrast_drifts = list(report.get("contrast_drift") or [])
@@ -1519,6 +1536,7 @@ def evaluate_regression_gate(
     regressed_metrics = []
     decoding_regressed = []
     decoding_warned = []
+    missing_baseline_decoding = []
     cell_results = {}
 
     eps = 1e-12
@@ -1554,7 +1572,9 @@ def evaluate_regression_gate(
         cur_hi = _finite_number(cur.get("hi"))
         n_unserved = int(cur.get("n_unserved", 0) or 0)
 
-        base_dec = _cell_decoding_rates(base)
+        base_has_dec = _has_explicit_decoding_telemetry(base)
+        base_missing_dec = bool(require_decoding_telemetry and not base_has_dec)
+        base_dec = _cell_decoding_rates(base, allow_legacy_zero=not require_decoding_telemetry)
         cur_dec = _cell_decoding_rates(cur)
         dec_metrics = {}
         exceeded_metrics = []
@@ -1562,7 +1582,7 @@ def evaluate_regression_gate(
         for mname in ("malformed", "fallback", "repair"):
             b_rate = base_dec[mname]
             c_rate = cur_dec[mname]
-            if b_rate is None and c_rate is not None:
+            if b_rate is None and c_rate is not None and not require_decoding_telemetry:
                 b_rate = 0.0
             inc = (c_rate - b_rate) if (b_rate is not None and c_rate is not None) else None
             max_inc = thresholds[mname]
@@ -1585,10 +1605,13 @@ def evaluate_regression_gate(
         dec_diag = {
             "regressed": is_dec_regressed,
             "warned": is_dec_warned,
+            "missing_baseline_telemetry": base_missing_dec,
             "exceeded_metrics": exceeded_metrics,
             "warned_metrics": warned_metrics,
             "metrics": dec_metrics,
         }
+        if base_missing_dec:
+            missing_baseline_decoding.append(key)
 
         if base_mean is None or cur_mean is None or cur_lo is None or cur_hi is None:
             unmeasurable.append(key)
@@ -1731,6 +1754,8 @@ def evaluate_regression_gate(
                 regressed.append(key)
         elif is_dec_regressed:
             status = "decoding_regressed"
+        elif base_missing_dec:
+            status = "missing_baseline_decoding_telemetry"
         elif any_metric_missing:
             status = "missing_baseline_metric"
         elif any_metric_unmeasurable:
@@ -1785,9 +1810,12 @@ def evaluate_regression_gate(
         failure_reasons.append("metric_regression")
     if decoding_regressed:
         failure_reasons.append("tool_call_decoding_regression")
+    if missing_baseline_decoding:
+        failure_reasons.append("missing_baseline_decoding_telemetry")
 
     return {
         "passed": len(failure_reasons) == 0,
+        "strict_gate": bool(strict_gate),
         "max_drop": float(max_drop),
         "metric_thresholds": active_thresholds,
         "allow_drift": bool(allow_drift),
@@ -1809,6 +1837,7 @@ def evaluate_regression_gate(
         "pass_rate_regressed_cells": list(regressed),
         "decoding_regressed_cells": decoding_regressed,
         "decoding_warned_cells": decoding_warned,
+        "missing_baseline_decoding_telemetry": missing_baseline_decoding,
         "missing_baseline_metrics": missing_baseline_metrics,
         "unmeasurable_metrics": unmeasurable_metrics,
         "regressed_metrics": regressed_metrics,
@@ -1901,6 +1930,9 @@ def _print_regression_gate(gate):
         print("\n  REGRESSED METRICS: "
               + ", ".join(f"{x['cell']}:{x['metric']}"
                           for x in gate["regressed_metrics"]))
+    if gate.get("missing_baseline_decoding_telemetry"):
+        print("\n  MISSING BASELINE DECODING TELEMETRY: "
+              + ", ".join(gate["missing_baseline_decoding_telemetry"]))
     if gate.get("decoding_regressed_cells"):
         print("\n  TOOL-CALL DECODING REGRESSED CELLS:")
         for key in gate["decoding_regressed_cells"]:
@@ -2029,6 +2061,10 @@ def main():
                     help="opt-in maximum allowed increase in per-call argument-repair "
                          "rate relative to baseline (fraction in [0.0, 1.0]). "
                          "When unset, increases are warn-only.")
+    ap.add_argument("--strict-gate", action="store_true",
+                    help="fail-closed CI gate mode: defaults any unset decoding-rate "
+                         "threshold (malformed, fallback, repair) to 0.0 and refuses "
+                         "baselines missing explicit tool_call_telemetry.")
     ap.add_argument("--fail-on-regression", action="store_true",
                     help="exit 1 when the regression gate fails (confirmed drop "
                          "beyond --max-drop, metric or tool-call decoding increase "
@@ -2177,7 +2213,8 @@ def main():
             wall_s_abs_tolerance=args.max_wall_s_abs,
             max_malformed_rate_increase=args.max_malformed_rate_increase,
             max_fallback_rate_increase=args.max_fallback_rate_increase,
-            max_repair_rate_increase=args.max_repair_rate_increase)
+            max_repair_rate_increase=args.max_repair_rate_increase,
+            strict_gate=args.strict_gate)
         report["regression_gate"] = gate
         _print_regression_gate(gate)
     try:

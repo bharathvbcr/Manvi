@@ -1364,6 +1364,125 @@ with tempfile.TemporaryDirectory() as root:
         check(f"negative {flag} exits 2", r_neg.returncode == 2,
               f"rc={r_neg.returncode}")
 
+# ---------------------------------- strict gate mode & committed CI baselines
+print("strict gate mode (--strict-gate) and committed CI baselines")
+with tempfile.TemporaryDirectory() as root:
+    s_sbase = src("m__full__sbase", range(3), TASKS,
+                  proto=dict(PROTO, strict_tool_decoding=False),
+                  passed=lambda t, r: t != "delta")
+    for row in s_sbase["rows"]:
+        row["tool_calls"] = 10
+        row["tool_errors"] = 0
+        row["tool_call_telemetry"] = {
+            "malformed_calls": 0, "fallback_parses": 0, "arguments_repaired": 0,
+        }
+    write_tree(root, [s_sbase])
+    sbase_json = os.path.join(root, "sbase.json")
+    r_sb = run_compare(root, "--tag", "sbase", "--no-coverage-audit",
+                       "--json-out", sbase_json)
+    check("strict-gate baseline builds cleanly", r_sb.returncode == 0,
+          r_sb.stderr[-300:])
+
+    # 1. Decoding spike with --strict-gate and NO explicit decoding flags fails closed.
+    s_sspike = src("m__full__sspike", range(3), TASKS,
+                   proto=dict(PROTO, strict_tool_decoding=False),
+                   passed=lambda t, r: t != "delta")
+    for row in s_sspike["rows"]:
+        row["tool_calls"] = 9
+        row["tool_errors"] = 0
+        row["tool_call_telemetry"] = {
+            "malformed_calls": 1, "fallback_parses": 0, "arguments_repaired": 0,
+        }
+    write_tree(root, [s_sspike])
+    sg_spike_json = os.path.join(root, "sg-spike.json")
+    r_sg_spike = run_compare(root, "--tag", "sspike", "--baseline", sbase_json,
+                             "--max-drop", "0.05", "--strict-gate",
+                             "--fail-on-regression", "--no-coverage-audit",
+                             "--json-out", sg_spike_json)
+    sg_doc = json.load(open(sg_spike_json))["regression_gate"]
+    check("--strict-gate fails closed on decoding spike without explicit decoding flags",
+          r_sg_spike.returncode == 1 and sg_doc["passed"] is False
+          and sg_doc["strict_gate"] is True
+          and "tool_call_decoding_regression" in sg_doc["failure_reasons"]
+          and sg_doc["tool_call_thresholds"]["max_malformed_rate_increase"] == 0.0,
+          f"rc={r_sg_spike.returncode} sg={sg_doc}")
+
+    # 2. Baseline missing tool_call_telemetry and *_rate_per_call fails closed under --strict-gate.
+    stripped_doc = json.load(open(sbase_json))
+    for cell in stripped_doc["cells"].values():
+        cell.pop("tool_call_telemetry", None)
+        cell.pop("malformed_rate_per_call", None)
+        cell.pop("fallback_rate_per_call", None)
+        cell.pop("repair_rate_per_call", None)
+    stripped_base = os.path.join(root, "stripped-base.json")
+    with open(stripped_base, "w") as f:
+        json.dump(stripped_doc, f)
+
+    sg_miss_json = os.path.join(root, "sg-miss.json")
+    r_sg_miss = run_compare(root, "--tag", "sbase", "--baseline", stripped_base,
+                            "--max-drop", "0.05", "--strict-gate",
+                            "--fail-on-regression", "--no-coverage-audit",
+                            "--json-out", sg_miss_json)
+    sg_miss = json.load(open(sg_miss_json))["regression_gate"]
+    check("--strict-gate refuses baseline missing decoding telemetry",
+          r_sg_miss.returncode == 1 and sg_miss["passed"] is False
+          and "missing_baseline_decoding_telemetry" in sg_miss["failure_reasons"]
+          and f"{MODEL}|full" in sg_miss["missing_baseline_decoding_telemetry"]
+          and "MISSING BASELINE DECODING TELEMETRY" in r_sg_miss.stdout,
+          f"rc={r_sg_miss.returncode} sg={sg_miss}")
+
+    # 3. Explicit decoding threshold also refuses baseline missing decoding telemetry.
+    r_exp_miss = run_compare(root, "--tag", "sbase", "--baseline", stripped_base,
+                             "--max-drop", "0.05",
+                             "--max-malformed-rate-increase", "0.0",
+                             "--fail-on-regression", "--no-coverage-audit")
+    check("explicit decoding threshold refuses baseline missing decoding telemetry",
+          r_exp_miss.returncode == 1
+          and "MISSING BASELINE DECODING TELEMETRY" in r_exp_miss.stdout,
+          f"rc={r_exp_miss.returncode}")
+
+# 4. Validate committed CI replay & live baselines cover all 19 tasks with manvibench provenance.
+all_19_tasks = sorted(
+    d for d in os.listdir(os.path.join(HERE, "tasks"))
+    if os.path.isdir(os.path.join(HERE, "tasks", d))
+)
+replay_fixtures = sorted(
+    f[:-5] for f in os.listdir(os.path.join(HERE, "ci", "replay"))
+    if f.endswith(".json")
+)
+check("bench/ci/replay/ contains deterministic fixtures for all 19 tasks",
+      replay_fixtures == all_19_tasks,
+      f"fixtures={len(replay_fixtures)} tasks={len(all_19_tasks)}")
+
+for rel_path, require_nonzero_wall, require_seeded in (
+    ("ci/replay-baseline.json", False, False),
+    ("ci/live-baselines/hosted-anthropic.json", True, True),
+    ("ci/live-baselines/local-ollama.json", True, True),
+):
+    bdoc = json.load(open(os.path.join(HERE, rel_path)))
+    cells = bdoc.get("cells") or {}
+    check(f"{rel_path} has at least one cell", len(cells) >= 1)
+    for ckey, cell in cells.items():
+        prov = ((bdoc.get("provenance") or {}).get(ckey) or {}).get("protocol") or {}
+        pt = (bdoc.get("per_task") or {}).get(ckey) or {}
+        cm = (bdoc.get("cell_metrics") or {}).get(ckey) or {}
+        check(f"{rel_path} ({ckey}) records protocol.runner == manvibench",
+              prov.get("runner") == "manvibench", str(prov.get("runner")))
+        check(f"{rel_path} ({ckey}) covers all 19 tasks",
+              sorted(pt.keys()) == all_19_tasks, f"count={len(pt)}")
+        check(f"{rel_path} ({ckey}) records explicit tool_call_telemetry and rates",
+              isinstance(cell.get("tool_call_telemetry"), dict)
+              and cell.get("malformed_rate_per_call") is not None
+              and cell.get("fallback_rate_per_call") is not None
+              and cell.get("repair_rate_per_call") is not None)
+        if require_nonzero_wall:
+            check(f"{rel_path} ({ckey}) records non-zero wall_s and non-degenerate CI",
+                  (cm.get("wall_s") or {}).get("mean", 0) > 0
+                  and cell.get("hi", 0) > cell.get("lo", 0))
+    if require_seeded:
+        check(f"{rel_path} has zero unseeded rows",
+              not (bdoc.get("unseeded") or []), str(bdoc.get("unseeded")))
+
 print()
 print(f"{len(PASS)} passed, {len(FAIL)} failed")
 if FAIL:

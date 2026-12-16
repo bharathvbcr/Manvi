@@ -1,0 +1,85 @@
+{
+  "provider": "replay",
+  "capabilities": [
+    {
+      "provider": "replay",
+      "model": "replay-ci-model",
+      "context_window": 65536,
+      "max_output_tokens": 8192,
+      "supports_tools": true,
+      "supports_streaming": false,
+      "supports_images": false,
+      "supports_reasoning": true,
+      "effort_levels": [
+        "low",
+        "medium",
+        "high"
+      ]
+    }
+  ],
+  "turns": [
+    {
+      "chunks": null,
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "kind": "tool_call",
+            "id": "call-1",
+            "name": "devcouncil_read_file",
+            "arguments": {
+              "path": "app/invoice.py"
+            }
+          }
+        ]
+      },
+      "stop_reason": "tool_use",
+      "usage": {
+        "input_tokens": 220,
+        "output_tokens": 34
+      },
+      "decoding": {}
+    },
+    {
+      "chunks": null,
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "kind": "tool_call",
+            "id": "call-2",
+            "name": "devcouncil_write_file",
+            "arguments": {
+              "content": "from .config import load\n\n\ndef line_total(item, cfg):\n    total = item[\"qty\"] * item[\"unit_price\"]\n    if cfg[\"include_tax\"]:\n        total *= (1 + cfg[\"tax_rate\"])\n    return round(total, cfg[\"precision\"])\n\n\ndef invoice_total(items, overrides=None):\n    cfg = load(overrides)\n    return round(sum(line_total(i, cfg) for i in items), cfg[\"precision\"])\n",
+              "path": "app/invoice.py"
+            }
+          }
+        ]
+      },
+      "stop_reason": "tool_use",
+      "usage": {
+        "input_tokens": 380,
+        "output_tokens": 88
+      },
+      "decoding": {}
+    },
+    {
+      "chunks": null,
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "kind": "text",
+            "text": "Applied the fix for cryptic (app/invoice.py)."
+          }
+        ]
+      },
+      "stop_reason": "end_turn",
+      "usage": {
+        "input_tokens": 480,
+        "output_tokens": 28
+      },
+      "decoding": {}
+    }
+  ]
+}

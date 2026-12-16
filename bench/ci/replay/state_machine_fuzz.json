@@ -1,0 +1,85 @@
+{
+  "provider": "replay",
+  "capabilities": [
+    {
+      "provider": "replay",
+      "model": "replay-ci-model",
+      "context_window": 65536,
+      "max_output_tokens": 8192,
+      "supports_tools": true,
+      "supports_streaming": false,
+      "supports_images": false,
+      "supports_reasoning": true,
+      "effort_levels": [
+        "low",
+        "medium",
+        "high"
+      ]
+    }
+  ],
+  "turns": [
+    {
+      "chunks": null,
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "kind": "tool_call",
+            "id": "call-1",
+            "name": "devcouncil_read_file",
+            "arguments": {
+              "path": "proto.py"
+            }
+          }
+        ]
+      },
+      "stop_reason": "tool_use",
+      "usage": {
+        "input_tokens": 220,
+        "output_tokens": 34
+      },
+      "decoding": {}
+    },
+    {
+      "chunks": null,
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "kind": "tool_call",
+            "id": "call-2",
+            "name": "devcouncil_write_file",
+            "arguments": {
+              "content": "class ProtocolError(Exception):\n    pass\n\n\nMAGIC = 0xA5\nT_OPEN, T_MSG, T_ACK, T_CLOSE = 0x01, 0x02, 0x03, 0x04\nFLAG_MORE = 0x01\nMAX_LEN = 4096\nHEADER = 7\n\n\ndef crc16(data):\n    crc = 0xFFFF\n    for b in data:\n        crc ^= b << 8\n        for _ in range(8):\n            if crc & 0x8000:\n                crc = ((crc << 1) ^ 0x1021) & 0xFFFF\n            else:\n                crc = (crc << 1) & 0xFFFF\n    return crc\n\n\nclass Parser:\n    def __init__(self):\n        self._buf = bytearray()\n        self._state = \"INIT\"  # INIT, READY, CLOSED, ERROR\n        self._expect = 0\n        self._frag = bytearray()\n\n    def feed(self, data):\n        if self._state == \"ERROR\":\n            raise ProtocolError(\"parser is in ERROR\")\n        if data:\n            self._buf.extend(data)\n        events = []\n        while True:\n            try:\n                ev = self._next()\n            except ProtocolError:\n                self._state = \"ERROR\"\n                self._buf.clear()\n                self._frag.clear()\n                raise\n            if ev is None:\n                break\n            if ev:\n                events.append(ev)\n        return events\n\n    def _next(self):\n        # resync\n        while self._buf and self._buf[0] != MAGIC:\n            del self._buf[0]\n        if len(self._buf) < HEADER:\n            return None\n        length = (self._buf[5] << 8) | self._buf[6]\n        if length > MAX_LEN:\n            raise ProtocolError(\"oversize\")\n        need = HEADER + length + 2\n        if len(self._buf) < need:\n            return None\n        frame = bytes(self._buf[:need])\n        del self._buf[:need]\n        body, crc_bytes = frame[:-2], frame[-2:]\n        want = (crc_bytes[0] << 8) | crc_bytes[1]\n        if crc16(body) != want:\n            raise ProtocolError(\"crc\")\n        typ = frame[1]\n        flags = frame[2]\n        seq = (frame[3] << 8) | frame[4]\n        payload = frame[HEADER:HEADER + length]\n        return self._handle(typ, flags, seq, payload)\n\n    def _handle(self, typ, flags, seq, payload):\n        if self._state == \"CLOSED\":\n            raise ProtocolError(\"closed\")\n        if typ == T_OPEN:\n            if self._state != \"INIT\":\n                raise ProtocolError(\"open\")\n            if payload != b\"\\x00\\x00\\x00\\x01\":\n                raise ProtocolError(\"version\")\n            self._state = \"READY\"\n            self._expect = (seq + 1) & 0xFFFF\n            return (\"open\", 1)\n        if typ == T_MSG:\n            if self._state != \"READY\":\n                raise ProtocolError(\"msg state\")\n            if seq != self._expect:\n                raise ProtocolError(\"seq\")\n            self._expect = (self._expect + 1) & 0xFFFF\n            if len(self._frag) + len(payload) > MAX_LEN:\n                raise ProtocolError(\"frag\")\n            self._frag.extend(payload)\n            if flags & FLAG_MORE:\n                return ()  # not an event; feed() skips falsy... WAIT\n            assembled = bytes(self._frag)\n            self._frag.clear()\n            return (\"msg\", assembled)\n        if typ == T_ACK:\n            if self._state != \"READY\":\n                raise ProtocolError(\"ack state\")\n            if len(payload) != 2:\n                raise ProtocolError(\"ack payload\")\n            ack_seq = (payload[0] << 8) | payload[1]\n            return (\"ack\", ack_seq)\n        if typ == T_CLOSE:\n            if self._state != \"READY\":\n                raise ProtocolError(\"close state\")\n            if payload:\n                raise ProtocolError(\"close payload\")\n            if self._frag:\n                raise ProtocolError(\"close pending frag\")\n            self._state = \"CLOSED\"\n            return (\"close\",)\n        raise ProtocolError(\"type\")\n",
+              "path": "proto.py"
+            }
+          }
+        ]
+      },
+      "stop_reason": "tool_use",
+      "usage": {
+        "input_tokens": 380,
+        "output_tokens": 600
+      },
+      "decoding": {}
+    },
+    {
+      "chunks": null,
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "kind": "text",
+            "text": "Applied the fix for state_machine_fuzz (proto.py)."
+          }
+        ]
+      },
+      "stop_reason": "end_turn",
+      "usage": {
+        "input_tokens": 480,
+        "output_tokens": 28
+      },
+      "decoding": {}
+    }
+  ]
+}

@@ -1,0 +1,85 @@
+{
+  "provider": "replay",
+  "capabilities": [
+    {
+      "provider": "replay",
+      "model": "replay-ci-model",
+      "context_window": 65536,
+      "max_output_tokens": 8192,
+      "supports_tools": true,
+      "supports_streaming": false,
+      "supports_images": false,
+      "supports_reasoning": true,
+      "effort_levels": [
+        "low",
+        "medium",
+        "high"
+      ]
+    }
+  ],
+  "turns": [
+    {
+      "chunks": null,
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "kind": "tool_call",
+            "id": "call-1",
+            "name": "devcouncil_read_file",
+            "arguments": {
+              "path": "distcache.py"
+            }
+          }
+        ]
+      },
+      "stop_reason": "tool_use",
+      "usage": {
+        "input_tokens": 220,
+        "output_tokens": 34
+      },
+      "decoding": {}
+    },
+    {
+      "chunks": null,
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "kind": "tool_call",
+            "id": "call-2",
+            "name": "devcouncil_write_file",
+            "arguments": {
+              "content": "TOMB = \"__tomb__\"\n\n\nclass DistCache:\n    def __init__(self, n_nodes=3):\n        if n_nodes < 1:\n            raise ValueError(\"n_nodes\")\n        self.n_nodes = n_nodes\n        self._store = [{} for _ in range(n_nodes)]\n        self._clock = [0] * n_nodes\n        self._group = [0] * n_nodes\n\n    def _reachable(self, a, b):\n        return self._group[a] == self._group[b]\n\n    def _apply(self, j, key, rec):\n        cur = self._store[j].get(key)\n        if cur is None or (rec[1], rec[2]) > (cur[1], cur[2]):\n            self._store[j][key] = rec\n        if rec[1] > self._clock[j]:\n            self._clock[j] = rec[1]\n\n    def _replicate(self, node, key, tag):\n        self._clock[node] += 1\n        rec = (tag, self._clock[node], node)\n        for j in range(self.n_nodes):\n            if self._reachable(node, j):\n                self._apply(j, key, rec)\n\n    def put(self, node, key, value):\n        if not isinstance(value, str) or value == TOMB:\n            raise ValueError(\"value\")\n        self._replicate(node, key, value)\n\n    def invalidate(self, node, key):\n        self._replicate(node, key, TOMB)\n\n    def get(self, node, key):\n        rec = self._store[node].get(key)\n        if rec is None or rec[0] == TOMB:\n            return None\n        return rec[0]\n\n    def split(self, groups):\n        gmap = [None] * self.n_nodes\n        seen = []\n        for gi, g in enumerate(groups):\n            for nid in g:\n                if nid < 0 or nid >= self.n_nodes or gmap[nid] is not None:\n                    raise ValueError(\"not a partition\")\n                gmap[nid] = gi\n                seen.append(nid)\n        if any(x is None for x in gmap):\n            raise ValueError(\"not a partition\")\n        self._group = gmap\n\n    def heal(self):\n        self._group = [0] * self.n_nodes\n        keys = set()\n        for s in self._store:\n            keys.update(s)\n        for k in keys:\n            best = None\n            for s in self._store:\n                rec = s.get(k)\n                if rec is None:\n                    continue\n                if best is None or (rec[1], rec[2]) > (best[1], best[2]):\n                    best = rec\n            if best is not None:\n                for s in self._store:\n                    s[k] = best\n        mx = max(self._clock) if self._clock else 0\n        self._clock = [mx] * self.n_nodes\n",
+              "path": "distcache.py"
+            }
+          }
+        ]
+      },
+      "stop_reason": "tool_use",
+      "usage": {
+        "input_tokens": 380,
+        "output_tokens": 587
+      },
+      "decoding": {}
+    },
+    {
+      "chunks": null,
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "kind": "text",
+            "text": "Applied the fix for cache_invalidation_dist (distcache.py)."
+          }
+        ]
+      },
+      "stop_reason": "end_turn",
+      "usage": {
+        "input_tokens": 480,
+        "output_tokens": 28
+      },
+      "decoding": {}
+    }
+  ]
+}

@@ -1,0 +1,85 @@
+{
+  "provider": "replay",
+  "capabilities": [
+    {
+      "provider": "replay",
+      "model": "replay-ci-model",
+      "context_window": 65536,
+      "max_output_tokens": 8192,
+      "supports_tools": true,
+      "supports_streaming": false,
+      "supports_images": false,
+      "supports_reasoning": true,
+      "effort_levels": [
+        "low",
+        "medium",
+        "high"
+      ]
+    }
+  ],
+  "turns": [
+    {
+      "chunks": null,
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "kind": "tool_call",
+            "id": "call-1",
+            "name": "devcouncil_read_file",
+            "arguments": {
+              "path": "rewrite.py"
+            }
+          }
+        ]
+      },
+      "stop_reason": "tool_use",
+      "usage": {
+        "input_tokens": 220,
+        "output_tokens": 34
+      },
+      "decoding": {}
+    },
+    {
+      "chunks": null,
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "kind": "tool_call",
+            "id": "call-2",
+            "name": "devcouncil_write_file",
+            "arguments": {
+              "content": "\"\"\"Desugar async for / async with. See SPEC.md.\"\"\"\nimport ast\n\n\ndef _collected_names(tree):\n    names = set()\n    for n in ast.walk(tree):\n        if isinstance(n, ast.Name):\n            names.add(n.id)\n        elif isinstance(n, ast.arg):\n            names.add(n.arg)\n        elif isinstance(n, ast.alias):\n            names.add(n.asname or n.name.split(\".\")[0])\n        elif isinstance(n, ast.FunctionDef) or isinstance(n, ast.AsyncFunctionDef):\n            names.add(n.name)\n        elif isinstance(n, ast.ClassDef):\n            names.add(n.name)\n        elif isinstance(n, ast.ExceptHandler) and n.name:\n            names.add(n.name)\n    return names\n\n\nclass _Fresh:\n    def __init__(self, used):\n        self.used = set(used)\n        self.i = 0\n\n    def __call__(self, prefix):\n        while True:\n            name = \"%s%d\" % (prefix, self.i)\n            self.i += 1\n            if name not in self.used:\n                self.used.add(name)\n                return name\n\n\ndef _name(id, ctx):\n    return ast.Name(id=id, ctx=ctx)\n\n\ndef _call(func, args):\n    return ast.Call(func=func, args=args, keywords=[])\n\n\ndef _assign(target, value):\n    if not isinstance(target, list):\n        target = [target]\n    return ast.Assign(targets=target, value=value)\n\n\ndef _const(v):\n    return ast.Constant(v)\n\n\nclass Desugar(ast.NodeTransformer):\n    def __init__(self, fresh):\n        self.fresh = fresh\n\n    def visit_AsyncFor(self, node):\n        self.generic_visit(node)\n        it = self.fresh(\"_it\")\n        ex = self.fresh(\"_ex\")\n        ac = self.fresh(\"_ac\")\n        assign_target = _assign(node.target, ast.Await(\n            _call(_name(\"anext\", ast.Load()), [_name(it, ast.Load())])))\n        try_anext = ast.Try(\n            body=[assign_target],\n            handlers=[ast.ExceptHandler(\n                type=_name(\"StopAsyncIteration\", ast.Load()),\n                name=None,\n                body=[\n                    _assign(_name(ex, ast.Store()), _const(True)),\n                    ast.Continue(),\n                ],\n            )],\n            orelse=[],\n            finalbody=[],\n        )\n        loop = ast.While(\n            test=ast.UnaryOp(op=ast.Not(), operand=_name(ex, ast.Load())),\n            body=[try_anext] + list(node.body),\n            orelse=[],\n        )\n        try_body = [\n            _assign(_name(it, ast.Store()), _call(\n                _name(\"aiter\", ast.Load()), [node.iter])),\n            _assign(_name(ex, ast.Store()), _const(False)),\n            loop,\n        ]\n        if node.orelse:\n            try_body.append(ast.If(\n                test=_name(ex, ast.Load()),\n                body=list(node.orelse),\n                orelse=[]))\n        finally_body = [\n            ast.If(\n                test=ast.Compare(\n                    left=_name(it, ast.Load()),\n                    ops=[ast.IsNot()],\n                    comparators=[_const(None)]),\n                body=[\n                    _assign(_name(ac, ast.Store()), _call(\n                        _name(\"getattr\", ast.Load()),\n                        [_name(it, ast.Load()), _const(\"aclose\"), _const(None)])),\n                    ast.If(\n                        test=ast.Compare(\n                            left=_name(ac, ast.Load()),\n                            ops=[ast.IsNot()],\n                            comparators=[_const(None)]),\n                        body=[ast.Expr(value=ast.Await(\n                            _call(_name(ac, ast.Load()), [])))],\n                        orelse=[]),\n                ],\n                orelse=[]),\n        ]\n        return ast.Try(\n            body=[_assign(_name(it, ast.Store()), _const(None))] + try_body,\n            handlers=[],\n            orelse=[],\n            finalbody=finally_body,\n        )\n\n    def visit_AsyncWith(self, node):\n        self.generic_visit(node)\n        body = list(node.body)\n        for item in reversed(node.items):\n            body = self._one_with(item, body)\n        return body\n\n    def _one_with(self, item, body):\n        mgr = self.fresh(\"_mg\")\n        ext = self.fresh(\"_ax\")\n        entered = self.fresh(\"_en\")\n        ok = self.fresh(\"_ok\")\n        type_mgr = _call(_name(\"type\", ast.Load()), [_name(mgr, ast.Load())])\n        aenter = ast.Attribute(value=type_mgr, attr=\"__aenter__\", ctx=ast.Load())\n        setup = [\n            _assign(_name(mgr, ast.Store()), item.context_expr),\n            _assign(_name(ext, ast.Store()),\n                    ast.Attribute(value=_call(_name(\"type\", ast.Load()),\n                                              [_name(mgr, ast.Load())]),\n                                  attr=\"__aexit__\", ctx=ast.Load())),\n            _assign(_name(entered, ast.Store()),\n                    ast.Await(_call(aenter, [_name(mgr, ast.Load())]))),\n        ]\n        inner = list(body)\n        if item.optional_vars is not None:\n            inner = [_assign(item.optional_vars, _name(entered, ast.Load()))] + inner\n        exc_info = ast.Starred(\n            value=_call(ast.Attribute(value=_name(\"sys\", ast.Load()),\n                                      attr=\"exc_info\", ctx=ast.Load()), []),\n            ctx=ast.Load())\n        handler_body = [\n            _assign(_name(ok, ast.Store()), _const(False)),\n            ast.If(\n                test=ast.UnaryOp(\n                    op=ast.Not(),\n                    operand=ast.Await(_call(_name(ext, ast.Load()),\n                                            [_name(mgr, ast.Load()), exc_info]))),\n                body=[ast.Raise(exc=None, cause=None)],\n                orelse=[]),\n        ]\n        try_stmt = ast.Try(\n            body=inner,\n            handlers=[ast.ExceptHandler(\n                type=_name(\"BaseException\", ast.Load()),\n                name=None,\n                body=handler_body)],\n            orelse=[],\n            finalbody=[\n                ast.If(\n                    test=_name(ok, ast.Load()),\n                    body=[ast.Expr(value=ast.Await(_call(\n                        _name(ext, ast.Load()),\n                        [_name(mgr, ast.Load()), _const(None),\n                         _const(None), _const(None)])))],\n                    orelse=[]),\n            ],\n        )\n        return setup + [_assign(_name(ok, ast.Store()), _const(True)), try_stmt]\n\n\ndef _has_sys_import(tree):\n    for n in tree.body:\n        if isinstance(n, ast.Import):\n            for a in n.names:\n                if a.name == \"sys\" or a.name.startswith(\"sys.\"):\n                    return True\n        if isinstance(n, ast.ImportFrom) and n.module == \"sys\":\n            return True\n    return False\n\n\ndef rewrite(source):\n    tree = ast.parse(source)\n    fresh = _Fresh(_collected_names(tree) | {\"sys\", \"aiter\", \"anext\",\n                                             \"StopAsyncIteration\", \"BaseException\",\n                                             \"getattr\", \"type\"})\n    tree = Desugar(fresh).visit(tree)\n    if not _has_sys_import(tree):\n        tree.body.insert(0, ast.Import(names=[ast.alias(name=\"sys\", asname=None)]))\n    ast.fix_missing_locations(tree)\n    return ast.unparse(tree)\n",
+              "path": "rewrite.py"
+            }
+          }
+        ]
+      },
+      "stop_reason": "tool_use",
+      "usage": {
+        "input_tokens": 380,
+        "output_tokens": 600
+      },
+      "decoding": {}
+    },
+    {
+      "chunks": null,
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "kind": "text",
+            "text": "Applied the fix for ast_transformer (rewrite.py)."
+          }
+        ]
+      },
+      "stop_reason": "end_turn",
+      "usage": {
+        "input_tokens": 480,
+        "output_tokens": 28
+      },
+      "decoding": {}
+    }
+  ]
+}

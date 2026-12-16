@@ -627,3 +627,244 @@ describe("release-consumer-gate.sh", () => {
     assert.deepEqual(missingSha.calls, []);
   });
 });
+
+describe("release-bench-gate.sh and bench-live.yml release gating", () => {
+  const HOSTED_BASELINE = path.join(REPO_ROOT, "bench", "ci", "live-baselines", "hosted-anthropic.json");
+  const LOCAL_BASELINE = path.join(REPO_ROOT, "bench", "ci", "live-baselines", "local-ollama.json");
+
+  function writeCandidateResults({ baselinePath, tag, mutateRow }) {
+    const dir = temp("manvi-bench-gate-");
+    const base = JSON.parse(readFileSync(baselinePath, "utf8"));
+    const cellKey = Object.keys(base.cells)[0];
+    const [model, configName] = cellKey.split("|");
+    const proto = base.provenance[cellKey].protocol;
+    const tasks = Object.keys(base.per_task[cellKey]).sort();
+    const cellDir = path.join(dir, `${model}__${configName}__${tag}`);
+    mkdirSync(cellDir, { recursive: true });
+
+    const rows = [];
+    for (let rep = 0; rep < 3; rep += 1) {
+      for (let i = 0; i < tasks.length; i += 1) {
+        const row = {
+          task: tasks[i],
+          rep,
+          harness: "manvi",
+          seed: rep,
+          passed: true,
+          finished: true,
+          stop_reason: "end_turn",
+          steps: 5,
+          tool_calls: 8,
+          wall_s: 15.0,
+          prompt_tokens: 12000,
+          output_tokens: 1400,
+          tool_errors: 0,
+          tool_call_telemetry: {
+            malformed_calls: 0,
+            fallback_parses: 0,
+            arguments_repaired: 0,
+          },
+        };
+        if (mutateRow) mutateRow(row, i, rep);
+        rows.push(row);
+      }
+    }
+    const summary = {
+      model,
+      config: { name: configName, runner: "manvibench" },
+      protocol: proto,
+      repeat: 3,
+      rep_offset: 0,
+      seed_base: 0,
+      n: rows.length,
+      passed: rows.filter((r) => r.passed).length,
+      pass_rate: (100 * rows.filter((r) => r.passed).length) / rows.length,
+      wall_s: rows.reduce((a, r) => a + r.wall_s, 0),
+      prompt_tokens: rows.reduce((a, r) => a + r.prompt_tokens, 0),
+      output_tokens: rows.reduce((a, r) => a + r.output_tokens, 0),
+      tool_calls: rows.reduce((a, r) => a + r.tool_calls, 0),
+      tool_errors: rows.reduce((a, r) => a + r.tool_errors, 0),
+      rows,
+    };
+    writeFileSync(path.join(cellDir, "summary.json"), JSON.stringify(summary, null, 2));
+    return { dir, gateOut: path.join(dir, "gate.json"), auditOut: path.join(dir, "audit.json") };
+  }
+
+  function runBenchGate(env) {
+    return spawnSync("bash", [path.join(REPO_ROOT, "scripts", "release-bench-gate.sh")], {
+      encoding: "utf8",
+      env: { ...process.env, ...env },
+    });
+  }
+
+  it("passes cleanly when hosted and local candidate sweeps match baselines", () => {
+    const { dir, gateOut } = writeCandidateResults({ baselinePath: HOSTED_BASELINE, tag: "rc-pass" });
+    const res = runBenchGate({
+      RESULTS_DIR: dir,
+      BENCH_TAG: "rc-pass",
+      BASELINE_PATH: HOSTED_BASELINE,
+      GATE_JSON_OUT: gateOut,
+      REQUIRE_SEEDED: "1",
+    });
+    assert.equal(res.status, 0, res.stderr + res.stdout);
+    const report = JSON.parse(readFileSync(gateOut, "utf8"));
+    assert.equal(report.regression_gate.passed, true);
+    assert.equal(report.regression_gate.strict_gate, true);
+  });
+
+  it("blocks release publication on an injected pass-rate drop", () => {
+    const { dir, gateOut } = writeCandidateResults({
+      baselinePath: HOSTED_BASELINE,
+      tag: "rc-drop",
+      mutateRow: (row, i) => {
+        if (i < 10) row.passed = false;
+      },
+    });
+    const res = runBenchGate({
+      RESULTS_DIR: dir,
+      BENCH_TAG: "rc-drop",
+      BASELINE_PATH: HOSTED_BASELINE,
+      GATE_JSON_OUT: gateOut,
+    });
+    assert.equal(res.status, 1, res.stdout);
+    const report = JSON.parse(readFileSync(gateOut, "utf8"));
+    assert.equal(report.regression_gate.passed, false);
+    assert.ok(report.regression_gate.failure_reasons.includes("regression"));
+  });
+
+  it("blocks release publication on an injected decoding-rate spike", () => {
+    const { dir, gateOut } = writeCandidateResults({
+      baselinePath: LOCAL_BASELINE,
+      tag: "rc-dec",
+      mutateRow: (row) => {
+        row.tool_call_telemetry.malformed_calls = 2;
+      },
+    });
+    const res = runBenchGate({
+      RESULTS_DIR: dir,
+      BENCH_TAG: "rc-dec",
+      BASELINE_PATH: LOCAL_BASELINE,
+      GATE_JSON_OUT: gateOut,
+      REQUIRE_SEEDED: "1",
+    });
+    assert.equal(res.status, 1, res.stdout);
+    const report = JSON.parse(readFileSync(gateOut, "utf8"));
+    assert.ok(report.regression_gate.failure_reasons.includes("tool_call_decoding_regression"));
+  });
+
+  it("blocks local GPU release gate when rows are unseeded (REQUIRE_SEEDED=1)", () => {
+    const { dir, gateOut } = writeCandidateResults({
+      baselinePath: LOCAL_BASELINE,
+      tag: "rc-unseeded",
+      mutateRow: (row) => {
+        row.seed = null;
+      },
+    });
+    const res = runBenchGate({
+      RESULTS_DIR: dir,
+      BENCH_TAG: "rc-unseeded",
+      BASELINE_PATH: LOCAL_BASELINE,
+      GATE_JSON_OUT: gateOut,
+      REQUIRE_SEEDED: "1",
+    });
+    assert.equal(res.status, 1);
+    assert.match(res.stderr, /unseeded rows/);
+  });
+
+  it("enforces auditable break-glass override strictly for unserved_episodes with required justification", () => {
+    const { dir, gateOut, auditOut } = writeCandidateResults({
+      baselinePath: HOSTED_BASELINE,
+      tag: "rc-unserved",
+      mutateRow: (row, i, rep) => {
+        if (i === 0 && rep === 0) {
+          row.passed = false;
+          row.stop_reason = "error:AccountRefused";
+          row.error = "HTTP 402 provider account refusal";
+          row.steps = 0;
+          row.tool_calls = 0;
+          row.prompt_tokens = 0;
+          row.output_tokens = 0;
+        }
+      },
+    });
+    // Without break-glass: fails closed.
+    const blocked = runBenchGate({
+      RESULTS_DIR: dir,
+      BENCH_TAG: "rc-unserved",
+      BASELINE_PATH: HOSTED_BASELINE,
+      GATE_JSON_OUT: gateOut,
+    });
+    assert.equal(blocked.status, 1);
+
+    // Break-glass without reason: refused.
+    const noReason = runBenchGate({
+      RESULTS_DIR: dir,
+      BENCH_TAG: "rc-unserved",
+      BASELINE_PATH: HOSTED_BASELINE,
+      GATE_JSON_OUT: gateOut,
+      BREAK_GLASS_UNSERVED_OVERRIDE: "true",
+      BREAK_GLASS_REASON: "   ",
+    });
+    assert.equal(noReason.status, 1);
+    assert.match(noReason.stderr, /BREAK_GLASS_REASON/);
+
+    // Break-glass with reason when ONLY unserved_episodes failed: succeeds and writes audit record.
+    const waived = runBenchGate({
+      RESULTS_DIR: dir,
+      BENCH_TAG: "rc-unserved",
+      BASELINE_PATH: HOSTED_BASELINE,
+      GATE_JSON_OUT: gateOut,
+      BREAK_GLASS_UNSERVED_OVERRIDE: "true",
+      BREAK_GLASS_REASON: "Anthropic 402/outage incident #42; local GPU cell green",
+      BREAK_GLASS_AUDIT_OUT: auditOut,
+    });
+    assert.equal(waived.status, 0, waived.stderr + waived.stdout);
+    const audit = JSON.parse(readFileSync(auditOut, "utf8"));
+    assert.equal(audit.override, "break_glass_unserved_episodes");
+    assert.match(audit.reason, /Anthropic 402\/outage/);
+
+    // Break-glass MUST NOT waive a co-occurring pass-rate drop.
+    const both = writeCandidateResults({
+      baselinePath: HOSTED_BASELINE,
+      tag: "rc-both",
+      mutateRow: (row, i, rep) => {
+        if (i === 0 && rep === 0) {
+          row.passed = false;
+          row.stop_reason = "error:AccountRefused";
+          row.steps = 0;
+          row.tool_calls = 0;
+          row.prompt_tokens = 0;
+          row.output_tokens = 0;
+        } else if (i < 10) {
+          row.passed = false;
+        }
+      },
+    });
+    const refusedBoth = runBenchGate({
+      RESULTS_DIR: both.dir,
+      BENCH_TAG: "rc-both",
+      BASELINE_PATH: HOSTED_BASELINE,
+      GATE_JSON_OUT: both.gateOut,
+      BREAK_GLASS_UNSERVED_OVERRIDE: "true",
+      BREAK_GLASS_REASON: "Trying to waive real regression",
+    });
+    assert.equal(refusedBoth.status, 1);
+    assert.match(refusedBoth.stderr, /break-glass override refused/);
+  });
+
+  it("bench-live.yml never triggers on pull_request and release.yml blocks publish on bench-gate", () => {
+    const benchLive = readFileSync(path.join(REPO_ROOT, ".github/workflows/bench-live.yml"), "utf8");
+    const benchLiveNoComments = benchLive.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
+    const releaseYml = readFileSync(path.join(REPO_ROOT, ".github/workflows/release.yml"), "utf8");
+    assert.doesNotMatch(benchLiveNoComments, /^\s*pull_request(_target)?:/m, "self-hosted GPU workflow must never trigger on pull_request");
+    assert.match(benchLiveNoComments, /workflow_call:/);
+    assert.match(benchLiveNoComments, /schedule:/);
+    assert.match(benchLiveNoComments, /workflow_dispatch:/);
+    assert.match(benchLiveNoComments, /runs-on:\s*\[self-hosted,\s*linux,\s*gpu\]/);
+    assert.doesNotMatch(benchLiveNoComments, /--allow-uncontained/);
+    assert.doesNotMatch(benchLiveNoComments, /--share-gpu/);
+    assert.match(releaseYml, /uses:\s*\.\/\.github\/workflows\/bench-live\.yml/);
+    assert.match(releaseYml, /needs:\s*\[gate,\s*build,\s*consumer-gate,\s*bench-gate\]/);
+  });
+});
+

@@ -47,6 +47,16 @@ on:
         required: false
         type: boolean
         default: false
+      break_glass_unserved_override:
+        description: "Auditable break-glass override when an external provider outage causes n_unserved > 0 in bench-gate"
+        required: false
+        type: boolean
+        default: false
+      break_glass_reason:
+        description: "Required justification when break_glass_unserved_override is true"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -293,9 +303,24 @@ jobs:
           CONSUMER_GATE_TIMEOUT_SECONDS: "1800"
         run: bash scripts/release-consumer-gate.sh
 
+  # Run multi-repeat live manvibench sweeps on hosted providers and self-hosted
+  # local GPU runtimes and block release publication on any pass-rate, metric,
+  # tool-call decoding, unserved-episode, or protocol-drift regression.
+  bench-gate:
+    name: live benchmark gate
+    needs: [gate, build]
+    uses: ./.github/workflows/bench-live.yml
+    with:
+      release_tag: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+      repeat: 3
+      seed: 0
+      break_glass_unserved_override: ${{ github.event_name == 'workflow_dispatch' && inputs.break_glass_unserved_override || false }}
+      break_glass_reason: ${{ github.event_name == 'workflow_dispatch' && inputs.break_glass_reason || '' }}
+    secrets: inherit
+
   publish:
     name: publish release
-    needs: [gate, build, consumer-gate]
+    needs: [gate, build, consumer-gate, bench-gate]
     # A tag push publishes. workflow_dispatch runs the same job as a dry run:
     # every check, the checksums and the provenance, then it prints the
     # `gh release create` it would have run.

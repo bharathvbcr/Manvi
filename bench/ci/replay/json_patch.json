@@ -1,0 +1,85 @@
+{
+  "provider": "replay",
+  "capabilities": [
+    {
+      "provider": "replay",
+      "model": "replay-ci-model",
+      "context_window": 65536,
+      "max_output_tokens": 8192,
+      "supports_tools": true,
+      "supports_streaming": false,
+      "supports_images": false,
+      "supports_reasoning": true,
+      "effort_levels": [
+        "low",
+        "medium",
+        "high"
+      ]
+    }
+  ],
+  "turns": [
+    {
+      "chunks": null,
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "kind": "tool_call",
+            "id": "call-1",
+            "name": "devcouncil_read_file",
+            "arguments": {
+              "path": "patch.py"
+            }
+          }
+        ]
+      },
+      "stop_reason": "tool_use",
+      "usage": {
+        "input_tokens": 220,
+        "output_tokens": 34
+      },
+      "decoding": {}
+    },
+    {
+      "chunks": null,
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "kind": "tool_call",
+            "id": "call-2",
+            "name": "devcouncil_write_file",
+            "arguments": {
+              "content": "import copy\n\n\nclass PatchError(Exception):\n    pass\n\n\ndef _unescape(tok):\n    return tok.replace(\"~1\", \"/\").replace(\"~0\", \"~\")\n\n\ndef _tokens(ptr):\n    if ptr == \"\":\n        return []\n    if not isinstance(ptr, str) or not ptr.startswith(\"/\"):\n        raise PatchError(\"pointer\")\n    return [_unescape(t) for t in ptr.split(\"/\")[1:]]\n\n\ndef _is_index(tok):\n    if tok == \"0\":\n        return True\n    return bool(tok) and tok[0] != \"0\" and tok.isdigit()\n\n\ndef _get(doc, tokens):\n    cur = doc\n    for t in tokens:\n        if isinstance(cur, dict):\n            if t not in cur:\n                raise PatchError(\"missing\")\n            cur = cur[t]\n        elif isinstance(cur, list):\n            if not _is_index(t):\n                raise PatchError(\"index\")\n            i = int(t)\n            if i < 0 or i >= len(cur):\n                raise PatchError(\"range\")\n            cur = cur[i]\n        else:\n            raise PatchError(\"walk\")\n    return cur\n\n\ndef _parent(doc, tokens):\n    if not tokens:\n        raise PatchError(\"parent\")\n    return _get(doc, tokens[:-1]), tokens[-1]\n\n\ndef _add(doc, tokens, value):\n    if not tokens:\n        return value\n    parent, last = _parent(doc, tokens)\n    if isinstance(parent, dict):\n        parent[last] = value\n        return doc\n    if isinstance(parent, list):\n        if last == \"-\":\n            i = len(parent)\n        elif _is_index(last):\n            i = int(last)\n            if i < 0 or i > len(parent):\n                raise PatchError(\"range\")\n        else:\n            raise PatchError(\"index\")\n        parent.insert(i, value)\n        return doc\n    raise PatchError(\"parent type\")\n\n\ndef _remove(doc, tokens):\n    if not tokens:\n        raise PatchError(\"remove root\")\n    parent, last = _parent(doc, tokens)\n    if isinstance(parent, dict):\n        if last not in parent:\n            raise PatchError(\"missing\")\n        del parent[last]\n        return doc\n    if isinstance(parent, list):\n        if not _is_index(last):\n            raise PatchError(\"index\")\n        i = int(last)\n        if i < 0 or i >= len(parent):\n            raise PatchError(\"range\")\n        parent.pop(i)\n        return doc\n    raise PatchError(\"parent type\")\n\n\ndef _replace(doc, tokens, value):\n    if not tokens:\n        return value\n    parent, last = _parent(doc, tokens)\n    if isinstance(parent, dict):\n        if last not in parent:\n            raise PatchError(\"missing\")\n        parent[last] = value\n        return doc\n    if isinstance(parent, list):\n        if not _is_index(last):\n            raise PatchError(\"index\")\n        i = int(last)\n        if i < 0 or i >= len(parent):\n            raise PatchError(\"range\")\n        parent[i] = value\n        return doc\n    raise PatchError(\"parent type\")\n\n\ndef apply_patch(doc, ops):\n    cur = copy.deepcopy(doc)\n    if ops is None:\n        raise PatchError(\"ops\")\n    for op in ops:\n        if not isinstance(op, dict) or \"op\" not in op or \"path\" not in op:\n            raise PatchError(\"op\")\n        kind = op[\"op\"]\n        tokens = _tokens(op[\"path\"])\n        if kind == \"add\":\n            if \"value\" not in op:\n                raise PatchError(\"value\")\n            cur = _add(cur, tokens, copy.deepcopy(op[\"value\"]))\n        elif kind == \"remove\":\n            cur = _remove(cur, tokens)\n        elif kind == \"replace\":\n            if \"value\" not in op:\n                raise PatchError(\"value\")\n            cur = _replace(cur, tokens, copy.deepcopy(op[\"value\"]))\n        elif kind == \"test\":\n            if \"value\" not in op:\n                raise PatchError(\"value\")\n            if _get(cur, tokens) != op[\"value\"]:\n                raise PatchError(\"test\")\n        elif kind == \"copy\":\n            if \"from\" not in op:\n                raise PatchError(\"from\")\n            val = copy.deepcopy(_get(cur, _tokens(op[\"from\"])))\n            cur = _add(cur, tokens, val)\n        elif kind == \"move\":\n            if \"from\" not in op:\n                raise PatchError(\"from\")\n            src = op[\"from\"]\n            dst = op[\"path\"]\n            if src == dst:\n                continue\n            if dst.startswith(src + \"/\"):\n                raise PatchError(\"descendant\")\n            val = copy.deepcopy(_get(cur, _tokens(src)))\n            cur = _remove(cur, _tokens(src))\n            cur = _add(cur, tokens, val)\n        else:\n            raise PatchError(\"unknown op\")\n    return cur\n",
+              "path": "patch.py"
+            }
+          }
+        ]
+      },
+      "stop_reason": "tool_use",
+      "usage": {
+        "input_tokens": 380,
+        "output_tokens": 600
+      },
+      "decoding": {}
+    },
+    {
+      "chunks": null,
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "kind": "text",
+            "text": "Applied the fix for json_patch (patch.py)."
+          }
+        ]
+      },
+      "stop_reason": "end_turn",
+      "usage": {
+        "input_tokens": 480,
+        "output_tokens": 28
+      },
+      "decoding": {}
+    }
+  ]
+}

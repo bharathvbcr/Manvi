@@ -86,18 +86,25 @@ provider refusals (`n_unserved > 0`), protocol drift without `--allow-drift`,
 or missing baseline cells/metrics, and `2` on cell-assembly conflicts or
 invalid input.
 
-CI enforces the gate offline, with no provider credential anywhere:
+CI enforces both offline PR replay and live release benchmark gates:
 
 - **Pull-request offline replay gate (`./verify.sh --leg bench`)**: runs
-  `manvibench --provider replay --replay-dir bench/ci/replay` over a committed
-  4-task × 2-repeat cassette subset with zero network access or API keys, then
-  enforces `compare.py --fail-on-regression` against `bench/ci/replay-baseline.json`
-  across pass rate, `prompt_tokens`, `output_tokens`, `wall_s`, and `tool_errors`.
-- **No live gate yet.** A scheduled live-provider gate is deliberately not
-  wired: it needs an opt-in repository variable, workflow_dispatch first, only
-  the selected provider's secret, a hard spend cap, a model id checked against
-  current provider docs, and a baseline committed from a real run with its run
-  id. Until then no live baseline is committed.
+  `manvibench --provider replay --replay-dir bench/ci/replay` over all 19 tasks
+  × 2 repeats with zero network access or API keys, then enforces
+  `compare.py --strict-gate --fail-on-regression` against
+  `bench/ci/replay-baseline.json` across pass rate, `prompt_tokens`,
+  `output_tokens`, `wall_s`, `tool_errors`, and per-call tool-call decoding
+  rates (`malformed`, `fallback`, `repair`).
+- **Live hosted + local GPU release gate (`.github/workflows/bench-live.yml`)**:
+  invoked by `.github/workflows/release.yml`, nightly `schedule`, and
+  `workflow_dispatch` (never on `pull_request`). Runs multi-repeat `manvibench`
+  sweeps over all 19 tasks on hosted APIs and self-hosted Linux GPU runners
+  (`[self-hosted, linux, gpu]`, with OS containment, single-model residency,
+  and pinned `--seed`), compares against versioned baselines in
+  `bench/ci/live-baselines/` via `scripts/release-bench-gate.sh`, and blocks
+  release publication on any regression, decoding spike, unserved episode,
+  unseeded local row, or protocol drift. Historical paper tables in
+  `bench/paper/stats-*.json` remain immutable and separate.
 
 `--config` selects a harness variant: `full`, `baseline`, or a single-component
 ablation (`no-envboot`, `no-verifygate`, `no-checklist`, `no-loopbreak`,
