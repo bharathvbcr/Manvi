@@ -84,7 +84,7 @@ func (d *fakePRReviewDevmapClient) Status(_ context.Context) (*mapclient.Status,
 }
 
 func (d *fakePRReviewDevmapClient) Advanced(_ context.Context, q mapclient.AdvancedQuery) (mapclient.AdvancedResult, error) {
-	if q.Kind == "outline" {
+	if q.Kind == mapclient.QuerySkeleton {
 		return mapclient.AdvancedResult{Data: d.outlineJSON}, nil
 	}
 	return mapclient.AdvancedResult{Data: d.impactJSON}, nil
@@ -509,5 +509,107 @@ func TestResolveCommitNamesTheCommitAndRefusesWhatIsNotOne(t *testing.T) {
 		if got, err := ResolveCommit(context.Background(), root, ref); err == nil {
 			t.Errorf("ResolveCommit(%q) = %q, want an error", ref, got)
 		}
+	}
+}
+
+// Tool results leave the machine: what review_grep and the DevMap tools read
+// from the checkout is sent to the provider in the reviewer's next request.
+// A match in a secret-path file, a secret path an outline names, and a
+// credential planted in an ordinary file must never reach the provider.
+func TestPRReviewToolResultsNeverCarrySecretsToTheProvider(t *testing.T) {
+	root, base, head := linearRepo(t, "package main\n\n// A returns two.\nfunc A() int { return 2 }\n")
+	const (
+		plantedKey     = "AKIAZZZZPLANTED00001"
+		secretFileLine = "DB_PASSWORD=hunter2-planted-secret-value"
+		secretPath     = "deploy/.env"
+	)
+	grep := &fakePRReviewGrepClient{matches: []dcgrep.Match{
+		{Path: ".env", LineNumber: 1, Line: secretFileLine},
+		{Path: "pkg/config.go", LineNumber: 12, Line: `key := "` + plantedKey + `"`},
+	}}
+	devmap := &fakePRReviewDevmapClient{
+		outlineJSON: []byte(`{"path":"pkg/config.go","symbols":["Load"],"imports":["` + secretPath + `"],"note":"` + plantedKey + `"}`),
+		impactJSON:  []byte(`{}`),
+	}
+	var (
+		mu     sync.Mutex
+		bodies []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(io.LimitReader(r.Body, 16<<20))
+		var payload struct {
+			Messages []jsontext.Value `json:"messages"`
+		}
+		_ = json.Unmarshal(raw, &payload)
+		mu.Lock()
+		bodies = append(bodies, string(raw))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/vnd.amazon.eventstream")
+		toolUse := func(id, name, input string) [][]byte {
+			start, _ := json.Marshal(map[string]any{"contentBlockIndex": 0, "start": map[string]any{"toolUse": map[string]any{"toolUseId": id, "name": name}}})
+			delta, _ := json.Marshal(map[string]any{"contentBlockIndex": 0, "delta": map[string]any{"toolUse": map[string]any{"input": input}}})
+			return [][]byte{
+				encodeConverseFrame(t, "messageStart", []byte(`{"role":"assistant"}`)),
+				encodeConverseFrame(t, "contentBlockStart", start),
+				encodeConverseFrame(t, "contentBlockDelta", delta),
+				encodeConverseFrame(t, "contentBlockStop", []byte(`{"contentBlockIndex":0}`)),
+				encodeConverseFrame(t, "messageStop", []byte(`{"stopReason":"tool_use"}`)),
+				encodeConverseFrame(t, "metadata", []byte(`{"usage":{"inputTokens":120,"outputTokens":30},"serviceTier":{"type":"flex"}}`)),
+			}
+		}
+		var frames [][]byte
+		switch len(payload.Messages) {
+		case 1:
+			frames = toolUse("call-grep", toolReviewGrep, `{"pattern":"key"}`)
+		case 3:
+			frames = toolUse("call-outline", toolReviewDevmapOutline, `{"path":"pkg/config.go"}`)
+		default:
+			textDelta, _ := json.Marshal(map[string]any{"contentBlockIndex": 0, "delta": map[string]any{"text": `{"summary":"checked config","findings":[]}`}})
+			frames = [][]byte{
+				encodeConverseFrame(t, "messageStart", []byte(`{"role":"assistant"}`)),
+				encodeConverseFrame(t, "contentBlockDelta", textDelta),
+				encodeConverseFrame(t, "messageStop", []byte(`{"stopReason":"end_turn"}`)),
+				encodeConverseFrame(t, "metadata", []byte(`{"usage":{"inputTokens":160,"outputTokens":40},"serviceTier":{"type":"flex"}}`)),
+			}
+		}
+		for _, f := range frames {
+			_, _ = w.Write(f)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	mod := &PRReviewModule{
+		Deps: PRReviewDeps{
+			NewBedrock:            func() llm.Provider { return fakeBedrockProvider(srv) },
+			AllowBuiltinRedaction: true,
+			GrepClient:            func(string) PRReviewGrepClient { return grep },
+			Devmap:                func(string) DevmapClient { return devmap },
+		},
+		noGateRigor: true,
+	}
+	if _, rpcErr := mod.RunPRReview(context.Background(), PRReviewParams{
+		CheckoutPath:   root,
+		BaseSHA:        base,
+		HeadSHA:        head,
+		BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000},
+		EgressConsent:  &PRReviewEgressConsent{Approved: true},
+	}); rpcErr != nil {
+		t.Fatalf("RunPRReview: %+v", rpcErr)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	sawGrep, sawOutline := false, false
+	for i, body := range bodies {
+		for _, secret := range []string{plantedKey, secretFileLine, "hunter2", secretPath} {
+			if strings.Contains(body, secret) {
+				t.Errorf("request %d carried %q to the provider", i+1, secret)
+			}
+		}
+		sawGrep = sawGrep || strings.Contains(body, "pkg/config.go:12")
+		sawOutline = sawOutline || strings.Contains(body, "Load")
+	}
+	if !sawGrep || !sawOutline {
+		t.Fatalf("the tool results never reached the provider (grep %v, outline %v); the test proves nothing", sawGrep, sawOutline)
 	}
 }

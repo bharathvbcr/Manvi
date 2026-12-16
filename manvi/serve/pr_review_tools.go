@@ -295,7 +295,13 @@ func buildPRReviewToolRegistry(b *bus.Bus, grepClient PRReviewGrepClient, devmap
 				if err != nil {
 					return tools.Result{Text: fmt.Sprintf("devmap outline failed: %v", err), IsError: true}
 				}
-				out := string(adv.Data)
+				// An outline names other files (imports, includes) as well as
+				// its own symbols: it is filtered by the same secret-path rule
+				// as the impact answer before it can reach the provider.
+				out, filterErr := filterSecretPathsInDevmapJSON(adv.Data)
+				if filterErr != nil {
+					return tools.Result{Text: fmt.Sprintf("devmap outline filtering failed: %v", filterErr), IsError: true}
+				}
 				if len(out) > maxReviewDevmapBytes {
 					out = out[:maxReviewDevmapBytes] + "\n... (truncated)"
 				}
