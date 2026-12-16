@@ -1043,6 +1043,14 @@ def require_local_server_version(runtime, base_url, probed_version=None,
             f"cannot specify both --local-server-version ({flag_ver!r}) and "
             f"--allow-unversioned-server")
     if flag_ver:
+        # The flag is for a server that reports no version. A different value
+        # where the server does report one would overwrite a measured version
+        # with a typed one, which is what attestation exists to stop.
+        if probed and probed != flag_ver:
+            raise RuntimeError(
+                f"--local-server-version {flag_ver!r} contradicts the version the "
+                f"{runtime or 'local'} server at {base_url} reports ({probed!r}); "
+                f"drop the flag to record the reported version")
         return flag_ver
     if probed:
         return probed

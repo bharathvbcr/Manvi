@@ -48,6 +48,13 @@ func resolveLocalServerVersion(
 		return "", fmt.Errorf("cannot specify both --local-server-version (%q) and --allow-unversioned-server", flagVersion)
 	}
 	if flagVersion != "" {
+		// The flag is for a server that reports no version. Where the server
+		// does report one, a different flag value would overwrite a measured
+		// version with a typed one, which is what attestation exists to stop.
+		if probedVersion != "" && probedVersion != flagVersion {
+			return "", fmt.Errorf("--local-server-version %q contradicts the version the %s server at %s reports (%q); drop the flag to record the reported version",
+				flagVersion, string(rt), baseURL, probedVersion)
+		}
 		return flagVersion, nil
 	}
 	if probedVersion != "" {

@@ -1734,6 +1734,16 @@ try:
           _rt.require_local_server_version("lm-studio", lms_url, allow_unversioned=True) == "unversioned")
     check("require_local_server_version accepts probed vLLM version without flags",
           _rt.require_local_server_version("vllm", vllm_url, probed_version=ver_single) == "0.8.2")
+    try:
+        _rt.require_local_server_version("vllm", vllm_url, probed_version="0.8.2",
+                                         override_version="0.9.0")
+        check("require_local_server_version refuses a flag that contradicts the reported version", False)
+    except RuntimeError as e:
+        check("require_local_server_version refuses a flag that contradicts the reported version",
+              "--local-server-version" in str(e) and "0.9.0" in str(e) and "0.8.2" in str(e), str(e))
+    check("require_local_server_version accepts a flag equal to the reported version",
+          _rt.require_local_server_version("vllm", vllm_url, probed_version="0.8.2",
+                                           override_version="0.8.2") == "0.8.2")
 
     # run.py CLI refuses unversioned LM Studio server before running episodes
     import subprocess as _sp_ver
