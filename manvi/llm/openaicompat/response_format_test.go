@@ -192,3 +192,232 @@ func TestStreamDoesNotFallbackOnContextOverflow400(t *testing.T) {
 		t.Fatalf("expected 1 attempt without fallback on context overflow, got %d", attempts)
 	}
 }
+
+func TestBuildRequestWithModeResponseFormatTextFallbackAndGrammarMutualExclusion(t *testing.T) {
+	rf := &llm.ResponseFormat{
+		Type: "json_schema",
+		JSONSchema: &llm.JSONSchemaSpec{
+			Name:   "pr_review_reply",
+			Strict: true,
+			Schema: json.RawMessage(`{"type":"object","required":["summary","findings"],"properties":{"summary":{"type":"string"},"findings":{"type":"array"}}}`),
+		},
+	}
+	sampleTools := []llm.ToolSchema{{
+		Name:        "review_grep",
+		Description: "Search repository text",
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"pattern":{"type":"string"}},"required":["pattern"]}`),
+	}}
+	adapter := New(Options{
+		Name:                 "local",
+		BaseURL:              "http://127.0.0.1:8080/v1",
+		DefaultMaxTokens:     1024,
+		SendConstrainedTools: true,
+		TextToolFallback:     true,
+		Validate:             func(llm.Request) error { return nil },
+		Header:               func() (http.Header, error) { return http.Header{}, nil },
+	})
+
+	cases := []struct {
+		name               string
+		mode               ToolMode
+		req                llm.Request
+		wantResponseFormat bool
+		wantGrammar        bool
+		wantWireTools      bool
+	}{
+		{
+			name: "text_fallback active tools omits response_format without grammar",
+			mode: ToolModeTextFallback,
+			req: llm.Request{
+				Model:          "qwen2.5-coder:32b",
+				Messages:       []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "review"}}}},
+				Tools:          sampleTools,
+				ResponseFormat: rf,
+			},
+			wantResponseFormat: false,
+			wantGrammar:        false,
+			wantWireTools:      false,
+		},
+		{
+			name: "text_fallback active tools with grammar sends grammar only",
+			mode: ToolModeTextFallback,
+			req: llm.Request{
+				Model:          "qwen2.5-coder:32b",
+				Messages:       []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "review"}}}},
+				Tools:          sampleTools,
+				Grammar:        `root ::= "ok"`,
+				ResponseFormat: rf,
+			},
+			wantResponseFormat: false,
+			wantGrammar:        true,
+			wantWireTools:      false,
+		},
+		{
+			name: "text_fallback NoToolCalls preserves response_format and omits grammar",
+			mode: ToolModeTextFallback,
+			req: llm.Request{
+				Model:          "qwen2.5-coder:32b",
+				Messages:       []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "repair"}}}},
+				Tools:          sampleTools,
+				NoToolCalls:    true,
+				Grammar:        `root ::= "ok"`,
+				ResponseFormat: rf,
+			},
+			wantResponseFormat: true,
+			wantGrammar:        false,
+			wantWireTools:      false,
+		},
+		{
+			name: "text_fallback zero tools preserves response_format and omits grammar",
+			mode: ToolModeTextFallback,
+			req: llm.Request{
+				Model:          "qwen2.5-coder:32b",
+				Messages:       []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "review"}}}},
+				Grammar:        `root ::= "ok"`,
+				ResponseFormat: rf,
+			},
+			wantResponseFormat: true,
+			wantGrammar:        false,
+			wantWireTools:      false,
+		},
+		{
+			name: "native mode active tools preserves response_format and omits grammar",
+			mode: ToolModeNative,
+			req: llm.Request{
+				Model:          "qwen2.5-coder:32b",
+				Messages:       []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "review"}}}},
+				Tools:          sampleTools,
+				Grammar:        `root ::= "ok"`,
+				ResponseFormat: rf,
+			},
+			wantResponseFormat: true,
+			wantGrammar:        false,
+			wantWireTools:      true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			wire, err := adapter.buildRequestWithMode(tc.req, tc.mode)
+			if err != nil {
+				t.Fatalf("buildRequestWithMode: %v", err)
+			}
+			raw, err := json.Marshal(wire)
+			if err != nil {
+				t.Fatalf("json.Marshal: %v", err)
+			}
+			var decoded map[string]any
+			if err := json.Unmarshal(raw, &decoded); err != nil {
+				t.Fatalf("json.Unmarshal: %v", err)
+			}
+			_, hasRF := decoded["response_format"]
+			_, hasGrammar := decoded["grammar"]
+			_, hasTools := decoded["tools"]
+
+			if hasRF && hasGrammar {
+				t.Fatalf("wire body serialized both grammar and response_format: %s", string(raw))
+			}
+			if hasRF != tc.wantResponseFormat {
+				t.Errorf("has response_format = %v, want %v (body=%s)", hasRF, tc.wantResponseFormat, string(raw))
+			}
+			if hasGrammar != tc.wantGrammar {
+				t.Errorf("has grammar = %v, want %v (body=%s)", hasGrammar, tc.wantGrammar, string(raw))
+			}
+			if hasTools != tc.wantWireTools {
+				t.Errorf("has tools = %v, want %v (body=%s)", hasTools, tc.wantWireTools, string(raw))
+			}
+		})
+	}
+}
+
+func TestStreamTextFallbackActiveToolsOmitsResponseFormatWithoutRetryOrDrop(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		attempts int
+		bodies   []map[string]any
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		attempts++
+		bodies = append(bodies, body)
+		mu.Unlock()
+		if _, hasRF := body["response_format"]; hasRF {
+			http.Error(w, `{"error":"response_format conflicts with grammar / text-fallback tools"}`, http.StatusUnprocessableEntity)
+			return
+		}
+		writeSSETextResponse(w, `<tool_call>{"name":"review_grep","arguments":{"pattern":"func A"}}</tool_call>`)
+	}))
+	defer srv.Close()
+
+	adapter := New(Options{
+		Name:                 "local",
+		BaseURL:              srv.URL,
+		DefaultMaxTokens:     1024,
+		SendConstrainedTools: true,
+		TextToolFallback:     true,
+		ResolveToolMode:      func(context.Context, llm.Request) ToolMode { return ToolModeTextFallback },
+		Validate:             func(llm.Request) error { return nil },
+		Header:               func() (http.Header, error) { return http.Header{}, nil },
+	})
+
+	stream, err := adapter.Stream(context.Background(), llm.Request{
+		Model:    "qwen2.5-coder:32b",
+		Messages: []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "review"}}}},
+		Tools: []llm.ToolSchema{{
+			Name:        "review_grep",
+			Description: "Search repository text",
+			InputSchema: json.RawMessage(`{"type":"object","properties":{"pattern":{"type":"string"}},"required":["pattern"]}`),
+		}},
+		Grammar: `root ::= "ok"`,
+		ResponseFormat: &llm.ResponseFormat{
+			Type: "json_schema",
+			JSONSchema: &llm.JSONSchemaSpec{
+				Name:   "pr_review_reply",
+				Strict: true,
+				Schema: json.RawMessage(`{"type":"object"}`),
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Stream failed: %v", err)
+	}
+	defer func() { _ = stream.Close() }()
+	for {
+		_, err := stream.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("stream.Next: %v", err)
+		}
+	}
+	resp, err := stream.Response()
+	if err != nil {
+		t.Fatalf("stream.Response: %v", err)
+	}
+	if resp.Decoding.ResponseFormatDropped {
+		t.Fatalf("expected ResponseFormatDropped=false when omitted intentionally, got %+v", resp.Decoding)
+	}
+	var sawToolCall bool
+	for _, block := range resp.Message.Content {
+		if tc, ok := block.(llm.ToolCallBlock); ok && tc.Name == "review_grep" {
+			sawToolCall = true
+		}
+	}
+	if !sawToolCall {
+		t.Fatalf("expected review_grep tool call recovered from text fallback, got %+v", resp.Message.Content)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if attempts != 1 {
+		t.Fatalf("expected 1 HTTP attempt (zero 422 retries), got %d", attempts)
+	}
+	if _, hasRF := bodies[0]["response_format"]; hasRF {
+		t.Fatalf("expected response_format omitted on wire body: %+v", bodies[0])
+	}
+	if _, hasGrammar := bodies[0]["grammar"]; !hasGrammar {
+		t.Fatalf("expected grammar present on wire body: %+v", bodies[0])
+	}
+}
