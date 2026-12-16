@@ -12,9 +12,16 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/openaicompat"
 )
+
+func init() {
+	if err := flags.DeclareRuntimeEnv(ConstrainedToolsEnvVar); err != nil {
+		panic(err)
+	}
+}
 
 // ConstrainedToolsEnvVar is the opt-in experiment switch that enables
 // runtime-aware constrained local tool decoding (CRANE-style GBNF for
@@ -80,6 +87,18 @@ var schemaAnnotationKeywords = map[string]struct{}{
 	"writeOnly":   {},
 	"$schema":     {},
 	"$id":         {},
+}
+
+// ConstrainedToolsEnabled reports whether MANVI_EXP_LOCAL_CONSTRAINED_TOOLS
+// is explicitly enabled in the process environment.
+func ConstrainedToolsEnabled() bool {
+	return localConstrainedToolsEnabled()
+}
+
+// constrainedToolsEnabled reports whether constrained local tool decoding is
+// enabled either via Adapter Config or via MANVI_EXP_LOCAL_CONSTRAINED_TOOLS.
+func (a *Adapter) constrainedToolsEnabled() bool {
+	return a.cfg.ConstrainedTools || localConstrainedToolsEnabled()
 }
 
 // localConstrainedToolsEnabled reports whether MANVI_EXP_LOCAL_CONSTRAINED_TOOLS
@@ -203,7 +222,7 @@ func (a *Adapter) applyConstrainedTools(req *llm.Request, mode openaicompat.Tool
 		return ""
 	}
 	rt, _, _, ok := a.cachedRuntime()
-	enabled := localConstrainedToolsEnabled()
+	enabled := a.constrainedToolsEnabled()
 	if !ok || rt != RuntimeLlamaCPP {
 		clearConstraintFields(req)
 		if !enabled {

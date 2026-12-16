@@ -29,41 +29,42 @@ import (
 // RunnerConfig controls a manvibench sweep over bench/tasks/ or a pinned
 // public-repo manifest.
 type RunnerConfig struct {
-	BenchRoot        string
-	TasksDir         string
-	ManifestPath     string
-	ResultsDir       string
-	WorkDir          string
-	Provider         string
-	ReplayDir        string
-	Model            string
-	Runtime          string
-	ConfigName       string
-	Tag              string
-	Tasks            []string
-	Harnesses        []string
-	ManviCLI         bool
-	ScheduleMode     string
-	ScheduleSeed     int64
-	HarnessBinaries  map[string]string
-	DriverOverrides  map[string]HarnessDriver
-	Repeat           int
-	RepOffset        int
-	MaxSteps         int
-	Timeout          time.Duration
-	Effort           string
-	EffortCeiling    string
-	Seed             *int
-	Temperature      *float64
-	TopP             *float64
-	NumCtx           int
-	NumPredict       int
-	Think            bool
-	BaseURL          string
-	CoreToolsOnly    bool
-	Force            bool
-	ShareGPU         bool
-	AllowUncontained bool
+	BenchRoot          string
+	TasksDir           string
+	ManifestPath       string
+	ResultsDir         string
+	WorkDir            string
+	Provider           string
+	ReplayDir          string
+	Model              string
+	Runtime            string
+	ConfigName         string
+	Tag                string
+	Tasks              []string
+	Harnesses          []string
+	ManviCLI           bool
+	ScheduleMode       string
+	ScheduleSeed       int64
+	HarnessBinaries    map[string]string
+	DriverOverrides    map[string]HarnessDriver
+	Repeat             int
+	RepOffset          int
+	MaxSteps           int
+	Timeout            time.Duration
+	Effort             string
+	EffortCeiling      string
+	Seed               *int
+	Temperature        *float64
+	TopP               *float64
+	NumCtx             int
+	NumPredict         int
+	Think              bool
+	StrictToolDecoding bool
+	BaseURL            string
+	CoreToolsOnly      bool
+	Force              bool
+	ShareGPU           bool
+	AllowUncontained   bool
 	// AllowRemoteBaseURL lets a --provider local run target a server that is
 	// not on loopback (--allow-remote-base-url). Off, such a run is refused.
 	AllowRemoteBaseURL bool
@@ -295,9 +296,12 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		}
 	}
 
-	var tasks []Task
+	var (
+		tasks   []Task
+		extProv ExternalSuiteProvenance
+	)
 	if strings.TrimSpace(cfg.ManifestPath) != "" {
-		tasks, err = LoadTasksFromManifest(cfg.ManifestPath, cfg.Tasks)
+		tasks, extProv, err = LoadManifest(cfg.ManifestPath, cfg.Tasks)
 	} else {
 		tasks, err = LoadTasks(cfg.TasksDir, cfg.Tasks)
 	}
@@ -481,7 +485,8 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		"dcverify_gate":         cfg.DCVerifyGate,
 		"post_turn_max_bounces": effectiveMaxBounces,
 	}
-	protocol := buildProtocol(ctx, cfg, reg, providerName, maxSteps, allowUncontained)
+	strictToolDecoding := cfg.StrictToolDecoding || (providerName == local.Name && local.ConstrainedToolsEnabled())
+	protocol := buildProtocol(ctx, cfg, reg, providerName, maxSteps, allowUncontained, strictToolDecoding, extProv)
 	protocol["schedule_mode"] = scheduleMode
 	protocol["schedule_seed"] = cfg.ScheduleSeed
 	protocol["end_of_turn_check"] = gateActive
@@ -499,6 +504,9 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		protocol["env_client_platform"] = runtime.GOOS + "/" + runtime.GOARCH
 	}
 	stampLocalEndpoint(protocol, resolvedLocal)
+	if err := ValidateProtocol(protocol); err != nil {
+		return RunResult{}, fmt.Errorf("validate protocol: %w", err)
+	}
 	runMeta := map[string]any{
 		"runner":           "manvibench",
 		"started_at":       time.Now().UTC().Format(time.RFC3339),
@@ -565,7 +573,7 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 
 			payload, transcript, err := runOneEpisodeWithDriver(
 				ctx, cfg, reg, rd.driver, task, round.Rep, epSeed, maxSteps,
-				allowUncontained, modelLabel, devmapCfg, gateSettings, harnessConfigMeta, harnessProtocol, runMeta, resolvedLocal,
+				allowUncontained, strictToolDecoding, modelLabel, devmapCfg, gateSettings, harnessConfigMeta, harnessProtocol, runMeta, resolvedLocal,
 			)
 			if err != nil {
 				return RunResult{}, err
@@ -706,6 +714,9 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		"episodes":              allRows,
 		"rows":                  []any{},
 	}
+	if err := ValidateProtocol(protocol); err != nil {
+		return RunResult{}, fmt.Errorf("validate summary protocol: %w", err)
+	}
 	if err := WriteJSONAtomic(filepath.Join(outdir, "summary.json"), summary); err != nil {
 		return RunResult{}, err
 	}
@@ -730,6 +741,7 @@ func runOneEpisodeWithDriver(
 	epSeed *int,
 	maxSteps int,
 	allowUncontained bool,
+	strictToolDecoding bool,
 	cellModel string,
 	devmapCfg DevMapConfig,
 	gate episodeGate,
@@ -781,26 +793,27 @@ func runOneEpisodeWithDriver(
 	}
 
 	driverOut, err := driver.RunEpisode(ctx, EpisodeRequest{
-		Task:             task,
-		Rep:              rep,
-		SandboxDir:       sandboxDir,
-		PrivateTmpDir:    privateTmpDir,
-		BenchRoot:        cfg.BenchRoot,
-		Model:            cfg.Model,
-		MaxSteps:         maxSteps,
-		Timeout:          cfg.Timeout,
-		AllowUncontained: allowUncontained,
-		Effort:           cfg.Effort,
-		EffortCeiling:    cfg.EffortCeiling,
-		Notes:            cfg.Notes,
-		Flags:            reg,
-		ReplayDir:        cfg.ReplayDir,
-		ProviderOverride: cfg.ProviderOverride,
-		SubAgentOverride: cfg.SubAgentOverride,
-		ResolvedLocal:    resolvedLocal,
-		DevMapEnabled:    devmapCfg.Mode == DevMapModeOn,
-		ExtraDenyPaths:   devmapDeny,
-		Gate:             gate,
+		Task:               task,
+		Rep:                rep,
+		SandboxDir:         sandboxDir,
+		PrivateTmpDir:      privateTmpDir,
+		BenchRoot:          cfg.BenchRoot,
+		Model:              cfg.Model,
+		MaxSteps:           maxSteps,
+		Timeout:            cfg.Timeout,
+		AllowUncontained:   allowUncontained,
+		StrictToolDecoding: strictToolDecoding,
+		Effort:             cfg.Effort,
+		EffortCeiling:      cfg.EffortCeiling,
+		Notes:              cfg.Notes,
+		Flags:              reg,
+		ReplayDir:          cfg.ReplayDir,
+		ProviderOverride:   cfg.ProviderOverride,
+		SubAgentOverride:   cfg.SubAgentOverride,
+		ResolvedLocal:      resolvedLocal,
+		DevMapEnabled:      devmapCfg.Mode == DevMapModeOn,
+		ExtraDenyPaths:     devmapDeny,
+		Gate:               gate,
 	})
 	if err != nil {
 		return EpisodePayload{}, nil, err
@@ -1219,6 +1232,9 @@ func refuseUnappliedProtocolFlags(cfg RunnerConfig, providerName string) error {
 		}
 		if cfg.Think {
 			unapplied = append(unapplied, "--think")
+		}
+		if cfg.StrictToolDecoding {
+			unapplied = append(unapplied, "--strict-tool-decoding")
 		}
 		if len(unapplied) > 0 {
 			return fmt.Errorf("%s apply only to --provider %s; provider %q would not receive them, so recording them in the run's protocol would mislabel it",

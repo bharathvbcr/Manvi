@@ -1,0 +1,32 @@
+{
+  "protocol_schema_version": 1,
+  "protocol_keys": [
+    "max_steps",
+    "max_wall",
+    "num_ctx",
+    "num_predict",
+    "temperature",
+    "top_p",
+    "think",
+    "reasoning_effort",
+    "share_gpu",
+    "concurrency",
+    "shell_env",
+    "strict_tool_decoding",
+    "local_runtime",
+    "local_base_url",
+    "local_base_url_class",
+    "env_node",
+    "env_gpu",
+    "env_platform",
+    "env_ollama_version",
+    "env_api_provider",
+    "env_api_endpoint",
+    "external_suite",
+    "external_suite_version",
+    "external_split_id"
+  ],
+  "provenance_keys": [
+    "env_client_node"
+  ]
+}

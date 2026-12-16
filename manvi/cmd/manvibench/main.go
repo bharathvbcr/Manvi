@@ -57,6 +57,7 @@ func runCLI(args []string) error {
 		numCtx             int
 		numPredict         int
 		think              bool
+		strictToolDecoding bool
 		baseURL            string
 		coreToolsOnly      bool
 		force              bool
@@ -103,6 +104,7 @@ func runCLI(args []string) error {
 	fs.IntVar(&numCtx, "num-ctx", 0, "Context window size in tokens, 0 uses the server default (--provider local only)")
 	fs.IntVar(&numPredict, "num-predict", 0, "Maximum output tokens per turn, 0 uses the server default (--provider local only)")
 	fs.BoolVar(&think, "think", false, "Declare the local server supports reasoning (--provider local only)")
+	fs.BoolVar(&strictToolDecoding, "strict-tool-decoding", false, "Enable constrained local tool decoding and stamp strict_tool_decoding=true (--provider local only)")
 	fs.StringVar(&baseURL, "base-url", "", "Override the provider API base URL (local, xai and gemini only; e.g. http://127.0.0.1:8000/v1)")
 	fs.BoolVar(&coreToolsOnly, "core-tools-only", false, "Restrict offered tools to the core subset")
 	fs.BoolVar(&force, "force", false, "Re-run episodes even if {task}.rep{n}.json already exists")
@@ -208,6 +210,7 @@ func runCLI(args []string) error {
 		NumCtx:             numCtx,
 		NumPredict:         numPredict,
 		Think:              think,
+		StrictToolDecoding: strictToolDecoding,
 		BaseURL:            baseURL,
 		CoreToolsOnly:      coreToolsOnly,
 		Force:              force,

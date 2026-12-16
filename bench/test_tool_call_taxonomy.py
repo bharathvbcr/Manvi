@@ -300,6 +300,17 @@ check("empty/legacy rows with 0 calls yield None per-call rates",
       and rates_empty["fallback_rate_per_call"] is None
       and rates_empty["repair_rate_per_call"] is None)
 
+# Versioned stamps fail closed in protocol_diff when strict_tool_decoding or any required key is omitted.
+from mh.pool import PROTOCOL_SCHEMA_VERSION  # noqa: E402
+_ver_full = {k: None for k in PROTOCOL_KEYS}
+_ver_full.update(p_def)
+_ver_full["protocol_schema_version"] = PROTOCOL_SCHEMA_VERSION
+_ver_no_strict = {k: v for k, v in _ver_full.items() if k != "strict_tool_decoding"}
+check("protocol_diff flags missing strict_tool_decoding on versioned stamps",
+      "strict_tool_decoding" in protocol_diff(_ver_no_strict, _ver_full)
+      and "strict_tool_decoding" in protocol_diff(_ver_no_strict, dict(_ver_no_strict)),
+      f"{protocol_diff(_ver_no_strict, _ver_full)}")
+
 print(f"{len(PASS)} passed, {len(FAIL)} failed")
 if FAIL:
     sys.exit(1)
