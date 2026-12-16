@@ -1284,6 +1284,9 @@ func mergeDecoding(into, from llm.DecodingReport) llm.DecodingReport {
 	if into.ConstrainedToolsSkipped == "" {
 		into.ConstrainedToolsSkipped = from.ConstrainedToolsSkipped
 	}
+	if into.ResponseFormatOmitted == "" {
+		into.ResponseFormatOmitted = from.ResponseFormatOmitted
+	}
 	if len(into.UnknownKinds) > 0 {
 		into.UnknownKinds = append([]string(nil), into.UnknownKinds...)
 	}
@@ -2340,6 +2343,7 @@ func (l *Loop) absorbResponse(ctx context.Context, out *Outcome, step int, respo
 			ArgumentsRepaired:       response.Decoding.ArgumentsRepaired,
 			DuplicateIDsRefused:     response.Decoding.DuplicateIDsRefused,
 			ConstrainedToolsSkipped: response.Decoding.ConstrainedToolsSkipped,
+			ResponseFormatOmitted:   response.Decoding.ResponseFormatOmitted,
 			UnknownKinds:            response.Decoding.UnknownKinds,
 			UnknownKindsMore:        response.Decoding.UnknownKindsMore,
 		}); err != nil {
@@ -3239,7 +3243,8 @@ func (l *Loop) assembleRequest(ctx context.Context, prepared preparedHistory) (l
 	}
 
 	if l.cfg.AssertInvariant {
-		if err := session.AssertModelVisible(l.log, request.Messages); err != nil {
+		textOnlyTools := llm.RequiresTextOnlyToolHistory(ctx, l.cfg.Provider, request.Model)
+		if err := session.AssertModelVisibleFor(l.log, request.Messages, textOnlyTools); err != nil {
 			return llm.Request{}, err
 		}
 	}

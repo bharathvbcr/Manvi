@@ -22,7 +22,7 @@ func TestImageInvariantChecksBytesIncludingToolResults(t *testing.T) {
 		} else {
 			sent[0].Content[0].(llm.ImageBlock).Data[0] = 9
 		}
-		if err := sameVisibleContent(logged, sent[0]); err == nil {
+		if err := sameVisibleContent(logged, sent[0], false); err == nil {
 			t.Fatalf("changed image accepted; nested=%v", nested)
 		}
 	}
