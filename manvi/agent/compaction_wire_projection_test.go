@@ -365,7 +365,7 @@ func TestEmptiedReasoningOnlyAssistantMessageCompactsCorrectResult(t *testing.T)
 		})
 		if _, err := log.Append(session.ToolResult, session.ToolResultData{
 			ToolCallID: id,
-			Text:       bigOutput(80, fmt.Sprintf("round_%d", i)),
+			Text:       bigOutput(100, fmt.Sprintf("round_%d", i)),
 		}); err != nil {
 			t.Fatal(err)
 		}

@@ -1134,23 +1134,26 @@ func (f *listedFilter) keep(matches []dcgrep.Match) []dcgrep.Match {
 // searchAttempt is one pass of searchUnrefused: a search that never reads a file the read gate refuses,
 // and returns those files alongside it, computed from the candidate set.
 //
-// The engine takes no exclude list, so refused files cannot be removed from
-// its walk. The alternative, searching everything and dropping their matches
-// afterwards, makes every other field of the reply depend on them: the cap is
-// spent on matches nobody sees, so `count`, `truncated`, `limit`,
-// `files_searched` and the withheld report all move with the pattern. So the
-// candidate files are listed first — through the same walk, so the same set the
-// search would open — the refused ones are identified by name and inode alone,
-// and the search is then issued only over subtrees and single files that hold
-// none of them. The reply cannot depend on what is inside a file that was
-// never opened.
+// Searching everything and dropping refused matches afterwards would make every
+// other field of the reply depend on them: the cap is spent on matches nobody
+// sees, so `count`, `truncated`, `limit`, `files_searched` and the withheld
+// report all move with the pattern. So the candidate files are listed first —
+// through the same walk, so the same set the search would open — and the
+// refused ones are identified by name and inode alone. When the configured
+// dcgrep binary advertises `exclude_paths`, a single search is issued with the
+// sorted refused paths in `Request.ExcludePaths` so the engine skips them before
+// opening or counting. Against older dcgrep binaries without `exclude_paths`,
+// the legacy fallback partitions the tree into clean subtrees and single files
+// via `searchTargets` and `runPartitionedSubsearches`. Either way, the reply
+// cannot depend on what is inside a file that was never opened.
 //
 // The listing and one unpartitioned search start together, two goroutines under
 // one cancellable context, so the common case, where nothing is refused, costs
 // the slower of the two rather than their sum. If the listing shows anything
 // refused, that speculative search is discarded without being read: it did open
 // the refused files, but nothing of its result, not a count, not an error,
-// reaches the reply, and the partitioned path below runs instead.
+// reaches the reply, and the excluded (or legacy partitioned) path below runs
+// instead.
 func (r *Registry) searchAttempt(ctx context.Context, req dcgrep.Request) (*grepOutcome, map[string]string, *listedTree, error) {
 	if req.MaxResults < 0 {
 		return nil, nil, nil, fmt.Errorf("max_results must not be negative, got %d", req.MaxResults)
@@ -1190,8 +1193,8 @@ func (r *Registry) searchAttempt(ctx context.Context, req dcgrep.Request) (*grep
 		return nil, nil, nil, fmt.Errorf("the path holds more than %d files, so the files the read gate "+
 			"withholds cannot all be identified; search a narrower path", grepListCeiling)
 	}
-	refused, stamps := r.judgeListing(listing.Paths)
-	tree := &listedTree{paths: listing.Paths, snap: r.snapshotTree(listing.Paths, stamps, started)}
+	refused, stamps, dirStamps := r.judgeListing(listing.Paths)
+	tree := &listedTree{paths: listing.Paths, snap: r.snapshotTree(listing.Paths, stamps, dirStamps, started)}
 	tree.snap = r.stampSearchTree(tree.snap, req.Path, started)
 	keep := &listedFilter{listed: listing.Paths, refused: refused}
 	if len(refused) > 0 {
@@ -1205,6 +1208,12 @@ func (r *Registry) searchAttempt(ctx context.Context, req dcgrep.Request) (*grep
 			return nil, nil, nil, s.err
 		}
 		res := s.res
+		out.matches, out.truncated, out.limit = keep.keep(res.Matches), res.Truncated, res.Limit
+		out.filesPruned = res.FilesPruned
+		out.filesSearched, out.skipped, out.ignoreRules = res.FilesSearched, res.Skipped, res.IgnoreRulesApplied
+	} else if res, excluded, searchErr := r.searchExcluding(ctx, req, refused); searchErr != nil {
+		return nil, nil, nil, searchErr
+	} else if excluded {
 		out.matches, out.truncated, out.limit = keep.keep(res.Matches), res.Truncated, res.Limit
 		out.filesPruned = res.FilesPruned
 		out.filesSearched, out.skipped, out.ignoreRules = res.FilesSearched, res.Skipped, res.IgnoreRulesApplied
@@ -1266,6 +1275,41 @@ func (r *Registry) searchAttempt(ctx context.Context, req dcgrep.Request) (*grep
 		return nil, nil, nil, errTreeMovedDuringSearch
 	}
 	return out, refused, tree, nil
+}
+
+// grepExcludeProbe reports whether a search may hand the engine the refused
+// names in Request.ExcludePaths: the client's advertised capability. Tests
+// replace it to drive the partitioned path, or to model a probe that the search
+// itself then contradicts.
+var grepExcludeProbe = func(ctx context.Context, c *dcgrep.Client) bool {
+	return c.SupportsExcludePaths(ctx)
+}
+
+// searchExcluding runs the single post-listing search with the refused names,
+// sorted, in Request.ExcludePaths. It reports false with no error when the
+// engine takes no exclude list, whether the probe said so or the search refused
+// with dcgrep.ErrExcludePathsUnsupported after the probe said otherwise; the
+// caller then takes the partitioned path. The client makes that refusal before
+// any process starts, so nothing of the refused attempt can reach the reply.
+func (r *Registry) searchExcluding(ctx context.Context, req dcgrep.Request, refused map[string]string) (*dcgrep.Result, bool, error) {
+	if !grepExcludeProbe(ctx, r.deps.Grep) {
+		return nil, false, nil
+	}
+	exclude := make([]string, 0, len(refused))
+	for name := range refused {
+		exclude = append(exclude, name)
+	}
+	sort.Strings(exclude)
+	sub := req
+	sub.ExcludePaths = exclude
+	res, err := r.deps.Grep.Search(ctx, sub)
+	switch {
+	case errors.Is(err, dcgrep.ErrExcludePathsUnsupported):
+		return nil, false, nil
+	case err != nil:
+		return nil, false, err
+	}
+	return res, true, nil
 }
 
 // errTreeMovedDuringSearch is searchAttempt's report that the engine walked
@@ -1380,22 +1424,23 @@ func (r *Registry) revalidateMatches(matches []dcgrep.Match) error {
 // was 15x the cost of the search it gated. A test holds the two equal on a
 // mixed tree.
 func (r *Registry) candidateRefusals(names []string) map[string]string {
-	refused, _ := r.judgeListing(names)
+	refused, _, _ := r.judgeListing(names)
 	return refused
 }
 
 // judgeListing is candidateRefusals that also hands back, for each name, the
-// stamp read from the very lstat the verdict was made on, so recording a
-// snapshot of the listing costs no further syscall for the names the shortcut
-// handles. A name judged the long way, or whose lstat failed, has no stamp
-// here (ok false) and snapshotTree reads it itself.
-func (r *Registry) judgeListing(names []string) (map[string]string, []stampedName) {
+// stamp read from the very lstat the verdict was made on, and the directory
+// stamps recorded by plainDirs, so recording a snapshot of the listing costs no
+// further syscall for the names and directories the shortcut handles. A name
+// judged the long way, or whose lstat failed, has no stamp here (ok false) and
+// snapshotTree reads it itself.
+func (r *Registry) judgeListing(names []string) (map[string]string, []stampedName, map[string]fsStamp) {
 	// Each verdict is a few filesystem calls and they are independent, so they
 	// run on a bounded pool: profiled at 3,000 files, the time was all in those
 	// calls.
 	rules := make([]string, len(names))
 	stamps := make([]stampedName, len(names))
-	dirs := &plainDirs{root: r.deps.Root, known: map[string]bool{}}
+	dirs := &plainDirs{root: r.deps.Root, known: map[string]dirVerdict{}}
 	workers := min(grepRefusalWorkers, len(names))
 	var next atomic.Int64
 	var wg sync.WaitGroup
@@ -1419,7 +1464,13 @@ func (r *Registry) judgeListing(names []string) (map[string]string, []stampedNam
 			refused[name] = rules[i]
 		}
 	}
-	return refused, stamps
+	dirStamps := make(map[string]fsStamp, len(dirs.known))
+	for dir, v := range dirs.known {
+		if v.stamp.ok {
+			dirStamps[dir] = v.stamp.st
+		}
+	}
+	return refused, stamps, dirStamps
 }
 
 // candidateRefusal is the verdict for one listed name. The shortcut is used
@@ -1447,6 +1498,15 @@ func (r *Registry) candidateRefusal(name string, dirs *plainDirs) (string, stamp
 		return string(policy.RuleSecretRead), stampedName{}
 	}
 	full := filepath.Join(r.deps.Root, filepath.FromSlash(name))
+	if st, ok := lstatStamp(full); ok {
+		if !st.isRegular() {
+			return r.readRefusal(name), stampedName{}
+		}
+		if st.nlink != 1 {
+			return ruleAliasedRead, stampedName{st, true}
+		}
+		return "", stampedName{st, true}
+	}
 	fi, err := safefile.Lstat(full)
 	if err != nil || !fi.Mode().IsRegular() {
 		return r.readRefusal(name), stampedName{}
@@ -1492,12 +1552,19 @@ func cleanName(name string) bool {
 	return true
 }
 
+// dirVerdict holds a plainDirs verdict together with the lstat stamp read while
+// checking that directory, so snapshotTree does not re-stat it.
+type dirVerdict struct {
+	plain bool
+	stamp stampedName
+}
+
 // plainDirs answers, once per directory, whether every component of a
 // repository-relative directory is a real directory rather than a symlink.
 type plainDirs struct {
 	root  string
 	mu    sync.Mutex
-	known map[string]bool
+	known map[string]dirVerdict
 }
 
 func (p *plainDirs) plain(dir string) bool {
@@ -1505,15 +1572,26 @@ func (p *plainDirs) plain(dir string) bool {
 		return true
 	}
 	p.mu.Lock()
-	verdict, seen := p.known[dir]
+	v, seen := p.known[dir]
 	p.mu.Unlock()
 	if seen {
-		return verdict
+		return v.plain
 	}
-	fi, err := safefile.Lstat(filepath.Join(p.root, filepath.FromSlash(dir)))
-	verdict = err == nil && fi != nil && fi.IsDir() && fi.Mode()&fs.ModeSymlink == 0 && p.plain(path.Dir(dir))
+	full := filepath.Join(p.root, filepath.FromSlash(dir))
+	var isDir bool
+	var stamp stampedName
+	if st, ok := lstatStamp(full); ok {
+		isDir = st.isDir()
+		stamp = stampedName{st: st, ok: true}
+	} else if fi, err := safefile.Lstat(full); err == nil && fi != nil {
+		isDir = fi.IsDir() && fi.Mode()&fs.ModeSymlink == 0
+		if st, ok := stampOfInfo(fi); ok {
+			stamp = stampedName{st: st, ok: true}
+		}
+	}
+	verdict := isDir && p.plain(path.Dir(dir))
 	p.mu.Lock()
-	p.known[dir] = verdict
+	p.known[dir] = dirVerdict{plain: verdict, stamp: stamp}
 	p.mu.Unlock()
 	return verdict
 }

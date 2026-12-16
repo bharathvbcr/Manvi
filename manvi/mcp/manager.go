@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -21,6 +22,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/bharathvbcr/Manvi/manvi/internal/hygiene"
 	"github.com/bharathvbcr/Manvi/manvi/internal/rootedpath"
 	"github.com/bharathvbcr/Manvi/manvi/internal/treefile"
 )
@@ -946,6 +948,14 @@ type Manager struct {
 	// waits for every in-progress startup to close its child process before
 	// returning.
 	flightWG sync.WaitGroup
+	// toolCacheInvalidated holds listeners notified whenever a live client
+	// clears its cached tool listing (Close, notifications/tools/list_changed,
+	// stream EOF, or reconnect).
+	toolCacheInvalidated []toolCacheListener
+	nextListenerID       uint64
+	// serverDiags holds bounded per-server diagnostics recorded when no live
+	// client exists yet (such as uncompilable static plugin schemas).
+	serverDiags map[string][]string
 }
 
 // flight is one connection being made. Callers that arrive while it is in
@@ -965,14 +975,15 @@ func NewManager(root string) *Manager {
 		initialRoots = []Root{r}
 	}
 	return &Manager{
-		configs:    make(map[string]ServerConfig),
-		clients:    make(map[string]*Client),
-		plugins:    make(map[string]*PluginManifest),
-		flights:    make(map[string]*flight),
-		root:       root,
-		roots:      initialRoots,
-		lifeCtx:    lifeCtx,
-		lifeCancel: lifeCancel,
+		configs:     make(map[string]ServerConfig),
+		clients:     make(map[string]*Client),
+		plugins:     make(map[string]*PluginManifest),
+		flights:     make(map[string]*flight),
+		serverDiags: make(map[string][]string),
+		root:        root,
+		roots:       initialRoots,
+		lifeCtx:     lifeCtx,
+		lifeCancel:  lifeCancel,
 	}
 }
 
@@ -1916,6 +1927,19 @@ func (m *Manager) connect(ctx context.Context, name string, cfg ServerConfig) (*
 	m.clients[name] = client
 	m.mu.Unlock()
 
+	client.setOnToolCacheClear(func() {
+		m.mu.RLock()
+		current := m.clients[name]
+		m.mu.RUnlock()
+		if current != nil && current != client && current.Alive() {
+			return
+		}
+		m.notifyToolCacheInvalidated(name)
+	})
+	if hadPrevious {
+		m.notifyToolCacheInvalidated(name)
+	}
+
 	// The client just displaced is dead — its stdout ended — and it has to be
 	// closed here, because this is the last reference to it. Dead stdout is not
 	// a dead process: the child may still be running with its stdin open, never
@@ -2225,29 +2249,112 @@ func (m *Manager) Unavailable() error {
 	return m.unavailable()
 }
 
-// Diagnostics returns what a connected server has said about itself. Empty when
-// the server is not connected — this reports a live client's record, it does
-// not start one.
+// toolCacheListener is one OnToolCacheInvalidated subscription.
+type toolCacheListener struct {
+	id uint64
+	fn func(serverName string)
+}
+
+// OnToolCacheInvalidated registers a callback invoked whenever a server's live
+// tool cache is cleared (on Client.Close, notifications/tools/list_changed,
+// unexpected stream EOF, or reconnect). The returned func removes it; calling it
+// more than once is harmless. A subscriber that outlives its interest must call
+// it, or the manager keeps it, and everything it references, for its lifetime.
+func (m *Manager) OnToolCacheInvalidated(fn func(serverName string)) (unsubscribe func()) {
+	if m == nil || fn == nil {
+		return func() {}
+	}
+	m.mu.Lock()
+	m.nextListenerID++
+	id := m.nextListenerID
+	m.toolCacheInvalidated = append(m.toolCacheInvalidated, toolCacheListener{id: id, fn: fn})
+	m.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			m.mu.Lock()
+			m.toolCacheInvalidated = slices.DeleteFunc(m.toolCacheInvalidated,
+				func(l toolCacheListener) bool { return l.id == id })
+			m.mu.Unlock()
+		})
+	}
+}
+
+func (m *Manager) notifyToolCacheInvalidated(serverName string) {
+	if m == nil || serverName == "" {
+		return
+	}
+	m.mu.RLock()
+	listeners := slices.Clone(m.toolCacheInvalidated)
+	m.mu.RUnlock()
+	for _, l := range listeners {
+		l.fn(serverName)
+	}
+}
+
+// RecordDiagnostic records a diagnostic message for serverName. When a live
+// client is connected, it is appended to that client's diagnostic ring;
+// otherwise it is kept in a bounded per-server buffer on the manager.
+func (m *Manager) RecordDiagnostic(serverName, msg string) {
+	if m == nil || serverName == "" || msg == "" {
+		return
+	}
+	m.mu.RLock()
+	client := m.clients[serverName]
+	m.mu.RUnlock()
+	if client != nil {
+		client.recordError(msg)
+		return
+	}
+	escaped := hygiene.EscapeLine(msg)
+	m.mu.Lock()
+	if m.serverDiags == nil {
+		m.serverDiags = make(map[string][]string)
+	}
+	buf := m.serverDiags[serverName]
+	if len(buf) >= maxServerErrors {
+		copy(buf, buf[1:])
+		buf = buf[:len(buf)-1]
+	}
+	m.serverDiags[serverName] = append(buf, escaped)
+	m.mu.Unlock()
+}
+
+// Diagnostics returns what a connected server has said about itself plus any
+// manager-recorded diagnostics for that server. Empty when nothing has been
+// recorded — this does not start a server.
 func (m *Manager) Diagnostics(name string) []string {
 	m.mu.RLock()
 	client := m.clients[name]
+	mgrDiags := append([]string(nil), m.serverDiags[name]...)
 	m.mu.RUnlock()
 	if client == nil {
-		return nil
+		return mgrDiags
 	}
-	return client.Diagnostics()
+	clientDiags := client.Diagnostics()
+	if len(mgrDiags) == 0 {
+		return clientDiags
+	}
+	return append(mgrDiags, clientDiags...)
+}
+
+// LookupCachedTool checks cached Tool metadata for serverName/toolName from a
+// live connection's most recent ListTools call, without starting a server.
+func (m *Manager) LookupCachedTool(serverName, toolName string) (Tool, ToolLookupState) {
+	m.mu.RLock()
+	client := m.clients[serverName]
+	m.mu.RUnlock()
+	if client == nil || !client.Alive() {
+		return Tool{}, ToolLookupUnlisted
+	}
+	return client.LookupCachedTool(toolName)
 }
 
 // CachedTool returns cached Tool metadata for serverName/toolName from a live
 // connection's most recent ListTools call, without starting a server.
 func (m *Manager) CachedTool(serverName, toolName string) (Tool, bool) {
-	m.mu.RLock()
-	client := m.clients[serverName]
-	m.mu.RUnlock()
-	if client == nil || !client.Alive() {
-		return Tool{}, false
-	}
-	return client.CachedTool(toolName)
+	tool, state := m.LookupCachedTool(serverName, toolName)
+	return tool, state == ToolLookupFound
 }
 
 // ListTools lists the tools offered by a target MCP server under its

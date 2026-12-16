@@ -16,6 +16,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
+	"github.com/bharathvbcr/Manvi/manvi/llm/openaicompat"
 )
 
 // scriptedLocalProvider is a stub local loopback provider that serves scripted
@@ -723,4 +724,373 @@ func TestPRReviewRepairRequestIsRedactedAndMetered(t *testing.T) {
 			}
 		})
 	}
+}
+
+type testOpenAICompatProvider struct {
+	*openaicompat.Adapter
+	cap llm.Capability
+}
+
+func (p *testOpenAICompatProvider) Capability(string) (llm.Capability, bool) { return p.cap, true }
+func (p *testOpenAICompatProvider) RequiresTextOnlyToolHistory(context.Context, string) bool {
+	return true
+}
+
+// TestPRReviewTextFallbackToolsAndConstrainedDecoding verifies that a local
+// completion-only reviewer running in ToolModeTextFallback with read-only
+// review tools (GrepClient) and MANVI_EXP_LOCAL_CONSTRAINED_TOOLS enabled:
+//  1. omits response_format on active text-fallback tool steps so <tool_call>
+//     XML emission and llama.cpp GBNF grammars never collide with
+//     response_format,
+//  2. executes review_grep with zero HTTP 400/422 retries and zero false
+//     PRReviewDegradedResponseFormatDropped entries, and
+//  3. preserves response_format (without grammar) on the tool-free
+//     prReviewJSONRepairRequest pass when the final reply is malformed JSON.
+func TestPRReviewTextFallbackToolsAndConstrainedDecoding(t *testing.T) {
+	repo, baseSHA, headSHA, _ := makeTestGitRepo(t)
+	validReply := `{"summary":"tool-assisted review ok","findings":[{"id":"f1","severity":"nit","path":"a.go","line":3,"quote":"func A() int { return 10 }","summary":"nit"}]}`
+	toolCallReply := `<tool_call>{"name":"review_grep","arguments":{"pattern":"func A"}}</tool_call>`
+
+	hasToolResult := func(body map[string]any) bool {
+		msgs, _ := body["messages"].([]any)
+		for _, m := range msgs {
+			mm, _ := m.(map[string]any)
+			content, _ := mm["content"].(string)
+			if strings.Contains(content, "func A() int { return 2 }") {
+				return true
+			}
+		}
+		return false
+	}
+	isRepairBody := func(body map[string]any) bool {
+		msgs, _ := body["messages"].([]any)
+		for _, m := range msgs {
+			mm, _ := m.(map[string]any)
+			if mm["role"] == "system" {
+				content, _ := mm["content"].(string)
+				if content == prReviewRepairSystem {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	hasFallbackToolPrompt := func(body map[string]any) bool {
+		msgs, _ := body["messages"].([]any)
+		for _, m := range msgs {
+			mm, _ := m.(map[string]any)
+			if mm["role"] == "system" {
+				content, _ := mm["content"].(string)
+				if strings.Contains(content, "<tool_call>") {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	writeSSE := func(w http.ResponseWriter, text string) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		delta, _ := json.Marshal(text)
+		_, _ = io.WriteString(w, `data: {"id":"cmpl-1","choices":[{"index":0,"delta":{"role":"assistant","content":`+string(delta)+`},"finish_reason":null}]}`+"\n\n")
+		_, _ = io.WriteString(w, `data: {"id":"cmpl-1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":150,"completion_tokens":45}}`+"\n\n")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}
+
+	for _, tc := range []struct {
+		name           string
+		malformedFinal bool
+		useGrammar     bool
+	}{
+		{name: "local_text_fallback_tool_call_clean", malformedFinal: false, useGrammar: false},
+		{name: "local_text_fallback_tool_call_and_json_repair", malformedFinal: true, useGrammar: false},
+		{name: "constrained_grammar_tool_call_and_json_repair", malformedFinal: true, useGrammar: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(local.ConstrainedToolsEnvVar, "1")
+			fakeGrep := &fakePRReviewGrepClient{}
+
+			var (
+				mu             sync.Mutex
+				httpRejections int
+				toolSteps      int
+				repairSteps    int
+				capturedBodies []map[string]any
+			)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v1/models", "/models":
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, `{"object":"list","data":[{"id":"qwen2.5-coder:32b"}]}`)
+					return
+				case "/api/show":
+					w.Header().Set("Content-Type", "application/json")
+					// Completion-only model without native tool capability routes local.Adapter to ToolModeTextFallback.
+					_, _ = io.WriteString(w, `{"model_info":{"qwen2.context_length":32768},"capabilities":["completion"]}`)
+					return
+				case "/api/ps":
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, `{"models":[]}`)
+					return
+				}
+				var body map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				_, hasRF := body["response_format"]
+				_, hasGrammar := body["grammar"]
+				isToolStep := hasFallbackToolPrompt(body)
+				isRepair := isRepairBody(body)
+
+				mu.Lock()
+				capturedBodies = append(capturedBodies, body)
+				if (hasGrammar && hasRF) || (isToolStep && hasRF) {
+					httpRejections++
+					mu.Unlock()
+					http.Error(w, `{"error":"response_format conflicts with grammar or text-fallback tools"}`, http.StatusUnprocessableEntity)
+					return
+				}
+				if isToolStep {
+					toolSteps++
+				}
+				if isRepair {
+					repairSteps++
+				}
+				mu.Unlock()
+
+				switch {
+				case isRepair:
+					writeSSE(w, validReply)
+				case !hasToolResult(body):
+					writeSSE(w, toolCallReply)
+				case tc.malformedFinal:
+					writeSSE(w, `{"summary":"broken","findings":[`)
+				default:
+					writeSSE(w, validReply)
+				}
+			}))
+			defer srv.Close()
+
+			var provider llm.Provider
+			if tc.useGrammar {
+				provider = &testOpenAICompatProvider{
+					Adapter: openaicompat.New(openaicompat.Options{
+						Name:                 local.Name,
+						BaseURL:              srv.URL + "/v1",
+						DefaultMaxTokens:     local.DefaultMaxOutputTokens,
+						SendConstrainedTools: true,
+						TextToolFallback:     true,
+						ResolveToolMode: func(context.Context, llm.Request) openaicompat.ToolMode {
+							return openaicompat.ToolModeTextFallback
+						},
+						Validate: func(llm.Request) error { return nil },
+						Header:   func() (http.Header, error) { return http.Header{}, nil },
+					}),
+					cap: llm.Capability{
+						ContextWindow:   local.DefaultContextWindow,
+						MaxOutputTokens: local.DefaultMaxOutputTokens,
+						SupportsTools:   true,
+					},
+				}
+			} else {
+				provider = local.New(local.Config{
+					BaseURL:         srv.URL + "/v1",
+					ContextWindow:   local.DefaultContextWindow,
+					MaxOutputTokens: local.DefaultMaxOutputTokens,
+					SupportsTools:   true,
+				}, nil)
+			}
+
+			mod := &PRReviewModule{
+				Deps: PRReviewDeps{
+					NewProvider: func(_ context.Context) (llm.Provider, string, error) {
+						return provider, "qwen2.5-coder:32b", nil
+					},
+					GrepClient: func(string) PRReviewGrepClient { return fakeGrep },
+				},
+				noGateRigor: true,
+			}
+			if tc.useGrammar {
+				mod.mutateReviewerRequest = func(r llm.Request) llm.Request {
+					if !r.NoToolCalls && len(r.Tools) > 0 {
+						r.Grammar = `root ::= "constrained-tool-grammar"`
+					}
+					return r
+				}
+			}
+
+			paramsRaw, _ := json.Marshal(PRReviewParams{
+				CheckoutPath:   repo,
+				BaseSHA:        baseSHA,
+				HeadSHA:        headSHA,
+				BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 100_000_000},
+			})
+			out, rpcErr := mod.handleReviewPR(t.Context(), paramsRaw)
+			if rpcErr != nil {
+				t.Fatalf("handleReviewPR failed: %+v", rpcErr)
+			}
+			res := out.(PRReviewResult)
+			if !res.OK {
+				t.Fatalf("expected OK=true, got false (reviewers=%+v)", res.ReviewRecord.Reviewers)
+			}
+			if res.ReviewRecord.Isolation.Probe != dc.IsolationPassed {
+				t.Fatalf("expected IsolationPassed, got %s (%s)", res.ReviewRecord.Isolation.Probe, res.ReviewRecord.Isolation.Detail)
+			}
+			if len(res.Degraded) != 0 {
+				t.Fatalf("expected zero degraded entries, got %+v", res.Degraded)
+			}
+			if res.Attestation == nil || len(res.Attestation.Degraded) != 0 {
+				t.Fatalf("expected zero attestation degraded entries, got %+v", res.Attestation)
+			}
+
+			fakeGrep.mu.Lock()
+			gotQueries := slices.Clone(fakeGrep.queries)
+			fakeGrep.mu.Unlock()
+			if len(gotQueries) < len(res.ReviewRecord.Reviewers) {
+				t.Fatalf("expected each reviewer to execute review_grep, got queries=%v", gotQueries)
+			}
+
+			mu.Lock()
+			defer mu.Unlock()
+			if httpRejections != 0 {
+				t.Fatalf("expected zero HTTP 400/422 rejections, got %d", httpRejections)
+			}
+			if toolSteps == 0 {
+				t.Fatal("expected at least one text-fallback tool step")
+			}
+			if tc.malformedFinal && repairSteps != len(res.ReviewRecord.Reviewers) {
+				t.Fatalf("expected %d JSON repair requests, got %d", len(res.ReviewRecord.Reviewers), repairSteps)
+			}
+			for i, body := range capturedBodies {
+				_, hasRF := body["response_format"]
+				_, hasGrammar := body["grammar"]
+				_, hasTools := body["tools"]
+				if hasRF && hasGrammar {
+					t.Errorf("request %d serialized both grammar and response_format", i)
+				}
+				if hasTools {
+					t.Errorf("request %d unexpectedly sent wire tools in ToolModeTextFallback", i)
+				}
+				if isRepairBody(body) {
+					if !hasRF {
+						t.Errorf("repair request %d missing response_format on the wire", i)
+					}
+					if hasGrammar {
+						t.Errorf("repair request %d unexpectedly carried grammar", i)
+					}
+				}
+				if hasFallbackToolPrompt(body) {
+					if hasRF {
+						t.Errorf("tool-enabled request %d unexpectedly carried response_format", i)
+					}
+					if tc.useGrammar && !hasGrammar {
+						t.Errorf("tool-enabled request %d missing constrained grammar", i)
+					}
+				}
+			}
+		})
+	}
+}
+
+// TestPRReviewToolFreeFinalStepKeepsResponseFormatOnTextFallbackServer pins
+// the other side of the text-prompt omission rule: a reviewer with no
+// read-only tools answers in one tool-free (final) step, and on a local
+// text-prompt server that step still carries the review's response_format,
+// reports no omission, and is never sent the text-fallback tool prompt.
+func TestPRReviewToolFreeFinalStepKeepsResponseFormatOnTextFallbackServer(t *testing.T) {
+	repo, baseSHA, headSHA, _ := makeTestGitRepo(t)
+	validReply := `{"summary":"tool-free review ok","findings":[]}`
+
+	var (
+		mu     sync.Mutex
+		bodies []map[string]any
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models", "/models":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"object":"list","data":[{"id":"qwen2.5-coder:32b"}]}`)
+			return
+		case "/api/show":
+			w.Header().Set("Content-Type", "application/json")
+			// Completion-only: local.Adapter routes tool turns to text-prompt mode.
+			_, _ = io.WriteString(w, `{"model_info":{"qwen2.context_length":32768},"capabilities":["completion"]}`)
+			return
+		case "/api/ps":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"models":[]}`)
+			return
+		}
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		bodies = append(bodies, body)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		delta, _ := json.Marshal(validReply)
+		_, _ = io.WriteString(w, `data: {"id":"cmpl-1","choices":[{"index":0,"delta":{"role":"assistant","content":`+string(delta)+`},"finish_reason":null}]}`+"\n\n")
+		_, _ = io.WriteString(w, `data: {"id":"cmpl-1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":150,"completion_tokens":45}}`+"\n\n")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	provider := local.New(local.Config{
+		BaseURL:         srv.URL + "/v1",
+		ContextWindow:   local.DefaultContextWindow,
+		MaxOutputTokens: local.DefaultMaxOutputTokens,
+		SupportsTools:   true,
+	}, nil)
+	mod := &PRReviewModule{
+		Deps: PRReviewDeps{
+			NewProvider: func(_ context.Context) (llm.Provider, string, error) {
+				return provider, "qwen2.5-coder:32b", nil
+			},
+		},
+		noGateRigor: true,
+	}
+	paramsRaw, _ := json.Marshal(PRReviewParams{
+		CheckoutPath:   repo,
+		BaseSHA:        baseSHA,
+		HeadSHA:        headSHA,
+		BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 100_000_000},
+	})
+	out, rpcErr := mod.handleReviewPR(t.Context(), paramsRaw)
+	if rpcErr != nil {
+		t.Fatalf("handleReviewPR failed: %+v", rpcErr)
+	}
+	res := out.(PRReviewResult)
+	if !res.OK {
+		t.Fatalf("expected OK=true, got false (reviewers=%+v)", res.ReviewRecord.Reviewers)
+	}
+	if len(res.Degraded) != 0 {
+		t.Fatalf("expected zero degraded entries, got %+v", res.Degraded)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(bodies) != len(res.ReviewRecord.Reviewers) {
+		t.Fatalf("server saw %d completion requests, want one tool-free step per reviewer (%d)", len(bodies), len(res.ReviewRecord.Reviewers))
+	}
+	for i, body := range bodies {
+		if _, ok := body["response_format"]; !ok {
+			t.Errorf("tool-free final step %d lost response_format: keys %v", i, mapKeysAny(body))
+		}
+		if _, ok := body["tools"]; ok {
+			t.Errorf("tool-free final step %d carried wire tools", i)
+		}
+		msgs, _ := body["messages"].([]any)
+		for _, m := range msgs {
+			mm, _ := m.(map[string]any)
+			if content, _ := mm["content"].(string); mm["role"] == "system" && strings.Contains(content, "<tool_call>") {
+				t.Errorf("tool-free final step %d was sent the text-fallback tool prompt", i)
+			}
+		}
+	}
+}
+
+func mapKeysAny(m map[string]any) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	return keys
 }

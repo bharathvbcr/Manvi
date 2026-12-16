@@ -278,7 +278,11 @@ func WriteTranscript(outdir, task string, rep int, model string, log *session.Lo
 		Model: model,
 	})
 	if log != nil {
-		for _, ev := range log.Events() {
+		// The transcript is a record of the run, not of what scrolled past:
+		// a stream attempt that failed and was retried leaves its partial
+		// chunks in the log, and projecting them would splice discarded text
+		// into the reply that replaced it.
+		for _, ev := range session.WithoutSupersededChunks(log.Events()) {
 			events = append(events, ui.Project(ev)...)
 		}
 	}

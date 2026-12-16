@@ -432,7 +432,7 @@ func prepareHistory(ctx context.Context, messages []Message, target Provider, ta
 	for i, msg := range messages {
 		if msg.Role != RoleAssistant || msg.Provenance == nil || MessageReasoningReplayable(msg, target, targetModel) {
 			if lowerTools {
-				msg = lowerMessageToolBlocks(msg)
+				msg = LowerMessageToolBlocks(msg)
 			}
 			appendNormalized(msg)
 			continue
@@ -494,7 +494,7 @@ func prepareHistory(ctx context.Context, messages []Message, target Provider, ta
 			Model:    msg.Provenance.Model,
 		}
 		if lowerTools {
-			kept = lowerMessageToolBlocks(kept)
+			kept = LowerMessageToolBlocks(kept)
 		}
 		appendNormalized(kept)
 
@@ -505,11 +505,11 @@ func prepareHistory(ctx context.Context, messages []Message, target Provider, ta
 	return out, drops
 }
 
-// lowerMessageToolBlocks rewrites ToolCallBlock entries into <tool_call>
+// LowerMessageToolBlocks rewrites ToolCallBlock entries into <tool_call>
 // TextBlock content and ToolResultBlock entries into <tool_response> TextBlock
 // content without mutating msg.Content. Messages with no tool blocks are
 // returned untouched.
-func lowerMessageToolBlocks(msg Message) Message {
+func LowerMessageToolBlocks(msg Message) Message {
 	hasToolBlock := false
 	for _, block := range msg.Content {
 		switch block.(type) {

@@ -1,0 +1,11 @@
+{
+  "kind": "changed",
+  "consumers": [
+    "cli",
+    "serve",
+    "waylode",
+    "jarvis"
+  ],
+  "summary": "`mcp_call_tool` now refuses, before policy gating or any approval prompt and without starting a server, a call to a server that has no fresh tool listing (call `mcp_list_tools` with that `server_name` first; an authorized plugin manifest also counts) or to a tool the listing does not name. A listing goes stale when the server's client closes, its stream ends, it reconnects, or it sends `notifications/tools/list_changed`, and the harness's own index of listed tools is cleared at the same moment. The `mcp_call_tool` and `mcp_list_tools` tool descriptions say so. A tool whose `inputSchema` cannot be compiled is still called, with a diagnostic recorded for the server and a warning appended to the result that local argument validation was skipped. Security impact: this narrows access and widens nothing. Calls the harness would previously have sent to an approval prompt or a server without knowing the tool exists now fail locally; no new server, command, credential or network path is reachable.",
+  "pr": 559
+}
