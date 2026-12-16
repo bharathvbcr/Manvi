@@ -934,8 +934,10 @@ func (d *GenericCLIDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (
 		args = []string{prompt}
 	}
 
-	env := scopedDriverEnv(req.Provider, req.Model, nil)
-	res := runSubprocessWithEnv(ctx, bin, args, req.SandboxDir, req.Timeout, env)
+	// Third-party CLIs (aider, pi) get the same withheld environment as every
+	// other child: forwarding provider API keys to them is not approved, so a
+	// harness that needs a key must find it through its own configuration.
+	res := runSubprocess(ctx, bin, args, req.SandboxDir, req.Timeout)
 	out := DriverOutcome{
 		WallS:               res.wallS,
 		ExitCode:            res.exitCode,
@@ -1139,11 +1141,12 @@ func scopedProviderEnvNames(provider, model string) []string {
 	}
 }
 
-// scopedDriverEnv builds the subprocess environment for an external benchmark
-// driver (`manvi-cli`, `aider`, `pi`) starting from childenv.Inherit() (so
-// unrelated provider credentials stay withheld), selectively restoring only the
-// credential variables for the active provider/model, and applying extra
-// overrides (e.g. MANVI_* flags).
+// scopedDriverEnv builds the subprocess environment for the `manvi-cli`
+// driver starting from childenv.Inherit() (so unrelated provider credentials
+// stay withheld), selectively restoring only the credential variables for the
+// active provider/model, and applying extra overrides (e.g. MANVI_* flags).
+// Third-party drivers (aider, pi) never get it: they run on childenv.Inherit()
+// alone.
 func scopedDriverEnv(provider, model string, extra []string) []string {
 	base := childenv.Inherit()
 	override := make(map[string]string, len(extra)+4)

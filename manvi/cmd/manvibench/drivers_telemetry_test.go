@@ -185,6 +185,48 @@ echo '{"type":"turn.end","steps":3,"tool_calls":1,"input_tokens":420,"output_tok
 	}
 }
 
+// TestGenericCLIDriverWithholdsProviderCredentials: aider and pi run with the
+// same withheld environment as every other child. The owner has not approved
+// handing them provider API keys, so even an episode whose provider is
+// anthropic must not deliver ANTHROPIC_API_KEY to them.
+func TestGenericCLIDriverWithholdsProviderCredentials(t *testing.T) {
+	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-generic-secret")
+	t.Setenv("OPENAI_API_KEY", "sk-openai-generic-secret")
+
+	tmp := t.TempDir()
+	sandbox := filepath.Join(tmp, "sandbox")
+	if err := os.MkdirAll(sandbox, 0o755); err != nil {
+		t.Fatalf("mkdir sandbox: %v", err)
+	}
+	envCapture := filepath.Join(tmp, "captured_env.txt")
+	fake := filepath.Join(tmp, "fake-aider")
+	script := "#!/bin/sh\nenv > \"" + envCapture + "\"\necho done\n"
+	if err := os.WriteFile(fake, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake aider: %v", err)
+	}
+	for _, provider := range []string{"anthropic", "openai", ""} {
+		drv := &GenericCLIDriver{DriverName: "aider", Binary: fake}
+		if _, err := drv.RunEpisode(context.Background(), EpisodeRequest{
+			Task:       Task{Meta: TaskMeta{Name: "smoke"}, Instruction: "Fix the bug."},
+			SandboxDir: sandbox,
+			Provider:   provider,
+			Model:      "claude-sonnet-4-6",
+			Timeout:    15 * time.Second,
+		}); err != nil {
+			t.Fatalf("RunEpisode(provider=%q): %v", provider, err)
+		}
+		raw, err := os.ReadFile(envCapture)
+		if err != nil {
+			t.Fatalf("read captured env: %v", err)
+		}
+		for _, key := range []string{"ANTHROPIC_API_KEY=", "OPENAI_API_KEY="} {
+			if strings.Contains(string(raw), key) {
+				t.Fatalf("provider=%q: aider received %s", provider, strings.TrimSuffix(key, "="))
+			}
+		}
+	}
+}
+
 func TestGenericCLIDriverParsesAiderAndJSONAndPreservesMissing(t *testing.T) {
 	t.Run("aider stdout tokens and cost", func(t *testing.T) {
 		out := DriverOutcome{
