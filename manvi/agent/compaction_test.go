@@ -739,3 +739,80 @@ func TestCompactionPlanParityAndCachedEquivalence(t *testing.T) {
 		})
 	}
 }
+
+// TestTokenCacheStaysBoundedOverALongSession drives one TokenCache through a
+// long session: history grows every step, results carry distinct images,
+// compaction rewrites old results in place and eviction drops the oldest
+// exchanges. The cache must keep exactly one entry per live message, hold no
+// more images than maxCachedImages, let go of the text a rewrite replaced,
+// and agree with the stateless count at every step.
+func TestTokenCacheStaysBoundedOverALongSession(t *testing.T) {
+	var cache TokenCache
+	msgs := []llm.Message{userMsg("long session")}
+	const steps = 1500
+	for step := 0; step < steps; step++ {
+		id := llm.CallID(fmt.Sprintf("long-%04d", step))
+		img := llm.ImageBlock{MediaType: "image/png", Data: []byte(fmt.Sprintf("not-a-real-png-%06d", step))}
+		msgs = append(msgs,
+			llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
+				llm.ToolCallBlock{ID: id, Name: "Read", Arguments: []byte(`{}`)}}},
+			llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{
+				llm.ToolResultBlock{ToolCallID: id, Content: llm.Content{
+					llm.TextBlock{Text: bigOutput(12, string(id))}, img}}}},
+		)
+
+		// Every 50 steps, compaction rewrites an older, not yet compacted
+		// result in place (the one from the previous step).
+		if step%50 == 49 {
+			idx := len(msgs) - 3
+			tr := msgs[idx].Content[0].(llm.ToolResultBlock)
+			old := tr.Content[0].(llm.TextBlock).Text
+			rewritten := CompactToolResultText(old, 64)
+			if rewritten == old {
+				t.Fatalf("step %d: fixture result did not shorten", step)
+			}
+			msgs[idx] = llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{
+				llm.ToolResultBlock{ToolCallID: tr.ToolCallID, Content: llm.Content{llm.TextBlock{Text: rewritten}}}}}
+			if got, want := cache.CountRequestTokens("sys", nil, msgs), CountRequestTokens("sys", nil, msgs); got != want {
+				t.Fatalf("step %d: after rewrite cached count = %d, stateless = %d", step, got, want)
+			}
+			entry := cache.msgs[idx]
+			if entry.kind != cbToolResultText || entry.text1 != rewritten {
+				t.Fatalf("step %d: cache entry for the rewritten result still describes the old content (kind %d, %d bytes)", step, entry.kind, len(entry.text1))
+			}
+			for _, b := range entry.blocks {
+				if b.text1 == old {
+					t.Fatalf("step %d: cache still retains the text compaction replaced", step)
+				}
+			}
+		}
+		// Every 200 steps, eviction drops the oldest half of the exchanges.
+		if step%200 == 199 {
+			keep := (len(msgs) - 1) / 2
+			if keep%2 == 1 {
+				keep--
+			}
+			msgs = append([]llm.Message{msgs[0]}, msgs[len(msgs)-keep:]...)
+		}
+
+		if got, want := cache.CountRequestTokens("sys", nil, msgs), CountRequestTokens("sys", nil, msgs); got != want {
+			t.Fatalf("step %d: cached count = %d, stateless = %d", step, got, want)
+		}
+		if len(cache.msgs) != len(msgs) {
+			t.Fatalf("step %d: cache holds %d message entries for %d live messages", step, len(cache.msgs), len(msgs))
+		}
+		if len(cache.images) > maxCachedImages {
+			t.Fatalf("step %d: cache holds %d images, bound is %d", step, len(cache.images), maxCachedImages)
+		}
+		// Entries past the live history must not pin dropped messages.
+		spare := cache.msgs[len(cache.msgs):cap(cache.msgs)]
+		for i, e := range spare {
+			if e.text1 != "" || e.text2 != "" || e.blocks != nil {
+				t.Fatalf("step %d: spare cache slot %d still references a dropped message", step, i)
+			}
+		}
+	}
+	if steps <= maxCachedImages {
+		t.Fatalf("fixture must push more than %d distinct images through the cache", maxCachedImages)
+	}
+}
