@@ -469,7 +469,7 @@ func TestStreamGrammarFallbackRetriesAtMostOnce(t *testing.T) {
 	var attempts int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		attempts++
-		http.Error(w, `{"error":"still bad request"}`, http.StatusBadRequest)
+		http.Error(w, `{"error":"failed to parse grammar"}`, http.StatusBadRequest)
 	}))
 	defer srv.Close()
 
