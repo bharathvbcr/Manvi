@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/bharathvbcr/Manvi/manvi/codingagent"
 )
@@ -40,13 +41,40 @@ const (
 	maxMaviFingerprintItems         = 5000
 )
 
+// maviModelProvider is the one managed provider whose adapter honours
+// MaviStartParams.Model.
+const maviModelProvider = "manvi"
+
+// maxMaviModelBytes bounds MaviStartParams.Model after trimming.
+const maxMaviModelBytes = 256
+
+// validateMaviModel refuses a trimmed model name that is oversized, carries a
+// control character, or starts with '-' (so it can never read as a flag to
+// anything the name is handed to). An empty name is valid: it means the
+// provider's own discovery.
+func validateMaviModel(model string) *Error {
+	if len(model) > maxMaviModelBytes {
+		return badRequest("work.mavi.start model is %d bytes; at most %d are allowed", len(model), maxMaviModelBytes)
+	}
+	if strings.HasPrefix(model, "-") {
+		return badRequest("work.mavi.start model must not start with '-'")
+	}
+	if strings.IndexFunc(model, unicode.IsControl) >= 0 {
+		return badRequest("work.mavi.start model must not contain control characters")
+	}
+	return nil
+}
+
 // MaviStartParams starts a local Mavi interactive session behind Manvi's
-// progress-aware supervisor and shared budget pool.
+// progress-aware supervisor and shared budget pool. Model, when non-blank,
+// pins the local model of the "manvi" provider; surrounding whitespace is
+// trimmed and any other provider refuses it.
 type MaviStartParams struct {
 	SessionID         string  `json:"session_id"`
 	Provider          string  `json:"provider"`
 	Cwd               string  `json:"cwd"`
 	Mode              string  `json:"mode"`
+	Model             string  `json:"model,omitempty"`
 	AcknowledgeBypass bool    `json:"acknowledge_bypass,omitempty"`
 	Resume            string  `json:"resume,omitempty"`
 	MaxTurns          int     `json:"max_turns,omitempty"`
@@ -347,6 +375,16 @@ func (r *ManagedRunner) MaviStart(ctx context.Context, raw json.RawMessage) (Mav
 	if strings.TrimSpace(in.Cwd) == "" {
 		return MaviStartResult{}, badRequest("work.mavi.start requires cwd")
 	}
+	// Only the native manvi adapter reads codingagent.Options.Model; the
+	// claude, codex and agy adapters would drop it and run their own default,
+	// so a host asking them for a model is refused rather than ignored.
+	model := strings.TrimSpace(in.Model)
+	if err := validateMaviModel(model); err != nil {
+		return MaviStartResult{}, err
+	}
+	if model != "" && in.Provider != maviModelProvider {
+		return MaviStartResult{}, badRequest("work.mavi.start model is honoured only by the %q provider, not %q", maviModelProvider, in.Provider)
+	}
 	if in.MaxTurns < 0 || in.MaxTurns > maxSupervisorTurns {
 		return MaviStartResult{}, badRequest("max_turns must be between 0 and %d", maxSupervisorTurns)
 	}
@@ -392,6 +430,7 @@ func (r *ManagedRunner) MaviStart(ctx context.Context, raw json.RawMessage) (Mav
 		Provider:          in.Provider,
 		Cwd:               in.Cwd,
 		Mode:              in.Mode,
+		Model:             model,
 		AcknowledgeBypass: in.AcknowledgeBypass,
 		Resume:            in.Resume,
 		MaxTurns:          in.MaxTurns,
