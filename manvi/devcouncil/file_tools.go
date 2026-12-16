@@ -1207,18 +1207,9 @@ func (r *Registry) searchAttempt(ctx context.Context, req dcgrep.Request) (*grep
 		out.matches, out.truncated, out.limit = keep.keep(res.Matches), res.Truncated, res.Limit
 		out.filesPruned = res.FilesPruned
 		out.filesSearched, out.skipped, out.ignoreRules = res.FilesSearched, res.Skipped, res.IgnoreRulesApplied
-	} else if r.deps.Grep.SupportsExcludePaths(ctx) {
-		exclude := make([]string, 0, len(refused))
-		for name := range refused {
-			exclude = append(exclude, name)
-		}
-		sort.Strings(exclude)
-		sub := req
-		sub.ExcludePaths = exclude
-		res, searchErr := r.deps.Grep.Search(ctx, sub)
-		if searchErr != nil {
-			return nil, nil, nil, searchErr
-		}
+	} else if res, excluded, searchErr := r.searchExcluding(ctx, req, refused); searchErr != nil {
+		return nil, nil, nil, searchErr
+	} else if excluded {
 		out.matches, out.truncated, out.limit = keep.keep(res.Matches), res.Truncated, res.Limit
 		out.filesPruned = res.FilesPruned
 		out.filesSearched, out.skipped, out.ignoreRules = res.FilesSearched, res.Skipped, res.IgnoreRulesApplied
@@ -1280,6 +1271,41 @@ func (r *Registry) searchAttempt(ctx context.Context, req dcgrep.Request) (*grep
 		return nil, nil, nil, errTreeMovedDuringSearch
 	}
 	return out, refused, tree, nil
+}
+
+// grepExcludeProbe reports whether a search may hand the engine the refused
+// names in Request.ExcludePaths: the client's advertised capability. Tests
+// replace it to drive the partitioned path, or to model a probe that the search
+// itself then contradicts.
+var grepExcludeProbe = func(ctx context.Context, c *dcgrep.Client) bool {
+	return c.SupportsExcludePaths(ctx)
+}
+
+// searchExcluding runs the single post-listing search with the refused names,
+// sorted, in Request.ExcludePaths. It reports false with no error when the
+// engine takes no exclude list, whether the probe said so or the search refused
+// with dcgrep.ErrExcludePathsUnsupported after the probe said otherwise; the
+// caller then takes the partitioned path. The client makes that refusal before
+// any process starts, so nothing of the refused attempt can reach the reply.
+func (r *Registry) searchExcluding(ctx context.Context, req dcgrep.Request, refused map[string]string) (*dcgrep.Result, bool, error) {
+	if !grepExcludeProbe(ctx, r.deps.Grep) {
+		return nil, false, nil
+	}
+	exclude := make([]string, 0, len(refused))
+	for name := range refused {
+		exclude = append(exclude, name)
+	}
+	sort.Strings(exclude)
+	sub := req
+	sub.ExcludePaths = exclude
+	res, err := r.deps.Grep.Search(ctx, sub)
+	switch {
+	case errors.Is(err, dcgrep.ErrExcludePathsUnsupported):
+		return nil, false, nil
+	case err != nil:
+		return nil, false, err
+	}
+	return res, true, nil
 }
 
 // errTreeMovedDuringSearch is searchAttempt's report that the engine walked
