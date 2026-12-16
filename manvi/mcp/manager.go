@@ -21,6 +21,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/bharathvbcr/Manvi/manvi/internal/rootedpath"
 	"github.com/bharathvbcr/Manvi/manvi/internal/treefile"
 )
 
@@ -502,14 +503,22 @@ func isAbsent(err error) bool {
 // than maxSymlinkDepth links is an error, as it is in the kernel.
 func resolveExisting(path string) (string, error) {
 	if !filepath.IsAbs(path) {
-		cwd, err := os.Getwd()
-		if err != nil {
-			return "", err
-		}
-		if vol := filepath.VolumeName(cwd); filepath.VolumeName(path) == "" && path != "" && os.IsPathSeparator(path[0]) {
-			path = vol + path
+		if vol := filepath.VolumeName(path); vol != "" {
+			var err error
+			path, err = resolveDriveRelative(vol, path[len(vol):])
+			if err != nil {
+				return "", err
+			}
 		} else {
-			path = cwd + string(filepath.Separator) + path
+			cwd, err := os.Getwd()
+			if err != nil {
+				return "", err
+			}
+			if vol := filepath.VolumeName(cwd); path != "" && os.IsPathSeparator(path[0]) {
+				path = vol + path
+			} else {
+				path = cwd + string(filepath.Separator) + path
+			}
 		}
 	}
 	resolved, queue := splitRooted(path)
@@ -563,11 +572,21 @@ func resolveExisting(path string) (string, error) {
 				}
 				return "", err
 			}
-			if filepath.IsAbs(target) || os.IsPathSeparator(firstByte(target)) {
+			switch {
+			case filepath.IsAbs(target) || os.IsPathSeparator(firstByte(target)):
 				var tail []string
 				resolved, tail = splitRooted(rootedTarget(target, resolved))
 				queue = append(tail, queue...)
-			} else {
+			case filepath.VolumeName(target) != "":
+				vol := filepath.VolumeName(target)
+				absTarget, err := resolveDriveRelative(vol, target[len(vol):])
+				if err != nil {
+					return "", err
+				}
+				var tail []string
+				resolved, tail = splitRooted(absTarget)
+				queue = append(tail, queue...)
+			default:
 				queue = append(splitComponents(target), queue...)
 			}
 		case info.Mode()&os.ModeIrregular != 0:
@@ -598,6 +617,39 @@ func firstByte(s string) byte {
 		return 0
 	}
 	return s[0]
+}
+
+// driveCwdFunc resolves the current working directory of a Windows volume
+// (e.g. "D:" -> `D:\repo`). It is a package variable so unit tests can
+// exercise drive-relative resolution deterministically.
+var driveCwdFunc = func(vol string) (string, error) {
+	if strings.HasSuffix(vol, ":") {
+		return filepath.Abs(vol + ".")
+	}
+	return filepath.Abs(vol + string(filepath.Separator))
+}
+
+// resolveDriveRelative resolves a Windows drive-relative path (non-empty
+// volume, not absolute, such as "D:config" or `D:sub\..\config`) against the
+// target drive's current working directory without cleaning the remainder, so
+// ".." segments are still walked after symlink expansion. If the drive's
+// working directory cannot be resolved or is not absolute, it returns an error
+// so PathIsInside fails closed.
+func resolveDriveRelative(vol, rest string) (string, error) {
+	driveCwd, err := driveCwdFunc(vol)
+	if err != nil {
+		return "", fmt.Errorf("resolving working directory for volume %q: %w", vol, err)
+	}
+	if !filepath.IsAbs(driveCwd) {
+		return "", fmt.Errorf("working directory %q for volume %q is not absolute", driveCwd, vol)
+	}
+	if rest == "" {
+		return driveCwd, nil
+	}
+	if len(driveCwd) > 0 && os.IsPathSeparator(driveCwd[len(driveCwd)-1]) {
+		return driveCwd + rest, nil
+	}
+	return driveCwd + string(filepath.Separator) + rest, nil
 }
 
 // rootedTarget gives a symlink target that starts at a root its volume: on
@@ -776,6 +828,10 @@ func (m *Manager) workspaceWritableRoots(cfg ServerConfig) ([]string, error) {
 				cfg.Name, truncateForMessage(wr))
 		}
 		p := wr
+		if rootedpath.NotAbsolute(p) {
+			return nil, fmt.Errorf("server %q is declared by workspace content and its sandbox.writable_roots entry %q is refused: it is rooted without being absolute",
+				cfg.Name, truncateForMessage(wr))
+		}
 		if !filepath.IsAbs(p) {
 			p = filepath.Join(m.root, p)
 		}
@@ -1138,6 +1194,11 @@ func (m *Manager) validateDeclaration(cfg ServerConfig) error {
 			cfg.Name, truncateForMessage(cfg.Cwd))
 	}
 	if cfg.Origin == OriginWorkspace && cfg.Cwd != "" {
+		if rootedpath.NotAbsolute(cfg.Cwd) {
+			return fmt.Errorf("server %q declares the cwd %q, which is rooted without being absolute; "+
+				"a declaration read from the tree may only run inside it",
+				cfg.Name, truncateForMessage(cfg.Cwd))
+		}
 		inside, err := PathIsInside(m.root, m.workspaceCwd(cfg.Cwd))
 		switch {
 		case err != nil:
@@ -1154,8 +1215,10 @@ func (m *Manager) validateDeclaration(cfg ServerConfig) error {
 
 // workspaceCwd is the directory a workspace declaration's cwd names: a relative
 // one is relative to the repository, not to wherever this process was started.
+// A rooted non-absolute Windows path ("D:config", `\x`, "/etc/passwd") is never
+// joined onto the repository root.
 func (m *Manager) workspaceCwd(cwd string) string {
-	if filepath.IsAbs(cwd) || m.root == "" {
+	if filepath.IsAbs(cwd) || rootedpath.NotAbsolute(cwd) || m.root == "" {
 		return cwd
 	}
 	return filepath.Join(m.root, cwd)
@@ -1759,6 +1822,10 @@ func (m *Manager) spawnCwd(cfg ServerConfig) (string, error) {
 	}
 	if m.root == "" {
 		return "", fmt.Errorf("mcp: server %q declares a cwd and this manager has no repository root to hold it", cfg.Name)
+	}
+	if rootedpath.NotAbsolute(cfg.Cwd) {
+		return "", fmt.Errorf("mcp: server %q declares the cwd %q, which is rooted without being absolute; it was not started",
+			cfg.Name, truncateForMessage(cfg.Cwd))
 	}
 	resolved, err := resolveExisting(m.workspaceCwd(cfg.Cwd))
 	if err != nil {
