@@ -12,7 +12,7 @@ type capabilityLocalProvider struct {
 	probeModel string
 }
 
-func (*capabilityLocalProvider) RequiresTextOnlyToolHistory(model string) bool {
+func (*capabilityLocalProvider) RequiresTextOnlyToolHistory(_ context.Context, model string) bool {
 	return model == "text-only"
 }
 
@@ -30,10 +30,10 @@ func TestManviObservingProviderForwardsLocalCapabilities(t *testing.T) {
 	inner := &capabilityLocalProvider{fakeLocalProvider: fakeLocalProvider{name: "local"}}
 	var p llm.Provider = &manviObservingProvider{inner: inner, emit: func(Event) {}}
 
-	if !llm.RequiresTextOnlyToolHistory(p, "text-only") {
+	if !llm.RequiresTextOnlyToolHistory(context.Background(), p, "text-only") {
 		t.Fatal("observing provider hid inner RequiresTextOnlyToolHistory=true")
 	}
-	if llm.RequiresTextOnlyToolHistory(p, "native") {
+	if llm.RequiresTextOnlyToolHistory(context.Background(), p, "native") {
 		t.Fatal("observing provider reported text-only history for a native-tools model")
 	}
 	prober, ok := p.(llm.RuntimeContextProber)
@@ -45,7 +45,7 @@ func TestManviObservingProviderForwardsLocalCapabilities(t *testing.T) {
 	}
 
 	plain := &manviObservingProvider{inner: &fakeLocalProvider{name: "local"}, emit: func(Event) {}}
-	if llm.RequiresTextOnlyToolHistory(plain, "text-only") {
+	if llm.RequiresTextOnlyToolHistory(context.Background(), plain, "text-only") {
 		t.Fatal("observing provider reported text-only history for an inner provider without the rule")
 	}
 	if n, ok := plain.ProbeRuntimeContext(context.Background(), "m"); ok || n != 0 {

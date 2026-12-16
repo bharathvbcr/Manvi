@@ -1,6 +1,7 @@
 package local
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -144,7 +145,7 @@ func TestCompletionOnlyOllamaModelUsesTextToolFallbackWithoutWireTools(t *testin
 	// Operator Config.SupportsTools: false must still disable both native and
 	// text-fallback tools.
 	disabled := New(Config{BaseURL: srv.URL + "/v1", SupportsTools: false}, noCredential)
-	if disabled.RequiresTextOnlyToolHistory(model) {
+	if disabled.RequiresTextOnlyToolHistory(context.Background(), model) {
 		t.Fatal("RequiresTextOnlyToolHistory() = true despite Config.SupportsTools=false")
 	}
 	if _, err := disabled.Stream(t.Context(), llm.Request{
@@ -278,7 +279,7 @@ func TestCompletionOnlyOllamaModelMultiTurnToolReplay(t *testing.T) {
 			},
 		},
 	)
-	if !a.RequiresTextOnlyToolHistory(model) {
+	if !a.RequiresTextOnlyToolHistory(context.Background(), model) {
 		t.Fatal("RequiresTextOnlyToolHistory() = false for completion-only Ollama model")
 	}
 	prepared2, _ := llm.PrepareHistoryFor(history, a, model)
@@ -381,7 +382,7 @@ func TestNativeToolsOllamaModelSendsWireTools(t *testing.T) {
 	if sysMsg["content"] != "Base system." {
 		t.Fatalf("system prompt was modified for native-tools model: %q", sysMsg["content"])
 	}
-	if a.RequiresTextOnlyToolHistory(model) {
+	if a.RequiresTextOnlyToolHistory(context.Background(), model) {
 		t.Fatal("RequiresTextOnlyToolHistory() = true for native-tools Ollama model")
 	}
 }

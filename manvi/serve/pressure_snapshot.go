@@ -46,7 +46,7 @@ func PressureSnapshotFromHostState(path string, now time.Time) (devcouncil.Press
 	if host.SwapUsedFrac != nil {
 		snap.SwapUsedFrac = *host.SwapUsedFrac
 	}
-	if tier == hosttelemetry.Tier(ResourceTierElevated) || tier == hosttelemetry.Tier(ResourceTierSevere) {
+	if tier == ResourceTierElevated || tier == ResourceTierSevere {
 		snap.RecommendedMaxParallel = 1
 	}
 	return snap, true

@@ -25,6 +25,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/harness"
+	"github.com/bharathvbcr/Manvi/manvi/internal/clidocs"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/transport"
 	"github.com/bharathvbcr/Manvi/manvi/session"
@@ -1490,7 +1491,7 @@ func (h *harnessHost) runCommand(ctx context.Context, s *tuiSession, sessionID, 
 		// The same rule as the CLI's, which these commands do not pass
 		// through: '/check PATH --help' judged the write. use and flags answer
 		// help with their own fuller text.
-		if lines := commandUsage(name); lines != "" {
+		if lines := clidocs.FormatCommandUsage(name); lines != "" {
 			out.WriteString("usage:\n" + lines)
 			return "", nil
 		}

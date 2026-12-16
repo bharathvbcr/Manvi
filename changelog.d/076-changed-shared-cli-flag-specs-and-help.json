@@ -1,0 +1,7 @@
+{
+  "kind": "changed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "Promoted CLI flag definitions for `use`, `check`, `allow`, `reflect`, `probe`, `serve`, and `acp` into shared `CLIFlagSpec` tables in `manvi/internal/clidocs` consumed by both runtime flag parsers and `cmd/clidocgen` (closing 10 previously omitted flags in `docs/CLI_AND_CONFIGURATION.md`), and removed the duplicate `subcommandHelp`/`wantsHelp` intercept in `manvi/cmd/manvi/main.go` so per-command `-h`/`--help` routes through each command's parser or `clidocs.FormatCommandUsage` (fixing `manvi acp --help` to include `--permission-mode`)."
+}

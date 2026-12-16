@@ -18,6 +18,7 @@ package llm
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -247,23 +248,32 @@ type ReasoningReplayer interface {
 // Lowering tool history in PrepareHistoryFor keeps wire serialization, token
 // budgeting, and history inspection aligned on the exact text sent to the model.
 //
+// The answer may need network discovery (a local server's model listing), so
+// it takes the caller's context: a cancelled turn stops waiting on it. A
+// wrapping provider forwards ctx unchanged through RequiresTextOnlyToolHistory.
+//
 // An adapter that does not implement this interface is treated as supporting
 // native tool history blocks (returning false).
 type TextOnlyToolHistory interface {
-	RequiresTextOnlyToolHistory(model string) bool
+	RequiresTextOnlyToolHistory(ctx context.Context, model string) bool
 }
 
 // RequiresTextOnlyToolHistory reports whether target/targetModel requires
 // historical ToolCallBlock and ToolResultBlock entries to be lowered into text
-// blocks by PrepareHistoryFor.
-func RequiresTextOnlyToolHistory(target Provider, targetModel string) bool {
+// blocks by PrepareHistoryFor. ctx bounds any discovery the target does to
+// answer; a nil ctx is treated as context.Background().
+func RequiresTextOnlyToolHistory(ctx context.Context, target Provider, targetModel string) bool {
 	if target == nil {
 		return false
 	}
-	if p, ok := target.(TextOnlyToolHistory); ok {
-		return p.RequiresTextOnlyToolHistory(targetModel)
+	p, ok := target.(TextOnlyToolHistory)
+	if !ok {
+		return false
 	}
-	return false
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return p.RequiresTextOnlyToolHistory(ctx, targetModel)
 }
 
 // providerAnthropic is the name the Anthropic adapter reports. It is repeated
@@ -371,6 +381,13 @@ func MessageReasoningReplayable(msg Message, target Provider, targetModel string
 // Returns the adapted history and every drop, so the caller can log what was
 // lost rather than discovering it as a quality regression.
 func PrepareHistoryFor(messages []Message, target Provider, targetModel string) ([]Message, []Drop) {
+	return PrepareHistoryForContext(context.Background(), messages, target, targetModel)
+}
+
+// PrepareHistoryForContext adapts a message history for a target adapter and
+// model, propagating ctx to context-aware provider checks such as
+// TextOnlyToolHistory.
+func PrepareHistoryForContext(ctx context.Context, messages []Message, target Provider, targetModel string) ([]Message, []Drop) {
 	if target == nil {
 		// A nil provider is a programming error, not a history transformation.
 		// Returning nil here silently discarded every message — the turn then
@@ -379,15 +396,18 @@ func PrepareHistoryFor(messages []Message, target Provider, targetModel string) 
 		// it actually has.
 		return messages, nil
 	}
-	return prepareHistory(messages, target, targetModel)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return prepareHistory(ctx, messages, target, targetModel)
 }
 
-func prepareHistory(messages []Message, target Provider, targetModel string) ([]Message, []Drop) {
+func prepareHistory(ctx context.Context, messages []Message, target Provider, targetModel string) ([]Message, []Drop) {
 	out := make([]Message, 0, len(messages))
 	var drops []Drop
 	var pendingEmptied []int
 	targetProvider := target.Name()
-	lowerTools := RequiresTextOnlyToolHistory(target, targetModel)
+	lowerTools := RequiresTextOnlyToolHistory(ctx, target, targetModel)
 
 	appendNormalized := func(msg Message) {
 		if len(out) > 0 && isTextOnlyUser(out[len(out)-1]) && isTextOnlyUser(msg) {
