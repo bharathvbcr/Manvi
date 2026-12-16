@@ -132,6 +132,13 @@ func TestMCPCallToolRejectsMalformedRepliesWithoutFabricatingSuccess(t *testing.
 		},
 		session: &Session{},
 	}
+	reg.mcpIndex.recordServer("broken", []mcp.Tool{
+		{Name: "missing_payload"},
+		{Name: "null_result"},
+		{Name: "null_error"},
+		{Name: "both_result_and_error"},
+		{Name: "valid_empty"},
+	})
 
 	callTool := func(t *testing.T, toolName string) tools.Result {
 		t.Helper()
