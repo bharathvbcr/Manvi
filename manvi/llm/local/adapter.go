@@ -67,6 +67,10 @@ type Adapter struct {
 	// constrainedCache caches compiled CRANE GBNF grammars and vLLM XGrammar
 	// guided_json schemas keyed by runtime and offered tool-set hash.
 	constrainedCache *constraintCache
+	// constraintSkips holds the reasons this adapter has already reported
+	// for sending a request unconstrained with the experiment switched on.
+	constraintSkipMu sync.Mutex
+	constraintSkips  map[string]struct{}
 }
 
 // New builds an adapter for the configured server.
@@ -373,7 +377,9 @@ func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, erro
 		req.NumCtx = 0
 	}
 	applyLocalKeepAlive(&req)
-	a.applyConstrainedTools(&req)
+	if reason := a.applyConstrainedTools(&req, a.toolModeFor(ctx, req)); a.firstConstraintSkip(reason) {
+		ctx = openaicompat.WithConstrainedToolsSkipped(ctx, reason)
+	}
 	return a.Adapter.Stream(context.WithValue(ctx, validatedKey{}, struct{}{}), req)
 }
 

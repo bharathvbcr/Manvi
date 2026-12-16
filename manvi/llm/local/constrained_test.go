@@ -114,11 +114,12 @@ func TestConstrainedToolsRuntimeDispatch(t *testing.T) {
 			wantField: "",
 		},
 		{
-			name:      "vLLM with flag enabled emits guided_json",
+			// The vLLM arm is refused: the request goes out as the baseline.
+			name:      "vLLM with flag enabled sends the baseline request",
 			env:       "1",
 			runtime:   RuntimeVLLM,
 			tools:     tools,
-			wantField: "guided_json",
+			wantField: "",
 		},
 		{
 			name:      "Ollama with flag enabled omits constraints",
@@ -372,7 +373,7 @@ func TestConstrainedToolCacheReusesCompiledOutput(t *testing.T) {
 
 	tools := sampleCodingTools()
 	req1 := llm.Request{Model: "m", Tools: tools}
-	adapter.applyConstrainedTools(&req1)
+	adapter.applyConstrainedTools(&req1, openaicompat.ToolModeTextFallback)
 	if req1.Grammar == "" {
 		t.Fatal("expected compiled grammar on first call")
 	}
@@ -381,7 +382,7 @@ func TestConstrainedToolCacheReusesCompiledOutput(t *testing.T) {
 	}
 
 	req2 := llm.Request{Model: "m", Tools: tools}
-	adapter.applyConstrainedTools(&req2)
+	adapter.applyConstrainedTools(&req2, openaicompat.ToolModeTextFallback)
 	if req2.Grammar != req1.Grammar {
 		t.Fatal("cached grammar differed from first call")
 	}
@@ -391,7 +392,7 @@ func TestConstrainedToolCacheReusesCompiledOutput(t *testing.T) {
 
 	// Changing the offered tool set must trigger a new compilation.
 	req3 := llm.Request{Model: "m", Tools: tools[:1]}
-	adapter.applyConstrainedTools(&req3)
+	adapter.applyConstrainedTools(&req3, openaicompat.ToolModeTextFallback)
 	if req3.Grammar == "" || req3.Grammar == req1.Grammar {
 		t.Fatal("expected distinct grammar for narrowed tool set")
 	}
@@ -420,7 +421,7 @@ func TestUnsupportedSchemaFallsBackCleanlyToBaselineRecovery(t *testing.T) {
 				Model: "m",
 				Tools: unsupportedTools,
 			}
-			adapter.applyConstrainedTools(&req)
+			adapter.applyConstrainedTools(&req, openaicompat.ToolModeTextFallback)
 			if req.Grammar != "" || len(req.GuidedJSON) > 0 || req.ResponseFormat != nil {
 				t.Fatalf("expected clean fallback with no constraints for unsupported schema on %s", rt)
 			}
@@ -1041,5 +1042,150 @@ func TestCRANEGrammarTagEscapesAreClosedAsAClass(t *testing.T) {
 		if !g.matches(open + "x <t<th</thin</think " + "free</think>" + good) {
 			t.Errorf("prefill=%v: partial closing tags inside reasoning were rejected", prefill)
 		}
+	}
+}
+
+// vllmServer answers a model listing that identifies vLLM and records each
+// chat request body it is sent.
+func vllmServer(t *testing.T, bodies *[]map[string]any) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[{"id":"test-model","max_model_len":32768}]}`))
+		case "/v1/chat/completions":
+			raw, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+			var body map[string]any
+			_ = json.Unmarshal(raw, &body)
+			*bodies = append(*bodies, body)
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func settle(t *testing.T, a *Adapter, req llm.Request) llm.Response {
+	t.Helper()
+	stream, err := a.Stream(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	defer func() { _ = stream.Close() }()
+	for {
+		if _, err := stream.Next(); err != nil {
+			break
+		}
+	}
+	resp, err := stream.Response()
+	if err != nil {
+		t.Fatalf("Response: %v", err)
+	}
+	return resp
+}
+
+// TestVLLMIsSentTheBaselineAndToldOnce pins the refusal of the vLLM arm: with
+// the switch on, no guided_json reaches a vLLM server, and the adapter says so
+// on the first response only.
+func TestVLLMIsSentTheBaselineAndToldOnce(t *testing.T) {
+	t.Setenv(ConstrainedToolsEnvVar, "1")
+	var bodies []map[string]any
+	srv := vllmServer(t, &bodies)
+	a := New(Config{BaseURL: srv.URL + "/v1", SupportsTools: true}, nil)
+	req := llm.Request{
+		Model:    "test-model",
+		Messages: []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "hello"}}}},
+		Tools:    sampleCodingTools(),
+	}
+	first := settle(t, a, req)
+	second := settle(t, a, req)
+
+	if len(bodies) != 2 {
+		t.Fatalf("server saw %d chat requests, want 2", len(bodies))
+	}
+	for i, body := range bodies {
+		for _, key := range []string{"guided_json", "grammar", "structured_outputs"} {
+			if _, ok := body[key]; ok {
+				t.Errorf("request %d carried %q to vLLM: %v", i, key, mapKeys(body))
+			}
+		}
+	}
+	if !strings.Contains(first.Decoding.ConstrainedToolsSkipped, "constrained decoding unsupported on vLLM") {
+		t.Errorf("first response did not report the refusal: %q", first.Decoding.ConstrainedToolsSkipped)
+	}
+	if first.Decoding.Clean() {
+		t.Error("a response that skipped the switched-on experiment reported a clean decoding")
+	}
+	if second.Decoding.ConstrainedToolsSkipped != "" {
+		t.Errorf("second response repeated the once-per-adapter notice: %q", second.Decoding.ConstrainedToolsSkipped)
+	}
+
+	// Switched off, vLLM is the baseline and nothing is reported.
+	t.Setenv(ConstrainedToolsEnvVar, "")
+	b := New(Config{BaseURL: srv.URL + "/v1", SupportsTools: true}, nil)
+	if off := settle(t, b, req); off.Decoding.ConstrainedToolsSkipped != "" {
+		t.Errorf("switch off still reported a skip: %q", off.Decoding.ConstrainedToolsSkipped)
+	}
+}
+
+// TestSwitchedOnUnconstrainedRequestsSayWhy pins that every switched-on
+// request with tools to constrain that goes out without a constraint returns
+// a reason, where the prototype dropped compiled.err in silence.
+func TestSwitchedOnUnconstrainedRequestsSayWhy(t *testing.T) {
+	t.Setenv(ConstrainedToolsEnvVar, "1")
+	many := make([]llm.ToolSchema, maxConstrainedTools+1)
+	for i := range many {
+		many[i] = llm.ToolSchema{Name: fmt.Sprintf("t%d", i), InputSchema: json.RawMessage(`{"type":"object"}`)}
+	}
+	refSchema := []llm.ToolSchema{{Name: "r", InputSchema: json.RawMessage(`{"type":"object","properties":{"x":{"$ref":"#/$defs/y"}}}`)}}
+
+	cases := []struct {
+		name    string
+		runtime Runtime // "" = never identified
+		mode    openaicompat.ToolMode
+		tools   []llm.ToolSchema
+		want    string
+	}{
+		{"unidentified runtime", "", openaicompat.ToolModeTextFallback, sampleCodingTools(), "has not been identified"},
+		{"ollama", RuntimeOllama, openaicompat.ToolModeTextFallback, sampleCodingTools(), `unsupported on runtime "ollama"`},
+		{"vllm", RuntimeVLLM, openaicompat.ToolModeTextFallback, sampleCodingTools(), "unsupported on vLLM"},
+		{"llama.cpp native tools", RuntimeLlamaCPP, openaicompat.ToolModeNative, sampleCodingTools(), "text-prompt tool mode"},
+		{"schema compile error", RuntimeLlamaCPP, openaicompat.ToolModeTextFallback, refSchema, "could not be compiled"},
+		{"complexity cap", RuntimeLlamaCPP, openaicompat.ToolModeTextFallback, many, "complexity limit"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a := New(Config{SupportsTools: true}, nil)
+			if tc.runtime != "" {
+				a.cacheRuntime(tc.runtime, Dimensions{}, false)
+			}
+			req := llm.Request{Model: "m", Tools: tc.tools}
+			reason := a.applyConstrainedTools(&req, tc.mode)
+			if !strings.HasPrefix(reason, constrainedToolsSkipPrefix) || !strings.Contains(reason, tc.want) {
+				t.Errorf("reason = %q, want it to name %q", reason, tc.want)
+			}
+			if req.Grammar != "" || len(req.GuidedJSON) > 0 {
+				t.Errorf("an unconstrained request still carried a constraint")
+			}
+		})
+	}
+
+	a := New(Config{SupportsTools: true}, nil)
+	a.cacheRuntime(RuntimeLlamaCPP, Dimensions{}, false)
+	ok := llm.Request{Model: "m", Tools: sampleCodingTools()}
+	if reason := a.applyConstrainedTools(&ok, openaicompat.ToolModeTextFallback); reason != "" || ok.Grammar == "" {
+		t.Errorf("a constrained request reported %q (grammar set: %v)", reason, ok.Grammar != "")
+	}
+	none := llm.Request{Model: "m", Tools: sampleCodingTools(), NoToolCalls: true}
+	if reason := a.applyConstrainedTools(&none, openaicompat.ToolModeTextFallback); reason != "" {
+		t.Errorf("a NoToolCalls request has nothing to constrain but reported %q", reason)
+	}
+
+	if !a.firstConstraintSkip("r1") || a.firstConstraintSkip("r1") || !a.firstConstraintSkip("r2") || a.firstConstraintSkip("") {
+		t.Error("firstConstraintSkip must report each non-empty reason exactly once per adapter")
 	}
 }

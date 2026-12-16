@@ -13,6 +13,7 @@ import (
 	"sync"
 
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/llm/openaicompat"
 )
 
 // ConstrainedToolsEnvVar is the opt-in experiment switch that enables
@@ -154,46 +155,89 @@ func hashToolSchemas(tools []llm.ToolSchema) [sha256.Size]byte {
 	return sum
 }
 
+// constrainedToolsSkipPrefix opens every reason a switched-on request went
+// out unconstrained, so an operator reading a notice knows which switch it is
+// about.
+const constrainedToolsSkipPrefix = "constrained local tool decoding (" + ConstrainedToolsEnvVar + ") not applied: "
+
+// maxReportedConstraintSkips bounds the reasons an adapter remembers having
+// reported. Past it the set is cleared, so a reason may be reported again
+// rather than the set growing for the life of a serve process.
+const maxReportedConstraintSkips = 64
+
 // applyConstrainedTools attaches runtime-specific constrained-decoding wire
-// fields when MANVI_EXP_LOCAL_CONSTRAINED_TOOLS is enabled and the detected local
-// runtime supports them. Unsupported runtimes, disabled flags, NoToolCalls
-// requests, empty tool lists, and unsupported schemas fall back cleanly to
-// unconstrained decoding.
-func (a *Adapter) applyConstrainedTools(req *llm.Request) {
+// fields when MANVI_EXP_LOCAL_CONSTRAINED_TOOLS is enabled and the request
+// can carry them, and returns why it did not when the switch is on and the
+// request goes out unconstrained ("" when it was constrained, or when nothing
+// was asked of it). mode is the tool mode the request will be sent in.
+//
+// Only llama.cpp in text-fallback tool mode is constrained: llama-server
+// refuses a grammar alongside a wire tools array, and the vLLM arm is refused
+// until it is ported to structured_outputs, given a plain-answer branch and
+// tested live, so a vLLM request is sent as the baseline (compileVLLMGuidedJSON
+// and Request.GuidedJSON stay, unwired here). NoToolCalls requests and empty
+// tool lists have no tool call to constrain and report nothing.
+func (a *Adapter) applyConstrainedTools(req *llm.Request, mode openaicompat.ToolMode) string {
 	if req.NoToolCalls || len(req.Tools) == 0 {
 		clearConstraintFields(req)
-		return
+		return ""
 	}
 	rt, _, _, ok := a.cachedRuntime()
-	if !ok || (rt != RuntimeLlamaCPP && rt != RuntimeVLLM) {
+	enabled := localConstrainedToolsEnabled()
+	if !ok || rt != RuntimeLlamaCPP {
 		clearConstraintFields(req)
-		return
+		if !enabled {
+			return ""
+		}
+		switch {
+		case !ok:
+			return constrainedToolsSkipPrefix + "the local server's runtime has not been identified"
+		case rt == RuntimeVLLM:
+			return constrainedToolsSkipPrefix + "constrained decoding unsupported on vLLM"
+		default:
+			return constrainedToolsSkipPrefix + fmt.Sprintf("constrained decoding unsupported on runtime %q", rt)
+		}
 	}
-	if !localConstrainedToolsEnabled() {
-		return
+	req.GuidedJSON = nil
+	if !enabled {
+		return ""
+	}
+	if strings.TrimSpace(req.Grammar) != "" {
+		return ""
+	}
+	if mode != openaicompat.ToolModeTextFallback {
+		return constrainedToolsSkipPrefix + "llama.cpp takes a grammar only in text-prompt tool mode, and this model is sent native tools"
 	}
 	if a.constrainedCache == nil {
 		a.constrainedCache = newConstraintCache()
 	}
-
-	switch rt {
-	case RuntimeLlamaCPP:
-		if strings.TrimSpace(req.Grammar) != "" {
-			return
-		}
-		compiled := a.constrainedCache.getOrCompile(RuntimeLlamaCPP, a.cfg.AssumeReasoningPrefill, req.Tools)
-		if compiled.err == nil && compiled.grammar != "" {
-			req.Grammar = compiled.grammar
-		}
-	case RuntimeVLLM:
-		if len(bytes.TrimSpace(req.GuidedJSON)) > 0 || req.ResponseFormat != nil {
-			return
-		}
-		compiled := a.constrainedCache.getOrCompile(RuntimeVLLM, a.cfg.AssumeReasoningPrefill, req.Tools)
-		if compiled.err == nil && len(compiled.guidedJSON) > 0 {
-			req.GuidedJSON = compiled.guidedJSON
-		}
+	compiled := a.constrainedCache.getOrCompile(RuntimeLlamaCPP, a.cfg.AssumeReasoningPrefill, req.Tools)
+	if compiled.err != nil {
+		return constrainedToolsSkipPrefix + "the offered tool schemas could not be compiled: " + compiled.err.Error()
 	}
+	if compiled.grammar == "" {
+		return constrainedToolsSkipPrefix + "the compiled grammar was empty"
+	}
+	req.Grammar = compiled.grammar
+	return ""
+}
+
+// firstConstraintSkip reports whether this adapter has not yet reported
+// reason, and records it. Each reason is reported once per adapter.
+func (a *Adapter) firstConstraintSkip(reason string) bool {
+	if reason == "" {
+		return false
+	}
+	a.constraintSkipMu.Lock()
+	defer a.constraintSkipMu.Unlock()
+	if _, seen := a.constraintSkips[reason]; seen {
+		return false
+	}
+	if a.constraintSkips == nil || len(a.constraintSkips) >= maxReportedConstraintSkips {
+		a.constraintSkips = make(map[string]struct{})
+	}
+	a.constraintSkips[reason] = struct{}{}
+	return true
 }
 
 func clearConstraintFields(req *llm.Request) {

@@ -587,7 +587,27 @@ func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, erro
 		withCallIDPrefix(req.CallIDPrefix).
 		bindContext(ctx)
 	st.responseFormatDropped = formatDropped
+	st.constrainedToolsSkipped = constrainedToolsSkippedFrom(ctx)
 	return st, nil
+}
+
+type constrainedToolsSkippedKey struct{}
+
+// WithConstrainedToolsSkipped returns a context that makes the stream Stream
+// opens report reason as Decoding.ConstrainedToolsSkipped. The local adapter
+// uses it to say why a request went out unconstrained while the
+// constrained-decoding experiment was switched on; an empty reason adds
+// nothing.
+func WithConstrainedToolsSkipped(ctx context.Context, reason string) context.Context {
+	if reason == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, constrainedToolsSkippedKey{}, reason)
+}
+
+func constrainedToolsSkippedFrom(ctx context.Context) string {
+	reason, _ := ctx.Value(constrainedToolsSkippedKey{}).(string)
+	return reason
 }
 
 // isResponseFormatRejection reports whether err is a non-overflow HTTP 400 or
