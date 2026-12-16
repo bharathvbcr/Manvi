@@ -42,7 +42,7 @@ func TestLocalWorkerRefusesATerminalStdin(t *testing.T) {
 		t.Skipf("%s is not a character device here", os.DevNull)
 	}
 	var out strings.Builder
-	if err := runLocalWorker(tty, &out); !errors.Is(err, errLocalWorkerTerminal) {
+	if err := runLocalWorker(t.Context(), tty, &out); !errors.Is(err, errLocalWorkerTerminal) {
 		t.Fatalf("runLocalWorker(char device) = %v, want errLocalWorkerTerminal", err)
 	}
 	if out.Len() != 0 {
@@ -58,7 +58,7 @@ func TestLocalWorkerRefusesATerminalStdin(t *testing.T) {
 		t.Fatal("a pipe was taken for a terminal")
 	}
 	_ = w.Close() // EOF: the worker exits cleanly with nothing to serve
-	if err := runLocalWorker(r, &out); err != nil {
+	if err := runLocalWorker(t.Context(), r, &out); err != nil {
 		t.Fatalf("runLocalWorker(pipe at EOF) = %v, want nil", err)
 	}
 }

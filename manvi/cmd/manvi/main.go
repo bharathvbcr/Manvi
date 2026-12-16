@@ -409,7 +409,7 @@ func run(out, notes io.Writer, args []string) error {
 	// bounded and the working tree is untouched. It is deliberately absent from
 	// the usage text and clidocs (TestLocalWorkerStaysOutOfHelpAndClidocs).
 	if len(args) > 0 && args[0] == localWorkerCommand {
-		return runLocalWorker(os.Stdin, out)
+		return runLocalWorker(context.Background(), os.Stdin, out) // CLI entry point originates the root context
 	}
 	// A setting that no longer applies must not look like a setting that did.
 	// This harness was called devharness until it was named manvi, and every
