@@ -454,9 +454,12 @@ type (
 		DuplicateIDsRefused   bool   `json:"duplicate_ids_refused,omitempty"`
 		// ConstrainedToolsSkipped is why constrained local tool decoding was
 		// not applied while MANVI_EXP_LOCAL_CONSTRAINED_TOOLS was on.
-		ConstrainedToolsSkipped string   `json:"constrained_tools_skipped,omitempty"`
-		UnknownKinds            []string `json:"unknown_kinds,omitempty"`
-		UnknownKindsMore        int      `json:"unknown_kinds_more,omitempty"`
+		ConstrainedToolsSkipped string `json:"constrained_tools_skipped,omitempty"`
+		// ResponseFormatOmitted is why the caller's response_format was left
+		// off a text-prompt tool step.
+		ResponseFormatOmitted string   `json:"response_format_omitted,omitempty"`
+		UnknownKinds          []string `json:"unknown_kinds,omitempty"`
+		UnknownKindsMore      int      `json:"unknown_kinds_more,omitempty"`
 	}
 	// ContextWindowData records a discovered effective runtime context window
 	// scoped to a specific provider and model.

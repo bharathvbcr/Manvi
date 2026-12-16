@@ -270,12 +270,44 @@ func (a *Adapter) capabilityFor(ctx context.Context, model string) llm.Capabilit
 	return cap
 }
 
+// usesTextToolFallback reports whether tool-enabled turns and tool history for
+// model should use text-fallback mode instead of native wire tools.
+//
+// It returns true when Config.SupportsTools is enabled and either:
+//   - the model's discovered capabilities report completion without native tool
+//     support (TextToolFallbackOnly), or
+//   - Config.ConstrainedTools or MANVI_EXP_LOCAL_CONSTRAINED_TOOLS is enabled
+//     and the cached or discovered runtime is RuntimeLlamaCPP (llama-server
+//     refuses a grammar alongside wire tools, so opted-in constrained decoding
+//     rides text-fallback mode).
+//
+// Both toolModeFor and RequiresTextOnlyToolHistory delegate here so wire tool
+// delivery and PrepareHistoryFor lowering never diverge.
+func (a *Adapter) usesTextToolFallback(ctx context.Context, model string) bool {
+	if !a.cfg.SupportsTools || strings.TrimSpace(model) == "" {
+		return false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	dims := a.dimensionsFor(ctx, model)
+	if dims.TextToolFallbackOnly() {
+		return true
+	}
+	if a.constrainedToolsEnabled() {
+		if dims.Source == SourceLlamaCPP {
+			return true
+		}
+		if rt, _, _, ok := a.cachedRuntime(); ok && rt == RuntimeLlamaCPP {
+			return true
+		}
+	}
+	return false
+}
+
 // toolModeFor selects native wire tools vs text-fallback-only mode for a model.
 func (a *Adapter) toolModeFor(ctx context.Context, req llm.Request) openaicompat.ToolMode {
-	if !a.cfg.SupportsTools {
-		return openaicompat.ToolModeNative
-	}
-	if a.dimensionsFor(ctx, req.Model).TextToolFallbackOnly() {
+	if a.usesTextToolFallback(ctx, req.Model) {
 		return openaicompat.ToolModeTextFallback
 	}
 	return openaicompat.ToolModeNative
@@ -691,22 +723,16 @@ var _ llm.TextOnlyToolHistory = (*Adapter)(nil)
 
 // RequiresTextOnlyToolHistory answers llm.TextOnlyToolHistory for this adapter.
 //
-// Returns true when tools are enabled on the adapter and the target model's
-// discovered capabilities report completion without native tool support
-// (TextToolFallbackOnly). When model dimensions are already cached within
-// DiscoveryTTL (the common case after Capability or Stream), this reads from
-// the in-memory cache with no network I/O. If discovery has not yet run, it
-// runs a bounded single-flight probe via dimensionsFor (using DiscoveryTimeout)
-// and caches the result; when probing is disabled (AssumeModelServed or
-// TrustDeclaredContext) or the server is unreachable, CapabilitiesKnown is
-// false and this returns false. ctx is propagated to dimensionsFor, so a
-// cancelled caller stops waiting at once instead of for DiscoveryTimeout.
+// Returns true when tools are enabled on the adapter and either the target
+// model's discovered capabilities report completion without native tool support
+// (TextToolFallbackOnly), or MANVI_EXP_LOCAL_CONSTRAINED_TOOLS is enabled
+// against a discovered/cached llama.cpp server (matching toolModeFor). When
+// model dimensions are already cached within DiscoveryTTL (the common case
+// after Capability or Stream), this reads from the in-memory cache with no
+// network I/O. If discovery has not yet run, it runs a bounded single-flight
+// probe via dimensionsFor (using DiscoveryTimeout) and caches the result; when
+// probing is disabled (AssumeModelServed or TrustDeclaredContext) or ctx is
+// already cancelled, no blocking probe is issued.
 func (a *Adapter) RequiresTextOnlyToolHistory(ctx context.Context, model string) bool {
-	if !a.cfg.SupportsTools || strings.TrimSpace(model) == "" {
-		return false
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	return a.dimensionsFor(ctx, model).TextToolFallbackOnly()
+	return a.usesTextToolFallback(ctx, model)
 }

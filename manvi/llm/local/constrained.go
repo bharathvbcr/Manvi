@@ -73,10 +73,32 @@ var unsupportedSchemaKeywords = map[string]struct{}{
 	"pattern":               {},
 }
 
+// schemaAnnotationKeywords lists pure JSON Schema metadata/annotation keywords
+// that impose no validation constraints and may safely appear alongside anyOf
+// or oneOf without being silently dropped by compileSchema.
+var schemaAnnotationKeywords = map[string]struct{}{
+	"title":       {},
+	"description": {},
+	"default":     {},
+	"examples":    {},
+	"$comment":    {},
+	"deprecated":  {},
+	"readOnly":    {},
+	"writeOnly":   {},
+	"$schema":     {},
+	"$id":         {},
+}
+
 // ConstrainedToolsEnabled reports whether MANVI_EXP_LOCAL_CONSTRAINED_TOOLS
 // is explicitly enabled in the process environment.
 func ConstrainedToolsEnabled() bool {
 	return localConstrainedToolsEnabled()
+}
+
+// constrainedToolsEnabled reports whether constrained local tool decoding is
+// enabled either via Adapter Config or via MANVI_EXP_LOCAL_CONSTRAINED_TOOLS.
+func (a *Adapter) constrainedToolsEnabled() bool {
+	return a.cfg.ConstrainedTools || localConstrainedToolsEnabled()
 }
 
 // localConstrainedToolsEnabled reports whether MANVI_EXP_LOCAL_CONSTRAINED_TOOLS
@@ -185,18 +207,22 @@ const maxReportedConstraintSkips = 64
 // was asked of it). mode is the tool mode the request will be sent in.
 //
 // Only llama.cpp in text-fallback tool mode is constrained: llama-server
-// refuses a grammar alongside a wire tools array, and the vLLM arm is refused
-// until it is ported to structured_outputs, given a plain-answer branch and
-// tested live, so a vLLM request is sent as the baseline (compileVLLMGuidedJSON
-// and Request.GuidedJSON stay, unwired here). NoToolCalls requests and empty
-// tool lists have no tool call to constrain and report nothing.
+// refuses a grammar alongside a wire tools array or a response_format schema,
+// and the vLLM arm is refused until it is ported to structured_outputs, given
+// a plain-answer branch and tested live, so a vLLM request is sent as the
+// baseline (compileVLLMGuidedJSON and Request.GuidedJSON stay, unwired here).
+// req.ResponseFormat is left as the caller set it: openaicompat owns the rule
+// that a text-prompt tool step (the only kind a grammar rides) omits it from
+// the wire, and reports the omission in Decoding.ResponseFormatOmitted.
+// NoToolCalls requests and empty tool lists have no tool call to constrain and
+// report nothing.
 func (a *Adapter) applyConstrainedTools(req *llm.Request, mode openaicompat.ToolMode) string {
 	if req.NoToolCalls || len(req.Tools) == 0 {
 		clearConstraintFields(req)
 		return ""
 	}
 	rt, _, _, ok := a.cachedRuntime()
-	enabled := a.cfg.ConstrainedTools || localConstrainedToolsEnabled()
+	enabled := a.constrainedToolsEnabled()
 	if !ok || rt != RuntimeLlamaCPP {
 		clearConstraintFields(req)
 		if !enabled {
@@ -276,12 +302,13 @@ func compileLlamaCPPGrammar(tools []llm.ToolSchema, assumeReasoningPrefill bool)
 		rules: make([]gbnfRule, 0, 32),
 	}
 
-	// CRANE-style root: optional unconstrained <think>...</think> reasoning
-	// followed by either constrained <tool_call> blocks or plain non-tool text.
+	// CRANE-style root: optional leading whitespace and unconstrained
+	// <think>...</think> reasoning followed by either constrained <tool_call>
+	// blocks or plain non-tool text.
 	if assumeReasoningPrefill {
-		b.addRule("root", `(think-content "</think>" ws)? (tool-calls | plain-text)`)
+		b.addRule("root", `ws (think-content "</think>" ws)? (tool-calls | plain-text)`)
 	} else {
-		b.addRule("root", `(think-block ws)? (tool-calls | plain-text)`)
+		b.addRule("root", `ws (think-block ws)? (tool-calls | plain-text)`)
 		b.addRule("think-block", `"<think>" think-content "</think>"`)
 	}
 	// Free text is lowered by gbnfTextAvoiding so that a "<" can never begin
@@ -486,6 +513,30 @@ func validateSchemaNode(node map[string]any, depth int) error {
 			}
 		default:
 			return errors.New("additionalProperties must be boolean or object")
+		}
+	}
+	_, hasAnyOf := node["anyOf"]
+	_, hasOneOf := node["oneOf"]
+	if hasAnyOf && hasOneOf {
+		return fmt.Errorf("%w: schema combines both anyOf and oneOf", errUnsupportedSchema)
+	}
+	if hasAnyOf || hasOneOf {
+		comb := "anyOf"
+		if hasOneOf {
+			comb = "oneOf"
+		}
+		siblings := make([]string, 0, len(node))
+		for k := range node {
+			if k == comb {
+				continue
+			}
+			if _, ok := schemaAnnotationKeywords[k]; !ok {
+				siblings = append(siblings, k)
+			}
+		}
+		if len(siblings) > 0 {
+			sort.Strings(siblings)
+			return fmt.Errorf("%w: %s combined with sibling keyword %q", errUnsupportedSchema, comb, siblings[0])
 		}
 	}
 	for _, comb := range []string{"anyOf", "oneOf"} {
