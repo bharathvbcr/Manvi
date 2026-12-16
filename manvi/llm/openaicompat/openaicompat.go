@@ -103,6 +103,15 @@ type Options struct {
 	// Request.NumCtx is positive. Off by default so hosted providers (xAI) and
 	// non-Ollama servers never receive Ollama-specific keys.
 	SendOllamaNumCtx bool
+	// SendConstrainedTools permits local constrained-decoding wire fields
+	// (grammar, guided_json) when populated on llm.Request.
+	// Off by default so hosted providers (xAI) and default openaicompat
+	// adapters never emit them. A grammar is sent only in
+	// ToolModeTextFallback, where the body carries no "tools" array: a
+	// llama.cpp server refuses a request with both ("Cannot use custom grammar
+	// constraints with tools."), and the text-fallback prompt asks for exactly
+	// the <tool_call> JSON shape the grammar constrains.
+	SendConstrainedTools bool
 	// DisableResponseFormat suppresses the wire response_format field even when
 	// Request.ResponseFormat is set. False by default so OpenAI-compatible
 	// servers that support structured JSON Schema outputs receive it.
@@ -430,6 +439,15 @@ type wireRequest struct {
 	// Populated only when Options.SendOllamaNumCtx is enabled and Request.NumCtx
 	// is positive, so non-Ollama servers never see the key.
 	Options *ollamaOptions `json:"options,omitempty"`
+	// Grammar carries a llama.cpp GBNF grammar for constrained local decoding.
+	// Populated only when Options.SendConstrainedTools is enabled,
+	// Request.Grammar is non-empty and the request is in ToolModeTextFallback
+	// (no wire "tools", which llama.cpp refuses alongside a grammar).
+	Grammar string `json:"grammar,omitempty"`
+	// GuidedJSON carries a vLLM XGrammar JSON Schema for constrained local
+	// decoding. Populated only when Options.SendConstrainedTools is enabled
+	// and Request.GuidedJSON is non-empty.
+	GuidedJSON json.RawMessage `json:"guided_json,omitempty"`
 	// ResponseFormat carries optional structured-output constraints (such as
 	// json_schema). Omitted when nil or disabled on Options.
 	ResponseFormat *llm.ResponseFormat `json:"response_format,omitempty"`
@@ -569,7 +587,27 @@ func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, erro
 		withCallIDPrefix(req.CallIDPrefix).
 		bindContext(ctx)
 	st.responseFormatDropped = formatDropped
+	st.constrainedToolsSkipped = constrainedToolsSkippedFrom(ctx)
 	return st, nil
+}
+
+type constrainedToolsSkippedKey struct{}
+
+// WithConstrainedToolsSkipped returns a context that makes the stream Stream
+// opens report reason as Decoding.ConstrainedToolsSkipped. The local adapter
+// uses it to say why a request went out unconstrained while the
+// constrained-decoding experiment was switched on; an empty reason adds
+// nothing.
+func WithConstrainedToolsSkipped(ctx context.Context, reason string) context.Context {
+	if reason == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, constrainedToolsSkippedKey{}, reason)
+}
+
+func constrainedToolsSkippedFrom(ctx context.Context) string {
+	reason, _ := ctx.Value(constrainedToolsSkippedKey{}).(string)
+	return reason
 }
 
 // isResponseFormatRejection reports whether err is a non-overflow HTTP 400 or
@@ -647,6 +685,14 @@ func (a *Adapter) buildRequestWithMode(req llm.Request, mode ToolMode) (*wireReq
 	}
 	if a.opts.SendOllamaNumCtx && req.NumCtx > 0 {
 		out.Options = &ollamaOptions{NumCtx: req.NumCtx}
+	}
+	if a.opts.SendConstrainedTools && !req.NoToolCalls && len(req.Tools) > 0 {
+		if g := strings.TrimSpace(req.Grammar); g != "" && mode == ToolModeTextFallback {
+			out.Grammar = g
+		}
+		if gj := bytes.TrimSpace(req.GuidedJSON); len(gj) > 0 {
+			out.GuidedJSON = gj
+		}
 	}
 	if !a.opts.DisableResponseFormat && req.ResponseFormat != nil {
 		out.ResponseFormat = req.ResponseFormat

@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -63,10 +64,14 @@ import (
 
 // freezes reports whether this Loop sends the conversation's wire frame.
 func (l *Loop) freezes() bool {
+	return l.freezesContext(context.Background())
+}
+
+func (l *Loop) freezesContext(ctx context.Context) bool {
 	if !ServerSideEditing(l.cfg.Provider) {
 		return false
 	}
-	c, ok := l.cfg.Provider.Capability(l.cfg.Model)
+	c, ok := llm.CapabilityFor(ctx, l.cfg.Provider, l.cfg.Model)
 	return ok && c.MidConversationSystem
 }
 
@@ -77,8 +82,12 @@ func (l *Loop) freezes() bool {
 // event last recorded: that is what was sent, and its blocks were signed under
 // it.
 func (l *Loop) settleFrame() error {
+	return l.settleFrameContext(context.Background())
+}
+
+func (l *Loop) settleFrameContext(ctx context.Context) error {
 	l.wire = session.WireState{}
-	if !l.freezes() {
+	if !l.freezesContext(ctx) {
 		return nil
 	}
 	next, err := l.planFrame()

@@ -585,10 +585,24 @@ CHILD_ENV_ALLOW = ("PATH", "LANG", "LANGUAGE", "TERM", "TZ", "USER", "LOGNAME",
 CHILD_TEMP_VARS = ("TMPDIR", "TMP", "TEMP")
 
 
+# A rustup or cargo install that is not named by RUSTUP_HOME/CARGO_HOME is found
+# under HOME. HOME becomes the private directory below, so without this a
+# default install (~/.rustup, ~/.cargo) vanishes and every Rust task fails with
+# "rustup could not choose a version". Each is pinned to the real home's
+# directory, read-only, only when that directory exists.
+TOOLCHAIN_HOME_DIRS = (("RUSTUP_HOME", ".rustup"), ("CARGO_HOME", ".cargo"))
+
+
 def scrubbed_env(private_dir, environ=None):
     """The environment of a child whose home and temp directory are `private_dir`."""
     src = os.environ if environ is None else environ
     env = {k: v for k, v in src.items() if k in CHILD_ENV_ALLOW}
+    real_home = src.get("HOME", "")
+    for var, sub in TOOLCHAIN_HOME_DIRS:
+        if var not in env and real_home:
+            candidate = os.path.join(real_home, sub)
+            if os.path.isdir(candidate):
+                env[var] = candidate
     env["HOME"] = private_dir
     for k in CHILD_TEMP_VARS:
         env[k] = private_dir

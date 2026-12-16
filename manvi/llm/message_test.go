@@ -146,7 +146,7 @@ type textOnlyToolStub struct {
 	textOnlyModels map[string]bool
 }
 
-func (s textOnlyToolStub) RequiresTextOnlyToolHistory(model string) bool {
+func (s textOnlyToolStub) RequiresTextOnlyToolHistory(_ context.Context, model string) bool {
 	return s.textOnlyModels[model]
 }
 

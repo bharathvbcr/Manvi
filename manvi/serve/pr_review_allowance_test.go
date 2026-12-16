@@ -59,7 +59,7 @@ func TestATightBudgetLowersTheDefaultAllowanceBeforeCuttingTheDiff(t *testing.T)
 	// Each reviewer's share is what a one-byte request reserves at the full
 	// limit: less than the real prompt at the full limit, more than it at the
 	// floor.
-	resp := reviewRaw(t, mod, PRReviewParams{CheckoutPath: root, BaseSHA: base, HeadSHA: head,
+	resp := reviewRaw(t, mod, PRReviewParams{EgressConsent: &PRReviewEgressConsent{Approved: true}, CheckoutPath: root, BaseSHA: base, HeadSHA: head,
 		BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 2 * reserveWith(t, 1, limit)}})
 	if !resp.OK {
 		t.Fatalf("review refused: %+v", resp.Error)
@@ -91,7 +91,7 @@ func TestARequestedAllowanceIsNeverLowered(t *testing.T) {
 	root, base, head := budgetRepo(t, 2, 2<<10)
 	mod, calls := reviewModuleWith(t, nil)
 	const asked = 40_000
-	resp := reviewRaw(t, mod, PRReviewParams{CheckoutPath: root, BaseSHA: base, HeadSHA: head,
+	resp := reviewRaw(t, mod, PRReviewParams{EgressConsent: &PRReviewEgressConsent{Approved: true}, CheckoutPath: root, BaseSHA: base, HeadSHA: head,
 		Personas: []PRReviewPersona{
 			{ID: "sec", Persona: "security-auditor", MaxTokens: asked},
 			{ID: "cor", Persona: "correctness-reviewer", MaxTokens: asked},

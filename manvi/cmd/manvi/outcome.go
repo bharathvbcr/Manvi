@@ -268,6 +268,12 @@ func outcomeNotices(o agent.Outcome, maxSteps int) []outcomeNotice {
 				Degraded: []string{"tool call arguments repaired"},
 			})
 		}
+		if o.Decoding.ConstrainedToolsSkipped != "" {
+			out = append(out, outcomeNotice{
+				Text:     o.Decoding.ConstrainedToolsSkipped,
+				Degraded: []string{"constrained local tool decoding not applied"},
+			})
+		}
 		if o.Decoding.DuplicateIDsRefused {
 			out = append(out, outcomeNotice{
 				Text: "tool calls sharing a duplicate wire id were refused so their results would not " +

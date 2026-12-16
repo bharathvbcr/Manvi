@@ -1,0 +1,9 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "Cancelling a turn on a local model now stops at once instead of waiting out model discovery: the turn's context reaches the local adapter's capability lookup, text-only tool history check and runtime context-window probe through every provider wrapper (budget, redaction, replay recording, the managed Manvi session), and `llm.TextOnlyToolHistory.RequiresTextOnlyToolHistory` now takes a `context.Context`. A cancelled caller still gets fresh cached discovery answers. `devcouncil_batch` inner calls run under the turn's context bounded by a 10-minute wait cap and are cancelled when the batch returns; a call still running when the turn is cancelled or the cap is reached is reported as `abandoned while running` with the cause. Recording a session with `replay.Record` no longer hides the local server's active context window.",
+  "pr": 525
+}

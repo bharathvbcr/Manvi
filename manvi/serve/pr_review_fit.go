@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strings"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
@@ -187,7 +188,6 @@ func prReviewRequest(p PRReviewPersona, userPrompt string) llm.Request {
 		System:         strings.TrimRight(p.SystemPrompt, " \n") + "\n\n" + prQuoteRequirement,
 		Messages:       []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: userPrompt}}}},
 		MaxTokens:      p.MaxTokens,
-		NoToolCalls:    true,
 		ServiceTier:    p.InferenceTier,
 		ResponseFormat: prReviewResponseFormat(),
 	}
@@ -222,8 +222,11 @@ type prReviewSizer struct {
 // Without a price table for a reviewer's model nothing can be sized, and the
 // scope is returned as it is for the ledger to judge, as before.
 func (m *PRReviewModule) fitPRReviewToBudget(ctx context.Context, ledger *budget.Ledger, provider *budget.Provider, ceiling int64,
-	personas []PRReviewPersona, allowances []PRReviewerAllowance, rubric prResolvedRubric, params PRReviewParams, scope prDiffScope, gate prgate.Report,
+	maxSteps int, personas []PRReviewPersona, allowances []PRReviewerAllowance, rubric prResolvedRubric, params PRReviewParams, scope prDiffScope, gate prgate.Report,
 	pctx prContextView, intent, root string) (prDiffScope, prContextView, *Error) {
+	if maxSteps <= 0 {
+		maxSteps = 1
+	}
 	snap, err := ledger.Snapshot(ctx)
 	if err != nil {
 		return scope, pctx, &Error{Code: ErrInternal, Message: fmt.Sprintf("read budget ledger: %v", err)}
@@ -233,21 +236,29 @@ func (m *PRReviewModule) fitPRReviewToBudget(ctx context.Context, ledger *budget
 	available := ceiling - snap.CommittedNanoUSD()
 	n := int64(len(personas))
 	share := available / n
+	steps := int64(maxSteps)
 	sizer := prReviewSizer{
 		over: func(r llm.Request) (int64, bool) {
 			reserve, err := provider.Estimate(r)
 			if err != nil {
 				return 0, false
 			}
-			return reserve - share, true
+			// Size each reviewer's reservation for up to maxSteps agent.Loop steps.
+			var totalReserve int64
+			if reserve > 0 && steps > math.MaxInt64/reserve {
+				totalReserve = math.MaxInt64
+			} else {
+				totalReserve = reserve * steps
+			}
+			return totalReserve - share, true
 		},
 		refuse: func(leastOver, fullOver int64) *Error {
 			least, full := leastOver+share, fullOver+share
 			return &Error{Code: ErrBudgetExceeded, Message: fmt.Sprintf(
-				"budget ceiling %d nano-USD leaves %d for %d reviewer(s), %d each; a review of the smallest useful diff (%d bytes) needs about %d each, "+
+				"budget ceiling %d nano-USD leaves %d for %d reviewer(s) (up to %d step(s) each), %d each; a review of the smallest useful diff (%d bytes) needs about %d each, "+
 					"and the whole diff needs about %d each (%d in total), with every default output allowance lowered to %d tokens or its model's limit "+
 					"and DevMap's clones, outlines and call-graph slices left out",
-				ceiling, max(available, 0), n, max(share, 0), minPRReviewFitDiffBytes, least, full, full*n, minPRReviewOutputTokens)}
+				ceiling, max(available, 0), n, maxSteps, max(share, 0), minPRReviewFitDiffBytes, least, full, full*n, minPRReviewOutputTokens)}
 		},
 	}
 	return m.fitPRReview(sizer, personas, allowances, rubric, params, scope, gate, pctx, intent)

@@ -112,6 +112,8 @@ bench/results/
 
 # Built harness binary (go -C manvi build -o manvi ./cmd/manvi)
 /manvi/manvi
+# Built benchmark runner (go -C manvi build ./cmd/manvibench)
+/manvi/manvibench
 *.test
 
 # Built binaries
