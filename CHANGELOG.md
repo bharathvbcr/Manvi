@@ -77,6 +77,9 @@ under **Unreleased** in the same commit as the code.
   - Migration: Hosts that parse `work.review.pr` results may read the new optional `verification` and `coverage` objects and `session_ids`; they are absent from older servers.
   - Migration: Hosts that send `required_checks`: name each check's program by an absolute path, or a bare name on `manvi serve`'s PATH, outside the reviewed checkout, or the request is refused with `E_BAD_REQUEST`; expect each to come back `not_run` from `manvi serve`, which raises the verdict to `needs_review`.
   - Migration: Upgrade `manvi serve` before sending `coverage_path`, `required_checks` or `run_affected_tests`: an older server refuses unknown params.
+- [waylode, jarvis, cli, serve] DevCouncil pin advances from `cc203919b` to `50f0f35da` (workbench schema stays 19, `dc-store` stays 11, adds `dc-parse-repair` workspace member). `work.review.pr` now computes `PRReviewVerdict` before signing `dc.ReviewRecord` and sets the v2 `review_record.verdict` field fail-closed (`passed` only when `no_concerns_found` and zero open blockers; `failed` otherwise, including `needs_review`, `changes_required`, and unanchored open blockers). `contracts/serve.ops.schema.json` additively adds `verdict` to `PRReviewResult.review_record` and `quote`, `persona`, `category`, and `confidence` to `review_record.findings[]` while keeping protocol 1. `.github/workflows/sync-devcouncil-pin.yml` now runs `go -C manvi test ./serve/... ./internal/contract/...` before opening a pin-sync PR.
+  - Migration: Hosts parsing `work.review.pr` results may read the additive v2 `review_record.verdict` (`passed` or `failed`) and optional `review_record.findings[]` fields (`quote`, `persona`, `category`, `confidence`); `PRReviewAttestation` is unchanged.
+  - Migration: Re-vendor `contracts/serve.ops.schema.json` into downstream hosts if they validate `work.review.pr` result payloads against the committed schema.
 
 ### Added
 

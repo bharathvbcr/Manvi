@@ -426,3 +426,22 @@ func prVerdict(gate prgate.Report, completed, total int, findings []dc.ReviewFin
 	}
 	return v
 }
+
+// dcReviewVerdict maps Manvi's three-state PRReviewVerdict and deduplicated
+// findings onto DevCouncil's binary fail-closed dc.ReviewVerdict.
+// Only PRVerdictNoConcerns with zero open blocker findings produces
+// dc.VerdictPassed; needs_review, changes_required, unknown recommendations,
+// and any open blocker finding (including unanchored ones) produce
+// dc.VerdictFailed so ReviewRecord.Validate() and verify.judgeReview both
+// fail closed.
+func dcReviewVerdict(verdict PRReviewVerdict, findings []dc.ReviewFinding) dc.ReviewVerdict {
+	if verdict.Recommendation != PRVerdictNoConcerns {
+		return dc.VerdictFailed
+	}
+	for _, f := range findings {
+		if f.Severity == dc.SeverityBlocker && f.Resolution == dc.ResolutionOpen {
+			return dc.VerdictFailed
+		}
+	}
+	return dc.VerdictPassed
+}

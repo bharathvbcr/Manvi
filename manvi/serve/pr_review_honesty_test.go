@@ -17,6 +17,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/verify"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 )
 
@@ -458,9 +459,20 @@ func TestPRReviewBindsAcceptanceCriterionAndPassesJudgeReview(t *testing.T) {
 	}
 
 	t.Run("honest review binds criterion metadata and passes judgeReview", func(t *testing.T) {
+		t.Setenv("MANVI_VERIFY_BINARY", testsupport.DCVerify(t))
+		dm := &fakeBlastDevmap{data: blastFixture{
+			root: root, since: base, head: head, complete: true,
+			seeds: []blastSym{{"a.go", "A", 0}, {"b.go", "B", 0}},
+		}.json(t)}
+		covPath := filepath.Join(t.TempDir(), "cover.out")
+		if err := os.WriteFile(covPath, []byte("mode: set\na.go:1.1,5.1 1 1\nb.go:1.1,5.1 1 1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
 		mod := moduleAnswering(t, func(int) string { return "end_turn" }, func(int) string {
 			return `{"summary":"clean","findings":[]}`
 		})
+		mod.noGateRigor = false
+		mod.Deps.Devmap = func(string) DevmapClient { return dm }
 		mod.Deps.SigningKeyID = keyID
 		mod.Deps.SigningKey = priv
 
@@ -468,6 +480,7 @@ func TestPRReviewBindsAcceptanceCriterionAndPassesJudgeReview(t *testing.T) {
 			CheckoutPath:          root,
 			BaseSHA:               base,
 			HeadSHA:               head,
+			CoveragePath:          covPath,
 			TaskID:                "TASK-77",
 			AcceptanceCriterionID: criterion.ID,
 			CriterionSHA256:       critDigest,
@@ -478,6 +491,12 @@ func TestPRReviewBindsAcceptanceCriterionAndPassesJudgeReview(t *testing.T) {
 			t.Fatalf("expected OK=true, got false: %+v", res)
 		}
 		rec := res.ReviewRecord
+		if rec.Schema != 2 {
+			t.Fatalf("schema = %d, want 2", rec.Schema)
+		}
+		if rec.Verdict != dc.VerdictPassed {
+			t.Fatalf("record verdict = %q, want %q (pr verdict=%+v, gate=%+v)", rec.Verdict, dc.VerdictPassed, res.Verdict, res.PRGate)
+		}
 		if rec.Harness != "manvi-serve" {
 			t.Fatalf("harness = %q, want manvi-serve", rec.Harness)
 		}

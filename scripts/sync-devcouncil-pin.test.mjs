@@ -135,6 +135,11 @@ describe("Manvi sync-devcouncil-pin", () => {
     );
     assert.match(wf, /go -C manvi mod tidy/, "workflow must tidy manvi/go.mod after the move");
     assert.match(wf, /goModPinProblems/, "workflow must check manvi/go.mod against scripts/module-pins.txt");
+    assert.match(
+      wf,
+      /go -C manvi test \.\/serve\/\.\.\. \.\/internal\/contract\/\.\.\./,
+      "workflow must run Manvi Go serve and contract tests before opening a PR",
+    );
     assert.match(wf, /git add scripts\/module-pins\.txt scripts\/install\.sh manvi\/go\.mod manvi\/go\.sum/);
   });
 });

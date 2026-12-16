@@ -177,13 +177,14 @@ func TestBranchPinnedPushPolicyBlocksUnsafeTargetsAndMergesAsHardUnderPostureHos
 	const pinned = "feat/fix-ci-123"
 
 	// Allowed: explicit push strictly to refs/heads/<AllowedPushBranch> with no forbidden flags.
+	// Note: since DevCouncil 0de4c8d9a, global `git -c` is a hard command.git_read_argument
+	// refusal (verified in the blocked list below).
 	for _, cmd := range []string{
 		"git push origin refs/heads/" + pinned,
 		"git push origin HEAD:refs/heads/" + pinned,
 		"git push origin " + pinned + ":refs/heads/" + pinned,
-		"git -c user.name=bot push origin refs/heads/" + pinned,
-		"env -u FOO git -c user.name=bot push origin refs/heads/" + pinned,
-		"git.exe -c user.name=bot push origin refs/heads/" + pinned,
+		"env -u FOO git push origin refs/heads/" + pinned,
+		"git.exe push origin refs/heads/" + pinned,
 	} {
 		d := decodeDecision(t, roundTrip(t, hostOpts(), commandCheckWith(t, CommandCheckParams{
 			Command:           cmd,
@@ -195,9 +196,10 @@ func TestBranchPinnedPushPolicyBlocksUnsafeTargetsAndMergesAsHardUnderPostureHos
 		}
 	}
 
-	// Blocked as policy.Hard even under PostureHost: force flags, main, other branches,
-	// tags, deletions, --all, --mirror, bare push, and gh pr merge/close.
+	// Blocked as policy.Hard even under PostureHost: force flags, global git -c,
+	// main, other branches, tags, deletions, --all, --mirror, bare push, and gh pr merge/close.
 	for _, cmd := range []string{
+		"git -c user.name=bot push origin refs/heads/" + pinned,
 		"git push --force origin refs/heads/" + pinned,
 		"git push -f origin refs/heads/" + pinned,
 		"git push --force-with-lease origin refs/heads/" + pinned,

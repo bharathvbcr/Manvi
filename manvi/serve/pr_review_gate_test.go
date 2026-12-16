@@ -2,6 +2,7 @@ package serve
 
 import (
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"os"
@@ -389,4 +390,217 @@ func TestPRGatePinnedVerifierWithoutAResolvedClientIsMissing(t *testing.T) {
 	if g.Outcome != prgate.OutcomeError || g.ErrorCode != "dcverify_missing" {
 		t.Fatalf("gate = %s/%s, want error/dcverify_missing", g.Outcome, g.ErrorCode)
 	}
+}
+
+func TestDCReviewVerdictAndRecordValidation(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cleanGate := prgate.Report{Outcome: prgate.OutcomeSuccess}
+	failedGate := prgate.Report{Outcome: prgate.OutcomeFailure}
+	failedGate.Summary.BlockingFindings = 1
+	errorGate := prgate.Report{Outcome: prgate.OutcomeError, ErrorCode: verify.RangeErrDCVerifyMissing}
+
+	cases := []struct {
+		name        string
+		verdict     PRReviewVerdict
+		findings    []dc.ReviewFinding
+		wantVerdict dc.ReviewVerdict
+	}{
+		{
+			name:        "clean pass records passed",
+			verdict:     prVerdict(cleanGate, 2, 2, nil, 0, nil, 0, "", 0, nil),
+			findings:    nil,
+			wantVerdict: dc.VerdictPassed,
+		},
+		{
+			name:        "needs_review fails closed",
+			verdict:     prVerdict(errorGate, 2, 2, nil, 0, nil, 0, "", 0, nil),
+			findings:    nil,
+			wantVerdict: dc.VerdictFailed,
+		},
+		{
+			name:        "changes_required fails closed",
+			verdict:     prVerdict(failedGate, 2, 2, nil, 0, nil, 0, "", 0, nil),
+			findings:    nil,
+			wantVerdict: dc.VerdictFailed,
+		},
+		{
+			name: "unanchored open blocker finding fails closed and validates",
+			verdict: prVerdict(cleanGate, 2, 2, []dc.ReviewFinding{{
+				ID:         "F-1",
+				Severity:   dc.SeverityBlocker,
+				Summary:    "unanchored SQL injection risk",
+				Resolution: dc.ResolutionOpen,
+			}}, 0, []string{"F-1"}, 0, "", 0, nil),
+			findings: []dc.ReviewFinding{{
+				ID:         "F-1",
+				Severity:   dc.SeverityBlocker,
+				Summary:    "unanchored SQL injection risk",
+				Resolution: dc.ResolutionOpen,
+			}},
+			wantVerdict: dc.VerdictFailed,
+		},
+		{
+			name:    "open blocker overrides even a synthetic no_concerns_found verdict",
+			verdict: PRReviewVerdict{Recommendation: PRVerdictNoConcerns},
+			findings: []dc.ReviewFinding{{
+				ID:         "F-2",
+				Severity:   dc.SeverityBlocker,
+				Summary:    "open blocker",
+				Resolution: dc.ResolutionOpen,
+			}},
+			wantVerdict: dc.VerdictFailed,
+		},
+		{
+			name:    "unknown recommendation fails closed",
+			verdict: PRReviewVerdict{Recommendation: ""},
+			findings: []dc.ReviewFinding{{
+				ID:         "F-3",
+				Severity:   dc.SeverityNit,
+				Summary:    "minor style note",
+				Resolution: dc.ResolutionOpen,
+			}},
+			wantVerdict: dc.VerdictFailed,
+		},
+		{
+			name:    "resolved blocker with no concerns passes",
+			verdict: PRReviewVerdict{Recommendation: PRVerdictNoConcerns},
+			findings: []dc.ReviewFinding{{
+				ID:         "F-4",
+				Severity:   dc.SeverityBlocker,
+				Summary:    "already fixed in diff",
+				Resolution: dc.ResolutionFixed,
+			}},
+			wantVerdict: dc.VerdictPassed,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := dcReviewVerdict(tc.verdict, tc.findings)
+			if got != tc.wantVerdict {
+				t.Fatalf("dcReviewVerdict(%+v) = %q, want %q", tc.verdict, got, tc.wantVerdict)
+			}
+			rec := dc.ReviewRecord{
+				Schema:                dc.ReviewRecordSchema,
+				TaskID:                "TASK-VERDICT",
+				AcceptanceCriterionID: "pr-multi-persona-review",
+				SubjectHash:           "commit-sha256:" + strings.Repeat("a", 64),
+				CriterionSHA256:       strings.Repeat("b", 64),
+				Harness:               "manvi-serve",
+				Rubric: dc.ReviewRubric{
+					Path:   ".devcouncil/review_rubric.md",
+					SHA256: strings.Repeat("c", 64),
+				},
+				Isolation: dc.ReviewIsolation{
+					Probe:  dc.IsolationPassed,
+					Detail: "isolated",
+				},
+				Reviewers: []dc.ReviewerRun{
+					{ID: "r1", Persona: "correctness", Model: "test-model", Status: dc.ReviewerCompleted},
+					{ID: "r2", Persona: "security", Model: "test-model", Status: dc.ReviewerCompleted},
+				},
+				Findings: tc.findings,
+				Verdict:  got,
+			}
+			if rec.Schema != 2 {
+				t.Fatalf("Schema = %d, want 2", rec.Schema)
+			}
+			if err := rec.Sign("test-key", priv); err != nil {
+				t.Fatalf("Sign() error = %v", err)
+			}
+			if err := rec.Validate(); err != nil {
+				t.Fatalf("Validate() error = %v (verdict=%q)", err, rec.Verdict)
+			}
+		})
+	}
+}
+
+func TestPRReviewEmitsSignedV2ReviewRecordVerdict(t *testing.T) {
+	t.Run("needs_review records failed verdict", func(t *testing.T) {
+		root, base, _, head := makeTestGitRepo(t)
+		mod := moduleAnswering(t, func(int) string { return "end_turn" }, func(int) string {
+			return `{"summary":"ok","findings":[]}`
+		})
+		res := reviewOutcome(t, mod, PRReviewParams{CheckoutPath: root, BaseSHA: base, HeadSHA: head})
+		if res.Verdict == nil || res.Verdict.Recommendation != PRVerdictNeedsReview {
+			t.Fatalf("verdict = %+v, want %q", res.Verdict, PRVerdictNeedsReview)
+		}
+		if res.ReviewRecord.Schema != 2 || res.ReviewRecord.Verdict != dc.VerdictFailed {
+			t.Fatalf("ReviewRecord = (schema=%d, verdict=%q), want (2, %q)", res.ReviewRecord.Schema, res.ReviewRecord.Verdict, dc.VerdictFailed)
+		}
+		if err := res.ReviewRecord.Validate(); err != nil {
+			t.Fatalf("ReviewRecord.Validate() = %v", err)
+		}
+	})
+
+	t.Run("changes_required with anchored blocker records failed verdict", func(t *testing.T) {
+		root, base, _, head := makeTestGitRepo(t)
+		mod := moduleAnswering(t, func(int) string { return "end_turn" }, func(idx int) string {
+			if idx == 0 {
+				return `{"summary":"blocker","findings":[{"id":"blk-1","severity":"blocker","summary":"returns wrong constant","path":"a.go","line":3,"quote":"func A() int { return 10 }"}]}`
+			}
+			return `{"summary":"ok","findings":[]}`
+		})
+		res := reviewOutcome(t, mod, PRReviewParams{CheckoutPath: root, BaseSHA: base, HeadSHA: head})
+		if res.Verdict == nil || res.Verdict.Recommendation != PRVerdictChangesRequired {
+			t.Fatalf("verdict = %+v, want %q", res.Verdict, PRVerdictChangesRequired)
+		}
+		if res.ReviewRecord.Schema != 2 || res.ReviewRecord.Verdict != dc.VerdictFailed {
+			t.Fatalf("ReviewRecord = (schema=%d, verdict=%q), want (2, %q)", res.ReviewRecord.Schema, res.ReviewRecord.Verdict, dc.VerdictFailed)
+		}
+		if err := res.ReviewRecord.Validate(); err != nil {
+			t.Fatalf("ReviewRecord.Validate() = %v", err)
+		}
+	})
+
+	t.Run("unanchored open blocker records failed verdict and validates", func(t *testing.T) {
+		root, base, _, head := makeTestGitRepo(t)
+		mod := moduleAnswering(t, func(int) string { return "end_turn" }, func(idx int) string {
+			if idx == 0 {
+				return `{"summary":"unanchored blocker","findings":[{"id":"blk-u1","severity":"blocker","summary":"missing check in unseen file","path":"nonexistent.go","line":99}]}`
+			}
+			return `{"summary":"ok","findings":[]}`
+		})
+		res := reviewOutcome(t, mod, PRReviewParams{CheckoutPath: root, BaseSHA: base, HeadSHA: head})
+		if len(res.UnanchoredFindings) == 0 {
+			t.Fatalf("expected unanchored blocker finding, got none (findings=%+v)", res.ReviewRecord.Findings)
+		}
+		if res.Verdict == nil || res.Verdict.Recommendation != PRVerdictNeedsReview {
+			t.Fatalf("verdict = %+v, want %q", res.Verdict, PRVerdictNeedsReview)
+		}
+		if res.ReviewRecord.Schema != 2 || res.ReviewRecord.Verdict != dc.VerdictFailed {
+			t.Fatalf("ReviewRecord = (schema=%d, verdict=%q), want (2, %q)", res.ReviewRecord.Schema, res.ReviewRecord.Verdict, dc.VerdictFailed)
+		}
+		if err := res.ReviewRecord.Validate(); err != nil {
+			t.Fatalf("ReviewRecord.Validate() = %v", err)
+		}
+	})
+
+	t.Run("clean pass records passed verdict", func(t *testing.T) {
+		t.Setenv("MANVI_VERIFY_BINARY", testsupport.DCVerify(t))
+		root, base, head := linearRepo(t, "package main\n\n// A returns two.\nfunc A() int { return 2 }\n")
+		dm := &fakeBlastDevmap{data: blastFixture{
+			root: root, since: base, head: head, complete: true,
+			seeds: []blastSym{{"a.go", "A", 0}},
+		}.json(t)}
+		mod, _ := reviewModuleWith(t, func(string) DevmapClient { return dm })
+		mod.noGateRigor = false
+		covPath := filepath.Join(t.TempDir(), "cover.out")
+		if err := os.WriteFile(covPath, []byte("mode: set\na.go:1.1,5.1 1 1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		res := runReview(t, mod, PRReviewParams{CheckoutPath: root, BaseSHA: base, HeadSHA: head, CoveragePath: covPath})
+		if res.Verdict == nil || res.Verdict.Recommendation != PRVerdictNoConcerns {
+			t.Fatalf("verdict = %+v, want %q (gate=%+v)", res.Verdict, PRVerdictNoConcerns, res.PRGate)
+		}
+		if res.ReviewRecord.Schema != 2 || res.ReviewRecord.Verdict != dc.VerdictPassed {
+			t.Fatalf("ReviewRecord = (schema=%d, verdict=%q), want (2, %q)", res.ReviewRecord.Schema, res.ReviewRecord.Verdict, dc.VerdictPassed)
+		}
+		if err := res.ReviewRecord.Validate(); err != nil {
+			t.Fatalf("ReviewRecord.Validate() = %v", err)
+		}
+	})
 }

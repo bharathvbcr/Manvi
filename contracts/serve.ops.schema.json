@@ -5709,6 +5709,16 @@
                 "type": "object",
                 "required": false,
                 "fields": {
+                  "category": {
+                    "type": "string",
+                    "required": false,
+                    "omitempty": true
+                  },
+                  "confidence": {
+                    "type": "string",
+                    "required": false,
+                    "omitempty": true
+                  },
                   "id": {
                     "type": "string",
                     "required": true
@@ -5719,6 +5729,16 @@
                     "omitempty": true
                   },
                   "note": {
+                    "type": "string",
+                    "required": false,
+                    "omitempty": true
+                  },
+                  "persona": {
+                    "type": "string",
+                    "required": false,
+                    "omitempty": true
+                  },
+                  "quote": {
                     "type": "string",
                     "required": false,
                     "omitempty": true
@@ -5821,6 +5841,10 @@
             "task_id": {
               "type": "string",
               "required": true
+            },
+            "verdict": {
+              "type": "string",
+              "required": false
             }
           }
         },

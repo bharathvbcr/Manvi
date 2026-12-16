@@ -86,6 +86,12 @@ jobs:
             if (problems.length) { console.error(problems.join("\n")); process.exit(1); }
           '
 
+      - name: Run Manvi Go contract and serve tests
+        env:
+          CGO_ENABLED: "0"
+          DEVCOUNCIL_TEST_ALLOW_SKIP: "1"
+        run: go -C manvi test ./serve/... ./internal/contract/...
+
       - name: Verify pin-sync tests
         run: node --test scripts/sync-devcouncil-pin.test.mjs
 
