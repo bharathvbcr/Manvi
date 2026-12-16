@@ -227,8 +227,14 @@ func compileLlamaCPPGrammar(tools []llm.ToolSchema, assumeReasoningPrefill bool)
 		b.addRule("root", `(think-block ws)? (tool-calls | plain-text)`)
 		b.addRule("think-block", `"<think>" think-content "</think>"`)
 	}
-	b.addRule("think-content", `([^<] | "<" [^/] | "</" [^t] | "</t" [^h] | "</th" [^i] | "</thi" [^n] | "</thin" [^k] | "</think" [^>])*`)
-	b.addRule("plain-text", `([^<] | "<" [^t] | "<t" [^o] | "<to" [^o] | "<too" [^l] | "<tool" [^_] | "<tool_" [^c] | "<tool_c" [^a] | "<tool_ca" [^l] | "<tool_cal" [^l] | "<tool_call" [^>])+`)
+	// Free text is lowered by gbnfTextAvoiding so that a "<" can never begin
+	// one of the named tags: the reasoning span cannot swallow its own closing
+	// tag, and plain text cannot carry an unchecked <tool_call> or a second
+	// <think> block past the grammar.
+	b.addRule("think-content", `[^<]* ("<" think-tag-free)*`)
+	b.addRule("think-tag-free", gbnfTagFreeContinuation([]string{"</think>"}))
+	b.addRule("plain-text", `([^<]+ | "<" plain-tag-free) ("<" plain-tag-free)*`)
+	b.addRule("plain-tag-free", gbnfTagFreeContinuation([]string{"<tool_call>", "<think>"}))
 	b.addRule("tool-calls", `tool-call (ws tool-call)* ws`)
 	b.addRule("tool-call", `"<tool_call>" ws tool-call-body ws "</tool_call>"`)
 
@@ -443,6 +449,67 @@ func validateSchemaNode(node map[string]any, depth int) error {
 		}
 	}
 	return nil
+}
+
+// gbnfTagFreeContinuation returns the GBNF for what may follow a "<" in text
+// that must not contain any of tags. Every tag starts with "<" and contains no
+// other "<", and none is a prefix of another.
+//
+// The text is lowered as [^<]* ("<" continuation)*: each "<" opens an attempt
+// at a tag, and the continuation is a proper prefix of some tag (after the
+// "<"), optionally followed by a character that no tag continues with there
+// and that is not "<", then any run of non-"<" text. Excluding "<" from that
+// break character is what makes this a class fix: a "<" inside the run always
+// starts a new attempt, so "<<tool_call>" and "<t<tool_call>" cannot slip a
+// tag through the way a [^t]-style negated class let them, while "a << b" and
+// "x < y" remain ordinary text.
+func gbnfTagFreeContinuation(tags []string) string {
+	type node struct {
+		children map[byte]*node
+		leaf     bool
+	}
+	root := &node{children: map[byte]*node{}}
+	for _, tag := range tags {
+		cur := root
+		for i := 1; i < len(tag); i++ {
+			next := cur.children[tag[i]]
+			if next == nil {
+				next = &node{children: map[byte]*node{}}
+				cur.children[tag[i]] = next
+			}
+			cur = next
+		}
+		cur.leaf = true
+	}
+	var alts []string
+	var walk func(prefix string, n *node)
+	walk = func(prefix string, n *node) {
+		if n.leaf {
+			return
+		}
+		keys := make([]byte, 0, len(n.children))
+		for k := range n.children {
+			keys = append(keys, k)
+		}
+		sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
+		var class strings.Builder
+		class.WriteString("[^")
+		for _, k := range keys {
+			class.WriteByte(k)
+		}
+		class.WriteString("<]")
+		brk := "(" + class.String() + " [^<]*)?"
+		if prefix == "" {
+			alts = append(alts, brk)
+		} else {
+			alts = append(alts, gbnfEscapeLiteral(prefix)+" "+brk)
+		}
+		for _, k := range keys {
+			walk(prefix+string(k), n.children[k])
+		}
+	}
+	walk("", root)
+	return strings.Join(alts, " | ")
 }
 
 type gbnfRule struct {

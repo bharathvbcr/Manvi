@@ -968,3 +968,78 @@ func TestConstrainedGrammarRidesTextFallback(t *testing.T) {
 		t.Fatalf("text-fallback request carried no CRANE grammar; keys: %v", mapKeys(captured))
 	}
 }
+
+// TestCRANEGrammarTagEscapesAreClosedAsAClass pins the free-text rules. The
+// prototype's plain-text rule let each negated class consume "<", so a "<"
+// could hide the start of a real tag: "<<tool_call>" and "<t<tool_call>"
+// smuggled an unchecked tool call through as plain text, and "<</think>"
+// could not close a reasoning span. Checked with this file's backtracking
+// GBNF matcher (parseGBNF/matches), not a real llama.cpp grammar engine.
+func TestCRANEGrammarTagEscapesAreClosedAsAClass(t *testing.T) {
+	for _, prefill := range []bool{false, true} {
+		grammarText, err := compileLlamaCPPGrammar(sampleCodingTools(), prefill)
+		if err != nil {
+			t.Fatalf("compileLlamaCPPGrammar(prefill=%v): %v", prefill, err)
+		}
+		g, err := parseGBNF(grammarText)
+		if err != nil {
+			t.Fatalf("parseGBNF: %v\n%s", err, grammarText)
+		}
+		open := "<think>"
+		if prefill {
+			open = ""
+		}
+		bad := `<tool_call>{"name":"not_offered","arguments":{}}</tool_call>`
+		good := `<tool_call>{"name":"read_file","arguments":{"path":"a.go"}}</tool_call>`
+		reject := []string{
+			"<" + bad,
+			"<<" + bad,
+			"<t" + bad,
+			"<tool_cal" + bad,
+			"ok <" + bad,
+			"x <to<" + bad,
+			"hello " + bad,
+			"text <think>second reasoning span</think> more",
+			"<<think>x</think>",
+		}
+		accept := []string{
+			"a << b",
+			"x < y",
+			"if a<b && c>d { return }",
+			"vec<T> and <tool and <tool_cal and <thinking> are text",
+			"<",
+			"ends with <tool_call",
+			"x <t<to<too fine",
+		}
+		for _, body := range reject {
+			in := body
+			if prefill {
+				in = "reasoning</think>" + body
+			}
+			if g.matches(in) {
+				t.Errorf("prefill=%v: grammar accepted an escaped tag: %q", prefill, in)
+			}
+		}
+		for _, body := range accept {
+			in := body
+			if prefill {
+				in = "reasoning</think>" + body
+			}
+			if !g.matches(in) {
+				t.Errorf("prefill=%v: grammar rejected plain text: %q", prefill, in)
+			}
+		}
+		// A "<" just before the closing tag still closes the reasoning span,
+		// and what follows it is held to the tool schemas.
+		closeIn := open + "a <</think>" + good
+		if !g.matches(closeIn) {
+			t.Errorf("prefill=%v: \"<</think>\" did not close reasoning: %q", prefill, closeIn)
+		}
+		if g.matches(open + "a <</think>" + bad) {
+			t.Errorf("prefill=%v: an unoffered tool after \"<</think>\" was accepted", prefill)
+		}
+		if !g.matches(open + "x <t<th</thin</think " + "free</think>" + good) {
+			t.Errorf("prefill=%v: partial closing tags inside reasoning were rejected", prefill)
+		}
+	}
+}
