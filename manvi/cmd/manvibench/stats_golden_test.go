@@ -2,7 +2,9 @@ package main
 
 import (
 	"encoding/json/v2"
+	"fmt"
 	"math"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -250,4 +252,104 @@ func TestComputePairedDeltasAndNoiseFloor(t *testing.T) {
 	if nf.MinDetectableDelta95 <= 0 || !strings.Contains(nf.Note, "noise floor") {
 		t.Fatalf("unexpected NoiseFloor MDE/note: %+v", nf)
 	}
+}
+
+// TestHarnessStatsCIOracleCompareCellEstimate checks the Go head-to-head
+// statistics against bench/compare.py on the same episode rows: the pass-rate
+// interval against compare._cell_estimate (which compare.py publishes for
+// every cell) and the token interval against compare._cell_metric_estimates.
+// Means must agree exactly; the bootstrap bounds come from different RNGs, so
+// they must agree within the Monte Carlo spread at 10,000 resamples.
+func TestHarnessStatsCIOracleCompareCellEstimate(t *testing.T) {
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not available in PATH")
+	}
+	var rows []map[string]any
+	passes := []int{4, 2, 3, 1, 4}
+	for rep := range 5 {
+		for task := range 4 {
+			rows = append(rows, map[string]any{
+				"task":          fmt.Sprintf("t%d", task),
+				"rep":           rep,
+				"passed":        task < passes[rep],
+				"steps":         3 + task,
+				"prompt_tokens": 900 + 37*rep + 11*task,
+				"output_tokens": 150 + 5*rep,
+				"stop_reason":   "finished",
+			})
+		}
+	}
+	// A first-turn starved episode: both sides must drop it from every
+	// denominator.
+	rows = append(rows, map[string]any{
+		"task": "t9", "rep": 2, "passed": false, "steps": 1,
+		"prompt_tokens": 0, "output_tokens": 0, "stop_reason": "wall_timeout",
+	})
+	payload, err := json.Marshal(rows)
+	if err != nil {
+		t.Fatalf("marshal rows: %v", err)
+	}
+
+	script := `
+import json, math, sys
+import compare
+rows = json.load(sys.stdin)
+_, _, (m, lo, hi) = compare._cell_estimate(rows)
+pt = compare._cell_metric_estimates(rows)["prompt_tokens"]
+def clean(v):
+    return None if v is None or (isinstance(v, float) and math.isnan(v)) else v
+print(json.dumps({"pass": [clean(m), clean(lo), clean(hi)],
+                  "prompt": [clean(pt["mean"]), clean(pt["lo"]), clean(pt["hi"])],
+                  "n_usable": pt["n_usable"]}))
+`
+	cmd := exec.Command(py, "-c", script)
+	cmd.Dir = repoBenchRoot(t)
+	cmd.Env = append(os.Environ(), "PYTHONDONTWRITEBYTECODE=1")
+	cmd.Stdin = strings.NewReader(string(payload))
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("compare.py oracle failed: %v", err)
+	}
+	var oracle struct {
+		Pass    []*float64 `json:"pass"`
+		Prompt  []*float64 `json:"prompt"`
+		NUsable int        `json:"n_usable"`
+	}
+	if err := json.Unmarshal(out, &oracle); err != nil {
+		t.Fatalf("decode oracle output %q: %v", out, err)
+	}
+
+	compare3 := func(name string, got BootstrapCI, want []*float64, meanTol, boundTol float64) {
+		t.Helper()
+		if len(want) != 3 || want[0] == nil || want[1] == nil || want[2] == nil {
+			t.Fatalf("%s: oracle returned %v", name, want)
+		}
+		if got.Mean == nil || got.Lo == nil || got.Hi == nil {
+			t.Fatalf("%s: Go returned nil bounds %+v", name, got)
+		}
+		if d := math.Abs(*got.Mean - *want[0]); d > meanTol {
+			t.Errorf("%s mean: Go %v, compare.py %v", name, *got.Mean, *want[0])
+		}
+		if d := math.Abs(*got.Lo - *want[1]); d > boundTol {
+			t.Errorf("%s lo: Go %v, compare.py %v (|d|=%g > %g)", name, *got.Lo, *want[1], d, boundTol)
+		}
+		if d := math.Abs(*got.Hi - *want[2]); d > boundTol {
+			t.Errorf("%s hi: Go %v, compare.py %v (|d|=%g > %g)", name, *got.Hi, *want[2], d, boundTol)
+		}
+	}
+	passCI := computePassRateCI(rows)
+	if passCI.NUsable != 20 {
+		t.Fatalf("Go pass CI n_usable = %d, want 20 (the starved row excluded)", passCI.NUsable)
+	}
+	compare3("pass rate", passCI, oracle.Pass, 1e-12, 0.051)
+
+	promptCI := computeMetricCI(rows, "prompt_tokens")
+	if promptCI == nil {
+		t.Fatal("Go prompt_tokens CI is nil")
+	}
+	if oracle.NUsable != promptCI.NUsable {
+		t.Errorf("prompt_tokens n_usable: Go %d, compare.py %d", promptCI.NUsable, oracle.NUsable)
+	}
+	compare3("prompt_tokens", *promptCI, oracle.Prompt, 1e-9, 8)
 }
