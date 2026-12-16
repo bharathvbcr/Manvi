@@ -97,13 +97,18 @@ CI enforces the gate offline, with no provider credential anywhere:
 
 - **Pull-request offline replay gate (`./verify.sh --leg bench`)**: runs
   `manvibench --provider replay --replay-dir bench/ci/replay` over a committed
-  7-task × 2-repeat cassette subset (`binsearch`, `classfix`, `globmatch`,
+  7 of 19 tasks × 2 repeats cassette subset (`binsearch`, `classfix`, `globmatch`,
   `intervals`, `json_patch`, `parser`, `ttlcache`) with zero network access or
   API keys, then enforces `compare.py --fail-on-regression` against
   `bench/ci/replay-baseline.json` across pass rate, `prompt_tokens`,
   `output_tokens`, `wall_s`, `tool_errors`, and decoding rates
   (`--max-malformed-rate-increase 0.0`, `--max-fallback-rate-increase 0.0`,
-  `--max-repair-rate-increase 0.0`).
+  `--max-repair-rate-increase 0.0`). The baseline is regenerated with the
+  same sweep the gate runs (the `go run ./cmd/manvibench ... --tag pr-replay`
+  block in `verify.sh`), followed by
+  `MH_RESULTS=<results-dir> python3 bench/compare.py --tag pr-replay --no-coverage-audit --json-out bench/ci/replay-baseline.json`;
+  `env_client_node` is then replaced with `redacted-host` (it is
+  provenance only and never compared).
 - **No live gate yet.** A scheduled live-provider gate is deliberately not
   wired: it needs an opt-in repository variable, workflow_dispatch first, only
   the selected provider's secret, a hard spend cap, a model id checked against
