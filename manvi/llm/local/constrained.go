@@ -66,6 +66,22 @@ var unsupportedSchemaKeywords = map[string]struct{}{
 	"pattern":               {},
 }
 
+// schemaAnnotationKeywords lists pure JSON Schema metadata/annotation keywords
+// that impose no validation constraints and may safely appear alongside anyOf
+// or oneOf without being silently dropped by compileSchema.
+var schemaAnnotationKeywords = map[string]struct{}{
+	"title":       {},
+	"description": {},
+	"default":     {},
+	"examples":    {},
+	"$comment":    {},
+	"deprecated":  {},
+	"readOnly":    {},
+	"writeOnly":   {},
+	"$schema":     {},
+	"$id":         {},
+}
+
 // localConstrainedToolsEnabled reports whether MANVI_EXP_LOCAL_CONSTRAINED_TOOLS
 // is explicitly enabled by the operator.
 func localConstrainedToolsEnabled() bool {
@@ -199,6 +215,13 @@ func (a *Adapter) applyConstrainedTools(req *llm.Request, mode openaicompat.Tool
 		}
 	}
 	req.GuidedJSON = nil
+	if req.ResponseFormat != nil {
+		req.Grammar = ""
+		if !enabled {
+			return ""
+		}
+		return constrainedToolsSkipPrefix + "response_format is set and cannot be combined with a grammar"
+	}
 	if !enabled {
 		return ""
 	}
@@ -263,12 +286,13 @@ func compileLlamaCPPGrammar(tools []llm.ToolSchema, assumeReasoningPrefill bool)
 		rules: make([]gbnfRule, 0, 32),
 	}
 
-	// CRANE-style root: optional unconstrained <think>...</think> reasoning
-	// followed by either constrained <tool_call> blocks or plain non-tool text.
+	// CRANE-style root: optional leading whitespace and unconstrained
+	// <think>...</think> reasoning followed by either constrained <tool_call>
+	// blocks or plain non-tool text.
 	if assumeReasoningPrefill {
-		b.addRule("root", `(think-content "</think>" ws)? (tool-calls | plain-text)`)
+		b.addRule("root", `ws (think-content "</think>" ws)? (tool-calls | plain-text)`)
 	} else {
-		b.addRule("root", `(think-block ws)? (tool-calls | plain-text)`)
+		b.addRule("root", `ws (think-block ws)? (tool-calls | plain-text)`)
 		b.addRule("think-block", `"<think>" think-content "</think>"`)
 	}
 	// Free text is lowered by gbnfTextAvoiding so that a "<" can never begin
@@ -473,6 +497,30 @@ func validateSchemaNode(node map[string]any, depth int) error {
 			}
 		default:
 			return errors.New("additionalProperties must be boolean or object")
+		}
+	}
+	_, hasAnyOf := node["anyOf"]
+	_, hasOneOf := node["oneOf"]
+	if hasAnyOf && hasOneOf {
+		return fmt.Errorf("%w: schema combines both anyOf and oneOf", errUnsupportedSchema)
+	}
+	if hasAnyOf || hasOneOf {
+		comb := "anyOf"
+		if hasOneOf {
+			comb = "oneOf"
+		}
+		siblings := make([]string, 0, len(node))
+		for k := range node {
+			if k == comb {
+				continue
+			}
+			if _, ok := schemaAnnotationKeywords[k]; !ok {
+				siblings = append(siblings, k)
+			}
+		}
+		if len(siblings) > 0 {
+			sort.Strings(siblings)
+			return fmt.Errorf("%w: %s combined with sibling keyword %q", errUnsupportedSchema, comb, siblings[0])
 		}
 	}
 	for _, comb := range []string{"anyOf", "oneOf"} {
