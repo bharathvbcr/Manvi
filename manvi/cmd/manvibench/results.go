@@ -213,8 +213,12 @@ func WriteJSONAtomic(path string, v any) error {
 	return nil
 }
 
-// WriteEpisode atomically writes one episode JSON file to outdir.
+// WriteEpisode atomically writes one episode JSON file to outdir after
+// validating its protocol map against the shared protocol schema contract.
 func WriteEpisode(outdir, task string, rep int, payload EpisodePayload) (string, error) {
+	if err := ValidateProtocol(payload.Protocol); err != nil {
+		return "", fmt.Errorf("refusing to write episode %s: %w", EpisodeFilename(task, rep), err)
+	}
 	path := filepath.Join(outdir, EpisodeFilename(task, rep))
 	if err := WriteJSONAtomic(path, payload); err != nil {
 		return "", err
@@ -473,7 +477,8 @@ func BuildSummary(
 	return summary, nil
 }
 
-// WriteSummary derives and atomically writes summary.json in outdir.
+// WriteSummary derives and atomically writes summary.json in outdir after
+// validating its protocol map against the shared protocol schema contract.
 func WriteSummary(
 	outdir string,
 	model string,
@@ -484,6 +489,10 @@ func WriteSummary(
 	summary, err := BuildSummary(outdir, model, config, protocol, outcomes)
 	if err != nil {
 		return nil, err
+	}
+	summaryProto, _ := summary["protocol"].(map[string]any)
+	if err := ValidateProtocol(summaryProto); err != nil {
+		return nil, fmt.Errorf("refusing to write summary.json: %w", err)
 	}
 	if err := WriteJSONAtomic(filepath.Join(outdir, "summary.json"), summary); err != nil {
 		return nil, err

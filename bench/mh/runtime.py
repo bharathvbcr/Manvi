@@ -373,7 +373,11 @@ def protocol_of(ep):
 # agreed. Two definitions of "protocol", disagreeing. Measured on a real cell:
 # 159 episodes from one host and 1 from another published protocol_variants over
 # two groups for no reason but the hostname.
-PROVENANCE_KEYS = ("env_client_node",)
+from .pool import (PROTOCOL_KEYS as _PROTOCOL_KEYS,
+                   PROVENANCE_KEYS,
+                   _is_versioned_stamp)
+
+_PROTOCOL_KEY_SET = frozenset(_PROTOCOL_KEYS)
 
 
 def protocol_identity(stamp):
@@ -391,7 +395,9 @@ def protocol_identity(stamp):
     if not isinstance(stamp, dict):
         return None
     out = {k: v for k, v in stamp.items() if k not in PROVENANCE_KEYS}
-    if "strict_tool_decoding" in out:
+    if "strict_tool_decoding" in out and (
+        not _is_versioned_stamp(stamp) or isinstance(out["strict_tool_decoding"], bool)
+    ):
         out["strict_tool_decoding"] = bool(out["strict_tool_decoding"])
     return out
 
@@ -401,15 +407,26 @@ def protocol_diff(a, b):
 
     An absent stamp disagrees on everything. An unrecorded setting is not
     evidence of a matching one. Provenance keys are excluded: see
-    PROVENANCE_KEYS.
+    PROVENANCE_KEYS. Versioned stamps (carrying ``protocol_schema_version``)
+    fail closed if any required key in ``PROTOCOL_KEYS`` is omitted.
     """
     if not isinstance(a, dict) or not isinstance(b, dict):
         return ["<unrecorded>"]
+    a_ver = _is_versioned_stamp(a)
+    b_ver = _is_versioned_stamp(b)
     keys = (set(a) | set(b)) - set(PROVENANCE_KEYS)
+    if a_ver or b_ver:
+        keys |= _PROTOCOL_KEY_SET
     diff = []
     for k in sorted(keys):
+        if k in _PROTOCOL_KEY_SET and ((a_ver and k not in a) or (b_ver and k not in b)):
+            diff.append(k)
+            continue
         if k == "strict_tool_decoding":
-            if bool(a.get(k)) != bool(b.get(k)):
+            va, vb = a.get(k), b.get(k)
+            if (a_ver and not isinstance(va, bool)) or (b_ver and not isinstance(vb, bool)):
+                diff.append(k)
+            elif bool(va) != bool(vb):
                 diff.append(k)
         elif a.get(k) != b.get(k):
             diff.append(k)

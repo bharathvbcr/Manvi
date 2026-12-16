@@ -1189,3 +1189,21 @@ func TestSwitchedOnUnconstrainedRequestsSayWhy(t *testing.T) {
 		t.Error("firstConstraintSkip must report each non-empty reason exactly once per adapter")
 	}
 }
+
+func TestConfigConstrainedToolsEnablesGrammarWithoutEnvVar(t *testing.T) {
+	t.Setenv(ConstrainedToolsEnvVar, "")
+
+	off := New(Config{SupportsTools: true, ConstrainedTools: false}, nil)
+	off.cacheRuntime(RuntimeLlamaCPP, Dimensions{}, false)
+	reqOff := llm.Request{Model: "m", Tools: sampleCodingTools()}
+	if reason := off.applyConstrainedTools(&reqOff, openaicompat.ToolModeTextFallback); reason != "" || reqOff.Grammar != "" {
+		t.Fatalf("ConstrainedTools=false unexpectedly applied grammar or skip: reason=%q grammarSet=%v", reason, reqOff.Grammar != "")
+	}
+
+	on := New(Config{SupportsTools: true, ConstrainedTools: true}, nil)
+	on.cacheRuntime(RuntimeLlamaCPP, Dimensions{}, false)
+	reqOn := llm.Request{Model: "m", Tools: sampleCodingTools()}
+	if reason := on.applyConstrainedTools(&reqOn, openaicompat.ToolModeTextFallback); reason != "" || reqOn.Grammar == "" {
+		t.Fatalf("ConstrainedTools=true failed to compile grammar: reason=%q grammarSet=%v", reason, reqOn.Grammar != "")
+	}
+}

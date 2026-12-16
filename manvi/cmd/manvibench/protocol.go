@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	_ "embed"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -22,14 +24,87 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/llm/xai"
 )
 
+//go:embed protocol_schema.json
+var embeddedProtocolSchemaJSON []byte
+
+// ProtocolSchema mirrors bench/protocol_schema.json so Go and Python derive
+// their required protocol and provenance keys from one shared contract.
+type ProtocolSchema struct {
+	ProtocolSchemaVersion int      `json:"protocol_schema_version"`
+	ProtocolKeys          []string `json:"protocol_keys"`
+	ProvenanceKeys        []string `json:"provenance_keys"`
+}
+
+var sharedProtocolSchema = mustLoadProtocolSchema()
+
+func mustLoadProtocolSchema() ProtocolSchema {
+	var s ProtocolSchema
+	if err := json.Unmarshal(embeddedProtocolSchemaJSON, &s); err != nil {
+		panic(fmt.Sprintf("manvibench: parse embedded protocol_schema.json: %v", err))
+	}
+	if s.ProtocolSchemaVersion < 1 {
+		panic(fmt.Sprintf("manvibench: invalid protocol_schema_version %d", s.ProtocolSchemaVersion))
+	}
+	if len(s.ProtocolKeys) == 0 {
+		panic("manvibench: embedded protocol_schema.json has no protocol_keys")
+	}
+	return s
+}
+
+// ValidateProtocol verifies that a protocol map satisfies the embedded shared
+// protocol schema contract before any episode or summary JSON is written.
+func ValidateProtocol(protocol map[string]any) error {
+	if protocol == nil {
+		return fmt.Errorf("protocol map is nil")
+	}
+	rawVer, hasVer := protocol["protocol_schema_version"]
+	if !hasVer {
+		return fmt.Errorf("protocol missing required key %q", "protocol_schema_version")
+	}
+	var gotVer int
+	switch v := rawVer.(type) {
+	case int:
+		gotVer = v
+	case float64:
+		gotVer = int(v)
+		if float64(gotVer) != v {
+			return fmt.Errorf("protocol_schema_version must be integer %d, got %v", sharedProtocolSchema.ProtocolSchemaVersion, rawVer)
+		}
+	default:
+		return fmt.Errorf("protocol_schema_version must be integer %d, got %T", sharedProtocolSchema.ProtocolSchemaVersion, rawVer)
+	}
+	if gotVer != sharedProtocolSchema.ProtocolSchemaVersion {
+		return fmt.Errorf("protocol_schema_version = %d, want %d", gotVer, sharedProtocolSchema.ProtocolSchemaVersion)
+	}
+
+	var missing []string
+	for _, k := range sharedProtocolSchema.ProtocolKeys {
+		if _, ok := protocol[k]; !ok {
+			missing = append(missing, k)
+		}
+	}
+	for _, k := range sharedProtocolSchema.ProvenanceKeys {
+		if _, ok := protocol[k]; !ok {
+			missing = append(missing, k)
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("protocol missing required schema key(s): %s", strings.Join(missing, ", "))
+	}
+	if _, ok := protocol["strict_tool_decoding"].(bool); !ok {
+		return fmt.Errorf("protocol key %q must be bool, got %T", "strict_tool_decoding", protocol["strict_tool_decoding"])
+	}
+	return nil
+}
+
 const (
 	defaultAnthropicEndpoint = "https://api.anthropic.com"
 	maxOllamaVersionBytes    = 64 * 1024
 )
 
-// buildProtocol constructs the episode/summary protocol map with all 17
-// PROTOCOL_KEYS required by bench/mh/pool.py, plus provenance (env_client_node)
-// and manvibench metadata (runner, containment).
+// buildProtocol constructs the episode/summary protocol map with all
+// PROTOCOL_KEYS and PROVENANCE_KEYS defined in the shared protocol_schema.json
+// contract, plus protocol_schema_version and manvibench metadata.
 //
 // Local vs hosted serving semantics match bench/mh/runtime.py:serving_env:
 //   - For local models, env_node / env_gpu / env_platform / env_ollama_version
@@ -45,6 +120,8 @@ func buildProtocol(
 	providerName string,
 	maxSteps int,
 	allowUncontained bool,
+	strictToolDecoding bool,
+	extProv ExternalSuiteProvenance,
 ) map[string]any {
 	hostNode, _ := os.Hostname()
 	var clientNode any
@@ -133,27 +210,50 @@ func buildProtocol(
 		reasoningEffort = cfg.Effort
 	}
 
+	var (
+		externalSuite        any
+		externalSuiteVersion any
+		externalSplitID      any
+	)
+	if extProv.Suite != "" {
+		externalSuite = extProv.Suite
+	}
+	if extProv.SuiteVersion != "" {
+		externalSuiteVersion = extProv.SuiteVersion
+	}
+	if extProv.SplitID != "" {
+		externalSplitID = extProv.SplitID
+	}
+
 	return map[string]any{
-		"runner":             "manvibench",
-		"max_steps":          maxSteps,
-		"max_wall":           int(cfg.Timeout.Seconds()),
-		"num_ctx":            numCtx,
-		"num_predict":        numPredict,
-		"temperature":        temperature,
-		"top_p":              topP,
-		"think":              cfg.Think,
-		"reasoning_effort":   reasoningEffort,
-		"share_gpu":          cfg.ShareGPU,
-		"concurrency":        1,
-		"shell_env":          "scrubbed",
-		"env_node":           envNode,
-		"env_gpu":            envGPU,
-		"env_platform":       envPlatform,
-		"env_ollama_version": envOllamaVersion,
-		"env_api_provider":   envAPIProvider,
-		"env_api_endpoint":   envAPIEndpoint,
-		"env_client_node":    clientNode,
-		"containment":        !allowUncontained,
+		"protocol_schema_version": sharedProtocolSchema.ProtocolSchemaVersion,
+		"runner":                  "manvibench",
+		"max_steps":               maxSteps,
+		"max_wall":                int(cfg.Timeout.Seconds()),
+		"num_ctx":                 numCtx,
+		"num_predict":             numPredict,
+		"temperature":             temperature,
+		"top_p":                   topP,
+		"think":                   cfg.Think,
+		"reasoning_effort":        reasoningEffort,
+		"share_gpu":               cfg.ShareGPU,
+		"concurrency":             1,
+		"shell_env":               "scrubbed",
+		"strict_tool_decoding":    strictToolDecoding,
+		"local_runtime":           nil,
+		"local_base_url":          nil,
+		"local_base_url_class":    nil,
+		"env_node":                envNode,
+		"env_gpu":                 envGPU,
+		"env_platform":            envPlatform,
+		"env_ollama_version":      envOllamaVersion,
+		"env_api_provider":        envAPIProvider,
+		"env_api_endpoint":        envAPIEndpoint,
+		"external_suite":          externalSuite,
+		"external_suite_version":  externalSuiteVersion,
+		"external_split_id":       externalSplitID,
+		"env_client_node":         clientNode,
+		"containment":             !allowUncontained,
 	}
 }
 

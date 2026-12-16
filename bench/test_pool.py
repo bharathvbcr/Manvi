@@ -1364,6 +1364,54 @@ with tempfile.TemporaryDirectory() as root:
         check(f"negative {flag} exits 2", r_neg.returncode == 2,
               f"rc={r_neg.returncode}")
 
+# ------------------------------------------------ shared protocol schema & fail-closed guards
+print("shared protocol schema & fail-closed versioned pooling guards")
+from mh.pool import PROTOCOL_SCHEMA_VERSION, PROVENANCE_KEYS  # noqa: E402
+
+_schema_path = os.path.join(HERE, "protocol_schema.json")
+_go_schema_path = os.path.join(os.path.dirname(HERE), "manvi", "cmd", "manvibench", "protocol_schema.json")
+_schema_doc = json.load(open(_schema_path, encoding="utf-8"))
+check("PROTOCOL_KEYS loaded from protocol_schema.json has 24 keys",
+      len(PROTOCOL_KEYS) == 24 and tuple(_schema_doc["protocol_keys"]) == PROTOCOL_KEYS)
+check("PROVENANCE_KEYS loaded from protocol_schema.json",
+      tuple(_schema_doc["provenance_keys"]) == PROVENANCE_KEYS)
+check("PROTOCOL_SCHEMA_VERSION matches protocol_schema.json",
+      PROTOCOL_SCHEMA_VERSION == _schema_doc["protocol_schema_version"] and PROTOCOL_SCHEMA_VERSION >= 1)
+if os.path.exists(_go_schema_path):
+    check("Go embedded protocol_schema.json is byte-identical to bench/protocol_schema.json",
+          open(_schema_path, "rb").read() == open(_go_schema_path, "rb").read())
+
+_FULL_VER = {k: None for k in PROTOCOL_KEYS}
+_FULL_VER.update(PROTO)
+_FULL_VER["strict_tool_decoding"] = False
+_FULL_VER["protocol_schema_version"] = PROTOCOL_SCHEMA_VERSION
+
+check("complete versioned stamp agrees with itself",
+      protocol_drift(_FULL_VER, dict(_FULL_VER)) == [])
+check("complete versioned stamp (strict=False) compares cleanly with unversioned legacy PROTO",
+      protocol_drift(_FULL_VER, dict(PROTO)) == [], str(protocol_drift(_FULL_VER, dict(PROTO))))
+check("complete versioned stamp (strict=True) drifts against unversioned legacy PROTO",
+      protocol_drift(dict(_FULL_VER, strict_tool_decoding=True), dict(PROTO)) == ["strict_tool_decoding"])
+
+_VER_NO_STRICT = {k: v for k, v in _FULL_VER.items() if k != "strict_tool_decoding"}
+check("versioned stamp omitting strict_tool_decoding fails closed against complete versioned stamp",
+      "strict_tool_decoding" in protocol_drift(_VER_NO_STRICT, _FULL_VER),
+      str(protocol_drift(_VER_NO_STRICT, _FULL_VER)))
+check("two versioned stamps both omitting strict_tool_decoding fail closed",
+      "strict_tool_decoding" in protocol_drift(_VER_NO_STRICT, dict(_VER_NO_STRICT)),
+      str(protocol_drift(_VER_NO_STRICT, dict(_VER_NO_STRICT))))
+check("versioned stamp omitting strict_tool_decoding fails closed even against legacy PROTO",
+      "strict_tool_decoding" in protocol_drift(_VER_NO_STRICT, dict(PROTO)),
+      str(protocol_drift(_VER_NO_STRICT, dict(PROTO))))
+check("versioned stamp with strict_tool_decoding=None fails closed",
+      "strict_tool_decoding" in protocol_drift(dict(_FULL_VER, strict_tool_decoding=None), _FULL_VER))
+_VER_NO_EXT = {k: v for k, v in _FULL_VER.items() if k != "external_suite"}
+check("versioned stamp omitting any required protocol key fails closed",
+      "external_suite" in protocol_drift(_VER_NO_EXT, _FULL_VER),
+      str(protocol_drift(_VER_NO_EXT, _FULL_VER)))
+check("merge_conflicts refuses pooling when a versioned stamp omits strict_tool_decoding",
+      merge_conflicts([src("a", [0], proto=_VER_NO_STRICT), src("b", [1], proto=_FULL_VER)]) != [])
+
 print()
 print(f"{len(PASS)} passed, {len(FAIL)} failed")
 if FAIL:

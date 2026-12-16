@@ -1,0 +1,267 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/bharathvbcr/Manvi/manvi/llm/local"
+)
+
+func TestEmbeddedProtocolSchemaMatchesBenchContract(t *testing.T) {
+	benchRoot := repoBenchRoot(t)
+	canonicalPath := filepath.Join(benchRoot, "protocol_schema.json")
+	canonical, err := os.ReadFile(canonicalPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", canonicalPath, err)
+	}
+	if !bytes.Equal(bytes.TrimSpace(embeddedProtocolSchemaJSON), bytes.TrimSpace(canonical)) {
+		t.Fatalf("manvi/cmd/manvibench/protocol_schema.json drifted from %s; keep them byte-identical", canonicalPath)
+	}
+	if sharedProtocolSchema.ProtocolSchemaVersion < 1 {
+		t.Fatalf("ProtocolSchemaVersion = %d, want >= 1", sharedProtocolSchema.ProtocolSchemaVersion)
+	}
+	if len(sharedProtocolSchema.ProtocolKeys) != 24 {
+		t.Fatalf("len(ProtocolKeys) = %d, want 24", len(sharedProtocolSchema.ProtocolKeys))
+	}
+}
+
+func TestWriteEpisodeAndWriteSummaryRefuseIncompleteProtocol(t *testing.T) {
+	validProto := buildProtocol(
+		context.Background(),
+		RunnerConfig{Timeout: time.Minute},
+		nil,
+		"replay",
+		10,
+		true,
+		false,
+		ExternalSuiteProvenance{},
+	)
+	if err := ValidateProtocol(validProto); err != nil {
+		t.Fatalf("ValidateProtocol(validProto): %v", err)
+	}
+
+	dir := t.TempDir()
+	for _, omit := range []string{"strict_tool_decoding", "external_suite", "external_split_id", "local_runtime", "protocol_schema_version"} {
+		bad := cloneMap(validProto)
+		delete(bad, omit)
+		epPath, err := WriteEpisode(dir, "binsearch", 0, EpisodePayload{
+			Model:    "m",
+			Config:   map[string]any{"name": "manvi"},
+			Task:     "binsearch",
+			Row:      EpisodeRow{Task: "binsearch", Rep: 0},
+			Protocol: bad,
+		})
+		if err == nil {
+			t.Fatalf("WriteEpisode succeeded when omitting %q (wrote %s)", omit, epPath)
+		}
+		if !strings.Contains(err.Error(), omit) {
+			t.Errorf("WriteEpisode error %q does not name omitted key %q", err.Error(), omit)
+		}
+		if _, statErr := os.Stat(filepath.Join(dir, EpisodeFilename("binsearch", 0))); !os.IsNotExist(statErr) {
+			t.Fatalf("WriteEpisode left file on disk after rejecting omitted key %q", omit)
+		}
+	}
+
+	// Non-bool strict_tool_decoding is also refused.
+	badType := cloneMap(validProto)
+	badType["strict_tool_decoding"] = nil
+	if err := ValidateProtocol(badType); err == nil {
+		t.Fatal("ValidateProtocol accepted nil strict_tool_decoding")
+	}
+
+	// WriteSummary refuses an incomplete protocol map.
+	badSummaryProto := cloneMap(validProto)
+	delete(badSummaryProto, "strict_tool_decoding")
+	if _, err := WriteSummary(dir, "m", map[string]any{"name": "manvi"}, badSummaryProto, nil); err == nil {
+		t.Fatal("WriteSummary accepted protocol missing strict_tool_decoding")
+	}
+}
+
+func TestStrictToolDecodingRefusedForNonLocalProvider(t *testing.T) {
+	err := refuseUnappliedProtocolFlags(RunnerConfig{StrictToolDecoding: true}, "anthropic")
+	if err == nil {
+		t.Fatal("expected error when --strict-tool-decoding is passed for non-local provider")
+	}
+	if !strings.Contains(err.Error(), "--strict-tool-decoding") {
+		t.Fatalf("error %q does not name --strict-tool-decoding", err.Error())
+	}
+	if err := refuseUnappliedProtocolFlags(RunnerConfig{StrictToolDecoding: true}, local.Name); err != nil {
+		t.Fatalf("local provider should accept --strict-tool-decoding, got: %v", err)
+	}
+}
+
+func TestStrictToolDecodingFlagAndEnvVarBlockPooling(t *testing.T) {
+	benchRoot := repoBenchRoot(t)
+	tmp := t.TempDir()
+	resultsDir := filepath.Join(tmp, "results")
+	workDir := filepath.Join(tmp, "work")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/ps":
+			_, _ = w.Write([]byte(`{"models":[]}`))
+		case "/api/version":
+			_, _ = w.Write([]byte(`{"version":"0.6.5-test"}`))
+		case "/v1/models":
+			_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"local-strict-model","object":"model"}]}`))
+		case "/v1/chat/completions":
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"id\":\"1\",\"object\":\"chat.completion.chunk\",\"model\":\"local-strict-model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Done.\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	runCell := func(tag string, repOffset int, strictFlag bool) RunResult {
+		t.Helper()
+		var outBuf, notesBuf bytes.Buffer
+		res, err := Run(context.Background(), RunnerConfig{
+			BenchRoot:          benchRoot,
+			ResultsDir:         resultsDir,
+			WorkDir:            workDir,
+			Provider:           local.Name,
+			Model:              "local-strict-model",
+			ConfigName:         "manvi",
+			Tag:                tag,
+			Tasks:              []string{"intervals"},
+			Repeat:             1,
+			RepOffset:          repOffset,
+			MaxSteps:           2,
+			Timeout:            1 * time.Minute,
+			BaseURL:            srv.URL + "/v1",
+			StrictToolDecoding: strictFlag,
+			AllowUncontained:   !hasLiveOSBackend(),
+			Out:                &outBuf,
+			Notes:              &notesBuf,
+		})
+		if err != nil {
+			t.Fatalf("Run(tag=%s, strict=%v) failed: %v\nnotes:\n%s", tag, strictFlag, err, notesBuf.String())
+		}
+		return res
+	}
+
+	// 1. Baseline unconstrained run (env unset, flag false).
+	t.Setenv(local.ConstrainedToolsEnvVar, "")
+	baseRes := runCell("base", 0, false)
+	baseProto, _ := baseRes.Summary["protocol"].(map[string]any)
+	if baseProto["strict_tool_decoding"] != false {
+		t.Fatalf("baseline strict_tool_decoding = %#v, want false", baseProto["strict_tool_decoding"])
+	}
+	if err := ValidateProtocol(baseProto); err != nil {
+		t.Fatalf("baseline protocol failed validation: %v", err)
+	}
+
+	// 2. Flag-enabled constrained run (--strict-tool-decoding).
+	flagRes := runCell("flag", 1, true)
+	flagProto, _ := flagRes.Summary["protocol"].(map[string]any)
+	if flagProto["strict_tool_decoding"] != true {
+		t.Fatalf("flag strict_tool_decoding = %#v, want true", flagProto["strict_tool_decoding"])
+	}
+
+	// 3. Env-enabled constrained run (MANVI_EXP_LOCAL_CONSTRAINED_TOOLS=1).
+	t.Setenv(local.ConstrainedToolsEnvVar, "1")
+	envRes := runCell("env", 2, false)
+	envProto, _ := envRes.Summary["protocol"].(map[string]any)
+	if envProto["strict_tool_decoding"] != true {
+		t.Fatalf("env strict_tool_decoding = %#v, want true", envProto["strict_tool_decoding"])
+	}
+
+	// 4. Verify bench/compare.py refuses to pool baseline with either constrained cell.
+	for _, pair := range []string{"base,flag", "base,env"} {
+		cmd := exec.Command("python3", filepath.Join(benchRoot, "compare.py"), "--tag", pair, "--no-coverage-audit")
+		cmd.Env = append(os.Environ(), "MH_RESULTS="+resultsDir)
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			t.Fatalf("compare.py pooled constrained and unconstrained cells (%s):\n%s", pair, string(out))
+		}
+		if !strings.Contains(string(out), "strict_tool_decoding") {
+			t.Fatalf("compare.py refusal for %s did not name strict_tool_decoding:\n%s", pair, string(out))
+		}
+	}
+
+	// 5. Verify flag and env constrained cells pool cleanly together.
+	cmd := exec.Command("python3", filepath.Join(benchRoot, "compare.py"), "--tag", "flag,env", "--no-coverage-audit")
+	cmd.Env = append(os.Environ(), "MH_RESULTS="+resultsDir)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("compare.py refused to pool two matching constrained cells:\n%s\nerr: %v", string(out), err)
+	}
+}
+
+func TestManifestRunStampsExternalSuiteProvenance(t *testing.T) {
+	benchRoot := repoBenchRoot(t)
+	repoDir, commit1, _ := createTestGitRepo(t)
+	tmp := t.TempDir()
+
+	manifestPath := filepath.Join(tmp, "tb-manifest.json")
+	manifest := TaskManifest{
+		ExternalSuite:        "terminal-bench",
+		ExternalSuiteVersion: "0.2.18",
+		ExternalSplitID:      "terminal-bench-core==0.1.1",
+		Tasks: []TaskMeta{
+			{
+				Name:    "pinned-calc",
+				Kind:    "python",
+				Timeout: 30,
+				Prompt:  "Fix add(a, b) in calc.py so test_calc.py passes.",
+				Repo: &RepoSpec{
+					URL:    repoDir,
+					Commit: commit1,
+				},
+				VerifyCommand: []string{"python3", "test_calc.py"},
+			},
+		},
+	}
+	raw, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(manifestPath, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var outBuf, notesBuf bytes.Buffer
+	res, err := Run(context.Background(), RunnerConfig{
+		BenchRoot:         benchRoot,
+		ManifestPath:      manifestPath,
+		ResultsDir:        filepath.Join(tmp, "results"),
+		WorkDir:           filepath.Join(tmp, "work"),
+		Model:             "replay-test-model",
+		ConfigName:        "manvi",
+		Tag:               "ext-manifest",
+		Repeat:            1,
+		MaxSteps:          2,
+		Timeout:           1 * time.Minute,
+		AllowNetworkClone: true,
+		AllowUncontained:  true,
+		ProviderOverride:  newBinsearchReplayProvider(1),
+		Out:               &outBuf,
+		Notes:             &notesBuf,
+	})
+	if err != nil {
+		t.Fatalf("Run with --manifest failed: %v\nnotes:\n%s", err, notesBuf.String())
+	}
+
+	proto, _ := res.Summary["protocol"].(map[string]any)
+	if err := ValidateProtocol(proto); err != nil {
+		t.Fatalf("manifest summary protocol invalid: %v", err)
+	}
+	if proto["external_suite"] != "terminal-bench" {
+		t.Errorf("external_suite = %#v, want terminal-bench", proto["external_suite"])
+	}
+	if proto["external_suite_version"] != "0.2.18" {
+		t.Errorf("external_suite_version = %#v, want 0.2.18", proto["external_suite_version"])
+	}
+	if proto["external_split_id"] != "terminal-bench-core==0.1.1" {
+		t.Errorf("external_split_id = %#v, want terminal-bench-core==0.1.1", proto["external_split_id"])
+	}
+}

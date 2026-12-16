@@ -55,22 +55,23 @@ type DriverProbe struct {
 
 // EpisodeRequest describes a single isolated task episode to execute.
 type EpisodeRequest struct {
-	Task             Task
-	Rep              int
-	SandboxDir       string
-	PrivateTmpDir    string
-	BenchRoot        string
-	Model            string
-	MaxSteps         int
-	Timeout          time.Duration
-	AllowUncontained bool
-	Effort           string
-	EffortCeiling    string
-	Notes            io.Writer
-	Flags            *flags.Registry
-	ReplayDir        string
-	ProviderOverride llm.Provider
-	SubAgentOverride devcouncil.SubAgentRunner
+	Task               Task
+	Rep                int
+	SandboxDir         string
+	PrivateTmpDir      string
+	BenchRoot          string
+	Model              string
+	MaxSteps           int
+	Timeout            time.Duration
+	AllowUncontained   bool
+	StrictToolDecoding bool
+	Effort             string
+	EffortCeiling      string
+	Notes              io.Writer
+	Flags              *flags.Registry
+	ReplayDir          string
+	ProviderOverride   llm.Provider
+	SubAgentOverride   devcouncil.SubAgentRunner
 	// ResolvedLocal is the local endpoint Run resolved and vetted for a
 	// --provider local cell; the in-process driver serves the episode from it.
 	ResolvedLocal resolvedLocalEndpoint
@@ -271,6 +272,7 @@ func (d *ManviInProcessDriver) RunEpisode(ctx context.Context, req EpisodeReques
 		EffortOverride:        req.Effort,
 		EffortCeilingOverride: req.EffortCeiling,
 		ProviderHooks: harnessrun.ProviderHooks{
+			LocalConstrainedTools: req.StrictToolDecoding,
 			ResolveLocalEndpoint: func(_ context.Context, _ *flags.Registry, declared string, resolve func() (credentials.Secret, error), _ io.Writer, _ string) (string, func() (credentials.Secret, error)) {
 				if req.ResolvedLocal.BaseURL == "" {
 					return declared, resolve
