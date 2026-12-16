@@ -1189,3 +1189,172 @@ func TestSwitchedOnUnconstrainedRequestsSayWhy(t *testing.T) {
 		t.Error("firstConstraintSkip must report each non-empty reason exactly once per adapter")
 	}
 }
+
+func TestApplyConstrainedToolsClearsResponseFormatOnTextFallbackOnly(t *testing.T) {
+	t.Setenv(ConstrainedToolsEnvVar, "1")
+	rf := &llm.ResponseFormat{
+		Type: "json_schema",
+		JSONSchema: &llm.JSONSchemaSpec{
+			Name:   "pr_review_reply",
+			Strict: true,
+			Schema: json.RawMessage(`{"type":"object","required":["summary","findings"],"properties":{"summary":{"type":"string"},"findings":{"type":"array"}}}`),
+		},
+	}
+
+	a := New(Config{SupportsTools: true}, nil)
+	a.cacheRuntime(RuntimeLlamaCPP, Dimensions{}, false)
+
+	t.Run("text_fallback active tools attaches grammar and clears ResponseFormat", func(t *testing.T) {
+		req := llm.Request{Model: "m", Tools: sampleCodingTools(), ResponseFormat: rf}
+		if reason := a.applyConstrainedTools(&req, openaicompat.ToolModeTextFallback); reason != "" {
+			t.Fatalf("unexpected skip reason: %q", reason)
+		}
+		if req.Grammar == "" {
+			t.Fatal("expected compiled grammar to be attached")
+		}
+		if req.ResponseFormat != nil {
+			t.Fatalf("expected ResponseFormat cleared alongside text-fallback grammar, got %+v", req.ResponseFormat)
+		}
+	})
+
+	t.Run("text_fallback active tools with caller grammar clears ResponseFormat", func(t *testing.T) {
+		req := llm.Request{Model: "m", Tools: sampleCodingTools(), Grammar: `root ::= "ok"`, ResponseFormat: rf}
+		if reason := a.applyConstrainedTools(&req, openaicompat.ToolModeTextFallback); reason != "" {
+			t.Fatalf("unexpected skip reason: %q", reason)
+		}
+		if req.Grammar != `root ::= "ok"` {
+			t.Fatalf("caller grammar changed: %q", req.Grammar)
+		}
+		if req.ResponseFormat != nil {
+			t.Fatalf("expected ResponseFormat cleared alongside caller grammar, got %+v", req.ResponseFormat)
+		}
+	})
+
+	t.Run("NoToolCalls preserves ResponseFormat and clears grammar", func(t *testing.T) {
+		req := llm.Request{Model: "m", Tools: sampleCodingTools(), NoToolCalls: true, Grammar: `root ::= "ok"`, ResponseFormat: rf}
+		if reason := a.applyConstrainedTools(&req, openaicompat.ToolModeTextFallback); reason != "" {
+			t.Fatalf("unexpected skip reason: %q", reason)
+		}
+		if req.Grammar != "" {
+			t.Fatalf("expected grammar cleared on NoToolCalls, got %q", req.Grammar)
+		}
+		if req.ResponseFormat == nil {
+			t.Fatal("expected ResponseFormat preserved on NoToolCalls")
+		}
+	})
+
+	t.Run("zero tools preserves ResponseFormat and clears grammar", func(t *testing.T) {
+		req := llm.Request{Model: "m", Grammar: `root ::= "ok"`, ResponseFormat: rf}
+		if reason := a.applyConstrainedTools(&req, openaicompat.ToolModeTextFallback); reason != "" {
+			t.Fatalf("unexpected skip reason: %q", reason)
+		}
+		if req.Grammar != "" {
+			t.Fatalf("expected grammar cleared with zero tools, got %q", req.Grammar)
+		}
+		if req.ResponseFormat == nil {
+			t.Fatal("expected ResponseFormat preserved with zero tools")
+		}
+	})
+
+	t.Run("native mode preserves ResponseFormat and does not attach grammar", func(t *testing.T) {
+		req := llm.Request{Model: "m", Tools: sampleCodingTools(), ResponseFormat: rf}
+		reason := a.applyConstrainedTools(&req, openaicompat.ToolModeNative)
+		if !strings.Contains(reason, "text-prompt tool mode") {
+			t.Fatalf("unexpected skip reason for native mode: %q", reason)
+		}
+		if req.Grammar != "" {
+			t.Fatalf("expected no grammar in native mode, got %q", req.Grammar)
+		}
+		if req.ResponseFormat == nil {
+			t.Fatal("expected ResponseFormat preserved in native mode")
+		}
+	})
+}
+
+func TestLocalLlamaCPPTextFallbackToolsAndRepairWireSeparation(t *testing.T) {
+	t.Setenv(ConstrainedToolsEnvVar, "1")
+	rf := &llm.ResponseFormat{
+		Type: "json_schema",
+		JSONSchema: &llm.JSONSchemaSpec{
+			Name:   "pr_review_reply",
+			Strict: true,
+			Schema: json.RawMessage(`{"type":"object","required":["summary","findings"],"properties":{"summary":{"type":"string"},"findings":{"type":"array"}}}`),
+		},
+	}
+
+	var (
+		captured []map[string]any
+		retries  int
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		raw, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+		var body map[string]any
+		_ = json.Unmarshal(raw, &body)
+		captured = append(captured, body)
+		_, hasGrammar := body["grammar"]
+		_, hasRF := body["response_format"]
+		if hasGrammar && hasRF {
+			retries++
+			http.Error(w, `{"error":"cannot use grammar and response_format together"}`, http.StatusUnprocessableEntity)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"summary\\\":\\\"ok\\\",\\\"findings\\\":[]}\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))
+	}))
+	defer srv.Close()
+
+	a := New(Config{BaseURL: srv.URL + "/v1", SupportsTools: true, AssumeModelServed: true}, nil)
+	a.cacheRuntime(RuntimeLlamaCPP, Dimensions{}, false)
+	a.dimMu.Lock()
+	if a.dims == nil {
+		a.dims = map[string]dimEntry{}
+	}
+	a.dims["test-model"] = dimEntry{
+		dims: Dimensions{CapabilitiesKnown: true, SupportsCompletion: true, ContextWindow: 32768},
+		at:   a.now(),
+	}
+	a.dimMu.Unlock()
+
+	toolResp := settle(t, a, llm.Request{
+		Model:          "test-model",
+		Messages:       []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "review"}}}},
+		Tools:          sampleCodingTools(),
+		ResponseFormat: rf,
+	})
+	if toolResp.Decoding.ResponseFormatDropped {
+		t.Fatalf("tool step unexpectedly reported ResponseFormatDropped: %+v", toolResp.Decoding)
+	}
+
+	repairResp := settle(t, a, llm.Request{
+		Model:          "test-model",
+		Messages:       []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "repair"}}}},
+		NoToolCalls:    true,
+		ResponseFormat: rf,
+	})
+	if repairResp.Decoding.ResponseFormatDropped {
+		t.Fatalf("repair step unexpectedly reported ResponseFormatDropped: %+v", repairResp.Decoding)
+	}
+
+	if retries != 0 {
+		t.Fatalf("expected 0 HTTP 422 retries, got %d", retries)
+	}
+	if len(captured) != 2 {
+		t.Fatalf("expected 2 wire requests, got %d", len(captured))
+	}
+	if _, hasGrammar := captured[0]["grammar"]; !hasGrammar {
+		t.Fatalf("tool step missing grammar: %v", mapKeys(captured[0]))
+	}
+	if _, hasRF := captured[0]["response_format"]; hasRF {
+		t.Fatalf("tool step unexpectedly carried response_format alongside grammar: %v", mapKeys(captured[0]))
+	}
+	if _, hasGrammar := captured[1]["grammar"]; hasGrammar {
+		t.Fatalf("repair step unexpectedly carried grammar: %v", mapKeys(captured[1]))
+	}
+	if _, hasRF := captured[1]["response_format"]; !hasRF {
+		t.Fatalf("repair step missing response_format: %v", mapKeys(captured[1]))
+	}
+}

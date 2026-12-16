@@ -686,6 +686,7 @@ func (a *Adapter) buildRequestWithMode(req llm.Request, mode ToolMode) (*wireReq
 	if a.opts.SendOllamaNumCtx && req.NumCtx > 0 {
 		out.Options = &ollamaOptions{NumCtx: req.NumCtx}
 	}
+	textFallbackToolsActive := mode == ToolModeTextFallback && !req.NoToolCalls && len(req.Tools) > 0
 	if a.opts.SendConstrainedTools && !req.NoToolCalls && len(req.Tools) > 0 {
 		if g := strings.TrimSpace(req.Grammar); g != "" && mode == ToolModeTextFallback {
 			out.Grammar = g
@@ -694,11 +695,17 @@ func (a *Adapter) buildRequestWithMode(req llm.Request, mode ToolMode) (*wireReq
 			out.GuidedJSON = gj
 		}
 	}
-	if !a.opts.DisableResponseFormat && req.ResponseFormat != nil {
+	// Text-fallback tool steps ask the model to emit <tool_call> XML blocks
+	// and may also attach a llama.cpp GBNF grammar. Sending response_format
+	// alongside either blocks tool emission or triggers server-side grammar
+	// conflicts, so omit it on active text-fallback tool steps and whenever a
+	// wire grammar is set. Tool-free requests (including JSON repair passes)
+	// and native-tool requests keep response_format unchanged.
+	if !a.opts.DisableResponseFormat && req.ResponseFormat != nil && !textFallbackToolsActive && out.Grammar == "" {
 		out.ResponseFormat = req.ResponseFormat
 	}
 	system := req.System
-	if mode == ToolModeTextFallback && !req.NoToolCalls && len(req.Tools) > 0 {
+	if textFallbackToolsActive {
 		toolPrompt := formatFallbackToolsPrompt(req.Tools)
 		if system != "" {
 			system += "\n\n" + toolPrompt
