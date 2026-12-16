@@ -783,13 +783,21 @@ func (l *Loop) budgetFor(ctx context.Context) Budget {
 	if reserved > window/2 {
 		reserved = window / 2
 	}
-	return Budget{ContextWindow: window, ReservedOutput: reserved, Overhead: templateOverhead}
+	overhead := templateOverhead
+	if scaled := window / 8; scaled < overhead {
+		overhead = scaled
+	}
+	return Budget{ContextWindow: window, ReservedOutput: reserved, Overhead: overhead}
 }
 
 const (
 	// minToolResultCapBytes is the floor below which a single tool result is
-	// never capped, even on a tiny or heavily-loaded context window.
+	// never capped on standard context windows (threshold >= minThreshold).
 	minToolResultCapBytes = 4 << 10
+	// minSmallToolResultCapBytes is the safety floor for small context windows
+	// (threshold < minThreshold) so a single tool result scales down with the
+	// prompt budget instead of overflowing the next turn.
+	minSmallToolResultCapBytes = 512
 	// baseToolResultCapCeiling is the ceiling for a 32K context window; larger
 	// windows scale up to maxToolResultCapBytes.
 	baseToolResultCapCeiling = 64 << 10
@@ -831,8 +839,15 @@ func (l *Loop) toolResultCapBytesFor(ctx context.Context) int {
 		ceiling = maxToolResultCapBytes
 	}
 
-	if capBytes < minToolResultCapBytes {
-		return minToolResultCapBytes
+	floorBytes := minToolResultCapBytes
+	if threshold < minThreshold {
+		floorBytes = max(minSmallToolResultCapBytes, threshold/2)
+		if floorBytes > minToolResultCapBytes {
+			floorBytes = minToolResultCapBytes
+		}
+	}
+	if capBytes < floorBytes {
+		return floorBytes
 	}
 	if capBytes > ceiling {
 		return ceiling
@@ -1039,8 +1054,8 @@ func (l *Loop) recoverFromOverflow(ctx context.Context, messages []llm.Message, 
 		if currentWindow > 0 && (nextCeiling <= 0 || nextCeiling >= currentWindow) {
 			nextCeiling = int(float64(currentWindow) * 0.85)
 		}
-		if nextCeiling < minThreshold {
-			nextCeiling = minThreshold
+		if nextCeiling < minSmallThreshold {
+			nextCeiling = minSmallThreshold
 		}
 		source = "overflow_inferred"
 	}
