@@ -564,7 +564,7 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 			harnessProtocol := stampHarnessVersion(protocol, rd)
 
 			payload, transcript, err := runOneEpisodeWithDriver(
-				ctx, cfg, reg, rd.driver, task, round.Rep, epSeed, maxSteps,
+				ctx, cfg, reg, rd.driver, providerName, task, round.Rep, epSeed, maxSteps,
 				allowUncontained, modelLabel, devmapCfg, gateSettings, harnessConfigMeta, harnessProtocol, runMeta, resolvedLocal,
 			)
 			if err != nil {
@@ -636,7 +636,11 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		hCfg := cloneMap(configMeta)
 		hCfg["name"] = rd.name
 		hCfg["harness"] = rd.name
-		hSummary, err := WriteSummary(hDir, modelLabel, hCfg, protocol, outcomes)
+		hModel := modelLabel
+		if strings.TrimSpace(cfg.Model) == "" {
+			hModel = confirmedHarnessModel(hDir, modelLabel)
+		}
+		hSummary, err := WriteSummary(hDir, hModel, hCfg, protocol, outcomes)
 		if err != nil {
 			return RunResult{}, fmt.Errorf("write summary for harness %s: %w", rd.name, err)
 		}
@@ -645,16 +649,21 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		harnessStats = append(harnessStats, ComputeHarnessStats(rd.name, rd.probe.Binary, hRows))
 	}
 
+	compareSummaryPath := filepath.Join(outdir, "compare.json")
+	compareCmd := fmt.Sprintf("MH_RESULTS=%s python3 bench/compare.py --tag %s --reference-config manvi --json-out %s",
+		cfg.ResultsDir, cfg.Tag, compareSummaryPath)
 	report := HeadToHeadReport{
-		Tag:             cfg.Tag,
-		ScheduleMode:    scheduleMode,
-		Seed:            cfg.ScheduleSeed,
-		Repeat:          cfg.Repeat,
-		Tasks:           taskNames,
-		ActiveHarnesses: activeNames,
-		Unavailable:     unavailStats,
-		Harnesses:       harnessStats,
-		ExecutionOrder:  schedule,
+		Tag:                cfg.Tag,
+		ScheduleMode:       scheduleMode,
+		Seed:               cfg.ScheduleSeed,
+		Repeat:             cfg.Repeat,
+		Tasks:              taskNames,
+		ActiveHarnesses:    activeNames,
+		Unavailable:        unavailStats,
+		Harnesses:          harnessStats,
+		ExecutionOrder:     schedule,
+		CompareSummaryPath: compareSummaryPath,
+		CompareCommand:     compareCmd,
 	}
 
 	reportPath, err := WriteHeadToHeadReport(outdir, report)
@@ -725,6 +734,7 @@ func runOneEpisodeWithDriver(
 	cfg RunnerConfig,
 	reg *flags.Registry,
 	driver HarnessDriver,
+	providerName string,
 	task Task,
 	rep int,
 	epSeed *int,
@@ -786,6 +796,7 @@ func runOneEpisodeWithDriver(
 		SandboxDir:       sandboxDir,
 		PrivateTmpDir:    privateTmpDir,
 		BenchRoot:        cfg.BenchRoot,
+		Provider:         providerName,
 		Model:            cfg.Model,
 		MaxSteps:         maxSteps,
 		Timeout:          cfg.Timeout,
@@ -837,32 +848,60 @@ func runOneEpisodeWithDriver(
 		verifyRecord = verifyRes.Record
 	}
 
+	modelMismatch := false
+	if reqModel := strings.TrimSpace(cfg.Model); reqModel != "" && strings.TrimSpace(driverOut.Model) != "" && !modelsMatch(reqModel, driverOut.Model) {
+		modelMismatch = true
+		passed = false
+		driverOut.Finished = false
+		driverOut.StopReason = "model_mismatch"
+		driverOut.ExitCode = nonZeroExit(driverOut.ExitCode)
+		mismatchMsg := fmt.Sprintf("model_mismatch: requested %q, effective %q", reqModel, strings.TrimSpace(driverOut.Model))
+		alreadyRecorded := false
+		for _, e := range errSamples {
+			if strings.Contains(e, "model_mismatch:") {
+				alreadyRecorded = true
+				break
+			}
+		}
+		if !alreadyRecorded {
+			errSamples = appendErrSample(errSamples, mismatchMsg)
+		}
+	}
+
 	modelName := cellModel
+	if strings.TrimSpace(cfg.Model) == "" && strings.TrimSpace(driverOut.Model) != "" {
+		modelName = strings.TrimSpace(driverOut.Model)
+	}
 	if modelName == "" {
 		modelName = driverOut.Model
 	}
 
 	row := EpisodeRow{
-		Task:              task.Meta.Name,
-		Rep:               rep,
-		Harness:           driver.Name(),
-		Seed:              epSeed,
-		Passed:            passed,
-		Finished:          driverOut.Finished,
-		ExitCode:          driverOut.ExitCode,
-		StopReason:        driverOut.StopReason,
-		Steps:             driverOut.Steps,
-		ToolCalls:         driverOut.ToolCalls,
-		WallS:             driverOut.WallS,
-		PromptTokens:      driverOut.PromptTokens,
-		OutputTokens:      driverOut.OutputTokens,
-		CostUSD:           driverOut.CostUSD,
-		ToolErrors:        driverOut.ToolErrors,
-		ToolCallTelemetry: driverOut.Manvi.ToolCalls,
-		DevMapMode:        devmapCfg.Mode,
-		DevMapInvocations: driverOut.DevMapInvocations,
-		Errors:            errSamples,
-		Manvi:             driverOut.Manvi,
+		Task:                   task.Meta.Name,
+		Rep:                    rep,
+		Harness:                driver.Name(),
+		EffectiveModel:         strings.TrimSpace(driverOut.Model),
+		ModelMismatch:          modelMismatch,
+		Seed:                   epSeed,
+		Passed:                 passed,
+		Finished:               driverOut.Finished,
+		ExitCode:               driverOut.ExitCode,
+		StopReason:             driverOut.StopReason,
+		Steps:                  driverOut.Steps,
+		StepsUnmeasured:        driverOut.StepsUnmeasured,
+		ToolCalls:              driverOut.ToolCalls,
+		WallS:                  driverOut.WallS,
+		PromptTokens:           driverOut.PromptTokens,
+		PromptTokensUnmeasured: driverOut.PromptTokensUnmeasured,
+		OutputTokens:           driverOut.OutputTokens,
+		OutputTokensUnmeasured: driverOut.OutputTokensUnmeasured,
+		CostUSD:                driverOut.CostUSD,
+		ToolErrors:             driverOut.ToolErrors,
+		ToolCallTelemetry:      driverOut.Manvi.ToolCalls,
+		DevMapMode:             devmapCfg.Mode,
+		DevMapInvocations:      driverOut.DevMapInvocations,
+		Errors:                 errSamples,
+		Manvi:                  driverOut.Manvi,
 	}
 
 	return EpisodePayload{

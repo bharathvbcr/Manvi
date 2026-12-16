@@ -107,6 +107,8 @@ type Claude struct {
 	withdrawn    withdrawnIDs
 	seen         map[string]bool
 	requestCount int
+	promptTokens int
+	outputTokens int
 	// ledger counts turns and gates ContinueTurn; see continue.go.
 	ledger turnLedger
 }
@@ -266,6 +268,12 @@ func startClaude(ctx context.Context, options Options, argv func(mode, session s
 			return nil, beforeStart(mcpErr)
 		}
 		args = append(args, "--mcp-config", mcpConfig)
+	}
+	if model := strings.TrimSpace(options.Model); model != "" {
+		if !opaque(model) {
+			return nil, beforeStart(errors.New("managed Claude model must be a non-empty opaque identifier"))
+		}
+		args = append(args, "--model", model)
 	}
 	if options.MaxTurns > 0 {
 		args = append(args, "--max-turns", strconv.Itoa(options.MaxTurns))
@@ -497,6 +505,20 @@ func (s *Claude) Close() (Exit, error) {
 	return s.wire.close()
 }
 
+type claudeUsage struct {
+	InputTokens              int `json:"input_tokens"`
+	CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
+	CacheReadInputTokens     int `json:"cache_read_input_tokens"`
+	OutputTokens             int `json:"output_tokens"`
+}
+
+func (u *claudeUsage) promptTotal() int {
+	if u == nil {
+		return 0
+	}
+	return u.InputTokens + u.CacheCreationInputTokens + u.CacheReadInputTokens
+}
+
 // claudeFrame is the envelope plus the fields this adapter reads. Bodies that
 // vary per type (`message`, `request`) stay raw and are decoded where used.
 type claudeFrame struct {
@@ -519,6 +541,7 @@ type claudeFrame struct {
 	TotalCostUSD float64         `json:"total_cost_usd"`
 	CostUSD      float64         `json:"cost_usd"`
 	NumTurns     int             `json:"num_turns"`
+	Usage        *claudeUsage    `json:"usage,omitempty"`
 }
 
 func decodeClaude(raw []byte) (claudeFrame, error) {
@@ -714,6 +737,7 @@ func (s *Claude) ContinueTurn(ctx context.Context, message string) error {
 		}
 	}
 	s.finished, s.sawInit, s.sawText, s.turnID = false, false, false, ""
+	s.promptTokens, s.outputTokens = 0, 0
 	s.ledger.turns++
 	if err := s.wire.sendRaw(ctx, encoded); err != nil {
 		s.ledger.halted = true
@@ -916,9 +940,14 @@ func (s *Claude) assistant(f claudeFrame) (Event, bool, error) {
 	var message struct {
 		ID      string          `json:"id"`
 		Content []claudeContent `json:"content"`
+		Usage   *claudeUsage    `json:"usage,omitempty"`
 	}
 	if json.Unmarshal(f.Message, &message) != nil {
 		return Event{}, false, errors.New("invalid Claude assistant message")
+	}
+	if message.Usage != nil {
+		s.promptTokens += message.Usage.promptTotal()
+		s.outputTokens += message.Usage.OutputTokens
 	}
 	// Claude Code's stream has no turn identity. The first model response of
 	// the run is the closest thing to one that the provider actually issues,
@@ -1028,11 +1057,24 @@ func (s *Claude) result(f claudeFrame) (Event, bool, error) {
 	if costUSD <= 0 && f.CostUSD > 0 {
 		costUSD = f.CostUSD
 	}
+	promptTokens := s.promptTokens
+	outputTokens := s.outputTokens
+	if f.Usage != nil {
+		if pt := f.Usage.promptTotal(); pt > 0 {
+			promptTokens = pt
+		}
+		if f.Usage.OutputTokens > 0 {
+			outputTokens = f.Usage.OutputTokens
+		}
+	}
 	truncatedBySteps := f.Subtype == "error_max_turns" || f.Terminal == "max_turns"
 	return leadWith(&s.deferred, append(s.withdrawPending(), Event{
 		Status:           status,
 		Text:             text,
 		CostUSD:          costUSD,
+		PromptTokens:     promptTokens,
+		OutputTokens:     outputTokens,
+		Steps:            f.NumTurns,
 		TruncatedBySteps: truncatedBySteps,
 	})), true, nil
 }

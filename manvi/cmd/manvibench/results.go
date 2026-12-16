@@ -26,26 +26,161 @@ var episodeFileRe = regexp.MustCompile(`^(.+)\.rep(\d+)\.json$`)
 // bench/compare.py and bench/mh/stats.py, extended with Go-internal Manvi
 // telemetry.
 type EpisodeRow struct {
-	Task              string            `json:"task"`
-	Rep               int               `json:"rep"`
-	Harness           string            `json:"harness,omitempty"`
-	Seed              *int              `json:"seed"`
-	Passed            bool              `json:"passed"`
-	Finished          bool              `json:"finished"`
-	ExitCode          int               `json:"exit_code,omitempty"`
-	StopReason        string            `json:"stop_reason"`
-	Steps             int               `json:"steps"`
-	ToolCalls         int               `json:"tool_calls"`
-	WallS             float64           `json:"wall_s"`
-	PromptTokens      int               `json:"prompt_tokens"`
-	OutputTokens      int               `json:"output_tokens"`
-	CostUSD           float64           `json:"cost_usd,omitempty"`
-	ToolErrors        int               `json:"tool_errors"`
-	ToolCallTelemetry ToolCallTelemetry `json:"tool_call_telemetry"`
-	DevMapMode        string            `json:"devmap_mode,omitempty"`
-	DevMapInvocations int               `json:"devmap_invocations"`
-	Errors            []string          `json:"errors,omitempty"`
-	Manvi             ManviTelemetry    `json:"manvi"`
+	Task                   string            `json:"task"`
+	Rep                    int               `json:"rep"`
+	Harness                string            `json:"harness,omitempty"`
+	EffectiveModel         string            `json:"effective_model,omitempty"`
+	ModelMismatch          bool              `json:"model_mismatch,omitempty"`
+	Seed                   *int              `json:"seed"`
+	Passed                 bool              `json:"passed"`
+	Finished               bool              `json:"finished"`
+	ExitCode               int               `json:"exit_code,omitempty"`
+	StopReason             string            `json:"stop_reason"`
+	Steps                  int               `json:"steps"`
+	StepsUnmeasured        bool              `json:"-"`
+	ToolCalls              int               `json:"tool_calls"`
+	WallS                  float64           `json:"wall_s"`
+	PromptTokens           int               `json:"prompt_tokens"`
+	PromptTokensUnmeasured bool              `json:"-"`
+	OutputTokens           int               `json:"output_tokens"`
+	OutputTokensUnmeasured bool              `json:"-"`
+	CostUSD                float64           `json:"cost_usd,omitempty"`
+	ToolErrors             int               `json:"tool_errors"`
+	ToolCallTelemetry      ToolCallTelemetry `json:"tool_call_telemetry"`
+	DevMapMode             string            `json:"devmap_mode,omitempty"`
+	DevMapInvocations      int               `json:"devmap_invocations"`
+	Errors                 []string          `json:"errors,omitempty"`
+	Manvi                  ManviTelemetry    `json:"manvi"`
+}
+
+// MarshalJSON encodes EpisodeRow while emitting JSON null (never synthetic 0)
+// for step or token counts that the driver could not observe.
+func (r EpisodeRow) MarshalJSON() ([]byte, error) {
+	type wireRow struct {
+		Task              string            `json:"task"`
+		Rep               int               `json:"rep"`
+		Harness           string            `json:"harness,omitempty"`
+		EffectiveModel    string            `json:"effective_model,omitempty"`
+		ModelMismatch     bool              `json:"model_mismatch,omitempty"`
+		Seed              *int              `json:"seed"`
+		Passed            bool              `json:"passed"`
+		Finished          bool              `json:"finished"`
+		ExitCode          int               `json:"exit_code,omitempty"`
+		StopReason        string            `json:"stop_reason"`
+		Steps             *int              `json:"steps"`
+		ToolCalls         int               `json:"tool_calls"`
+		WallS             float64           `json:"wall_s"`
+		PromptTokens      *int              `json:"prompt_tokens"`
+		OutputTokens      *int              `json:"output_tokens"`
+		CostUSD           float64           `json:"cost_usd,omitempty"`
+		ToolErrors        int               `json:"tool_errors"`
+		ToolCallTelemetry ToolCallTelemetry `json:"tool_call_telemetry"`
+		DevMapMode        string            `json:"devmap_mode,omitempty"`
+		DevMapInvocations int               `json:"devmap_invocations"`
+		Errors            []string          `json:"errors,omitempty"`
+		Manvi             ManviTelemetry    `json:"manvi"`
+	}
+	w := wireRow{
+		Task:              r.Task,
+		Rep:               r.Rep,
+		Harness:           r.Harness,
+		EffectiveModel:    r.EffectiveModel,
+		ModelMismatch:     r.ModelMismatch,
+		Seed:              r.Seed,
+		Passed:            r.Passed,
+		Finished:          r.Finished,
+		ExitCode:          r.ExitCode,
+		StopReason:        r.StopReason,
+		ToolCalls:         r.ToolCalls,
+		WallS:             r.WallS,
+		CostUSD:           r.CostUSD,
+		ToolErrors:        r.ToolErrors,
+		ToolCallTelemetry: r.ToolCallTelemetry,
+		DevMapMode:        r.DevMapMode,
+		DevMapInvocations: r.DevMapInvocations,
+		Errors:            r.Errors,
+		Manvi:             r.Manvi,
+	}
+	if !r.StepsUnmeasured {
+		v := r.Steps
+		w.Steps = &v
+	}
+	if !r.PromptTokensUnmeasured {
+		v := r.PromptTokens
+		w.PromptTokens = &v
+	}
+	if !r.OutputTokensUnmeasured {
+		v := r.OutputTokens
+		w.OutputTokens = &v
+	}
+	return json.Marshal(w)
+}
+
+// UnmarshalJSON decodes EpisodeRow, marking null step or token counts as
+// unmeasured.
+func (r *EpisodeRow) UnmarshalJSON(data []byte) error {
+	type wireRow struct {
+		Task              string            `json:"task"`
+		Rep               int               `json:"rep"`
+		Harness           string            `json:"harness,omitempty"`
+		EffectiveModel    string            `json:"effective_model,omitempty"`
+		ModelMismatch     bool              `json:"model_mismatch,omitempty"`
+		Seed              *int              `json:"seed"`
+		Passed            bool              `json:"passed"`
+		Finished          bool              `json:"finished"`
+		ExitCode          int               `json:"exit_code,omitempty"`
+		StopReason        string            `json:"stop_reason"`
+		Steps             *int              `json:"steps"`
+		ToolCalls         int               `json:"tool_calls"`
+		WallS             float64           `json:"wall_s"`
+		PromptTokens      *int              `json:"prompt_tokens"`
+		OutputTokens      *int              `json:"output_tokens"`
+		CostUSD           float64           `json:"cost_usd,omitempty"`
+		ToolErrors        int               `json:"tool_errors"`
+		ToolCallTelemetry ToolCallTelemetry `json:"tool_call_telemetry"`
+		DevMapMode        string            `json:"devmap_mode,omitempty"`
+		DevMapInvocations int               `json:"devmap_invocations"`
+		Errors            []string          `json:"errors,omitempty"`
+		Manvi             ManviTelemetry    `json:"manvi"`
+	}
+	var w wireRow
+	if err := json.Unmarshal(data, &w); err != nil {
+		return err
+	}
+	*r = EpisodeRow{
+		Task:                   w.Task,
+		Rep:                    w.Rep,
+		Harness:                w.Harness,
+		EffectiveModel:         w.EffectiveModel,
+		ModelMismatch:          w.ModelMismatch,
+		Seed:                   w.Seed,
+		Passed:                 w.Passed,
+		Finished:               w.Finished,
+		ExitCode:               w.ExitCode,
+		StopReason:             w.StopReason,
+		ToolCalls:              w.ToolCalls,
+		WallS:                  w.WallS,
+		CostUSD:                w.CostUSD,
+		ToolErrors:             w.ToolErrors,
+		ToolCallTelemetry:      w.ToolCallTelemetry,
+		DevMapMode:             w.DevMapMode,
+		DevMapInvocations:      w.DevMapInvocations,
+		Errors:                 w.Errors,
+		Manvi:                  w.Manvi,
+		StepsUnmeasured:        w.Steps == nil,
+		PromptTokensUnmeasured: w.PromptTokens == nil,
+		OutputTokensUnmeasured: w.OutputTokens == nil,
+	}
+	if w.Steps != nil {
+		r.Steps = *w.Steps
+	}
+	if w.PromptTokens != nil {
+		r.PromptTokens = *w.PromptTokens
+	}
+	if w.OutputTokens != nil {
+		r.OutputTokens = *w.OutputTokens
+	}
+	return nil
 }
 
 // WallSpread summarizes wall-clock latency distribution across samples.
@@ -106,15 +241,17 @@ type RoundOrder struct {
 // HeadToHeadReport is the complete cross-harness benchmark comparison payload
 // written to summary.json (as additive fields) and rendered to report.md.
 type HeadToHeadReport struct {
-	Tag             string                `json:"tag"`
-	ScheduleMode    string                `json:"schedule_mode"`
-	Seed            int64                 `json:"seed"`
-	Repeat          int                   `json:"repeat"`
-	Tasks           []string              `json:"tasks"`
-	ActiveHarnesses []string              `json:"active_harnesses"`
-	Unavailable     []HarnessSummaryStats `json:"unavailable_harnesses,omitempty"`
-	Harnesses       []HarnessSummaryStats `json:"harnesses"`
-	ExecutionOrder  []RoundOrder          `json:"execution_order,omitempty"`
+	Tag                string                `json:"tag"`
+	ScheduleMode       string                `json:"schedule_mode"`
+	Seed               int64                 `json:"seed"`
+	Repeat             int                   `json:"repeat"`
+	Tasks              []string              `json:"tasks"`
+	ActiveHarnesses    []string              `json:"active_harnesses"`
+	Unavailable        []HarnessSummaryStats `json:"unavailable_harnesses,omitempty"`
+	Harnesses          []HarnessSummaryStats `json:"harnesses"`
+	ExecutionOrder     []RoundOrder          `json:"execution_order,omitempty"`
+	CompareSummaryPath string                `json:"compare_summary_path,omitempty"`
+	CompareCommand     string                `json:"compare_command,omitempty"`
 }
 
 // EpisodePayload is the JSON object written to {task}.rep{n}.json.
@@ -369,6 +506,8 @@ func BuildSummary(
 	wallTotal := 0.0
 	promptTokens := 0
 	outTokens := 0
+	promptTokensMissing := false
+	outTokensMissing := false
 	toolCalls := 0
 	toolErrors := 0
 	aggTel := ToolCallTelemetry{}
@@ -383,8 +522,16 @@ func BuildSummary(
 		w := asFloat(r["wall_s"])
 		wallTotal += w
 		walls = append(walls, w)
-		promptTokens += asInt(r["prompt_tokens"])
-		outTokens += asInt(r["output_tokens"])
+		if r["prompt_tokens"] == nil {
+			promptTokensMissing = true
+		} else {
+			promptTokens += asInt(r["prompt_tokens"])
+		}
+		if r["output_tokens"] == nil {
+			outTokensMissing = true
+		} else {
+			outTokens += asInt(r["output_tokens"])
+		}
 		toolCalls += asInt(r["tool_calls"])
 		toolErrors += asInt(r["tool_errors"])
 		mergeRowToolCallTelemetry(&aggTel, r)
@@ -434,6 +581,15 @@ func BuildSummary(
 		repairRate = float64(aggTel.ArgumentsRepaired) / float64(totalAttempts)
 	}
 
+	var promptTokensVal any = promptTokens
+	if n > 0 && promptTokensMissing {
+		promptTokensVal = nil
+	}
+	var outTokensVal any = outTokens
+	if n > 0 && outTokensMissing {
+		outTokensVal = nil
+	}
+
 	summary := map[string]any{
 		"model":                       model,
 		"config":                      cfg,
@@ -444,8 +600,8 @@ func BuildSummary(
 		"min_of_n_wall_s":             minOfNWallS,
 		"wall_spread":                 wallSpread,
 		"per_task":                    perTask,
-		"prompt_tokens":               promptTokens,
-		"output_tokens":               outTokens,
+		"prompt_tokens":               promptTokensVal,
+		"output_tokens":               outTokensVal,
 		"tool_calls":                  toolCalls,
 		"tool_errors":                 toolErrors,
 		"tool_error_rate_per_episode": toolErrPerEp,
@@ -467,10 +623,54 @@ func BuildSummary(
 		},
 		"rows": rows,
 	}
+	if effModel := unanimousRowString(rows, "effective_model"); effModel != "" {
+		summary["effective_model"] = effModel
+	}
 	if outcomes != nil {
 		summary["outcomes"] = outcomes
 	}
 	return summary, nil
+}
+
+func unanimousRowString(rows []map[string]any, field string) string {
+	var first string
+	for _, r := range rows {
+		val := strings.TrimSpace(asString(r[field]))
+		if val == "" {
+			return ""
+		}
+		if first == "" {
+			first = val
+		} else if val != first {
+			return ""
+		}
+	}
+	return first
+}
+
+// confirmedHarnessModel returns the unanimous episode model recorded on disk
+// under dir, or fallback when episodes are absent or disagree.
+func confirmedHarnessModel(dir, fallback string) string {
+	cell, err := loadCell(dir)
+	if err != nil || len(cell) == 0 {
+		return fallback
+	}
+	var first string
+	for _, ep := range cell {
+		m := strings.TrimSpace(asString(ep.payload["model"]))
+		if m == "" {
+			return fallback
+		}
+		if first == "" {
+			first = m
+		} else if m != first {
+			return fallback
+		}
+	}
+	if first == "" {
+		return fallback
+	}
+	return first
 }
 
 // WriteSummary derives and atomically writes summary.json in outdir.
@@ -833,6 +1033,17 @@ func RenderHeadToHeadMarkdown(report HeadToHeadReport) string {
 		b.WriteString("\n## Unavailable Harnesses\n\n")
 		for _, u := range report.Unavailable {
 			fmt.Fprintf(&b, "- `%s`: %s\n", u.Harness, u.UnavailableReason)
+		}
+	}
+
+	if report.CompareSummaryPath != "" || report.CompareCommand != "" {
+		b.WriteString("\n## Statistical Comparison\n\n")
+		b.WriteString("Paired bootstrap 95% confidence intervals, paired deltas, coverage audits, and noise-floor checks are computed by `bench/compare.py`.\n\n")
+		if report.CompareSummaryPath != "" {
+			fmt.Fprintf(&b, "- **Compare summary**: `%s`\n", report.CompareSummaryPath)
+		}
+		if report.CompareCommand != "" {
+			fmt.Fprintf(&b, "- **Command**: `%s`\n", report.CompareCommand)
 		}
 	}
 

@@ -71,56 +71,111 @@ def row_type_problems(rows):
     return out
 
 
+def _load_summary_file(path, label, problems):
+    """Load and validate one summary.json file; append errors to `problems`."""
+    try:
+        with open(path) as f:
+            s = json.load(f)
+    except (OSError, ValueError) as e:
+        problems.append(f"{label}: summary.json is unreadable ({e})")
+        return None
+    if not isinstance(s, dict):
+        problems.append(f"{label}: summary.json is a {type(s).__name__}, "
+                        f"not an object")
+        return None
+    missing = [k for k in ("model", "config", "rows") if k not in s]
+    if missing:
+        problems.append(f"{label}: summary.json has no {', '.join(missing)}")
+        return None
+    if not isinstance(s["config"], dict):
+        problems.append(f"{label}: config is a {type(s['config']).__name__}, "
+                        f"not an object")
+        return None
+    if not isinstance(s["rows"], list):
+        problems.append(f"{label}: rows is a {type(s['rows']).__name__}, "
+                        f"not a list")
+        return None
+    bad = [i for i, r in enumerate(s["rows"]) if not isinstance(r, dict)]
+    if bad:
+        problems.append(f"{label}: {len(bad)} row(s) are not objects "
+                        f"(first at index {bad[0]})")
+        return None
+    malformed = row_type_problems(s["rows"])
+    if malformed:
+        problems.append(f"{label}: {len(malformed)} row(s) with a malformed "
+                        f"field; first: {malformed[0]}")
+        return None
+    s["dir"] = label
+    return s
+
+
+def _nested_harness_summaries(parent_dir):
+    """Return sorted (subdir_name, summary_path) pairs one level under parent_dir."""
+    out = []
+    if not os.path.isdir(parent_dir):
+        return out
+    for sub in sorted(os.listdir(parent_dir)):
+        sp = os.path.join(parent_dir, sub, "summary.json")
+        if os.path.isfile(sp):
+            out.append((sub, sp))
+    return out
+
+
 def load(filter_sub=None, tags=(), exclude=()):
-    """Summaries to report on. `tags` selects; naming several pools them."""
+    """Summaries to report on. `tags` selects; naming several pools them.
+
+    Recognizes both single-harness `<RESULTS>/<dir>/summary.json` cells and
+    multi-harness `manvibench` directories whose top-level `summary.json` has
+    `rows: []` alongside nested `<RESULTS>/<dir>/<harness>/summary.json` files.
+    """
     tags = tuple(t for t in (tags or ()) if t)
     runs, problems = [], []
     if not os.path.isdir(RESULTS):
         return runs
     for d in sorted(os.listdir(RESULTS)):
-        p = os.path.join(RESULTS, d, "summary.json")
-        if not os.path.isfile(p):
+        d_path = os.path.join(RESULTS, d)
+        if not os.path.isdir(d_path):
             continue
-        if filter_sub and filter_sub not in d:
+        p = os.path.join(d_path, "summary.json")
+        nested = _nested_harness_summaries(d_path)
+        has_top = os.path.isfile(p)
+        if not has_top and not nested:
             continue
         if any(x and x in d for x in exclude):
             continue
         if tags and not any(d.endswith("__" + t) for t in tags):
             continue
-        try:
-            with open(p) as f:
-                s = json.load(f)
-        except (OSError, ValueError) as e:
-            problems.append(f"{d}: summary.json is unreadable ({e})")
+        if (filter_sub and filter_sub not in d
+                and not any(filter_sub in f"{d}/{sub}" for sub, _ in nested)):
             continue
-        if not isinstance(s, dict):
-            problems.append(f"{d}: summary.json is a {type(s).__name__}, "
-                            f"not an object")
-            continue
-        missing = [k for k in ("model", "config", "rows") if k not in s]
-        if missing:
-            problems.append(f"{d}: summary.json has no {', '.join(missing)}")
-            continue
-        if not isinstance(s["config"], dict):
-            problems.append(f"{d}: config is a {type(s['config']).__name__}, "
-                            f"not an object")
-            continue
-        if not isinstance(s["rows"], list):
-            problems.append(f"{d}: rows is a {type(s['rows']).__name__}, "
-                            f"not a list")
-            continue
-        bad = [i for i, r in enumerate(s["rows"]) if not isinstance(r, dict)]
-        if bad:
-            problems.append(f"{d}: {len(bad)} row(s) are not objects "
-                            f"(first at index {bad[0]})")
-            continue
-        malformed = row_type_problems(s["rows"])
-        if malformed:
-            problems.append(f"{d}: {len(malformed)} row(s) with a malformed "
-                            f"field; first: {malformed[0]}")
-            continue
-        s["dir"] = d
-        runs.append(s)
+        if has_top:
+            s = _load_summary_file(p, d, problems)
+            if s is None:
+                continue
+            if len(s["rows"]) == 0 and nested:
+                for sub, sp in nested:
+                    sub_label = f"{d}/{sub}"
+                    if filter_sub and filter_sub not in sub_label:
+                        continue
+                    if any(x and x in sub_label for x in exclude):
+                        continue
+                    sub_s = _load_summary_file(sp, sub_label, problems)
+                    if sub_s is not None:
+                        runs.append(sub_s)
+            else:
+                if filter_sub and filter_sub not in d:
+                    continue
+                runs.append(s)
+        else:
+            for sub, sp in nested:
+                sub_label = f"{d}/{sub}"
+                if filter_sub and filter_sub not in sub_label:
+                    continue
+                if any(x and x in sub_label for x in exclude):
+                    continue
+                sub_s = _load_summary_file(sp, sub_label, problems)
+                if sub_s is not None:
+                    runs.append(sub_s)
     if problems:
         raise CellMergeError(problems)
     return runs

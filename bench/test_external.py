@@ -592,6 +592,135 @@ with tempfile.TemporaryDirectory() as tmp:
           r_cli_bad.returncode == 2 and "Traceback" not in r_cli_bad.stderr,
           r_cli_bad.stderr[-200:])
 
+# ------------------------- 5. Multi-harness recursive load() in compare.py
+print("multi-harness recursive load() and paired deltas in compare.py")
+import compare as _compare  # noqa: E402
+
+with tempfile.TemporaryDirectory() as mh_tmp:
+    mh_root = Path(mh_tmp)
+    run_dir = mh_root / "claude-sonnet-4-6__manvi__h2h"
+    run_dir.mkdir(parents=True)
+    proto = {
+        "concurrency": 1,
+        "containment": True,
+        "env_api_provider": "anthropic",
+        "env_api_endpoint": "https://api.anthropic.com/v1/messages",
+        "env_platform": "linux/amd64",
+        "max_steps": 10,
+        "max_wall": 120,
+        "runner": "manvibench",
+        "shell_env": "scrubbed",
+        "think": False,
+    }
+    # Top-level multi-harness summary.json has rows: [] (matches runner.go:L707).
+    (run_dir / "summary.json").write_text(json.dumps({
+        "model": "claude-sonnet-4-6",
+        "config": {"name": "manvi", "harnesses": ["manvi", "claude", "aider"]},
+        "active_harnesses": ["manvi", "claude", "aider"],
+        "harnesses": [],
+        "protocol": proto,
+        "rows": [],
+    }), encoding="utf-8")
+
+    def _write_harness(harness, pass_map, null_tokens=False):
+        hdir = run_dir / harness
+        hdir.mkdir(parents=True)
+        rows = []
+        for rep in (0, 1, 2):
+            for task in ("binsearch", "classfix"):
+                rows.append({
+                    "task": task,
+                    "rep": rep,
+                    "harness": harness,
+                    "seed": rep,
+                    "passed": pass_map[(rep, task)],
+                    "finished": True,
+                    "stop_reason": "end_turn",
+                    "steps": None if null_tokens else 3,
+                    "tool_calls": 4,
+                    "wall_s": 2.5,
+                    "prompt_tokens": None if null_tokens else 1000,
+                    "output_tokens": None if null_tokens else 200,
+                    "tool_errors": 0,
+                })
+        (hdir / "summary.json").write_text(json.dumps({
+            "model": "claude-sonnet-4-6",
+            "config": {"name": harness, "harness": harness},
+            "protocol": proto,
+            "rows": rows,
+        }), encoding="utf-8")
+
+    _write_harness("manvi", {
+        (0, "binsearch"): True, (0, "classfix"): True,
+        (1, "binsearch"): True, (1, "classfix"): True,
+        (2, "binsearch"): True, (2, "classfix"): False,
+    })
+    _write_harness("claude", {
+        (0, "binsearch"): True, (0, "classfix"): False,
+        (1, "binsearch"): True, (1, "classfix"): False,
+        (2, "binsearch"): False, (2, "classfix"): False,
+    })
+    _write_harness("aider", {
+        (0, "binsearch"): False, (0, "classfix"): False,
+        (1, "binsearch"): True, (1, "classfix"): False,
+        (2, "binsearch"): False, (2, "classfix"): False,
+    }, null_tokens=True)
+
+    orig_results = _compare.RESULTS
+    try:
+        _compare.RESULTS = str(mh_root)
+        loaded = _compare.load(tags=("h2h",))
+        check("load() discovers all 3 nested harness summaries",
+              len(loaded) == 3, f"got {len(loaded)}")
+        loaded_names = sorted(r["config"]["name"] for r in loaded)
+        check("load() loads aider, claude, manvi without empty top-level",
+              loaded_names == ["aider", "claude", "manvi"], str(loaded_names))
+        check("load() drops zero rows across nested summaries",
+              sum(len(r["rows"]) for r in loaded) == 18)
+
+        excl = _compare.load(tags=("h2h",), exclude=("aider",))
+        check("load() exclude filters individual nested harness",
+              sorted(r["config"]["name"] for r in excl) == ["claude", "manvi"])
+
+        filt = _compare.load(filter_sub="aider", tags=("h2h",))
+        check("load() filter_sub matches nested harness path",
+              [r["config"]["name"] for r in filt] == ["aider"])
+
+        wrong_tag = _compare.load(tags=("other",))
+        check("load() preserves tag filtering on parent directory",
+              wrong_tag == [])
+    finally:
+        _compare.RESULTS = orig_results
+
+    out_json = mh_root / "mh-compare.json"
+    r_mh = _run_py(
+        "compare.py",
+        "--tag", "h2h",
+        "--reference-config", "manvi",
+        "--no-coverage-audit",
+        "--json-out", str(out_json),
+        env_extra={"MH_RESULTS": str(mh_root)},
+    )
+    check("compare.py --reference-config manvi succeeds on multi-harness dir",
+          r_mh.returncode == 0, r_mh.stderr[-300:])
+    if out_json.is_file():
+        doc = json.loads(out_json.read_text(encoding="utf-8"))
+        check("multi-harness report contains all 3 cells",
+              set(doc["cells"].keys()) == {
+                  "claude-sonnet-4-6|manvi",
+                  "claude-sonnet-4-6|claude",
+                  "claude-sonnet-4-6|aider",
+              }, str(doc["cells"].keys()))
+        check("multi-harness report computes paired deltas against manvi",
+              "claude-sonnet-4-6|claude" in doc["deltas"]
+              and "claude-sonnet-4-6|aider" in doc["deltas"],
+              str(doc["deltas"].keys()))
+        aider_metrics = doc["cell_metrics"].get("claude-sonnet-4-6|aider", {})
+        pt_block = aider_metrics.get("prompt_tokens") or {}
+        check("null unmeasured prompt_tokens stays unmeasured (mean=None) instead of 0",
+              pt_block.get("mean") is None and pt_block.get("n_repeats") == 0,
+              str(pt_block))
+
 print()
 print(f"{len(PASS)} passed, {len(FAIL)} failed")
 if FAIL:
