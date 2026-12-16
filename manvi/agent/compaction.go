@@ -241,9 +241,33 @@ type Budget struct {
 // 1<<28 × 7 still fits in a 32-bit int, so the clamp makes the multiplication
 // safe everywhere rather than only where it happened to be tested.
 const (
-	minThreshold = 4096
-	maxThreshold = 1 << 28
+	// minThreshold is the threshold floor for context windows large enough to
+	// support it (>= 12288 tokens). Smaller positive context windows scale the
+	// floor proportionally (ContextWindow / 3) down to minSmallThreshold so
+	// proactive compaction and overflow recovery still trigger on 2K–8K models.
+	minThreshold      = 4096
+	minSmallThreshold = 256
+	maxThreshold      = 1 << 28
 )
+
+// thresholdFloor returns the minimum allowed compaction threshold for a given
+// context window. Windows of 12288 tokens or more keep the 4096-token floor;
+// smaller positive windows scale proportionally (ContextWindow / 3) down to
+// minSmallThreshold so Budget.Target() always stays strictly positive and below
+// Budget.Threshold().
+func thresholdFloor(contextWindow int) int64 {
+	if contextWindow <= 0 {
+		return minSmallThreshold
+	}
+	floor := int64(contextWindow) / 3
+	if floor < minSmallThreshold {
+		return minSmallThreshold
+	}
+	if floor > minThreshold {
+		return minThreshold
+	}
+	return floor
+}
 
 // Threshold is the point at which history must be shortened.
 //
@@ -253,8 +277,12 @@ const (
 // value as a small budget rather than as nonsense.
 func (b Budget) Threshold() int {
 	t := int64(b.ContextWindow) - int64(b.ReservedOutput) - int64(b.Overhead)
-	if t < minThreshold {
-		t = minThreshold
+	floor := thresholdFloor(b.ContextWindow)
+	if t < floor {
+		t = floor
+	}
+	if b.ContextWindow >= minSmallThreshold && t > int64(b.ContextWindow) {
+		t = int64(b.ContextWindow)
 	}
 	if t > maxThreshold {
 		t = maxThreshold

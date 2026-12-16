@@ -411,3 +411,130 @@ func TestServerRestartWithLargerWindowRefreshesPersistedCeiling(t *testing.T) {
 		t.Fatal("plain non-transport error should not match isContextLengthError")
 	}
 }
+
+// TestRecoverFromOverflowOnSmallWindowsLowEstimate verifies that overflow
+// recovery succeeds on mocked 4096-token and 2048-token limits even when the
+// raw token estimate is <= 1638 tokens (where the old minThreshold = 4096 clamp
+// plus CalibrationMax = 2.5 prevented compaction from ever triggering).
+func TestRecoverFromOverflowOnSmallWindowsLowEstimate(t *testing.T) {
+	cases := []struct {
+		name         string
+		runtimeLimit int
+		explicit     bool
+	}{
+		{name: "4096_explicit", runtimeLimit: 4096, explicit: true},
+		{name: "4096_inferred", runtimeLimit: 4096, explicit: false},
+		{name: "2048_explicit", runtimeLimit: 2048, explicit: true},
+		{name: "2048_inferred", runtimeLimit: 2048, explicit: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			b := bus.New()
+			log := session.NewLog()
+			reg := tools.NewRegistry(b)
+
+			// Seed history totaling ~1300-1500 raw tokens (<= 1638) with
+			// multiple tool results so compaction has eligible content to trim.
+			if _, err := log.Append(session.TurnStart, nil); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := log.Append(session.UserMessage, session.MessageData{
+				Message: llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "initial task"}}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			for i := 1; i <= 5; i++ {
+				id := llm.CallID(fmt.Sprintf("small-seed-%d", i))
+				if _, err := log.Append(session.AssistantMessage, session.MessageData{
+					Message: llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
+						llm.ToolCallBlock{ID: id, Name: "Read", Arguments: json.RawMessage(`{}`)},
+					}},
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := log.Append(session.ToolResult, session.ToolResultData{
+					ToolCallID: id,
+					Text:       bigOutput(20, fmt.Sprintf("s%d", i)),
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := log.Append(session.TurnEnd, nil); err != nil {
+				t.Fatal(err)
+			}
+
+			var firstRawTokens int
+			var overflows int
+			prov := &scriptedProvider{
+				window: 8192,
+				maxOut: tc.runtimeLimit / 2,
+				respond: func(_ int, req llm.Request) (llm.Response, error) {
+					toks := CountRequestTokens(req.System, req.Tools, req.Messages)
+					if firstRawTokens == 0 {
+						firstRawTokens = toks
+					}
+					// Simulate a server whose tokenizer / chat template rejects
+					// the initial uncompacted prompt at runtimeLimit and accepts
+					// once history is compacted below firstRawTokens.
+					if overflows == 0 || toks >= firstRawTokens {
+						overflows++
+						if tc.explicit {
+							return llm.Response{}, &transport.Error{
+								Provider: "local",
+								Status:   http.StatusBadRequest,
+								Body:     fmt.Sprintf(`{"error":{"code":400,"message":"request exceeds available context","n_ctx":%d}}`, tc.runtimeLimit),
+							}
+						}
+						return llm.Response{}, &transport.Error{
+							Provider: "local",
+							Status:   http.StatusBadRequest,
+							Body:     `{"error":{"code":"context_length_exceeded","message":"prompt exceeds n_ctx"}}`,
+						}
+					}
+					return llm.Response{
+						Message:    llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock{Text: "recovered cleanly"}}},
+						StopReason: llm.StopEndTurn,
+						Usage:      llm.Usage{InputTokens: toks, OutputTokens: 8},
+					}, nil
+				},
+			}
+
+			loop, err := NewLoop(Config{
+				Provider:        prov,
+				Model:           "small-local",
+				SystemPrompt:    "sys",
+				MaxSteps:        4,
+				MaxTokens:       tc.runtimeLimit / 2,
+				AssertInvariant: true,
+			}, b, log, reg)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			out, err := loop.Run(context.Background(), userMsg("continue"))
+			if err != nil {
+				t.Fatalf("loop.Run failed to recover on %s: %v", tc.name, err)
+			}
+			if out.ContextOverflowed {
+				t.Fatalf("Outcome.ContextOverflowed = true on %s, want false", tc.name)
+			}
+			if firstRawTokens <= 0 || firstRawTokens > 1638 {
+				t.Fatalf("fixture raw tokens = %d, want in (0, 1638]", firstRawTokens)
+			}
+			if overflows != 1 {
+				t.Fatalf("overflows = %d, want 1", overflows)
+			}
+			persisted, ok, err := log.EffectiveContextWindow("local", "small-local")
+			if err != nil || !ok {
+				t.Fatalf("EffectiveContextWindow = (%+v, %v, %v), want persisted ceiling", persisted, ok, err)
+			}
+			if tc.explicit && persisted.ContextWindow != tc.runtimeLimit {
+				t.Errorf("persisted ContextWindow = %d, want %d", persisted.ContextWindow, tc.runtimeLimit)
+			}
+			if !tc.explicit && persisted.ContextWindow >= 4096 {
+				t.Errorf("inferred ContextWindow = %d, want < 4096", persisted.ContextWindow)
+			}
+		})
+	}
+}
