@@ -1780,7 +1780,7 @@ replay_status=0
   --model replay-ci-model \
   --config manvi \
   --tag pr-replay \
-  --tasks binsearch,classfix,ttlcache,intervals \
+  --tasks binsearch,classfix,globmatch,intervals,json_patch,parser,ttlcache \
   --repeat 2 \
   --max-steps 10 \
   --timeout 2m) || replay_status=$?
@@ -1797,6 +1797,9 @@ MH_RESULTS="$replay_tmp/results" python3 bench/compare.py \
   --max-wall-s-increase 0.50 \
   --max-wall-s-abs 5.0 \
   --max-tool-errors-increase 0.0 \
+  --max-malformed-rate-increase 0.0 \
+  --max-fallback-rate-increase 0.0 \
+  --max-repair-rate-increase 0.0 \
   --fail-on-regression \
   --no-coverage-audit \
   --json-out "$replay_tmp/pr-replay-gate.json" || replay_status=$?
@@ -1804,7 +1807,7 @@ rm -rf "$replay_tmp"
 if (( replay_status != 0 )); then
   fail "offline replay multi-metric regression gate failed (exit ${replay_status})"
 fi
-printf '    covered: 4-task x 2-repeat offline manvibench replay sweep + compare.py multi-metric gate (pass_rate, prompt_tokens, output_tokens, wall_s, tool_errors)\n'
+printf '    covered: 7-task x 2-repeat offline manvibench replay sweep + compare.py multi-metric & decoding gate (pass_rate, prompt_tokens, output_tokens, wall_s, tool_errors, malformed_rate, fallback_rate, repair_rate)\n'
 fi # end leg bench
 
 if [[ -n "$LEG" ]] && (( STEPS_RUN == 0 )); then

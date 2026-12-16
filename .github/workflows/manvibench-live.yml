@@ -1,0 +1,239 @@
+name: manvibench-live
+
+on:
+  schedule:
+    # Nightly at 07:00 UTC (runs only when repository variable MANVI_LIVE_BENCH_ENABLED == 'true').
+    - cron: "0 7 * * *"
+  workflow_dispatch:
+    inputs:
+      provider:
+        description: "Hosted LLM provider adapter (gemini or anthropic)"
+        required: true
+        default: "gemini"
+        type: choice
+        options:
+          - gemini
+          - anthropic
+      model:
+        description: "Model ID (leave blank for provider default: gemini-2.5-flash / claude-sonnet-4-5)"
+        required: false
+        default: ""
+        type: string
+      repeat:
+        description: "Number of repeats across all 19 tasks (minimum 3)"
+        required: false
+        default: "3"
+        type: string
+      max_steps:
+        description: "Per-episode step ceiling to bound API spend"
+        required: false
+        default: "40"
+        type: string
+      episode_timeout:
+        description: "Per-episode wall-clock timeout (e.g. 5m)"
+        required: false
+        default: "5m"
+        type: string
+      mode:
+        description: "gate (compare against committed baseline) or refresh-baseline (validate and upload candidate)"
+        required: true
+        default: "gate"
+        type: choice
+        options:
+          - gate
+          - refresh-baseline
+
+permissions:
+  contents: read
+
+concurrency:
+  group: manvibench-live-${{ inputs.provider || 'gemini' }}-${{ inputs.model || 'default' }}
+  cancel-in-progress: false
+
+jobs:
+  live-bench:
+    name: manvibench live (${{ inputs.provider || 'gemini' }})
+    if: github.event_name == 'workflow_dispatch' || vars.MANVI_LIVE_BENCH_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    # Hard wall-clock ceiling so a stalled provider cannot run indefinitely.
+    timeout-minutes: 120
+    env:
+      MANVI_REQUIRE_MODULE_PINS: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Module replacements
+        run: bash scripts/fetch-modules.sh
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: manvi/go.mod
+          cache: true
+          cache-dependency-path: manvi/go.sum
+
+      - name: Resolve live run parameters
+        id: params
+        env:
+          INPUT_PROVIDER: ${{ inputs.provider || 'gemini' }}
+          INPUT_MODEL: ${{ inputs.model || '' }}
+          INPUT_REPEAT: ${{ inputs.repeat || '3' }}
+          INPUT_MAX_STEPS: ${{ inputs.max_steps || '40' }}
+          INPUT_TIMEOUT: ${{ inputs.episode_timeout || '5m' }}
+          INPUT_MODE: ${{ inputs.mode || 'gate' }}
+        run: |
+          set -euo pipefail
+          provider="$INPUT_PROVIDER"
+          model="$INPUT_MODEL"
+          if [[ -z "$model" ]]; then
+            case "$provider" in
+              gemini) model="gemini-2.5-flash" ;;
+              anthropic) model="claude-sonnet-4-5" ;;
+              *)
+                echo "unsupported provider: $provider" >&2
+                exit 2
+                ;;
+            esac
+          fi
+          repeat="$INPUT_REPEAT"
+          if ! [[ "$repeat" =~ ^[0-9]+$ ]] || (( repeat < 3 )); then
+            echo "repeat must be an integer >= 3, got: $repeat" >&2
+            exit 2
+          fi
+          max_steps="$INPUT_MAX_STEPS"
+          if ! [[ "$max_steps" =~ ^[0-9]+$ ]] || (( max_steps < 1 || max_steps > 100 )); then
+            echo "max_steps must be an integer in [1, 100], got: $max_steps" >&2
+            exit 2
+          fi
+          safe_model="$(printf '%s' "$model" | tr '/:' '__')"
+          baseline="bench/ci/live-baselines/${safe_model}.json"
+          {
+            echo "provider=${provider}"
+            echo "model=${model}"
+            echo "safe_model=${safe_model}"
+            echo "repeat=${repeat}"
+            echo "max_steps=${max_steps}"
+            echo "timeout=${INPUT_TIMEOUT}"
+            echo "mode=${INPUT_MODE}"
+            echo "baseline=${baseline}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Verify provider credential is configured
+        env:
+          PROVIDER: ${{ steps.params.outputs.provider }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          set -euo pipefail
+          case "$PROVIDER" in
+            gemini)
+              if [[ -z "${GEMINI_API_KEY:-}" ]]; then
+                echo "GEMINI_API_KEY secret is not configured." >&2
+                exit 1
+              fi
+              ;;
+            anthropic)
+              if [[ -z "${ANTHROPIC_API_KEY:-}" ]]; then
+                echo "ANTHROPIC_API_KEY secret is not configured." >&2
+                exit 1
+              fi
+              ;;
+            *)
+              echo "unsupported provider: $PROVIDER" >&2
+              exit 2
+              ;;
+          esac
+
+      - name: Run 19-task multi-repeat manvibench sweep
+        env:
+          PROVIDER: ${{ steps.params.outputs.provider }}
+          MODEL: ${{ steps.params.outputs.model }}
+          REPEAT: ${{ steps.params.outputs.repeat }}
+          MAX_STEPS: ${{ steps.params.outputs.max_steps }}
+          EPISODE_TIMEOUT: ${{ steps.params.outputs.timeout }}
+          GEMINI_API_KEY: ${{ steps.params.outputs.provider == 'gemini' && secrets.GEMINI_API_KEY || '' }}
+          ANTHROPIC_API_KEY: ${{ steps.params.outputs.provider == 'anthropic' && secrets.ANTHROPIC_API_KEY || '' }}
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/live-bench/results" "${RUNNER_TEMP}/live-bench/work"
+          repo_root="$PWD"
+          # Omitting --tasks runs all 19 benchmark tasks in bench/tasks/.
+          (cd manvi && go run ./cmd/manvibench \
+            --bench-root "${repo_root}/bench" \
+            --results-dir "${RUNNER_TEMP}/live-bench/results" \
+            --work-dir "${RUNNER_TEMP}/live-bench/work" \
+            --provider "${PROVIDER}" \
+            --model "${MODEL}" \
+            --config manvi \
+            --tag live-ci \
+            --repeat "${REPEAT}" \
+            --max-steps "${MAX_STEPS}" \
+            --timeout "${EPISODE_TIMEOUT}")
+
+      - name: Score and gate against committed live baseline
+        if: steps.params.outputs.mode == 'gate'
+        env:
+          BASELINE: ${{ steps.params.outputs.baseline }}
+        run: |
+          set -euo pipefail
+          if [[ ! -f "${BASELINE}" ]]; then
+            echo "Committed live baseline not found: ${BASELINE}" >&2
+            echo "Run this workflow with mode=refresh-baseline first to generate and commit it." >&2
+            exit 1
+          fi
+          python3 bench/ci/validate_live_baseline.py "${BASELINE}"
+          MH_RESULTS="${RUNNER_TEMP}/live-bench/results" python3 bench/compare.py \
+            --tag live-ci \
+            --baseline "${BASELINE}" \
+            --max-drop 0.10 \
+            --max-prompt-tokens-increase 0.25 \
+            --max-output-tokens-increase 0.25 \
+            --max-wall-s-increase 0.35 \
+            --max-wall-s-abs 5.0 \
+            --max-tool-errors-increase 0.25 \
+            --max-malformed-rate-increase 0.05 \
+            --max-fallback-rate-increase 0.05 \
+            --max-repair-rate-increase 0.05 \
+            --fail-on-regression \
+            --no-coverage-audit \
+            --json-out "${RUNNER_TEMP}/live-bench/live-comparison-report.json"
+
+      - name: Build and validate candidate baseline (refresh-baseline mode)
+        if: steps.params.outputs.mode == 'refresh-baseline'
+        env:
+          SAFE_MODEL: ${{ steps.params.outputs.safe_model }}
+          REPEAT: ${{ steps.params.outputs.repeat }}
+        run: |
+          set -euo pipefail
+          out_path="${RUNNER_TEMP}/live-bench/${SAFE_MODEL}.json"
+          MH_RESULTS="${RUNNER_TEMP}/live-bench/results" python3 bench/compare.py \
+            --tag live-ci \
+            --no-coverage-audit \
+            --json-out "${out_path}"
+          python3 -c '
+          import json, sys
+          p = sys.argv[1]
+          doc = json.load(open(p))
+          for prov in (doc.get("provenance") or {}).values():
+              proto = prov.get("protocol")
+              if isinstance(proto, dict):
+                  proto["env_client_node"] = "redacted-host"
+          with open(p, "w") as f:
+              json.dump(doc, f, indent=2)
+              f.write("\n")
+          ' "${out_path}"
+          python3 bench/ci/validate_live_baseline.py "${out_path}" --min-repeats "${REPEAT}"
+          cp "${out_path}" "${RUNNER_TEMP}/live-bench/live-comparison-report.json"
+
+      - name: Upload live benchmark report artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: manvibench-live-${{ steps.params.outputs.provider }}-${{ steps.params.outputs.safe_model }}-${{ steps.params.outputs.mode }}
+          path: |
+            ${{ runner.temp }}/live-bench/live-comparison-report.json
+            ${{ runner.temp }}/live-bench/${{ steps.params.outputs.safe_model }}.json
+          if-no-files-found: ignore
+          retention-days: 30

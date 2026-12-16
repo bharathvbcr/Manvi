@@ -1364,6 +1364,127 @@ with tempfile.TemporaryDirectory() as root:
         check(f"negative {flag} exits 2", r_neg.returncode == 2,
               f"rc={r_neg.returncode}")
 
+# ------------------------- fail-closed missing baseline decoding telemetry
+print("fail-closed decoding thresholds when baseline telemetry is absent")
+import compare as cmp_mod  # noqa: E402
+from ci.validate_live_baseline import validate_baseline_doc  # noqa: E402
+
+with tempfile.TemporaryDirectory() as root:
+    # Build a valid current report with 0.0 decoding rates, and a legacy baseline
+    # stripped of tool_call_telemetry and *_rate_per_call (matching pre-PR-#546 baselines).
+    s_clean = src("m__full__decok", range(3), TASKS,
+                  proto=dict(PROTO, strict_tool_decoding=False),
+                  passed=lambda t, r: t != "delta")
+    for row in s_clean["rows"]:
+        row["tool_calls"] = 10
+        row["tool_errors"] = 0
+        row["tool_call_telemetry"] = {
+            "malformed_calls": 0, "fallback_parses": 0, "arguments_repaired": 0,
+        }
+    write_tree(root, [s_clean])
+    cur_json = os.path.join(root, "decok.json")
+    r_cur = run_compare(root, "--tag", "decok", "--no-coverage-audit",
+                        "--json-out", cur_json)
+    check("clean decoding report builds cleanly", r_cur.returncode == 0,
+          r_cur.stderr[-300:])
+    cur_doc = json.load(open(cur_json))
+
+    legacy_no_dec = json.loads(json.dumps(cur_doc))
+    for cell in legacy_no_dec["cells"].values():
+        cell.pop("tool_call_telemetry", None)
+        cell.pop("malformed_rate_per_call", None)
+        cell.pop("fallback_rate_per_call", None)
+        cell.pop("repair_rate_per_call", None)
+    legacy_no_dec_path = os.path.join(root, "legacy-no-dec.json")
+    with open(legacy_no_dec_path, "w") as f:
+        json.dump(legacy_no_dec, f)
+
+    # Direct evaluate_regression_gate unit checks: each threshold independently fails closed.
+    for kw_name, mname in (
+        ("max_malformed_rate_increase", "malformed"),
+        ("max_fallback_rate_increase", "fallback"),
+        ("max_repair_rate_increase", "repair"),
+    ):
+        gate = cmp_mod.evaluate_regression_gate(
+            cur_doc, legacy_no_dec, max_drop=0.0, **{kw_name: 0.0}
+        )
+        check(f"evaluate_regression_gate fails closed when {kw_name} is set and baseline telemetry is absent",
+              gate["passed"] is False
+              and "missing_baseline_decoding_telemetry" in gate["failure_reasons"]
+              and any(x["metric"] == mname for x in gate["missing_baseline_decoding"])
+              and gate["cells"][f"{MODEL}|full"]["tool_call_decoding"]["metrics"][mname]["status"]
+              == "missing_baseline_telemetry",
+              str(gate))
+
+    # Without decoding thresholds, legacy baseline without telemetry still passes pass-rate gate.
+    gate_unconfigured = cmp_mod.evaluate_regression_gate(cur_doc, legacy_no_dec, max_drop=0.0)
+    check("legacy baseline without decoding telemetry passes when no decoding threshold is set",
+          gate_unconfigured["passed"] is True
+          and gate_unconfigured["missing_baseline_decoding"] == [],
+          str(gate_unconfigured))
+
+    # Current report missing decoding telemetry also fails closed when threshold is set.
+    cur_no_dec = json.loads(json.dumps(cur_doc))
+    for cell in cur_no_dec["cells"].values():
+        cell.pop("tool_call_telemetry", None)
+        cell.pop("malformed_rate_per_call", None)
+        cell.pop("fallback_rate_per_call", None)
+        cell.pop("repair_rate_per_call", None)
+    gate_cur_missing = cmp_mod.evaluate_regression_gate(
+        cur_no_dec, cur_doc, max_drop=0.0, max_malformed_rate_increase=0.0
+    )
+    check("evaluate_regression_gate fails closed when current decoding telemetry is absent",
+          gate_cur_missing["passed"] is False
+          and "unmeasurable_decoding_telemetry" in gate_cur_missing["failure_reasons"]
+          and any(x["metric"] == "malformed" for x in gate_cur_missing["unmeasurable_decoding"]),
+          str(gate_cur_missing))
+
+    # CLI end-to-end check against legacy baseline with decoding threshold exits 1.
+    cli_missing_json = os.path.join(root, "cli-missing-dec.json")
+    r_cli_miss = run_compare(
+        root, "--tag", "decok", "--baseline", legacy_no_dec_path,
+        "--max-drop", "0.0",
+        "--max-malformed-rate-increase", "0.0",
+        "--fail-on-regression", "--no-coverage-audit",
+        "--json-out", cli_missing_json,
+    )
+    check("CLI compare.py exits 1 when baseline decoding telemetry is missing and threshold is set",
+          r_cli_miss.returncode == 1
+          and "MISSING BASELINE DECODING TELEMETRY" in r_cli_miss.stdout,
+          f"rc={r_cli_miss.returncode} out={r_cli_miss.stdout[-300:]}")
+
+# ------------------------- committed replay & live baseline invariants
+print("committed replay-baseline.json and live-baselines validation")
+replay_base_path = os.path.join(HERE, "ci", "replay-baseline.json")
+replay_base_doc = json.load(open(replay_base_path))
+replay_cell = replay_base_doc["cells"]["replay-ci-model|manvi"]
+check("bench/ci/replay-baseline.json records tool_call_telemetry and *_rate_per_call",
+      isinstance(replay_cell.get("tool_call_telemetry"), dict)
+      and replay_cell.get("malformed_rate_per_call") == 0.0
+      and replay_cell.get("fallback_rate_per_call") == 0.0
+      and replay_cell.get("repair_rate_per_call") == 0.0
+      and replay_base_doc["provenance"]["replay-ci-model|manvi"]["protocol"]["runner"] == "manvibench",
+      str(replay_cell))
+
+live_base_path = os.path.join(HERE, "ci", "live-baselines", "gemini-2.5-flash.json")
+live_base_doc = json.load(open(live_base_path))
+all_tasks = sorted(
+    name for name in os.listdir(os.path.join(HERE, "tasks"))
+    if os.path.isfile(os.path.join(HERE, "tasks", name, "task.json"))
+)
+live_errs = validate_baseline_doc(live_base_doc, expected_tasks=all_tasks, min_repeats=3)
+check("committed live baseline passes validate_live_baseline.py",
+      live_errs == [], str(live_errs))
+
+bad_live = json.loads(json.dumps(live_base_doc))
+bad_live["provenance"]["gemini-2.5-flash|manvi"]["protocol"]["runner"] = None
+bad_live["cell_metrics"]["gemini-2.5-flash|manvi"]["wall_s"]["mean"] = 0.0
+bad_live["cells"]["gemini-2.5-flash|manvi"]["lo"] = bad_live["cells"]["gemini-2.5-flash|manvi"]["hi"]
+bad_live["cells"]["gemini-2.5-flash|manvi"].pop("tool_call_telemetry", None)
+bad_errs = validate_baseline_doc(bad_live, expected_tasks=all_tasks, min_repeats=3)
+check("validate_live_baseline rejects null runner, zero wall_s, degenerate CI, and missing telemetry",
+      len(bad_errs) >= 4, str(bad_errs))
+
 print()
 print(f"{len(PASS)} passed, {len(FAIL)} failed")
 if FAIL:
