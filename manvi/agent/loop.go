@@ -1752,9 +1752,14 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 			return l.endedByError(ctx, &out, err)
 		}
 
+		request, err := l.assembleRequest(ctx, prepared)
+		if err != nil {
+			return l.endedByError(ctx, &out, err)
+		}
+
 		var response llm.Response
 		for overflowRetries, stepStreamRetries := 0, 0; ; {
-			response, err = l.step(ctx, prepared)
+			response, err = l.sendRequest(ctx, request)
 			if err == nil {
 				break
 			}
@@ -1782,6 +1787,10 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 				}
 				overflowRetries++
 				prepared = nextPrepared
+				request, err = l.assembleRequest(ctx, prepared)
+				if err != nil {
+					return l.endedByError(ctx, &out, err)
+				}
 				continue
 			}
 			if isRetryableStreamError(ctx, err) &&
@@ -3186,6 +3195,12 @@ func (l *Loop) step(ctx context.Context, prepared preparedHistory) (llm.Response
 	if err != nil {
 		return llm.Response{}, err
 	}
+	return l.sendRequest(ctx, request)
+}
+
+// sendRequest streams an already-assembled request and commits deferred OnShown
+// callbacks only once the stream succeeds.
+func (l *Loop) sendRequest(ctx context.Context, request llm.Request) (llm.Response, error) {
 	resp, err := l.streamResponse(ctx, request)
 	if err != nil {
 		// The partial usage a failed stream reported travels with the error.

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
+	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
 
@@ -425,5 +426,66 @@ func TestACPBuildTurnUsageIncludesCostAndCacheFields(t *testing.T) {
 	}
 	if u["model"] != "us.anthropic.claude-3-7-sonnet-20250219-v1:0" || u["provider"] != "bedrock" {
 		t.Fatalf("unexpected model/provider: %+v", u)
+	}
+}
+
+func TestACPSinkEmitsStreamRetryNotice(t *testing.T) {
+	var out bytes.Buffer
+	srv := newACPServer(strings.NewReader(""), &out, io.Discard, nil, acpOptions{stdio: true})
+	sink := &acpSink{server: srv, sessionID: "sess-retry-1"}
+
+	// Empty notice must be skipped.
+	sink.Emit(ui.Event{Kind: ui.KindNotice})
+
+	// Simulate partial output -> StreamRetried notice -> replacement output.
+	sink.Emit(ui.Event{Kind: ui.KindText, Text: "partial fragment"})
+	retryData, err := json.Marshal(session.StreamRetryData{
+		Step:        2,
+		Attempt:     1,
+		Of:          2,
+		TurnAttempt: 1,
+		TurnOf:      4,
+		Reason:      "stream truncated before [DONE]",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	projected := ui.Project(session.Event{Seq: 1, Type: session.StreamRetried, Data: retryData})
+	if len(projected) != 1 || projected[0].Kind != ui.KindNotice {
+		t.Fatalf("projected StreamRetried = %+v, want single ui.KindNotice", projected)
+	}
+	sink.Emit(projected[0])
+	sink.Emit(ui.Event{Kind: ui.KindText, Text: "replacement reply"})
+
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 session/update notifications, got %d: %s", len(lines), out.String())
+	}
+
+	var frames [3]map[string]any
+	for i, line := range lines {
+		if err := json.Unmarshal([]byte(line), &frames[i]); err != nil {
+			t.Fatalf("unmarshal frame %d: %v", i, err)
+		}
+		if frames[i]["method"] != "session/update" {
+			t.Fatalf("frame %d method = %v, want session/update", i, frames[i]["method"])
+		}
+	}
+
+	noticeParams := frames[1]["params"].(map[string]any)
+	if noticeParams["sessionId"] != "sess-retry-1" {
+		t.Fatalf("notice sessionId = %v, want sess-retry-1", noticeParams["sessionId"])
+	}
+	upd := noticeParams["update"].(map[string]any)
+	if upd["sessionUpdate"] != "notice" {
+		t.Fatalf("sessionUpdate = %v, want notice", upd["sessionUpdate"])
+	}
+	content := upd["content"].(map[string]any)
+	if content["type"] != "text" || !strings.Contains(content["text"].(string), "discarded partial output") {
+		t.Fatalf("unexpected notice content: %+v", content)
+	}
+	degraded, ok := upd["degraded"].([]any)
+	if !ok || len(degraded) == 0 {
+		t.Fatalf("expected non-empty degraded field on retry notice, got %+v", upd)
 	}
 }

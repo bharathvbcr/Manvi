@@ -488,6 +488,30 @@ func (k *acpSink) Emit(ev ui.Event) {
 				},
 			},
 		})
+	case ui.KindNotice:
+		if ev.Text == "" {
+			return
+		}
+		update := map[string]any{
+			"sessionUpdate": "notice",
+			"content": map[string]any{
+				"type": "text",
+				"text": ev.Text,
+			},
+		}
+		if ev.Detail != "" {
+			update["detail"] = ev.Detail
+		}
+		if len(ev.Degraded) > 0 {
+			update["degraded"] = ev.Degraded
+		}
+		if ev.Agent != "" {
+			update["agent"] = ev.Agent
+		}
+		_ = k.server.sendNotification("session/update", map[string]any{
+			"sessionId": k.sessionID,
+			"update":    update,
+		})
 	case ui.KindToolStart:
 		k.mu.Lock()
 		k.toolSeq++
