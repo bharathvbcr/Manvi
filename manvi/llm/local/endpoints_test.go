@@ -214,16 +214,21 @@ func TestRuntimeIsEstablishedByAskingNotByPort(t *testing.T) {
 // TestVLLMIsIdentifiedFromTheListingItAlreadyFetched keeps identification free
 // for the one runtime that marks its own model card.
 func TestVLLMIsIdentifiedFromTheListingItAlreadyFetched(t *testing.T) {
-	var nativeRequests int
+	var otherNativeRequests int
+	var versionRequests int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/models" {
-			nativeRequests++
+		switch r.URL.Path {
+		case "/v1/models":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{{"id": "Qwen/Qwen3.8-27B", "max_model_len": 262144}},
+			})
+		case "/version":
+			versionRequests++
+			_ = json.NewEncoder(w).Encode(map[string]any{"version": "0.8.5"})
+		default:
+			otherNativeRequests++
 			w.WriteHeader(http.StatusNotFound)
-			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"data": []map[string]any{{"id": "Qwen/Qwen3.8-27B", "max_model_len": 262144}},
-		})
 	}))
 	t.Cleanup(srv.Close)
 
@@ -233,9 +238,69 @@ func TestVLLMIsIdentifiedFromTheListingItAlreadyFetched(t *testing.T) {
 	if len(servers) != 1 || servers[0].Runtime != RuntimeVLLM {
 		t.Fatalf("servers = %+v, want one identified as vllm", servers)
 	}
-	if nativeRequests != 0 {
-		t.Errorf("%d native probes were issued; vLLM is identifiable from the "+
-			"listing already fetched and must cost no extra request", nativeRequests)
+	if servers[0].Version != "0.8.5" {
+		t.Errorf("servers[0].Version = %q, want 0.8.5", servers[0].Version)
+	}
+	if versionRequests != 1 {
+		t.Errorf("versionRequests = %d, want 1", versionRequests)
+	}
+	if otherNativeRequests != 0 {
+		t.Errorf("%d unrelated native probes were issued; vLLM is identifiable from the "+
+			"listing already fetched and must only probe /version", otherNativeRequests)
+	}
+}
+
+func TestLMStudioVersionMetadataExtraction(t *testing.T) {
+	cases := []struct {
+		name        string
+		body        string
+		headers     map[string]string
+		wantVersion string
+	}{
+		{
+			name:        "json version field",
+			body:        `{"version":"0.3.14","models":[{"key":"m1","state":"loaded"}]}`,
+			wantVersion: "0.3.14",
+		},
+		{
+			name:        "response header",
+			body:        `{"models":[{"key":"m1","state":"loaded"}]}`,
+			headers:     map[string]string{"X-LM-Studio-Version": "0.3.15"},
+			wantVersion: "0.3.15",
+		},
+		{
+			name:        "no version exposed",
+			body:        `{"models":[{"key":"m1","state":"loaded"}]}`,
+			wantVersion: "",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v1/models":
+					_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"id": "m1"}}})
+				case "/api/v1/models":
+					for k, v := range tc.headers {
+						w.Header().Set(k, v)
+					}
+					_, _ = w.Write([]byte(tc.body))
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			t.Cleanup(srv.Close)
+
+			servers := Scan(context.Background(), ScanOptions{
+				Endpoints: endpointsOf(srv.URL), Timeout: 10 * time.Second,
+			})
+			if len(servers) != 1 || servers[0].Runtime != RuntimeLMStudio {
+				t.Fatalf("servers = %+v, want one lm-studio", servers)
+			}
+			if servers[0].Version != tc.wantVersion {
+				t.Errorf("Version = %q, want %q", servers[0].Version, tc.wantVersion)
+			}
+		})
 	}
 }
 
@@ -702,8 +767,8 @@ func TestSurveyRequestCountsByRuntime(t *testing.T) {
 		{
 			name:        "vllm",
 			wantRuntime: RuntimeVLLM,
-			wantTotal:   1,
-			wantPaths:   map[string]int64{"/v1/models": 1},
+			wantTotal:   2,
+			wantPaths:   map[string]int64{"/v1/models": 1, "/version": 1},
 			handler: func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path != "/v1/models" {
 					w.WriteHeader(http.StatusNotFound)

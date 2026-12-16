@@ -136,6 +136,7 @@ def serving_env(host=None, model=None, local_runtime=None, local_base_url=None):
     provider = api_provider(model) if model else None
     if provider:
         env = {"node": None, "gpu": None, "ollama_version": None,
+               "local_server_version": None,
                "platform": None, "api_provider": provider,
                "api_endpoint": API_ENDPOINTS[provider], "client_node": None}
         try:
@@ -143,7 +144,8 @@ def serving_env(host=None, model=None, local_runtime=None, local_base_url=None):
         except Exception:
             pass
         return env
-    env = {"node": None, "gpu": None, "ollama_version": None, "platform": None,
+    env = {"node": None, "gpu": None, "ollama_version": None,
+           "local_server_version": None, "platform": None,
            "api_provider": None, "api_endpoint": None, "client_node": None}
     try:
         env["node"] = platform.node() or None
@@ -161,13 +163,19 @@ def serving_env(host=None, model=None, local_runtime=None, local_base_url=None):
         pass
     if env["gpu"] is None and (env["platform"] or "").startswith("Darwin"):
         env["gpu"] = f"apple-metal/{platform.machine()}"
-    if local_runtime in (None, "", "auto", "ollama"):
-        ollama_root = _native_root(local_base_url or host or HOST)
-        try:
-            with urllib.request.urlopen(ollama_root + "/api/version", timeout=5) as r:
-                env["ollama_version"] = json.loads(r.read()).get("version") or None
-        except Exception:
-            pass
+    rt = (local_runtime or "").strip().lower()
+    if rt in ("", "auto", "ollama"):
+        ver = _probe_ollama_version(local_base_url or host or HOST, timeout=5)
+        env["ollama_version"] = ver
+        env["local_server_version"] = ver
+    elif rt == "vllm":
+        env["local_server_version"] = _probe_vllm_version(
+            local_base_url or host or DEFAULT_LOCAL_BASE_URLS["vllm"],
+            timeout=5)
+    elif rt == "lm-studio":
+        env["local_server_version"] = _probe_lm_studio_version(
+            local_base_url or host or DEFAULT_LOCAL_BASE_URLS["lm-studio"],
+            timeout=5)
     env["client_node"] = env["node"]
     return env
 
@@ -316,6 +324,7 @@ def protocol_block(max_steps, max_wall, share_gpu, num_ctx, num_predict,
                    temperature, think, env=None, model=None, top_p=None,
                    reasoning_effort=None, concurrency=None,
                    local_runtime=None, local_base_url=None,
+                   local_server_version=None,
                    strict_tool_decoding=False):
     """The protocol stamp for one episode: intent plus the machine serving it.
 
@@ -333,6 +342,12 @@ def protocol_block(max_steps, max_wall, share_gpu, num_ctx, num_predict,
     env = (serving_env(model=model, local_runtime=local_runtime,
                        local_base_url=local_base_url)
            if env is None else env)
+    server_ver = local_server_version
+    if server_ver is None and env:
+        server_ver = env.get("local_server_version")
+        if (server_ver is None
+                and (local_runtime or "").strip().lower() in ("", "auto", "ollama")):
+            server_ver = env.get("ollama_version")
     block = {"max_steps": int(max_steps), "max_wall": int(max_wall),
              "share_gpu": bool(share_gpu), "num_ctx": int(num_ctx),
              "num_predict": int(num_predict), "temperature": float(temperature),
@@ -349,8 +364,10 @@ def protocol_block(max_steps, max_wall, share_gpu, num_ctx, num_predict,
              "local_runtime": local_runtime,
              "local_base_url": local_base_url,
              "local_base_url_class": base_url_class(local_base_url),
+             "local_server_version": server_ver,
              "strict_tool_decoding": bool(strict_tool_decoding)}
-    block.update({f"env_{k}": v for k, v in (env or {}).items()})
+    block.update({f"env_{k}": v for k, v in (env or {}).items()
+                  if k != "local_server_version"})
     return block
 
 
@@ -376,6 +393,14 @@ def protocol_of(ep):
 PROVENANCE_KEYS = ("env_client_node",)
 
 
+def _effective_local_server_version(stamp):
+    if "local_server_version" in stamp:
+        return stamp.get("local_server_version")
+    if stamp.get("local_runtime") in (None, "", "ollama"):
+        return stamp.get("env_ollama_version")
+    return None
+
+
 def protocol_identity(stamp):
     """The part of a stamp that decides whether two episodes are one experiment.
 
@@ -393,6 +418,10 @@ def protocol_identity(stamp):
     out = {k: v for k, v in stamp.items() if k not in PROVENANCE_KEYS}
     if "strict_tool_decoding" in out:
         out["strict_tool_decoding"] = bool(out["strict_tool_decoding"])
+    if ("local_server_version" not in out
+            and out.get("local_runtime") in (None, "", "ollama")
+            and out.get("env_ollama_version") is not None):
+        out["local_server_version"] = out["env_ollama_version"]
     return out
 
 
@@ -410,6 +439,10 @@ def protocol_diff(a, b):
     for k in sorted(keys):
         if k == "strict_tool_decoding":
             if bool(a.get(k)) != bool(b.get(k)):
+                diff.append(k)
+        elif k == "local_server_version":
+            if (_effective_local_server_version(a)
+                    != _effective_local_server_version(b)):
                 diff.append(k)
         elif a.get(k) != b.get(k):
             diff.append(k)
@@ -958,15 +991,70 @@ def _openai_models_url(url):
     return u + "/v1/models"
 
 
+def _http_get_json_with_headers(url, timeout=5):
+    """GET JSON and response headers from url, or (None, {}) on any error."""
+    bounded_timeout = min(float(timeout), 5.0)
+    try:
+        with urllib.request.urlopen(url, timeout=bounded_timeout) as r:
+            raw = r.read(256 * 1024)
+            headers = {k.lower(): v for k, v in r.headers.items()}
+        data = json.loads(raw)
+        return (data if isinstance(data, dict) else None), headers
+    except Exception:
+        return None, {}
+
+
 def _http_get_json(url, timeout=5):
     """GET JSON from url, or return None on any network/HTTP/parse error."""
-    try:
-        with urllib.request.urlopen(url, timeout=timeout) as r:
-            raw = r.read(256 * 1024)
-        data = json.loads(raw)
-        return data if isinstance(data, dict) else None
-    except Exception:
+    data, _ = _http_get_json_with_headers(url, timeout=timeout)
+    return data
+
+
+def _probe_ollama_version(base_url, timeout=5):
+    """Query Ollama /api/version with bounded read and short timeout."""
+    data = _http_get_json(_native_root(base_url) + "/api/version",
+                          timeout=timeout)
+    if not data:
         return None
+    ver = data.get("version")
+    return ver.strip() if isinstance(ver, str) and ver.strip() else None
+
+
+def _probe_vllm_version(base_url, timeout=5):
+    """Query vLLM /version with bounded read and short timeout."""
+    data = _http_get_json(_native_root(base_url) + "/version",
+                          timeout=timeout)
+    if not data:
+        return None
+    ver = data.get("version")
+    return ver.strip() if isinstance(ver, str) and ver.strip() else None
+
+
+def _extract_lm_studio_version(payload, headers=None):
+    """Extract best-effort version metadata from LM Studio /api/v1/models."""
+    if isinstance(payload, dict):
+        for key in ("version", "server_version",
+                    "lm_studio_version", "lmstudio_version"):
+            val = payload.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    if isinstance(headers, dict):
+        lower = {str(k).lower(): v for k, v in headers.items()}
+        for hdr in ("x-lm-studio-version", "x-lmstudio-version",
+                    "x-server-version"):
+            val = lower.get(hdr)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return None
+
+
+def _probe_lm_studio_version(base_url, timeout=5):
+    """Query LM Studio /api/v1/models for best-effort version metadata."""
+    data, headers = _http_get_json_with_headers(
+        _native_root(base_url) + "/api/v1/models", timeout=timeout)
+    if data is None:
+        return None
+    return _extract_lm_studio_version(data, headers)
 
 
 def _lm_studio_loaded_models(payload):
@@ -1012,7 +1100,8 @@ def _probe_local_endpoint(base_url, timeout=2.0):
                 is_vllm = True
 
     if is_vllm:
-        return {"runtime": "vllm", "base_url": base_url, "version": None,
+        return {"runtime": "vllm", "base_url": base_url,
+                "version": _probe_vllm_version(root, timeout=timeout),
                 "models": models}
 
     ver = _http_get_json(root + "/api/version", timeout=timeout)
@@ -1020,10 +1109,12 @@ def _probe_local_endpoint(base_url, timeout=2.0):
         return {"runtime": "ollama", "base_url": root,
                 "version": str(ver["version"]), "models": models}
 
-    lms = _http_get_json(root + "/api/v1/models", timeout=timeout)
+    lms, lms_headers = _http_get_json_with_headers(
+        root + "/api/v1/models", timeout=timeout)
     if lms is not None:
         lms_models = _lm_studio_loaded_models(lms)
-        return {"runtime": "lm-studio", "base_url": base_url, "version": None,
+        return {"runtime": "lm-studio", "base_url": base_url,
+                "version": _extract_lm_studio_version(lms, lms_headers),
                 "models": lms_models or models}
 
     if openai_data is not None and isinstance(openai_data.get("data"), list):

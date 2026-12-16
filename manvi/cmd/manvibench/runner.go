@@ -481,7 +481,7 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		"dcverify_gate":         cfg.DCVerifyGate,
 		"post_turn_max_bounces": effectiveMaxBounces,
 	}
-	protocol := buildProtocol(ctx, cfg, reg, providerName, maxSteps, allowUncontained)
+	protocol := buildProtocol(ctx, cfg, reg, providerName, maxSteps, allowUncontained, resolvedLocal)
 	protocol["schedule_mode"] = scheduleMode
 	protocol["schedule_seed"] = cfg.ScheduleSeed
 	protocol["end_of_turn_check"] = gateActive

@@ -103,6 +103,8 @@ func stampLocalEndpoint(protocol map[string]any, resolved resolvedLocalEndpoint)
 	protocol["local_base_url_class"] = localBaseURLClass(resolved.BaseURL)
 	if resolved.Version != "" {
 		protocol["local_server_version"] = resolved.Version
+	} else {
+		protocol["local_server_version"] = nil
 	}
 }
 
@@ -194,28 +196,37 @@ func CheckLocalResidencyForRuntime(
 			return "", "", fmt.Errorf("vLLM server at %s does not serve model %q (available: %s)",
 				baseURL, model, formatModelList(models))
 		}
+		if version == "" {
+			if v, ok := probeVLLMVersion(ctx, baseURL); ok {
+				version = v
+			}
+		}
 		return local.RuntimeVLLM, version, nil
 
 	case local.RuntimeLMStudio:
-		lmsModels, err := queryLMStudioModels(ctx, baseURL)
+		lmsModels, lmsVersion, err := queryLMStudioModels(ctx, baseURL)
 		if err != nil {
 			return "", "", fmt.Errorf("LM Studio server at %s is not reachable (/api/v1/models): %w", baseURL, err)
 		}
-		if model != "" {
-			var loaded []string
-			found := false
-			isLoaded := false
-			for _, m := range lmsModels {
-				if m.Loaded {
-					loaded = append(loaded, m.ID)
-				}
-				if m.ID == model {
-					found = true
-					if m.Loaded {
-						isLoaded = true
-					}
+		var loaded []string
+		var others []string
+		found := false
+		isLoaded := false
+		for _, m := range lmsModels {
+			if m.Loaded {
+				loaded = append(loaded, m.ID)
+				if m.ID != "" && m.ID != model {
+					others = append(others, m.ID)
 				}
 			}
+			if model != "" && m.ID == model {
+				found = true
+				if m.Loaded {
+					isLoaded = true
+				}
+			}
+		}
+		if model != "" {
 			if !found {
 				return "", "", fmt.Errorf("LM Studio server at %s does not list model %q (loaded: %s)",
 					baseURL, model, formatModelList(loaded))
@@ -224,6 +235,17 @@ func CheckLocalResidencyForRuntime(
 				return "", "", fmt.Errorf("LM Studio server at %s has model %q not loaded (loaded: %s)",
 					baseURL, model, formatModelList(loaded))
 			}
+		}
+		limit := 0
+		if shareGPU {
+			limit = shareGPUMaxPeers
+		}
+		if len(others) > limit {
+			return "", "", fmt.Errorf("refusing to start local model %q: another local model is already resident (%s); unload it or pass --share-gpu",
+				model, strings.Join(others, ", "))
+		}
+		if version == "" && lmsVersion != "" {
+			version = lmsVersion
 		}
 		return local.RuntimeLMStudio, version, nil
 
@@ -265,8 +287,8 @@ func detectLocalRuntime(ctx context.Context, baseURL string) (local.Runtime, str
 	if _, psErr := queryOllamaResidentModels(probeCtx, baseURL); psErr == nil {
 		return local.RuntimeOllama, "", nil
 	}
-	if _, lmsErr := queryLMStudioModels(probeCtx, baseURL); lmsErr == nil {
-		return local.RuntimeLMStudio, "", nil
+	if _, lmsVer, lmsErr := queryLMStudioModels(probeCtx, baseURL); lmsErr == nil {
+		return local.RuntimeLMStudio, lmsVer, nil
 	}
 	if errors.Is(err, local.ErrNoModelsListed) {
 		return local.RuntimeUnidentified, "", nil
@@ -372,21 +394,27 @@ func openAIModelsURL(baseURL string) string {
 }
 
 func httpGetBounded(ctx context.Context, rawURL string) ([]byte, error) {
+	body, _, err := httpGetBoundedWithHeaders(ctx, rawURL)
+	return body, err
+}
+
+func httpGetBoundedWithHeaders(ctx context.Context, rawURL string) ([]byte, http.Header, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("HTTP %d from %s", resp.StatusCode, rawURL)
+		return nil, nil, fmt.Errorf("HTTP %d from %s", resp.StatusCode, rawURL)
 	}
-	return io.ReadAll(io.LimitReader(resp.Body, maxLocalProbeBytes))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxLocalProbeBytes))
+	return body, resp.Header, err
 }
 
 func probeOllamaVersion(ctx context.Context, baseURL string) (string, bool) {
@@ -402,6 +430,40 @@ func probeOllamaVersion(ctx context.Context, baseURL string) (string, bool) {
 	}
 	v := strings.TrimSpace(body.Version)
 	return v, v != ""
+}
+
+func probeVLLMVersion(ctx context.Context, baseURL string) (string, bool) {
+	raw, err := httpGetBounded(ctx, nativeRootURL(baseURL)+"/version")
+	if err != nil {
+		return "", false
+	}
+	var body struct {
+		Version string `json:"version"`
+	}
+	if err := json.Unmarshal(raw, &body); err != nil {
+		return "", false
+	}
+	v := strings.TrimSpace(body.Version)
+	return v, v != ""
+}
+
+func extractLMStudioVersion(raw []byte, headers http.Header) string {
+	var fields map[string]any
+	if json.Unmarshal(raw, &fields) == nil {
+		for _, key := range []string{"version", "server_version", "lm_studio_version", "lmstudio_version"} {
+			if s, ok := fields[key].(string); ok {
+				if v := strings.TrimSpace(s); v != "" {
+					return v
+				}
+			}
+		}
+	}
+	for _, hdr := range []string{"X-LM-Studio-Version", "X-LMStudio-Version", "X-Server-Version"} {
+		if v := strings.TrimSpace(headers.Get(hdr)); v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 func queryOllamaResidentModels(ctx context.Context, baseURL string) ([]string, error) {
@@ -458,10 +520,10 @@ type lmStudioModel struct {
 	Loaded bool
 }
 
-func queryLMStudioModels(ctx context.Context, baseURL string) ([]lmStudioModel, error) {
-	raw, err := httpGetBounded(ctx, nativeRootURL(baseURL)+"/api/v1/models")
+func queryLMStudioModels(ctx context.Context, baseURL string) ([]lmStudioModel, string, error) {
+	raw, headers, err := httpGetBoundedWithHeaders(ctx, nativeRootURL(baseURL)+"/api/v1/models")
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	var body struct {
 		Models []struct {
@@ -478,7 +540,7 @@ func queryLMStudioModels(ctx context.Context, baseURL string) ([]lmStudioModel, 
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(raw, &body); err != nil {
-		return nil, fmt.Errorf("invalid /api/v1/models JSON: %w", err)
+		return nil, "", fmt.Errorf("invalid /api/v1/models JSON: %w", err)
 	}
 	items := body.Models
 	if len(items) == 0 {
@@ -501,5 +563,5 @@ func queryLMStudioModels(ctx context.Context, baseURL string) ([]lmStudioModel, 
 		}
 		out = append(out, lmStudioModel{ID: id, Loaded: loaded})
 	}
-	return out, nil
+	return out, extractLMStudioVersion(raw, headers), nil
 }

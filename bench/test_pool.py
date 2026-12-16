@@ -1364,6 +1364,58 @@ with tempfile.TemporaryDirectory() as root:
         check(f"negative {flag} exits 2", r_neg.returncode == 2,
               f"rc={r_neg.returncode}")
 
+# ------------------------------------------------------- local_server_version
+print("local_server_version protocol guard & legacy Ollama compatibility")
+check("local_server_version is in PROTOCOL_KEYS",
+      "local_server_version" in PROTOCOL_KEYS)
+
+_VLLM_OLD = dict(PROTO, local_runtime="vllm", local_base_url="http://127.0.0.1:8000/v1",
+                 local_base_url_class="loopback", env_ollama_version=None,
+                 local_server_version="0.8.4")
+_VLLM_NEW = dict(_VLLM_OLD, local_server_version="0.8.5")
+check("differing vLLM local_server_version triggers protocol_drift",
+      protocol_drift(_VLLM_OLD, _VLLM_NEW) == ["local_server_version"],
+      str(protocol_drift(_VLLM_OLD, _VLLM_NEW)))
+_vllm_conflicts = merge_conflicts([src("vllm-old", range(3), proto=_VLLM_OLD),
+                                   src("vllm-new", range(3, 6), proto=_VLLM_NEW)])
+check("merge_conflicts refuses pooling across vLLM version upgrades",
+      any("local_server_version" in x for x in _vllm_conflicts),
+      str(_vllm_conflicts))
+
+# Legacy Ollama stamp (no local_server_version key) vs modern Ollama stamp with
+# matching env_ollama_version and local_server_version must pool cleanly.
+_LEGACY_OLLAMA = dict(PROTO)
+_LEGACY_OLLAMA.pop("local_server_version", None)
+_MODERN_OLLAMA = dict(_LEGACY_OLLAMA, local_server_version=_LEGACY_OLLAMA["env_ollama_version"])
+check("historical Ollama cell without local_server_version pools with matching modern cell",
+      protocol_drift(_LEGACY_OLLAMA, _MODERN_OLLAMA) == [],
+      str(protocol_drift(_LEGACY_OLLAMA, _MODERN_OLLAMA)))
+check("merge_conflicts pools historical Ollama cell with matching modern cell",
+      merge_conflicts([src("leg", range(3), proto=_LEGACY_OLLAMA),
+                       src("mod", range(3, 6), proto=_MODERN_OLLAMA)]) == [])
+
+_MODERN_OLLAMA_UPGRADED = dict(_LEGACY_OLLAMA, env_ollama_version="0.33.0",
+                               local_server_version="0.33.0")
+_ollama_upgrade_drift = protocol_drift(_LEGACY_OLLAMA, _MODERN_OLLAMA_UPGRADED)
+check("historical Ollama cell drifts against upgraded Ollama cell",
+      "local_server_version" in _ollama_upgrade_drift
+      and "env_ollama_version" in _ollama_upgrade_drift,
+      str(_ollama_upgrade_drift))
+
+# Legacy vLLM cell without local_server_version must NOT match a versioned vLLM cell.
+_LEGACY_VLLM = dict(_VLLM_OLD)
+_LEGACY_VLLM.pop("local_server_version", None)
+check("legacy vLLM stamp without local_server_version drifts against versioned vLLM",
+      protocol_drift(_LEGACY_VLLM, _VLLM_OLD) == ["local_server_version"],
+      str(protocol_drift(_LEGACY_VLLM, _VLLM_OLD)))
+
+# LM Studio without exposed version keeps local_server_version=None and pools with itself.
+_LMS_NONE = dict(PROTO, local_runtime="lm-studio", local_base_url="http://127.0.0.1:1234/v1",
+                 local_base_url_class="loopback", env_ollama_version=None,
+                 local_server_version=None)
+check("LM Studio cells with null local_server_version pool cleanly",
+      protocol_drift(_LMS_NONE, dict(_LMS_NONE)) == [])
+
 print()
 print(f"{len(PASS)} passed, {len(FAIL)} failed")
 if FAIL:

@@ -262,9 +262,10 @@ def main():
 
     local_runtime = None
     local_base_url = None
+    local_server_version = None
     if not is_api_model(args.model):
         try:
-            local_runtime, local_base_url, _ = resolve_local_endpoint(
+            local_runtime, local_base_url, local_server_version = resolve_local_endpoint(
                 base_url=args.base_url,
                 runtime=args.runtime,
                 model=args.model,
@@ -291,6 +292,7 @@ def main():
                               concurrency=args.concurrency,
                               local_runtime=local_runtime,
                               local_base_url=local_base_url,
+                              local_server_version=local_server_version,
                               strict_tool_decoding=bool(args.strict_tool_decoding))
     # The shell and verifier children run with an allow-listed environment and
     # a private per-episode temp (mh.tools.ChildScope). A run made before that

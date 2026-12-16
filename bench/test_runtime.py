@@ -1763,6 +1763,103 @@ check("run.py refuses a non-loopback --base-url before contacting it",
       _run.returncode != 0 and "--allow-remote-base-url" in (_run.stdout + _run.stderr),
       (_run.stdout + _run.stderr)[-400:])
 
+print("vLLM /version and LM Studio version metadata in serving_env & protocol_block")
+import http.server as _hs
+import threading as _th
+
+
+def _start_ver_mock(routes, extra_headers=None):
+    extra_headers = extra_headers or {}
+
+    class _H(_hs.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path in routes:
+                body = json.dumps(routes[self.path]).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                for hk, hv in (extra_headers.get(self.path) or {}).items():
+                    self.send_header(hk, hv)
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    srv = _hs.ThreadingHTTPServer(("127.0.0.1", 0), _H)
+    t = _th.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    return srv, f"http://127.0.0.1:{srv.server_port}"
+
+
+_vllm_ver_srv, _vllm_ver_root = _start_ver_mock({
+    "/v1/models": {"data": [{"id": "qwen-vllm", "max_model_len": 32768}]},
+    "/version": {"version": "0.8.5"},
+})
+_lms_hdr_srv, _lms_hdr_root = _start_ver_mock(
+    {
+        "/v1/models": {"data": [{"id": "qwen-lms"}]},
+        "/api/v1/models": {"models": [{"key": "qwen-lms", "state": "loaded"}]},
+    },
+    extra_headers={"/api/v1/models": {"X-LM-Studio-Version": "0.3.15"}},
+)
+_lms_nover_srv, _lms_nover_root = _start_ver_mock({
+    "/v1/models": {"data": [{"id": "qwen-lms"}]},
+    "/api/v1/models": {"models": [{"key": "qwen-lms", "state": "loaded"}]},
+})
+try:
+    _rt_v, _url_v, _ver_v = _rt.resolve_local_endpoint(
+        endpoints=[_vllm_ver_root + "/v1"])
+    check("resolve_local_endpoint probes vLLM /version",
+          _rt_v == "vllm" and _ver_v == "0.8.5",
+          f"{_rt_v} {_url_v} {_ver_v}")
+    _env_v = serving_env(local_runtime="vllm", local_base_url=_vllm_ver_root + "/v1")
+    check("serving_env records vLLM version in local_server_version and leaves ollama_version None",
+          _env_v.get("local_server_version") == "0.8.5"
+          and _env_v.get("ollama_version") is None,
+          str(_env_v))
+    _pb_v = protocol_block(0, 1800, False, 32768, 4096, 0.6, True,
+                           local_runtime="vllm",
+                           local_base_url=_vllm_ver_root + "/v1")
+    check("protocol_block stamps local_server_version from vLLM /version without env_local_server_version",
+          _pb_v.get("local_server_version") == "0.8.5"
+          and "env_local_server_version" not in _pb_v,
+          str(_pb_v))
+
+    _rt_lh, _, _ver_lh = _rt.resolve_local_endpoint(
+        endpoints=[_lms_hdr_root + "/v1"])
+    check("resolve_local_endpoint extracts LM Studio version header when present",
+          _rt_lh == "lm-studio" and _ver_lh == "0.3.15",
+          f"{_rt_lh} {_ver_lh}")
+    _pb_lh = protocol_block(0, 1800, False, 32768, 4096, 0.6, True,
+                            local_runtime="lm-studio",
+                            local_base_url=_lms_hdr_root + "/v1")
+    check("protocol_block stamps LM Studio version when exposed",
+          _pb_lh.get("local_server_version") == "0.3.15",
+          str(_pb_lh))
+
+    _pb_ln = protocol_block(0, 1800, False, 32768, 4096, 0.6, True,
+                            local_runtime="lm-studio",
+                            local_base_url=_lms_nover_root + "/v1")
+    check("protocol_block keeps local_server_version None when LM Studio exposes no version",
+          "local_server_version" in _pb_ln and _pb_ln["local_server_version"] is None,
+          str(_pb_ln))
+
+    # Consistency between protocol_drift, protocol_diff, and protocol_identity on legacy Ollama
+    _leg_ol = {"max_steps": 0, "env_ollama_version": "0.6.1", "local_runtime": "ollama"}
+    _mod_ol = {"max_steps": 0, "env_ollama_version": "0.6.1", "local_runtime": "ollama",
+               "local_server_version": "0.6.1"}
+    check("protocol_diff and protocol_identity accept legacy Ollama without local_server_version",
+          protocol_diff(_leg_ol, _mod_ol) == []
+          and protocol_identity(_leg_ol) == protocol_identity(_mod_ol),
+          f"diff={protocol_diff(_leg_ol, _mod_ol)}")
+finally:
+    for _s in (_vllm_ver_srv, _lms_hdr_srv, _lms_nover_srv):
+        _s.shutdown()
+        _s.server_close()
+
 print()
 print(f"{len(PASS)} passed, {len(FAIL)} failed")
 if FAIL:

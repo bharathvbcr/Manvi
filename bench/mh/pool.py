@@ -35,6 +35,7 @@ PROTOCOL_KEYS = ("max_steps", "max_wall", "num_ctx", "num_predict",
                  "share_gpu", "concurrency", "shell_env",
                  "strict_tool_decoding",
                  "local_runtime", "local_base_url", "local_base_url_class",
+                 "local_server_version",
                  "env_node", "env_gpu", "env_platform", "env_ollama_version",
                  "env_api_provider", "env_api_endpoint",
                  "external_suite", "external_suite_version",
@@ -71,6 +72,21 @@ def tasks_of(rows):
     return sorted({r.get("task") for r in (rows or []) if r.get("task")})
 
 
+def _effective_local_server_version(proto):
+    """Effective local_server_version, preserving legacy Ollama stamps.
+
+    Historical Ollama cells recorded env_ollama_version before
+    local_server_version existed. Treating an absent local_server_version on a
+    legacy Ollama stamp as equivalent to env_ollama_version keeps those cells
+    poolable with modern Ollama stamps while still catching version upgrades.
+    """
+    if "local_server_version" in proto:
+        return proto.get("local_server_version")
+    if proto.get("local_runtime") in (None, "", "ollama"):
+        return proto.get("env_ollama_version")
+    return None
+
+
 def protocol_drift(a, b):
     """Protocol keys on which two sources disagree.
 
@@ -90,6 +106,10 @@ def protocol_drift(a, b):
         # True vs False/absent is always protocol drift.
         if k == "strict_tool_decoding":
             if bool(va) != bool(vb):
+                diff.append(k)
+        elif k == "local_server_version":
+            if (_effective_local_server_version(a)
+                    != _effective_local_server_version(b)):
                 diff.append(k)
         elif va != vb:
             diff.append(k)

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -714,15 +715,20 @@ func (a *Adapter) nativeRoot() (string, bool) {
 }
 
 func (a *Adapter) getBoundedAbsolute(ctx context.Context, url string) ([]byte, error) {
+	body, _, err := a.getBoundedAbsoluteWithHeaders(ctx, url)
+	return body, err
+}
+
+func (a *Adapter) getBoundedAbsoluteWithHeaders(ctx context.Context, url string) ([]byte, http.Header, error) {
 	resp, err := a.Client().Probe(ctx, "GET", url, nil)
 	if err != nil {
 		noteProbeFailure(ctx, err)
-		return nil, err
+		return nil, nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxProbeBytes))
 	noteProbeFailure(ctx, err)
-	return body, err
+	return body, resp.Header, err
 }
 
 func (a *Adapter) postBoundedAbsolute(ctx context.Context, url string, payload []byte) ([]byte, error) {

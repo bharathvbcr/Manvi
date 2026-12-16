@@ -45,6 +45,7 @@ func buildProtocol(
 	providerName string,
 	maxSteps int,
 	allowUncontained bool,
+	resolvedLocal resolvedLocalEndpoint,
 ) map[string]any {
 	hostNode, _ := os.Hostname()
 	var clientNode any
@@ -112,12 +113,21 @@ func buildProtocol(
 		if gpu := detectLocalGPU(ctx); gpu != "" {
 			envGPU = gpu
 		}
-		baseURL := cfg.BaseURL
-		if baseURL == "" && reg != nil {
-			baseURL, _, _ = reg.String(flags.LLMLocalBaseURL)
-		}
-		if ver := queryOllamaVersion(ctx, baseURL); ver != "" {
-			envOllamaVersion = ver
+		if resolvedLocal.Runtime == "" || resolvedLocal.Runtime == local.RuntimeOllama {
+			if strings.TrimSpace(resolvedLocal.Version) != "" {
+				envOllamaVersion = strings.TrimSpace(resolvedLocal.Version)
+			} else {
+				baseURL := strings.TrimSpace(resolvedLocal.BaseURL)
+				if baseURL == "" {
+					baseURL = strings.TrimSpace(cfg.BaseURL)
+				}
+				if baseURL == "" && reg != nil {
+					baseURL, _, _ = reg.String(flags.LLMLocalBaseURL)
+				}
+				if ver := queryOllamaVersion(ctx, baseURL); ver != "" {
+					envOllamaVersion = ver
+				}
+			}
 		}
 	} else {
 		if providerName != "" {

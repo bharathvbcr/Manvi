@@ -141,8 +141,8 @@ type Server struct {
 	// are unknown, not absent.
 	AuthRequired bool
 	Runtime      Runtime
-	// Version is what the server reported, when it reports one. Only Ollama
-	// does, so this is usually empty and never load-bearing.
+	// Version is what the server reported, when it reports one (e.g. Ollama
+	// /api/version, vLLM /version, or best-effort LM Studio metadata).
 	Version string
 	Models  []ServedModel
 }
@@ -484,19 +484,53 @@ type ollamaVersion struct {
 	Version string `json:"version"`
 }
 
+// extractLMStudioVersion reads best-effort version metadata from an LM Studio
+// /api/v1/models response body or headers. It returns "" when no version field
+// or header is exposed rather than guessing.
+func extractLMStudioVersion(body []byte, headers http.Header) string {
+	var raw map[string]any
+	if json.Unmarshal(body, &raw) == nil {
+		for _, key := range []string{"version", "server_version", "lm_studio_version", "lmstudio_version"} {
+			if s, ok := raw[key].(string); ok {
+				if v := strings.TrimSpace(s); v != "" {
+					return listenerString(v)
+				}
+			}
+		}
+	}
+	for _, hdr := range []string{"X-LM-Studio-Version", "X-LMStudio-Version", "X-Server-Version"} {
+		if v := strings.TrimSpace(headers.Get(hdr)); v != "" {
+			return listenerString(v)
+		}
+	}
+	return ""
+}
+
 // identify establishes which runtime answered, by asking rather than by
 // inferring from the port.
 //
 // Ordered cheapest-first: the vLLM marker was already read off the model
-// listing this adapter fetched, so it costs nothing, and each remaining probe
-// is one request that most runtimes answer with 404.
+// listing this adapter fetched, so it costs only a single /version probe for
+// server version metadata, and each remaining probe is one request that most
+// runtimes answer with 404.
 func (a *Adapter) identify(ctx context.Context) (Runtime, string, Dimensions, bool) {
 	a.dimMu.Lock()
 	listedWindows := len(a.listedWindows)
 	a.dimMu.Unlock()
 	if listedWindows > 0 {
 		a.cacheRuntime(RuntimeVLLM, Dimensions{}, false)
-		return RuntimeVLLM, "", Dimensions{}, false
+		version := ""
+		if base, ok := a.nativeRoot(); ok {
+			log := &probeLog{}
+			pctx := context.WithValue(ctx, probeLogKey{}, log)
+			if body, err := a.getBoundedAbsolute(pctx, base+"/version"); err == nil {
+				var v ollamaVersion
+				if json.Unmarshal(body, &v) == nil && strings.TrimSpace(v.Version) != "" {
+					version = listenerString(strings.TrimSpace(v.Version))
+				}
+			}
+		}
+		return RuntimeVLLM, version, Dimensions{}, false
 	}
 
 	base, ok := a.nativeRoot()
@@ -522,10 +556,11 @@ func (a *Adapter) identify(ctx context.Context) (Runtime, string, Dimensions, bo
 	// shape has changed across releases — /api/v0/models became /api/v1/models
 	// in 0.4.0 — and identifying a server by a field this harness has never
 	// seen from a live instance would be transcription passed off as
-	// observation. That the endpoint answers at all is enough to name it.
-	if _, err := a.getBoundedAbsolute(pctx, base+"/api/v1/models"); err == nil {
+	// observation. That the endpoint answers at all is enough to name it;
+	// version metadata is extracted best-effort when exposed.
+	if body, headers, err := a.getBoundedAbsoluteWithHeaders(pctx, base+"/api/v1/models"); err == nil {
 		a.cacheRuntime(RuntimeLMStudio, Dimensions{}, false)
-		return RuntimeLMStudio, "", Dimensions{}, false
+		return RuntimeLMStudio, extractLMStudioVersion(body, headers), Dimensions{}, false
 	}
 	if !log.failed.Load() {
 		a.cacheRuntime(RuntimeUnidentified, Dimensions{}, false)
