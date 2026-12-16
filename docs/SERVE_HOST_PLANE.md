@@ -209,6 +209,7 @@ manvi serve --listen /absolute/private-dir/serve.sock [--idle-exit 5m] [--workbe
 
 | Field | Type | Required | Notes |
 |---|---|---|---|
+| `active_policy_bundle` | `object` | no | omitempty; nullable |
 | `allow_neighbors` | `boolean` | no | omitempty; nullable |
 | `allow_same_dir` | `boolean` | no | omitempty; nullable |
 | `assist_caller_classes` | `string[]` | no | omitempty; nullable |

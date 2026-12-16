@@ -1670,6 +1670,51 @@
           "type": "integer",
           "required": true
         },
+        "active_policy_bundle": {
+          "type": "object",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "fields": {
+            "allowed_commands_count": {
+              "type": "integer",
+              "required": true
+            },
+            "bundle_id": {
+              "type": "string",
+              "required": true
+            },
+            "bundle_name": {
+              "type": "string",
+              "required": true
+            },
+            "bundle_version": {
+              "type": "string",
+              "required": true
+            },
+            "forbidden_changes_count": {
+              "type": "integer",
+              "required": true
+            },
+            "sha256": {
+              "type": "string",
+              "required": true
+            },
+            "signer_device_id": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "space_id": {
+              "type": "string",
+              "required": true
+            },
+            "version": {
+              "type": "integer",
+              "required": true
+            }
+          }
+        },
         "degraded_checks": {
           "type": "array",
           "required": true,
@@ -1909,6 +1954,51 @@
       "type": "object",
       "required": false,
       "fields": {
+        "active_policy_bundle": {
+          "type": "object",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "fields": {
+            "allowed_commands_count": {
+              "type": "integer",
+              "required": true
+            },
+            "bundle_id": {
+              "type": "string",
+              "required": true
+            },
+            "bundle_name": {
+              "type": "string",
+              "required": true
+            },
+            "bundle_version": {
+              "type": "string",
+              "required": true
+            },
+            "forbidden_changes_count": {
+              "type": "integer",
+              "required": true
+            },
+            "sha256": {
+              "type": "string",
+              "required": true
+            },
+            "signer_device_id": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "space_id": {
+              "type": "string",
+              "required": true
+            },
+            "version": {
+              "type": "integer",
+              "required": true
+            }
+          }
+        },
         "allow_neighbors": {
           "type": "boolean",
           "required": false,
@@ -1954,6 +2044,51 @@
             "active_grant_count": {
               "type": "integer",
               "required": true
+            },
+            "active_policy_bundle": {
+              "type": "object",
+              "required": false,
+              "omitempty": true,
+              "nullable": true,
+              "fields": {
+                "allowed_commands_count": {
+                  "type": "integer",
+                  "required": true
+                },
+                "bundle_id": {
+                  "type": "string",
+                  "required": true
+                },
+                "bundle_name": {
+                  "type": "string",
+                  "required": true
+                },
+                "bundle_version": {
+                  "type": "string",
+                  "required": true
+                },
+                "forbidden_changes_count": {
+                  "type": "integer",
+                  "required": true
+                },
+                "sha256": {
+                  "type": "string",
+                  "required": true
+                },
+                "signer_device_id": {
+                  "type": "string",
+                  "required": false,
+                  "omitempty": true
+                },
+                "space_id": {
+                  "type": "string",
+                  "required": true
+                },
+                "version": {
+                  "type": "integer",
+                  "required": true
+                }
+              }
             },
             "degraded_checks": {
               "type": "array",

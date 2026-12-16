@@ -1,0 +1,13 @@
+{
+  "kind": "migration",
+  "consumers": [
+    "serve",
+    "waylode",
+    "jarvis"
+  ],
+  "summary": "Org policy bundles applied via `policy.bundle.verify_and_apply` are now strictly session-scoped: `manvi serve` clears the in-memory active bundle on controller attach and detach (after draining in-flight requests from the departing controller) so reconnecting or taking-over hosts on `--listen` sockets do not silently inherit a prior controller's fail-closed rules. `hello` and `governance.status` also gain an optional additive `active_policy_bundle` summary object (`space_id`, `version`, `bundle_id`, `bundle_name`, `bundle_version`, `signer_device_id`, `sha256`, `allowed_commands_count`, `forbidden_changes_count`) omitted when no bundle is active. Protocol stays 1.",
+  "migration_steps": [
+    "Hosts that connect to a persistent `manvi serve --listen` socket must re-apply their org policy bundle via `policy.bundle.verify_and_apply` after every reconnect or `serve.takeover`; active bundles no longer persist across controller sessions.",
+    "Hosts may inspect the optional `active_policy_bundle` field in `hello` and `governance.status` to verify which org policy bundle (if any) is currently active on the session; older protocol 1 servers omit this field."
+  ]
+}

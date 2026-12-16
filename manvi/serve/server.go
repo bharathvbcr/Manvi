@@ -363,6 +363,7 @@ func (s *Server) attach(ctx context.Context, r io.Reader, w io.Writer, onAbort f
 	s.protocolMismatch = false
 	s.host = ""
 	s.mu.Unlock()
+	s.clearActiveBundle()
 
 	s.openHostCalls()
 	if s.hostRPC != nil {
@@ -397,6 +398,7 @@ func (s *Server) attach(ctx context.Context, r io.Reader, w io.Writer, onAbort f
 		s.protocolMismatch = false
 		s.host = ""
 		s.mu.Unlock()
+		s.clearActiveBundle()
 		if streamErr := rw.streamErr(); streamErr != nil {
 			err = streamErr
 		}
@@ -719,6 +721,7 @@ func (s *Server) hello(raw json.RawMessage) (any, *Error) {
 		BudgetRPC:                    s.hostRPC != nil,
 		BudgetAuthorityEnforced:      budgetEnforced,
 		Governance:                   &governance,
+		ActivePolicyBundle:           governance.ActivePolicyBundle,
 		ManagedProviders:             s.router.managed(),
 		ManagedCapabilities:          s.router.managedCaps(),
 		OpLimits:                     s.opLimits(),
