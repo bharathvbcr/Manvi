@@ -776,6 +776,23 @@ func (s *Server) streamFailed() bool {
 	return rw != nil && rw.hasFailed()
 }
 
+// AbortStream marks the attached session's response stream as failed with err
+// (defaulting to errStreamClosed when err is nil), dropping queued frames and
+// unblocking Attach/Serve even if the underlying writer is stalled in Write.
+// It is a no-op when no session is attached and idempotent on repeated calls.
+func (s *Server) AbortStream(err error) {
+	s.mu.Lock()
+	rw := s.writer
+	s.mu.Unlock()
+	if rw == nil {
+		return
+	}
+	if err == nil {
+		err = errStreamClosed
+	}
+	rw.fail(err)
+}
+
 // errLineTooLarge reports a request line past the cap.
 //
 // head holds the first idHeadBytes of the offending line so the caller can
