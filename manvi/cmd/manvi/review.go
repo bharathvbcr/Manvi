@@ -281,6 +281,15 @@ func reviewCommandWithModule(ctx context.Context, out, notes io.Writer, reg *fla
 	if err != nil {
 		return fmt.Errorf("review: resolve checkout path: %w", err)
 	}
+	// work.review.pr refuses a checkout_path that is or passes through a
+	// symlink, so a host names the directory it means. The operator running
+	// manvi review names a directory the same way a shell does, through any
+	// symlink on the way (macOS's /var and /tmp are both one), and the CLI
+	// passes on the directory that names.
+	absCheckout, err = filepath.EvalSymlinks(absCheckout)
+	if err != nil {
+		return fmt.Errorf("review: resolve checkout path: %w", err)
+	}
 	if strings.TrimSpace(baseRef) == "" {
 		return errors.New("review: --base SHA is required")
 	}
