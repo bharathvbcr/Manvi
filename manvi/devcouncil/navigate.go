@@ -9,7 +9,6 @@ import (
 	"sync"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
-	"github.com/bharathvbcr/Manvi/manvi/internal/devmapext"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
@@ -88,20 +87,6 @@ func (r *Registry) navigator() (*devmap.Client, error) {
 // `devmap status` process rather than two or three, and the verdict is a
 // call's own — never one taken before an edit and served after it.
 func graphReady(ctx context.Context, client *devmap.Client) (context.Context, error) {
-	if devmapext.WorkerEnabled(client) {
-		if st, used, err := devmapext.StatusViaWorker(ctx, client); used {
-			if err != nil {
-				return ctx, err
-			}
-			if st == nil || st.GenerationID <= 0 || st.NodeCount <= 0 {
-				return ctx, fmt.Errorf("code index is not built (empty results are not a negative result); run `manvi map build`")
-			}
-			if st.DegradedReason != nil && strings.TrimSpace(*st.DegradedReason) != "" {
-				return ctx, fmt.Errorf("code index is degraded: %s", *st.DegradedReason)
-			}
-			return ctx, nil
-		}
-	}
 	ctx = devmap.WithCall(ctx)
 	if _, err := client.Available(ctx); err != nil {
 		return ctx, err
@@ -128,16 +113,7 @@ func (r *Registry) graphQuery(ctx context.Context, call tools.Call) tools.Result
 		return unavailable("code graph", err)
 	}
 
-	var (
-		result devmap.Result[devmap.Symbol]
-		used   bool
-	)
-	if devmapext.WorkerEnabled(client) {
-		result, used, err = devmapext.SearchViaWorker(ctx, client, args.Query)
-	}
-	if !used {
-		result, err = client.Search(ctx, args.Query)
-	}
+	result, err := client.Search(ctx, args.Query)
 	if err != nil {
 		return unavailable("code graph query", err)
 	}
@@ -192,16 +168,7 @@ func (r *Registry) codeDeadFor(ctx context.Context, includeExempt bool) tools.Re
 		return unavailable("dead-code analysis", err)
 	}
 
-	var (
-		result devmap.DeadResult
-		used   bool
-	)
-	if devmapext.WorkerEnabled(client) {
-		result, used, err = devmapext.DeadViaWorker(ctx, client)
-	}
-	if !used {
-		result, err = client.Dead(ctx)
-	}
+	result, err := client.Dead(ctx)
 	if err != nil {
 		return unavailable("dead-code analysis", err)
 	}
@@ -365,17 +332,7 @@ func (r *Registry) fileContextFor(ctx context.Context, client *devmap.Client, fi
 		}
 	}
 
-	var (
-		edges devmap.Result[devmap.Edge]
-		used  bool
-		err   error
-	)
-	if devmapext.WorkerEnabled(client) {
-		edges, used, err = devmapext.DepsViaWorker(ctx, client, file)
-	}
-	if !used {
-		edges, err = client.Deps(ctx, file)
-	}
+	edges, err := client.Deps(ctx, file)
 	if err != nil {
 		fc.Error = err.Error()
 		// The error is in this file's own entry, where a model reading the other

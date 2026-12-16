@@ -167,16 +167,16 @@ func TestScopedDiffFromTheKeptIndexMatchesTheFullRoute(t *testing.T) {
 	}
 }
 
-// The in-process route reads the examined paths directly from the baseline
-// snapshot and working tree with zero git subprocess spawns.
+// The incremental route reads the examined paths and nothing else: the add it
+// runs names them, and no spawn locates the repository's own index.
 func TestScopedDiffFromTheKeptIndexIsThreeGitProcesses(t *testing.T) {
 	f := turnFixture(t)
 	before := procSpawns.Load()
 	if _, _, err := f.r.scopedDiff(context.Background(), []string{"mod.txt", "fresh.txt"}, f.baseline); err != nil {
 		t.Fatal(err)
 	}
-	if got := procSpawns.Load() - before; got != 0 {
-		t.Fatalf("the scoped diff spawned %d git processes, want 0 (in-process diff)", got)
+	if got := procSpawns.Load() - before; got != 3 {
+		t.Fatalf("the scoped diff spawned %d git processes, want 3 (add, write-tree, diff)", got)
 	}
 }
 
@@ -203,8 +203,8 @@ func TestScopedDiffFallsBackToTheFullRoute(t *testing.T) {
 		if err != nil || got != want {
 			t.Errorf("%s: diff differs from the full route's (err %v)\n%s", name, err, got)
 		}
-		if spawned := procSpawns.Load() - before; spawned < 1 {
-			t.Errorf("%s: spawned %d git processes; the fallback route is not what ran", name, spawned)
+		if spawned := procSpawns.Load() - before; spawned < 4 {
+			t.Errorf("%s: spawned %d git processes; the full route is not what ran", name, spawned)
 		}
 	}
 

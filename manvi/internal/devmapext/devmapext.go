@@ -691,17 +691,58 @@ func execDevmapCommand(runCtx context.Context, client *devmap.Client, q Query, a
 	return stdout, stderr, runErr, timedOut
 }
 
-// Run executes a validated extended DevMap CLI query with bounded stdout/stderr
-// buffers and process-group timeout enforcement, qualified against the current
-// index status.
+// toAdvancedQuery converts a devmapext.Query into a dc/devmap.AdvancedQuery
+// when the kind is supported by dc/devmap.Client.Advanced (and therefore by
+// Client's persistent warm `devmap mcp` session, with bounded CLI fallback).
+// Additive Manvi-only kinds (access, writers, clones) return ok=false and stay
+// on devmapext's CLI path.
+func toAdvancedQuery(q Query) (devmap.AdvancedQuery, bool) {
+	switch q.Kind {
+	case QueryBlast, QuerySuspects, QuerySkeleton, QueryLiterals,
+		QueryDocDrift, QueryRoutes, QueryAPIImpact, QueryCypher, QueryPreview:
+		return devmap.AdvancedQuery{
+			Kind:          q.Kind,
+			Query:         q.Query,
+			Targets:       q.Targets,
+			Depth:         q.Depth,
+			Budget:        q.Budget,
+			MinConfidence: q.MinConfidence,
+			Since:         q.Since,
+			At:            q.At,
+			File:          q.File,
+			Content:       q.Content,
+			Route:         q.Route,
+			Filter:        q.Filter,
+			Exact:         q.Exact,
+			Limit:         q.Limit,
+		}, true
+	default:
+		return devmap.AdvancedQuery{}, false
+	}
+}
+
+// Run executes a validated extended DevMap query qualified against the current
+// index status. Kinds supported by dc/devmap.Client.Advanced are routed through
+// client.Advanced so clients with warm MCP enabled reuse their persistent
+// `devmap mcp` session (falling back transparently to CLI when warm mode is
+// off or unsupported). Additive kinds (access, writers, clones) run via
+// bounded CLI subprocesses with process-group timeout enforcement.
 func Run(ctx context.Context, client *devmap.Client, q Query) (devmap.AdvancedResult, error) {
 	if client == nil {
 		return devmap.AdvancedResult{}, errors.New("devmap client is nil")
 	}
-	if toolName, toolArgs, ok := extendedMCPCall(q); ok {
-		if res, used, err := runQualifiedMCP(ctx, client, string(q.Kind), toolName, toolArgs); used {
-			return res, err
+	if advQ, ok := toAdvancedQuery(q); ok {
+		if advQ.Budget == 0 && client.Budget == 0 {
+			advQ.Budget = 2000
 		}
+		res, err := client.Advanced(ctx, advQ)
+		if err != nil {
+			return devmap.AdvancedResult{}, err
+		}
+		if len(res.Data) > DefaultMaxOutputBytes {
+			return devmap.AdvancedResult{}, fmt.Errorf("devmap %s output exceeded %d bytes", q.Kind, DefaultMaxOutputBytes)
+		}
+		return res, nil
 	}
 	status, err := qualifyStatus(devmap.WithCall(ctx), client, string(q.Kind))
 	if err != nil {

@@ -133,8 +133,16 @@ func TestRunEnforcesBoundsAndProcessGroupTimeout(t *testing.T) {
 	})
 
 	t.Run("stdout overflow rejected", func(t *testing.T) {
-		c := writeStub("devmap-big", `head -c 1100000 /dev/zero | tr '\0' 'a'`)
+		c := writeStub("devmap-big", `printf '{"routes":"'; head -c 1100000 /dev/zero | tr '\0' 'a'; printf '"}\n'`)
 		_, err := Run(context.Background(), c, Query{Kind: QueryRoutes})
+		if err == nil || !strings.Contains(err.Error(), "exceeded") {
+			t.Fatalf("expected overflow error, got: %v", err)
+		}
+	})
+
+	t.Run("cli stdout overflow rejected", func(t *testing.T) {
+		c := writeStub("devmap-big-cli", `if [ "$2" = "--help" ]; then exit 0; fi; head -c 1100000 /dev/zero | tr '\0' 'a'`)
+		_, err := Run(context.Background(), c, Query{Kind: QueryClones})
 		if err == nil || !strings.Contains(err.Error(), "exceeded") {
 			t.Fatalf("expected overflow error, got: %v", err)
 		}
@@ -251,7 +259,8 @@ func TestRunQualifiesAgainstReadinessAndSnapshot(t *testing.T) {
 	t.Run("disabled capability never runs the query", func(t *testing.T) {
 		st := status("db", 4, true, `,"routes":false`)
 		c, calls := stub(t, st, st)
-		if _, err := Run(context.Background(), c, Query{Kind: QueryRoutes}); err == nil || !strings.Contains(err.Error(), "disabled") {
+		if _, err := Run(context.Background(), c, Query{Kind: QueryRoutes}); err == nil ||
+			(!strings.Contains(err.Error(), "disabled") && !strings.Contains(err.Error(), "did not advertise capability")) {
 			t.Fatalf("err = %v, want a disabled-capability refusal", err)
 		}
 		if ran(t, calls) {

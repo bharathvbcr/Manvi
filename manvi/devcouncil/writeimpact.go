@@ -267,12 +267,8 @@ func (r *Registry) noteWriteImpact(ctx context.Context, res tools.Result, target
 func writeImpactLine(ctx context.Context, client *devmap.Client, target string) (string, int) {
 	ctx, cancel := context.WithTimeout(devmap.WithCall(ctx), writeImpactTimeout)
 	defer cancel()
-	q := devmap.AdvancedQuery{
-		Kind: devmap.QueryImpact, Query: target, Depth: 1, Budget: writeImpactBudget}
-	res, usedWorker, err := devmapext.RunCoreViaWorker(ctx, client, q)
-	if !usedWorker {
-		res, err = client.Advanced(ctx, q)
-	}
+	res, err := client.Advanced(ctx, devmap.AdvancedQuery{
+		Kind: devmap.QueryImpact, Query: target, Depth: 1, Budget: writeImpactBudget})
 	if err != nil {
 		return "impact check did not run: " + clipLine(err.Error(), 160) + ". Callers of " + target + " are unknown.", 0
 	}
