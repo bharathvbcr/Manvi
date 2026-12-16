@@ -93,7 +93,7 @@ refusals (`n_unserved > 0`), protocol drift without `--allow-drift`, or missing
 baseline cells/metrics/telemetry, and `2` on cell-assembly conflicts or invalid
 input.
 
-CI enforces two complementary gates:
+CI enforces the gate offline, with no provider credential anywhere:
 
 - **Pull-request offline replay gate (`./verify.sh --leg bench`)**: runs
   `manvibench --provider replay --replay-dir bench/ci/replay` over a committed
@@ -104,31 +104,11 @@ CI enforces two complementary gates:
   `output_tokens`, `wall_s`, `tool_errors`, and decoding rates
   (`--max-malformed-rate-increase 0.0`, `--max-fallback-rate-increase 0.0`,
   `--max-repair-rate-increase 0.0`).
-- **Scheduled & manual live hosted gate (`.github/workflows/manvibench-live.yml`)**:
-  runs `manvibench` across all 19 tasks in `bench/tasks/` for at least 3 repeats
-  against a hosted provider (`gemini` or `anthropic`) with explicit
-  `--max-steps`, `--timeout`, and job `timeout-minutes` bounds. Scheduled runs
-  are opt-in via the repository variable `MANVI_LIVE_BENCH_ENABLED=true` and
-  read credentials solely from protected GitHub Actions secrets. In `gate` mode
-  it compares against committed baselines in `bench/ci/live-baselines/` with
-  `bench/compare.py --fail-on-regression` and uploads the JSON comparison report
-  as an artifact; in `refresh-baseline` mode it validates the new measurement
-  with `bench/ci/validate_live_baseline.py` and uploads the candidate baseline
-  for pull-request review.
-- **Local GPU baseline runner (`bench/ci/run-local-baseline.sh`)**: runs the
-  same `manvibench` + `bench/compare.py --fail-on-regression` comparison (or
-  validated baseline capture via `--write-baseline`) against local GPU servers
-  (`--provider local` with `--runtime ollama`, `vllm`, or `lm-studio` and pinned
-  `--seed`):
-
-```bash
-./bench/ci/run-local-baseline.sh \
-  --runtime ollama \
-  --model qwen3:8b \
-  --seed 0 \
-  --repeat 3 \
-  --baseline bench/ci/live-baselines/local-qwen3_8b.json
-```
+- **No live gate yet.** A scheduled live-provider gate is deliberately not
+  wired: it needs an opt-in repository variable, workflow_dispatch first, only
+  the selected provider's secret, a hard spend cap, a model id checked against
+  current provider docs, and a baseline committed from a real run with its run
+  id. Until then no live baseline is committed.
 
 ### Multi-harness head-to-head output layout (`manvibench`)
 

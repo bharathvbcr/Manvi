@@ -1496,7 +1496,6 @@ with tempfile.TemporaryDirectory() as root:
 # ------------------------- fail-closed missing baseline decoding telemetry
 print("fail-closed decoding thresholds when baseline telemetry is absent")
 import compare as cmp_mod  # noqa: E402
-from ci.validate_live_baseline import validate_baseline_doc  # noqa: E402
 
 with tempfile.TemporaryDirectory() as root:
     # Build a valid current report with 0.0 decoding rates, and a legacy baseline
@@ -1582,8 +1581,8 @@ with tempfile.TemporaryDirectory() as root:
           and "MISSING BASELINE DECODING TELEMETRY" in r_cli_miss.stdout,
           f"rc={r_cli_miss.returncode} out={r_cli_miss.stdout[-300:]}")
 
-# ------------------------- committed replay & live baseline invariants
-print("committed replay-baseline.json and live-baselines validation")
+# ------------------------- committed replay baseline invariants
+print("committed replay-baseline.json invariants")
 replay_base_path = os.path.join(HERE, "ci", "replay-baseline.json")
 replay_base_doc = json.load(open(replay_base_path))
 replay_cell = replay_base_doc["cells"]["replay-ci-model|manvi"]
@@ -1595,24 +1594,6 @@ check("bench/ci/replay-baseline.json records tool_call_telemetry and *_rate_per_
       and replay_base_doc["provenance"]["replay-ci-model|manvi"]["protocol"]["runner"] == "manvibench",
       str(replay_cell))
 
-live_base_path = os.path.join(HERE, "ci", "live-baselines", "gemini-2.5-flash.json")
-live_base_doc = json.load(open(live_base_path))
-all_tasks = sorted(
-    name for name in os.listdir(os.path.join(HERE, "tasks"))
-    if os.path.isfile(os.path.join(HERE, "tasks", name, "task.json"))
-)
-live_errs = validate_baseline_doc(live_base_doc, expected_tasks=all_tasks, min_repeats=3)
-check("committed live baseline passes validate_live_baseline.py",
-      live_errs == [], str(live_errs))
-
-bad_live = json.loads(json.dumps(live_base_doc))
-bad_live["provenance"]["gemini-2.5-flash|manvi"]["protocol"]["runner"] = None
-bad_live["cell_metrics"]["gemini-2.5-flash|manvi"]["wall_s"]["mean"] = 0.0
-bad_live["cells"]["gemini-2.5-flash|manvi"]["lo"] = bad_live["cells"]["gemini-2.5-flash|manvi"]["hi"]
-bad_live["cells"]["gemini-2.5-flash|manvi"].pop("tool_call_telemetry", None)
-bad_errs = validate_baseline_doc(bad_live, expected_tasks=all_tasks, min_repeats=3)
-check("validate_live_baseline rejects null runner, zero wall_s, degenerate CI, and missing telemetry",
-      len(bad_errs) >= 4, str(bad_errs))
 
 print()
 print(f"{len(PASS)} passed, {len(FAIL)} failed")
