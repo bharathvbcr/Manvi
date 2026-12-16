@@ -1229,15 +1229,12 @@ func TestSwitchedOnUnconstrainedRequestsSayWhy(t *testing.T) {
 			},
 		},
 	}
-	// A text-fallback tool step never sends response_format (it would block
-	// <tool_call> emission), so the grammar is attached and ResponseFormat is
-	// cleared: the two never ride one request.
+	// A text-fallback tool step never sends response_format (openaicompat
+	// omits it there and reports the omission), so a caller's ResponseFormat
+	// does not stop the grammar being attached.
 	reasonRF := a.applyConstrainedTools(&withRF, openaicompat.ToolModeTextFallback)
 	if reasonRF != "" || withRF.Grammar == "" {
 		t.Errorf("ResponseFormat text-fallback tool step reported %q (grammar set: %v)", reasonRF, withRF.Grammar != "")
-	}
-	if withRF.ResponseFormat != nil {
-		t.Errorf("request with a grammar still carried ResponseFormat")
 	}
 }
 
@@ -1518,6 +1515,9 @@ func TestConstrainedGrammarWinsOverResponseFormatOnTextFallbackToolStep(t *testi
 	if resp.Decoding.ConstrainedToolsSkipped != "" {
 		t.Fatalf("ConstrainedToolsSkipped = %q, want empty: the grammar was applied", resp.Decoding.ConstrainedToolsSkipped)
 	}
+	if !strings.Contains(resp.Decoding.ResponseFormatOmitted, "response_format omitted") || resp.Decoding.Clean() {
+		t.Fatalf("Decoding = %+v, want the omitted response_format reported", resp.Decoding)
+	}
 }
 
 // TestCombinatorSiblingValidationRejectsAndFallsBack verifies that
@@ -1590,7 +1590,7 @@ func TestCombinatorSiblingValidationRejectsAndFallsBack(t *testing.T) {
 	}
 }
 
-func TestApplyConstrainedToolsClearsResponseFormatOnTextFallbackOnly(t *testing.T) {
+func TestApplyConstrainedToolsLeavesResponseFormatToWireLayer(t *testing.T) {
 	t.Setenv(ConstrainedToolsEnvVar, "1")
 	rf := &llm.ResponseFormat{
 		Type: "json_schema",
@@ -1604,7 +1604,7 @@ func TestApplyConstrainedToolsClearsResponseFormatOnTextFallbackOnly(t *testing.
 	a := New(Config{SupportsTools: true}, nil)
 	a.cacheRuntime(RuntimeLlamaCPP, Dimensions{}, false)
 
-	t.Run("text_fallback active tools attaches grammar and clears ResponseFormat", func(t *testing.T) {
+	t.Run("text_fallback active tools attaches grammar and leaves ResponseFormat to the wire layer", func(t *testing.T) {
 		req := llm.Request{Model: "m", Tools: sampleCodingTools(), ResponseFormat: rf}
 		if reason := a.applyConstrainedTools(&req, openaicompat.ToolModeTextFallback); reason != "" {
 			t.Fatalf("unexpected skip reason: %q", reason)
@@ -1612,12 +1612,12 @@ func TestApplyConstrainedToolsClearsResponseFormatOnTextFallbackOnly(t *testing.
 		if req.Grammar == "" {
 			t.Fatal("expected compiled grammar to be attached")
 		}
-		if req.ResponseFormat != nil {
-			t.Fatalf("expected ResponseFormat cleared alongside text-fallback grammar, got %+v", req.ResponseFormat)
+		if req.ResponseFormat != rf {
+			t.Fatalf("ResponseFormat changed: openaicompat owns omitting (and reporting) it on text-prompt tool steps, got %+v", req.ResponseFormat)
 		}
 	})
 
-	t.Run("text_fallback active tools with caller grammar clears ResponseFormat", func(t *testing.T) {
+	t.Run("text_fallback active tools with caller grammar leaves ResponseFormat to the wire layer", func(t *testing.T) {
 		req := llm.Request{Model: "m", Tools: sampleCodingTools(), Grammar: `root ::= "ok"`, ResponseFormat: rf}
 		if reason := a.applyConstrainedTools(&req, openaicompat.ToolModeTextFallback); reason != "" {
 			t.Fatalf("unexpected skip reason: %q", reason)
@@ -1625,8 +1625,8 @@ func TestApplyConstrainedToolsClearsResponseFormatOnTextFallbackOnly(t *testing.
 		if req.Grammar != `root ::= "ok"` {
 			t.Fatalf("caller grammar changed: %q", req.Grammar)
 		}
-		if req.ResponseFormat != nil {
-			t.Fatalf("expected ResponseFormat cleared alongside caller grammar, got %+v", req.ResponseFormat)
+		if req.ResponseFormat != rf {
+			t.Fatalf("ResponseFormat changed alongside caller grammar: openaicompat owns omitting it, got %+v", req.ResponseFormat)
 		}
 	})
 

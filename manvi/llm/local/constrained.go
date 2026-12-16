@@ -192,10 +192,11 @@ const maxReportedConstraintSkips = 64
 // and the vLLM arm is refused until it is ported to structured_outputs, given
 // a plain-answer branch and tested live, so a vLLM request is sent as the
 // baseline (compileVLLMGuidedJSON and Request.GuidedJSON stay, unwired here).
-// When a grammar is attached on an active text-fallback tool step,
-// req.ResponseFormat is cleared to match openaicompat's wire mutual-exclusion
-// rule. NoToolCalls requests and empty tool lists have no tool call to
-// constrain, keep req.ResponseFormat intact, and report nothing.
+// req.ResponseFormat is left as the caller set it: openaicompat owns the rule
+// that a text-prompt tool step (the only kind a grammar rides) omits it from
+// the wire, and reports the omission in Decoding.ResponseFormatOmitted.
+// NoToolCalls requests and empty tool lists have no tool call to constrain and
+// report nothing.
 func (a *Adapter) applyConstrainedTools(req *llm.Request, mode openaicompat.ToolMode) string {
 	if req.NoToolCalls || len(req.Tools) == 0 {
 		clearConstraintFields(req)
@@ -222,9 +223,6 @@ func (a *Adapter) applyConstrainedTools(req *llm.Request, mode openaicompat.Tool
 		return ""
 	}
 	if strings.TrimSpace(req.Grammar) != "" {
-		if mode == openaicompat.ToolModeTextFallback {
-			req.ResponseFormat = nil
-		}
 		return ""
 	}
 	if mode != openaicompat.ToolModeTextFallback {
@@ -241,7 +239,6 @@ func (a *Adapter) applyConstrainedTools(req *llm.Request, mode openaicompat.Tool
 		return constrainedToolsSkipPrefix + "the compiled grammar was empty"
 	}
 	req.Grammar = compiled.grammar
-	req.ResponseFormat = nil
 	return ""
 }
 

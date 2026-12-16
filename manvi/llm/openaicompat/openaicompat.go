@@ -606,6 +606,10 @@ func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, erro
 		withCallIDPrefix(req.CallIDPrefix).
 		bindContext(ctx)
 	st.responseFormatDropped = formatDropped
+	if !a.opts.DisableResponseFormat && req.ResponseFormat != nil && body.ResponseFormat == nil {
+		st.responseFormatOmitted = "response_format omitted: this request offers tools in text-prompt tool mode, " +
+			"where a JSON Schema would block the <tool_call> output it asks for; the reply was not schema-constrained"
+	}
 	st.constrainedToolsSkipped = constrainedToolsSkippedFrom(ctx)
 	if grammarDroppedReason != "" && st.constrainedToolsSkipped == "" {
 		st.constrainedToolsSkipped = grammarDroppedReason

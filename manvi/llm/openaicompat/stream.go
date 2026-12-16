@@ -52,6 +52,10 @@ type stream struct {
 	// responseFormatDropped records that the server rejected the request's
 	// response_format and the request was sent again without it.
 	responseFormatDropped bool
+	// responseFormatOmitted is why the request's response_format was left off
+	// the wire (a text-prompt tool step). Reported as
+	// Decoding.ResponseFormatOmitted.
+	responseFormatOmitted string
 	// constrainedToolsSkipped is the reason, if any, the local adapter sent
 	// this request without constrained tool decoding although the experiment
 	// was switched on. Reported as Decoding.ConstrainedToolsSkipped.
@@ -604,6 +608,7 @@ func (s *stream) Response() (llm.Response, error) {
 			PrefillDisproved:        s.filter.prefillDisproved,
 			DuplicateIDsRefused:     duplicateIDsRefused,
 			ResponseFormatDropped:   s.responseFormatDropped,
+			ResponseFormatOmitted:   s.responseFormatOmitted,
 			ConstrainedToolsSkipped: s.constrainedToolsSkipped,
 		},
 	}

@@ -330,6 +330,71 @@ func TestBuildRequestWithModeResponseFormatTextFallbackAndGrammarMutualExclusion
 	}
 }
 
+// TestStreamToolFreeTextFallbackRequestSendsResponseFormatAndReportsNothing
+// pins the other side of the omission report: a tool-free request on a
+// text-prompt server keeps response_format and reports no omission.
+func TestStreamToolFreeTextFallbackRequestSendsResponseFormatAndReportsNothing(t *testing.T) {
+	var (
+		mu     sync.Mutex
+		bodies []map[string]any
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		bodies = append(bodies, body)
+		mu.Unlock()
+		writeSSETextResponse(w, `{"summary":"ok","findings":[]}`)
+	}))
+	defer srv.Close()
+
+	adapter := New(Options{
+		Name:             "local",
+		BaseURL:          srv.URL,
+		DefaultMaxTokens: 1024,
+		TextToolFallback: true,
+		ResolveToolMode:  func(context.Context, llm.Request) ToolMode { return ToolModeTextFallback },
+		Validate:         func(llm.Request) error { return nil },
+		Header:           func() (http.Header, error) { return http.Header{}, nil },
+	})
+	stream, err := adapter.Stream(context.Background(), llm.Request{
+		Model:       "qwen2.5-coder:32b",
+		Messages:    []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "review"}}}},
+		Tools:       []llm.ToolSchema{{Name: "review_grep", InputSchema: json.RawMessage(`{"type":"object"}`)}},
+		NoToolCalls: true,
+		ResponseFormat: &llm.ResponseFormat{
+			Type:       "json_schema",
+			JSONSchema: &llm.JSONSchemaSpec{Name: "pr_review_reply", Strict: true, Schema: json.RawMessage(`{"type":"object"}`)},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Stream failed: %v", err)
+	}
+	defer func() { _ = stream.Close() }()
+	for {
+		if _, err := stream.Next(); errors.Is(err, io.EOF) {
+			break
+		} else if err != nil {
+			t.Fatalf("stream.Next: %v", err)
+		}
+	}
+	resp, err := stream.Response()
+	if err != nil {
+		t.Fatalf("stream.Response: %v", err)
+	}
+	if resp.Decoding.ResponseFormatOmitted != "" {
+		t.Fatalf("tool-free request reported an omission: %q", resp.Decoding.ResponseFormatOmitted)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(bodies) != 1 {
+		t.Fatalf("server saw %d requests, want 1", len(bodies))
+	}
+	if _, ok := bodies[0]["response_format"]; !ok {
+		t.Fatalf("tool-free request lost response_format: %+v", bodies[0])
+	}
+}
+
 func TestStreamTextFallbackActiveToolsOmitsResponseFormatWithoutRetryOrDrop(t *testing.T) {
 	var (
 		mu       sync.Mutex
@@ -399,6 +464,11 @@ func TestStreamTextFallbackActiveToolsOmitsResponseFormatWithoutRetryOrDrop(t *t
 	}
 	if resp.Decoding.ResponseFormatDropped {
 		t.Fatalf("expected ResponseFormatDropped=false when omitted intentionally, got %+v", resp.Decoding)
+	}
+	// Omitted without asking the server, but not silently: the settled
+	// response says the reply was not schema-constrained.
+	if !strings.Contains(resp.Decoding.ResponseFormatOmitted, "response_format omitted") || resp.Decoding.Clean() {
+		t.Fatalf("expected Decoding to report the omitted response_format, got %+v", resp.Decoding)
 	}
 	var sawToolCall bool
 	for _, block := range resp.Message.Content {
