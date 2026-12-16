@@ -1,0 +1,9 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "serve",
+    "cli"
+  ],
+  "summary": "A request in text-prompt tool mode that offers tools no longer sends `response_format`: a JSON Schema there blocked `<tool_call>` emission and, with `MANVI_EXP_LOCAL_CONSTRAINED_TOOLS`, collided with the `grammar`, so a local `work.review.pr` reviewer with read-only tools paid an HTTP 400/422 retry per step and was falsely reported `response_format_dropped`. Tool-free requests (including the reviewer's JSON repair pass) and native-tool requests still send it, and a genuine server rejection is still reported. The reviewer's final answer on such a step is checked by parsing and the bounded JSON repair pass rather than by the server's schema. The isolated reviewer provider now forwards the text-only tool-history requirement, and the session invariant accepts the deterministic `<tool_call>`/`<tool_response>` lowering of a logged message.",
+  "pr": 561
+}
