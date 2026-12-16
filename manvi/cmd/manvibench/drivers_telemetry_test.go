@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -30,7 +31,11 @@ func TestScopedDriverEnvDeliversOnlyActiveProviderKey(t *testing.T) {
 	t.Setenv("XAI_API_KEY", "xai-test-secret")
 
 	// Explicit provider "anthropic": only ANTHROPIC_API_KEY is delivered.
-	antEnv := envSliceToMap(scopedDriverEnv("anthropic", "claude-sonnet-4-6", nil))
+	antSlice, antNames := scopedDriverEnv("anthropic", "claude-sonnet-4-6", nil)
+	antEnv := envSliceToMap(antSlice)
+	if !slices.Equal(antNames, []string{"ANTHROPIC_API_KEY"}) {
+		t.Fatalf("forwarded names = %v, want [ANTHROPIC_API_KEY]", antNames)
+	}
 	if antEnv["ANTHROPIC_API_KEY"] != "sk-ant-test-secret" {
 		t.Fatalf("ANTHROPIC_API_KEY = %q, want sk-ant-test-secret", antEnv["ANTHROPIC_API_KEY"])
 	}
@@ -41,7 +46,8 @@ func TestScopedDriverEnvDeliversOnlyActiveProviderKey(t *testing.T) {
 	}
 
 	// Model-inferred provider (empty provider, OpenAI model): only OPENAI_API_KEY is delivered.
-	oaiEnv := envSliceToMap(scopedDriverEnv("", "gpt-4o", nil))
+	oaiSlice, _ := scopedDriverEnv("", "gpt-4o", nil)
+	oaiEnv := envSliceToMap(oaiSlice)
 	if oaiEnv["OPENAI_API_KEY"] != "sk-openai-test-secret" {
 		t.Fatalf("OPENAI_API_KEY = %q, want sk-openai-test-secret", oaiEnv["OPENAI_API_KEY"])
 	}
@@ -52,7 +58,11 @@ func TestScopedDriverEnvDeliversOnlyActiveProviderKey(t *testing.T) {
 	}
 
 	// Replay provider withholds every provider API key.
-	replayEnv := envSliceToMap(scopedDriverEnv("replay", "claude-sonnet-4-6", nil))
+	replaySlice, replayNames := scopedDriverEnv("replay", "claude-sonnet-4-6", nil)
+	replayEnv := envSliceToMap(replaySlice)
+	if len(replayNames) != 0 {
+		t.Fatalf("replay forwarded names = %v, want none", replayNames)
+	}
 	for _, withheld := range []string{"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "XAI_API_KEY"} {
 		if got, ok := replayEnv[withheld]; ok {
 			t.Fatalf("key %s leaked into replay env: %q", withheld, got)
@@ -135,6 +145,8 @@ echo '{"type":"turn.end","steps":3,"tool_calls":1,"input_tokens":420,"output_tok
 		NumPredict:    4096,
 		Think:         true,
 		CoreToolsOnly: true,
+
+		ForwardProviderCredentials: true,
 	})
 	if err != nil {
 		t.Fatalf("RunEpisode failed: %v", err)
@@ -421,4 +433,78 @@ func TestDrainManagedSessionCapturesTokensAndSteps(t *testing.T) {
 			t.Fatalf("expected missing flags when stream omits telemetry, got %+v", out)
 		}
 	})
+}
+
+// TestManviCLIDriverWithholdsCredentialsByDefault: without
+// --forward-provider-credentials the manvi-cli child gets childenv.Inherit(),
+// as every other child does, so neither the provider key nor the run's MANVI_*
+// settings reach it. It fails if forwarding were on by default.
+func TestManviCLIDriverWithholdsCredentialsByDefault(t *testing.T) {
+	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-default-secret")
+	t.Setenv("OPENAI_API_KEY", "sk-openai-default-secret")
+
+	tmp := t.TempDir()
+	sandbox := filepath.Join(tmp, "sandbox")
+	if err := os.MkdirAll(sandbox, 0o755); err != nil {
+		t.Fatalf("mkdir sandbox: %v", err)
+	}
+	envCapture := filepath.Join(tmp, "captured_env.txt")
+	fakeManvi := filepath.Join(tmp, "fake-manvi")
+	script := "#!/bin/sh\nenv > \"" + envCapture + "\"\necho done\n"
+	if err := os.WriteFile(fakeManvi, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake manvi: %v", err)
+	}
+	drv := &ManviCLIDriver{Binary: fakeManvi}
+	if _, err := drv.RunEpisode(context.Background(), EpisodeRequest{
+		Task:       Task{Meta: TaskMeta{Name: "smoke"}, Instruction: "Fix the bug."},
+		SandboxDir: sandbox,
+		Provider:   "anthropic",
+		Model:      "claude-sonnet-4-6",
+		Timeout:    15 * time.Second,
+		Effort:     "high",
+	}); err != nil {
+		t.Fatalf("RunEpisode: %v", err)
+	}
+	raw, err := os.ReadFile(envCapture)
+	if err != nil {
+		t.Fatalf("read captured env: %v", err)
+	}
+	got := envSliceToMap(strings.Split(strings.TrimSpace(string(raw)), "\n"))
+	for _, k := range []string{"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "MANVI_MODEL", "MANVI_LLM_PROVIDER_DEFAULT", "MANVI_LLM_EFFORT"} {
+		if v, ok := got[k]; ok {
+			t.Errorf("default run delivered %s=%q to manvi-cli; forwarding must be opt-in", k, v)
+		}
+	}
+}
+
+// TestManviCLIForwardedEnvNamesOnlyTheSelectedProvider: under the flag the
+// names recorded for the stamp are the selected provider's key plus MANVI_*
+// settings, never another provider's key.
+func TestManviCLIForwardedEnvNamesOnlyTheSelectedProvider(t *testing.T) {
+	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-names-secret")
+	t.Setenv("OPENAI_API_KEY", "sk-openai-names-secret")
+	t.Setenv("GEMINI_API_KEY", "gm-names-secret")
+	env, names := manviCLIForwardedEnv(EpisodeRequest{Provider: "openai", Model: "gpt-4o"})
+	if !slices.Contains(names, "OPENAI_API_KEY") {
+		t.Fatalf("names = %v, want OPENAI_API_KEY", names)
+	}
+	for _, n := range names {
+		if n != "OPENAI_API_KEY" && !strings.HasPrefix(n, "MANVI_") {
+			t.Fatalf("names = %v: %s is neither the selected provider's key nor a MANVI_* setting", names, n)
+		}
+	}
+	if !slices.IsSorted(names) {
+		t.Fatalf("names = %v, want sorted", names)
+	}
+	m := envSliceToMap(env)
+	for _, k := range []string{"ANTHROPIC_API_KEY", "GEMINI_API_KEY"} {
+		if _, ok := m[k]; ok {
+			t.Fatalf("%s forwarded on an openai run", k)
+		}
+	}
+	for _, n := range names {
+		if strings.Contains(n, "secret") {
+			t.Fatalf("a value leaked into the names: %v", names)
+		}
+	}
 }

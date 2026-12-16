@@ -1373,8 +1373,8 @@ with open(_schema_path, encoding="utf-8") as _fh:
     _schema_doc = json.load(_fh)
 check("there is one protocol schema file: bench/ carries no copy of it",
       not os.path.exists(os.path.join(HERE, "protocol_schema.json")))
-check("PROTOCOL_KEYS loaded from protocol_schema.json has 25 keys",
-      len(PROTOCOL_KEYS) == 25 and tuple(_schema_doc["protocol_keys"]) == PROTOCOL_KEYS)
+check("PROTOCOL_KEYS loaded from protocol_schema.json has 26 keys",
+      len(PROTOCOL_KEYS) == 26 and tuple(_schema_doc["protocol_keys"]) == PROTOCOL_KEYS)
 check("PROVENANCE_KEYS loaded from protocol_schema.json",
       tuple(_schema_doc["provenance_keys"]) == PROVENANCE_KEYS)
 check("PROTOCOL_SCHEMA_VERSION matches protocol_schema.json",
@@ -1383,7 +1383,28 @@ check("PROTOCOL_SCHEMA_VERSION matches protocol_schema.json",
 _FULL_VER = {k: None for k in PROTOCOL_KEYS}
 _FULL_VER.update(PROTO)
 _FULL_VER["strict_tool_decoding"] = False
+_FULL_VER["provider_credentials_forwarded"] = False
 _FULL_VER["protocol_schema_version"] = PROTOCOL_SCHEMA_VERSION
+
+# provider_credentials_forwarded (manvibench --forward-provider-credentials):
+# a legacy stamp without it reads False; a versioned stamp must carry a bool,
+# and a forwarded arm never pools with a withheld one.
+check("provider_credentials_forwarded is a protocol key; forwarded_env_names is provenance",
+      "provider_credentials_forwarded" in PROTOCOL_KEYS
+      and "forwarded_env_names" in PROVENANCE_KEYS)
+check("forwarded vs withheld manvi-cli arms are protocol drift",
+      "provider_credentials_forwarded" in protocol_drift(
+          _FULL_VER, dict(_FULL_VER, provider_credentials_forwarded=True)))
+_no_fwd = dict(_FULL_VER)
+del _no_fwd["provider_credentials_forwarded"]
+check("a versioned stamp missing provider_credentials_forwarded fails closed",
+      "provider_credentials_forwarded" in protocol_drift(_FULL_VER, _no_fwd))
+check("a versioned stamp with a non-bool provider_credentials_forwarded fails closed",
+      "provider_credentials_forwarded" in protocol_drift(
+          _FULL_VER, dict(_FULL_VER, provider_credentials_forwarded="yes")))
+check("forwarded_env_names differing alone is not protocol drift",
+      protocol_drift(dict(_FULL_VER, forwarded_env_names=["A"]),
+                     dict(_FULL_VER, forwarded_env_names=["B"])) == [])
 
 check("complete versioned stamp agrees with itself",
       protocol_drift(_FULL_VER, dict(_FULL_VER)) == [])

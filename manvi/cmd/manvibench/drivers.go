@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -68,21 +69,25 @@ type EpisodeRequest struct {
 	Timeout            time.Duration
 	AllowUncontained   bool
 	StrictToolDecoding bool
-	Effort             string
-	EffortCeiling      string
-	Seed               *int
-	Temperature        *float64
-	TopP               *float64
-	NumCtx             int
-	NumPredict         int
-	Think              bool
-	BaseURL            string
-	CoreToolsOnly      bool
-	Notes              io.Writer
-	Flags              *flags.Registry
-	ReplayDir          string
-	ProviderOverride   llm.Provider
-	SubAgentOverride   devcouncil.SubAgentRunner
+	// ForwardProviderCredentials (--forward-provider-credentials, default off)
+	// lets the first-party manvi-cli driver receive the selected provider's
+	// API key and the run's MANVI_* settings. Every other driver ignores it.
+	ForwardProviderCredentials bool
+	Effort                     string
+	EffortCeiling              string
+	Seed                       *int
+	Temperature                *float64
+	TopP                       *float64
+	NumCtx                     int
+	NumPredict                 int
+	Think                      bool
+	BaseURL                    string
+	CoreToolsOnly              bool
+	Notes                      io.Writer
+	Flags                      *flags.Registry
+	ReplayDir                  string
+	ProviderOverride           llm.Provider
+	SubAgentOverride           devcouncil.SubAgentRunner
 	// ResolvedLocal is the local endpoint Run resolved and vetted for a
 	// --provider local cell; the in-process driver serves the episode from it.
 	ResolvedLocal resolvedLocalEndpoint
@@ -459,7 +464,12 @@ func (d *ManviCLIDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (Dr
 	}
 	args = append(args, "-p", buildExternalPrompt(req.Task))
 
-	env := scopedDriverEnv(req.Provider, req.Model, manviCLIFlagEnv(req))
+	// Off by default: the child gets childenv.Inherit(), the same withheld
+	// environment every other child process gets.
+	env := childenv.Inherit()
+	if req.ForwardProviderCredentials {
+		env, _ = manviCLIForwardedEnv(req)
+	}
 	res := runSubprocessWithEnv(ctx, bin, args, req.SandboxDir, req.Timeout, env)
 	out := DriverOutcome{
 		WallS:               res.wallS,
@@ -478,6 +488,14 @@ func (d *ManviCLIDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (Dr
 	// Parse optional NDJSON metrics emitted by `manvi run --json`.
 	parseManviJSONEvents(res.stdout, &out)
 	return out, nil
+}
+
+// manviCLIForwardedEnv is the environment the manvi-cli child gets under
+// --forward-provider-credentials, and the names (never values) of the
+// variables restored or set on top of childenv.Inherit(), sorted. The runner
+// stamps those names into the arm's protocol.
+func manviCLIForwardedEnv(req EpisodeRequest) (env []string, names []string) {
+	return scopedDriverEnv(req.Provider, req.Model, manviCLIFlagEnv(req))
 }
 
 // manviCLIFlagEnv forwards provider, model, effort, and sampling flags from
@@ -1142,19 +1160,21 @@ func scopedProviderEnvNames(provider, model string) []string {
 }
 
 // scopedDriverEnv builds the subprocess environment for the `manvi-cli`
-// driver starting from childenv.Inherit() (so unrelated provider credentials
-// stay withheld), selectively restoring only the credential variables for the
-// active provider/model, and applying extra overrides (e.g. MANVI_* flags).
-// Third-party drivers (aider, pi) never get it: they run on childenv.Inherit()
-// alone.
-func scopedDriverEnv(provider, model string, extra []string) []string {
+// driver under --forward-provider-credentials, starting from
+// childenv.Inherit() (so unrelated provider credentials stay withheld),
+// selectively restoring only the credential variables for the active
+// provider/model, and applying extra overrides (e.g. MANVI_* flags). It also
+// returns the sorted names of the variables it restored or set. Third-party
+// drivers (aider, pi) never get it: they run on childenv.Inherit() alone.
+func scopedDriverEnv(provider, model string, extra []string) ([]string, []string) {
 	base := childenv.Inherit()
 	override := make(map[string]string, len(extra)+4)
-	var order []string
+	var order, names []string
 	add := func(k, v string) {
 		key := childenv.Key(k)
 		if _, exists := override[key]; !exists {
 			order = append(order, key)
+			names = append(names, k)
 		}
 		override[key] = k + "=" + v
 	}
@@ -1170,8 +1190,9 @@ func scopedDriverEnv(provider, model string, extra []string) []string {
 		}
 		add(k, v)
 	}
+	slices.Sort(names)
 	if len(override) == 0 {
-		return base
+		return base, names
 	}
 	env := make([]string, 0, len(base)+len(override))
 	for _, entry := range base {
@@ -1184,7 +1205,7 @@ func scopedDriverEnv(provider, model string, extra []string) []string {
 	for _, key := range order {
 		env = append(env, override[key])
 	}
-	return env
+	return env, names
 }
 
 type subprocessResult struct {

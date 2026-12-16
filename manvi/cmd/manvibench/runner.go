@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -74,6 +75,10 @@ type RunnerConfig struct {
 	// AllowUnversionedServer opts out of fail-closed server version attestation
 	// and stamps "local_server_version": "unversioned" (--allow-unversioned-server).
 	AllowUnversionedServer bool
+	// ForwardProviderCredentials (--forward-provider-credentials, default off)
+	// gives the first-party manvi-cli harness the selected provider's API key
+	// and the run's MANVI_* settings. aider and pi never receive them.
+	ForwardProviderCredentials bool
 	// AllowNetworkClone lets --manifest repo tasks clone repo.url
 	// (--allow-network-clone). Off, a run with such a task is refused.
 	AllowNetworkClone bool
@@ -490,6 +495,19 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 
 	multiHarness := len(requested) > 1 || (len(active) == 1 && active[0].name != "manvi")
 
+	// --forward-provider-credentials widens what one child receives, so it is
+	// refused rather than recorded when no arm would apply it.
+	var forwardedNames []string
+	if cfg.ForwardProviderCredentials {
+		if _, ok := activeByName[manviCLIHarness]; !ok {
+			return RunResult{}, fmt.Errorf("--forward-provider-credentials applies only to the %s harness, which this run does not run (harnesses: %s)", manviCLIHarness, strings.Join(activeNames, ","))
+		}
+		_, forwardedNames = manviCLIForwardedEnv(settingsRequest(cfg, providerName, resolvedLocal))
+		if forwardedNames == nil {
+			forwardedNames = []string{}
+		}
+	}
+
 	configMeta := map[string]any{
 		"name":                  cfg.ConfigName,
 		"runner":                "manvibench",
@@ -601,7 +619,7 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 			if multiHarness {
 				harnessConfigMeta["name"] = harnessName
 			}
-			harnessProtocol := stampHarnessVersion(protocol, rd)
+			harnessProtocol := stampCredentialForwarding(stampHarnessVersion(protocol, rd), rd, cfg.ForwardProviderCredentials, forwardedNames)
 
 			payload, transcript, err := runOneEpisodeWithDriver(
 				ctx, cfg, reg, rd.driver, task, round.Rep, epSeed, maxSteps,
@@ -682,7 +700,7 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		hCfg := cloneMap(configMeta)
 		hCfg["name"] = rd.name
 		hCfg["harness"] = rd.name
-		hProtocol := stampHarnessVersion(protocol, rd)
+		hProtocol := stampCredentialForwarding(stampHarnessVersion(protocol, rd), rd, cfg.ForwardProviderCredentials, forwardedNames)
 		hSummary, err := WriteSummary(hDir, modelLabel, hCfg, hProtocol, outcomes)
 		if err != nil {
 			return RunResult{}, fmt.Errorf("write summary for harness %s: %w", rd.name, err)
@@ -845,36 +863,37 @@ func runOneEpisodeWithDriver(
 	}
 
 	driverOut, err := driver.RunEpisode(ctx, EpisodeRequest{
-		Task:               task,
-		Rep:                rep,
-		SandboxDir:         sandboxDir,
-		PrivateTmpDir:      privateTmpDir,
-		BenchRoot:          cfg.BenchRoot,
-		Provider:           providerName,
-		Model:              cfg.Model,
-		MaxSteps:           maxSteps,
-		Timeout:            cfg.Timeout,
-		AllowUncontained:   allowUncontained,
-		StrictToolDecoding: strictToolDecoding,
-		Effort:             cfg.Effort,
-		EffortCeiling:      cfg.EffortCeiling,
-		Seed:               epSeed,
-		Temperature:        cfg.Temperature,
-		TopP:               cfg.TopP,
-		NumCtx:             cfg.NumCtx,
-		NumPredict:         cfg.NumPredict,
-		Think:              cfg.Think,
-		BaseURL:            cfg.BaseURL,
-		CoreToolsOnly:      cfg.CoreToolsOnly,
-		Notes:              cfg.Notes,
-		Flags:              reg,
-		ReplayDir:          cfg.ReplayDir,
-		ProviderOverride:   cfg.ProviderOverride,
-		SubAgentOverride:   cfg.SubAgentOverride,
-		ResolvedLocal:      resolvedLocal,
-		DevMapEnabled:      devmapCfg.Mode == DevMapModeOn,
-		ExtraDenyPaths:     devmapDeny,
-		Gate:               gate,
+		Task:                       task,
+		Rep:                        rep,
+		SandboxDir:                 sandboxDir,
+		PrivateTmpDir:              privateTmpDir,
+		BenchRoot:                  cfg.BenchRoot,
+		Provider:                   providerName,
+		Model:                      cfg.Model,
+		MaxSteps:                   maxSteps,
+		Timeout:                    cfg.Timeout,
+		AllowUncontained:           allowUncontained,
+		StrictToolDecoding:         strictToolDecoding,
+		ForwardProviderCredentials: cfg.ForwardProviderCredentials,
+		Effort:                     cfg.Effort,
+		EffortCeiling:              cfg.EffortCeiling,
+		Seed:                       epSeed,
+		Temperature:                cfg.Temperature,
+		TopP:                       cfg.TopP,
+		NumCtx:                     cfg.NumCtx,
+		NumPredict:                 cfg.NumPredict,
+		Think:                      cfg.Think,
+		BaseURL:                    cfg.BaseURL,
+		CoreToolsOnly:              cfg.CoreToolsOnly,
+		Notes:                      cfg.Notes,
+		Flags:                      reg,
+		ReplayDir:                  cfg.ReplayDir,
+		ProviderOverride:           cfg.ProviderOverride,
+		SubAgentOverride:           cfg.SubAgentOverride,
+		ResolvedLocal:              resolvedLocal,
+		DevMapEnabled:              devmapCfg.Mode == DevMapModeOn,
+		ExtraDenyPaths:             devmapDeny,
+		Gate:                       gate,
 	})
 	if err != nil {
 		return EpisodePayload{}, nil, err
@@ -1110,6 +1129,44 @@ func refuseUnapprovedTaskSources(tasks []Task, allowNetworkClone, allowUncontain
 // episodes record: the shared block plus the harness name and the version its
 // probe reported. The in-process agent's block is returned unchanged, so
 // single-harness cells keep their existing protocol.
+// manviCLIHarness is the first-party CLI harness, the only one
+// --forward-provider-credentials applies to.
+const manviCLIHarness = "manvi-cli"
+
+// stampCredentialForwarding records on the manvi-cli arm whether
+// --forward-provider-credentials was on and the names (never the values) of
+// the variables forwarded. Every other arm keeps the shared block's
+// provider_credentials_forwarded=false and forwarded_env_names=null.
+func stampCredentialForwarding(protocol map[string]any, rd resolvedDriver, on bool, names []string) map[string]any {
+	if !on || rd.name != manviCLIHarness {
+		return protocol
+	}
+	out := cloneMap(protocol)
+	out["provider_credentials_forwarded"] = true
+	out["forwarded_env_names"] = slices.Clone(names)
+	return out
+}
+
+// settingsRequest is the run-level part of an EpisodeRequest: the settings
+// that decide which variables manvi-cli is given, without a task or sandbox.
+func settingsRequest(cfg RunnerConfig, providerName string, resolvedLocal resolvedLocalEndpoint) EpisodeRequest {
+	return EpisodeRequest{
+		Provider:      providerName,
+		Model:         cfg.Model,
+		Effort:        cfg.Effort,
+		EffortCeiling: cfg.EffortCeiling,
+		Seed:          cfg.Seed,
+		Temperature:   cfg.Temperature,
+		TopP:          cfg.TopP,
+		NumCtx:        cfg.NumCtx,
+		NumPredict:    cfg.NumPredict,
+		Think:         cfg.Think,
+		BaseURL:       cfg.BaseURL,
+		CoreToolsOnly: cfg.CoreToolsOnly,
+		ResolvedLocal: resolvedLocal,
+	}
+}
+
 func stampHarnessVersion(protocol map[string]any, rd resolvedDriver) map[string]any {
 	// Constrained tool decoding is applied by the in-process local adapter
 	// alone; an external harness in the same cell (manvi-cli, aider, pi,

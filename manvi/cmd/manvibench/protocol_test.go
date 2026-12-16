@@ -24,8 +24,8 @@ func TestEmbeddedProtocolSchemaLoads(t *testing.T) {
 	if sharedProtocolSchema.ProtocolSchemaVersion < 1 {
 		t.Fatalf("ProtocolSchemaVersion = %d, want >= 1", sharedProtocolSchema.ProtocolSchemaVersion)
 	}
-	if len(sharedProtocolSchema.ProtocolKeys) != 25 {
-		t.Fatalf("len(ProtocolKeys) = %d, want 25", len(sharedProtocolSchema.ProtocolKeys))
+	if len(sharedProtocolSchema.ProtocolKeys) != 26 {
+		t.Fatalf("len(ProtocolKeys) = %d, want 26", len(sharedProtocolSchema.ProtocolKeys))
 	}
 }
 

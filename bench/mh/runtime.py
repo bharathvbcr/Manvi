@@ -361,7 +361,11 @@ def protocol_block(max_steps, max_wall, share_gpu, num_ctx, num_predict,
              "local_base_url": local_base_url,
              "local_base_url_class": base_url_class(local_base_url),
              "local_server_version": local_server_version,
-             "strict_tool_decoding": bool(strict_tool_decoding)}
+             "strict_tool_decoding": bool(strict_tool_decoding),
+             # The Python runner drives the model in-process and hands no
+             # child CLI a provider credential.
+             "provider_credentials_forwarded": False,
+             "forwarded_env_names": None}
     block.update({f"env_{k}": v for k, v in (env or {}).items()})
     return block
 
@@ -385,7 +389,8 @@ def protocol_of(ep):
 # agreed. Two definitions of "protocol", disagreeing. Measured on a real cell:
 # 159 episodes from one host and 1 from another published protocol_variants over
 # two groups for no reason but the hostname.
-from .pool import (PROTOCOL_KEYS as _PROTOCOL_KEYS,
+from .pool import (BOOL_PROTOCOL_KEYS,
+                   PROTOCOL_KEYS as _PROTOCOL_KEYS,
                    PROVENANCE_KEYS,
                    _is_non_ollama_local,
                    _is_versioned_stamp)
@@ -408,10 +413,9 @@ def protocol_identity(stamp):
     if not isinstance(stamp, dict):
         return None
     out = {k: v for k, v in stamp.items() if k not in PROVENANCE_KEYS}
-    if "strict_tool_decoding" in out and (
-        not _is_versioned_stamp(stamp) or isinstance(out["strict_tool_decoding"], bool)
-    ):
-        out["strict_tool_decoding"] = bool(out["strict_tool_decoding"])
+    for k in BOOL_PROTOCOL_KEYS:
+        if k in out and (not _is_versioned_stamp(stamp) or isinstance(out[k], bool)):
+            out[k] = bool(out[k])
     return out
 
 
@@ -435,7 +439,7 @@ def protocol_diff(a, b):
         if k in _PROTOCOL_KEY_SET and ((a_ver and k not in a) or (b_ver and k not in b)):
             diff.append(k)
             continue
-        if k == "strict_tool_decoding":
+        if k in BOOL_PROTOCOL_KEYS:
             va, vb = a.get(k), b.get(k)
             if (a_ver and not isinstance(va, bool)) or (b_ver and not isinstance(vb, bool)):
                 diff.append(k)

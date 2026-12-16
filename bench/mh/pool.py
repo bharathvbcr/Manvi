@@ -50,6 +50,12 @@ def _load_protocol_schema():
 # mh.runtime, and manvibench share a single contract.
 PROTOCOL_SCHEMA_VERSION, PROTOCOL_KEYS, PROVENANCE_KEYS = _load_protocol_schema()
 
+# Protocol keys that are booleans whose absence on a legacy (unversioned) stamp
+# means False: strict_tool_decoding predates nothing that set it, and
+# provider_credentials_forwarded (manvibench --forward-provider-credentials)
+# was never on before the key existed. A versioned stamp must carry a real bool.
+BOOL_PROTOCOL_KEYS = ("strict_tool_decoding", "provider_credentials_forwarded")
+
 # The ablation flags themselves, mirroring harness.Config.FLAGS. A config name
 # is a label; these are what it is supposed to mean. Runtime settings that also
 # ride in the config dict (max_steps, wall_s) are protocol, checked above, and
@@ -121,7 +127,7 @@ def protocol_drift(a, b):
             diff.append(k)
             continue
         va, vb = a.get(k), b.get(k)
-        if k == "strict_tool_decoding":
+        if k in BOOL_PROTOCOL_KEYS:
             if (a_ver and not isinstance(va, bool)) or (b_ver and not isinstance(vb, bool)):
                 diff.append(k)
             elif bool(va) != bool(vb):

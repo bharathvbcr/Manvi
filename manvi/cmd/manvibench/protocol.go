@@ -93,8 +93,10 @@ func ValidateProtocol(protocol map[string]any) error {
 	if len(missing) > 0 {
 		return fmt.Errorf("protocol missing required schema key(s): %s", strings.Join(missing, ", "))
 	}
-	if _, ok := protocol["strict_tool_decoding"].(bool); !ok {
-		return fmt.Errorf("protocol key %q must be bool, got %T", "strict_tool_decoding", protocol["strict_tool_decoding"])
+	for _, k := range []string{"strict_tool_decoding", "provider_credentials_forwarded"} {
+		if _, ok := protocol[k].(bool); !ok {
+			return fmt.Errorf("protocol key %q must be bool, got %T", k, protocol[k])
+		}
 	}
 	return nil
 }
@@ -255,21 +257,25 @@ func buildProtocol(
 		"concurrency":             1,
 		"shell_env":               "scrubbed",
 		"strict_tool_decoding":    strictToolDecoding,
-		"local_runtime":           nil,
-		"local_base_url":          nil,
-		"local_base_url_class":    nil,
-		"local_server_version":    nil,
-		"env_node":                envNode,
-		"env_gpu":                 envGPU,
-		"env_platform":            envPlatform,
-		"env_ollama_version":      envOllamaVersion,
-		"env_api_provider":        envAPIProvider,
-		"env_api_endpoint":        envAPIEndpoint,
-		"external_suite":          externalSuite,
-		"external_suite_version":  externalSuiteVersion,
-		"external_split_id":       externalSplitID,
-		"env_client_node":         clientNode,
-		"containment":             !allowUncontained,
+		// The manvi-cli arm overwrites both under --forward-provider-credentials
+		// (stampCredentialForwarding); everywhere else nothing is forwarded.
+		"provider_credentials_forwarded": false,
+		"forwarded_env_names":            nil,
+		"local_runtime":                  nil,
+		"local_base_url":                 nil,
+		"local_base_url_class":           nil,
+		"local_server_version":           nil,
+		"env_node":                       envNode,
+		"env_gpu":                        envGPU,
+		"env_platform":                   envPlatform,
+		"env_ollama_version":             envOllamaVersion,
+		"env_api_provider":               envAPIProvider,
+		"env_api_endpoint":               envAPIEndpoint,
+		"external_suite":                 externalSuite,
+		"external_suite_version":         externalSuiteVersion,
+		"external_split_id":              externalSplitID,
+		"env_client_node":                clientNode,
+		"containment":                    !allowUncontained,
 	}
 }
 

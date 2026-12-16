@@ -1,5 +1,5 @@
 {
-  "protocol_schema_version": 2,
+  "protocol_schema_version": 3,
   "protocol_keys": [
     "max_steps",
     "max_wall",
@@ -13,6 +13,7 @@
     "concurrency",
     "shell_env",
     "strict_tool_decoding",
+    "provider_credentials_forwarded",
     "local_runtime",
     "local_base_url",
     "local_base_url_class",
@@ -28,6 +29,7 @@
     "external_split_id"
   ],
   "provenance_keys": [
-    "env_client_node"
+    "env_client_node",
+    "forwarded_env_names"
   ]
 }
