@@ -1146,8 +1146,7 @@ func (s *Server) evaluateHostWrite(
 	internal bool,
 	scope *HostScope,
 ) policy.Decision {
-	effectiveScope := s.mergeActiveBundleFileScope(root, scope)
-	task := effectiveScope.task(op)
+	task := scope.task(op)
 	fileGate := policy.FileGate{
 		Root:           root,
 		Subsystems:     s.subsystemsFor(root),
@@ -1157,16 +1156,16 @@ func (s *Server) evaluateHostWrite(
 		// would have hardcoded the rung ON for every host that sends one —
 		// widening what a task authorises, on a plane whose whole purpose is
 		// to report scope faithfully, without any operator asking for it.
-		AllowSameDir: s.allowSameDir,
-		HardRules:    s.hardRules,
+		AllowSameDir:        s.allowSameDir,
+		HardRules:           s.hardRules,
+		OrgForbiddenChanges: s.activeOrgForbiddenChanges(),
 	}
 	d := fileGate.EvaluateFileChange(path, task, op, internal)
 	s.recordDegraded(d.Degraded)
 	if task != nil {
-		// The host declared a task model (or an org policy bundle is active),
-		// so the demotion's own justification — "no task model in the embedding
-		// host" — is no longer true, and applying it anyway is the failure this
-		// guard exists to prevent.
+		// The host declared a task model, so the demotion's own justification —
+		// "no task model in the embedding host" — is no longer true, and
+		// applying it anyway is the failure this guard exists to prevent.
 		//
 		// Before this, a GitPulse write outside planned_files came back
 		// action=allow carrying rule=scope.unplanned and that false reason. The
@@ -1468,7 +1467,12 @@ func (s *Server) checkCommand(raw json.RawMessage) (any, *Error) {
 	// runs it after settle: the demotion is one of the ways a command that the
 	// ladder refused ends up permitted, and a rung placed before it never sees
 	// those.
-	refusal, err := gate.EvaluateRedirectsOpsInRoot(p.Command, p.Root, id, p.Scope != nil,
+	orgForbidden := s.activeOrgForbiddenChanges()
+	refusal, err := gate.EvaluateRedirectsOpsInRootWithOptions(p.Command, p.Root, id,
+		gate.RedirectOptions{
+			ScopeBound:     p.Scope != nil,
+			OrgPolicyBound: len(orgForbidden) > 0,
+		},
 		func(target string, op dc.Operation) (policy.Decision, error) {
 			if p.Root == "" {
 				return policy.Decision{}, errCommandRootMissing
@@ -1477,9 +1481,10 @@ func (s *Server) checkCommand(raw json.RawMessage) (any, *Error) {
 		},
 		func(siblingRoot, target string, op dc.Operation) (policy.Decision, error) {
 			d := policy.FileGate{
-				Root:       siblingRoot,
-				Subsystems: s.subsystemsFor(siblingRoot),
-				HardRules:  s.hardRules,
+				Root:                siblingRoot,
+				Subsystems:          s.subsystemsFor(siblingRoot),
+				HardRules:           s.hardRules,
+				OrgForbiddenChanges: orgForbidden,
 			}.EvaluateFileChange(target, nil, op, false)
 			s.recordDegraded(d.Degraded)
 			if d.Blocked() && d.Severity == policy.Hard {
@@ -1872,37 +1877,12 @@ func (s *Server) getActiveBundle() *appliedPolicyBundle {
 	return b
 }
 
-func (s *Server) mergeActiveBundleFileScope(root string, scope *HostScope) *HostScope {
+func (s *Server) activeOrgForbiddenChanges() []string {
 	bundle := s.getActiveBundle()
 	if bundle == nil || len(bundle.Spec.ForbiddenChanges) == 0 {
-		return scope
+		return nil
 	}
-	if scope != nil {
-		merged := *scope
-		merged.ForbiddenChanges = append([]string(nil), scope.ForbiddenChanges...)
-		for _, pattern := range bundle.Spec.ForbiddenChanges {
-			exists := false
-			for _, cur := range merged.ForbiddenChanges {
-				if cur == pattern {
-					exists = true
-					break
-				}
-			}
-			if !exists {
-				merged.ForbiddenChanges = append(merged.ForbiddenChanges, pattern)
-			}
-		}
-		return &merged
-	}
-	// Synthesize a bundle scope with PlannedFiles: ["**"] so FileGate enforces
-	// all hard rules plus the bundle's ForbiddenChanges without falsely blocking
-	// unrelated repository files as scope.unplanned.
-	return &HostScope{
-		TaskID:           "bundle:" + strings.TrimSpace(bundle.Spec.ID),
-		PlannedFiles:     []string{"**"},
-		ForbiddenChanges: append([]string(nil), bundle.Spec.ForbiddenChanges...),
-		Worktree:         root,
-	}
+	return append([]string(nil), bundle.Spec.ForbiddenChanges...)
 }
 
 func hasControlChar(s string) bool {

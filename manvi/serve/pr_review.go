@@ -1117,6 +1117,17 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		critSum := sha256.Sum256([]byte("pr-review:" + params.BaseSHA + ".." + params.HeadSHA))
 		criterionSHA256 = hex.EncodeToString(critSum[:])
 	}
+	recordVerdict := dc.VerdictPassed
+	if completedCount < dc.MinIndependentReviewers || isoProbe != dc.IsolationPassed {
+		recordVerdict = dc.VerdictFailed
+	} else {
+		for _, f := range recordFindings {
+			if f.Severity == dc.SeverityBlocker && f.Resolution == dc.ResolutionOpen {
+				recordVerdict = dc.VerdictFailed
+				break
+			}
+		}
+	}
 	record := dc.ReviewRecord{
 		Schema:                dc.ReviewRecordSchema,
 		TaskID:                taskID,
@@ -1129,6 +1140,7 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 			Probe:  isoProbe,
 			Detail: isoDetail,
 		},
+		Verdict:   recordVerdict,
 		Reviewers: reviewerRuns,
 		Findings:  recordFindings,
 	}
