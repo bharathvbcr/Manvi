@@ -413,6 +413,20 @@ var commands = []CommandSpec{
 		Prepare: PrepareAlways,
 	},
 	{
+		Name: "review",
+		UsageLines: []string{
+			"  manvi review --base SHA [--head SHA] [--json]  Run unified PR review agent over a commit range",
+		},
+		DocRows: []CommandDocRow{
+			{
+				Title:       "Pull Request Review",
+				Syntax:      "`manvi review --base SHA [--head SHA] [--checkout PATH] [--json] [--allow-egress]`",
+				Description: "Run the unified read-only Manvi PR review agent over a git commit range using isolated persona sessions, `dc-redact` egress scrubbing, `dcverify` diff+rigor+coverage gates, opt-in OS-contained affected tests and required checks, and optional `dcstore` lease + signed `dc.ReviewRecord` persistence. Strictly read-only on the reviewed checkout (never mutates `.devcouncil` or `.gitignore`). Non-local providers require explicit `egress_consent` via `--allow-egress`. Exits `0` on `no_concerns_found`, `10` on `changes_required`, `11` on `needs_review` / unrun checks, and `1` on invocation or runtime error.",
+			},
+		},
+		Prepare: PrepareNever,
+	},
+	{
 		Name: "reflect",
 		UsageLines: []string{
 			"  manvi reflect " + FormatFlagsSyntax(ReflectFlags, false),

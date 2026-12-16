@@ -346,13 +346,24 @@ func TestPRReviewMalformedJSONTriggersOneShotRepairRetry(t *testing.T) {
 			return isolationRecord{reviewer: reviewer, req: req, reply: reply}
 		}
 
+		group := func(recs []isolationRecord) [][]isolationRecord {
+			out := make([][]isolationRecord, len(personas))
+			for _, r := range recs {
+				for i, p := range personas {
+					if r.reviewer == p.ID {
+						out[i] = append(out[i], r)
+					}
+				}
+			}
+			return out
+		}
 		held := map[string][]isolationRecord{
 			"one repair":       {rec("a", review, replyA), rec("b", review, "{}"), rec("a", repairA, "{}")},
 			"a repair each":    {rec("a", review, replyA), rec("b", review, replyB), rec("a", repairA, "{}"), rec("b", repairB, "{}")},
 			"truncated repair": {rec("a", review, replyA), rec("b", review, "{}"), rec("a", prReviewJSONRepairRequest(a, review, replyA[:3], 0), "{}")},
 		}
 		for name, recs := range held {
-			if ok, why := isolationHeld(recs, personas); !ok {
+			if ok, why := isolationHeld(group(recs), personas, []string{"s1", "s2"}, 1); !ok {
 				t.Errorf("%s: isolation should hold: %s", name, why)
 			}
 		}
@@ -368,7 +379,7 @@ func TestPRReviewMalformedJSONTriggersOneShotRepairRetry(t *testing.T) {
 			"second review, not a repair":     {rec("a", review, replyA), rec("b", review, "{}"), rec("a", notRepair, "{}")},
 		}
 		for name, recs := range broken {
-			if ok, _ := isolationHeld(recs, personas); ok {
+			if ok, _ := isolationHeld(group(recs), personas, []string{"s1", "s2"}, 1); ok {
 				t.Errorf("%s: isolation reported held", name)
 			}
 		}

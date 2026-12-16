@@ -208,9 +208,10 @@ func TestPRReviewWithConfiguredLocalLoopbackProvider(t *testing.T) {
 
 	// Unbudgeted requests are still rejected even on a local provider.
 	zeroParams, _ := json.Marshal(PRReviewParams{
-		CheckoutPath: repo,
-		BaseSHA:      baseSHA,
-		HeadSHA:      head1SHA,
+		EgressConsent: &PRReviewEgressConsent{Approved: true},
+		CheckoutPath:  repo,
+		BaseSHA:       baseSHA,
+		HeadSHA:       head1SHA,
 		BudgetEnvelope: PRReviewBudgetEnvelope{
 			MaxSpendNanoUSD: 0,
 		},
@@ -220,9 +221,10 @@ func TestPRReviewWithConfiguredLocalLoopbackProvider(t *testing.T) {
 	}
 
 	params, _ := json.Marshal(PRReviewParams{
-		CheckoutPath: repo,
-		BaseSHA:      baseSHA,
-		HeadSHA:      head1SHA,
+		EgressConsent: &PRReviewEgressConsent{Approved: true},
+		CheckoutPath:  repo,
+		BaseSHA:       baseSHA,
+		HeadSHA:       head1SHA,
 		BudgetEnvelope: PRReviewBudgetEnvelope{
 			MaxSpendNanoUSD: 100_000_000,
 		},

@@ -97,6 +97,9 @@ var cliCommandHandlers = map[string]func(env *dispatchEnv, cmdName string, args 
 	"run": func(env *dispatchEnv, _ string, args []string) error {
 		return runHeadless(env.out, env.notes, env.reg, args)
 	},
+	"review": func(env *dispatchEnv, _ string, args []string) error {
+		return reviewCommand(context.Background(), env.out, env.notes, env.reg, args)
+	},
 	"tui": func(env *dispatchEnv, _ string, args []string) error {
 		return runTUI(env.reg, args)
 	},

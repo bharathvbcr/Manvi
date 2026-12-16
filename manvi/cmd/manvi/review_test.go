@@ -1,0 +1,222 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	json "encoding/json/v2"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
+	"github.com/bharathvbcr/Manvi/manvi/childenv"
+	"github.com/bharathvbcr/Manvi/manvi/internal/clidocs"
+	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/serve"
+	"github.com/bharathvbcr/Manvi/manvi/session"
+)
+
+func TestReviewCommandRegisteredAndHelp(t *testing.T) {
+	if _, ok := cliCommandHandlers["review"]; !ok {
+		t.Fatal("review is not registered in cliCommandHandlers")
+	}
+	var spec *clidocs.CommandSpec
+	for _, c := range clidocs.Commands() {
+		if c.Name == "review" {
+			cp := c
+			spec = &cp
+			break
+		}
+	}
+	if spec == nil {
+		t.Fatal("review is not declared in clidocs.Commands()")
+	}
+	if spec.Prepare != clidocs.PrepareNever {
+		t.Fatalf("review Prepare = %v, want PrepareNever (must stay read-only on checkout)", spec.Prepare)
+	}
+
+	var out, notes bytes.Buffer
+	if err := reviewCommandWithModule(context.Background(), &out, &notes, nil, []string{"--help"}, nil); err != nil {
+		t.Fatalf("review --help returned error: %v", err)
+	}
+	if !strings.Contains(out.String(), "manvi review") || !strings.Contains(out.String(), "--allow-egress") {
+		t.Fatalf("unexpected help output:\n%s", out.String())
+	}
+}
+
+func TestReviewCommandRequiresExplicitEgressConsentForNonLocalProvider(t *testing.T) {
+	repoDir, base, head := initReviewTestRepo(t)
+	mod := &serve.PRReviewModule{
+		Deps: serve.PRReviewDeps{
+			NewProvider: func(context.Context) (llm.Provider, string, error) {
+				return &fakeReviewCLIProvider{reply: `{"summary":"ok","findings":[]}`}, "fake-model", nil
+			},
+			NewSessionLog: newSessionLog,
+			SessionStore:  session.NewStore(t.TempDir()),
+		},
+	}
+	var out, notes bytes.Buffer
+	err := reviewCommandWithModule(context.Background(), &out, &notes, nil, []string{
+		"--checkout", repoDir,
+		"--base", base,
+		"--head", head,
+	}, mod)
+	if err == nil {
+		t.Fatal("expected error without --allow-egress for non-local provider")
+	}
+	if !strings.Contains(err.Error(), "egress_consent") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := statusFor(err, &notes); got != 1 {
+		t.Fatalf("statusFor(consent error) = %d, want 1", got)
+	}
+}
+
+func TestReviewCommandArgumentParsingAndSpendValidation(t *testing.T) {
+	args, err := splitCheckArgs(`go test -run "TestFoo Bar" ./...`)
+	if err != nil {
+		t.Fatalf("splitCheckArgs: %v", err)
+	}
+	want := []string{"go", "test", "-run", "TestFoo Bar", "./..."}
+	if !slices.Equal(args, want) {
+		t.Fatalf("splitCheckArgs = %q, want %q", args, want)
+	}
+	if _, err := splitCheckArgs(`go test "unterminated`); err == nil {
+		t.Fatal("expected error for unterminated quote")
+	}
+
+	var out, notes bytes.Buffer
+	if err := reviewCommandWithModule(context.Background(), &out, &notes, nil, []string{"--max-spend-usd=0"}, nil); err == nil || !strings.Contains(err.Error(), "--max-spend-usd") {
+		t.Fatalf("expected error for --max-spend-usd=0, got %v", err)
+	}
+	if err := reviewCommandWithModule(context.Background(), &out, &notes, nil, []string{"--max-spend-nano-usd=-1"}, nil); err == nil || !strings.Contains(err.Error(), "--max-spend-nano-usd") {
+		t.Fatalf("expected error for --max-spend-nano-usd=-1, got %v", err)
+	}
+
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	sessDir := reviewSessionsDir()
+	if !filepath.IsAbs(sessDir) || !strings.HasSuffix(sessDir, filepath.Join("manvi", "review-sessions")) {
+		t.Fatalf("reviewSessionsDir() = %q, want absolute state path ending in manvi/review-sessions", sessDir)
+	}
+}
+
+type staticLLMStream struct {
+	resp llm.Response
+}
+
+func (s *staticLLMStream) Next() (llm.Chunk, error)        { return llm.Chunk{}, io.EOF }
+func (s *staticLLMStream) Response() (llm.Response, error) { return s.resp, nil }
+func (s *staticLLMStream) Close() error                    { return nil }
+
+type fakeReviewCLIProvider struct {
+	reply string
+}
+
+func (f *fakeReviewCLIProvider) Name() string { return "anthropic" }
+
+func (f *fakeReviewCLIProvider) Capability(string) (llm.Capability, bool) {
+	return llm.Capability{ContextWindow: 128000, MaxOutputTokens: 8192}, true
+}
+
+func (f *fakeReviewCLIProvider) Stream(_ context.Context, _ llm.Request) (llm.Stream, error) {
+	return &staticLLMStream{
+		resp: llm.Response{
+			Message: llm.Message{
+				Role:    llm.RoleAssistant,
+				Content: []llm.ContentBlock{llm.TextBlock{Text: f.reply}},
+			},
+			StopReason: llm.StopEndTurn,
+			Usage:      llm.Usage{InputTokens: 100, OutputTokens: 40},
+		},
+	}, nil
+}
+
+func initReviewTestRepo(t *testing.T) (dir, base, head string) {
+	t.Helper()
+	dir = t.TempDir()
+	git := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		cmd.Env = append(childenv.Git(),
+			"GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	git("init", "-q")
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\n\nfunc Foo() int { return 1 }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	git("add", "main.go")
+	git("commit", "-qm", "base")
+	base = git("rev-parse", "HEAD")
+
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\n\nfunc Foo() int { return 2 }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	git("commit", "-qam", "head")
+	head = git("rev-parse", "HEAD")
+	return dir, base, head
+}
+
+func TestReviewCommandEndToEndAndExitCodes(t *testing.T) {
+	repoDir, base, head := initReviewTestRepo(t)
+	sessStore := session.NewStore(t.TempDir())
+
+	t.Run("json_needs_review_when_verifier_absent", func(t *testing.T) {
+		mod := &serve.PRReviewModule{
+			Deps: serve.PRReviewDeps{
+				NewProvider: func(context.Context) (llm.Provider, string, error) {
+					return &fakeReviewCLIProvider{
+						reply: `{"summary":"Looks clean.","findings":[]}`,
+					}, "fake-model", nil
+				},
+				AllowBuiltinRedaction: true,
+				NewSessionLog:         newSessionLog,
+				SessionStore:          sessStore,
+			},
+		}
+		var out, notes bytes.Buffer
+		err := reviewCommandWithModule(context.Background(), &out, &notes, nil, []string{
+			"--checkout", repoDir,
+			"--base", base,
+			"--head", head,
+			"--allow-egress",
+			"--json",
+		}, mod)
+		if got := statusFor(err, &notes); got != 11 {
+			t.Fatalf("statusFor = %d (err=%v), want 11 (needs_review when verifier not run)", got, err)
+		}
+		var res serve.PRReviewResult
+		if decErr := json.Unmarshal(out.Bytes(), &res); decErr != nil {
+			t.Fatalf("decode JSON output: %v\nraw:\n%s", decErr, out.String())
+		}
+		if res.Verdict == nil || res.Verdict.Recommendation != serve.PRVerdictNeedsReview {
+			t.Fatalf("verdict = %+v, want needs_review", res.Verdict)
+		}
+		if len(res.SessionIDs) < dc.MinIndependentReviewers {
+			t.Fatalf("session_ids = %v, want at least %d", res.SessionIDs, dc.MinIndependentReviewers)
+		}
+	})
+
+	t.Run("exit_code_mapping", func(t *testing.T) {
+		var notes bytes.Buffer
+		if got := statusFor(reviewExitError(serve.PRReviewResult{Verdict: &serve.PRReviewVerdict{Recommendation: serve.PRVerdictNoConcerns}}), &notes); got != 0 {
+			t.Fatalf("no_concerns_found exit = %d, want 0", got)
+		}
+		if got := statusFor(reviewExitError(serve.PRReviewResult{Verdict: &serve.PRReviewVerdict{Recommendation: serve.PRVerdictChangesRequired}}), &notes); got != 10 {
+			t.Fatalf("changes_required exit = %d, want 10", got)
+		}
+		if got := statusFor(reviewExitError(serve.PRReviewResult{Verdict: &serve.PRReviewVerdict{Recommendation: serve.PRVerdictNeedsReview}}), &notes); got != 11 {
+			t.Fatalf("needs_review exit = %d, want 11", got)
+		}
+	})
+}

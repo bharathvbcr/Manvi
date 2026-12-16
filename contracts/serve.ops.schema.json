@@ -4001,6 +4001,11 @@
           "type": "string",
           "required": true
         },
+        "coverage_path": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
         "criterion_sha256": {
           "type": "string",
           "required": false,
@@ -4146,6 +4151,41 @@
           "required": false,
           "omitempty": true
         },
+        "required_checks": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "object",
+            "required": false,
+            "fields": {
+              "command": {
+                "type": "array",
+                "required": true,
+                "nullable": true,
+                "items": {
+                  "type": "string",
+                  "required": false
+                }
+              },
+              "name": {
+                "type": "string",
+                "required": true
+              },
+              "timeout_sec": {
+                "type": "integer",
+                "required": false,
+                "omitempty": true
+              },
+              "work_dir": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              }
+            }
+          }
+        },
         "rubric": {
           "type": "object",
           "required": false,
@@ -4161,6 +4201,12 @@
               "required": true
             }
           }
+        },
+        "run_affected_tests": {
+          "type": "boolean",
+          "required": false,
+          "omitempty": true,
+          "nullable": true
         },
         "sarif_inputs": {
           "type": "array",
@@ -4549,6 +4595,37 @@
             }
           }
         },
+        "coverage": {
+          "type": "object",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "fields": {
+            "coverage_path": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "measured": {
+              "type": "boolean",
+              "required": true
+            },
+            "skipped_reason": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "status": {
+              "type": "string",
+              "required": true,
+              "enum": [
+                "passed",
+                "failed",
+                "not_run"
+              ]
+            }
+          }
+        },
         "degraded": {
           "type": "array",
           "required": false,
@@ -4918,6 +4995,11 @@
               "omitempty": true
             }
           }
+        },
+        "lease_id": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
         },
         "ok": {
           "type": "boolean",
@@ -5751,8 +5833,23 @@
           "required": false,
           "omitempty": true
         },
+        "session_ids": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        },
         "signing_public_key": {
           "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "store_review_id": {
+          "type": "integer",
           "required": false,
           "omitempty": true
         },
@@ -5793,6 +5890,73 @@
                 "needs_review",
                 "changes_required"
               ]
+            }
+          }
+        },
+        "verification": {
+          "type": "object",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "fields": {
+            "checks": {
+              "type": "array",
+              "required": true,
+              "nullable": true,
+              "items": {
+                "type": "object",
+                "required": false,
+                "fields": {
+                  "duration_ms": {
+                    "type": "integer",
+                    "required": false,
+                    "omitempty": true
+                  },
+                  "kind": {
+                    "type": "string",
+                    "required": true,
+                    "enum": [
+                      "coverage",
+                      "affected_tests",
+                      "required_check",
+                      "tool"
+                    ]
+                  },
+                  "name": {
+                    "type": "string",
+                    "required": true
+                  },
+                  "output_excerpt": {
+                    "type": "string",
+                    "required": false,
+                    "omitempty": true
+                  },
+                  "reason": {
+                    "type": "string",
+                    "required": false,
+                    "omitempty": true
+                  },
+                  "status": {
+                    "type": "string",
+                    "required": true,
+                    "enum": [
+                      "passed",
+                      "failed",
+                      "not_run"
+                    ]
+                  },
+                  "targets": {
+                    "type": "array",
+                    "required": false,
+                    "omitempty": true,
+                    "nullable": true,
+                    "items": {
+                      "type": "string",
+                      "required": false
+                    }
+                  }
+                }
+              }
             }
           }
         }

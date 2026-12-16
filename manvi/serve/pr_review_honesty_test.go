@@ -137,23 +137,114 @@ func TestPRReviewAutoFixWithoutAVerifierIsNotVerified(t *testing.T) {
 // earlier, so it could not fail. It now checks what reached the provider.
 func TestPRReviewIsolationProbeJudgesWhatReachedTheProvider(t *testing.T) {
 	personas := []PRReviewPersona{{ID: "a", Persona: "a"}, {ID: "b", Persona: "b"}}
-	clean := []isolationRecord{
-		{reviewer: "a", req: llm.Request{Messages: make([]llm.Message, 1), NoToolCalls: true}},
-		{reviewer: "b", req: llm.Request{Messages: make([]llm.Message, 1), NoToolCalls: true}},
+	u1 := llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "review diff"}}}
+	a1 := llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock{Text: "calling grep"}}}
+	u2 := llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "grep result"}}}
+	clean := [][]isolationRecord{
+		{
+			{reviewer: "a", req: llm.Request{System: "persona-0", Messages: []llm.Message{u1}, Tools: []llm.ToolSchema{{Name: toolReviewGrep}}}},
+			{reviewer: "a", req: llm.Request{System: "persona-0", Messages: []llm.Message{u1, a1, u2}, Tools: []llm.ToolSchema{{Name: toolReviewGrep}}}, reply: `{"summary":"bad`},
+			{reviewer: "a", req: llm.Request{System: prReviewRepairSystem, Messages: []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: prReviewRepairHeader(personas[0]) + `{"summary":"bad`}}}}, NoToolCalls: true}},
+		},
+		{
+			{reviewer: "b", req: llm.Request{System: "persona-1", Messages: []llm.Message{u1}, Tools: []llm.ToolSchema{{Name: toolReviewDevmapOutline}}}},
+		},
 	}
-	if ok, why := isolationHeld(clean, personas); !ok {
+	if ok, why := isolationHeld(clean, personas, []string{"sess-1", "sess-2"}, 2); !ok {
 		t.Fatalf("clean requests failed isolation: %s", why)
 	}
-	cases := map[string][]isolationRecord{
-		"shared history":   {clean[0], {reviewer: "b", req: llm.Request{Messages: make([]llm.Message, 3), NoToolCalls: true}}},
-		"tools offered":    {clean[0], {reviewer: "b", req: llm.Request{Messages: make([]llm.Message, 1), Tools: make([]llm.ToolSchema, 1), NoToolCalls: true}}},
-		"tool calls on":    {clean[0], {reviewer: "b", req: llm.Request{Messages: make([]llm.Message, 1)}}},
-		"call missing":     {clean[0]},
-		"unattributed":     {clean[0], {req: llm.Request{Messages: make([]llm.Message, 1), NoToolCalls: true}}},
-		"unknown reviewer": {clean[0], {reviewer: "c", req: llm.Request{Messages: make([]llm.Message, 1), NoToolCalls: true}}},
+	cases := map[string]struct {
+		reqs     [][]isolationRecord
+		sessions []string
+		maxSteps int
+	}{
+		"non-user first message": {
+			reqs:     [][]isolationRecord{clean[0], {{reviewer: "b", req: llm.Request{System: "persona-1", Messages: []llm.Message{{Role: llm.RoleAssistant}}}}}},
+			sessions: []string{"s1", "s2"},
+			maxSteps: 2,
+		},
+		"pre-seeded multi-message start": {
+			reqs:     [][]isolationRecord{clean[0], {{reviewer: "b", req: llm.Request{System: "persona-1", Messages: []llm.Message{u1, a1}}}}},
+			sessions: []string{"s1", "s2"},
+			maxSteps: 2,
+		},
+		"write tool offered": {
+			reqs:     [][]isolationRecord{clean[0], {{reviewer: "b", req: llm.Request{System: "persona-1", Messages: []llm.Message{u1}, Tools: []llm.ToolSchema{{Name: "write_file"}}}}}},
+			sessions: []string{"s1", "s2"},
+			maxSteps: 2,
+		},
+		"shared session log": {
+			reqs:     clean,
+			sessions: []string{"s1", "s1"},
+			maxSteps: 2,
+		},
+		"empty session id": {
+			reqs:     clean,
+			sessions: []string{"s1", ""},
+			maxSteps: 2,
+		},
+		"reviewer made zero calls": {
+			reqs:     [][]isolationRecord{clean[0], nil},
+			sessions: []string{"s1", "s2"},
+			maxSteps: 2,
+		},
+		"exceeded maxSteps": {
+			reqs:     clean,
+			sessions: []string{"s1", "s2"},
+			maxSteps: 1,
+		},
+		"system prompt mutated mid-loop": {
+			reqs: [][]isolationRecord{
+				{
+					{reviewer: "a", req: llm.Request{System: "persona-0", Messages: []llm.Message{u1}}},
+					{reviewer: "a", req: llm.Request{System: "persona-1", Messages: []llm.Message{u1, a1, u2}}},
+				},
+				clean[1],
+			},
+			sessions: []string{"s1", "s2"},
+			maxSteps: 2,
+		},
+		"non-monotonic history": {
+			reqs: [][]isolationRecord{
+				{
+					{reviewer: "a", req: llm.Request{System: "persona-0", Messages: []llm.Message{u1}}},
+					{reviewer: "a", req: llm.Request{System: "persona-0", Messages: []llm.Message{u1}}},
+				},
+				clean[1],
+			},
+			sessions: []string{"s1", "s2"},
+			maxSteps: 2,
+		},
+		"wrong reviewer attribution": {
+			reqs:     [][]isolationRecord{clean[0], {{reviewer: "c", req: llm.Request{System: "persona-1", Messages: []llm.Message{u1}}}}},
+			sessions: []string{"s1", "s2"},
+			maxSteps: 2,
+		},
+		"repair carries foreign text": {
+			reqs: [][]isolationRecord{
+				{
+					{reviewer: "a", req: llm.Request{System: "persona-0", Messages: []llm.Message{u1}}, reply: `{"summary":"own`},
+					{reviewer: "a", req: llm.Request{System: prReviewRepairSystem, Messages: []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: prReviewRepairHeader(personas[0]) + `other reviewer reply`}}}}, NoToolCalls: true}},
+				},
+				clean[1],
+			},
+			sessions: []string{"s1", "s2"},
+			maxSteps: 2,
+		},
+		"repair allows tools": {
+			reqs: [][]isolationRecord{
+				{
+					{reviewer: "a", req: llm.Request{System: "persona-0", Messages: []llm.Message{u1}}, reply: `{"summary":"own`},
+					{reviewer: "a", req: llm.Request{System: prReviewRepairSystem, Messages: []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: prReviewRepairHeader(personas[0]) + `{"summary":"own`}}}}, NoToolCalls: false}},
+				},
+				clean[1],
+			},
+			sessions: []string{"s1", "s2"},
+			maxSteps: 2,
+		},
 	}
-	for name, recs := range cases {
-		if ok, _ := isolationHeld(recs, personas); ok {
+	for name, tc := range cases {
+		if ok, _ := isolationHeld(tc.reqs, personas, tc.sessions, tc.maxSteps); ok {
 			t.Errorf("%s: isolation reported held", name)
 		}
 	}
