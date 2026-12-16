@@ -363,9 +363,18 @@ func materializeGitRepo(ctx context.Context, taskName string, repo *RepoSpec, de
 	return nil
 }
 
+// gitHardened prefixes args with the same pins serve/git.go uses for every git
+// it starts: core.hooksPath at the null device, so no hook a task repository
+// tracks (.husky, .githooks) or a user config names can run, and
+// core.fsmonitor=false, so no configured fsmonitor command runs either. The
+// runner drives git inside cloned third-party task repositories.
+func gitHardened(args []string) []string {
+	return append([]string{"--no-pager", "-c", "core.hooksPath=" + os.DevNull, "-c", "core.fsmonitor=false"}, args...)
+}
+
 // gitOutput runs git like runGit and returns its trimmed stdout.
 func gitOutput(ctx context.Context, dir string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, "git", args...) //nolint:gosec // fixed git subcommands; no operator input in args
+	cmd := exec.CommandContext(ctx, "git", gitHardened(args)...) //nolint:gosec // fixed git subcommands; no operator input in args
 	if dir != "" {
 		cmd.Dir = dir
 	}
@@ -383,7 +392,7 @@ func gitOutput(ctx context.Context, dir string, args ...string) (string, error) 
 }
 
 func runGit(ctx context.Context, dir string, args ...string) error {
-	cmd := exec.CommandContext(ctx, "git", args...) //nolint:gosec // git args are validated and use -- separator
+	cmd := exec.CommandContext(ctx, "git", gitHardened(args)...) //nolint:gosec // git args are validated and use -- separator
 	if dir != "" {
 		cmd.Dir = dir
 	}
