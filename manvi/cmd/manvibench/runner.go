@@ -68,6 +68,12 @@ type RunnerConfig struct {
 	// AllowRemoteBaseURL lets a --provider local run target a server that is
 	// not on loopback (--allow-remote-base-url). Off, such a run is refused.
 	AllowRemoteBaseURL bool
+	// LocalServerVersion records an operator-supplied server version when the
+	// local runtime exposes no HTTP version endpoint (--local-server-version).
+	LocalServerVersion string
+	// AllowUnversionedServer opts out of fail-closed server version attestation
+	// and stamps "local_server_version": "unversioned" (--allow-unversioned-server).
+	AllowUnversionedServer bool
 	// AllowNetworkClone lets --manifest repo tasks clone repo.url
 	// (--allow-network-clone). Off, a run with such a task is refused.
 	AllowNetworkClone bool
@@ -433,6 +439,17 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		if serverVersion != "" {
 			resolvedLocal.Version = serverVersion
 		}
+		attestedVersion, err := resolveLocalServerVersion(
+			resolvedLocal.Runtime,
+			resolvedLocal.BaseURL,
+			resolvedLocal.Version,
+			cfg.LocalServerVersion,
+			cfg.AllowUnversionedServer,
+		)
+		if err != nil {
+			return RunResult{}, err
+		}
+		resolvedLocal.Version = attestedVersion
 		releaseLease, err = AcquireRunnerLease(cfg.ResultsDir, cfg.Model)
 		if err != nil {
 			return RunResult{}, err
@@ -486,7 +503,7 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		"post_turn_max_bounces": effectiveMaxBounces,
 	}
 	strictToolDecoding := appliedStrictToolDecoding(cfg, providerName, resolvedLocal.Runtime)
-	protocol := buildProtocol(ctx, cfg, reg, providerName, maxSteps, allowUncontained, strictToolDecoding, extProv)
+	protocol := buildProtocol(ctx, cfg, reg, providerName, maxSteps, allowUncontained, strictToolDecoding, extProv, resolvedLocal)
 	protocol["schedule_mode"] = scheduleMode
 	protocol["schedule_seed"] = cfg.ScheduleSeed
 	protocol["end_of_turn_check"] = gateActive
@@ -1263,6 +1280,12 @@ func refuseUnappliedProtocolFlags(cfg RunnerConfig, providerName string) error {
 		}
 		if cfg.StrictToolDecoding {
 			unapplied = append(unapplied, "--strict-tool-decoding")
+		}
+		if strings.TrimSpace(cfg.LocalServerVersion) != "" {
+			unapplied = append(unapplied, "--local-server-version")
+		}
+		if cfg.AllowUnversionedServer {
+			unapplied = append(unapplied, "--allow-unversioned-server")
 		}
 		if len(unapplied) > 0 {
 			return fmt.Errorf("%s apply only to --provider %s; provider %q would not receive them, so recording them in the run's protocol would mislabel it",

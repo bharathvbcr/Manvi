@@ -24,8 +24,8 @@ func TestEmbeddedProtocolSchemaLoads(t *testing.T) {
 	if sharedProtocolSchema.ProtocolSchemaVersion < 1 {
 		t.Fatalf("ProtocolSchemaVersion = %d, want >= 1", sharedProtocolSchema.ProtocolSchemaVersion)
 	}
-	if len(sharedProtocolSchema.ProtocolKeys) != 24 {
-		t.Fatalf("len(ProtocolKeys) = %d, want 24", len(sharedProtocolSchema.ProtocolKeys))
+	if len(sharedProtocolSchema.ProtocolKeys) != 25 {
+		t.Fatalf("len(ProtocolKeys) = %d, want 25", len(sharedProtocolSchema.ProtocolKeys))
 	}
 }
 
@@ -39,6 +39,7 @@ func TestWriteEpisodeAndWriteSummaryRefuseIncompleteProtocol(t *testing.T) {
 		true,
 		false,
 		ExternalSuiteProvenance{},
+		resolvedLocalEndpoint{},
 	)
 	if err := ValidateProtocol(validProto); err != nil {
 		t.Fatalf("ValidateProtocol(validProto): %v", err)
@@ -134,6 +135,8 @@ func TestStrictToolDecodingFlagAndEnvVarBlockPooling(t *testing.T) {
 			Timeout:            1 * time.Minute,
 			BaseURL:            srv.URL + "/v1",
 			StrictToolDecoding: strictFlag,
+			// llama.cpp serves no version endpoint; attest one.
+			LocalServerVersion: "b6000-test",
 			AllowUncontained:   !hasLiveOSBackend(),
 			Out:                &outBuf,
 			Notes:              &notesBuf,

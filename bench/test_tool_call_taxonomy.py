@@ -259,6 +259,7 @@ with tempfile.TemporaryDirectory() as tmp:
 
     saved = (runner.RESULTS, runner.WORK, runner.Client, runner.Harness,
              runner.load_tasks, runner.ensure_sole_tenant, runner.require_containment,
+             runner.resolve_local_endpoint,
              sys.argv, os.environ.get(toolmod.UNCONTAINED_ENV))
     try:
         runner.RESULTS = tmp
@@ -268,6 +269,7 @@ with tempfile.TemporaryDirectory() as tmp:
         runner.load_tasks = lambda names=None: [_StubTask()]
         runner.ensure_sole_tenant = lambda *a, **kw: []
         runner.require_containment = lambda: "off"
+        runner.resolve_local_endpoint = lambda *a, **kw: ("ollama", "http://127.0.0.1:11434", "0.32.13")
         sys.argv = ["run.py", "--model", "m", "--tag", "strict-e2e",
                     "--tasks", "alpha", "--strict-tool-decoding"]
         buf = io.StringIO()
@@ -276,6 +278,7 @@ with tempfile.TemporaryDirectory() as tmp:
     finally:
         (runner.RESULTS, runner.WORK, runner.Client, runner.Harness,
          runner.load_tasks, runner.ensure_sole_tenant, runner.require_containment,
+         runner.resolve_local_endpoint,
          sys.argv, prev_unc) = saved
         if prev_unc is None:
             os.environ.pop(toolmod.UNCONTAINED_ENV, None)

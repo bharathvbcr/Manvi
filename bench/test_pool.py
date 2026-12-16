@@ -1373,8 +1373,8 @@ with open(_schema_path, encoding="utf-8") as _fh:
     _schema_doc = json.load(_fh)
 check("there is one protocol schema file: bench/ carries no copy of it",
       not os.path.exists(os.path.join(HERE, "protocol_schema.json")))
-check("PROTOCOL_KEYS loaded from protocol_schema.json has 24 keys",
-      len(PROTOCOL_KEYS) == 24 and tuple(_schema_doc["protocol_keys"]) == PROTOCOL_KEYS)
+check("PROTOCOL_KEYS loaded from protocol_schema.json has 25 keys",
+      len(PROTOCOL_KEYS) == 25 and tuple(_schema_doc["protocol_keys"]) == PROTOCOL_KEYS)
 check("PROVENANCE_KEYS loaded from protocol_schema.json",
       tuple(_schema_doc["provenance_keys"]) == PROVENANCE_KEYS)
 check("PROTOCOL_SCHEMA_VERSION matches protocol_schema.json",
@@ -1410,6 +1410,43 @@ check("versioned stamp omitting any required protocol key fails closed",
       str(protocol_drift(_VER_NO_EXT, _FULL_VER)))
 check("merge_conflicts refuses pooling when a versioned stamp omits strict_tool_decoding",
       merge_conflicts([src("a", [0], proto=_VER_NO_STRICT), src("b", [1], proto=_FULL_VER)]) != [])
+
+# ------------------------------------------------------- local_server_version
+print("local_server_version pooling guards")
+check("local_server_version is in PROTOCOL_KEYS",
+      "local_server_version" in PROTOCOL_KEYS)
+_p_vllm_a = dict(PROTO, local_runtime="vllm", local_base_url="http://127.0.0.1:8000/v1",
+                 local_base_url_class="loopback", env_ollama_version=None,
+                 local_server_version="0.8.2")
+_p_vllm_b = dict(_p_vllm_a, local_server_version="0.8.3")
+_p_vllm_unv = dict(_p_vllm_a, local_server_version="unversioned")
+_p_vllm_null = dict(_p_vllm_a, local_server_version=None)
+check("matching vLLM local_server_version pools cleanly",
+      protocol_drift(_p_vllm_a, dict(_p_vllm_a)) == [],
+      str(protocol_drift(_p_vllm_a, dict(_p_vllm_a))))
+check("differing local_server_version triggers protocol_drift",
+      protocol_drift(_p_vllm_a, _p_vllm_b) == ["local_server_version"],
+      str(protocol_drift(_p_vllm_a, _p_vllm_b)))
+check("unversioned vs concrete local_server_version triggers protocol_drift",
+      protocol_drift(_p_vllm_unv, _p_vllm_a) == ["local_server_version"],
+      str(protocol_drift(_p_vllm_unv, _p_vllm_a)))
+check("two null local_server_version values on non-Ollama local runs trigger protocol_drift",
+      protocol_drift(_p_vllm_null, dict(_p_vllm_null)) == ["local_server_version"],
+      str(protocol_drift(_p_vllm_null, dict(_p_vllm_null))))
+_p_lms_null = dict(_p_vllm_null, local_runtime="lm-studio",
+                   local_base_url="http://127.0.0.1:1234/v1")
+check("two null local_server_version values on LM Studio runs trigger protocol_drift",
+      protocol_drift(_p_lms_null, dict(_p_lms_null)) == ["local_server_version"],
+      str(protocol_drift(_p_lms_null, dict(_p_lms_null))))
+check("historical Ollama cells with matching env_ollama_version and absent local_server_version still pool",
+      protocol_drift(PROTO, dict(PROTO)) == [],
+      str(protocol_drift(PROTO, dict(PROTO))))
+_c_unv = merge_conflicts([
+    src("a", range(3), proto=_p_vllm_a),
+    src("b", range(3, 6), proto=_p_vllm_unv),
+])
+check("merge_conflicts refuses merging unversioned with versioned cells",
+      any("local_server_version" in x for x in _c_unv), str(_c_unv))
 
 print()
 print(f"{len(PASS)} passed, {len(FAIL)} failed")

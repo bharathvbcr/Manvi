@@ -1,5 +1,5 @@
 {
-  "protocol_schema_version": 1,
+  "protocol_schema_version": 2,
   "protocol_keys": [
     "max_steps",
     "max_wall",
@@ -16,6 +16,7 @@
     "local_runtime",
     "local_base_url",
     "local_base_url_class",
+    "local_server_version",
     "env_node",
     "env_gpu",
     "env_platform",

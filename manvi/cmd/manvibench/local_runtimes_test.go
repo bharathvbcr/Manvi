@@ -66,6 +66,9 @@ func TestManvibenchEndToEndVLLM(t *testing.T) {
 			modelsHits.Add(1)
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"qwen2.5-coder:7b","max_model_len":32768}]}`))
+		case "/version":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"version":"0.8.2"}`))
 		case "/v1/chat/completions":
 			chatHits.Add(1)
 			writeChatCompletion(w, "qwen2.5-coder:7b", "Done.")
@@ -119,12 +122,18 @@ func TestManvibenchEndToEndVLLM(t *testing.T) {
 	if got := ep.Protocol["local_base_url"]; got != baseURL {
 		t.Errorf("episode protocol.local_base_url = %v, want %q", got, baseURL)
 	}
+	if got := ep.Protocol["local_server_version"]; got != "0.8.2" {
+		t.Errorf("episode protocol.local_server_version = %v, want %q", got, "0.8.2")
+	}
 	summaryProto, _ := res.Summary["protocol"].(map[string]any)
 	if got := summaryProto["local_runtime"]; got != string(local.RuntimeVLLM) {
 		t.Errorf("summary protocol.local_runtime = %v, want %q", got, local.RuntimeVLLM)
 	}
 	if got := summaryProto["local_base_url"]; got != baseURL {
 		t.Errorf("summary protocol.local_base_url = %v, want %q", got, baseURL)
+	}
+	if got := summaryProto["local_server_version"]; got != "0.8.2" {
+		t.Errorf("summary protocol.local_server_version = %v, want %q", got, "0.8.2")
 	}
 }
 
@@ -151,26 +160,58 @@ func TestManvibenchEndToEndLMStudio(t *testing.T) {
 
 	tmp := t.TempDir()
 	baseURL := srv.URL + "/v1"
-	var outBuf, notesBuf bytes.Buffer
-	res, err := Run(context.Background(), RunnerConfig{
+
+	// Without --local-server-version or --allow-unversioned-server, LM Studio
+	// (which reports no HTTP version) must fail closed before running episodes.
+	_, err := Run(context.Background(), RunnerConfig{
 		BenchRoot:        benchRoot,
-		ResultsDir:       filepath.Join(tmp, "results"),
-		WorkDir:          filepath.Join(tmp, "work"),
+		ResultsDir:       filepath.Join(tmp, "results-refused"),
+		WorkDir:          filepath.Join(tmp, "work-refused"),
 		Provider:         local.Name,
 		Model:            "lmstudio-model",
 		BaseURL:          baseURL,
 		ConfigName:       "manvi",
-		Tag:              "lmstudio-e2e",
+		Tag:              "lmstudio-refused",
 		Tasks:            []string{"binsearch"},
 		Repeat:           1,
 		MaxSteps:         3,
 		Timeout:          2 * time.Minute,
 		AllowUncontained: !hasLiveOSBackend(),
-		Out:              &outBuf,
-		Notes:            &notesBuf,
+		Out:              &bytes.Buffer{},
+		Notes:            &bytes.Buffer{},
+	})
+	if err == nil {
+		t.Fatal("expected fail-closed error when LM Studio reports no version and neither flag is set")
+	}
+	if !strings.Contains(err.Error(), "--local-server-version") || !strings.Contains(err.Error(), "--allow-unversioned-server") {
+		t.Errorf("refusal error should name both flags, got: %v", err)
+	}
+	if chatHits.Load() != 0 {
+		t.Fatalf("expected 0 chat completions when refused, got %d", chatHits.Load())
+	}
+
+	// With --local-server-version 0.4.2, run succeeds and stamps "0.4.2".
+	var outBuf, notesBuf bytes.Buffer
+	res, err := Run(context.Background(), RunnerConfig{
+		BenchRoot:          benchRoot,
+		ResultsDir:         filepath.Join(tmp, "results-versioned"),
+		WorkDir:            filepath.Join(tmp, "work-versioned"),
+		Provider:           local.Name,
+		Model:              "lmstudio-model",
+		BaseURL:            baseURL,
+		LocalServerVersion: "0.4.2",
+		ConfigName:         "manvi",
+		Tag:                "lmstudio-versioned",
+		Tasks:              []string{"binsearch"},
+		Repeat:             1,
+		MaxSteps:           3,
+		Timeout:            2 * time.Minute,
+		AllowUncontained:   !hasLiveOSBackend(),
+		Out:                &outBuf,
+		Notes:              &notesBuf,
 	})
 	if err != nil {
-		t.Fatalf("Run against mock LM Studio failed: %v\nnotes:\n%s", err, notesBuf.String())
+		t.Fatalf("Run against mock LM Studio with --local-server-version failed: %v\nnotes:\n%s", err, notesBuf.String())
 	}
 	if nativeModelsHits.Load() == 0 {
 		t.Fatal("expected /api/v1/models to be probed")
@@ -193,6 +234,43 @@ func TestManvibenchEndToEndLMStudio(t *testing.T) {
 	if got := ep.Protocol["local_base_url"]; got != baseURL {
 		t.Errorf("episode protocol.local_base_url = %v, want %q", got, baseURL)
 	}
+	if got := ep.Protocol["local_server_version"]; got != "0.4.2" {
+		t.Errorf("episode protocol.local_server_version = %v, want %q", got, "0.4.2")
+	}
+
+	// With --allow-unversioned-server, run succeeds and stamps "unversioned".
+	resUnv, err := Run(context.Background(), RunnerConfig{
+		BenchRoot:              benchRoot,
+		ResultsDir:             filepath.Join(tmp, "results-unversioned"),
+		WorkDir:                filepath.Join(tmp, "work-unversioned"),
+		Provider:               local.Name,
+		Model:                  "lmstudio-model",
+		BaseURL:                baseURL,
+		AllowUnversionedServer: true,
+		ConfigName:             "manvi",
+		Tag:                    "lmstudio-unversioned",
+		Tasks:                  []string{"binsearch"},
+		Repeat:                 1,
+		MaxSteps:               3,
+		Timeout:                2 * time.Minute,
+		AllowUncontained:       !hasLiveOSBackend(),
+		Out:                    &bytes.Buffer{},
+		Notes:                  &bytes.Buffer{},
+	})
+	if err != nil {
+		t.Fatalf("Run against mock LM Studio with --allow-unversioned-server failed: %v", err)
+	}
+	epUnvRaw, err := os.ReadFile(filepath.Join(resUnv.OutDir, "binsearch.rep0.json"))
+	if err != nil {
+		t.Fatalf("read unversioned episode: %v", err)
+	}
+	var epUnv EpisodePayload
+	if err := json.Unmarshal(epUnvRaw, &epUnv); err != nil {
+		t.Fatalf("unmarshal unversioned episode: %v", err)
+	}
+	if got := epUnv.Protocol["local_server_version"]; got != "unversioned" {
+		t.Errorf("episode protocol.local_server_version = %v, want %q", got, "unversioned")
+	}
 }
 
 func TestManvibenchAutoDiscoveryAndAmbiguity(t *testing.T) {
@@ -203,6 +281,9 @@ func TestManvibenchAutoDiscoveryAndAmbiguity(t *testing.T) {
 		case "/v1/models":
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"shared-model","max_model_len":32768}]}`))
+		case "/version":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"version":"0.8.2"}`))
 		case "/v1/chat/completions":
 			writeChatCompletion(w, "shared-model", "Done.")
 		default:
@@ -260,6 +341,44 @@ func TestManvibenchAutoDiscoveryAndAmbiguity(t *testing.T) {
 	}
 	if got := summaryProto["local_base_url"]; got != vllmSrv.URL+"/v1" {
 		t.Errorf("summary protocol.local_base_url = %v, want %q", got, vllmSrv.URL+"/v1")
+	}
+	if got := summaryProto["local_server_version"]; got != "0.8.2" {
+		t.Errorf("summary protocol.local_server_version = %v, want %q", got, "0.8.2")
+	}
+
+	// Auto-discovered Ollama without --base-url stamps both env_ollama_version
+	// and local_server_version from the resolved endpoint without extra flags.
+	resOllama, err := Run(context.Background(), RunnerConfig{
+		BenchRoot:        benchRoot,
+		ResultsDir:       filepath.Join(tmp, "results-ollama"),
+		WorkDir:          filepath.Join(tmp, "work-ollama"),
+		Provider:         local.Name,
+		Model:            "shared-model",
+		ConfigName:       "manvi",
+		Tag:              "autodiscover-ollama",
+		Tasks:            []string{"binsearch"},
+		Repeat:           1,
+		MaxSteps:         3,
+		Timeout:          2 * time.Minute,
+		AllowUncontained: !hasLiveOSBackend(),
+		Out:              &bytes.Buffer{},
+		Notes:            &bytes.Buffer{},
+		LocalEndpoints: []local.Endpoint{
+			{BaseURL: ollamaSrv.URL + "/v1", Convention: "Ollama"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("auto-discovery with single Ollama server failed: %v", err)
+	}
+	ollamaProto, _ := resOllama.Summary["protocol"].(map[string]any)
+	if got := ollamaProto["local_runtime"]; got != string(local.RuntimeOllama) {
+		t.Errorf("ollama summary protocol.local_runtime = %v, want %q", got, local.RuntimeOllama)
+	}
+	if got := ollamaProto["env_ollama_version"]; got != "0.6.1" {
+		t.Errorf("ollama summary protocol.env_ollama_version = %v, want %q", got, "0.6.1")
+	}
+	if got := ollamaProto["local_server_version"]; got != "0.6.1" {
+		t.Errorf("ollama summary protocol.local_server_version = %v, want %q", got, "0.6.1")
 	}
 
 	// Multiple active servers serving the same model must fail with clear ambiguity error naming both --base-url values.
@@ -324,6 +443,26 @@ func TestCheckLocalResidencyErrorsAndRuntimes(t *testing.T) {
 		t.Fatal("expected error when vLLM does not serve requested model")
 	}
 
+	// vLLM server with /version returns detected version.
+	vllmVerSrv := newMockOpenAIServer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			_, _ = w.Write([]byte(`{"data":[{"id":"qwen:7b","max_model_len":8192}]}`))
+		case "/version":
+			_, _ = w.Write([]byte(`{"version":"0.8.4"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	defer vllmVerSrv.Close()
+	rtVLLM, verVLLM, err := CheckLocalResidencyForRuntime(context.Background(), tmp, vllmVerSrv.URL+"/v1", local.RuntimeVLLM, "qwen:7b", false)
+	if err != nil {
+		t.Fatalf("unexpected error for healthy vLLM server: %v", err)
+	}
+	if rtVLLM != local.RuntimeVLLM || verVLLM != "0.8.4" {
+		t.Errorf("got runtime=%q version=%q, want vllm 0.8.4", rtVLLM, verVLLM)
+	}
+
 	// LM Studio server with unloaded model must fail fast.
 	lmsSrv := newMockOpenAIServer(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -338,6 +477,44 @@ func TestCheckLocalResidencyErrorsAndRuntimes(t *testing.T) {
 	defer lmsSrv.Close()
 	if _, _, err := CheckLocalResidencyForRuntime(context.Background(), tmp, lmsSrv.URL+"/v1", local.RuntimeLMStudio, "unloaded-model", false); err == nil {
 		t.Fatal("expected error when LM Studio model is not loaded")
+	}
+
+	// LM Studio server with a peer loaded model must fail on contended GPU when
+	// shareGPU is false, succeed with 1 peer when shareGPU is true, and fail
+	// with 2 peers even when shareGPU is true.
+	lmsContendedSrv := newMockOpenAIServer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			_, _ = w.Write([]byte(`{"data":[{"id":"target-model"},{"id":"peer-1"}]}`))
+		case "/api/v1/models":
+			_, _ = w.Write([]byte(`{"models":[{"key":"target-model","state":"loaded"},{"key":"peer-1","state":"loaded"}]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	defer lmsContendedSrv.Close()
+	if _, _, err := CheckLocalResidencyForRuntime(context.Background(), tmp, lmsContendedSrv.URL+"/v1", local.RuntimeLMStudio, "target-model", false); err == nil {
+		t.Fatal("expected contended GPU refusal for LM Studio when shareGPU=false")
+	} else if !strings.Contains(err.Error(), "--share-gpu") || !strings.Contains(err.Error(), "peer-1") {
+		t.Errorf("expected contended GPU error naming peer-1 and --share-gpu, got: %v", err)
+	}
+	if _, _, err := CheckLocalResidencyForRuntime(context.Background(), tmp, lmsContendedSrv.URL+"/v1", local.RuntimeLMStudio, "target-model", true); err != nil {
+		t.Fatalf("expected LM Studio with 1 peer to succeed when shareGPU=true, got: %v", err)
+	}
+
+	lmsTwoPeersSrv := newMockOpenAIServer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			_, _ = w.Write([]byte(`{"data":[{"id":"target-model"},{"id":"peer-1"},{"id":"peer-2"}]}`))
+		case "/api/v1/models":
+			_, _ = w.Write([]byte(`{"models":[{"key":"target-model","state":"loaded"},{"key":"peer-1","state":"loaded"},{"key":"peer-2","state":"loaded"}]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	defer lmsTwoPeersSrv.Close()
+	if _, _, err := CheckLocalResidencyForRuntime(context.Background(), tmp, lmsTwoPeersSrv.URL+"/v1", local.RuntimeLMStudio, "target-model", true); err == nil {
+		t.Fatal("expected contended GPU refusal for LM Studio with 2 peers even when shareGPU=true")
 	}
 
 	// Ollama server with version returns detected runtime and version.
