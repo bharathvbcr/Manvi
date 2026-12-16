@@ -10,7 +10,6 @@ import (
 	"io"
 	"math"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -20,7 +19,6 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	dcredact "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
-	"github.com/bharathvbcr/Manvi/manvi/childenv"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 )
@@ -286,11 +284,11 @@ func reviewCommandWithModule(ctx context.Context, out, notes io.Writer, reg *fla
 	if strings.TrimSpace(baseRef) == "" {
 		return errors.New("review: --base SHA is required")
 	}
-	baseSHA, err := resolveGitCommitSHA(ctx, absCheckout, baseRef)
+	baseSHA, err := serve.ResolveCommit(ctx, absCheckout, baseRef)
 	if err != nil {
 		return fmt.Errorf("review: resolve --base %q: %w", baseRef, err)
 	}
-	headSHA, err := resolveGitCommitSHA(ctx, absCheckout, headRef)
+	headSHA, err := serve.ResolveCommit(ctx, absCheckout, headRef)
 	if err != nil {
 		return fmt.Errorf("review: resolve --head %q: %w", headRef, err)
 	}
@@ -364,24 +362,6 @@ func reviewCommandWithModule(ctx context.Context, out, notes io.Writer, reg *fla
 	}
 
 	return reviewExitError(res)
-}
-
-func resolveGitCommitSHA(ctx context.Context, repoDir, ref string) (string, error) {
-	ref = strings.TrimSpace(ref)
-	if ref == "" {
-		return "", errors.New("empty git ref")
-	}
-	cmd := exec.CommandContext(ctx, "git", "-C", repoDir, "rev-parse", "--verify", ref+"^{commit}")
-	cmd.Env = childenv.Git()
-	out, err := cmd.Output()
-	if err != nil {
-		return "", err
-	}
-	sha := strings.TrimSpace(string(out))
-	if sha == "" {
-		return "", fmt.Errorf("git rev-parse returned empty SHA for %q", ref)
-	}
-	return sha, nil
 }
 
 func buildCLIReviewModule(reg *flags.Registry, storeDB string, allowVerificationExec bool) (*serve.PRReviewModule, func(), error) {

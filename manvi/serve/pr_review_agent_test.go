@@ -493,3 +493,21 @@ func TestPRReviewSixStepReviewerCannotExceedItsShare(t *testing.T) {
 		t.Fatalf("the looping reviewer spent %d nano-USD over %d calls, past its share of %d", loopSpend, loopCalls, share)
 	}
 }
+
+// manvi review resolves --base and --head through ResolveCommit, the serve
+// git child that pins core.hooksPath and core.fsmonitor; it used to spawn its
+// own unhardened git (TestAdvGitSpawnSitesAreTheKnownSet).
+func TestResolveCommitNamesTheCommitAndRefusesWhatIsNotOne(t *testing.T) {
+	root, base, head := linearRepo(t, "package main\n\nfunc A() int { return 2 }\n")
+	for ref, want := range map[string]string{"HEAD": head, head: head, base: base, "HEAD~1": base} {
+		got, err := ResolveCommit(context.Background(), root, ref)
+		if err != nil || got != want {
+			t.Errorf("ResolveCommit(%q) = %q, %v; want %q", ref, got, err, want)
+		}
+	}
+	for _, ref := range []string{"", "no-such-ref", "--all", "HEAD^{tree}"} {
+		if got, err := ResolveCommit(context.Background(), root, ref); err == nil {
+			t.Errorf("ResolveCommit(%q) = %q, want an error", ref, got)
+		}
+	}
+}
