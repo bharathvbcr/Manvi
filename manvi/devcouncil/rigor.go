@@ -12,6 +12,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcverify"
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
+	"github.com/bharathvbcr/Manvi/manvi/internal/rpcworker"
 )
 
 // rigorClient runs the Rust verifier over a diff via DevCouncil's shared v2
@@ -283,6 +284,128 @@ func (c rigorClient) available(ctx context.Context) error {
 		return fmt.Errorf("%s health failed: %w", c.Binary, procErr)
 	}
 	return nil
+}
+
+// runViaWorker executes a dcverify check over the persistent `dcverify serve`
+// worker while keeping dcverify.Client's wire decoding and validation intact.
+// Returns (result, true, err) when the persistent worker handled the request,
+// or (nil, false, nil) when the binary does not support `dcverify serve` and
+// the caller should fall back to per-invocation CLI execution.
+func (c rigorClient) runViaWorker(ctx context.Context, diff string, planned []string, coverage string) (*dcverify.Result, bool, error) {
+	var unsupported bool
+	cl := c.client()
+	cl.Runner = func(callCtx context.Context, req dcverify.ExecRequest) dcverify.ExecResult {
+		runCtx := callCtx
+		var cancel context.CancelFunc
+		if req.Timeout > 0 {
+			runCtx, cancel = context.WithTimeout(callCtx, req.Timeout)
+			defer cancel()
+		}
+		sup, ok, timedOut := getRigorSupervisor(runCtx, c.Binary, c.Root)
+		if timedOut {
+			return dcverify.ExecResult{TimedOut: true, Err: context.DeadlineExceeded}
+		}
+		if !ok {
+			unsupported = true
+			return dcverify.ExecResult{Err: rpcworker.ErrUnsupported}
+		}
+		params := map[string]any{
+			"diff": req.Stdin,
+		}
+		if c.Root != "" {
+			params["root"] = c.Root
+		}
+		if len(planned) > 0 {
+			params["planned"] = planned
+		}
+		if coverage != "" {
+			params["coverage"] = coverage
+		}
+		raw, err := sup.Call(runCtx, "check", params)
+		if err != nil {
+			if errors.Is(err, rpcworker.ErrUnsupported) {
+				unsupported = true
+				return dcverify.ExecResult{Err: err}
+			}
+			if errors.Is(err, context.DeadlineExceeded) && callCtx.Err() == nil {
+				// Tear down the worker's entire process group (including any
+				// wedged Lean kernel child processes) and let the next call
+				// start a clean worker.
+				sup.KillAndRestart()
+				return dcverify.ExecResult{TimedOut: true, Err: err}
+			}
+			if errors.Is(err, rpcworker.ErrFrameTooLarge) {
+				return dcverify.ExecResult{StdoutOverflowed: true, Err: err}
+			}
+			var rpcErr *rpcworker.RPCError
+			if errors.As(err, &rpcErr) {
+				return dcverify.ExecResult{Stderr: []byte(rpcErr.Message), Err: err}
+			}
+			return dcverify.ExecResult{Err: err}
+		}
+		if req.StdoutLimit > 0 && len(raw) > req.StdoutLimit {
+			return dcverify.ExecResult{StdoutOverflowed: true, Err: fmt.Errorf("verifier output exceeded %d bytes", req.StdoutLimit)}
+		}
+		return dcverify.ExecResult{Stdout: raw}
+	}
+
+	res, err := cl.Check(ctx, dcverify.Request{
+		Diff:         diff,
+		Planned:      planned,
+		CoveragePath: coverage,
+	})
+	if unsupported {
+		return nil, false, nil
+	}
+	return res, true, err
+}
+
+// availableViaWorker executes a dcverify health check over the persistent
+// `dcverify serve` worker, returning (true, err) if handled or (false, nil)
+// if the binary does not support persistent worker mode.
+func (c rigorClient) availableViaWorker(ctx context.Context) (bool, error) {
+	probeCtx, probeCancel := context.WithTimeout(ctx, 10*time.Second)
+	defer probeCancel()
+	sup, ok, timedOut := getRigorSupervisor(probeCtx, c.Binary, c.Root)
+	if timedOut {
+		return true, dcverify.ErrTimeout
+	}
+	if !ok {
+		return false, nil
+	}
+
+	var unsupported bool
+	cl := c.client()
+	cl.Runner = func(callCtx context.Context, req dcverify.ExecRequest) dcverify.ExecResult {
+		runCtx := callCtx
+		var cancel context.CancelFunc
+		if req.Timeout > 0 {
+			runCtx, cancel = context.WithTimeout(callCtx, req.Timeout)
+			defer cancel()
+		}
+		raw, err := sup.Call(runCtx, "health", map[string]any{})
+		if err != nil {
+			if errors.Is(err, rpcworker.ErrUnsupported) {
+				unsupported = true
+				return dcverify.ExecResult{Err: err}
+			}
+			if errors.Is(err, context.DeadlineExceeded) && callCtx.Err() == nil {
+				sup.KillAndRestart()
+				return dcverify.ExecResult{TimedOut: true, Err: err}
+			}
+			return dcverify.ExecResult{Err: err}
+		}
+		if req.StdoutLimit > 0 && len(raw) > req.StdoutLimit {
+			return dcverify.ExecResult{StdoutOverflowed: true, Err: fmt.Errorf("health reply exceeded %d bytes", req.StdoutLimit)}
+		}
+		return dcverify.ExecResult{Stdout: raw}
+	}
+
+	err := cl.Available(ctx)
+	if unsupported {
+		return false, nil
+	}
+	return true, err
 }
 
 // VerifierAvailable reports whether the rigor gates can run, by asking the

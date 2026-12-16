@@ -128,17 +128,62 @@ func canUseInProcGit(root, gitDir, commonDir string) bool {
 	if hasNonEmptyRules(filepath.Join(commonDir, "info", "attributes")) {
 		return false
 	}
-	for _, cfgPath := range []string{
+	var cfgPaths []string
+	if os.Getenv("GIT_CONFIG_NOSYSTEM") != "1" {
+		if sysCfg := os.Getenv("GIT_CONFIG_SYSTEM"); sysCfg != "" {
+			cfgPaths = append(cfgPaths, sysCfg)
+		} else if runtime.GOOS == "windows" {
+			if pd := os.Getenv("PROGRAMDATA"); pd != "" {
+				cfgPaths = append(cfgPaths, filepath.Join(pd, "Git", "config"))
+			}
+			if pf := os.Getenv("PROGRAMFILES"); pf != "" {
+				cfgPaths = append(cfgPaths, filepath.Join(pf, "Git", "etc", "gitconfig"))
+			}
+		} else {
+			cfgPaths = append(cfgPaths, "/etc/gitconfig")
+		}
+	}
+	if globalCfg := os.Getenv("GIT_CONFIG_GLOBAL"); globalCfg != "" {
+		cfgPaths = append(cfgPaths, globalCfg)
+	} else {
+		if xdg := os.Getenv("XDG_CONFIG_HOME"); xdg != "" {
+			cfgPaths = append(cfgPaths, filepath.Join(xdg, "git", "config"))
+		} else if home, err := os.UserHomeDir(); err == nil && home != "" {
+			cfgPaths = append(cfgPaths, filepath.Join(home, ".config", "git", "config"))
+		}
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			cfgPaths = append(cfgPaths, filepath.Join(home, ".gitconfig"))
+		}
+	}
+	cfgPaths = append(cfgPaths,
 		filepath.Join(commonDir, "config"),
 		filepath.Join(gitDir, "config.worktree"),
-	} {
-		raw, err := os.ReadFile(cfgPath) // #nosec G304 -- git repository config
+	)
+
+	var (
+		objectFormat   string
+		autocrlf       string
+		eol            string
+		excludesFile   string
+		attributesFile string
+	)
+	for _, cfgPath := range cfgPaths {
+		raw, err := os.ReadFile(cfgPath) // #nosec G304 -- git configuration file
 		if err != nil {
 			continue
 		}
-		if hasExoticGitConfig(string(raw)) {
+		if applyGitConfigExotic(string(raw), &objectFormat, &autocrlf, &eol, &excludesFile, &attributesFile) {
 			return false
 		}
+	}
+	if objectFormat != "" && objectFormat != "sha1" {
+		return false
+	}
+	if autocrlf != "" && autocrlf != "false" && autocrlf != "0" {
+		return false
+	}
+	if eol != "" || excludesFile != "" || attributesFile != "" {
+		return false
 	}
 	return true
 }
@@ -157,7 +202,7 @@ func hasNonEmptyRules(p string) bool {
 	return false
 }
 
-func hasExoticGitConfig(cfg string) bool {
+func applyGitConfigExotic(cfg string, objectFormat, autocrlf, eol, excludesFile, attributesFile *string) bool {
 	lower := strings.ToLower(cfg)
 	for _, line := range strings.Split(lower, "\n") {
 		trimmed := strings.TrimSpace(line)
@@ -174,14 +219,16 @@ func hasExoticGitConfig(cfg string) bool {
 			v = strings.TrimSpace(v)
 			switch k {
 			case "objectformat":
-				if v != "" && v != "sha1" {
-					return true
-				}
+				*objectFormat = v
 			case "autocrlf":
-				if v != "" && v != "false" && v != "0" {
-					return true
-				}
-			case "textconv", "smudge", "clean", "excludesfile", "attributesfile", "eol":
+				*autocrlf = v
+			case "eol":
+				*eol = v
+			case "excludesfile":
+				*excludesFile = v
+			case "attributesfile":
+				*attributesFile = v
+			case "textconv", "smudge", "clean":
 				if v != "" {
 					return true
 				}
@@ -838,12 +885,12 @@ func recordWorktreeInProc(ctx context.Context, root string, keep bool) (string, 
 		content  []byte
 	}
 	type dirRecord struct {
-		relDir    string
-		name      string
-		files     []int // indices into tasks
-		subdirs   []*dirRecord
-		treeSHA   [20]byte
-		nonEmpty  bool
+		relDir   string
+		name     string
+		files    []int // indices into tasks
+		subdirs  []*dirRecord
+		treeSHA  [20]byte
+		nonEmpty bool
 	}
 
 	tasks := make([]fileTask, 0, len(indexEntries)+16)

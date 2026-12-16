@@ -107,6 +107,7 @@ func TestDevmapWorkerCrashRecovery(t *testing.T) {
 	t.Cleanup(func() { devmapext.CloseWorker(bin, root) })
 
 	mc := devmap.New(bin, root)
+	devmapext.EnableWorker(mc)
 	if _, err := devmapext.Run(ctx, mc, devmapext.Query{Kind: devmapext.QueryBlast, Since: "HEAD~1"}); err != nil {
 		t.Fatalf("1st devmapext.Run failed: %v", err)
 	}

@@ -44,6 +44,7 @@ func benchRepo(tb testing.TB, tracked, untracked, ignored int) string {
 	git("config", "user.name", "b")
 	git("config", "gc.auto", "0")
 	git("config", "maintenance.auto", "false")
+	git("config", "core.autocrlf", "false")
 	put := func(rel, body string) {
 		full := filepath.Join(root, rel)
 		if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {

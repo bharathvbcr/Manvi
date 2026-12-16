@@ -6,12 +6,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
+	"github.com/bharathvbcr/Manvi/manvi/childenv"
 	"github.com/bharathvbcr/Manvi/manvi/internal/rpcworker"
 )
 
@@ -20,11 +23,15 @@ type devmapWorkerKey struct {
 	root string
 }
 
-const maxDevmapWorkers = 32
+const (
+	maxDevmapWorkers     = 32
+	devmapMCPProbeWindow = 2 * time.Second
+)
 
 var (
 	devmapWorkersMu sync.Mutex
 	devmapWorkers   = make(map[devmapWorkerKey]*rpcworker.Supervisor)
+	devmapMCPCap    = make(map[rpcworker.BinaryIdentity]bool)
 	devmapOnSpawn   func()
 	enabledClients  sync.Map // *devmap.Client -> struct{}
 )
@@ -86,8 +93,45 @@ func canonicalRoot(root string) string {
 	return filepath.Clean(root)
 }
 
-func getDevmapSupervisor(client *devmap.Client) (*rpcworker.Supervisor, bool) {
-	if client == nil || strings.TrimSpace(client.Binary) == "" || strings.TrimSpace(client.Root) == "" {
+// probeDevmapMCP checks once per BinaryIdentity whether binary supports
+// `devmap mcp` by running `binary mcp --help` with nil stdin so CLI-only
+// binaries or test stand-ins never see a spurious `--root ... mcp` launch.
+func probeDevmapMCP(ctx context.Context, binary, root string, id rpcworker.BinaryIdentity) bool {
+	devmapWorkersMu.Lock()
+	if supported, cached := devmapMCPCap[id]; cached {
+		devmapWorkersMu.Unlock()
+		return supported
+	}
+	devmapWorkersMu.Unlock()
+
+	probeCtx, cancel := context.WithTimeout(ctx, devmapMCPProbeWindow)
+	defer cancel()
+
+	// #nosec G204 -- binary is the operator-configured devmap executable.
+	cmd := exec.CommandContext(probeCtx, binary, "mcp", "--help")
+	cmd.Dir = root
+	proc.ConfigureGroup(cmd)
+	cmd.Env = childenv.Inherit()
+	cmd.Stdin = nil
+	outBuf := &proc.CappedBuffer{Limit: 16 << 10}
+	cmd.Stdout = outBuf
+	cmd.Stderr = &proc.CappedBuffer{Limit: 4 << 10}
+	cmd.WaitDelay = 500 * time.Millisecond
+
+	err := cmd.Run()
+	if probeCtx.Err() != nil {
+		return false
+	}
+	supported := err == nil && bytes.Contains(bytes.ToLower(outBuf.Bytes()), []byte("mcp"))
+
+	devmapWorkersMu.Lock()
+	devmapMCPCap[id] = supported
+	devmapWorkersMu.Unlock()
+	return supported
+}
+
+func getDevmapSupervisor(ctx context.Context, client *devmap.Client) (*rpcworker.Supervisor, bool) {
+	if !WorkerEnabled(client) || strings.TrimSpace(client.Binary) == "" || strings.TrimSpace(client.Root) == "" {
 		return nil, false
 	}
 	id, ok := rpcworker.ResolveBinaryIdentity(client.Binary, client.Root)
@@ -95,6 +139,9 @@ func getDevmapSupervisor(client *devmap.Client) (*rpcworker.Supervisor, bool) {
 		return nil, false
 	}
 	root := canonicalRoot(client.Root)
+	if !probeDevmapMCP(ctx, client.Binary, root, id) {
+		return nil, false
+	}
 	key := devmapWorkerKey{id: id, root: root}
 
 	devmapWorkersMu.Lock()
@@ -196,7 +243,7 @@ func callDevmapMCPTool(ctx context.Context, sup *rpcworker.Supervisor, toolName 
 // RawStatusViaWorker returns the raw JSON payload of devmap_status over the
 // persistent devmap worker, or (nil, false, nil) when persistent mode is unsupported.
 func RawStatusViaWorker(ctx context.Context, client *devmap.Client) ([]byte, bool, error) {
-	sup, ok := getDevmapSupervisor(client)
+	sup, ok := getDevmapSupervisor(ctx, client)
 	if !ok {
 		return nil, false, nil
 	}
@@ -215,7 +262,7 @@ func RawStatusViaWorker(ctx context.Context, client *devmap.Client) ([]byte, boo
 // (nil, false, nil) when the binary does not speak MCP and the caller should
 // fall back to CLI.
 func StatusViaWorker(ctx context.Context, client *devmap.Client) (*devmap.Status, bool, error) {
-	sup, ok := getDevmapSupervisor(client)
+	sup, ok := getDevmapSupervisor(ctx, client)
 	if !ok {
 		return nil, false, nil
 	}
@@ -423,7 +470,7 @@ func coreMCPCall(q devmap.AdvancedQuery) (string, map[string]any, bool) {
 }
 
 func runQualifiedMCP(ctx context.Context, client *devmap.Client, kind, toolName string, toolArgs map[string]any) (devmap.AdvancedResult, bool, error) {
-	sup, ok := getDevmapSupervisor(client)
+	sup, ok := getDevmapSupervisor(ctx, client)
 	if !ok {
 		return devmap.AdvancedResult{}, false, nil
 	}
@@ -500,7 +547,7 @@ func RunCoreViaWorker(ctx context.Context, client *devmap.Client, q devmap.Advan
 
 // SearchViaWorker executes devmap_search over the persistent multiplexed worker.
 func SearchViaWorker(ctx context.Context, client *devmap.Client, query string) (devmap.Result[devmap.Symbol], bool, error) {
-	sup, ok := getDevmapSupervisor(client)
+	sup, ok := getDevmapSupervisor(ctx, client)
 	if !ok {
 		return devmap.Result[devmap.Symbol]{}, false, nil
 	}
@@ -520,7 +567,7 @@ func SearchViaWorker(ctx context.Context, client *devmap.Client, query string) (
 
 // DeadViaWorker executes devmap_dead_symbols over the persistent multiplexed worker.
 func DeadViaWorker(ctx context.Context, client *devmap.Client) (devmap.DeadResult, bool, error) {
-	sup, ok := getDevmapSupervisor(client)
+	sup, ok := getDevmapSupervisor(ctx, client)
 	if !ok {
 		return devmap.DeadResult{}, false, nil
 	}
@@ -540,7 +587,7 @@ func DeadViaWorker(ctx context.Context, client *devmap.Client) (devmap.DeadResul
 
 // DepsViaWorker executes devmap_dependencies over the persistent multiplexed worker.
 func DepsViaWorker(ctx context.Context, client *devmap.Client, file string) (devmap.Result[devmap.Edge], bool, error) {
-	sup, ok := getDevmapSupervisor(client)
+	sup, ok := getDevmapSupervisor(ctx, client)
 	if !ok {
 		return devmap.Result[devmap.Edge]{}, false, nil
 	}

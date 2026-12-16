@@ -166,6 +166,10 @@ func devmapRPCStandin(args []string, cfg *standinRPC) int {
 		cfg = &standinRPC{}
 	}
 	if slices.Contains(args, "--help") {
+		if slices.Contains(args, "mcp") {
+			fmt.Println("Usage: devmap mcp [OPTIONS]\nRun a persistent JSON-RPC 2.0 MCP stdio server.")
+			return 0
+		}
 		fmt.Println("      --graph-output <PATH>\n      --depth <N>\n      --budget <N>\n      --limit <N>")
 		return 0
 	}
@@ -178,9 +182,13 @@ func devmapRPCStandin(args []string, cfg *standinRPC) int {
 	if gen <= 0 {
 		gen = 7
 	}
+	cwd, _ := os.Getwd()
+	if realCwd, err := filepath.EvalSymlinks(cwd); err == nil {
+		cwd = realCwd
+	}
 	dbPath := cfg.DBPath
 	if dbPath == "" {
-		dbPath = "db"
+		dbPath = filepath.Join(cwd, ".devcouncil", "codeintel", "devmap.sqlite")
 	}
 	statusObj := map[string]any{
 		"host_contract_version":   devmap.HostContractVersion,
@@ -204,17 +212,13 @@ func devmapRPCStandin(args []string, cfg *standinRPC) int {
 	}
 	statusBytes, _ := json.Marshal(statusObj)
 
-	cwd, _ := os.Getwd()
-	if realCwd, err := filepath.EvalSymlinks(cwd); err == nil {
-		cwd = realCwd
-	}
 	answerFor := func(toolName string, toolArgs map[string]any) any {
 		callRoot, _ := toolArgs["repo_path"].(string)
 		if callRoot == "" {
 			callRoot = cwd
 		}
-		storePath := cfg.DBPath
-		if storePath == "" {
+		storePath := dbPath
+		if cfg.DBPath == "" && callRoot != cwd {
 			storePath = filepath.Join(callRoot, ".devcouncil", "codeintel", "devmap.sqlite")
 		}
 		repoAttr := map[string]any{
@@ -457,6 +461,7 @@ func TestDevmapExtendedAndWriteImpactZeroPerCallSpawns(t *testing.T) {
 	})
 	reg := benchRegistry(root)
 	reg.deps.Map = devmap.New(bin, root)
+	devmapext.EnableWorker(reg.deps.Map)
 	defer reg.Close()
 	ctx := context.Background()
 
@@ -536,6 +541,7 @@ func BenchmarkCodeExtendedBatch(b *testing.B) {
 	})
 	reg := benchRegistry(root)
 	reg.deps.Map = devmap.New(bin, root)
+	devmapext.EnableWorker(reg.deps.Map)
 	b.Cleanup(func() { reg.Close() })
 	ctx := context.Background()
 	call := callOf(b, map[string]any{"kind": "skeleton", "file": "src/calc.go"})

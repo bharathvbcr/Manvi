@@ -264,11 +264,11 @@ type workerProc struct {
 	writeMu sync.Mutex
 	nextID  atomic.Int64
 
-	mu       sync.Mutex
-	pending  map[int64]chan rpcReply
-	dead     bool
-	deathErr error
-	waitDone chan struct{}
+	mu        sync.Mutex
+	pending   map[int64]chan rpcReply
+	dead      bool
+	deathErr  error
+	waitDone  chan struct{}
 	closeOnce sync.Once
 }
 

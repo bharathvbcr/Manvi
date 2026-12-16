@@ -140,4 +140,33 @@ func TestInProcGitDifferentialOracle(t *testing.T) {
 			t.Fatalf("expected .gitattributes repo to fall back to git CLI, got 0 spawns")
 		}
 	})
+
+	t.Run("global_autocrlf_falls_back_to_git", func(t *testing.T) {
+		globalCfg := filepath.Join(t.TempDir(), "gitconfig")
+		if err := os.WriteFile(globalCfg, []byte("[core]\n\tautocrlf = true\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
+		root := setupBaseRepo(t, false)
+		gitIn(t, root, "config", "--unset", "core.autocrlf")
+		wtRoot := filepath.Join(t.TempDir(), "wt")
+		gitIn(t, root, "worktree", "add", "-q", "-b", "wt-crlf", wtRoot)
+		r := benchRegistry(wtRoot)
+		before := procSpawns.Load()
+		b := r.CaptureBaseline(ctx)
+		spawns := procSpawns.Load() - before
+		if !b.Captured() {
+			t.Fatalf("CaptureBaseline failed with global core.autocrlf=true: %+v", b)
+		}
+		if spawns == 0 {
+			t.Fatalf("expected global core.autocrlf=true repo to fall back to git CLI, got 0 spawns")
+		}
+		coldTree, err := r.worktreeTree(ctx, false)
+		if err != nil {
+			t.Fatalf("cold worktreeTree: %v", err)
+		}
+		if b.Tree != coldTree {
+			t.Fatalf("fallback tree %s != cold git tree %s", b.Tree, coldTree)
+		}
+	})
 }
