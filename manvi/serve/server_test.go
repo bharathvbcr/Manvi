@@ -1302,3 +1302,168 @@ func TestHelloLogsHostToDiagnostics(t *testing.T) {
 		t.Fatalf("diagnostics did not log hello host:\n%s", diag.String())
 	}
 }
+
+type blockingTestWriter struct {
+	entered     chan struct{}
+	unblock     chan struct{}
+	enteredOnce sync.Once
+}
+
+func newBlockingTestWriter() *blockingTestWriter {
+	return &blockingTestWriter{
+		entered: make(chan struct{}),
+		unblock: make(chan struct{}),
+	}
+}
+
+func (b *blockingTestWriter) Write(p []byte) (int, error) {
+	b.enteredOnce.Do(func() { close(b.entered) })
+	<-b.unblock
+	return len(p), nil
+}
+
+func TestServerAbortStreamUnblocksBlockedWriter(t *testing.T) {
+	t.Run("explicit error", func(t *testing.T) {
+		bw := newBlockingTestWriter()
+		defer close(bw.unblock)
+
+		inR, inW := io.Pipe()
+		defer func() {
+			_ = inR.Close()
+			_ = inW.Close()
+		}()
+
+		srv := New(bw, Options{})
+		serveDone := make(chan error, 1)
+		go func() {
+			serveDone <- srv.Serve(t.Context(), inR)
+		}()
+
+		if _, err := inW.Write([]byte(`{"id":"1","op":"hello","params":{"protocol":1}}` + "\n")); err != nil {
+			t.Fatal(err)
+		}
+
+		select {
+		case <-bw.entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("writer did not enter Write")
+		}
+
+		stallErr := errors.New("stdout write stalled")
+		srv.AbortStream(stallErr)
+
+		// Serve must return the abort error while bw.Write is still blocked.
+		select {
+		case err := <-serveDone:
+			if !errors.Is(err, stallErr) {
+				t.Fatalf("Serve error = %v, want %v", err, stallErr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Serve deadlocked after AbortStream on blocked writer")
+		}
+	})
+
+	t.Run("nil error defaults to errStreamClosed", func(t *testing.T) {
+		bw := newBlockingTestWriter()
+		defer close(bw.unblock)
+
+		inR, inW := io.Pipe()
+		defer func() {
+			_ = inR.Close()
+			_ = inW.Close()
+		}()
+
+		srv := New(bw, Options{})
+		serveDone := make(chan error, 1)
+		go func() {
+			serveDone <- srv.Serve(t.Context(), inR)
+		}()
+
+		if _, err := inW.Write([]byte(`{"id":"1","op":"hello","params":{"protocol":1}}` + "\n")); err != nil {
+			t.Fatal(err)
+		}
+
+		select {
+		case <-bw.entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("writer did not enter Write")
+		}
+
+		srv.AbortStream(nil)
+
+		select {
+		case err := <-serveDone:
+			if !errors.Is(err, errStreamClosed) {
+				t.Fatalf("Serve error = %v, want %v", err, errStreamClosed)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Serve deadlocked after AbortStream(nil) on blocked writer")
+		}
+	})
+}
+
+func TestServerAbortStreamRepeatedCalls(t *testing.T) {
+	bw := newBlockingTestWriter()
+	defer close(bw.unblock)
+
+	inR, inW := io.Pipe()
+	defer func() {
+		_ = inR.Close()
+		_ = inW.Close()
+	}()
+
+	srv := New(bw, Options{})
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- srv.Serve(t.Context(), inR)
+	}()
+
+	if _, err := inW.Write([]byte(`{"id":"1","op":"hello","params":{"protocol":1}}` + "\n")); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-bw.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("writer did not enter Write")
+	}
+
+	firstErr := errors.New("first stall error")
+	secondErr := errors.New("second stall error")
+	srv.AbortStream(firstErr)
+	srv.AbortStream(secondErr)
+	srv.AbortStream(nil)
+
+	select {
+	case err := <-serveDone:
+		if !errors.Is(err, firstErr) {
+			t.Fatalf("Serve error = %v, want first error %v", err, firstErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Serve did not exit after repeated AbortStream calls")
+	}
+
+	// Calling AbortStream again after Serve has returned is a safe no-op.
+	srv.AbortStream(secondErr)
+}
+
+func TestServerAbortStreamNoAttachedSession(t *testing.T) {
+	var out bytes.Buffer
+	srv := New(&out, Options{})
+
+	// Calling AbortStream before any session attaches must be a safe no-op.
+	srv.AbortStream(errors.New("before attach"))
+	srv.AbortStream(nil)
+
+	// A subsequent Serve must still succeed cleanly.
+	req := `{"id":"1","op":"hello","params":{"protocol":1}}` + "\n"
+	if err := srv.Serve(t.Context(), strings.NewReader(req)); err != nil {
+		t.Fatalf("Serve after no-op AbortStream returned %v, want nil", err)
+	}
+	if out.Len() == 0 {
+		t.Fatal("expected hello response on output after no-op AbortStream")
+	}
+
+	// Calling AbortStream after Serve finishes must also be a safe no-op.
+	srv.AbortStream(errors.New("after detach"))
+}

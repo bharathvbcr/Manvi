@@ -363,6 +363,7 @@ func (s *Server) attach(ctx context.Context, r io.Reader, w io.Writer, onAbort f
 	s.protocolMismatch = false
 	s.host = ""
 	s.mu.Unlock()
+	s.clearActiveBundle()
 
 	s.openHostCalls()
 	if s.hostRPC != nil {
@@ -397,6 +398,7 @@ func (s *Server) attach(ctx context.Context, r io.Reader, w io.Writer, onAbort f
 		s.protocolMismatch = false
 		s.host = ""
 		s.mu.Unlock()
+		s.clearActiveBundle()
 		if streamErr := rw.streamErr(); streamErr != nil {
 			err = streamErr
 		}
@@ -719,6 +721,7 @@ func (s *Server) hello(raw json.RawMessage) (any, *Error) {
 		BudgetRPC:                    s.hostRPC != nil,
 		BudgetAuthorityEnforced:      budgetEnforced,
 		Governance:                   &governance,
+		ActivePolicyBundle:           governance.ActivePolicyBundle,
 		ManagedProviders:             s.router.managed(),
 		ManagedCapabilities:          s.router.managedCaps(),
 		OpLimits:                     s.opLimits(),
@@ -774,6 +777,23 @@ func (s *Server) streamFailed() bool {
 	rw := s.writer
 	s.mu.Unlock()
 	return rw != nil && rw.hasFailed()
+}
+
+// AbortStream marks the attached session's response stream as failed with err
+// (defaulting to errStreamClosed when err is nil), dropping queued frames and
+// unblocking Attach/Serve even if the underlying writer is stalled in Write.
+// It is a no-op when no session is attached and idempotent on repeated calls.
+func (s *Server) AbortStream(err error) {
+	s.mu.Lock()
+	rw := s.writer
+	s.mu.Unlock()
+	if rw == nil {
+		return
+	}
+	if err == nil {
+		err = errStreamClosed
+	}
+	rw.fail(err)
 }
 
 // errLineTooLarge reports a request line past the cap.
