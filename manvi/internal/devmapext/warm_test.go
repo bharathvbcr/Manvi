@@ -38,7 +38,7 @@ func TestDevmapExtWarmMCPHelperProcess(t *testing.T) {
 		if countFile == "" {
 			return
 		}
-		f, err := os.OpenFile(countFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		f, err := os.OpenFile(countFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600) // #nosec G304,G703 -- test helper log file
 		if err == nil {
 			_, _ = fmt.Fprintf(f, "%s\n", tag)
 			_ = f.Close()
