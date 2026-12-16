@@ -105,3 +105,60 @@ func TestWriteTranscriptFailsClosed(t *testing.T) {
 		t.Fatal("nil scrubber: want error, got nil")
 	}
 }
+
+func TestWriteTranscriptExcludesDiscardedStreamRetryChunks(t *testing.T) {
+	out := t.TempDir()
+	log := session.NewLog()
+	if _, err := log.Append(session.TurnStart, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := log.Append(session.StepStart, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := log.Append(session.AssistantChunk, llm.Chunk{Kind: llm.ChunkText, Text: "discarded partial fragment"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := log.Append(session.StreamRetried, session.StreamRetryData{
+		Step:        1,
+		Attempt:     1,
+		Of:          2,
+		TurnAttempt: 1,
+		TurnOf:      4,
+		Reason:      "stream truncated",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := log.Append(session.AssistantChunk, llm.Chunk{Kind: llm.ChunkText, Text: "final settled answer"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := log.Append(session.AssistantMessage, session.MessageData{
+		Message: llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock{Text: "final settled answer"}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := log.Append(session.StepEnd, session.StepEndData{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := log.Append(session.TurnEnd, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	path, err := WriteTranscript(out, "retry-task", 0, "m", log, llm.Usage{InputTokens: 10, OutputTokens: 5}, func(s string) string { return s })
+	if err != nil {
+		t.Fatalf("WriteTranscript: %v", err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	content := string(raw)
+	if strings.Contains(content, "discarded partial fragment") {
+		t.Fatalf("NDJSON transcript leaked discarded partial chunk:\n%s", content)
+	}
+	if !strings.Contains(content, "discarded partial output") {
+		t.Fatalf("NDJSON transcript missing StreamRetried notice:\n%s", content)
+	}
+	if !strings.Contains(content, "final settled answer") {
+		t.Fatalf("NDJSON transcript missing replacement answer:\n%s", content)
+	}
+}
