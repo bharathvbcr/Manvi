@@ -27,8 +27,10 @@ import (
 //go:embed protocol_schema.json
 var embeddedProtocolSchemaJSON []byte
 
-// ProtocolSchema mirrors bench/protocol_schema.json so Go and Python derive
-// their required protocol and provenance keys from one shared contract.
+// ProtocolSchema is the shape of protocol_schema.json, the one copy of the
+// protocol contract: this package embeds it and bench/mh/pool.py reads the
+// same file, so Go and Python derive their required protocol and provenance
+// keys from one source.
 type ProtocolSchema struct {
 	ProtocolSchemaVersion int      `json:"protocol_schema_version"`
 	ProtocolKeys          []string `json:"protocol_keys"`

@@ -1368,18 +1368,17 @@ with tempfile.TemporaryDirectory() as root:
 print("shared protocol schema & fail-closed versioned pooling guards")
 from mh.pool import PROTOCOL_SCHEMA_VERSION, PROVENANCE_KEYS  # noqa: E402
 
-_schema_path = os.path.join(HERE, "protocol_schema.json")
-_go_schema_path = os.path.join(os.path.dirname(HERE), "manvi", "cmd", "manvibench", "protocol_schema.json")
-_schema_doc = json.load(open(_schema_path, encoding="utf-8"))
+_schema_path = os.path.join(os.path.dirname(HERE), "manvi", "cmd", "manvibench", "protocol_schema.json")
+with open(_schema_path, encoding="utf-8") as _fh:
+    _schema_doc = json.load(_fh)
+check("there is one protocol schema file: bench/ carries no copy of it",
+      not os.path.exists(os.path.join(HERE, "protocol_schema.json")))
 check("PROTOCOL_KEYS loaded from protocol_schema.json has 24 keys",
       len(PROTOCOL_KEYS) == 24 and tuple(_schema_doc["protocol_keys"]) == PROTOCOL_KEYS)
 check("PROVENANCE_KEYS loaded from protocol_schema.json",
       tuple(_schema_doc["provenance_keys"]) == PROVENANCE_KEYS)
 check("PROTOCOL_SCHEMA_VERSION matches protocol_schema.json",
       PROTOCOL_SCHEMA_VERSION == _schema_doc["protocol_schema_version"] and PROTOCOL_SCHEMA_VERSION >= 1)
-if os.path.exists(_go_schema_path):
-    check("Go embedded protocol_schema.json is byte-identical to bench/protocol_schema.json",
-          open(_schema_path, "rb").read() == open(_go_schema_path, "rb").read())
 
 _FULL_VER = {k: None for k in PROTOCOL_KEYS}
 _FULL_VER.update(PROTO)

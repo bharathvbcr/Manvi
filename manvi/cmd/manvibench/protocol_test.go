@@ -16,16 +16,10 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
 )
 
-func TestEmbeddedProtocolSchemaMatchesBenchContract(t *testing.T) {
-	benchRoot := repoBenchRoot(t)
-	canonicalPath := filepath.Join(benchRoot, "protocol_schema.json")
-	canonical, err := os.ReadFile(canonicalPath)
-	if err != nil {
-		t.Fatalf("read %s: %v", canonicalPath, err)
-	}
-	if !bytes.Equal(bytes.TrimSpace(embeddedProtocolSchemaJSON), bytes.TrimSpace(canonical)) {
-		t.Fatalf("manvi/cmd/manvibench/protocol_schema.json drifted from %s; keep them byte-identical", canonicalPath)
-	}
+// TestEmbeddedProtocolSchemaLoads checks the one copy of the protocol
+// contract. bench/mh/pool.py reads this same file, so there is no second copy
+// to keep in sync.
+func TestEmbeddedProtocolSchemaLoads(t *testing.T) {
 	if sharedProtocolSchema.ProtocolSchemaVersion < 1 {
 		t.Fatalf("ProtocolSchemaVersion = %d, want >= 1", sharedProtocolSchema.ProtocolSchemaVersion)
 	}

@@ -14,9 +14,12 @@ here is either checked or refused.
 import json
 import os
 
+# The one copy of the protocol contract lives beside the Go runner that embeds
+# it (manvi/cmd/manvibench/protocol_schema.json); Python reads that file, so
+# there is no second copy to drift from it.
 _SCHEMA_PATH = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-    "protocol_schema.json",
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+    "manvi", "cmd", "manvibench", "protocol_schema.json",
 )
 
 
@@ -43,7 +46,7 @@ def _load_protocol_schema():
 # is deliberately absent: on an API arm the box that ran the loop is provenance,
 # not protocol, and making it a key would refuse to pool two identical remote
 # cells that happened to be launched from different laptops. Both PROTOCOL_KEYS
-# and PROVENANCE_KEYS are loaded from bench/protocol_schema.json so mh.pool,
+# and PROVENANCE_KEYS are loaded from manvi/cmd/manvibench/protocol_schema.json so mh.pool,
 # mh.runtime, and manvibench share a single contract.
 PROTOCOL_SCHEMA_VERSION, PROTOCOL_KEYS, PROVENANCE_KEYS = _load_protocol_schema()
 
