@@ -3243,7 +3243,8 @@ func (l *Loop) assembleRequest(ctx context.Context, prepared preparedHistory) (l
 	}
 
 	if l.cfg.AssertInvariant {
-		if err := session.AssertModelVisible(l.log, request.Messages); err != nil {
+		textOnlyTools := llm.RequiresTextOnlyToolHistory(ctx, l.cfg.Provider, request.Model)
+		if err := session.AssertModelVisibleFor(l.log, request.Messages, textOnlyTools); err != nil {
 			return llm.Request{}, err
 		}
 	}
