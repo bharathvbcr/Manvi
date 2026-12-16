@@ -1460,7 +1460,17 @@ def load_baseline(path):
     return doc
 
 
-def _cell_decoding_rates(cell):
+def _cell_has_decoding_telemetry(cell):
+    """Return True if a cell explicitly records decoding rates or tool_call_telemetry."""
+    if not isinstance(cell, dict):
+        return False
+    for k in ("malformed_rate_per_call", "fallback_rate_per_call", "repair_rate_per_call"):
+        if _finite_number(cell.get(k)) is not None:
+            return True
+    return isinstance(cell.get("tool_call_telemetry"), dict)
+
+
+def _cell_decoding_rates(cell, allow_legacy_zero=False):
     """Extract (malformed, fallback, repair) per-call rates for a report cell."""
     if not isinstance(cell, dict):
         return {"malformed": None, "fallback": None, "repair": None}
@@ -1478,9 +1488,10 @@ def _cell_decoding_rates(cell):
             "fallback": _finite_number(computed["fallback_rate_per_call"]),
             "repair": _finite_number(computed["repair_rate_per_call"]),
         }
-    # Legacy baseline cell without tool_call_telemetry: treat recorded calls as
-    # having 0.0 baseline decoding degradation so spikes in new runs are caught.
-    if tool_calls > 0:
+    # Legacy baseline cell without tool_call_telemetry: only default to 0.0 when
+    # explicitly requested for warn-only diagnostics; configured thresholds must
+    # fail closed rather than fabricating a 0.0 baseline.
+    if allow_legacy_zero and tool_calls > 0:
         return {"malformed": 0.0, "fallback": 0.0, "repair": 0.0}
     return {"malformed": None, "fallback": None, "repair": None}
 
@@ -1560,6 +1571,8 @@ def evaluate_regression_gate(
     missing_baseline_metrics = []
     unmeasurable_metrics = []
     regressed_metrics = []
+    missing_baseline_decoding = []
+    unmeasurable_decoding = []
     decoding_regressed = []
     decoding_warned = []
     cell_results = {}
@@ -1597,39 +1610,87 @@ def evaluate_regression_gate(
         cur_hi = _finite_number(cur.get("hi"))
         n_unserved = int(cur.get("n_unserved", 0) or 0)
 
-        base_dec = _cell_decoding_rates(base)
-        cur_dec = _cell_decoding_rates(cur)
+        base_has_dec = _cell_has_decoding_telemetry(base)
+        base_dec = _cell_decoding_rates(base, allow_legacy_zero=False)
+        base_dec_warn = _cell_decoding_rates(base, allow_legacy_zero=True)
+        cur_dec = _cell_decoding_rates(cur, allow_legacy_zero=False)
         dec_metrics = {}
         exceeded_metrics = []
         warned_metrics = []
+        missing_dec_metrics = []
+        unmeasurable_dec_metrics = []
         for mname in ("malformed", "fallback", "repair"):
-            b_rate = base_dec[mname]
-            c_rate = cur_dec[mname]
-            if b_rate is None and c_rate is not None:
-                b_rate = 0.0
-            inc = (c_rate - b_rate) if (b_rate is not None and c_rate is not None) else None
             max_inc = thresholds[mname]
-            exceeded = bool(max_inc is not None and inc is not None and inc > max_inc + eps)
-            warned = bool(max_inc is None and inc is not None and inc > eps)
-            if exceeded:
-                exceeded_metrics.append(mname)
-            elif warned:
-                warned_metrics.append(mname)
-            dec_metrics[mname] = {
-                "baseline_rate": b_rate,
-                "current_rate": c_rate,
-                "increase": inc,
-                "max_increase": max_inc,
-                "exceeded": exceeded,
-                "warned": warned,
-            }
+            c_rate = cur_dec[mname]
+            if max_inc is not None:
+                b_rate = base_dec[mname]
+                if not base_has_dec or b_rate is None:
+                    missing_dec_metrics.append(mname)
+                    missing_baseline_decoding.append({"cell": key, "metric": mname})
+                    dec_metrics[mname] = {
+                        "status": "missing_baseline_telemetry",
+                        "baseline_rate": None,
+                        "current_rate": c_rate,
+                        "increase": None,
+                        "max_increase": max_inc,
+                        "exceeded": False,
+                        "warned": False,
+                    }
+                    continue
+                if c_rate is None:
+                    unmeasurable_dec_metrics.append(mname)
+                    unmeasurable_decoding.append({"cell": key, "metric": mname})
+                    dec_metrics[mname] = {
+                        "status": "unmeasurable",
+                        "baseline_rate": b_rate,
+                        "current_rate": None,
+                        "increase": None,
+                        "max_increase": max_inc,
+                        "exceeded": False,
+                        "warned": False,
+                    }
+                    continue
+                inc = c_rate - b_rate
+                exceeded = bool(inc > max_inc + eps)
+                if exceeded:
+                    exceeded_metrics.append(mname)
+                dec_metrics[mname] = {
+                    "status": "regressed" if exceeded else "pass",
+                    "baseline_rate": b_rate,
+                    "current_rate": c_rate,
+                    "increase": inc,
+                    "max_increase": max_inc,
+                    "exceeded": exceeded,
+                    "warned": False,
+                }
+            else:
+                b_rate = base_dec_warn[mname]
+                if b_rate is None and c_rate is not None:
+                    b_rate = 0.0
+                inc = (c_rate - b_rate) if (b_rate is not None and c_rate is not None) else None
+                warned = bool(inc is not None and inc > eps)
+                if warned:
+                    warned_metrics.append(mname)
+                dec_metrics[mname] = {
+                    "status": "warned" if warned else "pass",
+                    "baseline_rate": b_rate,
+                    "current_rate": c_rate,
+                    "increase": inc,
+                    "max_increase": max_inc,
+                    "exceeded": False,
+                    "warned": warned,
+                }
         is_dec_regressed = bool(exceeded_metrics)
         is_dec_warned = bool(warned_metrics)
+        any_dec_missing = bool(missing_dec_metrics)
+        any_dec_unmeasurable = bool(unmeasurable_dec_metrics)
         dec_diag = {
             "regressed": is_dec_regressed,
             "warned": is_dec_warned,
             "exceeded_metrics": exceeded_metrics,
             "warned_metrics": warned_metrics,
+            "missing_baseline_metrics": missing_dec_metrics,
+            "unmeasurable_metrics": unmeasurable_dec_metrics,
             "metrics": dec_metrics,
         }
 
@@ -1774,9 +1835,9 @@ def evaluate_regression_gate(
                 regressed.append(key)
         elif is_dec_regressed:
             status = "decoding_regressed"
-        elif any_metric_missing:
+        elif any_metric_missing or any_dec_missing:
             status = "missing_baseline_metric"
-        elif any_metric_unmeasurable:
+        elif any_metric_unmeasurable or any_dec_unmeasurable:
             status = "unmeasurable"
         else:
             status = "pass"
@@ -1822,6 +1883,10 @@ def evaluate_regression_gate(
         failure_reasons.append("missing_baseline_metrics")
     if unmeasurable_metrics:
         failure_reasons.append("unmeasurable_metrics")
+    if missing_baseline_decoding:
+        failure_reasons.append("missing_baseline_decoding_telemetry")
+    if unmeasurable_decoding:
+        failure_reasons.append("unmeasurable_decoding_telemetry")
     if regressed:
         failure_reasons.append("regression")
     if regressed_metrics:
@@ -1852,6 +1917,8 @@ def evaluate_regression_gate(
         "pass_rate_regressed_cells": list(regressed),
         "decoding_regressed_cells": decoding_regressed,
         "decoding_warned_cells": decoding_warned,
+        "missing_baseline_decoding": missing_baseline_decoding,
+        "unmeasurable_decoding": unmeasurable_decoding,
         "missing_baseline_metrics": missing_baseline_metrics,
         "unmeasurable_metrics": unmeasurable_metrics,
         "regressed_metrics": regressed_metrics,
@@ -1944,6 +2011,14 @@ def _print_regression_gate(gate):
         print("\n  REGRESSED METRICS: "
               + ", ".join(f"{x['cell']}:{x['metric']}"
                           for x in gate["regressed_metrics"]))
+    if gate.get("missing_baseline_decoding"):
+        print("\n  MISSING BASELINE DECODING TELEMETRY: "
+              + ", ".join(f"{x['cell']}:{x['metric']}"
+                          for x in gate["missing_baseline_decoding"]))
+    if gate.get("unmeasurable_decoding"):
+        print("\n  UNMEASURABLE DECODING TELEMETRY: "
+              + ", ".join(f"{x['cell']}:{x['metric']}"
+                          for x in gate["unmeasurable_decoding"]))
     if gate.get("decoding_regressed_cells"):
         print("\n  TOOL-CALL DECODING REGRESSED CELLS:")
         for key in gate["decoding_regressed_cells"]:
