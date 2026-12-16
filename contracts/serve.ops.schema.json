@@ -4207,6 +4207,16 @@
             }
           }
         },
+        "disable_devcouncil": {
+          "type": "boolean",
+          "required": false,
+          "omitempty": true
+        },
+        "disable_devmap": {
+          "type": "boolean",
+          "required": false,
+          "omitempty": true
+        },
         "egress_consent": {
           "type": "object",
           "required": false,

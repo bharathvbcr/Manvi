@@ -41,6 +41,8 @@ Flags:
   --coverage PATH            Coverage profile for dcverify diff coverage (default: $MANVI_COVERAGE)
   --affected-tests           Opt in to running DevMap-selected affected tests inside OS containment
   --required-check NAME=CMD  Opt in to running a required verification check inside OS containment (repeatable)
+  --no-devmap                Disable DevMap impact analysis, context enrichment, and reviewer DevMap tools (ablation)
+  --no-devcouncil            Disable DevCouncil deterministic PR gate (prgate/dcverify) in this review (ablation)
   --rubric PATH              Trusted review rubric file outside the checkout
   --rubric-sha256 HEX        Expected SHA-256 of the rubric file
   --max-spend-usd FLOAT      Spend ceiling in USD (default: 2.0)
@@ -199,6 +201,8 @@ func reviewCommandWithModule(ctx context.Context, out, notes io.Writer, reg *fla
 		coveragePath   string
 		affectedTests  bool
 		requiredChecks reviewCheckList
+		noDevMap       bool
+		noDevCouncil   bool
 		rubricPath     string
 		rubricSHA      string
 		maxSpendUSD    float64
@@ -222,6 +226,8 @@ func reviewCommandWithModule(ctx context.Context, out, notes io.Writer, reg *fla
 	fs.StringVar(&coveragePath, "coverage", "", "coverage profile path")
 	fs.BoolVar(&affectedTests, "affected-tests", false, "opt in to running DevMap-selected affected tests inside OS containment")
 	fs.Var(&requiredChecks, "required-check", "opt in to running a required check in NAME=COMMAND format inside OS containment")
+	fs.BoolVar(&noDevMap, "no-devmap", false, "disable DevMap impact analysis, context enrichment, and reviewer DevMap tools")
+	fs.BoolVar(&noDevCouncil, "no-devcouncil", false, "disable DevCouncil deterministic PR gate (prgate/dcverify)")
 	fs.StringVar(&rubricPath, "rubric", "", "trusted rubric file path")
 	fs.StringVar(&rubricSHA, "rubric-sha256", "", "expected rubric SHA-256")
 	fs.Float64Var(&maxSpendUSD, "max-spend-usd", 2.0, "max spend in USD")
@@ -337,19 +343,21 @@ func reviewCommandWithModule(ctx context.Context, out, notes io.Writer, reg *fla
 	}
 
 	params := serve.PRReviewParams{
-		CheckoutPath:     absCheckout,
-		BaseSHA:          baseSHA,
-		HeadSHA:          headSHA,
-		Repository:       strings.TrimSpace(repository),
-		PullNumber:       pullNumber,
-		Title:            title,
-		Description:      description,
-		TaskID:           strings.TrimSpace(taskID),
-		Rubric:           rubric,
-		EgressConsent:    egressConsent,
-		CoveragePath:     coveragePath,
-		RequiredChecks:   requiredChecks,
-		RunAffectedTests: &affectedTests,
+		CheckoutPath:      absCheckout,
+		BaseSHA:           baseSHA,
+		HeadSHA:           headSHA,
+		Repository:        strings.TrimSpace(repository),
+		PullNumber:        pullNumber,
+		Title:             title,
+		Description:       description,
+		TaskID:            strings.TrimSpace(taskID),
+		Rubric:            rubric,
+		EgressConsent:     egressConsent,
+		CoveragePath:      coveragePath,
+		RequiredChecks:    requiredChecks,
+		RunAffectedTests:  &affectedTests,
+		DisableDevMap:     noDevMap,
+		DisableDevCouncil: noDevCouncil,
 		BudgetEnvelope: serve.PRReviewBudgetEnvelope{
 			MaxSpendNanoUSD: spendCeiling,
 			LedgerPath:      strings.TrimSpace(ledgerPath),
