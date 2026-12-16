@@ -16,12 +16,12 @@ Manvi's baseline local-model tool pipeline relies on post-hoc recovery after dec
 
 | Component | File | Behavior |
 |---|---|---|
-| Opt-in flag | `manvi/llm/local/constrained.go` | `MANVI_EXP_LOCAL_CONSTRAINED_TOOLS=1` (unset by default; baseline behavior unchanged). |
+| Opt-in flag | `manvi/llm/local/constrained.go` | `MANVI_EXP_LOCAL_CONSTRAINED_TOOLS=1` (default-off; unset, requests are unchanged). Scope: `llama.cpp` in text-prompt tool mode only. |
 | Non-serialized request fields | `manvi/llm/provider.go` | `Grammar` and `GuidedJSON` tagged `json:"-"` so session logs and hosted adapters never serialize them. Structured output uses the existing `llm.ResponseFormat`; this experiment adds no second response-format type. |
 | Wire emission gate | `manvi/llm/openaicompat/openaicompat.go` | `Options.SendConstrainedTools` (default `false`; enabled only by `manvi/llm/local`). Emits `grammar` or `guided_json` only when populated, `!req.NoToolCalls`, and `len(req.Tools) > 0`. `grammar` is sent only in text-fallback tool mode (no wire `tools` array), because `llama-server` refuses a request carrying both ("Cannot use custom grammar constraints with tools."); a model offered native tools gets no grammar. |
 | `llama.cpp` compiler | `manvi/llm/local/constrained.go` | Compiles offered `llm.ToolSchema`s to CRANE-style GBNF: optional unconstrained `<think>...</think>` (or prefilled `think-content "</think>"` when `AssumeReasoningPrefill` is true), followed by either schema-constrained `<tool_call>` JSON blocks or plain non-tool final text. |
-| `vLLM` compiler | `manvi/llm/local/constrained.go` | Compiles offered `llm.ToolSchema`s to an XGrammar-compatible `guided_json` schema (`anyOf` over `{name: {const: ...}, arguments: <schema>}`). vLLM's reasoning parser leaves `<think>` spans unconstrained. |
-| Runtime dispatch & fallback | `manvi/llm/local/adapter.go` | Dispatches using cached `Runtime`. Omits all constraint fields for `RuntimeOllama`, `RuntimeLMStudio`, `RuntimeUnidentified`, unknown/unprobed runtimes, hosted `openaicompat` providers (`xai`), `NoToolCalls: true`, zero tools, unsupported JSON Schema keywords (`$ref`, `$defs`, `allOf`, `not`, `if`/`then`/`else`, `patternProperties`, `pattern`, etc.), or exceeded complexity limits (`>64` tools, depth `>8`, `>64` properties/object, `>512` GBNF rules, `>64 KiB` output). |
+| `vLLM` compiler (not wired) | `manvi/llm/local/constrained.go` | `compileVLLMGuidedJSON` and `Request.GuidedJSON` are kept but not called from the request path: the vLLM arm is refused (Section 6). With the switch on, a vLLM request is sent as the baseline and the adapter reports "constrained decoding unsupported on vLLM" once. |
+| Runtime dispatch & fallback | `manvi/llm/local/adapter.go` | Dispatches using cached `Runtime`. With the switch on, every request with tools to constrain that goes out unconstrained says why in `Decoding.constrained_tools_skipped` (once per adapter per reason), which the agent records in the `decoding_compensated` session event and `manvi` prints as a degraded notice. Omits all constraint fields for `RuntimeVLLM`, `RuntimeOllama`, `RuntimeLMStudio`, `RuntimeUnidentified`, unknown/unprobed runtimes, hosted `openaicompat` providers (`xai`), `NoToolCalls: true`, zero tools, unsupported JSON Schema keywords (`$ref`, `$defs`, `allOf`, `not`, `if`/`then`/`else`, `patternProperties`, `pattern`, etc.), or exceeded complexity limits (`>64` tools, depth `>8`, `>64` properties/object, `>512` GBNF rules, `>64 KiB` output). |
 | Compilation cache | `manvi/llm/local/constrained.go` | Bounded (`64` entries), thread-safe cache keyed by `(Runtime, AssumeReasoningPrefill, sha256(offered tools))`, caching both compiled outputs and negative fallback decisions. |
 | Defense in depth | `openaicompat/recover.go`, `jsonrepair.go`, `agent/malformed.go` | Kept active unconditionally; any fallback or runtime-ignored constraint falls through cleanly to existing recovery. |
 
@@ -32,16 +32,16 @@ Manvi's baseline local-model tool pipeline relies on post-hoc recovery after dec
 ### 3.1 Arms
 
 - **Baseline (`MANVI_EXP_LOCAL_CONSTRAINED_TOOLS` unset)**: Native wire tools + `RecoverFromText` + `sanitizeJSONArgumentsReport` + `malformedController` (`DefaultMaxMalformedTotal = 6`).
-- **Treatment (`MANVI_EXP_LOCAL_CONSTRAINED_TOOLS=1`)**: Identical prompts, sampling (`temperature=0.6`, `top_p=0.95`, `top_k=20`, pinned `--seed`), and tools, plus runtime-dispatched `grammar` (`llama.cpp`) or `guided_json` (`vLLM`), with baseline recovery retained as defense in depth.
+- **Treatment (`MANVI_EXP_LOCAL_CONSTRAINED_TOOLS=1`)**: Identical prompts, sampling (`temperature=0.6`, `top_p=0.95`, `top_k=20`, pinned `--seed`), and tools, plus a `grammar` on `llama.cpp` in text-prompt tool mode, with baseline recovery retained as defense in depth.
 
 ### 3.2 Model and Runtime Matrix (7B–32B)
 
 | Model | Size | Runtime | Reasoning Parser / Prefill | Notes |
 |---|---:|---|---|---|
 | `Qwen2.5-Coder-7B-Instruct` | 7B | `llama.cpp` (`llama-server`) | Standard (`<think>` optional) | Small dense coding model; high baseline malformed-JSON rate |
-| `Qwen3-8B` | 8B | `llama.cpp` + `vLLM` (XGrammar) | `<think>...</think>` | Tests CRANE unconstrained reasoning + constrained tool handoff |
-| `Qwen2.5-Coder-14B-Instruct` | 14B | `llama.cpp` + `vLLM` (XGrammar) | Standard | Mid-size dense model; tests multi-step coding turns |
-| `Qwen3-32B` / `Qwen3.8-27B` | 27B–32B | `llama.cpp` + `vLLM` (XGrammar) | `<think>...</think>` | High-capability local tier; tests reasoning preservation & overhead |
+| `Qwen3-8B` | 8B | `llama.cpp` | `<think>...</think>` | Tests CRANE unconstrained reasoning + constrained tool handoff |
+| `Qwen2.5-Coder-14B-Instruct` | 14B | `llama.cpp` | Standard | Mid-size dense model; tests multi-step coding turns |
+| `Qwen3-32B` / `Qwen3.8-27B` | 27B–32B | `llama.cpp` | `<think>...</think>` | High-capability local tier; tests reasoning preservation & overhead |
 
 ### 3.3 Acceptance and Overhead Bounds
 
@@ -93,35 +93,27 @@ Verified by `TestCRANEGrammarMatchesValidAndRejectsMalformed`, `TestCRANEGrammar
 | Missing required argument or wrong primitive type (`"ten"` for `integer`) | **Rejected at decode time** | Tool validation error → retry step |
 | Invalid `enum` value or disallowed `additionalProperties` | **Rejected at decode time** | Tool validation error → retry step |
 | Unsupported JSON Schema keyword (`$ref`, `allOf`, `patternProperties`) | **Clean fallback** (constraint omitted) | Handles normally |
-| `RuntimeOllama`, `RuntimeLMStudio`, `RuntimeUnidentified`, hosted `xai` | **Constraint omitted** | Handles normally |
+| `RuntimeOllama`, `RuntimeLMStudio`, `RuntimeVLLM`, `RuntimeUnidentified`, hosted `xai` | **Constraint omitted** (reported when the switch is on) | Handles normally |
+| `<<tool_call>`, `<t<tool_call>` or `<think>` inside plain text | **Rejected at decode time** (a `<` can never begin an unchecked tag) | Text recovery may pick it up |
+| `a << b`, `x < y` in plain text; `<</think>` closing reasoning | **Accepted** | Accepted |
+
+The grammar checks run on the test file's own backtracking GBNF matcher (`parseGBNF`), not on a real llama.cpp grammar engine.
 
 ---
 
 ## 5. Live GPU A/B Evaluation Protocol
 
-Run paired baseline and treatment cells (llama.cpp cells need a model the server reports as text-fallback-only, since that is the only mode a grammar is sent in) on a GPU host with pinned seeds (`--seed 0 --repeat 5`) against `llama-server` (`llama.cpp`) and `vLLM` (`--guided-decoding-backend xgrammar --enable-reasoning`):
+Run paired baseline and treatment cells (llama.cpp cells need a model the server reports as text-fallback-only, since that is the only mode a grammar is sent in) on a GPU host with pinned seeds (`--seed 0 --repeat 5`) against `llama-server` (`llama.cpp`). There is no vLLM arm until Section 6's conditions are met:
 
 ```bash
 # Baseline (default, flag unset)
 manvi run --json --max-steps 40 -p "<task prompt>"
 
-# Treatment (CRANE / XGrammar constrained local tool decoding)
+# Treatment (CRANE constrained local tool decoding, llama.cpp text-prompt tool mode)
 MANVI_EXP_LOCAL_CONSTRAINED_TOOLS=1 manvi run --json --max-steps 40 -p "<task prompt>"
 ```
 
 Record each cell's model, runtime, arm, first-try valid tool-call rate, malformed steps per turn, `MalformedExhausted` rate, task pass rate, median TTFT and decode tok/s, with n and the per-arm spread across the repeats. No live GPU results have been collected yet.
-
----|---|---|---:|---:|---:|---:|---:|---:|
-| `Qwen2.5-Coder-7B-Instruct` | `llama.cpp` | Baseline | _TBD (GPU)_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
-| `Qwen2.5-Coder-7B-Instruct` | `llama.cpp` | `CONSTRAINED=1` | _TBD (GPU)_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
-| `Qwen3-8B` | `llama.cpp` | Baseline | _TBD (GPU)_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
-| `Qwen3-8B` | `llama.cpp` | `CONSTRAINED=1` | _TBD (GPU)_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
-| `Qwen3-8B` | `vLLM` | Baseline | _TBD (GPU)_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
-| `Qwen3-8B` | `vLLM` | `CONSTRAINED=1` | _TBD (GPU)_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
-| `Qwen2.5-Coder-14B-Instruct` | `llama.cpp` | Baseline | _TBD (GPU)_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
-| `Qwen2.5-Coder-14B-Instruct` | `llama.cpp` | `CONSTRAINED=1` | _TBD (GPU)_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
-| `Qwen3-32B` / `Qwen3.8-27B` | `vLLM` | Baseline | _TBD (GPU)_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
-| `Qwen3-32B` / `Qwen3.8-27B` | `vLLM` | `CONSTRAINED=1` | _TBD (GPU)_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
 
 ---
 
@@ -132,12 +124,12 @@ Record each cell's model, runtime, arm, first-try valid tool-call rate, malforme
 1. **Canonical key ordering in GBNF**: To keep GBNF grammar size $O(k)$ linear rather than $O(k!)$ / $O(2^k)$, object properties are constrained in deterministic sorted order (required keys first, optional keys second). Models fine-tuned to emit keys in a specific non-alphabetical order may experience slight token-probability distortion on the first key token; this should be monitored in the live GPU task pass-rate column.
 2. **Server-side grammar compilation warm-up**: While Manvi's Go-side compilation takes `~69 µs` cold (`3.12 µs` cached), `llama.cpp` and `vLLM` parse the transmitted grammar/schema per request unless the server caches compiled finite-state machines. XGrammar's grammar cache minimizes this on `vLLM`; `llama.cpp` TTFT overhead must be verified on 50+ tool surfaces.
 3. **llama.cpp grammar needs text-fallback mode**: `llama-server` refuses `grammar` together with a `tools` array, so the grammar is sent only when tools are rendered into the prompt (a model the server reports as unable to take native tools). A model given native tools is constrained by llama.cpp's own tool-call grammar, not this one.
-4. **vLLM `guided_json` limits**: vLLM removed the `guided_json` request field in v0.12.0 in favour of `structured_outputs`, so this arm applies only to older vLLM servers. The compiled schema is an `anyOf` over tool-call objects with no plain-text branch, so where a server applies it to the whole reply the model cannot finish a turn with a plain answer. Both must be resolved before the vLLM arm is run.
+4. **vLLM arm refused**: vLLM removed the `guided_json` request field in v0.12.0 in favour of `structured_outputs`, and the compiled schema is an `anyOf` over tool-call objects with no plain-text branch, so where a server applies it to the whole reply the model cannot finish a turn with a plain answer. Before the arm can be wired back it needs a `structured_outputs` port, a plain-text branch, and a live test against a vLLM server. Until then the compiler is kept but unwired, and a switched-on vLLM request is sent as the baseline with a once-per-adapter notice.
 5. **JSON Schema subset**: Tools using `$ref`, `allOf`, `patternProperties`, or regex `pattern` fall back cleanly to unconstrained decoding rather than risking grammar compilation errors or false rejections.
 
 ### Recommendation
 
-**Keep `MANVI_EXP_LOCAL_CONSTRAINED_TOOLS=1` opt-in** (off by default). Do not add CLI config flags, TUI toggles, or default-on rollout until the live 7B–32B GPU A/B sweep in Section 5 confirms:
+**Keep `MANVI_EXP_LOCAL_CONSTRAINED_TOOLS=1` opt-in** (off by default), scoped to `llama.cpp` in text-prompt tool mode. Do not add CLI config flags, TUI toggles, or default-on rollout until the live 7B–32B GPU A/B sweep in Section 5 confirms:
 - Measurable gains in first-try valid tool-call rate and `MalformedExhausted` reduction,
 - Zero task pass-rate regression beyond `--max-drop 0.05`, and
 - Server-side TTFT and decode tok/s overhead within the 5% budget.
