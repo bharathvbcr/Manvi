@@ -134,7 +134,8 @@ func BuildProvider(
 			region = bedrock.DefaultRegion
 		}
 		return meter(bedrock.New(bedrock.Config{
-			Region: strings.TrimSpace(region),
+			Region:   strings.TrimSpace(region),
+			Resolver: resolver,
 		}, resolve))
 	default:
 		return nil, fmt.Errorf("unknown provider %q (%s)", name, strings.Join(ProviderNames(), ", "))

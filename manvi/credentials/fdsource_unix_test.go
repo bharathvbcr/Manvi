@@ -170,3 +170,74 @@ func TestClaimFDRejectsBadDescriptorNumbers(t *testing.T) {
 		}
 	}
 }
+
+func TestClaimFDSuppliesBedrockSigV4BundleAndBearerToken(t *testing.T) {
+	t.Run("SigV4 bundle", func(t *testing.T) {
+		const (
+			ak = "ASIAFDSIGV4KEY0001"
+			sk = "fd-sigv4-secret-access-key-012345"
+			st = "fd-sigv4-session-token-0123456789"
+		)
+		t.Setenv("AWS_ACCESS_KEY_ID", "AKIA-ENV-MUST-LOSE")
+		t.Setenv("AWS_SECRET_ACCESS_KEY", "env-secret-must-lose")
+		t.Setenv("AWS_SESSION_TOKEN", "env-session-must-lose")
+		payload := `{"AWS_ACCESS_KEY_ID":"` + ak + `","AWS_SECRET_ACCESS_KEY":"` + sk + `","AWS_SESSION_TOKEN":"` + st + `"}`
+		fd := payloadFD(t, payload)
+		if err := claimWith(t, strconv.Itoa(fd)); err != nil {
+			t.Fatalf("ClaimFD: %v", err)
+		}
+		if !credentials.FDHolds("bedrock") {
+			t.Fatal("FDHolds(bedrock) = false, want true")
+		}
+		r := credentials.NewResolver()
+		bundle, err := r.ResolveBundle("bedrock")
+		if err != nil {
+			t.Fatalf("ResolveBundle(bedrock): %v", err)
+		}
+		for name, want := range map[string]string{
+			"AWS_ACCESS_KEY_ID":     ak,
+			"AWS_SECRET_ACCESS_KEY": sk,
+			"AWS_SESSION_TOKEN":     st,
+		} {
+			sec, ok := bundle.Get(name)
+			if !ok {
+				t.Fatalf("bundle missing %s", name)
+			}
+			got, err := sec.Reveal()
+			if err != nil || got != want {
+				t.Errorf("%s = %q (%v), want %q", name, got, err, want)
+			}
+			if sec.Source() != "credential fd" {
+				t.Errorf("%s source = %q, want %q", name, sec.Source(), "credential fd")
+			}
+		}
+		s := credentials.NewScrubber()
+		s.WatchAll(r)
+		for _, secret := range []string{ak, sk, st} {
+			if cleaned := s.Clean("echo " + secret); strings.Contains(cleaned, secret) {
+				t.Errorf("scrubber missed FD Bedrock secret %q: %s", secret, cleaned)
+			}
+		}
+	})
+
+	t.Run("bearer token", func(t *testing.T) {
+		const bearer = "fd-bedrock-bearer-token-0123456789"
+		fd := payloadFD(t, `{"AWS_BEARER_TOKEN_BEDROCK":"`+bearer+`"}`)
+		if err := claimWith(t, strconv.Itoa(fd)); err != nil {
+			t.Fatalf("ClaimFD: %v", err)
+		}
+		r := credentials.NewResolver()
+		bundle, err := r.ResolveBundle("bedrock")
+		if err != nil {
+			t.Fatalf("ResolveBundle(bedrock): %v", err)
+		}
+		sec, ok := bundle.Get("AWS_BEARER_TOKEN_BEDROCK")
+		if !ok {
+			t.Fatal("bundle missing AWS_BEARER_TOKEN_BEDROCK")
+		}
+		got, err := sec.Reveal()
+		if err != nil || got != bearer {
+			t.Fatalf("bearer = %q (%v), want %q", got, err, bearer)
+		}
+	})
+}

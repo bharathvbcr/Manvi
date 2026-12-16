@@ -35,12 +35,16 @@ const MaxCredentialFDPayload = 16 << 10
 // error rather than ignored, so a host that believes it delivered a credential
 // learns that this build does not take it.
 var fdCredentialProviders = map[string]string{
-	"ANTHROPIC_API_KEY": "anthropic",
+	"ANTHROPIC_API_KEY":        "anthropic",
+	"AWS_BEARER_TOKEN_BEDROCK": "bedrock",
+	"AWS_ACCESS_KEY_ID":        "bedrock",
+	"AWS_SECRET_ACCESS_KEY":    "bedrock",
+	"AWS_SESSION_TOKEN":        "bedrock",
 }
 
 var (
-	fdMu      sync.RWMutex
-	fdSecrets map[string]Secret // provider -> credential read from the fd
+	fdMu         sync.RWMutex
+	fdVarSecrets map[string]map[string]Secret // provider -> envVar -> credential read from the fd
 )
 
 // FDHolds reports whether the credential fd supplied provider's credential, so a
@@ -49,17 +53,21 @@ var (
 func FDHolds(provider string) bool {
 	fdMu.RLock()
 	defer fdMu.RUnlock()
-	_, ok := fdSecrets[provider]
-	return ok
+	return len(fdVarSecrets[provider]) > 0
 }
 
-// fdSource returns a copy of what ClaimFD kept, for NewResolver to seed.
-func fdSource() map[string]Secret {
+// fdVarSource returns a copy of what ClaimFD kept, keyed by provider and
+// variable name, for NewResolver to seed.
+func fdVarSource() map[string]map[string]Secret {
 	fdMu.RLock()
 	defer fdMu.RUnlock()
-	out := make(map[string]Secret, len(fdSecrets))
-	for provider, secret := range fdSecrets {
-		out[provider] = secret
+	out := make(map[string]map[string]Secret, len(fdVarSecrets))
+	for provider, vars := range fdVarSecrets {
+		copied := make(map[string]Secret, len(vars))
+		for envVar, secret := range vars {
+			copied[envVar] = secret
+		}
+		out[provider] = copied
 	}
 	return out
 }
@@ -100,7 +108,7 @@ func claimFD(lookup func(string) (string, bool), unset func(string) error, read 
 		return err
 	}
 	fdMu.Lock()
-	fdSecrets = secrets
+	fdVarSecrets = secrets
 	fdMu.Unlock()
 	return nil
 }
@@ -142,7 +150,7 @@ func readFD(fd int) ([]byte, error) {
 
 // parseFDPayload decodes exactly one JSON object of string to string. Its errors
 // never quote the payload: encoding/json's own messages are not forwarded.
-func parseFDPayload(data []byte) (map[string]Secret, error) {
+func parseFDPayload(data []byte) (map[string]map[string]Secret, error) {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	var entries map[string]string
 	if err := dec.Decode(&entries); err != nil || entries == nil {
@@ -154,7 +162,7 @@ func parseFDPayload(data []byte) (map[string]Secret, error) {
 	if len(entries) == 0 {
 		return nil, errors.New("credential fd: payload names no credential")
 	}
-	secrets := make(map[string]Secret, len(entries))
+	secrets := make(map[string]map[string]Secret, len(entries))
 	for name, value := range entries {
 		provider, known := fdCredentialProviders[name]
 		if !known {
@@ -164,7 +172,10 @@ func parseFDPayload(data []byte) (map[string]Secret, error) {
 		if value == "" {
 			return nil, errors.New("credential fd: payload has an empty credential")
 		}
-		secrets[provider] = NewSecret(value, "credential fd")
+		if secrets[provider] == nil {
+			secrets[provider] = make(map[string]Secret)
+		}
+		secrets[provider][name] = NewSecret(value, "credential fd")
 	}
 	return secrets, nil
 }
