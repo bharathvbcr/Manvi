@@ -245,6 +245,13 @@ const (
 	// support it (>= 12288 tokens). Smaller positive context windows scale the
 	// floor proportionally (ContextWindow / 3) down to minSmallThreshold so
 	// proactive compaction and overflow recovery still trigger on 2K–8K models.
+	//
+	// These are design constants, not measurements. The divisor 3 is chosen so
+	// the 4096 floor is reached exactly at a 12288-token window (3 × 4096),
+	// which keeps every larger window's Threshold() bit-for-bit unchanged.
+	// minSmallThreshold = 256 is the smallest prompt budget left after a
+	// system prompt and one short exchange; below it compaction has nothing
+	// useful to keep, so the floor stops shrinking there.
 	minThreshold      = 4096
 	minSmallThreshold = 256
 	maxThreshold      = 1 << 28

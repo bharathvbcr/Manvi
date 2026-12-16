@@ -2,7 +2,6 @@ package agent
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"math"
 	"testing"
@@ -160,7 +159,7 @@ func TestPlanCompactionForProactivelyCompactsSmallWindows(t *testing.T) {
 				msgs = append(msgs, llm.Message{
 					Role: llm.RoleAssistant,
 					Content: []llm.ContentBlock{
-						llm.ToolCallBlock{ID: id, Name: "Read", Arguments: json.RawMessage(`{}`)},
+						llm.ToolCallBlock{ID: id, Name: "Read", Arguments: []byte(`{}`)},
 					},
 				})
 				msgs = append(msgs, toolResultMsg(id, bigOutput(tc.lines, fmt.Sprintf("r%d", i))))

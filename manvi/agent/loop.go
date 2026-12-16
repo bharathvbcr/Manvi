@@ -783,6 +783,11 @@ func (l *Loop) budgetFor(ctx context.Context) Budget {
 	if reserved > window/2 {
 		reserved = window / 2
 	}
+	// window/8 is a design constant, not a measurement: it makes the overhead
+	// reach templateOverhead exactly at a 16384-token window (16384 / 8 =
+	// 2048), so every window from 16K up keeps the fixed 2048, and a smaller
+	// window gives up an eighth of itself instead of a fixed 2048 that would
+	// eat half of a 4K window before history gets any of it.
 	overhead := templateOverhead
 	if scaled := window / 8; scaled < overhead {
 		overhead = scaled
@@ -796,7 +801,12 @@ const (
 	minToolResultCapBytes = 4 << 10
 	// minSmallToolResultCapBytes is the safety floor for small context windows
 	// (threshold < minThreshold) so a single tool result scales down with the
-	// prompt budget instead of overflowing the next turn.
+	// prompt budget instead of overflowing the next turn. 512 bytes and the
+	// threshold/2 scaling in toolResultCapBytesFor are design constants, not
+	// measurements: at the conservative toolResultBytesPerToken of 3, half a
+	// threshold in bytes is about a sixth of it in tokens, so one capped
+	// result cannot take over the prompt budget; 512 bytes keeps an error
+	// message or a short listing readable on the smallest window.
 	minSmallToolResultCapBytes = 512
 	// baseToolResultCapCeiling is the ceiling for a 32K context window; larger
 	// windows scale up to maxToolResultCapBytes.
