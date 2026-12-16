@@ -47,6 +47,7 @@ type MaviStartParams struct {
 	Provider          string  `json:"provider"`
 	Cwd               string  `json:"cwd"`
 	Mode              string  `json:"mode"`
+	Model             string  `json:"model,omitempty"`
 	AcknowledgeBypass bool    `json:"acknowledge_bypass,omitempty"`
 	Resume            string  `json:"resume,omitempty"`
 	MaxTurns          int     `json:"max_turns,omitempty"`
@@ -392,6 +393,7 @@ func (r *ManagedRunner) MaviStart(ctx context.Context, raw json.RawMessage) (Mav
 		Provider:          in.Provider,
 		Cwd:               in.Cwd,
 		Mode:              in.Mode,
+		Model:             strings.TrimSpace(in.Model),
 		AcknowledgeBypass: in.AcknowledgeBypass,
 		Resume:            in.Resume,
 		MaxTurns:          in.MaxTurns,

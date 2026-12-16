@@ -3513,6 +3513,11 @@
           "type": "string",
           "required": true
         },
+        "model": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
         "provider": {
           "type": "string",
           "required": true

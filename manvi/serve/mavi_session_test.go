@@ -848,3 +848,36 @@ func TestMaviPollReportsEndedOnlyAfterBacklogIsDelivered(t *testing.T) {
 		t.Fatalf("cursor last page = %+v, want tail-5 and ended", last)
 	}
 }
+
+func TestMaviStartForwardsModelToCodingAgentOptions(t *testing.T) {
+	provider := newFakeMaviProvider(6161)
+	var captured codingagent.Options
+	managed, err := NewMaviManagedRunner(
+		func(_ context.Context, opts codingagent.Options) (ManagedSession, error) {
+			captured = opts
+			return provider, nil
+		},
+		func(err error) string { return err.Error() },
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = managed.Close() }()
+
+	startRaw, err := json.Marshal(map[string]any{
+		"session_id": "sess-model-forward",
+		"provider":   "manvi",
+		"cwd":        t.TempDir(),
+		"mode":       "ask",
+		"model":      "qwen2.5-coder:14b",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, serr := managed.MaviStart(context.Background(), startRaw); serr != nil {
+		t.Fatalf("MaviStart: %+v", serr)
+	}
+	if captured.Model != "qwen2.5-coder:14b" {
+		t.Fatalf("captured codingagent.Options.Model = %q, want %q", captured.Model, "qwen2.5-coder:14b")
+	}
+}
