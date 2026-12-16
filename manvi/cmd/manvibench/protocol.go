@@ -27,9 +27,11 @@ const (
 	maxOllamaVersionBytes    = 64 * 1024
 )
 
-// buildProtocol constructs the episode/summary protocol map with all 17
+// buildProtocol constructs the episode/summary protocol map with all 24
 // PROTOCOL_KEYS required by bench/mh/pool.py, plus provenance (env_client_node)
-// and manvibench metadata (runner, containment).
+// and manvibench metadata (runner, containment). Keys that do not apply to a
+// run are explicitly set to nil so they serialize as JSON null rather than
+// being omitted.
 //
 // Local vs hosted serving semantics match bench/mh/runtime.py:serving_env:
 //   - For local models, env_node / env_gpu / env_platform / env_ollama_version
@@ -45,6 +47,7 @@ func buildProtocol(
 	providerName string,
 	maxSteps int,
 	allowUncontained bool,
+	extMeta ExternalSuiteMeta,
 ) map[string]any {
 	hostNode, _ := os.Hostname()
 	var clientNode any
@@ -133,27 +136,53 @@ func buildProtocol(
 		reasoningEffort = cfg.Effort
 	}
 
+	strictToolDecoding := cfg.StrictToolDecoding || (providerName == local.Name && local.ConstrainedToolsEnvEnabled())
+
+	var (
+		externalSuite        any
+		externalSuiteVersion any
+		externalSplitID      any
+	)
+	if strings.TrimSpace(cfg.ManifestPath) != "" {
+		if s := strings.TrimSpace(extMeta.Suite); s != "" {
+			externalSuite = s
+		}
+		if s := strings.TrimSpace(extMeta.SuiteVersion); s != "" {
+			externalSuiteVersion = s
+		}
+		if s := strings.TrimSpace(extMeta.SplitID); s != "" {
+			externalSplitID = s
+		}
+	}
+
 	return map[string]any{
-		"runner":             "manvibench",
-		"max_steps":          maxSteps,
-		"max_wall":           int(cfg.Timeout.Seconds()),
-		"num_ctx":            numCtx,
-		"num_predict":        numPredict,
-		"temperature":        temperature,
-		"top_p":              topP,
-		"think":              cfg.Think,
-		"reasoning_effort":   reasoningEffort,
-		"share_gpu":          cfg.ShareGPU,
-		"concurrency":        1,
-		"shell_env":          "scrubbed",
-		"env_node":           envNode,
-		"env_gpu":            envGPU,
-		"env_platform":       envPlatform,
-		"env_ollama_version": envOllamaVersion,
-		"env_api_provider":   envAPIProvider,
-		"env_api_endpoint":   envAPIEndpoint,
-		"env_client_node":    clientNode,
-		"containment":        !allowUncontained,
+		"runner":                 "manvibench",
+		"max_steps":              maxSteps,
+		"max_wall":               int(cfg.Timeout.Seconds()),
+		"num_ctx":                numCtx,
+		"num_predict":            numPredict,
+		"temperature":            temperature,
+		"top_p":                  topP,
+		"think":                  cfg.Think,
+		"reasoning_effort":       reasoningEffort,
+		"share_gpu":              cfg.ShareGPU,
+		"concurrency":            1,
+		"shell_env":              "scrubbed",
+		"strict_tool_decoding":   strictToolDecoding,
+		"local_runtime":          nil,
+		"local_base_url":         nil,
+		"local_base_url_class":   nil,
+		"env_node":               envNode,
+		"env_gpu":                envGPU,
+		"env_platform":           envPlatform,
+		"env_ollama_version":     envOllamaVersion,
+		"env_api_provider":       envAPIProvider,
+		"env_api_endpoint":       envAPIEndpoint,
+		"external_suite":         externalSuite,
+		"external_suite_version": externalSuiteVersion,
+		"external_split_id":      externalSplitID,
+		"env_client_node":        clientNode,
+		"containment":            !allowUncontained,
 	}
 }
 

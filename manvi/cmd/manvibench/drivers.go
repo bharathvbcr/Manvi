@@ -74,6 +74,9 @@ type EpisodeRequest struct {
 	// ResolvedLocal is the local endpoint Run resolved and vetted for a
 	// --provider local cell; the in-process driver serves the episode from it.
 	ResolvedLocal resolvedLocalEndpoint
+	// StrictToolDecoding explicitly enables constrained local tool decoding on
+	// the local adapter without mutating process-wide environment variables.
+	StrictToolDecoding bool
 	// DevMapEnabled tells the in-process agent the sandbox carries a DevMap
 	// index (--devmap-mode=on); ExtraDenyPaths are further paths its OS
 	// containment denies (the control arm's host devmap binaries).
@@ -280,6 +283,7 @@ func (d *ManviInProcessDriver) RunEpisode(ctx context.Context, req EpisodeReques
 				}
 				return req.ResolvedLocal.BaseURL, nil
 			},
+			LocalConstrainedTools: req.StrictToolDecoding,
 		},
 	})
 	if err != nil {

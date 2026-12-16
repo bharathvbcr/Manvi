@@ -1189,3 +1189,73 @@ func TestSwitchedOnUnconstrainedRequestsSayWhy(t *testing.T) {
 		t.Error("firstConstraintSkip must report each non-empty reason exactly once per adapter")
 	}
 }
+
+// TestConstrainedToolsExplicitConfigWithoutEnv pins that local.Config.ConstrainedTools
+// enables constrained decoding on a single adapter instance without mutating
+// process-wide environment variables, while preserving default-off behavior.
+func TestConstrainedToolsExplicitConfigWithoutEnv(t *testing.T) {
+	t.Setenv(ConstrainedToolsEnvVar, "")
+
+	var captured map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		raw, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+		_ = json.Unmarshal(raw, &captured)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))
+	}))
+	defer srv.Close()
+
+	// Default-off when both Config.ConstrainedTools and env var are unset.
+	offAdapter := New(Config{BaseURL: srv.URL + "/v1", SupportsTools: true, AssumeModelServed: true}, nil)
+	offAdapter.cacheRuntime(RuntimeLlamaCPP, Dimensions{}, false)
+	offReq := llm.Request{Model: "test-model", Tools: sampleCodingTools()}
+	if reason := offAdapter.applyConstrainedTools(&offReq, openaicompat.ToolModeTextFallback); reason != "" || offReq.Grammar != "" {
+		t.Fatalf("default-off adapter applied constraint or skipped: reason=%q grammar=%v", reason, offReq.Grammar != "")
+	}
+
+	// Explicit Config.ConstrainedTools=true sends CRANE grammar over the wire
+	// with MANVI_EXP_LOCAL_CONSTRAINED_TOOLS unset.
+	onAdapter := New(Config{
+		BaseURL:           srv.URL + "/v1",
+		SupportsTools:     true,
+		AssumeModelServed: true,
+		ConstrainedTools:  true,
+	}, nil)
+	onAdapter.cacheRuntime(RuntimeLlamaCPP, Dimensions{}, false)
+	onAdapter.dimMu.Lock()
+	if onAdapter.dims == nil {
+		onAdapter.dims = map[string]dimEntry{}
+	}
+	onAdapter.dims["test-model"] = dimEntry{
+		dims: Dimensions{CapabilitiesKnown: true, SupportsCompletion: true, ContextWindow: 32768},
+		at:   onAdapter.now(),
+	}
+	onAdapter.dimMu.Unlock()
+
+	stream, err := onAdapter.Stream(context.Background(), llm.Request{
+		Model:    "test-model",
+		Messages: []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "hello"}}}},
+		Tools:    sampleCodingTools(),
+	})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	for {
+		if _, err := stream.Next(); err != nil {
+			break
+		}
+	}
+	_ = stream.Close()
+
+	if ConstrainedToolsEnvEnabled() {
+		t.Fatal("ConstrainedToolsEnvEnabled() became true; Config.ConstrainedTools must not mutate env")
+	}
+	g, ok := captured["grammar"].(string)
+	if !ok || !strings.Contains(g, "tool-call-body ::=") {
+		t.Fatalf("Config.ConstrainedTools=true sent no CRANE grammar; keys: %v", mapKeys(captured))
+	}
+}

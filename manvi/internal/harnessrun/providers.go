@@ -27,11 +27,12 @@ import (
 // sharing the single provider construction switch. The local adapter's settings
 // are not a hook: DefaultLocalConfig is their one reader.
 type ProviderHooks struct {
-	AnthropicWorkspace   func(name string) string
-	ArmAnthropicFallback func(adapter *anthropic.Adapter, resolver *credentials.Resolver, notes io.Writer) error
-	ApplyWebSearch       func(adapter *anthropic.Adapter, reg *flags.Registry) error
-	MeterHosted          func(ctx context.Context, provider llm.Provider) (llm.Provider, error)
-	ResolveLocalEndpoint func(ctx context.Context, reg *flags.Registry, declared string, resolve func() (credentials.Secret, error), notes io.Writer, preferredModel string) (string, func() (credentials.Secret, error))
+	AnthropicWorkspace    func(name string) string
+	ArmAnthropicFallback  func(adapter *anthropic.Adapter, resolver *credentials.Resolver, notes io.Writer) error
+	ApplyWebSearch        func(adapter *anthropic.Adapter, reg *flags.Registry) error
+	MeterHosted           func(ctx context.Context, provider llm.Provider) (llm.Provider, error)
+	ResolveLocalEndpoint  func(ctx context.Context, reg *flags.Registry, declared string, resolve func() (credentials.Secret, error), notes io.Writer, preferredModel string) (string, func() (credentials.Secret, error))
+	LocalConstrainedTools bool
 }
 
 // ProviderNames returns the supported provider adapter names, sorted. It is the
@@ -119,6 +120,9 @@ func BuildProvider(
 		adapterCredential := resolve
 		if hooks.ResolveLocalEndpoint != nil {
 			cfg.BaseURL, adapterCredential = hooks.ResolveLocalEndpoint(ctx, reg, cfg.BaseURL, resolve, notes, preferredModel)
+		}
+		if hooks.LocalConstrainedTools {
+			cfg.ConstrainedTools = true
 		}
 		return local.New(cfg, adapterCredential), nil
 	case labs.Name:

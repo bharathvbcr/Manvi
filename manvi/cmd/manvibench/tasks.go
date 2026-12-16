@@ -47,7 +47,18 @@ type TaskMeta struct {
 // TaskManifest is the JSON schema for a standalone public-repo task manifest
 // passed via --manifest.
 type TaskManifest struct {
-	Tasks []TaskMeta `json:"tasks"`
+	ExternalSuite        string     `json:"external_suite,omitempty"`
+	ExternalSuiteVersion string     `json:"external_suite_version,omitempty"`
+	ExternalSplitID      string     `json:"external_split_id,omitempty"`
+	Tasks                []TaskMeta `json:"tasks"`
+}
+
+// ExternalSuiteMeta carries optional external benchmark suite provenance read
+// from a TaskManifest or CLI overrides and stamped into protocol.external_suite*.
+type ExternalSuiteMeta struct {
+	Suite        string
+	SuiteVersion string
+	SplitID      string
 }
 
 // Task is one coding benchmark task loaded from bench/tasks/<name>/ or a
@@ -68,22 +79,35 @@ func (t Task) IsRepoTask() bool {
 // LoadTasksFromManifest loads pinned public-repo (or local) tasks from a JSON
 // manifest file, optionally filtered by task name.
 func LoadTasksFromManifest(manifestPath string, names []string) ([]Task, error) {
+	tasks, _, err := LoadManifest(manifestPath, names)
+	return tasks, err
+}
+
+// LoadManifest loads pinned public-repo (or local) tasks and optional external
+// suite provenance from a JSON manifest file, optionally filtered by task name.
+func LoadManifest(manifestPath string, names []string) ([]Task, ExternalSuiteMeta, error) {
 	absManifest, err := filepath.Abs(manifestPath)
 	if err != nil {
-		return nil, fmt.Errorf("resolve manifest %q: %w", manifestPath, err)
+		return nil, ExternalSuiteMeta{}, fmt.Errorf("resolve manifest %q: %w", manifestPath, err)
 	}
 	raw, err := os.ReadFile(absManifest)
 	if err != nil {
-		return nil, fmt.Errorf("read manifest %q: %w", absManifest, err)
+		return nil, ExternalSuiteMeta{}, fmt.Errorf("read manifest %q: %w", absManifest, err)
 	}
 	var manifest TaskManifest
 	if err := json.Unmarshal(raw, &manifest); err != nil {
 		// Also accept a bare JSON array of TaskMeta for convenience.
 		var list []TaskMeta
 		if listErr := json.Unmarshal(raw, &list); listErr != nil {
-			return nil, fmt.Errorf("parse manifest %q: %w", absManifest, err)
+			return nil, ExternalSuiteMeta{}, fmt.Errorf("parse manifest %q: %w", absManifest, err)
 		}
 		manifest.Tasks = list
+	}
+
+	extMeta := ExternalSuiteMeta{
+		Suite:        strings.TrimSpace(manifest.ExternalSuite),
+		SuiteVersion: strings.TrimSpace(manifest.ExternalSuiteVersion),
+		SplitID:      strings.TrimSpace(manifest.ExternalSplitID),
 	}
 
 	want := map[string]bool{}
@@ -98,7 +122,7 @@ func LoadTasksFromManifest(manifestPath string, names []string) ([]Task, error) 
 	found := map[string]bool{}
 	for i, meta := range manifest.Tasks {
 		if strings.TrimSpace(meta.Name) == "" {
-			return nil, fmt.Errorf("manifest %s: task[%d] missing name", absManifest, i)
+			return nil, ExternalSuiteMeta{}, fmt.Errorf("manifest %s: task[%d] missing name", absManifest, i)
 		}
 		if len(want) > 0 && !want[meta.Name] {
 			continue
@@ -108,17 +132,17 @@ func LoadTasksFromManifest(manifestPath string, names []string) ([]Task, error) 
 		}
 		if meta.Repo != nil {
 			if err := validateRepoSpec(meta.Name, meta.Repo); err != nil {
-				return nil, err
+				return nil, ExternalSuiteMeta{}, err
 			}
 		} else {
-			return nil, fmt.Errorf("manifest %s: task %q missing repo specification", absManifest, meta.Name)
+			return nil, ExternalSuiteMeta{}, fmt.Errorf("manifest %s: task %q missing repo specification", absManifest, meta.Name)
 		}
 		instruction := strings.TrimSpace(meta.Prompt)
 		if instruction == "" {
-			return nil, fmt.Errorf("manifest %s: task %q missing prompt", absManifest, meta.Name)
+			return nil, ExternalSuiteMeta{}, fmt.Errorf("manifest %s: task %q missing prompt", absManifest, meta.Name)
 		}
 		if len(meta.VerifyCommand) == 0 {
-			return nil, fmt.Errorf("manifest %s: task %q missing verify_command", absManifest, meta.Name)
+			return nil, ExternalSuiteMeta{}, fmt.Errorf("manifest %s: task %q missing verify_command", absManifest, meta.Name)
 		}
 		tasks = append(tasks, Task{
 			Meta:        meta,
@@ -141,10 +165,10 @@ func LoadTasksFromManifest(manifestPath string, names []string) ([]Task, error) 
 		}
 		if len(missing) > 0 {
 			sort.Strings(missing)
-			return nil, fmt.Errorf("no such task(s) in manifest: %s", strings.Join(missing, ", "))
+			return nil, ExternalSuiteMeta{}, fmt.Errorf("no such task(s) in manifest: %s", strings.Join(missing, ", "))
 		}
 	}
-	return tasks, nil
+	return tasks, extMeta, nil
 }
 
 // LoadTasks loads all tasks (or the requested subset) from tasksDir in sorted

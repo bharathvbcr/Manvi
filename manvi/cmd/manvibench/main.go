@@ -29,51 +29,55 @@ func main() {
 func runCLI(args []string) error {
 	fs := flag.NewFlagSet("manvibench", flag.ContinueOnError)
 	var (
-		benchRoot          string
-		tasksDir           string
-		manifestPath       string
-		resultsDir         string
-		workDir            string
-		provider           string
-		replayDir          string
-		model              string
-		localRuntime       string
-		configName         string
-		tag                string
-		tasksCSV           string
-		harnessesCSV       string
-		manviCLI           bool
-		scheduleMode       string
-		scheduleSeed       int64
-		repeat             int
-		repOffset          int
-		maxSteps           int
-		timeout            time.Duration
-		effort             string
-		effortCeiling      string
-		seedVal            int
-		tempVal            float64
-		topPVal            float64
-		numCtx             int
-		numPredict         int
-		think              bool
-		baseURL            string
-		coreToolsOnly      bool
-		force              bool
-		shareGPU           bool
-		allowUncontained   bool
-		transcripts        bool
-		allowRemoteBase    bool
-		allowClone         bool
-		devmapMode         string
-		devmapBin          string
-		devmapSHA256       string
-		endOfTurnCheck     bool
-		dcverifyGate       bool
-		dcverifyBin        string
-		postTurnMaxBounces int
-		cpuProfile         string
-		memProfile         string
+		benchRoot            string
+		tasksDir             string
+		manifestPath         string
+		resultsDir           string
+		workDir              string
+		provider             string
+		replayDir            string
+		model                string
+		localRuntime         string
+		configName           string
+		tag                  string
+		tasksCSV             string
+		harnessesCSV         string
+		manviCLI             bool
+		scheduleMode         string
+		scheduleSeed         int64
+		repeat               int
+		repOffset            int
+		maxSteps             int
+		timeout              time.Duration
+		effort               string
+		effortCeiling        string
+		seedVal              int
+		tempVal              float64
+		topPVal              float64
+		numCtx               int
+		numPredict           int
+		think                bool
+		strictToolDecoding   bool
+		externalSuite        string
+		externalSuiteVersion string
+		externalSplitID      string
+		baseURL              string
+		coreToolsOnly        bool
+		force                bool
+		shareGPU             bool
+		allowUncontained     bool
+		transcripts          bool
+		allowRemoteBase      bool
+		allowClone           bool
+		devmapMode           string
+		devmapBin            string
+		devmapSHA256         string
+		endOfTurnCheck       bool
+		dcverifyGate         bool
+		dcverifyBin          string
+		postTurnMaxBounces   int
+		cpuProfile           string
+		memProfile           string
 	)
 	fs.StringVar(&benchRoot, "bench-root", defaultBenchRoot(), "Path to the bench/ directory")
 	fs.StringVar(&tasksDir, "tasks-dir", "", "Path to bench/tasks/ (default: <bench-root>/tasks)")
@@ -103,6 +107,10 @@ func runCLI(args []string) error {
 	fs.IntVar(&numCtx, "num-ctx", 0, "Context window size in tokens, 0 uses the server default (--provider local only)")
 	fs.IntVar(&numPredict, "num-predict", 0, "Maximum output tokens per turn, 0 uses the server default (--provider local only)")
 	fs.BoolVar(&think, "think", false, "Declare the local server supports reasoning (--provider local only)")
+	fs.BoolVar(&strictToolDecoding, "strict-tool-decoding", false, "Enable CRANE-style constrained local tool decoding (--provider local only)")
+	fs.StringVar(&externalSuite, "external-suite", "", "External benchmark suite name override (--manifest runs only)")
+	fs.StringVar(&externalSuiteVersion, "external-suite-version", "", "External benchmark suite version override (--manifest runs only)")
+	fs.StringVar(&externalSplitID, "external-split-id", "", "External benchmark split ID override (--manifest runs only)")
 	fs.StringVar(&baseURL, "base-url", "", "Override the provider API base URL (local, xai and gemini only; e.g. http://127.0.0.1:8000/v1)")
 	fs.BoolVar(&coreToolsOnly, "core-tools-only", false, "Restrict offered tools to the core subset")
 	fs.BoolVar(&force, "force", false, "Re-run episodes even if {task}.rep{n}.json already exists")
@@ -180,51 +188,55 @@ func runCLI(args []string) error {
 	defer stop()
 
 	res, err := Run(ctx, RunnerConfig{
-		BenchRoot:          benchRoot,
-		TasksDir:           tasksDir,
-		ManifestPath:       manifestPath,
-		ResultsDir:         resultsDir,
-		WorkDir:            workDir,
-		Provider:           provider,
-		ReplayDir:          replayDir,
-		Model:              model,
-		Runtime:            localRuntime,
-		ConfigName:         configName,
-		Tag:                tag,
-		Tasks:              taskNames,
-		Harnesses:          harnessNames,
-		ManviCLI:           manviCLI,
-		ScheduleMode:       scheduleMode,
-		ScheduleSeed:       scheduleSeed,
-		Repeat:             repeat,
-		RepOffset:          repOffset,
-		MaxSteps:           maxSteps,
-		Timeout:            timeout,
-		Effort:             effort,
-		EffortCeiling:      effortCeiling,
-		Seed:               seedPtr,
-		Temperature:        tempPtr,
-		TopP:               topPPtr,
-		NumCtx:             numCtx,
-		NumPredict:         numPredict,
-		Think:              think,
-		BaseURL:            baseURL,
-		CoreToolsOnly:      coreToolsOnly,
-		Force:              force,
-		ShareGPU:           shareGPU,
-		AllowUncontained:   allowUncontained,
-		Transcripts:        transcripts,
-		AllowRemoteBaseURL: allowRemoteBase,
-		AllowNetworkClone:  allowClone,
-		DevMapMode:         devmapMode,
-		DevMapBin:          devmapBin,
-		DevMapSHA256:       devmapSHA256,
-		EndOfTurnCheck:     endOfTurnCheck,
-		DCVerifyGate:       dcverifyGate,
-		DCVerifyBin:        dcverifyBin,
-		PostTurnMaxBounces: postTurnMaxBounces,
-		Out:                os.Stdout,
-		Notes:              os.Stderr,
+		BenchRoot:            benchRoot,
+		TasksDir:             tasksDir,
+		ManifestPath:         manifestPath,
+		ResultsDir:           resultsDir,
+		WorkDir:              workDir,
+		Provider:             provider,
+		ReplayDir:            replayDir,
+		Model:                model,
+		Runtime:              localRuntime,
+		ConfigName:           configName,
+		Tag:                  tag,
+		Tasks:                taskNames,
+		Harnesses:            harnessNames,
+		ManviCLI:             manviCLI,
+		ScheduleMode:         scheduleMode,
+		ScheduleSeed:         scheduleSeed,
+		Repeat:               repeat,
+		RepOffset:            repOffset,
+		MaxSteps:             maxSteps,
+		Timeout:              timeout,
+		Effort:               effort,
+		EffortCeiling:        effortCeiling,
+		Seed:                 seedPtr,
+		Temperature:          tempPtr,
+		TopP:                 topPPtr,
+		NumCtx:               numCtx,
+		NumPredict:           numPredict,
+		Think:                think,
+		StrictToolDecoding:   strictToolDecoding,
+		ExternalSuite:        externalSuite,
+		ExternalSuiteVersion: externalSuiteVersion,
+		ExternalSplitID:      externalSplitID,
+		BaseURL:              baseURL,
+		CoreToolsOnly:        coreToolsOnly,
+		Force:                force,
+		ShareGPU:             shareGPU,
+		AllowUncontained:     allowUncontained,
+		Transcripts:          transcripts,
+		AllowRemoteBaseURL:   allowRemoteBase,
+		AllowNetworkClone:    allowClone,
+		DevMapMode:           devmapMode,
+		DevMapBin:            devmapBin,
+		DevMapSHA256:         devmapSHA256,
+		EndOfTurnCheck:       endOfTurnCheck,
+		DCVerifyGate:         dcverifyGate,
+		DCVerifyBin:          dcverifyBin,
+		PostTurnMaxBounces:   postTurnMaxBounces,
+		Out:                  os.Stdout,
+		Notes:                os.Stderr,
 	})
 	if err != nil {
 		return err

@@ -12,9 +12,16 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/openaicompat"
 )
+
+func init() {
+	if err := flags.DeclareRuntimeEnv(ConstrainedToolsEnvVar); err != nil {
+		panic(err)
+	}
+}
 
 // ConstrainedToolsEnvVar is the opt-in experiment switch that enables
 // runtime-aware constrained local tool decoding (CRANE-style GBNF for
@@ -66,9 +73,9 @@ var unsupportedSchemaKeywords = map[string]struct{}{
 	"pattern":               {},
 }
 
-// localConstrainedToolsEnabled reports whether MANVI_EXP_LOCAL_CONSTRAINED_TOOLS
-// is explicitly enabled by the operator.
-func localConstrainedToolsEnabled() bool {
+// ConstrainedToolsEnvEnabled reports whether MANVI_EXP_LOCAL_CONSTRAINED_TOOLS
+// is explicitly enabled in the process environment.
+func ConstrainedToolsEnvEnabled() bool {
 	v := strings.ToLower(strings.TrimSpace(os.Getenv(ConstrainedToolsEnvVar)))
 	switch v {
 	case "1", "true", "yes", "on":
@@ -76,6 +83,19 @@ func localConstrainedToolsEnabled() bool {
 	default:
 		return false
 	}
+}
+
+// localConstrainedToolsEnabled reports whether MANVI_EXP_LOCAL_CONSTRAINED_TOOLS
+// is explicitly enabled by the operator.
+func localConstrainedToolsEnabled() bool {
+	return ConstrainedToolsEnvEnabled()
+}
+
+// constrainedToolsEnabled reports whether constrained local tool decoding is
+// active on this adapter, either via Config.ConstrainedTools or the
+// MANVI_EXP_LOCAL_CONSTRAINED_TOOLS environment variable.
+func (a *Adapter) constrainedToolsEnabled() bool {
+	return a.cfg.ConstrainedTools || ConstrainedToolsEnvEnabled()
 }
 
 type constraintCacheKey struct {
@@ -183,7 +203,7 @@ func (a *Adapter) applyConstrainedTools(req *llm.Request, mode openaicompat.Tool
 		return ""
 	}
 	rt, _, _, ok := a.cachedRuntime()
-	enabled := localConstrainedToolsEnabled()
+	enabled := a.constrainedToolsEnabled()
 	if !ok || rt != RuntimeLlamaCPP {
 		clearConstraintFields(req)
 		if !enabled {

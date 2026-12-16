@@ -103,17 +103,39 @@ The grammar checks run on the test file's own backtracking GBNF matcher (`parseG
 
 ## 5. Live GPU A/B Evaluation Protocol
 
-Run paired baseline and treatment cells (llama.cpp cells need a model the server reports as text-fallback-only, since that is the only mode a grammar is sent in) on a GPU host with pinned seeds (`--seed 0 --repeat 5`) against `llama-server` (`llama.cpp`). There is no vLLM arm until Section 6's conditions are met:
+Run paired baseline and treatment cells with `manvibench` (llama.cpp cells need a model the server reports as text-fallback-only, since that is the only mode a grammar is sent in) on a GPU host with pinned seeds (`--seed 0 --repeat 5`) against `llama-server` (`llama.cpp`). There is no vLLM arm until Section 6's conditions are met:
 
 ```bash
-# Baseline (default, flag unset)
-manvi run --json --max-steps 40 -p "<task prompt>"
+# Baseline (default, strict_tool_decoding=false)
+manvibench \
+  --provider local \
+  --base-url http://127.0.0.1:8000/v1 \
+  --model <model> \
+  --config baseline \
+  --tag constrained-ab-base \
+  --seed 0 --repeat 5 --max-steps 40 \
+  --temperature 0.6 --top-p 0.95
 
-# Treatment (CRANE constrained local tool decoding, llama.cpp text-prompt tool mode)
-MANVI_EXP_LOCAL_CONSTRAINED_TOOLS=1 manvi run --json --max-steps 40 -p "<task prompt>"
+# Treatment (CRANE constrained local tool decoding, strict_tool_decoding=true)
+manvibench \
+  --provider local \
+  --base-url http://127.0.0.1:8000/v1 \
+  --model <model> \
+  --config strict \
+  --tag constrained-ab-strict \
+  --seed 0 --repeat 5 --max-steps 40 \
+  --temperature 0.6 --top-p 0.95 \
+  --strict-tool-decoding
 ```
 
-Record each cell's model, runtime, arm, first-try valid tool-call rate, malformed steps per turn, `MalformedExhausted` rate, task pass rate, median TTFT and decode tok/s, with n and the per-arm spread across the repeats. No live GPU results have been collected yet.
+Each cell stamps all 24 `PROTOCOL_KEYS` including `strict_tool_decoding` (`false` vs `true`), so `bench/mh/pool.py` refuses to pool baseline and treatment cells silently. Compare the two arms with `bench/compare.py` against the graduation gate:
+
+```bash
+python3 bench/compare.py --tag constrained-ab-base --json-out /tmp/constrained-base.json
+python3 bench/compare.py --tag constrained-ab-strict --baseline /tmp/constrained-base.json --max-drop 0.05 --fail-on-regression
+```
+
+Because GBNF canonical key ordering (Section 6) constrains object properties in deterministic sorted order and can slightly distort first-key token probabilities on models fine-tuned for non-alphabetical key order, monitor the task pass rate closely against the `bench/compare.py --max-drop 0.05` gate alongside first-try valid tool-call rate, malformed steps per turn, `MalformedExhausted` rate, median TTFT, and decode tok/s (recording `n` and per-arm spread across repeats). No live GPU results have been collected yet.
 
 ---
 

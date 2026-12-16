@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
@@ -17,6 +18,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/llm/local"
 	"github.com/bharathvbcr/Manvi/manvi/llm/replay"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 )
@@ -437,24 +439,34 @@ func TestBuildSummaryAggregatesToolCallTelemetryForNewAndLegacyRows(t *testing.T
 	}
 }
 
-var expectedProtocolKeys = []string{
-	"max_steps",
-	"max_wall",
-	"num_ctx",
-	"num_predict",
-	"temperature",
-	"top_p",
-	"think",
-	"reasoning_effort",
-	"share_gpu",
-	"concurrency",
-	"shell_env",
-	"env_node",
-	"env_gpu",
-	"env_platform",
-	"env_ollama_version",
-	"env_api_provider",
-	"env_api_endpoint",
+// loadCanonicalProtocolKeys parses PROTOCOL_KEYS directly from bench/mh/pool.py
+// so Go and Python protocol definitions cannot drift apart silently.
+func loadCanonicalProtocolKeys(t *testing.T, benchRoot string) []string {
+	t.Helper()
+	poolPath := filepath.Join(benchRoot, "mh", "pool.py")
+	raw, err := os.ReadFile(poolPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", poolPath, err)
+	}
+	blockRe := regexp.MustCompile(`(?s)PROTOCOL_KEYS\s*=\s*\((.*?)\)`)
+	m := blockRe.FindSubmatch(raw)
+	if m == nil {
+		t.Fatalf("PROTOCOL_KEYS tuple not found in %s", poolPath)
+	}
+	strRe := regexp.MustCompile(`"([^"]+)"|'([^']+)'`)
+	matches := strRe.FindAllSubmatch(m[1], -1)
+	keys := make([]string, 0, len(matches))
+	for _, sm := range matches {
+		if len(sm[1]) > 0 {
+			keys = append(keys, string(sm[1]))
+		} else if len(sm[2]) > 0 {
+			keys = append(keys, string(sm[2]))
+		}
+	}
+	if len(keys) == 0 {
+		t.Fatalf("parsed zero PROTOCOL_KEYS from %s", poolPath)
+	}
+	return keys
 }
 
 func newBinsearchReplayProvider(repeats int) llm.Provider {
@@ -574,6 +586,7 @@ func TestSeedPinningAndAll17ProtocolKeys(t *testing.T) {
 		t.Fatalf("EpisodesWritten = %d, want 2", res.EpisodesWritten)
 	}
 
+	canonicalKeys := loadCanonicalProtocolKeys(t, benchRoot)
 	for _, rep := range []int{1, 2} {
 		epPath := filepath.Join(res.OutDir, EpisodeFilename("binsearch", rep))
 		raw, err := os.ReadFile(epPath)
@@ -591,7 +604,7 @@ func TestSeedPinningAndAll17ProtocolKeys(t *testing.T) {
 		if gotSeedBase, ok := ep.Run["seed_base"].(float64); !ok || int(gotSeedBase) != seedBase {
 			t.Fatalf("rep %d: Run.seed_base = %#v, want %d", rep, ep.Run["seed_base"], seedBase)
 		}
-		for _, k := range expectedProtocolKeys {
+		for _, k := range canonicalKeys {
 			if _, exists := ep.Protocol[k]; !exists {
 				t.Errorf("rep %d: protocol missing required PROTOCOL_KEY %q", rep, k)
 			}
@@ -719,7 +732,7 @@ func TestLocalProviderReceivesPerRepeatSeedAndSampling(t *testing.T) {
 	if err := json.Unmarshal(raw, &ep); err != nil {
 		t.Fatal(err)
 	}
-	for _, k := range expectedProtocolKeys {
+	for _, k := range loadCanonicalProtocolKeys(t, benchRoot) {
 		if _, exists := ep.Protocol[k]; !exists {
 			t.Errorf("local protocol missing key %q", k)
 		}
@@ -955,6 +968,9 @@ func TestRunRefusesProtocolFlagsTheProviderWouldNotReceive(t *testing.T) {
 		{"seed for xai", RunnerConfig{Provider: "xai", Seed: &seed}, "--seed"},
 		{"temperature for gemini", RunnerConfig{Provider: "gemini", Temperature: &temp}, "--temperature"},
 		{"think and num-ctx for anthropic", RunnerConfig{Provider: "anthropic", Think: true, NumCtx: 8192}, "--num-ctx, --think"},
+		{"strict-tool-decoding for anthropic", RunnerConfig{Provider: "anthropic", StrictToolDecoding: true}, "--strict-tool-decoding"},
+		{"strict-tool-decoding for xai", RunnerConfig{Provider: "xai", StrictToolDecoding: true}, "--strict-tool-decoding"},
+		{"strict-tool-decoding for gemini", RunnerConfig{Provider: "gemini", StrictToolDecoding: true}, "--strict-tool-decoding"},
 		{"base-url for anthropic", RunnerConfig{Provider: "anthropic", BaseURL: "https://example.test"}, "--base-url"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1065,5 +1081,291 @@ func TestReplayDirEndToEndAndValidation(t *testing.T) {
 	proto, _ := res.Summary["protocol"].(map[string]any)
 	if proto["env_platform"] != "replay" || proto["env_api_provider"] != "replay" {
 		t.Fatalf("expected replay protocol stamps, got: %+v", proto)
+	}
+	for _, k := range loadCanonicalProtocolKeys(t, benchRoot) {
+		if _, exists := proto[k]; !exists {
+			t.Errorf("replay summary protocol missing required PROTOCOL_KEY %q", k)
+		}
+	}
+}
+
+func TestProtocolKeyParityWithPoolPy(t *testing.T) {
+	t.Setenv(local.ConstrainedToolsEnvVar, "")
+	benchRoot := repoBenchRoot(t)
+	canonicalKeys := loadCanonicalProtocolKeys(t, benchRoot)
+	if len(canonicalKeys) != 24 {
+		t.Fatalf("expected 24 canonical PROTOCOL_KEYS in bench/mh/pool.py, got %d: %v", len(canonicalKeys), canonicalKeys)
+	}
+
+	cases := []struct {
+		name     string
+		cfg      RunnerConfig
+		provider string
+		extMeta  ExternalSuiteMeta
+		localEp  resolvedLocalEndpoint
+		wantExt  bool
+	}{
+		{
+			name:     "local",
+			cfg:      RunnerConfig{Timeout: 5 * time.Minute},
+			provider: local.Name,
+			localEp:  resolvedLocalEndpoint{BaseURL: "http://127.0.0.1:8000/v1", Runtime: local.RuntimeVLLM},
+		},
+		{
+			name:     "hosted",
+			cfg:      RunnerConfig{Timeout: 5 * time.Minute},
+			provider: "anthropic",
+		},
+		{
+			name:     "replay",
+			cfg:      RunnerConfig{Timeout: 5 * time.Minute, ReplayDir: "/tmp/replay"},
+			provider: "replay",
+		},
+		{
+			name:     "manifest",
+			cfg:      RunnerConfig{Timeout: 5 * time.Minute, ManifestPath: "/tmp/manifest.json"},
+			provider: "anthropic",
+			extMeta:  ExternalSuiteMeta{Suite: "swe-bench", SuiteVersion: "verified-1.0", SplitID: "test"},
+			wantExt:  true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			proto := buildProtocol(context.Background(), tc.cfg, nil, tc.provider, 20, true, tc.extMeta)
+			stampLocalEndpoint(proto, tc.localEp)
+
+			// Verify JSON serialization preserves every key (including null values).
+			raw, err := json.Marshal(proto)
+			if err != nil {
+				t.Fatalf("marshal protocol: %v", err)
+			}
+			var decoded map[string]any
+			if err := json.Unmarshal(raw, &decoded); err != nil {
+				t.Fatalf("unmarshal protocol: %v", err)
+			}
+			for _, k := range canonicalKeys {
+				if _, exists := decoded[k]; !exists {
+					t.Errorf("%s protocol missing canonical PROTOCOL_KEY %q", tc.name, k)
+				}
+			}
+			if _, exists := decoded["env_client_node"]; !exists {
+				t.Errorf("%s protocol missing provenance key env_client_node", tc.name)
+			}
+			if tc.wantExt {
+				if decoded["external_suite"] != "swe-bench" ||
+					decoded["external_suite_version"] != "verified-1.0" ||
+					decoded["external_split_id"] != "test" {
+					t.Errorf("manifest external suite keys = (%v, %v, %v), want (swe-bench, verified-1.0, test)",
+						decoded["external_suite"], decoded["external_suite_version"], decoded["external_split_id"])
+				}
+			} else {
+				for _, k := range []string{"external_suite", "external_suite_version", "external_split_id"} {
+					if decoded[k] != nil {
+						t.Errorf("%s protocol[%q] = %#v, want nil", tc.name, k, decoded[k])
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestStrictToolDecodingFlagEnvAndPoolDrift(t *testing.T) {
+	t.Setenv(local.ConstrainedToolsEnvVar, "")
+	benchRoot := repoBenchRoot(t)
+	tmp := t.TempDir()
+
+	// Mock llama.cpp server: /props returns n_ctx so local.Adapter identifies
+	// RuntimeLlamaCPP; /v1/chat/completions records incoming request bodies.
+	var seenBodies []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/props":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"default_generation_settings":{"n_ctx":32768}}`))
+		case "/v1/models":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"qwen-local","object":"model"}]}`))
+		case "/v1/chat/completions":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			seenBodies = append(seenBodies, body)
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"id\":\"1\",\"object\":\"chat.completion.chunk\",\"model\":\"qwen-local\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Done.\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":80,\"completion_tokens\":8}}\n\ndata: [DONE]\n\n"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	runLocal := func(tag string, strict bool, repOffset int) RunResult {
+		t.Helper()
+		var outBuf, notesBuf bytes.Buffer
+		res, err := Run(context.Background(), RunnerConfig{
+			BenchRoot:          benchRoot,
+			ResultsDir:         filepath.Join(tmp, "results"),
+			WorkDir:            filepath.Join(tmp, "work"),
+			Provider:           local.Name,
+			Model:              "qwen-local",
+			ConfigName:         "manvi",
+			Tag:                tag,
+			Tasks:              []string{"intervals"},
+			Repeat:             1,
+			RepOffset:          repOffset,
+			MaxSteps:           2,
+			Timeout:            1 * time.Minute,
+			BaseURL:            srv.URL + "/v1",
+			StrictToolDecoding: strict,
+			AllowUncontained:   !hasLiveOSBackend(),
+			Out:                &outBuf,
+			Notes:              &notesBuf,
+		})
+		if err != nil {
+			t.Fatalf("Run(%s, strict=%v) failed: %v\nnotes:\n%s", tag, strict, err, notesBuf.String())
+		}
+		return res
+	}
+
+	baseRes := runLocal("base-arm", false, 0)
+	strictRes := runLocal("strict-arm", true, 1)
+
+	if local.ConstrainedToolsEnvEnabled() {
+		t.Fatal("MANVI_EXP_LOCAL_CONSTRAINED_TOOLS was mutated during --strict-tool-decoding run")
+	}
+
+	baseProto, _ := baseRes.Summary["protocol"].(map[string]any)
+	strictProto, _ := strictRes.Summary["protocol"].(map[string]any)
+	if baseProto["strict_tool_decoding"] != false {
+		t.Fatalf("baseline summary strict_tool_decoding = %#v, want false", baseProto["strict_tool_decoding"])
+	}
+	if strictProto["strict_tool_decoding"] != true {
+		t.Fatalf("strict summary strict_tool_decoding = %#v, want true", strictProto["strict_tool_decoding"])
+	}
+
+	// Verify episode JSON also carries all 24 keys and strict_tool_decoding=true.
+	epRaw, err := os.ReadFile(filepath.Join(strictRes.OutDir, EpisodeFilename("intervals", 1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ep EpisodePayload
+	if err := json.Unmarshal(epRaw, &ep); err != nil {
+		t.Fatal(err)
+	}
+	if ep.Protocol["strict_tool_decoding"] != true {
+		t.Fatalf("strict episode strict_tool_decoding = %#v, want true", ep.Protocol["strict_tool_decoding"])
+	}
+	for _, k := range loadCanonicalProtocolKeys(t, benchRoot) {
+		if _, exists := ep.Protocol[k]; !exists {
+			t.Errorf("strict episode protocol missing canonical key %q", k)
+		}
+	}
+
+	// Verify bench/mh/pool.py:protocol_drift reports ["strict_tool_decoding"]
+	// between the baseline cell and the --strict-tool-decoding cell.
+	pyCode := `import json, sys
+sys.path.insert(0, sys.argv[1])
+from mh.pool import protocol_drift
+a = json.load(open(sys.argv[2]))["protocol"]
+b = json.load(open(sys.argv[3]))["protocol"]
+print(json.dumps(protocol_drift(a, b)))
+`
+	cmd := exec.CommandContext(context.Background(), "python3", "-c", pyCode,
+		benchRoot,
+		filepath.Join(baseRes.OutDir, "summary.json"),
+		filepath.Join(strictRes.OutDir, "summary.json"),
+	)
+	driftOut, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("python3 protocol_drift check failed: %v\noutput:\n%s", err, string(driftOut))
+	}
+	var drift []string
+	if err := json.Unmarshal(bytes.TrimSpace(driftOut), &drift); err != nil {
+		t.Fatalf("unmarshal protocol_drift output %q: %v", string(driftOut), err)
+	}
+	if len(drift) != 1 || drift[0] != "strict_tool_decoding" {
+		t.Fatalf("protocol_drift(base, strict) = %v, want [strict_tool_decoding]", drift)
+	}
+
+	// Verify MANVI_EXP_LOCAL_CONSTRAINED_TOOLS=1 stamps strict_tool_decoding=true
+	// even when --strict-tool-decoding is false.
+	t.Setenv(local.ConstrainedToolsEnvVar, "1")
+	envRes := runLocal("env-arm", false, 2)
+	envProto, _ := envRes.Summary["protocol"].(map[string]any)
+	if envProto["strict_tool_decoding"] != true {
+		t.Fatalf("env-enabled summary strict_tool_decoding = %#v, want true", envProto["strict_tool_decoding"])
+	}
+	if len(seenBodies) < 3 {
+		t.Fatalf("expected at least 3 mock chat requests, got %d", len(seenBodies))
+	}
+}
+
+func TestExternalSuiteManifestMetadataAndOverrides(t *testing.T) {
+	benchRoot := repoBenchRoot(t)
+	tmp := t.TempDir()
+
+	// Passing --external-suite without --manifest fails fast.
+	_, err := Run(context.Background(), RunnerConfig{
+		BenchRoot:        benchRoot,
+		ResultsDir:       filepath.Join(tmp, "r-err"),
+		WorkDir:          filepath.Join(tmp, "w-err"),
+		Provider:         "replay",
+		Model:            "replay-test-model",
+		Tasks:            []string{"binsearch"},
+		Repeat:           1,
+		ExternalSuite:    "swe-bench",
+		AllowUncontained: !hasLiveOSBackend(),
+		ProviderOverride: newBinsearchReplayProvider(1),
+	})
+	if err == nil || !strings.Contains(err.Error(), "--external-suite") {
+		t.Fatalf("expected --external-suite without --manifest to fail, got: %v", err)
+	}
+
+	// LoadManifest parses external_suite, external_suite_version, external_split_id.
+	manifestPath := filepath.Join(tmp, "manifest.json")
+	manifestJSON := `{
+  "external_suite": "swe-bench-verified",
+  "external_suite_version": "2026.1",
+  "external_split_id": "test-500",
+  "tasks": [
+    {
+      "name": "demo-task",
+      "repo": {
+        "url": "https://example.invalid/demo.git",
+        "commit": "0123456789abcdef0123456789abcdef01234567"
+      },
+      "prompt": "Fix the bug.",
+      "verify_command": ["true"]
+    }
+  ]
+}`
+	if err := os.WriteFile(manifestPath, []byte(manifestJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tasks, extMeta, err := LoadManifest(manifestPath, nil)
+	if err != nil {
+		t.Fatalf("LoadManifest: %v", err)
+	}
+	if len(tasks) != 1 || tasks[0].Meta.Name != "demo-task" {
+		t.Fatalf("unexpected tasks: %+v", tasks)
+	}
+	if extMeta.Suite != "swe-bench-verified" || extMeta.SuiteVersion != "2026.1" || extMeta.SplitID != "test-500" {
+		t.Fatalf("unexpected extMeta: %+v", extMeta)
+	}
+
+	// buildProtocol stamps manifest metadata on manifest runs and null on local runs.
+	manifestProto := buildProtocol(context.Background(), RunnerConfig{
+		ManifestPath: manifestPath,
+		Timeout:      2 * time.Minute,
+	}, nil, "anthropic", 10, true, extMeta)
+	if manifestProto["external_suite"] != "swe-bench-verified" ||
+		manifestProto["external_suite_version"] != "2026.1" ||
+		manifestProto["external_split_id"] != "test-500" {
+		t.Fatalf("manifest protocol external keys mismatch: %+v", manifestProto)
+	}
+	localProto := buildProtocol(context.Background(), RunnerConfig{
+		Timeout: 2 * time.Minute,
+	}, nil, "anthropic", 10, true, extMeta)
+	if localProto["external_suite"] != nil || localProto["external_suite_version"] != nil || localProto["external_split_id"] != nil {
+		t.Fatalf("local protocol should stamp nil external keys, got: %+v", localProto)
 	}
 }

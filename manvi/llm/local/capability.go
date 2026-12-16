@@ -144,6 +144,11 @@ type Config struct {
 	// AssumeReasoningPrefill declares that the chat template opens a thinking
 	// tag in the prompt, so generation starts inside it.
 	AssumeReasoningPrefill bool
+	// ConstrainedTools explicitly enables runtime-aware constrained local tool
+	// decoding (CRANE-style GBNF for llama.cpp text-fallback mode) on this
+	// adapter instance without mutating process-wide environment variables.
+	// Off by default; MANVI_EXP_LOCAL_CONSTRAINED_TOOLS=1 also enables it.
+	ConstrainedTools bool
 	// DiscoveryTTL and DiscoveryTimeout override the defaults above.
 	DiscoveryTTL     time.Duration
 	DiscoveryTimeout time.Duration

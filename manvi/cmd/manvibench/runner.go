@@ -29,41 +29,45 @@ import (
 // RunnerConfig controls a manvibench sweep over bench/tasks/ or a pinned
 // public-repo manifest.
 type RunnerConfig struct {
-	BenchRoot        string
-	TasksDir         string
-	ManifestPath     string
-	ResultsDir       string
-	WorkDir          string
-	Provider         string
-	ReplayDir        string
-	Model            string
-	Runtime          string
-	ConfigName       string
-	Tag              string
-	Tasks            []string
-	Harnesses        []string
-	ManviCLI         bool
-	ScheduleMode     string
-	ScheduleSeed     int64
-	HarnessBinaries  map[string]string
-	DriverOverrides  map[string]HarnessDriver
-	Repeat           int
-	RepOffset        int
-	MaxSteps         int
-	Timeout          time.Duration
-	Effort           string
-	EffortCeiling    string
-	Seed             *int
-	Temperature      *float64
-	TopP             *float64
-	NumCtx           int
-	NumPredict       int
-	Think            bool
-	BaseURL          string
-	CoreToolsOnly    bool
-	Force            bool
-	ShareGPU         bool
-	AllowUncontained bool
+	BenchRoot            string
+	TasksDir             string
+	ManifestPath         string
+	ResultsDir           string
+	WorkDir              string
+	Provider             string
+	ReplayDir            string
+	Model                string
+	Runtime              string
+	ConfigName           string
+	Tag                  string
+	Tasks                []string
+	Harnesses            []string
+	ManviCLI             bool
+	ScheduleMode         string
+	ScheduleSeed         int64
+	HarnessBinaries      map[string]string
+	DriverOverrides      map[string]HarnessDriver
+	Repeat               int
+	RepOffset            int
+	MaxSteps             int
+	Timeout              time.Duration
+	Effort               string
+	EffortCeiling        string
+	Seed                 *int
+	Temperature          *float64
+	TopP                 *float64
+	NumCtx               int
+	NumPredict           int
+	Think                bool
+	StrictToolDecoding   bool
+	ExternalSuite        string
+	ExternalSuiteVersion string
+	ExternalSplitID      string
+	BaseURL              string
+	CoreToolsOnly        bool
+	Force                bool
+	ShareGPU             bool
+	AllowUncontained     bool
 	// AllowRemoteBaseURL lets a --provider local run target a server that is
 	// not on loopback (--allow-remote-base-url). Off, such a run is refused.
 	AllowRemoteBaseURL bool
@@ -295,10 +299,36 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		}
 	}
 
-	var tasks []Task
+	var (
+		tasks   []Task
+		extMeta ExternalSuiteMeta
+	)
 	if strings.TrimSpace(cfg.ManifestPath) != "" {
-		tasks, err = LoadTasksFromManifest(cfg.ManifestPath, cfg.Tasks)
+		tasks, extMeta, err = LoadManifest(cfg.ManifestPath, cfg.Tasks)
+		if s := strings.TrimSpace(cfg.ExternalSuite); s != "" {
+			extMeta.Suite = s
+		}
+		if s := strings.TrimSpace(cfg.ExternalSuiteVersion); s != "" {
+			extMeta.SuiteVersion = s
+		}
+		if s := strings.TrimSpace(cfg.ExternalSplitID); s != "" {
+			extMeta.SplitID = s
+		}
 	} else {
+		var extFlags []string
+		if strings.TrimSpace(cfg.ExternalSuite) != "" {
+			extFlags = append(extFlags, "--external-suite")
+		}
+		if strings.TrimSpace(cfg.ExternalSuiteVersion) != "" {
+			extFlags = append(extFlags, "--external-suite-version")
+		}
+		if strings.TrimSpace(cfg.ExternalSplitID) != "" {
+			extFlags = append(extFlags, "--external-split-id")
+		}
+		if len(extFlags) > 0 {
+			return RunResult{}, fmt.Errorf("%s apply only to --manifest runs; local bench/tasks/ runs record null external suite keys",
+				strings.Join(extFlags, ", "))
+		}
 		tasks, err = LoadTasks(cfg.TasksDir, cfg.Tasks)
 	}
 	if err != nil {
@@ -481,7 +511,7 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		"dcverify_gate":         cfg.DCVerifyGate,
 		"post_turn_max_bounces": effectiveMaxBounces,
 	}
-	protocol := buildProtocol(ctx, cfg, reg, providerName, maxSteps, allowUncontained)
+	protocol := buildProtocol(ctx, cfg, reg, providerName, maxSteps, allowUncontained, extMeta)
 	protocol["schedule_mode"] = scheduleMode
 	protocol["schedule_seed"] = cfg.ScheduleSeed
 	protocol["end_of_turn_check"] = gateActive
@@ -781,26 +811,27 @@ func runOneEpisodeWithDriver(
 	}
 
 	driverOut, err := driver.RunEpisode(ctx, EpisodeRequest{
-		Task:             task,
-		Rep:              rep,
-		SandboxDir:       sandboxDir,
-		PrivateTmpDir:    privateTmpDir,
-		BenchRoot:        cfg.BenchRoot,
-		Model:            cfg.Model,
-		MaxSteps:         maxSteps,
-		Timeout:          cfg.Timeout,
-		AllowUncontained: allowUncontained,
-		Effort:           cfg.Effort,
-		EffortCeiling:    cfg.EffortCeiling,
-		Notes:            cfg.Notes,
-		Flags:            reg,
-		ReplayDir:        cfg.ReplayDir,
-		ProviderOverride: cfg.ProviderOverride,
-		SubAgentOverride: cfg.SubAgentOverride,
-		ResolvedLocal:    resolvedLocal,
-		DevMapEnabled:    devmapCfg.Mode == DevMapModeOn,
-		ExtraDenyPaths:   devmapDeny,
-		Gate:             gate,
+		Task:               task,
+		Rep:                rep,
+		SandboxDir:         sandboxDir,
+		PrivateTmpDir:      privateTmpDir,
+		BenchRoot:          cfg.BenchRoot,
+		Model:              cfg.Model,
+		MaxSteps:           maxSteps,
+		Timeout:            cfg.Timeout,
+		AllowUncontained:   allowUncontained,
+		Effort:             cfg.Effort,
+		EffortCeiling:      cfg.EffortCeiling,
+		Notes:              cfg.Notes,
+		Flags:              reg,
+		ReplayDir:          cfg.ReplayDir,
+		ProviderOverride:   cfg.ProviderOverride,
+		SubAgentOverride:   cfg.SubAgentOverride,
+		ResolvedLocal:      resolvedLocal,
+		StrictToolDecoding: cfg.StrictToolDecoding,
+		DevMapEnabled:      devmapCfg.Mode == DevMapModeOn,
+		ExtraDenyPaths:     devmapDeny,
+		Gate:               gate,
 	})
 	if err != nil {
 		return EpisodePayload{}, nil, err
@@ -1219,6 +1250,9 @@ func refuseUnappliedProtocolFlags(cfg RunnerConfig, providerName string) error {
 		}
 		if cfg.Think {
 			unapplied = append(unapplied, "--think")
+		}
+		if cfg.StrictToolDecoding {
+			unapplied = append(unapplied, "--strict-tool-decoding")
 		}
 		if len(unapplied) > 0 {
 			return fmt.Errorf("%s apply only to --provider %s; provider %q would not receive them, so recording them in the run's protocol would mislabel it",

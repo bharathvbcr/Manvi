@@ -1364,6 +1364,39 @@ with tempfile.TemporaryDirectory() as root:
         check(f"negative {flag} exits 2", r_neg.returncode == 2,
               f"rc={r_neg.returncode}")
 
+# ---------------------------------- Go/Python PROTOCOL_KEYS cross-language parity
+print("manvibench protocol key parity")
+import re  # noqa: E402
+_go_proto_path = os.path.join(HERE, "..", "manvi", "cmd", "manvibench", "protocol.go")
+with open(_go_proto_path, encoding="utf-8") as _f:
+    _go_proto_src = _f.read()
+_m = re.search(r"return\s+map\[string\]any\{(.*?)\n\t\}", _go_proto_src, re.S)
+check("found buildProtocol map literal in manvi/cmd/manvibench/protocol.go", _m is not None)
+_go_keys = set(re.findall(r'"([a-z0-9_]+)"\s*:', _m.group(1))) if _m else set()
+_missing_in_go = sorted(set(PROTOCOL_KEYS) - _go_keys)
+check("manvibench buildProtocol emits all 24 PROTOCOL_KEYS from bench/mh/pool.py",
+      not _missing_in_go, f"missing in Go protocol.go: {_missing_in_go}")
+
+_mb_base = {k: None for k in PROTOCOL_KEYS}
+_mb_base.update({
+    "max_steps": 40, "max_wall": 600, "concurrency": 1, "shell_env": "scrubbed",
+    "share_gpu": False, "think": False, "strict_tool_decoding": False,
+    "local_runtime": "llama.cpp", "local_base_url": "http://127.0.0.1:8000/v1",
+    "local_base_url_class": "loopback",
+})
+_mb_strict = dict(_mb_base, strict_tool_decoding=True)
+check("protocol_drift reports strict_tool_decoding between 24-key manvibench cells",
+      protocol_drift(_mb_base, _mb_strict) == ["strict_tool_decoding"],
+      str(protocol_drift(_mb_base, _mb_strict)))
+
+_mb_ext = dict(_mb_base, external_suite="swe-bench",
+               external_suite_version="2026.1", external_split_id="test")
+check("protocol_drift isolates manifest cells from local cells on external_suite*",
+      protocol_drift(_mb_base, _mb_ext) == [
+          "external_suite", "external_suite_version", "external_split_id",
+      ],
+      str(protocol_drift(_mb_base, _mb_ext)))
+
 print()
 print(f"{len(PASS)} passed, {len(FAIL)} failed")
 if FAIL:
