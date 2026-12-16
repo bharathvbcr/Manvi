@@ -35,6 +35,7 @@ PROTOCOL_KEYS = ("max_steps", "max_wall", "num_ctx", "num_predict",
                  "share_gpu", "concurrency", "shell_env",
                  "strict_tool_decoding",
                  "local_runtime", "local_base_url", "local_base_url_class",
+                 "local_server_version",
                  "env_node", "env_gpu", "env_platform", "env_ollama_version",
                  "env_api_provider", "env_api_endpoint",
                  "external_suite", "external_suite_version",
@@ -71,6 +72,16 @@ def tasks_of(rows):
     return sorted({r.get("task") for r in (rows or []) if r.get("task")})
 
 
+def _is_non_ollama_local(proto):
+    """True when proto describes a local run whose runtime is not Ollama."""
+    if not isinstance(proto, dict):
+        return False
+    if proto.get("env_api_provider"):
+        return False
+    rt = str(proto.get("local_runtime") or "").strip().lower()
+    return bool(rt and rt != "ollama")
+
+
 def protocol_drift(a, b):
     """Protocol keys on which two sources disagree.
 
@@ -90,6 +101,17 @@ def protocol_drift(a, b):
         # True vs False/absent is always protocol drift.
         if k == "strict_tool_decoding":
             if bool(va) != bool(vb):
+                diff.append(k)
+        elif k == "local_server_version":
+            # "unversioned" is a distinct protocol value and never pools with a
+            # concrete version string (handled by va != vb). For non-Ollama
+            # local runs, two null/absent values are also drift because an
+            # unrecorded server version cannot certify two runs matched.
+            # Historical Ollama cells with env_ollama_version and hosted API
+            # cells remain poolable when local_server_version is absent on both.
+            if va != vb:
+                diff.append(k)
+            elif va is None and (_is_non_ollama_local(a) or _is_non_ollama_local(b)):
                 diff.append(k)
         elif va != vb:
             diff.append(k)

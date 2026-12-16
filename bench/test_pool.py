@@ -1364,6 +1364,43 @@ with tempfile.TemporaryDirectory() as root:
         check(f"negative {flag} exits 2", r_neg.returncode == 2,
               f"rc={r_neg.returncode}")
 
+# ------------------------------------------------------- local_server_version
+print("local_server_version pooling guards")
+check("local_server_version is in PROTOCOL_KEYS",
+      "local_server_version" in PROTOCOL_KEYS)
+_p_vllm_a = dict(PROTO, local_runtime="vllm", local_base_url="http://127.0.0.1:8000/v1",
+                 local_base_url_class="loopback", env_ollama_version=None,
+                 local_server_version="0.8.2")
+_p_vllm_b = dict(_p_vllm_a, local_server_version="0.8.3")
+_p_vllm_unv = dict(_p_vllm_a, local_server_version="unversioned")
+_p_vllm_null = dict(_p_vllm_a, local_server_version=None)
+check("matching vLLM local_server_version pools cleanly",
+      protocol_drift(_p_vllm_a, dict(_p_vllm_a)) == [],
+      str(protocol_drift(_p_vllm_a, dict(_p_vllm_a))))
+check("differing local_server_version triggers protocol_drift",
+      protocol_drift(_p_vllm_a, _p_vllm_b) == ["local_server_version"],
+      str(protocol_drift(_p_vllm_a, _p_vllm_b)))
+check("unversioned vs concrete local_server_version triggers protocol_drift",
+      protocol_drift(_p_vllm_unv, _p_vllm_a) == ["local_server_version"],
+      str(protocol_drift(_p_vllm_unv, _p_vllm_a)))
+check("two null local_server_version values on non-Ollama local runs trigger protocol_drift",
+      protocol_drift(_p_vllm_null, dict(_p_vllm_null)) == ["local_server_version"],
+      str(protocol_drift(_p_vllm_null, dict(_p_vllm_null))))
+_p_lms_null = dict(_p_vllm_null, local_runtime="lm-studio",
+                   local_base_url="http://127.0.0.1:1234/v1")
+check("two null local_server_version values on LM Studio runs trigger protocol_drift",
+      protocol_drift(_p_lms_null, dict(_p_lms_null)) == ["local_server_version"],
+      str(protocol_drift(_p_lms_null, dict(_p_lms_null))))
+check("historical Ollama cells with matching env_ollama_version and absent local_server_version still pool",
+      protocol_drift(PROTO, dict(PROTO)) == [],
+      str(protocol_drift(PROTO, dict(PROTO))))
+_c_unv = merge_conflicts([
+    src("a", range(3), proto=_p_vllm_a),
+    src("b", range(3, 6), proto=_p_vllm_unv),
+])
+check("merge_conflicts refuses merging unversioned with versioned cells",
+      any("local_server_version" in x for x in _c_unv), str(_c_unv))
+
 print()
 print(f"{len(PASS)} passed, {len(FAIL)} failed")
 if FAIL:

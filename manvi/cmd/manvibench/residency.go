@@ -21,9 +21,50 @@ import (
 )
 
 const (
-	maxLocalProbeBytes = 256 * 1024
-	shareGPUMaxPeers   = 1
+	maxLocalProbeBytes       = 256 * 1024
+	shareGPUMaxPeers         = 1
+	unversionedServerVersion = "unversioned"
 )
+
+// errLocalServerVersionRequired reports that a local server did not report a
+// version and neither --local-server-version nor --allow-unversioned-server
+// was supplied.
+var errLocalServerVersionRequired = errors.New("local server version attestation required")
+
+// resolveLocalServerVersion enforces fail-closed version attestation for local
+// server runs: an explicit --local-server-version flag or probed version is
+// recorded as-is, --allow-unversioned-server stamps "unversioned", and absent
+// both the run is refused before any episodes execute.
+func resolveLocalServerVersion(
+	rt local.Runtime,
+	baseURL string,
+	probedVersion string,
+	flagVersion string,
+	allowUnversioned bool,
+) (string, error) {
+	flagVersion = strings.TrimSpace(flagVersion)
+	probedVersion = strings.TrimSpace(probedVersion)
+	if flagVersion != "" && allowUnversioned {
+		return "", fmt.Errorf("cannot specify both --local-server-version (%q) and --allow-unversioned-server", flagVersion)
+	}
+	if flagVersion != "" {
+		return flagVersion, nil
+	}
+	if probedVersion != "" {
+		return probedVersion, nil
+	}
+	if allowUnversioned {
+		return unversionedServerVersion, nil
+	}
+	rtLabel := string(rt)
+	if rtLabel == "" {
+		rtLabel = "local"
+	}
+	return "", fmt.Errorf(
+		"%w: %s server at %s did not report a server version; pass --local-server-version <ver> to record it or --allow-unversioned-server to opt out (stamps %q)",
+		errLocalServerVersionRequired, rtLabel, baseURL, unversionedServerVersion,
+	)
+}
 
 // RunnerLease matches the lease files written by bench/mh/runtime.py so
 // concurrent Python and Go benchmark runners coordinate local GPU residency.
@@ -194,6 +235,11 @@ func CheckLocalResidencyForRuntime(
 			return "", "", fmt.Errorf("vLLM server at %s does not serve model %q (available: %s)",
 				baseURL, model, formatModelList(models))
 		}
+		if version == "" {
+			if v, ok := probeVLLMVersion(ctx, baseURL); ok {
+				version = v
+			}
+		}
 		return local.RuntimeVLLM, version, nil
 
 	case local.RuntimeLMStudio:
@@ -201,21 +247,25 @@ func CheckLocalResidencyForRuntime(
 		if err != nil {
 			return "", "", fmt.Errorf("LM Studio server at %s is not reachable (/api/v1/models): %w", baseURL, err)
 		}
-		if model != "" {
-			var loaded []string
-			found := false
-			isLoaded := false
-			for _, m := range lmsModels {
-				if m.Loaded {
-					loaded = append(loaded, m.ID)
-				}
-				if m.ID == model {
-					found = true
-					if m.Loaded {
-						isLoaded = true
-					}
+		var loaded []string
+		var others []string
+		found := false
+		isLoaded := false
+		for _, m := range lmsModels {
+			if m.Loaded {
+				loaded = append(loaded, m.ID)
+				if m.ID != "" && m.ID != model {
+					others = append(others, m.ID)
 				}
 			}
+			if m.ID == model {
+				found = true
+				if m.Loaded {
+					isLoaded = true
+				}
+			}
+		}
+		if model != "" {
 			if !found {
 				return "", "", fmt.Errorf("LM Studio server at %s does not list model %q (loaded: %s)",
 					baseURL, model, formatModelList(loaded))
@@ -224,6 +274,14 @@ func CheckLocalResidencyForRuntime(
 				return "", "", fmt.Errorf("LM Studio server at %s has model %q not loaded (loaded: %s)",
 					baseURL, model, formatModelList(loaded))
 			}
+		}
+		limit := 0
+		if shareGPU {
+			limit = shareGPUMaxPeers
+		}
+		if len(others) > limit {
+			return "", "", fmt.Errorf("refusing to start local model %q: another local model is already resident (%s); unload it or pass --share-gpu",
+				model, strings.Join(others, ", "))
 		}
 		return local.RuntimeLMStudio, version, nil
 
@@ -391,6 +449,21 @@ func httpGetBounded(ctx context.Context, rawURL string) ([]byte, error) {
 
 func probeOllamaVersion(ctx context.Context, baseURL string) (string, bool) {
 	raw, err := httpGetBounded(ctx, nativeRootURL(baseURL)+"/api/version")
+	if err != nil {
+		return "", false
+	}
+	var body struct {
+		Version string `json:"version"`
+	}
+	if err := json.Unmarshal(raw, &body); err != nil {
+		return "", false
+	}
+	v := strings.TrimSpace(body.Version)
+	return v, v != ""
+}
+
+func probeVLLMVersion(ctx context.Context, baseURL string) (string, bool) {
+	raw, err := httpGetBounded(ctx, nativeRootURL(baseURL)+"/version")
 	if err != nil {
 		return "", false
 	}

@@ -35,6 +35,8 @@ WELL_KNOWN_LOCAL_ENDPOINTS = (
 # (~39 GiB weights) leaves HBM headroom; three would not.
 SHARE_GPU_MAX_PEERS = 1
 STARVE_ABORT_DEFAULT = 3
+UNVERSIONED_SERVER_VERSION = "unversioned"
+VERSION_PROBE_TIMEOUT_S = 5.0
 
 # --- who serves a model ------------------------------------------------------
 #
@@ -162,12 +164,11 @@ def serving_env(host=None, model=None, local_runtime=None, local_base_url=None):
     if env["gpu"] is None and (env["platform"] or "").startswith("Darwin"):
         env["gpu"] = f"apple-metal/{platform.machine()}"
     if local_runtime in (None, "", "auto", "ollama"):
-        ollama_root = _native_root(local_base_url or host or HOST)
-        try:
-            with urllib.request.urlopen(ollama_root + "/api/version", timeout=5) as r:
-                env["ollama_version"] = json.loads(r.read()).get("version") or None
-        except Exception:
-            pass
+        env["ollama_version"] = probe_local_server_version(
+            local_base_url or host or HOST,
+            runtime="ollama",
+            timeout=VERSION_PROBE_TIMEOUT_S,
+        )
     env["client_node"] = env["node"]
     return env
 
@@ -316,6 +317,7 @@ def protocol_block(max_steps, max_wall, share_gpu, num_ctx, num_predict,
                    temperature, think, env=None, model=None, top_p=None,
                    reasoning_effort=None, concurrency=None,
                    local_runtime=None, local_base_url=None,
+                   local_server_version=None,
                    strict_tool_decoding=False):
     """The protocol stamp for one episode: intent plus the machine serving it.
 
@@ -330,9 +332,18 @@ def protocol_block(max_steps, max_wall, share_gpu, num_ctx, num_predict,
     and a stamp written before this key existed also reads None, so adding
     them does not make two older cells look like they disagree.
     """
+    env_supplied = env is not None
     env = (serving_env(model=model, local_runtime=local_runtime,
                        local_base_url=local_base_url)
            if env is None else env)
+    is_api = bool(api_provider(model) if model else (env or {}).get("api_provider"))
+    if local_server_version is None and not is_api:
+        rt_norm = str(local_runtime or "").strip().lower()
+        if rt_norm == "vllm" and local_base_url and not env_supplied:
+            local_server_version = probe_local_server_version(
+                local_base_url, runtime="vllm", timeout=VERSION_PROBE_TIMEOUT_S)
+        elif rt_norm in ("", "auto", "ollama"):
+            local_server_version = (env or {}).get("ollama_version")
     block = {"max_steps": int(max_steps), "max_wall": int(max_wall),
              "share_gpu": bool(share_gpu), "num_ctx": int(num_ctx),
              "num_predict": int(num_predict), "temperature": float(temperature),
@@ -349,6 +360,7 @@ def protocol_block(max_steps, max_wall, share_gpu, num_ctx, num_predict,
              "local_runtime": local_runtime,
              "local_base_url": local_base_url,
              "local_base_url_class": base_url_class(local_base_url),
+             "local_server_version": local_server_version,
              "strict_tool_decoding": bool(strict_tool_decoding)}
     block.update({f"env_{k}": v for k, v in (env or {}).items()})
     return block
@@ -396,6 +408,13 @@ def protocol_identity(stamp):
     return out
 
 
+def _is_non_ollama_local(stamp):
+    if not isinstance(stamp, dict) or stamp.get("env_api_provider"):
+        return False
+    rt = str(stamp.get("local_runtime") or "").strip().lower()
+    return bool(rt and rt != "ollama")
+
+
 def protocol_diff(a, b):
     """Keys on which two protocol stamps disagree.
 
@@ -410,6 +429,12 @@ def protocol_diff(a, b):
     for k in sorted(keys):
         if k == "strict_tool_decoding":
             if bool(a.get(k)) != bool(b.get(k)):
+                diff.append(k)
+        elif k == "local_server_version":
+            va, vb = a.get(k), b.get(k)
+            if va != vb:
+                diff.append(k)
+            elif va is None and (_is_non_ollama_local(a) or _is_non_ollama_local(b)):
                 diff.append(k)
         elif a.get(k) != b.get(k):
             diff.append(k)
@@ -961,12 +986,62 @@ def _openai_models_url(url):
 def _http_get_json(url, timeout=5):
     """GET JSON from url, or return None on any network/HTTP/parse error."""
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as r:
+        with urllib.request.urlopen(url, timeout=min(float(timeout), VERSION_PROBE_TIMEOUT_S)) as r:
             raw = r.read(256 * 1024)
         data = json.loads(raw)
         return data if isinstance(data, dict) else None
     except Exception:
         return None
+
+
+def probe_local_server_version(base_url, runtime=None, timeout=VERSION_PROBE_TIMEOUT_S):
+    """Probe a local server's version endpoint (bounded in size and <= 5s).
+
+    Probes Ollama `/api/version` and vLLM `/version`. Returns the stripped
+    version string or None when unavailable.
+    """
+    if not base_url or not str(base_url).strip():
+        return None
+    root = _native_root(base_url)
+    rt = str(runtime or "").strip().lower()
+    if rt == "ollama":
+        path = "/api/version"
+    elif rt == "vllm":
+        path = "/version"
+    else:
+        return None
+    data = _http_get_json(root + path, timeout=min(float(timeout), VERSION_PROBE_TIMEOUT_S))
+    if not data:
+        return None
+    ver = str(data.get("version") or "").strip()
+    return ver or None
+
+
+def require_local_server_version(runtime, base_url, probed_version=None,
+                                 override_version=None, allow_unversioned=False):
+    """Fail-closed version attestation for local server runs.
+
+    Returns the attested version string (or 'unversioned' under explicit opt-out),
+    or raises RuntimeError naming both --local-server-version and
+    --allow-unversioned-server.
+    """
+    flag_ver = str(override_version or "").strip()
+    probed = str(probed_version or "").strip()
+    if flag_ver and allow_unversioned:
+        raise RuntimeError(
+            f"cannot specify both --local-server-version ({flag_ver!r}) and "
+            f"--allow-unversioned-server")
+    if flag_ver:
+        return flag_ver
+    if probed:
+        return probed
+    if allow_unversioned:
+        return UNVERSIONED_SERVER_VERSION
+    rt_label = str(runtime or "").strip() or "local"
+    raise RuntimeError(
+        f"refusing to start {rt_label} run at {base_url}: server did not report "
+        f"a server version; pass --local-server-version <ver> to record it or "
+        f"--allow-unversioned-server to opt out (stamps {UNVERSIONED_SERVER_VERSION!r})")
 
 
 def _lm_studio_loaded_models(payload):
@@ -1012,13 +1087,14 @@ def _probe_local_endpoint(base_url, timeout=2.0):
                 is_vllm = True
 
     if is_vllm:
-        return {"runtime": "vllm", "base_url": base_url, "version": None,
+        vllm_ver = probe_local_server_version(base_url, runtime="vllm", timeout=timeout)
+        return {"runtime": "vllm", "base_url": base_url, "version": vllm_ver,
                 "models": models}
 
     ver = _http_get_json(root + "/api/version", timeout=timeout)
     if ver is not None and ver.get("version"):
         return {"runtime": "ollama", "base_url": root,
-                "version": str(ver["version"]), "models": models}
+                "version": str(ver["version"]).strip(), "models": models}
 
     lms = _http_get_json(root + "/api/v1/models", timeout=timeout)
     if lms is not None:
@@ -1050,7 +1126,8 @@ def resolve_local_endpoint(base_url=None, runtime="auto", model=None,
     if base_url and str(base_url).strip():
         clean_url = str(base_url).strip()
         if rt != "auto":
-            return rt, clean_url, None
+            ver = probe_local_server_version(clean_url, runtime=rt, timeout=timeout)
+            return rt, clean_url, ver
         probed = _probe_local_endpoint(clean_url, timeout=timeout)
         if probed is not None:
             return probed["runtime"], clean_url, probed["version"]
@@ -1071,7 +1148,9 @@ def resolve_local_endpoint(base_url=None, runtime="auto", model=None,
                 raise RuntimeError(
                     f"multiple {rt} servers are running; refusing to guess "
                     f"-- pass one of: {urls}")
-        return rt, DEFAULT_LOCAL_BASE_URLS[rt], None
+        default_url = DEFAULT_LOCAL_BASE_URLS[rt]
+        ver = probe_local_server_version(default_url, runtime=rt, timeout=timeout)
+        return rt, default_url, ver
 
     candidates = (list(endpoints) if endpoints is not None
                   else [u for _, u in WELL_KNOWN_LOCAL_ENDPOINTS])
@@ -1354,6 +1433,13 @@ def ensure_sole_tenant(model, host=HOST, evict=True, share_gpu=False,
             raise RuntimeError(
                 f"{rt} at {target} does not serve loaded model {model!r} "
                 f"(available: {avail})")
+        if rt == "lm-studio":
+            still = blocking_residents(model, served, share_gpu=share_gpu)
+            if still:
+                raise RuntimeError(
+                    f"refusing to start local model {model!r}: another local "
+                    f"model is already resident ({', '.join(still)}); unload "
+                    f"it or pass --share-gpu")
         return []
     ollama_host = _native_root(target)
     if share_gpu:
