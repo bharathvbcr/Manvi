@@ -1,0 +1,8 @@
+{
+  "kind": "added",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "manvibench runs head-to-head cells across harness drivers named in --harnesses (manvi in-process, manvi-cli, claude and codex through codingagent, aider and pi as non-interactive CLIs); a CLI found on PATH is never added. Each external binary is resolved to an absolute path and must answer --version, or it is recorded as unavailable and left out of the compared arms in summary.json and report.md; the version is stamped as protocol.harness_version. opencode is always unavailable until its CLI flags are documented. aider and pi apply no OS containment, so a run naming them is refused without --allow-uncontained. Pinned repository tasks load only from --manifest, clone only with --allow-network-clone, need a full commit SHA that the checkout is verified against, and grade with their own verify_command only under --allow-uncontained. Rounds interleave per (task, rep) with --schedule=rotate|shuffle and --schedule-seed, and per-harness and per-task min-of-N wall time and spread are reported.",
+  "pr": 513
+}

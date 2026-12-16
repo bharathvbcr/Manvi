@@ -2,7 +2,9 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
@@ -10,6 +12,12 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
+
+	"github.com/bharathvbcr/Manvi/manvi/credentials"
+	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/session"
+	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
 
 var episodeFileRe = regexp.MustCompile(`^(.+)\.rep(\d+)\.json$`)
@@ -18,33 +26,109 @@ var episodeFileRe = regexp.MustCompile(`^(.+)\.rep(\d+)\.json$`)
 // bench/compare.py and bench/mh/stats.py, extended with Go-internal Manvi
 // telemetry.
 type EpisodeRow struct {
-	Task         string         `json:"task"`
-	Rep          int            `json:"rep"`
-	Seed         *int           `json:"seed"`
-	Passed       bool           `json:"passed"`
-	Finished     bool           `json:"finished"`
-	StopReason   string         `json:"stop_reason"`
-	Steps        int            `json:"steps"`
-	ToolCalls    int            `json:"tool_calls"`
-	WallS        float64        `json:"wall_s"`
-	PromptTokens int            `json:"prompt_tokens"`
-	OutputTokens int            `json:"output_tokens"`
-	ToolErrors   int            `json:"tool_errors"`
-	Errors       []string       `json:"errors,omitempty"`
-	Manvi        ManviTelemetry `json:"manvi"`
+	Task              string            `json:"task"`
+	Rep               int               `json:"rep"`
+	Harness           string            `json:"harness,omitempty"`
+	Seed              *int              `json:"seed"`
+	Passed            bool              `json:"passed"`
+	Finished          bool              `json:"finished"`
+	ExitCode          int               `json:"exit_code,omitempty"`
+	StopReason        string            `json:"stop_reason"`
+	Steps             int               `json:"steps"`
+	ToolCalls         int               `json:"tool_calls"`
+	WallS             float64           `json:"wall_s"`
+	PromptTokens      int               `json:"prompt_tokens"`
+	OutputTokens      int               `json:"output_tokens"`
+	CostUSD           float64           `json:"cost_usd,omitempty"`
+	ToolErrors        int               `json:"tool_errors"`
+	ToolCallTelemetry ToolCallTelemetry `json:"tool_call_telemetry"`
+	DevMapMode        string            `json:"devmap_mode,omitempty"`
+	DevMapInvocations int               `json:"devmap_invocations"`
+	Errors            []string          `json:"errors,omitempty"`
+	Manvi             ManviTelemetry    `json:"manvi"`
+}
+
+// WallSpread summarizes wall-clock latency distribution across samples.
+type WallSpread struct {
+	Min    float64 `json:"min"`
+	Q1     float64 `json:"q1"`
+	Median float64 `json:"median"`
+	Q3     float64 `json:"q3"`
+	Max    float64 `json:"max"`
+	IQR    float64 `json:"iqr"`
+	MinOfN float64 `json:"min_of_n"`
+	Count  int     `json:"count"`
+}
+
+// TaskHarnessStats holds aggregated metrics for one (harness, task) pair across
+// all repeats.
+type TaskHarnessStats struct {
+	Task         string     `json:"task"`
+	N            int        `json:"n"`
+	Passed       int        `json:"passed"`
+	PassRate     float64    `json:"pass_rate"`
+	MinOfNWallS  float64    `json:"min_of_n_wall_s"`
+	WallSpread   WallSpread `json:"wall_spread"`
+	ToolErrors   int        `json:"tool_errors"`
+	PromptTokens int        `json:"prompt_tokens"`
+	OutputTokens int        `json:"output_tokens"`
+	CostUSD      float64    `json:"cost_usd,omitempty"`
+}
+
+// HarnessSummaryStats holds aggregated metrics for one harness across all tasks
+// and repeats in a head-to-head run.
+type HarnessSummaryStats struct {
+	Harness           string                      `json:"harness"`
+	Available         bool                        `json:"available"`
+	Binary            string                      `json:"binary,omitempty"`
+	UnavailableReason string                      `json:"unavailable_reason,omitempty"`
+	N                 int                         `json:"n"`
+	Passed            int                         `json:"passed"`
+	PassRate          float64                     `json:"pass_rate"`
+	MinOfNWallS       float64                     `json:"min_of_n_wall_s"`
+	WallTotalS        float64                     `json:"wall_total_s"`
+	WallSpread        WallSpread                  `json:"wall_spread"`
+	ToolErrors        int                         `json:"tool_errors"`
+	PromptTokens      int                         `json:"prompt_tokens"`
+	OutputTokens      int                         `json:"output_tokens"`
+	CostUSD           float64                     `json:"cost_usd,omitempty"`
+	PerTask           map[string]TaskHarnessStats `json:"per_task,omitempty"`
+}
+
+// RoundOrder records the interleaved execution order of harnesses for one
+// (task, rep) round.
+type RoundOrder struct {
+	Task  string   `json:"task"`
+	Rep   int      `json:"rep"`
+	Order []string `json:"order"`
+}
+
+// HeadToHeadReport is the complete cross-harness benchmark comparison payload
+// written to summary.json (as additive fields) and rendered to report.md.
+type HeadToHeadReport struct {
+	Tag             string                `json:"tag"`
+	ScheduleMode    string                `json:"schedule_mode"`
+	Seed            int64                 `json:"seed"`
+	Repeat          int                   `json:"repeat"`
+	Tasks           []string              `json:"tasks"`
+	ActiveHarnesses []string              `json:"active_harnesses"`
+	Unavailable     []HarnessSummaryStats `json:"unavailable_harnesses,omitempty"`
+	Harnesses       []HarnessSummaryStats `json:"harnesses"`
+	ExecutionOrder  []RoundOrder          `json:"execution_order,omitempty"`
 }
 
 // EpisodePayload is the JSON object written to {task}.rep{n}.json.
 type EpisodePayload struct {
-	Model        string         `json:"model"`
-	Config       map[string]any `json:"config"`
-	Task         string         `json:"task"`
-	Row          EpisodeRow     `json:"row"`
-	Protocol     map[string]any `json:"protocol"`
-	Run          map[string]any `json:"run"`
-	VerifyOutput string         `json:"verify_output"`
-	VerifyRecord map[string]any `json:"verify_record,omitempty"`
-	Manvi        ManviTelemetry `json:"manvi"`
+	Model        string          `json:"model"`
+	Config       map[string]any  `json:"config"`
+	Task         string          `json:"task"`
+	Row          EpisodeRow      `json:"row"`
+	Protocol     map[string]any  `json:"protocol"`
+	Run          map[string]any  `json:"run"`
+	VerifyOutput string          `json:"verify_output"`
+	VerifyRecord map[string]any  `json:"verify_record,omitempty"`
+	Manvi        ManviTelemetry  `json:"manvi"`
+	DevMap       *DevMapMetadata `json:"devmap,omitempty"`
 }
 
 type episodeEntry struct {
@@ -138,6 +222,97 @@ func WriteEpisode(outdir, task string, rep int, payload EpisodePayload) (string,
 	return path, nil
 }
 
+// transcriptDirName is the cell subdirectory raw transcripts are written to.
+const transcriptDirName = "transcripts"
+
+// episodeTranscript carries what WriteTranscript needs from one episode: the
+// session log, the settled usage, and the credential scrubber the episode's
+// error samples already pass through.
+type episodeTranscript struct {
+	log   *session.Log
+	usage llm.Usage
+	scrub func(string) string
+}
+
+// writeEpisodeTranscript writes the episode's raw transcript only when the
+// run opted in with --transcripts; it returns "" and writes nothing otherwise.
+func writeEpisodeTranscript(cfg RunnerConfig, outdir, task string, rep int, model string, tr *episodeTranscript) (string, error) {
+	if !cfg.Transcripts || tr == nil {
+		return "", nil
+	}
+	return WriteTranscript(outdir, task, rep, model, tr.log, tr.usage, tr.scrub)
+}
+
+// WriteTranscript persists the episode's projected Manvi NDJSON event stream to
+// <outdir>/transcripts/{task}.rep{rep}.ndjson so offline analyzers (such as the
+// unified ergonomics CLI) can re-score runs without re-executing models.
+//
+// Transcripts quote tool output and model text verbatim, so every line passes
+// through scrub (the episode's credential scrubber) before it is written, a
+// scrubber that reports itself unarmed refuses the write, the directory is
+// 0700 with a self-ignoring .gitignore, and each file is 0600.
+func WriteTranscript(outdir, task string, rep int, model string, log *session.Log, usage llm.Usage, scrub func(string) string) (string, error) {
+	if scrub == nil {
+		return "", fmt.Errorf("write transcript %s.rep%d: no credential scrubber", task, rep)
+	}
+	dir := filepath.Join(outdir, transcriptDirName)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return "", err
+	}
+	ignore := filepath.Join(dir, ".gitignore")
+	if _, err := os.Stat(ignore); errors.Is(err, fs.ErrNotExist) {
+		if err := os.WriteFile(ignore, []byte("# Raw transcripts quote tool output verbatim; never commit them.\n*\n"), 0o600); err != nil {
+			return "", err
+		}
+	} else if err != nil {
+		return "", err
+	}
+	path := filepath.Join(dir, fmt.Sprintf("%s.rep%d.ndjson", task, rep))
+	var events []ui.Event
+	events = append(events, ui.Event{
+		Kind:  ui.KindSessionStart,
+		At:    time.Now().UTC(),
+		Model: model,
+	})
+	if log != nil {
+		for _, ev := range log.Events() {
+			events = append(events, ui.Project(ev)...)
+		}
+	}
+	events = append(events, ui.Event{
+		Kind:            ui.KindUsage,
+		At:              time.Now().UTC(),
+		InputTokens:     usage.InputTokens,
+		OutputTokens:    usage.OutputTokens,
+		CacheReadTokens: usage.CacheReadTokens,
+	})
+	var buf strings.Builder
+	for _, ev := range events {
+		raw, err := json.Marshal(ev)
+		if err != nil {
+			return "", err
+		}
+		line := scrub(string(raw))
+		if strings.HasPrefix(line, credentials.Withheld) {
+			return "", fmt.Errorf("write transcript %s.rep%d: credential scrubber is not armed; transcript withheld", task, rep)
+		}
+		buf.WriteString(line)
+		buf.WriteByte('\n')
+	}
+	if err := os.WriteFile(path, []byte(buf.String()), 0o600); err != nil {
+		return "", err
+	}
+	// WriteFile keeps an existing file's mode; a rerun over an older 0644 file
+	// must not leave it readable.
+	if err := os.Chmod(path, 0o600); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
 // BuildSummary derives summary.json from every {task}.rep{n}.json episode on
 // disk in outdir, matching bench/mh/runtime.py:build_summary so bench/compare.py
 // and bench/mh/stats.py can analyze manvibench cells directly.
@@ -192,16 +367,38 @@ func BuildSummary(
 	n := len(rows)
 	passed := 0
 	wallTotal := 0.0
+	promptTokens := 0
 	outTokens := 0
+	toolCalls := 0
+	toolErrors := 0
+	aggTel := ToolCallTelemetry{}
+	devmapInvocations := 0
+	devmapExercised := 0
 	repSet := map[int]bool{}
+	walls := make([]float64, 0, n)
 	for _, r := range rows {
 		if b, _ := r["passed"].(bool); b {
 			passed++
 		}
-		wallTotal += asFloat(r["wall_s"])
+		w := asFloat(r["wall_s"])
+		wallTotal += w
+		walls = append(walls, w)
+		promptTokens += asInt(r["prompt_tokens"])
 		outTokens += asInt(r["output_tokens"])
+		toolCalls += asInt(r["tool_calls"])
+		toolErrors += asInt(r["tool_errors"])
+		mergeRowToolCallTelemetry(&aggTel, r)
+		inv := asInt(r["devmap_invocations"])
+		devmapInvocations += inv
+		if inv > 0 {
+			devmapExercised++
+		}
 		repSet[asInt(r["rep"])] = true
 	}
+
+	perTask := computePerTaskStats(rows)
+	wallSpread := ComputeWallSpread(walls)
+	minOfNWallS := meanTaskMinOfN(perTask)
 
 	reps := make([]int, 0, len(repSet))
 	for rep := range repSet {
@@ -218,19 +415,52 @@ func BuildSummary(
 		passRate = round1(100.0 * float64(passed) / float64(n))
 	}
 
+	var (
+		toolErrPerEp   any
+		toolErrPerCall any
+		malformedRate  any
+		fallbackRate   any
+		repairRate     any
+	)
+	if n > 0 {
+		toolErrPerEp = float64(toolErrors) / float64(n)
+	}
+	if toolCalls > 0 {
+		toolErrPerCall = float64(toolErrors) / float64(toolCalls)
+	}
+	if totalAttempts := toolCalls + aggTel.MalformedCalls; totalAttempts > 0 {
+		malformedRate = float64(aggTel.MalformedCalls) / float64(totalAttempts)
+		fallbackRate = float64(aggTel.FallbackParses) / float64(totalAttempts)
+		repairRate = float64(aggTel.ArgumentsRepaired) / float64(totalAttempts)
+	}
+
 	summary := map[string]any{
-		"model":         model,
-		"config":        cfg,
-		"n":             n,
-		"passed":        passed,
-		"pass_rate":     passRate,
-		"wall_s":        round1(wallTotal),
-		"output_tokens": outTokens,
-		"seed_base":     unanimousRunField(cell, "seed_base"),
-		"repeat":        unanimousRunField(cell, "repeat"),
-		"rep_offset":    unanimousRunField(cell, "rep_offset"),
-		"reps":          repBounds,
-		"protocol":      proto,
+		"model":                       model,
+		"config":                      cfg,
+		"n":                           n,
+		"passed":                      passed,
+		"pass_rate":                   passRate,
+		"wall_s":                      round1(wallTotal),
+		"min_of_n_wall_s":             minOfNWallS,
+		"wall_spread":                 wallSpread,
+		"per_task":                    perTask,
+		"prompt_tokens":               promptTokens,
+		"output_tokens":               outTokens,
+		"tool_calls":                  toolCalls,
+		"tool_errors":                 toolErrors,
+		"tool_error_rate_per_episode": toolErrPerEp,
+		"tool_error_rate_per_call":    toolErrPerCall,
+		"tool_call_telemetry":         aggTel,
+		"malformed_rate_per_call":     malformedRate,
+		"fallback_rate_per_call":      fallbackRate,
+		"repair_rate_per_call":        repairRate,
+		"devmap_invocations":          devmapInvocations,
+		"devmap_exercised":            devmapExercised,
+		"seed_base":                   unanimousRunField(cell, "seed_base"),
+		"repeat":                      unanimousRunField(cell, "repeat"),
+		"rep_offset":                  unanimousRunField(cell, "rep_offset"),
+		"reps":                        repBounds,
+		"protocol":                    proto,
 		"derived_from": map[string]any{
 			"episodes": n,
 			"runs":     groupRuns(cell),
@@ -408,6 +638,254 @@ func round1(v float64) float64 {
 	return math.Round(v*10) / 10
 }
 
+func round2(v float64) float64 {
+	return math.Round(v*100) / 100
+}
+
+// ComputeWallSpread computes min, Q1, median, Q3, max, IQR (Q3-Q1), and
+// min-of-N over a slice of wall-clock durations (in seconds).
+func ComputeWallSpread(samples []float64) WallSpread {
+	if len(samples) == 0 {
+		return WallSpread{}
+	}
+	sorted := append([]float64(nil), samples...)
+	sort.Float64s(sorted)
+	q1 := percentile(sorted, 0.25)
+	med := percentile(sorted, 0.50)
+	q3 := percentile(sorted, 0.75)
+	return WallSpread{
+		Min:    round2(sorted[0]),
+		Q1:     round2(q1),
+		Median: round2(med),
+		Q3:     round2(q3),
+		Max:    round2(sorted[len(sorted)-1]),
+		IQR:    round2(q3 - q1),
+		MinOfN: round2(sorted[0]),
+		Count:  len(sorted),
+	}
+}
+
+func percentile(sorted []float64, p float64) float64 {
+	n := len(sorted)
+	if n == 0 {
+		return 0
+	}
+	if n == 1 {
+		return sorted[0]
+	}
+	idx := p * float64(n-1)
+	lo := int(math.Floor(idx))
+	hi := int(math.Ceil(idx))
+	if lo == hi {
+		return sorted[lo]
+	}
+	frac := idx - float64(lo)
+	return sorted[lo]*(1-frac) + sorted[hi]*frac
+}
+
+func computePerTaskStats(rows []map[string]any) map[string]TaskHarnessStats {
+	byTask := map[string][]map[string]any{}
+	for _, r := range rows {
+		task := asString(r["task"])
+		byTask[task] = append(byTask[task], r)
+	}
+	out := make(map[string]TaskHarnessStats, len(byTask))
+	for task, taskRows := range byTask {
+		passed := 0
+		toolErrors := 0
+		promptTok := 0
+		outTok := 0
+		costUSD := 0.0
+		walls := make([]float64, 0, len(taskRows))
+		for _, r := range taskRows {
+			if b, _ := r["passed"].(bool); b {
+				passed++
+			}
+			walls = append(walls, asFloat(r["wall_s"]))
+			toolErrors += asInt(r["tool_errors"])
+			promptTok += asInt(r["prompt_tokens"])
+			outTok += asInt(r["output_tokens"])
+			costUSD += asFloat(r["cost_usd"])
+		}
+		spread := ComputeWallSpread(walls)
+		passRate := 0.0
+		if len(taskRows) > 0 {
+			passRate = round1(100.0 * float64(passed) / float64(len(taskRows)))
+		}
+		out[task] = TaskHarnessStats{
+			Task:         task,
+			N:            len(taskRows),
+			Passed:       passed,
+			PassRate:     passRate,
+			MinOfNWallS:  spread.MinOfN,
+			WallSpread:   spread,
+			ToolErrors:   toolErrors,
+			PromptTokens: promptTok,
+			OutputTokens: outTok,
+			CostUSD:      math.Round(costUSD*10000) / 10000,
+		}
+	}
+	return out
+}
+
+func meanTaskMinOfN(perTask map[string]TaskHarnessStats) float64 {
+	if len(perTask) == 0 {
+		return 0
+	}
+	sum := 0.0
+	for _, st := range perTask {
+		sum += st.MinOfNWallS
+	}
+	return round2(sum / float64(len(perTask)))
+}
+
+// ComputeHarnessStats builds HarnessSummaryStats for one harness from its
+// episode rows.
+func ComputeHarnessStats(harness, binary string, rows []map[string]any) HarnessSummaryStats {
+	perTask := computePerTaskStats(rows)
+	passed := 0
+	wallTotal := 0.0
+	toolErrors := 0
+	promptTok := 0
+	outTok := 0
+	costUSD := 0.0
+	walls := make([]float64, 0, len(rows))
+	for _, r := range rows {
+		if b, _ := r["passed"].(bool); b {
+			passed++
+		}
+		w := asFloat(r["wall_s"])
+		wallTotal += w
+		walls = append(walls, w)
+		toolErrors += asInt(r["tool_errors"])
+		promptTok += asInt(r["prompt_tokens"])
+		outTok += asInt(r["output_tokens"])
+		costUSD += asFloat(r["cost_usd"])
+	}
+	passRate := 0.0
+	if len(rows) > 0 {
+		passRate = round1(100.0 * float64(passed) / float64(len(rows)))
+	}
+	return HarnessSummaryStats{
+		Harness:      harness,
+		Available:    true,
+		Binary:       binary,
+		N:            len(rows),
+		Passed:       passed,
+		PassRate:     passRate,
+		MinOfNWallS:  meanTaskMinOfN(perTask),
+		WallTotalS:   round1(wallTotal),
+		WallSpread:   ComputeWallSpread(walls),
+		ToolErrors:   toolErrors,
+		PromptTokens: promptTok,
+		OutputTokens: outTok,
+		CostUSD:      math.Round(costUSD*10000) / 10000,
+		PerTask:      perTask,
+	}
+}
+
+// RenderHeadToHeadMarkdown formats a HeadToHeadReport as a reproducible
+// Markdown comparison report with summary and per-task tables.
+func RenderHeadToHeadMarkdown(report HeadToHeadReport) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "# ManviBench Head-to-Head Report (%s)\n\n", report.Tag)
+	fmt.Fprintf(&b, "- **Schedule**: `%s` (seed=%d, repeat=%d)\n", report.ScheduleMode, report.Seed, report.Repeat)
+	fmt.Fprintf(&b, "- **Tasks**: %s\n", strings.Join(report.Tasks, ", "))
+	fmt.Fprintf(&b, "- **Active harnesses**: %s\n\n", strings.Join(report.ActiveHarnesses, ", "))
+
+	b.WriteString("## Harness Summary\n\n")
+	b.WriteString("| Harness | Status | Passed | Pass Rate | Min-of-N (s) | Wall Min / Med / Max (s) | IQR (s) | Tool Errors | Cost ($) |\n")
+	b.WriteString("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n")
+	for _, h := range report.Harnesses {
+		if !h.Available {
+			// Unavailable harnesses ran nothing; they are listed under
+			// "Unavailable Harnesses", never as a compared arm.
+			continue
+		}
+		fmt.Fprintf(&b, "| %s | ok | %d/%d | %.1f%% | %.2f | %.2f / %.2f / %.2f | %.2f | %d | %.4f |\n",
+			h.Harness, h.Passed, h.N, h.PassRate, h.MinOfNWallS,
+			h.WallSpread.Min, h.WallSpread.Median, h.WallSpread.Max, h.WallSpread.IQR,
+			h.ToolErrors, h.CostUSD)
+	}
+
+	if len(report.Tasks) > 0 {
+		b.WriteString("\n## Per-Task Breakdown\n\n")
+		b.WriteString("| Task | Harness | Passed | Pass Rate | Min-of-N (s) | Median (s) | Max (s) | IQR (s) | Tool Errors |\n")
+		b.WriteString("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n")
+		for _, taskName := range report.Tasks {
+			for _, h := range report.Harnesses {
+				if !h.Available {
+					continue
+				}
+				ts, ok := h.PerTask[taskName]
+				if !ok {
+					continue
+				}
+				fmt.Fprintf(&b, "| %s | %s | %d/%d | %.1f%% | %.2f | %.2f | %.2f | %.2f | %d |\n",
+					taskName, h.Harness, ts.Passed, ts.N, ts.PassRate,
+					ts.MinOfNWallS, ts.WallSpread.Median, ts.WallSpread.Max, ts.WallSpread.IQR,
+					ts.ToolErrors)
+			}
+		}
+	}
+
+	if len(report.Unavailable) > 0 {
+		b.WriteString("\n## Unavailable Harnesses\n\n")
+		for _, u := range report.Unavailable {
+			fmt.Fprintf(&b, "- `%s`: %s\n", u.Harness, u.UnavailableReason)
+		}
+	}
+
+	if len(report.ExecutionOrder) > 0 {
+		b.WriteString("\n## Interleaved Execution Order\n\n")
+		for _, r := range report.ExecutionOrder {
+			fmt.Fprintf(&b, "- `%s` rep %d: %s\n", r.Task, r.Rep, strings.Join(r.Order, " -> "))
+		}
+	}
+
+	return b.String()
+}
+
+// WriteHeadToHeadReport atomically writes report.md into outdir.
+func WriteHeadToHeadReport(outdir string, report HeadToHeadReport) (string, error) {
+	path := filepath.Join(outdir, "report.md")
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	dir := filepath.Dir(absPath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	tmp, err := os.CreateTemp(dir, ".tmp-report-*.md")
+	if err != nil {
+		return "", err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.WriteString(RenderHeadToHeadMarkdown(report)); err != nil {
+		_ = tmp.Close()
+		return "", err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return "", err
+	}
+	if err := tmp.Close(); err != nil {
+		return "", err
+	}
+	if err := os.Rename(tmpName, absPath); err != nil {
+		return "", err
+	}
+	cleanup = false
+	return path, nil
+}
+
 func asFloat(v any) float64 {
 	switch n := v.(type) {
 	case float64:
@@ -437,6 +915,82 @@ func asInt(v any) int {
 func asString(v any) string {
 	s, _ := v.(string)
 	return s
+}
+
+func asBool(v any) bool {
+	b, _ := v.(bool)
+	return b
+}
+
+func mergeIntMap(dst *map[string]int, raw any) {
+	m, ok := raw.(map[string]any)
+	if !ok || len(m) == 0 {
+		return
+	}
+	if *dst == nil {
+		*dst = map[string]int{}
+	}
+	for k, v := range m {
+		if n := asInt(v); n != 0 {
+			(*dst)[k] += n
+		}
+	}
+}
+
+func mergeRowToolCallTelemetry(dst *ToolCallTelemetry, row map[string]any) {
+	if dst == nil || row == nil {
+		return
+	}
+	if raw, ok := row["tool_call_telemetry"].(map[string]any); ok {
+		dst.MalformedCalls += asInt(raw["malformed_calls"])
+		if asBool(raw["malformed_exhausted"]) {
+			dst.MalformedExhausted = true
+		}
+		if dst.MalformedExhaustedReason == "" {
+			if reason := asString(raw["malformed_exhausted_reason"]); reason != "" {
+				dst.MalformedExhaustedReason = reason
+			}
+		}
+		if asBool(raw["tool_surface_narrowed"]) {
+			dst.ToolSurfaceNarrowed = true
+		}
+		dst.FallbackParses += asInt(raw["fallback_parses"])
+		mergeIntMap(&dst.FallbackFormats, raw["fallback_formats"])
+		dst.ArgumentsRepaired += asInt(raw["arguments_repaired"])
+		dst.DuplicateIDsRefused += asInt(raw["duplicate_ids_refused"])
+		dst.ReasoningReclassified += asInt(raw["reasoning_reclassified"])
+		dst.PrefillDisproved += asInt(raw["prefill_disproved"])
+		dst.UnknownKinds += asInt(raw["unknown_kinds"])
+		dst.UnknownToolErrors += asInt(raw["unknown_tool_errors"])
+		dst.DisabledToolErrors += asInt(raw["disabled_tool_errors"])
+		dst.InvalidArgErrors += asInt(raw["invalid_arg_errors"])
+		dst.ExecutionErrors += asInt(raw["execution_errors"])
+		dst.Panicked += asInt(raw["panicked"])
+		mergeIntMap(&dst.MalformedReasons, raw["malformed_reasons"])
+		return
+	}
+	// Legacy manvibench row fallback: extract what manvi.loop recorded.
+	manvi, ok := row["manvi"].(map[string]any)
+	if !ok {
+		return
+	}
+	loop, ok := manvi["loop"].(map[string]any)
+	if !ok {
+		return
+	}
+	dst.MalformedCalls += asInt(loop["malformed"])
+	if asBool(loop["malformed_exhausted"]) {
+		dst.MalformedExhausted = true
+	}
+	if dst.MalformedExhaustedReason == "" {
+		if reason := asString(loop["malformed_exhausted_reason"]); reason != "" {
+			dst.MalformedExhaustedReason = reason
+		}
+	}
+	if asBool(loop["tool_surface_narrowed"]) {
+		dst.ToolSurfaceNarrowed = true
+	}
+	dst.Panicked += asInt(loop["panicked"])
 }
 
 // Slugify produces a filesystem-safe cell directory slug matching bench/run.py.

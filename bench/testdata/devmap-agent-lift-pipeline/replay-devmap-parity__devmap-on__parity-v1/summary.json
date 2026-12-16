@@ -1,0 +1,163 @@
+{
+  "config": {
+    "core_tools_only": false,
+    "devmap_mode": "on",
+    "devmap_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "effort": "",
+    "effort_ceiling": "",
+    "name": "devmap-on",
+    "provider": "replay",
+    "runner": "manvibench"
+  },
+  "derived_from": {
+    "episodes": 6,
+    "runs": [
+      {
+        "episodes": 6,
+        "run": {
+          "rep_offset": 0,
+          "repeat": 3,
+          "runner": "manvibench",
+          "seed_base": null,
+          "started_at": "2026-12-15T20:05:00Z",
+          "tag": "parity-v1"
+        }
+      }
+    ]
+  },
+  "devmap_exercised": 6,
+  "devmap_invocations": 6,
+  "model": "replay-devmap-parity",
+  "n": 6,
+  "outcomes": {
+    "episodes_kept": 0,
+    "episodes_written": 6,
+    "force": false,
+    "run": {
+      "rep_offset": 0,
+      "repeat": 3,
+      "runner": "manvibench",
+      "seed_base": null,
+      "started_at": "2026-12-15T20:05:00Z",
+      "tag": "parity-v1"
+    }
+  },
+  "output_tokens": 1065,
+  "pass_rate": 100.0,
+  "passed": 6,
+  "prompt_tokens": 5910,
+  "protocol": {
+    "concurrency": 1,
+    "containment": true,
+    "env_client_node": "redacted",
+    "env_platform": "linux/amd64",
+    "max_steps": 10,
+    "max_wall": 120,
+    "reasoning_effort": "",
+    "runner": "manvibench",
+    "share_gpu": false
+  },
+  "rep_offset": 0,
+  "repeat": 3,
+  "reps": [0, 2],
+  "rows": [
+    {
+      "task": "ext-go-semver",
+      "rep": 0,
+      "seed": null,
+      "passed": true,
+      "finished": true,
+      "stop_reason": "end_turn",
+      "steps": 4,
+      "tool_calls": 3,
+      "wall_s": 1.8,
+      "prompt_tokens": 1000,
+      "output_tokens": 185,
+      "tool_errors": 0,
+      "devmap_mode": "on",
+      "devmap_invocations": 1
+    },
+    {
+      "task": "ext-py-urlnorm",
+      "rep": 0,
+      "seed": null,
+      "passed": true,
+      "finished": true,
+      "stop_reason": "end_turn",
+      "steps": 4,
+      "tool_calls": 3,
+      "wall_s": 1.2,
+      "prompt_tokens": 970,
+      "output_tokens": 170,
+      "tool_errors": 0,
+      "devmap_mode": "on",
+      "devmap_invocations": 1
+    },
+    {
+      "task": "ext-go-semver",
+      "rep": 1,
+      "seed": null,
+      "passed": true,
+      "finished": true,
+      "stop_reason": "end_turn",
+      "steps": 4,
+      "tool_calls": 3,
+      "wall_s": 1.9,
+      "prompt_tokens": 1000,
+      "output_tokens": 185,
+      "tool_errors": 0,
+      "devmap_mode": "on",
+      "devmap_invocations": 1
+    },
+    {
+      "task": "ext-py-urlnorm",
+      "rep": 1,
+      "seed": null,
+      "passed": true,
+      "finished": true,
+      "stop_reason": "end_turn",
+      "steps": 4,
+      "tool_calls": 3,
+      "wall_s": 1.1,
+      "prompt_tokens": 970,
+      "output_tokens": 170,
+      "tool_errors": 0,
+      "devmap_mode": "on",
+      "devmap_invocations": 1
+    },
+    {
+      "task": "ext-go-semver",
+      "rep": 2,
+      "seed": null,
+      "passed": true,
+      "finished": true,
+      "stop_reason": "end_turn",
+      "steps": 4,
+      "tool_calls": 3,
+      "wall_s": 1.7,
+      "prompt_tokens": 1000,
+      "output_tokens": 185,
+      "tool_errors": 0,
+      "devmap_mode": "on",
+      "devmap_invocations": 1
+    },
+    {
+      "task": "ext-py-urlnorm",
+      "rep": 2,
+      "seed": null,
+      "passed": true,
+      "finished": true,
+      "stop_reason": "end_turn",
+      "steps": 4,
+      "tool_calls": 3,
+      "wall_s": 1.2,
+      "prompt_tokens": 970,
+      "output_tokens": 170,
+      "tool_errors": 0,
+      "devmap_mode": "on",
+      "devmap_invocations": 1
+    }
+  ],
+  "seed_base": null,
+  "wall_s": 8.9
+}

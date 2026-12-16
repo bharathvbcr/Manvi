@@ -11,6 +11,7 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
+	"github.com/bharathvbcr/Manvi/manvi/internal/clidocs"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
 )
@@ -37,17 +38,17 @@ type probeTurnResult struct {
 // can honestly report that an adapter works.
 func probe(ctx context.Context, out io.Writer, reg *flags.Registry, args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: manvi probe PROVIDER [--model NAME] [--effort LEVEL]\n" +
+		return errors.New("usage: manvi probe PROVIDER " + clidocs.FormatFlagsSyntax(clidocs.ProbeFlags, false) + "\n" +
 			"  providers: " + strings.Join(providerNames(), ", "))
 	}
 	name := args[0]
-	model := flagValue(args[1:], "--model")
+	model := flagValue(args[1:], clidocs.ProbeFlagModel.Flag())
 	// Named on the command line rather than read from llm.effort, for the same
 	// reason the model is: a probe reports on the request it was asked to make.
 	// Silently folding in ambient configuration would make one command's result
 	// depend on an environment the operator is not looking at, and this is the
 	// command whose whole value is that its result is unambiguous.
-	effort := flagValue(args[1:], "--effort")
+	effort := flagValue(args[1:], clidocs.ProbeFlagEffort.Flag())
 
 	if !knownProvider(name) {
 		// Ahead of the credential lookup, so a typo reads as a typo rather than

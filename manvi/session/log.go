@@ -218,6 +218,8 @@ type (
 		Paths []string `json:"paths,omitempty"`
 		// Findings are the check's own words, already capped by the producer.
 		Findings []string `json:"findings,omitempty"`
+		// GateFindings counts blocking findings per verification gate name.
+		GateFindings map[string]int `json:"gate_findings,omitempty"`
 		// Degraded names checks that could not run, and is why a passed
 		// verdict is still not a clean one.
 		Degraded []string `json:"degraded,omitempty"`

@@ -3,6 +3,7 @@ No network, no binary. Run: python3 bench/batching/test_batching.py"""
 import json
 import os
 import sys
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -316,6 +317,95 @@ class Pairing(unittest.TestCase):
         self.assertAlmostEqual(rep["deltas"]["B-A"]["tool_errors"]["mean"], -1.0)
         self.assertAlmostEqual(rep["deltas"]["C-A"]["tool_errors"]["mean"], -1.0)
         self.assertAlmostEqual(rep["deltas"]["C-B"]["tool_errors"]["mean"], 0.0)
+
+    def test_ergonomics_hook_disabled_json_merge_and_cli_invocation(self):
+        import stat
+        import tempfile
+        import types
+
+        # Disabled returns None and does not alter analyze output.
+        self.assertIsNone(rb.load_ergonomics_report())
+        sample = {
+            "schema_version": "ergonomics.v1",
+            "format": "manvi",
+            "summary": {
+                "n_runs": 3,
+                "total_bad_lines": 0,
+                "calls_to_first_useful_answer": {"n": 3, "mean": 2.0, "median": 2.0, "ci95": [1.5, 2.5], "ci_level": 0.95},
+                "wrong_tool_rate": {"n": 3, "mean": 0.1, "median": 0.1, "ci95": [0.0, 0.2], "ci_level": 0.95},
+                "grep_fallback_rate": {"n": 3, "mean": 0.2, "median": 0.2, "ci95": [0.1, 0.3], "ci_level": 0.95},
+                "tool_output_tokens": {"n": 3, "mean": 120.0, "median": 120.0, "ci95": [100.0, 140.0], "ci_level": 0.95},
+            },
+        }
+        with tempfile.TemporaryDirectory() as d:
+            runs_path = os.path.join(d, "runs.jsonl")
+            with open(runs_path, "w", encoding="utf-8") as f:
+                for rep in range(2):
+                    for arm, tok in (("A", 500), ("B", 400), ("C", 300)):
+                        f.write(json.dumps(self.row("t", rep, arm, tok)) + "\n")
+
+            erg_json = os.path.join(d, "erg.json")
+            with open(erg_json, "w", encoding="utf-8") as f:
+                json.dump(sample, f)
+
+            out_json = os.path.join(d, "out.json")
+            a = types.SimpleNamespace(out=d, json_out=out_json, max_rep=None,
+                                      ergonomics_cli=None, ergonomics_dir=None, ergonomics_json=erg_json)
+            self.assertEqual(rb.cmd_analyze(a), 0)
+            merged = json.load(open(out_json, encoding="utf-8"))
+            self.assertEqual(merged["ergonomics"]["schema_version"], "ergonomics.v1")
+            self.assertEqual(merged["ergonomics"]["summary"]["n_runs"], 3)
+
+            # Verify CLI invocation path with a stub executable.
+            stub_cli = os.path.join(d, "ergonomics-stub")
+            with open(stub_cli, "w", encoding="utf-8") as f:
+                f.write("#!/usr/bin/env python3\n"
+                        "import json, sys\n"
+                        "out = sys.argv[sys.argv.index('--json-out') + 1]\n"
+                        f"json.dump({json.dumps(sample)}, open(out, 'w'))\n")
+            os.chmod(stub_cli, os.stat(stub_cli).st_mode | stat.S_IEXEC)
+            got = rb.load_ergonomics_report(ergonomics_cli=stub_cli, ergonomics_dir=d)
+            self.assertEqual(got["summary"]["tool_output_tokens"]["mean"], 120.0)
+
+    def test_ergonomics_hook_has_one_owner(self):
+        # compare.py and run_batching.py both delegate to mh.ergonomics.
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+        import compare
+        from mh import ergonomics
+        self.assertIs(rb.load_ergonomics_report, ergonomics.load_ergonomics_report)
+        self.assertIs(compare.load_ergonomics_report, ergonomics.load_ergonomics_report)
+
+    def test_ergonomics_cli_failures_are_errors_not_empty_reports(self):
+        import stat
+        import tempfile
+        from mh.ergonomics import ErgonomicsError
+
+        def stub(d, name, body):
+            p = os.path.join(d, name)
+            with open(p, "w", encoding="utf-8") as f:
+                f.write("#!" + sys.executable + "\nimport sys, time, json\n" + body)
+            os.chmod(p, os.stat(p).st_mode | stat.S_IEXEC)
+            return p
+
+        with tempfile.TemporaryDirectory() as d:
+            failing = stub(d, "erg-fail", "sys.stderr.write('boom'); sys.exit(3)\n")
+            with self.assertRaisesRegex(ErgonomicsError, "exited 3"):
+                rb.load_ergonomics_report(ergonomics_cli=failing, ergonomics_dir=d)
+            # Exit 0 but no report written: not an empty report.
+            silent = stub(d, "erg-silent", "sys.exit(0)\n")
+            with self.assertRaisesRegex(ErgonomicsError, "no readable JSON"):
+                rb.load_ergonomics_report(ergonomics_cli=silent, ergonomics_dir=d)
+            empty = stub(d, "erg-empty",
+                         "out = sys.argv[sys.argv.index('--json-out') + 1]\njson.dump({}, open(out, 'w'))\n")
+            with self.assertRaisesRegex(ErgonomicsError, "empty"):
+                rb.load_ergonomics_report(ergonomics_cli=empty, ergonomics_dir=d)
+            hung = stub(d, "erg-hung", "time.sleep(30)\n")
+            t0 = time.time()
+            with self.assertRaisesRegex(ErgonomicsError, "timed out"):
+                rb.load_ergonomics_report(ergonomics_cli=hung, ergonomics_dir=d, timeout_s=0.5)
+            self.assertLess(time.time() - t0, 10)
+            with self.assertRaises(ErgonomicsError):
+                rb.load_ergonomics_report(ergonomics_cli=failing, ergonomics_dir=None)
 
 
 if __name__ == "__main__":
