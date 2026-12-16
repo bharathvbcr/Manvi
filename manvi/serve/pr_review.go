@@ -967,7 +967,7 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		wg.Go(func() {
 			userPrompt := buildIsolatedPersonaPromptWithVerification(persona, rubric, params, diffScope, gate, coverage, verification, prContext, prIntent)
 			req := prReviewRequest(persona, userPrompt)
-			outcomes[i] = m.runIsolatedReviewerAgent(runCtx, root, taskID, sessionIDs[i], probe.forReviewer(i, persona.ID, sessionIDs[i], reviewerEgress.providers[i]), persona, req, contextWindow, timeout, maxSteps, grepClient, devmapClient, dcScrubber, priceModel, addCost, costUnknown)
+			outcomes[i] = m.runIsolatedReviewerAgent(runCtx, root, params.HeadSHA, taskID, sessionIDs[i], probe.forReviewer(i, persona.ID, sessionIDs[i], reviewerEgress.providers[i]), persona, req, contextWindow, timeout, maxSteps, grepClient, devmapClient, dcScrubber, priceModel, addCost, costUnknown)
 		})
 	}
 	wg.Wait()
@@ -1724,7 +1724,7 @@ func truncateUTF8Bytes(s string, maxBytes int) string {
 // single-message JSON repair retry before marking the reviewer failed.
 func (m *PRReviewModule) runIsolatedReviewerAgent(
 	runCtx context.Context,
-	root, taskID, sessID string,
+	root, headSHA, taskID, sessID string,
 	probe *reviewerIsolationProvider,
 	persona PRReviewPersona,
 	req llm.Request,
@@ -1748,7 +1748,7 @@ func (m *PRReviewModule) runIsolatedReviewerAgent(
 		}
 	}
 	b := bus.New()
-	reg, regErr := buildPRReviewToolRegistry(b, grepClient, devmapClient, dcScrubber, m.Deps.CredentialsScrubber)
+	reg, regErr := buildPRReviewToolRegistry(b, root, headSHA, grepClient, devmapClient, dcScrubber, m.Deps.CredentialsScrubber)
 	if regErr != nil {
 		return personaOutcome{
 			run: dc.ReviewerRun{
