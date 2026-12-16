@@ -172,7 +172,9 @@ func (s *Server) governanceSummary(root string) GovernanceSummary {
 	if root != "" && s.activeGrants != nil {
 		grants = s.activeGrants(root)
 	}
-	return BuildGovernanceSummary(s.postureTier, s.posture, s.weakenedFlags, degraded, grants)
+	summary := BuildGovernanceSummary(s.postureTier, s.posture, s.weakenedFlags, degraded, grants)
+	summary.ActivePolicyBundle = s.activeBundleSummary()
+	return summary
 }
 
 // governanceStatus answers the read-only governance.status op.
@@ -1847,6 +1849,20 @@ type PolicyBundleVerifyAndApplyParams struct {
 	SignedPayload string `json:"signed_payload,omitempty"`
 }
 
+// PolicyBundleSummary reports read-only metadata for the org policy bundle
+// currently active in memory for this serve session.
+type PolicyBundleSummary struct {
+	SpaceID               string `json:"space_id"`
+	Version               int64  `json:"version"`
+	BundleID              string `json:"bundle_id"`
+	BundleName            string `json:"bundle_name"`
+	BundleVersion         string `json:"bundle_version"`
+	SignerDeviceID        string `json:"signer_device_id,omitempty"`
+	SHA256                string `json:"sha256"`
+	AllowedCommandsCount  int    `json:"allowed_commands_count"`
+	ForbiddenChangesCount int    `json:"forbidden_changes_count"`
+}
+
 // PolicyBundleApplyResult confirms an org policy bundle was verified and
 // activated in memory for this serve session.
 type PolicyBundleApplyResult struct {
@@ -1875,6 +1891,30 @@ func (s *Server) getActiveBundle() *appliedPolicyBundle {
 	b := s.activeBundle
 	s.bundleMu.RUnlock()
 	return b
+}
+
+func (s *Server) clearActiveBundle() {
+	s.bundleMu.Lock()
+	s.activeBundle = nil
+	s.bundleMu.Unlock()
+}
+
+func (s *Server) activeBundleSummary() *PolicyBundleSummary {
+	b := s.getActiveBundle()
+	if b == nil {
+		return nil
+	}
+	return &PolicyBundleSummary{
+		SpaceID:               b.SpaceID,
+		Version:               b.Version,
+		BundleID:              b.Spec.ID,
+		BundleName:            b.Spec.Name,
+		BundleVersion:         b.Spec.Version,
+		SignerDeviceID:        b.SignerDeviceID,
+		SHA256:                b.SHA256,
+		AllowedCommandsCount:  len(b.Spec.AllowedCommands),
+		ForbiddenChangesCount: len(b.Spec.ForbiddenChanges),
+	}
 }
 
 func (s *Server) activeOrgForbiddenChanges() []string {
