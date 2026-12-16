@@ -308,6 +308,60 @@ func TestGrammarNeverAccompaniesResponseFormat(t *testing.T) {
 	}
 }
 
+// TestStreamDoesNotRetryWithoutGrammarOnOtherRejections pins that the
+// grammar retry has its own predicate: a context-length 400 (even one whose
+// text mentions the grammar) and a 400/422 that does not name the grammar
+// are surfaced as errors after exactly one request, never resent unconstrained.
+func TestStreamDoesNotRetryWithoutGrammarOnOtherRejections(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"context length", http.StatusBadRequest, `{"error":"the request exceeds the available context size, try increasing it (grammar applied)"}`},
+		{"unrelated 400", http.StatusBadRequest, `{"error":"invalid value for temperature"}`},
+		{"unrelated 422", http.StatusUnprocessableEntity, `{"error":"unknown field: foo"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			attempts := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				attempts++
+				mu.Unlock()
+				http.Error(w, tc.body, tc.status)
+			}))
+			defer srv.Close()
+
+			adapter := New(Options{
+				Name:                 "local",
+				BaseURL:              srv.URL,
+				DefaultMaxTokens:     1024,
+				SendConstrainedTools: true,
+				TextToolFallback:     true,
+				ResolveToolMode:      func(context.Context, llm.Request) ToolMode { return ToolModeTextFallback },
+				Validate:             func(llm.Request) error { return nil },
+				Header:               func() (http.Header, error) { return http.Header{}, nil },
+			})
+			stream, err := adapter.Stream(context.Background(), llm.Request{
+				Model:    "local-model",
+				Messages: []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "hi"}}}},
+				Tools:    []llm.ToolSchema{{Name: "read_file", InputSchema: json.RawMessage(`{"type":"object"}`)}},
+				Grammar:  `root ::= "ok"`,
+			})
+			if err == nil {
+				_ = stream.Close()
+				t.Fatal("Stream succeeded; want the server's rejection surfaced")
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if attempts != 1 {
+				t.Fatalf("server saw %d requests, want 1 (no retry without grammar)", attempts)
+			}
+		})
+	}
+}
+
 func TestStreamFallsBackOnceOnHTTP400And422GrammarRejection(t *testing.T) {
 	for _, status := range []int{http.StatusBadRequest, http.StatusUnprocessableEntity} {
 		t.Run(http.StatusText(status), func(t *testing.T) {

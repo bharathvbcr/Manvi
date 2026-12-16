@@ -576,11 +576,13 @@ func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, erro
 		fallbackBody.ResponseFormat = nil
 		respBody, err = a.client.PostStream(ctx, ChatCompletionsPath, &fallbackBody, preflight(wait, a.opts.Name)) //nolint:bodyclose // see above
 		formatDropped = err == nil
-	} else if err != nil && body.Grammar != "" && isResponseFormatRejection(err) {
-		// Some llama.cpp builds or OpenAI-compatible servers reject a grammar
-		// payload with HTTP 400 or 422. Fall back once without grammar rather
-		// than failing the turn, and report the skip reason in
-		// Decoding.ConstrainedToolsSkipped.
+	} else if err != nil && body.Grammar != "" && isGrammarRejection(err) {
+		// Some llama.cpp builds reject a grammar payload with HTTP 400 or 422.
+		// Fall back once without grammar rather than failing the turn, and
+		// report the skip reason in Decoding.ConstrainedToolsSkipped. Only a
+		// rejection that names the grammar is retried: a context-length 400 or
+		// an unrelated client error would fail the same way again, and
+		// retrying it unconstrained only hides the real cause.
 		var te *transport.Error
 		status := 0
 		if errors.As(err, &te) {
@@ -642,6 +644,26 @@ func isResponseFormatRejection(err error) bool {
 		return false
 	}
 	return te.Status == http.StatusBadRequest || te.Status == http.StatusUnprocessableEntity
+}
+
+// isGrammarRejection reports whether err is the server refusing the request's
+// grammar: an HTTP 400 or 422 whose body names the grammar and is not a
+// context-length overflow. It is deliberately narrower than
+// isResponseFormatRejection, because dropping a grammar changes what the
+// model may emit, and that is only worth doing when the grammar is what the
+// server objected to.
+func isGrammarRejection(err error) bool {
+	var te *transport.Error
+	if !errors.As(err, &te) {
+		return false
+	}
+	if te.Status != http.StatusBadRequest && te.Status != http.StatusUnprocessableEntity {
+		return false
+	}
+	if transport.HasContextLengthMarker(te.Body) {
+		return false
+	}
+	return strings.Contains(strings.ToLower(te.Body), "grammar")
 }
 
 func (a *Adapter) resolveToolMode(ctx context.Context, req llm.Request) ToolMode {
