@@ -1281,6 +1281,9 @@ func mergeDecoding(into, from llm.DecodingReport) llm.DecodingReport {
 	into.PrefillDisproved = into.PrefillDisproved || from.PrefillDisproved
 	into.ArgumentsRepaired = into.ArgumentsRepaired || from.ArgumentsRepaired
 	into.DuplicateIDsRefused = into.DuplicateIDsRefused || from.DuplicateIDsRefused
+	if into.ConstrainedToolsSkipped == "" {
+		into.ConstrainedToolsSkipped = from.ConstrainedToolsSkipped
+	}
 	if len(into.UnknownKinds) > 0 {
 		into.UnknownKinds = append([]string(nil), into.UnknownKinds...)
 	}
@@ -2331,13 +2334,14 @@ func (l *Loop) absorbResponse(ctx context.Context, out *Outcome, step int, respo
 		// same condition recurred on the next turn.
 		out.Decoding = mergeDecoding(out.Decoding, response.Decoding)
 		if _, err := l.log.Append(session.DecodingCompensated, session.DecodingData{
-			FallbackFormat:        response.Decoding.FallbackFormat,
-			ReasoningReclassified: response.Decoding.ReasoningReclassified,
-			PrefillDisproved:      response.Decoding.PrefillDisproved,
-			ArgumentsRepaired:     response.Decoding.ArgumentsRepaired,
-			DuplicateIDsRefused:   response.Decoding.DuplicateIDsRefused,
-			UnknownKinds:          response.Decoding.UnknownKinds,
-			UnknownKindsMore:      response.Decoding.UnknownKindsMore,
+			FallbackFormat:          response.Decoding.FallbackFormat,
+			ReasoningReclassified:   response.Decoding.ReasoningReclassified,
+			PrefillDisproved:        response.Decoding.PrefillDisproved,
+			ArgumentsRepaired:       response.Decoding.ArgumentsRepaired,
+			DuplicateIDsRefused:     response.Decoding.DuplicateIDsRefused,
+			ConstrainedToolsSkipped: response.Decoding.ConstrainedToolsSkipped,
+			UnknownKinds:            response.Decoding.UnknownKinds,
+			UnknownKindsMore:        response.Decoding.UnknownKindsMore,
 		}); err != nil {
 			return err
 		}

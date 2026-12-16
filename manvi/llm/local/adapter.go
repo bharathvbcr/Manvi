@@ -63,6 +63,14 @@ type Adapter struct {
 	llamaDims    Dimensions
 	hasLlamaDims bool
 	runtimeAt    time.Time
+
+	// constrainedCache caches compiled CRANE GBNF grammars and vLLM XGrammar
+	// guided_json schemas keyed by runtime and offered tool-set hash.
+	constrainedCache *constraintCache
+	// constraintSkips holds the reasons this adapter has already reported
+	// for sending a request unconstrained with the experiment switched on.
+	constraintSkipMu sync.Mutex
+	constraintSkips  map[string]struct{}
 }
 
 // New builds an adapter for the configured server.
@@ -86,7 +94,7 @@ func New(cfg Config, resolve func() (credentials.Secret, error)) *Adapter {
 			headerTimeout = transport.FirstTokenBudget(effectiveStall)
 		}
 	}
-	a := &Adapter{cfg: cfg, now: time.Now}
+	a := &Adapter{cfg: cfg, now: time.Now, constrainedCache: newConstraintCache()}
 	a.Adapter = openaicompat.New(openaicompat.Options{
 		Name:             Name,
 		BaseURL:          cfg.BaseURL,
@@ -104,6 +112,7 @@ func New(cfg Config, resolve func() (credentials.Secret, error)) *Adapter {
 		// built this flag and the catalogue agree.
 		SendReasoningEffort:    cfg.SupportsReasoning,
 		SendOllamaNumCtx:       true,
+		SendConstrainedTools:   true,
 		StallTimeout:           cfg.StallTimeout,
 		HeaderTimeout:          headerTimeout,
 		AssumeReasoningPrefill: cfg.AssumeReasoningPrefill,
@@ -368,6 +377,9 @@ func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, erro
 		req.NumCtx = 0
 	}
 	applyLocalKeepAlive(&req)
+	if reason := a.applyConstrainedTools(&req, a.toolModeFor(ctx, req)); a.firstConstraintSkip(reason) {
+		ctx = openaicompat.WithConstrainedToolsSkipped(ctx, reason)
+	}
 	return a.Adapter.Stream(context.WithValue(ctx, validatedKey{}, struct{}{}), req)
 }
 
