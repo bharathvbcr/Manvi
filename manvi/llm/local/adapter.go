@@ -276,9 +276,10 @@ func (a *Adapter) capabilityFor(ctx context.Context, model string) llm.Capabilit
 // It returns true when Config.SupportsTools is enabled and either:
 //   - the model's discovered capabilities report completion without native tool
 //     support (TextToolFallbackOnly), or
-//   - MANVI_EXP_LOCAL_CONSTRAINED_TOOLS is enabled and the cached or discovered
-//     runtime is RuntimeLlamaCPP (llama-server refuses a grammar alongside wire
-//     tools, so opted-in constrained decoding rides text-fallback mode).
+//   - Config.ConstrainedTools or MANVI_EXP_LOCAL_CONSTRAINED_TOOLS is enabled
+//     and the cached or discovered runtime is RuntimeLlamaCPP (llama-server
+//     refuses a grammar alongside wire tools, so opted-in constrained decoding
+//     rides text-fallback mode).
 //
 // Both toolModeFor and RequiresTextOnlyToolHistory delegate here so wire tool
 // delivery and PrepareHistoryFor lowering never diverge.
@@ -293,11 +294,11 @@ func (a *Adapter) usesTextToolFallback(ctx context.Context, model string) bool {
 	if dims.TextToolFallbackOnly() {
 		return true
 	}
-	if localConstrainedToolsEnabled() {
+	if a.constrainedToolsEnabled() {
 		if dims.Source == SourceLlamaCPP {
 			return true
 		}
-		if rt, _, _, ok := a.cachedRuntime(); ok && rt == RuntimeLlamaCPP {
+		if rt, _, _, ok := a.cachedRuntime(); ok && ConstrainedToolsApplyOn(rt) {
 			return true
 		}
 	}

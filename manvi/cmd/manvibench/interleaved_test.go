@@ -335,9 +335,12 @@ func TestUnavailableHarnessesSkippedAndRecorded(t *testing.T) {
 			t.Errorf("report.Harnesses lists %q as a compared arm; only opencode ran", h.Harness)
 		}
 	}
-	sumRaw, err := os.ReadFile(filepath.Join(res.OutDir, "summary.json"))
+	sumRaw, err := os.ReadFile(filepath.Join(res.OutDir, "head_to_head.json"))
 	if err != nil {
 		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(res.OutDir, "summary.json")); !os.IsNotExist(err) {
+		t.Fatalf("multi-harness outdir should not emit empty summary.json (err=%v)", err)
 	}
 	var sum struct {
 		Harnesses   []HarnessSummaryStats `json:"harnesses"`
@@ -347,10 +350,10 @@ func TestUnavailableHarnessesSkippedAndRecorded(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(sum.Harnesses) != 1 || sum.Harnesses[0].Harness != "opencode" {
-		t.Errorf("summary.json harnesses = %+v, want only opencode", sum.Harnesses)
+		t.Errorf("head_to_head.json harnesses = %+v, want only opencode", sum.Harnesses)
 	}
 	if len(sum.Unavailable) != 2 {
-		t.Errorf("summary.json unavailable_harnesses = %+v, want claude and aider", sum.Unavailable)
+		t.Errorf("head_to_head.json unavailable_harnesses = %+v, want claude and aider", sum.Unavailable)
 	}
 	reportRaw, err := os.ReadFile(res.ReportPath)
 	if err != nil {
@@ -529,10 +532,21 @@ echo "fixed calc.py"
 		t.Fatalf("unexpected interleaved rotation order: %+v", res.HeadToHead.ExecutionOrder)
 	}
 
-	// Verify episode JSONs, summary.json, and report.md exist and are valid.
+	// Verify flat sibling directories (<outdir>__<harness>/summary.json),
+	// episode JSONs, head_to_head.json, and report.md exist and are valid.
+	if _, err := os.Stat(filepath.Join(res.OutDir, "summary.json")); !os.IsNotExist(err) {
+		t.Fatalf("multi-harness outdir must not emit empty rows:[] summary.json (err=%v)", err)
+	}
 	for _, h := range []string{"manvi", "pi"} {
+		hDir := strings.TrimSuffix(res.OutDir, "__e2e-interleaved") + "__" + h + "__e2e-interleaved"
+		if res.HarnessDirs[h] != hDir {
+			t.Errorf("HarnessDirs[%q] = %q, want %q", h, res.HarnessDirs[h], hDir)
+		}
+		if _, err := os.Stat(filepath.Join(hDir, "summary.json")); err != nil {
+			t.Fatalf("missing flat sibling summary.json at %s: %v", hDir, err)
+		}
 		for rep := range 3 {
-			epPath := filepath.Join(res.OutDir, h, EpisodeFilename("pinned-calc", rep))
+			epPath := filepath.Join(hDir, EpisodeFilename("pinned-calc", rep))
 			rawEp, err := os.ReadFile(epPath)
 			if err != nil {
 				t.Fatalf("missing episode file %s: %v", epPath, err)
@@ -554,22 +568,18 @@ echo "fixed calc.py"
 		}
 	}
 
-	summaryBytes, err := os.ReadFile(filepath.Join(res.OutDir, "summary.json"))
+	summaryBytes, err := os.ReadFile(filepath.Join(res.OutDir, "head_to_head.json"))
 	if err != nil {
-		t.Fatalf("read summary.json: %v", err)
+		t.Fatalf("read head_to_head.json: %v", err)
 	}
 	var summaryObj map[string]any
 	if err := json.Unmarshal(summaryBytes, &summaryObj); err != nil {
-		t.Fatalf("parse summary.json: %v", err)
+		t.Fatalf("parse head_to_head.json: %v", err)
 	}
-	if _, ok := summaryObj["harnesses"]; !ok {
-		t.Error("summary.json missing harnesses field")
-	}
-	if _, ok := summaryObj["execution_order"]; !ok {
-		t.Error("summary.json missing execution_order field")
-	}
-	if _, ok := summaryObj["wall_spread"]; !ok {
-		t.Error("summary.json missing wall_spread field")
+	for _, field := range []string{"harnesses", "harness_dirs", "paired_deltas", "noise_floor", "execution_order", "wall_spread"} {
+		if _, ok := summaryObj[field]; !ok {
+			t.Errorf("head_to_head.json missing %s field", field)
+		}
 	}
 
 	reportBytes, err := os.ReadFile(res.ReportPath)
@@ -578,9 +588,11 @@ echo "fixed calc.py"
 	}
 	reportText := string(reportBytes)
 	for _, want := range []string{
-		"| Harness | Status | Passed | Pass Rate | Min-of-N (s) | Wall Min / Med / Max (s) | IQR (s) | Tool Errors | Cost ($) |",
+		"| Harness | Status | Passed | Pass Rate | 95% Bootstrap CI | Min-of-N (s) | Wall Min / Med / Max (s) | IQR (s) | Tool Errors | Cost ($) |",
 		"| manvi | ok | 3/3 | 100.0% |",
 		"| pi | ok | 3/3 | 100.0% |",
+		"## Paired Deltas vs manvi",
+		"## Statistical Noise Floor",
 		"## Unavailable Harnesses",
 		"- `opencode`: ",
 		"## Per-Task Breakdown",
@@ -591,11 +603,33 @@ echo "fixed calc.py"
 		}
 	}
 
-	// Verify bench/compare.py still loads resultsDir cleanly.
-	cmpCmd := exec.CommandContext(context.Background(), "python3", filepath.Join(repoBenchRoot(t), "compare.py"))
+	// Verify bench/compare.py loads all flat sibling harness directories directly.
+	cmpJSON := filepath.Join(tmp, "compare-out.json")
+	cmpCmd := exec.CommandContext(context.Background(), "python3", filepath.Join(repoBenchRoot(t), "compare.py"),
+		"--tag", "e2e-interleaved", "--reference-config", "manvi", "--no-coverage-audit", "--json-out", cmpJSON)
 	cmpCmd.Env = append(os.Environ(), "MH_RESULTS="+resultsDir)
 	cmpOut, err := cmpCmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("bench/compare.py failed on head-to-head resultsDir: %v\noutput:\n%s", err, string(cmpOut))
+	}
+	cmpRaw, err := os.ReadFile(cmpJSON)
+	if err != nil {
+		t.Fatalf("read compare.py json output: %v", err)
+	}
+	var cmpReport struct {
+		Cells  map[string]any `json:"cells"`
+		Deltas map[string]any `json:"deltas"`
+	}
+	if err := json.Unmarshal(cmpRaw, &cmpReport); err != nil {
+		t.Fatalf("parse compare.py json output: %v", err)
+	}
+	if _, ok := cmpReport.Cells["replay-h2h-model|manvi"]; !ok {
+		t.Errorf("compare.py did not load flat sibling manvi cell; cells=%v", cmpReport.Cells)
+	}
+	if _, ok := cmpReport.Cells["replay-h2h-model|pi"]; !ok {
+		t.Errorf("compare.py did not load flat sibling pi cell; cells=%v", cmpReport.Cells)
+	}
+	if _, ok := cmpReport.Deltas["replay-h2h-model|pi"]; !ok {
+		t.Errorf("compare.py did not compute paired delta for pi; deltas=%v", cmpReport.Deltas)
 	}
 }

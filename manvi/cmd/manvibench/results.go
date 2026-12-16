@@ -26,26 +26,152 @@ var episodeFileRe = regexp.MustCompile(`^(.+)\.rep(\d+)\.json$`)
 // bench/compare.py and bench/mh/stats.py, extended with Go-internal Manvi
 // telemetry.
 type EpisodeRow struct {
-	Task              string            `json:"task"`
-	Rep               int               `json:"rep"`
-	Harness           string            `json:"harness,omitempty"`
-	Seed              *int              `json:"seed"`
-	Passed            bool              `json:"passed"`
-	Finished          bool              `json:"finished"`
-	ExitCode          int               `json:"exit_code,omitempty"`
-	StopReason        string            `json:"stop_reason"`
-	Steps             int               `json:"steps"`
-	ToolCalls         int               `json:"tool_calls"`
-	WallS             float64           `json:"wall_s"`
-	PromptTokens      int               `json:"prompt_tokens"`
-	OutputTokens      int               `json:"output_tokens"`
-	CostUSD           float64           `json:"cost_usd,omitempty"`
-	ToolErrors        int               `json:"tool_errors"`
-	ToolCallTelemetry ToolCallTelemetry `json:"tool_call_telemetry"`
-	DevMapMode        string            `json:"devmap_mode,omitempty"`
-	DevMapInvocations int               `json:"devmap_invocations"`
-	Errors            []string          `json:"errors,omitempty"`
-	Manvi             ManviTelemetry    `json:"manvi"`
+	Task                string            `json:"task"`
+	Rep                 int               `json:"rep"`
+	Harness             string            `json:"harness,omitempty"`
+	Seed                *int              `json:"seed"`
+	Passed              bool              `json:"passed"`
+	Finished            bool              `json:"finished"`
+	ExitCode            int               `json:"exit_code,omitempty"`
+	StopReason          string            `json:"stop_reason"`
+	Steps               int               `json:"steps"`
+	StepsMissing        bool              `json:"-"`
+	ToolCalls           int               `json:"tool_calls"`
+	WallS               float64           `json:"wall_s"`
+	PromptTokens        int               `json:"prompt_tokens"`
+	PromptTokensMissing bool              `json:"-"`
+	OutputTokens        int               `json:"output_tokens"`
+	OutputTokensMissing bool              `json:"-"`
+	CostUSD             float64           `json:"cost_usd,omitempty"`
+	ToolErrors          int               `json:"tool_errors"`
+	ToolCallTelemetry   ToolCallTelemetry `json:"tool_call_telemetry"`
+	DevMapMode          string            `json:"devmap_mode,omitempty"`
+	DevMapInvocations   int               `json:"devmap_invocations"`
+	Errors              []string          `json:"errors,omitempty"`
+	Manvi               ManviTelemetry    `json:"manvi"`
+}
+
+// MarshalJSON writes null for steps, prompt_tokens, or output_tokens when
+// marked *Missing so downstream estimators (both Go and bench/compare.py)
+// distinguish unrecorded telemetry from a measured zero.
+func (r EpisodeRow) MarshalJSON() ([]byte, error) {
+	type wireRow struct {
+		Task              string            `json:"task"`
+		Rep               int               `json:"rep"`
+		Harness           string            `json:"harness,omitempty"`
+		Seed              *int              `json:"seed"`
+		Passed            bool              `json:"passed"`
+		Finished          bool              `json:"finished"`
+		ExitCode          int               `json:"exit_code,omitempty"`
+		StopReason        string            `json:"stop_reason"`
+		Steps             *int              `json:"steps"`
+		ToolCalls         int               `json:"tool_calls"`
+		WallS             float64           `json:"wall_s"`
+		PromptTokens      *int              `json:"prompt_tokens"`
+		OutputTokens      *int              `json:"output_tokens"`
+		CostUSD           float64           `json:"cost_usd,omitempty"`
+		ToolErrors        int               `json:"tool_errors"`
+		ToolCallTelemetry ToolCallTelemetry `json:"tool_call_telemetry"`
+		DevMapMode        string            `json:"devmap_mode,omitempty"`
+		DevMapInvocations int               `json:"devmap_invocations"`
+		Errors            []string          `json:"errors,omitempty"`
+		Manvi             ManviTelemetry    `json:"manvi"`
+	}
+	w := wireRow{
+		Task:              r.Task,
+		Rep:               r.Rep,
+		Harness:           r.Harness,
+		Seed:              r.Seed,
+		Passed:            r.Passed,
+		Finished:          r.Finished,
+		ExitCode:          r.ExitCode,
+		StopReason:        r.StopReason,
+		ToolCalls:         r.ToolCalls,
+		WallS:             r.WallS,
+		CostUSD:           r.CostUSD,
+		ToolErrors:        r.ToolErrors,
+		ToolCallTelemetry: r.ToolCallTelemetry,
+		DevMapMode:        r.DevMapMode,
+		DevMapInvocations: r.DevMapInvocations,
+		Errors:            r.Errors,
+		Manvi:             r.Manvi,
+	}
+	if !r.StepsMissing {
+		v := r.Steps
+		w.Steps = &v
+	}
+	if !r.PromptTokensMissing {
+		v := r.PromptTokens
+		w.PromptTokens = &v
+	}
+	if !r.OutputTokensMissing {
+		v := r.OutputTokens
+		w.OutputTokens = &v
+	}
+	return json.Marshal(w)
+}
+
+// UnmarshalJSON decodes EpisodeRow, setting *Missing when steps, prompt_tokens,
+// or output_tokens is absent or null.
+func (r *EpisodeRow) UnmarshalJSON(data []byte) error {
+	type wireRow struct {
+		Task              string            `json:"task"`
+		Rep               int               `json:"rep"`
+		Harness           string            `json:"harness,omitempty"`
+		Seed              *int              `json:"seed"`
+		Passed            bool              `json:"passed"`
+		Finished          bool              `json:"finished"`
+		ExitCode          int               `json:"exit_code,omitempty"`
+		StopReason        string            `json:"stop_reason"`
+		Steps             *int              `json:"steps"`
+		ToolCalls         int               `json:"tool_calls"`
+		WallS             float64           `json:"wall_s"`
+		PromptTokens      *int              `json:"prompt_tokens"`
+		OutputTokens      *int              `json:"output_tokens"`
+		CostUSD           float64           `json:"cost_usd,omitempty"`
+		ToolErrors        int               `json:"tool_errors"`
+		ToolCallTelemetry ToolCallTelemetry `json:"tool_call_telemetry"`
+		DevMapMode        string            `json:"devmap_mode,omitempty"`
+		DevMapInvocations int               `json:"devmap_invocations"`
+		Errors            []string          `json:"errors,omitempty"`
+		Manvi             ManviTelemetry    `json:"manvi"`
+	}
+	var w wireRow
+	if err := json.Unmarshal(data, &w); err != nil {
+		return err
+	}
+	*r = EpisodeRow{
+		Task:                w.Task,
+		Rep:                 w.Rep,
+		Harness:             w.Harness,
+		Seed:                w.Seed,
+		Passed:              w.Passed,
+		Finished:            w.Finished,
+		ExitCode:            w.ExitCode,
+		StopReason:          w.StopReason,
+		StepsMissing:        w.Steps == nil,
+		ToolCalls:           w.ToolCalls,
+		WallS:               w.WallS,
+		PromptTokensMissing: w.PromptTokens == nil,
+		OutputTokensMissing: w.OutputTokens == nil,
+		CostUSD:             w.CostUSD,
+		ToolErrors:          w.ToolErrors,
+		ToolCallTelemetry:   w.ToolCallTelemetry,
+		DevMapMode:          w.DevMapMode,
+		DevMapInvocations:   w.DevMapInvocations,
+		Errors:              w.Errors,
+		Manvi:               w.Manvi,
+	}
+	if w.Steps != nil {
+		r.Steps = *w.Steps
+	}
+	if w.PromptTokens != nil {
+		r.PromptTokens = *w.PromptTokens
+	}
+	if w.OutputTokens != nil {
+		r.OutputTokens = *w.OutputTokens
+	}
+	return nil
 }
 
 // WallSpread summarizes wall-clock latency distribution across samples.
@@ -83,14 +209,19 @@ type HarnessSummaryStats struct {
 	Binary            string                      `json:"binary,omitempty"`
 	UnavailableReason string                      `json:"unavailable_reason,omitempty"`
 	N                 int                         `json:"n"`
+	NUsable           int                         `json:"n_usable"`
+	NRepeats          int                         `json:"n_repeats"`
 	Passed            int                         `json:"passed"`
 	PassRate          float64                     `json:"pass_rate"`
+	PassRateCI        *BootstrapCI                `json:"pass_rate_ci,omitempty"`
 	MinOfNWallS       float64                     `json:"min_of_n_wall_s"`
 	WallTotalS        float64                     `json:"wall_total_s"`
 	WallSpread        WallSpread                  `json:"wall_spread"`
 	ToolErrors        int                         `json:"tool_errors"`
 	PromptTokens      int                         `json:"prompt_tokens"`
+	PromptTokensCI    *BootstrapCI                `json:"prompt_tokens_ci,omitempty"`
 	OutputTokens      int                         `json:"output_tokens"`
+	OutputTokensCI    *BootstrapCI                `json:"output_tokens_ci,omitempty"`
 	CostUSD           float64                     `json:"cost_usd,omitempty"`
 	PerTask           map[string]TaskHarnessStats `json:"per_task,omitempty"`
 }
@@ -104,7 +235,7 @@ type RoundOrder struct {
 }
 
 // HeadToHeadReport is the complete cross-harness benchmark comparison payload
-// written to summary.json (as additive fields) and rendered to report.md.
+// written to head_to_head.json and rendered to report.md.
 type HeadToHeadReport struct {
 	Tag             string                `json:"tag"`
 	ScheduleMode    string                `json:"schedule_mode"`
@@ -112,8 +243,11 @@ type HeadToHeadReport struct {
 	Repeat          int                   `json:"repeat"`
 	Tasks           []string              `json:"tasks"`
 	ActiveHarnesses []string              `json:"active_harnesses"`
+	HarnessDirs     map[string]string     `json:"harness_dirs,omitempty"`
 	Unavailable     []HarnessSummaryStats `json:"unavailable_harnesses,omitempty"`
 	Harnesses       []HarnessSummaryStats `json:"harnesses"`
+	PairedDeltas    []PairedHarnessDelta  `json:"paired_deltas,omitempty"`
+	NoiseFloor      *NoiseFloor           `json:"noise_floor,omitempty"`
 	ExecutionOrder  []RoundOrder          `json:"execution_order,omitempty"`
 }
 
@@ -213,8 +347,12 @@ func WriteJSONAtomic(path string, v any) error {
 	return nil
 }
 
-// WriteEpisode atomically writes one episode JSON file to outdir.
+// WriteEpisode atomically writes one episode JSON file to outdir after
+// validating its protocol map against the shared protocol schema contract.
 func WriteEpisode(outdir, task string, rep int, payload EpisodePayload) (string, error) {
+	if err := ValidateProtocol(payload.Protocol); err != nil {
+		return "", fmt.Errorf("refusing to write episode %s: %w", EpisodeFilename(task, rep), err)
+	}
 	path := filepath.Join(outdir, EpisodeFilename(task, rep))
 	if err := WriteJSONAtomic(path, payload); err != nil {
 		return "", err
@@ -477,7 +615,8 @@ func BuildSummary(
 	return summary, nil
 }
 
-// WriteSummary derives and atomically writes summary.json in outdir.
+// WriteSummary derives and atomically writes summary.json in outdir after
+// validating its protocol map against the shared protocol schema contract.
 func WriteSummary(
 	outdir string,
 	model string,
@@ -488,6 +627,10 @@ func WriteSummary(
 	summary, err := BuildSummary(outdir, model, config, protocol, outcomes)
 	if err != nil {
 		return nil, err
+	}
+	summaryProto, _ := summary["protocol"].(map[string]any)
+	if err := ValidateProtocol(summaryProto); err != nil {
+		return nil, fmt.Errorf("refusing to write summary.json: %w", err)
 	}
 	if err := WriteJSONAtomic(filepath.Join(outdir, "summary.json"), summary); err != nil {
 		return nil, err
@@ -770,26 +913,68 @@ func ComputeHarnessStats(harness, binary string, rows []map[string]any) HarnessS
 	if len(rows) > 0 {
 		passRate = round1(100.0 * float64(passed) / float64(len(rows)))
 	}
+	passCI := computePassRateCI(rows)
+	promptCI := computeMetricCI(rows, "prompt_tokens")
+	outputCI := computeMetricCI(rows, "output_tokens")
 	return HarnessSummaryStats{
-		Harness:      harness,
-		Available:    true,
-		Binary:       binary,
-		N:            len(rows),
-		Passed:       passed,
-		PassRate:     passRate,
-		MinOfNWallS:  meanTaskMinOfN(perTask),
-		WallTotalS:   round1(wallTotal),
-		WallSpread:   ComputeWallSpread(walls),
-		ToolErrors:   toolErrors,
-		PromptTokens: promptTok,
-		OutputTokens: outTok,
-		CostUSD:      math.Round(costUSD*10000) / 10000,
-		PerTask:      perTask,
+		Harness:        harness,
+		Available:      true,
+		Binary:         binary,
+		N:              len(rows),
+		NUsable:        passCI.NUsable,
+		NRepeats:       passCI.NRepeats,
+		Passed:         passed,
+		PassRate:       passRate,
+		PassRateCI:     &passCI,
+		MinOfNWallS:    meanTaskMinOfN(perTask),
+		WallTotalS:     round1(wallTotal),
+		WallSpread:     ComputeWallSpread(walls),
+		ToolErrors:     toolErrors,
+		PromptTokens:   promptTok,
+		PromptTokensCI: promptCI,
+		OutputTokens:   outTok,
+		OutputTokensCI: outputCI,
+		CostUSD:        math.Round(costUSD*10000) / 10000,
+		PerTask:        perTask,
 	}
 }
 
+func formatPctCI(ci *BootstrapCI) string {
+	if ci == nil || ci.Mean == nil || ci.Lo == nil || ci.Hi == nil {
+		return "n/a"
+	}
+	s := fmt.Sprintf("%.1f%% [%.1f, %.1f]", *ci.Mean*100, *ci.Lo*100, *ci.Hi*100)
+	if ci.Degenerate != "" {
+		s += " *"
+	}
+	return s
+}
+
+func formatSignedPctCI(ci BootstrapCI) string {
+	if ci.Mean == nil || ci.Lo == nil || ci.Hi == nil {
+		return "n/a"
+	}
+	s := fmt.Sprintf("%+.1f pp [%+.1f, %+.1f]", *ci.Mean*100, *ci.Lo*100, *ci.Hi*100)
+	if ci.Degenerate != "" {
+		s += " *"
+	}
+	return s
+}
+
+func formatSignedMetricCI(ci *BootstrapCI) string {
+	if ci == nil || ci.Mean == nil || ci.Lo == nil || ci.Hi == nil {
+		return "n/a"
+	}
+	s := fmt.Sprintf("%+.1f [%+.1f, %+.1f]", *ci.Mean, *ci.Lo, *ci.Hi)
+	if ci.Degenerate != "" {
+		s += " *"
+	}
+	return s
+}
+
 // RenderHeadToHeadMarkdown formats a HeadToHeadReport as a reproducible
-// Markdown comparison report with summary and per-task tables.
+// Markdown comparison report with bootstrap 95% CIs, paired deltas, noise
+// floor, and per-task tables.
 func RenderHeadToHeadMarkdown(report HeadToHeadReport) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# ManviBench Head-to-Head Report (%s)\n\n", report.Tag)
@@ -798,18 +983,52 @@ func RenderHeadToHeadMarkdown(report HeadToHeadReport) string {
 	fmt.Fprintf(&b, "- **Active harnesses**: %s\n\n", strings.Join(report.ActiveHarnesses, ", "))
 
 	b.WriteString("## Harness Summary\n\n")
-	b.WriteString("| Harness | Status | Passed | Pass Rate | Min-of-N (s) | Wall Min / Med / Max (s) | IQR (s) | Tool Errors | Cost ($) |\n")
-	b.WriteString("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n")
+	b.WriteString("| Harness | Status | Passed | Pass Rate | 95% Bootstrap CI | Min-of-N (s) | Wall Min / Med / Max (s) | IQR (s) | Tool Errors | Cost ($) |\n")
+	b.WriteString("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n")
+	hasDegenerate := false
 	for _, h := range report.Harnesses {
 		if !h.Available {
 			// Unavailable harnesses ran nothing; they are listed under
 			// "Unavailable Harnesses", never as a compared arm.
 			continue
 		}
-		fmt.Fprintf(&b, "| %s | ok | %d/%d | %.1f%% | %.2f | %.2f / %.2f / %.2f | %.2f | %d | %.4f |\n",
-			h.Harness, h.Passed, h.N, h.PassRate, h.MinOfNWallS,
+		if h.PassRateCI != nil && h.PassRateCI.Degenerate != "" {
+			hasDegenerate = true
+		}
+		fmt.Fprintf(&b, "| %s | ok | %d/%d | %.1f%% | %s | %.2f | %.2f / %.2f / %.2f | %.2f | %d | %.4f |\n",
+			h.Harness, h.Passed, h.N, h.PassRate, formatPctCI(h.PassRateCI), h.MinOfNWallS,
 			h.WallSpread.Min, h.WallSpread.Median, h.WallSpread.Max, h.WallSpread.IQR,
 			h.ToolErrors, h.CostUSD)
+	}
+
+	if len(report.PairedDeltas) > 0 {
+		b.WriteString("\n## Paired Deltas vs manvi\n\n")
+		b.WriteString("Positive pass-rate delta (`manvi - comparator`) favors `manvi`; negative token delta means `manvi` used fewer tokens.\n\n")
+		b.WriteString("| Comparator | Paired Reps | Pass-Rate Delta (95% CI) | Prompt Tokens Delta (95% CI) | Output Tokens Delta (95% CI) | Verdict |\n")
+		b.WriteString("| --- | ---: | ---: | ---: | ---: | --- |\n")
+		for _, d := range report.PairedDeltas {
+			if d.PassRateDelta.Degenerate != "" {
+				hasDegenerate = true
+			}
+			fmt.Fprintf(&b, "| %s | %d | %s | %s | %s | %s |\n",
+				d.Harness, d.NRepeats, formatSignedPctCI(d.PassRateDelta),
+				formatSignedMetricCI(d.PromptTokensDelta),
+				formatSignedMetricCI(d.OutputTokensDelta),
+				d.Verdict)
+		}
+	}
+
+	if report.NoiseFloor != nil {
+		nf := report.NoiseFloor
+		b.WriteString("\n## Statistical Noise Floor\n\n")
+		fmt.Fprintf(&b, "- **Grid**: %d repeat(s) x %d task(s) (%d episodes per arm)\n", nf.NRepeats, nf.NTasks, nf.TotalEpisodes)
+		fmt.Fprintf(&b, "- **Single-episode resolution**: %.1f pp\n", nf.SingleEpisodeStep*100)
+		fmt.Fprintf(&b, "- **Minimum-detectable delta (95%% CI)**: +/-%.1f pp\n", nf.MinDetectableDelta95*100)
+		fmt.Fprintf(&b, "- **Interpretation**: %s\n", nf.Note)
+	}
+
+	if hasDegenerate {
+		b.WriteString("\n> `*` Degenerate zero-width interval (single repeat or zero observed variance across repeats); width reflects absence of spread rather than statistical certainty.\n")
 	}
 
 	if len(report.Tasks) > 0 {

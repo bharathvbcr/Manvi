@@ -39,6 +39,7 @@ var knownDynamicEnvReads = map[string]string{
 	"mcp/client.go k":                    "the loop over an MCP server's EnvPassthrough list: names the operator wrote in that server's own manifest, forwarded to that server and never interpreted by the harness (documented under child processes)",
 	"mcp/manager.go k":                   "the same EnvPassthrough names, read by Manager.SecretValues only to hand their values to the scrubber so a server echoing its token is redacted; nothing is configured by them",
 	"cmd/manvi/main.go dcgrep.BinaryEnv": "a constant in DevCouncil's dc/dcgrep package (MANVI_GREP_BINARY), outside this module, so the scan cannot read it; documented in the binaries table",
+	"cmd/manvibench/drivers.go name":     "the loop over scopedProviderEnvNames: a fixed literal list of the selected provider's credential names (each documented in the provider tables), forwarded only to manvibench's manvi-cli child and only under --forward-provider-credentials (default off), never interpreted by the harness",
 }
 
 func TestEveryEnvironmentVariableTheHarnessReadsIsDocumented(t *testing.T) {

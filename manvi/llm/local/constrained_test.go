@@ -1758,3 +1758,37 @@ func TestLocalLlamaCPPTextFallbackToolsAndRepairWireSeparation(t *testing.T) {
 		t.Fatalf("repair step missing response_format: %v", mapKeys(captured[1]))
 	}
 }
+
+func TestConfigConstrainedToolsEnablesGrammarWithoutEnvVar(t *testing.T) {
+	t.Setenv(ConstrainedToolsEnvVar, "")
+
+	off := New(Config{SupportsTools: true, ConstrainedTools: false, AssumeModelServed: true}, nil)
+	off.cacheRuntime(RuntimeLlamaCPP, Dimensions{}, false)
+	off.dimMu.Lock()
+	off.dims = map[string]dimEntry{
+		"m": {dims: Dimensions{Source: SourceLlamaCPP, CapabilitiesKnown: true, SupportsCompletion: true, SupportsTools: true}, at: off.now()},
+	}
+	off.dimMu.Unlock()
+	if off.usesTextToolFallback(context.Background(), "m") {
+		t.Fatal("ConstrainedTools=false unexpectedly routed native-tool llama.cpp model to text fallback")
+	}
+	reqOff := llm.Request{Model: "m", Tools: sampleCodingTools()}
+	if reason := off.applyConstrainedTools(&reqOff, openaicompat.ToolModeTextFallback); reason != "" || reqOff.Grammar != "" {
+		t.Fatalf("ConstrainedTools=false unexpectedly applied grammar or skip: reason=%q grammarSet=%v", reason, reqOff.Grammar != "")
+	}
+
+	on := New(Config{SupportsTools: true, ConstrainedTools: true, AssumeModelServed: true}, nil)
+	on.cacheRuntime(RuntimeLlamaCPP, Dimensions{}, false)
+	on.dimMu.Lock()
+	on.dims = map[string]dimEntry{
+		"m": {dims: Dimensions{Source: SourceLlamaCPP, CapabilitiesKnown: true, SupportsCompletion: true, SupportsTools: true}, at: on.now()},
+	}
+	on.dimMu.Unlock()
+	if !on.usesTextToolFallback(context.Background(), "m") {
+		t.Fatal("ConstrainedTools=true did not route llama.cpp model to text fallback")
+	}
+	reqOn := llm.Request{Model: "m", Tools: sampleCodingTools()}
+	if reason := on.applyConstrainedTools(&reqOn, openaicompat.ToolModeTextFallback); reason != "" || reqOn.Grammar == "" {
+		t.Fatalf("ConstrainedTools=true failed to compile grammar: reason=%q grammarSet=%v", reason, reqOn.Grammar != "")
+	}
+}
