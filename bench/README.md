@@ -113,7 +113,10 @@ head-to-head manifest directory rather than nesting subdirectories inside
 <model>__<config>__<harness>__<tag>/summary.json  # flat sibling dir (tagged runs, preserving __<tag> suffix for compare.py --tag)
 ```
 
-No empty `<out-dir>/summary.json` is written in multi-harness mode. Because
+No `<out-dir>/summary.json` is written in multi-harness mode. Runs made before
+this layout wrote an aggregate `<out-dir>/summary.json` with `rows: []` and
+nested `<out-dir>/<harness>/` cells; `compare.py` reads those through the
+nested cells and never loads the aggregate as an arm. Because
 `compare.py` scans one level deep under `bench/results/` (`*/summary.json`)
 and filters `--tag <tag>` by the trailing `__<tag>` suffix, each flat sibling
 directory is ingested directly without polluting `compare.py` with empty
