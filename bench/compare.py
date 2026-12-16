@@ -71,8 +71,67 @@ def row_type_problems(rows):
     return out
 
 
+def _is_head_to_head_aggregate(s):
+    """A pre-flat-layout manvibench multi-harness summary.json.
+
+    Before manvibench wrote each harness to a flat sibling directory
+    (`<out-dir>__<harness>`), a multi-harness run wrote an aggregate
+    summary.json with `rows: []` and nested `<out-dir>/<harness>/` cells.
+    The aggregate is not a cell: loading it published an empty arm and hid
+    the harness cells one directory down.
+    """
+    return (isinstance(s, dict) and "active_harnesses" in s
+            and isinstance(s.get("rows"), list) and not s["rows"])
+
+
+def _read_summary(label, path, problems):
+    """One summary.json, validated, or None with the problem recorded."""
+    try:
+        with open(path) as f:
+            s = json.load(f)
+    except (OSError, ValueError) as e:
+        problems.append(f"{label}: summary.json is unreadable ({e})")
+        return None
+    if not isinstance(s, dict):
+        problems.append(f"{label}: summary.json is a {type(s).__name__}, "
+                        f"not an object")
+        return None
+    missing = [k for k in ("model", "config", "rows") if k not in s]
+    if missing:
+        problems.append(f"{label}: summary.json has no {', '.join(missing)}")
+        return None
+    if not isinstance(s["config"], dict):
+        problems.append(f"{label}: config is a {type(s['config']).__name__}, "
+                        f"not an object")
+        return None
+    if not isinstance(s["rows"], list):
+        problems.append(f"{label}: rows is a {type(s['rows']).__name__}, "
+                        f"not a list")
+        return None
+    bad = [i for i, r in enumerate(s["rows"]) if not isinstance(r, dict)]
+    if bad:
+        problems.append(f"{label}: {len(bad)} row(s) are not objects "
+                        f"(first at index {bad[0]})")
+        return None
+    malformed = row_type_problems(s["rows"])
+    if malformed:
+        problems.append(f"{label}: {len(malformed)} row(s) with a malformed "
+                        f"field; first: {malformed[0]}")
+        return None
+    s["dir"] = label
+    return s
+
+
 def load(filter_sub=None, tags=(), exclude=()):
-    """Summaries to report on. `tags` selects; naming several pools them."""
+    """Summaries to report on. `tags` selects; naming several pools them.
+
+    Each cell is a directory directly under RESULTS. manvibench's
+    multi-harness runs write one flat sibling directory per harness
+    (`<model>__<config>__<harness>__<tag>`), which this reads like any other
+    cell; the head-to-head directory itself holds head_to_head.json and no
+    summary.json. A run written before that layout is read through its nested
+    harness cells instead of its `rows: []` aggregate.
+    """
     tags = tuple(t for t in (tags or ()) if t)
     runs, problems = [], []
     if not os.path.isdir(RESULTS):
@@ -87,39 +146,17 @@ def load(filter_sub=None, tags=(), exclude=()):
             continue
         if tags and not any(d.endswith("__" + t) for t in tags):
             continue
-        try:
-            with open(p) as f:
-                s = json.load(f)
-        except (OSError, ValueError) as e:
-            problems.append(f"{d}: summary.json is unreadable ({e})")
+        s = _read_summary(d, p, problems)
+        if s is None:
             continue
-        if not isinstance(s, dict):
-            problems.append(f"{d}: summary.json is a {type(s).__name__}, "
-                            f"not an object")
+        if _is_head_to_head_aggregate(s):
+            for h in sorted(os.listdir(os.path.join(RESULTS, d))):
+                hp = os.path.join(RESULTS, d, h, "summary.json")
+                if os.path.isfile(hp):
+                    hs = _read_summary(f"{d}/{h}", hp, problems)
+                    if hs is not None:
+                        runs.append(hs)
             continue
-        missing = [k for k in ("model", "config", "rows") if k not in s]
-        if missing:
-            problems.append(f"{d}: summary.json has no {', '.join(missing)}")
-            continue
-        if not isinstance(s["config"], dict):
-            problems.append(f"{d}: config is a {type(s['config']).__name__}, "
-                            f"not an object")
-            continue
-        if not isinstance(s["rows"], list):
-            problems.append(f"{d}: rows is a {type(s['rows']).__name__}, "
-                            f"not a list")
-            continue
-        bad = [i for i, r in enumerate(s["rows"]) if not isinstance(r, dict)]
-        if bad:
-            problems.append(f"{d}: {len(bad)} row(s) are not objects "
-                            f"(first at index {bad[0]})")
-            continue
-        malformed = row_type_problems(s["rows"])
-        if malformed:
-            problems.append(f"{d}: {len(malformed)} row(s) with a malformed "
-                            f"field; first: {malformed[0]}")
-            continue
-        s["dir"] = d
         runs.append(s)
     if problems:
         raise CellMergeError(problems)
@@ -844,7 +881,13 @@ def stats_report(runs, allow_drift=False, coverage_trials=5000,
         n_unserved = sum(1 for r in cell["rows"] if is_unserved_episode(r))
         usable = usable_rows(cell["rows"])
         n_cell_rows = len(cell["rows"])
-        cell_prompt_tokens = sum(r.get("prompt_tokens", 0) or 0 for r in cell["rows"])
+        # A row that says prompt_tokens: null recorded nothing; a total that
+        # counted it as 0 would publish a sum nobody measured. A row without
+        # the key predates the field and keeps counting as before.
+        cell_prompt_tokens = (
+            None if any("prompt_tokens" in r and r["prompt_tokens"] is None
+                        for r in cell["rows"])
+            else sum(r.get("prompt_tokens", 0) or 0 for r in cell["rows"]))
         cell_tool_calls = sum(r.get("tool_calls", 0) or 0 for r in cell["rows"])
         cell_tool_errors = sum(r.get("tool_errors", 0) or 0 for r in cell["rows"])
         cell_infra_errors = sum(r.get("infra_errors", 0) or 0 for r in cell["rows"])

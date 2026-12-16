@@ -1448,6 +1448,52 @@ _c_unv = merge_conflicts([
 check("merge_conflicts refuses merging unversioned with versioned cells",
       any("local_server_version" in x for x in _c_unv), str(_c_unv))
 
+# ------------------------------------------- manvibench head-to-head layouts
+print("compare.py loads manvibench head-to-head cells, old layout and new")
+with tempfile.TemporaryDirectory() as root:
+    # Before the flat-sibling layout a multi-harness run wrote an aggregate
+    # summary.json with rows: [] and nested <out-dir>/<harness>/ cells. The
+    # aggregate is not a cell; its nested harness cells are.
+    agg_dir = os.path.join(root, "m__h2h__legacyh2h")
+    os.makedirs(agg_dir)
+    with open(os.path.join(agg_dir, "summary.json"), "w") as f:
+        json.dump({"model": MODEL, "config": {"name": "h2h", "runner": "manvibench"},
+                   "protocol": PROTO, "active_harnesses": ["manvi", "pi"],
+                   "harnesses": [], "rows": []}, f)
+    for h in ("manvi", "pi"):
+        hs = src(h, [0, 1], TASKS[:2], cfg=h)
+        hd = os.path.join(agg_dir, h)
+        os.makedirs(hd)
+        with open(os.path.join(hd, "summary.json"), "w") as f:
+            json.dump({"model": MODEL, "config": hs["config"], "protocol": hs["protocol"],
+                       "rows": hs["rows"]}, f)
+    out = os.path.join(root, "h2h.json")
+    r = run_compare(root, "--tag", "legacyh2h", "--reference-config", "manvi",
+                    "--no-coverage-audit", "--json-out", out)
+    check("compare.py loads a pre-flat-layout head-to-head run",
+          r.returncode == 0, r.stdout[-400:] + r.stderr[-400:])
+    cells = json.load(open(out)).get("cells", {}) if r.returncode == 0 else {}
+    check("the nested harness cells are loaded",
+          f"{MODEL}|manvi" in cells and f"{MODEL}|pi" in cells, str(sorted(cells)))
+    check("the rows:[] aggregate is not loaded as a cell",
+          f"{MODEL}|h2h" not in cells, str(sorted(cells)))
+
+with tempfile.TemporaryDirectory() as root:
+    # manvibench writes prompt_tokens: null when a harness did not report it.
+    # A cell total that counted null as 0 would publish a measured-looking
+    # number for telemetry nobody recorded.
+    cn = src("m__full__nulltok", [0, 1], TASKS[:2], cfg="full")
+    for i, row in enumerate(cn["rows"]):
+        row["prompt_tokens"] = None if i == 0 else 700
+    write_tree(root, [cn])
+    out = os.path.join(root, "nulltok.json")
+    r = run_compare(root, "--tag", "nulltok", "--no-coverage-audit", "--json-out", out)
+    check("compare.py accepts rows with prompt_tokens: null",
+          r.returncode == 0, r.stdout[-400:] + r.stderr[-400:])
+    cell = json.load(open(out))["cells"].get(f"{MODEL}|full", {}) if r.returncode == 0 else {}
+    check("a cell with an unrecorded prompt_tokens reports the total as null, not a sum",
+          "prompt_tokens" in cell and cell["prompt_tokens"] is None, str(cell.get("prompt_tokens")))
+
 print()
 print(f"{len(PASS)} passed, {len(FAIL)} failed")
 if FAIL:
