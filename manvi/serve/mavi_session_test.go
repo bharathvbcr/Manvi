@@ -886,3 +886,105 @@ func TestMaviStartForwardsModel(t *testing.T) {
 		t.Fatalf("codingagent.Options.Model = %q, want %q", gotOpts.Model, "qwen2.5-coder:14b")
 	}
 }
+
+func TestMaviStartTrimsModelBeforeForwarding(t *testing.T) {
+	var gotOpts codingagent.Options
+	provider := newFakeMaviProvider(4322)
+	managed, err := NewMaviManagedRunner(
+		func(_ context.Context, opts codingagent.Options) (ManagedSession, error) {
+			gotOpts = opts
+			return provider, nil
+		},
+		func(err error) string { return err.Error() },
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = managed.Close() }()
+
+	raw, err := json.Marshal(map[string]any{
+		"session_id": "sess-model-trim",
+		"provider":   "manvi",
+		"cwd":        t.TempDir(),
+		"mode":       "ask",
+		"model":      "  qwen2.5-coder:14b\t\n",
+	})
+	if err != nil {
+		t.Fatalf("marshal params: %v", err)
+	}
+	if _, serr := managed.MaviStart(context.Background(), raw); serr != nil {
+		t.Fatalf("MaviStart: %+v", serr)
+	}
+	if gotOpts.Model != "qwen2.5-coder:14b" {
+		t.Fatalf("codingagent.Options.Model = %q, want the trimmed %q", gotOpts.Model, "qwen2.5-coder:14b")
+	}
+}
+
+func TestMaviStartRefusesModelForProvidersThatIgnoreIt(t *testing.T) {
+	for _, providerName := range []string{"claude", "codex", "agy"} {
+		t.Run(providerName, func(t *testing.T) {
+			started := false
+			managed, err := NewMaviManagedRunner(
+				func(_ context.Context, _ codingagent.Options) (ManagedSession, error) {
+					started = true
+					return newFakeMaviProvider(4323), nil
+				},
+				func(err error) string { return err.Error() },
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = managed.Close() }()
+
+			raw, err := json.Marshal(map[string]any{
+				"session_id": "sess-model-" + providerName,
+				"provider":   providerName,
+				"cwd":        t.TempDir(),
+				"mode":       "ask",
+				"model":      "some-model",
+			})
+			if err != nil {
+				t.Fatalf("marshal params: %v", err)
+			}
+			_, serr := managed.MaviStart(context.Background(), raw)
+			if serr == nil || serr.Code != ErrBadRequest || !strings.Contains(serr.Message, "model") {
+				t.Fatalf("MaviStart(%s, model) = %+v, want E_BAD_REQUEST naming model", providerName, serr)
+			}
+			if started {
+				t.Fatalf("provider %s was started although its adapter would ignore model", providerName)
+			}
+		})
+	}
+}
+
+func TestMaviStartBlankModelIsAcceptedForEveryProvider(t *testing.T) {
+	var gotOpts codingagent.Options
+	managed, err := NewMaviManagedRunner(
+		func(_ context.Context, opts codingagent.Options) (ManagedSession, error) {
+			gotOpts = opts
+			return newFakeMaviProvider(4324), nil
+		},
+		func(err error) string { return err.Error() },
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = managed.Close() }()
+
+	raw, err := json.Marshal(map[string]any{
+		"session_id": "sess-model-blank",
+		"provider":   "claude",
+		"cwd":        t.TempDir(),
+		"mode":       "ask",
+		"model":      "   ",
+	})
+	if err != nil {
+		t.Fatalf("marshal params: %v", err)
+	}
+	if _, serr := managed.MaviStart(context.Background(), raw); serr != nil {
+		t.Fatalf("MaviStart with a blank model: %+v", serr)
+	}
+	if gotOpts.Model != "" {
+		t.Fatalf("codingagent.Options.Model = %q, want empty", gotOpts.Model)
+	}
+}
