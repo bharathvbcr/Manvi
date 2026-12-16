@@ -989,3 +989,108 @@ func TestPRReviewTextFallbackToolsAndConstrainedDecoding(t *testing.T) {
 		})
 	}
 }
+
+// TestPRReviewToolFreeFinalStepKeepsResponseFormatOnTextFallbackServer pins
+// the other side of the text-prompt omission rule: a reviewer with no
+// read-only tools answers in one tool-free (final) step, and on a local
+// text-prompt server that step still carries the review's response_format,
+// reports no omission, and is never sent the text-fallback tool prompt.
+func TestPRReviewToolFreeFinalStepKeepsResponseFormatOnTextFallbackServer(t *testing.T) {
+	repo, baseSHA, headSHA, _ := makeTestGitRepo(t)
+	validReply := `{"summary":"tool-free review ok","findings":[]}`
+
+	var (
+		mu     sync.Mutex
+		bodies []map[string]any
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models", "/models":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"object":"list","data":[{"id":"qwen2.5-coder:32b"}]}`)
+			return
+		case "/api/show":
+			w.Header().Set("Content-Type", "application/json")
+			// Completion-only: local.Adapter routes tool turns to text-prompt mode.
+			_, _ = io.WriteString(w, `{"model_info":{"qwen2.context_length":32768},"capabilities":["completion"]}`)
+			return
+		case "/api/ps":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"models":[]}`)
+			return
+		}
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		bodies = append(bodies, body)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		delta, _ := json.Marshal(validReply)
+		_, _ = io.WriteString(w, `data: {"id":"cmpl-1","choices":[{"index":0,"delta":{"role":"assistant","content":`+string(delta)+`},"finish_reason":null}]}`+"\n\n")
+		_, _ = io.WriteString(w, `data: {"id":"cmpl-1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":150,"completion_tokens":45}}`+"\n\n")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	provider := local.New(local.Config{
+		BaseURL:         srv.URL + "/v1",
+		ContextWindow:   local.DefaultContextWindow,
+		MaxOutputTokens: local.DefaultMaxOutputTokens,
+		SupportsTools:   true,
+	}, nil)
+	mod := &PRReviewModule{
+		Deps: PRReviewDeps{
+			NewProvider: func(_ context.Context) (llm.Provider, string, error) {
+				return provider, "qwen2.5-coder:32b", nil
+			},
+		},
+		noGateRigor: true,
+	}
+	paramsRaw, _ := json.Marshal(PRReviewParams{
+		CheckoutPath:   repo,
+		BaseSHA:        baseSHA,
+		HeadSHA:        headSHA,
+		BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 100_000_000},
+	})
+	out, rpcErr := mod.handleReviewPR(t.Context(), paramsRaw)
+	if rpcErr != nil {
+		t.Fatalf("handleReviewPR failed: %+v", rpcErr)
+	}
+	res := out.(PRReviewResult)
+	if !res.OK {
+		t.Fatalf("expected OK=true, got false (reviewers=%+v)", res.ReviewRecord.Reviewers)
+	}
+	if len(res.Degraded) != 0 {
+		t.Fatalf("expected zero degraded entries, got %+v", res.Degraded)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(bodies) != len(res.ReviewRecord.Reviewers) {
+		t.Fatalf("server saw %d completion requests, want one tool-free step per reviewer (%d)", len(bodies), len(res.ReviewRecord.Reviewers))
+	}
+	for i, body := range bodies {
+		if _, ok := body["response_format"]; !ok {
+			t.Errorf("tool-free final step %d lost response_format: keys %v", i, mapKeysAny(body))
+		}
+		if _, ok := body["tools"]; ok {
+			t.Errorf("tool-free final step %d carried wire tools", i)
+		}
+		msgs, _ := body["messages"].([]any)
+		for _, m := range msgs {
+			mm, _ := m.(map[string]any)
+			if content, _ := mm["content"].(string); mm["role"] == "system" && strings.Contains(content, "<tool_call>") {
+				t.Errorf("tool-free final step %d was sent the text-fallback tool prompt", i)
+			}
+		}
+	}
+}
+
+func mapKeysAny(m map[string]any) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	return keys
+}
