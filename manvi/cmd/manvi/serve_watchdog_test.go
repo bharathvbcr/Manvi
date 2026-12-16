@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"os"
 	"sync/atomic"
@@ -74,8 +75,15 @@ func TestWriteWatchdogCancelsStdioServerOnBlockedPipe(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
-	ww := newWriteWatchdog(pipeW, 60*time.Millisecond, cancel)
-	srv := serve.New(ww, serve.Options{})
+	stallErr := errors.New("stdout write stalled")
+	var srv *serve.Server
+	ww := newWriteWatchdog(pipeW, 60*time.Millisecond, func() {
+		if srv != nil {
+			srv.AbortStream(stallErr)
+		}
+		cancel()
+	})
+	srv = serve.New(ww, serve.Options{})
 
 	serveDone := make(chan error, 1)
 	go func() {
@@ -104,12 +112,15 @@ func TestWriteWatchdogCancelsStdioServerOnBlockedPipe(t *testing.T) {
 		t.Fatal("blocked stdout pipe did not trigger watchdog context cancellation")
 	}
 
-	// Unblock pipeW so Serve can finish draining and exit cleanly.
-	_ = pipeR.Close()
-	_ = inW.Close()
+	// Serve must return the stall error even while pipeR remains open and
+	// pipeW is still blocked in Write. Deferred pipeR.Close() unblocks the
+	// parked writer goroutine during test teardown.
 	select {
-	case <-serveDone:
+	case serveErr := <-serveDone:
+		if !errors.Is(serveErr, stallErr) {
+			t.Fatalf("Serve error = %v, want %v", serveErr, stallErr)
+		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("Serve did not exit after watchdog cancellation and pipe close")
+		t.Fatal("Serve deadlocked after watchdog fired on blocked stdout pipe")
 	}
 }
