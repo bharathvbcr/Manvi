@@ -3,7 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -298,7 +299,7 @@ func TestManifestRunStampsExternalSuiteProvenance(t *testing.T) {
 			},
 		},
 	}
-	raw, err := json.MarshalIndent(manifest, "", "  ")
+	raw, err := json.Marshal(manifest, jsontext.WithIndent("  "))
 	if err != nil {
 		t.Fatal(err)
 	}
