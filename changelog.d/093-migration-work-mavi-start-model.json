@@ -4,7 +4,7 @@
     "serve",
     "waylode"
   ],
-  "summary": "`work.mavi.start` gains an optional `model` request field (`string`, omitted when empty) that pins the local model of a supervised `manvi` provider session; surrounding whitespace is trimmed and a blank value keeps the provider's own discovery. The `claude`, `codex` and `agy` adapters cannot honour it, so a non-blank `model` for them is refused with `E_BAD_REQUEST`. Protocol stays 1; the schema change is strictly additive.",
+  "summary": "`work.mavi.start` gains an optional `model` request field (`string`, omitted when empty) that pins the local model of a supervised `manvi` provider session; surrounding whitespace is trimmed and a blank value keeps the provider's own discovery. A trimmed `model` longer than 256 bytes, starting with `-`, or containing a control character is refused with `E_BAD_REQUEST`. The `claude`, `codex` and `agy` adapters cannot honour it, so a non-blank `model` for them is refused with `E_BAD_REQUEST`. Protocol stays 1; the schema change is strictly additive.",
   "migration_steps": [
     "Hosts that pass `model` to `work.mavi.start` should upgrade `manvi serve` first: an older server ignores the unknown field and runs its default model.",
     "Send `model` only with `provider: \"manvi\"`; other providers refuse it."
