@@ -186,13 +186,21 @@ func TestBudgetIsSaneForAbsurdCapabilities(t *testing.T) {
 		{ContextWindow: 0, ReservedOutput: 0, Overhead: 0},
 		{ContextWindow: -1, ReservedOutput: -1, Overhead: -1},
 		{ContextWindow: 100, ReservedOutput: 1000000, Overhead: 1000000},
+		{ContextWindow: 2048, ReservedOutput: 1024, Overhead: 256},
+		{ContextWindow: 4096, ReservedOutput: 2048, Overhead: 512},
+		{ContextWindow: 8192, ReservedOutput: 4096, Overhead: 1024},
 		{ContextWindow: 1 << 30, ReservedOutput: 1, Overhead: 1},
 	} {
-		if got := b.Threshold(); got < 4096 {
-			t.Errorf("Threshold() = %d for %+v; the floor must hold", got, b)
+		got := b.Threshold()
+		wantFloor := int(thresholdFloor(b.ContextWindow))
+		if got < wantFloor {
+			t.Errorf("Threshold() = %d for %+v; below floor %d", got, b, wantFloor)
 		}
-		if got := b.Target(); got <= 0 || got > b.Threshold() {
-			t.Errorf("Target() = %d for %+v", got, b)
+		if b.ContextWindow >= minSmallThreshold && got > b.ContextWindow {
+			t.Errorf("Threshold() = %d exceeds ContextWindow for %+v", got, b)
+		}
+		if target := b.Target(); target <= 0 || target > got {
+			t.Errorf("Target() = %d for %+v", target, b)
 		}
 	}
 }

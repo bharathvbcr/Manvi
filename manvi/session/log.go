@@ -1357,6 +1357,49 @@ func (l *Log) Append(t Type, payload any) (Event, error) {
 	return cloneEvent(event), nil
 }
 
+// WithoutSupersededChunks returns events without the AssistantChunk events of
+// stream attempts that a later StreamRetried discarded.
+//
+// The log itself is append-only: those chunks stay in it, because live
+// observers were shown them and enc, dropCache and the save cursor index into
+// the event slice. A projection that reads the log after the fact — a
+// transcript, say — is where a failed attempt's partial text has to go, or it
+// reads as part of the reply the retry replaced. An attempt's chunks are the
+// ones since the last turn, step or message boundary; a StreamRetried after
+// them marks them superseded, and the events around them are kept as they
+// are, including the StreamRetried notice itself. The returned slice is new;
+// events is not modified.
+func WithoutSupersededChunks(events []Event) []Event {
+	var pending []int
+	var superseded map[int]struct{}
+	for i, e := range events {
+		switch e.Type {
+		case AssistantChunk:
+			pending = append(pending, i)
+		case StreamRetried:
+			if len(pending) > 0 {
+				if superseded == nil {
+					superseded = make(map[int]struct{}, len(pending))
+				}
+				for _, j := range pending {
+					superseded[j] = struct{}{}
+				}
+			}
+			pending = pending[:0]
+		case TurnStart, TurnEnd, StepStart, StepEnd, AssistantMessage:
+			pending = pending[:0]
+		}
+	}
+	out := make([]Event, 0, len(events)-len(superseded))
+	for i, e := range events {
+		if _, drop := superseded[i]; drop {
+			continue
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
 // checkCompactionLocked refuses a compaction that names a result the log does
 // not hold under that call id. A record that named the wrong event would apply
 // to nothing, or to the wrong result, and say nothing about it. A record that
