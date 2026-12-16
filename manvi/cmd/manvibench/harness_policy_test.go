@@ -124,6 +124,30 @@ func TestStampHarnessVersion(t *testing.T) {
 	}
 }
 
+// TestStampHarnessVersionStrictOnlyOnInProcessManvi: a --strict-tool-decoding
+// head-to-head constrains the in-process manvi arm only; every external
+// harness runs unconstrained and must be stamped so, or compare.py would
+// refuse to pool it with the unconstrained cell it really is.
+func TestStampHarnessVersionStrictOnlyOnInProcessManvi(t *testing.T) {
+	base := map[string]any{"max_steps": 10, "strict_tool_decoding": true}
+	if got := stampHarnessVersion(base, resolvedDriver{name: "manvi"}); got["strict_tool_decoding"] != true {
+		t.Fatalf("in-process manvi arm strict_tool_decoding = %v, want true", got["strict_tool_decoding"])
+	}
+	for _, rd := range []resolvedDriver{
+		{name: "manvi-cli"},
+		{name: "pi", probe: DriverProbe{Version: "pi 1.2.3"}},
+		{name: "claude"},
+	} {
+		got := stampHarnessVersion(base, rd)
+		if got["strict_tool_decoding"] != false {
+			t.Errorf("%s arm strict_tool_decoding = %v, want false", rd.name, got["strict_tool_decoding"])
+		}
+	}
+	if base["strict_tool_decoding"] != true {
+		t.Fatal("stampHarnessVersion mutated the shared protocol block")
+	}
+}
+
 func TestOnlyNamedHarnessesRun(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		// A competitor CLI on PATH must not be pulled into the run.

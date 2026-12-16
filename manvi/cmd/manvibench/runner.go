@@ -1111,12 +1111,21 @@ func refuseUnapprovedTaskSources(tasks []Task, allowNetworkClone, allowUncontain
 // probe reported. The in-process agent's block is returned unchanged, so
 // single-harness cells keep their existing protocol.
 func stampHarnessVersion(protocol map[string]any, rd resolvedDriver) map[string]any {
-	if rd.probe.Version == "" {
+	// Constrained tool decoding is applied by the in-process local adapter
+	// alone; an external harness in the same cell (manvi-cli, aider, pi,
+	// claude, codex) never receives it, so its arm is stamped unconstrained.
+	strictOnExternal := rd.name != "manvi" && protocol["strict_tool_decoding"] == true
+	if rd.probe.Version == "" && !strictOnExternal {
 		return protocol
 	}
 	out := cloneMap(protocol)
-	out["harness"] = rd.name
-	out["harness_version"] = rd.probe.Version
+	if rd.probe.Version != "" {
+		out["harness"] = rd.name
+		out["harness_version"] = rd.probe.Version
+	}
+	if strictOnExternal {
+		out["strict_tool_decoding"] = false
+	}
 	return out
 }
 
