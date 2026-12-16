@@ -1,0 +1,13 @@
+{
+  "kind": "breaking",
+  "consumers": [
+    "serve",
+    "waylode",
+    "jarvis"
+  ],
+  "summary": "Each `work.review.pr` reviewer now runs in Manvi's read-only `agent.Loop` with its own session log and, when `dcgrep` (`MANVI_GREP_BINARY`) or DevMap is configured, the read-only tools `review_grep`, `review_devmap_outline` and `review_devmap_impact`, for up to 6 steps (12 at most) instead of one single-message request. Defaults that changed: a reviewer with tools may make up to six provider requests plus #518's single JSON repair; the diff is fitted so that six times each reviewer's first request fits its equal share of the ceiling, so a ceiling that covered a whole diff before may now cut it (named in `files_omitted`) or refuse the review with `E_BUDGET_EXCEEDED`; and each reviewer now spends from its own share, so one that runs past its share is refused at that step rather than spending what the others left. Tool results leave the machine in the reviewer's next request: grep matches in secret-path files are dropped, DevMap answers are filtered by the same secret-path rule, and every tool result passes `dcredact` and the credential scrubber before the shared egress redaction. The signed isolation probe now attributes every provider request to its reviewer's session and fails when a reviewer made none or more than its step bound, when a request was sent in another reviewer's session, when any history carries another reviewer's reply or was rewritten, or when a tool outside the read-only allowlist was offered. Security impact: no new host access. Repository text sent to the provider can now include grep matches and DevMap answers, under the same egress consent and redaction as the diff; no tool can write, and pull-request code is never executed by `manvi serve`.",
+  "migration_steps": [
+    "Hosts that size `budget_envelope.max_spend_nano_usd` for one request per reviewer: allow about six times as much per reviewer, or expect a fitted (partly omitted) diff or `E_BUDGET_EXCEEDED`. `manvi serve` always wires DevMap, so its reviewers always have the DevMap tools and the six-step bound."
+  ],
+  "pr": 536
+}

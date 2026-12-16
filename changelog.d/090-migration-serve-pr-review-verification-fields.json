@@ -1,0 +1,15 @@
+{
+  "kind": "migration",
+  "consumers": [
+    "serve",
+    "waylode",
+    "jarvis"
+  ],
+  "summary": "`work.review.pr` gains optional request fields `coverage_path` (a coverage profile passed to `dcverify` diff coverage), `required_checks` (at most 8 `{name, command, work_dir, timeout_sec}`, `timeout_sec` at most 300, `command` at most 64 arguments) and `run_affected_tests` (absent means false), and optional result fields `session_ids`, `lease_id`, `store_review_id`, `coverage` and `verification` (`checks[]` with `kind` coverage | affected_tests | required_check | tool and `status` passed | failed | not_run). A required check whose `command[0]` does not resolve to an executable outside the checkout, or whose argv is empty or too long, is refused with `E_BAD_REQUEST`. `manvi serve` never executes affected tests or required checks: there is no host opt-in on the serve path, so every requested one is reported `not_run`, and a `not_run` or `failed` check raises the verdict to `needs_review` or `changes_required`. The signed `dc.ReviewRecord` keeps `harness: \"manvi-serve\"`. Protocol stays 1; every schema change is additive.",
+  "migration_steps": [
+    "Hosts that parse `work.review.pr` results may read the new optional `verification` and `coverage` objects and `session_ids`; they are absent from older servers.",
+    "Hosts that send `required_checks`: name each check's program by an absolute path, or a bare name on `manvi serve`'s PATH, outside the reviewed checkout, or the request is refused with `E_BAD_REQUEST`; expect each to come back `not_run` from `manvi serve`, which raises the verdict to `needs_review`.",
+    "Upgrade `manvi serve` before sending `coverage_path`, `required_checks` or `run_affected_tests`: an older server refuses unknown params."
+  ],
+  "pr": 536
+}
