@@ -2040,6 +2040,14 @@ def main():
                     help="optional path to unified ergonomics CLI binary to score raw transcripts.")
     ap.add_argument("--ergonomics-dir", default="", metavar="DIR",
                     help="raw transcript directory to score when --ergonomics-cli is set.")
+    ap.add_argument("--ergonomics-baseline-dir", default="", metavar="DIR",
+                    help="baseline transcript directory for paired ergonomics A/B comparison.")
+    ap.add_argument("--ergonomics-candidate-dir", default="", metavar="DIR",
+                    help="candidate transcript directory for paired ergonomics A/B comparison.")
+    ap.add_argument("--ergonomics-baseline-arm", default="", metavar="ARM",
+                    help="baseline arm label within --ergonomics-dir for paired comparison.")
+    ap.add_argument("--ergonomics-candidate-arm", default="", metavar="ARM",
+                    help="candidate arm label within --ergonomics-dir for paired comparison.")
     ap.add_argument("--ergonomics-json", default="", metavar="PATH",
                     help="optional precomputed ergonomics JSON report to merge into report['ergonomics'].")
     ap.add_argument("--ergonomics-timeout", type=float, default=600.0, metavar="SECONDS",
@@ -2186,6 +2194,10 @@ def main():
             ergonomics_dir=args.ergonomics_dir,
             ergonomics_json=args.ergonomics_json,
             timeout_s=args.ergonomics_timeout,
+            ergonomics_baseline_dir=args.ergonomics_baseline_dir,
+            ergonomics_candidate_dir=args.ergonomics_candidate_dir,
+            ergonomics_baseline_arm=args.ergonomics_baseline_arm,
+            ergonomics_candidate_arm=args.ergonomics_candidate_arm,
         )
     except ErgonomicsError as e:
         raise SystemExit(f"error: {e}")
@@ -2239,6 +2251,23 @@ def _print_ergonomics_summary(erg):
         ci = m.get("ci95") or [0.0, 0.0]
         print(f"  {key:<30} mean={m.get('mean', 0.0):.4f}  median={m.get('median', 0.0):.4f}  "
               f"95% CI [{ci[0]:.4f}, {ci[1]:.4f}]")
+    cmp_block = erg.get("comparison")
+    if isinstance(cmp_block, dict) and cmp_block:
+        mode = "paired" if cmp_block.get("paired") else "unpaired"
+        cand = cmp_block.get("candidate_label", "candidate")
+        base = cmp_block.get("baseline_label", "baseline")
+        n_pairs = cmp_block.get("n_pairs", 0)
+        print(f"\n### Ergonomics comparison: {cand} minus {base} ({mode}, n={n_pairs})\n")
+        for key in ("calls_to_first_useful_answer", "wrong_tool_rate",
+                    "grep_fallback_rate", "tool_output_tokens"):
+            d = cmp_block.get(key) or {}
+            ci = d.get("ci95") or [0.0, 0.0]
+            direction = d.get("direction", "inconclusive")
+            crosses = d.get("crosses_zero", True)
+            print(f"  {key:<30} delta_mean={d.get('mean', 0.0):+.4f}  "
+                  f"delta_median={d.get('median', 0.0):+.4f}  "
+                  f"95% CI [{ci[0]:+.4f}, {ci[1]:+.4f}]  "
+                  f"crosses_zero={crosses}  verdict={direction}")
 
 
 if __name__ == "__main__":
