@@ -429,16 +429,9 @@ func TestACPBuildTurnUsageIncludesCostAndCacheFields(t *testing.T) {
 	}
 }
 
-func TestACPSinkEmitsStreamRetryNotice(t *testing.T) {
-	var out bytes.Buffer
-	srv := newACPServer(strings.NewReader(""), &out, io.Discard, nil, acpOptions{stdio: true})
-	sink := &acpSink{server: srv, sessionID: "sess-retry-1"}
-
-	// Empty notice must be skipped.
-	sink.Emit(ui.Event{Kind: ui.KindNotice})
-
-	// Simulate partial output -> StreamRetried notice -> replacement output.
-	sink.Emit(ui.Event{Kind: ui.KindText, Text: "partial fragment"})
+// acpRetryNotice is the ui.Event a StreamRetried projects to.
+func acpRetryNotice(t *testing.T) ui.Event {
+	t.Helper()
 	retryData, err := json.Marshal(session.StreamRetryData{
 		Step:        2,
 		Attempt:     1,
@@ -451,41 +444,115 @@ func TestACPSinkEmitsStreamRetryNotice(t *testing.T) {
 		t.Fatal(err)
 	}
 	projected := ui.Project(session.Event{Seq: 1, Type: session.StreamRetried, Data: retryData})
-	if len(projected) != 1 || projected[0].Kind != ui.KindNotice {
-		t.Fatalf("projected StreamRetried = %+v, want single ui.KindNotice", projected)
+	if len(projected) != 1 || projected[0].Kind != ui.KindNotice || len(projected[0].Degraded) == 0 {
+		t.Fatalf("projected StreamRetried = %+v, want one degraded ui.KindNotice", projected)
 	}
-	sink.Emit(projected[0])
-	sink.Emit(ui.Event{Kind: ui.KindText, Text: "replacement reply"})
+	return projected[0]
+}
 
-	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	if len(lines) != 3 {
-		t.Fatalf("expected 3 session/update notifications, got %d: %s", len(lines), out.String())
-	}
-
-	var frames [3]map[string]any
-	for i, line := range lines {
-		if err := json.Unmarshal([]byte(line), &frames[i]); err != nil {
-			t.Fatalf("unmarshal frame %d: %v", i, err)
+// acpUpdates initialises srv with initParams, runs emit, and returns the
+// session/update payloads written after initialize.
+func acpUpdates(t *testing.T, initParams string, emit func(*acpSink)) []map[string]any {
+	t.Helper()
+	var out bytes.Buffer
+	srv := newACPServer(strings.NewReader(""), &out, io.Discard, nil, acpOptions{stdio: true})
+	srv.handleInitialize(json.RawMessage(`1`), json.RawMessage(initParams))
+	out.Reset()
+	emit(&acpSink{server: srv, sessionID: "sess-notice"})
+	var updates []map[string]any
+	for _, line := range strings.Split(strings.TrimSpace(out.String()), "\n") {
+		if line == "" {
+			continue
 		}
-		if frames[i]["method"] != "session/update" {
-			t.Fatalf("frame %d method = %v, want session/update", i, frames[i]["method"])
+		var frame map[string]any
+		if err := json.Unmarshal([]byte(line), &frame); err != nil {
+			t.Fatalf("unmarshal frame %q: %v", line, err)
+		}
+		if frame["method"] != "session/update" {
+			t.Fatalf("frame method = %v, want session/update", frame["method"])
+		}
+		params := frame["params"].(map[string]any)
+		if params["sessionId"] != "sess-notice" {
+			t.Fatalf("sessionId = %v, want sess-notice", params["sessionId"])
+		}
+		updates = append(updates, params["update"].(map[string]any))
+	}
+	return updates
+}
+
+// A client that advertised session.notices gets the schema's Notice shape
+// (ACP schema-v1.39.0: severity and a non-empty title required, description
+// optional, _meta for anything else), never a field the schema does not have.
+func TestACPSinkSendsSchemaNoticeWhenClientTakesNotices(t *testing.T) {
+	retry := acpRetryNotice(t)
+	updates := acpUpdates(t, `{"protocolVersion":1,"clientCapabilities":{"session":{"notices":{}}}}`, func(k *acpSink) {
+		k.Emit(ui.Event{Kind: ui.KindNotice})
+		k.Emit(ui.Event{Kind: ui.KindText, Text: "partial fragment"})
+		k.Emit(retry)
+		k.Emit(ui.Event{Kind: ui.KindNotice, Text: "standing note", Detail: "why", Agent: "child-1"})
+		k.Emit(ui.Event{Kind: ui.KindText, Text: "replacement reply"})
+	})
+	if len(updates) != 4 {
+		t.Fatalf("got %d session/update frames, want 4 (the empty notice is skipped): %+v", len(updates), updates)
+	}
+	notice := updates[1]
+	if notice["sessionUpdate"] != "notice" || notice["severity"] != "warning" {
+		t.Fatalf("retry notice = %+v, want sessionUpdate notice with severity warning", notice)
+	}
+	if title, _ := notice["title"].(string); !strings.Contains(title, "discarded partial output") {
+		t.Fatalf("retry notice title = %q", title)
+	}
+	for _, field := range []string{"content", "detail", "degraded", "agent"} {
+		if _, ok := notice[field]; ok {
+			t.Fatalf("notice carries %q, which the ACP Notice schema does not define: %+v", field, notice)
 		}
 	}
+	meta, _ := notice["_meta"].(map[string]any)
+	manvi, _ := meta["manvi"].(map[string]any)
+	if degraded, _ := manvi["degraded"].([]any); len(degraded) == 0 {
+		t.Fatalf("retry notice _meta.manvi.degraded missing: %+v", notice)
+	}
+	info := updates[2]
+	if info["sessionUpdate"] != "notice" || info["severity"] != "info" || info["title"] != "standing note" || info["description"] != "why" {
+		t.Fatalf("informational notice = %+v", info)
+	}
+	if m, _ := info["_meta"].(map[string]any); m["manvi"].(map[string]any)["agent"] != "child-1" {
+		t.Fatalf("informational notice _meta = %+v", info["_meta"])
+	}
+}
 
-	noticeParams := frames[1]["params"].(map[string]any)
-	if noticeParams["sessionId"] != "sess-retry-1" {
-		t.Fatalf("notice sessionId = %v, want sess-retry-1", noticeParams["sessionId"])
-	}
-	upd := noticeParams["update"].(map[string]any)
-	if upd["sessionUpdate"] != "notice" {
-		t.Fatalf("sessionUpdate = %v, want notice", upd["sessionUpdate"])
-	}
-	content := upd["content"].(map[string]any)
-	if content["type"] != "text" || !strings.Contains(content["text"].(string), "discarded partial output") {
-		t.Fatalf("unexpected notice content: %+v", content)
-	}
-	degraded, ok := upd["degraded"].([]any)
-	if !ok || len(degraded) == 0 {
-		t.Fatalf("expected non-empty degraded field on retry notice, got %+v", upd)
+// A client that did not advertise session.notices must never be sent one. A
+// degraded notice still reaches it as an agent message, which is what the
+// schema allows; an informational one is dropped.
+func TestACPSinkWithholdsNoticeUpdatesFromClientsWithoutTheCapability(t *testing.T) {
+	retry := acpRetryNotice(t)
+	for _, initParams := range []string{
+		`{"protocolVersion":1}`,
+		`{"protocolVersion":1,"clientCapabilities":{}}`,
+		`{"protocolVersion":1,"clientCapabilities":{"session":null}}`,
+		`{"protocolVersion":1,"clientCapabilities":{"session":{"notices":null}}}`,
+		`{"protocolVersion":1,"clientCapabilities":{"session":{"notices":true}}}`,
+		`{"protocolVersion":1,"clientCapabilities":{"session":{"notices":{}}}`, // malformed
+	} {
+		t.Run(initParams, func(t *testing.T) {
+			updates := acpUpdates(t, initParams, func(k *acpSink) {
+				k.Emit(ui.Event{Kind: ui.KindText, Text: "partial fragment"})
+				k.Emit(retry)
+				k.Emit(ui.Event{Kind: ui.KindNotice, Text: "standing note"})
+				k.Emit(ui.Event{Kind: ui.KindText, Text: "replacement reply"})
+			})
+			if len(updates) != 3 {
+				t.Fatalf("got %d frames, want 3 (the informational notice is dropped): %+v", len(updates), updates)
+			}
+			for _, u := range updates {
+				if u["sessionUpdate"] != "agent_message_chunk" {
+					t.Fatalf("sent %v to a client without session.notices: %+v", u["sessionUpdate"], u)
+				}
+			}
+			text, _ := updates[1]["content"].(map[string]any)["text"].(string)
+			if !strings.HasPrefix(text, "\n[") || !strings.HasSuffix(text, "]\n") || !strings.Contains(text, "discarded partial output") {
+				t.Fatalf("fallback retry message = %q, want the notice set off on its own line", text)
+			}
+		})
 	}
 }
