@@ -212,6 +212,10 @@ type Registry struct {
 	verifyReportRuns atomic.Int64
 	// mcpIndex caches MCP tool metadata from completed server listings; see mcp_tools.go.
 	mcpIndex mcpToolIndex
+	// mcpHookMu guards mcpHooked so Registry registers its invalidation
+	// listener on each *mcp.Manager at most once.
+	mcpHookMu sync.Mutex
+	mcpHooked *mcp.Manager
 	// graphKeys caches content-bearing and path key lists probed from devmap status; see codegraph.go.
 	graphKeys graphKeyCache
 }
@@ -233,7 +237,9 @@ func New(deps Deps) (*Registry, error) {
 	if deps.LeaseTTL <= 0 {
 		deps.LeaseTTL = 15 * time.Minute
 	}
-	return &Registry{deps: deps, session: &Session{}}, nil
+	reg := &Registry{deps: deps, session: &Session{}}
+	reg.ensureMCPInvalidationHook(deps.MCP)
+	return reg, nil
 }
 
 // Close cancels any in-flight background write-impact lookups and waits for
