@@ -85,27 +85,27 @@ type claudePending struct {
 // host claim before Respond; the one-use guard here supplements that
 // transaction, it does not replace it.
 type Claude struct {
-	mu           sync.Mutex
-	options      Options
-	initializing bool
-	ready        bool
-	wire         *connection
-	effective    Effective
-	sandbox      Sandbox
-	sandboxOwner sandbox.SandboxOwner
-	sessionID    string
-	turnID       string
-	build        string
-	reported     string
-	started      bool
-	finished     bool
-	sawText      bool
-	sawInit      bool
-	queue        [][]byte
-	deferred     []Event
-	pending      map[string]*claudePending
-	withdrawn    withdrawnIDs
-	seen         map[string]bool
+	mu             sync.Mutex
+	options        Options
+	initializing   bool
+	ready          bool
+	wire           *connection
+	effective      Effective
+	sandbox        Sandbox
+	sandboxOwner   sandbox.SandboxOwner
+	sessionID      string
+	turnID         string
+	build          string
+	reported       string
+	started        bool
+	finished       bool
+	sawText        bool
+	sawInit        bool
+	queue          [][]byte
+	deferred       []Event
+	pending        map[string]*claudePending
+	withdrawn      withdrawnIDs
+	seen           map[string]bool
 	requestCount   int
 	promptTokens   int
 	outputTokens   int
