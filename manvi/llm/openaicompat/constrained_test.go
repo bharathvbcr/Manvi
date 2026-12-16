@@ -65,7 +65,7 @@ func TestBuildRequestWithModeConstrainedFields(t *testing.T) {
 		}
 	})
 
-	t.Run("local adapter emits grammar only when populated", func(t *testing.T) {
+	t.Run("local adapter emits grammar only when populated, in text-fallback mode", func(t *testing.T) {
 		localAdapter := New(Options{
 			Name:                 "local",
 			BaseURL:              "http://127.0.0.1:8080/v1",
@@ -76,7 +76,7 @@ func TestBuildRequestWithModeConstrainedFields(t *testing.T) {
 
 		reqGrammar := baseReq
 		reqGrammar.GuidedJSON = nil
-		wire, err := localAdapter.buildRequestWithMode(reqGrammar, ToolModeNative)
+		wire, err := localAdapter.buildRequestWithMode(reqGrammar, ToolModeTextFallback)
 		if err != nil {
 			t.Fatalf("buildRequestWithMode failed: %v", err)
 		}
@@ -101,7 +101,7 @@ func TestBuildRequestWithModeConstrainedFields(t *testing.T) {
 		// Whitespace-only grammar must be omitted.
 		reqBlank := reqGrammar
 		reqBlank.Grammar = "   \n\t "
-		wireBlank, err := localAdapter.buildRequestWithMode(reqBlank, ToolModeNative)
+		wireBlank, err := localAdapter.buildRequestWithMode(reqBlank, ToolModeTextFallback)
 		if err != nil {
 			t.Fatalf("buildRequestWithMode failed: %v", err)
 		}
@@ -193,4 +193,50 @@ func TestBuildRequestWithModeConstrainedFields(t *testing.T) {
 			})
 		}
 	})
+}
+
+// TestGrammarNeverAccompaniesWireTools pins the llama.cpp contract: its
+// server refuses a chat request that carries both a "tools" array and a
+// "grammar" ("Cannot use custom grammar constraints with tools."), so a
+// native-mode request with offered tools must drop the grammar, and a
+// text-fallback request (tools rendered into the prompt) may carry it.
+func TestGrammarNeverAccompaniesWireTools(t *testing.T) {
+	a := New(Options{
+		Name:                 "local",
+		BaseURL:              "http://127.0.0.1:8080/v1",
+		SendConstrainedTools: true,
+		Validate:             func(llm.Request) error { return nil },
+		Header:               func() (http.Header, error) { return http.Header{}, nil },
+	})
+	req := llm.Request{
+		Model:    "local-model",
+		Messages: []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "read main.go"}}}},
+		Tools: []llm.ToolSchema{{
+			Name:        "read_file",
+			InputSchema: json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}`),
+		}},
+		Grammar: `root ::= "ok"`,
+	}
+
+	native, err := a.buildRequestWithMode(req, ToolModeNative)
+	if err != nil {
+		t.Fatalf("buildRequestWithMode(native): %v", err)
+	}
+	if len(native.Tools) == 0 {
+		t.Fatal("native mode sent no wire tools; the test no longer exercises the conflict")
+	}
+	if native.Grammar != "" {
+		t.Errorf("native mode sent grammar alongside %d wire tools; llama.cpp refuses that request", len(native.Tools))
+	}
+
+	text, err := a.buildRequestWithMode(req, ToolModeTextFallback)
+	if err != nil {
+		t.Fatalf("buildRequestWithMode(text fallback): %v", err)
+	}
+	if len(text.Tools) != 0 {
+		t.Fatalf("text-fallback mode sent %d wire tools", len(text.Tools))
+	}
+	if text.Grammar != `root ::= "ok"` {
+		t.Errorf("text-fallback grammar = %q, want the request's grammar", text.Grammar)
+	}
 }

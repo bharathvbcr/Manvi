@@ -106,7 +106,11 @@ type Options struct {
 	// SendConstrainedTools permits local constrained-decoding wire fields
 	// (grammar, guided_json) when populated on llm.Request.
 	// Off by default so hosted providers (xAI) and default openaicompat
-	// adapters never emit them.
+	// adapters never emit them. A grammar is sent only in
+	// ToolModeTextFallback, where the body carries no "tools" array: a
+	// llama.cpp server refuses a request with both ("Cannot use custom grammar
+	// constraints with tools."), and the text-fallback prompt asks for exactly
+	// the <tool_call> JSON shape the grammar constrains.
 	SendConstrainedTools bool
 	// DisableResponseFormat suppresses the wire response_format field even when
 	// Request.ResponseFormat is set. False by default so OpenAI-compatible
@@ -436,8 +440,9 @@ type wireRequest struct {
 	// is positive, so non-Ollama servers never see the key.
 	Options *ollamaOptions `json:"options,omitempty"`
 	// Grammar carries a llama.cpp GBNF grammar for constrained local decoding.
-	// Populated only when Options.SendConstrainedTools is enabled and
-	// Request.Grammar is non-empty.
+	// Populated only when Options.SendConstrainedTools is enabled,
+	// Request.Grammar is non-empty and the request is in ToolModeTextFallback
+	// (no wire "tools", which llama.cpp refuses alongside a grammar).
 	Grammar string `json:"grammar,omitempty"`
 	// GuidedJSON carries a vLLM XGrammar JSON Schema for constrained local
 	// decoding. Populated only when Options.SendConstrainedTools is enabled
@@ -662,7 +667,7 @@ func (a *Adapter) buildRequestWithMode(req llm.Request, mode ToolMode) (*wireReq
 		out.Options = &ollamaOptions{NumCtx: req.NumCtx}
 	}
 	if a.opts.SendConstrainedTools && !req.NoToolCalls && len(req.Tools) > 0 {
-		if g := strings.TrimSpace(req.Grammar); g != "" {
+		if g := strings.TrimSpace(req.Grammar); g != "" && mode == ToolModeTextFallback {
 			out.Grammar = g
 		}
 		if gj := bytes.TrimSpace(req.GuidedJSON); len(gj) > 0 {

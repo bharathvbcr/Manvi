@@ -81,11 +81,15 @@ func TestConstrainedToolsRuntimeDispatch(t *testing.T) {
 			wantField: "",
 		},
 		{
-			name:      "llama.cpp with flag enabled emits grammar",
+			// llama.cpp refuses a grammar alongside wire tools, and a
+			// tool-capable model is sent native tools, so no grammar goes out.
+			// TestConstrainedGrammarRidesTextFallback covers the mode that
+			// carries one.
+			name:      "llama.cpp native tools with flag enabled omits grammar",
 			env:       "1",
 			runtime:   RuntimeLlamaCPP,
 			tools:     tools,
-			wantField: "grammar",
+			wantField: "",
 		},
 		{
 			name:        "llama.cpp with NoToolCalls omits grammar",
@@ -907,5 +911,60 @@ func TestConstrainedSchemaDecodingIsJSONv2(t *testing.T) {
 		if string(again) != string(first) {
 			t.Fatalf("guided_json is not deterministic:\n%s\n%s", first, again)
 		}
+	}
+}
+
+// TestConstrainedGrammarRidesTextFallback drives the one llama.cpp mode a
+// grammar can be sent in: a model the server says cannot take native tools
+// gets them rendered into the prompt (no wire "tools"), and the CRANE grammar
+// constrains the <tool_call> blocks that prompt asks for.
+func TestConstrainedGrammarRidesTextFallback(t *testing.T) {
+	t.Setenv(ConstrainedToolsEnvVar, "1")
+	var captured map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		raw, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+		_ = json.Unmarshal(raw, &captured)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))
+	}))
+	defer srv.Close()
+
+	a := New(Config{BaseURL: srv.URL + "/v1", SupportsTools: true, AssumeModelServed: true}, nil)
+	a.cacheRuntime(RuntimeLlamaCPP, Dimensions{}, false)
+	a.dimMu.Lock()
+	if a.dims == nil {
+		a.dims = map[string]dimEntry{}
+	}
+	a.dims["test-model"] = dimEntry{
+		dims: Dimensions{CapabilitiesKnown: true, SupportsCompletion: true, ContextWindow: 32768},
+		at:   a.now(),
+	}
+	a.dimMu.Unlock()
+
+	stream, err := a.Stream(context.Background(), llm.Request{
+		Model:    "test-model",
+		Messages: []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "hello"}}}},
+		Tools:    sampleCodingTools(),
+	})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	for {
+		if _, err := stream.Next(); err != nil {
+			break
+		}
+	}
+	_ = stream.Close()
+
+	if _, ok := captured["tools"]; ok {
+		t.Fatalf("text-fallback request carried wire tools: %v", mapKeys(captured))
+	}
+	g, ok := captured["grammar"].(string)
+	if !ok || !strings.Contains(g, "tool-call-body ::=") {
+		t.Fatalf("text-fallback request carried no CRANE grammar; keys: %v", mapKeys(captured))
 	}
 }
