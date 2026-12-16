@@ -77,8 +77,9 @@ under **Unreleased** in the same commit as the code.
   - Migration: Hosts that parse `work.review.pr` results may read the new optional `verification` and `coverage` objects and `session_ids`; they are absent from older servers.
   - Migration: Hosts that send `required_checks`: name each check's program by an absolute path, or a bare name on `manvi serve`'s PATH, outside the reviewed checkout, or the request is refused with `E_BAD_REQUEST`; expect each to come back `not_run` from `manvi serve`, which raises the verdict to `needs_review`.
   - Migration: Upgrade `manvi serve` before sending `coverage_path`, `required_checks` or `run_affected_tests`: an older server refuses unknown params.
-- [waylode, serve] `work.mavi.start` gains an optional `model` request field (`string`, omitted when empty) that forwards into `codingagent.Options.Model` when launching supervised Mavi sessions. Protocol stays 1; the schema change is strictly additive.
-  - Migration: Hosts that pass `model` to `work.mavi.start` should upgrade `manvi serve` first or tolerate older servers ignoring unknown optional fields.
+- [waylode, serve] `work.mavi.start` gains an optional `model` request field (`string`, omitted when empty) that pins the local model of a supervised `manvi` provider session; surrounding whitespace is trimmed and a blank value keeps the provider's own discovery. The `claude`, `codex` and `agy` adapters cannot honour it, so a non-blank `model` for them is refused with `E_BAD_REQUEST`. Protocol stays 1; the schema change is strictly additive.
+  - Migration: Hosts that pass `model` to `work.mavi.start` should upgrade `manvi serve` first: an older server ignores the unknown field and runs its default model.
+  - Migration: Send `model` only with `provider: "manvi"`; other providers refuse it.
 
 ### Added
 
