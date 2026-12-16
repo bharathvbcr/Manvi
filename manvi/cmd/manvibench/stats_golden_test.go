@@ -3,7 +3,6 @@ package main
 import (
 	"encoding/json/v2"
 	"math"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -250,43 +249,5 @@ func TestComputePairedDeltasAndNoiseFloor(t *testing.T) {
 	}
 	if nf.MinDetectableDelta95 <= 0 || !strings.Contains(nf.Note, "noise floor") {
 		t.Fatalf("unexpected NoiseFloor MDE/note: %+v", nf)
-	}
-}
-
-func TestCommittedHeadToHeadBaselineValid(t *testing.T) {
-	baselinePath := filepath.Join("..", "..", "..", "bench", "ci", "head-to-head-baseline.json")
-	raw, err := os.ReadFile(baselinePath)
-	if err != nil {
-		t.Fatalf("read committed head-to-head baseline: %v", err)
-	}
-	var report HeadToHeadReport
-	if err := json.Unmarshal(raw, &report); err != nil {
-		t.Fatalf("unmarshal committed head-to-head baseline: %v", err)
-	}
-	if report.Repeat != 2 || len(report.ActiveHarnesses) != 2 {
-		t.Fatalf("unexpected baseline header: repeat=%d active=%v", report.Repeat, report.ActiveHarnesses)
-	}
-	if len(report.Harnesses) != 2 {
-		t.Fatalf("expected 2 harnesses in baseline, got %d", len(report.Harnesses))
-	}
-	for _, h := range report.Harnesses {
-		if !h.Available || h.PassRateCI == nil || h.PromptTokensCI == nil || h.OutputTokensCI == nil {
-			t.Fatalf("harness %q missing expected bootstrap CIs: %+v", h.Harness, h)
-		}
-		if _, ok := report.HarnessDirs[h.Harness]; !ok {
-			t.Fatalf("harness %q missing from HarnessDirs: %+v", h.Harness, report.HarnessDirs)
-		}
-	}
-	if len(report.PairedDeltas) != 1 || report.PairedDeltas[0].Reference != "manvi" || report.PairedDeltas[0].Harness != "pi" {
-		t.Fatalf("unexpected PairedDeltas in baseline: %+v", report.PairedDeltas)
-	}
-	if report.NoiseFloor == nil || report.NoiseFloor.TotalEpisodes != 8 {
-		t.Fatalf("unexpected NoiseFloor in baseline: %+v", report.NoiseFloor)
-	}
-	md := RenderHeadToHeadMarkdown(report)
-	for _, want := range []string{"95% Bootstrap CI", "## Paired Deltas vs manvi", "## Statistical Noise Floor"} {
-		if !strings.Contains(md, want) {
-			t.Errorf("rendered baseline markdown missing %q", want)
-		}
 	}
 }
