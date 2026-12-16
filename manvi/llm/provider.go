@@ -352,6 +352,12 @@ type DecodingReport struct {
 	// ResponseFormat and the adapter sent it again without one, so the reply
 	// was not constrained to the schema the caller asked for.
 	ResponseFormatDropped bool `json:"response_format_dropped,omitempty"`
+	// ResponseFormatOmitted says why the adapter left the caller's
+	// ResponseFormat off the wire without asking the server: a text-prompt
+	// tool step that offers tools, where a JSON Schema would block the
+	// <tool_call> output the step asks for. The reply was not constrained to
+	// the schema, so a caller that relies on it has to validate it.
+	ResponseFormatOmitted string `json:"response_format_omitted,omitempty"`
 	// ConstrainedToolsSkipped says why a request went out without constrained
 	// tool decoding while the operator had switched the experiment on
 	// (MANVI_EXP_LOCAL_CONSTRAINED_TOOLS): an unsupported or unidentified
@@ -374,7 +380,7 @@ type DecodingReport struct {
 // Clean reports whether the response decoded without compensating for anything.
 func (d DecodingReport) Clean() bool {
 	return d.FallbackFormat == "" && !d.ReasoningReclassified && !d.PrefillDisproved && !d.ArgumentsRepaired &&
-		!d.DuplicateIDsRefused && !d.ResponseFormatDropped && d.ConstrainedToolsSkipped == "" && len(d.UnknownKinds) == 0 && d.UnknownKindsMore == 0
+		!d.DuplicateIDsRefused && !d.ResponseFormatDropped && d.ResponseFormatOmitted == "" && d.ConstrainedToolsSkipped == "" && len(d.UnknownKinds) == 0 && d.UnknownKindsMore == 0
 }
 
 // Response is the settled result of a stream.
