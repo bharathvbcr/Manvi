@@ -3,7 +3,7 @@ package local
 import (
 	"bytes"
 	"crypto/sha256"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"os"
@@ -85,7 +85,7 @@ type constraintCacheKey struct {
 
 type compiledConstraint struct {
 	grammar    string
-	guidedJSON json.RawMessage
+	guidedJSON []byte
 	err        error
 }
 
@@ -298,7 +298,7 @@ func compileLlamaCPPGrammar(tools []llm.ToolSchema, assumeReasoningPrefill bool)
 // compatible JSON Schema (arXiv:2411.15100) for vLLM's guided_json parameter.
 // vLLM's reasoning parser keeps <think>...</think> spans unconstrained while
 // XGrammar constrains the structured tool-call payload.
-func compileVLLMGuidedJSON(tools []llm.ToolSchema) (json.RawMessage, error) {
+func compileVLLMGuidedJSON(tools []llm.ToolSchema) ([]byte, error) {
 	if len(tools) == 0 {
 		return nil, errors.New("local constrained tools: no tools offered")
 	}
@@ -336,17 +336,31 @@ func compileVLLMGuidedJSON(tools []llm.ToolSchema) (json.RawMessage, error) {
 	root := map[string]any{
 		"anyOf": variants,
 	}
-	encoded, err := json.Marshal(root)
+	encoded, err := marshalDeterministic(root)
 	if err != nil {
 		return nil, err
 	}
 	if len(encoded) > maxGuidedJSONBytes {
 		return nil, fmt.Errorf("%w: guided_json size %d exceeds limit %d", errComplexityExceeded, len(encoded), maxGuidedJSONBytes)
 	}
-	return json.RawMessage(encoded), nil
+	return encoded, nil
 }
 
-func parseAndValidateSchema(raw json.RawMessage, depth int) (map[string]any, error) {
+// marshalDeterministic encodes v with encoding/json/v2, sorting map keys.
+// v2 does not sort map keys by default, and both the guided_json body and the
+// GBNF literals compiled from a const or enum value must be byte-identical
+// across calls: the cache, prompt-prefix reuse on the server, and the literal
+// the model is held to all depend on it. v2 also leaves <, > and & unescaped,
+// so a literal is the text a model would naturally emit rather than \u003c.
+func marshalDeterministic(v any) ([]byte, error) {
+	return json.Marshal(v, json.Deterministic(true))
+}
+
+// parseAndValidateSchema decodes one tool's input_schema with encoding/json/v2,
+// which rejects duplicate member names and invalid UTF-8. A schema the
+// decoder refuses falls back to unconstrained decoding rather than being
+// lowered from whichever duplicate happened to win.
+func parseAndValidateSchema(raw []byte, depth int) (map[string]any, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
 		return map[string]any{"type": "object", "properties": map[string]any{}}, nil
@@ -824,7 +838,7 @@ func jsonInt(v any) (int, bool) {
 }
 
 func gbnfJSONStringLiteral(s string) (string, error) {
-	raw, err := json.Marshal(s)
+	raw, err := marshalDeterministic(s)
 	if err != nil {
 		return "", err
 	}
@@ -832,7 +846,7 @@ func gbnfJSONStringLiteral(s string) (string, error) {
 }
 
 func gbnfJSONValueLiteral(v any) (string, error) {
-	raw, err := json.Marshal(v)
+	raw, err := marshalDeterministic(v)
 	if err != nil {
 		return "", err
 	}

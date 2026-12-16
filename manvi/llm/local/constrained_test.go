@@ -857,3 +857,55 @@ func TestConstrainedToolsSwitchIsTheExperimentName(t *testing.T) {
 		}
 	}
 }
+
+// TestConstrainedSchemaDecodingIsJSONv2 pins the encoding/json/v2 behaviour
+// the compilers rely on: a schema with a duplicate member name falls back
+// instead of being lowered from the last duplicate, and a const literal is
+// held to the plain text a model emits, not v1's HTML-escaped \u003c form.
+func TestConstrainedSchemaDecodingIsJSONv2(t *testing.T) {
+	dup := []llm.ToolSchema{{
+		Name:        "dup",
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"x":{"type":"string"}},"type":"object"}`),
+	}}
+	if _, err := compileLlamaCPPGrammar(dup, false); err == nil {
+		t.Error("compileLlamaCPPGrammar accepted an input_schema with a duplicate member name")
+	}
+	if _, err := compileVLLMGuidedJSON(dup); err == nil {
+		t.Error("compileVLLMGuidedJSON accepted an input_schema with a duplicate member name")
+	}
+
+	tag := []llm.ToolSchema{{
+		Name:        "tag",
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"t":{"const":"<a&b>"}},"required":["t"]}`),
+	}}
+	grammarText, err := compileLlamaCPPGrammar(tag, false)
+	if err != nil {
+		t.Fatalf("compileLlamaCPPGrammar: %v", err)
+	}
+	if !strings.Contains(grammarText, `"\"<a&b>\""`) {
+		t.Errorf("const literal was not emitted unescaped; grammar:\n%s", grammarText)
+	}
+	g, err := parseGBNF(grammarText)
+	if err != nil {
+		t.Fatalf("parseGBNF: %v", err)
+	}
+	if !g.matches("<tool_call>{\"name\":\"tag\",\"arguments\":{\"t\":\"<a&b>\"}}</tool_call>") {
+		t.Error("grammar rejected the plain const value a model would emit")
+	}
+
+	// Map keys must come out sorted on every call (v2 does not sort them by
+	// default), so the compiled body is byte-identical across compilations.
+	first, err := compileVLLMGuidedJSON(sampleCodingTools())
+	if err != nil {
+		t.Fatalf("compileVLLMGuidedJSON: %v", err)
+	}
+	for range 20 {
+		again, err := compileVLLMGuidedJSON(sampleCodingTools())
+		if err != nil {
+			t.Fatalf("compileVLLMGuidedJSON: %v", err)
+		}
+		if string(again) != string(first) {
+			t.Fatalf("guided_json is not deterministic:\n%s\n%s", first, again)
+		}
+	}
+}
