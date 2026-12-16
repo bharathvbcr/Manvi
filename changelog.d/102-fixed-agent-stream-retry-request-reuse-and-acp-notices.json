@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "A mid-stream retry now resends the request the agent loop already assembled instead of re-running the `llm/request` waterfall, so a wire notice frozen into the first attempt is no longer lost from the retry and request listeners run once per attempt sequence (again only after overflow compaction). `manvibench` NDJSON transcripts omit the partial chunks of a stream attempt that was retried; the session log itself stays append-only. `manvi acp` forwards notices: as ACP `notice` session updates (severity, title, description) to a client that advertises the `session.notices` capability, and otherwise sends only degraded notices, such as a retried stream, as an agent message chunk.",
+  "pr": 566
+}

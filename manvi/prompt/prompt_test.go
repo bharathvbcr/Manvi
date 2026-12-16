@@ -316,3 +316,36 @@ func TestGuidanceRouter(t *testing.T) {
 		t.Fatalf("expected complete report, got: %+v", report)
 	}
 }
+
+func TestTokenEstimatorMatchesEstimateTokens(t *testing.T) {
+	samples := []string{
+		"",
+		" ",
+		"   ",
+		"    ",
+		"        helloWorldFooBarBaz1234567890",
+		"func HandleRequest(ctx context.Context) error {\n\treturn myCamelCaseVar_1234567890\n}\n",
+		"日本語テスト🔥 with spaces    and\ttabs\nandSymbols!@#$%^&*()",
+		strings.Repeat("abcdefgh", 10),
+	}
+
+	for _, s := range samples {
+		want := EstimateTokens(s)
+		if got := EstimateTokensBytes([]byte(s)); got != want {
+			t.Fatalf("EstimateTokensBytes(%q) = %d, want %d", s, got, want)
+		}
+		// Split at every byte boundary, including empty chunks.
+		for split := 0; split <= len(s); split++ {
+			got := EstimateTokensParts("", s[:split], "", s[split:], "")
+			if got != want {
+				t.Fatalf("EstimateTokensParts(%q, %q) = %d, want %d", s[:split], s[split:], got, want)
+			}
+			var est TokenEstimator
+			est.WriteString(s[:split])
+			est.WriteBytes([]byte(s[split:]))
+			if est.Tokens() != want {
+				t.Fatalf("TokenEstimator mixed (%q, %q) = %d, want %d", s[:split], s[split:], est.Tokens(), want)
+			}
+		}
+	}
+}

@@ -12,6 +12,133 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 )
 
+// TruncateHeadTailSpan describes the result of TruncateHeadTail as zero-copy
+// slices of the input text plus omission counts, allowing callers to inspect
+// length or estimate tokens without allocating the concatenated string.
+type TruncateHeadTailSpan struct {
+	Head         string
+	Tail         string
+	OmittedLines int
+	OmittedBytes int
+	LineWise     bool
+	Truncated    bool
+}
+
+// PlanTruncateHeadTail locates the head and tail byte spans that
+// TruncateHeadTail would keep without allocating the output string or a split
+// line slice. markerLen reports the byte length of the omission marker for a
+// given (omittedLines, omittedBytes) pair.
+func PlanTruncateHeadTail(text string, maxBytes int, markerLen func(omittedLines, omittedBytes int) int) TruncateHeadTailSpan {
+	if maxBytes <= 0 || len(text) <= maxBytes {
+		return TruncateHeadTailSpan{}
+	}
+
+	numLines := strings.Count(text, "\n") + 1
+	if numLines >= 8 {
+		// Reserve space for the worst-case marker so the result never
+		// overshoots maxBytes. numLines and len(text) are upper bounds on
+		// omittedLines and omittedBytes respectively.
+		worstLen := markerLen(numLines, len(text))
+		budget := maxBytes - worstLen - 1
+		half := budget / 2
+
+		headCount := 0
+		headEnd := 0
+		usedHead := 0
+		for headCount < numLines {
+			nl := strings.IndexByte(text[headEnd:], '\n')
+			var lineLen int
+			if nl < 0 {
+				lineLen = len(text) - headEnd
+			} else {
+				lineLen = nl
+			}
+			if usedHead+lineLen+1 > half {
+				break
+			}
+			headCount++
+			usedHead += lineLen + 1
+			if nl < 0 {
+				headEnd = len(text)
+				break
+			}
+			headEnd += nl + 1
+		}
+
+		tailCount := 0
+		tailStart := len(text)
+		usedTail := 0
+		lineEnd := len(text)
+		maxTail := numLines - headCount
+		for tailCount < maxTail {
+			nl := strings.LastIndexByte(text[:lineEnd], '\n')
+			lineStart := nl + 1
+			lineLen := lineEnd - lineStart
+			if usedTail+lineLen+1 > half {
+				break
+			}
+			tailCount++
+			usedTail += lineLen + 1
+			tailStart = lineStart
+			if nl < 0 {
+				break
+			}
+			lineEnd = nl
+		}
+
+		omittedLines := numLines - headCount - tailCount
+		if omittedLines > 0 && headCount+tailCount > 0 {
+			omittedBytes := tailStart - headEnd
+			if tailCount == 0 {
+				// The final line has no trailing '\n' in text, whereas the
+				// line-wise byte count adds 1 per omitted line.
+				omittedBytes = len(text) - headEnd + 1
+			}
+			actualLen := markerLen(omittedLines, omittedBytes)
+			tailSpan := ""
+			if tailCount > 0 {
+				tailSpan = text[tailStart:]
+			}
+			outLen := headEnd + actualLen + 1 + len(tailSpan)
+			if outLen < len(text) && outLen <= maxBytes {
+				return TruncateHeadTailSpan{
+					Head:         text[:headEnd],
+					Tail:         tailSpan,
+					OmittedLines: omittedLines,
+					OmittedBytes: omittedBytes,
+					LineWise:     true,
+					Truncated:    true,
+				}
+			}
+		}
+	}
+
+	// Few lines, or the line-wise attempt did not fit: cut on a UTF-8 rune
+	// boundary while reserving space for the omission marker.
+	worstLen := markerLen(0, len(text))
+	keepBytes := maxBytes - worstLen - 1
+	if keepBytes < 0 {
+		keepBytes = 0
+	}
+	prefix := clipUTF8Bytes(text, keepBytes)
+	omittedBytes := len(text) - len(prefix)
+	actualLen := markerLen(0, omittedBytes)
+	outLen := actualLen
+	if prefix != "" {
+		outLen = len(prefix) + 1 + actualLen
+	}
+	if outLen >= len(text) {
+		return TruncateHeadTailSpan{}
+	}
+	return TruncateHeadTailSpan{
+		Head:         prefix,
+		OmittedLines: 0,
+		OmittedBytes: omittedBytes,
+		LineWise:     false,
+		Truncated:    true,
+	}
+}
+
 // TruncateHeadTail shortens text to at most maxBytes, keeping head and tail
 // lines and inserting marker(omittedLines, omittedBytes) between them.
 //
@@ -23,77 +150,45 @@ func TruncateHeadTail(text string, maxBytes int, marker func(omittedLines, omitt
 		return text, false
 	}
 
-	lines := strings.Split(text, "\n")
-	if len(lines) >= 8 {
-		// Reserve space for the worst-case marker so the result never
-		// overshoots maxBytes. len(lines) and len(text) are upper bounds on
-		// omittedLines and omittedBytes respectively.
-		worstMarker := marker(len(lines), len(text))
-		budget := maxBytes - len(worstMarker) - 1
-		half := budget / 2
-		var head []string
-		usedHead := 0
-		for _, ln := range lines {
-			if usedHead+len(ln)+1 > half {
-				break
-			}
-			head = append(head, ln)
-			usedHead += len(ln) + 1
+	var lastOL, lastOB int
+	var lastMark string
+	var hasLast bool
+	getMark := func(ol, ob int) string {
+		if hasLast && ol == lastOL && ob == lastOB {
+			return lastMark
 		}
-		var tail []string
-		usedTail := 0
-		for i := len(lines) - 1; i >= len(head); i-- {
-			if usedTail+len(lines[i])+1 > half {
-				break
-			}
-			tail = append([]string{lines[i]}, tail...)
-			usedTail += len(lines[i]) + 1
-		}
-		omittedLines := len(lines) - len(head) - len(tail)
-		if omittedLines > 0 && len(head)+len(tail) > 0 {
-			omittedBytes := 0
-			for i := len(head); i < len(lines)-len(tail); i++ {
-				omittedBytes += len(lines[i]) + 1
-			}
-			var b strings.Builder
-			for _, ln := range head {
-				b.WriteString(ln)
-				b.WriteString("\n")
-			}
-			b.WriteString(marker(omittedLines, omittedBytes))
-			b.WriteString("\n")
-			for i, ln := range tail {
-				b.WriteString(ln)
-				if i < len(tail)-1 {
-					b.WriteString("\n")
-				}
-			}
-			if out := b.String(); len(out) < len(text) && len(out) <= maxBytes {
-				return out, true
-			}
-		}
+		lastOL, lastOB = ol, ob
+		lastMark = marker(ol, ob)
+		hasLast = true
+		return lastMark
 	}
 
-	// Few lines, or the line-wise attempt did not fit: cut on a UTF-8 rune
-	// boundary while reserving space for the omission marker.
-	worstMarker := marker(0, len(text))
-	keepBytes := maxBytes - len(worstMarker) - 1
-	if keepBytes < 0 {
-		keepBytes = 0
-	}
-	prefix := clipUTF8Bytes(text, keepBytes)
-	omittedBytes := len(text) - len(prefix)
-	actualMarker := marker(0, omittedBytes)
-	var out string
-	if prefix == "" {
-		out = actualMarker
-	} else {
-		out = prefix + "\n" + actualMarker
-	}
-	if len(out) >= len(text) {
+	span := PlanTruncateHeadTail(text, maxBytes, func(ol, ob int) int {
+		return len(getMark(ol, ob))
+	})
+	if !span.Truncated {
 		return text, false
 	}
-	return out, true
+
+	actualMarker := getMark(span.OmittedLines, span.OmittedBytes)
+	if span.LineWise {
+		var b strings.Builder
+		b.Grow(len(span.Head) + len(actualMarker) + 1 + len(span.Tail))
+		b.WriteString(span.Head)
+		b.WriteString(actualMarker)
+		b.WriteByte('\n')
+		b.WriteString(span.Tail)
+		return b.String(), true
+	}
+	if span.Head == "" {
+		return actualMarker, true
+	}
+	var b strings.Builder
+	b.Grow(len(span.Head) + 1 + len(actualMarker))
+	b.WriteString(span.Head)
+	b.WriteByte('\n')
+	b.WriteString(actualMarker)
+	return b.String(), true
 }
 
 // clipUTF8Bytes returns the longest prefix of s that is at most maxBytes long

@@ -378,3 +378,68 @@ func TestAssertModelVisibleWithPrepareHistoryForMergedUsers(t *testing.T) {
 		t.Fatalf("err = %v, want *InvariantError", err)
 	}
 }
+
+type testTextOnlyToolProvider struct {
+	testNonReplayableProvider
+}
+
+func (testTextOnlyToolProvider) RequiresTextOnlyToolHistory(context.Context, string) bool {
+	return true
+}
+
+func TestAssertModelVisibleWithPrepareHistoryForLoweredToolBlocks(t *testing.T) {
+	log := NewLog()
+	if _, err := log.Append(UserMessage, MessageData{
+		Message: llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "review a.go"}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := log.Append(AssistantMessage, MessageData{
+		Message: llm.Message{
+			Role: llm.RoleAssistant,
+			Content: []llm.ContentBlock{llm.ToolCallBlock{
+				ID:        "call-1",
+				Name:      "review_grep",
+				Arguments: []byte(`{"pattern":"func A"}`),
+			}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := log.Append(ToolResult, ToolResultData{
+		ToolCallID: "call-1",
+		Text:       "a.go:4: func A() int { return 2 }",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	proj, err := log.projected()
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepared, _ := llm.PrepareHistoryFor(proj, testTextOnlyToolProvider{}, "qwen2.5-coder:32b")
+	if err := AssertModelVisibleFor(log, prepared, true); err != nil {
+		t.Fatalf("AssertModelVisibleFor(text-only) failed on lowered text-fallback tool history: %v", err)
+	}
+	// The lowered form is accepted only for a target that requires text-only
+	// tool history: sent to one that takes native tool blocks, the tool call
+	// arrived as text nothing logged, and that is still a violation.
+	var strictErr *InvariantError
+	if err := AssertModelVisible(log, prepared); !errors.As(err, &strictErr) {
+		t.Fatalf("AssertModelVisible accepted lowered tool history for a native-tool target: err = %v", err)
+	}
+	if err := AssertModelVisibleFor(log, prepared, false); !errors.As(err, &strictErr) {
+		t.Fatalf("AssertModelVisibleFor(native) accepted lowered tool history: err = %v", err)
+	}
+
+	// Tampering with the lowered tool call must still be rejected.
+	tampered := append([]llm.Message(nil), prepared...)
+	tampered[1] = llm.Message{
+		Role:    llm.RoleAssistant,
+		Content: []llm.ContentBlock{llm.TextBlock{Text: `<tool_call>{"name":"other_tool","arguments":{}}</tool_call>`}},
+	}
+	var invErr *InvariantError
+	if err := AssertModelVisibleFor(log, tampered, true); !errors.As(err, &invErr) {
+		t.Fatalf("tampered lowered tool call: err = %v, want *InvariantError", err)
+	}
+}

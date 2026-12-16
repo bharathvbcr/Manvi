@@ -454,9 +454,12 @@ type (
 		DuplicateIDsRefused   bool   `json:"duplicate_ids_refused,omitempty"`
 		// ConstrainedToolsSkipped is why constrained local tool decoding was
 		// not applied while MANVI_EXP_LOCAL_CONSTRAINED_TOOLS was on.
-		ConstrainedToolsSkipped string   `json:"constrained_tools_skipped,omitempty"`
-		UnknownKinds            []string `json:"unknown_kinds,omitempty"`
-		UnknownKindsMore        int      `json:"unknown_kinds_more,omitempty"`
+		ConstrainedToolsSkipped string `json:"constrained_tools_skipped,omitempty"`
+		// ResponseFormatOmitted is why the caller's response_format was left
+		// off a text-prompt tool step.
+		ResponseFormatOmitted string   `json:"response_format_omitted,omitempty"`
+		UnknownKinds          []string `json:"unknown_kinds,omitempty"`
+		UnknownKindsMore      int      `json:"unknown_kinds_more,omitempty"`
 	}
 	// ContextWindowData records a discovered effective runtime context window
 	// scoped to a specific provider and model.
@@ -1352,6 +1355,49 @@ func (l *Log) Append(t Type, payload any) (Event, error) {
 		fn(cloneEvent(publicEvent))
 	}
 	return cloneEvent(event), nil
+}
+
+// WithoutSupersededChunks returns events without the AssistantChunk events of
+// stream attempts that a later StreamRetried discarded.
+//
+// The log itself is append-only: those chunks stay in it, because live
+// observers were shown them and enc, dropCache and the save cursor index into
+// the event slice. A projection that reads the log after the fact — a
+// transcript, say — is where a failed attempt's partial text has to go, or it
+// reads as part of the reply the retry replaced. An attempt's chunks are the
+// ones since the last turn, step or message boundary; a StreamRetried after
+// them marks them superseded, and the events around them are kept as they
+// are, including the StreamRetried notice itself. The returned slice is new;
+// events is not modified.
+func WithoutSupersededChunks(events []Event) []Event {
+	var pending []int
+	var superseded map[int]struct{}
+	for i, e := range events {
+		switch e.Type {
+		case AssistantChunk:
+			pending = append(pending, i)
+		case StreamRetried:
+			if len(pending) > 0 {
+				if superseded == nil {
+					superseded = make(map[int]struct{}, len(pending))
+				}
+				for _, j := range pending {
+					superseded[j] = struct{}{}
+				}
+			}
+			pending = pending[:0]
+		case TurnStart, TurnEnd, StepStart, StepEnd, AssistantMessage:
+			pending = pending[:0]
+		}
+	}
+	out := make([]Event, 0, len(events)-len(superseded))
+	for i, e := range events {
+		if _, drop := superseded[i]; drop {
+			continue
+		}
+		out = append(out, e)
+	}
+	return out
 }
 
 // checkCompactionLocked refuses a compaction that names a result the log does
