@@ -911,6 +911,18 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		}
 		sessionIDs[i] = sessID
 	}
+	// Each reviewer spends from its own share of the ceiling. The fit above
+	// sized every reviewer's max-steps reservation to that share, but a
+	// reviewer's later steps resend a history that grows with each tool
+	// result, so the sizing alone cannot hold it there: a per-reviewer
+	// ledger stacked inside the review's own admits every step, and a
+	// reviewer whose steps reach its share is refused rather than spending
+	// what the others left.
+	reviewerEgress, shareErr := m.prReviewerShareProviders(runCtx, ledger, meteredProvider, egress, params.BudgetEnvelope.MaxSpendNanoUSD, len(personas))
+	if shareErr != nil {
+		return zero, shareErr
+	}
+	defer reviewerEgress.cleanup()
 	// The isolation claim in the signed record is judged from what reached
 	// the provider, attributed per reviewer session and bounded by maxSteps.
 	probe := newIsolationRecorder(len(personas))
@@ -952,7 +964,7 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		wg.Go(func() {
 			userPrompt := buildIsolatedPersonaPromptWithVerification(persona, rubric, params, diffScope, gate, coverage, verification, prContext, prIntent)
 			req := prReviewRequest(persona, userPrompt)
-			outcomes[i] = m.runIsolatedReviewerAgent(runCtx, root, taskID, sessionIDs[i], probe.forReviewer(i, persona.ID, sessionIDs[i], egress), persona, req, contextWindow, timeout, maxSteps, grepClient, devmapClient, dcScrubber, priceModel, addCost, costUnknown)
+			outcomes[i] = m.runIsolatedReviewerAgent(runCtx, root, taskID, sessionIDs[i], probe.forReviewer(i, persona.ID, sessionIDs[i], reviewerEgress.providers[i]), persona, req, contextWindow, timeout, maxSteps, grepClient, devmapClient, dcScrubber, priceModel, addCost, costUnknown)
 		})
 	}
 	wg.Wait()
@@ -2173,6 +2185,62 @@ func isolationMessageText(msg llm.Message) string {
 	}
 	walk(msg.Content)
 	return b.String()
+}
+
+// prReviewerShareSet is each reviewer's own provider for one review.
+type prReviewerShareSet struct {
+	providers []llm.Provider
+	cleanup   func()
+}
+
+// prReviewerShareProviders gives each of n reviewers its own provider. For a
+// priced review each one is metered by the review's own authority stacked
+// with a ledger holding that reviewer's equal share of what the ceiling has
+// left, and redacted exactly as the shared egress is; every step a reviewer
+// takes is then admitted by both, and none can spend past its share. An
+// unpriced (loopback) review has no ledger to share, and every reviewer
+// uses the shared egress.
+func (m *PRReviewModule) prReviewerShareProviders(ctx context.Context, ledger *budget.Ledger, metered *budget.Provider, egress *redact.Provider, ceiling int64, n int) (prReviewerShareSet, *Error) {
+	set := prReviewerShareSet{providers: make([]llm.Provider, n), cleanup: func() {}}
+	if metered == nil || n <= 0 {
+		for i := range set.providers {
+			set.providers[i] = egress
+		}
+		return set, nil
+	}
+	snapCtx, snapCancel := context.WithTimeout(ctx, prReviewLedgerReadTimeout)
+	snap, err := ledger.Snapshot(snapCtx)
+	snapCancel()
+	if err != nil {
+		return set, &Error{Code: ErrInternal, Message: fmt.Sprintf("read budget ledger: %v", err)}
+	}
+	share := (ceiling - snap.CommittedNanoUSD()) / int64(n)
+	if share <= 0 {
+		return set, &Error{Code: ErrBudgetExceeded, Message: fmt.Sprintf("budget ceiling (%d nano-USD) leaves nothing for %d reviewer(s)", ceiling, n)}
+	}
+	dir, err := os.MkdirTemp("", "manvi-pr-review-share-*")
+	if err != nil {
+		return set, &Error{Code: ErrInternal, Message: fmt.Sprintf("create reviewer budget dir: %v", err)}
+	}
+	set.cleanup = func() { _ = os.RemoveAll(dir) }
+	for i := range set.providers {
+		own, openErr := budget.Open(ctx, filepath.Join(dir, fmt.Sprintf("reviewer-%d.json", i)), share)
+		if openErr != nil {
+			set.cleanup()
+			return set, &Error{Code: ErrInternal, Message: fmt.Sprintf("open reviewer %d budget share: %v", i+1, openErr)}
+		}
+		set.providers[i] = &redact.Provider{
+			Inner: &budget.Provider{
+				Inner:      metered.Inner,
+				Authorizer: budget.Stack(metered.Authority(), own),
+				TaskID:     metered.TaskID,
+			},
+			DCRedact:         egress.DCRedact,
+			Credentials:      egress.Credentials,
+			RearmCredentials: egress.RearmCredentials,
+		}
+	}
+	return set, nil
 }
 
 func firstUserMessageText(msg llm.Message) string {

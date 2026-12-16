@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json/jsontext"
 	json "encoding/json/v2"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -18,6 +19,7 @@ import (
 	dcredact "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/llm/bedrock"
 	sesslog "github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
@@ -370,5 +372,124 @@ func TestPRReviewRequiresEgressConsentForNonLocalProviders(t *testing.T) {
 	})
 	if rpcErr != nil || !res.OK {
 		t.Fatalf("expected success with egress_consent.approved=true, got res.OK=%v err=%+v", res.OK, rpcErr)
+	}
+}
+
+// varyingPRReviewGrepClient answers every search with a different line of
+// about 15 KB, so each step's tool result is new to the reviewer.
+type varyingPRReviewGrepClient struct{}
+
+func (varyingPRReviewGrepClient) Search(_ context.Context, req dcgrep.Request) (*dcgrep.Result, error) {
+	return &dcgrep.Result{OK: true, Matches: []dcgrep.Match{{Path: "big.go", LineNumber: 1, Line: req.Pattern + " " + strings.Repeat("x", 15<<10)}}}, nil
+}
+
+// A reviewer whose every step calls a tool resends a history that grows by a
+// tool result each time, so six steps cost more than six times its first
+// request: the max-steps sizing alone let it spend what the other reviewer
+// left. Each reviewer now spends from its own share of the ceiling, and
+// every step it takes is admitted against that share.
+func TestPRReviewSixStepReviewerCannotExceedItsShare(t *testing.T) {
+	root, base, head := linearRepo(t, "package main\n\n// A returns two.\nfunc A() int { return 2 }\n")
+	prices, ok := bedrock.New(bedrock.Config{Region: "us-east-1"}, nil).PriceOf(bedrock.DefaultModel)
+	if !ok {
+		t.Fatalf("no price table for %s", bedrock.DefaultModel)
+	}
+	var (
+		mu         sync.Mutex
+		loopSpend  int64
+		loopCalls  int
+		chargeErrs []error
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(io.LimitReader(r.Body, 16<<20))
+		var payload struct {
+			InferenceConfig struct {
+				MaxTokens int `json:"maxTokens"`
+			} `json:"inferenceConfig"`
+		}
+		_ = json.Unmarshal(raw, &payload)
+		// Every looping call reports as much usage as its reservation could
+		// cover: its whole body as input and its whole allowance as output.
+		looping := strings.Contains(string(raw), "PERSONA-LOOP")
+		usage := llm.Usage{InputTokens: len(raw), OutputTokens: 40, ServiceTier: llm.ServiceTierFlex}
+		if looping {
+			usage.OutputTokens = payload.InferenceConfig.MaxTokens
+		}
+		var call int
+		if looping {
+			cost, err := prices.Charge(usage)
+			mu.Lock()
+			loopCalls++
+			call = loopCalls
+			loopSpend += cost
+			if err != nil {
+				chargeErrs = append(chargeErrs, err)
+			}
+			mu.Unlock()
+		}
+		meta := []byte(fmt.Sprintf(`{"usage":{"inputTokens":%d,"outputTokens":%d},"serviceTier":{"type":"flex"}}`, usage.InputTokens, usage.OutputTokens))
+		w.Header().Set("Content-Type", "application/vnd.amazon.eventstream")
+		var frames [][]byte
+		if looping {
+			frames = [][]byte{
+				encodeConverseFrame(t, "messageStart", []byte(`{"role":"assistant"}`)),
+				// A different search each step, so no repeated-call guard ends the loop early.
+				encodeConverseFrame(t, "contentBlockStart", []byte(fmt.Sprintf(`{"contentBlockIndex":0,"start":{"toolUse":{"toolUseId":"call-grep-%d","name":"review_grep"}}}`, call))),
+				encodeConverseFrame(t, "contentBlockDelta", []byte(fmt.Sprintf(`{"contentBlockIndex":0,"delta":{"toolUse":{"input":"{\"pattern\":\"x%d\"}"}}}`, call))),
+				encodeConverseFrame(t, "contentBlockStop", []byte(`{"contentBlockIndex":0}`)),
+				encodeConverseFrame(t, "messageStop", []byte(`{"stopReason":"tool_use"}`)),
+				encodeConverseFrame(t, "metadata", meta),
+			}
+		} else {
+			textDelta, _ := json.Marshal(map[string]any{"contentBlockIndex": 0, "delta": map[string]any{"text": `{"summary":"ok","findings":[]}`}})
+			frames = [][]byte{
+				encodeConverseFrame(t, "messageStart", []byte(`{"role":"assistant"}`)),
+				encodeConverseFrame(t, "contentBlockDelta", textDelta),
+				encodeConverseFrame(t, "messageStop", []byte(`{"stopReason":"end_turn"}`)),
+				encodeConverseFrame(t, "metadata", meta),
+			}
+		}
+		for _, f := range frames {
+			_, _ = w.Write(f)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	// Each grep answer adds about 15 KB to the looping reviewer's history.
+	bigGrep := varyingPRReviewGrepClient{}
+	mod := &PRReviewModule{
+		Deps: PRReviewDeps{
+			NewBedrock:            func() llm.Provider { return fakeBedrockProvider(srv) },
+			AllowBuiltinRedaction: true,
+			GrepClient:            func(string) PRReviewGrepClient { return bigGrep },
+			MaxReviewerSteps:      6,
+		},
+		noGateRigor: true,
+	}
+	// Each reviewer's share covers six requests of up to 20 KB at the least
+	// output allowance, which is what the max-steps sizing asks of the first.
+	share := 6 * reserveFor(t, 20<<10)
+	_, _ = mod.RunPRReview(context.Background(), PRReviewParams{
+		CheckoutPath: root,
+		BaseSHA:      base,
+		HeadSHA:      head,
+		Personas: []PRReviewPersona{
+			{ID: "loop", Persona: "loop", SystemPrompt: "PERSONA-LOOP reviewer: return JSON findings."},
+			{ID: "done", Persona: "done", SystemPrompt: "PERSONA-DONE reviewer: return JSON findings."},
+		},
+		BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 2 * share},
+		EgressConsent:  &PRReviewEgressConsent{Approved: true},
+	})
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(chargeErrs) > 0 {
+		t.Fatalf("pricing the looping reviewer's calls: %v", chargeErrs)
+	}
+	if loopCalls == 0 {
+		t.Fatal("the looping reviewer never reached the provider")
+	}
+	if loopSpend > share {
+		t.Fatalf("the looping reviewer spent %d nano-USD over %d calls, past its share of %d", loopSpend, loopCalls, share)
 	}
 }
