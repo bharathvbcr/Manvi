@@ -468,28 +468,7 @@ func (s *stream) Response() (llm.Response, error) {
 		msg.Content = append(msg.Content, llm.ReasoningBlock{Text: s.reasoning.String()})
 	}
 
-	var visibleText = s.text.String()
-	var fallbackCalls []llm.ToolCallBlock
 	effectiveStop := s.effectiveStopReason()
-
-	// If no wire tool calls were accumulated, inspect the visible text for
-	// fallback tool calls — but only for a server declared not to parse them.
-	// A server that does parse them (every hosted provider) never leaves a call
-	// in the text, so anything in the text that looks like one is the model
-	// quoting an example, and running it would execute prose.
-	if s.textFallback && len(s.tools) > 0 && !s.assembler.hasCalls() && visibleText != "" {
-		cleaned, extracted, fbMalformed, format := extractFallbackToolCallsWithIDs(visibleText, s.tools, s.idGen, effectiveStop)
-		if len(extracted) > 0 || len(fbMalformed) > 0 {
-			visibleText = cleaned
-			fallbackCalls = extracted
-			s.fallbackFormat = format
-			s.malformed = append(s.malformed, fbMalformed...)
-		}
-	}
-
-	if visibleText != "" {
-		msg.Content = append(msg.Content, llm.TextBlock{Text: visibleText})
-	}
 
 	// A call whose arguments did not survive the stream is reported as a
 	// malformed call rather than as a failed request.
@@ -541,6 +520,7 @@ func (s *stream) Response() (llm.Response, error) {
 		})
 	}
 	duplicateIDsRefused := llm.RefuseDuplicateIDs(ids, settlements)
+	var wireCalls []llm.ToolCallBlock
 	validWireCalls := 0
 	for i, acc := range accs {
 		settled := settlements[i]
@@ -561,9 +541,35 @@ func (s *stream) Response() (llm.Response, error) {
 			continue
 		}
 		validWireCalls++
-		msg.Content = append(msg.Content, llm.ToolCallBlock{
+		wireCalls = append(wireCalls, llm.ToolCallBlock{
 			ID: llm.CallID(acc.id), Name: acc.name, Arguments: settled.Arguments,
 		})
+	}
+
+	visibleText := s.text.String()
+	var fallbackCalls []llm.ToolCallBlock
+
+	// If wire settlement produced zero valid tool calls, inspect the visible
+	// text for fallback tool calls — but only for a server declared not to
+	// parse them. A server that does parse them (every hosted provider) never
+	// leaves a call in the text, so anything in the text that looks like one is
+	// the model quoting an example, and running it would execute prose.
+	if s.textFallback && len(s.tools) > 0 && validWireCalls == 0 && visibleText != "" {
+		cleaned, extracted, fbMalformed, format := extractFallbackToolCallsWithIDs(visibleText, s.tools, s.idGen, effectiveStop)
+		if len(extracted) > 0 || len(fbMalformed) > 0 {
+			visibleText = cleaned
+			fallbackCalls = extracted
+			s.fallbackFormat = format
+			s.malformed = append(s.malformed, fbMalformed...)
+		}
+	}
+
+	if visibleText != "" {
+		msg.Content = append(msg.Content, llm.TextBlock{Text: visibleText})
+	}
+
+	for _, wc := range wireCalls {
+		msg.Content = append(msg.Content, wc)
 	}
 
 	for _, fb := range fallbackCalls {

@@ -66,6 +66,81 @@ func TestQwenNestedXMLToolCallIsRecovered(t *testing.T) {
 	}
 }
 
+func TestQwenXMLParameterPreservesIntentionalEdgeNewlines(t *testing.T) {
+	schema := []llm.ToolSchema{{
+		Name:        "devcouncil_write_file",
+		InputSchema: []byte(`{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}}}`),
+	}}
+
+	cases := []struct {
+		name        string
+		rawContent  string
+		wantContent string
+	}{
+		{
+			name:        "single framing newline on each edge",
+			rawContent:  "\npackage main\n",
+			wantContent: "package main",
+		},
+		{
+			name:        "intentional trailing newline preserved",
+			rawContent:  "\npackage main\n\n",
+			wantContent: "package main\n",
+		},
+		{
+			name:        "intentional leading blank line preserved",
+			rawContent:  "\n\npackage main\n",
+			wantContent: "\npackage main",
+		},
+		{
+			name:        "leading blank line and trailing newline both preserved",
+			rawContent:  "\n\nline1\nline2\n\n",
+			wantContent: "\nline1\nline2\n",
+		},
+		{
+			name:        "multiple leading and trailing newlines preserved beyond framing",
+			rawContent:  "\n\n\nbody\n\n\n",
+			wantContent: "\n\nbody\n\n",
+		},
+		{
+			name:        "CRLF framing strips one CRLF per edge",
+			rawContent:  "\r\n\r\nline1\r\n\r\n",
+			wantContent: "\r\nline1\r\n",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := "<tool_call>\n<function=devcouncil_write_file>\n<parameter=path>\na.go\n</parameter>\n<parameter=content>" +
+				tc.rawContent +
+				"</parameter>\n</function>\n</tool_call>"
+			_, calls, malformed, format := extractFallbackToolCalls(payload, schema)
+			if len(malformed) != 0 {
+				t.Fatalf("unexpected malformed calls: %+v", malformed)
+			}
+			if len(calls) != 1 {
+				t.Fatalf("expected 1 call, got %d", len(calls))
+			}
+			if format != FallbackQwenXML {
+				t.Fatalf("format = %q, want %q", format, FallbackQwenXML)
+			}
+			var args struct {
+				Path    string `json:"path"`
+				Content string `json:"content"`
+			}
+			if err := json.Unmarshal(calls[0].Arguments, &args); err != nil {
+				t.Fatalf("unmarshal args: %v (%s)", err, calls[0].Arguments)
+			}
+			if args.Path != "a.go" {
+				t.Errorf("path = %q, want %q", args.Path, "a.go")
+			}
+			if args.Content != tc.wantContent {
+				t.Errorf("content = %q, want %q", args.Content, tc.wantContent)
+			}
+		})
+	}
+}
+
 func TestXMLParameterValuesKeepTheirTypeWhenAmbiguous(t *testing.T) {
 	payload := `<tool_call>
 <function=devcouncil_write_file>
