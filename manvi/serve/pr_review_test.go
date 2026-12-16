@@ -794,7 +794,7 @@ func TestPRReviewAutoFixFailsClosedWithoutVerifier(t *testing.T) {
 
 	// 1. Direct unit check on verifyAutoFixWorktree.
 	mod := &PRReviewModule{}
-	summary, err := mod.verifyAutoFixWorktree(context.Background(), repoDir, []string{"a.go"})
+	summary, err := mod.verifyAutoFixWorktree(context.Background(), repoDir, []string{"a.go"}, nil)
 	if err == nil {
 		t.Fatalf("expected non-nil error when dcverify is unconfigured, got nil (summary=%q)", summary)
 	}

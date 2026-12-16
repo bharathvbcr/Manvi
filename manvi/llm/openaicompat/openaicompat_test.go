@@ -1181,7 +1181,9 @@ func (p textOnlyToolCompatProvider) Capability(model string) (llm.Capability, bo
 	return llm.Capability{Provider: p.Name(), Model: model, SupportsTools: true}, true
 }
 
-func (textOnlyToolCompatProvider) RequiresTextOnlyToolHistory(string) bool { return true }
+func (textOnlyToolCompatProvider) RequiresTextOnlyToolHistory(context.Context, string) bool {
+	return true
+}
 
 func TestOpenAICompatToolModeTextFallbackMultiTurnEmitsNoNativeToolFields(t *testing.T) {
 	adapter := New(Options{

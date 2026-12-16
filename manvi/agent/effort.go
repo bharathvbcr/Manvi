@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"fmt"
 	"slices"
 	"strings"
@@ -152,11 +153,11 @@ func PlanTierEffort(capability llm.Capability, base, ceiling string) (EffortPlan
 // getting it has no way to tell that from a turn that never needed it. The
 // capability is only consulted when a ceiling was actually asked for, so a
 // provider that cannot describe its model still runs exactly as it did before.
-func planEffort(cfg Config) (EffortPlan, error) {
+func planEffort(ctx context.Context, cfg Config) (EffortPlan, error) {
 	if cfg.EffortCeiling == "" {
 		return PlanEffort(llm.Capability{}, cfg.Effort, "")
 	}
-	capability, ok := cfg.Provider.Capability(cfg.Model)
+	capability, ok := llm.CapabilityFor(ctx, cfg.Provider, cfg.Model)
 	if !ok {
 		return EffortPlan{}, fmt.Errorf(
 			"agent: %s cannot describe model %q, so the effort ceiling %q cannot be checked against "+

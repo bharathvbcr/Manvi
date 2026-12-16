@@ -1160,7 +1160,7 @@ func resolveDCVerifyBin(flagVal string) string {
 // so hidden-test grading ignores it.
 func initSandboxGitRepo(ctx context.Context, sandboxDir string) error {
 	run := func(args ...string) error {
-		cmd := exec.CommandContext(ctx, "git", args...) //nolint:gosec // fixed git subcommands on episode sandbox
+		cmd := exec.CommandContext(ctx, "git", gitHardened(args)...) //nolint:gosec // fixed git subcommands on episode sandbox
 		cmd.Dir = sandboxDir
 		cmd.Env = childenv.Git(
 			"GIT_TERMINAL_PROMPT=0",

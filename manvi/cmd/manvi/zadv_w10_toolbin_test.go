@@ -189,6 +189,7 @@ func TestAdvToolResolverSweepRatchet(t *testing.T) {
 		"devcouncil/pr_tools.go":          "LookPath of MANVI_WAYLODE_WORKTREE_BINARY or waylode-worktree; the result must be absolute before exec, so cmd.Dir (the agent-writable root) cannot redirect it",
 		"serve/pr.go":                     "same resolution and absolute-path requirement as devcouncil/pr_tools.go, for the pr.* serve operations",
 		"serve/verify_checks.go":          "LookPath of the configured VerifierBinary",
+		"serve/pr_review_verify.go":       "LookPath of a PR review required check's or affected-test runner's bare argv[0]; the result is made absolute, symlinks are resolved, and it is refused unless it is an executable regular file outside the reviewed checkout (E_BAD_REQUEST for a required check); it runs only when the host opted in, inside OS containment with network denied",
 		"anthropicaccount/cli.go":         "lookPath injection for exec, the one implementation behind manvi account and cmd/anthropic-account",
 		"internal/contract/env.go":        "comment",
 		"sandbox/netns_bridge.go":         "python3 for the in-namespace forwarder: the fixed absolute /usr/bin/python3 is preferred and LookPath is only the fallback when it is absent",

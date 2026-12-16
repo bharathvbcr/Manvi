@@ -23,12 +23,14 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/codingagent"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/gussetcheck"
+	"github.com/bharathvbcr/Manvi/manvi/internal/clidocs"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
 	"github.com/bharathvbcr/Manvi/manvi/llm/bedrock"
 	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
+	"github.com/bharathvbcr/Manvi/manvi/session"
 )
 
 const serveUsage = `manvi serve — expose the harness's planes to a host process over stdio
@@ -141,7 +143,7 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 		case "-h", "--help", "help":
 			_, _ = fmt.Fprint(out, serveUsage)
 			return nil
-		case "--posture":
+		case clidocs.ServeFlagPosture.Flag():
 			if i+1 >= len(args) {
 				return fmt.Errorf("--posture needs a value (host or devcouncil)")
 			}
@@ -154,7 +156,7 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 			default:
 				return fmt.Errorf("unknown posture %q (want host or devcouncil)", args[i])
 			}
-		case "--workbench-db":
+		case clidocs.ServeFlagWorkbenchDB.Flag():
 			if workbenchDB != "" {
 				return fmt.Errorf("--workbench-db must be supplied only once")
 			}
@@ -166,9 +168,9 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 				return fmt.Errorf("--workbench-db needs an absolute profile database path")
 			}
 			workbenchDB = filepath.Clean(args[i])
-		case "--legacy-workbench-crud":
+		case clidocs.ServeFlagLegacyWorkbenchCRUD.Flag():
 			legacyWorkbenchCRUD = true
-		case "--memguard-socket":
+		case clidocs.ServeFlagMemguardSocket.Flag():
 			if i+1 >= len(args) {
 				return fmt.Errorf("--memguard-socket needs an absolute unix socket path")
 			}
@@ -289,22 +291,26 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 	if err != nil {
 		return err
 	}
+	prReviewMod := &serve.PRReviewModule{
+		Deps: serve.PRReviewDeps{
+			NewProvider:           prReviewProviderFactory(reg, prReviewScrubber),
+			VerifierBinary:        toolBinary("MANVI_VERIFY_BINARY", "dcverify"),
+			RedactBinary:          redactBin,
+			RequireRedactBinary:   requireRedactBinary,
+			AllowBuiltinRedaction: allowBuiltinRedaction,
+			GrepBinary:            toolBinary("MANVI_GREP_BINARY", "dcgrep"),
+			CredentialsScrubber:   prReviewScrubber,
+			RearmCredentials:      func() { armScrubber(prReviewScrubber, nil) },
+			Devmap:                forRoot,
+			NewSessionLog:         newSessionLog,
+			SessionStore:          session.NewStore(reviewSessionsDir()),
+			SigningKeyID:          prReviewKeyID,
+			SigningKey:            prReviewPrivKey,
+		},
+	}
 	modules := []serve.Module{
 		serve.HarnessModule{Resolver: resolver},
-		&serve.PRReviewModule{
-			Deps: serve.PRReviewDeps{
-				NewProvider:           prReviewProviderFactory(reg, prReviewScrubber),
-				VerifierBinary:        toolBinary("MANVI_VERIFY_BINARY", "dcverify"),
-				RedactBinary:          redactBin,
-				RequireRedactBinary:   requireRedactBinary,
-				AllowBuiltinRedaction: allowBuiltinRedaction,
-				CredentialsScrubber:   prReviewScrubber,
-				RearmCredentials:      func() { armScrubber(prReviewScrubber, nil) },
-				Devmap:                forRoot,
-				SigningKeyID:          prReviewKeyID,
-				SigningKey:            prReviewPrivKey,
-			},
-		},
+		prReviewMod,
 	}
 	var client *store.Client
 	var runner *serve.EnhancementRunner
@@ -367,6 +373,7 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 	if workbenchDB != "" {
 		client = store.New(toolBinary("MANVI_STORE_BINARY", "dcstore"), workbenchDB)
 		defer client.Close()
+		prReviewMod.Deps.Store = client
 		scrubber := newArmedScrubber(nil)
 		runner, err = serve.NewEnhancementRunner(client, func(ctx context.Context, name, model string) (llm.Provider, error) {
 			if err := ctx.Err(); err != nil {
@@ -541,7 +548,7 @@ func takeSocketFlags(args []string) (listenPath, attachPath string, idle time.Du
 		}
 		var value string
 		switch arg {
-		case "--listen", "--attach", "--idle-exit":
+		case clidocs.ServeFlagListen.Flag(), clidocs.ServeFlagAttach.Flag(), clidocs.ServeFlagIdleExit.Flag():
 			if i+1 < len(args) {
 				value = args[i+1]
 			}
@@ -550,7 +557,7 @@ func takeSocketFlags(args []string) (listenPath, attachPath string, idle time.Du
 			continue
 		}
 		skip = true
-		if arg == "--listen" {
+		if arg == clidocs.ServeFlagListen.Flag() {
 			if listenPath != "" {
 				return "", "", 0, nil, fmt.Errorf("--listen must be supplied only once")
 			}
@@ -560,7 +567,7 @@ func takeSocketFlags(args []string) (listenPath, attachPath string, idle time.Du
 			listenPath = filepath.Clean(value)
 			continue
 		}
-		if arg == "--attach" {
+		if arg == clidocs.ServeFlagAttach.Flag() {
 			if attachPath != "" {
 				return "", "", 0, nil, fmt.Errorf("--attach must be supplied only once")
 			}

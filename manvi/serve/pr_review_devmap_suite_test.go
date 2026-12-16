@@ -427,7 +427,7 @@ func TestVerifyAutoFixWorktreeUsesDevMapPreview(t *testing.T) {
 
 	// 1. Clean preview passes.
 	clean := `{"file_path":"a.go","parse_status":"Clean","delta_available":true,"file_is_indexed":true,"compared_against":"disk","symbols":[],"broken_callers":{"items":[],"hidden":0,"truncated":false,"source_freshness":{"fresh":true}}}`
-	summary, err := makeMod(clean).verifyAutoFixWorktree(context.Background(), wtDir, []string{"a.go"})
+	summary, err := makeMod(clean).verifyAutoFixWorktree(context.Background(), wtDir, []string{"a.go"}, nil)
 	if err != nil {
 		t.Fatalf("expected clean preview to pass, got err=%v summary=%q", err, summary)
 	}
@@ -437,14 +437,14 @@ func TestVerifyAutoFixWorktreeUsesDevMapPreview(t *testing.T) {
 
 	// 2. Broken call edge rejects patch.
 	broken := `{"file_path":"a.go","parse_status":"Clean","delta_available":true,"file_is_indexed":true,"compared_against":"disk","symbols":[],"broken_callers":{"items":[{"target_symbol":"a.go::Foo","caller_file":"b.go","caller_symbol":"b.go::Bar","confidence":0.95}],"hidden":0,"truncated":false}}`
-	summary, err = makeMod(broken).verifyAutoFixWorktree(context.Background(), wtDir, []string{"a.go"})
+	summary, err = makeMod(broken).verifyAutoFixWorktree(context.Background(), wtDir, []string{"a.go"}, nil)
 	if err == nil || !strings.Contains(err.Error(), "broken call edge") || !strings.Contains(summary, "devmap_preview:broken_callers=1") {
 		t.Fatalf("expected broken caller rejection, got err=%v summary=%q", err, summary)
 	}
 
 	// 3. Unavailable delta rejects patch.
 	unavail := `{"file_path":"a.go","parse_status":"Failed","delta_available":false,"file_is_indexed":true,"compared_against":"disk","symbols":[],"broken_callers":{"items":[],"hidden":0,"truncated":false}}`
-	summary, err = makeMod(unavail).verifyAutoFixWorktree(context.Background(), wtDir, []string{"a.go"})
+	summary, err = makeMod(unavail).verifyAutoFixWorktree(context.Background(), wtDir, []string{"a.go"}, nil)
 	if err == nil || !strings.Contains(err.Error(), "delta unavailable") || !strings.Contains(summary, "devmap_preview:delta_unavailable") {
 		t.Fatalf("expected delta unavailable rejection, got err=%v summary=%q", err, summary)
 	}
@@ -455,27 +455,27 @@ func TestVerifyAutoFixWorktreeUsesDevMapPreview(t *testing.T) {
 			return &fakeAutoFixChecker{verdict: devcouncil.VerdictPassed}, nil
 		},
 	}}
-	summary, err = noDevmapMod.verifyAutoFixWorktree(context.Background(), wtDir, []string{"a.go"})
+	summary, err = noDevmapMod.verifyAutoFixWorktree(context.Background(), wtDir, []string{"a.go"}, nil)
 	if err != nil || !strings.Contains(summary, "devmap_preview:not_run") {
 		t.Fatalf("expected devmap_preview:not_run when Devmap is nil, got err=%v summary=%q", err, summary)
 	}
 
 	// 5. Empty changed file reports devmap_preview:not_run instead of passed or nothing.
-	summary, err = makeMod(clean).verifyAutoFixWorktree(context.Background(), wtDir, []string{"a.go", "empty.go"})
+	summary, err = makeMod(clean).verifyAutoFixWorktree(context.Background(), wtDir, []string{"a.go", "empty.go"}, nil)
 	if err != nil || !strings.Contains(summary, "devmap_preview:not_run") || strings.Contains(summary, "devmap_preview:passed") {
 		t.Fatalf("expected devmap_preview:not_run when a changed file is empty, got err=%v summary=%q", err, summary)
 	}
 
 	// 6. Unverified / stale source_freshness rejects patch with devmap_preview:not_run.
 	staleFresh := `{"file_path":"a.go","parse_status":"Clean","delta_available":true,"file_is_indexed":true,"compared_against":"disk","symbols":[],"broken_callers":{"items":[],"hidden":0,"truncated":false,"source_freshness":{"fresh":false,"reason":"index trails working tree"}}}`
-	summary, err = makeMod(staleFresh).verifyAutoFixWorktree(context.Background(), wtDir, []string{"a.go"})
+	summary, err = makeMod(staleFresh).verifyAutoFixWorktree(context.Background(), wtDir, []string{"a.go"}, nil)
 	if err == nil || !strings.Contains(summary, "devmap_preview:not_run") {
 		t.Fatalf("expected stale source_freshness rejection with not_run, got err=%v summary=%q", err, summary)
 	}
 
 	// 7. Mismatched blast snapshot rejects patch with devmap_preview:not_run.
 	wrongSnap := &mapclient.Status{DBPath: "/other/devmap.sqlite", GenerationID: 99}
-	summary, err = makeMod(clean).verifyAutoFixWorktreeWithDevmap(context.Background(), wtDir, wtDir, []string{"a.go"}, wrongSnap)
+	summary, err = makeMod(clean).verifyAutoFixWorktreeWithDevmap(context.Background(), wtDir, wtDir, []string{"a.go"}, nil, wrongSnap)
 	if err == nil || !strings.Contains(summary, "devmap_preview:not_run") {
 		t.Fatalf("expected snapshot mismatch rejection with not_run, got err=%v summary=%q", err, summary)
 	}

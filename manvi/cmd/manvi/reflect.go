@@ -16,6 +16,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/agents"
 	"github.com/bharathvbcr/Manvi/manvi/artifacts"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
+	"github.com/bharathvbcr/Manvi/manvi/internal/clidocs"
 	"github.com/bharathvbcr/Manvi/manvi/lessons"
 	"github.com/bharathvbcr/Manvi/manvi/prompt"
 	"github.com/bharathvbcr/Manvi/manvi/session"
@@ -86,11 +87,11 @@ func parseReflectArgs(args []string) (opts reflectOptions, help bool, err error)
 		switch arg {
 		case "-h", "--help":
 			return reflectOptions{}, true, nil
-		case "--session":
+		case clidocs.ReflectFlagSession.Flag():
 			opts.session, err = next()
-		case "--library":
+		case clidocs.ReflectFlagLibrary.Flag():
 			opts.library, err = next()
-		case "--timeout":
+		case clidocs.ReflectFlagTimeout.Flag():
 			var raw string
 			if raw, err = next(); err == nil {
 				d, convErr := time.ParseDuration(raw)
