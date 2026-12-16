@@ -485,7 +485,7 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		"dcverify_gate":         cfg.DCVerifyGate,
 		"post_turn_max_bounces": effectiveMaxBounces,
 	}
-	strictToolDecoding := cfg.StrictToolDecoding || (providerName == local.Name && local.ConstrainedToolsEnabled())
+	strictToolDecoding := appliedStrictToolDecoding(cfg, providerName, resolvedLocal.Runtime)
 	protocol := buildProtocol(ctx, cfg, reg, providerName, maxSteps, allowUncontained, strictToolDecoding, extProv)
 	protocol["schedule_mode"] = scheduleMode
 	protocol["schedule_seed"] = cfg.ScheduleSeed
@@ -1209,6 +1209,34 @@ func initSandboxGitRepo(ctx context.Context, sandboxDir string) error {
 // which is exactly the mislabelled baseline compare.py would then pool as
 // comparable. An injected provider (ProviderOverride, the replay fixtures) is
 // exempt: it answers from a script and records what it was configured with.
+// appliedStrictToolDecoding is the strict_tool_decoding stamp: whether the
+// local adapter will constrain tool calls for this cell, not whether it was
+// asked to. --strict-tool-decoding and MANVI_EXP_LOCAL_CONSTRAINED_TOOLS only
+// opt in; the adapter attaches a grammar on llama.cpp alone and sends every
+// other runtime's requests unconstrained, so a cell stamped from the opt-in
+// would claim a treatment it never received and refuse to pool with the
+// identical baseline it really is. A refused opt-in is reported in notes.
+func appliedStrictToolDecoding(cfg RunnerConfig, providerName string, rt local.Runtime) bool {
+	if providerName != local.Name {
+		return false
+	}
+	requested := cfg.StrictToolDecoding || local.ConstrainedToolsEnabled()
+	if !requested {
+		return false
+	}
+	if local.ConstrainedToolsApplyOn(rt) {
+		return true
+	}
+	if cfg.Notes != nil {
+		runtimeLabel := string(rt)
+		if runtimeLabel == "" {
+			runtimeLabel = "unidentified"
+		}
+		_, _ = fmt.Fprintf(cfg.Notes, "[manvibench] constrained tool decoding was requested but the local adapter does not apply it on runtime %q; stamping strict_tool_decoding=false\n", runtimeLabel)
+	}
+	return false
+}
+
 func refuseUnappliedProtocolFlags(cfg RunnerConfig, providerName string) error {
 	if cfg.ProviderOverride != nil || strings.TrimSpace(cfg.ReplayDir) != "" {
 		return nil

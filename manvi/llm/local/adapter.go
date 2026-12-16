@@ -298,7 +298,7 @@ func (a *Adapter) usesTextToolFallback(ctx context.Context, model string) bool {
 		if dims.Source == SourceLlamaCPP {
 			return true
 		}
-		if rt, _, _, ok := a.cachedRuntime(); ok && rt == RuntimeLlamaCPP {
+		if rt, _, _, ok := a.cachedRuntime(); ok && ConstrainedToolsApplyOn(rt) {
 			return true
 		}
 	}

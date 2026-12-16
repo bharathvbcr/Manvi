@@ -101,10 +101,9 @@ func TestStrictToolDecodingFlagAndEnvVarBlockPooling(t *testing.T) {
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/api/ps":
-			_, _ = w.Write([]byte(`{"models":[]}`))
-		case "/api/version":
-			_, _ = w.Write([]byte(`{"version":"0.6.5-test"}`))
+		case "/props":
+			// llama.cpp: the one runtime the adapter constrains tool calls on.
+			_, _ = w.Write([]byte(`{"default_generation_settings":{"n_ctx":8192}}`))
 		case "/v1/models":
 			_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"local-strict-model","object":"model"}]}`))
 		case "/v1/chat/completions":
@@ -188,6 +187,90 @@ func TestStrictToolDecodingFlagAndEnvVarBlockPooling(t *testing.T) {
 	cmd.Env = append(os.Environ(), "MH_RESULTS="+resultsDir)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("compare.py refused to pool two matching constrained cells:\n%s\nerr: %v", string(out), err)
+	}
+}
+
+// TestStrictToolDecodingStampsWhatTheAdapterApplied runs --strict-tool-decoding
+// against an Ollama server, where the local adapter sends no grammar. The cell
+// is a baseline in fact, so it must be stamped as one.
+func TestStrictToolDecodingStampsWhatTheAdapterApplied(t *testing.T) {
+	benchRoot := repoBenchRoot(t)
+	tmp := t.TempDir()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/ps":
+			_, _ = w.Write([]byte(`{"models":[]}`))
+		case "/api/version":
+			_, _ = w.Write([]byte(`{"version":"0.6.5-test"}`))
+		case "/v1/models":
+			_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"local-strict-model","object":"model"}]}`))
+		case "/v1/chat/completions":
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"id\":\"1\",\"object\":\"chat.completion.chunk\",\"model\":\"local-strict-model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Done.\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	t.Setenv(local.ConstrainedToolsEnvVar, "")
+	var notes bytes.Buffer
+	res, err := Run(context.Background(), RunnerConfig{
+		BenchRoot:          benchRoot,
+		ResultsDir:         filepath.Join(tmp, "results"),
+		WorkDir:            filepath.Join(tmp, "work"),
+		Provider:           local.Name,
+		Model:              "local-strict-model",
+		ConfigName:         "manvi",
+		Tag:                "strict-on-ollama",
+		Tasks:              []string{"intervals"},
+		Repeat:             1,
+		MaxSteps:           2,
+		Timeout:            time.Minute,
+		BaseURL:            srv.URL + "/v1",
+		StrictToolDecoding: true,
+		AllowUncontained:   !hasLiveOSBackend(),
+		Out:                &bytes.Buffer{},
+		Notes:              &notes,
+	})
+	if err != nil {
+		t.Fatalf("Run: %v\nnotes:\n%s", err, notes.String())
+	}
+	proto, _ := res.Summary["protocol"].(map[string]any)
+	if proto["local_runtime"] != string(local.RuntimeOllama) {
+		t.Fatalf("local_runtime = %#v, want %q", proto["local_runtime"], local.RuntimeOllama)
+	}
+	if proto["strict_tool_decoding"] != false {
+		t.Fatalf("strict_tool_decoding = %#v on Ollama, want false: the adapter sends no grammar there", proto["strict_tool_decoding"])
+	}
+	if !strings.Contains(notes.String(), "stamping strict_tool_decoding=false") {
+		t.Fatalf("notes do not report the unapplied opt-in:\n%s", notes.String())
+	}
+}
+
+func TestAppliedStrictToolDecoding(t *testing.T) {
+	t.Setenv(local.ConstrainedToolsEnvVar, "")
+	cases := []struct {
+		name     string
+		cfg      RunnerConfig
+		provider string
+		rt       local.Runtime
+		want     bool
+	}{
+		{"flag on llama.cpp", RunnerConfig{StrictToolDecoding: true}, local.Name, local.RuntimeLlamaCPP, true},
+		{"flag on vllm", RunnerConfig{StrictToolDecoding: true}, local.Name, local.RuntimeVLLM, false},
+		{"flag on ollama", RunnerConfig{StrictToolDecoding: true}, local.Name, local.RuntimeOllama, false},
+		{"flag with unresolved runtime", RunnerConfig{StrictToolDecoding: true}, local.Name, "", false},
+		{"no opt-in on llama.cpp", RunnerConfig{}, local.Name, local.RuntimeLlamaCPP, false},
+		{"hosted provider", RunnerConfig{StrictToolDecoding: true}, "anthropic", local.RuntimeLlamaCPP, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.cfg.Notes = &bytes.Buffer{}
+			if got := appliedStrictToolDecoding(tc.cfg, tc.provider, tc.rt); got != tc.want {
+				t.Fatalf("appliedStrictToolDecoding = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
 
