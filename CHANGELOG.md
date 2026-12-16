@@ -127,6 +127,7 @@ under **Unreleased** in the same commit as the code.
   - Migration: To get the three legacy tools back in a dynamic profile, activate the group: call `devcouncil_activate_tools` with `nav_legacy`.
   - Migration: Or set `harness.tool_profile=full`, which offers every registered tool, the legacy ones included.
 - [cli] README.md and docs/COMPARISON.md no longer state unmeasured startup, discovery and prefill figures (30 ms discovery, 1.5 s warm vs 120 s cold prefill, sub-millisecond startup). A generated benchmark-status block, rendered by `node scripts/gen-benchmark-docs.mjs` (`npm run gen:benchmark-docs`) and checked in the verify.sh checks leg, says so until a measured manifest is committed under `bench/published/<run_id>/summary.json` (schema `bench/summary.schema.json`, which now requires `provider`). The generator refuses a manifest whose provider is a replay, fixture or scripted stand-in, so synthetic cells cannot render as measured. (#516)
+- [cli] Promoted CLI flag definitions for `use`, `check`, `allow`, `reflect`, `probe`, `serve`, and `acp` into shared `CLIFlagSpec` tables in `manvi/internal/clidocs` consumed by both runtime flag parsers and `cmd/clidocgen` (closing 10 previously omitted flags in `docs/CLI_AND_CONFIGURATION.md`), and removed the duplicate `subcommandHelp`/`wantsHelp` intercept in `manvi/cmd/manvi/main.go` so per-command `-h`/`--help` routes through each command's parser or `clidocs.FormatCommandUsage` (fixing `manvi acp --help` to include `--permission-mode`).
 
 ### Fixed
 
