@@ -17,9 +17,9 @@ func TestCapJSONObjectKeepsCodeBytesUnescaped(t *testing.T) {
 		matches = append(matches, fmt.Sprintf(`{"file":"pkg/f%02d.go","line":%d,"text":"if a && b { v := <-ch; _ = []T{} > nil }"}`, i, i))
 	}
 	text := `{"pattern":"ch","matches":[` + strings.Join(matches, ",") + `]}`
-	out, truncated := capTextToBytes("devcouncil_grep", text, 2048)
+	out, truncated := CapTextToBytes("devcouncil_grep", text, 2048)
 	if !truncated || len(out) > 2048 {
-		t.Fatalf("capTextToBytes truncated=%v len=%d, want a capped answer within 2048 bytes", truncated, len(out))
+		t.Fatalf("CapTextToBytes truncated=%v len=%d, want a capped answer within 2048 bytes", truncated, len(out))
 	}
 	if strings.Contains(out, `\u0026`) || strings.Contains(out, `\u003c`) || strings.Contains(out, `\u003e`) {
 		t.Fatalf("capped JSON HTML-escaped the excerpts:\n%s", out)
@@ -55,9 +55,9 @@ func TestCapJSONObjectKeepsGraphCompletenessFields(t *testing.T) {
 	if len(text) <= capBytes {
 		t.Fatalf("fixture is %d bytes, want it past the %d-byte cap", len(text), capBytes)
 	}
-	out, truncated := capTextToBytes(codeToolNameForCapTest, text, capBytes)
+	out, truncated := CapTextToBytes(codeToolNameForCapTest, text, capBytes)
 	if !truncated || len(out) > capBytes {
-		t.Fatalf("capTextToBytes truncated=%v len=%d, want a capped answer within %d bytes", truncated, len(out), capBytes)
+		t.Fatalf("CapTextToBytes truncated=%v len=%d, want a capped answer within %d bytes", truncated, len(out), capBytes)
 	}
 	var payload map[string]any
 	if err := json.Unmarshal([]byte(out), &payload); err != nil {
