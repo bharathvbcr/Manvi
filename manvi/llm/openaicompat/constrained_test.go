@@ -1,12 +1,18 @@
 package openaicompat
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/llm/transport"
 )
 
 func TestNeutralRequestJSONOmitsLocalConstraintFields(t *testing.T) {
@@ -238,5 +244,182 @@ func TestGrammarNeverAccompaniesWireTools(t *testing.T) {
 	}
 	if text.Grammar != `root ::= "ok"` {
 		t.Errorf("text-fallback grammar = %q, want the request's grammar", text.Grammar)
+	}
+}
+
+// TestGrammarNeverAccompaniesResponseFormat pins that buildRequestWithMode
+// never emits grammar or guided_json on the same wire request as
+// response_format.
+func TestGrammarNeverAccompaniesResponseFormat(t *testing.T) {
+	a := New(Options{
+		Name:                 "local",
+		BaseURL:              "http://127.0.0.1:8080/v1",
+		SendConstrainedTools: true,
+		Validate:             func(llm.Request) error { return nil },
+		Header:               func() (http.Header, error) { return http.Header{}, nil },
+	})
+	req := llm.Request{
+		Model:    "local-model",
+		Messages: []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "hi"}}}},
+		Tools: []llm.ToolSchema{{
+			Name:        "read_file",
+			InputSchema: json.RawMessage(`{"type":"object"}`),
+		}},
+		Grammar:    `root ::= "ok"`,
+		GuidedJSON: json.RawMessage(`{"type":"object"}`),
+		ResponseFormat: &llm.ResponseFormat{
+			Type: "json_schema",
+			JSONSchema: &llm.JSONSchemaSpec{
+				Name:   "reply",
+				Strict: true,
+				Schema: json.RawMessage(`{"type":"object"}`),
+			},
+		},
+	}
+
+	wire, err := a.buildRequestWithMode(req, ToolModeTextFallback)
+	if err != nil {
+		t.Fatalf("buildRequestWithMode: %v", err)
+	}
+	if wire.ResponseFormat == nil {
+		t.Fatal("expected ResponseFormat to be preserved")
+	}
+	if wire.Grammar != "" || len(wire.GuidedJSON) > 0 {
+		t.Fatalf("expected Grammar and GuidedJSON to be omitted alongside ResponseFormat, got grammar=%q guided=%q", wire.Grammar, string(wire.GuidedJSON))
+	}
+}
+
+func TestStreamFallsBackOnceOnHTTP400And422GrammarRejection(t *testing.T) {
+	for _, status := range []int{http.StatusBadRequest, http.StatusUnprocessableEntity} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var mu sync.Mutex
+			var sawGrammar []bool
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				_, hasGrammar := body["grammar"]
+				mu.Lock()
+				sawGrammar = append(sawGrammar, hasGrammar)
+				mu.Unlock()
+				if hasGrammar {
+					http.Error(w, `{"error":"invalid grammar"}`, status)
+					return
+				}
+				writeSSETextResponse(w, "ok without grammar")
+			}))
+			defer srv.Close()
+
+			adapter := New(Options{
+				Name:                 "local",
+				BaseURL:              srv.URL,
+				DefaultMaxTokens:     1024,
+				SendConstrainedTools: true,
+				TextToolFallback:     true,
+				ResolveToolMode:      func(context.Context, llm.Request) ToolMode { return ToolModeTextFallback },
+				Validate:             func(llm.Request) error { return nil },
+				Header:               func() (http.Header, error) { return http.Header{}, nil },
+			})
+
+			stream, err := adapter.Stream(context.Background(), llm.Request{
+				Model:    "local-model",
+				Messages: []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "hi"}}}},
+				Tools:    []llm.ToolSchema{{Name: "read_file", InputSchema: json.RawMessage(`{"type":"object"}`)}},
+				Grammar:  `root ::= "ok"`,
+			})
+			if err != nil {
+				t.Fatalf("Stream failed after grammar fallback: %v", err)
+			}
+			defer func() { _ = stream.Close() }()
+			for {
+				if _, err := stream.Next(); errors.Is(err, io.EOF) {
+					break
+				} else if err != nil {
+					t.Fatalf("stream.Next: %v", err)
+				}
+			}
+			resp, err := stream.Response()
+			if err != nil {
+				t.Fatalf("stream.Response: %v", err)
+			}
+			if resp.Message.Text() != "ok without grammar" {
+				t.Fatalf("text = %q, want %q", resp.Message.Text(), "ok without grammar")
+			}
+			if !strings.Contains(resp.Decoding.ConstrainedToolsSkipped, "grammar") || resp.Decoding.Clean() {
+				t.Fatalf("decoding = %+v, want ConstrainedToolsSkipped reporting grammar fallback", resp.Decoding)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if len(sawGrammar) != 2 || !sawGrammar[0] || sawGrammar[1] {
+				t.Fatalf("expected [true, false] grammar attempts, got %v", sawGrammar)
+			}
+		})
+	}
+}
+
+func TestStreamDoesNotFallbackOnGrammarContextOverflow400(t *testing.T) {
+	var attempts int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		attempts++
+		http.Error(w, `{"error":{"code":"context_length_exceeded","message":"prompt exceeds context window"}}`, http.StatusBadRequest)
+	}))
+	defer srv.Close()
+
+	adapter := New(Options{
+		Name:                 "local",
+		BaseURL:              srv.URL,
+		DefaultMaxTokens:     1024,
+		SendConstrainedTools: true,
+		TextToolFallback:     true,
+		ResolveToolMode:      func(context.Context, llm.Request) ToolMode { return ToolModeTextFallback },
+		Validate:             func(llm.Request) error { return nil },
+		Header:               func() (http.Header, error) { return http.Header{}, nil },
+	})
+	_, err := adapter.Stream(context.Background(), llm.Request{
+		Model:    "local-model",
+		Messages: []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "hi"}}}},
+		Tools:    []llm.ToolSchema{{Name: "read_file", InputSchema: json.RawMessage(`{"type":"object"}`)}},
+		Grammar:  `root ::= "ok"`,
+	})
+	if err == nil {
+		t.Fatal("expected error for context overflow 400")
+	}
+	var te *transport.Error
+	if !errors.As(err, &te) || te.Status != http.StatusBadRequest {
+		t.Fatalf("expected HTTP 400 transport.Error, got %v", err)
+	}
+	if attempts != 1 {
+		t.Fatalf("expected 1 attempt without fallback on context overflow, got %d", attempts)
+	}
+}
+
+func TestStreamGrammarFallbackRetriesAtMostOnce(t *testing.T) {
+	var attempts int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		attempts++
+		http.Error(w, `{"error":"still bad request"}`, http.StatusBadRequest)
+	}))
+	defer srv.Close()
+
+	adapter := New(Options{
+		Name:                 "local",
+		BaseURL:              srv.URL,
+		DefaultMaxTokens:     1024,
+		SendConstrainedTools: true,
+		TextToolFallback:     true,
+		ResolveToolMode:      func(context.Context, llm.Request) ToolMode { return ToolModeTextFallback },
+		Validate:             func(llm.Request) error { return nil },
+		Header:               func() (http.Header, error) { return http.Header{}, nil },
+	})
+	_, err := adapter.Stream(context.Background(), llm.Request{
+		Model:    "local-model",
+		Messages: []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "hi"}}}},
+		Tools:    []llm.ToolSchema{{Name: "read_file", InputSchema: json.RawMessage(`{"type":"object"}`)}},
+		Grammar:  `root ::= "ok"`,
+	})
+	if err == nil {
+		t.Fatal("expected error when retry without grammar also fails")
+	}
+	if attempts != 2 {
+		t.Fatalf("expected 2 attempts (initial + 1 fallback), got %d", attempts)
 	}
 }
