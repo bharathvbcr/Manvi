@@ -420,8 +420,8 @@ var commands = []CommandSpec{
 		DocRows: []CommandDocRow{
 			{
 				Title:       "Pull Request Review",
-				Syntax:      "`manvi review --base SHA [--head SHA] [--checkout PATH] [--json] [--allow-egress]`",
-				Description: "Run the unified read-only Manvi PR review agent over a git commit range using isolated persona sessions, `dc-redact` egress scrubbing, `dcverify` diff+rigor+coverage gates, opt-in OS-contained affected tests and required checks, and optional `dcstore` lease + signed `dc.ReviewRecord` persistence. Strictly read-only on the reviewed checkout (never mutates `.devcouncil` or `.gitignore`). Non-local providers require explicit `egress_consent` via `--allow-egress`. Exits `0` on `no_concerns_found`, `10` on `changes_required`, `11` on `needs_review` / unrun checks, and `1` on invocation or runtime error.",
+				Syntax:      "`manvi review --base SHA [--head SHA] [--checkout PATH] [--json] [--allow-egress CLASS]`",
+				Description: "Run the unified read-only Manvi PR review agent over a git commit range using isolated persona sessions, `dc-redact` egress scrubbing, `dcverify` diff+rigor+coverage gates, opt-in OS-contained affected tests and required checks, and optional `dcstore` lease + signed `dc.ReviewRecord` persistence. Strictly read-only on the reviewed checkout (never mutates `.devcouncil` or `.gitignore`). A non-loopback provider needs consent naming its endpoint class exactly: `--allow-egress aws_bedrock` or `--allow-egress anthropic_api` (or `MANVI_PR_REVIEW_ALLOW_EGRESS`), sent as `work.review.pr`'s `egress_consent`; a loopback provider needs none. Affected tests (`--affected-tests`) and required checks (`--required-check NAME=CMD`) run only when asked for, inside OS containment with network denied, and are reported `not_run` when containment is unavailable. Exits `0` on `no_concerns_found`, `10` on `changes_required`, `11` on `needs_review` / unrun checks, and `1` on invocation or runtime error.",
 			},
 		},
 		Prepare: PrepareNever,

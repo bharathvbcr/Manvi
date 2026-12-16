@@ -47,7 +47,10 @@ Flags:
   --max-spend-nano-usd INT   Spend ceiling in nano-USD (overrides --max-spend-usd)
   --ledger PATH              Budget ledger path (optional)
   --timeout D                Overall review timeout (default: 10m)
-  --allow-egress             Set egress_consent.approved=true for non-local LLM providers
+  --allow-egress CLASS       Consent to send the redacted review to the named endpoint
+                             class: aws_bedrock or anthropic_api. It must be the class
+                             the configured provider uses; a loopback provider needs
+                             no consent (default: $MANVI_PR_REVIEW_ALLOW_EGRESS)
   --json                     Emit serve.PRReviewResult as JSON on stdout
   -h, --help                 Show this help
 
@@ -202,7 +205,7 @@ func reviewCommandWithModule(ctx context.Context, out, notes io.Writer, reg *fla
 		maxSpendNano   int64
 		ledgerPath     string
 		timeout        time.Duration
-		allowEgress    bool
+		allowEgress    string
 		asJSON         bool
 		showHelp       bool
 	)
@@ -225,7 +228,7 @@ func reviewCommandWithModule(ctx context.Context, out, notes io.Writer, reg *fla
 	fs.Int64Var(&maxSpendNano, "max-spend-nano-usd", 0, "max spend in nano-USD")
 	fs.StringVar(&ledgerPath, "ledger", "", "budget ledger path")
 	fs.DurationVar(&timeout, "timeout", 10*time.Minute, "review timeout")
-	fs.BoolVar(&allowEgress, "allow-egress", false, "set egress_consent.approved=true for non-local LLM providers")
+	fs.StringVar(&allowEgress, "allow-egress", "", "consent to send the redacted review to this endpoint class (aws_bedrock or anthropic_api)")
 	fs.BoolVar(&asJSON, "json", false, "emit PRReviewResult as JSON")
 	fs.BoolVar(&showHelp, "help", false, "show help")
 	fs.BoolVar(&showHelp, "h", false, "show help")
@@ -311,9 +314,9 @@ func reviewCommandWithModule(ctx context.Context, out, notes io.Writer, reg *fla
 		rubric = &dc.ReviewRubric{Path: rubricPath, SHA256: rubricSHA}
 	}
 
-	var egressConsent *serve.PRReviewEgressConsent
-	if allowEgress {
-		egressConsent = &serve.PRReviewEgressConsent{Approved: true}
+	egressConsent, err := reviewEgressConsent(allowEgress, os.Getenv("MANVI_PR_REVIEW_ALLOW_EGRESS"))
+	if err != nil {
+		return err
 	}
 
 	if mod == nil {
@@ -371,6 +374,28 @@ func reviewCommandWithModule(ctx context.Context, out, notes io.Writer, reg *fla
 	}
 
 	return reviewExitError(res)
+}
+
+// reviewEgressConsent maps --allow-egress (or, when the flag is not given,
+// MANVI_PR_REVIEW_ALLOW_EGRESS) onto work.review.pr's egress_consent, the one
+// egress-consent check the CLI and manvi serve share. The value names the
+// endpoint class consented to, and serve refuses the review unless it is
+// exactly the class the configured provider's requests go to; a loopback
+// provider needs no consent, so neither is set for one. A bare yes (1, true)
+// names no class and is refused rather than read as consent to any.
+func reviewEgressConsent(flagValue, envValue string) (*serve.PRReviewEgressConsent, error) {
+	value, source := strings.TrimSpace(flagValue), "--allow-egress"
+	if value == "" {
+		value, source = strings.TrimSpace(envValue), "MANVI_PR_REVIEW_ALLOW_EGRESS"
+	}
+	switch value {
+	case "":
+		return nil, nil
+	case serve.PRReviewEndpointAWSBedrock, serve.PRReviewEndpointAnthropicAPI:
+		return &serve.PRReviewEgressConsent{Approved: true, Provider: value}, nil
+	default:
+		return nil, fmt.Errorf("review: %s %q must name the endpoint class consented to: %s or %s", source, value, serve.PRReviewEndpointAWSBedrock, serve.PRReviewEndpointAnthropicAPI)
+	}
 }
 
 func buildCLIReviewModule(reg *flags.Registry, storeDB string, allowVerificationExec bool) (*serve.PRReviewModule, func(), error) {

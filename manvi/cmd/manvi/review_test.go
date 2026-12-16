@@ -76,6 +76,54 @@ func TestReviewCommandRequiresExplicitEgressConsentForNonLocalProvider(t *testin
 	}
 }
 
+// --allow-egress and MANVI_PR_REVIEW_ALLOW_EGRESS name the endpoint class
+// consented to and map onto serve's egress_consent: the CLI used to send
+// approved with no class, which serve read as consent to any provider.
+func TestReviewCommandEgressConsentNamesTheEndpointClassExactly(t *testing.T) {
+	repoDir, base, head := initReviewTestRepo(t)
+	run := func(t *testing.T, env string, extra ...string) error {
+		t.Helper()
+		t.Setenv("MANVI_PR_REVIEW_ALLOW_EGRESS", env)
+		mod := &serve.PRReviewModule{
+			Deps: serve.PRReviewDeps{
+				NewProvider: func(context.Context) (llm.Provider, string, error) {
+					return &fakeReviewCLIProvider{reply: `{"summary":"ok","findings":[]}`}, "fake-model", nil
+				},
+				AllowBuiltinRedaction: true,
+				NewSessionLog:         newSessionLog,
+				SessionStore:          session.NewStore(t.TempDir()),
+			},
+		}
+		var out, notes bytes.Buffer
+		return reviewCommandWithModule(context.Background(), &out, &notes, nil, append([]string{"--checkout", repoDir, "--base", base, "--head", head, "--json"}, extra...), mod)
+	}
+	// Consent is refused by serve (egress_consent) or, for a value that names
+	// no endpoint class, by the CLI before anything runs.
+	consented := func(err error) bool {
+		return err == nil || !(strings.Contains(err.Error(), "egress_consent") || strings.Contains(err.Error(), "endpoint class"))
+	}
+	for name, tc := range map[string]struct {
+		env   string
+		flags []string
+		ok    bool
+	}{
+		"flag names the provider's class":        {"", []string{"--allow-egress", serve.PRReviewEndpointAnthropicAPI}, true},
+		"env names the provider's class":         {serve.PRReviewEndpointAnthropicAPI, nil, true},
+		"flag names another class":               {"", []string{"--allow-egress", serve.PRReviewEndpointAWSBedrock}, false},
+		"env names another class":                {serve.PRReviewEndpointAWSBedrock, nil, false},
+		"flag wins over env":                     {serve.PRReviewEndpointAWSBedrock, []string{"--allow-egress", serve.PRReviewEndpointAnthropicAPI}, true},
+		"a bare yes is not consent to any class": {"1", nil, false},
+		"a provider's own name is not a class":   {"", []string{"--allow-egress", "anthropic"}, false},
+		"no consent for a third-party provider":  {"", nil, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := run(t, tc.env, tc.flags...); consented(err) != tc.ok {
+				t.Fatalf("consented = %v (err=%v), want %v", consented(err), err, tc.ok)
+			}
+		})
+	}
+}
+
 func TestReviewCommandArgumentParsingAndSpendValidation(t *testing.T) {
 	args, err := splitCheckArgs(`go test -run "TestFoo Bar" ./...`)
 	if err != nil {
@@ -189,7 +237,7 @@ func TestReviewCommandEndToEndAndExitCodes(t *testing.T) {
 			"--checkout", repoDir,
 			"--base", base,
 			"--head", head,
-			"--allow-egress",
+			"--allow-egress", serve.PRReviewEndpointAnthropicAPI,
 			"--json",
 		}, mod)
 		if got := statusFor(err, &notes); got != 11 {
