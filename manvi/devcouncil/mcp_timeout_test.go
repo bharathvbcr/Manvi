@@ -141,6 +141,9 @@ func TestMCPToolsEnforceServerTimeoutUnderLongTurnDeadline(t *testing.T) {
 			}
 			t.Cleanup(mgr.CloseAll)
 			f.reg.deps.MCP = mgr
+			if tc.tool == "mcp_call_tool" {
+				f.reg.mcpIndex.recordServer("stalled", []mcp.Tool{{Name: "ping"}})
+			}
 
 			raw, err := json.Marshal(tc.args)
 			if err != nil {

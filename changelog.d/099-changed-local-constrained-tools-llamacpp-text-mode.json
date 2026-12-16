@@ -1,0 +1,8 @@
+{
+  "kind": "changed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "Experiment, default-off: with `MANVI_EXP_LOCAL_CONSTRAINED_TOOLS=1`, a discovered `llama.cpp` server is now sent every tool-enabled turn in text-prompt tool mode (wire tools omitted, tool history lowered), so the compiled GBNF grammar applies instead of being skipped with a native-tools notice. The grammar accepts leading whitespace before `<think>` and `<tool_call>`; an HTTP 400/422 whose body names the grammar (never a context-length error or an unrelated client error) is retried once without the grammar and reported in `Decoding.constrained_tools_skipped`; and tool schemas combining `anyOf` with `oneOf`, or either with a constraining sibling keyword, fall back to unconstrained decoding instead of having those siblings silently ignored. Unset, requests are unchanged.",
+  "pr": 558
+}

@@ -46,3 +46,32 @@ func BenchmarkPlanCompaction(b *testing.B) {
 		}
 	}
 }
+
+// BenchmarkPlanCompactionCached measures steady-state per-step cost with a warm
+// TokenCache across enterStep (PlanCompactionCalibrated) and streamResponse
+// (CountRequestTokens), modeling multi-step Loop turns where only the newest
+// exchange is added on each step.
+func BenchmarkPlanCompactionCached(b *testing.B) {
+	for _, n := range []int{50, 250, 1000} {
+		msgs := benchCompactionHistory(n)
+		total := CountRequestTokens("sys", nil, msgs)
+		for _, tc := range []struct {
+			name   string
+			window int
+		}{{"under", total * 4}, {"over", total * 3 / 4}} {
+			b.Run(fmt.Sprintf("exchanges=%d/%s", n, tc.name), func(b *testing.B) {
+				budget := Budget{ContextWindow: tc.window, ReservedOutput: 1024, Overhead: 256}
+				already := map[llm.CallID]struct{}{}
+				var cache TokenCache
+				// Warm the cache on the existing history prefix.
+				_ = cache.CountRequestTokens("sys", nil, msgs)
+				b.ReportAllocs()
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					_ = cache.PlanCompactionCalibrated(msgs, "sys", nil, budget, already, nil)
+					_ = cache.CountRequestTokens("sys", nil, msgs)
+				}
+			})
+		}
+	}
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "changed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "`devcouncil_grep` now keeps files the read gate withholds out of the search by handing their names to `dcgrep` in one search's `exclude_paths` when the configured `dcgrep` advertises that capability, instead of splitting the tree into up to 512 separate searches. A `dcgrep` without the capability, or a search that refuses the exclude list after the probe, takes the existing partitioned path, so the 512-search bound still applies there. Security impact: the read gate is unchanged and nothing is widened. Withheld files are still identified from the listing by name and inode before any search runs, matches are still filtered to listed, unrefused names and revalidated, and the withheld-file oracle and adversarial grep suites now run on both the excluded and the partitioned path. Credential-file identification on Unix now reads the link count from the listing's `lstat` rather than reopening each file; a link or swap made after that `lstat` is still caught by the post-search stamp comparison and revalidation.",
+  "pr": 554
+}

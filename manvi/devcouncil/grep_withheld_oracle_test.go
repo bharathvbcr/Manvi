@@ -8,6 +8,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcgrep"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 )
 
 // The read gate removes credential files from a grep result. If anything the
@@ -195,6 +198,12 @@ func TestGrepSearchesAroundAWithheldFileInANestedDirectory(t *testing.T) {
 // documented behaviour of the bound.
 func TestGrepRefusesAFanOutPastTheSubsearchBound(t *testing.T) {
 	f := newFixture(t)
+	standin := installStandin(t, "dcgrep-fanout", standinSpec{
+		Mode:                "dcgrep-concurrency",
+		RealGrep:            testsupport.DCGrep(t),
+		DisableExcludePaths: true,
+	})
+	f.reg.deps.Grep = dcgrep.New(standin, f.root)
 	for i := range grepMaxSubsearches + 88 {
 		writeRepoFile(t, f.root, fmt.Sprintf("config/f%d.txt", i), "x\n")
 	}
