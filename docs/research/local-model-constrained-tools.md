@@ -1,4 +1,4 @@
-# Research Study: CRANE-Style Constrained Local Tool Decoding (`MANVI_LOCAL_CONSTRAINED_TOOLS=1`)
+# Research Study: CRANE-Style Constrained Local Tool Decoding (`MANVI_EXP_LOCAL_CONSTRAINED_TOOLS=1`)
 
 ## 1. Context and Hypothesis
 
@@ -16,7 +16,7 @@ Manvi's baseline local-model tool pipeline relies on post-hoc recovery after dec
 
 | Component | File | Behavior |
 |---|---|---|
-| Opt-in flag | `manvi/llm/local/constrained.go` | `MANVI_LOCAL_CONSTRAINED_TOOLS=1` (unset by default; baseline behavior unchanged). |
+| Opt-in flag | `manvi/llm/local/constrained.go` | `MANVI_EXP_LOCAL_CONSTRAINED_TOOLS=1` (unset by default; baseline behavior unchanged). |
 | Non-serialized request fields | `manvi/llm/provider.go` | `Grammar`, `GuidedJSON`, `ResponseFormat` tagged `json:"-"` so session logs and hosted adapters never serialize them. |
 | Wire emission gate | `manvi/llm/openaicompat/openaicompat.go` | `Options.SendConstrainedTools` (default `false`; enabled only by `manvi/llm/local`). Emits `grammar`, `guided_json`, or `response_format` only when populated, `!req.NoToolCalls`, and `len(req.Tools) > 0`. |
 | `llama.cpp` compiler | `manvi/llm/local/constrained.go` | Compiles offered `llm.ToolSchema`s to CRANE-style GBNF: optional unconstrained `<think>...</think>` (or prefilled `think-content "</think>"` when `AssumeReasoningPrefill` is true), followed by either schema-constrained `<tool_call>` JSON blocks or plain non-tool final text. |
@@ -31,8 +31,8 @@ Manvi's baseline local-model tool pipeline relies on post-hoc recovery after dec
 
 ### 3.1 Arms
 
-- **Baseline (`MANVI_LOCAL_CONSTRAINED_TOOLS` unset)**: Native wire tools + `RecoverFromText` + `sanitizeJSONArgumentsReport` + `malformedController` (`DefaultMaxMalformedTotal = 6`).
-- **Treatment (`MANVI_LOCAL_CONSTRAINED_TOOLS=1`)**: Identical prompts, sampling (`temperature=0.6`, `top_p=0.95`, `top_k=20`, pinned `--seed`), and tools, plus runtime-dispatched `grammar` (`llama.cpp`) or `guided_json` (`vLLM`), with baseline recovery retained as defense in depth.
+- **Baseline (`MANVI_EXP_LOCAL_CONSTRAINED_TOOLS` unset)**: Native wire tools + `RecoverFromText` + `sanitizeJSONArgumentsReport` + `malformedController` (`DefaultMaxMalformedTotal = 6`).
+- **Treatment (`MANVI_EXP_LOCAL_CONSTRAINED_TOOLS=1`)**: Identical prompts, sampling (`temperature=0.6`, `top_p=0.95`, `top_k=20`, pinned `--seed`), and tools, plus runtime-dispatched `grammar` (`llama.cpp`) or `guided_json` (`vLLM`), with baseline recovery retained as defense in depth.
 
 ### 3.2 Model and Runtime Matrix (7B–32B)
 
@@ -45,7 +45,7 @@ Manvi's baseline local-model tool pipeline relies on post-hoc recovery after dec
 
 ### 3.3 Acceptance and Overhead Bounds
 
-Before graduating `MANVI_LOCAL_CONSTRAINED_TOOLS` from opt-in to default-on, the live GPU A/B sweep must meet all four criteria:
+Before graduating `MANVI_EXP_LOCAL_CONSTRAINED_TOOLS` from opt-in to default-on, the live GPU A/B sweep must meet all four criteria:
 
 1. **First-try valid tool-call rate**: Treatment improves over baseline on 7B–14B models and does not regress on 27B–32B models.
 2. **Malformed churn & turn exhaustion**: Total malformed steps and `Outcome.MalformedExhausted` rate drop on multi-step coding tasks.
@@ -106,7 +106,7 @@ Run paired baseline and treatment cells on a GPU host with pinned seeds (`--seed
 manvi run --json --max-steps 40 -p "<task prompt>"
 
 # Treatment (CRANE / XGrammar constrained local tool decoding)
-MANVI_LOCAL_CONSTRAINED_TOOLS=1 manvi run --json --max-steps 40 -p "<task prompt>"
+MANVI_EXP_LOCAL_CONSTRAINED_TOOLS=1 manvi run --json --max-steps 40 -p "<task prompt>"
 ```
 
 ### Paired Baseline vs Treatment Table (Pending Live GPU Host Run)
@@ -136,7 +136,7 @@ MANVI_LOCAL_CONSTRAINED_TOOLS=1 manvi run --json --max-steps 40 -p "<task prompt
 
 ### Recommendation
 
-**Keep `MANVI_LOCAL_CONSTRAINED_TOOLS=1` opt-in** (off by default). Do not add CLI config flags, TUI toggles, or default-on rollout until the live 7B–32B GPU A/B sweep in Section 5 confirms:
+**Keep `MANVI_EXP_LOCAL_CONSTRAINED_TOOLS=1` opt-in** (off by default). Do not add CLI config flags, TUI toggles, or default-on rollout until the live 7B–32B GPU A/B sweep in Section 5 confirms:
 - Measurable gains in first-try valid tool-call rate and `MalformedExhausted` reduction,
 - Zero task pass-rate regression beyond `--max-drop 0.05`, and
 - Server-side TTFT and decode tok/s overhead within the 5% budget.

@@ -15,11 +15,13 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 )
 
-// ConstrainedToolsEnvVar is the opt-in environment variable that enables
+// ConstrainedToolsEnvVar is the opt-in experiment switch that enables
 // runtime-aware constrained local tool decoding (CRANE-style GBNF for
-// llama.cpp and XGrammar guided_json for vLLM). When unset or false, local
-// requests keep their baseline unconstrained wire format.
-const ConstrainedToolsEnvVar = "MANVI_LOCAL_CONSTRAINED_TOOLS"
+// llama.cpp and XGrammar guided_json for vLLM). It carries the MANVI_EXP_
+// prefix because it is an experiment: default-off, and named so the
+// experiment contract can adopt it without a rename. When unset or false,
+// local requests keep their baseline unconstrained wire format.
+const ConstrainedToolsEnvVar = "MANVI_EXP_LOCAL_CONSTRAINED_TOOLS"
 
 const (
 	maxConstrainedTools       = 64
@@ -63,7 +65,7 @@ var unsupportedSchemaKeywords = map[string]struct{}{
 	"pattern":               {},
 }
 
-// localConstrainedToolsEnabled reports whether MANVI_LOCAL_CONSTRAINED_TOOLS
+// localConstrainedToolsEnabled reports whether MANVI_EXP_LOCAL_CONSTRAINED_TOOLS
 // is explicitly enabled by the operator.
 func localConstrainedToolsEnabled() bool {
 	v := strings.ToLower(strings.TrimSpace(os.Getenv(ConstrainedToolsEnvVar)))
@@ -153,7 +155,7 @@ func hashToolSchemas(tools []llm.ToolSchema) [sha256.Size]byte {
 }
 
 // applyConstrainedTools attaches runtime-specific constrained-decoding wire
-// fields when MANVI_LOCAL_CONSTRAINED_TOOLS is enabled and the detected local
+// fields when MANVI_EXP_LOCAL_CONSTRAINED_TOOLS is enabled and the detected local
 // runtime supports them. Unsupported runtimes, disabled flags, NoToolCalls
 // requests, empty tool lists, and unsupported schemas fall back cleanly to
 // unconstrained decoding.

@@ -834,3 +834,26 @@ func (p *gbnfParser) parseEscape() (rune, error) {
 func isIdentChar(c byte) bool {
 	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
 }
+
+// TestConstrainedToolsSwitchIsTheExperimentName pins the switch's name: the
+// experiment contract reads MANVI_EXP_LOCAL_CONSTRAINED_TOOLS, and the
+// prototype's unprefixed name must not turn the experiment on.
+func TestConstrainedToolsSwitchIsTheExperimentName(t *testing.T) {
+	t.Setenv("MANVI_EXP_LOCAL_CONSTRAINED_TOOLS", "")
+	t.Setenv("MANVI_LOCAL_CONSTRAINED_TOOLS", "1")
+	if localConstrainedToolsEnabled() {
+		t.Fatal("the unprefixed MANVI_LOCAL_CONSTRAINED_TOOLS enabled the experiment; only MANVI_EXP_LOCAL_CONSTRAINED_TOOLS may")
+	}
+	for _, v := range []string{"1", "true", "TRUE", "yes", "on"} {
+		t.Setenv("MANVI_EXP_LOCAL_CONSTRAINED_TOOLS", v)
+		if !localConstrainedToolsEnabled() {
+			t.Errorf("MANVI_EXP_LOCAL_CONSTRAINED_TOOLS=%q did not enable the experiment", v)
+		}
+	}
+	for _, v := range []string{"", "0", "false", "off", "2"} {
+		t.Setenv("MANVI_EXP_LOCAL_CONSTRAINED_TOOLS", v)
+		if localConstrainedToolsEnabled() {
+			t.Errorf("MANVI_EXP_LOCAL_CONSTRAINED_TOOLS=%q enabled the experiment; it is default-off", v)
+		}
+	}
+}
