@@ -11,6 +11,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -60,12 +62,21 @@ type EpisodeRequest struct {
 	SandboxDir       string
 	PrivateTmpDir    string
 	BenchRoot        string
+	Provider         string
 	Model            string
 	MaxSteps         int
 	Timeout          time.Duration
 	AllowUncontained bool
 	Effort           string
 	EffortCeiling    string
+	Seed             *int
+	Temperature      *float64
+	TopP             *float64
+	NumCtx           int
+	NumPredict       int
+	Think            bool
+	BaseURL          string
+	CoreToolsOnly    bool
 	Notes            io.Writer
 	Flags            *flags.Registry
 	ReplayDir        string
@@ -90,11 +101,14 @@ type DriverOutcome struct {
 	ExitCode     int
 	Finished     bool
 	StopReason   string
-	Steps        int
-	ToolCalls    int
-	PromptTokens int
-	OutputTokens int
-	CostUSD      float64
+	Steps               int
+	StepsMissing        bool
+	ToolCalls           int
+	PromptTokens        int
+	PromptTokensMissing bool
+	OutputTokens        int
+	OutputTokensMissing bool
+	CostUSD             float64
 	ToolErrors   int
 	Errors       []string
 	Model        string
@@ -443,14 +457,18 @@ func (d *ManviCLIDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (Dr
 	}
 	args = append(args, "-p", buildExternalPrompt(req.Task))
 
-	res := runSubprocess(ctx, bin, args, req.SandboxDir, req.Timeout)
+	env := scopedDriverEnv(req.Provider, req.Model, manviCLIFlagEnv(req))
+	res := runSubprocessWithEnv(ctx, bin, args, req.SandboxDir, req.Timeout, env)
 	out := DriverOutcome{
-		WallS:      res.wallS,
-		ExitCode:   res.exitCode,
-		Finished:   res.exitCode == 0 && !res.timedOut,
-		StopReason: res.stopReason,
-		Model:      req.Model,
-		RawOutput:  res.stdout,
+		WallS:               res.wallS,
+		ExitCode:            res.exitCode,
+		Finished:            res.exitCode == 0 && !res.timedOut,
+		StopReason:          res.stopReason,
+		Model:               req.Model,
+		RawOutput:           res.stdout,
+		StepsMissing:        true,
+		PromptTokensMissing: true,
+		OutputTokensMissing: true,
 	}
 	if res.errMsg != "" {
 		out.Errors = append(out.Errors, res.errMsg)
@@ -458,6 +476,72 @@ func (d *ManviCLIDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (Dr
 	// Parse optional NDJSON metrics emitted by `manvi run --json`.
 	parseManviJSONEvents(res.stdout, &out)
 	return out, nil
+}
+
+// manviCLIFlagEnv forwards provider, model, effort, and sampling flags from
+// EpisodeRequest into the `MANVI_*` environment variables read by `manvi run`.
+func manviCLIFlagEnv(req EpisodeRequest) []string {
+	var extra []string
+	setFlag := func(flagKey, val string) {
+		if strings.TrimSpace(val) == "" {
+			return
+		}
+		envKey := "MANVI_" + strings.ToUpper(strings.ReplaceAll(flagKey, ".", "_"))
+		extra = append(extra, envKey+"="+val)
+	}
+	setFlag(flags.HarnessPosture, flags.PostureDev)
+	provider := strings.TrimSpace(req.Provider)
+	if provider != "" && provider != "replay" {
+		setFlag(flags.LLMDefaultProvider, provider)
+	}
+	if model := strings.TrimSpace(req.Model); model != "" {
+		extra = append(extra, "MANVI_MODEL="+model)
+		if provider == "local" {
+			setFlag(flags.LLMLocalModel, model)
+		}
+	}
+	if req.Effort != "" {
+		setFlag(flags.LLMEffort, req.Effort)
+	}
+	if req.EffortCeiling != "" {
+		setFlag(flags.LLMEffortCeiling, req.EffortCeiling)
+	}
+	if req.CoreToolsOnly {
+		setFlag(harnessrun.CoreToolsOnlyKey, "true")
+	}
+	if req.Seed != nil {
+		setFlag(flags.LLMLocalSeed, strconv.Itoa(*req.Seed))
+	}
+	if req.Temperature != nil {
+		setFlag(flags.LLMLocalTemperature, strconv.FormatFloat(*req.Temperature, 'g', -1, 64))
+	}
+	if req.TopP != nil {
+		setFlag(flags.LLMLocalTopP, strconv.FormatFloat(*req.TopP, 'g', -1, 64))
+	}
+	if req.NumCtx > 0 {
+		setFlag(flags.LLMLocalContextWindow, strconv.Itoa(req.NumCtx))
+	}
+	if req.NumPredict > 0 {
+		setFlag(flags.LLMLocalMaxOutputTokens, strconv.Itoa(req.NumPredict))
+	}
+	if req.Think {
+		setFlag(flags.LLMLocalSupportsReasoning, "true")
+	}
+	baseURL := strings.TrimSpace(req.BaseURL)
+	if baseURL == "" {
+		baseURL = strings.TrimSpace(req.ResolvedLocal.BaseURL)
+	}
+	if baseURL != "" {
+		switch provider {
+		case "xai":
+			setFlag(flags.LLMXAIBaseURL, baseURL)
+		case "gemini":
+			setFlag(flags.LLMGeminiBaseURL, baseURL)
+		default:
+			setFlag(flags.LLMLocalBaseURL, baseURL)
+		}
+	}
+	return extra
 }
 
 func parseManviJSONEvents(ndjson string, out *DriverOutcome) {
@@ -481,20 +565,24 @@ func parseManviJSONEvents(ndjson string, out *DriverOutcome) {
 				out.ToolErrors++
 			}
 		case "turn.end", "session.end", "summary":
-			if s := asInt(ev["steps"]); s > 0 {
-				out.Steps = s
+			if v, ok := ev["steps"]; ok && v != nil {
+				out.Steps = asInt(v)
+				out.StepsMissing = false
 			}
 			if tc := asInt(ev["tool_calls"]); tc > 0 {
 				out.ToolCalls = tc
 			}
-			if pt := asInt(ev["input_tokens"]); pt > 0 {
-				out.PromptTokens = pt
+			if v, ok := ev["input_tokens"]; ok && v != nil {
+				out.PromptTokens = asInt(v)
+				out.PromptTokensMissing = false
 			}
-			if pt := asInt(ev["prompt_tokens"]); pt > 0 {
-				out.PromptTokens = pt
+			if v, ok := ev["prompt_tokens"]; ok && v != nil {
+				out.PromptTokens = asInt(v)
+				out.PromptTokensMissing = false
 			}
-			if ot := asInt(ev["output_tokens"]); ot > 0 {
-				out.OutputTokens = ot
+			if v, ok := ev["output_tokens"]; ok && v != nil {
+				out.OutputTokens = asInt(v)
+				out.OutputTokensMissing = false
 			}
 			if c := asFloat(ev["cost_usd"]); c > 0 {
 				out.CostUSD = c
@@ -544,6 +632,7 @@ func (d *ClaudeDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (Driv
 		Cwd:      absSandbox,
 		Mode:     "preapproved",
 		MaxTurns: maxTurns,
+		Model:    req.Model,
 	})
 	if err != nil {
 		return DriverOutcome{
@@ -613,6 +702,7 @@ func (d *CodexDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (Drive
 		Program:  bin,
 		Cwd:      absSandbox,
 		Mode:     "preapproved",
+		Model:    req.Model,
 	})
 	if err != nil {
 		return DriverOutcome{
@@ -664,6 +754,12 @@ func drainManagedSession(
 		textBuf          strings.Builder
 		errSamples       []string
 		costUSD          float64
+		promptTokens     int
+		outputTokens     int
+		steps            int
+		sawPromptTokens  bool
+		sawOutputTokens  bool
+		sawSteps         bool
 		truncatedBySteps bool
 		finalStatus      string
 	)
@@ -692,6 +788,24 @@ func drainManagedSession(
 		}
 		if ev.CostUSD > costUSD {
 			costUSD = ev.CostUSD
+		}
+		if ev.PromptTokens > 0 {
+			if ev.PromptTokens > promptTokens {
+				promptTokens = ev.PromptTokens
+			}
+			sawPromptTokens = true
+		}
+		if ev.OutputTokens > 0 {
+			if ev.OutputTokens > outputTokens {
+				outputTokens = ev.OutputTokens
+			}
+			sawOutputTokens = true
+		}
+		if ev.Steps > 0 {
+			if ev.Steps > steps {
+				steps = ev.Steps
+			}
+			sawSteps = true
 		}
 		if ev.TruncatedBySteps {
 			truncatedBySteps = true
@@ -759,16 +873,22 @@ func drainManagedSession(
 	}
 
 	return DriverOutcome{
-		WallS:      wallS,
-		ExitCode:   exitCode,
-		Finished:   finished,
-		StopReason: stopReason,
-		ToolCalls:  len(seenTools),
-		CostUSD:    costUSD,
-		ToolErrors: toolErrors,
-		Errors:     errSamples,
-		Model:      model,
-		RawOutput:  textBuf.String(),
+		WallS:               wallS,
+		ExitCode:            exitCode,
+		Finished:            finished,
+		StopReason:          stopReason,
+		Steps:               steps,
+		StepsMissing:        !sawSteps,
+		ToolCalls:           len(seenTools),
+		PromptTokens:        promptTokens,
+		PromptTokensMissing: !sawPromptTokens,
+		OutputTokens:        outputTokens,
+		OutputTokensMissing: !sawOutputTokens,
+		CostUSD:             costUSD,
+		ToolErrors:          toolErrors,
+		Errors:              errSamples,
+		Model:               model,
+		RawOutput:           textBuf.String(),
 	}, nil
 }
 
@@ -812,19 +932,254 @@ func (d *GenericCLIDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (
 		args = []string{prompt}
 	}
 
-	res := runSubprocess(ctx, bin, args, req.SandboxDir, req.Timeout)
+	env := scopedDriverEnv(req.Provider, req.Model, nil)
+	res := runSubprocessWithEnv(ctx, bin, args, req.SandboxDir, req.Timeout, env)
 	out := DriverOutcome{
-		WallS:      res.wallS,
-		ExitCode:   res.exitCode,
-		Finished:   res.exitCode == 0 && !res.timedOut,
-		StopReason: res.stopReason,
-		Model:      req.Model,
-		RawOutput:  res.stdout,
+		WallS:               res.wallS,
+		ExitCode:            res.exitCode,
+		Finished:            res.exitCode == 0 && !res.timedOut,
+		StopReason:          res.stopReason,
+		Model:               req.Model,
+		RawOutput:           res.stdout,
+		StepsMissing:        true,
+		PromptTokensMissing: true,
+		OutputTokensMissing: true,
 	}
 	if res.errMsg != "" {
 		out.Errors = append(out.Errors, res.errMsg)
 	}
+	parseGenericCLIMetrics(res.stdout, res.stderr, &out)
 	return out, nil
+}
+
+var (
+	aiderTokensRe = regexp.MustCompile(`(?i)tokens:\s*([0-9][0-9.,]*[km]?)\s+sent,\s*([0-9][0-9.,]*[km]?)\s+received`)
+	aiderCostRe   = regexp.MustCompile(`(?i)cost:[^\n]*\$([0-9]+(?:\.[0-9]+)?)\s+session`)
+	aiderMsgCost  = regexp.MustCompile(`(?i)cost:\s*\$([0-9]+(?:\.[0-9]+)?)`)
+	textPromptRe  = regexp.MustCompile(`(?i)(?:prompt|input)[ _]tokens\s*[:=]\s*([0-9][0-9.,]*[km]?)`)
+	textOutputRe  = regexp.MustCompile(`(?i)output[ _]tokens\s*[:=]\s*([0-9][0-9.,]*[km]?)`)
+	textStepsRe   = regexp.MustCompile(`(?i)\b(?:steps|turns|num_turns)\s*[:=]\s*([0-9]+)`)
+)
+
+func parseScaledTokenCount(raw string) (int, bool) {
+	s := strings.ToLower(strings.TrimSpace(strings.ReplaceAll(raw, ",", "")))
+	if s == "" {
+		return 0, false
+	}
+	mult := 1.0
+	switch {
+	case strings.HasSuffix(s, "k"):
+		mult = 1000.0
+		s = strings.TrimSuffix(s, "k")
+	case strings.HasSuffix(s, "m"):
+		mult = 1_000_000.0
+		s = strings.TrimSuffix(s, "m")
+	}
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil || v < 0 {
+		return 0, false
+	}
+	return int(v*mult + 0.5), true
+}
+
+// parseGenericCLIMetrics extracts available token, step, and cost telemetry
+// from stdout/stderr emitted by generic external CLIs (such as aider or pi).
+// Any metric not observed in the output remains marked *Missing so episode rows
+// distinguish unrecorded telemetry (JSON null) from a measured zero.
+func parseGenericCLIMetrics(stdout, stderr string, out *DriverOutcome) {
+	combined := stdout
+	if stderr != "" {
+		if combined != "" {
+			combined += "\n"
+		}
+		combined += stderr
+	}
+	if strings.TrimSpace(combined) == "" {
+		return
+	}
+
+	// 1. Check for JSON/NDJSON telemetry lines.
+	scanner := bufio.NewScanner(strings.NewReader(combined))
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if !strings.HasPrefix(line, "{") || !strings.HasSuffix(line, "}") {
+			continue
+		}
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(line), &obj); err != nil {
+			continue
+		}
+		applyJSONMetrics(obj, out)
+		if usage, ok := obj["usage"].(map[string]any); ok {
+			applyJSONMetrics(usage, out)
+		}
+	}
+
+	// 2. Check for aider-style summary lines: "Tokens: 1.2k sent, 345 received. Cost: $0.01 message, $0.02 session."
+	if matches := aiderTokensRe.FindAllStringSubmatch(combined, -1); len(matches) > 0 {
+		last := matches[len(matches)-1]
+		if pt, ok := parseScaledTokenCount(last[1]); ok {
+			out.PromptTokens = pt
+			out.PromptTokensMissing = false
+		}
+		if ot, ok := parseScaledTokenCount(last[2]); ok {
+			out.OutputTokens = ot
+			out.OutputTokensMissing = false
+		}
+	}
+	if matches := aiderCostRe.FindAllStringSubmatch(combined, -1); len(matches) > 0 {
+		if c, err := strconv.ParseFloat(matches[len(matches)-1][1], 64); err == nil && c > out.CostUSD {
+			out.CostUSD = c
+		}
+	} else if matches := aiderMsgCost.FindAllStringSubmatch(combined, -1); len(matches) > 0 {
+		if c, err := strconv.ParseFloat(matches[len(matches)-1][1], 64); err == nil && c > out.CostUSD {
+			out.CostUSD = c
+		}
+	}
+
+	// 3. Fallback plain-text key-value lines.
+	if out.PromptTokensMissing {
+		if m := textPromptRe.FindAllStringSubmatch(combined, -1); len(m) > 0 {
+			if pt, ok := parseScaledTokenCount(m[len(m)-1][1]); ok {
+				out.PromptTokens = pt
+				out.PromptTokensMissing = false
+			}
+		}
+	}
+	if out.OutputTokensMissing {
+		if m := textOutputRe.FindAllStringSubmatch(combined, -1); len(m) > 0 {
+			if ot, ok := parseScaledTokenCount(m[len(m)-1][1]); ok {
+				out.OutputTokens = ot
+				out.OutputTokensMissing = false
+			}
+		}
+	}
+	if out.StepsMissing {
+		if m := textStepsRe.FindAllStringSubmatch(combined, -1); len(m) > 0 {
+			if st, err := strconv.Atoi(m[len(m)-1][1]); err == nil && st >= 0 {
+				out.Steps = st
+				out.StepsMissing = false
+			}
+		}
+	}
+}
+
+func applyJSONMetrics(obj map[string]any, out *DriverOutcome) {
+	for _, key := range []string{"prompt_tokens", "input_tokens"} {
+		if v, ok := obj[key]; ok && v != nil {
+			out.PromptTokens = asInt(v)
+			out.PromptTokensMissing = false
+		}
+	}
+	for _, key := range []string{"output_tokens", "completion_tokens"} {
+		if v, ok := obj[key]; ok && v != nil {
+			out.OutputTokens = asInt(v)
+			out.OutputTokensMissing = false
+		}
+	}
+	for _, key := range []string{"steps", "num_turns", "turns"} {
+		if v, ok := obj[key]; ok && v != nil {
+			out.Steps = asInt(v)
+			out.StepsMissing = false
+		}
+	}
+	for _, key := range []string{"total_cost_usd", "cost_usd"} {
+		if v, ok := obj[key]; ok && v != nil {
+			if c := asFloat(v); c > out.CostUSD {
+				out.CostUSD = c
+			}
+		}
+	}
+}
+
+// scopedProviderEnvNames returns the minimal set of provider credential
+// environment variable names needed by an external benchmark driver for the
+// given provider or model. Returns nil for offline/replay or unknown providers
+// so unrelated keys remain withheld by childenv.Inherit().
+func scopedProviderEnvNames(provider, model string) []string {
+	p := strings.ToLower(strings.TrimSpace(provider))
+	m := strings.ToLower(strings.TrimSpace(model))
+	if p == "replay" {
+		return nil
+	}
+	if p == "" {
+		switch {
+		case strings.Contains(m, "claude") || strings.HasPrefix(m, "anthropic/"):
+			p = "anthropic"
+		case strings.HasPrefix(m, "openai/") || strings.HasPrefix(m, "gpt-") ||
+			strings.HasPrefix(m, "o1") || strings.HasPrefix(m, "o3") ||
+			strings.HasPrefix(m, "o4") || strings.Contains(m, "codex"):
+			p = "openai"
+		case strings.Contains(m, "gemini") || strings.HasPrefix(m, "google/"):
+			p = "gemini"
+		case strings.Contains(m, "grok") || strings.HasPrefix(m, "xai/"):
+			p = "xai"
+		case strings.HasPrefix(m, "bedrock/"):
+			p = "bedrock"
+		}
+	}
+	switch p {
+	case "anthropic":
+		return []string{"ANTHROPIC_API_KEY", credentials.AnthropicWorkspaceEnv}
+	case "openai":
+		return []string{"OPENAI_API_KEY"}
+	case "gemini":
+		return []string{"GEMINI_API_KEY", "GOOGLE_API_KEY"}
+	case "xai":
+		return []string{"XAI_API_KEY", "GROK_API_KEY"}
+	case "local":
+		return []string{"LOCAL_API_KEY", "OPENAI_API_KEY"}
+	case "bedrock":
+		return []string{"AWS_BEARER_TOKEN_BEDROCK", "AWS_SECRET_ACCESS_KEY", "AWS_ACCESS_KEY_ID", "AWS_PROFILE", "AWS_REGION"}
+	default:
+		return nil
+	}
+}
+
+// scopedDriverEnv builds the subprocess environment for an external benchmark
+// driver (`manvi-cli`, `aider`, `pi`) starting from childenv.Inherit() (so
+// unrelated provider credentials stay withheld), selectively restoring only the
+// credential variables for the active provider/model, and applying extra
+// overrides (e.g. MANVI_* flags).
+func scopedDriverEnv(provider, model string, extra []string) []string {
+	base := childenv.Inherit()
+	override := make(map[string]string, len(extra)+4)
+	var order []string
+	add := func(k, v string) {
+		key := childenv.Key(k)
+		if _, exists := override[key]; !exists {
+			order = append(order, key)
+		}
+		override[key] = k + "=" + v
+	}
+	for _, name := range scopedProviderEnvNames(provider, model) {
+		if val, ok := os.LookupEnv(name); ok && strings.TrimSpace(val) != "" {
+			add(name, val)
+		}
+	}
+	for _, kv := range extra {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok || k == "" {
+			continue
+		}
+		add(k, v)
+	}
+	if len(override) == 0 {
+		return base
+	}
+	env := make([]string, 0, len(base)+len(override))
+	for _, entry := range base {
+		k, _, _ := strings.Cut(entry, "=")
+		if _, replaced := override[childenv.Key(k)]; replaced {
+			continue
+		}
+		env = append(env, entry)
+	}
+	for _, key := range order {
+		env = append(env, override[key])
+	}
+	return env
 }
 
 type subprocessResult struct {
@@ -838,12 +1193,20 @@ type subprocessResult struct {
 }
 
 func runSubprocess(ctx context.Context, bin string, args []string, cwd string, timeout time.Duration) subprocessResult {
+	return runSubprocessWithEnv(ctx, bin, args, cwd, timeout, nil)
+}
+
+func runSubprocessWithEnv(ctx context.Context, bin string, args []string, cwd string, timeout time.Duration, env []string) subprocessResult {
 	epCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	cmd := exec.CommandContext(epCtx, bin, args...) //nolint:gosec // driver binary and args are operator-configured benchmark targets
 	cmd.Dir = cwd
-	cmd.Env = childenv.Inherit()
+	if env != nil {
+		cmd.Env = env
+	} else {
+		cmd.Env = childenv.Inherit()
+	}
 	cmd.WaitDelay = driverWaitDelay
 	proc.ConfigureGroup(cmd)
 
