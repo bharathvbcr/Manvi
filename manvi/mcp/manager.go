@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -894,7 +895,8 @@ type Manager struct {
 	// toolCacheInvalidated holds listeners notified whenever a live client
 	// clears its cached tool listing (Close, notifications/tools/list_changed,
 	// stream EOF, or reconnect).
-	toolCacheInvalidated []func(serverName string)
+	toolCacheInvalidated []toolCacheListener
+	nextListenerID       uint64
 	// serverDiags holds bounded per-server diagnostics recorded when no live
 	// client exists yet (such as uncompilable static plugin schemas).
 	serverDiags map[string][]string
@@ -2180,16 +2182,35 @@ func (m *Manager) Unavailable() error {
 	return m.unavailable()
 }
 
+// toolCacheListener is one OnToolCacheInvalidated subscription.
+type toolCacheListener struct {
+	id uint64
+	fn func(serverName string)
+}
+
 // OnToolCacheInvalidated registers a callback invoked whenever a server's live
 // tool cache is cleared (on Client.Close, notifications/tools/list_changed,
-// unexpected stream EOF, or reconnect).
-func (m *Manager) OnToolCacheInvalidated(fn func(serverName string)) {
+// unexpected stream EOF, or reconnect). The returned func removes it; calling it
+// more than once is harmless. A subscriber that outlives its interest must call
+// it, or the manager keeps it, and everything it references, for its lifetime.
+func (m *Manager) OnToolCacheInvalidated(fn func(serverName string)) (unsubscribe func()) {
 	if m == nil || fn == nil {
-		return
+		return func() {}
 	}
 	m.mu.Lock()
-	m.toolCacheInvalidated = append(m.toolCacheInvalidated, fn)
+	m.nextListenerID++
+	id := m.nextListenerID
+	m.toolCacheInvalidated = append(m.toolCacheInvalidated, toolCacheListener{id: id, fn: fn})
 	m.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			m.mu.Lock()
+			m.toolCacheInvalidated = slices.DeleteFunc(m.toolCacheInvalidated,
+				func(l toolCacheListener) bool { return l.id == id })
+			m.mu.Unlock()
+		})
+	}
 }
 
 func (m *Manager) notifyToolCacheInvalidated(serverName string) {
@@ -2197,10 +2218,10 @@ func (m *Manager) notifyToolCacheInvalidated(serverName string) {
 		return
 	}
 	m.mu.RLock()
-	listeners := append([]func(string){}, m.toolCacheInvalidated...)
+	listeners := slices.Clone(m.toolCacheInvalidated)
 	m.mu.RUnlock()
-	for _, fn := range listeners {
-		fn(serverName)
+	for _, l := range listeners {
+		l.fn(serverName)
 	}
 }
 

@@ -27,7 +27,8 @@ func (r *Registry) mcpTools() []tools.Tool {
 	return []tools.Tool{
 		{
 			Schema: schema("mcp_list_tools",
-				"List available tools from configured Model Context Protocol (MCP 2.0) servers and Open Plugins.",
+				"List available tools from configured Model Context Protocol (MCP 2.0) servers and Open Plugins. "+
+					"Listing a server is what lets mcp_call_tool call it: list again after the server disconnects, restarts or announces that its tools changed.",
 				`{"type":"object","properties":{"server_name":{"type":"string","description":"optional server name to filter by"},"tool_name":{"type":"string","description":"optional exact tool name to inspect with its full schema"},"include_schemas":{"type":"boolean","description":"include full inputSchema payloads (defaults to true for single-server or tool_name lookups and false for multi-server listings)"},"cursor":{"type":"string","description":"optional pagination cursor returned by a previous mcp_list_tools call"}},"required":[],"additionalProperties":false}`),
 			Group:      tools.GroupMCP,
 			ThirdParty: true,
@@ -37,7 +38,10 @@ func (r *Registry) mcpTools() []tools.Tool {
 		},
 		{
 			Schema: schema("mcp_call_tool",
-				"Call a tool on an external MCP 2.0 server or Open Plugin over stateless JSON-RPC.",
+				"Call a tool on an external MCP 2.0 server or Open Plugin over stateless JSON-RPC. "+
+					"The server needs a fresh tool listing first: call mcp_list_tools with its server_name (an authorized plugin manifest also counts). "+
+					"A call to a server with no fresh listing, or to a tool its listing does not name, is refused before any approval prompt and nothing runs; "+
+					"a listing goes stale when the server disconnects, restarts or announces that its tools changed.",
 				`{"type":"object","properties":{"server_name":{"type":"string","description":"target MCP server name"},"tool_name":{"type":"string","description":"tool name to invoke"},"arguments":{"type":["object","string"],"description":"tool arguments object (optional; defaults to {})"}},"required":["server_name","tool_name"],"additionalProperties":false}`),
 			Group:      tools.GroupMCP,
 			ThirdParty: true,
@@ -184,13 +188,28 @@ func (r *Registry) ensureMCPInvalidationHook(mgr *mcp.Manager) {
 		return
 	}
 	r.mcpHookMu.Lock()
-	if r.mcpHooked == mgr {
-		r.mcpHookMu.Unlock()
+	defer r.mcpHookMu.Unlock()
+	if r.mcpHookClosed || r.mcpHooked == mgr {
 		return
 	}
+	if r.mcpUnhook != nil {
+		r.mcpUnhook()
+	}
 	r.mcpHooked = mgr
-	r.mcpHookMu.Unlock()
-	mgr.OnToolCacheInvalidated(r.mcpIndex.invalidateServer)
+	r.mcpUnhook = mgr.OnToolCacheInvalidated(r.mcpIndex.invalidateServer)
+}
+
+// releaseMCPInvalidationHook takes the registry's listener off the manager it
+// subscribed to, so a closed Registry is neither kept alive by the manager nor
+// called by it, and no later call subscribes it again.
+func (r *Registry) releaseMCPInvalidationHook() {
+	r.mcpHookMu.Lock()
+	defer r.mcpHookMu.Unlock()
+	r.mcpHookClosed = true
+	if r.mcpUnhook != nil {
+		r.mcpUnhook()
+	}
+	r.mcpUnhook, r.mcpHooked = nil, nil
 }
 
 // lookupMCPToolState resolves server/tool across the live client cache, the

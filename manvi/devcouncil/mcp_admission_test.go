@@ -2,7 +2,7 @@ package devcouncil
 
 import (
 	"context"
-	"encoding/json"
+	json "encoding/json/v2"
 	"fmt"
 	"os"
 	"os/exec"
@@ -477,7 +477,7 @@ func TestMCPStaticPluginManifestPreservesAdmissionAndRejectsUnknownTools(t *test
 			{
 				Name:        "search",
 				Description: "search docs",
-				InputSchema: json.RawMessage(`{"type":"object","required":["q"],"properties":{"q":{"type":"string"}}}`),
+				InputSchema: []byte(`{"type":"object","required":["q"],"properties":{"q":{"type":"string"}}}`),
 			},
 		},
 	}); err != nil {
@@ -580,5 +580,82 @@ func TestMCPCallToolUncompilableSchemaEmitsRecordedDiagnosticWarning(t *testing.
 	}
 	if !found {
 		t.Fatalf("expected recorded diagnostic warning in mgr.Diagnostics(\"srv\"), got: %v", diags)
+	}
+}
+
+// A closed Registry takes its listener off the manager: the manager neither
+// keeps it alive nor calls it, so a server going away afterwards leaves the
+// closed registry's index alone.
+func TestRegistryCloseReleasesTheMCPInvalidationHook(t *testing.T) {
+	root := t.TempDir()
+	marker := filepath.Join(t.TempDir(), "spawned")
+	callLog := filepath.Join(t.TempDir(), "calls.log")
+
+	mgr := mcp.NewManager(root)
+	t.Cleanup(mgr.CloseAll)
+	if err := mgr.RegisterServer(mcp.ServerConfig{
+		Name:    "srv",
+		Command: buildMCPAdmissionStub(t),
+		Args:    []string{marker, callLog},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reg := &Registry{
+		deps: Deps{
+			Root: root,
+			Gate: newAdmissionGate(t, root, flags.PostureYolo),
+			MCP:  mgr,
+		},
+		session: &Session{},
+	}
+	pipe := tools.NewRegistry(bus.New())
+	if err := reg.Register(pipe); err != nil {
+		t.Fatal(err)
+	}
+	if listRes := runMCPTool(t, pipe, "mcp_list_tools", map[string]any{"server_name": "srv"}); listRes.IsError {
+		t.Fatalf("mcp_list_tools failed: %s", listRes.Text)
+	}
+	if _, state := reg.mcpIndex.lookupState("srv", "echo"); state != mcp.ToolLookupFound {
+		t.Fatalf("setup: srv/echo not indexed after listing (state=%v)", state)
+	}
+
+	reg.Close()
+	client, err := mgr.Client(context.Background(), "srv")
+	if err != nil {
+		t.Fatalf("mgr.Client: %v", err)
+	}
+	if err := client.Close(); err != nil {
+		t.Fatalf("client.Close: %v", err)
+	}
+	if _, state := reg.mcpIndex.lookupState("srv", "echo"); state != mcp.ToolLookupFound {
+		t.Fatalf("the manager still called a closed registry's listener: index state=%v", state)
+	}
+
+	// A call after Close does not subscribe the registry again.
+	reg.ensureMCPInvalidationHook(mgr)
+	reg.mcpHookMu.Lock()
+	hooked := reg.mcpHooked
+	reg.mcpHookMu.Unlock()
+	if hooked != nil {
+		t.Fatal("a closed registry subscribed to the manager again")
+	}
+}
+
+// The model is told up front what mcp_call_tool now enforces, so the refusal
+// is not the first it hears of it.
+func TestMCPToolDescriptionsSayACallNeedsAFreshListing(t *testing.T) {
+	reg := &Registry{session: &Session{}}
+	desc := map[string]string{}
+	for _, tool := range reg.mcpTools() {
+		desc[tool.Schema.Name] = tool.Schema.Description
+	}
+	call := desc["mcp_call_tool"]
+	for _, want := range []string{"fresh tool listing", "mcp_list_tools", "refused before any approval prompt"} {
+		if !strings.Contains(call, want) {
+			t.Errorf("mcp_call_tool description does not say %q: %q", want, call)
+		}
+	}
+	if list := desc["mcp_list_tools"]; !strings.Contains(list, "mcp_call_tool") {
+		t.Errorf("mcp_list_tools description does not say it admits mcp_call_tool: %q", list)
 	}
 }
