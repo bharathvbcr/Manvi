@@ -516,11 +516,16 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 	} else {
 		stdioCtx, stdioCancel := context.WithCancel(ctx)
 		defer stdioCancel()
+		var srv *serve.Server
 		outWriter := newWriteWatchdog(os.Stdout, defaultStdioWriteTimeout, func() {
 			_, _ = fmt.Fprintf(notes, "manvi serve: stdout write stalled for %s; cancelling server\n", defaultStdioWriteTimeout)
+			if srv != nil {
+				srv.AbortStream(fmt.Errorf("stdout write stalled for %s", defaultStdioWriteTimeout))
+			}
 			stdioCancel()
 		})
-		err = serve.New(outWriter, options).Serve(stdioCtx, os.Stdin)
+		srv = serve.New(outWriter, options)
+		err = srv.Serve(stdioCtx, os.Stdin)
 	}
 	if !runnersClosed {
 		err = errors.Join(err, closeRunners())

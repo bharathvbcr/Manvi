@@ -1,0 +1,13 @@
+{
+  "kind": "migration",
+  "consumers": [
+    "serve",
+    "waylode",
+    "jarvis"
+  ],
+  "summary": "Org policy bundles applied via `policy.bundle.verify_and_apply` are now strictly session-scoped: `manvi serve` clears the in-memory active bundle on controller attach and detach (after draining in-flight requests from the departing controller) so reconnecting or taking-over hosts on `--listen` sockets do not silently inherit a prior controller's fail-closed rules. `hello` and `governance.status` also gain an optional additive `active_policy_bundle` summary object (`space_id`, `version`, `bundle_id`, `bundle_name`, `bundle_version`, `signer_device_id`, `sha256`, `allowed_commands_count`, `forbidden_changes_count`) omitted when no bundle is active. Protocol stays 1. Security impact: clearing the bundle on detach drops its `forbidden_changes` and `allowed_commands` rules until a host re-applies it, so a controller that attaches without applying a bundle is checked only by the server's own posture and hard rules. This does not widen what a controller can do: the bundle is applied by the controller itself with a public key it supplies, so it never bound a controller that chose not to send it; what changes is that one controller's bundle no longer silently binds the next.",
+  "migration_steps": [
+    "Hosts that connect to a persistent `manvi serve --listen` socket must re-apply their org policy bundle via `policy.bundle.verify_and_apply` after every reconnect or `serve.takeover`; active bundles no longer persist across controller sessions.",
+    "Hosts must read `active_policy_bundle` in `hello` after every attach and `serve.takeover`, and re-apply their bundle with `policy.bundle.verify_and_apply` when it is absent; older protocol 1 servers omit the field."
+  ]
+}
