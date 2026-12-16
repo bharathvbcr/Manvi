@@ -552,6 +552,9 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		if rc.TimeoutSec < 0 || rc.TimeoutSec > int(maxPRVerifyCheckTimeout/time.Second) {
 			return zero, badRequest("required_check %q timeout_sec (%d) must be between 0 and %d", rc.Name, rc.TimeoutSec, int(maxPRVerifyCheckTimeout/time.Second))
 		}
+		if checkErr := validatePRRequiredCheckCommand(root, rc); checkErr != nil {
+			return zero, checkErr
+		}
 	}
 	params.AcceptanceCriterionID = strings.TrimSpace(params.AcceptanceCriterionID)
 	params.CriterionSHA256 = strings.TrimSpace(params.CriterionSHA256)

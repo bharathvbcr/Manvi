@@ -33,6 +33,8 @@ const (
 	defaultPRVerifyCheckTimeout = 2 * time.Minute
 	maxPRVerifyCheckTimeout     = 5 * time.Minute
 	maxPRRequiredChecks         = 8
+	maxPRRequiredCheckArgs      = 64
+	maxPRRequiredCheckArgBytes  = 4096
 	maxPRAffectedTestRuns       = 8
 	maxPRAffectedTestPaths      = 64
 	maxPRVerifyOutputExcerpt    = 4096
@@ -137,6 +139,31 @@ func resolveExternalVerifyBinary(root, argv0 string) (string, error) {
 		return "", fmt.Errorf("verification command %q is not an executable file", canonical)
 	}
 	return canonical, nil
+}
+
+// validatePRRequiredCheckCommand refuses, before anything runs, a required
+// check whose argv is empty, too long, or whose argv[0] does not resolve to
+// an executable outside the checkout: a check names a program the operator
+// installed, never one the pull request under review could have written.
+// The runner resolves argv[0] again before it starts the check, so what runs
+// is what was checked here or nothing.
+func validatePRRequiredCheckCommand(root string, rc PRRequiredCheck) *Error {
+	name := strings.TrimSpace(rc.Name)
+	if len(rc.Command) == 0 || strings.TrimSpace(rc.Command[0]) == "" {
+		return badRequest("required_check %q has no command", name)
+	}
+	if len(rc.Command) > maxPRRequiredCheckArgs {
+		return badRequest("required_check %q command has %d arguments; at most %d are allowed", name, len(rc.Command), maxPRRequiredCheckArgs)
+	}
+	for _, arg := range rc.Command {
+		if len(arg) > maxPRRequiredCheckArgBytes || strings.ContainsRune(arg, 0) {
+			return badRequest("required_check %q has an argument longer than %d bytes or holding a NUL", name, maxPRRequiredCheckArgBytes)
+		}
+	}
+	if _, err := resolveExternalVerifyBinary(root, rc.Command[0]); err != nil {
+		return badRequest("required_check %q: %v", name, err)
+	}
+	return nil
 }
 
 // defaultPRVerifyCmdRunnerForRoot returns a PRVerifyCmdRunner that resolves

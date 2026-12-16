@@ -2,8 +2,10 @@ package serve
 
 import (
 	"context"
+	json "encoding/json/v2"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -277,5 +279,74 @@ func TestPRReviewAutoFixWorktreeRejectsFailingAffectedTests(t *testing.T) {
 	_, err := mod.verifyAutoFixWorktree(context.Background(), wtDir, []string{"a.go"}, []string{"a_test.go"})
 	if err == nil {
 		t.Fatal("expected verifyAutoFixWorktree to reject failing affected tests")
+	}
+}
+
+// A required check names a program outside the checkout or the request is
+// refused with E_BAD_REQUEST before anything is reviewed or run: it used to be
+// accepted and reported not_run, so a caller could not tell a refused argv
+// from a check the host chose not to execute.
+func TestPRReviewRequiredCheckArgvZeroIsResolvedOutsideTheCheckout(t *testing.T) {
+	root, base, head := linearRepo(t, "package main\n\nfunc A() int { return 2 }\n")
+	if err := os.WriteFile(filepath.Join(root, "check.sh"), []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil { //nolint:gosec // G306: the test's own executable fixture
+		t.Fatal(err)
+	}
+	gitPath, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git not on PATH")
+	}
+	gitPath, err = filepath.EvalSymlinks(gitPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused := map[string][]string{
+		"empty command":           {},
+		"blank argv0":             {"  "},
+		"checkout-local absolute": {filepath.Join(root, "check.sh")},
+		"relative path":           {"./check.sh"},
+		"unresolvable name":       {"manvi-no-such-check-binary"},
+		"too many arguments":      append([]string{gitPath}, make([]string, maxPRRequiredCheckArgs)...),
+	}
+	for name, argv := range refused {
+		mod, calls := reviewModuleWith(t, nil)
+		resp := reviewRaw(t, mod, PRReviewParams{
+			CheckoutPath: root, BaseSHA: base, HeadSHA: head,
+			BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000},
+			RequiredChecks: []PRRequiredCheck{{Name: "lint", Command: argv}},
+		})
+		if resp.OK || resp.Error == nil || resp.Error.Code != ErrBadRequest {
+			t.Errorf("%s: want E_BAD_REQUEST, got ok=%v err=%+v", name, resp.OK, resp.Error)
+		}
+		if len(*calls) != 0 {
+			t.Errorf("%s: %d provider calls made for a refused request", name, len(*calls))
+		}
+	}
+
+	// A program outside the checkout is accepted; with execution not opted
+	// in it is reported not_run, never run.
+	mod, _ := reviewModuleWith(t, nil)
+	resp := reviewRaw(t, mod, PRReviewParams{
+		CheckoutPath: root, BaseSHA: base, HeadSHA: head,
+		BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000},
+		RequiredChecks: []PRRequiredCheck{{Name: "lint", Command: []string{gitPath, "--version"}}},
+	})
+	if !resp.OK {
+		t.Fatalf("an external argv[0] was refused: %+v", resp.Error)
+	}
+	var res PRReviewResult
+	if err := json.Unmarshal(resp.Result, &res); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, c := range res.Verification.Checks {
+		if c.Name == "lint" {
+			found = true
+			if c.Status != PRCheckNotRun {
+				t.Errorf("required check status = %q, want not_run when execution is not opted in", c.Status)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("required check missing from verification: %+v", res.Verification)
 	}
 }
