@@ -137,6 +137,20 @@ go -C manvi run ./cmd/manvibench --provider local --base-url http://127.0.0.1:80
 python3 bench/compare.py --tag constrained-ab --reference-config baseline
 ```
 
+Every local-model cell also records `local_server_version`, and a run whose
+server cannot attest one is refused before any episode starts. Ollama
+(`/api/version`) and vLLM (`/version`) report a version and need nothing
+extra; llama.cpp and LM Studio do not, so `run.py` and `manvibench` stop with
+an error naming the two ways on:
+
+- `--local-server-version <ver>` records the version you read off the server
+  yourself. It is refused if the server reports a different one.
+- `--allow-unversioned-server` opts out and stamps `"unversioned"`, a value
+  that never pools with a cell carrying a real version.
+
+Two local cells of a runtime other than Ollama whose versions are both
+unrecorded do not pool either. Both flags apply to local models only.
+
 A `--manifest` run stamps `external_suite`, `external_suite_version` and
 `external_split_id` from the manifest's top-level fields of the same names
 (`manifest`, `unknown` and the manifest's file name when absent).
