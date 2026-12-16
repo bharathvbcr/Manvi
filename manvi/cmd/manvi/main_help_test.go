@@ -34,7 +34,7 @@ func TestSubcommandHelpExitsZeroAndLeavesTreeUntouched(t *testing.T) {
 		"doctor", "gusset-check", "flags", "lease", "check", "allow",
 		"tool", "providers", "agents", "tiers", "budget", "local",
 		"use", "global", "pull", "push", "issues", "watch", "tui",
-		"map", "probe", "logo", "version", "--version", "run", "serve", "reflect",
+		"acp", "map", "probe", "logo", "version", "--version", "run", "serve", "reflect",
 	}
 	for _, cmd := range cmds {
 		for _, flag := range []string{"--help", "-h"} {
@@ -234,5 +234,65 @@ func TestServeAndNonLeadingHelpLeaveTreeUntouched(t *testing.T) {
 				t.Errorf("durable log missing start marker:\n%s", gotLog)
 			}
 		})
+	}
+}
+
+func TestACPHelpOutputsFullUsageIncludingPermissionMode(t *testing.T) {
+	h := newUseHarness(t)
+	for _, flag := range []string{"--help", "-h"} {
+		var out, notes bytes.Buffer
+		if st := exitStatus(&out, &notes, []string{"acp", flag}); st != 0 {
+			t.Fatalf("manvi acp %s exited %d (stdout=%q stderr=%q)", flag, st, out.String(), notes.String())
+		}
+		got := out.String()
+		if got != acpUsage {
+			t.Errorf("manvi acp %s did not print full acpUsage:\ngot:\n%s\nwant:\n%s", flag, got, acpUsage)
+		}
+		for _, want := range []string{"--stdio", "--mode", "--permission-mode", "--model"} {
+			if !strings.Contains(got, want) {
+				t.Errorf("manvi acp %s missing %q:\n%s", flag, want, got)
+			}
+		}
+	}
+	if _, err := os.Stat(filepath.Join(h.root, ".devcouncil")); !os.IsNotExist(err) {
+		t.Errorf("manvi acp --help created .devcouncil in %s", h.root)
+	}
+}
+
+// A command whose parser owns its help text must still answer -h/--help before
+// configuration loading: a retired env var that fails config boot is exactly
+// when an operator reaches for help.
+func TestParserOwnedHelpWorksWithoutConfigLoading(t *testing.T) {
+	t.Setenv("MANVI_LLM_PROVIDER_LOCAL_ENABLED", "1") // retired env var that fails config boot
+	want := map[string]string{
+		"flags":   "manvi flags set KEY VALUE",
+		"acp":     acpUsage,
+		"sandbox": sandboxUsage,
+	}
+	for cmd, marker := range want {
+		for _, flag := range []string{"--help", "-h"} {
+			var out, notes bytes.Buffer
+			if st := exitStatus(&out, &notes, []string{cmd, flag}); st != 0 {
+				t.Fatalf("manvi %s %s exited %d (stdout=%q stderr=%q)", cmd, flag, st, out.String(), notes.String())
+			}
+			if !strings.Contains(out.String(), marker) {
+				t.Errorf("manvi %s %s = %q, want it to contain %q", cmd, flag, out.String(), marker)
+			}
+		}
+	}
+}
+
+func TestVersionHelpWorksWithoutConfigLoading(t *testing.T) {
+	t.Setenv("MANVI_LLM_PROVIDER_LOCAL_ENABLED", "1") // retired env var that fails config boot
+	for _, cmd := range []string{"version", "--version"} {
+		for _, flag := range []string{"--help", "-h"} {
+			var out, notes bytes.Buffer
+			if st := exitStatus(&out, &notes, []string{cmd, flag}); st != 0 {
+				t.Fatalf("manvi %s %s exited %d (stdout=%q stderr=%q)", cmd, flag, st, out.String(), notes.String())
+			}
+			if !strings.Contains(out.String(), "manvi version, --version") {
+				t.Errorf("manvi %s %s = %q, want version usage", cmd, flag, out.String())
+			}
+		}
 	}
 }

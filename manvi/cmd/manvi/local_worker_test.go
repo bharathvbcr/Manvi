@@ -16,11 +16,8 @@ func TestLocalWorkerStaysOutOfHelpAndClidocs(t *testing.T) {
 	if strings.Contains(usage, localWorkerCommand) {
 		t.Fatalf("usage text names %s", localWorkerCommand)
 	}
-	if _, ok := subcommandHelp[localWorkerCommand]; ok {
-		t.Fatalf("subcommandHelp has an entry for %s", localWorkerCommand)
-	}
-	if lines := commandUsage(localWorkerCommand); lines != "" {
-		t.Fatalf("commandUsage(%s) = %q, want nothing", localWorkerCommand, lines)
+	if lines := clidocs.FormatCommandUsage(localWorkerCommand); lines != "" {
+		t.Fatalf("clidocs.FormatCommandUsage(%s) = %q, want nothing", localWorkerCommand, lines)
 	}
 	if _, ok := clidocs.LookupCommand(localWorkerCommand); ok {
 		t.Fatalf("clidocs documents %s", localWorkerCommand)
@@ -45,7 +42,7 @@ func TestLocalWorkerRefusesATerminalStdin(t *testing.T) {
 		t.Skipf("%s is not a character device here", os.DevNull)
 	}
 	var out strings.Builder
-	if err := runLocalWorker(tty, &out); !errors.Is(err, errLocalWorkerTerminal) {
+	if err := runLocalWorker(t.Context(), tty, &out); !errors.Is(err, errLocalWorkerTerminal) {
 		t.Fatalf("runLocalWorker(char device) = %v, want errLocalWorkerTerminal", err)
 	}
 	if out.Len() != 0 {
@@ -61,7 +58,7 @@ func TestLocalWorkerRefusesATerminalStdin(t *testing.T) {
 		t.Fatal("a pipe was taken for a terminal")
 	}
 	_ = w.Close() // EOF: the worker exits cleanly with nothing to serve
-	if err := runLocalWorker(r, &out); err != nil {
+	if err := runLocalWorker(t.Context(), r, &out); err != nil {
 		t.Fatalf("runLocalWorker(pipe at EOF) = %v, want nil", err)
 	}
 }

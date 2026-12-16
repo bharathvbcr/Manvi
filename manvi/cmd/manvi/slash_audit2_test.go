@@ -205,7 +205,7 @@ func TestSlashHelpAfterArgumentsIsHelpInTheFace(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := transcript(sink)
-	if !strings.Contains(got, "manvi check PATH") || strings.Contains(got, "ALLOW") {
+	if !strings.Contains(got, "manvi check (PATH | --cmd COMMAND)") || strings.Contains(got, "ALLOW") {
 		t.Fatalf("/check README.md --help did not answer with the usage:\n%s", got)
 	}
 }

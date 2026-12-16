@@ -802,6 +802,26 @@ _e = toolmod.scrubbed_env("/p", {"PATH": "/x", "LC_ALL": "C", "FOO_TOKEN": "t",
 check("B25 scrubbed_env keeps PATH, LANG and LC_*, drops everything else",
       set(_e) == {"PATH", "LC_ALL", "LANG", "HOME", "TMPDIR", "TMP", "TEMP"}, str(sorted(_e)))
 
+# A default rustup/cargo install lives under the real HOME, which the child
+# loses; its toolchain homes are pinned to the real directories instead.
+_real_home = tempfile.mkdtemp()
+os.makedirs(os.path.join(_real_home, ".rustup"))
+os.makedirs(os.path.join(_real_home, ".cargo"))
+_e = toolmod.scrubbed_env("/p", {"PATH": "/x", "HOME": _real_home})
+check("B25 scrubbed_env pins RUSTUP_HOME and CARGO_HOME to the real home's install",
+      _e.get("RUSTUP_HOME") == os.path.join(_real_home, ".rustup")
+      and _e.get("CARGO_HOME") == os.path.join(_real_home, ".cargo")
+      and _e["HOME"] == "/p", str(sorted(_e.items())))
+_e = toolmod.scrubbed_env("/p", {"PATH": "/x", "HOME": _real_home, "RUSTUP_HOME": "/opt/rustup"})
+check("B25 scrubbed_env keeps an explicit RUSTUP_HOME",
+      _e.get("RUSTUP_HOME") == "/opt/rustup", str(_e.get("RUSTUP_HOME")))
+_bare_home = tempfile.mkdtemp()
+_e = toolmod.scrubbed_env("/p", {"PATH": "/x", "HOME": _bare_home})
+check("B25 scrubbed_env adds no toolchain home that does not exist",
+      "RUSTUP_HOME" not in _e and "CARGO_HOME" not in _e, str(sorted(_e)))
+shutil.rmtree(_real_home, ignore_errors=True)
+shutil.rmtree(_bare_home, ignore_errors=True)
+
 # A logged write_file is recoverable in full from the episode log.
 _content = "".join(f"def f{i}(): return {i}\n" for i in range(200))
 _logged, _meta = log_args({"path": "a.py", "content": _content})
