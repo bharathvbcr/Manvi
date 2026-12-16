@@ -77,6 +77,9 @@ under **Unreleased** in the same commit as the code.
   - Migration: Hosts that parse `work.review.pr` results may read the new optional `verification` and `coverage` objects and `session_ids`; they are absent from older servers.
   - Migration: Hosts that send `required_checks`: name each check's program by an absolute path, or a bare name on `manvi serve`'s PATH, outside the reviewed checkout, or the request is refused with `E_BAD_REQUEST`; expect each to come back `not_run` from `manvi serve`, which raises the verdict to `needs_review`.
   - Migration: Upgrade `manvi serve` before sending `coverage_path`, `required_checks` or `run_affected_tests`: an older server refuses unknown params.
+- [waylode, jarvis, serve] `work.review.pr` now emits `dc.ReviewRecord` schema v2 via `dc.NewReviewRecord`, computing `prVerdict` before signing and mapping it fail-closed to `review_record.verdict` (`passed` only when `verdict.recommendation == "no_concerns_found"` and no open blocker exists in `review_record.findings`; `failed` otherwise). `contracts/serve.ops.schema.json` adds `review_record.verdict` and the v2 optional `ReviewFinding` fields (`category`, `confidence`, `persona`, `quote`). Protocol stays 1; every schema change is additive.
+  - Migration: Hosts that inspect `PRReviewResult.review_record` may read `verdict` (`passed` or `failed`) and the optional v2 finding fields (`category`, `confidence`, `persona`, `quote`); older servers omit them.
+  - Migration: Update `DevCouncil` consumers reading persisted `dc.ReviewRecord` rows to schema v2 (requiring `verdict`).
 
 ### Added
 

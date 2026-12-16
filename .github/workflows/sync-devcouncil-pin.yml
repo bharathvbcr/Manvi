@@ -89,6 +89,11 @@ jobs:
       - name: Verify pin-sync tests
         run: node --test scripts/sync-devcouncil-pin.test.mjs
 
+      - name: Run Manvi Go contract and serve tests
+        env:
+          CGO_ENABLED: "0"
+        run: go -C manvi test ./serve/... ./internal/contract/...
+
       - name: Open or update pin-sync pull request
         shell: bash
         env:

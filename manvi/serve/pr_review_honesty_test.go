@@ -17,6 +17,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/verify"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 )
 
@@ -458,9 +459,16 @@ func TestPRReviewBindsAcceptanceCriterionAndPassesJudgeReview(t *testing.T) {
 	}
 
 	t.Run("honest review binds criterion metadata and passes judgeReview", func(t *testing.T) {
+		t.Setenv("MANVI_VERIFY_BINARY", testsupport.DCVerify(t))
+		dm := &fakeBlastDevmap{data: blastFixture{
+			root: root, since: base, head: head, complete: true,
+			seeds: []blastSym{{"a.go", "A", 0}, {"b.go", "B", 0}},
+		}.json(t)}
 		mod := moduleAnswering(t, func(int) string { return "end_turn" }, func(int) string {
 			return `{"summary":"clean","findings":[]}`
 		})
+		mod.noGateRigor = false
+		mod.Deps.Devmap = func(string) DevmapClient { return dm }
 		mod.Deps.SigningKeyID = keyID
 		mod.Deps.SigningKey = priv
 
@@ -478,6 +486,9 @@ func TestPRReviewBindsAcceptanceCriterionAndPassesJudgeReview(t *testing.T) {
 			t.Fatalf("expected OK=true, got false: %+v", res)
 		}
 		rec := res.ReviewRecord
+		if rec.Verdict != dc.VerdictPassed {
+			t.Fatalf("verdict = %q, want %q (pr_verdict=%+v, pr_gate=%+v)", rec.Verdict, dc.VerdictPassed, res.Verdict, res.PRGate)
+		}
 		if rec.Harness != "manvi-serve" {
 			t.Fatalf("harness = %q, want manvi-serve", rec.Harness)
 		}

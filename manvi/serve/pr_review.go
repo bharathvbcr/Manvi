@@ -1117,21 +1117,23 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		critSum := sha256.Sum256([]byte("pr-review:" + params.BaseSHA + ".." + params.HeadSHA))
 		criterionSHA256 = hex.EncodeToString(critSum[:])
 	}
-	record := dc.ReviewRecord{
-		Schema:                dc.ReviewRecordSchema,
-		TaskID:                taskID,
-		AcceptanceCriterionID: acceptanceCriterionID,
-		SubjectHash:           subjectHash,
-		CriterionSHA256:       criterionSHA256,
-		Harness:               "manvi-serve",
-		Rubric:                rubric,
-		Isolation: dc.ReviewIsolation{
+	verdict := prVerdict(gate, completedCount, len(personas), recordFindings, prReviewIncomplete(diffScope.FilesOmitted), unanchored, reviewersAtCap, diffScope.IncrementalFromSHA, len(diffScope.FilesSkipped), verification.Checks)
+	recordVerdict := reviewRecordVerdict(verdict, recordFindings)
+	record := dc.NewReviewRecord(
+		taskID,
+		acceptanceCriterionID,
+		subjectHash,
+		criterionSHA256,
+		"manvi-serve",
+		rubric,
+		dc.ReviewIsolation{
 			Probe:  isoProbe,
 			Detail: isoDetail,
 		},
-		Reviewers: reviewerRuns,
-		Findings:  recordFindings,
-	}
+		reviewerRuns,
+		recordFindings,
+		recordVerdict,
+	)
 
 	keyID, privKey, pubKeyB64, keyErr := m.signingKey()
 	if keyErr != nil {
@@ -1155,7 +1157,6 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		storeReviewID = id
 	}
 
-	verdict := prVerdict(gate, completedCount, len(personas), recordFindings, prReviewIncomplete(diffScope.FilesOmitted), unanchored, reviewersAtCap, diffScope.IncrementalFromSHA, len(diffScope.FilesSkipped), verification.Checks)
 	gateDigest, err := prGateDigest(gate)
 	if err != nil {
 		return zero, &Error{Code: ErrInternal, Message: err.Error()}

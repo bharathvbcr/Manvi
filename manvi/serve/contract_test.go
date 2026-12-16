@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 	"github.com/bharathvbcr/Manvi/manvi/codingagent"
@@ -131,6 +132,14 @@ var contractFieldEnums = map[fieldKey][]string{
 	{reflect.TypeFor[RefineGround](), "status"}:                {"grounded", "unavailable", "no_symbols"},
 	{reflect.TypeFor[ServeArmedFollow](), "state"}:             {"ready", "launching"},
 	{reflect.TypeFor[ServeBlockedCheckout](), "kind"}:          {"hold", "restore_failed"},
+}
+
+// contractOptionalFields marks external struct fields added after the protocol 1
+// baseline as semantically optional in the protocol 1 serve contract so
+// additive-only compatibility checks pass while the field is still emitted in
+// every response.
+var contractOptionalFields = map[fieldKey]bool{
+	{reflect.TypeFor[dc.ReviewRecord](), "verdict"}: true,
 }
 
 // noServerControl stands in for a socket server where the contract only needs
@@ -303,6 +312,9 @@ func describeStructFields(t reflect.Type, dst map[string]*contractField, fromPoi
 			child.Required = false
 		}
 		applyContractTag(f, child)
+		if contractOptionalFields[fieldKey{t, name}] {
+			child.Required = false
+		}
 		if len(child.Enum) == 0 {
 			if vals, ok := contractFieldEnums[fieldKey{t, name}]; ok {
 				child.Enum = slices.Clone(vals)
