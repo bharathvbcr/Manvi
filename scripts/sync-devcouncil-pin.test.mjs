@@ -137,4 +137,14 @@ describe("Manvi sync-devcouncil-pin", () => {
     assert.match(wf, /goModPinProblems/, "workflow must check manvi/go.mod against scripts/module-pins.txt");
     assert.match(wf, /git add scripts\/module-pins\.txt scripts\/install\.sh manvi\/go\.mod manvi\/go\.sum/);
   });
+
+  it("verifies crates/Cargo.toml loads against the synced DevCouncil commit before opening a PR", () => {
+    const wf = readFileSync(path.join(REPO_ROOT, ".github", "workflows", "sync-devcouncil-pin.yml"), "utf8");
+    const fetchIdx = wf.indexOf("git -C \"$devcouncil_dir\" fetch --depth 1 origin \"$commit\"");
+    const metadataIdx = wf.indexOf("cargo metadata --manifest-path crates/Cargo.toml --no-deps --offline");
+    const prIdx = wf.indexOf("Open or update pin-sync pull request");
+    assert.ok(fetchIdx >= 0, "workflow must fetch DevCouncil at the synced commit");
+    assert.ok(metadataIdx > fetchIdx, "workflow must run cargo metadata after checking out DevCouncil");
+    assert.ok(prIdx > metadataIdx, "workflow must verify cargo metadata before opening the pin-sync PR");
+  });
 });
