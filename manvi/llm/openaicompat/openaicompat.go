@@ -707,24 +707,22 @@ func (a *Adapter) buildRequestWithMode(req llm.Request, mode ToolMode) (*wireReq
 		out.Options = &ollamaOptions{NumCtx: req.NumCtx}
 	}
 	textFallbackToolsActive := mode == ToolModeTextFallback && !req.NoToolCalls && len(req.Tools) > 0
-	// Text-fallback tool steps ask the model to emit <tool_call> XML blocks
-	// and may also attach a llama.cpp GBNF grammar. Sending response_format
-	// alongside either blocks tool emission or triggers server-side grammar
-	// conflicts, so it is omitted on active text-fallback tool steps.
-	// Tool-free requests (including JSON repair passes) and native-tool
-	// requests keep response_format unchanged. Constrained-decoding fields
-	// (grammar, guided_json) are attached only when no response_format goes
-	// out, so the two are never serialized in one payload.
-	if !a.opts.DisableResponseFormat && req.ResponseFormat != nil && !textFallbackToolsActive {
-		out.ResponseFormat = req.ResponseFormat
-	}
-	if a.opts.SendConstrainedTools && !req.NoToolCalls && len(req.Tools) > 0 && out.ResponseFormat == nil {
+	if a.opts.SendConstrainedTools && !req.NoToolCalls && len(req.Tools) > 0 {
 		if g := strings.TrimSpace(req.Grammar); g != "" && mode == ToolModeTextFallback {
 			out.Grammar = g
 		}
 		if gj := bytes.TrimSpace(req.GuidedJSON); len(gj) > 0 {
 			out.GuidedJSON = gj
 		}
+	}
+	// Text-fallback tool steps ask the model to emit <tool_call> XML blocks
+	// and may also attach a llama.cpp GBNF grammar. Sending response_format
+	// alongside either blocks tool emission or triggers server-side grammar
+	// conflicts, so omit it on active text-fallback tool steps and whenever a
+	// wire grammar is set. Tool-free requests (including JSON repair passes)
+	// and native-tool requests keep response_format unchanged.
+	if !a.opts.DisableResponseFormat && req.ResponseFormat != nil && !textFallbackToolsActive && out.Grammar == "" {
+		out.ResponseFormat = req.ResponseFormat
 	}
 	system := req.System
 	if textFallbackToolsActive {

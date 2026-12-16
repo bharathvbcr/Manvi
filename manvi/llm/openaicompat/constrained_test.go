@@ -248,8 +248,7 @@ func TestGrammarNeverAccompaniesWireTools(t *testing.T) {
 }
 
 // TestGrammarNeverAccompaniesResponseFormat pins that buildRequestWithMode
-// never emits grammar or guided_json on the same wire request as
-// response_format.
+// never emits a grammar on the same wire request as response_format.
 func TestGrammarNeverAccompaniesResponseFormat(t *testing.T) {
 	a := New(Options{
 		Name:                 "local",
@@ -265,8 +264,7 @@ func TestGrammarNeverAccompaniesResponseFormat(t *testing.T) {
 			Name:        "read_file",
 			InputSchema: json.RawMessage(`{"type":"object"}`),
 		}},
-		Grammar:    `root ::= "ok"`,
-		GuidedJSON: json.RawMessage(`{"type":"object"}`),
+		Grammar: `root ::= "ok"`,
 		ResponseFormat: &llm.ResponseFormat{
 			Type: "json_schema",
 			JSONSchema: &llm.JSONSchemaSpec{
@@ -290,8 +288,8 @@ func TestGrammarNeverAccompaniesResponseFormat(t *testing.T) {
 		t.Fatalf("text-fallback grammar = %q, want the request's grammar", text.Grammar)
 	}
 
-	// A native-tool step keeps response_format, so neither grammar nor
-	// guided_json may accompany it.
+	// A native-tool step keeps response_format; a grammar rides only
+	// text-prompt tool steps, so it may not accompany it.
 	native, err := a.buildRequestWithMode(req, ToolModeNative)
 	if err != nil {
 		t.Fatalf("buildRequestWithMode(native): %v", err)
@@ -299,13 +297,13 @@ func TestGrammarNeverAccompaniesResponseFormat(t *testing.T) {
 	if native.ResponseFormat == nil {
 		t.Fatal("native-tool step must preserve response_format")
 	}
-	if native.Grammar != "" || len(native.GuidedJSON) > 0 {
-		t.Fatalf("expected Grammar and GuidedJSON omitted alongside ResponseFormat, got grammar=%q guided=%q", native.Grammar, string(native.GuidedJSON))
+	if native.Grammar != "" {
+		t.Fatalf("expected Grammar omitted alongside ResponseFormat, got %q", native.Grammar)
 	}
 
 	for name, wire := range map[string]*wireRequest{"text fallback": text, "native": native} {
-		if wire.ResponseFormat != nil && (wire.Grammar != "" || len(wire.GuidedJSON) > 0) {
-			t.Fatalf("%s: response_format serialized alongside a constrained-decoding field", name)
+		if wire.ResponseFormat != nil && wire.Grammar != "" {
+			t.Fatalf("%s: response_format serialized alongside a grammar", name)
 		}
 	}
 }
