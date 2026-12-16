@@ -108,6 +108,39 @@ except in `no-nativetools`.
 what makes a cell reproducible; omitting `--seed` on a multi-repeat run still
 pins to `0 .. repeat-1`.
 
+### Protocol contract and constrained tool decoding A/B
+
+The protocol stamp's required keys live in one file,
+`manvi/cmd/manvibench/protocol_schema.json`. `manvibench` embeds it and
+`mh/pool.py` reads it, so the Go runner and the Python pooling code cannot
+disagree about what a protocol is. A stamp that declares
+`protocol_schema_version` must carry every key in that file:
+`manvibench` refuses to write an episode or `summary.json` without one, and
+`compare.py` treats an omitted key on a versioned stamp as drift rather than
+as agreement. Stamps written before the schema existed keep comparing as they
+did, with an absent `strict_tool_decoding` read as `false`.
+
+`manvibench --provider local --strict-tool-decoding` (or
+`MANVI_EXP_LOCAL_CONSTRAINED_TOOLS=1`) asks the local adapter for constrained
+tool decoding. The cell's `strict_tool_decoding` records whether the adapter
+applies it, not whether it was asked: the grammar is sent only to llama.cpp,
+in text-prompt tool mode, so the same flag against Ollama, vLLM or LM Studio
+stamps `false` and says so in the run notes. A constrained cell never pools
+with an unconstrained one. A paired A/B on llama.cpp, with pinned seeds:
+
+```bash
+go -C manvi run ./cmd/manvibench --provider local --base-url http://127.0.0.1:8080/v1 \
+  --model "<model-id>" --config baseline --tag constrained-ab --seed 0 --repeat 5 --max-steps 40
+go -C manvi run ./cmd/manvibench --provider local --base-url http://127.0.0.1:8080/v1 \
+  --model "<model-id>" --config constrained --tag constrained-ab --seed 0 --repeat 5 --max-steps 40 \
+  --strict-tool-decoding
+python3 bench/compare.py --tag constrained-ab --reference-config baseline
+```
+
+A `--manifest` run stamps `external_suite`, `external_suite_version` and
+`external_split_id` from the manifest's top-level fields of the same names
+(`manifest`, `unknown` and the manifest's file name when absent).
+
 ### API-served arms (Cerebras)
 
 Two hosted models are addressable, in addition to local ollama:
