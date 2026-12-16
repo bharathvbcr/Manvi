@@ -852,7 +852,7 @@ func TestStreamRetryLLMRequestListenerRunsOnceAndReRunsOnOverflow(t *testing.T) 
 	}
 }
 
-func TestStreamRetryPrunesFailedChunksFromLogEvents(t *testing.T) {
+func TestStreamRetryKeepsFailedChunksInLogAndOutOfSettledView(t *testing.T) {
 	prov := &scriptedStreamProvider{
 		attempts: []scriptedAttempt{
 			{
@@ -902,28 +902,42 @@ func TestStreamRetryPrunesFailedChunksFromLogEvents(t *testing.T) {
 		t.Fatalf("expected live observers to see partial chunks before retry, got %v", liveChunks)
 	}
 
-	// Retained log.Events() must exclude discarded partial chunks and keep StreamRetried + replacement chunks.
-	var retainedTexts []string
-	var sawRetried bool
-	for _, e := range log.Events() {
-		if e.Type == session.StreamRetried {
-			sawRetried = true
-		}
-		if e.Type == session.AssistantChunk {
-			var c llm.Chunk
-			if err := json.Unmarshal(e.Data, &c); err != nil {
-				t.Fatal(err)
+	chunkTexts := func(events []session.Event) (texts []string, sawRetried bool) {
+		for _, e := range events {
+			if e.Type == session.StreamRetried {
+				sawRetried = true
 			}
-			retainedTexts = append(retainedTexts, c.Text)
-			if strings.Contains(c.Text, "discarded") {
-				t.Fatalf("log.Events() leaked discarded partial chunk: %q", c.Text)
+			if e.Type == session.AssistantChunk {
+				var c llm.Chunk
+				if err := json.Unmarshal(e.Data, &c); err != nil {
+					t.Fatal(err)
+				}
+				texts = append(texts, c.Text)
 			}
 		}
+		return texts, sawRetried
 	}
+
+	// The log is append-only: the failed attempt's chunks stay in it.
+	logged, sawRetried := chunkTexts(log.Events())
 	if !sawRetried {
 		t.Fatal("expected session.StreamRetried in log.Events()")
 	}
-	if len(retainedTexts) != 1 || retainedTexts[0] != "clean final reply" {
-		t.Fatalf("retained AssistantChunk texts = %v, want [clean final reply]", retainedTexts)
+	if len(logged) != 3 || logged[0] != "discarded partial 1" || logged[2] != "clean final reply" {
+		t.Fatalf("logged AssistantChunk texts = %v, want both failed-attempt chunks then the replacement", logged)
+	}
+
+	// The settled view drops them and keeps the retry and the replacement.
+	settled, sawRetried := chunkTexts(session.WithoutSupersededChunks(log.Events()))
+	if !sawRetried {
+		t.Fatal("settled view dropped session.StreamRetried")
+	}
+	if len(settled) != 1 || settled[0] != "clean final reply" {
+		t.Fatalf("settled AssistantChunk texts = %v, want [clean final reply]", settled)
+	}
+	for _, text := range settled {
+		if strings.Contains(text, "discarded") {
+			t.Fatalf("settled view leaked discarded partial chunk: %q", text)
+		}
 	}
 }

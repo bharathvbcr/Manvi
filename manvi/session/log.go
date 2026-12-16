@@ -539,10 +539,8 @@ type Log struct {
 	// changed once appended, and re-encoding a long session's every event
 	// each turn was the bulk of what a save cost. Empty for an event not yet
 	// needed, and always for a chunk, which is never saved. It can be shorter
-	// than events, and is only ever extended (or truncated when failed-attempt
-	// chunks are pruned on StreamRetried, which increments encGen).
-	enc    []json.RawMessage
-	encGen uint64
+	// than events, and is only ever extended.
+	enc []json.RawMessage
 
 	// dropCache caches already-recorded provenance drop keys for the current
 	// post-trim history (see provenance.go). Guarded by mu.
@@ -1325,8 +1323,6 @@ func (l *Log) Append(t Type, payload any) (Event, error) {
 		l.step = 0
 	case StepStart:
 		l.step++
-	case StreamRetried:
-		l.pruneFailedChunksLocked()
 	}
 
 	l.seq++
@@ -1358,47 +1354,47 @@ func (l *Log) Append(t Type, payload any) (Event, error) {
 	return cloneEvent(event), nil
 }
 
-// pruneFailedChunksLocked removes AssistantChunk events belonging to the failed
-// stream attempt immediately preceding a StreamRetried event. Live observers
-// already received those chunks as they arrived, so live streaming is
-// preserved while in-memory log.Events() consumers (such as post-run
-// transcripts) see only settled or non-discarded chunks alongside the retry
-// notice. Caller holds l.mu.
-func (l *Log) pruneFailedChunksLocked() {
-	start := len(l.events)
-	for start > 0 {
-		switch l.events[start-1].Type {
-		case TurnStart, TurnEnd, StepStart, StepEnd, AssistantMessage, StreamRetried:
-			goto done
+// WithoutSupersededChunks returns events without the AssistantChunk events of
+// stream attempts that a later StreamRetried discarded.
+//
+// The log itself is append-only: those chunks stay in it, because live
+// observers were shown them and enc, dropCache and the save cursor index into
+// the event slice. A projection that reads the log after the fact — a
+// transcript, say — is where a failed attempt's partial text has to go, or it
+// reads as part of the reply the retry replaced. An attempt's chunks are the
+// ones since the last turn, step or message boundary; a StreamRetried after
+// them marks them superseded, and the events around them are kept as they
+// are, including the StreamRetried notice itself. The returned slice is new;
+// events is not modified.
+func WithoutSupersededChunks(events []Event) []Event {
+	var pending []int
+	var superseded map[int]struct{}
+	for i, e := range events {
+		switch e.Type {
+		case AssistantChunk:
+			pending = append(pending, i)
+		case StreamRetried:
+			if len(pending) > 0 {
+				if superseded == nil {
+					superseded = make(map[int]struct{}, len(pending))
+				}
+				for _, j := range pending {
+					superseded[j] = struct{}{}
+				}
+			}
+			pending = pending[:0]
+		case TurnStart, TurnEnd, StepStart, StepEnd, AssistantMessage:
+			pending = pending[:0]
 		}
-		start--
 	}
-done:
-	firstRemoved := -1
-	for i := start; i < len(l.events); i++ {
-		if l.events[i].Type == AssistantChunk {
-			firstRemoved = i
-			break
+	out := make([]Event, 0, len(events)-len(superseded))
+	for i, e := range events {
+		if _, drop := superseded[i]; drop {
+			continue
 		}
+		out = append(out, e)
 	}
-	if firstRemoved < 0 {
-		return
-	}
-	kept := l.events[:firstRemoved]
-	for i := firstRemoved + 1; i < len(l.events); i++ {
-		if l.events[i].Type != AssistantChunk {
-			kept = append(kept, l.events[i])
-		}
-	}
-	clear(l.events[len(kept):])
-	l.events = kept
-	if len(l.enc) > firstRemoved {
-		l.enc = l.enc[:firstRemoved:firstRemoved]
-	}
-	l.encGen++
-	if l.dropCache.scanned > firstRemoved {
-		l.dropCache.scanned = firstRemoved
-	}
+	return out
 }
 
 // checkCompactionLocked refuses a compaction that names a result the log does
@@ -1648,7 +1644,6 @@ func (l *Log) persistableEncoded() ([]Event, []json.RawMessage, error) {
 	l.mu.RLock()
 	events := append([]Event(nil), l.events...)
 	known := l.enc
-	gen := l.encGen
 	l.mu.RUnlock()
 
 	fresh := make([]json.RawMessage, 0, len(events)-len(known))
@@ -1663,10 +1658,10 @@ func (l *Log) persistableEncoded() ([]Event, []json.RawMessage, error) {
 		}
 		fresh = append(fresh, encoded)
 	}
-	// A concurrent save may have extended the cache first, or a StreamRetried
-	// prune may have moved encGen; only extend when neither happened.
+	// A concurrent save may have extended the cache first; its entries are the
+	// same bytes, so whichever got there is kept and this one's are not.
 	l.mu.Lock()
-	if l.encGen == gen && len(l.enc) == len(known) {
+	if len(l.enc) == len(known) {
 		l.enc = append(l.enc, fresh...)
 	}
 	l.mu.Unlock()
