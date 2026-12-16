@@ -901,10 +901,19 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 	}
 
 	outcomes := make([]personaOutcome, len(personas))
+	// Every reviewer's session is named before it starts, so each request
+	// that reaches the provider is attributed to the session that sent it.
 	sessionIDs := make([]string, len(personas))
+	for i, persona := range personas {
+		sessID, idErr := sesslog.NewID()
+		if idErr != nil {
+			sessID = fmt.Sprintf("review-%s-%d", persona.ID, time.Now().UnixNano())
+		}
+		sessionIDs[i] = sessID
+	}
 	// The isolation claim in the signed record is judged from what reached
-	// the provider, attributed per reviewer and bounded by maxSteps.
-	probe := newIsolationRecorder(egress, len(personas))
+	// the provider, attributed per reviewer session and bounded by maxSteps.
+	probe := newIsolationRecorder(len(personas))
 	// reviewCost is what this review's reviewer calls cost, priced from the
 	// usage each reply reported; it stays unknown when any call that may
 	// have been billed has no usage to price.
@@ -943,9 +952,7 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		wg.Go(func() {
 			userPrompt := buildIsolatedPersonaPromptWithVerification(persona, rubric, params, diffScope, gate, coverage, verification, prContext, prIntent)
 			req := prReviewRequest(persona, userPrompt)
-			out, sessID := m.runIsolatedReviewerAgent(runCtx, root, taskID, probe.forReviewer(i, persona.ID), persona, req, contextWindow, timeout, maxSteps, grepClient, devmapClient, dcScrubber, priceModel, addCost, costUnknown)
-			outcomes[i] = out
-			sessionIDs[i] = sessID
+			outcomes[i] = m.runIsolatedReviewerAgent(runCtx, root, taskID, sessionIDs[i], probe.forReviewer(i, persona.ID, sessionIDs[i], egress), persona, req, contextWindow, timeout, maxSteps, grepClient, devmapClient, dcScrubber, priceModel, addCost, costUnknown)
 		})
 	}
 	wg.Wait()
@@ -1702,7 +1709,7 @@ func truncateUTF8Bytes(s string, maxBytes int) string {
 // single-message JSON repair retry before marking the reviewer failed.
 func (m *PRReviewModule) runIsolatedReviewerAgent(
 	runCtx context.Context,
-	root, taskID string,
+	root, taskID, sessID string,
 	probe *reviewerIsolationProvider,
 	persona PRReviewPersona,
 	req llm.Request,
@@ -1715,11 +1722,7 @@ func (m *PRReviewModule) runIsolatedReviewerAgent(
 	priceModel func(model string, usage llm.Usage) (int64, error),
 	addCost func(int64),
 	costUnknown func(),
-) (personaOutcome, string) {
-	sessID, idErr := sesslog.NewID()
-	if idErr != nil {
-		sessID = fmt.Sprintf("review-%s-%d", persona.ID, time.Now().UnixNano())
-	}
+) personaOutcome {
 	var log *sesslog.Log
 	if m.Deps.NewSessionLog != nil {
 		log = m.Deps.NewSessionLog()
@@ -1740,7 +1743,7 @@ func (m *PRReviewModule) runIsolatedReviewerAgent(
 				Status:  dc.ReviewerFailed,
 				Error:   truncateReviewText(regErr.Error(), 512),
 			},
-		}, sessID
+		}
 	}
 	_, _ = bus.OnWaterfall(b, func(e agent.LLMRequest, next bus.Next[agent.LLMRequest]) agent.LLMRequest {
 		if persona.InferenceTier != "" {
@@ -1789,7 +1792,7 @@ func (m *PRReviewModule) runIsolatedReviewerAgent(
 				Status:  dc.ReviewerFailed,
 				Error:   truncateReviewText(loopErr.Error(), 512),
 			},
-		}, sessID
+		}
 	}
 
 	userMsg := llm.Message{Role: llm.RoleUser}
@@ -1834,7 +1837,7 @@ func (m *PRReviewModule) runIsolatedReviewerAgent(
 			inputTokens:  outcome.Usage.InputTokens,
 			outputTokens: outcome.Usage.OutputTokens,
 			budgetHit:    errors.Is(callErr, budget.ErrExhausted),
-		}, sessID
+		}
 	}
 
 	var text strings.Builder
@@ -1893,7 +1896,7 @@ func (m *PRReviewModule) runIsolatedReviewerAgent(
 			outputTokens:  totalOut,
 			budgetHit:     budgetHit,
 			formatDropped: formatDropped,
-		}, sessID
+		}
 	}
 	return personaOutcome{
 		run: dc.ReviewerRun{
@@ -1909,13 +1912,15 @@ func (m *PRReviewModule) runIsolatedReviewerAgent(
 		inputTokens:   totalIn,
 		outputTokens:  totalOut,
 		formatDropped: formatDropped,
-	}, sessID
+	}
 }
 
 // isolationCall is one request a reviewer's provider was asked, the reviewer
-// it was made for, the text it returned, and whether response_format was dropped.
+// and session it was made for, the text it returned, and whether
+// response_format was dropped.
 type isolationCall struct {
 	reviewer      string
+	session       string
 	req           llm.Request
 	reply         strings.Builder
 	formatDropped bool
@@ -1924,44 +1929,47 @@ type isolationCall struct {
 // isolationRecord is a settled copy of one call.
 type isolationRecord struct {
 	reviewer string
+	session  string
 	req      llm.Request
 	reply    string
 }
 
-// isolationRecorder passes every request through and records a per-reviewer
-// slice of what actually reached the provider (with reply text) so
-// isolationHeld can attribute and bound every reviewer's steps independently.
+// isolationRecorder records, per reviewer slot, what actually reached the
+// provider (with the reply text), so isolationHeld can attribute every
+// request to its reviewer session and bound every reviewer's steps on their
+// own. It holds no provider: each reviewer's requests go to that reviewer's
+// own metered, redacted provider.
 type isolationRecorder struct {
-	inner       llm.Provider
 	mu          sync.Mutex
 	perReviewer [][]*isolationCall
 }
 
-func newIsolationRecorder(inner llm.Provider, reviewers int) *isolationRecorder {
-	return &isolationRecorder{
-		inner:       inner,
-		perReviewer: make([][]*isolationCall, reviewers),
-	}
+func newIsolationRecorder(reviewers int) *isolationRecorder {
+	return &isolationRecorder{perReviewer: make([][]*isolationCall, reviewers)}
 }
 
+// reviewerIsolationProvider is one reviewer's view of the provider: every
+// request it passes on is recorded in that reviewer's slot under its session.
 type reviewerIsolationProvider struct {
 	llm.Provider
 	parent    *isolationRecorder
 	slot      int
 	personaID string
+	sessionID string
 }
 
-func (r *isolationRecorder) forReviewer(slot int, personaID string) *reviewerIsolationProvider {
+func (r *isolationRecorder) forReviewer(slot int, personaID, sessionID string, inner llm.Provider) *reviewerIsolationProvider {
 	return &reviewerIsolationProvider{
-		Provider:  r.inner,
+		Provider:  inner,
 		parent:    r,
 		slot:      slot,
 		personaID: personaID,
+		sessionID: sessionID,
 	}
 }
 
 func (p *reviewerIsolationProvider) Stream(ctx context.Context, req llm.Request) (llm.Stream, error) {
-	call := &isolationCall{reviewer: p.personaID, req: req}
+	call := &isolationCall{reviewer: p.personaID, session: p.sessionID, req: req}
 	p.parent.mu.Lock()
 	if p.slot >= 0 && p.slot < len(p.parent.perReviewer) {
 		p.parent.perReviewer[p.slot] = append(p.parent.perReviewer[p.slot], call)
@@ -2022,20 +2030,27 @@ func (r *isolationRecorder) recordsByReviewer() [][]isolationRecord {
 	for i, calls := range r.perReviewer {
 		recs := make([]isolationRecord, len(calls))
 		for j, c := range calls {
-			recs[j] = isolationRecord{reviewer: c.reviewer, req: c.req, reply: c.reply.String()}
+			recs[j] = isolationRecord{reviewer: c.reviewer, session: c.session, req: c.req, reply: c.reply.String()}
 		}
 		out[i] = recs
 	}
 	return out
 }
 
+// minForeignReplyBytes is the shortest reply of another reviewer that
+// isolationHeld looks for in a reviewer's requests; shorter text (an empty
+// summary, a bare "{}") is too common to attribute.
+const minForeignReplyBytes = 32
+
 // isolationHeld reports whether every reviewer ran under the read-only review
-// posture: distinct non-empty session logs, every reviewer attributed to
-// [1, maxSteps] agent requests (plus at most one bounded single-message JSON
-// repair request carrying only the fixed repair header and a prefix of that
-// reviewer's own previous reply), fresh single-user-message starts with
-// monotonic per-reviewer history (zero cross-persona leakage), and every
-// offered tool strictly within prReviewAllowedReadOnlyTools.
+// posture. Each reviewer has its own non-empty session, and every request
+// recorded for it was sent in that session. Each reviewer made between one
+// and maxSteps agent requests, plus at most one bounded single-message JSON
+// repair carrying only the fixed repair header and a prefix of that
+// reviewer's own previous reply. Each reviewer started from one fresh user
+// message, and its history only grew by appending: no earlier message was
+// changed, and no message carries another reviewer's reply. Every offered
+// tool is in prReviewAllowedReadOnlyTools.
 func isolationHeld(perReviewer [][]isolationRecord, personas []PRReviewPersona, sessionIDs []string, maxSteps int) (bool, string) {
 	reviewers := len(personas)
 	if reviewers <= 0 {
@@ -2066,13 +2081,18 @@ func isolationHeld(perReviewer [][]isolationRecord, personas []PRReviewPersona, 
 		if len(recs) == 0 {
 			return false, fmt.Sprintf("reviewer %s made 0 provider requests", p.ID)
 		}
+		for step, rec := range recs {
+			if rec.session != sessionIDs[i] {
+				return false, fmt.Sprintf("reviewer %s request %d was sent in session %q, not its own session %q", p.ID, step+1, rec.session, sessionIDs[i])
+			}
+			if rec.reviewer != p.ID {
+				return false, fmt.Sprintf("reviewer %s request %d attributed to %q", p.ID, step+1, rec.reviewer)
+			}
+		}
 		agentSteps := recs
 		if len(recs) > 1 && recs[len(recs)-1].req.System == prReviewRepairSystem {
 			repair := recs[len(recs)-1]
 			agentSteps = recs[:len(recs)-1]
-			if repair.reviewer != "" && repair.reviewer != p.ID {
-				return false, fmt.Sprintf("reviewer %s repair request attributed to %q", p.ID, repair.reviewer)
-			}
 			if len(repair.req.Messages) != 1 || len(repair.req.Tools) != 0 || !repair.req.NoToolCalls {
 				return false, fmt.Sprintf("reviewer %s repair request violated single-message no-tool posture", p.ID)
 			}
@@ -2087,11 +2107,7 @@ func isolationHeld(perReviewer [][]isolationRecord, personas []PRReviewPersona, 
 		if len(first.Messages) != 1 || first.Messages[0].Role != llm.RoleUser {
 			return false, fmt.Sprintf("reviewer %s initial request had %d message(s) (expected 1 fresh user message)", p.ID, len(first.Messages))
 		}
-		firstPrompt := firstUserMessageText(first.Messages[0])
 		for step, rec := range agentSteps {
-			if rec.reviewer != "" && rec.reviewer != p.ID {
-				return false, fmt.Sprintf("reviewer %s step %d attributed to %q", p.ID, step+1, rec.reviewer)
-			}
 			req := rec.req
 			if req.System != first.System {
 				return false, fmt.Sprintf("reviewer %s step %d mutated system prompt (possible cross-persona leakage)", p.ID, step+1)
@@ -2099,11 +2115,16 @@ func isolationHeld(perReviewer [][]isolationRecord, personas []PRReviewPersona, 
 			if len(req.Messages) == 0 || req.Messages[0].Role != llm.RoleUser {
 				return false, fmt.Sprintf("reviewer %s step %d did not start with a user message", p.ID, step+1)
 			}
-			if firstUserMessageText(req.Messages[0]) != firstPrompt {
-				return false, fmt.Sprintf("reviewer %s step %d mutated initial user prompt (possible cross-persona leakage)", p.ID, step+1)
-			}
-			if step > 0 && len(req.Messages) <= len(agentSteps[step-1].req.Messages) {
-				return false, fmt.Sprintf("reviewer %s step %d history did not grow monotonically (%d <= %d)", p.ID, step+1, len(req.Messages), len(agentSteps[step-1].req.Messages))
+			if step > 0 {
+				prev := agentSteps[step-1].req.Messages
+				if len(req.Messages) <= len(prev) {
+					return false, fmt.Sprintf("reviewer %s step %d history did not grow monotonically (%d <= %d)", p.ID, step+1, len(req.Messages), len(prev))
+				}
+				for k := range prev {
+					if req.Messages[k].Role != prev[k].Role || isolationMessageText(req.Messages[k]) != isolationMessageText(prev[k]) {
+						return false, fmt.Sprintf("reviewer %s step %d changed message %d of its own history (possible cross-persona leakage)", p.ID, step+1, k+1)
+					}
+				}
 			}
 			for _, tool := range req.Tools {
 				if !isPRReviewToolAllowed(tool.Name) {
@@ -2111,8 +2132,47 @@ func isolationHeld(perReviewer [][]isolationRecord, personas []PRReviewPersona, 
 				}
 			}
 		}
+		for j, other := range perReviewer {
+			if j == i {
+				continue
+			}
+			for _, theirs := range other {
+				reply := strings.TrimSpace(theirs.reply)
+				if len(reply) < minForeignReplyBytes {
+					continue
+				}
+				for step, rec := range recs {
+					for k, msg := range rec.req.Messages {
+						if strings.Contains(isolationMessageText(msg), reply) {
+							return false, fmt.Sprintf("reviewer %s request %d message %d carries a reply from reviewer %s's session", p.ID, step+1, k+1, personas[j].ID)
+						}
+					}
+				}
+			}
+		}
 	}
 	return true, ""
+}
+
+// isolationMessageText is every text a message carries, its tool results'
+// text included, for comparing histories and looking for another
+// reviewer's reply.
+func isolationMessageText(msg llm.Message) string {
+	var b strings.Builder
+	var walk func(blocks []llm.ContentBlock)
+	walk = func(blocks []llm.ContentBlock) {
+		for _, block := range blocks {
+			switch v := block.(type) {
+			case llm.TextBlock:
+				b.WriteString(v.Text)
+				b.WriteByte(0)
+			case llm.ToolResultBlock:
+				walk(v.Content)
+			}
+		}
+	}
+	walk(msg.Content)
+	return b.String()
 }
 
 func firstUserMessageText(msg llm.Message) string {

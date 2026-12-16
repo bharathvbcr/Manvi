@@ -343,7 +343,11 @@ func TestPRReviewMalformedJSONTriggersOneShotRepairRetry(t *testing.T) {
 		repairA := prReviewJSONRepairRequest(a, review, replyA, 0)
 		repairB := prReviewJSONRepairRequest(b, review, replyB, 0)
 		rec := func(reviewer string, req llm.Request, reply string) isolationRecord {
-			return isolationRecord{reviewer: reviewer, req: req, reply: reply}
+			session := "s1"
+			if reviewer == "b" {
+				session = "s2"
+			}
+			return isolationRecord{reviewer: reviewer, session: session, req: req, reply: reply}
 		}
 
 		group := func(recs []isolationRecord) [][]isolationRecord {
