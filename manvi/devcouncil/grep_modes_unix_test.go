@@ -17,4 +17,8 @@ var grepGateSuitesUnix = []struct {
 	{"TestW21GrepRenameOverBeforeRelistIsPatternIndependent", TestW21GrepRenameOverBeforeRelistIsPatternIndependent},
 	{"TestW21GrepLinkMadeAfterTheEnginesRelistIsRejudgedPatternIndependent", TestW21GrepLinkMadeAfterTheEnginesRelistIsRejudgedPatternIndependent},
 	{"TestW21GrepLinkPresentAtListingRemovedBeforeSearchIsPatternIndependent", TestW21GrepLinkPresentAtListingRemovedBeforeSearchIsPatternIndependent},
+	{"TestZadvW17GrepRaceErrorLeaksPerPatternBit", TestZadvW17GrepRaceErrorLeaksPerPatternBit},
+	{"TestZadvW17CandidateAAloneStillLeaksThroughTheWithheldReport", TestZadvW17CandidateAAloneStillLeaksThroughTheWithheldReport},
+	{"TestGrepLinkToAWithheldFileMidSearchIsPatternIndependent", TestGrepLinkToAWithheldFileMidSearchIsPatternIndependent},
+	{"TestGrepHardLinkFromOutsideTheRootTakesTheFullPath", TestGrepHardLinkFromOutsideTheRootTakesTheFullPath},
 }
