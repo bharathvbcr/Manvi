@@ -736,13 +736,19 @@ func Run(ctx context.Context, client *devmap.Client, q Query) (devmap.AdvancedRe
 			advQ.Budget = 2000
 		}
 		res, err := client.Advanced(ctx, advQ)
-		if err != nil {
+		if err == nil {
+			if len(res.Data) > DefaultMaxOutputBytes {
+				return devmap.AdvancedResult{}, fmt.Errorf("devmap %s output exceeded %d bytes", q.Kind, DefaultMaxOutputBytes)
+			}
+			return res, nil
+		}
+		// dc/devmap.Client.Advanced passes CLI flags (for example `routes --budget`)
+		// that match warm MCP tool arguments but are rejected by the devmap CLI
+		// when warm MCP is disabled or falls back to CLI. Fall through to
+		// devmapext's bounded CLI path, which constructs CLI-compatible flags.
+		if ctx.Err() != nil || !isUnexpectedArgumentDetail(err.Error()) {
 			return devmap.AdvancedResult{}, err
 		}
-		if len(res.Data) > DefaultMaxOutputBytes {
-			return devmap.AdvancedResult{}, fmt.Errorf("devmap %s output exceeded %d bytes", q.Kind, DefaultMaxOutputBytes)
-		}
-		return res, nil
 	}
 	status, err := qualifyStatus(devmap.WithCall(ctx), client, string(q.Kind))
 	if err != nil {

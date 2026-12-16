@@ -63,13 +63,21 @@ func TestDevmapExtWarmMCPHelperProcess(t *testing.T) {
 				devmap.HostContractVersion, filepath.Join(repoRoot, "index.db"))
 			os.Exit(0)
 		}
+		if sub == "routes" && (mode == "strict-routes-cli" || mode == "no-mcp-strict-routes") {
+			for _, a := range args {
+				if a == "--budget" {
+					_, _ = os.Stderr.WriteString("error: unexpected argument '--budget' found\n")
+					os.Exit(2)
+				}
+			}
+		}
 		record("cli_query")
 		_, _ = fmt.Fprintf(os.Stdout, `{"via":"cli","subcommand":%q}`+"\n", sub)
 		os.Exit(0)
 	}
 
 	record("mcp")
-	if mode == "no-mcp" {
+	if mode == "no-mcp" || mode == "no-mcp-strict-routes" {
 		_, _ = os.Stderr.WriteString("error: unrecognized subcommand 'mcp'\n")
 		os.Exit(2)
 	}
@@ -273,6 +281,58 @@ func TestRunWarmClientEnforcesOutputBound(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "exceeded") {
 		t.Fatalf("expected output exceeded error, got: %v", err)
 	}
+}
+
+func TestRunRoutesFallsBackWhenCLIRoutesRejectsBudget(t *testing.T) {
+	t.Run("cold_cli", func(t *testing.T) {
+		bin, root, countFile := makeWarmHelperBinary(t, "strict-routes-cli")
+		client := devmap.New(bin, root)
+
+		res, err := Run(context.Background(), client, Query{Kind: QueryRoutes, Filter: "/v1"})
+		if err != nil {
+			t.Fatalf("Run(routes) failed on cold CLI: %v", err)
+		}
+		var got struct {
+			Via        string `json:"via"`
+			Subcommand string `json:"subcommand"`
+		}
+		if err := json.Unmarshal(res.Data, &got); err != nil {
+			t.Fatalf("unmarshal data: %v", err)
+		}
+		if got.Via != "cli" || got.Subcommand != "routes" {
+			t.Fatalf("got %+v, want CLI fallback for routes", got)
+		}
+		counts := readSpawnCounts(countFile)
+		if counts["cli_query"] != 1 {
+			t.Fatalf("cli_query spawns = %d, want 1", counts["cli_query"])
+		}
+	})
+
+	t.Run("warm_mcp_unsupported", func(t *testing.T) {
+		bin, root, countFile := makeWarmHelperBinary(t, "no-mcp-strict-routes")
+		client := devmap.New(bin, root)
+		client.EnableWarmMCP()
+		t.Cleanup(func() { _ = client.Close() })
+
+		res, err := Run(context.Background(), client, Query{Kind: QueryRoutes, Filter: "/v1"})
+		if err != nil {
+			t.Fatalf("Run(routes) failed on warm MCP fallback: %v", err)
+		}
+		var got struct {
+			Via        string `json:"via"`
+			Subcommand string `json:"subcommand"`
+		}
+		if err := json.Unmarshal(res.Data, &got); err != nil {
+			t.Fatalf("unmarshal data: %v", err)
+		}
+		if got.Via != "cli" || got.Subcommand != "routes" {
+			t.Fatalf("got %+v, want CLI fallback for routes", got)
+		}
+		counts := readSpawnCounts(countFile)
+		if counts["cli_query"] != 1 {
+			t.Fatalf("cli_query spawns = %d, want 1", counts["cli_query"])
+		}
+	})
 }
 
 // BenchmarkRunWarmVsCLI compares devmapext.Run over the existing warm
