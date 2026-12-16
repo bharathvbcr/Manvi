@@ -106,7 +106,10 @@ type Claude struct {
 	pending      map[string]*claudePending
 	withdrawn    withdrawnIDs
 	seen         map[string]bool
-	requestCount int
+	requestCount   int
+	promptTokens   int
+	outputTokens   int
+	assistantTurns int
 	// ledger counts turns and gates ContinueTurn; see continue.go.
 	ledger turnLedger
 }
@@ -272,6 +275,12 @@ func startClaude(ctx context.Context, options Options, argv func(mode, session s
 	}
 	if options.MaxBudgetUSD > 0 {
 		args = append(args, "--max-budget-usd", strconv.FormatFloat(options.MaxBudgetUSD, 'f', -1, 64))
+	}
+	if model := strings.TrimSpace(options.Model); model != "" {
+		if !opaque(model) || strings.HasPrefix(model, "-") {
+			return nil, beforeStart(errors.New("managed Claude model must be a non-empty opaque identifier"))
+		}
+		args = append(args, "--model", model)
 	}
 	// Only the servers Manvi attached, always (owner decision, 2026-11-19).
 	// --setting-sources user keeps the operator's user settings, and with them
@@ -497,6 +506,20 @@ func (s *Claude) Close() (Exit, error) {
 	return s.wire.close()
 }
 
+type claudeUsage struct {
+	InputTokens              int `json:"input_tokens"`
+	CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
+	CacheReadInputTokens     int `json:"cache_read_input_tokens"`
+	OutputTokens             int `json:"output_tokens"`
+}
+
+func (u *claudeUsage) totals() (prompt, output int) {
+	if u == nil {
+		return 0, 0
+	}
+	return u.InputTokens + u.CacheCreationInputTokens + u.CacheReadInputTokens, u.OutputTokens
+}
+
 // claudeFrame is the envelope plus the fields this adapter reads. Bodies that
 // vary per type (`message`, `request`) stay raw and are decoded where used.
 type claudeFrame struct {
@@ -519,6 +542,7 @@ type claudeFrame struct {
 	TotalCostUSD float64         `json:"total_cost_usd"`
 	CostUSD      float64         `json:"cost_usd"`
 	NumTurns     int             `json:"num_turns"`
+	Usage        *claudeUsage    `json:"usage,omitempty"`
 }
 
 func decodeClaude(raw []byte) (claudeFrame, error) {
@@ -714,6 +738,7 @@ func (s *Claude) ContinueTurn(ctx context.Context, message string) error {
 		}
 	}
 	s.finished, s.sawInit, s.sawText, s.turnID = false, false, false, ""
+	s.promptTokens, s.outputTokens, s.assistantTurns = 0, 0, 0
 	s.ledger.turns++
 	if err := s.wire.sendRaw(ctx, encoded); err != nil {
 		s.ledger.halted = true
@@ -858,6 +883,9 @@ func (s *Claude) system(f claudeFrame) (Event, bool, error) {
 		// It is therefore absent from that record by construction — the record
 		// carries what could be verified before the turn, and nothing it could
 		// not.
+		if requested := strings.TrimSpace(s.options.Model); requested != "" && !claudeModelMatches(requested, f.Model) {
+			return Event{}, false, fmt.Errorf("Claude session reports model %q for a run that requested %q", f.Model, requested)
+		}
 		if s.effective.Model != "" && s.effective.Model != f.Model {
 			// A later turn's init names the model again. The first one is what
 			// the run's record holds, so a different one is not the same run.
@@ -912,13 +940,27 @@ func claudeRaw(raw json.RawMessage) string {
 	return string(raw)
 }
 
+func claudeModelMatches(requested, reported string) bool {
+	if requested == reported {
+		return true
+	}
+	return strings.HasPrefix(reported, requested+"-") || strings.HasPrefix(reported, requested+"[")
+}
+
 func (s *Claude) assistant(f claudeFrame) (Event, bool, error) {
 	var message struct {
 		ID      string          `json:"id"`
 		Content []claudeContent `json:"content"`
+		Usage   *claudeUsage    `json:"usage,omitempty"`
 	}
 	if json.Unmarshal(f.Message, &message) != nil {
 		return Event{}, false, errors.New("invalid Claude assistant message")
+	}
+	s.assistantTurns++
+	if message.Usage != nil {
+		pt, ot := message.Usage.totals()
+		s.promptTokens += pt
+		s.outputTokens += ot
 	}
 	// Claude Code's stream has no turn identity. The first model response of
 	// the run is the closest thing to one that the provider actually issues,
@@ -1028,11 +1070,25 @@ func (s *Claude) result(f claudeFrame) (Event, bool, error) {
 	if costUSD <= 0 && f.CostUSD > 0 {
 		costUSD = f.CostUSD
 	}
+	promptTokens, outputTokens := f.Usage.totals()
+	if promptTokens == 0 && s.promptTokens > 0 {
+		promptTokens = s.promptTokens
+	}
+	if outputTokens == 0 && s.outputTokens > 0 {
+		outputTokens = s.outputTokens
+	}
+	steps := f.NumTurns
+	if steps <= 0 {
+		steps = s.assistantTurns
+	}
 	truncatedBySteps := f.Subtype == "error_max_turns" || f.Terminal == "max_turns"
 	return leadWith(&s.deferred, append(s.withdrawPending(), Event{
 		Status:           status,
 		Text:             text,
 		CostUSD:          costUSD,
+		PromptTokens:     promptTokens,
+		OutputTokens:     outputTokens,
+		Steps:            steps,
 		TruncatedBySteps: truncatedBySteps,
 	})), true, nil
 }

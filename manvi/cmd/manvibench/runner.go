@@ -117,6 +117,8 @@ type resolvedLocalEndpoint struct {
 type RunResult struct {
 	OutDir          string
 	ReportPath      string
+	ManifestPath    string
+	HarnessDirs     map[string]string
 	EpisodesWritten int
 	EpisodesKept    int
 	Summary         map[string]any
@@ -553,6 +555,20 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		gateSettings.dcverifyBin = dcverifyBin
 	}
 
+	harnessOutDir := func(harnessName string) string {
+		if !multiHarness {
+			return outdir
+		}
+		hSlug := Slugify(harnessName)
+		if cfg.Tag != "" {
+			tagSuffix := "__" + Slugify(cfg.Tag)
+			if strings.HasSuffix(outdir, tagSuffix) {
+				return strings.TrimSuffix(outdir, tagSuffix) + "__" + hSlug + tagSuffix
+			}
+		}
+		return outdir + "__" + hSlug
+	}
+
 	written := 0
 	kept := 0
 	for _, round := range schedule {
@@ -564,9 +580,8 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		}
 		for _, harnessName := range round.Order {
 			rd := activeByName[harnessName]
-			epDir := outdir
+			epDir := harnessOutDir(harnessName)
 			if multiHarness {
-				epDir = filepath.Join(outdir, Slugify(harnessName))
 				if err := os.MkdirAll(epDir, 0o755); err != nil {
 					return RunResult{}, err
 				}
@@ -590,7 +605,7 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 
 			payload, transcript, err := runOneEpisodeWithDriver(
 				ctx, cfg, reg, rd.driver, task, round.Rep, epSeed, maxSteps,
-				allowUncontained, strictToolDecoding, modelLabel, devmapCfg, gateSettings, harnessConfigMeta, harnessProtocol, runMeta, resolvedLocal,
+				allowUncontained, strictToolDecoding, providerName, modelLabel, devmapCfg, gateSettings, harnessConfigMeta, harnessProtocol, runMeta, resolvedLocal,
 			)
 			if err != nil {
 				return RunResult{}, err
@@ -638,9 +653,14 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		}, nil
 	}
 
-	// Multi-harness head-to-head aggregation: write per-harness summaries,
-	// aggregate top-level summary.json, and render report.md.
+	// Multi-harness head-to-head aggregation: write flat sibling per-harness
+	// summaries (<outdir>__<harness>/summary.json) so bench/compare.py loads
+	// them directly without nested directory traversal, compute repeat-paired
+	// bootstrap statistics, and write head_to_head.json + report.md in outdir
+	// (never an empty rows:[] summary.json).
 	allRows := make([]map[string]any, 0, len(schedule)*len(active))
+	rowsByHarness := make(map[string][]map[string]any, len(active))
+	harnessDirs := make(map[string]string, len(active))
 	var harnessStats []HarnessSummaryStats
 	var unavailStats []HarnessSummaryStats
 
@@ -657,18 +677,24 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 			unavailStats = append(unavailStats, st)
 			continue
 		}
-		hDir := filepath.Join(outdir, Slugify(rd.name))
+		hDir := harnessOutDir(rd.name)
+		harnessDirs[rd.name] = hDir
 		hCfg := cloneMap(configMeta)
 		hCfg["name"] = rd.name
 		hCfg["harness"] = rd.name
-		hSummary, err := WriteSummary(hDir, modelLabel, hCfg, protocol, outcomes)
+		hProtocol := stampHarnessVersion(protocol, rd)
+		hSummary, err := WriteSummary(hDir, modelLabel, hCfg, hProtocol, outcomes)
 		if err != nil {
 			return RunResult{}, fmt.Errorf("write summary for harness %s: %w", rd.name, err)
 		}
 		hRows := extractSummaryRows(hSummary)
+		rowsByHarness[rd.name] = hRows
 		allRows = append(allRows, hRows...)
 		harnessStats = append(harnessStats, ComputeHarnessStats(rd.name, rd.probe.Binary, hRows))
 	}
+
+	pairedDeltas := ComputePairedDeltas("manvi", harnessStats, rowsByHarness)
+	noiseFloor := ComputeNoiseFloor(cfg.Repeat, len(tasks), harnessStats)
 
 	report := HeadToHeadReport{
 		Tag:             cfg.Tag,
@@ -677,8 +703,11 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		Repeat:          cfg.Repeat,
 		Tasks:           taskNames,
 		ActiveHarnesses: activeNames,
+		HarnessDirs:     harnessDirs,
 		Unavailable:     unavailStats,
 		Harnesses:       harnessStats,
+		PairedDeltas:    pairedDeltas,
+		NoiseFloor:      noiseFloor,
 		ExecutionOrder:  schedule,
 	}
 
@@ -707,6 +736,7 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		passRate = round1(100.0 * float64(totalPassed) / float64(len(allRows)))
 	}
 
+	manifestPath := filepath.Join(outdir, "head_to_head.json")
 	summary := map[string]any{
 		"model":                 modelLabel,
 		"config":                configMeta,
@@ -723,24 +753,28 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		"schedule_mode":         scheduleMode,
 		"schedule_seed":         cfg.ScheduleSeed,
 		"active_harnesses":      activeNames,
+		"harness_dirs":          harnessDirs,
 		"unavailable_harnesses": unavailStats,
 		"harnesses":             harnessStats,
+		"paired_deltas":         pairedDeltas,
+		"noise_floor":           noiseFloor,
 		"execution_order":       schedule,
 		"report_path":           reportPath,
 		"outcomes":              outcomes,
 		"episodes":              allRows,
-		"rows":                  []any{},
 	}
 	if err := ValidateProtocol(protocol); err != nil {
 		return RunResult{}, fmt.Errorf("validate summary protocol: %w", err)
 	}
-	if err := WriteJSONAtomic(filepath.Join(outdir, "summary.json"), summary); err != nil {
+	if err := WriteJSONAtomic(manifestPath, summary); err != nil {
 		return RunResult{}, err
 	}
 
 	return RunResult{
 		OutDir:          outdir,
 		ReportPath:      reportPath,
+		ManifestPath:    manifestPath,
+		HarnessDirs:     harnessDirs,
 		EpisodesWritten: written,
 		EpisodesKept:    kept,
 		Summary:         summary,
@@ -759,6 +793,7 @@ func runOneEpisodeWithDriver(
 	maxSteps int,
 	allowUncontained bool,
 	strictToolDecoding bool,
+	providerName string,
 	cellModel string,
 	devmapCfg DevMapConfig,
 	gate episodeGate,
@@ -815,6 +850,7 @@ func runOneEpisodeWithDriver(
 		SandboxDir:         sandboxDir,
 		PrivateTmpDir:      privateTmpDir,
 		BenchRoot:          cfg.BenchRoot,
+		Provider:           providerName,
 		Model:              cfg.Model,
 		MaxSteps:           maxSteps,
 		Timeout:            cfg.Timeout,
@@ -822,6 +858,14 @@ func runOneEpisodeWithDriver(
 		StrictToolDecoding: strictToolDecoding,
 		Effort:             cfg.Effort,
 		EffortCeiling:      cfg.EffortCeiling,
+		Seed:               epSeed,
+		Temperature:        cfg.Temperature,
+		TopP:               cfg.TopP,
+		NumCtx:             cfg.NumCtx,
+		NumPredict:         cfg.NumPredict,
+		Think:              cfg.Think,
+		BaseURL:            cfg.BaseURL,
+		CoreToolsOnly:      cfg.CoreToolsOnly,
 		Notes:              cfg.Notes,
 		Flags:              reg,
 		ReplayDir:          cfg.ReplayDir,
@@ -873,26 +917,29 @@ func runOneEpisodeWithDriver(
 	}
 
 	row := EpisodeRow{
-		Task:              task.Meta.Name,
-		Rep:               rep,
-		Harness:           driver.Name(),
-		Seed:              epSeed,
-		Passed:            passed,
-		Finished:          driverOut.Finished,
-		ExitCode:          driverOut.ExitCode,
-		StopReason:        driverOut.StopReason,
-		Steps:             driverOut.Steps,
-		ToolCalls:         driverOut.ToolCalls,
-		WallS:             driverOut.WallS,
-		PromptTokens:      driverOut.PromptTokens,
-		OutputTokens:      driverOut.OutputTokens,
-		CostUSD:           driverOut.CostUSD,
-		ToolErrors:        driverOut.ToolErrors,
-		ToolCallTelemetry: driverOut.Manvi.ToolCalls,
-		DevMapMode:        devmapCfg.Mode,
-		DevMapInvocations: driverOut.DevMapInvocations,
-		Errors:            errSamples,
-		Manvi:             driverOut.Manvi,
+		Task:                task.Meta.Name,
+		Rep:                 rep,
+		Harness:             driver.Name(),
+		Seed:                epSeed,
+		Passed:              passed,
+		Finished:            driverOut.Finished,
+		ExitCode:            driverOut.ExitCode,
+		StopReason:          driverOut.StopReason,
+		Steps:               driverOut.Steps,
+		StepsMissing:        driverOut.StepsMissing,
+		ToolCalls:           driverOut.ToolCalls,
+		WallS:               driverOut.WallS,
+		PromptTokens:        driverOut.PromptTokens,
+		PromptTokensMissing: driverOut.PromptTokensMissing,
+		OutputTokens:        driverOut.OutputTokens,
+		OutputTokensMissing: driverOut.OutputTokensMissing,
+		CostUSD:             driverOut.CostUSD,
+		ToolErrors:          driverOut.ToolErrors,
+		ToolCallTelemetry:   driverOut.Manvi.ToolCalls,
+		DevMapMode:          devmapCfg.Mode,
+		DevMapInvocations:   driverOut.DevMapInvocations,
+		Errors:              errSamples,
+		Manvi:               driverOut.Manvi,
 	}
 
 	return EpisodePayload{
