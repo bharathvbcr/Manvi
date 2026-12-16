@@ -67,6 +67,9 @@ const (
 	// violates an active AllowedPushBranch pin (wrong target branch, force
 	// flags, tag pushes, deletions, or --all/--mirror).
 	RuleBranchPinnedPush = "command.branch_pinned_push"
+	// RuleCommandHighImpact is the Hard rule emitted for destructive filesystem
+	// wipes, privilege escalation, and remote download-to-shell chains.
+	RuleCommandHighImpact = "command.high_impact"
 )
 
 // ResolvePostureTier maps the serve-plane posture (`host` or `devcouncil`),
@@ -197,10 +200,10 @@ func (p Posture) demote(d policy.Decision, reason string) policy.Decision {
 	if p != PostureHost || d.Action != policy.Deny || d.Severity != policy.Soft {
 		return d
 	}
-	if d.Rule == RuleBranchPinnedPush || d.Rule == policy.RuleCommandForcePush {
+	if d.Rule == RuleBranchPinnedPush || d.Rule == policy.RuleCommandForcePush || d.Rule == RuleCommandHighImpact {
 		return d
 	}
-	if d.Rule == policy.RuleCommandNotAllowed && isRemotePRMutationCommand(d.Target) {
+	if d.Rule == policy.RuleCommandNotAllowed && (isRemotePRMutationCommand(d.Target) || isHighImpactCommand(d.Target)) {
 		return d
 	}
 	if (d.Rule == policy.RuleCommandNotAllowed || d.Rule == policy.RuleCommandRemotePush) && isForcePushCommand(d.Target) {
@@ -1423,14 +1426,17 @@ func (s *Server) checkCommand(raw json.RawMessage) (any, *Error) {
 		if refusal, blocked := forcePushRefusal(p.Command, id); blocked {
 			return refusal, nil
 		}
+		if refusal, blocked := highImpactCommandRefusal(p.Command, id); blocked {
+			return refusal, nil
+		}
 	}
 	d := cmdGate.EvaluateCommand(p.Command, scope)
 	s.recordDegraded(d.Degraded)
 
-	// Remote PR mutations (`gh pr merge` / `gh pr close`) that DevCouncil's
-	// command.remote_pr_mutation did not read, and that are not allowlisted,
-	// are upgraded to policy.Hard so Posture.demote never relaxes them.
-	if d.Action == policy.Deny && d.Rule == policy.RuleCommandNotAllowed && isRemotePRMutationCommand(d.Target) {
+	// Remote PR mutations (`gh pr merge` / `gh pr close`) and high-impact
+	// commands that reach a soft `command.not_allowed` denial are upgraded to
+	// policy.Hard so Posture.demote never relaxes them.
+	if d.Action == policy.Deny && d.Rule == policy.RuleCommandNotAllowed && (isRemotePRMutationCommand(d.Target) || isHighImpactCommand(d.Target)) {
 		d.Severity = policy.Hard
 	}
 
@@ -1444,7 +1450,13 @@ func (s *Server) checkCommand(raw json.RawMessage) (any, *Error) {
 	// An empty command has nothing to run and nothing to grant; it is Hard, so
 	// it never reaches this demotion. Stated here because it is the one command
 	// outcome a host might expect to be demoted and must not be.
-	if !p.EnforceAllowlist {
+	//
+	// When a bound task declares HostScope.allowed_commands, the host has
+	// declared an explicit command boundary — mirroring evaluateHostWrite's
+	// guard for declared file scopes — so soft command.not_allowed denials are
+	// enforced rather than demoted under PostureHost.
+	hasScopedAllowlist := p.Scope != nil && len(p.Scope.AllowedCommands) > 0
+	if !p.EnforceAllowlist && !hasScopedAllowlist {
 		d = s.posture.demote(d, "serve.posture=host: allowlist not enforced (enforce_allowlist=false)")
 	}
 	// A hard refusal for an unreadable construct — `cd`, a heredoc, a
@@ -1687,6 +1699,255 @@ func clauseInvokesForcePush(tokens []string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// isHighImpactCommand reports whether any shell clause, pipeline, or command
+// substitution in command invokes a high-impact destructive, privilege
+// escalation, or remote download-to-shell command.
+func isHighImpactCommand(command string) bool {
+	_, blocked := checkHighImpactCommandRecursive(command)
+	return blocked
+}
+
+// highImpactCommandRefusal evaluates command for high-impact destructive
+// filesystem wipes, privilege escalation, and remote download-to-shell chains,
+// returning a Hard RuleCommandHighImpact denial when matched.
+func highImpactCommandRefusal(command, taskID string) (policy.Decision, bool) {
+	if reason, blocked := checkHighImpactCommandRecursive(command); blocked {
+		return policy.Decision{
+			Action:   policy.Deny,
+			Rule:     RuleCommandHighImpact,
+			Severity: policy.Hard,
+			Reason:   reason,
+			Target:   command,
+			TaskID:   taskID,
+		}, true
+	}
+	return policy.Decision{}, false
+}
+
+func checkHighImpactCommandRecursive(command string) (string, bool) {
+	for _, pipeline := range splitShellPipelines(command) {
+		if reason, blocked := pipelineInvokesDownloadToShell(pipeline); blocked {
+			return reason, true
+		}
+		for _, clause := range pipeline {
+			if reason, blocked := clauseInvokesHighImpact(clause); blocked {
+				return reason, true
+			}
+		}
+	}
+	for _, sub := range extractCommandSubstitutions(command) {
+		if reason, blocked := checkHighImpactCommandRecursive(sub); blocked {
+			return reason, true
+		}
+	}
+	return "", false
+}
+
+// splitShellPipelines splits a command line into top-level lists separated by
+// `;`, `&&`, `||`, `&`, or newlines, and splits each list into pipe stages on
+// single unquoted `|`.
+func splitShellPipelines(command string) [][][]string {
+	var pipelines [][][]string
+	var currentPipe [][]string
+	var currentStage []string
+	var tok strings.Builder
+	var quote rune
+	escaped := false
+
+	flushTok := func() {
+		if tok.Len() > 0 {
+			currentStage = append(currentStage, tok.String())
+			tok.Reset()
+		}
+	}
+	flushStage := func() {
+		flushTok()
+		if len(currentStage) > 0 {
+			currentPipe = append(currentPipe, currentStage)
+			currentStage = nil
+		}
+	}
+	flushPipeline := func() {
+		flushStage()
+		if len(currentPipe) > 0 {
+			pipelines = append(pipelines, currentPipe)
+			currentPipe = nil
+		}
+	}
+
+	runes := []rune(command)
+	for i := 0; i < len(runes); i++ {
+		r := runes[i]
+		if escaped {
+			tok.WriteRune(r)
+			escaped = false
+			continue
+		}
+		if quote != 0 {
+			if r == '\\' && quote == '"' {
+				escaped = true
+				continue
+			}
+			if r == quote {
+				quote = 0
+				continue
+			}
+			tok.WriteRune(r)
+			continue
+		}
+		switch r {
+		case '\\':
+			escaped = true
+		case '\'', '"':
+			quote = r
+		case ' ', '\t', '\r':
+			flushTok()
+		case ';', '\n':
+			flushPipeline()
+		case '&':
+			flushPipeline()
+			if i+1 < len(runes) && runes[i+1] == '&' {
+				i++
+			}
+		case '|':
+			if i+1 < len(runes) && runes[i+1] == '|' {
+				flushPipeline()
+				i++
+			} else {
+				flushStage()
+			}
+		default:
+			tok.WriteRune(r)
+		}
+	}
+	flushPipeline()
+	return pipelines
+}
+
+var downloadCommands = map[string]bool{
+	"curl": true,
+	"wget": true,
+}
+
+var shellCommands = map[string]bool{
+	"sh":   true,
+	"bash": true,
+	"zsh":  true,
+	"dash": true,
+	"ash":  true,
+	"ksh":  true,
+	"fish": true,
+	"csh":  true,
+	"tcsh": true,
+}
+
+func pipelineInvokesDownloadToShell(stages [][]string) (string, bool) {
+	if len(stages) < 2 {
+		return "", false
+	}
+	sawDownloader := false
+	for _, stage := range stages {
+		unwrapped, _ := unwrapCommandWrappers(stage)
+		if len(unwrapped) == 0 {
+			continue
+		}
+		base := commandBasename(unwrapped[0])
+		if downloadCommands[base] {
+			sawDownloader = true
+			continue
+		}
+		if sawDownloader && shellCommands[base] {
+			return fmt.Sprintf("Piping remote download output directly into %s is a high-impact command and is not allowed.", base), true
+		}
+	}
+	return "", false
+}
+
+func clauseInvokesHighImpact(tokens []string) (string, bool) {
+	unwrapped, _ := unwrapCommandWrappers(tokens)
+	if len(unwrapped) == 0 {
+		return "", false
+	}
+	base := commandBasename(unwrapped[0])
+	switch {
+	case base == "sudo" || base == "su" || base == "doas":
+		return fmt.Sprintf("Privilege escalation (%s) is a high-impact command and is not allowed.", base), true
+	case base == "mkfs" || strings.HasPrefix(base, "mkfs."):
+		return fmt.Sprintf("Filesystem formatting (%s) is a high-impact destructive command and is not allowed.", base), true
+	case base == "dd":
+		for _, arg := range unwrapped[1:] {
+			lower := strings.ToLower(arg)
+			if strings.HasPrefix(lower, "of=/dev/") && lower != "of=/dev/null" {
+				return fmt.Sprintf("Writing directly to a raw device (%s) is a high-impact destructive command and is not allowed.", arg), true
+			}
+		}
+	case base == "rm":
+		recursive := false
+		force := false
+		afterDoubleDash := false
+		var targets []string
+		for _, arg := range unwrapped[1:] {
+			if !afterDoubleDash && arg == "--" {
+				afterDoubleDash = true
+				continue
+			}
+			if !afterDoubleDash && strings.HasPrefix(arg, "-") && len(arg) > 1 {
+				if strings.HasPrefix(arg, "--") {
+					if arg == "--recursive" {
+						recursive = true
+					} else if arg == "--force" {
+						force = true
+					}
+				} else {
+					for _, ch := range arg[1:] {
+						switch ch {
+						case 'r', 'R':
+							recursive = true
+						case 'f':
+							force = true
+						}
+					}
+				}
+				continue
+			}
+			targets = append(targets, arg)
+		}
+		if recursive && force {
+			for _, target := range targets {
+				if isDestructiveRmTarget(target) {
+					return fmt.Sprintf("Destructive recursive delete targeting %q is a high-impact command and is not allowed.", target), true
+				}
+			}
+		}
+	}
+	return "", false
+}
+
+func isDestructiveRmTarget(target string) bool {
+	t := strings.TrimSpace(target)
+	if t == "" {
+		return false
+	}
+	// Root directory targets: /, /*, //, /., /..
+	if t == "/" || t == "/*" || t == "/." || t == "/.." {
+		return true
+	}
+	if strings.Trim(t, "/") == "" {
+		return true
+	}
+	// Home directory targets: ~, ~/, ~/*, $HOME, ${HOME}, $HOME/, ${HOME}/, etc.
+	if t == "~" || strings.HasPrefix(t, "~/") ||
+		t == "$HOME" || strings.HasPrefix(t, "$HOME/") ||
+		t == "${HOME}" || strings.HasPrefix(t, "${HOME}/") {
+		return true
+	}
+	// Parent path targets: .., ../, ../...
+	if t == ".." || strings.HasPrefix(t, "../") {
+		return true
+	}
+	return false
 }
 
 func checkClauseBranchPinnedPush(tokens []string, allowedBranch string) (string, bool) {
