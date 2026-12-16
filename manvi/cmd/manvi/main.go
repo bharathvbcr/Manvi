@@ -25,6 +25,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/bootstrap"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/internal/clidocs"
+	"github.com/bharathvbcr/Manvi/manvi/internal/devmapext"
 )
 
 const usageHeader = `manvi — the DevCouncil execution harness
@@ -533,6 +534,7 @@ func mapClient(root string) *devmap.Client {
 func warmMapClient(root string) *devmap.Client {
 	c := mapClient(root)
 	c.EnableWarmMCP()
+	devmapext.EnableWorker(c)
 	return c
 }
 

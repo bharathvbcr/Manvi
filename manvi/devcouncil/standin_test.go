@@ -56,6 +56,17 @@ type standinSpec struct {
 	FailTarget string `json:"fail_target,omitempty"`
 	// Reply is what a dcverify-reply stand-in writes before exiting or killing itself.
 	Reply *standinReply `json:"reply,omitempty"`
+	// RPC configures persistent JSON-RPC stand-in modes ("dcverify-rpc", "devmap-rpc").
+	RPC *standinRPC `json:"rpc,omitempty"`
+}
+
+type standinRPC struct {
+	SpawnLog   string `json:"spawn_log,omitempty"`
+	DelayMS    int    `json:"delay_ms,omitempty"`
+	CrashAfter int    `json:"crash_after,omitempty"`
+	HangOnDiff string `json:"hang_on_diff,omitempty"`
+	Generation int    `json:"generation,omitempty"`
+	DBPath     string `json:"db_path,omitempty"`
 }
 
 type standinReply struct {
@@ -75,7 +86,7 @@ type standinListing struct {
 
 // installStandin copies this test binary into a fresh directory as name (with
 // .exe on Windows) beside a sidecar holding spec, and returns its path.
-func installStandin(t *testing.T, name string, spec standinSpec) string {
+func installStandin(t testing.TB, name string, spec standinSpec) string {
 	t.Helper()
 	self, err := os.Executable()
 	if err != nil {
@@ -146,6 +157,10 @@ func runStandinIfAsked() (int, bool) {
 		return gitListing(os.Args[1:], spec), true
 	case "dcgrep-concurrency":
 		return dcgrepConcurrency(os.Args[1:], spec), true
+	case "dcverify-rpc":
+		return dcverifyRPCStandin(os.Args[1:], spec.RPC), true
+	case "devmap-rpc":
+		return devmapRPCStandin(os.Args[1:], spec.RPC), true
 	default:
 		fmt.Fprintf(os.Stderr, "stand-in mode %q unknown\n", spec.Mode)
 		return 2, true

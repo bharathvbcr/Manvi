@@ -216,7 +216,11 @@ func (r *Registry) codeQuery(ctx context.Context, call tools.Call) tools.Result 
 		if valErr != nil {
 			return tools.Errorf("%v", valErr)
 		}
-		res, err = client.Advanced(devmap.WithCall(ctx), q)
+		var usedWorker bool
+		res, usedWorker, err = devmapext.RunCoreViaWorker(ctx, client, q)
+		if !usedWorker {
+			res, err = client.Advanced(devmap.WithCall(ctx), q)
+		}
 		if err != nil {
 			return unavailable("code graph "+args.Kind, err)
 		}
@@ -603,28 +607,36 @@ func probeGraphKeyContract(ctx context.Context, client *devmap.Client) (graphKey
 	probeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	// #nosec G204 -- client.Binary is the operator-configured devmap binary; args are fixed.
-	cmd := exec.CommandContext(probeCtx, client.Binary, "--json", "status")
-	proc.ConfigureGroup(cmd)
-	cmd.WaitDelay = 5 * time.Second
-	cmd.Dir = client.Root
-	cmd.Env = childenv.Inherit()
-	stdout := devmapext.NewLimitedBuffer(devmapext.DefaultMaxOutputBytes)
-	stderr := devmapext.NewLimitedBuffer(devmapext.DefaultMaxStderrBytes)
-	cmd.Stdout = stdout
-	cmd.Stderr = stderr
-
-	runErr, timedOut := proc.RunBounded(probeCtx, func() error {
-		err := cmd.Run()
-		if cmd.Process != nil {
-			proc.KillGroup(cmd.Process.Pid)
+	var raw []byte
+	if workerRaw, used, workerErr := devmapext.RawStatusViaWorker(probeCtx, client); used {
+		if workerErr != nil {
+			return graphKeyContract{}, false
 		}
-		return err
-	})
-	if timedOut || runErr != nil || stdout.Overflow() {
-		return graphKeyContract{}, false
+		raw = bytes.TrimSpace(workerRaw)
+	} else {
+		// #nosec G204 -- client.Binary is the operator-configured devmap binary; args are fixed.
+		cmd := exec.CommandContext(probeCtx, client.Binary, "--json", "status")
+		proc.ConfigureGroup(cmd)
+		cmd.WaitDelay = 5 * time.Second
+		cmd.Dir = client.Root
+		cmd.Env = childenv.Inherit()
+		stdout := devmapext.NewLimitedBuffer(devmapext.DefaultMaxOutputBytes)
+		stderr := devmapext.NewLimitedBuffer(devmapext.DefaultMaxStderrBytes)
+		cmd.Stdout = stdout
+		cmd.Stderr = stderr
+
+		runErr, timedOut := proc.RunBounded(probeCtx, func() error {
+			err := cmd.Run()
+			if cmd.Process != nil {
+				proc.KillGroup(cmd.Process.Pid)
+			}
+			return err
+		})
+		if timedOut || runErr != nil || stdout.Overflow() {
+			return graphKeyContract{}, false
+		}
+		raw = bytes.TrimSpace(stdout.Bytes())
 	}
-	raw := bytes.TrimSpace(stdout.Bytes())
 	if len(raw) == 0 {
 		return graphKeyContract{}, false
 	}

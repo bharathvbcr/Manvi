@@ -201,6 +201,7 @@ func (p *WarmDevmapPool) entryLocked(canon string, id rootIdent, usable bool) *P
 	}
 	c := mapclient.New(p.binary, canon)
 	c.EnableWarmMCP()
+	devmapext.EnableWorker(c)
 	w := &PooledDevmap{pool: p, root: canon, id: id, client: c, pooled: true, lastUsed: p.now()}
 	p.clients[id] = w
 	return w

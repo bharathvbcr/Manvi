@@ -37,6 +37,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/agents"
 	"github.com/bharathvbcr/Manvi/manvi/artifacts"
 	"github.com/bharathvbcr/Manvi/manvi/fetch"
+	"github.com/bharathvbcr/Manvi/manvi/internal/devmapext"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/mcp"
 	"github.com/bharathvbcr/Manvi/manvi/sandbox"
@@ -236,13 +237,20 @@ func New(deps Deps) (*Registry, error) {
 	return &Registry{deps: deps, session: &Session{}}, nil
 }
 
-// Close cancels any in-flight background write-impact lookups and waits for
-// them to finish.
+// Close cancels any in-flight background write-impact lookups and shuts down
+// any persistent devmap or dcverify worker processes associated with this
+// registry.
 func (r *Registry) Close() {
 	if r == nil {
 		return
 	}
 	r.impact.close()
+	if r.deps.Map != nil {
+		devmapext.CloseWorker(r.deps.Map.Binary, r.deps.Map.Root)
+	}
+	if r.deps.VerifierBinary != "" {
+		closeRigorWorker(r.deps.VerifierBinary, r.deps.Root)
+	}
 }
 
 // Gate is the gate that decides this surface's writes.

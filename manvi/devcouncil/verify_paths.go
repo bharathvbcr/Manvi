@@ -382,6 +382,9 @@ func (r *Registry) scopedDiff(ctx context.Context, paths []string, baseline Base
 	// and a file the turn created is in the second tree, so the untracked
 	// special case below is not needed for this path either.
 	if baseline.Captured() {
+		if out, notes, ok := scopedDiffInProc(ctx, r.deps.Root, paths, baseline); ok {
+			return out, notes, nil
+		}
 		if after, err := r.treeAfter(ctx, baseline, paths); err == nil {
 			args := append([]string{"diff", baseline.Tree, after, "--"}, paths...)
 			out, note, err := runGitCapped(ctx, r.deps.Root, maxGitCaptureBytes, args...)

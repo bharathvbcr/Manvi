@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
+	"github.com/bharathvbcr/Manvi/manvi/internal/devmapext"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
@@ -243,34 +244,54 @@ func TestGraphContextCapsAtTwentyFiveAndSaysSo(t *testing.T) {
 	}
 }
 
-// BenchmarkGraphQuery and BenchmarkGraphContext25 run each tool against the
-// stub with a fixed 20 ms per process, beside the shape they had before: an
-// unscoped Available, an unscoped query, and for graph_context a sequential
-// loop. spawns/op is the stub's own count.
+// BenchmarkGraphQuery and BenchmarkGraphContext25 run each tool against a
+// devmap binary with a fixed 20 ms startup delay per process launch: the old
+// path spawns a fresh CLI process per call sequentially, while the new path
+// multiplexes all calls over a single persistent warm MCP worker.
 func BenchmarkGraphQuery(b *testing.B) {
-	reg, calls := stubDevmap(b, stubHealthy, 20*time.Millisecond)
-	client := reg.deps.Map
+	dir := b.TempDir()
+	spawnLog := filepath.Join(dir, "spawns.log")
+	bin := installStandin(b, "devmap", standinSpec{
+		Mode: "devmap-rpc",
+		RPC:  &standinRPC{SpawnLog: spawnLog, DelayMS: 20},
+	})
+	cliClient := devmap.New(bin, dir)
+	warmClient := devmap.New(bin, dir)
+	warmClient.EnableWarmMCP()
+	devmapext.EnableWorker(warmClient)
+	b.Cleanup(func() {
+		devmapext.CloseWorker(bin, dir)
+		_ = warmClient.Close()
+	})
+	reg := &Registry{deps: Deps{Root: dir, Map: warmClient}, session: &Session{}}
 	ctx := context.Background()
 	call := callOf(b, map[string]string{"query": "A"})
+
+	// Warm the persistent worker once before measuring steady-state turns.
+	if res := reg.graphQuery(ctx, call); res.IsError {
+		b.Fatal(res.Text)
+	}
+
 	var before, after int64
 	var beforeSpawns, afterSpawns int
+	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		n0 := len(calls())
+		n0 := countStandinSpawns(spawnLog)
 		t0 := time.Now()
-		if _, err := client.Available(ctx); err != nil {
+		if _, err := cliClient.Available(ctx); err != nil {
 			b.Fatal(err)
 		}
-		if _, err := client.Search(ctx, "A"); err != nil {
+		if _, err := cliClient.Search(ctx, "A"); err != nil {
 			b.Fatal(err)
 		}
 		d0 := time.Since(t0).Nanoseconds()
-		n1 := len(calls())
+		n1 := countStandinSpawns(spawnLog)
 		t1 := time.Now()
 		if res := reg.graphQuery(ctx, call); res.IsError {
 			b.Fatal(res.Text)
 		}
 		d1 := time.Since(t1).Nanoseconds()
-		n2 := len(calls())
+		n2 := countStandinSpawns(spawnLog)
 		if before == 0 || d0 < before {
 			before = d0
 		}
@@ -286,32 +307,52 @@ func BenchmarkGraphQuery(b *testing.B) {
 }
 
 func BenchmarkGraphContext25(b *testing.B) {
-	reg, calls := stubDevmap(b, stubHealthy, 20*time.Millisecond)
-	client := reg.deps.Map
+	dir := b.TempDir()
+	spawnLog := filepath.Join(dir, "spawns.log")
+	bin := installStandin(b, "devmap", standinSpec{
+		Mode: "devmap-rpc",
+		RPC:  &standinRPC{SpawnLog: spawnLog, DelayMS: 20},
+	})
+	cliClient := devmap.New(bin, dir)
+	warmClient := devmap.New(bin, dir)
+	warmClient.EnableWarmMCP()
+	devmapext.EnableWorker(warmClient)
+	b.Cleanup(func() {
+		devmapext.CloseWorker(bin, dir)
+		_ = warmClient.Close()
+	})
+	reg := &Registry{deps: Deps{Root: dir, Map: warmClient}, session: &Session{}}
 	ctx := context.Background()
 	in := files(25)
 	call := callOf(b, map[string][]string{"files": in})
+
+	// Warm the persistent worker once before measuring steady-state turns.
+	if res := reg.graphContext(ctx, call); res.IsError {
+		b.Fatal(res.Text)
+	}
+
 	var before, after int64
 	var beforeSpawns, afterSpawns int
+	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		n0 := len(calls())
+		n0 := countStandinSpawns(spawnLog)
 		t0 := time.Now()
-		if _, err := client.Available(ctx); err != nil {
+		if _, err := cliClient.Available(ctx); err != nil {
 			b.Fatal(err)
 		}
 		for _, f := range in {
-			if _, err := client.Deps(ctx, f); err != nil {
+			if _, err := cliClient.Deps(ctx, f); err != nil {
 				b.Fatal(err)
 			}
 		}
 		d0 := time.Since(t0).Nanoseconds()
-		n1 := len(calls())
+		n1 := countStandinSpawns(spawnLog)
 		t1 := time.Now()
 		if res := reg.graphContext(ctx, call); res.IsError {
 			b.Fatal(res.Text)
 		}
 		d1 := time.Since(t1).Nanoseconds()
-		n2 := len(calls())
+		n2 := countStandinSpawns(spawnLog)
 		if before == 0 || d0 < before {
 			before = d0
 		}

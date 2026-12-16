@@ -35,6 +35,9 @@ type Baseline struct {
 	// when none was kept, which is every baseline not recorded by
 	// CaptureBaseline, and then the diff takes the full route.
 	seed *baselineSeed
+	// inproc holds the working-tree snapshot captured in-process so scopedDiff
+	// can compute unified diffs without spawning git subprocesses.
+	inproc *inprocSnapshot
 }
 
 // baselineSeed is the scratch index a baseline was recorded through: the
@@ -77,6 +80,13 @@ func (b Baseline) Captured() bool { return b.Tree != "" }
 // attribution is degraded — and a check that could not run must report that,
 // not abort the turn it was observing.
 func (r *Registry) CaptureBaseline(ctx context.Context) Baseline {
+	if tree, snap, rawIdx, mtime, ok := recordWorktreeInProc(ctx, r.deps.Root, true); ok {
+		b := Baseline{Tree: tree, inproc: snap}
+		if rawIdx != nil {
+			b.seed = &baselineSeed{root: r.deps.Root, index: rawIdx, mtime: mtime}
+		}
+		return b
+	}
 	tree, index, mtime, err := r.recordWorktree(ctx, true, true)
 	if err != nil {
 		return Baseline{Note: fmt.Sprintf(
@@ -177,6 +187,11 @@ func (r *Registry) worktreeTree(ctx context.Context, seed bool) (string, error) 
 // against it later. The bytes are nil when keep is false or the index is too
 // large to hold; the tree is the same either way.
 func (r *Registry) recordWorktree(ctx context.Context, seed, keep bool) (string, []byte, time.Time, error) {
+	if seed && !keep {
+		if tree, _, _, _, ok := recordWorktreeInProc(ctx, r.deps.Root, false); ok {
+			return tree, nil, time.Time{}, nil
+		}
+	}
 	dir, err := os.MkdirTemp("", "manvi-baseline-")
 	if err != nil {
 		return "", nil, time.Time{}, err

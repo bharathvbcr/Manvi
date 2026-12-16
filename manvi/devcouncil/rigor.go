@@ -245,11 +245,14 @@ func (c rigorClient) run(ctx context.Context, diff string, planned []string, cov
 		return nil, dcverify.ErrNoBinary
 	}
 	timeout, lean := c.deadline(diff)
-	res, err := c.client().Check(ctx, dcverify.Request{
-		Diff:         diff,
-		Planned:      planned,
-		CoveragePath: coverage,
-	})
+	res, used, err := c.runViaWorker(ctx, diff, planned, coverage)
+	if !used {
+		res, err = c.client().Check(ctx, dcverify.Request{
+			Diff:         diff,
+			Planned:      planned,
+			CoveragePath: coverage,
+		})
+	}
 	if err != nil {
 		if errors.Is(err, dcverify.ErrTimeout) && lean != nil && lean.files > 0 {
 			return nil, &leanBoundError{bound: timeout, exceeds: *lean}
@@ -262,6 +265,9 @@ func (c rigorClient) run(ctx context.Context, diff string, planned []string, cov
 // available reports whether the verifier can be reached, by asking it to
 // identify itself rather than by the absence of an error.
 func (c rigorClient) available(ctx context.Context) error {
+	if used, err := c.availableViaWorker(ctx); used {
+		return err
+	}
 	cl := c.client()
 	var procErr error
 	baseRunner := cl.Runner

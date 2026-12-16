@@ -698,6 +698,11 @@ func Run(ctx context.Context, client *devmap.Client, q Query) (devmap.AdvancedRe
 	if client == nil {
 		return devmap.AdvancedResult{}, errors.New("devmap client is nil")
 	}
+	if toolName, toolArgs, ok := extendedMCPCall(q); ok {
+		if res, used, err := runQualifiedMCP(ctx, client, string(q.Kind), toolName, toolArgs); used {
+			return res, err
+		}
+	}
 	status, err := qualifyStatus(devmap.WithCall(ctx), client, string(q.Kind))
 	if err != nil {
 		return devmap.AdvancedResult{}, err
