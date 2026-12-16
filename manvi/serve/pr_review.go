@@ -2147,6 +2147,13 @@ func isolationHeld(perReviewer [][]isolationRecord, personas []PRReviewPersona, 
 				}
 			}
 		}
+		// A reply this reviewer produced too (two reviewers can answer the
+		// same diff with the same text) cannot be attributed to the other's
+		// session, so it is not looked for.
+		ownReplies := make([]string, 0, len(recs))
+		for _, rec := range recs {
+			ownReplies = append(ownReplies, rec.reply)
+		}
 		for j, other := range perReviewer {
 			if j == i {
 				continue
@@ -2154,6 +2161,9 @@ func isolationHeld(perReviewer [][]isolationRecord, personas []PRReviewPersona, 
 			for _, theirs := range other {
 				reply := strings.TrimSpace(theirs.reply)
 				if len(reply) < minForeignReplyBytes {
+					continue
+				}
+				if slices.ContainsFunc(ownReplies, func(own string) bool { return strings.Contains(own, reply) }) {
 					continue
 				}
 				for step, rec := range recs {

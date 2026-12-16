@@ -286,6 +286,19 @@ func TestPRReviewIsolationAttributesEveryRequestToItsReviewerSession(t *testing.
 	if ok, why := isolationHeld([][]isolationRecord{steps("a", "s1", "persona-a", 6), bOnly}, personas, sessions, 6); !ok {
 		t.Fatalf("six steps within a bound of six failed isolation: %s", why)
 	}
+	// Both reviewers gave the same unparseable reply, and each repair carries
+	// its own copy: nothing crossed sessions.
+	sameReply := `{"summary":"both reviewers wrote this same broken reply", "findings": [`
+	sameAndRepaired := func(p PRReviewPersona, session, system string) []isolationRecord {
+		first := llm.Request{System: system, Messages: []llm.Message{user("review the diff as " + p.ID)}, Tools: grep}
+		return []isolationRecord{
+			{reviewer: p.ID, session: session, req: first, reply: sameReply},
+			{reviewer: p.ID, session: session, req: prReviewJSONRepairRequest(p, first, sameReply, 0), reply: `{"summary":"repaired","findings":[]}`},
+		}
+	}
+	if ok, why := isolationHeld([][]isolationRecord{sameAndRepaired(personas[0], "s1", "persona-a"), sameAndRepaired(personas[1], "s2", "persona-b")}, personas, sessions, 6); !ok {
+		t.Fatalf("two reviewers repairing the same reply of their own failed isolation: %s", why)
+	}
 
 	leaked := steps("a", "s1", "persona-a", 2)
 	leaked[1].req.Messages[2] = toolResult("grep output\n" + bReply)
