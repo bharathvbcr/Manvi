@@ -264,6 +264,8 @@ var (
 	_ budget.SearchBounder           = (*Record)(nil)
 	_ llm.ReasoningReplayer          = (*Record)(nil)
 	_ llm.TextOnlyToolHistory        = (*Record)(nil)
+	_ llm.ContextCapabilityProvider  = (*Record)(nil)
+	_ llm.RuntimeContextProber       = (*Record)(nil)
 	_ budget.UsageReporter           = (*recordingStream)(nil)
 )
 
@@ -279,11 +281,25 @@ func (r *Record) Capability(model string) (llm.Capability, bool) {
 	if !ok {
 		return llm.Capability{}, false
 	}
+	return r.recordCapability(capability), true
+}
+
+// CapabilityContext forwards llm.ContextCapabilityProvider to the inner
+// provider while recording discovered capabilities identically to Capability.
+func (r *Record) CapabilityContext(ctx context.Context, model string) (llm.Capability, bool) {
+	capability, ok := llm.CapabilityFor(ctx, r.inner, model)
+	if !ok {
+		return llm.Capability{}, false
+	}
+	return r.recordCapability(capability), true
+}
+
+func (r *Record) recordCapability(capability llm.Capability) llm.Capability {
 	stored := cloneStored(capability)
 	r.mu.Lock()
 	r.fixture.Capabilities = appendUnique(r.fixture.Capabilities, stored)
 	r.mu.Unlock()
-	return cloneStored(stored), true
+	return cloneStored(stored)
 }
 
 // AttemptGateSupported forwards the inner provider's transport admission contract.
@@ -341,8 +357,18 @@ func (r *Record) ReplayableOn(fromModel, toModel string) bool {
 
 // RequiresTextOnlyToolHistory forwards the inner provider's text-only tool
 // history rule.
-func (r *Record) RequiresTextOnlyToolHistory(model string) bool {
-	return llm.RequiresTextOnlyToolHistory(r.inner, model)
+func (r *Record) RequiresTextOnlyToolHistory(ctx context.Context, model string) bool {
+	return llm.RequiresTextOnlyToolHistory(ctx, r.inner, model)
+}
+
+// ProbeRuntimeContext forwards llm.RuntimeContextProber to the inner provider,
+// so recording a local session never hides the server's active context window
+// from the loop. An inner provider with no probe answers (0, false).
+func (r *Record) ProbeRuntimeContext(ctx context.Context, model string) (int, bool) {
+	if prober, ok := r.inner.(llm.RuntimeContextProber); ok {
+		return prober.ProbeRuntimeContext(ctx, model)
+	}
+	return 0, false
 }
 
 func (r *Record) Stream(ctx context.Context, req llm.Request) (llm.Stream, error) {

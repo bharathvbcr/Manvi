@@ -78,6 +78,7 @@ var (
 	_ llm.ReasoningReplayer          = (*Provider)(nil)
 	_ llm.TextOnlyToolHistory        = (*Provider)(nil)
 	_ llm.RuntimeContextProber       = (*Provider)(nil)
+	_ llm.ContextCapabilityProvider  = (*Provider)(nil)
 	_ budget.MaxTokensReporter       = (*Provider)(nil)
 	_ budget.SearchBounder           = (*Provider)(nil)
 	_ budget.UnbilledRejector        = (*Provider)(nil)
@@ -102,6 +103,14 @@ func (p *Provider) Capability(model string) (llm.Capability, bool) {
 	return p.Inner.Capability(model)
 }
 
+// CapabilityContext delegates to the inner provider, honouring ctx when supported.
+func (p *Provider) CapabilityContext(ctx context.Context, model string) (llm.Capability, bool) {
+	if p == nil || p.Inner == nil {
+		return llm.Capability{}, false
+	}
+	return llm.CapabilityFor(ctx, p.Inner, model)
+}
+
 // ReplayableOn forwards llm.ReasoningReplayer to the inner provider.
 func (p *Provider) ReplayableOn(fromModel, toModel string) bool {
 	if p != nil {
@@ -115,11 +124,11 @@ func (p *Provider) ReplayableOn(fromModel, toModel string) bool {
 // RequiresTextOnlyToolHistory forwards llm.TextOnlyToolHistory to the inner
 // provider, so wrapping a completion-only local adapter for egress scrubbing
 // never changes how PrepareHistoryFor lowers tool calls and results.
-func (p *Provider) RequiresTextOnlyToolHistory(model string) bool {
+func (p *Provider) RequiresTextOnlyToolHistory(ctx context.Context, model string) bool {
 	if p == nil {
 		return false
 	}
-	return llm.RequiresTextOnlyToolHistory(p.Inner, model)
+	return llm.RequiresTextOnlyToolHistory(ctx, p.Inner, model)
 }
 
 // ProbeRuntimeContext forwards llm.RuntimeContextProber to the inner provider.
