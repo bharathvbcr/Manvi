@@ -1229,12 +1229,15 @@ func TestSwitchedOnUnconstrainedRequestsSayWhy(t *testing.T) {
 			},
 		},
 	}
+	// A text-fallback tool step never sends response_format (it would block
+	// <tool_call> emission), so the grammar is attached and ResponseFormat is
+	// cleared: the two never ride one request.
 	reasonRF := a.applyConstrainedTools(&withRF, openaicompat.ToolModeTextFallback)
-	if !strings.HasPrefix(reasonRF, constrainedToolsSkipPrefix) || !strings.Contains(reasonRF, "response_format") {
-		t.Errorf("ResponseFormat skip reason = %q, want prefix + response_format", reasonRF)
+	if reasonRF != "" || withRF.Grammar == "" {
+		t.Errorf("ResponseFormat text-fallback tool step reported %q (grammar set: %v)", reasonRF, withRF.Grammar != "")
 	}
-	if withRF.Grammar != "" || len(withRF.GuidedJSON) > 0 {
-		t.Errorf("request with ResponseFormat still carried constraint fields")
+	if withRF.ResponseFormat != nil {
+		t.Errorf("request with a grammar still carried ResponseFormat")
 	}
 }
 
@@ -1461,11 +1464,12 @@ func TestCRANEGrammarAllowsLeadingWhitespace(t *testing.T) {
 	}
 }
 
-// TestConstrainedToolsSkippedWhenResponseFormatSet verifies that when
-// ResponseFormat is set on a llama.cpp request with the experiment enabled,
-// response_format is sent without grammar and Decoding.ConstrainedToolsSkipped
-// reports why.
-func TestConstrainedToolsSkippedWhenResponseFormatSet(t *testing.T) {
+// TestConstrainedGrammarWinsOverResponseFormatOnTextFallbackToolStep verifies
+// that when ResponseFormat is set on a llama.cpp request with the experiment
+// enabled, the opted-in text-fallback tool step carries the compiled grammar
+// and omits response_format (a JSON Schema would block <tool_call> emission),
+// so the two are never serialized together and nothing is reported skipped.
+func TestConstrainedGrammarWinsOverResponseFormatOnTextFallbackToolStep(t *testing.T) {
 	t.Setenv(ConstrainedToolsEnvVar, "1")
 	var captured map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1502,17 +1506,17 @@ func TestConstrainedToolsSkippedWhenResponseFormatSet(t *testing.T) {
 		},
 	})
 
-	if _, ok := captured["response_format"]; !ok {
-		t.Fatalf("expected response_format on wire request; keys: %v", mapKeys(captured))
+	if _, ok := captured["grammar"]; !ok {
+		t.Fatalf("expected the compiled grammar on the text-fallback tool step; keys: %v", mapKeys(captured))
 	}
-	if _, ok := captured["grammar"]; ok {
-		t.Fatalf("grammar must not be sent alongside response_format; keys: %v", mapKeys(captured))
+	if _, ok := captured["response_format"]; ok {
+		t.Fatalf("response_format must not be sent alongside grammar on a text-fallback tool step; keys: %v", mapKeys(captured))
 	}
-	if !strings.Contains(resp.Decoding.ConstrainedToolsSkipped, "response_format") {
-		t.Fatalf("ConstrainedToolsSkipped = %q, want mention of response_format", resp.Decoding.ConstrainedToolsSkipped)
+	if _, ok := captured["tools"]; ok {
+		t.Fatalf("grammar must never accompany wire tools; keys: %v", mapKeys(captured))
 	}
-	if resp.Decoding.Clean() {
-		t.Fatal("expected Decoding.Clean() == false when constrained decoding was skipped")
+	if resp.Decoding.ConstrainedToolsSkipped != "" {
+		t.Fatalf("ConstrainedToolsSkipped = %q, want empty: the grammar was applied", resp.Decoding.ConstrainedToolsSkipped)
 	}
 }
 

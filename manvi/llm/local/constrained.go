@@ -218,13 +218,6 @@ func (a *Adapter) applyConstrainedTools(req *llm.Request, mode openaicompat.Tool
 		}
 	}
 	req.GuidedJSON = nil
-	if req.ResponseFormat != nil {
-		req.Grammar = ""
-		if !enabled {
-			return ""
-		}
-		return constrainedToolsSkipPrefix + "response_format is set and cannot be combined with a grammar"
-	}
 	if !enabled {
 		return ""
 	}

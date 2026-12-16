@@ -277,15 +277,36 @@ func TestGrammarNeverAccompaniesResponseFormat(t *testing.T) {
 		},
 	}
 
-	wire, err := a.buildRequestWithMode(req, ToolModeTextFallback)
+	// A text-fallback tool step omits response_format (it would block
+	// <tool_call> emission), so the constrained-decoding fields go out alone.
+	text, err := a.buildRequestWithMode(req, ToolModeTextFallback)
 	if err != nil {
-		t.Fatalf("buildRequestWithMode: %v", err)
+		t.Fatalf("buildRequestWithMode(text fallback): %v", err)
 	}
-	if wire.ResponseFormat == nil {
-		t.Fatal("expected ResponseFormat to be preserved")
+	if text.ResponseFormat != nil {
+		t.Fatal("text-fallback tool step must not send response_format")
 	}
-	if wire.Grammar != "" || len(wire.GuidedJSON) > 0 {
-		t.Fatalf("expected Grammar and GuidedJSON to be omitted alongside ResponseFormat, got grammar=%q guided=%q", wire.Grammar, string(wire.GuidedJSON))
+	if text.Grammar != `root ::= "ok"` {
+		t.Fatalf("text-fallback grammar = %q, want the request's grammar", text.Grammar)
+	}
+
+	// A native-tool step keeps response_format, so neither grammar nor
+	// guided_json may accompany it.
+	native, err := a.buildRequestWithMode(req, ToolModeNative)
+	if err != nil {
+		t.Fatalf("buildRequestWithMode(native): %v", err)
+	}
+	if native.ResponseFormat == nil {
+		t.Fatal("native-tool step must preserve response_format")
+	}
+	if native.Grammar != "" || len(native.GuidedJSON) > 0 {
+		t.Fatalf("expected Grammar and GuidedJSON omitted alongside ResponseFormat, got grammar=%q guided=%q", native.Grammar, string(native.GuidedJSON))
+	}
+
+	for name, wire := range map[string]*wireRequest{"text fallback": text, "native": native} {
+		if wire.ResponseFormat != nil && (wire.Grammar != "" || len(wire.GuidedJSON) > 0) {
+			t.Fatalf("%s: response_format serialized alongside a constrained-decoding field", name)
+		}
 	}
 }
 
