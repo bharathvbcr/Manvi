@@ -39,10 +39,9 @@ var prReviewAllowedReadOnlyTools = map[string]bool{
 }
 
 // PRReviewGrepClient is the bounded lexical repository search boundary used by
-// the read-only review_grep tool (implemented by *dcgrep.Client).
-type PRReviewGrepClient interface {
-	Search(ctx context.Context, req dcgrep.Request) (*dcgrep.Result, error)
-}
+// the read-only review_grep tool (implemented by *dcgrep.Client). It is the
+// scan plane's ScanText, one DevCouncil search client, not a second one.
+type PRReviewGrepClient = ScanText
 
 // resolvePRReviewGrepClient resolves a read-only dcgrep client whose binary
 // lies strictly outside the untrusted checkout root. Returns (client, status, reason).
