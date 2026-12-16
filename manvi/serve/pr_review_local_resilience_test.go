@@ -724,3 +724,299 @@ func TestPRReviewRepairRequestIsRedactedAndMetered(t *testing.T) {
 		})
 	}
 }
+
+func wireRequestSystemAndUserText(body map[string]any) (systemText string, hasToolResult bool) {
+	msgs, _ := body["messages"].([]any)
+	for i, raw := range msgs {
+		m, _ := raw.(map[string]any)
+		role, _ := m["role"].(string)
+		content, _ := m["content"].(string)
+		if role == "system" {
+			systemText = content
+			continue
+		}
+		if i >= 2 && role == "user" && strings.Contains(content, "func A() int") {
+			hasToolResult = true
+		}
+	}
+	return systemText, hasToolResult
+}
+
+func writePRReviewSSE(w http.ResponseWriter, text string) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	delta, _ := json.Marshal(text)
+	_, _ = io.WriteString(w, `data: {"id":"cmpl-1","choices":[{"index":0,"delta":{"role":"assistant","content":`+string(delta)+`},"finish_reason":null}]}`+"\n\n")
+	_, _ = io.WriteString(w, `data: {"id":"cmpl-1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":120,"completion_tokens":40}}`+"\n\n")
+	_, _ = io.WriteString(w, "data: [DONE]\n\n")
+}
+
+// TestPRReviewLocalTextFallbackToolsNoResponseFormatCollision verifies that
+// when a PR reviewer has active read-only tools (GrepClient) on a local server
+// in ToolModeTextFallback with MANVI_EXP_LOCAL_CONSTRAINED_TOOLS enabled,
+// tool-enabled steps omit response_format so tool calls execute cleanly with
+// zero HTTP 400/422 retries and zero false PRReviewDegradedResponseFormatDropped
+// entries.
+func TestPRReviewLocalTextFallbackToolsNoResponseFormatCollision(t *testing.T) {
+	t.Setenv(local.ConstrainedToolsEnvVar, "1")
+	repo, baseSHA, headSHA, _ := makeTestGitRepo(t)
+	fakeGrep := &fakePRReviewGrepClient{}
+	finalReply := `{"summary":"grep verified","findings":[{"id":"f1","severity":"nit","path":"a.go","line":3,"quote":"func A() int { return 10 }","summary":"nit"}]}`
+
+	var (
+		mu             sync.Mutex
+		capturedBodies []map[string]any
+		rejected4xx    int
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"object":"list","data":[{"id":"qwen2.5-coder:32b"}]}`)
+		case "/api/show":
+			// Completion-only capabilities force ToolModeTextFallback.
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"model_info":{"qwen2.context_length":32768},"capabilities":["completion"]}`)
+		case "/api/ps":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"models":[]}`)
+		case "/v1/chat/completions":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			sysText, hasToolResult := wireRequestSystemAndUserText(body)
+			_, hasRF := body["response_format"]
+			_, hasGrammar := body["grammar"]
+
+			mu.Lock()
+			capturedBodies = append(capturedBodies, body)
+			if (hasGrammar && hasRF) || (strings.Contains(sysText, "<tool_call>") && hasRF) {
+				rejected4xx++
+				mu.Unlock()
+				http.Error(w, `{"error":"cannot combine response_format with tool calling or grammar"}`, http.StatusUnprocessableEntity)
+				return
+			}
+			mu.Unlock()
+
+			if !hasToolResult {
+				writePRReviewSSE(w, `<tool_call>{"name":"review_grep","arguments":{"pattern":"func A"}}</tool_call>`)
+				return
+			}
+			writePRReviewSSE(w, finalReply)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	adapter := local.New(local.Config{
+		BaseURL:         srv.URL + "/v1",
+		SupportsTools:   true,
+		ContextWindow:   local.DefaultContextWindow,
+		MaxOutputTokens: local.DefaultMaxOutputTokens,
+	}, nil)
+
+	mod := &PRReviewModule{
+		Deps: PRReviewDeps{
+			NewProvider: func(_ context.Context) (llm.Provider, string, error) {
+				return adapter, "qwen2.5-coder:32b", nil
+			},
+			GrepClient: func(string) PRReviewGrepClient { return fakeGrep },
+		},
+		noGateRigor: true,
+	}
+	paramsRaw, err := json.Marshal(PRReviewParams{
+		CheckoutPath: repo,
+		BaseSHA:      baseSHA,
+		HeadSHA:      headSHA,
+		Personas: []PRReviewPersona{
+			{ID: "sec-local", Persona: "security-auditor", InferenceTier: ""},
+			{ID: "cor-local", Persona: "correctness-reviewer", InferenceTier: ""},
+		},
+		BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 100_000_000},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out, rpcErr := mod.handleReviewPR(t.Context(), paramsRaw)
+	if rpcErr != nil {
+		t.Fatalf("handleReviewPR failed: %+v", rpcErr)
+	}
+	res := out.(PRReviewResult)
+	if !res.OK {
+		t.Fatalf("expected OK=true, got false (reviewers=%+v)", res.ReviewRecord.Reviewers)
+	}
+	if res.ReviewRecord.Isolation.Probe != dc.IsolationPassed {
+		t.Fatalf("expected IsolationPassed, got %s (%s)", res.ReviewRecord.Isolation.Probe, res.ReviewRecord.Isolation.Detail)
+	}
+	if len(res.Degraded) != 0 {
+		t.Fatalf("expected zero degraded entries, got %+v", res.Degraded)
+	}
+	if res.Attestation == nil || len(res.Attestation.Degraded) != 0 {
+		t.Fatalf("expected zero attestation degraded entries, got %+v", res.Attestation)
+	}
+
+	fakeGrep.mu.Lock()
+	grepQueries := append([]string(nil), fakeGrep.queries...)
+	fakeGrep.mu.Unlock()
+	if len(grepQueries) < 2 {
+		t.Fatalf("expected review_grep tool call from each reviewer, got %d", len(grepQueries))
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if rejected4xx != 0 {
+		t.Fatalf("expected zero HTTP 400/422 retries, got %d", rejected4xx)
+	}
+	if len(capturedBodies) != 4 {
+		t.Fatalf("expected 4 wire requests (2 reviewers x [tool call + final JSON]), got %d", len(capturedBodies))
+	}
+	for i, body := range capturedBodies {
+		if _, hasRF := body["response_format"]; hasRF {
+			t.Errorf("tool-enabled step %d unexpectedly serialized response_format", i+1)
+		}
+		if _, hasTools := body["tools"]; hasTools {
+			t.Errorf("text-fallback step %d unexpectedly serialized native tools array", i+1)
+		}
+		sysText, _ := wireRequestSystemAndUserText(body)
+		if !strings.Contains(sysText, "<tool_call>") {
+			t.Errorf("text-fallback step %d missing <tool_call> instructions in system prompt", i+1)
+		}
+	}
+}
+
+// TestPRReviewToolUsingReviewerMalformedReplyTriggersRepairWithResponseFormat
+// verifies that when a tool-using reviewer returns non-JSON prose at end_turn,
+// runIsolatedReviewerAgent triggers prReviewJSONRepairRequest with strict
+// response_format enabled and completes with IsolationPassed.
+func TestPRReviewToolUsingReviewerMalformedReplyTriggersRepairWithResponseFormat(t *testing.T) {
+	repo, baseSHA, headSHA, _ := makeTestGitRepo(t)
+	fakeGrep := &fakePRReviewGrepClient{}
+	repairedReply := `{"summary":"repaired after grep","findings":[{"id":"f1","severity":"nit","path":"a.go","line":3,"quote":"func A() int { return 10 }","summary":"nit"}]}`
+
+	var (
+		mu              sync.Mutex
+		capturedBodies  []map[string]any
+		repairWithRF    int
+		toolStepsWithRF int
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"object":"list","data":[{"id":"qwen2.5-coder:32b"}]}`)
+		case "/api/show":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"model_info":{"qwen2.context_length":32768},"capabilities":["completion"]}`)
+		case "/api/ps":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"models":[]}`)
+		case "/v1/chat/completions":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			sysText, hasToolResult := wireRequestSystemAndUserText(body)
+
+			mu.Lock()
+			capturedBodies = append(capturedBodies, body)
+			isRepair := sysText == prReviewRepairSystem
+			if isRepair {
+				if rf, ok := body["response_format"].(map[string]any); ok && rf["type"] == "json_schema" {
+					if js, ok := rf["json_schema"].(map[string]any); ok && js["name"] == "pr_review_reply" && js["strict"] == true {
+						repairWithRF++
+					}
+				}
+			} else if _, hasRF := body["response_format"]; hasRF {
+				toolStepsWithRF++
+			}
+			mu.Unlock()
+
+			switch {
+			case isRepair:
+				writePRReviewSSE(w, repairedReply)
+			case !hasToolResult:
+				writePRReviewSSE(w, `<tool_call>{"name":"review_grep","arguments":{"pattern":"func A"}}</tool_call>`)
+			default:
+				// Non-JSON prose at end_turn after tool investigation.
+				writePRReviewSSE(w, "I inspected a.go with review_grep and found a minor nit on line 3: func A() int { return 10 }.")
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	adapter := local.New(local.Config{
+		BaseURL:         srv.URL + "/v1",
+		SupportsTools:   true,
+		ContextWindow:   local.DefaultContextWindow,
+		MaxOutputTokens: local.DefaultMaxOutputTokens,
+	}, nil)
+
+	mod := &PRReviewModule{
+		Deps: PRReviewDeps{
+			NewProvider: func(_ context.Context) (llm.Provider, string, error) {
+				return adapter, "qwen2.5-coder:32b", nil
+			},
+			GrepClient: func(string) PRReviewGrepClient { return fakeGrep },
+		},
+		noGateRigor: true,
+	}
+	paramsRaw, err := json.Marshal(PRReviewParams{
+		CheckoutPath: repo,
+		BaseSHA:      baseSHA,
+		HeadSHA:      headSHA,
+		Personas: []PRReviewPersona{
+			{ID: "sec-local", Persona: "security-auditor", InferenceTier: ""},
+			{ID: "cor-local", Persona: "correctness-reviewer", InferenceTier: ""},
+		},
+		BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 100_000_000},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out, rpcErr := mod.handleReviewPR(t.Context(), paramsRaw)
+	if rpcErr != nil {
+		t.Fatalf("handleReviewPR failed: %+v", rpcErr)
+	}
+	res := out.(PRReviewResult)
+	if !res.OK {
+		t.Fatalf("expected OK=true, got false (reviewers=%+v)", res.ReviewRecord.Reviewers)
+	}
+	if res.ReviewRecord.Isolation.Probe != dc.IsolationPassed {
+		t.Fatalf("expected IsolationPassed, got %s (%s)", res.ReviewRecord.Isolation.Probe, res.ReviewRecord.Isolation.Detail)
+	}
+	if len(res.Degraded) != 0 {
+		t.Fatalf("expected zero degraded entries, got %+v", res.Degraded)
+	}
+
+	fakeGrep.mu.Lock()
+	grepCount := len(fakeGrep.queries)
+	fakeGrep.mu.Unlock()
+	if grepCount != 2 {
+		t.Fatalf("expected 2 review_grep calls (1 per reviewer), got %d", grepCount)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(capturedBodies) != 6 {
+		t.Fatalf("expected 6 wire requests (2 reviewers x [tool call, prose end_turn, repair]), got %d", len(capturedBodies))
+	}
+	if toolStepsWithRF != 0 {
+		t.Fatalf("expected zero tool-enabled steps with response_format, got %d", toolStepsWithRF)
+	}
+	if repairWithRF != 2 {
+		t.Fatalf("expected 2 prReviewJSONRepairRequest calls with strict json_schema response_format, got %d", repairWithRF)
+	}
+	for i, body := range capturedBodies {
+		sysText, _ := wireRequestSystemAndUserText(body)
+		if sysText != prReviewRepairSystem {
+			continue
+		}
+		if _, hasTools := body["tools"]; hasTools {
+			t.Errorf("repair request %d unexpectedly carried wire tools", i+1)
+		}
+		if _, hasGrammar := body["grammar"]; hasGrammar {
+			t.Errorf("repair request %d unexpectedly carried grammar alongside response_format", i+1)
+		}
+	}
+}

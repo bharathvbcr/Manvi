@@ -378,3 +378,62 @@ func TestAssertModelVisibleWithPrepareHistoryForMergedUsers(t *testing.T) {
 		t.Fatalf("err = %v, want *InvariantError", err)
 	}
 }
+
+type testTextFallbackProvider struct{ testNonReplayableProvider }
+
+func (testTextFallbackProvider) RequiresTextOnlyToolHistory(context.Context, string) bool {
+	return true
+}
+
+func TestAssertModelVisibleWithPrepareHistoryForTextFallbackTools(t *testing.T) {
+	log := NewLog()
+	if _, err := log.Append(UserMessage, MessageData{
+		Message: llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "inspect a.go"}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := log.Append(AssistantMessage, MessageData{
+		Message: llm.Message{
+			Role:       llm.RoleAssistant,
+			Provenance: &llm.AssistantProvenance{Provider: "local", Model: "qwen2.5"},
+			Content: []llm.ContentBlock{
+				llm.ToolCallBlock{ID: "call-1", Name: "review_grep", Arguments: []byte(`{"pattern":"func A"}`)},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := log.Append(ToolResult, MessageData{
+		Message: llm.Message{
+			Role: llm.RoleUser,
+			Content: []llm.ContentBlock{
+				llm.ToolResultBlock{
+					ToolCallID: "call-1",
+					Content:    []llm.ContentBlock{llm.TextBlock{Text: "a.go:3: func A() int { return 10 }"}},
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	proj, err := log.projected()
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepared, _ := llm.PrepareHistoryFor(proj, testTextFallbackProvider{}, "qwen2.5")
+	if err := AssertModelVisible(log, prepared); err != nil {
+		t.Fatalf("AssertModelVisible failed on lowered text-fallback tool history: %v", err)
+	}
+
+	// Mutating the lowered tool call arguments must still fail the invariant.
+	tampered := append([]llm.Message(nil), prepared...)
+	tampered[1] = llm.Message{
+		Role:    llm.RoleAssistant,
+		Content: []llm.ContentBlock{llm.TextBlock{Text: `<tool_call>{"name":"review_grep","arguments":{"pattern":"TAMPERED"}}</tool_call>`}},
+	}
+	var invErr *InvariantError
+	if err := AssertModelVisible(log, tampered); !errors.As(err, &invErr) {
+		t.Fatalf("err = %v, want *InvariantError", err)
+	}
+}

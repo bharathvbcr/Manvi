@@ -1766,9 +1766,9 @@ func (m *PRReviewModule) runIsolatedReviewerAgent(
 		}
 		if len(e.Request.Tools) == 0 {
 			e.Request.NoToolCalls = true
-		}
-		if req.ResponseFormat != nil && e.Request.ResponseFormat == nil {
-			e.Request.ResponseFormat = req.ResponseFormat
+			if req.ResponseFormat != nil && e.Request.ResponseFormat == nil {
+				e.Request.ResponseFormat = req.ResponseFormat
+			}
 		}
 		if m.mutateReviewerRequest != nil {
 			e.Request = m.mutateReviewerRequest(e.Request)
@@ -1995,6 +1995,16 @@ func (p *reviewerIsolationProvider) Stream(ctx context.Context, req llm.Request)
 		return nil, err
 	}
 	return &isolationStream{Stream: s, rec: p.parent, call: call}, nil
+}
+
+// RequiresTextOnlyToolHistory forwards llm.TextOnlyToolHistory to the inner
+// provider so PrepareHistoryFor lowers tool calls and results on text-fallback
+// local models during multi-step PR review tool loops.
+func (p *reviewerIsolationProvider) RequiresTextOnlyToolHistory(ctx context.Context, model string) bool {
+	if p == nil {
+		return false
+	}
+	return llm.RequiresTextOnlyToolHistory(ctx, p.Provider, model)
 }
 
 func (p *reviewerIsolationProvider) formatDropped() bool {

@@ -686,16 +686,16 @@ func (a *Adapter) buildRequestWithMode(req llm.Request, mode ToolMode) (*wireReq
 	if a.opts.SendOllamaNumCtx && req.NumCtx > 0 {
 		out.Options = &ollamaOptions{NumCtx: req.NumCtx}
 	}
+	if !a.opts.DisableResponseFormat && req.ResponseFormat != nil {
+		out.ResponseFormat = req.ResponseFormat
+	}
 	if a.opts.SendConstrainedTools && !req.NoToolCalls && len(req.Tools) > 0 {
-		if g := strings.TrimSpace(req.Grammar); g != "" && mode == ToolModeTextFallback {
+		if g := strings.TrimSpace(req.Grammar); g != "" && mode == ToolModeTextFallback && out.ResponseFormat == nil {
 			out.Grammar = g
 		}
 		if gj := bytes.TrimSpace(req.GuidedJSON); len(gj) > 0 {
 			out.GuidedJSON = gj
 		}
-	}
-	if !a.opts.DisableResponseFormat && req.ResponseFormat != nil {
-		out.ResponseFormat = req.ResponseFormat
 	}
 	system := req.System
 	if mode == ToolModeTextFallback && !req.NoToolCalls && len(req.Tools) > 0 {

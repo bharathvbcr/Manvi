@@ -1189,3 +1189,86 @@ func TestSwitchedOnUnconstrainedRequestsSayWhy(t *testing.T) {
 		t.Error("firstConstraintSkip must report each non-empty reason exactly once per adapter")
 	}
 }
+
+func TestConstrainedToolsSkipsGrammarWhenResponseFormatSet(t *testing.T) {
+	t.Setenv(ConstrainedToolsEnvVar, "1")
+	var captured map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		raw, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+		_ = json.Unmarshal(raw, &captured)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"{}\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))
+	}))
+	defer srv.Close()
+
+	a := New(Config{BaseURL: srv.URL + "/v1", SupportsTools: true, AssumeModelServed: true}, nil)
+	a.cacheRuntime(RuntimeLlamaCPP, Dimensions{}, false)
+	a.dimMu.Lock()
+	if a.dims == nil {
+		a.dims = map[string]dimEntry{}
+	}
+	a.dims["test-model"] = dimEntry{
+		dims: Dimensions{CapabilitiesKnown: true, SupportsCompletion: true, ContextWindow: 32768},
+		at:   a.now(),
+	}
+	a.dimMu.Unlock()
+
+	rf := &llm.ResponseFormat{
+		Type: "json_schema",
+		JSONSchema: &llm.JSONSchemaSpec{
+			Name:   "pr_review_reply",
+			Strict: true,
+			Schema: json.RawMessage(`{"type":"object","properties":{"summary":{"type":"string"}},"required":["summary"]}`),
+		},
+	}
+
+	// Unit check on applyConstrainedTools directly.
+	directReq := llm.Request{
+		Model:          "test-model",
+		Tools:          sampleCodingTools(),
+		Grammar:        `root ::= "stale"`,
+		ResponseFormat: rf,
+	}
+	reason := a.applyConstrainedTools(&directReq, openaicompat.ToolModeTextFallback)
+	if !strings.HasPrefix(reason, constrainedToolsSkipPrefix) || !strings.Contains(reason, "response_format") {
+		t.Fatalf("applyConstrainedTools reason = %q, want skip reason mentioning response_format", reason)
+	}
+	if directReq.Grammar != "" {
+		t.Fatalf("expected applyConstrainedTools to clear Grammar when ResponseFormat is set, got %q", directReq.Grammar)
+	}
+
+	// End-to-end wire check through Stream.
+	stream, err := a.Stream(context.Background(), llm.Request{
+		Model:          "test-model",
+		Messages:       []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "hello"}}}},
+		Tools:          sampleCodingTools(),
+		ResponseFormat: rf,
+	})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	for {
+		if _, err := stream.Next(); err != nil {
+			break
+		}
+	}
+	resp, err := stream.Response()
+	if err != nil {
+		t.Fatalf("Response: %v", err)
+	}
+	_ = stream.Close()
+
+	if _, hasGrammar := captured["grammar"]; hasGrammar {
+		t.Fatalf("wire payload unexpectedly carried grammar alongside response_format: %v", mapKeys(captured))
+	}
+	if _, hasRF := captured["response_format"]; !hasRF {
+		t.Fatalf("wire payload missing response_format: %v", mapKeys(captured))
+	}
+	if !strings.Contains(resp.Decoding.ConstrainedToolsSkipped, "response_format") {
+		t.Fatalf("Decoding.ConstrainedToolsSkipped = %q, want reason mentioning response_format", resp.Decoding.ConstrainedToolsSkipped)
+	}
+}

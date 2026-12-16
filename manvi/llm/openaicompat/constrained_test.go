@@ -240,3 +240,88 @@ func TestGrammarNeverAccompaniesWireTools(t *testing.T) {
 		t.Errorf("text-fallback grammar = %q, want the request's grammar", text.Grammar)
 	}
 }
+
+// TestGrammarNeverAccompaniesResponseFormat pins the defensive wire guard:
+// buildRequestWithMode must never emit both "grammar" and "response_format" in
+// the same JSON payload for any caller.
+func TestGrammarNeverAccompaniesResponseFormat(t *testing.T) {
+	req := llm.Request{
+		Model:    "local-model",
+		Messages: []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "read main.go"}}}},
+		Tools: []llm.ToolSchema{{
+			Name:        "read_file",
+			InputSchema: json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}`),
+		}},
+		Grammar: `root ::= "ok"`,
+		ResponseFormat: &llm.ResponseFormat{
+			Type: "json_schema",
+			JSONSchema: &llm.JSONSchemaSpec{
+				Name:   "pr_review_reply",
+				Strict: true,
+				Schema: json.RawMessage(`{"type":"object","properties":{"summary":{"type":"string"}},"required":["summary"]}`),
+			},
+		},
+	}
+
+	t.Run("response_format active suppresses grammar", func(t *testing.T) {
+		a := New(Options{
+			Name:                 "local",
+			BaseURL:              "http://127.0.0.1:8080/v1",
+			SendConstrainedTools: true,
+			Validate:             func(llm.Request) error { return nil },
+			Header:               func() (http.Header, error) { return http.Header{}, nil },
+		})
+		wire, err := a.buildRequestWithMode(req, ToolModeTextFallback)
+		if err != nil {
+			t.Fatalf("buildRequestWithMode: %v", err)
+		}
+		raw, err := json.Marshal(wire)
+		if err != nil {
+			t.Fatalf("json.Marshal: %v", err)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(raw, &m); err != nil {
+			t.Fatalf("json.Unmarshal: %v", err)
+		}
+		_, hasGrammar := m["grammar"]
+		_, hasRF := m["response_format"]
+		if hasGrammar && hasRF {
+			t.Fatalf("wire payload serialized both grammar and response_format: %s", raw)
+		}
+		if hasGrammar {
+			t.Errorf("expected grammar omitted when response_format is active, got: %s", raw)
+		}
+		if !hasRF {
+			t.Errorf("expected response_format present, got: %s", raw)
+		}
+	})
+
+	t.Run("DisableResponseFormat allows grammar", func(t *testing.T) {
+		a := New(Options{
+			Name:                  "local",
+			BaseURL:               "http://127.0.0.1:8080/v1",
+			SendConstrainedTools:  true,
+			DisableResponseFormat: true,
+			Validate:              func(llm.Request) error { return nil },
+			Header:                func() (http.Header, error) { return http.Header{}, nil },
+		})
+		wire, err := a.buildRequestWithMode(req, ToolModeTextFallback)
+		if err != nil {
+			t.Fatalf("buildRequestWithMode: %v", err)
+		}
+		raw, err := json.Marshal(wire)
+		if err != nil {
+			t.Fatalf("json.Marshal: %v", err)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(raw, &m); err != nil {
+			t.Fatalf("json.Unmarshal: %v", err)
+		}
+		if _, hasRF := m["response_format"]; hasRF {
+			t.Errorf("expected response_format omitted when disabled, got: %s", raw)
+		}
+		if got, _ := m["grammar"].(string); got != `root ::= "ok"` {
+			t.Errorf("grammar = %#v, want %q", m["grammar"], `root ::= "ok"`)
+		}
+	})
+}

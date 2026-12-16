@@ -167,8 +167,11 @@ func isSkippableBetweenCoalescedUsers(msg llm.Message) bool {
 }
 
 // sameVisibleContent compares what a model would read, ignoring provenance.
+// PrepareHistoryFor may also deterministically lower ToolCallBlock and
+// ToolResultBlock items into text-fallback <tool_call>/<tool_response> blocks
+// for completion-only models; that exact lowering is accepted as equivalent.
 func sameVisibleContent(logged, sent llm.Message) error {
-	if logged.Role == sent.Role && equalVisible(logged.Content, sent.Content) {
+	if logged.Role == sent.Role && (equalVisible(logged.Content, sent.Content) || equalVisible(llm.LowerMessageToolBlocks(logged).Content, sent.Content)) {
 		return nil
 	}
 	if logged.Role != sent.Role {
