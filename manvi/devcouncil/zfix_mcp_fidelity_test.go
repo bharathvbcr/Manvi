@@ -74,6 +74,12 @@ func main() {
 							},
 						},
 					},
+					map[string]any{"name": "empty_args_echo", "inputSchema": map[string]any{"type": "object"}},
+					map[string]any{"name": "param_error", "inputSchema": map[string]any{"type": "object"}},
+					map[string]any{"name": "resource_reply", "inputSchema": map[string]any{"type": "object"}},
+					map[string]any{"name": "error_empty", "inputSchema": map[string]any{"type": "object"}},
+					map[string]any{"name": "error_unknown", "inputSchema": map[string]any{"type": "object"}},
+					map[string]any{"name": "ok_unknown", "inputSchema": map[string]any{"type": "object"}},
 				},
 			}, nil)
 		case "tools/call":

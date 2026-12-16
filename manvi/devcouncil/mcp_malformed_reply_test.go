@@ -51,6 +51,21 @@ func main() {
 				"result":  map[string]any{"protocolVersion": "2025-11-25"},
 			})
 			fmt.Fprintln(os.Stdout, string(payload))
+		case "tools/list":
+			payload, _ := json.Marshal(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      id,
+				"result": map[string]any{
+					"tools": []any{
+						map[string]any{"name": "missing_payload", "inputSchema": map[string]any{"type": "object"}},
+						map[string]any{"name": "null_result", "inputSchema": map[string]any{"type": "object"}},
+						map[string]any{"name": "null_error", "inputSchema": map[string]any{"type": "object"}},
+						map[string]any{"name": "both_result_and_error", "inputSchema": map[string]any{"type": "object"}},
+						map[string]any{"name": "valid_empty", "inputSchema": map[string]any{"type": "object"}},
+					},
+				},
+			})
+			fmt.Fprintln(os.Stdout, string(payload))
 		case "tools/call":
 			params, _ := q["params"].(map[string]any)
 			name, _ := params["name"].(string)

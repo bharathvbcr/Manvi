@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"sync"
 
+	"github.com/bharathvbcr/Manvi/manvi/internal/hygiene"
 	"github.com/bharathvbcr/Manvi/manvi/internal/schemaval"
 )
 
@@ -25,6 +26,7 @@ type schemaCacheKey struct {
 type schemaCacheEntry struct {
 	compiled     *schemaval.CompiledSchema
 	uncompilable bool
+	compileErr   string
 }
 
 type schemaCacheNode struct {
@@ -110,7 +112,10 @@ func (c *schemaCache) getOrCompile(serverName, toolName string, trimmed []byte) 
 	compiled, err := schemaval.CompileInputSchema(name, trimmed)
 	var entry schemaCacheEntry
 	if err != nil {
-		entry = schemaCacheEntry{uncompilable: true}
+		entry = schemaCacheEntry{
+			uncompilable: true,
+			compileErr:   hygiene.EscapeLine(err.Error()),
+		}
 	} else {
 		entry = schemaCacheEntry{compiled: compiled}
 	}
@@ -124,7 +129,8 @@ func (c *schemaCache) getOrCompile(serverName, toolName string, trimmed []byte) 
 // third-party schemas) degrade safely and return nil so the call can proceed
 // to policy gating and the MCP server.
 func ValidateToolArguments(schemaRaw json.RawMessage, args map[string]any) error {
-	return validateToolArgumentsWithCache(defaultSchemaCache, "", "", schemaRaw, args, false)
+	_, err := validateToolArgumentsWithCache(defaultSchemaCache, "", "", schemaRaw, args, false)
+	return err
 }
 
 // ValidateToolArgumentsFor checks decoded MCP tool call arguments against a
@@ -135,6 +141,16 @@ func ValidateToolArguments(schemaRaw json.RawMessage, args map[string]any) error
 //
 // Schemas that cannot be compiled degrade safely and return nil.
 func ValidateToolArgumentsFor(serverName, toolName string, schemaRaw json.RawMessage, args map[string]any) error {
+	_, err := validateToolArgumentsWithCache(defaultSchemaCache, serverName, toolName, schemaRaw, args, true)
+	return err
+}
+
+// ValidateToolArgumentsDetailed checks decoded MCP tool call arguments against
+// a cached compiled JSON Schema keyed by (serverName, toolName, schema_hash).
+// When the schema cannot be compiled, local validation is bypassed safely
+// (err == nil) and warning describes the compile failure so callers can record
+// and surface a visible diagnostic rather than failing silently.
+func ValidateToolArgumentsDetailed(serverName, toolName string, schemaRaw json.RawMessage, args map[string]any) (warning string, err error) {
 	return validateToolArgumentsWithCache(defaultSchemaCache, serverName, toolName, schemaRaw, args, true)
 }
 
@@ -144,33 +160,42 @@ func validateToolArgumentsWithCache(
 	schemaRaw json.RawMessage,
 	args map[string]any,
 	includeHeader bool,
-) error {
+) (string, error) {
 	trimmed := bytes.TrimSpace(schemaRaw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || bytes.Equal(trimmed, []byte("true")) {
-		return nil
-	}
-
-	entry, _ := cache.getOrCompile(serverName, toolName, trimmed)
-	if entry.uncompilable || entry.compiled == nil {
-		return nil
+		return "", nil
 	}
 
 	target := toolName
 	if serverName != "" && toolName != "" {
 		target = serverName + "/" + toolName
+	} else if target == "" {
+		target = "mcp_tool"
 	}
+
+	entry, _ := cache.getOrCompile(serverName, toolName, trimmed)
+	if entry.uncompilable || entry.compiled == nil {
+		reason := entry.compileErr
+		if reason == "" {
+			reason = "schema could not be compiled"
+		}
+		warning := fmt.Sprintf("schema validation bypassed for %s: inputSchema could not be compiled (%s)",
+			hygiene.EscapeLine(target), truncateForMessage(reason))
+		return warning, nil
+	}
+
 	if args == nil {
 		if includeHeader {
-			return fmt.Errorf("invalid arguments for %s: arguments must be a JSON object. No action was taken.", target)
+			return "", fmt.Errorf("invalid arguments for %s: arguments must be a JSON object. No action was taken.", target)
 		}
-		return errors.New("arguments must be a JSON object")
+		return "", errors.New("arguments must be a JSON object")
 	}
 
 	if err := entry.compiled.Validate(args); err != nil {
 		if includeHeader {
-			return errors.New(schemaval.FormatValidationError(target, entry.compiled, err))
+			return "", errors.New(schemaval.FormatValidationError(target, entry.compiled, err))
 		}
-		return errors.New(schemaval.FormatValidationReasons(entry.compiled, err))
+		return "", errors.New(schemaval.FormatValidationReasons(entry.compiled, err))
 	}
-	return nil
+	return "", nil
 }

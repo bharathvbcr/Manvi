@@ -187,8 +187,9 @@ type Client struct {
 	coalesceCount int
 	errMu         sync.Mutex
 
-	toolsMu     sync.RWMutex
-	cachedTools map[string]Tool
+	toolsMu          sync.RWMutex
+	cachedTools      map[string]Tool
+	onToolCacheClear func()
 
 	rootsMu sync.RWMutex
 	roots   []Root
@@ -963,6 +964,7 @@ func (c *Client) readLoop() {
 	// stdout has ended, and the client is dead from here: said before any
 	// waiting call is released below, so none of them can be handed it again.
 	c.streamEnded.Store(true)
+	c.clearToolCache()
 
 	// The server's explanation of that ending is often still in the stderr
 	// pipe. Failing the pending calls before it is read
@@ -2155,16 +2157,34 @@ func (c *Client) ListTools(ctx context.Context) ([]Tool, error) {
 // CachedTool returns the cached Tool metadata from the most recent ListTools
 // call on this connection, if available.
 func (c *Client) CachedTool(name string) (Tool, bool) {
+	tool, ok, _ := c.LookupCachedTool(name)
+	return tool, ok
+}
+
+// LookupCachedTool returns the cached Tool metadata from the most recent
+// ListTools call on this connection, along with whether this connection
+// currently holds a populated tool listing (listed == true).
+func (c *Client) LookupCachedTool(name string) (tool Tool, found bool, listed bool) {
 	c.toolsMu.RLock()
-	tool, ok := c.cachedTools[name]
+	if c.cachedTools == nil {
+		c.toolsMu.RUnlock()
+		return Tool{}, false, false
+	}
+	t, ok := c.cachedTools[name]
 	c.toolsMu.RUnlock()
 	if !ok {
-		return Tool{}, false
+		return Tool{}, false, true
 	}
-	if len(tool.InputSchema) > 0 {
-		tool.InputSchema = append(json.RawMessage(nil), tool.InputSchema...)
+	if len(t.InputSchema) > 0 {
+		t.InputSchema = append(json.RawMessage(nil), t.InputSchema...)
 	}
-	return tool, true
+	return t, true, true
+}
+
+func (c *Client) setOnToolCacheClear(fn func()) {
+	c.toolsMu.Lock()
+	c.onToolCacheClear = fn
+	c.toolsMu.Unlock()
 }
 
 func (c *Client) setToolCache(list []Tool) {
@@ -2184,7 +2204,11 @@ func (c *Client) setToolCache(list []Tool) {
 func (c *Client) clearToolCache() {
 	c.toolsMu.Lock()
 	c.cachedTools = nil
+	cb := c.onToolCacheClear
 	c.toolsMu.Unlock()
+	if cb != nil {
+		cb()
+	}
 }
 
 const (

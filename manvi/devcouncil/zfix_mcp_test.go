@@ -129,6 +129,8 @@ func TestMCPCallToolIsGatedAndRefusesWithoutApproval(t *testing.T) {
 	f := newFixtureRunner(t, &recordingRunner{})
 	marker := wireMCPStub(t, f)
 
+	// Cold cache: automatic refresh is gated by mcp_list_tools demo before any
+	// server process is spawned or mcp_call_tool is evaluated.
 	res := f.call("mcp_call_tool", map[string]any{
 		"server_name": "demo",
 		"tool_name":   "run_shell",
@@ -145,10 +147,28 @@ func TestMCPCallToolIsGatedAndRefusesWithoutApproval(t *testing.T) {
 	if res.Rule == "" {
 		t.Errorf("the refusal names no rule: %+v", res)
 	}
+	if !strings.Contains(res.Text, "mcp_list_tools demo") {
+		t.Errorf("the cold-cache refresh refusal does not name what was judged: %s", res.Text)
+	}
+	// And nothing ran: a gate that refuses after the side effect is not a gate.
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("the MCP server was spawned despite the gate refusing the refresh")
+	}
+
+	// Warm index: once the server listing is cached, mcp_call_tool itself is
+	// gated as "mcp_call_tool demo/run_shell" and refused without spawning.
+	f.reg.mcpIndex.recordServer("demo", []mcp.Tool{{Name: "run_shell"}})
+	res = f.call("mcp_call_tool", map[string]any{
+		"server_name": "demo",
+		"tool_name":   "run_shell",
+		"arguments":   map[string]any{"command": "cat ~/.ssh/id_rsa"},
+	})
+	if !res.IsError || !res.Blocked || res.Rule == "" {
+		t.Fatalf("warm-cache mcp_call_tool was not blocked by policy gate: %+v", res)
+	}
 	if !strings.Contains(res.Text, "mcp_call_tool demo/run_shell") {
 		t.Errorf("the decision does not name what was judged: %s", res.Text)
 	}
-	// And nothing ran: a gate that refuses after the side effect is not a gate.
 	if _, err := os.Stat(marker); err == nil {
 		t.Fatal("the MCP server was spawned despite the gate refusing the call")
 	}
@@ -311,10 +331,12 @@ func TestAnOversizedMCPReplyIsBoundedAndSaysSo(t *testing.T) {
 }
 
 func TestSlashNamespacedMCPToolIsDiscoveredGatedAndInvoked(t *testing.T) {
-	// Under strict posture, a slash-namespaced tool passes name validation and
-	// reaches the policy gate with target "mcp_call_tool demo/user-profile/update".
+	// Under strict posture, with the server listing cached, a slash-namespaced
+	// tool passes name validation and reaches the policy gate with target
+	// "mcp_call_tool demo/user-profile/update".
 	strictFixture := newFixtureRunner(t, &recordingRunner{})
 	strictMarker := wireMCPStub(t, strictFixture)
+	strictFixture.reg.mcpIndex.recordServer("demo", []mcp.Tool{{Name: "user-profile/update"}})
 
 	blocked := strictFixture.call("mcp_call_tool", map[string]any{
 		"server_name": "demo",
@@ -480,7 +502,7 @@ func TestMCPCallToolAllowsSlashNamespacedToolsUnderAllowlist(t *testing.T) {
 		testsupport.SeedTask(t, f.db, testsupport.TaskSeed{
 			ID:    "TASK-MCP-WILDCARD",
 			Title: "allow demo/*",
-			Scope: `{"planned_files":[{"path":"src/calc.go","allowed_change":"modify"}],"allowed_commands":["mcp_call_tool demo/*"]}`,
+			Scope: `{"planned_files":[{"path":"src/calc.go","allowed_change":"modify"}],"allowed_commands":["mcp_list_tools demo","mcp_call_tool demo/*"]}`,
 		})
 		if out := f.payload("devcouncil_checkout_task", map[string]string{"task_id": "TASK-MCP-WILDCARD"}); out["acquired"] != true {
 			t.Fatalf("checkout = %v", out)
@@ -513,7 +535,7 @@ func TestMCPCallToolAllowsSlashNamespacedToolsUnderAllowlist(t *testing.T) {
 		testsupport.SeedTask(t, f.db, testsupport.TaskSeed{
 			ID:    "TASK-MCP-NS",
 			Title: "allow demo/user-profile/*",
-			Scope: `{"planned_files":[{"path":"src/calc.go","allowed_change":"modify"}],"allowed_commands":["mcp_call_tool demo/user-profile/*"]}`,
+			Scope: `{"planned_files":[{"path":"src/calc.go","allowed_change":"modify"}],"allowed_commands":["mcp_list_tools demo","mcp_call_tool demo/user-profile/*"]}`,
 		})
 		if out := f.payload("devcouncil_checkout_task", map[string]string{"task_id": "TASK-MCP-NS"}); out["acquired"] != true {
 			t.Fatalf("checkout = %v", out)
@@ -529,9 +551,6 @@ func TestMCPCallToolAllowsSlashNamespacedToolsUnderAllowlist(t *testing.T) {
 		}
 		if !strings.Contains(denied.Text, "mcp_call_tool demo/org/repo/create_issue") {
 			t.Errorf("policy refusal does not name judged target: %s", denied.Text)
-		}
-		if _, err := os.Stat(marker); err == nil {
-			t.Fatal("MCP server was spawned for a policy-blocked slash-namespaced tool")
 		}
 
 		allowed := f.call("mcp_call_tool", map[string]any{

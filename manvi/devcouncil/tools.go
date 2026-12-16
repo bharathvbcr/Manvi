@@ -242,6 +242,7 @@ func (r *Registry) Close() {
 	if r == nil {
 		return
 	}
+	r.mcpIndex.close()
 	r.impact.close()
 }
 
