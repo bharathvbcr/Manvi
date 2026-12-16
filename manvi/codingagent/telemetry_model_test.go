@@ -1,7 +1,7 @@
 package codingagent
 
 import (
-	"encoding/json"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -31,7 +31,7 @@ func TestModelPinningCodexLaunchArgs(t *testing.T) {
 }
 
 func TestModelPinningCodexVerify(t *testing.T) {
-	dir := t.TempDir()
+	dir := realTempDir(t)
 	baseEffective := Effective{
 		Cwd:               dir,
 		ApprovalPolicy:    "never",
@@ -61,7 +61,6 @@ func TestCodexTelemetryCapture(t *testing.T) {
 	s := &Codex{
 		started: true,
 		turnID:  "turn_1",
-		items:   map[string]json.RawMessage{},
 		pending: map[string]*pendingRequest{},
 		seen:    map[string]bool{},
 	}
@@ -70,7 +69,7 @@ func TestCodexTelemetryCapture(t *testing.T) {
 	// 1. Token usage notification updates accumulators without emitting a spurious event.
 	ev, meaningful, err := s.event(packet{
 		Method: "thread/tokenUsage/updated",
-		Params: json.RawMessage(`{
+		Params: []byte(`{
 			"threadId":"thr_1",
 			"turnId":"turn_1",
 			"tokenUsage":{
@@ -92,7 +91,7 @@ func TestCodexTelemetryCapture(t *testing.T) {
 		`{"threadId":"thr_1","turnId":"turn_1","item":{"id":"item_1","type":"commandExecution","status":"completed"}}`,
 		`{"threadId":"thr_1","turnId":"turn_1","item":{"id":"item_2","type":"agentMessage","text":"done"}}`,
 	} {
-		if _, _, err := s.event(packet{Method: "item/completed", Params: json.RawMessage(raw)}); err != nil {
+		if _, _, err := s.event(packet{Method: "item/completed", Params: []byte(raw)}); err != nil {
 			t.Fatalf("item/completed: %v", err)
 		}
 	}
@@ -100,7 +99,7 @@ func TestCodexTelemetryCapture(t *testing.T) {
 	// 3. turn/completed emits accumulated tokens and step count.
 	doneEv, meaningful, err := s.event(packet{
 		Method: "turn/completed",
-		Params: json.RawMessage(`{"threadId":"thr_1","turn":{"id":"turn_1","status":"completed"}}`),
+		Params: []byte(`{"threadId":"thr_1","turn":{"id":"turn_1","status":"completed"}}`),
 	})
 	if err != nil || !meaningful {
 		t.Fatalf("turn/completed = (%+v, %v, %v), want meaningful event", doneEv, meaningful, err)
@@ -112,7 +111,7 @@ func TestCodexTelemetryCapture(t *testing.T) {
 }
 
 func TestModelPinningClaudeInitVerification(t *testing.T) {
-	dir := t.TempDir()
+	dir := realTempDir(t)
 	makeSession := func(requested string) *Claude {
 		return &Claude{
 			options:   Options{Cwd: dir, Mode: "preapproved", Model: requested},
@@ -168,7 +167,7 @@ func TestClaudeTelemetryCapture(t *testing.T) {
 	// Assistant turn with usage.
 	if _, _, err := s.assistant(claudeFrame{
 		Type: "assistant",
-		Message: json.RawMessage(`{
+		Message: []byte(`{
 			"id":"msg_1",
 			"content":[{"type":"text","text":"working"}],
 			"usage":{"input_tokens":100,"cache_read_input_tokens":50,"output_tokens":20}
@@ -206,7 +205,7 @@ func TestClaudeTelemetryCapture(t *testing.T) {
 	for range 2 {
 		if _, _, err := s2.assistant(claudeFrame{
 			Type: "assistant",
-			Message: json.RawMessage(`{
+			Message: []byte(`{
 				"id":"msg_a",
 				"content":[{"type":"text","text":"step"}],
 				"usage":{"input_tokens":75,"output_tokens":15}
@@ -223,4 +222,16 @@ func TestClaudeTelemetryCapture(t *testing.T) {
 		t.Fatalf("claude fallback telemetry = (prompt=%d, out=%d, steps=%d), want (150, 30, 2)",
 			ev2.PromptTokens, ev2.OutputTokens, ev2.Steps)
 	}
+}
+
+// realTempDir is t.TempDir() with symlinks resolved: the session checks compare
+// the checkout a provider reports with the resolved one, and on macOS the temp
+// root (/var/folders) is a symlink into /private.
+func realTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("resolve temp dir: %v", err)
+	}
+	return dir
 }
