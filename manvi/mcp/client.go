@@ -12,7 +12,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -494,12 +493,8 @@ func newClientWithContext(ctx context.Context, cfg ServerConfig) (*Client, error
 				EgressPolicy:        &egressPolicy,
 			}
 			if egressProxy != nil {
-				if runtime.GOOS == "linux" {
-					wsSpec.ProxySocketPath = egressProxy.UnixSocketPath()
-				} else {
-					wsSpec.ProxyPort = egressProxy.Port()
-					childEnv = egressProxy.Env(childEnv)
-				}
+				wsSpec.ProxyPort = egressProxy.Port()
+				childEnv = egressProxy.Env(childEnv)
 			}
 			w, wErr := wrapSandboxExec(ctx, wsSpec, childArgv)
 			if wErr != nil {
