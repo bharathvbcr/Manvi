@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/transport"
@@ -1145,12 +1146,14 @@ const (
 	maxParsedContextWindow = 1 << 24
 )
 
-var contextLimitPatterns = []*regexp.Regexp{
-	regexp.MustCompile(`(?i)\b(?:n_ctx|num_ctx|max_model_len|max_context_length|context_length)\b\s*[:=]\s*(\d+)`),
-	regexp.MustCompile(`(?i)\b(?:n_ctx|num_ctx)\s*\(\s*(\d+)\s*(?:tokens?)?\s*\)`),
-	regexp.MustCompile(`(?i)(?:available\s+context(?:\s+size)?|context\s+(?:window|length|size|limit)|maximum\s+context(?:\s+length)?|max\s+context(?:\s+length)?|token\s+limit)\s*(?:is|of|:|=|\()\s*(\d+)`),
-	regexp.MustCompile(`(?i)>\s*(\d+)\s*(?:tokens?\s+)?maximum\b`),
-}
+var contextLimitPatterns = sync.OnceValue(func() []*regexp.Regexp {
+	return []*regexp.Regexp{
+		regexp.MustCompile(`(?i)\b(?:n_ctx|num_ctx|max_model_len|max_context_length|context_length)\b\s*[:=]\s*(\d+)`),
+		regexp.MustCompile(`(?i)\b(?:n_ctx|num_ctx)\s*\(\s*(\d+)\s*(?:tokens?)?\s*\)`),
+		regexp.MustCompile(`(?i)(?:available\s+context(?:\s+size)?|context\s+(?:window|length|size|limit)|maximum\s+context(?:\s+length)?|max\s+context(?:\s+length)?|token\s+limit)\s*(?:is|of|:|=|\()\s*(\d+)`),
+		regexp.MustCompile(`(?i)>\s*(\d+)\s*(?:tokens?\s+)?maximum\b`),
+	}
+})
 
 // parseContextLimitFromError extracts an explicit server-reported context
 // window limit from a transport error body when present (for example llama.cpp
@@ -1171,7 +1174,7 @@ func parseContextLimitFromError(err error) (int, bool) {
 	if n, ok := parseContextLimitJSON(body); ok {
 		return n, true
 	}
-	for _, re := range contextLimitPatterns {
+	for _, re := range contextLimitPatterns() {
 		if m := re.FindStringSubmatch(body); len(m) >= 2 {
 			if n, convErr := strconv.Atoi(m[1]); convErr == nil && n >= minParsedContextWindow && n <= maxParsedContextWindow {
 				return n, true

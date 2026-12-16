@@ -2,7 +2,6 @@ package agents
 
 import (
 	"fmt"
-	"regexp"
 	"slices"
 	"strings"
 )
@@ -40,7 +39,21 @@ func (m Member) Placement() string { return m.Spec.Placement() }
 // setting, not a list of distinct members anyone reviewed.
 const MaxRosterMembers = 32
 
-var memberNamePattern = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
+func isValidMemberName(s string) bool {
+	if len(s) == 0 || len(s) > 32 {
+		return false
+	}
+	if s[0] < 'a' || s[0] > 'z' {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
 
 // Roster is the operator's team: the members a dispatching model may name.
 // The zero value is an empty roster.
@@ -98,7 +111,7 @@ func parseMember(entry string) (Member, error) {
 		return Member{}, fmt.Errorf("want name=tier:provider/model[@effort]")
 	}
 	name = strings.TrimSpace(name)
-	if !memberNamePattern.MatchString(name) {
+	if !isValidMemberName(name) {
 		return Member{}, fmt.Errorf("name %q must be lower-case letters, digits, '-' or '_', starting with a letter, at most 32 long", name)
 	}
 	if _, isTier := ParseTier(name); isTier || name == InheritSpec {

@@ -8,9 +8,7 @@ require (
 	github.com/bharathvbcr/Manvi/hosttelemetry v0.0.0-20261215083347-dcc5d97b40f7
 	github.com/bharathvbcr/gusset v0.0.4-0.20261205023559-4bf426aeaa18
 	github.com/quasilyte/go-ruleguard/dsl v0.3.23
-	github.com/santhosh-tekuri/jsonschema/v6 v6.0.3
 	golang.org/x/sys v0.51.0
-	golang.org/x/text v0.44.0
 )
 
 require (

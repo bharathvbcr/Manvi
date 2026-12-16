@@ -54,18 +54,14 @@ var (
 		"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator": "Pinned DevCouncil Go packages (`policy`, `gate`, `grants`, `flags`, `fnmatch`, `dc/*`)",
 		"github.com/bharathvbcr/gusset":                             "Gusset umbrella archive cgo seam linked on macOS/Linux for `manvi gusset-check` (not used for policy matching)",
 		"github.com/quasilyte/go-ruleguard/dsl":                     "Lint-only custom ruleguard DSL excluded from every build by the `ruleguard` tag",
-		"github.com/santhosh-tekuri/jsonschema/v6":                  "Validates native tool arguments against declared JSON Schemas (`manvi/tools/validate.go`)",
 		"golang.org/x/sys":                                          "OS and syscall helpers (also used by `memguard`)",
-		"golang.org/x/text":                                         "Unicode and text normalization support (also used by `jsonschema/v6`)",
 	}
 	depRolesHTML = map[string]string{
 		"github.com/awnumar/memguard":                               "seals credentials at rest",
 		"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator": "pinned DevCouncil Go packages",
 		"github.com/bharathvbcr/gusset":                             "cgo-only archive for <code>manvi gusset-check</code>",
 		"github.com/quasilyte/go-ruleguard/dsl":                     "lint-only ruleguard DSL",
-		"github.com/santhosh-tekuri/jsonschema/v6":                  "tool argument JSON Schema validation",
 		"golang.org/x/sys":                                          "OS/syscall helpers",
-		"golang.org/x/text":                                         "Unicode/text support",
 	}
 	managedDocs = []targetDoc{
 		{Path: "README.md", Blocks: []string{"readme-gusset-approach", "readme-go-dependencies"}},

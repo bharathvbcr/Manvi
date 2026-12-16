@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 )
@@ -27,7 +28,9 @@ var errLogRegionDamaged = errors.New("the agent log block in this task's logs is
 // continuation line of the agent's own text is indented two spaces, so text an
 // agent supplies can never begin a line at column zero and cannot forge an
 // entry that the write budget would then fail to count.
-var logEntryPrefix = regexp.MustCompile(`(?m)^\[\d{4}-\d{2}-\d{2}T[0-9:.Z+-]+ run=[A-Za-z0-9_-]+ session=[A-Za-z0-9_-]+ kind=(create|update) req=([A-Za-z0-9_-]+)\] `)
+var logEntryPrefix = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`(?m)^\[\d{4}-\d{2}-\d{2}T[0-9:.Z+-]+ run=[A-Za-z0-9_-]+ session=[A-Za-z0-9_-]+ kind=(create|update) req=([A-Za-z0-9_-]+)\] `)
+})
 
 // logRegion is where the block sits in a logs string. found is false when the
 // logs hold no block yet.
@@ -84,7 +87,7 @@ func statsOf(logs string, region logRegion) regionStats {
 	}
 	body := logs[region.bodyStart:region.bodyEnd]
 	stats.bytes = len(body)
-	for _, m := range logEntryPrefix.FindAllStringSubmatch(body, -1) {
+	for _, m := range logEntryPrefix().FindAllStringSubmatch(body, -1) {
 		stats.entries++
 		if m[1] == "create" {
 			stats.creates++
@@ -172,7 +175,9 @@ func validateAgentText(field, text string) error {
 // HTML tag or comment, and Markdown link or image syntax. The frame neutralises
 // these for an agent that reads the entry, but a person's UI renders the
 // checklist, so they are refused at the door rather than left to the renderer.
-var markupInChecklist = regexp.MustCompile(`<[A-Za-z/!?]|\]\(|\]\[|^\s*!?\[`)
+var markupInChecklist = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`<[A-Za-z/!?]|\]\(|\]\[|^\s*!?\[`)
+})
 
 // validateChecklistEntry holds one checklist entry to a single line of plain
 // text: the general text rules, no line break or tab at all, and no markup.
@@ -183,7 +188,7 @@ func validateChecklistEntry(text string) error {
 	if strings.ContainsAny(text, "\n\r\t") {
 		return errors.New("a checklist entry must be a single line of plain text")
 	}
-	if markupInChecklist.MatchString(text) {
+	if markupInChecklist().MatchString(text) {
 		return errors.New("a checklist entry is plain text: HTML tags and Markdown links or images are refused")
 	}
 	return nil

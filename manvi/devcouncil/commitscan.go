@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
@@ -89,12 +90,16 @@ const (
 
 // assignedValue reads `KEY=value` and `export KEY=value` lines, the shape of
 // .env files, shell profiles and most credential configs.
-var assignedValue = regexp.MustCompile(`^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_.-]*)\s*[=:]\s*(.+?)\s*$`)
+var assignedValue = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_.-]*)\s*[=:]\s*(.+?)\s*$`)
+})
 
 // credentialKeyHint is what makes an assignment's value a credential rather
 // than configuration. A .env also says NODE_ENV=development, and refusing every
 // commit that mentions "development" would be a check people route around.
-var credentialKeyHint = regexp.MustCompile(`(?i)key|token|secret|pass|pwd|credential|auth|private|dsn|database_url|conn`)
+var credentialKeyHint = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`(?i)key|token|secret|pass|pwd|credential|auth|private|dsn|database_url|conn`)
+})
 
 // looksCredential reports whether an assigned value is worth matching: its key
 // names a credential, or the value is long and mixes letters with digits, which
@@ -103,7 +108,7 @@ func looksCredential(key, value string) bool {
 	if len(value) < minSecretValueLen {
 		return false
 	}
-	if credentialKeyHint.MatchString(key) {
+	if credentialKeyHint().MatchString(key) {
 		return true
 	}
 	if len(value) < 16 {
@@ -846,7 +851,9 @@ func contentRefusal(leaks []stagedLeak, notes []scanNote) tools.Result {
 }
 
 // hunkHeader reads the line counts out of "@@ -a[,b] +c[,d] @@".
-var hunkHeader = regexp.MustCompile(`^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@`)
+var hunkHeader = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@`)
+})
 
 // scanAddedLines calls visit with every added line of a -U0 patch and the path
 // it was added to. It fails closed: an added line it cannot attribute to a path
@@ -889,7 +896,7 @@ func scanAddedLines(patch string, visit func(path, added string)) error {
 				path, haveFile = "", false
 			}
 		case strings.HasPrefix(line, "@@"):
-			m := hunkHeader.FindStringSubmatch(line)
+			m := hunkHeader().FindStringSubmatch(line)
 			if m == nil {
 				return fmt.Errorf("the staged patch has a hunk header this check cannot read: %q", line)
 			}

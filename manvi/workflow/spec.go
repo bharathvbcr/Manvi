@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"regexp"
 	"strings"
 	"unicode"
 )
@@ -213,8 +212,33 @@ func (p *Program) Capability() Capability {
 	return c
 }
 
-var namePattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_.-]{0,95}$`)
-var currencyPattern = regexp.MustCompile(`^[A-Z]{3}$`)
+type asciiMatcher func(string) bool
+
+func (m asciiMatcher) MatchString(s string) bool { return m(s) }
+
+var namePattern = asciiMatcher(func(s string) bool {
+	if len(s) == 0 || len(s) > 96 {
+		return false
+	}
+	c0 := s[0]
+	if !((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z')) {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-') {
+			return false
+		}
+	}
+	return true
+})
+
+var currencyPattern = asciiMatcher(func(s string) bool {
+	return len(s) == 3 &&
+		s[0] >= 'A' && s[0] <= 'Z' &&
+		s[1] >= 'A' && s[1] <= 'Z' &&
+		s[2] >= 'A' && s[2] <= 'Z'
+})
 
 // DecodeStrict rejects duplicate keys before decoding; encoding/json by itself
 // would silently let the last duplicate change the meaning of an artifact.
