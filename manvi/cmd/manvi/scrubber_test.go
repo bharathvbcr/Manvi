@@ -53,9 +53,12 @@ func TestMCPPassthroughSecretIsScrubbedFromToolResultAndSessionLog(t *testing.T)
 			}
 			t.Cleanup(core.mcp.CloseAll)
 
+			// mcp_call_tool refuses a server with no fresh listing before
+			// starting it, so the listing is what starts the failing server
+			// and carries its stderr back.
 			call := llm.ToolCallBlock{
-				ID: "c1", Name: "mcp_call_tool",
-				Arguments: json.RawMessage(`{"server_name":"gh","tool_name":"x","arguments":{}}`),
+				ID: "c1", Name: "mcp_list_tools",
+				Arguments: json.RawMessage(`{"server_name":"gh"}`),
 			}
 			b := bus.New()
 			log := newSessionLog()
@@ -98,7 +101,7 @@ func TestMCPPassthroughSecretIsScrubbedFromToolResultAndSessionLog(t *testing.T)
 				if event.Type == session.ToolResult {
 					sawResult = true
 					if !strings.Contains(string(event.Data), credentials.Redacted) {
-						t.Fatalf("the failed MCP call's result was not redacted: %s", event.Data)
+						t.Fatalf("the failed MCP listing's result was not redacted: %s", event.Data)
 					}
 				}
 			}
