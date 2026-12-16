@@ -848,3 +848,226 @@ func TestMaviPollReportsEndedOnlyAfterBacklogIsDelivered(t *testing.T) {
 		t.Fatalf("cursor last page = %+v, want tail-5 and ended", last)
 	}
 }
+
+func TestMaviStartForwardsModel(t *testing.T) {
+	var gotOpts codingagent.Options
+	provider := newFakeMaviProvider(4321)
+	managed, err := NewMaviManagedRunner(
+		func(_ context.Context, opts codingagent.Options) (ManagedSession, error) {
+			gotOpts = opts
+			return provider, nil
+		},
+		func(err error) string { return err.Error() },
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = managed.Close() }()
+
+	cwd := t.TempDir()
+	raw, err := json.Marshal(map[string]any{
+		"session_id": "sess-model",
+		"provider":   "manvi",
+		"cwd":        cwd,
+		"mode":       "ask",
+		"model":      "qwen2.5-coder:14b",
+	})
+	if err != nil {
+		t.Fatalf("marshal params: %v", err)
+	}
+	res, serr := managed.MaviStart(context.Background(), raw)
+	if serr != nil {
+		t.Fatalf("MaviStart: %+v", serr)
+	}
+	if res.SessionID != "sess-model" {
+		t.Fatalf("session_id = %q, want %q", res.SessionID, "sess-model")
+	}
+	if gotOpts.Model != "qwen2.5-coder:14b" {
+		t.Fatalf("codingagent.Options.Model = %q, want %q", gotOpts.Model, "qwen2.5-coder:14b")
+	}
+}
+
+func TestMaviStartTrimsModelBeforeForwarding(t *testing.T) {
+	var gotOpts codingagent.Options
+	provider := newFakeMaviProvider(4322)
+	managed, err := NewMaviManagedRunner(
+		func(_ context.Context, opts codingagent.Options) (ManagedSession, error) {
+			gotOpts = opts
+			return provider, nil
+		},
+		func(err error) string { return err.Error() },
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = managed.Close() }()
+
+	raw, err := json.Marshal(map[string]any{
+		"session_id": "sess-model-trim",
+		"provider":   "manvi",
+		"cwd":        t.TempDir(),
+		"mode":       "ask",
+		"model":      "  qwen2.5-coder:14b\t\n",
+	})
+	if err != nil {
+		t.Fatalf("marshal params: %v", err)
+	}
+	if _, serr := managed.MaviStart(context.Background(), raw); serr != nil {
+		t.Fatalf("MaviStart: %+v", serr)
+	}
+	if gotOpts.Model != "qwen2.5-coder:14b" {
+		t.Fatalf("codingagent.Options.Model = %q, want the trimmed %q", gotOpts.Model, "qwen2.5-coder:14b")
+	}
+}
+
+func TestMaviStartRefusesModelForProvidersThatIgnoreIt(t *testing.T) {
+	for _, providerName := range []string{"claude", "codex", "agy"} {
+		t.Run(providerName, func(t *testing.T) {
+			started := false
+			managed, err := NewMaviManagedRunner(
+				func(_ context.Context, _ codingagent.Options) (ManagedSession, error) {
+					started = true
+					return newFakeMaviProvider(4323), nil
+				},
+				func(err error) string { return err.Error() },
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = managed.Close() }()
+
+			raw, err := json.Marshal(map[string]any{
+				"session_id": "sess-model-" + providerName,
+				"provider":   providerName,
+				"cwd":        t.TempDir(),
+				"mode":       "ask",
+				"model":      "some-model",
+			})
+			if err != nil {
+				t.Fatalf("marshal params: %v", err)
+			}
+			_, serr := managed.MaviStart(context.Background(), raw)
+			if serr == nil || serr.Code != ErrBadRequest || !strings.Contains(serr.Message, "model") {
+				t.Fatalf("MaviStart(%s, model) = %+v, want E_BAD_REQUEST naming model", providerName, serr)
+			}
+			if started {
+				t.Fatalf("provider %s was started although its adapter would ignore model", providerName)
+			}
+		})
+	}
+}
+
+func TestMaviStartBlankModelIsAcceptedForEveryProvider(t *testing.T) {
+	var gotOpts codingagent.Options
+	managed, err := NewMaviManagedRunner(
+		func(_ context.Context, opts codingagent.Options) (ManagedSession, error) {
+			gotOpts = opts
+			return newFakeMaviProvider(4324), nil
+		},
+		func(err error) string { return err.Error() },
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = managed.Close() }()
+
+	raw, err := json.Marshal(map[string]any{
+		"session_id": "sess-model-blank",
+		"provider":   "claude",
+		"cwd":        t.TempDir(),
+		"mode":       "ask",
+		"model":      "   ",
+	})
+	if err != nil {
+		t.Fatalf("marshal params: %v", err)
+	}
+	if _, serr := managed.MaviStart(context.Background(), raw); serr != nil {
+		t.Fatalf("MaviStart with a blank model: %+v", serr)
+	}
+	if gotOpts.Model != "" {
+		t.Fatalf("codingagent.Options.Model = %q, want empty", gotOpts.Model)
+	}
+}
+
+// maviModelByteBound is the wire bound work.mavi.start documents for model.
+const maviModelByteBound = 256
+
+func TestMaviStartRefusesMalformedModel(t *testing.T) {
+	cases := map[string]string{
+		"oversized":        strings.Repeat("m", maviModelByteBound+1),
+		"leading dash":     "--dangerously-skip-permissions",
+		"padded dash":      "  -m",
+		"embedded newline": "qwen\nmodel",
+		"embedded tab":     "qwen\tcoder",
+		"embedded NUL":     "qwen\x00coder",
+		"C1 control":       "qwen\u0085coder",
+		"escape sequence":  "qwen\x1b[31m",
+	}
+	for name, model := range cases {
+		t.Run(name, func(t *testing.T) {
+			started := false
+			managed, err := NewMaviManagedRunner(
+				func(_ context.Context, _ codingagent.Options) (ManagedSession, error) {
+					started = true
+					return newFakeMaviProvider(4325), nil
+				},
+				func(err error) string { return err.Error() },
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = managed.Close() }()
+
+			raw, err := json.Marshal(map[string]any{
+				"session_id": "sess-model-bad",
+				"provider":   "manvi",
+				"cwd":        t.TempDir(),
+				"mode":       "ask",
+				"model":      model,
+			})
+			if err != nil {
+				t.Fatalf("marshal params: %v", err)
+			}
+			_, serr := managed.MaviStart(context.Background(), raw)
+			if serr == nil || serr.Code != ErrBadRequest || !strings.Contains(serr.Message, "model") {
+				t.Fatalf("MaviStart(model=%q) = %+v, want E_BAD_REQUEST naming model", model, serr)
+			}
+			if started {
+				t.Fatalf("provider started with malformed model %q", model)
+			}
+		})
+	}
+}
+
+func TestMaviStartAcceptsModelAtTheByteBound(t *testing.T) {
+	var gotOpts codingagent.Options
+	managed, err := NewMaviManagedRunner(
+		func(_ context.Context, opts codingagent.Options) (ManagedSession, error) {
+			gotOpts = opts
+			return newFakeMaviProvider(4326), nil
+		},
+		func(err error) string { return err.Error() },
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = managed.Close() }()
+
+	model := "hf.co/org/" + strings.Repeat("q", maviModelByteBound-len("hf.co/org/"))
+	raw, err := json.Marshal(map[string]any{
+		"session_id": "sess-model-bound",
+		"provider":   "manvi",
+		"cwd":        t.TempDir(),
+		"mode":       "ask",
+		"model":      model,
+	})
+	if err != nil {
+		t.Fatalf("marshal params: %v", err)
+	}
+	if _, serr := managed.MaviStart(context.Background(), raw); serr != nil {
+		t.Fatalf("MaviStart with a %d-byte model: %+v", len(model), serr)
+	}
+	if gotOpts.Model != model {
+		t.Fatalf("codingagent.Options.Model = %q, want %q", gotOpts.Model, model)
+	}
+}
