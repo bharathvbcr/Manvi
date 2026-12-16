@@ -63,6 +63,14 @@ type Adapter struct {
 	llamaDims    Dimensions
 	hasLlamaDims bool
 	runtimeAt    time.Time
+
+	// constrainedCache caches compiled CRANE GBNF grammars and vLLM XGrammar
+	// guided_json schemas keyed by runtime and offered tool-set hash.
+	constrainedCache *constraintCache
+	// constraintSkips holds the reasons this adapter has already reported
+	// for sending a request unconstrained with the experiment switched on.
+	constraintSkipMu sync.Mutex
+	constraintSkips  map[string]struct{}
 }
 
 // New builds an adapter for the configured server.
@@ -86,7 +94,7 @@ func New(cfg Config, resolve func() (credentials.Secret, error)) *Adapter {
 			headerTimeout = transport.FirstTokenBudget(effectiveStall)
 		}
 	}
-	a := &Adapter{cfg: cfg, now: time.Now}
+	a := &Adapter{cfg: cfg, now: time.Now, constrainedCache: newConstraintCache()}
 	a.Adapter = openaicompat.New(openaicompat.Options{
 		Name:             Name,
 		BaseURL:          cfg.BaseURL,
@@ -104,6 +112,7 @@ func New(cfg Config, resolve func() (credentials.Secret, error)) *Adapter {
 		// built this flag and the catalogue agree.
 		SendReasoningEffort:    cfg.SupportsReasoning,
 		SendOllamaNumCtx:       true,
+		SendConstrainedTools:   true,
 		StallTimeout:           cfg.StallTimeout,
 		HeaderTimeout:          headerTimeout,
 		AssumeReasoningPrefill: cfg.AssumeReasoningPrefill,
@@ -189,21 +198,32 @@ func checkCredentialDestination(baseURL string, secret credentials.Secret) error
 // needs to tell them apart is Stream, which reports the distinction through
 // validate; Capability keeps llm.Provider's contract, under which false means
 // only "this adapter does not serve it".
+var _ llm.ContextCapabilityProvider = (*Adapter)(nil)
+
 func (a *Adapter) Capability(model string) (llm.Capability, bool) {
+	return a.CapabilityContext(context.Background(), model)
+}
+
+// CapabilityContext describes a model this adapter serves while honouring ctx
+// for any model listing or dimension discovery probes.
+func (a *Adapter) CapabilityContext(ctx context.Context, model string) (llm.Capability, bool) {
 	if strings.TrimSpace(model) == "" {
 		return llm.Capability{}, false
 	}
-	if a.cfg.AssumeModelServed {
-		return a.capabilityFor(context.Background(), model), true
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	served, err := a.discover(context.Background())
+	if a.cfg.AssumeModelServed {
+		return a.capabilityFor(ctx, model), true
+	}
+	served, err := a.discover(ctx)
 	if err != nil {
 		return llm.Capability{}, false
 	}
 	if _, ok := served[model]; !ok {
 		return llm.Capability{}, false
 	}
-	return a.capabilityFor(context.Background(), model), true
+	return a.capabilityFor(ctx, model), true
 }
 
 // capabilityFor merges what the server published with what the operator
@@ -357,6 +377,9 @@ func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, erro
 		req.NumCtx = 0
 	}
 	applyLocalKeepAlive(&req)
+	if reason := a.applyConstrainedTools(&req, a.toolModeFor(ctx, req)); a.firstConstraintSkip(reason) {
+		ctx = openaicompat.WithConstrainedToolsSkipped(ctx, reason)
+	}
 	return a.Adapter.Stream(context.WithValue(ctx, validatedKey{}, struct{}{}), req)
 }
 
@@ -492,10 +515,9 @@ func (a *Adapter) canServeStaleLocked(now time.Time) bool {
 // verified listing within the bounded stale-while-error window during brief
 // server restarts.
 func (a *Adapter) discover(ctx context.Context) (map[string]struct{}, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-
+	// A fresh cached listing (or a stale one served through an error backoff)
+	// costs no I/O, so it is answered whatever the caller's context; only a
+	// network fetch is refused to a cancelled caller.
 	a.mu.Lock()
 	now := a.now()
 	if a.lastErr == nil && a.served != nil && now.Sub(a.fetched) < a.cfg.DiscoveryTTL {
@@ -510,6 +532,10 @@ func (a *Adapter) discover(ctx context.Context) (map[string]struct{}, error) {
 			return served, nil
 		}
 		err := a.lastErr
+		a.mu.Unlock()
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		a.mu.Unlock()
 		return nil, err
 	}
@@ -673,10 +699,14 @@ var _ llm.TextOnlyToolHistory = (*Adapter)(nil)
 // runs a bounded single-flight probe via dimensionsFor (using DiscoveryTimeout)
 // and caches the result; when probing is disabled (AssumeModelServed or
 // TrustDeclaredContext) or the server is unreachable, CapabilitiesKnown is
-// false and this returns false.
-func (a *Adapter) RequiresTextOnlyToolHistory(model string) bool {
+// false and this returns false. ctx is propagated to dimensionsFor, so a
+// cancelled caller stops waiting at once instead of for DiscoveryTimeout.
+func (a *Adapter) RequiresTextOnlyToolHistory(ctx context.Context, model string) bool {
 	if !a.cfg.SupportsTools || strings.TrimSpace(model) == "" {
 		return false
 	}
-	return a.dimensionsFor(context.Background(), model).TextToolFallbackOnly()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return a.dimensionsFor(ctx, model).TextToolFallbackOnly()
 }

@@ -22,6 +22,22 @@ type ToolSchema struct {
 	InputSchema json.RawMessage `json:"input_schema"`
 }
 
+// ResponseFormat constrains a model's output format (for example, OpenAI-style
+// Structured Outputs json_schema). Adapters that do not support structured
+// outputs ignore it; callers still parse and validate the returned text.
+type ResponseFormat struct {
+	Type       string          `json:"type"`
+	JSONSchema *JSONSchemaSpec `json:"json_schema,omitempty"`
+}
+
+// JSONSchemaSpec defines a JSON Schema for ResponseFormat type "json_schema".
+type JSONSchemaSpec struct {
+	Name        string          `json:"name"`
+	Description string          `json:"description,omitempty"`
+	Schema      json.RawMessage `json:"schema"`
+	Strict      bool            `json:"strict,omitempty"`
+}
+
 // Request is one model call, in neutral terms.
 type Request struct {
 	Model string `json:"model"`
@@ -71,6 +87,14 @@ type Request struct {
 	// options.num_ctx. Like KeepAlive, it is excluded from neutral JSON so
 	// session logs and non-Ollama adapters never serialize it.
 	NumCtx int `json:"-"`
+	// Grammar carries an optional llama.cpp GBNF grammar for CRANE-style
+	// constrained local tool decoding. Excluded from neutral JSON so session
+	// logs and hosted adapters never serialize or transmit it.
+	Grammar string `json:"-"`
+	// GuidedJSON carries an optional vLLM/XGrammar JSON Schema for constrained
+	// local tool decoding. Excluded from neutral JSON so session logs and
+	// hosted adapters never serialize or transmit it.
+	GuidedJSON json.RawMessage `json:"-"`
 	// CallIDPrefix optionally scopes synthetic tool-call IDs minted by adapters
 	// when a server omits wire IDs (for example to a session ID, turn, and
 	// step). Excluded from neutral JSON and never sent on the wire to
@@ -83,6 +107,10 @@ type Request struct {
 	// control ignores it; the loop refuses a call outside the offered set
 	// either way.
 	NoToolCalls bool `json:"no_tool_calls,omitempty"`
+	// ResponseFormat optionally constrains the model's output format (such as
+	// JSON Schema structured outputs). Adapters that do not support it ignore
+	// it; callers must still parse and validate the returned text.
+	ResponseFormat *ResponseFormat `json:"response_format,omitempty"`
 }
 
 // Capability describes what a model can actually do, so an impossible request
@@ -320,6 +348,17 @@ type DecodingReport struct {
 	// response shared a wire id and were refused at settlement so results
 	// answering them would not be mispaired.
 	DuplicateIDsRefused bool `json:"duplicate_ids_refused,omitempty"`
+	// ResponseFormatDropped reports that the server rejected the request's
+	// ResponseFormat and the adapter sent it again without one, so the reply
+	// was not constrained to the schema the caller asked for.
+	ResponseFormatDropped bool `json:"response_format_dropped,omitempty"`
+	// ConstrainedToolsSkipped says why a request went out without constrained
+	// tool decoding while the operator had switched the experiment on
+	// (MANVI_EXP_LOCAL_CONSTRAINED_TOOLS): an unsupported or unidentified
+	// runtime, a model that takes native tools, or tool schemas that could not
+	// be compiled. The local adapter reports each reason once per adapter, so
+	// a long session is told once rather than on every step.
+	ConstrainedToolsSkipped string `json:"constrained_tools_skipped,omitempty"`
 	// UnknownKinds names the block or step types the stream carried that this
 	// adapter has no reading for. Their content is absent from the message.
 	// Filled through NoteUnknown, which keeps it sorted, distinct and bounded.
@@ -335,7 +374,7 @@ type DecodingReport struct {
 // Clean reports whether the response decoded without compensating for anything.
 func (d DecodingReport) Clean() bool {
 	return d.FallbackFormat == "" && !d.ReasoningReclassified && !d.PrefillDisproved && !d.ArgumentsRepaired &&
-		!d.DuplicateIDsRefused && len(d.UnknownKinds) == 0 && d.UnknownKindsMore == 0
+		!d.DuplicateIDsRefused && !d.ResponseFormatDropped && d.ConstrainedToolsSkipped == "" && len(d.UnknownKinds) == 0 && d.UnknownKindsMore == 0
 }
 
 // Response is the settled result of a stream.
@@ -387,6 +426,29 @@ type UsageReporter interface {
 // a static fallback when no active runtime window could be verified.
 type RuntimeContextProber interface {
 	ProbeRuntimeContext(ctx context.Context, model string) (int, bool)
+}
+
+// ContextCapabilityProvider is optionally implemented by a Provider whose
+// capability lookup may perform network discovery and should honour a
+// caller-supplied context.
+type ContextCapabilityProvider interface {
+	CapabilityContext(ctx context.Context, model string) (Capability, bool)
+}
+
+// CapabilityFor queries p's capability for model, honouring ctx when p
+// implements ContextCapabilityProvider and falling back to p.Capability
+// otherwise.
+func CapabilityFor(ctx context.Context, p Provider, model string) (Capability, bool) {
+	if p == nil {
+		return Capability{}, false
+	}
+	if cp, ok := p.(ContextCapabilityProvider); ok {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		return cp.CapabilityContext(ctx, model)
+	}
+	return p.Capability(model)
 }
 
 // Provider is one model backend behind the seam.

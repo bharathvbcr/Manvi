@@ -94,6 +94,27 @@ func runGit(ctx context.Context, dir string, limit int, args ...string) (out []b
 	return out, truncated, nil
 }
 
+// ResolveCommit names the 40-hex commit ref resolves to in the checkout at
+// dir. It runs the same hardened git as every serve git child (no hooks, no
+// fsmonitor, a built environment), and the ref is placed behind
+// --end-of-options, so a ref spelled like an option is a ref that does not
+// resolve rather than an option git acts on.
+func ResolveCommit(ctx context.Context, dir, ref string) (string, error) {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return "", errors.New("empty git ref")
+	}
+	out, err := scanGit(ctx, dir, "rev-parse", "--verify", "--quiet", "--end-of-options", ref+"^{commit}")
+	if err != nil {
+		return "", err
+	}
+	sha := strings.TrimSpace(string(out))
+	if !isPRReviewSHA40(sha) {
+		return "", fmt.Errorf("git rev-parse returned %q for %q, not a commit SHA", sha, ref)
+	}
+	return sha, nil
+}
+
 // applyGitPatch applies an untrusted unified diff, given on stdin, to the
 // worktree at wtDir, restricted to includePaths via --include. It carries the
 // same two pins as runGit (core.hooksPath at the null device,

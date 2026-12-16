@@ -83,8 +83,14 @@ type Deps struct {
 	// MANVI_FORGE_OFFLOAD_TIMEOUT and falls back to 45 minutes. Local
 	// non-offloaded commands keep the 5-minute local timeout.
 	ForgeOffloadTimeout time.Duration
-	Store               *store.Client
-	Gate                *gate.Gate
+	// PressureSnapshot supplies the current host pressure snapshot derived from
+	// Manvi's HostResourceSteward and MemguardClient. When non-nil,
+	// tryForgeOffload serializes it into FORGE_ROUTE_PRESSURE_STATE for
+	// forge-route, and local execution in exec_tools.go clamps build parallelism
+	// during elevated or severe pressure.
+	PressureSnapshot func() (PressureSnapshot, bool)
+	Store            *store.Client
+	Gate             *gate.Gate
 	// Root is the repository the tools read and write inside.
 	Root string
 	// LeaseTTL is how long a checkout lasts before it must be renewed.

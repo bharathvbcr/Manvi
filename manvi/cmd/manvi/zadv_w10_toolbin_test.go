@@ -189,11 +189,14 @@ func TestAdvToolResolverSweepRatchet(t *testing.T) {
 		"devcouncil/pr_tools.go":          "LookPath of MANVI_WAYLODE_WORKTREE_BINARY or waylode-worktree; the result must be absolute before exec, so cmd.Dir (the agent-writable root) cannot redirect it",
 		"serve/pr.go":                     "same resolution and absolute-path requirement as devcouncil/pr_tools.go, for the pr.* serve operations",
 		"serve/verify_checks.go":          "LookPath of the configured VerifierBinary",
+		"serve/pr_review_verify.go":       "LookPath of a PR review required check's or affected-test runner's bare argv[0]; the result is made absolute, symlinks are resolved, and it is refused unless it is an executable regular file outside the reviewed checkout (E_BAD_REQUEST for a required check); it runs only when the host opted in, inside OS containment with network denied",
 		"anthropicaccount/cli.go":         "lookPath injection for exec, the one implementation behind manvi account and cmd/anthropic-account",
 		"internal/contract/env.go":        "comment",
 		"sandbox/netns_bridge.go":         "python3 for the in-namespace forwarder: the fixed absolute /usr/bin/python3 is preferred and LookPath is only the fallback when it is absent",
 		"sandbox/container_runner.go":     "LookPath of a fixed container CLI name (docker, podman, container), only for a container posture an operator or an authorized declaration opted into; Go's LookPath refuses a result in the current directory, so a relative PATH entry cannot make the workspace's own file the runtime",
 		"ui/tui/trustedtool.go":           "hardened LookPath over absolute non-CWD/non-workspace PATH entries for audited clipboard tools and external $VISUAL/$EDITOR",
+		"cmd/manvibench/drivers.go":       "LookPath of a benchmark harness binary named only by --harnesses (or its MANVIBENCH_<NAME>_BIN override); the result must be absolute and answer --version before it runs, and the dev-only bench runner is not in the shipped binary",
+		"cmd/manvibench/devmap.go":        "LookPath of the fixed name devmap, only under --devmap-mode=on with no --devmap-bin: the result is made absolute, must be a regular executable file, is hashed, and is refused on a mismatch with --devmap-sha256; the digest is recorded as devmap_sha256 in every episode. The second LookPath only names a host devmap for the control arm's deny list and never runs it",
 	}
 	var found []string
 	err := filepath.WalkDir(filepath.Join("..", ".."), func(path string, d os.DirEntry, err error) error {

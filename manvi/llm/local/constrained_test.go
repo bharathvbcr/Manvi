@@ -1,0 +1,1191 @@
+package local
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"testing"
+	"unicode/utf8"
+
+	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/llm/openaicompat"
+)
+
+func sampleCodingTools() []llm.ToolSchema {
+	return []llm.ToolSchema{
+		{
+			Name:        "read_file",
+			Description: "Read a file from disk",
+			InputSchema: json.RawMessage(`{
+				"type": "object",
+				"properties": {
+					"path": {"type": "string"},
+					"start_line": {"type": "integer"},
+					"end_line": {"type": "integer"}
+				},
+				"required": ["path"],
+				"additionalProperties": false
+			}`),
+		},
+		{
+			Name:        "run_command",
+			Description: "Run a shell command",
+			InputSchema: json.RawMessage(`{
+				"type": "object",
+				"properties": {
+					"cmd": {"type": "string"},
+					"mode": {"type": "string", "enum": ["fast", "full"]},
+					"dry_run": {"type": "boolean"},
+					"args": {"type": "array", "items": {"type": "string"}}
+				},
+				"required": ["cmd"],
+				"additionalProperties": false
+			}`),
+		},
+		{
+			Name:        "list_files",
+			Description: "List files with all optional parameters",
+			InputSchema: json.RawMessage(`{
+				"type": "object",
+				"properties": {
+					"dir": {"type": "string"},
+					"recursive": {"type": "boolean"}
+				},
+				"additionalProperties": false
+			}`),
+		},
+	}
+}
+
+func TestConstrainedToolsRuntimeDispatch(t *testing.T) {
+	tools := sampleCodingTools()
+
+	cases := []struct {
+		name        string
+		env         string
+		runtime     Runtime
+		noToolCalls bool
+		tools       []llm.ToolSchema
+		wantField   string // "grammar", "guided_json", or ""
+	}{
+		{
+			name:      "llama.cpp with flag unset omits constraints",
+			env:       "",
+			runtime:   RuntimeLlamaCPP,
+			tools:     tools,
+			wantField: "",
+		},
+		{
+			// llama.cpp refuses a grammar alongside wire tools, and a
+			// tool-capable model is sent native tools, so no grammar goes out.
+			// TestConstrainedGrammarRidesTextFallback covers the mode that
+			// carries one.
+			name:      "llama.cpp native tools with flag enabled omits grammar",
+			env:       "1",
+			runtime:   RuntimeLlamaCPP,
+			tools:     tools,
+			wantField: "",
+		},
+		{
+			name:        "llama.cpp with NoToolCalls omits grammar",
+			env:         "1",
+			runtime:     RuntimeLlamaCPP,
+			noToolCalls: true,
+			tools:       tools,
+			wantField:   "",
+		},
+		{
+			name:      "llama.cpp with zero tools omits grammar",
+			env:       "1",
+			runtime:   RuntimeLlamaCPP,
+			tools:     nil,
+			wantField: "",
+		},
+		{
+			name:      "vLLM with flag unset omits constraints",
+			env:       "",
+			runtime:   RuntimeVLLM,
+			tools:     tools,
+			wantField: "",
+		},
+		{
+			// The vLLM arm is refused: the request goes out as the baseline.
+			name:      "vLLM with flag enabled sends the baseline request",
+			env:       "1",
+			runtime:   RuntimeVLLM,
+			tools:     tools,
+			wantField: "",
+		},
+		{
+			name:      "Ollama with flag enabled omits constraints",
+			env:       "1",
+			runtime:   RuntimeOllama,
+			tools:     tools,
+			wantField: "",
+		},
+		{
+			name:      "LM Studio with flag enabled omits constraints",
+			env:       "1",
+			runtime:   RuntimeLMStudio,
+			tools:     tools,
+			wantField: "",
+		},
+		{
+			name:      "unidentified runtime with flag enabled omits constraints",
+			env:       "1",
+			runtime:   RuntimeUnidentified,
+			tools:     tools,
+			wantField: "",
+		},
+		{
+			name:      "unknown/unprobed runtime with flag enabled omits constraints",
+			env:       "1",
+			runtime:   "",
+			tools:     tools,
+			wantField: "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(ConstrainedToolsEnvVar, tc.env)
+
+			var capturedBody map[string]any
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v1/models":
+					w.Header().Set("Content-Type", "application/json")
+					if tc.runtime == RuntimeVLLM {
+						_, _ = w.Write([]byte(`{"data":[{"id":"test-model","max_model_len":32768}]}`))
+					} else {
+						_, _ = w.Write([]byte(`{"data":[{"id":"test-model"}]}`))
+					}
+				case "/props":
+					if tc.runtime == RuntimeLlamaCPP {
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = w.Write([]byte(`{"default_generation_settings":{"n_ctx":32768}}`))
+						return
+					}
+					http.NotFound(w, r)
+				case "/api/show":
+					if tc.runtime == RuntimeOllama {
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = w.Write([]byte(`{"model_info":{"qwen2.context_length":32768},"capabilities":["completion","tools"]}`))
+						return
+					}
+					http.NotFound(w, r)
+				case "/v1/chat/completions":
+					raw, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+					_ = json.Unmarshal(raw, &capturedBody)
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+
+			cfg := Config{
+				BaseURL:       srv.URL + "/v1",
+				SupportsTools: true,
+			}
+			if tc.runtime == "" {
+				// Simulate unprobed/unknown runtime.
+				cfg.AssumeModelServed = true
+			}
+			adapter := New(cfg, nil)
+			if tc.runtime == RuntimeLMStudio || tc.runtime == RuntimeUnidentified {
+				adapter.cacheRuntime(tc.runtime, Dimensions{}, false)
+			}
+
+			stream, err := adapter.Stream(context.Background(), llm.Request{
+				Model:       "test-model",
+				Messages:    []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "hello"}}}},
+				Tools:       tc.tools,
+				NoToolCalls: tc.noToolCalls,
+			})
+			if err != nil {
+				t.Fatalf("Stream failed: %v", err)
+			}
+			for {
+				if _, err := stream.Next(); err != nil {
+					break
+				}
+			}
+			_ = stream.Close()
+
+			_, hasGrammar := capturedBody["grammar"]
+			_, hasGuided := capturedBody["guided_json"]
+			_, hasRespFmt := capturedBody["response_format"]
+
+			switch tc.wantField {
+			case "grammar":
+				if !hasGrammar {
+					t.Errorf("expected grammar field on wire request, got keys: %v", mapKeys(capturedBody))
+				}
+				if hasGuided || hasRespFmt {
+					t.Errorf("unexpected vLLM/response_format fields alongside grammar: %v", mapKeys(capturedBody))
+				}
+			case "guided_json":
+				if !hasGuided {
+					t.Errorf("expected guided_json field on wire request, got keys: %v", mapKeys(capturedBody))
+				}
+				if hasGrammar || hasRespFmt {
+					t.Errorf("unexpected grammar/response_format fields alongside guided_json: %v", mapKeys(capturedBody))
+				}
+			default:
+				if hasGrammar || hasGuided || hasRespFmt {
+					t.Errorf("expected no constrained-decoding fields, got grammar=%v guided_json=%v response_format=%v",
+						hasGrammar, hasGuided, hasRespFmt)
+				}
+			}
+		})
+	}
+}
+
+func TestCRANEGrammarMatchesValidAndRejectsMalformed(t *testing.T) {
+	tools := sampleCodingTools()
+	grammarText, err := compileLlamaCPPGrammar(tools, false)
+	if err != nil {
+		t.Fatalf("compileLlamaCPPGrammar failed: %v", err)
+	}
+	g, err := parseGBNF(grammarText)
+	if err != nil {
+		t.Fatalf("generated GBNF failed to parse: %v\ngrammar:\n%s", err, grammarText)
+	}
+
+	validCases := []struct {
+		name  string
+		input string
+	}{
+		{
+			name:  "unconstrained think with broken json and tool_call mention then valid read_file",
+			input: "<think>Let me inspect {broken: json and maybe <tool_call> ideas first.\nOkay, I'll read main.go.</think>\n<tool_call>\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"main.go\", \"end_line\": 40, \"start_line\": 1}}\n</tool_call>",
+		},
+		{
+			name:  "valid read_file without think block",
+			input: `<tool_call>{"name":"read_file","arguments":{"path":"go.mod"}}</tool_call>`,
+		},
+		{
+			name:  "multiple valid tool calls after think block",
+			input: "<think>Check files and run tests.</think>\n<tool_call>\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"main.go\"}}\n</tool_call>\n<tool_call>\n{\"name\": \"run_command\", \"arguments\": {\"cmd\": \"go test\", \"args\": [\"./...\"], \"dry_run\": false, \"mode\": \"fast\"}}\n</tool_call>",
+		},
+		{
+			name:  "all-optional tool call with empty arguments object",
+			input: `<tool_call>{"name":"list_files","arguments":{}}</tool_call>`,
+		},
+		{
+			name:  "all-optional tool call with second optional field only",
+			input: `<tool_call>{"name":"list_files","arguments":{"recursive":true}}</tool_call>`,
+		},
+		{
+			name:  "all-optional tool call with both optional fields",
+			input: `<tool_call>{"name":"list_files","arguments":{"dir":"src","recursive":false}}</tool_call>`,
+		},
+		{
+			name:  "think block followed by plain final text answer",
+			input: "<think>Everything passed.</think>\nAll unit tests are green and the bug is fixed.",
+		},
+	}
+
+	for _, tc := range validCases {
+		t.Run("accept/"+tc.name, func(t *testing.T) {
+			if !g.matches(tc.input) {
+				t.Errorf("expected generated CRANE GBNF to ACCEPT input:\n%s", tc.input)
+			}
+		})
+	}
+
+	invalidCases := []struct {
+		name  string
+		input string
+	}{
+		{
+			name:  "invalid tool name not offered",
+			input: `<think>Try unknown tool.</think><tool_call>{"name":"delete_everything","arguments":{}}</tool_call>`,
+		},
+		{
+			name:  "broken JSON missing closing brace",
+			input: `<think>Oops.</think><tool_call>{"name":"read_file","arguments":{"path":"main.go"}</tool_call>`,
+		},
+		{
+			name:  "broken JSON unquoted key",
+			input: `<tool_call>{name:"read_file",arguments:{path:"main.go"}}</tool_call>`,
+		},
+		{
+			name:  "missing required argument path",
+			input: `<tool_call>{"name":"read_file","arguments":{"start_line":1}}</tool_call>`,
+		},
+		{
+			name:  "wrong argument type string for integer",
+			input: `<tool_call>{"name":"read_file","arguments":{"path":"main.go","start_line":"ten"}}</tool_call>`,
+		},
+		{
+			name:  "invalid enum value",
+			input: `<tool_call>{"name":"run_command","arguments":{"cmd":"go test","mode":"turbo"}}</tool_call>`,
+		},
+		{
+			name:  "disallowed additional property",
+			input: `<tool_call>{"name":"read_file","arguments":{"path":"main.go","extra":true}}</tool_call>`,
+		},
+		{
+			name:  "unclosed tool_call tag",
+			input: `<think>Almost.</think><tool_call>{"name":"read_file","arguments":{"path":"main.go"}}`,
+		},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run("reject/"+tc.name, func(t *testing.T) {
+			if g.matches(tc.input) {
+				t.Errorf("expected generated CRANE GBNF to REJECT input:\n%s", tc.input)
+			}
+		})
+	}
+}
+
+func TestCRANEGrammarAssumeReasoningPrefill(t *testing.T) {
+	tools := sampleCodingTools()
+	grammarText, err := compileLlamaCPPGrammar(tools, true)
+	if err != nil {
+		t.Fatalf("compileLlamaCPPGrammar(prefill=true) failed: %v", err)
+	}
+	g, err := parseGBNF(grammarText)
+	if err != nil {
+		t.Fatalf("parseGBNF failed: %v", err)
+	}
+	input := "I am already inside the prefilled think tag, so no opening tag.</think>\n<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"main.go\"}}</tool_call>"
+	if !g.matches(input) {
+		t.Errorf("expected prefill CRANE GBNF to accept prefilled think continuation:\n%s", input)
+	}
+}
+
+func TestConstrainedToolCacheReusesCompiledOutput(t *testing.T) {
+	t.Setenv(ConstrainedToolsEnvVar, "1")
+	cache := newConstraintCache()
+	adapter := New(Config{SupportsTools: true}, nil)
+	adapter.constrainedCache = cache
+	adapter.cacheRuntime(RuntimeLlamaCPP, Dimensions{}, false)
+
+	tools := sampleCodingTools()
+	req1 := llm.Request{Model: "m", Tools: tools}
+	adapter.applyConstrainedTools(&req1, openaicompat.ToolModeTextFallback)
+	if req1.Grammar == "" {
+		t.Fatal("expected compiled grammar on first call")
+	}
+	if cache.compilations != 1 {
+		t.Fatalf("compilations = %d, want 1", cache.compilations)
+	}
+
+	req2 := llm.Request{Model: "m", Tools: tools}
+	adapter.applyConstrainedTools(&req2, openaicompat.ToolModeTextFallback)
+	if req2.Grammar != req1.Grammar {
+		t.Fatal("cached grammar differed from first call")
+	}
+	if cache.compilations != 1 {
+		t.Fatalf("expected cache hit; compilations = %d, want 1", cache.compilations)
+	}
+
+	// Changing the offered tool set must trigger a new compilation.
+	req3 := llm.Request{Model: "m", Tools: tools[:1]}
+	adapter.applyConstrainedTools(&req3, openaicompat.ToolModeTextFallback)
+	if req3.Grammar == "" || req3.Grammar == req1.Grammar {
+		t.Fatal("expected distinct grammar for narrowed tool set")
+	}
+	if cache.compilations != 2 {
+		t.Fatalf("compilations = %d, want 2", cache.compilations)
+	}
+}
+
+func TestUnsupportedSchemaFallsBackCleanlyToBaselineRecovery(t *testing.T) {
+	t.Setenv(ConstrainedToolsEnvVar, "1")
+
+	unsupportedTools := []llm.ToolSchema{
+		{
+			Name:        "complex_tool",
+			Description: "Uses unsupported $ref keyword",
+			InputSchema: json.RawMessage(`{"type":"object","properties":{"x":{"$ref":"#/$defs/foo"}}}`),
+		},
+	}
+
+	for _, rt := range []Runtime{RuntimeLlamaCPP, RuntimeVLLM} {
+		t.Run(string(rt), func(t *testing.T) {
+			adapter := New(Config{SupportsTools: true}, nil)
+			adapter.cacheRuntime(rt, Dimensions{}, false)
+
+			req := llm.Request{
+				Model: "m",
+				Tools: unsupportedTools,
+			}
+			adapter.applyConstrainedTools(&req, openaicompat.ToolModeTextFallback)
+			if req.Grammar != "" || len(req.GuidedJSON) > 0 || req.ResponseFormat != nil {
+				t.Fatalf("expected clean fallback with no constraints for unsupported schema on %s", rt)
+			}
+
+			// Verify baseline RecoverFromText still recovers valid tool calls
+			// cleanly when constrained decoding falls back.
+			assistantText := "<think>Thinking freely.</think>\n<tool_call>\n{\"name\": \"complex_tool\", \"arguments\": {\"x\": \"ok\"}}\n</tool_call>"
+			rec := openaicompat.RecoverFromText(assistantText, unsupportedTools, false)
+			if len(rec.Calls) != 1 || rec.Calls[0].Name != "complex_tool" {
+				t.Fatalf("baseline RecoverFromText failed after fallback: %+v", rec)
+			}
+			if rec.Reasoning != "Thinking freely." {
+				t.Errorf("reasoning = %q, want %q", rec.Reasoning, "Thinking freely.")
+			}
+		})
+	}
+
+	// Complexity bound: > maxConstrainedTools must fall back cleanly.
+	manyTools := make([]llm.ToolSchema, maxConstrainedTools+1)
+	for i := range manyTools {
+		manyTools[i] = llm.ToolSchema{
+			Name:        fmt.Sprintf("tool_%d", i),
+			InputSchema: json.RawMessage(`{"type":"object","properties":{}}`),
+		}
+	}
+	if _, err := compileLlamaCPPGrammar(manyTools, false); err == nil {
+		t.Error("expected complexity limit error for too many tools in GBNF compiler")
+	}
+	if _, err := compileVLLMGuidedJSON(manyTools); err == nil {
+		t.Error("expected complexity limit error for too many tools in vLLM compiler")
+	}
+}
+
+func BenchmarkCompileLlamaCPPGrammar(b *testing.B) {
+	tools := sampleCodingTools()
+	b.ResetTimer()
+	for range b.N {
+		g, err := compileLlamaCPPGrammar(tools, false)
+		if err != nil || g == "" {
+			b.Fatalf("compile failed: %v", err)
+		}
+	}
+}
+
+func BenchmarkCompileVLLMGuidedJSON(b *testing.B) {
+	tools := sampleCodingTools()
+	b.ResetTimer()
+	for range b.N {
+		gj, err := compileVLLMGuidedJSON(tools)
+		if err != nil || len(gj) == 0 {
+			b.Fatalf("compile failed: %v", err)
+		}
+	}
+}
+
+func BenchmarkConstraintCacheHit(b *testing.B) {
+	tools := sampleCodingTools()
+	cache := newConstraintCache()
+	_ = cache.getOrCompile(RuntimeLlamaCPP, false, tools)
+	b.ResetTimer()
+	for range b.N {
+		res := cache.getOrCompile(RuntimeLlamaCPP, false, tools)
+		if res.err != nil || res.grammar == "" {
+			b.Fatalf("cache hit failed: %v", res.err)
+		}
+	}
+}
+
+func mapKeys(m map[string]any) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	return keys
+}
+
+// --- Minimal GBNF parser & backtracking matcher for grammar unit tests ---
+
+type gbnfGrammar struct {
+	rules map[string]gbnfExpr
+}
+
+type gbnfExpr interface {
+	match(g *gbnfGrammar, s string, pos int, cont func(int) bool) bool
+}
+
+type gbnfSeq struct{ items []gbnfExpr }
+type gbnfAlt struct{ alts []gbnfExpr }
+type gbnfLit struct{ val string }
+type gbnfRef struct{ name string }
+type gbnfRep struct {
+	inner gbnfExpr
+	min   int
+	max   int // -1 = unbounded
+}
+type gbnfCharClass struct {
+	neg    bool
+	ranges [][2]rune
+}
+
+func (e gbnfSeq) match(g *gbnfGrammar, s string, pos int, cont func(int) bool) bool {
+	var step func(idx, p int) bool
+	step = func(idx, p int) bool {
+		if idx == len(e.items) {
+			return cont(p)
+		}
+		return e.items[idx].match(g, s, p, func(next int) bool {
+			return step(idx+1, next)
+		})
+	}
+	return step(0, pos)
+}
+
+func (e gbnfAlt) match(g *gbnfGrammar, s string, pos int, cont func(int) bool) bool {
+	for _, a := range e.alts {
+		if a.match(g, s, pos, cont) {
+			return true
+		}
+	}
+	return false
+}
+
+func (e gbnfLit) match(_ *gbnfGrammar, s string, pos int, cont func(int) bool) bool {
+	if strings.HasPrefix(s[pos:], e.val) {
+		return cont(pos + len(e.val))
+	}
+	return false
+}
+
+func (e gbnfRef) match(g *gbnfGrammar, s string, pos int, cont func(int) bool) bool {
+	target, ok := g.rules[e.name]
+	if !ok {
+		return false
+	}
+	return target.match(g, s, pos, cont)
+}
+
+func (e gbnfRep) match(g *gbnfGrammar, s string, pos int, cont func(int) bool) bool {
+	var step func(count, p int) bool
+	step = func(count, p int) bool {
+		if e.max == -1 || count < e.max {
+			if e.inner.match(g, s, p, func(next int) bool {
+				if next == p {
+					return false
+				}
+				return step(count+1, next)
+			}) {
+				return true
+			}
+		}
+		if count >= e.min {
+			return cont(p)
+		}
+		return false
+	}
+	return step(0, pos)
+}
+
+func (e gbnfCharClass) match(_ *gbnfGrammar, s string, pos int, cont func(int) bool) bool {
+	if pos >= len(s) {
+		return false
+	}
+	r, size := utf8.DecodeRuneInString(s[pos:])
+	hit := false
+	for _, rng := range e.ranges {
+		if r >= rng[0] && r <= rng[1] {
+			hit = true
+			break
+		}
+	}
+	if e.neg {
+		hit = !hit
+	}
+	if !hit {
+		return false
+	}
+	return cont(pos + size)
+}
+
+func (g *gbnfGrammar) matches(input string) bool {
+	root, ok := g.rules["root"]
+	if !ok {
+		return false
+	}
+	return root.match(g, input, 0, func(end int) bool {
+		return end == len(input)
+	})
+}
+
+func parseGBNF(src string) (*gbnfGrammar, error) {
+	rules := make(map[string]gbnfExpr)
+	for _, line := range strings.Split(src, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		parts := strings.SplitN(line, "::=", 2)
+		if len(parts) != 2 {
+			return nil, fmt.Errorf("invalid GBNF rule: %q", line)
+		}
+		name := strings.TrimSpace(parts[0])
+		p := &gbnfParser{s: strings.TrimSpace(parts[1])}
+		expr, err := p.parseAlt()
+		if err != nil {
+			return nil, fmt.Errorf("rule %s: %w", name, err)
+		}
+		p.skipWS()
+		if p.pos != len(p.s) {
+			return nil, fmt.Errorf("rule %s: trailing tokens %q", name, p.s[p.pos:])
+		}
+		rules[name] = expr
+	}
+	return &gbnfGrammar{rules: rules}, nil
+}
+
+type gbnfParser struct {
+	s   string
+	pos int
+}
+
+func (p *gbnfParser) skipWS() {
+	for p.pos < len(p.s) && (p.s[p.pos] == ' ' || p.s[p.pos] == '\t') {
+		p.pos++
+	}
+}
+
+func (p *gbnfParser) parseAlt() (gbnfExpr, error) {
+	first, err := p.parseSeq()
+	if err != nil {
+		return nil, err
+	}
+	alts := []gbnfExpr{first}
+	for {
+		p.skipWS()
+		if p.pos < len(p.s) && p.s[p.pos] == '|' {
+			p.pos++
+			next, err := p.parseSeq()
+			if err != nil {
+				return nil, err
+			}
+			alts = append(alts, next)
+		} else {
+			break
+		}
+	}
+	if len(alts) == 1 {
+		return alts[0], nil
+	}
+	return gbnfAlt{alts: alts}, nil
+}
+
+func (p *gbnfParser) parseSeq() (gbnfExpr, error) {
+	var items []gbnfExpr
+	for {
+		p.skipWS()
+		if p.pos >= len(p.s) || p.s[p.pos] == '|' || p.s[p.pos] == ')' {
+			break
+		}
+		atom, err := p.parseAtom()
+		if err != nil {
+			return nil, err
+		}
+		if p.pos < len(p.s) {
+			switch p.s[p.pos] {
+			case '?':
+				p.pos++
+				atom = gbnfRep{inner: atom, min: 0, max: 1}
+			case '*':
+				p.pos++
+				atom = gbnfRep{inner: atom, min: 0, max: -1}
+			case '+':
+				p.pos++
+				atom = gbnfRep{inner: atom, min: 1, max: -1}
+			}
+		}
+		items = append(items, atom)
+	}
+	if len(items) == 1 {
+		return items[0], nil
+	}
+	return gbnfSeq{items: items}, nil
+}
+
+func (p *gbnfParser) parseAtom() (gbnfExpr, error) {
+	p.skipWS()
+	if p.pos >= len(p.s) {
+		return nil, fmt.Errorf("unexpected end of expression")
+	}
+	switch p.s[p.pos] {
+	case '(':
+		p.pos++
+		inner, err := p.parseAlt()
+		if err != nil {
+			return nil, err
+		}
+		p.skipWS()
+		if p.pos >= len(p.s) || p.s[p.pos] != ')' {
+			return nil, fmt.Errorf("missing ')' at %d", p.pos)
+		}
+		p.pos++
+		return inner, nil
+	case '"':
+		return p.parseLiteral()
+	case '[':
+		return p.parseCharClass()
+	default:
+		start := p.pos
+		for p.pos < len(p.s) && isIdentChar(p.s[p.pos]) {
+			p.pos++
+		}
+		if p.pos == start {
+			return nil, fmt.Errorf("unexpected char %q at %d", p.s[p.pos], p.pos)
+		}
+		return gbnfRef{name: p.s[start:p.pos]}, nil
+	}
+}
+
+func (p *gbnfParser) parseLiteral() (gbnfExpr, error) {
+	p.pos++ // skip opening '"'
+	var sb strings.Builder
+	for p.pos < len(p.s) {
+		c := p.s[p.pos]
+		if c == '"' {
+			p.pos++
+			return gbnfLit{val: sb.String()}, nil
+		}
+		if c == '\\' {
+			r, err := p.parseEscape()
+			if err != nil {
+				return nil, err
+			}
+			sb.WriteRune(r)
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(p.s[p.pos:])
+		sb.WriteRune(r)
+		p.pos += size
+	}
+	return nil, fmt.Errorf("unterminated string literal")
+}
+
+func (p *gbnfParser) parseCharClass() (gbnfExpr, error) {
+	p.pos++ // skip '['
+	neg := false
+	if p.pos < len(p.s) && p.s[p.pos] == '^' {
+		neg = true
+		p.pos++
+	}
+	var ranges [][2]rune
+	for p.pos < len(p.s) && p.s[p.pos] != ']' {
+		lo, err := p.parseClassRune()
+		if err != nil {
+			return nil, err
+		}
+		if p.pos+1 < len(p.s) && p.s[p.pos] == '-' && p.s[p.pos+1] != ']' {
+			p.pos++
+			hi, err := p.parseClassRune()
+			if err != nil {
+				return nil, err
+			}
+			ranges = append(ranges, [2]rune{lo, hi})
+		} else {
+			ranges = append(ranges, [2]rune{lo, lo})
+		}
+	}
+	if p.pos >= len(p.s) || p.s[p.pos] != ']' {
+		return nil, fmt.Errorf("unterminated char class")
+	}
+	p.pos++
+	return gbnfCharClass{neg: neg, ranges: ranges}, nil
+}
+
+func (p *gbnfParser) parseClassRune() (rune, error) {
+	if p.s[p.pos] == '\\' {
+		return p.parseEscape()
+	}
+	r, size := utf8.DecodeRuneInString(p.s[p.pos:])
+	p.pos += size
+	return r, nil
+}
+
+func (p *gbnfParser) parseEscape() (rune, error) {
+	p.pos++ // skip '\'
+	if p.pos >= len(p.s) {
+		return 0, fmt.Errorf("unterminated escape")
+	}
+	c := p.s[p.pos]
+	p.pos++
+	switch c {
+	case 'n':
+		return '\n', nil
+	case 'r':
+		return '\r', nil
+	case 't':
+		return '\t', nil
+	case '"':
+		return '"', nil
+	case '\\':
+		return '\\', nil
+	case 'x':
+		if p.pos+2 > len(p.s) {
+			return 0, fmt.Errorf("short \\x escape")
+		}
+		v, err := strconv.ParseInt(p.s[p.pos:p.pos+2], 16, 32)
+		if err != nil {
+			return 0, err
+		}
+		p.pos += 2
+		return rune(v), nil
+	default:
+		return rune(c), nil
+	}
+}
+
+func isIdentChar(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+}
+
+// TestConstrainedToolsSwitchIsTheExperimentName pins the switch's name: the
+// experiment contract reads MANVI_EXP_LOCAL_CONSTRAINED_TOOLS, and the
+// prototype's unprefixed name must not turn the experiment on.
+func TestConstrainedToolsSwitchIsTheExperimentName(t *testing.T) {
+	t.Setenv("MANVI_EXP_LOCAL_CONSTRAINED_TOOLS", "")
+	t.Setenv("MANVI_LOCAL_CONSTRAINED_TOOLS", "1")
+	if localConstrainedToolsEnabled() {
+		t.Fatal("the unprefixed MANVI_LOCAL_CONSTRAINED_TOOLS enabled the experiment; only MANVI_EXP_LOCAL_CONSTRAINED_TOOLS may")
+	}
+	for _, v := range []string{"1", "true", "TRUE", "yes", "on"} {
+		t.Setenv("MANVI_EXP_LOCAL_CONSTRAINED_TOOLS", v)
+		if !localConstrainedToolsEnabled() {
+			t.Errorf("MANVI_EXP_LOCAL_CONSTRAINED_TOOLS=%q did not enable the experiment", v)
+		}
+	}
+	for _, v := range []string{"", "0", "false", "off", "2"} {
+		t.Setenv("MANVI_EXP_LOCAL_CONSTRAINED_TOOLS", v)
+		if localConstrainedToolsEnabled() {
+			t.Errorf("MANVI_EXP_LOCAL_CONSTRAINED_TOOLS=%q enabled the experiment; it is default-off", v)
+		}
+	}
+}
+
+// TestConstrainedSchemaDecodingIsJSONv2 pins the encoding/json/v2 behaviour
+// the compilers rely on: a schema with a duplicate member name falls back
+// instead of being lowered from the last duplicate, and a const literal is
+// held to the plain text a model emits, not v1's HTML-escaped \u003c form.
+func TestConstrainedSchemaDecodingIsJSONv2(t *testing.T) {
+	dup := []llm.ToolSchema{{
+		Name:        "dup",
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"x":{"type":"string"}},"type":"object"}`),
+	}}
+	if _, err := compileLlamaCPPGrammar(dup, false); err == nil {
+		t.Error("compileLlamaCPPGrammar accepted an input_schema with a duplicate member name")
+	}
+	if _, err := compileVLLMGuidedJSON(dup); err == nil {
+		t.Error("compileVLLMGuidedJSON accepted an input_schema with a duplicate member name")
+	}
+
+	tag := []llm.ToolSchema{{
+		Name:        "tag",
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"t":{"const":"<a&b>"}},"required":["t"]}`),
+	}}
+	grammarText, err := compileLlamaCPPGrammar(tag, false)
+	if err != nil {
+		t.Fatalf("compileLlamaCPPGrammar: %v", err)
+	}
+	if !strings.Contains(grammarText, `"\"<a&b>\""`) {
+		t.Errorf("const literal was not emitted unescaped; grammar:\n%s", grammarText)
+	}
+	g, err := parseGBNF(grammarText)
+	if err != nil {
+		t.Fatalf("parseGBNF: %v", err)
+	}
+	if !g.matches("<tool_call>{\"name\":\"tag\",\"arguments\":{\"t\":\"<a&b>\"}}</tool_call>") {
+		t.Error("grammar rejected the plain const value a model would emit")
+	}
+
+	// Map keys must come out sorted on every call (v2 does not sort them by
+	// default), so the compiled body is byte-identical across compilations.
+	first, err := compileVLLMGuidedJSON(sampleCodingTools())
+	if err != nil {
+		t.Fatalf("compileVLLMGuidedJSON: %v", err)
+	}
+	for range 20 {
+		again, err := compileVLLMGuidedJSON(sampleCodingTools())
+		if err != nil {
+			t.Fatalf("compileVLLMGuidedJSON: %v", err)
+		}
+		if string(again) != string(first) {
+			t.Fatalf("guided_json is not deterministic:\n%s\n%s", first, again)
+		}
+	}
+}
+
+// TestConstrainedGrammarRidesTextFallback drives the one llama.cpp mode a
+// grammar can be sent in: a model the server says cannot take native tools
+// gets them rendered into the prompt (no wire "tools"), and the CRANE grammar
+// constrains the <tool_call> blocks that prompt asks for.
+func TestConstrainedGrammarRidesTextFallback(t *testing.T) {
+	t.Setenv(ConstrainedToolsEnvVar, "1")
+	var captured map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		raw, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+		_ = json.Unmarshal(raw, &captured)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))
+	}))
+	defer srv.Close()
+
+	a := New(Config{BaseURL: srv.URL + "/v1", SupportsTools: true, AssumeModelServed: true}, nil)
+	a.cacheRuntime(RuntimeLlamaCPP, Dimensions{}, false)
+	a.dimMu.Lock()
+	if a.dims == nil {
+		a.dims = map[string]dimEntry{}
+	}
+	a.dims["test-model"] = dimEntry{
+		dims: Dimensions{CapabilitiesKnown: true, SupportsCompletion: true, ContextWindow: 32768},
+		at:   a.now(),
+	}
+	a.dimMu.Unlock()
+
+	stream, err := a.Stream(context.Background(), llm.Request{
+		Model:    "test-model",
+		Messages: []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "hello"}}}},
+		Tools:    sampleCodingTools(),
+	})
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	for {
+		if _, err := stream.Next(); err != nil {
+			break
+		}
+	}
+	_ = stream.Close()
+
+	if _, ok := captured["tools"]; ok {
+		t.Fatalf("text-fallback request carried wire tools: %v", mapKeys(captured))
+	}
+	g, ok := captured["grammar"].(string)
+	if !ok || !strings.Contains(g, "tool-call-body ::=") {
+		t.Fatalf("text-fallback request carried no CRANE grammar; keys: %v", mapKeys(captured))
+	}
+}
+
+// TestCRANEGrammarTagEscapesAreClosedAsAClass pins the free-text rules. The
+// prototype's plain-text rule let each negated class consume "<", so a "<"
+// could hide the start of a real tag: "<<tool_call>" and "<t<tool_call>"
+// smuggled an unchecked tool call through as plain text, and "<</think>"
+// could not close a reasoning span. Checked with this file's backtracking
+// GBNF matcher (parseGBNF/matches), not a real llama.cpp grammar engine.
+func TestCRANEGrammarTagEscapesAreClosedAsAClass(t *testing.T) {
+	for _, prefill := range []bool{false, true} {
+		grammarText, err := compileLlamaCPPGrammar(sampleCodingTools(), prefill)
+		if err != nil {
+			t.Fatalf("compileLlamaCPPGrammar(prefill=%v): %v", prefill, err)
+		}
+		g, err := parseGBNF(grammarText)
+		if err != nil {
+			t.Fatalf("parseGBNF: %v\n%s", err, grammarText)
+		}
+		open := "<think>"
+		if prefill {
+			open = ""
+		}
+		bad := `<tool_call>{"name":"not_offered","arguments":{}}</tool_call>`
+		good := `<tool_call>{"name":"read_file","arguments":{"path":"a.go"}}</tool_call>`
+		reject := []string{
+			"<" + bad,
+			"<<" + bad,
+			"<t" + bad,
+			"<tool_cal" + bad,
+			"ok <" + bad,
+			"x <to<" + bad,
+			"hello " + bad,
+			"text <think>second reasoning span</think> more",
+			"<<think>x</think>",
+		}
+		accept := []string{
+			"a << b",
+			"x < y",
+			"if a<b && c>d { return }",
+			"vec<T> and <tool and <tool_cal and <thinking> are text",
+			"<",
+			"ends with <tool_call",
+			"x <t<to<too fine",
+		}
+		for _, body := range reject {
+			in := body
+			if prefill {
+				in = "reasoning</think>" + body
+			}
+			if g.matches(in) {
+				t.Errorf("prefill=%v: grammar accepted an escaped tag: %q", prefill, in)
+			}
+		}
+		for _, body := range accept {
+			in := body
+			if prefill {
+				in = "reasoning</think>" + body
+			}
+			if !g.matches(in) {
+				t.Errorf("prefill=%v: grammar rejected plain text: %q", prefill, in)
+			}
+		}
+		// A "<" just before the closing tag still closes the reasoning span,
+		// and what follows it is held to the tool schemas.
+		closeIn := open + "a <</think>" + good
+		if !g.matches(closeIn) {
+			t.Errorf("prefill=%v: \"<</think>\" did not close reasoning: %q", prefill, closeIn)
+		}
+		if g.matches(open + "a <</think>" + bad) {
+			t.Errorf("prefill=%v: an unoffered tool after \"<</think>\" was accepted", prefill)
+		}
+		if !g.matches(open + "x <t<th</thin</think " + "free</think>" + good) {
+			t.Errorf("prefill=%v: partial closing tags inside reasoning were rejected", prefill)
+		}
+	}
+}
+
+// vllmServer answers a model listing that identifies vLLM and records each
+// chat request body it is sent.
+func vllmServer(t *testing.T, bodies *[]map[string]any) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[{"id":"test-model","max_model_len":32768}]}`))
+		case "/v1/chat/completions":
+			raw, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+			var body map[string]any
+			_ = json.Unmarshal(raw, &body)
+			*bodies = append(*bodies, body)
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func settle(t *testing.T, a *Adapter, req llm.Request) llm.Response {
+	t.Helper()
+	stream, err := a.Stream(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	defer func() { _ = stream.Close() }()
+	for {
+		if _, err := stream.Next(); err != nil {
+			break
+		}
+	}
+	resp, err := stream.Response()
+	if err != nil {
+		t.Fatalf("Response: %v", err)
+	}
+	return resp
+}
+
+// TestVLLMIsSentTheBaselineAndToldOnce pins the refusal of the vLLM arm: with
+// the switch on, no guided_json reaches a vLLM server, and the adapter says so
+// on the first response only.
+func TestVLLMIsSentTheBaselineAndToldOnce(t *testing.T) {
+	t.Setenv(ConstrainedToolsEnvVar, "1")
+	var bodies []map[string]any
+	srv := vllmServer(t, &bodies)
+	a := New(Config{BaseURL: srv.URL + "/v1", SupportsTools: true}, nil)
+	req := llm.Request{
+		Model:    "test-model",
+		Messages: []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "hello"}}}},
+		Tools:    sampleCodingTools(),
+	}
+	first := settle(t, a, req)
+	second := settle(t, a, req)
+
+	if len(bodies) != 2 {
+		t.Fatalf("server saw %d chat requests, want 2", len(bodies))
+	}
+	for i, body := range bodies {
+		for _, key := range []string{"guided_json", "grammar", "structured_outputs"} {
+			if _, ok := body[key]; ok {
+				t.Errorf("request %d carried %q to vLLM: %v", i, key, mapKeys(body))
+			}
+		}
+	}
+	if !strings.Contains(first.Decoding.ConstrainedToolsSkipped, "constrained decoding unsupported on vLLM") {
+		t.Errorf("first response did not report the refusal: %q", first.Decoding.ConstrainedToolsSkipped)
+	}
+	if first.Decoding.Clean() {
+		t.Error("a response that skipped the switched-on experiment reported a clean decoding")
+	}
+	if second.Decoding.ConstrainedToolsSkipped != "" {
+		t.Errorf("second response repeated the once-per-adapter notice: %q", second.Decoding.ConstrainedToolsSkipped)
+	}
+
+	// Switched off, vLLM is the baseline and nothing is reported.
+	t.Setenv(ConstrainedToolsEnvVar, "")
+	b := New(Config{BaseURL: srv.URL + "/v1", SupportsTools: true}, nil)
+	if off := settle(t, b, req); off.Decoding.ConstrainedToolsSkipped != "" {
+		t.Errorf("switch off still reported a skip: %q", off.Decoding.ConstrainedToolsSkipped)
+	}
+}
+
+// TestSwitchedOnUnconstrainedRequestsSayWhy pins that every switched-on
+// request with tools to constrain that goes out without a constraint returns
+// a reason, where the prototype dropped compiled.err in silence.
+func TestSwitchedOnUnconstrainedRequestsSayWhy(t *testing.T) {
+	t.Setenv(ConstrainedToolsEnvVar, "1")
+	many := make([]llm.ToolSchema, maxConstrainedTools+1)
+	for i := range many {
+		many[i] = llm.ToolSchema{Name: fmt.Sprintf("t%d", i), InputSchema: json.RawMessage(`{"type":"object"}`)}
+	}
+	refSchema := []llm.ToolSchema{{Name: "r", InputSchema: json.RawMessage(`{"type":"object","properties":{"x":{"$ref":"#/$defs/y"}}}`)}}
+
+	cases := []struct {
+		name    string
+		runtime Runtime // "" = never identified
+		mode    openaicompat.ToolMode
+		tools   []llm.ToolSchema
+		want    string
+	}{
+		{"unidentified runtime", "", openaicompat.ToolModeTextFallback, sampleCodingTools(), "has not been identified"},
+		{"ollama", RuntimeOllama, openaicompat.ToolModeTextFallback, sampleCodingTools(), `unsupported on runtime "ollama"`},
+		{"vllm", RuntimeVLLM, openaicompat.ToolModeTextFallback, sampleCodingTools(), "unsupported on vLLM"},
+		{"llama.cpp native tools", RuntimeLlamaCPP, openaicompat.ToolModeNative, sampleCodingTools(), "text-prompt tool mode"},
+		{"schema compile error", RuntimeLlamaCPP, openaicompat.ToolModeTextFallback, refSchema, "could not be compiled"},
+		{"complexity cap", RuntimeLlamaCPP, openaicompat.ToolModeTextFallback, many, "complexity limit"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a := New(Config{SupportsTools: true}, nil)
+			if tc.runtime != "" {
+				a.cacheRuntime(tc.runtime, Dimensions{}, false)
+			}
+			req := llm.Request{Model: "m", Tools: tc.tools}
+			reason := a.applyConstrainedTools(&req, tc.mode)
+			if !strings.HasPrefix(reason, constrainedToolsSkipPrefix) || !strings.Contains(reason, tc.want) {
+				t.Errorf("reason = %q, want it to name %q", reason, tc.want)
+			}
+			if req.Grammar != "" || len(req.GuidedJSON) > 0 {
+				t.Errorf("an unconstrained request still carried a constraint")
+			}
+		})
+	}
+
+	a := New(Config{SupportsTools: true}, nil)
+	a.cacheRuntime(RuntimeLlamaCPP, Dimensions{}, false)
+	ok := llm.Request{Model: "m", Tools: sampleCodingTools()}
+	if reason := a.applyConstrainedTools(&ok, openaicompat.ToolModeTextFallback); reason != "" || ok.Grammar == "" {
+		t.Errorf("a constrained request reported %q (grammar set: %v)", reason, ok.Grammar != "")
+	}
+	none := llm.Request{Model: "m", Tools: sampleCodingTools(), NoToolCalls: true}
+	if reason := a.applyConstrainedTools(&none, openaicompat.ToolModeTextFallback); reason != "" {
+		t.Errorf("a NoToolCalls request has nothing to constrain but reported %q", reason)
+	}
+
+	if !a.firstConstraintSkip("r1") || a.firstConstraintSkip("r1") || !a.firstConstraintSkip("r2") || a.firstConstraintSkip("") {
+		t.Error("firstConstraintSkip must report each non-empty reason exactly once per adapter")
+	}
+}

@@ -571,20 +571,22 @@ func TestOptionalInterfaceForwarding(t *testing.T) {
 
 type textOnlyInner struct{ *recordingProvider }
 
-func (textOnlyInner) RequiresTextOnlyToolHistory(model string) bool { return model == "text-only" }
+func (textOnlyInner) RequiresTextOnlyToolHistory(_ context.Context, model string) bool {
+	return model == "text-only"
+}
 
 // The egress wrapper must not hide a completion-only inner provider's
 // text-only tool history rule: without it PrepareHistoryFor keeps native tool
 // blocks, which the openaicompat text-fallback wire refuses to send.
 func TestProviderForwardsTextOnlyToolHistory(t *testing.T) {
 	var wrapped llm.Provider = &Provider{Inner: textOnlyInner{&recordingProvider{name: "local"}}}
-	if !llm.RequiresTextOnlyToolHistory(wrapped, "text-only") {
+	if !llm.RequiresTextOnlyToolHistory(context.Background(), wrapped, "text-only") {
 		t.Fatal("redact.Provider hid inner RequiresTextOnlyToolHistory=true")
 	}
-	if llm.RequiresTextOnlyToolHistory(wrapped, "native") {
+	if llm.RequiresTextOnlyToolHistory(context.Background(), wrapped, "native") {
 		t.Fatal("redact.Provider reported text-only history for a native-tools model")
 	}
-	if llm.RequiresTextOnlyToolHistory(&Provider{Inner: &recordingProvider{name: "x"}}, "text-only") {
+	if llm.RequiresTextOnlyToolHistory(context.Background(), &Provider{Inner: &recordingProvider{name: "x"}}, "text-only") {
 		t.Fatal("redact.Provider reported text-only history for an inner provider without the rule")
 	}
 }

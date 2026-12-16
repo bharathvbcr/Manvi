@@ -148,6 +148,9 @@ type HostResourceStatusResult struct {
 	Reasons        []string                `json:"reasons,omitempty"`
 	MissingSensors []string                `json:"missing_sensors,omitempty"`
 	Directives     []HostResourceDirective `json:"directives"`
+	// Memguard is the memguard socket client's state when serve has one
+	// (--memguard-socket / MANVI_MEMGUARD_SOCKET), absent otherwise.
+	Memguard *MemguardStatus `json:"memguard,omitempty"`
 }
 
 // HostResourceDirectivesResult is host.resources.directives's cached inline answer.
@@ -342,6 +345,20 @@ type HostResourceSteward struct {
 	// A state-file snapshot no newer than it is not fed again, so re-reading
 	// one published snapshot cannot count toward the enter or exit runs.
 	lastObservedMS int64
+	// memguard reports the memguard client's state into Status (under mu).
+	memguard func() MemguardStatus
+}
+
+// SetMemguardStatusSource makes Status report the memguard client's state, so
+// a refused or unverified memguard peer is visible to the host instead of
+// reading as a quiet "no gate".
+func (s *HostResourceSteward) SetMemguardStatusSource(fn func() MemguardStatus) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.memguard = fn
+	s.mu.Unlock()
 }
 
 // NewHostResourceSteward constructs an embedded host resource steward. Unless
@@ -548,8 +565,14 @@ func (s *HostResourceSteward) Status() HostResourceStatusResult {
 	}
 	s.mu.RLock()
 	st := s.status
+	mg := s.memguard
 	s.mu.RUnlock()
-	return cloneStatusResult(st)
+	out := cloneStatusResult(st)
+	if mg != nil {
+		status := mg()
+		out.Memguard = &status
+	}
+	return out
 }
 
 // Directives returns a deep copy of the cached host resource directives

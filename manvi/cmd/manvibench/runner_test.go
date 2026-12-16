@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -32,6 +33,9 @@ func TestLoadAll19Tasks(t *testing.T) {
 }
 
 func TestEndToEndManvibenchBinsearchAndComparePy(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the hidden-test checker (bench/mh/rpc.py) talks to its worker over socket.socketpair(AF_UNIX) and hands descriptors over with pass_fds, neither of which CPython offers on Windows")
+	}
 	benchRoot := repoBenchRoot(t)
 	tmp := t.TempDir()
 	resultsDir := filepath.Join(tmp, "results")
@@ -121,6 +125,7 @@ func TestEndToEndManvibenchBinsearchAndComparePy(t *testing.T) {
 		Effort:           "low",
 		EffortCeiling:    "high",
 		AllowUncontained: !hasLiveOSBackend(),
+		Transcripts:      true,
 		Out:              &outBuf,
 		Notes:            &notesBuf,
 		ProviderOverride: provider,
@@ -165,6 +170,19 @@ func TestEndToEndManvibenchBinsearchAndComparePy(t *testing.T) {
 	summaryPath := filepath.Join(res.OutDir, "summary.json")
 	if _, err := os.Stat(summaryPath); err != nil {
 		t.Fatalf("missing summary.json: %v", err)
+	}
+	// Verify raw NDJSON transcript was persisted for offline ergonomics re-scoring
+	// (the run sets Transcripts: true; transcripts are opt-in).
+	transcriptPath := filepath.Join(res.OutDir, "transcripts", "binsearch.rep0.ndjson")
+	transcriptRaw, err := os.ReadFile(transcriptPath)
+	if err != nil {
+		t.Fatalf("missing raw transcript %s: %v", transcriptPath, err)
+	}
+	transcriptText := string(transcriptRaw)
+	for _, wantKind := range []string{`"kind":"session.start"`, `"kind":"tool.start"`, `"kind":"tool.result"`, `"kind":"turn.usage"`} {
+		if !strings.Contains(transcriptText, wantKind) {
+			t.Errorf("transcript %s missing %s:\n%s", transcriptPath, wantKind, transcriptText)
+		}
 	}
 	entries, err := os.ReadDir(res.OutDir)
 	if err != nil {
@@ -247,6 +265,175 @@ func TestLocalResidencyRefusesConflictingModel(t *testing.T) {
 	}
 	if err := CheckLocalResidency(context.Background(), tmp, srv.URL, "target-model:7b", true); err != nil {
 		t.Fatalf("expected share-gpu=true to allow 1 peer model, got: %v", err)
+	}
+}
+
+func TestCollectTelemetryCapturesDecodingMalformedAndPanicked(t *testing.T) {
+	log := session.NewLog()
+	_, _ = log.Append(session.DecodingCompensated, session.DecodingData{
+		FallbackFormat:        "xml_tool_call",
+		ArgumentsRepaired:     true,
+		DuplicateIDsRefused:   true,
+		ReasoningReclassified: true,
+		PrefillDisproved:      true,
+		UnknownKinds:          []string{"custom_block"},
+		UnknownKindsMore:      2,
+	})
+	_, _ = log.Append(session.DecodingCompensated, session.DecodingData{
+		FallbackFormat:    "xml_tool_call",
+		ArgumentsRepaired: true,
+	})
+	_, _ = log.Append(session.MalformedToolCall, session.MalformedCallData{
+		ToolCallID: "c1",
+		Tool:       "read_file",
+		Reason:     "truncated_json",
+	})
+	_, _ = log.Append(session.MalformedToolCall, session.MalformedCallData{
+		ToolCallID: "c2",
+		Tool:       "write_file",
+		Reason:     "missing_name",
+	})
+	_, _ = log.Append(session.MalformedRecovery, session.MalformedRecoveryData{
+		Action: "narrow_surface",
+	})
+	_, _ = log.Append(session.ToolResult, session.ToolResultData{
+		ToolCallID: "c3",
+		Text:       "permission denied",
+		IsError:    true,
+	})
+
+	outcome := agent.Outcome{
+		Steps:                    3,
+		ToolCalls:                4,
+		Malformed:                2,
+		MalformedExhausted:       true,
+		MalformedExhaustedReason: "consecutive",
+		ToolSurfaceNarrowed:      true,
+		Panicked:                 1,
+		Decoding: llm.DecodingReport{
+			FallbackFormat:        "xml_tool_call",
+			ArgumentsRepaired:     true,
+			DuplicateIDsRefused:   true,
+			ReasoningReclassified: true,
+			PrefillDisproved:      true,
+			UnknownKinds:          []string{"custom_block"},
+			UnknownKindsMore:      2,
+		},
+	}
+
+	tel, toolErrors, errSamples := CollectTelemetry(outcome, log, &BusTelemetry{}, &SubAgentMeter{})
+	if toolErrors != 1 || len(errSamples) != 1 {
+		t.Fatalf("toolErrors=%d errSamples=%v, want 1 error", toolErrors, errSamples)
+	}
+	if tel.Loop.MalformedExhaustedReason != "consecutive" || tel.Loop.Panicked != 1 || tel.Loop.Decoding.FallbackFormat != "xml_tool_call" {
+		t.Fatalf("unexpected LoopTelemetry: %+v", tel.Loop)
+	}
+	tc := tel.ToolCalls
+	if tc.MalformedCalls != 2 || !tc.MalformedExhausted || tc.MalformedExhaustedReason != "consecutive" || !tc.ToolSurfaceNarrowed {
+		t.Fatalf("unexpected malformed fields: %+v", tc)
+	}
+	if tc.FallbackParses != 2 || tc.FallbackFormats["xml_tool_call"] != 2 {
+		t.Fatalf("unexpected fallback fields: %+v", tc)
+	}
+	if tc.ArgumentsRepaired != 2 || tc.DuplicateIDsRefused != 1 || tc.ReasoningReclassified != 1 || tc.PrefillDisproved != 1 || tc.UnknownKinds != 3 {
+		t.Fatalf("unexpected decoding compensation counts: %+v", tc)
+	}
+	if tc.ExecutionErrors != 1 || tc.Panicked != 1 {
+		t.Fatalf("unexpected execution/panicked counts: %+v", tc)
+	}
+	if tc.MalformedReasons["truncated_json"] != 1 || tc.MalformedReasons["missing_name"] != 1 {
+		t.Fatalf("unexpected malformed_reasons: %+v", tc.MalformedReasons)
+	}
+
+	// Verify backfill from outcome.Decoding when session.Log is nil.
+	telNoLog, _, _ := CollectTelemetry(outcome, nil, &BusTelemetry{}, &SubAgentMeter{})
+	if telNoLog.ToolCalls.FallbackParses != 1 || telNoLog.ToolCalls.ArgumentsRepaired != 1 || telNoLog.ToolCalls.UnknownKinds != 3 {
+		t.Fatalf("expected outcome.Decoding backfill with nil log, got: %+v", telNoLog.ToolCalls)
+	}
+}
+
+func TestBuildSummaryAggregatesToolCallTelemetryForNewAndLegacyRows(t *testing.T) {
+	dir := t.TempDir()
+	// New-format episode with tool_call_telemetry.
+	epNew := map[string]any{
+		"model":    "m",
+		"config":   map[string]any{"name": "manvi"},
+		"task":     "alpha",
+		"protocol": map[string]any{"max_steps": 10},
+		"run":      map[string]any{"tag": "t"},
+		"row": map[string]any{
+			"task":          "alpha",
+			"rep":           0,
+			"passed":        true,
+			"tool_calls":    4,
+			"tool_errors":   1,
+			"wall_s":        1.0,
+			"prompt_tokens": 100,
+			"output_tokens": 20,
+			"tool_call_telemetry": map[string]any{
+				"malformed_calls":     1,
+				"fallback_parses":     2,
+				"arguments_repaired":  1,
+				"execution_errors":    1,
+				"fallback_formats":    map[string]any{"xml_tool_call": 2},
+				"malformed_reasons":   map[string]any{"truncated_json": 1},
+				"malformed_exhausted": false,
+			},
+		},
+	}
+	// Legacy manvibench episode with only manvi.loop (no tool_call_telemetry).
+	epLegacy := map[string]any{
+		"model":    "m",
+		"config":   map[string]any{"name": "manvi"},
+		"task":     "beta",
+		"protocol": map[string]any{"max_steps": 10},
+		"run":      map[string]any{"tag": "t"},
+		"row": map[string]any{
+			"task":          "beta",
+			"rep":           0,
+			"passed":        false,
+			"tool_calls":    4,
+			"tool_errors":   0,
+			"wall_s":        2.0,
+			"prompt_tokens": 200,
+			"output_tokens": 30,
+			"manvi": map[string]any{
+				"loop": map[string]any{
+					"malformed":             1,
+					"malformed_exhausted":   true,
+					"tool_surface_narrowed": true,
+					"panicked":              1,
+				},
+			},
+		},
+	}
+	if err := WriteJSONAtomic(filepath.Join(dir, "alpha.rep0.json"), epNew); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteJSONAtomic(filepath.Join(dir, "beta.rep0.json"), epLegacy); err != nil {
+		t.Fatal(err)
+	}
+
+	summary, err := BuildSummary(dir, "m", map[string]any{"name": "manvi"}, map[string]any{"max_steps": 10}, nil)
+	if err != nil {
+		t.Fatalf("BuildSummary: %v", err)
+	}
+	agg, ok := summary["tool_call_telemetry"].(ToolCallTelemetry)
+	if !ok {
+		t.Fatalf("expected ToolCallTelemetry in summary, got %T", summary["tool_call_telemetry"])
+	}
+	// Total calls = 8, malformed = 2 -> total attempts = 10.
+	if agg.MalformedCalls != 2 || agg.FallbackParses != 2 || agg.ArgumentsRepaired != 1 || agg.Panicked != 1 || !agg.MalformedExhausted || !agg.ToolSurfaceNarrowed {
+		t.Fatalf("unexpected aggregated telemetry: %+v", agg)
+	}
+	if got := asFloat(summary["malformed_rate_per_call"]); got < 0.199 || got > 0.201 {
+		t.Errorf("malformed_rate_per_call = %v, want 0.2", got)
+	}
+	if got := asFloat(summary["fallback_rate_per_call"]); got < 0.199 || got > 0.201 {
+		t.Errorf("fallback_rate_per_call = %v, want 0.2", got)
+	}
+	if got := asFloat(summary["repair_rate_per_call"]); got < 0.099 || got > 0.101 {
+		t.Errorf("repair_rate_per_call = %v, want 0.1", got)
 	}
 }
 
@@ -845,6 +1032,9 @@ func TestReplayDirEndToEndAndValidation(t *testing.T) {
 	}
 
 	// End-to-end: committed replay cassettes pass hidden-test verification and stamp replay protocol.
+	if runtime.GOOS == "windows" {
+		t.Skip("the validation cases above ran; the end-to-end half needs the hidden-test checker (bench/mh/rpc.py), which uses socket.socketpair(AF_UNIX) and pass_fds, neither of which CPython offers on Windows")
+	}
 	var outBuf, notesBuf bytes.Buffer
 	res, err := Run(context.Background(), RunnerConfig{
 		BenchRoot:        benchRoot,

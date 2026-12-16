@@ -231,8 +231,9 @@ func TestPRReviewMultiPersonaSignedAndMetered(t *testing.T) {
 			NewBedrock: func() llm.Provider {
 				return fakeBedrockProvider(srv)
 			},
-			SigningKeyID: "test-pr-signer",
-			SigningKey:   priv,
+			AllowBuiltinRedaction: true,
+			SigningKeyID:          "test-pr-signer",
+			SigningKey:            priv,
 		},
 	}
 
@@ -246,6 +247,7 @@ func TestPRReviewMultiPersonaSignedAndMetered(t *testing.T) {
 		BudgetEnvelope: PRReviewBudgetEnvelope{
 			MaxSpendNanoUSD: 5_000_000_000, // $5
 		},
+		EgressConsent: &PRReviewEgressConsent{Approved: true},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -321,6 +323,7 @@ func TestPRReviewIncrementalDiffSkipsUnchangedFiles(t *testing.T) {
 			NewBedrock: func() llm.Provider {
 				return fakeBedrockProvider(srv)
 			},
+			AllowBuiltinRedaction: true,
 		},
 	}
 
@@ -334,6 +337,7 @@ func TestPRReviewIncrementalDiffSkipsUnchangedFiles(t *testing.T) {
 			{Path: "b.go", ImpactedSymbols: []string{"B"}},
 		},
 		BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000},
+		EgressConsent:  &PRReviewEgressConsent{Approved: true},
 	})
 
 	resps := roundTrip(t, Options{Modules: []Module{mod}}, Request{ID: "inc-1", Op: OpWorkReviewPR, Params: paramsRaw})
@@ -368,6 +372,7 @@ func TestPRReviewBudgetExhaustedFailsClosed(t *testing.T) {
 			NewBedrock: func() llm.Provider {
 				return fakeBedrockProvider(srv)
 			},
+			AllowBuiltinRedaction: true,
 		},
 	}
 
@@ -377,6 +382,7 @@ func TestPRReviewBudgetExhaustedFailsClosed(t *testing.T) {
 		BaseSHA:        baseSHA,
 		HeadSHA:        head1SHA,
 		BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 1},
+		EgressConsent:  &PRReviewEgressConsent{Approved: true},
 	})
 	resps := roundTrip(t, Options{Modules: []Module{mod}}, Request{ID: "bud-1", Op: OpWorkReviewPR, Params: paramsRaw})
 	if resps[0].OK {
@@ -404,6 +410,7 @@ func TestPRReviewOptInAutoFixVerifiedAndSkipsFork(t *testing.T) {
 			NewBedrock: func() llm.Provider {
 				return fakeBedrockProvider(srv)
 			},
+			AllowBuiltinRedaction: true,
 			NewVerifier: func(_, _, _ string) (devcouncil.PathChecker, error) {
 				return checker, nil
 			},
@@ -417,6 +424,7 @@ func TestPRReviewOptInAutoFixVerifiedAndSkipsFork(t *testing.T) {
 		BaseSHA:        baseSHA,
 		HeadSHA:        head1SHA,
 		BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000},
+		EgressConsent:  &PRReviewEgressConsent{Approved: true},
 		AutoFix:        &PRReviewAutoFixConfig{Enabled: true, IsFork: false},
 	})
 	resps := roundTrip(t, Options{Modules: []Module{mod}}, Request{ID: "af-1", Op: OpWorkReviewPR, Params: paramsRaw})
@@ -445,6 +453,7 @@ func TestPRReviewOptInAutoFixVerifiedAndSkipsFork(t *testing.T) {
 		BaseSHA:        baseSHA,
 		HeadSHA:        head1SHA,
 		BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000},
+		EgressConsent:  &PRReviewEgressConsent{Approved: true},
 		AutoFix:        &PRReviewAutoFixConfig{Enabled: true, IsFork: true},
 	})
 	forkResps := roundTrip(t, Options{Modules: []Module{mod}}, Request{ID: "af-fork", Op: OpWorkReviewPR, Params: forkParamsRaw})
@@ -493,7 +502,8 @@ func runAutoFixScenario(t *testing.T, repoDir, baseSHA, headSHA, findingPath, pa
 		NewBedrock: func() llm.Provider {
 			return fakeBedrockProvider(srv)
 		},
-		Devmap: func(string) DevmapClient { return &fakeDevmap{} },
+		AllowBuiltinRedaction: true,
+		Devmap:                func(string) DevmapClient { return &fakeDevmap{} },
 	}
 	if configureVerifier {
 		deps.NewVerifier = func(_, _, _ string) (devcouncil.PathChecker, error) {
@@ -506,6 +516,7 @@ func runAutoFixScenario(t *testing.T, repoDir, baseSHA, headSHA, findingPath, pa
 		BaseSHA:        baseSHA,
 		HeadSHA:        headSHA,
 		BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000},
+		EgressConsent:  &PRReviewEgressConsent{Approved: true},
 		AutoFix: &PRReviewAutoFixConfig{
 			Enabled:    true,
 			IsFork:     false,
@@ -783,7 +794,7 @@ func TestPRReviewAutoFixFailsClosedWithoutVerifier(t *testing.T) {
 
 	// 1. Direct unit check on verifyAutoFixWorktree.
 	mod := &PRReviewModule{}
-	summary, err := mod.verifyAutoFixWorktree(context.Background(), repoDir, []string{"a.go"})
+	summary, err := mod.verifyAutoFixWorktree(context.Background(), repoDir, []string{"a.go"}, nil)
 	if err == nil {
 		t.Fatalf("expected non-nil error when dcverify is unconfigured, got nil (summary=%q)", summary)
 	}
@@ -955,7 +966,8 @@ func TestPRReviewScrubsSecretsBeforeBedrockEgress(t *testing.T) {
 			NewBedrock: func() llm.Provider {
 				return fakeBedrockProvider(srv)
 			},
-			CredentialsScrubber: credScrubber,
+			AllowBuiltinRedaction: true,
+			CredentialsScrubber:   credScrubber,
 		},
 	}
 
@@ -968,6 +980,7 @@ func TestPRReviewScrubsSecretsBeforeBedrockEgress(t *testing.T) {
 			Snippet: "snippet with " + leakedGHToken,
 		}},
 		BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000},
+		EgressConsent:  &PRReviewEgressConsent{Approved: true},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1014,6 +1027,7 @@ func TestPRReviewRejectsRepoLocalRedactBinary(t *testing.T) {
 		BaseSHA:        baseSHA,
 		HeadSHA:        head1SHA,
 		BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000},
+		EgressConsent:  &PRReviewEgressConsent{Approved: true},
 	})
 	resps := roundTrip(t, Options{Modules: []Module{mod}}, Request{ID: "repo-bin-1", Op: OpWorkReviewPR, Params: paramsRaw})
 	if resps[0].OK {
@@ -1034,7 +1048,8 @@ func TestPRReviewUnarmedCredentialsFailsClosedWithZeroBudget(t *testing.T) {
 			NewBedrock: func() llm.Provider {
 				return fakeBedrockProvider(srv)
 			},
-			CredentialsScrubber: testWithheldCleaner{},
+			AllowBuiltinRedaction: true,
+			CredentialsScrubber:   testWithheldCleaner{},
 		},
 	}
 
@@ -1043,6 +1058,7 @@ func TestPRReviewUnarmedCredentialsFailsClosedWithZeroBudget(t *testing.T) {
 		BaseSHA:        baseSHA,
 		HeadSHA:        head1SHA,
 		BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000},
+		EgressConsent:  &PRReviewEgressConsent{Approved: true},
 	})
 	resps := roundTrip(t, Options{Modules: []Module{mod}}, Request{ID: "unarmed-1", Op: OpWorkReviewPR, Params: paramsRaw})
 	if !resps[0].OK {
@@ -1098,6 +1114,7 @@ func TestPRReviewAutoFixBoundsFileReadWindow(t *testing.T) {
 			NewBedrock: func() llm.Provider {
 				return fakeBedrockProvider(srv)
 			},
+			AllowBuiltinRedaction: true,
 		},
 	}
 
@@ -1106,6 +1123,7 @@ func TestPRReviewAutoFixBoundsFileReadWindow(t *testing.T) {
 		BaseSHA:        baseSHA,
 		HeadSHA:        largeHeadSHA,
 		BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000},
+		EgressConsent:  &PRReviewEgressConsent{Approved: true},
 		AutoFix:        &PRReviewAutoFixConfig{Enabled: true},
 	})
 	resps := roundTrip(t, Options{Modules: []Module{mod}}, Request{ID: "af-bound-1", Op: OpWorkReviewPR, Params: paramsRaw})
@@ -1208,10 +1226,12 @@ func TestPRReviewFindingQuotingARedactedLineStillAnchors(t *testing.T) {
 		NewBedrock: func() llm.Provider {
 			return fakeBedrockProvider(srv)
 		},
-		Devmap: func(string) DevmapClient { return &fakeDevmap{} },
+		AllowBuiltinRedaction: true,
+		Devmap:                func(string) DevmapClient { return &fakeDevmap{} },
 	}}
 	paramsRaw, err := json.Marshal(PRReviewParams{CheckoutPath: repoDir, BaseSHA: baseSHA, HeadSHA: head,
-		BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000}})
+		BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000},
+		EgressConsent:  &PRReviewEgressConsent{Approved: true}})
 	if err != nil {
 		t.Fatal(err)
 	}

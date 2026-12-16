@@ -218,6 +218,8 @@ type (
 		Paths []string `json:"paths,omitempty"`
 		// Findings are the check's own words, already capped by the producer.
 		Findings []string `json:"findings,omitempty"`
+		// GateFindings counts blocking findings per verification gate name.
+		GateFindings map[string]int `json:"gate_findings,omitempty"`
 		// Degraded names checks that could not run, and is why a passed
 		// verdict is still not a clean one.
 		Degraded []string `json:"degraded,omitempty"`
@@ -445,13 +447,16 @@ type (
 	}
 	// DecodingData records adapter-level compensation for a server's framing.
 	DecodingData struct {
-		FallbackFormat        string   `json:"fallback_format,omitempty"`
-		ReasoningReclassified bool     `json:"reasoning_reclassified,omitempty"`
-		PrefillDisproved      bool     `json:"prefill_disproved,omitempty"`
-		ArgumentsRepaired     bool     `json:"arguments_repaired,omitempty"`
-		DuplicateIDsRefused   bool     `json:"duplicate_ids_refused,omitempty"`
-		UnknownKinds          []string `json:"unknown_kinds,omitempty"`
-		UnknownKindsMore      int      `json:"unknown_kinds_more,omitempty"`
+		FallbackFormat        string `json:"fallback_format,omitempty"`
+		ReasoningReclassified bool   `json:"reasoning_reclassified,omitempty"`
+		PrefillDisproved      bool   `json:"prefill_disproved,omitempty"`
+		ArgumentsRepaired     bool   `json:"arguments_repaired,omitempty"`
+		DuplicateIDsRefused   bool   `json:"duplicate_ids_refused,omitempty"`
+		// ConstrainedToolsSkipped is why constrained local tool decoding was
+		// not applied while MANVI_EXP_LOCAL_CONSTRAINED_TOOLS was on.
+		ConstrainedToolsSkipped string   `json:"constrained_tools_skipped,omitempty"`
+		UnknownKinds            []string `json:"unknown_kinds,omitempty"`
+		UnknownKindsMore        int      `json:"unknown_kinds_more,omitempty"`
 	}
 	// ContextWindowData records a discovered effective runtime context window
 	// scoped to a specific provider and model.

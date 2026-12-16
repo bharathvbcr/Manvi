@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
@@ -53,7 +54,23 @@ const (
 	// maxBatchBytes bounds what the calls' answers contribute to a batch
 	// result together; each section's one-line header comes on top.
 	maxBatchBytes = 128 << 10
+	// batchCancelGrace is the brief window runBatch waits after ctx.Done() for
+	// cooperative inner handlers to finish returning their outcome before
+	// detaching from hung workers.
+	batchCancelGrace = 50 * time.Millisecond
+	// batchWaitCap bounds how long runBatch waits for its inner calls when
+	// the turn itself is not cancelled. It is a ceiling against a handler that
+	// never returns, not a pace: MaxBatchCalls run batchConcurrency at a time
+	// is four waves, and the slowest batchable tool bounds itself at two
+	// minutes (devcouncil gitTimeout), so a batch that is merely slow finishes
+	// well inside it. When it is reached the handlers' context is cancelled
+	// and the calls still running are reported as abandoned.
+	batchWaitCap = 10 * time.Minute
 )
+
+// errBatchWaitCap is the cancellation cause runBatch's handlers see when the
+// batch outlives batchWaitCap.
+var errBatchWaitCap = errors.New("batch wait cap reached")
 
 // batchCallBudget is the byte budget the call whose turn it is gets in the
 // fold: its own bound, or what the calls before it left of the batch, whichever
@@ -76,6 +93,11 @@ type batchItem struct {
 	MaxLines int            `json:"max_lines"`
 }
 
+type batchSlotOutcome struct {
+	ran    bool
+	result tools.Result
+}
+
 // batchSlot is one inner call: admitted and run, or refused with a reason.
 type batchSlot struct {
 	item    batchItem
@@ -83,6 +105,9 @@ type batchSlot struct {
 	refusal string
 	filter  *regexp.Regexp
 	limit   int
+	// outcomeCh carries the worker's terminal outcome so runBatch can detach
+	// on ctx.Done() without racing on ran or result.
+	outcomeCh chan batchSlotOutcome
 	// ran is true only when the registry reached the handler: a slot held
 	// back after a cancel, by the batch or by the registry, did not run.
 	ran    bool
@@ -178,7 +203,19 @@ func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, cal
 	}
 
 	// Run what was admitted, bounded. Only the handlers run concurrently;
-	// nothing here touches loop state.
+	// nothing here touches loop state, and workers communicate exclusively
+	// through per-slot buffered channels so detaching on ctx.Done() is
+	// race-free.
+	//
+	// The handlers run under runCtx: the turn's context, further bounded by
+	// the batch wait cap, and cancelled when runBatch returns, so a handler
+	// that honours its context never outlives the batch.
+	waitCap := batchWaitCap
+	if l.batchWaitCap > 0 {
+		waitCap = l.batchWaitCap
+	}
+	runCtx, cancelRun := context.WithTimeoutCause(ctx, waitCap, errBatchWaitCap)
+	defer cancelRun()
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, batchConcurrency)
 	for _, slot := range slots {
@@ -189,46 +226,86 @@ func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, cal
 			slot.result = tools.Errorf("not run: %v", ctx.Err())
 			continue
 		}
+		outcomeCh := make(chan batchSlotOutcome, 1)
+		slot.outcomeCh = outcomeCh
+		slotID := slot.id
+		toolName := slot.item.Tool
+		toolArgs := append([]byte(nil), slot.item.Args...)
+		limit := slot.limit
+		filtered := slot.filter != nil
 		wg.Add(1)
-		go func(slot *batchSlot) {
+		go func() {
 			defer wg.Done()
 			select {
 			case sem <- struct{}{}:
-			case <-ctx.Done():
-				slot.result = tools.Errorf("not run: %v", ctx.Err())
+			case <-runCtx.Done():
+				outcomeCh <- batchSlotOutcome{result: tools.Errorf("not run: %v", batchStopCause(runCtx))}
 				return
 			}
 			defer func() { <-sem }()
-			if ctx.Err() != nil {
-				slot.result = tools.Errorf("not run: %v", ctx.Err())
+			if runCtx.Err() != nil {
+				outcomeCh <- batchSlotOutcome{result: tools.Errorf("not run: %v", batchStopCause(runCtx))}
 				return
 			}
-			view := tools.View{MaxLines: slot.limit, MaxBytes: maxBatchCallBytes, Filtered: slot.filter != nil, DeferCap: true}
-			res := l.tools.Run(tools.WithView(ctx, view),
-				tools.Call{ID: slot.id, Name: slot.item.Tool, Arguments: []byte(slot.item.Args)})
+			view := tools.View{MaxLines: limit, MaxBytes: maxBatchCallBytes, Filtered: filtered, DeferCap: true}
+			res := l.tools.Run(tools.WithView(runCtx, view),
+				tools.Call{ID: slotID, Name: toolName, Arguments: toolArgs})
 			if res.CancelledBeforeRun {
 				// The cancel landed between the check above and the
 				// registry's own, so the handler was never invoked. That is
 				// the same slot the check above holds back, and it is
 				// reported and counted the same way: not run.
-				err := ctx.Err()
-				if err == nil {
-					err = context.Canceled
-				}
-				slot.result = tools.Errorf("not run: %v", err)
+				outcomeCh <- batchSlotOutcome{result: tools.Errorf("not run: %v", batchStopCause(runCtx))}
 				return
 			}
-			slot.ran = true
-			slot.result = res
-		}(slot)
+			outcomeCh <- batchSlotOutcome{ran: true, result: res}
+		}()
 	}
-	wg.Wait()
+
+	// Wait for every worker, or for the turn's cancel or the wait cap and then
+	// a short grace for handlers that honour their context to hand back what
+	// they have. A worker still running after that is detached: its outcome
+	// channel is buffered, so it never blocks, and runCtx is cancelled when
+	// this function returns.
+	waitDone := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(waitDone)
+	}()
+	select {
+	case <-waitDone:
+	case <-runCtx.Done():
+		timer := time.NewTimer(batchCancelGrace)
+		select {
+		case <-waitDone:
+			timer.Stop()
+		case <-timer.C:
+		}
+	}
+
+	for _, slot := range slots {
+		if slot.outcomeCh == nil {
+			continue
+		}
+		select {
+		case outcome := <-slot.outcomeCh:
+			slot.ran = outcome.ran
+			slot.result = outcome.result
+		default:
+			// The handler was reached and had not returned: it may have
+			// done part of its work, so this is not reported as "not run".
+			slot.result = tools.Errorf("abandoned while running: %v", batchStopCause(runCtx))
+		}
+	}
 
 	// Fold serially, in call order, so accounting and the evidence trail read
 	// exactly as if the calls had been made one after another.
 	var text strings.Builder
 	fmt.Fprintf(&text, "%d call(s):\n", len(slots))
-	remaining := min(maxBatchBytes, l.toolResultCapBytes())
+	remaining := maxBatchBytes
+	if ctx.Err() == nil {
+		remaining = min(maxBatchBytes, l.toolResultCapBytesFor(ctx))
+	}
 	var shown []func()
 	succeeded := 0
 	progressed := false
@@ -272,6 +349,16 @@ func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, cal
 		}
 	}
 	return res, progressed, nil
+}
+
+// batchStopCause names why runCtx stopped the batch: the turn's own
+// cancellation, or the batch wait cap. It never returns nil, because a slot
+// reported as stopped must say why.
+func batchStopCause(runCtx context.Context) error {
+	if err := context.Cause(runCtx); err != nil {
+		return err
+	}
+	return context.Canceled
 }
 
 // singleLookup reports whether a step's calls are one lookup: one batchable

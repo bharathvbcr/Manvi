@@ -1,0 +1,8 @@
+{
+  "name": "py_webhook_signer",
+  "kind": "python",
+  "hidden": "hidden_test.py",
+  "protect": ["test_signer.py"],
+  "timeout": 60,
+  "blurb": "multi-file Python HMAC-SHA256 webhook signer and replay-window verifier with safe secret resolution"
+}

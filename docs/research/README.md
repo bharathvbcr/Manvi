@@ -28,4 +28,6 @@ Every `docs/research/<topic>.md` file must include these headings:
 
 ## Registered studies
 
-No active experimental flags are currently registered in MANVI.
+| Study ID | Flag | Kind | Status | Study |
+|---|---|---|---|---|
+| `local-model-constrained-tools` | `MANVI_EXP_LOCAL_CONSTRAINED_TOOLS` | `env` | `active` | [`local-model-constrained-tools.md`](local-model-constrained-tools.md) |

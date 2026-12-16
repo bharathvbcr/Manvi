@@ -1,0 +1,8 @@
+{
+  "kind": "added",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "manvibench runs DevMap lift arms for the in-process manvi harness: --devmap-mode=off|on with --devmap-bin and a required --devmap-sha256 check, sandbox DevMap indexing for the on arm, control-arm isolation (workspace DevMap state stripped, host devmap binaries denied) for the off arm, and devmap_invocations / devmap_exercised telemetry. --devmap-mode=on with any other harness is refused. Task metadata gains language and regression_commands, which mh.bench verify runs after the hidden test; bench/tasks-devmap/ holds two in-tree Go and Python fixtures. bench/compare.py reports paired bootstrapped wall_s, token, cost and pass-rate ratios with an identical-repeat noise-floor gate (--fail-on-noise-floor). Replay-provider pipeline fixtures live under bench/testdata/devmap-agent-lift-pipeline/; they are not a study result.",
+  "pr": 524
+}
