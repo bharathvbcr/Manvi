@@ -3,19 +3,26 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/bharathvbcr/Manvi/manvi/llm/local"
+	"github.com/bharathvbcr/Manvi/manvi/llm/transport"
 )
 
 const (
-	maxOllamaPSBytes = 256 * 1024
-	shareGPUMaxPeers = 1
+	maxLocalProbeBytes = 256 * 1024
+	shareGPUMaxPeers   = 1
 )
 
 // RunnerLease matches the lease files written by bench/mh/runtime.py so
@@ -27,37 +34,251 @@ type RunnerLease struct {
 	Started string `json:"started"`
 }
 
+func normalizeLocalRuntime(raw string) (local.Runtime, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "auto":
+		return "", nil
+	case string(local.RuntimeOllama):
+		return local.RuntimeOllama, nil
+	case string(local.RuntimeVLLM):
+		return local.RuntimeVLLM, nil
+	case string(local.RuntimeLMStudio):
+		return local.RuntimeLMStudio, nil
+	default:
+		return "", fmt.Errorf("unsupported --runtime %q (expected auto, ollama, vllm, or lm-studio)", raw)
+	}
+}
+
+// Base-URL classes stamped as protocol.local_base_url_class, so cells served
+// from this machine never pool with cells served from another one.
+const (
+	baseURLClassLoopback = "loopback"
+	baseURLClassRemote   = "remote"
+)
+
+// errRemoteBaseURLRefused reports a local-provider base URL whose host is not
+// loopback while --allow-remote-base-url is off.
+var errRemoteBaseURLRefused = errors.New("refusing a non-loopback local server base URL")
+
+// localBaseURLClass returns "loopback" for a URL whose host is localhost or an
+// address in 127.0.0.0/8 or ::1, and "remote" for anything else, including a
+// URL with no parseable host (it cannot be shown to be local).
+func localBaseURLClass(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return baseURLClassRemote
+	}
+	host := u.Hostname()
+	if host == "" {
+		return baseURLClassRemote
+	}
+	if strings.EqualFold(host, "localhost") {
+		return baseURLClassLoopback
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return baseURLClassLoopback
+	}
+	return baseURLClassRemote
+}
+
+// checkLocalBaseURL refuses a non-loopback local server unless allowRemote.
+// The residency and sole-tenant checks query the server about what this
+// machine has loaded; against another host they would vouch for the wrong one.
+func checkLocalBaseURL(baseURL string, allowRemote bool) error {
+	if localBaseURLClass(baseURL) == baseURLClassLoopback || allowRemote {
+		return nil
+	}
+	return fmt.Errorf("%w %q: the residency and sole-tenant checks assume a server on this machine (127.0.0.0/8, ::1, localhost); pass --allow-remote-base-url to run against it anyway", errRemoteBaseURLRefused, baseURL)
+}
+
+// stampLocalEndpoint records the resolved local runtime, base URL and its
+// loopback/remote class in the protocol block, so cells served by different
+// runtimes or from different hosts are never pooled.
+func stampLocalEndpoint(protocol map[string]any, resolved resolvedLocalEndpoint) {
+	if resolved.BaseURL == "" {
+		return
+	}
+	protocol["local_runtime"] = string(resolved.Runtime)
+	protocol["local_base_url"] = resolved.BaseURL
+	protocol["local_base_url_class"] = localBaseURLClass(resolved.BaseURL)
+	if resolved.Version != "" {
+		protocol["local_server_version"] = resolved.Version
+	}
+}
+
+func defaultBaseURLForRuntime(rt local.Runtime) string {
+	switch rt {
+	case local.RuntimeOllama:
+		return "http://127.0.0.1:11434/v1"
+	case local.RuntimeVLLM:
+		return local.DefaultBaseURL
+	case local.RuntimeLMStudio:
+		return "http://127.0.0.1:1234/v1"
+	default:
+		return local.DefaultBaseURL
+	}
+}
+
 // CheckLocalResidency verifies that starting a local model run will not clash
-// with another live benchmark runner holding a different local model or exceed
-// Ollama's resident model allowance.
+// with another live benchmark runner holding a different local model and that
+// the target local server is reachable and ready to serve model.
 func CheckLocalResidency(ctx context.Context, resultsRoot, baseURL, model string, shareGPU bool) error {
+	_, _, err := CheckLocalResidencyForRuntime(ctx, resultsRoot, baseURL, "", model, shareGPU)
+	return err
+}
+
+// CheckLocalResidencyForRuntime performs cross-runner lease checks and
+// runtime-specific reachability/residency verification, returning the resolved
+// runtime and server version (when reported, e.g. Ollama).
+func CheckLocalResidencyForRuntime(
+	ctx context.Context,
+	resultsRoot string,
+	baseURL string,
+	requestedRuntime local.Runtime,
+	model string,
+	shareGPU bool,
+) (local.Runtime, string, error) {
 	if resultsRoot != "" {
 		if err := checkConflictingLeases(resultsRoot, model, os.Getpid()); err != nil {
-			return err
+			return "", "", err
 		}
 	}
+	baseURL = strings.TrimSpace(baseURL)
 	if baseURL == "" {
-		return nil
+		return "", "", fmt.Errorf("local server base URL is empty")
 	}
-	resident, reachable := queryOllamaResidentModels(ctx, baseURL)
-	if !reachable {
-		return nil
-	}
-	var others []string
-	for _, m := range resident {
-		if m != "" && m != model {
-			others = append(others, m)
+
+	rt := requestedRuntime
+	var version string
+	if rt == "" {
+		var err error
+		rt, version, err = detectLocalRuntime(ctx, baseURL)
+		if err != nil {
+			return "", "", err
 		}
 	}
-	limit := 0
-	if shareGPU {
-		limit = shareGPUMaxPeers
+
+	switch rt {
+	case local.RuntimeOllama:
+		resident, err := queryOllamaResidentModels(ctx, baseURL)
+		if err != nil {
+			return "", "", fmt.Errorf("ollama server at %s is not reachable (/api/ps): %w", baseURL, err)
+		}
+		if version == "" {
+			if v, ok := probeOllamaVersion(ctx, baseURL); ok {
+				version = v
+			}
+		}
+		var others []string
+		for _, m := range resident {
+			if m != "" && m != model {
+				others = append(others, m)
+			}
+		}
+		limit := 0
+		if shareGPU {
+			limit = shareGPUMaxPeers
+		}
+		if len(others) > limit {
+			return "", "", fmt.Errorf("refusing to start local model %q: another local model is already resident (%s); unload it or pass --share-gpu",
+				model, strings.Join(others, ", "))
+		}
+		return local.RuntimeOllama, version, nil
+
+	case local.RuntimeVLLM:
+		models, err := queryOpenAIModels(ctx, baseURL)
+		if err != nil {
+			return "", "", fmt.Errorf("vLLM server at %s is not reachable (/v1/models): %w", baseURL, err)
+		}
+		if model != "" && !slices.Contains(models, model) {
+			return "", "", fmt.Errorf("vLLM server at %s does not serve model %q (available: %s)",
+				baseURL, model, formatModelList(models))
+		}
+		return local.RuntimeVLLM, version, nil
+
+	case local.RuntimeLMStudio:
+		lmsModels, err := queryLMStudioModels(ctx, baseURL)
+		if err != nil {
+			return "", "", fmt.Errorf("LM Studio server at %s is not reachable (/api/v1/models): %w", baseURL, err)
+		}
+		if model != "" {
+			var loaded []string
+			found := false
+			isLoaded := false
+			for _, m := range lmsModels {
+				if m.Loaded {
+					loaded = append(loaded, m.ID)
+				}
+				if m.ID == model {
+					found = true
+					if m.Loaded {
+						isLoaded = true
+					}
+				}
+			}
+			if !found {
+				return "", "", fmt.Errorf("LM Studio server at %s does not list model %q (loaded: %s)",
+					baseURL, model, formatModelList(loaded))
+			}
+			if !isLoaded {
+				return "", "", fmt.Errorf("LM Studio server at %s has model %q not loaded (loaded: %s)",
+					baseURL, model, formatModelList(loaded))
+			}
+		}
+		return local.RuntimeLMStudio, version, nil
+
+	default:
+		models, err := queryOpenAIModels(ctx, baseURL)
+		if err != nil {
+			return "", "", fmt.Errorf("local server at %s is not reachable (/v1/models): %w", baseURL, err)
+		}
+		if model != "" && !slices.Contains(models, model) {
+			return "", "", fmt.Errorf("local server at %s does not serve model %q (available: %s)",
+				baseURL, model, formatModelList(models))
+		}
+		return rt, version, nil
 	}
-	if len(others) > limit {
-		return fmt.Errorf("refusing to start local model %q: another local model is already resident (%s); unload it or pass --share-gpu",
-			model, strings.Join(others, ", "))
+}
+
+func detectLocalRuntime(ctx context.Context, baseURL string) (local.Runtime, string, error) {
+	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	adapter := local.New(local.Config{
+		BaseURL:          baseURL,
+		SupportsTools:    true,
+		DiscoveryTimeout: 5 * time.Second,
+	}, nil)
+	adapter.Client().Retry = transport.RetryPolicy{MaxAttempts: 1}
+
+	srv, err := adapter.Survey(probeCtx, false)
+	if err == nil {
+		return srv.Runtime, srv.Version, nil
 	}
-	return nil
+
+	// If /v1/models returned an empty list or 404 (e.g. Ollama with no models
+	// pulled, LM Studio native-only, or an Ollama /api/ps-only mock), probe the
+	// runtime-native endpoints before failing.
+	if v, ok := probeOllamaVersion(probeCtx, baseURL); ok {
+		return local.RuntimeOllama, v, nil
+	}
+	if _, psErr := queryOllamaResidentModels(probeCtx, baseURL); psErr == nil {
+		return local.RuntimeOllama, "", nil
+	}
+	if _, lmsErr := queryLMStudioModels(probeCtx, baseURL); lmsErr == nil {
+		return local.RuntimeLMStudio, "", nil
+	}
+	if errors.Is(err, local.ErrNoModelsListed) {
+		return local.RuntimeUnidentified, "", nil
+	}
+	return "", "", fmt.Errorf("local server at %s is not reachable: %w", baseURL, err)
+}
+
+func formatModelList(models []string) string {
+	if len(models) == 0 {
+		return "none"
+	}
+	return strings.Join(models, ", ")
 }
 
 // AcquireRunnerLease writes a runner-<pid>.lease.json file under resultsRoot
@@ -136,26 +357,57 @@ func pidAlive(pid int) bool {
 	return proc.Signal(syscall.Signal(0)) == nil
 }
 
-func queryOllamaResidentModels(ctx context.Context, baseURL string) ([]string, bool) {
-	u := strings.TrimRight(baseURL, "/")
+func nativeRootURL(baseURL string) string {
+	u := strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	u = strings.TrimSuffix(u, "/v1")
+	return strings.TrimRight(u, "/")
+}
+
+func openAIModelsURL(baseURL string) string {
+	u := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if strings.HasSuffix(u, "/v1") {
+		return u + "/models"
+	}
+	return u + "/v1/models"
+}
+
+func httpGetBounded(ctx context.Context, rawURL string) ([]byte, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, u+"/api/ps", nil)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return nil, false
+		return nil, err
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return nil, false
+		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return nil, false
+		return nil, fmt.Errorf("HTTP %d from %s", resp.StatusCode, rawURL)
 	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxOllamaPSBytes))
+	return io.ReadAll(io.LimitReader(resp.Body, maxLocalProbeBytes))
+}
+
+func probeOllamaVersion(ctx context.Context, baseURL string) (string, bool) {
+	raw, err := httpGetBounded(ctx, nativeRootURL(baseURL)+"/api/version")
 	if err != nil {
-		return nil, false
+		return "", false
+	}
+	var body struct {
+		Version string `json:"version"`
+	}
+	if err := json.Unmarshal(raw, &body); err != nil {
+		return "", false
+	}
+	v := strings.TrimSpace(body.Version)
+	return v, v != ""
+}
+
+func queryOllamaResidentModels(ctx context.Context, baseURL string) ([]string, error) {
+	raw, err := httpGetBounded(ctx, nativeRootURL(baseURL)+"/api/ps")
+	if err != nil {
+		return nil, err
 	}
 	var body struct {
 		Models []struct {
@@ -164,7 +416,7 @@ func queryOllamaResidentModels(ctx context.Context, baseURL string) ([]string, b
 		} `json:"models"`
 	}
 	if err := json.Unmarshal(raw, &body); err != nil {
-		return nil, false
+		return nil, fmt.Errorf("invalid /api/ps JSON: %w", err)
 	}
 	var out []string
 	for _, m := range body.Models {
@@ -176,5 +428,78 @@ func queryOllamaResidentModels(ctx context.Context, baseURL string) ([]string, b
 			out = append(out, name)
 		}
 	}
-	return out, true
+	return out, nil
+}
+
+func queryOpenAIModels(ctx context.Context, baseURL string) ([]string, error) {
+	raw, err := httpGetBounded(ctx, openAIModelsURL(baseURL))
+	if err != nil {
+		return nil, err
+	}
+	var body struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &body); err != nil {
+		return nil, fmt.Errorf("invalid /v1/models JSON: %w", err)
+	}
+	out := make([]string, 0, len(body.Data))
+	for _, m := range body.Data {
+		if id := strings.TrimSpace(m.ID); id != "" {
+			out = append(out, id)
+		}
+	}
+	return out, nil
+}
+
+type lmStudioModel struct {
+	ID     string
+	Loaded bool
+}
+
+func queryLMStudioModels(ctx context.Context, baseURL string) ([]lmStudioModel, error) {
+	raw, err := httpGetBounded(ctx, nativeRootURL(baseURL)+"/api/v1/models")
+	if err != nil {
+		return nil, err
+	}
+	var body struct {
+		Models []struct {
+			Key             string            `json:"key"`
+			ID              string            `json:"id"`
+			State           string            `json:"state"`
+			LoadedInstances []json.RawMessage `json:"loaded_instances"`
+		} `json:"models"`
+		Data []struct {
+			Key             string            `json:"key"`
+			ID              string            `json:"id"`
+			State           string            `json:"state"`
+			LoadedInstances []json.RawMessage `json:"loaded_instances"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &body); err != nil {
+		return nil, fmt.Errorf("invalid /api/v1/models JSON: %w", err)
+	}
+	items := body.Models
+	if len(items) == 0 {
+		items = body.Data
+	}
+	out := make([]lmStudioModel, 0, len(items))
+	for _, item := range items {
+		id := strings.TrimSpace(item.ID)
+		if id == "" {
+			id = strings.TrimSpace(item.Key)
+		}
+		if id == "" {
+			continue
+		}
+		loaded := true
+		if st := strings.TrimSpace(item.State); st != "" {
+			loaded = strings.EqualFold(st, "loaded")
+		} else if item.LoadedInstances != nil {
+			loaded = len(item.LoadedInstances) > 0
+		}
+		out = append(out, lmStudioModel{ID: id, Loaded: loaded})
+	}
+	return out, nil
 }

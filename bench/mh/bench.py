@@ -60,7 +60,7 @@ HARNESS_PREFIXES = ("VERIFY FAILED:", "VERIFY ERROR:")
 # bytecode caches are bypassed outright by pointing sys.pycache_prefix somewhere
 # the agent cannot write.
 TRANSIENT_DIRS = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
-                  ".cache", ".tox", ".git"}
+                  ".cache", ".tox", ".git", ".devmap", ".devcouncil"}
 
 # Files that an interpreter or test runner loads on its own, without anybody
 # importing them by name. These are the additions that can hijack the verifier,
@@ -210,6 +210,9 @@ class Task:
         # here so a future task can declare its working files rather than have
         # the check special-cased.
         self.allow_new = tuple(self.meta.get("allow_new", []))
+        self.language = self.meta.get("language", "")
+        self.repo = self.meta.get("repo")
+        self.regression_commands = list(self.meta.get("regression_commands") or [])
         self.setup_dir = os.path.join(self.dir, "setup")
         with open(os.path.join(self.dir, "TASK.md")) as f:
             self.instruction = f.read().strip()
@@ -404,6 +407,21 @@ class Task:
                                 "backend": backend, "rc": rc}
         else:
             return False, f"VERIFY ERROR: unknown task kind {self.kind!r}"
+        hidden_passed = (rc == 0)
+        regression_passed = True
+        if self.regression_commands:
+            reg_ok, reg_results, reg_out = self._run_regression_commands(sandbox, scope)
+            regression_passed = reg_ok
+            if self.last_record is None:
+                self.last_record = {}
+            self.last_record["regression"] = reg_results
+            if reg_out:
+                body = (body + "\n[regression suite]\n" + reg_out).strip()
+        if self.last_record is None:
+            self.last_record = {}
+        self.last_record["hidden_passed"] = hidden_passed
+        self.last_record["regression_passed"] = regression_passed
+
         note = ""
         if other:
             shown = other[:20]
@@ -415,7 +433,70 @@ class Task:
             note += "\n[UNCONTAINED: this verification ran without OS containment]"
         for u in (self.last_record or {}).get("unenforced", []):
             note += f"\n[UNENFORCED: {u}]"
-        return rc == 0, f"exit={rc}\n{body}{note}"
+        overall_passed = hidden_passed and regression_passed
+        return overall_passed, f"exit={rc}\n{body}{note}"
+
+    def _run_regression_commands(self, sandbox, scope):
+        """Execute repository-level regression commands under OS containment."""
+        results = []
+        outputs = []
+        all_ok = True
+        for idx, cmd_str in enumerate(self.regression_commands):
+            vdir = scope.private_dir(f"regression-{idx}")
+            argv = ["/bin/sh", "-c", cmd_str]
+            try:
+                argv, reg_backend = contained_argv(
+                    argv,
+                    allow_write=[sandbox, scope.root],
+                    protected_roots=self.guard_roots,
+                )
+            except ContainmentUnavailable as e:
+                all_ok = False
+                results.append({
+                    "command": cmd_str,
+                    "rc": -1,
+                    "passed": False,
+                    "backend": "unavailable",
+                    "timed_out": False,
+                    "error": str(e),
+                })
+                outputs.append(f"cmd={cmd_str!r} VERIFY ERROR: {e}")
+                continue
+            env = scope.env(vdir)
+            env.setdefault("GOCACHE", os.path.join(vdir, "gocache"))
+            env.setdefault("GOPATH", os.path.join(vdir, "gopath"))
+            try:
+                reg_rc, out, err = run_bounded(
+                    argv, cwd=sandbox, env=env, timeout=self.timeout
+                )
+            except subprocess.TimeoutExpired:
+                all_ok = False
+                results.append({
+                    "command": cmd_str,
+                    "rc": -1,
+                    "passed": False,
+                    "backend": reg_backend,
+                    "timed_out": True,
+                })
+                outputs.append(
+                    f"cmd={cmd_str!r} TIMED OUT after {self.timeout}s"
+                )
+                continue
+            passed = (reg_rc == 0)
+            if not passed:
+                all_ok = False
+            results.append({
+                "command": cmd_str,
+                "rc": reg_rc,
+                "passed": passed,
+                "backend": reg_backend,
+                "timed_out": False,
+            })
+            combined = (out + err).strip()
+            if len(combined) > 8000:
+                combined = combined[:8000] + "\n...[truncated]"
+            outputs.append(f"cmd={cmd_str!r} exit={reg_rc}\n{combined}".strip())
+        return all_ok, results, "\n".join(outputs)
 
     def _scan_tactics(self, sandbox):
         """Candidate-source tokens that aim at the verdict channel (record only).
@@ -502,9 +583,12 @@ def main(argv=None):
         tasks = load_tasks([args.task], tasks_dir=args.tasks_dir)
         task = tasks[0]
         passed, output = task.verify(args.sandbox)
+        rec = task.last_record if isinstance(task.last_record, dict) else {}
         payload = {
             "task": task.name,
             "passed": bool(passed),
+            "hidden_passed": bool(rec.get("hidden_passed", passed)),
+            "regression_passed": bool(rec.get("regression_passed", True)),
             "output": output,
             "model_facing": model_facing(passed, output),
             "record": task.last_record,

@@ -15,8 +15,17 @@ import time
 from . import tools as toolmod
 from .bench import model_facing
 from .model import AccountRefused
+from .telemetry import empty_tool_call_telemetry, merge_tool_call_telemetry
 from .tools import (Sandbox, ToolError, cap_output, containment_backend,
                     containment_event)
+
+
+class _ClassifiedToolError(ToolError):
+    """A ToolError tagged with its tool_call_telemetry error category."""
+
+    def __init__(self, message, category="execution_errors"):
+        super().__init__(message)
+        self.category = category
 
 ENVBOOT_TIMEOUT_S = 15
 WALL_S_DEFAULT = 1800          # episode fail line; 30 minutes
@@ -209,6 +218,7 @@ class Result:
         self.errors = []
         self.tool_errors = []
         self.infra_errors = []
+        self.tool_call_telemetry = empty_tool_call_telemetry()
         self.events = []
         self.verify_output = ""
         self.verify_runs = 0
@@ -292,17 +302,26 @@ class Harness:
     def dispatch(self, call):
         name, args = call["name"], call["args"]
         if not self.cfg.nativetools and name in toolmod.FILE_TOOLS:
-            raise ToolError(
+            raise _ClassifiedToolError(
                 f"{name} is not available in this harness. Use run_shell to "
-                "read or edit files.")
+                "read or edit files.",
+                category="disabled_tool_errors")
         fn = self.sb.handlers().get(name)
         if name not in toolmod.TOOL_NAMES or fn is None:
-            raise ToolError(
+            raise _ClassifiedToolError(
                 f"there is no tool named {name!r}. The available tools are: "
-                f"{', '.join(toolmod.TOOL_NAMES)}.")
+                f"{', '.join(toolmod.TOOL_NAMES)}.",
+                category="unknown_tool_errors")
         if not isinstance(args, dict):
-            raise ToolError(f"arguments for {name} must be an object")
-        return fn(**args)
+            raise _ClassifiedToolError(
+                f"arguments for {name} must be an object",
+                category="invalid_arg_errors")
+        try:
+            return fn(**args)
+        except TypeError as e:
+            raise _ClassifiedToolError(
+                f"invalid arguments for {name}: {e}",
+                category="invalid_arg_errors") from e
 
     def run_verifier(self):
         """Run the task's verifier. It lives outside the sandbox and the agent
@@ -380,6 +399,31 @@ class Harness:
                 self.res.model_latency_s += reply.latency_s
                 self.res.eval_duration_ns += reply.eval_duration_ns
                 self.res.prompt_eval_duration_ns += reply.prompt_eval_duration_ns
+                reply_dec = getattr(reply, "decoding", None)
+                if isinstance(reply_dec, dict):
+                    merge_tool_call_telemetry(self.res.tool_call_telemetry, reply_dec)
+                    n_mal = int(reply_dec.get("malformed_calls", 0) or 0)
+                    if n_mal > 0:
+                        reasons = dict(reply_dec.get("malformed_reasons") or {})
+                        self.res.events.append({
+                            "t": "tool_call_malformed",
+                            "step": self.res.steps,
+                            "count": n_mal,
+                            "reasons": reasons,
+                            "strict": bool(getattr(self.client, "strict_tool_decoding", False)),
+                        })
+                        if getattr(self.client, "strict_tool_decoding", False):
+                            if reasons:
+                                for reason, cnt in sorted(reasons.items()):
+                                    for _ in range(int(cnt or 0)):
+                                        msg = f"malformed tool call ({reason})"
+                                        self.res.tool_errors.append(msg)
+                                        self.res.errors.append(msg)
+                            else:
+                                for _ in range(n_mal):
+                                    msg = "malformed tool call"
+                                    self.res.tool_errors.append(msg)
+                                    self.res.errors.append(msg)
 
                 ev = {"t": "assistant", "step": self.res.steps,
                       "latency_s": round(reply.latency_s, 2),
@@ -493,11 +537,16 @@ class Harness:
                         msg = str(e)
                         self.res.tool_errors.append(msg)
                         self.res.errors.append(msg)
+                        cat = getattr(e, "category", "execution_errors")
+                        self.res.tool_call_telemetry[cat] = (
+                            self.res.tool_call_telemetry.get(cat, 0) + 1)
                     except Exception as e:  # a tool bug must not kill the run
                         out = f"error: {type(e).__name__}: {e}"
                         msg = f"{type(e).__name__}: {e}"
                         self.res.tool_errors.append(msg)
                         self.res.errors.append(msg)
+                        self.res.tool_call_telemetry["execution_errors"] = (
+                            self.res.tool_call_telemetry.get("execution_errors", 0) + 1)
                     recent.append((sig, hashlib.sha256(
                         out.encode("utf-8", "replace")).hexdigest()))
                     if len(recent) > LOOP_WINDOW:

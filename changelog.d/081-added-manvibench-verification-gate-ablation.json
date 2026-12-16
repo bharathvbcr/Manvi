@@ -1,0 +1,8 @@
+{
+  "kind": "added",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "manvibench can arm the production end-of-turn verification sensor on the in-process manvi harness (--end-of-turn-check, --dcverify-gate with --dcverify-bin or MANVI_VERIFY_BINARY, --post-turn-max-bounces); --dcverify-gate fails at startup when the binary does not answer its health probe, and either flag with any other harness is refused. The sensor now lives in internal/harnessrun and cmd/manvi wraps it. Verification reports record per-gate finding counts (gate_findings) and episodes carry them in their loop telemetry. bench/tasks_verify_gate/ adds five Go, Python and Rust tasks. docs/research/verification-gate-lift.md reports a scripted-replay instrument check only; it measures no lift.",
+  "pr": 531
+}
