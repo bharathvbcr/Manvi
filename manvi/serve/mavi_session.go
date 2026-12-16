@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/bharathvbcr/Manvi/manvi/codingagent"
 )
@@ -43,6 +44,26 @@ const (
 // maviModelProvider is the one managed provider whose adapter honours
 // MaviStartParams.Model.
 const maviModelProvider = "manvi"
+
+// maxMaviModelBytes bounds MaviStartParams.Model after trimming.
+const maxMaviModelBytes = 256
+
+// validateMaviModel refuses a trimmed model name that is oversized, carries a
+// control character, or starts with '-' (so it can never read as a flag to
+// anything the name is handed to). An empty name is valid: it means the
+// provider's own discovery.
+func validateMaviModel(model string) *Error {
+	if len(model) > maxMaviModelBytes {
+		return badRequest("work.mavi.start model is %d bytes; at most %d are allowed", len(model), maxMaviModelBytes)
+	}
+	if strings.HasPrefix(model, "-") {
+		return badRequest("work.mavi.start model must not start with '-'")
+	}
+	if strings.IndexFunc(model, unicode.IsControl) >= 0 {
+		return badRequest("work.mavi.start model must not contain control characters")
+	}
+	return nil
+}
 
 // MaviStartParams starts a local Mavi interactive session behind Manvi's
 // progress-aware supervisor and shared budget pool. Model, when non-blank,
@@ -358,6 +379,9 @@ func (r *ManagedRunner) MaviStart(ctx context.Context, raw json.RawMessage) (Mav
 	// claude, codex and agy adapters would drop it and run their own default,
 	// so a host asking them for a model is refused rather than ignored.
 	model := strings.TrimSpace(in.Model)
+	if err := validateMaviModel(model); err != nil {
+		return MaviStartResult{}, err
+	}
 	if model != "" && in.Provider != maviModelProvider {
 		return MaviStartResult{}, badRequest("work.mavi.start model is honoured only by the %q provider, not %q", maviModelProvider, in.Provider)
 	}
