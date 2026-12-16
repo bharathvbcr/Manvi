@@ -103,6 +103,11 @@ type Options struct {
 	// Request.NumCtx is positive. Off by default so hosted providers (xAI) and
 	// non-Ollama servers never receive Ollama-specific keys.
 	SendOllamaNumCtx bool
+	// SendConstrainedTools permits local constrained-decoding wire fields
+	// (grammar, guided_json) when populated on llm.Request.
+	// Off by default so hosted providers (xAI) and default openaicompat
+	// adapters never emit them.
+	SendConstrainedTools bool
 	// DisableResponseFormat suppresses the wire response_format field even when
 	// Request.ResponseFormat is set. False by default so OpenAI-compatible
 	// servers that support structured JSON Schema outputs receive it.
@@ -430,6 +435,14 @@ type wireRequest struct {
 	// Populated only when Options.SendOllamaNumCtx is enabled and Request.NumCtx
 	// is positive, so non-Ollama servers never see the key.
 	Options *ollamaOptions `json:"options,omitempty"`
+	// Grammar carries a llama.cpp GBNF grammar for constrained local decoding.
+	// Populated only when Options.SendConstrainedTools is enabled and
+	// Request.Grammar is non-empty.
+	Grammar string `json:"grammar,omitempty"`
+	// GuidedJSON carries a vLLM XGrammar JSON Schema for constrained local
+	// decoding. Populated only when Options.SendConstrainedTools is enabled
+	// and Request.GuidedJSON is non-empty.
+	GuidedJSON json.RawMessage `json:"guided_json,omitempty"`
 	// ResponseFormat carries optional structured-output constraints (such as
 	// json_schema). Omitted when nil or disabled on Options.
 	ResponseFormat *llm.ResponseFormat `json:"response_format,omitempty"`
@@ -647,6 +660,14 @@ func (a *Adapter) buildRequestWithMode(req llm.Request, mode ToolMode) (*wireReq
 	}
 	if a.opts.SendOllamaNumCtx && req.NumCtx > 0 {
 		out.Options = &ollamaOptions{NumCtx: req.NumCtx}
+	}
+	if a.opts.SendConstrainedTools && !req.NoToolCalls && len(req.Tools) > 0 {
+		if g := strings.TrimSpace(req.Grammar); g != "" {
+			out.Grammar = g
+		}
+		if gj := bytes.TrimSpace(req.GuidedJSON); len(gj) > 0 {
+			out.GuidedJSON = gj
+		}
 	}
 	if !a.opts.DisableResponseFormat && req.ResponseFormat != nil {
 		out.ResponseFormat = req.ResponseFormat

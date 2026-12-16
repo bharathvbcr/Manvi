@@ -87,6 +87,14 @@ type Request struct {
 	// options.num_ctx. Like KeepAlive, it is excluded from neutral JSON so
 	// session logs and non-Ollama adapters never serialize it.
 	NumCtx int `json:"-"`
+	// Grammar carries an optional llama.cpp GBNF grammar for CRANE-style
+	// constrained local tool decoding. Excluded from neutral JSON so session
+	// logs and hosted adapters never serialize or transmit it.
+	Grammar string `json:"-"`
+	// GuidedJSON carries an optional vLLM/XGrammar JSON Schema for constrained
+	// local tool decoding. Excluded from neutral JSON so session logs and
+	// hosted adapters never serialize or transmit it.
+	GuidedJSON json.RawMessage `json:"-"`
 	// CallIDPrefix optionally scopes synthetic tool-call IDs minted by adapters
 	// when a server omits wire IDs (for example to a session ID, turn, and
 	// step). Excluded from neutral JSON and never sent on the wire to

@@ -103,6 +103,8 @@ A question is an answer only when `allow` is true and `chosen` or `write_in` is 
 
 `MANVI_LLM_LOCAL_KEEP_ALIVE`, when set to a non-empty value, is sent as `keep_alive` on a local OpenAI-compatible request whose own keep-alive is empty. An empty value omits the field. Anthropic requests never send it. There is no configuration flag for it; a host sets the variable only for an Ollama turn.
 
+`MANVI_LOCAL_CONSTRAINED_TOOLS`, when set to `1` (or `true`), enables opt-in runtime-aware constrained local tool decoding on supported local runtimes (`llama.cpp` emits a CRANE-style GBNF `grammar` leaving `<think>...</think>` reasoning unconstrained; `vLLM` emits an XGrammar-compatible `guided_json` schema). Default behavior is unchanged when unset. Constraint fields are always omitted for `ollama`, `lm-studio`, unknown runtimes, hosted providers, `NoToolCalls` requests, zero offered tools, and unsupported JSON Schema keywords (falling back cleanly to `RecoverFromText`, `jsonrepair`, and `malformedController`). See `docs/research/local-model-constrained-tools.md`.
+
 ### Pre-Check Exit Codes (`manvi check`)
 
 `manvi check` reports its decision as a status, so that `manvi check "$f" && commit`
