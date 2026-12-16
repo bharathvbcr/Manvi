@@ -544,7 +544,9 @@ step "Go — dependency surface"
 # unexpected dependency. Exclude it; the allowlist is for *external* packages.
 # github.com/santhosh-tekuri/jsonschema/v6 (and its transitive golang.org/x/text)
 # validates native tool arguments against declared JSON Schemas (manvi/tools/validate.go).
-allowed_base='github\.com/awnumar/(memguard|memcall)|golang\.org/x/(crypto|sys|text)|github\.com/bharathvbcr/DevCouncil/backend/go_orchestrator|github\.com/santhosh-tekuri/jsonschema/v6'
+# mvdan.cc/sh/v3 parses POSIX/Bash command strings into an AST for hard command
+# policy guards in manvi/serve/policy.go.
+allowed_base='github\.com/awnumar/(memguard|memcall)|golang\.org/x/(crypto|sys|text)|github\.com/bharathvbcr/DevCouncil/backend/go_orchestrator|github\.com/santhosh-tekuri/jsonschema/v6|mvdan\.cc/sh/v3'
 allowed_nocgo="^(${allowed_base})(/|$)"
 # The shipped configuration adds the Gusset engine's Go side: the cgo wrapper
 # and its FFI package. Nothing else may arrive with cgo.

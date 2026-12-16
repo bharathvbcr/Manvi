@@ -57,6 +57,7 @@ var (
 		"github.com/santhosh-tekuri/jsonschema/v6":                  "Validates native tool arguments against declared JSON Schemas (`manvi/tools/validate.go`)",
 		"golang.org/x/sys":                                          "OS and syscall helpers (also used by `memguard`)",
 		"golang.org/x/text":                                         "Unicode and text normalization support (also used by `jsonschema/v6`)",
+		"mvdan.cc/sh/v3":                                            "POSIX/Bash shell AST parser for hard command policy guards (`manvi/serve/policy.go`)",
 	}
 	depRolesHTML = map[string]string{
 		"github.com/awnumar/memguard":                               "seals credentials at rest",
@@ -66,6 +67,7 @@ var (
 		"github.com/santhosh-tekuri/jsonschema/v6":                  "tool argument JSON Schema validation",
 		"golang.org/x/sys":                                          "OS/syscall helpers",
 		"golang.org/x/text":                                         "Unicode/text support",
+		"mvdan.cc/sh/v3":                                            "POSIX/Bash shell AST parser for command policy guards",
 	}
 	managedDocs = []targetDoc{
 		{Path: "README.md", Blocks: []string{"readme-gusset-approach", "readme-go-dependencies"}},
