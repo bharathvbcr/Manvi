@@ -40,7 +40,6 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/transport"
-	"github.com/bharathvbcr/Manvi/manvi/prompt"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
@@ -503,6 +502,9 @@ type Loop struct {
 	// lastEstimate is what the harness thought the request it just sent would
 	// cost, held so the server's reply can be compared against it.
 	lastEstimate int
+	// tokenCache memoizes raw token counts for system prompt, tool schemas,
+	// images, and unchanged message prefixes across steps.
+	tokenCache TokenCache
 	// turnOpen and stepOpen record that the log holds a turn/start or
 	// step/start with no matching end yet. Run's deferred closer reads them so
 	// every exit, including a failing one, leaves the log balanced.
@@ -812,7 +814,7 @@ func (l *Loop) toolResultCapBytes() int {
 func (l *Loop) toolResultCapBytesFor(ctx context.Context) int {
 	budget := l.budgetFor(ctx)
 	threshold := budget.Threshold()
-	staticTokens := prompt.EstimateTokens(l.cfg.SystemPrompt) + CountToolTokens(l.wireSchemas())
+	staticTokens := l.tokenCache.SystemTokens(l.cfg.SystemPrompt) + l.tokenCache.ToolTokens(l.wireSchemas())
 	remainingTokens := threshold - l.calib.Calibrated(staticTokens)
 	if remainingTokens < 0 {
 		remainingTokens = 0
@@ -935,7 +937,7 @@ func (l *Loop) compactPrepared(ctx context.Context, messages []llm.Message) (pre
 		return preparedHistory{}, false, err
 	}
 	target := CompactionTarget{Provider: l.cfg.Provider, Model: l.cfg.Model}
-	plan := PlanCompactionFor(planned.messages, l.cfg.SystemPrompt, schemas, budget, already, &l.calib, target, done...)
+	plan := l.tokenCache.PlanCompactionFor(planned.messages, l.cfg.SystemPrompt, schemas, budget, already, &l.calib, target, done...)
 	changed := false
 	if !plan.Empty() {
 		// Apply writes a ToolResultCompacted event per step, which *is* the ledger:
@@ -960,7 +962,7 @@ func (l *Loop) compactPrepared(ctx context.Context, messages []llm.Message) (pre
 			return preparedHistory{}, false, err
 		}
 		if len(spans) > 0 {
-			evPlan := PlanEvictionFor(spans, l.cfg.SystemPrompt, schemas, budget, &l.calib, target)
+			evPlan := planEvictionFor(spans, l.cfg.SystemPrompt, schemas, budget, &l.calib, target, &l.tokenCache)
 			if !evPlan.Empty() {
 				if err := evPlan.Apply(l.log); err != nil {
 					return preparedHistory{}, false, err
@@ -1230,10 +1232,10 @@ func (l *Loop) commitPendingShown() {
 func (l *Loop) reportServerSideOverflow(ctx context.Context, prepared []llm.Message, schemas []llm.ToolSchema) error {
 	budget := l.budgetFor(ctx)
 	target := CompactionTarget{Provider: l.cfg.Provider, Model: l.cfg.Model}
-	if CountRequestTokensFor(l.cfg.SystemPrompt, schemas, prepared, target) <= budget.Threshold() {
+	if l.tokenCache.CountRequestTokensFor(l.cfg.SystemPrompt, schemas, prepared, target) <= budget.Threshold() {
 		return nil
 	}
-	after := EstimateAfterServerClearingFor(l.cfg.SystemPrompt, schemas, prepared, target)
+	after := estimateAfterServerClearingFor(l.cfg.SystemPrompt, schemas, prepared, target, &l.tokenCache)
 	if after <= budget.Threshold() {
 		return nil
 	}
@@ -3330,7 +3332,7 @@ func (l *Loop) streamResponse(ctx context.Context, request llm.Request) (resp ll
 	// The estimate is over the request as finally shaped, after every waterfall
 	// — comparing against anything else would be measuring a prompt that was
 	// not sent.
-	l.lastEstimate = CountRequestTokens(request.System, request.Tools, request.Messages)
+	l.lastEstimate = l.tokenCache.CountRequestTokens(request.System, request.Tools, request.Messages)
 
 	stream, err := l.cfg.Provider.Stream(ctx, request)
 	if err != nil {
