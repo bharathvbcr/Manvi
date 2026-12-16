@@ -1,0 +1,13 @@
+{
+  "kind": "migration",
+  "consumers": [
+    "serve",
+    "waylode"
+  ],
+  "summary": "`work.mavi.start` gains optional request field `model` (`string`, `omitempty`), forwarded (trimmed) to `codingagent.Options.Model` when starting a managed Mavi session. Protocol stays 1; the schema change is additive.",
+  "migration_steps": [
+    "Upgrade `manvi serve` before sending `model` in `work.mavi.start` requests: older servers reject unknown params on `work.mavi.start`.",
+    "Callers that omit `model` (or pass an empty string) keep the provider's default model selection."
+  ],
+  "pr": 580
+}

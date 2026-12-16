@@ -77,6 +77,9 @@ under **Unreleased** in the same commit as the code.
   - Migration: Hosts that parse `work.review.pr` results may read the new optional `verification` and `coverage` objects and `session_ids`; they are absent from older servers.
   - Migration: Hosts that send `required_checks`: name each check's program by an absolute path, or a bare name on `manvi serve`'s PATH, outside the reviewed checkout, or the request is refused with `E_BAD_REQUEST`; expect each to come back `not_run` from `manvi serve`, which raises the verdict to `needs_review`.
   - Migration: Upgrade `manvi serve` before sending `coverage_path`, `required_checks` or `run_affected_tests`: an older server refuses unknown params.
+- [waylode, serve] `work.mavi.start` gains optional request field `model` (`string`, `omitempty`), forwarded (trimmed) to `codingagent.Options.Model` when starting a managed Mavi session. Protocol stays 1; the schema change is additive. (#580)
+  - Migration: Upgrade `manvi serve` before sending `model` in `work.mavi.start` requests: older servers reject unknown params on `work.mavi.start`.
+  - Migration: Callers that omit `model` (or pass an empty string) keep the provider's default model selection.
 
 ### Added
 
