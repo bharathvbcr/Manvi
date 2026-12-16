@@ -162,18 +162,18 @@ echo '{"type":"turn.end","steps":3,"tool_calls":1,"input_tokens":420,"output_tok
 	gotEnv := envSliceToMap(strings.Split(strings.TrimSpace(string(envBytes)), "\n"))
 
 	wantEnv := map[string]string{
-		"ANTHROPIC_API_KEY":                "sk-ant-cli-secret",
-		"MANVI_MODEL":                      "claude-sonnet-4-6",
-		"MANVI_LLM_PROVIDER_DEFAULT":       "anthropic",
-		"MANVI_LLM_EFFORT":                 "high",
-		"MANVI_LLM_EFFORT_MAX":             "max",
-		"MANVI_LLM_LOCAL_SEED":             "7",
-		"MANVI_LLM_LOCAL_TEMPERATURE":      "0.25",
-		"MANVI_LLM_LOCAL_TOP_P":            "0.9",
-		"MANVI_LLM_LOCAL_CONTEXT_WINDOW":   "32768",
-		"MANVI_LLM_LOCAL_MAX_OUTPUT_TOKENS": "4096",
+		"ANTHROPIC_API_KEY":                  "sk-ant-cli-secret",
+		"MANVI_MODEL":                        "claude-sonnet-4-6",
+		"MANVI_LLM_PROVIDER_DEFAULT":         "anthropic",
+		"MANVI_LLM_EFFORT":                   "high",
+		"MANVI_LLM_EFFORT_MAX":               "max",
+		"MANVI_LLM_LOCAL_SEED":               "7",
+		"MANVI_LLM_LOCAL_TEMPERATURE":        "0.25",
+		"MANVI_LLM_LOCAL_TOP_P":              "0.9",
+		"MANVI_LLM_LOCAL_CONTEXT_WINDOW":     "32768",
+		"MANVI_LLM_LOCAL_MAX_OUTPUT_TOKENS":  "4096",
 		"MANVI_LLM_LOCAL_SUPPORTS_REASONING": "true",
-		"MANVI_HARNESS_POSTURE":            "dev",
+		"MANVI_HARNESS_POSTURE":              "dev",
 	}
 	for k, want := range wantEnv {
 		if got := gotEnv[k]; got != want {

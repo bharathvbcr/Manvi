@@ -26,13 +26,13 @@ var episodeFileRe = regexp.MustCompile(`^(.+)\.rep(\d+)\.json$`)
 // bench/compare.py and bench/mh/stats.py, extended with Go-internal Manvi
 // telemetry.
 type EpisodeRow struct {
-	Task              string            `json:"task"`
-	Rep               int               `json:"rep"`
-	Harness           string            `json:"harness,omitempty"`
-	Seed              *int              `json:"seed"`
-	Passed            bool              `json:"passed"`
-	Finished          bool              `json:"finished"`
-	ExitCode          int               `json:"exit_code,omitempty"`
+	Task                string            `json:"task"`
+	Rep                 int               `json:"rep"`
+	Harness             string            `json:"harness,omitempty"`
+	Seed                *int              `json:"seed"`
+	Passed              bool              `json:"passed"`
+	Finished            bool              `json:"finished"`
+	ExitCode            int               `json:"exit_code,omitempty"`
 	StopReason          string            `json:"stop_reason"`
 	Steps               int               `json:"steps"`
 	StepsMissing        bool              `json:"-"`
