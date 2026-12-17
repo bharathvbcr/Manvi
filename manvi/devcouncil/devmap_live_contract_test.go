@@ -305,8 +305,9 @@ func TestLiveDevmapCoreAndExtendedCodeQueries(t *testing.T) {
 	defer statusCancel()
 	statusRaw := runLiveDevmapCLI(statusCtx, t, devmapBin, root, "--json", "status")
 	var statusContract struct {
-		ContentBearingKeys []string `json:"content_bearing_keys"`
-		PathKeys           []string `json:"path_keys"`
+		HostContractVersion int      `json:"host_contract_version"`
+		ContentBearingKeys  []string `json:"content_bearing_keys"`
+		PathKeys            []string `json:"path_keys"`
 	}
 	if err := json.Unmarshal(statusRaw, &statusContract); err != nil {
 		t.Fatalf("unmarshal devmap status: %v\n%s", err, statusRaw)
@@ -479,6 +480,18 @@ func TestLiveDevmapCoreAndExtendedCodeQueries(t *testing.T) {
 				for _, field := range []string{"writers", "shown", "total", "hidden", "truncated", "walk_incomplete", "unrecorded_sites"} {
 					if _, exists := ansMap[field]; !exists {
 						t.Errorf("%s answer missing required field %q: %s", tc.name, field, res.Text)
+					}
+				}
+				if statusContract.HostContractVersion >= 3 {
+					switch ansMap["walk_incomplete"].(type) {
+					case nil, string:
+					default:
+						t.Errorf("%s walk_incomplete has type %T, want string or null under host contract v3: %s", tc.name, ansMap["walk_incomplete"], res.Text)
+					}
+					for _, absent := range []string{"items", "walk_incomplete_reason"} {
+						if _, exists := ansMap[absent]; exists {
+							t.Errorf("%s answer must not carry removed field %q under host contract v3: %s", tc.name, absent, res.Text)
+						}
 					}
 				}
 				if tc.name == "ext_access" {
