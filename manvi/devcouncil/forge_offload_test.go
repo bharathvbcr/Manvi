@@ -15,6 +15,7 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
+	"github.com/bharathvbcr/Manvi/hosttelemetry"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
@@ -230,7 +231,8 @@ func TestTryForgeOffloadSerializesPressureSnapshotAndClampsLocalFallback(t *test
 	fakeBin := filepath.Join(t.TempDir(), "forge-route")
 	script := `#!/usr/bin/env bash
 set -euo pipefail
-printf 'PRESSURE=%s\n' "${FORGE_ROUTE_PRESSURE_STATE:-}"
+printf 'STATE_FILE=%s\n' "${FORGE_ROUTE_STATE_FILE:-}"
+printf 'LEGACY=%s\n' "${FORGE_ROUTE_PRESSURE_STATE:-}"
 printf 'SECRET=%s\n' "${ANTHROPIC_API_KEY:-}"
 exit 0
 `
@@ -238,7 +240,9 @@ exit 0
 		t.Fatal(err)
 	}
 
-	now := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	now := time.Now().UTC()
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	t.Setenv("FORGE_ROUTE_STATE_FILE", "")
 	snap := PressureSnapshot{
 		Version:                PressureSnapshotSchemaVersion,
 		Tier:                   "elevated",
@@ -269,8 +273,27 @@ exit 0
 	if !offloaded || timedOut || runErr != nil || code != 0 {
 		t.Fatalf("tryForgeOffload failed: offloaded=%v code=%d timedOut=%v err=%v out=%q", offloaded, code, timedOut, runErr, out)
 	}
-	if !strings.Contains(out, `"version":1`) || !strings.Contains(out, `"tier":"elevated"`) || !strings.Contains(out, `"pressure_level":2`) || !strings.Contains(out, `"recommended_max_parallel":2`) {
-		t.Fatalf("FORGE_ROUTE_PRESSURE_STATE missing expected snapshot fields: %q", out)
+	var stateFile string
+	for _, line := range strings.Split(out, "\n") {
+		if v, ok := strings.CutPrefix(line, "STATE_FILE="); ok {
+			stateFile = strings.TrimSpace(v)
+		}
+		if v, ok := strings.CutPrefix(line, "LEGACY="); ok && strings.TrimSpace(v) != "" {
+			t.Fatalf("deprecated FORGE_ROUTE_PRESSURE_STATE was set: %q", v)
+		}
+	}
+	if stateFile == "" {
+		t.Fatalf("FORGE_ROUTE_STATE_FILE was not forwarded to forge-route: %q", out)
+	}
+	gotSnap, src := hosttelemetry.ReadOrSample(context.Background(), stateFile, dir, now.Add(time.Second), hosttelemetry.DefaultMaxAge)
+	if src != "state-file" {
+		t.Fatalf("hosttelemetry.ReadOrSample source = %q, want state-file (path=%q)", src, stateFile)
+	}
+	if gotSnap.PressureLevel == nil || *gotSnap.PressureLevel != 2 {
+		t.Fatalf("published HostSnapshot PressureLevel = %v, want 2", gotSnap.PressureLevel)
+	}
+	if cls := hosttelemetry.DefaultTierPolicy().Classify(gotSnap); cls.Tier != hosttelemetry.TierElevated {
+		t.Fatalf("published HostSnapshot classified as %s, want elevated", cls.Tier)
 	}
 	if strings.Contains(out, "sk-must-not-leak") {
 		t.Fatalf("tryForgeOffload leaked ANTHROPIC_API_KEY: %q", out)
