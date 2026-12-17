@@ -2001,18 +2001,19 @@ func (h *harnessHost) prepareTurn(ctx context.Context, s *tuiSession, sessionID 
 		prepareSessionTools(h.reg, s.log, turnTools, at.provider.Name())
 	}
 	promptOpts := PromptOptions{
-		Provider:             at.provider.Name(),
-		TaskToolsOffered:     taskToolsOffered(turnTools, coreOnly),
-		BatchOffered:         batchToolOffered(turnTools, coreOnly),
-		ArtifactToolsOffered: artifactToolsOffered(turnTools, coreOnly),
-		SubagentToolsOffered: subagentToolsOffered(turnTools, coreOnly),
-		DynamicTools:         dynamic,
-		ActiveGroups:         turnTools.ActiveGroups(),
-		CodeMapAvailable:     codeMapAvailable(caps, turnTools, dynamic, coreOnly),
-		DocLookupAvailable:   caps.DocLookup,
-		Areas:                caps.Areas,
-		Workspace:            currentWorkspacePaths(s.native.Root()),
-		NavTools:             turnTools.ActiveGroupSchemas(tools.GroupNav, coreOnly),
+		Provider:                at.provider.Name(),
+		TaskToolsOffered:        taskToolsOffered(turnTools, coreOnly),
+		BatchOffered:            batchToolOffered(turnTools, coreOnly),
+		ArtifactToolsOffered:    artifactToolsOffered(turnTools, coreOnly),
+		SubagentToolsOffered:    subagentToolsOffered(turnTools, coreOnly),
+		DynamicTools:            dynamic,
+		ActiveGroups:            turnTools.ActiveGroups(),
+		AvailableExtendedGroups: turnTools.ExtendedGroups(),
+		CodeMapAvailable:        codeMapAvailable(caps, turnTools, dynamic, coreOnly),
+		DocLookupAvailable:      caps.DocLookup,
+		Areas:                   caps.Areas,
+		Workspace:               currentWorkspacePaths(s.native.Root()),
+		NavTools:                turnTools.ActiveGroupSchemas(tools.GroupNav, coreOnly),
 	}
 	spec := resolveTurnInputs(ctx, h.reg, turnInputs{
 		skills: s.native, repoRead: s.native.RepoReader, root: s.native.Root(), roles: s.native.Roles(), pipeline: turnTools,

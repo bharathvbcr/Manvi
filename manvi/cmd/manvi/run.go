@@ -304,14 +304,15 @@ func runHeadless(out, notes io.Writer, reg *flags.Registry, args []string) (err 
 		prepareSessionTools(reg, log, turnTools, provider.Name())
 	}
 	promptOpts := PromptOptions{
-		Provider:             provider.Name(),
-		TaskToolsOffered:     taskToolsOffered(turnTools, coreOnly),
-		BatchOffered:         batchToolOffered(turnTools, coreOnly),
-		ArtifactToolsOffered: artifactToolsOffered(turnTools, coreOnly),
-		SubagentToolsOffered: subagentToolsOffered(turnTools, coreOnly),
-		DynamicTools:         dynamic,
-		ActiveGroups:         turnTools.ActiveGroups(),
-		CodeMapAvailable:     codeMapAvailable(caps, turnTools, dynamic, coreOnly),
+		Provider:                provider.Name(),
+		TaskToolsOffered:        taskToolsOffered(turnTools, coreOnly),
+		BatchOffered:            batchToolOffered(turnTools, coreOnly),
+		ArtifactToolsOffered:    artifactToolsOffered(turnTools, coreOnly),
+		SubagentToolsOffered:    subagentToolsOffered(turnTools, coreOnly),
+		DynamicTools:            dynamic,
+		ActiveGroups:            turnTools.ActiveGroups(),
+		AvailableExtendedGroups: turnTools.ExtendedGroups(),
+		CodeMapAvailable:        codeMapAvailable(caps, turnTools, dynamic, coreOnly),
 		// No first-party fetch exists here, so this is false on any harness
 		// without an MCP server attached — and the prompt then says nothing
 		// about checking documentation rather than instructing work whose only
