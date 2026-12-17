@@ -543,17 +543,17 @@ func TestWriteImpactEmptyWritersWithPartialOrUnrecordedIsNeverSilent(t *testing.
 	}{
 		{
 			name:    "truncated true",
-			payload: `{"writers":[],"writer_count":0,"truncated":true,"walk_incomplete":false,"unrecorded_sites":0}`,
+			payload: `{"writers":[],"writer_count":0,"truncated":true,"walk_incomplete":null,"unrecorded_sites":0}`,
 			want:    "writer check partial",
 		},
 		{
-			name:    "walk_incomplete true",
-			payload: `{"writers":[],"writer_count":0,"truncated":false,"walk_incomplete":true,"unrecorded_sites":0}`,
+			name:    "walk_incomplete reason",
+			payload: `{"writers":[],"writer_count":0,"truncated":false,"walk_incomplete":"stopped at depth 1","unrecorded_sites":0}`,
 			want:    "writer check partial",
 		},
 		{
 			name:    "unrecorded_sites nonzero",
-			payload: `{"writers":[],"writer_count":0,"truncated":false,"walk_incomplete":false,"unrecorded_sites":3}`,
+			payload: `{"writers":[],"writer_count":0,"truncated":false,"walk_incomplete":null,"unrecorded_sites":3}`,
 			want:    "3 unrecorded write site(s)",
 		},
 	}
@@ -590,7 +590,7 @@ func TestWriteImpactDecodesResponseEnvelopeWithHiddenAndUnrecordedSites(t *testi
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "devmap-writers-envelope")
 	statusJSON := statusDoc(7, true)
-	writersEnvelope := `{"source_freshness":{"fresh":true,"generation_id":7},"items":[{"file_path":"b/b.go","line":4}],"shown":1,"hidden":3,"total":4,"truncated":false,"tokens_used":25,"resolution":"Available","unrecorded_sites":2}`
+	writersEnvelope := `{"source_freshness":{"fresh":true,"generation_id":7},"writers":[{"file_path":"b/b.go","line":4}],"writer_count":1,"shown":1,"hidden":3,"total":4,"truncated":false,"walk_incomplete":null,"tokens_used":25,"resolution":"Available","unrecorded_sites":2}`
 	script := "#!/bin/sh\n" +
 		"if [ \"$1\" = \"status\" ] || [ \"$2\" = \"status\" ]; then printf '%s\\n' '" + statusJSON + "'; exit 0; fi\n" +
 		"if [ \"$2\" = \"--help\" ]; then echo \"Usage: devmap $1 <SYM>\"; exit 0; fi\n" +
@@ -627,7 +627,7 @@ func TestWriteImpactNeverCollapsesUnrecordedSitesToZeroWriters(t *testing.T) {
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "devmap-writers-unrecorded")
 	statusJSON := statusDoc(7, true)
-	writersEnvelope := `{"source_freshness":{"fresh":true,"generation_id":7},"items":[],"shown":0,"hidden":0,"total":0,"truncated":false,"tokens_used":10,"resolution":"Available","unrecorded_sites":[{"file_path":"u/u.go","line":9}]}`
+	writersEnvelope := `{"source_freshness":{"fresh":true,"generation_id":7},"writers":[],"writer_count":0,"shown":0,"hidden":0,"total":0,"truncated":false,"walk_incomplete":null,"tokens_used":10,"resolution":"Available","unrecorded_sites":[{"file_path":"u/u.go","line":9}]}`
 	script := "#!/bin/sh\n" +
 		"if [ \"$1\" = \"status\" ] || [ \"$2\" = \"status\" ]; then printf '%s\\n' '" + statusJSON + "'; exit 0; fi\n" +
 		"if [ \"$2\" = \"--help\" ]; then echo \"Usage: devmap $1 <SYM>\"; exit 0; fi\n" +

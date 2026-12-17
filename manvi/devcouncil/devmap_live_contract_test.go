@@ -481,6 +481,11 @@ func TestLiveDevmapCoreAndExtendedCodeQueries(t *testing.T) {
 						t.Errorf("%s answer missing required field %q: %s", tc.name, field, res.Text)
 					}
 				}
+				if wi, exists := ansMap["walk_incomplete"]; exists && wi != nil {
+					if _, isStr := wi.(string); !isStr {
+						t.Errorf("%s answer walk_incomplete has type %T (%v), want string or null: %s", tc.name, wi, wi, res.Text)
+					}
+				}
 				if tc.name == "ext_access" {
 					for _, field := range []string{"reads", "writes"} {
 						if _, exists := ansMap[field]; !exists {
