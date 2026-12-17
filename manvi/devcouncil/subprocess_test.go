@@ -647,4 +647,3 @@ func TestRunProcGracefulStopSIGTERMAndEscalation(t *testing.T) {
 		}
 	})
 }
-
