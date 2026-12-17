@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
+	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
@@ -554,5 +555,246 @@ func TestACPSinkWithholdsNoticeUpdatesFromClientsWithoutTheCapability(t *testing
 				t.Fatalf("fallback retry message = %q, want the notice set off on its own line", text)
 			}
 		})
+	}
+}
+
+func TestACPMultiTurnStreamingSingleObserverAndMonotonicToolIDs(t *testing.T) {
+	clientToSrvR, clientToSrvW := io.Pipe()
+	srvToClientR, srvToClientW := io.Pipe()
+
+	srv := newACPServer(clientToSrvR, srvToClientW, io.Discard, nil, acpOptions{stdio: true})
+	var seenSinks []ui.Sink
+	srv.runTurn = func(ctx context.Context, sess *acpSession, prompt string, sink ui.Sink, approver ui.Approver) (acpTurnResult, error) {
+		seenSinks = append(seenSinks, sink)
+		if _, err := sess.log.Append(session.AssistantChunk, llm.Chunk{Kind: llm.ChunkReasoning, Text: "thinking " + prompt}); err != nil {
+			return acpTurnResult{}, err
+		}
+		if _, err := sess.log.Append(session.ToolCall, session.ToolCallData{
+			ID:        llm.CallID("call-" + prompt),
+			Name:      "read_file",
+			Arguments: json.RawMessage(`{"path":"README.md"}`),
+		}); err != nil {
+			return acpTurnResult{}, err
+		}
+		if _, err := sess.log.Append(session.ToolResult, session.ToolResultData{
+			ToolCallID: llm.CallID("call-" + prompt),
+			Text:       "ok " + prompt,
+		}); err != nil {
+			return acpTurnResult{}, err
+		}
+		if _, err := sess.log.Append(session.AssistantChunk, llm.Chunk{Kind: llm.ChunkText, Text: "reply " + prompt}); err != nil {
+			return acpTurnResult{}, err
+		}
+		return acpTurnResult{StopReason: "end_turn"}, nil
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.Serve(context.Background())
+		_ = srvToClientW.Close()
+	}()
+
+	reader := bufio.NewReader(srvToClientR)
+	writeReq := func(v any) {
+		b, _ := json.Marshal(v)
+		_, _ = clientToSrvW.Write(append(b, '\n'))
+	}
+	readTurnUpdates := func(promptID int) []map[string]any {
+		t.Helper()
+		var updates []map[string]any
+		for i := 0; i < 20; i++ {
+			frame := readJSONLine(t, reader)
+			if method, _ := frame["method"].(string); method == "session/update" {
+				params := frame["params"].(map[string]any)
+				updates = append(updates, params["update"].(map[string]any))
+				continue
+			}
+			if idVal, ok := frame["id"].(float64); ok && int(idVal) == promptID {
+				res, ok := frame["result"].(map[string]any)
+				if !ok {
+					t.Fatalf("prompt %d returned non-result frame: %+v", promptID, frame)
+				}
+				if res["stopReason"] != "end_turn" {
+					t.Fatalf("prompt %d stopReason = %v, want end_turn", promptID, res)
+				}
+				return updates
+			}
+		}
+		t.Fatalf("did not receive final response for prompt %d", promptID)
+		return nil
+	}
+
+	writeReq(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": map[string]any{"cwd": "/tmp"}})
+	sessionID := readJSONLine(t, reader)["result"].(map[string]any)["sessionId"].(string)
+
+	for turn, wantToolID := range []string{"tc-1", "tc-2"} {
+		reqID := turn + 2
+		promptText := "turn-" + wantToolID
+		writeReq(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      reqID,
+			"method":  "session/prompt",
+			"params": map[string]any{
+				"sessionId": sessionID,
+				"prompt":    []map[string]any{{"type": "text", "text": promptText}},
+			},
+		})
+
+		updates := readTurnUpdates(reqID)
+		wantKinds := []string{"agent_thought_chunk", "tool_call", "tool_call_update", "agent_message_chunk"}
+		if len(updates) != len(wantKinds) {
+			t.Fatalf("turn %d: got %d updates, want %d: %+v", turn+1, len(updates), len(wantKinds), updates)
+		}
+		for i, wantKind := range wantKinds {
+			if got := updates[i]["sessionUpdate"]; got != wantKind {
+				t.Fatalf("turn %d update[%d] = %v, want %s", turn+1, i, got, wantKind)
+			}
+		}
+		if got := updates[1]["toolCallId"]; got != wantToolID {
+			t.Fatalf("turn %d tool_call toolCallId = %v, want %s", turn+1, got, wantToolID)
+		}
+		if got := updates[2]["toolCallId"]; got != wantToolID {
+			t.Fatalf("turn %d tool_call_update toolCallId = %v, want %s", turn+1, got, wantToolID)
+		}
+	}
+
+	if len(seenSinks) != 2 || seenSinks[0] != seenSinks[1] {
+		t.Fatalf("expected the same session-scoped acpSink across turns, got %#v", seenSinks)
+	}
+
+	_ = clientToSrvW.Close()
+	if err := <-done; err != nil {
+		t.Fatalf("Serve error: %v", err)
+	}
+}
+
+func TestACPCancelledTurnResetsActiveToolID(t *testing.T) {
+	clientToSrvR, clientToSrvW := io.Pipe()
+	srvToClientR, srvToClientW := io.Pipe()
+
+	started := make(chan struct{})
+	turnNum := 0
+	srv := newACPServer(clientToSrvR, srvToClientW, io.Discard, nil, acpOptions{stdio: true})
+	srv.runTurn = func(ctx context.Context, sess *acpSession, prompt string, sink ui.Sink, approver ui.Approver) (acpTurnResult, error) {
+		turnNum++
+		if turnNum == 1 {
+			if _, err := sess.log.Append(session.ToolCall, session.ToolCallData{
+				ID:        "call-1",
+				Name:      "read_file",
+				Arguments: json.RawMessage(`{"path":"a.go"}`),
+			}); err != nil {
+				return acpTurnResult{}, err
+			}
+			close(started)
+			<-ctx.Done()
+			return acpTurnResult{}, ctx.Err()
+		}
+		// Turn 2: an orphan ToolResult must not reuse tc-1 from the cancelled turn.
+		if _, err := sess.log.Append(session.ToolResult, session.ToolResultData{
+			ToolCallID: "orphan",
+			Text:       "stale",
+		}); err != nil {
+			return acpTurnResult{}, err
+		}
+		if _, err := sess.log.Append(session.ToolCall, session.ToolCallData{
+			ID:        "call-2",
+			Name:      "read_file",
+			Arguments: json.RawMessage(`{"path":"b.go"}`),
+		}); err != nil {
+			return acpTurnResult{}, err
+		}
+		if _, err := sess.log.Append(session.ToolResult, session.ToolResultData{
+			ToolCallID: "call-2",
+			Text:       "ok",
+		}); err != nil {
+			return acpTurnResult{}, err
+		}
+		return acpTurnResult{StopReason: "end_turn"}, nil
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.Serve(context.Background())
+		_ = srvToClientW.Close()
+	}()
+
+	reader := bufio.NewReader(srvToClientR)
+	writeReq := func(v any) {
+		b, _ := json.Marshal(v)
+		_, _ = clientToSrvW.Write(append(b, '\n'))
+	}
+
+	writeReq(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": map[string]any{"cwd": "/tmp"}})
+	sessionID := readJSONLine(t, reader)["result"].(map[string]any)["sessionId"].(string)
+
+	// Turn 1: starts tool call tc-1 then gets cancelled before ToolResult.
+	writeReq(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "session/prompt",
+		"params": map[string]any{
+			"sessionId": sessionID,
+			"prompt":    []map[string]any{{"type": "text", "text": "turn 1"}},
+		},
+	})
+	tc1Frame := readJSONLine(t, reader)
+	tc1Upd := tc1Frame["params"].(map[string]any)["update"].(map[string]any)
+	if tc1Upd["sessionUpdate"] != "tool_call" || tc1Upd["toolCallId"] != "tc-1" {
+		t.Fatalf("turn 1 update = %+v, want tool_call tc-1", tc1Upd)
+	}
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("turn 1 did not reach cancellation wait")
+	}
+
+	writeReq(map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "session/cancel",
+		"params":  map[string]any{"sessionId": sessionID},
+	})
+	cancelResp := readJSONLine(t, reader)
+	if cancelResp["result"].(map[string]any)["stopReason"] != "cancelled" {
+		t.Fatalf("turn 1 stopReason = %v, want cancelled", cancelResp["result"])
+	}
+
+	// Turn 2: orphan result gets tc-2 (never tc-1), next tool call + result get tc-3.
+	writeReq(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "session/prompt",
+		"params": map[string]any{
+			"sessionId": sessionID,
+			"prompt":    []map[string]any{{"type": "text", "text": "turn 2"}},
+		},
+	})
+
+	var turn2Updates []map[string]any
+	for i := 0; i < 10; i++ {
+		frame := readJSONLine(t, reader)
+		if method, _ := frame["method"].(string); method == "session/update" {
+			turn2Updates = append(turn2Updates, frame["params"].(map[string]any)["update"].(map[string]any))
+			continue
+		}
+		if idVal, ok := frame["id"].(float64); ok && int(idVal) == 3 {
+			break
+		}
+	}
+	if len(turn2Updates) != 3 {
+		t.Fatalf("turn 2: got %d updates, want 3: %+v", len(turn2Updates), turn2Updates)
+	}
+	if turn2Updates[0]["sessionUpdate"] != "tool_call_update" || turn2Updates[0]["toolCallId"] != "tc-2" {
+		t.Fatalf("turn 2 orphan result = %+v, want tool_call_update tc-2", turn2Updates[0])
+	}
+	if turn2Updates[1]["sessionUpdate"] != "tool_call" || turn2Updates[1]["toolCallId"] != "tc-3" {
+		t.Fatalf("turn 2 tool_call = %+v, want tool_call tc-3", turn2Updates[1])
+	}
+	if turn2Updates[2]["sessionUpdate"] != "tool_call_update" || turn2Updates[2]["toolCallId"] != "tc-3" {
+		t.Fatalf("turn 2 tool_call_update = %+v, want tool_call_update tc-3", turn2Updates[2])
+	}
+
+	_ = clientToSrvW.Close()
+	if err := <-done; err != nil {
+		t.Fatalf("Serve error: %v", err)
 	}
 }
