@@ -1422,10 +1422,10 @@ var slashCommands = map[string]slashCommandHandler{
 		}
 		return "", lease(ctx, env.out, args)
 	},
-	"check": func(_ context.Context, env commandEnv, args []string) (string, error) {
+	"check": func(ctx context.Context, env commandEnv, args []string) (string, error) {
 		// The session's own gate, so what this reports is what will
 		// actually decide the session's next write.
-		err := check(env.out, env.session.gate, args)
+		err := check(ctx, env.out, env.session.gate, args)
 		if errors.Is(err, errCheckBlocked) || errors.Is(err, errCheckHardBlocked) {
 			// A block is this command's answer, not its failure. On the CLI
 			// it is a non-zero exit status because a script has nothing else
@@ -1436,8 +1436,8 @@ var slashCommands = map[string]slashCommandHandler{
 		}
 		return "", err
 	},
-	"allow": func(_ context.Context, env commandEnv, args []string) (string, error) {
-		return "", allow(env.out, env.session.gate, args)
+	"allow": func(ctx context.Context, env commandEnv, args []string) (string, error) {
+		return "", allow(ctx, env.out, env.session.gate, args)
 	},
 	"tool": func(ctx context.Context, env commandEnv, args []string) (string, error) {
 		// The session's own pipeline: it carries this session's lease, and
