@@ -704,7 +704,7 @@ func parseProcLoadavg(content string) (float64, bool) {
 }
 
 func parseProcMeminfo(content string) (memAvailMiB *float64, swapUsedMiB *float64) {
-	_, memAvail, swapBytes := hosttelemetry.ParseProcMeminfo(content)
+	_, memAvail, swapBytes, _ := hosttelemetry.ParseProcMeminfo(content)
 	if swapBytes != nil {
 		swapUsedMiB = float64Ptr(float64(*swapBytes) / (1024.0 * 1024.0))
 	}
