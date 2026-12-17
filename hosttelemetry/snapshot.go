@@ -42,6 +42,7 @@ type HostSnapshot struct {
 	Load1PerCPU     *float64 `json:"load1_per_cpu,omitempty"`
 	CPUs            int      `json:"cpus,omitempty"`
 	SwapUsedBytes   *uint64  `json:"swap_used_bytes,omitempty"`
+	SwapTotalBytes  *uint64  `json:"swap_total_bytes,omitempty"`
 	SwapUsedFrac    *float64 `json:"swap_used_frac,omitempty"`
 	PhysBytes       *uint64  `json:"phys_bytes,omitempty"`
 	MemAvailMiB     *float64 `json:"mem_avail_mib,omitempty"`
@@ -68,6 +69,7 @@ func (s HostSnapshot) Clone() HostSnapshot {
 		Load1PerCPU:     cloneFloat64Ptr(s.Load1PerCPU),
 		CPUs:            s.CPUs,
 		SwapUsedBytes:   cloneUint64Ptr(s.SwapUsedBytes),
+		SwapTotalBytes:  cloneUint64Ptr(s.SwapTotalBytes),
 		SwapUsedFrac:    cloneFloat64Ptr(s.SwapUsedFrac),
 		PhysBytes:       cloneUint64Ptr(s.PhysBytes),
 		MemAvailMiB:     cloneFloat64Ptr(s.MemAvailMiB),
