@@ -305,13 +305,19 @@ func TestLiveDevmapCoreAndExtendedCodeQueries(t *testing.T) {
 	defer statusCancel()
 	statusRaw := runLiveDevmapCLI(statusCtx, t, devmapBin, root, "--json", "status")
 	var statusContract struct {
-		ContentBearingKeys []string `json:"content_bearing_keys"`
-		PathKeys           []string `json:"path_keys"`
+		ContentBearingKeys    []string `json:"content_bearing_keys"`
+		PathKeys              []string `json:"path_keys"`
+		ExpectedSchemaVersion int      `json:"expected_schema_version"`
 	}
 	if err := json.Unmarshal(statusRaw, &statusContract); err != nil {
 		t.Fatalf("unmarshal devmap status: %v\n%s", err, statusRaw)
 	}
 	hasSelfDescribingItems := len(statusContract.ContentBearingKeys) > 0 && len(statusContract.PathKeys) > 0
+	// DevCouncil PR #600 retyped walk_incomplete on access/writers from bool to
+	// nullable string (schema 42+). Gate strict nullable-string enforcement on
+	// expected_schema_version >= 42 so this suite passes against both the pinned
+	// DevCouncil binary (schema 39, which emits bool) and DevCouncil main.
+	hasNullableWalkIncomplete := statusContract.ExpectedSchemaVersion >= 42
 
 	cases := []struct {
 		name string
@@ -482,8 +488,16 @@ func TestLiveDevmapCoreAndExtendedCodeQueries(t *testing.T) {
 					}
 				}
 				if wi, exists := ansMap["walk_incomplete"]; exists && wi != nil {
-					if _, isStr := wi.(string); !isStr {
-						t.Errorf("%s answer walk_incomplete has type %T (%v), want string or null: %s", tc.name, wi, wi, res.Text)
+					if hasNullableWalkIncomplete {
+						if _, isStr := wi.(string); !isStr {
+							t.Errorf("%s answer walk_incomplete has type %T (%v), want string or null: %s", tc.name, wi, wi, res.Text)
+						}
+					} else {
+						switch wi.(type) {
+						case string, bool:
+						default:
+							t.Errorf("%s answer walk_incomplete has type %T (%v), want string, bool, or null: %s", tc.name, wi, wi, res.Text)
+						}
 					}
 				}
 				if tc.name == "ext_access" {
