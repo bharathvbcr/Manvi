@@ -82,6 +82,77 @@ func TestWriteEpisodeAndWriteSummaryRefuseIncompleteProtocol(t *testing.T) {
 	}
 }
 
+func TestValidateProtocolRejectsEmptyLocalFieldsForLocalProvider(t *testing.T) {
+	resolved := resolvedLocalEndpoint{
+		BaseURL: "http://127.0.0.1:8000/v1",
+		Runtime: local.RuntimeVLLM,
+		Version: "0.8.2",
+	}
+	localProto := buildProtocol(
+		context.Background(),
+		RunnerConfig{Timeout: time.Minute},
+		nil,
+		local.Name,
+		10,
+		true,
+		false,
+		ExternalSuiteProvenance{},
+		resolved,
+	)
+	stampLocalEndpoint(localProto, resolved)
+	if err := ValidateProtocol(localProto); err != nil {
+		t.Fatalf("ValidateProtocol(valid localProto): %v", err)
+	}
+
+	dir := t.TempDir()
+	for _, key := range []string{"local_runtime", "local_base_url", "local_base_url_class", "local_server_version"} {
+		for _, badVal := range []any{nil, "", "   "} {
+			bad := cloneMap(localProto)
+			bad[key] = badVal
+			err := ValidateProtocol(bad)
+			if err == nil {
+				t.Fatalf("ValidateProtocol accepted local-provider protocol with %s=%#v", key, badVal)
+			}
+			if !strings.Contains(err.Error(), key) {
+				t.Errorf("ValidateProtocol error %q does not name key %q", err.Error(), key)
+			}
+		}
+
+		badEp := cloneMap(localProto)
+		badEp[key] = nil
+		if _, err := WriteEpisode(dir, "binsearch", 0, EpisodePayload{
+			Model:    "m",
+			Config:   map[string]any{"name": "manvi"},
+			Task:     "binsearch",
+			Row:      EpisodeRow{Task: "binsearch", Rep: 0},
+			Protocol: badEp,
+		}); err == nil {
+			t.Fatalf("WriteEpisode accepted local-provider protocol with nil %s", key)
+		}
+		if _, err := WriteSummary(dir, "m", map[string]any{"name": "manvi"}, badEp, nil); err == nil {
+			t.Fatalf("WriteSummary accepted local-provider protocol with nil %s", key)
+		}
+	}
+
+	// Hosted and replay protocols legitimately leave local_* keys nil.
+	for _, prov := range []string{"anthropic", "replay"} {
+		hosted := buildProtocol(
+			context.Background(),
+			RunnerConfig{Timeout: time.Minute},
+			nil,
+			prov,
+			10,
+			true,
+			false,
+			ExternalSuiteProvenance{},
+			resolvedLocalEndpoint{},
+		)
+		if err := ValidateProtocol(hosted); err != nil {
+			t.Fatalf("ValidateProtocol(%s protocol with nil local_*): %v", prov, err)
+		}
+	}
+}
+
 func TestStrictToolDecodingRefusedForNonLocalProvider(t *testing.T) {
 	err := refuseUnappliedProtocolFlags(RunnerConfig{StrictToolDecoding: true}, "anthropic")
 	if err == nil {

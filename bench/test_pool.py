@@ -1462,6 +1462,27 @@ check("two null local_server_version values on LM Studio runs trigger protocol_d
 check("historical Ollama cells with matching env_ollama_version and absent local_server_version still pool",
       protocol_drift(PROTO, dict(PROTO)) == [],
       str(protocol_drift(PROTO, dict(PROTO))))
+_p_unattested_local = dict(PROTO, local_runtime=None, local_base_url=None,
+                           local_base_url_class=None, local_server_version=None,
+                           env_ollama_version=None)
+_drift_unattested = protocol_drift(_p_unattested_local, dict(_p_unattested_local))
+check("two local stamps with null local_runtime and local_server_version trigger drift on both",
+      "local_runtime" in _drift_unattested and "local_server_version" in _drift_unattested,
+      str(_drift_unattested))
+check("merge_conflicts refuses pooling two unattested local cells with null runtime and version",
+      merge_conflicts([
+          src("a", range(3), proto=_p_unattested_local),
+          src("b", range(3, 6), proto=dict(_p_unattested_local)),
+      ]) != [])
+_p_ollama_no_ver = dict(_p_unattested_local, local_runtime="ollama")
+check("two Ollama stamps lacking both local_server_version and env_ollama_version trigger drift",
+      protocol_drift(_p_ollama_no_ver, dict(_p_ollama_no_ver)) == ["local_server_version"],
+      str(protocol_drift(_p_ollama_no_ver, dict(_p_ollama_no_ver))))
+_p_hosted_null_local = dict(_p_unattested_local, env_api_provider="anthropic",
+                            env_api_endpoint="https://api.anthropic.com")
+check("hosted API stamps with null local_runtime and local_server_version pool cleanly",
+      protocol_drift(_p_hosted_null_local, dict(_p_hosted_null_local)) == [],
+      str(protocol_drift(_p_hosted_null_local, dict(_p_hosted_null_local))))
 _c_unv = merge_conflicts([
     src("a", range(3), proto=_p_vllm_a),
     src("b", range(3, 6), proto=_p_vllm_unv),

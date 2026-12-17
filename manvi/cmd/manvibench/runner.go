@@ -422,7 +422,7 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		releaseLease  func()
 		resolvedLocal resolvedLocalEndpoint
 	)
-	if hasInProcessManvi && cfg.ProviderOverride == nil && !useReplayDir && providerName == local.Name {
+	if cfg.ProviderOverride == nil && !useReplayDir && providerName == local.Name {
 		requestedRuntime, err := normalizeLocalRuntime(cfg.Runtime)
 		if err != nil {
 			return RunResult{}, err

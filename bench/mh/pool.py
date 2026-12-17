@@ -92,14 +92,18 @@ def _is_versioned_stamp(stamp):
     return isinstance(stamp, dict) and stamp.get("protocol_schema_version") is not None
 
 
-def _is_non_ollama_local(proto):
-    """True when proto describes a local run whose runtime is not Ollama."""
+def _requires_local_attestation(proto):
+    """True when proto is a local-provider stamp that must attest local_runtime
+    and local_server_version (not a hosted/API stamp and not a legacy Ollama
+    archive carrying env_ollama_version)."""
     if not isinstance(proto, dict):
         return False
     if proto.get("env_api_provider"):
         return False
     rt = str(proto.get("local_runtime") or "").strip().lower()
-    return bool(rt and rt != "ollama")
+    if rt and rt != "ollama":
+        return True
+    return not bool(str(proto.get("env_ollama_version") or "").strip())
 
 
 def protocol_drift(a, b):
@@ -132,16 +136,18 @@ def protocol_drift(a, b):
                 diff.append(k)
             elif bool(va) != bool(vb):
                 diff.append(k)
-        elif k == "local_server_version":
+        elif k in ("local_runtime", "local_server_version"):
             # "unversioned" is a distinct protocol value and never pools with a
-            # concrete version string (handled by va != vb). For non-Ollama
-            # local runs, two null/absent values are also drift because an
-            # unrecorded server version cannot certify two runs matched.
-            # Historical Ollama cells with env_ollama_version and hosted API
-            # cells remain poolable when local_server_version is absent on both.
+            # concrete version string (handled by va != vb). For local runs
+            # without legacy Ollama env_ollama_version, two null/empty values
+            # are also drift because an unrecorded runtime or server version
+            # cannot certify two runs matched. Historical Ollama cells with
+            # env_ollama_version and hosted API cells remain poolable.
             if va != vb:
                 diff.append(k)
-            elif va is None and (_is_non_ollama_local(a) or _is_non_ollama_local(b)):
+            elif not str(va or "").strip() and (
+                _requires_local_attestation(a) or _requires_local_attestation(b)
+            ):
                 diff.append(k)
         elif va != vb:
             diff.append(k)

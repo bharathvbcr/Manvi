@@ -237,7 +237,7 @@ from mh.runtime import (CellError, extension_guard, extension_reps,
 from run import seed_for_repeat
 
 ENV = {"node": "testhost", "gpu": None, "platform": "test/arm64",
-       "ollama_version": None}
+       "ollama_version": "0.6.1"}
 PROTO_A = protocol_block(max_steps=0, max_wall=1800, share_gpu=False,
                          num_ctx=32768, num_predict=4096, temperature=0.6,
                          think=True, env=ENV)

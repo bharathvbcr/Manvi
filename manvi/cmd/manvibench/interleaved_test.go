@@ -303,6 +303,7 @@ func TestUnavailableHarnessesSkippedAndRecorded(t *testing.T) {
 		AllowNetworkClone: true,
 		ResultsDir:        filepath.Join(tmp, "results"),
 		WorkDir:           filepath.Join(tmp, "work"),
+		Provider:          "anthropic",
 		Model:             "test-model",
 		ConfigName:        "h2h",
 		Tag:               "skip-unavail",

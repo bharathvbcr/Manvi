@@ -392,8 +392,8 @@ def protocol_of(ep):
 from .pool import (BOOL_PROTOCOL_KEYS,
                    PROTOCOL_KEYS as _PROTOCOL_KEYS,
                    PROVENANCE_KEYS,
-                   _is_non_ollama_local,
-                   _is_versioned_stamp)
+                   _is_versioned_stamp,
+                   _requires_local_attestation)
 
 _PROTOCOL_KEY_SET = frozenset(_PROTOCOL_KEYS)
 
@@ -445,11 +445,13 @@ def protocol_diff(a, b):
                 diff.append(k)
             elif bool(va) != bool(vb):
                 diff.append(k)
-        elif k == "local_server_version":
+        elif k in ("local_runtime", "local_server_version"):
             va, vb = a.get(k), b.get(k)
             if va != vb:
                 diff.append(k)
-            elif va is None and (_is_non_ollama_local(a) or _is_non_ollama_local(b)):
+            elif not str(va or "").strip() and (
+                _requires_local_attestation(a) or _requires_local_attestation(b)
+            ):
                 diff.append(k)
         elif a.get(k) != b.get(k):
             diff.append(k)
