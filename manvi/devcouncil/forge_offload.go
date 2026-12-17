@@ -25,6 +25,10 @@ const defaultForgeOffloadTimeout = 45 * time.Minute
 // leave an agent-authored command running unattended for days.
 const maxForgeOffloadTimeout = 4 * time.Hour
 
+// forgeOffloadGracefulStop gives forge-route a bounded window after SIGTERM to
+// invoke remote.Cancel over SSH before escalating to group SIGKILL.
+const forgeOffloadGracefulStop = 7 * time.Second
+
 // forgeRouteEnvAllowlist are non-secret configuration variables passed to
 // forge-route on top of sanitizedEnv. Operator credentials and API keys are
 // never forwarded.
@@ -198,11 +202,12 @@ func (r *Registry) tryForgeOffload(ctx context.Context, command string) (outText
 		}
 	}
 	res := runProc(ctx, procSpec{
-		argv:        []string{bin, "--no-local-fallback", "--dir", r.deps.Root, "--shell", command},
-		dir:         r.deps.Root,
-		env:         forgeRouteEnvWithPressure(r.deps.Root, snapPtr),
-		stdoutLimit: 1024 * 1024,
-		combined:    true,
+		argv:         []string{bin, "--no-local-fallback", "--dir", r.deps.Root, "--shell", command},
+		dir:          r.deps.Root,
+		env:          forgeRouteEnvWithPressure(r.deps.Root, snapPtr),
+		stdoutLimit:  1024 * 1024,
+		combined:     true,
+		gracefulStop: forgeOffloadGracefulStop,
 	})
 	if res.timedOut {
 		return string(res.stdout), 0, true, nil, true
