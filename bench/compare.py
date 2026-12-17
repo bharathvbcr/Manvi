@@ -881,15 +881,22 @@ def stats_report(runs, allow_drift=False, coverage_trials=5000,
         n_unserved = sum(1 for r in cell["rows"] if is_unserved_episode(r))
         usable = usable_rows(cell["rows"])
         n_cell_rows = len(cell["rows"])
-        # A row that says prompt_tokens: null recorded nothing; a total that
-        # counted it as 0 would publish a sum nobody measured. A row without
-        # the key predates the field and keeps counting as before.
+        # A row that says prompt_tokens/tool_calls/tool_errors: null recorded
+        # nothing; a total that counted it as 0 would publish a sum nobody
+        # measured. A row without the key predates the field and keeps counting
+        # as before.
         cell_prompt_tokens = (
             None if any("prompt_tokens" in r and r["prompt_tokens"] is None
                         for r in cell["rows"])
             else sum(r.get("prompt_tokens", 0) or 0 for r in cell["rows"]))
-        cell_tool_calls = sum(r.get("tool_calls", 0) or 0 for r in cell["rows"])
-        cell_tool_errors = sum(r.get("tool_errors", 0) or 0 for r in cell["rows"])
+        cell_tool_calls = (
+            None if any("tool_calls" in r and r["tool_calls"] is None
+                        for r in cell["rows"])
+            else sum(r.get("tool_calls", 0) or 0 for r in cell["rows"]))
+        cell_tool_errors = (
+            None if any("tool_errors" in r and r["tool_errors"] is None
+                        for r in cell["rows"])
+            else sum(r.get("tool_errors", 0) or 0 for r in cell["rows"]))
         cell_infra_errors = sum(r.get("infra_errors", 0) or 0 for r in cell["rows"])
         cell_tc_tel = aggregate_tool_call_telemetry(cell["rows"])
         cell_tc_rates = tool_call_rates(cell_tool_calls, cell_tc_tel)
@@ -904,8 +911,12 @@ def stats_report(runs, allow_drift=False, coverage_trials=5000,
             "tool_calls": cell_tool_calls,
             "tool_errors": cell_tool_errors,
             "infra_errors": cell_infra_errors,
-            "tool_error_rate_per_episode": (cell_tool_errors / n_cell_rows) if n_cell_rows else None,
-            "tool_error_rate_per_call": (cell_tool_errors / cell_tool_calls) if cell_tool_calls else None,
+            "tool_error_rate_per_episode": (
+                (cell_tool_errors / n_cell_rows)
+                if (n_cell_rows and cell_tool_errors is not None) else None),
+            "tool_error_rate_per_call": (
+                (cell_tool_errors / cell_tool_calls)
+                if (cell_tool_errors is not None and cell_tool_calls) else None),
             "tool_call_telemetry": cell_tc_tel,
             "malformed_rate_per_call": cell_tc_rates["malformed_rate_per_call"],
             "fallback_rate_per_call": cell_tc_rates["fallback_rate_per_call"],
@@ -2257,8 +2268,12 @@ def main():
                 v = tel.get(key, 0)
             else:
                 v = r.get(key)
-                if v is None and key in ("prompt_tokens", "tool_errors"):
-                    v = sum(row.get(key, 0) or 0 for row in r.get("rows", []))
+                if key not in r and key in ("prompt_tokens", "tool_errors"):
+                    rows_list = r.get("rows", [])
+                    if any(key in row and row[key] is None for row in rows_list):
+                        v = None
+                    else:
+                        v = sum(row.get(key, 0) or 0 for row in rows_list)
             line += f"{(fmt.format(v) if isinstance(v, (int, float)) else 'n/a'):<{w}}"
         print(line)
     print()
