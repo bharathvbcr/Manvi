@@ -2598,13 +2598,22 @@ func (l *Loop) allows(name string) bool {
 // notOfferedText is what the model is told about a call it was not allowed to
 // make. A tool that is registered but inactive gets the registry's own hint to
 // activate it, but only when the activation tool was itself offered in this step
-// and activating it would put it in the request (a read-only or core-only loop
-// filters on more than activity, so there the hint could promise what activation
-// cannot deliver); otherwise the hint would point at something the model cannot
-// call.
+// and activating it would put it in the request (a core-only loop filters on
+// more than activity, and a read-only loop only offers ReadOnly tools, so
+// inactive writable tools must not receive an activation hint); otherwise the
+// hint would point at something the model cannot call.
 func (l *Loop) notOfferedText(name string) string {
-	if _, canActivate := l.offered[tools.ActivateToolName]; canActivate && !l.cfg.ReadOnly && !l.cfg.CoreToolsOnly && l.tools != nil {
-		if note, ok := l.tools.InactiveNote(name); ok {
+	if _, canActivate := l.offered[tools.ActivateToolName]; canActivate && !l.coreToolsOnly() && l.tools != nil {
+		var (
+			note string
+			ok   bool
+		)
+		if l.cfg.ReadOnly {
+			note, ok = l.tools.InactiveReadOnlyNote(name)
+		} else {
+			note, ok = l.tools.InactiveNote(name)
+		}
+		if ok {
 			return note
 		}
 	}
