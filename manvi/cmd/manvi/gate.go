@@ -31,13 +31,22 @@ import (
 // here while the write it was predicting was judged there — a prediction from a
 // gate that is not the one deciding is not a prediction.
 func buildGate(reg *flags.Registry) (*gate.Gate, *repomap.Map, error) {
-	root := projectRoot()
+	return buildGateFor(reg, projectRoot())
+}
+
+// buildGateFor composes the gate anchored at root (defaulting to projectRoot()
+// when root is empty), loading its code graph and grant ledger from root's
+// state directory.
+func buildGateFor(reg *flags.Registry, root string) (*gate.Gate, *repomap.Map, error) {
+	if root == "" {
+		root = projectRoot()
+	}
 	// One repo-navigation service, three consumers: the gate's neighbour rule,
 	// the navigation tools, and graph_context's report of a file's
 	// neighbourhood. They read the same map so they cannot disagree about what
 	// is in scope. It is returned as well as installed because Deps wants the
 	// concrete map and the gate holds it behind an interface.
-	m, err := loadGraph(graphArtifactPath())
+	m, err := loadGraph(graphArtifactPathFor(root))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -57,7 +66,7 @@ func buildGate(reg *flags.Registry) (*gate.Gate, *repomap.Map, error) {
 	}
 	// The gate's Matcher stays nil: fnmatch decides every pattern question
 	// (DevCouncil's docs/gusset-candidates.md).
-	if err := loadGrants(g); err != nil {
+	if err := loadGrantsFor(g, root); err != nil {
 		return nil, nil, err
 	}
 	// Every ledger mutation becomes durable, whoever made it: an issue, a
@@ -66,7 +75,7 @@ func buildGate(reg *flags.Registry) (*gate.Gate, *repomap.Map, error) {
 	// saving on issue alone let a restart bring back a spent grant and undo a
 	// revoke.
 	g.OnChange = func(grants.Change) {
-		if err := saveGrants(g); err != nil {
+		if err := saveGrantsFor(g, root); err != nil {
 			fmt.Fprintf(os.Stderr, "manvi: the grant ledger could not be written: %v\n", err)
 		}
 	}
@@ -273,7 +282,12 @@ func demoTask(id string) *dc.Task {
 // --- grant persistence ---
 
 func loadGrants(g *gate.Gate) error {
-	data, err := os.ReadFile(grantLedgerPath())
+	return loadGrantsFor(g, projectRoot())
+}
+
+func loadGrantsFor(g *gate.Gate, root string) error {
+	ledgerPath := grantLedgerPathFor(root)
+	data, err := os.ReadFile(ledgerPath)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -282,7 +296,7 @@ func loadGrants(g *gate.Gate) error {
 	}
 	var saved []grants.Grant
 	if err := json.Unmarshal(data, &saved); err != nil {
-		return fmt.Errorf("grant ledger %s is unreadable: %w", grantLedgerPath(), err)
+		return fmt.Errorf("grant ledger %s is unreadable: %w", ledgerPath, err)
 	}
 	// Refused entries are shown rather than fatal: one hand-edited record must
 	// not take every command down, but it is also never loaded quietly.
@@ -298,6 +312,10 @@ func loadGrants(g *gate.Gate) error {
 var ledgerWrite sync.Mutex
 
 func saveGrants(g *gate.Gate) error {
+	return saveGrantsFor(g, projectRoot())
+}
+
+func saveGrantsFor(g *gate.Gate, root string) error {
 	ledgerWrite.Lock()
 	defer ledgerWrite.Unlock()
 	data, err := json.MarshalIndent(g.Ledger.All(), "", "  ")
@@ -306,5 +324,5 @@ func saveGrants(g *gate.Gate) error {
 	}
 	// Renamed into place rather than truncated and rewritten: a crash mid-write
 	// must leave the previous ledger, not half of one that loadGrants refuses.
-	return safefile.WriteAtomic(grantLedgerPath(), append(data, '\n'), 0o644)
+	return safefile.WriteAtomic(grantLedgerPathFor(root), append(data, '\n'), 0o644)
 }

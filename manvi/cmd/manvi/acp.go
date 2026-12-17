@@ -4,20 +4,24 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
+	"github.com/bharathvbcr/Manvi/manvi/harness"
 	"github.com/bharathvbcr/Manvi/manvi/internal/clidocs"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/session"
@@ -28,6 +32,10 @@ import (
 const acpProtocolVersion = 1
 
 const maxACPLineBytes = 4 * 1024 * 1024
+
+// maxACPPromptBytes caps the total assembled prompt size (text + embedded
+// context) accepted by session/prompt, matching manvi run's 1 MiB prompt cap.
+const maxACPPromptBytes = 1 << 20
 
 var acpUsage = "manvi acp — serve Manvi over the Open Agent Client Protocol (ACP v1)\n\n" +
 	"Usage:\n" +
@@ -155,9 +163,22 @@ type acpNewSessionParams struct {
 	CWD string `json:"cwd"`
 }
 
+type acpEmbeddedResource struct {
+	URI      string `json:"uri"`
+	MIMEType string `json:"mimeType,omitempty"`
+	Text     string `json:"text,omitempty"`
+	Blob     string `json:"blob,omitempty"`
+}
+
 type acpContentBlock struct {
-	Type string `json:"type"`
-	Text string `json:"text,omitempty"`
+	Type        string               `json:"type"`
+	Text        string               `json:"text,omitempty"`
+	Resource    *acpEmbeddedResource `json:"resource,omitempty"`
+	URI         string               `json:"uri,omitempty"`
+	Name        string               `json:"name,omitempty"`
+	Title       string               `json:"title,omitempty"`
+	Description string               `json:"description,omitempty"`
+	MIMEType    string               `json:"mimeType,omitempty"`
 }
 
 type acpPromptParams struct {
@@ -184,6 +205,7 @@ type acpTurnRunner func(ctx context.Context, sess *acpSession, prompt string, si
 type acpSession struct {
 	id   string
 	cwd  string
+	root string
 	log  *session.Log
 	turn turnState
 
@@ -357,6 +379,36 @@ func (s *acpServer) handleInitialize(id json.RawMessage, raw json.RawMessage) {
 	})
 }
 
+func validateACPCWD(raw string) (string, error) {
+	abs, err := filepath.Abs(raw)
+	if err != nil {
+		return "", fmt.Errorf("invalid cwd %q: %w", raw, err)
+	}
+	info, err := os.Stat(abs)
+	if err != nil {
+		return "", fmt.Errorf("invalid cwd %q: %w", raw, err)
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("invalid cwd %q: not a directory", raw)
+	}
+	f, err := os.Open(abs)
+	if err != nil {
+		return "", fmt.Errorf("inaccessible cwd %q: %w", raw, err)
+	}
+	_ = f.Close()
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		abs = resolved
+	}
+	return filepath.Clean(abs), nil
+}
+
+func resolveACPSessionRoot(cwd string, explicit bool) string {
+	if explicit {
+		return findProjectRootFrom(cwd)
+	}
+	return findProjectRoot(cwd)
+}
+
 func (s *acpServer) handleSessionNew(id json.RawMessage, raw json.RawMessage) {
 	var params acpNewSessionParams
 	if len(raw) > 0 {
@@ -365,9 +417,25 @@ func (s *acpServer) handleSessionNew(id json.RawMessage, raw json.RawMessage) {
 			return
 		}
 	}
-	cwd := strings.TrimSpace(params.CWD)
-	if cwd == "" {
-		cwd, _ = os.Getwd()
+	rawCWD := strings.TrimSpace(params.CWD)
+	explicitCWD := rawCWD != ""
+	if !explicitCWD {
+		wd, err := os.Getwd()
+		if err != nil {
+			_ = s.sendError(id, -32602, "failed to resolve working directory: "+err.Error())
+			return
+		}
+		rawCWD = wd
+	}
+	cwd, err := validateACPCWD(rawCWD)
+	if err != nil {
+		_ = s.sendError(id, -32602, err.Error())
+		return
+	}
+	root := resolveACPSessionRoot(cwd, explicitCWD)
+	if err := verifyStateDirFor(root); err != nil {
+		_ = s.sendError(id, -32602, "unsafe state directory for session cwd: "+err.Error())
+		return
 	}
 	sessID, err := session.NewID()
 	if err != nil {
@@ -375,9 +443,10 @@ func (s *acpServer) handleSessionNew(id json.RawMessage, raw json.RawMessage) {
 		return
 	}
 	sess := &acpSession{
-		id:  sessID,
-		cwd: cwd,
-		log: newSessionLog(),
+		id:   sessID,
+		cwd:  cwd,
+		root: root,
+		log:  newSessionLog(),
 	}
 	s.mu.Lock()
 	s.sessions[sessID] = sess
@@ -420,15 +489,9 @@ func (s *acpServer) handleSessionPrompt(parentCtx context.Context, id json.RawMe
 		return
 	}
 
-	var parts []string
-	for _, block := range params.Prompt {
-		if block.Type == "text" && block.Text != "" {
-			parts = append(parts, block.Text)
-		}
-	}
-	promptText := strings.TrimSpace(strings.Join(parts, "\n"))
-	if promptText == "" {
-		_ = s.sendError(id, -32602, "session/prompt requires at least one non-empty text block")
+	promptText, err := buildACPPromptText(params.Prompt, maxACPPromptBytes)
+	if err != nil {
+		_ = s.sendError(id, -32602, err.Error())
 		return
 	}
 
@@ -849,7 +912,18 @@ func (s *acpServer) executeTurn(ctx context.Context, sess *acpSession, promptTex
 	if s.opts.model != "" {
 		_ = os.Setenv("MANVI_MODEL", s.opts.model)
 	}
-	native, pipeline, err := agentTools(s.reg, approver, sess.id)
+	root := sess.root
+	if root == "" {
+		if sess.cwd != "" {
+			root = resolveACPSessionRoot(sess.cwd, true)
+		} else {
+			root = projectRoot()
+		}
+	}
+	if err := verifyStateDirFor(root); err != nil {
+		return acpTurnResult{}, err
+	}
+	native, pipeline, err := agentTools(s.reg, approver, sess.id, root)
 	if err != nil {
 		return acpTurnResult{}, err
 	}
@@ -910,10 +984,7 @@ func (s *acpServer) executeTurn(ctx context.Context, sess *acpSession, promptTex
 
 	loop, err := newTurnLoop(turnFace{
 		maxSteps: maxSteps,
-		check: &sensor{
-			native: native, log: sess.log, flags: s.reg,
-			command: operatorVerifyCommand(),
-		},
+		check:    buildACPSensor(native, sess.log, s.reg, spec.PostTurn),
 	}, turnDeps{
 		provider: env.provider, models: env.models, model: env.model,
 		effort: env.effort, effortCeiling: env.effortCeiling,
@@ -940,10 +1011,244 @@ func (s *acpServer) executeTurn(ctx context.Context, sess *acpSession, promptTex
 	total := own
 	total.Add(meter.Total())
 
+	return finishACPTurn(outcome, maxSteps, sink, buildACPTurnUsage(env.provider.Name(), env.model, total))
+}
+
+func buildACPSensor(native pathVerifier, log *session.Log, reg *flags.Registry, postTurn *harness.PostTurnPolicy) *sensor {
+	return &sensor{
+		native:  native,
+		log:     log,
+		flags:   reg,
+		policy:  postTurnPolicyFromSpec(postTurn, reg),
+		command: operatorVerifyCommand(),
+	}
+}
+
+func finishACPTurn(outcome agent.Outcome, maxSteps int, sink ui.Sink, usage map[string]any) (acpTurnResult, error) {
+	if sink != nil {
+		for _, n := range outcomeNotices(outcome, maxSteps) {
+			sink.Emit(ui.Event{
+				Kind:     ui.KindNotice,
+				At:       time.Now().UTC(),
+				Text:     n.Text,
+				Degraded: n.Degraded,
+			})
+		}
+	}
+	stopReason, err := acpTurnOutcome(outcome)
+	if err != nil {
+		return acpTurnResult{}, err
+	}
 	return acpTurnResult{
-		StopReason: acpStopReason(outcome),
-		Usage:      buildACPTurnUsage(env.provider.Name(), env.model, total),
+		StopReason: stopReason,
+		Usage:      usage,
 	}, nil
+}
+
+func acpTurnOutcome(outcome agent.Outcome) (string, error) {
+	status := outcomeStatus(outcome)
+	if status == nil {
+		return "end_turn", nil
+	}
+	switch {
+	case outcome.FinalTruncated:
+		return "max_tokens", nil
+	case outcome.TruncatedBySteps:
+		return "max_turn_requests", nil
+	case outcome.MalformedExhausted:
+		return "", status
+	case outcome.FinalEmpty:
+		return "", status
+	case outcome.StopReason == llm.StopRefusal:
+		return "refusal", nil
+	default:
+		return "", status
+	}
+}
+
+func buildACPPromptText(blocks []acpContentBlock, maxBytes int) (string, error) {
+	if maxBytes <= 0 {
+		maxBytes = maxACPPromptBytes
+	}
+	var parts []string
+	totalBytes := 0
+	addPart := func(part string) error {
+		if part == "" {
+			return nil
+		}
+		sep := 0
+		if len(parts) > 0 {
+			sep = 1 // "\n"
+		}
+		if totalBytes+sep+len(part) > maxBytes {
+			return fmt.Errorf("session/prompt exceeds maximum prompt size of %d bytes", maxBytes)
+		}
+		parts = append(parts, part)
+		totalBytes += sep + len(part)
+		return nil
+	}
+
+	for i, block := range blocks {
+		switch block.Type {
+		case "text":
+			if err := validateACPText(block.Text, "text block"); err != nil {
+				return "", fmt.Errorf("prompt[%d]: %w", i, err)
+			}
+			if block.Text == "" {
+				continue
+			}
+			if err := addPart(block.Text); err != nil {
+				return "", err
+			}
+		case "resource":
+			formatted, err := formatACPEmbeddedResource(block.Resource, maxBytes-totalBytes)
+			if err != nil {
+				return "", fmt.Errorf("prompt[%d]: %w", i, err)
+			}
+			if err := addPart(formatted); err != nil {
+				return "", err
+			}
+		case "resource_link":
+			formatted, err := formatACPResourceLink(block)
+			if err != nil {
+				return "", fmt.Errorf("prompt[%d]: %w", i, err)
+			}
+			if err := addPart(formatted); err != nil {
+				return "", err
+			}
+		default:
+			return "", fmt.Errorf("prompt[%d]: unsupported content block type %q", i, block.Type)
+		}
+	}
+
+	promptText := strings.TrimSpace(strings.Join(parts, "\n"))
+	if promptText == "" {
+		return "", errors.New("session/prompt requires at least one non-empty prompt block")
+	}
+	if len(promptText) > maxBytes {
+		return "", fmt.Errorf("session/prompt exceeds maximum prompt size of %d bytes", maxBytes)
+	}
+	return promptText, nil
+}
+
+func validateACPText(s, label string) error {
+	if !utf8.ValidString(s) {
+		return fmt.Errorf("%s contains invalid UTF-8", label)
+	}
+	if strings.ContainsRune(s, 0) {
+		return fmt.Errorf("%s contains NUL bytes (binary content is not supported)", label)
+	}
+	return nil
+}
+
+func formatACPEmbeddedResource(res *acpEmbeddedResource, remaining int) (string, error) {
+	if res == nil {
+		return "", errors.New("resource block is missing resource payload")
+	}
+	uri := strings.TrimSpace(res.URI)
+	mimeType := strings.TrimSpace(res.MIMEType)
+	if err := validateACPText(uri, "resource uri"); err != nil {
+		return "", err
+	}
+	if err := validateACPText(mimeType, "resource mimeType"); err != nil {
+		return "", err
+	}
+	if res.Text != "" && res.Blob != "" {
+		return "", errors.New("resource block must not set both text and blob")
+	}
+
+	var body string
+	if res.Blob != "" {
+		if remaining < 0 || base64.StdEncoding.DecodedLen(len(res.Blob)) > remaining+2 {
+			return "", fmt.Errorf("resource blob exceeds maximum prompt size of %d bytes", maxACPPromptBytes)
+		}
+		decoded, err := base64.StdEncoding.DecodeString(res.Blob)
+		if err != nil {
+			return "", fmt.Errorf("resource blob is not valid base64: %w", err)
+		}
+		if !utf8.Valid(decoded) || bytes.IndexByte(decoded, 0) >= 0 {
+			return "", errors.New("binary or non-UTF-8 resource blob is not supported")
+		}
+		body = string(decoded)
+	} else {
+		if err := validateACPText(res.Text, "resource text"); err != nil {
+			return "", err
+		}
+		body = res.Text
+	}
+
+	if uri == "" && strings.TrimSpace(body) == "" {
+		return "", errors.New("resource block must include uri or text content")
+	}
+
+	var header strings.Builder
+	header.WriteString("[Embedded Resource")
+	if uri != "" {
+		header.WriteString(": ")
+		header.WriteString(uri)
+	}
+	if mimeType != "" {
+		header.WriteString(" (")
+		header.WriteString(mimeType)
+		header.WriteString(")")
+	}
+	header.WriteString("]")
+	if body == "" {
+		return header.String(), nil
+	}
+	return header.String() + "\n" + body + "\n[/Embedded Resource]", nil
+}
+
+func formatACPResourceLink(block acpContentBlock) (string, error) {
+	uri := strings.TrimSpace(block.URI)
+	if uri == "" {
+		return "", errors.New("resource_link block requires a non-empty uri")
+	}
+	name := strings.TrimSpace(block.Title)
+	if name == "" {
+		name = strings.TrimSpace(block.Name)
+	}
+	mimeType := strings.TrimSpace(block.MIMEType)
+	desc := strings.TrimSpace(block.Description)
+	for _, field := range []struct {
+		val   string
+		label string
+	}{
+		{uri, "resource_link uri"},
+		{name, "resource_link name"},
+		{mimeType, "resource_link mimeType"},
+		{desc, "resource_link description"},
+	} {
+		if err := validateACPText(field.val, field.label); err != nil {
+			return "", err
+		}
+	}
+
+	var b strings.Builder
+	b.WriteString("[Resource Link: ")
+	if name != "" {
+		b.WriteString(name)
+		b.WriteString(" (")
+		b.WriteString(uri)
+		if mimeType != "" {
+			b.WriteString(", ")
+			b.WriteString(mimeType)
+		}
+		b.WriteString(")")
+	} else {
+		b.WriteString(uri)
+		if mimeType != "" {
+			b.WriteString(" (")
+			b.WriteString(mimeType)
+			b.WriteString(")")
+		}
+	}
+	b.WriteString("]")
+	if desc != "" {
+		b.WriteString(" — ")
+		b.WriteString(desc)
+	}
+	return b.String(), nil
 }
 
 func buildACPTurnUsage(provider, model string, total devcouncil.SubAgentUsage) map[string]any {
@@ -957,19 +1262,6 @@ func buildACPTurnUsage(provider, model string, total devcouncil.SubAgentUsage) m
 		"unpricedSteps":      total.UnpricedSteps,
 		"model":              model,
 		"provider":           provider,
-	}
-}
-
-func acpStopReason(outcome agent.Outcome) string {
-	switch {
-	case outcome.FinalTruncated:
-		return "max_tokens"
-	case outcome.TruncatedBySteps:
-		return "max_turn_requests"
-	case outcome.StopReason == llm.StopRefusal:
-		return "refusal"
-	default:
-		return "end_turn"
 	}
 }
 

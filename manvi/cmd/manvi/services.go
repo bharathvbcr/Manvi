@@ -167,7 +167,7 @@ func bootHarnessCore(reg *flags.Registry, root string) (*harnessCore, error) {
 			name:     "artifacts",
 			provides: []string{svcArtifacts},
 			apply: func(cx *plugin.Ctx) (plugin.Dispose, error) {
-				store, err := newArtifactStore()
+				store, err := newArtifactStoreFor(root)
 				if err != nil {
 					store = nil
 				}

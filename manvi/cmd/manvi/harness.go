@@ -39,7 +39,7 @@ func nativeTools(reg *flags.Registry) (*devcouncil.Registry, *tools.Registry, er
 // degraded mode: with nothing attached, a soft block is refused exactly as it
 // was before this parameter existed.
 func nativeToolsWith(reg *flags.Registry, approver ui.Approver) (*devcouncil.Registry, *tools.Registry, error) {
-	return buildNativeTools(reg, approver, nil)
+	return buildNativeTools(reg, approver, nil, projectRoot())
 }
 
 // agentTools builds the surface a model-driven session holds: nativeToolsWith's,
@@ -57,18 +57,27 @@ func nativeToolsWith(reg *flags.Registry, approver ui.Approver) (*devcouncil.Reg
 // fits the work binding's alphabet and length; otherwise the Registry mints one.
 //
 // SECURITY IMPACT: see docs/WORKBENCH.md, "Owner decisions of 2026-11-07".
-func agentTools(reg *flags.Registry, approver ui.Approver, sessionID string) (*devcouncil.Registry, *tools.Registry, error) {
-	return buildNativeTools(reg, approver, devcouncil.WorkBindingFor(sessionID))
+func agentTools(reg *flags.Registry, approver ui.Approver, sessionID string, roots ...string) (*devcouncil.Registry, *tools.Registry, error) {
+	root := ""
+	if len(roots) > 0 {
+		root = strings.TrimSpace(roots[0])
+	}
+	if root == "" {
+		root = projectRoot()
+	}
+	return buildNativeTools(reg, approver, devcouncil.WorkBindingFor(sessionID), root)
 }
 
 // buildNativeTools is the one constructor behind both. work is nil for every
 // surface that is not a model-driven session.
-func buildNativeTools(reg *flags.Registry, approver ui.Approver, work *devcouncil.WorkBinding) (*devcouncil.Registry, *tools.Registry, error) {
-	g, subsystems, err := buildGate(reg)
+func buildNativeTools(reg *flags.Registry, approver ui.Approver, work *devcouncil.WorkBinding, root string) (*devcouncil.Registry, *tools.Registry, error) {
+	if root == "" {
+		root = projectRoot()
+	}
+	g, subsystems, err := buildGateFor(reg, root)
 	if err != nil {
 		return nil, nil, err
 	}
-	root := projectRoot()
 
 	core, err := bootHarnessCore(reg, root)
 	if err != nil {
@@ -95,7 +104,7 @@ func buildNativeTools(reg *flags.Registry, approver ui.Approver, work *devcounci
 		PressureSnapshot: func() (devcouncil.PressureSnapshot, bool) {
 			return serve.PressureSnapshotFromHostState("", time.Now())
 		},
-		Store:          storeClient(),
+		Store:          storeClientFor(root),
 		Gate:           g,
 		Root:           root,
 		LeaseTTL:       15 * time.Minute,
