@@ -61,9 +61,9 @@ func parseACPArgs(args []string) (acpOptions, bool, error) {
 	if fs.NArg() > 0 {
 		return acpOptions{}, false, fmt.Errorf("manvi acp: unexpected arguments %q\n\n%s", strings.Join(fs.Args(), " "), acpUsage)
 	}
-	chosenMode := strings.TrimSpace(*mode)
-	if chosenMode == "" {
-		chosenMode = strings.TrimSpace(*permMode)
+	chosenMode, err := resolvePermissionModeFlags(*permMode, *mode)
+	if err != nil {
+		return acpOptions{}, false, fmt.Errorf("manvi acp: %w\n\n%s", err, acpUsage)
 	}
 	return acpOptions{
 		stdio: *stdio,
@@ -83,6 +83,9 @@ func acpCommand(in io.Reader, out, notes io.Writer, reg *flags.Registry, args []
 	}
 	if !opts.stdio {
 		return errors.New("manvi acp: only --stdio transport is supported")
+	}
+	if err := applyPermissionMode(reg, opts.mode); err != nil {
+		return fmt.Errorf("manvi acp: %w", err)
 	}
 	srv := newACPServer(in, out, notes, reg, opts)
 	return srv.Serve(context.Background()) //nolint:gocritic // CLI entry point originates the ACP server root context
@@ -715,6 +718,14 @@ func (a *acpApprover) Approve(ctx context.Context, req ui.Request) (ui.Decision,
 			Reason: "blocked by hard rule",
 		}, nil
 	}
+	// Plan mode is strictly read-only: deny mutating approval requests without
+	// asking the ACP client, while still allowing clarifying questions.
+	if a.server != nil && isPlanPermissionMode(a.server.opts.mode) && !req.IsQuestion() {
+		return ui.Decision{
+			Allow:  false,
+			Reason: "denied in plan mode (read-only)",
+		}, nil
+	}
 
 	rpcID := a.server.nextReqID.Add(1)
 	idKey := fmt.Sprintf("%d", rpcID)
@@ -846,12 +857,19 @@ func parseACPPermissionAllowed(raw json.RawMessage) bool {
 // --- Real Manvi turn execution ---
 
 func (s *acpServer) executeTurn(ctx context.Context, sess *acpSession, promptText string, sink ui.Sink, approver ui.Approver) (acpTurnResult, error) {
+	if err := applyPermissionMode(s.reg, s.opts.mode); err != nil {
+		return acpTurnResult{}, err
+	}
 	if s.opts.model != "" {
 		_ = os.Setenv("MANVI_MODEL", s.opts.model)
 	}
 	native, pipeline, err := agentTools(s.reg, approver, sess.id)
 	if err != nil {
 		return acpTurnResult{}, err
+	}
+	planMode := isPlanPermissionMode(s.opts.mode)
+	if planMode {
+		pipeline = readOnlyTools(pipeline)
 	}
 	env, err := buildRunEnv(ctx, s.notes, s.reg, pipeline)
 	if err != nil {
@@ -910,6 +928,7 @@ func (s *acpServer) executeTurn(ctx context.Context, sess *acpSession, promptTex
 
 	loop, err := newTurnLoop(turnFace{
 		maxSteps: maxSteps,
+		readOnly: planMode,
 		check: &sensor{
 			native: native, log: sess.log, flags: s.reg,
 			command: operatorVerifyCommand(),
