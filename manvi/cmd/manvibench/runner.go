@@ -957,6 +957,7 @@ func runOneEpisodeWithDriver(
 		ToolCallTelemetry:   driverOut.Manvi.ToolCalls,
 		DevMapMode:          devmapCfg.Mode,
 		DevMapInvocations:   driverOut.DevMapInvocations,
+		StarvedServing:      driverOut.StarvedServing,
 		Errors:              errSamples,
 		Manvi:               driverOut.Manvi,
 	}

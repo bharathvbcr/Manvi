@@ -125,6 +125,10 @@ type DriverOutcome struct {
 	Transcript *episodeTranscript
 	// DevMapInvocations counts the in-process agent's DevMap tool calls.
 	DevMapInvocations int
+	// StarvedServing is set ONLY by drivers that directly observe a first-turn
+	// local model-server timeout with zero generated output. External harness
+	// drivers leave this false so subprocess timeouts are always scored as failures.
+	StarvedServing bool
 }
 
 // HarnessDriver executes one task episode inside an isolated sandbox and
@@ -418,23 +422,44 @@ func (d *ManviInProcessDriver) RunEpisode(ctx context.Context, req EpisodeReques
 		modelName = env.Model
 	}
 
+	starvedServing := env.Provider != nil &&
+		env.Provider.Name() == "local" &&
+		outcome.Steps <= 1 &&
+		outcome.Usage.OutputTokens == 0 &&
+		isServingTimeoutErr(epCtx, loopErr)
+
 	return DriverOutcome{
-		WallS:        wallS,
-		ExitCode:     exitCode,
-		Finished:     finished,
-		StopReason:   stopReason,
-		Steps:        outcome.Steps,
-		ToolCalls:    outcome.ToolCalls,
-		PromptTokens: outcome.Usage.InputTokens,
-		OutputTokens: outcome.Usage.OutputTokens,
-		ToolErrors:   toolErrors,
-		Errors:       errSamples,
-		Model:        modelName,
-		Manvi:        tel,
-		Transcript:   &episodeTranscript{log: log, usage: outcome.Usage, scrub: env.Scrubber.Clean},
+		WallS:          wallS,
+		ExitCode:       exitCode,
+		Finished:       finished,
+		StopReason:     stopReason,
+		Steps:          outcome.Steps,
+		ToolCalls:      outcome.ToolCalls,
+		PromptTokens:   outcome.Usage.InputTokens,
+		OutputTokens:   outcome.Usage.OutputTokens,
+		ToolErrors:     toolErrors,
+		Errors:         errSamples,
+		Model:          modelName,
+		Manvi:          tel,
+		Transcript:     &episodeTranscript{log: log, usage: outcome.Usage, scrub: env.Scrubber.Clean},
+		StarvedServing: starvedServing,
 
 		DevMapInvocations: CountDevMapInvocations(log),
 	}, nil
+}
+
+// isServingTimeoutErr reports whether a model loop failure was caused by a
+// request or episode timeout (as opposed to cancellation, HTTP 5xx, or other
+// errors).
+func isServingTimeoutErr(epCtx context.Context, err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || (epCtx != nil && errors.Is(epCtx.Err(), context.DeadlineExceeded)) {
+		return true
+	}
+	var netErr interface{ Timeout() bool }
+	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
 // ManviCLIDriver executes the `manvi run --json` CLI binary in a subprocess for

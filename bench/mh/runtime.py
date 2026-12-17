@@ -8,6 +8,7 @@ still refused.
 """
 import ipaddress
 import json
+import math
 import os
 import platform
 import re
@@ -851,13 +852,32 @@ def resume_conflicts(outdir, task_names, reps, protocol, force=False):
     return conflicts, unattributed
 
 
+def _strict_int(val):
+    """Return int(val) for non-null finite numeric values (excluding bool), else None."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float) and math.isfinite(val):
+        return int(val)
+    return None
+
+
 def _died_on_first_turn(row):
-    """Episode produced nothing and never got past its first turn."""
+    """Episode produced measured zero output and never got past its first turn.
+
+    Requires non-null measured telemetry (`output_tokens` and `steps` present
+    and numeric). Unrecorded (`None`/missing) telemetry is never coerced to 0.
+    """
     if not isinstance(row, dict):
         return False
-    if int(row.get("output_tokens") or 0) > 0:
+    out_tok = _strict_int(row.get("output_tokens"))
+    steps = _strict_int(row.get("steps"))
+    if out_tok is None or steps is None:
         return False
-    if int(row.get("steps") or 0) > 1:
+    if out_tok > 0:
+        return False
+    if steps > 1:
         return False
     return True
 
@@ -865,9 +885,11 @@ def _died_on_first_turn(row):
 def is_starved_episode(row):
     """True when the GPU never served the model: a first-turn TIMEOUT.
 
-    The Qwen+Ornith share-gpu failure mode is: first /api/chat times out,
-    steps=1, output_tokens=0, stop_reason error:ModelError. That is not a
-    harness ablation. Treating it as a real fail contaminates the cell.
+    Honors an explicit `starved_serving` boolean emitted by the runner first
+    (without parsing free-text error strings). When `starved_serving` is absent
+    (historical episode archives), falls back to a strict non-null measured-zero
+    first-turn timeout check so unrecorded `null` telemetry from external
+    harnesses is never dropped.
 
     Deliberately NARROW. This predicate alone decides what leaves a reported
     denominator (mh.stats.usable_rows), so it must catch only the case where
@@ -881,6 +903,11 @@ def is_starved_episode(row):
     should_rerun_episode: this predicate plus account refusals, and nothing
     else, because re-drawing a scored failure biases the cell upward.
     """
+    if not isinstance(row, dict):
+        return False
+    explicit = row.get("starved_serving")
+    if isinstance(explicit, bool):
+        return explicit
     if not _died_on_first_turn(row):
         return False
     stop = str(row.get("stop_reason") or "")
