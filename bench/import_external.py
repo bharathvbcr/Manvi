@@ -406,6 +406,7 @@ def import_terminal_bench_run(
     protocol.update({
         "protocol_schema_version": PROTOCOL_SCHEMA_VERSION,
         "strict_tool_decoding": False,
+        "provider_credentials_forwarded": False,
         "external_suite": suite,
         "external_suite_version": resolved_suite_version,
         "external_split_id": resolved_split,

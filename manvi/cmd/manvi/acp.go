@@ -391,7 +391,7 @@ func validateACPCWD(raw string) (string, error) {
 	if !info.IsDir() {
 		return "", fmt.Errorf("invalid cwd %q: not a directory", raw)
 	}
-	f, err := os.Open(abs)
+	f, err := os.Open(abs) // #nosec G304 -- validateACPCWD checks readability of caller-supplied session cwd
 	if err != nil {
 		return "", fmt.Errorf("inaccessible cwd %q: %w", raw, err)
 	}

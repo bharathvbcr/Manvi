@@ -607,7 +607,7 @@ func TestACPSessionNewValidatesCWDAndStateDir(t *testing.T) {
 		if err := os.Chmod(noAccess, 0o000); err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { _ = os.Chmod(noAccess, 0o750) })
+		t.Cleanup(func() { _ = os.Chmod(noAccess, 0o750) }) // #nosec G302 -- restoring directory permissions for TempDir cleanup
 		cases = append(cases, struct {
 			name string
 			cwd  string
@@ -630,7 +630,8 @@ func TestACPSessionNewValidatesCWDAndStateDir(t *testing.T) {
 			if !ok {
 				t.Fatalf("expected JSON-RPC error for %s, got %+v", tc.name, resp)
 			}
-			if int(errObj["code"].(float64)) != -32602 {
+			code, ok := errObj["code"].(float64)
+			if !ok || int(code) != -32602 {
 				t.Fatalf("error code = %v, want -32602 (%+v)", errObj["code"], errObj)
 			}
 			if len(srv.sessions) != 0 {
@@ -672,7 +673,7 @@ func TestACPMultiSessionCWDIsolationForToolsAndGate(t *testing.T) {
 		if err := verifyStateDirFor(sess.root); err != nil {
 			return acpTurnResult{}, err
 		}
-		native, pipeline, err := agentTools(srv.reg, approver, sess.id, sess.root)
+		native, pipeline, err := agentTools(srv.reg, approver, sess.id, sess.root) //nolint:contextcheck // agentTools does not accept a context parameter
 		if err != nil {
 			return acpTurnResult{}, err
 		}
@@ -743,7 +744,15 @@ func TestACPMultiSessionCWDIsolationForToolsAndGate(t *testing.T) {
 		if resp["error"] != nil {
 			t.Fatalf("session/new(%s) failed: %+v", cwd, resp)
 		}
-		return resp["result"].(map[string]any)["sessionId"].(string)
+		res, ok := resp["result"].(map[string]any)
+		if !ok {
+			t.Fatalf("session/new(%s) missing result object: %+v", cwd, resp)
+		}
+		sid, ok := res["sessionId"].(string)
+		if !ok {
+			t.Fatalf("session/new(%s) missing sessionId: %+v", cwd, res)
+		}
+		return sid
 	}
 
 	runPrompt := func(id int, sessionID, text string) string {
@@ -768,9 +777,24 @@ func TestACPMultiSessionCWDIsolationForToolsAndGate(t *testing.T) {
 				continue
 			}
 			if method, _ := frame["method"].(string); method == "session/update" {
-				upd := frame["params"].(map[string]any)["update"].(map[string]any)
+				params, ok := frame["params"].(map[string]any)
+				if !ok {
+					t.Fatalf("session/update missing params: %+v", frame)
+				}
+				upd, ok := params["update"].(map[string]any)
+				if !ok {
+					t.Fatalf("session/update missing update: %+v", params)
+				}
 				if upd["sessionUpdate"] == "agent_message_chunk" {
-					collected.WriteString(upd["content"].(map[string]any)["text"].(string))
+					content, ok := upd["content"].(map[string]any)
+					if !ok {
+						t.Fatalf("agent_message_chunk missing content: %+v", upd)
+					}
+					chunk, ok := content["text"].(string)
+					if !ok {
+						t.Fatalf("agent_message_chunk missing text: %+v", content)
+					}
+					collected.WriteString(chunk)
 				}
 				continue
 			}
@@ -797,11 +821,11 @@ func TestACPMultiSessionCWDIsolationForToolsAndGate(t *testing.T) {
 		t.Fatalf("session B read = %q, want content from dirB", outB)
 	}
 
-	gotA, err := os.ReadFile(filepath.Join(dirA, "created.txt"))
+	gotA, err := os.ReadFile(filepath.Join(dirA, "created.txt")) // #nosec G304 -- reading test fixture inside t.TempDir()
 	if err != nil || string(gotA) != "written-by-A" {
 		t.Fatalf("dirA/created.txt = %q, err=%v; want written-by-A", string(gotA), err)
 	}
-	gotB, err := os.ReadFile(filepath.Join(dirB, "created.txt"))
+	gotB, err := os.ReadFile(filepath.Join(dirB, "created.txt")) // #nosec G304 -- reading test fixture inside t.TempDir()
 	if err != nil || string(gotB) != "written-by-B" {
 		t.Fatalf("dirB/created.txt = %q, err=%v; want written-by-B", string(gotB), err)
 	}
@@ -842,7 +866,15 @@ func TestACPPromptEmbeddedContextAndRejections(t *testing.T) {
 
 	dir := t.TempDir()
 	writeReq(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": map[string]any{"cwd": dir}})
-	sessionID := readJSONLine(t, reader)["result"].(map[string]any)["sessionId"].(string)
+	newResp := readJSONLine(t, reader)
+	newRes, ok := newResp["result"].(map[string]any)
+	if !ok {
+		t.Fatalf("session/new missing result: %+v", newResp)
+	}
+	sessionID, ok := newRes["sessionId"].(string)
+	if !ok {
+		t.Fatalf("session/new missing sessionId: %+v", newRes)
+	}
 
 	// 1. Valid text + resource (text) + resource (utf-8 blob) + resource_link
 	utf8Blob := base64.StdEncoding.EncodeToString([]byte("line from blob"))
@@ -928,7 +960,8 @@ func TestACPPromptEmbeddedContextAndRejections(t *testing.T) {
 		if !ok {
 			t.Fatalf("%s: expected JSON-RPC error, got %+v", tc.name, resp)
 		}
-		if int(errObj["code"].(float64)) != -32602 {
+		code, ok := errObj["code"].(float64)
+		if !ok || int(code) != -32602 {
 			t.Fatalf("%s: error code = %v, want -32602", tc.name, errObj["code"])
 		}
 	}
@@ -1074,7 +1107,15 @@ func TestACPDegradedOutcomesEmitNoticesAndNeverReturnEndTurn(t *testing.T) {
 				_ = readJSONLine(t, reader)
 
 				writeReq(map[string]any{"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": map[string]any{"cwd": t.TempDir()}})
-				sessionID := readJSONLine(t, reader)["result"].(map[string]any)["sessionId"].(string)
+				newResp := readJSONLine(t, reader)
+				newRes, ok := newResp["result"].(map[string]any)
+				if !ok {
+					t.Fatalf("%s: session/new missing result: %+v", tc.name, newResp)
+				}
+				sessionID, ok := newRes["sessionId"].(string)
+				if !ok {
+					t.Fatalf("%s: session/new missing sessionId: %+v", tc.name, newRes)
+				}
 
 				writeReq(map[string]any{
 					"jsonrpc": "2.0",
@@ -1091,7 +1132,14 @@ func TestACPDegradedOutcomesEmitNoticesAndNeverReturnEndTurn(t *testing.T) {
 				for i := 0; i < 10; i++ {
 					frame := readJSONLine(t, reader)
 					if method, _ := frame["method"].(string); method == "session/update" {
-						upd := frame["params"].(map[string]any)["update"].(map[string]any)
+						params, ok := frame["params"].(map[string]any)
+						if !ok {
+							t.Fatalf("%s: session/update missing params: %+v", tc.name, frame)
+						}
+						upd, ok := params["update"].(map[string]any)
+						if !ok {
+							t.Fatalf("%s: session/update missing update: %+v", tc.name, params)
+						}
 						noticeUpdates = append(noticeUpdates, upd)
 						continue
 					}
@@ -1138,7 +1186,8 @@ func TestACPDegradedOutcomesEmitNoticesAndNeverReturnEndTurn(t *testing.T) {
 				if !ok {
 					t.Fatalf("%s: expected JSON-RPC error response, got %+v", tc.name, finalResp)
 				}
-				if int(errObj["code"].(float64)) != -32000 {
+				code, ok := errObj["code"].(float64)
+				if !ok || int(code) != -32000 {
 					t.Fatalf("%s: error code = %v, want -32000", tc.name, errObj["code"])
 				}
 
