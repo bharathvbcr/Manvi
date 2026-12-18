@@ -37,23 +37,27 @@ type EpisodeRow struct {
 	Steps               int               `json:"steps"`
 	StepsMissing        bool              `json:"-"`
 	ToolCalls           int               `json:"tool_calls"`
+	ToolCallsMissing    bool              `json:"-"`
 	WallS               float64           `json:"wall_s"`
 	PromptTokens        int               `json:"prompt_tokens"`
 	PromptTokensMissing bool              `json:"-"`
 	OutputTokens        int               `json:"output_tokens"`
 	OutputTokensMissing bool              `json:"-"`
 	CostUSD             float64           `json:"cost_usd,omitempty"`
+	CostUSDMissing      bool              `json:"-"`
 	ToolErrors          int               `json:"tool_errors"`
+	ToolErrorsMissing   bool              `json:"-"`
 	ToolCallTelemetry   ToolCallTelemetry `json:"tool_call_telemetry"`
 	DevMapMode          string            `json:"devmap_mode,omitempty"`
 	DevMapInvocations   int               `json:"devmap_invocations"`
+	StarvedServing      bool              `json:"starved_serving"`
 	Errors              []string          `json:"errors,omitempty"`
 	Manvi               ManviTelemetry    `json:"manvi"`
 }
 
-// MarshalJSON writes null for steps, prompt_tokens, or output_tokens when
-// marked *Missing so downstream estimators (both Go and bench/compare.py)
-// distinguish unrecorded telemetry from a measured zero.
+// MarshalJSON writes null for steps, tool_calls, prompt_tokens, output_tokens,
+// cost_usd, or tool_errors when marked *Missing so downstream estimators (both
+// Go and bench/compare.py) distinguish unrecorded telemetry from a measured zero.
 func (r EpisodeRow) MarshalJSON() ([]byte, error) {
 	type wireRow struct {
 		Task              string            `json:"task"`
@@ -65,15 +69,16 @@ func (r EpisodeRow) MarshalJSON() ([]byte, error) {
 		ExitCode          int               `json:"exit_code,omitempty"`
 		StopReason        string            `json:"stop_reason"`
 		Steps             *int              `json:"steps"`
-		ToolCalls         int               `json:"tool_calls"`
+		ToolCalls         *int              `json:"tool_calls"`
 		WallS             float64           `json:"wall_s"`
 		PromptTokens      *int              `json:"prompt_tokens"`
 		OutputTokens      *int              `json:"output_tokens"`
-		CostUSD           float64           `json:"cost_usd,omitempty"`
-		ToolErrors        int               `json:"tool_errors"`
+		CostUSD           *float64          `json:"cost_usd"`
+		ToolErrors        *int              `json:"tool_errors"`
 		ToolCallTelemetry ToolCallTelemetry `json:"tool_call_telemetry"`
 		DevMapMode        string            `json:"devmap_mode,omitempty"`
 		DevMapInvocations int               `json:"devmap_invocations"`
+		StarvedServing    bool              `json:"starved_serving"`
 		Errors            []string          `json:"errors,omitempty"`
 		Manvi             ManviTelemetry    `json:"manvi"`
 	}
@@ -86,19 +91,21 @@ func (r EpisodeRow) MarshalJSON() ([]byte, error) {
 		Finished:          r.Finished,
 		ExitCode:          r.ExitCode,
 		StopReason:        r.StopReason,
-		ToolCalls:         r.ToolCalls,
 		WallS:             r.WallS,
-		CostUSD:           r.CostUSD,
-		ToolErrors:        r.ToolErrors,
 		ToolCallTelemetry: r.ToolCallTelemetry,
 		DevMapMode:        r.DevMapMode,
 		DevMapInvocations: r.DevMapInvocations,
+		StarvedServing:    r.StarvedServing,
 		Errors:            r.Errors,
 		Manvi:             r.Manvi,
 	}
 	if !r.StepsMissing {
 		v := r.Steps
 		w.Steps = &v
+	}
+	if !r.ToolCallsMissing {
+		v := r.ToolCalls
+		w.ToolCalls = &v
 	}
 	if !r.PromptTokensMissing {
 		v := r.PromptTokens
@@ -108,11 +115,19 @@ func (r EpisodeRow) MarshalJSON() ([]byte, error) {
 		v := r.OutputTokens
 		w.OutputTokens = &v
 	}
+	if !r.CostUSDMissing {
+		v := r.CostUSD
+		w.CostUSD = &v
+	}
+	if !r.ToolErrorsMissing {
+		v := r.ToolErrors
+		w.ToolErrors = &v
+	}
 	return json.Marshal(w)
 }
 
-// UnmarshalJSON decodes EpisodeRow, setting *Missing when steps, prompt_tokens,
-// or output_tokens is absent or null.
+// UnmarshalJSON decodes EpisodeRow, setting *Missing when steps, tool_calls,
+// prompt_tokens, output_tokens, cost_usd, or tool_errors is absent or null.
 func (r *EpisodeRow) UnmarshalJSON(data []byte) error {
 	type wireRow struct {
 		Task              string            `json:"task"`
@@ -124,15 +139,16 @@ func (r *EpisodeRow) UnmarshalJSON(data []byte) error {
 		ExitCode          int               `json:"exit_code,omitempty"`
 		StopReason        string            `json:"stop_reason"`
 		Steps             *int              `json:"steps"`
-		ToolCalls         int               `json:"tool_calls"`
+		ToolCalls         *int              `json:"tool_calls"`
 		WallS             float64           `json:"wall_s"`
 		PromptTokens      *int              `json:"prompt_tokens"`
 		OutputTokens      *int              `json:"output_tokens"`
-		CostUSD           float64           `json:"cost_usd,omitempty"`
-		ToolErrors        int               `json:"tool_errors"`
+		CostUSD           *float64          `json:"cost_usd"`
+		ToolErrors        *int              `json:"tool_errors"`
 		ToolCallTelemetry ToolCallTelemetry `json:"tool_call_telemetry"`
 		DevMapMode        string            `json:"devmap_mode,omitempty"`
 		DevMapInvocations int               `json:"devmap_invocations"`
+		StarvedServing    bool              `json:"starved_serving"`
 		Errors            []string          `json:"errors,omitempty"`
 		Manvi             ManviTelemetry    `json:"manvi"`
 	}
@@ -150,26 +166,36 @@ func (r *EpisodeRow) UnmarshalJSON(data []byte) error {
 		ExitCode:            w.ExitCode,
 		StopReason:          w.StopReason,
 		StepsMissing:        w.Steps == nil,
-		ToolCalls:           w.ToolCalls,
+		ToolCallsMissing:    w.ToolCalls == nil,
 		WallS:               w.WallS,
 		PromptTokensMissing: w.PromptTokens == nil,
 		OutputTokensMissing: w.OutputTokens == nil,
-		CostUSD:             w.CostUSD,
-		ToolErrors:          w.ToolErrors,
+		CostUSDMissing:      w.CostUSD == nil,
+		ToolErrorsMissing:   w.ToolErrors == nil,
 		ToolCallTelemetry:   w.ToolCallTelemetry,
 		DevMapMode:          w.DevMapMode,
 		DevMapInvocations:   w.DevMapInvocations,
+		StarvedServing:      w.StarvedServing,
 		Errors:              w.Errors,
 		Manvi:               w.Manvi,
 	}
 	if w.Steps != nil {
 		r.Steps = *w.Steps
 	}
+	if w.ToolCalls != nil {
+		r.ToolCalls = *w.ToolCalls
+	}
 	if w.PromptTokens != nil {
 		r.PromptTokens = *w.PromptTokens
 	}
 	if w.OutputTokens != nil {
 		r.OutputTokens = *w.OutputTokens
+	}
+	if w.CostUSD != nil {
+		r.CostUSD = *w.CostUSD
+	}
+	if w.ToolErrors != nil {
+		r.ToolErrors = *w.ToolErrors
 	}
 	return nil
 }
@@ -189,16 +215,18 @@ type WallSpread struct {
 // TaskHarnessStats holds aggregated metrics for one (harness, task) pair across
 // all repeats.
 type TaskHarnessStats struct {
-	Task         string     `json:"task"`
-	N            int        `json:"n"`
-	Passed       int        `json:"passed"`
-	PassRate     float64    `json:"pass_rate"`
-	MinOfNWallS  float64    `json:"min_of_n_wall_s"`
-	WallSpread   WallSpread `json:"wall_spread"`
-	ToolErrors   int        `json:"tool_errors"`
-	PromptTokens int        `json:"prompt_tokens"`
-	OutputTokens int        `json:"output_tokens"`
-	CostUSD      float64    `json:"cost_usd,omitempty"`
+	Task              string     `json:"task"`
+	N                 int        `json:"n"`
+	Passed            int        `json:"passed"`
+	PassRate          float64    `json:"pass_rate"`
+	MinOfNWallS       float64    `json:"min_of_n_wall_s"`
+	WallSpread        WallSpread `json:"wall_spread"`
+	ToolErrors        int        `json:"tool_errors"`
+	ToolErrorsMissing bool       `json:"-"`
+	PromptTokens      int        `json:"prompt_tokens"`
+	OutputTokens      int        `json:"output_tokens"`
+	CostUSD           float64    `json:"cost_usd,omitempty"`
+	CostUSDMissing    bool       `json:"-"`
 }
 
 // HarnessSummaryStats holds aggregated metrics for one harness across all tasks
@@ -210,6 +238,7 @@ type HarnessSummaryStats struct {
 	UnavailableReason string                      `json:"unavailable_reason,omitempty"`
 	N                 int                         `json:"n"`
 	NUsable           int                         `json:"n_usable"`
+	NStarved          int                         `json:"n_starved"`
 	NRepeats          int                         `json:"n_repeats"`
 	Passed            int                         `json:"passed"`
 	PassRate          float64                     `json:"pass_rate"`
@@ -218,11 +247,13 @@ type HarnessSummaryStats struct {
 	WallTotalS        float64                     `json:"wall_total_s"`
 	WallSpread        WallSpread                  `json:"wall_spread"`
 	ToolErrors        int                         `json:"tool_errors"`
+	ToolErrorsMissing bool                        `json:"-"`
 	PromptTokens      int                         `json:"prompt_tokens"`
 	PromptTokensCI    *BootstrapCI                `json:"prompt_tokens_ci,omitempty"`
 	OutputTokens      int                         `json:"output_tokens"`
 	OutputTokensCI    *BootstrapCI                `json:"output_tokens_ci,omitempty"`
 	CostUSD           float64                     `json:"cost_usd,omitempty"`
+	CostUSDMissing    bool                        `json:"-"`
 	PerTask           map[string]TaskHarnessStats `json:"per_task,omitempty"`
 }
 
@@ -840,19 +871,29 @@ func computePerTaskStats(rows []map[string]any) map[string]TaskHarnessStats {
 	for task, taskRows := range byTask {
 		passed := 0
 		toolErrors := 0
+		toolErrorsMissing := false
 		promptTok := 0
 		outTok := 0
 		costUSD := 0.0
+		costUSDMissing := false
 		walls := make([]float64, 0, len(taskRows))
 		for _, r := range taskRows {
 			if b, _ := r["passed"].(bool); b {
 				passed++
 			}
 			walls = append(walls, asFloat(r["wall_s"]))
-			toolErrors += asInt(r["tool_errors"])
+			if v, ok := r["tool_errors"]; !ok || v == nil {
+				toolErrorsMissing = true
+			} else {
+				toolErrors += asInt(v)
+			}
 			promptTok += asInt(r["prompt_tokens"])
 			outTok += asInt(r["output_tokens"])
-			costUSD += asFloat(r["cost_usd"])
+			if v, ok := r["cost_usd"]; !ok || v == nil {
+				costUSDMissing = true
+			} else {
+				costUSD += asFloat(v)
+			}
 		}
 		spread := ComputeWallSpread(walls)
 		passRate := 0.0
@@ -860,16 +901,18 @@ func computePerTaskStats(rows []map[string]any) map[string]TaskHarnessStats {
 			passRate = round1(100.0 * float64(passed) / float64(len(taskRows)))
 		}
 		out[task] = TaskHarnessStats{
-			Task:         task,
-			N:            len(taskRows),
-			Passed:       passed,
-			PassRate:     passRate,
-			MinOfNWallS:  spread.MinOfN,
-			WallSpread:   spread,
-			ToolErrors:   toolErrors,
-			PromptTokens: promptTok,
-			OutputTokens: outTok,
-			CostUSD:      math.Round(costUSD*10000) / 10000,
+			Task:              task,
+			N:                 len(taskRows),
+			Passed:            passed,
+			PassRate:          passRate,
+			MinOfNWallS:       spread.MinOfN,
+			WallSpread:        spread,
+			ToolErrors:        toolErrors,
+			ToolErrorsMissing: toolErrorsMissing,
+			PromptTokens:      promptTok,
+			OutputTokens:      outTok,
+			CostUSD:           math.Round(costUSD*10000) / 10000,
+			CostUSDMissing:    costUSDMissing,
 		}
 	}
 	return out
@@ -887,55 +930,73 @@ func meanTaskMinOfN(perTask map[string]TaskHarnessStats) float64 {
 }
 
 // ComputeHarnessStats builds HarnessSummaryStats for one harness from its
-// episode rows.
+// episode rows. PassRate and PassRateCI share the same usableRows denominator
+// (excluding serving-starved episodes), and NStarved records the excluded count.
 func ComputeHarnessStats(harness, binary string, rows []map[string]any) HarnessSummaryStats {
 	perTask := computePerTaskStats(rows)
+	usable := usableRows(rows)
+	nStarved := len(rows) - len(usable)
 	passed := 0
-	wallTotal := 0.0
-	toolErrors := 0
-	promptTok := 0
-	outTok := 0
-	costUSD := 0.0
-	walls := make([]float64, 0, len(rows))
-	for _, r := range rows {
+	for _, r := range usable {
 		if b, _ := r["passed"].(bool); b {
 			passed++
 		}
+	}
+	wallTotal := 0.0
+	toolErrors := 0
+	toolErrorsMissing := false
+	promptTok := 0
+	outTok := 0
+	costUSD := 0.0
+	costUSDMissing := false
+	walls := make([]float64, 0, len(rows))
+	for _, r := range rows {
 		w := asFloat(r["wall_s"])
 		wallTotal += w
 		walls = append(walls, w)
-		toolErrors += asInt(r["tool_errors"])
+		if v, ok := r["tool_errors"]; !ok || v == nil {
+			toolErrorsMissing = true
+		} else {
+			toolErrors += asInt(v)
+		}
 		promptTok += asInt(r["prompt_tokens"])
 		outTok += asInt(r["output_tokens"])
-		costUSD += asFloat(r["cost_usd"])
+		if v, ok := r["cost_usd"]; !ok || v == nil {
+			costUSDMissing = true
+		} else {
+			costUSD += asFloat(v)
+		}
 	}
 	passRate := 0.0
-	if len(rows) > 0 {
-		passRate = round1(100.0 * float64(passed) / float64(len(rows)))
+	if len(usable) > 0 {
+		passRate = round1(100.0 * float64(passed) / float64(len(usable)))
 	}
 	passCI := computePassRateCI(rows)
 	promptCI := computeMetricCI(rows, "prompt_tokens")
 	outputCI := computeMetricCI(rows, "output_tokens")
 	return HarnessSummaryStats{
-		Harness:        harness,
-		Available:      true,
-		Binary:         binary,
-		N:              len(rows),
-		NUsable:        passCI.NUsable,
-		NRepeats:       passCI.NRepeats,
-		Passed:         passed,
-		PassRate:       passRate,
-		PassRateCI:     &passCI,
-		MinOfNWallS:    meanTaskMinOfN(perTask),
-		WallTotalS:     round1(wallTotal),
-		WallSpread:     ComputeWallSpread(walls),
-		ToolErrors:     toolErrors,
-		PromptTokens:   promptTok,
-		PromptTokensCI: promptCI,
-		OutputTokens:   outTok,
-		OutputTokensCI: outputCI,
-		CostUSD:        math.Round(costUSD*10000) / 10000,
-		PerTask:        perTask,
+		Harness:           harness,
+		Available:         true,
+		Binary:            binary,
+		N:                 len(rows),
+		NUsable:           len(usable),
+		NStarved:          nStarved,
+		NRepeats:          passCI.NRepeats,
+		Passed:            passed,
+		PassRate:          passRate,
+		PassRateCI:        &passCI,
+		MinOfNWallS:       meanTaskMinOfN(perTask),
+		WallTotalS:        round1(wallTotal),
+		WallSpread:        ComputeWallSpread(walls),
+		ToolErrors:        toolErrors,
+		ToolErrorsMissing: toolErrorsMissing,
+		PromptTokens:      promptTok,
+		PromptTokensCI:    promptCI,
+		OutputTokens:      outTok,
+		OutputTokensCI:    outputCI,
+		CostUSD:           math.Round(costUSD*10000) / 10000,
+		CostUSDMissing:    costUSDMissing,
+		PerTask:           perTask,
 	}
 }
 
@@ -983,8 +1044,8 @@ func RenderHeadToHeadMarkdown(report HeadToHeadReport) string {
 	fmt.Fprintf(&b, "- **Active harnesses**: %s\n\n", strings.Join(report.ActiveHarnesses, ", "))
 
 	b.WriteString("## Harness Summary\n\n")
-	b.WriteString("| Harness | Status | Passed | Pass Rate | 95% Bootstrap CI | Min-of-N (s) | Wall Min / Med / Max (s) | IQR (s) | Tool Errors | Cost ($) |\n")
-	b.WriteString("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n")
+	b.WriteString("| Harness | Status | Passed | Starved | Pass Rate | 95% Bootstrap CI | Min-of-N (s) | Wall Min / Med / Max (s) | IQR (s) | Tool Errors | Cost ($) |\n")
+	b.WriteString("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n")
 	hasDegenerate := false
 	for _, h := range report.Harnesses {
 		if !h.Available {
@@ -995,10 +1056,22 @@ func RenderHeadToHeadMarkdown(report HeadToHeadReport) string {
 		if h.PassRateCI != nil && h.PassRateCI.Degenerate != "" {
 			hasDegenerate = true
 		}
-		fmt.Fprintf(&b, "| %s | ok | %d/%d | %.1f%% | %s | %.2f | %.2f / %.2f / %.2f | %.2f | %d | %.4f |\n",
-			h.Harness, h.Passed, h.N, h.PassRate, formatPctCI(h.PassRateCI), h.MinOfNWallS,
+		denom := h.NUsable
+		if denom == 0 && h.NStarved == 0 {
+			denom = h.N
+		}
+		toolErrCell := strconv.Itoa(h.ToolErrors)
+		if h.ToolErrorsMissing {
+			toolErrCell = "n/a"
+		}
+		costCell := fmt.Sprintf("%.4f", h.CostUSD)
+		if h.CostUSDMissing {
+			costCell = "n/a"
+		}
+		fmt.Fprintf(&b, "| %s | ok | %d/%d | %d | %.1f%% | %s | %.2f | %.2f / %.2f / %.2f | %.2f | %s | %s |\n",
+			h.Harness, h.Passed, denom, h.NStarved, h.PassRate, formatPctCI(h.PassRateCI), h.MinOfNWallS,
 			h.WallSpread.Min, h.WallSpread.Median, h.WallSpread.Max, h.WallSpread.IQR,
-			h.ToolErrors, h.CostUSD)
+			toolErrCell, costCell)
 	}
 
 	if len(report.PairedDeltas) > 0 {
@@ -1044,10 +1117,14 @@ func RenderHeadToHeadMarkdown(report HeadToHeadReport) string {
 				if !ok {
 					continue
 				}
-				fmt.Fprintf(&b, "| %s | %s | %d/%d | %.1f%% | %.2f | %.2f | %.2f | %.2f | %d |\n",
+				taskToolErrCell := strconv.Itoa(ts.ToolErrors)
+				if ts.ToolErrorsMissing {
+					taskToolErrCell = "n/a"
+				}
+				fmt.Fprintf(&b, "| %s | %s | %d/%d | %.1f%% | %.2f | %.2f | %.2f | %.2f | %s |\n",
 					taskName, h.Harness, ts.Passed, ts.N, ts.PassRate,
 					ts.MinOfNWallS, ts.WallSpread.Median, ts.WallSpread.Max, ts.WallSpread.IQR,
-					ts.ToolErrors)
+					taskToolErrCell)
 			}
 		}
 	}

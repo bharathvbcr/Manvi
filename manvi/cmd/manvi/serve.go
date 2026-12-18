@@ -466,6 +466,8 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 	resourceSteward.Start(ctx)
 	if managed != nil {
 		managed.SetResourceSteward(resourceSteward)
+		cwd, _ := os.Getwd()
+		managed.StartForgeStatusRefresher(serve.ForgeRefresherConfig{Root: cwd})
 	}
 	if memguardClient != nil {
 		resourceSteward.SetMemguardStatusSource(memguardClient.Status)

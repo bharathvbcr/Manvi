@@ -506,3 +506,57 @@ func TestAuthorizationRefusalPrintsRequestedSandbox(t *testing.T) {
 		t.Errorf("refusal for a declaration with no sandbox block does not say it runs uncontained: %v", err)
 	}
 }
+
+func TestMCPSandboxContainerAllowlistPassesProxySocketPath(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell test helper")
+	}
+	oldWrapC := wrapSandboxContainer
+	oldOuter := detectSandboxOuterContainer
+	oldPosture := currentSandboxPosture
+	t.Cleanup(func() {
+		wrapSandboxContainer = oldWrapC
+		detectSandboxOuterContainer = oldOuter
+		currentSandboxPosture = oldPosture
+	})
+
+	detectSandboxOuterContainer = func() (sandbox.SandboxOwner, bool) { return sandbox.OwnerNone, false }
+	currentSandboxPosture = func() sandbox.IsolationPosture { return sandbox.PostureNative }
+
+	var captured sandbox.ContainerSpec
+	wrapSandboxContainer = func(_ context.Context, spec sandbox.ContainerSpec, argv []string) (*sandbox.WrappedCommand, error) {
+		captured = spec
+		return &sandbox.WrappedCommand{Argv: argv}, nil
+	}
+
+	c, err := newClientWithContext(context.Background(), ServerConfig{
+		Name:    "container-mcp",
+		Command: "/bin/sh",
+		Args:    []string{"-c", "read line"},
+		Cwd:     t.TempDir(),
+		Origin:  OriginProgram,
+		Sandbox: &SandboxConfig{
+			Image: "alpine:3.20",
+			IsolationPolicy: sandbox.IsolationPolicy{
+				Posture: sandbox.PostureContainer,
+				Runtime: sandbox.RuntimeDocker,
+				Egress: sandbox.EgressPolicy{
+					Mode:           sandbox.EgressAllowlist,
+					AllowedDomains: []string{"api.github.com"},
+					DenyRawIPs:     true,
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("newClientWithContext(container allowlist): %v", err)
+	}
+	defer func() { _ = c.Close() }()
+
+	if captured.ProxySocketPath == "" {
+		t.Fatal("expected ProxySocketPath to be passed to WrapContainerCommand for container EgressAllowlist")
+	}
+	if !captured.Egress.EnforcedByProxy {
+		t.Fatal("expected Egress.EnforcedByProxy to be true")
+	}
+}

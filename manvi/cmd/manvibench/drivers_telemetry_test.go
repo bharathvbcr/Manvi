@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json/v2"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -12,6 +14,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/codingagent"
+	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
 
 func envSliceToMap(env []string) map[string]string {
@@ -107,6 +110,55 @@ func TestManviCLIDriverForwardsFlagsAndScopedCredentials(t *testing.T) {
 	}
 	envCapture := filepath.Join(tmp, "captured_env.txt")
 	argsCapture := filepath.Join(tmp, "captured_args.txt")
+	ndjsonFile := filepath.Join(tmp, "events.ndjson")
+
+	var stream bytes.Buffer
+	sink := ui.NewJSONSink(&stream, nil)
+	sink.Emit(ui.Event{
+		Kind:      ui.KindSessionStart,
+		Posture:   "dev",
+		Model:     "anthropic/claude-sonnet-4-6",
+		SessionID: "sess-contract-1",
+	})
+	sink.Emit(ui.Event{
+		Kind:   ui.KindToolStart,
+		CallID: "call-1",
+		Tool:   "read_file",
+	})
+	sink.Emit(ui.Event{
+		Kind:    ui.KindToolResult,
+		CallID:  "call-1",
+		Text:    "ok",
+		IsError: false,
+	})
+	sink.Emit(ui.Event{
+		Kind:         ui.KindStepUsage,
+		InputTokens:  420,
+		OutputTokens: 95,
+		CostNanoUSD:  12_000_000,
+	})
+	sink.Emit(ui.Event{
+		Kind:         ui.KindUsage,
+		InputTokens:  420,
+		OutputTokens: 95,
+		CostNanoUSD:  12_000_000,
+	})
+	sink.Emit(ui.Event{
+		Kind:          ui.KindRunSummary,
+		SchemaVersion: ui.RunSummarySchemaVersion,
+		Steps:         3,
+		ToolCalls:     1,
+		ToolErrors:    0,
+		InputTokens:   420,
+		OutputTokens:  95,
+		CostNanoUSD:   12_000_000,
+		UnpricedSteps: 0,
+		Model:         "anthropic/claude-sonnet-4-6",
+	})
+	if err := os.WriteFile(ndjsonFile, stream.Bytes(), 0o600); err != nil {
+		t.Fatalf("write ndjson fixture: %v", err)
+	}
+
 	fakeManvi := filepath.Join(tmp, "fake-manvi")
 	script := `#!/bin/sh
 if [ "$1" = "--version" ]; then
@@ -115,8 +167,7 @@ if [ "$1" = "--version" ]; then
 fi
 printf '%s\n' "$@" > "` + argsCapture + `"
 env | sort > "` + envCapture + `"
-echo '{"type":"tool.call","name":"read_file"}'
-echo '{"type":"turn.end","steps":3,"tool_calls":1,"input_tokens":420,"output_tokens":95,"cost_usd":0.012,"model":"claude-sonnet-4-6"}'
+cat "` + ndjsonFile + `"
 `
 	if err := os.WriteFile(fakeManvi, []byte(script), 0o755); err != nil {
 		t.Fatalf("write fake manvi: %v", err)
@@ -163,8 +214,17 @@ echo '{"type":"turn.end","steps":3,"tool_calls":1,"input_tokens":420,"output_tok
 	if out.OutputTokens != 95 || out.OutputTokensMissing {
 		t.Fatalf("OutputTokens=%d (missing=%v), want 95", out.OutputTokens, out.OutputTokensMissing)
 	}
-	if out.ToolCalls != 1 {
-		t.Fatalf("ToolCalls=%d, want 1", out.ToolCalls)
+	if out.ToolCalls != 1 || out.ToolCallsMissing {
+		t.Fatalf("ToolCalls=%d (missing=%v), want 1 (missing=false)", out.ToolCalls, out.ToolCallsMissing)
+	}
+	if out.ToolErrors != 0 || out.ToolErrorsMissing {
+		t.Fatalf("ToolErrors=%d (missing=%v), want 0 (missing=false)", out.ToolErrors, out.ToolErrorsMissing)
+	}
+	if math.Abs(out.CostUSD-0.012) > 1e-9 || out.CostUSDMissing {
+		t.Fatalf("CostUSD=%v (missing=%v), want 0.012 (missing=false)", out.CostUSD, out.CostUSDMissing)
+	}
+	if out.Model != "anthropic/claude-sonnet-4-6" {
+		t.Fatalf("Model=%q, want anthropic/claude-sonnet-4-6", out.Model)
 	}
 
 	envBytes, err := os.ReadFile(envCapture)
@@ -300,8 +360,11 @@ func TestEpisodeRowJSONDistinguishesMissingNullFromZero(t *testing.T) {
 		Rep:                 0,
 		Passed:              true,
 		StepsMissing:        true,
+		ToolCallsMissing:    true,
+		ToolErrorsMissing:   true,
 		PromptTokensMissing: true,
 		OutputTokensMissing: true,
+		CostUSDMissing:      true,
 	}
 	rawMissing, err := json.Marshal(missingRow)
 	if err != nil {
@@ -311,7 +374,7 @@ func TestEpisodeRowJSONDistinguishesMissingNullFromZero(t *testing.T) {
 	if err := json.Unmarshal(rawMissing, &mMissing); err != nil {
 		t.Fatalf("unmarshal missingRow map: %v", err)
 	}
-	for _, field := range []string{"steps", "prompt_tokens", "output_tokens"} {
+	for _, field := range []string{"steps", "tool_calls", "tool_errors", "prompt_tokens", "output_tokens", "cost_usd"} {
 		val, exists := mMissing[field]
 		if !exists {
 			t.Fatalf("expected key %q to exist in JSON: %s", field, string(rawMissing))
@@ -324,7 +387,8 @@ func TestEpisodeRowJSONDistinguishesMissingNullFromZero(t *testing.T) {
 	if err := json.Unmarshal(rawMissing, &roundTripMissing); err != nil {
 		t.Fatalf("round-trip unmarshal missingRow: %v", err)
 	}
-	if !roundTripMissing.StepsMissing || !roundTripMissing.PromptTokensMissing || !roundTripMissing.OutputTokensMissing {
+	if !roundTripMissing.StepsMissing || !roundTripMissing.ToolCallsMissing || !roundTripMissing.ToolErrorsMissing ||
+		!roundTripMissing.PromptTokensMissing || !roundTripMissing.OutputTokensMissing || !roundTripMissing.CostUSDMissing {
 		t.Fatalf("round-trip missing flags lost: %+v", roundTripMissing)
 	}
 
@@ -333,11 +397,17 @@ func TestEpisodeRowJSONDistinguishesMissingNullFromZero(t *testing.T) {
 		Rep:                 0,
 		Passed:              false,
 		Steps:               0,
+		ToolCalls:           0,
+		ToolErrors:          0,
 		PromptTokens:        0,
 		OutputTokens:        0,
+		CostUSD:             0,
 		StepsMissing:        false,
+		ToolCallsMissing:    false,
+		ToolErrorsMissing:   false,
 		PromptTokensMissing: false,
 		OutputTokensMissing: false,
+		CostUSDMissing:      false,
 	}
 	rawZero, err := json.Marshal(zeroRow)
 	if err != nil {
@@ -347,12 +417,12 @@ func TestEpisodeRowJSONDistinguishesMissingNullFromZero(t *testing.T) {
 	if err := json.Unmarshal(rawZero, &mZero); err != nil {
 		t.Fatalf("unmarshal zeroRow map: %v", err)
 	}
-	for _, field := range []string{"steps", "prompt_tokens", "output_tokens"} {
+	for _, field := range []string{"steps", "tool_calls", "tool_errors", "prompt_tokens", "output_tokens", "cost_usd"} {
 		val, exists := mZero[field]
 		if !exists || val == nil {
 			t.Fatalf("expected %q to be 0 (not null) when measured: %s", field, string(rawZero))
 		}
-		if asInt(val) != 0 {
+		if asFloat(val) != 0 {
 			t.Fatalf("expected %q == 0, got %#v", field, val)
 		}
 	}
@@ -360,8 +430,237 @@ func TestEpisodeRowJSONDistinguishesMissingNullFromZero(t *testing.T) {
 	if err := json.Unmarshal(rawZero, &roundTripZero); err != nil {
 		t.Fatalf("round-trip unmarshal zeroRow: %v", err)
 	}
-	if roundTripZero.StepsMissing || roundTripZero.PromptTokensMissing || roundTripZero.OutputTokensMissing {
+	if roundTripZero.StepsMissing || roundTripZero.ToolCallsMissing || roundTripZero.ToolErrorsMissing ||
+		roundTripZero.PromptTokensMissing || roundTripZero.OutputTokensMissing || roundTripZero.CostUSDMissing {
 		t.Fatalf("measured zeros should not be marked missing: %+v", roundTripZero)
+	}
+}
+
+func TestParseManviJSONEventsContract(t *testing.T) {
+	newEmptyOutcome := func() DriverOutcome {
+		return DriverOutcome{
+			StepsMissing:        true,
+			ToolCallsMissing:    true,
+			ToolErrorsMissing:   true,
+			PromptTokensMissing: true,
+			OutputTokensMissing: true,
+			CostUSDMissing:      true,
+		}
+	}
+
+	t.Run("completed run prefers run.summary", func(t *testing.T) {
+		var buf bytes.Buffer
+		sink := ui.NewJSONSink(&buf, nil)
+		sink.Emit(ui.Event{Kind: ui.KindSessionStart, Model: "anthropic/claude-sonnet-4-6"})
+		sink.Emit(ui.Event{Kind: ui.KindToolStart, CallID: "c1", Tool: "read_file"})
+		sink.Emit(ui.Event{Kind: ui.KindToolResult, CallID: "c1", IsError: false})
+		sink.Emit(ui.Event{Kind: ui.KindToolStart, Agent: "child-1", CallID: "c2", Tool: "read_file"})
+		sink.Emit(ui.Event{Kind: ui.KindStepUsage, InputTokens: 100, OutputTokens: 20, CostNanoUSD: 1_000_000})
+		sink.Emit(ui.Event{Kind: ui.KindUsage, InputTokens: 150, OutputTokens: 30, CostNanoUSD: 2_500_000})
+		sink.Emit(ui.Event{
+			Kind:          ui.KindRunSummary,
+			SchemaVersion: ui.RunSummarySchemaVersion,
+			Steps:         4,
+			ToolCalls:     3,
+			ToolErrors:    1,
+			InputTokens:   500,
+			OutputTokens:  120,
+			CostNanoUSD:   15_000_000,
+			UnpricedSteps: 0,
+			Model:         "anthropic/claude-sonnet-4-6",
+		})
+
+		out := newEmptyOutcome()
+		parseManviJSONEvents(buf.String(), &out)
+
+		if out.Steps != 4 || out.StepsMissing {
+			t.Errorf("Steps=%d (missing=%v), want 4", out.Steps, out.StepsMissing)
+		}
+		if out.ToolCalls != 3 || out.ToolCallsMissing {
+			t.Errorf("ToolCalls=%d (missing=%v), want 3", out.ToolCalls, out.ToolCallsMissing)
+		}
+		if out.ToolErrors != 1 || out.ToolErrorsMissing {
+			t.Errorf("ToolErrors=%d (missing=%v), want 1", out.ToolErrors, out.ToolErrorsMissing)
+		}
+		if out.PromptTokens != 500 || out.PromptTokensMissing {
+			t.Errorf("PromptTokens=%d (missing=%v), want 500", out.PromptTokens, out.PromptTokensMissing)
+		}
+		if out.OutputTokens != 120 || out.OutputTokensMissing {
+			t.Errorf("OutputTokens=%d (missing=%v), want 120", out.OutputTokens, out.OutputTokensMissing)
+		}
+		if math.Abs(out.CostUSD-0.015) > 1e-9 || out.CostUSDMissing {
+			t.Errorf("CostUSD=%v (missing=%v), want 0.015", out.CostUSD, out.CostUSDMissing)
+		}
+		if out.Model != "anthropic/claude-sonnet-4-6" {
+			t.Errorf("Model=%q, want anthropic/claude-sonnet-4-6", out.Model)
+		}
+	})
+
+	t.Run("truncated run falls back to incremental ui.Event records", func(t *testing.T) {
+		var buf bytes.Buffer
+		sink := ui.NewJSONSink(&buf, nil)
+		sink.Emit(ui.Event{Kind: ui.KindSessionStart, Model: "openai/gpt-5"})
+		sink.Emit(ui.Event{Kind: ui.KindToolStart, CallID: "c1", Tool: "read_file"})
+		sink.Emit(ui.Event{Kind: ui.KindToolResult, CallID: "c1", IsError: true})
+		sink.Emit(ui.Event{Kind: ui.KindStepUsage, InputTokens: 200, OutputTokens: 40, CostNanoUSD: 4_000_000})
+		sink.Emit(ui.Event{Kind: ui.KindToolStart, Agent: "sub-1", CallID: "sub-c1", Tool: "grep"})
+		sink.Emit(ui.Event{Kind: ui.KindToolResult, Agent: "sub-1", CallID: "sub-c1", IsError: true})
+		sink.Emit(ui.Event{Kind: ui.KindStepUsage, Agent: "sub-1", InputTokens: 50, OutputTokens: 10, CostNanoUSD: 500_000})
+		sink.Emit(ui.Event{Kind: ui.KindToolStart, CallID: "c2", Tool: "edit_file"})
+		sink.Emit(ui.Event{Kind: ui.KindToolResult, CallID: "c2", IsError: false})
+		sink.Emit(ui.Event{Kind: ui.KindStepUsage, InputTokens: 300, OutputTokens: 60, CostNanoUSD: 6_000_000})
+
+		out := newEmptyOutcome()
+		parseManviJSONEvents(buf.String(), &out)
+
+		if out.Steps != 2 || out.StepsMissing {
+			t.Errorf("Steps=%d (missing=%v), want 2", out.Steps, out.StepsMissing)
+		}
+		if out.ToolCalls != 2 || out.ToolCallsMissing {
+			t.Errorf("ToolCalls=%d (missing=%v), want 2", out.ToolCalls, out.ToolCallsMissing)
+		}
+		if out.ToolErrors != 1 || out.ToolErrorsMissing {
+			t.Errorf("ToolErrors=%d (missing=%v), want 1", out.ToolErrors, out.ToolErrorsMissing)
+		}
+		if out.PromptTokens != 550 || out.PromptTokensMissing {
+			t.Errorf("PromptTokens=%d (missing=%v), want 550", out.PromptTokens, out.PromptTokensMissing)
+		}
+		if out.OutputTokens != 110 || out.OutputTokensMissing {
+			t.Errorf("OutputTokens=%d (missing=%v), want 110", out.OutputTokens, out.OutputTokensMissing)
+		}
+		if math.Abs(out.CostUSD-0.0105) > 1e-9 || out.CostUSDMissing {
+			t.Errorf("CostUSD=%v (missing=%v), want 0.0105", out.CostUSD, out.CostUSDMissing)
+		}
+		if out.Model != "openai/gpt-5" {
+			t.Errorf("Model=%q, want openai/gpt-5", out.Model)
+		}
+	})
+
+	t.Run("fallback prefers turn.usage over summed step.usage without double counting", func(t *testing.T) {
+		var buf bytes.Buffer
+		sink := ui.NewJSONSink(&buf, nil)
+		sink.Emit(ui.Event{Kind: ui.KindStepUsage, InputTokens: 100, OutputTokens: 20, CostNanoUSD: 1_000_000})
+		sink.Emit(ui.Event{Kind: ui.KindStepUsage, InputTokens: 150, OutputTokens: 25, CostNanoUSD: 2_000_000})
+		sink.Emit(ui.Event{Kind: ui.KindUsage, InputTokens: 260, OutputTokens: 50, CostNanoUSD: 3_500_000})
+
+		out := newEmptyOutcome()
+		parseManviJSONEvents(buf.String(), &out)
+
+		if out.Steps != 2 || out.StepsMissing {
+			t.Errorf("Steps=%d (missing=%v), want 2", out.Steps, out.StepsMissing)
+		}
+		if out.PromptTokens != 260 || out.PromptTokensMissing {
+			t.Errorf("PromptTokens=%d (missing=%v), want 260", out.PromptTokens, out.PromptTokensMissing)
+		}
+		if out.OutputTokens != 50 || out.OutputTokensMissing {
+			t.Errorf("OutputTokens=%d (missing=%v), want 50", out.OutputTokens, out.OutputTokensMissing)
+		}
+		if math.Abs(out.CostUSD-0.0035) > 1e-9 || out.CostUSDMissing {
+			t.Errorf("CostUSD=%v (missing=%v), want 0.0035", out.CostUSD, out.CostUSDMissing)
+		}
+		if !out.ToolCallsMissing || !out.ToolErrorsMissing {
+			t.Errorf("expected ToolCallsMissing and ToolErrorsMissing to remain true when no tool events arrived, got %+v", out)
+		}
+	})
+
+	t.Run("zero valid ui.Event lines serializes all six metrics as JSON null", func(t *testing.T) {
+		out := newEmptyOutcome()
+		parseManviJSONEvents("not json\n{\"type\":\"turn.end\",\"steps\":9}\n", &out)
+
+		if !out.StepsMissing || !out.ToolCallsMissing || !out.ToolErrorsMissing ||
+			!out.PromptTokensMissing || !out.OutputTokensMissing || !out.CostUSDMissing {
+			t.Fatalf("expected all missing flags to remain true, got %+v", out)
+		}
+
+		row := EpisodeRow{
+			Task:                "t1",
+			Rep:                 0,
+			Steps:               out.Steps,
+			StepsMissing:        out.StepsMissing,
+			ToolCalls:           out.ToolCalls,
+			ToolCallsMissing:    out.ToolCallsMissing,
+			ToolErrors:          out.ToolErrors,
+			ToolErrorsMissing:   out.ToolErrorsMissing,
+			PromptTokens:        out.PromptTokens,
+			PromptTokensMissing: out.PromptTokensMissing,
+			OutputTokens:        out.OutputTokens,
+			OutputTokensMissing: out.OutputTokensMissing,
+			CostUSD:             out.CostUSD,
+			CostUSDMissing:      out.CostUSDMissing,
+		}
+		raw, err := json.Marshal(row)
+		if err != nil {
+			t.Fatalf("marshal row: %v", err)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(raw, &m); err != nil {
+			t.Fatalf("unmarshal row: %v", err)
+		}
+		for _, field := range []string{"steps", "prompt_tokens", "output_tokens", "tool_calls", "tool_errors", "cost_usd"} {
+			val, ok := m[field]
+			if !ok || val != nil {
+				t.Errorf("field %q = %#v (exists=%v), want JSON null in %s", field, val, ok, string(raw))
+			}
+		}
+	})
+}
+
+func TestHeadToHeadMarkdownRendersMissingToolErrorsAndCostAsNA(t *testing.T) {
+	missingRows := []map[string]any{{
+		"task":          "t1",
+		"rep":           0,
+		"passed":        true,
+		"wall_s":        1.25,
+		"steps":         nil,
+		"prompt_tokens": nil,
+		"output_tokens": nil,
+		"tool_calls":    nil,
+		"tool_errors":   nil,
+		"cost_usd":      nil,
+	}}
+	measuredRows := []map[string]any{{
+		"task":          "t1",
+		"rep":           0,
+		"passed":        true,
+		"wall_s":        1.00,
+		"steps":         2,
+		"prompt_tokens": 100,
+		"output_tokens": 50,
+		"tool_calls":    1,
+		"tool_errors":   0,
+		"cost_usd":      0.0125,
+	}}
+
+	missingStats := ComputeHarnessStats("manvi-cli", "/bin/manvi", missingRows)
+	if !missingStats.ToolErrorsMissing || !missingStats.CostUSDMissing {
+		t.Fatalf("expected ToolErrorsMissing and CostUSDMissing on missingStats, got %+v", missingStats)
+	}
+	if !missingStats.PerTask["t1"].ToolErrorsMissing || !missingStats.PerTask["t1"].CostUSDMissing {
+		t.Fatalf("expected PerTask missing flags, got %+v", missingStats.PerTask["t1"])
+	}
+
+	measuredStats := ComputeHarnessStats("manvi", "", measuredRows)
+	if measuredStats.ToolErrorsMissing || measuredStats.CostUSDMissing {
+		t.Fatalf("unexpected missing flags on measuredStats: %+v", measuredStats)
+	}
+
+	md := RenderHeadToHeadMarkdown(HeadToHeadReport{
+		Tag:             "test",
+		ScheduleMode:    "interleaved",
+		Seed:            1,
+		Repeat:          1,
+		Tasks:           []string{"t1"},
+		ActiveHarnesses: []string{"manvi", "manvi-cli"},
+		Harnesses:       []HarnessSummaryStats{measuredStats, missingStats},
+	})
+	if !strings.Contains(md, "| manvi-cli | ok | 1/1 | 0 | 100.0% |") || !strings.Contains(md, "| n/a | n/a |") {
+		t.Fatalf("expected n/a for missing tool errors and cost in summary table:\n%s", md)
+	}
+	if !strings.Contains(md, "| t1 | manvi-cli |") || !strings.Contains(md, "| n/a |\n") {
+		t.Fatalf("expected n/a for missing tool errors in per-task table:\n%s", md)
+	}
+	if !strings.Contains(md, "| 0 | 0.0125 |") {
+		t.Fatalf("expected measured 0 tool errors and 0.0125 cost for manvi:\n%s", md)
 	}
 }
 

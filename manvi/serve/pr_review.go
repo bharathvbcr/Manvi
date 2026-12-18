@@ -208,6 +208,13 @@ type PRReviewParams struct {
 	// RunAffectedTests controls whether DevMap-selected affected tests execute
 	// during the review. Opt-in: nil defaults to false.
 	RunAffectedTests *bool `json:"run_affected_tests,omitempty"`
+	// DisableDevMap disables DevMap blast analysis, call-graph slices, clone/skeleton
+	// context, and DevMap reviewer tools for clean ablation benchmarking.
+	DisableDevMap bool `json:"disable_devmap,omitempty"`
+	// DisableDevCouncil disables DevCouncil pr-gate, dcverify, and dcgrep
+	// deterministic verification and omits the gate section from reviewer prompts
+	// for clean ablation benchmarking.
+	DisableDevCouncil bool `json:"disable_devcouncil,omitempty"`
 }
 
 // PRInlineComment is one structured inline PR comment returned to prgateapp.
@@ -823,8 +830,21 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 	}
 
 	// Compute diff scope (supporting incremental re-push diffing + DevMap slicing).
-	impactRunner := m.devmapImpactRunner(root, params.HeadSHA)
-	diffScope, err := buildPRDiffScope(runCtx, root, mergeBase, params.HeadSHA, params.LastReviewedSHA, params.DevMapSlices, impactRunner)
+	var impactRunner prImpactRunner
+	devmapSlices := params.DevMapSlices
+	if params.DisableDevMap {
+		devmapSlices = nil
+		impactRunner = func(_ context.Context, since string) prImpactView {
+			return prImpactView{report: PRDevMapImpact{
+				Status: PRDevMapImpactSkipped,
+				Reason: "disabled by caller (--no-devmap)",
+				Since:  since,
+			}}
+		}
+	} else {
+		impactRunner = m.devmapImpactRunner(root, params.HeadSHA)
+	}
+	diffScope, err := buildPRDiffScope(runCtx, root, mergeBase, params.HeadSHA, params.LastReviewedSHA, devmapSlices, impactRunner)
 	if err != nil {
 		return zero, &Error{Code: ErrInternal, Message: fmt.Sprintf("compute review diff scope: %v", err)}
 	}
@@ -838,10 +858,36 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		gateImpact = impactRunner(runCtx, mergeBase)
 	}
 	gateBlastDoc, gateBlastErr := gateBlast(gateImpact, mergeBase)
-	gate, coverage := m.runPRGate(runCtx, root, params.BaseSHA, mergeBase, params.HeadSHA, params.CoveragePath, gateBlastDoc, gateBlastErr)
-	mergePRGateSARIFInputs(&gate, root, params.SARIFInputs)
-	grepClient, grepStatus, grepReason := m.resolvePRReviewGrepClient(root)
-	verification := m.runPRVerificationChecks(runCtx, root, coverage, gateBlastDoc, params.DevMapSlices, params, grepStatus, grepReason)
+	var (
+		gate         prgate.Report
+		coverage     PRReviewCoverage
+		grepClient   PRReviewGrepClient
+		grepStatus   string
+		grepReason   string
+		verification PRReviewVerification
+	)
+	if params.DisableDevCouncil {
+		gate = prgate.Evaluate(prgate.EvalInput{
+			Mode:         "off",
+			BaseSHA:      params.BaseSHA,
+			HeadSHA:      params.HeadSHA,
+			MergeBaseSHA: mergeBase,
+		})
+		coverage = PRReviewCoverage{
+			Measured:      false,
+			Status:        PRCheckNotRun,
+			CoveragePath:  strings.TrimSpace(params.CoveragePath),
+			SkippedReason: "disabled by caller (--no-devcouncil)",
+		}
+		verification = PRReviewVerification{
+			Checks: []PRVerificationCheck{},
+		}
+	} else {
+		gate, coverage = m.runPRGate(runCtx, root, params.BaseSHA, mergeBase, params.HeadSHA, params.CoveragePath, gateBlastDoc, gateBlastErr)
+		mergePRGateSARIFInputs(&gate, root, params.SARIFInputs)
+		grepClient, grepStatus, grepReason = m.resolvePRReviewGrepClient(root)
+		verification = m.runPRVerificationChecks(runCtx, root, coverage, gateBlastDoc, devmapSlices, params, grepStatus, grepReason)
+	}
 	prContext := m.buildPRContext(runCtx, root, params.HeadSHA, diffScope)
 	// Review learnings are read as they were at the merge base, so the pull
 	// request under review cannot add or edit one to quiet its own review. A
@@ -861,7 +907,7 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 	rubric := resolvePRRubric(params.Rubric)
 
 	var devmapClient DevmapClient
-	if m.Deps.Devmap != nil {
+	if !params.DisableDevMap && m.Deps.Devmap != nil {
 		devmapClient = m.Deps.Devmap(root)
 	}
 	maxSteps := m.Deps.MaxReviewerSteps
@@ -1066,6 +1112,10 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 				Severity:   f.Severity,
 				Summary:    truncateReviewText(f.Summary, 1024),
 				Location:   loc,
+				Quote:      truncateReviewText(f.Quote, 1024),
+				Persona:    f.Persona,
+				Category:   f.Category,
+				Confidence: f.Confidence,
 				Resolution: dc.ResolutionOpen,
 			})
 			seen := recordedFinding{record: len(recordFindings) - 1, inline: -1}
@@ -1117,21 +1167,26 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		critSum := sha256.Sum256([]byte("pr-review:" + params.BaseSHA + ".." + params.HeadSHA))
 		criterionSHA256 = hex.EncodeToString(critSum[:])
 	}
-	record := dc.ReviewRecord{
-		Schema:                dc.ReviewRecordSchema,
-		TaskID:                taskID,
-		AcceptanceCriterionID: acceptanceCriterionID,
-		SubjectHash:           subjectHash,
-		CriterionSHA256:       criterionSHA256,
-		Harness:               "manvi-serve",
-		Rubric:                rubric,
-		Isolation: dc.ReviewIsolation{
+	verdict := prVerdict(gate, completedCount, len(personas), recordFindings, prReviewIncomplete(diffScope.FilesOmitted), unanchored, reviewersAtCap, diffScope.IncrementalFromSHA, len(diffScope.FilesSkipped), verification.Checks)
+	recordVerdict := dc.VerdictPassed
+	if verdict.Recommendation == PRVerdictChangesRequired || isoProbe != dc.IsolationPassed {
+		recordVerdict = dc.VerdictFailed
+	}
+	record := dc.NewReviewRecord(
+		taskID,
+		acceptanceCriterionID,
+		subjectHash,
+		criterionSHA256,
+		"manvi-serve",
+		rubric,
+		dc.ReviewIsolation{
 			Probe:  isoProbe,
 			Detail: isoDetail,
 		},
-		Reviewers: reviewerRuns,
-		Findings:  recordFindings,
-	}
+		reviewerRuns,
+		recordFindings,
+		recordVerdict,
+	)
 
 	keyID, privKey, pubKeyB64, keyErr := m.signingKey()
 	if keyErr != nil {
@@ -1155,7 +1210,6 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		storeReviewID = id
 	}
 
-	verdict := prVerdict(gate, completedCount, len(personas), recordFindings, prReviewIncomplete(diffScope.FilesOmitted), unanchored, reviewersAtCap, diffScope.IncrementalFromSHA, len(diffScope.FilesSkipped), verification.Checks)
 	gateDigest, err := prGateDigest(gate)
 	if err != nil {
 		return zero, &Error{Code: ErrInternal, Message: err.Error()}
@@ -1608,7 +1662,9 @@ func buildIsolatedPersonaPrompt(persona PRReviewPersona, rubric dc.ReviewRubric,
 			}
 		}
 	}
-	writePRGateSection(&b, gate)
+	if !params.DisableDevCouncil {
+		writePRGateSection(&b, gate)
+	}
 	writePRLearningsSection(&b, pctx.learnings)
 	writePROmissionsSection(&b, scope.FilesOmitted)
 	if scope.Impact.report.Status != "" {
@@ -2354,13 +2410,15 @@ func invokeMeteredReviewResponse(ctx context.Context, provider llm.Provider, req
 }
 
 type personaFinding struct {
-	ID       string
-	Severity dc.FindingSeverity
-	Path     string
-	Line     int
-	Quote    string
-	Summary  string
-	Persona  string
+	ID         string
+	Severity   dc.FindingSeverity
+	Path       string
+	Line       int
+	Quote      string
+	Summary    string
+	Persona    string
+	Category   string
+	Confidence string
 }
 
 // reviewReply is the JSON a reviewer is asked to return. Findings is a
@@ -2369,12 +2427,14 @@ type personaFinding struct {
 type reviewReply struct {
 	Summary  string `json:"summary"`
 	Findings *[]struct {
-		ID       string `json:"id"`
-		Severity string `json:"severity"`
-		Path     string `json:"path"`
-		Line     int    `json:"line"`
-		Quote    string `json:"quote"`
-		Summary  string `json:"summary"`
+		ID         string `json:"id"`
+		Severity   string `json:"severity"`
+		Path       string `json:"path"`
+		Line       int    `json:"line"`
+		Quote      string `json:"quote"`
+		Summary    string `json:"summary"`
+		Category   string `json:"category,omitempty"`
+		Confidence string `json:"confidence,omitempty"`
 	} `json:"findings"`
 }
 
@@ -2418,13 +2478,15 @@ func parsePersonaResponse(persona, raw string) (string, []personaFinding, error)
 			sev = dc.SeverityNit
 		}
 		out = append(out, personaFinding{
-			ID:       strings.TrimSpace(f.ID),
-			Severity: sev,
-			Path:     strings.TrimSpace(f.Path),
-			Line:     f.Line,
-			Quote:    f.Quote,
-			Summary:  strings.TrimSpace(f.Summary),
-			Persona:  persona,
+			ID:         strings.TrimSpace(f.ID),
+			Severity:   sev,
+			Path:       strings.TrimSpace(f.Path),
+			Line:       f.Line,
+			Quote:      f.Quote,
+			Summary:    strings.TrimSpace(f.Summary),
+			Persona:    persona,
+			Category:   strings.TrimSpace(f.Category),
+			Confidence: strings.TrimSpace(f.Confidence),
 		})
 	}
 	return strings.TrimSpace(parsed.Summary), out, nil
