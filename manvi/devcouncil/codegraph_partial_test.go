@@ -369,3 +369,25 @@ func TestCodeQueryCompletenessOnRealExploreKeepsHoistingAndEnvelopes(t *testing.
 		t.Errorf("walk_incomplete fields = %d, want 5", got)
 	}
 }
+
+func TestCodeQueryResponseSerializesCompletenessFlagsBeforeAnswer(t *testing.T) {
+	s := newPartialStub(t)
+	s.setStatus(t, false, "parser fallback on 1 file")
+	s.setReply(t, "impact", `{"items":[],"resolution":"Available","shown":0,"total":5,"hidden":5,"tokens_used":20,"truncated":true,"walk_incomplete":true}`)
+
+	res, _ := s.call(t, false, map[string]any{"kind": "impact", "query": "Foo"})
+	answerIdx := strings.Index(res.Text, `"answer":`)
+	if answerIdx < 0 {
+		t.Fatalf("response missing \"answer\":\n%s", res.Text)
+	}
+	for _, key := range []string{`"answer_is_partial":`, `"completeness":`, `"degraded":`, `"stale":`} {
+		idx := strings.Index(res.Text, key)
+		if idx < 0 {
+			t.Errorf("response missing %s:\n%s", key, res.Text)
+			continue
+		}
+		if idx >= answerIdx {
+			t.Errorf("%s (offset %d) must precede \"answer\": (offset %d)\n%s", key, idx, answerIdx, res.Text)
+		}
+	}
+}

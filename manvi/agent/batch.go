@@ -671,6 +671,14 @@ func jsonKindName(val jsontext.Value) string {
 	}
 }
 
+func isJSONObject(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	if len(trimmed) < 2 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
+		return false
+	}
+	return jsontext.Value(trimmed).IsValid()
+}
+
 // batchKeep is the part of one answer the call asked to keep, and a line that
 // says what was left out. A filtered answer that did not say so would read as
 // the whole answer. whole is true only when nothing at all was left out: no
@@ -684,6 +692,28 @@ func batchKeep(slot *batchSlot, budget int) (text string, whole bool) {
 		lines = lines[:n-1]
 	}
 	total := len(lines)
+	if slot.filter == nil && budget > 0 && isJSONObject(slot.result.Text) {
+		overBytes := len(slot.result.Text) > budget
+		overLines := slot.limit > 0 && total > slot.limit
+		if overBytes {
+			capped, truncated := tools.CapTextToBytes(slot.item.Tool, slot.result.Text, budget)
+			if !strings.HasSuffix(capped, "\n") {
+				capped += "\n"
+			}
+			return capped, !truncated
+		}
+		if overLines {
+			compact := jsontext.Value(strings.TrimSpace(slot.result.Text))
+			if err := compact.Compact(); err == nil && len(compact) <= budget {
+				return string(compact) + "\n", true
+			}
+			capped, truncated := tools.CapTextToBytes(slot.item.Tool, slot.result.Text, budget)
+			if !strings.HasSuffix(capped, "\n") {
+				capped += "\n"
+			}
+			return capped, !truncated
+		}
+	}
 	var kept strings.Builder
 	matched, shown := 0, 0
 	clipped := false
@@ -714,7 +744,7 @@ func batchKeep(slot *batchSlot, budget int) (text string, whole bool) {
 	switch {
 	case slot.filter != nil:
 		fmt.Fprintf(&kept, "[%d of %d lines matched; %d shown]\n", matched, total, shown)
-	case shown < total:
+	case shown < total && !(clipped && shown == 0 && total == 1):
 		fmt.Fprintf(&kept, "[%d of %d lines shown; raise max_lines or read the rest on its own]\n", shown, total)
 	}
 	return kept.String(), slot.filter == nil && !clipped && shown == total

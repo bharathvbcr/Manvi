@@ -760,13 +760,6 @@ func capJSONObjectToBytes(toolName, text string, maxBytes int) (string, bool) {
 // trimming for JSON objects before falling back to TruncateHeadTail, a compact
 // marker, or UTF-8 clipping when maxBytes is too small for the full notice.
 func CapTextToBytes(toolName, text string, maxBytes int) (string, bool) {
-	return capTextToBytes(toolName, text, maxBytes)
-}
-
-// capTextToBytes truncates text to fit within maxBytes, preferring JSON-aware
-// trimming for JSON objects before falling back to TruncateHeadTail, a compact
-// marker, or UTF-8 clipping when maxBytes is too small for the full notice.
-func capTextToBytes(toolName, text string, maxBytes int) (string, bool) {
 	if maxBytes <= 0 || len(text) <= maxBytes {
 		return text, false
 	}
@@ -841,7 +834,7 @@ func capContentToBytes(toolName string, content llm.Content, maxBytes int) (llm.
 			share = remBudget / remCount
 		}
 		tb := content[ci].(llm.TextBlock)
-		capped, did := capTextToBytes(toolName, tb.Text, share)
+		capped, did := CapTextToBytes(toolName, tb.Text, share)
 		if did {
 			truncated = true
 		}
@@ -880,7 +873,7 @@ func (r *Registry) EnableOutputCap() error {
 				e.Result.OnShown = nil
 			}
 		} else if len(e.Result.Text) > view.MaxBytes {
-			if capped, truncated := capTextToBytes(e.Call.Name, e.Result.Text, view.MaxBytes); truncated {
+			if capped, truncated := CapTextToBytes(e.Call.Name, e.Result.Text, view.MaxBytes); truncated {
 				e.Result.Text = capped
 				e.Result.OnShown = nil
 			}

@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
 	"strings"
@@ -351,6 +352,163 @@ func TestBatchBoundsBytesAsWellAsLines(t *testing.T) {
 	}
 	if !strings.Contains(text, "byte bound") || strings.Contains(text, "second line") {
 		t.Errorf("the clip must be named and nothing after the line that did not fit kept:\n%.300s", text)
+	}
+}
+
+func TestBatchSingleLineNonJSONOmitsRaiseMaxLinesWhenClippedAtZero(t *testing.T) {
+	h := build(t, []replay.Turn{
+		toolTurn("b1", tools.BatchToolName, `{"calls":[{"tool":"minified"}]}`),
+		textTurn("done"),
+	}, nil)
+	withBatch(t, h)
+	registerBatchable(t, h, "minified", func(context.Context, tools.Call) tools.Result {
+		return tools.Result{Text: strings.Repeat("x", maxBatchCallBytes+1024)}
+	})
+	if _, err := h.loop.Run(context.Background(), userMsg("go")); err != nil {
+		t.Fatal(err)
+	}
+	text := toolResults(t, h)["b1"]
+	if !strings.Contains(text, "byte bound") {
+		t.Errorf("expected byte bound note in:\n%s", text)
+	}
+	if strings.Contains(text, "raise max_lines") {
+		t.Errorf("single-line non-JSON payload clipped at 0 lines must not suggest raise max_lines:\n%s", text)
+	}
+}
+
+func TestBatchCapsOversizedSingleLineJSONWithinBudget(t *testing.T) {
+	var matches []map[string]any
+	for i := range 600 {
+		matches = append(matches, map[string]any{
+			"path": fmt.Sprintf("pkg/module%03d/handler.go", i),
+			"line": i + 1,
+			"text": fmt.Sprintf("func HandleRequest%03d(ctx context.Context) error { return processNeedle(%d) }", i, i),
+		})
+	}
+	raw, err := json.Marshal(map[string]any{
+		"pattern":   "processNeedle",
+		"truncated": true,
+		"count":     len(matches),
+		"matches":   matches,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(raw) <= maxBatchCallBytes {
+		t.Fatalf("fixture is %d bytes, want > %d", len(raw), maxBatchCallBytes)
+	}
+
+	var shown atomic.Int64
+	h := build(t, []replay.Turn{
+		toolTurn("b1", tools.BatchToolName, `{"calls":[{"tool":"devcouncil_grep"}]}`),
+		textTurn("done"),
+	}, nil)
+	withBatch(t, h)
+	registerBatchable(t, h, "devcouncil_grep", func(context.Context, tools.Call) tools.Result {
+		return tools.Result{
+			Text:    string(raw),
+			OnShown: func() { shown.Add(1) },
+		}
+	})
+	if _, err := h.loop.Run(context.Background(), userMsg("go")); err != nil {
+		t.Fatal(err)
+	}
+	text := toolResults(t, h)["b1"]
+	if strings.Contains(text, "raise max_lines") {
+		t.Errorf("capped JSON batch result must not contain raise max_lines:\n%s", text)
+	}
+	if shown.Load() != 0 {
+		t.Errorf("OnShown fired %d times on truncated JSON batch result, want 0", shown.Load())
+	}
+	header := "## [1] devcouncil_grep\n"
+	idx := strings.Index(text, header)
+	if idx < 0 {
+		t.Fatalf("missing section header %q in:\n%s", header, text)
+	}
+	body := strings.TrimSpace(text[idx+len(header):])
+	if len(body) == 0 || len(body) > maxBatchCallBytes {
+		t.Fatalf("capped JSON body len = %d, want 1..%d", len(body), maxBatchCallBytes)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(body), &parsed); err != nil {
+		t.Fatalf("batch JSON body is not valid JSON: %v\n%.400s", err, body)
+	}
+	if trunc, _ := parsed["output_truncated"].(bool); !trunc {
+		t.Errorf("output_truncated = %v, want true", parsed["output_truncated"])
+	}
+	if origTrunc, _ := parsed["truncated"].(bool); !origTrunc {
+		t.Errorf("protected key truncated = %v, want true", parsed["truncated"])
+	}
+}
+
+func TestBatchPreservesCodeGraphMetadataOnOversizedMultilineResult(t *testing.T) {
+	items := make([]map[string]any, 0, 260)
+	for i := range 260 {
+		items = append(items, map[string]any{
+			"file":      fmt.Sprintf("pkg/sub_%03d/file_%03d.go", i, i),
+			"line":      i + 1,
+			"signature": fmt.Sprintf("func Handler%03d(ctx context.Context, req *Request) (*Response, error) // %s", i, strings.Repeat("x", 90)),
+		})
+	}
+	answerJSON, err := json.Marshal(map[string]any{
+		"definitions": map[string]any{
+			"items":     items,
+			"truncated": true,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Construct a pretty-printed >200-line and >32 KiB devcouncil_code envelope.
+	envelope := map[string]any{
+		"answer":            jsontext.Value(answerJSON),
+		"answer_is_partial": true,
+		"completeness":      map[string]any{"reasons": []string{"truncated", "stale_index"}},
+		"degraded":          []string{"index generation 7 is older than the working tree"},
+		"kind":              "explore",
+		"stale":             true,
+	}
+	raw, err := json.Marshal(envelope, jsontext.WithIndent("  "), json.Deterministic(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(raw) <= maxBatchCallBytes || strings.Count(string(raw), "\n") <= defaultBatchLines {
+		t.Fatalf("fixture len=%d lines=%d, want >%d bytes and >%d lines",
+			len(raw), strings.Count(string(raw), "\n"), maxBatchCallBytes, defaultBatchLines)
+	}
+
+	var shown atomic.Int64
+	h := build(t, []replay.Turn{
+		toolTurn("b1", tools.BatchToolName, `{"calls":[{"tool":"devcouncil_code"}]}`),
+		textTurn("done"),
+	}, nil)
+	withBatch(t, h)
+	registerBatchable(t, h, "devcouncil_code", func(context.Context, tools.Call) tools.Result {
+		return tools.Result{
+			Text:    string(raw),
+			OnShown: func() { shown.Add(1) },
+		}
+	})
+	if _, err := h.loop.Run(context.Background(), userMsg("go")); err != nil {
+		t.Fatal(err)
+	}
+	text := toolResults(t, h)["b1"]
+	if shown.Load() != 0 {
+		t.Errorf("OnShown fired %d times on truncated devcouncil_code batch result, want 0", shown.Load())
+	}
+	for _, key := range []string{`"answer_is_partial"`, `"completeness"`, `"degraded"`, `"stale"`} {
+		if !strings.Contains(text, key) {
+			t.Errorf("truncated devcouncil_code batch result dropped %s", key)
+		}
+	}
+	header := "## [1] devcouncil_code\n"
+	idx := strings.Index(text, header)
+	if idx < 0 {
+		t.Fatalf("missing section header %q", header)
+	}
+	body := strings.TrimSpace(text[idx+len(header):])
+	if len(body) > maxBatchCallBytes {
+		t.Errorf("devcouncil_code batch body len = %d, want <= %d", len(body), maxBatchCallBytes)
 	}
 }
 

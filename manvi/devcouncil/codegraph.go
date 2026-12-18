@@ -256,18 +256,18 @@ func (r *Registry) codeQuery(ctx context.Context, call tools.Call) tools.Result 
 }
 
 // codeQueryResponse is the ordered JSON envelope for devcouncil_code.
-// IndexNotice is first so a stale-index warning is read before the answer
-// without string-splicing serialized JSON.
+// Metadata and completeness flags appear before Answer so line slicing or
+// head-tail truncation never clips partiality, staleness, or degraded notices.
 type codeQueryResponse struct {
 	IndexNotice     string             `json:"index_notice,omitempty"`
-	Answer          jsontext.Value     `json:"answer"`
+	Kind            string             `json:"kind"`
 	AnswerIsPartial bool               `json:"answer_is_partial,omitzero"`
+	Stale           bool               `json:"stale,omitzero"`
+	IndexGeneration *int               `json:"index_generation,omitempty"`
 	Completeness    *graphCompleteness `json:"completeness,omitempty"`
 	Degraded        []string           `json:"degraded,omitempty"`
-	IndexGeneration *int               `json:"index_generation,omitempty"`
-	Kind            string             `json:"kind"`
 	SharedEnvelope  map[string]any     `json:"shared_envelope,omitempty"`
-	Stale           bool               `json:"stale,omitzero"`
+	Answer          jsontext.Value     `json:"answer"`
 }
 
 func cleanDegradedNotes(notes []string) []string {
