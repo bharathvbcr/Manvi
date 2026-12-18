@@ -1052,13 +1052,26 @@ func buildBwrapArgs(spec WorkspaceSpec, seccompFD int) ([]string, error) {
 		}
 	}
 
-	// Hide existing repository secret directories and secret files.
+	// Hide existing repository secret directories and secret files. A path
+	// under a directory already masked is skipped: the read-only tmpfs over the
+	// outer directory hides it, and bwrap could not create its mount point in
+	// that read-only tmpfs anyway ("Can't mkdir ...: Read-only file system"),
+	// which failed the whole sandbox (manvibench protects bench/ and
+	// bench/tasks/ together).
+	var maskedSecretDirs []string
 	for _, sdir := range dedupeSorted(spec.RepoSecretDirs) {
+		if isPathWithinAny(sdir, maskedSecretDirs) {
+			continue
+		}
 		if info, err := os.Lstat(sdir); err == nil && info.IsDir() {
 			args = append(args, "--tmpfs", sdir, "--remount-ro", sdir)
+			maskedSecretDirs = append(maskedSecretDirs, sdir)
 		}
 	}
 	for _, sfile := range dedupeSorted(spec.RepoSecretFiles) {
+		if isPathWithinAny(sfile, maskedSecretDirs) {
+			continue
+		}
 		if info, err := os.Lstat(sfile); err == nil && !info.IsDir() {
 			args = append(args, "--ro-bind", "/dev/null", sfile)
 		}
