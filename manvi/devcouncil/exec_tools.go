@@ -114,6 +114,12 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 	if err != nil {
 		return unavailable("the ref snapshot taken before the command", err)
 	}
+	guardFinished := false
+	defer func() {
+		if !guardFinished {
+			_, _ = r.guardFinish(context.WithoutCancel(ctx), run, args.Command)
+		}
+	}()
 
 	const localExecTimeout = 5 * time.Minute
 	activeTimeout := localExecTimeout
@@ -131,7 +137,20 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 		activeTimeout = offloadTimeout
 		outText, exitCode, timedOut, runErr, offloaded = r.tryForgeOffload(offloadCtx, args.Command)
 	}
+	var leaseNotes []string
 	if !offloaded {
+		// Acquire a PID-bound Mac host build lease outside containedShellArgv
+		// (never inside the Seatbelt/bwrap sandbox) using its own capped wait
+		// independent of the 5-minute command execution timeout.
+		releaseLease, leaseAcquired, leaseNote, leaseErr := r.acquireMacLease(ctx, args.Command, "adhoc", "manvi:exec")
+		if leaseErr != nil {
+			return tools.Errorf("acquiring Mac build lease: %v", leaseErr)
+		}
+		if leaseNote != "" {
+			leaseNotes = append(leaseNotes, leaseNote)
+		}
+		defer releaseLease()
+
 		activeTimeout = localExecTimeout
 		cmdCtx, cancel := context.WithTimeout(ctx, localExecTimeout)
 		defer cancel()
@@ -145,12 +164,13 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 		defer func() { _ = wrapped.Close() }()
 
 		start = time.Now()
-		outText, exitCode, timedOut, runErr = runArgvWithEnv(cmdCtx, r.deps.Root, wrapped.Argv, r.localEnvOnly(r.deps.Root), wrapped.ExtraFiles...)
+		outText, exitCode, timedOut, runErr = runArgvWithEnv(cmdCtx, r.deps.Root, wrapped.Argv, r.localEnvOnlyFor(r.deps.Root, leaseAcquired), wrapped.ExtraFiles...)
 	}
 	elapsed := time.Since(start)
 
 	res := r.commandResult(args.Command, decision, outText, exitCode, timedOut, runErr, elapsed, activeTimeout)
 	// After the command however it ended, including a timeout or a failure.
+	guardFinished = true
 	violation, between := r.guardFinish(ctx, run, args.Command)
 	if violation != nil {
 		res = violation.withViolation(res)
@@ -158,6 +178,7 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 	if between != nil {
 		res = between.withViolation(res)
 	}
+	res.Degraded = append(res.Degraded, leaseNotes...)
 	res.Degraded = append(res.Degraded, run.notes...)
 	return res
 }
@@ -245,7 +266,11 @@ func runArgvWithEnv(ctx context.Context, dir string, argv, env []string, extraFi
 // when nothing was. GOMAXPROCS is never set: it would change the runtime of the
 // very tests being run.
 func (r *Registry) localExecEnv(dir string) (env []string, note string) {
-	env = sanitizedEnv(dir)
+	return r.localExecEnvFor(dir, macLeaseBrokerEnvActive())
+}
+
+func (r *Registry) localExecEnvFor(dir string, hostBrokerActive bool) (env []string, note string) {
+	env = sanitizedEnvFor(dir, hostBrokerActive)
 	if r == nil || r.deps.PressureSnapshot == nil {
 		return env, ""
 	}
@@ -271,7 +296,11 @@ func (r *Registry) localExecEnv(dir string) (env []string, note string) {
 
 // localEnvOnly is localExecEnv for a caller with nowhere to put the note.
 func (r *Registry) localEnvOnly(dir string) []string {
-	env, _ := r.localExecEnv(dir)
+	return r.localEnvOnlyFor(dir, macLeaseBrokerEnvActive())
+}
+
+func (r *Registry) localEnvOnlyFor(dir string, hostBrokerActive bool) []string {
+	env, _ := r.localExecEnvFor(dir, hostBrokerActive)
 	return env
 }
 
@@ -362,39 +391,51 @@ func clampBuildParallelism(env []string, limit int) ([]string, []string) {
 // hook directories (.git/hooks, .husky, .githooks) and fsmonitor programs
 // cannot execute code outside the command gate.
 func sanitizedEnv(dir string) []string {
+	return sanitizedEnvFor(dir, macLeaseBrokerEnvActive())
+}
+
+func sanitizedEnvFor(dir string, hostBrokerActive bool) []string {
 	env := make([]string, 0, len(childEnvAllowlist)+6)
 	pathIdx := -1
 	for _, name := range childEnvAllowlist {
+		if hostBrokerActive && (name == "WAYLODE_LEASE_BIN" || name == "GITPULSE_LEASE_BIN") {
+			continue
+		}
 		if value, ok := os.LookupEnv(name); ok {
 			if name == "PATH" {
+				if hostBrokerActive {
+					value = stripLeaseShimDirsFromPATH(value, os.Getenv("WAYLODE_LEASE_BIN"), os.Getenv("GITPULSE_LEASE_BIN"))
+				}
 				pathIdx = len(env)
 			}
 			env = append(env, name+"="+value)
 		}
 	}
 	// Preserve Waylode's lease-shim directory ahead of raw toolchain binaries on
-	// PATH so Manvi inherits lease-shim routing without Forge client dependencies.
-	// Only that one directory is added, and only when it is one the operator's
-	// environment could name honestly; see leaseShimDir.
-	if leaseBin := leaseShimDir(dir); leaseBin != "" {
-		if pathIdx >= 0 {
-			curPath := strings.TrimPrefix(env[pathIdx], "PATH=")
-			found := false
-			for _, p := range filepath.SplitList(curPath) {
-				if p == leaseBin {
-					found = true
-					break
+	// PATH only when the Mac host lease broker is NOT active (legacy fallback).
+	// When the host broker is active, leases are coordinated on the host outside
+	// containment, so child PATH never carries WAYLODE_LEASE_BIN.
+	if !hostBrokerActive {
+		if leaseBin := leaseShimDir(dir); leaseBin != "" {
+			if pathIdx >= 0 {
+				curPath := strings.TrimPrefix(env[pathIdx], "PATH=")
+				found := false
+				for _, p := range filepath.SplitList(curPath) {
+					if p == leaseBin {
+						found = true
+						break
+					}
 				}
-			}
-			if !found {
-				if curPath == "" {
-					env[pathIdx] = "PATH=" + leaseBin
-				} else {
-					env[pathIdx] = "PATH=" + leaseBin + string(os.PathListSeparator) + curPath
+				if !found {
+					if curPath == "" {
+						env[pathIdx] = "PATH=" + leaseBin
+					} else {
+						env[pathIdx] = "PATH=" + leaseBin + string(os.PathListSeparator) + curPath
+					}
 				}
+			} else {
+				env = append(env, "PATH="+leaseBin)
 			}
-		} else {
-			env = append(env, "PATH="+leaseBin)
 		}
 	}
 	// PWD is the shell's own idea of where it is; leaving the operator's would
