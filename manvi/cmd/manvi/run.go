@@ -409,7 +409,8 @@ func runHeadless(out, notes io.Writer, reg *flags.Registry, args []string) (err 
 	// alone was reporting a fraction as a whole: on a fan-out the children are
 	// where the work happens, so the figure a benchmark records was the small
 	// part of the bill.
-	sink.Emit(usageEvent(turnUsage(provider, model, outcome), meter.ByModel()))
+	usageEv := usageEvent(turnUsage(provider, model, outcome), meter.ByModel())
+	sink.Emit(usageEv)
 	if delegated := meter.Total(); delegated.Any() {
 		_, _ = fmt.Fprintf(notes, "manvi: of that, %d in / %d out was spent by sub-agents\n",
 			delegated.InputTokens, delegated.OutputTokens)
@@ -427,6 +428,13 @@ func runHeadless(out, notes io.Writer, reg *flags.Registry, args []string) (err 
 			_, _ = fmt.Fprintf(notes, "manvi: %s\n", n.Text)
 		}
 	}
+	turnEvents := log.Events()
+	if appendedFrom < len(turnEvents) {
+		turnEvents = turnEvents[appendedFrom:]
+	} else {
+		turnEvents = nil
+	}
+	sink.Emit(runSummaryEvent(outcome, countTurnToolErrors(turnEvents), usageEv, providerName+"/"+model))
 	return outputStatus(outcomeStatus(outcome), notes, scrubber.Clean, faceFailure(sink), answerErr)
 }
 
