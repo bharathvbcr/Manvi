@@ -55,7 +55,7 @@ Welcome to the MANVI technical documentation. MANVI (*of Manu*) is a high-perfor
   earned from real defects, the mandatory testing protocol, a definition of done,
   and the tasks themselves in dependency order.
 - [**Why MANVI is Different (Comparative Analysis)**](COMPARISON.md)  
-  Comprehensive feature matrix and deep-dive comparison against SWE-agent, OpenHands, Aider, Claude Code, Pi, Oh My Pi, Kon, and traditional Python agent frameworks.
+  Architectural summary and deep-dive comparison, paired with the versioned, source-cited [**Manvi Harness Parity Matrix**](parity/harness.md) ([`parity/harness.json`](parity/harness.json)) covering Claude Code, Codex CLI, OpenCode, Aider, and Pi.
 - [**Technical Architecture Specification**](ARCHITECTURE.md)  
   Dual-plane partition (Go IO/concurrency vs Rust CPU/determinism), stdio JSON IPC protocol, session log invariants, and complete package map.
 - [**Policy & Safety Engine Specification**](POLICY_AND_SAFETY.md)  

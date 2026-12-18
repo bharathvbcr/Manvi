@@ -542,9 +542,11 @@ step "Go — dependency surface"
 # The module itself is now a dotted path (github.com/bharathvbcr/Manvi/manvi),
 # so the domain-path filter below would report every package in this tree as an
 # unexpected dependency. Exclude it; the allowlist is for *external* packages.
+# mvdan.cc/sh/v3 parses POSIX/Bash command strings into an AST for hard command
+# policy guards in manvi/serve/policy.go.
 # modernc.org/sqlite (and its pure-Go transitive packages) provides indexed WAL
 # session persistence with on-demand event paging (manvi/session/store_sqlite.go).
-allowed_base='github\.com/awnumar/(memguard|memcall)|golang\.org/x/(crypto|exp|sys)|github\.com/bharathvbcr/DevCouncil/backend/go_orchestrator|modernc\.org/(sqlite|libc|mathutil|memory)|github\.com/dustin/go-humanize|github\.com/google/uuid|github\.com/mattn/go-isatty|github\.com/ncruces/go-strftime|github\.com/remyoudompheng/bigfft'
+allowed_base='github\.com/awnumar/(memguard|memcall)|golang\.org/x/(crypto|exp|sys)|github\.com/bharathvbcr/DevCouncil/backend/go_orchestrator|mvdan\.cc/sh/v3|modernc\.org/(sqlite|libc|mathutil|memory)|github\.com/dustin/go-humanize|github\.com/google/uuid|github\.com/mattn/go-isatty|github\.com/ncruces/go-strftime|github\.com/remyoudompheng/bigfft'
 allowed_nocgo="^(${allowed_base})(/|$)"
 # The shipped configuration adds the Gusset engine's Go side: the cgo wrapper
 # and its FFI package. Nothing else may arrive with cgo.
@@ -1499,6 +1501,15 @@ if have node; then
   printf '    covered: generated benchmark blocks in README.md and docs/COMPARISON.md match committed artifacts\n'
 else
   notcovered 'node not on PATH — benchmark documentation drift was not checked'
+fi
+
+step "Docs — harness parity matrix matches docs/parity/harness.json"
+if have node; then
+  node --test scripts/check-parity-matrix.test.mjs || fail "harness parity matrix unit tests failed"
+  npm run check:parity-matrix || fail "docs/parity/harness.json or docs/parity/harness.md failed validation — run npm run gen:parity-matrix"
+  printf '    covered: docs/parity/harness.json passes schema and citation checks and matches docs/parity/harness.md\n'
+else
+  notcovered 'node not on PATH — harness parity matrix was not checked'
 fi
 
 step "Docs — research ledger and experimental flag contract"

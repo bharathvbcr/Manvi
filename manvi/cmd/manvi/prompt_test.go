@@ -434,3 +434,27 @@ func TestArtifactAndSubagentGuidanceFollowCapabilities(t *testing.T) {
 		t.Error("YOLO mode-guidance omitted artifact mention when ArtifactToolsOffered is true")
 	}
 }
+
+func TestToolDiscoverySectionReflectsSortedExtendedGroups(t *testing.T) {
+	reg := registryWith(t, map[string]string{flags.HarnessPosture: flags.PostureYolo})
+	unsorted := []string{"work", "git", "web", "question", "mcp", "nav", "git"}
+	sorted := []string{"git", "mcp", "nav", "question", "web", "work"}
+
+	p1 := promptText(reg, PromptOptions{
+		Provider:                local.Name,
+		DynamicTools:            true,
+		AvailableExtendedGroups: unsorted,
+	})
+	p2 := promptText(reg, PromptOptions{
+		Provider:                local.Name,
+		DynamicTools:            true,
+		AvailableExtendedGroups: sorted,
+	})
+	if p1 != p2 {
+		t.Fatal("prompt text differed between unsorted and sorted AvailableExtendedGroups")
+	}
+	wantList := strings.Join(sorted, ", ")
+	if !strings.Contains(p1, wantList) {
+		t.Fatalf("tool-discovery prompt missing sorted extended group list %q:\n%s", wantList, p1)
+	}
+}

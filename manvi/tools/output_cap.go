@@ -219,6 +219,12 @@ func toolTruncationHint(toolName string) string {
 		return "narrow with a more specific pattern, restrict path, or lower max_results"
 	case "devcouncil_list_dir":
 		return "restrict path to a subdirectory or set recursive=false"
+	case "devcouncil_code":
+		return "narrow query or targets, lower depth, or pass a smaller budget"
+	case "devcouncil_code_extended":
+		return "narrow query, file, or route, lower limit or depth, or pass a smaller budget"
+	case "devcouncil_dev_inspect":
+		return "query a narrower section or pass task_id when section=gaps"
 	default:
 		return ""
 	}
@@ -275,7 +281,13 @@ var protectedJSONKeys = map[string]bool{
 	"unrecorded_sites":     true,
 	"unresolved_namesakes": true,
 	"shared_envelope":      true,
+	// devcouncil_dev_inspect envelope identity fields.
+	"binary":    true,
+	"section":   true,
+	"exit_code": true,
 }
+
+const maxJSONShrinkDepth = 8
 
 type jsonShrinkField struct {
 	key        string
@@ -284,9 +296,241 @@ type jsonShrinkField struct {
 	isObject   bool
 	elems      []jsontext.Value
 	elemPrefix []int // elemPrefix[i] is total bytes of elems[:i]
-	objRaw     jsontext.Value
 	strVal     string
+	objRaw     jsontext.Value
 	shrunk     bool
+}
+
+func collectShrinkFields(obj map[string]jsontext.Value) []*jsonShrinkField {
+	var fields []*jsonShrinkField
+	for k, raw := range obj {
+		if protectedJSONKeys[k] || len(raw) == 0 {
+			continue
+		}
+		switch raw[0] {
+		case '[':
+			var elems []jsontext.Value
+			if err := json.Unmarshal(raw, &elems); err != nil || len(elems) == 0 {
+				continue
+			}
+			prefix := make([]int, len(elems)+1)
+			for i, el := range elems {
+				prefix[i+1] = prefix[i] + len(el)
+			}
+			fields = append(fields, &jsonShrinkField{
+				key:        k,
+				origBytes:  len(raw),
+				isArray:    true,
+				elems:      elems,
+				elemPrefix: prefix,
+			})
+		case '"':
+			var s string
+			if err := json.Unmarshal(raw, &s); err != nil || len(s) == 0 {
+				continue
+			}
+			fields = append(fields, &jsonShrinkField{
+				key:       k,
+				origBytes: len(raw),
+				strVal:    s,
+			})
+		case '{':
+			if len(raw) <= 2 {
+				continue
+			}
+			fields = append(fields, &jsonShrinkField{
+				key:       k,
+				origBytes: len(raw),
+				isObject:  true,
+				objRaw:    raw,
+			})
+		}
+	}
+	return fields
+}
+
+func pickLargestShrinkField(fields []*jsonShrinkField) *jsonShrinkField {
+	var target *jsonShrinkField
+	for _, f := range fields {
+		if f.shrunk {
+			continue
+		}
+		if target == nil || f.origBytes > target.origBytes || (f.origBytes == target.origBytes && f.key < target.key) {
+			target = f
+		}
+	}
+	return target
+}
+
+// shrinkJSONObject recursively shrinks a compact nested JSON object to at most
+// maxBytes while preserving protectedJSONKeys at every level. If the object
+// cannot fit with any inner items or depth reaches maxJSONShrinkDepth, it
+// collapses to "{}" so the outer completeness envelope still fits maxBytes.
+func shrinkJSONObject(raw jsontext.Value, maxBytes, depth int) (jsontext.Value, int, int, bool) {
+	if len(raw) <= maxBytes {
+		return raw, 0, 0, true
+	}
+	if maxBytes < 2 {
+		return nil, 0, 0, false
+	}
+	collapse := func() (jsontext.Value, int, int, bool) {
+		omitted := len(raw) - 2
+		if omitted < 0 {
+			omitted = 0
+		}
+		return jsontext.Value("{}"), 0, omitted, true
+	}
+	if depth >= maxJSONShrinkDepth {
+		return collapse()
+	}
+
+	var obj map[string]jsontext.Value
+	if err := json.Unmarshal(raw, &obj); err != nil || len(obj) == 0 {
+		return collapse()
+	}
+
+	fields := collectShrinkFields(obj)
+	if len(fields) == 0 {
+		return collapse()
+	}
+
+	minObj := make(map[string]jsontext.Value, len(obj))
+	for k, v := range obj {
+		minObj[k] = v
+	}
+	for _, f := range fields {
+		switch {
+		case f.isArray:
+			minObj[f.key] = jsontext.Value("[]")
+		case f.isObject:
+			minObj[f.key] = jsontext.Value("{}")
+		default:
+			minObj[f.key] = jsontext.Value(`""`)
+		}
+	}
+	if minOut, err := json.Marshal(minObj, json.Deterministic(true)); err != nil || len(minOut) > maxBytes {
+		return collapse()
+	}
+
+	omittedItems := 0
+	omittedBytes := 0
+	for range len(fields) {
+		target := pickLargestShrinkField(fields)
+		if target == nil {
+			break
+		}
+
+		if target.isArray {
+			n := len(target.elems)
+			totalElemBytes := target.elemPrefix[n]
+			obj[target.key] = jsontext.Value("[]")
+			out, err := json.Marshal(obj, json.Deterministic(true))
+			if err != nil {
+				return collapse()
+			}
+			if len(out) > maxBytes {
+				omittedItems += n
+				omittedBytes += totalElemBytes
+				target.shrunk = true
+				continue
+			}
+
+			bestOut := out
+			lo, hi := 0, n-1
+			for lo < hi {
+				mid := lo + (hi-lo+1)/2
+				arrRaw, err := json.Marshal(target.elems[:mid])
+				if err != nil {
+					hi = mid - 1
+					continue
+				}
+				obj[target.key] = arrRaw
+				candOut, err := json.Marshal(obj, json.Deterministic(true))
+				if err == nil && len(candOut) <= maxBytes {
+					lo = mid
+					bestOut = candOut
+				} else {
+					hi = mid - 1
+				}
+			}
+			if lo == 0 && len(target.elems[0]) > 2 && target.elems[0][0] == '{' && depth+1 < maxJSONShrinkDepth {
+				elemBudget := maxBytes - len(out)
+				if elemBudget >= 2 {
+					if shrunkElem, subItems, subBytes, ok := shrinkJSONObject(target.elems[0], elemBudget, depth+1); ok && len(shrunkElem) > 2 {
+						if arrRaw, err := json.Marshal([]jsontext.Value{shrunkElem}); err == nil {
+							obj[target.key] = arrRaw
+							if candOut, err := json.Marshal(obj, json.Deterministic(true)); err == nil && len(candOut) <= maxBytes {
+								return jsontext.Value(candOut),
+									omittedItems + (n - 1) + subItems,
+									omittedBytes + (totalElemBytes - len(target.elems[0])) + subBytes,
+									true
+							}
+						}
+					}
+				}
+			}
+			return jsontext.Value(bestOut),
+				omittedItems + (n - lo),
+				omittedBytes + (totalElemBytes - target.elemPrefix[lo]),
+				true
+		}
+
+		if target.isObject {
+			obj[target.key] = jsontext.Value("{}")
+			out, err := json.Marshal(obj, json.Deterministic(true))
+			if err != nil {
+				return collapse()
+			}
+			if len(out) > maxBytes {
+				omittedBytes += len(target.objRaw) - 2
+				target.shrunk = true
+				continue
+			}
+			childBudget := maxBytes - (len(out) - 2)
+			if shrunkChild, subItems, subBytes, ok := shrinkJSONObject(target.objRaw, childBudget, depth+1); ok {
+				obj[target.key] = shrunkChild
+				if candOut, err := json.Marshal(obj, json.Deterministic(true)); err == nil && len(candOut) <= maxBytes {
+					return jsontext.Value(candOut), omittedItems + subItems, omittedBytes + subBytes, true
+				}
+			}
+			return jsontext.Value(out), omittedItems, omittedBytes + (len(target.objRaw) - 2), true
+		}
+
+		obj[target.key] = jsontext.Value(`""`)
+		out, err := json.Marshal(obj, json.Deterministic(true))
+		if err != nil {
+			return collapse()
+		}
+		if len(out) > maxBytes {
+			omittedBytes += len(target.strVal)
+			target.shrunk = true
+			continue
+		}
+		bestOut := out
+		bestPrefixLen := 0
+		lo, hi := 0, len(target.strVal)-1
+		for lo < hi {
+			mid := lo + (hi-lo+1)/2
+			prefix := clipUTF8Bytes(target.strVal, mid)
+			strRaw, err := json.Marshal(prefix)
+			if err != nil {
+				hi = mid - 1
+				continue
+			}
+			obj[target.key] = strRaw
+			candOut, err := json.Marshal(obj, json.Deterministic(true))
+			if err == nil && len(candOut) <= maxBytes {
+				lo = mid
+				bestOut = candOut
+				bestPrefixLen = len(prefix)
+			} else {
+				hi = mid - 1
+			}
+		}
+		return jsontext.Value(bestOut), omittedItems, omittedBytes + (len(target.strVal) - bestPrefixLen), true
+	}
+
+	return collapse()
 }
 
 func marshalJSONWithCapMeta(obj map[string]jsontext.Value, omittedItems, omittedBytes int, hintRaw jsontext.Value) ([]byte, error) {
@@ -337,50 +581,7 @@ func capJSONObjectToBytes(toolName, text string, maxBytes int) (string, bool) {
 		return "", false
 	}
 
-	var fields []*jsonShrinkField
-	for k, raw := range obj {
-		if protectedJSONKeys[k] || len(raw) == 0 {
-			continue
-		}
-		switch raw[0] {
-		case '[':
-			var elems []jsontext.Value
-			if err := json.Unmarshal(raw, &elems); err != nil || len(elems) == 0 {
-				continue
-			}
-			prefix := make([]int, len(elems)+1)
-			for i, el := range elems {
-				prefix[i+1] = prefix[i] + len(el)
-			}
-			fields = append(fields, &jsonShrinkField{
-				key:        k,
-				origBytes:  len(raw),
-				isArray:    true,
-				elems:      elems,
-				elemPrefix: prefix,
-			})
-		case '"':
-			var s string
-			if err := json.Unmarshal(raw, &s); err != nil || len(s) == 0 {
-				continue
-			}
-			fields = append(fields, &jsonShrinkField{
-				key:       k,
-				origBytes: len(raw),
-				strVal:    s,
-			})
-		case '{':
-			if len(raw) <= 2 {
-				continue
-			}
-			fields = append(fields, &jsonShrinkField{
-				key:       k,
-				origBytes: len(raw),
-				isObject:  true,
-				objRaw:    raw,
-			})
-		}
-	}
+	fields := collectShrinkFields(obj)
 	if len(fields) == 0 {
 		return "", false
 	}
@@ -422,16 +623,8 @@ func capJSONObjectToBytes(toolName, text string, maxBytes int) (string, bool) {
 
 	omittedItems := 0
 	omittedBytes := 0
-	for {
-		var target *jsonShrinkField
-		for _, f := range fields {
-			if f.shrunk {
-				continue
-			}
-			if target == nil || f.origBytes > target.origBytes || (f.origBytes == target.origBytes && f.key < target.key) {
-				target = f
-			}
-		}
+	for range len(fields) {
+		target := pickLargestShrinkField(fields)
 		if target == nil {
 			return "", false
 		}
@@ -473,6 +666,26 @@ func capJSONObjectToBytes(toolName, text string, maxBytes int) (string, bool) {
 					hi = mid - 1
 				}
 			}
+			if lo == 0 && len(target.elems[0]) > 2 && target.elems[0][0] == '{' {
+				worstItems := max(omittedItems+n+len(target.elems[0]), 1)
+				worstBytes := omittedBytes + totalElemBytes
+				obj[target.key] = jsontext.Value("[]")
+				if worstOut, err := marshalJSONWithCapMeta(obj, worstItems, worstBytes, hintRaw); err == nil && len(worstOut) <= maxBytes {
+					elemBudget := maxBytes - len(worstOut)
+					if elemBudget >= 2 {
+						if shrunkElem, subItems, subBytes, ok := shrinkJSONObject(target.elems[0], elemBudget, 1); ok && len(shrunkElem) > 2 {
+							if arrRaw, err := json.Marshal([]jsontext.Value{shrunkElem}); err == nil {
+								obj[target.key] = arrRaw
+								candItems := omittedItems + (n - 1) + subItems
+								candBytes := omittedBytes + (totalElemBytes - len(target.elems[0])) + subBytes
+								if candOut, err := marshalJSONWithCapMeta(obj, candItems, candBytes, hintRaw); err == nil && len(candOut) <= maxBytes {
+									return string(candOut), true
+								}
+							}
+						}
+					}
+				}
+			}
 			return string(bestOut), true
 		}
 
@@ -488,12 +701,19 @@ func capJSONObjectToBytes(toolName, text string, maxBytes int) (string, bool) {
 				target.shrunk = true
 				continue
 			}
-			nestedBudget := maxBytes - len(out) + 2
-			if cappedNested, ok := capJSONObjectToBytes(toolName, string(target.objRaw), nestedBudget); ok && len(cappedNested) <= nestedBudget {
-				obj[target.key] = jsontext.Value(cappedNested)
-				candBytes := omittedBytes + max(0, len(target.objRaw)-len(cappedNested))
-				if candOut, err := marshalJSONWithCapMeta(obj, omittedItems, candBytes, hintRaw); err == nil && len(candOut) <= maxBytes {
-					return string(candOut), true
+			// Reserve worst-case space for output_omitted_items and wider
+			// byte counts so recursive shrinking cannot overflow maxBytes.
+			worstItems := max(omittedItems+len(target.objRaw), 1)
+			worstBytes := omittedBytes + len(target.objRaw)
+			if worstOut, err := marshalJSONWithCapMeta(obj, worstItems, worstBytes, hintRaw); err == nil && len(worstOut) <= maxBytes {
+				childBudget := maxBytes - (len(worstOut) - 2)
+				if shrunkChild, subItems, subBytes, ok := shrinkJSONObject(target.objRaw, childBudget, 1); ok {
+					obj[target.key] = shrunkChild
+					candItems := omittedItems + subItems
+					candBytes := omittedBytes + subBytes
+					if candOut, err := marshalJSONWithCapMeta(obj, candItems, candBytes, hintRaw); err == nil && len(candOut) <= maxBytes {
+						return string(candOut), true
+					}
 				}
 			}
 			return string(out), true
@@ -533,6 +753,7 @@ func capJSONObjectToBytes(toolName, text string, maxBytes int) (string, bool) {
 		}
 		return string(bestOut), true
 	}
+	return "", false
 }
 
 // CapTextToBytes truncates text to fit within maxBytes, preferring JSON-aware

@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/bharathvbcr/Manvi/hosttelemetry"
 )
 
 // forgeRouteFallbackCode matches forge-route's ExitLocalFallback (78):
@@ -25,6 +27,10 @@ const defaultForgeOffloadTimeout = 45 * time.Minute
 // maxForgeOffloadTimeout caps any configured offload deadline so a typo cannot
 // leave an agent-authored command running unattended for days.
 const maxForgeOffloadTimeout = 4 * time.Hour
+
+// forgeOffloadGracefulStop gives forge-route a bounded window after SIGTERM to
+// invoke remote.Cancel over SSH before escalating to group SIGKILL.
+const forgeOffloadGracefulStop = 7 * time.Second
 
 // forgeRouteEnvAllowlist are non-secret configuration variables passed to
 // forge-route on top of sanitizedEnv. Operator credentials and API keys are
@@ -43,6 +49,7 @@ var forgeRouteEnvAllowlist = []string{
 	"FORGE_ROUTE_CACHE_FILE",
 	"FORGE_ROUTE_CACHE_TTL",
 	"FORGE_ROUTE_MEMGUARD_LOG",
+	"FORGE_ROUTE_STATE_FILE",
 	"FORGE_MAC_LEASE_SOCK",
 	"MANVI_LEASE_SOCK",
 	"CLAUDE_CONFIG_DIR",
@@ -69,29 +76,32 @@ func forgeOffloadEnabled() bool {
 	return false
 }
 
-// resolveForgeRouteBin is the forge-route binary to offload through, or ""
-// when offload is not to happen.
+// ResolveForgeRouteBin validates and returns the forge-route binary path, or ""
+// when offload is disabled or the binary fails validation.
 //
-// The binary is named explicitly (Deps.ForgeRouteBin, else
-// MANVI_FORGE_ROUTE_BIN) and never looked up on PATH. It must be absolute and
-// must not live inside the repository the agent writes to; otherwise a file
-// the agent wrote would run uncontained in its place. Anything else resolves to
-// "" and the command runs locally under containment.
-func (r *Registry) resolveForgeRouteBin() string {
+// The binary is named explicitly (override, else MANVI_FORGE_ROUTE_BIN) and
+// never looked up on PATH. It must be absolute and must not live inside root
+// (the agent-writable repository checkout); otherwise a file the agent wrote
+// would run uncontained in its place.
+func ResolveForgeRouteBin(root, override string) string {
 	if !forgeOffloadEnabled() {
 		return ""
 	}
-	bin := r.deps.ForgeRouteBin
+	bin := strings.TrimSpace(override)
 	if bin == "" {
 		bin = strings.TrimSpace(os.Getenv("MANVI_FORGE_ROUTE_BIN"))
 	}
 	if bin == "" || !filepath.IsAbs(bin) {
 		return ""
 	}
-	if r.deps.Root != "" && pathWithin(r.deps.Root, bin) {
+	if root != "" && pathWithin(root, bin) {
 		return ""
 	}
 	return bin
+}
+
+func (r *Registry) resolveForgeRouteBin() string {
+	return ResolveForgeRouteBin(r.deps.Root, r.deps.ForgeRouteBin)
 }
 
 // forgeOffloadTimeout returns the active deadline for commands offloaded via
@@ -154,12 +164,91 @@ func validSSHAuthSock(dir string) string {
 	return sock
 }
 
+// ForgeRouteProbeEnv returns the sanitized environment for running
+// `forge-route --probe` from Manvi's background status refresher. It applies
+// the same allowlist and opt-in SSH_AUTH_SOCK verification as command offload.
+func ForgeRouteProbeEnv(dir string) []string {
+	return forgeRouteEnvWithPressure(dir, nil)
+}
+
 func forgeRouteEnv(dir string) []string {
 	return forgeRouteEnvForWithPressure(dir, macLeaseBrokerEnvActive(), "", nil)
 }
 
 func forgeRouteEnvFor(dir string, hostBrokerActive bool, brokerSock string) []string {
 	return forgeRouteEnvForWithPressure(dir, hostBrokerActive, brokerSock, nil)
+}
+
+// defaultManviHostStatePath returns the user-owned cache path where Manvi
+// atomically publishes its combined hosttelemetry.HostSnapshot when no trusted
+// memguard state.json is present.
+func defaultManviHostStatePath() string {
+	if xdg := strings.TrimSpace(os.Getenv("XDG_CACHE_HOME")); xdg != "" && filepath.IsAbs(xdg) {
+		return filepath.Join(filepath.Clean(xdg), "manvi", "host-state.json")
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return filepath.Join(home, ".cache", "manvi", "host-state.json")
+	}
+	return filepath.Join(os.TempDir(), fmt.Sprintf("manvi-host-state-%d.json", os.Getuid()))
+}
+
+// trustedFreshStateFile reports whether path is an absolute, user-owned,
+// non-symlink regular file (not group/world writable and outside repoRoot)
+// containing a fresh hosttelemetry.HostSnapshot.
+func trustedFreshStateFile(path, repoRoot string, now time.Time) bool {
+	path = strings.TrimSpace(path)
+	if path == "" || !filepath.IsAbs(path) {
+		return false
+	}
+	if repoRoot != "" && pathWithin(repoRoot, path) {
+		return false
+	}
+	fi, err := os.Lstat(path)
+	if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return false
+	}
+	if !ownedByCurrentUser(fi) || fi.Mode().Perm()&0o022 != 0 {
+		return false
+	}
+	_, fresh, err := hosttelemetry.ReadSnapshotFresh(path, now, hosttelemetry.DefaultMaxAge)
+	return err == nil && fresh
+}
+
+// resolveForgeRouteStateFile returns the FORGE_ROUTE_STATE_FILE path to pass
+// to forge-route:
+//  1. An operator-configured FORGE_ROUTE_STATE_FILE if it is trusted and fresh.
+//  2. memguard's canonical hosttelemetry.DefaultStatePath() if trusted and fresh.
+//  3. Manvi's own atomically published hosttelemetry.HostSnapshot file when snap
+//     is non-nil and no trusted memguard state.json is present.
+func resolveForgeRouteStateFile(dir string, snap *PressureSnapshot, now time.Time) string {
+	if envPath := strings.TrimSpace(os.Getenv(forgeRouteStateFileEnv)); trustedFreshStateFile(envPath, dir, now) {
+		return envPath
+	}
+	if defPath := hosttelemetry.DefaultStatePath(); trustedFreshStateFile(defPath, dir, now) {
+		return defPath
+	}
+	if snap == nil {
+		return ""
+	}
+	dst := defaultManviHostStatePath()
+	if dst == "" || (dir != "" && pathWithin(dir, dst)) {
+		return ""
+	}
+	if err := hosttelemetry.WriteSnapshotAtomic(dst, snap.ToHostSnapshot(now)); err != nil {
+		return ""
+	}
+	return dst
+}
+
+func setEnvVar(env []string, key, value string) []string {
+	prefix := key + "="
+	for i, kv := range env {
+		if strings.HasPrefix(kv, prefix) {
+			env[i] = prefix + value
+			return env
+		}
+	}
+	return append(env, prefix+value)
 }
 
 func forgeRouteEnvWithPressure(dir string, snap *PressureSnapshot) []string {
@@ -183,14 +272,11 @@ func forgeRouteEnvForWithPressure(dir string, hostBrokerActive bool, brokerSock 
 			"MANVI_LEASE_SOCK="+brokerSock,
 		)
 	}
-	// FORGE_ROUTE_PRESSURE_STATE is never copied from this process's
-	// environment: it is Manvi's own reading of the host, written only from a
-	// snapshot Manvi took, so an inherited or stale value cannot stand in for
-	// one.
-	if snap != nil {
-		if value, ok := snap.envValue(time.Now()); ok {
-			env = append(env, pressureStateEnv+"="+value)
-		}
+	// Publish or forward FORGE_ROUTE_STATE_FILE instead of deprecated
+	// FORGE_ROUTE_PRESSURE_STATE so Manvi, memguard, and forge-route all share
+	// one canonical hosttelemetry.HostSnapshot schema.
+	if stateFile := resolveForgeRouteStateFile(dir, snap, time.Now()); stateFile != "" {
+		env = setEnvVar(env, forgeRouteStateFileEnv, stateFile)
 	}
 	if !forgeSSHAgentEnabled() {
 		return env
@@ -225,11 +311,12 @@ func (r *Registry) tryForgeOffload(ctx context.Context, command string) (outText
 		}
 	}
 	res := runProc(ctx, procSpec{
-		argv:        []string{bin, "--no-local-fallback", "--dir", r.deps.Root, "--shell", command},
-		dir:         r.deps.Root,
-		env:         forgeRouteEnvForWithPressure(r.deps.Root, brokerSock != "", brokerSock, snapPtr),
-		stdoutLimit: 1024 * 1024,
-		combined:    true,
+		argv:         []string{bin, "--no-local-fallback", "--dir", r.deps.Root, "--shell", command},
+		dir:          r.deps.Root,
+		env:          forgeRouteEnvForWithPressure(r.deps.Root, brokerSock != "", brokerSock, snapPtr),
+		stdoutLimit:  1024 * 1024,
+		combined:     true,
+		gracefulStop: forgeOffloadGracefulStop,
 	})
 	if res.timedOut {
 		return string(res.stdout), 0, true, nil, true
