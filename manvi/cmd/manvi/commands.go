@@ -54,12 +54,16 @@ var cliCommandHandlers = map[string]func(env *dispatchEnv, cmdName string, args 
 		return toolsCommand(env.out, env.reg, args)
 	},
 	"tool": func(env *dispatchEnv, _ string, args []string) error {
-		_, pipeline, err := nativeTools(env.reg)
+		native, pipeline, err := nativeTools(env.reg)
 		if err != nil {
 			return err
 		}
 		scrubber := newArmedScrubber(nil)
-		return callTool(env.ctx, env.out, os.Stderr, scrubber, pipeline, args)
+		notes := env.notes
+		if notes == nil {
+			notes = os.Stderr
+		}
+		return callCLITool(env.ctx, env.out, notes, scrubber, native, pipeline, args)
 	},
 	"providers": func(env *dispatchEnv, _ string, _ []string) error {
 		return showProviders(env.ctx, env.out, env.reg)

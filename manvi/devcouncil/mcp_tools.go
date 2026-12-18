@@ -248,6 +248,24 @@ func (r *Registry) lookupMCPTool(server, tool string) (mcp.Tool, bool) {
 	return t, state == mcp.ToolLookupFound
 }
 
+// HasStaticMCPTools reports whether server already resolves from an authorized
+// static plugin manifest without starting an MCP server process.
+func (r *Registry) HasStaticMCPTools(server string) bool {
+	if r == nil || server == "" {
+		return false
+	}
+	mgr := r.deps.MCP
+	if mgr == nil || !mgr.Enabled() {
+		return false
+	}
+	for _, entry := range mgr.StaticServerTools() {
+		if entry.Server == server {
+			return true
+		}
+	}
+	return false
+}
+
 // mcpBinding describes how an activated MCP tool alias must be invoked.
 type mcpBinding struct {
 	ServerName string `json:"server_name"`
