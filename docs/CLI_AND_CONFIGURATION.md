@@ -338,6 +338,18 @@ is still honoured, because naming a root is a deliberate act.
 | `WAYLODE_SESSION_ID` | Session identifier attributed to live spend journal entries and checked against the per-session spend cap when `Config.SessionID` is unset. |
 | `MANVI_SESSION_ID` | Fallback session identifier for spend-breaker accounting when `Config.SessionID` and `WAYLODE_SESSION_ID` are unset. |
 
+**Container egress bridge.** Read by `manvi/sandbox` (`container_bridge.go`) only for `--posture container --egress allowlist` on native Linux docker or podman, when the caller names no bridge binary of its own.
+
+| Variable | Effect |
+|---|---|
+| `MANVI_PROXY_BRIDGE_BINARY` | Absolute path of the static Linux `manvi-proxy-bridge` forwarder that is bind-mounted read-only into the container to carry its loopback traffic to the per-session egress proxy socket. A relative path, an empty value or a path that is not a regular file is refused. Unset, Manvi uses `manvi-proxy-bridge-linux-<arch>` (or, for the host's own architecture, `manvi-proxy-bridge`) beside its own executable, and otherwise builds one with `CGO_ENABLED=0 go build` from the manvi module source into the user cache directory (`manvi/proxy-bridge`), which needs `go` on `PATH`. |
+
+**Research builds.** Compiled in only with `-tags research_task_router`; a default build never reads it.
+
+| Variable | Effect |
+|---|---|
+| `MANVI_RESEARCH_TASK_ROUTER` | `1` turns on the Study 003 task-aware DevMap router and selective fan-out prototype (`manvi/agents/research_task_router.go`, `docs/research/003-task-aware-routing-and-selective-fanout.md`). Any other value, or unset, keeps the static `Route`. |
+
 **Terminal and display.** Conventions of the terminal, not of this harness, except
 `MANVI_FX`, `MANVI_TERM_TITLE` and `MANVI_TERM_PROGRESS`.
 
