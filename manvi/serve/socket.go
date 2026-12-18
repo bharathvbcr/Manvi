@@ -202,7 +202,7 @@ type controller struct {
 
 // waiter is a non-controlling connection queued for FIFO handover promotion.
 type waiter struct {
-	conn     *net.UnixConn
+	conn     net.Conn
 	promoted chan struct{}
 	ctrl     *controller // guarded by SocketServer.mu
 }
@@ -805,7 +805,15 @@ func (s *SocketServer) control(ctx context.Context, c *controller, reader io.Rea
 // the promoted controller and the reader (with any buffered line replayed)
 // once the connection becomes the controller via FIFO promotion or
 // serve.takeover, or (nil, nil) when the connection is to be closed.
-func (s *SocketServer) serveWaiting(ctx context.Context, w *waiter, reader *bufio.Reader) (*controller, io.Reader) {
+func (s *SocketServer) serveWaiting(ctx context.Context, w *waiter, reader *bufio.Reader) (promoted *controller, stream io.Reader) {
+	defer func() {
+		if promoted != nil {
+			return
+		}
+		if c := s.dequeueOrClaim(w); c != nil {
+			s.releaseController(ctx, c)
+		}
+	}()
 	conn := w.conn
 	for {
 		s.mu.Lock()
@@ -816,7 +824,6 @@ func (s *SocketServer) serveWaiting(ctx context.Context, w *waiter, reader *bufi
 			return c, reader
 		}
 		if err := conn.SetReadDeadline(time.Now().Add(waitingIdle)); err != nil {
-			s.removeWaiterLocked(w)
 			s.mu.Unlock()
 			return nil, nil
 		}
@@ -828,11 +835,9 @@ func (s *SocketServer) serveWaiting(ctx context.Context, w *waiter, reader *bufi
 				// Promotion interrupted our read via a past deadline. Clear the
 				// deadline and replay any partial bytes into Server.Attach.
 				if ctx.Err() != nil {
-					s.releaseController(ctx, c)
 					return nil, nil
 				}
 				if conn.SetReadDeadline(time.Time{}) != nil {
-					s.releaseController(ctx, c)
 					return nil, nil
 				}
 				if len(partial) > 0 {
@@ -853,23 +858,14 @@ func (s *SocketServer) serveWaiting(ctx context.Context, w *waiter, reader *bufi
 					continue
 				}
 			}
-			if c := s.dequeueOrClaim(w); c != nil {
-				s.releaseController(ctx, c)
-			}
 			return nil, nil
 		}
 		if ctx.Err() != nil {
-			if c := s.dequeueOrClaim(w); c != nil {
-				s.releaseController(ctx, c)
-			}
 			return nil, nil
 		}
 		// Cleared before anything is answered, so a connection that becomes the
 		// controller is not left with the waiting connection's idle deadline.
 		if conn.SetReadDeadline(time.Time{}) != nil {
-			if c := s.dequeueOrClaim(w); c != nil {
-				s.releaseController(ctx, c)
-			}
 			return nil, nil
 		}
 		// If we were promoted while reading this line, hand the line directly
@@ -900,7 +896,9 @@ func (s *SocketServer) serveWaiting(ctx context.Context, w *waiter, reader *bufi
 				}
 				continue
 			}
-			s.replyResult(conn, req.ID, ServeTakeoverResult{Controller: true, TookOver: tookOver})
+			if !s.replyResult(conn, req.ID, ServeTakeoverResult{Controller: true, TookOver: tookOver}) {
+				return nil, nil
+			}
 			return c, reader
 		default:
 			// If the previous controller is draining from a disconnect and this

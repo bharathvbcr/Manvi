@@ -1294,3 +1294,95 @@ func TestNextTaskNamesALeaseTheStoreCouldNotRead(t *testing.T) {
 		t.Fatalf("a task under a lease nobody could read was offered: %v", got)
 	}
 }
+
+func TestSearchToolsSingleCallActivateAndGuardrails(t *testing.T) {
+	f := newFixtureRunner(t, &recordingRunner{})
+	f.pipe.EnableDynamic()
+
+	if f.pipe.IsActive("devcouncil_git_commit") {
+		t.Fatal("devcouncil_git_commit should start inactive in dynamic minimal mode")
+	}
+
+	// Empty query with activate=true must be refused with zero mutation.
+	beforeCount := len(f.pipe.ActiveSchemas())
+	emptyRes := f.call("devcouncil_search_tools", map[string]any{
+		"query":    "",
+		"activate": true,
+	})
+	if !emptyRes.IsError {
+		t.Fatalf("expected error for empty query with activate=true, got: %s", emptyRes.Text)
+	}
+	if len(f.pipe.ActiveSchemas()) != beforeCount {
+		t.Fatalf("empty query auto-activate mutated active set: %d -> %d", beforeCount, len(f.pipe.ActiveSchemas()))
+	}
+
+	// Broad query exceeding max_activate cap must be refused with zero mutation.
+	broadRes := f.call("devcouncil_search_tools", map[string]any{
+		"query":        "git",
+		"activate":     true,
+		"max_activate": 1,
+	})
+	if !broadRes.IsError {
+		t.Fatalf("expected cap refusal for broad query with max_activate=1, got: %s", broadRes.Text)
+	}
+	if len(f.pipe.ActiveSchemas()) != beforeCount {
+		t.Fatalf("cap-refused auto-activate mutated active set: %d -> %d", beforeCount, len(f.pipe.ActiveSchemas()))
+	}
+
+	// Narrow multi-word query with activate=true activates devcouncil_git_commit in one call.
+	res := f.call("devcouncil_search_tools", map[string]any{
+		"query":    "git commit",
+		"activate": true,
+	})
+	if res.IsError {
+		t.Fatalf("devcouncil_search_tools(git commit, activate=true) failed: %s", res.Text)
+	}
+	if !f.pipe.IsActive("devcouncil_git_commit") {
+		t.Fatal("expected devcouncil_git_commit to be active after single-call search-and-activate")
+	}
+
+	var out struct {
+		Count         int                 `json:"count"`
+		Results       []tools.ToolSummary `json:"results"`
+		Activated     []string            `json:"activated"`
+		Prerequisites []string            `json:"prerequisites"`
+		ActiveCount   int                 `json:"active_count"`
+	}
+	if err := json.Unmarshal([]byte(res.Text), &out); err != nil {
+		t.Fatalf("decoding search-and-activate result: %v (%s)", err, res.Text)
+	}
+	if out.Count == 0 || out.Results[0].Name != "devcouncil_git_commit" || !out.Results[0].Active {
+		t.Fatalf("expected top result devcouncil_git_commit with active=true, got: %+v", out.Results)
+	}
+	foundCommit := false
+	for _, name := range out.Activated {
+		if name == "devcouncil_git_commit" {
+			foundCommit = true
+		}
+	}
+	if !foundCommit {
+		t.Fatalf("expected devcouncil_git_commit in activated list, got: %v", out.Activated)
+	}
+	if out.ActiveCount != len(f.pipe.ActiveSchemas()) {
+		t.Fatalf("active_count = %d, want %d", out.ActiveCount, len(f.pipe.ActiveSchemas()))
+	}
+}
+
+func TestDiscoverySchemasReflectRegisteredExtendedGroups(t *testing.T) {
+	f := newFixtureRunner(t, &recordingRunner{})
+	extGroups := f.pipe.ExtendedGroups()
+	if len(extGroups) == 0 {
+		t.Fatal("expected non-empty ExtendedGroups() on devcouncil registry")
+	}
+
+	wantList := formatQuotedGroups(extGroups)
+	for _, toolName := range []string{tools.SearchToolName, tools.ActivateToolName} {
+		sc, ok := f.pipe.Schema(toolName)
+		if !ok {
+			t.Fatalf("missing discovery tool schema %q", toolName)
+		}
+		if !strings.Contains(string(sc.InputSchema), wantList) {
+			t.Errorf("%s schema does not contain sorted extended groups %q:\n%s", toolName, wantList, string(sc.InputSchema))
+		}
+	}
+}

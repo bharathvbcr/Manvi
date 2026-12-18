@@ -11,34 +11,50 @@ re-run under a different turn ceiling landed in one cell, and two rows for
 the same repeat index were averaged inside that repeat's bucket. Every merge
 here is either checked or refused.
 """
+import json
+import os
+
+# The one copy of the protocol contract lives beside the Go runner that embeds
+# it (manvi/cmd/manvibench/protocol_schema.json); Python reads that file, so
+# there is no second copy to drift from it.
+_SCHEMA_PATH = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+    "manvi", "cmd", "manvibench", "protocol_schema.json",
+)
+
+
+def _load_protocol_schema():
+    with open(_SCHEMA_PATH, encoding="utf-8") as fh:
+        data = json.load(fh)
+    version = data["protocol_schema_version"]
+    if not isinstance(version, int) or isinstance(version, bool) or version < 1:
+        raise ValueError(f"invalid protocol_schema_version in {_SCHEMA_PATH}: {version!r}")
+    protocol_keys = tuple(data["protocol_keys"])
+    provenance_keys = tuple(data["provenance_keys"])
+    return version, protocol_keys, provenance_keys
+
 
 # Fields that change what the model does, or whether an episode survives its
 # wall clock. Two sources disagreeing on any of them are not the same
 # experiment. share_gpu is included: a contended GPU moves wall time, and a
 # wall timeout scores fail.
-# Fields that change what the model does, or whether an episode survives its
-# wall clock. env_* identify the machine actually serving the model: a Metal
-# run and a CUDA run are not the same experiment, and an absent value is
-# treated as drift rather than as agreement.
+# env_* identify the machine actually serving the model: a Metal run and a CUDA
+# run are not the same experiment, and an absent value is treated as drift
+# rather than as agreement.
 # env_api_provider / env_api_endpoint identify the serving side of an API arm,
 # the way env_gpu / env_ollama_version identify it for a local one. env_client_node
 # is deliberately absent: on an API arm the box that ran the loop is provenance,
 # not protocol, and making it a key would refuse to pool two identical remote
-# cells that happened to be launched from different laptops. That omission is
-# the same fact as mh.runtime.PROVENANCE_KEYS, and the two must agree: this is
-# an allowlist and that is a denylist over the same stamp, so a key treated as
-# provenance here and as protocol there makes the two disagree about whether
-# one cell is one experiment. Measured once, on a cell resumed from a second
-# laptop: mh.pool said the episodes pooled, protocol_diff said they did not.
-PROTOCOL_KEYS = ("max_steps", "max_wall", "num_ctx", "num_predict",
-                 "temperature", "top_p", "think", "reasoning_effort",
-                 "share_gpu", "concurrency", "shell_env",
-                 "strict_tool_decoding",
-                 "local_runtime", "local_base_url", "local_base_url_class",
-                 "env_node", "env_gpu", "env_platform", "env_ollama_version",
-                 "env_api_provider", "env_api_endpoint",
-                 "external_suite", "external_suite_version",
-                 "external_split_id")
+# cells that happened to be launched from different laptops. Both PROTOCOL_KEYS
+# and PROVENANCE_KEYS are loaded from manvi/cmd/manvibench/protocol_schema.json so mh.pool,
+# mh.runtime, and manvibench share a single contract.
+PROTOCOL_SCHEMA_VERSION, PROTOCOL_KEYS, PROVENANCE_KEYS = _load_protocol_schema()
+
+# Protocol keys that are booleans whose absence on a legacy (unversioned) stamp
+# means False: strict_tool_decoding predates nothing that set it, and
+# provider_credentials_forwarded (manvibench --forward-provider-credentials)
+# was never on before the key existed. A versioned stamp must carry a real bool.
+BOOL_PROTOCOL_KEYS = ("strict_tool_decoding", "provider_credentials_forwarded")
 
 # The ablation flags themselves, mirroring harness.Config.FLAGS. A config name
 # is a label; these are what it is supposed to mean. Runtime settings that also
@@ -71,29 +87,125 @@ def tasks_of(rows):
     return sorted({r.get("task") for r in (rows or []) if r.get("task")})
 
 
+def _is_versioned_stamp(stamp):
+    """True when a protocol stamp declares a protocol_schema_version."""
+    return isinstance(stamp, dict) and stamp.get("protocol_schema_version") is not None
+
+
+def _is_non_ollama_local(proto):
+    """True when proto describes a local run whose runtime is not Ollama."""
+    if not isinstance(proto, dict):
+        return False
+    if proto.get("env_api_provider"):
+        return False
+    rt = str(proto.get("local_runtime") or "").strip().lower()
+    return bool(rt and rt != "ollama")
+
+
 def protocol_drift(a, b):
     """Protocol keys on which two sources disagree.
 
     A key present in one block and absent from the other counts as drift:
     an unrecorded setting is not evidence of a matching one.
+
+    Versioned stamps (carrying ``protocol_schema_version``) fail closed if any
+    required key in ``PROTOCOL_KEYS`` is omitted (or if ``strict_tool_decoding``
+    is not a bool). Legacy unversioned archives retain the
+    ``bool(va) != bool(vb)`` fallback for ``strict_tool_decoding`` so historical
+    cells compare cleanly against ``strict_tool_decoding = False``.
     """
     if not a or not b:
         # An absent block is not evidence of a matching one. Two sources that
         # both predate protocol recording are the case this module exists for:
         # the Metal and CUDA archives are indistinguishable without it.
         return list(PROTOCOL_KEYS)
+    a_ver = _is_versioned_stamp(a)
+    b_ver = _is_versioned_stamp(b)
     diff = []
     for k in PROTOCOL_KEYS:
+        if (a_ver and k not in a) or (b_ver and k not in b):
+            diff.append(k)
+            continue
         va, vb = a.get(k), b.get(k)
-        # Historical stamps predate strict_tool_decoding (which defaults to off),
-        # so absent and False represent the same non-strict decoding mode, while
-        # True vs False/absent is always protocol drift.
-        if k == "strict_tool_decoding":
-            if bool(va) != bool(vb):
+        if k in BOOL_PROTOCOL_KEYS:
+            if (a_ver and not isinstance(va, bool)) or (b_ver and not isinstance(vb, bool)):
+                diff.append(k)
+            elif bool(va) != bool(vb):
+                diff.append(k)
+        elif k == "local_server_version":
+            # "unversioned" is a distinct protocol value and never pools with a
+            # concrete version string (handled by va != vb). For non-Ollama
+            # local runs, two null/absent values are also drift because an
+            # unrecorded server version cannot certify two runs matched.
+            # Historical Ollama cells with env_ollama_version and hosted API
+            # cells remain poolable when local_server_version is absent on both.
+            if va != vb:
+                diff.append(k)
+            elif va is None and (_is_non_ollama_local(a) or _is_non_ollama_local(b)):
                 diff.append(k)
         elif va != vb:
             diff.append(k)
     return diff
+
+
+def validate_protocol_stamp(stamp, *, require_versioned=True):
+    """Validate a protocol stamp against the shared protocol_schema.json contract.
+
+    Rejects non-dict stamps, versioned stamps with an invalid schema version,
+    missing required ``PROTOCOL_KEYS``, non-boolean ``BOOL_PROTOCOL_KEYS``, or
+    any stamp that fails self-consistency (``protocol_drift(stamp, stamp) == []``).
+
+    When ``require_versioned=False``, legacy unversioned stamps (lacking
+    ``protocol_schema_version``) are permitted for backward compatibility.
+    """
+    if not isinstance(stamp, dict):
+        raise ValueError(f"protocol stamp must be a dict, got {type(stamp).__name__}")
+    ver = stamp.get("protocol_schema_version")
+    if ver is None:
+        if require_versioned:
+            raise ValueError("protocol stamp missing required key 'protocol_schema_version'")
+        return stamp
+    if isinstance(ver, bool) or not isinstance(ver, int) or ver < 1:
+        raise ValueError(f"protocol_schema_version must be a positive int, got {ver!r}")
+    missing = [k for k in PROTOCOL_KEYS if k not in stamp]
+    if missing:
+        raise ValueError(
+            f"versioned protocol stamp missing required key(s): {', '.join(missing)}"
+        )
+    bad_bools = [k for k in BOOL_PROTOCOL_KEYS if not isinstance(stamp.get(k), bool)]
+    if bad_bools:
+        detail = ", ".join(f"{k}={stamp.get(k)!r}" for k in bad_bools)
+        raise ValueError(
+            f"versioned protocol stamp requires bool for BOOL_PROTOCOL_KEYS: {detail}"
+        )
+    self_drift = protocol_drift(stamp, stamp)
+    if self_drift:
+        raise ValueError(
+            f"protocol stamp fails self-drift check on: {', '.join(self_drift)}"
+        )
+    return stamp
+
+
+def build_protocol_stamp(fields=None, *, validate=True, **overrides):
+    """Construct a versioned protocol stamp from the shared schema contract.
+
+    Initializes every key in ``PROTOCOL_KEYS`` to ``None``, sets
+    ``protocol_schema_version`` to ``PROTOCOL_SCHEMA_VERSION``, and applies
+    explicit ``False`` defaults for every key in ``BOOL_PROTOCOL_KEYS`` before
+    merging ``fields`` and ``overrides``. When ``validate=True`` (default),
+    verifies ``validate_protocol_stamp(stamp, require_versioned=True)``.
+    """
+    stamp = {k: None for k in PROTOCOL_KEYS}
+    stamp["protocol_schema_version"] = PROTOCOL_SCHEMA_VERSION
+    for k in BOOL_PROTOCOL_KEYS:
+        stamp[k] = False
+    if fields:
+        stamp.update(fields)
+    if overrides:
+        stamp.update(overrides)
+    if validate:
+        validate_protocol_stamp(stamp, require_versioned=True)
+    return stamp
 
 
 def config_drift(a, b):

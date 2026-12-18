@@ -192,7 +192,6 @@ func TestAdvToolResolverSweepRatchet(t *testing.T) {
 		"serve/pr_review_verify.go":       "LookPath of a PR review required check's or affected-test runner's bare argv[0]; the result is made absolute, symlinks are resolved, and it is refused unless it is an executable regular file outside the reviewed checkout (E_BAD_REQUEST for a required check); it runs only when the host opted in, inside OS containment with network denied",
 		"anthropicaccount/cli.go":         "lookPath injection for exec, the one implementation behind manvi account and cmd/anthropic-account",
 		"internal/contract/env.go":        "comment",
-		"sandbox/netns_bridge.go":         "python3 for the in-namespace forwarder: the fixed absolute /usr/bin/python3 is preferred and LookPath is only the fallback when it is absent",
 		"sandbox/container_runner.go":     "LookPath of a fixed container CLI name (docker, podman, container), only for a container posture an operator or an authorized declaration opted into; Go's LookPath refuses a result in the current directory, so a relative PATH entry cannot make the workspace's own file the runtime",
 		"ui/tui/trustedtool.go":           "hardened LookPath over absolute non-CWD/non-workspace PATH entries for audited clipboard tools and external $VISUAL/$EDITOR",
 		"cmd/manvibench/drivers.go":       "LookPath of a benchmark harness binary named only by --harnesses (or its MANVIBENCH_<NAME>_BIN override); the result must be absolute and answer --version before it runs, and the dev-only bench runner is not in the shipped binary",

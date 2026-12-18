@@ -1,13 +1,16 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
+	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
 
@@ -110,5 +113,40 @@ func costText(u devcouncil.SubAgentUsage) string {
 		return fmt.Sprintf("at least %s (%d step(s) unpriced)", budget.USD(u.CostNanoUSD), u.UnpricedSteps)
 	default:
 		return fmt.Sprintf("unpriced (%d step(s), no price table)", u.UnpricedSteps)
+	}
+}
+
+// countTurnToolErrors counts session.ToolResult records marked IsError in the
+// given turn's session log slice.
+func countTurnToolErrors(events []session.Event) int {
+	n := 0
+	for _, ev := range events {
+		if ev.Type != session.ToolResult {
+			continue
+		}
+		var data session.ToolResultData
+		if err := json.Unmarshal(ev.Data, &data); err == nil && data.IsError {
+			n++
+		}
+	}
+	return n
+}
+
+// runSummaryEvent builds the wire-only versioned run.summary event emitted once
+// at headless turn completion with authoritative step, tool, token, and cost
+// totals matching in-process outcome accounting.
+func runSummaryEvent(outcome agent.Outcome, toolErrors int, usage ui.Event, model string) ui.Event {
+	return ui.Event{
+		Kind:          ui.KindRunSummary,
+		At:            time.Now().UTC(),
+		SchemaVersion: ui.RunSummarySchemaVersion,
+		Steps:         outcome.Steps,
+		ToolCalls:     outcome.ToolCalls,
+		ToolErrors:    toolErrors,
+		InputTokens:   usage.InputTokens,
+		OutputTokens:  usage.OutputTokens,
+		CostNanoUSD:   usage.CostNanoUSD,
+		UnpricedSteps: usage.UnpricedSteps,
+		Model:         model,
 	}
 }

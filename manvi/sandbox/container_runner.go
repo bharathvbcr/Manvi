@@ -541,6 +541,8 @@ type ContainerSpec struct {
 	Limits                 ResourceLimits
 	Egress                 EgressPolicy
 	ProxyAddr              string
+	ProxySocketPath        string
+	ProxyBridgePath        string
 	Env                    []string
 	AllowDevcontainer      bool
 	BreakGlassDevcontainer bool
@@ -575,8 +577,30 @@ func buildContainerRunArgsForOS(kind ContainerRuntimeKind, spec ContainerSpec, e
 	if !egress.Mode.Valid() {
 		return nil, fmt.Errorf("sandbox: unknown egress mode %q", egress.Mode)
 	}
-	if egress.Mode == EgressAllowlist && strings.TrimSpace(spec.ProxyAddr) == "" {
-		return nil, errors.New("sandbox: container allowlist egress requires an enforcing egress proxy address")
+
+	var proxySocketMount, proxyBridgeMount string
+	if egress.Mode == EgressAllowlist {
+		if !supportsNativeContainerProxyBridge(goos, kind) {
+			return nil, unsupportedContainerAllowlistError(goos, kind)
+		}
+		cleanSock, sErr := validateBwrapSocketPath(spec.ProxySocketPath)
+		if sErr != nil {
+			return nil, fmt.Errorf("sandbox: container allowlist egress requires a valid ProxySocketPath: %w", sErr)
+		}
+		bridgePath := strings.TrimSpace(spec.ProxyBridgePath)
+		if bridgePath == "" {
+			resolved, rErr := containerProxyBridgeResolver(context.Background(), runtime.GOARCH)
+			if rErr != nil {
+				return nil, fmt.Errorf("sandbox: container allowlist egress requires a static Linux proxy bridge binary: %w", rErr)
+			}
+			bridgePath = resolved
+		}
+		cleanBridge, bErr := validateContainerBridgePath(bridgePath)
+		if bErr != nil {
+			return nil, fmt.Errorf("sandbox: container allowlist egress requires a valid ProxyBridgePath: %w", bErr)
+		}
+		proxySocketMount = fmt.Sprintf("%s:%s", cleanSock, containerProxySocketPath)
+		proxyBridgeMount = fmt.Sprintf("%s:%s:ro", cleanBridge, containerProxyBridgePath)
 	}
 
 	workspaceFolder := strings.TrimSpace(spec.WorkspaceFolder)
@@ -618,6 +642,13 @@ func buildContainerRunArgsForOS(kind ContainerRuntimeKind, spec ContainerSpec, e
 		}
 	}
 
+	if proxySocketMount != "" {
+		mounts = append(mounts, proxySocketMount)
+	}
+	if proxyBridgeMount != "" {
+		mounts = append(mounts, proxyBridgeMount)
+	}
+
 	if err := ValidateContainerMounts(mounts, spec.GitCommonDir); err != nil {
 		return nil, err
 	}
@@ -645,12 +676,8 @@ func buildContainerRunArgsForOS(kind ContainerRuntimeKind, spec ContainerSpec, e
 	}
 
 	switch egress.Mode {
-	case EgressDenyAll:
+	case EgressDenyAll, EgressAllowlist:
 		args = append(args, "--network=none")
-	case EgressAllowlist:
-		if goos == "linux" && (kind == RuntimeDocker || kind == RuntimePodman || kind == RuntimeColima || kind == RuntimeOrbstack || kind == RuntimeRancher) {
-			args = append(args, "--add-host=host.docker.internal:host-gateway")
-		}
 	case EgressOpen:
 		// Default bridge network.
 	}
@@ -668,8 +695,14 @@ func buildContainerRunArgsForOS(kind ContainerRuntimeKind, spec ContainerSpec, e
 	if !imageDigestPinned(image) && pullNeverSupported(kind) {
 		args = append(args, "--pull=never")
 	}
-	args = append(args, image)
-	args = append(args, argv...)
+	if egress.Mode == EgressAllowlist {
+		args = append(args, "--entrypoint", containerProxyBridgePath)
+		args = append(args, image, containerProxySocketPath, "--")
+		args = append(args, argv...)
+	} else {
+		args = append(args, image)
+		args = append(args, argv...)
+	}
 
 	if err := ValidateContainerArgs(args); err != nil {
 		return nil, err
@@ -677,9 +710,11 @@ func buildContainerRunArgsForOS(kind ContainerRuntimeKind, spec ContainerSpec, e
 	return args, nil
 }
 
-// collectContainerEnv merges sanitized caller env, devcontainer env, and
-// container-routed egress proxy variables into a deduplicated KEY=VALUE slice.
-func collectContainerEnv(baseEnv []string, extraEnv map[string]string, proxyAddr string) []string {
+// collectContainerEnv merges sanitized caller env and devcontainer env into a
+// deduplicated KEY=VALUE slice. Under EgressAllowlist, any pre-existing proxy
+// variables are stripped so the in-container loopback forwarder exclusively
+// configures HTTP_PROXY/HTTPS_PROXY/ALL_PROXY to its local listener.
+func collectContainerEnv(baseEnv []string, extraEnv map[string]string, egressMode EgressMode) []string {
 	ordered := make(map[string]string)
 	for _, entry := range SanitizedSandboxEnv(baseEnv) {
 		k, v, ok := strings.Cut(entry, "=")
@@ -696,11 +731,9 @@ func collectContainerEnv(baseEnv []string, extraEnv map[string]string, proxyAddr
 			ordered[k] = v
 		}
 	}
-	if strings.TrimSpace(proxyAddr) != "" {
-		gatewayAddr := strings.Replace(proxyAddr, "127.0.0.1", "host.docker.internal", 1)
-		proxyURL := "http://" + gatewayAddr
+	if egressMode == EgressAllowlist {
 		for _, k := range []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"} {
-			ordered[k] = proxyURL
+			delete(ordered, k)
 		}
 	}
 	keys := make([]string, 0, len(ordered))
@@ -785,7 +818,23 @@ func WrapContainerCommand(ctx context.Context, spec ContainerSpec, argv []string
 		}
 	}
 
-	envEntries := collectContainerEnv(spec.Env, devEnv, spec.ProxyAddr)
+	if spec.Egress.Mode == EgressAllowlist {
+		if !supportsNativeContainerProxyBridge(runtime.GOOS, probe.Kind) {
+			return nil, unsupportedContainerAllowlistError(runtime.GOOS, probe.Kind)
+		}
+		if _, sErr := validateBwrapSocketPath(spec.ProxySocketPath); sErr != nil {
+			return nil, fmt.Errorf("sandbox: container allowlist egress requires a valid ProxySocketPath: %w", sErr)
+		}
+		if strings.TrimSpace(spec.ProxyBridgePath) == "" {
+			bridgePath, bErr := containerProxyBridgeResolver(ctx, runtime.GOARCH)
+			if bErr != nil {
+				return nil, fmt.Errorf("sandbox: container allowlist egress requires a static Linux proxy bridge binary: %w", bErr)
+			}
+			spec.ProxyBridgePath = bridgePath
+		}
+	}
+
+	envEntries := collectContainerEnv(spec.Env, devEnv, spec.Egress.Mode)
 	var envFile *EphemeralEnvFile
 	envFilePath := ""
 	if len(envEntries) > 0 {

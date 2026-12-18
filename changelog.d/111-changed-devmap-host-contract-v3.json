@@ -1,0 +1,9 @@
+{
+  "kind": "changed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "Aligned Manvi's DevMap writers decoder and test fixtures with DevMap host contract v3 (`stdio.v3.json`): removed the legacy `items` fallback from `summarizeWriteImpactWriters`, updated unit fixtures from boolean `walk_incomplete` to nullable string (`string | null`), and added v3 assertions in `devmap_live_contract_test.go` verifying `walk_incomplete` type and absence of `items`/`walk_incomplete_reason` when `host_contract_version >= 3`.",
+  "pr": 618
+}

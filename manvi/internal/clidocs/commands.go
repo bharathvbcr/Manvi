@@ -495,7 +495,7 @@ var commands = []CommandSpec{
 			{
 				Title:       "ACP Server",
 				Syntax:      "`manvi acp " + FormatFlagsSyntax(ACPFlags, true) + "`",
-				Description: "Serve Manvi over the Agent Client Protocol (ACP v1) as NDJSON JSON-RPC 2.0 on stdin/stdout: `initialize`, `session/new`, `session/prompt` with streamed `session/update` notifications (message and thought chunks, tool calls and their updates), `session/request_permission` (fail-closed: hard policy denials are never asked about) and `session/cancel`.",
+				Description: "Serve Manvi over the Agent Client Protocol (ACP v1) as NDJSON JSON-RPC 2.0 on stdin/stdout: `initialize`, `session/new`, `session/prompt` with streamed `session/update` notifications (message and thought chunks, tool calls and their updates, and `notice` updates to a client that advertises the `session.notices` capability; without it, a degraded notice such as a retried stream arrives as a message chunk), `session/request_permission` (fail-closed: hard policy denials are never asked about) and `session/cancel`.",
 			},
 		},
 		CLIFlags: ACPFlags,

@@ -7,8 +7,9 @@
 //     slices and messages are never mutated.
 //   - Both Manvi's credentials.Scrubber (known process credentials) and
 //     DevCouncil's dc/redact.Scrubber (dcredact binary when configured +
-//     pure-Go fallback) run on req.System, every llm.TextBlock, and every
-//     llm.ToolResultBlock (recursively).
+//     pure-Go fallback) run on req.System, every llm.TextBlock,
+//     llm.ToolCallBlock, llm.ReasoningBlock, and llm.ToolResultBlock
+//     (recursively).
 //   - Fail closed: if credentials.Scrubber returns credentials.Withheld or
 //     DevCouncil's scrubber returns an error, Stream aborts before calling
 //     Inner.Stream.
@@ -17,6 +18,7 @@
 package redact
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -39,6 +41,10 @@ var (
 	// ErrRedactionFailed is returned when DevCouncil egress redaction fails.
 	// It intentionally omits prompt text, diff fragments, and subprocess output.
 	ErrRedactionFailed = errors.New("redact: egress redaction failed")
+
+	// errInvalidJSON signals scrubToolCallArguments to fall back to raw byte
+	// scrubbing when JSON decoding fails or exceeds nesting limits.
+	errInvalidJSON = errors.New("redact: invalid json")
 )
 
 // CredentialCleaner removes known credential values from text and returns a
@@ -71,6 +77,11 @@ type Provider struct {
 	// before scrubbing so callers can re-arm Credentials with newly discovered
 	// process secrets.
 	RearmCredentials func()
+}
+
+type scrubResult struct {
+	modified                bool
+	signedReasoningModified bool
 }
 
 var (
@@ -209,8 +220,9 @@ func (p *Provider) AttemptGateSupported() bool {
 	return false
 }
 
-// Stream deep-clones req, scrubs req.System, every llm.TextBlock, and every
-// llm.ToolResultBlock fail-closed, and only then delegates to Inner.Stream.
+// Stream deep-clones req, scrubs req.System, every llm.TextBlock,
+// llm.ToolCallBlock, llm.ReasoningBlock, and llm.ToolResultBlock fail-closed,
+// and only then delegates to Inner.Stream.
 func (p *Provider) Stream(ctx context.Context, req llm.Request) (llm.Stream, error) {
 	if ctx == nil {
 		return nil, errors.New("redact: context required")
@@ -251,8 +263,15 @@ func (p *Provider) Stream(ctx context.Context, req llm.Request) (llm.Stream, err
 	}
 
 	for i := range cloned.Messages {
-		if err := scrubBlocks(cloned.Messages[i].Content, scrub); err != nil {
+		res, err := scrubBlocks(cloned.Messages[i].Content, scrub)
+		if err != nil {
 			return nil, err
+		}
+		if res.signedReasoningModified {
+			cloned.Messages[i], _ = llm.DropSignedReasoning(cloned.Messages[i])
+		}
+		if res.modified && cloned.Messages[i].Role == llm.RoleAssistant && cloned.Messages[i].Provenance != nil {
+			cloned.Messages[i].Provenance.ReplayState = nil
 		}
 	}
 
@@ -312,24 +331,209 @@ func (p *Provider) scrubText(ctx context.Context, dcScrubber *dcredact.Scrubber,
 	return scrubbed, nil
 }
 
-func scrubBlocks(blocks []llm.ContentBlock, scrub func(string) (string, error)) error {
+func scrubBlocks(blocks []llm.ContentBlock, scrub func(string) (string, error)) (scrubResult, error) {
+	var res scrubResult
 	for i, block := range blocks {
 		switch b := block.(type) {
 		case llm.TextBlock:
 			cleaned, err := scrub(b.Text)
 			if err != nil {
-				return err
+				return scrubResult{}, err
 			}
-			b.Text = cleaned
-			blocks[i] = b
+			if cleaned != b.Text {
+				b.Text = cleaned
+				blocks[i] = b
+				res.modified = true
+			}
+		case llm.ToolCallBlock:
+			if len(bytes.TrimSpace(b.Arguments)) == 0 {
+				continue
+			}
+			cleaned, changed, err := scrubToolCallArguments(b.Arguments, scrub)
+			if err != nil {
+				return scrubResult{}, err
+			}
+			if changed {
+				b.Arguments = cleaned
+				blocks[i] = b
+				res.modified = true
+			}
+		case llm.ReasoningBlock:
+			if b.Text == "" {
+				continue
+			}
+			cleaned, err := scrub(b.Text)
+			if err != nil {
+				return scrubResult{}, err
+			}
+			if cleaned != b.Text {
+				b.Text = cleaned
+				blocks[i] = b
+				res.modified = true
+				if b.Signature != "" && !b.Redacted {
+					res.signedReasoningModified = true
+				}
+			}
 		case llm.ToolResultBlock:
-			if err := scrubBlocks(b.Content, scrub); err != nil {
-				return err
+			nested, err := scrubBlocks(b.Content, scrub)
+			if err != nil {
+				return scrubResult{}, err
 			}
-			blocks[i] = b
+			if nested.modified {
+				blocks[i] = b
+				res.modified = true
+			}
+			if nested.signedReasoningModified {
+				res.signedReasoningModified = true
+			}
 		}
 	}
-	return nil
+	return res, nil
+}
+
+func scrubToolCallArguments(raw json.RawMessage, scrub func(string) (string, error)) (json.RawMessage, bool, error) {
+	cleaned, changed, err := scrubJSONValue(raw, scrub, 0)
+	if err == nil {
+		return cleaned, changed, nil
+	}
+	if !errors.Is(err, errInvalidJSON) {
+		return nil, false, err
+	}
+	// Fall back to scrubbing raw bytes when JSON decoding fails so malformed
+	// payloads cannot leak secrets.
+	rawStr := string(raw)
+	scrubbed, scrubErr := scrub(rawStr)
+	if scrubErr != nil {
+		return nil, false, scrubErr
+	}
+	if scrubbed == rawStr {
+		return raw, false, nil
+	}
+	return json.RawMessage(scrubbed), true, nil
+}
+
+func scrubJSONValue(raw json.RawMessage, scrub func(string) (string, error), depth int) (json.RawMessage, bool, error) {
+	const maxJSONScrubDepth = 128
+	if depth > maxJSONScrubDepth {
+		return nil, false, errInvalidJSON
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, false, errInvalidJSON
+	}
+	switch trimmed[0] {
+	case '{':
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal(trimmed, &obj); err != nil {
+			return nil, false, errInvalidJSON
+		}
+		keys := make([]string, 0, len(obj))
+		for k := range obj {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+
+		type keyMove struct {
+			oldKey, newKey string
+			value          json.RawMessage
+		}
+		var moves []keyMove
+		changed := false
+		for _, k := range keys {
+			valOut, valChanged, err := scrubJSONValue(obj[k], scrub, depth+1)
+			if err != nil {
+				return nil, false, err
+			}
+			if valChanged {
+				obj[k] = valOut
+				changed = true
+			}
+			newKey, err := scrub(k)
+			if err != nil {
+				return nil, false, err
+			}
+			if newKey != k {
+				moves = append(moves, keyMove{oldKey: k, newKey: newKey})
+				changed = true
+			}
+		}
+		if !changed {
+			return raw, false, nil
+		}
+		if len(moves) > 0 {
+			for i := range moves {
+				moves[i].value = obj[moves[i].oldKey]
+				delete(obj, moves[i].oldKey)
+			}
+			next := make(map[string]int)
+			for _, m := range moves {
+				candidate := m.newKey
+				if _, taken := obj[candidate]; taken {
+					n := max(next[m.newKey], 2)
+					for {
+						candidate = fmt.Sprintf("%s#%d", m.newKey, n)
+						n++
+						if _, taken := obj[candidate]; !taken {
+							break
+						}
+					}
+					next[m.newKey] = n
+				}
+				obj[candidate] = m.value
+			}
+		}
+		out, err := json.Marshal(obj)
+		if err != nil {
+			return nil, false, ErrRedactionFailed
+		}
+		return out, true, nil
+	case '[':
+		var values []json.RawMessage
+		if err := json.Unmarshal(trimmed, &values); err != nil {
+			return nil, false, errInvalidJSON
+		}
+		changed := false
+		for i, v := range values {
+			out, elemChanged, err := scrubJSONValue(v, scrub, depth+1)
+			if err != nil {
+				return nil, false, err
+			}
+			if elemChanged {
+				values[i] = out
+				changed = true
+			}
+		}
+		if !changed {
+			return raw, false, nil
+		}
+		out, err := json.Marshal(values)
+		if err != nil {
+			return nil, false, ErrRedactionFailed
+		}
+		return out, true, nil
+	case '"':
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return nil, false, errInvalidJSON
+		}
+		cleaned, err := scrub(s)
+		if err != nil {
+			return nil, false, err
+		}
+		if cleaned == s {
+			return raw, false, nil
+		}
+		out, err := json.Marshal(cleaned)
+		if err != nil {
+			return nil, false, ErrRedactionFailed
+		}
+		return out, true, nil
+	default:
+		if !json.Valid(trimmed) {
+			return nil, false, errInvalidJSON
+		}
+		return raw, false, nil
+	}
 }
 
 func cloneRequest(req llm.Request) (llm.Request, error) {

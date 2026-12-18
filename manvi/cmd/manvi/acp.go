@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -60,9 +61,9 @@ func parseACPArgs(args []string) (acpOptions, bool, error) {
 	if fs.NArg() > 0 {
 		return acpOptions{}, false, fmt.Errorf("manvi acp: unexpected arguments %q\n\n%s", strings.Join(fs.Args(), " "), acpUsage)
 	}
-	chosenMode := strings.TrimSpace(*mode)
-	if chosenMode == "" {
-		chosenMode = strings.TrimSpace(*permMode)
+	chosenMode, err := resolvePermissionModeFlags(*permMode, *mode)
+	if err != nil {
+		return acpOptions{}, false, fmt.Errorf("manvi acp: %w\n\n%s", err, acpUsage)
 	}
 	return acpOptions{
 		stdio: *stdio,
@@ -82,6 +83,9 @@ func acpCommand(in io.Reader, out, notes io.Writer, reg *flags.Registry, args []
 	}
 	if !opts.stdio {
 		return errors.New("manvi acp: only --stdio transport is supported")
+	}
+	if err := applyPermissionMode(reg, opts.mode); err != nil {
+		return fmt.Errorf("manvi acp: %w", err)
 	}
 	srv := newACPServer(in, out, notes, reg, opts)
 	return srv.Serve(context.Background()) //nolint:gocritic // CLI entry point originates the ACP server root context
@@ -124,7 +128,30 @@ type acpNotificationFrame struct {
 }
 
 type acpInitializeParams struct {
-	ProtocolVersion uint32 `json:"protocolVersion"`
+	ProtocolVersion    uint32                `json:"protocolVersion"`
+	ClientCapabilities acpClientCapabilities `json:"clientCapabilities"`
+}
+
+// acpClientCapabilities is the part of the client's initialize capabilities
+// this agent reads. Per the ACP schema (schema-v1.39.0, ClientCapabilities.
+// session → ClientSessionCapabilities.notices), an omitted or null
+// session.notices means the client does not take "notice" session updates and
+// {} means it does.
+type acpClientCapabilities struct {
+	Session *struct {
+		Notices json.RawMessage `json:"notices"`
+	} `json:"session"`
+}
+
+// takesNotices reports whether the client advertised session.notices as an
+// object. Anything else — omitted, null, or a value of the wrong type, which
+// the schema deserialises to the default — is not an advertisement.
+func (c acpClientCapabilities) takesNotices() bool {
+	if c.Session == nil {
+		return false
+	}
+	raw := bytes.TrimSpace(c.Session.Notices)
+	return len(raw) > 0 && raw[0] == '{'
 }
 
 type acpNewSessionParams struct {
@@ -161,6 +188,7 @@ type acpSession struct {
 	id   string
 	cwd  string
 	log  *session.Log
+	sink *acpSink
 	turn turnState
 
 	mu         sync.Mutex
@@ -184,6 +212,11 @@ type acpServer struct {
 	permMu       sync.Mutex
 	pendingPerms map[string]chan acpPermReply
 	nextReqID    atomic.Uint64
+
+	// clientTakesNotices records that the client advertised the
+	// session.notices capability at initialize, so "notice" session updates
+	// may be sent to it.
+	clientTakesNotices atomic.Bool
 
 	wg sync.WaitGroup
 }
@@ -303,8 +336,13 @@ func (s *acpServer) sendNotification(method string, params any) error {
 func (s *acpServer) handleInitialize(id json.RawMessage, raw json.RawMessage) {
 	var params acpInitializeParams
 	if len(raw) > 0 {
-		_ = json.Unmarshal(raw, &params)
+		if err := json.Unmarshal(raw, &params); err != nil {
+			// A malformed initialize still gets an answer, as it always has;
+			// it advertises nothing, so no capability is assumed from it.
+			params = acpInitializeParams{}
+		}
 	}
+	s.clientTakesNotices.Store(params.ClientCapabilities.takesNotices())
 	_ = s.sendResult(id, map[string]any{
 		"protocolVersion": acpProtocolVersion,
 		"agentInfo": map[string]any{
@@ -340,11 +378,14 @@ func (s *acpServer) handleSessionNew(id json.RawMessage, raw json.RawMessage) {
 		_ = s.sendError(id, -32603, "failed to allocate session id: "+err.Error())
 		return
 	}
+	sink := &acpSink{server: s, sessionID: sessID}
 	sess := &acpSession{
-		id:  sessID,
-		cwd: cwd,
-		log: newSessionLog(),
+		id:   sessID,
+		cwd:  cwd,
+		log:  newSessionLog(),
+		sink: sink,
 	}
+	sess.log.Observe(ui.ProjectSink(sink))
 	s.mu.Lock()
 	s.sessions[sessID] = sess
 	s.mu.Unlock()
@@ -412,20 +453,26 @@ func (s *acpServer) handleSessionPrompt(parentCtx context.Context, id json.RawMe
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		defer func() {
-			cancel()
-			sess.mu.Lock()
-			sess.busy = false
-			sess.cancelTurn = nil
-			sess.mu.Unlock()
-		}()
+		var finishOnce sync.Once
+		finishTurn := func() {
+			finishOnce.Do(func() {
+				cancel()
+				sess.sink.resetActiveTool()
+				sess.mu.Lock()
+				sess.busy = false
+				sess.cancelTurn = nil
+				sess.mu.Unlock()
+			})
+		}
+		defer finishTurn()
 
-		sink := &acpSink{server: s, sessionID: sess.id}
 		approver := &acpApprover{server: s, sessionID: sess.id}
 
-		res, err := s.runTurn(turnCtx, sess, promptText, sink, approver)
+		res, err := s.runTurn(turnCtx, sess, promptText, sess.sink, approver)
+		cancelled := err != nil && (errors.Is(err, context.Canceled) || turnCtx.Err() != nil)
+		finishTurn()
 		if err != nil {
-			if errors.Is(err, context.Canceled) || turnCtx.Err() != nil {
+			if cancelled {
 				_ = s.sendResult(id, map[string]any{
 					"stopReason": "cancelled",
 				})
@@ -458,6 +505,75 @@ type acpSink struct {
 	activeID  string
 }
 
+func (k *acpSink) resetActiveTool() {
+	k.mu.Lock()
+	k.activeID = ""
+	k.mu.Unlock()
+}
+
+// emitNotice carries a notice to the client in a form the ACP schema
+// (schema-v1.39.0) defines.
+//
+// A client that advertised session.notices gets a "notice" session update:
+// severity (warning when the notice names a degraded check, info otherwise)
+// and title are the schema's required fields, description its optional plain
+// text, and the degraded checks and sub-agent ride in _meta. The schema says
+// an agent MUST NOT send that update to any other client, and that it may use
+// an agent message instead when the information should still reach the user.
+// So, for a client without the capability, a degraded notice — a stream
+// retried after partial output, an empty response asked again — goes out as
+// an agent_message_chunk set off on its own line, because it explains text
+// the client has already shown; an informational one is dropped, as every
+// notice was before.
+func (k *acpSink) emitNotice(ev ui.Event) {
+	if ev.Text == "" {
+		return
+	}
+	degraded := len(ev.Degraded) > 0
+	if k.server.clientTakesNotices.Load() {
+		severity := "info"
+		if degraded {
+			severity = "warning"
+		}
+		update := map[string]any{
+			"sessionUpdate": "notice",
+			"severity":      severity,
+			"title":         ev.Text,
+		}
+		if ev.Detail != "" {
+			update["description"] = ev.Detail
+		}
+		meta := map[string]any{}
+		if degraded {
+			meta["degraded"] = ev.Degraded
+		}
+		if ev.Agent != "" {
+			meta["agent"] = ev.Agent
+		}
+		if len(meta) > 0 {
+			update["_meta"] = map[string]any{"manvi": meta}
+		}
+		_ = k.server.sendNotification("session/update", map[string]any{
+			"sessionId": k.sessionID,
+			"update":    update,
+		})
+		return
+	}
+	if !degraded {
+		return
+	}
+	_ = k.server.sendNotification("session/update", map[string]any{
+		"sessionId": k.sessionID,
+		"update": map[string]any{
+			"sessionUpdate": "agent_message_chunk",
+			"content": map[string]any{
+				"type": "text",
+				"text": "\n[" + ev.Text + "]\n",
+			},
+		},
+	})
+}
+
 func (k *acpSink) Emit(ev ui.Event) {
 	switch ev.Kind {
 	case ui.KindText:
@@ -488,6 +604,8 @@ func (k *acpSink) Emit(ev ui.Event) {
 				},
 			},
 		})
+	case ui.KindNotice:
+		k.emitNotice(ev)
 	case ui.KindToolStart:
 		k.mu.Lock()
 		k.toolSeq++
@@ -514,6 +632,7 @@ func (k *acpSink) Emit(ev ui.Event) {
 	case ui.KindToolResult:
 		k.mu.Lock()
 		tcID := k.activeID
+		k.activeID = ""
 		if tcID == "" {
 			k.toolSeq++
 			tcID = fmt.Sprintf("tc-%d", k.toolSeq)
@@ -614,6 +733,14 @@ func (a *acpApprover) Approve(ctx context.Context, req ui.Request) (ui.Decision,
 		return ui.Decision{
 			Allow:  false,
 			Reason: "blocked by hard rule",
+		}, nil
+	}
+	// Plan mode is strictly read-only: deny mutating approval requests without
+	// asking the ACP client, while still allowing clarifying questions.
+	if a.server != nil && isPlanPermissionMode(a.server.opts.mode) && !req.IsQuestion() {
+		return ui.Decision{
+			Allow:  false,
+			Reason: "denied in plan mode (read-only)",
 		}, nil
 	}
 
@@ -747,12 +874,19 @@ func parseACPPermissionAllowed(raw json.RawMessage) bool {
 // --- Real Manvi turn execution ---
 
 func (s *acpServer) executeTurn(ctx context.Context, sess *acpSession, promptText string, sink ui.Sink, approver ui.Approver) (acpTurnResult, error) {
+	if err := applyPermissionMode(s.reg, s.opts.mode); err != nil {
+		return acpTurnResult{}, err
+	}
 	if s.opts.model != "" {
 		_ = os.Setenv("MANVI_MODEL", s.opts.model)
 	}
 	native, pipeline, err := agentTools(s.reg, approver, sess.id)
 	if err != nil {
 		return acpTurnResult{}, err
+	}
+	planMode := isPlanPermissionMode(s.opts.mode)
+	if planMode {
+		pipeline = readOnlyTools(pipeline)
 	}
 	env, err := buildRunEnv(ctx, s.notes, s.reg, pipeline)
 	if err != nil {
@@ -769,8 +903,6 @@ func (s *acpServer) executeTurn(ctx context.Context, sess *acpSession, promptTex
 		})
 	}()
 
-	sess.log.Observe(ui.ProjectSink(sink))
-
 	coreOnly := coreToolsOnly(s.reg, env.provider.Name())
 	dynamic := dynamicToolsEnabled(s.reg, env.provider.Name())
 	if dynamic {
@@ -778,16 +910,17 @@ func (s *acpServer) executeTurn(ctx context.Context, sess *acpSession, promptTex
 	}
 	subRunner, caps := harnessFor(pipeline)
 	promptOpts := PromptOptions{
-		Provider:           env.provider.Name(),
-		TaskToolsOffered:   taskToolsOffered(pipeline, coreOnly),
-		BatchOffered:       batchToolOffered(pipeline, coreOnly),
-		DynamicTools:       dynamic,
-		ActiveGroups:       pipeline.ActiveGroups(),
-		CodeMapAvailable:   codeMapAvailable(caps, pipeline, dynamic, coreOnly),
-		DocLookupAvailable: caps.DocLookup,
-		Areas:              caps.Areas,
-		Workspace:          currentWorkspacePaths(native.Root()),
-		NavTools:           pipeline.ActiveGroupSchemas(tools.GroupNav, coreOnly),
+		Provider:                env.provider.Name(),
+		TaskToolsOffered:        taskToolsOffered(pipeline, coreOnly),
+		BatchOffered:            batchToolOffered(pipeline, coreOnly),
+		DynamicTools:            dynamic,
+		ActiveGroups:            pipeline.ActiveGroups(),
+		AvailableExtendedGroups: pipeline.ExtendedGroups(),
+		CodeMapAvailable:        codeMapAvailable(caps, pipeline, dynamic, coreOnly),
+		DocLookupAvailable:      caps.DocLookup,
+		Areas:                   caps.Areas,
+		Workspace:               currentWorkspacePaths(native.Root()),
+		NavTools:                pipeline.ActiveGroupSchemas(tools.GroupNav, coreOnly),
 	}
 	spec := resolveTurnInputs(ctx, s.reg, turnInputs{
 		skills: native, repoRead: native.RepoReader, root: native.Root(), roles: native.Roles(), pipeline: pipeline,
@@ -811,6 +944,7 @@ func (s *acpServer) executeTurn(ctx context.Context, sess *acpSession, promptTex
 
 	loop, err := newTurnLoop(turnFace{
 		maxSteps: maxSteps,
+		readOnly: planMode,
 		check: &sensor{
 			native: native, log: sess.log, flags: s.reg,
 			command: operatorVerifyCommand(),

@@ -129,6 +129,89 @@ def main():
         invoked = cmpmod.load_ergonomics_report(ergonomics_cli=stub_cli, ergonomics_dir=tmp)
         check("compare.load_ergonomics_report invokes CLI",
               invoked is not None and invoked["summary"]["n_runs"] == 2, invoked)
+
+        # 6. compare.py paired A/B ergonomics flags and comparison summary output.
+        import io
+        from contextlib import redirect_stdout
+        from mh.ergonomics import ErgonomicsError
+        args_capture = os.path.join(tmp, "captured-args.json")
+        sample_cmp = dict(sample_erg)
+        sample_cmp["comparison"] = {
+            "baseline_label": "baseline",
+            "candidate_label": "candidate",
+            "paired": True,
+            "n_pairs": 3,
+            "calls_to_first_useful_answer": {"n": 3, "mean": -2.0, "median": -2.0, "ci95": [-2.5, -1.5], "ci_level": 0.95, "crosses_zero": False, "excludes_zero": True, "direction": "decrease"},
+            "wrong_tool_rate": {"n": 3, "mean": 0.0, "median": 0.0, "ci95": [0.0, 0.0], "ci_level": 0.95, "crosses_zero": True, "excludes_zero": False, "direction": "inconclusive"},
+            "grep_fallback_rate": {"n": 3, "mean": -0.25, "median": -0.25, "ci95": [-0.3, -0.2], "ci_level": 0.95, "crosses_zero": False, "excludes_zero": True, "direction": "decrease"},
+            "tool_output_tokens": {"n": 3, "mean": -40.0, "median": -40.0, "ci95": [-50.0, -30.0], "ci_level": 0.95, "crosses_zero": False, "excludes_zero": True, "direction": "decrease"},
+        }
+        stub_ab_cli = os.path.join(tmp, "erg-ab-cli")
+        with open(stub_ab_cli, "w", encoding="utf-8") as f:
+            f.write("#!/usr/bin/env python3\n"
+                    "import json, sys\n"
+                    f"json.dump(sys.argv[1:], open({json.dumps(args_capture)}, 'w'))\n"
+                    "out = sys.argv[sys.argv.index('--json-out') + 1]\n"
+                    f"open(out, 'w').write({json.dumps(json.dumps(sample_cmp))})\n")
+        os.chmod(stub_ab_cli, os.stat(stub_ab_cli).st_mode | stat.S_IEXEC)
+
+        base_dir = os.path.join(tmp, "base")
+        cand_dir = os.path.join(tmp, "cand")
+        os.makedirs(base_dir, exist_ok=True)
+        os.makedirs(cand_dir, exist_ok=True)
+        ab_dirs = cmpmod.load_ergonomics_report(
+            ergonomics_cli=stub_ab_cli,
+            ergonomics_baseline_dir=base_dir,
+            ergonomics_candidate_dir=cand_dir,
+        )
+        got_args = json.load(open(args_capture, encoding="utf-8"))
+        check("compare.load_ergonomics_report forwards --baseline/--candidate",
+              "--baseline" in got_args and "--candidate" in got_args
+              and ab_dirs["comparison"]["paired"] is True, got_args)
+
+        ab_arms = cmpmod.load_ergonomics_report(
+            ergonomics_cli=stub_ab_cli,
+            ergonomics_dir=tmp,
+            ergonomics_baseline_arm="off",
+            ergonomics_candidate_arm="on",
+        )
+        got_arm_args = json.load(open(args_capture, encoding="utf-8"))
+        check("compare.load_ergonomics_report forwards --baseline-arm/--candidate-arm",
+              "--baseline-arm" in got_arm_args and "--candidate-arm" in got_arm_args
+              and ab_arms["comparison"]["n_pairs"] == 3, got_arm_args)
+
+        incomplete_rejected = False
+        try:
+            cmpmod.load_ergonomics_report(ergonomics_cli=stub_ab_cli, ergonomics_baseline_dir=base_dir)
+        except ErgonomicsError:
+            incomplete_rejected = True
+        check("compare.load_ergonomics_report rejects incomplete dir pair", incomplete_rejected)
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            cmpmod._print_ergonomics_summary(sample_cmp)
+        summary_out = buf.getvalue()
+        check("compare._print_ergonomics_summary prints comparison deltas and 95% CI",
+              "paired" in summary_out and "delta_mean=" in summary_out and "decrease" in summary_out,
+              summary_out)
+
+        # 7. Committed ergonomics baseline JSON and provenance manifest validate cleanly.
+        base_root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "baselines", "ergonomics")
+        manifest_path = os.path.join(base_root, "manifest.json")
+        manifest = json.load(open(manifest_path, encoding="utf-8"))
+        baseline_path = os.path.join(base_root, manifest["report_file"])
+        baseline_raw = open(baseline_path, encoding="utf-8").read()
+        baseline_doc = json.loads(baseline_raw)
+        check("committed ergonomics baseline deserializes under ergonomics.v1 with real tasks",
+              baseline_doc.get("schema_version") == "ergonomics.v1"
+              and baseline_doc["summary"]["n_runs"] == manifest["n_runs"] > 0
+              and manifest.get("commit_sha")
+              and manifest.get("model_id")
+              and len(manifest.get("tasks") or []) >= 4
+              and "/Users/" not in baseline_raw
+              and "/home/" not in baseline_raw
+              and "/tmp/" not in baseline_raw,
+              manifest)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

@@ -25,7 +25,8 @@ from mh.runtime import (STARVE_ABORT_DEFAULT, CellError, cell_rows,
                         ensure_sole_tenant, register_runner, release_runner,
                         episode_name, extension_guard, extension_reps,
                         is_api_model, is_starved_episode, keep_existing_episode,
-                        protocol_block, read_episode, require_loopback_base_url,
+                        protocol_block, read_episode, require_local_server_version,
+                        require_loopback_base_url,
                         resolve_local_endpoint,
                         resume_conflicts, should_retry_starved, sibling_overlap,
                         unserved_count, unstick_server, unload_all,
@@ -139,6 +140,12 @@ def main():
                     help="allow a local model server that is not on loopback "
                          "(127.0.0.0/8, ::1, localhost); the residency and "
                          "sole-tenant checks then describe that host, not this one")
+    ap.add_argument("--local-server-version", default=None,
+                    help="operator-supplied local server version when the runtime "
+                         "exposes no HTTP version endpoint")
+    ap.add_argument("--allow-unversioned-server", action="store_true", default=False,
+                    help="explicitly opt out of local server version attestation; "
+                         "stamps local_server_version='unversioned'")
     ap.add_argument("--runtime", default="auto",
                     choices=["auto", "ollama", "vllm", "lm-studio"],
                     help="local model server runtime (default: auto)")
@@ -262,15 +269,23 @@ def main():
 
     local_runtime = None
     local_base_url = None
+    local_server_version = None
     if not is_api_model(args.model):
         try:
-            local_runtime, local_base_url, _ = resolve_local_endpoint(
+            local_runtime, local_base_url, probed_version = resolve_local_endpoint(
                 base_url=args.base_url,
                 runtime=args.runtime,
                 model=args.model,
             )
             require_loopback_base_url(
                 local_base_url, allow_remote=bool(args.allow_remote_base_url))
+            local_server_version = require_local_server_version(
+                runtime=local_runtime,
+                base_url=local_base_url,
+                probed_version=probed_version,
+                override_version=args.local_server_version,
+                allow_unversioned=bool(args.allow_unversioned_server),
+            )
         except RuntimeError as e:
             raise SystemExit(f"[runner] {e}")
 
@@ -291,6 +306,7 @@ def main():
                               concurrency=args.concurrency,
                               local_runtime=local_runtime,
                               local_base_url=local_base_url,
+                              local_server_version=local_server_version,
                               strict_tool_decoding=bool(args.strict_tool_decoding))
     # The shell and verifier children run with an allow-listed environment and
     # a private per-episode temp (mh.tools.ChildScope). A run made before that
@@ -498,6 +514,7 @@ def main():
                            "stop_reason": f"runner_error:{type(e).__name__}",
                            "tool_errors": 0, "infra_errors": 1,
                            "tool_call_telemetry": empty_tool_call_telemetry(),
+                           "starved_serving": False,
                            "errors": [str(e)]}
                     break
                 compute = sampler.stop()
@@ -523,6 +540,7 @@ def main():
                        "tool_errors": len(tool_errs),
                        "infra_errors": len(infra_errs),
                        "tool_call_telemetry": tool_call_tel,
+                       "starved_serving": bool(getattr(res, "starved_serving", False)),
                        "errors": res.errors[:8],
                        "peak_prompt_tokens": res.peak_prompt_tokens,
                        "eval_duration_ns": res.eval_duration_ns,

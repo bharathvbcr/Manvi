@@ -476,3 +476,343 @@ func TestCompactionRespectsItsFloorAndIsIdempotent(t *testing.T) {
 		}
 	}
 }
+
+// TestLoopCachesPrefixMessagesAndImagesAcrossSteps instruments message and
+// image token counting across a multi-step Loop turn and asserts that
+// unmodified prefix messages and images are counted once rather than rescanned
+// twice per step (once in enterStep and again in streamResponse).
+func TestLoopCachesPrefixMessagesAndImagesAcrossSteps(t *testing.T) {
+	imgBytes := pngOf(t, 200, 200)
+
+	var msgCounts int
+	var imgDecodes int
+	prevMsgHook := onCountMessageBlocks
+	prevImgHook := onDecodeImageTokens
+	onCountMessageBlocks = func(llm.Message) { msgCounts++ }
+	onDecodeImageTokens = func(llm.ImageBlock) { imgDecodes++ }
+	t.Cleanup(func() {
+		onCountMessageBlocks = prevMsgHook
+		onDecodeImageTokens = prevImgHook
+	})
+
+	b := bus.New()
+	reg := tools.NewRegistry(b)
+	if err := reg.Register(tools.Tool{
+		Schema: llm.ToolSchema{
+			Name:        "echo_tool",
+			Description: "echoes input",
+			InputSchema: json.RawMessage(`{"type":"object","properties":{"v":{"type":"string"}}}`),
+		},
+		Handler: func(context.Context, tools.Call) tools.Result {
+			return tools.Result{Text: "tool output line\n"}
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	prov := &scriptedProvider{
+		window: 128000,
+		maxOut: 4096,
+		respond: func(call int, _ llm.Request) (llm.Response, error) {
+			switch call {
+			case 1:
+				return llm.Response{
+					Message: llm.Message{
+						Role: llm.RoleAssistant,
+						Content: []llm.ContentBlock{
+							llm.ToolCallBlock{ID: "c1", Name: "echo_tool", Arguments: json.RawMessage(`{"v":"one"}`)},
+						},
+					},
+					Usage: llm.Usage{InputTokens: 100, OutputTokens: 10},
+				}, nil
+			case 2:
+				return llm.Response{
+					Message: llm.Message{
+						Role: llm.RoleAssistant,
+						Content: []llm.ContentBlock{
+							llm.ToolCallBlock{ID: "c2", Name: "echo_tool", Arguments: json.RawMessage(`{"v":"two"}`)},
+						},
+					},
+					Usage: llm.Usage{InputTokens: 150, OutputTokens: 10},
+				}, nil
+			default:
+				return llm.Response{
+					Message: llm.Message{
+						Role:    llm.RoleAssistant,
+						Content: []llm.ContentBlock{llm.TextBlock{Text: "all done"}},
+					},
+					Usage: llm.Usage{InputTokens: 200, OutputTokens: 10},
+				}, nil
+			}
+		},
+	}
+
+	log := session.NewLog()
+	loop, err := NewLoop(Config{
+		Provider:     prov,
+		Model:        "test-model",
+		SystemPrompt: "you are a helpful coding assistant",
+		MaxSteps:     6,
+	}, b, log, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Turn has 3 steps:
+	//   step 1: [user(text+img)]                  -> 1 new message, 1 image
+	//   step 2: [user, asst(c1), tool_res(c1)]    -> 2 new messages
+	//   step 3: [..., asst(c2), tool_res(c2)]     -> 2 new messages
+	// Total unique messages across the 3 steps = 5; total unique images = 1.
+	// Without caching, enterStep + streamResponse count 2*(1+3+5) = 18 messages
+	// and 2*3 = 6 image decodes.
+	out, err := loop.Run(context.Background(), llm.Message{
+		Role: llm.RoleUser,
+		Content: []llm.ContentBlock{
+			llm.TextBlock{Text: "inspect this screenshot"},
+			llm.ImageBlock{MediaType: "image/png", Data: imgBytes},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if out.Steps != 3 {
+		t.Fatalf("Steps = %d, want 3", out.Steps)
+	}
+	if imgDecodes != 1 {
+		t.Errorf("image decoded %d times across 3-step turn, want 1", imgDecodes)
+	}
+	if msgCounts != 5 {
+		t.Errorf("message blocks counted %d times across 3-step turn, want 5 (once per unique message)", msgCounts)
+	}
+	// Verify final lastEstimate matches stateless CountRequestTokens.
+	lastReq := prov.requests[len(prov.requests)-1]
+	wantEst := CountRequestTokens(lastReq.System, lastReq.Tools, lastReq.Messages)
+	if loop.lastEstimate != wantEst {
+		t.Errorf("lastEstimate = %d, want %d", loop.lastEstimate, wantEst)
+	}
+}
+
+func TestTokenCacheInvalidatesOnMutationAndReplayabilityChange(t *testing.T) {
+	var cache TokenCache
+	toolSchemas := []llm.ToolSchema{
+		{Name: "grep", Description: "search", InputSchema: json.RawMessage(`{"type":"object"}`)},
+	}
+	msgs := []llm.Message{
+		{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "hello world"}}},
+		{
+			Role: llm.RoleAssistant,
+			Content: []llm.ContentBlock{
+				llm.ReasoningBlock{Text: strings.Repeat("deep thought ", 50)},
+				llm.TextBlock{Text: "answer"},
+			},
+			Provenance: &llm.AssistantProvenance{Provider: "other-provider", Model: "m1"},
+		},
+	}
+
+	// Baseline with nil provider (reasoning is counted).
+	got1 := cache.CountRequestTokensFor("sys-a", toolSchemas, msgs, CompactionTarget{})
+	want1 := CountRequestTokensFor("sys-a", toolSchemas, msgs, CompactionTarget{})
+	if got1 != want1 {
+		t.Fatalf("initial cached count = %d, want %d", got1, want1)
+	}
+
+	// System prompt mutation.
+	gotSys := cache.CountRequestTokensFor("sys-b with many extra tokens here", toolSchemas, msgs, CompactionTarget{})
+	wantSys := CountRequestTokensFor("sys-b with many extra tokens here", toolSchemas, msgs, CompactionTarget{})
+	if gotSys != wantSys {
+		t.Fatalf("after system mutation: cached = %d, want %d", gotSys, wantSys)
+	}
+
+	// In-place tool schema mutation (mutating the byte slice backing array).
+	toolSchemas[0].InputSchema = json.RawMessage(`{"type":"object","properties":{"q":{"type":"string"}}}`)
+	gotTools := cache.CountRequestTokensFor("sys-b with many extra tokens here", toolSchemas, msgs, CompactionTarget{})
+	wantTools := CountRequestTokensFor("sys-b with many extra tokens here", toolSchemas, msgs, CompactionTarget{})
+	if gotTools != wantTools {
+		t.Fatalf("after tool mutation: cached = %d, want %d", gotTools, wantTools)
+	}
+
+	// In-place message content mutation.
+	msgs[0].Content[0] = llm.TextBlock{Text: strings.Repeat("mutated message content ", 40)}
+	gotMsg := cache.CountRequestTokensFor("sys-b with many extra tokens here", toolSchemas, msgs, CompactionTarget{})
+	wantMsg := CountRequestTokensFor("sys-b with many extra tokens here", toolSchemas, msgs, CompactionTarget{})
+	if gotMsg != wantMsg {
+		t.Fatalf("after message mutation: cached = %d, want %d", gotMsg, wantMsg)
+	}
+
+	// CompactionTarget replayability change (provider mismatch drops reasoning).
+	target := CompactionTarget{Provider: fixedCapProvider{window: 32768, maxOut: 4096}, Model: "m2"}
+	gotReplay := cache.CountRequestTokensFor("sys-b with many extra tokens here", toolSchemas, msgs, target)
+	wantReplay := CountRequestTokensFor("sys-b with many extra tokens here", toolSchemas, msgs, target)
+	if gotReplay != wantReplay {
+		t.Fatalf("after replayability change: cached = %d, want %d", gotReplay, wantReplay)
+	}
+	if gotReplay >= gotMsg {
+		t.Fatalf("expected non-replayable reasoning to reduce token count: %d >= %d", gotReplay, gotMsg)
+	}
+}
+
+func TestCompactionPlanParityAndCachedEquivalence(t *testing.T) {
+	img := llm.ImageBlock{MediaType: "image/png", Data: pngOf(t, 400, 400)}
+
+	cases := []struct {
+		name    string
+		msgs    []llm.Message
+		budget  Budget
+		already map[llm.CallID]struct{}
+	}{
+		{
+			name:   "multiline_tier1",
+			msgs:   history(20, 40),
+			budget: testBudget(8192),
+		},
+		{
+			name: "short_line_and_multibyte_utf8",
+			msgs: []llm.Message{
+				{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "task"}}},
+				toolResultMsg("c0", strings.Repeat("日本語テスト🔥", 800)),
+				toolResultMsg("c1", "line1\nline2\n"+strings.Repeat("x", 4000)+"\nline4"),
+				toolResultMsg("c2", bigOutput(30, "t2")),
+				toolResultMsg("c3", bigOutput(30, "t3")),
+				toolResultMsg("c4", bigOutput(30, "t4")),
+				toolResultMsg("c5", bigOutput(30, "t5")),
+				toolResultMsg("c6", bigOutput(30, "t6")),
+				toolResultMsg("c7", bigOutput(30, "t7")),
+			},
+			budget: testBudget(5000),
+		},
+		{
+			name: "image_only_and_mixed_image_text",
+			msgs: []llm.Message{
+				{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "screenshots"}}},
+				{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.ToolResultBlock{ToolCallID: "img0", Content: []llm.ContentBlock{img, img}}}},
+				{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.ToolResultBlock{ToolCallID: "img1", Content: []llm.ContentBlock{llm.TextBlock{Text: bigOutput(40, "mix")}, img}}}},
+				toolResultMsg("t2", bigOutput(40, "t2")),
+				toolResultMsg("t3", bigOutput(40, "t3")),
+				toolResultMsg("t4", bigOutput(40, "t4")),
+				toolResultMsg("t5", bigOutput(40, "t5")),
+				toolResultMsg("t6", bigOutput(40, "t6")),
+				toolResultMsg("t7", bigOutput(40, "t7")),
+			},
+			budget: testBudget(5000),
+		},
+		{
+			name: "pass2_recompaction_and_tail_breach",
+			msgs: func() []llm.Message {
+				wide := CompactToolResultText(bigOutput(80, "wide"), compactFloorWide)
+				var m []llm.Message
+				m = append(m, llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "task"}}})
+				for i := 0; i < 10; i++ {
+					m = append(m, toolResultMsg(llm.CallID(fmt.Sprintf("w%d", i)), wide))
+				}
+				for i := 0; i < 6; i++ {
+					m = append(m, toolResultMsg(llm.CallID(fmt.Sprintf("tail%d", i)), bigOutput(120, fmt.Sprintf("tail%d", i))))
+				}
+				return m
+			}(),
+			budget: testBudget(5200),
+			already: map[llm.CallID]struct{}{
+				"w0": {}, "w1": {}, "w2": {}, "w3": {}, "w4": {},
+				"w5": {}, "w6": {}, "w7": {}, "w8": {}, "w9": {},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			uncached := PlanCompactionCalibrated(tc.msgs, "sys prompt", nil, tc.budget, tc.already, nil)
+			var cache TokenCache
+			// Prime cache once, then plan again with warm cache.
+			_ = cache.CountRequestTokens("sys prompt", nil, tc.msgs)
+			cached := cache.PlanCompactionCalibrated(tc.msgs, "sys prompt", nil, tc.budget, tc.already, nil)
+
+			if cached.Before != uncached.Before || cached.After != uncached.After || cached.Insufficient != uncached.Insufficient {
+				t.Fatalf("plan header mismatch:\ncached:   %+v\nuncached: %+v", cached, uncached)
+			}
+			if len(cached.Steps) != len(uncached.Steps) {
+				t.Fatalf("steps len = %d, want %d", len(cached.Steps), len(uncached.Steps))
+			}
+			for i := range uncached.Steps {
+				if cached.Steps[i] != uncached.Steps[i] {
+					t.Fatalf("step %d mismatch:\ncached:   %+v\nuncached: %+v", i, cached.Steps[i], uncached.Steps[i])
+				}
+			}
+		})
+	}
+}
+
+// TestTokenCacheStaysBoundedOverALongSession drives one TokenCache through a
+// long session: history grows every step, results carry distinct images,
+// compaction rewrites old results in place and eviction drops the oldest
+// exchanges. The cache must keep exactly one entry per live message, hold no
+// more images than maxCachedImages, let go of the text a rewrite replaced,
+// and agree with the stateless count at every step.
+func TestTokenCacheStaysBoundedOverALongSession(t *testing.T) {
+	var cache TokenCache
+	msgs := []llm.Message{userMsg("long session")}
+	const steps = 1500
+	for step := 0; step < steps; step++ {
+		id := llm.CallID(fmt.Sprintf("long-%04d", step))
+		img := llm.ImageBlock{MediaType: "image/png", Data: []byte(fmt.Sprintf("not-a-real-png-%06d", step))}
+		msgs = append(msgs,
+			llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
+				llm.ToolCallBlock{ID: id, Name: "Read", Arguments: []byte(`{}`)}}},
+			llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{
+				llm.ToolResultBlock{ToolCallID: id, Content: llm.Content{
+					llm.TextBlock{Text: bigOutput(12, string(id))}, img}}}},
+		)
+
+		// Every 50 steps, compaction rewrites an older, not yet compacted
+		// result in place (the one from the previous step).
+		if step%50 == 49 {
+			idx := len(msgs) - 3
+			tr := msgs[idx].Content[0].(llm.ToolResultBlock)
+			old := tr.Content[0].(llm.TextBlock).Text
+			rewritten := CompactToolResultText(old, 64)
+			if rewritten == old {
+				t.Fatalf("step %d: fixture result did not shorten", step)
+			}
+			msgs[idx] = llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{
+				llm.ToolResultBlock{ToolCallID: tr.ToolCallID, Content: llm.Content{llm.TextBlock{Text: rewritten}}}}}
+			if got, want := cache.CountRequestTokens("sys", nil, msgs), CountRequestTokens("sys", nil, msgs); got != want {
+				t.Fatalf("step %d: after rewrite cached count = %d, stateless = %d", step, got, want)
+			}
+			entry := cache.msgs[idx]
+			if entry.kind != cbToolResultText || entry.text1 != rewritten {
+				t.Fatalf("step %d: cache entry for the rewritten result still describes the old content (kind %d, %d bytes)", step, entry.kind, len(entry.text1))
+			}
+			for _, b := range entry.blocks {
+				if b.text1 == old {
+					t.Fatalf("step %d: cache still retains the text compaction replaced", step)
+				}
+			}
+		}
+		// Every 200 steps, eviction drops the oldest half of the exchanges.
+		if step%200 == 199 {
+			keep := (len(msgs) - 1) / 2
+			if keep%2 == 1 {
+				keep--
+			}
+			msgs = append([]llm.Message{msgs[0]}, msgs[len(msgs)-keep:]...)
+		}
+
+		if got, want := cache.CountRequestTokens("sys", nil, msgs), CountRequestTokens("sys", nil, msgs); got != want {
+			t.Fatalf("step %d: cached count = %d, stateless = %d", step, got, want)
+		}
+		if len(cache.msgs) != len(msgs) {
+			t.Fatalf("step %d: cache holds %d message entries for %d live messages", step, len(cache.msgs), len(msgs))
+		}
+		if len(cache.images) > maxCachedImages {
+			t.Fatalf("step %d: cache holds %d images, bound is %d", step, len(cache.images), maxCachedImages)
+		}
+		// Entries past the live history must not pin dropped messages.
+		spare := cache.msgs[len(cache.msgs):cap(cache.msgs)]
+		for i, e := range spare {
+			if e.text1 != "" || e.text2 != "" || e.blocks != nil {
+				t.Fatalf("step %d: spare cache slot %d still references a dropped message", step, i)
+			}
+		}
+	}
+	if steps <= maxCachedImages {
+		t.Fatalf("fixture must push more than %d distinct images through the cache", maxCachedImages)
+	}
+}

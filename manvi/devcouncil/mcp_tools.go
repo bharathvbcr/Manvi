@@ -27,7 +27,8 @@ func (r *Registry) mcpTools() []tools.Tool {
 	return []tools.Tool{
 		{
 			Schema: schema("mcp_list_tools",
-				"List available tools from configured Model Context Protocol (MCP 2.0) servers and Open Plugins.",
+				"List available tools from configured Model Context Protocol (MCP 2.0) servers and Open Plugins. "+
+					"Listing a server is what lets mcp_call_tool call it: list again after the server disconnects, restarts or announces that its tools changed.",
 				`{"type":"object","properties":{"server_name":{"type":"string","description":"optional server name to filter by"},"tool_name":{"type":"string","description":"optional exact tool name to inspect with its full schema"},"include_schemas":{"type":"boolean","description":"include full inputSchema payloads (defaults to true for single-server or tool_name lookups and false for multi-server listings)"},"cursor":{"type":"string","description":"optional pagination cursor returned by a previous mcp_list_tools call"}},"required":[],"additionalProperties":false}`),
 			Group:      tools.GroupMCP,
 			ThirdParty: true,
@@ -37,7 +38,10 @@ func (r *Registry) mcpTools() []tools.Tool {
 		},
 		{
 			Schema: schema("mcp_call_tool",
-				"Call a tool on an external MCP 2.0 server or Open Plugin over stateless JSON-RPC.",
+				"Call a tool on an external MCP 2.0 server or Open Plugin over stateless JSON-RPC. "+
+					"The server needs a fresh tool listing first: call mcp_list_tools with its server_name (an authorized plugin manifest also counts). "+
+					"A call to a server with no fresh listing, or to a tool its listing does not name, is refused before any approval prompt and nothing runs; "+
+					"a listing goes stale when the server disconnects, restarts or announces that its tools changed.",
 				`{"type":"object","properties":{"server_name":{"type":"string","description":"target MCP server name"},"tool_name":{"type":"string","description":"tool name to invoke"},"arguments":{"type":["object","string"],"description":"tool arguments object (optional; defaults to {})"}},"required":["server_name","tool_name"],"additionalProperties":false}`),
 			Group:      tools.GroupMCP,
 			ThirdParty: true,
@@ -129,16 +133,37 @@ func (idx *mcpToolIndex) recordServer(server string, list []mcp.Tool) {
 	idx.mu.Unlock()
 }
 
-func (idx *mcpToolIndex) lookup(server, tool string) (mcp.Tool, bool) {
+func (idx *mcpToolIndex) lookupState(server, tool string) (mcp.Tool, mcp.ToolLookupState) {
 	idx.mu.RLock()
-	list := idx.servers[server]
+	list, listed := idx.servers[server]
 	idx.mu.RUnlock()
+	if !listed {
+		return mcp.Tool{}, mcp.ToolLookupUnlisted
+	}
 	for _, t := range list {
 		if t.Name == tool {
-			return t, true
+			copied := t
+			if len(t.InputSchema) > 0 {
+				copied.InputSchema = append(json.RawMessage(nil), t.InputSchema...)
+			}
+			return copied, mcp.ToolLookupFound
 		}
 	}
-	return mcp.Tool{}, false
+	return mcp.Tool{}, mcp.ToolLookupUnknown
+}
+
+func (idx *mcpToolIndex) lookup(server, tool string) (mcp.Tool, bool) {
+	t, state := idx.lookupState(server, tool)
+	return t, state == mcp.ToolLookupFound
+}
+
+func (idx *mcpToolIndex) invalidateServer(server string) {
+	if server == "" {
+		return
+	}
+	idx.mu.Lock()
+	delete(idx.servers, server)
+	idx.mu.Unlock()
 }
 
 func (idx *mcpToolIndex) snapshot() map[string][]mcp.Tool {
@@ -154,45 +179,118 @@ func (idx *mcpToolIndex) snapshot() map[string][]mcp.Tool {
 	return out
 }
 
-// lookupMCPTool returns the cached MCP tool definition from completed listings
-// or authorized static plugin manifests.
-func (r *Registry) lookupMCPTool(server, tool string) (mcp.Tool, bool) {
-	if t, ok := r.mcpIndex.lookup(server, tool); ok {
-		return t, true
+// ensureMCPInvalidationHook subscribes Registry.mcpIndex to cache-invalidation
+// events on mgr at most once per manager instance so Client.Close,
+// notifications/tools/list_changed, stream EOF, and reconnects clear stale
+// server entries from Registry.mcpIndex immediately.
+func (r *Registry) ensureMCPInvalidationHook(mgr *mcp.Manager) {
+	if mgr == nil || !mgr.Enabled() {
+		return
 	}
-	if r.deps.MCP != nil && r.deps.MCP.Enabled() {
-		for _, entry := range r.deps.MCP.StaticServerTools() {
+	r.mcpHookMu.Lock()
+	defer r.mcpHookMu.Unlock()
+	if r.mcpHookClosed || r.mcpHooked == mgr {
+		return
+	}
+	if r.mcpUnhook != nil {
+		r.mcpUnhook()
+	}
+	r.mcpHooked = mgr
+	r.mcpUnhook = mgr.OnToolCacheInvalidated(r.mcpIndex.invalidateServer)
+}
+
+// releaseMCPInvalidationHook takes the registry's listener off the manager it
+// subscribed to, so a closed Registry is neither kept alive by the manager nor
+// called by it, and no later call subscribes it again.
+func (r *Registry) releaseMCPInvalidationHook() {
+	r.mcpHookMu.Lock()
+	defer r.mcpHookMu.Unlock()
+	r.mcpHookClosed = true
+	if r.mcpUnhook != nil {
+		r.mcpUnhook()
+	}
+	r.mcpUnhook, r.mcpHooked = nil, nil
+}
+
+// lookupMCPToolState resolves server/tool across the live client cache, the
+// registry's synchronized listing index, and authorized static plugin
+// manifests, distinguishing a known tool, an unknown tool on a listed server,
+// and an unlisted server without starting any MCP server process.
+func (r *Registry) lookupMCPToolState(mgr *mcp.Manager, server, tool string) (mcp.Tool, mcp.ToolLookupState) {
+	if mgr != nil {
+		if t, state := mgr.LookupCachedTool(server, tool); state != mcp.ToolLookupUnlisted {
+			return t, state
+		}
+	}
+	if t, state := r.mcpIndex.lookupState(server, tool); state != mcp.ToolLookupUnlisted {
+		return t, state
+	}
+	if mgr != nil && mgr.Enabled() {
+		for _, entry := range mgr.StaticServerTools() {
 			if entry.Server != server {
 				continue
 			}
 			for _, t := range entry.Tools {
 				if t.Name == tool {
-					return t, true
+					return t, mcp.ToolLookupFound
 				}
 			}
+			return mcp.Tool{}, mcp.ToolLookupUnknown
 		}
 	}
-	return mcp.Tool{}, false
+	return mcp.Tool{}, mcp.ToolLookupUnlisted
 }
 
-// searchMCPTools searches authorized static plugin manifests and cached live
-// server listings, labelling each match with its target server name.
-func (r *Registry) searchMCPTools(reg *tools.Registry, query string) []tools.ToolSummary {
-	// Respect sub-agent tool boundaries: if mcp_call_tool is not registered on
-	// the dispatching registry, do not advertise MCP server tools.
-	var mcpCallActive bool
-	hasMCPCall := false
-	for _, s := range reg.Search("mcp_call_tool") {
-		if s.Name == "mcp_call_tool" {
-			hasMCPCall = true
-			mcpCallActive = s.Active
-			break
+// lookupMCPTool returns the cached MCP tool definition from completed listings
+// or authorized static plugin manifests.
+func (r *Registry) lookupMCPTool(server, tool string) (mcp.Tool, bool) {
+	t, state := r.lookupMCPToolState(r.deps.MCP, server, tool)
+	return t, state == mcp.ToolLookupFound
+}
+
+// HasStaticMCPTools reports whether server already resolves from an authorized
+// static plugin manifest without starting an MCP server process.
+func (r *Registry) HasStaticMCPTools(server string) bool {
+	if r == nil || server == "" {
+		return false
+	}
+	mgr := r.deps.MCP
+	if mgr == nil || !mgr.Enabled() {
+		return false
+	}
+	for _, entry := range mgr.StaticServerTools() {
+		if entry.Server == server {
+			return true
 		}
 	}
-	if !hasMCPCall {
-		return nil
-	}
+	return false
+}
 
+// mcpBinding describes how an activated MCP tool alias must be invoked.
+type mcpBinding struct {
+	ServerName string `json:"server_name"`
+	ToolName   string `json:"tool_name"`
+	InvokeVia  string `json:"invoke_via"`
+}
+
+// hasMCPCallTool reports whether mcp_call_tool is registered on reg and
+// whether it is currently active. Sub-agent subsets that withhold GroupMCP
+// return (false, false) so MCP tools are neither advertised nor aliased.
+func (r *Registry) hasMCPCallTool(reg *tools.Registry) (exists bool, active bool) {
+	if reg == nil {
+		return false, false
+	}
+	for _, s := range reg.Search("mcp_call_tool") {
+		if s.Name == "mcp_call_tool" {
+			return true, s.Active
+		}
+	}
+	return false, false
+}
+
+// knownMCPTools merges authorized static plugin manifests and cached live
+// server listings without spawning any MCP server process.
+func (r *Registry) knownMCPTools() map[string][]mcp.Tool {
 	merged := make(map[string][]mcp.Tool)
 	if r.deps.MCP != nil && r.deps.MCP.Enabled() {
 		for _, entry := range r.deps.MCP.StaticServerTools() {
@@ -204,6 +302,87 @@ func (r *Registry) searchMCPTools(reg *tools.Registry, query string) []tools.Too
 	for server, list := range r.mcpIndex.snapshot() {
 		merged[server] = list
 	}
+	return merged
+}
+
+// resolveMCPTarget resolves a target of the form "server:tool" or a unique
+// bare MCP tool name against knownMCPTools. If two or more servers expose the
+// same bare tool name, it fails closed with a disambiguation error listing the
+// candidate server:tool names.
+func (r *Registry) resolveMCPTarget(reg *tools.Registry, target string) (mcpBinding, bool, error) {
+	hasMCPCall, _ := r.hasMCPCallTool(reg)
+	if !hasMCPCall {
+		return mcpBinding{}, false, nil
+	}
+	merged := r.knownMCPTools()
+	if len(merged) == 0 {
+		return mcpBinding{}, false, nil
+	}
+
+	if server, toolName, hasColon := strings.Cut(target, ":"); hasColon {
+		if server == "" || toolName == "" {
+			return mcpBinding{}, false, nil
+		}
+		for _, t := range merged[server] {
+			if t.Name == toolName {
+				return mcpBinding{
+					ServerName: server,
+					ToolName:   t.Name,
+					InvokeVia:  "mcp_call_tool",
+				}, true, nil
+			}
+		}
+		return mcpBinding{}, false, nil
+	}
+
+	servers := make([]string, 0, len(merged))
+	for server := range merged {
+		servers = append(servers, server)
+	}
+	sort.Strings(servers)
+
+	var matches []mcpBinding
+	for _, server := range servers {
+		for _, t := range merged[server] {
+			if t.Name == target {
+				matches = append(matches, mcpBinding{
+					ServerName: server,
+					ToolName:   t.Name,
+					InvokeVia:  "mcp_call_tool",
+				})
+				break
+			}
+		}
+	}
+	switch len(matches) {
+	case 0:
+		return mcpBinding{}, false, nil
+	case 1:
+		return matches[0], true, nil
+	default:
+		candidates := make([]string, len(matches))
+		for i, m := range matches {
+			candidates[i] = m.ServerName + ":" + m.ToolName
+		}
+		return mcpBinding{}, false, fmt.Errorf(
+			"ambiguous MCP tool %q is provided by multiple servers (%s); specify server:tool (e.g. %q)",
+			target, strings.Join(candidates, ", "), candidates[0],
+		)
+	}
+}
+
+// searchMCPTools searches authorized static plugin manifests and cached live
+// server listings, labelling each match with its target server name and
+// ranking results by relevance tier then name then server.
+func (r *Registry) searchMCPTools(reg *tools.Registry, query string) []tools.ToolSummary {
+	// Respect sub-agent tool boundaries: if mcp_call_tool is not registered on
+	// the dispatching registry, do not advertise MCP server tools.
+	hasMCPCall, mcpCallActive := r.hasMCPCallTool(reg)
+	if !hasMCPCall {
+		return nil
+	}
+
+	merged := r.knownMCPTools()
 	if len(merged) == 0 {
 		return nil
 	}
@@ -214,18 +393,12 @@ func (r *Registry) searchMCPTools(reg *tools.Registry, query string) []tools.Too
 	}
 	sort.Strings(servers)
 
-	q := strings.ToLower(strings.TrimSpace(query))
 	var out []tools.ToolSummary
 	for _, server := range servers {
-		serverLower := strings.ToLower(server)
 		list := append([]mcp.Tool(nil), merged[server]...)
 		sort.Slice(list, func(i, j int) bool { return list[i].Name < list[j].Name })
 		for _, t := range list {
-			if q == "" ||
-				strings.Contains(strings.ToLower(t.Name), q) ||
-				strings.Contains(serverLower, q) ||
-				strings.Contains(strings.ToLower(t.Description), q) ||
-				strings.Contains(tools.GroupMCP, q) {
+			if _, matched := tools.ScoreSearchMatch(query, t.Name, tools.GroupMCP, server, t.Description); matched {
 				out = append(out, tools.ToolSummary{
 					Name:        t.Name,
 					Server:      server,
@@ -238,6 +411,7 @@ func (r *Registry) searchMCPTools(reg *tools.Registry, query string) []tools.Too
 			}
 		}
 	}
+	tools.RankToolSummaries(query, out)
 	return out
 }
 
@@ -570,6 +744,7 @@ func (r *Registry) mcpListTools(ctx context.Context, call tools.Call) tools.Resu
 	}
 
 	mgr := r.getMCPManager()
+	r.ensureMCPInvalidationHook(mgr)
 	if args.ServerName != "" {
 		if err := mcp.ValidateServerName(args.ServerName); err != nil {
 			return tools.Errorf("%v", err)
@@ -951,25 +1126,34 @@ func (r *Registry) mcpCallTool(ctx context.Context, call tools.Call) tools.Resul
 	}
 
 	mgr := r.getMCPManager()
+	r.ensureMCPInvalidationHook(mgr)
 	// Asked before the gate so that a surface with no manager keeps reporting
 	// the configuration fault it has, rather than a policy refusal for a call
 	// that was never going to reach a server.
 	if err := mgr.Unavailable(); err != nil {
 		return tools.Errorf("calling MCP tool %s/%s: %v", args.ServerName, args.ToolName, err)
 	}
-	// Validate against cached InputSchema before policy gating so invalid calls
-	// fail locally without triggering approval prompts. A live connection's own
-	// listing is authoritative; the registry's index of completed listings
-	// covers a server that is not currently connected.
-	var inputSchema json.RawMessage
-	if tool, ok := mgr.CachedTool(args.ServerName, args.ToolName); ok && len(tool.InputSchema) > 0 {
-		inputSchema = tool.InputSchema
-	} else if cached, ok := r.lookupMCPTool(args.ServerName, args.ToolName); ok {
-		inputSchema = cached.InputSchema
+	// Enforce local admission against a fresh server tool listing (or authorized
+	// static plugin manifest) before policy gating so unknown tools and unlisted
+	// servers fail locally without starting a server or showing approval prompts.
+	toolDef, state := r.lookupMCPToolState(mgr, args.ServerName, args.ToolName)
+	switch state {
+	case mcp.ToolLookupUnlisted:
+		return tools.Errorf("no fresh tool listing for MCP server %q: call mcp_list_tools with server_name=%q first before calling %s/%s. No action was taken.",
+			args.ServerName, args.ServerName, args.ServerName, args.ToolName)
+	case mcp.ToolLookupUnknown:
+		return tools.Errorf("unknown MCP tool %s/%s: server %q does not list %q. Pick a listed tool or call mcp_list_tools with server_name=%q to refresh the server's tool list. No action was taken.",
+			args.ServerName, args.ToolName, args.ServerName, args.ToolName, args.ServerName)
 	}
-	if len(inputSchema) > 0 {
-		if err := mcp.ValidateToolArgumentsFor(args.ServerName, args.ToolName, inputSchema, toolArgs); err != nil {
-			return tools.Errorf("%s", err.Error())
+	var schemaWarning string
+	if len(toolDef.InputSchema) > 0 {
+		var valErr error
+		schemaWarning, valErr = mcp.ValidateToolArgumentsForWithWarning(args.ServerName, args.ToolName, toolDef.InputSchema, toolArgs)
+		if valErr != nil {
+			return tools.Errorf("%s", valErr.Error())
+		}
+		if schemaWarning != "" {
+			mgr.RecordDiagnostic(args.ServerName, schemaWarning)
 		}
 	}
 
@@ -1002,8 +1186,12 @@ func (r *Registry) mcpCallTool(ctx context.Context, call tools.Call) tools.Resul
 
 	res, err := mgr.CallTool(ctx, args.ServerName, args.ToolName, toolArgs)
 	if err != nil {
+		errText := fmt.Sprintf("calling MCP tool %s/%s: %v", args.ServerName, args.ToolName, err)
+		if schemaWarning != "" {
+			errText += "\n[" + schemaWarning + "]"
+		}
 		return annotate(tools.Result{
-			Text:    fmt.Sprintf("calling MCP tool %s/%s: %v", args.ServerName, args.ToolName, err),
+			Text:    errText,
 			IsError: true,
 		}, decision)
 	}
@@ -1021,6 +1209,9 @@ func (r *Registry) mcpCallTool(ctx context.Context, call tools.Call) tools.Resul
 		// presented as the whole reply is how a partial answer comes to be
 		// treated as a complete one.
 		outText += "\n[" + truncated + "]"
+	}
+	if schemaWarning != "" {
+		outText += "\n[" + schemaWarning + "]"
 	}
 
 	return annotate(tools.Result{

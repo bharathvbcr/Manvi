@@ -13,6 +13,7 @@ func wireOnlyEvents() []Event {
 		{Kind: KindStepUsage, InputTokens: 10, OutputTokens: 2},
 		{Kind: KindVerifyReport, Verdict: "failed", Source: "command", Findings: []string{"boom"}},
 		{Kind: KindDiagnostic, Type: "context/overflow", Data: json.RawMessage(`{"threshold":1}`)},
+		{Kind: KindRunSummary, SchemaVersion: RunSummarySchemaVersion, Steps: 2, ToolCalls: 1, ToolErrors: 0, InputTokens: 10, OutputTokens: 2, Model: "replay/m"},
 	}
 }
 

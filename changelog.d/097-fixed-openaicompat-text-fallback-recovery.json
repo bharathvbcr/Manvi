@@ -1,0 +1,9 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "Local models on an OpenAI-compatible server without a tool parser: a closed markdown fence that names an offered tool but carries unparseable JSON is now reported as a malformed call (so the agent loop asks the model to retry) instead of turning the whole reply into prose and dropping earlier valid calls; fence info tags `JSON`, `jsonc` and `json5` are accepted in any case; Qwen XML parameter values keep their intentional leading blank lines and trailing newlines (only one framing newline is stripped from each edge); and a stray malformed wire tool-call delta no longer suppresses valid calls written in the text channel. Hosted providers are unaffected: text-channel recovery stays limited to servers declared not to parse tool calls.",
+  "pr": 557
+}
