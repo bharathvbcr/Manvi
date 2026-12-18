@@ -43,6 +43,9 @@ const (
 	// QueryClones reports duplicated symbol bodies, optionally only the
 	// groups holding a symbol from one repository-relative file.
 	QueryClones devmap.QueryKind = "clones"
+	// QueryRepoMap builds a token-budgeted PageRank-ranked whole-repository
+	// symbol map, optionally boosted by focus paths (Targets).
+	QueryRepoMap devmap.QueryKind = "repo_map"
 
 	DefaultMaxOutputBytes  = 1 << 20
 	DefaultMaxStderrBytes  = 32 << 10
@@ -116,7 +119,7 @@ func (b Bounds) withDefaults() Bounds {
 var extendedKinds = []devmap.QueryKind{
 	QueryBlast, QuerySuspects, QuerySkeleton, QueryLiterals,
 	QueryDocDrift, QueryRoutes, QueryAPIImpact, QueryCypher, QueryPreview,
-	QueryAccess, QueryWriters, QueryClones,
+	QueryAccess, QueryWriters, QueryClones, QueryRepoMap,
 }
 
 // ExtendedKinds returns the extended DevMap operations, in advertised order.
@@ -234,6 +237,8 @@ func Validate(in Query, bounds Bounds) (Query, error) {
 		if q.File == "" {
 			q.File = q.Query
 		}
+	case QueryRepoMap:
+		// Optional budget, targets (focus_paths), and min_confidence; no required args.
 	case QuerySkeleton:
 		if q.File == "" {
 			q.File = q.Query
@@ -377,6 +382,18 @@ func Args(root string, q Query) []string {
 		}
 		if q.File != "" {
 			args = append(args, "--path", q.File)
+		}
+		return args
+	case QueryRepoMap:
+		args := append([]string{"repo-map"}, base...)
+		if q.Budget > 0 {
+			args = append(args, "--budget", strconv.Itoa(q.Budget))
+		}
+		for _, focus := range q.Targets {
+			args = append(args, "--focus-path", focus)
+		}
+		if q.MinConfidence > 0 {
+			args = append(args, "--min-confidence", strconv.FormatFloat(q.MinConfidence, 'f', -1, 64))
 		}
 		return args
 	case QueryWriters:
