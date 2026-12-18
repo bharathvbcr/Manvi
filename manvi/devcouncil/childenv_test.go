@@ -88,7 +88,11 @@ func TestSanitizedEnvPreservesWaylodeLeaseShimOnPATH(t *testing.T) {
 	t.Setenv("PATH", "/usr/bin"+string(os.PathListSeparator)+"/bin")
 	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-should-not-leak")
 
-	env := sanitizedEnv("/tmp")
+	// The repository the command runs in must not contain shimDir: a shim
+	// inside it is refused (TestSanitizedEnvRefusesALeaseShimDirectoryTheAgentCouldControl).
+	// "/tmp" did contain it on Linux, where t.TempDir() is under /tmp.
+	repo := t.TempDir()
+	env := sanitizedEnv(repo)
 	var gotPath, gotLeaseBin string
 	for _, kv := range env {
 		if strings.HasPrefix(kv, "PATH=") {
@@ -111,7 +115,7 @@ func TestSanitizedEnvPreservesWaylodeLeaseShimOnPATH(t *testing.T) {
 
 	// If shimDir is already on PATH, sanitizedEnv must preserve it without duplicating it.
 	t.Setenv("PATH", shimDir+string(os.PathListSeparator)+"/usr/bin")
-	env2 := sanitizedEnv("/tmp")
+	env2 := sanitizedEnv(repo)
 	for _, kv := range env2 {
 		if strings.HasPrefix(kv, "PATH=") {
 			got := strings.TrimPrefix(kv, "PATH=")
