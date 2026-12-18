@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+
+	"github.com/bharathvbcr/Manvi/manvi/childenv"
 )
 
 const (
@@ -138,6 +140,10 @@ func proxyBridgeSourceFingerprint(modRoot string) (string, error) {
 	files := []string{
 		filepath.Join(modRoot, "cmd", "manvi-proxy-bridge", "main.go"),
 		filepath.Join(modRoot, "sandbox", "netns_bridge.go"),
+		// The bridge builds its child's environment with childenv, whose
+		// withheld names come from credentials.
+		filepath.Join(modRoot, "childenv", "childenv.go"),
+		filepath.Join(modRoot, "credentials", "credentials.go"),
 	}
 	for _, f := range files {
 		// #nosec G304 -- fixed source files inside the verified manvi module root.
@@ -208,7 +214,7 @@ func buildStaticLinuxProxyBridge(ctx context.Context, arch string) (string, erro
 	// #nosec G204 -- invokes go build with fixed arguments and validated GOARCH.
 	cmd := exec.CommandContext(ctx, goBin, buildArgs...)
 	cmd.Dir = modRoot
-	cmd.Env = append(os.Environ(),
+	cmd.Env = append(childenv.Inherit(), // the build needs no provider credential
 		"CGO_ENABLED=0",
 		"GOOS=linux",
 		"GOARCH="+arch,
