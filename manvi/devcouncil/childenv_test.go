@@ -82,6 +82,8 @@ func TestSanitizedEnvPreservesWaylodeLeaseShimOnPATH(t *testing.T) {
 	if err := os.Mkdir(shimDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv("MANVI_LEASE_SOCK", "")
+	t.Setenv("FORGE_MAC_LEASE_SOCK", "")
 	t.Setenv("WAYLODE_LEASE_BIN", shimDir)
 	t.Setenv("PATH", "/usr/bin"+string(os.PathListSeparator)+"/bin")
 	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-should-not-leak")

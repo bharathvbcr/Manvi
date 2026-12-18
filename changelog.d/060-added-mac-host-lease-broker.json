@@ -1,0 +1,10 @@
+{
+  "kind": "added",
+  "consumers": [
+    "cli",
+    "serve",
+    "waylode"
+  ],
+  "summary": "Added opt-in Mac host build-slot lease broker integration for `devcouncil_exec_command` and verification commands via `MANVI_LEASE_SOCK`, `FORGE_MAC_LEASE_SOCK`, and `MANVI_LEASE_PRIORITY`. Leases are acquired outside OS containment (`BuildSeatbeltProfile` and `WrapWithBwrapExec` remain strictly closed) over a validated Unix socket (absolute, outside repository root, owned by current UID or root, verified by kernel peer UID) with 64 KiB reply bounds and a capped 10-minute acquire wait. When a lease is acquired, legacy `WAYLODE_LEASE_BIN`/`GITPULSE_LEASE_BIN` shims are stripped from child `PATH`; when the broker is absent (`ENOENT`/`ECONNREFUSED`), Manvi fails open with a `Degraded` note and falls back to the legacy shim, while refusals, timeouts, malformed replies, and protocol version mismatches return a retryable error without running the command.",
+  "pr": 491
+}

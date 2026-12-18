@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "repository": "Manvi",
+  "entries": [
+    {
+      "study_id": "local-model-constrained-tools",
+      "repository": "Manvi",
+      "flag_name": "MANVI_EXP_LOCAL_CONSTRAINED_TOOLS",
+      "flag_kind": "env",
+      "status": "active",
+      "hypothesis_summary": "Allowing unconstrained <think> reasoning followed by CRANE-style GBNF constrained tool-call decoding on llama.cpp reduces malformed tool-call retries and Outcome.MalformedExhausted terminations on local 7B-32B models without degrading reasoning accuracy or exceeding 5% server latency overhead.",
+      "owning_loop": "manvi-local-llm",
+      "study_path": "docs/research/local-model-constrained-tools.md"
+    }
+  ]
+}
