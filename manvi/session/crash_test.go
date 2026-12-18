@@ -4,7 +4,6 @@ import (
 	"errors"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"runtime"
 	"syscall"
 	"testing"
@@ -124,32 +123,6 @@ func TestASaveKilledPartWayLeavesALoadableSession(t *testing.T) {
 				return report.Generation
 			}
 			generation := check("after the kill")
-
-			// A kill during the write itself leaves a torn temp file rather
-			// than an empty or whole one. It is not a generation, so tearing
-			// it further must change nothing.
-			// From the link on, the temp file is a second name for the
-			// published generation, so it is only torn before that.
-			var tmps []string
-			if tc.wantTurns == 2 {
-				tmps, err = filepath.Glob(filepath.Join(dir, ".session-*.tmp"))
-				if err != nil {
-					t.Fatal(err)
-				}
-				if len(tmps) != 1 {
-					t.Fatalf("killed at %q: %d temp files left, want 1", tc.step, len(tmps))
-				}
-			}
-			for _, tmp := range tmps {
-				info, err := os.Stat(tmp)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if err := os.Truncate(tmp, info.Size()/2); err != nil {
-					t.Fatal(err)
-				}
-			}
-			check("with the temp file torn")
 
 			// The next run resumes from what survived and saves on top of it.
 			store := NewStore(dir)

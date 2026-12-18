@@ -57,6 +57,7 @@ var (
 		"github.com/santhosh-tekuri/jsonschema/v6":                  "Validates native tool arguments against declared JSON Schemas (`manvi/tools/validate.go`)",
 		"golang.org/x/sys":                                          "OS and syscall helpers (also used by `memguard`)",
 		"golang.org/x/text":                                         "Unicode and text normalization support (also used by `jsonschema/v6`)",
+		"modernc.org/sqlite":                                        "Pure-Go SQLite WAL engine for indexed session persistence and on-demand event paging (`manvi/session/store_sqlite.go`)",
 	}
 	depRolesHTML = map[string]string{
 		"github.com/awnumar/memguard":                               "seals credentials at rest",
@@ -66,6 +67,7 @@ var (
 		"github.com/santhosh-tekuri/jsonschema/v6":                  "tool argument JSON Schema validation",
 		"golang.org/x/sys":                                          "OS/syscall helpers",
 		"golang.org/x/text":                                         "Unicode/text support",
+		"modernc.org/sqlite":                                        "pure-Go SQLite WAL session store",
 	}
 	managedDocs = []targetDoc{
 		{Path: "README.md", Blocks: []string{"readme-gusset-approach", "readme-go-dependencies"}},

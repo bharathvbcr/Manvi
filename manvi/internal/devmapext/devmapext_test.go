@@ -743,3 +743,34 @@ func TestProbeCacheKeysARelativeBinaryOnTheFileThatRuns(t *testing.T) {
 		t.Fatal("the binary that runs no longer supports writers, but the probe answered from a cache keyed on the working directory's file")
 	}
 }
+
+func TestQueryRepoMapValidateAndArgs(t *testing.T) {
+	if !IsExtendedKind(QueryRepoMap) {
+		t.Fatal("QueryRepoMap must be recognized as an extended kind")
+	}
+	q, err := Validate(Query{
+		Kind:          QueryRepoMap,
+		Budget:        1500,
+		Targets:       []string{"src/core", "src/api"},
+		MinConfidence: 0.6,
+	}, Bounds{})
+	if err != nil {
+		t.Fatalf("Validate(QueryRepoMap) failed: %v", err)
+	}
+	got := Args("/repo", q)
+	want := []string{
+		"repo-map", "--root", "/repo", "--json",
+		"--budget", "1500",
+		"--focus-path", "src/core",
+		"--focus-path", "src/api",
+		"--min-confidence", "0.6",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("Args mismatch:\n got: %v\nwant: %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("Args[%d] = %q, want %q (full: %v)", i, got[i], want[i], got)
+		}
+	}
+}
