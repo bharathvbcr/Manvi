@@ -604,3 +604,237 @@ func TestBoundedOverflowRetryRecoversAndUnrecoverableAbortsWithFlag(t *testing.T
 		}
 	})
 }
+
+type textOnlyScriptedProvider struct {
+	*scriptedProvider
+}
+
+func (p *textOnlyScriptedProvider) RequiresTextOnlyToolHistory(context.Context, string) bool {
+	return true
+}
+
+// TestTextOnlyToolHistoryTier2AndOverflowRecovery verifies that a text-fallback
+// local provider (RequiresTextOnlyToolHistory == true) compacts oversized
+// protected anchor-unit tool results in Tier 2 and recovers from HTTP 400
+// context-length refusals via Loop.recoverFromOverflow.
+func TestTextOnlyToolHistoryTier2AndOverflowRecovery(t *testing.T) {
+	t.Run("Tier 2 compacts oversized anchor-unit tool results without HTTP 400", func(t *testing.T) {
+		const window = 16384
+		const maxOut = 4096
+
+		bigFileA := bigOutput(650, "fileA")
+		bigFileB := bigOutput(650, "fileB")
+
+		b := bus.New()
+		log := session.NewLog()
+		reg := tools.NewRegistry(b)
+
+		// Pre-populate a 5-message single-turn history (~20k tokens on a 10,240
+		// threshold) where both tool results live inside ProtectedTail (so Tier 1
+		// has zero eligible candidates and Tier 3 cannot evict the anchor unit).
+		if _, err := log.Append(session.TurnStart, nil); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := log.Append(session.UserMessage, session.MessageData{
+			Message: llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "inspect files A and B"}}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := log.Append(session.AssistantMessage, session.MessageData{
+			Message: llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
+				llm.ToolCallBlock{ID: "c1", Name: "read_file", Arguments: json.RawMessage(`{"name":"a"}`)},
+			}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := log.Append(session.ToolResult, session.ToolResultData{
+			ToolCallID: "c1",
+			Text:       bigFileA,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := log.Append(session.AssistantMessage, session.MessageData{
+			Message: llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
+				llm.ToolCallBlock{ID: "c2", Name: "read_file", Arguments: json.RawMessage(`{"name":"b"}`)},
+			}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := log.Append(session.ToolResult, session.ToolResultData{
+			ToolCallID: "c2",
+			Text:       bigFileB,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		base := &scriptedProvider{
+			window: window,
+			maxOut: maxOut,
+			respond: func(_ int, req llm.Request) (llm.Response, error) {
+				tokens := CountRequestTokens(req.System, req.Tools, req.Messages)
+				if tokens > 10240 {
+					return llm.Response{}, &transport.Error{
+						Provider: "local",
+						Status:   http.StatusBadRequest,
+						Body:     fmt.Sprintf("context_length_exceeded: %d tokens exceeds limit", tokens),
+					}
+				}
+				return llm.Response{
+					Message: llm.Message{
+						Role:    llm.RoleAssistant,
+						Content: []llm.ContentBlock{llm.TextBlock{Text: "inspected both files"}},
+					},
+					StopReason: llm.StopEndTurn,
+					Usage:      llm.Usage{InputTokens: tokens, OutputTokens: 10},
+				}, nil
+			},
+		}
+		prov := &textOnlyScriptedProvider{scriptedProvider: base}
+
+		loop, err := NewLoop(Config{
+			Provider:        prov,
+			Model:           "local-16k-text-tools",
+			SystemPrompt:    "you are a coding assistant",
+			MaxSteps:        6,
+			MaxTokens:       maxOut,
+			AssertInvariant: true,
+		}, b, log, reg)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		out, err := loop.Run(context.Background(), userMsg("summarize both files"))
+		if err != nil {
+			t.Fatalf("Loop.Run failed: %v", err)
+		}
+		if out.ContextOverflowed {
+			t.Fatal("out.ContextOverflowed = true, want false")
+		}
+		if len(base.requests) != 1 {
+			t.Fatalf("provider calls = %d, want 1 (Tier 2 must fit before sending)", len(base.requests))
+		}
+		if got := compactionEvents(log); got == 0 {
+			t.Fatal("expected Tier 2 ToolResultCompacted events, got 0")
+		}
+		for _, ev := range log.Events() {
+			if ev.Type == session.HistoryEvicted {
+				t.Fatal("unexpected HistoryEvicted event; Tier 2 should fit without eviction")
+			}
+		}
+
+		// Wire request must carry lowered <tool_response> text with the
+		// compaction marker and zero native ToolCallBlock/ToolResultBlock.
+		sawCompactedLowered := false
+		for msgIdx, msg := range base.requests[0].Messages {
+			for _, block := range msg.Content {
+				switch b := block.(type) {
+				case llm.ToolCallBlock, llm.ToolResultBlock:
+					t.Errorf("wire message %d still carried native tool block %T", msgIdx, b)
+				case llm.TextBlock:
+					if strings.Contains(b.Text, "<tool_response>") && strings.Contains(b.Text, "omitted to fit") {
+						sawCompactedLowered = true
+					}
+				}
+			}
+		}
+		if !sawCompactedLowered {
+			t.Error("expected compacted <tool_response> in wire request")
+		}
+	})
+
+	t.Run("recoverFromOverflow shortens oversized anchor-unit tool result and retries", func(t *testing.T) {
+		b := bus.New()
+		log := session.NewLog()
+		reg := tools.NewRegistry(b)
+
+		// Single protected anchor unit: user -> assistant(ToolCall) -> ToolResult.
+		// Tier 3 cannot evict it, so recovery depends on Tier 2 seeing the
+		// structured ToolResultBlock.
+		if _, err := log.Append(session.TurnStart, nil); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := log.Append(session.UserMessage, session.MessageData{
+			Message: llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "analyze output"}}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := log.Append(session.AssistantMessage, session.MessageData{
+			Message: llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
+				llm.ToolCallBlock{ID: "anchor_c1", Name: "Read", Arguments: json.RawMessage(`{"path":"big.log"}`)},
+			}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := log.Append(session.ToolResult, session.ToolResultData{
+			ToolCallID: "anchor_c1",
+			Text:       bigOutput(220, "anchor_payload"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		base := &scriptedProvider{
+			window: 16384,
+			maxOut: 4096,
+			respond: func(call int, req llm.Request) (llm.Response, error) {
+				tokens := CountRequestTokens(req.System, req.Tools, req.Messages)
+				if call == 1 {
+					return llm.Response{}, &transport.Error{
+						Provider: "local",
+						Status:   http.StatusBadRequest,
+						Body:     "context_length_exceeded: request exceeds 4096 context window",
+					}
+				}
+				return llm.Response{
+					Message:    llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock{Text: "recovered"}}},
+					StopReason: llm.StopEndTurn,
+					Usage:      llm.Usage{InputTokens: tokens, OutputTokens: 10},
+				}, nil
+			},
+		}
+		prov := &textOnlyScriptedProvider{scriptedProvider: base}
+
+		loop, err := NewLoop(Config{
+			Provider:        prov,
+			Model:           "local-16k-text-tools",
+			SystemPrompt:    "sys",
+			MaxSteps:        4,
+			MaxTokens:       4096,
+			AssertInvariant: true,
+		}, b, log, reg)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		out, err := loop.Run(context.Background(), userMsg("summarize"))
+		if err != nil {
+			t.Fatalf("Loop.Run failed to recover from overflow on text-fallback provider: %v", err)
+		}
+		if out.ContextOverflowed {
+			t.Fatal("out.ContextOverflowed = true after successful recovery, want false")
+		}
+		if len(base.requests) != 2 {
+			t.Fatalf("provider calls = %d, want 2 (initial 400 + compacted retry)", len(base.requests))
+		}
+		if got := compactionEvents(log); got == 0 {
+			t.Fatal("expected ToolResultCompacted event during overflow recovery, got 0")
+		}
+
+		// Retry request must be lowered and carry the shortened <tool_response>.
+		sawCompactedLowered := false
+		for msgIdx, msg := range base.requests[1].Messages {
+			for _, block := range msg.Content {
+				switch b := block.(type) {
+				case llm.ToolCallBlock, llm.ToolResultBlock:
+					t.Errorf("retry wire message %d still carried native tool block %T", msgIdx, b)
+				case llm.TextBlock:
+					if strings.Contains(b.Text, "<tool_response>") && strings.Contains(b.Text, "omitted to fit") {
+						sawCompactedLowered = true
+					}
+				}
+			}
+		}
+		if !sawCompactedLowered {
+			t.Error("expected retry request to contain compacted lowered <tool_response>")
+		}
+	})
+}

@@ -1598,3 +1598,263 @@ func TestSocketReplyResultDoesNotPutTheEncoderErrorOnTheWire(t *testing.T) {
 		t.Fatalf("the reason was not logged: %q", log.String())
 	}
 }
+
+type failingWriteConn struct {
+	net.Conn
+	onWrite            func()
+	writeErr           error
+	setReadDeadlineErr error
+}
+
+func (c *failingWriteConn) Write(p []byte) (int, error) {
+	if c.onWrite != nil {
+		c.onWrite()
+	}
+	if c.writeErr != nil {
+		return 0, c.writeErr
+	}
+	return c.Conn.Write(p)
+}
+
+func (c *failingWriteConn) SetReadDeadline(t time.Time) error {
+	if c.setReadDeadlineErr != nil {
+		return c.setReadDeadlineErr
+	}
+	return c.Conn.SetReadDeadline(t)
+}
+
+func enqueueTestWaiter(s *SocketServer, conn net.Conn) *waiter {
+	w := &waiter{
+		conn:     conn,
+		promoted: make(chan struct{}),
+	}
+	s.mu.Lock()
+	s.queue = append(s.queue, w)
+	s.mu.Unlock()
+	return w
+}
+
+func TestSocketServeWaitingReplyWriteFailureDequeuesWaiter(t *testing.T) {
+	cases := []struct {
+		name     string
+		input    string
+		stubborn bool
+	}{
+		{
+			name:  "malformed request",
+			input: "not json\n",
+		},
+		{
+			name:  "serve.status",
+			input: `{"id":"1","op":"serve.status"}` + "\n",
+		},
+		{
+			name:     "serve.takeover error",
+			input:    `{"id":"1","op":"serve.takeover"}` + "\n",
+			stubborn: true,
+		},
+		{
+			name:  "controller busy",
+			input: `{"id":"1","op":"hello","params":{"protocol":1}}` + "\n",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			setForTest(t, &takeoverWait, 80*time.Millisecond)
+			var mod *holdModule
+			opts := hostOpts()
+			if tc.stubborn {
+				mod = newHoldModule()
+				opts = Options{Modules: []Module{mod}}
+			}
+			h := startSocketServer(t, SocketConfig{Options: opts})
+
+			a := h.dial()
+			if tc.stubborn {
+				a.send("test.stubborn", nil)
+				mod.awaitEntered(t)
+			} else if !a.call(OpHello, HelloParams{Protocol: ProtocolVersion}).OK {
+				t.Fatal("A did not acquire control")
+			}
+
+			serverConn, clientConn := net.Pipe()
+			defer serverConn.Close()
+			defer clientConn.Close()
+			wrapped := &failingWriteConn{
+				Conn:     serverConn,
+				writeErr: errors.New("simulated write failure"),
+			}
+			w := enqueueTestWaiter(h.srv, wrapped)
+
+			go func() {
+				_, _ = io.WriteString(clientConn, tc.input)
+			}()
+
+			ctrl, stream := h.srv.serveWaiting(context.Background(), w, bufio.NewReader(wrapped))
+			if ctrl != nil || stream != nil {
+				t.Fatalf("serveWaiting returned (%v, %v), want (nil, nil)", ctrl, stream)
+			}
+
+			st := h.srv.status(false)
+			if st.WaitingClients != 0 {
+				t.Fatalf("WaitingClients = %d after failed reply write, want 0", st.WaitingClients)
+			}
+
+			if tc.stubborn {
+				close(mod.release)
+			} else {
+				a.close()
+			}
+			h.awaitNoController()
+
+			// A subsequent client must immediately acquire control without being
+			// blocked behind a dead promoted waiter.
+			b := h.dial()
+			if !b.call(OpHello, HelloParams{Protocol: ProtocolVersion}).OK {
+				t.Fatal("subsequent client could not acquire control after waiter reply write failure")
+			}
+		})
+	}
+}
+
+func TestSocketServeWaitingReplyWriteFailureReleasesPromotedController(t *testing.T) {
+	t.Run("concurrently promoted during serve.status reply", func(t *testing.T) {
+		setForTest(t, &takeoverWait, 200*time.Millisecond)
+		h := startSocketServer(t, SocketConfig{Options: hostOpts()})
+
+		a := h.dial()
+		if !a.call(OpHello, HelloParams{Protocol: ProtocolVersion}).OK {
+			t.Fatal("A did not acquire control")
+		}
+
+		serverConn, clientConn := net.Pipe()
+		defer serverConn.Close()
+		defer clientConn.Close()
+
+		var w *waiter
+		wrapped := &failingWriteConn{
+			Conn:     serverConn,
+			writeErr: errors.New("simulated write failure"),
+			onWrite: func() {
+				a.close()
+				select {
+				case <-w.promoted:
+				case <-time.After(2 * time.Second):
+				}
+			},
+		}
+		w = enqueueTestWaiter(h.srv, wrapped)
+
+		go func() {
+			_, _ = io.WriteString(clientConn, `{"id":"1","op":"serve.status"}`+"\n")
+		}()
+
+		ctrl, stream := h.srv.serveWaiting(context.Background(), w, bufio.NewReader(wrapped))
+		if ctrl != nil || stream != nil {
+			t.Fatalf("serveWaiting returned (%v, %v), want (nil, nil)", ctrl, stream)
+		}
+
+		promoted := h.srv.promotedCtrl(w)
+		if promoted == nil {
+			t.Fatal("expected waiter to have been concurrently promoted before write failed")
+		}
+		select {
+		case <-promoted.done:
+		default:
+			t.Fatal("promoted controller done channel was not closed after serveWaiting exited")
+		}
+
+		st := h.srv.status(false)
+		if st.HasController || st.WaitingClients != 0 {
+			t.Fatalf("status after failed promoted write = %+v, want idle", st)
+		}
+
+		b := h.dial()
+		if !b.call(OpHello, HelloParams{Protocol: ProtocolVersion}).OK {
+			t.Fatal("subsequent client could not acquire control")
+		}
+	})
+
+	t.Run("serve.takeover reply write failure releases controller", func(t *testing.T) {
+		setForTest(t, &takeoverWait, 200*time.Millisecond)
+		h := startSocketServer(t, SocketConfig{Options: hostOpts()})
+
+		a := h.dial()
+		if !a.call(OpHello, HelloParams{Protocol: ProtocolVersion}).OK {
+			t.Fatal("A did not acquire control")
+		}
+
+		serverConn, clientConn := net.Pipe()
+		defer serverConn.Close()
+		defer clientConn.Close()
+
+		wrapped := &failingWriteConn{
+			Conn:     serverConn,
+			writeErr: errors.New("simulated write failure"),
+		}
+		w := enqueueTestWaiter(h.srv, wrapped)
+
+		go func() {
+			_, _ = io.WriteString(clientConn, `{"id":"1","op":"serve.takeover"}`+"\n")
+		}()
+
+		ctrl, stream := h.srv.serveWaiting(context.Background(), w, bufio.NewReader(wrapped))
+		if ctrl != nil || stream != nil {
+			t.Fatalf("serveWaiting returned (%v, %v), want (nil, nil)", ctrl, stream)
+		}
+
+		promoted := h.srv.promotedCtrl(w)
+		if promoted == nil {
+			t.Fatal("expected waiter to have been promoted by takeover")
+		}
+		select {
+		case <-promoted.done:
+		default:
+			t.Fatal("takeover controller done channel was not closed after reply write failed")
+		}
+
+		st := h.srv.status(false)
+		if st.HasController || st.WaitingClients != 0 {
+			t.Fatalf("status after failed takeover reply = %+v, want idle", st)
+		}
+
+		// Subsequent client and takeover both succeed without waiting for takeoverWait.
+		b := h.dial()
+		if !b.call(OpHello, HelloParams{Protocol: ProtocolVersion}).OK {
+			t.Fatal("subsequent client could not acquire control after failed takeover reply")
+		}
+		c := h.dial()
+		tk := socketResult[ServeTakeoverResult](t, c.call(OpServeTakeover, nil))
+		if !tk.Controller || !tk.TookOver {
+			t.Fatalf("subsequent takeover = %+v, want Controller=true TookOver=true", tk)
+		}
+	})
+
+	t.Run("SetReadDeadline failure dequeues without deadlocking", func(t *testing.T) {
+		h := startSocketServer(t, SocketConfig{Options: hostOpts()})
+
+		a := h.dial()
+		if !a.call(OpHello, HelloParams{Protocol: ProtocolVersion}).OK {
+			t.Fatal("A did not acquire control")
+		}
+
+		serverConn, clientConn := net.Pipe()
+		defer serverConn.Close()
+		defer clientConn.Close()
+
+		wrapped := &failingWriteConn{
+			Conn:               serverConn,
+			setReadDeadlineErr: errors.New("deadline failed"),
+		}
+		w := enqueueTestWaiter(h.srv, wrapped)
+
+		ctrl, stream := h.srv.serveWaiting(context.Background(), w, bufio.NewReader(wrapped))
+		if ctrl != nil || stream != nil {
+			t.Fatalf("serveWaiting returned (%v, %v), want (nil, nil)", ctrl, stream)
+		}
+		if st := h.srv.status(false); st.WaitingClients != 0 {
+			t.Fatalf("WaitingClients = %d after SetReadDeadline failure, want 0", st.WaitingClients)
+		}
+	})
+}
