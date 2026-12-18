@@ -558,8 +558,12 @@ var ghAPIValueFlags = map[string]bool{
 // pullMergePath and pullPath match the REST endpoints that merge or edit a pull
 // request (and the issue endpoint, which edits a pull request's state too).
 var (
-	pullMergePath = regexp.MustCompile(`(^|/)pulls/[^/]+/merge$`)
-	pullEditPath  = regexp.MustCompile(`(^|/)(pulls|issues)/[^/]+$`)
+	pullMergePath = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`(^|/)pulls/[^/]+/merge$`)
+	})
+	pullEditPath = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`(^|/)(pulls|issues)/[^/]+$`)
+	})
 )
 
 // graphqlPRMutations are the GraphQL mutations that merge, close or queue the
@@ -640,10 +644,10 @@ func ghAPIMutatesPullRequest(args []string) bool {
 		}
 		return strings.Contains(query, "updatepullrequest") && strings.Contains(query, "closed")
 	}
-	if pullMergePath.MatchString(endpoint) {
+	if pullMergePath().MatchString(endpoint) {
 		return true
 	}
-	if pullEditPath.MatchString(endpoint) && method != "GET" && method != "HEAD" {
+	if pullEditPath().MatchString(endpoint) && method != "GET" && method != "HEAD" {
 		return unreadable || strings.EqualFold(strings.TrimSpace(fields["state"]), "closed")
 	}
 	return false

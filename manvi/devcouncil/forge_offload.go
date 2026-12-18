@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bharathvbcr/Manvi/hosttelemetry"
@@ -54,10 +55,12 @@ var forgeRouteEnvAllowlist = []string{
 	"CLAUDE_CONFIG_DIR",
 }
 
-var offloadCandidateRe = regexp.MustCompile(`(\bgo\s+test\b|\bcargo\s+(test|clippy)\b|(^|[\s;&|(/])verify\.sh(\s|$|[;&|])|\bci[-_:]local\b)`)
+var offloadCandidateRe = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`(\bgo\s+test\b|\bcargo\s+(test|clippy)\b|(^|[\s;&|(/])verify\.sh(\s|$|[;&|])|\bci[-_:]local\b)`)
+})
 
 func looksOffloadableCommand(command string) bool {
-	return offloadCandidateRe.MatchString(command)
+	return offloadCandidateRe().MatchString(command)
 }
 
 // forgeOffloadEnabled reports whether the operator opted in to forge-route

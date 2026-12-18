@@ -24,16 +24,6 @@
       "why": "CI holds no provider credentials; live endpoints are `manvi probe` with one."
     },
     {
-      "text": "footprint ceilings: none measured for this platform (scripts/footprint-budgets.env) — binary size, cold startup, peak RSS and benchmark allocs/op were not checked",
-      "os": [
-        "ubuntu-latest"
-      ],
-      "legs": [
-        "checks"
-      ],
-      "why": "scripts/footprint-budgets.env holds ceilings only for darwin/arm64, the one platform measured (2026-12-15). linux/amd64 has no recorded measurement, so the gate reports NOT COVERED there until a CI run supplies one."
-    },
-    {
       "text": "bench/stress_test.py: C6 fork denial — the bwrap profile has no seccomp filter, so a Linux worker can fork (the macOS sandbox-exec profile denies it)",
       "os": [
         "ubuntu-latest"

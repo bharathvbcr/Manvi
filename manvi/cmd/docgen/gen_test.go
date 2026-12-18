@@ -18,9 +18,7 @@ require (
 	github.com/bharathvbcr/DevCouncil/backend/go_orchestrator v0.0.0-20261214002113-1d82b1cf63bb
 	github.com/bharathvbcr/gusset v0.0.4-0.20261205023559-4bf426aeaa18
 	github.com/quasilyte/go-ruleguard/dsl v0.3.23
-	github.com/santhosh-tekuri/jsonschema/v6 v6.0.3
 	golang.org/x/sys v0.51.0
-	golang.org/x/text v0.44.0
 )
 
 require (
@@ -29,7 +27,7 @@ require (
 )
 `
 	sampleVerifySh = `#!/usr/bin/env bash
-allowed_base='github\.com/awnumar/(memguard|memcall)|golang\.org/x/(crypto|sys|text)|github\.com/bharathvbcr/DevCouncil/backend/go_orchestrator|github\.com/santhosh-tekuri/jsonschema/v6'
+allowed_base='github\.com/awnumar/(memguard|memcall)|golang\.org/x/(crypto|sys)|github\.com/bharathvbcr/DevCouncil/backend/go_orchestrator'
 allowed_nocgo="^(${allowed_base})(/|$)"
 allowed_cgo="^(${allowed_base}|github\.com/bharathvbcr/gusset)(/|$)"
 `
@@ -76,8 +74,8 @@ func TestParseGoModAndAllowlists(t *testing.T) {
 	if ver != "1.27.5" {
 		t.Fatalf("go version = %q, want 1.27.5", ver)
 	}
-	if len(direct) != 7 {
-		t.Fatalf("direct deps = %d, want 7: %+v", len(direct), direct)
+	if len(direct) != 5 {
+		t.Fatalf("direct deps = %d, want 5: %+v", len(direct), direct)
 	}
 	if len(indirect) != 2 {
 		t.Fatalf("indirect deps = %d, want 2: %+v", len(indirect), indirect)
@@ -129,7 +127,7 @@ func TestFixIsIdempotentAndCheckCatchesDrift(t *testing.T) {
 	}
 
 	// Editing go.mod without regenerating must fail --check.
-	mutated := strings.Replace(sampleGoMod, "golang.org/x/text v0.44.0", "golang.org/x/text v0.44.0\n\texample.com/newdep v1.0.0", 1)
+	mutated := strings.Replace(sampleGoMod, "golang.org/x/sys v0.51.0", "golang.org/x/sys v0.51.0\n\texample.com/newdep v1.0.0", 1)
 	if err := os.WriteFile(filepath.Join(dir, "manvi", "go.mod"), []byte(mutated), 0o600); err != nil {
 		t.Fatalf("mutate go.mod: %v", err)
 	}

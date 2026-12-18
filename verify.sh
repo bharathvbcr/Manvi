@@ -542,13 +542,11 @@ step "Go — dependency surface"
 # The module itself is now a dotted path (github.com/bharathvbcr/Manvi/manvi),
 # so the domain-path filter below would report every package in this tree as an
 # unexpected dependency. Exclude it; the allowlist is for *external* packages.
-# github.com/santhosh-tekuri/jsonschema/v6 (and its transitive golang.org/x/text)
-# validates native tool arguments against declared JSON Schemas (manvi/tools/validate.go).
 # mvdan.cc/sh/v3 parses POSIX/Bash command strings into an AST for hard command
 # policy guards in manvi/serve/policy.go.
 # modernc.org/sqlite (and its pure-Go transitive packages) provides indexed WAL
 # session persistence with on-demand event paging (manvi/session/store_sqlite.go).
-allowed_base='github\.com/awnumar/(memguard|memcall)|golang\.org/x/(crypto|exp|sys|text)|github\.com/bharathvbcr/DevCouncil/backend/go_orchestrator|github\.com/santhosh-tekuri/jsonschema/v6|mvdan\.cc/sh/v3|modernc\.org/(sqlite|libc|mathutil|memory)|github\.com/dustin/go-humanize|github\.com/google/uuid|github\.com/mattn/go-isatty|github\.com/ncruces/go-strftime|github\.com/remyoudompheng/bigfft'
+allowed_base='github\.com/awnumar/(memguard|memcall)|golang\.org/x/(crypto|exp|sys)|github\.com/bharathvbcr/DevCouncil/backend/go_orchestrator|mvdan\.cc/sh/v3|modernc\.org/(sqlite|libc|mathutil|memory)|github\.com/dustin/go-humanize|github\.com/google/uuid|github\.com/mattn/go-isatty|github\.com/ncruces/go-strftime|github\.com/remyoudompheng/bigfft'
 allowed_nocgo="^(${allowed_base})(/|$)"
 # The shipped configuration adds the Gusset engine's Go side: the cgo wrapper
 # and its FFI package. Nothing else may arrive with cgo.

@@ -80,7 +80,7 @@ func TestEveryServedModelIsPriced(t *testing.T) {
 			t.Errorf("%s: cache write %d is not 1.25x input %d", model, p.CacheWrite, p.Input)
 		}
 	}
-	for model := range prices {
+	for model := range anthropicPrices() {
 		if _, ok := Capability(model); !ok {
 			t.Errorf("%s is priced but not served", model)
 		}

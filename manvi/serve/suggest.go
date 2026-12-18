@@ -503,11 +503,11 @@ func scoreSignals(item *suggestItem, unblocks int, now time.Time) []SuggestSigna
 }
 
 func suggestFromScan(item *suggestItem) bool {
-	if scanFingerprintPattern.MatchString(item.Description) {
+	if scanFingerprintPattern().MatchString(item.Description) {
 		return true
 	}
 	for _, label := range item.Labels {
-		if scanFingerprintPattern.MatchString(label) {
+		if scanFingerprintPattern().MatchString(label) {
 			return true
 		}
 	}

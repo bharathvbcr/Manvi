@@ -518,7 +518,7 @@ func (s *valueSink) flush() {
 	line := s.line
 	s.line = s.line[:0]
 	s.lineNo++
-	m := assignedValue.FindStringSubmatch(string(line))
+	m := assignedValue().FindStringSubmatch(string(line))
 	if m == nil {
 		return
 	}

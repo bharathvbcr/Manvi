@@ -24,6 +24,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
@@ -273,9 +274,10 @@ func IsValidModelID(model string) bool {
 	return strings.Contains(model, ".")
 }
 
-// prices are loaded at init from the shared versioned JSON pricing catalog
-// embedded in package budget (manvi/llm/budget/pricing_catalog.json).
-var prices = loadBedrockPrices()
+// bedrockPrices are loaded on first lookup from the shared versioned JSON
+// pricing catalog embedded in package budget
+// (manvi/llm/budget/pricing_catalog.json).
+var bedrockPrices = sync.OnceValue(loadBedrockPrices)
 
 func loadBedrockPrices() map[string]budget.Prices {
 	cat, err := budget.DefaultCatalog()
@@ -310,12 +312,13 @@ func normalizeModelID(model string) string {
 // fail closed.
 func PriceOf(model string) (budget.Prices, bool) {
 	m := strings.TrimSpace(model)
-	if p, ok := prices[m]; ok {
+	pMap := bedrockPrices()
+	if p, ok := pMap[m]; ok {
 		return p, true
 	}
 	norm := normalizeModelID(m)
 	if norm != m {
-		if p, ok := prices[norm]; ok {
+		if p, ok := pMap[norm]; ok {
 			return p, true
 		}
 	}

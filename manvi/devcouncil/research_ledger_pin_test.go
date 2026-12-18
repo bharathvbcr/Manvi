@@ -3,7 +3,6 @@ package devcouncil
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -12,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/santhosh-tekuri/jsonschema/v6"
+	"github.com/bharathvbcr/Manvi/manvi/internal/schemaval"
 )
 
 const (
@@ -100,16 +99,7 @@ func TestResearchLedgerConformsToSchema(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read schema: %v", err)
 	}
-	var schemaDoc any
-	if err := json.Unmarshal(schemaRaw, &schemaDoc); err != nil {
-		t.Fatalf("unmarshal schema: %v", err)
-	}
-	compiler := jsonschema.NewCompiler()
-	const schemaURL = "https://manvi.vbcr.dev/contracts/research-ledger.schema.json"
-	if err := compiler.AddResource(schemaURL, schemaDoc); err != nil {
-		t.Fatalf("add schema resource: %v", err)
-	}
-	compiled, err := compiler.Compile(schemaURL)
+	compiled, err := schemaval.CompileInputSchema(manviResearchLedgerSchemaRel, schemaRaw)
 	if err != nil {
 		t.Fatalf("compile schema: %v", err)
 	}
@@ -118,8 +108,8 @@ func TestResearchLedgerConformsToSchema(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read ledger: %v", err)
 	}
-	var ledgerDoc any
-	if err := json.Unmarshal(ledgerRaw, &ledgerDoc); err != nil {
+	ledgerDoc, err := schemaval.DecodeStrictJSONValue(ledgerRaw)
+	if err != nil {
 		t.Fatalf("unmarshal ledger: %v", err)
 	}
 	if err := compiled.Validate(ledgerDoc); err != nil {
