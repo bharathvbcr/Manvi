@@ -630,6 +630,7 @@ const MANVI_OWNED_CONTRACTS = new Set([
   "cli.version.schema.json",
   "cli.use.schema.json",
   "changelog-fragment.schema.json",
+  "research-ledger.schema.json",
   "upgrade-surface.json",
 ]);
 
