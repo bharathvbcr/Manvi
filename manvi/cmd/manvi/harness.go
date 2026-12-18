@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -18,6 +19,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/harness"
+	"github.com/bharathvbcr/Manvi/manvi/internal/schemaval"
 	"github.com/bharathvbcr/Manvi/manvi/mcp"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
@@ -437,6 +439,21 @@ func payloadPreview(s string) string {
 // The scrubber is passed in for the same reason: a session's is armed from the
 // credentials that session resolved.
 func callTool(ctx context.Context, out io.Writer, notes io.Writer, scrubber *credentials.Scrubber, pipeline *tools.Registry, args []string) error {
+	return callToolWithPreflight(ctx, out, notes, scrubber, nil, pipeline, args, false)
+}
+
+// callCLITool runs one tool for the one-shot `manvi tool` CLI command.
+//
+// Because each CLI process starts with a fresh in-memory MCP listing cache,
+// direct `manvi tool mcp_call_tool` calls preflight `mcp_list_tools` on the
+// same pipeline for dynamic servers before invoking `mcp_call_tool`.
+// Long-lived sessions (agent, TUI `/tool`, ACP, serve) use callTool directly
+// and keep requiring an explicit `mcp_list_tools` call.
+func callCLITool(ctx context.Context, out io.Writer, notes io.Writer, scrubber *credentials.Scrubber, native *devcouncil.Registry, pipeline *tools.Registry, args []string) error {
+	return callToolWithPreflight(ctx, out, notes, scrubber, native, pipeline, args, true)
+}
+
+func callToolWithPreflight(ctx context.Context, out io.Writer, notes io.Writer, scrubber *credentials.Scrubber, native *devcouncil.Registry, pipeline *tools.Registry, args []string, preflightMCP bool) error {
 	if len(args) == 0 {
 		return errors.New(toolUsage)
 	}
@@ -452,6 +469,15 @@ func callTool(ctx context.Context, out io.Writer, notes io.Writer, scrubber *cre
 		return err
 	}
 
+	if scrubber == nil {
+		scrubber = newArmedScrubber(nil)
+	}
+	if preflightMCP && args[0] == "mcp_call_tool" && pipeline.Has("mcp_list_tools") {
+		if err := preflightCLIMCPCall(ctx, out, notes, scrubber, native, pipeline, payload); err != nil {
+			return err
+		}
+	}
+
 	result := pipeline.Run(ctx, tools.Call{
 		ID: "cli", Name: args[0], Arguments: json.RawMessage(payload),
 	})
@@ -462,9 +488,6 @@ func callTool(ctx context.Context, out io.Writer, notes io.Writer, scrubber *cre
 	// holding "\x1b[2J\x1b[1;1H" cleared the operator's screen and could redraw
 	// a prompt over it — the exact scenario Sanitize's doc names, on the one
 	// command that echoes untrusted bytes most directly.
-	if scrubber == nil {
-		scrubber = newArmedScrubber(nil)
-	}
 	text := ui.Sanitize(scrubber.Clean(result.Text))
 
 	if result.IsError {
@@ -472,7 +495,7 @@ func callTool(ctx context.Context, out io.Writer, notes io.Writer, scrubber *cre
 		return errors.New("tool reported an error")
 	}
 	_, _ = fmt.Fprintln(out, text)
-	if result.GrantID != "" {
+	if result.GrantID != "" && notes != nil {
 		// The qualification goes to the notes stream rather than to os.Stderr.
 		// On the CLI that is stderr, so piping the tool's JSON stays clean; in
 		// the TUI it is a buffer that becomes an event. Writing to os.Stderr
@@ -482,6 +505,114 @@ func callTool(ctx context.Context, out io.Writer, notes io.Writer, scrubber *cre
 			result.GrantID, result.GrantedBy)
 	}
 	return nil
+}
+
+// preflightCLIMCPCall primes the one-shot CLI process's MCP tool cache by
+// running mcp_list_tools on the same pipeline before mcp_call_tool. It skips
+// preflight when the payload is malformed, names an empty/invalid server or
+// tool, carries invalid arguments, or targets a server whose tools already
+// resolve from an authorized static plugin manifest.
+func preflightCLIMCPCall(ctx context.Context, out io.Writer, notes io.Writer, scrubber *credentials.Scrubber, native *devcouncil.Registry, pipeline *tools.Registry, payload string) error {
+	serverName, ok := parseMCPCallPreflightServer(payload)
+	if !ok {
+		return nil
+	}
+	if native != nil && native.HasStaticMCPTools(serverName) {
+		return nil
+	}
+	preflightArgs, err := json.Marshal(struct {
+		ServerName     string `json:"server_name"`
+		IncludeSchemas bool   `json:"include_schemas"`
+	}{
+		ServerName:     serverName,
+		IncludeSchemas: true,
+	})
+	if err != nil {
+		return err
+	}
+	preflight := pipeline.Run(ctx, tools.Call{
+		ID:        "cli-preflight",
+		Name:      "mcp_list_tools",
+		Arguments: preflightArgs,
+	})
+	if preflight.IsError {
+		_, _ = fmt.Fprintln(out, ui.Sanitize(scrubber.Clean(preflight.Text)))
+		return errors.New("tool reported an error")
+	}
+	if preflight.GrantID != "" && notes != nil {
+		_, _ = fmt.Fprintf(notes, "\n(allowed by %s from %s — not a clean pass)\n",
+			preflight.GrantID, preflight.GrantedBy)
+	}
+	return nil
+}
+
+// parseMCPCallPreflightServer validates the mcp_call_tool payload using the
+// same structural checks as mcpCallTool so malformed requests reach
+// mcp_call_tool validation without starting an MCP server.
+func parseMCPCallPreflightServer(payload string) (string, bool) {
+	raw := bytes.TrimSpace([]byte(payload))
+	if len(raw) == 0 {
+		return "", false
+	}
+	if _, err := schemaval.DecodeStrictJSONValue(raw); err != nil {
+		return "", false
+	}
+	var args struct {
+		ServerName string          `json:"server_name"`
+		ToolName   string          `json:"tool_name"`
+		Arguments  json.RawMessage `json:"arguments"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&args); err != nil {
+		return "", false
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return "", false
+	}
+	if strings.TrimSpace(args.ServerName) == "" || strings.TrimSpace(args.ToolName) == "" {
+		return "", false
+	}
+	if err := mcp.ValidateServerName(args.ServerName); err != nil {
+		return "", false
+	}
+	if err := mcp.ValidateToolName(args.ToolName); err != nil {
+		return "", false
+	}
+	if !validMCPCallArguments(args.Arguments) {
+		return "", false
+	}
+	return args.ServerName, true
+}
+
+func validMCPCallArguments(raw json.RawMessage) bool {
+	rawArgs := bytes.TrimSpace(raw)
+	if len(rawArgs) == 0 {
+		return true
+	}
+	if bytes.Equal(rawArgs, []byte("null")) {
+		return false
+	}
+	if rawArgs[0] == '"' {
+		var inner string
+		if err := json.Unmarshal(rawArgs, &inner); err != nil {
+			return false
+		}
+		innerTrimmed := strings.TrimSpace(inner)
+		if innerTrimmed == "" || innerTrimmed == "null" || innerTrimmed[0] != '{' {
+			return false
+		}
+		rawArgs = []byte(innerTrimmed)
+	}
+	if rawArgs[0] != '{' {
+		return false
+	}
+	val, err := schemaval.DecodeStrictJSONValue(rawArgs)
+	if err != nil {
+		return false
+	}
+	toolArgs, ok := val.(map[string]any)
+	return ok && toolArgs != nil
 }
 
 func firstSentence(s string) string {
