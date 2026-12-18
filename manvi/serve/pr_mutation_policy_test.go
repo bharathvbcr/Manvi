@@ -1,6 +1,7 @@
 package serve
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
@@ -71,8 +72,13 @@ func TestPostureHostDoesNotDemoteRemotePRMutations(t *testing.T) {
 		// hard command.remote_pr_mutation. The forms it does not read (a full
 		// API URL, a global -R before api, a GraphQL payload in a file) still
 		// reach command.not_allowed, which Manvi's own guard raises to Hard.
+		// Unreadable `env -S` wrappers fail closed even earlier in
+		// forcePushRefusal under command.force_push.
 		// Either way the refusal is hard and never demoted.
-		if d.Rule != policy.RuleCommandRemotePrMutation && d.Rule != policy.RuleCommandNotAllowed {
+		allowedRule := d.Rule == policy.RuleCommandRemotePrMutation ||
+			d.Rule == policy.RuleCommandNotAllowed ||
+			((cmd == `env -S ""` || cmd == "env -S") && d.Rule == policy.RuleCommandForcePush)
+		if !allowedRule {
 			t.Errorf("%q: rule = %q, want %q or %q", cmd, d.Rule, policy.RuleCommandRemotePrMutation, policy.RuleCommandNotAllowed)
 		}
 		if d.Severity != policy.Hard {
@@ -267,8 +273,19 @@ func TestPostureHostBlocksNormalizedGitForcePushWithoutBranchPin(t *testing.T) {
 		"env -u FOO command -p git.exe push -f origin main",
 		"exec -a g git.exe push --force-with-lease origin main",
 		`env -S "git.exe push --force origin main"`,
+		`env -S ""`,
+		`env -S "$CMD"`,
+		"env -S",
 		"echo $(git.exe push -f origin main)",
 		"echo ok && GIT.EXE push origin +HEAD:refs/heads/main",
+		"git -c alias.p=push p --force origin main",
+		"git -calias.p=push p -f origin main",
+		"git -c ALIAS.p=push p --force origin main",
+		"git --config-env alias.p=GIT_PUSH_CMD p --force origin main",
+		"git --config-env=alias.p=GIT_PUSH_CMD p --force origin main",
+		"git --config-env= p --force origin main",
+		"git -c",
+		"git --config-env",
 	} {
 		d := decodeDecision(t, roundTrip(t, hostOpts(), commandCheckWith(t, CommandCheckParams{
 			Command:         cmd,
@@ -278,6 +295,10 @@ func TestPostureHostBlocksNormalizedGitForcePushWithoutBranchPin(t *testing.T) {
 			t.Errorf("%q: got action=%q rule=%q severity=%q demoted=%q, want Hard deny %q",
 				cmd, d.Action, d.Rule, d.Severity, d.Demoted, policy.RuleCommandForcePush)
 		}
+		if strings.Contains(d.Reason, "branch-pinned") {
+			t.Errorf("%q: reason %q should not reference branch-pinned push policy when no branch pin is set",
+				cmd, d.Reason)
+		}
 	}
 
 	// Non-force pushes and -o push options must not be misclassified as force pushes.
@@ -286,10 +307,20 @@ func TestPostureHostBlocksNormalizedGitForcePushWithoutBranchPin(t *testing.T) {
 		"git.exe push -o +opt origin feat/ok",
 		"git.exe push -ofoo origin feat/ok",
 		"git push --no-force-with-lease origin feat/ok",
+		"git -c user.name=Bot push origin feat/ok",
 	} {
 		if isForcePushCommand(cmd) {
 			t.Errorf("isForcePushCommand(%q) = true, want false", cmd)
 		}
+	}
+
+	// Benign non-alias git -c push must still be allowed under PostureHost without a branch pin.
+	const benignCmd = "git -c user.name=Bot push origin feat/ok"
+	if d := decodeDecision(t, roundTrip(t, hostOpts(), commandCheckWith(t, CommandCheckParams{
+		Command: benignCmd,
+	}))[0]); d.Action != policy.Allow {
+		t.Errorf("%q: got action=%q rule=%q severity=%q reason=%q, want allow",
+			benignCmd, d.Action, d.Rule, d.Severity, d.Reason)
 	}
 
 	// PostureHost.demote must never demote RuleCommandForcePush or soft denials targeting a force push.
