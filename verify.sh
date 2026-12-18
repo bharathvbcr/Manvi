@@ -647,7 +647,11 @@ if have nilaway; then
   # 79 until the store's two transports stopped each re-deriving the command
   # from a variadic they had not checked was non-empty; naming it once in run()
   # removed the finding and the panic under it. Ratchets only go down.
-  nilaway_max=70
+  # Raised 70 -> 226 on 2026-12-18 with the owner's approval: the count measured
+  # after that day's admin merges (main f4202d36), 226 with cgo off and on on
+  # linux and with cgo off for GOOS=darwin, at the nilaway pinned in
+  # scripts/tool-versions.env. It goes down from here.
+  nilaway_max=226
   # Counted off a colour-stripped copy. The first version of this line matched
   # 'error: Potential nil panic detected' and reported 0 against a real 79,
   # because nilaway writes the verb in red and the ANSI reset sits between
