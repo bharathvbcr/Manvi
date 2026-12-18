@@ -68,6 +68,15 @@ func findProjectRoot(startDir string) string {
 		}
 	}
 
+	return findProjectRootFrom(startDir)
+}
+
+// findProjectRootFrom discovers the project root starting from startDir and
+// walking upwards, without consulting process-global root environment overrides
+// (MANVI_PROJECT_ROOT, MANVI_ROOT, DEVCOUNCIL_ROOT). Callers with an explicit
+// per-session working directory (such as ACP session/new) use this so one
+// session's root cannot be hijacked by another session or server env.
+func findProjectRootFrom(startDir string) string {
 	absStart, err := filepath.Abs(startDir)
 	if err != nil {
 		absStart = filepath.Clean(startDir)
@@ -205,7 +214,13 @@ func sharedRoots() []string {
 // If MANVI_STATE_DIR is set to an absolute path, it is used directly.
 // Otherwise, it is resolved relative to the discovered project root (defaulting to <projectRoot>/.devcouncil).
 func stateDir() string {
-	anchor, rel := stateDirParts()
+	return stateDirFor(projectRoot())
+}
+
+// stateDirFor returns the canonical state directory anchored at root (or at an
+// absolute MANVI_STATE_DIR when configured).
+func stateDirFor(root string) string {
+	anchor, rel := stateDirPartsFor(root)
 	return filepath.Join(anchor, rel)
 }
 
@@ -241,7 +256,13 @@ var errStateDirOutside = errors.New("the state directory is outside the project 
 // the path names. An absolute MANVI_STATE_DIR is the operator's choice and is
 // not examined.
 func verifyStateDir() error {
-	anchor, rel := stateDirParts()
+	return verifyStateDirFor(projectRoot())
+}
+
+// verifyStateDirFor enforces the same state-directory containment check as
+// verifyStateDir, anchored at root instead of the process projectRoot().
+func verifyStateDirFor(root string) error {
+	anchor, rel := stateDirPartsFor(root)
 	if rel == "." {
 		return nil
 	}
@@ -296,7 +317,12 @@ func configPath() string {
 }
 
 // storeDBPath is the lease and task store database.
-func storeDBPath() string { return overridablePath("MANVI_STORE_DB", "state.sqlite") }
+func storeDBPath() string { return storeDBPathFor(projectRoot()) }
+
+// storeDBPathFor resolves the lease and task store database anchored at root.
+func storeDBPathFor(root string) string {
+	return overridablePathFor(root, "MANVI_STORE_DB", "state.sqlite")
+}
 
 // graphArtifactPath is where the code graph artifact is resolved.
 //
@@ -305,14 +331,20 @@ func storeDBPath() string { return overridablePath("MANVI_STORE_DB", "state.sqli
 // is preferred, falling back to the legacy location (<stateDir>/code_graph.json)
 // only when the canonical file is absent and the legacy file exists.
 func graphArtifactPath() string {
+	return graphArtifactPathFor(projectRoot())
+}
+
+// graphArtifactPathFor resolves the code graph artifact anchored at root.
+func graphArtifactPathFor(root string) string {
 	if os.Getenv("MANVI_GRAPH") != "" {
-		return overridablePath("MANVI_GRAPH", filepath.Join("graph", "code_graph.json"))
+		return overridablePathFor(root, "MANVI_GRAPH", filepath.Join("graph", "code_graph.json"))
 	}
-	canonical := filepath.Join(stateDir(), "graph", "code_graph.json")
+	sd := stateDirFor(root)
+	canonical := filepath.Join(sd, "graph", "code_graph.json")
 	if _, err := os.Stat(canonical); err == nil {
 		return canonical
 	}
-	legacy := filepath.Join(stateDir(), "code_graph.json")
+	legacy := filepath.Join(sd, "code_graph.json")
 	if _, err := os.Stat(legacy); err == nil {
 		return legacy
 	}
@@ -323,13 +355,20 @@ func graphArtifactPath() string {
 // another place: an absolute override is used as given, and a relative one is
 // anchored at the project root rather than the working directory.
 func overridablePath(envKey, name string) string {
+	return overridablePathFor(projectRoot(), envKey, name)
+}
+
+// overridablePathFor resolves name inside root's state directory unless envKey
+// names another place (absolute overrides are used as given, relative ones are
+// anchored at root).
+func overridablePathFor(root, envKey, name string) string {
 	if custom := os.Getenv(envKey); custom != "" {
 		if filepath.IsAbs(custom) {
 			return filepath.Clean(custom)
 		}
-		return filepath.Join(projectRoot(), custom)
+		return filepath.Join(root, custom)
 	}
-	return filepath.Join(stateDir(), name)
+	return filepath.Join(stateDirFor(root), name)
 }
 
 // repoMapArtifactPath is where the repo map artifact is written.
@@ -339,7 +378,12 @@ func repoMapArtifactPath() string {
 
 // grantLedgerPath is where human and agent overrides persist.
 func grantLedgerPath() string {
-	return filepath.Join(stateDir(), "harness-grants.json")
+	return grantLedgerPathFor(projectRoot())
+}
+
+// grantLedgerPathFor resolves the grant ledger path anchored at root.
+func grantLedgerPathFor(root string) string {
+	return filepath.Join(stateDirFor(root), "harness-grants.json")
 }
 
 // indexDir is the derived code-intelligence index devmap owns.

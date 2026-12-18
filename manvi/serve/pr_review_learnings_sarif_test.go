@@ -74,7 +74,7 @@ learnings:
 
 	prompt := buildIsolatedPersonaPrompt(
 		PRReviewPersona{Persona: "correctness"},
-		dc.ReviewRubric{Path: ".devcouncil/pr_review_rubric.md", SHA256: strings.Repeat("a", 64)},
+		prResolvedRubric{meta: dc.ReviewRubric{Path: ".devcouncil/pr_review_rubric.md", SHA256: strings.Repeat("a", 64)}},
 		PRReviewParams{Repository: "acme/demo", PullNumber: 7, BaseSHA: strings.Repeat("1", 40), HeadSHA: strings.Repeat("2", 40)},
 		prDiffScope{},
 		prgate.Report{Outcome: prgate.OutcomeSuccess},
@@ -204,7 +204,7 @@ func TestPRReviewSARIFMergeCorroborationAndFailClosed(t *testing.T) {
 
 	prompt := buildIsolatedPersonaPrompt(
 		PRReviewPersona{Persona: "security"},
-		dc.ReviewRubric{Path: defaultPRReviewRubricPath, SHA256: strings.Repeat("c", 64)},
+		prResolvedRubric{meta: dc.ReviewRubric{Path: defaultPRReviewRubricPath, SHA256: strings.Repeat("c", 64)}},
 		PRReviewParams{BaseSHA: strings.Repeat("1", 40), HeadSHA: strings.Repeat("2", 40)},
 		prDiffScope{},
 		gate,

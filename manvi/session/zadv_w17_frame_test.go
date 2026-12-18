@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
-	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -250,26 +249,18 @@ func TestAdvW17TwoProcessesSharingASessionFileNeverDoubleCount(t *testing.T) {
 	}
 }
 
-// w17Rewrite replaces trimmed_turns in the current generation's header. The
-// checksum covers the events only, so the file still loads.
+// w17Rewrite replaces trimmed_turns in the SQLite sessions table for id.
 func w17Rewrite(t *testing.T, s *Store, id string, count json.Number) {
 	t.Helper()
-	s.mu.Lock()
-	_, path, raw, err := s.readCurrent(id)
-	s.mu.Unlock()
+	val, err := count.Int64()
 	if err != nil {
 		t.Fatal(err)
 	}
-	var doc map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		t.Fatal(err)
-	}
-	doc["trimmed_turns"] = json.RawMessage(count.String())
-	out, err := json.Marshal(doc)
+	db, err := s.openDB(false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, append(out, '\n'), 0o600); err != nil {
+	if _, err := db.Exec(`UPDATE sessions SET trimmed_turns = ? WHERE id = ?`, val, id); err != nil {
 		t.Fatal(err)
 	}
 }

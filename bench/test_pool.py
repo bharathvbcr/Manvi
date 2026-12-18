@@ -57,7 +57,7 @@ def write_tree(root, sources):
                    "n": n, "passed": p_,
                    "pass_rate": round(100.0 * p_ / n, 1) if n else 0.0,
                    "wall_s": round(sum(r["wall_s"] for r in s["rows"]), 1),
-                   "output_tokens": sum(r["output_tokens"] for r in s["rows"]),
+                   "output_tokens": sum((r.get("output_tokens") or 0) for r in s["rows"]),
                    "protocol": s["protocol"], "rows": s["rows"]}
         with open(os.path.join(d, "summary.json"), "w") as f:
             json.dump(summary, f)
@@ -1462,6 +1462,27 @@ check("two null local_server_version values on LM Studio runs trigger protocol_d
 check("historical Ollama cells with matching env_ollama_version and absent local_server_version still pool",
       protocol_drift(PROTO, dict(PROTO)) == [],
       str(protocol_drift(PROTO, dict(PROTO))))
+_p_unattested_local = dict(PROTO, local_runtime=None, local_base_url=None,
+                           local_base_url_class=None, local_server_version=None,
+                           env_ollama_version=None)
+_drift_unattested = protocol_drift(_p_unattested_local, dict(_p_unattested_local))
+check("two local stamps with null local_runtime and local_server_version trigger drift on both",
+      "local_runtime" in _drift_unattested and "local_server_version" in _drift_unattested,
+      str(_drift_unattested))
+check("merge_conflicts refuses pooling two unattested local cells with null runtime and version",
+      merge_conflicts([
+          src("a", range(3), proto=_p_unattested_local),
+          src("b", range(3, 6), proto=dict(_p_unattested_local)),
+      ]) != [])
+_p_ollama_no_ver = dict(_p_unattested_local, local_runtime="ollama")
+check("two Ollama stamps lacking both local_server_version and env_ollama_version trigger drift",
+      protocol_drift(_p_ollama_no_ver, dict(_p_ollama_no_ver)) == ["local_server_version"],
+      str(protocol_drift(_p_ollama_no_ver, dict(_p_ollama_no_ver))))
+_p_hosted_null_local = dict(_p_unattested_local, env_api_provider="anthropic",
+                            env_api_endpoint="https://api.anthropic.com")
+check("hosted API stamps with null local_runtime and local_server_version pool cleanly",
+      protocol_drift(_p_hosted_null_local, dict(_p_hosted_null_local)) == [],
+      str(protocol_drift(_p_hosted_null_local, dict(_p_hosted_null_local))))
 _c_unv = merge_conflicts([
     src("a", range(3), proto=_p_vllm_a),
     src("b", range(3, 6), proto=_p_vllm_unv),
@@ -1602,6 +1623,105 @@ with tempfile.TemporaryDirectory() as root:
           and "MISSING BASELINE DECODING TELEMETRY" in r_cli_miss.stdout,
           f"rc={r_cli_miss.returncode} out={r_cli_miss.stdout[-300:]}")
 
+# ------------------------- max_starved_fraction & external null-telemetry timeouts
+print("regression gate max_starved_fraction and external null-telemetry timeouts")
+with tempfile.TemporaryDirectory(prefix="mh-pool-starved-gate-") as root:
+    s_base = src("m__full__sbase", [0, 1], TASKS, passed=lambda t, r: True)
+    write_tree(root, [s_base])
+    base_json = os.path.join(root, "base.json")
+    r_base = run_compare(root, "--tag", "sbase", "--no-coverage-audit", "--json-out", base_json)
+    check("starved-gate baseline builds cleanly", r_base.returncode == 0, r_base.stderr)
+
+    # 1. Partial starvation within budget (1/8 = 0.125 <= 0.25) passes gate.
+    s_ok = src("m__full__sok", [0, 1], TASKS, passed=lambda t, r: True)
+    s_ok["rows"][0]["passed"] = False
+    s_ok["rows"][0]["steps"] = 1
+    s_ok["rows"][0]["output_tokens"] = 0
+    s_ok["rows"][0]["stop_reason"] = "loop_error"
+    s_ok["rows"][0]["starved_serving"] = True
+    write_tree(root, [s_ok])
+    ok_json = os.path.join(root, "sok.json")
+    r_ok = run_compare(
+        root, "--tag", "sok", "--baseline", base_json,
+        "--max-drop", "0.0", "--max-starved-fraction", "0.25",
+        "--fail-on-regression", "--no-coverage-audit", "--json-out", ok_json,
+    )
+    check("starvation within max_starved_fraction exits 0", r_ok.returncode == 0,
+          f"rc={r_ok.returncode} out={r_ok.stdout[-300:]}")
+    ok_gate = json.load(open(ok_json)).get("regression_gate") or {}
+    check("starvation within budget records starved_exceeded=False",
+          ok_gate.get("passed") is True
+          and ok_gate.get("starved_exceeded_cells") == []
+          and ok_gate["cells"][f"{MODEL}|full"]["n_starved"] == 1
+          and ok_gate["cells"][f"{MODEL}|full"]["starved_exceeded"] is False,
+          str(ok_gate))
+
+    # 2. Starvation exceeding budget (3/8 = 0.375 > 0.25) fails closed even though usable pass rate is 100%.
+    s_over = src("m__full__sover", [0, 1], TASKS, passed=lambda t, r: True)
+    for idx in (0, 1, 2):
+        s_over["rows"][idx]["passed"] = False
+        s_over["rows"][idx]["steps"] = 1
+        s_over["rows"][idx]["output_tokens"] = 0
+        s_over["rows"][idx]["stop_reason"] = "loop_error"
+        s_over["rows"][idx]["starved_serving"] = True
+    write_tree(root, [s_over])
+    over_json = os.path.join(root, "sover.json")
+    r_over = run_compare(
+        root, "--tag", "sover", "--baseline", base_json,
+        "--max-drop", "0.0", "--max-starved-fraction", "0.25",
+        "--fail-on-regression", "--no-coverage-audit", "--json-out", over_json,
+    )
+    check("excessive starvation exits 1 when exceeding max_starved_fraction",
+          r_over.returncode == 1
+          and "EXCESSIVE STARVATION" in r_over.stdout,
+          f"rc={r_over.returncode} out={r_over.stdout[-300:]}")
+    over_gate = json.load(open(over_json)).get("regression_gate") or {}
+    check("excessive starvation records failure_reason and cell status",
+          over_gate.get("passed") is False
+          and "excessive_starvation" in (over_gate.get("failure_reasons") or [])
+          and f"{MODEL}|full" in (over_gate.get("starved_exceeded_cells") or [])
+          and over_gate["cells"][f"{MODEL}|full"]["status"] == "excessive_starvation"
+          and over_gate["cells"][f"{MODEL}|full"]["n_starved"] == 3,
+          str(over_gate))
+
+    # 3. External harness null-telemetry timeouts are NOT dropped and fail the pass-rate gate.
+    s_ext = src("m__full__sext", [0, 1], TASKS, passed=lambda t, r: True)
+    for row in s_ext["rows"]:
+        if row["task"] in TASKS[:2]:
+            row["passed"] = False
+            row["steps"] = None
+            row["prompt_tokens"] = None
+            row["output_tokens"] = None
+            row["stop_reason"] = "timeout"
+            row["errors"] = ["episode timed out after 30s"]
+            row["starved_serving"] = False
+    write_tree(root, [s_ext])
+    ext_json = os.path.join(root, "sext.json")
+    r_ext = run_compare(
+        root, "--tag", "sext", "--baseline", base_json,
+        "--max-drop", "0.05", "--fail-on-regression",
+        "--no-coverage-audit", "--json-out", ext_json,
+    )
+    check("external null-telemetry timeouts fail pass-rate regression gate",
+          r_ext.returncode == 1, f"rc={r_ext.returncode} out={r_ext.stdout[-300:]}")
+    ext_doc = json.load(open(ext_json))
+    ext_cell = ext_doc["cells"][f"{MODEL}|full"]
+    ext_gate = ext_doc.get("regression_gate") or {}
+    check("external null-telemetry timeouts stay in n_usable (n_starved=0) and trigger regression",
+          ext_cell["n_starved"] == 0
+          and ext_cell["n_usable"] == 8
+          and abs(ext_cell["mean"] - 0.5) < 1e-12
+          and "regression" in (ext_gate.get("failure_reasons") or []),
+          str((ext_cell, ext_gate)))
+
+    # 4. Out-of-range --max-starved-fraction exits 2.
+    r_bad_frac = run_compare(
+        root, "--tag", "sok", "--baseline", base_json,
+        "--max-starved-fraction", "1.5", "--no-coverage-audit",
+    )
+    check("out-of-range --max-starved-fraction exits 2",
+          r_bad_frac.returncode == 2, f"rc={r_bad_frac.returncode}")
+
 # ------------------------- committed replay baseline invariants
 print("committed replay-baseline.json invariants")
 replay_base_path = os.path.join(HERE, "ci", "replay-baseline.json")
@@ -1614,6 +1734,61 @@ check("bench/ci/replay-baseline.json records tool_call_telemetry and *_rate_per_
       and replay_cell.get("repair_rate_per_call") == 0.0
       and replay_base_doc["provenance"]["replay-ci-model|manvi"]["protocol"]["runner"] == "manvibench",
       str(replay_cell))
+
+# ------------------------- shared protocol builder & validator
+print("shared protocol builder & validator (build_protocol_stamp / validate_protocol_stamp)")
+from mh.pool import (BOOL_PROTOCOL_KEYS, build_protocol_stamp,  # noqa: E402
+                     validate_protocol_stamp)
+
+_built_default = build_protocol_stamp(env_api_provider="anthropic")
+check("build_protocol_stamp initializes all PROTOCOL_KEYS and protocol_schema_version",
+      _built_default.get("protocol_schema_version") == PROTOCOL_SCHEMA_VERSION
+      and all(k in _built_default for k in PROTOCOL_KEYS),
+      str(sorted(set(PROTOCOL_KEYS) - set(_built_default))))
+check("build_protocol_stamp defaults every BOOL_PROTOCOL_KEYS entry to False",
+      all(_built_default.get(k) is False for k in BOOL_PROTOCOL_KEYS),
+      str({k: _built_default.get(k) for k in BOOL_PROTOCOL_KEYS}))
+check("build_protocol_stamp produces a self-consistent stamp (protocol_drift(p, p) == [])",
+      protocol_drift(_built_default, _built_default) == [],
+      str(protocol_drift(_built_default, _built_default)))
+
+_unattested_default_rejected = False
+try:
+    build_protocol_stamp()
+except ValueError:
+    _unattested_default_rejected = True
+check("build_protocol_stamp rejects unattested all-null local stamp by default",
+      _unattested_default_rejected)
+
+for _bk in BOOL_PROTOCOL_KEYS:
+    for _bad_val in (None, "false", 0):
+        _rejected = False
+        try:
+            build_protocol_stamp(env_api_provider="anthropic", **{_bk: _bad_val})
+        except ValueError:
+            _rejected = True
+        check(f"build_protocol_stamp rejects non-bool {_bk}={_bad_val!r}", _rejected)
+
+_missing_key_rejected = False
+try:
+    _bad_missing = dict(_built_default)
+    del _bad_missing["max_steps"]
+    validate_protocol_stamp(_bad_missing)
+except ValueError:
+    _missing_key_rejected = True
+check("validate_protocol_stamp rejects versioned stamp missing a PROTOCOL_KEYS entry",
+      _missing_key_rejected)
+
+_self_drift_rejected = False
+try:
+    build_protocol_stamp(local_runtime="vllm", local_server_version=None)
+except ValueError:
+    _self_drift_rejected = True
+check("build_protocol_stamp rejects self-drifting non-Ollama stamp with null local_server_version",
+      _self_drift_rejected)
+
+check("validate_protocol_stamp allows legacy unversioned stamp when require_versioned=False",
+      validate_protocol_stamp(dict(PROTO), require_versioned=False) == PROTO)
 
 
 print()

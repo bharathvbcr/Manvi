@@ -446,6 +446,10 @@ func run(out, notes io.Writer, args []string) error {
 		return err
 	}
 
+	if err := validateYoloPermissionModeConflict(yolo, args); err != nil {
+		return err
+	}
+
 	// On human authority, because a command line is a human at a keyboard —
 	// and because the posture is human-only precisely so that nothing the
 	// model emits can take this path. The registry records the origin as an
@@ -519,7 +523,11 @@ func run(out, notes io.Writer, args []string) error {
 // --- configuration ---
 
 func storeClient() *store.Client {
-	return store.New(toolBinary("MANVI_STORE_BINARY", "dcstore"), storeDBPath())
+	return storeClientFor(projectRoot())
+}
+
+func storeClientFor(root string) *store.Client {
+	return store.New(toolBinary("MANVI_STORE_BINARY", "dcstore"), storeDBPathFor(root))
 }
 
 // mapClient builds the repo-navigation client.

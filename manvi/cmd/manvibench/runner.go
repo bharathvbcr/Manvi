@@ -422,7 +422,7 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		releaseLease  func()
 		resolvedLocal resolvedLocalEndpoint
 	)
-	if hasInProcessManvi && cfg.ProviderOverride == nil && !useReplayDir && providerName == local.Name {
+	if cfg.ProviderOverride == nil && !useReplayDir && providerName == local.Name {
 		requestedRuntime, err := normalizeLocalRuntime(cfg.Runtime)
 		if err != nil {
 			return RunResult{}, err
@@ -947,16 +947,20 @@ func runOneEpisodeWithDriver(
 		Steps:               driverOut.Steps,
 		StepsMissing:        driverOut.StepsMissing,
 		ToolCalls:           driverOut.ToolCalls,
+		ToolCallsMissing:    driverOut.ToolCallsMissing,
 		WallS:               driverOut.WallS,
 		PromptTokens:        driverOut.PromptTokens,
 		PromptTokensMissing: driverOut.PromptTokensMissing,
 		OutputTokens:        driverOut.OutputTokens,
 		OutputTokensMissing: driverOut.OutputTokensMissing,
 		CostUSD:             driverOut.CostUSD,
+		CostUSDMissing:      driverOut.CostUSDMissing,
 		ToolErrors:          driverOut.ToolErrors,
+		ToolErrorsMissing:   driverOut.ToolErrorsMissing,
 		ToolCallTelemetry:   driverOut.Manvi.ToolCalls,
 		DevMapMode:          devmapCfg.Mode,
 		DevMapInvocations:   driverOut.DevMapInvocations,
+		StarvedServing:      driverOut.StarvedServing,
 		Errors:              errSamples,
 		Manvi:               driverOut.Manvi,
 	}

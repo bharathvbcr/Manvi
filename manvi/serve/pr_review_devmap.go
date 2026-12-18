@@ -7,8 +7,10 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	mapclient "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/Manvi/manvi/internal/devmapext"
 )
 
@@ -30,9 +32,13 @@ const (
 const (
 	maxPRImpactChangedSymbols = 30
 	maxPRImpactDirectCallers  = 30
+	maxPRImpactDirectCallees  = 30
+	maxPRImpactCalleeFiles    = 6
 	maxPRImpactTests          = 15
 	prImpactBlastDepth        = 3
 	maxPRImpactReasonBytes    = 512
+	prLowConfidenceThreshold  = 0.7
+	prIndexRefreshTimeout     = 1 * time.Minute
 )
 
 // prWidenedDiffHeading opens the block that shows, from the PR base, the
@@ -67,6 +73,18 @@ type PRDevMapImpact struct {
 	Unavailable    int           `json:"unavailable,omitempty"`
 	ChangedSymbols PRImpactCount `json:"changed_symbols"`
 	DirectCallers  PRImpactCount `json:"direct_callers"`
+	// DirectCallees counts outbound dependencies of the changed symbols
+	// collected via `devmap deps` on the same snapshot as blast.
+	DirectCallees *PRImpactCount `json:"direct_callees,omitempty"`
+	// LowConfidenceCallers counts direct callers whose resolution confidence
+	// fell below prLowConfidenceThreshold.
+	LowConfidenceCallers int `json:"low_confidence_callers,omitempty"`
+	// CoverageGaps records explicit honesty notices (low-confidence callers,
+	// truncated/degraded/mismatched callees, etc.).
+	CoverageGaps []string `json:"coverage_gaps,omitempty"`
+	// Refreshed is true when the per-worktree DevMap index trailed headSHA and
+	// was refreshed via devmap seed / build --seed-from / build before blast.
+	Refreshed bool `json:"refreshed,omitempty"`
 	// DeeperImpacted counts symbols at distance 2 and beyond, which are not
 	// named in the prompt.
 	DeeperImpacted int           `json:"deeper_impacted,omitempty"`
@@ -87,6 +105,36 @@ type prReviewBlaster interface {
 // The production client must keep satisfying it: a renamed method would
 // otherwise degrade every review to not_configured without a compile error.
 var _ prReviewBlaster = (*PooledDevmap)(nil)
+
+// prReviewDepsClient is the optional outbound-dependency capability used to
+// collect direct callees alongside blast callers.
+type prReviewDepsClient interface {
+	Deps(context.Context, string) (mapclient.Result[mapclient.Edge], error)
+}
+
+var _ prReviewDepsClient = (*PooledDevmap)(nil)
+
+// prReviewIndexRefresher is the optional per-worktree index refresh capability
+// used when the stored index head trails the reviewed head. It never copies
+// another worktree's devmap.sqlite directly; it invokes devmap seed,
+// devmap build --seed-from, or devmap build.
+type prReviewIndexRefresher interface {
+	Seed(context.Context, mapclient.SeedOptions) (*mapclient.SeedReport, error)
+	Build(context.Context, time.Duration) (*mapclient.BuildReport, error)
+	BuildSeedFrom(context.Context, string, time.Duration) (*mapclient.BuildReport, error)
+}
+
+var _ prReviewIndexRefresher = (*PooledDevmap)(nil)
+
+// prReviewSeeder exposes DevCouncil's linked-worktree seeding APIs
+// (Client.Seed / Client.BuildSeedFrom) when a review checkout needs an index
+// seeded from a registered donor checkout.
+type prReviewSeeder interface {
+	Seed(context.Context, mapclient.SeedOptions) (*mapclient.SeedReport, error)
+	BuildSeedFrom(context.Context, string, time.Duration) (*mapclient.BuildReport, error)
+}
+
+var _ prReviewSeeder = (*PooledDevmap)(nil)
 
 // parsePRBlast decodes a blast document through DevCouncil's own reader,
 // which refuses one missing any key a completeness decision rests on, and
@@ -154,6 +202,7 @@ type prImpactView struct {
 	report         PRDevMapImpact
 	changedSymbols []string
 	directCallers  []mapclient.BlastImpact
+	directCallees  []mapclient.Edge
 	// callerFiles holds every direct caller's file, including callers the
 	// prompt cap leaves unnamed: scope widening must not depend on the cap.
 	callerFiles []string
@@ -171,7 +220,7 @@ type prImpactView struct {
 // reviewed diff starts from.
 type prImpactRunner func(ctx context.Context, since string) prImpactView
 
-func (m *PRReviewModule) devmapImpactRunner(root, headSHA string) prImpactRunner {
+func (m *PRReviewModule) devmapImpactRunner(root, headSHA string, allowRefresh bool) prImpactRunner {
 	return func(ctx context.Context, since string) prImpactView {
 		notAvailable := func(status, reason string) prImpactView {
 			return prImpactView{report: PRDevMapImpact{Status: status, Reason: truncateReviewText(reason, maxPRImpactReasonBytes), Since: since}}
@@ -202,13 +251,40 @@ func (m *PRReviewModule) devmapImpactRunner(root, headSHA string) prImpactRunner
 		}
 		// blast measures the change up to the revision the index was built
 		// at, never anything else. An index at another revision describes a
-		// different program, so its answer is refused rather than mixed in.
+		// different program. Refreshing writes into the reviewed checkout, so
+		// it only runs when the caller explicitly opted in via
+		// refresh_devmap_index and is bounded by prIndexRefreshTimeout.
 		indexed := rep.Head()
 		view.report.IndexedHead = indexed
 		if indexed != headSHA {
-			view.report.Status = PRDevMapImpactSkipped
-			view.report.Reason = truncateReviewText(fmt.Sprintf("the DevMap index is built at %q, not at the reviewed head %s; rebuild it at the head to use it", indexed, headSHA), maxPRImpactReasonBytes)
-			return view
+			if allowRefresh {
+				if refresher, ok := client.(prReviewIndexRefresher); ok {
+					if refreshErr := refreshPRWorktreeIndex(ctx, refresher, root); refreshErr == nil {
+						if retryRes, retryErr := blaster.Extended(ctx, q); retryErr == nil {
+							if retryRep, retryRoot, parseErr := parsePRBlast(retryRes.Data); parseErr == nil {
+								res, rep, repoRoot = retryRes, retryRep, retryRoot
+								indexed = rep.Head()
+								view.report.IndexedHead = indexed
+								if res.Index != nil {
+									view.report.GenerationID = res.Index.GenerationID
+								}
+								if indexed == headSHA {
+									view.report.Refreshed = true
+								}
+							}
+						}
+					} else {
+						view.report.Status = PRDevMapImpactSkipped
+						view.report.Reason = truncateReviewText(fmt.Sprintf("the DevMap index is built at %q, not at the reviewed head %s; per-worktree refresh failed: %v", indexed, headSHA, refreshErr), maxPRImpactReasonBytes)
+						return view
+					}
+				}
+			}
+			if indexed != headSHA {
+				view.report.Status = PRDevMapImpactSkipped
+				view.report.Reason = truncateReviewText(fmt.Sprintf("the DevMap index is built at %q, not at the reviewed head %s; rebuild it at the head or opt in with refresh_devmap_index to use it", indexed, headSHA), maxPRImpactReasonBytes)
+				return view
+			}
 		}
 		// The answer must measure the change that was asked about. One
 		// measured from another start describes another diff, however
@@ -247,6 +323,9 @@ func (m *PRReviewModule) devmapImpactRunner(root, headSHA string) prImpactRunner
 			switch {
 			case s.Distance == 1 && s.QualifiedName != "":
 				view.directCallers = append(view.directCallers, s)
+				if s.Confidence < prLowConfidenceThreshold {
+					view.report.LowConfidenceCallers++
+				}
 				if p := extractPathFromSliceRef(s.FilePath); p != "" && !slices.Contains(view.callerFiles, p) {
 					view.callerFiles = append(view.callerFiles, p)
 				}
@@ -254,11 +333,24 @@ func (m *PRReviewModule) devmapImpactRunner(root, headSHA string) prImpactRunner
 				view.report.DeeperImpacted++
 			}
 		}
+		if view.report.LowConfidenceCallers > 0 {
+			view.report.CoverageGaps = append(view.report.CoverageGaps,
+				fmt.Sprintf("%d direct caller(s) resolved below %.2f confidence", view.report.LowConfidenceCallers, prLowConfidenceThreshold))
+		}
 		view.report.DirectCallers = PRImpactCount{Total: len(view.directCallers)}
 		if len(view.directCallers) > maxPRImpactDirectCallers {
 			view.directCallers = view.directCallers[:maxPRImpactDirectCallers]
 		}
 		view.report.DirectCallers.Shown = len(view.directCallers)
+
+		if depsClient, ok := client.(prReviewDepsClient); ok {
+			callees, calleeCount, calleeGaps := collectPRDirectCallees(ctx, depsClient, view.index, rep.Seeds)
+			view.directCallees = callees
+			if calleeCount != nil {
+				view.report.DirectCallees = calleeCount
+			}
+			view.report.CoverageGaps = append(view.report.CoverageGaps, calleeGaps...)
+		}
 
 		for _, t := range rep.Tests {
 			if t.Path != "" && !slices.Contains(view.tests, t.Path) {
@@ -270,6 +362,140 @@ func (m *PRReviewModule) devmapImpactRunner(root, headSHA string) prImpactRunner
 		view.report.AffectedTests.Shown = len(view.tests)
 		return view
 	}
+}
+
+// prMainWorktreeRoot returns the main checkout directory when root is a linked
+// git worktree, or "" when root is standalone or the main checkout itself.
+func prMainWorktreeRoot(ctx context.Context, root string) string {
+	out, err := scanGit(ctx, root, "worktree", "list", "--porcelain")
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		if path, ok := strings.CutPrefix(strings.TrimSpace(line), "worktree "); ok {
+			if path != "" && !samePRReviewRoot(path, root) {
+				return path
+			}
+			// First worktree entry is always the main checkout; if it is root
+			// itself then root is not a linked worktree.
+			return ""
+		}
+	}
+	return ""
+}
+
+// refreshPRWorktreeIndex updates the per-worktree DevMap index without ever
+// copying another worktree's devmap.sqlite directly. Linked worktrees prefer
+// `devmap seed` then `devmap build --seed-from <donor>`, falling back to
+// `devmap build`. The entire fallback sequence shares one bounded deadline.
+func refreshPRWorktreeIndex(ctx context.Context, r prReviewIndexRefresher, root string) error {
+	return refreshPRWorktreeIndexWithTimeout(ctx, r, root, prIndexRefreshTimeout)
+}
+
+func refreshPRWorktreeIndexWithTimeout(ctx context.Context, r prReviewIndexRefresher, root string, timeout time.Duration) error {
+	if timeout <= 0 {
+		timeout = prIndexRefreshTimeout
+	}
+	refreshCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	remaining := func() time.Duration {
+		if dl, ok := refreshCtx.Deadline(); ok {
+			if d := time.Until(dl); d > 0 {
+				return d
+			}
+			return time.Millisecond
+		}
+		return timeout
+	}
+	if donor := prMainWorktreeRoot(refreshCtx, root); donor != "" {
+		if refreshCtx.Err() != nil {
+			return refreshCtx.Err()
+		}
+		if _, err := r.Seed(refreshCtx, mapclient.SeedOptions{From: donor, Timeout: remaining()}); err == nil {
+			return nil
+		}
+		if refreshCtx.Err() != nil {
+			return refreshCtx.Err()
+		}
+		if _, err := r.BuildSeedFrom(refreshCtx, donor, remaining()); err == nil {
+			return nil
+		}
+	}
+	if refreshCtx.Err() != nil {
+		return refreshCtx.Err()
+	}
+	_, err := r.Build(refreshCtx, remaining())
+	return err
+}
+
+// collectPRDirectCallees queries `devmap deps` for the files holding changed
+// symbols, verifying each answer against the blast snapshot with prSameSnapshot.
+func collectPRDirectCallees(ctx context.Context, client prReviewDepsClient, want *mapclient.Status, seeds []mapclient.BlastSeed) ([]mapclient.Edge, *PRImpactCount, []string) {
+	seedNames := make(map[string]bool, len(seeds))
+	var files []string
+	seenFile := make(map[string]bool)
+	for _, s := range seeds {
+		if s.QualifiedName != "" {
+			seedNames[s.QualifiedName] = true
+		}
+		if s.FilePath != "" && !seenFile[s.FilePath] {
+			seenFile[s.FilePath] = true
+			files = append(files, s.FilePath)
+		}
+	}
+	slices.Sort(files)
+	if len(files) == 0 {
+		return nil, nil, nil
+	}
+	var gaps []string
+	if len(files) > maxPRImpactCalleeFiles {
+		gaps = append(gaps, fmt.Sprintf("direct callees queried for %d of %d changed file(s)", maxPRImpactCalleeFiles, len(files)))
+		files = files[:maxPRImpactCalleeFiles]
+	}
+	seenEdge := make(map[string]bool)
+	var callees []mapclient.Edge
+	total := 0
+	for _, f := range files {
+		if policy.SecretPathSpelling(f) {
+			gaps = append(gaps, fmt.Sprintf("direct callees skipped for secret-bearing path %s", promptText(f)))
+			continue
+		}
+		res, err := client.Deps(ctx, f)
+		if err != nil {
+			gaps = append(gaps, fmt.Sprintf("direct callees unavailable for %s: %v", promptText(f), err))
+			continue
+		}
+		if why := prSameSnapshot(want, res.Index); why != "" {
+			gaps = append(gaps, fmt.Sprintf("direct callees for %s discarded: %s", promptText(f), why))
+			continue
+		}
+		if res.Hidden > 0 {
+			gaps = append(gaps, fmt.Sprintf("direct callees for %s truncated (%d hidden by budget)", promptText(f), res.Hidden))
+		}
+		for _, d := range res.Degraded {
+			gaps = append(gaps, fmt.Sprintf("direct callees for %s degraded: %s", promptText(f), d))
+		}
+		for _, e := range res.Items {
+			if policy.SecretPathSpelling(e.SourceFile) || policy.SecretPathSpelling(e.TargetFile) ||
+				policy.SecretPathSpelling(extractPathFromSliceRef(e.SourceSymbol)) ||
+				policy.SecretPathSpelling(extractPathFromSliceRef(e.TargetSymbol)) {
+				continue
+			}
+			if e.SourceSymbol != "" && len(seedNames) > 0 && !seedNames[e.SourceSymbol] {
+				continue
+			}
+			key := e.SourceSymbol + "->" + e.TargetSymbol + ":" + e.Kind
+			if seenEdge[key] {
+				continue
+			}
+			seenEdge[key] = true
+			total++
+			if len(callees) < maxPRImpactDirectCallees {
+				callees = append(callees, e)
+			}
+		}
+	}
+	return callees, &PRImpactCount{Shown: len(callees), Total: total}, gaps
 }
 
 func samePRReviewRoot(a, b string) bool {
@@ -329,7 +555,37 @@ func writePRImpactSection(b *strings.Builder, v prImpactView, reviewed []string)
 		if !slices.Contains(reviewed, s.FilePath) {
 			where = "  [outside this diff]"
 		}
-		fmt.Fprintf(b, "  %s%s\n", promptText(s.QualifiedName), where)
+		// A caller DevMap resolved with full confidence carries no tag; any
+		// other is annotated, and one below prLowConfidenceThreshold is
+		// flagged as low (it also counts toward LowConfidenceCallers).
+		confTag := ""
+		switch {
+		case s.Confidence < prLowConfidenceThreshold:
+			confTag = fmt.Sprintf("  [low confidence %.2f]", s.Confidence)
+		case s.Confidence < 1.0:
+			confTag = fmt.Sprintf("  [confidence %.2f]", s.Confidence)
+		}
+		fmt.Fprintf(b, "  %s%s%s\n", promptText(s.QualifiedName), confTag, where)
+	}
+	if r.DirectCallees != nil && len(v.directCallees) > 0 {
+		fmt.Fprintf(b, "Direct callees of the changed symbols (%d of %d):\n", r.DirectCallees.Shown, r.DirectCallees.Total)
+		for _, e := range v.directCallees {
+			src := e.SourceSymbol
+			if src == "" {
+				src = e.SourceFile
+			}
+			dst := e.TargetSymbol
+			if dst == "" {
+				dst = e.TargetFile
+			}
+			fmt.Fprintf(b, "  %s -> %s (%s, confidence %.2f)\n", promptText(src), promptText(dst), promptText(e.Kind), e.Confidence)
+		}
+	}
+	if len(r.CoverageGaps) > 0 {
+		b.WriteString("Coverage gaps in DevMap impact:\n")
+		for _, gap := range r.CoverageGaps {
+			fmt.Fprintf(b, "  - %s\n", promptText(gap))
+		}
 	}
 	if r.DeeperImpacted > 0 {
 		fmt.Fprintf(b, "%d further impacted symbol(s) at distance 2 or more, not listed.\n", r.DeeperImpacted)

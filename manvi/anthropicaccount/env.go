@@ -54,10 +54,8 @@ func AnthropicEnvNames() (EnvNames, error) {
 		if req.Provider != "anthropic" && req.Provider != credentials.AnthropicFallback {
 			continue
 		}
-		for _, list := range [][]string{req.EnvVars, req.Related} {
-			for _, name := range list {
-				names.Strip[name] = true
-			}
+		for _, name := range req.AllEnvVars() {
+			names.Strip[name] = true
 		}
 		if req.Provider == "anthropic" && len(req.EnvVars) > 0 {
 			names.Key = req.EnvVars[0]

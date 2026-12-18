@@ -142,6 +142,10 @@ type Options struct {
 	// ToolModeTextFallback is only honored when TextToolFallback is true, so
 	// hosted providers with TextToolFallback: false always send native wire tools.
 	ResolveToolMode func(ctx context.Context, req llm.Request) ToolMode
+	// OnGrammarRejected, when set, is invoked when the server rejects a request's
+	// grammar with HTTP 400 or 422 before Stream re-resolves the tool mode and
+	// rebuilds the retry payload without the grammar.
+	OnGrammarRejected func(ctx context.Context, req llm.Request, status int)
 	// FormatToolError formats the content of a failed tool result (IsError: true)
 	// for the OpenAI-compatible role:"tool" wire message, which has no native
 	// is_error field. Nil defaults to transport.FormatToolError, which marks
@@ -578,20 +582,30 @@ func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, erro
 		formatDropped = err == nil
 	} else if err != nil && body.Grammar != "" && isGrammarRejection(err) {
 		// Some llama.cpp builds reject a grammar payload with HTTP 400 or 422.
-		// Fall back once without grammar rather than failing the turn, and
-		// report the skip reason in Decoding.ConstrainedToolsSkipped. Only a
-		// rejection that names the grammar is retried: a context-length 400 or
-		// an unrelated client error would fail the same way again, and
+		// Notify the provider hook, clear the grammar, re-resolve the tool mode
+		// (so native-capable models restore wire tools and response_format while
+		// completion-only models stay in text-fallback mode), and retry once.
+		// Only a rejection that names the grammar is retried: a context-length
+		// 400 or an unrelated client error would fail the same way again, and
 		// retrying it unconstrained only hides the real cause.
 		var te *transport.Error
 		status := 0
 		if errors.As(err, &te) {
 			status = te.Status
 		}
-		fallbackBody := *body
-		fallbackBody.Grammar = ""
-		respBody, err = a.client.PostStream(ctx, ChatCompletionsPath, &fallbackBody, preflight(wait, a.opts.Name)) //nolint:bodyclose // see above
+		if a.opts.OnGrammarRejected != nil {
+			a.opts.OnGrammarRejected(ctx, req, status)
+		}
+		fallbackReq := req
+		fallbackReq.Grammar = ""
+		fallbackMode := a.resolveToolMode(ctx, fallbackReq)
+		fallbackBody, buildErr := a.buildRequestWithMode(fallbackReq, fallbackMode)
+		if buildErr != nil {
+			return nil, buildErr
+		}
+		respBody, err = a.client.PostStream(ctx, ChatCompletionsPath, fallbackBody, preflight(wait, a.opts.Name)) //nolint:bodyclose // see above
 		if err == nil {
+			body = fallbackBody
 			grammarDroppedReason = fmt.Sprintf("server rejected grammar (HTTP %d); retried without grammar", status)
 		}
 	}

@@ -4,6 +4,6 @@ package credentials
 // process that was never handed a credential fd.
 func ResetFDSourceForTest() {
 	fdMu.Lock()
-	fdSecrets = nil
+	fdVarSecrets = nil
 	fdMu.Unlock()
 }

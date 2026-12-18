@@ -51,6 +51,8 @@ Flags:
                              class: aws_bedrock or anthropic_api. It must be the class
                              the configured provider uses; a loopback provider needs
                              no consent (default: $MANVI_PR_REVIEW_ALLOW_EGRESS)
+  --no-devmap                Disable DevMap blast, context, and tools (ablation mode)
+  --no-devcouncil            Disable DevCouncil pr-gate, dcverify, and dcgrep (ablation mode)
   --json                     Emit serve.PRReviewResult as JSON on stdout
   -h, --help                 Show this help
 
@@ -206,6 +208,8 @@ func reviewCommandWithModule(ctx context.Context, out, notes io.Writer, reg *fla
 		ledgerPath     string
 		timeout        time.Duration
 		allowEgress    string
+		noDevMap       bool
+		noDevCouncil   bool
 		asJSON         bool
 		showHelp       bool
 	)
@@ -229,6 +233,8 @@ func reviewCommandWithModule(ctx context.Context, out, notes io.Writer, reg *fla
 	fs.StringVar(&ledgerPath, "ledger", "", "budget ledger path")
 	fs.DurationVar(&timeout, "timeout", 10*time.Minute, "review timeout")
 	fs.StringVar(&allowEgress, "allow-egress", "", "consent to send the redacted review to this endpoint class (aws_bedrock or anthropic_api)")
+	fs.BoolVar(&noDevMap, "no-devmap", false, "disable DevMap blast, context, and tools (ablation mode)")
+	fs.BoolVar(&noDevCouncil, "no-devcouncil", false, "disable DevCouncil pr-gate, dcverify, and dcgrep (ablation mode)")
 	fs.BoolVar(&asJSON, "json", false, "emit PRReviewResult as JSON")
 	fs.BoolVar(&showHelp, "help", false, "show help")
 	fs.BoolVar(&showHelp, "h", false, "show help")
@@ -337,19 +343,21 @@ func reviewCommandWithModule(ctx context.Context, out, notes io.Writer, reg *fla
 	}
 
 	params := serve.PRReviewParams{
-		CheckoutPath:     absCheckout,
-		BaseSHA:          baseSHA,
-		HeadSHA:          headSHA,
-		Repository:       strings.TrimSpace(repository),
-		PullNumber:       pullNumber,
-		Title:            title,
-		Description:      description,
-		TaskID:           strings.TrimSpace(taskID),
-		Rubric:           rubric,
-		EgressConsent:    egressConsent,
-		CoveragePath:     coveragePath,
-		RequiredChecks:   requiredChecks,
-		RunAffectedTests: &affectedTests,
+		CheckoutPath:      absCheckout,
+		BaseSHA:           baseSHA,
+		HeadSHA:           headSHA,
+		Repository:        strings.TrimSpace(repository),
+		PullNumber:        pullNumber,
+		Title:             title,
+		Description:       description,
+		TaskID:            strings.TrimSpace(taskID),
+		Rubric:            rubric,
+		EgressConsent:     egressConsent,
+		CoveragePath:      coveragePath,
+		RequiredChecks:    requiredChecks,
+		RunAffectedTests:  &affectedTests,
+		DisableDevMap:     noDevMap,
+		DisableDevCouncil: noDevCouncil,
 		BudgetEnvelope: serve.PRReviewBudgetEnvelope{
 			MaxSpendNanoUSD: spendCeiling,
 			LedgerPath:      strings.TrimSpace(ledgerPath),

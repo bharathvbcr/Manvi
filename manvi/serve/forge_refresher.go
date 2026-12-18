@@ -3,9 +3,9 @@ package serve
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -15,120 +15,123 @@ import (
 )
 
 const (
-	defaultForgeRefreshInterval = 12 * time.Second
-	defaultForgeProbeTimeout    = 3 * time.Second
-	defaultForgeMaxBackoff      = 60 * time.Second
-	maxForgeProbeStderrBytes    = 4096
+	defaultForgeRefreshInterval   = 12 * time.Second
+	defaultForgeProbeTimeout      = 2 * time.Second
+	defaultForgeRefreshMaxBackoff = 2 * time.Minute
+	maxForgeProbeStderrBytes      = 4096
 )
 
-// ForgeStatusRefresherConfig configures the background forge-route --probe
-// refresher for manvi serve.
-type ForgeStatusRefresherConfig struct {
-	// Interval between healthy background refreshes. Must be shorter than
-	// defaultForgeStatusMaxAge (20s); defaults to 12s.
-	Interval time.Duration
-	// ProbeTimeout bounds each forge-route --probe subprocess; defaults to 3s.
-	ProbeTimeout time.Duration
-	// MaxBackoff caps exponential backoff when Forge is unreachable; defaults to 60s.
-	MaxBackoff time.Duration
-	// Bin optionally overrides MANVI_FORGE_ROUTE_BIN. Must still be absolute
-	// and outside RepoRoot.
+// ForgeRefresherConfig configures the background Forge status cache refresher
+// started by manvi serve when both MANVI_FORGE_OFFLOAD and
+// MANVI_FORGE_PRESSURE_ADMIT are enabled.
+type ForgeRefresherConfig struct {
+	// Bin overrides MANVI_FORGE_ROUTE_BIN (validated as an absolute path outside
+	// Root via devcouncil.ResolveForgeRouteBin).
 	Bin string
-	// RepoRoot, when set, prevents executing a forge-route binary or forwarding
-	// an SSH_AUTH_SOCK located inside an agent-writable repository root.
-	RepoRoot string
+	// Root is an optional agent-writable checkout root; binaries inside Root
+	// are refused.
+	Root string
 	// CacheFile optionally overrides --cache-file passed to forge-route --probe.
 	CacheFile string
-	// Log receives diagnostic messages on probe state transitions; defaults to io.Discard.
+	// Interval is the steady-state refresh cadence when Forge is reachable
+	// (defaults to 12s, keeping ~/.cache/forge-route/status.json well within
+	// the 20s status.updated and 30s fetched_at freshness windows).
+	Interval time.Duration
+	// ProbeTimeout bounds each `forge-route --probe` invocation (defaults to 2s).
+	ProbeTimeout time.Duration
+	// MaxBackoff caps exponential backoff during repeated SSH failures
+	// (defaults to 2m).
+	MaxBackoff time.Duration
+	// Log receives diagnostic messages on probe failure/recovery transitions;
+	// defaults to io.Discard.
 	Log io.Writer
-	// SkipInitialProbe suppresses the immediate probe on Start (for tests).
+	// SkipInitialProbe suppresses the immediate probe on startup (for tests).
 	SkipInitialProbe bool
-	// ProbeFunc optionally overrides subprocess execution (for deterministic tests).
-	ProbeFunc func(ctx context.Context) error
+	// ProbeFn optionally replaces the `forge-route --probe` subprocess call in
+	// tests. When nil, the refresher executes the validated forge-route binary.
+	ProbeFn func(ctx context.Context) error
 }
 
-// ForgeStatusRefresher periodically refreshes forge-route's local status cache
-// in the background using single-flight execution and exponential backoff on
-// unreachable Forge failures.
+// ForgeStatusRefresher periodically invokes `forge-route --probe` in the
+// background so `~/.cache/forge-route/status.json` stays warm without ever
+// running synchronous SSH probes on ManagedRunner.memguardAdmission.
 type ForgeStatusRefresher struct {
-	cfg ForgeStatusRefresherConfig
-
-	mu      sync.Mutex
-	started bool
-	closed  bool
-	cancel  context.CancelFunc
-	wg      sync.WaitGroup
-
-	trigger chan struct{}
+	cancel   context.CancelFunc
+	done     chan struct{}
+	trigger  chan struct{}
+	log      io.Writer
+	stopOnce sync.Once
 }
 
-// NewForgeStatusRefresher constructs a refresher with bounded defaults.
-// Call Start(ctx) to begin background refreshing.
-func NewForgeStatusRefresher(cfg ForgeStatusRefresherConfig) *ForgeStatusRefresher {
-	if cfg.Interval <= 0 {
-		cfg.Interval = defaultForgeRefreshInterval
-	}
-	if cfg.ProbeTimeout <= 0 {
-		cfg.ProbeTimeout = defaultForgeProbeTimeout
-	}
-	if cfg.MaxBackoff <= 0 {
-		cfg.MaxBackoff = defaultForgeMaxBackoff
-	}
-	if cfg.MaxBackoff < cfg.Interval {
-		cfg.MaxBackoff = cfg.Interval
-	}
-	if cfg.Log == nil {
-		cfg.Log = io.Discard
-	}
-	return &ForgeStatusRefresher{
-		cfg:     cfg,
-		trigger: make(chan struct{}, 1),
-	}
-}
-
-// Enabled reports whether the refresher is eligible to run: both
-// MANVI_FORGE_OFFLOAD and MANVI_FORGE_PRESSURE_ADMIT must be enabled and a
-// valid absolute forge-route binary must be configured outside RepoRoot.
-func (r *ForgeStatusRefresher) Enabled() bool {
-	if r == nil {
-		return false
-	}
+// StartForgeStatusRefresher starts a background refresher when both
+// MANVI_FORGE_OFFLOAD and MANVI_FORGE_PRESSURE_ADMIT are enabled and a
+// validated forge-route binary (or test ProbeFn) is configured. It returns nil
+// when disabled or unconfigured.
+func StartForgeStatusRefresher(cfg ForgeRefresherConfig) *ForgeStatusRefresher {
 	if !ForgeOffloadEnabled() || !ForgePressureAdmitEnabled() {
-		return false
+		return nil
 	}
-	return devcouncil.ResolveForgeRouteBin(r.cfg.Bin, r.cfg.RepoRoot) != ""
-}
+	interval := cfg.Interval
+	if interval <= 0 {
+		interval = defaultForgeRefreshInterval
+	}
+	probeTimeout := cfg.ProbeTimeout
+	if probeTimeout <= 0 {
+		probeTimeout = defaultForgeProbeTimeout
+	}
+	maxBackoff := cfg.MaxBackoff
+	if maxBackoff <= 0 {
+		maxBackoff = defaultForgeRefreshMaxBackoff
+	}
+	if maxBackoff < interval {
+		maxBackoff = interval
+	}
+	logOut := cfg.Log
+	if logOut == nil {
+		logOut = io.Discard
+	}
 
-// Start begins the background refresh loop when Enabled() is true. It is
-// idempotent and returns true if the refresher is active.
-func (r *ForgeStatusRefresher) Start(parent context.Context) bool {
-	if r == nil {
-		return false
+	probeFn := cfg.ProbeFn
+	if probeFn == nil {
+		bin := devcouncil.ResolveForgeRouteBin(cfg.Root, cfg.Bin)
+		if bin == "" {
+			return nil
+		}
+		if fi, err := os.Stat(bin); err != nil || fi.IsDir() {
+			return nil
+		}
+		root := cfg.Root
+		cacheFile := strings.TrimSpace(cfg.CacheFile)
+		probeFn = func(ctx context.Context) error {
+			args := []string{"--probe", "--probe-timeout", probeTimeout.String()}
+			if cacheFile != "" {
+				args = append(args, "--cache-file", cacheFile)
+			}
+			cmd := exec.CommandContext(ctx, bin, args...)
+			cmd.Env = devcouncil.ForgeRouteProbeEnv(root)
+			cmd.Stdout = io.Discard
+			var stderr boundedBuffer
+			stderr.max = maxForgeProbeStderrBytes
+			cmd.Stderr = &stderr
+			if err := cmd.Run(); err != nil {
+				if msg := strings.TrimSpace(stderr.buf.String()); msg != "" {
+					return fmt.Errorf("forge-route --probe: %w: %s", err, msg)
+				}
+				return fmt.Errorf("forge-route --probe: %w", err)
+			}
+			return nil
+		}
 	}
-	r.mu.Lock()
-	if r.closed {
-		r.mu.Unlock()
-		return false
-	}
-	if r.started {
-		r.mu.Unlock()
-		return true
-	}
-	if !r.Enabled() {
-		r.mu.Unlock()
-		return false
-	}
-	if parent == nil {
-		parent = context.Background()
-	}
-	ctx, cancel := context.WithCancel(parent)
-	r.cancel = cancel
-	r.started = true
-	r.wg.Add(1)
-	r.mu.Unlock()
 
-	go r.loop(ctx)
-	return true
+	ctx, cancel := context.WithCancel(context.Background())
+	r := &ForgeStatusRefresher{
+		cancel:  cancel,
+		done:    make(chan struct{}),
+		trigger: make(chan struct{}, 1),
+		log:     logOut,
+	}
+	go r.loop(ctx, interval, probeTimeout, maxBackoff, cfg.SkipInitialProbe, probeFn)
+	return r
 }
 
 // TriggerNow requests an immediate asynchronous probe without blocking.
@@ -139,11 +142,10 @@ func (r *ForgeStatusRefresher) TriggerNow() {
 	if r == nil {
 		return
 	}
-	r.mu.Lock()
-	active := r.started && !r.closed
-	r.mu.Unlock()
-	if !active {
+	select {
+	case <-r.done:
 		return
+	default:
 	}
 	select {
 	case r.trigger <- struct{}{}:
@@ -151,55 +153,58 @@ func (r *ForgeStatusRefresher) TriggerNow() {
 	}
 }
 
-// Stop cancels any in-flight probe and waits for the background loop to exit.
-// It is safe to call multiple times or on an unstarted/nil refresher.
-func (r *ForgeStatusRefresher) Stop() {
-	if r == nil {
-		return
+func forgeRefresherDelay(base, maxBackoff time.Duration, consecutiveFailures int) time.Duration {
+	if consecutiveFailures <= 0 {
+		return base
 	}
-	r.mu.Lock()
-	r.closed = true
-	cancel := r.cancel
-	r.mu.Unlock()
-	if cancel != nil {
-		cancel()
+	shift := min(consecutiveFailures, 10)
+	delay := base << shift
+	if delay <= 0 || delay > maxBackoff {
+		return maxBackoff
 	}
-	r.wg.Wait()
+	return delay
 }
 
-func (r *ForgeStatusRefresher) loop(ctx context.Context) {
-	defer r.wg.Done()
+func (r *ForgeStatusRefresher) loop(ctx context.Context, interval, probeTimeout, maxBackoff time.Duration, skipInitialProbe bool, probeFn func(context.Context) error) {
+	defer close(r.done)
 
 	var (
 		consecutiveFailures int
 		inFailureState      bool
-		nextDelay           = r.cfg.Interval
+		nextDelay           = interval
 	)
 
 	runOne := func() {
 		if ctx.Err() != nil {
 			return
 		}
-		err := r.probeOnce(ctx)
+		probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
+		err := probeFn(probeCtx)
+		cancel()
+		if ctx.Err() != nil {
+			return
+		}
 		if err != nil {
 			consecutiveFailures++
 			if !inFailureState {
 				inFailureState = true
 				r.logf("forge status probe failed (backing off): %v", err)
 			}
-			nextDelay = r.backoffDelay(consecutiveFailures)
-			return
+		} else {
+			if inFailureState {
+				inFailureState = false
+				r.logf("forge status probe recovered")
+			}
+			consecutiveFailures = 0
 		}
-		if inFailureState {
-			inFailureState = false
-			r.logf("forge status probe recovered")
-		}
-		consecutiveFailures = 0
-		nextDelay = r.cfg.Interval
+		nextDelay = forgeRefresherDelay(interval, maxBackoff, consecutiveFailures)
 	}
 
-	if !r.cfg.SkipInitialProbe {
+	if !skipInitialProbe {
 		runOne()
+		if ctx.Err() != nil {
+			return
+		}
 	}
 
 	timer := time.NewTimer(nextDelay)
@@ -230,59 +235,23 @@ func (r *ForgeStatusRefresher) loop(ctx context.Context) {
 	}
 }
 
-func (r *ForgeStatusRefresher) backoffDelay(failures int) time.Duration {
-	if failures <= 1 {
-		return min(r.cfg.Interval, r.cfg.MaxBackoff)
+// Stop cancels any in-flight probe and waits for the background goroutine to
+// exit. It is safe to call on a nil receiver or multiple times.
+func (r *ForgeStatusRefresher) Stop() {
+	if r == nil {
+		return
 	}
-	d := r.cfg.Interval
-	for i := 1; i < failures; i++ {
-		if d >= r.cfg.MaxBackoff/2 {
-			return r.cfg.MaxBackoff
-		}
-		d *= 2
-	}
-	return min(d, r.cfg.MaxBackoff)
-}
-
-func (r *ForgeStatusRefresher) probeOnce(ctx context.Context) error {
-	probeCtx, cancel := context.WithTimeout(ctx, r.cfg.ProbeTimeout)
-	defer cancel()
-
-	if r.cfg.ProbeFunc != nil {
-		return r.cfg.ProbeFunc(probeCtx)
-	}
-
-	bin := devcouncil.ResolveForgeRouteBin(r.cfg.Bin, r.cfg.RepoRoot)
-	if bin == "" {
-		return errors.New("forge-route binary not configured or invalid")
-	}
-
-	args := []string{"--probe"}
-	if cacheFile := strings.TrimSpace(r.cfg.CacheFile); cacheFile != "" {
-		args = append(args, "--cache-file", cacheFile)
-	}
-
-	cmd := exec.CommandContext(probeCtx, bin, args...)
-	cmd.Env = devcouncil.ForgeRouteProbeEnv(r.cfg.RepoRoot)
-	cmd.Stdout = io.Discard
-	var stderr boundedBuffer
-	stderr.max = maxForgeProbeStderrBytes
-	cmd.Stderr = &stderr
-
-	if err := cmd.Run(); err != nil {
-		if msg := strings.TrimSpace(stderr.buf.String()); msg != "" {
-			return fmt.Errorf("%w: %s", err, msg)
-		}
-		return err
-	}
-	return nil
+	r.stopOnce.Do(func() {
+		r.cancel()
+		<-r.done
+	})
 }
 
 func (r *ForgeStatusRefresher) logf(format string, args ...any) {
-	if r == nil || r.cfg.Log == nil {
+	if r == nil || r.log == nil {
 		return
 	}
-	_, _ = fmt.Fprintf(r.cfg.Log, "manvi forge-refresher: "+format+"\n", args...)
+	_, _ = fmt.Fprintf(r.log, "manvi forge-refresher: "+format+"\n", args...)
 }
 
 type boundedBuffer struct {

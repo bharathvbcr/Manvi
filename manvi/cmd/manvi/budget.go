@@ -7,7 +7,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -81,24 +80,26 @@ func meterHostedProvider(ctx context.Context, p llm.Provider) (llm.Provider, err
 	return meterProvider(ctx, p)
 }
 
-// usdPattern is a plain dollar amount. Exponents, signs and the float
-// spellings ParseFloat would accept ("1e2", "Inf") are refused: a cap is the
-// one setting where a misread value spends real money.
-var usdPattern = regexp.MustCompile(`^([0-9]{1,7})(?:\.([0-9]{1,9}))?$`)
-
-// parseUSD converts a dollar amount to nano-USD exactly, without floats.
+// parseUSD converts a plain dollar amount to nano-USD exactly, without floats.
+// Exponents, signs and the float spellings ParseFloat would accept ("1e2",
+// "Inf") are refused: a cap is the one setting where a misread value spends
+// real money.
 func parseUSD(raw string) (int64, error) {
-	m := usdPattern.FindStringSubmatch(strings.TrimSpace(raw))
-	if m == nil {
+	s := strings.TrimSpace(raw)
+	wholeStr, fracStr, hasDot := strings.Cut(s, ".")
+	if len(wholeStr) == 0 || len(wholeStr) > 7 || !isAllASCIIDigits(wholeStr) {
 		return 0, fmt.Errorf("%q is not a plain dollar amount such as 200 or 49.50", raw)
 	}
-	whole, err := strconv.ParseInt(m[1], 10, 64)
+	if hasDot && (len(fracStr) == 0 || len(fracStr) > 9 || !isAllASCIIDigits(fracStr)) {
+		return 0, fmt.Errorf("%q is not a plain dollar amount such as 200 or 49.50", raw)
+	}
+	whole, err := strconv.ParseInt(wholeStr, 10, 64)
 	if err != nil {
 		return 0, err
 	}
 	frac := int64(0)
-	if m[2] != "" {
-		if frac, err = strconv.ParseInt(m[2]+strings.Repeat("0", 9-len(m[2])), 10, 64); err != nil {
+	if fracStr != "" {
+		if frac, err = strconv.ParseInt(fracStr+strings.Repeat("0", 9-len(fracStr)), 10, 64); err != nil {
 			return 0, err
 		}
 	}
@@ -107,6 +108,15 @@ func parseUSD(raw string) (int64, error) {
 		return 0, fmt.Errorf("%q is outside ($0, $1,000,000]", raw)
 	}
 	return nano, nil
+}
+
+func isAllASCIIDigits(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // budgetConfigured reports whether any spend cap environment variable is set.

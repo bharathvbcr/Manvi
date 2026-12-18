@@ -24,6 +24,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -83,6 +86,12 @@ type Deps struct {
 	// MANVI_FORGE_OFFLOAD_TIMEOUT and falls back to 45 minutes. Local
 	// non-offloaded commands keep the 5-minute local timeout.
 	ForgeOffloadTimeout time.Duration
+	// LeaseBrokerSock overrides the Unix socket path of the Mac host build-slot
+	// lease broker (speaking forge-sched's internal/lease v1 protocol). When
+	// empty, Manvi checks MANVI_LEASE_SOCK then FORGE_MAC_LEASE_SOCK. When
+	// active, execCommand and runVerifyCommand acquire PID-bound leases outside
+	// containedShellArgv and stop prepending WAYLODE_LEASE_BIN to child PATH.
+	LeaseBrokerSock string
 	// PressureSnapshot supplies the current host pressure snapshot derived from
 	// Manvi's HostResourceSteward and MemguardClient. When non-nil,
 	// tryForgeOffload serializes it into FORGE_ROUTE_PRESSURE_STATE for
@@ -289,10 +298,7 @@ func (r *Registry) RootSession() *Session { return r.session }
 func (r *Registry) Register(reg *tools.Registry) error {
 	r.toolsReg = reg
 	offerSkills := r.decideSkillTool()
-	for _, t := range r.Tools() {
-		if t.Schema.Name == loadSkillToolName && !offerSkills {
-			continue
-		}
+	wrap := func(t tools.Tool) tools.Tool {
 		if h := t.Handler; h != nil {
 			t.Handler = func(ctx context.Context, call tools.Call) tools.Result {
 				res := h(ctx, call)
@@ -302,7 +308,23 @@ func (r *Registry) Register(reg *tools.Registry) error {
 				return res
 			}
 		}
-		if err := reg.Register(t); err != nil {
+		return t
+	}
+	for _, t := range r.Tools() {
+		if t.Schema.Name == loadSkillToolName && !offerSkills {
+			continue
+		}
+		if t.Discovery {
+			continue
+		}
+		if err := reg.Register(wrap(t)); err != nil {
+			return err
+		}
+	}
+	// Register discovery tools last so their schemas reflect every extended
+	// group present on reg.
+	for _, t := range r.discoveryTools(reg.ExtendedGroups()) {
+		if err := reg.Register(wrap(t)); err != nil {
 			return err
 		}
 	}
@@ -436,10 +458,11 @@ func (r *Registry) Tools() []tools.Tool {
 				"Read a file from the repository. Pass offset and limit to read only a line range; "+
 					"the answer then starts with the range and the file's line count.",
 				`{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","minimum":1,"description":"1-based first line"},"limit":{"type":"integer","minimum":1,"description":"number of lines"}},"required":["path"],"additionalProperties":false}`),
-			ReadOnly:  true,
-			Group:     tools.GroupCore,
-			Handler:   r.readFile,
-			Batchable: true,
+			ReadOnly:   true,
+			Group:      tools.GroupCore,
+			Handler:    r.readFile,
+			Batchable:  true,
+			PathAccess: r.readFilePathAccess,
 			OnValidationError: func(_ context.Context, call tools.Call, errRes tools.Result) tools.Result {
 				var args struct {
 					Path   string `json:"path"`
@@ -469,24 +492,27 @@ func (r *Registry) Tools() []tools.Tool {
 				"Write a file. The write passes the policy gate and requires a valid lease. "+
 					"A refusal tells you the rule and whether an override could clear it.",
 				`{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}`),
-			Group:   tools.GroupCore,
-			Handler: r.writeFile,
+			Group:      tools.GroupCore,
+			Handler:    r.writeFile,
+			PathAccess: r.writeFilePathAccess,
 		},
 		{
 			Schema: schema("devcouncil_patch_file",
 				"Replace an exact target text substring with replacement text in a file. "+
 					"Avoids rewriting entire large files. Passes write policy gate (dc.OpModify) and requires a valid lease.",
 				`{"type":"object","properties":{"path":{"type":"string","description":"path of file to modify"},"target_content":{"type":"string","description":"exact text block to replace"},"replacement_content":{"type":"string","description":"new text to replace target_content with"},"start_line":{"type":"integer","description":"optional start line (1-indexed) to bound search"},"end_line":{"type":"integer","description":"optional end line (1-indexed) to bound search"},"allow_multiple":{"type":"boolean","description":"allow replacing multiple occurrences if found"}},"required":["path","target_content","replacement_content"],"additionalProperties":false}`),
-			Group:   tools.GroupCore,
-			Handler: r.patchFile,
+			Group:      tools.GroupCore,
+			Handler:    r.patchFile,
+			PathAccess: r.patchFilePathAccess,
 		},
 		{
 			Schema: schema("devcouncil_delete_file",
 				"Delete a file from the repository. Passes the write policy gate (dc.OpDelete) "+
 					"and requires a valid task lease.",
 				`{"type":"object","properties":{"path":{"type":"string","description":"path to delete"}},"required":["path"],"additionalProperties":false}`),
-			Group:   tools.GroupCore,
-			Handler: r.deleteFile,
+			Group:      tools.GroupCore,
+			Handler:    r.deleteFile,
+			PathAccess: r.deleteFilePathAccess,
 		},
 		{
 			Schema: schema("devcouncil_exec_command",
@@ -502,10 +528,11 @@ func (r *Registry) Tools() []tools.Tool {
 					"directory as it is on disk. With recursive, enumerates exactly the files "+
 					"devcouncil_grep would search — ignore rules apply, and include_ignored lifts them.",
 				`{"type":"object","properties":{"path":{"type":"string","description":"directory path (default: root)"},"recursive":{"type":"boolean","description":"recursively enumerate the repository under this path, honouring ignore rules"},"include_ignored":{"type":"boolean","description":"with recursive, also list files the ignore rules exclude (default: false)"}},"required":[],"additionalProperties":false}`),
-			ReadOnly:  true,
-			Group:     tools.GroupCore,
-			Handler:   r.listDir,
-			Batchable: true,
+			ReadOnly:   true,
+			Group:      tools.GroupCore,
+			Handler:    r.listDir,
+			Batchable:  true,
+			PathAccess: r.optionalDirReadPathAccess,
 		},
 		{
 			Schema: schema("devcouncil_find_files",
@@ -513,10 +540,11 @@ func (r *Registry) Tools() []tools.Tool {
 					"Lists exactly the files devcouncil_grep would search: ignore rules apply by default, so "+
 					".gitignore'd and hidden files are excluded unless include_ignored is set.",
 				`{"type":"object","properties":{"pattern":{"type":"string","description":"glob pattern to match"},"path":{"type":"string","description":"directory path to search within (default: root)"},"max_results":{"type":"integer","description":"maximum results to return (default: 100)"},"include_ignored":{"type":"boolean","description":"also list files the ignore rules exclude, hidden files included (default: false)"}},"required":["pattern"],"additionalProperties":false}`),
-			ReadOnly:  true,
-			Group:     tools.GroupCore,
-			Handler:   r.findFiles,
-			Batchable: true,
+			ReadOnly:   true,
+			Group:      tools.GroupCore,
+			Handler:    r.findFiles,
+			Batchable:  true,
+			PathAccess: r.optionalDirReadPathAccess,
 		},
 		{
 			Schema: schema("devcouncil_grep",
@@ -526,32 +554,11 @@ func (r *Registry) Tools() []tools.Tool {
 					"them anyway. Every reply says how many files were searched and how many were "+
 					"skipped, so a result is never mistaken for full coverage.",
 				`{"type":"object","properties":{"pattern":{"type":"string","description":"regular expression to search for (RE2 syntax; an invalid one is an error, never an empty result)"},"path":{"type":"string","description":"directory or file path to search within (default: root)"},"max_results":{"type":"integer","description":"maximum matches to return (default: 50)"},"include_ignored":{"type":"boolean","description":"also search files the ignore rules exclude, hidden files included (default: false)"},"case_insensitive":{"type":"boolean","description":"match without regard to case; the inline (?i) prefix also works (default: false)"}},"required":["pattern"],"additionalProperties":false}`),
-			ReadOnly:  true,
-			Group:     tools.GroupCore,
-			Handler:   r.grepSearch,
-			Batchable: true,
-		},
-		{
-			Schema: schema(tools.SearchToolName,
-				"Search registered tools by capability or keyword without loading full schemas into context. "+
-					"Returns names, groups, descriptions, and active state.",
-				`{"type":"object","properties":{"query":{"type":"string","description":"search query (e.g. 'subagent', 'nav', 'mcp', 'artifact', 'task', 'work')"}},"required":[],"additionalProperties":false}`),
-			ReadOnly:    true,
-			Group:       tools.GroupCore,
-			Discovery:   true,
-			DynamicOnly: true,
-			Handler:     r.searchTools,
-		},
-		{
-			Schema: schema(tools.ActivateToolName,
-				"Dynamically activate tools or entire tool groups into the model's active context. "+
-					"Prerequisites declared in requires are resolved and activated automatically.",
-				`{"type":"object","properties":{"tools":{"type":"array","items":{"type":"string"},"description":"names of tools or tool groups (e.g. ['subagent', 'nav', 'mcp', 'artifact', 'task', 'work'])"}},"required":["tools"],"additionalProperties":false}`),
-			ReadOnly:    true,
-			Group:       tools.GroupCore,
-			Discovery:   true,
-			DynamicOnly: true,
-			Handler:     r.activateTools,
+			ReadOnly:   true,
+			Group:      tools.GroupCore,
+			Handler:    r.grepSearch,
+			Batchable:  true,
+			PathAccess: r.optionalDirReadPathAccess,
 		},
 		{
 			Schema: schema("devcouncil_spawn_subagents",
@@ -660,6 +667,8 @@ func (r *Registry) Tools() []tools.Tool {
 	set = append(set, r.webTools()...)
 	// The board tools. Contributes nothing without a Work binding.
 	set = append(set, r.workTools()...)
+	// Dynamic discovery tools built from the extended groups present in set.
+	set = append(set, r.discoveryTools(extendedGroupsFromTools(set))...)
 	// Several lookups in one step; the agent loop runs it. See agent/batch.go.
 	// Its description names the lookups this surface actually marks Batchable,
 	// so the names a model is told to send are the ones the loop will admit.
@@ -957,9 +966,139 @@ func (r *Registry) dispatchingRegistry(ctx context.Context) *tools.Registry {
 	return r.toolsReg
 }
 
+const defaultSearchMaxActivate = 5
+
+func extendedGroupsFromTools(set []tools.Tool) []string {
+	seen := make(map[string]bool)
+	for _, t := range set {
+		if t.Extended && t.Group != "" {
+			seen[t.Group] = true
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for g := range seen {
+		out = append(out, g)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func formatQuotedGroups(groups []string) string {
+	quoted := make([]string, len(groups))
+	for i, g := range groups {
+		quoted[i] = "'" + g + "'"
+	}
+	return strings.Join(quoted, ", ")
+}
+
+func (r *Registry) discoveryTools(extendedGroups []string) []tools.Tool {
+	sorted := append([]string(nil), extendedGroups...)
+	sort.Strings(sorted)
+
+	queryDesc := "search query (e.g. 'git commit', 'code graph')"
+	toolsDesc := "names of tools, MCP tool aliases (tool or server:tool), or tool groups"
+	if len(sorted) > 0 {
+		groupList := formatQuotedGroups(sorted)
+		queryDesc = fmt.Sprintf("search query (e.g. 'git commit', 'code graph', or groups: %s)", groupList)
+		toolsDesc = fmt.Sprintf("names of tools, MCP tool aliases (tool or server:tool), or tool groups (e.g. [%s])", groupList)
+	}
+
+	searchSchema := fmt.Sprintf(
+		`{"type":"object","properties":{"query":{"type":"string","description":%s},"activate":{"type":"boolean","description":"if true, atomically activate matched inactive tools when the query is non-empty and matches do not exceed max_activate (default: false)"},"max_activate":{"type":"integer","minimum":1,"description":"maximum number of matched inactive tools to auto-activate when activate is true (default: 5)"}},"required":[],"additionalProperties":false}`,
+		strconv.Quote(queryDesc),
+	)
+	activateSchema := fmt.Sprintf(
+		`{"type":"object","properties":{"tools":{"type":"array","items":{"type":"string"},"description":%s}},"required":["tools"],"additionalProperties":false}`,
+		strconv.Quote(toolsDesc),
+	)
+
+	return []tools.Tool{
+		{
+			Schema: schema(tools.SearchToolName,
+				"Search registered tools by capability or keyword without loading full schemas into context. "+
+					"Returns relevance-ranked names, groups, descriptions, and active state; set activate=true with a specific query to load bounded matches in one call.",
+				searchSchema),
+			ReadOnly:    true,
+			Group:       tools.GroupCore,
+			Discovery:   true,
+			DynamicOnly: true,
+			Handler:     r.searchTools,
+		},
+		{
+			Schema: schema(tools.ActivateToolName,
+				"Dynamically activate tools, MCP tool aliases (tool or server:tool), or entire tool groups into the model's active context. "+
+					"Prerequisites declared in requires are resolved and activated automatically.",
+				activateSchema),
+			ReadOnly:    true,
+			Group:       tools.GroupCore,
+			Discovery:   true,
+			DynamicOnly: true,
+			Handler:     r.activateTools,
+		},
+	}
+}
+
+// activateTargets atomically resolves native targets and MCP aliases
+// (server:tool or unique bare MCP tool name) and activates them on reg.
+func (r *Registry) activateTargets(reg *tools.Registry, targets []string) (tools.ActivationResult, []mcpBinding, error) {
+	resolved := make([]string, 0, len(targets))
+	seenMCPGroup := false
+	bindingMap := make(map[string]mcpBinding)
+
+	for _, target := range targets {
+		if reg.HasTarget(target) {
+			resolved = append(resolved, target)
+			continue
+		}
+		binding, ok, err := r.resolveMCPTarget(reg, target)
+		if err != nil {
+			return tools.ActivationResult{}, nil, err
+		}
+		if ok {
+			if !seenMCPGroup {
+				resolved = append(resolved, tools.GroupMCP)
+				seenMCPGroup = true
+			}
+			bindingMap[binding.ServerName+":"+binding.ToolName] = binding
+			continue
+		}
+		// Pass unknown target through so ActivateDetailed returns the canonical error.
+		resolved = append(resolved, target)
+	}
+
+	res, err := reg.ActivateDetailed(resolved...)
+	if err != nil {
+		return tools.ActivationResult{}, nil, err
+	}
+
+	var bindings []mcpBinding
+	if len(bindingMap) > 0 {
+		bindings = make([]mcpBinding, 0, len(bindingMap))
+		for _, b := range bindingMap {
+			bindings = append(bindings, b)
+		}
+		sort.Slice(bindings, func(i, j int) bool {
+			if bindings[i].ServerName != bindings[j].ServerName {
+				return bindings[i].ServerName < bindings[j].ServerName
+			}
+			return bindings[i].ToolName < bindings[j].ToolName
+		})
+	}
+	return res, bindings, nil
+}
+
+func nonNilSlice(s []string) []string {
+	if s == nil {
+		return []string{}
+	}
+	return s
+}
+
 func (r *Registry) searchTools(ctx context.Context, call tools.Call) tools.Result {
 	var args struct {
-		Query string `json:"query"`
+		Query       string `json:"query"`
+		Activate    bool   `json:"activate"`
+		MaxActivate *int   `json:"max_activate"`
 	}
 	if err := decode(call, &args); err != nil {
 		return tools.Errorf("bad arguments: %v", err)
@@ -968,14 +1107,84 @@ func (r *Registry) searchTools(ctx context.Context, call tools.Call) tools.Resul
 	if reg == nil {
 		return unavailable("tool search", errors.New("tool registry not attached"))
 	}
+
+	maxActivate := defaultSearchMaxActivate
+	if args.MaxActivate != nil {
+		if *args.MaxActivate <= 0 {
+			return tools.Errorf("max_activate must be a positive integer")
+		}
+		maxActivate = *args.MaxActivate
+	}
+
 	summaries := reg.Search(args.Query)
 	if mcpSummaries := r.searchMCPTools(reg, args.Query); len(mcpSummaries) > 0 {
 		summaries = append(summaries, mcpSummaries...)
+		tools.RankToolSummaries(args.Query, summaries)
 	}
-	return ok(map[string]any{
-		"results": summaries,
-		"count":   len(summaries),
-	})
+
+	if !args.Activate {
+		return ok(map[string]any{
+			"results": summaries,
+			"count":   len(summaries),
+		})
+	}
+
+	if len(tools.TokenizeQuery(args.Query)) == 0 {
+		return tools.Errorf("cannot auto-activate with an empty query; provide a specific query or call %s directly", tools.ActivateToolName)
+	}
+
+	var inactiveTargets []string
+	for _, s := range summaries {
+		if s.Active {
+			continue
+		}
+		if s.Server != "" {
+			inactiveTargets = append(inactiveTargets, s.Server+":"+s.Name)
+		} else {
+			inactiveTargets = append(inactiveTargets, s.Name)
+		}
+	}
+	if len(inactiveTargets) > maxActivate {
+		return tools.Errorf("query %q matched %d inactive tools, exceeding max_activate cap of %d; narrow the query or call %s directly",
+			args.Query, len(inactiveTargets), maxActivate, tools.ActivateToolName)
+	}
+
+	var actRes tools.ActivationResult
+	var bindings []mcpBinding
+	if len(inactiveTargets) > 0 {
+		var err error
+		actRes, bindings, err = r.activateTargets(reg, inactiveTargets)
+		if err != nil {
+			return tools.Errorf("activation failed: %v", err)
+		}
+	}
+
+	// Refresh active state on returned summaries after activation.
+	activeSchemas := reg.ActiveSchemas()
+	activeSet := make(map[string]bool, len(activeSchemas))
+	for _, s := range activeSchemas {
+		activeSet[s.Name] = true
+	}
+	_, mcpCallActive := r.hasMCPCallTool(reg)
+	for i := range summaries {
+		if summaries[i].Server != "" {
+			summaries[i].Active = mcpCallActive
+		} else {
+			summaries[i].Active = activeSet[summaries[i].Name]
+		}
+	}
+
+	payload := map[string]any{
+		"results":       summaries,
+		"count":         len(summaries),
+		"activated":     nonNilSlice(actRes.Direct),
+		"prerequisites": nonNilSlice(actRes.Prerequisites),
+		"active_count":  len(activeSchemas),
+	}
+	if len(bindings) > 0 {
+		payload["mcp_bindings"] = bindings
+	}
+	return ok(payload)
 }
 
 func (r *Registry) activateTools(ctx context.Context, call tools.Call) tools.Result {
@@ -992,13 +1201,18 @@ func (r *Registry) activateTools(ctx context.Context, call tools.Call) tools.Res
 	if reg == nil {
 		return unavailable("tool activation", errors.New("tool registry not attached"))
 	}
-	activated, err := reg.Activate(args.Tools...)
+	actRes, bindings, err := r.activateTargets(reg, args.Tools)
 	if err != nil {
 		return tools.Errorf("activation failed: %v", err)
 	}
-	return ok(map[string]any{
-		"activated":    activated,
-		"active_count": len(reg.ActiveSchemas()),
-		"status":       "tools successfully loaded into active context",
-	})
+	payload := map[string]any{
+		"activated":     nonNilSlice(actRes.Direct),
+		"prerequisites": nonNilSlice(actRes.Prerequisites),
+		"active_count":  len(reg.ActiveSchemas()),
+		"status":        "tools successfully loaded into active context",
+	}
+	if len(bindings) > 0 {
+		payload["mcp_bindings"] = bindings
+	}
+	return ok(payload)
 }

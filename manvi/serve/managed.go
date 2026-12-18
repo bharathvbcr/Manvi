@@ -127,9 +127,43 @@ type ManagedRunner struct {
 	// forgeStatus reads cached Forge availability without blocking on SSH;
 	// defaults to ReadCachedForgeStatus when nil; guarded by mu.
 	forgeStatus func() ForgeStatus
-	// forgeRefresher keeps forge-route's local status cache warm in the
-	// background when Forge offload + pressure admission are enabled; guarded by mu.
+	// forgeRefresher keeps ~/.cache/forge-route/status.json warm in the
+	// background when MANVI_FORGE_OFFLOAD and MANVI_FORGE_PRESSURE_ADMIT are
+	// enabled; stopped in Close; guarded by mu.
 	forgeRefresher *ForgeStatusRefresher
+}
+
+// StartForgeStatusRefresher starts (or replaces) the runner's opt-in
+// background Forge status cache refresher. It is a no-op if the runner is
+// closed or if Forge pressure admission is not enabled.
+func (r *ManagedRunner) StartForgeStatusRefresher(cfg ForgeRefresherConfig) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return
+	}
+	prev := r.forgeRefresher
+	r.forgeRefresher = nil
+	r.mu.Unlock()
+	prev.Stop()
+
+	next := StartForgeStatusRefresher(cfg)
+	if next == nil {
+		return
+	}
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		next.Stop()
+		return
+	}
+	prev2 := r.forgeRefresher
+	r.forgeRefresher = next
+	r.mu.Unlock()
+	prev2.Stop()
 }
 
 // SetForgeStatusReader overrides how ManagedRunner reads cached Forge
@@ -3063,6 +3097,7 @@ func (r *ManagedRunner) Close() error {
 	r.closed = true
 	mg := r.memguard
 	refresher := r.forgeRefresher
+	r.forgeRefresher = nil
 	if r.reapStop != nil {
 		r.stopOnce.Do(func() { close(r.reapStop) })
 	}
@@ -3072,10 +3107,8 @@ func (r *ManagedRunner) Close() error {
 		j.cancel()
 	}
 	r.mu.Unlock()
+	refresher.Stop()
 	maviEntries := r.closeMaviSessions()
-	if refresher != nil {
-		refresher.Stop()
-	}
 	if mg != nil {
 		_ = mg.Close()
 	}

@@ -2,8 +2,12 @@ package harnessrun
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"slices"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -11,6 +15,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/llm/local"
 	"github.com/bharathvbcr/Manvi/manvi/llm/replay"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
@@ -233,5 +238,465 @@ func TestDefaultLocalConfigReadsSeedSamplingAndPenalties(t *testing.T) {
 	}
 	if _, err := DefaultLocalConfig(badCapReg); err == nil {
 		t.Fatal("expected max_output_tokens > context_window to be rejected")
+	}
+}
+
+type recordingInboxProvider struct {
+	*replay.Provider
+	requests            []llm.Request
+	prepareHistoryCalls atomic.Int64
+}
+
+func (p *recordingInboxProvider) ReplayableOn(fromModel, toModel string) bool {
+	return local.ReplayableOn(fromModel, toModel)
+}
+
+func (p *recordingInboxProvider) RequiresTextOnlyToolHistory(_ context.Context, _ string) bool {
+	p.prepareHistoryCalls.Add(1)
+	return false
+}
+
+func (p *recordingInboxProvider) Stream(ctx context.Context, req llm.Request) (llm.Stream, error) {
+	p.requests = append(p.requests, req)
+	return p.Provider.Stream(ctx, req)
+}
+
+func seedLargeToolResultHistory(t *testing.T, log *session.Log, toolResultBytes int) {
+	t.Helper()
+	if _, err := log.Append(session.UserMessage, session.MessageData{
+		Message: llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "initial task"}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := log.Append(session.AssistantMessage, session.MessageData{
+		Message: llm.Message{
+			Role: llm.RoleAssistant,
+			Content: []llm.ContentBlock{
+				llm.ToolCallBlock{ID: "call_old", Name: "inspect", Arguments: []byte(`{}`)},
+			},
+			Provenance: &llm.AssistantProvenance{Provider: "local", Model: "qwen3-local"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	line := "src/pkg/module.go:42: verbose diagnostic output line from tool execution\n"
+	repeats := (toolResultBytes / len(line)) + 1
+	if _, err := log.Append(session.ToolResult, session.ToolResultData{
+		ToolCallID: "call_old",
+		Text:       strings.Repeat(line, repeats),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Add 3 assistant/user exchanges (6 messages) so call_old sits outside ProtectedTail.
+	for i := 0; i < 3; i++ {
+		if _, err := log.Append(session.AssistantMessage, session.MessageData{
+			Message: llm.Message{
+				Role:    llm.RoleAssistant,
+				Content: []llm.ContentBlock{llm.TextBlock{Text: fmt.Sprintf("step note %d", i)}},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := log.Append(session.UserMessage, session.MessageData{
+			Message: llm.Message{
+				Role:    llm.RoleUser,
+				Content: []llm.ContentBlock{llm.TextBlock{Text: fmt.Sprintf("follow-up %d", i)}},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func countEventsByType(log *session.Log, typ session.Type) int {
+	n := 0
+	for _, ev := range log.Events() {
+		if ev.Type == typ {
+			n++
+		}
+	}
+	return n
+}
+
+func TestNewTurnLoopDrainsInboxBeforeCompaction(t *testing.T) {
+	log := session.NewLog()
+	// ~8 KB tool result keeps pre-inbox history under the ~2928-token threshold
+	// (6000 window - 1024 output - 2048 template overhead).
+	seedLargeToolResultHistory(t, log, 8000)
+
+	provider := &recordingInboxProvider{
+		Provider: replay.New(replay.Fixture{
+			Provider: "local",
+			Capabilities: []llm.Capability{{
+				Provider:        "local",
+				Model:           "qwen3-local",
+				ContextWindow:   6000,
+				MaxOutputTokens: 1024,
+				SupportsTools:   true,
+			}},
+			Turns: []replay.Turn{{
+				Message:    llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock{Text: "acknowledged"}}},
+				StopReason: llm.StopEndTurn,
+				Usage:      llm.Usage{InputTokens: 1200, OutputTokens: 20},
+			}},
+		}),
+	}
+	models := llm.NewRegistry()
+	if err := models.Register(provider); err != nil {
+		t.Fatal(err)
+	}
+
+	inbox := make(chan string, 2)
+	// ~2000 estimated tokens of parent steering pushes combined history (~3600)
+	// over the ~2928-token threshold while pre-inbox history (~1600) stays under.
+	parentSteering := strings.TrimSpace("focus on the parser fix: " + strings.Repeat("constraint detail for child sub-agent steering. ", 260))
+	inbox <- parentSteering
+
+	pipe := tools.NewRegistry(bus.New())
+	loop, err := NewTurnLoop(TurnFace{
+		MaxSteps:  4,
+		MaxTokens: 1024,
+	}, TurnDeps{
+		Provider:        provider,
+		Models:          models,
+		Model:           "qwen3-local",
+		SystemPrompt:    "you are a sub-agent",
+		AssertInvariant: true,
+		Log:             log,
+		Tools:           pipe,
+		Inbox:           inbox,
+	})
+	if err != nil {
+		t.Fatalf("NewTurnLoop: %v", err)
+	}
+
+	out, err := loop.Run(context.Background(), llm.Message{
+		Role:    llm.RoleUser,
+		Content: []llm.ContentBlock{llm.TextBlock{Text: "continue"}},
+	})
+	if err != nil {
+		t.Fatalf("loop.Run: %v", err)
+	}
+	if out.Steps != 1 {
+		t.Fatalf("out.Steps = %d, want 1", out.Steps)
+	}
+	if got := countEventsByType(log, session.ToolResultCompacted); got == 0 {
+		t.Fatalf("ToolResultCompacted events = 0, want >= 1 when inbox pushes history over budget")
+	}
+	if len(provider.requests) != 1 {
+		t.Fatalf("sent requests = %d, want 1", len(provider.requests))
+	}
+
+	// Verify the sent wire request contains both the parent message and the
+	// compacted older tool result (shorter than the original 8000 bytes).
+	var sawParent, sawCompactedToolResult bool
+	for _, msg := range provider.requests[0].Messages {
+		for _, block := range msg.Content {
+			switch b := block.(type) {
+			case llm.TextBlock:
+				if strings.Contains(b.Text, "[Message from parent agent]: "+parentSteering) {
+					sawParent = true
+				}
+			case llm.ToolResultBlock:
+				if b.ToolCallID == "call_old" {
+					var totalLen int
+					for _, inner := range b.Content {
+						if tb, ok := inner.(llm.TextBlock); ok {
+							totalLen += len(tb.Text)
+						}
+					}
+					if totalLen < 4000 {
+						sawCompactedToolResult = true
+					}
+				}
+			}
+		}
+	}
+	if !sawParent {
+		t.Error("wire request did not include drained parent steering message")
+	}
+	if !sawCompactedToolResult {
+		t.Error("wire request sent uncompacted older tool result instead of compacting before send")
+	}
+}
+
+func TestNewTurnLoopInboxDrainsFIFOAndPreparesOnce(t *testing.T) {
+	log := session.NewLog()
+	// One assistant message with Provenance lets ReplayableOn count exact
+	// prepareHistoryContext invocations on a non-compacting inbox step.
+	if _, err := log.Append(session.UserMessage, session.MessageData{
+		Message: llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "start"}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := log.Append(session.AssistantMessage, session.MessageData{
+		Message: llm.Message{
+			Role: llm.RoleAssistant,
+			Content: []llm.ContentBlock{
+				llm.ReasoningBlock{Text: "non-replayable local thought"},
+				llm.TextBlock{Text: "working"},
+			},
+			Provenance: &llm.AssistantProvenance{Provider: "local", Model: "qwen3-local"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	provider := &recordingInboxProvider{
+		Provider: replay.New(replay.Fixture{
+			Provider: "local",
+			Capabilities: []llm.Capability{{
+				Provider:        "local",
+				Model:           "qwen3-local",
+				ContextWindow:   32768,
+				MaxOutputTokens: 1024,
+				SupportsTools:   true,
+			}},
+			Turns: []replay.Turn{{
+				Message:    llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock{Text: "done"}}},
+				StopReason: llm.StopEndTurn,
+				Usage:      llm.Usage{InputTokens: 100, OutputTokens: 10},
+			}},
+		}),
+	}
+	models := llm.NewRegistry()
+	if err := models.Register(provider); err != nil {
+		t.Fatal(err)
+	}
+
+	inbox := make(chan string, 4)
+	inbox <- "   "
+	inbox <- "first steering note"
+	inbox <- "  second steering note  "
+	close(inbox)
+
+	pipe := tools.NewRegistry(bus.New())
+	loop, err := NewTurnLoop(TurnFace{
+		MaxSteps:  4,
+		MaxTokens: 1024,
+	}, TurnDeps{
+		Provider: provider,
+		Models:   models,
+		Model:    "qwen3-local",
+		Log:      log,
+		Tools:    pipe,
+		Inbox:    inbox,
+	})
+	if err != nil {
+		t.Fatalf("NewTurnLoop: %v", err)
+	}
+
+	if _, err := loop.Run(context.Background(), llm.Message{
+		Role:    llm.RoleUser,
+		Content: []llm.ContentBlock{llm.TextBlock{Text: "next"}},
+	}); err != nil {
+		t.Fatalf("loop.Run: %v", err)
+	}
+
+	// With AssertInvariant false, RequiresTextOnlyToolHistory is invoked once per
+	// prepareHistoryContext call; 1 confirms enterStep reused *pre.prepared.
+	if got := provider.prepareHistoryCalls.Load(); got != 1 {
+		t.Fatalf("prepareHistoryContext calls = %d, want 1 (reused pre.prepared)", got)
+	}
+
+	// Verify both parent messages landed in FIFO order and whitespace-only was skipped.
+	if len(provider.requests) != 1 {
+		t.Fatalf("sent requests = %d, want 1", len(provider.requests))
+	}
+	var wireTexts []string
+	for _, msg := range provider.requests[0].Messages {
+		for _, block := range msg.Content {
+			if tb, ok := block.(llm.TextBlock); ok {
+				if strings.HasPrefix(tb.Text, "[Message from parent agent]: ") {
+					wireTexts = append(wireTexts, tb.Text)
+				}
+			}
+			if block.Kind() == llm.KindReasoning {
+				t.Error("wire request leaked non-replayable reasoning block")
+			}
+		}
+	}
+	wantTexts := []string{
+		"[Message from parent agent]: first steering note",
+		"[Message from parent agent]: second steering note",
+	}
+	if !slices.Equal(wireTexts, wantTexts) {
+		t.Fatalf("drained parent messages = %q, want %q", wireTexts, wantTexts)
+	}
+}
+
+func TestNewTurnLoopEmptyInboxPreservesAttachBusOrder(t *testing.T) {
+	log := session.NewLog()
+	provider := &recordingInboxProvider{
+		Provider: replay.New(replay.Fixture{
+			Provider: "local",
+			Capabilities: []llm.Capability{{
+				Provider:        "local",
+				Model:           "qwen3-local",
+				ContextWindow:   32768,
+				MaxOutputTokens: 1024,
+				SupportsTools:   true,
+			}},
+			Turns: []replay.Turn{{
+				Message:    llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock{Text: "ok"}}},
+				StopReason: llm.StopEndTurn,
+				Usage:      llm.Usage{InputTokens: 20, OutputTokens: 5},
+			}},
+		}),
+	}
+	models := llm.NewRegistry()
+	if err := models.Register(provider); err != nil {
+		t.Fatal(err)
+	}
+
+	inbox := make(chan string, 1) // empty
+	var attachBusPreStepCount int
+	pipe := tools.NewRegistry(bus.New())
+	loop, err := NewTurnLoop(TurnFace{
+		MaxSteps:  4,
+		MaxTokens: 1024,
+		AttachBus: func(b *bus.Bus) error {
+			_, err := bus.OnWaterfall(b, func(e agent.PreStep, next bus.Next[agent.PreStep]) agent.PreStep {
+				attachBusPreStepCount++
+				return next(e)
+			})
+			return err
+		},
+	}, TurnDeps{
+		Provider: provider,
+		Models:   models,
+		Model:    "qwen3-local",
+		Log:      log,
+		Tools:    pipe,
+		Inbox:    inbox,
+	})
+	if err != nil {
+		t.Fatalf("NewTurnLoop: %v", err)
+	}
+	if _, err := loop.Run(context.Background(), llm.Message{
+		Role:    llm.RoleUser,
+		Content: []llm.ContentBlock{llm.TextBlock{Text: "hello"}},
+	}); err != nil {
+		t.Fatalf("loop.Run: %v", err)
+	}
+	if attachBusPreStepCount != 1 {
+		t.Fatalf("AttachBus PreStep count = %d, want 1", attachBusPreStepCount)
+	}
+}
+
+func TestNewTurnLoopFailureWithInboxReturnsError(t *testing.T) {
+	inbox := make(chan string, 1)
+	inbox <- "pending"
+
+	// Missing Model causes agent.NewLoop to fail after inbox attachment.
+	if _, err := NewTurnLoop(TurnFace{MaxSteps: 4}, TurnDeps{
+		Log:   session.NewLog(),
+		Tools: tools.NewRegistry(bus.New()),
+		Inbox: inbox,
+	}); err == nil {
+		t.Fatal("expected NewTurnLoop to fail when agent.NewLoop fails")
+	}
+
+	// Nil log with non-nil inbox must fail during inbox attachment.
+	if _, err := NewTurnLoop(TurnFace{MaxSteps: 4}, TurnDeps{
+		Tools: tools.NewRegistry(bus.New()),
+		Inbox: inbox,
+	}); err == nil {
+		t.Fatal("expected NewTurnLoop to fail when Inbox is set with nil Log")
+	}
+
+	// AttachBus failure after agent.NewLoop must also return error cleanly.
+	provider := replay.New(replay.Fixture{
+		Provider: "replay",
+		Capabilities: []llm.Capability{{
+			Provider:        "replay",
+			Model:           "m",
+			ContextWindow:   32768,
+			MaxOutputTokens: 1024,
+		}},
+	})
+	attachErr := errors.New("sensor failed")
+	if _, err := NewTurnLoop(TurnFace{
+		MaxSteps: 4,
+		AttachBus: func(*bus.Bus) error {
+			return attachErr
+		},
+	}, TurnDeps{
+		Provider: provider,
+		Model:    "m",
+		Log:      session.NewLog(),
+		Tools:    tools.NewRegistry(bus.New()),
+		Inbox:    inbox,
+	}); !errors.Is(err, attachErr) {
+		t.Fatalf("NewTurnLoop err = %v, want %v", err, attachErr)
+	}
+}
+
+type failingInboxLog struct {
+	appendErr error
+	deriveErr error
+}
+
+func (f failingInboxLog) Append(_ session.Type, _ any) (session.Event, error) {
+	if f.appendErr != nil {
+		return session.Event{}, f.appendErr
+	}
+	return session.Event{}, nil
+}
+
+func (f failingInboxLog) DeriveMessagesView() ([]llm.Message, error) {
+	if f.deriveErr != nil {
+		return nil, f.deriveErr
+	}
+	return nil, nil
+}
+
+func TestAttachInboxConsumerRejectsBeforeCompactionOnLogError(t *testing.T) {
+	cases := []struct {
+		name string
+		log  failingInboxLog
+		want error
+	}{
+		{name: "append error", log: failingInboxLog{appendErr: errors.New("append failed")}, want: errors.New("append failed")},
+		{name: "derive error", log: failingInboxLog{deriveErr: errors.New("derive failed")}, want: errors.New("derive failed")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			b := bus.New()
+			inbox := make(chan string, 1)
+			inbox <- "parent correction"
+
+			dispose, err := attachInboxConsumer(b, inbox, tc.log)
+			if err != nil {
+				t.Fatalf("attachInboxConsumer: %v", err)
+			}
+
+			compactionRan := false
+			if _, err := bus.OnWaterfall(b, func(e agent.PreStep, next bus.Next[agent.PreStep]) agent.PreStep {
+				compactionRan = true
+				return next(e)
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			res, err := bus.Waterfall(b, agent.PreStep{Ctx: context.Background(), Turn: 1, Step: 1})
+			if err != nil {
+				t.Fatalf("bus.Waterfall: %v", err)
+			}
+			if res.Reject == nil || res.Reject.Error() != tc.want.Error() {
+				t.Fatalf("PreStep.Reject = %v, want %q", res.Reject, tc.want.Error())
+			}
+			if compactionRan {
+				t.Fatal("downstream compaction listener ran after inbox listener rejected step")
+			}
+
+			// Verify dispose detaches the inbox listener without leaking.
+			if err := dispose(); err != nil {
+				t.Fatalf("dispose: %v", err)
+			}
+			if got := bus.Listeners[agent.PreStep](b); got != 1 {
+				t.Fatalf("remaining PreStep listeners after dispose = %d, want 1", got)
+			}
+		})
 	}
 }
