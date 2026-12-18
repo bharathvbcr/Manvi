@@ -1,0 +1,418 @@
+{
+  "schema_version": 2,
+  "updated_date": "2026-12-17",
+  "tools": [
+    {
+      "id": "manvi",
+      "name": "Manvi",
+      "category": "internal"
+    },
+    {
+      "id": "claude-code",
+      "name": "Claude Code",
+      "category": "competitor"
+    },
+    {
+      "id": "codex-cli",
+      "name": "Codex CLI",
+      "category": "competitor"
+    },
+    {
+      "id": "opencode",
+      "name": "OpenCode",
+      "category": "competitor"
+    },
+    {
+      "id": "aider",
+      "name": "Aider",
+      "category": "competitor"
+    },
+    {
+      "id": "pi",
+      "name": "Pi",
+      "category": "competitor"
+    }
+  ],
+  "dimensions": [
+    {
+      "id": "local_model_support",
+      "name": "Local model support"
+    },
+    {
+      "id": "tool_call_reliability",
+      "name": "Tool-call reliability"
+    },
+    {
+      "id": "policy_and_sandboxing",
+      "name": "Policy and sandboxing"
+    },
+    {
+      "id": "secret_containment",
+      "name": "Secret containment"
+    },
+    {
+      "id": "embeddability",
+      "name": "Embeddability"
+    },
+    {
+      "id": "multi_agent",
+      "name": "Multi-agent"
+    },
+    {
+      "id": "install_footprint",
+      "name": "Install footprint"
+    }
+  ],
+  "cells": [
+    {
+      "tool_id": "manvi",
+      "dimension_id": "local_model_support",
+      "status": "verified",
+      "summary": "Loopback discovery (Ollama, vLLM, LM Studio, llama.cpp, Jan), append-only KV prefix compaction, and wire-level Hermes/Qwen3 XML recovery",
+      "pinned_version": "d995ce9371fa",
+      "verified_date": "2026-12-17",
+      "source_type": "public_doc",
+      "source_ref": "docs/LOCAL_LLMS.md"
+    },
+    {
+      "tool_id": "manvi",
+      "dimension_id": "tool_call_reliability",
+      "status": "unverified"
+    },
+    {
+      "tool_id": "manvi",
+      "dimension_id": "policy_and_sandboxing",
+      "status": "verified",
+      "summary": "6-rung policy ladder, 5 explicit semantic outcomes (Passed, Blocked, Granted, Demoted, Degraded), and fail-closed write/command gates",
+      "pinned_version": "d995ce9371fa",
+      "verified_date": "2026-12-17",
+      "source_type": "public_doc",
+      "source_ref": "docs/POLICY_AND_SAFETY.md"
+    },
+    {
+      "tool_id": "manvi",
+      "dimension_id": "secret_containment",
+      "status": "verified",
+      "summary": "Hard rules block secrets/.git, dc-verify secret scan, and dc/redact scrubbing before LLM and PR egress",
+      "pinned_version": "d995ce9371fa",
+      "verified_date": "2026-12-17",
+      "source_type": "public_doc",
+      "source_ref": "docs/SECRET_CONTAINMENT_DESIGN.md"
+    },
+    {
+      "tool_id": "manvi",
+      "dimension_id": "embeddability",
+      "status": "verified",
+      "summary": "manvi serve zero-cgo NDJSON stdio host plane for IDEs, editors, and desktop hosts",
+      "pinned_version": "d995ce9371fa",
+      "verified_date": "2026-12-17",
+      "source_type": "public_doc",
+      "source_ref": "docs/SERVE_HOST_PLANE.md"
+    },
+    {
+      "tool_id": "manvi",
+      "dimension_id": "multi_agent",
+      "status": "verified",
+      "summary": "SQLite ACID task leases (partial unique index on active leases) with bounded TTLs and clean cancellation",
+      "pinned_version": "d995ce9371fa",
+      "verified_date": "2026-12-17",
+      "source_type": "public_doc",
+      "source_ref": "docs/AGENT_AND_TURN_LIFECYCLE.md"
+    },
+    {
+      "tool_id": "manvi",
+      "dimension_id": "install_footprint",
+      "status": "verified",
+      "summary": "Single Go binary with optional DevCouncil Rust components resolved over stdio",
+      "pinned_version": "d995ce9371fa",
+      "verified_date": "2026-12-17",
+      "source_type": "public_doc",
+      "source_ref": "docs/COMPONENTS_AND_HARNESS.md"
+    },
+    {
+      "tool_id": "claude-code",
+      "dimension_id": "local_model_support",
+      "status": "verified",
+      "summary": "Cloud-first for Anthropic Claude API (direct, Bedrock, Vertex); no native local Ollama/vLLM discovery",
+      "pinned_version": "claude-code docs",
+      "verified_date": "2026-12-17",
+      "source_type": "public_doc",
+      "source_ref": "https://docs.anthropic.com/en/docs/claude-code/overview"
+    },
+    {
+      "tool_id": "claude-code",
+      "dimension_id": "tool_call_reliability",
+      "status": "unverified"
+    },
+    {
+      "tool_id": "claude-code",
+      "dimension_id": "policy_and_sandboxing",
+      "status": "verified",
+      "summary": "Interactive permission prompts, allow/deny tool rules, and OS-level sandboxing options",
+      "pinned_version": "claude-code docs",
+      "verified_date": "2026-12-17",
+      "source_type": "public_doc",
+      "source_ref": "https://docs.anthropic.com/en/docs/claude-code/security"
+    },
+    {
+      "tool_id": "claude-code",
+      "dimension_id": "secret_containment",
+      "status": "unverified"
+    },
+    {
+      "tool_id": "claude-code",
+      "dimension_id": "embeddability",
+      "status": "verified",
+      "summary": "Headless CLI mode (-p) and TypeScript/Python Agent SDK for programmatic embedding",
+      "pinned_version": "claude-code docs",
+      "verified_date": "2026-12-17",
+      "source_type": "public_doc",
+      "source_ref": "https://docs.anthropic.com/en/docs/claude-code/sdk"
+    },
+    {
+      "tool_id": "claude-code",
+      "dimension_id": "multi_agent",
+      "status": "verified",
+      "summary": "Supports delegated subagents within a session",
+      "pinned_version": "claude-code docs",
+      "verified_date": "2026-12-17",
+      "source_type": "public_doc",
+      "source_ref": "https://docs.anthropic.com/en/docs/claude-code/sub-agents"
+    },
+    {
+      "tool_id": "claude-code",
+      "dimension_id": "install_footprint",
+      "status": "verified",
+      "summary": "Native installer binary or Node.js npm package (@anthropic-ai/claude-code)",
+      "pinned_version": "claude-code docs",
+      "verified_date": "2026-12-17",
+      "source_type": "public_doc",
+      "source_ref": "https://docs.anthropic.com/en/docs/claude-code/setup"
+    },
+    {
+      "tool_id": "codex-cli",
+      "dimension_id": "local_model_support",
+      "status": "verified",
+      "summary": "Supports OpenAI API and configurable OpenAI-compatible local providers (e.g., Ollama/OSS models)",
+      "pinned_version": "openai/codex docs",
+      "verified_date": "2026-12-17",
+      "source_type": "public_doc",
+      "source_ref": "https://github.com/openai/codex"
+    },
+    {
+      "tool_id": "codex-cli",
+      "dimension_id": "tool_call_reliability",
+      "status": "unverified"
+    },
+    {
+      "tool_id": "codex-cli",
+      "dimension_id": "policy_and_sandboxing",
+      "status": "verified",
+      "summary": "OS-level sandboxing (macOS Seatbelt, Linux Landlock/seccomp) with approval modes",
+      "pinned_version": "openai/codex docs",
+      "verified_date": "2026-12-17",
+      "source_type": "public_doc",
+      "source_ref": "https://github.com/openai/codex"
+    },
+    {
+      "tool_id": "codex-cli",
+      "dimension_id": "secret_containment",
+      "status": "unverified"
+    },
+    {
+      "tool_id": "codex-cli",
+      "dimension_id": "embeddability",
+      "status": "verified",
+      "summary": "Non-interactive exec mode and JSON event streaming for automation and host integration",
+      "pinned_version": "openai/codex docs",
+      "verified_date": "2026-12-17",
+      "source_type": "public_doc",
+      "source_ref": "https://github.com/openai/codex"
+    },
+    {
+      "tool_id": "codex-cli",
+      "dimension_id": "multi_agent",
+      "status": "unverified"
+    },
+    {
+      "tool_id": "codex-cli",
+      "dimension_id": "install_footprint",
+      "status": "verified",
+      "summary": "Native Rust CLI binary distributed via npm (@openai/codex), Homebrew, and GitHub releases",
+      "pinned_version": "openai/codex docs",
+      "verified_date": "2026-12-17",
+      "source_type": "public_doc",
+      "source_ref": "https://github.com/openai/codex"
+    },
+    {
+      "tool_id": "opencode",
+      "dimension_id": "local_model_support",
+      "status": "verified",
+      "summary": "Multi-provider support including OpenAI-compatible local endpoints (Ollama, LM Studio, llama.cpp)",
+      "pinned_version": "opencode docs",
+      "verified_date": "2026-12-17",
+      "source_type": "public_doc",
+      "source_ref": "https://opencode.ai/docs/providers"
+    },
+    {
+      "tool_id": "opencode",
+      "dimension_id": "tool_call_reliability",
+      "status": "unverified"
+    },
+    {
+      "tool_id": "opencode",
+      "dimension_id": "policy_and_sandboxing",
+      "status": "verified",
+      "summary": "Per-tool permission rules (allow, ask, deny) configured per project or agent",
+      "pinned_version": "opencode docs",
+      "verified_date": "2026-12-17",
+      "source_type": "public_doc",
+      "source_ref": "https://opencode.ai/docs/permissions"
+    },
+    {
+      "tool_id": "opencode",
+      "dimension_id": "secret_containment",
+      "status": "unverified"
+    },
+    {
+      "tool_id": "opencode",
+      "dimension_id": "embeddability",
+      "status": "verified",
+      "summary": "Client/server architecture exposing a local HTTP/SSE API and SDK for external hosts",
+      "pinned_version": "opencode docs",
+      "verified_date": "2026-12-17",
+      "source_type": "public_doc",
+      "source_ref": "https://opencode.ai/docs/server"
+    },
+    {
+      "tool_id": "opencode",
+      "dimension_id": "multi_agent",
+      "status": "verified",
+      "summary": "Configurable primary agents and invokable subagents",
+      "pinned_version": "opencode docs",
+      "verified_date": "2026-12-17",
+      "source_type": "public_doc",
+      "source_ref": "https://opencode.ai/docs/agents"
+    },
+    {
+      "tool_id": "opencode",
+      "dimension_id": "install_footprint",
+      "status": "verified",
+      "summary": "Standalone CLI binary installed via curl script, Homebrew, or npm/bun",
+      "pinned_version": "opencode docs",
+      "verified_date": "2026-12-17",
+      "source_type": "public_doc",
+      "source_ref": "https://opencode.ai/docs"
+    },
+    {
+      "tool_id": "aider",
+      "dimension_id": "local_model_support",
+      "status": "verified",
+      "summary": "Supports local models via LiteLLM (Ollama and OpenAI-compatible servers)",
+      "pinned_version": "aider docs",
+      "verified_date": "2026-12-17",
+      "source_type": "public_doc",
+      "source_ref": "https://aider.chat/docs/llms/ollama.html"
+    },
+    {
+      "tool_id": "aider",
+      "dimension_id": "tool_call_reliability",
+      "status": "unverified"
+    },
+    {
+      "tool_id": "aider",
+      "dimension_id": "policy_and_sandboxing",
+      "status": "verified",
+      "summary": "Interactive shell command confirmation and git-backed auto-commits; no built-in OS sandbox",
+      "pinned_version": "aider docs",
+      "verified_date": "2026-12-17",
+      "source_type": "public_doc",
+      "source_ref": "https://aider.chat/docs/usage/commands.html"
+    },
+    {
+      "tool_id": "aider",
+      "dimension_id": "secret_containment",
+      "status": "unverified"
+    },
+    {
+      "tool_id": "aider",
+      "dimension_id": "embeddability",
+      "status": "verified",
+      "summary": "Non-interactive CLI flags (--message, --yes) and Python scripting interface",
+      "pinned_version": "aider docs",
+      "verified_date": "2026-12-17",
+      "source_type": "public_doc",
+      "source_ref": "https://aider.chat/docs/scripting.html"
+    },
+    {
+      "tool_id": "aider",
+      "dimension_id": "multi_agent",
+      "status": "unverified"
+    },
+    {
+      "tool_id": "aider",
+      "dimension_id": "install_footprint",
+      "status": "verified",
+      "summary": "Python package (aider-chat) installed via uv, pipx, or pip",
+      "pinned_version": "aider docs",
+      "verified_date": "2026-12-17",
+      "source_type": "public_doc",
+      "source_ref": "https://aider.chat/docs/install.html"
+    },
+    {
+      "tool_id": "pi",
+      "dimension_id": "local_model_support",
+      "status": "verified",
+      "summary": "Multi-provider LLM layer supporting OpenAI-compatible local endpoints (Ollama, vLLM, LM Studio)",
+      "pinned_version": "badlogic/pi-mono docs",
+      "verified_date": "2026-12-17",
+      "source_type": "public_doc",
+      "source_ref": "https://github.com/badlogic/pi-mono"
+    },
+    {
+      "tool_id": "pi",
+      "dimension_id": "tool_call_reliability",
+      "status": "unverified"
+    },
+    {
+      "tool_id": "pi",
+      "dimension_id": "policy_and_sandboxing",
+      "status": "verified",
+      "summary": "Minimalist direct-tool CLI loop with extensible TypeScript hooks/extensions; no built-in OS sandbox",
+      "pinned_version": "badlogic/pi-mono docs",
+      "verified_date": "2026-12-17",
+      "source_type": "public_doc",
+      "source_ref": "https://github.com/badlogic/pi-mono"
+    },
+    {
+      "tool_id": "pi",
+      "dimension_id": "secret_containment",
+      "status": "unverified"
+    },
+    {
+      "tool_id": "pi",
+      "dimension_id": "embeddability",
+      "status": "verified",
+      "summary": "TypeScript SDK, RPC/JSON mode, and extension API for embedding in custom hosts",
+      "pinned_version": "badlogic/pi-mono docs",
+      "verified_date": "2026-12-17",
+      "source_type": "public_doc",
+      "source_ref": "https://github.com/badlogic/pi-mono"
+    },
+    {
+      "tool_id": "pi",
+      "dimension_id": "multi_agent",
+      "status": "unverified"
+    },
+    {
+      "tool_id": "pi",
+      "dimension_id": "install_footprint",
+      "status": "verified",
+      "summary": "Node.js/TypeScript CLI package (@mariozechner/pi-coding-agent) installed via npm",
+      "pinned_version": "badlogic/pi-mono docs",
+      "verified_date": "2026-12-17",
+      "source_type": "public_doc",
+      "source_ref": "https://github.com/badlogic/pi-mono"
+    }
+  ]
+}

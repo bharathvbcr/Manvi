@@ -1505,6 +1505,15 @@ else
   notcovered 'node not on PATH — benchmark documentation drift was not checked'
 fi
 
+step "Docs — harness parity matrix matches docs/parity/harness.json"
+if have node; then
+  node --test scripts/check-parity-matrix.test.mjs || fail "harness parity matrix unit tests failed"
+  npm run check:parity-matrix || fail "docs/parity/harness.json or docs/parity/harness.md failed validation — run npm run gen:parity-matrix"
+  printf '    covered: docs/parity/harness.json passes schema and citation checks and matches docs/parity/harness.md\n'
+else
+  notcovered 'node not on PATH — harness parity matrix was not checked'
+fi
+
 step "Docs — research ledger and experimental flag contract"
 if have node; then
   node --test scripts/check-research-ledger.test.mjs || fail "research ledger contract unit tests failed"
