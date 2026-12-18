@@ -261,11 +261,11 @@ func (l *Log) assumeTrimmedThrough(droppedTurns int) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.wire.dropped = droppedTurns
-	if l.wire.through != 0 || len(l.events) == 0 {
+	if l.wire.through != 0 || len(l.entries) == 0 {
 		return
 	}
-	if droppedTurns > 0 || l.events[0].Seq > 1 {
-		l.wire.through = l.events[len(l.events)-1].Seq
+	if droppedTurns > 0 || l.entries[0].seq > 1 {
+		l.wire.through = l.entries[len(l.entries)-1].seq
 		l.proj.valid = false
 	}
 }
