@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 )
@@ -476,13 +477,66 @@ func TestAdvBThroughSurvivesSavesThatTrimNothing(t *testing.T) {
 
 func readFileOf(t *testing.T, s *Store, id string) ([]byte, error) {
 	t.Helper()
-	_, path, raw, err := func() (int, string, []byte, error) {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		return s.readCurrent(id)
-	}()
-	_ = path
-	return raw, err
+	db, err := s.openDB(false)
+	if err != nil {
+		return nil, err
+	}
+	if db == nil {
+		return nil, &NotFoundError{Ref: id}
+	}
+	var (
+		createdStr   string
+		updatedStr   string
+		turns        int
+		trimmedTurns int
+		oversizeInt  int
+	)
+	if err := db.QueryRow(`SELECT created_at, updated_at, turns, trimmed_turns, oversize FROM sessions WHERE id = ?`, id).
+		Scan(&createdStr, &updatedStr, &turns, &trimmedTurns, &oversizeInt); err != nil {
+		return nil, err
+	}
+	rows, err := db.Query(`SELECT seq, type, at, turn, step, data FROM events WHERE session_id = ? ORDER BY seq ASC`, id)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var evs []Event
+	for rows.Next() {
+		var (
+			seq   int
+			typ   string
+			atStr string
+			turn  int
+			step  int
+			data  []byte
+		)
+		if err := rows.Scan(&seq, &typ, &atStr, &turn, &step, &data); err != nil {
+			return nil, err
+		}
+		at, _ := time.Parse(time.RFC3339Nano, atStr)
+		var raw json.RawMessage
+		if len(data) > 0 {
+			raw = append(json.RawMessage(nil), data...)
+		}
+		evs = append(evs, Event{Seq: seq, Type: Type(typ), At: at, Turn: turn, Step: step, Data: raw})
+	}
+	rawEvents, err := json.Marshal(evs)
+	if err != nil {
+		return nil, err
+	}
+	createdAt, _ := time.Parse(time.RFC3339Nano, createdStr)
+	updatedAt, _ := time.Parse(time.RFC3339Nano, updatedStr)
+	return json.Marshal(header{
+		Version:      FormatVersion,
+		ID:           id,
+		CreatedAt:    createdAt,
+		UpdatedAt:    updatedAt,
+		Turns:        turns,
+		TrimmedTurns: trimmedTurns,
+		Oversize:     oversizeInt != 0,
+		Checksum:     digest(rawEvents),
+		Events:       rawEvents,
+	})
 }
 
 // A frame-less log whose trim drops only the leading group (the events ahead of

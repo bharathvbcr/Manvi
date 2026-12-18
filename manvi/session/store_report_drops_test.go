@@ -1,31 +1,17 @@
 package session
 
 import (
-	"encoding/json"
-	"os"
 	"testing"
 )
 
-// dropCreatedAt removes created_at from the current generation's header. The
-// checksum covers the events only, so the file still loads.
+// dropCreatedAt clears created_at in the SQLite sessions table for id.
 func dropCreatedAt(t *testing.T, s *Store, id string) {
 	t.Helper()
-	s.mu.Lock()
-	_, path, raw, err := s.readCurrent(id)
-	s.mu.Unlock()
+	db, err := s.openDB(false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var doc map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		t.Fatal(err)
-	}
-	delete(doc, "created_at")
-	out, err := json.Marshal(doc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, append(out, '\n'), 0o600); err != nil {
+	if _, err := db.Exec(`UPDATE sessions SET created_at = '' WHERE id = ?`, id); err != nil {
 		t.Fatal(err)
 	}
 }

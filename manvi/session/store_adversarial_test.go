@@ -129,7 +129,7 @@ func TestAdvSaveLoadRoundTripAgreesWithTheBudget(t *testing.T) {
 			if err != nil {
 				t.Fatalf("iter %d budget %d: save: %v", iter, budget, err)
 			}
-			raw, err := readBounded(report.Path)
+			raw, err := readFileOf(t, store, id)
 			if err != nil {
 				t.Fatal(err)
 			}
