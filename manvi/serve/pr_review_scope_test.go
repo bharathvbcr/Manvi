@@ -158,7 +158,7 @@ func TestPRBlastFromAnotherStartIsNotUsed(t *testing.T) {
 	run := func(since string) PRDevMapImpact {
 		dm := &fakeBlastDevmap{data: blastFixture{root: root, since: since, head: head2, complete: true, seeds: []blastSym{{"b.go", "B", 0}}}.json(t)}
 		mod := &PRReviewModule{Deps: PRReviewDeps{Devmap: func(string) DevmapClient { return dm }}}
-		return mod.devmapImpactRunner(root, head2)(t.Context(), base).report
+		return mod.devmapImpactRunner(root, head2, false)(t.Context(), base).report
 	}
 	if r := run(head1); r.Status != PRDevMapImpactSkipped {
 		t.Fatalf("a blast from head1 answering a question from base: status %s, want skipped", r.Status)
