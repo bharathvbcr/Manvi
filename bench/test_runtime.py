@@ -32,6 +32,20 @@ check("finished pass is not starved",
       not is_starved_episode({"steps": 12, "output_tokens": 4000,
                               "stop_reason": "finished", "passed": True}))
 check("empty not starved", not is_starved_episode({}))
+check("wall_timeout with null output_tokens/steps is NOT starved",
+      not is_starved_episode({"steps": None, "output_tokens": None,
+                              "stop_reason": "wall_timeout"}))
+check("wall_timeout omitting output_tokens/steps is NOT starved",
+      not is_starved_episode({"stop_reason": "wall_timeout"}))
+check("wall_timeout with null output_tokens and steps=1 is NOT starved",
+      not is_starved_episode({"steps": 1, "output_tokens": None,
+                              "stop_reason": "wall_timeout"}))
+check("wall_timeout with output_tokens=0 and null steps is NOT starved",
+      not is_starved_episode({"steps": None, "output_tokens": 0,
+                              "stop_reason": "wall_timeout"}))
+check("wall_timeout with bool output_tokens=False is NOT starved",
+      not is_starved_episode({"steps": 1, "output_tokens": False,
+                              "stop_reason": "wall_timeout"}))
 
 # The split: only a timeout leaves the denominator; every other first-turn
 # death is a real result that must be scored, but is still worth re-running.
@@ -237,7 +251,7 @@ from mh.runtime import (CellError, extension_guard, extension_reps,
 from run import seed_for_repeat
 
 ENV = {"node": "testhost", "gpu": None, "platform": "test/arm64",
-       "ollama_version": None}
+       "ollama_version": "0.6.1"}
 PROTO_A = protocol_block(max_steps=0, max_wall=1800, share_gpu=False,
                          num_ctx=32768, num_predict=4096, temperature=0.6,
                          think=True, env=ENV)
@@ -732,11 +746,14 @@ with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "run.py")) as
 _stamped = set(re.findall(r'protocol\["(\w+)"\]\s*=', _run_src))
 for _stamp_model in ("qwen3.8:27b", "gemini-2.5-pro"):
     _stamped |= set(protocol_block(1, 1, False, 1, 1, 0.0, False,
-                                   env=serving_env(model=_stamp_model)))
+                                   env=serving_env(model=_stamp_model),
+                                   validate=False))
 check("the stamp scan found the keys run.py writes",
       {"max_steps", "shell_env", "env_node", "env_client_node"} <= _stamped,
       str(sorted(_stamped)))
 for _k in sorted(_stamped):
+    if _k == "protocol_schema_version":
+        continue
     _homes = [n for n, s in (("PROTOCOL_KEYS", PROTOCOL_KEYS),
                              ("PROVENANCE_KEYS", PROVENANCE_KEYS)) if _k in s]
     check(f"stamped key {_k} is in exactly one of PROTOCOL_KEYS / PROVENANCE_KEYS",
@@ -1049,6 +1066,7 @@ runner.ensure_sole_tenant = (lambda model, evict=True, share_gpu=False,
                              results_root=None, pid=None, runtime="ollama",
                              base_url=None:
                              EVICTED.append(model) or [])
+runner.resolve_local_endpoint = lambda *a, **k: ("ollama", _rt.HOST, "0.32.13")
 runner.protocol_block = lambda **kw: _rt.protocol_block(env=ENV, **kw)
 
 
@@ -1530,7 +1548,9 @@ with tempfile.TemporaryDirectory() as tmp:
           and leg_summ["tool_error_rate_per_call"] is None,
           str(leg_summ))
 
-    # 3. Frozen episode rows lacking infra_errors / prompt_tokens / tool_calls default to 0
+    # 3. Frozen episode rows lacking prompt_tokens / tool_calls / tool_errors
+    #    produce None totals and None derived rates (null-aware build_summary)
+    #    while infra_errors still defaults to 0.
     frozen_dir = os.path.join(tmp, "frozen_cell")
     os.makedirs(frozen_dir)
     _rt.write_episode(frozen_dir, "alpha", 0, {
@@ -1544,12 +1564,42 @@ with tempfile.TemporaryDirectory() as tmp:
                 "steps": 3, "wall_s": 5.0, "output_tokens": 80},
     })
     fr_summ = _rt.build_summary(frozen_dir, "m", {"name": "full"})
-    check("build_summary defaults missing frozen row metrics to 0 and None per-call rate",
-          (fr_summ["prompt_tokens"], fr_summ["tool_calls"],
-           fr_summ["tool_errors"], fr_summ["infra_errors"]) == (0, 0, 0, 0)
-          and fr_summ["tool_error_rate_per_episode"] == 0.0
+    check("build_summary returns None for absent row metrics and derived rates",
+          fr_summ["prompt_tokens"] is None
+          and fr_summ["tool_calls"] is None
+          and fr_summ["tool_errors"] is None
+          and fr_summ["infra_errors"] == 0
+          and fr_summ["wall_s"] == 5.0
+          and fr_summ["output_tokens"] == 80
+          and fr_summ["tool_error_rate_per_episode"] is None
           and fr_summ["tool_error_rate_per_call"] is None,
           str(fr_summ))
+
+    # 4. Write-time protocol validation rejects invalid versioned stamps before disk writes.
+    val_dir = os.path.join(tmp, "val_cell")
+    os.makedirs(val_dir)
+    bad_ver_proto = dict(PROTO_A, provider_credentials_forwarded=None)
+    ep_rejected = False
+    try:
+        _rt.write_episode(val_dir, "alpha", 0, {
+            "model": "m", "config": {"name": "full"}, "protocol": bad_ver_proto,
+            "run": {"seed_base": 0, "repeat": 1, "rep_offset": 0},
+            "row": {"task": "alpha", "rep": 0, "seed": 0, "passed": True,
+                    "steps": 1, "wall_s": 1.0, "prompt_tokens": 10,
+                    "output_tokens": 5, "tool_calls": 1, "tool_errors": 0},
+        })
+    except ValueError:
+        ep_rejected = True
+    check("write_episode rejects versioned stamp with non-bool BOOL_PROTOCOL_KEYS before writing",
+          ep_rejected and not os.path.exists(os.path.join(val_dir, "alpha.rep0.json")))
+
+    sum_rejected = False
+    try:
+        _rt.write_summary(val_dir, "m", {"name": "full"}, protocol=bad_ver_proto)
+    except ValueError:
+        sum_rejected = True
+    check("write_summary rejects versioned stamp with non-bool BOOL_PROTOCOL_KEYS before writing",
+          sum_rejected and not os.path.exists(os.path.join(val_dir, "summary.json")))
 
 
 print("local runtime support: vLLM, LM Studio, discovery, ambiguity, and protocol isolation")
@@ -1584,12 +1634,20 @@ def _start_mock_server(routes):
 
 vllm_srv, vllm_root = _start_mock_server({
     "/v1/models": {"object": "list", "data": [{"id": "qwen-vllm", "max_model_len": 32768}]},
+    "/version": {"version": "0.8.2"},
 })
 lms_srv, lms_root = _start_mock_server({
     "/v1/models": {"object": "list", "data": [{"id": "qwen-lms"}]},
     "/api/v1/models": {"models": [
         {"key": "qwen-lms", "state": "loaded"},
         {"key": "unloaded-lms", "state": "not-loaded"},
+    ]},
+})
+lms_contended_srv, lms_contended_root = _start_mock_server({
+    "/v1/models": {"object": "list", "data": [{"id": "qwen-lms"}, {"id": "peer-lms"}]},
+    "/api/v1/models": {"models": [
+        {"key": "qwen-lms", "state": "loaded"},
+        {"key": "peer-lms", "state": "loaded"},
     ]},
 })
 ollama_srv, ollama_root = _start_mock_server({
@@ -1655,6 +1713,20 @@ try:
                 check("ensure_sole_tenant fails when LM Studio model is not loaded",
                       "unloaded-lms" in str(e), str(e))
 
+            # Contended LM Studio fails when share_gpu=False, allows 1 peer when share_gpu=True
+            try:
+                _rt.ensure_sole_tenant("qwen-lms", runtime="lm-studio",
+                                       base_url=lms_contended_root + "/v1",
+                                       share_gpu=False, results_root=lease_tmp)
+                check("ensure_sole_tenant refuses contended LM Studio without share_gpu", False)
+            except RuntimeError as e:
+                check("ensure_sole_tenant refuses contended LM Studio without share_gpu",
+                      "peer-lms" in str(e) and "--share-gpu" in str(e), str(e))
+            check("ensure_sole_tenant allows 1 LM Studio peer with share_gpu=True",
+                  _rt.ensure_sole_tenant("qwen-lms", runtime="lm-studio",
+                                         base_url=lms_contended_root + "/v1",
+                                         share_gpu=True, results_root=lease_tmp) == [])
+
             # Unreachable/404 server fails fast
             try:
                 _rt.ensure_sole_tenant("qwen-vllm", runtime="vllm",
@@ -1680,17 +1752,64 @@ try:
     finally:
         _rt.unload_all = _real_unload
 
-    # resolve_local_endpoint auto-discovery and ambiguity reporting
-    rt_single, url_single, _ = _rt.resolve_local_endpoint(
+    # resolve_local_endpoint auto-discovery, version probing, and ambiguity reporting
+    rt_single, url_single, ver_single = _rt.resolve_local_endpoint(
         endpoints=[vllm_url, notfound_root + "/v1"])
-    check("resolve_local_endpoint auto-discovers single active vLLM server",
-          rt_single == "vllm" and url_single == vllm_url,
-          f"{rt_single} {url_single}")
+    check("resolve_local_endpoint auto-discovers single active vLLM server and version",
+          rt_single == "vllm" and url_single == vllm_url and ver_single == "0.8.2",
+          f"{rt_single} {url_single} {ver_single}")
 
-    rt_lms, url_lms, _ = _rt.resolve_local_endpoint(endpoints=[lms_url])
+    rt_ol, url_ol, ver_ol = _rt.resolve_local_endpoint(endpoints=[ollama_url])
+    check("resolve_local_endpoint auto-discovers single active Ollama server and version",
+          rt_ol == "ollama" and url_ol == ollama_root and ver_ol == "0.6.4",
+          f"{rt_ol} {url_ol} {ver_ol}")
+
+    rt_lms, url_lms, ver_lms = _rt.resolve_local_endpoint(endpoints=[lms_url])
     check("resolve_local_endpoint auto-discovers single active LM Studio server",
-          rt_lms == "lm-studio" and url_lms == lms_url,
-          f"{rt_lms} {url_lms}")
+          rt_lms == "lm-studio" and url_lms == lms_url and ver_lms is None,
+          f"{rt_lms} {url_lms} {ver_lms}")
+
+    # Fail-closed version attestation (require_local_server_version)
+    try:
+        _rt.require_local_server_version("lm-studio", lms_url, probed_version=None)
+        check("require_local_server_version fails closed without version or opt-out", False)
+    except RuntimeError as e:
+        msg = str(e)
+        check("require_local_server_version fails closed naming both flags",
+              "--local-server-version" in msg and "--allow-unversioned-server" in msg, msg)
+    check("require_local_server_version accepts --local-server-version override",
+          _rt.require_local_server_version("lm-studio", lms_url, override_version="0.4.2") == "0.4.2")
+    check("require_local_server_version stamps unversioned on opt-out",
+          _rt.require_local_server_version("lm-studio", lms_url, allow_unversioned=True) == "unversioned")
+    check("require_local_server_version accepts probed vLLM version without flags",
+          _rt.require_local_server_version("vllm", vllm_url, probed_version=ver_single) == "0.8.2")
+    try:
+        _rt.require_local_server_version("vllm", vllm_url, probed_version="0.8.2",
+                                         override_version="0.9.0")
+        check("require_local_server_version refuses a flag that contradicts the reported version", False)
+    except RuntimeError as e:
+        check("require_local_server_version refuses a flag that contradicts the reported version",
+              "--local-server-version" in str(e) and "0.9.0" in str(e) and "0.8.2" in str(e), str(e))
+    check("require_local_server_version accepts a flag equal to the reported version",
+          _rt.require_local_server_version("vllm", vllm_url, probed_version="0.8.2",
+                                           override_version="0.8.2") == "0.8.2")
+
+    # run.py CLI refuses unversioned LM Studio server before running episodes
+    import subprocess as _sp_ver
+    _run_unv = _sp_ver.run(
+        [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "run.py"),
+         "--model", "qwen-lms", "--base-url", lms_url,
+         "--runtime", "lm-studio", "--tasks", "binsearch"],
+        capture_output=True, text=True, timeout=120,
+        env=dict(os.environ, MH_RESULTS=tempfile.mkdtemp(prefix="mh-unver-"),
+                 MH_UNCONTAINED_SHELL="1"),
+    )
+    _unv_out = _run_unv.stdout + _run_unv.stderr
+    check("run.py fails closed on unversioned LM Studio server naming both flags",
+          _run_unv.returncode != 0
+          and "--local-server-version" in _unv_out
+          and "--allow-unversioned-server" in _unv_out,
+          _unv_out[-400:])
 
     try:
         _rt.resolve_local_endpoint(model="qwen-vllm",
@@ -1704,7 +1823,8 @@ try:
     # Protocol isolation across runtimes in compare.py / mh.pool
     p_vllm = _rt.protocol_block(0, 1800, False, 32768, 4096, 0.6, True,
                                 env=ENV, local_runtime="vllm",
-                                local_base_url=vllm_url)
+                                local_base_url=vllm_url,
+                                local_server_version="0.8.2")
     p_ollama = _rt.protocol_block(0, 1800, False, 32768, 4096, 0.6, True,
                                   env=ENV, local_runtime="ollama",
                                   local_base_url=ollama_root)
@@ -1712,8 +1832,29 @@ try:
     check("protocol_drift prevents pooling across vLLM and Ollama runtimes",
           "local_runtime" in drift_rt and "local_base_url" in drift_rt,
           str(drift_rt))
+    p_vllm_a = _rt.protocol_block(0, 1800, False, 32768, 4096, 0.6, True,
+                                  env=ENV, local_runtime="vllm",
+                                  local_base_url=vllm_url,
+                                  local_server_version="0.8.2")
+    p_vllm_unv = _rt.protocol_block(0, 1800, False, 32768, 4096, 0.6, True,
+                                    env=ENV, local_runtime="vllm",
+                                    local_base_url=vllm_url,
+                                    local_server_version="unversioned")
+    check("protocol_drift and protocol_diff flag unversioned vs concrete local_server_version",
+          "local_server_version" in protocol_drift(p_vllm_a, p_vllm_unv)
+          and "local_server_version" in protocol_diff(p_vllm_a, p_vllm_unv),
+          f"{protocol_drift(p_vllm_a, p_vllm_unv)} / {protocol_diff(p_vllm_a, p_vllm_unv)}")
+    p_vllm_null = _rt.protocol_block(0, 1800, False, 32768, 4096, 0.6, True,
+                                     env=ENV, local_runtime="vllm",
+                                     local_base_url=vllm_url,
+                                     local_server_version=None,
+                                     validate=False)
+    check("protocol_drift and protocol_diff flag two null versions on non-Ollama local runs",
+          "local_server_version" in protocol_drift(p_vllm_null, dict(p_vllm_null))
+          and "local_server_version" in protocol_diff(p_vllm_null, dict(p_vllm_null)),
+          f"{protocol_drift(p_vllm_null, dict(p_vllm_null))} / {protocol_diff(p_vllm_null, dict(p_vllm_null))}")
 finally:
-    for _s in (vllm_srv, lms_srv, ollama_srv, notfound_srv):
+    for _s in (vllm_srv, lms_srv, lms_contended_srv, ollama_srv, notfound_srv):
         _s.shutdown()
         _s.server_close()
 
@@ -1741,10 +1882,12 @@ require_loopback_base_url("http://127.0.0.1:8000/v1")
 check("a remote base URL passes with --allow-remote-base-url; loopback always", True)
 _p_remote = protocol_block(0, 1800, False, 32768, 4096, 0.6, True, env={},
                            local_runtime="vllm",
-                           local_base_url="http://203.0.113.7:8000/v1")
+                           local_base_url="http://203.0.113.7:8000/v1",
+                           local_server_version="0.8.2")
 _p_loop = protocol_block(0, 1800, False, 32768, 4096, 0.6, True, env={},
                          local_runtime="vllm",
-                         local_base_url="http://127.0.0.1:8000/v1")
+                         local_base_url="http://127.0.0.1:8000/v1",
+                         local_server_version="0.8.2")
 check("the stamp records the base-URL class",
       _p_remote.get("local_base_url_class") == "remote"
       and _p_loop.get("local_base_url_class") == "loopback",

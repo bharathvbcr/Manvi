@@ -1,0 +1,9 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "serve",
+    "cli"
+  ],
+  "summary": "A request in text-prompt tool mode that offers tools no longer sends `response_format`: a JSON Schema there blocked `<tool_call>` emission and, with `MANVI_EXP_LOCAL_CONSTRAINED_TOOLS`, collided with the `grammar`, so a local `work.review.pr` reviewer with read-only tools paid an HTTP 400/422 retry per step and was falsely reported `response_format_dropped`. The omission is reported, not silent: the new optional `Decoding.response_format_omitted` reason (also in the `decoding_compensated` session event and shown as a degraded notice) says the reply was not schema-constrained; `response_format_dropped` keeps meaning the server refused it. Tool-free requests (including a tool-free reviewer's final step and the reviewer's JSON repair pass) and native-tool requests still send `response_format`, and a genuine server rejection is still reported. The isolated reviewer provider now forwards the text-only tool-history requirement, and the session's model-visible-means-logged check accepts the deterministic `<tool_call>`/`<tool_response>` lowering of a logged message only for a target that requires text-only tool history.",
+  "pr": 561
+}

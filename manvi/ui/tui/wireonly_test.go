@@ -17,6 +17,7 @@ func TestTheTranscriptDropsWireOnlyKinds(t *testing.T) {
 		{Kind: ui.KindStepUsage, InputTokens: 10, OutputTokens: 2},
 		{Kind: ui.KindVerifyReport, Verdict: "failed", Findings: []string{"boom"}},
 		{Kind: ui.KindDiagnostic, Type: "context/overflow", Data: json.RawMessage(`{}`)},
+		{Kind: ui.KindRunSummary, SchemaVersion: ui.RunSummarySchemaVersion, Steps: 2, ToolCalls: 1, InputTokens: 10, OutputTokens: 2, Model: "replay/m"},
 	}
 
 	s := NewScrollback()

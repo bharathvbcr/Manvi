@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -53,7 +52,19 @@ const (
 // showObjectRe admits only what can name a git object. Anything that could
 // begin an option ("-"), carry a NUL, or smuggle a revision syntax this tool
 // has no business interpreting is refused before git ever sees it.
-var showObjectRe = regexp.MustCompile(`^[0-9A-Za-z._/~^:{}-]+$`)
+func isValidShowObject(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+			c == '.' || c == '_' || c == '/' || c == '~' || c == '^' || c == ':' || c == '{' || c == '}' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
 
 func (r *Registry) gitTools() []tools.Tool {
 	return []tools.Tool{
@@ -386,7 +397,7 @@ func (r *Registry) gitShow(ctx context.Context, call tools.Call) tools.Result {
 	if object == "" {
 		object = "HEAD"
 	}
-	if len(object) > 200 || !showObjectRe.MatchString(object) || strings.HasPrefix(object, "-") {
+	if len(object) > 200 || !isValidShowObject(object) || strings.HasPrefix(object, "-") {
 		return tools.Errorf("object %q does not name a git object this tool accepts", args.Object)
 	}
 

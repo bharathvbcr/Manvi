@@ -145,7 +145,7 @@ func extractTaggedCalls(data string, tools []llm.ToolSchema, idGen *callIDGenera
 		}
 		clean.WriteString(rest[:start])
 		body := rest[start+len(open):]
-		end := strings.Index(body, close)
+		end := findTaggedClose(body)
 		if end < 0 {
 			if len(tools) > 0 {
 				trimmedBody := strings.TrimSpace(body)
@@ -474,9 +474,10 @@ func xmlParameters(body string, types map[string]string) (json.RawMessage, bool)
 		if end < 0 {
 			return nil, false
 		}
-		// The template puts the value on its own lines; the surrounding
-		// newlines are framing, not content.
-		value := strings.Trim(rest[:end], "\n")
+		// The template puts the value on its own lines; strip at most one
+		// framing newline from each edge so intentional leading blank lines
+		// and trailing newlines in the value survive.
+		value := trimSingleEdgeNewline(rest[:end])
 		rest = rest[end+len(pClose):]
 		if key == "" {
 			continue
@@ -489,6 +490,24 @@ func xmlParameters(body string, types map[string]string) (json.RawMessage, bool)
 		return nil, false
 	}
 	return encoded, true
+}
+
+// trimSingleEdgeNewline strips at most one leading newline (\r\n or \n) and at
+// most one trailing newline (\r\n or \n) — the framing lines Qwen's XML
+// template places around a parameter value — while preserving any extra leading
+// blank lines or intentional trailing newlines inside the payload itself.
+func trimSingleEdgeNewline(s string) string {
+	if strings.HasPrefix(s, "\r\n") {
+		s = s[2:]
+	} else if strings.HasPrefix(s, "\n") {
+		s = s[1:]
+	}
+	if strings.HasSuffix(s, "\r\n") {
+		s = s[:len(s)-2]
+	} else if strings.HasSuffix(s, "\n") {
+		s = s[:len(s)-1]
+	}
+	return s
 }
 
 // paramTypes maps a tool's parameter names to their declared JSON Schema type.
@@ -609,26 +628,24 @@ func extractFencedCalls(data string, tools []llm.ToolSchema, idGen *callIDGenera
 	var clean strings.Builder
 	rest := data
 	// proseAfterCall is set once anything other than another recovered call
-	// follows a recovered call.
+	// (valid or malformed offered-tool fence) follows one.
 	proseAfterCall := false
 	for {
 		start := strings.Index(rest, "```")
 		if start < 0 {
-			if len(calls) > 0 && strings.TrimSpace(rest) != "" {
+			if (len(calls) > 0 || len(malformed) > 0) && strings.TrimSpace(rest) != "" {
 				proseAfterCall = true
 			}
 			clean.WriteString(rest)
 			break
 		}
 		body := rest[start+3:]
-		end := strings.Index(body, "```")
+		end := findFencedClose(body, tools)
 		if end < 0 {
 			if len(tools) > 0 {
-				inner := strings.TrimSpace(body)
-				inner = strings.TrimPrefix(inner, "json")
-				inner = strings.TrimSpace(inner)
+				inner := stripJSONFenceTag(body)
 				if name := extractBestEffortName(inner); schemaOffers(tools, name) {
-					if len(calls) > 0 && strings.TrimSpace(rest[:start]) != "" {
+					if (len(calls) > 0 || len(malformed) > 0) && strings.TrimSpace(rest[:start]) != "" {
 						proseAfterCall = true
 					}
 					clean.WriteString(rest[:start])
@@ -642,29 +659,43 @@ func extractFencedCalls(data string, tools []llm.ToolSchema, idGen *callIDGenera
 					break
 				}
 			}
-			if len(calls) > 0 {
+			if len(calls) > 0 || len(malformed) > 0 {
 				proseAfterCall = true
 			}
 			clean.WriteString(rest)
 			break
 		}
-		inner := strings.TrimSpace(body[:end])
+		inner := stripJSONFenceTag(body[:end])
 		after := body[end+3:]
-		inner = strings.TrimPrefix(inner, "json")
-		inner = strings.TrimSpace(inner)
 
-		if len(calls) > 0 && strings.TrimSpace(rest[:start]) != "" {
+		if (len(calls) > 0 || len(malformed) > 0) && strings.TrimSpace(rest[:start]) != "" {
 			proseAfterCall = true
 		}
-		if name, args, _, ok := parseJSONCall(inner, stop); ok && schemaOffers(tools, name) {
+		name, args, failReason, ok := parseJSONCall(inner, stop)
+		switch {
+		case ok && schemaOffers(tools, name):
 			clean.WriteString(rest[:start])
 			calls = append(calls, llm.ToolCallBlock{
 				ID:        llm.CallID(idGen.next("fallback")),
 				Name:      name,
 				Arguments: args,
 			})
-		} else {
-			if len(calls) > 0 {
+		case !ok && len(tools) > 0 && schemaOffers(tools, bestEffortFenceName(name, inner)):
+			failName := bestEffortFenceName(name, inner)
+			clean.WriteString(rest[:start])
+			reason := failReason
+			if reason != "" {
+				reason = fmt.Sprintf("%s in fenced tool call: %q", reason, llm.TruncateForMessage(inner))
+			} else {
+				reason = fmt.Sprintf("malformed fenced tool call: %q", llm.TruncateForMessage(inner))
+			}
+			malformed = append(malformed, MalformedCall{
+				ID:     llm.CallID(idGen.next("fallback")),
+				Name:   llm.TruncateForMessage(failName),
+				Reason: reason,
+			})
+		default:
+			if len(calls) > 0 || len(malformed) > 0 {
 				proseAfterCall = true
 			}
 			clean.WriteString(rest[:start+3+end+3])
@@ -675,4 +706,101 @@ func extractFencedCalls(data string, tools []llm.ToolSchema, idGen *callIDGenera
 		return data, nil, nil
 	}
 	return strings.TrimSpace(clean.String()), calls, malformed
+}
+
+// stripJSONFenceTag removes an optional leading json, jsonc, or json5 markdown
+// fence info tag (case-insensitively) and surrounding whitespace.
+func stripJSONFenceTag(body string) string {
+	inner := strings.TrimSpace(body)
+	for _, tag := range []string{"jsonc", "json5", "json"} {
+		if len(inner) >= len(tag) && strings.EqualFold(inner[:len(tag)], tag) {
+			rest := inner[len(tag):]
+			if rest == "" || rest[0] == '{' || rest[0] == ' ' || rest[0] == '\t' || rest[0] == '\n' || rest[0] == '\r' {
+				return strings.TrimSpace(rest)
+			}
+		}
+	}
+	return inner
+}
+
+func bestEffortFenceName(parsedName, inner string) string {
+	if parsedName != "" {
+		return parsedName
+	}
+	return extractBestEffortName(inner)
+}
+
+// indexOutsideJSONString finds the first occurrence of delim in s that is not
+// inside a double-quoted JSON string literal. Backslash escapes are tracked so
+// \" and \\ do not flip string state. Returns -1 if delim is not found outside
+// a string.
+func indexOutsideJSONString(s, delim string) int {
+	if delim == "" {
+		return 0
+	}
+	inString := false
+	escaped := false
+	d0 := delim[0]
+	n := len(s)
+	dLen := len(delim)
+	for i := 0; i < n; i++ {
+		c := s[i]
+		if inString {
+			if escaped {
+				escaped = false
+			} else if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inString = false
+			}
+			continue
+		}
+		if c == d0 && i+dLen <= n && s[i:i+dLen] == delim {
+			return i
+		}
+		if c == '"' {
+			inString = true
+		}
+	}
+	return -1
+}
+
+// findTaggedClose locates the closing </tool_call> tag for a <tool_call> body.
+// When the payload begins with '{' (after optional ASCII whitespace), closing
+// tags inside JSON string literals are skipped. If no closing tag is found
+// outside a string (e.g. a malformed block with an unclosed quote), it falls
+// back to raw strings.Index so one broken block does not swallow a later call.
+// Non-JSON payloads (such as Qwen XML <function=...>) use raw strings.Index.
+func findTaggedClose(body string) int {
+	const closeTag = "</tool_call>"
+	trimmed := strings.TrimLeft(body, " \t\n\r")
+	if strings.HasPrefix(trimmed, "{") {
+		if end := indexOutsideJSONString(body, closeTag); end >= 0 {
+			return end
+		}
+	}
+	return strings.Index(body, closeTag)
+}
+
+// findFencedClose locates the closing triple backticks for a markdown fence
+// body. When the body (after an optional json/jsonc/json5 info tag and
+// whitespace) begins with '{', triple backticks inside JSON string literals are
+// skipped. If none are found outside a string and the prefix before the first
+// raw fence does not name an offered tool (e.g. a non-offered prose fence
+// starting with '{' and an unclosed quote), it falls back to raw strings.Index
+// so a later valid fenced call still parses. Non-JSON fences use raw
+// strings.Index.
+func findFencedClose(body string, tools []llm.ToolSchema) int {
+	const fence = "```"
+	if strings.HasPrefix(stripJSONFenceTag(body), "{") {
+		if end := indexOutsideJSONString(body, fence); end >= 0 {
+			return end
+		}
+		rawEnd := strings.Index(body, fence)
+		if rawEnd >= 0 && schemaOffers(tools, extractBestEffortName(stripJSONFenceTag(body[:rawEnd]))) {
+			return -1
+		}
+		return rawEnd
+	}
+	return strings.Index(body, fence)
 }

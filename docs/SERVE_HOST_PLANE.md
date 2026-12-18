@@ -179,14 +179,17 @@ manvi serve --listen /absolute/private-dir/serve.sock [--idle-exit 5m] [--workbe
       "ANTHROPIC_AUTH_TOKEN",
       "ANTHROPIC_WORKSPACE_ID",
       "ANTHROPIC_WORKSPACE_ID_FALLBACK",
+      "AWS_ACCESS_KEY_ID",
       "AWS_BEARER_TOKEN_BEDROCK",
       "AWS_PROFILE",
       "AWS_SECRET_ACCESS_KEY",
+      "AWS_SESSION_TOKEN",
       "GEMINI_API_KEY",
       "GOOGLE_API_KEY",
       "GROK_API_KEY",
       "LOCAL_API_KEY",
       "MANVI_LABS_SESSION_TOKEN",
+      "MANVI_PR_REVIEW_SIGNING_KEY_FILE",
       "OPENAI_API_KEY",
       "XAI_API_KEY"
     ],
@@ -209,6 +212,7 @@ manvi serve --listen /absolute/private-dir/serve.sock [--idle-exit 5m] [--workbe
 
 | Field | Type | Required | Notes |
 |---|---|---|---|
+| `active_policy_bundle` | `object` | no | omitempty; nullable |
 | `allow_neighbors` | `boolean` | no | omitempty; nullable |
 | `allow_same_dir` | `boolean` | no | omitempty; nullable |
 | `assist_caller_classes` | `string[]` | no | omitempty; nullable |
@@ -832,6 +836,21 @@ A client that wants to adopt what is running connects, sends `serve.status`, and
 decides: if it is the controller it has what it needs; if another controller is draining it
 will promote automatically in FIFO order; if another controller is active it may wait in
 the handover queue or take over on purpose.
+
+### Org policy bundles belong to one controller
+
+An org policy bundle applied with `policy.bundle.verify_and_apply` is held in memory for
+the controller that applied it. The server clears it when a controller attaches and
+again when one detaches (after that controller's in-flight requests have drained), so a
+reconnect, a handover from the queue, or a `serve.takeover` always starts with no bundle.
+Until a host applies one, `policy.check.file` and `policy.check.command` answer from the
+server's own posture and hard rules only: the bundle's `forbidden_changes` and
+`allowed_commands` no longer apply.
+
+A host that depends on a bundle must, after every attach and every takeover, read
+`active_policy_bundle` in the `hello` result (also in `governance.status`) and, when it is
+absent or names a different `sha256`, send `policy.bundle.verify_and_apply` again before
+any policy check it relies on. Older protocol 1 servers omit the field.
 
 ### Adopting running jobs
 

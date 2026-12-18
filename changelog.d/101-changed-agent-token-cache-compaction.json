@@ -1,0 +1,9 @@
+{
+  "kind": "changed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "The agent loop and `manvi serve` `chat.prepare` now cache per-message, system-prompt, tool-schema and image token counts across steps (bounded: one entry per live message and at most 1,024 image fingerprints) and plan compaction floors without materialising throwaway strings. Plans and estimates are unchanged; an unchanged history step costs about 200x less to estimate and an over-threshold plan allocates roughly 50x less.",
+  "pr": 553
+}

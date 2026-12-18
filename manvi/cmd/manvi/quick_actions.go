@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
@@ -248,8 +249,12 @@ func quickFailure(action string, result quickCommandResult, err error) error {
 }
 
 var (
-	remoteUserinfoPattern = regexp.MustCompile(`(?i)(https?://)([^/@\s]+)@`)
-	githubTokenPattern    = regexp.MustCompile(`(?i)\b(?:gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,})\b`)
+	remoteUserinfoPattern = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`(?i)(https?://)([^/@\s]+)@`)
+	})
+	githubTokenPattern = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`(?i)\b(?:gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,})\b`)
+	})
 )
 
 // cleanQuickOutput is the CLI backstop. The TUI cleans again at its own event
@@ -259,7 +264,7 @@ var (
 func cleanQuickOutput(text string) string {
 	scrubber := newArmedScrubber(nil)
 	text = scrubber.Clean(text)
-	text = remoteUserinfoPattern.ReplaceAllString(text, `${1}[redacted]@`)
-	text = githubTokenPattern.ReplaceAllString(text, credentials.Redacted)
+	text = remoteUserinfoPattern().ReplaceAllString(text, `${1}[redacted]@`)
+	text = githubTokenPattern().ReplaceAllString(text, credentials.Redacted)
 	return ui.Sanitize(text)
 }

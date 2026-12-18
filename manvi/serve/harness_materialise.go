@@ -10,7 +10,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"sync"
 
@@ -144,7 +143,22 @@ var newHarnessNonce = func() (string, error) {
 	return hex.EncodeToString(b[:]), nil
 }
 
-var nonceForm = regexp.MustCompile(`^[0-9a-f]{32}$`)
+type nonceMatcher struct{}
+
+func (nonceMatcher) MatchString(s string) bool {
+	if len(s) != 32 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+var nonceForm nonceMatcher
 
 // harnessInstructionFile is the file provider's CLI reads, repository-relative.
 func harnessInstructionFile(provider string) (string, bool) {

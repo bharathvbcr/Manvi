@@ -13,7 +13,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/llm"
@@ -93,11 +92,6 @@ type batchItem struct {
 	MaxLines int            `json:"max_lines"`
 }
 
-type batchSlotOutcome struct {
-	ran    bool
-	result tools.Result
-}
-
 // batchSlot is one inner call: admitted and run, or refused with a reason.
 type batchSlot struct {
 	item    batchItem
@@ -105,9 +99,6 @@ type batchSlot struct {
 	refusal string
 	filter  *regexp.Regexp
 	limit   int
-	// outcomeCh carries the worker's terminal outcome so runBatch can detach
-	// on ctx.Done() without racing on ran or result.
-	outcomeCh chan batchSlotOutcome
 	// ran is true only when the registry reached the handler: a slot held
 	// back after a cancel, by the batch or by the registry, did not run.
 	ran    bool
@@ -175,15 +166,23 @@ func decodeBatchItem(raw jsontext.Value) (batchItem, string) {
 	return batchItem{}, fmt.Sprintf(`invalid arguments for batch item: %v; put tool parameters inside "args"`, err)
 }
 
-func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, call tools.Call) (tools.Result, bool, error) {
+type preparedBatch struct {
+	slots     []*batchSlot
+	remaining int
+	badArgs   *tools.Result
+}
+
+func (l *Loop) prepareBatch(ctx context.Context, out *Outcome, tally *stepTally, call tools.Call) *preparedBatch {
 	var args struct {
 		Calls []jsontext.Value `json:"calls"`
 	}
 	if err := decodeStrictArgs(call.Arguments, &args); err != nil {
-		return tools.Errorf("bad arguments to %s: %v", tools.BatchToolName, err), false, nil
+		res := tools.Errorf("bad arguments to %s: %v", tools.BatchToolName, err)
+		return &preparedBatch{badArgs: &res}
 	}
 	if len(args.Calls) == 0 || len(args.Calls) > tools.MaxBatchCalls {
-		return tools.Errorf("%s takes 1..%d calls, got %d", tools.BatchToolName, tools.MaxBatchCalls, len(args.Calls)), false, nil
+		res := tools.Errorf("%s takes 1..%d calls, got %d", tools.BatchToolName, tools.MaxBatchCalls, len(args.Calls))
+		return &preparedBatch{badArgs: &res}
 	}
 
 	// Admission is serial and in order, because the repeat ledger and the
@@ -202,127 +201,44 @@ func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, cal
 		slot.refusal = l.admitBatchItem(out, tally, slot)
 	}
 
-	// Run what was admitted, bounded. Only the handlers run concurrently;
-	// nothing here touches loop state, and workers communicate exclusively
-	// through per-slot buffered channels so detaching on ctx.Done() is
-	// race-free.
-	//
-	// The handlers run under runCtx: the turn's context, further bounded by
-	// the batch wait cap, and cancelled when runBatch returns, so a handler
-	// that honours its context never outlives the batch.
-	waitCap := batchWaitCap
-	if l.batchWaitCap > 0 {
-		waitCap = l.batchWaitCap
-	}
-	runCtx, cancelRun := context.WithTimeoutCause(ctx, waitCap, errBatchWaitCap)
-	defer cancelRun()
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, batchConcurrency)
-	for _, slot := range slots {
-		if slot.refusal != "" {
-			continue
-		}
-		if ctx.Err() != nil {
-			slot.result = tools.Errorf("not run: %v", ctx.Err())
-			continue
-		}
-		outcomeCh := make(chan batchSlotOutcome, 1)
-		slot.outcomeCh = outcomeCh
-		slotID := slot.id
-		toolName := slot.item.Tool
-		toolArgs := append([]byte(nil), slot.item.Args...)
-		limit := slot.limit
-		filtered := slot.filter != nil
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			select {
-			case sem <- struct{}{}:
-			case <-runCtx.Done():
-				outcomeCh <- batchSlotOutcome{result: tools.Errorf("not run: %v", batchStopCause(runCtx))}
-				return
-			}
-			defer func() { <-sem }()
-			if runCtx.Err() != nil {
-				outcomeCh <- batchSlotOutcome{result: tools.Errorf("not run: %v", batchStopCause(runCtx))}
-				return
-			}
-			view := tools.View{MaxLines: limit, MaxBytes: maxBatchCallBytes, Filtered: filtered, DeferCap: true}
-			res := l.tools.Run(tools.WithView(runCtx, view),
-				tools.Call{ID: slotID, Name: toolName, Arguments: toolArgs})
-			if res.CancelledBeforeRun {
-				// The cancel landed between the check above and the
-				// registry's own, so the handler was never invoked. That is
-				// the same slot the check above holds back, and it is
-				// reported and counted the same way: not run.
-				outcomeCh <- batchSlotOutcome{result: tools.Errorf("not run: %v", batchStopCause(runCtx))}
-				return
-			}
-			outcomeCh <- batchSlotOutcome{ran: true, result: res}
-		}()
-	}
-
-	// Wait for every worker, or for the turn's cancel or the wait cap and then
-	// a short grace for handlers that honour their context to hand back what
-	// they have. A worker still running after that is detached: its outcome
-	// channel is buffered, so it never blocks, and runCtx is cancelled when
-	// this function returns.
-	waitDone := make(chan struct{})
-	go func() {
-		wg.Wait()
-		close(waitDone)
-	}()
-	select {
-	case <-waitDone:
-	case <-runCtx.Done():
-		timer := time.NewTimer(batchCancelGrace)
-		select {
-		case <-waitDone:
-			timer.Stop()
-		case <-timer.C:
-		}
-	}
-
-	for _, slot := range slots {
-		if slot.outcomeCh == nil {
-			continue
-		}
-		select {
-		case outcome := <-slot.outcomeCh:
-			slot.ran = outcome.ran
-			slot.result = outcome.result
-		default:
-			// The handler was reached and had not returned: it may have
-			// done part of its work, so this is not reported as "not run".
-			slot.result = tools.Errorf("abandoned while running: %v", batchStopCause(runCtx))
-		}
-	}
-
-	// Fold serially, in call order, so accounting and the evidence trail read
-	// exactly as if the calls had been made one after another.
-	var text strings.Builder
-	fmt.Fprintf(&text, "%d call(s):\n", len(slots))
 	remaining := maxBatchBytes
 	if ctx.Err() == nil {
 		remaining = min(maxBatchBytes, l.toolResultCapBytesFor(ctx))
 	}
+	return &preparedBatch{slots: slots, remaining: remaining}
+}
+
+func (l *Loop) batchSlotTask(slot *batchSlot) *schedTask {
+	slotID := slot.id
+	toolName := slot.item.Tool
+	toolArgs := append([]byte(nil), slot.item.Args...)
+	limit := slot.limit
+	filtered := slot.filter != nil
+	access := l.tools.PathAccess(toolName, toolArgs)
+	return &schedTask{
+		access: access,
+		run: func(runCtx context.Context) tools.Result {
+			view := tools.View{MaxLines: limit, MaxBytes: maxBatchCallBytes, Filtered: filtered, DeferCap: true}
+			return l.tools.Run(tools.WithView(runCtx, view),
+				tools.Call{ID: slotID, Name: toolName, Arguments: toolArgs})
+		},
+	}
+}
+
+func assembleBatchResult(ctx context.Context, prep *preparedBatch) tools.Result {
+	if prep.badArgs != nil {
+		return *prep.badArgs
+	}
+	var text strings.Builder
+	fmt.Fprintf(&text, "%d call(s):\n", len(prep.slots))
+	remaining := prep.remaining
 	var shown []func()
 	succeeded := 0
-	progressed := false
-	for i, slot := range slots {
+	for i, slot := range prep.slots {
 		fmt.Fprintf(&text, "\n## [%d] %s", i+1, slot.item.Tool)
 		if slot.refusal != "" {
 			fmt.Fprintf(&text, " — refused, not run\n%s\n", slot.refusal)
 			continue
-		}
-		if slot.ran {
-			out.ToolCalls++
-			if l.account(out, tally, slot.item.Tool, []byte(slot.item.Args), slot.result) {
-				progressed = true
-			}
-			if err := l.recordCallOutcome(out, scopeBatchInner, slot.id, slot.item.Tool, slot.result); err != nil {
-				return tools.Result{}, progressed, fmt.Errorf("recording batch call %d: %w", i+1, err)
-			}
 		}
 		if slot.result.IsError {
 			text.WriteString(" — error")
@@ -348,7 +264,67 @@ func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, cal
 			}
 		}
 	}
-	return res, progressed, nil
+	return res
+}
+
+func (l *Loop) foldBatchOutcomes(out *Outcome, tally *stepTally, prep *preparedBatch) (bool, error) {
+	if prep.badArgs != nil {
+		return false, nil
+	}
+	progressed := false
+	for i, slot := range prep.slots {
+		if slot.refusal != "" || !slot.ran {
+			continue
+		}
+		out.ToolCalls++
+		if l.account(out, tally, slot.item.Tool, []byte(slot.item.Args), slot.result) {
+			progressed = true
+		}
+		if err := l.recordCallOutcome(out, scopeBatchInner, slot.id, slot.item.Tool, slot.result); err != nil {
+			return progressed, fmt.Errorf("recording batch call %d: %w", i+1, err)
+		}
+	}
+	return progressed, nil
+}
+
+func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, call tools.Call) (tools.Result, bool, error) {
+	prep := l.prepareBatch(ctx, out, tally, call)
+	if prep.badArgs != nil {
+		return *prep.badArgs, false, nil
+	}
+
+	slotTasks := make([]*schedTask, len(prep.slots))
+	var tasks []*schedTask
+	for i, slot := range prep.slots {
+		if slot.refusal != "" {
+			continue
+		}
+		if ctx.Err() != nil {
+			slot.result = tools.Errorf("not run: %v", ctx.Err())
+			continue
+		}
+		t := l.batchSlotTask(slot)
+		slotTasks[i] = t
+		tasks = append(tasks, t)
+	}
+
+	if len(tasks) > 0 {
+		l.newStepScheduler().execute(ctx, tasks)
+		for i, t := range slotTasks {
+			if t != nil {
+				prep.slots[i].ran = t.ran
+				prep.slots[i].result = t.result
+			}
+		}
+	}
+
+	// Fold serially, in call order, so accounting and the evidence trail read
+	// exactly as if the calls had been made one after another.
+	progressed, err := l.foldBatchOutcomes(out, tally, prep)
+	if err != nil {
+		return tools.Result{}, progressed, err
+	}
+	return assembleBatchResult(ctx, prep), progressed, nil
 }
 
 // batchStopCause names why runCtx stopped the batch: the turn's own

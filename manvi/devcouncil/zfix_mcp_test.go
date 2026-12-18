@@ -114,6 +114,11 @@ func wireMCPStub(t *testing.T, f *fixture) string {
 	}
 	t.Cleanup(mgr.CloseAll)
 	f.reg.deps.MCP = mgr
+	f.reg.mcpIndex.recordServer("demo", []mcp.Tool{
+		{Name: "run_shell"},
+		{Name: "user-profile/update"},
+		{Name: "org/repo/create_issue"},
+	})
 	return marker
 }
 

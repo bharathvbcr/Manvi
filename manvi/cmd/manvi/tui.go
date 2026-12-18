@@ -62,9 +62,9 @@ func parseTUIArgs(args []string) (tuiOptions, error) {
 	if p == "" && fs.NArg() > 0 {
 		p = strings.TrimSpace(strings.Join(fs.Args(), " "))
 	}
-	pm := strings.TrimSpace(*permMode)
-	if pm == "" {
-		pm = strings.TrimSpace(*mode)
+	pm, err := resolvePermissionModeFlags(*permMode, *mode)
+	if err != nil {
+		return tuiOptions{}, fmt.Errorf("manvi tui: %w", err)
 	}
 	return tuiOptions{
 		prompt:         p,
@@ -78,6 +78,9 @@ func runTUI(reg *flags.Registry, args []string) error {
 	opts, err := parseTUIArgs(args)
 	if err != nil {
 		return err
+	}
+	if err := applyPermissionMode(reg, opts.permissionMode); err != nil {
+		return fmt.Errorf("manvi tui: %w", err)
 	}
 	host := &harnessHost{
 		reg:          reg,
@@ -1053,11 +1056,15 @@ func (h *harnessHost) NewSession(ctx context.Context) (string, string, error) {
 			return "", "", fmt.Errorf("this session could not be given a durable identifier: %w", err)
 		}
 	}
+	var approver ui.Approver
+	if h.runner != nil {
+		approver = h.runner.Approver(id)
+	}
 	var s *tuiSession
 	if resumedLog != nil {
-		s, err = newSessionStateWithLog(h.reg, id, storeID, resumedLog, h.runner.Approver(id)) //nolint:contextcheck // buildMCP's only context goes to mcp.Manager.Discover, which never reads it
+		s, err = newSessionStateWithLog(h.reg, id, storeID, resumedLog, approver) //nolint:contextcheck // buildMCP's only context goes to mcp.Manager.Discover, which never reads it
 	} else {
-		s, err = newSessionState(h.reg, id, storeID, h.runner.Approver(id)) //nolint:contextcheck // buildMCP's only context goes to mcp.Manager.Discover, which never reads it
+		s, err = newSessionState(h.reg, id, storeID, approver) //nolint:contextcheck // buildMCP's only context goes to mcp.Manager.Discover, which never reads it
 	}
 	if err != nil {
 		return "", "", err
@@ -1079,6 +1086,9 @@ func (h *harnessHost) NewSession(ctx context.Context) (string, string, error) {
 	h.announceOnce.Do(func() { h.firstSession <- s.id })
 
 	posture, _, _ := h.reg.String(flags.HarnessPosture)
+	if h.isPlanMode() {
+		posture = permissionModePlan
+	}
 	provider, _, _ := h.reg.String(flags.LLMDefaultProvider)
 	model, unresolved := h.describeModel(provider)
 	// Weakened settings ride on the session's opening event rather than a
@@ -1422,10 +1432,10 @@ var slashCommands = map[string]slashCommandHandler{
 		}
 		return "", lease(ctx, env.out, args)
 	},
-	"check": func(_ context.Context, env commandEnv, args []string) (string, error) {
+	"check": func(ctx context.Context, env commandEnv, args []string) (string, error) {
 		// The session's own gate, so what this reports is what will
 		// actually decide the session's next write.
-		err := check(env.out, env.session.gate, args)
+		err := check(ctx, env.out, env.session.gate, args)
 		if errors.Is(err, errCheckBlocked) || errors.Is(err, errCheckHardBlocked) {
 			// A block is this command's answer, not its failure. On the CLI
 			// it is a non-zero exit status because a script has nothing else
@@ -1436,8 +1446,8 @@ var slashCommands = map[string]slashCommandHandler{
 		}
 		return "", err
 	},
-	"allow": func(_ context.Context, env commandEnv, args []string) (string, error) {
-		return "", allow(env.out, env.session.gate, args)
+	"allow": func(ctx context.Context, env commandEnv, args []string) (string, error) {
+		return "", allow(ctx, env.out, env.session.gate, args)
 	},
 	"tool": func(ctx context.Context, env commandEnv, args []string) (string, error) {
 		// The session's own pipeline: it carries this session's lease, and
@@ -1915,6 +1925,7 @@ func (h *harnessHost) Submit(ctx context.Context, sessionID, text string) error 
 	loop, err := newTurnLoop(turnFace{
 		maxTokens: tuiMaxTokens(at.provider.Name()),
 		maxSteps:  maxSteps(h.reg),
+		readOnly:  h.isPlanMode(),
 		check: &sensor{
 			native:  s.native,
 			log:     s.log,
@@ -1985,6 +1996,10 @@ func (h *harnessHost) Submit(ctx context.Context, sessionID, text string) error 
 	return nil
 }
 
+func (h *harnessHost) isPlanMode() bool {
+	return isPlanPermissionMode(h.initialOpts.permissionMode)
+}
+
 // prepareTurn assembles what one submission's turn runs with — the system
 // prompt, recorded with any fault in its assembly, the projected turn-scoped
 // tool registry, and the sub-agent runner re-attached to the session's current
@@ -1997,22 +2012,26 @@ func (h *harnessHost) prepareTurn(ctx context.Context, s *tuiSession, sessionID 
 	surface := buildTurnSurface(s.pipeline, coreOnly, dynamicToolsEnabled(h.reg, at.provider.Name()), s.dynamicTools)
 	turnTools := surface.tools
 	dynamic := surface.dynamic
+	if h.isPlanMode() {
+		turnTools = readOnlyTools(turnTools)
+	}
 	if dynamic {
 		prepareSessionTools(h.reg, s.log, turnTools, at.provider.Name())
 	}
 	promptOpts := PromptOptions{
-		Provider:             at.provider.Name(),
-		TaskToolsOffered:     taskToolsOffered(turnTools, coreOnly),
-		BatchOffered:         batchToolOffered(turnTools, coreOnly),
-		ArtifactToolsOffered: artifactToolsOffered(turnTools, coreOnly),
-		SubagentToolsOffered: subagentToolsOffered(turnTools, coreOnly),
-		DynamicTools:         dynamic,
-		ActiveGroups:         turnTools.ActiveGroups(),
-		CodeMapAvailable:     codeMapAvailable(caps, turnTools, dynamic, coreOnly),
-		DocLookupAvailable:   caps.DocLookup,
-		Areas:                caps.Areas,
-		Workspace:            currentWorkspacePaths(s.native.Root()),
-		NavTools:             turnTools.ActiveGroupSchemas(tools.GroupNav, coreOnly),
+		Provider:                at.provider.Name(),
+		TaskToolsOffered:        taskToolsOffered(turnTools, coreOnly),
+		BatchOffered:            batchToolOffered(turnTools, coreOnly),
+		ArtifactToolsOffered:    artifactToolsOffered(turnTools, coreOnly),
+		SubagentToolsOffered:    subagentToolsOffered(turnTools, coreOnly),
+		DynamicTools:            dynamic,
+		ActiveGroups:            turnTools.ActiveGroups(),
+		AvailableExtendedGroups: turnTools.ExtendedGroups(),
+		CodeMapAvailable:        codeMapAvailable(caps, turnTools, dynamic, coreOnly),
+		DocLookupAvailable:      caps.DocLookup,
+		Areas:                   caps.Areas,
+		Workspace:               currentWorkspacePaths(s.native.Root()),
+		NavTools:                turnTools.ActiveGroupSchemas(tools.GroupNav, coreOnly),
 	}
 	spec := resolveTurnInputs(ctx, h.reg, turnInputs{
 		skills: s.native, repoRead: s.native.RepoReader, root: s.native.Root(), roles: s.native.Roles(), pipeline: turnTools,

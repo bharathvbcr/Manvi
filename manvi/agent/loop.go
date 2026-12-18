@@ -40,7 +40,6 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/transport"
-	"github.com/bharathvbcr/Manvi/manvi/prompt"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
@@ -503,6 +502,9 @@ type Loop struct {
 	// lastEstimate is what the harness thought the request it just sent would
 	// cost, held so the server's reply can be compared against it.
 	lastEstimate int
+	// tokenCache memoizes raw token counts for system prompt, tool schemas,
+	// images, and unchanged message prefixes across steps.
+	tokenCache TokenCache
 	// turnOpen and stepOpen record that the log holds a turn/start or
 	// step/start with no matching end yet. Run's deferred closer reads them so
 	// every exit, including a failing one, leaves the log balanced.
@@ -558,9 +560,11 @@ type Loop struct {
 }
 
 type preparedHistory struct {
-	messages   []llm.Message
-	staleDrops []session.StaleDrop
-	drops      []llm.Drop
+	messages       []llm.Message
+	staleDrops     []session.StaleDrop
+	drops          []llm.Drop
+	replay         llm.ReplayHistory
+	customPrepared bool
 }
 
 type pendingShown struct {
@@ -783,13 +787,31 @@ func (l *Loop) budgetFor(ctx context.Context) Budget {
 	if reserved > window/2 {
 		reserved = window / 2
 	}
-	return Budget{ContextWindow: window, ReservedOutput: reserved, Overhead: templateOverhead}
+	// window/8 is a design constant, not a measurement: it makes the overhead
+	// reach templateOverhead exactly at a 16384-token window (16384 / 8 =
+	// 2048), so every window from 16K up keeps the fixed 2048, and a smaller
+	// window gives up an eighth of itself instead of a fixed 2048 that would
+	// eat half of a 4K window before history gets any of it.
+	overhead := templateOverhead
+	if scaled := window / 8; scaled < overhead {
+		overhead = scaled
+	}
+	return Budget{ContextWindow: window, ReservedOutput: reserved, Overhead: overhead}
 }
 
 const (
 	// minToolResultCapBytes is the floor below which a single tool result is
-	// never capped, even on a tiny or heavily-loaded context window.
+	// never capped on standard context windows (threshold >= minThreshold).
 	minToolResultCapBytes = 4 << 10
+	// minSmallToolResultCapBytes is the safety floor for small context windows
+	// (threshold < minThreshold) so a single tool result scales down with the
+	// prompt budget instead of overflowing the next turn. 512 bytes and the
+	// threshold/2 scaling in toolResultCapBytesFor are design constants, not
+	// measurements: at the conservative toolResultBytesPerToken of 3, half a
+	// threshold in bytes is about a sixth of it in tokens, so one capped
+	// result cannot take over the prompt budget; 512 bytes keeps an error
+	// message or a short listing readable on the smallest window.
+	minSmallToolResultCapBytes = 512
 	// baseToolResultCapCeiling is the ceiling for a 32K context window; larger
 	// windows scale up to maxToolResultCapBytes.
 	baseToolResultCapCeiling = 64 << 10
@@ -812,7 +834,7 @@ func (l *Loop) toolResultCapBytes() int {
 func (l *Loop) toolResultCapBytesFor(ctx context.Context) int {
 	budget := l.budgetFor(ctx)
 	threshold := budget.Threshold()
-	staticTokens := prompt.EstimateTokens(l.cfg.SystemPrompt) + CountToolTokens(l.wireSchemas())
+	staticTokens := l.tokenCache.SystemTokens(l.cfg.SystemPrompt) + l.tokenCache.ToolTokens(l.wireSchemas())
 	remainingTokens := threshold - l.calib.Calibrated(staticTokens)
 	if remainingTokens < 0 {
 		remainingTokens = 0
@@ -831,8 +853,15 @@ func (l *Loop) toolResultCapBytesFor(ctx context.Context) int {
 		ceiling = maxToolResultCapBytes
 	}
 
-	if capBytes < minToolResultCapBytes {
-		return minToolResultCapBytes
+	floorBytes := minToolResultCapBytes
+	if threshold < minThreshold {
+		floorBytes = max(minSmallToolResultCapBytes, threshold/2)
+		if floorBytes > minToolResultCapBytes {
+			floorBytes = minToolResultCapBytes
+		}
+	}
+	if capBytes < floorBytes {
+		return floorBytes
 	}
 	if capBytes > ceiling {
 		return ceiling
@@ -934,8 +963,16 @@ func (l *Loop) compactPrepared(ctx context.Context, messages []llm.Message) (pre
 	if err := ctx.Err(); err != nil {
 		return preparedHistory{}, false, err
 	}
-	target := CompactionTarget{Provider: l.cfg.Provider, Model: l.cfg.Model}
-	plan := PlanCompactionFor(planned.messages, l.cfg.SystemPrompt, schemas, budget, already, &l.calib, target, done...)
+	textOnlyTools := llm.RequiresTextOnlyToolHistory(ctx, l.cfg.Provider, l.cfg.Model)
+	if err := ctx.Err(); err != nil {
+		return preparedHistory{}, false, err
+	}
+	target := CompactionTarget{
+		Provider:            l.cfg.Provider,
+		Model:               l.cfg.Model,
+		TextOnlyToolHistory: textOnlyTools,
+	}
+	plan := l.tokenCache.PlanCompactionFor(planned.messages, l.cfg.SystemPrompt, schemas, budget, already, &l.calib, target, done...)
 	changed := false
 	if !plan.Empty() {
 		// Apply writes a ToolResultCompacted event per step, which *is* the ledger:
@@ -960,7 +997,7 @@ func (l *Loop) compactPrepared(ctx context.Context, messages []llm.Message) (pre
 			return preparedHistory{}, false, err
 		}
 		if len(spans) > 0 {
-			evPlan := PlanEvictionFor(spans, l.cfg.SystemPrompt, schemas, budget, &l.calib, target)
+			evPlan := planEvictionFor(spans, l.cfg.SystemPrompt, schemas, budget, &l.calib, target, &l.tokenCache)
 			if !evPlan.Empty() {
 				if err := evPlan.Apply(l.log); err != nil {
 					return preparedHistory{}, false, err
@@ -1039,8 +1076,8 @@ func (l *Loop) recoverFromOverflow(ctx context.Context, messages []llm.Message, 
 		if currentWindow > 0 && (nextCeiling <= 0 || nextCeiling >= currentWindow) {
 			nextCeiling = int(float64(currentWindow) * 0.85)
 		}
-		if nextCeiling < minThreshold {
-			nextCeiling = minThreshold
+		if nextCeiling < minSmallThreshold {
+			nextCeiling = minSmallThreshold
 		}
 		source = "overflow_inferred"
 	}
@@ -1113,20 +1150,27 @@ func (l *Loop) prepareHistoryContext(ctx context.Context, messages []llm.Message
 		messages = withoutSystemMessages(messages)
 	}
 
-	// Provider-private state that this target cannot replay is stripped here,
-	// and the removal is logged once from the final prepared slice before
-	// streaming. Cross-provider handoff is explicitly lossy.
-	var prepared []llm.Message
-	var drops []llm.Drop
+	// Stage 1 (replay filtering): provider-private state that this target
+	// cannot replay is stripped here while ToolCallBlock and ToolResultBlock
+	// entries remain structured for compaction planning and pre-send checks.
+	// Late wire tool-block lowering runs in assembleRequest right before
+	// recording drops and serialization. Cross-provider handoff is explicitly
+	// lossy.
 	if l.prepareHistoryFor != nil {
-		prepared, drops = l.prepareHistoryFor(messages, l.cfg.Provider, l.cfg.Model)
-	} else {
-		prepared, drops = llm.PrepareHistoryForContext(ctx, messages, l.cfg.Provider, l.cfg.Model)
+		prepared, drops := l.prepareHistoryFor(messages, l.cfg.Provider, l.cfg.Model)
+		return preparedHistory{
+			messages:       prepared,
+			staleDrops:     staleDrops,
+			drops:          drops,
+			customPrepared: true,
+		}, nil
 	}
+	replay := llm.FilterReplayHistoryFor(messages, l.cfg.Provider, l.cfg.Model)
 	return preparedHistory{
-		messages:   prepared,
+		messages:   replay.Messages,
 		staleDrops: staleDrops,
-		drops:      drops,
+		drops:      replay.Drops,
+		replay:     replay,
 	}, nil
 }
 
@@ -1229,11 +1273,15 @@ func (l *Loop) commitPendingShown() {
 // the same way.
 func (l *Loop) reportServerSideOverflow(ctx context.Context, prepared []llm.Message, schemas []llm.ToolSchema) error {
 	budget := l.budgetFor(ctx)
-	target := CompactionTarget{Provider: l.cfg.Provider, Model: l.cfg.Model}
-	if CountRequestTokensFor(l.cfg.SystemPrompt, schemas, prepared, target) <= budget.Threshold() {
+	target := CompactionTarget{
+		Provider:            l.cfg.Provider,
+		Model:               l.cfg.Model,
+		TextOnlyToolHistory: llm.RequiresTextOnlyToolHistory(ctx, l.cfg.Provider, l.cfg.Model),
+	}
+	if l.tokenCache.CountRequestTokensFor(l.cfg.SystemPrompt, schemas, prepared, target) <= budget.Threshold() {
 		return nil
 	}
-	after := EstimateAfterServerClearingFor(l.cfg.SystemPrompt, schemas, prepared, target)
+	after := estimateAfterServerClearingFor(l.cfg.SystemPrompt, schemas, prepared, target, &l.tokenCache)
 	if after <= budget.Threshold() {
 		return nil
 	}
@@ -1283,6 +1331,9 @@ func mergeDecoding(into, from llm.DecodingReport) llm.DecodingReport {
 	into.DuplicateIDsRefused = into.DuplicateIDsRefused || from.DuplicateIDsRefused
 	if into.ConstrainedToolsSkipped == "" {
 		into.ConstrainedToolsSkipped = from.ConstrainedToolsSkipped
+	}
+	if into.ResponseFormatOmitted == "" {
+		into.ResponseFormatOmitted = from.ResponseFormatOmitted
 	}
 	if len(into.UnknownKinds) > 0 {
 		into.UnknownKinds = append([]string(nil), into.UnknownKinds...)
@@ -1752,9 +1803,14 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 			return l.endedByError(ctx, &out, err)
 		}
 
+		request, err := l.assembleRequest(ctx, prepared)
+		if err != nil {
+			return l.endedByError(ctx, &out, err)
+		}
+
 		var response llm.Response
 		for overflowRetries, stepStreamRetries := 0, 0; ; {
-			response, err = l.step(ctx, prepared)
+			response, err = l.sendRequest(ctx, request)
 			if err == nil {
 				break
 			}
@@ -1782,6 +1838,10 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 				}
 				overflowRetries++
 				prepared = nextPrepared
+				request, err = l.assembleRequest(ctx, prepared)
+				if err != nil {
+					return l.endedByError(ctx, &out, err)
+				}
 				continue
 			}
 			if isRetryableStreamError(ctx, err) &&
@@ -2340,6 +2400,7 @@ func (l *Loop) absorbResponse(ctx context.Context, out *Outcome, step int, respo
 			ArgumentsRepaired:       response.Decoding.ArgumentsRepaired,
 			DuplicateIDsRefused:     response.Decoding.DuplicateIDsRefused,
 			ConstrainedToolsSkipped: response.Decoding.ConstrainedToolsSkipped,
+			ResponseFormatOmitted:   response.Decoding.ResponseFormatOmitted,
 			UnknownKinds:            response.Decoding.UnknownKinds,
 			UnknownKindsMore:        response.Decoding.UnknownKindsMore,
 		}); err != nil {
@@ -2388,36 +2449,32 @@ type stepTally struct {
 	forceNoProgress bool
 }
 
-// dispatchCalls runs one response's tool calls in order, recording each call,
-// what the gate made of it, and its result.
+// dispatchCalls runs one response's tool calls, overlapping non-conflicting
+// calls through the shared read-write barrier scheduler while keeping
+// admission, ToolCall logging, accounting, and ToolResult recording strictly
+// serial in original call order.
 func (l *Loop) dispatchCalls(ctx context.Context, out *Outcome, calls []llm.ToolCallBlock) (stepTally, error) {
 	var tally stepTally
 	single := l.singleLookup(calls)
 	if !single {
 		l.serialLookups = 0
 	}
-	for _, call := range calls {
-		if err := ctx.Err(); err != nil {
+	for i := 0; i < len(calls); {
+		if l.isOpaqueCall(calls[i]) {
+			if err := l.dispatchSingleOpaque(ctx, out, &tally, calls[i]); err != nil {
+				return tally, err
+			}
+			i++
+			continue
+		}
+		j := i + 1
+		for j < len(calls) && !l.isOpaqueCall(calls[j]) {
+			j++
+		}
+		if err := l.dispatchSegment(ctx, out, &tally, calls[i:j]); err != nil {
 			return tally, err
 		}
-		if _, err := l.log.Append(session.ToolCall, session.ToolCallData{
-			ID: call.ID, Name: call.Name, Arguments: call.Arguments,
-		}); err != nil {
-			return tally, err
-		}
-
-		result, err := l.runCall(ctx, out, &tally, call)
-		if err != nil {
-			return tally, err
-		}
-		out.ToolCalls++
-
-		if err := l.recordCall(out, call, result); err != nil {
-			return tally, err
-		}
-		if err := ctx.Err(); err != nil {
-			return tally, err
-		}
+		i = j
 	}
 	if single {
 		l.serialLookups++
@@ -2558,13 +2615,22 @@ func (l *Loop) allows(name string) bool {
 // notOfferedText is what the model is told about a call it was not allowed to
 // make. A tool that is registered but inactive gets the registry's own hint to
 // activate it, but only when the activation tool was itself offered in this step
-// and activating it would put it in the request (a read-only or core-only loop
-// filters on more than activity, so there the hint could promise what activation
-// cannot deliver); otherwise the hint would point at something the model cannot
-// call.
+// and activating it would put it in the request (a core-only loop filters on
+// more than activity, and a read-only loop only offers ReadOnly tools, so
+// inactive writable tools must not receive an activation hint); otherwise the
+// hint would point at something the model cannot call.
 func (l *Loop) notOfferedText(name string) string {
-	if _, canActivate := l.offered[tools.ActivateToolName]; canActivate && !l.cfg.ReadOnly && !l.cfg.CoreToolsOnly && l.tools != nil {
-		if note, ok := l.tools.InactiveNote(name); ok {
+	if _, canActivate := l.offered[tools.ActivateToolName]; canActivate && !l.coreToolsOnly() && l.tools != nil {
+		var (
+			note string
+			ok   bool
+		)
+		if l.cfg.ReadOnly {
+			note, ok = l.tools.InactiveReadOnlyNote(name)
+		} else {
+			note, ok = l.tools.InactiveNote(name)
+		}
+		if ok {
 			return note
 		}
 	}
@@ -3186,6 +3252,12 @@ func (l *Loop) step(ctx context.Context, prepared preparedHistory) (llm.Response
 	if err != nil {
 		return llm.Response{}, err
 	}
+	return l.sendRequest(ctx, request)
+}
+
+// sendRequest streams an already-assembled request and commits deferred OnShown
+// callbacks only once the stream succeeds.
+func (l *Loop) sendRequest(ctx context.Context, request llm.Request) (llm.Response, error) {
 	resp, err := l.streamResponse(ctx, request)
 	if err != nil {
 		// The partial usage a failed stream reported travels with the error.
@@ -3199,12 +3271,30 @@ func (l *Loop) step(ctx context.Context, prepared preparedHistory) (llm.Response
 // history, records stale/provenance drops once, shapes it through the
 // llm/request waterfall, and checks it before anything goes on the wire.
 func (l *Loop) assembleRequest(ctx context.Context, prepared preparedHistory) (llm.Request, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	schemas := l.schemas()
 	if l.wire.Frame == nil {
 		// A request assembled outside a turn (Run settles the frame first).
 		if err := l.settleFrame(); err != nil {
 			return llm.Request{}, err
 		}
+	}
+
+	// Stage 2 (late wire tool lowering): lower ToolCallBlock and
+	// ToolResultBlock entries into <tool_call>/<tool_response> text only after
+	// compaction, eviction, and PreStep passes have finalized the structured
+	// history. Lowering runs before recordPreparedDrops so emptied
+	// reasoning-only assistant messages between a lowered tool result and a
+	// following user message record MergedAdjacentUser accurately.
+	textOnlyTools := llm.RequiresTextOnlyToolHistory(ctx, l.cfg.Provider, l.cfg.Model)
+	if !prepared.customPrepared && textOnlyTools {
+		replay := prepared.replay
+		if replay.Messages == nil && len(prepared.messages) > 0 {
+			replay = llm.ReplayHistory{Messages: prepared.messages, Drops: prepared.drops}
+		}
+		prepared.messages, prepared.drops = replay.LowerToolHistoryContext(ctx, l.cfg.Provider, l.cfg.Model)
 	}
 
 	if err := l.recordPreparedDrops(prepared); err != nil {
@@ -3239,7 +3329,11 @@ func (l *Loop) assembleRequest(ctx context.Context, prepared preparedHistory) (l
 	}
 
 	if l.cfg.AssertInvariant {
-		if err := session.AssertModelVisible(l.log, request.Messages); err != nil {
+		textOnlyForReq := textOnlyTools
+		if request.Model != l.cfg.Model {
+			textOnlyForReq = llm.RequiresTextOnlyToolHistory(ctx, l.cfg.Provider, request.Model)
+		}
+		if err := session.AssertModelVisibleFor(l.log, request.Messages, textOnlyForReq); err != nil {
 			return llm.Request{}, err
 		}
 	}
@@ -3330,7 +3424,7 @@ func (l *Loop) streamResponse(ctx context.Context, request llm.Request) (resp ll
 	// The estimate is over the request as finally shaped, after every waterfall
 	// — comparing against anything else would be measuring a prompt that was
 	// not sent.
-	l.lastEstimate = CountRequestTokens(request.System, request.Tools, request.Messages)
+	l.lastEstimate = l.tokenCache.CountRequestTokens(request.System, request.Tools, request.Messages)
 
 	stream, err := l.cfg.Provider.Stream(ctx, request)
 	if err != nil {

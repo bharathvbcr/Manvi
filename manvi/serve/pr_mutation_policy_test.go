@@ -1,6 +1,7 @@
 package serve
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
@@ -71,8 +72,13 @@ func TestPostureHostDoesNotDemoteRemotePRMutations(t *testing.T) {
 		// hard command.remote_pr_mutation. The forms it does not read (a full
 		// API URL, a global -R before api, a GraphQL payload in a file) still
 		// reach command.not_allowed, which Manvi's own guard raises to Hard.
+		// Unreadable `env -S` wrappers fail closed even earlier in
+		// forcePushRefusal under command.force_push.
 		// Either way the refusal is hard and never demoted.
-		if d.Rule != policy.RuleCommandRemotePrMutation && d.Rule != policy.RuleCommandNotAllowed {
+		allowedRule := d.Rule == policy.RuleCommandRemotePrMutation ||
+			d.Rule == policy.RuleCommandNotAllowed ||
+			((cmd == `env -S ""` || cmd == "env -S") && d.Rule == policy.RuleCommandForcePush)
+		if !allowedRule {
 			t.Errorf("%q: rule = %q, want %q or %q", cmd, d.Rule, policy.RuleCommandRemotePrMutation, policy.RuleCommandNotAllowed)
 		}
 		if d.Severity != policy.Hard {
@@ -181,9 +187,6 @@ func TestBranchPinnedPushPolicyBlocksUnsafeTargetsAndMergesAsHardUnderPostureHos
 		"git push origin refs/heads/" + pinned,
 		"git push origin HEAD:refs/heads/" + pinned,
 		"git push origin " + pinned + ":refs/heads/" + pinned,
-		"git -c user.name=bot push origin refs/heads/" + pinned,
-		"env -u FOO git -c user.name=bot push origin refs/heads/" + pinned,
-		"git.exe -c user.name=bot push origin refs/heads/" + pinned,
 	} {
 		d := decodeDecision(t, roundTrip(t, hostOpts(), commandCheckWith(t, CommandCheckParams{
 			Command:           cmd,
@@ -192,6 +195,23 @@ func TestBranchPinnedPushPolicyBlocksUnsafeTargetsAndMergesAsHardUnderPostureHos
 		if d.Action != policy.Allow {
 			t.Errorf("allowed branch-pinned push %q: got action=%q rule=%q severity=%q reason=%q, want allow",
 				cmd, d.Action, d.Rule, d.Severity, d.Reason)
+		}
+	}
+
+	// DevCouncil's hard git-read/global-option rung refuses `git -c` even on a
+	// branch-pinned push so a command cannot inject arbitrary git config.
+	for _, cmd := range []string{
+		"git -c user.name=bot push origin refs/heads/" + pinned,
+		"env -u FOO git -c user.name=bot push origin refs/heads/" + pinned,
+		"git.exe -c user.name=bot push origin refs/heads/" + pinned,
+	} {
+		d := decodeDecision(t, roundTrip(t, hostOpts(), commandCheckWith(t, CommandCheckParams{
+			Command:           cmd,
+			AllowedPushBranch: pinned,
+		}))[0])
+		if d.Action != policy.Deny || d.Severity != policy.Hard || d.Rule != policy.RuleCommandGitReadArgument {
+			t.Errorf("git -c push %q: got action=%q rule=%q severity=%q reason=%q, want hard %s",
+				cmd, d.Action, d.Rule, d.Severity, d.Reason, policy.RuleCommandGitReadArgument)
 		}
 	}
 
@@ -267,8 +287,19 @@ func TestPostureHostBlocksNormalizedGitForcePushWithoutBranchPin(t *testing.T) {
 		"env -u FOO command -p git.exe push -f origin main",
 		"exec -a g git.exe push --force-with-lease origin main",
 		`env -S "git.exe push --force origin main"`,
+		`env -S ""`,
+		`env -S "$CMD"`,
+		"env -S",
 		"echo $(git.exe push -f origin main)",
 		"echo ok && GIT.EXE push origin +HEAD:refs/heads/main",
+		"git -c alias.p=push p --force origin main",
+		"git -calias.p=push p -f origin main",
+		"git -c ALIAS.p=push p --force origin main",
+		"git --config-env alias.p=GIT_PUSH_CMD p --force origin main",
+		"git --config-env=alias.p=GIT_PUSH_CMD p --force origin main",
+		"git --config-env= p --force origin main",
+		"git -c",
+		"git --config-env",
 	} {
 		d := decodeDecision(t, roundTrip(t, hostOpts(), commandCheckWith(t, CommandCheckParams{
 			Command:         cmd,
@@ -278,6 +309,10 @@ func TestPostureHostBlocksNormalizedGitForcePushWithoutBranchPin(t *testing.T) {
 			t.Errorf("%q: got action=%q rule=%q severity=%q demoted=%q, want Hard deny %q",
 				cmd, d.Action, d.Rule, d.Severity, d.Demoted, policy.RuleCommandForcePush)
 		}
+		if strings.Contains(d.Reason, "branch-pinned") {
+			t.Errorf("%q: reason %q should not reference branch-pinned push policy when no branch pin is set",
+				cmd, d.Reason)
+		}
 	}
 
 	// Non-force pushes and -o push options must not be misclassified as force pushes.
@@ -286,10 +321,24 @@ func TestPostureHostBlocksNormalizedGitForcePushWithoutBranchPin(t *testing.T) {
 		"git.exe push -o +opt origin feat/ok",
 		"git.exe push -ofoo origin feat/ok",
 		"git push --no-force-with-lease origin feat/ok",
+		"git -c user.name=Bot push origin feat/ok",
 	} {
 		if isForcePushCommand(cmd) {
 			t.Errorf("isForcePushCommand(%q) = true, want false", cmd)
 		}
+	}
+
+	// A non-alias git -c push is not a force push, so it must not be refused as
+	// one. It is still refused: DevCouncil's hard git-read/global-option rung
+	// denies `git -c` on every push (it can inject arbitrary git config), the
+	// same rung TestBranchPinnedPushPolicyBlocksUnsafeTargetsAndMergesAsHardUnderPostureHost
+	// pins for branch-pinned pushes.
+	const benignCmd = "git -c user.name=Bot push origin feat/ok"
+	if d := decodeDecision(t, roundTrip(t, hostOpts(), commandCheckWith(t, CommandCheckParams{
+		Command: benignCmd,
+	}))[0]); d.Action != policy.Deny || d.Severity != policy.Hard || d.Rule != policy.RuleCommandGitReadArgument {
+		t.Errorf("%q: got action=%q rule=%q severity=%q reason=%q, want hard %s (not %s)",
+			benignCmd, d.Action, d.Rule, d.Severity, d.Reason, policy.RuleCommandGitReadArgument, policy.RuleCommandForcePush)
 	}
 
 	// PostureHost.demote must never demote RuleCommandForcePush or soft denials targeting a force push.
@@ -301,6 +350,142 @@ func TestPostureHostBlocksNormalizedGitForcePushWithoutBranchPin(t *testing.T) {
 		got := PostureHost.demote(d, "host")
 		if got.Action != policy.Deny || got.Demoted != "" {
 			t.Fatalf("PostureHost.demote demoted force push %+v -> %+v", d, got)
+		}
+	}
+}
+
+func TestASTGuardsBlockGroupedSubstitutedAndCompoundCommands(t *testing.T) {
+	const pinned = "feat/fix-ci-123"
+
+	// Branch-pinned push: grouped, nested, process-substituted, control-flow,
+	// leading-redirection, escaped, and fail-closed syntax/dynamic forms must
+	// all return Hard command.branch_pinned_push with empty Demoted.
+	for _, cmd := range []string{
+		"(git push origin main)",
+		"{ git push origin main; }",
+		"(git push origin refs/heads/other-branch)",
+		"(git push origin --tags)",
+		"{ git push origin --delete " + pinned + "; }",
+		"cat <(git push origin refs/heads/other-branch)",
+		"tee >(git push origin main)",
+		"( (git push origin main) )",
+		"{ (git push origin main); }",
+		"if true; then git push origin main; fi",
+		"for i in 1; do git push origin main; done",
+		"while false; do git push origin main; done",
+		"case x in x) git push origin main ;; esac",
+		"f() { git push origin main; }",
+		"> /dev/null git push origin main",
+		"2>&1 git push origin main",
+		`\git push origin main`,
+		"$'git' push origin main",
+		// Fail-closed on syntax errors and dynamic command/git words.
+		"(git push origin main",
+		"{ git push origin main",
+		`"$CMD" push origin main`,
+		`$(echo git) push origin main`,
+		`git "$SUBCMD" origin main`,
+		`git push origin "$BRANCH"`,
+	} {
+		d := decodeDecision(t, roundTrip(t, hostOpts(), commandCheckWith(t, CommandCheckParams{
+			Command:           cmd,
+			AllowedPushBranch: pinned,
+			AllowedCommands:   []string{cmd},
+		}))[0])
+		if d.Action != policy.Deny || d.Severity != policy.Hard || d.Rule != RuleBranchPinnedPush || d.Demoted != "" {
+			t.Errorf("branch-pinned %q: got action=%q severity=%q rule=%q demoted=%q, want Hard deny %q",
+				cmd, d.Action, d.Severity, d.Rule, d.Demoted, RuleBranchPinnedPush)
+		}
+	}
+
+	// Compliant branch-pinned pushes and non-mutating commands inside subshells
+	// and brace groups must remain allowed.
+	for _, cmd := range []string{
+		"(git push origin refs/heads/" + pinned + ")",
+		"{ git push origin refs/heads/" + pinned + "; }",
+		"(gh api repos/{owner}/{repo}/pulls/7)",
+		"{ gh pr view 7; }",
+		`env FOO="$BAR" git status`,
+	} {
+		d := decodeDecision(t, roundTrip(t, hostOpts(), commandCheckWith(t, CommandCheckParams{
+			Command:           cmd,
+			AllowedPushBranch: pinned,
+		}))[0])
+		if d.Action != policy.Allow {
+			t.Errorf("allowed grouped branch-pinned %q: got action=%q rule=%q severity=%q reason=%q, want allow",
+				cmd, d.Action, d.Rule, d.Severity, d.Reason)
+		}
+	}
+
+	// Unpinned PostureHost: grouped, substituted, control-flow, leading-redirection,
+	// and fail-closed syntax/dynamic force-push forms must return Hard command.force_push.
+	for _, cmd := range []string{
+		"(git.exe push --force origin other)",
+		"{ git.exe push --force origin other; }",
+		"( (git.exe push --force origin other) )",
+		"cat <(git.exe push --force origin other)",
+		"tee >(git.exe push -f origin other)",
+		"if true; then git.exe push --force origin other; fi",
+		"for i in 1; do git.exe push --force-with-lease origin other; done",
+		"f() { git.exe push origin +other; }",
+		"> /dev/null git.exe push --force origin other",
+		"(git push --force origin other",
+		`"$CMD" push --force origin other`,
+		`$(echo git) push --force origin other`,
+		`git "$SUBCMD" --force origin other`,
+		`git push "$FLAG" origin other`,
+	} {
+		d := decodeDecision(t, roundTrip(t, hostOpts(), commandCheckWith(t, CommandCheckParams{
+			Command:         cmd,
+			AllowedCommands: []string{cmd},
+		}))[0])
+		if d.Action != policy.Deny || d.Severity != policy.Hard || d.Rule != policy.RuleCommandForcePush || d.Demoted != "" {
+			t.Errorf("force-push %q: got action=%q severity=%q rule=%q demoted=%q, want Hard deny %q",
+				cmd, d.Action, d.Severity, d.Rule, d.Demoted, policy.RuleCommandForcePush)
+		}
+	}
+
+	// Grouped, substituted, control-flow, and leading-redirection remote PR
+	// mutations must return Hard deny with empty Demoted under PostureHost.
+	for _, cmd := range []string{
+		"(gh pr merge 1)",
+		"{ gh pr close 7; }",
+		"( (gh pr merge 1) )",
+		"cat <(gh pr merge 1)",
+		"tee >(gh pr close 7)",
+		"if true; then gh pr merge 1; fi",
+		"for i in 1; do gh pr close 7; done",
+		"f() { gh api --method=PUT repos/{owner}/{repo}/pulls/42/merge; }",
+		"> /dev/null gh pr merge 1",
+	} {
+		d := decodeDecision(t, roundTrip(t, hostOpts(), commandCheckWith(t, CommandCheckParams{
+			Command: cmd,
+		}))[0])
+		if d.Action != policy.Deny || d.Severity != policy.Hard || d.Demoted != "" {
+			t.Errorf("remote PR mutation %q: got action=%q severity=%q rule=%q demoted=%q, want Hard deny",
+				cmd, d.Action, d.Severity, d.Rule, d.Demoted)
+		}
+		if d.Rule != policy.RuleCommandRemotePrMutation && d.Rule != policy.RuleCommandNotAllowed {
+			t.Errorf("remote PR mutation %q: got rule=%q, want %q or %q",
+				cmd, d.Rule, policy.RuleCommandRemotePrMutation, policy.RuleCommandNotAllowed)
+		}
+	}
+
+	// Harmless non-mutating commands under PostureHost without AllowedPushBranch
+	// must not regress.
+	for _, cmd := range []string{
+		"(gh api repos/{owner}/{repo}/pulls/7)",
+		"{ gh pr view 7; }",
+		"echo $(date)",
+		`git log -1 --format=%s "$b"`,
+		`env FOO="$BAR" git status`,
+	} {
+		d := decodeDecision(t, roundTrip(t, hostOpts(), commandCheckWith(t, CommandCheckParams{
+			Command: cmd,
+		}))[0])
+		if d.Action != policy.Allow {
+			t.Errorf("harmless %q: got action=%q rule=%q severity=%q reason=%q, want allow",
+				cmd, d.Action, d.Rule, d.Severity, d.Reason)
 		}
 	}
 }

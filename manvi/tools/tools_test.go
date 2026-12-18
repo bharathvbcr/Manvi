@@ -197,8 +197,8 @@ func TestDynamicToolActivationAndSearch(t *testing.T) {
 		t.Fatalf("activate verify_task failed: %v", err)
 	}
 	// verify_task should activate both verify_task and checkout_task
-	if len(activated) != 1 || activated[0] != "verify_task" {
-		t.Fatalf("unexpected activation return: %v", activated)
+	if !slices.Equal(activated, []string{"checkout_task", "verify_task"}) {
+		t.Fatalf("unexpected activation return: %v, want [checkout_task verify_task]", activated)
 	}
 	newActive := r.ActiveSchemas()
 	var names []string
@@ -373,4 +373,136 @@ func TestRegistrySchemaConcurrentReads(t *testing.T) {
 		}
 	}()
 	wg.Wait()
+}
+
+func TestSearchTokenizedAndRanked(t *testing.T) {
+	r := NewRegistry(bus.New())
+	noop := func(context.Context, Call) Result { return Result{Text: "ok"} }
+	mustReg := func(name, group, desc string, extended bool) {
+		t.Helper()
+		if err := r.Register(Tool{
+			Schema: llm.ToolSchema{
+				Name:        name,
+				Description: desc,
+				InputSchema: json.RawMessage(`{"type":"object"}`),
+			},
+			Group:    group,
+			Extended: extended,
+			Handler:  noop,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	mustReg("a_helper", GroupCore, "Helper that mentions git commit in its description", false)
+	mustReg("git_commit", GroupGit, "Create a commit on the current branch", true)
+	mustReg("z_notes", GroupCore, "Notes about code graph architecture", false)
+	mustReg("devcouncil_graph_query", GroupNav, "Query the repository code graph", true)
+
+	// Multi-word query "git commit" must match git_commit and rank it above description-only hits.
+	gitRes := r.Search("git commit")
+	if len(gitRes) != 2 {
+		t.Fatalf("Search(\"git commit\") returned %d results (%+v), want 2", len(gitRes), gitRes)
+	}
+	if gitRes[0].Name != "git_commit" {
+		t.Fatalf("Search(\"git commit\")[0] = %q, want \"git_commit\" ranked ahead of description-only match %q", gitRes[0].Name, gitRes[1].Name)
+	}
+
+	// Multi-word query "code graph" must match devcouncil_graph_query and rank it above description-only hits.
+	graphRes := r.Search("code graph")
+	if len(graphRes) != 2 {
+		t.Fatalf("Search(\"code graph\") returned %d results (%+v), want 2", len(graphRes), graphRes)
+	}
+	if graphRes[0].Name != "devcouncil_graph_query" {
+		t.Fatalf("Search(\"code graph\")[0] = %q, want \"devcouncil_graph_query\" ranked ahead of description-only match %q", graphRes[0].Name, graphRes[1].Name)
+	}
+}
+
+func TestActivateDetailedAtomicAndSeparatesPrerequisites(t *testing.T) {
+	r := NewRegistry(bus.New())
+	noop := func(context.Context, Call) Result { return Result{Text: "ok"} }
+	mustReg := func(tl Tool) {
+		t.Helper()
+		tl.Handler = noop
+		tl.Schema.InputSchema = json.RawMessage(`{"type":"object"}`)
+		if err := r.Register(tl); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	mustReg(Tool{Schema: llm.ToolSchema{Name: "read_file"}, Group: GroupCore, Extended: false})
+	mustReg(Tool{Schema: llm.ToolSchema{Name: "devmap_find"}, Group: GroupNav, Extended: true})
+	mustReg(Tool{Schema: llm.ToolSchema{Name: "checkout_task"}, Group: GroupTask, Extended: true})
+	mustReg(Tool{Schema: llm.ToolSchema{Name: "verify_task"}, Group: GroupTask, Extended: true, Requires: []string{"checkout_task"}})
+
+	r.EnableDynamic()
+
+	var events []ActivationEvent
+	r.OnActivationChange(func(ev ActivationEvent) {
+		events = append(events, ev)
+	})
+
+	beforeSchemas := r.ActiveSchemas()
+	if _, err := r.ActivateDetailed(GroupNav, "unknown"); err == nil {
+		t.Fatal("expected error for ActivateDetailed(GroupNav, \"unknown\"), got nil")
+	}
+	afterErrSchemas := r.ActiveSchemas()
+	if len(afterErrSchemas) != len(beforeSchemas) {
+		t.Fatalf("failed ActivateDetailed mutated active schemas: before=%d after=%d", len(beforeSchemas), len(afterErrSchemas))
+	}
+	if len(events) != 0 {
+		t.Fatalf("failed ActivateDetailed fired %d activation events, want 0", len(events))
+	}
+	if r.IsActive("devmap_find") {
+		t.Fatal("failed ActivateDetailed left GroupNav tool active in memory")
+	}
+
+	res, err := r.ActivateDetailed("verify_task")
+	if err != nil {
+		t.Fatalf("ActivateDetailed(\"verify_task\") failed: %v", err)
+	}
+	if !slices.Equal(res.Direct, []string{"verify_task"}) {
+		t.Fatalf("Direct = %v, want [verify_task]", res.Direct)
+	}
+	if !slices.Equal(res.Prerequisites, []string{"checkout_task"}) {
+		t.Fatalf("Prerequisites = %v, want [checkout_task]", res.Prerequisites)
+	}
+	if !slices.Equal(res.Activated, []string{"checkout_task", "verify_task"}) {
+		t.Fatalf("Activated = %v, want [checkout_task verify_task]", res.Activated)
+	}
+	if len(events) != 1 || !slices.Equal(events[0].Tools, []string{"checkout_task", "verify_task"}) {
+		t.Fatalf("activation callback received %+v, want single event with [checkout_task verify_task]", events)
+	}
+}
+
+func TestExtendedGroupsSorted(t *testing.T) {
+	r := NewRegistry(bus.New())
+	noop := func(context.Context, Call) Result { return Result{Text: "ok"} }
+	for _, tc := range []struct {
+		name     string
+		group    string
+		extended bool
+	}{
+		{"core_read", GroupCore, false},
+		{"web_fetch", GroupWeb, true},
+		{"git_commit", GroupGit, true},
+		{"git_status", GroupGit, true},
+		{"work_list", GroupWork, true},
+		{"ask_q", GroupQuestion, true},
+	} {
+		if err := r.Register(Tool{
+			Schema:   llm.ToolSchema{Name: tc.name, InputSchema: json.RawMessage(`{"type":"object"}`)},
+			Group:    tc.group,
+			Extended: tc.extended,
+			Handler:  noop,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	got := r.ExtendedGroups()
+	want := []string{GroupGit, GroupQuestion, GroupWeb, GroupWork}
+	if !slices.Equal(got, want) {
+		t.Fatalf("ExtendedGroups() = %v, want %v", got, want)
+	}
 }
