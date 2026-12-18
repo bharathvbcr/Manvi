@@ -391,6 +391,7 @@ func sandboxCommand(ctx context.Context, stdin io.Reader, stdout, stderr io.Writ
 			}
 			if egressProxy != nil {
 				cSpec.ProxyAddr = egressProxy.Addr()
+				cSpec.ProxySocketPath = egressProxy.UnixSocketPath()
 			}
 			w, wErr := cliWrapSandboxContainer(ctx, cSpec, opts.command)
 			if wErr != nil {

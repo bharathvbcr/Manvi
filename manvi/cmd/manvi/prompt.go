@@ -86,6 +86,9 @@ type PromptOptions struct {
 	// turn, from tools.Registry.ActiveGroups. Guidance for a group the model
 	// does not hold is context spent on a capability that is not there.
 	ActiveGroups []string
+	// AvailableExtendedGroups names the registered Extended tool groups that
+	// dynamic discovery can load on demand, from tools.Registry.ExtendedGroups.
+	AvailableExtendedGroups []string
 	// CodeMapAvailable reports whether the code graph can actually be reached
 	// this turn: the navigation tools are held or can be activated, and an
 	// index and a binary exist behind them.
@@ -422,7 +425,7 @@ func promptRouter(reg *flags.Registry, opts PromptOptions) *prompt.Router {
 		// rest can be fetched reaches for the nearest listed tool instead of
 		// the right one.
 		r.Vary("tool-discovery", 46, true, func(prompt.RouterConfig) string {
-			return toolDiscoverySection()
+			return toolDiscoverySection(opts.AvailableExtendedGroups)
 		})
 	}
 	r.Vary("working-method", 50, false,
@@ -826,13 +829,30 @@ func toolContractSection(dynamic, codeMap bool) string {
 // It is the other half of dynamic loading. Narrowing the set without it does
 // not make a model ask for what is missing; it makes it answer with what is
 // present, which is how "which task next?" gets answered by list_dir.
-func toolDiscoverySection() string {
+func toolDiscoverySection(extendedGroups []string) string {
+	seen := make(map[string]bool, len(extendedGroups))
+	groups := make([]string, 0, len(extendedGroups))
+	for _, g := range extendedGroups {
+		g = strings.TrimSpace(g)
+		if g == "" || seen[g] {
+			continue
+		}
+		seen[g] = true
+		groups = append(groups, g)
+	}
+	sort.Strings(groups)
+
+	groupList := "git, task, nav, subagent, artifact, mcp"
+	if len(groups) > 0 {
+		groupList = strings.Join(groups, ", ")
+	}
 	return "Loading more tools:\n" +
-		"  - The listed tools are a working set. Task lifecycle, code-graph navigation,\n" +
-		"    sub-agents, artifacts and MCP tools exist but are not loaded yet.\n" +
-		"  - devcouncil_search_tools finds them by keyword or group and costs no context.\n" +
-		"  - devcouncil_activate_tools loads them by name or by group — git, task, nav, subagent,\n" +
-		"    artifact, mcp — and they are callable from the next step onward.\n" +
+		"  - The listed tools are a working set. Additional extended tool groups exist\n" +
+		"    (" + groupList + ") but are not loaded yet.\n" +
+		"  - devcouncil_search_tools finds them by keyword or group and costs no context\n" +
+		"    (pass activate=true with a specific query to load bounded matches in one call).\n" +
+		"  - devcouncil_activate_tools loads them by name, MCP tool alias, or group — " + groupList + " —\n" +
+		"    and they are callable from the next step onward.\n" +
 		"  - When no listed tool does what the step needs, search and activate. Do not\n" +
 		"    substitute the closest listed tool, and do not report the work impossible."
 }

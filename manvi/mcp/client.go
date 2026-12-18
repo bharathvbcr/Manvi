@@ -518,6 +518,7 @@ func newClientWithContext(ctx context.Context, cfg ServerConfig) (*Client, error
 			}
 			if egressProxy != nil {
 				cSpec.ProxyAddr = egressProxy.Addr()
+				cSpec.ProxySocketPath = egressProxy.UnixSocketPath()
 			}
 			w, wErr := wrapSandboxContainer(ctx, cSpec, childArgv)
 			if wErr != nil {

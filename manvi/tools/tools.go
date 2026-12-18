@@ -36,6 +36,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unicode"
 
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/internal/hygiene"
@@ -93,6 +94,16 @@ type ActivationEvent struct {
 	Tools     []string
 	Groups    []string
 	Reason    string
+}
+
+// ActivationResult describes the newly active tools produced by ActivateDetailed.
+type ActivationResult struct {
+	// Activated lists all newly active tools (Direct + Prerequisites, sorted).
+	Activated []string
+	// Direct lists requested tools that became newly active (sorted).
+	Direct []string
+	// Prerequisites lists transitive Requires tools that became newly active (sorted).
+	Prerequisites []string
 }
 
 // ToolSummary is a compact descriptive summary of a registered tool for discovery.
@@ -682,14 +693,28 @@ func (r *Registry) OnActivationChange(fn func(ActivationEvent)) {
 }
 
 // Activate marks named tools or entire tool groups as active in the offered set.
-// It also transitively activates any prerequisite tools declared in Requires.
+// It also transitively activates any prerequisite tools declared in Requires
+// and returns all newly active tools (both direct and prerequisites).
 func (r *Registry) Activate(namesOrGroups ...string) ([]string, error) {
-	r.mu.Lock()
-	if r.groupLastUsed == nil {
-		r.groupLastUsed = make(map[string]int)
+	res, err := r.ActivateDetailed(namesOrGroups...)
+	if err != nil {
+		return nil, err
 	}
+	return res.Activated, nil
+}
 
-	var newlyActivated []string
+// ActivateDetailed atomically validates and marks named tools or entire tool
+// groups as active in the offered set. If any target is unknown, zero state is
+// mutated and no activation callback is fired. Valid requests transitively
+// activate any prerequisite tools declared in Requires and return Direct,
+// Prerequisites, and their sorted union Activated.
+func (r *Registry) ActivateDetailed(namesOrGroups ...string) (ActivationResult, error) {
+	r.mu.Lock()
+
+	// Phase 1: validate all targets and resolve direct activations without
+	// mutating registry state.
+	toActivate := make(map[string]bool)
+	toTouch := make(map[string]bool)
 	for _, target := range namesOrGroups {
 		matched := false
 		// Check if target is a group name
@@ -697,10 +722,9 @@ func (r *Registry) Activate(namesOrGroups ...string) ([]string, error) {
 			if strings.EqualFold(t.Group, target) {
 				matched = true
 				if !r.active[name] {
-					r.active[name] = true
-					newlyActivated = append(newlyActivated, name)
+					toActivate[name] = true
 				} else if t.Extended {
-					r.touchGroupLocked(t, r.currentTurn)
+					toTouch[name] = true
 				}
 			}
 		}
@@ -708,29 +732,48 @@ func (r *Registry) Activate(namesOrGroups ...string) ([]string, error) {
 		if t, ok := r.tools[target]; ok {
 			matched = true
 			if !r.active[t.Schema.Name] {
-				r.active[t.Schema.Name] = true
-				newlyActivated = append(newlyActivated, t.Schema.Name)
+				toActivate[t.Schema.Name] = true
 			} else if t.Extended {
-				r.touchGroupLocked(t, r.currentTurn)
+				toTouch[t.Schema.Name] = true
 			}
 		}
 		if !matched {
 			r.mu.Unlock()
-			return nil, fmt.Errorf("tools: unknown tool or group %q", target)
+			return ActivationResult{}, fmt.Errorf("tools: unknown tool or group %q", target)
 		}
 	}
 
-	sort.Strings(newlyActivated)
-	for _, name := range newlyActivated {
+	// Phase 2: commit direct activations, group freshness, and transitive prerequisites.
+	if r.groupLastUsed == nil {
+		r.groupLastUsed = make(map[string]int)
+	}
+
+	direct := make([]string, 0, len(toActivate))
+	for name := range toActivate {
+		direct = append(direct, name)
+	}
+	sort.Strings(direct)
+	for _, name := range direct {
+		r.active[name] = true
 		if t, ok := r.tools[name]; ok && t.Extended {
 			r.appendActivationOrderLocked(name)
 			r.touchGroupLocked(t, r.currentTurn)
 		}
 	}
+	for name := range toTouch {
+		if t, ok := r.tools[name]; ok && t.Extended {
+			r.touchGroupLocked(t, r.currentTurn)
+		}
+	}
 
 	depActivated := r.resolveDependenciesLocked()
-	allActivated := append(slices.Clone(newlyActivated), depActivated...)
+	sort.Strings(depActivated)
+
+	allActivated := make([]string, 0, len(direct)+len(depActivated))
+	allActivated = append(allActivated, direct...)
+	allActivated = append(allActivated, depActivated...)
 	sort.Strings(allActivated)
+
 	groups := r.groupsForToolsLocked(allActivated)
 	cb := r.onActivationChange
 	r.mu.Unlock()
@@ -743,7 +786,41 @@ func (r *Registry) Activate(namesOrGroups ...string) ([]string, error) {
 			Reason:    "activate",
 		})
 	}
-	return newlyActivated, nil
+	return ActivationResult{
+		Activated:     allActivated,
+		Direct:        direct,
+		Prerequisites: depActivated,
+	}, nil
+}
+
+// HasTarget reports whether target matches any registered tool name or group
+// (case-insensitively for groups).
+func (r *Registry) HasTarget(target string) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if _, ok := r.tools[target]; ok {
+		return true
+	}
+	for _, t := range r.tools {
+		if t.Group != "" && strings.EqualFold(t.Group, target) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsActive reports whether the named tool is registered and currently active.
+// Outside dynamic mode, every registered tool is active.
+func (r *Registry) IsActive(name string) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if _, ok := r.tools[name]; !ok {
+		return false
+	}
+	if !r.dynamicMode {
+		return true
+	}
+	return r.active[name]
 }
 
 // Deactivate deactivates the specified tools or groups from the offered set.
@@ -1070,7 +1147,7 @@ func (r *Registry) ActiveSchemas() []llm.ToolSchema {
 	if !r.dynamicMode {
 		return r.schemasLocked(func(t Tool) bool { return !t.DynamicOnly })
 	}
-	return r.activeSchemasLocked(func(t Tool) bool { return true })
+	return r.projectDynamicSchemasLocked(r.activeSchemasLocked(func(t Tool) bool { return true }))
 }
 
 // ActiveGroupSchemas returns schemas of all currently offered active tools
@@ -1117,7 +1194,7 @@ func (r *Registry) ActiveReadOnlySchemas() []llm.ToolSchema {
 	if !r.dynamicMode {
 		return r.schemasLocked(func(t Tool) bool { return t.ReadOnly && !t.DynamicOnly })
 	}
-	return r.activeSchemasLocked(func(t Tool) bool { return t.ReadOnly })
+	return r.projectDynamicSchemasLocked(r.activeSchemasLocked(func(t Tool) bool { return t.ReadOnly }))
 }
 
 // ActiveCoreReadOnlySchemas returns core read-only active schemas, omitting
@@ -1193,6 +1270,33 @@ func (r *Registry) projectContainersLocked(out []llm.ToolSchema, filter func(Too
 	return out
 }
 
+// projectDynamicSchemasLocked projects schemas emitted in dynamic mode so
+// devcouncil_batch uses a static generic description (preserving bootstrap
+// prefix bytes across activations) and every active Batchable tool declares
+// batchability on its own schema copy without mutating stored Tool schemas.
+func (r *Registry) projectDynamicSchemasLocked(out []llm.ToolSchema) []llm.ToolSchema {
+	for i := range out {
+		if out[i].Name == BatchToolName {
+			out[i].Description = dynamicBatchToolDescription()
+			continue
+		}
+		t, ok := r.tools[out[i].Name]
+		if !ok || !t.Batchable {
+			continue
+		}
+		desc := strings.TrimRight(out[i].Description, " \t\n")
+		switch {
+		case desc == "":
+			out[i].Description = BatchableSchemaMarker
+		case strings.HasSuffix(desc, BatchableSchemaMarker):
+			out[i].Description = desc
+		default:
+			out[i].Description = desc + " " + BatchableSchemaMarker
+		}
+	}
+	return out
+}
+
 // activeSchemasLocked emits bootstrap (!Extended) active tools first in sorted
 // order, followed by dynamically activated extended tools in activation order,
 // so activating a new tool appends to the schema list rather than reshuffling
@@ -1249,35 +1353,183 @@ func (r *Registry) activeSchemasLocked(filter func(Tool) bool) []llm.ToolSchema 
 	return out
 }
 
-// Search performs a case-insensitive search across tool names, groups, and descriptions.
+// TokenizeQuery splits a search query into lowercased alphanumeric tokens on
+// whitespace, underscores, hyphens, and punctuation.
+func TokenizeQuery(query string) []string {
+	var tokens []string
+	var cur strings.Builder
+	flush := func() {
+		if cur.Len() > 0 {
+			tokens = append(tokens, cur.String())
+			cur.Reset()
+		}
+	}
+	for _, r := range strings.ToLower(query) {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			cur.WriteRune(r)
+		} else {
+			flush()
+		}
+	}
+	flush()
+	return tokens
+}
+
+// ScoreSearchMatch evaluates whether a candidate tool matches all tokens of
+// query and returns a relevance tier (lower is better):
+//   - tier 0: empty query, or exact case-insensitive match on name, group,
+//     server, or server:name
+//   - tier 1: all query tokens match in primary identity fields (name, group, server)
+//   - tier 2: at least one query token matches in primary identity fields and
+//     remaining tokens match in description
+//   - tier 3: description-only match (all query tokens match in description)
+func ScoreSearchMatch(query, name, group, server, description string) (int, bool) {
+	qTrim := strings.ToLower(strings.TrimSpace(query))
+	tokens := TokenizeQuery(qTrim)
+	if len(tokens) == 0 {
+		return 0, true
+	}
+
+	nameLower := strings.ToLower(name)
+	groupLower := strings.ToLower(group)
+	serverLower := strings.ToLower(server)
+	descLower := strings.ToLower(description)
+
+	if qTrim == nameLower ||
+		(groupLower != "" && qTrim == groupLower) ||
+		(serverLower != "" && (qTrim == serverLower || qTrim == serverLower+":"+nameLower)) {
+		return 0, true
+	}
+
+	primaryHits := 0
+	for _, tok := range tokens {
+		inPrimary := strings.Contains(nameLower, tok) ||
+			strings.Contains(groupLower, tok) ||
+			strings.Contains(serverLower, tok)
+		if inPrimary {
+			primaryHits++
+			continue
+		}
+		if !strings.Contains(descLower, tok) {
+			return 0, false
+		}
+	}
+
+	switch {
+	case primaryHits == len(tokens):
+		return 1, true
+	case primaryHits > 0:
+		return 2, true
+	default:
+		// If the query is a single underscore-joined identifier (e.g. "graph_query")
+		// and matched nothing in name/group/server, require the literal identifier
+		// in description so unrelated prose words do not false-positive.
+		if !strings.ContainsAny(qTrim, " \t\r\n") && strings.Contains(qTrim, "_") && !strings.Contains(descLower, qTrim) {
+			return 0, false
+		}
+		return 3, true
+	}
+}
+
+// RankToolSummaries sorts summaries in place by relevance tier for query, then
+// by Name, then by Server.
+func RankToolSummaries(query string, summaries []ToolSummary) {
+	if len(summaries) <= 1 {
+		return
+	}
+	tiers := make([]int, len(summaries))
+	for i, s := range summaries {
+		tier, _ := ScoreSearchMatch(query, s.Name, s.Group, s.Server, s.Description)
+		tiers[i] = tier
+	}
+	idx := make([]int, len(summaries))
+	for i := range idx {
+		idx[i] = i
+	}
+	sort.Slice(idx, func(a, b int) bool {
+		ia, ib := idx[a], idx[b]
+		if tiers[ia] != tiers[ib] {
+			return tiers[ia] < tiers[ib]
+		}
+		if summaries[ia].Name != summaries[ib].Name {
+			return summaries[ia].Name < summaries[ib].Name
+		}
+		return summaries[ia].Server < summaries[ib].Server
+	})
+	ranked := make([]ToolSummary, len(summaries))
+	for i, orig := range idx {
+		ranked[i] = summaries[orig]
+	}
+	copy(summaries, ranked)
+}
+
+// Search performs a tokenized, relevance-ranked search across tool names,
+// groups, and descriptions. All query tokens must match; name/group hits rank
+// above description-only hits, with ties broken by tool name.
 func (r *Registry) Search(query string) []ToolSummary {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
-	q := strings.ToLower(strings.TrimSpace(query))
-	var out []ToolSummary
+	type scored struct {
+		summary ToolSummary
+		tier    int
+	}
+	var matches []scored
 	for _, t := range r.tools {
-		nameMatch := strings.Contains(strings.ToLower(t.Schema.Name), q)
-		groupMatch := strings.Contains(strings.ToLower(t.Group), q)
-		descMatch := strings.Contains(strings.ToLower(t.Schema.Description), q)
-		if q == "" || nameMatch || groupMatch || descMatch {
-			out = append(out, ToolSummary{
+		tier, ok := ScoreSearchMatch(query, t.Schema.Name, t.Group, "", t.Schema.Description)
+		if !ok {
+			continue
+		}
+		matches = append(matches, scored{
+			summary: ToolSummary{
 				Name:        t.Schema.Name,
 				Group:       t.Group,
 				Description: t.Schema.Description,
 				Active:      !r.dynamicMode || r.active[t.Schema.Name],
 				ReadOnly:    t.ReadOnly,
 				Extended:    t.Extended,
-			})
-		}
+			},
+			tier: tier,
+		})
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	sort.Slice(matches, func(i, j int) bool {
+		if matches[i].tier != matches[j].tier {
+			return matches[i].tier < matches[j].tier
+		}
+		return matches[i].summary.Name < matches[j].summary.Name
+	})
+	out := make([]ToolSummary, len(matches))
+	for i, m := range matches {
+		out[i] = m.summary
+	}
 	return out
 }
 
 // ListSummaries returns summaries of all registered tools.
 func (r *Registry) ListSummaries() []ToolSummary {
 	return r.Search("")
+}
+
+// ExtendedGroups returns the sorted unique group names of all registered
+// Extended tools. Deterministic ordering keeps dynamically generated schemas
+// and prompt sections cache-stable across turns.
+func (r *Registry) ExtendedGroups() []string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	seen := map[string]bool{}
+	for _, t := range r.tools {
+		if !t.Extended || t.Group == "" {
+			continue
+		}
+		seen[t.Group] = true
+	}
+	out := make([]string, 0, len(seen))
+	for group := range seen {
+		out = append(out, group)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // ActiveGroups names the groups that have at least one tool in the offered set,
@@ -1838,6 +2090,21 @@ const BatchToolName = "devcouncil_batch"
 // MaxBatchCalls is the most calls one batch may carry.
 const MaxBatchCalls = 16
 
+// BatchableSchemaMarker is appended to each active Batchable tool's schema
+// description in dynamic mode so devcouncil_batch does not enumerate individual
+// tool names and bootstrap schema prefixes stay byte-stable across activations.
+const BatchableSchemaMarker = "Batchable in devcouncil_batch."
+
+func dynamicBatchToolDescription() string {
+	return "Run up to 16 independent read-only lookups in one step, concurrently, and get back " +
+		"only the lines you ask for. Name each tool in full. A batch may carry any active tool " +
+		"marked batchable in its description. " +
+		"Use it whenever you would otherwise make several lookups one step at a time. Calls cannot " +
+		"use each other's results; anything that writes, runs a command or activates tools is refused " +
+		"inside a batch. Per call: match keeps only lines matching a regular expression, max_lines " +
+		"caps the lines kept (default 200)."
+}
+
 func batchToolDescription(batchable ...string) string {
 	names := slices.Clone(batchable)
 	slices.Sort(names)
@@ -1978,9 +2245,21 @@ func inactiveMessage(tool Tool) string {
 // refuses a call before dispatch give the model the same recovery hint dispatch
 // would have.
 func (r *Registry) InactiveNote(name string) (string, bool) {
+	return r.inactiveNote(name, false)
+}
+
+// InactiveReadOnlyNote is like InactiveNote, restricted to tools marked
+// ReadOnly. Read-only dynamic turns use it so inactive read-only lookups still
+// receive activation guidance while inactive writable tools receive the generic
+// refusal.
+func (r *Registry) InactiveReadOnlyNote(name string) (string, bool) {
+	return r.inactiveNote(name, true)
+}
+
+func (r *Registry) inactiveNote(name string, readOnlyOnly bool) (string, bool) {
 	r.mu.RLock()
 	tool, ok := r.tools[name]
-	inactive := ok && r.dynamicMode && !r.active[name]
+	inactive := ok && r.dynamicMode && !r.active[name] && (!readOnlyOnly || tool.ReadOnly)
 	r.mu.RUnlock()
 	if !inactive {
 		return "", false

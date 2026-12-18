@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "Tier 2 container `EgressAllowlist` mode on native Linux (`docker` and `podman`) now enforces domain allowlisting at the kernel network namespace boundary via `--network=none`, bind-mounting only the per-session `EgressProxy` Unix socket (`0666` inside a `0700` host directory) and a read-only statically linked Go loopback forwarder (`manvi-proxy-bridge`) into `/run/manvi-proxy/`, and removes `host.docker.internal` proxy URL rewriting. Non-Linux hosts and VM-backed runtimes (`darwin`, `windows`, `apple_container`, `colima`, `orbstack`, `rancher`) now fail closed for container `EgressAllowlist` with an actionable error instead of attaching to the default bridge."
+}

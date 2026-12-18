@@ -443,3 +443,63 @@ func TestAssertModelVisibleWithPrepareHistoryForLoweredToolBlocks(t *testing.T) 
 		t.Fatalf("tampered lowered tool call: err = %v, want *InvariantError", err)
 	}
 }
+
+func TestAssertModelVisibleForLoweredToolResultMergedAcrossEmptiedAssistant(t *testing.T) {
+	log := NewLog()
+	if _, err := log.Append(UserMessage, MessageData{
+		Message: llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "check a.go"}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := log.Append(AssistantMessage, MessageData{
+		Message: llm.Message{
+			Role: llm.RoleAssistant,
+			Content: []llm.ContentBlock{llm.ToolCallBlock{
+				ID:        "call-1",
+				Name:      "read_file",
+				Arguments: []byte(`{"path":"a.go"}`),
+			}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := log.Append(ToolResult, ToolResultData{
+		ToolCallID: "call-1",
+		Text:       "package main",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := log.Append(AssistantMessage, MessageData{
+		Message: llm.Message{
+			Role:       llm.RoleAssistant,
+			Provenance: &llm.AssistantProvenance{Provider: "local", Model: "qwen2.5-coder:32b"},
+			Content:    []llm.ContentBlock{llm.ReasoningBlock{Text: "truncated private thought"}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := log.Append(UserMessage, MessageData{
+		Message: llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "continue"}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	proj, err := log.projected()
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepared, drops := llm.PrepareHistoryFor(proj, testTextOnlyToolProvider{}, "qwen2.5-coder:32b")
+	if len(drops) != 1 || !drops[0].Emptied || !drops[0].MergedAdjacentUser {
+		t.Fatalf("drops = %+v, want Emptied=true MergedAdjacentUser=true", drops)
+	}
+	if len(prepared) != 3 {
+		t.Fatalf("prepared = %d messages, want 3 (tool result merged with follow-up user)", len(prepared))
+	}
+	if err := AssertModelVisibleFor(log, prepared, true); err != nil {
+		t.Fatalf("AssertModelVisibleFor(text-only) failed on merged lowered tool result: %v", err)
+	}
+	var strictErr *InvariantError
+	if err := AssertModelVisible(log, prepared); !errors.As(err, &strictErr) {
+		t.Fatalf("AssertModelVisible accepted lowered merged user message: err = %v", err)
+	}
+}

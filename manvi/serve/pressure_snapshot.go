@@ -9,7 +9,7 @@ import (
 
 // PressureSnapshotFromHostState builds the pressure view a CLI process's
 // native tools act on (build-parallelism clamp, forge-route's
-// FORGE_ROUTE_PRESSURE_STATE) from memguard's published host state file, read
+// FORGE_ROUTE_STATE_FILE) from memguard's published host state file, read
 // under the same trust rules as the serve steward reads it. It starts nothing:
 // a CLI process gets no HostResourceSteward and no memguard socket client of
 // its own. path "" is hosttelemetry.DefaultStatePath(). A missing, untrusted,
@@ -30,12 +30,14 @@ func PressureSnapshotFromHostState(path string, now time.Time) (devcouncil.Press
 		return devcouncil.PressureSnapshot{}, false
 	}
 	tier := hosttelemetry.DefaultTierPolicy().Classify(host).Tier
+	hostCopy := host.Clone()
 	snap := devcouncil.PressureSnapshot{
 		Version:       devcouncil.PressureSnapshotSchemaVersion,
 		Tier:          string(tier),
 		PressureLevel: memguardPressureNormal,
 		SampledAt:     time.UnixMilli(host.SampledAtUnixMS).UTC(),
 		Source:        "manvi+hoststate",
+		HostSnapshot:  &hostCopy,
 	}
 	if host.PressureLevel != nil {
 		snap.PressureLevel = *host.PressureLevel

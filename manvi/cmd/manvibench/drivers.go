@@ -29,6 +29,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/replay"
 	"github.com/bharathvbcr/Manvi/manvi/session"
+	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
 
 const (
@@ -110,12 +111,15 @@ type DriverOutcome struct {
 	Steps               int
 	StepsMissing        bool
 	ToolCalls           int
+	ToolCallsMissing    bool
 	PromptTokens        int
 	PromptTokensMissing bool
 	OutputTokens        int
 	OutputTokensMissing bool
 	CostUSD             float64
+	CostUSDMissing      bool
 	ToolErrors          int
+	ToolErrorsMissing   bool
 	Errors              []string
 	Model               string
 	Manvi               ManviTelemetry
@@ -504,8 +508,11 @@ func (d *ManviCLIDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (Dr
 		Model:               req.Model,
 		RawOutput:           res.stdout,
 		StepsMissing:        true,
+		ToolCallsMissing:    true,
+		ToolErrorsMissing:   true,
 		PromptTokensMissing: true,
 		OutputTokensMissing: true,
+		CostUSDMissing:      true,
 	}
 	if res.errMsg != "" {
 		out.Errors = append(out.Errors, res.errMsg)
@@ -590,6 +597,27 @@ func manviCLIFlagEnv(req EpisodeRequest) []string {
 }
 
 func parseManviJSONEvents(ndjson string, out *DriverOutcome) {
+	var (
+		sawSummary    bool
+		summaryEv     ui.Event
+		fallbackModel string
+
+		sawToolStart  bool
+		toolCalls     int
+		sawToolResult bool
+		toolErrors    int
+
+		sawStepUsage      bool
+		stepCount         int
+		stepInputTokens   int
+		stepOutputTokens  int
+		stepCostNanoUSD   int64
+		stepUnpricedSteps int
+
+		sawTurnUsage bool
+		turnUsageEv  ui.Event
+	)
+
 	scanner := bufio.NewScanner(strings.NewReader(ndjson))
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for scanner.Scan() {
@@ -597,44 +625,103 @@ func parseManviJSONEvents(ndjson string, out *DriverOutcome) {
 		if line == "" || !strings.HasPrefix(line, "{") {
 			continue
 		}
-		var ev map[string]any
-		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+		var ev ui.Event
+		if err := json.Unmarshal([]byte(line), &ev); err != nil || ev.Kind == "" {
 			continue
 		}
-		evType, _ := ev["type"].(string)
-		switch evType {
-		case "tool.call", "tool_call":
-			out.ToolCalls++
-		case "tool.result", "tool_result":
-			if isErr, _ := ev["is_error"].(bool); isErr {
-				out.ToolErrors++
+		switch ev.Kind {
+		case ui.KindRunSummary:
+			sawSummary = true
+			summaryEv = ev
+		case ui.KindSessionStart:
+			if ev.Model != "" {
+				fallbackModel = ev.Model
 			}
-		case "turn.end", "session.end", "summary":
-			if v, ok := ev["steps"]; ok && v != nil {
-				out.Steps = asInt(v)
-				out.StepsMissing = false
+		case ui.KindToolStart:
+			if ev.Agent == "" {
+				sawToolStart = true
+				toolCalls++
 			}
-			if tc := asInt(ev["tool_calls"]); tc > 0 {
-				out.ToolCalls = tc
+		case ui.KindToolResult:
+			if ev.Agent == "" {
+				sawToolResult = true
+				if ev.IsError {
+					toolErrors++
+				}
 			}
-			if v, ok := ev["input_tokens"]; ok && v != nil {
-				out.PromptTokens = asInt(v)
-				out.PromptTokensMissing = false
+		case ui.KindStepUsage:
+			sawStepUsage = true
+			if ev.Agent == "" {
+				stepCount++
 			}
-			if v, ok := ev["prompt_tokens"]; ok && v != nil {
-				out.PromptTokens = asInt(v)
-				out.PromptTokensMissing = false
+			stepInputTokens += ev.InputTokens
+			stepOutputTokens += ev.OutputTokens
+			stepCostNanoUSD += ev.CostNanoUSD
+			stepUnpricedSteps += ev.UnpricedSteps
+		case ui.KindUsage:
+			sawTurnUsage = true
+			turnUsageEv = ev
+		}
+	}
+
+	if sawSummary {
+		out.Steps = summaryEv.Steps
+		out.StepsMissing = false
+		out.ToolCalls = summaryEv.ToolCalls
+		out.ToolCallsMissing = false
+		out.ToolErrors = summaryEv.ToolErrors
+		out.ToolErrorsMissing = false
+		out.PromptTokens = summaryEv.InputTokens
+		out.PromptTokensMissing = false
+		out.OutputTokens = summaryEv.OutputTokens
+		out.OutputTokensMissing = false
+		if summaryEv.UnpricedSteps == 0 || summaryEv.CostNanoUSD > 0 {
+			out.CostUSD = float64(summaryEv.CostNanoUSD) / 1e9
+			out.CostUSDMissing = false
+		}
+		if summaryEv.Model != "" {
+			out.Model = summaryEv.Model
+		} else if fallbackModel != "" {
+			out.Model = fallbackModel
+		}
+		return
+	}
+
+	if fallbackModel != "" {
+		out.Model = fallbackModel
+	}
+	if sawToolStart {
+		out.ToolCalls = toolCalls
+		out.ToolCallsMissing = false
+	}
+	if sawToolResult {
+		out.ToolErrors = toolErrors
+		out.ToolErrorsMissing = false
+	}
+	if sawStepUsage {
+		if stepCount > 0 {
+			out.Steps = stepCount
+			out.StepsMissing = false
+		}
+		if !sawTurnUsage {
+			out.PromptTokens = stepInputTokens
+			out.PromptTokensMissing = false
+			out.OutputTokens = stepOutputTokens
+			out.OutputTokensMissing = false
+			if stepUnpricedSteps == 0 || stepCostNanoUSD > 0 {
+				out.CostUSD = float64(stepCostNanoUSD) / 1e9
+				out.CostUSDMissing = false
 			}
-			if v, ok := ev["output_tokens"]; ok && v != nil {
-				out.OutputTokens = asInt(v)
-				out.OutputTokensMissing = false
-			}
-			if c := asFloat(ev["cost_usd"]); c > 0 {
-				out.CostUSD = c
-			}
-			if m, _ := ev["model"].(string); m != "" {
-				out.Model = m
-			}
+		}
+	}
+	if sawTurnUsage {
+		out.PromptTokens = turnUsageEv.InputTokens
+		out.PromptTokensMissing = false
+		out.OutputTokens = turnUsageEv.OutputTokens
+		out.OutputTokensMissing = false
+		if turnUsageEv.UnpricedSteps == 0 || turnUsageEv.CostNanoUSD > 0 {
+			out.CostUSD = float64(turnUsageEv.CostNanoUSD) / 1e9
+			out.CostUSDMissing = false
 		}
 	}
 }
