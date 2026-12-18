@@ -33,12 +33,12 @@ func TestStartupInitTraceBudget(t *testing.T) {
 	// while verifying deterministic allocation counts on every run.
 	const runs = 3
 	var (
-		minTotalMS    = 1e9
-		minNonDCMS    = 1e9
-		totalAllocs   int
-		nonDCAllocs   int
-		dcAllocs      int
-		topLines      []string
+		minTotalMS  = 1e9
+		minNonDCMS  = 1e9
+		totalAllocs int
+		nonDCAllocs int
+		dcAllocs    int
+		topLines    []string
 	)
 
 	for run := 0; run < runs; run++ {
