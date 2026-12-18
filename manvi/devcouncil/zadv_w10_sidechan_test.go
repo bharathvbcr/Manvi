@@ -510,6 +510,12 @@ exec "$REAL" "$@"
 // G4 check 5: the fan-out refusal is pattern-independent, and carries no content.
 func TestAdvGrepFanOutRefusalIsPatternIndependent(t *testing.T) {
 	f := newFixture(t)
+	standin := installStandin(t, "dcgrep-adv-fanout", standinSpec{
+		Mode:                "dcgrep-concurrency",
+		RealGrep:            testsupport.DCGrep(t),
+		DisableExcludePaths: true,
+	})
+	f.reg.deps.Grep = dcgrep.New(standin, f.root)
 	for i := range grepMaxSubsearches + 5 {
 		writeRepoFile(t, f.root, fmt.Sprintf("config/f%d.txt", i), "x\n")
 	}

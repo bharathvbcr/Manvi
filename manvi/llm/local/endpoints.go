@@ -141,8 +141,9 @@ type Server struct {
 	// are unknown, not absent.
 	AuthRequired bool
 	Runtime      Runtime
-	// Version is what the server reported, when it reports one. Only Ollama
-	// does, so this is usually empty and never load-bearing.
+	// Version is what the server reported, when it reports one (e.g. Ollama
+	// /api/version or vLLM /version). Empty when the runtime exposes no
+	// version endpoint.
 	Version string
 	Models  []ServedModel
 }
@@ -479,8 +480,9 @@ func credential(resolve func() (credentials.Secret, error)) (secret credentials.
 	return secret, true, nil
 }
 
-// ollamaVersion is the useful part of Ollama's /api/version.
-type ollamaVersion struct {
+// serverVersion is the JSON shape returned by Ollama's /api/version and
+// vLLM's /version endpoints.
+type serverVersion struct {
 	Version string `json:"version"`
 }
 
@@ -496,7 +498,17 @@ func (a *Adapter) identify(ctx context.Context) (Runtime, string, Dimensions, bo
 	a.dimMu.Unlock()
 	if listedWindows > 0 {
 		a.cacheRuntime(RuntimeVLLM, Dimensions{}, false)
-		return RuntimeVLLM, "", Dimensions{}, false
+		var ver string
+		if base, ok := a.nativeRoot(); ok {
+			pctx := context.WithValue(ctx, probeLogKey{}, &probeLog{})
+			if body, err := a.getBoundedAbsolute(pctx, base+"/version"); err == nil {
+				var v serverVersion
+				if json.Unmarshal(body, &v) == nil && v.Version != "" {
+					ver = listenerString(v.Version)
+				}
+			}
+		}
+		return RuntimeVLLM, ver, Dimensions{}, false
 	}
 
 	base, ok := a.nativeRoot()
@@ -508,7 +520,7 @@ func (a *Adapter) identify(ctx context.Context) (Runtime, string, Dimensions, bo
 	pctx := context.WithValue(ctx, probeLogKey{}, log)
 
 	if body, err := a.getBoundedAbsolute(pctx, base+"/api/version"); err == nil {
-		var v ollamaVersion
+		var v serverVersion
 		if json.Unmarshal(body, &v) == nil && v.Version != "" {
 			a.cacheRuntime(RuntimeOllama, Dimensions{}, false)
 			return RuntimeOllama, listenerString(v.Version), Dimensions{}, false

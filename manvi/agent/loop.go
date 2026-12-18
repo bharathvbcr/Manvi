@@ -40,7 +40,6 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/transport"
-	"github.com/bharathvbcr/Manvi/manvi/prompt"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
@@ -503,6 +502,9 @@ type Loop struct {
 	// lastEstimate is what the harness thought the request it just sent would
 	// cost, held so the server's reply can be compared against it.
 	lastEstimate int
+	// tokenCache memoizes raw token counts for system prompt, tool schemas,
+	// images, and unchanged message prefixes across steps.
+	tokenCache TokenCache
 	// turnOpen and stepOpen record that the log holds a turn/start or
 	// step/start with no matching end yet. Run's deferred closer reads them so
 	// every exit, including a failing one, leaves the log balanced.
@@ -783,13 +785,31 @@ func (l *Loop) budgetFor(ctx context.Context) Budget {
 	if reserved > window/2 {
 		reserved = window / 2
 	}
-	return Budget{ContextWindow: window, ReservedOutput: reserved, Overhead: templateOverhead}
+	// window/8 is a design constant, not a measurement: it makes the overhead
+	// reach templateOverhead exactly at a 16384-token window (16384 / 8 =
+	// 2048), so every window from 16K up keeps the fixed 2048, and a smaller
+	// window gives up an eighth of itself instead of a fixed 2048 that would
+	// eat half of a 4K window before history gets any of it.
+	overhead := templateOverhead
+	if scaled := window / 8; scaled < overhead {
+		overhead = scaled
+	}
+	return Budget{ContextWindow: window, ReservedOutput: reserved, Overhead: overhead}
 }
 
 const (
 	// minToolResultCapBytes is the floor below which a single tool result is
-	// never capped, even on a tiny or heavily-loaded context window.
+	// never capped on standard context windows (threshold >= minThreshold).
 	minToolResultCapBytes = 4 << 10
+	// minSmallToolResultCapBytes is the safety floor for small context windows
+	// (threshold < minThreshold) so a single tool result scales down with the
+	// prompt budget instead of overflowing the next turn. 512 bytes and the
+	// threshold/2 scaling in toolResultCapBytesFor are design constants, not
+	// measurements: at the conservative toolResultBytesPerToken of 3, half a
+	// threshold in bytes is about a sixth of it in tokens, so one capped
+	// result cannot take over the prompt budget; 512 bytes keeps an error
+	// message or a short listing readable on the smallest window.
+	minSmallToolResultCapBytes = 512
 	// baseToolResultCapCeiling is the ceiling for a 32K context window; larger
 	// windows scale up to maxToolResultCapBytes.
 	baseToolResultCapCeiling = 64 << 10
@@ -812,7 +832,7 @@ func (l *Loop) toolResultCapBytes() int {
 func (l *Loop) toolResultCapBytesFor(ctx context.Context) int {
 	budget := l.budgetFor(ctx)
 	threshold := budget.Threshold()
-	staticTokens := prompt.EstimateTokens(l.cfg.SystemPrompt) + CountToolTokens(l.wireSchemas())
+	staticTokens := l.tokenCache.SystemTokens(l.cfg.SystemPrompt) + l.tokenCache.ToolTokens(l.wireSchemas())
 	remainingTokens := threshold - l.calib.Calibrated(staticTokens)
 	if remainingTokens < 0 {
 		remainingTokens = 0
@@ -831,8 +851,15 @@ func (l *Loop) toolResultCapBytesFor(ctx context.Context) int {
 		ceiling = maxToolResultCapBytes
 	}
 
-	if capBytes < minToolResultCapBytes {
-		return minToolResultCapBytes
+	floorBytes := minToolResultCapBytes
+	if threshold < minThreshold {
+		floorBytes = max(minSmallToolResultCapBytes, threshold/2)
+		if floorBytes > minToolResultCapBytes {
+			floorBytes = minToolResultCapBytes
+		}
+	}
+	if capBytes < floorBytes {
+		return floorBytes
 	}
 	if capBytes > ceiling {
 		return ceiling
@@ -935,7 +962,7 @@ func (l *Loop) compactPrepared(ctx context.Context, messages []llm.Message) (pre
 		return preparedHistory{}, false, err
 	}
 	target := CompactionTarget{Provider: l.cfg.Provider, Model: l.cfg.Model}
-	plan := PlanCompactionFor(planned.messages, l.cfg.SystemPrompt, schemas, budget, already, &l.calib, target, done...)
+	plan := l.tokenCache.PlanCompactionFor(planned.messages, l.cfg.SystemPrompt, schemas, budget, already, &l.calib, target, done...)
 	changed := false
 	if !plan.Empty() {
 		// Apply writes a ToolResultCompacted event per step, which *is* the ledger:
@@ -960,7 +987,7 @@ func (l *Loop) compactPrepared(ctx context.Context, messages []llm.Message) (pre
 			return preparedHistory{}, false, err
 		}
 		if len(spans) > 0 {
-			evPlan := PlanEvictionFor(spans, l.cfg.SystemPrompt, schemas, budget, &l.calib, target)
+			evPlan := planEvictionFor(spans, l.cfg.SystemPrompt, schemas, budget, &l.calib, target, &l.tokenCache)
 			if !evPlan.Empty() {
 				if err := evPlan.Apply(l.log); err != nil {
 					return preparedHistory{}, false, err
@@ -1039,8 +1066,8 @@ func (l *Loop) recoverFromOverflow(ctx context.Context, messages []llm.Message, 
 		if currentWindow > 0 && (nextCeiling <= 0 || nextCeiling >= currentWindow) {
 			nextCeiling = int(float64(currentWindow) * 0.85)
 		}
-		if nextCeiling < minThreshold {
-			nextCeiling = minThreshold
+		if nextCeiling < minSmallThreshold {
+			nextCeiling = minSmallThreshold
 		}
 		source = "overflow_inferred"
 	}
@@ -1230,10 +1257,10 @@ func (l *Loop) commitPendingShown() {
 func (l *Loop) reportServerSideOverflow(ctx context.Context, prepared []llm.Message, schemas []llm.ToolSchema) error {
 	budget := l.budgetFor(ctx)
 	target := CompactionTarget{Provider: l.cfg.Provider, Model: l.cfg.Model}
-	if CountRequestTokensFor(l.cfg.SystemPrompt, schemas, prepared, target) <= budget.Threshold() {
+	if l.tokenCache.CountRequestTokensFor(l.cfg.SystemPrompt, schemas, prepared, target) <= budget.Threshold() {
 		return nil
 	}
-	after := EstimateAfterServerClearingFor(l.cfg.SystemPrompt, schemas, prepared, target)
+	after := estimateAfterServerClearingFor(l.cfg.SystemPrompt, schemas, prepared, target, &l.tokenCache)
 	if after <= budget.Threshold() {
 		return nil
 	}
@@ -1283,6 +1310,9 @@ func mergeDecoding(into, from llm.DecodingReport) llm.DecodingReport {
 	into.DuplicateIDsRefused = into.DuplicateIDsRefused || from.DuplicateIDsRefused
 	if into.ConstrainedToolsSkipped == "" {
 		into.ConstrainedToolsSkipped = from.ConstrainedToolsSkipped
+	}
+	if into.ResponseFormatOmitted == "" {
+		into.ResponseFormatOmitted = from.ResponseFormatOmitted
 	}
 	if len(into.UnknownKinds) > 0 {
 		into.UnknownKinds = append([]string(nil), into.UnknownKinds...)
@@ -1752,9 +1782,14 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 			return l.endedByError(ctx, &out, err)
 		}
 
+		request, err := l.assembleRequest(ctx, prepared)
+		if err != nil {
+			return l.endedByError(ctx, &out, err)
+		}
+
 		var response llm.Response
 		for overflowRetries, stepStreamRetries := 0, 0; ; {
-			response, err = l.step(ctx, prepared)
+			response, err = l.sendRequest(ctx, request)
 			if err == nil {
 				break
 			}
@@ -1782,6 +1817,10 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 				}
 				overflowRetries++
 				prepared = nextPrepared
+				request, err = l.assembleRequest(ctx, prepared)
+				if err != nil {
+					return l.endedByError(ctx, &out, err)
+				}
 				continue
 			}
 			if isRetryableStreamError(ctx, err) &&
@@ -2340,6 +2379,7 @@ func (l *Loop) absorbResponse(ctx context.Context, out *Outcome, step int, respo
 			ArgumentsRepaired:       response.Decoding.ArgumentsRepaired,
 			DuplicateIDsRefused:     response.Decoding.DuplicateIDsRefused,
 			ConstrainedToolsSkipped: response.Decoding.ConstrainedToolsSkipped,
+			ResponseFormatOmitted:   response.Decoding.ResponseFormatOmitted,
 			UnknownKinds:            response.Decoding.UnknownKinds,
 			UnknownKindsMore:        response.Decoding.UnknownKindsMore,
 		}); err != nil {
@@ -3186,6 +3226,12 @@ func (l *Loop) step(ctx context.Context, prepared preparedHistory) (llm.Response
 	if err != nil {
 		return llm.Response{}, err
 	}
+	return l.sendRequest(ctx, request)
+}
+
+// sendRequest streams an already-assembled request and commits deferred OnShown
+// callbacks only once the stream succeeds.
+func (l *Loop) sendRequest(ctx context.Context, request llm.Request) (llm.Response, error) {
 	resp, err := l.streamResponse(ctx, request)
 	if err != nil {
 		// The partial usage a failed stream reported travels with the error.
@@ -3239,7 +3285,8 @@ func (l *Loop) assembleRequest(ctx context.Context, prepared preparedHistory) (l
 	}
 
 	if l.cfg.AssertInvariant {
-		if err := session.AssertModelVisible(l.log, request.Messages); err != nil {
+		textOnlyTools := llm.RequiresTextOnlyToolHistory(ctx, l.cfg.Provider, request.Model)
+		if err := session.AssertModelVisibleFor(l.log, request.Messages, textOnlyTools); err != nil {
 			return llm.Request{}, err
 		}
 	}
@@ -3330,7 +3377,7 @@ func (l *Loop) streamResponse(ctx context.Context, request llm.Request) (resp ll
 	// The estimate is over the request as finally shaped, after every waterfall
 	// — comparing against anything else would be measuring a prompt that was
 	// not sent.
-	l.lastEstimate = CountRequestTokens(request.System, request.Tools, request.Messages)
+	l.lastEstimate = l.tokenCache.CountRequestTokens(request.System, request.Tools, request.Messages)
 
 	stream, err := l.cfg.Provider.Stream(ctx, request)
 	if err != nil {

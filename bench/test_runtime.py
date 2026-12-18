@@ -1049,6 +1049,7 @@ runner.ensure_sole_tenant = (lambda model, evict=True, share_gpu=False,
                              results_root=None, pid=None, runtime="ollama",
                              base_url=None:
                              EVICTED.append(model) or [])
+runner.resolve_local_endpoint = lambda *a, **k: ("ollama", _rt.HOST, "0.32.13")
 runner.protocol_block = lambda **kw: _rt.protocol_block(env=ENV, **kw)
 
 
@@ -1584,12 +1585,20 @@ def _start_mock_server(routes):
 
 vllm_srv, vllm_root = _start_mock_server({
     "/v1/models": {"object": "list", "data": [{"id": "qwen-vllm", "max_model_len": 32768}]},
+    "/version": {"version": "0.8.2"},
 })
 lms_srv, lms_root = _start_mock_server({
     "/v1/models": {"object": "list", "data": [{"id": "qwen-lms"}]},
     "/api/v1/models": {"models": [
         {"key": "qwen-lms", "state": "loaded"},
         {"key": "unloaded-lms", "state": "not-loaded"},
+    ]},
+})
+lms_contended_srv, lms_contended_root = _start_mock_server({
+    "/v1/models": {"object": "list", "data": [{"id": "qwen-lms"}, {"id": "peer-lms"}]},
+    "/api/v1/models": {"models": [
+        {"key": "qwen-lms", "state": "loaded"},
+        {"key": "peer-lms", "state": "loaded"},
     ]},
 })
 ollama_srv, ollama_root = _start_mock_server({
@@ -1655,6 +1664,20 @@ try:
                 check("ensure_sole_tenant fails when LM Studio model is not loaded",
                       "unloaded-lms" in str(e), str(e))
 
+            # Contended LM Studio fails when share_gpu=False, allows 1 peer when share_gpu=True
+            try:
+                _rt.ensure_sole_tenant("qwen-lms", runtime="lm-studio",
+                                       base_url=lms_contended_root + "/v1",
+                                       share_gpu=False, results_root=lease_tmp)
+                check("ensure_sole_tenant refuses contended LM Studio without share_gpu", False)
+            except RuntimeError as e:
+                check("ensure_sole_tenant refuses contended LM Studio without share_gpu",
+                      "peer-lms" in str(e) and "--share-gpu" in str(e), str(e))
+            check("ensure_sole_tenant allows 1 LM Studio peer with share_gpu=True",
+                  _rt.ensure_sole_tenant("qwen-lms", runtime="lm-studio",
+                                         base_url=lms_contended_root + "/v1",
+                                         share_gpu=True, results_root=lease_tmp) == [])
+
             # Unreachable/404 server fails fast
             try:
                 _rt.ensure_sole_tenant("qwen-vllm", runtime="vllm",
@@ -1680,17 +1703,64 @@ try:
     finally:
         _rt.unload_all = _real_unload
 
-    # resolve_local_endpoint auto-discovery and ambiguity reporting
-    rt_single, url_single, _ = _rt.resolve_local_endpoint(
+    # resolve_local_endpoint auto-discovery, version probing, and ambiguity reporting
+    rt_single, url_single, ver_single = _rt.resolve_local_endpoint(
         endpoints=[vllm_url, notfound_root + "/v1"])
-    check("resolve_local_endpoint auto-discovers single active vLLM server",
-          rt_single == "vllm" and url_single == vllm_url,
-          f"{rt_single} {url_single}")
+    check("resolve_local_endpoint auto-discovers single active vLLM server and version",
+          rt_single == "vllm" and url_single == vllm_url and ver_single == "0.8.2",
+          f"{rt_single} {url_single} {ver_single}")
 
-    rt_lms, url_lms, _ = _rt.resolve_local_endpoint(endpoints=[lms_url])
+    rt_ol, url_ol, ver_ol = _rt.resolve_local_endpoint(endpoints=[ollama_url])
+    check("resolve_local_endpoint auto-discovers single active Ollama server and version",
+          rt_ol == "ollama" and url_ol == ollama_root and ver_ol == "0.6.4",
+          f"{rt_ol} {url_ol} {ver_ol}")
+
+    rt_lms, url_lms, ver_lms = _rt.resolve_local_endpoint(endpoints=[lms_url])
     check("resolve_local_endpoint auto-discovers single active LM Studio server",
-          rt_lms == "lm-studio" and url_lms == lms_url,
-          f"{rt_lms} {url_lms}")
+          rt_lms == "lm-studio" and url_lms == lms_url and ver_lms is None,
+          f"{rt_lms} {url_lms} {ver_lms}")
+
+    # Fail-closed version attestation (require_local_server_version)
+    try:
+        _rt.require_local_server_version("lm-studio", lms_url, probed_version=None)
+        check("require_local_server_version fails closed without version or opt-out", False)
+    except RuntimeError as e:
+        msg = str(e)
+        check("require_local_server_version fails closed naming both flags",
+              "--local-server-version" in msg and "--allow-unversioned-server" in msg, msg)
+    check("require_local_server_version accepts --local-server-version override",
+          _rt.require_local_server_version("lm-studio", lms_url, override_version="0.4.2") == "0.4.2")
+    check("require_local_server_version stamps unversioned on opt-out",
+          _rt.require_local_server_version("lm-studio", lms_url, allow_unversioned=True) == "unversioned")
+    check("require_local_server_version accepts probed vLLM version without flags",
+          _rt.require_local_server_version("vllm", vllm_url, probed_version=ver_single) == "0.8.2")
+    try:
+        _rt.require_local_server_version("vllm", vllm_url, probed_version="0.8.2",
+                                         override_version="0.9.0")
+        check("require_local_server_version refuses a flag that contradicts the reported version", False)
+    except RuntimeError as e:
+        check("require_local_server_version refuses a flag that contradicts the reported version",
+              "--local-server-version" in str(e) and "0.9.0" in str(e) and "0.8.2" in str(e), str(e))
+    check("require_local_server_version accepts a flag equal to the reported version",
+          _rt.require_local_server_version("vllm", vllm_url, probed_version="0.8.2",
+                                           override_version="0.8.2") == "0.8.2")
+
+    # run.py CLI refuses unversioned LM Studio server before running episodes
+    import subprocess as _sp_ver
+    _run_unv = _sp_ver.run(
+        [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "run.py"),
+         "--model", "qwen-lms", "--base-url", lms_url,
+         "--runtime", "lm-studio", "--tasks", "binsearch"],
+        capture_output=True, text=True, timeout=120,
+        env=dict(os.environ, MH_RESULTS=tempfile.mkdtemp(prefix="mh-unver-"),
+                 MH_UNCONTAINED_SHELL="1"),
+    )
+    _unv_out = _run_unv.stdout + _run_unv.stderr
+    check("run.py fails closed on unversioned LM Studio server naming both flags",
+          _run_unv.returncode != 0
+          and "--local-server-version" in _unv_out
+          and "--allow-unversioned-server" in _unv_out,
+          _unv_out[-400:])
 
     try:
         _rt.resolve_local_endpoint(model="qwen-vllm",
@@ -1712,8 +1782,28 @@ try:
     check("protocol_drift prevents pooling across vLLM and Ollama runtimes",
           "local_runtime" in drift_rt and "local_base_url" in drift_rt,
           str(drift_rt))
+    p_vllm_a = _rt.protocol_block(0, 1800, False, 32768, 4096, 0.6, True,
+                                  env=ENV, local_runtime="vllm",
+                                  local_base_url=vllm_url,
+                                  local_server_version="0.8.2")
+    p_vllm_unv = _rt.protocol_block(0, 1800, False, 32768, 4096, 0.6, True,
+                                    env=ENV, local_runtime="vllm",
+                                    local_base_url=vllm_url,
+                                    local_server_version="unversioned")
+    check("protocol_drift and protocol_diff flag unversioned vs concrete local_server_version",
+          "local_server_version" in protocol_drift(p_vllm_a, p_vllm_unv)
+          and "local_server_version" in protocol_diff(p_vllm_a, p_vllm_unv),
+          f"{protocol_drift(p_vllm_a, p_vllm_unv)} / {protocol_diff(p_vllm_a, p_vllm_unv)}")
+    p_vllm_null = _rt.protocol_block(0, 1800, False, 32768, 4096, 0.6, True,
+                                     env=ENV, local_runtime="vllm",
+                                     local_base_url=vllm_url,
+                                     local_server_version=None)
+    check("protocol_drift and protocol_diff flag two null versions on non-Ollama local runs",
+          "local_server_version" in protocol_drift(p_vllm_null, dict(p_vllm_null))
+          and "local_server_version" in protocol_diff(p_vllm_null, dict(p_vllm_null)),
+          f"{protocol_drift(p_vllm_null, dict(p_vllm_null))} / {protocol_diff(p_vllm_null, dict(p_vllm_null))}")
 finally:
-    for _s in (vllm_srv, lms_srv, ollama_srv, notfound_srv):
+    for _s in (vllm_srv, lms_srv, lms_contended_srv, ollama_srv, notfound_srv):
         _s.shutdown()
         _s.server_close()
 

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"image"
 	_ "image/gif"
 	_ "image/jpeg"
@@ -150,6 +151,10 @@ func EstimateAfterServerClearing(systemPrompt string, tools []llm.ToolSchema, me
 // EstimateAfterServerClearingFor is EstimateAfterServerClearing with
 // replayability-aware token counting for target.
 func EstimateAfterServerClearingFor(systemPrompt string, tools []llm.ToolSchema, messages []llm.Message, target CompactionTarget) int {
+	return estimateAfterServerClearingFor(systemPrompt, tools, messages, target, nil)
+}
+
+func estimateAfterServerClearingFor(systemPrompt string, tools []llm.ToolSchema, messages []llm.Message, target CompactionTarget, cache *TokenCache) int {
 	results := 0
 	for _, m := range messages {
 		for _, b := range m.Content {
@@ -176,7 +181,7 @@ func EstimateAfterServerClearingFor(systemPrompt string, tools []llm.ToolSchema,
 		}
 		out[i].Content = content
 	}
-	return CountRequestTokensFor(systemPrompt, tools, out, target)
+	return countRequestTokensFor(systemPrompt, tools, out, target, cache)
 }
 
 const (
@@ -241,9 +246,40 @@ type Budget struct {
 // 1<<28 × 7 still fits in a 32-bit int, so the clamp makes the multiplication
 // safe everywhere rather than only where it happened to be tested.
 const (
-	minThreshold = 4096
-	maxThreshold = 1 << 28
+	// minThreshold is the threshold floor for context windows large enough to
+	// support it (>= 12288 tokens). Smaller positive context windows scale the
+	// floor proportionally (ContextWindow / 3) down to minSmallThreshold so
+	// proactive compaction and overflow recovery still trigger on 2K–8K models.
+	//
+	// These are design constants, not measurements. The divisor 3 is chosen so
+	// the 4096 floor is reached exactly at a 12288-token window (3 × 4096),
+	// which keeps every larger window's Threshold() bit-for-bit unchanged.
+	// minSmallThreshold = 256 is the smallest prompt budget left after a
+	// system prompt and one short exchange; below it compaction has nothing
+	// useful to keep, so the floor stops shrinking there.
+	minThreshold      = 4096
+	minSmallThreshold = 256
+	maxThreshold      = 1 << 28
 )
+
+// thresholdFloor returns the minimum allowed compaction threshold for a given
+// context window. Windows of 12288 tokens or more keep the 4096-token floor;
+// smaller positive windows scale proportionally (ContextWindow / 3) down to
+// minSmallThreshold so Budget.Target() always stays strictly positive and below
+// Budget.Threshold().
+func thresholdFloor(contextWindow int) int64 {
+	if contextWindow <= 0 {
+		return minSmallThreshold
+	}
+	floor := int64(contextWindow) / 3
+	if floor < minSmallThreshold {
+		return minSmallThreshold
+	}
+	if floor > minThreshold {
+		return minThreshold
+	}
+	return floor
+}
 
 // Threshold is the point at which history must be shortened.
 //
@@ -253,8 +289,12 @@ const (
 // value as a small budget rather than as nonsense.
 func (b Budget) Threshold() int {
 	t := int64(b.ContextWindow) - int64(b.ReservedOutput) - int64(b.Overhead)
-	if t < minThreshold {
-		t = minThreshold
+	floor := thresholdFloor(b.ContextWindow)
+	if t < floor {
+		t = floor
+	}
+	if b.ContextWindow >= minSmallThreshold && t > int64(b.ContextWindow) {
+		t = int64(b.ContextWindow)
 	}
 	if t > maxThreshold {
 		t = maxThreshold
@@ -343,10 +383,24 @@ func PlanCompactionFor(
 	target CompactionTarget,
 	done ...llm.ResultKey,
 ) CompactionPlan {
+	return planCompactionFor(messages, systemPrompt, tools, budget, already, cal, target, nil, done...)
+}
+
+func planCompactionFor(
+	messages []llm.Message,
+	systemPrompt string,
+	toolSchemas []llm.ToolSchema,
+	budget Budget,
+	already map[llm.CallID]struct{},
+	cal *Calibrator,
+	target CompactionTarget,
+	cache *TokenCache,
+	done ...llm.ResultKey,
+) CompactionPlan {
 	scale := cal.Ratio()
 	estimate := func(text string) int { return int(float64(prompt.EstimateTokens(text)) * scale) }
 
-	before := cal.Calibrated(CountRequestTokensFor(systemPrompt, tools, messages, target))
+	before := cal.Calibrated(countRequestTokensFor(systemPrompt, toolSchemas, messages, target, cache))
 	plan := CompactionPlan{Before: before, After: before}
 	if before <= budget.Threshold() {
 		return plan
@@ -366,17 +420,54 @@ func PlanCompactionFor(
 		inTail           bool
 		alreadyCompacted bool
 	}
-	// shortened is the text the candidate is replaced with at a floor: its text
-	// cut to the floor, then the notice for any images removed with it.
-	shortened := func(c candidate, floor int) string {
-		short := CompactToolResultText(c.text, floor)
-		if c.images > 0 {
-			short = withImageNotice(short, c.images)
+
+	// evalShortened computes the byte length, scaled token estimate, and
+	// truncation span of shortening c to floor without allocating the
+	// concatenated string.
+	evalShortened := func(c candidate, floor int) (shortLen int, shortTokens int, span tools.TruncateHeadTailSpan) {
+		span = tools.PlanTruncateHeadTail(c.text, floor, compactionMarkerLen)
+		if !span.Truncated && c.images == 0 {
+			return len(c.text), c.tokens, span
 		}
-		return short
+		var est prompt.TokenEstimator
+		var markBuf [64]byte
+		if !span.Truncated {
+			est.WriteString(c.text)
+			shortLen = len(c.text)
+			if c.text != "" {
+				est.WriteString("\n")
+				shortLen++
+			}
+			notice := appendImageNotice(markBuf[:0], c.images)
+			est.WriteBytes(notice)
+			shortLen += len(notice)
+			return shortLen, int(float64(est.Tokens()) * scale), span
+		}
+		mark := appendCompactionMarker(markBuf[:0], span.OmittedLines)
+		if span.LineWise {
+			est.WriteString(span.Head)
+			est.WriteBytes(mark)
+			est.WriteString("\n")
+			est.WriteString(span.Tail)
+			shortLen = len(span.Head) + len(mark) + 1 + len(span.Tail)
+		} else if span.Head == "" {
+			est.WriteBytes(mark)
+			shortLen = len(mark)
+		} else {
+			est.WriteString(span.Head)
+			est.WriteString("\n")
+			est.WriteBytes(mark)
+			shortLen = len(span.Head) + 1 + len(mark)
+		}
+		if c.images > 0 {
+			var imgBuf [64]byte
+			notice := appendImageNotice(imgBuf[:0], c.images)
+			est.WriteString("\n")
+			est.WriteBytes(notice)
+			shortLen += 1 + len(notice)
+		}
+		return shortLen, int(float64(est.Tokens()) * scale), span
 	}
-	var eligible []candidate
-	var allCandidates []candidate
 
 	var compacted map[llm.ResultKey]struct{}
 	if len(done) > 0 {
@@ -385,7 +476,10 @@ func PlanCompactionFor(
 			compacted[key] = struct{}{}
 		}
 	}
-	seen := make(map[llm.CallID]int)
+	estCandidates := len(messages) / 2
+	seen := make(map[llm.CallID]int, estCandidates)
+	eligible := make([]candidate, 0, estCandidates)
+	allCandidates := make([]candidate, 0, estCandidates)
 
 	cutoff := len(messages) - ProtectedTail
 	for i, msg := range messages {
@@ -402,30 +496,51 @@ func PlanCompactionFor(
 			_, skipByID := already[tr.ToolCallID]
 			_, skipByKey := compacted[llm.ResultKey{ID: tr.ToolCallID, Occurrence: occurrence}]
 			alreadyCompacted := skipByID || skipByKey
+
+			var text string
 			var body strings.Builder
+			textCount := 0
 			images, imageTokens, imageBytes := 0, 0, 0
 			for _, inner := range tr.Content {
 				switch b := inner.(type) {
 				case llm.TextBlock:
-					body.WriteString(b.Text)
+					if textCount == 0 {
+						text = b.Text
+					} else {
+						if textCount == 1 {
+							body.WriteString(text)
+						}
+						body.WriteString(b.Text)
+					}
+					textCount++
 				case llm.ImageBlock:
 					// Counted in the request, so they have to be reclaimable: a
 					// computer-use history is mostly screenshots, and a result
 					// with nothing but images was never eligible, which left a
 					// window full of them with no plan and Insufficient.
 					images++
-					imageTokens += ImageTokens(b)
+					imageTokens += cache.ImageTokens(b)
 					imageBytes += len(b.Data)
 				}
 			}
-			text := body.String()
+			if textCount > 1 {
+				text = body.String()
+			}
 			if text == "" && images == 0 {
 				continue
+			}
+			var textTokens int
+			if cache != nil && len(msg.Content) == 1 && textCount == 1 && images == 0 &&
+				i < len(cache.msgs) && cache.msgs[i].kind == cbToolResultText && cache.msgs[i].text1 == text {
+				// countMessageBlocks adds 8 for ToolResultBlock + 4 for message scaffolding.
+				textTokens = int(float64(cache.msgs[i].tokens-12) * scale)
+			} else {
+				textTokens = estimate(text)
 			}
 			cand := candidate{
 				id: tr.ToolCallID, occurrence: occurrence, text: text, images: images,
 				size:             len(text) + imageBytes,
-				tokens:           estimate(text) + int(float64(imageTokens)*scale),
+				tokens:           textTokens + int(float64(imageTokens)*scale),
 				inTail:           i >= cutoff,
 				alreadyCompacted: alreadyCompacted,
 			}
@@ -451,7 +566,8 @@ func PlanCompactionFor(
 		for _, floor := range compactFloors {
 			total := 0
 			for _, c := range eligible {
-				total += c.tokens - estimate(shortened(c, floor))
+				_, shortTok, _ := evalShortened(c, floor)
+				total += c.tokens - shortTok
 			}
 			if total >= need {
 				chosen = floor
@@ -464,17 +580,18 @@ func PlanCompactionFor(
 			if saved >= need {
 				break
 			}
-			short := shortened(c, chosen)
-			gain := c.tokens - estimate(short)
+			shortLen, shortTok, span := evalShortened(c, chosen)
+			gain := c.tokens - shortTok
 			if c.images == 0 {
 				// Text alone: never longer than the input, as it always was.
-				if len(short) >= len(c.text) {
+				if shortLen >= len(c.text) {
 					continue
 				}
 			} else if gain <= 0 {
 				// An image smaller than its own notice is not worth removing.
 				continue
 			}
+			short := materializeShortened(c.text, span, c.images)
 			saved += gain
 			plannedKeys[llm.ResultKey{ID: c.id, Occurrence: c.occurrence}] = struct{}{}
 			plan.Steps = append(plan.Steps, CompactionStep{
@@ -521,26 +638,41 @@ func PlanCompactionFor(
 			}
 			return tailFloor
 		}
-		candidateShort := func(c candidate, floor int) (string, int, bool) {
-			short := shortened(c, floor)
-			gain := c.tokens - estimate(short)
+		evalCandidate := func(c candidate, floor int) (int, tools.TruncateHeadTailSpan, bool) {
+			shortLen, shortTok, span := evalShortened(c, floor)
+			gain := c.tokens - shortTok
 			if c.images == 0 {
-				if len(short) >= len(c.text) {
-					return "", 0, false
+				if shortLen >= len(c.text) {
+					return 0, tools.TruncateHeadTailSpan{}, false
 				}
 			} else if gain <= 0 {
-				return "", 0, false
+				return 0, tools.TruncateHeadTailSpan{}, false
 			}
-			return short, gain, true
+			return gain, span, true
 		}
 
 		if len(tier2Older) > 0 {
 			tier2Need := plan.After - budget.Target()
+			// alreadyCompacted candidates always evaluate at compactFloorTight
+			// regardless of the tail floor being tried, so compute their total
+			// gain once before the floor loop.
+			alreadyCompactedTotal := 0
+			for _, c := range tier2Older {
+				if !c.alreadyCompacted {
+					continue
+				}
+				if gain, _, ok := evalCandidate(c, compactFloorTight); ok && gain > 0 {
+					alreadyCompactedTotal += gain
+				}
+			}
 			tier2Chosen := tailCompactFloors[len(tailCompactFloors)-1]
 			for _, floor := range tailCompactFloors {
-				total := 0
+				total := alreadyCompactedTotal
 				for _, c := range tier2Older {
-					if _, gain, ok := candidateShort(c, floorFor(c, floor)); ok && gain > 0 {
+					if c.alreadyCompacted {
+						continue
+					}
+					if gain, _, ok := evalCandidate(c, floor); ok && gain > 0 {
 						total += gain
 					}
 				}
@@ -555,10 +687,11 @@ func PlanCompactionFor(
 				if tier2Saved >= tier2Need {
 					break
 				}
-				short, gain, ok := candidateShort(c, floorFor(c, tier2Chosen))
+				gain, span, ok := evalCandidate(c, floorFor(c, tier2Chosen))
 				if !ok {
 					continue
 				}
+				short := materializeShortened(c.text, span, c.images)
 				tier2Saved += gain
 				plan.Steps = append(plan.Steps, CompactionStep{
 					ToolCallID: c.id, Occurrence: c.occurrence, Text: short,
@@ -578,13 +711,14 @@ func PlanCompactionFor(
 				newestChosen = compactFloorTight
 			} else {
 				for _, floor := range tailCompactFloors {
-					if _, gain, ok := candidateShort(*newestTail, floor); ok && gain >= newestNeed {
+					if gain, _, ok := evalCandidate(*newestTail, floor); ok && gain >= newestNeed {
 						newestChosen = floor
 						break
 					}
 				}
 			}
-			if short, gain, ok := candidateShort(*newestTail, newestChosen); ok {
+			if gain, span, ok := evalCandidate(*newestTail, newestChosen); ok {
+				short := materializeShortened(newestTail.text, span, newestTail.images)
 				plan.Steps = append(plan.Steps, CompactionStep{
 					ToolCallID: newestTail.id, Occurrence: newestTail.occurrence, Text: short,
 					FromBytes: newestTail.size, ToBytes: len(short),
@@ -640,11 +774,98 @@ func (p CompactionPlan) Apply(log *session.Log) error {
 // agree on what an elision looks like.
 const CompactionMarker = "[%d line(s) omitted to fit the context window]"
 
+const (
+	compactionMarkerPrefix = "["
+	compactionMarkerSuffix = " line(s) omitted to fit the context window]"
+)
+
 // ImageRemovalMarker is the notice a compacted result carries for the images it
 // held. Compaction replaces a result with text, so its images go with it, and
 // the model must be told: left silent, a result that once showed a screenshot
 // reads as one that never did.
 const ImageRemovalMarker = "[%d image(s) removed to fit the context window]"
+
+const (
+	imageRemovalPrefix = "["
+	imageRemovalSuffix = " image(s) removed to fit the context window]"
+)
+
+func decimalDigits(n int) int {
+	digits := 1
+	if n < 0 {
+		digits++
+		n = -n
+	}
+	for n >= 10 {
+		digits++
+		n /= 10
+	}
+	return digits
+}
+
+func compactionMarkerLen(omittedLines, _ int) int {
+	return len(compactionMarkerPrefix) + decimalDigits(omittedLines) + len(compactionMarkerSuffix)
+}
+
+func appendCompactionMarker(buf []byte, omittedLines int) []byte {
+	buf = append(buf, compactionMarkerPrefix...)
+	buf = strconv.AppendInt(buf, int64(omittedLines), 10)
+	buf = append(buf, compactionMarkerSuffix...)
+	return buf
+}
+
+func appendImageNotice(buf []byte, n int) []byte {
+	buf = append(buf, imageRemovalPrefix...)
+	buf = strconv.AppendInt(buf, int64(n), 10)
+	buf = append(buf, imageRemovalSuffix...)
+	return buf
+}
+
+func materializeShortened(text string, span tools.TruncateHeadTailSpan, images int) string {
+	if !span.Truncated {
+		if images == 0 {
+			return text
+		}
+		return withImageNotice(text, images)
+	}
+	var markBuf [64]byte
+	mark := appendCompactionMarker(markBuf[:0], span.OmittedLines)
+	var imgBuf [64]byte
+	var notice []byte
+	if images > 0 {
+		notice = appendImageNotice(imgBuf[:0], images)
+	}
+	var totalLen int
+	if span.LineWise {
+		totalLen = len(span.Head) + len(mark) + 1 + len(span.Tail)
+	} else if span.Head == "" {
+		totalLen = len(mark)
+	} else {
+		totalLen = len(span.Head) + 1 + len(mark)
+	}
+	if len(notice) > 0 {
+		totalLen += 1 + len(notice)
+	}
+	var b strings.Builder
+	b.Grow(totalLen)
+	if span.LineWise {
+		b.WriteString(span.Head)
+		b.Write(mark)
+		b.WriteByte('\n')
+		b.WriteString(span.Tail)
+	} else if span.Head == "" {
+		b.Write(mark)
+	} else {
+		b.WriteString(span.Head)
+		b.WriteByte('\n')
+		b.Write(mark)
+	}
+	if len(notice) > 0 {
+		b.WriteByte('\n')
+		b.Write(notice)
+	}
+	return b.String()
+}
 
 // withImageNotice appends the notice for n removed images to a result's text.
 func withImageNotice(text string, n int) string {
@@ -686,12 +907,19 @@ func CountRequestTokens(systemPrompt string, tools []llm.ToolSchema, messages []
 // strip (and the per-message scaffolding of assistant messages emptied by that
 // strip). When target.Provider is nil, all reasoning blocks are counted.
 func CountRequestTokensFor(systemPrompt string, tools []llm.ToolSchema, messages []llm.Message, target CompactionTarget) int {
-	total := prompt.EstimateTokens(systemPrompt)
-	total += CountToolTokens(tools)
-	for _, msg := range messages {
-		total += countMessageBlocks(msg, target)
+	return countRequestTokensFor(systemPrompt, tools, messages, target, nil)
+}
+
+func countRequestTokensFor(systemPrompt string, toolSchemas []llm.ToolSchema, messages []llm.Message, target CompactionTarget, cache *TokenCache) int {
+	total := cache.SystemTokens(systemPrompt)
+	total += cache.ToolTokens(toolSchemas)
+	if cache == nil {
+		for _, msg := range messages {
+			total += countMessageBlocks(msg, target, nil)
+		}
+		return total
 	}
-	return total
+	return total + cache.countMessages(messages, target)
 }
 
 // CountToolTokens estimates the serialized tool array.
@@ -702,7 +930,7 @@ func CountToolTokens(tools []llm.ToolSchema) int {
 		// scaffolding around each entry.
 		total += prompt.EstimateTokens(t.Name)
 		total += prompt.EstimateTokens(t.Description)
-		total += prompt.EstimateTokens(string(t.InputSchema))
+		total += prompt.EstimateTokensBytes(t.InputSchema)
 		total += 8
 	}
 	return total
@@ -715,6 +943,13 @@ const maxImageTokens = 4784
 
 // imagePatch is the side, in pixels, of the block an image is priced in.
 const imagePatch = 28
+
+// Test-only hooks for verifying cache hits without affecting production hot
+// paths. Nil in production.
+var (
+	onCountMessageBlocks func(msg llm.Message)
+	onDecodeImageTokens  func(b llm.ImageBlock)
+)
 
 // ImageTokens estimates what one image costs in a request.
 //
@@ -734,6 +969,12 @@ const imagePatch = 28
 // truncated, or a format the standard library does not decode, such as WebP)
 // costs the cap, never zero.
 func ImageTokens(b llm.ImageBlock) int {
+	if onDecodeImageTokens != nil {
+		onDecodeImageTokens(b)
+	}
+	if len(b.Data) == 0 {
+		return maxImageTokens
+	}
 	cfg, _, err := image.DecodeConfig(bytes.NewReader(b.Data))
 	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
 		return maxImageTokens
@@ -746,7 +987,10 @@ func ImageTokens(b llm.ImageBlock) int {
 	return min(w*h, maxImageTokens)
 }
 
-func countMessageBlocks(msg llm.Message, target CompactionTarget) int {
+func countMessageBlocks(msg llm.Message, target CompactionTarget, cache *TokenCache) int {
+	if onCountMessageBlocks != nil {
+		onCountMessageBlocks(msg)
+	}
 	replayable := llm.MessageReasoningReplayable(msg, target.Provider, target.Model)
 	total := 0
 	keptBlocks := 0
@@ -761,20 +1005,20 @@ func countMessageBlocks(msg llm.Message, target CompactionTarget) int {
 		case llm.ReasoningBlock:
 			total += prompt.EstimateTokens(block.Text)
 		case llm.ImageBlock:
-			total += ImageTokens(block)
+			total += cache.ImageTokens(block)
 		case llm.ToolResultBlock:
 			for _, inner := range block.Content {
 				switch ib := inner.(type) {
 				case llm.TextBlock:
 					total += prompt.EstimateTokens(ib.Text)
 				case llm.ImageBlock:
-					total += ImageTokens(ib)
+					total += cache.ImageTokens(ib)
 				}
 			}
 			total += 8
 		case llm.ToolCallBlock:
 			total += prompt.EstimateTokens(block.Name)
-			total += prompt.EstimateTokens(string(block.Arguments))
+			total += prompt.EstimateTokensBytes(block.Arguments)
 			total += 12
 		}
 	}
@@ -786,6 +1030,421 @@ func countMessageBlocks(msg llm.Message, target CompactionTarget) int {
 	}
 	// Per-message chat-template scaffolding: role marker and delimiters.
 	return total + 4
+}
+
+// maxCachedImages bounds the per-image token cache inside a TokenCache so a
+// long-running session cannot accumulate unbounded image fingerprints.
+const maxCachedImages = 1024
+
+type imageCacheKey struct {
+	length int
+	hash   uint64
+}
+
+type cachedTool struct {
+	name        string
+	description string
+	schema      []byte
+}
+
+type cachedBlockKind uint8
+
+const (
+	cbUncacheable cachedBlockKind = iota
+	cbText
+	cbReasoning
+	cbImage
+	cbToolCall
+	cbToolResultText // fast path: ToolResultBlock holding a single TextBlock
+	cbToolResult     // general ToolResultBlock
+	cbMulti          // multi-block message using cachedMessage.blocks
+)
+
+type cachedBlock struct {
+	kind    cachedBlockKind
+	text1   string
+	text2   string
+	imgLen  int
+	imgHash uint64
+	inner   []cachedBlock
+}
+
+type cachedMessage struct {
+	role       llm.Role
+	replayable bool
+	tokens     int
+	blockCount int
+	kind       cachedBlockKind
+	text1      string
+	text2      string
+	imgLen     int
+	imgHash    uint64
+	blocks     []cachedBlock
+}
+
+// TokenCache memoizes raw (uncalibrated) token counts for the system prompt,
+// tool schemas, images, and conversation messages across agent steps. A zero
+// TokenCache is ready to use; a nil *TokenCache falls back to stateless
+// counting with zero cache allocations.
+//
+// Cache entries store immutable value copies (Go strings, copied schema bytes,
+// and content hashes for images) rather than aliasing caller slices, so any
+// compaction rewrite, waterfall mutation, or model switch that changes
+// replayability is detected and recounted accurately.
+type TokenCache struct {
+	sysText     string
+	sysTokens   int
+	hasSys      bool
+	tools       []cachedTool
+	toolsTokens int
+	hasTools    bool
+	seed        maphash.Seed
+	hasSeed     bool
+	images      map[imageCacheKey]int
+	msgs        []cachedMessage
+}
+
+func (c *TokenCache) imageKey(data []byte) imageCacheKey {
+	if !c.hasSeed {
+		c.seed = maphash.MakeSeed()
+		c.hasSeed = true
+	}
+	return imageCacheKey{
+		length: len(data),
+		hash:   maphash.Bytes(c.seed, data),
+	}
+}
+
+// SystemTokens returns the raw token estimate for systemPrompt, reusing the
+// cached count when systemPrompt is unchanged.
+func (c *TokenCache) SystemTokens(systemPrompt string) int {
+	if c == nil {
+		return prompt.EstimateTokens(systemPrompt)
+	}
+	if c.hasSys && systemPrompt == c.sysText {
+		return c.sysTokens
+	}
+	tok := prompt.EstimateTokens(systemPrompt)
+	c.sysText = systemPrompt
+	c.sysTokens = tok
+	c.hasSys = true
+	return tok
+}
+
+// ToolTokens returns the raw token estimate for tools, reusing the cached
+// count when the tool list and schemas are unchanged.
+func (c *TokenCache) ToolTokens(toolSchemas []llm.ToolSchema) int {
+	if c == nil {
+		return CountToolTokens(toolSchemas)
+	}
+	if c.hasTools && c.toolsMatch(toolSchemas) {
+		return c.toolsTokens
+	}
+	tok := CountToolTokens(toolSchemas)
+	if len(toolSchemas) == 0 {
+		c.tools = nil
+	} else {
+		if cap(c.tools) < len(toolSchemas) {
+			c.tools = make([]cachedTool, len(toolSchemas))
+		} else {
+			c.tools = c.tools[:len(toolSchemas)]
+		}
+		for i, t := range toolSchemas {
+			var schemaCopy []byte
+			if len(t.InputSchema) > 0 {
+				schemaCopy = make([]byte, len(t.InputSchema))
+				copy(schemaCopy, t.InputSchema)
+			}
+			c.tools[i] = cachedTool{
+				name:        t.Name,
+				description: t.Description,
+				schema:      schemaCopy,
+			}
+		}
+	}
+	c.toolsTokens = tok
+	c.hasTools = true
+	return tok
+}
+
+func (c *TokenCache) toolsMatch(toolSchemas []llm.ToolSchema) bool {
+	if len(toolSchemas) != len(c.tools) {
+		return false
+	}
+	for i, t := range toolSchemas {
+		prev := c.tools[i]
+		if t.Name != prev.name || t.Description != prev.description || !bytes.Equal(t.InputSchema, prev.schema) {
+			return false
+		}
+	}
+	return true
+}
+
+// ImageTokens returns the token estimate for b, reusing the cached count when
+// the same image bytes have already been decoded.
+func (c *TokenCache) ImageTokens(b llm.ImageBlock) int {
+	if c == nil {
+		return ImageTokens(b)
+	}
+	if len(b.Data) == 0 {
+		return maxImageTokens
+	}
+	key := c.imageKey(b.Data)
+	if c.images != nil {
+		if tok, ok := c.images[key]; ok {
+			return tok
+		}
+	}
+	tok := ImageTokens(b)
+	if c.images == nil {
+		c.images = make(map[imageCacheKey]int)
+	} else if len(c.images) >= maxCachedImages {
+		clear(c.images)
+	}
+	c.images[key] = tok
+	return tok
+}
+
+// CountRequestTokens estimates raw request tokens using c.
+func (c *TokenCache) CountRequestTokens(systemPrompt string, toolSchemas []llm.ToolSchema, messages []llm.Message) int {
+	return countRequestTokensFor(systemPrompt, toolSchemas, messages, CompactionTarget{}, c)
+}
+
+// CountRequestTokensFor estimates raw request tokens for target using c.
+func (c *TokenCache) CountRequestTokensFor(systemPrompt string, toolSchemas []llm.ToolSchema, messages []llm.Message, target CompactionTarget) int {
+	return countRequestTokensFor(systemPrompt, toolSchemas, messages, target, c)
+}
+
+// PlanCompactionCalibrated runs PlanCompactionCalibrated using c.
+func (c *TokenCache) PlanCompactionCalibrated(
+	messages []llm.Message,
+	systemPrompt string,
+	toolSchemas []llm.ToolSchema,
+	budget Budget,
+	already map[llm.CallID]struct{},
+	cal *Calibrator,
+	done ...llm.ResultKey,
+) CompactionPlan {
+	return planCompactionFor(messages, systemPrompt, toolSchemas, budget, already, cal, CompactionTarget{}, c, done...)
+}
+
+// PlanCompactionFor runs PlanCompactionFor using c.
+func (c *TokenCache) PlanCompactionFor(
+	messages []llm.Message,
+	systemPrompt string,
+	toolSchemas []llm.ToolSchema,
+	budget Budget,
+	already map[llm.CallID]struct{},
+	cal *Calibrator,
+	target CompactionTarget,
+	done ...llm.ResultKey,
+) CompactionPlan {
+	return planCompactionFor(messages, systemPrompt, toolSchemas, budget, already, cal, target, c, done...)
+}
+
+func (c *TokenCache) countMessages(messages []llm.Message, target CompactionTarget) int {
+	if len(messages) < len(c.msgs) {
+		clear(c.msgs[len(messages):])
+		c.msgs = c.msgs[:len(messages)]
+	} else if len(messages) > len(c.msgs) {
+		if cap(c.msgs) < len(messages) {
+			grown := make([]cachedMessage, len(messages))
+			copy(grown, c.msgs)
+			c.msgs = grown
+		} else {
+			c.msgs = c.msgs[:len(messages)]
+		}
+	}
+	total := 0
+	for i, msg := range messages {
+		replayable := llm.MessageReasoningReplayable(msg, target.Provider, target.Model)
+		if c.messageMatches(&c.msgs[i], msg, replayable) {
+			total += c.msgs[i].tokens
+			continue
+		}
+		tok := countMessageBlocks(msg, target, c)
+		c.storeMessage(&c.msgs[i], msg, replayable, tok)
+		total += tok
+	}
+	return total
+}
+
+func (c *TokenCache) messageMatches(e *cachedMessage, msg llm.Message, replayable bool) bool {
+	if e.kind == cbUncacheable || e.role != msg.Role || e.replayable != replayable || e.blockCount != len(msg.Content) {
+		return false
+	}
+	switch e.kind {
+	case cbText:
+		tb, ok := msg.Content[0].(llm.TextBlock)
+		return ok && tb.Text == e.text1
+	case cbReasoning:
+		rb, ok := msg.Content[0].(llm.ReasoningBlock)
+		return ok && rb.Text == e.text1
+	case cbImage:
+		ib, ok := msg.Content[0].(llm.ImageBlock)
+		if !ok || len(ib.Data) != e.imgLen {
+			return false
+		}
+		if len(ib.Data) == 0 {
+			return true
+		}
+		return c.imageKey(ib.Data).hash == e.imgHash
+	case cbToolCall:
+		tc, ok := msg.Content[0].(llm.ToolCallBlock)
+		return ok && tc.Name == e.text1 && string(tc.Arguments) == e.text2
+	case cbToolResultText:
+		tr, ok := msg.Content[0].(llm.ToolResultBlock)
+		if !ok || len(tr.Content) != 1 {
+			return false
+		}
+		tb, ok := tr.Content[0].(llm.TextBlock)
+		return ok && tb.Text == e.text1
+	case cbMulti:
+		if len(e.blocks) != len(msg.Content) {
+			return false
+		}
+		for i, b := range msg.Content {
+			if !c.blockMatches(&e.blocks[i], b) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *TokenCache) blockMatches(e *cachedBlock, b llm.ContentBlock) bool {
+	switch e.kind {
+	case cbText:
+		tb, ok := b.(llm.TextBlock)
+		return ok && tb.Text == e.text1
+	case cbReasoning:
+		rb, ok := b.(llm.ReasoningBlock)
+		return ok && rb.Text == e.text1
+	case cbImage:
+		ib, ok := b.(llm.ImageBlock)
+		if !ok || len(ib.Data) != e.imgLen {
+			return false
+		}
+		if len(ib.Data) == 0 {
+			return true
+		}
+		return c.imageKey(ib.Data).hash == e.imgHash
+	case cbToolCall:
+		tc, ok := b.(llm.ToolCallBlock)
+		return ok && tc.Name == e.text1 && string(tc.Arguments) == e.text2
+	case cbToolResultText:
+		tr, ok := b.(llm.ToolResultBlock)
+		if !ok || len(tr.Content) != 1 {
+			return false
+		}
+		tb, ok := tr.Content[0].(llm.TextBlock)
+		return ok && tb.Text == e.text1
+	case cbToolResult:
+		tr, ok := b.(llm.ToolResultBlock)
+		if !ok || len(tr.Content) != len(e.inner) {
+			return false
+		}
+		for i, ib := range tr.Content {
+			if !c.blockMatches(&e.inner[i], ib) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *TokenCache) storeMessage(e *cachedMessage, msg llm.Message, replayable bool, tokens int) {
+	*e = cachedMessage{
+		role:       msg.Role,
+		replayable: replayable,
+		tokens:     tokens,
+		blockCount: len(msg.Content),
+	}
+	if len(msg.Content) == 1 {
+		switch b := msg.Content[0].(type) {
+		case llm.TextBlock:
+			e.kind = cbText
+			e.text1 = b.Text
+			return
+		case llm.ReasoningBlock:
+			e.kind = cbReasoning
+			e.text1 = b.Text
+			return
+		case llm.ImageBlock:
+			e.kind = cbImage
+			e.imgLen = len(b.Data)
+			if len(b.Data) > 0 {
+				e.imgHash = c.imageKey(b.Data).hash
+			}
+			return
+		case llm.ToolCallBlock:
+			e.kind = cbToolCall
+			e.text1 = b.Name
+			e.text2 = string(b.Arguments)
+			return
+		case llm.ToolResultBlock:
+			if len(b.Content) == 1 {
+				if tb, ok := b.Content[0].(llm.TextBlock); ok {
+					e.kind = cbToolResultText
+					e.text1 = tb.Text
+					return
+				}
+			}
+		}
+	}
+	if len(msg.Content) == 0 {
+		e.kind = cbMulti
+		return
+	}
+	blocks := make([]cachedBlock, len(msg.Content))
+	for i, b := range msg.Content {
+		cb, ok := c.encodeBlock(b)
+		if !ok {
+			e.kind = cbUncacheable
+			return
+		}
+		blocks[i] = cb
+	}
+	e.kind = cbMulti
+	e.blocks = blocks
+}
+
+func (c *TokenCache) encodeBlock(b llm.ContentBlock) (cachedBlock, bool) {
+	switch block := b.(type) {
+	case llm.TextBlock:
+		return cachedBlock{kind: cbText, text1: block.Text}, true
+	case llm.ReasoningBlock:
+		return cachedBlock{kind: cbReasoning, text1: block.Text}, true
+	case llm.ImageBlock:
+		var h uint64
+		if len(block.Data) > 0 {
+			h = c.imageKey(block.Data).hash
+		}
+		return cachedBlock{kind: cbImage, imgLen: len(block.Data), imgHash: h}, true
+	case llm.ToolCallBlock:
+		return cachedBlock{kind: cbToolCall, text1: block.Name, text2: string(block.Arguments)}, true
+	case llm.ToolResultBlock:
+		if len(block.Content) == 1 {
+			if tb, ok := block.Content[0].(llm.TextBlock); ok {
+				return cachedBlock{kind: cbToolResultText, text1: tb.Text}, true
+			}
+		}
+		inner := make([]cachedBlock, len(block.Content))
+		for i, ib := range block.Content {
+			cb, ok := c.encodeBlock(ib)
+			if !ok {
+				return cachedBlock{}, false
+			}
+			inner[i] = cb
+		}
+		return cachedBlock{kind: cbToolResult, inner: inner}, true
+	default:
+		return cachedBlock{}, false
+	}
 }
 
 // Calibrator corrects the token estimate against what the server actually
@@ -937,11 +1596,23 @@ func PlanEvictionFor(
 	cal *Calibrator,
 	target CompactionTarget,
 ) EvictionPlan {
+	return planEvictionFor(spans, systemPrompt, tools, budget, cal, target, nil)
+}
+
+func planEvictionFor(
+	spans []session.MessageSpan,
+	systemPrompt string,
+	tools []llm.ToolSchema,
+	budget Budget,
+	cal *Calibrator,
+	target CompactionTarget,
+	cache *TokenCache,
+) EvictionPlan {
 	messages := make([]llm.Message, len(spans))
 	for i, s := range spans {
 		messages[i] = s.Message
 	}
-	before := cal.Calibrated(CountRequestTokensFor(systemPrompt, tools, messages, target))
+	before := cal.Calibrated(countRequestTokensFor(systemPrompt, tools, messages, target, cache))
 	plan := EvictionPlan{Before: before, After: before}
 	if before <= budget.Threshold() || len(spans) <= 2 {
 		plan.Insufficient = before > budget.Threshold()
@@ -950,7 +1621,7 @@ func PlanEvictionFor(
 
 	scale := cal.Ratio()
 	msgTokens := func(msg llm.Message) int {
-		return int(float64(countMessageBlocks(msg, target)) * scale)
+		return int(float64(countMessageBlocks(msg, target, cache)) * scale)
 	}
 
 	// Group spans into atomic exchange units so a ToolCallBlock assistant

@@ -1,0 +1,85 @@
+{
+  "provider": "replay",
+  "capabilities": [
+    {
+      "provider": "replay",
+      "model": "replay-ci-model",
+      "context_window": 65536,
+      "max_output_tokens": 8192,
+      "supports_tools": true,
+      "supports_streaming": false,
+      "supports_images": false,
+      "supports_reasoning": true,
+      "effort_levels": [
+        "low",
+        "medium",
+        "high"
+      ]
+    }
+  ],
+  "turns": [
+    {
+      "chunks": null,
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "kind": "tool_call",
+            "id": "call-1",
+            "name": "devcouncil_read_file",
+            "arguments": {
+              "path": "globmatch.py"
+            }
+          }
+        ]
+      },
+      "stop_reason": "tool_use",
+      "usage": {
+        "input_tokens": 250,
+        "output_tokens": 36
+      },
+      "decoding": {}
+    },
+    {
+      "chunks": null,
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "kind": "tool_call",
+            "id": "call-2",
+            "name": "devcouncil_write_file",
+            "arguments": {
+              "content": "def _class_end(pattern, i):\n    \"\"\"Index just past the closing ] of the class starting at pattern[i] == '[',\n    or None if the class is never closed.\"\"\"\n    j = i + 1\n    if j < len(pattern) and pattern[j] == \"!\":\n        j += 1\n    if j < len(pattern) and pattern[j] == \"]\":\n        j += 1\n    while j < len(pattern) and pattern[j] != \"]\":\n        j += 1\n    return j + 1 if j < len(pattern) else None\n\n\ndef _class_matches(body, ch):\n    negated = False\n    if body.startswith(\"!\"):\n        negated = True\n        body = body[1:]\n    hit = False\n    i = 0\n    while i < len(body):\n        if (i + 2 < len(body) and body[i + 1] == \"-\" and body[i + 2] != \"\"):\n            lo, hi = body[i], body[i + 2]\n            if lo <= ch <= hi:\n                hit = True\n            i += 3\n        else:\n            if body[i] == ch:\n                hit = True\n            i += 1\n    return hit != negated\n\n\ndef matches(pattern, name):\n    memo = {}\n\n    def go(pi, ni):\n        key = (pi, ni)\n        if key in memo:\n            return memo[key]\n        if pi == len(pattern):\n            res = ni == len(name)\n        else:\n            c = pattern[pi]\n            if c == \"*\":\n                res = go(pi + 1, ni) or (ni < len(name) and go(pi, ni + 1))\n            elif c == \"?\":\n                res = ni < len(name) and go(pi + 1, ni + 1)\n            elif c == \"[\":\n                end = _class_end(pattern, pi)\n                if end is None:\n                    res = ni < len(name) and name[ni] == \"[\" and go(pi + 1, ni + 1)\n                else:\n                    body = pattern[pi + 1:end - 1]\n                    res = (ni < len(name) and _class_matches(body, name[ni])\n                           and go(end, ni + 1))\n            else:\n                res = ni < len(name) and name[ni] == c and go(pi + 1, ni + 1)\n        memo[key] = res\n        return res\n\n    return go(0, 0)\n",
+              "path": "globmatch.py"
+            }
+          }
+        ]
+      },
+      "stop_reason": "tool_use",
+      "usage": {
+        "input_tokens": 460,
+        "output_tokens": 225
+      },
+      "decoding": {}
+    },
+    {
+      "chunks": null,
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "kind": "text",
+            "text": "Implemented glob pattern matching with character classes and memoization in globmatch.py."
+          }
+        ]
+      },
+      "stop_reason": "end_turn",
+      "usage": {
+        "input_tokens": 520,
+        "output_tokens": 30
+      },
+      "decoding": {}
+    }
+  ]
+}

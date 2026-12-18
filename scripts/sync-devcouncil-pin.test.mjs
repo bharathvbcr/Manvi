@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, it } from "node:test";
-import { applyPinSync, validateCompatManifest } from "./sync-devcouncil-pin.mjs";
+import { applyPinSync, validateCompatManifest, verifyResearchLedgerSchemaParity } from "./sync-devcouncil-pin.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -136,5 +136,52 @@ describe("Manvi sync-devcouncil-pin", () => {
     assert.match(wf, /go -C manvi mod tidy/, "workflow must tidy manvi/go.mod after the move");
     assert.match(wf, /goModPinProblems/, "workflow must check manvi/go.mod against scripts/module-pins.txt");
     assert.match(wf, /git add scripts\/module-pins\.txt scripts\/install\.sh manvi\/go\.mod manvi\/go\.sum/);
+  });
+
+  it("validates optional schemas.research_ledger metadata and enforces sha256 parity", () => {
+    assert.throws(
+      () =>
+        validateCompatManifest(
+          sampleManifest({
+            schemas: {
+              devmap_store: { current_schema_version: 34, min_reader_schema_version: 30 },
+              dc_store: { schema_version: 11, workbench_schema: 18 },
+              research_ledger: { schema_version: 1, sha256: "bad" },
+            },
+          }),
+        ),
+      /malformed schemas\.research_ledger\.sha256/,
+    );
+
+    const { localSha } = verifyResearchLedgerSchemaParity({ root: REPO_ROOT });
+    assert.match(localSha, /^[0-9a-f]{64}$/);
+
+    assert.doesNotThrow(() =>
+      verifyResearchLedgerSchemaParity({
+        root: REPO_ROOT,
+        manifest: sampleManifest({
+          schemas: {
+            devmap_store: { current_schema_version: 34, min_reader_schema_version: 30 },
+            dc_store: { schema_version: 11, workbench_schema: 18 },
+            research_ledger: { schema_version: 1, sha256: localSha },
+          },
+        }),
+      }),
+    );
+
+    assert.throws(
+      () =>
+        verifyResearchLedgerSchemaParity({
+          root: REPO_ROOT,
+          manifest: sampleManifest({
+            schemas: {
+              devmap_store: { current_schema_version: 34, min_reader_schema_version: 30 },
+              dc_store: { schema_version: 11, workbench_schema: 18 },
+              research_ledger: { schema_version: 1, sha256: "0".repeat(64) },
+            },
+          }),
+        }),
+      /differs from DevCouncil release-compat manifest sha256/,
+    );
   });
 });
