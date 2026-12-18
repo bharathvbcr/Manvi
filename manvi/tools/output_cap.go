@@ -281,8 +281,10 @@ type jsonShrinkField struct {
 	key        string
 	origBytes  int
 	isArray    bool
+	isObject   bool
 	elems      []jsontext.Value
 	elemPrefix []int // elemPrefix[i] is total bytes of elems[:i]
+	objRaw     jsontext.Value
 	strVal     string
 	shrunk     bool
 }
@@ -367,6 +369,16 @@ func capJSONObjectToBytes(toolName, text string, maxBytes int) (string, bool) {
 				origBytes: len(raw),
 				strVal:    s,
 			})
+		case '{':
+			if len(raw) <= 2 {
+				continue
+			}
+			fields = append(fields, &jsonShrinkField{
+				key:       k,
+				origBytes: len(raw),
+				isObject:  true,
+				objRaw:    raw,
+			})
 		}
 	}
 	if len(fields) == 0 {
@@ -391,11 +403,15 @@ func capJSONObjectToBytes(toolName, text string, maxBytes int) (string, bool) {
 	maxOmittedItems := 0
 	maxOmittedBytes := 0
 	for _, f := range fields {
-		if f.isArray {
+		switch {
+		case f.isArray:
 			minObj[f.key] = jsontext.Value("[]")
 			maxOmittedItems += len(f.elems)
 			maxOmittedBytes += f.elemPrefix[len(f.elems)]
-		} else {
+		case f.isObject:
+			minObj[f.key] = jsontext.Value("{}")
+			maxOmittedBytes += len(f.objRaw) - 2
+		default:
 			minObj[f.key] = jsontext.Value(`""`)
 			maxOmittedBytes += len(f.strVal)
 		}
@@ -460,6 +476,29 @@ func capJSONObjectToBytes(toolName, text string, maxBytes int) (string, bool) {
 			return string(bestOut), true
 		}
 
+		if target.isObject {
+			emptyBytes := omittedBytes + (len(target.objRaw) - 2)
+			obj[target.key] = jsontext.Value("{}")
+			out, err := marshalJSONWithCapMeta(obj, omittedItems, emptyBytes, hintRaw)
+			if err != nil {
+				return "", false
+			}
+			if len(out) > maxBytes {
+				omittedBytes = emptyBytes
+				target.shrunk = true
+				continue
+			}
+			nestedBudget := maxBytes - len(out) + 2
+			if cappedNested, ok := capJSONObjectToBytes(toolName, string(target.objRaw), nestedBudget); ok && len(cappedNested) <= nestedBudget {
+				obj[target.key] = jsontext.Value(cappedNested)
+				candBytes := omittedBytes + max(0, len(target.objRaw)-len(cappedNested))
+				if candOut, err := marshalJSONWithCapMeta(obj, omittedItems, candBytes, hintRaw); err == nil && len(candOut) <= maxBytes {
+					return string(candOut), true
+				}
+			}
+			return string(out), true
+		}
+
 		emptyBytes := omittedBytes + len(target.strVal)
 		obj[target.key] = jsontext.Value(`""`)
 		out, err := marshalJSONWithCapMeta(obj, omittedItems, emptyBytes, hintRaw)
@@ -494,6 +533,13 @@ func capJSONObjectToBytes(toolName, text string, maxBytes int) (string, bool) {
 		}
 		return string(bestOut), true
 	}
+}
+
+// CapTextToBytes truncates text to fit within maxBytes, preferring JSON-aware
+// trimming for JSON objects before falling back to TruncateHeadTail, a compact
+// marker, or UTF-8 clipping when maxBytes is too small for the full notice.
+func CapTextToBytes(toolName, text string, maxBytes int) (string, bool) {
+	return capTextToBytes(toolName, text, maxBytes)
 }
 
 // capTextToBytes truncates text to fit within maxBytes, preferring JSON-aware

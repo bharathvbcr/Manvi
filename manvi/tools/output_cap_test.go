@@ -570,6 +570,73 @@ func TestPostExecuteJSONTruncationRunsBeforeScrubbing(t *testing.T) {
 	}
 }
 
+func TestOutputCapNestedObjectEnvelope(t *testing.T) {
+	items := make([]map[string]any, 0, 120)
+	for i := range 120 {
+		items = append(items, map[string]any{
+			"name": fmt.Sprintf("Sym_%03d_日本語🔥", i),
+			"doc":  strings.Repeat("詳細説明", 10),
+		})
+	}
+	raw, err := json.Marshal(map[string]any{
+		"index_notice":      "DevMap index generation 9 is stale relative to the checkout",
+		"index_generation":  9,
+		"stale":             true,
+		"withheld":          3,
+		"answer_is_partial": true,
+		"answer": map[string]any{
+			"path":    "pkg/big.go",
+			"symbols": items,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const capBytes = 2048
+	if len(raw) <= capBytes {
+		t.Fatalf("fixture len=%d, want > %d", len(raw), capBytes)
+	}
+
+	out, truncated := CapTextToBytes("review_devmap_outline", string(raw), capBytes)
+	if !truncated {
+		t.Fatal("expected truncated=true")
+	}
+	if len(out) > capBytes {
+		t.Fatalf("len=%d, want <= %d", len(out), capBytes)
+	}
+	if !utf8.ValidString(out) || !json.Valid([]byte(out)) {
+		t.Fatalf("expected valid UTF-8 JSON, got %q", out)
+	}
+
+	var got map[string]any
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatal(err)
+	}
+	if trunc, _ := got["output_truncated"].(bool); !trunc {
+		t.Errorf("expected output_truncated=true, got %v", got["output_truncated"])
+	}
+	if stale, _ := got["stale"].(bool); !stale {
+		t.Errorf("expected stale=true, got %v", got["stale"])
+	}
+	if withheld, _ := got["withheld"].(float64); int(withheld) != 3 {
+		t.Errorf("expected withheld=3, got %v", got["withheld"])
+	}
+	if gen, _ := got["index_generation"].(float64); int(gen) != 9 {
+		t.Errorf("expected index_generation=9, got %v", got["index_generation"])
+	}
+	if notice, _ := got["index_notice"].(string); !strings.Contains(notice, "stale") {
+		t.Errorf("expected index_notice preserved, got %q", notice)
+	}
+	ans, ok := got["answer"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected answer to remain a JSON object, got %T", got["answer"])
+	}
+	syms, ok := ans["symbols"].([]any)
+	if !ok || len(syms) == 0 || len(syms) >= len(items) {
+		t.Errorf("expected answer.symbols to be trimmed to a non-empty subset, got len=%d", len(syms))
+	}
+}
+
 // referenceTruncateHeadTail is the original strings.Split implementation used
 // as an oracle to verify bit-for-bit parity of the span-based implementation.
 func referenceTruncateHeadTail(text string, maxBytes int, marker func(omittedLines, omittedBytes int) string) (string, bool) {

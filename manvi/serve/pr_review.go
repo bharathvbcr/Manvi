@@ -212,6 +212,13 @@ type PRReviewParams struct {
 	// RunAffectedTests controls whether DevMap-selected affected tests execute
 	// during the review. Opt-in: nil defaults to false.
 	RunAffectedTests *bool `json:"run_affected_tests,omitempty"`
+	// DisableDevMap disables DevMap blast analysis, call-graph slices, clone/skeleton
+	// context, and DevMap reviewer tools for clean ablation benchmarking.
+	DisableDevMap bool `json:"disable_devmap,omitempty"`
+	// DisableDevCouncil disables DevCouncil pr-gate, dcverify, and dcgrep
+	// deterministic verification and omits the gate section from reviewer prompts
+	// for clean ablation benchmarking.
+	DisableDevCouncil bool `json:"disable_devcouncil,omitempty"`
 }
 
 // PRInlineComment is one structured inline PR comment returned to prgateapp.
@@ -838,8 +845,21 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 	}
 
 	// Compute diff scope (supporting incremental re-push diffing + DevMap slicing).
-	impactRunner := m.devmapImpactRunner(root, params.HeadSHA)
-	diffScope, err := buildPRDiffScope(runCtx, root, mergeBase, params.HeadSHA, params.LastReviewedSHA, params.DevMapSlices, impactRunner)
+	var impactRunner prImpactRunner
+	devmapSlices := params.DevMapSlices
+	if params.DisableDevMap {
+		devmapSlices = nil
+		impactRunner = func(_ context.Context, since string) prImpactView {
+			return prImpactView{report: PRDevMapImpact{
+				Status: PRDevMapImpactSkipped,
+				Reason: "disabled by caller (--no-devmap)",
+				Since:  since,
+			}}
+		}
+	} else {
+		impactRunner = m.devmapImpactRunner(root, params.HeadSHA)
+	}
+	diffScope, err := buildPRDiffScope(runCtx, root, mergeBase, params.HeadSHA, params.LastReviewedSHA, devmapSlices, impactRunner)
 	if err != nil {
 		return zero, &Error{Code: ErrInternal, Message: fmt.Sprintf("compute review diff scope: %v", err)}
 	}
@@ -853,10 +873,36 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		gateImpact = impactRunner(runCtx, mergeBase)
 	}
 	gateBlastDoc, gateBlastErr := gateBlast(gateImpact, mergeBase)
-	gate, coverage := m.runPRGate(runCtx, root, params.BaseSHA, mergeBase, params.HeadSHA, params.CoveragePath, gateBlastDoc, gateBlastErr)
-	mergePRGateSARIFInputs(&gate, root, params.SARIFInputs)
-	grepClient, grepStatus, grepReason := m.resolvePRReviewGrepClient(root)
-	verification := m.runPRVerificationChecks(runCtx, root, coverage, gateBlastDoc, params.DevMapSlices, params, grepStatus, grepReason)
+	var (
+		gate         prgate.Report
+		coverage     PRReviewCoverage
+		grepClient   PRReviewGrepClient
+		grepStatus   string
+		grepReason   string
+		verification PRReviewVerification
+	)
+	if params.DisableDevCouncil {
+		gate = prgate.Evaluate(prgate.EvalInput{
+			Mode:         "off",
+			BaseSHA:      params.BaseSHA,
+			HeadSHA:      params.HeadSHA,
+			MergeBaseSHA: mergeBase,
+		})
+		coverage = PRReviewCoverage{
+			Measured:      false,
+			Status:        PRCheckNotRun,
+			CoveragePath:  strings.TrimSpace(params.CoveragePath),
+			SkippedReason: "disabled by caller (--no-devcouncil)",
+		}
+		verification = PRReviewVerification{
+			Checks: []PRVerificationCheck{},
+		}
+	} else {
+		gate, coverage = m.runPRGate(runCtx, root, params.BaseSHA, mergeBase, params.HeadSHA, params.CoveragePath, gateBlastDoc, gateBlastErr)
+		mergePRGateSARIFInputs(&gate, root, params.SARIFInputs)
+		grepClient, grepStatus, grepReason = m.resolvePRReviewGrepClient(root)
+		verification = m.runPRVerificationChecks(runCtx, root, coverage, gateBlastDoc, devmapSlices, params, grepStatus, grepReason)
+	}
 	prContext := m.buildPRContext(runCtx, root, params.HeadSHA, diffScope)
 	// Review learnings are read as they were at the merge base, so the pull
 	// request under review cannot add or edit one to quiet its own review. A
@@ -879,7 +925,7 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 	}
 
 	var devmapClient DevmapClient
-	if m.Deps.Devmap != nil {
+	if !params.DisableDevMap && m.Deps.Devmap != nil {
 		devmapClient = m.Deps.Devmap(root)
 	}
 	maxSteps := m.Deps.MaxReviewerSteps
@@ -992,7 +1038,7 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		wg.Go(func() {
 			userPrompt := buildIsolatedPersonaPromptWithVerification(persona, rubric, params, diffScope, gate, coverage, verification, prContext, prIntent)
 			req := prReviewRequest(persona, userPrompt)
-			outcomes[i] = m.runIsolatedReviewerAgent(runCtx, root, taskID, sessionIDs[i], probe.forReviewer(i, persona.ID, sessionIDs[i], reviewerEgress.providers[i]), persona, req, contextWindow, timeout, maxSteps, grepClient, devmapClient, dcScrubber, priceModel, addCost, costUnknown)
+			outcomes[i] = m.runIsolatedReviewerAgent(runCtx, root, params.HeadSHA, taskID, sessionIDs[i], probe.forReviewer(i, persona.ID, sessionIDs[i], reviewerEgress.providers[i]), persona, req, contextWindow, timeout, maxSteps, grepClient, devmapClient, dcScrubber, priceModel, addCost, costUnknown)
 		})
 	}
 	wg.Wait()
@@ -1230,21 +1276,26 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		critSum := sha256.Sum256([]byte("pr-review:" + params.BaseSHA + ".." + params.HeadSHA))
 		criterionSHA256 = hex.EncodeToString(critSum[:])
 	}
-	record := dc.ReviewRecord{
-		Schema:                dc.ReviewRecordSchema,
-		TaskID:                taskID,
-		AcceptanceCriterionID: acceptanceCriterionID,
-		SubjectHash:           subjectHash,
-		CriterionSHA256:       criterionSHA256,
-		Harness:               "manvi-serve",
-		Rubric:                rubric.meta,
-		Isolation: dc.ReviewIsolation{
+	verdict := prVerdict(gate, completedCount, len(personas), recordFindings, prReviewIncomplete(diffScope.FilesOmitted), unanchored, reviewersAtCap, diffScope.IncrementalFromSHA, len(diffScope.FilesSkipped), verification.Checks)
+	recordVerdict := dc.VerdictPassed
+	if verdict.Recommendation == PRVerdictChangesRequired || isoProbe != dc.IsolationPassed {
+		recordVerdict = dc.VerdictFailed
+	}
+	record := dc.NewReviewRecord(
+		taskID,
+		acceptanceCriterionID,
+		subjectHash,
+		criterionSHA256,
+		"manvi-serve",
+		rubric.meta,
+		dc.ReviewIsolation{
 			Probe:  isoProbe,
 			Detail: isoDetail,
 		},
-		Reviewers: reviewerRuns,
-		Findings:  recordFindings,
-	}
+		reviewerRuns,
+		recordFindings,
+		recordVerdict,
+	)
 
 	keyID, privKey, pubKeyB64, keyErr := m.signingKey()
 	if keyErr != nil {
@@ -1268,7 +1319,6 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		storeReviewID = id
 	}
 
-	verdict := prVerdict(gate, completedCount, len(personas), recordFindings, prReviewIncomplete(diffScope.FilesOmitted), unanchored, reviewersAtCap, diffScope.IncrementalFromSHA, len(diffScope.FilesSkipped), verification.Checks)
 	gateDigest, err := prGateDigest(gate)
 	if err != nil {
 		return zero, &Error{Code: ErrInternal, Message: err.Error()}
@@ -1890,7 +1940,9 @@ func buildIsolatedPersonaPrompt(persona PRReviewPersona, rubric prResolvedRubric
 			}
 		}
 	}
-	writePRGateSection(&b, gate)
+	if !params.DisableDevCouncil {
+		writePRGateSection(&b, gate)
+	}
 	writePRLearningsSection(&b, pctx.learnings)
 	writePROmissionsSection(&b, scope.FilesOmitted)
 	if scope.Impact.report.Status != "" {
@@ -2007,7 +2059,7 @@ func truncateUTF8Bytes(s string, maxBytes int) string {
 // single-message JSON repair retry before marking the reviewer failed.
 func (m *PRReviewModule) runIsolatedReviewerAgent(
 	runCtx context.Context,
-	root, taskID, sessID string,
+	root, headSHA, taskID, sessID string,
 	probe *reviewerIsolationProvider,
 	persona PRReviewPersona,
 	req llm.Request,
@@ -2032,7 +2084,7 @@ func (m *PRReviewModule) runIsolatedReviewerAgent(
 		}
 	}
 	b := bus.New()
-	reg, regErr := buildPRReviewToolRegistry(b, grepClient, devmapClient, dcScrubber, m.Deps.CredentialsScrubber)
+	reg, regErr := buildPRReviewToolRegistry(b, root, headSHA, grepClient, devmapClient, dcScrubber, m.Deps.CredentialsScrubber)
 	if regErr != nil {
 		return personaOutcome{
 			run: dc.ReviewerRun{
@@ -2666,8 +2718,8 @@ type reviewReply struct {
 		Line       int    `json:"line"`
 		Quote      string `json:"quote"`
 		Summary    string `json:"summary"`
-		Category   string `json:"category"`
-		Confidence string `json:"confidence"`
+		Category   string `json:"category,omitempty"`
+		Confidence string `json:"confidence,omitempty"`
 	} `json:"findings"`
 }
 

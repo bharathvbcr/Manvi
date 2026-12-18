@@ -248,24 +248,31 @@ func (r *Registry) lookupMCPTool(server, tool string) (mcp.Tool, bool) {
 	return t, state == mcp.ToolLookupFound
 }
 
-// searchMCPTools searches authorized static plugin manifests and cached live
-// server listings, labelling each match with its target server name.
-func (r *Registry) searchMCPTools(reg *tools.Registry, query string) []tools.ToolSummary {
-	// Respect sub-agent tool boundaries: if mcp_call_tool is not registered on
-	// the dispatching registry, do not advertise MCP server tools.
-	var mcpCallActive bool
-	hasMCPCall := false
+// mcpBinding describes how an activated MCP tool alias must be invoked.
+type mcpBinding struct {
+	ServerName string `json:"server_name"`
+	ToolName   string `json:"tool_name"`
+	InvokeVia  string `json:"invoke_via"`
+}
+
+// hasMCPCallTool reports whether mcp_call_tool is registered on reg and
+// whether it is currently active. Sub-agent subsets that withhold GroupMCP
+// return (false, false) so MCP tools are neither advertised nor aliased.
+func (r *Registry) hasMCPCallTool(reg *tools.Registry) (exists bool, active bool) {
+	if reg == nil {
+		return false, false
+	}
 	for _, s := range reg.Search("mcp_call_tool") {
 		if s.Name == "mcp_call_tool" {
-			hasMCPCall = true
-			mcpCallActive = s.Active
-			break
+			return true, s.Active
 		}
 	}
-	if !hasMCPCall {
-		return nil
-	}
+	return false, false
+}
 
+// knownMCPTools merges authorized static plugin manifests and cached live
+// server listings without spawning any MCP server process.
+func (r *Registry) knownMCPTools() map[string][]mcp.Tool {
 	merged := make(map[string][]mcp.Tool)
 	if r.deps.MCP != nil && r.deps.MCP.Enabled() {
 		for _, entry := range r.deps.MCP.StaticServerTools() {
@@ -277,6 +284,87 @@ func (r *Registry) searchMCPTools(reg *tools.Registry, query string) []tools.Too
 	for server, list := range r.mcpIndex.snapshot() {
 		merged[server] = list
 	}
+	return merged
+}
+
+// resolveMCPTarget resolves a target of the form "server:tool" or a unique
+// bare MCP tool name against knownMCPTools. If two or more servers expose the
+// same bare tool name, it fails closed with a disambiguation error listing the
+// candidate server:tool names.
+func (r *Registry) resolveMCPTarget(reg *tools.Registry, target string) (mcpBinding, bool, error) {
+	hasMCPCall, _ := r.hasMCPCallTool(reg)
+	if !hasMCPCall {
+		return mcpBinding{}, false, nil
+	}
+	merged := r.knownMCPTools()
+	if len(merged) == 0 {
+		return mcpBinding{}, false, nil
+	}
+
+	if server, toolName, hasColon := strings.Cut(target, ":"); hasColon {
+		if server == "" || toolName == "" {
+			return mcpBinding{}, false, nil
+		}
+		for _, t := range merged[server] {
+			if t.Name == toolName {
+				return mcpBinding{
+					ServerName: server,
+					ToolName:   t.Name,
+					InvokeVia:  "mcp_call_tool",
+				}, true, nil
+			}
+		}
+		return mcpBinding{}, false, nil
+	}
+
+	servers := make([]string, 0, len(merged))
+	for server := range merged {
+		servers = append(servers, server)
+	}
+	sort.Strings(servers)
+
+	var matches []mcpBinding
+	for _, server := range servers {
+		for _, t := range merged[server] {
+			if t.Name == target {
+				matches = append(matches, mcpBinding{
+					ServerName: server,
+					ToolName:   t.Name,
+					InvokeVia:  "mcp_call_tool",
+				})
+				break
+			}
+		}
+	}
+	switch len(matches) {
+	case 0:
+		return mcpBinding{}, false, nil
+	case 1:
+		return matches[0], true, nil
+	default:
+		candidates := make([]string, len(matches))
+		for i, m := range matches {
+			candidates[i] = m.ServerName + ":" + m.ToolName
+		}
+		return mcpBinding{}, false, fmt.Errorf(
+			"ambiguous MCP tool %q is provided by multiple servers (%s); specify server:tool (e.g. %q)",
+			target, strings.Join(candidates, ", "), candidates[0],
+		)
+	}
+}
+
+// searchMCPTools searches authorized static plugin manifests and cached live
+// server listings, labelling each match with its target server name and
+// ranking results by relevance tier then name then server.
+func (r *Registry) searchMCPTools(reg *tools.Registry, query string) []tools.ToolSummary {
+	// Respect sub-agent tool boundaries: if mcp_call_tool is not registered on
+	// the dispatching registry, do not advertise MCP server tools.
+	hasMCPCall, mcpCallActive := r.hasMCPCallTool(reg)
+	if !hasMCPCall {
+		return nil
+	}
+
+	merged := r.knownMCPTools()
 	if len(merged) == 0 {
 		return nil
 	}
@@ -287,18 +375,12 @@ func (r *Registry) searchMCPTools(reg *tools.Registry, query string) []tools.Too
 	}
 	sort.Strings(servers)
 
-	q := strings.ToLower(strings.TrimSpace(query))
 	var out []tools.ToolSummary
 	for _, server := range servers {
-		serverLower := strings.ToLower(server)
 		list := append([]mcp.Tool(nil), merged[server]...)
 		sort.Slice(list, func(i, j int) bool { return list[i].Name < list[j].Name })
 		for _, t := range list {
-			if q == "" ||
-				strings.Contains(strings.ToLower(t.Name), q) ||
-				strings.Contains(serverLower, q) ||
-				strings.Contains(strings.ToLower(t.Description), q) ||
-				strings.Contains(tools.GroupMCP, q) {
+			if _, matched := tools.ScoreSearchMatch(query, t.Name, tools.GroupMCP, server, t.Description); matched {
 				out = append(out, tools.ToolSummary{
 					Name:        t.Name,
 					Server:      server,
@@ -311,6 +393,7 @@ func (r *Registry) searchMCPTools(reg *tools.Registry, query string) []tools.Too
 			}
 		}
 	}
+	tools.RankToolSummaries(query, out)
 	return out
 }
 

@@ -27,8 +27,7 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 from mh.pool import (  # noqa: E402
-    PROTOCOL_KEYS,
-    PROTOCOL_SCHEMA_VERSION,
+    build_protocol_stamp,
 )
 from mh.runtime import (  # noqa: E402
     build_summary,
@@ -402,19 +401,18 @@ def import_terminal_bench_run(
         or (next(iter(observed_harness_versions)) if len(observed_harness_versions) == 1 else "unknown")
     )
 
-    protocol: Dict[str, Any] = {k: None for k in PROTOCOL_KEYS}
-    protocol.update({
-        "protocol_schema_version": PROTOCOL_SCHEMA_VERSION,
-        "strict_tool_decoding": False,
-        "external_suite": suite,
-        "external_suite_version": resolved_suite_version,
-        "external_split_id": resolved_split,
-        "env_api_provider": provider or None,
-        "env_api_endpoint": endpoint or None,
-        "max_steps": max_steps,
-        "max_wall": max_wall,
-        "temperature": temperature,
-    })
+    protocol: Dict[str, Any] = build_protocol_stamp(
+        strict_tool_decoding=False,
+        provider_credentials_forwarded=False,
+        external_suite=suite,
+        external_suite_version=resolved_suite_version,
+        external_split_id=resolved_split,
+        env_api_provider=provider or None,
+        env_api_endpoint=endpoint or None,
+        max_steps=max_steps,
+        max_wall=max_wall,
+        temperature=temperature,
+    )
     config: Dict[str, Any] = {
         "name": resolved_harness,
         "harness_version": resolved_harness_version,
@@ -472,8 +470,6 @@ def import_terminal_bench_run(
             )
         if wall_s is None and traj is not None:
             wall_s = _coerce_nonneg_float(traj.get("wall_s"))
-        if wall_s is None:
-            wall_s = 0.0
 
         prompt_tokens = _coerce_nonneg_int(trial.get("total_input_tokens"))
         if prompt_tokens is None and traj is not None:
@@ -512,12 +508,12 @@ def import_terminal_bench_run(
             "seed": seed_val,
             "passed": verdict,
             "stop_reason": stop_reason,
-            "wall_s": round(wall_s, 3),
-            "steps": steps if steps is not None else 0,
-            "prompt_tokens": prompt_tokens if prompt_tokens is not None else 0,
-            "output_tokens": output_tokens if output_tokens is not None else 0,
-            "tool_calls": tool_calls if tool_calls is not None else 0,
-            "tool_errors": tool_errors if tool_errors is not None else 0,
+            "wall_s": round(wall_s, 3) if wall_s is not None else None,
+            "steps": steps,
+            "prompt_tokens": prompt_tokens,
+            "output_tokens": output_tokens,
+            "tool_calls": tool_calls,
+            "tool_errors": tool_errors,
             "infra_errors": 0,
         }
         if traj and traj.get("errors"):
