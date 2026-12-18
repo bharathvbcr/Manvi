@@ -44,10 +44,11 @@ func TestWritePRImpactSectionRendersBlastImpactConfidence(t *testing.T) {
 	}
 	writePRImpactSection(&b, v, []string{"a.go", "b.go"})
 	out := b.String()
-	if !strings.Contains(out, "pkg::MediumConf  (confidence 0.65)") {
+	// 0.65 is below prLowConfidenceThreshold, so the annotation flags it as low.
+	if !strings.Contains(out, "pkg::MediumConf  [low confidence 0.65]") {
 		t.Fatalf("expected confidence annotation for <1.0 caller, got:\n%s", out)
 	}
-	if strings.Contains(out, "pkg::HighConf  (confidence") {
+	if strings.Contains(out, "pkg::HighConf  [") {
 		t.Fatalf("did not expect redundant confidence annotation for 1.0 caller, got:\n%s", out)
 	}
 }
