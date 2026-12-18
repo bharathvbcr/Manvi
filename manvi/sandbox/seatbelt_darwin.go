@@ -29,6 +29,19 @@ func ProbeLauncher(ctx context.Context) error {
 	return runLauncherProbe(ctx, path, "-p", "(version 1)(allow default)", "true")
 }
 
+// ProbeAllowlistTransport reports readiness for allowlist egress transport.
+// macOS Seatbelt enforces localhost proxy port allowlists natively without an
+// external network-namespace helper binary.
+func ProbeAllowlistTransport(_ context.Context) error {
+	return nil
+}
+
+// ProbeLauncherForEgress verifies that the host containment launcher is ready
+// for mode.
+func ProbeLauncherForEgress(ctx context.Context, _ EgressMode) error {
+	return ProbeLauncher(ctx)
+}
+
 func wrapWorkspace(spec WorkspaceSpec, argv []string) ([]string, error) {
 	return WrapWithSeatbelt(spec, argv, seatbeltLookup)
 }

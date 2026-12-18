@@ -8,9 +8,12 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcgrep"
@@ -55,12 +58,14 @@ func (s *fakePRReviewStore) ReviewAppend(_ context.Context, record dc.ReviewReco
 type fakePRReviewGrepClient struct {
 	mu      sync.Mutex
 	queries []string
+	reqs    []dcgrep.Request
 	matches []dcgrep.Match
 }
 
 func (g *fakePRReviewGrepClient) Search(_ context.Context, req dcgrep.Request) (*dcgrep.Result, error) {
 	g.mu.Lock()
 	g.queries = append(g.queries, req.Pattern)
+	g.reqs = append(g.reqs, req)
 	matches := g.matches
 	g.mu.Unlock()
 	if len(matches) == 0 {
@@ -75,8 +80,10 @@ func (g *fakePRReviewGrepClient) Search(_ context.Context, req dcgrep.Request) (
 }
 
 type fakePRReviewDevmapClient struct {
-	outlineJSON []byte
-	impactJSON  []byte
+	outlineJSON  []byte
+	outlineIndex *mapclient.Status
+	impactJSON   []byte
+	impactIndex  *mapclient.Status
 }
 
 func (d *fakePRReviewDevmapClient) Status(_ context.Context) (*mapclient.Status, error) {
@@ -85,9 +92,9 @@ func (d *fakePRReviewDevmapClient) Status(_ context.Context) (*mapclient.Status,
 
 func (d *fakePRReviewDevmapClient) Advanced(_ context.Context, q mapclient.AdvancedQuery) (mapclient.AdvancedResult, error) {
 	if q.Kind == mapclient.QuerySkeleton {
-		return mapclient.AdvancedResult{Data: d.outlineJSON}, nil
+		return mapclient.AdvancedResult{Data: d.outlineJSON, Index: d.outlineIndex}, nil
 	}
-	return mapclient.AdvancedResult{Data: d.impactJSON}, nil
+	return mapclient.AdvancedResult{Data: d.impactJSON, Index: d.impactIndex}, nil
 }
 
 func TestPRReviewAgentSessionStoreLeaseAndReadOnlyTools(t *testing.T) {
@@ -256,7 +263,7 @@ func TestPRReviewToolsFilterSecretPathsAndScrubOutput(t *testing.T) {
 	}
 
 	dcScrubber := &dcredact.Scrubber{}
-	reg, _ := buildPRReviewToolRegistry(bus.New(), grepClient, devmapClient, dcScrubber, nil)
+	reg, _ := buildPRReviewToolRegistry(bus.New(), "", "", grepClient, devmapClient, dcScrubber, nil)
 	ctx := context.Background()
 
 	// 1. review_grep refuses secret path argument directly.
@@ -306,11 +313,262 @@ func TestPRReviewToolsFilterSecretPathsAndScrubOutput(t *testing.T) {
 	}
 
 	// 5. Fail closed when dcredact errors (RequireBinary with nil client).
-	failingReg, _ := buildPRReviewToolRegistry(bus.New(), grepClient, devmapClient, &dcredact.Scrubber{RequireBinary: true}, nil)
+	failingReg, _ := buildPRReviewToolRegistry(bus.New(), "", "", grepClient, devmapClient, &dcredact.Scrubber{RequireBinary: true}, nil)
 	res = failingReg.Run(ctx, tools.Call{Name: toolReviewGrep, Arguments: []byte(`{"pattern":"key"}`)})
 	if !res.IsError || !strings.Contains(res.Text, "dcredact") {
 		t.Fatalf("expected fail-closed error when dcredact fails, got %+v", res)
 	}
+}
+
+func TestPRReviewToolsGrepClampsLimitAndReportsByteTruncation(t *testing.T) {
+	longLine := strings.Repeat("a", 1024)
+	matches := make([]dcgrep.Match, 0, 25)
+	for i := range 25 {
+		matches = append(matches, dcgrep.Match{
+			Path:       fmt.Sprintf("pkg/file_%02d.go", i),
+			LineNumber: i + 1,
+			Line:       longLine,
+		})
+	}
+	grepClient := &fakePRReviewGrepClient{matches: matches}
+	reg, err := buildPRReviewToolRegistry(bus.New(), "", "", grepClient, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("buildPRReviewToolRegistry: %v", err)
+	}
+
+	res := reg.Run(context.Background(), tools.Call{
+		Name:      toolReviewGrep,
+		Arguments: []byte(`{"pattern":"a","max_matches":50}`),
+	})
+	if res.IsError {
+		t.Fatalf("review_grep failed: %s", res.Text)
+	}
+
+	grepClient.mu.Lock()
+	gotMax := grepClient.reqs[0].MaxResults
+	grepClient.mu.Unlock()
+	if gotMax != maxReviewGrepMatches {
+		t.Errorf("max_matches=50 clamped to %d, want %d", gotMax, maxReviewGrepMatches)
+	}
+	firstLine, _, _ := strings.Cut(res.Text, "\n")
+	if !strings.Contains(firstLine, "truncated=true") {
+		t.Errorf("expected byte-capped review_grep header to report truncated=true, got %q", firstLine)
+	}
+}
+
+func TestPRReviewToolsDevmapEnvelopeCappingWithheldAndFreshness(t *testing.T) {
+	ctx := context.Background()
+
+	// Build oversized (>16 KiB) outline and impact payloads with secret paths
+	// and multi-byte UTF-8 characters near the boundary.
+	var outlineSyms []map[string]any
+	outlineSyms = append(outlineSyms, map[string]any{"path": ".env", "name": "SecretEnv"})
+	for i := range 300 {
+		outlineSyms = append(outlineSyms, map[string]any{
+			"name": fmt.Sprintf("Symbol_%03d_日本語🔥", i),
+			"doc":  strings.Repeat("概要説明", 16),
+		})
+	}
+	outlineRaw, err := json.Marshal(map[string]any{
+		"path":    "pkg/big.go",
+		"symbols": outlineSyms,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(outlineRaw) <= maxReviewDevmapBytes {
+		t.Fatalf("outline fixture len=%d, want > %d", len(outlineRaw), maxReviewDevmapBytes)
+	}
+
+	var callers []map[string]any
+	callers = append(callers, map[string]any{"path": ".env", "line": 1})
+	callers = append(callers, map[string]any{"path": "keys/server.pem", "line": 2})
+	for i := range 300 {
+		callers = append(callers, map[string]any{
+			"path":    fmt.Sprintf("pkg/caller_%03d.go", i),
+			"line":    i + 1,
+			"snippet": "日本語コールサイト🔥 " + strings.Repeat("x", 60),
+		})
+	}
+	impactRaw, err := json.Marshal(map[string]any{
+		"symbol":  "Load",
+		"callers": callers,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(impactRaw) <= maxReviewDevmapBytes {
+		t.Fatalf("impact fixture len=%d, want > %d", len(impactRaw), maxReviewDevmapBytes)
+	}
+
+	t.Run("oversized outline with nil index", func(t *testing.T) {
+		dm := &fakePRReviewDevmapClient{outlineJSON: outlineRaw, outlineIndex: nil}
+		reg, err := buildPRReviewToolRegistry(bus.New(), "", "", nil, dm, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res := reg.Run(ctx, tools.Call{Name: toolReviewDevmapOutline, Arguments: []byte(`{"path":"pkg/big.go"}`)})
+		if res.IsError {
+			t.Fatalf("review_devmap_outline failed: %s", res.Text)
+		}
+		if len(res.Text) > maxReviewDevmapBytes {
+			t.Errorf("len=%d > %d", len(res.Text), maxReviewDevmapBytes)
+		}
+		if !utf8.ValidString(res.Text) {
+			t.Fatal("outline output is not valid UTF-8")
+		}
+		var env map[string]any
+		if err := json.Unmarshal([]byte(res.Text), &env); err != nil {
+			t.Fatalf("outline output is not valid JSON: %v", err)
+		}
+		if trunc, _ := env["output_truncated"].(bool); !trunc {
+			t.Errorf("expected output_truncated=true, got %v", env["output_truncated"])
+		}
+		if withheld, _ := env["withheld"].(float64); int(withheld) != 1 {
+			t.Errorf("expected withheld=1, got %v", env["withheld"])
+		}
+		if stale, _ := env["stale"].(bool); !stale {
+			t.Errorf("expected stale=true for nil index, got %v", env["stale"])
+		}
+		if partial, _ := env["answer_is_partial"].(bool); !partial {
+			t.Errorf("expected answer_is_partial=true, got %v", env["answer_is_partial"])
+		}
+		if notice, _ := env["index_notice"].(string); notice == "" {
+			t.Errorf("expected non-empty index_notice for nil index")
+		}
+	})
+
+	t.Run("oversized impact with stale index", func(t *testing.T) {
+		dm := &fakePRReviewDevmapClient{
+			impactJSON:  impactRaw,
+			impactIndex: &mapclient.Status{GenerationID: 7, IsFresh: false},
+		}
+		reg, err := buildPRReviewToolRegistry(bus.New(), "", "", nil, dm, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res := reg.Run(ctx, tools.Call{Name: toolReviewDevmapImpact, Arguments: []byte(`{"since":"0123456789abcdef0123456789abcdef01234567"}`)})
+		if res.IsError {
+			t.Fatalf("review_devmap_impact failed: %s", res.Text)
+		}
+		if len(res.Text) > maxReviewDevmapBytes {
+			t.Errorf("len=%d > %d", len(res.Text), maxReviewDevmapBytes)
+		}
+		if !utf8.ValidString(res.Text) {
+			t.Fatal("impact output is not valid UTF-8")
+		}
+		var env map[string]any
+		if err := json.Unmarshal([]byte(res.Text), &env); err != nil {
+			t.Fatalf("impact output is not valid JSON: %v", err)
+		}
+		if trunc, _ := env["output_truncated"].(bool); !trunc {
+			t.Errorf("expected output_truncated=true, got %v", env["output_truncated"])
+		}
+		if withheld, _ := env["withheld"].(float64); int(withheld) != 2 {
+			t.Errorf("expected withheld=2, got %v", env["withheld"])
+		}
+		if stale, _ := env["stale"].(bool); !stale {
+			t.Errorf("expected stale=true, got %v", env["stale"])
+		}
+		if gen, _ := env["index_generation"].(float64); int(gen) != 7 {
+			t.Errorf("expected index_generation=7, got %v", env["index_generation"])
+		}
+		if notice, _ := env["index_notice"].(string); notice == "" {
+			t.Errorf("expected non-empty index_notice for stale index")
+		}
+	})
+
+	t.Run("impact headSHA and root freshness checks", func(t *testing.T) {
+		blastCapture, err := os.ReadFile(filepath.Join("testdata", "pr_review_blast_capture.json"))
+		if err != nil {
+			t.Fatalf("read blast capture: %v", err)
+		}
+		const (
+			captureRoot  = "/work/DevCouncil"
+			captureSince = "e5eff6852c3df8e243bd74e851554dadcde5d03f"
+			captureHead  = "bb6632834d46635f76b333bf6b680f57f344f589"
+			otherHead    = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		)
+		dm := &fakePRReviewDevmapClient{
+			impactJSON:  blastCapture,
+			impactIndex: &mapclient.Status{GenerationID: 12, IsFresh: true},
+		}
+
+		// Matching headSHA, since, and root => fresh, no notice.
+		freshReg, err := buildPRReviewToolRegistry(bus.New(), captureRoot, captureHead, nil, dm, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res := freshReg.Run(ctx, tools.Call{
+			Name:      toolReviewDevmapImpact,
+			Arguments: []byte(`{"since":"` + captureSince + `"}`),
+		})
+		if res.IsError {
+			t.Fatalf("fresh impact failed: %s", res.Text)
+		}
+		var freshEnv map[string]any
+		if err := json.Unmarshal([]byte(res.Text), &freshEnv); err != nil {
+			t.Fatalf("fresh impact invalid JSON: %v", err)
+		}
+		if stale, _ := freshEnv["stale"].(bool); stale {
+			t.Errorf("expected stale=false for matching head/since/root, got %v (notice=%v)", freshEnv["stale"], freshEnv["index_notice"])
+		}
+		if gen, _ := freshEnv["index_generation"].(float64); int(gen) != 12 {
+			t.Errorf("expected index_generation=12, got %v", freshEnv["index_generation"])
+		}
+		if notice, _ := freshEnv["index_notice"].(string); notice != "" {
+			t.Errorf("expected empty index_notice for matching head/since/root, got %q", notice)
+		}
+
+		// Mismatched headSHA => stale=true, answer_is_partial=true, index_notice mentions head.
+		mismatchReg, err := buildPRReviewToolRegistry(bus.New(), captureRoot, otherHead, nil, dm, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res = mismatchReg.Run(ctx, tools.Call{
+			Name:      toolReviewDevmapImpact,
+			Arguments: []byte(`{"since":"` + captureSince + `"}`),
+		})
+		if res.IsError {
+			t.Fatalf("mismatched impact failed: %s", res.Text)
+		}
+		var mismatchEnv map[string]any
+		if err := json.Unmarshal([]byte(res.Text), &mismatchEnv); err != nil {
+			t.Fatalf("mismatched impact invalid JSON: %v", err)
+		}
+		if stale, _ := mismatchEnv["stale"].(bool); !stale {
+			t.Errorf("expected stale=true for mismatched headSHA, got %v", mismatchEnv["stale"])
+		}
+		if partial, _ := mismatchEnv["answer_is_partial"].(bool); !partial {
+			t.Errorf("expected answer_is_partial=true for mismatched headSHA, got %v", mismatchEnv["answer_is_partial"])
+		}
+		if gen, _ := mismatchEnv["index_generation"].(float64); int(gen) != 12 {
+			t.Errorf("expected index_generation=12, got %v", mismatchEnv["index_generation"])
+		}
+		if notice, _ := mismatchEnv["index_notice"].(string); !strings.Contains(notice, otherHead) {
+			t.Errorf("expected index_notice to mention reviewed head %s, got %q", otherHead, notice)
+		}
+	})
+
+	t.Run("withheld counts all secret-path forms", func(t *testing.T) {
+		payload := []byte(`{
+			".env": "dropped-key",
+			"items": [".env.local", {"path": "keys/id_rsa", "line": 1}, {"path": "pkg/ok.go", "ref": "secrets/prod.pem"}]
+		}`)
+		filtered, withheld, err := filterSecretPathsInDevmapJSON(payload)
+		if err != nil {
+			t.Fatalf("filterSecretPathsInDevmapJSON: %v", err)
+		}
+		if withheld != 4 {
+			t.Errorf("withheld=%d, want 4 (1 map key + 1 array string + 1 map object + 1 replaced string); filtered=%s", withheld, filtered)
+		}
+		if strings.Contains(filtered, ".env") || strings.Contains(filtered, "id_rsa") || strings.Contains(filtered, "prod.pem") {
+			t.Errorf("secret path leaked in filtered JSON: %s", filtered)
+		}
+		if !strings.Contains(filtered, "[WITHHELD_SECRET_PATH]") {
+			t.Errorf("expected replacement marker in filtered JSON: %s", filtered)
+		}
+	})
 }
 
 func TestPRReviewBudgetReservationScalesWithMaxSteps(t *testing.T) {

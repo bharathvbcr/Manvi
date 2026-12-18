@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	mapclient "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/Manvi/manvi/internal/devmapext"
@@ -87,6 +88,16 @@ type prReviewBlaster interface {
 // The production client must keep satisfying it: a renamed method would
 // otherwise degrade every review to not_configured without a compile error.
 var _ prReviewBlaster = (*PooledDevmap)(nil)
+
+// prReviewSeeder exposes DevCouncil's linked-worktree seeding APIs
+// (Client.Seed / Client.BuildSeedFrom) when a review checkout needs an index
+// seeded from a registered donor checkout.
+type prReviewSeeder interface {
+	Seed(context.Context, mapclient.SeedOptions) (*mapclient.SeedReport, error)
+	BuildSeedFrom(context.Context, string, time.Duration) (*mapclient.BuildReport, error)
+}
+
+var _ prReviewSeeder = (*PooledDevmap)(nil)
 
 // parsePRBlast decodes a blast document through DevCouncil's own reader,
 // which refuses one missing any key a completeness decision rests on, and
@@ -329,7 +340,11 @@ func writePRImpactSection(b *strings.Builder, v prImpactView, reviewed []string)
 		if !slices.Contains(reviewed, s.FilePath) {
 			where = "  [outside this diff]"
 		}
-		fmt.Fprintf(b, "  %s%s\n", promptText(s.QualifiedName), where)
+		conf := ""
+		if s.Confidence > 0 && s.Confidence < 1.0 {
+			conf = fmt.Sprintf("  (confidence %.2f)", s.Confidence)
+		}
+		fmt.Fprintf(b, "  %s%s%s\n", promptText(s.QualifiedName), conf, where)
 	}
 	if r.DeeperImpacted > 0 {
 		fmt.Fprintf(b, "%d further impacted symbol(s) at distance 2 or more, not listed.\n", r.DeeperImpacted)

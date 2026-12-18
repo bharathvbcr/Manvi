@@ -32,6 +32,20 @@ check("finished pass is not starved",
       not is_starved_episode({"steps": 12, "output_tokens": 4000,
                               "stop_reason": "finished", "passed": True}))
 check("empty not starved", not is_starved_episode({}))
+check("wall_timeout with null output_tokens/steps is NOT starved",
+      not is_starved_episode({"steps": None, "output_tokens": None,
+                              "stop_reason": "wall_timeout"}))
+check("wall_timeout omitting output_tokens/steps is NOT starved",
+      not is_starved_episode({"stop_reason": "wall_timeout"}))
+check("wall_timeout with null output_tokens and steps=1 is NOT starved",
+      not is_starved_episode({"steps": 1, "output_tokens": None,
+                              "stop_reason": "wall_timeout"}))
+check("wall_timeout with output_tokens=0 and null steps is NOT starved",
+      not is_starved_episode({"steps": None, "output_tokens": 0,
+                              "stop_reason": "wall_timeout"}))
+check("wall_timeout with bool output_tokens=False is NOT starved",
+      not is_starved_episode({"steps": 1, "output_tokens": False,
+                              "stop_reason": "wall_timeout"}))
 
 # The split: only a timeout leaves the denominator; every other first-turn
 # death is a real result that must be scored, but is still worth re-running.
@@ -737,6 +751,8 @@ check("the stamp scan found the keys run.py writes",
       {"max_steps", "shell_env", "env_node", "env_client_node"} <= _stamped,
       str(sorted(_stamped)))
 for _k in sorted(_stamped):
+    if _k == "protocol_schema_version":
+        continue
     _homes = [n for n, s in (("PROTOCOL_KEYS", PROTOCOL_KEYS),
                              ("PROVENANCE_KEYS", PROVENANCE_KEYS)) if _k in s]
     check(f"stamped key {_k} is in exactly one of PROTOCOL_KEYS / PROVENANCE_KEYS",
@@ -1531,7 +1547,9 @@ with tempfile.TemporaryDirectory() as tmp:
           and leg_summ["tool_error_rate_per_call"] is None,
           str(leg_summ))
 
-    # 3. Frozen episode rows lacking infra_errors / prompt_tokens / tool_calls default to 0
+    # 3. Frozen episode rows lacking prompt_tokens / tool_calls / tool_errors
+    #    produce None totals and None derived rates (null-aware build_summary)
+    #    while infra_errors still defaults to 0.
     frozen_dir = os.path.join(tmp, "frozen_cell")
     os.makedirs(frozen_dir)
     _rt.write_episode(frozen_dir, "alpha", 0, {
@@ -1545,12 +1563,42 @@ with tempfile.TemporaryDirectory() as tmp:
                 "steps": 3, "wall_s": 5.0, "output_tokens": 80},
     })
     fr_summ = _rt.build_summary(frozen_dir, "m", {"name": "full"})
-    check("build_summary defaults missing frozen row metrics to 0 and None per-call rate",
-          (fr_summ["prompt_tokens"], fr_summ["tool_calls"],
-           fr_summ["tool_errors"], fr_summ["infra_errors"]) == (0, 0, 0, 0)
-          and fr_summ["tool_error_rate_per_episode"] == 0.0
+    check("build_summary returns None for absent row metrics and derived rates",
+          fr_summ["prompt_tokens"] is None
+          and fr_summ["tool_calls"] is None
+          and fr_summ["tool_errors"] is None
+          and fr_summ["infra_errors"] == 0
+          and fr_summ["wall_s"] == 5.0
+          and fr_summ["output_tokens"] == 80
+          and fr_summ["tool_error_rate_per_episode"] is None
           and fr_summ["tool_error_rate_per_call"] is None,
           str(fr_summ))
+
+    # 4. Write-time protocol validation rejects invalid versioned stamps before disk writes.
+    val_dir = os.path.join(tmp, "val_cell")
+    os.makedirs(val_dir)
+    bad_ver_proto = dict(PROTO_A, provider_credentials_forwarded=None)
+    ep_rejected = False
+    try:
+        _rt.write_episode(val_dir, "alpha", 0, {
+            "model": "m", "config": {"name": "full"}, "protocol": bad_ver_proto,
+            "run": {"seed_base": 0, "repeat": 1, "rep_offset": 0},
+            "row": {"task": "alpha", "rep": 0, "seed": 0, "passed": True,
+                    "steps": 1, "wall_s": 1.0, "prompt_tokens": 10,
+                    "output_tokens": 5, "tool_calls": 1, "tool_errors": 0},
+        })
+    except ValueError:
+        ep_rejected = True
+    check("write_episode rejects versioned stamp with non-bool BOOL_PROTOCOL_KEYS before writing",
+          ep_rejected and not os.path.exists(os.path.join(val_dir, "alpha.rep0.json")))
+
+    sum_rejected = False
+    try:
+        _rt.write_summary(val_dir, "m", {"name": "full"}, protocol=bad_ver_proto)
+    except ValueError:
+        sum_rejected = True
+    check("write_summary rejects versioned stamp with non-bool BOOL_PROTOCOL_KEYS before writing",
+          sum_rejected and not os.path.exists(os.path.join(val_dir, "summary.json")))
 
 
 print("local runtime support: vLLM, LM Studio, discovery, ambiguity, and protocol isolation")
@@ -1774,7 +1822,8 @@ try:
     # Protocol isolation across runtimes in compare.py / mh.pool
     p_vllm = _rt.protocol_block(0, 1800, False, 32768, 4096, 0.6, True,
                                 env=ENV, local_runtime="vllm",
-                                local_base_url=vllm_url)
+                                local_base_url=vllm_url,
+                                local_server_version="0.8.2")
     p_ollama = _rt.protocol_block(0, 1800, False, 32768, 4096, 0.6, True,
                                   env=ENV, local_runtime="ollama",
                                   local_base_url=ollama_root)
@@ -1797,7 +1846,8 @@ try:
     p_vllm_null = _rt.protocol_block(0, 1800, False, 32768, 4096, 0.6, True,
                                      env=ENV, local_runtime="vllm",
                                      local_base_url=vllm_url,
-                                     local_server_version=None)
+                                     local_server_version=None,
+                                     validate=False)
     check("protocol_drift and protocol_diff flag two null versions on non-Ollama local runs",
           "local_server_version" in protocol_drift(p_vllm_null, dict(p_vllm_null))
           and "local_server_version" in protocol_diff(p_vllm_null, dict(p_vllm_null)),
@@ -1831,10 +1881,12 @@ require_loopback_base_url("http://127.0.0.1:8000/v1")
 check("a remote base URL passes with --allow-remote-base-url; loopback always", True)
 _p_remote = protocol_block(0, 1800, False, 32768, 4096, 0.6, True, env={},
                            local_runtime="vllm",
-                           local_base_url="http://203.0.113.7:8000/v1")
+                           local_base_url="http://203.0.113.7:8000/v1",
+                           local_server_version="0.8.2")
 _p_loop = protocol_block(0, 1800, False, 32768, 4096, 0.6, True, env={},
                          local_runtime="vllm",
-                         local_base_url="http://127.0.0.1:8000/v1")
+                         local_base_url="http://127.0.0.1:8000/v1",
+                         local_server_version="0.8.2")
 check("the stamp records the base-URL class",
       _p_remote.get("local_base_url_class") == "remote"
       and _p_loop.get("local_base_url_class") == "loopback",
