@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -21,6 +22,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/bharathvbcr/Manvi/manvi/internal/hygiene"
+	"github.com/bharathvbcr/Manvi/manvi/internal/rootedpath"
 	"github.com/bharathvbcr/Manvi/manvi/internal/treefile"
 )
 
@@ -502,14 +505,22 @@ func isAbsent(err error) bool {
 // than maxSymlinkDepth links is an error, as it is in the kernel.
 func resolveExisting(path string) (string, error) {
 	if !filepath.IsAbs(path) {
-		cwd, err := os.Getwd()
-		if err != nil {
-			return "", err
-		}
-		if vol := filepath.VolumeName(cwd); filepath.VolumeName(path) == "" && path != "" && os.IsPathSeparator(path[0]) {
-			path = vol + path
+		if vol := filepath.VolumeName(path); vol != "" {
+			var err error
+			path, err = resolveDriveRelative(vol, path[len(vol):])
+			if err != nil {
+				return "", err
+			}
 		} else {
-			path = cwd + string(filepath.Separator) + path
+			cwd, err := os.Getwd()
+			if err != nil {
+				return "", err
+			}
+			if vol := filepath.VolumeName(cwd); path != "" && os.IsPathSeparator(path[0]) {
+				path = vol + path
+			} else {
+				path = cwd + string(filepath.Separator) + path
+			}
 		}
 	}
 	resolved, queue := splitRooted(path)
@@ -563,11 +574,21 @@ func resolveExisting(path string) (string, error) {
 				}
 				return "", err
 			}
-			if filepath.IsAbs(target) || os.IsPathSeparator(firstByte(target)) {
+			switch {
+			case filepath.IsAbs(target) || os.IsPathSeparator(firstByte(target)):
 				var tail []string
 				resolved, tail = splitRooted(rootedTarget(target, resolved))
 				queue = append(tail, queue...)
-			} else {
+			case filepath.VolumeName(target) != "":
+				vol := filepath.VolumeName(target)
+				absTarget, err := resolveDriveRelative(vol, target[len(vol):])
+				if err != nil {
+					return "", err
+				}
+				var tail []string
+				resolved, tail = splitRooted(absTarget)
+				queue = append(tail, queue...)
+			default:
 				queue = append(splitComponents(target), queue...)
 			}
 		case info.Mode()&os.ModeIrregular != 0:
@@ -598,6 +619,39 @@ func firstByte(s string) byte {
 		return 0
 	}
 	return s[0]
+}
+
+// driveCwdFunc resolves the current working directory of a Windows volume
+// (e.g. "D:" -> `D:\repo`). It is a package variable so unit tests can
+// exercise drive-relative resolution deterministically.
+var driveCwdFunc = func(vol string) (string, error) {
+	if strings.HasSuffix(vol, ":") {
+		return filepath.Abs(vol + ".")
+	}
+	return filepath.Abs(vol + string(filepath.Separator))
+}
+
+// resolveDriveRelative resolves a Windows drive-relative path (non-empty
+// volume, not absolute, such as "D:config" or `D:sub\..\config`) against the
+// target drive's current working directory without cleaning the remainder, so
+// ".." segments are still walked after symlink expansion. If the drive's
+// working directory cannot be resolved or is not absolute, it returns an error
+// so PathIsInside fails closed.
+func resolveDriveRelative(vol, rest string) (string, error) {
+	driveCwd, err := driveCwdFunc(vol)
+	if err != nil {
+		return "", fmt.Errorf("resolving working directory for volume %q: %w", vol, err)
+	}
+	if !filepath.IsAbs(driveCwd) {
+		return "", fmt.Errorf("working directory %q for volume %q is not absolute", driveCwd, vol)
+	}
+	if rest == "" {
+		return driveCwd, nil
+	}
+	if len(driveCwd) > 0 && os.IsPathSeparator(driveCwd[len(driveCwd)-1]) {
+		return driveCwd + rest, nil
+	}
+	return driveCwd + string(filepath.Separator) + rest, nil
 }
 
 // rootedTarget gives a symlink target that starts at a root its volume: on
@@ -776,6 +830,10 @@ func (m *Manager) workspaceWritableRoots(cfg ServerConfig) ([]string, error) {
 				cfg.Name, truncateForMessage(wr))
 		}
 		p := wr
+		if rootedpath.NotAbsolute(p) {
+			return nil, fmt.Errorf("server %q is declared by workspace content and its sandbox.writable_roots entry %q is refused: it is rooted without being absolute",
+				cfg.Name, truncateForMessage(wr))
+		}
 		if !filepath.IsAbs(p) {
 			p = filepath.Join(m.root, p)
 		}
@@ -890,6 +948,14 @@ type Manager struct {
 	// waits for every in-progress startup to close its child process before
 	// returning.
 	flightWG sync.WaitGroup
+	// toolCacheInvalidated holds listeners notified whenever a live client
+	// clears its cached tool listing (Close, notifications/tools/list_changed,
+	// stream EOF, or reconnect).
+	toolCacheInvalidated []toolCacheListener
+	nextListenerID       uint64
+	// serverDiags holds bounded per-server diagnostics recorded when no live
+	// client exists yet (such as uncompilable static plugin schemas).
+	serverDiags map[string][]string
 }
 
 // flight is one connection being made. Callers that arrive while it is in
@@ -909,14 +975,15 @@ func NewManager(root string) *Manager {
 		initialRoots = []Root{r}
 	}
 	return &Manager{
-		configs:    make(map[string]ServerConfig),
-		clients:    make(map[string]*Client),
-		plugins:    make(map[string]*PluginManifest),
-		flights:    make(map[string]*flight),
-		root:       root,
-		roots:      initialRoots,
-		lifeCtx:    lifeCtx,
-		lifeCancel: lifeCancel,
+		configs:     make(map[string]ServerConfig),
+		clients:     make(map[string]*Client),
+		plugins:     make(map[string]*PluginManifest),
+		flights:     make(map[string]*flight),
+		serverDiags: make(map[string][]string),
+		root:        root,
+		roots:       initialRoots,
+		lifeCtx:     lifeCtx,
+		lifeCancel:  lifeCancel,
 	}
 }
 
@@ -1138,6 +1205,11 @@ func (m *Manager) validateDeclaration(cfg ServerConfig) error {
 			cfg.Name, truncateForMessage(cfg.Cwd))
 	}
 	if cfg.Origin == OriginWorkspace && cfg.Cwd != "" {
+		if rootedpath.NotAbsolute(cfg.Cwd) {
+			return fmt.Errorf("server %q declares the cwd %q, which is rooted without being absolute; "+
+				"a declaration read from the tree may only run inside it",
+				cfg.Name, truncateForMessage(cfg.Cwd))
+		}
 		inside, err := PathIsInside(m.root, m.workspaceCwd(cfg.Cwd))
 		switch {
 		case err != nil:
@@ -1154,8 +1226,10 @@ func (m *Manager) validateDeclaration(cfg ServerConfig) error {
 
 // workspaceCwd is the directory a workspace declaration's cwd names: a relative
 // one is relative to the repository, not to wherever this process was started.
+// A rooted non-absolute Windows path ("D:config", `\x`, "/etc/passwd") is never
+// joined onto the repository root.
 func (m *Manager) workspaceCwd(cwd string) string {
-	if filepath.IsAbs(cwd) || m.root == "" {
+	if filepath.IsAbs(cwd) || rootedpath.NotAbsolute(cwd) || m.root == "" {
 		return cwd
 	}
 	return filepath.Join(m.root, cwd)
@@ -1760,6 +1834,10 @@ func (m *Manager) spawnCwd(cfg ServerConfig) (string, error) {
 	if m.root == "" {
 		return "", fmt.Errorf("mcp: server %q declares a cwd and this manager has no repository root to hold it", cfg.Name)
 	}
+	if rootedpath.NotAbsolute(cfg.Cwd) {
+		return "", fmt.Errorf("mcp: server %q declares the cwd %q, which is rooted without being absolute; it was not started",
+			cfg.Name, truncateForMessage(cfg.Cwd))
+	}
 	resolved, err := resolveExisting(m.workspaceCwd(cfg.Cwd))
 	if err != nil {
 		return "", fmt.Errorf("mcp: resolving the cwd of %q: %w", cfg.Name, err)
@@ -1848,6 +1926,19 @@ func (m *Manager) connect(ctx context.Context, name string, cfg ServerConfig) (*
 	}
 	m.clients[name] = client
 	m.mu.Unlock()
+
+	client.setOnToolCacheClear(func() {
+		m.mu.RLock()
+		current := m.clients[name]
+		m.mu.RUnlock()
+		if current != nil && current != client && current.Alive() {
+			return
+		}
+		m.notifyToolCacheInvalidated(name)
+	})
+	if hadPrevious {
+		m.notifyToolCacheInvalidated(name)
+	}
 
 	// The client just displaced is dead — its stdout ended — and it has to be
 	// closed here, because this is the last reference to it. Dead stdout is not
@@ -2158,29 +2249,112 @@ func (m *Manager) Unavailable() error {
 	return m.unavailable()
 }
 
-// Diagnostics returns what a connected server has said about itself. Empty when
-// the server is not connected — this reports a live client's record, it does
-// not start one.
+// toolCacheListener is one OnToolCacheInvalidated subscription.
+type toolCacheListener struct {
+	id uint64
+	fn func(serverName string)
+}
+
+// OnToolCacheInvalidated registers a callback invoked whenever a server's live
+// tool cache is cleared (on Client.Close, notifications/tools/list_changed,
+// unexpected stream EOF, or reconnect). The returned func removes it; calling it
+// more than once is harmless. A subscriber that outlives its interest must call
+// it, or the manager keeps it, and everything it references, for its lifetime.
+func (m *Manager) OnToolCacheInvalidated(fn func(serverName string)) (unsubscribe func()) {
+	if m == nil || fn == nil {
+		return func() {}
+	}
+	m.mu.Lock()
+	m.nextListenerID++
+	id := m.nextListenerID
+	m.toolCacheInvalidated = append(m.toolCacheInvalidated, toolCacheListener{id: id, fn: fn})
+	m.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			m.mu.Lock()
+			m.toolCacheInvalidated = slices.DeleteFunc(m.toolCacheInvalidated,
+				func(l toolCacheListener) bool { return l.id == id })
+			m.mu.Unlock()
+		})
+	}
+}
+
+func (m *Manager) notifyToolCacheInvalidated(serverName string) {
+	if m == nil || serverName == "" {
+		return
+	}
+	m.mu.RLock()
+	listeners := slices.Clone(m.toolCacheInvalidated)
+	m.mu.RUnlock()
+	for _, l := range listeners {
+		l.fn(serverName)
+	}
+}
+
+// RecordDiagnostic records a diagnostic message for serverName. When a live
+// client is connected, it is appended to that client's diagnostic ring;
+// otherwise it is kept in a bounded per-server buffer on the manager.
+func (m *Manager) RecordDiagnostic(serverName, msg string) {
+	if m == nil || serverName == "" || msg == "" {
+		return
+	}
+	m.mu.RLock()
+	client := m.clients[serverName]
+	m.mu.RUnlock()
+	if client != nil {
+		client.recordError(msg)
+		return
+	}
+	escaped := hygiene.EscapeLine(msg)
+	m.mu.Lock()
+	if m.serverDiags == nil {
+		m.serverDiags = make(map[string][]string)
+	}
+	buf := m.serverDiags[serverName]
+	if len(buf) >= maxServerErrors {
+		copy(buf, buf[1:])
+		buf = buf[:len(buf)-1]
+	}
+	m.serverDiags[serverName] = append(buf, escaped)
+	m.mu.Unlock()
+}
+
+// Diagnostics returns what a connected server has said about itself plus any
+// manager-recorded diagnostics for that server. Empty when nothing has been
+// recorded — this does not start a server.
 func (m *Manager) Diagnostics(name string) []string {
 	m.mu.RLock()
 	client := m.clients[name]
+	mgrDiags := append([]string(nil), m.serverDiags[name]...)
 	m.mu.RUnlock()
 	if client == nil {
-		return nil
+		return mgrDiags
 	}
-	return client.Diagnostics()
+	clientDiags := client.Diagnostics()
+	if len(mgrDiags) == 0 {
+		return clientDiags
+	}
+	return append(mgrDiags, clientDiags...)
+}
+
+// LookupCachedTool checks cached Tool metadata for serverName/toolName from a
+// live connection's most recent ListTools call, without starting a server.
+func (m *Manager) LookupCachedTool(serverName, toolName string) (Tool, ToolLookupState) {
+	m.mu.RLock()
+	client := m.clients[serverName]
+	m.mu.RUnlock()
+	if client == nil || !client.Alive() {
+		return Tool{}, ToolLookupUnlisted
+	}
+	return client.LookupCachedTool(toolName)
 }
 
 // CachedTool returns cached Tool metadata for serverName/toolName from a live
 // connection's most recent ListTools call, without starting a server.
 func (m *Manager) CachedTool(serverName, toolName string) (Tool, bool) {
-	m.mu.RLock()
-	client := m.clients[serverName]
-	m.mu.RUnlock()
-	if client == nil || !client.Alive() {
-		return Tool{}, false
-	}
-	return client.CachedTool(toolName)
+	tool, state := m.LookupCachedTool(serverName, toolName)
+	return tool, state == ToolLookupFound
 }
 
 // ListTools lists the tools offered by a target MCP server under its

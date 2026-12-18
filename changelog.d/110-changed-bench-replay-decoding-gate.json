@@ -1,0 +1,11 @@
+{
+  "kind": "changed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "`bench/compare.py` now fails closed when a `--max-malformed-rate-increase`, `--max-fallback-rate-increase` or `--max-repair-rate-increase` threshold is set and the baseline or the current run carries no tool-call decoding telemetry (`missing_baseline_decoding_telemetry` / `unmeasurable_decoding_telemetry`) instead of assuming a 0.0 baseline. The offline replay gate in `./verify.sh --leg bench` covers 7 of the 19 tasks (adding `globmatch`, `json_patch` and `parser` cassettes) and enforces all three decoding-rate thresholds at 0.0.",
+  "migration_steps": [
+    "Baselines used with a decoding-rate threshold must be regenerated with a `compare.py` that records `tool_call_telemetry`; older baselines still work when no decoding-rate threshold is set."
+  ],
+  "pr": 565
+}

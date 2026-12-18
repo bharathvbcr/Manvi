@@ -17,6 +17,7 @@ edition = "2024"
 # does not compare rust-version; it is a floor, not a dependency spec.
 rust-version = "1.100"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/bharathvbcr/DevCouncil"
 
 # Canonical sources live in DevCouncil rust/, where `dc-store` inherits
 # rusqlite, `dc-evidence` inherits sha2, `dc-proc` inherits libc and

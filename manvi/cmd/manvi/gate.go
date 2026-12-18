@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -79,15 +80,17 @@ func buildGate(reg *flags.Registry) (*gate.Gate, *repomap.Map, error) {
 // against its own — the one holding its grants and its approval seam. Building a
 // fresh one would answer a question about a different gate than the one that
 // will actually decide the write.
-func check(out io.Writer, g *gate.Gate, args []string) error {
+func check(ctx context.Context, out io.Writer, g *gate.Gate, args []string) error {
 	if len(args) == 0 {
 		return errors.New("usage: manvi check (PATH | " + clidocs.CheckFlagCmd.Flag() + " " + clidocs.CheckFlagCmd.Value + ") " + clidocs.CheckFlagTask.Syntax(false))
 	}
 	cmdStr := flagValue(args, clidocs.CheckFlagCmd.Flag())
-	task := demoTask(flagValue(args, clidocs.CheckFlagTask.Flag()))
+	task, err := loadGateTask(ctx, flagValue(args, clidocs.CheckFlagTask.Flag()))
+	if err != nil {
+		return err
+	}
 
 	var decision policy.Decision
-	var err error
 	if cmdStr != "" {
 		decision, err = g.EvaluateCommand(cmdStr, task)
 	} else {
@@ -141,7 +144,7 @@ var errCheckBlocked = errors.New("blocked by policy")
 // loop against a rule that is never going to move.
 var errCheckHardBlocked = errors.New("blocked by a hard rule")
 
-func allow(out io.Writer, g *gate.Gate, args []string) error {
+func allow(ctx context.Context, out io.Writer, g *gate.Gate, args []string) error {
 	if len(args) == 0 {
 		return errors.New("usage: manvi allow (PATH | " + clidocs.AllowFlagCmd.Flag() + " " + clidocs.AllowFlagCmd.Value + ") " + clidocs.AllowFlagReason.Syntax(false) + " " + clidocs.AllowFlagTask.Syntax(false))
 	}
@@ -152,11 +155,13 @@ func allow(out io.Writer, g *gate.Gate, args []string) error {
 		return errors.New("--reason is required: a grant nobody can review later is not worth recording")
 	}
 
-	task := demoTask(flagValue(args, clidocs.AllowFlagTask.Flag()))
+	task, err := loadGateTask(ctx, flagValue(args, clidocs.AllowFlagTask.Flag()))
+	if err != nil {
+		return err
+	}
 	cmdStr := flagValue(args, clidocs.AllowFlagCmd.Flag())
 
 	var decision policy.Decision
-	var err error
 	if cmdStr != "" {
 		decision, err = g.EvaluateCommand(cmdStr, task)
 	} else {
@@ -249,20 +254,45 @@ func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
-// demoTask builds the task scope a check runs against. With no DevCouncil task
-// wired in yet, it declares no planned files, so every write is out of scope —
-// which is the honest default: an unplanned write is exactly what the gate is
-// there to catch.
 // withGate builds the CLI's gate and hands it to a command that needs one.
-func withGate(out io.Writer, reg *flags.Registry, args []string,
-	fn func(io.Writer, *gate.Gate, []string) error) error {
+func withGate(ctx context.Context, out io.Writer, reg *flags.Registry, args []string,
+	fn func(context.Context, io.Writer, *gate.Gate, []string) error) error {
 	g, _, err := buildGate(reg)
 	if err != nil {
 		return err
 	}
-	return fn(out, g, args)
+	return fn(ctx, out, g, args)
 }
 
+// loadGateTask resolves the task scope for `check` and `allow`. When --task is
+// omitted or blank, it returns the read-only TASK-LOCAL stub without opening
+// the store. When an ID is supplied, it loads the stored task from DevCouncil
+// and fails closed if the store cannot be queried or the task does not exist.
+func loadGateTask(ctx context.Context, id string) (*dc.Task, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return demoTask(""), nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	client := storeClient()
+	defer client.Close()
+	taskCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	task, err := client.Task(taskCtx, id)
+	if err != nil {
+		return nil, fmt.Errorf("load task %q: %w", id, err)
+	}
+	if task == nil {
+		return nil, fmt.Errorf("no task %q", id)
+	}
+	return task.Domain(), nil
+}
+
+// demoTask builds the default local task scope used when no --task is supplied.
+// It declares no planned files, so every write is out of scope — which is the
+// honest default: an unplanned write is exactly what the gate is there to catch.
 func demoTask(id string) *dc.Task {
 	if id == "" {
 		id = "TASK-LOCAL"

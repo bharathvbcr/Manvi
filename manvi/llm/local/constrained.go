@@ -12,9 +12,16 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/openaicompat"
 )
+
+func init() {
+	if err := flags.DeclareRuntimeEnv(ConstrainedToolsEnvVar); err != nil {
+		panic(err)
+	}
+}
 
 // ConstrainedToolsEnvVar is the opt-in experiment switch that enables
 // runtime-aware constrained local tool decoding (CRANE-style GBNF for
@@ -64,6 +71,43 @@ var unsupportedSchemaKeywords = map[string]struct{}{
 	"contains":              {},
 	"prefixItems":           {},
 	"pattern":               {},
+}
+
+// schemaAnnotationKeywords lists pure JSON Schema metadata/annotation keywords
+// that impose no validation constraints and may safely appear alongside anyOf
+// or oneOf without being silently dropped by compileSchema.
+var schemaAnnotationKeywords = map[string]struct{}{
+	"title":       {},
+	"description": {},
+	"default":     {},
+	"examples":    {},
+	"$comment":    {},
+	"deprecated":  {},
+	"readOnly":    {},
+	"writeOnly":   {},
+	"$schema":     {},
+	"$id":         {},
+}
+
+// ConstrainedToolsEnabled reports whether MANVI_EXP_LOCAL_CONSTRAINED_TOOLS
+// is explicitly enabled in the process environment.
+func ConstrainedToolsEnabled() bool {
+	return localConstrainedToolsEnabled()
+}
+
+// ConstrainedToolsApplyOn reports whether this adapter attaches a decoding
+// constraint for a server of runtime rt once constrained tools are enabled.
+// llama.cpp is the only such runtime: on every other one the constraint fields
+// are cleared and the request goes out unconstrained, so a caller recording
+// whether a run was constrained asks this rather than reading the opt-in.
+func ConstrainedToolsApplyOn(rt Runtime) bool {
+	return rt == RuntimeLlamaCPP
+}
+
+// constrainedToolsEnabled reports whether constrained local tool decoding is
+// enabled either via Adapter Config or via MANVI_EXP_LOCAL_CONSTRAINED_TOOLS.
+func (a *Adapter) constrainedToolsEnabled() bool {
+	return a.cfg.ConstrainedTools || localConstrainedToolsEnabled()
 }
 
 // localConstrainedToolsEnabled reports whether MANVI_EXP_LOCAL_CONSTRAINED_TOOLS
@@ -172,19 +216,23 @@ const maxReportedConstraintSkips = 64
 // was asked of it). mode is the tool mode the request will be sent in.
 //
 // Only llama.cpp in text-fallback tool mode is constrained: llama-server
-// refuses a grammar alongside a wire tools array, and the vLLM arm is refused
-// until it is ported to structured_outputs, given a plain-answer branch and
-// tested live, so a vLLM request is sent as the baseline (compileVLLMGuidedJSON
-// and Request.GuidedJSON stay, unwired here). NoToolCalls requests and empty
-// tool lists have no tool call to constrain and report nothing.
+// refuses a grammar alongside a wire tools array or a response_format schema,
+// and the vLLM arm is refused until it is ported to structured_outputs, given
+// a plain-answer branch and tested live, so a vLLM request is sent as the
+// baseline (compileVLLMGuidedJSON and Request.GuidedJSON stay, unwired here).
+// req.ResponseFormat is left as the caller set it: openaicompat owns the rule
+// that a text-prompt tool step (the only kind a grammar rides) omits it from
+// the wire, and reports the omission in Decoding.ResponseFormatOmitted.
+// NoToolCalls requests and empty tool lists have no tool call to constrain and
+// report nothing.
 func (a *Adapter) applyConstrainedTools(req *llm.Request, mode openaicompat.ToolMode) string {
 	if req.NoToolCalls || len(req.Tools) == 0 {
 		clearConstraintFields(req)
 		return ""
 	}
 	rt, _, _, ok := a.cachedRuntime()
-	enabled := localConstrainedToolsEnabled()
-	if !ok || rt != RuntimeLlamaCPP {
+	enabled := a.constrainedToolsEnabled()
+	if !ok || !ConstrainedToolsApplyOn(rt) {
 		clearConstraintFields(req)
 		if !enabled {
 			return ""
@@ -199,6 +247,13 @@ func (a *Adapter) applyConstrainedTools(req *llm.Request, mode openaicompat.Tool
 		}
 	}
 	req.GuidedJSON = nil
+	if reason, rejected := a.grammarRejectionReason(); rejected {
+		clearConstraintFields(req)
+		if !enabled {
+			return ""
+		}
+		return constrainedToolsSkipPrefix + reason
+	}
 	if !enabled {
 		return ""
 	}
@@ -245,6 +300,34 @@ func clearConstraintFields(req *llm.Request) {
 	req.GuidedJSON = nil
 }
 
+// recordGrammarRejection latches that the server rejected a grammar payload so
+// subsequent requests on this adapter skip constrained grammar decoding.
+func (a *Adapter) recordGrammarRejection(status int) {
+	a.grammarRejectMu.Lock()
+	defer a.grammarRejectMu.Unlock()
+	if a.grammarRejected {
+		return
+	}
+	a.grammarRejected = true
+	if status > 0 {
+		a.grammarRejectReason = fmt.Sprintf("server rejected grammar (HTTP %d)", status)
+	} else {
+		a.grammarRejectReason = "server rejected grammar"
+	}
+}
+
+func (a *Adapter) isGrammarRejected() bool {
+	a.grammarRejectMu.Lock()
+	defer a.grammarRejectMu.Unlock()
+	return a.grammarRejected
+}
+
+func (a *Adapter) grammarRejectionReason() (string, bool) {
+	a.grammarRejectMu.Lock()
+	defer a.grammarRejectMu.Unlock()
+	return a.grammarRejectReason, a.grammarRejected
+}
+
 // compileLlamaCPPGrammar compiles offered tool schemas into a CRANE-style GBNF
 // grammar (arXiv:2502.09061) for llama.cpp. Reasoning spans inside
 // <think>...</think> remain completely unconstrained; any <tool_call> block
@@ -263,12 +346,13 @@ func compileLlamaCPPGrammar(tools []llm.ToolSchema, assumeReasoningPrefill bool)
 		rules: make([]gbnfRule, 0, 32),
 	}
 
-	// CRANE-style root: optional unconstrained <think>...</think> reasoning
-	// followed by either constrained <tool_call> blocks or plain non-tool text.
+	// CRANE-style root: optional leading whitespace and unconstrained
+	// <think>...</think> reasoning followed by either constrained <tool_call>
+	// blocks or plain non-tool text.
 	if assumeReasoningPrefill {
-		b.addRule("root", `(think-content "</think>" ws)? (tool-calls | plain-text)`)
+		b.addRule("root", `ws (think-content "</think>" ws)? (tool-calls | plain-text)`)
 	} else {
-		b.addRule("root", `(think-block ws)? (tool-calls | plain-text)`)
+		b.addRule("root", `ws (think-block ws)? (tool-calls | plain-text)`)
 		b.addRule("think-block", `"<think>" think-content "</think>"`)
 	}
 	// Free text is lowered by gbnfTextAvoiding so that a "<" can never begin
@@ -473,6 +557,30 @@ func validateSchemaNode(node map[string]any, depth int) error {
 			}
 		default:
 			return errors.New("additionalProperties must be boolean or object")
+		}
+	}
+	_, hasAnyOf := node["anyOf"]
+	_, hasOneOf := node["oneOf"]
+	if hasAnyOf && hasOneOf {
+		return fmt.Errorf("%w: schema combines both anyOf and oneOf", errUnsupportedSchema)
+	}
+	if hasAnyOf || hasOneOf {
+		comb := "anyOf"
+		if hasOneOf {
+			comb = "oneOf"
+		}
+		siblings := make([]string, 0, len(node))
+		for k := range node {
+			if k == comb {
+				continue
+			}
+			if _, ok := schemaAnnotationKeywords[k]; !ok {
+				siblings = append(siblings, k)
+			}
+		}
+		if len(siblings) > 0 {
+			sort.Strings(siblings)
+			return fmt.Errorf("%w: %s combined with sibling keyword %q", errUnsupportedSchema, comb, siblings[0])
 		}
 	}
 	for _, comb := range []string{"anyOf", "oneOf"} {

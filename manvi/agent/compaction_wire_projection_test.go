@@ -365,7 +365,7 @@ func TestEmptiedReasoningOnlyAssistantMessageCompactsCorrectResult(t *testing.T)
 		})
 		if _, err := log.Append(session.ToolResult, session.ToolResultData{
 			ToolCallID: id,
-			Text:       bigOutput(80, fmt.Sprintf("round_%d", i)),
+			Text:       bigOutput(100, fmt.Sprintf("round_%d", i)),
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -509,5 +509,192 @@ func TestReportServerSideOverflowIgnoresNonReplayableForeignReasoning(t *testing
 	}
 	if got := provenanceDroppedEvents(log); got != 0 {
 		t.Errorf("ProvenanceDropped events = %d, want 0 (compact must remain read-only)", got)
+	}
+}
+
+type textOnlyReplayingProvider struct {
+	*replay.Provider
+	replayable func(fromModel, toModel string) bool
+	requests   []llm.Request
+}
+
+func (p *textOnlyReplayingProvider) ReplayableOn(fromModel, toModel string) bool {
+	return p.replayable(fromModel, toModel)
+}
+
+func (p *textOnlyReplayingProvider) RequiresTextOnlyToolHistory(context.Context, string) bool {
+	return true
+}
+
+func (p *textOnlyReplayingProvider) Stream(ctx context.Context, req llm.Request) (llm.Stream, error) {
+	p.requests = append(p.requests, req)
+	return p.Provider.Stream(ctx, req)
+}
+
+// TestTextOnlyToolHistoryRunsTier1CompactionBeforeEviction verifies that a
+// local session with RequiresTextOnlyToolHistory == true keeps tool blocks
+// structured through compaction planning so Tier 1 compacts old tool results
+// before Tier 3 eviction, lowers tool blocks only on the wire, logs
+// ProvenanceDropped once per step, and satisfies AssertModelVisibleFor.
+func TestTextOnlyToolHistoryRunsTier1CompactionBeforeEviction(t *testing.T) {
+	const (
+		providerName = "local"
+		modelName    = "qwen2.5-coder-text-fallback"
+	)
+
+	b := bus.New()
+	log := session.NewLog()
+	reg := tools.NewRegistry(b)
+	if err := reg.Register(tools.Tool{
+		Schema:  llm.ToolSchema{Name: "inspect", Description: "inspect", InputSchema: []byte(`{"type":"object"}`)},
+		Handler: func(context.Context, tools.Call) tools.Result { return tools.Result{Text: "ok"} },
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	appendMsg := func(typ session.Type, msg llm.Message) {
+		if _, err := log.Append(typ, session.MessageData{Message: msg}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	appendMsg(session.UserMessage, userMsg("start"))
+	for i := 0; i < 6; i++ {
+		id := llm.CallID(fmt.Sprintf("call_%d", i))
+		appendMsg(session.AssistantMessage, llm.Message{
+			Role: llm.RoleAssistant,
+			Content: []llm.ContentBlock{
+				llm.ReasoningBlock{Text: fmt.Sprintf("step %d private reasoning", i)},
+				llm.ToolCallBlock{ID: id, Name: "inspect", Arguments: json.RawMessage(`{}`)},
+			},
+			Provenance: &llm.AssistantProvenance{Provider: providerName, Model: modelName},
+		})
+		if _, err := log.Append(session.ToolResult, session.ToolResultData{
+			ToolCallID: id,
+			Text:       bigOutput(120, fmt.Sprintf("payload_%d", i)),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	provider := &textOnlyReplayingProvider{
+		Provider: replay.New(replay.Fixture{
+			Provider: providerName,
+			Capabilities: []llm.Capability{{
+				Provider: providerName, Model: modelName,
+				ContextWindow: 9000, MaxOutputTokens: 1024,
+				SupportsTools: true, SupportsStreaming: true,
+			}},
+			Turns: []replay.Turn{reasoningTextTurn(providerName, modelName, "final thought", "all compacted")},
+		}),
+		replayable: local.ReplayableOn,
+	}
+
+	loop, err := NewLoop(Config{
+		Provider:        provider,
+		Model:           modelName,
+		SystemPrompt:    "you are a careful coding assistant",
+		MaxSteps:        4,
+		MaxTokens:       1024,
+		AssertInvariant: true,
+	}, b, log, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := loop.Run(context.Background(), userMsg("continue"))
+	if err != nil {
+		t.Fatalf("loop.Run: %v", err)
+	}
+	if out.Steps != 1 {
+		t.Fatalf("steps = %d, want 1", out.Steps)
+	}
+	if out.ContextOverflowed {
+		t.Fatal("out.ContextOverflowed = true, want false")
+	}
+	if got := compactionEvents(log); got == 0 {
+		t.Fatal("expected Tier 1 ToolResultCompacted events on text-fallback provider, got 0")
+	}
+	evictions := 0
+	for _, ev := range log.Events() {
+		if ev.Type == session.HistoryEvicted {
+			evictions++
+		}
+	}
+	if evictions != 0 {
+		t.Fatalf("HistoryEvicted events = %d, want 0 (Tier 1 must run before Tier 3 eviction)", evictions)
+	}
+	if got := provenanceDroppedEvents(log); got != 1 {
+		t.Fatalf("ProvenanceDropped events = %d, want 1", got)
+	}
+	if len(provider.requests) != 1 {
+		t.Fatalf("sent requests = %d, want 1", len(provider.requests))
+	}
+
+	sawLoweredCall := false
+	sawCompactedLoweredResult := false
+	for msgIdx, msg := range provider.requests[0].Messages {
+		for _, block := range msg.Content {
+			switch b := block.(type) {
+			case llm.ReasoningBlock:
+				t.Errorf("wire message %d still carried ReasoningBlock", msgIdx)
+			case llm.ToolCallBlock:
+				t.Errorf("wire message %d still carried native ToolCallBlock on text-fallback provider", msgIdx)
+			case llm.ToolResultBlock:
+				t.Errorf("wire message %d still carried native ToolResultBlock on text-fallback provider", msgIdx)
+			case llm.TextBlock:
+				if strings.Contains(b.Text, "<tool_call>") {
+					sawLoweredCall = true
+				}
+				if strings.Contains(b.Text, "<tool_response>") && strings.Contains(b.Text, "omitted to fit") {
+					sawCompactedLoweredResult = true
+				}
+			}
+		}
+	}
+	if !sawLoweredCall {
+		t.Error("expected wire request to contain lowered <tool_call> text blocks")
+	}
+	if !sawCompactedLoweredResult {
+		t.Error("expected wire request to contain compacted <tool_response> text blocks")
+	}
+}
+
+// TestTokenCacheAccountsForTextOnlyToolOverheadAndInvalidatesOnModeSwitch
+// verifies that CompactionTarget.TextOnlyToolHistory accounts for
+// <tool_call>/<tool_response> wrapper token overhead and that TokenCache
+// invalidates cached message token counts when switching between native and
+// text-fallback tool modes.
+func TestTokenCacheAccountsForTextOnlyToolOverheadAndInvalidatesOnModeSwitch(t *testing.T) {
+	msgs := []llm.Message{
+		{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "check file"}}},
+		{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
+			llm.ToolCallBlock{ID: "c1", Name: "read_file", Arguments: json.RawMessage(`{"path":"a.go"}`)},
+		}},
+		{Role: llm.RoleUser, Content: []llm.ContentBlock{
+			llm.ToolResultBlock{ToolCallID: "c1", Content: []llm.ContentBlock{llm.TextBlock{Text: "package main\n"}}},
+		}},
+	}
+
+	nativeTarget := CompactionTarget{TextOnlyToolHistory: false}
+	textOnlyTarget := CompactionTarget{TextOnlyToolHistory: true}
+
+	nativeStateless := CountRequestTokensFor("sys", nil, msgs, nativeTarget)
+	textOnlyStateless := CountRequestTokensFor("sys", nil, msgs, textOnlyTarget)
+	if textOnlyStateless <= nativeStateless {
+		t.Fatalf("text-fallback token estimate (%d) must exceed native estimate (%d) due to <tool_call>/<tool_response> wrappers",
+			textOnlyStateless, nativeStateless)
+	}
+
+	// Verify TokenCache matches stateless counts and invalidates on mode switch.
+	var cache TokenCache
+	if got := cache.CountRequestTokensFor("sys", nil, msgs, nativeTarget); got != nativeStateless {
+		t.Fatalf("cache native = %d, want %d", got, nativeStateless)
+	}
+	if got := cache.CountRequestTokensFor("sys", nil, msgs, textOnlyTarget); got != textOnlyStateless {
+		t.Fatalf("cache after switching to text-fallback = %d, want %d (cache must invalidate on mode change)", got, textOnlyStateless)
+	}
+	if got := cache.CountRequestTokensFor("sys", nil, msgs, nativeTarget); got != nativeStateless {
+		t.Fatalf("cache after switching back to native = %d, want %d (cache must invalidate on mode change)", got, nativeStateless)
 	}
 }

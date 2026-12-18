@@ -58,6 +58,7 @@ var (
 		"golang.org/x/sys":                                          "OS and syscall helpers (also used by `memguard`)",
 		"golang.org/x/text":                                         "Unicode and text normalization support (also used by `jsonschema/v6`)",
 		"mvdan.cc/sh/v3":                                            "POSIX/Bash shell AST parser for hard command policy guards (`manvi/serve/policy.go`)",
+		"modernc.org/sqlite":                                        "Pure-Go SQLite WAL engine for indexed session persistence and on-demand event paging (`manvi/session/store_sqlite.go`)",
 	}
 	depRolesHTML = map[string]string{
 		"github.com/awnumar/memguard":                               "seals credentials at rest",
@@ -68,6 +69,7 @@ var (
 		"golang.org/x/sys":                                          "OS/syscall helpers",
 		"golang.org/x/text":                                         "Unicode/text support",
 		"mvdan.cc/sh/v3":                                            "POSIX/Bash shell AST parser for command policy guards",
+		"modernc.org/sqlite":                                        "pure-Go SQLite WAL session store",
 	}
 	managedDocs = []targetDoc{
 		{Path: "README.md", Blocks: []string{"readme-gusset-approach", "readme-go-dependencies"}},

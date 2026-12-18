@@ -173,7 +173,9 @@ func (s *Server) governanceSummary(root string) GovernanceSummary {
 	if root != "" && s.activeGrants != nil {
 		grants = s.activeGrants(root)
 	}
-	return BuildGovernanceSummary(s.postureTier, s.posture, s.weakenedFlags, degraded, grants)
+	summary := BuildGovernanceSummary(s.postureTier, s.posture, s.weakenedFlags, degraded, grants)
+	summary.ActivePolicyBundle = s.activeBundleSummary()
+	return summary
 }
 
 // governanceStatus answers the read-only governance.status op.
@@ -968,37 +970,37 @@ func parseGitGlobalOptions(tokens []string, blockAliases bool) (int, string) {
 		case tok == "-c":
 			if i+1 >= len(tokens) {
 				if blockAliases {
-					return i, "branch-pinned push policy blocks incomplete git -c config flag"
+					return i, "git push policy blocks incomplete git -c config flag"
 				}
 				i++
 				continue
 			}
 			if blockAliases && isGitAliasConfig(tokens[i+1]) {
-				return i, fmt.Sprintf("branch-pinned push policy blocks inline git alias %q", tokens[i+1])
+				return i, fmt.Sprintf("git push policy blocks inline git alias %q", tokens[i+1])
 			}
 			i += 2
 		case strings.HasPrefix(tok, "-c") && len(tok) > 2:
 			val := tok[2:]
 			if blockAliases && isGitAliasConfig(val) {
-				return i, fmt.Sprintf("branch-pinned push policy blocks inline git alias %q", val)
+				return i, fmt.Sprintf("git push policy blocks inline git alias %q", val)
 			}
 			i++
 		case tok == "--config-env":
 			if i+1 >= len(tokens) {
 				if blockAliases {
-					return i, "branch-pinned push policy blocks incomplete git --config-env flag"
+					return i, "git push policy blocks incomplete git --config-env flag"
 				}
 				i++
 				continue
 			}
 			if blockAliases && isGitAliasConfig(tokens[i+1]) {
-				return i, fmt.Sprintf("branch-pinned push policy blocks inline git alias %q", tokens[i+1])
+				return i, fmt.Sprintf("git push policy blocks inline git alias %q", tokens[i+1])
 			}
 			i += 2
 		case strings.HasPrefix(tok, "--config-env="):
 			val := strings.TrimPrefix(tok, "--config-env=")
 			if blockAliases && (strings.TrimSpace(val) == "" || isGitAliasConfig(val)) {
-				return i, fmt.Sprintf("branch-pinned push policy blocks inline git alias %q", val)
+				return i, fmt.Sprintf("git push policy blocks inline git alias %q", val)
 			}
 			i++
 		case tok == "-C" || tok == "--git-dir" || tok == "--work-tree" || tok == "--namespace" || tok == "--super-prefix":
@@ -1748,7 +1750,13 @@ func checkForcePushRecursive(command string) (string, bool) {
 }
 
 func clauseInvokesForcePush(tokens []string, dynamic []bool) (string, bool) {
-	unwrapped, unwrappedDyn, _ := unwrapCommandWrappers(tokens, dynamic)
+	if len(tokens) == 0 {
+		return "", false
+	}
+	unwrapped, unwrappedDyn, failClosed := unwrapCommandWrappers(tokens, dynamic)
+	if failClosed {
+		return "force-push policy blocks unreadable env -S wrapper payload", true
+	}
 	if len(unwrapped) == 0 {
 		return "", false
 	}
@@ -1758,7 +1766,10 @@ func clauseInvokesForcePush(tokens []string, dynamic []bool) (string, bool) {
 	if commandBasename(unwrapped[0]) != "git" {
 		return "", false
 	}
-	subIdx, _ := parseGitGlobalOptions(unwrapped[1:], false)
+	subIdx, aliasErr := parseGitGlobalOptions(unwrapped[1:], true)
+	if aliasErr != "" {
+		return aliasErr, true
+	}
 	i := 1 + subIdx
 	if i < len(unwrappedDyn) && unwrappedDyn[i] {
 		return "Force pushes are not allowed (dynamic git subcommand).", true
@@ -1968,6 +1979,20 @@ type PolicyBundleVerifyAndApplyParams struct {
 	SignedPayload string `json:"signed_payload,omitempty"`
 }
 
+// PolicyBundleSummary reports read-only metadata for the org policy bundle
+// currently active in memory for this serve session.
+type PolicyBundleSummary struct {
+	SpaceID               string `json:"space_id"`
+	Version               int64  `json:"version"`
+	BundleID              string `json:"bundle_id"`
+	BundleName            string `json:"bundle_name"`
+	BundleVersion         string `json:"bundle_version"`
+	SignerDeviceID        string `json:"signer_device_id,omitempty"`
+	SHA256                string `json:"sha256"`
+	AllowedCommandsCount  int    `json:"allowed_commands_count"`
+	ForbiddenChangesCount int    `json:"forbidden_changes_count"`
+}
+
 // PolicyBundleApplyResult confirms an org policy bundle was verified and
 // activated in memory for this serve session.
 type PolicyBundleApplyResult struct {
@@ -1996,6 +2021,30 @@ func (s *Server) getActiveBundle() *appliedPolicyBundle {
 	b := s.activeBundle
 	s.bundleMu.RUnlock()
 	return b
+}
+
+func (s *Server) clearActiveBundle() {
+	s.bundleMu.Lock()
+	s.activeBundle = nil
+	s.bundleMu.Unlock()
+}
+
+func (s *Server) activeBundleSummary() *PolicyBundleSummary {
+	b := s.getActiveBundle()
+	if b == nil {
+		return nil
+	}
+	return &PolicyBundleSummary{
+		SpaceID:               b.SpaceID,
+		Version:               b.Version,
+		BundleID:              b.Spec.ID,
+		BundleName:            b.Spec.Name,
+		BundleVersion:         b.Spec.Version,
+		SignerDeviceID:        b.SignerDeviceID,
+		SHA256:                b.SHA256,
+		AllowedCommandsCount:  len(b.Spec.AllowedCommands),
+		ForbiddenChangesCount: len(b.Spec.ForbiddenChanges),
+	}
 }
 
 func (s *Server) mergeActiveBundleFileScope(root string, scope *HostScope) *HostScope {

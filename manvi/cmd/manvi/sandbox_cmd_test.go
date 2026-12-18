@@ -179,6 +179,9 @@ func TestSandboxCommandContainerAndMonotonicContainment(t *testing.T) {
 	if capturedCSpec.ProxyAddr == "" {
 		t.Error("expected ProxyAddr to be set for container allowlist egress")
 	}
+	if runtime.GOOS != "windows" && capturedCSpec.ProxySocketPath == "" {
+		t.Error("expected ProxySocketPath to be set for container allowlist egress on Unix")
+	}
 	if strings.TrimSpace(out.String()) != "container-ok" {
 		t.Errorf("stdout = %q, want container-ok", out.String())
 	}

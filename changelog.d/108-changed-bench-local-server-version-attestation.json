@@ -1,0 +1,11 @@
+{
+  "kind": "changed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "`bench/run.py` and `manvibench --provider local` now refuse to start a local-model run whose server reports no version (llama.cpp and LM Studio; Ollama and vLLM report one) unless given `--local-server-version <ver>` or `--allow-unversioned-server`, which stamps `\"unversioned\"`. A `--local-server-version` that contradicts the version the server reports is refused. The version is recorded as `local_server_version`, a new key in the shared protocol schema (now `protocol_schema_version` 2), and two cells with different, or with unrecorded non-Ollama, server versions do not pool. LM Studio runs now refuse a second resident model unless `--share-gpu` is passed.",
+  "migration_steps": [
+    "Add `--local-server-version <ver>` (or `--allow-unversioned-server`) to llama.cpp and LM Studio benchmark invocations."
+  ],
+  "pr": 570
+}

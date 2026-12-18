@@ -237,4 +237,64 @@ func TestToolResultCapBytesScalesWithWindowAndCalibration(t *testing.T) {
 	if after >= before {
 		t.Errorf("cap did not shrink when calibrator ratio rose to 2.0: before=%d after=%d", before, after)
 	}
+
+	// Small local windows scale down strictly below 16K so tool results stay
+	// within the scaled prompt budget.
+	cap2k := makeLoop(2048, 1024).toolResultCapBytes()
+	cap4k := makeLoop(4096, 2048).toolResultCapBytes()
+	cap8k := makeLoop(8192, 4096).toolResultCapBytes()
+	cap16k := makeLoop(16384, 8192).toolResultCapBytes()
+	if !(cap2k < cap4k && cap4k < cap8k && cap8k < cap16k) {
+		t.Errorf("small-window caps did not scale monotonically: 2k=%d 4k=%d 8k=%d 16k=%d",
+			cap2k, cap4k, cap8k, cap16k)
+	}
+}
+
+func TestLoopCapsOversizedToolResultOnSmallWindowsWithoutExceedingBudget(t *testing.T) {
+	for _, window := range []int{2048, 4096, 8192} {
+		t.Run(fmt.Sprintf("window_%d", window), func(t *testing.T) {
+			capSmall := llm.Capability{
+				Provider: "replay", Model: "local-small",
+				ContextWindow: window, MaxOutputTokens: window / 2,
+				SupportsTools: true, SupportsStreaming: true,
+			}
+			h := buildOn(t, capSmall, []replay.Turn{
+				toolTurn("c1", "big_tool", `{}`),
+				textTurn("done"),
+			}, func(c *Config) {
+				c.Model = "local-small"
+				c.MaxTokens = window / 2
+			})
+
+			if err := h.tools.Register(tools.Tool{
+				Schema: llm.ToolSchema{
+					Name:        "big_tool",
+					Description: "returns oversized output",
+					InputSchema: json.RawMessage(`{"type":"object"}`),
+				},
+				Handler: func(context.Context, tools.Call) tools.Result {
+					return tools.Result{Text: bigOutput(2000, "smallwin")}
+				},
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			out, err := h.loop.Run(context.Background(), userMsg("run big tool"))
+			if err != nil {
+				t.Fatalf("loop.Run: %v", err)
+			}
+			if out.ContextOverflowed || overflowEvents(h.log) != 0 {
+				t.Errorf("window=%d overflowed: flag=%v events=%d", window, out.ContextOverflowed, overflowEvents(h.log))
+			}
+			reqs := h.provider.Requests()
+			if len(reqs) < 2 {
+				t.Fatalf("expected at least 2 requests, got %d", len(reqs))
+			}
+			step2Tokens := CountRequestTokens(reqs[1].System, reqs[1].Tools, reqs[1].Messages)
+			threshold := h.loop.Budget().Threshold()
+			if step2Tokens > threshold {
+				t.Errorf("window=%d step 2 tokens = %d, exceeds threshold %d", window, step2Tokens, threshold)
+			}
+		})
+	}
 }

@@ -183,7 +183,8 @@ print("3. protocol_block, protocol_drift, build_summary, and run.py --strict-too
 p_def = protocol_block(0, 1800, False, 32768, 4096, 0.6, True, env={"node": "h"})
 p_str = protocol_block(0, 1800, False, 32768, 4096, 0.6, True, env={"node": "h"},
                        strict_tool_decoding=True)
-p_leg = {k: v for k, v in p_def.items() if k != "strict_tool_decoding"}
+p_leg = {k: v for k, v in p_def.items()
+         if k not in ("strict_tool_decoding", "protocol_schema_version")}
 check("strict_tool_decoding is in PROTOCOL_KEYS", "strict_tool_decoding" in PROTOCOL_KEYS)
 check("protocol_block defaults strict_tool_decoding to False and stamps True when enabled",
       p_def["strict_tool_decoding"] is False and p_str["strict_tool_decoding"] is True)
@@ -259,6 +260,7 @@ with tempfile.TemporaryDirectory() as tmp:
 
     saved = (runner.RESULTS, runner.WORK, runner.Client, runner.Harness,
              runner.load_tasks, runner.ensure_sole_tenant, runner.require_containment,
+             runner.resolve_local_endpoint,
              sys.argv, os.environ.get(toolmod.UNCONTAINED_ENV))
     try:
         runner.RESULTS = tmp
@@ -268,6 +270,7 @@ with tempfile.TemporaryDirectory() as tmp:
         runner.load_tasks = lambda names=None: [_StubTask()]
         runner.ensure_sole_tenant = lambda *a, **kw: []
         runner.require_containment = lambda: "off"
+        runner.resolve_local_endpoint = lambda *a, **kw: ("ollama", "http://127.0.0.1:11434", "0.32.13")
         sys.argv = ["run.py", "--model", "m", "--tag", "strict-e2e",
                     "--tasks", "alpha", "--strict-tool-decoding"]
         buf = io.StringIO()
@@ -276,6 +279,7 @@ with tempfile.TemporaryDirectory() as tmp:
     finally:
         (runner.RESULTS, runner.WORK, runner.Client, runner.Harness,
          runner.load_tasks, runner.ensure_sole_tenant, runner.require_containment,
+         runner.resolve_local_endpoint,
          sys.argv, prev_unc) = saved
         if prev_unc is None:
             os.environ.pop(toolmod.UNCONTAINED_ENV, None)
@@ -299,6 +303,17 @@ check("empty/legacy rows with 0 calls yield None per-call rates",
       rates_empty["malformed_rate_per_call"] is None
       and rates_empty["fallback_rate_per_call"] is None
       and rates_empty["repair_rate_per_call"] is None)
+
+# Versioned stamps fail closed in protocol_diff when strict_tool_decoding or any required key is omitted.
+from mh.pool import PROTOCOL_SCHEMA_VERSION  # noqa: E402
+_ver_full = {k: None for k in PROTOCOL_KEYS}
+_ver_full.update(p_def)
+_ver_full["protocol_schema_version"] = PROTOCOL_SCHEMA_VERSION
+_ver_no_strict = {k: v for k, v in _ver_full.items() if k != "strict_tool_decoding"}
+check("protocol_diff flags missing strict_tool_decoding on versioned stamps",
+      "strict_tool_decoding" in protocol_diff(_ver_no_strict, _ver_full)
+      and "strict_tool_decoding" in protocol_diff(_ver_no_strict, dict(_ver_no_strict)),
+      f"{protocol_diff(_ver_no_strict, _ver_full)}")
 
 print(f"{len(PASS)} passed, {len(FAIL)} failed")
 if FAIL:
