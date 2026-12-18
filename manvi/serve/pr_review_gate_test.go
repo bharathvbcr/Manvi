@@ -208,6 +208,73 @@ func TestPRVerdictDeterministicFactsSetAFloor(t *testing.T) {
 	}
 }
 
+func TestReviewRecordVerdictFailClosed(t *testing.T) {
+	cases := []struct {
+		name     string
+		verdict  PRReviewVerdict
+		findings []dc.ReviewFinding
+		want     dc.ReviewVerdict
+	}{
+		{
+			name:    "no concerns and no findings passes",
+			verdict: PRReviewVerdict{Recommendation: PRVerdictNoConcerns},
+			want:    dc.VerdictPassed,
+		},
+		{
+			name:    "no concerns with nit finding passes",
+			verdict: PRReviewVerdict{Recommendation: PRVerdictNoConcerns},
+			findings: []dc.ReviewFinding{
+				{ID: "f-1", Severity: dc.SeverityNit, Resolution: dc.ResolutionOpen},
+			},
+			want: dc.VerdictPassed,
+		},
+		{
+			name:    "no concerns with fixed or contested blocker passes",
+			verdict: PRReviewVerdict{Recommendation: PRVerdictNoConcerns},
+			findings: []dc.ReviewFinding{
+				{ID: "f-1", Severity: dc.SeverityBlocker, Resolution: dc.ResolutionFixed},
+				{ID: "f-2", Severity: dc.SeverityBlocker, Resolution: dc.ResolutionContested, Note: "false positive"},
+			},
+			want: dc.VerdictPassed,
+		},
+		{
+			name:    "no concerns with open blocker fails closed",
+			verdict: PRReviewVerdict{Recommendation: PRVerdictNoConcerns},
+			findings: []dc.ReviewFinding{
+				{ID: "f-1", Severity: dc.SeverityBlocker, Resolution: dc.ResolutionOpen},
+			},
+			want: dc.VerdictFailed,
+		},
+		{
+			name:    "needs_review fails closed",
+			verdict: PRReviewVerdict{Recommendation: PRVerdictNeedsReview},
+			want:    dc.VerdictFailed,
+		},
+		{
+			name:    "changes_required fails closed",
+			verdict: PRReviewVerdict{Recommendation: PRVerdictChangesRequired},
+			want:    dc.VerdictFailed,
+		},
+		{
+			name:    "empty recommendation fails closed",
+			verdict: PRReviewVerdict{},
+			want:    dc.VerdictFailed,
+		},
+		{
+			name:    "unknown recommendation fails closed",
+			verdict: PRReviewVerdict{Recommendation: "approved"},
+			want:    dc.VerdictFailed,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := reviewRecordVerdict(tc.verdict, tc.findings); got != tc.want {
+				t.Fatalf("reviewRecordVerdict(%+v, %+v) = %q, want %q", tc.verdict, tc.findings, got, tc.want)
+			}
+		})
+	}
+}
+
 // linearRepo commits a.go at base, then newA at head, and leaves the checkout
 // clean at head, the state `devcouncil pr-gate` requires.
 func linearRepo(t *testing.T, newA string) (root, base, head string) {

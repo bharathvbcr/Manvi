@@ -428,3 +428,19 @@ func prVerdict(gate prgate.Report, completed, total int, findings []dc.ReviewFin
 	}
 	return v
 }
+
+// reviewRecordVerdict maps a PRReviewVerdict and the recorded findings to
+// DevCouncil's fail-closed dc.ReviewVerdict. It returns dc.VerdictPassed only
+// when Recommendation is PRVerdictNoConcerns and no open blocker exists in
+// findings; every other state fails closed to dc.VerdictFailed.
+func reviewRecordVerdict(verdict PRReviewVerdict, findings []dc.ReviewFinding) dc.ReviewVerdict {
+	if verdict.Recommendation != PRVerdictNoConcerns {
+		return dc.VerdictFailed
+	}
+	for _, f := range findings {
+		if f.Severity == dc.SeverityBlocker && f.Resolution == dc.ResolutionOpen {
+			return dc.VerdictFailed
+		}
+	}
+	return dc.VerdictPassed
+}

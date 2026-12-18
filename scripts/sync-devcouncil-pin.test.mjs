@@ -144,6 +144,10 @@ describe("Manvi sync-devcouncil-pin", () => {
     );
     assert.match(wf, /go -C manvi mod tidy/, "workflow must tidy manvi/go.mod after the move");
     assert.match(wf, /goModPinProblems/, "workflow must check manvi/go.mod against scripts/module-pins.txt");
+    const goTestIdx = wf.indexOf("go -C manvi test ./serve/... ./internal/contract/...");
+    const openPrIdx = wf.indexOf("Open or update pin-sync pull request");
+    assert.ok(goTestIdx > 0, "workflow must run Manvi Go serve and contract tests");
+    assert.ok(openPrIdx > goTestIdx, "workflow must run Manvi Go tests before opening or updating the PR");
     assert.match(wf, /git add scripts\/module-pins\.txt scripts\/install\.sh manvi\/go\.mod manvi\/go\.sum/);
   });
 

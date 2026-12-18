@@ -30,12 +30,13 @@ type PRReviewAttestationVerifyOptions struct {
 }
 
 // PRReviewAttestation is the review's signed word on what the signed record
-// does not carry: DevCouncil's gate result, the verdict, the egress redaction
-// layer, and what the reviewers were not shown. dc.ReviewRecord is DevCouncil's
-// schema and has no field for them, so without this a host could change the
-// verdict, redaction metadata, or the gate outcome in transit and nothing would
-// tell. It is bound to the record by the record's own signature and signed with
-// the same key.
+// does not carry: DevCouncil's gate result, Manvi's three-state PRReviewVerdict
+// (recommendation and decided_by reasons; dc.ReviewRecord v2 carries only the
+// binary passed/failed verdict), the egress redaction layer, and what the
+// reviewers were not shown. Without this attestation a host could alter the PR
+// recommendation, reasons, redaction metadata, or gate outcome in transit and
+// nothing would tell. It is bound to the record by the record's own signature
+// and signed with the same key.
 type PRReviewAttestation struct {
 	Schema string `json:"schema"`
 	// RecordSignature is review_record.signature, so this attestation speaks
