@@ -540,7 +540,6 @@ def main():
                        "tool_errors": len(tool_errs),
                        "infra_errors": len(infra_errs),
                        "tool_call_telemetry": tool_call_tel,
-                       "starved_serving": bool(getattr(res, "starved_serving", False)),
                        "errors": res.errors[:8],
                        "peak_prompt_tokens": res.peak_prompt_tokens,
                        "eval_duration_ns": res.eval_duration_ns,
@@ -548,6 +547,14 @@ def main():
                        "decode_tok_s": decode_tok_s,
                        "prompt_tok_s": prompt_tok_s,
                        "compute": compute}
+                # The harness's own starvation verdict, recorded only when the
+                # result carries one. A result without it (an external harness,
+                # an older Result) leaves the key absent, so is_starved_episode
+                # and manvibench's stats fall back to the measured first-turn
+                # check instead of reading an unrecorded verdict as False.
+                starved = getattr(res, "starved_serving", None)
+                if isinstance(starved, bool):
+                    row["starved_serving"] = starved
                 if should_retry_starved(row, attempt):
                     retried += 1
                     # An API-served model has no local server to unstick, and
