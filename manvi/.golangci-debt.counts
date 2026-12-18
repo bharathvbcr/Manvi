@@ -158,18 +158,31 @@
 # GOOS=linux CGO_ENABLED=0, against DevCouncil 947090b7 and gusset e561435.
 # GOOS=linux CGO_ENABLED=1 cannot typecheck from this host (cgo preprocessing of
 # gusset/internal/ffi fails), so that leg was not run.
-bodyclose 14
-contextcheck 21
-errcheck 159
-errorlint 1
-forcetypeassert 54
+#
+# Raised 2026-12-18 with the owner's approval, to the counts measured on the
+# tree after the 2026-12-18 admin merges (main f4202d36, DevCouncil a123c9ee,
+# gusset 4bf426ae): bodyclose 14 -> 18, contextcheck 21 -> 73, errcheck 159 ->
+# 210, errorlint 1 -> 30, forcetypeassert 54 -> 165, gosec 233 -> 577, noctx
+# 11 -> 99, staticcheck 32 -> 81, wastedassign 2 -> 11; nilerr stays 6. The
+# findings came in with those merges, not with the pin move: the counts are
+# identical at main 46af49f1, before it. Measured with golangci-lint 2.14.0
+# (scripts/tool-versions.env) on GOOS=linux CGO_ENABLED=0 and CGO_ENABLED=1
+# (the same) and GOOS=darwin CGO_ENABLED=0 (gosec 566, noctx 92, the rest the
+# same); each line records the maximum. GOOS=darwin CGO_ENABLED=1 was not
+# measured: it needs a Mac and none was used. This is a ceiling raised to
+# what is there, not debt accepted: the numbers still only go down from here.
+bodyclose 18
+contextcheck 73
+errcheck 210
+errorlint 30
+forcetypeassert 165
 # gosec is 392 on both darwin and linux after the pty ioctl unsafe.Pointer
 # calls were marked #nosec G103. Before that, pty_linux_test.go had two
 # findings and pty_darwin_test.go had one, so a count measured on darwin
 # failed the Ubuntu job by one. Do not lower this number from a darwin-only
 # recount that still includes those lines.
-gosec 233
+gosec 577
 nilerr 6
-noctx 11
-staticcheck 32
-wastedassign 2
+noctx 99
+staticcheck 81
+wastedassign 11
