@@ -18,6 +18,16 @@ import { fileURLToPath } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const VERIFY = readFileSync(path.join(HERE, "..", "verify.sh"), "utf8").split("\n");
+// The nilaway stub's "over" case must report more findings than verify.sh's
+// real ceiling, so the ceiling is read from verify.sh rather than restated
+// here. A literal 99 was "over" only while the ceiling was 70: when the
+// ceiling was raised to the measured 226 the case stopped exercising the
+// refusal it is named for.
+const NILAWAY_CEILING = (() => {
+  const m = VERIFY.join("\n").match(/^\s*nilaway_max=(\d+)\s*$/m);
+  if (!m) throw new Error("verify.sh no longer sets nilaway_max; the nilaway ceiling case has nothing to exceed");
+  return Number(m[1]);
+})();
 const SCRIPTS = HERE;
 
 // The leg region wrappers verify.sh puts around groups of steps. They select
@@ -155,7 +165,7 @@ case "\${NILAWAY:-ok}" in
     printf 'a.go:3:4: \033[31merror:\033[0m Potential nil panic detected. Observed nil flow\n\tfrom x\n'
     echo 'b/b.go:1:1: analysis skipped due to errors in package' ; exit 3 ;;
   over)
-    for i in $(seq 1 99); do printf 'a.go:%s:4: \033[31merror:\033[0m Potential nil panic detected. Observed nil flow\n\tfrom x\n' $i; done; exit 3 ;;
+    for i in $(seq 1 ${NILAWAY_CEILING + 1}); do printf 'a.go:%s:4: \033[31merror:\033[0m Potential nil panic detected. Observed nil flow\n\tfrom x\n' $i; done; exit 3 ;;
   ok) for i in 1 2 3; do printf 'a.go:%s:4: \033[31merror:\033[0m Potential nil panic detected. Observed nil flow\n\tfrom x\n' $i; done; exit 3 ;;
 esac
 `,
