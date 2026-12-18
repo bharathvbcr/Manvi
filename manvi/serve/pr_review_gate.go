@@ -341,6 +341,8 @@ func prVerdict(gate prgate.Report, completed, total int, findings []dc.ReviewFin
 		}
 	case prgate.OutcomeFailure:
 		raise(PRVerdictChangesRequired, fmt.Sprintf("devcouncil pr-gate failed: %d blocking finding(s)", gate.Summary.BlockingFindings))
+	case prgate.OutcomeSkipped:
+		raise(PRVerdictNeedsReview, "devcouncil pr-gate skipped (disabled by caller)")
 	default:
 		why := gate.Outcome
 		if gate.ErrorCode != "" {

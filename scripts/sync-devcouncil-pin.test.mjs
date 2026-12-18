@@ -121,6 +121,15 @@ describe("Manvi sync-devcouncil-pin", () => {
     }
   });
 
+  it("accepts rolling pre-release manifests without binary archives while keeping stable tags strict", () => {
+    const rolling = sampleManifest({
+      tag: "v0.2.5-rolling.20261216",
+      installers: [],
+      archives: [],
+    });
+    assert.doesNotThrow(() => validateCompatManifest(rolling, "v0.2.5-rolling.20261216"));
+  });
+
   it("keeps manvi/go.mod on the synced commit in the pin-sync workflow", () => {
     // manvi/go.mod requires DevCouncil at a pseudo-version naming the pinned
     // commit (check-release.mjs goModPinProblems). A sync that moved only

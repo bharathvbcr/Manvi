@@ -2,13 +2,12 @@ package main
 
 import (
 	"bytes"
-	"encoding/json"
 	"os"
 	"reflect"
 	"testing"
 
 	"github.com/bharathvbcr/Manvi/manvi/internal/contract"
-	jsonschema "github.com/santhosh-tekuri/jsonschema/v6"
+	"github.com/bharathvbcr/Manvi/manvi/internal/schemaval"
 )
 
 const (
@@ -16,27 +15,19 @@ const (
 	cliUseSchemaPath     = "../../../contracts/cli.use.schema.json"
 )
 
-func compileDraft202012Schema(t *testing.T, schemaPath string, raw []byte) *jsonschema.Schema {
+func compileDraft202012Schema(t *testing.T, schemaPath string, raw []byte) *schemaval.CompiledSchema {
 	t.Helper()
-	var doc any
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		t.Fatalf("unmarshal %s: %v", schemaPath, err)
-	}
-	c := jsonschema.NewCompiler()
-	if err := c.AddResource(schemaPath, doc); err != nil {
-		t.Fatalf("add schema resource %s: %v", schemaPath, err)
-	}
-	compiled, err := c.Compile(schemaPath)
+	compiled, err := schemaval.CompileInputSchema(schemaPath, raw)
 	if err != nil {
 		t.Fatalf("compile Draft 2020-12 schema %s: %v", schemaPath, err)
 	}
 	return compiled
 }
 
-func assertValidAgainstSchema(t *testing.T, compiled *jsonschema.Schema, payload []byte) {
+func assertValidAgainstSchema(t *testing.T, compiled *schemaval.CompiledSchema, payload []byte) {
 	t.Helper()
-	var instance any
-	if err := json.Unmarshal(payload, &instance); err != nil {
+	instance, err := schemaval.DecodeStrictJSONValue(payload)
+	if err != nil {
 		t.Fatalf("unmarshal CLI JSON output %q: %v", string(payload), err)
 	}
 	if err := compiled.Validate(instance); err != nil {

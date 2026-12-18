@@ -320,3 +320,16 @@ func (h *runHistoryEntry) continueSend(requestID, digest string) (ManagedContinu
 	}
 	return ManagedContinueResult{}, runEnded("the managed run no longer takes follow-ups")
 }
+
+func (h *runHistoryEntry) applyQueueAction() (ManagedContinueResult, error) {
+	if !h.hasCont {
+		return ManagedContinueResult{}, continueUnsupported("this run was prepared without max_continuations")
+	}
+	if h.unresolved {
+		return ManagedContinueResult{}, &Error{
+			Code:    ErrContinueUnresolved,
+			Message: "an earlier follow-up's delivery is unresolved, so no further follow-up is sent",
+		}
+	}
+	return ManagedContinueResult{}, runEnded("the managed run no longer takes follow-ups")
+}

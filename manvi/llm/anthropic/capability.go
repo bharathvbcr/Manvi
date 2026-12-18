@@ -16,6 +16,7 @@ package anthropic
 import (
 	"fmt"
 	"slices"
+	"sync"
 
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
@@ -116,11 +117,11 @@ var catalogue = llm.Catalogue{
 	},
 }
 
-// prices are loaded at init from the shared versioned JSON pricing catalog
-// embedded in package budget (manvi/llm/budget/pricing_catalog.json), filtered
-// to the models served by this adapter's catalogue. Rates are in nano-USD per
-// token ($1/MTok = 1000).
-var prices = loadAnthropicPrices()
+// anthropicPrices are loaded on first lookup from the shared versioned JSON
+// pricing catalog embedded in package budget
+// (manvi/llm/budget/pricing_catalog.json), filtered to the models served by
+// this adapter's catalogue. Rates are in nano-USD per token ($1/MTok = 1000).
+var anthropicPrices = sync.OnceValue(loadAnthropicPrices)
 
 func loadAnthropicPrices() map[string]budget.Prices {
 	cat, err := budget.DefaultCatalog()
@@ -136,7 +137,7 @@ func loadAnthropicPrices() map[string]budget.Prices {
 
 // PriceOf returns what a model costs, for budget metering.
 func PriceOf(model string) (budget.Prices, bool) {
-	p, ok := prices[model]
+	p, ok := anthropicPrices()[model]
 	return p, ok
 }
 

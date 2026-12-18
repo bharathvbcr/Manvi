@@ -39,8 +39,11 @@ func TestBuildDenyUnixSocketBPFBytecode(t *testing.T) {
 
 			want := []sockFilter{
 				{code: ldW, jt: 0, jf: 0, k: seccompDataOffsetArch},
-				{code: jeqK, jt: 0, jf: 5, k: tc.auditArch},
+				{code: jeqK, jt: 0, jf: 8, k: tc.auditArch},
 				{code: ldW, jt: 0, jf: 0, k: seccompDataOffsetNR},
+				{code: jeqK, jt: 6, jf: 0, k: linuxSysIOUringSetup},
+				{code: jeqK, jt: 5, jf: 0, k: linuxSysIOUringEnter},
+				{code: jeqK, jt: 4, jf: 0, k: linuxSysIOUringRegister},
 				{code: jeqK, jt: 0, jf: 2, k: tc.sysSocket},
 				{code: ldW, jt: 0, jf: 0, k: seccompDataOffsetArg0Lo},
 				{code: jeqK, jt: 1, jf: 0, k: linuxAFUnix},

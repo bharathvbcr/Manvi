@@ -9,34 +9,245 @@ import (
 	"math"
 	"math/big"
 	"net/url"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
-
-	"github.com/santhosh-tekuri/jsonschema/v6"
-	"github.com/santhosh-tekuri/jsonschema/v6/kind"
-	"golang.org/x/text/language"
-	"golang.org/x/text/message"
+	"unicode/utf8"
 )
 
 const maxValidationReasons = 6
 
-var defaultPrinter = message.NewPrinter(language.English)
-
 // CompiledSchema caches a tool's compiled JSON Schema and its parsed document
 // (used to look up allowed property names when formatting validation errors).
 type CompiledSchema struct {
-	schema *jsonschema.Schema
-	doc    any
+	root *schemaNode
+	doc  any
 }
 
-// denyExternalLoader blocks remote ($ref to http/https) and local filesystem
-// ($ref to file://) schema resolution so untrusted schemas can only resolve
-// local in-document references (such as #/$defs/...).
-type denyExternalLoader struct{}
+// ValidationError represents a schema validation failure node (possibly with
+// child causes).
+type ValidationError struct {
+	InstanceLocation []string
+	SchemaLocation   string
+	Kind             errorKind
+	Causes           []*ValidationError
+}
 
-func (denyExternalLoader) Load(rawURL string) (any, error) {
-	return nil, fmt.Errorf("external schema reference %q is not supported", rawURL)
+func (e *ValidationError) Error() string {
+	if e == nil {
+		return ""
+	}
+	return FormatValidationReasons(nil, e)
+}
+
+type errorKind interface {
+	isErrorKind()
+}
+
+type kindRequired struct {
+	Missing []string
+}
+
+func (kindRequired) isErrorKind() {}
+
+type kindAdditionalProperties struct {
+	Properties []string
+}
+
+func (kindAdditionalProperties) isErrorKind() {}
+
+type kindType struct {
+	Got  string
+	Want []string
+}
+
+func (kindType) isErrorKind() {}
+
+type kindEnum struct {
+	Got  any
+	Want []any
+}
+
+func (kindEnum) isErrorKind() {}
+
+type kindConst struct {
+	Want any
+}
+
+func (kindConst) isErrorKind() {}
+
+type kindMinimum struct {
+	Want *big.Rat
+	Got  *big.Rat
+}
+
+func (kindMinimum) isErrorKind() {}
+
+type kindMaximum struct {
+	Want *big.Rat
+	Got  *big.Rat
+}
+
+func (kindMaximum) isErrorKind() {}
+
+type kindExclusiveMinimum struct {
+	Want *big.Rat
+	Got  *big.Rat
+}
+
+func (kindExclusiveMinimum) isErrorKind() {}
+
+type kindExclusiveMaximum struct {
+	Want *big.Rat
+	Got  *big.Rat
+}
+
+func (kindExclusiveMaximum) isErrorKind() {}
+
+type kindMultipleOf struct {
+	Want *big.Rat
+	Got  *big.Rat
+}
+
+func (kindMultipleOf) isErrorKind() {}
+
+type kindMinItems struct {
+	Want int
+	Got  int
+}
+
+func (kindMinItems) isErrorKind() {}
+
+type kindMaxItems struct {
+	Want int
+	Got  int
+}
+
+func (kindMaxItems) isErrorKind() {}
+
+type kindUniqueItems struct {
+	I int
+	J int
+}
+
+func (kindUniqueItems) isErrorKind() {}
+
+type kindMinLength struct {
+	Want int
+	Got  int
+}
+
+func (kindMinLength) isErrorKind() {}
+
+type kindMaxLength struct {
+	Want int
+	Got  int
+}
+
+func (kindMaxLength) isErrorKind() {}
+
+type kindPattern struct {
+	Want string
+}
+
+func (kindPattern) isErrorKind() {}
+
+type kindMinProperties struct {
+	Want int
+	Got  int
+}
+
+func (kindMinProperties) isErrorKind() {}
+
+type kindMaxProperties struct {
+	Want int
+	Got  int
+}
+
+func (kindMaxProperties) isErrorKind() {}
+
+type kindFalseSchema struct{}
+
+func (kindFalseSchema) isErrorKind() {}
+
+type kindGeneric struct {
+	Message string
+}
+
+func (kindGeneric) isErrorKind() {}
+
+type patternProp struct {
+	raw    string
+	re     *regexp.Regexp
+	schema *schemaNode
+}
+
+type schemaNode struct {
+	ptr string // JSON Pointer fragment, e.g. "#" or "#/properties/filter"
+
+	boolSchema *bool // non-nil for boolean schemas (true / false)
+
+	ref *schemaNode
+
+	types []string
+
+	hasConst bool
+	constVal any
+
+	hasEnum  bool
+	enumVals []any
+
+	// Object keywords
+	propKeys             []string // sorted keys of properties
+	properties           map[string]*schemaNode
+	patternProperties    []patternProp
+	required             []string
+	hasAdditionalProps   bool
+	additionalPropsBool  *bool
+	additionalPropsNode  *schemaNode
+	hasMinProperties     bool
+	minProperties        int
+	hasMaxProperties     bool
+	maxProperties        int
+
+	// Array keywords
+	prefixItems []*schemaNode
+	items       *schemaNode
+	hasMinItems bool
+	minItems    int
+	hasMaxItems bool
+	maxItems    int
+	uniqueItems bool
+
+	// String keywords
+	hasMinLength bool
+	minLength    int
+	hasMaxLength bool
+	maxLength    int
+	patternRaw   string
+	patternRe    *regexp.Regexp
+
+	// Numeric keywords
+	minimum          *big.Rat
+	maximum          *big.Rat
+	exclusiveMinimum *big.Rat
+	exclusiveMaximum *big.Rat
+	multipleOf       *big.Rat
+
+	// Combinators
+	allOf []*schemaNode
+	anyOf []*schemaNode
+	oneOf []*schemaNode
+	not   *schemaNode
+	ifS   *schemaNode
+	thenS *schemaNode
+	elseS *schemaNode
+}
+
+type compiler struct {
+	rootDoc any
+	cache   map[string]*schemaNode
 }
 
 // CompileInputSchema compiles a tool's InputSchema JSON into a cached validator.
@@ -57,56 +268,1013 @@ func CompileInputSchema(toolName string, raw json.RawMessage) (*CompiledSchema, 
 	default:
 		return nil, fmt.Errorf("tools: %q input schema must be a JSON object or boolean", toolName)
 	}
-	saturateLargeIntBounds(doc)
-	uri := "schema://manvi/tools/" + url.PathEscape(toolName) + ".json"
-	c := jsonschema.NewCompiler()
-	c.UseLoader(denyExternalLoader{})
-	if err := c.AddResource(uri, doc); err != nil {
-		return nil, fmt.Errorf("tools: %q input schema could not be loaded: %w", toolName, err)
+	c := &compiler{
+		rootDoc: doc,
+		cache:   make(map[string]*schemaNode),
 	}
-	compiled, err := c.Compile(uri)
+	root, err := c.compileNode(doc, "#")
 	if err != nil {
 		return nil, fmt.Errorf("tools: %q input schema failed to compile: %w", toolName, err)
 	}
-	return &CompiledSchema{schema: compiled, doc: doc}, nil
+	if err := checkDirectRefCycles(c.cache); err != nil {
+		return nil, fmt.Errorf("tools: %q input schema failed to compile: %w", toolName, err)
+	}
+	return &CompiledSchema{root: root, doc: doc}, nil
 }
 
-// saturateLargeIntBounds clamps non-negative integral JSON Schema count bounds
-// (minLength, maxLength, minItems, maxItems, minProperties, maxProperties)
-// exceeding math.MaxInt to math.MaxInt. jsonschema/v6 converts these keywords
-// to Go int, where values like 1e300 would otherwise overflow to 0.
-func saturateLargeIntBounds(node any) {
-	switch n := node.(type) {
-	case map[string]any:
-		for k, v := range n {
-			switch k {
-			case "minLength", "maxLength", "minItems", "maxItems", "minProperties", "maxProperties":
-				if num, ok := v.(json.Number); ok {
-					if r, ok := new(big.Rat).SetString(num.String()); ok && r.IsInt() && r.Sign() > 0 {
-						maxRat := big.NewRat(int64(math.MaxInt), 1)
-						if r.Cmp(maxRat) > 0 {
-							n[k] = json.Number(strconv.Itoa(math.MaxInt))
-						}
-					}
-				}
-			default:
-				saturateLargeIntBounds(v)
-			}
+func checkDirectRefCycles(cache map[string]*schemaNode) error {
+	for _, start := range cache {
+		if start.ref == nil {
+			continue
 		}
-	case []any:
-		for _, elem := range n {
-			saturateLargeIntBounds(elem)
+		visited := map[*schemaNode]bool{start: true}
+		cur := start.ref
+		for cur != nil {
+			if visited[cur] {
+				return fmt.Errorf("cyclic $ref at %s", start.ptr)
+			}
+			visited[cur] = true
+			cur = cur.ref
 		}
 	}
+	return nil
+}
+
+func (c *compiler) compileNode(raw any, ptr string) (*schemaNode, error) {
+	if existing, ok := c.cache[ptr]; ok {
+		return existing, nil
+	}
+	node := &schemaNode{ptr: ptr}
+	c.cache[ptr] = node
+
+	switch v := raw.(type) {
+	case bool:
+		b := v
+		node.boolSchema = &b
+		return node, nil
+	case map[string]any:
+		if err := c.compileObjectSchema(node, v, ptr); err != nil {
+			delete(c.cache, ptr)
+			return nil, err
+		}
+		return node, nil
+	default:
+		delete(c.cache, ptr)
+		return nil, fmt.Errorf("schema at %s must be an object or boolean", ptr)
+	}
+}
+
+func (c *compiler) compileObjectSchema(node *schemaNode, obj map[string]any, ptr string) error {
+	if refRaw, ok := obj["$ref"]; ok {
+		refStr, ok := refRaw.(string)
+		if !ok {
+			return fmt.Errorf("$ref at %s must be a string", ptr)
+		}
+		if !strings.HasPrefix(refStr, "#") {
+			return fmt.Errorf("external schema reference %q is not supported", refStr)
+		}
+		targetPtr := refStr
+		frag := strings.TrimPrefix(refStr, "#")
+		targetDoc := resolveJSONPointer(c.rootDoc, frag)
+		if targetDoc == nil {
+			// Check if the resolved value was literally JSON null vs missing.
+			return fmt.Errorf("unresolved local $ref %q at %s", refStr, ptr)
+		}
+		targetNode, err := c.compileNode(targetDoc, targetPtr)
+		if err != nil {
+			return err
+		}
+		node.ref = targetNode
+	}
+
+	if typeRaw, ok := obj["type"]; ok {
+		types, err := parseTypes(typeRaw, ptr)
+		if err != nil {
+			return err
+		}
+		node.types = types
+	}
+
+	if constVal, ok := obj["const"]; ok {
+		node.hasConst = true
+		node.constVal = constVal
+	}
+
+	if enumRaw, ok := obj["enum"]; ok {
+		arr, ok := enumRaw.([]any)
+		if !ok || len(arr) == 0 {
+			return fmt.Errorf("enum at %s must be a non-empty array", ptr)
+		}
+		node.hasEnum = true
+		node.enumVals = arr
+	}
+
+	// Object keywords
+	if propsRaw, ok := obj["properties"]; ok {
+		propsMap, ok := propsRaw.(map[string]any)
+		if !ok {
+			return fmt.Errorf("properties at %s must be an object", ptr)
+		}
+		keys := make([]string, 0, len(propsMap))
+		for k := range propsMap {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		node.propKeys = keys
+		node.properties = make(map[string]*schemaNode, len(keys))
+		for _, k := range keys {
+			childPtr := joinPointer(ptr, "properties", k)
+			child, err := c.compileNode(propsMap[k], childPtr)
+			if err != nil {
+				return err
+			}
+			node.properties[k] = child
+		}
+	}
+
+	if patPropsRaw, ok := obj["patternProperties"]; ok {
+		patMap, ok := patPropsRaw.(map[string]any)
+		if !ok {
+			return fmt.Errorf("patternProperties at %s must be an object", ptr)
+		}
+		keys := make([]string, 0, len(patMap))
+		for k := range patMap {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		node.patternProperties = make([]patternProp, 0, len(keys))
+		for _, k := range keys {
+			re, err := regexp.Compile(k)
+			if err != nil {
+				return fmt.Errorf("invalid patternProperties regex %q at %s: %w", k, ptr, err)
+			}
+			childPtr := joinPointer(ptr, "patternProperties", k)
+			child, err := c.compileNode(patMap[k], childPtr)
+			if err != nil {
+				return err
+			}
+			node.patternProperties = append(node.patternProperties, patternProp{
+				raw:    k,
+				re:     re,
+				schema: child,
+			})
+		}
+	}
+
+	if reqRaw, ok := obj["required"]; ok {
+		arr, ok := reqRaw.([]any)
+		if !ok {
+			return fmt.Errorf("required at %s must be an array", ptr)
+		}
+		req := make([]string, 0, len(arr))
+		for _, item := range arr {
+			s, ok := item.(string)
+			if !ok {
+				return fmt.Errorf("required entries at %s must be strings", ptr)
+			}
+			req = append(req, s)
+		}
+		node.required = req
+	}
+
+	if addRaw, ok := obj["additionalProperties"]; ok {
+		node.hasAdditionalProps = true
+		switch av := addRaw.(type) {
+		case bool:
+			b := av
+			node.additionalPropsBool = &b
+		case map[string]any:
+			child, err := c.compileNode(av, joinPointer(ptr, "additionalProperties"))
+			if err != nil {
+				return err
+			}
+			node.additionalPropsNode = child
+		default:
+			return fmt.Errorf("additionalProperties at %s must be a boolean or object", ptr)
+		}
+	}
+
+	if v, ok := obj["minProperties"]; ok {
+		n, err := parseCountBound(v, "minProperties", ptr)
+		if err != nil {
+			return err
+		}
+		node.hasMinProperties = true
+		node.minProperties = n
+	}
+	if v, ok := obj["maxProperties"]; ok {
+		n, err := parseCountBound(v, "maxProperties", ptr)
+		if err != nil {
+			return err
+		}
+		node.hasMaxProperties = true
+		node.maxProperties = n
+	}
+
+	// Array keywords
+	if piRaw, ok := obj["prefixItems"]; ok {
+		arr, ok := piRaw.([]any)
+		if !ok {
+			return fmt.Errorf("prefixItems at %s must be an array", ptr)
+		}
+		node.prefixItems = make([]*schemaNode, len(arr))
+		for i, item := range arr {
+			child, err := c.compileNode(item, joinPointer(ptr, "prefixItems", strconv.Itoa(i)))
+			if err != nil {
+				return err
+			}
+			node.prefixItems[i] = child
+		}
+	}
+
+	if itemsRaw, ok := obj["items"]; ok {
+		switch iv := itemsRaw.(type) {
+		case bool, map[string]any:
+			child, err := c.compileNode(iv, joinPointer(ptr, "items"))
+			if err != nil {
+				return err
+			}
+			node.items = child
+		case []any:
+			// Draft 7 tuple validation via array-form items.
+			node.prefixItems = make([]*schemaNode, len(iv))
+			for i, item := range iv {
+				child, err := c.compileNode(item, joinPointer(ptr, "items", strconv.Itoa(i)))
+				if err != nil {
+					return err
+				}
+				node.prefixItems[i] = child
+			}
+		default:
+			return fmt.Errorf("items at %s must be a schema", ptr)
+		}
+	}
+
+	if v, ok := obj["minItems"]; ok {
+		n, err := parseCountBound(v, "minItems", ptr)
+		if err != nil {
+			return err
+		}
+		node.hasMinItems = true
+		node.minItems = n
+	}
+	if v, ok := obj["maxItems"]; ok {
+		n, err := parseCountBound(v, "maxItems", ptr)
+		if err != nil {
+			return err
+		}
+		node.hasMaxItems = true
+		node.maxItems = n
+	}
+	if v, ok := obj["uniqueItems"]; ok {
+		b, ok := v.(bool)
+		if !ok {
+			return fmt.Errorf("uniqueItems at %s must be a boolean", ptr)
+		}
+		node.uniqueItems = b
+	}
+
+	// String keywords
+	if v, ok := obj["minLength"]; ok {
+		n, err := parseCountBound(v, "minLength", ptr)
+		if err != nil {
+			return err
+		}
+		node.hasMinLength = true
+		node.minLength = n
+	}
+	if v, ok := obj["maxLength"]; ok {
+		n, err := parseCountBound(v, "maxLength", ptr)
+		if err != nil {
+			return err
+		}
+		node.hasMaxLength = true
+		node.maxLength = n
+	}
+	if v, ok := obj["pattern"]; ok {
+		pat, ok := v.(string)
+		if !ok {
+			return fmt.Errorf("pattern at %s must be a string", ptr)
+		}
+		re, err := regexp.Compile(pat)
+		if err != nil {
+			return fmt.Errorf("invalid pattern %q at %s: %w", pat, ptr, err)
+		}
+		node.patternRaw = pat
+		node.patternRe = re
+	}
+
+	// Numeric keywords
+	if v, ok := obj["minimum"]; ok {
+		r, ok := toRat(v)
+		if !ok {
+			return fmt.Errorf("minimum at %s must be a number", ptr)
+		}
+		node.minimum = r
+	}
+	if v, ok := obj["maximum"]; ok {
+		r, ok := toRat(v)
+		if !ok {
+			return fmt.Errorf("maximum at %s must be a number", ptr)
+		}
+		node.maximum = r
+	}
+	if v, ok := obj["exclusiveMinimum"]; ok {
+		if b, isBool := v.(bool); isBool {
+			// Draft 4 boolean exclusiveMinimum paired with minimum.
+			if b && node.minimum != nil {
+				node.exclusiveMinimum = node.minimum
+				node.minimum = nil
+			}
+		} else {
+			r, ok := toRat(v)
+			if !ok {
+				return fmt.Errorf("exclusiveMinimum at %s must be a number", ptr)
+			}
+			node.exclusiveMinimum = r
+		}
+	}
+	if v, ok := obj["exclusiveMaximum"]; ok {
+		if b, isBool := v.(bool); isBool {
+			// Draft 4 boolean exclusiveMaximum paired with maximum.
+			if b && node.maximum != nil {
+				node.exclusiveMaximum = node.maximum
+				node.maximum = nil
+			}
+		} else {
+			r, ok := toRat(v)
+			if !ok {
+				return fmt.Errorf("exclusiveMaximum at %s must be a number", ptr)
+			}
+			node.exclusiveMaximum = r
+		}
+	}
+	if v, ok := obj["multipleOf"]; ok {
+		r, ok := toRat(v)
+		if !ok || r.Sign() <= 0 {
+			return fmt.Errorf("multipleOf at %s must be a positive number", ptr)
+		}
+		node.multipleOf = r
+	}
+
+	// Combinators
+	if v, ok := obj["allOf"]; ok {
+		list, err := c.compileSchemaArray(v, "allOf", ptr)
+		if err != nil {
+			return err
+		}
+		node.allOf = list
+	}
+	if v, ok := obj["anyOf"]; ok {
+		list, err := c.compileSchemaArray(v, "anyOf", ptr)
+		if err != nil {
+			return err
+		}
+		node.anyOf = list
+	}
+	if v, ok := obj["oneOf"]; ok {
+		list, err := c.compileSchemaArray(v, "oneOf", ptr)
+		if err != nil {
+			return err
+		}
+		node.oneOf = list
+	}
+	if v, ok := obj["not"]; ok {
+		child, err := c.compileNode(v, joinPointer(ptr, "not"))
+		if err != nil {
+			return err
+		}
+		node.not = child
+	}
+	if v, ok := obj["if"]; ok {
+		child, err := c.compileNode(v, joinPointer(ptr, "if"))
+		if err != nil {
+			return err
+		}
+		node.ifS = child
+	}
+	if v, ok := obj["then"]; ok {
+		child, err := c.compileNode(v, joinPointer(ptr, "then"))
+		if err != nil {
+			return err
+		}
+		node.thenS = child
+	}
+	if v, ok := obj["else"]; ok {
+		child, err := c.compileNode(v, joinPointer(ptr, "else"))
+		if err != nil {
+			return err
+		}
+		node.elseS = child
+	}
+
+	return nil
+}
+
+func (c *compiler) compileSchemaArray(raw any, keyword, ptr string) ([]*schemaNode, error) {
+	arr, ok := raw.([]any)
+	if !ok || len(arr) == 0 {
+		return nil, fmt.Errorf("%s at %s must be a non-empty array", keyword, ptr)
+	}
+	out := make([]*schemaNode, len(arr))
+	for i, item := range arr {
+		child, err := c.compileNode(item, joinPointer(ptr, keyword, strconv.Itoa(i)))
+		if err != nil {
+			return nil, err
+		}
+		out[i] = child
+	}
+	return out, nil
+}
+
+func parseTypes(raw any, ptr string) ([]string, error) {
+	switch v := raw.(type) {
+	case string:
+		if !isValidJSONType(v) {
+			return nil, fmt.Errorf("invalid type %q at %s", v, ptr)
+		}
+		return []string{v}, nil
+	case []any:
+		if len(v) == 0 {
+			return nil, fmt.Errorf("type array at %s must not be empty", ptr)
+		}
+		out := make([]string, 0, len(v))
+		for _, elem := range v {
+			s, ok := elem.(string)
+			if !ok || !isValidJSONType(s) {
+				return nil, fmt.Errorf("invalid type entry %v at %s", elem, ptr)
+			}
+			out = append(out, s)
+		}
+		return out, nil
+	default:
+		return nil, fmt.Errorf("type at %s must be a string or array of strings", ptr)
+	}
+}
+
+func isValidJSONType(t string) bool {
+	switch t {
+	case "object", "array", "string", "number", "integer", "boolean", "null":
+		return true
+	default:
+		return false
+	}
+}
+
+// parseCountBound parses a non-negative integer JSON Schema count bound
+// (minLength, maxLength, minItems, maxItems, minProperties, maxProperties),
+// rejecting negative or non-integral values and saturating positive integers
+// exceeding math.MaxInt to math.MaxInt.
+func parseCountBound(v any, keyword, ptr string) (int, error) {
+	r, ok := toRat(v)
+	if !ok || !r.IsInt() || r.Sign() < 0 {
+		return 0, fmt.Errorf("%s at %s must be a non-negative integer", keyword, ptr)
+	}
+	maxInt := big.NewInt(int64(math.MaxInt))
+	num := r.Num()
+	if num.Cmp(maxInt) > 0 {
+		return math.MaxInt, nil
+	}
+	return int(num.Int64()), nil
+}
+
+func joinPointer(base string, segs ...string) string {
+	var b strings.Builder
+	b.WriteString(base)
+	for _, s := range segs {
+		b.WriteByte('/')
+		s = strings.ReplaceAll(s, "~", "~0")
+		s = strings.ReplaceAll(s, "/", "~1")
+		b.WriteString(s)
+	}
+	return b.String()
 }
 
 // Validate validates a decoded JSON value against the compiled schema.
 // A nil CompiledSchema accepts any value.
 func (cs *CompiledSchema) Validate(v any) error {
-	if cs == nil || cs.schema == nil {
+	if cs == nil || cs.root == nil {
 		return nil
 	}
-	return cs.schema.Validate(v)
+	causes := cs.root.validate(v, nil)
+	if len(causes) == 0 {
+		return nil
+	}
+	if len(causes) == 1 {
+		return causes[0]
+	}
+	return &ValidationError{
+		SchemaLocation: cs.root.ptr,
+		Causes:         causes,
+	}
+}
+
+func (n *schemaNode) validate(v any, loc []string) []*ValidationError {
+	if n == nil {
+		return nil
+	}
+	if n.boolSchema != nil {
+		if !*n.boolSchema {
+			return []*ValidationError{{
+				InstanceLocation: cloneLoc(loc),
+				SchemaLocation:   n.ptr,
+				Kind:             kindFalseSchema{},
+			}}
+		}
+		return nil
+	}
+
+	var errs []*ValidationError
+
+	if n.ref != nil {
+		errs = append(errs, n.ref.validate(v, loc)...)
+	}
+
+	if len(n.types) > 0 {
+		gotType := jsonTypeOf(v)
+		if !matchesAnyType(v, gotType, n.types) {
+			errs = append(errs, &ValidationError{
+				InstanceLocation: cloneLoc(loc),
+				SchemaLocation:   n.ptr,
+				Kind:             kindType{Got: gotType, Want: n.types},
+			})
+		}
+	}
+
+	if n.hasConst {
+		if !jsonEqual(v, n.constVal) {
+			errs = append(errs, &ValidationError{
+				InstanceLocation: cloneLoc(loc),
+				SchemaLocation:   n.ptr,
+				Kind:             kindConst{Want: n.constVal},
+			})
+		}
+	}
+
+	if n.hasEnum {
+		matched := false
+		for _, ev := range n.enumVals {
+			if jsonEqual(v, ev) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			errs = append(errs, &ValidationError{
+				InstanceLocation: cloneLoc(loc),
+				SchemaLocation:   n.ptr,
+				Kind:             kindEnum{Got: v, Want: n.enumVals},
+			})
+		}
+	}
+
+	// Type-specific keywords
+	switch tv := v.(type) {
+	case map[string]any:
+		errs = append(errs, n.validateObject(tv, loc)...)
+	case []any:
+		errs = append(errs, n.validateArray(tv, loc)...)
+	case string:
+		errs = append(errs, n.validateString(tv, loc)...)
+	default:
+		if r, ok := toRat(v); ok {
+			errs = append(errs, n.validateNumber(r, loc)...)
+		}
+	}
+
+	// Combinators
+	for _, sub := range n.allOf {
+		errs = append(errs, sub.validate(v, loc)...)
+	}
+
+	if len(n.anyOf) > 0 {
+		matched := false
+		for _, sub := range n.anyOf {
+			if len(sub.validate(v, loc)) == 0 {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			errs = append(errs, &ValidationError{
+				InstanceLocation: cloneLoc(loc),
+				SchemaLocation:   n.ptr,
+				Kind:             kindGeneric{Message: "anyOf failed"},
+			})
+		}
+	}
+
+	if len(n.oneOf) > 0 {
+		matches := 0
+		for _, sub := range n.oneOf {
+			if len(sub.validate(v, loc)) == 0 {
+				matches++
+			}
+		}
+		if matches != 1 {
+			msg := "oneOf failed, none matched"
+			if matches > 1 {
+				msg = fmt.Sprintf("oneOf failed, %d matched", matches)
+			}
+			errs = append(errs, &ValidationError{
+				InstanceLocation: cloneLoc(loc),
+				SchemaLocation:   n.ptr,
+				Kind:             kindGeneric{Message: msg},
+			})
+		}
+	}
+
+	if n.not != nil {
+		if len(n.not.validate(v, loc)) == 0 {
+			errs = append(errs, &ValidationError{
+				InstanceLocation: cloneLoc(loc),
+				SchemaLocation:   n.ptr,
+				Kind:             kindGeneric{Message: "not failed"},
+			})
+		}
+	}
+
+	if n.ifS != nil {
+		if len(n.ifS.validate(v, loc)) == 0 {
+			if n.thenS != nil {
+				errs = append(errs, n.thenS.validate(v, loc)...)
+			}
+		} else {
+			if n.elseS != nil {
+				errs = append(errs, n.elseS.validate(v, loc)...)
+			}
+		}
+	}
+
+	return errs
+}
+
+func (n *schemaNode) validateObject(obj map[string]any, loc []string) []*ValidationError {
+	var errs []*ValidationError
+
+	if n.hasMinProperties && len(obj) < n.minProperties {
+		errs = append(errs, &ValidationError{
+			InstanceLocation: cloneLoc(loc),
+			SchemaLocation:   n.ptr,
+			Kind:             kindMinProperties{Want: n.minProperties, Got: len(obj)},
+		})
+	}
+	if n.hasMaxProperties && len(obj) > n.maxProperties {
+		errs = append(errs, &ValidationError{
+			InstanceLocation: cloneLoc(loc),
+			SchemaLocation:   n.ptr,
+			Kind:             kindMaxProperties{Want: n.maxProperties, Got: len(obj)},
+		})
+	}
+
+	if len(n.required) > 0 {
+		var missing []string
+		for _, req := range n.required {
+			if _, ok := obj[req]; !ok {
+				missing = append(missing, req)
+			}
+		}
+		if len(missing) > 0 {
+			errs = append(errs, &ValidationError{
+				InstanceLocation: cloneLoc(loc),
+				SchemaLocation:   n.ptr,
+				Kind:             kindRequired{Missing: missing},
+			})
+		}
+	}
+
+	// Validate declared properties in deterministic sorted order.
+	for _, k := range n.propKeys {
+		val, ok := obj[k]
+		if !ok {
+			continue
+		}
+		childLoc := appendLoc(loc, k)
+		errs = append(errs, n.properties[k].validate(val, childLoc)...)
+	}
+
+	// Check patternProperties and additionalProperties in deterministic sorted key order.
+	if len(n.patternProperties) > 0 || n.hasAdditionalProps {
+		objKeys := make([]string, 0, len(obj))
+		for k := range obj {
+			objKeys = append(objKeys, k)
+		}
+		sort.Strings(objKeys)
+
+		var extraKeys []string
+		for _, k := range objKeys {
+			val := obj[k]
+			matched := false
+			if n.properties != nil {
+				if _, ok := n.properties[k]; ok {
+					matched = true
+				}
+			}
+			for _, pp := range n.patternProperties {
+				if pp.re.MatchString(k) {
+					matched = true
+					childLoc := appendLoc(loc, k)
+					errs = append(errs, pp.schema.validate(val, childLoc)...)
+				}
+			}
+			if !matched && n.hasAdditionalProps {
+				if n.additionalPropsBool != nil {
+					if !*n.additionalPropsBool {
+						extraKeys = append(extraKeys, k)
+					}
+				} else if n.additionalPropsNode != nil {
+					childLoc := appendLoc(loc, k)
+					errs = append(errs, n.additionalPropsNode.validate(val, childLoc)...)
+				}
+			}
+		}
+		if len(extraKeys) > 0 {
+			errs = append(errs, &ValidationError{
+				InstanceLocation: cloneLoc(loc),
+				SchemaLocation:   n.ptr,
+				Kind:             kindAdditionalProperties{Properties: extraKeys},
+			})
+		}
+	}
+
+	return errs
+}
+
+func (n *schemaNode) validateArray(arr []any, loc []string) []*ValidationError {
+	var errs []*ValidationError
+
+	if n.hasMinItems && len(arr) < n.minItems {
+		errs = append(errs, &ValidationError{
+			InstanceLocation: cloneLoc(loc),
+			SchemaLocation:   n.ptr,
+			Kind:             kindMinItems{Want: n.minItems, Got: len(arr)},
+		})
+	}
+	if n.hasMaxItems && len(arr) > n.maxItems {
+		errs = append(errs, &ValidationError{
+			InstanceLocation: cloneLoc(loc),
+			SchemaLocation:   n.ptr,
+			Kind:             kindMaxItems{Want: n.maxItems, Got: len(arr)},
+		})
+	}
+
+	for i, elem := range arr {
+		var sub *schemaNode
+		if i < len(n.prefixItems) {
+			sub = n.prefixItems[i]
+		} else if n.items != nil {
+			sub = n.items
+		}
+		if sub != nil {
+			childLoc := appendLoc(loc, strconv.Itoa(i))
+			errs = append(errs, sub.validate(elem, childLoc)...)
+		}
+	}
+
+	if n.uniqueItems && len(arr) > 1 {
+	outer:
+		for i := 0; i < len(arr); i++ {
+			for j := i + 1; j < len(arr); j++ {
+				if jsonEqual(arr[i], arr[j]) {
+					errs = append(errs, &ValidationError{
+						InstanceLocation: cloneLoc(loc),
+						SchemaLocation:   n.ptr,
+						Kind:             kindUniqueItems{I: i, J: j},
+					})
+					break outer
+				}
+			}
+		}
+	}
+
+	return errs
+}
+
+func (n *schemaNode) validateString(s string, loc []string) []*ValidationError {
+	var errs []*ValidationError
+	if n.hasMinLength || n.hasMaxLength {
+		runeLen := utf8.RuneCountInString(s)
+		if n.hasMinLength && runeLen < n.minLength {
+			errs = append(errs, &ValidationError{
+				InstanceLocation: cloneLoc(loc),
+				SchemaLocation:   n.ptr,
+				Kind:             kindMinLength{Want: n.minLength, Got: runeLen},
+			})
+		}
+		if n.hasMaxLength && runeLen > n.maxLength {
+			errs = append(errs, &ValidationError{
+				InstanceLocation: cloneLoc(loc),
+				SchemaLocation:   n.ptr,
+				Kind:             kindMaxLength{Want: n.maxLength, Got: runeLen},
+			})
+		}
+	}
+	if n.patternRe != nil && !n.patternRe.MatchString(s) {
+		errs = append(errs, &ValidationError{
+			InstanceLocation: cloneLoc(loc),
+			SchemaLocation:   n.ptr,
+			Kind:             kindPattern{Want: n.patternRaw},
+		})
+	}
+	return errs
+}
+
+func (n *schemaNode) validateNumber(r *big.Rat, loc []string) []*ValidationError {
+	var errs []*ValidationError
+	if n.minimum != nil && r.Cmp(n.minimum) < 0 {
+		errs = append(errs, &ValidationError{
+			InstanceLocation: cloneLoc(loc),
+			SchemaLocation:   n.ptr,
+			Kind:             kindMinimum{Want: n.minimum, Got: r},
+		})
+	}
+	if n.maximum != nil && r.Cmp(n.maximum) > 0 {
+		errs = append(errs, &ValidationError{
+			InstanceLocation: cloneLoc(loc),
+			SchemaLocation:   n.ptr,
+			Kind:             kindMaximum{Want: n.maximum, Got: r},
+		})
+	}
+	if n.exclusiveMinimum != nil && r.Cmp(n.exclusiveMinimum) <= 0 {
+		errs = append(errs, &ValidationError{
+			InstanceLocation: cloneLoc(loc),
+			SchemaLocation:   n.ptr,
+			Kind:             kindExclusiveMinimum{Want: n.exclusiveMinimum, Got: r},
+		})
+	}
+	if n.exclusiveMaximum != nil && r.Cmp(n.exclusiveMaximum) >= 0 {
+		errs = append(errs, &ValidationError{
+			InstanceLocation: cloneLoc(loc),
+			SchemaLocation:   n.ptr,
+			Kind:             kindExclusiveMaximum{Want: n.exclusiveMaximum, Got: r},
+		})
+	}
+	if n.multipleOf != nil {
+		quot := new(big.Rat).Quo(r, n.multipleOf)
+		if !quot.IsInt() {
+			errs = append(errs, &ValidationError{
+				InstanceLocation: cloneLoc(loc),
+				SchemaLocation:   n.ptr,
+				Kind:             kindMultipleOf{Want: n.multipleOf, Got: r},
+			})
+		}
+	}
+	return errs
+}
+
+func cloneLoc(loc []string) []string {
+	if len(loc) == 0 {
+		return nil
+	}
+	out := make([]string, len(loc))
+	copy(out, loc)
+	return out
+}
+
+func appendLoc(loc []string, seg string) []string {
+	out := make([]string, len(loc)+1)
+	copy(out, loc)
+	out[len(loc)] = seg
+	return out
+}
+
+func toRat(v any) (*big.Rat, bool) {
+	switch n := v.(type) {
+	case json.Number:
+		s := string(n)
+		if !safeDecimalExponent(s) {
+			return nil, false
+		}
+		r, ok := new(big.Rat).SetString(s)
+		return r, ok
+	case float64:
+		if math.IsNaN(n) || math.IsInf(n, 0) {
+			return nil, false
+		}
+		r, ok := new(big.Rat).SetString(strconv.FormatFloat(n, 'g', -1, 64))
+		return r, ok
+	case float32:
+		f := float64(n)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return nil, false
+		}
+		r, ok := new(big.Rat).SetString(strconv.FormatFloat(f, 'g', -1, 32))
+		return r, ok
+	case int:
+		return big.NewRat(int64(n), 1), true
+	case int64:
+		return big.NewRat(n, 1), true
+	case int32:
+		return big.NewRat(int64(n), 1), true
+	case int16:
+		return big.NewRat(int64(n), 1), true
+	case int8:
+		return big.NewRat(int64(n), 1), true
+	case uint:
+		return new(big.Rat).SetInt(new(big.Int).SetUint64(uint64(n))), true
+	case uint64:
+		return new(big.Rat).SetInt(new(big.Int).SetUint64(n)), true
+	case uint32:
+		return big.NewRat(int64(n), 1), true
+	case uint16:
+		return big.NewRat(int64(n), 1), true
+	case uint8:
+		return big.NewRat(int64(n), 1), true
+	default:
+		return nil, false
+	}
+}
+
+// safeDecimalExponent prevents excessive memory allocation when parsing
+// untrusted scientific-notation JSON numbers with huge exponents.
+func safeDecimalExponent(s string) bool {
+	idx := strings.IndexAny(s, "eE")
+	if idx < 0 {
+		return len(s) <= 4096
+	}
+	expStr := s[idx+1:]
+	exp, err := strconv.Atoi(expStr)
+	if err != nil {
+		return false
+	}
+	return exp >= -10000 && exp <= 10000
+}
+
+func jsonTypeOf(v any) string {
+	switch v.(type) {
+	case nil:
+		return "null"
+	case bool:
+		return "boolean"
+	case string:
+		return "string"
+	case map[string]any:
+		return "object"
+	case []any:
+		return "array"
+	default:
+		if _, ok := toRat(v); ok {
+			return "number"
+		}
+		return fmt.Sprintf("%T", v)
+	}
+}
+
+func matchesAnyType(v any, got string, wants []string) bool {
+	for _, w := range wants {
+		if got == w {
+			return true
+		}
+		if w == "integer" && got == "number" {
+			if r, ok := toRat(v); ok && r.IsInt() {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func jsonEqual(a, b any) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	if ra, oka := toRat(a); oka {
+		rb, okb := toRat(b)
+		return okb && ra.Cmp(rb) == 0
+	}
+	switch va := a.(type) {
+	case bool:
+		vb, ok := b.(bool)
+		return ok && va == vb
+	case string:
+		vb, ok := b.(string)
+		return ok && va == vb
+	case []any:
+		vb, ok := b.([]any)
+		if !ok || len(va) != len(vb) {
+			return false
+		}
+		for i := range va {
+			if !jsonEqual(va[i], vb[i]) {
+				return false
+			}
+		}
+		return true
+	case map[string]any:
+		vb, ok := b.(map[string]any)
+		if !ok || len(va) != len(vb) {
+			return false
+		}
+		for k, valA := range va {
+			valB, exists := vb[k]
+			if !exists || !jsonEqual(valA, valB) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
 }
 
 // DecodeStrictArguments parses tool call arguments, treating empty/whitespace
@@ -206,9 +1374,9 @@ func readStrictValue(dec *json.Decoder, path string) (any, error) {
 	}
 }
 
-// FormatValidationError converts a jsonschema ValidationError tree into a
-// concise, single-paragraph error message naming field paths, violations,
-// and allowed keys.
+// FormatValidationError converts a ValidationError tree into a concise,
+// single-paragraph error message naming field paths, violations, and allowed
+// keys.
 func FormatValidationError(toolName string, cs *CompiledSchema, err error) string {
 	return fmt.Sprintf("invalid arguments for %s: %s. No action was taken.", toolName, FormatValidationReasons(cs, err))
 }
@@ -216,14 +1384,14 @@ func FormatValidationError(toolName string, cs *CompiledSchema, err error) strin
 // FormatValidationReasons formats up to maxValidationReasons unique leaf
 // validation reasons joined by "; " (with a "(+N more)" suffix when truncated).
 func FormatValidationReasons(cs *CompiledSchema, err error) string {
-	var ve *jsonschema.ValidationError
+	var ve *ValidationError
 	if !errors.As(err, &ve) {
 		return singleLine(err.Error())
 	}
-	var leaves []*jsonschema.ValidationError
+	var leaves []*ValidationError
 	collectLeaves(ve, &leaves)
 	if len(leaves) == 0 {
-		leaves = []*jsonschema.ValidationError{ve}
+		leaves = []*ValidationError{ve}
 	}
 
 	seen := make(map[string]bool, len(leaves))
@@ -251,7 +1419,7 @@ func FormatValidationReasons(cs *CompiledSchema, err error) string {
 	return body
 }
 
-func collectLeaves(ve *jsonschema.ValidationError, out *[]*jsonschema.ValidationError) {
+func collectLeaves(ve *ValidationError, out *[]*ValidationError) {
 	if ve == nil {
 		return
 	}
@@ -264,13 +1432,13 @@ func collectLeaves(ve *jsonschema.ValidationError, out *[]*jsonschema.Validation
 	}
 }
 
-// FormatLeaf formats a single leaf jsonschema.ValidationError into a concise
-// human- and model-readable reason, including sorted allowed keys and
-// JSON-formatted allowed enum values.
-func FormatLeaf(ve *jsonschema.ValidationError, cs *CompiledSchema) string {
+// FormatLeaf formats a single leaf ValidationError into a concise human- and
+// model-readable reason, including sorted allowed keys and JSON-formatted
+// allowed enum values.
+func FormatLeaf(ve *ValidationError, cs *CompiledSchema) string {
 	path := formatInstancePath(ve.InstanceLocation)
-	switch k := ve.ErrorKind.(type) {
-	case *kind.Required:
+	switch k := ve.Kind.(type) {
+	case kindRequired:
 		missing := slicesCloneSorted(k.Missing)
 		quoted := quoteStrings(missing)
 		noun := "field"
@@ -281,14 +1449,14 @@ func FormatLeaf(ve *jsonschema.ValidationError, cs *CompiledSchema) string {
 			return fmt.Sprintf("missing required %s %s", noun, strings.Join(quoted, ", "))
 		}
 		return fmt.Sprintf("%s: missing required %s %s", path, noun, strings.Join(quoted, ", "))
-	case *kind.AdditionalProperties:
+	case kindAdditionalProperties:
 		extra := slicesCloneSorted(k.Properties)
 		quoted := quoteStrings(extra)
 		noun := "field"
 		if len(quoted) > 1 {
 			noun = "fields"
 		}
-		allowed := AllowedKeysAt(cs, ve.SchemaURL)
+		allowed := AllowedKeysAt(cs, ve.SchemaLocation)
 		suffix := ""
 		if len(allowed) > 0 {
 			suffix = fmt.Sprintf(" (allowed: %s)", strings.Join(allowed, ", "))
@@ -299,54 +1467,64 @@ func FormatLeaf(ve *jsonschema.ValidationError, cs *CompiledSchema) string {
 			return fmt.Sprintf("unknown %s %s%s", noun, strings.Join(quoted, ", "), suffix)
 		}
 		return fmt.Sprintf("%s: unknown %s %s%s", path, noun, strings.Join(quoted, ", "), suffix)
-	case *kind.Type:
+	case kindType:
 		want := strings.Join(k.Want, " or ")
 		if path == "" {
 			return fmt.Sprintf("expected %s, got %s", want, k.Got)
 		}
 		return fmt.Sprintf("field %q must be %s, got %s", path, want, k.Got)
-	case *kind.Enum:
+	case kindEnum:
 		vals := make([]string, 0, len(k.Want))
 		for _, v := range k.Want {
-			b, err := json.Marshal(v)
-			if err == nil {
-				vals = append(vals, string(b))
-			} else {
-				vals = append(vals, fmt.Sprint(v))
-			}
+			vals = append(vals, formatJSONValue(v))
 		}
-		gotStr := fmt.Sprint(k.Got)
-		if b, err := json.Marshal(k.Got); err == nil {
-			gotStr = string(b)
-		}
+		gotStr := formatJSONValue(k.Got)
 		if path == "" {
 			return fmt.Sprintf("must be one of %s, got %s", strings.Join(vals, ", "), gotStr)
 		}
 		return fmt.Sprintf("field %q must be one of %s, got %s", path, strings.Join(vals, ", "), gotStr)
-	case *kind.Minimum:
+	case kindConst:
+		return formatFieldConstraint(path, fmt.Sprintf("value must be %s", formatJSONValue(k.Want)))
+	case kindMinimum:
 		return formatFieldConstraint(path, fmt.Sprintf("must be >= %s, got %s", formatRat(k.Want), formatRat(k.Got)))
-	case *kind.Maximum:
+	case kindMaximum:
 		return formatFieldConstraint(path, fmt.Sprintf("must be <= %s, got %s", formatRat(k.Want), formatRat(k.Got)))
-	case *kind.ExclusiveMinimum:
+	case kindExclusiveMinimum:
 		return formatFieldConstraint(path, fmt.Sprintf("must be > %s, got %s", formatRat(k.Want), formatRat(k.Got)))
-	case *kind.ExclusiveMaximum:
+	case kindExclusiveMaximum:
 		return formatFieldConstraint(path, fmt.Sprintf("must be < %s, got %s", formatRat(k.Want), formatRat(k.Got)))
-	case *kind.MinItems:
+	case kindMultipleOf:
+		return formatFieldConstraint(path, fmt.Sprintf("must be a multiple of %s, got %s", formatRat(k.Want), formatRat(k.Got)))
+	case kindMinItems:
 		return formatFieldConstraint(path, fmt.Sprintf("must have at least %d item(s), got %d", k.Want, k.Got))
-	case *kind.MaxItems:
+	case kindMaxItems:
 		return formatFieldConstraint(path, fmt.Sprintf("must have at most %d item(s), got %d", k.Want, k.Got))
-	case *kind.MinLength:
+	case kindUniqueItems:
+		return formatFieldConstraint(path, fmt.Sprintf("items at %d and %d are equal", k.I, k.J))
+	case kindMinLength:
 		return formatFieldConstraint(path, fmt.Sprintf("must be at least %d character(s), got %d", k.Want, k.Got))
-	case *kind.MaxLength:
+	case kindMaxLength:
 		return formatFieldConstraint(path, fmt.Sprintf("must be at most %d character(s), got %d", k.Want, k.Got))
-	case *kind.Pattern:
+	case kindPattern:
 		return formatFieldConstraint(path, fmt.Sprintf("must match pattern %q", k.Want))
+	case kindMinProperties:
+		return formatFieldConstraint(path, fmt.Sprintf("minProperties: got %d, want %d", k.Got, k.Want))
+	case kindMaxProperties:
+		return formatFieldConstraint(path, fmt.Sprintf("maxProperties: got %d, want %d", k.Got, k.Want))
+	case kindFalseSchema:
+		return formatFieldConstraint(path, "false schema")
+	case kindGeneric:
+		return formatFieldConstraint(path, k.Message)
 	default:
-		if ve.ErrorKind == nil {
-			return formatFieldConstraint(path, "invalid value")
-		}
-		return formatFieldConstraint(path, ve.ErrorKind.LocalizedString(defaultPrinter))
+		return formatFieldConstraint(path, "invalid value")
 	}
+}
+
+func formatJSONValue(v any) string {
+	if b, err := json.Marshal(v); err == nil {
+		return string(b)
+	}
+	return fmt.Sprint(v)
 }
 
 func formatFieldConstraint(path, detail string) string {

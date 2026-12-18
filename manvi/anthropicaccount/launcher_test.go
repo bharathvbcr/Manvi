@@ -622,11 +622,9 @@ func TestNonAnthropicAllowlistCoversCatalogue(t *testing.T) {
 		if req.Provider == "anthropic" || req.Provider == credentials.AnthropicFallback {
 			continue
 		}
-		for _, list := range [][]string{req.EnvVars, req.Related} {
-			for _, name := range list {
-				if !have[name] {
-					t.Errorf("NonAnthropicProviderEnvAllowlist lacks %s (provider %s)", name, req.Provider)
-				}
+		for _, name := range req.AllEnvVars() {
+			if !have[name] {
+				t.Errorf("NonAnthropicProviderEnvAllowlist lacks %s (provider %s)", name, req.Provider)
 			}
 		}
 	}

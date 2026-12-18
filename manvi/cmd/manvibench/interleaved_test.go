@@ -303,6 +303,7 @@ func TestUnavailableHarnessesSkippedAndRecorded(t *testing.T) {
 		AllowNetworkClone: true,
 		ResultsDir:        filepath.Join(tmp, "results"),
 		WorkDir:           filepath.Join(tmp, "work"),
+		Provider:          "anthropic",
 		Model:             "test-model",
 		ConfigName:        "h2h",
 		Tag:               "skip-unavail",
@@ -588,9 +589,9 @@ echo "fixed calc.py"
 	}
 	reportText := string(reportBytes)
 	for _, want := range []string{
-		"| Harness | Status | Passed | Pass Rate | 95% Bootstrap CI | Min-of-N (s) | Wall Min / Med / Max (s) | IQR (s) | Tool Errors | Cost ($) |",
-		"| manvi | ok | 3/3 | 100.0% |",
-		"| pi | ok | 3/3 | 100.0% |",
+		"| Harness | Status | Passed | Starved | Pass Rate | 95% Bootstrap CI | Min-of-N (s) | Wall Min / Med / Max (s) | IQR (s) | Tool Errors | Cost ($) |",
+		"| manvi | ok | 3/3 | 0 | 100.0% |",
+		"| pi | ok | 3/3 | 0 | 100.0% |",
 		"## Paired Deltas vs manvi",
 		"## Statistical Noise Floor",
 		"## Unavailable Harnesses",

@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -48,6 +49,10 @@ type procSpec struct {
 	// timeout bounds the call on top of whatever deadline ctx carries. Zero
 	// leaves the bound to ctx, which must then have a deadline.
 	timeout time.Duration
+	// gracefulStop, when positive, sends SIGTERM to the child's process group
+	// on cancellation or timeout and waits up to gracefulStop for a clean exit
+	// before escalating to SIGKILL. Zero preserves immediate group SIGKILL.
+	gracefulStop time.Duration
 	// stdoutLimit and stderrLimit cap each capture; zero keeps none of that
 	// stream. combined sends stderr into the stdout capture, under
 	// stdoutLimit, in the order the child wrote it.
@@ -135,6 +140,23 @@ func runProc(ctx context.Context, spec procSpec) procResult {
 	// the shell tool itself.
 	cmd := exec.CommandContext(ctx, spec.argv[0], spec.argv[1:]...)
 	proc.ConfigureGroup(cmd)
+	if spec.gracefulStop > 0 {
+		prevCancel := cmd.Cancel
+		grace := spec.gracefulStop
+		cmd.Cancel = func() error {
+			if cmd.Process == nil {
+				return nil
+			}
+			if runtime.GOOS == "windows" {
+				if prevCancel != nil {
+					return prevCancel()
+				}
+				return cmd.Process.Kill()
+			}
+			proc.KillGroupWithEscalation(cmd.Process.Pid, grace)
+			return nil
+		}
+	}
 	cmd.WaitDelay = procWaitDelay
 	cmd.Dir = spec.dir
 	cmd.Env = spec.env
@@ -157,7 +179,7 @@ func runProc(ctx context.Context, spec procSpec) procResult {
 	hooks := childgroup.From(ctx)
 
 	var exitCode int
-	runErr, timedOut := proc.RunBounded(ctx, func() error {
+	runFn := func() error {
 		err := cmd.Start()
 		if err == nil {
 			pgid := 0
@@ -184,7 +206,26 @@ func runProc(ctx context.Context, spec procSpec) procResult {
 			exitCode = cmd.ProcessState.ExitCode()
 		}
 		return err
-	})
+	}
+	var (
+		runErr   error
+		timedOut bool
+	)
+	if spec.gracefulStop > 0 {
+		done := make(chan error, 1)
+		go func() { done <- runFn() }()
+		select {
+		case runErr = <-done:
+		case <-ctx.Done():
+			timedOut = true
+			select {
+			case <-done:
+			case <-time.After(spec.gracefulStop + time.Second):
+			}
+		}
+	} else {
+		runErr, timedOut = proc.RunBounded(ctx, runFn)
+	}
 
 	res := procResult{}
 	res.stdout, res.stdoutNote, res.stdoutDropped = stdout.snapshot()

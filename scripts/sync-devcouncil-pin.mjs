@@ -19,7 +19,8 @@ import { fileURLToPath } from "node:url";
 
 const DEFAULT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const DEVCOUNCIL_REPO = "https://github.com/bharathvbcr/DevCouncil";
-const TAG_RE = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+const TAG_RE = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?$/;
+const STABLE_TAG_RE = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 const SHA40_RE = /^[0-9a-f]{40}$/;
 const SHA64_RE = /^[0-9a-f]{64}$/;
 export const REQUIRED_ANALYSIS_BINARIES = Object.freeze([
@@ -95,7 +96,11 @@ export function validateCompatManifest(manifest, expectedTag) {
       throw new Error(`manifest companion_binaries is missing required binary: ${bin}`);
     }
   }
-  if (!Array.isArray(manifest.installers) || !manifest.installers.some((i) => i?.name === "devmap-cli-installer.sh")) {
+  const isStableRelease = STABLE_TAG_RE.test(manifest.tag);
+  if (!Array.isArray(manifest.installers)) {
+    throw new Error("manifest is missing installers array");
+  }
+  if (isStableRelease && !manifest.installers.some((i) => i?.name === "devmap-cli-installer.sh")) {
     throw new Error("manifest does not list devmap-cli-installer.sh");
   }
   for (const inst of manifest.installers) {
@@ -103,7 +108,7 @@ export function validateCompatManifest(manifest, expectedTag) {
       throw new Error(`malformed installer entry in manifest: ${JSON.stringify(inst)}`);
     }
   }
-  if (!Array.isArray(manifest.archives) || manifest.archives.length === 0) {
+  if (!Array.isArray(manifest.archives) || (isStableRelease && manifest.archives.length === 0)) {
     throw new Error("manifest lists no archives");
   }
   for (const arch of manifest.archives) {

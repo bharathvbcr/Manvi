@@ -63,6 +63,7 @@ type blastSym struct {
 type blastFixture struct {
 	root, since, head string
 	seeds, impacted   []blastSym
+	impactConfidence  map[string]float64
 	tests             []string
 	complete          bool
 	unattributed      int
@@ -70,16 +71,25 @@ type blastFixture struct {
 
 func (b blastFixture) json(t *testing.T) string {
 	t.Helper()
-	sym := func(s blastSym) map[string]any {
-		return map[string]any{"file_path": s.path, "qualified_name": s.path + "::" + s.name, "distance": s.distance}
+	sym := func(s blastSym, includeConfidence bool) map[string]any {
+		qn := s.path + "::" + s.name
+		m := map[string]any{"file_path": s.path, "qualified_name": qn, "distance": s.distance}
+		if includeConfidence {
+			conf := 0.95
+			if c, ok := b.impactConfidence[qn]; ok {
+				conf = c
+			}
+			m["confidence"] = conf
+		}
+		return m
 	}
 	seeds := []map[string]any{}
 	for _, s := range b.seeds {
-		seeds = append(seeds, sym(s))
+		seeds = append(seeds, sym(s, false))
 	}
 	impacted := []map[string]any{}
 	for _, s := range b.impacted {
-		impacted = append(impacted, sym(s))
+		impacted = append(impacted, sym(s, true))
 	}
 	tests := []map[string]any{}
 	for i, p := range b.tests {
@@ -393,7 +403,7 @@ func TestPRReviewDevMapImpactFromARealCaptureCarriesItsDepth(t *testing.T) {
 	dm := &fakeBlastDevmap{data: string(raw)}
 	mod := &PRReviewModule{Deps: PRReviewDeps{Devmap: func(string) DevmapClient { return dm }}}
 	root := "/work/DevCouncil"
-	view := mod.devmapImpactRunner(root, "bb6632834d46635f76b333bf6b680f57f344f589")(context.Background(), "e5eff6852c3df8e243bd74e851554dadcde5d03f")
+	view := mod.devmapImpactRunner(root, "bb6632834d46635f76b333bf6b680f57f344f589", false)(context.Background(), "e5eff6852c3df8e243bd74e851554dadcde5d03f")
 
 	if len(dm.queries) != 1 || dm.queries[0].Depth != prImpactBlastDepth {
 		t.Fatalf("blast queries = %+v, want depth %d", dm.queries, prImpactBlastDepth)

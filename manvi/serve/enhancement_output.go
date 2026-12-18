@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/bharathvbcr/Manvi/manvi/llm"
@@ -39,12 +40,12 @@ const enhancementConstraintCap = 300
 // Generation and validation use the same extraction rule. The model does not
 // have to guess whether a constraint protects one sentence or the entire line.
 func preservationForText(original string) (enhancementPreservation, error) {
-	rules := enhancementPreservation{Literals: protectedEnhancementText.FindAllString(original, 513)}
+	rules := enhancementPreservation{Literals: protectedEnhancementText().FindAllString(original, 513)}
 	if len(rules.Literals) > 512 {
 		return rules, errors.New("task has too many protected literals for automatic enhancement")
 	}
 	for _, sentence := range enhancementSentences(original) {
-		if !constrainedEnhancementText.MatchString(sentence) {
+		if !constrainedEnhancementText().MatchString(sentence) {
 			continue
 		}
 		if len(rules.ConstraintLines) == 512 {
@@ -102,7 +103,7 @@ func literalsForField(field string, literals []string) []string {
 	}
 	kept := make([]string, 0, len(literals))
 	for _, literal := range literals {
-		if enhancementURLLiteral.MatchString(literal) || enhancementPathLiteral.MatchString(literal) {
+		if enhancementURLLiteral().MatchString(literal) || enhancementPathLiteral().MatchString(literal) {
 			continue
 		}
 		kept = append(kept, literal)
@@ -512,10 +513,18 @@ func enhancementObject(raw []byte, maxBytes int, allowed ...string) (map[string]
 // everyday prose like and/or or 10/12 is not treated as a filesystem path.
 const enhancementPathPattern = `\b[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+){2,}\b|\b[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]*\.[A-Za-z0-9]+\b`
 
-var enhancementPathLiteral = regexp.MustCompile(`(?s)` + enhancementPathPattern)
-var enhancementURLLiteral = regexp.MustCompile(`(?s)https?://[^\s<>()]+`)
-var protectedEnhancementText = regexp.MustCompile(`(?s)` + "```.*?```|`[^`]+`|\"[^\"\\n]+\"|https?://[^\\s<>()]+|\\b[A-Z]+[A-Z0-9_]*[0-9][A-Z0-9_]*\\b|#[0-9]+\\b|" + enhancementPathPattern)
-var constrainedEnhancementText = regexp.MustCompile(`(?i)\b(must|never|only|do not|don't|without)\b`)
+var enhancementPathLiteral = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`(?s)` + enhancementPathPattern)
+})
+var enhancementURLLiteral = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`(?s)https?://[^\s<>()]+`)
+})
+var protectedEnhancementText = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`(?s)` + "```.*?```|`[^`]+`|\"[^\"\\n]+\"|https?://[^\\s<>()]+|\\b[A-Z]+[A-Z0-9_]*[0-9][A-Z0-9_]*\\b|#[0-9]+\\b|" + enhancementPathPattern)
+})
+var constrainedEnhancementText = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`(?i)\b(must|never|only|do not|don't|without)\b`)
+})
 
 func decodeEnhancement(raw []byte, record enhancementRecord) (enhancementProposal, error) {
 	result := enhancementProposal{}

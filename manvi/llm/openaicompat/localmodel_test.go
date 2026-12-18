@@ -753,3 +753,238 @@ func TestSynthesizedCallIDsAreUniqueAcrossResponses(t *testing.T) {
 		t.Fatalf("10 recovered calls produced %d distinct ids: %v", len(fallback), fallback)
 	}
 }
+
+func TestFencedJSONToolCallWithEmbeddedTripleBackticks(t *testing.T) {
+	offered := []llm.ToolSchema{{Name: "write_file"}}
+	wantContent := "Example:\n```go\nfmt.Println(\"hi \\\\ there\")\n```\nDone."
+	argsJSON, err := json.Marshal(map[string]string{
+		"path":    "README.md",
+		"content": wantContent,
+	})
+	if err != nil {
+		t.Fatalf("marshal args: %v", err)
+	}
+	callJSON := `{"name":"write_file","arguments":` + string(argsJSON) + `}`
+
+	cases := []struct {
+		name    string
+		content string
+	}{
+		{
+			name:    "json fence tag",
+			content: "Writing docs.\n```json\n" + callJSON + "\n```",
+		},
+		{
+			name:    "bare fence",
+			content: "Writing docs.\n```\n" + callJSON + "\n```",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a := sseFallbackAdapter(t,
+				sseContentChunk(t, tc.content),
+				`data: {"choices":[{"finish_reason":"stop"}]}`,
+				`data: [DONE]`,
+			)
+			resp, _ := drain(t, a, llm.Request{Model: "m", Tools: offered})
+			if len(resp.Malformed) != 0 {
+				t.Fatalf("unexpected malformed calls: %+v", resp.Malformed)
+			}
+			calls := resp.Message.ToolCalls()
+			if len(calls) != 1 {
+				t.Fatalf("expected 1 call, got %d (text=%q)", len(calls), resp.Message.Text())
+			}
+			if calls[0].Name != "write_file" {
+				t.Errorf("Name = %q, want write_file", calls[0].Name)
+			}
+			if resp.StopReason != llm.StopToolUse {
+				t.Errorf("StopReason = %q, want %q", resp.StopReason, llm.StopToolUse)
+			}
+			if resp.Decoding.FallbackFormat != string(FallbackFencedJSON) {
+				t.Errorf("FallbackFormat = %q, want %q", resp.Decoding.FallbackFormat, FallbackFencedJSON)
+			}
+			if resp.Message.Text() != "Writing docs." {
+				t.Errorf("Message.Text() = %q, want %q", resp.Message.Text(), "Writing docs.")
+			}
+			var got struct {
+				Path    string `json:"path"`
+				Content string `json:"content"`
+			}
+			if err := json.Unmarshal(calls[0].Arguments, &got); err != nil {
+				t.Fatalf("unmarshal arguments: %v (%s)", err, calls[0].Arguments)
+			}
+			if got.Path != "README.md" || got.Content != wantContent {
+				t.Errorf("got = %+v, want path=README.md content=%q", got, wantContent)
+			}
+		})
+	}
+}
+
+func TestTaggedJSONToolCallWithEmbeddedClosingAndThinkTags(t *testing.T) {
+	offered := []llm.ToolSchema{{Name: "write_file"}}
+	wantContent := `quote \" </tool_call> and </think> and \\ trailing`
+	argsJSON, err := json.Marshal(map[string]string{
+		"path":    "notes.txt",
+		"content": wantContent,
+	})
+	if err != nil {
+		t.Fatalf("marshal args: %v", err)
+	}
+	raw := "Updating file.\n<tool_call>\n  {\"name\":\"write_file\",\"arguments\":" + string(argsJSON) + "}\n</tool_call><think>post-call thought</think>"
+
+	t.Run("RecoverFromText", func(t *testing.T) {
+		rec := RecoverFromText(raw, offered, false)
+		if len(rec.Malformed) != 0 {
+			t.Fatalf("unexpected malformed: %+v", rec.Malformed)
+		}
+		if len(rec.Calls) != 1 {
+			t.Fatalf("expected 1 call, got %d (text=%q)", len(rec.Calls), rec.Text)
+		}
+		if rec.Reclassified {
+			t.Error("Reclassified = true, want false (embedded </think> must stay protected)")
+		}
+		if rec.Reasoning != "post-call thought" {
+			t.Errorf("Reasoning = %q, want %q", rec.Reasoning, "post-call thought")
+		}
+		if rec.Text != "Updating file." {
+			t.Errorf("Text = %q, want %q", rec.Text, "Updating file.")
+		}
+		var got struct {
+			Path    string `json:"path"`
+			Content string `json:"content"`
+		}
+		if err := json.Unmarshal([]byte(rec.Calls[0].Arguments), &got); err != nil {
+			t.Fatalf("unmarshal args: %v", err)
+		}
+		if got.Content != wantContent {
+			t.Errorf("content = %q, want %q", got.Content, wantContent)
+		}
+	})
+
+	t.Run("1-byte SSE chunk splits", func(t *testing.T) {
+		frames := make([]string, 0, len(raw)+2)
+		for i := 0; i < len(raw); i++ {
+			frames = append(frames, sseContentChunk(t, raw[i:i+1]))
+		}
+		frames = append(frames,
+			`data: {"choices":[{"finish_reason":"stop"}]}`,
+			`data: [DONE]`,
+		)
+		a := sseFallbackAdapter(t, frames...)
+		resp, _ := drain(t, a, llm.Request{Model: "m", Tools: offered})
+		if len(resp.Malformed) != 0 {
+			t.Fatalf("unexpected malformed: %+v", resp.Malformed)
+		}
+		calls := resp.Message.ToolCalls()
+		if len(calls) != 1 {
+			t.Fatalf("expected 1 call, got %d (text=%q)", len(calls), resp.Message.Text())
+		}
+		if resp.Decoding.ReasoningReclassified {
+			t.Error("ReasoningReclassified = true, want false")
+		}
+		if resp.Decoding.FallbackFormat != string(FallbackHermes) {
+			t.Errorf("FallbackFormat = %q, want %q", resp.Decoding.FallbackFormat, FallbackHermes)
+		}
+		if resp.Message.Text() != "Updating file." {
+			t.Errorf("Message.Text() = %q, want %q", resp.Message.Text(), "Updating file.")
+		}
+		if got := messageReasoning(resp.Message); got != "post-call thought" {
+			t.Errorf("reasoning = %q, want %q", got, "post-call thought")
+		}
+		var got struct {
+			Path    string `json:"path"`
+			Content string `json:"content"`
+		}
+		if err := json.Unmarshal(calls[0].Arguments, &got); err != nil {
+			t.Fatalf("unmarshal args: %v (%s)", err, calls[0].Arguments)
+		}
+		if got.Path != "notes.txt" || got.Content != wantContent {
+			t.Errorf("got = %+v, want path=notes.txt content=%q", got, wantContent)
+		}
+	})
+}
+
+func messageReasoning(msg llm.Message) string {
+	var sb strings.Builder
+	for _, b := range msg.Content {
+		if r, ok := b.(llm.ReasoningBlock); ok {
+			sb.WriteString(r.Text)
+		}
+	}
+	return sb.String()
+}
+
+func TestQwenXMLPayloadWithUnbalancedQuotesStillClosesNormally(t *testing.T) {
+	offered := []llm.ToolSchema{{
+		Name:        "devcouncil_write_file",
+		InputSchema: []byte(`{"type":"object","properties":{"content":{"type":"string"}}}`),
+	}}
+	raw := "<tool_call>\n<function=devcouncil_write_file>\n<parameter=content>\nunbalanced \" quote and </think>\n</parameter>\n</function>\n</tool_call><think>after</think>"
+
+	frames := make([]string, 0, len(raw)+2)
+	for i := 0; i < len(raw); i++ {
+		frames = append(frames, sseContentChunk(t, raw[i:i+1]))
+	}
+	frames = append(frames,
+		`data: {"choices":[{"finish_reason":"stop"}]}`,
+		`data: [DONE]`,
+	)
+	a := sseFallbackAdapter(t, frames...)
+	resp, _ := drain(t, a, llm.Request{Model: "m", Tools: offered})
+	if len(resp.Malformed) != 0 {
+		t.Fatalf("unexpected malformed: %+v", resp.Malformed)
+	}
+	calls := resp.Message.ToolCalls()
+	if len(calls) != 1 || calls[0].Name != "devcouncil_write_file" {
+		t.Fatalf("calls = %+v, want 1 devcouncil_write_file call", calls)
+	}
+	if resp.Decoding.FallbackFormat != string(FallbackQwenXML) {
+		t.Errorf("FallbackFormat = %q, want %q", resp.Decoding.FallbackFormat, FallbackQwenXML)
+	}
+	if resp.Decoding.ReasoningReclassified {
+		t.Error("ReasoningReclassified = true, want false")
+	}
+	if got := messageReasoning(resp.Message); got != "after" {
+		t.Errorf("Reasoning = %q, want %q", got, "after")
+	}
+	var got struct {
+		Content string `json:"content"`
+	}
+	if err := json.Unmarshal(calls[0].Arguments, &got); err != nil {
+		t.Fatalf("unmarshal args: %v", err)
+	}
+	if got.Content != `unbalanced " quote and </think>` {
+		t.Errorf("content = %q, want %q", got.Content, `unbalanced " quote and </think>`)
+	}
+}
+
+func TestTagFilterJSONToolCallNeverBuffersCarry(t *testing.T) {
+	f := &tagFilter{}
+	var emitted int
+	feed := func(chunk string) {
+		for _, c := range f.feed(chunk) {
+			emitted += len(c.text) + len(c.reasoning)
+		}
+	}
+	prefix := `<tool_call>{"name":"write_file","arguments":{"content":"`
+	feed(prefix)
+	const chunk = `hello </tool_call> and </think> \" \\ </tool`
+	const rounds = 2000
+	for i := 0; i < rounds; i++ {
+		feed(chunk)
+		if len(f.carry) >= len(toolCallClose) {
+			t.Fatalf("round %d: carry is %d bytes (%q); must stay below %d",
+				i, len(f.carry), f.carry, len(toolCallClose))
+		}
+	}
+	if !f.inToolCall {
+		t.Fatal("JSON tool_call closed prematurely while inside string")
+	}
+	fl := f.flush()
+	emitted += len(fl.text) + len(fl.reasoning)
+	want := len(prefix) + rounds*len(chunk)
+	if emitted != want {
+		t.Errorf("emitted %d bytes, want %d", emitted, want)
+	}
+}

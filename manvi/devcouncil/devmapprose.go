@@ -4,6 +4,7 @@ import (
 	"encoding/json/v2"
 	"regexp"
 	"strings"
+	"sync"
 )
 
 // WithheldCallSiteSample replaces a sample of call-site labels in devmap prose.
@@ -18,11 +19,15 @@ var (
 	// a receiver is up to 64 characters of raw source text with no file
 	// attached, so the sample cannot be attributed to a path the read gate
 	// could judge.
-	callSiteNote = regexp.MustCompile(`(?i)call\s*sites?`)
+	callSiteNote = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`(?i)call\s*sites?`)
+	})
 	// leadingCount is the count a note opens with. Only the opening count is
 	// kept: the rest of the text follows the sample, where a receiver can put
 	// anything, including a forged count.
-	leadingCount = regexp.MustCompile(`(?i)^\s*((?:at least )?[0-9]{1,9}) (?:unresolved )?call sites?(?:\(s\))?`)
+	leadingCount = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`(?i)^\s*((?:at least )?[0-9]{1,9}) (?:unresolved )?call sites?(?:\(s\))?`)
+	})
 )
 
 // noteClauseSeparator is what devmap joins its notes with (combine_reasons).
@@ -68,16 +73,18 @@ var (
 	// marker and never as itself, and what a forgery can say is only that a
 	// check was partial, which is the safe direction. Their numbers and paths
 	// are not shown.
-	engineClauses = []engineClause{
-		{regexp.MustCompile(`^only [0-9]{1,9} of [0-9]{1,9} reached key\(s\) were checked against the unresolved ledger$`), markerKeysCapped},
-		{regexp.MustCompile(`^the unresolved ledger was checked for [0-9]{1,9} name\(s\) only$`), markerNamesCapped},
-		{regexp.MustCompile("^[0-9]{1,9} more were not looked up \\(`unresolved_namesakes\\.names_not_checked`\\)$"), markerNamesNotRead},
-		{regexp.MustCompile(`^[0-9]{1,9} file\(s\) failed to parse, so a caller in them is missing from this answer: `), markerFailedParse},
-		{regexp.MustCompile(`in a language with no call extractor in this build$`), markerNoExtractor},
-		{regexp.MustCompile(`^no call into or out of (?:it|them) was ever extracted, so an empty or short answer here is the extractor's absence, not the code's$`), markerNoExtracted},
-		{regexp.MustCompile(`^[0-9]{1,9} more start file\(s\) were not checked for this$`), markerStartsSkipped},
-		{regexp.MustCompile(`^the unresolved ledger could not be read at generation [0-9]{1,9}, the one (?:these edges|this answer) came from \(it was pruned mid-query\)$`), markerLedgerGone},
-	}
+	engineClauses = sync.OnceValue(func() []engineClause {
+		return []engineClause{
+			{regexp.MustCompile(`^only [0-9]{1,9} of [0-9]{1,9} reached key\(s\) were checked against the unresolved ledger$`), markerKeysCapped},
+			{regexp.MustCompile(`^the unresolved ledger was checked for [0-9]{1,9} name\(s\) only$`), markerNamesCapped},
+			{regexp.MustCompile("^[0-9]{1,9} more were not looked up \\(`unresolved_namesakes\\.names_not_checked`\\)$"), markerNamesNotRead},
+			{regexp.MustCompile(`^[0-9]{1,9} file\(s\) failed to parse, so a caller in them is missing from this answer: `), markerFailedParse},
+			{regexp.MustCompile(`in a language with no call extractor in this build$`), markerNoExtractor},
+			{regexp.MustCompile(`^no call into or out of (?:it|them) was ever extracted, so an empty or short answer here is the extractor's absence, not the code's$`), markerNoExtracted},
+			{regexp.MustCompile(`^[0-9]{1,9} more start file\(s\) were not checked for this$`), markerStartsSkipped},
+			{regexp.MustCompile(`^the unresolved ledger could not be read at generation [0-9]{1,9}, the one (?:these edges|this answer) came from \(it was pruned mid-query\)$`), markerLedgerGone},
+		}
+	})
 	// fixedClauses are clauses with no number and no free text in them, kept as
 	// they are: the markers above and devmap's own two number-free sentences.
 	fixedClauses = map[string]bool{
@@ -91,7 +98,9 @@ var (
 	}
 	// cappedClause is how a clause that reports a capped check reads. A count
 	// that sat in front of one is a floor.
-	cappedClause = regexp.MustCompile(`(?i)\bonly\b.*\bchecked\b`)
+	cappedClause = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`(?i)\bonly\b.*\bchecked\b`)
+	})
 )
 
 // noteSegment is one clause of a note after sanitizing: kept text, or the
@@ -130,7 +139,7 @@ type noteSegment struct {
 // The fix belongs in devmap (quote the sample names), tracked on a DevCouncil
 // card.
 func WithholdCallSiteSamples(text string) string {
-	if !callSiteNote.MatchString(text) {
+	if !callSiteNote().MatchString(text) {
 		return text
 	}
 	prefix := ""
@@ -151,13 +160,13 @@ func WithholdCallSiteSamples(text string) string {
 				continue
 			}
 			segs[siteAt].swallow = true
-			segs[siteAt].capped = segs[siteAt].capped || cappedClause.MatchString(clause)
-		case leadingCount.MatchString(clause) && callSiteNote.MatchString(clause):
+			segs[siteAt].capped = segs[siteAt].capped || cappedClause().MatchString(clause)
+		case leadingCount().MatchString(clause) && callSiteNote().MatchString(clause):
 			// Only a clause that opens with a count is devmap's call-site
 			// clause. One that merely mentions call sites before it, the
 			// analysis-status note ("…so some ambiguous call sites carry a
 			// partial candidate list…"), is devmap's own text and is kept.
-			m := leadingCount.FindStringSubmatch(clause)
+			m := leadingCount().FindStringSubmatch(clause)
 			segs = append(segs, noteSegment{site: true, count: m[1]})
 			siteAt = len(segs) - 1
 		default:
@@ -196,7 +205,7 @@ func WithholdCallSiteSamples(text string) string {
 }
 
 func engineMarker(clause string) (string, bool) {
-	for _, c := range engineClauses {
+	for _, c := range engineClauses() {
 		if c.re.MatchString(clause) {
 			return c.marker, true
 		}

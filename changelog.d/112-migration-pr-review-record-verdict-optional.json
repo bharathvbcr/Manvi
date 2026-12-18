@@ -1,0 +1,11 @@
+{
+  "kind": "migration",
+  "consumers": [
+    "serve",
+    "waylode"
+  ],
+  "summary": "The serve contract now declares `PRReviewResult.review_record.verdict` optional (`required: false`). The field comes from DevCouncil's `dc.ReviewRecord`, which gained an explicit verdict after protocol 1 froze that shape, and the regenerated contract had made it required, which breaks protocol 1's additive-only rule (a protocol 1 host may be talking to a server from before the field existed). Manvi still writes `verdict` on every review record; only the contract's requirement changes. Protocol stays 1.",
+  "migration_steps": [
+    "Hosts that vendor contracts/serve.ops.schema.json (Waylode): re-vendor it and its CHECKSUMS line. Read `review_record.verdict` when present; do not refuse a review record that lacks it."
+  ]
+}

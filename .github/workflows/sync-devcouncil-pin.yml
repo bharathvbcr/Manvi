@@ -54,7 +54,14 @@ jobs:
         run: |
           set -euo pipefail
           case "$INPUT_TAG" in
-            v[0-9]*.[0-9]*.[0-9]*) ;;
+            v[0-9]*.[0-9]*.[0-9]*)
+              case "$INPUT_TAG" in
+                *[!A-Za-z0-9._-]*)
+                  printf 'ERROR: invalid DevCouncil release tag: %s\n' "$INPUT_TAG" >&2
+                  exit 1
+                  ;;
+              esac
+              ;;
             *)
               printf 'ERROR: invalid DevCouncil release tag: %s\n' "$INPUT_TAG" >&2
               exit 1

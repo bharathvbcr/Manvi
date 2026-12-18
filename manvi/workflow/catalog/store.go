@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"regexp"
 	"sort"
 	"strings"
 
@@ -39,7 +38,26 @@ type Entry struct {
 	Stability   *Stability `json:"stability,omitempty"`
 }
 
-var segment = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$`)
+type asciiMatcher func(string) bool
+
+func (m asciiMatcher) MatchString(s string) bool { return m(s) }
+
+var segment = asciiMatcher(func(s string) bool {
+	if len(s) == 0 || len(s) > 96 {
+		return false
+	}
+	c0 := s[0]
+	if !((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z') || (c0 >= '0' && c0 <= '9')) {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-') {
+			return false
+		}
+	}
+	return true
+})
 
 // AllowsUnattended reports whether replay --unattended may use this entry.
 func (e Entry) AllowsUnattended() bool { return e.Status == StatusApproved }
