@@ -780,3 +780,21 @@ func TestContainerImageMustBeExplicitAndPinnedOrLocal(t *testing.T) {
 		t.Fatalf("a digest-pinned image was probed locally: %v", inspected)
 	}
 }
+
+// The container runtime's -v source is a POSIX path on every host the bridge
+// supports, so the socket path is checked with POSIX rules, never the build
+// host's filepath rules (on Windows, filepath would call "/tmp/x" relative).
+func TestValidatePOSIXSocketPathUsesPOSIXRules(t *testing.T) {
+	got, err := validatePOSIXSocketPath("  /tmp/manvi-px-1/../manvi-px-2/p.sock ")
+	if err != nil {
+		t.Fatalf("absolute POSIX path refused: %v", err)
+	}
+	if got != "/tmp/manvi-px-2/p.sock" {
+		t.Fatalf("cleaned path = %q, want /tmp/manvi-px-2/p.sock", got)
+	}
+	for _, bad := range []string{"", "   ", "relative/p.sock", "/tmp/p\x00.sock", `C:\tmp\p.sock`} {
+		if _, err := validatePOSIXSocketPath(bad); err == nil {
+			t.Errorf("validatePOSIXSocketPath(%q) accepted a path that is not an absolute POSIX path", bad)
+		}
+	}
+}
