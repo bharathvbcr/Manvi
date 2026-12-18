@@ -1070,7 +1070,7 @@ func (r *Registry) ActiveSchemas() []llm.ToolSchema {
 	if !r.dynamicMode {
 		return r.schemasLocked(func(t Tool) bool { return !t.DynamicOnly })
 	}
-	return r.activeSchemasLocked(func(t Tool) bool { return true })
+	return r.projectDynamicSchemasLocked(r.activeSchemasLocked(func(t Tool) bool { return true }))
 }
 
 // ActiveGroupSchemas returns schemas of all currently offered active tools
@@ -1117,7 +1117,7 @@ func (r *Registry) ActiveReadOnlySchemas() []llm.ToolSchema {
 	if !r.dynamicMode {
 		return r.schemasLocked(func(t Tool) bool { return t.ReadOnly && !t.DynamicOnly })
 	}
-	return r.activeSchemasLocked(func(t Tool) bool { return t.ReadOnly })
+	return r.projectDynamicSchemasLocked(r.activeSchemasLocked(func(t Tool) bool { return t.ReadOnly }))
 }
 
 // ActiveCoreReadOnlySchemas returns core read-only active schemas, omitting
@@ -1188,6 +1188,33 @@ func (r *Registry) projectContainersLocked(out []llm.ToolSchema, filter func(Too
 	for i := range out {
 		if out[i].Name == BatchToolName {
 			out[i].Description = batchToolDescription(batchable...)
+		}
+	}
+	return out
+}
+
+// projectDynamicSchemasLocked projects schemas emitted in dynamic mode so
+// devcouncil_batch uses a static generic description (preserving bootstrap
+// prefix bytes across activations) and every active Batchable tool declares
+// batchability on its own schema copy without mutating stored Tool schemas.
+func (r *Registry) projectDynamicSchemasLocked(out []llm.ToolSchema) []llm.ToolSchema {
+	for i := range out {
+		if out[i].Name == BatchToolName {
+			out[i].Description = dynamicBatchToolDescription()
+			continue
+		}
+		t, ok := r.tools[out[i].Name]
+		if !ok || !t.Batchable {
+			continue
+		}
+		desc := strings.TrimRight(out[i].Description, " \t\n")
+		switch {
+		case desc == "":
+			out[i].Description = BatchableSchemaMarker
+		case strings.HasSuffix(desc, BatchableSchemaMarker):
+			out[i].Description = desc
+		default:
+			out[i].Description = desc + " " + BatchableSchemaMarker
 		}
 	}
 	return out
@@ -1838,6 +1865,21 @@ const BatchToolName = "devcouncil_batch"
 // MaxBatchCalls is the most calls one batch may carry.
 const MaxBatchCalls = 16
 
+// BatchableSchemaMarker is appended to each active Batchable tool's schema
+// description in dynamic mode so devcouncil_batch does not enumerate individual
+// tool names and bootstrap schema prefixes stay byte-stable across activations.
+const BatchableSchemaMarker = "Batchable in devcouncil_batch."
+
+func dynamicBatchToolDescription() string {
+	return "Run up to 16 independent read-only lookups in one step, concurrently, and get back " +
+		"only the lines you ask for. Name each tool in full. A batch may carry any active tool " +
+		"marked batchable in its description. " +
+		"Use it whenever you would otherwise make several lookups one step at a time. Calls cannot " +
+		"use each other's results; anything that writes, runs a command or activates tools is refused " +
+		"inside a batch. Per call: match keeps only lines matching a regular expression, max_lines " +
+		"caps the lines kept (default 200)."
+}
+
 func batchToolDescription(batchable ...string) string {
 	names := slices.Clone(batchable)
 	slices.Sort(names)
@@ -1978,9 +2020,21 @@ func inactiveMessage(tool Tool) string {
 // refuses a call before dispatch give the model the same recovery hint dispatch
 // would have.
 func (r *Registry) InactiveNote(name string) (string, bool) {
+	return r.inactiveNote(name, false)
+}
+
+// InactiveReadOnlyNote is like InactiveNote, restricted to tools marked
+// ReadOnly. Read-only dynamic turns use it so inactive read-only lookups still
+// receive activation guidance while inactive writable tools receive the generic
+// refusal.
+func (r *Registry) InactiveReadOnlyNote(name string) (string, bool) {
+	return r.inactiveNote(name, true)
+}
+
+func (r *Registry) inactiveNote(name string, readOnlyOnly bool) (string, bool) {
 	r.mu.RLock()
 	tool, ok := r.tools[name]
-	inactive := ok && r.dynamicMode && !r.active[name]
+	inactive := ok && r.dynamicMode && !r.active[name] && (!readOnlyOnly || tool.ReadOnly)
 	r.mu.RUnlock()
 	if !inactive {
 		return "", false
