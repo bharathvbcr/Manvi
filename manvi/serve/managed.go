@@ -127,6 +127,9 @@ type ManagedRunner struct {
 	// forgeStatus reads cached Forge availability without blocking on SSH;
 	// defaults to ReadCachedForgeStatus when nil; guarded by mu.
 	forgeStatus func() ForgeStatus
+	// forgeRefresher keeps forge-route's local status cache warm in the
+	// background when Forge offload + pressure admission are enabled; guarded by mu.
+	forgeRefresher *ForgeStatusRefresher
 }
 
 // SetForgeStatusReader overrides how ManagedRunner reads cached Forge
@@ -137,6 +140,18 @@ func (r *ManagedRunner) SetForgeStatusReader(fn func() ForgeStatus) {
 	}
 	r.mu.Lock()
 	r.forgeStatus = fn
+	r.mu.Unlock()
+}
+
+// SetForgeStatusRefresher attaches a background Forge status refresher to the
+// runner. ManagedRunner triggers an asynchronous refresh on cold/stale cache
+// refusals under warning pressure and stops the refresher in Close.
+func (r *ManagedRunner) SetForgeStatusRefresher(refresher *ForgeStatusRefresher) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.forgeRefresher = refresher
 	r.mu.Unlock()
 }
 
@@ -160,6 +175,7 @@ func (r *ManagedRunner) memguardAdmission() *Error {
 	r.mu.Lock()
 	mg := r.memguard
 	forgeReader := r.forgeStatus
+	refresher := r.forgeRefresher
 	nowFn := r.now
 	r.mu.Unlock()
 	if mg == nil {
@@ -180,7 +196,14 @@ func (r *ManagedRunner) memguardAdmission() *Error {
 		}
 		st = ReadCachedForgeStatus("", now, defaultForgeCacheMaxAge)
 	}
-	return mg.AdmissionErrorWithForge(st.Available, st.Reason)
+	err := mg.AdmissionErrorWithForge(st.Available, st.Reason)
+	if err != nil && refresher != nil && !st.Available && st.StaleOrMissing {
+		lvl, swapHot, connected := mg.PressureState()
+		if connected && lvl < memguardPressureCritical && (lvl >= memguardPressureWarning || swapHot) {
+			refresher.TriggerNow()
+		}
+	}
+	return err
 }
 
 func (r *ManagedRunner) memguardRegister(jobID string, pgid int) {
@@ -3039,6 +3062,7 @@ func (r *ManagedRunner) Close() error {
 	r.mu.Lock()
 	r.closed = true
 	mg := r.memguard
+	refresher := r.forgeRefresher
 	if r.reapStop != nil {
 		r.stopOnce.Do(func() { close(r.reapStop) })
 	}
@@ -3049,6 +3073,9 @@ func (r *ManagedRunner) Close() error {
 	}
 	r.mu.Unlock()
 	maviEntries := r.closeMaviSessions()
+	if refresher != nil {
+		refresher.Stop()
+	}
 	if mg != nil {
 		_ = mg.Close()
 	}

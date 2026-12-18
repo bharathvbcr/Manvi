@@ -64,6 +64,27 @@ func forgeOffloadEnabled() bool {
 	return false
 }
 
+// ResolveForgeRouteBin returns the configured forge-route binary path when
+// MANVI_FORGE_OFFLOAD is enabled and the path is absolute (and outside
+// repoRoot when non-empty), or "" otherwise. It never looks up the binary on
+// PATH.
+func ResolveForgeRouteBin(binOverride, repoRoot string) string {
+	if !forgeOffloadEnabled() {
+		return ""
+	}
+	bin := strings.TrimSpace(binOverride)
+	if bin == "" {
+		bin = strings.TrimSpace(os.Getenv("MANVI_FORGE_ROUTE_BIN"))
+	}
+	if bin == "" || !filepath.IsAbs(bin) {
+		return ""
+	}
+	if repoRoot != "" && pathWithin(repoRoot, bin) {
+		return ""
+	}
+	return bin
+}
+
 // resolveForgeRouteBin is the forge-route binary to offload through, or ""
 // when offload is not to happen.
 //
@@ -73,20 +94,7 @@ func forgeOffloadEnabled() bool {
 // the agent wrote would run uncontained in its place. Anything else resolves to
 // "" and the command runs locally under containment.
 func (r *Registry) resolveForgeRouteBin() string {
-	if !forgeOffloadEnabled() {
-		return ""
-	}
-	bin := r.deps.ForgeRouteBin
-	if bin == "" {
-		bin = strings.TrimSpace(os.Getenv("MANVI_FORGE_ROUTE_BIN"))
-	}
-	if bin == "" || !filepath.IsAbs(bin) {
-		return ""
-	}
-	if r.deps.Root != "" && pathWithin(r.deps.Root, bin) {
-		return ""
-	}
-	return bin
+	return ResolveForgeRouteBin(r.deps.ForgeRouteBin, r.deps.Root)
 }
 
 // forgeOffloadTimeout returns the active deadline for commands offloaded via
@@ -147,6 +155,14 @@ func validSSHAuthSock(dir string) string {
 		return ""
 	}
 	return sock
+}
+
+// ForgeRouteProbeEnv builds the sanitized environment passed to forge-route
+// --probe: base allowlisted process env, forgeRouteEnvAllowlist, and opt-in
+// SSH_AUTH_SOCK forwarding when MANVI_FORGE_OFFLOAD_SSH_AGENT is enabled and
+// SSH_AUTH_SOCK is a valid current-user Unix socket outside repoRoot.
+func ForgeRouteProbeEnv(repoRoot string) []string {
+	return forgeRouteEnv(repoRoot)
 }
 
 func forgeRouteEnv(dir string) []string {
