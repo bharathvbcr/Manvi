@@ -148,6 +148,66 @@ def protocol_drift(a, b):
     return diff
 
 
+def validate_protocol_stamp(stamp, *, require_versioned=True):
+    """Validate a protocol stamp against the shared protocol_schema.json contract.
+
+    Rejects non-dict stamps, versioned stamps with an invalid schema version,
+    missing required ``PROTOCOL_KEYS``, non-boolean ``BOOL_PROTOCOL_KEYS``, or
+    any stamp that fails self-consistency (``protocol_drift(stamp, stamp) == []``).
+
+    When ``require_versioned=False``, legacy unversioned stamps (lacking
+    ``protocol_schema_version``) are permitted for backward compatibility.
+    """
+    if not isinstance(stamp, dict):
+        raise ValueError(f"protocol stamp must be a dict, got {type(stamp).__name__}")
+    ver = stamp.get("protocol_schema_version")
+    if ver is None:
+        if require_versioned:
+            raise ValueError("protocol stamp missing required key 'protocol_schema_version'")
+        return stamp
+    if isinstance(ver, bool) or not isinstance(ver, int) or ver < 1:
+        raise ValueError(f"protocol_schema_version must be a positive int, got {ver!r}")
+    missing = [k for k in PROTOCOL_KEYS if k not in stamp]
+    if missing:
+        raise ValueError(
+            f"versioned protocol stamp missing required key(s): {', '.join(missing)}"
+        )
+    bad_bools = [k for k in BOOL_PROTOCOL_KEYS if not isinstance(stamp.get(k), bool)]
+    if bad_bools:
+        detail = ", ".join(f"{k}={stamp.get(k)!r}" for k in bad_bools)
+        raise ValueError(
+            f"versioned protocol stamp requires bool for BOOL_PROTOCOL_KEYS: {detail}"
+        )
+    self_drift = protocol_drift(stamp, stamp)
+    if self_drift:
+        raise ValueError(
+            f"protocol stamp fails self-drift check on: {', '.join(self_drift)}"
+        )
+    return stamp
+
+
+def build_protocol_stamp(fields=None, *, validate=True, **overrides):
+    """Construct a versioned protocol stamp from the shared schema contract.
+
+    Initializes every key in ``PROTOCOL_KEYS`` to ``None``, sets
+    ``protocol_schema_version`` to ``PROTOCOL_SCHEMA_VERSION``, and applies
+    explicit ``False`` defaults for every key in ``BOOL_PROTOCOL_KEYS`` before
+    merging ``fields`` and ``overrides``. When ``validate=True`` (default),
+    verifies ``validate_protocol_stamp(stamp, require_versioned=True)``.
+    """
+    stamp = {k: None for k in PROTOCOL_KEYS}
+    stamp["protocol_schema_version"] = PROTOCOL_SCHEMA_VERSION
+    for k in BOOL_PROTOCOL_KEYS:
+        stamp[k] = False
+    if fields:
+        stamp.update(fields)
+    if overrides:
+        stamp.update(overrides)
+    if validate:
+        validate_protocol_stamp(stamp, require_versioned=True)
+    return stamp
+
+
 def config_drift(a, b):
     """Ablation flags on which two configs sharing a name disagree."""
     a, b = a or {}, b or {}
