@@ -1282,8 +1282,8 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		criterionSHA256 = hex.EncodeToString(critSum[:])
 	}
 	verdict := prVerdict(gate, completedCount, len(personas), recordFindings, prReviewIncomplete(diffScope.FilesOmitted), unanchored, reviewersAtCap, diffScope.IncrementalFromSHA, len(diffScope.FilesSkipped), verification.Checks)
-	recordVerdict := dc.VerdictPassed
-	if verdict.Recommendation == PRVerdictChangesRequired || isoProbe != dc.IsolationPassed {
+	recordVerdict := reviewRecordVerdict(verdict, recordFindings)
+	if isoProbe != dc.IsolationPassed {
 		recordVerdict = dc.VerdictFailed
 	}
 	record := dc.NewReviewRecord(

@@ -212,7 +212,13 @@ def _decode_args(args, strict=False):
     mode.
     """
     if args is None:
-        return {}, False, None
+        # Strict decoding reads absent arguments as an empty object. The lenient
+        # path keeps what it always did (stress_test "none"): the absence is
+        # carried as {"_raw": None}, a repair, so a tool sees that no arguments
+        # arrived instead of a call that looks well-formed.
+        if strict:
+            return {}, False, None
+        return {"_raw": None}, True, None
     if isinstance(args, dict):
         return args, False, None
     if isinstance(args, str):

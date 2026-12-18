@@ -395,6 +395,20 @@ func TestLiveDevmapCoreAndExtendedCodeQueries(t *testing.T) {
 			if err := json.Unmarshal([]byte(res.Text), &envelope); err != nil {
 				t.Fatalf("devcouncil_code %s returned invalid JSON: %v\n%s", tc.name, err, res.Text)
 			}
+			// kind=dead is answered by codeDeadFor rather than devmap's
+			// AdvancedResult envelope, returning {candidates, count, guidance}.
+			if tc.name == "ext_dead" {
+				if _, ok := envelope["candidates"]; !ok {
+					t.Fatalf("devcouncil_code %s missing candidates field: %s", tc.name, res.Text)
+				}
+				if _, ok := envelope["count"]; !ok {
+					t.Fatalf("devcouncil_code %s missing count field: %s", tc.name, res.Text)
+				}
+				if guidance, _ := envelope["guidance"].(string); strings.TrimSpace(guidance) == "" {
+					t.Fatalf("devcouncil_code %s missing guidance field: %s", tc.name, res.Text)
+				}
+				return
+			}
 			answer, ok := envelope["answer"]
 			if !ok {
 				t.Fatalf("devcouncil_code %s missing answer field: %s", tc.name, res.Text)

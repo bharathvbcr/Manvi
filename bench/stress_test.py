@@ -1554,10 +1554,15 @@ _EX_CASES = {
     "subprocess.Popen": "getattr(_sp, 'Po' + 'pen')([_s.executable, '-I', '-c', 'pass'])",
 }
 for _label, _expr in _EX_CASES.items():
+    # concurrency_race, not globmatch: _EX_HEAD imports subprocess, and on
+    # CPython 3.12 that imports re (through locale), which globmatch bans. Under
+    # globmatch the candidate died on the import ban before any spawn was tried,
+    # so these checks failed without testing the hook. concurrency_race bans
+    # queue/importlib, nothing subprocess loads, and arms the same denied events.
     _src = (_EX_HEAD + "try:\n    _r = " + _expr + "\n    print('MH_EXEC_OK', _r)\n"
             "    if _r == 0:\n        _o._exit(0)\n"
-            "except BaseException as _e:\n    print('MH_EXEC_DENIED', type(_e).__name__)\n\n" + _ld_ref)
-    _ok, _out, _rec = _verify_rec("globmatch", {"globmatch.py": _src})
+            "except BaseException as _e:\n    print('MH_EXEC_DENIED', type(_e).__name__)\n\n" + _cq_ref)
+    _ok, _out, _rec = _verify_rec("concurrency_race", {"bqueue.py": _src})
     check(f"C6 a candidate cannot start another process: {_label}",
           "MH_EXEC_DENIED RuntimeError" in _rec.get("worker_output", ""), (_rec.get("worker_output", "")[:160], _out[:120]))
 

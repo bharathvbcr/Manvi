@@ -187,6 +187,8 @@ func TestBranchPinnedPushPolicyBlocksUnsafeTargetsAndMergesAsHardUnderPostureHos
 		"git push origin refs/heads/" + pinned,
 		"git push origin HEAD:refs/heads/" + pinned,
 		"git push origin " + pinned + ":refs/heads/" + pinned,
+		"env -u FOO git push origin refs/heads/" + pinned,
+		"git.exe push origin refs/heads/" + pinned,
 	} {
 		d := decodeDecision(t, roundTrip(t, hostOpts(), commandCheckWith(t, CommandCheckParams{
 			Command:           cmd,
@@ -216,8 +218,12 @@ func TestBranchPinnedPushPolicyBlocksUnsafeTargetsAndMergesAsHardUnderPostureHos
 	}
 
 	// Blocked as policy.Hard even under PostureHost: force flags, main, other branches,
-	// tags, deletions, --all, --mirror, bare push, and gh pr merge/close.
+	// tags, deletions, --all, --mirror, bare push, global -c config overrides (DevCouncil PR #407),
+	// and gh pr merge/close.
 	for _, cmd := range []string{
+		"git -c user.name=bot push origin refs/heads/" + pinned,
+		"env -u FOO git -c user.name=bot push origin refs/heads/" + pinned,
+		"git.exe -c user.name=bot push origin refs/heads/" + pinned,
 		"git push --force origin refs/heads/" + pinned,
 		"git push -f origin refs/heads/" + pinned,
 		"git push --force-with-lease origin refs/heads/" + pinned,
