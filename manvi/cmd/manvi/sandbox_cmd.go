@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 
@@ -368,12 +367,8 @@ func sandboxCommand(ctx context.Context, stdin io.Reader, stdout, stderr io.Writ
 				EgressPolicy:        &egressPolicy,
 			}
 			if egressProxy != nil {
-				if runtime.GOOS == "linux" {
-					wsSpec.ProxySocketPath = egressProxy.UnixSocketPath()
-				} else {
-					wsSpec.ProxyPort = egressProxy.Port()
-					childEnv = egressProxy.Env(childEnv)
-				}
+				wsSpec.ProxyPort = egressProxy.Port()
+				childEnv = egressProxy.Env(childEnv)
 			}
 			w, wErr := cliWrapSandboxExec(ctx, wsSpec, opts.command)
 			if wErr != nil {
