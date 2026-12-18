@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	llmbedrock "github.com/bharathvbcr/Manvi/manvi/llm/bedrock"
 	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
@@ -28,6 +29,7 @@ type Config struct {
 	AccessKeyID     string
 	SecretAccessKey string
 	SessionToken    string
+	Resolver        *credentials.Resolver
 	HTTPClient      *http.Client
 	Ledger          *budget.Ledger
 	PollInterval    time.Duration

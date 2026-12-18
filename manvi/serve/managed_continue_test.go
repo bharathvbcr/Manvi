@@ -1268,6 +1268,45 @@ func TestManagedContinueQueueActionResumeAndClear(t *testing.T) {
 		m.stop()
 		m.finished()
 	})
+
+	t.Run("swept history returns structured errors instead of panicking", func(t *testing.T) {
+		now := time.Unix(1_700_000_000, 0)
+		runner := &ManagedRunner{
+			jobs:    make(map[string]*managedJob),
+			follows: make(map[string]*armedFollow),
+			now:     func() time.Time { return now },
+		}
+
+		endedCont := newContinuation(2)
+		endedCont.turns = 1
+		endedCont.ended = true
+		runner.recordHistory(&managedJob{id: "run-ended", cont: endedCont})
+
+		runner.recordHistory(&managedJob{id: "run-nocont"})
+
+		unresolvedCont := newContinuation(2)
+		unresolvedCont.turns = 2
+		unresolvedCont.unresolved = true
+		unresolvedCont.ended = true
+		runner.recordHistory(&managedJob{id: "run-unresolved", cont: unresolvedCont})
+
+		for _, action := range []string{"resume", "clear"} {
+			_, err := runner.Continue(t.Context(), json.RawMessage(fmt.Sprintf(`{"id":"run-ended","queue_action":%q}`, action)))
+			wantContinueCode(t, err, ErrRunEnded)
+
+			_, err = runner.Continue(t.Context(), json.RawMessage(fmt.Sprintf(`{"id":"run-nocont","queue_action":%q}`, action)))
+			wantContinueCode(t, err, ErrContinueUnsupported)
+
+			_, err = runner.Continue(t.Context(), json.RawMessage(fmt.Sprintf(`{"id":"run-unresolved","queue_action":%q}`, action)))
+			wantContinueCode(t, err, ErrContinueUnresolved)
+		}
+
+		_, err := runner.Continue(t.Context(), json.RawMessage(`{"id":"run-ended","queue_action":"drop"}`))
+		wantContinueCode(t, err, ErrBadRequest)
+
+		_, err = runner.Continue(t.Context(), json.RawMessage(`{"id":"run-ended","request_id":"r1","message":"hi","queue_action":"resume"}`))
+		wantContinueCode(t, err, ErrBadRequest)
+	})
 }
 
 func TestManagedContinuePausedQueueIdleTimerMatchesAdvertisedDeadline(t *testing.T) {

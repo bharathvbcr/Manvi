@@ -10,7 +10,6 @@ import (
 	"io"
 	"io/fs"
 	"os"
-	"path"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -247,6 +246,9 @@ const (
 	SandboxExecPath = "/usr/bin/sandbox-exec"
 	// BwrapPath is the fixed Linux bubblewrap path (never resolved via PATH).
 	BwrapPath = "/usr/bin/bwrap"
+	// PastaPath is the fixed Linux pasta (passt) path for unprivileged
+	// user-space network-namespace proxy forwarding (never resolved via PATH).
+	PastaPath = "/usr/bin/pasta"
 
 	maxContainmentWalk = 2_000_000
 	maxProfileBytes    = 256 * 1024
@@ -265,10 +267,20 @@ var (
 	// containmentWalkLimit is the active entry bound for FindSecretPaths.
 	// It equals maxContainmentWalk in production and may be overridden in tests.
 	containmentWalkLimit = maxContainmentWalk
-	// ErrUnsupportedLinuxAllowlist is returned by BuildBwrapArgs when allowlist
-	// egress is requested on Linux bubblewrap, which cannot enforce single-port
-	// allowlists without a network-namespace bridge.
-	ErrUnsupportedLinuxAllowlist = errors.New("sandbox: linux bubblewrap cannot enforce single-port allowlists without a network-namespace bridge; use EgressDenyAll or Tier 2 container isolation")
+	// ErrUnsupportedLinuxAllowlist is returned when allowlist egress is
+	// requested on Linux bubblewrap without a valid host proxy TCP port.
+	ErrUnsupportedLinuxAllowlist = errors.New("sandbox: linux bubblewrap allowlist egress requires a positive proxy port (1..65535); use EgressDenyAll or Tier 2 container isolation")
+	// pastaLookup checks the fixed Linux /usr/bin/pasta binary. Replaced only in tests.
+	pastaLookup = func() (string, error) {
+		info, err := os.Stat(PastaPath)
+		if err != nil {
+			return "", fmt.Errorf("sandbox: %s is missing (install the passt package for Linux allowlist egress): %w", PastaPath, err)
+		}
+		if info.IsDir() || info.Mode().Perm()&0o111 == 0 {
+			return "", fmt.Errorf("sandbox: %s is not an executable file", PastaPath)
+		}
+		return PastaPath, nil
+	}
 )
 
 // CanSpawnChild enforces monotonic containment: a contained parent cannot spawn
@@ -311,7 +323,10 @@ func DefaultProtectedHomeRelPaths() []string {
 		".config/gh",
 		".netrc",
 		".git-credentials",
-		".docker/config.json",
+		".docker",
+		".colima",
+		".orbstack",
+		".rd",
 		".npmrc",
 		".cargo/credentials.toml",
 		".pypirc",
@@ -451,17 +466,15 @@ type WorkspaceSpec struct {
 	// blocking Unix sockets as well; on Linux bwrap via --unshare-net). Setting
 	// DenyNetwork alongside EgressOpen is rejected as a conflicting configuration.
 	DenyNetwork bool
-	// ProxyPort, when > 0 on Seatbelt, limits outbound TCP to localhost:<ProxyPort>.
-	// Valid values are 0..65535; EgressAllowlist requires a port in 1..65535.
+	// ProxyPort, when > 0, limits outbound TCP to localhost:<ProxyPort> (on
+	// macOS Seatbelt via SBPL; on Linux bwrap via an unprivileged pasta
+	// network-namespace transport forwarding only ProxyPort). Valid values are
+	// 0..65535; EgressAllowlist requires a port in 1..65535.
 	ProxyPort int
 	// EgressPolicy, when non-nil, is validated against the resolved egress mode
 	// and proxy boundary so DenyRawIPs and allowlist rules fail closed when they
 	// cannot be enforced.
 	EgressPolicy *EgressPolicy
-	// ProxySocketPath, when non-empty on Linux bwrap under EgressAllowlist,
-	// bind-mounts only this per-session host Unix socket into the --unshare-net
-	// sandbox and wraps argv with an in-namespace loopback TCP-to-Unix forwarder.
-	ProxySocketPath string
 }
 
 // resolveWorkspaceEgress validates and resolves the effective EgressMode for
@@ -485,7 +498,7 @@ func resolveWorkspaceEgress(spec WorkspaceSpec) (EgressMode, error) {
 	var resolved EgressMode
 	switch requested {
 	case "":
-		if spec.ProxyPort > 0 || strings.TrimSpace(spec.ProxySocketPath) != "" {
+		if spec.ProxyPort > 0 {
 			resolved = EgressAllowlist
 		} else {
 			resolved = EgressDenyAll
@@ -493,8 +506,8 @@ func resolveWorkspaceEgress(spec WorkspaceSpec) (EgressMode, error) {
 	case EgressDenyAll:
 		resolved = EgressDenyAll
 	case EgressAllowlist:
-		if spec.ProxyPort <= 0 && strings.TrimSpace(spec.ProxySocketPath) == "" {
-			return "", errors.New("sandbox: allowlist egress requires a positive proxy port (1..65535) or a proxy socket path")
+		if spec.ProxyPort <= 0 {
+			return "", errors.New("sandbox: allowlist egress requires a positive proxy port (1..65535)")
 		}
 		resolved = EgressAllowlist
 	case EgressOpen:
@@ -576,16 +589,6 @@ func PrepareWorkspaceSpec(ctx context.Context, spec WorkspaceSpec, m policy.Matc
 			spec.HomeDir = realHome
 		} else {
 			spec.HomeDir = filepath.Clean(spec.HomeDir)
-		}
-	}
-
-	if spec.ProxySocketPath != "" {
-		if realSock, sErr := filepath.EvalSymlinks(spec.ProxySocketPath); sErr == nil {
-			spec.ProxySocketPath = realSock
-		} else {
-			// Only bwrap consumes it, as a POSIX bind path; see
-			// validateBwrapSocketPath. Same as filepath.Clean on Linux.
-			spec.ProxySocketPath = path.Clean(spec.ProxySocketPath)
 		}
 	}
 
@@ -704,8 +707,36 @@ func WrapWithSeatbelt(spec WorkspaceSpec, argv []string, lookup func() (string, 
 	return out, nil
 }
 
+// buildPastaArgs returns the unprivileged pasta flags that create an isolated
+// user+network namespace forwarding only TCP loopback port proxyPort to the
+// host egress proxy while leaving the tap interface unconfigured (no default
+// route, no direct internet, no UDP/ICMP/DHCP/NDP/RA, no gateway mapping, and
+// no other forwarded ports).
+func buildPastaArgs(proxyPort int) []string {
+	portArg := "none"
+	if proxyPort > 0 {
+		portArg = strconv.Itoa(proxyPort)
+	}
+	return []string{
+		"--quiet",
+		"--foreground",
+		"-4",
+		"--no-udp",
+		"--no-icmp",
+		"--no-dhcp",
+		"--no-ndp",
+		"--no-dhcpv6",
+		"--no-ra",
+		"--no-map-gw",
+		"-t", "none",
+		"-u", "none",
+		"-U", "none",
+		"-T", portArg,
+	}
+}
+
 // WrapWithBwrap builds bubblewrap arguments and prepends the fixed
-// /usr/bin/bwrap invocation.
+// /usr/bin/bwrap invocation (wrapped in /usr/bin/pasta for EgressAllowlist).
 func WrapWithBwrap(spec WorkspaceSpec, argv []string, lookup func() (string, error)) ([]string, error) {
 	if ProviderHasNativeSandbox(spec.Provider) {
 		return nil, fmt.Errorf("%w: provider %q manages its own sandbox", ErrNestedSandbox, spec.Provider)
@@ -721,38 +752,36 @@ func WrapWithBwrap(spec WorkspaceSpec, argv []string, lookup func() (string, err
 	if err != nil {
 		return nil, err
 	}
-	targetArgv := argv
-	if bridged, bErr := bridgedArgv(spec, argv); bErr != nil {
-		return nil, bErr
-	} else if bridged != nil {
-		targetArgv = bridged
-	}
-	out := make([]string, 0, 1+len(bwrapArgs)+1+len(targetArgv))
-	out = append(out, launcher)
-	out = append(out, bwrapArgs...)
-	out = append(out, "--")
-	out = append(out, targetArgv...)
-	return out, nil
-}
-
-// bridgedArgv wraps argv with the in-namespace loopback-to-Unix forwarder when
-// spec requests allowlist egress through a per-session proxy socket. It
-// returns nil when no bridge applies.
-func bridgedArgv(spec WorkspaceSpec, argv []string) ([]string, error) {
 	egressMode, err := resolveWorkspaceEgress(spec)
 	if err != nil {
 		return nil, err
 	}
-	if egressMode != EgressAllowlist || strings.TrimSpace(spec.ProxySocketPath) == "" {
-		return nil, nil
+	var prefix []string
+	if egressMode == EgressAllowlist {
+		pastaPath, pErr := pastaLookup()
+		if pErr != nil {
+			return nil, pErr
+		}
+		pastaArgs := buildPastaArgs(spec.ProxyPort)
+		prefix = make([]string, 0, 1+len(pastaArgs)+1)
+		prefix = append(prefix, pastaPath)
+		prefix = append(prefix, pastaArgs...)
+		prefix = append(prefix, "--")
 	}
-	return WrapArgvWithNetnsBridge(spec.ProxySocketPath, argv)
+	out := make([]string, 0, len(prefix)+1+len(bwrapArgs)+1+len(argv))
+	out = append(out, prefix...)
+	out = append(out, launcher)
+	out = append(out, bwrapArgs...)
+	out = append(out, "--")
+	out = append(out, argv...)
+	return out, nil
 }
 
 // WrapWithBwrapExec builds bubblewrap arguments, prepends the fixed
-// /usr/bin/bwrap invocation, and attaches a seccomp-bpf filter pipe on fd 3
-// (--seccomp 3) whenever network/egress denial is active so AF_UNIX socket
-// creation and host Unix socket connections are blocked.
+// /usr/bin/bwrap invocation (wrapped in /usr/bin/pasta for EgressAllowlist),
+// and attaches a seccomp-bpf filter pipe on fd 3 (--seccomp 3) whenever
+// restricted egress (EgressDenyAll or EgressAllowlist) is active so AF_UNIX
+// socket creation and host Unix socket connections are blocked.
 func WrapWithBwrapExec(spec WorkspaceSpec, argv []string, lookup func() (string, error)) (*WrappedCommand, error) {
 	if ProviderHasNativeSandbox(spec.Provider) {
 		return nil, fmt.Errorf("%w: provider %q manages its own sandbox", ErrNestedSandbox, spec.Provider)
@@ -763,6 +792,27 @@ func WrapWithBwrapExec(spec WorkspaceSpec, argv []string, lookup func() (string,
 	launcher, err := lookup()
 	if err != nil {
 		return nil, err
+	}
+	egressMode, err := resolveWorkspaceEgress(spec)
+	if err != nil {
+		isAllowlistRequested := spec.EgressMode == EgressAllowlist ||
+			(spec.EgressMode == "" && spec.EgressPolicy != nil && spec.EgressPolicy.Mode == EgressAllowlist)
+		if isAllowlistRequested && spec.ProxyPort == 0 {
+			return nil, fmt.Errorf("%w: %w", ErrUnsupportedLinuxAllowlist, err)
+		}
+		return nil, err
+	}
+	var prefix []string
+	if egressMode == EgressAllowlist {
+		pastaPath, pErr := pastaLookup()
+		if pErr != nil {
+			return nil, pErr
+		}
+		pastaArgs := buildPastaArgs(spec.ProxyPort)
+		prefix = make([]string, 0, 1+len(pastaArgs)+1)
+		prefix = append(prefix, pastaPath)
+		prefix = append(prefix, pastaArgs...)
+		prefix = append(prefix, "--")
 	}
 	seccompFD := -1
 	var extraFiles []*os.File
@@ -781,20 +831,12 @@ func WrapWithBwrapExec(spec WorkspaceSpec, argv []string, lookup func() (string,
 		}
 		return nil, err
 	}
-	targetArgv := argv
-	if bridge, bErr := bridgedArgv(spec, argv); bErr != nil {
-		for _, f := range extraFiles {
-			_ = f.Close()
-		}
-		return nil, bErr
-	} else if bridge != nil {
-		targetArgv = bridge
-	}
-	out := make([]string, 0, 1+len(bwrapArgs)+1+len(targetArgv))
+	out := make([]string, 0, len(prefix)+1+len(bwrapArgs)+1+len(argv))
+	out = append(out, prefix...)
 	out = append(out, launcher)
 	out = append(out, bwrapArgs...)
 	out = append(out, "--")
-	out = append(out, targetArgv...)
+	out = append(out, argv...)
 	return &WrappedCommand{
 		Argv:       out,
 		ExtraFiles: extraFiles,
@@ -887,7 +929,7 @@ func BuildSeatbeltProfile(spec WorkspaceSpec) (string, error) {
 		b.WriteString("(deny network*)\n")
 	case EgressAllowlist:
 		if spec.ProxyPort <= 0 {
-			return "", errors.New("sandbox: seatbelt allowlist egress requires a positive proxy port (1..65535); ProxySocketPath is only supported on Linux bwrap")
+			return "", errors.New("sandbox: seatbelt allowlist egress requires a positive proxy port (1..65535)")
 		}
 		b.WriteString("(deny network*)\n")
 		b.WriteString("(allow network-outbound (remote ip " + `"localhost:` + strconv.Itoa(spec.ProxyPort) + `"` + "))\n")
@@ -925,13 +967,14 @@ func isSharedHostTmpDir(tmpDir string) bool {
 	return false
 }
 
-// bwrapDeniesNetwork reports whether bwrap should isolate the network namespace
-// and block AF_UNIX sockets for spec.
+// bwrapDeniesNetwork reports whether bwrap should enforce restricted egress
+// and attach the AF_UNIX-denying seccomp-bpf filter for spec (both
+// EgressDenyAll and EgressAllowlist).
 func bwrapDeniesNetwork(spec WorkspaceSpec) bool {
 	mode, err := resolveWorkspaceEgress(spec)
 	// An invalid configuration is refused by buildBwrapArgs; report no
 	// isolation here so no seccomp pipe is opened for a launch that will fail.
-	return err == nil && mode == EgressDenyAll
+	return err == nil && (mode == EgressDenyAll || mode == EgressAllowlist)
 }
 
 // BuildBwrapArgs builds Linux bubblewrap argv flags (before "-- <cmd>") for
@@ -954,12 +997,12 @@ func buildBwrapArgs(spec WorkspaceSpec, seccompFD int) ([]string, error) {
 	if err != nil {
 		isAllowlistRequested := spec.EgressMode == EgressAllowlist ||
 			(spec.EgressMode == "" && spec.EgressPolicy != nil && spec.EgressPolicy.Mode == EgressAllowlist)
-		if isAllowlistRequested && spec.ProxyPort == 0 && strings.TrimSpace(spec.ProxySocketPath) == "" {
+		if isAllowlistRequested && spec.ProxyPort == 0 {
 			return nil, fmt.Errorf("%w: %w", ErrUnsupportedLinuxAllowlist, err)
 		}
 		return nil, err
 	}
-	if egressMode == EgressAllowlist && strings.TrimSpace(spec.ProxySocketPath) == "" {
+	if egressMode == EgressAllowlist && spec.ProxyPort <= 0 {
 		return nil, ErrUnsupportedLinuxAllowlist
 	}
 	var writableRoots []string
@@ -1127,13 +1170,27 @@ func buildBwrapArgs(spec WorkspaceSpec, seccompFD int) ([]string, error) {
 			args = append(args, "--seccomp", strconv.Itoa(seccompFD))
 		}
 	case EgressAllowlist:
-		// Only the per-session proxy socket crosses into the network-less
-		// namespace; WrapWithBwrap and WrapWithBwrapExec bridge argv to it.
-		sockPath, sErr := validateBwrapSocketPath(spec.ProxySocketPath)
-		if sErr != nil {
-			return nil, sErr
+		// WrapWithBwrap / WrapWithBwrapExec runs bwrap inside pasta's isolated
+		// user+network namespace forwarding only ProxyPort. Unshare a child
+		// user namespace restoring host UID/GID and drop all capabilities so
+		// the sandboxed process cannot reconfigure pasta's netns, and attach
+		// the AF_UNIX-denying seccomp filter with zero host socket bind mounts.
+		uid, gid := os.Getuid(), os.Getgid()
+		if uid < 0 {
+			uid = 0
 		}
-		args = append(args, "--bind", sockPath, sockPath, "--unshare-net")
+		if gid < 0 {
+			gid = 0
+		}
+		args = append(args,
+			"--unshare-user",
+			"--uid", strconv.Itoa(uid),
+			"--gid", strconv.Itoa(gid),
+			"--cap-drop", "ALL",
+		)
+		if seccompFD >= 0 {
+			args = append(args, "--seccomp", strconv.Itoa(seccompFD))
+		}
 	case EgressOpen:
 		// Open egress requested explicitly; share host network namespace.
 	default:
@@ -1538,28 +1595,6 @@ func validateProxySocketPath(raw string) (string, error) {
 	}
 	clean := filepath.Clean(trimmed)
 	if !filepath.IsAbs(clean) {
-		return "", fmt.Errorf("sandbox: proxy socket path %q must be absolute", raw)
-	}
-	return clean, nil
-}
-
-// validateBwrapSocketPath validates the proxy socket path as bubblewrap and the
-// in-namespace bridge see it: bwrap runs only on Linux, its --bind arguments
-// and the forwarder's socket argument are POSIX paths, so they are cleaned and
-// checked with POSIX rules whatever the host OS building the argv. On Linux
-// this is identical to validateProxySocketPath (filepath is path there); on
-// another host it no longer turns "/tmp/x" into "\tmp\x" and calls it relative.
-// validateProxySocketPath stays the check for a socket the host itself dials.
-func validateBwrapSocketPath(raw string) (string, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return "", errors.New("sandbox: proxy socket path must not be empty")
-	}
-	if strings.ContainsRune(trimmed, 0) {
-		return "", errors.New("sandbox: proxy socket path contains NUL byte")
-	}
-	clean := path.Clean(trimmed)
-	if !path.IsAbs(clean) {
 		return "", fmt.Errorf("sandbox: proxy socket path %q must be absolute", raw)
 	}
 	return clean, nil

@@ -460,3 +460,108 @@ func TestMCPReadResourceAcceptsRFC3986QueryAndFragmentAndEncodesForGate(t *testi
 		t.Fatalf("server did not receive original unencoded URI %q; got: %+v", uri, readOut)
 	}
 }
+
+func TestMCPTargetAliasingAndDisambiguation(t *testing.T) {
+	f := newFixtureFull(t, map[string]string{flags.HarnessPosture: flags.PostureYolo}, &recordingRunner{})
+	mgr := mcp.NewManager(f.root)
+	t.Cleanup(mgr.CloseAll)
+	f.reg.deps.MCP = mgr
+
+	if err := mgr.RegisterPlugin(&mcp.PluginManifest{
+		SchemaVersion: mcp.OpenPluginStandardVersion,
+		Name:          "weather-plugin",
+		Version:       "1.0.0",
+		Runtime:       mcp.PluginRuntime{Command: "echo", Args: []string{"noop"}},
+		Tools: []mcp.Tool{
+			{
+				Name:        "get_forecast",
+				Description: "Fetch meteorological forecast for a city",
+				InputSchema: json.RawMessage(`{"type":"object","properties":{"city":{"type":"string"}}}`),
+				ReadOnly:    true,
+			},
+			{
+				Name:        "shared_lookup",
+				Description: "Lookup weather records",
+				InputSchema: json.RawMessage(`{"type":"object"}`),
+				ReadOnly:    true,
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.RegisterPlugin(&mcp.PluginManifest{
+		SchemaVersion: mcp.OpenPluginStandardVersion,
+		Name:          "geo-plugin",
+		Version:       "1.0.0",
+		Runtime:       mcp.PluginRuntime{Command: "echo", Args: []string{"noop"}},
+		Tools: []mcp.Tool{
+			{
+				Name:        "shared_lookup",
+				Description: "Lookup geographic coordinates",
+				InputSchema: json.RawMessage(`{"type":"object"}`),
+				ReadOnly:    true,
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	f.pipe.EnableDynamic()
+	if f.pipe.IsActive("mcp_call_tool") {
+		t.Fatal("mcp_call_tool should start inactive in dynamic mode")
+	}
+
+	// 1. Ambiguous bare MCP tool name must fail closed with server:tool candidates and zero mutation.
+	ambRes := f.call("devcouncil_activate_tools", map[string]any{"tools": []string{"shared_lookup"}})
+	if !ambRes.IsError {
+		t.Fatalf("expected disambiguation error for ambiguous bare MCP tool name, got: %s", ambRes.Text)
+	}
+	for _, want := range []string{"geo-plugin:shared_lookup", "weather-plugin:shared_lookup", "server:tool"} {
+		if !strings.Contains(ambRes.Text, want) {
+			t.Errorf("disambiguation error %q missing %q", ambRes.Text, want)
+		}
+	}
+	if f.pipe.IsActive("mcp_call_tool") {
+		t.Fatal("ambiguous MCP activation mutated GroupMCP state")
+	}
+
+	// 2. Unique bare MCP tool name activates GroupMCP and returns mcp_bindings.
+	actRes := f.call("devcouncil_activate_tools", map[string]any{"tools": []string{"get_forecast"}})
+	if actRes.IsError {
+		t.Fatalf("devcouncil_activate_tools([get_forecast]) failed: %s", actRes.Text)
+	}
+	if !f.pipe.IsActive("mcp_call_tool") {
+		t.Fatal("expected GroupMCP (mcp_call_tool) to become active")
+	}
+	var out struct {
+		Activated   []string     `json:"activated"`
+		MCPBindings []mcpBinding `json:"mcp_bindings"`
+	}
+	if err := json.Unmarshal([]byte(actRes.Text), &out); err != nil {
+		t.Fatalf("decoding activate response: %v (%s)", err, actRes.Text)
+	}
+	if len(out.MCPBindings) != 1 ||
+		out.MCPBindings[0].ServerName != "weather-plugin" ||
+		out.MCPBindings[0].ToolName != "get_forecast" ||
+		out.MCPBindings[0].InvokeVia != "mcp_call_tool" {
+		t.Fatalf("unexpected mcp_bindings: %+v", out.MCPBindings)
+	}
+
+	// 3. Explicit server:tool disambiguates shared_lookup cleanly.
+	qualRes := f.call("devcouncil_activate_tools", map[string]any{"tools": []string{"geo-plugin:shared_lookup"}})
+	if qualRes.IsError {
+		t.Fatalf("devcouncil_activate_tools([geo-plugin:shared_lookup]) failed: %s", qualRes.Text)
+	}
+	var out2 struct {
+		MCPBindings []mcpBinding `json:"mcp_bindings"`
+	}
+	if err := json.Unmarshal([]byte(qualRes.Text), &out2); err != nil {
+		t.Fatalf("decoding qualified activate response: %v (%s)", err, qualRes.Text)
+	}
+	if len(out2.MCPBindings) != 1 ||
+		out2.MCPBindings[0].ServerName != "geo-plugin" ||
+		out2.MCPBindings[0].ToolName != "shared_lookup" ||
+		out2.MCPBindings[0].InvokeVia != "mcp_call_tool" {
+		t.Fatalf("unexpected qualified mcp_bindings: %+v", out2.MCPBindings)
+	}
+}
