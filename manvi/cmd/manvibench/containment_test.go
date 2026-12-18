@@ -77,9 +77,13 @@ func TestContainmentProfilesDenyTasksGitAndEnvOnDarwinAndLinux(t *testing.T) {
 		t.Fatalf("BuildBwrapArgs: %v", err)
 	}
 	joined := strings.Join(bwrapArgs, " ")
+	// bench/tasks lies inside bench/, which is masked too, and bwrap cannot
+	// mount a second tmpfs inside a read-only one ("Can't mkdir ...: Read-only
+	// file system"), so the masked set is checked rather than one flag per root:
+	// each must sit at or under a --tmpfs mask.
 	for _, mustMaskDir := range []string{realTasksDir, realDotGit} {
-		if !strings.Contains(joined, "--tmpfs "+mustMaskDir) {
-			t.Errorf("bwrap args missing --tmpfs mask for %s: %s", mustMaskDir, joined)
+		if !maskedByTmpfs(bwrapArgs, mustMaskDir) {
+			t.Errorf("bwrap args leave %s unmasked (no --tmpfs at or above it): %s", mustMaskDir, joined)
 		}
 	}
 	if !strings.Contains(joined, "--ro-bind /dev/null "+realEnvFile) {
@@ -248,4 +252,19 @@ func repoBenchRoot(t *testing.T) string {
 	}
 	t.Fatalf("could not locate bench/tasks directory from working directory")
 	return ""
+}
+
+// maskedByTmpfs reports whether a --tmpfs mount in args covers p: p itself or
+// a directory above it.
+func maskedByTmpfs(args []string, p string) bool {
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] != "--tmpfs" {
+			continue
+		}
+		m := args[i+1]
+		if p == m || strings.HasPrefix(p, strings.TrimSuffix(m, "/")+"/") {
+			return true
+		}
+	}
+	return false
 }
