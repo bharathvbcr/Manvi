@@ -179,7 +179,8 @@ func TestValidateStatus(t *testing.T) {
 	}{
 		{"contract version 0", func(s *devmap.Status) { s.HostContractVersion = 0 }},
 		{"contract version 1 (stale v1)", func(s *devmap.Status) { s.HostContractVersion = 1 }},
-		{"contract version 3 (future v3)", func(s *devmap.Status) { s.HostContractVersion = 3 }},
+		{fmt.Sprintf("contract version %d (stale)", devmap.HostContractVersion-1), func(s *devmap.Status) { s.HostContractVersion = devmap.HostContractVersion - 1 }},
+		{fmt.Sprintf("contract version %d (future)", devmap.HostContractVersion+1), func(s *devmap.Status) { s.HostContractVersion = devmap.HostContractVersion + 1 }},
 		{"reader not ready", func(s *devmap.Status) { s.ReaderReady = false }},
 		{"query not ready", func(s *devmap.Status) { s.QueryReady = false }},
 		{"blank db path", func(s *devmap.Status) { s.DBPath = "   " }},

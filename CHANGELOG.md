@@ -95,6 +95,8 @@ under **Unreleased** in the same commit as the code.
   - Migration: Hosts must read `active_policy_bundle` in `hello` after every attach and `serve.takeover`, and re-apply their bundle with `policy.bundle.verify_and_apply` when it is absent; older protocol 1 servers omit the field.
 - [waylode, serve] The serve contract now declares `PRReviewResult.review_record.verdict` optional (`required: false`). The field comes from DevCouncil's `dc.ReviewRecord`, which gained an explicit verdict after protocol 1 froze that shape, and the regenerated contract had made it required, which breaks protocol 1's additive-only rule (a protocol 1 host may be talking to a server from before the field existed). Manvi still writes `verdict` on every review record; only the contract's requirement changes. Protocol stays 1.
   - Migration: Hosts that vendor contracts/serve.ops.schema.json (Waylode): re-vendor it and its CHECKSUMS line. Read `review_record.verdict` when present; do not refuse a review record that lacks it.
+- [waylode, serve] The serve contract gains an optional `PRReviewResult.pr_gate.blast.completeness_envelope` object (`required: false`, nullable). It comes from DevCouncil's DevMap blast result, which carries a shared completeness envelope (`complete`, `stale`, `truncated`, `walk_incomplete`, `degraded_reasons`, `unattributed`, `schema_version`) since the DevCouncil pin moved to a123c9ee. Additive only; protocol stays 1.
+  - Migration: Hosts that vendor contracts/serve.ops.schema.json (Waylode): re-vendor it and its CHECKSUMS line. Read `pr_gate.blast.completeness_envelope` when present, treat `complete: false` or a non-empty `degraded_reasons` as a partial blast radius, and do not refuse a blast result that lacks the envelope.
 
 ### Added
 

@@ -1,6 +1,7 @@
 package devcouncil
 
 import (
+	"os"
 	"path/filepath"
 	"runtime"
 	"testing"
@@ -130,17 +131,33 @@ func TestProbeUnlistedAdminHEAD(t *testing.T) {
 }
 
 // The refusals are for what git cannot account for, not for every admin dir: a
-// real worktree added, used and removed stays allowed.
+// real worktree added, used and removed stays allowed by the ref guard.
+//
+// `git worktree` is outside DevCouncil's closed git subcommand allowlist since
+// DevCouncil #407 (0de4c8d9a), so typed it is refused by the command policy
+// (policy.RuleCommandGitReadArgument) before it runs. The lifecycle still
+// happens when a script runs it, which the policy sees as one plain command,
+// and there the guard must let every step through.
 func TestW21OrdinaryWorktreeLifecycleStaysAllowed(t *testing.T) {
 	f := shellCommitFixture(t, false)
-	for _, cmd := range []string{
+	steps := []string{
 		"git worktree add -q --detach wts-ok",
 		"git worktree lock wts-ok && git worktree unlock wts-ok",
 		"git worktree remove --force wts-ok",
 		"git worktree prune",
-	} {
-		if res := shell(f, cmd); res.IsError || res.Blocked {
-			t.Errorf("%q was refused: %+v", cmd, res)
+	}
+	for _, cmd := range steps {
+		res := shell(f, cmd)
+		if !res.IsError || !res.Blocked || res.Rule != string(policy.RuleCommandGitReadArgument) {
+			t.Errorf("%q typed: want the command policy's %s refusal, got: %+v", cmd, policy.RuleCommandGitReadArgument, res)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(f.root, "wts-ok")); err == nil {
+		t.Fatal("a refused `git worktree add` created the worktree")
+	}
+	for _, cmd := range steps {
+		if res := shell(f, advScript(t, f, cmd)); res.IsError || res.Blocked {
+			t.Errorf("%q (script) was refused: %+v", cmd, res)
 		}
 	}
 }
