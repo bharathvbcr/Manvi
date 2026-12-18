@@ -17,6 +17,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/bharathvbcr/Manvi/manvi/childenv"
 	"github.com/bharathvbcr/Manvi/manvi/sandbox"
 )
 
@@ -54,7 +55,7 @@ func run(args []string) int {
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
-	cmd.Env = withProxyEnv(os.Environ(), bridge.URL())
+	cmd.Env = withProxyEnv(childenv.Inherit(), bridge.URL())
 
 	if err := cmd.Start(); err != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "manvi-proxy-bridge: exec %q: %v\n", cmdArgs[0], err)
