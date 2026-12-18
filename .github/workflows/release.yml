@@ -335,6 +335,7 @@ jobs:
           WAYLODE_RUN_URL: ${{ needs.consumer-gate.outputs.waylode_run_url }}
           VANI_RUN_URL: ${{ needs.consumer-gate.outputs.vani_run_url }}
           RELEASE_UNSIGNED: ${{ needs.gate.outputs.signing == 'unsigned' && '1' || '0' }}
+          WAYLODE_RELEASE_MANIFEST_SIGNING_KEY: ${{ secrets.WAYLODE_RELEASE_MANIFEST_SIGNING_KEY }}
         run: bash scripts/release-publish.sh
 
       - name: Notify downstream consumers
