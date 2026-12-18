@@ -126,18 +126,22 @@ const serverKeepToolUses = 3
 // Its exact wording is not documented; a short one is the honest estimate.
 const clearedPlaceholder = "[tool result cleared]"
 
-// CompactionTarget identifies the provider and model a request is being
-// budgeted for, so token counting can skip reasoning blocks that
-// llm.PrepareHistoryFor will strip before sending. A zero CompactionTarget
-// (nil Provider) preserves legacy behavior and counts all reasoning blocks.
+// CompactionTarget identifies the provider, model, and tool-history wire mode
+// a request is being budgeted for, so token counting can skip reasoning blocks
+// that llm.FilterReplayHistoryFor will strip before sending and include
+// <tool_call>/<tool_response> wrapper overhead when TextOnlyToolHistory is
+// enabled. A zero CompactionTarget (nil Provider, native tool mode) preserves
+// legacy behavior and counts all reasoning blocks with native tool scaffolding.
 //
-// Scope limitation: CompactionTarget accounts only for llm.PrepareHistoryFor
+// Scope limitation: CompactionTarget accounts only for replay-filtering
 // reasoning drops (and the resulting omission of emptied reasoning-only
-// assistant messages). It does not mirror other Loop.assembleRequest filters
-// such as withoutSystemMessages or log.StripStale.
+// assistant messages) and text-fallback tool-block wrapper overhead. It does
+// not mirror other Loop.assembleRequest filters such as withoutSystemMessages
+// or log.StripStale.
 type CompactionTarget struct {
-	Provider llm.Provider
-	Model    string
+	Provider            llm.Provider
+	Model               string
+	TextOnlyToolHistory bool
 }
 
 // EstimateAfterServerClearing estimates the request once the server has cleared
@@ -531,9 +535,11 @@ func planCompactionFor(
 			}
 			var textTokens int
 			if cache != nil && len(msg.Content) == 1 && textCount == 1 && images == 0 &&
-				i < len(cache.msgs) && cache.msgs[i].kind == cbToolResultText && cache.msgs[i].text1 == text {
-				// countMessageBlocks adds 8 for ToolResultBlock + 4 for message scaffolding.
-				textTokens = int(float64(cache.msgs[i].tokens-12) * scale)
+				i < len(cache.msgs) && cache.msgs[i].kind == cbToolResultText &&
+				cache.msgs[i].textOnlyTools == target.TextOnlyToolHistory && cache.msgs[i].text1 == text {
+				// countMessageBlocks adds toolResultBlockOverhead + 4 for message scaffolding.
+				overhead := toolResultBlockOverhead(target.TextOnlyToolHistory) + 4
+				textTokens = int(float64(cache.msgs[i].tokens-overhead) * scale)
 			} else {
 				textTokens = estimate(text)
 			}
@@ -987,6 +993,28 @@ func ImageTokens(b llm.ImageBlock) int {
 	return min(w*h, maxImageTokens)
 }
 
+var (
+	textToolResultWrapperTokens = prompt.EstimateTokens("<tool_response>\n") +
+		prompt.EstimateTokens("\n</tool_response>")
+	textToolCallWrapperTokens = prompt.EstimateTokens("<tool_call>\n{\"name\":\"") +
+		prompt.EstimateTokens("\",\"arguments\":") +
+		prompt.EstimateTokens("}\n</tool_call>")
+)
+
+func toolResultBlockOverhead(textOnlyTools bool) int {
+	if textOnlyTools {
+		return textToolResultWrapperTokens
+	}
+	return 8
+}
+
+func toolCallBlockOverhead(textOnlyTools bool) int {
+	if textOnlyTools {
+		return textToolCallWrapperTokens
+	}
+	return 12
+}
+
 func countMessageBlocks(msg llm.Message, target CompactionTarget, cache *TokenCache) int {
 	if onCountMessageBlocks != nil {
 		onCountMessageBlocks(msg)
@@ -1015,11 +1043,11 @@ func countMessageBlocks(msg llm.Message, target CompactionTarget, cache *TokenCa
 					total += cache.ImageTokens(ib)
 				}
 			}
-			total += 8
+			total += toolResultBlockOverhead(target.TextOnlyToolHistory)
 		case llm.ToolCallBlock:
 			total += prompt.EstimateTokens(block.Name)
 			total += prompt.EstimateTokensBytes(block.Arguments)
-			total += 12
+			total += toolCallBlockOverhead(target.TextOnlyToolHistory)
 		}
 	}
 	if !replayable && keptBlocks == 0 {
@@ -1070,16 +1098,17 @@ type cachedBlock struct {
 }
 
 type cachedMessage struct {
-	role       llm.Role
-	replayable bool
-	tokens     int
-	blockCount int
-	kind       cachedBlockKind
-	text1      string
-	text2      string
-	imgLen     int
-	imgHash    uint64
-	blocks     []cachedBlock
+	role          llm.Role
+	replayable    bool
+	textOnlyTools bool
+	tokens        int
+	blockCount    int
+	kind          cachedBlockKind
+	text1         string
+	text2         string
+	imgLen        int
+	imgHash       uint64
+	blocks        []cachedBlock
 }
 
 // TokenCache memoizes raw (uncalibrated) token counts for the system prompt,
@@ -1256,21 +1285,22 @@ func (c *TokenCache) countMessages(messages []llm.Message, target CompactionTarg
 		}
 	}
 	total := 0
+	textOnlyTools := target.TextOnlyToolHistory
 	for i, msg := range messages {
 		replayable := llm.MessageReasoningReplayable(msg, target.Provider, target.Model)
-		if c.messageMatches(&c.msgs[i], msg, replayable) {
+		if c.messageMatches(&c.msgs[i], msg, replayable, textOnlyTools) {
 			total += c.msgs[i].tokens
 			continue
 		}
 		tok := countMessageBlocks(msg, target, c)
-		c.storeMessage(&c.msgs[i], msg, replayable, tok)
+		c.storeMessage(&c.msgs[i], msg, replayable, textOnlyTools, tok)
 		total += tok
 	}
 	return total
 }
 
-func (c *TokenCache) messageMatches(e *cachedMessage, msg llm.Message, replayable bool) bool {
-	if e.kind == cbUncacheable || e.role != msg.Role || e.replayable != replayable || e.blockCount != len(msg.Content) {
+func (c *TokenCache) messageMatches(e *cachedMessage, msg llm.Message, replayable, textOnlyTools bool) bool {
+	if e.kind == cbUncacheable || e.role != msg.Role || e.replayable != replayable || e.textOnlyTools != textOnlyTools || e.blockCount != len(msg.Content) {
 		return false
 	}
 	switch e.kind {
@@ -1357,12 +1387,13 @@ func (c *TokenCache) blockMatches(e *cachedBlock, b llm.ContentBlock) bool {
 	}
 }
 
-func (c *TokenCache) storeMessage(e *cachedMessage, msg llm.Message, replayable bool, tokens int) {
+func (c *TokenCache) storeMessage(e *cachedMessage, msg llm.Message, replayable, textOnlyTools bool, tokens int) {
 	*e = cachedMessage{
-		role:       msg.Role,
-		replayable: replayable,
-		tokens:     tokens,
-		blockCount: len(msg.Content),
+		role:          msg.Role,
+		replayable:    replayable,
+		textOnlyTools: textOnlyTools,
+		tokens:        tokens,
+		blockCount:    len(msg.Content),
 	}
 	if len(msg.Content) == 1 {
 		switch b := msg.Content[0].(type) {

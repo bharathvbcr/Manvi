@@ -351,6 +351,119 @@ func TestPrepareHistoryEmptiedAssistantMergesAdjacentUsersAndRecordsDrop(t *test
 	}
 }
 
+func TestTwoStageHistoryPreparationMatchesPrepareHistoryForContext(t *testing.T) {
+	target := textOnlyToolStub{
+		nonReplayableStub: nonReplayableStub{silentProvider: silentProvider{name: "local"}},
+		textOnlyModels:    map[string]bool{"gemma-chat": true},
+	}
+
+	t.Run("emptied assistant between tool result and follow-up user sets MergedAdjacentUser", func(t *testing.T) {
+		history := []Message{
+			{Role: RoleUser, Content: []ContentBlock{TextBlock{Text: "inspect main.go"}}},
+			assistantWith("local", "gemma-chat",
+				ReasoningBlock{Text: "plan tool call"},
+				ToolCallBlock{ID: "call_1", Name: "read_file", Arguments: json.RawMessage(`{"path":"main.go"}`)}),
+			{Role: RoleUser, Content: []ContentBlock{
+				ToolResultBlock{ToolCallID: "call_1", Content: []ContentBlock{TextBlock{Text: "package main"}}},
+			}},
+			assistantWith("local", "gemma-chat", ReasoningBlock{Text: "truncated thinking only"}),
+			{Role: RoleUser, Content: []ContentBlock{TextBlock{Text: "continue"}}},
+		}
+
+		// Stage 1 must strip non-replayable reasoning and the emptied assistant
+		// while preserving ToolCallBlock and ToolResultBlock in structured form.
+		stage1 := FilterReplayHistoryFor(history, target, "gemma-chat")
+		if len(stage1.Messages) != 4 {
+			t.Fatalf("stage 1 messages = %d, want 4 (structured tool result not merged yet)", len(stage1.Messages))
+		}
+		if len(stage1.Messages[1].ToolCalls()) != 1 {
+			t.Fatalf("stage 1 lost ToolCallBlock: %+v", stage1.Messages[1].Content)
+		}
+		if _, ok := stage1.Messages[2].Content[0].(ToolResultBlock); !ok {
+			t.Fatalf("stage 1 lost ToolResultBlock: %+v", stage1.Messages[2].Content)
+		}
+		if len(stage1.Drops) != 2 || !stage1.Drops[1].Emptied || stage1.Drops[1].MergedAdjacentUser {
+			t.Fatalf("stage 1 drops = %+v, want drop[1] Emptied=true MergedAdjacentUser=false before lowering", stage1.Drops)
+		}
+
+		// Stage 2 lowers tool blocks, merges the lowered tool result with the
+		// follow-up user message, and sets MergedAdjacentUser without mutating
+		// stage1.Drops.
+		gotMsgs, gotDrops := stage1.LowerToolHistoryContext(context.Background(), target, "gemma-chat")
+		if stage1.Drops[1].MergedAdjacentUser {
+			t.Fatal("LowerToolHistoryContext mutated stage1.Drops in place")
+		}
+		if len(gotMsgs) != 3 {
+			t.Fatalf("stage 2 messages = %d, want 3 after lowering + user merge", len(gotMsgs))
+		}
+		if len(gotDrops) != 2 || !gotDrops[1].Emptied || !gotDrops[1].MergedAdjacentUser {
+			t.Fatalf("stage 2 drops = %+v, want drop[1] Emptied=true MergedAdjacentUser=true", gotDrops)
+		}
+
+		// Composed PrepareHistoryForContext must match Stage 1 + Stage 2 identically.
+		wantMsgs, wantDrops := PrepareHistoryForContext(context.Background(), history, target, "gemma-chat")
+		gotJSON, err := json.Marshal(struct {
+			M []Message
+			D []Drop
+		}{gotMsgs, gotDrops})
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantJSON, err := json.Marshal(struct {
+			M []Message
+			D []Drop
+		}{wantMsgs, wantDrops})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(gotJSON) != string(wantJSON) {
+			t.Fatalf("two-stage output differs from PrepareHistoryForContext:\ngot:  %s\nwant: %s", gotJSON, wantJSON)
+		}
+	})
+
+	t.Run("emptied assistant between image tool result and follow-up user does not merge", func(t *testing.T) {
+		history := []Message{
+			{Role: RoleUser, Content: []ContentBlock{
+				ToolResultBlock{
+					ToolCallID: "call_img",
+					Content: []ContentBlock{
+						TextBlock{Text: "screenshot"},
+						ImageBlock{MediaType: "image/png", Data: []byte{1, 2, 3}},
+					},
+				},
+			}},
+			assistantWith("local", "gemma-chat", ReasoningBlock{Text: "thinking only"}),
+			{Role: RoleUser, Content: []ContentBlock{TextBlock{Text: "describe it"}}},
+		}
+
+		gotMsgs, gotDrops := PrepareHistoryForContext(context.Background(), history, target, "gemma-chat")
+		if len(gotMsgs) != 2 {
+			t.Fatalf("expected 2 unmerged messages (hoisted ImageBlock blocks merge), got %d", len(gotMsgs))
+		}
+		if len(gotDrops) != 1 || !gotDrops[0].Emptied || gotDrops[0].MergedAdjacentUser {
+			t.Fatalf("drops = %+v, want Emptied=true MergedAdjacentUser=false", gotDrops)
+		}
+	})
+
+	t.Run("emptied assistant between text user and following tool result sets MergedAdjacentUser", func(t *testing.T) {
+		history := []Message{
+			{Role: RoleUser, Content: []ContentBlock{TextBlock{Text: "first"}}},
+			assistantWith("local", "gemma-chat", ReasoningBlock{Text: "thinking only"}),
+			{Role: RoleUser, Content: []ContentBlock{
+				ToolResultBlock{ToolCallID: "call_2", Content: []ContentBlock{TextBlock{Text: "ok"}}},
+			}},
+		}
+
+		gotMsgs, gotDrops := PrepareHistoryForContext(context.Background(), history, target, "gemma-chat")
+		if len(gotMsgs) != 1 || gotMsgs[0].Role != RoleUser || len(gotMsgs[0].Content) != 2 {
+			t.Fatalf("expected 1 merged user message with 2 blocks, got %+v", gotMsgs)
+		}
+		if len(gotDrops) != 1 || !gotDrops[0].Emptied || !gotDrops[0].MergedAdjacentUser {
+			t.Fatalf("drops = %+v, want Emptied=true MergedAdjacentUser=true", gotDrops)
+		}
+	})
+}
+
 func TestPrepareHistoryPreservesAlternatingHistoryUntouched(t *testing.T) {
 	history := []Message{
 		{Role: RoleUser, Content: []ContentBlock{TextBlock{Text: "hello"}}},
