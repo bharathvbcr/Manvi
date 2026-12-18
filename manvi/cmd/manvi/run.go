@@ -304,14 +304,15 @@ func runHeadless(out, notes io.Writer, reg *flags.Registry, args []string) (err 
 		prepareSessionTools(reg, log, turnTools, provider.Name())
 	}
 	promptOpts := PromptOptions{
-		Provider:             provider.Name(),
-		TaskToolsOffered:     taskToolsOffered(turnTools, coreOnly),
-		BatchOffered:         batchToolOffered(turnTools, coreOnly),
-		ArtifactToolsOffered: artifactToolsOffered(turnTools, coreOnly),
-		SubagentToolsOffered: subagentToolsOffered(turnTools, coreOnly),
-		DynamicTools:         dynamic,
-		ActiveGroups:         turnTools.ActiveGroups(),
-		CodeMapAvailable:     codeMapAvailable(caps, turnTools, dynamic, coreOnly),
+		Provider:                provider.Name(),
+		TaskToolsOffered:        taskToolsOffered(turnTools, coreOnly),
+		BatchOffered:            batchToolOffered(turnTools, coreOnly),
+		ArtifactToolsOffered:    artifactToolsOffered(turnTools, coreOnly),
+		SubagentToolsOffered:    subagentToolsOffered(turnTools, coreOnly),
+		DynamicTools:            dynamic,
+		ActiveGroups:            turnTools.ActiveGroups(),
+		AvailableExtendedGroups: turnTools.ExtendedGroups(),
+		CodeMapAvailable:        codeMapAvailable(caps, turnTools, dynamic, coreOnly),
 		// No first-party fetch exists here, so this is false on any harness
 		// without an MCP server attached — and the prompt then says nothing
 		// about checking documentation rather than instructing work whose only
@@ -408,7 +409,8 @@ func runHeadless(out, notes io.Writer, reg *flags.Registry, args []string) (err 
 	// alone was reporting a fraction as a whole: on a fan-out the children are
 	// where the work happens, so the figure a benchmark records was the small
 	// part of the bill.
-	sink.Emit(usageEvent(turnUsage(provider, model, outcome), meter.ByModel()))
+	usageEv := usageEvent(turnUsage(provider, model, outcome), meter.ByModel())
+	sink.Emit(usageEv)
 	if delegated := meter.Total(); delegated.Any() {
 		_, _ = fmt.Fprintf(notes, "manvi: of that, %d in / %d out was spent by sub-agents\n",
 			delegated.InputTokens, delegated.OutputTokens)
@@ -426,6 +428,13 @@ func runHeadless(out, notes io.Writer, reg *flags.Registry, args []string) (err 
 			_, _ = fmt.Fprintf(notes, "manvi: %s\n", n.Text)
 		}
 	}
+	turnEvents := log.Events()
+	if appendedFrom < len(turnEvents) {
+		turnEvents = turnEvents[appendedFrom:]
+	} else {
+		turnEvents = nil
+	}
+	sink.Emit(runSummaryEvent(outcome, countTurnToolErrors(turnEvents), usageEv, providerName+"/"+model))
 	return outputStatus(outcomeStatus(outcome), notes, scrubber.Clean, faceFailure(sink), answerErr)
 }
 

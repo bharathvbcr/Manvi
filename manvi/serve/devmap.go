@@ -358,6 +358,48 @@ func (w *PooledDevmap) Dead(ctx context.Context) (mapclient.DeadResult, error) {
 	return c.Dead(ctx)
 }
 
+// Deps returns outbound dependency edges for a file or symbol, counted as in flight.
+func (w *PooledDevmap) Deps(ctx context.Context, file string) (mapclient.Result[mapclient.Edge], error) {
+	c, done, err := w.open()
+	if err != nil {
+		return mapclient.Result[mapclient.Edge]{}, err
+	}
+	defer done()
+	return c.Deps(ctx, file)
+}
+
+// Seed runs `devmap seed` to provision or synchronize a linked worktree's index
+// from a registered donor checkout, counted as in flight.
+func (w *PooledDevmap) Seed(ctx context.Context, opts mapclient.SeedOptions) (*mapclient.SeedReport, error) {
+	c, done, err := w.open()
+	if err != nil {
+		return nil, err
+	}
+	defer done()
+	return c.Seed(ctx, opts)
+}
+
+// Build runs `devmap build` for this root, counted as in flight.
+func (w *PooledDevmap) Build(ctx context.Context, timeout time.Duration) (*mapclient.BuildReport, error) {
+	c, done, err := w.open()
+	if err != nil {
+		return nil, err
+	}
+	defer done()
+	return c.Build(ctx, timeout)
+}
+
+// BuildSeedFrom runs `devmap build --seed-from <seedFrom>` for this root,
+// counted as in flight.
+func (w *PooledDevmap) BuildSeedFrom(ctx context.Context, seedFrom string, timeout time.Duration) (*mapclient.BuildReport, error) {
+	c, done, err := w.open()
+	if err != nil {
+		return nil, err
+	}
+	defer done()
+	return c.BuildSeedFrom(ctx, seedFrom, timeout)
+}
+
 // Advanced is the DevmapClient and ScanDevmap advanced query, counted as in flight.
 func (w *PooledDevmap) Advanced(ctx context.Context, q mapclient.AdvancedQuery) (mapclient.AdvancedResult, error) {
 	c, done, err := w.open()
@@ -378,27 +420,6 @@ func (w *PooledDevmap) Extended(ctx context.Context, q devmapext.Query) (mapclie
 	}
 	defer done()
 	return devmapext.Run(ctx, c, q)
-}
-
-// Seed runs `devmap --json seed` against this root's client, counted as in flight.
-func (w *PooledDevmap) Seed(ctx context.Context, opts mapclient.SeedOptions) (*mapclient.SeedReport, error) {
-	c, done, err := w.open()
-	if err != nil {
-		return nil, err
-	}
-	defer done()
-	return c.Seed(ctx, opts)
-}
-
-// BuildSeedFrom runs `devmap --json build --seed-from <seedFrom>` against this
-// root's client, counted as in flight.
-func (w *PooledDevmap) BuildSeedFrom(ctx context.Context, seedFrom string, timeout time.Duration) (*mapclient.BuildReport, error) {
-	c, done, err := w.open()
-	if err != nil {
-		return nil, err
-	}
-	defer done()
-	return c.BuildSeedFrom(ctx, seedFrom, timeout)
 }
 
 // Close terminates every pooled warm `devmap mcp` subprocess and reports any
