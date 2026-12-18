@@ -93,6 +93,25 @@ jobs:
             if (problems.length) { console.error(problems.join("\n")); process.exit(1); }
           '
 
+      - name: Verify crates workspace loads at the synced commit
+        shell: bash
+        env:
+          commit: ${{ steps.sync.outputs.commit }}
+        run: |
+          set -euo pipefail
+          case "$commit" in
+            *[!0-9a-f]*|"") echo "ERROR: invalid commit: $commit" >&2; exit 1 ;;
+          esac
+          [ "${#commit}" -eq 40 ] || { echo "ERROR: commit is not 40 hex characters: $commit" >&2; exit 1; }
+          devcouncil_dir="$(cd .. && pwd)/DevCouncil"
+          rm -rf "$devcouncil_dir"
+          mkdir -p "$devcouncil_dir"
+          git -C "$devcouncil_dir" init --quiet
+          git -C "$devcouncil_dir" remote add origin https://github.com/bharathvbcr/DevCouncil.git
+          git -C "$devcouncil_dir" fetch --depth 1 origin "$commit"
+          git -C "$devcouncil_dir" checkout --detach --quiet FETCH_HEAD
+          cargo metadata --manifest-path crates/Cargo.toml --no-deps --offline >/dev/null
+
       - name: Verify pin-sync tests
         run: node --test scripts/sync-devcouncil-pin.test.mjs
 
@@ -123,6 +142,7 @@ jobs:
           - Updated DevCouncil commit in \`scripts/module-pins.txt\`
           - Updated pinned \`DEVCOUNCIL_RELEASE_TAG\` in \`scripts/install.sh\`
           - Moved the DevCouncil requirement in \`manvi/go.mod\` / \`go.sum\` to the same commit
+          - Verified \`crates/Cargo.toml\` loads against the synced DevCouncil commit (\`cargo metadata --no-deps --offline\`)
           - Not done here: re-read the workbench/dc-store schema at the pin (\`manvi/internal/contract/docs_pins_test.go\`), re-vendor \`contracts/\`, and run the live-contract tests
           EOF
           )

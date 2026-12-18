@@ -532,7 +532,12 @@ jobs:
           ls -la crates
           members="$(cargo metadata --no-deps --format-version 1 --manifest-path crates/Cargo.toml | jq -r '.packages[].name' | tr -d '\r' | sort | tr '\n' ' ')"
           echo "cargo loaded: $members"
-          for member in dc-evidence dc-glob dc-grep dc-parse-repair dc-proc dc-redact dc-store dc-verify; do
+          expected="$(git ls-files -s -- crates | tr -d '\r' | awk '$1 == "120000" { sub(/^crates\//, "", $4); print $4 }' | sort)"
+          if [ -z "$expected" ]; then
+            echo "no symlinked crates found under crates/" >&2
+            exit 1
+          fi
+          for member in $expected; do
             case " $members " in
               *" $member "*) ;;
               *) echo "cargo does not see crates/$member as a workspace member" >&2; exit 1 ;;
