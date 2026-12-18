@@ -546,7 +546,12 @@ step "Go — dependency surface"
 # policy guards in manvi/serve/policy.go.
 # modernc.org/sqlite (and its pure-Go transitive packages) provides indexed WAL
 # session persistence with on-demand event paging (manvi/session/store_sqlite.go).
-allowed_base='github\.com/awnumar/(memguard|memcall)|golang\.org/x/(crypto|exp|sys)|github\.com/bharathvbcr/DevCouncil/backend/go_orchestrator|mvdan\.cc/sh/v3|modernc\.org/(sqlite|libc|mathutil|memory)|github\.com/dustin/go-humanize|github\.com/google/uuid|github\.com/mattn/go-isatty|github\.com/ncruces/go-strftime|github\.com/remyoudompheng/bigfft'
+# github.com/bharathvbcr/Manvi/hosttelemetry is this repository's own host
+# telemetry module (hosttelemetry/, adopted in 181b93e8): host memory, swap and
+# load snapshots for admission gating in manvi/serve and manvi/devcouncil. It is
+# a separate module required by version, so it is listed here rather than
+# excluded with manvi itself; its one requirement, golang.org/x/sys, is listed.
+allowed_base='github\.com/bharathvbcr/Manvi/hosttelemetry|github\.com/awnumar/(memguard|memcall)|golang\.org/x/(crypto|exp|sys)|github\.com/bharathvbcr/DevCouncil/backend/go_orchestrator|mvdan\.cc/sh/v3|modernc\.org/(sqlite|libc|mathutil|memory)|github\.com/dustin/go-humanize|github\.com/google/uuid|github\.com/mattn/go-isatty|github\.com/ncruces/go-strftime|github\.com/remyoudompheng/bigfft'
 allowed_nocgo="^(${allowed_base})(/|$)"
 # The shipped configuration adds the Gusset engine's Go side: the cgo wrapper
 # and its FFI package. Nothing else may arrive with cgo.
