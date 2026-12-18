@@ -1066,6 +1066,10 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 				Severity:   f.Severity,
 				Summary:    truncateReviewText(f.Summary, 1024),
 				Location:   loc,
+				Quote:      truncateReviewText(f.Quote, 1024),
+				Persona:    f.Persona,
+				Category:   f.Category,
+				Confidence: f.Confidence,
 				Resolution: dc.ResolutionOpen,
 			})
 			seen := recordedFinding{record: len(recordFindings) - 1, inline: -1}
@@ -1117,21 +1121,26 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		critSum := sha256.Sum256([]byte("pr-review:" + params.BaseSHA + ".." + params.HeadSHA))
 		criterionSHA256 = hex.EncodeToString(critSum[:])
 	}
-	record := dc.ReviewRecord{
-		Schema:                dc.ReviewRecordSchema,
-		TaskID:                taskID,
-		AcceptanceCriterionID: acceptanceCriterionID,
-		SubjectHash:           subjectHash,
-		CriterionSHA256:       criterionSHA256,
-		Harness:               "manvi-serve",
-		Rubric:                rubric,
-		Isolation: dc.ReviewIsolation{
+	verdict := prVerdict(gate, completedCount, len(personas), recordFindings, prReviewIncomplete(diffScope.FilesOmitted), unanchored, reviewersAtCap, diffScope.IncrementalFromSHA, len(diffScope.FilesSkipped), verification.Checks)
+	recordVerdict := dc.VerdictPassed
+	if verdict.Recommendation == PRVerdictChangesRequired || isoProbe != dc.IsolationPassed {
+		recordVerdict = dc.VerdictFailed
+	}
+	record := dc.NewReviewRecord(
+		taskID,
+		acceptanceCriterionID,
+		subjectHash,
+		criterionSHA256,
+		"manvi-serve",
+		rubric,
+		dc.ReviewIsolation{
 			Probe:  isoProbe,
 			Detail: isoDetail,
 		},
-		Reviewers: reviewerRuns,
-		Findings:  recordFindings,
-	}
+		reviewerRuns,
+		recordFindings,
+		recordVerdict,
+	)
 
 	keyID, privKey, pubKeyB64, keyErr := m.signingKey()
 	if keyErr != nil {
@@ -1155,7 +1164,6 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		storeReviewID = id
 	}
 
-	verdict := prVerdict(gate, completedCount, len(personas), recordFindings, prReviewIncomplete(diffScope.FilesOmitted), unanchored, reviewersAtCap, diffScope.IncrementalFromSHA, len(diffScope.FilesSkipped), verification.Checks)
 	gateDigest, err := prGateDigest(gate)
 	if err != nil {
 		return zero, &Error{Code: ErrInternal, Message: err.Error()}
@@ -2354,13 +2362,15 @@ func invokeMeteredReviewResponse(ctx context.Context, provider llm.Provider, req
 }
 
 type personaFinding struct {
-	ID       string
-	Severity dc.FindingSeverity
-	Path     string
-	Line     int
-	Quote    string
-	Summary  string
-	Persona  string
+	ID         string
+	Severity   dc.FindingSeverity
+	Path       string
+	Line       int
+	Quote      string
+	Summary    string
+	Persona    string
+	Category   string
+	Confidence string
 }
 
 // reviewReply is the JSON a reviewer is asked to return. Findings is a
@@ -2369,12 +2379,14 @@ type personaFinding struct {
 type reviewReply struct {
 	Summary  string `json:"summary"`
 	Findings *[]struct {
-		ID       string `json:"id"`
-		Severity string `json:"severity"`
-		Path     string `json:"path"`
-		Line     int    `json:"line"`
-		Quote    string `json:"quote"`
-		Summary  string `json:"summary"`
+		ID         string `json:"id"`
+		Severity   string `json:"severity"`
+		Path       string `json:"path"`
+		Line       int    `json:"line"`
+		Quote      string `json:"quote"`
+		Summary    string `json:"summary"`
+		Category   string `json:"category,omitempty"`
+		Confidence string `json:"confidence,omitempty"`
 	} `json:"findings"`
 }
 
@@ -2418,13 +2430,15 @@ func parsePersonaResponse(persona, raw string) (string, []personaFinding, error)
 			sev = dc.SeverityNit
 		}
 		out = append(out, personaFinding{
-			ID:       strings.TrimSpace(f.ID),
-			Severity: sev,
-			Path:     strings.TrimSpace(f.Path),
-			Line:     f.Line,
-			Quote:    f.Quote,
-			Summary:  strings.TrimSpace(f.Summary),
-			Persona:  persona,
+			ID:         strings.TrimSpace(f.ID),
+			Severity:   sev,
+			Path:       strings.TrimSpace(f.Path),
+			Line:       f.Line,
+			Quote:      f.Quote,
+			Summary:    strings.TrimSpace(f.Summary),
+			Persona:    persona,
+			Category:   strings.TrimSpace(f.Category),
+			Confidence: strings.TrimSpace(f.Confidence),
 		})
 	}
 	return strings.TrimSpace(parsed.Summary), out, nil
