@@ -1,0 +1,9 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "The agent loop now scales its compaction threshold floor (`ContextWindow / 3`, between 256 and 4096 tokens), its chat-template overhead (`min(2048, window / 8)`), the tool-result byte cap floor and the overflow-recovery inferred ceiling for context windows below 12288 tokens, so local models served with 2K–8K windows compact proactively and recover from context-length errors instead of repeatedly overflowing. Budgets for windows above 12288 tokens are unchanged.",
+  "pr": 560
+}

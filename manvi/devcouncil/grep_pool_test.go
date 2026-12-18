@@ -59,9 +59,10 @@ func TestGrepPartitionedSubsearchesRunConcurrentlyUpToBound(t *testing.T) {
 	defer srv.Close()
 
 	standin := installStandin(t, "dcgrep-pool", standinSpec{
-		Mode:           "dcgrep-concurrency",
-		RealGrep:       testsupport.DCGrep(t),
-		CoordinatorURL: srv.URL,
+		Mode:                "dcgrep-concurrency",
+		RealGrep:            testsupport.DCGrep(t),
+		CoordinatorURL:      srv.URL,
+		DisableExcludePaths: true,
 	})
 	f.reg.deps.Grep = dcgrep.New(standin, f.root)
 
@@ -133,10 +134,11 @@ func TestGrepPartitionedSubsearchCancelsSiblingsOnError(t *testing.T) {
 	defer srv.Close()
 
 	standin := installStandin(t, "dcgrep-cancel", standinSpec{
-		Mode:           "dcgrep-concurrency",
-		RealGrep:       testsupport.DCGrep(t),
-		CoordinatorURL: srv.URL,
-		FailTarget:     failTarget,
+		Mode:                "dcgrep-concurrency",
+		RealGrep:            testsupport.DCGrep(t),
+		CoordinatorURL:      srv.URL,
+		FailTarget:          failTarget,
+		DisableExcludePaths: true,
 	})
 	f.reg.deps.Grep = dcgrep.New(standin, f.root)
 
@@ -178,6 +180,13 @@ func TestGrepPartitionedSubsearchDeterministicFolding(t *testing.T) {
 	if err := os.WriteFile(binPath, append([]byte("match\n"), 0x00, 0x01, 0x02), 0o600); err != nil {
 		t.Fatal(err)
 	}
+
+	standin := installStandin(t, "dcgrep-fold", standinSpec{
+		Mode:                "dcgrep-concurrency",
+		RealGrep:            testsupport.DCGrep(t),
+		DisableExcludePaths: true,
+	})
+	f.reg.deps.Grep = dcgrep.New(standin, f.root)
 
 	payload := f.payload("devcouncil_grep", map[string]any{
 		"pattern":         "match",
@@ -226,6 +235,74 @@ func TestGrepPartitionedSubsearchDeterministicFolding(t *testing.T) {
 	skipped := jsonObj(t, payload["skipped"], "skipped")
 	if skipped["binary"] != float64(1) {
 		t.Fatalf("skipped.binary = %v, want 1", skipped["binary"])
+	}
+	withheld := jsonObj(t, payload["withheld"], "withheld")
+	rules := jsonObj(t, withheld["rules"], "withheld.rules")
+	if rules[".env"] != "path.secret_read" {
+		t.Fatalf("withheld rules = %v, want .env under path.secret_read", rules)
+	}
+}
+
+// TestGrepExcludePathsSpawnsSingleSearchWhenFileWithheld verifies that when
+// dcgrep advertises exclude_paths support and a file like .env is withheld,
+// devcouncil_grep runs a single post-listing search with exclude_paths rather
+// than partitioning the tree into per-directory subsearches.
+func TestGrepExcludePathsSpawnsSingleSearchWhenFileWithheld(t *testing.T) {
+	f := newFixture(t)
+	writeRepoFile(t, f.root, ".env", "TOKEN=needle\n")
+
+	const numDirs = 12
+	for i := range numDirs {
+		writeRepoFile(t, f.root, fmt.Sprintf("dir%02d/a.txt", i), fmt.Sprintf("needle in %02d\n", i))
+	}
+
+	var (
+		mu       sync.Mutex
+		spawns   int
+		excludes []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		spawns++
+		excludes = append(excludes, r.URL.Query().Get("exclude"))
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	standin := installStandin(t, "dcgrep-exclude", standinSpec{
+		Mode:           "dcgrep-concurrency",
+		RealGrep:       testsupport.DCGrep(t),
+		CoordinatorURL: srv.URL,
+	})
+	f.reg.deps.Grep = dcgrep.New(standin, f.root)
+
+	payload := f.payload("devcouncil_grep", map[string]any{
+		"pattern":         "needle",
+		"include_ignored": true,
+	})
+
+	mu.Lock()
+	gotSpawns := spawns
+	gotExcludes := append([]string(nil), excludes...)
+	mu.Unlock()
+
+	if gotSpawns != 1 {
+		t.Fatalf("post-listing search spawns = %d, want 1 (excludes=%v)", gotSpawns, gotExcludes)
+	}
+	if len(gotExcludes) != 1 || gotExcludes[0] != ".env" {
+		t.Fatalf("exclude_paths passed to search = %v, want [\".env\"]", gotExcludes)
+	}
+
+	gotPaths := grepPaths(t, payload)
+	if len(gotPaths) != numDirs {
+		t.Fatalf("matched paths = %d, want %d (%v)", len(gotPaths), numDirs, gotPaths)
+	}
+	for i := range numDirs {
+		want := fmt.Sprintf("dir%02d/a.txt", i)
+		if gotPaths[i] != want {
+			t.Fatalf("matches[%d].path = %q, want %q (all: %v)", i, gotPaths[i], want, gotPaths)
+		}
 	}
 	withheld := jsonObj(t, payload["withheld"], "withheld")
 	rules := jsonObj(t, withheld["rules"], "withheld.rules")

@@ -39,7 +39,25 @@ func (e *InvariantError) Error() string {
 // projection and a structural comparison; the thing it catches is a prompt
 // section, a compaction summary, or a steering message that reached the model
 // without leaving a record.
+//
+// This form is strict about tool blocks: a logged tool call or result must
+// reach the model as a tool block. A target that takes tool history only as
+// text is checked with AssertModelVisibleFor.
 func AssertModelVisible(log *Log, request []llm.Message) error {
+	return assertModelVisible(log, request, false)
+}
+
+// AssertModelVisibleFor is AssertModelVisible for a request built for a target
+// whose tool history PrepareHistoryFor lowers to <tool_call>/<tool_response>
+// text (llm.RequiresTextOnlyToolHistory). When textOnlyToolHistory is true, a
+// sent message that equals the exact lowered form of its logged message is
+// accepted; when it is false the check is AssertModelVisible's, so a lowered
+// message sent to a target that takes native tool blocks is still reported.
+func AssertModelVisibleFor(log *Log, request []llm.Message, textOnlyToolHistory bool) error {
+	return assertModelVisible(log, request, textOnlyToolHistory)
+}
+
+func assertModelVisible(log *Log, request []llm.Message, acceptLoweredTools bool) error {
 	// The uncloned projection: this check only reads it, and it runs on every
 	// step, so an owned copy of the whole history here was pure garbage.
 	derived, err := log.projected()
@@ -63,7 +81,7 @@ func AssertModelVisible(log *Log, request []llm.Message) error {
 		matched := false
 		var lastErr error
 		for at < len(derived) {
-			if err := sameVisibleContent(derived[at], sent); err == nil {
+			if err := sameVisibleContent(derived[at], sent, acceptLoweredTools); err == nil {
 				at++
 				matched = true
 				break
@@ -167,12 +185,22 @@ func isSkippableBetweenCoalescedUsers(msg llm.Message) bool {
 }
 
 // sameVisibleContent compares what a model would read, ignoring provenance.
-func sameVisibleContent(logged, sent llm.Message) error {
+// PrepareHistoryFor deterministically lowers ToolCallBlock and ToolResultBlock
+// entries into <tool_call>/<tool_response> text blocks for text-only-tool
+// providers, so when acceptLoweredTools is set (the target requires text-only
+// tool history) a sent message that matches the exact lowered form of the
+// logged message is accepted.
+func sameVisibleContent(logged, sent llm.Message, acceptLoweredTools bool) error {
 	if logged.Role == sent.Role && equalVisible(logged.Content, sent.Content) {
 		return nil
 	}
 	if logged.Role != sent.Role {
 		return fmt.Errorf("role differs: logged %q, sent %q", logged.Role, sent.Role)
+	}
+	if acceptLoweredTools {
+		if lowered := llm.LowerMessageToolBlocks(logged); equalVisible(lowered.Content, sent.Content) {
+			return nil
+		}
 	}
 
 	loggedVisible := visibleBlocks(logged)

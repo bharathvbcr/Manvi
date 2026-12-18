@@ -1,0 +1,11 @@
+{
+  "kind": "changed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "`manvibench --harnesses` runs with more than one harness now write each harness's cell as a flat sibling directory (`<model>__<config>__<harness>__<tag>`, or `<out-dir>__<harness>` untagged) instead of nesting it under the out-dir, and write `head_to_head.json` (repeat-weighted 95% bootstrap CIs, paired deltas against `manvi`, and a noise floor) beside `report.md` in place of the old `rows: []` `summary.json`. Episode rows write `null` for `steps`, `prompt_tokens` and `output_tokens` a harness did not report. `compare.py` loads the new sibling cells directly, reads runs in the old nested layout through their harness cells, and reports a cell's `prompt_tokens` total as `null` when any row left it unrecorded. Managed Claude and Codex arms are pinned to `--model`. New `--forward-provider-credentials` (default off) gives the first-party `manvi-cli` arm the selected provider's API key and the run's `MANVI_*` settings, and stamps `provider_credentials_forwarded` and `forwarded_env_names` (names only) in that arm's protocol (`protocol_schema_version` 3). Security impact: with the flag on, access widens for the `manvi-cli` child only, to the one selected provider's key; off, every child, `manvi-cli` included, gets the withheld environment as before, and `aider` and `pi` never receive provider keys.",
+  "migration_steps": [
+    "Scripts that read `<out-dir>/summary.json` or `<out-dir>/<harness>/` from a multi-harness run read `<out-dir>/head_to_head.json` and the sibling `<out-dir>__<harness>` (or `<model>__<config>__<harness>__<tag>`) cells instead."
+  ],
+  "pr": 573
+}

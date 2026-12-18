@@ -187,8 +187,9 @@ type Client struct {
 	coalesceCount int
 	errMu         sync.Mutex
 
-	toolsMu     sync.RWMutex
-	cachedTools map[string]Tool
+	toolsMu          sync.RWMutex
+	cachedTools      map[string]Tool
+	onToolCacheClear func()
 
 	rootsMu sync.RWMutex
 	roots   []Root
@@ -963,6 +964,7 @@ func (c *Client) readLoop() {
 	// stdout has ended, and the client is dead from here: said before any
 	// waiting call is released below, so none of them can be handed it again.
 	c.streamEnded.Store(true)
+	c.clearToolCache()
 
 	// The server's explanation of that ending is often still in the stderr
 	// pipe. Failing the pending calls before it is read
@@ -2152,19 +2154,52 @@ func (c *Client) ListTools(ctx context.Context) ([]Tool, error) {
 	return all, nil
 }
 
-// CachedTool returns the cached Tool metadata from the most recent ListTools
-// call on this connection, if available.
-func (c *Client) CachedTool(name string) (Tool, bool) {
+// ToolLookupState describes the result of checking a cached MCP server tool
+// listing without starting a server process.
+type ToolLookupState int
+
+const (
+	// ToolLookupUnlisted means no fresh tool listing is cached for the server.
+	ToolLookupUnlisted ToolLookupState = iota
+	// ToolLookupUnknown means the server has a fresh tool listing, and the
+	// requested tool name is not in it.
+	ToolLookupUnknown
+	// ToolLookupFound means the requested tool is present in the server's
+	// cached tool listing.
+	ToolLookupFound
+)
+
+// LookupCachedTool checks the cached Tool metadata from the most recent
+// ListTools call on this connection, distinguishing an unlisted client, an
+// unknown tool on a listed client, and a known tool.
+func (c *Client) LookupCachedTool(name string) (Tool, ToolLookupState) {
 	c.toolsMu.RLock()
+	if c.cachedTools == nil {
+		c.toolsMu.RUnlock()
+		return Tool{}, ToolLookupUnlisted
+	}
 	tool, ok := c.cachedTools[name]
 	c.toolsMu.RUnlock()
 	if !ok {
-		return Tool{}, false
+		return Tool{}, ToolLookupUnknown
 	}
 	if len(tool.InputSchema) > 0 {
 		tool.InputSchema = append(json.RawMessage(nil), tool.InputSchema...)
 	}
-	return tool, true
+	return tool, ToolLookupFound
+}
+
+// CachedTool returns the cached Tool metadata from the most recent ListTools
+// call on this connection, if available.
+func (c *Client) CachedTool(name string) (Tool, bool) {
+	tool, state := c.LookupCachedTool(name)
+	return tool, state == ToolLookupFound
+}
+
+func (c *Client) setOnToolCacheClear(fn func()) {
+	c.toolsMu.Lock()
+	c.onToolCacheClear = fn
+	c.toolsMu.Unlock()
 }
 
 func (c *Client) setToolCache(list []Tool) {
@@ -2184,7 +2219,11 @@ func (c *Client) setToolCache(list []Tool) {
 func (c *Client) clearToolCache() {
 	c.toolsMu.Lock()
 	c.cachedTools = nil
+	cb := c.onToolCacheClear
 	c.toolsMu.Unlock()
+	if cb != nil {
+		cb()
+	}
 }
 
 const (

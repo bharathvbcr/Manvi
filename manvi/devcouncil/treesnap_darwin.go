@@ -33,3 +33,7 @@ func stampOfInfo(fi fs.FileInfo) (fsStamp, bool) {
 		mode: uint32(st.Mode), mtime: st.Mtimespec.Nano(), ctime: st.Ctimespec.Nano(),
 	}, true
 }
+
+func (s fsStamp) isRegular() bool { return s.mode&syscall.S_IFMT == syscall.S_IFREG }
+
+func (s fsStamp) isDir() bool { return s.mode&syscall.S_IFMT == syscall.S_IFDIR }

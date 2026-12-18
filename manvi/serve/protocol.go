@@ -318,6 +318,10 @@ type HelloResult struct {
 	// tui.Status.StrictSummary, emitted so graphical and terminal surfaces
 	// report identical posture tiers, non-strict warnings, and grant counts.
 	Governance *GovernanceSummary `json:"governance,omitempty"`
+	// ActivePolicyBundle reports metadata for the verified org policy bundle
+	// currently active in this serve session, if any. Absent when no bundle is
+	// applied (including immediately after attach or detach).
+	ActivePolicyBundle *PolicyBundleSummary `json:"active_policy_bundle,omitempty"`
 	// ManagedProviders names the coding agents this build has a managed
 	// adapter for. Ops alone cannot answer that: `work.runs.managed.prepare`
 	// is registered whenever a ManagedRunner exists, so a codex-only build and
@@ -399,4 +403,8 @@ type GovernanceSummary struct {
 	DegradedChecks []string `json:"degraded_checks"`
 	// ActiveGrantCount is the number of active override grants.
 	ActiveGrantCount int `json:"active_grant_count"`
+	// ActivePolicyBundle reports metadata for the verified org policy bundle
+	// currently active in this serve session, if any. Absent when no bundle is
+	// applied.
+	ActivePolicyBundle *PolicyBundleSummary `json:"active_policy_bundle,omitempty"`
 }
