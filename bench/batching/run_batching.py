@@ -372,6 +372,10 @@ def cmd_analyze(a):
         ergonomics_dir=getattr(a, "ergonomics_dir", None),
         ergonomics_json=getattr(a, "ergonomics_json", None),
         timeout_s=getattr(a, "ergonomics_timeout", 600.0),
+        ergonomics_baseline_dir=getattr(a, "ergonomics_baseline_dir", None),
+        ergonomics_candidate_dir=getattr(a, "ergonomics_candidate_dir", None),
+        ergonomics_baseline_arm=getattr(a, "ergonomics_baseline_arm", None),
+        ergonomics_candidate_arm=getattr(a, "ergonomics_candidate_arm", None),
     )
     if erg is not None:
         rep["ergonomics"] = erg
@@ -402,6 +406,10 @@ def main():
     n.add_argument("--max-rep", type=int, help="keep only reps 0..N (the pre-registered batch is reps 0-2)")
     n.add_argument("--ergonomics-cli", help="optional path to unified ergonomics CLI binary")
     n.add_argument("--ergonomics-dir", help="raw transcript directory to score with --ergonomics-cli")
+    n.add_argument("--ergonomics-baseline-dir", help="baseline transcript directory for paired ergonomics A/B comparison")
+    n.add_argument("--ergonomics-candidate-dir", help="candidate transcript directory for paired ergonomics A/B comparison")
+    n.add_argument("--ergonomics-baseline-arm", help="baseline arm label within --ergonomics-dir for paired comparison")
+    n.add_argument("--ergonomics-candidate-arm", help="candidate arm label within --ergonomics-dir for paired comparison")
     n.add_argument("--ergonomics-json", help="optional precomputed ergonomics JSON report to merge")
     n.add_argument("--ergonomics-timeout", type=float, default=600.0,
                    help="wall-clock bound on --ergonomics-cli in seconds (default 600)")
