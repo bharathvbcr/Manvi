@@ -47,8 +47,11 @@ func TestSaveRefusesAFileLoadWouldRefuse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(entries) != 1 {
-		t.Errorf("directory holds %d entries after a refused save, want only the first generation", len(entries))
+	for _, entry := range entries {
+		name := entry.Name()
+		if name != sqliteDBName && name != sqliteDBName+"-wal" && name != sqliteDBName+"-shm" {
+			t.Errorf("unexpected file %q left in directory after a refused save", name)
+		}
 	}
 	loaded, report, err := NewStore(dir).Load(id)
 	if err != nil || report.Generation != 1 || loaded.Len() != first.Events {

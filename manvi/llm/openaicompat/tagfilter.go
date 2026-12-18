@@ -96,7 +96,29 @@ type tagFilter struct {
 	// fallback tool call after it. Nothing is buffered while waiting for the
 	// closer — protected bytes are emitted as they arrive — so an unclosed
 	// block costs no memory and cannot defeat MaxDecodedResponseBytes.
-	inToolCall bool
+	inToolCall   bool
+	toolCallMode toolCallMode
+	toolInString bool
+	toolEscaped  bool
+}
+
+type toolCallMode uint8
+
+const (
+	toolCallModePending toolCallMode = iota
+	toolCallModeRaw
+	toolCallModeJSON
+)
+
+func (f *tagFilter) resetToolCall() {
+	f.inToolCall = false
+	f.toolCallMode = toolCallModePending
+	f.toolInString = false
+	f.toolEscaped = false
+}
+
+func isASCIIWhitespace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
 }
 
 var (
@@ -368,17 +390,88 @@ func (f *tagFilter) feed(raw string) []filteredChunk {
 			// here, which is the point: it must describe the template, never
 			// the file the model happens to be writing.
 			//
-			// The first "</tool_call>" ends the block, matching
-			// extractTaggedCalls byte for byte. A value containing a literal
-			// "</tool_call>" ends the call early for the parser too, so filter
-			// and parser agree about where the payload stopped rather than
-			// disagreeing silently.
+			// For JSON payloads (first non-whitespace byte after <tool_call> is
+			// '{'), closing tags inside double-quoted JSON strings are ignored
+			// so embedded "</tool_call>" values cannot end payload protection
+			// early and expose trailing bytes to "</think>" stripping. Non-JSON
+			// payloads (such as Qwen XML <function=...>) keep raw matching so
+			// unescaped quotes in XML text never suppress closing.
+			if f.toolCallMode == toolCallModePending {
+				i := 0
+				for i < len(data) && isASCIIWhitespace(data[i]) {
+					i++
+				}
+				if i > 0 {
+					out = f.emit(out, f.classify(data[:i]))
+					data = data[i:]
+				}
+				if len(data) == 0 {
+					break
+				}
+				if data[0] == '{' {
+					f.toolCallMode = toolCallModeJSON
+				} else {
+					f.toolCallMode = toolCallModeRaw
+				}
+				continue
+			}
+
+			if f.toolCallMode == toolCallModeJSON {
+				inString := f.toolInString
+				escaped := f.toolEscaped
+				closeIdx := -1
+				for i := 0; i < len(data); i++ {
+					c := data[i]
+					if inString {
+						if escaped {
+							escaped = false
+						} else if c == '\\' {
+							escaped = true
+						} else if c == '"' {
+							inString = false
+						}
+						continue
+					}
+					if c == toolCallClose[0] && i+len(toolCallClose) <= len(data) && data[i:i+len(toolCallClose)] == toolCallClose {
+						closeIdx = i
+						break
+					}
+					if c == '"' {
+						inString = true
+					}
+				}
+				if closeIdx >= 0 {
+					end := closeIdx + len(toolCallClose)
+					out = f.emit(out, f.classify(data[:end]))
+					data = data[end:]
+					f.resetToolCall()
+					continue
+				}
+				if inString {
+					f.toolInString = true
+					f.toolEscaped = escaped
+					out = f.emit(out, f.classify(data))
+					break
+				}
+				f.toolInString = false
+				f.toolEscaped = false
+				if partial := partialSuffix(data, toolCallCloseTags); partial > 0 {
+					if safe := data[:len(data)-partial]; safe != "" {
+						out = f.emit(out, f.classify(safe))
+					}
+					f.carry = data[len(data)-partial:]
+					break
+				}
+				out = f.emit(out, f.classify(data))
+				break
+			}
+
 			closeIdx := strings.Index(data, toolCallClose)
 			if closeIdx >= 0 {
 				end := closeIdx + len(toolCallClose)
 				out = f.emit(out, f.classify(data[:end]))
 				data = data[end:]
-				f.inToolCall = false
+				f.resetToolCall()
 				continue
 			}
 			// Only the closing marker can matter now, so only its prefixes are
@@ -420,6 +513,9 @@ func (f *tagFilter) feed(raw string) []filteredChunk {
 				out = f.emit(out, f.classify(data[toolIdx:end]))
 				data = data[end:]
 				f.inToolCall = true
+				f.toolCallMode = toolCallModePending
+				f.toolInString = false
+				f.toolEscaped = false
 				continue
 			}
 
