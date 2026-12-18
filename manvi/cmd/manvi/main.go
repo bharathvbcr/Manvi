@@ -523,7 +523,11 @@ func run(out, notes io.Writer, args []string) error {
 // --- configuration ---
 
 func storeClient() *store.Client {
-	return store.New(toolBinary("MANVI_STORE_BINARY", "dcstore"), storeDBPath())
+	return storeClientFor(projectRoot())
+}
+
+func storeClientFor(root string) *store.Client {
+	return store.New(toolBinary("MANVI_STORE_BINARY", "dcstore"), storeDBPathFor(root))
 }
 
 // mapClient builds the repo-navigation client.
