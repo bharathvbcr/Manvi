@@ -185,6 +185,7 @@ type acpSession struct {
 	id   string
 	cwd  string
 	log  *session.Log
+	sink *acpSink
 	turn turnState
 
 	mu         sync.Mutex
@@ -374,11 +375,14 @@ func (s *acpServer) handleSessionNew(id json.RawMessage, raw json.RawMessage) {
 		_ = s.sendError(id, -32603, "failed to allocate session id: "+err.Error())
 		return
 	}
+	sink := &acpSink{server: s, sessionID: sessID}
 	sess := &acpSession{
-		id:  sessID,
-		cwd: cwd,
-		log: newSessionLog(),
+		id:   sessID,
+		cwd:  cwd,
+		log:  newSessionLog(),
+		sink: sink,
 	}
+	sess.log.Observe(ui.ProjectSink(sink))
 	s.mu.Lock()
 	s.sessions[sessID] = sess
 	s.mu.Unlock()
@@ -446,20 +450,26 @@ func (s *acpServer) handleSessionPrompt(parentCtx context.Context, id json.RawMe
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		defer func() {
-			cancel()
-			sess.mu.Lock()
-			sess.busy = false
-			sess.cancelTurn = nil
-			sess.mu.Unlock()
-		}()
+		var finishOnce sync.Once
+		finishTurn := func() {
+			finishOnce.Do(func() {
+				cancel()
+				sess.sink.resetActiveTool()
+				sess.mu.Lock()
+				sess.busy = false
+				sess.cancelTurn = nil
+				sess.mu.Unlock()
+			})
+		}
+		defer finishTurn()
 
-		sink := &acpSink{server: s, sessionID: sess.id}
 		approver := &acpApprover{server: s, sessionID: sess.id}
 
-		res, err := s.runTurn(turnCtx, sess, promptText, sink, approver)
+		res, err := s.runTurn(turnCtx, sess, promptText, sess.sink, approver)
+		cancelled := err != nil && (errors.Is(err, context.Canceled) || turnCtx.Err() != nil)
+		finishTurn()
 		if err != nil {
-			if errors.Is(err, context.Canceled) || turnCtx.Err() != nil {
+			if cancelled {
 				_ = s.sendResult(id, map[string]any{
 					"stopReason": "cancelled",
 				})
@@ -490,6 +500,12 @@ type acpSink struct {
 	mu        sync.Mutex
 	toolSeq   uint64
 	activeID  string
+}
+
+func (k *acpSink) resetActiveTool() {
+	k.mu.Lock()
+	k.activeID = ""
+	k.mu.Unlock()
 }
 
 // emitNotice carries a notice to the client in a form the ACP schema
@@ -613,6 +629,7 @@ func (k *acpSink) Emit(ev ui.Event) {
 	case ui.KindToolResult:
 		k.mu.Lock()
 		tcID := k.activeID
+		k.activeID = ""
 		if tcID == "" {
 			k.toolSeq++
 			tcID = fmt.Sprintf("tc-%d", k.toolSeq)
@@ -867,8 +884,6 @@ func (s *acpServer) executeTurn(ctx context.Context, sess *acpSession, promptTex
 			ID: "shutdown", Name: "devcouncil_release_task", Arguments: []byte(`{}`),
 		})
 	}()
-
-	sess.log.Observe(ui.ProjectSink(sink))
 
 	coreOnly := coreToolsOnly(s.reg, env.provider.Name())
 	dynamic := dynamicToolsEnabled(s.reg, env.provider.Name())
