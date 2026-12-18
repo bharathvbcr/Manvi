@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -583,7 +584,7 @@ func buildContainerRunArgsForOS(kind ContainerRuntimeKind, spec ContainerSpec, e
 		if !supportsNativeContainerProxyBridge(goos, kind) {
 			return nil, unsupportedContainerAllowlistError(goos, kind)
 		}
-		cleanSock, sErr := validateBwrapSocketPath(spec.ProxySocketPath)
+		cleanSock, sErr := validatePOSIXSocketPath(spec.ProxySocketPath)
 		if sErr != nil {
 			return nil, fmt.Errorf("sandbox: container allowlist egress requires a valid ProxySocketPath: %w", sErr)
 		}
@@ -822,7 +823,7 @@ func WrapContainerCommand(ctx context.Context, spec ContainerSpec, argv []string
 		if !supportsNativeContainerProxyBridge(runtime.GOOS, probe.Kind) {
 			return nil, unsupportedContainerAllowlistError(runtime.GOOS, probe.Kind)
 		}
-		if _, sErr := validateBwrapSocketPath(spec.ProxySocketPath); sErr != nil {
+		if _, sErr := validatePOSIXSocketPath(spec.ProxySocketPath); sErr != nil {
 			return nil, fmt.Errorf("sandbox: container allowlist egress requires a valid ProxySocketPath: %w", sErr)
 		}
 		if strings.TrimSpace(spec.ProxyBridgePath) == "" {
@@ -866,4 +867,27 @@ func WrapContainerCommand(ctx context.Context, spec ContainerSpec, argv []string
 			return nil
 		},
 	}, nil
+}
+
+// validatePOSIXSocketPath validates the host proxy socket path the container
+// runtime bind-mounts into the container. The docker/podman -v source on the
+// hosts that support the bridge (see supportsNativeContainerProxyBridge) is a
+// POSIX path, so it is cleaned and checked with POSIX rules (path, not
+// path/filepath) whatever the host OS building the argv: on Linux this is
+// identical to validateProxySocketPath; on Windows filepath.Clean would turn
+// "/tmp/x" into "\tmp\x" and filepath.IsAbs would call it relative.
+// validateProxySocketPath stays the check for a socket the host itself dials.
+func validatePOSIXSocketPath(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", errors.New("sandbox: proxy socket path must not be empty")
+	}
+	if strings.ContainsRune(trimmed, 0) {
+		return "", errors.New("sandbox: proxy socket path contains NUL byte")
+	}
+	clean := path.Clean(trimmed)
+	if !path.IsAbs(clean) {
+		return "", fmt.Errorf("sandbox: proxy socket path %q must be absolute", raw)
+	}
+	return clean, nil
 }
