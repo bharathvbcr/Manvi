@@ -188,19 +188,20 @@ func TestLoadRejectsACorruptFile(t *testing.T) {
 		t.Fatalf("Save: %v", err)
 	}
 
-	// A byte flipped inside an event: still valid JSON, still a well-formed
-	// session, and no longer what was written.
-	raw, err := os.ReadFile(report.Path)
+	// A byte flipped inside an event row in SQLite: still valid JSON, still a
+	// well-formed database, and no longer what was written.
+	db, err := store.openDB(false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	altered := strings.Replace(string(raw), "the file says hello", "the file says hellp", 1)
-	if altered == string(raw) {
-		t.Fatal("test setup: nothing was altered")
-	}
-	if err := os.WriteFile(report.Path, []byte(altered), 0o600); err != nil {
+	res, err := db.Exec(`UPDATE events SET data = CAST(REPLACE(CAST(data AS TEXT), 'the file says hello', 'the file says hellp') AS BLOB) WHERE session_id = ? AND CAST(data AS TEXT) LIKE '%the file says hello%'`, id)
+	if err != nil {
 		t.Fatal(err)
 	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		t.Fatal("test setup: nothing was altered")
+	}
+	_ = report
 
 	fresh := NewStore(dir)
 	restored, _, err := fresh.Load(id)
@@ -227,6 +228,11 @@ func TestLoadRejectsATruncatedFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Save: %v", err)
 	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Remove(report.Path + "-wal")
+	_ = os.Remove(report.Path + "-shm")
 	raw, err := os.ReadFile(report.Path)
 	if err != nil {
 		t.Fatal(err)
@@ -278,7 +284,7 @@ func TestLoadRejectsAFileFiledUnderTheWrongID(t *testing.T) {
 		t.Fatalf("Save: %v", err)
 	}
 
-	raw, err := os.ReadFile(filepath.Join(dir, name(id, 1)))
+	raw, err := readFileOf(t, store, id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -647,18 +653,16 @@ func TestSupersededGenerationsAreRemoved(t *testing.T) {
 			t.Fatalf("Save: %v", err)
 		}
 	}
-	entries, err := os.ReadDir(dir)
+	db, err := store.openDB(false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	kept := 0
-	for _, entry := range entries {
-		if _, _, ok := parseName(entry.Name()); ok {
-			kept++
-		}
+	var count, gen int
+	if err := db.QueryRow(`SELECT COUNT(*), COALESCE(MAX(generation), 0) FROM sessions WHERE id = ?`, id).Scan(&count, &gen); err != nil {
+		t.Fatal(err)
 	}
-	if kept != 1 {
-		t.Errorf("%d generations survive; only the current one should", kept)
+	if count != 1 || gen != 4 {
+		t.Errorf("sessions row count=%d gen=%d; want 1 row at generation 4", count, gen)
 	}
 }
 
@@ -677,7 +681,8 @@ func TestPersistedFileCarriesOnlyEventsAndSessionMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Save: %v", err)
 	}
-	raw, err := os.ReadFile(report.Path)
+	_ = report
+	raw, err := readFileOf(t, store, id)
 	if err != nil {
 		t.Fatal(err)
 	}

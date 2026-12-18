@@ -544,7 +544,9 @@ step "Go — dependency surface"
 # unexpected dependency. Exclude it; the allowlist is for *external* packages.
 # github.com/santhosh-tekuri/jsonschema/v6 (and its transitive golang.org/x/text)
 # validates native tool arguments against declared JSON Schemas (manvi/tools/validate.go).
-allowed_base='github\.com/awnumar/(memguard|memcall)|golang\.org/x/(crypto|sys|text)|github\.com/bharathvbcr/DevCouncil/backend/go_orchestrator|github\.com/santhosh-tekuri/jsonschema/v6'
+# modernc.org/sqlite (and its pure-Go transitive packages) provides indexed WAL
+# session persistence with on-demand event paging (manvi/session/store_sqlite.go).
+allowed_base='github\.com/awnumar/(memguard|memcall)|golang\.org/x/(crypto|exp|sys|text)|github\.com/bharathvbcr/DevCouncil/backend/go_orchestrator|github\.com/santhosh-tekuri/jsonschema/v6|modernc\.org/(sqlite|libc|mathutil|memory)|github\.com/dustin/go-humanize|github\.com/google/uuid|github\.com/mattn/go-isatty|github\.com/ncruces/go-strftime|github\.com/remyoudompheng/bigfft'
 allowed_nocgo="^(${allowed_base})(/|$)"
 # The shipped configuration adds the Gusset engine's Go side: the cgo wrapper
 # and its FFI package. Nothing else may arrive with cgo.
@@ -1508,6 +1510,15 @@ if have node; then
   printf '    covered: docs/parity/harness.json passes schema and citation checks and matches docs/parity/harness.md\n'
 else
   notcovered 'node not on PATH — harness parity matrix was not checked'
+fi
+
+step "Docs — research ledger and experimental flag contract"
+if have node; then
+  node --test scripts/check-research-ledger.test.mjs || fail "research ledger contract unit tests failed"
+  node scripts/check-research-ledger.mjs || fail "docs/research/ledger.json or experimental flag contract check failed"
+  printf '    covered: docs/research/ledger.json and MANVI_EXP_*/exp-* flag namespaces satisfy contracts/research-ledger.schema.json\n'
+else
+  notcovered 'node not on PATH — research ledger and experimental flag contract was not checked'
 fi
 
 # GitHub's dependency graph does not read bun.lock, so Dependabot raises no
