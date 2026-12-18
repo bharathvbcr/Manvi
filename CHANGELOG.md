@@ -154,6 +154,7 @@ under **Unreleased** in the same commit as the code.
   - Migration: Scripts that read `<out-dir>/summary.json` or `<out-dir>/<harness>/` from a multi-harness run read `<out-dir>/head_to_head.json` and the sibling `<out-dir>__<harness>` (or `<model>__<config>__<harness>__<tag>`) cells instead.
 - [cli] `bench/compare.py` now fails closed when a `--max-malformed-rate-increase`, `--max-fallback-rate-increase` or `--max-repair-rate-increase` threshold is set and the baseline or the current run carries no tool-call decoding telemetry (`missing_baseline_decoding_telemetry` / `unmeasurable_decoding_telemetry`) instead of assuming a 0.0 baseline. The offline replay gate in `./verify.sh --leg bench` covers 7 of the 19 tasks (adding `globmatch`, `json_patch` and `parser` cassettes) and enforces all three decoding-rate thresholds at 0.0. (#565)
   - Migration: Baselines used with a decoding-rate threshold must be regenerated with a `compare.py` that records `tool_call_telemetry`; older baselines still work when no decoding-rate threshold is set.
+- [cli, serve] Aligned Manvi's DevMap writers decoder and test fixtures with DevMap host contract v3 (`stdio.v3.json`): removed the legacy `items` fallback from `summarizeWriteImpactWriters`, updated unit fixtures from boolean `walk_incomplete` to nullable string (`string | null`), and added v3 assertions in `devmap_live_contract_test.go` verifying `walk_incomplete` type and absence of `items`/`walk_incomplete_reason` when `host_contract_version >= 3`. (#618)
 
 ### Fixed
 
