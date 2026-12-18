@@ -1,0 +1,9 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "serve",
+    "waylode",
+    "jarvis"
+  ],
+  "summary": "`manvi serve` in stdio mode no longer hangs when its stdout write stalls past the 30 s watchdog: the watchdog now fails the attached response stream, so `Serve` returns the stall error, managed runners are closed, and the process exits non-zero instead of deadlocking on a writer parked in `Write`."
+}

@@ -403,6 +403,12 @@ with tempfile.TemporaryDirectory() as tmp:
           and ep_prov.get("harness") == "manvi"
           and ep_prov.get("protocol_boundaries") == PROTOCOL_BOUNDARIES,
           str(ep_prov))
+    manvi_proto = manvi_summary.get("protocol") or {}
+    check("imported cell protocol conforms to shared protocol_schema.json contract",
+          manvi_proto.get("protocol_schema_version") is not None
+          and manvi_proto.get("strict_tool_decoding") is False
+          and all(k in manvi_proto for k in PROTOCOL_KEYS),
+          str(sorted(set(PROTOCOL_KEYS) - set(manvi_proto))))
     aider_summary = json.loads(
         (results_root / "smoke-model-1__aider__tb-smoke" / "summary.json").read_text()
     )

@@ -346,7 +346,7 @@ here could fetch anything. `manvi/fetch` is the capability behind that instructi
 built on the standard library alone.
 
 <!-- BEGIN GENERATED: readme-go-dependencies -->
-`manvi/go.mod` declares **6 direct dependencies** (`go 1.27.5`), and `verify.sh` holds both the `CGO_ENABLED=0` and `cgo` build graphs to its explicit allowlist on every run; nothing in `fetch` adds a dependency:
+`manvi/go.mod` declares **7 direct dependencies** (`go 1.27.5`), and `verify.sh` holds both the `CGO_ENABLED=0` and `cgo` build graphs to its explicit allowlist on every run; nothing in `fetch` adds a dependency:
 
 | Direct module (`manvi/go.mod`) | Build graph (`verify.sh`) | Purpose |
 |---|---|---|
@@ -356,6 +356,7 @@ built on the standard library alone.
 | `github.com/bharathvbcr/gusset` | `cgo-only` | Gusset umbrella archive cgo seam linked on macOS/Linux for `manvi gusset-check` (not used for policy matching) |
 | `github.com/quasilyte/go-ruleguard/dsl` | `lint-only` | Lint-only custom ruleguard DSL excluded from every build by the `ruleguard` tag |
 | `golang.org/x/sys` | `cgo-off + cgo` | OS and syscall helpers (also used by `memguard`) |
+| `modernc.org/sqlite` | `cgo-off + cgo` | Pure-Go SQLite WAL engine for indexed session persistence and on-demand event paging (`manvi/session/store_sqlite.go`) |
 <!-- END GENERATED: readme-go-dependencies -->
 
 It is in-process on purpose. An out-of-process fetcher (an MCP server, a sidecar, a

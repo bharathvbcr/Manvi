@@ -789,3 +789,154 @@ func TestReproduceVerificationGateAblation(t *testing.T) {
 	}
 	t.Logf("COMPARE.PY:\n%s", string(cmpOut))
 }
+
+func TestReplayDecodingRegressionGate(t *testing.T) {
+	benchRoot := repoBenchRoot(t)
+	replayDir := filepath.Join(benchRoot, "ci", "replay")
+	baselinePath := filepath.Join(benchRoot, "ci", "replay-baseline.json")
+
+	srcFixture, err := os.ReadFile(filepath.Join(replayDir, "binsearch.json"))
+	if err != nil {
+		t.Fatalf("read binsearch replay fixture: %v", err)
+	}
+
+	cases := []struct {
+		name           string
+		expectedMetric string
+		mutate         func(*replay.Fixture)
+	}{
+		{
+			name:           "malformed_tool_call",
+			expectedMetric: "malformed",
+			mutate: func(f *replay.Fixture) {
+				f.Turns[0].Malformed = []llm.MalformedCall{{
+					ID:     "bad-1",
+					Name:   "devcouncil_read_file",
+					Reason: "truncated_json",
+				}}
+			},
+		},
+		{
+			name:           "fallback_parse",
+			expectedMetric: "fallback",
+			mutate: func(f *replay.Fixture) {
+				f.Turns[0].Decoding.FallbackFormat = "xml_tool_call"
+			},
+		},
+		{
+			name:           "arguments_repaired",
+			expectedMetric: "repair",
+			mutate: func(f *replay.Fixture) {
+				f.Turns[0].Decoding.ArgumentsRepaired = true
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tmp := t.TempDir()
+			mutReplayDir := filepath.Join(tmp, "replay")
+			if err := os.MkdirAll(mutReplayDir, 0o755); err != nil {
+				t.Fatalf("mkdir replay: %v", err)
+			}
+			var fx replay.Fixture
+			if err := json.Unmarshal(srcFixture, &fx); err != nil {
+				t.Fatalf("unmarshal fixture: %v", err)
+			}
+			tc.mutate(&fx)
+			mutRaw, err := json.MarshalIndent(fx, "", "  ")
+			if err != nil {
+				t.Fatalf("marshal mutated fixture: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(mutReplayDir, "binsearch.json"), mutRaw, 0o644); err != nil {
+				t.Fatalf("write mutated fixture: %v", err)
+			}
+
+			resultsDir := filepath.Join(tmp, "results")
+			_, err = Run(context.Background(), RunnerConfig{
+				BenchRoot:        benchRoot,
+				ResultsDir:       resultsDir,
+				WorkDir:          filepath.Join(tmp, "work"),
+				Provider:         "replay",
+				ReplayDir:        mutReplayDir,
+				Model:            "replay-ci-model",
+				ConfigName:       "manvi",
+				Tag:              "pr-replay",
+				Tasks:            []string{"binsearch"},
+				Repeat:           2,
+				MaxSteps:         10,
+				Timeout:          2 * time.Minute,
+				AllowUncontained: !hasLiveOSBackend(),
+				Out:              &bytes.Buffer{},
+				Notes:            &bytes.Buffer{},
+			})
+			if err != nil {
+				t.Fatalf("manvibench replay failed: %v", err)
+			}
+
+			gateJSON := filepath.Join(tmp, "gate.json")
+			cmpCmd := exec.CommandContext(
+				context.Background(),
+				"python3",
+				filepath.Join(benchRoot, "compare.py"),
+				"--tag", "pr-replay",
+				"--baseline", baselinePath,
+				"--max-drop", "0.0",
+				"--max-malformed-rate-increase", "0.0",
+				"--max-fallback-rate-increase", "0.0",
+				"--max-repair-rate-increase", "0.0",
+				"--fail-on-regression",
+				"--no-coverage-audit",
+				"--json-out", gateJSON,
+			)
+			cmpCmd.Env = append(os.Environ(), "MH_RESULTS="+resultsDir)
+			cmpOut, err := cmpCmd.CombinedOutput()
+			if err == nil {
+				t.Fatalf("expected compare.py to fail closed on %s, but it exited 0:\n%s", tc.name, string(cmpOut))
+			}
+
+			rawGate, readErr := os.ReadFile(gateJSON)
+			if readErr != nil {
+				t.Fatalf("read gate json: %v\ncompare.py output:\n%s", readErr, string(cmpOut))
+			}
+			var report struct {
+				RegressionGate struct {
+					Passed         bool     `json:"passed"`
+					FailureReasons []string `json:"failure_reasons"`
+					Cells          map[string]struct {
+						ToolCallDecoding struct {
+							ExceededMetrics []string `json:"exceeded_metrics"`
+						} `json:"tool_call_decoding"`
+					} `json:"cells"`
+				} `json:"regression_gate"`
+			}
+			if err := json.Unmarshal(rawGate, &report); err != nil {
+				t.Fatalf("unmarshal gate json: %v", err)
+			}
+			if report.RegressionGate.Passed {
+				t.Fatalf("expected regression_gate.passed=false for %s", tc.name)
+			}
+			foundReason := false
+			for _, r := range report.RegressionGate.FailureReasons {
+				if r == "tool_call_decoding_regression" {
+					foundReason = true
+					break
+				}
+			}
+			if !foundReason {
+				t.Fatalf("expected tool_call_decoding_regression in failure_reasons, got %v", report.RegressionGate.FailureReasons)
+			}
+			exceeded := report.RegressionGate.Cells["replay-ci-model|manvi"].ToolCallDecoding.ExceededMetrics
+			foundMetric := false
+			for _, m := range exceeded {
+				if m == tc.expectedMetric {
+					foundMetric = true
+					break
+				}
+			}
+			if !foundMetric {
+				t.Fatalf("expected %q in exceeded_metrics, got %v", tc.expectedMetric, exceeded)
+			}
+		})
+	}
+}

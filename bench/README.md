@@ -76,28 +76,91 @@ latency, and tool errors alongside `--max-drop`:
   seconds floor for fast sub-second replay runs).
 - `--max-tool-errors-increase FLOAT`: max allowed absolute increase in mean
   `tool_errors` per episode.
+- `--max-malformed-rate-increase FLOAT`, `--max-fallback-rate-increase FLOAT`,
+  `--max-repair-rate-increase FLOAT`: max allowed increases in per-call
+  malformed, fallback-parse, and argument-repair rates. When configured,
+  increases fail closed with `tool_call_decoding_regression`, and baselines
+  missing decoding telemetry fail closed with
+  `missing_baseline_decoding_telemetry`.
 
 When only `--max-drop` is requested, legacy baselines without `cell_metrics`
-(such as `paper/stats-ext-cerebras.json`) continue to work. When any non-pass
-metric threshold is enabled and the baseline lacks that metric, the gate fails
-closed and names the missing baseline metric. It exits `0` on passing runs, `1`
-on statistically confirmed pass-rate drops or metric regressions, unserved
-provider refusals (`n_unserved > 0`), protocol drift without `--allow-drift`,
-or missing baseline cells/metrics, and `2` on cell-assembly conflicts or
-invalid input.
+or decoding telemetry (such as `paper/stats-ext-cerebras.json`) continue to
+work. When any non-pass metric or decoding-rate threshold is enabled and the
+baseline lacks that metric or telemetry, the gate fails closed and names the
+missing baseline field. It exits `0` on passing runs, `1` on statistically
+confirmed pass-rate drops, metric or decoding regressions, unserved provider
+refusals (`n_unserved > 0`), protocol drift without `--allow-drift`, or missing
+baseline cells/metrics/telemetry, and `2` on cell-assembly conflicts or invalid
+input.
 
 CI enforces the gate offline, with no provider credential anywhere:
 
 - **Pull-request offline replay gate (`./verify.sh --leg bench`)**: runs
   `manvibench --provider replay --replay-dir bench/ci/replay` over a committed
-  4-task × 2-repeat cassette subset with zero network access or API keys, then
-  enforces `compare.py --fail-on-regression` against `bench/ci/replay-baseline.json`
-  across pass rate, `prompt_tokens`, `output_tokens`, `wall_s`, and `tool_errors`.
+  7 of 19 tasks × 2 repeats cassette subset (`binsearch`, `classfix`, `globmatch`,
+  `intervals`, `json_patch`, `parser`, `ttlcache`) with zero network access or
+  API keys, then enforces `compare.py --fail-on-regression` against
+  `bench/ci/replay-baseline.json` across pass rate, `prompt_tokens`,
+  `output_tokens`, `wall_s`, `tool_errors`, and decoding rates
+  (`--max-malformed-rate-increase 0.0`, `--max-fallback-rate-increase 0.0`,
+  `--max-repair-rate-increase 0.0`). The baseline is regenerated with the
+  same sweep the gate runs (the `go run ./cmd/manvibench ... --tag pr-replay`
+  block in `verify.sh`), followed by
+  `MH_RESULTS=<results-dir> python3 bench/compare.py --tag pr-replay --no-coverage-audit --json-out bench/ci/replay-baseline.json`;
+  `env_client_node` is then replaced with `redacted-host` (it is
+  provenance only and never compared).
 - **No live gate yet.** A scheduled live-provider gate is deliberately not
   wired: it needs an opt-in repository variable, workflow_dispatch first, only
   the selected provider's secret, a hard spend cap, a model id checked against
   current provider docs, and a baseline committed from a real run with its run
   id. Until then no live baseline is committed.
+
+### Multi-harness head-to-head output layout (`manvibench`)
+
+When `manvibench` runs more than one harness (`--harnesses manvi,claude,...`),
+it writes **flat sibling** per-harness summary directories alongside the
+head-to-head manifest directory rather than nesting subdirectories inside
+`--out-dir`:
+
+```text
+<out-dir>/head_to_head.json                   # head-to-head manifest with 95% bootstrap CIs, paired deltas vs manvi, noise floor
+<out-dir>/report.md                           # human-readable comparison table + paired deltas + noise floor
+<out-dir>__<harness>/summary.json             # flat sibling dir (untagged runs)
+<model>__<config>__<harness>__<tag>/summary.json  # flat sibling dir (tagged runs, preserving __<tag> suffix for compare.py --tag)
+```
+
+No `<out-dir>/summary.json` is written in multi-harness mode. Runs made before
+this layout wrote an aggregate `<out-dir>/summary.json` with `rows: []` and
+nested `<out-dir>/<harness>/` cells; `compare.py` reads those through the
+nested cells and never loads the aggregate as an arm. Because
+`compare.py` scans one level deep under `bench/results/` (`*/summary.json`)
+and filters `--tag <tag>` by the trailing `__<tag>` suffix, each flat sibling
+directory is ingested directly without polluting `compare.py` with empty
+`rows: []` cells:
+
+```bash
+MH_RESULTS=<parent-of-out-dir> python3 compare.py --tag <tag> --reference-config manvi --json-out compare.json
+```
+
+Episode rows emit JSON `null` (rather than `0`) for `steps`, `prompt_tokens`,
+and `output_tokens` whenever an external driver does not report that metric, so
+both `manvibench` and `compare.py` distinguish unrecorded telemetry from
+measured zeros; a cell whose rows carry `prompt_tokens: null` reports its
+`prompt_tokens` total as `null`. No head-to-head baseline is committed: one is
+committed only from a real run on a real host, with the command that produced
+it.
+
+External harnesses run with provider credentials withheld (the same
+`childenv.Inherit()` environment every child process gets) and must find
+credentials through their own configuration. `--forward-provider-credentials`
+(default off) is the one exception, and it applies only to the first-party
+`manvi-cli` harness: that arm then receives the selected provider's API key
+(only that provider's) and the run's `MANVI_*` model and sampling settings.
+`aider` and `pi` never receive them, and a run that passes the flag without a
+`manvi-cli` arm is refused. The `manvi-cli` arm's protocol stamps
+`provider_credentials_forwarded` (a protocol key, so a forwarded arm never
+pools with a withheld one) and `forwarded_env_names`, the sorted variable
+names it was given (provenance only; values are never recorded).
 
 `--config` selects a harness variant: `full`, `baseline`, or a single-component
 ablation (`no-envboot`, `no-verifygate`, `no-checklist`, `no-loopbreak`,
@@ -107,6 +170,53 @@ except in `no-nativetools`.
 `--seed N --repeat 5` pins seeds `N .. N+4`, one per repeat index. That is
 what makes a cell reproducible; omitting `--seed` on a multi-repeat run still
 pins to `0 .. repeat-1`.
+
+### Protocol contract and constrained tool decoding A/B
+
+The protocol stamp's required keys live in one file,
+`manvi/cmd/manvibench/protocol_schema.json`. `manvibench` embeds it and
+`mh/pool.py` reads it, so the Go runner and the Python pooling code cannot
+disagree about what a protocol is. A stamp that declares
+`protocol_schema_version` must carry every key in that file:
+`manvibench` refuses to write an episode or `summary.json` without one, and
+`compare.py` treats an omitted key on a versioned stamp as drift rather than
+as agreement. Stamps written before the schema existed keep comparing as they
+did, with an absent `strict_tool_decoding` read as `false`.
+
+`manvibench --provider local --strict-tool-decoding` (or
+`MANVI_EXP_LOCAL_CONSTRAINED_TOOLS=1`) asks the local adapter for constrained
+tool decoding. The cell's `strict_tool_decoding` records whether the adapter
+applies it, not whether it was asked: the grammar is sent only to llama.cpp,
+in text-prompt tool mode, so the same flag against Ollama, vLLM or LM Studio
+stamps `false` and says so in the run notes. A constrained cell never pools
+with an unconstrained one. A paired A/B on llama.cpp, with pinned seeds:
+
+```bash
+go -C manvi run ./cmd/manvibench --provider local --base-url http://127.0.0.1:8080/v1 \
+  --model "<model-id>" --config baseline --tag constrained-ab --seed 0 --repeat 5 --max-steps 40
+go -C manvi run ./cmd/manvibench --provider local --base-url http://127.0.0.1:8080/v1 \
+  --model "<model-id>" --config constrained --tag constrained-ab --seed 0 --repeat 5 --max-steps 40 \
+  --strict-tool-decoding
+python3 bench/compare.py --tag constrained-ab --reference-config baseline
+```
+
+Every local-model cell also records `local_server_version`, and a run whose
+server cannot attest one is refused before any episode starts. Ollama
+(`/api/version`) and vLLM (`/version`) report a version and need nothing
+extra; llama.cpp and LM Studio do not, so `run.py` and `manvibench` stop with
+an error naming the two ways on:
+
+- `--local-server-version <ver>` records the version you read off the server
+  yourself. It is refused if the server reports a different one.
+- `--allow-unversioned-server` opts out and stamps `"unversioned"`, a value
+  that never pools with a cell carrying a real version.
+
+Two local cells of a runtime other than Ollama whose versions are both
+unrecorded do not pool either. Both flags apply to local models only.
+
+A `--manifest` run stamps `external_suite`, `external_suite_version` and
+`external_split_id` from the manifest's top-level fields of the same names
+(`manifest`, `unknown` and the manifest's file name when absent).
 
 ### API-served arms (Cerebras)
 

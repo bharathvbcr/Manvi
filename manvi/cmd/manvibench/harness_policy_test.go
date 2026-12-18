@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // uncontainedMockDriver is an available harness that, like aider and pi,
@@ -121,6 +122,30 @@ func TestStampHarnessVersion(t *testing.T) {
 	}
 	if same := stampHarnessVersion(base, resolvedDriver{name: "manvi"}); len(same) != 1 {
 		t.Fatalf("in-process protocol changed: %v", same)
+	}
+}
+
+// TestStampHarnessVersionStrictOnlyOnInProcessManvi: a --strict-tool-decoding
+// head-to-head constrains the in-process manvi arm only; every external
+// harness runs unconstrained and must be stamped so, or compare.py would
+// refuse to pool it with the unconstrained cell it really is.
+func TestStampHarnessVersionStrictOnlyOnInProcessManvi(t *testing.T) {
+	base := map[string]any{"max_steps": 10, "strict_tool_decoding": true}
+	if got := stampHarnessVersion(base, resolvedDriver{name: "manvi"}); got["strict_tool_decoding"] != true {
+		t.Fatalf("in-process manvi arm strict_tool_decoding = %v, want true", got["strict_tool_decoding"])
+	}
+	for _, rd := range []resolvedDriver{
+		{name: "manvi-cli"},
+		{name: "pi", probe: DriverProbe{Version: "pi 1.2.3"}},
+		{name: "claude"},
+	} {
+		got := stampHarnessVersion(base, rd)
+		if got["strict_tool_decoding"] != false {
+			t.Errorf("%s arm strict_tool_decoding = %v, want false", rd.name, got["strict_tool_decoding"])
+		}
+	}
+	if base["strict_tool_decoding"] != true {
+		t.Fatal("stampHarnessVersion mutated the shared protocol block")
 	}
 }
 
@@ -278,5 +303,55 @@ func TestEndOfTurnGateRunsOnlyTheInProcessHarness(t *testing.T) {
 	}
 	if len(ran) != 0 {
 		t.Fatalf("codex ran under --end-of-turn-check: %v", ran)
+	}
+}
+
+// TestStampCredentialForwardingOnlyOnManviCLI: the stamp names whether
+// forwarding was on and which variable names were forwarded, on the manvi-cli
+// arm only; other arms, and every arm with the flag off, keep the defaults.
+func TestStampCredentialForwardingOnlyOnManviCLI(t *testing.T) {
+	base := map[string]any{"provider_credentials_forwarded": false, "forwarded_env_names": nil}
+	names := []string{"ANTHROPIC_API_KEY", "MANVI_MODEL"}
+	got := stampCredentialForwarding(base, resolvedDriver{name: "manvi-cli"}, true, names)
+	if got["provider_credentials_forwarded"] != true || !slices.Equal(got["forwarded_env_names"].([]string), names) {
+		t.Fatalf("manvi-cli stamp = %v", got)
+	}
+	if base["provider_credentials_forwarded"] != false || base["forwarded_env_names"] != nil {
+		t.Fatal("stampCredentialForwarding mutated the shared protocol block")
+	}
+	for _, rd := range []resolvedDriver{{name: "manvi"}, {name: "aider"}, {name: "pi"}} {
+		if got := stampCredentialForwarding(base, rd, true, names); got["provider_credentials_forwarded"] != false || got["forwarded_env_names"] != nil {
+			t.Errorf("%s arm stamped forwarding: %v", rd.name, got)
+		}
+	}
+	if got := stampCredentialForwarding(base, resolvedDriver{name: "manvi-cli"}, false, nil); got["provider_credentials_forwarded"] != false {
+		t.Fatalf("flag off stamped forwarding: %v", got)
+	}
+}
+
+// TestForwardProviderCredentialsRefusedWithoutManviCLI: the flag widens what
+// one child receives, so a run with no manvi-cli arm refuses it rather than
+// recording a setting nothing applied.
+func TestForwardProviderCredentialsRefusedWithoutManviCLI(t *testing.T) {
+	tmp := t.TempDir()
+	_, err := Run(context.Background(), RunnerConfig{
+		BenchRoot:                  repoBenchRoot(t),
+		ResultsDir:                 filepath.Join(tmp, "results"),
+		WorkDir:                    filepath.Join(tmp, "work"),
+		Provider:                   "replay",
+		ReplayDir:                  filepath.Join(repoBenchRoot(t), "ci", "replay"),
+		Model:                      "replay-ci-model",
+		ConfigName:                 "manvi",
+		Tasks:                      []string{"binsearch"},
+		Repeat:                     1,
+		MaxSteps:                   10,
+		Timeout:                    time.Minute,
+		AllowUncontained:           !hasLiveOSBackend(),
+		ForwardProviderCredentials: true,
+		Out:                        &bytes.Buffer{},
+		Notes:                      &bytes.Buffer{},
+	})
+	if err == nil || !strings.Contains(err.Error(), "--forward-provider-credentials") {
+		t.Fatalf("Run err = %v, want a --forward-provider-credentials refusal", err)
 	}
 }

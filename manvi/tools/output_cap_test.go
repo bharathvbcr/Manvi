@@ -569,3 +569,194 @@ func TestPostExecuteJSONTruncationRunsBeforeScrubbing(t *testing.T) {
 		t.Errorf("expected scrubber placeholder in truncated JSON output: %q", res.Text)
 	}
 }
+
+func TestOutputCapNestedObjectEnvelope(t *testing.T) {
+	items := make([]map[string]any, 0, 120)
+	for i := range 120 {
+		items = append(items, map[string]any{
+			"name": fmt.Sprintf("Sym_%03d_日本語🔥", i),
+			"doc":  strings.Repeat("詳細説明", 10),
+		})
+	}
+	raw, err := json.Marshal(map[string]any{
+		"index_notice":      "DevMap index generation 9 is stale relative to the checkout",
+		"index_generation":  9,
+		"stale":             true,
+		"withheld":          3,
+		"answer_is_partial": true,
+		"answer": map[string]any{
+			"path":    "pkg/big.go",
+			"symbols": items,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const capBytes = 2048
+	if len(raw) <= capBytes {
+		t.Fatalf("fixture len=%d, want > %d", len(raw), capBytes)
+	}
+
+	out, truncated := CapTextToBytes("review_devmap_outline", string(raw), capBytes)
+	if !truncated {
+		t.Fatal("expected truncated=true")
+	}
+	if len(out) > capBytes {
+		t.Fatalf("len=%d, want <= %d", len(out), capBytes)
+	}
+	if !utf8.ValidString(out) || !json.Valid([]byte(out)) {
+		t.Fatalf("expected valid UTF-8 JSON, got %q", out)
+	}
+
+	var got map[string]any
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatal(err)
+	}
+	if trunc, _ := got["output_truncated"].(bool); !trunc {
+		t.Errorf("expected output_truncated=true, got %v", got["output_truncated"])
+	}
+	if stale, _ := got["stale"].(bool); !stale {
+		t.Errorf("expected stale=true, got %v", got["stale"])
+	}
+	if withheld, _ := got["withheld"].(float64); int(withheld) != 3 {
+		t.Errorf("expected withheld=3, got %v", got["withheld"])
+	}
+	if gen, _ := got["index_generation"].(float64); int(gen) != 9 {
+		t.Errorf("expected index_generation=9, got %v", got["index_generation"])
+	}
+	if notice, _ := got["index_notice"].(string); !strings.Contains(notice, "stale") {
+		t.Errorf("expected index_notice preserved, got %q", notice)
+	}
+	ans, ok := got["answer"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected answer to remain a JSON object, got %T", got["answer"])
+	}
+	syms, ok := ans["symbols"].([]any)
+	if !ok || len(syms) == 0 || len(syms) >= len(items) {
+		t.Errorf("expected answer.symbols to be trimmed to a non-empty subset, got len=%d", len(syms))
+	}
+}
+
+// referenceTruncateHeadTail is the original strings.Split implementation used
+// as an oracle to verify bit-for-bit parity of the span-based implementation.
+func referenceTruncateHeadTail(text string, maxBytes int, marker func(omittedLines, omittedBytes int) string) (string, bool) {
+	if maxBytes <= 0 || len(text) <= maxBytes {
+		return text, false
+	}
+	lines := strings.Split(text, "\n")
+	if len(lines) >= 8 {
+		worstMarker := marker(len(lines), len(text))
+		budget := maxBytes - len(worstMarker) - 1
+		half := budget / 2
+		var head []string
+		usedHead := 0
+		for _, ln := range lines {
+			if usedHead+len(ln)+1 > half {
+				break
+			}
+			head = append(head, ln)
+			usedHead += len(ln) + 1
+		}
+		var tail []string
+		usedTail := 0
+		for i := len(lines) - 1; i >= len(head); i-- {
+			if usedTail+len(lines[i])+1 > half {
+				break
+			}
+			tail = append([]string{lines[i]}, tail...)
+			usedTail += len(lines[i]) + 1
+		}
+		omittedLines := len(lines) - len(head) - len(tail)
+		if omittedLines > 0 && len(head)+len(tail) > 0 {
+			omittedBytes := 0
+			for i := len(head); i < len(lines)-len(tail); i++ {
+				omittedBytes += len(lines[i]) + 1
+			}
+			var b strings.Builder
+			for _, ln := range head {
+				b.WriteString(ln)
+				b.WriteString("\n")
+			}
+			b.WriteString(marker(omittedLines, omittedBytes))
+			b.WriteString("\n")
+			for i, ln := range tail {
+				b.WriteString(ln)
+				if i < len(tail)-1 {
+					b.WriteString("\n")
+				}
+			}
+			if out := b.String(); len(out) < len(text) && len(out) <= maxBytes {
+				return out, true
+			}
+		}
+	}
+	worstMarker := marker(0, len(text))
+	keepBytes := maxBytes - len(worstMarker) - 1
+	if keepBytes < 0 {
+		keepBytes = 0
+	}
+	prefix := clipUTF8Bytes(text, keepBytes)
+	omittedBytes := len(text) - len(prefix)
+	actualMarker := marker(0, omittedBytes)
+	var out string
+	if prefix == "" {
+		out = actualMarker
+	} else {
+		out = prefix + "\n" + actualMarker
+	}
+	if len(out) >= len(text) {
+		return text, false
+	}
+	return out, true
+}
+
+func TestTruncateHeadTailSpanParity(t *testing.T) {
+	markers := []struct {
+		name string
+		fn   func(omittedLines, omittedBytes int) string
+	}{
+		{
+			name: "lines_only",
+			fn: func(ol, _ int) string {
+				return fmt.Sprintf("[%d line(s) omitted to fit the context window]", ol)
+			},
+		},
+		{
+			name: "lines_and_bytes",
+			fn:   outputCapMarker("devcouncil_read_file"),
+		},
+	}
+
+	inputs := []struct {
+		name string
+		text string
+	}{
+		{"empty", ""},
+		{"single_line", strings.Repeat("abcdef", 100)},
+		{"short_7_lines", "l1\nl2\nl3\nl4\nl5\nl6\nl7"},
+		{"exact_8_lines_no_trailing_nl", "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8"},
+		{"exact_8_lines_trailing_nl", "l1\nl2\nl3\nl4\nl5\nl6\nl7\n"},
+		{"many_lines_trailing_nl", strings.Repeat("src/pkg/file.go:123: matched line content\n", 80)},
+		{"many_lines_no_trailing_nl", strings.TrimSuffix(strings.Repeat("src/pkg/file.go:123: matched line content\n", 80), "\n")},
+		{"head_only_huge_last_line", "h1\nh2\nh3\nh4\nh5\nh6\nh7\n" + strings.Repeat("Z", 500)},
+		{"tail_only_huge_first_line", strings.Repeat("A", 500) + "\nt1\nt2\nt3\nt4\nt5\nt6\nt7"},
+		{"empty_lines", strings.Repeat("\n", 30) + "end"},
+		{"multibyte_single_line", strings.Repeat("日本語テスト🔥", 100)},
+		{"multibyte_multiline", strings.Repeat("日本語のログ行🔥: テスト出力\n", 40)},
+	}
+
+	budgets := []int{-1, 0, 10, 40, 80, 120, 200, 400, 1200}
+
+	for _, mk := range markers {
+		for _, in := range inputs {
+			for _, budget := range budgets {
+				got, gotTrunc := TruncateHeadTail(in.text, budget, mk.fn)
+				want, wantTrunc := referenceTruncateHeadTail(in.text, budget, mk.fn)
+				if got != want || gotTrunc != wantTrunc {
+					t.Fatalf("marker=%s input=%s budget=%d:\n got: (%q, %v)\nwant: (%q, %v)",
+						mk.name, in.name, budget, got, gotTrunc, want, wantTrunc)
+				}
+			}
+		}
+	}
+}

@@ -347,7 +347,7 @@ the allowlist being edited and reviewed alongside it.
 <!-- BEGIN GENERATED: architecture-go-dependencies -->
 ### Go Module Direct Dependencies (`manvi/go.mod`, `go 1.27.5`)
 
-`manvi/go.mod` declares **6 direct dependencies** checked against `allowed_nocgo` and `allowed_cgo` in `verify.sh`:
+`manvi/go.mod` declares **7 direct dependencies** checked against `allowed_nocgo` and `allowed_cgo` in `verify.sh`:
 
 | Module | Build graph | Rationale |
 |---|---|---|
@@ -357,6 +357,7 @@ the allowlist being edited and reviewed alongside it.
 | `github.com/bharathvbcr/gusset` | `cgo-only` | Gusset umbrella archive cgo seam linked on macOS/Linux for `manvi gusset-check` (not used for policy matching) |
 | `github.com/quasilyte/go-ruleguard/dsl` | `lint-only` | Lint-only custom ruleguard DSL excluded from every build by the `ruleguard` tag |
 | `golang.org/x/sys` | `cgo-off + cgo` | OS and syscall helpers (also used by `memguard`) |
+| `modernc.org/sqlite` | `cgo-off + cgo` | Pure-Go SQLite WAL engine for indexed session persistence and on-demand event paging (`manvi/session/store_sqlite.go`) |
 
 **Policy matching & Gusset linking:** Go's `fnmatch` (`DevCouncil/backend/go_orchestrator/fnmatch`) decides every policy pattern question on every platform (both `CGO_ENABLED=0` and `cgo` builds). macOS and Linux release binaries additionally link the Gusset umbrella archive for `manvi gusset-check`; Windows and `CGO_ENABLED=0` builds omit the archive and return `ErrNotLinked` from `gusset-check`. Everything else in the Go plane uses the standard library.
 <!-- END GENERATED: architecture-go-dependencies -->

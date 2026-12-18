@@ -12,7 +12,8 @@
  *   node scripts/sync-devcouncil-pin.mjs --tag v0.3.0 [--dry-run]
  *   node scripts/sync-devcouncil-pin.mjs --manifest /path/to/release-compat.json [--root DIR] [--dry-run]
  */
-import { readFileSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -69,6 +70,15 @@ export function validateCompatManifest(manifest, expectedTag) {
   ) {
     throw new Error("manifest is missing schemas.devmap_store.current_schema_version");
   }
+  if (manifest.schemas.research_ledger !== undefined) {
+    const rl = manifest.schemas.research_ledger;
+    if (!rl || typeof rl !== "object" || !Number.isInteger(rl.schema_version) || rl.schema_version < 1) {
+      throw new Error("manifest schemas.research_ledger.schema_version must be a positive integer");
+    }
+    if (rl.sha256 !== undefined && (typeof rl.sha256 !== "string" || !SHA64_RE.test(rl.sha256))) {
+      throw new Error(`malformed schemas.research_ledger.sha256 in manifest: ${JSON.stringify(rl.sha256)}`);
+    }
+  }
   if (!Array.isArray(manifest.analysis_binaries)) {
     throw new Error("manifest is missing analysis_binaries array");
   }
@@ -104,6 +114,48 @@ export function validateCompatManifest(manifest, expectedTag) {
 }
 
 /**
+ * Verify that Manvi's contracts/research-ledger.schema.json matches the digest
+ * declared in a DevCouncil release-compat manifest and/or a sibling DevCouncil
+ * checkout's protocols/research-ledger/v1.schema.json.
+ * @param {object} opts
+ * @param {string} [opts.root]
+ * @param {any} [opts.manifest]
+ * @param {string} [opts.devcouncilRoot]
+ */
+export function verifyResearchLedgerSchemaParity({
+  root = DEFAULT_ROOT,
+  manifest = undefined,
+  devcouncilRoot = undefined,
+} = {}) {
+  const localRel = "contracts/research-ledger.schema.json";
+  const localPath = path.join(root, localRel);
+  if (!existsSync(localPath)) {
+    throw new Error(`missing ${localRel}; cannot verify research ledger schema parity`);
+  }
+  const localBytes = readFileSync(localPath);
+  const localSha = createHash("sha256").update(localBytes).digest("hex");
+
+  const expectedSha = manifest?.schemas?.research_ledger?.sha256;
+  if (expectedSha && localSha !== expectedSha) {
+    throw new Error(
+      `${localRel} sha256 ${localSha} differs from DevCouncil release-compat manifest sha256 ${expectedSha}`,
+    );
+  }
+  if (devcouncilRoot) {
+    const mirrorRel = "protocols/research-ledger/v1.schema.json";
+    const mirrorPath = path.join(devcouncilRoot, mirrorRel);
+    if (!existsSync(mirrorPath)) {
+      throw new Error(`missing ${mirrorRel} in ${devcouncilRoot}`);
+    }
+    const mirrorBytes = readFileSync(mirrorPath);
+    if (!localBytes.equals(mirrorBytes)) {
+      throw new Error(`${localRel} differs from DevCouncil ${mirrorRel}`);
+    }
+  }
+  return { localSha };
+}
+
+/**
  * Apply DevCouncil pin updates to Manvi's scripts/module-pins.txt and scripts/install.sh.
  * @param {object} opts
  * @param {string} opts.root
@@ -112,6 +164,9 @@ export function validateCompatManifest(manifest, expectedTag) {
  */
 export function applyPinSync({ root = DEFAULT_ROOT, manifest, dryRun = false }) {
   validateCompatManifest(manifest);
+  if (manifest.schemas?.research_ledger?.sha256) {
+    verifyResearchLedgerSchemaParity({ root, manifest });
+  }
   const updated = [];
 
   // 1. scripts/module-pins.txt
