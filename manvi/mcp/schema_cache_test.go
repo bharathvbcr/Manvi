@@ -92,7 +92,73 @@ func TestValidateToolArgumentsUncompilableSchemasDegradeSafely(t *testing.T) {
 			if err != nil {
 				t.Fatalf("uncompilable schema %q blocked call with error: %v", tc.name, err)
 			}
+			warn, err := ValidateToolArgumentsForWithWarning("thirdparty", "quirky", json.RawMessage(tc.schema), map[string]any{"x": "anything"})
+			if err != nil {
+				t.Fatalf("ValidateToolArgumentsForWithWarning(%q) returned unexpected error: %v", tc.name, err)
+			}
+			if !strings.Contains(warn, "thirdparty/quirky") || !strings.Contains(warn, "could not be compiled") {
+				t.Fatalf("ValidateToolArgumentsForWithWarning(%q) warning = %q, want diagnostic warning naming tool and compile failure", tc.name, warn)
+			}
+			// Second call hits cache and must still surface the recorded compile error.
+			warn2, err := ValidateToolArgumentsForWithWarning("thirdparty", "quirky", json.RawMessage(tc.schema), map[string]any{"x": "anything"})
+			if err != nil {
+				t.Fatalf("cached ValidateToolArgumentsForWithWarning(%q) returned unexpected error: %v", tc.name, err)
+			}
+			if warn2 != warn {
+				t.Fatalf("cached warning = %q, want %q", warn2, warn)
+			}
 		})
+	}
+}
+
+func TestLookupCachedToolThreeStatesAndInvalidation(t *testing.T) {
+	c := &Client{}
+	if _, state := c.LookupCachedTool("search"); state != ToolLookupUnlisted {
+		t.Fatalf("fresh client state = %v, want ToolLookupUnlisted", state)
+	}
+
+	c.setToolCache([]Tool{
+		{Name: "search", InputSchema: json.RawMessage(`{"type":"object"}`)},
+	})
+	if tool, state := c.LookupCachedTool("search"); state != ToolLookupFound || tool.Name != "search" {
+		t.Fatalf("known tool lookup = (%+v, %v), want (search, ToolLookupFound)", tool, state)
+	}
+	if _, state := c.LookupCachedTool("hallucinated"); state != ToolLookupUnknown {
+		t.Fatalf("unknown tool on listed client state = %v, want ToolLookupUnknown", state)
+	}
+
+	// Empty listing still marks the client as listed (ToolLookupUnknown, not ToolLookupUnlisted).
+	c.setToolCache([]Tool{})
+	if _, state := c.LookupCachedTool("search"); state != ToolLookupUnknown {
+		t.Fatalf("tool on empty-listed client state = %v, want ToolLookupUnknown", state)
+	}
+
+	// Clearing the tool cache invokes the invalidation hook and returns to ToolLookupUnlisted.
+	cleared := 0
+	c.setOnToolCacheClear(func() { cleared++ })
+	c.clearToolCache()
+	if cleared != 1 {
+		t.Fatalf("onToolCacheClear called %d times, want 1", cleared)
+	}
+	if _, state := c.LookupCachedTool("search"); state != ToolLookupUnlisted {
+		t.Fatalf("after clearToolCache state = %v, want ToolLookupUnlisted", state)
+	}
+}
+
+func TestManagerRecordDiagnosticBeforeConnect(t *testing.T) {
+	mgr := NewManager(t.TempDir())
+	t.Cleanup(mgr.CloseAll)
+
+	mgr.RecordDiagnostic("demo", "warning: inputSchema for MCP tool demo/broken could not be compiled\nwith newline")
+	diags := mgr.Diagnostics("demo")
+	if len(diags) != 1 {
+		t.Fatalf("Diagnostics len = %d, want 1: %v", len(diags), diags)
+	}
+	if strings.Contains(diags[0], "\n") {
+		t.Errorf("recorded diagnostic was not escaped: %q", diags[0])
+	}
+	if !strings.Contains(diags[0], "demo/broken") {
+		t.Errorf("recorded diagnostic missing tool name: %q", diags[0])
 	}
 }
 

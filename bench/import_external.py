@@ -26,6 +26,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
+from mh.pool import (  # noqa: E402
+    PROTOCOL_KEYS,
+    PROTOCOL_SCHEMA_VERSION,
+)
 from mh.runtime import (  # noqa: E402
     build_summary,
     write_episode,
@@ -398,7 +402,10 @@ def import_terminal_bench_run(
         or (next(iter(observed_harness_versions)) if len(observed_harness_versions) == 1 else "unknown")
     )
 
-    protocol: Dict[str, Any] = {
+    protocol: Dict[str, Any] = {k: None for k in PROTOCOL_KEYS}
+    protocol.update({
+        "protocol_schema_version": PROTOCOL_SCHEMA_VERSION,
+        "strict_tool_decoding": False,
         "external_suite": suite,
         "external_suite_version": resolved_suite_version,
         "external_split_id": resolved_split,
@@ -407,7 +414,7 @@ def import_terminal_bench_run(
         "max_steps": max_steps,
         "max_wall": max_wall,
         "temperature": temperature,
-    }
+    })
     config: Dict[str, Any] = {
         "name": resolved_harness,
         "harness_version": resolved_harness_version,

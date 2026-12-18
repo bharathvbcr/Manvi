@@ -91,7 +91,7 @@ func TestTreeStampsSeeEveryChangeTheJudgementDependsOn(t *testing.T) {
 			writeRepoFile(t, f.root, "src/a.go", "a\n")
 			writeRepoFile(t, f.root, "lib/c.go", "c\n")
 			listed := []string{"lib/c.go", "src/a.go"}
-			snap := f.reg.snapshotTree(listed, nil, started)
+			snap := f.reg.snapshotTree(listed, nil, nil, started)
 			if snap == nil || snap.fresh {
 				t.Fatalf("setup: no settled snapshot (nil=%v)", snap == nil)
 			}
@@ -109,19 +109,60 @@ func TestTreeStampsFreshWithinTheSlackOfTheSearchStart(t *testing.T) {
 	f := newFixture(t)
 	writeRepoFile(t, f.root, "src/a.go", "a\n")
 	listed := []string{"src/a.go"}
-	if snap := f.reg.snapshotTree(listed, nil, time.Now()); snap == nil || !snap.fresh {
+	if snap := f.reg.snapshotTree(listed, nil, nil, time.Now()); snap == nil || !snap.fresh {
 		t.Fatalf("files written just now were not marked fresh against a search starting now: %+v", snap)
 	}
-	if snap := f.reg.snapshotTree(listed, nil, time.Now().Add(time.Hour)); snap == nil || snap.fresh {
+	if snap := f.reg.snapshotTree(listed, nil, nil, time.Now().Add(time.Hour)); snap == nil || snap.fresh {
 		t.Fatalf("files an hour old were marked fresh: %+v", snap)
 	}
-	snap := f.reg.snapshotTree(listed, nil, time.Now().Add(time.Hour))
+	snap := f.reg.snapshotTree(listed, nil, nil, time.Now().Add(time.Hour))
 	if !snap.holds(f.reg, listed) {
 		t.Error("an unchanged settled tree does not read back the same")
 	}
-	fresh := f.reg.snapshotTree(listed, nil, time.Now())
+	fresh := f.reg.snapshotTree(listed, nil, nil, time.Now())
 	if fresh.holds(f.reg, listed) {
 		t.Error("a fresh snapshot vouched for the tree")
+	}
+}
+
+func TestStampSearchTreeSkipsGitAndReturnsNilWhenFresh(t *testing.T) {
+	started := agedClock(t)
+	f := newFixture(t)
+	writeRepoFile(t, f.root, "src/a.go", "a\n")
+	for _, dir := range []string{".git/objects/pack", ".devcouncil/cache", "empty_dir"} {
+		if err := os.MkdirAll(filepath.Join(f.root, filepath.FromSlash(dir)), 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	listed := []string{"src/a.go"}
+	snap := f.reg.snapshotTree(listed, nil, nil, started)
+	if snap == nil || snap.fresh {
+		t.Fatalf("setup: expected settled snapshot, got %+v", snap)
+	}
+	walked := f.reg.stampSearchTree(snap, "", started)
+	if walked == nil {
+		t.Fatal("stampSearchTree returned nil for settled tree")
+	}
+	hasDir := make(map[string]bool, len(walked.dirNames))
+	for _, d := range walked.dirNames {
+		hasDir[d] = true
+	}
+	if !hasDir["empty_dir"] {
+		t.Errorf("stampSearchTree missed empty_dir; dirNames=%v", walked.dirNames)
+	}
+	for _, skipped := range []string{".git", ".git/objects", ".git/objects/pack", ".devcouncil", ".devcouncil/cache"} {
+		if hasDir[skipped] {
+			t.Errorf("stampSearchTree walked %q, want skipped; dirNames=%v", skipped, walked.dirNames)
+		}
+	}
+
+	now := time.Now()
+	fresh := f.reg.snapshotTree(listed, nil, nil, now)
+	if fresh == nil || !fresh.fresh {
+		t.Fatalf("setup: expected fresh snapshot, got %+v", fresh)
+	}
+	if got := f.reg.stampSearchTree(fresh, "", now); got != nil {
+		t.Fatalf("stampSearchTree on fresh snapshot = %+v, want nil", got)
 	}
 }
 
@@ -152,8 +193,9 @@ func TestGrepHardLinkFromOutsideTheRootTakesTheFullPath(t *testing.T) {
 		n := countFullRechecks(t)
 		f := newFixture(t)
 		real := testsupport.DCGrep(t)
-		// A refused decoy forces the partitioned path, whose sub-searches run
-		// strictly after the listing was judged; the link is made in the first.
+		// A refused decoy forces a post-listing search (exclude_paths or
+		// partitioned) that runs strictly after the listing was judged; the
+		// link is made when that search starts.
 		writeRepoFile(t, f.root, ".env", "decoy=1\n")
 		writeRepoFile(t, f.root, "src/a.go", "needle visible\n")
 		writeRepoFile(t, f.root, "src/token.txt", "needle LATE\n")
@@ -164,6 +206,7 @@ REAL=%q
 if [ "$1" = search ]; then
   BODY=$(cat)
   case "$BODY" in
+    *'"exclude_paths":['*) ln "%s/src/token.txt" "%s/elsewhere" 2>/dev/null ;;
     *'"path":".",'*|*'"path":"."}'*) ;;
     *'"path":"'*) ln "%s/src/token.txt" "%s/elsewhere" 2>/dev/null ;;
   esac
@@ -171,7 +214,7 @@ if [ "$1" = search ]; then
   exit $?
 fi
 exec "$REAL" "$@"
-`, real, f.root, outside)
+`, real, f.root, outside, f.root, outside)
 		if err := os.WriteFile(wrapper, []byte(script), 0o700); err != nil { //nolint:gosec // an executable wrapper script in a test temp dir
 			t.Fatal(err)
 		}

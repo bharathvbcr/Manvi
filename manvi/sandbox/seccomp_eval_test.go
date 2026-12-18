@@ -101,14 +101,30 @@ func TestDenyUnixSocketBPFDeniesEveryArgThatTruncatesToAFUnix(t *testing.T) {
 				}
 			}
 		}
-		// Any other syscall is allowed whatever its first argument holds.
-		for _, arg0 := range []uint64{1, 1<<32 | 1} {
-			got, err := runSeccompBPF(prog, newSeccompData(a.auditArch, a.sysSocket+1, arg0))
-			if err != nil {
-				t.Fatal(err)
+		// io_uring syscalls are denied outright regardless of arguments because
+		// IORING_OP_SOCKET can create AF_UNIX sockets without invoking SYS_SOCKET.
+		for _, nr := range []uint32{linuxSysIOUringSetup, linuxSysIOUringEnter, linuxSysIOUringRegister} {
+			for _, arg0 := range []uint64{0, 1, 2, 1<<32 | 1} {
+				got, err := runSeccompBPF(prog, newSeccompData(a.auditArch, nr, arg0))
+				if err != nil {
+					t.Fatalf("%s io_uring nr=%d arg0=%#x: %v", a.goarch, nr, arg0, err)
+				}
+				if got != denyEACCES {
+					t.Errorf("%s io_uring nr=%d arg0=%#x verdict = %#x, want deny (%#x)", a.goarch, nr, arg0, got, denyEACCES)
+				}
 			}
-			if got != seccompRetAllow {
-				t.Errorf("%s nr=%d arg0=%#x verdict = %#x, want allow", a.goarch, a.sysSocket+1, arg0, got)
+		}
+		// Unrelated syscalls (including neighbours of io_uring) are allowed
+		// whatever their first argument holds.
+		for _, nr := range []uint32{a.sysSocket + 1, linuxSysIOUringSetup - 1, linuxSysIOUringRegister + 1} {
+			for _, arg0 := range []uint64{1, 1<<32 | 1} {
+				got, err := runSeccompBPF(prog, newSeccompData(a.auditArch, nr, arg0))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got != seccompRetAllow {
+					t.Errorf("%s nr=%d arg0=%#x verdict = %#x, want allow", a.goarch, nr, arg0, got)
+				}
 			}
 		}
 		// A foreign architecture (a compat syscall) is denied outright.

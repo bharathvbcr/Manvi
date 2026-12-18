@@ -61,6 +61,10 @@ type ChatSession struct {
 	compacted map[llm.ResultKey]string
 	// calibrator corrects the token estimator against what the server counts.
 	calibrator agent.Calibrator
+	// tokenCache memoizes raw token counts for system prompt, tool schemas,
+	// images, and unchanged messages across prepare calls and between planning
+	// and post-compaction estimation.
+	tokenCache agent.TokenCache
 	// lastEstimate is the harness's raw, uncalibrated estimate of the request
 	// the host then sent, held so the next call can pair it with the server's
 	// real count. Raw because the calibrator learns the ratio of the count to
@@ -524,7 +528,7 @@ func (s *Server) prepare(raw json.RawMessage) (any, *Error) {
 		done = append(done, key)
 	}
 
-	plan := agent.PlanCompactionCalibrated(
+	plan := session.tokenCache.PlanCompactionCalibrated(
 		messages, p.System, tools, budget, nil, &session.calibrator, done...)
 
 	result := PrepareResult{
@@ -566,7 +570,7 @@ func (s *Server) prepare(raw json.RawMessage) (any, *Error) {
 	if len(plan.Steps) > 0 {
 		messages = toNeutralMessages(p.Messages, session.compacted)
 	}
-	session.lastEstimate = agent.CountRequestTokens(p.System, tools, messages)
+	session.lastEstimate = session.tokenCache.CountRequestTokens(p.System, tools, messages)
 	return result, nil
 }
 

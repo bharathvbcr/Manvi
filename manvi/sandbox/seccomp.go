@@ -29,6 +29,9 @@ const (
 	linuxAuditArchAArch64    uint32 = 0xc00000b7
 	linuxSysSocketX86_64     uint32 = 41
 	linuxSysSocketAArch64    uint32 = 198
+	linuxSysIOUringSetup     uint32 = 425
+	linuxSysIOUringEnter     uint32 = 426
+	linuxSysIOUringRegister  uint32 = 427
 	bwrapSeccompChildFD             = 3
 	sockFilterInstructionLen        = 8
 )
@@ -42,9 +45,11 @@ type sockFilter struct {
 
 // BuildDenyUnixSocketBPF builds a minimal classic BPF seccomp filter for Linux
 // (serialized as native little-endian struct sock_filter instructions) that
-// denies socket(AF_UNIX, ...) with EACCES and allows all other syscalls on the
-// target architecture. Non-native architectures (e.g. 32-bit compat syscalls)
-// also fail with EACCES to prevent architecture-switch bypasses.
+// denies socket(AF_UNIX, ...) as well as io_uring_setup, io_uring_enter, and
+// io_uring_register (which can create AF_UNIX sockets via IORING_OP_SOCKET
+// without invoking SYS_SOCKET) with EACCES and allows all other syscalls on
+// the target architecture. Non-native architectures (e.g. 32-bit compat
+// syscalls) also fail with EACCES to prevent architecture-switch bypasses.
 func BuildDenyUnixSocketBPF(goarch string) ([]byte, error) {
 	var auditArch, sysSocket uint32
 	switch goarch {
@@ -68,19 +73,25 @@ func BuildDenyUnixSocketBPF(goarch string) ([]byte, error) {
 	prog := []sockFilter{
 		// [0] A = seccomp_data.arch
 		{code: ldW, k: seccompDataOffsetArch},
-		// [1] if A == auditArch -> [2], else -> [7] (deny)
-		{code: jeqK, jt: 0, jf: 5, k: auditArch},
+		// [1] if A == auditArch -> [2], else -> [10] (deny)
+		{code: jeqK, jt: 0, jf: 8, k: auditArch},
 		// [2] A = seccomp_data.nr
 		{code: ldW, k: seccompDataOffsetNR},
-		// [3] if A == SYS_SOCKET -> [4], else -> [6] (allow)
+		// [3] if A == SYS_IO_URING_SETUP -> [10] (deny), else -> [4]
+		{code: jeqK, jt: 6, jf: 0, k: linuxSysIOUringSetup},
+		// [4] if A == SYS_IO_URING_ENTER -> [10] (deny), else -> [5]
+		{code: jeqK, jt: 5, jf: 0, k: linuxSysIOUringEnter},
+		// [5] if A == SYS_IO_URING_REGISTER -> [10] (deny), else -> [6]
+		{code: jeqK, jt: 4, jf: 0, k: linuxSysIOUringRegister},
+		// [6] if A == SYS_SOCKET -> [7], else -> [9] (allow)
 		{code: jeqK, jt: 0, jf: 2, k: sysSocket},
-		// [4] A = low32(args[0]) (domain)
+		// [7] A = low32(args[0]) (domain)
 		{code: ldW, k: seccompDataOffsetArg0Lo},
-		// [5] if A == AF_UNIX -> [7] (deny), else -> [6] (allow)
+		// [8] if A == AF_UNIX -> [10] (deny), else -> [9] (allow)
 		{code: jeqK, jt: 1, jf: 0, k: linuxAFUnix},
-		// [6] ALLOW
+		// [9] ALLOW
 		{code: retK, k: seccompRetAllow},
-		// [7] ERRNO(EACCES)
+		// [10] ERRNO(EACCES)
 		{code: retK, k: denyOp},
 	}
 

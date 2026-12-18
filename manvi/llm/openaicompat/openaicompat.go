@@ -565,6 +565,7 @@ func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, erro
 	// is respBody, owned and closed by the stream newStream returns.
 	respBody, err := a.client.PostStream(ctx, ChatCompletionsPath, body, preflight(wait, a.opts.Name)) //nolint:bodyclose // see above
 	formatDropped := false
+	grammarDroppedReason := ""
 	if err != nil && body.ResponseFormat != nil && isResponseFormatRejection(err) {
 		// Some OpenAI-compatible local servers reject response_format with HTTP
 		// 400 or 422. Fall back once without response_format rather than
@@ -575,6 +576,24 @@ func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, erro
 		fallbackBody.ResponseFormat = nil
 		respBody, err = a.client.PostStream(ctx, ChatCompletionsPath, &fallbackBody, preflight(wait, a.opts.Name)) //nolint:bodyclose // see above
 		formatDropped = err == nil
+	} else if err != nil && body.Grammar != "" && isGrammarRejection(err) {
+		// Some llama.cpp builds reject a grammar payload with HTTP 400 or 422.
+		// Fall back once without grammar rather than failing the turn, and
+		// report the skip reason in Decoding.ConstrainedToolsSkipped. Only a
+		// rejection that names the grammar is retried: a context-length 400 or
+		// an unrelated client error would fail the same way again, and
+		// retrying it unconstrained only hides the real cause.
+		var te *transport.Error
+		status := 0
+		if errors.As(err, &te) {
+			status = te.Status
+		}
+		fallbackBody := *body
+		fallbackBody.Grammar = ""
+		respBody, err = a.client.PostStream(ctx, ChatCompletionsPath, &fallbackBody, preflight(wait, a.opts.Name)) //nolint:bodyclose // see above
+		if err == nil {
+			grammarDroppedReason = fmt.Sprintf("server rejected grammar (HTTP %d); retried without grammar", status)
+		}
 	}
 	if err != nil {
 		return nil, err
@@ -587,7 +606,14 @@ func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, erro
 		withCallIDPrefix(req.CallIDPrefix).
 		bindContext(ctx)
 	st.responseFormatDropped = formatDropped
+	if !a.opts.DisableResponseFormat && req.ResponseFormat != nil && body.ResponseFormat == nil {
+		st.responseFormatOmitted = "response_format omitted: this request offers tools in text-prompt tool mode, " +
+			"where a JSON Schema would block the <tool_call> output it asks for; the reply was not schema-constrained"
+	}
 	st.constrainedToolsSkipped = constrainedToolsSkippedFrom(ctx)
+	if grammarDroppedReason != "" && st.constrainedToolsSkipped == "" {
+		st.constrainedToolsSkipped = grammarDroppedReason
+	}
 	return st, nil
 }
 
@@ -622,6 +648,26 @@ func isResponseFormatRejection(err error) bool {
 		return false
 	}
 	return te.Status == http.StatusBadRequest || te.Status == http.StatusUnprocessableEntity
+}
+
+// isGrammarRejection reports whether err is the server refusing the request's
+// grammar: an HTTP 400 or 422 whose body names the grammar and is not a
+// context-length overflow. It is deliberately narrower than
+// isResponseFormatRejection, because dropping a grammar changes what the
+// model may emit, and that is only worth doing when the grammar is what the
+// server objected to.
+func isGrammarRejection(err error) bool {
+	var te *transport.Error
+	if !errors.As(err, &te) {
+		return false
+	}
+	if te.Status != http.StatusBadRequest && te.Status != http.StatusUnprocessableEntity {
+		return false
+	}
+	if transport.HasContextLengthMarker(te.Body) {
+		return false
+	}
+	return strings.Contains(strings.ToLower(te.Body), "grammar")
 }
 
 func (a *Adapter) resolveToolMode(ctx context.Context, req llm.Request) ToolMode {
@@ -686,6 +732,7 @@ func (a *Adapter) buildRequestWithMode(req llm.Request, mode ToolMode) (*wireReq
 	if a.opts.SendOllamaNumCtx && req.NumCtx > 0 {
 		out.Options = &ollamaOptions{NumCtx: req.NumCtx}
 	}
+	textFallbackToolsActive := mode == ToolModeTextFallback && !req.NoToolCalls && len(req.Tools) > 0
 	if a.opts.SendConstrainedTools && !req.NoToolCalls && len(req.Tools) > 0 {
 		if g := strings.TrimSpace(req.Grammar); g != "" && mode == ToolModeTextFallback {
 			out.Grammar = g
@@ -694,11 +741,17 @@ func (a *Adapter) buildRequestWithMode(req llm.Request, mode ToolMode) (*wireReq
 			out.GuidedJSON = gj
 		}
 	}
-	if !a.opts.DisableResponseFormat && req.ResponseFormat != nil {
+	// Text-fallback tool steps ask the model to emit <tool_call> XML blocks
+	// and may also attach a llama.cpp GBNF grammar. Sending response_format
+	// alongside either blocks tool emission or triggers server-side grammar
+	// conflicts, so omit it on active text-fallback tool steps and whenever a
+	// wire grammar is set. Tool-free requests (including JSON repair passes)
+	// and native-tool requests keep response_format unchanged.
+	if !a.opts.DisableResponseFormat && req.ResponseFormat != nil && !textFallbackToolsActive && out.Grammar == "" {
 		out.ResponseFormat = req.ResponseFormat
 	}
 	system := req.System
-	if mode == ToolModeTextFallback && !req.NoToolCalls && len(req.Tools) > 0 {
+	if textFallbackToolsActive {
 		toolPrompt := formatFallbackToolsPrompt(req.Tools)
 		if system != "" {
 			system += "\n\n" + toolPrompt

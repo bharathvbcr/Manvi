@@ -112,33 +112,72 @@ func (l *Log) RecordProvenanceDrops(drops []llm.Drop) error {
 	return err
 }
 
-// syncDropCacheLocked ensures l.dropCache reflects l.events up to the latest
+// syncDropCacheLocked ensures l.dropCache reflects l.entries up to the latest
 // event, resetting the scan boundary at any carried WireFrame and ignoring
 // pre-trim events at or before l.wire.through. Caller holds l.mu.
 func (l *Log) syncDropCacheLocked() error {
 	if !l.dropCache.ready || l.dropCache.through != l.wire.through {
 		return l.rebuildDropCacheLocked()
 	}
-	if l.dropCache.scanned < len(l.events) {
-		for _, e := range l.events[l.dropCache.scanned:] {
-			if err := l.foldDropCacheEventLocked(e); err != nil {
+	if l.dropCache.scanned < len(l.entries) {
+		var pagedSeqs []int
+		for _, e := range l.entries[l.dropCache.scanned:] {
+			if e.paged && (e.typ == WireFrame || e.typ == ProvenanceDropped) {
+				pagedSeqs = append(pagedSeqs, e.seq)
+			}
+		}
+		var loaded map[int]json.RawMessage
+		if len(pagedSeqs) > 0 && l.pager != nil {
+			var err error
+			loaded, err = l.pager.loadEventsData(l.pagerSessionID, pagedSeqs)
+			if err != nil {
 				return err
 			}
 		}
-		l.dropCache.scanned = len(l.events)
+		for _, e := range l.entries[l.dropCache.scanned:] {
+			data := e.data
+			if e.paged {
+				data = loaded[e.seq]
+			}
+			if err := l.foldDropCacheEventLocked(e.event(data)); err != nil {
+				return err
+			}
+		}
+		l.dropCache.scanned = len(l.entries)
 	}
 	return nil
 }
 
 func (l *Log) rebuildDropCacheLocked() error {
+	var pagedSeqs []int
+	for _, e := range l.entries {
+		if e.paged && (e.typ == WireFrame || e.typ == ProvenanceDropped) {
+			pagedSeqs = append(pagedSeqs, e.seq)
+		}
+	}
+	var loaded map[int]json.RawMessage
+	if len(pagedSeqs) > 0 && l.pager != nil {
+		var err error
+		loaded, err = l.pager.loadEventsData(l.pagerSessionID, pagedSeqs)
+		if err != nil {
+			return err
+		}
+	}
+	dataOf := func(e logEntry) json.RawMessage {
+		if e.paged {
+			return loaded[e.seq]
+		}
+		return e.data
+	}
+
 	start := 0
-	for i := len(l.events) - 1; i >= 0; i-- {
-		if l.events[i].Type != WireFrame {
+	for i := len(l.entries) - 1; i >= 0; i-- {
+		if l.entries[i].typ != WireFrame {
 			continue
 		}
 		var data FrameData
-		if err := json.Unmarshal(l.events[i].Data, &data); err != nil {
-			return fmt.Errorf("session: event %d: %w", l.events[i].Seq, err)
+		if err := json.Unmarshal(dataOf(l.entries[i]), &data); err != nil {
+			return fmt.Errorf("session: event %d: %w", l.entries[i].seq, err)
 		}
 		if data.Why == WhyCarried {
 			start = i + 1
@@ -153,13 +192,13 @@ func (l *Log) rebuildDropCacheLocked() error {
 		through: l.wire.through,
 		seen:    seen,
 	}
-	for _, e := range l.events[start:] {
-		if err := l.foldDropCacheEventLocked(e); err != nil {
+	for _, e := range l.entries[start:] {
+		if err := l.foldDropCacheEventLocked(e.event(dataOf(e))); err != nil {
 			l.dropCache.ready = false
 			return err
 		}
 	}
-	l.dropCache.scanned = len(l.events)
+	l.dropCache.scanned = len(l.entries)
 	return nil
 }
 

@@ -454,9 +454,12 @@ type (
 		DuplicateIDsRefused   bool   `json:"duplicate_ids_refused,omitempty"`
 		// ConstrainedToolsSkipped is why constrained local tool decoding was
 		// not applied while MANVI_EXP_LOCAL_CONSTRAINED_TOOLS was on.
-		ConstrainedToolsSkipped string   `json:"constrained_tools_skipped,omitempty"`
-		UnknownKinds            []string `json:"unknown_kinds,omitempty"`
-		UnknownKindsMore        int      `json:"unknown_kinds_more,omitempty"`
+		ConstrainedToolsSkipped string `json:"constrained_tools_skipped,omitempty"`
+		// ResponseFormatOmitted is why the caller's response_format was left
+		// off a text-prompt tool step.
+		ResponseFormatOmitted string   `json:"response_format_omitted,omitempty"`
+		UnknownKinds          []string `json:"unknown_kinds,omitempty"`
+		UnknownKindsMore      int      `json:"unknown_kinds_more,omitempty"`
 	}
 	// ContextWindowData records a discovered effective runtime context window
 	// scoped to a specific provider and model.
@@ -489,58 +492,74 @@ type (
 	}
 )
 
+// eventPager fetches cold Event.Data blobs from durable storage on demand.
+// Implementations verify per-event integrity checksums and return *CorruptError
+// if any stored row was tampered with.
+type eventPager interface {
+	loadEventsData(sessionID string, seqs []int) (map[int]json.RawMessage, error)
+}
+
+// logEntry is the compact in-memory header for one recorded event. Once
+// persisted to SQLite, data is evicted to nil (paged=true) and reloaded on
+// demand by Events(), PublicEvents(), or cold rebuildProjection().
+type logEntry struct {
+	seq        int
+	typ        Type
+	at         time.Time
+	turn       int
+	step       int
+	data       json.RawMessage
+	paged      bool
+	toolCallID llm.CallID
+	isError    bool
+	encodedLen int
+}
+
+func (e logEntry) event(data json.RawMessage) Event {
+	return Event{
+		Seq:  e.seq,
+		Type: e.typ,
+		At:   e.at,
+		Turn: e.turn,
+		Step: e.step,
+		Data: data,
+	}
+}
+
 // Log is an append-only event log.
 type Log struct {
-	mu     sync.RWMutex
-	events []Event
-	turn   int
-	step   int
+	mu      sync.RWMutex
+	entries []logEntry
+	turn    int
+	step    int
 	// seq is the last sequence number handed out. It is held rather than
-	// derived from len(events) because a restored log may begin partway
+	// derived from len(entries) because a restored log may begin partway
 	// through a session — retention drops whole turns off the front — and a
 	// sequence number that restarted at 1 would make two different events in
 	// one session's history carry the same id.
 	seq int
-	// observers are notified after each append. They exist so a live face — a
-	// terminal, an editor plugin — can render a turn as it happens without
-	// keeping its own copy of the conversation.
-	//
-	// Rendering from the log rather than from a parallel stream is what keeps
-	// the two from disagreeing: the log is already the only thing the model's
-	// history is projected from, so a UI fed by it cannot show a turn that
-	// differs from the one the model saw.
+	// observers are notified after each append.
 	observers []func(Event)
 	// scrub is the credential backstop, applied to every payload on its way
-	// into the log. Nil means no scrubbing, which is what a log built without
-	// a composition root gets.
-	//
-	// It is here rather than at the callers because this is the one place
-	// everything durable passes through, and because the log is also what
-	// DeriveMessages projects into the next request — so a credential removed
-	// here is removed from the file on disk *and* from what the provider is
-	// told next turn. Scrubbing at the writer would have left the second half.
+	// into the log.
 	scrub          func(string) string
 	withholdChunks bool
 
-	// proj is the incremental projection cache. DeriveMessages used to copy
-	// and re-decode every event on every call — and it runs at least once per
-	// step — so a session carrying per-token AssistantChunk events paid
-	// quadratic cost as it grew. Appends now extend the projection in place;
-	// only a compaction (which rewrites how an earlier result replays) or a
-	// load invalidates it.
+	// proj is the incremental projection cache, kept warm across appends.
 	proj projection
 
 	// wire is what the conversation has told its provider, folded from the
 	// WireFrame and WireNotice events (see wireframe.go).
 	wire wireState
 
-	// enc[i] is events[i] as the session file encodes it, kept so a save
-	// encodes only what was appended since the last one: an event is never
-	// changed once appended, and re-encoding a long session's every event
-	// each turn was the bulk of what a save cost. Empty for an event not yet
-	// needed, and always for a chunk, which is never saved. It can be shorter
-	// than events, and is only ever extended.
-	enc []json.RawMessage
+	// pager and pagerSessionID back cold Event.Data blobs in SQLite once this
+	// log has been saved to or loaded from a Store.
+	pager          eventPager
+	pagerSessionID string
+
+	// lastSystemPrompt caches the most recently appended SystemPrompt text so
+	// SystemPrompt() stays O(1) without paging from SQLite.
+	lastSystemPrompt string
 
 	// dropCache caches already-recorded provenance drop keys for the current
 	// post-trim history (see provenance.go). Guarded by mu.
@@ -667,6 +686,7 @@ func NewLog() *Log { return &Log{} }
 func RestoreLog(events []Event) (*Log, error) {
 	l := &Log{}
 	last := 0
+	entries := make([]logEntry, len(events))
 	for i, event := range events {
 		if event.Type == "" {
 			return nil, fmt.Errorf("session: restored event %d has no type", i)
@@ -684,12 +704,37 @@ func RestoreLog(events []Event) (*Log, error) {
 		}
 		l.turn = event.Turn
 		l.step = event.Step
+		dataCopy := append(json.RawMessage(nil), event.Data...)
+		entry := logEntry{
+			seq:  event.Seq,
+			typ:  event.Type,
+			at:   event.At,
+			turn: event.Turn,
+			step: event.Step,
+			data: dataCopy,
+		}
+		if event.Type == ToolResult && len(dataCopy) > 0 {
+			var meta struct {
+				ToolCallID llm.CallID `json:"tool_call_id"`
+				IsError    bool       `json:"is_error"`
+			}
+			if json.Unmarshal(dataCopy, &meta) == nil {
+				entry.toolCallID = meta.ToolCallID
+				entry.isError = meta.IsError
+			}
+		} else if event.Type == SystemPrompt && len(dataCopy) > 0 {
+			var sp SystemPromptData
+			if json.Unmarshal(dataCopy, &sp) == nil {
+				l.lastSystemPrompt = sp.Text
+			}
+		}
+		entries[i] = entry
 	}
-	l.events = cloneEvents(events)
+	l.entries = entries
 	l.seq = last
-	for _, event := range events {
-		if err := l.wire.fold(event.Seq, event.Type, event.Data); err != nil {
-			return nil, fmt.Errorf("session: restored event %d: %w", event.Seq, err)
+	for _, entry := range entries {
+		if err := l.wire.fold(entry.seq, entry.typ, entry.data); err != nil {
+			return nil, fmt.Errorf("session: restored event %d: %w", entry.seq, err)
 		}
 	}
 
@@ -728,9 +773,13 @@ func (l *Log) extendProjection(t Type, seq int, payload any) {
 	switch t {
 	case ToolResultCompacted, HistoryEvicted:
 		// A compaction or eviction changes how EARLIER events replay, so no
-		// incremental extension is sound. Invalidate wholesale; compactions
-		// and evictions are rare, so the next derive pays one full replay.
+		// incremental extension is sound. Invalidate wholesale and release the
+		// old projected message slices immediately so pre-compaction payloads
+		// are GC-eligible without waiting for the next DeriveMessages call.
 		l.proj.valid = false
+		l.proj.messages = nil
+		l.proj.meta = nil
+		l.proj.pending = nil
 		return
 	case WireFrame:
 		data, ok := payload.(FrameData)
@@ -923,9 +972,12 @@ func withoutUnansweredNotices[T any](items []T, notice, hollow func(T) bool) []T
 // rebuildProjection reproduces DeriveMessages' original full replay along with
 // stale-span metadata and stripped wire state in a single pass; it runs only on
 // the cold path (first derive, after a compaction, WhyToolsAdded, restore, or
-// assumeTrimmedThrough).
+// assumeTrimmedThrough). Cold Event.Data blobs are paged from SQLite on demand,
+// skipping pre-compaction and evicted ToolResult payloads entirely.
 func (l *Log) rebuildProjection() error {
-	events := l.events
+	entries := l.entries
+	pager := l.pager
+	sessionID := l.pagerSessionID
 
 	type compaction struct {
 		seq int
@@ -954,28 +1006,54 @@ func (l *Log) rebuildProjection() error {
 		through:     l.wire.through,
 		suffixStart: -1,
 	}
+
+	// Pass 1: page any cold ToolResultCompacted and HistoryEvicted payloads so
+	// we know which ToolResults are compacted or evicted before paging history.
+	var metaSeqs []int
+	for _, entry := range entries {
+		if entry.paged && (entry.typ == ToolResultCompacted || entry.typ == HistoryEvicted) {
+			metaSeqs = append(metaSeqs, entry.seq)
+		}
+	}
+	var pagedMeta map[int]json.RawMessage
+	if len(metaSeqs) > 0 && pager != nil {
+		var err error
+		pagedMeta, err = pager.loadEventsData(sessionID, metaSeqs)
+		if err != nil {
+			return err
+		}
+	}
+
 	var edits []compaction
 	var rawEvictions []EvictionData
-	for _, event := range events {
-		switch event.Type {
+	for _, entry := range entries {
+		switch entry.typ {
 		case ToolResultCompacted:
-			var data CompactionData
-			if err := json.Unmarshal(event.Data, &data); err != nil {
-				return fmt.Errorf("session: event %d: %w", event.Seq, err)
+			raw := entry.data
+			if entry.paged {
+				raw = pagedMeta[entry.seq]
 			}
-			edits = append(edits, compaction{seq: event.Seq, ref: data})
+			var data CompactionData
+			if err := json.Unmarshal(raw, &data); err != nil {
+				return fmt.Errorf("session: event %d: %w", entry.seq, err)
+			}
+			edits = append(edits, compaction{seq: entry.seq, ref: data})
 			if data.ResultSeq > 0 {
 				proj.bySeq[data.ResultSeq] = keyedCompaction{id: data.ToolCallID, text: data.Text}
 			} else {
 				proj.compacted[data.ToolCallID] = data.Text
 			}
 		case HistoryEvicted:
+			raw := entry.data
+			if entry.paged {
+				raw = pagedMeta[entry.seq]
+			}
 			var data EvictionData
-			if err := json.Unmarshal(event.Data, &data); err != nil {
-				return fmt.Errorf("session: event %d: %w", event.Seq, err)
+			if err := json.Unmarshal(raw, &data); err != nil {
+				return fmt.Errorf("session: event %d: %w", entry.seq, err)
 			}
 			if err := validateEviction(data); err != nil {
-				return fmt.Errorf("session: event %d: %w", event.Seq, err)
+				return fmt.Errorf("session: event %d: %w", entry.seq, err)
 			}
 			rawEvictions = append(rawEvictions, data)
 		}
@@ -990,6 +1068,47 @@ func (l *Log) rebuildProjection() error {
 		}
 		return -1
 	}
+
+	// Pass 2: page only the cold payloads that actually contribute to the
+	// active projection, skipping evicted messages and compacted ToolResults.
+	var bodySeqs []int
+	for _, entry := range entries {
+		if !entry.paged {
+			continue
+		}
+		switch entry.typ {
+		case WireFrame:
+			bodySeqs = append(bodySeqs, entry.seq)
+		case UserMessage, AssistantMessage, WireNotice:
+			if evictionFor(entry.seq) < 0 {
+				bodySeqs = append(bodySeqs, entry.seq)
+			}
+		case ToolResult:
+			if evictionFor(entry.seq) >= 0 {
+				continue
+			}
+			if _, ok := proj.shortened(entry.seq, entry.toolCallID); ok {
+				// Compacted ToolResult: header already carries toolCallID and isError.
+				continue
+			}
+			bodySeqs = append(bodySeqs, entry.seq)
+		}
+	}
+	var pagedBody map[int]json.RawMessage
+	if len(bodySeqs) > 0 && pager != nil {
+		var err error
+		pagedBody, err = pager.loadEventsData(sessionID, bodySeqs)
+		if err != nil {
+			return err
+		}
+	}
+	dataOf := func(entry logEntry) json.RawMessage {
+		if entry.paged {
+			return pagedBody[entry.seq]
+		}
+		return entry.data
+	}
+
 	var (
 		resultAt    = map[int]int{}
 		resultsBy   = map[llm.CallID][]int{}
@@ -1032,53 +1151,65 @@ func (l *Log) rebuildProjection() error {
 		}
 	}
 
-	for _, event := range events {
-		switch event.Type {
+	for _, entry := range entries {
+		switch entry.typ {
 		case UserMessage, AssistantMessage:
-			var data MessageData
-			if err := json.Unmarshal(event.Data, &data); err != nil {
-				return fmt.Errorf("session: event %d: %w", event.Seq, err)
-			}
-			if evIdx := evictionFor(event.Seq); evIdx >= 0 {
+			if evIdx := evictionFor(entry.seq); evIdx >= 0 {
+				if !entry.paged {
+					var data MessageData
+					if err := json.Unmarshal(entry.data, &data); err != nil {
+						return fmt.Errorf("session: event %d: %w", entry.seq, err)
+					}
+				}
 				emitEvictionNotice(evIdx)
 				continue
 			}
-			if event.Type == AssistantMessage && len(data.Message.Content) == 0 {
+			var data MessageData
+			if err := json.Unmarshal(dataOf(entry), &data); err != nil {
+				return fmt.Errorf("session: event %d: %w", entry.seq, err)
+			}
+			if entry.typ == AssistantMessage && len(data.Message.Content) == 0 {
 				continue
 			}
 			flushWithResults()
-			if event.Type == UserMessage {
-				proj.appendMessage(data.Message, msgMeta{fromSeq: event.Seq, seq: event.Seq})
+			if entry.typ == UserMessage {
+				proj.appendMessage(data.Message, msgMeta{fromSeq: entry.seq, seq: entry.seq})
 				wireEvents = append(wireEvents, wireEvent{kind: wireEventUser})
 			} else {
 				sendable := data.Message.HasSendableContent()
 				emptied := emptiedByStrip(data.Message)
-				proj.appendMessage(data.Message, msgMeta{fromSeq: event.Seq, seq: event.Seq, hollow: !sendable, emptied: emptied})
+				proj.appendMessage(data.Message, msgMeta{fromSeq: entry.seq, seq: entry.seq, hollow: !sendable, emptied: emptied})
 				wireEvents = append(wireEvents, wireEvent{
 					kind:     wireEventAssistant,
-					seq:      event.Seq,
+					seq:      entry.seq,
 					sendable: sendable,
 					emptied:  emptied,
 				})
 			}
 
 		case WireNotice:
-			var data NoticeData
-			if err := json.Unmarshal(event.Data, &data); err != nil {
-				return fmt.Errorf("session: event %d: %w", event.Seq, err)
-			}
-			if evIdx := evictionFor(event.Seq); evIdx >= 0 {
+			if evIdx := evictionFor(entry.seq); evIdx >= 0 {
+				if !entry.paged {
+					var data NoticeData
+					if err := json.Unmarshal(entry.data, &data); err != nil {
+						return fmt.Errorf("session: event %d: %w", entry.seq, err)
+					}
+				}
 				emitEvictionNotice(evIdx)
 				continue
 			}
+			var data NoticeData
+			if err := json.Unmarshal(dataOf(entry), &data); err != nil {
+				return fmt.Errorf("session: event %d: %w", entry.seq, err)
+			}
 			flushWithResults()
-			proj.appendMessage(NoticeMessage(data), msgMeta{fromSeq: event.Seq, seq: event.Seq, notice: true})
+			proj.appendMessage(NoticeMessage(data), msgMeta{fromSeq: entry.seq, seq: entry.seq, notice: true})
 			wireEvents = append(wireEvents, wireEvent{kind: wireEventNotice, notice: data})
 
 		case WireFrame:
 			var data FrameData
-			if err := json.Unmarshal(event.Data, &data); err != nil {
-				return fmt.Errorf("session: event %d: %w", event.Seq, err)
+			if err := json.Unmarshal(dataOf(entry), &data); err != nil {
+				return fmt.Errorf("session: event %d: %w", entry.seq, err)
 			}
 			if data.Why == WhyToolsAdded {
 				if len(proj.pending) > 0 {
@@ -1100,40 +1231,76 @@ func (l *Log) rebuildProjection() error {
 			wireEvents = append(wireEvents, wireEvent{kind: wireEventFrame, frame: data})
 
 		case ToolResult:
-			var data ToolResultData
-			if err := json.Unmarshal(event.Data, &data); err != nil {
-				return fmt.Errorf("session: event %d: %w", event.Seq, err)
-			}
-			if err := validateToolContent(data); err != nil {
-				return fmt.Errorf("session: event %d: %w", event.Seq, err)
-			}
-			if evIdx := evictionFor(event.Seq); evIdx >= 0 {
+			if evIdx := evictionFor(entry.seq); evIdx >= 0 {
+				if !entry.paged {
+					var data ToolResultData
+					if err := json.Unmarshal(entry.data, &data); err != nil {
+						return fmt.Errorf("session: event %d: %w", entry.seq, err)
+					}
+					if err := validateToolContent(data); err != nil {
+						return fmt.Errorf("session: event %d: %w", entry.seq, err)
+					}
+				}
 				emitEvictionNotice(evIdx)
 				continue
+			}
+			var callID llm.CallID
+			var isError bool
+			var content llm.Content
+			if entry.paged {
+				if short, ok := proj.shortened(entry.seq, entry.toolCallID); ok {
+					callID = entry.toolCallID
+					isError = entry.isError
+					content = llm.Content{llm.TextBlock{Text: short}}
+				} else {
+					var data ToolResultData
+					if err := json.Unmarshal(dataOf(entry), &data); err != nil {
+						return fmt.Errorf("session: event %d: %w", entry.seq, err)
+					}
+					if err := validateToolContent(data); err != nil {
+						return fmt.Errorf("session: event %d: %w", entry.seq, err)
+					}
+					callID = data.ToolCallID
+					isError = data.IsError
+					content = data.Content
+					if len(content) == 0 {
+						content = llm.Content{llm.TextBlock{Text: data.Text}}
+					}
+				}
+			} else {
+				var data ToolResultData
+				if err := json.Unmarshal(entry.data, &data); err != nil {
+					return fmt.Errorf("session: event %d: %w", entry.seq, err)
+				}
+				if err := validateToolContent(data); err != nil {
+					return fmt.Errorf("session: event %d: %w", entry.seq, err)
+				}
+				callID = data.ToolCallID
+				isError = data.IsError
+				content = data.Content
+				if len(content) == 0 {
+					content = llm.Content{llm.TextBlock{Text: data.Text}}
+				}
+				if short, ok := proj.shortened(entry.seq, data.ToolCallID); ok {
+					content = llm.Content{llm.TextBlock{Text: short}}
+				}
 			}
 			if proj.toolsSplitPending {
 				proj.extraFlushes++
 				proj.toolsSplitPending = false
 			}
-			content := data.Content
-			if len(content) == 0 {
-				content = llm.Content{llm.TextBlock{Text: data.Text}}
-			}
-			if short, ok := proj.shortened(event.Seq, data.ToolCallID); ok {
-				content = llm.Content{llm.TextBlock{Text: short}}
-			}
-			proj.results = append(proj.results, resultRef{seq: event.Seq, id: data.ToolCallID})
+			proj.results = append(proj.results, resultRef{seq: entry.seq, id: callID})
 			if len(proj.pending) == 0 {
-				proj.pendingFirstSeq = event.Seq
+				proj.pendingFirstSeq = entry.seq
 			}
 			proj.pending = append(proj.pending, llm.ToolResultBlock{
-				ToolCallID: data.ToolCallID,
+				ToolCallID: callID,
 				Content:    content,
-				IsError:    data.IsError,
+				IsError:    isError,
 			})
-			proj.pendingSeq = event.Seq
-			pendingSeqs = append(pendingSeqs, event.Seq)
-			resultsBy[data.ToolCallID] = append(resultsBy[data.ToolCallID], event.Seq)
+			proj.pendingSeq = entry.seq
+			pendingSeqs = append(pendingSeqs, entry.seq)
+			resultsBy[callID] = append(resultsBy[callID], entry.seq)
 			wireEvents = append(wireEvents, wireEvent{kind: wireEventUser})
 		}
 	}
@@ -1212,102 +1379,179 @@ func (l *Log) rebuildProjection() error {
 }
 
 func (l *Log) Append(t Type, payload any) (Event, error) {
-	var raw json.RawMessage
-	if payload != nil {
-		encoded, err := json.Marshal(payload)
-		if err != nil {
-			return Event{}, fmt.Errorf("session: encoding %s: %w", t, err)
-		}
-		raw = encoded
-	}
-
 	// Everything up to the sequence number depends only on the payload and
 	// the scrubbing settings, so it runs before the write lock rather than
-	// under it. A scrubbed megabyte tool result is tens of milliseconds of
-	// re-encoding, and every reader of the log used to wait it out. The
-	// settings are installed before appending (see SetScrubber), so reading
-	// them once here sees what reading them under the write lock saw.
+	// under it.
 	l.mu.RLock()
 	scrub, withholdChunks := l.scrub, l.withholdChunks
 	l.mu.RUnlock()
 
-	if t == AssistantChunk && withholdChunks {
-		// Even provider-assigned identifiers may contain sensitive fragments.
-		// Retain only the occurrence; complete messages carry useful content.
-		raw = json.RawMessage(`{"withheld":true}`)
-	}
-	if scrub != nil && len(raw) > 0 {
-		cleaned, _, err := scrubPayload(t, raw, scrub)
-		if err != nil {
-			return Event{}, fmt.Errorf("session: scrubbing %s: %w", t, err)
-		}
-		raw = cleaned
-	}
-	publicData := raw
-	if t == UserMessage || t == AssistantMessage {
-		public, err := (Event{Type: t, Data: raw}).Public()
-		if err != nil {
-			return Event{}, err
-		}
-		publicData = public.Data
-	}
-	// The projection must consume the bytes that will be persisted, never the
-	// caller's mutable payload or its pre-redaction contents.
+	var raw json.RawMessage
+	var publicData json.RawMessage
 	var projected any
 	var compaction CompactionData
+	handledTyped := false
+
+	// Typed single-pass fast paths for ToolResultData and MessageData: scrub
+	// directly on the struct before marshaling once into a pre-sized buffer,
+	// avoiding recursive JSON tree rewrites and the redundant json.Unmarshal
+	// back into the projection struct.
 	switch t {
-	case ToolResultCompacted:
-		if err := json.Unmarshal(raw, &compaction); err != nil {
-			return Event{}, fmt.Errorf("session: decoding %s: %w", t, err)
+	case ToolResult:
+		var data ToolResultData
+		var isTyped bool
+		switch v := payload.(type) {
+		case ToolResultData:
+			data, isTyped = v, true
+		case *ToolResultData:
+			if v != nil {
+				data, isTyped = *v, true
+			}
 		}
-	case HistoryEvicted:
-		var data EvictionData
-		if err := json.Unmarshal(raw, &data); err != nil {
-			return Event{}, fmt.Errorf("session: decoding %s: %w", t, err)
-		}
-		if err := validateEviction(data); err != nil {
-			return Event{}, err
-		}
-	case ContextWindowDiscovered:
-		var data ContextWindowData
-		if err := json.Unmarshal(raw, &data); err != nil {
-			return Event{}, fmt.Errorf("session: decoding %s: %w", t, err)
-		}
-		if data.Provider == "" || data.Model == "" || data.ContextWindow <= 0 {
-			return Event{}, fmt.Errorf("session: %s requires provider, model, and positive context_window", t)
+		if isTyped {
+			if cleaned, _, ok := scrubToolResultData(data, scrub); ok {
+				if err := validateToolContent(cleaned); err != nil {
+					return Event{}, err
+				}
+				encoded, err := encodeToolResultData(cleaned)
+				if err != nil {
+					return Event{}, fmt.Errorf("session: encoding %s: %w", t, err)
+				}
+				raw = encoded
+				publicData = encoded
+				projected = cleaned
+				handledTyped = true
+			}
 		}
 	case UserMessage, AssistantMessage:
 		var data MessageData
-		if err := json.Unmarshal(raw, &data); err != nil {
-			return Event{}, fmt.Errorf("session: decoding %s: %w", t, err)
+		var isTyped bool
+		switch v := payload.(type) {
+		case MessageData:
+			data, isTyped = v, true
+		case *MessageData:
+			if v != nil {
+				data, isTyped = *v, true
+			}
 		}
-		projected = data
-	case WireNotice:
-		var data NoticeData
-		if err := json.Unmarshal(raw, &data); err != nil {
-			return Event{}, fmt.Errorf("session: decoding %s: %w", t, err)
+		if isTyped {
+			if cleaned, _, ok := scrubMessageData(t, data, scrub); ok {
+				hint := 256
+				for _, b := range cleaned.Message.Content {
+					switch x := b.(type) {
+					case llm.TextBlock:
+						hint += len(x.Text) + len(x.Text)/16 + 32
+					case llm.ReasoningBlock:
+						hint += len(x.Text) + len(x.Signature) + 64
+					case llm.ToolCallBlock:
+						hint += len(x.Arguments) + len(x.Name) + 64
+					}
+				}
+				encoded, err := marshalSized(cleaned, hint)
+				if err != nil {
+					return Event{}, fmt.Errorf("session: encoding %s: %w", t, err)
+				}
+				raw = encoded
+				if messageHasPrivateContinuation(cleaned) {
+					pub, err := marshalSized(stripMessagePrivateContinuation(cleaned), len(encoded))
+					if err != nil {
+						return Event{}, err
+					}
+					publicData = pub
+				} else {
+					publicData = encoded
+				}
+				projected = cleaned
+				handledTyped = true
+			}
 		}
-		if data.Text == "" {
-			return Event{}, fmt.Errorf("session: %s has no text, so it would project an empty message", t)
+	}
+
+	if !handledTyped {
+		if payload != nil {
+			encoded, err := json.Marshal(payload)
+			if err != nil {
+				return Event{}, fmt.Errorf("session: encoding %s: %w", t, err)
+			}
+			raw = encoded
 		}
-		projected = data
-	case WireFrame:
-		var probe wireState
-		if err := probe.fold(0, t, raw); err != nil {
-			return Event{}, err
+
+		if t == AssistantChunk && withholdChunks {
+			// Even provider-assigned identifiers may contain sensitive fragments.
+			// Retain only the occurrence; complete messages carry useful content.
+			raw = json.RawMessage(`{"withheld":true}`)
 		}
-		if probe.Frame != nil {
-			projected = *probe.Frame
+		if scrub != nil && len(raw) > 0 {
+			cleaned, _, err := scrubPayload(t, raw, scrub)
+			if err != nil {
+				return Event{}, fmt.Errorf("session: scrubbing %s: %w", t, err)
+			}
+			raw = cleaned
 		}
-	case ToolResult:
-		var data ToolResultData
-		if err := json.Unmarshal(raw, &data); err != nil {
-			return Event{}, fmt.Errorf("session: decoding %s: %w", t, err)
+		publicData = raw
+		if t == UserMessage || t == AssistantMessage {
+			public, err := (Event{Type: t, Data: raw}).Public()
+			if err != nil {
+				return Event{}, err
+			}
+			publicData = public.Data
 		}
-		if err := validateToolContent(data); err != nil {
-			return Event{}, err
+		// The projection must consume the bytes that will be persisted, never the
+		// caller's mutable payload or its pre-redaction contents.
+		switch t {
+		case ToolResultCompacted:
+			if err := json.Unmarshal(raw, &compaction); err != nil {
+				return Event{}, fmt.Errorf("session: decoding %s: %w", t, err)
+			}
+		case HistoryEvicted:
+			var data EvictionData
+			if err := json.Unmarshal(raw, &data); err != nil {
+				return Event{}, fmt.Errorf("session: decoding %s: %w", t, err)
+			}
+			if err := validateEviction(data); err != nil {
+				return Event{}, err
+			}
+		case ContextWindowDiscovered:
+			var data ContextWindowData
+			if err := json.Unmarshal(raw, &data); err != nil {
+				return Event{}, fmt.Errorf("session: decoding %s: %w", t, err)
+			}
+			if data.Provider == "" || data.Model == "" || data.ContextWindow <= 0 {
+				return Event{}, fmt.Errorf("session: %s requires provider, model, and positive context_window", t)
+			}
+		case UserMessage, AssistantMessage:
+			var data MessageData
+			if err := json.Unmarshal(raw, &data); err != nil {
+				return Event{}, fmt.Errorf("session: decoding %s: %w", t, err)
+			}
+			projected = data
+		case WireNotice:
+			var data NoticeData
+			if err := json.Unmarshal(raw, &data); err != nil {
+				return Event{}, fmt.Errorf("session: decoding %s: %w", t, err)
+			}
+			if data.Text == "" {
+				return Event{}, fmt.Errorf("session: %s has no text, so it would project an empty message", t)
+			}
+			projected = data
+		case WireFrame:
+			var probe wireState
+			if err := probe.fold(0, t, raw); err != nil {
+				return Event{}, err
+			}
+			if probe.Frame != nil {
+				projected = *probe.Frame
+			}
+		case ToolResult:
+			var data ToolResultData
+			if err := json.Unmarshal(raw, &data); err != nil {
+				return Event{}, fmt.Errorf("session: decoding %s: %w", t, err)
+			}
+			if err := validateToolContent(data); err != nil {
+				return Event{}, err
+			}
+			projected = data
 		}
-		projected = data
 	}
 
 	l.mu.Lock()
@@ -1334,7 +1578,30 @@ func (l *Log) Append(t Type, payload any) (Event, error) {
 		Step: l.step,
 		Data: raw,
 	}
-	l.events = append(l.events, event)
+	// Stream chunks are never persisted to SQLite; once a log is backed by a
+	// store, omit AssistantChunk from l.entries so long streaming sessions do
+	// not accumulate ephemeral chunk headers or payloads in RAM.
+	if !(t == AssistantChunk && l.pager != nil) {
+		entry := logEntry{
+			seq:  event.Seq,
+			typ:  t,
+			at:   event.At,
+			turn: event.Turn,
+			step: event.Step,
+			data: raw,
+		}
+		if tr, ok := projected.(ToolResultData); ok {
+			entry.toolCallID = tr.ToolCallID
+			entry.isError = tr.IsError
+		}
+		if t == SystemPrompt && len(raw) > 0 {
+			var sp SystemPromptData
+			if json.Unmarshal(raw, &sp) == nil {
+				l.lastSystemPrompt = sp.Text
+			}
+		}
+		l.entries = append(l.entries, entry)
+	}
 	// Decoded and checked above, so this cannot fail on what was just accepted.
 	_ = l.wire.fold(event.Seq, t, raw)
 	l.extendProjection(t, event.Seq, projected)
@@ -1354,27 +1621,62 @@ func (l *Log) Append(t Type, payload any) (Event, error) {
 	return cloneEvent(event), nil
 }
 
+// WithoutSupersededChunks returns events without the AssistantChunk events of
+// stream attempts that a later StreamRetried discarded.
+//
+// The log itself is append-only: those chunks stay in it, because live
+// observers were shown them and enc, dropCache and the save cursor index into
+// the event slice. A projection that reads the log after the fact — a
+// transcript, say — is where a failed attempt's partial text has to go, or it
+// reads as part of the reply the retry replaced. An attempt's chunks are the
+// ones since the last turn, step or message boundary; a StreamRetried after
+// them marks them superseded, and the events around them are kept as they
+// are, including the StreamRetried notice itself. The returned slice is new;
+// events is not modified.
+func WithoutSupersededChunks(events []Event) []Event {
+	var pending []int
+	var superseded map[int]struct{}
+	for i, e := range events {
+		switch e.Type {
+		case AssistantChunk:
+			pending = append(pending, i)
+		case StreamRetried:
+			if len(pending) > 0 {
+				if superseded == nil {
+					superseded = make(map[int]struct{}, len(pending))
+				}
+				for _, j := range pending {
+					superseded[j] = struct{}{}
+				}
+			}
+			pending = pending[:0]
+		case TurnStart, TurnEnd, StepStart, StepEnd, AssistantMessage:
+			pending = pending[:0]
+		}
+	}
+	out := make([]Event, 0, len(events)-len(superseded))
+	for i, e := range events {
+		if _, drop := superseded[i]; drop {
+			continue
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
 // checkCompactionLocked refuses a compaction that names a result the log does
-// not hold under that call id. A record that named the wrong event would apply
-// to nothing, or to the wrong result, and say nothing about it. A record that
-// names no result (the call-id form) is not checked: it is what every journal
-// written before the field existed contains. Caller holds l.mu.
+// not hold under that call id. Caller holds l.mu.
 func (l *Log) checkCompactionLocked(c CompactionData) error {
 	if c.ResultSeq == 0 {
 		return nil
 	}
-	i := sort.Search(len(l.events), func(i int) bool { return l.events[i].Seq >= c.ResultSeq })
-	if i == len(l.events) || l.events[i].Seq != c.ResultSeq || l.events[i].Type != ToolResult {
+	i := sort.Search(len(l.entries), func(i int) bool { return l.entries[i].seq >= c.ResultSeq })
+	if i == len(l.entries) || l.entries[i].seq != c.ResultSeq || l.entries[i].typ != ToolResult {
 		return fmt.Errorf("session: compaction names result seq %d, which is not a tool result in this log", c.ResultSeq)
 	}
-	var result struct {
-		ToolCallID llm.CallID `json:"tool_call_id"`
-	}
-	if err := json.Unmarshal(l.events[i].Data, &result); err != nil {
-		return fmt.Errorf("session: event %d: %w", c.ResultSeq, err)
-	}
-	if result.ToolCallID != c.ToolCallID {
-		return fmt.Errorf("session: compaction of call %q names result seq %d, which answers call %q", c.ToolCallID, c.ResultSeq, result.ToolCallID)
+	gotID := l.entries[i].toolCallID
+	if gotID != c.ToolCallID {
+		return fmt.Errorf("session: compaction of call %q names result seq %d, which answers call %q", c.ToolCallID, c.ResultSeq, gotID)
 	}
 	return nil
 }
@@ -1554,11 +1856,11 @@ func shapesHistory(t Type) bool {
 	}
 }
 
-// Events returns a copy of the log.
+// Events returns a copy of the log, paging any cold Event.Data blobs from
+// SQLite on demand.
 func (l *Log) Events() []Event {
-	l.mu.RLock()
-	defer l.mu.RUnlock()
-	return cloneEvents(l.events)
+	events, _ := l.materializeAll(true)
+	return events
 }
 
 // Turn returns the current turn number of the log (0 before the first turn).
@@ -1575,68 +1877,238 @@ func (l *Log) Step() int {
 	return l.step
 }
 
-// snapshot is Events without the copy, for a caller in this package that only
-// reads the payloads. The slice is a copy, so later appends do not reach it;
-// the payloads are shared, which is sound because none is mutated once
-// appended.
+// snapshot is Events without copying in-memory payloads, paging cold blobs on
+// demand for callers in this package that only read the payloads.
 func (l *Log) snapshot() []Event {
+	events, _ := l.materializeAll(false)
+	return events
+}
+
+func (l *Log) materializeAll(clone bool) ([]Event, error) {
+	l.mu.RLock()
+	entries := append([]logEntry(nil), l.entries...)
+	pager := l.pager
+	sessionID := l.pagerSessionID
+	l.mu.RUnlock()
+
+	var pagedSeqs []int
+	for _, e := range entries {
+		if e.paged {
+			pagedSeqs = append(pagedSeqs, e.seq)
+		}
+	}
+	var loaded map[int]json.RawMessage
+	if len(pagedSeqs) > 0 && pager != nil {
+		var err error
+		loaded, err = pager.loadEventsData(sessionID, pagedSeqs)
+		if err != nil {
+			return nil, err
+		}
+	}
+	out := make([]Event, len(entries))
+	for i, e := range entries {
+		data := e.data
+		if e.paged {
+			data = loaded[e.seq]
+		} else if clone {
+			data = append(json.RawMessage(nil), data...)
+		}
+		out[i] = e.event(data)
+	}
+	return out, nil
+}
+
+// eventsOfType returns events matching typ, paging only matching cold entries
+// from SQLite.
+func (l *Log) eventsOfType(typ Type) ([]Event, error) {
+	l.mu.RLock()
+	var matched []logEntry
+	var pagedSeqs []int
+	for _, e := range l.entries {
+		if e.typ != typ {
+			continue
+		}
+		matched = append(matched, e)
+		if e.paged {
+			pagedSeqs = append(pagedSeqs, e.seq)
+		}
+	}
+	pager := l.pager
+	sessionID := l.pagerSessionID
+	l.mu.RUnlock()
+
+	var loaded map[int]json.RawMessage
+	if len(pagedSeqs) > 0 && pager != nil {
+		var err error
+		loaded, err = pager.loadEventsData(sessionID, pagedSeqs)
+		if err != nil {
+			return nil, err
+		}
+	}
+	out := make([]Event, len(matched))
+	for i, e := range matched {
+		data := e.data
+		if e.paged {
+			data = loaded[e.seq]
+		}
+		out[i] = e.event(data)
+	}
+	return out, nil
+}
+
+// persistableSince returns persistable (non-AssistantChunk) events with
+// seq > sinceSeq, paging any cold entries if needed (e.g. when saving a log to
+// a second Store instance).
+func (l *Log) persistableSince(sinceSeq int) ([]Event, int, error) {
+	l.mu.RLock()
+	var selected []logEntry
+	var pagedSeqs []int
+	totalPersistable := 0
+	for _, e := range l.entries {
+		if e.typ == AssistantChunk {
+			continue
+		}
+		totalPersistable++
+		if e.seq <= sinceSeq {
+			continue
+		}
+		selected = append(selected, e)
+		if e.paged {
+			pagedSeqs = append(pagedSeqs, e.seq)
+		}
+	}
+	pager := l.pager
+	sessionID := l.pagerSessionID
+	l.mu.RUnlock()
+
+	var loaded map[int]json.RawMessage
+	if len(pagedSeqs) > 0 && pager != nil {
+		var err error
+		loaded, err = pager.loadEventsData(sessionID, pagedSeqs)
+		if err != nil {
+			return nil, 0, err
+		}
+	}
+	out := make([]Event, len(selected))
+	for i, e := range selected {
+		data := e.data
+		if e.paged {
+			data = loaded[e.seq]
+		}
+		out[i] = e.event(data)
+	}
+	return out, totalPersistable, nil
+}
+
+// isBackedBy reports whether l is currently backed by pager for sessionID.
+func (l *Log) isBackedBy(pager eventPager, sessionID string) bool {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
-	return append([]Event(nil), l.events...)
+	return l.pager == pager && l.pagerSessionID == sessionID
+}
+
+// attachAndEvict binds l to pager/sessionID, drops ephemeral AssistantChunk
+// entries from memory, and evicts raw Event.Data blobs for persisted entries
+// with seq in [minKeptSeq, maxSavedSeq] so cold payloads live only in SQLite.
+func (l *Log) attachAndEvict(pager eventPager, sessionID string, minKeptSeq, maxSavedSeq int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.pager != nil && (l.pager != pager || l.pagerSessionID != sessionID) {
+		return
+	}
+	l.pager = pager
+	l.pagerSessionID = sessionID
+
+	kept := l.entries[:0]
+	for _, e := range l.entries {
+		if e.typ == AssistantChunk {
+			continue
+		}
+		if e.seq >= minKeptSeq && e.seq <= maxSavedSeq {
+			e.data = nil
+			e.paged = true
+		}
+		kept = append(kept, e)
+	}
+	l.entries = kept
+}
+
+// pinFromMap restores raw payloads for any paged entries whose seq appears in
+// dataBySeq, marking them unpaged before their backing SQLite rows are deleted
+// by retention trimming.
+func (l *Log) pinFromMap(dataBySeq map[int]json.RawMessage) {
+	if len(dataBySeq) == 0 {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for i := range l.entries {
+		if !l.entries[i].paged {
+			continue
+		}
+		if d, ok := dataBySeq[l.entries[i].seq]; ok {
+			l.entries[i].data = d
+			l.entries[i].paged = false
+		}
+	}
+}
+
+// ResidentPayloadBytes reports the total payload bytes currently held in RAM
+// by this Log across both raw unpaged entries and the warm projection.
+func (l *Log) ResidentPayloadBytes() int {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	total := 0
+	for _, e := range l.entries {
+		total += len(e.data)
+	}
+	countBlocks := func(blocks []llm.ContentBlock) {
+		for _, b := range blocks {
+			switch x := b.(type) {
+			case llm.TextBlock:
+				total += len(x.Text)
+			case llm.ReasoningBlock:
+				total += len(x.Text) + len(x.Signature)
+			case llm.ImageBlock:
+				total += len(x.MediaType) + len(x.Data)
+			case llm.ToolCallBlock:
+				total += len(x.ID) + len(x.Name) + len(x.Arguments)
+			case llm.ToolResultBlock:
+				total += len(x.ToolCallID)
+				for _, ib := range x.Content {
+					switch y := ib.(type) {
+					case llm.TextBlock:
+						total += len(y.Text)
+					case llm.ImageBlock:
+						total += len(y.MediaType) + len(y.Data)
+					}
+				}
+			}
+		}
+	}
+	for _, m := range l.proj.messages {
+		countBlocks(m.Content)
+		if m.Provenance != nil {
+			total += len(m.Provenance.ReplayState)
+		}
+	}
+	countBlocks(l.proj.pending)
+	return total
 }
 
 // persistableEncoded returns the events a save writes — everything but stream
-// chunks — and each one's encoding, in order. Encodings made by an earlier call
-// are reused; the rest are made outside the lock, so appends are not held up by
-// a first save of a long log.
-//
-// AssistantChunk is the stream of a reply the AssistantMessage that follows it
-// already holds whole, and the projection ignores it. Persisting it costs the
-// byte budget that bounds real history — a long streamed session evicted whole
-// turns to keep fragments no resume reads — and it writes a credential that the
-// scrubber redacted from the message back to disk in pieces, because an
-// exact-value scrubber cannot match a value split across fragments. Observers
-// still see every chunk live; only the file omits them.
+// chunks — and each one's JSON encoding, in order. Encodings are computed on
+// demand rather than retained monotonically in memory.
 func (l *Log) persistableEncoded() ([]Event, []json.RawMessage, error) {
-	l.mu.RLock()
-	events := append([]Event(nil), l.events...)
-	known := l.enc
-	l.mu.RUnlock()
-
-	fresh := make([]json.RawMessage, 0, len(events)-len(known))
-	for _, event := range events[len(known):] {
-		if event.Type == AssistantChunk {
-			fresh = append(fresh, nil)
-			continue
-		}
-		encoded, err := json.Marshal(event)
-		if err != nil {
-			return nil, nil, fmt.Errorf("session: encoding event %d: %w", event.Seq, err)
-		}
-		fresh = append(fresh, encoded)
+	events, _, err := l.persistableSince(0)
+	if err != nil {
+		return nil, nil, err
 	}
-	// A concurrent save may have extended the cache first; its entries are the
-	// same bytes, so whichever got there is kept and this one's are not.
-	l.mu.Lock()
-	if len(l.enc) == len(known) {
-		l.enc = append(l.enc, fresh...)
+	perEvent, err := encodeEvents(events)
+	if err != nil {
+		return nil, nil, err
 	}
-	l.mu.Unlock()
-
-	kept := make([]Event, 0, len(events))
-	perEvent := make([]json.RawMessage, 0, len(events))
-	for i, event := range events {
-		if event.Type == AssistantChunk {
-			continue
-		}
-		kept = append(kept, event)
-		if i < len(known) {
-			perEvent = append(perEvent, known[i])
-		} else {
-			perEvent = append(perEvent, fresh[i-len(known)])
-		}
-	}
-	return kept, perEvent, nil
+	return events, perEvent, nil
 }
 
 func cloneEvent(event Event) Event {
@@ -1656,7 +2128,7 @@ func cloneEvents(events []Event) []Event {
 func (l *Log) Len() int {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
-	return len(l.events)
+	return len(l.entries)
 }
 
 // CompactedCalls returns the call ids whose results this log records as already
@@ -1683,9 +2155,6 @@ func (l *Log) Len() int {
 func (l *Log) CompactedCalls() (map[llm.CallID]struct{}, error) {
 	l.mu.RLock()
 	if l.proj.valid {
-		// The warm projection was built from these same events, and any
-		// compaction appended since invalidated it, so its ledger is the
-		// answer — without copying and scanning every per-token event.
 		out := make(map[llm.CallID]struct{}, len(l.proj.compacted))
 		for id := range l.proj.compacted {
 			out[id] = struct{}{}
@@ -1693,14 +2162,14 @@ func (l *Log) CompactedCalls() (map[llm.CallID]struct{}, error) {
 		l.mu.RUnlock()
 		return out, nil
 	}
-	events := append([]Event(nil), l.events...)
 	l.mu.RUnlock()
 
+	events, err := l.eventsOfType(ToolResultCompacted)
+	if err != nil {
+		return nil, err
+	}
 	out := make(map[llm.CallID]struct{})
 	for _, event := range events {
-		if event.Type != ToolResultCompacted {
-			continue
-		}
 		var data CompactionData
 		if err := json.Unmarshal(event.Data, &data); err != nil {
 			return nil, fmt.Errorf("session: event %d: %w", event.Seq, err)
@@ -1733,15 +2202,13 @@ func (l *Log) CalibrationSamples(provider, model string) ([]CalibrationSample, e
 	if l == nil {
 		return nil, nil
 	}
-	l.mu.RLock()
-	events := append([]Event(nil), l.events...)
-	l.mu.RUnlock()
+	events, err := l.eventsOfType(StepEnd)
+	if err != nil {
+		return nil, err
+	}
 
 	var samples []CalibrationSample
 	for _, event := range events {
-		if event.Type != StepEnd {
-			continue
-		}
 		if len(event.Data) == 0 {
 			samples = samples[:0]
 			continue
@@ -1771,22 +2238,19 @@ func (l *Log) CalibrationSamples(provider, model string) ([]CalibrationSample, e
 // EffectiveContextWindow returns the most recently recorded effective runtime
 // context window for (provider, model), or (ContextWindowData{}, false, nil)
 // when none has been recorded.
-//
-// Records for other providers or models are ignored so switching models in the
-// same session does not apply a prior model's cap. Logs written before
-// ContextWindowDiscovered existed return (ContextWindowData{}, false, nil).
 func (l *Log) EffectiveContextWindow(provider, model string) (ContextWindowData, bool, error) {
 	if l == nil || provider == "" || model == "" {
 		return ContextWindowData{}, false, nil
 	}
-	l.mu.RLock()
-	events := append([]Event(nil), l.events...)
-	l.mu.RUnlock()
+	events, err := l.eventsOfType(ContextWindowDiscovered)
+	if err != nil {
+		return ContextWindowData{}, false, err
+	}
 
 	var latest ContextWindowData
 	found := false
 	for _, event := range events {
-		if event.Type != ContextWindowDiscovered || len(event.Data) == 0 {
+		if len(event.Data) == 0 {
 			continue
 		}
 		var data ContextWindowData
@@ -2035,14 +2499,5 @@ func (l *Log) projected() ([]llm.Message, error) {
 func (l *Log) SystemPrompt() string {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
-	for i := len(l.events) - 1; i >= 0; i-- {
-		if l.events[i].Type != SystemPrompt {
-			continue
-		}
-		var data SystemPromptData
-		if json.Unmarshal(l.events[i].Data, &data) == nil {
-			return data.Text
-		}
-	}
-	return ""
+	return l.lastSystemPrompt
 }

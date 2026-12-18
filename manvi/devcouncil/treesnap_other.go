@@ -9,3 +9,7 @@ import "io/fs"
 func lstatStamp(string) (fsStamp, bool) { return fsStamp{}, false }
 
 func stampOfInfo(fs.FileInfo) (fsStamp, bool) { return fsStamp{}, false }
+
+func (fsStamp) isRegular() bool { return false }
+
+func (fsStamp) isDir() bool { return false }

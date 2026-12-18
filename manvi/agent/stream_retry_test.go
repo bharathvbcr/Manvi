@@ -28,22 +28,30 @@ type scriptedAttempt struct {
 }
 
 type scriptedStreamProvider struct {
-	mu       sync.Mutex
-	attempts []scriptedAttempt
-	calls    int
-	requests []llm.Request
+	mu                    sync.Mutex
+	name                  string
+	midConversationSystem bool
+	attempts              []scriptedAttempt
+	calls                 int
+	requests              []llm.Request
 }
 
-func (p *scriptedStreamProvider) Name() string { return "scripted" }
+func (p *scriptedStreamProvider) Name() string {
+	if p.name != "" {
+		return p.name
+	}
+	return "scripted"
+}
 
 func (p *scriptedStreamProvider) Capability(model string) (llm.Capability, bool) {
 	return llm.Capability{
-		Provider:          "scripted",
-		Model:             model,
-		ContextWindow:     32768,
-		MaxOutputTokens:   4096,
-		SupportsTools:     true,
-		SupportsStreaming: true,
+		Provider:              p.Name(),
+		Model:                 model,
+		ContextWindow:         32768,
+		MaxOutputTokens:       4096,
+		SupportsTools:         true,
+		SupportsStreaming:     true,
+		MidConversationSystem: p.midConversationSystem,
 	}, true
 }
 
@@ -658,5 +666,278 @@ func TestStreamRetryBackoffAndJitter(t *testing.T) {
 	loop.streamRetryRand = func() float64 { return 1.0 }
 	if got := loop.streamRetryDelay(1); got != 110*time.Millisecond {
 		t.Fatalf("attempt 1 high jitter = %s, want 110ms", got)
+	}
+}
+
+func TestStreamRetryPreservesWireNoticeOnRetry(t *testing.T) {
+	prov := &scriptedStreamProvider{
+		name:                  "anthropic",
+		midConversationSystem: true,
+		attempts: []scriptedAttempt{
+			// Turn 1: establishes the frozen wire frame with "initial instructions".
+			{
+				response: llm.Response{
+					Message: llm.Message{
+						Role:    llm.RoleAssistant,
+						Content: []llm.ContentBlock{llm.TextBlock{Text: "turn 1 ok"}},
+					},
+					StopReason: llm.StopEndTurn,
+					Usage:      llm.Usage{InputTokens: 50, OutputTokens: 10},
+				},
+			},
+			// Turn 2 attempt 1: freezeRequest logs WireNotice for "updated instructions",
+			// then the stream fails mid-response.
+			{
+				chunks:    []llm.Chunk{{Kind: llm.ChunkText, Text: "partial"}},
+				streamErr: transport.TruncatedStream("anthropic", "[DONE]"),
+			},
+			// Turn 2 attempt 2: retried call must carry the exact same NoticeMessage.
+			{
+				chunks: []llm.Chunk{{Kind: llm.ChunkText, Text: "turn 2 ok"}},
+				response: llm.Response{
+					Message: llm.Message{
+						Role:    llm.RoleAssistant,
+						Content: []llm.ContentBlock{llm.TextBlock{Text: "turn 2 ok"}},
+					},
+					StopReason: llm.StopEndTurn,
+					Usage:      llm.Usage{InputTokens: 70, OutputTokens: 15},
+				},
+			},
+		},
+	}
+
+	b := bus.New()
+	log := session.NewLog()
+	reg := tools.NewRegistry(b)
+	registerSimpleReadTool(t, reg)
+	models := llm.NewRegistry()
+	if err := models.Register(prov); err != nil {
+		t.Fatal(err)
+	}
+
+	runTurn := func(sysPrompt, prompt string) {
+		t.Helper()
+		loop, err := NewLoop(Config{
+			Provider:        prov,
+			Registry:        models,
+			Model:           "claude-sonnet-4-6",
+			SystemPrompt:    sysPrompt,
+			MaxSteps:        5,
+			AssertInvariant: true,
+		}, b, log, reg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		loop.streamRetrySleep = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
+		loop.streamRetryRand = func() float64 { return 0.5 }
+		if _, err := loop.Run(context.Background(), userMsg(prompt)); err != nil {
+			t.Fatalf("turn %q failed: %v", prompt, err)
+		}
+	}
+
+	runTurn("initial instructions", "first")
+	runTurn("updated instructions", "second")
+
+	if prov.callCount() != 3 {
+		t.Fatalf("provider calls = %d, want 3", prov.callCount())
+	}
+
+	attempt1 := prov.requests[1]
+	attempt2 := prov.requests[2]
+
+	// Locate the WireNotice event logged during turn 2.
+	var notices []session.NoticeData
+	for _, ev := range log.Events() {
+		if ev.Type == session.WireNotice {
+			var d session.NoticeData
+			if err := json.Unmarshal(ev.Data, &d); err != nil {
+				t.Fatal(err)
+			}
+			notices = append(notices, d)
+		}
+	}
+	if len(notices) != 1 {
+		t.Fatalf("WireNotice count = %d, want 1", len(notices))
+	}
+	wantNotice := session.NoticeMessage(notices[0])
+
+	if len(attempt1.Messages) == 0 || attempt1.Messages[len(attempt1.Messages)-1].Role != llm.RoleSystem {
+		t.Fatalf("attempt 1 missing trailing NoticeMessage: %+v", attempt1.Messages)
+	}
+	if got := attempt1.Messages[len(attempt1.Messages)-1].Text(); got != wantNotice.Text() {
+		t.Fatalf("attempt 1 notice = %q, want %q", got, wantNotice.Text())
+	}
+	if len(attempt2.Messages) != len(attempt1.Messages) {
+		t.Fatalf("attempt 2 message count = %d, want %d (same as attempt 1)", len(attempt2.Messages), len(attempt1.Messages))
+	}
+	last2 := attempt2.Messages[len(attempt2.Messages)-1]
+	if last2.Role != llm.RoleSystem || last2.Text() != wantNotice.Text() {
+		t.Fatalf("attempt 2 trailing message = (%s, %q), want (%s, %q)",
+			last2.Role, last2.Text(), wantNotice.Role, wantNotice.Text())
+	}
+}
+
+func TestStreamRetryLLMRequestListenerRunsOnceAndReRunsOnOverflow(t *testing.T) {
+	prov := &scriptedStreamProvider{
+		attempts: []scriptedAttempt{
+			// Attempt 1: mid-stream retryable error (should NOT re-run LLMRequest listener).
+			{
+				chunks:    []llm.Chunk{{Kind: llm.ChunkText, Text: "dropped"}},
+				streamErr: transport.TruncatedStream("scripted", "[DONE]"),
+			},
+			// Attempt 2: server context-length overflow (triggers recoverFromOverflow,
+			// which SHOULD re-assemble and re-run LLMRequest listener).
+			{
+				streamErr: transport.StreamFailure("scripted", "scripted: stream error (context_length_exceeded): maximum context length is 4096 tokens", 0, false),
+			},
+			// Attempt 3: succeeds after overflow compaction.
+			{
+				chunks: []llm.Chunk{{Kind: llm.ChunkText, Text: "recovered"}},
+				response: llm.Response{
+					Message: llm.Message{
+						Role:    llm.RoleAssistant,
+						Content: []llm.ContentBlock{llm.TextBlock{Text: "recovered"}},
+					},
+					StopReason: llm.StopEndTurn,
+					Usage:      llm.Usage{InputTokens: 400, OutputTokens: 20},
+				},
+			},
+		},
+	}
+
+	b := bus.New()
+	log := session.NewLog()
+	seedOversizedHistory(t, log, 6)
+	reg := tools.NewRegistry(b)
+	models := llm.NewRegistry()
+	if err := models.Register(prov); err != nil {
+		t.Fatal(err)
+	}
+
+	listenerCalls := 0
+	if _, err := bus.OnWaterfall(b, func(ev LLMRequest, next bus.Next[LLMRequest]) LLMRequest {
+		listenerCalls++
+		return next(ev)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	loop, err := NewLoop(Config{
+		Provider:     prov,
+		Registry:     models,
+		Model:        "m",
+		SystemPrompt: "sys",
+		MaxSteps:     5,
+	}, b, log, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loop.streamRetrySleep = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
+	loop.streamRetryRand = func() float64 { return 0.5 }
+
+	out, err := loop.Run(context.Background(), userMsg("continue"))
+	if err != nil {
+		t.Fatalf("expected recovery after retry + overflow, got: %v", err)
+	}
+	if out.Final.Text() != "recovered" {
+		t.Fatalf("Final = %q, want %q", out.Final.Text(), "recovered")
+	}
+	if prov.callCount() != 3 {
+		t.Fatalf("provider calls = %d, want 3", prov.callCount())
+	}
+	// Listener runs once for initial assembly (reused on attempt 2 after stream retry),
+	// and a second time after overflow compaction before attempt 3.
+	if listenerCalls != 2 {
+		t.Fatalf("LLMRequest listener calls = %d, want 2 (once before retry, once after overflow compaction)", listenerCalls)
+	}
+}
+
+func TestStreamRetryKeepsFailedChunksInLogAndOutOfSettledView(t *testing.T) {
+	prov := &scriptedStreamProvider{
+		attempts: []scriptedAttempt{
+			{
+				chunks: []llm.Chunk{
+					{Kind: llm.ChunkText, Text: "discarded partial 1"},
+					{Kind: llm.ChunkReasoning, Text: "discarded thought"},
+				},
+				streamErr: transport.TruncatedStream("local", "[DONE]"),
+			},
+			{
+				chunks: []llm.Chunk{
+					{Kind: llm.ChunkText, Text: "clean final reply"},
+				},
+				response: llm.Response{
+					Message: llm.Message{
+						Role:    llm.RoleAssistant,
+						Content: []llm.ContentBlock{llm.TextBlock{Text: "clean final reply"}},
+					},
+					StopReason: llm.StopEndTurn,
+					Usage:      llm.Usage{InputTokens: 50, OutputTokens: 12},
+				},
+			},
+		},
+	}
+
+	loop, log, _ := newScriptedLoop(t, prov, nil)
+
+	var liveChunks []string
+	log.Observe(func(e session.Event) {
+		for _, ev := range ui.Project(e) {
+			if ev.Kind == ui.KindText || ev.Kind == ui.KindReasoning || ev.Kind == ui.KindNotice {
+				liveChunks = append(liveChunks, string(ev.Kind)+":"+ev.Text)
+			}
+		}
+	})
+
+	out, err := loop.Run(context.Background(), userMsg("hello"))
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if out.Final.Text() != "clean final reply" {
+		t.Fatalf("Final = %q, want %q", out.Final.Text(), "clean final reply")
+	}
+
+	// Live observers still received discarded partial chunks before the retry notice.
+	if len(liveChunks) < 4 || !strings.Contains(liveChunks[0], "discarded partial 1") {
+		t.Fatalf("expected live observers to see partial chunks before retry, got %v", liveChunks)
+	}
+
+	chunkTexts := func(events []session.Event) (texts []string, sawRetried bool) {
+		for _, e := range events {
+			if e.Type == session.StreamRetried {
+				sawRetried = true
+			}
+			if e.Type == session.AssistantChunk {
+				var c llm.Chunk
+				if err := json.Unmarshal(e.Data, &c); err != nil {
+					t.Fatal(err)
+				}
+				texts = append(texts, c.Text)
+			}
+		}
+		return texts, sawRetried
+	}
+
+	// The log is append-only: the failed attempt's chunks stay in it.
+	logged, sawRetried := chunkTexts(log.Events())
+	if !sawRetried {
+		t.Fatal("expected session.StreamRetried in log.Events()")
+	}
+	if len(logged) != 3 || logged[0] != "discarded partial 1" || logged[2] != "clean final reply" {
+		t.Fatalf("logged AssistantChunk texts = %v, want both failed-attempt chunks then the replacement", logged)
+	}
+
+	// The settled view drops them and keeps the retry and the replacement.
+	settled, sawRetried := chunkTexts(session.WithoutSupersededChunks(log.Events()))
+	if !sawRetried {
+		t.Fatal("settled view dropped session.StreamRetried")
+	}
+	if len(settled) != 1 || settled[0] != "clean final reply" {
+		t.Fatalf("settled AssistantChunk texts = %v, want [clean final reply]", settled)
+	}
+	for _, text := range settled {
+		if strings.Contains(text, "discarded") {
+			t.Fatalf("settled view leaked discarded partial chunk: %q", text)
+		}
 	}
 }
