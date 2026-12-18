@@ -16,6 +16,7 @@ func TestWithheldNamesEveryProviderCredentialAHostInjects(t *testing.T) {
 		"ANTHROPIC_API_KEY", "ANTHROPIC_WORKSPACE_ID", "ANTHROPIC_AUTH_TOKEN",
 		"ANTHROPIC_API_KEY_FALLBACK", "ANTHROPIC_WORKSPACE_ID_FALLBACK",
 		"OPENAI_API_KEY", "XAI_API_KEY", "GROK_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "LOCAL_API_KEY",
+		"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_BEARER_TOKEN_BEDROCK", "AWS_PROFILE",
 		"MANVI_PR_REVIEW_SIGNING_KEY_FILE",
 	} {
 		if !slices.Contains(got, name) {
@@ -30,6 +31,32 @@ func TestWithheldNamesEveryProviderCredentialAHostInjects(t *testing.T) {
 	got[0] = "MUTATED"
 	if !slices.Equal(Withheld(), orig) {
 		t.Errorf("Withheld() returned shared state: got %q, want %q", Withheld(), orig)
+	}
+}
+
+func TestInheritWithholdsBedrockCompanionCredentials(t *testing.T) {
+	t.Setenv("AWS_ACCESS_KEY_ID", "AKIACHILDENVLEAK01")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "secret-childenv-leak-01")
+	t.Setenv("AWS_SESSION_TOKEN", "session-token-childenv-leak-01")
+	t.Setenv("AWS_BEARER_TOKEN_BEDROCK", "bearer-childenv-leak-01")
+	t.Setenv("AWS_PROFILE", "profile-childenv-leak-01")
+	t.Setenv("AWS_REGION", "us-east-1")
+
+	env := Inherit()
+	joined := strings.Join(env, "\n")
+	for _, leaked := range []string{
+		"AWS_ACCESS_KEY_ID=",
+		"AWS_SECRET_ACCESS_KEY=",
+		"AWS_SESSION_TOKEN=",
+		"AWS_BEARER_TOKEN_BEDROCK=",
+		"AWS_PROFILE=",
+	} {
+		if strings.Contains(joined, leaked) {
+			t.Errorf("childenv.Inherit() leaked %s", leaked)
+		}
+	}
+	if !slices.Contains(env, "AWS_REGION=us-east-1") {
+		t.Errorf("childenv.Inherit() unexpectedly stripped non-credential AWS_REGION")
 	}
 }
 
