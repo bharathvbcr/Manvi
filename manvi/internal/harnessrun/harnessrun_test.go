@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -247,13 +248,37 @@ type recordingInboxProvider struct {
 	prepareHistoryCalls atomic.Int64
 }
 
+// ReplayableOn counts the calls made from llm.FilterReplayHistoryFor, the
+// replay filter that agent's prepareHistoryContext runs once per call. The
+// compaction planner asks ReplayableOn too, so only that caller is counted.
+// (RequiresTextOnlyToolHistory used to be the probe; since history preparation
+// was split into replay filtering and late tool lowering, prepareHistoryContext
+// no longer asks it, and its count no longer moves with the prepare count.)
 func (p *recordingInboxProvider) ReplayableOn(fromModel, toModel string) bool {
+	if calledFrom("/llm.FilterReplayHistoryFor") {
+		p.prepareHistoryCalls.Add(1)
+	}
 	return local.ReplayableOn(fromModel, toModel)
 }
 
 func (p *recordingInboxProvider) RequiresTextOnlyToolHistory(_ context.Context, _ string) bool {
-	p.prepareHistoryCalls.Add(1)
 	return false
+}
+
+// calledFrom reports whether a function whose full name ends in suffix is on
+// the caller's stack.
+func calledFrom(suffix string) bool {
+	pcs := make([]uintptr, 64)
+	frames := runtime.CallersFrames(pcs[:runtime.Callers(2, pcs)])
+	for {
+		f, more := frames.Next()
+		if strings.HasSuffix(f.Function, suffix) {
+			return true
+		}
+		if !more {
+			return false
+		}
+	}
 }
 
 func (p *recordingInboxProvider) Stream(ctx context.Context, req llm.Request) (llm.Stream, error) {
@@ -493,8 +518,9 @@ func TestNewTurnLoopInboxDrainsFIFOAndPreparesOnce(t *testing.T) {
 		t.Fatalf("loop.Run: %v", err)
 	}
 
-	// With AssertInvariant false, RequiresTextOnlyToolHistory is invoked once per
-	// prepareHistoryContext call; 1 confirms enterStep reused *pre.prepared.
+	// The history holds one replay-filtered assistant message, so the replay
+	// filter asks ReplayableOn once per prepareHistoryContext call; 1 confirms
+	// enterStep reused *pre.prepared instead of preparing again.
 	if got := provider.prepareHistoryCalls.Load(); got != 1 {
 		t.Fatalf("prepareHistoryContext calls = %d, want 1 (reused pre.prepared)", got)
 	}
