@@ -1,0 +1,374 @@
+package devcouncil
+
+import (
+	"bufio"
+	"context"
+	json "encoding/json/v2"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/bharathvbcr/Manvi/manvi/internal/unixpeer"
+)
+
+const (
+	macLeaseProtocolVersion = 1
+	maxMacLeaseReplyBytes   = 64 * 1024
+	maxMacLeaseAcquireWait  = 10 * time.Minute
+)
+
+// macLeaseRetryableError marks a lease broker failure (refusal, timeout,
+// malformed reply, version mismatch, or untrusted socket) as retryable so
+// callers do not execute the command without a lease.
+type macLeaseRetryableError struct {
+	err error
+}
+
+func (e *macLeaseRetryableError) Error() string {
+	return fmt.Sprintf("retryable: %v", e.err)
+}
+
+func (e *macLeaseRetryableError) Unwrap() error {
+	return e.err
+}
+
+func (e *macLeaseRetryableError) Retryable() bool {
+	return true
+}
+
+// macLeaseRequest matches forge-sched/internal/lease.Request (protocol v1)
+// for the acquire and release operations Manvi speaks over Unix sockets.
+type macLeaseRequest struct {
+	V          int    `json:"v,omitempty"`
+	Op         string `json:"op"`
+	Class      string `json:"class,omitempty"`
+	Priority   string `json:"priority,omitempty"`
+	Holder     string `json:"holder,omitempty"`
+	PID        int    `json:"pid,omitempty"`
+	Wait       bool   `json:"wait,omitempty"`
+	TimeoutSec int    `json:"timeout_sec,omitempty"`
+	ID         string `json:"id,omitempty"`
+}
+
+// macLeaseGrant is the subset of forge-sched/internal/lease.LeaseInfo Manvi
+// needs to track and release a granted build slot.
+type macLeaseGrant struct {
+	ID     string `json:"id"`
+	Class  string `json:"class,omitempty"`
+	Slot   string `json:"slot,omitempty"`
+	Holder string `json:"holder,omitempty"`
+	PID    int    `json:"pid,omitempty"`
+}
+
+// macLeaseResponse is the subset of forge-sched/internal/lease.Response Manvi
+// decodes for acquire and release replies.
+type macLeaseResponse struct {
+	V        int            `json:"v"`
+	OK       bool           `json:"ok"`
+	Error    string         `json:"error,omitempty"`
+	Code     int            `json:"code,omitempty"`
+	Lease    *macLeaseGrant `json:"lease,omitempty"`
+	Released bool           `json:"released,omitempty"`
+}
+
+type macLeaseClient struct {
+	socket  string
+	peerUID func(*net.UnixConn) (uint32, error)
+}
+
+func (c macLeaseClient) do(ctx context.Context, req macLeaseRequest) (macLeaseResponse, error) {
+	if c.socket == "" {
+		return macLeaseResponse{}, errors.New("lease broker socket is empty")
+	}
+	var d net.Dialer
+	d.Timeout = 5 * time.Second
+	conn, err := d.DialContext(ctx, "unix", c.socket)
+	if err != nil {
+		return macLeaseResponse{}, err
+	}
+	defer func() { _ = conn.Close() }()
+
+	if err := unixpeer.VerifyPeerUID(conn, c.peerUID); err != nil {
+		return macLeaseResponse{}, fmt.Errorf("untrusted lease broker peer (%s): %w", c.socket, err)
+	}
+
+	if dl, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(dl)
+	}
+
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = conn.Close()
+		case <-done:
+		}
+	}()
+
+	req.V = macLeaseProtocolVersion
+	b, err := json.Marshal(req)
+	if err != nil {
+		return macLeaseResponse{}, err
+	}
+	if _, err := conn.Write(append(b, '\n')); err != nil {
+		if ctx.Err() != nil {
+			return macLeaseResponse{}, ctx.Err()
+		}
+		if ne, ok := err.(net.Error); ok && ne.Timeout() {
+			if _, hasDL := ctx.Deadline(); hasDL {
+				return macLeaseResponse{}, context.DeadlineExceeded
+			}
+		}
+		return macLeaseResponse{}, err
+	}
+
+	limited := io.LimitReader(conn, maxMacLeaseReplyBytes+1)
+	line, err := bufio.NewReaderSize(limited, 4096).ReadBytes('\n')
+	if len(line) > maxMacLeaseReplyBytes {
+		return macLeaseResponse{}, fmt.Errorf("lease broker reply exceeded %d byte limit", maxMacLeaseReplyBytes)
+	}
+	if err != nil {
+		if ctx.Err() != nil {
+			return macLeaseResponse{}, ctx.Err()
+		}
+		if ne, ok := err.(net.Error); ok && ne.Timeout() {
+			if _, hasDL := ctx.Deadline(); hasDL {
+				return macLeaseResponse{}, context.DeadlineExceeded
+			}
+		}
+		return macLeaseResponse{}, fmt.Errorf("read lease broker response: %w", err)
+	}
+	var resp macLeaseResponse
+	if err := json.Unmarshal(line, &resp); err != nil {
+		return macLeaseResponse{}, fmt.Errorf("decode lease broker response: %w", err)
+	}
+	if resp.V != macLeaseProtocolVersion {
+		return macLeaseResponse{}, fmt.Errorf("lease broker protocol version mismatch: got %d, want %d", resp.V, macLeaseProtocolVersion)
+	}
+	return resp, nil
+}
+
+// macLeaseBrokerEnvSock returns the configured Mac host lease broker socket
+// from the environment, or "" when unset.
+func macLeaseBrokerEnvSock() string {
+	for _, key := range []string{"MANVI_LEASE_SOCK", "FORGE_MAC_LEASE_SOCK"} {
+		if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func macLeaseBrokerEnvActive() bool {
+	return macLeaseBrokerEnvSock() != ""
+}
+
+func (r *Registry) macLeaseBrokerSock() string {
+	if r != nil && strings.TrimSpace(r.deps.LeaseBrokerSock) != "" {
+		return strings.TrimSpace(r.deps.LeaseBrokerSock)
+	}
+	return macLeaseBrokerEnvSock()
+}
+
+func (r *Registry) macLeaseBrokerActive() bool {
+	return r.macLeaseBrokerSock() != ""
+}
+
+// validateMacLeaseSockPath verifies that sock is an absolute path outside root
+// (including after symlink resolution of sock or its parent directory).
+func validateMacLeaseSockPath(sock, root string) error {
+	if !filepath.IsAbs(sock) {
+		return fmt.Errorf("lease broker socket %q must be an absolute path", sock)
+	}
+	if root != "" {
+		if pathWithin(root, sock) || pathWithin(root, filepath.Dir(sock)) {
+			return fmt.Errorf("lease broker socket %q must be outside repository root %q", sock, root)
+		}
+	}
+	return nil
+}
+
+var (
+	reGoTest      = regexp.MustCompile(`\bgo\s+test\b`)
+	reGoBuild     = regexp.MustCompile(`\bgo\s+build\b`)
+	reCargoBuild  = regexp.MustCompile(`\bcargo\s+build\b`)
+	reCargoClippy = regexp.MustCompile(`\bcargo\s+clippy\b`)
+)
+
+// macLeaseClass selects "heavy" for full builds/tests and "light" for narrow or
+// quick commands, independently of forge-route offload eligibility.
+func macLeaseClass(command string) string {
+	if reCargoBuild.MatchString(command) {
+		return "heavy"
+	}
+	if reGoBuild.MatchString(command) && (strings.Contains(command, "./...") || strings.Contains(command, "-race")) {
+		return "heavy"
+	}
+	if looksOffloadableCommand(command) {
+		if reCargoClippy.MatchString(command) {
+			return "light"
+		}
+		if reGoTest.MatchString(command) && !strings.Contains(command, "-race") && !strings.Contains(command, "./...") {
+			return "light"
+		}
+		return "heavy"
+	}
+	return "light"
+}
+
+func macLeasePriority(defaultPriority string) string {
+	switch p := strings.ToLower(strings.TrimSpace(os.Getenv("MANVI_LEASE_PRIORITY"))); p {
+	case "land", "gate", "adhoc":
+		return p
+	}
+	if defaultPriority != "" {
+		return defaultPriority
+	}
+	return "gate"
+}
+
+// acquireMacLease acquires a PID-bound Mac host build slot from the broker
+// outside containedShellArgv. It is a no-op when no broker socket is
+// configured.
+//
+// Fail-open happens ONLY when the broker is absent (ENOENT or ECONNREFUSED),
+// returning acquired=false with a Degraded note so the caller falls back to the
+// legacy WAYLODE_LEASE_BIN/GITPULSE_LEASE_BIN shim. Refusals, timeouts,
+// malformed replies, version mismatches, or untrusted socket paths/owners/peers
+// return a retryable error and do not run the command.
+func (r *Registry) acquireMacLease(ctx context.Context, command, defaultPriority, holder string) (release func(), acquired bool, degradedNote string, err error) {
+	noop := func() {}
+	sock := r.macLeaseBrokerSock()
+	if sock == "" {
+		return noop, false, "", nil
+	}
+
+	root := ""
+	if r != nil {
+		root = r.deps.Root
+	}
+	if err := validateMacLeaseSockPath(sock, root); err != nil {
+		return noop, false, "", &macLeaseRetryableError{err: err}
+	}
+
+	info, statErr := os.Stat(sock)
+	if statErr != nil {
+		if isMacLeaseBrokerAbsent(statErr) {
+			return noop, false, fmt.Sprintf("mac lease broker absent (%s): %v; falling back to legacy lease shim", sock, statErr), nil
+		}
+		return noop, false, "", &macLeaseRetryableError{err: fmt.Errorf("stat lease broker socket %s: %w", sock, statErr)}
+	}
+	if ownerErr := unixpeer.VerifySocketOwner(info); ownerErr != nil {
+		return noop, false, "", &macLeaseRetryableError{err: fmt.Errorf("untrusted lease broker socket %s: %w", sock, ownerErr)}
+	}
+
+	// Give acquire its own capped 10-minute wait independent of the command
+	// execution timeout while still honoring earlier caller cancellation.
+	acqCtx, acqCancel := context.WithTimeout(ctx, maxMacLeaseAcquireWait)
+	defer acqCancel()
+
+	timeoutSec := int(maxMacLeaseAcquireWait.Seconds())
+	if dl, ok := acqCtx.Deadline(); ok {
+		rem := int(time.Until(dl).Seconds())
+		if rem < 1 {
+			rem = 1
+		}
+		if rem < timeoutSec {
+			timeoutSec = rem
+		}
+	}
+	req := macLeaseRequest{
+		Op:         "acquire",
+		Class:      macLeaseClass(command),
+		Priority:   macLeasePriority(defaultPriority),
+		Holder:     holder,
+		PID:        os.Getpid(),
+		Wait:       true,
+		TimeoutSec: timeoutSec,
+	}
+	resp, callErr := macLeaseClient{socket: sock}.do(acqCtx, req)
+	if callErr != nil {
+		if isMacLeaseBrokerAbsent(callErr) {
+			return noop, false, fmt.Sprintf("mac lease broker absent (%s): %v; falling back to legacy lease shim", sock, callErr), nil
+		}
+		return noop, false, "", &macLeaseRetryableError{err: callErr}
+	}
+	if !resp.OK || resp.Lease == nil || strings.TrimSpace(resp.Lease.ID) == "" {
+		msg := strings.TrimSpace(resp.Error)
+		if msg == "" {
+			msg = "missing lease grant"
+		}
+		return noop, false, "", &macLeaseRetryableError{
+			err: fmt.Errorf("mac lease broker refused acquire (%s): %s (code %d)", sock, msg, resp.Code),
+		}
+	}
+
+	leaseID := resp.Lease.ID
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			relCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_, _ = macLeaseClient{socket: sock}.do(relCtx, macLeaseRequest{
+				Op: "release",
+				ID: leaseID,
+			})
+		})
+	}, true, "", nil
+}
+
+// stripLeaseShimDirsFromPATH removes Waylode/GitPulse lease-shim directories
+// from a PATH string when a host lease was acquired.
+func stripLeaseShimDirsFromPATH(pathVal string, shimDirs ...string) string {
+	var exclude []string
+	for _, raw := range shimDirs {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		clean := filepath.Clean(raw)
+		exclude = append(exclude, clean)
+		if resolved, err := filepath.EvalSymlinks(clean); err == nil && resolved != clean {
+			exclude = append(exclude, filepath.Clean(resolved))
+		}
+	}
+	if len(exclude) == 0 || pathVal == "" {
+		return pathVal
+	}
+	matches := func(entry string) bool {
+		if entry == "" {
+			return false
+		}
+		clean := filepath.Clean(entry)
+		for _, ex := range exclude {
+			if clean == ex {
+				return true
+			}
+		}
+		if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+			resolved = filepath.Clean(resolved)
+			for _, ex := range exclude {
+				if resolved == ex {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	var kept []string
+	for _, entry := range filepath.SplitList(pathVal) {
+		if matches(entry) {
+			continue
+		}
+		kept = append(kept, entry)
+	}
+	return strings.Join(kept, string(os.PathListSeparator))
+}
