@@ -216,9 +216,9 @@ func (s *Store) importLegacyIntoSQLite(id string, generation int, doc header, ev
 	if err != nil {
 		return err
 	}
+	defer func() { _ = stmt.Close() }() // after the checked Close below, a second Close is a no-op
 	for _, r := range rows {
 		if _, err := stmt.ExecContext(ctx, id, r.ev.Seq, string(r.ev.Type), r.atStr, r.ev.Turn, r.ev.Step, []byte(r.ev.Data), r.encodedLen, r.checksum); err != nil {
-			_ = stmt.Close()
 			return fmt.Errorf("session: importing legacy event %d: %w", r.ev.Seq, err)
 		}
 	}
