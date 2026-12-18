@@ -1054,6 +1054,36 @@ check("unequal arm lengths (unpaired) equal the randrange form",
       (_ri["delta_weak_minus_strong"], _ri["lo"], _ri["hi"])
       == _ref_interaction(_a, _b, 300, 3, False, None))
 
+print()
+print("explicit starved_serving classification & strict non-null legacy fallback")
+from mh.runtime import is_starved_episode as _is_starved
+check("explicit starved_serving=True is starved without timeout error text",
+      _is_starved({"starved_serving": True, "steps": 1, "output_tokens": 0,
+                   "stop_reason": "loop_error"}))
+check("explicit starved_serving=False is NOT starved despite timeout text & zero tokens",
+      not _is_starved({"starved_serving": False, "steps": 1, "output_tokens": 0,
+                       "stop_reason": "wall_timeout",
+                       "errors": ["episode timed out after 30s"]}))
+check("legacy null-telemetry timeout is NOT starved (never dropped)",
+      not _is_starved({"steps": None, "output_tokens": None,
+                       "stop_reason": "timeout",
+                       "errors": ["episode timed out after 30s"]}))
+check("legacy partial-null telemetry timeout is NOT starved",
+      not _is_starved({"steps": 1, "output_tokens": None,
+                       "stop_reason": "wall_timeout"}))
+_ext_rows = [
+    {"task": "a", "rep": 0, "passed": True, "steps": None, "output_tokens": None,
+     "stop_reason": "end_turn", "starved_serving": False},
+    {"task": "b", "rep": 0, "passed": False, "steps": None, "output_tokens": None,
+     "stop_reason": "timeout", "errors": ["episode timed out after 30s"],
+     "starved_serving": False},
+]
+check("usable_rows retains external null-telemetry timeouts",
+      len(usable_rows(_ext_rows)) == 2)
+_ext_rates = pass_rates_by_repeat(_ext_rows)
+check("external null-telemetry timeout counts as failure in pass_rates_by_repeat",
+      abs(_ext_rates[0] - 0.5) < 1e-12, str(_ext_rates))
+
 if FAIL:
     print(f"FAIL {len(FAIL)}/{len(PASS)+len(FAIL)}")
     sys.exit(1)

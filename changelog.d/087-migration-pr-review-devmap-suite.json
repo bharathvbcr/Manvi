@@ -1,0 +1,13 @@
+{
+  "kind": "migration",
+  "consumers": [
+    "serve",
+    "waylode"
+  ],
+  "summary": "`work.review.pr` integrates the full DevMap query suite (per-row caller confidence, direct callees, call-graph traces, uncalled symbols in touched files, and regression suspects), honest coverage-gap reporting across impact and context sections, deterministic budget shedding, opt-in deadline-bounded per-worktree index refresh (`refresh_devmap_index`), and DevMap preview verification (`devmap_preview:passed` / `devmap_preview:not_run` / failure verdicts) in auto-fix verification. All new wire fields on `PRReviewParams`, `PRDevMapImpact`, `PRDevMapContext`, and `PRDevMapContextPart` are additive within protocol 1.",
+  "migration_steps": [
+    "Update DevMap binary and pinned DevCouncil Go module to a build carrying per-row BlastImpact.Confidence, Result[T].Index, Seed, and BuildSeedFrom.",
+    "Opt in to per-worktree DevMap index refresh explicitly by setting `refresh_devmap_index: true` on `work.review.pr` requests when writing into the reviewed checkout is permitted."
+  ],
+  "pr": 537
+}

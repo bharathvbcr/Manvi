@@ -267,6 +267,41 @@ func TestReviewCommandEndToEndAndExitCodes(t *testing.T) {
 			t.Fatalf("needs_review exit = %d, want 11", got)
 		}
 	})
+
+	t.Run("ablation_flags_no_devmap_and_no_devcouncil", func(t *testing.T) {
+		mod := &serve.PRReviewModule{
+			Deps: serve.PRReviewDeps{
+				NewProvider: func(context.Context) (llm.Provider, string, error) {
+					return &fakeReviewCLIProvider{
+						reply: `{"summary":"Looks clean.","findings":[]}`,
+					}, "fake-model", nil
+				},
+				AllowBuiltinRedaction: true,
+				NewSessionLog:         newSessionLog,
+				SessionStore:          sessStore,
+			},
+		}
+		var out, notes bytes.Buffer
+		_ = reviewCommandWithModule(context.Background(), &out, &notes, nil, []string{
+			"--checkout", repoDir,
+			"--base", base,
+			"--head", head,
+			"--no-devmap",
+			"--no-devcouncil",
+			"--allow-egress", serve.PRReviewEndpointAnthropicAPI,
+			"--json",
+		}, mod)
+		var res serve.PRReviewResult
+		if decErr := json.Unmarshal(out.Bytes(), &res); decErr != nil {
+			t.Fatalf("decode JSON output: %v\nraw:\n%s", decErr, out.String())
+		}
+		if res.DevMapImpact == nil || res.DevMapImpact.Status != serve.PRDevMapImpactSkipped {
+			t.Fatalf("DevMapImpact = %+v, want skipped", res.DevMapImpact)
+		}
+		if res.PRGate == nil || res.PRGate.Mode != "off" || res.PRGate.Outcome != "skipped" {
+			t.Fatalf("PRGate = %+v, want mode=off outcome=skipped", res.PRGate)
+		}
+	})
 }
 
 func TestReviewCommandAblationFlags(t *testing.T) {
@@ -329,4 +364,3 @@ func TestReviewCommandAblationFlags(t *testing.T) {
 		}
 	})
 }
-

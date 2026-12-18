@@ -66,7 +66,14 @@ const (
 	// compaction) rendered in the working row rather than appended to the
 	// scrollback transcript.
 	KindStatus Kind = "status"
+	// KindRunSummary is a versioned terminal summary of a completed headless run,
+	// carrying authoritative step, tool, token, and cost totals for machine
+	// consumers without duplicating what the terminal already renders.
+	KindRunSummary Kind = "run.summary"
 )
+
+// RunSummarySchemaVersion is the current schema_version emitted on KindRunSummary.
+const RunSummarySchemaVersion = 1
 
 // WireOnly reports whether a kind exists for the NDJSON face and not the
 // terminal. A terminal already says what these carry — outcomeNotices
@@ -75,7 +82,7 @@ const (
 // consults this rather than keeping its own list.
 func (k Kind) WireOnly() bool {
 	switch k {
-	case KindStepUsage, KindVerifyReport, KindDiagnostic:
+	case KindStepUsage, KindVerifyReport, KindDiagnostic, KindRunSummary:
 		return true
 	}
 	return false
@@ -213,6 +220,12 @@ type Event struct {
 	MaxAttempts int    `json:"max_attempts,omitempty"`
 	HTTPStatus  int    `json:"http_status,omitempty"`
 	WaitMillis  int64  `json:"wait_ms,omitempty"`
+
+	// Run summary fields for KindRunSummary.
+	SchemaVersion int `json:"schema_version,omitempty"`
+	Steps         int `json:"steps,omitempty"`
+	ToolCalls     int `json:"tool_calls,omitempty"`
+	ToolErrors    int `json:"tool_errors,omitempty"`
 }
 
 // ModelUsage is one model's share of a usage event.

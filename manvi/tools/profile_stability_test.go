@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
@@ -117,6 +118,59 @@ func TestActiveSchemasPreservesBootstrapPrefixBytesOnActivation(t *testing.T) {
 	if got := schemaNamesOf(afterGit); !slices.Equal(got, wantOrder) {
 		t.Fatalf("active schema order = %v, want %v", got, wantOrder)
 	}
+
+	t.Run("with_batch_tool_and_batchable_tools", func(t *testing.T) {
+		reg := NewRegistry(bus.New())
+		noop := func(context.Context, Call) Result { return Result{Text: "ok"} }
+		for _, tl := range []Tool{
+			{Schema: llm.ToolSchema{Name: "m_read", Description: "Read a file."}, Group: GroupCore, ReadOnly: true, Batchable: true, Handler: noop},
+			{Schema: llm.ToolSchema{Name: "z_write", Description: "Write a file."}, Group: GroupCore, Handler: noop},
+			{Schema: llm.ToolSchema{Name: SearchToolName, Description: "Search tools."}, Group: GroupCore, ReadOnly: true, Discovery: true, Handler: noop},
+			{Schema: llm.ToolSchema{Name: ActivateToolName, Description: "Activate tools."}, Group: GroupCore, ReadOnly: true, Discovery: true, Handler: noop},
+			{Schema: llm.ToolSchema{Name: "a_git_status", Description: "Git status."}, Group: GroupGit, Extended: true, ReadOnly: true, Batchable: true, Handler: noop},
+			{Schema: llm.ToolSchema{Name: "a_nav_graph", Description: "Graph query."}, Group: GroupNav, Extended: true, ReadOnly: true, Batchable: true, Handler: noop},
+			BatchTool("m_read", "a_git_status", "a_nav_graph"),
+		} {
+			if err := reg.Register(tl); err != nil {
+				t.Fatalf("Register(%s): %v", tl.Schema.Name, err)
+			}
+		}
+		reg.SyncToolProfile(ProfileMinimal)
+
+		initSchemas := reg.ActiveSchemas()
+		initBytes, err := json.Marshal(initSchemas)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := reg.Activate(GroupGit); err != nil {
+			t.Fatal(err)
+		}
+		afterGitSchemas := reg.ActiveSchemas()
+		afterGitPrefix, err := json.Marshal(afterGitSchemas[:len(initSchemas)])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(initBytes, afterGitPrefix) {
+			t.Fatalf("bootstrap prefix bytes with BatchTool changed after activating git:\n before: %s\n after:  %s", initBytes, afterGitPrefix)
+		}
+
+		afterGitAllBytes, err := json.Marshal(afterGitSchemas)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := reg.Activate(GroupNav); err != nil {
+			t.Fatal(err)
+		}
+		afterNavSchemas := reg.ActiveSchemas()
+		afterNavPrefix, err := json.Marshal(afterNavSchemas[:len(afterGitSchemas)])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(afterGitAllBytes, afterNavPrefix) {
+			t.Fatalf("prefix bytes with BatchTool changed after activating nav:\n before: %s\n after:  %s", afterGitAllBytes, afterNavPrefix)
+		}
+	})
 }
 
 func TestSyncToolProfileIsIdempotentAndHandlesMidSessionSwitches(t *testing.T) {
@@ -222,5 +276,179 @@ func TestEvictIdleDeactivatesUnusedExtendedGroupsAndAllowsReactivation(t *testin
 	// Verify activation/deactivation observer recorded activate, idle eviction, and re-activate.
 	if len(events) != 3 || !events[0].Activated || events[1].Activated || events[1].Reason != "idle" || !events[2].Activated {
 		t.Fatalf("unexpected observer events: %+v", events)
+	}
+}
+
+func TestDynamicActiveSchemasProjectGenericBatchAndPerToolMarkers(t *testing.T) {
+	r := NewRegistry(bus.New())
+	noop := func(context.Context, Call) Result { return Result{Text: "ok"} }
+	allBatchable := []string{
+		"devcouncil_read_file",
+		"devcouncil_git_status",
+		"devcouncil_code",
+		"devcouncil_graph_query",
+	}
+	for _, tl := range []Tool{
+		{Schema: llm.ToolSchema{Name: "devcouncil_read_file", Description: "Read a file."}, Group: GroupCore, ReadOnly: true, Batchable: true, Handler: noop},
+		{Schema: llm.ToolSchema{Name: "devcouncil_write_file", Description: "Write a file."}, Group: GroupCore, Handler: noop},
+		{Schema: llm.ToolSchema{Name: SearchToolName, Description: "Search tools."}, Group: GroupCore, ReadOnly: true, Discovery: true, DynamicOnly: true, Handler: noop},
+		{Schema: llm.ToolSchema{Name: ActivateToolName, Description: "Activate tools."}, Group: GroupCore, ReadOnly: true, Discovery: true, DynamicOnly: true, Handler: noop},
+		{Schema: llm.ToolSchema{Name: "devcouncil_git_status", Description: "Git status."}, Group: GroupGit, Extended: true, ReadOnly: true, Batchable: true, Handler: noop},
+		{Schema: llm.ToolSchema{Name: "devcouncil_code", Description: "Code nav."}, Group: GroupNav, Extended: true, ReadOnly: true, Batchable: true, Handler: noop},
+		{Schema: llm.ToolSchema{Name: "devcouncil_graph_query", Description: "Legacy graph query."}, Group: GroupNavLegacy, Extended: true, ReadOnly: true, Batchable: true, Handler: noop},
+		{Schema: llm.ToolSchema{Name: "devcouncil_spawn_subagent", Description: "Spawn subagent."}, Group: GroupSubagent, Extended: true, Handler: noop},
+		BatchTool(allBatchable...),
+	} {
+		if err := r.Register(tl); err != nil {
+			t.Fatalf("Register(%s): %v", tl.Schema.Name, err)
+		}
+	}
+
+	assertDynamicProjection := func(t *testing.T, label string, schemas []llm.ToolSchema) string {
+		t.Helper()
+		var batchDesc string
+		for _, s := range schemas {
+			if s.Name == BatchToolName {
+				batchDesc = s.Description
+				for _, toolName := range allBatchable {
+					if strings.Contains(batchDesc, toolName) {
+						t.Errorf("%s: dynamic %s description named individual tool %q:\n%s", label, BatchToolName, toolName, batchDesc)
+					}
+				}
+				if !strings.Contains(strings.ToLower(batchDesc), "batchable") {
+					t.Errorf("%s: dynamic %s description did not state tools marked batchable may run:\n%s", label, BatchToolName, batchDesc)
+				}
+				continue
+			}
+			isBatchable := r.Batchable(s.Name)
+			hasMarker := strings.Contains(s.Description, BatchableSchemaMarker)
+			if isBatchable && !hasMarker {
+				t.Errorf("%s: batchable tool %q missing marker %q: %q", label, s.Name, BatchableSchemaMarker, s.Description)
+			}
+			if !isBatchable && hasMarker {
+				t.Errorf("%s: non-batchable tool %q unexpectedly carried marker %q: %q", label, s.Name, BatchableSchemaMarker, s.Description)
+			}
+		}
+		if batchDesc == "" {
+			t.Fatalf("%s: %s schema missing", label, BatchToolName)
+		}
+		return batchDesc
+	}
+
+	// ProfileMinimal: only core tools active.
+	r.SyncToolProfile(ProfileMinimal)
+	minBatch := assertDynamicProjection(t, "ProfileMinimal ActiveSchemas", r.ActiveSchemas())
+	minROBatch := assertDynamicProjection(t, "ProfileMinimal ActiveReadOnlySchemas", r.ActiveReadOnlySchemas())
+	if minBatch != minROBatch {
+		t.Fatalf("dynamic batch description differed between ActiveSchemas and ActiveReadOnlySchemas:\n%s\nvs\n%s", minBatch, minROBatch)
+	}
+
+	// ProfileStandard: GroupGit and GroupNav pre-activated, GroupNavLegacy still inactive.
+	r.SyncToolProfile(ProfileStandard)
+	stdSchemas := r.ActiveSchemas()
+	stdBatch := assertDynamicProjection(t, "ProfileStandard ActiveSchemas", stdSchemas)
+	if stdBatch != minBatch {
+		t.Fatalf("batch description changed between ProfileMinimal and ProfileStandard")
+	}
+	if slices.Contains(schemaNamesOf(stdSchemas), "devcouncil_graph_query") {
+		t.Fatalf("ProfileStandard unexpectedly included inactive GroupNavLegacy tool")
+	}
+
+	// Mid-session activation of GroupNavLegacy appends marked schema without changing batch description.
+	if _, err := r.Activate(GroupNavLegacy); err != nil {
+		t.Fatal(err)
+	}
+	postSchemas := r.ActiveSchemas()
+	postBatch := assertDynamicProjection(t, "Post-activation ActiveSchemas", postSchemas)
+	if postBatch != minBatch {
+		t.Fatalf("batch description changed after activating GroupNavLegacy")
+	}
+	assertDynamicProjection(t, "Post-activation ActiveReadOnlySchemas", r.ActiveReadOnlySchemas())
+	if !slices.Contains(schemaNamesOf(postSchemas), "devcouncil_graph_query") {
+		t.Fatalf("post-activation ActiveSchemas missing devcouncil_graph_query")
+	}
+
+	// Core-only views in dynamic mode keep explicit projected tool lists and omit per-tool markers.
+	for _, tc := range []struct {
+		label   string
+		schemas []llm.ToolSchema
+	}{
+		{"ActiveCoreSchemas", r.ActiveCoreSchemas()},
+		{"ActiveCoreReadOnlySchemas", r.ActiveCoreReadOnlySchemas()},
+		{"CoreSchemas", r.CoreSchemas()},
+		{"CoreReadOnlySchemas", r.CoreReadOnlySchemas()},
+	} {
+		for _, s := range tc.schemas {
+			if s.Name == BatchToolName {
+				if !strings.Contains(s.Description, "devcouncil_read_file") {
+					t.Errorf("%s: batch description missing core tool devcouncil_read_file:\n%s", tc.label, s.Description)
+				}
+				if strings.Contains(s.Description, "devcouncil_graph_query") {
+					t.Errorf("%s: batch description leaked extended tool devcouncil_graph_query:\n%s", tc.label, s.Description)
+				}
+			} else if strings.Contains(s.Description, BatchableSchemaMarker) {
+				t.Errorf("%s: core-only schema %q unexpectedly carried dynamic marker: %q", tc.label, s.Name, s.Description)
+			}
+		}
+	}
+
+	// Stored Tool.Schema.Description in Schemas() must never be mutated.
+	for _, s := range r.Schemas() {
+		if s.Name == BatchToolName {
+			for _, toolName := range allBatchable {
+				if !strings.Contains(s.Description, toolName) {
+					t.Errorf("Schemas() batch description was mutated (missing %q):\n%s", toolName, s.Description)
+				}
+			}
+		} else if strings.Contains(s.Description, BatchableSchemaMarker) {
+			t.Errorf("Schemas() stored description for %q was mutated with dynamic marker: %q", s.Name, s.Description)
+		}
+	}
+
+	// Non-dynamic ProfileFull returns explicit registered descriptions with no dynamic markers.
+	r.SyncToolProfile(ProfileFull)
+	for _, s := range r.ActiveSchemas() {
+		if s.Name == BatchToolName {
+			if !strings.Contains(s.Description, "devcouncil_graph_query") {
+				t.Errorf("ProfileFull ActiveSchemas lost explicit batch enumeration:\n%s", s.Description)
+			}
+		} else if strings.Contains(s.Description, BatchableSchemaMarker) {
+			t.Errorf("ProfileFull ActiveSchemas unexpectedly carried dynamic marker on %q: %q", s.Name, s.Description)
+		}
+	}
+}
+
+func TestInactiveReadOnlyNoteFiltersWritableTools(t *testing.T) {
+	r := profileTestRegistry(t)
+	r.SyncToolProfile(ProfileMinimal)
+
+	// Inactive ReadOnly tool: both InactiveNote and InactiveReadOnlyNote return the hint.
+	note, ok := r.InactiveNote("a_git_status")
+	if !ok || !strings.Contains(note, GroupGit) || !strings.Contains(note, ActivateToolName) {
+		t.Fatalf("InactiveNote(a_git_status) = (%q, %v), want activation hint", note, ok)
+	}
+	roNote, ok := r.InactiveReadOnlyNote("a_git_status")
+	if !ok || roNote != note {
+		t.Fatalf("InactiveReadOnlyNote(a_git_status) = (%q, %v), want %q", roNote, ok, note)
+	}
+
+	// Inactive writable tool: InactiveNote returns hint, InactiveReadOnlyNote returns false.
+	writeNote, ok := r.InactiveNote("b_git_commit")
+	if !ok || !strings.Contains(writeNote, GroupGit) {
+		t.Fatalf("InactiveNote(b_git_commit) = (%q, %v), want activation hint", writeNote, ok)
+	}
+	if got, ok := r.InactiveReadOnlyNote("b_git_commit"); ok || got != "" {
+		t.Fatalf("InactiveReadOnlyNote(b_git_commit) = (%q, %v), want (\"\", false)", got, ok)
+	}
+
+	// Active ReadOnly tool: neither returns an inactive note.
+	if got, ok := r.InactiveReadOnlyNote("m_read"); ok || got != "" {
+		t.Fatalf("InactiveReadOnlyNote(m_read) = (%q, %v), want (\"\", false)", got, ok)
+	}
+
+	// Non-dynamic mode: neither returns an inactive note.
+	r.SetDynamicMode(false)
+	if got, ok := r.InactiveReadOnlyNote("a_git_status"); ok || got != "" {
+		t.Fatalf("InactiveReadOnlyNote(a_git_status) with dynamic off = (%q, %v), want (\"\", false)", got, ok)
 	}
 }

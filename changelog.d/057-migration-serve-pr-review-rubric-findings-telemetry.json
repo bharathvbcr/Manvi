@@ -1,0 +1,13 @@
+{
+  "kind": "migration",
+  "consumers": [
+    "serve"
+  ],
+  "summary": "`work.review.pr` now injects the resolved review rubric body into reviewer prompts (reading repository rubrics from merge-base or requiring an explicit `sha256` digest, enforcing secret-path exclusion, and wrapping the body in untrusted-text delimiters), preserves `quote`, `persona`, `category`, and `confidence` on findings and inline comments, fails closed on empty or unrecognized finding severities and invalid categories/confidences, deduplicates cross-persona findings by normalized `(anchored, path, line_window, category)` while preserving evidence binding, reports wall-clock `duration_ms` and `persona_latencies_ms`, and includes `auto_fix` spend in `budget.review_nano_usd` (protocol 1, additive).",
+  "migration_steps": [
+    "Hosts that pass a custom `rubric.path` not committed at the pull request merge base must also supply its 64-hex `rubric.sha256` digest; otherwise `work.review.pr` fails closed so a pull request cannot rewrite its own rubric.",
+    "Custom reviewer system prompts must emit a recognized `severity` (`blocker`, `major`, or `nit`) and, when present, a recognized `confidence` (`high`, `medium`, or `low`) and control-character-free `category`; invalid values now fail the reviewer run instead of defaulting to `major`.",
+    "Downstream consumers decoding `work.review.pr` results can ignore or adopt the new optional `quote`, `category`, `confidence`, `duration_ms`, and `persona_latencies_ms` fields."
+  ],
+  "pr": 530
+}

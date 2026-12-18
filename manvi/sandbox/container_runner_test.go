@@ -159,33 +159,90 @@ func TestEphemeralEnvFileCreatePermissionsAndCleanup(t *testing.T) {
 
 func TestWrapContainerCommandNoSecretsOnArgvAndCleanup(t *testing.T) {
 	oldRunner := containerExecRunner
-	t.Cleanup(func() { containerExecRunner = oldRunner })
+	oldBridge := containerProxyBridgeResolver
+	t.Cleanup(func() {
+		containerExecRunner = oldRunner
+		containerProxyBridgeResolver = oldBridge
+	})
 	containerExecRunner = func(_ context.Context, binary string, args []string) (string, string, error) {
 		if binary == "docker" {
 			return "27.0.0", "", nil
 		}
 		return "", "not found", errors.New("not found")
 	}
+	fakeBridge := filepath.Join(t.TempDir(), "manvi-proxy-bridge")
+	if err := os.WriteFile(fakeBridge, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	containerProxyBridgeResolver = func(_ context.Context, _ string) (string, error) {
+		return fakeBridge, nil
+	}
 
 	ws := t.TempDir()
-	wrapped, err := WrapContainerCommand(context.Background(), ContainerSpec{
+	// Cross-OS check: EgressDenyAll keeps secrets off argv and deletes --env-file on Close.
+	denyWrapped, err := WrapContainerCommand(context.Background(), ContainerSpec{
 		WorktreeRoot: ws,
 		Runtime:      RuntimeDocker,
 		Image:        "alpine:3.20",
-		Egress:       EgressPolicy{Mode: EgressAllowlist, AllowedDomains: []string{"api.github.com"}, DenyRawIPs: true, EnforcedByProxy: true},
-		ProxyAddr:    "127.0.0.1:41234",
+		Egress:       EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
 		Env:          []string{"MY_SECRET=do-not-leak-on-argv", "SSH_AUTH_SOCK=/tmp/ssh.sock", "DOCKER_HOST=unix:///var/run/docker.sock"},
 	}, []string{"sh", "-c", "echo ok"})
 	if err != nil {
-		t.Fatalf("WrapContainerCommand: %v", err)
+		t.Fatalf("WrapContainerCommand(deny_all): %v", err)
+	}
+	if strings.Contains(strings.Join(denyWrapped.Argv, " "), "do-not-leak-on-argv") {
+		t.Fatalf("secret leaked onto container CLI argv: %v", denyWrapped.Argv)
+	}
+	denyEnvIdx := slices.Index(denyWrapped.Argv, "--env-file")
+	if denyEnvIdx < 0 || denyEnvIdx+1 >= len(denyWrapped.Argv) {
+		t.Fatalf("expected --env-file in argv: %v", denyWrapped.Argv)
+	}
+	denyEnvPath := denyWrapped.Argv[denyEnvIdx+1]
+	if err := denyWrapped.Close(); err != nil {
+		t.Fatalf("denyWrapped.Close: %v", err)
+	}
+	if _, err := os.Stat(denyEnvPath); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("ephemeral env-file was not deleted on denyWrapped.Close(): %v", err)
+	}
+
+	// EgressAllowlist: on Linux enforces --network=none + Unix socket + read-only bridge;
+	// on non-Linux fails closed with an actionable error.
+	allowSpec := ContainerSpec{
+		WorktreeRoot:    ws,
+		Runtime:         RuntimeDocker,
+		Image:           "alpine:3.20",
+		Egress:          EgressPolicy{Mode: EgressAllowlist, AllowedDomains: []string{"api.github.com"}, DenyRawIPs: true, EnforcedByProxy: true},
+		ProxyAddr:       "127.0.0.1:41234",
+		ProxySocketPath: "/tmp/manvi-px-test/p.sock",
+		Env:             []string{"MY_SECRET=do-not-leak-on-argv", "HTTPS_PROXY=http://stale.proxy:9999", "SSH_AUTH_SOCK=/tmp/ssh.sock", "DOCKER_HOST=unix:///var/run/docker.sock"},
+	}
+	wrapped, err := WrapContainerCommand(context.Background(), allowSpec, []string{"sh", "-c", "echo ok"})
+	if runtime.GOOS != "linux" {
+		if err == nil {
+			_ = wrapped.Close()
+			t.Fatalf("expected WrapContainerCommand(EgressAllowlist) to fail closed on %s", runtime.GOOS)
+		}
+		return
+	}
+	if err != nil {
+		t.Fatalf("WrapContainerCommand(allowlist): %v", err)
 	}
 
 	joined := strings.Join(wrapped.Argv, " ")
 	if strings.Contains(joined, "do-not-leak-on-argv") {
 		t.Fatalf("secret leaked onto container CLI argv: %v", wrapped.Argv)
 	}
-	if strings.Contains(joined, "127.0.0.1:41234") || strings.Contains(joined, "host.docker.internal:41234") {
-		t.Fatalf("proxy URL leaked onto container CLI argv: %v", wrapped.Argv)
+	if strings.Contains(joined, "127.0.0.1:41234") || strings.Contains(joined, "host.docker.internal") {
+		t.Fatalf("host proxy URL or host.docker.internal leaked onto container CLI argv: %v", wrapped.Argv)
+	}
+	if !slices.Contains(wrapped.Argv, "--network=none") {
+		t.Fatalf("allowlist container missing --network=none: %v", wrapped.Argv)
+	}
+	if !slices.Contains(wrapped.Argv, "/tmp/manvi-px-test/p.sock:/run/manvi-proxy/p.sock") {
+		t.Fatalf("allowlist container missing proxy socket mount: %v", wrapped.Argv)
+	}
+	if !slices.Contains(wrapped.Argv, fakeBridge+":/run/manvi-proxy/bridge:ro") {
+		t.Fatalf("allowlist container missing read-only bridge mount: %v", wrapped.Argv)
 	}
 
 	idx := slices.Index(wrapped.Argv, "--env-file")
@@ -201,8 +258,8 @@ func TestWrapContainerCommandNoSecretsOnArgvAndCleanup(t *testing.T) {
 	if !strings.Contains(content, "MY_SECRET=do-not-leak-on-argv") {
 		t.Errorf("ephemeral env-file missing MY_SECRET: %q", content)
 	}
-	if !strings.Contains(content, "HTTPS_PROXY=http://host.docker.internal:41234") {
-		t.Errorf("ephemeral env-file missing container proxy URL: %q", content)
+	if strings.Contains(content, "host.docker.internal") || strings.Contains(content, "HTTPS_PROXY=") {
+		t.Errorf("ephemeral env-file must not inject host.docker.internal or stale proxy vars in allowlist mode: %q", content)
 	}
 	if strings.Contains(content, "SSH_AUTH_SOCK") || strings.Contains(content, "DOCKER_HOST") {
 		t.Errorf("ephemeral env-file should have stripped SSH_AUTH_SOCK and DOCKER_HOST: %q", content)
@@ -213,6 +270,215 @@ func TestWrapContainerCommandNoSecretsOnArgvAndCleanup(t *testing.T) {
 	}
 	if _, err := os.Stat(envPath); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("ephemeral env-file was not deleted on wrapped.Close(): %v", err)
+	}
+}
+
+func TestBuildContainerRunArgsAllowlistEnforcementAndFailClosed(t *testing.T) {
+	ws := t.TempDir()
+	baseSpec := ContainerSpec{
+		WorktreeRoot:    ws,
+		Image:           "alpine:3.20",
+		Egress:          EgressPolicy{Mode: EgressAllowlist, AllowedDomains: []string{"api.github.com"}, DenyRawIPs: true, EnforcedByProxy: true},
+		ProxySocketPath: "/tmp/manvi-px-123/p.sock",
+		ProxyBridgePath: "/tmp/manvi-proxy-bridge",
+	}
+
+	// Native Linux Docker and Podman emit --network=none, socket mount, read-only
+	// bridge mount, --entrypoint, wrapped argv, and omit host.docker.internal.
+	for _, kind := range []ContainerRuntimeKind{RuntimeDocker, RuntimePodman} {
+		args, err := buildContainerRunArgsForOS(kind, baseSpec, "/tmp/test.env", []string{"curl", "https://api.github.com"}, "linux")
+		if err != nil {
+			t.Fatalf("buildContainerRunArgsForOS(%s, linux): %v", kind, err)
+		}
+		if !slices.Contains(args, "--network=none") {
+			t.Errorf("%s allowlist missing --network=none: %v", kind, args)
+		}
+		if slices.Contains(args, "--add-host=host.docker.internal:host-gateway") {
+			t.Errorf("%s allowlist must omit --add-host=host.docker.internal:host-gateway: %v", kind, args)
+		}
+		if !slices.Contains(args, "/tmp/manvi-px-123/p.sock:/run/manvi-proxy/p.sock") {
+			t.Errorf("%s allowlist missing socket mount: %v", kind, args)
+		}
+		if !slices.Contains(args, "/tmp/manvi-proxy-bridge:/run/manvi-proxy/bridge:ro") {
+			t.Errorf("%s allowlist missing read-only bridge mount: %v", kind, args)
+		}
+		epIdx := slices.Index(args, "--entrypoint")
+		if epIdx < 0 || epIdx+1 >= len(args) || args[epIdx+1] != "/run/manvi-proxy/bridge" {
+			t.Errorf("%s allowlist missing --entrypoint /run/manvi-proxy/bridge: %v", kind, args)
+		}
+		imgIdx := slices.Index(args, "alpine:3.20")
+		wantTail := []string{"alpine:3.20", "/run/manvi-proxy/p.sock", "--", "curl", "https://api.github.com"}
+		if imgIdx < 0 || !slices.Equal(args[imgIdx:], wantTail) {
+			t.Errorf("%s allowlist tail = %v, want %v", kind, args[max(0, imgIdx):], wantTail)
+		}
+		if !slices.Contains(args, "--cap-drop=ALL") || !slices.Contains(args, "--security-opt=no-new-privileges:true") {
+			t.Errorf("%s allowlist missing privilege-drop invariants: %v", kind, args)
+		}
+	}
+
+	// Fail closed on non-Linux hosts and VM-backed runtimes.
+	failCases := []struct {
+		name string
+		kind ContainerRuntimeKind
+		goos string
+		spec ContainerSpec
+		want string
+	}{
+		{
+			name: "darwin docker",
+			kind: RuntimeDocker,
+			goos: "darwin",
+			spec: baseSpec,
+			want: "--posture contained --egress allowlist",
+		},
+		{
+			name: "darwin apple_container",
+			kind: RuntimeAppleContainer,
+			goos: "darwin",
+			spec: baseSpec,
+			want: "--egress deny_all",
+		},
+		{
+			name: "windows docker",
+			kind: RuntimeDocker,
+			goos: "windows",
+			spec: baseSpec,
+			want: "--egress open",
+		},
+		{
+			name: "linux apple_container",
+			kind: RuntimeAppleContainer,
+			goos: "linux",
+			spec: baseSpec,
+			want: "only supported on native Linux docker/podman",
+		},
+		{
+			name: "linux colima",
+			kind: RuntimeColima,
+			goos: "linux",
+			spec: baseSpec,
+			want: "only supported on native Linux docker/podman",
+		},
+		{
+			name: "linux orbstack",
+			kind: RuntimeOrbstack,
+			goos: "linux",
+			spec: baseSpec,
+			want: "only supported on native Linux docker/podman",
+		},
+		{
+			name: "linux rancher",
+			kind: RuntimeRancher,
+			goos: "linux",
+			spec: baseSpec,
+			want: "only supported on native Linux docker/podman",
+		},
+		{
+			name: "empty proxy socket path",
+			kind: RuntimeDocker,
+			goos: "linux",
+			spec: func() ContainerSpec {
+				s := baseSpec
+				s.ProxySocketPath = ""
+				return s
+			}(),
+			want: "ProxySocketPath",
+		},
+		{
+			name: "relative proxy socket path",
+			kind: RuntimeDocker,
+			goos: "linux",
+			spec: func() ContainerSpec {
+				s := baseSpec
+				s.ProxySocketPath = "relative/p.sock"
+				return s
+			}(),
+			want: "ProxySocketPath",
+		},
+		{
+			name: "relative proxy bridge path",
+			kind: RuntimeDocker,
+			goos: "linux",
+			spec: func() ContainerSpec {
+				s := baseSpec
+				s.ProxyBridgePath = "relative/bridge"
+				return s
+			}(),
+			want: "ProxyBridgePath",
+		},
+	}
+	for _, tc := range failCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := buildContainerRunArgsForOS(tc.kind, tc.spec, "", []string{"true"}, tc.goos); err == nil {
+				t.Fatalf("expected fail-closed error for %s, got nil", tc.name)
+			} else if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error for %s = %q, want substring %q", tc.name, err.Error(), tc.want)
+			}
+		})
+	}
+}
+
+func TestBuildStaticLinuxProxyBridgeCrossArch(t *testing.T) {
+	for _, arch := range []string{"amd64", "arm64"} {
+		t.Run(arch, func(t *testing.T) {
+			binPath, err := buildStaticLinuxProxyBridge(context.Background(), arch)
+			if err != nil {
+				t.Fatalf("buildStaticLinuxProxyBridge(%s): %v", arch, err)
+			}
+			info, err := os.Stat(binPath)
+			if err != nil {
+				t.Fatalf("stat %s: %v", binPath, err)
+			}
+			if !info.Mode().IsRegular() || info.Size() == 0 {
+				t.Fatalf("unexpected bridge binary stat: mode=%v size=%d", info.Mode(), info.Size())
+			}
+			if runtime.GOOS != "windows" && info.Mode().Perm()&0o111 != 0o111 {
+				t.Errorf("bridge binary mode = %o, want world-executable (0755) for non-root containers", info.Mode().Perm())
+			}
+			f, err := os.Open(binPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = f.Close() }()
+			magic := make([]byte, 4)
+			if _, err := f.Read(magic); err != nil {
+				t.Fatal(err)
+			}
+			if string(magic) != "\x7fELF" {
+				t.Errorf("bridge binary magic = %x, want ELF header 7f454c46", magic)
+			}
+		})
+	}
+}
+
+func TestEgressProxySocketPermissionsForContainerMount(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix socket permissions are POSIX-only")
+	}
+	proxy, err := StartEgressProxy(context.Background(), EgressPolicy{
+		Mode:           EgressAllowlist,
+		AllowedDomains: []string{"api.github.com"},
+		DenyRawIPs:     true,
+	})
+	if err != nil {
+		t.Fatalf("StartEgressProxy: %v", err)
+	}
+	defer func() { _ = proxy.Close() }()
+
+	sockPath := proxy.UnixSocketPath()
+	dirInfo, err := os.Stat(filepath.Dir(sockPath))
+	if err != nil {
+		t.Fatalf("stat socket dir: %v", err)
+	}
+	if dirInfo.Mode().Perm() != 0o700 {
+		t.Errorf("socket parent dir mode = %o, want 0700", dirInfo.Mode().Perm())
+	}
+	sockInfo, err := os.Stat(sockPath)
+	if err != nil {
+		t.Fatalf("stat socket: %v", err)
+	}
+	if sockInfo.Mode().Perm() != 0o666 {
+		t.Errorf("socket file mode = %o, want 0666", sockInfo.Mode().Perm())
 	}
 }
 
@@ -512,5 +778,23 @@ func TestContainerImageMustBeExplicitAndPinnedOrLocal(t *testing.T) {
 	_ = w.Close()
 	if len(inspected) != 0 {
 		t.Fatalf("a digest-pinned image was probed locally: %v", inspected)
+	}
+}
+
+// The container runtime's -v source is a POSIX path on every host the bridge
+// supports, so the socket path is checked with POSIX rules, never the build
+// host's filepath rules (on Windows, filepath would call "/tmp/x" relative).
+func TestValidatePOSIXSocketPathUsesPOSIXRules(t *testing.T) {
+	got, err := validatePOSIXSocketPath("  /tmp/manvi-px-1/../manvi-px-2/p.sock ")
+	if err != nil {
+		t.Fatalf("absolute POSIX path refused: %v", err)
+	}
+	if got != "/tmp/manvi-px-2/p.sock" {
+		t.Fatalf("cleaned path = %q, want /tmp/manvi-px-2/p.sock", got)
+	}
+	for _, bad := range []string{"", "   ", "relative/p.sock", "/tmp/p\x00.sock", `C:\tmp\p.sock`} {
+		if _, err := validatePOSIXSocketPath(bad); err == nil {
+			t.Errorf("validatePOSIXSocketPath(%q) accepted a path that is not an absolute POSIX path", bad)
+		}
 	}
 }

@@ -63,6 +63,11 @@ type Config struct {
 	// already flowing. A flex request can sit in Bedrock's queue for longer
 	// than the default before its first header.
 	HeaderTimeout time.Duration
+	// Resolver resolves AWS credentials (AWS_BEARER_TOKEN_BEDROCK,
+	// AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN) when
+	// explicit Config overrides are not provided. When nil, New uses a
+	// default credentials.NewResolver().
+	Resolver *credentials.Resolver
 }
 
 // catalogue lists well-known Bedrock model IDs with their capabilities.
@@ -322,6 +327,7 @@ type Adapter struct {
 	region   string
 	endpoint string
 	resolve  func() (credentials.Secret, error)
+	resolver *credentials.Resolver
 	cfg      Config
 	client   *transport.Client
 	now      func() time.Time
@@ -362,10 +368,15 @@ func New(cfg Config, resolve func() (credentials.Secret, error)) *Adapter {
 	if cfg.HTTPClient != nil {
 		client.HTTP = cfg.HTTPClient
 	}
+	resolver := cfg.Resolver
+	if resolver == nil {
+		resolver = credentials.NewResolver()
+	}
 	a := &Adapter{
 		region:   region,
 		endpoint: endpoint,
 		resolve:  resolve,
+		resolver: resolver,
 		cfg:      cfg,
 		client:   client,
 		now:      now,
@@ -479,8 +490,13 @@ func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, erro
 }
 
 func (a *Adapter) authorizeRequest(req *http.Request, payload []byte) error {
-	// 1. Bearer token auth (Bedrock API Keys via AWS_BEARER_TOKEN_BEDROCK or resolved secret).
-	if a.resolve != nil {
+	accessKey := strings.TrimSpace(a.cfg.AccessKeyID)
+	secretKey := strings.TrimSpace(a.cfg.SecretAccessKey)
+	sessionToken := strings.TrimSpace(a.cfg.SessionToken)
+	hasExplicitSigV4 := accessKey != "" || secretKey != ""
+
+	// 1. Explicit bearer token resolver func (unless explicit SigV4 config overrides are set).
+	if !hasExplicitSigV4 && a.resolve != nil {
 		secret, err := a.resolve()
 		if err != nil {
 			return err
@@ -494,23 +510,57 @@ func (a *Adapter) authorizeRequest(req *http.Request, payload []byte) error {
 			return nil
 		}
 	}
-	if bearer := strings.TrimSpace(os.Getenv("AWS_BEARER_TOKEN_BEDROCK")); bearer != "" {
-		req.Header.Set("Authorization", "Bearer "+bearer)
-		return nil
+
+	// 2. Resolve multi-secret credential bundle through credentials.Resolver.
+	var bundle credentials.Bundle
+	needBundle := !hasExplicitSigV4 || accessKey == "" || secretKey == "" || sessionToken == ""
+	if needBundle {
+		var err error
+		bundle, err = a.resolver.ResolveBundle(Name)
+		if err != nil {
+			return err
+		}
 	}
 
-	// 2. AWS SigV4 credentials (Config overrides or environment).
-	accessKey := strings.TrimSpace(a.cfg.AccessKeyID)
+	// Bearer token from Resolver (e.g. AWS_BEARER_TOKEN_BEDROCK, SetVar/SetBundle, or MANVI_CREDENTIAL_FD).
+	if !hasExplicitSigV4 {
+		if bearerSec, ok := bundle.Get("AWS_BEARER_TOKEN_BEDROCK"); ok {
+			token, err := bearerSec.Reveal()
+			if err != nil {
+				return err
+			}
+			req.Header.Set("Authorization", "Bearer "+token)
+			return nil
+		}
+	}
+
+	// 3. AWS SigV4 credentials (explicit Config overrides take precedence over Resolver).
 	if accessKey == "" {
-		accessKey = strings.TrimSpace(os.Getenv("AWS_ACCESS_KEY_ID"))
+		if akSec, ok := bundle.Get("AWS_ACCESS_KEY_ID"); ok {
+			v, err := akSec.Reveal()
+			if err != nil {
+				return err
+			}
+			accessKey = v
+		}
 	}
-	secretKey := strings.TrimSpace(a.cfg.SecretAccessKey)
 	if secretKey == "" {
-		secretKey = strings.TrimSpace(os.Getenv("AWS_SECRET_ACCESS_KEY"))
+		if skSec, ok := bundle.Get("AWS_SECRET_ACCESS_KEY"); ok {
+			v, err := skSec.Reveal()
+			if err != nil {
+				return err
+			}
+			secretKey = v
+		}
 	}
-	sessionToken := strings.TrimSpace(a.cfg.SessionToken)
 	if sessionToken == "" {
-		sessionToken = strings.TrimSpace(os.Getenv("AWS_SESSION_TOKEN"))
+		if stSec, ok := bundle.Get("AWS_SESSION_TOKEN"); ok {
+			v, err := stSec.Reveal()
+			if err != nil {
+				return err
+			}
+			sessionToken = v
+		}
 	}
 
 	if accessKey == "" || secretKey == "" {

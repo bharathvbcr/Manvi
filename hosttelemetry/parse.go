@@ -21,9 +21,10 @@ func ParseProcLoadavg(content string) (float64, bool) {
 }
 
 // ParseProcMeminfo parses Linux /proc/meminfo into physical memory bytes
-// (MemTotal), available memory in MiB (MemAvailable), and swap used bytes
-// (SwapTotal - SwapFree). Missing fields are returned as nil, never zero.
-func ParseProcMeminfo(content string) (physBytes *uint64, memAvailMiB *float64, swapUsedBytes *uint64) {
+// (MemTotal), available memory in MiB (MemAvailable), swap used bytes
+// (SwapTotal - SwapFree), and total swap bytes (SwapTotal). Missing fields are
+// returned as nil, never zero.
+func ParseProcMeminfo(content string) (physBytes *uint64, memAvailMiB *float64, swapUsedBytes *uint64, swapTotalBytes *uint64) {
 	var (
 		hasMemTotal  bool
 		memTotalKB   float64
@@ -69,6 +70,10 @@ func ParseProcMeminfo(content string) (physBytes *uint64, memAvailMiB *float64, 
 	if hasMemAvail {
 		memAvailMiB = Float64Ptr(memAvailKB / 1024.0)
 	}
+	if hasSwapTotal {
+		b := uint64(swapTotalKB * 1024.0)
+		swapTotalBytes = &b
+	}
 	if hasSwapTotal && hasSwapFree {
 		usedKB := swapTotalKB - swapFreeKB
 		if usedKB < 0 {
@@ -77,7 +82,7 @@ func ParseProcMeminfo(content string) (physBytes *uint64, memAvailMiB *float64, 
 		b := uint64(usedKB * 1024.0)
 		swapUsedBytes = &b
 	}
-	return physBytes, memAvailMiB, swapUsedBytes
+	return physBytes, memAvailMiB, swapUsedBytes, swapTotalBytes
 }
 
 // ParseDarwinLoadavg parses the raw bytes returned by sysctl vm.loadavg
