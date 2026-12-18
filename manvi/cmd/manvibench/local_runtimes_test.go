@@ -4,11 +4,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -542,5 +546,336 @@ func TestCheckLocalResidencyErrorsAndRuntimes(t *testing.T) {
 	// Unsupported --runtime flag must fail.
 	if _, err := normalizeLocalRuntime("bogus-runtime"); err == nil {
 		t.Fatal("expected error for unsupported --runtime")
+	}
+}
+
+func TestManviCLILocalDiscoveryResidencyAttestationAndForwarding(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script mock manvi-cli test requires POSIX /bin/sh")
+	}
+	benchRoot := repoBenchRoot(t)
+	vllmSrv := newMockOpenAIServer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"qwen2.5-coder:7b","max_model_len":32768}]}`))
+		case "/version":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"version":"0.8.2"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	defer vllmSrv.Close()
+
+	tmp := t.TempDir()
+	resultsDir := filepath.Join(tmp, "results")
+	envCapture := filepath.Join(tmp, "captured_env.txt")
+	leaseCapture := filepath.Join(tmp, "lease_seen.txt")
+	fakeManvi := filepath.Join(tmp, "fake-manvi")
+	script := `#!/bin/sh
+set -eu
+if [ "${1:-}" = "--version" ]; then
+  echo "manvi 0.9.0-test"
+  exit 0
+fi
+env | sort > "` + envCapture + `"
+if ls "` + resultsDir + `"/runner-*.lease.json >/dev/null 2>&1; then
+  echo "LEASE_PRESENT" > "` + leaseCapture + `"
+else
+  echo "LEASE_MISSING" > "` + leaseCapture + `"
+fi
+echo '{"type":"turn.end","steps":1,"tool_calls":0,"input_tokens":10,"output_tokens":5,"model":"qwen2.5-coder:7b"}'
+`
+	if err := os.WriteFile(fakeManvi, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake manvi: %v", err)
+	}
+
+	var outBuf, notesBuf bytes.Buffer
+	res, err := Run(context.Background(), RunnerConfig{
+		BenchRoot:                  benchRoot,
+		ResultsDir:                 resultsDir,
+		WorkDir:                    filepath.Join(tmp, "work"),
+		Provider:                   local.Name,
+		Model:                      "qwen2.5-coder:7b",
+		ConfigName:                 "manvi-cli",
+		Tag:                        "manvi-cli-local",
+		Harnesses:                  []string{"manvi-cli"},
+		HarnessBinaries:            map[string]string{"manvi-cli": fakeManvi},
+		Tasks:                      []string{"binsearch"},
+		Repeat:                     1,
+		MaxSteps:                   2,
+		Timeout:                    time.Minute,
+		AllowUncontained:           true,
+		ForwardProviderCredentials: true,
+		LocalEndpoints: []local.Endpoint{
+			{BaseURL: vllmSrv.URL + "/v1", Convention: "vLLM"},
+		},
+		Out:   &outBuf,
+		Notes: &notesBuf,
+	})
+	if err != nil {
+		t.Fatalf("Run(--provider local --harnesses manvi-cli) failed: %v\nnotes:\n%s", err, notesBuf.String())
+	}
+
+	// Verify MANVI_LLM_LOCAL_BASE_URL was forwarded to manvi-cli from auto-discovery.
+	envRaw, err := os.ReadFile(envCapture)
+	if err != nil {
+		t.Fatalf("read captured env: %v", err)
+	}
+	wantEnv := "MANVI_LLM_LOCAL_BASE_URL=" + vllmSrv.URL + "/v1"
+	if !strings.Contains(string(envRaw), wantEnv) {
+		t.Errorf("manvi-cli child env missing %q:\n%s", wantEnv, string(envRaw))
+	}
+
+	// Verify runner lease was acquired before episode execution and released after.
+	leaseRaw, err := os.ReadFile(leaseCapture)
+	if err != nil {
+		t.Fatalf("read lease capture: %v", err)
+	}
+	if strings.TrimSpace(string(leaseRaw)) != "LEASE_PRESENT" {
+		t.Errorf("runner lease state during episode = %q, want LEASE_PRESENT", strings.TrimSpace(string(leaseRaw)))
+	}
+	if matches, _ := filepath.Glob(filepath.Join(resultsDir, "runner-*.lease.json")); len(matches) != 0 {
+		t.Errorf("runner lease not released after Run: %v", matches)
+	}
+
+	// Verify episode and summary protocol stamps are non-null and accurate.
+	hDir := res.HarnessDirs["manvi-cli"]
+	epRaw, err := os.ReadFile(filepath.Join(hDir, "binsearch.rep0.json"))
+	if err != nil {
+		t.Fatalf("read episode: %v", err)
+	}
+	var ep EpisodePayload
+	if err := json.Unmarshal(epRaw, &ep); err != nil {
+		t.Fatalf("unmarshal episode: %v", err)
+	}
+	wantBaseURL := vllmSrv.URL + "/v1"
+	for label, proto := range map[string]map[string]any{
+		"episode": ep.Protocol,
+		"summary": res.Summary["protocol"].(map[string]any),
+	} {
+		if got := proto["local_runtime"]; got != string(local.RuntimeVLLM) {
+			t.Errorf("%s protocol.local_runtime = %v, want %q", label, got, local.RuntimeVLLM)
+		}
+		if got := proto["local_base_url"]; got != wantBaseURL {
+			t.Errorf("%s protocol.local_base_url = %v, want %q", label, got, wantBaseURL)
+		}
+		if got := proto["local_base_url_class"]; got != baseURLClassLoopback {
+			t.Errorf("%s protocol.local_base_url_class = %v, want %q", label, got, baseURLClassLoopback)
+		}
+		if got := proto["local_server_version"]; got != "0.8.2" {
+			t.Errorf("%s protocol.local_server_version = %v, want %q", label, got, "0.8.2")
+		}
+	}
+}
+
+func TestExternalHarnessLocalResidencyLeaseAndVersionAttestation(t *testing.T) {
+	benchRoot := repoBenchRoot(t)
+
+	// 1. Contended GPU: Ollama has another model resident -> aider refused before episodes start.
+	contendedOllama := newMockOpenAIServer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			_, _ = w.Write([]byte(`{"data":[{"id":"target-model"}]}`))
+		case "/api/version":
+			_, _ = w.Write([]byte(`{"version":"0.6.5"}`))
+		case "/api/ps":
+			_, _ = w.Write([]byte(`{"models":[{"name":"other-resident-model"}]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	defer contendedOllama.Close()
+
+	{
+		var ran []string
+		tmp := t.TempDir()
+		_, err := Run(context.Background(), RunnerConfig{
+			BenchRoot:        benchRoot,
+			ResultsDir:       filepath.Join(tmp, "results"),
+			WorkDir:          filepath.Join(tmp, "work"),
+			Provider:         local.Name,
+			Model:            "target-model",
+			BaseURL:          contendedOllama.URL + "/v1",
+			Harnesses:        []string{"aider"},
+			DriverOverrides:  map[string]HarnessDriver{"aider": &recordingMockDriver{name: "aider", available: true, mu: &sync.Mutex{}, log: &ran}},
+			Tasks:            []string{"binsearch"},
+			Repeat:           1,
+			Timeout:          time.Minute,
+			AllowUncontained: true,
+			Out:              &bytes.Buffer{},
+			Notes:            &bytes.Buffer{},
+		})
+		if err == nil || !strings.Contains(err.Error(), "--share-gpu") || !strings.Contains(err.Error(), "other-resident-model") {
+			t.Fatalf("contended GPU with aider: err = %v, want refusal naming --share-gpu and other-resident-model", err)
+		}
+		if len(ran) != 0 {
+			t.Fatalf("aider ran despite contended GPU: %v", ran)
+		}
+	}
+
+	// 2. Conflicting runner lease held by another live PID -> pi refused before episodes start.
+	healthyOllama := newMockOpenAIServer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			_, _ = w.Write([]byte(`{"data":[{"id":"target-model"}]}`))
+		case "/api/version":
+			_, _ = w.Write([]byte(`{"version":"0.6.5"}`))
+		case "/api/ps":
+			_, _ = w.Write([]byte(`{"models":[]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	defer healthyOllama.Close()
+
+	{
+		var ran []string
+		tmp := t.TempDir()
+		resultsDir := filepath.Join(tmp, "results")
+		if err := os.MkdirAll(resultsDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		otherPID := os.Getppid()
+		if otherPID <= 0 || otherPID == os.Getpid() {
+			t.Skip("cannot obtain distinct live parent PID for conflicting lease test")
+		}
+		leasePath := filepath.Join(resultsDir, fmt.Sprintf("runner-%d.lease.json", otherPID))
+		if err := WriteJSONAtomic(leasePath, RunnerLease{
+			PID:     otherPID,
+			Model:   "conflicting-model",
+			Runner:  "manvibench",
+			Started: time.Now().UTC().Format(time.RFC3339),
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err := Run(context.Background(), RunnerConfig{
+			BenchRoot:        benchRoot,
+			ResultsDir:       resultsDir,
+			WorkDir:          filepath.Join(tmp, "work"),
+			Provider:         local.Name,
+			Model:            "target-model",
+			BaseURL:          healthyOllama.URL + "/v1",
+			Harnesses:        []string{"pi"},
+			DriverOverrides:  map[string]HarnessDriver{"pi": &recordingMockDriver{name: "pi", available: true, mu: &sync.Mutex{}, log: &ran}},
+			Tasks:            []string{"binsearch"},
+			Repeat:           1,
+			Timeout:          time.Minute,
+			AllowUncontained: true,
+			Out:              &bytes.Buffer{},
+			Notes:            &bytes.Buffer{},
+		})
+		if err == nil || !strings.Contains(err.Error(), "conflicting-model") {
+			t.Fatalf("conflicting lease with pi: err = %v, want refusal naming conflicting-model", err)
+		}
+		if len(ran) != 0 {
+			t.Fatalf("pi ran despite conflicting lease: %v", ran)
+		}
+	}
+
+	// 3. Unversioned local server (LM Studio) -> aider refused without --local-server-version or --allow-unversioned-server.
+	lmsSrv := newMockOpenAIServer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			_, _ = w.Write([]byte(`{"data":[{"id":"lmstudio-model"}]}`))
+		case "/api/v1/models":
+			_, _ = w.Write([]byte(`{"models":[{"key":"lmstudio-model","state":"loaded"}]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	defer lmsSrv.Close()
+
+	{
+		var ran []string
+		tmp := t.TempDir()
+		_, err := Run(context.Background(), RunnerConfig{
+			BenchRoot:        benchRoot,
+			ResultsDir:       filepath.Join(tmp, "results"),
+			WorkDir:          filepath.Join(tmp, "work"),
+			Provider:         local.Name,
+			Model:            "lmstudio-model",
+			BaseURL:          lmsSrv.URL + "/v1",
+			Harnesses:        []string{"aider"},
+			DriverOverrides:  map[string]HarnessDriver{"aider": &recordingMockDriver{name: "aider", available: true, mu: &sync.Mutex{}, log: &ran}},
+			Tasks:            []string{"binsearch"},
+			Repeat:           1,
+			Timeout:          time.Minute,
+			AllowUncontained: true,
+			Out:              &bytes.Buffer{},
+			Notes:            &bytes.Buffer{},
+		})
+		if !errors.Is(err, errLocalServerVersionRequired) {
+			t.Fatalf("unversioned LM Studio with aider: err = %v, want errLocalServerVersionRequired", err)
+		}
+		if len(ran) != 0 {
+			t.Fatalf("aider ran despite missing server version attestation: %v", ran)
+		}
+	}
+
+	// 4. Non-loopback base URL -> pi refused before contacting remote host.
+	{
+		var ran []string
+		tmp := t.TempDir()
+		_, err := Run(context.Background(), RunnerConfig{
+			BenchRoot:        benchRoot,
+			ResultsDir:       filepath.Join(tmp, "results"),
+			WorkDir:          filepath.Join(tmp, "work"),
+			Provider:         local.Name,
+			Model:            "target-model",
+			BaseURL:          "http://203.0.113.7:8000/v1",
+			Harnesses:        []string{"pi"},
+			DriverOverrides:  map[string]HarnessDriver{"pi": &recordingMockDriver{name: "pi", available: true, mu: &sync.Mutex{}, log: &ran}},
+			Tasks:            []string{"binsearch"},
+			Repeat:           1,
+			Timeout:          time.Minute,
+			AllowUncontained: true,
+			Out:              &bytes.Buffer{},
+			Notes:            &bytes.Buffer{},
+		})
+		if !errors.Is(err, errRemoteBaseURLRefused) {
+			t.Fatalf("remote base URL with pi: err = %v, want errRemoteBaseURLRefused", err)
+		}
+		if len(ran) != 0 {
+			t.Fatalf("pi ran despite non-loopback local base URL: %v", ran)
+		}
+	}
+
+	// 5. Attested LM Studio with pi succeeds and stamps all four local_* protocol fields.
+	{
+		var ran []string
+		tmp := t.TempDir()
+		res, err := Run(context.Background(), RunnerConfig{
+			BenchRoot:          benchRoot,
+			ResultsDir:         filepath.Join(tmp, "results"),
+			WorkDir:            filepath.Join(tmp, "work"),
+			Provider:           local.Name,
+			Model:              "lmstudio-model",
+			BaseURL:            lmsSrv.URL + "/v1",
+			LocalServerVersion: "0.4.2",
+			Harnesses:          []string{"pi"},
+			DriverOverrides:    map[string]HarnessDriver{"pi": &recordingMockDriver{name: "pi", available: true, mu: &sync.Mutex{}, log: &ran}},
+			Tasks:              []string{"binsearch"},
+			Repeat:             1,
+			Timeout:            time.Minute,
+			AllowUncontained:   true,
+			Out:                &bytes.Buffer{},
+			Notes:              &bytes.Buffer{},
+		})
+		if err != nil {
+			t.Fatalf("attested LM Studio with pi failed: %v", err)
+		}
+		if len(ran) != 1 {
+			t.Fatalf("expected 1 episode run, got %v", ran)
+		}
+		proto, _ := res.Summary["protocol"].(map[string]any)
+		if proto["local_runtime"] != string(local.RuntimeLMStudio) ||
+			proto["local_base_url"] != lmsSrv.URL+"/v1" ||
+			proto["local_base_url_class"] != baseURLClassLoopback ||
+			proto["local_server_version"] != "0.4.2" {
+			t.Fatalf("unexpected local protocol stamps for pi: %v", proto)
+		}
 	}
 }

@@ -251,7 +251,7 @@ from mh.runtime import (CellError, extension_guard, extension_reps,
 from run import seed_for_repeat
 
 ENV = {"node": "testhost", "gpu": None, "platform": "test/arm64",
-       "ollama_version": None}
+       "ollama_version": "0.6.1"}
 PROTO_A = protocol_block(max_steps=0, max_wall=1800, share_gpu=False,
                          num_ctx=32768, num_predict=4096, temperature=0.6,
                          think=True, env=ENV)
@@ -746,7 +746,8 @@ with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "run.py")) as
 _stamped = set(re.findall(r'protocol\["(\w+)"\]\s*=', _run_src))
 for _stamp_model in ("qwen3.8:27b", "gemini-2.5-pro"):
     _stamped |= set(protocol_block(1, 1, False, 1, 1, 0.0, False,
-                                   env=serving_env(model=_stamp_model)))
+                                   env=serving_env(model=_stamp_model),
+                                   validate=False))
 check("the stamp scan found the keys run.py writes",
       {"max_steps", "shell_env", "env_node", "env_client_node"} <= _stamped,
       str(sorted(_stamped)))
