@@ -50,6 +50,7 @@ type EpisodeRow struct {
 	ToolCallTelemetry   ToolCallTelemetry `json:"tool_call_telemetry"`
 	DevMapMode          string            `json:"devmap_mode,omitempty"`
 	DevMapInvocations   int               `json:"devmap_invocations"`
+	StarvedServing      bool              `json:"starved_serving"`
 	Errors              []string          `json:"errors,omitempty"`
 	Manvi               ManviTelemetry    `json:"manvi"`
 }
@@ -77,6 +78,7 @@ func (r EpisodeRow) MarshalJSON() ([]byte, error) {
 		ToolCallTelemetry ToolCallTelemetry `json:"tool_call_telemetry"`
 		DevMapMode        string            `json:"devmap_mode,omitempty"`
 		DevMapInvocations int               `json:"devmap_invocations"`
+		StarvedServing    bool              `json:"starved_serving"`
 		Errors            []string          `json:"errors,omitempty"`
 		Manvi             ManviTelemetry    `json:"manvi"`
 	}
@@ -93,6 +95,7 @@ func (r EpisodeRow) MarshalJSON() ([]byte, error) {
 		ToolCallTelemetry: r.ToolCallTelemetry,
 		DevMapMode:        r.DevMapMode,
 		DevMapInvocations: r.DevMapInvocations,
+		StarvedServing:    r.StarvedServing,
 		Errors:            r.Errors,
 		Manvi:             r.Manvi,
 	}
@@ -145,6 +148,7 @@ func (r *EpisodeRow) UnmarshalJSON(data []byte) error {
 		ToolCallTelemetry ToolCallTelemetry `json:"tool_call_telemetry"`
 		DevMapMode        string            `json:"devmap_mode,omitempty"`
 		DevMapInvocations int               `json:"devmap_invocations"`
+		StarvedServing    bool              `json:"starved_serving"`
 		Errors            []string          `json:"errors,omitempty"`
 		Manvi             ManviTelemetry    `json:"manvi"`
 	}
@@ -171,6 +175,7 @@ func (r *EpisodeRow) UnmarshalJSON(data []byte) error {
 		ToolCallTelemetry:   w.ToolCallTelemetry,
 		DevMapMode:          w.DevMapMode,
 		DevMapInvocations:   w.DevMapInvocations,
+		StarvedServing:      w.StarvedServing,
 		Errors:              w.Errors,
 		Manvi:               w.Manvi,
 	}
@@ -233,6 +238,7 @@ type HarnessSummaryStats struct {
 	UnavailableReason string                      `json:"unavailable_reason,omitempty"`
 	N                 int                         `json:"n"`
 	NUsable           int                         `json:"n_usable"`
+	NStarved          int                         `json:"n_starved"`
 	NRepeats          int                         `json:"n_repeats"`
 	Passed            int                         `json:"passed"`
 	PassRate          float64                     `json:"pass_rate"`
@@ -924,10 +930,18 @@ func meanTaskMinOfN(perTask map[string]TaskHarnessStats) float64 {
 }
 
 // ComputeHarnessStats builds HarnessSummaryStats for one harness from its
-// episode rows.
+// episode rows. PassRate and PassRateCI share the same usableRows denominator
+// (excluding serving-starved episodes), and NStarved records the excluded count.
 func ComputeHarnessStats(harness, binary string, rows []map[string]any) HarnessSummaryStats {
 	perTask := computePerTaskStats(rows)
+	usable := usableRows(rows)
+	nStarved := len(rows) - len(usable)
 	passed := 0
+	for _, r := range usable {
+		if b, _ := r["passed"].(bool); b {
+			passed++
+		}
+	}
 	wallTotal := 0.0
 	toolErrors := 0
 	toolErrorsMissing := false
@@ -937,9 +951,6 @@ func ComputeHarnessStats(harness, binary string, rows []map[string]any) HarnessS
 	costUSDMissing := false
 	walls := make([]float64, 0, len(rows))
 	for _, r := range rows {
-		if b, _ := r["passed"].(bool); b {
-			passed++
-		}
 		w := asFloat(r["wall_s"])
 		wallTotal += w
 		walls = append(walls, w)
@@ -957,8 +968,8 @@ func ComputeHarnessStats(harness, binary string, rows []map[string]any) HarnessS
 		}
 	}
 	passRate := 0.0
-	if len(rows) > 0 {
-		passRate = round1(100.0 * float64(passed) / float64(len(rows)))
+	if len(usable) > 0 {
+		passRate = round1(100.0 * float64(passed) / float64(len(usable)))
 	}
 	passCI := computePassRateCI(rows)
 	promptCI := computeMetricCI(rows, "prompt_tokens")
@@ -968,7 +979,8 @@ func ComputeHarnessStats(harness, binary string, rows []map[string]any) HarnessS
 		Available:         true,
 		Binary:            binary,
 		N:                 len(rows),
-		NUsable:           passCI.NUsable,
+		NUsable:           len(usable),
+		NStarved:          nStarved,
 		NRepeats:          passCI.NRepeats,
 		Passed:            passed,
 		PassRate:          passRate,
@@ -1032,8 +1044,8 @@ func RenderHeadToHeadMarkdown(report HeadToHeadReport) string {
 	fmt.Fprintf(&b, "- **Active harnesses**: %s\n\n", strings.Join(report.ActiveHarnesses, ", "))
 
 	b.WriteString("## Harness Summary\n\n")
-	b.WriteString("| Harness | Status | Passed | Pass Rate | 95% Bootstrap CI | Min-of-N (s) | Wall Min / Med / Max (s) | IQR (s) | Tool Errors | Cost ($) |\n")
-	b.WriteString("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n")
+	b.WriteString("| Harness | Status | Passed | Starved | Pass Rate | 95% Bootstrap CI | Min-of-N (s) | Wall Min / Med / Max (s) | IQR (s) | Tool Errors | Cost ($) |\n")
+	b.WriteString("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n")
 	hasDegenerate := false
 	for _, h := range report.Harnesses {
 		if !h.Available {
@@ -1044,6 +1056,10 @@ func RenderHeadToHeadMarkdown(report HeadToHeadReport) string {
 		if h.PassRateCI != nil && h.PassRateCI.Degenerate != "" {
 			hasDegenerate = true
 		}
+		denom := h.NUsable
+		if denom == 0 && h.NStarved == 0 {
+			denom = h.N
+		}
 		toolErrCell := strconv.Itoa(h.ToolErrors)
 		if h.ToolErrorsMissing {
 			toolErrCell = "n/a"
@@ -1052,8 +1068,8 @@ func RenderHeadToHeadMarkdown(report HeadToHeadReport) string {
 		if h.CostUSDMissing {
 			costCell = "n/a"
 		}
-		fmt.Fprintf(&b, "| %s | ok | %d/%d | %.1f%% | %s | %.2f | %.2f / %.2f / %.2f | %.2f | %s | %s |\n",
-			h.Harness, h.Passed, h.N, h.PassRate, formatPctCI(h.PassRateCI), h.MinOfNWallS,
+		fmt.Fprintf(&b, "| %s | ok | %d/%d | %d | %.1f%% | %s | %.2f | %.2f / %.2f / %.2f | %.2f | %s | %s |\n",
+			h.Harness, h.Passed, denom, h.NStarved, h.PassRate, formatPctCI(h.PassRateCI), h.MinOfNWallS,
 			h.WallSpread.Min, h.WallSpread.Median, h.WallSpread.Max, h.WallSpread.IQR,
 			toolErrCell, costCell)
 	}

@@ -1517,6 +1517,7 @@ def evaluate_regression_gate(
     max_malformed_rate_increase=None,
     max_fallback_rate_increase=None,
     max_repair_rate_increase=None,
+    max_starved_fraction=None,
 ):
     """Evaluate a compare.py report against a baseline report, failing closed.
 
@@ -1548,9 +1549,22 @@ def evaluate_regression_gate(
       - any current cell is missing from the baseline (or no cells were scored),
       - any gated cell has a non-finite current or baseline estimate,
       - any enabled metric is missing from the baseline or unmeasurable in current,
-      - any gated cell regresses beyond `max_drop` or any enabled metric threshold, or
-      - any gated cell exceeds a configured tool-call decoding rate threshold.
+      - any gated cell regresses beyond `max_drop` or any enabled metric threshold,
+      - any gated cell exceeds a configured tool-call decoding rate threshold, or
+      - any cell exceeds `max_starved_fraction` when configured (shrinking the
+        scoring denominator beyond the allowed starvation budget).
     """
+    max_starved_frac = (
+        float(max_starved_fraction) if max_starved_fraction is not None else None
+    )
+    if max_starved_frac is not None and (
+        not math.isfinite(max_starved_frac) or not (0.0 <= max_starved_frac <= 1.0)
+    ):
+        raise ValueError(
+            f"max_starved_fraction must be a finite number in [0.0, 1.0], "
+            f"got {max_starved_fraction!r}"
+        )
+
     base_cells = baseline.get("cells") or {}
     base_prov = baseline.get("provenance") or {}
     base_cell_metrics = baseline.get("cell_metrics")
@@ -1586,10 +1600,22 @@ def evaluate_regression_gate(
     unmeasurable_decoding = []
     decoding_regressed = []
     decoding_warned = []
+    starved_exceeded_cells = []
     cell_results = {}
 
     eps = 1e-12
     for key, cur in cur_cells.items():
+        n_total = int(cur.get("n", 0) or 0)
+        n_starved = int(cur.get("n_starved", 0) or 0)
+        starved_fraction = (n_starved / n_total) if n_total > 0 else None
+        starved_exceeded = bool(
+            max_starved_frac is not None
+            and starved_fraction is not None
+            and starved_fraction > max_starved_frac + eps
+        )
+        if starved_exceeded:
+            starved_exceeded_cells.append(key)
+
         if key not in base_cells or not isinstance(base_cells[key], dict):
             missing_baseline.append(key)
             cell_results[key] = {
@@ -1600,6 +1626,9 @@ def evaluate_regression_gate(
                 "current_lo": _finite_number(cur.get("lo")),
                 "current_hi": _finite_number(cur.get("hi")),
                 "n_repeats": cur.get("n_repeats"),
+                "n_starved": n_starved,
+                "starved_fraction": starved_fraction,
+                "starved_exceeded": starved_exceeded,
                 "n_unserved": cur.get("n_unserved", 0),
             }
             continue
@@ -1719,6 +1748,9 @@ def evaluate_regression_gate(
                 "current_lo": cur_lo,
                 "current_hi": cur_hi,
                 "n_repeats": cur.get("n_repeats"),
+                "n_starved": n_starved,
+                "starved_fraction": starved_fraction,
+                "starved_exceeded": starved_exceeded,
                 "n_unserved": n_unserved,
                 "protocol_drift": cell_drift,
             }
@@ -1850,6 +1882,8 @@ def evaluate_regression_gate(
             status = "missing_baseline_metric"
         elif any_metric_unmeasurable or any_dec_unmeasurable:
             status = "unmeasurable"
+        elif starved_exceeded:
+            status = "excessive_starvation"
         else:
             status = "pass"
 
@@ -1871,6 +1905,9 @@ def evaluate_regression_gate(
             "max_drop": float(max_drop),
             "threshold": threshold,
             "n_repeats": cur.get("n_repeats"),
+            "n_starved": n_starved,
+            "starved_fraction": starved_fraction,
+            "starved_exceeded": starved_exceeded,
             "n_unserved": n_unserved,
             "protocol_drift": cell_drift,
         }
@@ -1904,10 +1941,13 @@ def evaluate_regression_gate(
         failure_reasons.append("metric_regression")
     if decoding_regressed:
         failure_reasons.append("tool_call_decoding_regression")
+    if starved_exceeded_cells:
+        failure_reasons.append("excessive_starvation")
 
     return {
         "passed": len(failure_reasons) == 0,
         "max_drop": float(max_drop),
+        "max_starved_fraction": max_starved_frac,
         "metric_thresholds": active_thresholds,
         "allow_drift": bool(allow_drift),
         "tool_call_thresholds": {
@@ -1917,6 +1957,7 @@ def evaluate_regression_gate(
         },
         "failure_reasons": failure_reasons,
         "unserved_cells": unserved,
+        "starved_exceeded_cells": starved_exceeded_cells,
         "protocol_drift": {
             "contrast": contrast_drifts,
             "baseline": baseline_drifts,
@@ -2052,6 +2093,16 @@ def _print_regression_gate(gate):
                 if m in metrics
             ]
             print(f"    {key}: {', '.join(parts)}")
+    if gate.get("starved_exceeded_cells"):
+        lim = gate.get("max_starved_fraction")
+        lim_s = f"{100 * lim:.1f}%" if lim is not None else "n/a"
+        parts = []
+        for key in gate["starved_exceeded_cells"]:
+            c = gate["cells"].get(key) or {}
+            frac = c.get("starved_fraction")
+            frac_s = f"{100 * frac:.1f}%" if frac is not None else "n/a"
+            parts.append(f"{key}={frac_s} (n_starved={c.get('n_starved', 0)})")
+        print(f"\n  EXCESSIVE STARVATION (limit {lim_s}): " + ", ".join(parts))
     verdict = "PASS" if gate["passed"] else f"FAIL ({', '.join(gate['failure_reasons'])})"
     print(f"\n  verdict: {verdict}")
 
@@ -2158,6 +2209,11 @@ def main():
                     help="opt-in maximum allowed increase in per-call argument-repair "
                          "rate relative to baseline (fraction in [0.0, 1.0]). "
                          "When unset, increases are warn-only.")
+    ap.add_argument("--max-starved-fraction", type=float, default=None,
+                    metavar="FLOAT",
+                    help="optional maximum allowed fraction of starved episodes per "
+                         "cell (fraction in [0.0, 1.0]) before the regression gate "
+                         "fails closed with excessive_starvation.")
     ap.add_argument("--fail-on-regression", action="store_true",
                     help="exit 1 when the regression gate fails (confirmed drop "
                          "beyond --max-drop, metric or tool-call decoding increase "
@@ -2212,6 +2268,7 @@ def main():
         ("--max-malformed-rate-increase", args.max_malformed_rate_increase),
         ("--max-fallback-rate-increase", args.max_fallback_rate_increase),
         ("--max-repair-rate-increase", args.max_repair_rate_increase),
+        ("--max-starved-fraction", args.max_starved_fraction),
     ):
         if flag_val is not None and (not math.isfinite(flag_val) or not (0.0 <= flag_val <= 1.0)):
             print(f"{flag_name} must be a finite number in [0.0, 1.0]", file=sys.stderr)
@@ -2318,7 +2375,8 @@ def main():
             wall_s_abs_tolerance=args.max_wall_s_abs,
             max_malformed_rate_increase=args.max_malformed_rate_increase,
             max_fallback_rate_increase=args.max_fallback_rate_increase,
-            max_repair_rate_increase=args.max_repair_rate_increase)
+            max_repair_rate_increase=args.max_repair_rate_increase,
+            max_starved_fraction=args.max_starved_fraction)
         report["regression_gate"] = gate
         _print_regression_gate(gate)
     try:
