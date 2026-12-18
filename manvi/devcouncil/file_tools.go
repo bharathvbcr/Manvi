@@ -86,20 +86,6 @@ func (r *Registry) containedRel(p string) (string, bool) {
 	if outside {
 		return "", false
 	}
-	// If the file exists directly under root, use it. If it does not exist
-	// under root, but cwd is inside root and the file exists at cwd, prefer cwd.
-	if !filepath.IsAbs(p) {
-		if _, err := os.Stat(filepath.Join(r.deps.Root, normalized)); os.IsNotExist(err) {
-			if cwd, err := os.Getwd(); err == nil {
-				candidate := filepath.Join(cwd, p)
-				if normCwd, outCwd := policy.NormalizeRepoPath(r.deps.Root, candidate); !outCwd {
-					if _, statErr := os.Stat(candidate); statErr == nil {
-						return filepath.ToSlash(normCwd), true
-					}
-				}
-			}
-		}
-	}
 	return filepath.ToSlash(normalized), true
 }
 
@@ -213,11 +199,9 @@ func (r *Registry) readFile(ctx context.Context, call tools.Call) tools.Result {
 	// A session holding none still has its reads judged.
 	task, _ := r.currentTask(ctx)
 	//
-	// Judged by rel, the path the read will actually open, and not by what
-	// the model typed: containedRel resolves a short name against the process
-	// working directory when it does not exist under the root, so with the
-	// cwd in secrets/ the name "token.txt" was judged as a plain file and
-	// the read opened secrets/token.txt.
+	// Judged by rel, the normalized repository-relative path returned by
+	// containedRel that the read will actually open, rather than the raw
+	// argument string.
 	decision, err := r.deps.Gate.EvaluateRead(rel, task)
 	if err != nil {
 		return unavailable("read policy decision", err)
