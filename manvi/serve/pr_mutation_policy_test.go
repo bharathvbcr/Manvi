@@ -328,13 +328,17 @@ func TestPostureHostBlocksNormalizedGitForcePushWithoutBranchPin(t *testing.T) {
 		}
 	}
 
-	// Benign non-alias git -c push must still be allowed under PostureHost without a branch pin.
+	// A non-alias git -c push is not a force push, so it must not be refused as
+	// one. It is still refused: DevCouncil's hard git-read/global-option rung
+	// denies `git -c` on every push (it can inject arbitrary git config), the
+	// same rung TestBranchPinnedPushPolicyBlocksUnsafeTargetsAndMergesAsHardUnderPostureHost
+	// pins for branch-pinned pushes.
 	const benignCmd = "git -c user.name=Bot push origin feat/ok"
 	if d := decodeDecision(t, roundTrip(t, hostOpts(), commandCheckWith(t, CommandCheckParams{
 		Command: benignCmd,
-	}))[0]); d.Action != policy.Allow {
-		t.Errorf("%q: got action=%q rule=%q severity=%q reason=%q, want allow",
-			benignCmd, d.Action, d.Rule, d.Severity, d.Reason)
+	}))[0]); d.Action != policy.Deny || d.Severity != policy.Hard || d.Rule != policy.RuleCommandGitReadArgument {
+		t.Errorf("%q: got action=%q rule=%q severity=%q reason=%q, want hard %s (not %s)",
+			benignCmd, d.Action, d.Rule, d.Severity, d.Reason, policy.RuleCommandGitReadArgument, policy.RuleCommandForcePush)
 	}
 
 	// PostureHost.demote must never demote RuleCommandForcePush or soft denials targeting a force push.
