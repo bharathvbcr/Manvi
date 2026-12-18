@@ -187,9 +187,6 @@ func TestBranchPinnedPushPolicyBlocksUnsafeTargetsAndMergesAsHardUnderPostureHos
 		"git push origin refs/heads/" + pinned,
 		"git push origin HEAD:refs/heads/" + pinned,
 		"git push origin " + pinned + ":refs/heads/" + pinned,
-		"git -c user.name=bot push origin refs/heads/" + pinned,
-		"env -u FOO git -c user.name=bot push origin refs/heads/" + pinned,
-		"git.exe -c user.name=bot push origin refs/heads/" + pinned,
 	} {
 		d := decodeDecision(t, roundTrip(t, hostOpts(), commandCheckWith(t, CommandCheckParams{
 			Command:           cmd,
@@ -198,6 +195,23 @@ func TestBranchPinnedPushPolicyBlocksUnsafeTargetsAndMergesAsHardUnderPostureHos
 		if d.Action != policy.Allow {
 			t.Errorf("allowed branch-pinned push %q: got action=%q rule=%q severity=%q reason=%q, want allow",
 				cmd, d.Action, d.Rule, d.Severity, d.Reason)
+		}
+	}
+
+	// DevCouncil's hard git-read/global-option rung refuses `git -c` even on a
+	// branch-pinned push so a command cannot inject arbitrary git config.
+	for _, cmd := range []string{
+		"git -c user.name=bot push origin refs/heads/" + pinned,
+		"env -u FOO git -c user.name=bot push origin refs/heads/" + pinned,
+		"git.exe -c user.name=bot push origin refs/heads/" + pinned,
+	} {
+		d := decodeDecision(t, roundTrip(t, hostOpts(), commandCheckWith(t, CommandCheckParams{
+			Command:           cmd,
+			AllowedPushBranch: pinned,
+		}))[0])
+		if d.Action != policy.Deny || d.Severity != policy.Hard || d.Rule != policy.RuleCommandGitReadArgument {
+			t.Errorf("git -c push %q: got action=%q rule=%q severity=%q reason=%q, want hard %s",
+				cmd, d.Action, d.Rule, d.Severity, d.Reason, policy.RuleCommandGitReadArgument)
 		}
 	}
 
