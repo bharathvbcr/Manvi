@@ -45,6 +45,8 @@ var forgeRouteEnvAllowlist = []string{
 	"FORGE_ROUTE_CACHE_TTL",
 	"FORGE_ROUTE_MEMGUARD_LOG",
 	"FORGE_ROUTE_STATE_FILE",
+	"FORGE_MAC_LEASE_SOCK",
+	"MANVI_LEASE_SOCK",
 	"CLAUDE_CONFIG_DIR",
 }
 
@@ -163,7 +165,11 @@ func ForgeRouteProbeEnv(dir string) []string {
 }
 
 func forgeRouteEnv(dir string) []string {
-	return forgeRouteEnvWithPressure(dir, nil)
+	return forgeRouteEnvForWithPressure(dir, macLeaseBrokerEnvActive(), "", nil)
+}
+
+func forgeRouteEnvFor(dir string, hostBrokerActive bool, brokerSock string) []string {
+	return forgeRouteEnvForWithPressure(dir, hostBrokerActive, brokerSock, nil)
 }
 
 // defaultManviHostStatePath returns the user-owned cache path where Manvi
@@ -239,11 +245,25 @@ func setEnvVar(env []string, key, value string) []string {
 }
 
 func forgeRouteEnvWithPressure(dir string, snap *PressureSnapshot) []string {
-	env := sanitizedEnv(dir)
+	return forgeRouteEnvForWithPressure(dir, macLeaseBrokerEnvActive(), "", snap)
+}
+
+func forgeRouteEnvForWithPressure(dir string, hostBrokerActive bool, brokerSock string, snap *PressureSnapshot) []string {
+	env := sanitizedEnvFor(dir, hostBrokerActive)
+	brokerSock = strings.TrimSpace(brokerSock)
 	for _, name := range forgeRouteEnvAllowlist {
+		if brokerSock != "" && (name == "FORGE_MAC_LEASE_SOCK" || name == "MANVI_LEASE_SOCK") {
+			continue
+		}
 		if value, ok := os.LookupEnv(name); ok {
 			env = append(env, name+"="+value)
 		}
+	}
+	if brokerSock != "" {
+		env = append(env,
+			"FORGE_MAC_LEASE_SOCK="+brokerSock,
+			"MANVI_LEASE_SOCK="+brokerSock,
+		)
 	}
 	// Publish or forward FORGE_ROUTE_STATE_FILE instead of deprecated
 	// FORGE_ROUTE_PRESSURE_STATE so Manvi, memguard, and forge-route all share
@@ -273,6 +293,10 @@ func (r *Registry) tryForgeOffload(ctx context.Context, command string) (outText
 	if bin == "" {
 		return "", 0, false, nil, false
 	}
+	brokerSock := r.macLeaseBrokerSock()
+	if brokerSock != "" && validateMacLeaseSockPath(brokerSock, r.deps.Root) != nil {
+		brokerSock = ""
+	}
 	var snapPtr *PressureSnapshot
 	if r.deps.PressureSnapshot != nil {
 		if snap, ok := r.deps.PressureSnapshot(); ok {
@@ -282,7 +306,7 @@ func (r *Registry) tryForgeOffload(ctx context.Context, command string) (outText
 	res := runProc(ctx, procSpec{
 		argv:        []string{bin, "--no-local-fallback", "--dir", r.deps.Root, "--shell", command},
 		dir:         r.deps.Root,
-		env:         forgeRouteEnvWithPressure(r.deps.Root, snapPtr),
+		env:         forgeRouteEnvForWithPressure(r.deps.Root, brokerSock != "", brokerSock, snapPtr),
 		stdoutLimit: 1024 * 1024,
 		combined:    true,
 	})

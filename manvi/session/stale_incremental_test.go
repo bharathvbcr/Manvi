@@ -15,8 +15,8 @@ import (
 // projection updates can be verified against it.
 func referenceStripAndWire(t *testing.T, l *Log, msgs []llm.Message) ([]llm.Message, []StaleDrop, WireState) {
 	t.Helper()
+	events := l.snapshot()
 	l.mu.RLock()
-	events := append([]Event(nil), l.events...)
 	floor := l.wire.through
 	boundaries := l.wire.boundaries
 	rawWire := cloneWire(l.wire.WireState)
@@ -342,9 +342,9 @@ func TestIncrementalNoFullLogUnmarshalOnSteadyState(t *testing.T) {
 	// Any full-log replay or json.Unmarshal of l.events will fail on these bytes.
 	l.mu.Lock()
 	corrupted := false
-	for i := range l.events {
-		if l.events[i].Seq == userEv.Seq {
-			l.events[i].Data = json.RawMessage(`{corrupt-json`)
+	for i := range l.entries {
+		if l.entries[i].seq == userEv.Seq {
+			l.entries[i].data = json.RawMessage(`{corrupt-json`)
 			corrupted = true
 			break
 		}
