@@ -1,0 +1,355 @@
+package main
+
+import (
+	"encoding/json/v2"
+	"fmt"
+	"math"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+type pyBootstrapResult struct {
+	Mean       *float64 `json:"mean"`
+	Lo         *float64 `json:"lo"`
+	Hi         *float64 `json:"hi"`
+	Degenerate string   `json:"degenerate"`
+}
+
+func runPythonStatsFixture(t *testing.T, script string) []byte {
+	t.Helper()
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not available in PATH")
+	}
+	benchDir, err := filepath.Abs(filepath.Join("..", "..", "..", "bench"))
+	if err != nil {
+		t.Fatalf("resolve bench dir: %v", err)
+	}
+	cmd := exec.Command(py, "-c", script)
+	cmd.Dir = benchDir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("python3 stats fixture failed: %v\n%s", err, string(out))
+	}
+	return out
+}
+
+func TestBootstrapCIParityWithPythonStats(t *testing.T) {
+	cases := []struct {
+		name    string
+		xs      []float64
+		weights []float64
+		tol     float64
+	}{
+		{
+			name:    "balanced 5 repeats",
+			xs:      []float64{0.25, 0.50, 0.75, 0.50, 1.00},
+			weights: []float64{4, 4, 4, 4, 4},
+			tol:     0.051, // discrete bootstrap atom is 0.25/5 = 0.05
+		},
+		{
+			name:    "balanced 10 repeats",
+			xs:      []float64{0.20, 0.35, 0.45, 0.50, 0.55, 0.60, 0.65, 0.70, 0.80, 0.90},
+			weights: []float64{10, 10, 10, 10, 10, 10, 10, 10, 10, 10},
+			tol:     0.02,
+		},
+		{
+			name:    "ragged repeats weighted",
+			xs:      []float64{1.0, 0.5, 0.75, 0.25},
+			weights: []float64{4, 2, 4, 3},
+			tol:     0.025,
+		},
+		{
+			name:    "all equal repeats degenerate",
+			xs:      []float64{0.75, 0.75, 0.75},
+			weights: []float64{4, 4, 4},
+			tol:     1e-12,
+		},
+		{
+			name:    "single repeat degenerate",
+			xs:      []float64{0.5},
+			weights: []float64{4},
+			tol:     1e-12,
+		},
+		{
+			name:    "empty repeats degenerate",
+			xs:      []float64{},
+			weights: []float64{},
+			tol:     1e-12,
+		},
+	}
+
+	type pyInput struct {
+		Name    string    `json:"name"`
+		Xs      []float64 `json:"xs"`
+		Weights []float64 `json:"weights"`
+	}
+	inputs := make([]pyInput, len(cases))
+	for i, c := range cases {
+		inputs[i] = pyInput{Name: c.name, Xs: c.xs, Weights: c.weights}
+	}
+	payload, err := json.Marshal(inputs)
+	if err != nil {
+		t.Fatalf("marshal inputs: %v", err)
+	}
+
+	pyScript := `
+import json, math, random
+from mh import stats
+
+cases = json.loads(` + strconvQuote(string(payload)) + `)
+out = {}
+for c in cases:
+    xs = c["xs"]
+    ws = c["weights"] if c["weights"] else None
+    m, lo, hi = stats.bootstrap_ci(xs, weights=ws, n_boot=10000, alpha=0.05, rng_seed=0)
+    def clean(v):
+        return None if (v is None or math.isnan(v)) else v
+    out[c["name"]] = {
+        "mean": clean(m),
+        "lo": clean(lo),
+        "hi": clean(hi),
+        "degenerate": stats.ci_degeneracy(xs) or "",
+    }
+print(json.dumps(out))
+`
+	raw := runPythonStatsFixture(t, pyScript)
+	var pyResults map[string]pyBootstrapResult
+	if err := json.Unmarshal(raw, &pyResults); err != nil {
+		t.Fatalf("unmarshal python output: %v\nraw: %s", err, string(raw))
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			goCI := ComputeBootstrapCI(c.xs, c.weights, len(c.xs), 10000, 0.05, 0)
+			pyCI := pyResults[c.name]
+
+			if goCI.Degenerate != pyCI.Degenerate {
+				t.Fatalf("Degenerate mismatch:\n  Go: %q\n  Py: %q", goCI.Degenerate, pyCI.Degenerate)
+			}
+			if (goCI.Mean == nil) != (pyCI.Mean == nil) {
+				t.Fatalf("Mean nil mismatch: Go=%v Py=%v", goCI.Mean, pyCI.Mean)
+			}
+			if goCI.Mean != nil {
+				if diff := math.Abs(*goCI.Mean - *pyCI.Mean); diff > 1e-12 {
+					t.Errorf("Mean mismatch: Go=%v Py=%v (diff=%g)", *goCI.Mean, *pyCI.Mean, diff)
+				}
+				if diff := math.Abs(*goCI.Lo - *pyCI.Lo); diff > c.tol {
+					t.Errorf("Lo mismatch beyond tolerance %g: Go=%v Py=%v (diff=%g)", c.tol, *goCI.Lo, *pyCI.Lo, diff)
+				}
+				if diff := math.Abs(*goCI.Hi - *pyCI.Hi); diff > c.tol {
+					t.Errorf("Hi mismatch beyond tolerance %g: Go=%v Py=%v (diff=%g)", c.tol, *goCI.Hi, *pyCI.Hi, diff)
+				}
+			}
+		})
+	}
+}
+
+func strconvQuote(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
+}
+
+func TestMetricMeansStarvedAndMissingParity(t *testing.T) {
+	rows := []map[string]any{
+		{"rep": 0, "passed": true, "prompt_tokens": 1000, "output_tokens": 200, "steps": 3, "stop_reason": "end_turn"},
+		{"rep": 0, "passed": false, "prompt_tokens": 0, "output_tokens": 0, "steps": 1, "stop_reason": "wall_timeout"}, // starved -> excluded
+		{"rep": 1, "passed": true, "prompt_tokens": 1200, "output_tokens": 240, "steps": 4, "stop_reason": "end_turn"},
+	}
+	passCI := computePassRateCI(rows)
+	if passCI.NUsable != 2 || passCI.NRepeats != 2 {
+		t.Fatalf("expected 2 usable across 2 repeats after starved exclusion, got %+v", passCI)
+	}
+	if passCI.Mean == nil || *passCI.Mean != 1.0 {
+		t.Fatalf("expected pass rate 1.0 after starved exclusion, got %+v", passCI)
+	}
+
+	// Missing (nil) prompt_tokens returns nil CI.
+	missingRows := []map[string]any{
+		{"rep": 0, "passed": true, "prompt_tokens": nil, "output_tokens": 0, "steps": 1, "stop_reason": "end_turn"},
+		{"rep": 1, "passed": true, "prompt_tokens": 500, "output_tokens": 0, "steps": 1, "stop_reason": "end_turn"},
+	}
+	if got := computeMetricCI(missingRows, "prompt_tokens"); got != nil {
+		t.Fatalf("expected nil CI when any usable row has nil prompt_tokens, got %+v", got)
+	}
+	// Measured zeros produce a valid 0.0 CI (degenerate all-equal).
+	zeroCI := computeMetricCI(missingRows, "output_tokens")
+	if zeroCI == nil || zeroCI.Mean == nil || *zeroCI.Mean != 0 {
+		t.Fatalf("expected valid 0.0 CI for measured zero output_tokens, got %+v", zeroCI)
+	}
+	if zeroCI.Degenerate == "" {
+		t.Fatalf("expected degenerate note for all-zero repeats")
+	}
+}
+
+func TestComputePairedDeltasAndNoiseFloor(t *testing.T) {
+	// 5 repeats x 4 tasks: manvi passes 4/4 on reps 0..3 and 3/4 on rep 4 (mean 0.95);
+	// pi passes 2/4 on reps 0,2,4 and 1/4 on reps 1,3 (mean 0.40).
+	var manviRows, piRows []map[string]any
+	manviPasses := []int{4, 4, 4, 4, 3}
+	piPasses := []int{2, 1, 2, 1, 2}
+	for rep := range 5 {
+		for taskIdx := range 4 {
+			manviRows = append(manviRows, map[string]any{
+				"rep":           rep,
+				"passed":        taskIdx < manviPasses[rep],
+				"prompt_tokens": 1000 + rep*10,
+				"output_tokens": 200 + rep*5,
+				"steps":         3,
+				"stop_reason":   "end_turn",
+			})
+			piRows = append(piRows, map[string]any{
+				"rep":           rep,
+				"passed":        taskIdx < piPasses[rep],
+				"prompt_tokens": 1500 + rep*10,
+				"output_tokens": 350 + rep*5,
+				"steps":         4,
+				"stop_reason":   "end_turn",
+			})
+		}
+	}
+
+	manviCI := computePassRateCI(manviRows)
+	piCI := computePassRateCI(piRows)
+	harnesses := []HarnessSummaryStats{
+		{Harness: "manvi", Available: true, PassRateCI: &manviCI},
+		{Harness: "pi", Available: true, PassRateCI: &piCI},
+	}
+	deltas := ComputePairedDeltas("manvi", harnesses, map[string][]map[string]any{
+		"manvi": manviRows,
+		"pi":    piRows,
+	})
+	if len(deltas) != 1 {
+		t.Fatalf("expected 1 paired delta, got %d", len(deltas))
+	}
+	d := deltas[0]
+	if d.Harness != "pi" || d.Reference != "manvi" || d.NRepeats != 5 {
+		t.Fatalf("unexpected delta header: %+v", d)
+	}
+	if d.Verdict != "manvi_better" {
+		t.Fatalf("Verdict = %q, want manvi_better (ci=%+v)", d.Verdict, d.PassRateDelta)
+	}
+	if d.PassRateDelta.Mean == nil || math.Abs(*d.PassRateDelta.Mean-0.55) > 1e-9 {
+		t.Fatalf("PassRateDelta.Mean = %v, want 0.55", d.PassRateDelta.Mean)
+	}
+	if d.PromptTokensDelta == nil || d.PromptTokensDelta.Mean == nil || math.Abs(*d.PromptTokensDelta.Mean-(-500)) > 1e-9 {
+		t.Fatalf("PromptTokensDelta = %+v, want -500", d.PromptTokensDelta)
+	}
+	if d.OutputTokensDelta == nil || d.OutputTokensDelta.Mean == nil || math.Abs(*d.OutputTokensDelta.Mean-(-150)) > 1e-9 {
+		t.Fatalf("OutputTokensDelta = %+v, want -150", d.OutputTokensDelta)
+	}
+
+	nf := ComputeNoiseFloor(5, 4, harnesses)
+	if nf == nil {
+		t.Fatal("expected non-nil NoiseFloor")
+	}
+	if nf.TotalEpisodes != 20 || math.Abs(nf.SingleEpisodeStep-0.05) > 1e-9 {
+		t.Fatalf("unexpected NoiseFloor: %+v", nf)
+	}
+	if nf.MinDetectableDelta95 <= 0 || !strings.Contains(nf.Note, "noise floor") {
+		t.Fatalf("unexpected NoiseFloor MDE/note: %+v", nf)
+	}
+}
+
+// TestHarnessStatsCIOracleCompareCellEstimate checks the Go head-to-head
+// statistics against bench/compare.py on the same episode rows: the pass-rate
+// interval against compare._cell_estimate (which compare.py publishes for
+// every cell) and the token interval against compare._cell_metric_estimates.
+// Means must agree exactly; the bootstrap bounds come from different RNGs, so
+// they must agree within the Monte Carlo spread at 10,000 resamples.
+func TestHarnessStatsCIOracleCompareCellEstimate(t *testing.T) {
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not available in PATH")
+	}
+	var rows []map[string]any
+	passes := []int{4, 2, 3, 1, 4}
+	for rep := range 5 {
+		for task := range 4 {
+			rows = append(rows, map[string]any{
+				"task":          fmt.Sprintf("t%d", task),
+				"rep":           rep,
+				"passed":        task < passes[rep],
+				"steps":         3 + task,
+				"prompt_tokens": 900 + 37*rep + 11*task,
+				"output_tokens": 150 + 5*rep,
+				"stop_reason":   "finished",
+			})
+		}
+	}
+	// A first-turn starved episode: both sides must drop it from every
+	// denominator.
+	rows = append(rows, map[string]any{
+		"task": "t9", "rep": 2, "passed": false, "steps": 1,
+		"prompt_tokens": 0, "output_tokens": 0, "stop_reason": "wall_timeout",
+	})
+	payload, err := json.Marshal(rows)
+	if err != nil {
+		t.Fatalf("marshal rows: %v", err)
+	}
+
+	script := `
+import json, math, sys
+import compare
+rows = json.load(sys.stdin)
+_, _, (m, lo, hi) = compare._cell_estimate(rows)
+pt = compare._cell_metric_estimates(rows)["prompt_tokens"]
+def clean(v):
+    return None if v is None or (isinstance(v, float) and math.isnan(v)) else v
+print(json.dumps({"pass": [clean(m), clean(lo), clean(hi)],
+                  "prompt": [clean(pt["mean"]), clean(pt["lo"]), clean(pt["hi"])],
+                  "n_usable": pt["n_usable"]}))
+`
+	cmd := exec.Command(py, "-c", script)
+	cmd.Dir = repoBenchRoot(t)
+	cmd.Env = append(os.Environ(), "PYTHONDONTWRITEBYTECODE=1")
+	cmd.Stdin = strings.NewReader(string(payload))
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("compare.py oracle failed: %v", err)
+	}
+	var oracle struct {
+		Pass    []*float64 `json:"pass"`
+		Prompt  []*float64 `json:"prompt"`
+		NUsable int        `json:"n_usable"`
+	}
+	if err := json.Unmarshal(out, &oracle); err != nil {
+		t.Fatalf("decode oracle output %q: %v", out, err)
+	}
+
+	compare3 := func(name string, got BootstrapCI, want []*float64, meanTol, boundTol float64) {
+		t.Helper()
+		if len(want) != 3 || want[0] == nil || want[1] == nil || want[2] == nil {
+			t.Fatalf("%s: oracle returned %v", name, want)
+		}
+		if got.Mean == nil || got.Lo == nil || got.Hi == nil {
+			t.Fatalf("%s: Go returned nil bounds %+v", name, got)
+		}
+		if d := math.Abs(*got.Mean - *want[0]); d > meanTol {
+			t.Errorf("%s mean: Go %v, compare.py %v", name, *got.Mean, *want[0])
+		}
+		if d := math.Abs(*got.Lo - *want[1]); d > boundTol {
+			t.Errorf("%s lo: Go %v, compare.py %v (|d|=%g > %g)", name, *got.Lo, *want[1], d, boundTol)
+		}
+		if d := math.Abs(*got.Hi - *want[2]); d > boundTol {
+			t.Errorf("%s hi: Go %v, compare.py %v (|d|=%g > %g)", name, *got.Hi, *want[2], d, boundTol)
+		}
+	}
+	passCI := computePassRateCI(rows)
+	if passCI.NUsable != 20 {
+		t.Fatalf("Go pass CI n_usable = %d, want 20 (the starved row excluded)", passCI.NUsable)
+	}
+	compare3("pass rate", passCI, oracle.Pass, 1e-12, 0.051)
+
+	promptCI := computeMetricCI(rows, "prompt_tokens")
+	if promptCI == nil {
+		t.Fatal("Go prompt_tokens CI is nil")
+	}
+	if oracle.NUsable != promptCI.NUsable {
+		t.Errorf("prompt_tokens n_usable: Go %d, compare.py %d", promptCI.NUsable, oracle.NUsable)
+	}
+	compare3("prompt_tokens", *promptCI, oracle.Prompt, 1e-9, 8)
+}

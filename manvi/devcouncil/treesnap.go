@@ -109,16 +109,34 @@ func (r *Registry) stampAll(names []string) ([]fsStamp, bool) {
 }
 
 // snapshotTree records the stamps of a listing. known holds the file stamps the
-// judgement already read; the rest, and every directory, are read here. started
-// is when the search that follows began: every change after it leaves a stamp no
-// older than started, so a stamp within grepStampSlack of it marks the snapshot
-// fresh. nil means no usable snapshot, and treeUnchanged then takes the full
-// path.
-func (r *Registry) snapshotTree(listed []string, known []stampedName, started time.Time) *listingStamps {
+// judgement already read and knownDirs holds the directory stamps plainDirs
+// already read; only the remainder are read here. started is when the search
+// that follows began: every change after it leaves a stamp no older than
+// started, so a stamp within grepStampSlack of it marks the snapshot fresh. nil
+// means no usable snapshot, and treeUnchanged then takes the full path.
+func (r *Registry) snapshotTree(listed []string, known []stampedName, knownDirs map[string]fsStamp, started time.Time) *listingStamps {
 	dirNames := dirsAbove(listed)
-	dirs, ok := r.stampAll(dirNames)
-	if !ok {
-		return nil
+	dirs := make([]fsStamp, len(dirNames))
+	var missingDirs []int
+	for i, dir := range dirNames {
+		if st, ok := knownDirs[dir]; ok {
+			dirs[i] = st
+		} else {
+			missingDirs = append(missingDirs, i)
+		}
+	}
+	if len(missingDirs) > 0 {
+		names := make([]string, len(missingDirs))
+		for j, i := range missingDirs {
+			names[j] = dirNames[i]
+		}
+		got, ok := r.stampAll(names)
+		if !ok {
+			return nil
+		}
+		for j, i := range missingDirs {
+			dirs[i] = got[j]
+		}
 	}
 	files := make([]fsStamp, len(listed))
 	var missing []int
@@ -146,7 +164,10 @@ func (r *Registry) snapshotTree(listed []string, known []stampedName, started ti
 	snap := &listingStamps{dirNames: dirNames, dirs: dirs, files: files}
 	for _, group := range [][]fsStamp{dirs, files} {
 		for _, st := range group {
-			snap.fresh = snap.fresh || st.mtime >= limit || st.ctime >= limit
+			if st.mtime >= limit || st.ctime >= limit {
+				snap.fresh = true
+				return snap
+			}
 		}
 	}
 	return snap
@@ -167,8 +188,18 @@ const grepMaxWalkedDirs = 50_000
 // the mtime of its directory, and the call takes the full relist, which decides
 // from the listings alone. nil in, or a tree that cannot be walked or holds more
 // than grepMaxWalkedDirs directories, means no snapshot.
+func readDirUnsorted(name string) ([]os.DirEntry, error) {
+	f, err := os.Open(name) // #nosec G304 -- path is under r.deps.Root
+	if err != nil {
+		return nil, err
+	}
+	entries, err := f.ReadDir(-1)
+	_ = f.Close()
+	return entries, err
+}
+
 func (r *Registry) stampSearchTree(snap *listingStamps, scope string, started time.Time) *listingStamps {
-	if snap == nil {
+	if snap == nil || snap.fresh {
 		return nil
 	}
 	scope = strings.Trim(strings.TrimPrefix(scope, "./"), "/")
@@ -188,7 +219,7 @@ func (r *Registry) stampSearchTree(snap *listingStamps, scope string, started ti
 	for len(pending) > 0 {
 		dir := pending[len(pending)-1]
 		pending = pending[:len(pending)-1]
-		entries, err := os.ReadDir(filepath.Join(r.deps.Root, filepath.FromSlash(dir)))
+		entries, err := readDirUnsorted(filepath.Join(r.deps.Root, filepath.FromSlash(dir)))
 		if err != nil {
 			if dir == top {
 				// Not a directory (a single file, or nothing there): the
@@ -201,7 +232,11 @@ func (r *Registry) stampSearchTree(snap *listingStamps, scope string, started ti
 			if !e.IsDir() {
 				continue
 			}
-			sub := e.Name()
+			name := e.Name()
+			if strings.EqualFold(name, ".git") || strings.EqualFold(name, ".devcouncil") {
+				continue
+			}
+			sub := name
 			if dir != "." {
 				sub = dir + "/" + sub
 			}
@@ -227,9 +262,49 @@ func (r *Registry) stampSearchTree(snap *listingStamps, scope string, started ti
 	out.dirNames = append(append([]string(nil), snap.dirNames...), added...)
 	out.dirs = append(append([]fsStamp(nil), snap.dirs...), stamps...)
 	for _, st := range stamps {
-		out.fresh = out.fresh || st.mtime >= limit || st.ctime >= limit
+		if st.mtime >= limit || st.ctime >= limit {
+			out.fresh = true
+			break
+		}
 	}
 	return &out
+}
+
+// stampsMatch compares live lstat stamps for names against want without
+// allocating intermediate stamp slices, stopping workers early on the first
+// mismatch.
+func (r *Registry) stampsMatch(names []string, want []fsStamp) bool {
+	if len(names) != len(want) {
+		return false
+	}
+	n := len(names)
+	if n == 0 {
+		return true
+	}
+	var mismatch atomic.Bool
+	var next atomic.Int64
+	prefix := r.deps.Root + string(filepath.Separator)
+	workers := min(grepRefusalWorkers, n)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for !mismatch.Load() {
+				i := int(next.Add(1)) - 1
+				if i >= n {
+					return
+				}
+				st, ok := lstatStamp(prefix + filepath.FromSlash(names[i]))
+				if !ok || st != want[i] {
+					mismatch.Store(true)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	return !mismatch.Load()
 }
 
 // holds reports whether every recorded entry still reads back the same.
@@ -237,23 +312,5 @@ func (s *listingStamps) holds(r *Registry, listed []string) bool {
 	if s == nil || s.fresh || len(s.files) != len(listed) {
 		return false
 	}
-	dirs, ok := r.stampAll(s.dirNames)
-	if !ok {
-		return false
-	}
-	for i := range dirs {
-		if dirs[i] != s.dirs[i] {
-			return false
-		}
-	}
-	files, ok := r.stampAll(listed)
-	if !ok {
-		return false
-	}
-	for i := range files {
-		if files[i] != s.files[i] {
-			return false
-		}
-	}
-	return true
+	return r.stampsMatch(s.dirNames, s.dirs) && r.stampsMatch(listed, s.files)
 }
