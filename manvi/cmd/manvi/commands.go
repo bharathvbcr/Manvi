@@ -45,10 +45,10 @@ var cliCommandHandlers = map[string]func(env *dispatchEnv, cmdName string, args 
 		return lease(env.ctx, env.out, args)
 	},
 	"check": func(env *dispatchEnv, _ string, args []string) error {
-		return withGate(env.out, env.reg, args, check)
+		return withGate(env.ctx, env.out, env.reg, args, check)
 	},
 	"allow": func(env *dispatchEnv, _ string, args []string) error {
-		return withGate(env.out, env.reg, args, allow)
+		return withGate(env.ctx, env.out, env.reg, args, allow)
 	},
 	"tools": func(env *dispatchEnv, _ string, args []string) error {
 		return toolsCommand(env.out, env.reg, args)

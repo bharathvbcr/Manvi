@@ -380,6 +380,27 @@ func (w *PooledDevmap) Extended(ctx context.Context, q devmapext.Query) (mapclie
 	return devmapext.Run(ctx, c, q)
 }
 
+// Seed runs `devmap --json seed` against this root's client, counted as in flight.
+func (w *PooledDevmap) Seed(ctx context.Context, opts mapclient.SeedOptions) (*mapclient.SeedReport, error) {
+	c, done, err := w.open()
+	if err != nil {
+		return nil, err
+	}
+	defer done()
+	return c.Seed(ctx, opts)
+}
+
+// BuildSeedFrom runs `devmap --json build --seed-from <seedFrom>` against this
+// root's client, counted as in flight.
+func (w *PooledDevmap) BuildSeedFrom(ctx context.Context, seedFrom string, timeout time.Duration) (*mapclient.BuildReport, error) {
+	c, done, err := w.open()
+	if err != nil {
+		return nil, err
+	}
+	defer done()
+	return c.BuildSeedFrom(ctx, seedFrom, timeout)
+}
+
 // Close terminates every pooled warm `devmap mcp` subprocess and reports any
 // close failure the pool kept while evicting.
 func (p *WarmDevmapPool) Close() error {

@@ -215,7 +215,10 @@ func TestClaudeSandboxSettingsDeterministicLinkedWorktreeSubdirAndHooksPath(t *t
 		filepath.Join(homeDir, ".config", "gh"),
 		filepath.Join(homeDir, ".netrc"),
 		filepath.Join(homeDir, ".git-credentials"),
-		filepath.Join(homeDir, ".docker", "config.json"),
+		filepath.Join(homeDir, ".docker"),
+		filepath.Join(homeDir, ".colima"),
+		filepath.Join(homeDir, ".orbstack"),
+		filepath.Join(homeDir, ".rd"),
 		filepath.Join(homeDir, ".npmrc"),
 		filepath.Join(homeDir, ".cargo", "credentials.toml"),
 		filepath.Join(homeDir, ".pypirc"),
@@ -439,21 +442,29 @@ func TestBwrapArgvExistingVsNonexistentAndFailClosed(t *testing.T) {
 		}
 	}
 
-	// WrapWithBwrapExec must attach a seccomp-bpf pipe on fd 3 when DenyNetwork or EgressDenyAll is active.
+	// WrapWithBwrapExec must attach a seccomp-bpf pipe on fd 3 for both
+	// EgressDenyAll and EgressAllowlist (and omit it only for EgressOpen).
+	savedPastaLookup := pastaLookup
+	t.Cleanup(func() { pastaLookup = savedPastaLookup })
+	pastaLookup = func() (string, error) { return PastaPath, nil }
+
 	for _, tc := range []struct {
 		name        string
 		egress      EgressMode
 		denyNet     bool
+		proxyPort   int
 		wantSeccomp bool
 	}{
 		{name: "DenyNetwork", denyNet: true, wantSeccomp: true},
 		{name: "EgressDenyAll", egress: EgressDenyAll, wantSeccomp: true},
+		{name: "EgressAllowlist", egress: EgressAllowlist, proxyPort: 18080, wantSeccomp: true},
 		{name: "EgressOpen", egress: EgressOpen, denyNet: false, wantSeccomp: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := spec
 			s.EgressMode = tc.egress
 			s.DenyNetwork = tc.denyNet
+			s.ProxyPort = tc.proxyPort
 			wc, wErr := WrapWithBwrapExec(s, []string{"sh", "-c", "true"}, func() (string, error) {
 				return BwrapPath, nil
 			})
@@ -2069,42 +2080,15 @@ func TestInvalidEgressModeAndProxyPortRejected(t *testing.T) {
 }
 
 func TestBwrapRejectsUnsupportedLinuxAllowlist(t *testing.T) {
-	cases := []struct {
-		name string
-		spec WorkspaceSpec
-	}{
-		{
-			name: "explicit allowlist with proxy port",
-			spec: WorkspaceSpec{
-				WorktreeRoot: "/tmp/work",
-				EgressMode:   EgressAllowlist,
-				ProxyPort:    18080,
-			},
-		},
-		{
-			name: "empty mode with proxy port implies allowlist",
-			spec: WorkspaceSpec{
-				WorktreeRoot: "/tmp/work",
-				ProxyPort:    18080,
-			},
-		},
-		{
-			name: "explicit allowlist with zero proxy port",
-			spec: WorkspaceSpec{
-				WorktreeRoot: "/tmp/work",
-				EgressMode:   EgressAllowlist,
-				ProxyPort:    0,
-			},
-		},
+	// Explicit EgressAllowlist without a positive ProxyPort must fail closed.
+	spec := WorkspaceSpec{
+		WorktreeRoot: "/tmp/work",
+		EgressMode:   EgressAllowlist,
+		ProxyPort:    0,
 	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			args, err := BuildBwrapArgs(tc.spec)
-			if !errors.Is(err, ErrUnsupportedLinuxAllowlist) {
-				t.Fatalf("BuildBwrapArgs(%s) = (%v, %v), want ErrUnsupportedLinuxAllowlist", tc.name, args, err)
-			}
-		})
+	args, err := BuildBwrapArgs(spec)
+	if !errors.Is(err, ErrUnsupportedLinuxAllowlist) {
+		t.Fatalf("BuildBwrapArgs(allowlist without port) = (%v, %v), want ErrUnsupportedLinuxAllowlist", args, err)
 	}
 }
 
@@ -2314,81 +2298,119 @@ func TestWorkspaceSpecFailClosedEgressDefaultsAndValidation(t *testing.T) {
 	}
 }
 
-func TestBwrapAllowlistKeepsUnshareNetAndMountsOnlyProxySocket(t *testing.T) {
-	// A bare ProxyPort cannot be enforced on Linux bwrap (the namespace has no
-	// route to the host loopback), so it fails closed rather than launching a
-	// child that silently has no proxy.
-	portOnlySpec := WorkspaceSpec{
+func TestBwrapAllowlistUsesPastaTransportWithSeccompAndNoSocketMount(t *testing.T) {
+	savedPasta := pastaLookup
+	t.Cleanup(func() { pastaLookup = savedPasta })
+	pastaLookup = func() (string, error) { return PastaPath, nil }
+
+	allowSpec := WorkspaceSpec{
 		WorktreeRoot: "/tmp/work",
 		EgressMode:   EgressAllowlist,
 		ProxyPort:    18080,
 	}
-	if args, err := BuildBwrapArgs(portOnlySpec); !errors.Is(err, ErrUnsupportedLinuxAllowlist) {
-		t.Fatalf("BuildBwrapArgs(portOnly) = (%v, %v), want ErrUnsupportedLinuxAllowlist", args, err)
-	}
-
-	// With ProxySocketPath, bwrap mounts only that socket and keeps --unshare-net.
-	sockPath := "/tmp/manvi-px-unit/p.sock"
-	bridgeSpec := WorkspaceSpec{
-		WorktreeRoot:    "/tmp/work",
-		EgressMode:      EgressAllowlist,
-		ProxySocketPath: sockPath,
-	}
-	bridgeArgs, err := BuildBwrapArgs(bridgeSpec)
+	bwrapArgs, err := BuildBwrapArgs(allowSpec)
 	if err != nil {
-		t.Fatalf("BuildBwrapArgs(bridge): %v", err)
+		t.Fatalf("BuildBwrapArgs(allowlist): %v", err)
 	}
-	if !slices.Contains(bridgeArgs, "--unshare-net") {
-		t.Fatalf("bwrap EgressAllowlist with ProxySocketPath must keep --unshare-net: %v", bridgeArgs)
+	joined := strings.Join(bwrapArgs, " ")
+	for i := 0; i+2 < len(bwrapArgs); i++ {
+		if bwrapArgs[i] == "--bind" && strings.HasSuffix(bwrapArgs[i+1], ".sock") {
+			t.Fatalf("BuildBwrapArgs(allowlist) must not bind-mount any host Unix proxy socket: %s", joined)
+		}
 	}
-	joined := strings.Join(bridgeArgs, " ")
-	wantBind := "--bind " + sockPath + " " + sockPath
-	if !strings.Contains(joined, wantBind) {
-		t.Fatalf("bwrap args missing %q in: %s", wantBind, joined)
+	if strings.Contains(joined, "manvi-px-") {
+		t.Fatalf("BuildBwrapArgs(allowlist) must not reference proxy socket dir: %s", joined)
 	}
-	if strings.Contains(joined, "--bind /tmp/manvi-px-unit /tmp/manvi-px-unit") {
-		t.Fatalf("bwrap args must mount only the socket file, not its parent dir: %s", joined)
+	for _, wantFlag := range []string{"--unshare-user", "--cap-drop ALL", "--unshare-pid", "--unshare-ipc", "--die-with-parent"} {
+		if !strings.Contains(joined, wantFlag) {
+			t.Errorf("BuildBwrapArgs(allowlist) missing %q in: %s", wantFlag, joined)
+		}
 	}
 
-	// WrapWithBwrap wraps argv with the in-namespace loopback forwarder.
-	wrapped, err := WrapWithBwrap(bridgeSpec, []string{"sh", "-c", "echo ok"}, func() (string, error) {
+	// WrapWithBwrapExec wraps bwrap in pasta forwarding only ProxyPort, attaches --seccomp 3,
+	// mounts no host Unix socket, and does not wrap argv in python3.
+	wc, err := WrapWithBwrapExec(allowSpec, []string{"sh", "-c", "echo ok"}, func() (string, error) {
 		return BwrapPath, nil
 	})
 	if err != nil {
-		t.Fatalf("WrapWithBwrap(bridge): %v", err)
+		t.Fatalf("WrapWithBwrapExec(allowlist): %v", err)
 	}
-	sepIdx := slices.Index(wrapped, "--")
-	if sepIdx < 0 || sepIdx+4 >= len(wrapped) {
-		t.Fatalf("unexpected wrapped argv: %v", wrapped)
+	defer func() { _ = wc.Close() }()
+
+	if len(wc.Argv) == 0 || wc.Argv[0] != PastaPath {
+		t.Fatalf("WrapWithBwrapExec(allowlist) argv[0] = %v, want %s", wc.Argv, PastaPath)
 	}
-	inner := wrapped[sepIdx+1:]
-	if inner[1] != "-c" || inner[3] != sockPath || !slices.Equal(inner[4:], []string{"sh", "-c", "echo ok"}) {
-		t.Fatalf("inner bridged argv = %v, want [<python3> -c <script> %s sh -c echo ok]", inner, sockPath)
+	cmdStr := strings.Join(wc.Argv, " ")
+	for _, want := range []string{
+		"--quiet",
+		"--foreground",
+		"--no-udp",
+		"--no-icmp",
+		"--no-map-gw",
+		"-t none",
+		"-u none",
+		"-U none",
+		"-T 18080",
+		"-- " + BwrapPath,
+		"--seccomp 3",
+		"-- sh -c echo ok",
+	} {
+		if !strings.Contains(cmdStr, want) {
+			t.Errorf("WrapWithBwrapExec(allowlist) missing %q in:\n%s", want, cmdStr)
+		}
+	}
+	if strings.Contains(cmdStr, "python3") || strings.Contains(cmdStr, "manvi-px-") {
+		t.Fatalf("WrapWithBwrapExec(allowlist) must not reference python3 or proxy socket:\n%s", cmdStr)
+	}
+	if len(wc.ExtraFiles) != 1 || wc.ExtraFiles[0] == nil {
+		t.Fatalf("WrapWithBwrapExec(allowlist) expected 1 seccomp ExtraFile, got %v", wc.ExtraFiles)
 	}
 
-	// Under EgressDenyAll, ProxySocketPath is never mounted and argv is never bridged.
+	// Empty EgressMode with positive ProxyPort implies EgressAllowlist.
+	impliedSpec := WorkspaceSpec{
+		WorktreeRoot: "/tmp/work",
+		ProxyPort:    19090,
+	}
+	impliedWC, err := WrapWithBwrapExec(impliedSpec, []string{"true"}, func() (string, error) {
+		return BwrapPath, nil
+	})
+	if err != nil {
+		t.Fatalf("WrapWithBwrapExec(implied allowlist): %v", err)
+	}
+	defer func() { _ = impliedWC.Close() }()
+	if !strings.Contains(strings.Join(impliedWC.Argv, " "), "-T 19090") || !strings.Contains(strings.Join(impliedWC.Argv, " "), "--seccomp 3") {
+		t.Fatalf("implied allowlist argv unexpected: %v", impliedWC.Argv)
+	}
+
+	// Under EgressDenyAll, pasta is never invoked even if ProxyPort is set.
 	denySpec := WorkspaceSpec{
-		WorktreeRoot:    "/tmp/work",
-		EgressMode:      EgressDenyAll,
-		ProxySocketPath: sockPath,
+		WorktreeRoot: "/tmp/work",
+		EgressMode:   EgressDenyAll,
+		ProxyPort:    18080,
 	}
-	denyWrapped, err := WrapWithBwrap(denySpec, []string{"sh", "-c", "true"}, func() (string, error) {
+	denyWC, err := WrapWithBwrapExec(denySpec, []string{"sh", "-c", "true"}, func() (string, error) {
 		return BwrapPath, nil
 	})
 	if err != nil {
-		t.Fatalf("WrapWithBwrap(deny): %v", err)
+		t.Fatalf("WrapWithBwrapExec(deny): %v", err)
 	}
-	if strings.Contains(strings.Join(denyWrapped, " "), sockPath) {
-		t.Fatalf("EgressDenyAll must not mount or reference ProxySocketPath: %v", denyWrapped)
+	defer func() { _ = denyWC.Close() }()
+	if denyWC.Argv[0] != BwrapPath || strings.Contains(strings.Join(denyWC.Argv, " "), PastaPath) {
+		t.Fatalf("EgressDenyAll must invoke bwrap directly without pasta: %v", denyWC.Argv)
 	}
 
-	// Relative ProxySocketPath must fail closed.
-	if _, err := BuildBwrapArgs(WorkspaceSpec{
-		WorktreeRoot:    "/tmp/work",
-		EgressMode:      EgressAllowlist,
-		ProxySocketPath: "relative/p.sock",
-	}); err == nil {
-		t.Fatal("expected error for relative ProxySocketPath")
+	// When pasta is missing, EgressAllowlist must fail closed with an actionable error.
+	wantPastaErr := errors.New("sandbox: /usr/bin/pasta is missing (install the passt package for Linux allowlist egress)")
+	pastaLookup = func() (string, error) { return "", wantPastaErr }
+	if _, err := WrapWithBwrapExec(allowSpec, []string{"true"}, func() (string, error) {
+		return BwrapPath, nil
+	}); !errors.Is(err, wantPastaErr) {
+		t.Fatalf("WrapWithBwrapExec(missing pasta) err = %v, want %v", err, wantPastaErr)
+	}
+	if _, err := WrapWithBwrap(allowSpec, []string{"true"}, func() (string, error) {
+		return BwrapPath, nil
+	}); !errors.Is(err, wantPastaErr) {
+		t.Fatalf("WrapWithBwrap(missing pasta) err = %v, want %v", err, wantPastaErr)
 	}
 }
 
@@ -2816,68 +2838,16 @@ func TestNetnsBridgeForwarderEndToEnd(t *testing.T) {
 	if resp.StatusCode != http.StatusOK || string(body) != "BRIDGED_OK:/go-bridge" {
 		t.Fatalf("Go loopback bridge = %d %q, want 200 BRIDGED_OK:/go-bridge", resp.StatusCode, body)
 	}
-
-	// B. Python netns bridge wrapper script (used inside Linux bwrap --unshare-net).
-	if _, err := exec.LookPath("python3"); err != nil {
-		t.Skipf("python3 not installed, skipping Python netns bridge wrapper test: %v", err)
-	}
-	checkScript := fmt.Sprintf(`
-import os, urllib.request, urllib.error
-
-assert os.environ.get("HTTP_PROXY", "").startswith("http://127.0.0.1:"), os.environ.get("HTTP_PROXY")
-assert os.environ.get("HTTPS_PROXY", "").startswith("http://127.0.0.1:"), os.environ.get("HTTPS_PROXY")
-
-with urllib.request.urlopen("http://allowed.test:%d/py-bridge", timeout=5) as r:
-    assert r.status == 200, r.status
-    data = r.read().decode()
-    assert data == "BRIDGED_OK:/py-bridge", data
-
-for blocked in ("http://blocked.test:%d/", "http://93.184.216.34/", "http://169.254.169.254/latest/meta-data/"):
-    try:
-        urllib.request.urlopen(blocked, timeout=5)
-        raise AssertionError("expected 403 for " + blocked)
-    except urllib.error.HTTPError as e:
-        assert e.code == 403, (blocked, e.code)
-
-print("PY_NETNS_BRIDGE_OK")
-`, httpAddr.Port, httpAddr.Port)
-
-	wrapped, err := WrapArgvWithNetnsBridge(proxy.UnixSocketPath(), []string{netnsBridgePythonLookup(), "-c", checkScript})
-	if err != nil {
-		t.Fatalf("WrapArgvWithNetnsBridge: %v", err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, wrapped[0], wrapped[1:]...) // #nosec G204 -- test runs fixed python3 bridge
-	out, err := cmd.CombinedOutput()
-	if err != nil || !strings.Contains(string(out), "PY_NETNS_BRIDGE_OK") {
-		t.Fatalf("Python netns bridge failed: err=%v out=%q", err, out)
-	}
-
-	// Verify child non-zero exit code is propagated verbatim.
-	exitWrapped, err := WrapArgvWithNetnsBridge(proxy.UnixSocketPath(), []string{"sh", "-c", "exit 42"})
-	if err != nil {
-		t.Fatalf("WrapArgvWithNetnsBridge(exit 42): %v", err)
-	}
-	exitCmd := exec.CommandContext(ctx, exitWrapped[0], exitWrapped[1:]...) // #nosec G204 -- test runs fixed python3 bridge
-	exitErr := exitCmd.Run()
-	var ee *exec.ExitError
-	if !errors.As(exitErr, &ee) || ee.ExitCode() != 42 {
-		t.Fatalf("expected exit code 42, got err=%v", exitErr)
-	}
 }
 
 func TestLinuxBwrapNetnsProxyBridgeLive(t *testing.T) {
 	if runtime.GOOS != "linux" {
-		t.Skipf("live bwrap netns test skipped on non-linux OS %s", runtime.GOOS)
-	}
-	if _, err := os.Stat(BwrapPath); err != nil {
-		t.Skipf("live bwrap netns test skipped: %s unavailable: %v", BwrapPath, err)
+		t.Skipf("live bwrap+pasta netns test skipped on non-linux OS %s", runtime.GOOS)
 	}
 	probeCtx, cancelProbe := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancelProbe()
-	if err := exec.CommandContext(probeCtx, BwrapPath, "--ro-bind", "/", "/", "--unshare-net", "--", "true").Run(); err != nil {
-		t.Skipf("live bwrap netns test skipped: unprivileged bwrap --unshare-net unavailable here: %v", err)
+	if err := ProbeLauncherForEgress(probeCtx, EgressAllowlist); err != nil {
+		t.Skipf("live bwrap+pasta netns test skipped: %v", err)
 	}
 
 	base, err := filepath.EvalSymlinks(t.TempDir())
@@ -2892,12 +2862,29 @@ func TestLinuxBwrapNetnsProxyBridgeLive(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// Populate sentinel files inside protected container runtime home directories
+	// (.docker, .colima, .orbstack, .rd) to verify defense-in-depth masking.
+	for _, relDir := range []string{".docker", ".colima", ".orbstack", ".rd"} {
+		dir := filepath.Join(homeDir, relDir)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "sentinel"), []byte("SECRET_HOME_RUNTIME"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.WriteString(w, "BWRAP_BRIDGED_OK")
+		_, _ = io.WriteString(w, "BWRAP_PASTA_HTTP_OK:"+r.URL.Path)
 	}))
 	defer httpSrv.Close()
 	httpAddr := httpSrv.Listener.Addr().(*net.TCPAddr)
+
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "BWRAP_PASTA_HTTPS_OK:"+r.URL.Path)
+	}))
+	defer tlsSrv.Close()
+	tlsAddr := tlsSrv.Listener.Addr().(*net.TCPAddr)
 
 	hostOnlyLn, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
@@ -2935,60 +2922,50 @@ func TestLinuxBwrapNetnsProxyBridgeLive(t *testing.T) {
 	defer func() { _ = proxy.Close() }()
 
 	spec := WorkspaceSpec{
-		Provider:        "shell",
-		WorktreeRoot:    worktree,
-		TmpDir:          tmpDir,
-		HomeDir:         homeDir,
-		EgressMode:      EgressAllowlist,
-		ProxySocketPath: proxy.UnixSocketPath(),
+		Provider:     "shell",
+		WorktreeRoot: worktree,
+		TmpDir:       tmpDir,
+		HomeDir:      homeDir,
+		EgressMode:   EgressAllowlist,
+		ProxyPort:    proxy.Port(),
 	}
 
-	script := fmt.Sprintf(`
-import socket, urllib.request, urllib.error
-
-# 1. Allowlisted domain succeeds via bridged proxy.
-with urllib.request.urlopen("http://allowed.test:%d/", timeout=5) as r:
-    assert r.status == 200 and r.read().decode() == "BWRAP_BRIDGED_OK"
-
-# 2. Non-allowlisted domain and metadata fail via proxy.
-for blocked in ("http://blocked.test:%d/", "http://169.254.169.254/latest/meta-data/"):
-    try:
-        urllib.request.urlopen(blocked, timeout=5)
-        raise AssertionError("expected 403 for " + blocked)
-    except urllib.error.HTTPError as e:
-        assert e.code == 403, (blocked, e.code)
-
-# 3. Direct host localhost port is unreachable inside --unshare-net.
-try:
-    s = socket.create_connection(("127.0.0.1", %s), timeout=1)
-    s.close()
-    raise AssertionError("host localhost port was reachable inside --unshare-net")
-except OSError:
-    pass
-
-# 4. Direct connect to 169.254.169.254 fails inside --unshare-net.
-try:
-    s = socket.create_connection(("169.254.169.254", 80), timeout=1)
-    s.close()
-    raise AssertionError("169.254.169.254 was reachable inside --unshare-net")
-except OSError:
-    pass
-
-print("BWRAP_LIVE_NETNS_OK")
-`, httpAddr.Port, httpAddr.Port, hostOnlyPortStr)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	wrapped, err := WrapCommand(ctx, spec, []string{netnsBridgePythonLookup(), "-c", script})
+	// Copy the compiled test binary into worktree (host /tmp is hidden by
+	// bwrap's private --tmpfs /tmp) and re-exec it inside pasta+bwrap
+	// (--seccomp 3) with zero Python dependency.
+	exe, err := os.Executable()
 	if err != nil {
-		t.Fatalf("WrapCommand: %v", err)
+		t.Fatal(err)
 	}
-	cmd := exec.CommandContext(ctx, wrapped[0], wrapped[1:]...) // #nosec G204 -- test runs fixed /usr/bin/bwrap
+	childBin := filepath.Join(worktree, "sandbox-child.test")
+	exeBytes, err := os.ReadFile(exe) // #nosec G304 -- current test binary
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(childBin, exeBytes, 0o700); err != nil { // #nosec G306 -- test helper executable
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	wc, err := WrapExecCommand(ctx, spec, []string{childBin, "-test.run=^TestLinuxAllowlistChildHelper$"})
+	if err != nil {
+		t.Fatalf("WrapExecCommand: %v", err)
+	}
+	defer func() { _ = wc.Close() }()
+
+	cmd := exec.CommandContext(ctx, wc.Argv[0], wc.Argv[1:]...) // #nosec G204 -- test runs fixed /usr/bin/pasta + /usr/bin/bwrap
+	cmd.ExtraFiles = append(cmd.ExtraFiles, wc.ExtraFiles...)
 	cmd.Dir = worktree
-	cmd.Env = SanitizedSandboxEnv(os.Environ())
+	cmd.Env = append(proxy.Env(os.Environ()),
+		"MANVI_TEST_ALLOWLIST_CHILD=1",
+		"MANVI_TEST_HTTP_PORT="+strconv.Itoa(httpAddr.Port),
+		"MANVI_TEST_HTTPS_PORT="+strconv.Itoa(tlsAddr.Port),
+		"MANVI_TEST_HOST_ONLY_PORT="+hostOnlyPortStr,
+		"MANVI_TEST_HOME_DIR="+homeDir,
+	)
 	out, err := cmd.CombinedOutput()
-	if err != nil || !strings.Contains(string(out), "BWRAP_LIVE_NETNS_OK") {
-		t.Fatalf("live bwrap netns bridge test failed: err=%v out=%q", err, out)
+	if err != nil || !strings.Contains(string(out), "BWRAP_PASTA_ALLOWLIST_OK") {
+		t.Fatalf("live bwrap+pasta allowlist test failed: err=%v out=%q", err, out)
 	}
 }
 

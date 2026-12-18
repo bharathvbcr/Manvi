@@ -514,6 +514,7 @@ def main():
                            "stop_reason": f"runner_error:{type(e).__name__}",
                            "tool_errors": 0, "infra_errors": 1,
                            "tool_call_telemetry": empty_tool_call_telemetry(),
+                           "starved_serving": False,
                            "errors": [str(e)]}
                     break
                 compute = sampler.stop()
@@ -539,6 +540,7 @@ def main():
                        "tool_errors": len(tool_errs),
                        "infra_errors": len(infra_errs),
                        "tool_call_telemetry": tool_call_tel,
+                       "starved_serving": bool(getattr(res, "starved_serving", False)),
                        "errors": res.errors[:8],
                        "peak_prompt_tokens": res.peak_prompt_tokens,
                        "eval_duration_ns": res.eval_duration_ns,

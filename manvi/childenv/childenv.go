@@ -1,11 +1,12 @@
 // Package childenv owns the environment a child process of this harness
 // starts with.
 //
-// The rule it enforces is one sentence: no name in credentials.ProviderEnv
-// reaches a child. A host may put a model key and the workspace it bills into
-// this process's environment for the harness's own adapter; nothing this
-// process starts — git, a managed coding agent, the desktop broker, a verifier,
-// a quick action — inherits them.
+// The rule it enforces is one sentence: no name in Withheld — provider
+// credentials from credentials.ProviderEnv and harness-internal signing key
+// paths — reaches a child. A host may put a model key, the workspace it bills,
+// or a PR review signing key path into this process's environment for the
+// harness itself; nothing this process starts — git, a managed coding agent,
+// the desktop broker, a verifier, a quick action — inherits them.
 //
 // It used to be each spawn site's own decision, and most sites decided by
 // omission: os/exec reads a nil Env as "inherit everything", and git children
@@ -21,7 +22,7 @@
 //     needs can be named. A name not on the list does not reach it, so a
 //     credential invented tomorrow is withheld today.
 //
-//   - Inherit is this process's environment with ProviderEnv removed. It is for
+//   - Inherit is this process's environment with Withheld removed. It is for
 //     children that are the operator's own tools acting for the operator — a
 //     coding agent, gh, a verifier — whose needs cannot be enumerated: an
 //     allowlist would break them in ways that only show up on someone else's
@@ -35,17 +36,31 @@ package childenv
 import (
 	"os"
 	"runtime"
+	"slices"
 	"strings"
 
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 )
 
+// harnessSecretEnv names harness-internal secret environment variables that are
+// not model provider credentials but must still never reach a child process.
+var harnessSecretEnv = []string{
+	"MANVI_PR_REVIEW_SIGNING_KEY_FILE",
+}
+
 // Withheld names the variables no child of this process receives; names compare
-// case-insensitively on Windows, as the OS does. It is
-// credentials.ProviderEnv, re-exported under the name of what this package
-// guarantees, so a host reading `manvi version --json` and a test reading the
-// code see the same list.
-func Withheld() []string { return credentials.ProviderEnv() }
+// case-insensitively on Windows, as the OS does. It covers both
+// credentials.ProviderEnv and harness-internal signing key paths, so a host
+// reading `manvi version --json`, the serve `hello` capability, and tests
+// reading the code see the same sorted, deduplicated list.
+func Withheld() []string {
+	providerEnv := credentials.ProviderEnv()
+	names := make([]string, 0, len(providerEnv)+len(harnessSecretEnv))
+	names = append(names, providerEnv...)
+	names = append(names, harnessSecretEnv...)
+	slices.Sort(names)
+	return slices.Compact(names)
+}
 
 // Capability is what this build tells a host that is deciding whether to start
 // it with a provider credential in its environment: `manvi version --json`

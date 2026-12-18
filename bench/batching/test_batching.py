@@ -407,6 +407,100 @@ class Pairing(unittest.TestCase):
             with self.assertRaises(ErgonomicsError):
                 rb.load_ergonomics_report(ergonomics_cli=failing, ergonomics_dir=None)
 
+    def test_ergonomics_paired_ab_flags_and_validation(self):
+        import stat
+        import tempfile
+        import types
+        from mh.ergonomics import ErgonomicsError
+
+        sample_cmp = {
+            "schema_version": "ergonomics.v1",
+            "format": "manvi",
+            "summary": {
+                "n_runs": 6,
+                "total_bad_lines": 0,
+                "calls_to_first_useful_answer": {"n": 6, "mean": 3.0, "median": 3.0, "ci95": [2.0, 4.0], "ci_level": 0.95},
+                "wrong_tool_rate": {"n": 6, "mean": 0.0, "median": 0.0, "ci95": [0.0, 0.0], "ci_level": 0.95},
+                "grep_fallback_rate": {"n": 6, "mean": 0.1, "median": 0.1, "ci95": [0.0, 0.2], "ci_level": 0.95},
+                "tool_output_tokens": {"n": 6, "mean": 90.0, "median": 90.0, "ci95": [70.0, 110.0], "ci_level": 0.95},
+            },
+            "comparison": {
+                "baseline_label": "A",
+                "candidate_label": "C",
+                "paired": True,
+                "n_pairs": 3,
+                "calls_to_first_useful_answer": {"n": 3, "mean": -2.0, "median": -2.0, "ci95": [-2.5, -1.5], "ci_level": 0.95, "crosses_zero": False, "excludes_zero": True, "direction": "decrease"},
+                "wrong_tool_rate": {"n": 3, "mean": 0.0, "median": 0.0, "ci95": [0.0, 0.0], "ci_level": 0.95, "crosses_zero": True, "excludes_zero": False, "direction": "inconclusive"},
+                "grep_fallback_rate": {"n": 3, "mean": -0.2, "median": -0.2, "ci95": [-0.3, -0.1], "ci_level": 0.95, "crosses_zero": False, "excludes_zero": True, "direction": "decrease"},
+                "tool_output_tokens": {"n": 3, "mean": -50.0, "median": -50.0, "ci95": [-60.0, -40.0], "ci_level": 0.95, "crosses_zero": False, "excludes_zero": True, "direction": "decrease"},
+            },
+        }
+        with tempfile.TemporaryDirectory() as d:
+            runs_path = os.path.join(d, "runs.jsonl")
+            with open(runs_path, "w", encoding="utf-8") as f:
+                for rep in range(2):
+                    for arm, tok in (("A", 500), ("B", 400), ("C", 300)):
+                        f.write(json.dumps(self.row("t", rep, arm, tok)) + "\n")
+
+            args_capture = os.path.join(d, "args.json")
+            stub_cli = os.path.join(d, "erg-ab-stub")
+            with open(stub_cli, "w", encoding="utf-8") as f:
+                f.write("#!" + sys.executable + "\n"
+                        "import json, sys\n"
+                        f"json.dump(sys.argv[1:], open({json.dumps(args_capture)}, 'w'))\n"
+                        "out = sys.argv[sys.argv.index('--json-out') + 1]\n"
+                        f"open(out, 'w').write({json.dumps(json.dumps(sample_cmp))})\n")
+            os.chmod(stub_cli, os.stat(stub_cli).st_mode | stat.S_IEXEC)
+
+            # 1. --input with --baseline-arm / --candidate-arm via cmd_analyze
+            out_json = os.path.join(d, "out-arms.json")
+            a = types.SimpleNamespace(
+                out=d, json_out=out_json, max_rep=None,
+                ergonomics_cli=stub_cli, ergonomics_dir=d, ergonomics_json=None,
+                ergonomics_baseline_dir=None, ergonomics_candidate_dir=None,
+                ergonomics_baseline_arm="A", ergonomics_candidate_arm="C",
+            )
+            self.assertEqual(rb.cmd_analyze(a), 0)
+            got_args = json.load(open(args_capture, encoding="utf-8"))
+            self.assertIn("--baseline-arm", got_args)
+            self.assertIn("--candidate-arm", got_args)
+            merged = json.load(open(out_json, encoding="utf-8"))
+            self.assertTrue(merged["ergonomics"]["comparison"]["paired"])
+            self.assertEqual(merged["ergonomics"]["comparison"]["n_pairs"], 3)
+
+            # 2. --baseline / --candidate directory pair via cmd_analyze
+            base_dir = os.path.join(d, "base")
+            cand_dir = os.path.join(d, "cand")
+            os.makedirs(base_dir)
+            os.makedirs(cand_dir)
+            out_dirs = os.path.join(d, "out-dirs.json")
+            a2 = types.SimpleNamespace(
+                out=d, json_out=out_dirs, max_rep=None,
+                ergonomics_cli=stub_cli, ergonomics_dir=None, ergonomics_json=None,
+                ergonomics_baseline_dir=base_dir, ergonomics_candidate_dir=cand_dir,
+                ergonomics_baseline_arm=None, ergonomics_candidate_arm=None,
+            )
+            self.assertEqual(rb.cmd_analyze(a2), 0)
+            got_dir_args = json.load(open(args_capture, encoding="utf-8"))
+            self.assertIn("--baseline", got_dir_args)
+            self.assertIn("--candidate", got_dir_args)
+            self.assertNotIn("--input", got_dir_args)
+
+            # 3. Incomplete flag pairs and conflicting modes raise ErgonomicsError
+            with self.assertRaises(ErgonomicsError):
+                rb.load_ergonomics_report(ergonomics_cli=stub_cli, ergonomics_baseline_dir=base_dir)
+            with self.assertRaises(ErgonomicsError):
+                rb.load_ergonomics_report(ergonomics_cli=stub_cli, ergonomics_candidate_dir=cand_dir)
+            with self.assertRaises(ErgonomicsError):
+                rb.load_ergonomics_report(ergonomics_cli=stub_cli, ergonomics_dir=d, ergonomics_baseline_arm="A")
+            with self.assertRaises(ErgonomicsError):
+                rb.load_ergonomics_report(ergonomics_cli=stub_cli, ergonomics_dir=d, ergonomics_candidate_arm="C")
+            with self.assertRaises(ErgonomicsError):
+                rb.load_ergonomics_report(
+                    ergonomics_cli=stub_cli, ergonomics_dir=d,
+                    ergonomics_baseline_dir=base_dir, ergonomics_candidate_dir=cand_dir,
+                )
+
 
 if __name__ == "__main__":
     # verify.sh reads the count from the last line, so a run that collected

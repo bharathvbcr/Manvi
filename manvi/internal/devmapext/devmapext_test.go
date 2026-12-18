@@ -378,7 +378,7 @@ func TestRunUsesStatusCapabilitiesAndCachesFallbackProbesPerBinaryIdentity(t *te
 		script := "#!/bin/sh\n" +
 			"if [ \"$1\" = \"status\" ] || [ \"$2\" = \"status\" ]; then printf '%s\\n' '" + statusJSON + "'; exit 0; fi\n" +
 			"if [ \"$2\" = \"--help\" ]; then echo \"$1\" >> " + helpLog + "; exit 0; fi\n" +
-			"if [ \"$1\" = \"access\" ] || [ \"$1\" = \"writers\" ]; then printf '{\"writers\":[],\"writer_count\":0,\"truncated\":false,\"walk_incomplete\":false,\"unrecorded_sites\":0}\\n'; exit 0; fi\n" +
+			"if [ \"$1\" = \"access\" ] || [ \"$1\" = \"writers\" ]; then printf '{\"writers\":[],\"writer_count\":0,\"truncated\":false,\"walk_incomplete\":null,\"unrecorded_sites\":0}\\n'; exit 0; fi\n" +
 			"exit 1\n"
 		if err := os.WriteFile(bin, []byte(script), 0o700); err != nil { // #nosec G306 -- test executable
 			t.Fatal(err)
@@ -439,7 +439,7 @@ func TestRunUsesStatusCapabilitiesAndCachesFallbackProbesPerBinaryIdentity(t *te
 			"# upgraded binary with different size\n" +
 			"if [ \"$1\" = \"status\" ] || [ \"$2\" = \"status\" ]; then printf '%s\\n' '" + statusJSON + "'; exit 0; fi\n" +
 			"if [ \"$2\" = \"--help\" ]; then echo \"new-$1\" >> " + helpLog + "; exit 0; fi\n" +
-			"if [ \"$1\" = \"writers\" ]; then printf '{\"writers\":[],\"writer_count\":0,\"truncated\":false,\"walk_incomplete\":false,\"unrecorded_sites\":0}\\n'; exit 0; fi\n" +
+			"if [ \"$1\" = \"writers\" ]; then printf '{\"writers\":[],\"writer_count\":0,\"truncated\":false,\"walk_incomplete\":null,\"unrecorded_sites\":0}\\n'; exit 0; fi\n" +
 			"exit 1\n"
 		if err := os.WriteFile(bin, []byte(newScript), 0o700); err != nil { // #nosec G306 -- test executable
 			t.Fatal(err)
