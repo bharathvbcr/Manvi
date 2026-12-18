@@ -261,6 +261,130 @@ func (s *Secret) UnmarshalJSON([]byte) error {
 	return errors.New("credentials: a Secret cannot be decoded from a document; keys come from the environment")
 }
 
+// EnvVarRole classifies an environment variable declared in a Requirement so
+// one catalogue entry governs resolution, child environment withholding, and
+// scrubber arming without maintaining parallel lists.
+type EnvVarRole int
+
+const (
+	// RolePrimarySecret is a primary credential variable consulted in order by
+	// Resolve (first non-empty wins). Withheld from children and scrubbed.
+	RolePrimarySecret EnvVarRole = iota
+	// RoleCompanionSecret is a companion credential field that travels
+	// alongside a primary credential (e.g. AWS_ACCESS_KEY_ID, AWS_SESSION_TOKEN
+	// for Bedrock SigV4). Resolved as part of a Bundle, withheld from children,
+	// and scrubbed.
+	RoleCompanionSecret
+	// RoleRelatedSecret is a secret variable used by vendor tooling that
+	// travels with the provider (e.g. ANTHROPIC_AUTH_TOKEN). Not returned by
+	// Resolve or ResolveBundle, but withheld from children and scrubbed.
+	RoleRelatedSecret
+	// RoleRouting is a non-secret routing or scoping variable (e.g.
+	// ANTHROPIC_WORKSPACE_ID, ANTHROPIC_WORKSPACE_ID_FALLBACK, AWS_PROFILE).
+	// Withheld from children so child processes cannot bill or route the host's
+	// account, but excluded from scrubbing because its value is not a secret.
+	RoleRouting
+)
+
+// IsSecret reports whether variables with this role carry secret material that
+// must be sealed in locked memory and scrubbed from output.
+func (r EnvVarRole) IsSecret() bool {
+	return r != RoleRouting
+}
+
+// EnvVar declares one environment variable belonging to a Requirement with its
+// role.
+type EnvVar struct {
+	Name string
+	Role EnvVarRole
+}
+
+// Bundle holds all resolved credential fields for a provider keyed by variable
+// name (for example "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY",
+// "AWS_SESSION_TOKEN", "AWS_BEARER_TOKEN_BEDROCK").
+//
+// Like Secret, Bundle redacts under every formatting and marshaling interface
+// so logging or serializing a Bundle never discloses plaintext values.
+type Bundle struct {
+	provider string
+	secrets  map[string]Secret
+}
+
+// Provider names the provider this bundle was resolved for.
+func (b Bundle) Provider() string { return b.provider }
+
+// Get returns the resolved Secret for variable name, or false when absent.
+func (b Bundle) Get(name string) (Secret, bool) {
+	if len(b.secrets) == 0 {
+		return Secret{}, false
+	}
+	s, ok := b.secrets[name]
+	if !ok || !s.Present() {
+		return Secret{}, false
+	}
+	return s, true
+}
+
+// Present reports whether the bundle holds at least one credential field.
+func (b Bundle) Present() bool {
+	for _, s := range b.secrets {
+		if s.Present() {
+			return true
+		}
+	}
+	return false
+}
+
+// Names returns the sorted variable names present in the bundle. Safe to log.
+func (b Bundle) Names() []string {
+	if len(b.secrets) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(b.secrets))
+	for name, s := range b.secrets {
+		if s.Present() {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	return names
+}
+
+// Secrets returns the present secrets in sorted variable-name order.
+func (b Bundle) Secrets() []Secret {
+	names := b.Names()
+	if len(names) == 0 {
+		return nil
+	}
+	out := make([]Secret, 0, len(names))
+	for _, name := range names {
+		out = append(out, b.secrets[name])
+	}
+	return out
+}
+
+// String redacts.
+func (b Bundle) String() string {
+	if !b.Present() {
+		return "[absent]"
+	}
+	return Redacted
+}
+
+// Format redacts under every verb, including %v, %+v, %#v, and %q.
+func (b Bundle) Format(f fmt.State, verb rune) { _, _ = fmt.Fprint(f, b.String()) }
+
+// GoString redacts under %#v.
+func (b Bundle) GoString() string { return "credentials.Bundle(" + b.String() + ")" }
+
+// MarshalJSON redacts.
+func (b Bundle) MarshalJSON() ([]byte, error) {
+	return []byte(`"` + b.String() + `"`), nil
+}
+
+// MarshalText redacts.
+func (b Bundle) MarshalText() ([]byte, error) { return []byte(b.String()), nil }
+
 // Requirement describes one provider's credential.
 type Requirement struct {
 	// Provider is the adapter name, matching llm.Provider.Name — or, for
@@ -287,6 +411,68 @@ type Requirement struct {
 	// are here so that ProviderEnv, the set no child process may inherit, is
 	// derived from this catalogue rather than hand-listed beside it.
 	Related []string
+	// Vars declares typed environment variables and their roles for this
+	// provider. When populated, Vars governs multi-secret bundle resolution,
+	// child environment withholding (ProviderEnv), and scrubber arming. Legacy
+	// EnvVars and Related entries not listed in Vars remain supported and
+	// default to RolePrimarySecret and RoleRelatedSecret respectively.
+	Vars []EnvVar
+}
+
+// EffectiveVars returns every environment variable declared for req with its
+// resolved EnvVarRole, deduplicated in deterministic order. Declared roles in
+// req.Vars take precedence; unlisted req.EnvVars default to RolePrimarySecret
+// and unlisted req.Related default to RoleRelatedSecret.
+func (req Requirement) EffectiveVars() []EnvVar {
+	declared := make(map[string]EnvVarRole, len(req.Vars))
+	for _, v := range req.Vars {
+		if v.Name != "" {
+			declared[v.Name] = v.Role
+		}
+	}
+	seen := make(map[string]bool, len(req.EnvVars)+len(req.Vars)+len(req.Related))
+	out := make([]EnvVar, 0, len(req.EnvVars)+len(req.Vars)+len(req.Related))
+	add := func(name string, defaultRole EnvVarRole) {
+		if name == "" || seen[name] {
+			return
+		}
+		seen[name] = true
+		role := defaultRole
+		if r, ok := declared[name]; ok {
+			role = r
+		}
+		out = append(out, EnvVar{Name: name, Role: role})
+	}
+	for _, name := range req.EnvVars {
+		add(name, RolePrimarySecret)
+	}
+	for _, v := range req.Vars {
+		add(v.Name, v.Role)
+	}
+	for _, name := range req.Related {
+		add(name, RoleRelatedSecret)
+	}
+	return out
+}
+
+// AllEnvVars returns every unique environment variable name associated with req
+// across EnvVars, Vars, and Related.
+func (req Requirement) AllEnvVars() []string {
+	vars := req.EffectiveVars()
+	names := make([]string, len(vars))
+	for i, v := range vars {
+		names[i] = v.Name
+	}
+	return names
+}
+
+func (req Requirement) roleOf(name string) (EnvVarRole, bool) {
+	for _, v := range req.EffectiveVars() {
+		if v.Name == name {
+			return v.Role, true
+		}
+	}
+	return RolePrimarySecret, false
 }
 
 // AnthropicWorkspaceEnv names the workspace an Anthropic key that is not
@@ -317,8 +503,8 @@ const (
 )
 
 // ProviderEnv names every environment variable that carries a provider
-// credential or scopes one — each requirement's EnvVars and Related — sorted,
-// each once.
+// credential or scopes one — each requirement's EnvVars, Vars, and Related —
+// sorted, each once.
 //
 // It is the one answer to "what must a child of this process never see".
 // Every child environment is either built from an allowlist that a test
@@ -328,12 +514,10 @@ func ProviderEnv() []string {
 	seen := map[string]bool{}
 	var names []string
 	for _, req := range DefaultRequirements() {
-		for _, list := range [][]string{req.EnvVars, req.Related} {
-			for _, name := range list {
-				if !seen[name] {
-					seen[name] = true
-					names = append(names, name)
-				}
+		for _, name := range req.AllEnvVars() {
+			if !seen[name] {
+				seen[name] = true
+				names = append(names, name)
 			}
 		}
 	}
@@ -402,10 +586,14 @@ type Resolver struct {
 	requirements map[string]Requirement
 	// lookup is injected for tests; nil means os.LookupEnv.
 	lookup func(string) (string, bool)
-	// overrides hold credentials supplied in-process, which is how a test or an
-	// embedding program provides one without touching the environment.
+	// overrides hold provider-level credentials supplied in-process, which is
+	// how a test or an embedding program provides one without touching the
+	// environment.
 	overrides map[string]Secret
-	// envCache caches resolved environment credentials per provider so
+	// varOverrides hold per-variable credentials supplied in-process (via
+	// SetVar/SetBundle) or via MANVI_CREDENTIAL_FD, keyed by provider -> envVar.
+	varOverrides map[string]map[string]Secret
+	// envCache caches resolved environment credentials per variable name so
 	// steady-state lookups reuse the existing frozen LockedBuffer without
 	// entering guarded. Replaced entries are dropped from the map without
 	// calling Destroy so concurrent Reveal/RevealBytes callers holding a
@@ -424,7 +612,8 @@ func NewResolver() *Resolver {
 	// The credential fd, when the host handed one, outranks every other source.
 	r := &Resolver{
 		requirements: map[string]Requirement{},
-		overrides:    fdSource(),
+		overrides:    map[string]Secret{},
+		varOverrides: fdVarSource(),
 		envCache:     map[string]Secret{},
 		fallback:     fb,
 	}
@@ -450,12 +639,21 @@ func DefaultRequirements() []Requirement {
 			// Claude Code read for a gateway. This harness does not use it,
 			// but a child that inherited it would bill the account it names.
 			Related: []string{AnthropicWorkspaceEnv, "ANTHROPIC_AUTH_TOKEN"},
+			Vars: []EnvVar{
+				{Name: "ANTHROPIC_API_KEY", Role: RolePrimarySecret},
+				{Name: AnthropicWorkspaceEnv, Role: RoleRouting},
+				{Name: "ANTHROPIC_AUTH_TOKEN", Role: RoleRelatedSecret},
+			},
 		},
 		{
 			Provider: AnthropicFallback,
 			EnvVars:  []string{AnthropicFallbackKeyEnv},
 			Doc:      "a key from a second Console organisation, used when the first is out of credit (https://console.anthropic.com/settings/keys)",
 			Related:  []string{AnthropicFallbackWorkspaceEnv},
+			Vars: []EnvVar{
+				{Name: AnthropicFallbackKeyEnv, Role: RolePrimarySecret},
+				{Name: AnthropicFallbackWorkspaceEnv, Role: RoleRouting},
+			},
 		},
 		{
 			Provider: "xai",
@@ -503,7 +701,24 @@ func DefaultRequirements() []Requirement {
 			EnvVars:  []string{"AWS_BEARER_TOKEN_BEDROCK", "AWS_SECRET_ACCESS_KEY", "AWS_PROFILE"},
 			Doc:      "AWS credentials (AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY, AWS_BEARER_TOKEN_BEDROCK, or AWS_PROFILE) for Amazon Bedrock Runtime",
 			Optional: true,
+			Vars: []EnvVar{
+				{Name: "AWS_BEARER_TOKEN_BEDROCK", Role: RolePrimarySecret},
+				{Name: "AWS_SECRET_ACCESS_KEY", Role: RolePrimarySecret},
+				{Name: "AWS_ACCESS_KEY_ID", Role: RoleCompanionSecret},
+				{Name: "AWS_SESSION_TOKEN", Role: RoleCompanionSecret},
+				{Name: "AWS_PROFILE", Role: RoleRouting},
+			},
 		},
+	}
+}
+
+// invalidateProviderCacheLocked drops cached environment secrets for all
+// variables belonging to provider. Caller holds r.mu for writing.
+func (r *Resolver) invalidateProviderCacheLocked(provider string) {
+	if req, ok := r.requirements[provider]; ok {
+		for _, name := range req.AllEnvVars() {
+			delete(r.envCache, name)
+		}
 	}
 }
 
@@ -511,16 +726,76 @@ func DefaultRequirements() []Requirement {
 func (r *Resolver) Require(req Requirement) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.requirements == nil {
+		r.requirements = map[string]Requirement{}
+	}
+	r.invalidateProviderCacheLocked(req.Provider)
 	r.requirements[req.Provider] = req
-	delete(r.envCache, req.Provider)
+	for _, name := range req.AllEnvVars() {
+		delete(r.envCache, name)
+	}
 }
 
 // Set supplies a credential in-process, bypassing the environment.
 func (r *Resolver) Set(provider string, secret Secret) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.overrides == nil {
+		r.overrides = map[string]Secret{}
+	}
 	r.overrides[provider] = secret
-	delete(r.envCache, provider)
+	r.invalidateProviderCacheLocked(provider)
+}
+
+// SetVar supplies one named credential variable for provider in-process,
+// bypassing the environment. Passing a zero Secret clears the override for
+// envVar.
+func (r *Resolver) SetVar(provider, envVar string, secret Secret) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.varOverrides == nil {
+		r.varOverrides = map[string]map[string]Secret{}
+	}
+	if !secret.Present() {
+		if m := r.varOverrides[provider]; m != nil {
+			delete(m, envVar)
+			if len(m) == 0 {
+				delete(r.varOverrides, provider)
+			}
+		}
+	} else {
+		if r.varOverrides[provider] == nil {
+			r.varOverrides[provider] = map[string]Secret{}
+		}
+		r.varOverrides[provider][envVar] = secret
+	}
+	delete(r.envCache, envVar)
+}
+
+// SetBundle supplies multiple named credential variables for provider
+// in-process, bypassing the environment.
+func (r *Resolver) SetBundle(provider string, secrets map[string]Secret) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.varOverrides == nil {
+		r.varOverrides = map[string]map[string]Secret{}
+	}
+	for envVar, secret := range secrets {
+		if !secret.Present() {
+			if m := r.varOverrides[provider]; m != nil {
+				delete(m, envVar)
+			}
+		} else {
+			if r.varOverrides[provider] == nil {
+				r.varOverrides[provider] = map[string]Secret{}
+			}
+			r.varOverrides[provider][envVar] = secret
+		}
+		delete(r.envCache, envVar)
+	}
+	if len(r.varOverrides[provider]) == 0 {
+		delete(r.varOverrides, provider)
+	}
 }
 
 // Resolve returns the credential for a provider, or *ErrMissing naming every
@@ -530,13 +805,40 @@ func (r *Resolver) Resolve(provider string) (Secret, error) {
 	return r.resolve(provider, true)
 }
 
+// resolveEnvVar looks up a single environment variable via lookup, trims it,
+// and returns a cached frozen LockedBuffer when unchanged, sealing on miss.
+func (r *Resolver) resolveEnvVar(name string, lookup func(string) (string, bool)) (Secret, bool, error) {
+	value, ok := lookup(name)
+	if !ok {
+		return Secret{}, false, nil
+	}
+	// A variable that is set but empty is a misconfiguration, not a
+	// credential. Treating it as present produces a 401 that looks like
+	// a bad key rather than a missing one.
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return Secret{}, false, nil
+	}
+	r.mu.RLock()
+	cached, hasCached := r.envCache[name]
+	r.mu.RUnlock()
+	if hasCached && cached.matches(name, []byte(trimmed)) {
+		return cached, true, nil
+	}
+	secret, err := r.sealAndCacheVar(name, trimmed)
+	if err != nil {
+		return Secret{}, false, err
+	}
+	return secret, true, nil
+}
+
 // resolve is Resolve, consulting the fallback only when asked to: a report of
 // what is present must not read a secret to find out.
 func (r *Resolver) resolve(provider string, useFallback bool) (Secret, error) {
 	r.mu.RLock()
 	req, known := r.requirements[provider]
 	override, hasOverride := r.overrides[provider]
-	cached, hasCached := r.envCache[provider]
+	varOverrides := copyVarMap(r.varOverrides[provider])
 	lookup := r.lookup
 	r.mu.RUnlock()
 
@@ -556,18 +858,18 @@ func (r *Resolver) resolve(provider string, useFallback bool) (Secret, error) {
 		lookup = os.LookupEnv
 	}
 	for _, name := range req.EnvVars {
-		if value, ok := lookup(name); ok {
-			// A variable that is set but empty is a misconfiguration, not a
-			// credential. Treating it as present produces a 401 that looks like
-			// a bad key rather than a missing one.
-			trimmed := strings.TrimSpace(value)
-			if trimmed == "" {
-				continue
+		if ov, ok := varOverrides[name]; ok && ov.Present() {
+			if ov.err != nil {
+				return Secret{}, ov.err
 			}
-			if hasCached && cached.matches(name, []byte(trimmed)) {
-				return cached, nil
-			}
-			return r.sealAndCache(provider, trimmed, name)
+			return ov, nil
+		}
+		secret, ok, err := r.resolveEnvVar(name, lookup)
+		if err != nil {
+			return Secret{}, err
+		}
+		if ok {
+			return secret, nil
 		}
 	}
 	if useFallback && r.fallback != nil {
@@ -592,14 +894,131 @@ func (r *Resolver) resolve(provider string, useFallback bool) (Secret, error) {
 	return Secret{}, &ErrMissing{Provider: provider, EnvVars: req.EnvVars, Doc: req.Doc}
 }
 
-// sealAndCache seals an environment credential and caches it under r.mu.
-// Double-checked locking prevents concurrent cold lookups from allocating
-// duplicate locked buffers, and replacing an entry never destroys the previous
-// buffer while concurrent Reveal or RevealBytes calls may still be reading it.
-func (r *Resolver) sealAndCache(provider, value, source string) (Secret, error) {
+// ResolveBundle resolves all primary and companion secret fields declared for
+// provider into a Bundle keyed by variable name. Overrides (Set, SetVar,
+// SetBundle, and MANVI_CREDENTIAL_FD) take precedence over the environment.
+//
+// For non-optional providers, ResolveBundle returns *ErrMissing when no
+// credential field is present. For optional providers (such as bedrock), an
+// empty Bundle and nil error are returned when nothing is set. Any seal error
+// fails closed and is returned immediately.
+func (r *Resolver) ResolveBundle(provider string) (Bundle, error) {
+	r.mu.RLock()
+	req, known := r.requirements[provider]
+	override, hasOverride := r.overrides[provider]
+	varOverrides := copyVarMap(r.varOverrides[provider])
+	lookup := r.lookup
+	r.mu.RUnlock()
+
+	if !known {
+		return Bundle{}, fmt.Errorf("credentials: no requirement registered for provider %q", provider)
+	}
+	if lookup == nil {
+		lookup = os.LookupEnv
+	}
+
+	secrets := map[string]Secret{}
+	hasPrimary := false
+
+	// Apply provider-level override from Set(provider, secret).
+	if hasOverride && override.Present() {
+		if override.err != nil {
+			return Bundle{}, override.err
+		}
+		target := ""
+		if _, ok := req.roleOf(override.Source()); ok {
+			target = override.Source()
+		} else if len(req.EnvVars) > 0 {
+			target = req.EnvVars[0]
+		}
+		if target != "" {
+			secrets[target] = override
+			hasPrimary = true
+		}
+	}
+
+	// Resolve all primary and companion secret variables.
+	for _, v := range req.EffectiveVars() {
+		if v.Role != RolePrimarySecret && v.Role != RoleCompanionSecret {
+			continue
+		}
+		if _, already := secrets[v.Name]; already {
+			continue
+		}
+		if ov, ok := varOverrides[v.Name]; ok && ov.Present() {
+			if ov.err != nil {
+				return Bundle{}, ov.err
+			}
+			secrets[v.Name] = ov
+			if v.Role == RolePrimarySecret {
+				hasPrimary = true
+			}
+			continue
+		}
+		secret, ok, err := r.resolveEnvVar(v.Name, lookup)
+		if err != nil {
+			return Bundle{}, err
+		}
+		if ok {
+			secrets[v.Name] = secret
+			if v.Role == RolePrimarySecret {
+				hasPrimary = true
+			}
+		}
+	}
+
+	// Consult fallback if no primary credential was found.
+	if !hasPrimary && r.fallback != nil {
+		secret, ok, err := r.fallback.Resolve(provider)
+		if err != nil {
+			if len(secrets) == 0 && !req.Optional {
+				return Bundle{}, &ErrMissing{Provider: provider, EnvVars: req.EnvVars, Doc: req.Doc, Reason: err.Error()}
+			}
+		} else if ok && secret.Present() {
+			if secret.err != nil {
+				return Bundle{}, secret.err
+			}
+			target := ""
+			if _, ok := req.roleOf(secret.Source()); ok {
+				target = secret.Source()
+			} else if len(req.EnvVars) > 0 {
+				target = req.EnvVars[0]
+			}
+			if target != "" {
+				secrets[target] = secret
+			}
+		}
+	}
+
+	if len(secrets) == 0 {
+		if req.Optional {
+			return Bundle{provider: provider}, nil
+		}
+		return Bundle{}, &ErrMissing{Provider: provider, EnvVars: req.EnvVars, Doc: req.Doc}
+	}
+	return Bundle{provider: provider, secrets: secrets}, nil
+}
+
+func copyVarMap(m map[string]Secret) map[string]Secret {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make(map[string]Secret, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+// sealAndCacheVar seals an environment credential and caches it under r.mu by
+// variable name. Double-checked locking prevents concurrent cold lookups from
+// allocating duplicate locked buffers, and replacing an entry never destroys
+// the previous buffer while concurrent Reveal or RevealBytes calls may still be
+// reading it.
+func (r *Resolver) sealAndCacheVar(source, value string) (Secret, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if cached, ok := r.envCache[provider]; ok && cached.matches(source, []byte(value)) {
+	if cached, ok := r.envCache[source]; ok && cached.matches(source, []byte(value)) {
 		return cached, nil
 	}
 	secret, err := seal(value, source)
@@ -609,7 +1028,7 @@ func (r *Resolver) sealAndCache(provider, value, source string) (Secret, error) 
 	if r.envCache == nil {
 		r.envCache = map[string]Secret{}
 	}
-	r.envCache[provider] = secret
+	r.envCache[source] = secret
 	return secret, nil
 }
 
@@ -850,26 +1269,110 @@ func (s *Scrubber) WatchValue(value, source string) {
 	s.Watch(NewSecret(value, source))
 }
 
-// WatchAll adds every credential a resolver can currently produce.
+// WatchAll adds every secret credential a resolver can currently produce across
+// all declared secret roles (primary, companion, and secret related variables),
+// in-process overrides, credential-fd overrides, and fallback credentials.
+// Non-secret routing fields (RoleRouting) are excluded from scrubbing.
 //
-// A provider with no credential is skipped. One whose credential is set but
-// cannot be resolved — it could not be sealed — unarms the scrubber: the value
-// is still in this process's environment, where a child or an error body can
-// echo it, and the scrubber does not hold it.
+// An unset variable is skipped. One that is set but cannot be sealed unarms
+// the scrubber: the value is still in this process's environment, where a child
+// or an error body can echo it, and the scrubber does not hold it.
 func (s *Scrubber) WatchAll(r *Resolver) {
+	if r == nil {
+		return
+	}
+	r.mu.RLock()
+	lookup := r.lookup
+	fallback := r.fallback
+	r.mu.RUnlock()
+	if lookup == nil {
+		lookup = os.LookupEnv
+	}
+
 	for _, name := range r.providers() {
-		secret, err := r.Resolve(name)
-		var missing *ErrMissing
-		switch {
-		case errors.As(err, &missing):
-			continue
-		case err != nil:
-			s.mu.Lock()
-			s.markUnarmed(err)
-			s.mu.Unlock()
+		r.mu.RLock()
+		req, known := r.requirements[name]
+		override, hasOverride := r.overrides[name]
+		varOverrides := copyVarMap(r.varOverrides[name])
+		r.mu.RUnlock()
+		if !known {
 			continue
 		}
-		s.Watch(secret)
+
+		hasPrimary := false
+
+		// 1. Provider-level override (Set).
+		if hasOverride && override.Present() {
+			if override.err != nil {
+				s.mu.Lock()
+				s.markUnarmed(override.err)
+				s.mu.Unlock()
+			} else {
+				s.Watch(override)
+			}
+			hasPrimary = true
+		}
+
+		// 2. Per-variable overrides (SetVar / SetBundle / MANVI_CREDENTIAL_FD).
+		for envVar, ov := range varOverrides {
+			role, declared := req.roleOf(envVar)
+			if declared && !role.IsSecret() {
+				continue
+			}
+			if !ov.Present() {
+				continue
+			}
+			if ov.err != nil {
+				s.mu.Lock()
+				s.markUnarmed(ov.err)
+				s.mu.Unlock()
+			} else {
+				s.Watch(ov)
+			}
+			if !declared || role == RolePrimarySecret {
+				hasPrimary = true
+			}
+		}
+
+		// 3. Every declared secret variable across all secret roles.
+		for _, v := range req.EffectiveVars() {
+			if !v.Role.IsSecret() {
+				continue
+			}
+			secret, ok, err := r.resolveEnvVar(v.Name, lookup)
+			if err != nil {
+				s.mu.Lock()
+				s.markUnarmed(err)
+				s.mu.Unlock()
+				continue
+			}
+			if !ok {
+				continue
+			}
+			s.Watch(secret)
+			if v.Role == RolePrimarySecret {
+				hasPrimary = true
+			}
+		}
+
+		// 4. Fallback credential when no primary override or primary env var was set.
+		if !hasPrimary && fallback != nil {
+			secret, ok, err := fallback.Resolve(name)
+			if err != nil {
+				// Fallback errors mean this process holds no key for the
+				// provider (same contract as Resolve returning *ErrMissing).
+				continue
+			}
+			if ok && secret.Present() {
+				if secret.err != nil {
+					s.mu.Lock()
+					s.markUnarmed(secret.err)
+					s.mu.Unlock()
+				} else {
+					s.Watch(secret)
+				}
+			}
+		}
 	}
 }
 
