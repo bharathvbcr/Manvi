@@ -202,7 +202,9 @@ func TestExternalDriversTimeoutNeverEmitServingStarvation(t *testing.T) {
 			time.Now(),
 			"claude-sonnet-4-6",
 			func() codingagent.Effective { return codingagent.Effective{Model: "claude-sonnet-4-6"} },
-			func(_ context.Context) (codingagent.Event, error) { return codingagent.Event{}, context.DeadlineExceeded },
+			func(_ context.Context) (codingagent.Event, error) {
+				return codingagent.Event{}, context.DeadlineExceeded
+			},
 			func(_ context.Context, _ codingagent.Request, _ codingagent.Response) error { return nil },
 			func() (codingagent.Exit, error) { return codingagent.Exit{Code: 124}, nil },
 		)
