@@ -199,17 +199,17 @@ type schemaNode struct {
 	enumVals []any
 
 	// Object keywords
-	propKeys             []string // sorted keys of properties
-	properties           map[string]*schemaNode
-	patternProperties    []patternProp
-	required             []string
-	hasAdditionalProps   bool
-	additionalPropsBool  *bool
-	additionalPropsNode  *schemaNode
-	hasMinProperties     bool
-	minProperties        int
-	hasMaxProperties     bool
-	maxProperties        int
+	propKeys            []string // sorted keys of properties
+	properties          map[string]*schemaNode
+	patternProperties   []patternProp
+	required            []string
+	hasAdditionalProps  bool
+	additionalPropsBool *bool
+	additionalPropsNode *schemaNode
+	hasMinProperties    bool
+	minProperties       int
+	hasMaxProperties    bool
+	maxProperties       int
 
 	// Array keywords
 	prefixItems []*schemaNode
