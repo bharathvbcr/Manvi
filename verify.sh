@@ -1501,6 +1501,15 @@ else
   notcovered 'node not on PATH — benchmark documentation drift was not checked'
 fi
 
+step "Docs — harness parity matrix matches docs/parity/harness.json"
+if have node; then
+  node --test scripts/check-parity-matrix.test.mjs || fail "harness parity matrix unit tests failed"
+  npm run check:parity-matrix || fail "docs/parity/harness.json or docs/parity/harness.md failed validation — run npm run gen:parity-matrix"
+  printf '    covered: docs/parity/harness.json passes schema and citation checks and matches docs/parity/harness.md\n'
+else
+  notcovered 'node not on PATH — harness parity matrix was not checked'
+fi
+
 # GitHub's dependency graph does not read bun.lock, so Dependabot raises no
 # alert for anything under mermaid or jsdom. bun audit reads the lockfile
 # itself — no install needed — against the GitHub advisory database.

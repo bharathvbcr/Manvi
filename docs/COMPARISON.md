@@ -6,7 +6,9 @@ Most coding-agent frameworks and evaluation harnesses (e.g., SWE-agent, SWE-benc
 
 ---
 
-## Architectural & Feature Comparison Matrix
+## Architectural Summary & Versioned Parity Matrix
+
+For a named, version-pinned, source-cited capability matrix comparing **Manvi** against **Claude Code**, **Codex CLI**, **OpenCode**, **Aider**, and **Pi** across 7 dimensions (with explicit `unverified` markers for unmeasured benchmark cells), see the [**Manvi Harness Parity Matrix**](parity/harness.md) ([source JSON](parity/harness.json)).
 
 <!-- BEGIN GENERATED: comparison-benchmark-status -->
 > **Benchmark status: unverified (no committed head-to-head MANVI runs yet).**
@@ -14,19 +16,21 @@ Most coding-agent frameworks and evaluation harnesses (e.g., SWE-agent, SWE-benc
 > No committed head-to-head MANVI benchmark manifests currently exist under `bench/published/`. Startup latency, loopback endpoint discovery latency, local-model warm-vs-cold prefill latency, tool-dispatch latency, and head-to-head comparisons against other coding-agent harnesses (such as SWE-agent, OpenHands, Aider, Claude Code, Pi, Oh My Pi, or Kon) are **unmeasured / unverified** in this repository. Note that [`bench/`](../bench/README.md) is a stdlib-only Python Meta-Harness ablation rig ("deliberately *not* MANVI") rather than a head-to-head benchmark of MANVI. To publish measured figures here, commit a validated v1 manifest matching [`bench/summary.schema.json`](../bench/summary.schema.json) under `bench/published/<run_id>/summary.json` and run `npm run gen:benchmark-docs`.
 <!-- END GENERATED: comparison-benchmark-status -->
 
-| Dimension | Typical Agent Harnesses (SWE-agent, OpenHands, Python Frameworks) | Interactive Coding CLIs (Aider, Claude Code) | **MANVI Harness** |
-|---|---|---|---|
-| **Runtime & Binary Footprint** | Typically distributed as Python or Node.js packages with virtualenvs or container runtimes. | Mix of Python packages (e.g., Aider) and native executables (e.g., Claude Code). | **Go 1.27.5 + Rust 1.100.0**. Single Go binary (static on Linux; macOS/Linux release builds link the Gusset archive for `manvi gusset-check` only — policy pattern matching runs in Go's `fnmatch` on every platform; companion Rust components run over stdio). Startup latency is unmeasured here. |
-| **Safety & Policy Sandboxing** | Uncontained shell execution (relies purely on external Docker) or naive regex blocklists; easily bypassed by subshells. | Basic confirm prompts or global permissions; no multi-tiered policy engine. | **6-Rung Policy Ladder** (Root Containment → Immutable Hard Rules → Soft Rules → Grants Ledger → Postures → Operator Escalation). |
-| **Outcome Semantics & Truth** | Binary pass/fail or unverified exit codes; missing tools or unexecuted checks often masquerade as passing. | Ad-hoc stdout messages; no formal classification of relaxed or degraded rules. | **5 Explicit Semantic States**: `Passed` (clean), `Blocked` (refusal), `Granted` (audited override), `Demoted` (relaxed by posture), `Degraded` (missing tooling). |
-| **Non-Cheating Invariant** | Non-existent; tests that fail to run or skip assertions are commonly recorded as clean passes. | Non-existent; relies on human inspection in the loop. | **Strictly Enforced**: *"A check that did not run must never report the same result as a check that ran and passed. A grant that cleared a rule must never report as a clean pass."* |
-| **Multi-Agent Mutual Exclusion** | In-memory queues, Python `asyncio` locks, or Redis; locks orphaned on process crashes. | Single-agent interactive focus; no distributed multi-task locking. | **SQLite Storage Mutex**: Enforced by a partial unique index (`WHERE status = 'active'`) with cryptographic tokens and bounded TTLs. |
-| **Cancellation Handling** | Cancellation (`Ctrl+C`) aborts the process immediately, leaving held locks orphaned until timeout. | Process terminates abruptly. | **Clean Cancellation Guarantee**: Releases held leases using a fresh, uncancelled context on interrupt. |
-| **Local LLM Engineering (Ollama / MLX / vLLM / llama.cpp)** | Generic OpenAI client. Rewriting history can invalidate KV prefix caching and trigger full prompt re-prefill; truncated tool calls can abort turns. | Cloud-first; local models often suffer from output truncation and unparsed function call formats. | **First-Class Local Engine**: Append-only compaction designed to preserve KV prefix reuse, loopback endpoint discovery, wire-level XML/Hermes recovery, prefilled `<think>` sanitization, recoverable truncation. |
-| **Verification & Rigor Beyond Exit Codes** | Only checks `exit code 0` of test runner. Agents can comment out tests, add fake returns, or inject `TODO` mocks. | Git diff shown to user; no automated anti-stub scanning or diff-coverage intersection. | **`dc-verify` Rust Engine**: Semantic diff-to-scope conformance, anti-stub/TODO rigor gates, and line-level diff coverage bitsets (`-coverprofile`, LCOV). |
-| **Model Context Integrity** | Context accumulated in volatile memory arrays; model-visible prompt drifts from saved logs. | In-memory conversation state. | **Session Log Invariant**: Context projected on demand from the append-only session log; asserted byte-for-byte before every LLM stream. |
-| **Host Integration Protocol** | Monolithic CLI / web UI or Python imports only; embedding requires bundling the entire interpreter. | Proprietary CLI / protocol. | **`manvi serve` Stdio Host Plane**: Zero-cgo NDJSON protocol over stdio for IDEs, extensions, and host processes. |
-| **Interactive Terminal Interface** | Basic scrolling terminal prints or heavyweight web UIs requiring browser/server stacks. | Standard line-by-line CLI. | **Modern Elm-Loop TUI**: Multi-session tab strip, dynamic live theme switcher (`/theme`), zero-allocation damage-diff rendering. |
+The table below summarizes **MANVI's own architectural properties**; dated competitor comparisons live exclusively in [`docs/parity/harness.md`](parity/harness.md) so unverified competitor claims are never mixed with MANVI design facts.
+
+| Dimension | **MANVI Harness** |
+|---|---|
+| **Runtime & Binary Footprint** | **Go 1.27.5 + Rust 1.100.0**. Single Go binary (static on Linux; macOS/Linux release builds link the Gusset archive for `manvi gusset-check` only — policy pattern matching runs in Go's `fnmatch` on every platform; companion Rust components run over stdio). Startup latency is unmeasured here. |
+| **Safety & Policy Sandboxing** | **6-Rung Policy Ladder** (Root Containment → Immutable Hard Rules → Soft Rules → Grants Ledger → Postures → Operator Escalation). |
+| **Outcome Semantics & Truth** | **5 Explicit Semantic States**: `Passed` (clean), `Blocked` (refusal), `Granted` (audited override), `Demoted` (relaxed by posture), `Degraded` (missing tooling). |
+| **Non-Cheating Invariant** | **Strictly Enforced**: *"A check that did not run must never report the same result as a check that ran and passed. A grant that cleared a rule must never report as a clean pass."* |
+| **Multi-Agent Mutual Exclusion** | **SQLite Storage Mutex**: Enforced by a partial unique index (`WHERE status = 'active'`) with cryptographic tokens and bounded TTLs. |
+| **Cancellation Handling** | **Clean Cancellation Guarantee**: Releases held leases using a fresh, uncancelled context on interrupt. |
+| **Local LLM Engineering (Ollama / MLX / vLLM / llama.cpp)** | **First-Class Local Engine**: Append-only compaction designed to preserve KV prefix reuse, loopback endpoint discovery, wire-level XML/Hermes recovery, prefilled `<think>` sanitization, recoverable truncation. |
+| **Verification & Rigor Beyond Exit Codes** | **`dc-verify` Rust Engine**: Semantic diff-to-scope conformance, anti-stub/TODO rigor gates, and line-level diff coverage bitsets (`-coverprofile`, LCOV). |
+| **Model Context Integrity** | **Session Log Invariant**: Context projected on demand from the append-only session log; asserted byte-for-byte before every LLM stream. |
+| **Host Integration Protocol** | **`manvi serve` Stdio Host Plane**: Zero-cgo NDJSON protocol over stdio for IDEs, extensions, and host processes. |
+| **Interactive Terminal Interface** | **Modern Elm-Loop TUI**: Multi-session tab strip, dynamic live theme switcher (`/theme`), zero-allocation damage-diff rendering. |
 
 ---
 
