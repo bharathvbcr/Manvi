@@ -349,6 +349,7 @@ func TestLiveDevmapCoreAndExtendedCodeQueries(t *testing.T) {
 		{"ext_access", map[string]any{"kind": "access", "query": "TotalCalls", "depth": 2, "budget": 2000, "limit": 50}},
 		{"ext_writers", map[string]any{"kind": "writers", "query": "TotalCalls", "depth": 2, "budget": 2000, "limit": 50}},
 		{"ext_clones", map[string]any{"kind": "clones", "budget": 2000}},
+		{"ext_repo_map", map[string]any{"kind": "repo_map", "budget": 2000}},
 		{"ext_dead", map[string]any{"kind": "dead"}},
 	}
 

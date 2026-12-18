@@ -217,7 +217,10 @@ func (l *Log) RecordStale(drops []StaleDrop, provider, model string) error {
 	if len(order) == 0 {
 		return nil
 	}
-	events := l.snapshot()
+	events, err := l.eventsOfType(ProvenanceDropped)
+	if err != nil {
+		return err
+	}
 	for _, reason := range order {
 		recorded, err := latestDropIndexes(events, reason)
 		if err != nil {
