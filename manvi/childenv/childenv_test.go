@@ -16,6 +16,7 @@ func TestWithheldNamesEveryProviderCredentialAHostInjects(t *testing.T) {
 		"ANTHROPIC_API_KEY", "ANTHROPIC_WORKSPACE_ID", "ANTHROPIC_AUTH_TOKEN",
 		"ANTHROPIC_API_KEY_FALLBACK", "ANTHROPIC_WORKSPACE_ID_FALLBACK",
 		"OPENAI_API_KEY", "XAI_API_KEY", "GROK_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "LOCAL_API_KEY",
+		"MANVI_PR_REVIEW_SIGNING_KEY_FILE",
 	} {
 		if !slices.Contains(got, name) {
 			t.Errorf("Withheld() = %q, missing %s", got, name)
@@ -23,6 +24,12 @@ func TestWithheldNamesEveryProviderCredentialAHostInjects(t *testing.T) {
 	}
 	if !slices.IsSorted(got) || len(slices.Compact(slices.Clone(got))) != len(got) {
 		t.Errorf("Withheld() = %q, want sorted with each name once", got)
+	}
+	// Mutating the returned slice must not affect subsequent calls.
+	orig := slices.Clone(got)
+	got[0] = "MUTATED"
+	if !slices.Equal(Withheld(), orig) {
+		t.Errorf("Withheld() returned shared state: got %q, want %q", Withheld(), orig)
 	}
 }
 
@@ -65,6 +72,7 @@ func TestGitWithholdsProviderCredentialsAndKeepsWhatGitNeeds(t *testing.T) {
 func TestWithoutProviderCredentialsKeepsEverythingElse(t *testing.T) {
 	in := []string{
 		"ANTHROPIC_API_KEY=k", "ANTHROPIC_WORKSPACE_ID=w", "ANTHROPIC_AUTH_TOKEN=t", "OPENAI_API_KEY=o",
+		"MANVI_PR_REVIEW_SIGNING_KEY_FILE=/secret/pr-review.key.json",
 		"PATH=/bin", "GH_TOKEN=forge", "CLAUDE_CODE_OAUTH_TOKEN=login", "ANTHROPIC_BASE_URL=https://gw",
 	}
 	got := WithoutProviderCredentials(in)
@@ -79,9 +87,12 @@ func TestWithoutProviderCredentialsKeepsEverythingElse(t *testing.T) {
 
 func TestInheritWithholdsFromThisProcessEnvironment(t *testing.T) {
 	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-parent")
+	t.Setenv("MANVI_PR_REVIEW_SIGNING_KEY_FILE", "/secret/pr-review.key.json")
 	t.Setenv("PATH", "/usr/bin")
 	env := Inherit()
-	if slices.Contains(env, "ANTHROPIC_API_KEY=sk-ant-parent") || !slices.Contains(env, "PATH=/usr/bin") {
+	if slices.Contains(env, "ANTHROPIC_API_KEY=sk-ant-parent") ||
+		slices.Contains(env, "MANVI_PR_REVIEW_SIGNING_KEY_FILE=/secret/pr-review.key.json") ||
+		!slices.Contains(env, "PATH=/usr/bin") {
 		t.Fatalf("Inherit() = %q", env)
 	}
 }

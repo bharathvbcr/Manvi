@@ -2428,36 +2428,32 @@ type stepTally struct {
 	forceNoProgress bool
 }
 
-// dispatchCalls runs one response's tool calls in order, recording each call,
-// what the gate made of it, and its result.
+// dispatchCalls runs one response's tool calls, overlapping non-conflicting
+// calls through the shared read-write barrier scheduler while keeping
+// admission, ToolCall logging, accounting, and ToolResult recording strictly
+// serial in original call order.
 func (l *Loop) dispatchCalls(ctx context.Context, out *Outcome, calls []llm.ToolCallBlock) (stepTally, error) {
 	var tally stepTally
 	single := l.singleLookup(calls)
 	if !single {
 		l.serialLookups = 0
 	}
-	for _, call := range calls {
-		if err := ctx.Err(); err != nil {
+	for i := 0; i < len(calls); {
+		if l.isOpaqueCall(calls[i]) {
+			if err := l.dispatchSingleOpaque(ctx, out, &tally, calls[i]); err != nil {
+				return tally, err
+			}
+			i++
+			continue
+		}
+		j := i + 1
+		for j < len(calls) && !l.isOpaqueCall(calls[j]) {
+			j++
+		}
+		if err := l.dispatchSegment(ctx, out, &tally, calls[i:j]); err != nil {
 			return tally, err
 		}
-		if _, err := l.log.Append(session.ToolCall, session.ToolCallData{
-			ID: call.ID, Name: call.Name, Arguments: call.Arguments,
-		}); err != nil {
-			return tally, err
-		}
-
-		result, err := l.runCall(ctx, out, &tally, call)
-		if err != nil {
-			return tally, err
-		}
-		out.ToolCalls++
-
-		if err := l.recordCall(out, call, result); err != nil {
-			return tally, err
-		}
-		if err := ctx.Err(); err != nil {
-			return tally, err
-		}
+		i = j
 	}
 	if single {
 		l.serialLookups++

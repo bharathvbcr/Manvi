@@ -12,13 +12,15 @@
  *   node scripts/sync-devcouncil-pin.mjs --tag v0.3.0 [--dry-run]
  *   node scripts/sync-devcouncil-pin.mjs --manifest /path/to/release-compat.json [--root DIR] [--dry-run]
  */
-import { readFileSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const DEFAULT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const DEVCOUNCIL_REPO = "https://github.com/bharathvbcr/DevCouncil";
-const TAG_RE = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+const TAG_RE = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?$/;
+const STABLE_TAG_RE = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 const SHA40_RE = /^[0-9a-f]{40}$/;
 const SHA64_RE = /^[0-9a-f]{64}$/;
 export const REQUIRED_ANALYSIS_BINARIES = Object.freeze([
@@ -69,6 +71,15 @@ export function validateCompatManifest(manifest, expectedTag) {
   ) {
     throw new Error("manifest is missing schemas.devmap_store.current_schema_version");
   }
+  if (manifest.schemas.research_ledger !== undefined) {
+    const rl = manifest.schemas.research_ledger;
+    if (!rl || typeof rl !== "object" || !Number.isInteger(rl.schema_version) || rl.schema_version < 1) {
+      throw new Error("manifest schemas.research_ledger.schema_version must be a positive integer");
+    }
+    if (rl.sha256 !== undefined && (typeof rl.sha256 !== "string" || !SHA64_RE.test(rl.sha256))) {
+      throw new Error(`malformed schemas.research_ledger.sha256 in manifest: ${JSON.stringify(rl.sha256)}`);
+    }
+  }
   if (!Array.isArray(manifest.analysis_binaries)) {
     throw new Error("manifest is missing analysis_binaries array");
   }
@@ -85,7 +96,11 @@ export function validateCompatManifest(manifest, expectedTag) {
       throw new Error(`manifest companion_binaries is missing required binary: ${bin}`);
     }
   }
-  if (!Array.isArray(manifest.installers) || !manifest.installers.some((i) => i?.name === "devmap-cli-installer.sh")) {
+  const isStableRelease = STABLE_TAG_RE.test(manifest.tag);
+  if (!Array.isArray(manifest.installers)) {
+    throw new Error("manifest is missing installers array");
+  }
+  if (isStableRelease && !manifest.installers.some((i) => i?.name === "devmap-cli-installer.sh")) {
     throw new Error("manifest does not list devmap-cli-installer.sh");
   }
   for (const inst of manifest.installers) {
@@ -93,7 +108,7 @@ export function validateCompatManifest(manifest, expectedTag) {
       throw new Error(`malformed installer entry in manifest: ${JSON.stringify(inst)}`);
     }
   }
-  if (!Array.isArray(manifest.archives) || manifest.archives.length === 0) {
+  if (!Array.isArray(manifest.archives) || (isStableRelease && manifest.archives.length === 0)) {
     throw new Error("manifest lists no archives");
   }
   for (const arch of manifest.archives) {
@@ -101,6 +116,48 @@ export function validateCompatManifest(manifest, expectedTag) {
       throw new Error(`malformed archive entry in manifest: ${JSON.stringify(arch)}`);
     }
   }
+}
+
+/**
+ * Verify that Manvi's contracts/research-ledger.schema.json matches the digest
+ * declared in a DevCouncil release-compat manifest and/or a sibling DevCouncil
+ * checkout's protocols/research-ledger/v1.schema.json.
+ * @param {object} opts
+ * @param {string} [opts.root]
+ * @param {any} [opts.manifest]
+ * @param {string} [opts.devcouncilRoot]
+ */
+export function verifyResearchLedgerSchemaParity({
+  root = DEFAULT_ROOT,
+  manifest = undefined,
+  devcouncilRoot = undefined,
+} = {}) {
+  const localRel = "contracts/research-ledger.schema.json";
+  const localPath = path.join(root, localRel);
+  if (!existsSync(localPath)) {
+    throw new Error(`missing ${localRel}; cannot verify research ledger schema parity`);
+  }
+  const localBytes = readFileSync(localPath);
+  const localSha = createHash("sha256").update(localBytes).digest("hex");
+
+  const expectedSha = manifest?.schemas?.research_ledger?.sha256;
+  if (expectedSha && localSha !== expectedSha) {
+    throw new Error(
+      `${localRel} sha256 ${localSha} differs from DevCouncil release-compat manifest sha256 ${expectedSha}`,
+    );
+  }
+  if (devcouncilRoot) {
+    const mirrorRel = "protocols/research-ledger/v1.schema.json";
+    const mirrorPath = path.join(devcouncilRoot, mirrorRel);
+    if (!existsSync(mirrorPath)) {
+      throw new Error(`missing ${mirrorRel} in ${devcouncilRoot}`);
+    }
+    const mirrorBytes = readFileSync(mirrorPath);
+    if (!localBytes.equals(mirrorBytes)) {
+      throw new Error(`${localRel} differs from DevCouncil ${mirrorRel}`);
+    }
+  }
+  return { localSha };
 }
 
 /**
@@ -112,6 +169,9 @@ export function validateCompatManifest(manifest, expectedTag) {
  */
 export function applyPinSync({ root = DEFAULT_ROOT, manifest, dryRun = false }) {
   validateCompatManifest(manifest);
+  if (manifest.schemas?.research_ledger?.sha256) {
+    verifyResearchLedgerSchemaParity({ root, manifest });
+  }
   const updated = [];
 
   // 1. scripts/module-pins.txt

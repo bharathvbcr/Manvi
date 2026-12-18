@@ -1714,6 +1714,53 @@ check("bench/ci/replay-baseline.json records tool_call_telemetry and *_rate_per_
       and replay_base_doc["provenance"]["replay-ci-model|manvi"]["protocol"]["runner"] == "manvibench",
       str(replay_cell))
 
+# ------------------------- shared protocol builder & validator
+print("shared protocol builder & validator (build_protocol_stamp / validate_protocol_stamp)")
+from mh.pool import (BOOL_PROTOCOL_KEYS, build_protocol_stamp,  # noqa: E402
+                     validate_protocol_stamp)
+
+_built_default = build_protocol_stamp()
+check("build_protocol_stamp initializes all PROTOCOL_KEYS and protocol_schema_version",
+      _built_default.get("protocol_schema_version") == PROTOCOL_SCHEMA_VERSION
+      and all(k in _built_default for k in PROTOCOL_KEYS),
+      str(sorted(set(PROTOCOL_KEYS) - set(_built_default))))
+check("build_protocol_stamp defaults every BOOL_PROTOCOL_KEYS entry to False",
+      all(_built_default.get(k) is False for k in BOOL_PROTOCOL_KEYS),
+      str({k: _built_default.get(k) for k in BOOL_PROTOCOL_KEYS}))
+check("build_protocol_stamp produces a self-consistent stamp (protocol_drift(p, p) == [])",
+      protocol_drift(_built_default, _built_default) == [],
+      str(protocol_drift(_built_default, _built_default)))
+
+for _bk in BOOL_PROTOCOL_KEYS:
+    for _bad_val in (None, "false", 0):
+        _rejected = False
+        try:
+            build_protocol_stamp(**{_bk: _bad_val})
+        except ValueError:
+            _rejected = True
+        check(f"build_protocol_stamp rejects non-bool {_bk}={_bad_val!r}", _rejected)
+
+_missing_key_rejected = False
+try:
+    _bad_missing = dict(_built_default)
+    del _bad_missing["max_steps"]
+    validate_protocol_stamp(_bad_missing)
+except ValueError:
+    _missing_key_rejected = True
+check("validate_protocol_stamp rejects versioned stamp missing a PROTOCOL_KEYS entry",
+      _missing_key_rejected)
+
+_self_drift_rejected = False
+try:
+    build_protocol_stamp(local_runtime="vllm", local_server_version=None)
+except ValueError:
+    _self_drift_rejected = True
+check("build_protocol_stamp rejects self-drifting non-Ollama stamp with null local_server_version",
+      _self_drift_rejected)
+
+check("validate_protocol_stamp allows legacy unversioned stamp when require_versioned=False",
+      validate_protocol_stamp(dict(PROTO), require_versioned=False) == PROTO)
+
 
 print()
 print(f"{len(PASS)} passed, {len(FAIL)} failed")

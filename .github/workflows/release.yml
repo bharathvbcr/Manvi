@@ -324,6 +324,15 @@ jobs:
           path: dist
           merge-multiple: true
 
+      - name: Pack versioned contract package
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          RELEASE_COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          node scripts/pack-contracts-package.mjs --version "$RELEASE_TAG" --commit "$RELEASE_COMMIT" --out-dir dist
+          cp contracts/serve.ops.schema.json dist/serve.ops.schema.json
+
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}

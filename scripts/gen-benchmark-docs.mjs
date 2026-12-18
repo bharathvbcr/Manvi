@@ -32,6 +32,159 @@ const VALID_PRIMARY_STATS = new Set(["min", "median"]);
 const SYNTHETIC_PROVIDER_RE = /(^|[^a-z])(replay|fixture|fake|mock|scripted|stub|synthetic|simulated)([^a-z]|$)/i;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
+const GENERATED_BEGIN_RE = /^\s*<!--\s*BEGIN GENERATED:\s*[^>]+-->/;
+const GENERATED_END_RE = /<!--\s*END GENERATED:\s*[^>]+-->/;
+const FENCE_OPEN_RE = /^\s*(`{3,}|~{3,})/;
+const TABLE_SEPARATOR_RE = /^\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?$/;
+const COMPETITOR_HEADER_RE =
+  /\b(swe-agent|openhands|aider|claude\s*code|oh\s*my\s*pi|pi|kon|autogen|crewai|typical\s+agent\s+harnesses|interactive\s+coding\s+clis|competitor|comparator|other\s+harnesses)\b/i;
+const MANVI_OR_DIM_HEADER_RE = /^\*{0,2}\s*(?:manvi(?:\s+harness)?|dimension|feature|category|metric)\s*\*{0,2}$/i;
+const PUBLIC_URL_RE = /https?:\/\/\S+/i;
+const INLINE_DATE_RE = /\b\d{4}-\d{2}-\d{2}\b/;
+const UNVERIFIED_MARKER_RE = /\bunverified\b/i;
+const BENCHMARK_MANIFEST_REF_RE = /(?:bench\/published\/|summary\.json)/i;
+const ZERO_ALLOC_CLAIM_RE =
+  /\b(?:zero[- ]alloc(?:ation)?|0[- ]alloc(?:ation)?|0\s+bytes?\s+(?:on\s+idle|per\s+tick|alloc|allocated|overhead))\b/i;
+const SPEEDUP_CLAIM_RE =
+  /\b\d+(?:\.\d+)?\s*(?:[x×]\s*(?:faster|slower|speedup|quicker|lower\s+latency|less\s+memory|less\s+overhead)|%\s*(?:faster|slower|speedup|lower\s+latency|less\s+memory|less\s+overhead|latency\s+reduction|memory\s+reduction))\b/i;
+const PERF_UNIT_RE =
+  /(?:sub-?\s*)?\b\d+(?:\.\d+)?\s*(?:ns|us|µs|ms|sec|seconds|s(?=\s+(?:startup|latency|prefill|cold|warm|dispatch|ttft))|tok\/s|tokens\/s|ops\/s|req\/s|mb\/s|gb\/s|fps)\b/i;
+const PERF_CONTEXT_RE =
+  /\b(?:startup|latency|prefill|dispatch|overhead|throughput|benchmark|faster|slower|speedup|p50|p95|p99|cold\s+start|warm\s+start|idle\s+tick|render(?:ing)?|frame\s+time|alloc(?:ation)?s?|memory\s+footprint|ttft)\b/i;
+
+function splitTableRow(line) {
+  const trimmed = line.trim();
+  if (!trimmed.includes("|")) return null;
+  const stripped = trimmed.replace(/^\|/, "").replace(/\|$/, "");
+  return stripped.split(/(?<!\\)\|/).map((cell) => cell.trim());
+}
+
+/**
+ * Lint static prose and comparison tables outside `<!-- BEGIN GENERATED: ... -->`
+ * and fenced code blocks for:
+ *   1. Competitor comparison rows lacking a dated public URL or `unverified` marker.
+ *   2. Unbacked numeric performance or `zero-allocation` claims without a benchmark
+ *      manifest reference (`bench/published/` or `summary.json`).
+ *
+ * @param {string} content
+ * @param {string} relPath
+ * @returns {Array<{ file: string, line: number, rule: string, message: string }>}
+ */
+export function validateComparisonClaims(content, relPath) {
+  const lines = content.split(/\r?\n/);
+  const active = new Array(lines.length).fill(false);
+
+  let inGenerated = false;
+  /** @type {{ char: string, len: number } | null} */
+  let fence = null;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (inGenerated) {
+      if (GENERATED_END_RE.test(line)) {
+        inGenerated = false;
+      }
+      continue;
+    }
+    if (fence) {
+      const closeRe = new RegExp(`^\\s*${fence.char}{${fence.len},}\\s*$`);
+      if (closeRe.test(line)) {
+        fence = null;
+      }
+      continue;
+    }
+    if (GENERATED_BEGIN_RE.test(line)) {
+      if (!GENERATED_END_RE.test(line)) {
+        inGenerated = true;
+      }
+      continue;
+    }
+    const fenceMatch = FENCE_OPEN_RE.exec(line);
+    if (fenceMatch) {
+      fence = { char: fenceMatch[1][0], len: fenceMatch[1].length };
+      continue;
+    }
+    active[i] = true;
+  }
+
+  /** @type {Array<{ file: string, line: number, rule: string, message: string }>} */
+  const violations = [];
+  /** @type {{ competitorCols: Array<{ index: number, header: string }> } | null} */
+  let activeTable = null;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    if (!active[i]) {
+      activeTable = null;
+      continue;
+    }
+    const line = lines[i];
+    const trimmed = line.trim();
+
+    if (
+      !activeTable &&
+      trimmed.includes("|") &&
+      i + 1 < lines.length &&
+      active[i + 1] &&
+      TABLE_SEPARATOR_RE.test(lines[i + 1].trim())
+    ) {
+      const headers = splitTableRow(line) ?? [];
+      const competitorCols = [];
+      for (let colIdx = 0; colIdx < headers.length; colIdx += 1) {
+        const header = headers[colIdx];
+        if (!MANVI_OR_DIM_HEADER_RE.test(header) && COMPETITOR_HEADER_RE.test(header)) {
+          competitorCols.push({ index: colIdx, header });
+        }
+      }
+      activeTable = { competitorCols };
+      i += 1; // skip separator row
+      continue;
+    }
+
+    if (activeTable) {
+      if (trimmed.length === 0 || !trimmed.includes("|")) {
+        activeTable = null;
+      } else if (activeTable.competitorCols.length > 0) {
+        const cells = splitTableRow(line) ?? [];
+        for (const col of activeTable.competitorCols) {
+          const cell = cells[col.index] ?? "";
+          const hasDatedSource = PUBLIC_URL_RE.test(cell) && INLINE_DATE_RE.test(cell);
+          const hasUnverified = UNVERIFIED_MARKER_RE.test(cell);
+          if (!hasDatedSource && !hasUnverified) {
+            violations.push({
+              file: relPath,
+              line: i + 1,
+              rule: "unsourced-competitor-claim",
+              message: `Competitor column "${col.header}" must cite a dated public URL (https://... + YYYY-MM-DD) or explicitly state "unverified".`,
+            });
+          }
+        }
+      }
+    }
+
+    if (!BENCHMARK_MANIFEST_REF_RE.test(line)) {
+      if (ZERO_ALLOC_CLAIM_RE.test(line)) {
+        violations.push({
+          file: relPath,
+          line: i + 1,
+          rule: "unbacked-performance-claim",
+          message:
+            'Unbacked "zero-allocation" or 0-byte allocation claim outside generated benchmark blocks without a benchmark manifest reference.',
+        });
+      } else if (SPEEDUP_CLAIM_RE.test(line) || (PERF_UNIT_RE.test(line) && PERF_CONTEXT_RE.test(line))) {
+        violations.push({
+          file: relPath,
+          line: i + 1,
+          rule: "unbacked-performance-claim",
+          message:
+            "Unbacked numeric performance claim outside generated benchmark blocks without a benchmark manifest reference.",
+        });
+      }
+    }
+  }
+
+  return violations;
+}
+
 /**
  * Validate a canonical v1 benchmark summary manifest (bench/summary.schema.json).
  * @param {unknown} manifest
@@ -394,19 +547,32 @@ export function run({ check = false, repoRoot = REPO_ROOT } = {}) {
   const drifted = results.filter((r) => r.changed);
 
   if (check) {
-    if (drifted.length > 0) {
-      const details = drifted.map((r) => formatLineDiff(r.relPath, r.original, r.updated)).join("\n\n");
+    const violations = results.flatMap((r) => validateComparisonClaims(r.original, r.relPath));
+
+    if (drifted.length > 0 || violations.length > 0) {
+      const parts = [];
+      if (drifted.length > 0) {
+        const details = drifted.map((r) => formatLineDiff(r.relPath, r.original, r.updated)).join("\n\n");
+        parts.push(
+          `Benchmark documentation drifted in ${drifted.length} file(s): ${drifted.map((r) => r.relPath).join(", ")}\n` +
+            `Run \`npm run gen:benchmark-docs\` to regenerate.\n\n${details}`
+        );
+      }
+      if (violations.length > 0) {
+        const formatted = violations.map((v) => `${v.file}:${v.line}: [${v.rule}] ${v.message}`).join("\n");
+        parts.push(`Comparison claim lint failed with ${violations.length} violation(s):\n${formatted}`);
+      }
       return {
         ok: false,
         drifted: drifted.map((r) => r.relPath),
-        message:
-          `Benchmark documentation drifted in ${drifted.length} file(s): ${drifted.map((r) => r.relPath).join(", ")}\n` +
-          `Run \`npm run gen:benchmark-docs\` to regenerate.\n\n${details}`,
+        violations,
+        message: parts.join("\n\n"),
       };
     }
     return {
       ok: true,
       drifted: [],
+      violations: [],
       message: `All ${results.length} benchmark documentation files match committed artifacts.`,
     };
   }

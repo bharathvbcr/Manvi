@@ -861,37 +861,37 @@ func parseGitGlobalOptions(tokens []string, blockAliases bool) (int, string) {
 		case tok == "-c":
 			if i+1 >= len(tokens) {
 				if blockAliases {
-					return i, "branch-pinned push policy blocks incomplete git -c config flag"
+					return i, "git push policy blocks incomplete git -c config flag"
 				}
 				i++
 				continue
 			}
 			if blockAliases && isGitAliasConfig(tokens[i+1]) {
-				return i, fmt.Sprintf("branch-pinned push policy blocks inline git alias %q", tokens[i+1])
+				return i, fmt.Sprintf("git push policy blocks inline git alias %q", tokens[i+1])
 			}
 			i += 2
 		case strings.HasPrefix(tok, "-c") && len(tok) > 2:
 			val := tok[2:]
 			if blockAliases && isGitAliasConfig(val) {
-				return i, fmt.Sprintf("branch-pinned push policy blocks inline git alias %q", val)
+				return i, fmt.Sprintf("git push policy blocks inline git alias %q", val)
 			}
 			i++
 		case tok == "--config-env":
 			if i+1 >= len(tokens) {
 				if blockAliases {
-					return i, "branch-pinned push policy blocks incomplete git --config-env flag"
+					return i, "git push policy blocks incomplete git --config-env flag"
 				}
 				i++
 				continue
 			}
 			if blockAliases && isGitAliasConfig(tokens[i+1]) {
-				return i, fmt.Sprintf("branch-pinned push policy blocks inline git alias %q", tokens[i+1])
+				return i, fmt.Sprintf("git push policy blocks inline git alias %q", tokens[i+1])
 			}
 			i += 2
 		case strings.HasPrefix(tok, "--config-env="):
 			val := strings.TrimPrefix(tok, "--config-env=")
 			if blockAliases && (strings.TrimSpace(val) == "" || isGitAliasConfig(val)) {
-				return i, fmt.Sprintf("branch-pinned push policy blocks inline git alias %q", val)
+				return i, fmt.Sprintf("git push policy blocks inline git alias %q", val)
 			}
 			i++
 		case tok == "-C" || tok == "--git-dir" || tok == "--work-tree" || tok == "--namespace" || tok == "--super-prefix":
@@ -1642,14 +1642,23 @@ func checkForcePushRecursive(command string) (string, bool) {
 }
 
 func clauseInvokesForcePush(tokens []string) (string, bool) {
-	unwrapped, _ := unwrapCommandWrappers(tokens)
+	if len(tokens) == 0 {
+		return "", false
+	}
+	unwrapped, failClosed := unwrapCommandWrappers(tokens)
+	if failClosed {
+		return "force-push policy blocks unreadable env -S wrapper payload", true
+	}
 	if len(unwrapped) == 0 {
 		return "", false
 	}
 	if commandBasename(unwrapped[0]) != "git" {
 		return "", false
 	}
-	subIdx, _ := parseGitGlobalOptions(unwrapped[1:], false)
+	subIdx, aliasErr := parseGitGlobalOptions(unwrapped[1:], true)
+	if aliasErr != "" {
+		return aliasErr, true
+	}
 	i := 1 + subIdx
 	if i >= len(unwrapped) || unwrapped[i] != "push" {
 		return "", false

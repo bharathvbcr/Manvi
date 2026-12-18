@@ -319,7 +319,9 @@ def protocol_block(max_steps, max_wall, share_gpu, num_ctx, num_predict,
                    reasoning_effort=None, concurrency=None,
                    local_runtime=None, local_base_url=None,
                    local_server_version=None,
-                   strict_tool_decoding=False):
+                   strict_tool_decoding=False,
+                   provider_credentials_forwarded=False,
+                   validate=True):
     """The protocol stamp for one episode: intent plus the machine serving it.
 
     share_gpu is the value in force for THIS episode, not the flag as typed:
@@ -345,30 +347,30 @@ def protocol_block(max_steps, max_wall, share_gpu, num_ctx, num_predict,
                 local_base_url, runtime="vllm", timeout=VERSION_PROBE_TIMEOUT_S)
         elif rt_norm in ("", "auto", "ollama"):
             local_server_version = (env or {}).get("ollama_version")
-    block = {"max_steps": int(max_steps), "max_wall": int(max_wall),
-             "share_gpu": bool(share_gpu), "num_ctx": int(num_ctx),
-             "num_predict": int(num_predict), "temperature": float(temperature),
-             "think": bool(think),
-             "top_p": None if top_p is None else float(top_p),
-             "reasoning_effort": reasoning_effort,
-             # How many cells were deliberately in flight on this box. A
-             # contended GPU moves wall time, --max-wall scores a fail, and a
-             # cell run four-up is therefore not the same experiment as one run
-             # alone even when every other setting matches. share_gpu already
-             # records the two-models case; this records the N-episodes-one-
-             # model case, which is the shape that actually saves rent.
-             "concurrency": None if concurrency is None else int(concurrency),
-             "local_runtime": local_runtime,
-             "local_base_url": local_base_url,
-             "local_base_url_class": base_url_class(local_base_url),
-             "local_server_version": local_server_version,
-             "strict_tool_decoding": bool(strict_tool_decoding),
-             # The Python runner drives the model in-process and hands no
-             # child CLI a provider credential.
-             "provider_credentials_forwarded": False,
-             "forwarded_env_names": None}
-    block.update({f"env_{k}": v for k, v in (env or {}).items()})
-    return block
+    fields = {"max_steps": int(max_steps), "max_wall": int(max_wall),
+              "share_gpu": bool(share_gpu), "num_ctx": int(num_ctx),
+              "num_predict": int(num_predict), "temperature": float(temperature),
+              "think": bool(think),
+              "top_p": None if top_p is None else float(top_p),
+              "reasoning_effort": reasoning_effort,
+              # How many cells were deliberately in flight on this box. A
+              # contended GPU moves wall time, --max-wall scores a fail, and a
+              # cell run four-up is therefore not the same experiment as one run
+              # alone even when every other setting matches. share_gpu already
+              # records the two-models case; this records the N-episodes-one-
+              # model case, which is the shape that actually saves rent.
+              "concurrency": None if concurrency is None else int(concurrency),
+              "local_runtime": local_runtime,
+              "local_base_url": local_base_url,
+              "local_base_url_class": base_url_class(local_base_url),
+              "local_server_version": local_server_version,
+              "strict_tool_decoding": bool(strict_tool_decoding),
+              # The Python runner drives the model in-process and hands no
+              # child CLI a provider credential.
+              "provider_credentials_forwarded": bool(provider_credentials_forwarded),
+              "forwarded_env_names": None}
+    fields.update({f"env_{k}": v for k, v in (env or {}).items()})
+    return build_protocol_stamp(fields, validate=validate)
 
 
 def protocol_of(ep):
@@ -394,9 +396,12 @@ from .pool import (BOOL_PROTOCOL_KEYS,
                    PROTOCOL_KEYS as _PROTOCOL_KEYS,
                    PROVENANCE_KEYS,
                    _is_non_ollama_local,
-                   _is_versioned_stamp)
+                   _is_versioned_stamp,
+                   build_protocol_stamp,
+                   validate_protocol_stamp)
 
 _PROTOCOL_KEY_SET = frozenset(_PROTOCOL_KEYS)
+_IGNORED_DIFF_KEYS = frozenset(PROVENANCE_KEYS) | frozenset(("protocol_schema_version",))
 
 
 def protocol_identity(stamp):
@@ -432,7 +437,7 @@ def protocol_diff(a, b):
         return ["<unrecorded>"]
     a_ver = _is_versioned_stamp(a)
     b_ver = _is_versioned_stamp(b)
-    keys = (set(a) | set(b)) - set(PROVENANCE_KEYS)
+    keys = (set(a) | set(b)) - _IGNORED_DIFF_KEYS
     if a_ver or b_ver:
         keys |= _PROTOCOL_KEY_SET
     diff = []
@@ -655,6 +660,17 @@ def _refuse_uncovered(outdir, rows):
                         f"refusing to rebuild the summary without them.")
 
 
+def _sum_metric(rows, field):
+    """Sum numeric `field` across rows, or return None if any row omits it or stores None."""
+    total = 0
+    for r in rows:
+        val = r.get(field)
+        if val is None:
+            return None
+        total += val
+    return total
+
+
 def build_summary(outdir, model, config, protocol=None, outcomes=None):
     """summary.json for a cell, derived from the episodes in it.
 
@@ -678,12 +694,20 @@ def build_summary(outdir, model, config, protocol=None, outcomes=None):
     proto, proto_variants = _merge_protocols(cell)
     if not cell:
         proto = protocol
+    if proto is not None:
+        validate_protocol_stamp(proto, require_versioned=False)
+    for pv in proto_variants:
+        if pv.get("protocol") is not None:
+            validate_protocol_stamp(pv["protocol"], require_versioned=False)
     n = len(rows)
     passed = sum(1 for r in rows if r.get("passed"))
     reps = sorted({int(r.get("rep") or 0) for r in rows})
-    prompt_tokens = sum(r.get("prompt_tokens", 0) or 0 for r in rows)
-    tool_calls = sum(r.get("tool_calls", 0) or 0 for r in rows)
-    tool_errors = sum(r.get("tool_errors", 0) or 0 for r in rows)
+    raw_wall_s = _sum_metric(rows, "wall_s")
+    wall_s = round(raw_wall_s, 1) if raw_wall_s is not None else None
+    prompt_tokens = _sum_metric(rows, "prompt_tokens")
+    output_tokens = _sum_metric(rows, "output_tokens")
+    tool_calls = _sum_metric(rows, "tool_calls")
+    tool_errors = _sum_metric(rows, "tool_errors")
     infra_errors = sum(r.get("infra_errors", 0) or 0 for r in rows)
     tc_tel = aggregate_tool_call_telemetry(rows)
     tc_rates = tool_call_rates(tool_calls, tc_tel)
@@ -693,14 +717,18 @@ def build_summary(outdir, model, config, protocol=None, outcomes=None):
         "n": n,
         "passed": passed,
         "pass_rate": round(100.0 * passed / n, 1) if n else 0.0,
-        "wall_s": round(sum(r.get("wall_s", 0) or 0 for r in rows), 1),
+        "wall_s": wall_s,
         "prompt_tokens": prompt_tokens,
-        "output_tokens": sum(r.get("output_tokens", 0) or 0 for r in rows),
+        "output_tokens": output_tokens,
         "tool_calls": tool_calls,
         "tool_errors": tool_errors,
         "infra_errors": infra_errors,
-        "tool_error_rate_per_episode": (tool_errors / n) if n else None,
-        "tool_error_rate_per_call": (tool_errors / tool_calls) if tool_calls else None,
+        "tool_error_rate_per_episode": (
+            (tool_errors / n) if (n and tool_errors is not None) else None
+        ),
+        "tool_error_rate_per_call": (
+            (tool_errors / tool_calls) if (tool_errors is not None and tool_calls) else None
+        ),
         "tool_call_telemetry": tc_tel,
         "malformed_rate_per_call": tc_rates["malformed_rate_per_call"],
         "fallback_rate_per_call": tc_rates["fallback_rate_per_call"],
@@ -729,6 +757,8 @@ def build_summary(outdir, model, config, protocol=None, outcomes=None):
 
 def write_episode(outdir, task, rep, payload):
     """Write one episode atomically. Returns its path."""
+    if isinstance(payload, dict) and payload.get("protocol") is not None:
+        validate_protocol_stamp(payload["protocol"], require_versioned=False)
     path = os.path.join(outdir, episode_name(task, rep))
     write_json_atomic(path, payload)
     return path
@@ -736,6 +766,8 @@ def write_episode(outdir, task, rep, payload):
 
 def write_summary(outdir, model, config, protocol=None, outcomes=None):
     """Re-derive summary.json from the cell and write it atomically."""
+    if protocol is not None:
+        validate_protocol_stamp(protocol, require_versioned=False)
     summary = build_summary(outdir, model, config, protocol, outcomes)
     write_json_atomic(os.path.join(outdir, "summary.json"), summary)
     return summary
