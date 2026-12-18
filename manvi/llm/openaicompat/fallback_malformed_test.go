@@ -914,3 +914,82 @@ func TestFallbackRunsWhenWireSettlementProducesZeroValidCalls(t *testing.T) {
 		}
 	})
 }
+
+func TestFallbackUnclosedQuoteInJSONToolCallFallsBackToRawClose(t *testing.T) {
+	offered := []llm.ToolSchema{{Name: "write_file"}, {Name: "read_file"}}
+	content := `Trying. <tool_call>{"name":"write_file","arguments":{"content":"unclosed}</tool_call>` +
+		`<tool_call>{"name":"read_file","arguments":{"path":"a.go"}}</tool_call>`
+
+	a := sseFallbackAdapter(t,
+		sseContentChunk(t, content),
+		`data: {"choices":[{"finish_reason":"stop"}]}`,
+		`data: [DONE]`,
+	)
+	resp, _ := drain(t, a, llm.Request{Model: "m", Tools: offered})
+	calls := resp.Message.ToolCalls()
+	if len(calls) != 1 || calls[0].Name != "read_file" {
+		t.Fatalf("calls = %+v, want 1 read_file call", calls)
+	}
+	if string(calls[0].Arguments) != `{"path":"a.go"}` {
+		t.Errorf("Arguments = %s, want %s", calls[0].Arguments, `{"path":"a.go"}`)
+	}
+	if len(resp.Malformed) != 1 || resp.Malformed[0].Name != "write_file" {
+		t.Fatalf("malformed = %+v, want 1 write_file malformed entry", resp.Malformed)
+	}
+	if resp.StopReason != llm.StopToolUse {
+		t.Errorf("StopReason = %q, want %q", resp.StopReason, llm.StopToolUse)
+	}
+	if resp.Message.Text() != "Trying." {
+		t.Errorf("Message.Text() = %q, want %q", resp.Message.Text(), "Trying.")
+	}
+}
+
+func TestFallbackUnclosedQuoteInProseFenceDoesNotSwallowLaterCall(t *testing.T) {
+	offered := []llm.ToolSchema{{Name: "read_file"}}
+	proseFence := "```\n{\"example\": \"unclosed quote\n```"
+	content := proseFence + "\n```json\n{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.go\"}}\n```"
+
+	a := sseFallbackAdapter(t,
+		sseContentChunk(t, content),
+		`data: {"choices":[{"finish_reason":"stop"}]}`,
+		`data: [DONE]`,
+	)
+	resp, _ := drain(t, a, llm.Request{Model: "m", Tools: offered})
+	if len(resp.Malformed) != 0 {
+		t.Fatalf("unexpected malformed calls: %+v", resp.Malformed)
+	}
+	calls := resp.Message.ToolCalls()
+	if len(calls) != 1 || calls[0].Name != "read_file" {
+		t.Fatalf("calls = %+v, want 1 read_file call", calls)
+	}
+	if string(calls[0].Arguments) != `{"path":"a.go"}` {
+		t.Errorf("Arguments = %s, want %s", calls[0].Arguments, `{"path":"a.go"}`)
+	}
+	if resp.Decoding.FallbackFormat != string(FallbackFencedJSON) {
+		t.Errorf("FallbackFormat = %q, want %q", resp.Decoding.FallbackFormat, FallbackFencedJSON)
+	}
+	if resp.Message.Text() != proseFence {
+		t.Errorf("Message.Text() = %q, want %q", resp.Message.Text(), proseFence)
+	}
+}
+
+func TestFallbackUnterminatedFencedJSONWithEmbeddedBackticksReportsMalformed(t *testing.T) {
+	offered := []llm.ToolSchema{{Name: "write_file"}}
+	content := "Writing.\n```json\n{\"name\":\"write_file\",\"arguments\":{\"content\":\"```go\\nfmt.Println()\\n```"
+
+	a := sseFallbackAdapter(t,
+		sseContentChunk(t, content),
+		`data: {"choices":[{"finish_reason":"length"}]}`,
+		`data: [DONE]`,
+	)
+	resp, _ := drain(t, a, llm.Request{Model: "m", Tools: offered})
+	if len(resp.Message.ToolCalls()) != 0 {
+		t.Fatalf("expected 0 valid calls, got %+v", resp.Message.ToolCalls())
+	}
+	if len(resp.Malformed) != 1 || resp.Malformed[0].Name != "write_file" {
+		t.Fatalf("malformed = %+v, want 1 write_file malformed entry", resp.Malformed)
+	}
+	if resp.Message.Text() != "Writing." {
+		t.Errorf("Message.Text() = %q, want %q", resp.Message.Text(), "Writing.")
+	}
+}

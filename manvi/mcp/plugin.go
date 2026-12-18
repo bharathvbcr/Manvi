@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/bharathvbcr/Manvi/manvi/internal/hygiene"
+	"github.com/bharathvbcr/Manvi/manvi/internal/rootedpath"
 	"github.com/bharathvbcr/Manvi/manvi/internal/treefile"
 )
 
@@ -522,6 +523,9 @@ func expandPluginRoot(cfg *ServerConfig, root string) error {
 		return nil
 	}
 	cwd := expand(cfg.Cwd)
+	if rootedpath.NotAbsolute(cwd) {
+		return fmt.Errorf("cwd %q is outside the plugin directory", cfg.Cwd)
+	}
 	if !filepath.IsAbs(cwd) {
 		cwd = filepath.Join(root, cwd)
 	}

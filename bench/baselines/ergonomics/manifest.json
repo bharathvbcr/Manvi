@@ -1,0 +1,21 @@
+{
+  "schema_version": "ergonomics.v1",
+  "report_file": "manvibench-replay-baseline.json",
+  "commit_sha": "1ea0242773dcd7719e366a66defc5d386491fa6c",
+  "devcouncil_commit_sha": "f9bcf898a6f20d16c2ea7b85d0961ead72b5e5b5",
+  "harness": "manvibench (provider=replay, config=manvi, transcripts=true)",
+  "model_id": "replay-ci-model",
+  "tasks": [
+    "binsearch",
+    "classfix",
+    "intervals",
+    "ttlcache"
+  ],
+  "repeat_count": 3,
+  "n_runs": 12,
+  "bootstrap_seed": 20261215,
+  "bootstrap_samples": 10000,
+  "alpha": 0.05,
+  "scrubbed": true,
+  "notes": "Generated offline from credential-scrubbed manvibench replay transcripts (4 real benchmark tasks x 3 repeats) scored by DevCouncil benchmarks/ergonomics CLI with fixed seed 20261215. Raw transcripts are intentionally excluded from git."
+}

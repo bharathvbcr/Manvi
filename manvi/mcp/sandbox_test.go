@@ -203,13 +203,21 @@ func TestMCPSandboxEgressAllowlistStartsAndClosesProxy(t *testing.T) {
 	if client.egressProxy == nil {
 		t.Fatal("expected EgressProxy to be started for EgressAllowlist")
 	}
-	if runtime.GOOS == "linux" {
-		if capturedSpec.ProxySocketPath == "" {
-			t.Error("expected ProxySocketPath on Linux for EgressAllowlist")
+	if capturedSpec.ProxyPort <= 0 {
+		t.Errorf("expected positive ProxyPort on %s, got %d", runtime.GOOS, capturedSpec.ProxyPort)
+	}
+	wantProxyURL := client.egressProxy.URL()
+	for _, key := range []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"} {
+		wantEntry := key + "=" + wantProxyURL
+		found := false
+		for _, entry := range client.cmd.Env {
+			if entry == wantEntry {
+				found = true
+				break
+			}
 		}
-	} else {
-		if capturedSpec.ProxyPort <= 0 {
-			t.Errorf("expected positive ProxyPort on %s, got %d", runtime.GOOS, capturedSpec.ProxyPort)
+		if !found {
+			t.Errorf("expected %q in MCP child env on %s", wantEntry, runtime.GOOS)
 		}
 	}
 	sockPath := client.egressProxy.UnixSocketPath()
