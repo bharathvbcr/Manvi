@@ -89,7 +89,7 @@ func TestPRReviewAblationControls(t *testing.T) {
 			CheckoutPath:  repoDir,
 			BaseSHA:       base,
 			HeadSHA:       head,
-			DevMapSlices:  []PRDevMapSlice{{Path: "main.go", ImpactedSymbols: []string{"Foo"}}},
+			DevMapSlices:  []PRDevMapSlice{{Path: "main.go", ImpactedSymbols: []string{"pkg.ShouldBeOmitted"}}},
 			DisableDevMap: true,
 			EgressConsent: &PRReviewEgressConsent{Approved: true, Provider: PRReviewEndpointAnthropicAPI},
 			BudgetEnvelope: PRReviewBudgetEnvelope{
@@ -105,7 +105,16 @@ func TestPRReviewAblationControls(t *testing.T) {
 		if res.DevMapImpact == nil || res.DevMapImpact.Status != PRDevMapImpactSkipped {
 			t.Fatalf("DevMapImpact = %+v, want skipped", res.DevMapImpact)
 		}
+		if !strings.Contains(res.DevMapImpact.Reason, "--no-devmap") {
+			t.Fatalf("DevMapImpact.Reason = %q, want mention of --no-devmap", res.DevMapImpact.Reason)
+		}
+		if res.DevMapContext == nil || res.DevMapContext.Clones.Status != PRDevMapImpactSkipped {
+			t.Fatalf("DevMapContext = %+v, want clones skipped", res.DevMapContext)
+		}
 		for _, p := range seenPrompts {
+			if strings.Contains(p, "pkg.ShouldBeOmitted") {
+				t.Fatalf("prompt should not include caller DevMap slices when DisableDevMap is true")
+			}
 			if strings.Contains(p, "DevMap call-graph slices") {
 				t.Fatalf("prompt should not include DevMap slices when DisableDevMap is true")
 			}
@@ -144,10 +153,47 @@ func TestPRReviewAblationControls(t *testing.T) {
 		if res.PRGate == nil || res.PRGate.Mode != "off" || res.PRGate.Outcome != prgate.OutcomeSkipped {
 			t.Fatalf("PRGate = %+v, want mode=off outcome=skipped", res.PRGate)
 		}
+		if res.Coverage == nil || !strings.Contains(res.Coverage.SkippedReason, "--no-devcouncil") {
+			t.Fatalf("Coverage = %+v, want skipped reason mentioning --no-devcouncil", res.Coverage)
+		}
 		for _, p := range seenPrompts {
 			if strings.Contains(p, "--- DevCouncil PR gate") {
 				t.Fatalf("prompt should not include DevCouncil PR gate section when DisableDevCouncil is true")
 			}
+		}
+	})
+
+	t.Run("disable_both_devmap_and_devcouncil", func(t *testing.T) {
+		fake := &capturePromptProvider{
+			reply: `{"summary":"ok","findings":[]}`,
+		}
+		mod := &PRReviewModule{
+			Deps: PRReviewDeps{
+				NewProvider: func(context.Context) (llm.Provider, string, error) {
+					return fake, "fake-model", nil
+				},
+				AllowBuiltinRedaction: true,
+			},
+		}
+		res, rpcErr := mod.RunPRReview(context.Background(), PRReviewParams{
+			CheckoutPath:      repoDir,
+			BaseSHA:           base,
+			HeadSHA:           head,
+			DisableDevMap:     true,
+			DisableDevCouncil: true,
+			EgressConsent:     &PRReviewEgressConsent{Approved: true, Provider: PRReviewEndpointAnthropicAPI},
+			BudgetEnvelope: PRReviewBudgetEnvelope{
+				MaxSpendNanoUSD: 1_000_000_000,
+			},
+		})
+		if rpcErr != nil {
+			t.Fatalf("RunPRReview error: %+v", rpcErr)
+		}
+		if res.DevMapImpact == nil || res.DevMapImpact.Status != PRDevMapImpactSkipped {
+			t.Fatalf("DevMapImpact = %+v, want skipped", res.DevMapImpact)
+		}
+		if res.PRGate == nil || res.PRGate.Outcome != prgate.OutcomeSkipped {
+			t.Fatalf("PRGate = %+v, want skipped", res.PRGate)
 		}
 	})
 }

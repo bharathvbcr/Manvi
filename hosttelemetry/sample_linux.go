@@ -43,10 +43,11 @@ func Sample(_ context.Context, diskPath string) HostSnapshot {
 	}
 
 	if data, err := os.ReadFile("/proc/meminfo"); err == nil {
-		physBytes, memAvail, swapUsed := ParseProcMeminfo(string(data))
+		physBytes, memAvail, swapUsed, swapTotal := ParseProcMeminfo(string(data))
 		snap.PhysBytes = physBytes
 		snap.MemAvailMiB = memAvail
 		snap.SwapUsedBytes = swapUsed
+		snap.SwapTotalBytes = swapTotal
 		if swapUsed != nil && physBytes != nil && *physBytes > 0 {
 			snap.SwapUsedFrac = Float64Ptr(roundFrac(*swapUsed, *physBytes))
 		}

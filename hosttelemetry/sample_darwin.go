@@ -56,7 +56,8 @@ func Sample(ctx context.Context, diskPath string) HostSnapshot {
 	}
 
 	if raw, err := unix.SysctlRaw("vm.swapusage"); err == nil {
-		if _, usedBytes, ok := ParseDarwinSwapUsage(raw); ok {
+		if totalBytes, usedBytes, ok := ParseDarwinSwapUsage(raw); ok {
+			snap.SwapTotalBytes = Uint64Ptr(totalBytes)
 			snap.SwapUsedBytes = Uint64Ptr(usedBytes)
 			if snap.PhysBytes != nil && *snap.PhysBytes > 0 {
 				snap.SwapUsedFrac = Float64Ptr(roundFrac(usedBytes, *snap.PhysBytes))

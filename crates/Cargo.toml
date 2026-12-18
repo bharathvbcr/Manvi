@@ -11,10 +11,11 @@ members = ["dc-glob", "dc-grep", "dc-store", "dc-verify", "dc-evidence", "dc-pro
 # scripts/module-pins.txt pins and fails the build on a difference.
 [workspace.package]
 version = "0.2.5"
-edition = "2024"
-# dc-grep inherits this from DevCouncil's workspace (the toolchain, 1.100), so
-# the mirror must define it or the whole workspace fails to load. The pin test
-# does not compare rust-version; it is a floor, not a dependency spec.
+edition = "2021"
+# dc-grep and dc-parse-repair inherit rust-version from DevCouncil's workspace
+# (the toolchain, 1.100), so the mirror must define it or the whole workspace
+# fails to load. The pin test does not compare rust-version; it is a floor, not
+# a dependency spec.
 rust-version = "1.100"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/bharathvbcr/DevCouncil"

@@ -98,7 +98,27 @@ func ValidateProtocol(protocol map[string]any) error {
 			return fmt.Errorf("protocol key %q must be bool, got %T", k, protocol[k])
 		}
 	}
+	if isLocalProtocol(protocol) {
+		for _, k := range []string{"local_runtime", "local_base_url", "local_base_url_class", "local_server_version"} {
+			v, ok := protocol[k].(string)
+			if !ok || strings.TrimSpace(v) == "" {
+				return fmt.Errorf("local-provider protocol key %q must be a non-empty string, got %#v", k, protocol[k])
+			}
+		}
+	}
 	return nil
+}
+
+// isLocalProtocol reports whether a protocol map represents a local-provider
+// run (no hosted env_api_provider recorded).
+func isLocalProtocol(protocol map[string]any) bool {
+	if protocol == nil {
+		return false
+	}
+	if apiProv, ok := protocol["env_api_provider"].(string); ok && strings.TrimSpace(apiProv) != "" {
+		return false
+	}
+	return true
 }
 
 const (
