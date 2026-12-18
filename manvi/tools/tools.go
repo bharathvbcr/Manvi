@@ -360,6 +360,12 @@ type Tool struct {
 	// all three are marked ReadOnly. A tool added later is therefore outside
 	// every batch until someone decides it belongs.
 	Batchable bool
+	// PathAccess, when non-nil, reports the canonical workspace-relative paths
+	// a call to this tool will read or write, or Opaque=true when the paths
+	// cannot be determined statically (e.g. unparseable arguments or paths
+	// outside the workspace). Used by the agent scheduler to build read-write
+	// dependency barriers.
+	PathAccess func(args []byte) PathAccess
 	// OnValidationError, when non-nil, formats a schema validation failure
 	// before it is returned to the caller. Used by tools that enforce a
 	// structured security refusal contract (e.g. work_* forbidden_field JSON,
@@ -1925,6 +1931,33 @@ func (r *Registry) Batchable(name string) bool {
 	defer r.mu.RUnlock()
 	t, ok := r.tools[name]
 	return ok && t.Batchable
+}
+
+// PathAccess returns the canonical workspace-relative path access for a call
+// to name with args.
+//
+// Tools without an explicit PathAccess function default conservatively:
+// Batchable tools default to a workspace-wide read (Read: ["."]), which
+// overlaps with other reads and serializes against any write; all other tools
+// (and unknown tools) default to Opaque=true (full serial barrier).
+func (r *Registry) PathAccess(name string, args []byte) PathAccess {
+	r.mu.RLock()
+	t, ok := r.tools[name]
+	r.mu.RUnlock()
+	if !ok {
+		return PathAccess{Opaque: true}
+	}
+	if t.PathAccess != nil {
+		acc := t.PathAccess(args)
+		if !t.Batchable && !acc.Opaque && len(acc.Read) == 0 && len(acc.Write) == 0 {
+			return PathAccess{Opaque: true}
+		}
+		return acc
+	}
+	if t.Batchable {
+		return PathAccess{Read: []string{"."}}
+	}
+	return PathAccess{Opaque: true}
 }
 
 // SearchToolName and ActivateToolName are the discovery tools a model calls to
