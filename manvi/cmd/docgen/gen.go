@@ -52,6 +52,7 @@ var (
 	depRoles       = map[string]string{
 		"github.com/awnumar/memguard":                               "Seals credentials at rest (brings `memcall`, `x/crypto`, and `x/sys`)",
 		"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator": "Pinned DevCouncil Go packages (`policy`, `gate`, `grants`, `flags`, `fnmatch`, `dc/*`)",
+		"github.com/bharathvbcr/Manvi/hosttelemetry":                "This repository's own host telemetry module (`hosttelemetry/`): memory, swap and load snapshots for admission gating in `manvi/serve` and `manvi/devcouncil`",
 		"github.com/bharathvbcr/gusset":                             "Gusset umbrella archive cgo seam linked on macOS/Linux for `manvi gusset-check` (not used for policy matching)",
 		"github.com/quasilyte/go-ruleguard/dsl":                     "Lint-only custom ruleguard DSL excluded from every build by the `ruleguard` tag",
 		"golang.org/x/sys":                                          "OS and syscall helpers (also used by `memguard`)",
@@ -61,6 +62,7 @@ var (
 	depRolesHTML = map[string]string{
 		"github.com/awnumar/memguard":                               "seals credentials at rest",
 		"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator": "pinned DevCouncil Go packages",
+		"github.com/bharathvbcr/Manvi/hosttelemetry":                "this repository's host telemetry module (admission gating)",
 		"github.com/bharathvbcr/gusset":                             "cgo-only archive for <code>manvi gusset-check</code>",
 		"github.com/quasilyte/go-ruleguard/dsl":                     "lint-only ruleguard DSL",
 		"golang.org/x/sys":                                          "OS/syscall helpers",

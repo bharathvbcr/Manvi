@@ -352,7 +352,7 @@ built on the standard library alone.
 |---|---|---|
 | `github.com/awnumar/memguard` | `cgo-off + cgo` | Seals credentials at rest (brings `memcall`, `x/crypto`, and `x/sys`) |
 | `github.com/bharathvbcr/DevCouncil/backend/go_orchestrator` | `cgo-off + cgo` | Pinned DevCouncil Go packages (`policy`, `gate`, `grants`, `flags`, `fnmatch`, `dc/*`) |
-| `github.com/bharathvbcr/Manvi/hosttelemetry` | `lint-only` | Allowlisted lint-only dependency |
+| `github.com/bharathvbcr/Manvi/hosttelemetry` | `cgo-off + cgo` | This repository's own host telemetry module (`hosttelemetry/`): memory, swap and load snapshots for admission gating in `manvi/serve` and `manvi/devcouncil` |
 | `github.com/bharathvbcr/gusset` | `cgo-only` | Gusset umbrella archive cgo seam linked on macOS/Linux for `manvi gusset-check` (not used for policy matching) |
 | `github.com/quasilyte/go-ruleguard/dsl` | `lint-only` | Lint-only custom ruleguard DSL excluded from every build by the `ruleguard` tag |
 | `golang.org/x/sys` | `cgo-off + cgo` | OS and syscall helpers (also used by `memguard`) |
