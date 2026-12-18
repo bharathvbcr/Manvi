@@ -127,7 +127,19 @@ func locateManviModuleRoot() (string, error) {
 	if !ok {
 		return "", errors.New("sandbox: cannot determine source location for manvi-proxy-bridge")
 	}
-	modRoot := filepath.Dir(filepath.Dir(file))
+	return manviModuleRootFrom(file)
+}
+
+// manviModuleRootFrom is the manvi module root above sourceFile, the path the
+// compiler recorded for this file. A -trimpath build records a module-relative
+// path ("github.com/.../sandbox/container_bridge.go"); read against the working
+// directory, which an agent can write, that would build the bridge from
+// whatever source sits there, so only an absolute path is trusted.
+func manviModuleRootFrom(sourceFile string) (string, error) {
+	if !filepath.IsAbs(sourceFile) {
+		return "", fmt.Errorf("sandbox: this build records no absolute source location (%q); install manvi-proxy-bridge beside manvi or set %s", sourceFile, proxyBridgeEnvVar)
+	}
+	modRoot := filepath.Dir(filepath.Dir(sourceFile))
 	if !isRegularFile(filepath.Join(modRoot, "go.mod")) ||
 		!isRegularFile(filepath.Join(modRoot, "cmd", "manvi-proxy-bridge", "main.go")) {
 		return "", fmt.Errorf("sandbox: manvi-proxy-bridge source not found under %q; install manvi-proxy-bridge beside manvi or set %s", modRoot, proxyBridgeEnvVar)
