@@ -83,6 +83,12 @@ type Deps struct {
 	// MANVI_FORGE_OFFLOAD_TIMEOUT and falls back to 45 minutes. Local
 	// non-offloaded commands keep the 5-minute local timeout.
 	ForgeOffloadTimeout time.Duration
+	// LeaseBrokerSock overrides the Unix socket path of the Mac host build-slot
+	// lease broker (speaking forge-sched's internal/lease v1 protocol). When
+	// empty, Manvi checks MANVI_LEASE_SOCK then FORGE_MAC_LEASE_SOCK. When
+	// active, execCommand and runVerifyCommand acquire PID-bound leases outside
+	// containedShellArgv and stop prepending WAYLODE_LEASE_BIN to child PATH.
+	LeaseBrokerSock string
 	// PressureSnapshot supplies the current host pressure snapshot derived from
 	// Manvi's HostResourceSteward and MemguardClient. When non-nil,
 	// tryForgeOffload serializes it into FORGE_ROUTE_PRESSURE_STATE for
@@ -436,10 +442,11 @@ func (r *Registry) Tools() []tools.Tool {
 				"Read a file from the repository. Pass offset and limit to read only a line range; "+
 					"the answer then starts with the range and the file's line count.",
 				`{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","minimum":1,"description":"1-based first line"},"limit":{"type":"integer","minimum":1,"description":"number of lines"}},"required":["path"],"additionalProperties":false}`),
-			ReadOnly:  true,
-			Group:     tools.GroupCore,
-			Handler:   r.readFile,
-			Batchable: true,
+			ReadOnly:   true,
+			Group:      tools.GroupCore,
+			Handler:    r.readFile,
+			Batchable:  true,
+			PathAccess: r.readFilePathAccess,
 			OnValidationError: func(_ context.Context, call tools.Call, errRes tools.Result) tools.Result {
 				var args struct {
 					Path   string `json:"path"`
@@ -469,24 +476,27 @@ func (r *Registry) Tools() []tools.Tool {
 				"Write a file. The write passes the policy gate and requires a valid lease. "+
 					"A refusal tells you the rule and whether an override could clear it.",
 				`{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}`),
-			Group:   tools.GroupCore,
-			Handler: r.writeFile,
+			Group:      tools.GroupCore,
+			Handler:    r.writeFile,
+			PathAccess: r.writeFilePathAccess,
 		},
 		{
 			Schema: schema("devcouncil_patch_file",
 				"Replace an exact target text substring with replacement text in a file. "+
 					"Avoids rewriting entire large files. Passes write policy gate (dc.OpModify) and requires a valid lease.",
 				`{"type":"object","properties":{"path":{"type":"string","description":"path of file to modify"},"target_content":{"type":"string","description":"exact text block to replace"},"replacement_content":{"type":"string","description":"new text to replace target_content with"},"start_line":{"type":"integer","description":"optional start line (1-indexed) to bound search"},"end_line":{"type":"integer","description":"optional end line (1-indexed) to bound search"},"allow_multiple":{"type":"boolean","description":"allow replacing multiple occurrences if found"}},"required":["path","target_content","replacement_content"],"additionalProperties":false}`),
-			Group:   tools.GroupCore,
-			Handler: r.patchFile,
+			Group:      tools.GroupCore,
+			Handler:    r.patchFile,
+			PathAccess: r.patchFilePathAccess,
 		},
 		{
 			Schema: schema("devcouncil_delete_file",
 				"Delete a file from the repository. Passes the write policy gate (dc.OpDelete) "+
 					"and requires a valid task lease.",
 				`{"type":"object","properties":{"path":{"type":"string","description":"path to delete"}},"required":["path"],"additionalProperties":false}`),
-			Group:   tools.GroupCore,
-			Handler: r.deleteFile,
+			Group:      tools.GroupCore,
+			Handler:    r.deleteFile,
+			PathAccess: r.deleteFilePathAccess,
 		},
 		{
 			Schema: schema("devcouncil_exec_command",
@@ -502,10 +512,11 @@ func (r *Registry) Tools() []tools.Tool {
 					"directory as it is on disk. With recursive, enumerates exactly the files "+
 					"devcouncil_grep would search — ignore rules apply, and include_ignored lifts them.",
 				`{"type":"object","properties":{"path":{"type":"string","description":"directory path (default: root)"},"recursive":{"type":"boolean","description":"recursively enumerate the repository under this path, honouring ignore rules"},"include_ignored":{"type":"boolean","description":"with recursive, also list files the ignore rules exclude (default: false)"}},"required":[],"additionalProperties":false}`),
-			ReadOnly:  true,
-			Group:     tools.GroupCore,
-			Handler:   r.listDir,
-			Batchable: true,
+			ReadOnly:   true,
+			Group:      tools.GroupCore,
+			Handler:    r.listDir,
+			Batchable:  true,
+			PathAccess: r.optionalDirReadPathAccess,
 		},
 		{
 			Schema: schema("devcouncil_find_files",
@@ -513,10 +524,11 @@ func (r *Registry) Tools() []tools.Tool {
 					"Lists exactly the files devcouncil_grep would search: ignore rules apply by default, so "+
 					".gitignore'd and hidden files are excluded unless include_ignored is set.",
 				`{"type":"object","properties":{"pattern":{"type":"string","description":"glob pattern to match"},"path":{"type":"string","description":"directory path to search within (default: root)"},"max_results":{"type":"integer","description":"maximum results to return (default: 100)"},"include_ignored":{"type":"boolean","description":"also list files the ignore rules exclude, hidden files included (default: false)"}},"required":["pattern"],"additionalProperties":false}`),
-			ReadOnly:  true,
-			Group:     tools.GroupCore,
-			Handler:   r.findFiles,
-			Batchable: true,
+			ReadOnly:   true,
+			Group:      tools.GroupCore,
+			Handler:    r.findFiles,
+			Batchable:  true,
+			PathAccess: r.optionalDirReadPathAccess,
 		},
 		{
 			Schema: schema("devcouncil_grep",
@@ -526,10 +538,11 @@ func (r *Registry) Tools() []tools.Tool {
 					"them anyway. Every reply says how many files were searched and how many were "+
 					"skipped, so a result is never mistaken for full coverage.",
 				`{"type":"object","properties":{"pattern":{"type":"string","description":"regular expression to search for (RE2 syntax; an invalid one is an error, never an empty result)"},"path":{"type":"string","description":"directory or file path to search within (default: root)"},"max_results":{"type":"integer","description":"maximum matches to return (default: 50)"},"include_ignored":{"type":"boolean","description":"also search files the ignore rules exclude, hidden files included (default: false)"},"case_insensitive":{"type":"boolean","description":"match without regard to case; the inline (?i) prefix also works (default: false)"}},"required":["pattern"],"additionalProperties":false}`),
-			ReadOnly:  true,
-			Group:     tools.GroupCore,
-			Handler:   r.grepSearch,
-			Batchable: true,
+			ReadOnly:   true,
+			Group:      tools.GroupCore,
+			Handler:    r.grepSearch,
+			Batchable:  true,
+			PathAccess: r.optionalDirReadPathAccess,
 		},
 		{
 			Schema: schema(tools.SearchToolName,

@@ -1,0 +1,106 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://manvi.vbcr.dev/contracts/research-ledger.schema.json",
+  "title": "Cross-Repo Research Ledger",
+  "description": "Shared schema for docs/research/ledger.json across DevCouncil and Manvi. Every DEVMAP_EXP_* env var, MANVI_EXP_* env var, Cargo exp-* feature, and grandfathered legacy experimental hook must have a valid entry linking to its docs/research/<topic>.md study.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "repository",
+    "entries"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "repository": {
+      "type": "string",
+      "enum": [
+        "DevCouncil",
+        "Manvi"
+      ]
+    },
+    "entries": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "study_id",
+          "repository",
+          "flag_name",
+          "flag_kind",
+          "status",
+          "hypothesis_summary",
+          "owning_loop",
+          "study_path"
+        ],
+        "properties": {
+          "study_id": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]*$"
+          },
+          "repository": {
+            "type": "string",
+            "enum": [
+              "DevCouncil",
+              "Manvi"
+            ]
+          },
+          "flag_name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "flag_kind": {
+            "type": "string",
+            "enum": [
+              "env",
+              "cargo_feature",
+              "cli_flag"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "proposed",
+              "active",
+              "iterate",
+              "adopt",
+              "drop",
+              "grandfathered"
+            ]
+          },
+          "hypothesis_summary": {
+            "type": "string",
+            "minLength": 1
+          },
+          "owning_loop": {
+            "type": "string",
+            "minLength": 1
+          },
+          "study_path": {
+            "type": "string",
+            "pattern": "^docs/research/[a-z0-9][a-z0-9-]*\\.md$"
+          },
+          "legacy": {
+            "type": "boolean"
+          },
+          "aliases": {
+            "type": "array",
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "migration_notes": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    }
+  }
+}

@@ -180,10 +180,13 @@ with tempfile.TemporaryDirectory() as tmp:
           f"errs={disp_res.tool_errors} tel={disp_res.tool_call_telemetry}")
 
 print("3. protocol_block, protocol_drift, build_summary, and run.py --strict-tool-decoding")
-p_def = protocol_block(0, 1800, False, 32768, 4096, 0.6, True, env={"node": "h"})
-p_str = protocol_block(0, 1800, False, 32768, 4096, 0.6, True, env={"node": "h"},
+p_def = protocol_block(0, 1800, False, 32768, 4096, 0.6, True,
+                       env={"node": "h", "ollama_version": "0.6.1"})
+p_str = protocol_block(0, 1800, False, 32768, 4096, 0.6, True,
+                       env={"node": "h", "ollama_version": "0.6.1"},
                        strict_tool_decoding=True)
-p_leg = {k: v for k, v in p_def.items() if k != "strict_tool_decoding"}
+p_leg = {k: v for k, v in p_def.items()
+         if k not in ("strict_tool_decoding", "protocol_schema_version")}
 check("strict_tool_decoding is in PROTOCOL_KEYS", "strict_tool_decoding" in PROTOCOL_KEYS)
 check("protocol_block defaults strict_tool_decoding to False and stamps True when enabled",
       p_def["strict_tool_decoding"] is False and p_str["strict_tool_decoding"] is True)

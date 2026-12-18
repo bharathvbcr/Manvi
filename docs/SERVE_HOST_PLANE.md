@@ -187,6 +187,7 @@ manvi serve --listen /absolute/private-dir/serve.sock [--idle-exit 5m] [--workbe
       "GROK_API_KEY",
       "LOCAL_API_KEY",
       "MANVI_LABS_SESSION_TOKEN",
+      "MANVI_PR_REVIEW_SIGNING_KEY_FILE",
       "OPENAI_API_KEY",
       "XAI_API_KEY"
     ],

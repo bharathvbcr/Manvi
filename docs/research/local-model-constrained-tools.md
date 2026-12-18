@@ -141,3 +141,25 @@ Record each cell's model, runtime, arm, first-try valid tool-call rate, malforme
 - **CRANE**: *Reasoning with Constrained LLM Generation* (arXiv:2502.09061)
 - **XGrammar**: *Flexible and Efficient Structured Generation Engine for Large Language Models* (arXiv:2411.15100)
 - Manvi baseline recovery & retry implementation: `manvi/llm/openaicompat/recover.go`, `manvi/llm/openaicompat/jsonrepair.go`, `manvi/agent/malformed.go`
+
+---
+
+## Pre-stated hypothesis
+
+Allowing unconstrained `<think>...</think>` reasoning followed by CRANE-style GBNF structured tool constraints on `llama.cpp` in text-prompt tool mode reduces malformed tool-call retries and `Outcome.MalformedExhausted` turn terminations on local 7B–32B models without degrading reasoning accuracy or exceeding the latency overhead bounds in Section 3.3.
+
+## Refuting result
+
+The hypothesis is refuted if the live 7B–32B GPU A/B sweep in Section 5 fails any acceptance bound in Section 3.3: no measurable improvement in first-try valid tool-call rate on 7B–14B models (or regression on 27B–32B), no reduction in malformed churn / `Outcome.MalformedExhausted`, task pass-rate regression beyond `--max-drop 0.05` relative to baseline, or server-side median TTFT / decode throughput degradation exceeding 5% (or `> 50 ms` absolute TTFT).
+
+## Baseline comparison
+
+Baseline runs with `MANVI_EXP_LOCAL_CONSTRAINED_TOOLS` unset (native wire tools plus `RecoverFromText`, `sanitizeJSONArgumentsReport`, and `malformedController` with `DefaultMaxMalformedTotal = 6`). Treatment runs with `MANVI_EXP_LOCAL_CONSTRAINED_TOOLS=1` under identical prompts, sampling parameters, and pinned seeds on `llama.cpp` in text-prompt tool mode (Sections 3 and 4). In-sandbox harness microbenchmarks pass (`68.8 µs` cold GBNF compile, `3.12 µs` cached hit); live GPU A/B sweep results remain pending.
+
+## Decision
+
+`active` (opt-in, default-off). Keep `MANVI_EXP_LOCAL_CONSTRAINED_TOOLS=1` scoped to `llama.cpp` in text-prompt tool mode with no CLI config flags, TUI toggles, or default-on rollout until live GPU A/B results satisfy Section 3.3 and Section 6.
+
+## Owning-loop handover spec
+
+Owned by `manvi-local-llm` (`manvi/llm/local/constrained.go`, `manvi/llm/local/adapter.go`, `manvi/llm/openaicompat/openaicompat.go`). Graduation (`adopt`) requires meeting all Section 3.3 bounds on live GPU sweeps, removing `MANVI_EXP_LOCAL_CONSTRAINED_TOOLS`, and updating `docs/research/ledger.json`; retirement (`drop`) requires removing the flag and constrained-decoding prototype paths.
