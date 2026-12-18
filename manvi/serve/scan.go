@@ -231,7 +231,23 @@ func (v ScanView) clone() ScanView {
 	return v
 }
 
-var scanRevision = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/@^~{}-]{0,199}$`)
+func isValidScanRevision(s string) bool {
+	if len(s) == 0 || len(s) > 200 {
+		return false
+	}
+	c0 := s[0]
+	if !((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z') || (c0 >= '0' && c0 <= '9')) {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+			c == '.' || c == '_' || c == '/' || c == '@' || c == '^' || c == '~' || c == '{' || c == '}' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
 
 // scanGit is runGit for the scan, where a listing cut at the bound is an
 // error: a truncated diff or ls-files would drop files from a category while
@@ -302,7 +318,7 @@ func (r *ScanRunner) Start(ctx context.Context, raw json.RawMessage) (any, *Erro
 		}
 	}()
 	if p.Since != "" {
-		if !scanRevision.MatchString(p.Since) {
+		if !isValidScanRevision(p.Since) {
 			return nil, badRequest("since is not a plain revision name")
 		}
 		if _, err := scanGit(ctx, root, "rev-parse", "--verify", "--quiet", "--end-of-options", p.Since+"^{commit}"); err != nil {
@@ -569,7 +585,9 @@ func (r *ScanRunner) remember(root string, set map[string]struct{}) {
 
 // --- dedupe ---
 
-var scanFingerprintPattern = regexp.MustCompile(`(?:` + regexp.QuoteMeta(scanMarker) + `\s*|\b` + regexp.QuoteMeta(scanLabelPrefix) + `)([0-9a-f]{16})\b`)
+var scanFingerprintPattern = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`(?:` + regexp.QuoteMeta(scanMarker) + `\s*|\b` + regexp.QuoteMeta(scanLabelPrefix) + `)([0-9a-f]{16})\b`)
+})
 
 // boardItem is the part of an items.list card a scan reads. Cards omit
 // descriptions, so a proposal's fingerprint is read from its label alone.
@@ -615,7 +633,7 @@ func (r *ScanRunner) boardIndex(ctx context.Context) (index map[string]boardItem
 			if item.Status == scanBoardDone {
 				continue
 			}
-			seen := scanFingerprintPattern.FindAllStringSubmatch(strings.Join(item.Labels, "\n"), -1)
+			seen := scanFingerprintPattern().FindAllStringSubmatch(strings.Join(item.Labels, "\n"), -1)
 			for _, m := range seen {
 				if _, ok := index[m[1]]; !ok {
 					index[m[1]] = item
@@ -839,7 +857,13 @@ func (r *ScanRunner) scanUntested(ctx context.Context, st *scanState, dm ScanDev
 	}
 }
 
-var scanQualifier = regexp.MustCompile(`[^.:]+$`)
+func scanQualifierName(s string) string {
+	idx := strings.LastIndexAny(s, ".:")
+	if idx < 0 {
+		return s
+	}
+	return s[idx+1:]
+}
 
 func (r *ScanRunner) scanDead(ctx context.Context, st *scanState, dm ScanDevmap) {
 	res, err := dm.Dead(ctx)
@@ -869,7 +893,7 @@ func (r *ScanRunner) scanDead(ctx context.Context, st *scanState, dm ScanDevmap)
 			exempt++
 			continue
 		}
-		name := scanQualifier.FindString(d.Name)
+		name := scanQualifierName(d.Name)
 		if d.Confidence < scanDeadConfidence || scanIsTestPath(d.FilePath) || len(name) < 3 || name == "main" || name == "init" {
 			continue
 		}
@@ -961,7 +985,9 @@ func (r *ScanRunner) unreferenced(ctx context.Context, text ScanText, file, name
 	return "no match outside its own definition", true, nil
 }
 
-var scanDocPath = regexp.MustCompile("`([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+)`")
+var scanDocPath = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile("`([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+)`")
+})
 
 var scanDocExt = map[string]bool{".go": true, ".rs": true, ".py": true, ".ts": true, ".tsx": true, ".js": true, ".mjs": true, ".json": true,
 	".md": true, ".yaml": true, ".yml": true, ".toml": true, ".sh": true, ".sql": true, ".html": true, ".css": true}
@@ -1006,7 +1032,7 @@ func (r *ScanRunner) scanDocs(ctx context.Context, st *scanState) {
 		}
 		var missing []string
 		seen := map[string]bool{}
-		for _, m := range scanDocPath.FindAllStringSubmatch(string(data), -1) {
+		for _, m := range scanDocPath().FindAllStringSubmatch(string(data), -1) {
 			ref := m[1]
 			if seen[ref] || !scanDocExt[filepath.Ext(ref)] || strings.HasPrefix(ref, ".") {
 				continue

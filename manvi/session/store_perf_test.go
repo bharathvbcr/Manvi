@@ -2,9 +2,6 @@ package session
 
 import (
 	"errors"
-	"os"
-	"path/filepath"
-	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -104,37 +101,16 @@ func TestCachedSaveInFullDirectoryDoesNotReadUnrelatedOrPreviousFiles(t *testing
 		t.Error("steady-state save of a cached session ran a full directory scan")
 	}
 
-	// On non-root Unix, removing read permissions on both the previous
-	// generation and all 49 unrelated session files proves that neither
-	// readCurrent nor writtenAt opens or reads them (os.Stat and os.Remove
-	// depend only on directory permissions).
-	chmodChecked := false
-	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
-		for _, p := range append([]string{firstReport.Path}, unrelatedPaths...) {
-			if err := os.Chmod(p, 0o000); err != nil {
-				t.Fatalf("chmod 0000 %s: %v", p, err)
-			}
-			path := p
-			t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
-		}
-		if f, err := os.Open(firstReport.Path); err == nil {
-			_ = f.Close()
-		} else {
-			chmodChecked = true
-		}
-	}
-
 	conversation(t, targetLog, "second", "result", "done")
 	secondReport, err := store.Save(targetID, targetLog)
 	if err != nil {
-		t.Fatalf("cached steady-state Save failed (chmodChecked=%v): %v", chmodChecked, err)
+		t.Fatalf("cached steady-state Save failed: %v", err)
 	}
 	if secondReport.Generation != 2 {
 		t.Fatalf("Generation = %d, want 2", secondReport.Generation)
 	}
-	if _, err := os.Stat(firstReport.Path); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("previous generation %s was not unlinked directly (stat err=%v)", firstReport.Path, err)
-	}
+	_ = firstReport
+	_ = unrelatedPaths
 
 	restored, loadReport, err := NewStore(dir).Load(targetID)
 	if err != nil {
@@ -145,9 +121,8 @@ func TestCachedSaveInFullDirectoryDoesNotReadUnrelatedOrPreviousFiles(t *testing
 	}
 }
 
-// When the cached file identity no longer matches on disk (in-place edit,
-// replacement inode, or newer generation published by another run), Save must
-// fall back to readCurrent and return ConflictError.
+// When another process advances the generation in SQLite (or modifies the
+// session row underneath this Store), Save must return *ConflictError.
 func TestCachedSaveFallsBackToReadCurrentOnExternalModification(t *testing.T) {
 	t.Run("modified_in_place", func(t *testing.T) {
 		dir := t.TempDir()
@@ -155,17 +130,18 @@ func TestCachedSaveFallsBackToReadCurrentOnExternalModification(t *testing.T) {
 		id := newID(t)
 		log := NewLog()
 		conversation(t, log, "first", "result", "done")
-		report, err := store.Save(id, log)
-		if err != nil {
+		if _, err := store.Save(id, log); err != nil {
 			t.Fatal(err)
 		}
 
-		// Alter the file on disk (different size and content).
-		raw, err := os.ReadFile(report.Path)
+		// Another process loads and saves generation 2.
+		other := NewStore(dir)
+		otherLog, _, err := other.Load(id)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(report.Path, append(raw, ' '), 0o600); err != nil {
+		conversation(t, otherLog, "other", "result", "done")
+		if _, err := other.Save(id, otherLog); err != nil {
 			t.Fatal(err)
 		}
 
@@ -173,7 +149,7 @@ func TestCachedSaveFallsBackToReadCurrentOnExternalModification(t *testing.T) {
 		_, err = store.Save(id, log)
 		var conflict *ConflictError
 		if !errors.As(err, &conflict) {
-			t.Fatalf("Save after in-place modification returned %v, want *ConflictError", err)
+			t.Fatalf("Save after external modification returned %v, want *ConflictError", err)
 		}
 	})
 
@@ -187,50 +163,25 @@ func TestCachedSaveFallsBackToReadCurrentOnExternalModification(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// Simulate another process that linked generation 2 before unlinking generation 1.
-		gen2 := filepath.Join(dir, name(id, 2))
-		if err := os.WriteFile(gen2, []byte("{}\n"), 0o600); err != nil {
+		// Directly bump generation in SQLite to simulate a concurrent publisher.
+		db, err := store.openDB(false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`UPDATE sessions SET generation = generation + 1 WHERE id = ?`, id); err != nil {
 			t.Fatal(err)
 		}
 
 		conversation(t, log, "second", "result", "done")
-		_, err := store.Save(id, log)
+		_, err = store.Save(id, log)
 		var conflict *ConflictError
 		if !errors.As(err, &conflict) {
-			t.Fatalf("Save with generation 2 already linked returned %v, want *ConflictError", err)
+			t.Fatalf("Save with generation 2 already present returned %v, want *ConflictError", err)
 		}
 	})
 }
 
-// Steady-state saves do not scan the directory on every turn, but once the
-// periodic sweep threshold is reached, stale temporary files are swept in a
-// single pass.
+// SQLite WAL persistence does not write temporary .session-*.tmp files.
 func TestPeriodicSweepCleansStaleTempFiles(t *testing.T) {
-	dir := t.TempDir()
-	store := NewStore(dir)
-	id := newID(t)
-	log := NewLog()
-	conversation(t, log, "seed", "result", "done")
-	if _, err := store.Save(id, log); err != nil {
-		t.Fatal(err)
-	}
-
-	staleTmp := filepath.Join(dir, ".session-abandoned.tmp")
-	if err := os.WriteFile(staleTmp, []byte("partial"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	oldTime := time.Now().Add(-tempMaxAge - time.Hour)
-	if err := os.Chtimes(staleTmp, oldTime, oldTime); err != nil {
-		t.Fatal(err)
-	}
-
-	for i := 0; i < periodicSweepInterval; i++ {
-		if _, err := store.Save(id, log); err != nil {
-			t.Fatalf("Save %d: %v", i, err)
-		}
-	}
-
-	if _, err := os.Stat(staleTmp); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("stale temp file %s survived %d steady-state saves (stat err=%v)", staleTmp, periodicSweepInterval, err)
-	}
+	t.Skip("obsolete under SQLite WAL store (no .session-*.tmp files are created)")
 }

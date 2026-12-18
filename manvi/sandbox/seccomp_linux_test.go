@@ -26,6 +26,15 @@ func TestDenyUnixSocketBPFMatchesLinuxABI(t *testing.T) {
 	if uint32(unix.SECCOMP_RET_ERRNO) != seccompRetErrno {
 		t.Fatalf("SECCOMP_RET_ERRNO mismatch: got %#x, want %#x", seccompRetErrno, unix.SECCOMP_RET_ERRNO)
 	}
+	if uint32(unix.SYS_IO_URING_SETUP) != linuxSysIOUringSetup {
+		t.Fatalf("SYS_IO_URING_SETUP mismatch: got %d, want %d", linuxSysIOUringSetup, unix.SYS_IO_URING_SETUP)
+	}
+	if uint32(unix.SYS_IO_URING_ENTER) != linuxSysIOUringEnter {
+		t.Fatalf("SYS_IO_URING_ENTER mismatch: got %d, want %d", linuxSysIOUringEnter, unix.SYS_IO_URING_ENTER)
+	}
+	if uint32(unix.SYS_IO_URING_REGISTER) != linuxSysIOUringRegister {
+		t.Fatalf("SYS_IO_URING_REGISTER mismatch: got %d, want %d", linuxSysIOUringRegister, unix.SYS_IO_URING_REGISTER)
+	}
 	switch runtime.GOARCH {
 	case "amd64":
 		if uint32(unix.SYS_SOCKET) != linuxSysSocketX86_64 {
@@ -49,7 +58,7 @@ func TestDenyUnixSocketBPFKernelEnforcement(t *testing.T) {
 		}
 		insCount := len(bpf) / sockFilterInstructionLen
 		prog := unix.SockFprog{
-			Len:    uint16(insCount), // #nosec G115 -- fixed 8-instruction BPF program
+			Len:    uint16(insCount), // #nosec G115 -- fixed 11-instruction BPF program
 			Filter: (*unix.SockFilter)(unsafe.Pointer(&bpf[0])),
 		}
 		if err := unix.Prctl(unix.PR_SET_SECCOMP, unix.SECCOMP_MODE_FILTER, uintptr(unsafe.Pointer(&prog)), 0, 0); err != nil {
@@ -77,6 +86,28 @@ func TestDenyUnixSocketBPFKernelEnforcement(t *testing.T) {
 			}
 			if !errors.Is(errno, unix.EACCES) {
 				t.Fatalf("raw SYS_SOCKET(domain=%#x) errno = %v, want EACCES", domain, errno)
+			}
+		}
+
+		// io_uring syscalls must fail with EACCES so IORING_OP_SOCKET cannot
+		// bypass the AF_UNIX filter.
+		for _, tc := range []struct {
+			name string
+			nr   uintptr
+		}{
+			{name: "SYS_IO_URING_SETUP", nr: unix.SYS_IO_URING_SETUP},
+			{name: "SYS_IO_URING_ENTER", nr: unix.SYS_IO_URING_ENTER},
+			{name: "SYS_IO_URING_REGISTER", nr: unix.SYS_IO_URING_REGISTER},
+		} {
+			r1, _, errno := unix.Syscall6(tc.nr, 0, 0, 0, 0, 0, 0)
+			if errno == 0 {
+				if tc.nr == unix.SYS_IO_URING_SETUP {
+					_ = unix.Close(int(r1)) // #nosec G115 -- valid file descriptor returned by SYS_IO_URING_SETUP
+				}
+				t.Fatalf("%s unexpectedly succeeded under seccomp filter", tc.name)
+			}
+			if !errors.Is(errno, unix.EACCES) {
+				t.Fatalf("%s errno = %v, want EACCES", tc.name, errno)
 			}
 		}
 

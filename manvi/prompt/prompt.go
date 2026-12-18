@@ -135,6 +135,163 @@ func EstimateTokens(text string) int {
 	return tokens
 }
 
+// TokenEstimator runs the exact EstimateTokens byte-scanner state machine
+// incrementally across multiple strings or byte slices without concatenating
+// them.
+type TokenEstimator struct {
+	tokens   int
+	inWord   bool
+	spaceRun int
+	runLen   int
+	prev     byte
+	hasBytes bool
+}
+
+// WriteString feeds s into the estimator.
+func (e *TokenEstimator) WriteString(s string) {
+	if len(s) == 0 {
+		return
+	}
+	e.hasBytes = true
+	tokens := e.tokens
+	inWord := e.inWord
+	spaceRun := e.spaceRun
+	runLen := e.runLen
+	prev := e.prev
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b == ' ' {
+			spaceRun++
+			if spaceRun == 4 {
+				tokens++
+				spaceRun = 0
+			}
+			inWord = false
+			prev = b
+			continue
+		}
+		spaceRun = 0
+
+		if b == '\t' || b == '\n' {
+			tokens++
+			inWord = false
+			prev = b
+			continue
+		}
+
+		isAlpha := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+		if isAlpha {
+			if !inWord {
+				tokens++
+				inWord = true
+				runLen = 1
+			} else {
+				runLen++
+				if runLen%8 == 0 {
+					tokens++
+				}
+				if b >= 'A' && b <= 'Z' && prev >= 'a' && prev <= 'z' {
+					tokens++
+				}
+			}
+		} else {
+			tokens++
+			inWord = false
+		}
+		prev = b
+	}
+	e.tokens = tokens
+	e.inWord = inWord
+	e.spaceRun = spaceRun
+	e.runLen = runLen
+	e.prev = prev
+}
+
+// WriteBytes feeds p into the estimator without converting it to a string.
+func (e *TokenEstimator) WriteBytes(p []byte) {
+	if len(p) == 0 {
+		return
+	}
+	e.hasBytes = true
+	tokens := e.tokens
+	inWord := e.inWord
+	spaceRun := e.spaceRun
+	runLen := e.runLen
+	prev := e.prev
+	for i := 0; i < len(p); i++ {
+		b := p[i]
+		if b == ' ' {
+			spaceRun++
+			if spaceRun == 4 {
+				tokens++
+				spaceRun = 0
+			}
+			inWord = false
+			prev = b
+			continue
+		}
+		spaceRun = 0
+
+		if b == '\t' || b == '\n' {
+			tokens++
+			inWord = false
+			prev = b
+			continue
+		}
+
+		isAlpha := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+		if isAlpha {
+			if !inWord {
+				tokens++
+				inWord = true
+				runLen = 1
+			} else {
+				runLen++
+				if runLen%8 == 0 {
+					tokens++
+				}
+				if b >= 'A' && b <= 'Z' && prev >= 'a' && prev <= 'z' {
+					tokens++
+				}
+			}
+		} else {
+			tokens++
+			inWord = false
+		}
+		prev = b
+	}
+	e.tokens = tokens
+	e.inWord = inWord
+	e.spaceRun = spaceRun
+	e.runLen = runLen
+	e.prev = prev
+}
+
+// Tokens returns the accumulated token estimate.
+func (e *TokenEstimator) Tokens() int {
+	if e.tokens < 1 && e.hasBytes {
+		return 1
+	}
+	return e.tokens
+}
+
+// EstimateTokensBytes estimates tokens for p without allocating a string copy.
+func EstimateTokensBytes(p []byte) int {
+	var e TokenEstimator
+	e.WriteBytes(p)
+	return e.Tokens()
+}
+
+// EstimateTokensParts estimates tokens for the concatenation of parts without
+// allocating a combined string.
+func EstimateTokensParts(parts ...string) int {
+	var e TokenEstimator
+	for _, part := range parts {
+		e.WriteString(part)
+	}
+	return e.Tokens()
+}
+
 // Assembler builds prompts from registered sources.
 type Assembler struct {
 	sources []Source

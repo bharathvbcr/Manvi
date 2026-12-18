@@ -267,4 +267,100 @@ func TestReviewCommandEndToEndAndExitCodes(t *testing.T) {
 			t.Fatalf("needs_review exit = %d, want 11", got)
 		}
 	})
+
+	t.Run("ablation_flags_no_devmap_and_no_devcouncil", func(t *testing.T) {
+		mod := &serve.PRReviewModule{
+			Deps: serve.PRReviewDeps{
+				NewProvider: func(context.Context) (llm.Provider, string, error) {
+					return &fakeReviewCLIProvider{
+						reply: `{"summary":"Looks clean.","findings":[]}`,
+					}, "fake-model", nil
+				},
+				AllowBuiltinRedaction: true,
+				NewSessionLog:         newSessionLog,
+				SessionStore:          sessStore,
+			},
+		}
+		var out, notes bytes.Buffer
+		_ = reviewCommandWithModule(context.Background(), &out, &notes, nil, []string{
+			"--checkout", repoDir,
+			"--base", base,
+			"--head", head,
+			"--no-devmap",
+			"--no-devcouncil",
+			"--allow-egress", serve.PRReviewEndpointAnthropicAPI,
+			"--json",
+		}, mod)
+		var res serve.PRReviewResult
+		if decErr := json.Unmarshal(out.Bytes(), &res); decErr != nil {
+			t.Fatalf("decode JSON output: %v\nraw:\n%s", decErr, out.String())
+		}
+		if res.DevMapImpact == nil || res.DevMapImpact.Status != serve.PRDevMapImpactSkipped {
+			t.Fatalf("DevMapImpact = %+v, want skipped", res.DevMapImpact)
+		}
+		if res.PRGate == nil || res.PRGate.Mode != "off" || res.PRGate.Outcome != "skipped" {
+			t.Fatalf("PRGate = %+v, want mode=off outcome=skipped", res.PRGate)
+		}
+	})
+}
+
+func TestReviewCommandAblationFlags(t *testing.T) {
+	repoDir, base, head := initReviewTestRepo(t)
+	sessStore := session.NewStore(t.TempDir())
+
+	t.Run("help_lists_ablation_flags", func(t *testing.T) {
+		var out, notes bytes.Buffer
+		if err := reviewCommandWithModule(context.Background(), &out, &notes, nil, []string{"--help"}, nil); err != nil {
+			t.Fatalf("review --help returned error: %v", err)
+		}
+		if !strings.Contains(out.String(), "--no-devmap") || !strings.Contains(out.String(), "--no-devcouncil") {
+			t.Fatalf("help output missing ablation flags:\n%s", out.String())
+		}
+	})
+
+	t.Run("no_devmap_and_no_devcouncil", func(t *testing.T) {
+		devmapCalled := false
+		mod := &serve.PRReviewModule{
+			Deps: serve.PRReviewDeps{
+				NewProvider: func(context.Context) (llm.Provider, string, error) {
+					return &fakeReviewCLIProvider{
+						reply: `{"summary":"Ablated review ok.","findings":[]}`,
+					}, "fake-model", nil
+				},
+				Devmap: func(string) serve.DevmapClient {
+					devmapCalled = true
+					return nil
+				},
+				AllowBuiltinRedaction: true,
+				NewSessionLog:         newSessionLog,
+				SessionStore:          sessStore,
+			},
+		}
+		var out, notes bytes.Buffer
+		err := reviewCommandWithModule(context.Background(), &out, &notes, nil, []string{
+			"--checkout", repoDir,
+			"--base", base,
+			"--head", head,
+			"--allow-egress", serve.PRReviewEndpointAnthropicAPI,
+			"--no-devmap",
+			"--no-devcouncil",
+			"--json",
+		}, mod)
+		if got := statusFor(err, &notes); got != 11 {
+			t.Fatalf("statusFor = %d (err=%v), want 11", got, err)
+		}
+		if devmapCalled {
+			t.Fatal("Devmap factory should not be called when --no-devmap is set")
+		}
+		var res serve.PRReviewResult
+		if decErr := json.Unmarshal(out.Bytes(), &res); decErr != nil {
+			t.Fatalf("decode JSON output: %v\nraw:\n%s", decErr, out.String())
+		}
+		if res.DevMapImpact == nil || res.DevMapImpact.Status != serve.PRDevMapImpactSkipped || !strings.Contains(res.DevMapImpact.Reason, "--no-devmap") {
+			t.Fatalf("DevMapImpact = %+v, want skipped with --no-devmap reason", res.DevMapImpact)
+		}
+		if res.PRGate == nil || res.PRGate.Mode != "off" || res.PRGate.Outcome != "skipped" {
+			t.Fatalf("PRGate = %+v, want mode=off outcome=skipped", res.PRGate)
+		}
+	})
 }

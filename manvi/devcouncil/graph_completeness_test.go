@@ -93,7 +93,7 @@ func TestGraphCompletenessAllFiveGapClassesAcrossTools(t *testing.T) {
 	}
 
 	const cleanExplore = `{"definitions":{"hidden":0,"items":[],"resolution":"Available","shown":0,"total":0,"tokens_used":0,"truncated":false},"blast_radius":{"layers":{"hidden":0,"items":[],"resolution":"Available","shown":0,"total":0,"tokens_used":0,"truncated":false},"seeds":[],"seeds_total":0,"total_impacted":0,"unmatched_targets":[]},"budget":{"total":3000},"limit":10,"query":"Foo"}`
-	const cleanWriters = `{"symbol":"pkg/a.go::Counter","writers":[],"shown":0,"total":0,"hidden":0,"truncated":false,"walk_incomplete":false,"unrecorded_sites":0}`
+	const cleanWriters = `{"symbol":"pkg/a.go::Counter","writers":[],"shown":0,"total":0,"hidden":0,"truncated":false,"walk_incomplete":null,"unrecorded_sites":0}`
 	const cleanDeps = `{"items":[{"source_file":"pkg/a.go","target_file":"pkg/b.go"}],"hidden":0}`
 
 	cases := []struct {
@@ -112,7 +112,7 @@ func TestGraphCompletenessAllFiveGapClassesAcrossTools(t *testing.T) {
 			name:        "truncated true",
 			statusJSON:  completenessStatusJSON(true, ""),
 			exploreJSON: `{"definitions":{"hidden":3,"items":[],"resolution":"Available","shown":0,"total":3,"tokens_used":10,"truncated":true},"blast_radius":{"layers":{"hidden":0,"items":[],"resolution":"Available","shown":0,"total":0,"tokens_used":0,"truncated":false},"seeds":[],"seeds_total":0,"total_impacted":0,"unmatched_targets":[]},"budget":{"total":3000},"limit":10,"query":"Foo"}`,
-			writersJSON: `{"symbol":"pkg/a.go::Counter","writers":[],"shown":0,"total":2,"hidden":2,"truncated":true,"walk_incomplete":false,"unrecorded_sites":0}`,
+			writersJSON: `{"symbol":"pkg/a.go::Counter","writers":[],"shown":0,"total":2,"hidden":2,"truncated":true,"walk_incomplete":null,"unrecorded_sites":0}`,
 			depsJSON:    `{"items":[{"source_file":"pkg/a.go","target_file":"pkg/b.go"}],"hidden":4}`,
 			wantReason:  "truncated",
 		},
@@ -128,7 +128,7 @@ func TestGraphCompletenessAllFiveGapClassesAcrossTools(t *testing.T) {
 			name:             "unrecorded_sites",
 			statusJSON:       completenessStatusJSON(true, ""),
 			exploreJSON:      `{"definitions":{"hidden":0,"items":[],"resolution":"Available","shown":0,"total":0,"tokens_used":0,"truncated":false,"unrecorded_sites":[{"file_path":"pkg/a.go","line":8}]},"blast_radius":{"layers":{"hidden":0,"items":[],"resolution":"Available","shown":0,"total":0,"tokens_used":0,"truncated":false},"seeds":[],"seeds_total":0,"total_impacted":0,"unmatched_targets":[]},"budget":{"total":3000},"limit":10,"query":"Foo"}`,
-			writersJSON:      `{"symbol":"pkg/a.go::Counter","writers":[],"shown":0,"total":0,"hidden":0,"truncated":false,"walk_incomplete":false,"unrecorded_sites":2}`,
+			writersJSON:      `{"symbol":"pkg/a.go::Counter","writers":[],"shown":0,"total":0,"hidden":0,"truncated":false,"walk_incomplete":null,"unrecorded_sites":2}`,
 			depsJSON:         cleanDeps,
 			wantReason:       "unrecorded_sites",
 			skipGraphContext: true,
@@ -232,7 +232,7 @@ func TestGraphCompletenessHealthyControlQueriesOmitPartialFields(t *testing.T) {
 	f := newFixture(t)
 	stubDir := t.TempDir()
 	const cleanExplore = `{"definitions":{"hidden":0,"items":[{"file_path":"pkg/a.go","symbol_name":"Foo","signature":"func Foo()"}],"resolution":"Available","shown":1,"total":1,"tokens_used":10,"truncated":false},"blast_radius":{"layers":{"hidden":0,"items":[],"resolution":"Available","shown":0,"total":0,"tokens_used":0,"truncated":false},"seeds":[],"seeds_total":0,"total_impacted":0,"unmatched_targets":[]},"budget":{"total":3000},"limit":10,"query":"Foo"}`
-	const cleanWriters = `{"symbol":"pkg/a.go::Counter","writers":[{"file_path":"pkg/a.go","line":4}],"shown":1,"total":1,"hidden":0,"truncated":false,"walk_incomplete":false,"unrecorded_sites":[]}`
+	const cleanWriters = `{"symbol":"pkg/a.go::Counter","writers":[{"file_path":"pkg/a.go","line":4}],"shown":1,"total":1,"hidden":0,"truncated":false,"walk_incomplete":null,"unrecorded_sites":[]}`
 	const cleanDeps = `{"items":[{"source_file":"pkg/a.go","target_file":"pkg/b.go"}],"hidden":0}`
 	bin := installCompletenessStubDevmap(t, stubDir, completenessStatusJSON(true, ""), cleanExplore, cleanWriters, cleanDeps)
 	f.reg.deps.Map = devmap.New(bin, f.root)

@@ -942,6 +942,13 @@
             ],
             "type": "string"
           },
+          "min_confidence": {
+            "default": 0.0,
+            "description": "Minimum edge confidence, in [0,1]. Non-finite values are refused rather than coerced.",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "type": "number"
+          },
           "min_nodes": {
             "description": "Ignore groups whose members are smaller than this AST node count.",
             "minimum": 1,

@@ -89,13 +89,63 @@ type TurnSurface struct {
 	Dynamic bool
 }
 
+type inboxLog interface {
+	Append(t session.Type, payload any) (session.Event, error)
+	DeriveMessagesView() ([]llm.Message, error)
+}
+
+func attachInboxConsumer(loopBus *bus.Bus, inbox <-chan string, log inboxLog) (bus.Dispose, error) {
+	if log == nil {
+		return nil, fmt.Errorf("nil session log")
+	}
+	return bus.OnWaterfall(loopBus, func(e agent.PreStep, next bus.Next[agent.PreStep]) agent.PreStep {
+		var incoming []string
+	drain:
+		for {
+			select {
+			case msg, ok := <-inbox:
+				if !ok {
+					break drain
+				}
+				if trimmed := strings.TrimSpace(msg); trimmed != "" {
+					incoming = append(incoming, trimmed)
+				}
+			default:
+				break drain
+			}
+		}
+		if len(incoming) > 0 {
+			for _, msg := range incoming {
+				if _, err := log.Append(session.UserMessage, session.MessageData{
+					Message: llm.Message{
+						Role:    llm.RoleUser,
+						Content: []llm.ContentBlock{llm.TextBlock{Text: "[Message from parent agent]: " + msg}},
+					},
+				}); err != nil {
+					e.Reject = err
+					return e
+				}
+			}
+			updated, err := log.DeriveMessagesView()
+			if err != nil {
+				e.Reject = err
+				return e
+			}
+			e.Messages = updated
+		}
+		return next(e)
+	})
+}
+
 // NewTurnLoop builds the agent loop for one turn of any face.
 //
-// It owns the bus. The loop registers compaction on the bus it is given, and
-// the end-of-turn check is attached here to that same instance: a listener on
-// any other bus is a listener that never fires, which is how compaction was
-// nearly shipped inert. One bus per call, so nothing a previous turn
-// registered survives into this one.
+// It owns the bus. When deps.Inbox is set, the inbox consumer is registered on
+// the bus first so mid-turn parent messages are appended to deps.Log and
+// projected before agent.NewLoop's compaction stage runs. The loop then
+// registers compaction on the same bus, and face.AttachBus attaches end-of-turn
+// checks and observers after it: a listener on any other bus is a listener that
+// never fires, which is how compaction was nearly shipped inert. One bus per
+// call, so nothing a previous turn registered survives into this one.
 //
 // A check that fails to attach fails the construction rather than being
 // logged. A harness that silently ran without its end-of-turn check would
@@ -103,6 +153,17 @@ type TurnSurface struct {
 // built to make impossible.
 func NewTurnLoop(face TurnFace, deps TurnDeps) (*agent.Loop, error) {
 	loopBus := bus.New()
+	var disposeInbox bus.Dispose
+	if deps.Inbox != nil {
+		if deps.Log == nil {
+			return nil, fmt.Errorf("the sub-agent inbox consumer could not be attached: nil session log")
+		}
+		var err error
+		disposeInbox, err = attachInboxConsumer(loopBus, deps.Inbox, deps.Log)
+		if err != nil {
+			return nil, fmt.Errorf("the sub-agent inbox consumer could not be attached: %w", err)
+		}
+	}
 	loop, err := agent.NewLoop(agent.Config{
 		Provider:        deps.Provider,
 		Registry:        deps.Models,
@@ -122,52 +183,17 @@ func NewTurnLoop(face TurnFace, deps TurnDeps) (*agent.Loop, error) {
 		Price:           StepPrice(deps.Provider, deps.Model),
 	}, loopBus, deps.Log, deps.Tools)
 	if err != nil {
+		if disposeInbox != nil {
+			_ = disposeInbox()
+		}
 		return nil, err
 	}
 	if face.AttachBus != nil {
 		if err := face.AttachBus(loopBus); err != nil {
+			if disposeInbox != nil {
+				_ = disposeInbox()
+			}
 			return nil, err
-		}
-	}
-	if deps.Inbox != nil {
-		if _, err := bus.OnWaterfall(loopBus, func(e agent.PreStep, next bus.Next[agent.PreStep]) agent.PreStep {
-			var incoming []string
-		drain:
-			for {
-				select {
-				case msg, ok := <-deps.Inbox:
-					if !ok {
-						break drain
-					}
-					if trimmed := strings.TrimSpace(msg); trimmed != "" {
-						incoming = append(incoming, trimmed)
-					}
-				default:
-					break drain
-				}
-			}
-			if len(incoming) > 0 {
-				for _, msg := range incoming {
-					if _, err := deps.Log.Append(session.UserMessage, session.MessageData{
-						Message: llm.Message{
-							Role:    llm.RoleUser,
-							Content: []llm.ContentBlock{llm.TextBlock{Text: "[Message from parent agent]: " + msg}},
-						},
-					}); err != nil {
-						e.Reject = err
-						return e
-					}
-				}
-				updated, err := deps.Log.DeriveMessagesView()
-				if err != nil {
-					e.Reject = err
-					return e
-				}
-				e.Messages = updated
-			}
-			return next(e)
-		}); err != nil {
-			return nil, fmt.Errorf("the sub-agent inbox consumer could not be attached: %w", err)
 		}
 	}
 	return loop, nil

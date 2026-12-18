@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -54,6 +55,10 @@ type standinSpec struct {
 	// FailTarget, if non-empty, makes dcgrep-concurrency exit non-zero when
 	// searching that exact target path.
 	FailTarget string `json:"fail_target,omitempty"`
+	// DisableExcludePaths, when true, rewrites dcgrep's health reply to report
+	// capabilities.exclude_paths = false so tests can cover the partitioned
+	// subsearch fallback.
+	DisableExcludePaths bool `json:"disable_exclude_paths,omitempty"`
 	// Reply is what a dcverify-reply stand-in writes before exiting or killing itself.
 	Reply *standinReply `json:"reply,omitempty"`
 }
@@ -232,13 +237,47 @@ func dcgrepConcurrency(args []string, spec standinSpec) int {
 		fmt.Fprintf(os.Stderr, "dcgrep stand-in: reading stdin: %v\n", err)
 		return 2
 	}
+	if spec.DisableExcludePaths && len(args) > 0 && args[0] == "health" {
+		cmd := exec.CommandContext(context.Background(), spec.RealGrep, args...) // #nosec G204 G702 -- real dcgrep binary from test fixture
+		cmd.Stdin = bytes.NewReader(body)
+		var out bytes.Buffer
+		cmd.Stdout = &out
+		cmd.Stderr = os.Stderr
+		if runErr := cmd.Run(); runErr != nil {
+			var exit *exec.ExitError
+			if errors.As(runErr, &exit) && exit.ExitCode() > 0 {
+				return exit.ExitCode()
+			}
+			fmt.Fprintf(os.Stderr, "dcgrep stand-in: running %s health: %v\n", spec.RealGrep, runErr)
+			return 128
+		}
+		var payload map[string]any
+		if unmarshalErr := json.Unmarshal(out.Bytes(), &payload); unmarshalErr != nil {
+			_, _ = os.Stdout.Write(out.Bytes())
+			return 0
+		}
+		if caps, ok := payload["capabilities"].(map[string]any); ok {
+			caps["exclude_paths"] = false
+		}
+		rewritten, marshalErr := json.Marshal(payload)
+		if marshalErr != nil {
+			_, _ = os.Stdout.Write(out.Bytes())
+			return 0
+		}
+		_, _ = os.Stdout.Write(append(rewritten, '\n'))
+		return 0
+	}
 	if len(args) > 0 && args[0] == "search" {
 		var req struct {
-			Path string `json:"path"`
+			Path         string   `json:"path"`
+			ExcludePaths []string `json:"exclude_paths"`
 		}
-		if json.Unmarshal(body, &req) == nil && req.Path != "" && req.Path != "." {
-			if spec.CoordinatorURL != "" {
-				endpoint := spec.CoordinatorURL + "/enter?target=" + url.QueryEscape(req.Path)
+		if json.Unmarshal(body, &req) == nil {
+			isPartitioned := req.Path != "" && req.Path != "."
+			isExcluded := len(req.ExcludePaths) > 0
+			if spec.CoordinatorURL != "" && (isPartitioned || isExcluded) {
+				endpoint := spec.CoordinatorURL + "/enter?target=" + url.QueryEscape(req.Path) +
+					"&exclude=" + url.QueryEscape(strings.Join(req.ExcludePaths, ","))
 				httpReq, reqErr := http.NewRequestWithContext(context.Background(), http.MethodGet, endpoint, nil)
 				if reqErr != nil {
 					fmt.Fprintf(os.Stderr, "dcgrep stand-in: building coordinator request %s: %v\n", endpoint, reqErr)
@@ -252,7 +291,7 @@ func dcgrepConcurrency(args []string, spec standinSpec) int {
 				_, _ = io.Copy(io.Discard, resp.Body)
 				_ = resp.Body.Close()
 			}
-			if spec.FailTarget != "" && req.Path == spec.FailTarget {
+			if isPartitioned && spec.FailTarget != "" && req.Path == spec.FailTarget {
 				fmt.Fprintf(os.Stderr, "simulated subsearch failure on %s\n", req.Path)
 				return 2
 			}

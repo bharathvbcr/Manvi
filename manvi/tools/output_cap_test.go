@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -417,6 +419,286 @@ func TestPostExecuteJSONAwareTruncationPreservesMetadataAndHints(t *testing.T) {
 	}
 }
 
+func TestPostExecuteJSONAwareTruncationNestedCodeGraphAndInspect(t *testing.T) {
+	exploreRaw, err := os.ReadFile(filepath.Join("..", "devcouncil", "testdata", "devmap_explore_real.json"))
+	if err != nil {
+		t.Fatalf("read devmap_explore_real.json: %v", err)
+	}
+
+	codeResp := map[string]any{
+		"answer":            json.RawMessage(exploreRaw),
+		"answer_is_partial": true,
+		"completeness": map[string]any{
+			"reasons": []string{"truncated", "walk_incomplete"},
+		},
+		"degraded":         []string{"code graph answer was truncated"},
+		"index_generation": 7,
+		"kind":             "explore",
+		"shared_envelope": map[string]any{
+			"source_freshness": map[string]any{
+				"fresh":  nil,
+				"reason": "whole-tree source freshness was not checked for this answer",
+			},
+		},
+		"stale": true,
+	}
+	prettyCodeResp, err := json.MarshalIndent(codeResp, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal codeQueryResponse: %v", err)
+	}
+
+	for _, capBytes := range []int{8192, 4096, 1024} {
+		t.Run(fmt.Sprintf("devcouncil_code_%dB", capBytes), func(t *testing.T) {
+			r := NewRegistry(bus.New())
+			var shown atomic.Int64
+			if err := r.Register(Tool{
+				Schema: llm.ToolSchema{Name: "devcouncil_code", Description: "code"},
+				Handler: func(context.Context, Call) Result {
+					return Result{
+						Text:    string(prettyCodeResp),
+						OnShown: func() { shown.Add(1) },
+					}
+				},
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			res := r.Run(WithView(context.Background(), View{MaxBytes: capBytes}), Call{ID: "c1", Name: "devcouncil_code"})
+			if res.IsError {
+				t.Fatalf("unexpected error: %s", res.Text)
+			}
+			if len(res.Text) > capBytes {
+				t.Fatalf("len(res.Text) = %d, want <= %d", len(res.Text), capBytes)
+			}
+			if !utf8.ValidString(res.Text) {
+				t.Fatal("capped output is not valid UTF-8")
+			}
+			if !json.Valid([]byte(res.Text)) {
+				t.Fatalf("capped output is not valid JSON: %q", res.Text)
+			}
+			if res.OnShown != nil {
+				t.Error("OnShown must be nil after JSON truncation")
+			}
+			if shown.Load() != 0 {
+				t.Errorf("OnShown was invoked %d times", shown.Load())
+			}
+
+			// Determinism: second call produces byte-identical output.
+			res2 := r.Run(WithView(context.Background(), View{MaxBytes: capBytes}), Call{ID: "c2", Name: "devcouncil_code"})
+			if res2.Text != res.Text {
+				t.Fatalf("capped output is not deterministic")
+			}
+
+			var got map[string]any
+			if err := json.Unmarshal([]byte(res.Text), &got); err != nil {
+				t.Fatalf("unmarshal capped output: %v", err)
+			}
+			for _, key := range []string{"answer_is_partial", "completeness", "kind", "stale", "shared_envelope"} {
+				wantJSON, err := json.Marshal(codeResp[key])
+				if err != nil {
+					t.Fatal(err)
+				}
+				gotVal, present := got[key]
+				if !present {
+					t.Errorf("missing preserved key %q in %s", key, res.Text)
+					continue
+				}
+				gotJSON, err := json.Marshal(gotVal)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if string(gotJSON) != string(wantJSON) {
+					t.Errorf("key %q altered: got %s, want %s", key, gotJSON, wantJSON)
+				}
+			}
+			if trunc, _ := got["output_truncated"].(bool); !trunc {
+				t.Errorf("expected output_truncated=true, got %v", got["output_truncated"])
+			}
+			if omittedBytes, _ := got["output_omitted_bytes"].(float64); omittedBytes <= 0 {
+				t.Errorf("expected output_omitted_bytes > 0, got %v", got["output_omitted_bytes"])
+			}
+			hint, _ := got["output_truncation_hint"].(string)
+			for _, sub := range []string{"query", "targets", "depth", "budget"} {
+				if !strings.Contains(hint, sub) {
+					t.Errorf("devcouncil_code hint %q missing %q", hint, sub)
+				}
+			}
+			ans, ok := got["answer"].(map[string]any)
+			if !ok {
+				t.Fatalf("expected answer to remain a JSON object, got %T", got["answer"])
+			}
+			if capBytes >= 4096 && len(ans) == 0 {
+				t.Errorf("expected non-empty shrunk answer at %dB cap, got empty {}", capBytes)
+			}
+		})
+	}
+
+	t.Run("devcouncil_code_extended", func(t *testing.T) {
+		writers := make([]map[string]any, 0, 80)
+		for i := range 80 {
+			writers = append(writers, map[string]any{
+				"file":   fmt.Sprintf("pkg/mod_%02d/state.go", i),
+				"symbol": fmt.Sprintf("pkg/mod_%02d/state.go::UpdateState%02d", i, i),
+				"source": strings.Repeat("日本語コード行 := update()\n", 8),
+			})
+		}
+		extResp := map[string]any{
+			"answer": map[string]any{
+				"symbol":           "pkg/state.go::Counter",
+				"writers":          writers,
+				"truncated":        true,
+				"unrecorded_sites": 2,
+			},
+			"answer_is_partial": true,
+			"completeness":      map[string]any{"reasons": []string{"truncated", "unrecorded_sites"}},
+			"kind":              "writers",
+		}
+		raw, err := json.MarshalIndent(extResp, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := NewRegistry(bus.New())
+		if err := r.Register(Tool{
+			Schema: llm.ToolSchema{Name: "devcouncil_code_extended", Description: "ext"},
+			Handler: func(context.Context, Call) Result {
+				return Result{Text: string(raw)}
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		const capBytes = 2048
+		res := r.Run(WithView(context.Background(), View{MaxBytes: capBytes}), Call{ID: "c1", Name: "devcouncil_code_extended"})
+		if len(res.Text) > capBytes || !utf8.ValidString(res.Text) || !json.Valid([]byte(res.Text)) {
+			t.Fatalf("invalid capped output (len=%d): %q", len(res.Text), res.Text)
+		}
+		var got map[string]any
+		if err := json.Unmarshal([]byte(res.Text), &got); err != nil {
+			t.Fatal(err)
+		}
+		if trunc, _ := got["output_truncated"].(bool); !trunc {
+			t.Errorf("expected output_truncated=true, got %v", got["output_truncated"])
+		}
+		if omittedItems, _ := got["output_omitted_items"].(float64); omittedItems <= 0 {
+			t.Errorf("expected output_omitted_items > 0, got %v", got["output_omitted_items"])
+		}
+		if omittedBytes, _ := got["output_omitted_bytes"].(float64); omittedBytes <= 0 {
+			t.Errorf("expected output_omitted_bytes > 0, got %v", got["output_omitted_bytes"])
+		}
+		hint, _ := got["output_truncation_hint"].(string)
+		for _, sub := range []string{"query", "file", "route", "limit", "depth", "budget"} {
+			if !strings.Contains(hint, sub) {
+				t.Errorf("devcouncil_code_extended hint %q missing %q", hint, sub)
+			}
+		}
+		ans, _ := got["answer"].(map[string]any)
+		if ans["truncated"] != true {
+			t.Errorf("nested protected key truncated was not preserved: %v", ans)
+		}
+	})
+
+	t.Run("devcouncil_dev_inspect", func(t *testing.T) {
+		gaps := make([]map[string]any, 0, 80)
+		for i := range 80 {
+			gaps = append(gaps, map[string]any{
+				"task_id": fmt.Sprintf("TASK-%03d", i),
+				"summary": fmt.Sprintf("missing test coverage for subsystem %03d with details %s", i, strings.Repeat("detail ", 10)),
+			})
+		}
+		inspectResp := map[string]any{
+			"binary":    "/usr/local/bin/devcouncil",
+			"section":   "gaps",
+			"exit_code": 0,
+			"degraded":  []string{"dev_inspect: stderr truncated"},
+			"devcouncil": map[string]any{
+				"project": "manvi",
+				"gaps":    gaps,
+			},
+		}
+		raw, err := json.Marshal(inspectResp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := NewRegistry(bus.New())
+		if err := r.Register(Tool{
+			Schema: llm.ToolSchema{Name: "devcouncil_dev_inspect", Description: "inspect"},
+			Handler: func(context.Context, Call) Result {
+				return Result{Text: string(raw)}
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		for _, capBytes := range []int{4096, 1024} {
+			t.Run(fmt.Sprintf("%dB", capBytes), func(t *testing.T) {
+				res := r.Run(WithView(context.Background(), View{MaxBytes: capBytes}), Call{ID: "c1", Name: "devcouncil_dev_inspect"})
+				if len(res.Text) > capBytes {
+					t.Fatalf("len(res.Text) = %d, want <= %d", len(res.Text), capBytes)
+				}
+				if !utf8.ValidString(res.Text) || !json.Valid([]byte(res.Text)) {
+					t.Fatalf("expected valid UTF-8 JSON, got %q", res.Text)
+				}
+				var got map[string]any
+				if err := json.Unmarshal([]byte(res.Text), &got); err != nil {
+					t.Fatal(err)
+				}
+				if got["binary"] != "/usr/local/bin/devcouncil" {
+					t.Errorf("binary altered: %v", got["binary"])
+				}
+				if got["section"] != "gaps" {
+					t.Errorf("section altered: %v", got["section"])
+				}
+				if ec, ok := got["exit_code"].(float64); !ok || ec != 0 {
+					t.Errorf("exit_code altered: %v", got["exit_code"])
+				}
+				degraded, ok := got["degraded"].([]any)
+				if !ok || len(degraded) != 1 || degraded[0] != "dev_inspect: stderr truncated" {
+					t.Errorf("degraded not preserved: %v", got["degraded"])
+				}
+				if trunc, _ := got["output_truncated"].(bool); !trunc {
+					t.Errorf("expected output_truncated=true, got %v", got["output_truncated"])
+				}
+				if omittedBytes, _ := got["output_omitted_bytes"].(float64); omittedBytes <= 0 {
+					t.Errorf("expected output_omitted_bytes > 0, got %v", got["output_omitted_bytes"])
+				}
+				hint, _ := got["output_truncation_hint"].(string)
+				for _, sub := range []string{"section", "task_id"} {
+					if !strings.Contains(hint, sub) {
+						t.Errorf("devcouncil_dev_inspect hint %q missing %q", hint, sub)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("deeply_nested_payload_bounded", func(t *testing.T) {
+		node := map[string]any{"leaf": strings.Repeat("日本語データ", 400)}
+		for range 14 {
+			node = map[string]any{"nested": node}
+		}
+		payload := map[string]any{
+			"kind":   "explore",
+			"answer": node,
+		}
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := NewRegistry(bus.New())
+		if err := r.Register(Tool{
+			Schema: llm.ToolSchema{Name: "devcouncil_code", Description: "code"},
+			Handler: func(context.Context, Call) Result {
+				return Result{Text: string(raw)}
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		const capBytes = 512
+		res := r.Run(WithView(context.Background(), View{MaxBytes: capBytes}), Call{ID: "c1", Name: "devcouncil_code"})
+		if len(res.Text) > capBytes || !utf8.ValidString(res.Text) || !json.Valid([]byte(res.Text)) {
+			t.Fatalf("deeply nested payload failed capping (len=%d): %q", len(res.Text), res.Text)
+		}
+	})
+}
+
 func TestPostExecuteJSONAwareTruncationGenericObjectAndStringField(t *testing.T) {
 	r := NewRegistry(bus.New())
 	payload := map[string]any{
@@ -567,5 +849,196 @@ func TestPostExecuteJSONTruncationRunsBeforeScrubbing(t *testing.T) {
 	}
 	if !strings.Contains(res.Text, "[REDACTED]") {
 		t.Errorf("expected scrubber placeholder in truncated JSON output: %q", res.Text)
+	}
+}
+
+func TestOutputCapNestedObjectEnvelope(t *testing.T) {
+	items := make([]map[string]any, 0, 120)
+	for i := range 120 {
+		items = append(items, map[string]any{
+			"name": fmt.Sprintf("Sym_%03d_日本語🔥", i),
+			"doc":  strings.Repeat("詳細説明", 10),
+		})
+	}
+	raw, err := json.Marshal(map[string]any{
+		"index_notice":      "DevMap index generation 9 is stale relative to the checkout",
+		"index_generation":  9,
+		"stale":             true,
+		"withheld":          3,
+		"answer_is_partial": true,
+		"answer": map[string]any{
+			"path":    "pkg/big.go",
+			"symbols": items,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const capBytes = 2048
+	if len(raw) <= capBytes {
+		t.Fatalf("fixture len=%d, want > %d", len(raw), capBytes)
+	}
+
+	out, truncated := CapTextToBytes("review_devmap_outline", string(raw), capBytes)
+	if !truncated {
+		t.Fatal("expected truncated=true")
+	}
+	if len(out) > capBytes {
+		t.Fatalf("len=%d, want <= %d", len(out), capBytes)
+	}
+	if !utf8.ValidString(out) || !json.Valid([]byte(out)) {
+		t.Fatalf("expected valid UTF-8 JSON, got %q", out)
+	}
+
+	var got map[string]any
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatal(err)
+	}
+	if trunc, _ := got["output_truncated"].(bool); !trunc {
+		t.Errorf("expected output_truncated=true, got %v", got["output_truncated"])
+	}
+	if stale, _ := got["stale"].(bool); !stale {
+		t.Errorf("expected stale=true, got %v", got["stale"])
+	}
+	if withheld, _ := got["withheld"].(float64); int(withheld) != 3 {
+		t.Errorf("expected withheld=3, got %v", got["withheld"])
+	}
+	if gen, _ := got["index_generation"].(float64); int(gen) != 9 {
+		t.Errorf("expected index_generation=9, got %v", got["index_generation"])
+	}
+	if notice, _ := got["index_notice"].(string); !strings.Contains(notice, "stale") {
+		t.Errorf("expected index_notice preserved, got %q", notice)
+	}
+	ans, ok := got["answer"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected answer to remain a JSON object, got %T", got["answer"])
+	}
+	syms, ok := ans["symbols"].([]any)
+	if !ok || len(syms) == 0 || len(syms) >= len(items) {
+		t.Errorf("expected answer.symbols to be trimmed to a non-empty subset, got len=%d", len(syms))
+	}
+}
+
+// referenceTruncateHeadTail is the original strings.Split implementation used
+// as an oracle to verify bit-for-bit parity of the span-based implementation.
+func referenceTruncateHeadTail(text string, maxBytes int, marker func(omittedLines, omittedBytes int) string) (string, bool) {
+	if maxBytes <= 0 || len(text) <= maxBytes {
+		return text, false
+	}
+	lines := strings.Split(text, "\n")
+	if len(lines) >= 8 {
+		worstMarker := marker(len(lines), len(text))
+		budget := maxBytes - len(worstMarker) - 1
+		half := budget / 2
+		var head []string
+		usedHead := 0
+		for _, ln := range lines {
+			if usedHead+len(ln)+1 > half {
+				break
+			}
+			head = append(head, ln)
+			usedHead += len(ln) + 1
+		}
+		var tail []string
+		usedTail := 0
+		for i := len(lines) - 1; i >= len(head); i-- {
+			if usedTail+len(lines[i])+1 > half {
+				break
+			}
+			tail = append([]string{lines[i]}, tail...)
+			usedTail += len(lines[i]) + 1
+		}
+		omittedLines := len(lines) - len(head) - len(tail)
+		if omittedLines > 0 && len(head)+len(tail) > 0 {
+			omittedBytes := 0
+			for i := len(head); i < len(lines)-len(tail); i++ {
+				omittedBytes += len(lines[i]) + 1
+			}
+			var b strings.Builder
+			for _, ln := range head {
+				b.WriteString(ln)
+				b.WriteString("\n")
+			}
+			b.WriteString(marker(omittedLines, omittedBytes))
+			b.WriteString("\n")
+			for i, ln := range tail {
+				b.WriteString(ln)
+				if i < len(tail)-1 {
+					b.WriteString("\n")
+				}
+			}
+			if out := b.String(); len(out) < len(text) && len(out) <= maxBytes {
+				return out, true
+			}
+		}
+	}
+	worstMarker := marker(0, len(text))
+	keepBytes := maxBytes - len(worstMarker) - 1
+	if keepBytes < 0 {
+		keepBytes = 0
+	}
+	prefix := clipUTF8Bytes(text, keepBytes)
+	omittedBytes := len(text) - len(prefix)
+	actualMarker := marker(0, omittedBytes)
+	var out string
+	if prefix == "" {
+		out = actualMarker
+	} else {
+		out = prefix + "\n" + actualMarker
+	}
+	if len(out) >= len(text) {
+		return text, false
+	}
+	return out, true
+}
+
+func TestTruncateHeadTailSpanParity(t *testing.T) {
+	markers := []struct {
+		name string
+		fn   func(omittedLines, omittedBytes int) string
+	}{
+		{
+			name: "lines_only",
+			fn: func(ol, _ int) string {
+				return fmt.Sprintf("[%d line(s) omitted to fit the context window]", ol)
+			},
+		},
+		{
+			name: "lines_and_bytes",
+			fn:   outputCapMarker("devcouncil_read_file"),
+		},
+	}
+
+	inputs := []struct {
+		name string
+		text string
+	}{
+		{"empty", ""},
+		{"single_line", strings.Repeat("abcdef", 100)},
+		{"short_7_lines", "l1\nl2\nl3\nl4\nl5\nl6\nl7"},
+		{"exact_8_lines_no_trailing_nl", "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8"},
+		{"exact_8_lines_trailing_nl", "l1\nl2\nl3\nl4\nl5\nl6\nl7\n"},
+		{"many_lines_trailing_nl", strings.Repeat("src/pkg/file.go:123: matched line content\n", 80)},
+		{"many_lines_no_trailing_nl", strings.TrimSuffix(strings.Repeat("src/pkg/file.go:123: matched line content\n", 80), "\n")},
+		{"head_only_huge_last_line", "h1\nh2\nh3\nh4\nh5\nh6\nh7\n" + strings.Repeat("Z", 500)},
+		{"tail_only_huge_first_line", strings.Repeat("A", 500) + "\nt1\nt2\nt3\nt4\nt5\nt6\nt7"},
+		{"empty_lines", strings.Repeat("\n", 30) + "end"},
+		{"multibyte_single_line", strings.Repeat("日本語テスト🔥", 100)},
+		{"multibyte_multiline", strings.Repeat("日本語のログ行🔥: テスト出力\n", 40)},
+	}
+
+	budgets := []int{-1, 0, 10, 40, 80, 120, 200, 400, 1200}
+
+	for _, mk := range markers {
+		for _, in := range inputs {
+			for _, budget := range budgets {
+				got, gotTrunc := TruncateHeadTail(in.text, budget, mk.fn)
+				want, wantTrunc := referenceTruncateHeadTail(in.text, budget, mk.fn)
+				if got != want || gotTrunc != wantTrunc {
+					t.Fatalf("marker=%s input=%s budget=%d:\n got: (%q, %v)\nwant: (%q, %v)",
+						mk.name, in.name, budget, got, gotTrunc, want, wantTrunc)
+				}
+			}
+		}
 	}
 }

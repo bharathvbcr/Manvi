@@ -55,7 +55,7 @@ Welcome to the MANVI technical documentation. MANVI (*of Manu*) is a high-perfor
   earned from real defects, the mandatory testing protocol, a definition of done,
   and the tasks themselves in dependency order.
 - [**Why MANVI is Different (Comparative Analysis)**](COMPARISON.md)  
-  Comprehensive feature matrix and deep-dive comparison against SWE-agent, OpenHands, Aider, Claude Code, Pi, Oh My Pi, Kon, and traditional Python agent frameworks.
+  Architectural summary and deep-dive comparison, paired with the versioned, source-cited [**Manvi Harness Parity Matrix**](parity/harness.md) ([`parity/harness.json`](parity/harness.json)) covering Claude Code, Codex CLI, OpenCode, Aider, and Pi.
 - [**Technical Architecture Specification**](ARCHITECTURE.md)  
   Dual-plane partition (Go IO/concurrency vs Rust CPU/determinism), stdio JSON IPC protocol, session log invariants, and complete package map.
 - [**Policy & Safety Engine Specification**](POLICY_AND_SAFETY.md)  
@@ -94,6 +94,8 @@ Welcome to the MANVI technical documentation. MANVI (*of Manu*) is a high-perfor
   Cross-language testing methodology, 1,031 parity fixtures (`fnmatch-parity.tsv`, `command-parity.tsv`), diff-coverage intersection, anti-stub rigor gates, and the master `./verify.sh` gate.
 - [**Hardening Ledger & Defect Catalogue**](HARDENING_LEDGER.md)  
   Complete catalogue of 30+ hardened invariants, defect patterns, failure modes, and automated regression tests.
+- [**Research Ledger**](research/README.md)  
+  Cross-repo research prototype registry (`docs/research/ledger.json`), reserved `MANVI_EXP_*` / Cargo `exp-*` flag namespaces, and required study sections.
 
 ---
 

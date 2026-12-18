@@ -131,7 +131,9 @@ const maxGuardCommits = 200
 // credential was found, and a fetch of 300 foreign commits found none.
 const ruleRefUnscanned = "ref.unscanned"
 
-var pushWord = regexp.MustCompile(`\b(push|send-pack)\b`)
+var pushWord = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`\b(push|send-pack)\b`)
+})
 
 // refSnapshot is every ref's oid at one moment; a detached HEAD is "HEAD".
 type refSnapshot struct {
@@ -1112,7 +1114,7 @@ func (r *Registry) pushNotes(refs []guardedRef, command string) []string {
 	for remote := range remotes {
 		notes = append(notes, fmt.Sprintf("a remote-tracking ref of %q moved onto the leaking commit: it was probably pushed or fetched there, and rolling back the local ref does not recall it", remote))
 	}
-	if pushWord.MatchString(command) {
+	if pushWord().MatchString(command) {
 		notes = append(notes, "the command mentions push: if it pushed, the objects have left this repository and only the remote's owner can remove them")
 	}
 	sort.Strings(notes)

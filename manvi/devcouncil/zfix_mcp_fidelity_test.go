@@ -74,6 +74,12 @@ func main() {
 							},
 						},
 					},
+					map[string]any{"name": "empty_args_echo", "inputSchema": map[string]any{"type": "object"}},
+					map[string]any{"name": "param_error", "inputSchema": map[string]any{"type": "object"}},
+					map[string]any{"name": "resource_reply", "inputSchema": map[string]any{"type": "object"}},
+					map[string]any{"name": "error_empty", "inputSchema": map[string]any{"type": "object"}},
+					map[string]any{"name": "error_unknown", "inputSchema": map[string]any{"type": "object"}},
+					map[string]any{"name": "ok_unknown", "inputSchema": map[string]any{"type": "object"}},
 				},
 			}, nil)
 		case "tools/call":
@@ -324,6 +330,10 @@ func TestMCPCallToolValidatesCachedInputSchemaBeforeGate(t *testing.T) {
 func TestMCPCallToolEndToEndProtocolFidelity(t *testing.T) {
 	f := newFixtureFull(t, map[string]string{flags.HarnessPosture: flags.PostureYolo}, &recordingRunner{})
 	wireMCPFidelityStub(t, f)
+
+	if listRes := f.call("mcp_list_tools", map[string]any{"server_name": "demo"}); listRes.IsError {
+		t.Fatalf("mcp_list_tools failed: %s", listRes.Text)
+	}
 
 	t.Run("empty arguments transmitted on wire", func(t *testing.T) {
 		res := f.call("mcp_call_tool", map[string]any{

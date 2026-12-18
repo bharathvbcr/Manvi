@@ -15,6 +15,7 @@ import time
 from . import tools as toolmod
 from .bench import model_facing
 from .model import AccountRefused
+from .runtime import is_api_model
 from .telemetry import empty_tool_call_telemetry, merge_tool_call_telemetry
 from .tools import (Sandbox, ToolError, cap_output, containment_backend,
                     containment_event)
@@ -230,6 +231,7 @@ class Result:
         self.peak_prompt_tokens = 0
         self.eval_duration_ns = 0
         self.prompt_eval_duration_ns = 0
+        self.starved_serving = False
 
     def as_dict(self):
         return {k: v for k, v in self.__dict__.items()}
@@ -620,6 +622,13 @@ class Harness:
         except Exception as e:
             elapsed = time.time() - t0
             wall = self.cfg.wall_s or 0
+            is_local = not is_api_model(getattr(self.client, "model", "") or "")
+            is_timeout = (
+                isinstance(e, TimeoutError)
+                or isinstance(getattr(e, "__cause__", None), TimeoutError)
+                or "timed out" in str(e).lower()
+                or "timeouterror" in str(e).lower()
+            )
             if wall > 0 and elapsed >= wall:
                 self.res.stop_reason = "wall_timeout"
                 msg = f"episode exceeded {wall:.0f}s wall clock ({type(e).__name__}: {e})"
@@ -628,11 +637,15 @@ class Harness:
                 self.res.events.append(
                     {"t": "wall_timeout", "elapsed_s": round(elapsed, 1),
                      "wall_s": wall, "cause": type(e).__name__})
+                if is_local and self.res.steps <= 1 and self.res.output_tokens == 0:
+                    self.res.starved_serving = True
             else:
                 self.res.stop_reason = f"error:{type(e).__name__}"
                 msg = f"{type(e).__name__}: {e}"
                 self.res.infra_errors.append(msg)
                 self.res.errors.append(msg)
+                if is_local and is_timeout and self.res.steps <= 1 and self.res.output_tokens == 0:
+                    self.res.starved_serving = True
 
         # The wall clock is a hard fail line, checked here and not only before a
         # model call: a turn whose tool dispatch crosses the wall and then

@@ -115,11 +115,11 @@ func BenchmarkGrepTreeCheck(b *testing.B) {
 		if err != nil {
 			b.Fatal(err)
 		}
-		refused, stamps := f.reg.judgeListing(list.Paths)
+		refused, stamps, dirStamps := f.reg.judgeListing(list.Paths)
 		prev := grepNow
 		grepNow = func() time.Time { return time.Now().Add(time.Hour) }
 		b.Cleanup(func() { grepNow = prev })
-		snap := f.reg.snapshotTree(list.Paths, stamps, grepNow())
+		snap := f.reg.snapshotTree(list.Paths, stamps, dirStamps, grepNow())
 		if snap == nil || snap.fresh {
 			b.Fatalf("no usable snapshot: %+v", snap == nil)
 		}
@@ -132,7 +132,7 @@ func BenchmarkGrepTreeCheck(b *testing.B) {
 		})
 		b.Run(fmt.Sprintf("n=%d/record-stamps", n), func(b *testing.B) {
 			for range b.N {
-				_ = f.reg.snapshotTree(list.Paths, stamps, grepNow())
+				_ = f.reg.snapshotTree(list.Paths, stamps, dirStamps, grepNow())
 			}
 		})
 		b.Run(fmt.Sprintf("n=%d/stat-pass", n), func(b *testing.B) {

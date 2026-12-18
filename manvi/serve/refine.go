@@ -548,10 +548,27 @@ func truncateRunes(s string, n int) string {
 	return string([]rune(s)[:n])
 }
 
-var (
-	refineSymbolPattern = regexp.MustCompile("`([^`\\n]{1,128})`|\\b[A-Za-z_][A-Za-z0-9_]*\\(\\)|\\b[A-Z][a-z0-9]+(?:[A-Z][a-z0-9]*)+\\b")
-	refineIdentifier    = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.:/-]*$`)
-)
+var refineSymbolPattern = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile("`([^`\\n]{1,128})`|\\b[A-Za-z_][A-Za-z0-9_]*\\(\\)|\\b[A-Z][a-z0-9]+(?:[A-Z][a-z0-9]*)+\\b")
+})
+
+func isValidRefineIdentifier(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	c0 := s[0]
+	if !((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z') || c0 == '_') {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+			c == '_' || c == '.' || c == ':' || c == '/' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
 
 // refineSymbols names the code symbols a task text mentions, in order of
 // appearance and at most maxRefineSymbols: backticked identifiers, calls written
@@ -559,11 +576,11 @@ var (
 func refineSymbols(text string) []string {
 	var out []string
 	seen := map[string]bool{}
-	for _, match := range refineSymbolPattern.FindAllStringSubmatch(text, -1) {
+	for _, match := range refineSymbolPattern().FindAllStringSubmatch(text, -1) {
 		symbol := match[0]
 		if match[1] != "" {
 			symbol = match[1]
-			if !refineIdentifier.MatchString(symbol) {
+			if !isValidRefineIdentifier(symbol) {
 				continue
 			}
 		}

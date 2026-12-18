@@ -367,6 +367,65 @@ func MessageReasoningReplayable(msg Message, target Provider, targetModel string
 	return msg.Provenance.Model == targetModel
 }
 
+// ReplayHistory holds the output of Stage 1 history preparation: non-replayable
+// reasoning blocks and emptied assistant messages have been stripped, while
+// ToolCallBlock and ToolResultBlock entries remain structured so pre-send
+// passes such as compaction planning can inspect them.
+//
+// Call LowerToolHistory or LowerToolHistoryContext right before wire
+// serialization when the target requires text-only tool history.
+type ReplayHistory struct {
+	Messages []Message
+	Drops    []Drop
+
+	// emptiedBefore maps an index in Messages to the indices in Drops of
+	// emptied assistant messages that immediately preceded it. Stage 2 uses
+	// this to set Drop.MergedAdjacentUser if lowering turns the preceding
+	// message into a text-only user message that then merges with Messages[i].
+	emptiedBefore map[int][]int
+}
+
+// FilterReplayHistoryFor runs Stage 1 of history preparation: it strips
+// non-replayable reasoning blocks and ReplayState, drops assistant messages
+// emptied by that stripping, and coalesces adjacent text-only user messages,
+// while leaving ToolCallBlock and ToolResultBlock entries structured.
+func FilterReplayHistoryFor(messages []Message, target Provider, targetModel string) ReplayHistory {
+	if target == nil {
+		// A nil provider is a programming error, not a history transformation.
+		// Returning nil here silently discarded every message — the turn then
+		// went out with no context at all and nothing said why. Hand the
+		// messages back untouched and let the caller fail on the nil provider
+		// it actually has.
+		return ReplayHistory{Messages: messages}
+	}
+	return filterReplayHistory(messages, target, targetModel)
+}
+
+// LowerToolHistory runs Stage 2 of history preparation using context.Background():
+// when target requires text-only tool history for targetModel, it lowers
+// ToolCallBlock and ToolResultBlock entries via LowerMessageToolBlocks and
+// normalizes any newly adjacent text-only user messages.
+func (h ReplayHistory) LowerToolHistory(target Provider, targetModel string) ([]Message, []Drop) {
+	return h.LowerToolHistoryContext(context.Background(), target, targetModel)
+}
+
+// LowerToolHistoryContext runs Stage 2 of history preparation, propagating ctx
+// to context-aware provider checks such as TextOnlyToolHistory. When
+// RequiresTextOnlyToolHistory is false (or target is nil), h.Messages and
+// h.Drops are returned untouched.
+func (h ReplayHistory) LowerToolHistoryContext(ctx context.Context, target Provider, targetModel string) ([]Message, []Drop) {
+	if target == nil {
+		return h.Messages, h.Drops
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if !RequiresTextOnlyToolHistory(ctx, target, targetModel) {
+		return h.Messages, h.Drops
+	}
+	return lowerToolHistory(h.Messages, h.Drops, h.emptiedBefore)
+}
+
 // PrepareHistoryFor adapts a message history for a target adapter and model.
 //
 // An assistant message keeps its ReplayState and its reasoning blocks only when
@@ -389,25 +448,20 @@ func PrepareHistoryFor(messages []Message, target Provider, targetModel string) 
 // TextOnlyToolHistory.
 func PrepareHistoryForContext(ctx context.Context, messages []Message, target Provider, targetModel string) ([]Message, []Drop) {
 	if target == nil {
-		// A nil provider is a programming error, not a history transformation.
-		// Returning nil here silently discarded every message — the turn then
-		// went out with no context at all and nothing said why. Hand the
-		// messages back untouched and let the caller fail on the nil provider
-		// it actually has.
 		return messages, nil
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return prepareHistory(ctx, messages, target, targetModel)
+	return FilterReplayHistoryFor(messages, target, targetModel).LowerToolHistoryContext(ctx, target, targetModel)
 }
 
-func prepareHistory(ctx context.Context, messages []Message, target Provider, targetModel string) ([]Message, []Drop) {
+func filterReplayHistory(messages []Message, target Provider, targetModel string) ReplayHistory {
 	out := make([]Message, 0, len(messages))
 	var drops []Drop
 	var pendingEmptied []int
+	var emptiedBefore map[int][]int
 	targetProvider := target.Name()
-	lowerTools := RequiresTextOnlyToolHistory(ctx, target, targetModel)
 
 	appendNormalized := func(msg Message) {
 		if len(out) > 0 && isTextOnlyUser(out[len(out)-1]) && isTextOnlyUser(msg) {
@@ -425,15 +479,20 @@ func prepareHistory(ctx context.Context, messages []Message, target Provider, ta
 			pendingEmptied = pendingEmptied[:0]
 			return
 		}
+		if len(out) > 0 && len(pendingEmptied) > 0 {
+			if emptiedBefore == nil {
+				emptiedBefore = make(map[int][]int)
+			}
+			copied := make([]int, len(pendingEmptied))
+			copy(copied, pendingEmptied)
+			emptiedBefore[len(out)] = copied
+		}
 		out = append(out, msg)
 		pendingEmptied = pendingEmptied[:0]
 	}
 
 	for i, msg := range messages {
 		if msg.Role != RoleAssistant || msg.Provenance == nil || MessageReasoningReplayable(msg, target, targetModel) {
-			if lowerTools {
-				msg = lowerMessageToolBlocks(msg)
-			}
 			appendNormalized(msg)
 			continue
 		}
@@ -493,23 +552,57 @@ func prepareHistory(ctx context.Context, messages []Message, target Provider, ta
 			Provider: msg.Provenance.Provider,
 			Model:    msg.Provenance.Model,
 		}
-		if lowerTools {
-			kept = lowerMessageToolBlocks(kept)
-		}
 		appendNormalized(kept)
 
 		if len(drop.Blocks) > 0 || drop.ReplayState {
 			drops = append(drops, drop)
 		}
 	}
-	return out, drops
+	return ReplayHistory{
+		Messages:      out,
+		Drops:         drops,
+		emptiedBefore: emptiedBefore,
+	}
 }
 
-// lowerMessageToolBlocks rewrites ToolCallBlock entries into <tool_call>
+func lowerToolHistory(messages []Message, drops []Drop, emptiedBefore map[int][]int) ([]Message, []Drop) {
+	out := make([]Message, 0, len(messages))
+	outDrops := drops
+	clonedDrops := false
+
+	for i, msg := range messages {
+		msg = LowerMessageToolBlocks(msg)
+		if len(out) > 0 && isTextOnlyUser(out[len(out)-1]) && isTextOnlyUser(msg) {
+			prev := out[len(out)-1]
+			merged := make([]ContentBlock, 0, len(prev.Content)+len(msg.Content))
+			merged = append(merged, prev.Content...)
+			merged = append(merged, msg.Content...)
+			out[len(out)-1] = Message{
+				Role:    RoleUser,
+				Content: merged,
+			}
+			if idxs := emptiedBefore[i]; len(idxs) > 0 {
+				if !clonedDrops {
+					outDrops = make([]Drop, len(drops))
+					copy(outDrops, drops)
+					clonedDrops = true
+				}
+				for _, idx := range idxs {
+					outDrops[idx].MergedAdjacentUser = true
+				}
+			}
+			continue
+		}
+		out = append(out, msg)
+	}
+	return out, outDrops
+}
+
+// LowerMessageToolBlocks rewrites ToolCallBlock entries into <tool_call>
 // TextBlock content and ToolResultBlock entries into <tool_response> TextBlock
 // content without mutating msg.Content. Messages with no tool blocks are
 // returned untouched.
-func lowerMessageToolBlocks(msg Message) Message {
+func LowerMessageToolBlocks(msg Message) Message {
 	hasToolBlock := false
 	for _, block := range msg.Content {
 		switch block.(type) {

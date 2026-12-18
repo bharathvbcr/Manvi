@@ -134,11 +134,14 @@ var contractFieldEnums = map[fieldKey][]string{
 	{reflect.TypeFor[ServeBlockedCheckout](), "kind"}:          {"hold", "restore_failed"},
 }
 
-// contractOptionalFields marks external struct fields added after the protocol 1
-// baseline as semantically optional in the protocol 1 serve contract so
-// additive-only compatibility checks pass while the field is still emitted in
-// every response.
-var contractOptionalFields = map[fieldKey]bool{
+// contractFieldOptional marks fields of types this package does not own (and so
+// cannot tag with contract:"optional") that were added within protocol 1. Such a
+// field is optional in the contract even when the Go type always writes it: a
+// protocol 1 host may be talking to a server from before the field existed, so
+// it must not require it (checkProtocol1Additive).
+var contractFieldOptional = map[fieldKey]bool{
+	// DevCouncil's ReviewRecord gained an explicit verdict after protocol 1's
+	// PRReviewResult.review_record shape was frozen.
 	{reflect.TypeFor[dc.ReviewRecord](), "verdict"}: true,
 }
 
@@ -311,10 +314,10 @@ func describeStructFields(t reflect.Type, dst map[string]*contractField, fromPoi
 		if fromPointerEmbed {
 			child.Required = false
 		}
-		applyContractTag(f, child)
-		if contractOptionalFields[fieldKey{t, name}] {
+		if contractFieldOptional[fieldKey{t, name}] {
 			child.Required = false
 		}
+		applyContractTag(f, child)
 		if len(child.Enum) == 0 {
 			if vals, ok := contractFieldEnums[fieldKey{t, name}]; ok {
 				child.Enum = slices.Clone(vals)

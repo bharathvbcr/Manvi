@@ -1,0 +1,8 @@
+{
+  "kind": "changed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "`manvibench` and the `bench/` pooling code now read one protocol contract, `manvi/cmd/manvibench/protocol_schema.json`. Stamps carry `protocol_schema_version`; `manvibench` refuses to write an episode or summary missing any required key, and `compare.py` treats a key omitted from a versioned stamp as drift. New `manvibench --strict-tool-decoding` (`--provider local` only) opts into constrained local tool decoding without `MANVI_EXP_LOCAL_CONSTRAINED_TOOLS`; `strict_tool_decoding` records whether the local adapter applied it, which is llama.cpp only, so the flag against another runtime stamps `false` and says so. `--manifest` files may name `external_suite`, `external_suite_version` and `external_split_id`, which are stamped into the protocol.",
+  "pr": 571
+}

@@ -19,19 +19,17 @@ func savedSession(t *testing.T) (*Store, string, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Save(id, log); err != nil {
+	report, err := s.Save(id, log)
+	if err != nil {
 		t.Fatal(err)
 	}
-	_, path, err := s.current(id)
-	if err != nil || path == "" {
-		t.Fatalf("current: %q %v", path, err)
-	}
-	return s, id, path
+	_ = s.Close()
+	return s, id, report.Path
 }
 
 func TestLoadRefusesASymlinkedSessionFile(t *testing.T) {
 	s, id, path := savedSession(t)
-	target := filepath.Join(t.TempDir(), "elsewhere.json")
+	target := filepath.Join(t.TempDir(), "elsewhere.sqlite")
 	if err := os.Rename(path, target); err != nil {
 		t.Fatal(err)
 	}
@@ -44,8 +42,18 @@ func TestLoadRefusesASymlinkedSessionFile(t *testing.T) {
 }
 
 func TestLoadRefusesAnOversizeSessionFileWithoutReadingIt(t *testing.T) {
-	s, id, path := savedSession(t)
-	if err := os.Truncate(path, maxLoadBytes+1); err != nil { // sparse: no real disk is spent
+	dir := t.TempDir()
+	s := NewStore(dir)
+	id, err := NewID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Legacy JSON file over maxLoadBytes must be refused by readBounded without reading it.
+	legacyPath := filepath.Join(dir, name(id, 1))
+	if err := os.WriteFile(legacyPath, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(legacyPath, maxLoadBytes+1); err != nil { // sparse: no real disk is spent
 		t.Fatal(err)
 	}
 	if _, _, err := s.Load(id); err == nil || !strings.Contains(err.Error(), "load bound") {

@@ -542,9 +542,11 @@ step "Go — dependency surface"
 # The module itself is now a dotted path (github.com/bharathvbcr/Manvi/manvi),
 # so the domain-path filter below would report every package in this tree as an
 # unexpected dependency. Exclude it; the allowlist is for *external* packages.
-# github.com/santhosh-tekuri/jsonschema/v6 (and its transitive golang.org/x/text)
-# validates native tool arguments against declared JSON Schemas (manvi/tools/validate.go).
-allowed_base='github\.com/awnumar/(memguard|memcall)|golang\.org/x/(crypto|sys|text)|github\.com/bharathvbcr/DevCouncil/backend/go_orchestrator|github\.com/santhosh-tekuri/jsonschema/v6'
+# mvdan.cc/sh/v3 parses POSIX/Bash command strings into an AST for hard command
+# policy guards in manvi/serve/policy.go.
+# modernc.org/sqlite (and its pure-Go transitive packages) provides indexed WAL
+# session persistence with on-demand event paging (manvi/session/store_sqlite.go).
+allowed_base='github\.com/awnumar/(memguard|memcall)|golang\.org/x/(crypto|exp|sys)|github\.com/bharathvbcr/DevCouncil/backend/go_orchestrator|mvdan\.cc/sh/v3|modernc\.org/(sqlite|libc|mathutil|memory)|github\.com/dustin/go-humanize|github\.com/google/uuid|github\.com/mattn/go-isatty|github\.com/ncruces/go-strftime|github\.com/remyoudompheng/bigfft'
 allowed_nocgo="^(${allowed_base})(/|$)"
 # The shipped configuration adds the Gusset engine's Go side: the cgo wrapper
 # and its FFI package. Nothing else may arrive with cgo.
@@ -1501,6 +1503,24 @@ else
   notcovered 'node not on PATH — benchmark documentation drift was not checked'
 fi
 
+step "Docs — harness parity matrix matches docs/parity/harness.json"
+if have node; then
+  node --test scripts/check-parity-matrix.test.mjs || fail "harness parity matrix unit tests failed"
+  npm run check:parity-matrix || fail "docs/parity/harness.json or docs/parity/harness.md failed validation — run npm run gen:parity-matrix"
+  printf '    covered: docs/parity/harness.json passes schema and citation checks and matches docs/parity/harness.md\n'
+else
+  notcovered 'node not on PATH — harness parity matrix was not checked'
+fi
+
+step "Docs — research ledger and experimental flag contract"
+if have node; then
+  node --test scripts/check-research-ledger.test.mjs || fail "research ledger contract unit tests failed"
+  node scripts/check-research-ledger.mjs || fail "docs/research/ledger.json or experimental flag contract check failed"
+  printf '    covered: docs/research/ledger.json and MANVI_EXP_*/exp-* flag namespaces satisfy contracts/research-ledger.schema.json\n'
+else
+  notcovered 'node not on PATH — research ledger and experimental flag contract was not checked'
+fi
+
 # GitHub's dependency graph does not read bun.lock, so Dependabot raises no
 # alert for anything under mermaid or jsdom. bun audit reads the lockfile
 # itself — no install needed — against the GitHub advisory database.
@@ -1780,7 +1800,7 @@ replay_status=0
   --model replay-ci-model \
   --config manvi \
   --tag pr-replay \
-  --tasks binsearch,classfix,ttlcache,intervals \
+  --tasks binsearch,classfix,globmatch,intervals,json_patch,parser,ttlcache \
   --repeat 2 \
   --max-steps 10 \
   --timeout 2m) || replay_status=$?
@@ -1797,6 +1817,9 @@ MH_RESULTS="$replay_tmp/results" python3 bench/compare.py \
   --max-wall-s-increase 0.50 \
   --max-wall-s-abs 5.0 \
   --max-tool-errors-increase 0.0 \
+  --max-malformed-rate-increase 0.0 \
+  --max-fallback-rate-increase 0.0 \
+  --max-repair-rate-increase 0.0 \
   --fail-on-regression \
   --no-coverage-audit \
   --json-out "$replay_tmp/pr-replay-gate.json" || replay_status=$?
@@ -1804,7 +1827,7 @@ rm -rf "$replay_tmp"
 if (( replay_status != 0 )); then
   fail "offline replay multi-metric regression gate failed (exit ${replay_status})"
 fi
-printf '    covered: 4-task x 2-repeat offline manvibench replay sweep + compare.py multi-metric gate (pass_rate, prompt_tokens, output_tokens, wall_s, tool_errors)\n'
+printf '    covered: 7 of 19 tasks x 2-repeat offline manvibench replay sweep + compare.py multi-metric & decoding gate (pass_rate, prompt_tokens, output_tokens, wall_s, tool_errors, malformed_rate, fallback_rate, repair_rate)\n'
 fi # end leg bench
 
 if [[ -n "$LEG" ]] && (( STEPS_RUN == 0 )); then

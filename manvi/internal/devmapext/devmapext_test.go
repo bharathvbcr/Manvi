@@ -133,8 +133,16 @@ func TestRunEnforcesBoundsAndProcessGroupTimeout(t *testing.T) {
 	})
 
 	t.Run("stdout overflow rejected", func(t *testing.T) {
-		c := writeStub("devmap-big", `head -c 1100000 /dev/zero | tr '\0' 'a'`)
+		c := writeStub("devmap-big", `printf '{"routes":"'; head -c 1100000 /dev/zero | tr '\0' 'a'; printf '"}\n'`)
 		_, err := Run(context.Background(), c, Query{Kind: QueryRoutes})
+		if err == nil || !strings.Contains(err.Error(), "exceeded") {
+			t.Fatalf("expected overflow error, got: %v", err)
+		}
+	})
+
+	t.Run("cli stdout overflow rejected", func(t *testing.T) {
+		c := writeStub("devmap-big-cli", `if [ "$2" = "--help" ]; then exit 0; fi; head -c 1100000 /dev/zero | tr '\0' 'a'`)
+		_, err := Run(context.Background(), c, Query{Kind: QueryClones})
 		if err == nil || !strings.Contains(err.Error(), "exceeded") {
 			t.Fatalf("expected overflow error, got: %v", err)
 		}
@@ -251,7 +259,8 @@ func TestRunQualifiesAgainstReadinessAndSnapshot(t *testing.T) {
 	t.Run("disabled capability never runs the query", func(t *testing.T) {
 		st := status("db", 4, true, `,"routes":false`)
 		c, calls := stub(t, st, st)
-		if _, err := Run(context.Background(), c, Query{Kind: QueryRoutes}); err == nil || !strings.Contains(err.Error(), "disabled") {
+		if _, err := Run(context.Background(), c, Query{Kind: QueryRoutes}); err == nil ||
+			(!strings.Contains(err.Error(), "disabled") && !strings.Contains(err.Error(), "did not advertise capability")) {
 			t.Fatalf("err = %v, want a disabled-capability refusal", err)
 		}
 		if ran(t, calls) {
@@ -369,7 +378,7 @@ func TestRunUsesStatusCapabilitiesAndCachesFallbackProbesPerBinaryIdentity(t *te
 		script := "#!/bin/sh\n" +
 			"if [ \"$1\" = \"status\" ] || [ \"$2\" = \"status\" ]; then printf '%s\\n' '" + statusJSON + "'; exit 0; fi\n" +
 			"if [ \"$2\" = \"--help\" ]; then echo \"$1\" >> " + helpLog + "; exit 0; fi\n" +
-			"if [ \"$1\" = \"access\" ] || [ \"$1\" = \"writers\" ]; then printf '{\"writers\":[],\"writer_count\":0,\"truncated\":false,\"walk_incomplete\":false,\"unrecorded_sites\":0}\\n'; exit 0; fi\n" +
+			"if [ \"$1\" = \"access\" ] || [ \"$1\" = \"writers\" ]; then printf '{\"writers\":[],\"writer_count\":0,\"truncated\":false,\"walk_incomplete\":null,\"unrecorded_sites\":0}\\n'; exit 0; fi\n" +
 			"exit 1\n"
 		if err := os.WriteFile(bin, []byte(script), 0o700); err != nil { // #nosec G306 -- test executable
 			t.Fatal(err)
@@ -430,7 +439,7 @@ func TestRunUsesStatusCapabilitiesAndCachesFallbackProbesPerBinaryIdentity(t *te
 			"# upgraded binary with different size\n" +
 			"if [ \"$1\" = \"status\" ] || [ \"$2\" = \"status\" ]; then printf '%s\\n' '" + statusJSON + "'; exit 0; fi\n" +
 			"if [ \"$2\" = \"--help\" ]; then echo \"new-$1\" >> " + helpLog + "; exit 0; fi\n" +
-			"if [ \"$1\" = \"writers\" ]; then printf '{\"writers\":[],\"writer_count\":0,\"truncated\":false,\"walk_incomplete\":false,\"unrecorded_sites\":0}\\n'; exit 0; fi\n" +
+			"if [ \"$1\" = \"writers\" ]; then printf '{\"writers\":[],\"writer_count\":0,\"truncated\":false,\"walk_incomplete\":null,\"unrecorded_sites\":0}\\n'; exit 0; fi\n" +
 			"exit 1\n"
 		if err := os.WriteFile(bin, []byte(newScript), 0o700); err != nil { // #nosec G306 -- test executable
 			t.Fatal(err)
@@ -741,5 +750,36 @@ func TestProbeCacheKeysARelativeBinaryOnTheFileThatRuns(t *testing.T) {
 	}
 	if SupportsSubcommand(context.Background(), c, "writers") {
 		t.Fatal("the binary that runs no longer supports writers, but the probe answered from a cache keyed on the working directory's file")
+	}
+}
+
+func TestQueryRepoMapValidateAndArgs(t *testing.T) {
+	if !IsExtendedKind(QueryRepoMap) {
+		t.Fatal("QueryRepoMap must be recognized as an extended kind")
+	}
+	q, err := Validate(Query{
+		Kind:          QueryRepoMap,
+		Budget:        1500,
+		Targets:       []string{"src/core", "src/api"},
+		MinConfidence: 0.6,
+	}, Bounds{})
+	if err != nil {
+		t.Fatalf("Validate(QueryRepoMap) failed: %v", err)
+	}
+	got := Args("/repo", q)
+	want := []string{
+		"repo-map", "--root", "/repo", "--json",
+		"--budget", "1500",
+		"--focus-path", "src/core",
+		"--focus-path", "src/api",
+		"--min-confidence", "0.6",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("Args mismatch:\n got: %v\nwant: %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("Args[%d] = %q, want %q (full: %v)", i, got[i], want[i], got)
+		}
 	}
 }
