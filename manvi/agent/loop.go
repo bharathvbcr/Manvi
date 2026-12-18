@@ -560,9 +560,11 @@ type Loop struct {
 }
 
 type preparedHistory struct {
-	messages   []llm.Message
-	staleDrops []session.StaleDrop
-	drops      []llm.Drop
+	messages       []llm.Message
+	staleDrops     []session.StaleDrop
+	drops          []llm.Drop
+	replay         llm.ReplayHistory
+	customPrepared bool
 }
 
 type pendingShown struct {
@@ -961,7 +963,15 @@ func (l *Loop) compactPrepared(ctx context.Context, messages []llm.Message) (pre
 	if err := ctx.Err(); err != nil {
 		return preparedHistory{}, false, err
 	}
-	target := CompactionTarget{Provider: l.cfg.Provider, Model: l.cfg.Model}
+	textOnlyTools := llm.RequiresTextOnlyToolHistory(ctx, l.cfg.Provider, l.cfg.Model)
+	if err := ctx.Err(); err != nil {
+		return preparedHistory{}, false, err
+	}
+	target := CompactionTarget{
+		Provider:            l.cfg.Provider,
+		Model:               l.cfg.Model,
+		TextOnlyToolHistory: textOnlyTools,
+	}
 	plan := l.tokenCache.PlanCompactionFor(planned.messages, l.cfg.SystemPrompt, schemas, budget, already, &l.calib, target, done...)
 	changed := false
 	if !plan.Empty() {
@@ -1140,20 +1150,27 @@ func (l *Loop) prepareHistoryContext(ctx context.Context, messages []llm.Message
 		messages = withoutSystemMessages(messages)
 	}
 
-	// Provider-private state that this target cannot replay is stripped here,
-	// and the removal is logged once from the final prepared slice before
-	// streaming. Cross-provider handoff is explicitly lossy.
-	var prepared []llm.Message
-	var drops []llm.Drop
+	// Stage 1 (replay filtering): provider-private state that this target
+	// cannot replay is stripped here while ToolCallBlock and ToolResultBlock
+	// entries remain structured for compaction planning and pre-send checks.
+	// Late wire tool-block lowering runs in assembleRequest right before
+	// recording drops and serialization. Cross-provider handoff is explicitly
+	// lossy.
 	if l.prepareHistoryFor != nil {
-		prepared, drops = l.prepareHistoryFor(messages, l.cfg.Provider, l.cfg.Model)
-	} else {
-		prepared, drops = llm.PrepareHistoryForContext(ctx, messages, l.cfg.Provider, l.cfg.Model)
+		prepared, drops := l.prepareHistoryFor(messages, l.cfg.Provider, l.cfg.Model)
+		return preparedHistory{
+			messages:       prepared,
+			staleDrops:     staleDrops,
+			drops:          drops,
+			customPrepared: true,
+		}, nil
 	}
+	replay := llm.FilterReplayHistoryFor(messages, l.cfg.Provider, l.cfg.Model)
 	return preparedHistory{
-		messages:   prepared,
+		messages:   replay.Messages,
 		staleDrops: staleDrops,
-		drops:      drops,
+		drops:      replay.Drops,
+		replay:     replay,
 	}, nil
 }
 
@@ -1256,7 +1273,11 @@ func (l *Loop) commitPendingShown() {
 // the same way.
 func (l *Loop) reportServerSideOverflow(ctx context.Context, prepared []llm.Message, schemas []llm.ToolSchema) error {
 	budget := l.budgetFor(ctx)
-	target := CompactionTarget{Provider: l.cfg.Provider, Model: l.cfg.Model}
+	target := CompactionTarget{
+		Provider:            l.cfg.Provider,
+		Model:               l.cfg.Model,
+		TextOnlyToolHistory: llm.RequiresTextOnlyToolHistory(ctx, l.cfg.Provider, l.cfg.Model),
+	}
 	if l.tokenCache.CountRequestTokensFor(l.cfg.SystemPrompt, schemas, prepared, target) <= budget.Threshold() {
 		return nil
 	}
@@ -3250,12 +3271,30 @@ func (l *Loop) sendRequest(ctx context.Context, request llm.Request) (llm.Respon
 // history, records stale/provenance drops once, shapes it through the
 // llm/request waterfall, and checks it before anything goes on the wire.
 func (l *Loop) assembleRequest(ctx context.Context, prepared preparedHistory) (llm.Request, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	schemas := l.schemas()
 	if l.wire.Frame == nil {
 		// A request assembled outside a turn (Run settles the frame first).
 		if err := l.settleFrame(); err != nil {
 			return llm.Request{}, err
 		}
+	}
+
+	// Stage 2 (late wire tool lowering): lower ToolCallBlock and
+	// ToolResultBlock entries into <tool_call>/<tool_response> text only after
+	// compaction, eviction, and PreStep passes have finalized the structured
+	// history. Lowering runs before recordPreparedDrops so emptied
+	// reasoning-only assistant messages between a lowered tool result and a
+	// following user message record MergedAdjacentUser accurately.
+	textOnlyTools := llm.RequiresTextOnlyToolHistory(ctx, l.cfg.Provider, l.cfg.Model)
+	if !prepared.customPrepared && textOnlyTools {
+		replay := prepared.replay
+		if replay.Messages == nil && len(prepared.messages) > 0 {
+			replay = llm.ReplayHistory{Messages: prepared.messages, Drops: prepared.drops}
+		}
+		prepared.messages, prepared.drops = replay.LowerToolHistoryContext(ctx, l.cfg.Provider, l.cfg.Model)
 	}
 
 	if err := l.recordPreparedDrops(prepared); err != nil {
@@ -3290,8 +3329,11 @@ func (l *Loop) assembleRequest(ctx context.Context, prepared preparedHistory) (l
 	}
 
 	if l.cfg.AssertInvariant {
-		textOnlyTools := llm.RequiresTextOnlyToolHistory(ctx, l.cfg.Provider, request.Model)
-		if err := session.AssertModelVisibleFor(l.log, request.Messages, textOnlyTools); err != nil {
+		textOnlyForReq := textOnlyTools
+		if request.Model != l.cfg.Model {
+			textOnlyForReq = llm.RequiresTextOnlyToolHistory(ctx, l.cfg.Provider, request.Model)
+		}
+		if err := session.AssertModelVisibleFor(l.log, request.Messages, textOnlyForReq); err != nil {
 			return llm.Request{}, err
 		}
 	}
