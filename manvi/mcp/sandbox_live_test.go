@@ -53,6 +53,17 @@ func TestSandboxLiveStdioServer(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(ws, ".git", "config"), []byte("[core]\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// bwrap gives the server a fresh /tmp, and on Linux the stub was built under
+	// the host's /tmp (os.TempDir), so the server could not see it. A copy in the
+	// worktree, which the sandbox binds, is reachable on every OS.
+	stubBytes, err := os.ReadFile(stub) // #nosec G304 -- the stub this test package built
+	if err != nil {
+		t.Fatal(err)
+	}
+	stub = filepath.Join(ws, "zadvbin")
+	if err := os.WriteFile(stub, stubBytes, 0o700); err != nil { // #nosec G306 -- an executable test stub
+		t.Fatal(err)
+	}
 
 	cfg := ServerConfig{
 		Name:    "live",
