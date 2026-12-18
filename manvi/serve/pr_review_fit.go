@@ -7,7 +7,6 @@ import (
 	"math"
 	"strings"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
@@ -162,10 +161,10 @@ func fitOneCallAllowance(ctx context.Context, ledger *budget.Ledger, provider *b
 // leaves `quote` out was measured to get none back from any reviewer, so every
 // finding went unanchored. This op owns that contract, so it states it last,
 // after whatever format the persona spells out.
-const prQuoteRequirement = `Every finding object must also carry "quote": the exact text of the line it is about, copied from the diff as shown (without the leading + or space). A finding without a quote cannot be placed on the code.`
+const prQuoteRequirement = `Every finding object must also carry "quote": the exact text of the line it is about, copied from the diff as shown (without the leading + or space), "category": a short lowercase defect category (such as "security", "correctness", "error-handling", "concurrency", "performance", or "maintainability"), and "confidence": "high", "medium", or "low". A finding without a quote cannot be placed on the code.`
 
 // prReviewJSONSchema is the strict JSON Schema matching reviewReply.
-var prReviewJSONSchema = json.RawMessage(`{"type":"object","additionalProperties":false,"required":["summary","findings"],"properties":{"summary":{"type":"string"},"findings":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["id","severity","path","line","quote","summary"],"properties":{"id":{"type":"string"},"severity":{"type":"string","enum":["blocker","major","nit"]},"path":{"type":"string"},"line":{"type":"integer"},"quote":{"type":"string"},"summary":{"type":"string"}}}}}}`)
+var prReviewJSONSchema = json.RawMessage(`{"type":"object","additionalProperties":false,"required":["summary","findings"],"properties":{"summary":{"type":"string"},"findings":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["id","severity","category","confidence","path","line","quote","summary"],"properties":{"id":{"type":"string"},"severity":{"type":"string","enum":["blocker","major","nit"]},"category":{"type":"string"},"confidence":{"type":"string","enum":["high","medium","low"]},"path":{"type":"string"},"line":{"type":"integer"},"quote":{"type":"string"},"summary":{"type":"string"}}}}}}`)
 
 // prReviewResponseFormat returns the structured-output schema for a PR review
 // reply. Providers that support OpenAI-compatible json_schema enforce it on
@@ -223,7 +222,7 @@ type prReviewSizer struct {
 // Without a price table for a reviewer's model nothing can be sized, and the
 // scope is returned as it is for the ledger to judge, as before.
 func (m *PRReviewModule) fitPRReviewToBudget(ctx context.Context, ledger *budget.Ledger, provider *budget.Provider, ceiling int64,
-	maxSteps int, personas []PRReviewPersona, allowances []PRReviewerAllowance, rubric dc.ReviewRubric, params PRReviewParams, scope prDiffScope, gate prgate.Report,
+	maxSteps int, personas []PRReviewPersona, allowances []PRReviewerAllowance, rubric prResolvedRubric, params PRReviewParams, scope prDiffScope, gate prgate.Report,
 	pctx prContextView, intent, root string) (prDiffScope, prContextView, *Error) {
 	if maxSteps <= 0 {
 		maxSteps = 1
@@ -298,7 +297,7 @@ func prReviewEffectiveWindow(window int64) int64 {
 // model whose window is not known is refused rather than sent an unbounded
 // payload.
 func (m *PRReviewModule) fitPRReviewToContextWindow(provider llm.Provider, personas []PRReviewPersona, allowances []PRReviewerAllowance,
-	rubric dc.ReviewRubric, params PRReviewParams, scope prDiffScope, gate prgate.Report, pctx prContextView, intent string) (prDiffScope, prContextView, *Error) {
+	rubric prResolvedRubric, params PRReviewParams, scope prDiffScope, gate prgate.Report, pctx prContextView, intent string) (prDiffScope, prContextView, *Error) {
 	windows := make(map[string]int64, len(personas))
 	for _, p := range personas {
 		c, ok := provider.Capability(p.Model)
@@ -315,7 +314,7 @@ func (m *PRReviewModule) fitPRReviewToContextWindow(provider llm.Provider, perso
 // providers whose models declare a positive ContextWindow. Models without a
 // declared window are left unconstrained so budget-only stubs remain valid.
 func (m *PRReviewModule) fitPRReviewToKnownContextWindows(provider llm.Provider, personas []PRReviewPersona, allowances []PRReviewerAllowance,
-	rubric dc.ReviewRubric, params PRReviewParams, scope prDiffScope, gate prgate.Report, pctx prContextView, intent string) (prDiffScope, prContextView, *Error) {
+	rubric prResolvedRubric, params PRReviewParams, scope prDiffScope, gate prgate.Report, pctx prContextView, intent string) (prDiffScope, prContextView, *Error) {
 	windows := make(map[string]int64, len(personas))
 	for _, p := range personas {
 		if c, ok := provider.Capability(p.Model); ok && c.ContextWindow > 0 {
@@ -329,7 +328,7 @@ func (m *PRReviewModule) fitPRReviewToKnownContextWindows(provider llm.Provider,
 }
 
 func (m *PRReviewModule) fitPRReviewToWindowMap(windows map[string]int64, personas []PRReviewPersona, allowances []PRReviewerAllowance,
-	rubric dc.ReviewRubric, params PRReviewParams, scope prDiffScope, gate prgate.Report, pctx prContextView, intent string) (prDiffScope, prContextView, *Error) {
+	rubric prResolvedRubric, params PRReviewParams, scope prDiffScope, gate prgate.Report, pctx prContextView, intent string) (prDiffScope, prContextView, *Error) {
 	sizer := prReviewSizer{
 		over: func(r llm.Request) (int64, bool) {
 			window, ok := windows[r.Model]
@@ -349,7 +348,7 @@ func (m *PRReviewModule) fitPRReviewToWindowMap(windows map[string]int64, person
 
 // fitPRReview cuts the diff until every reviewer's request fits sizer. A
 // request that cannot be sized leaves the scope as it is.
-func (m *PRReviewModule) fitPRReview(sizer prReviewSizer, personas []PRReviewPersona, allowances []PRReviewerAllowance, rubric dc.ReviewRubric,
+func (m *PRReviewModule) fitPRReview(sizer prReviewSizer, personas []PRReviewPersona, allowances []PRReviewerAllowance, rubric prResolvedRubric,
 	params PRReviewParams, scope prDiffScope, gate prgate.Report, pctx prContextView, intent string) (prDiffScope, prContextView, *Error) {
 	if k := len(scope.Slices); k > 0 {
 		pctx.report.Slices = &PRDevMapContextPart{Status: PRDevMapImpactUsed, Files: k, Items: PRImpactCount{Shown: k, Total: k}}

@@ -4,17 +4,19 @@ Coding-agent frameworks and evaluation harnesses span a wide spectrum of archite
 
 **MANVI is engineered from the ground up as a high-performance, deterministic dual-plane harness in pure Go and Rust.**
 
-> **Versioned Parity Matrix:** For the source-cited, CI-validated capability matrix comparing DevCouncil (DevMap) and Manvi against 10 leading competitors across 11 dimensions, see [`DevCouncil/docs/parity-matrix.md`](https://github.com/bharathvbcr/DevCouncil/blob/main/docs/parity-matrix.md).
-
 ---
 
-## Architectural & Feature Comparison Matrix
+## Architectural Summary & Versioned Parity Matrix
+
+For a named, version-pinned, source-cited capability matrix comparing **Manvi** against **Claude Code**, **Codex CLI**, **OpenCode**, **Aider**, and **Pi** across 7 dimensions (with explicit `unverified` markers for unmeasured benchmark cells), see the [**Manvi Harness Parity Matrix**](parity/harness.md) ([source JSON](parity/harness.json)).
 
 <!-- BEGIN GENERATED: comparison-benchmark-status -->
 > **Benchmark status: unverified (no committed head-to-head MANVI runs yet).**
 >
 > No committed head-to-head MANVI benchmark manifests currently exist under `bench/published/`. Startup latency, loopback endpoint discovery latency, local-model warm-vs-cold prefill latency, tool-dispatch latency, and head-to-head comparisons against other coding-agent harnesses (such as SWE-agent, OpenHands, Aider, Claude Code, Pi, Oh My Pi, or Kon) are **unmeasured / unverified** in this repository. Note that [`bench/`](../bench/README.md) is a stdlib-only Python Meta-Harness ablation rig ("deliberately *not* MANVI") rather than a head-to-head benchmark of MANVI. To publish measured figures here, commit a validated v1 manifest matching [`bench/summary.schema.json`](../bench/summary.schema.json) under `bench/published/<run_id>/summary.json` and run `npm run gen:benchmark-docs`.
 <!-- END GENERATED: comparison-benchmark-status -->
+
+The table below keeps the dated, source-cited competitor claims that the claim lint covers; the structured, versioned capability matrix lives in [`docs/parity/harness.md`](parity/harness.md) (data in [`docs/parity/harness.json`](parity/harness.json)) and is checked in CI by `npm run check:parity-matrix`.
 
 | Dimension | Typical Agent Harnesses (SWE-agent, OpenHands, Python Frameworks) | Interactive Coding CLIs (Aider, Claude Code) | **MANVI Harness** |
 |---|---|---|---|
