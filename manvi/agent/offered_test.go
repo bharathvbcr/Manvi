@@ -365,7 +365,7 @@ func TestARefusedInactiveToolCarriesTheActivationHint(t *testing.T) {
 		}
 	})
 
-	t.Run("read-only loop gets the generic text", func(t *testing.T) {
+	t.Run("read-only loop gets the activation hint for read-only tool", func(t *testing.T) {
 		h, _, ran := dynamicHarness(t, []replay.Turn{
 			toolTurn("c1", "specialized_tool", `{}`),
 			textTurn("done"),
@@ -373,8 +373,24 @@ func TestARefusedInactiveToolCarriesTheActivationHint(t *testing.T) {
 		if _, err := h.loop.Run(context.Background(), userMsg("go")); err != nil {
 			t.Fatal(err)
 		}
+		r := resultFor(t, h, "c1")
+		want := `registered but not currently active in context; call ` + tools.ActivateToolName +
+			` with {"tools": ["specialized_tool"]} to activate it`
+		if ran.Load() != 0 || !r.IsError || !strings.Contains(resultText(r), want) {
+			t.Fatalf("ran %d times; the model was shown %+v, want the registry's hint %q", ran.Load(), r, want)
+		}
+	})
+
+	t.Run("read-only loop gets the generic text for writable tool", func(t *testing.T) {
+		h, _, ran := dynamicHarness(t, []replay.Turn{
+			toolTurn("c1", "specialized_tool", `{}`),
+			textTurn("done"),
+		}, func(c *Config) { c.ReadOnly = true }, tools.Tool{ReadOnly: false}, true)
+		if _, err := h.loop.Run(context.Background(), userMsg("go")); err != nil {
+			t.Fatal(err)
+		}
 		got := resultText(resultFor(t, h, "c1"))
-		if ran.Load() != 0 || !strings.Contains(got, "not offered") {
+		if ran.Load() != 0 || !strings.Contains(got, "not offered") || strings.Contains(got, tools.ActivateToolName) {
 			t.Fatalf("ran %d times; the model was shown %q", ran.Load(), got)
 		}
 	})

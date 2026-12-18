@@ -36,9 +36,9 @@ const (
 	maxPRImpactCalleeFiles    = 6
 	maxPRImpactTests          = 15
 	prImpactBlastDepth        = 3
-	maxPRImpactReasonBytes   = 512
-	prLowConfidenceThreshold = 0.7
-	prIndexRefreshTimeout    = 1 * time.Minute
+	maxPRImpactReasonBytes    = 512
+	prLowConfidenceThreshold  = 0.7
+	prIndexRefreshTimeout     = 1 * time.Minute
 )
 
 // prWidenedDiffHeading opens the block that shows, from the PR base, the
@@ -125,6 +125,16 @@ type prReviewIndexRefresher interface {
 }
 
 var _ prReviewIndexRefresher = (*PooledDevmap)(nil)
+
+// prReviewSeeder exposes DevCouncil's linked-worktree seeding APIs
+// (Client.Seed / Client.BuildSeedFrom) when a review checkout needs an index
+// seeded from a registered donor checkout.
+type prReviewSeeder interface {
+	Seed(context.Context, mapclient.SeedOptions) (*mapclient.SeedReport, error)
+	BuildSeedFrom(context.Context, string, time.Duration) (*mapclient.BuildReport, error)
+}
+
+var _ prReviewSeeder = (*PooledDevmap)(nil)
 
 // parsePRBlast decodes a blast document through DevCouncil's own reader,
 // which refuses one missing any key a completeness decision rests on, and
@@ -545,9 +555,15 @@ func writePRImpactSection(b *strings.Builder, v prImpactView, reviewed []string)
 		if !slices.Contains(reviewed, s.FilePath) {
 			where = "  [outside this diff]"
 		}
-		confTag := fmt.Sprintf("  [confidence %.2f]", s.Confidence)
-		if s.Confidence < prLowConfidenceThreshold {
+		// A caller DevMap resolved with full confidence carries no tag; any
+		// other is annotated, and one below prLowConfidenceThreshold is
+		// flagged as low (it also counts toward LowConfidenceCallers).
+		confTag := ""
+		switch {
+		case s.Confidence < prLowConfidenceThreshold:
 			confTag = fmt.Sprintf("  [low confidence %.2f]", s.Confidence)
+		case s.Confidence < 1.0:
+			confTag = fmt.Sprintf("  [confidence %.2f]", s.Confidence)
 		}
 		fmt.Fprintf(b, "  %s%s%s\n", promptText(s.QualifiedName), confTag, where)
 	}

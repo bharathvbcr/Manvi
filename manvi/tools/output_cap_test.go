@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -415,6 +417,286 @@ func TestPostExecuteJSONAwareTruncationPreservesMetadataAndHints(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPostExecuteJSONAwareTruncationNestedCodeGraphAndInspect(t *testing.T) {
+	exploreRaw, err := os.ReadFile(filepath.Join("..", "devcouncil", "testdata", "devmap_explore_real.json"))
+	if err != nil {
+		t.Fatalf("read devmap_explore_real.json: %v", err)
+	}
+
+	codeResp := map[string]any{
+		"answer":            json.RawMessage(exploreRaw),
+		"answer_is_partial": true,
+		"completeness": map[string]any{
+			"reasons": []string{"truncated", "walk_incomplete"},
+		},
+		"degraded":         []string{"code graph answer was truncated"},
+		"index_generation": 7,
+		"kind":             "explore",
+		"shared_envelope": map[string]any{
+			"source_freshness": map[string]any{
+				"fresh":  nil,
+				"reason": "whole-tree source freshness was not checked for this answer",
+			},
+		},
+		"stale": true,
+	}
+	prettyCodeResp, err := json.MarshalIndent(codeResp, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal codeQueryResponse: %v", err)
+	}
+
+	for _, capBytes := range []int{8192, 4096, 1024} {
+		t.Run(fmt.Sprintf("devcouncil_code_%dB", capBytes), func(t *testing.T) {
+			r := NewRegistry(bus.New())
+			var shown atomic.Int64
+			if err := r.Register(Tool{
+				Schema: llm.ToolSchema{Name: "devcouncil_code", Description: "code"},
+				Handler: func(context.Context, Call) Result {
+					return Result{
+						Text:    string(prettyCodeResp),
+						OnShown: func() { shown.Add(1) },
+					}
+				},
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			res := r.Run(WithView(context.Background(), View{MaxBytes: capBytes}), Call{ID: "c1", Name: "devcouncil_code"})
+			if res.IsError {
+				t.Fatalf("unexpected error: %s", res.Text)
+			}
+			if len(res.Text) > capBytes {
+				t.Fatalf("len(res.Text) = %d, want <= %d", len(res.Text), capBytes)
+			}
+			if !utf8.ValidString(res.Text) {
+				t.Fatal("capped output is not valid UTF-8")
+			}
+			if !json.Valid([]byte(res.Text)) {
+				t.Fatalf("capped output is not valid JSON: %q", res.Text)
+			}
+			if res.OnShown != nil {
+				t.Error("OnShown must be nil after JSON truncation")
+			}
+			if shown.Load() != 0 {
+				t.Errorf("OnShown was invoked %d times", shown.Load())
+			}
+
+			// Determinism: second call produces byte-identical output.
+			res2 := r.Run(WithView(context.Background(), View{MaxBytes: capBytes}), Call{ID: "c2", Name: "devcouncil_code"})
+			if res2.Text != res.Text {
+				t.Fatalf("capped output is not deterministic")
+			}
+
+			var got map[string]any
+			if err := json.Unmarshal([]byte(res.Text), &got); err != nil {
+				t.Fatalf("unmarshal capped output: %v", err)
+			}
+			for _, key := range []string{"answer_is_partial", "completeness", "kind", "stale", "shared_envelope"} {
+				wantJSON, err := json.Marshal(codeResp[key])
+				if err != nil {
+					t.Fatal(err)
+				}
+				gotVal, present := got[key]
+				if !present {
+					t.Errorf("missing preserved key %q in %s", key, res.Text)
+					continue
+				}
+				gotJSON, err := json.Marshal(gotVal)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if string(gotJSON) != string(wantJSON) {
+					t.Errorf("key %q altered: got %s, want %s", key, gotJSON, wantJSON)
+				}
+			}
+			if trunc, _ := got["output_truncated"].(bool); !trunc {
+				t.Errorf("expected output_truncated=true, got %v", got["output_truncated"])
+			}
+			if omittedBytes, _ := got["output_omitted_bytes"].(float64); omittedBytes <= 0 {
+				t.Errorf("expected output_omitted_bytes > 0, got %v", got["output_omitted_bytes"])
+			}
+			hint, _ := got["output_truncation_hint"].(string)
+			for _, sub := range []string{"query", "targets", "depth", "budget"} {
+				if !strings.Contains(hint, sub) {
+					t.Errorf("devcouncil_code hint %q missing %q", hint, sub)
+				}
+			}
+			ans, ok := got["answer"].(map[string]any)
+			if !ok {
+				t.Fatalf("expected answer to remain a JSON object, got %T", got["answer"])
+			}
+			if capBytes >= 4096 && len(ans) == 0 {
+				t.Errorf("expected non-empty shrunk answer at %dB cap, got empty {}", capBytes)
+			}
+		})
+	}
+
+	t.Run("devcouncil_code_extended", func(t *testing.T) {
+		writers := make([]map[string]any, 0, 80)
+		for i := range 80 {
+			writers = append(writers, map[string]any{
+				"file":   fmt.Sprintf("pkg/mod_%02d/state.go", i),
+				"symbol": fmt.Sprintf("pkg/mod_%02d/state.go::UpdateState%02d", i, i),
+				"source": strings.Repeat("日本語コード行 := update()\n", 8),
+			})
+		}
+		extResp := map[string]any{
+			"answer": map[string]any{
+				"symbol":           "pkg/state.go::Counter",
+				"writers":          writers,
+				"truncated":        true,
+				"unrecorded_sites": 2,
+			},
+			"answer_is_partial": true,
+			"completeness":      map[string]any{"reasons": []string{"truncated", "unrecorded_sites"}},
+			"kind":              "writers",
+		}
+		raw, err := json.MarshalIndent(extResp, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := NewRegistry(bus.New())
+		if err := r.Register(Tool{
+			Schema: llm.ToolSchema{Name: "devcouncil_code_extended", Description: "ext"},
+			Handler: func(context.Context, Call) Result {
+				return Result{Text: string(raw)}
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		const capBytes = 2048
+		res := r.Run(WithView(context.Background(), View{MaxBytes: capBytes}), Call{ID: "c1", Name: "devcouncil_code_extended"})
+		if len(res.Text) > capBytes || !utf8.ValidString(res.Text) || !json.Valid([]byte(res.Text)) {
+			t.Fatalf("invalid capped output (len=%d): %q", len(res.Text), res.Text)
+		}
+		var got map[string]any
+		if err := json.Unmarshal([]byte(res.Text), &got); err != nil {
+			t.Fatal(err)
+		}
+		if trunc, _ := got["output_truncated"].(bool); !trunc {
+			t.Errorf("expected output_truncated=true, got %v", got["output_truncated"])
+		}
+		if omittedItems, _ := got["output_omitted_items"].(float64); omittedItems <= 0 {
+			t.Errorf("expected output_omitted_items > 0, got %v", got["output_omitted_items"])
+		}
+		if omittedBytes, _ := got["output_omitted_bytes"].(float64); omittedBytes <= 0 {
+			t.Errorf("expected output_omitted_bytes > 0, got %v", got["output_omitted_bytes"])
+		}
+		hint, _ := got["output_truncation_hint"].(string)
+		for _, sub := range []string{"query", "file", "route", "limit", "depth", "budget"} {
+			if !strings.Contains(hint, sub) {
+				t.Errorf("devcouncil_code_extended hint %q missing %q", hint, sub)
+			}
+		}
+		ans, _ := got["answer"].(map[string]any)
+		if ans["truncated"] != true {
+			t.Errorf("nested protected key truncated was not preserved: %v", ans)
+		}
+	})
+
+	t.Run("devcouncil_dev_inspect", func(t *testing.T) {
+		gaps := make([]map[string]any, 0, 80)
+		for i := range 80 {
+			gaps = append(gaps, map[string]any{
+				"task_id": fmt.Sprintf("TASK-%03d", i),
+				"summary": fmt.Sprintf("missing test coverage for subsystem %03d with details %s", i, strings.Repeat("detail ", 10)),
+			})
+		}
+		inspectResp := map[string]any{
+			"binary":    "/usr/local/bin/devcouncil",
+			"section":   "gaps",
+			"exit_code": 0,
+			"degraded":  []string{"dev_inspect: stderr truncated"},
+			"devcouncil": map[string]any{
+				"project": "manvi",
+				"gaps":    gaps,
+			},
+		}
+		raw, err := json.Marshal(inspectResp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := NewRegistry(bus.New())
+		if err := r.Register(Tool{
+			Schema: llm.ToolSchema{Name: "devcouncil_dev_inspect", Description: "inspect"},
+			Handler: func(context.Context, Call) Result {
+				return Result{Text: string(raw)}
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		for _, capBytes := range []int{4096, 1024} {
+			t.Run(fmt.Sprintf("%dB", capBytes), func(t *testing.T) {
+				res := r.Run(WithView(context.Background(), View{MaxBytes: capBytes}), Call{ID: "c1", Name: "devcouncil_dev_inspect"})
+				if len(res.Text) > capBytes {
+					t.Fatalf("len(res.Text) = %d, want <= %d", len(res.Text), capBytes)
+				}
+				if !utf8.ValidString(res.Text) || !json.Valid([]byte(res.Text)) {
+					t.Fatalf("expected valid UTF-8 JSON, got %q", res.Text)
+				}
+				var got map[string]any
+				if err := json.Unmarshal([]byte(res.Text), &got); err != nil {
+					t.Fatal(err)
+				}
+				if got["binary"] != "/usr/local/bin/devcouncil" {
+					t.Errorf("binary altered: %v", got["binary"])
+				}
+				if got["section"] != "gaps" {
+					t.Errorf("section altered: %v", got["section"])
+				}
+				if ec, ok := got["exit_code"].(float64); !ok || ec != 0 {
+					t.Errorf("exit_code altered: %v", got["exit_code"])
+				}
+				degraded, ok := got["degraded"].([]any)
+				if !ok || len(degraded) != 1 || degraded[0] != "dev_inspect: stderr truncated" {
+					t.Errorf("degraded not preserved: %v", got["degraded"])
+				}
+				if trunc, _ := got["output_truncated"].(bool); !trunc {
+					t.Errorf("expected output_truncated=true, got %v", got["output_truncated"])
+				}
+				if omittedBytes, _ := got["output_omitted_bytes"].(float64); omittedBytes <= 0 {
+					t.Errorf("expected output_omitted_bytes > 0, got %v", got["output_omitted_bytes"])
+				}
+				hint, _ := got["output_truncation_hint"].(string)
+				for _, sub := range []string{"section", "task_id"} {
+					if !strings.Contains(hint, sub) {
+						t.Errorf("devcouncil_dev_inspect hint %q missing %q", hint, sub)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("deeply_nested_payload_bounded", func(t *testing.T) {
+		node := map[string]any{"leaf": strings.Repeat("日本語データ", 400)}
+		for range 14 {
+			node = map[string]any{"nested": node}
+		}
+		payload := map[string]any{
+			"kind":   "explore",
+			"answer": node,
+		}
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := NewRegistry(bus.New())
+		if err := r.Register(Tool{
+			Schema: llm.ToolSchema{Name: "devcouncil_code", Description: "code"},
+			Handler: func(context.Context, Call) Result {
+				return Result{Text: string(raw)}
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		const capBytes = 512
+		res := r.Run(WithView(context.Background(), View{MaxBytes: capBytes}), Call{ID: "c1", Name: "devcouncil_code"})
+		if len(res.Text) > capBytes || !utf8.ValidString(res.Text) || !json.Valid([]byte(res.Text)) {
+			t.Fatalf("deeply nested payload failed capping (len=%d): %q", len(res.Text), res.Text)
+		}
+	})
 }
 
 func TestPostExecuteJSONAwareTruncationGenericObjectAndStringField(t *testing.T) {

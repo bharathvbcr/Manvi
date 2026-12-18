@@ -401,7 +401,6 @@ func writeImpactWritersCaveat(ctx context.Context, client *devmap.Client, status
 		return ""
 	}
 	var payload struct {
-		Items           jsontext.Value `json:"items"`
 		Total           int            `json:"total"`
 		Shown           int            `json:"shown"`
 		Hidden          int            `json:"hidden"`
@@ -418,9 +417,6 @@ func writeImpactWritersCaveat(ctx context.Context, client *devmap.Client, status
 	writers := max(payload.Total, 0)
 	if shownHidden := max(payload.Shown, 0) + max(payload.Hidden, 0); shownHidden > writers {
 		writers = shownHidden
-	}
-	if n := countJSONValueItems(payload.Items); n > writers {
-		writers = n
 	}
 	if payload.WriterCount > writers {
 		writers = payload.WriterCount

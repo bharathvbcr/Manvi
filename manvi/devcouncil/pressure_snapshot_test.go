@@ -52,27 +52,37 @@ func TestPressureSnapshotKeepsZeroReadingsAndOmitsUnknowns(t *testing.T) {
 	}
 }
 
-// FORGE_ROUTE_PRESSURE_STATE is Manvi's own reading. A value in the operator's
-// environment is never handed to forge-route, with or without a snapshot.
+// FORGE_ROUTE_PRESSURE_STATE is deprecated and never forwarded to forge-route;
+// instead Manvi publishes a canonical hosttelemetry.HostSnapshot to
+// FORGE_ROUTE_STATE_FILE when no trusted memguard state.json is present.
 func TestForgeRouteNeverPassesThroughAnInheritedPressureState(t *testing.T) {
 	t.Setenv("FORGE_ROUTE_PRESSURE_STATE", `{"version":1,"tier":"clear","pressure_level":1}`)
+	t.Setenv("FORGE_ROUTE_STATE_FILE", "")
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
 	dir := t.TempDir()
-	count := func(env []string) (int, string) {
+	count := func(env []string, key string) (int, string) {
 		n, last := 0, ""
 		for _, kv := range env {
-			if v, ok := strings.CutPrefix(kv, "FORGE_ROUTE_PRESSURE_STATE="); ok {
+			if v, ok := strings.CutPrefix(kv, key+"="); ok {
 				n++
 				last = v
 			}
 		}
 		return n, last
 	}
-	if n, v := count(forgeRouteEnvWithPressure(dir, nil)); n != 0 {
+	if n, v := count(forgeRouteEnvWithPressure(dir, nil), "FORGE_ROUTE_PRESSURE_STATE"); n != 0 {
 		t.Fatalf("no snapshot, but FORGE_ROUTE_PRESSURE_STATE was passed through: %q", v)
 	}
 	snap := PressureSnapshot{Tier: "severe", PressureLevel: 4, SampledAt: time.Now()}
-	n, v := count(forgeRouteEnvWithPressure(dir, &snap))
-	if n != 1 || !strings.Contains(v, `"tier":"severe"`) {
-		t.Fatalf("with a snapshot, FORGE_ROUTE_PRESSURE_STATE occurrences=%d value=%q, want exactly Manvi's reading", n, v)
+	env := forgeRouteEnvWithPressure(dir, &snap)
+	if n, v := count(env, "FORGE_ROUTE_PRESSURE_STATE"); n != 0 {
+		t.Fatalf("deprecated FORGE_ROUTE_PRESSURE_STATE must not be injected: occurrences=%d value=%q", n, v)
+	}
+	n, statePath := count(env, "FORGE_ROUTE_STATE_FILE")
+	if n != 1 || statePath == "" {
+		t.Fatalf("with a snapshot, FORGE_ROUTE_STATE_FILE occurrences=%d path=%q, want 1 non-empty path", n, statePath)
+	}
+	if _, err := os.Stat(statePath); err != nil {
+		t.Fatalf("published FORGE_ROUTE_STATE_FILE %q missing: %v", statePath, err)
 	}
 }

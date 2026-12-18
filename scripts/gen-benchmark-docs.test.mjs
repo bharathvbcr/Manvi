@@ -13,6 +13,7 @@ import {
   renderBenchmarkStatusBlock,
   replaceGeneratedBlock,
   run,
+  validateComparisonClaims,
   validateManifest,
 } from "./gen-benchmark-docs.mjs";
 
@@ -206,6 +207,121 @@ describe("drift detection (--check)", () => {
       // Regenerating resolves drift
       assert.equal(run({ check: false, repoRoot: tmp }).ok, true);
       assert.equal(run({ check: true, repoRoot: tmp }).ok, true);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("validateComparisonClaims", () => {
+  it("passes cleanly on committed docs/COMPARISON.md and README.md", () => {
+    for (const rel of ["docs/COMPARISON.md", "README.md"]) {
+      const content = fs.readFileSync(path.join(REPO_ROOT, rel), "utf8");
+      const violations = validateComparisonClaims(content, rel);
+      assert.deepEqual(violations, [], `Expected zero violations in ${rel}, got: ${JSON.stringify(violations)}`);
+    }
+  });
+
+  it("flags unsourced competitor matrix rows with file and line numbers", () => {
+    const doc = [
+      "# Comparison",
+      "",
+      "| Dimension | Typical Agent Harnesses (SWE-agent, OpenHands) | Interactive Coding CLIs (Aider, Claude Code) | **MANVI Harness** |",
+      "|---|---|---|---|",
+      "| **Safety** | Uncontained shell execution. | Basic confirm prompts; no policy engine. | **6-Rung Policy Ladder** |",
+      "| **Local** | Local behavior unverified. | Aider documents Ollama ([docs](https://aider.chat/docs/llms/ollama.html), checked 2026-12-16). | **Local Engine** |",
+      "| **Undated** | Behavior unverified. | See [docs](https://code.claude.com/docs/en/permissions) without a date. | **MANVI** |",
+    ].join("\n");
+
+    const violations = validateComparisonClaims(doc, "docs/COMPARISON.md");
+    assert.equal(violations.length, 3);
+    assert.equal(violations[0].file, "docs/COMPARISON.md");
+    assert.equal(violations[0].line, 5);
+    assert.equal(violations[0].rule, "unsourced-competitor-claim");
+    assert.equal(violations[1].line, 5);
+    assert.equal(violations[1].rule, "unsourced-competitor-claim");
+    assert.equal(violations[2].line, 7);
+    assert.equal(violations[2].rule, "unsourced-competitor-claim");
+  });
+
+  it("flags unbacked numeric performance and zero-allocation claims outside generated blocks", () => {
+    const doc = [
+      "# Notes",
+      "Our TUI uses zero-allocation diff rendering (0 bytes on idle ticks).",
+      "Cold start achieves 12 ms startup latency on macOS.",
+      "MANVI is 10x faster than Python harnesses.",
+      "Backed claim: 12 ms startup latency per bench/published/20261201-run/summary.json.",
+      "Exit codes: 0 ok, 1 failure, 2 step ceiling, 10 verification failed, 11 did not run.",
+      "Architecture constant: 500-step ceiling with agent.StallCost (charging 3× budget).",
+    ].join("\n");
+
+    const violations = validateComparisonClaims(doc, "docs/COMPARISON.md");
+    assert.equal(violations.length, 3);
+    assert.deepEqual(
+      violations.map((v) => ({ line: v.line, rule: v.rule })),
+      [
+        { line: 2, rule: "unbacked-performance-claim" },
+        { line: 3, rule: "unbacked-performance-claim" },
+        { line: 4, rule: "unbacked-performance-claim" },
+      ]
+    );
+  });
+
+  it("ignores claims inside generated blocks and fenced code blocks while preserving line numbers", () => {
+    const doc = [
+      "<!-- BEGIN GENERATED: comparison-benchmark-status -->",
+      "Measured 12 ms startup latency and zero-allocation rendering inside generated block.",
+      "<!-- END GENERATED: comparison-benchmark-status -->",
+      "```bash",
+      "# 12 ms startup latency and 10x faster inside fenced code block",
+      "echo 'zero-allocation'",
+      "```",
+      "Line 8 prose: 15 ms startup latency outside blocks.",
+    ].join("\n");
+
+    const violations = validateComparisonClaims(doc, "docs/COMPARISON.md");
+    assert.equal(violations.length, 1);
+    assert.equal(violations[0].file, "docs/COMPARISON.md");
+    assert.equal(violations[0].line, 8);
+    assert.equal(violations[0].rule, "unbacked-performance-claim");
+  });
+
+  it("fails run({ check: true }) when an unsourced row or unbacked performance claim is introduced", () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "manvi-claim-lint-"));
+    try {
+      for (const rel of ["README.md", "docs/COMPARISON.md"]) {
+        const dst = path.join(tmp, rel);
+        fs.mkdirSync(path.dirname(dst), { recursive: true });
+        fs.copyFileSync(path.join(REPO_ROOT, rel), dst);
+      }
+
+      assert.equal(run({ check: true, repoRoot: tmp }).ok, true);
+
+      // Inject an unbacked zero-allocation claim into README.md
+      const readmePath = path.join(tmp, "README.md");
+      const origReadme = fs.readFileSync(readmePath, "utf8");
+      fs.writeFileSync(readmePath, `${origReadme}\nBuilt with zero-allocation diff rendering.\n`, "utf8");
+
+      const perfRes = run({ check: true, repoRoot: tmp });
+      assert.equal(perfRes.ok, false);
+      assert.match(perfRes.message, /README\.md:\d+: \[unbacked-performance-claim\]/);
+
+      // Restore README.md and inject an unsourced competitor row into docs/COMPARISON.md
+      fs.writeFileSync(readmePath, origReadme, "utf8");
+      const compPath = path.join(tmp, "docs/COMPARISON.md");
+      const origComp = fs.readFileSync(compPath, "utf8");
+      fs.writeFileSync(
+        compPath,
+        origComp.replace(
+          "| **Cancellation Handling** |",
+          "| **Unsourced Row** | Claims without source. | More claims without source. | **MANVI** |\n| **Cancellation Handling** |"
+        ),
+        "utf8"
+      );
+
+      const rowRes = run({ check: true, repoRoot: tmp });
+      assert.equal(rowRes.ok, false);
+      assert.match(rowRes.message, /docs\/COMPARISON\.md:\d+: \[unsourced-competitor-claim\]/);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

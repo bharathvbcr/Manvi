@@ -247,6 +247,13 @@ func (a *Adapter) applyConstrainedTools(req *llm.Request, mode openaicompat.Tool
 		}
 	}
 	req.GuidedJSON = nil
+	if reason, rejected := a.grammarRejectionReason(); rejected {
+		clearConstraintFields(req)
+		if !enabled {
+			return ""
+		}
+		return constrainedToolsSkipPrefix + reason
+	}
 	if !enabled {
 		return ""
 	}
@@ -291,6 +298,34 @@ func (a *Adapter) firstConstraintSkip(reason string) bool {
 func clearConstraintFields(req *llm.Request) {
 	req.Grammar = ""
 	req.GuidedJSON = nil
+}
+
+// recordGrammarRejection latches that the server rejected a grammar payload so
+// subsequent requests on this adapter skip constrained grammar decoding.
+func (a *Adapter) recordGrammarRejection(status int) {
+	a.grammarRejectMu.Lock()
+	defer a.grammarRejectMu.Unlock()
+	if a.grammarRejected {
+		return
+	}
+	a.grammarRejected = true
+	if status > 0 {
+		a.grammarRejectReason = fmt.Sprintf("server rejected grammar (HTTP %d)", status)
+	} else {
+		a.grammarRejectReason = "server rejected grammar"
+	}
+}
+
+func (a *Adapter) isGrammarRejected() bool {
+	a.grammarRejectMu.Lock()
+	defer a.grammarRejectMu.Unlock()
+	return a.grammarRejected
+}
+
+func (a *Adapter) grammarRejectionReason() (string, bool) {
+	a.grammarRejectMu.Lock()
+	defer a.grammarRejectMu.Unlock()
+	return a.grammarRejectReason, a.grammarRejected
 }
 
 // compileLlamaCPPGrammar compiles offered tool schemas into a CRANE-style GBNF
