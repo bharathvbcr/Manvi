@@ -1665,4 +1665,3 @@ func TestPRReviewReportsLatencyAndIncludesAutoFixSpend(t *testing.T) {
 		t.Fatalf("expected ReviewNanoUSD=nil when auto-fix call fails, got %d", *resErr.Budget.ReviewNanoUSD)
 	}
 }
-
