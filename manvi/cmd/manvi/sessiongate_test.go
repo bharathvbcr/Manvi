@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"io"
 	"os"
 	"path/filepath"
@@ -8,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 )
 
 // TestSessionAnswersFromTheGateItWritesThrough.
@@ -69,7 +71,7 @@ func TestAllowInASessionReachesTheLedgerTheAgentIsJudgedBy(t *testing.T) {
 
 	before := len(s.native.Gate().Ledger.All())
 	var out strings.Builder
-	if err := allow(&out, s.gate, []string{"src/unplanned.go", "--reason", "operator cleared this"}); err != nil {
+	if err := allow(t.Context(), &out, s.gate, []string{"src/unplanned.go", "--reason", "operator cleared this"}); err != nil {
 		t.Fatalf("allow: %v\n%s", err, out.String())
 	}
 	after := s.native.Gate().Ledger.All()
@@ -100,7 +102,76 @@ func TestCheckInASessionConsultsTheNavigationIndex(t *testing.T) {
 		t.Fatal("/check consults a different navigation index than the gate that judges the write")
 	}
 	// And the command runs against it rather than erroring on the way in.
-	if err := check(io.Discard, s.gate, []string{"src/calc.go"}); err != nil {
+	if err := check(t.Context(), io.Discard, s.gate, []string{"src/calc.go"}); err != nil {
 		t.Fatalf("check: %v", err)
+	}
+}
+
+func TestSessionSlashCheckAndAllowLoadStoredTaskScope(t *testing.T) {
+	root := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(root); err == nil {
+		root = resolved
+	}
+	if err := os.MkdirAll(filepath.Join(root, "src"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	defer setProjectRootForTest(root)()
+
+	db := filepath.Join(t.TempDir(), "state.sqlite")
+	t.Setenv("MANVI_STORE_BINARY", testsupport.DCStore(t))
+	t.Setenv("MANVI_STORE_DB", db)
+	testsupport.SeedTask(t, db, testsupport.TaskSeed{
+		ID:    "TASK-TUI",
+		Title: "tui task scope",
+		Scope: `{"planned_files":[{"path":"src/planned.go","allowed_change":"modify"}],"allowed_commands":["customtool ok"]}`,
+	})
+
+	s, err := newSessionState(registryWith(t, map[string]string{
+		flags.HarnessPosture: flags.PostureStrict,
+	}), "S1", "", nil)
+	if err != nil {
+		t.Fatalf("session state: %v", err)
+	}
+
+	runSlash := func(name string, args ...string) (string, error) {
+		var out bytes.Buffer
+		_, err := slashCommands[name](t.Context(), commandEnv{session: s, name: name, out: &out}, args)
+		return out.String(), err
+	}
+
+	out, err := runSlash("check", "src/planned.go", "--task", "TASK-TUI")
+	if err != nil || !strings.Contains(out, "ALLOW") {
+		t.Fatalf("/check planned file: err = %v\n%s", err, out)
+	}
+
+	out, err = runSlash("check", "--cmd", "customtool ok", "--task", "TASK-TUI")
+	if err != nil || !strings.Contains(out, "ALLOW") {
+		t.Fatalf("/check allowed command: err = %v\n%s", err, out)
+	}
+
+	before := len(s.native.Gate().Ledger.All())
+	out, err = runSlash("allow", "src/planned.go", "--reason", "already planned", "--task", "TASK-TUI")
+	if err != nil || !strings.Contains(out, "not blocked") || len(s.native.Gate().Ledger.All()) != before {
+		t.Fatalf("/allow planned file: err = %v, ledger=%d (was %d)\n%s", err, len(s.native.Gate().Ledger.All()), before, out)
+	}
+
+	out, err = runSlash("check", "other/unplanned.go", "--task", "TASK-TUI")
+	if err != nil || !strings.Contains(out, "DENY") {
+		t.Fatalf("/check unplanned file: err = %v, want nil with DENY output\n%s", err, out)
+	}
+
+	out, err = runSlash("allow", "other/unplanned.go", "--reason", "operator cleared", "--task", "TASK-TUI")
+	if err != nil || len(s.native.Gate().Ledger.All()) != before+1 {
+		t.Fatalf("/allow unplanned file: err = %v, ledger=%d (was %d)\n%s", err, len(s.native.Gate().Ledger.All()), before, out)
+	}
+
+	out, err = runSlash("check", "src/planned.go", "--task", "TASK-UNKNOWN")
+	if err == nil || !strings.Contains(err.Error(), "TASK-UNKNOWN") {
+		t.Fatalf("/check unknown task: err = %v, want error naming TASK-UNKNOWN\n%s", err, out)
+	}
+
+	out, err = runSlash("allow", "src/planned.go", "--reason", "x", "--task", "TASK-UNKNOWN")
+	if err == nil || !strings.Contains(err.Error(), "TASK-UNKNOWN") {
+		t.Fatalf("/allow unknown task: err = %v, want error naming TASK-UNKNOWN\n%s", err, out)
 	}
 }

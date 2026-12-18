@@ -508,6 +508,20 @@ func (r *Registry) untrackedAmong(ctx context.Context, paths []string) ([]string
 // installed" are different facts, and collapsing them teaches an operator to
 // ignore the one that matters.
 func (r *Registry) runVerifyCommand(ctx context.Context, command string, report *PathReport) {
+	// Acquire a PID-bound Mac host build lease outside containedShellArgv when
+	// the broker is configured, queuing verify runs at "gate" priority with its
+	// own capped wait independent of verifyCommandTimeout.
+	releaseLease, leaseAcquired, leaseNote, leaseErr := r.acquireMacLease(ctx, command, "gate", "manvi:verify")
+	if leaseErr != nil {
+		report.Verdict = VerdictDegraded
+		report.Degraded = append(report.Degraded, fmt.Sprintf("acquiring Mac build lease failed (%v)", leaseErr))
+		return
+	}
+	if leaseNote != "" {
+		report.Degraded = append(report.Degraded, leaseNote)
+	}
+	defer releaseLease()
+
 	cmdCtx, cancel := context.WithTimeout(ctx, verifyCommandTimeout)
 	defer cancel()
 
@@ -517,11 +531,12 @@ func (r *Registry) runVerifyCommand(ctx context.Context, command string, report 
 		report.Degraded = append(report.Degraded, err.Error())
 		return
 	}
+	defer func() { _ = wrapped.Close() }()
 
 	// The same environment devcouncil_exec_command gets, parallelism cap
 	// included. A capped run is not the run the operator configured, so the
 	// cap is reported as degraded rather than passed over.
-	env, clampNote := r.localExecEnv(r.deps.Root)
+	env, clampNote := r.localExecEnvFor(r.deps.Root, leaseAcquired)
 	if clampNote != "" {
 		report.Degraded = append(report.Degraded, clampNote)
 	}

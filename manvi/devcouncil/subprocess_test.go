@@ -482,3 +482,168 @@ func TestRunProcChildPGIDHooksAreScopedToTheirContext(t *testing.T) {
 		t.Fatalf("hooks saw %v, want only the observed run's child group [%d]", seen, want)
 	}
 }
+
+// TestRunProcGracefulStopSIGTERMAndEscalation verifies that opt-in gracefulStop
+// delivers SIGTERM before escalating to SIGKILL, while gracefulStop == 0
+// preserves immediate group SIGKILL.
+func TestRunProcGracefulStopSIGTERMAndEscalation(t *testing.T) {
+	t.Run("gracefulStop delivers SIGTERM and lets child run cleanup", func(t *testing.T) {
+		dir := t.TempDir()
+		readyFile := filepath.Join(dir, "ready")
+		termMarker := filepath.Join(dir, "got-sigterm")
+		script := writeScript(t, dir, "trap-term.sh",
+			"trap 'echo cleaned > "+termMarker+"; exit 0' TERM\n"+
+				"echo ready > "+readyFile+"\n"+
+				"while true; do sleep 0.05; done\n")
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go func() {
+			for range 200 {
+				if _, err := os.Stat(readyFile); err == nil {
+					cancel()
+					return
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			cancel()
+		}()
+
+		res := runProc(ctx, procSpec{
+			argv:         []string{script},
+			dir:          dir,
+			env:          childenv.Inherit(),
+			timeout:      10 * time.Second,
+			gracefulStop: 2 * time.Second,
+			stdoutLimit:  4096,
+			combined:     true,
+		})
+		if res.timedOut || !errors.Is(res.err, context.Canceled) {
+			t.Fatalf("timedOut=%v err=%v, want context.Canceled", res.timedOut, res.err)
+		}
+		// #nosec G304 -- test temp path under t.TempDir.
+		data, err := os.ReadFile(termMarker)
+		if err != nil || !strings.Contains(string(data), "cleaned") {
+			t.Fatalf("child did not receive SIGTERM cleanup marker: data=%q err=%v", string(data), err)
+		}
+	})
+
+	t.Run("gracefulStop escalates to SIGKILL when child ignores SIGTERM", func(t *testing.T) {
+		dir := t.TempDir()
+		readyFile := filepath.Join(dir, "ready")
+		pidFile := filepath.Join(dir, "pid")
+		script := writeScript(t, dir, "ignore-term.sh",
+			"trap '' TERM\n"+
+				"echo $$ > "+pidFile+"\n"+
+				"echo ready > "+readyFile+"\n"+
+				"while true; do sleep 1; done\n")
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go func() {
+			for range 200 {
+				if _, err := os.Stat(readyFile); err == nil {
+					cancel()
+					return
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			cancel()
+		}()
+
+		start := time.Now()
+		res := runProc(ctx, procSpec{
+			argv:         []string{script},
+			dir:          dir,
+			env:          childenv.Inherit(),
+			timeout:      10 * time.Second,
+			gracefulStop: 250 * time.Millisecond,
+			stdoutLimit:  4096,
+			combined:     true,
+		})
+		elapsed := time.Since(start)
+		if res.timedOut || !errors.Is(res.err, context.Canceled) {
+			t.Fatalf("timedOut=%v err=%v, want context.Canceled", res.timedOut, res.err)
+		}
+		if elapsed < 200*time.Millisecond {
+			t.Fatalf("returned too early (%v); expected grace window before SIGKILL escalation", elapsed)
+		}
+		if elapsed > 3*time.Second {
+			t.Fatalf("SIGKILL escalation took too long: %v", elapsed)
+		}
+		if alive(t, pidFile) {
+			t.Fatal("child ignoring SIGTERM survived SIGKILL escalation")
+		}
+	})
+
+	t.Run("default gracefulStop zero preserves immediate SIGKILL", func(t *testing.T) {
+		dir := t.TempDir()
+		readyFile := filepath.Join(dir, "ready")
+		termMarker := filepath.Join(dir, "got-sigterm")
+		script := writeScript(t, dir, "immediate-kill.sh",
+			"trap 'echo cleaned > "+termMarker+"; exit 0' TERM\n"+
+				"echo ready > "+readyFile+"\n"+
+				"while true; do sleep 0.05; done\n")
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go func() {
+			for range 200 {
+				if _, err := os.Stat(readyFile); err == nil {
+					cancel()
+					return
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			cancel()
+		}()
+
+		res := runProc(ctx, procSpec{
+			argv:        []string{script},
+			dir:         dir,
+			env:         childenv.Inherit(),
+			timeout:     10 * time.Second,
+			stdoutLimit: 4096,
+			combined:    true,
+		})
+		if res.timedOut || !errors.Is(res.err, context.Canceled) {
+			t.Fatalf("timedOut=%v err=%v, want context.Canceled", res.timedOut, res.err)
+		}
+		time.Sleep(100 * time.Millisecond)
+		if _, err := os.Stat(termMarker); !os.IsNotExist(err) {
+			t.Fatalf("expected immediate SIGKILL without SIGTERM handler running, stat err=%v", err)
+		}
+	})
+
+	t.Run("tryForgeOffload delivers SIGTERM to forge-route on cancel", func(t *testing.T) {
+		dir := t.TempDir()
+		readyFile := filepath.Join(dir, "ready")
+		termMarker := filepath.Join(dir, "forge-route-cancelled")
+		fakeBin := writeScript(t, t.TempDir(), "forge-route",
+			"trap 'echo remote-cancel > "+termMarker+"; exit 130' TERM\n"+
+				"echo ready > "+readyFile+"\n"+
+				"while true; do sleep 0.05; done\n")
+
+		t.Setenv("MANVI_FORGE_OFFLOAD", "1")
+		reg := &Registry{deps: Deps{Root: dir, ForgeRouteBin: fakeBin}}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		go func() {
+			for range 200 {
+				if _, err := os.Stat(readyFile); err == nil {
+					cancel()
+					return
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			cancel()
+		}()
+
+		_, _, _, _, _ = reg.tryForgeOffload(ctx, "go test ./...")
+		// #nosec G304 -- test temp path under t.TempDir.
+		data, err := os.ReadFile(termMarker)
+		if err != nil || !strings.Contains(string(data), "remote-cancel") {
+			t.Fatalf("tryForgeOffload did not deliver SIGTERM to forge-route: data=%q err=%v", string(data), err)
+		}
+	})
+}

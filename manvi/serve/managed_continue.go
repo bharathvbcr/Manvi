@@ -382,6 +382,9 @@ func (r *ManagedRunner) Continue(ctx context.Context, raw json.RawMessage) (Mana
 		if in.QueueAction != "resume" && in.QueueAction != "clear" {
 			return ManagedContinueResult{}, badRequest("queue_action must be \"resume\" or \"clear\"")
 		}
+		if job == nil {
+			return hist.applyQueueAction()
+		}
 		return job.applyQueueAction(in.QueueAction)
 	}
 	if in.Message == nil {

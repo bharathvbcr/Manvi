@@ -57,7 +57,7 @@ def write_tree(root, sources):
                    "n": n, "passed": p_,
                    "pass_rate": round(100.0 * p_ / n, 1) if n else 0.0,
                    "wall_s": round(sum(r["wall_s"] for r in s["rows"]), 1),
-                   "output_tokens": sum(r["output_tokens"] for r in s["rows"]),
+                   "output_tokens": sum((r.get("output_tokens") or 0) for r in s["rows"]),
                    "protocol": s["protocol"], "rows": s["rows"]}
         with open(os.path.join(d, "summary.json"), "w") as f:
             json.dump(summary, f)
@@ -1363,6 +1363,404 @@ with tempfile.TemporaryDirectory() as root:
                             flag, "-0.05", "--fail-on-regression")
         check(f"negative {flag} exits 2", r_neg.returncode == 2,
               f"rc={r_neg.returncode}")
+
+# ------------------------------------------------ shared protocol schema & fail-closed guards
+print("shared protocol schema & fail-closed versioned pooling guards")
+from mh.pool import PROTOCOL_SCHEMA_VERSION, PROVENANCE_KEYS  # noqa: E402
+
+_schema_path = os.path.join(os.path.dirname(HERE), "manvi", "cmd", "manvibench", "protocol_schema.json")
+with open(_schema_path, encoding="utf-8") as _fh:
+    _schema_doc = json.load(_fh)
+check("there is one protocol schema file: bench/ carries no copy of it",
+      not os.path.exists(os.path.join(HERE, "protocol_schema.json")))
+check("PROTOCOL_KEYS loaded from protocol_schema.json has 26 keys",
+      len(PROTOCOL_KEYS) == 26 and tuple(_schema_doc["protocol_keys"]) == PROTOCOL_KEYS)
+check("PROVENANCE_KEYS loaded from protocol_schema.json",
+      tuple(_schema_doc["provenance_keys"]) == PROVENANCE_KEYS)
+check("PROTOCOL_SCHEMA_VERSION matches protocol_schema.json",
+      PROTOCOL_SCHEMA_VERSION == _schema_doc["protocol_schema_version"] and PROTOCOL_SCHEMA_VERSION >= 1)
+
+_FULL_VER = {k: None for k in PROTOCOL_KEYS}
+_FULL_VER.update(PROTO)
+_FULL_VER["strict_tool_decoding"] = False
+_FULL_VER["provider_credentials_forwarded"] = False
+_FULL_VER["protocol_schema_version"] = PROTOCOL_SCHEMA_VERSION
+
+# provider_credentials_forwarded (manvibench --forward-provider-credentials):
+# a legacy stamp without it reads False; a versioned stamp must carry a bool,
+# and a forwarded arm never pools with a withheld one.
+check("provider_credentials_forwarded is a protocol key; forwarded_env_names is provenance",
+      "provider_credentials_forwarded" in PROTOCOL_KEYS
+      and "forwarded_env_names" in PROVENANCE_KEYS)
+check("forwarded vs withheld manvi-cli arms are protocol drift",
+      "provider_credentials_forwarded" in protocol_drift(
+          _FULL_VER, dict(_FULL_VER, provider_credentials_forwarded=True)))
+_no_fwd = dict(_FULL_VER)
+del _no_fwd["provider_credentials_forwarded"]
+check("a versioned stamp missing provider_credentials_forwarded fails closed",
+      "provider_credentials_forwarded" in protocol_drift(_FULL_VER, _no_fwd))
+check("a versioned stamp with a non-bool provider_credentials_forwarded fails closed",
+      "provider_credentials_forwarded" in protocol_drift(
+          _FULL_VER, dict(_FULL_VER, provider_credentials_forwarded="yes")))
+check("forwarded_env_names differing alone is not protocol drift",
+      protocol_drift(dict(_FULL_VER, forwarded_env_names=["A"]),
+                     dict(_FULL_VER, forwarded_env_names=["B"])) == [])
+
+check("complete versioned stamp agrees with itself",
+      protocol_drift(_FULL_VER, dict(_FULL_VER)) == [])
+check("complete versioned stamp (strict=False) compares cleanly with unversioned legacy PROTO",
+      protocol_drift(_FULL_VER, dict(PROTO)) == [], str(protocol_drift(_FULL_VER, dict(PROTO))))
+check("complete versioned stamp (strict=True) drifts against unversioned legacy PROTO",
+      protocol_drift(dict(_FULL_VER, strict_tool_decoding=True), dict(PROTO)) == ["strict_tool_decoding"])
+
+_VER_NO_STRICT = {k: v for k, v in _FULL_VER.items() if k != "strict_tool_decoding"}
+check("versioned stamp omitting strict_tool_decoding fails closed against complete versioned stamp",
+      "strict_tool_decoding" in protocol_drift(_VER_NO_STRICT, _FULL_VER),
+      str(protocol_drift(_VER_NO_STRICT, _FULL_VER)))
+check("two versioned stamps both omitting strict_tool_decoding fail closed",
+      "strict_tool_decoding" in protocol_drift(_VER_NO_STRICT, dict(_VER_NO_STRICT)),
+      str(protocol_drift(_VER_NO_STRICT, dict(_VER_NO_STRICT))))
+check("versioned stamp omitting strict_tool_decoding fails closed even against legacy PROTO",
+      "strict_tool_decoding" in protocol_drift(_VER_NO_STRICT, dict(PROTO)),
+      str(protocol_drift(_VER_NO_STRICT, dict(PROTO))))
+check("versioned stamp with strict_tool_decoding=None fails closed",
+      "strict_tool_decoding" in protocol_drift(dict(_FULL_VER, strict_tool_decoding=None), _FULL_VER))
+_VER_NO_EXT = {k: v for k, v in _FULL_VER.items() if k != "external_suite"}
+check("versioned stamp omitting any required protocol key fails closed",
+      "external_suite" in protocol_drift(_VER_NO_EXT, _FULL_VER),
+      str(protocol_drift(_VER_NO_EXT, _FULL_VER)))
+check("merge_conflicts refuses pooling when a versioned stamp omits strict_tool_decoding",
+      merge_conflicts([src("a", [0], proto=_VER_NO_STRICT), src("b", [1], proto=_FULL_VER)]) != [])
+
+# ------------------------------------------------------- local_server_version
+print("local_server_version pooling guards")
+check("local_server_version is in PROTOCOL_KEYS",
+      "local_server_version" in PROTOCOL_KEYS)
+_p_vllm_a = dict(PROTO, local_runtime="vllm", local_base_url="http://127.0.0.1:8000/v1",
+                 local_base_url_class="loopback", env_ollama_version=None,
+                 local_server_version="0.8.2")
+_p_vllm_b = dict(_p_vllm_a, local_server_version="0.8.3")
+_p_vllm_unv = dict(_p_vllm_a, local_server_version="unversioned")
+_p_vllm_null = dict(_p_vllm_a, local_server_version=None)
+check("matching vLLM local_server_version pools cleanly",
+      protocol_drift(_p_vllm_a, dict(_p_vllm_a)) == [],
+      str(protocol_drift(_p_vllm_a, dict(_p_vllm_a))))
+check("differing local_server_version triggers protocol_drift",
+      protocol_drift(_p_vllm_a, _p_vllm_b) == ["local_server_version"],
+      str(protocol_drift(_p_vllm_a, _p_vllm_b)))
+check("unversioned vs concrete local_server_version triggers protocol_drift",
+      protocol_drift(_p_vllm_unv, _p_vllm_a) == ["local_server_version"],
+      str(protocol_drift(_p_vllm_unv, _p_vllm_a)))
+check("two null local_server_version values on non-Ollama local runs trigger protocol_drift",
+      protocol_drift(_p_vllm_null, dict(_p_vllm_null)) == ["local_server_version"],
+      str(protocol_drift(_p_vllm_null, dict(_p_vllm_null))))
+_p_lms_null = dict(_p_vllm_null, local_runtime="lm-studio",
+                   local_base_url="http://127.0.0.1:1234/v1")
+check("two null local_server_version values on LM Studio runs trigger protocol_drift",
+      protocol_drift(_p_lms_null, dict(_p_lms_null)) == ["local_server_version"],
+      str(protocol_drift(_p_lms_null, dict(_p_lms_null))))
+check("historical Ollama cells with matching env_ollama_version and absent local_server_version still pool",
+      protocol_drift(PROTO, dict(PROTO)) == [],
+      str(protocol_drift(PROTO, dict(PROTO))))
+_c_unv = merge_conflicts([
+    src("a", range(3), proto=_p_vllm_a),
+    src("b", range(3, 6), proto=_p_vllm_unv),
+])
+check("merge_conflicts refuses merging unversioned with versioned cells",
+      any("local_server_version" in x for x in _c_unv), str(_c_unv))
+
+# ------------------------------------------- manvibench head-to-head layouts
+print("compare.py loads manvibench head-to-head cells, old layout and new")
+with tempfile.TemporaryDirectory() as root:
+    # Before the flat-sibling layout a multi-harness run wrote an aggregate
+    # summary.json with rows: [] and nested <out-dir>/<harness>/ cells. The
+    # aggregate is not a cell; its nested harness cells are.
+    agg_dir = os.path.join(root, "m__h2h__legacyh2h")
+    os.makedirs(agg_dir)
+    with open(os.path.join(agg_dir, "summary.json"), "w") as f:
+        json.dump({"model": MODEL, "config": {"name": "h2h", "runner": "manvibench"},
+                   "protocol": PROTO, "active_harnesses": ["manvi", "pi"],
+                   "harnesses": [], "rows": []}, f)
+    for h in ("manvi", "pi"):
+        hs = src(h, [0, 1], TASKS[:2], cfg=h)
+        hd = os.path.join(agg_dir, h)
+        os.makedirs(hd)
+        with open(os.path.join(hd, "summary.json"), "w") as f:
+            json.dump({"model": MODEL, "config": hs["config"], "protocol": hs["protocol"],
+                       "rows": hs["rows"]}, f)
+    out = os.path.join(root, "h2h.json")
+    r = run_compare(root, "--tag", "legacyh2h", "--reference-config", "manvi",
+                    "--no-coverage-audit", "--json-out", out)
+    check("compare.py loads a pre-flat-layout head-to-head run",
+          r.returncode == 0, r.stdout[-400:] + r.stderr[-400:])
+    cells = json.load(open(out)).get("cells", {}) if r.returncode == 0 else {}
+    check("the nested harness cells are loaded",
+          f"{MODEL}|manvi" in cells and f"{MODEL}|pi" in cells, str(sorted(cells)))
+    check("the rows:[] aggregate is not loaded as a cell",
+          f"{MODEL}|h2h" not in cells, str(sorted(cells)))
+
+with tempfile.TemporaryDirectory() as root:
+    # manvibench writes prompt_tokens: null when a harness did not report it.
+    # A cell total that counted null as 0 would publish a measured-looking
+    # number for telemetry nobody recorded.
+    cn = src("m__full__nulltok", [0, 1], TASKS[:2], cfg="full")
+    for i, row in enumerate(cn["rows"]):
+        row["prompt_tokens"] = None if i == 0 else 700
+    write_tree(root, [cn])
+    out = os.path.join(root, "nulltok.json")
+    r = run_compare(root, "--tag", "nulltok", "--no-coverage-audit", "--json-out", out)
+    check("compare.py accepts rows with prompt_tokens: null",
+          r.returncode == 0, r.stdout[-400:] + r.stderr[-400:])
+    cell = json.load(open(out))["cells"].get(f"{MODEL}|full", {}) if r.returncode == 0 else {}
+    check("a cell with an unrecorded prompt_tokens reports the total as null, not a sum",
+          "prompt_tokens" in cell and cell["prompt_tokens"] is None, str(cell.get("prompt_tokens")))
+# ------------------------- fail-closed missing baseline decoding telemetry
+print("fail-closed decoding thresholds when baseline telemetry is absent")
+import compare as cmp_mod  # noqa: E402
+
+with tempfile.TemporaryDirectory() as root:
+    # Build a valid current report with 0.0 decoding rates, and a legacy baseline
+    # stripped of tool_call_telemetry and *_rate_per_call (matching pre-PR-#546 baselines).
+    s_clean = src("m__full__decok", range(3), TASKS,
+                  proto=dict(PROTO, strict_tool_decoding=False),
+                  passed=lambda t, r: t != "delta")
+    for row in s_clean["rows"]:
+        row["tool_calls"] = 10
+        row["tool_errors"] = 0
+        row["tool_call_telemetry"] = {
+            "malformed_calls": 0, "fallback_parses": 0, "arguments_repaired": 0,
+        }
+    write_tree(root, [s_clean])
+    cur_json = os.path.join(root, "decok.json")
+    r_cur = run_compare(root, "--tag", "decok", "--no-coverage-audit",
+                        "--json-out", cur_json)
+    check("clean decoding report builds cleanly", r_cur.returncode == 0,
+          r_cur.stderr[-300:])
+    cur_doc = json.load(open(cur_json))
+
+    legacy_no_dec = json.loads(json.dumps(cur_doc))
+    for cell in legacy_no_dec["cells"].values():
+        cell.pop("tool_call_telemetry", None)
+        cell.pop("malformed_rate_per_call", None)
+        cell.pop("fallback_rate_per_call", None)
+        cell.pop("repair_rate_per_call", None)
+    legacy_no_dec_path = os.path.join(root, "legacy-no-dec.json")
+    with open(legacy_no_dec_path, "w") as f:
+        json.dump(legacy_no_dec, f)
+
+    # Direct evaluate_regression_gate unit checks: each threshold independently fails closed.
+    for kw_name, mname in (
+        ("max_malformed_rate_increase", "malformed"),
+        ("max_fallback_rate_increase", "fallback"),
+        ("max_repair_rate_increase", "repair"),
+    ):
+        gate = cmp_mod.evaluate_regression_gate(
+            cur_doc, legacy_no_dec, max_drop=0.0, **{kw_name: 0.0}
+        )
+        check(f"evaluate_regression_gate fails closed when {kw_name} is set and baseline telemetry is absent",
+              gate["passed"] is False
+              and "missing_baseline_decoding_telemetry" in gate["failure_reasons"]
+              and any(x["metric"] == mname for x in gate["missing_baseline_decoding"])
+              and gate["cells"][f"{MODEL}|full"]["tool_call_decoding"]["metrics"][mname]["status"]
+              == "missing_baseline_telemetry",
+              str(gate))
+
+    # Without decoding thresholds, legacy baseline without telemetry still passes pass-rate gate.
+    gate_unconfigured = cmp_mod.evaluate_regression_gate(cur_doc, legacy_no_dec, max_drop=0.0)
+    check("legacy baseline without decoding telemetry passes when no decoding threshold is set",
+          gate_unconfigured["passed"] is True
+          and gate_unconfigured["missing_baseline_decoding"] == [],
+          str(gate_unconfigured))
+
+    # Current report missing decoding telemetry also fails closed when threshold is set.
+    cur_no_dec = json.loads(json.dumps(cur_doc))
+    for cell in cur_no_dec["cells"].values():
+        cell.pop("tool_call_telemetry", None)
+        cell.pop("malformed_rate_per_call", None)
+        cell.pop("fallback_rate_per_call", None)
+        cell.pop("repair_rate_per_call", None)
+    gate_cur_missing = cmp_mod.evaluate_regression_gate(
+        cur_no_dec, cur_doc, max_drop=0.0, max_malformed_rate_increase=0.0
+    )
+    check("evaluate_regression_gate fails closed when current decoding telemetry is absent",
+          gate_cur_missing["passed"] is False
+          and "unmeasurable_decoding_telemetry" in gate_cur_missing["failure_reasons"]
+          and any(x["metric"] == "malformed" for x in gate_cur_missing["unmeasurable_decoding"]),
+          str(gate_cur_missing))
+
+    # CLI end-to-end check against legacy baseline with decoding threshold exits 1.
+    cli_missing_json = os.path.join(root, "cli-missing-dec.json")
+    r_cli_miss = run_compare(
+        root, "--tag", "decok", "--baseline", legacy_no_dec_path,
+        "--max-drop", "0.0",
+        "--max-malformed-rate-increase", "0.0",
+        "--fail-on-regression", "--no-coverage-audit",
+        "--json-out", cli_missing_json,
+    )
+    check("CLI compare.py exits 1 when baseline decoding telemetry is missing and threshold is set",
+          r_cli_miss.returncode == 1
+          and "MISSING BASELINE DECODING TELEMETRY" in r_cli_miss.stdout,
+          f"rc={r_cli_miss.returncode} out={r_cli_miss.stdout[-300:]}")
+
+# ------------------------- max_starved_fraction & external null-telemetry timeouts
+print("regression gate max_starved_fraction and external null-telemetry timeouts")
+with tempfile.TemporaryDirectory(prefix="mh-pool-starved-gate-") as root:
+    s_base = src("m__full__sbase", [0, 1], TASKS, passed=lambda t, r: True)
+    write_tree(root, [s_base])
+    base_json = os.path.join(root, "base.json")
+    r_base = run_compare(root, "--tag", "sbase", "--no-coverage-audit", "--json-out", base_json)
+    check("starved-gate baseline builds cleanly", r_base.returncode == 0, r_base.stderr)
+
+    # 1. Partial starvation within budget (1/8 = 0.125 <= 0.25) passes gate.
+    s_ok = src("m__full__sok", [0, 1], TASKS, passed=lambda t, r: True)
+    s_ok["rows"][0]["passed"] = False
+    s_ok["rows"][0]["steps"] = 1
+    s_ok["rows"][0]["output_tokens"] = 0
+    s_ok["rows"][0]["stop_reason"] = "loop_error"
+    s_ok["rows"][0]["starved_serving"] = True
+    write_tree(root, [s_ok])
+    ok_json = os.path.join(root, "sok.json")
+    r_ok = run_compare(
+        root, "--tag", "sok", "--baseline", base_json,
+        "--max-drop", "0.0", "--max-starved-fraction", "0.25",
+        "--fail-on-regression", "--no-coverage-audit", "--json-out", ok_json,
+    )
+    check("starvation within max_starved_fraction exits 0", r_ok.returncode == 0,
+          f"rc={r_ok.returncode} out={r_ok.stdout[-300:]}")
+    ok_gate = json.load(open(ok_json)).get("regression_gate") or {}
+    check("starvation within budget records starved_exceeded=False",
+          ok_gate.get("passed") is True
+          and ok_gate.get("starved_exceeded_cells") == []
+          and ok_gate["cells"][f"{MODEL}|full"]["n_starved"] == 1
+          and ok_gate["cells"][f"{MODEL}|full"]["starved_exceeded"] is False,
+          str(ok_gate))
+
+    # 2. Starvation exceeding budget (3/8 = 0.375 > 0.25) fails closed even though usable pass rate is 100%.
+    s_over = src("m__full__sover", [0, 1], TASKS, passed=lambda t, r: True)
+    for idx in (0, 1, 2):
+        s_over["rows"][idx]["passed"] = False
+        s_over["rows"][idx]["steps"] = 1
+        s_over["rows"][idx]["output_tokens"] = 0
+        s_over["rows"][idx]["stop_reason"] = "loop_error"
+        s_over["rows"][idx]["starved_serving"] = True
+    write_tree(root, [s_over])
+    over_json = os.path.join(root, "sover.json")
+    r_over = run_compare(
+        root, "--tag", "sover", "--baseline", base_json,
+        "--max-drop", "0.0", "--max-starved-fraction", "0.25",
+        "--fail-on-regression", "--no-coverage-audit", "--json-out", over_json,
+    )
+    check("excessive starvation exits 1 when exceeding max_starved_fraction",
+          r_over.returncode == 1
+          and "EXCESSIVE STARVATION" in r_over.stdout,
+          f"rc={r_over.returncode} out={r_over.stdout[-300:]}")
+    over_gate = json.load(open(over_json)).get("regression_gate") or {}
+    check("excessive starvation records failure_reason and cell status",
+          over_gate.get("passed") is False
+          and "excessive_starvation" in (over_gate.get("failure_reasons") or [])
+          and f"{MODEL}|full" in (over_gate.get("starved_exceeded_cells") or [])
+          and over_gate["cells"][f"{MODEL}|full"]["status"] == "excessive_starvation"
+          and over_gate["cells"][f"{MODEL}|full"]["n_starved"] == 3,
+          str(over_gate))
+
+    # 3. External harness null-telemetry timeouts are NOT dropped and fail the pass-rate gate.
+    s_ext = src("m__full__sext", [0, 1], TASKS, passed=lambda t, r: True)
+    for row in s_ext["rows"]:
+        if row["task"] in TASKS[:2]:
+            row["passed"] = False
+            row["steps"] = None
+            row["prompt_tokens"] = None
+            row["output_tokens"] = None
+            row["stop_reason"] = "timeout"
+            row["errors"] = ["episode timed out after 30s"]
+            row["starved_serving"] = False
+    write_tree(root, [s_ext])
+    ext_json = os.path.join(root, "sext.json")
+    r_ext = run_compare(
+        root, "--tag", "sext", "--baseline", base_json,
+        "--max-drop", "0.05", "--fail-on-regression",
+        "--no-coverage-audit", "--json-out", ext_json,
+    )
+    check("external null-telemetry timeouts fail pass-rate regression gate",
+          r_ext.returncode == 1, f"rc={r_ext.returncode} out={r_ext.stdout[-300:]}")
+    ext_doc = json.load(open(ext_json))
+    ext_cell = ext_doc["cells"][f"{MODEL}|full"]
+    ext_gate = ext_doc.get("regression_gate") or {}
+    check("external null-telemetry timeouts stay in n_usable (n_starved=0) and trigger regression",
+          ext_cell["n_starved"] == 0
+          and ext_cell["n_usable"] == 8
+          and abs(ext_cell["mean"] - 0.5) < 1e-12
+          and "regression" in (ext_gate.get("failure_reasons") or []),
+          str((ext_cell, ext_gate)))
+
+    # 4. Out-of-range --max-starved-fraction exits 2.
+    r_bad_frac = run_compare(
+        root, "--tag", "sok", "--baseline", base_json,
+        "--max-starved-fraction", "1.5", "--no-coverage-audit",
+    )
+    check("out-of-range --max-starved-fraction exits 2",
+          r_bad_frac.returncode == 2, f"rc={r_bad_frac.returncode}")
+
+# ------------------------- committed replay baseline invariants
+print("committed replay-baseline.json invariants")
+replay_base_path = os.path.join(HERE, "ci", "replay-baseline.json")
+replay_base_doc = json.load(open(replay_base_path))
+replay_cell = replay_base_doc["cells"]["replay-ci-model|manvi"]
+check("bench/ci/replay-baseline.json records tool_call_telemetry and *_rate_per_call",
+      isinstance(replay_cell.get("tool_call_telemetry"), dict)
+      and replay_cell.get("malformed_rate_per_call") == 0.0
+      and replay_cell.get("fallback_rate_per_call") == 0.0
+      and replay_cell.get("repair_rate_per_call") == 0.0
+      and replay_base_doc["provenance"]["replay-ci-model|manvi"]["protocol"]["runner"] == "manvibench",
+      str(replay_cell))
+
+# ------------------------- shared protocol builder & validator
+print("shared protocol builder & validator (build_protocol_stamp / validate_protocol_stamp)")
+from mh.pool import (BOOL_PROTOCOL_KEYS, build_protocol_stamp,  # noqa: E402
+                     validate_protocol_stamp)
+
+_built_default = build_protocol_stamp()
+check("build_protocol_stamp initializes all PROTOCOL_KEYS and protocol_schema_version",
+      _built_default.get("protocol_schema_version") == PROTOCOL_SCHEMA_VERSION
+      and all(k in _built_default for k in PROTOCOL_KEYS),
+      str(sorted(set(PROTOCOL_KEYS) - set(_built_default))))
+check("build_protocol_stamp defaults every BOOL_PROTOCOL_KEYS entry to False",
+      all(_built_default.get(k) is False for k in BOOL_PROTOCOL_KEYS),
+      str({k: _built_default.get(k) for k in BOOL_PROTOCOL_KEYS}))
+check("build_protocol_stamp produces a self-consistent stamp (protocol_drift(p, p) == [])",
+      protocol_drift(_built_default, _built_default) == [],
+      str(protocol_drift(_built_default, _built_default)))
+
+for _bk in BOOL_PROTOCOL_KEYS:
+    for _bad_val in (None, "false", 0):
+        _rejected = False
+        try:
+            build_protocol_stamp(**{_bk: _bad_val})
+        except ValueError:
+            _rejected = True
+        check(f"build_protocol_stamp rejects non-bool {_bk}={_bad_val!r}", _rejected)
+
+_missing_key_rejected = False
+try:
+    _bad_missing = dict(_built_default)
+    del _bad_missing["max_steps"]
+    validate_protocol_stamp(_bad_missing)
+except ValueError:
+    _missing_key_rejected = True
+check("validate_protocol_stamp rejects versioned stamp missing a PROTOCOL_KEYS entry",
+      _missing_key_rejected)
+
+_self_drift_rejected = False
+try:
+    build_protocol_stamp(local_runtime="vllm", local_server_version=None)
+except ValueError:
+    _self_drift_rejected = True
+check("build_protocol_stamp rejects self-drifting non-Ollama stamp with null local_server_version",
+      _self_drift_rejected)
+
+check("validate_protocol_stamp allows legacy unversioned stamp when require_versioned=False",
+      validate_protocol_stamp(dict(PROTO), require_versioned=False) == PROTO)
+
 
 print()
 print(f"{len(PASS)} passed, {len(FAIL)} failed")

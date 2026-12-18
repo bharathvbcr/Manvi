@@ -187,7 +187,11 @@ func startEgressProxyWithOptions(ctx context.Context, policy EgressPolicy, opts 
 			_ = tcpLn.Close()
 			return nil, fmt.Errorf("sandbox: bind egress proxy unix socket: %w", uErr)
 		}
-		if cErr := os.Chmod(sockPath, 0o600); cErr != nil {
+		// Keep the parent directory 0700 so no other host user can traverse it,
+		// while making the socket inode 0666 so non-root container UIDs can
+		// connect when only the socket file is bind-mounted into a container.
+		// #nosec G302 -- socket lives inside a 0700 host directory; only the socket file is bind-mounted into containers.
+		if cErr := os.Chmod(sockPath, 0o666); cErr != nil {
 			_ = uLn.Close()
 			_ = os.RemoveAll(dir)
 			_ = tcpLn.Close()

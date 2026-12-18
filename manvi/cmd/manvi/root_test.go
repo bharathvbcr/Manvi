@@ -402,7 +402,7 @@ func TestCheckAndAllow_FromSubdirectory(t *testing.T) {
 
 	// Check helper.go from sub directory
 	var buf bytes.Buffer
-	if err := check(&buf, gate, []string{"helper.go"}); err != nil {
+	if err := check(t.Context(), &buf, gate, []string{"helper.go"}); err != nil {
 		t.Fatalf("check helper.go: %v", err)
 	}
 	out := buf.String()
@@ -415,7 +415,7 @@ func TestCheckAndAllow_FromSubdirectory(t *testing.T) {
 
 	// Check main.go from sub directory (relative to root)
 	buf.Reset()
-	if err := check(&buf, gate, []string{"main.go"}); err != nil {
+	if err := check(t.Context(), &buf, gate, []string{"main.go"}); err != nil {
 		t.Fatalf("check main.go: %v", err)
 	}
 	if bytes.Contains(buf.Bytes(), []byte("path.outside_root")) {

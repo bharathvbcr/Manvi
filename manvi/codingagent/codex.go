@@ -46,9 +46,11 @@ type Options struct {
 	// ExtraEnv appends or overrides environment variables on the spawned managed
 	// provider process (e.g. attenuated WAYLODE_BUDGET_ENVELOPE).
 	ExtraEnv []string
-	// Model and BaseURL optionally pin the local LLM model/endpoint for the
-	// native "manvi" managed provider; when empty, StartManvi discovers a
-	// runnable local server via local.Scan and capability probing.
+	// Model optionally pins the LLM model for managed Claude (`--model`),
+	// Codex (`-c model=...` and `thread/start` `model`), and native "manvi"
+	// runs; BaseURL optionally pins the local LLM endpoint for "manvi". When
+	// empty, StartManvi discovers a runnable local server via local.Scan and
+	// capability probing, and Claude/Codex use their configured default model.
 	Model   string
 	BaseURL string
 	// OnChildPGID, when set, is invoked when a managed worker spawns (active=true)
@@ -227,6 +229,11 @@ type Event struct {
 	// CostUSD carries the provider-reported cumulative turn cost in US dollars
 	// when reported on a completion frame (e.g. Claude Code's total_cost_usd).
 	CostUSD float64
+	// PromptTokens, OutputTokens, and Steps carry provider-reported token usage
+	// and step/turn counts when reported on stream or completion frames.
+	PromptTokens int
+	OutputTokens int
+	Steps        int
 	// TruncatedBySteps reports that the provider terminated the turn because it
 	// hit its step/turn ceiling (e.g. Claude Code's error_max_turns).
 	TruncatedBySteps bool
@@ -267,6 +274,10 @@ type Codex struct {
 	seen         map[string]bool
 	withdrawn    withdrawnIDs
 	requestCount int
+	// Per-turn usage and step accumulators populated from stream notifications.
+	promptTokens int
+	outputTokens int
+	steps        int
 	// ledger counts turns and gates ContinueTurn; see continue.go.
 	ledger turnLedger
 }
@@ -386,11 +397,29 @@ func codexTOMLInlineEnv(env []McpEnvVar) string {
 // StartCodex starts only the stdio process. The owner records its OS process
 // identity before Initialize negotiates the provider thread or StartTurn sends work.
 func StartCodex(ctx context.Context, options Options) (*Codex, error) {
-	args, err := codexLaunchArgs(options.McpServers)
+	args, err := codexLaunchArgsForOptions(options)
 	if err != nil {
 		return nil, beforeStart(err)
 	}
 	return startCodex(ctx, options, args)
+}
+
+func codexLaunchArgsForOptions(options Options) ([]string, error) {
+	base, err := codexLaunchArgs(options.McpServers)
+	if err != nil {
+		return nil, err
+	}
+	model := strings.TrimSpace(options.Model)
+	if model == "" {
+		return base, nil
+	}
+	if !opaque(model) || strings.HasPrefix(model, "-") {
+		return nil, errors.New("managed Codex model must be a non-empty opaque identifier")
+	}
+	args := make([]string, 0, len(base)+2)
+	args = append(args, "-c", fmt.Sprintf("model=%s", codexTOMLString(model)))
+	args = append(args, base...)
+	return args, nil
 }
 func openCodex(ctx context.Context, options Options, args []string) (*Codex, error) {
 	s, err := startCodex(ctx, options, args)
@@ -464,6 +493,7 @@ func (s *Codex) Initialize(ctx context.Context) error {
 	}
 	var params []byte
 	method := "thread/start"
+	requestedModel := strings.TrimSpace(options.Model)
 	if opaque(options.Resume) {
 		// A resumed thread is the one the previous process stored. Do not send
 		// ephemeral:true: that would ask Codex to mint a new thread.
@@ -474,7 +504,8 @@ func (s *Codex) Initialize(ctx context.Context) error {
 			Approval string `json:"approvalPolicy"`
 			Reviewer string `json:"approvalsReviewer"`
 			Sandbox  string `json:"sandbox"`
-		}{options.Resume, options.Cwd, approval, reviewer, sandbox})
+			Model    string `json:"model,omitempty"`
+		}{options.Resume, options.Cwd, approval, reviewer, sandbox, requestedModel})
 	} else {
 		params, err = json.Marshal(struct {
 			Cwd       string `json:"cwd"`
@@ -482,7 +513,8 @@ func (s *Codex) Initialize(ctx context.Context) error {
 			Reviewer  string `json:"approvalsReviewer"`
 			Sandbox   string `json:"sandbox"`
 			Ephemeral bool   `json:"ephemeral"`
-		}{options.Cwd, approval, reviewer, sandbox, true})
+			Model     string `json:"model,omitempty"`
+		}{options.Cwd, approval, reviewer, sandbox, true, requestedModel})
 	}
 	if err != nil {
 		return err
@@ -532,6 +564,9 @@ func (s *Codex) verify(o Options, sandbox, approval, reviewer string) error {
 	}
 	if err != nil || threadErr != nil || actual != o.Cwd || threadRoot != o.Cwd || !threadOK || !opaque(e.Model) || !opaque(e.ModelProvider) || e.ApprovalPolicy != approval || e.ApprovalsReviewer != reviewer {
 		return errors.New("Codex effective thread, checkout or approval settings differ from the requested run")
+	}
+	if requestedModel := strings.TrimSpace(o.Model); requestedModel != "" && e.Model != requestedModel {
+		return fmt.Errorf("Codex effective model %q differs from requested model %q", e.Model, requestedModel)
 	}
 	expected := map[string]string{"read-only": "readOnly", "workspace-write": "workspaceWrite", "danger-full-access": "dangerFullAccess"}[sandbox]
 	if e.Sandbox.Type != expected || (sandbox != "danger-full-access" && e.Sandbox.NetworkAccess) || len(e.Sandbox.WritableRoots) > 32 {
@@ -661,6 +696,7 @@ func (s *Codex) ContinueTurn(ctx context.Context, message string) error {
 	}
 	// A fileChange the finished turn left half-reviewed belongs to that turn.
 	clear(s.items)
+	s.promptTokens, s.outputTokens, s.steps = 0, 0, 0
 	return nil
 }
 
@@ -785,17 +821,57 @@ func payloadDigest(value string) string {
 	return hex.EncodeToString(h[:])
 }
 
+type codexTokenUsageCounts struct {
+	InputTokens           int `json:"inputTokens"`
+	CachedInputTokens     int `json:"cachedInputTokens"`
+	OutputTokens          int `json:"outputTokens"`
+	ReasoningOutputTokens int `json:"reasoningOutputTokens"`
+	InputTokensSnake      int `json:"input_tokens"`
+	CachedInputSnake      int `json:"cached_input_tokens"`
+	OutputTokensSnake     int `json:"output_tokens"`
+	ReasoningOutputSnake  int `json:"reasoning_output_tokens"`
+}
+
+func (u codexTokenUsageCounts) totals() (prompt, output int) {
+	in := u.InputTokens
+	if in == 0 {
+		in = u.InputTokensSnake
+	}
+	cached := u.CachedInputTokens
+	if cached == 0 {
+		cached = u.CachedInputSnake
+	}
+	out := u.OutputTokens
+	if out == 0 {
+		out = u.OutputTokensSnake
+	}
+	reasoning := u.ReasoningOutputTokens
+	if reasoning == 0 {
+		reasoning = u.ReasoningOutputSnake
+	}
+	return in + cached, out + reasoning
+}
+
 func (s *Codex) event(p packet) (Event, bool, error) {
 	var v struct {
-		ThreadID  string          `json:"threadId"`
-		TurnID    string          `json:"turnId"`
-		ItemID    string          `json:"itemId"`
-		RequestID json.RawMessage `json:"requestId"`
-		Item      json.RawMessage `json:"item"`
-		Delta     string          `json:"delta"`
-		Turn      struct {
-			ID     string `json:"id"`
-			Status string `json:"status"`
+		ThreadID   string          `json:"threadId"`
+		TurnID     string          `json:"turnId"`
+		ItemID     string          `json:"itemId"`
+		RequestID  json.RawMessage `json:"requestId"`
+		Item       json.RawMessage `json:"item"`
+		Delta      string          `json:"delta"`
+		TokenUsage *struct {
+			Total *codexTokenUsageCounts `json:"total"`
+			Last  *codexTokenUsageCounts `json:"last"`
+		} `json:"tokenUsage"`
+		Usage *codexTokenUsageCounts `json:"usage"`
+		Turn  struct {
+			ID       string                 `json:"id"`
+			Status   string                 `json:"status"`
+			Steps    int                    `json:"steps"`
+			NumTurns int                    `json:"numTurns"`
+			Turns    int                    `json:"num_turns"`
+			Usage    *codexTokenUsageCounts `json:"usage"`
 		} `json:"turn"`
 	}
 	if len(p.Params) > 0 && json.Unmarshal(p.Params, &v) != nil {
@@ -838,6 +914,27 @@ func (s *Codex) event(p packet) (Event, bool, error) {
 		return s.capture(p, v.ThreadID, v.TurnID, v.ItemID)
 	}
 	switch p.Method {
+	case "thread/tokenUsage/updated":
+		var u *codexTokenUsageCounts
+		if v.TokenUsage != nil {
+			if v.TokenUsage.Total != nil {
+				u = v.TokenUsage.Total
+			} else if v.TokenUsage.Last != nil {
+				u = v.TokenUsage.Last
+			}
+		} else if v.Usage != nil {
+			u = v.Usage
+		}
+		if u != nil {
+			pt, ot := u.totals()
+			if pt > s.promptTokens {
+				s.promptTokens = pt
+			}
+			if ot > s.outputTokens {
+				s.outputTokens = ot
+			}
+		}
+		return Event{}, false, nil
 	case "turn/started":
 		if v.Turn.ID != s.turnID {
 			return Event{}, false, errors.New("Codex started an unexpected turn")
@@ -849,10 +946,43 @@ func (s *Codex) event(p packet) (Event, bool, error) {
 		}
 		s.finished = true
 		s.ledger.last = v.Turn.Status
+		promptTokens, outputTokens := s.promptTokens, s.outputTokens
+		if u := v.Turn.Usage; u != nil {
+			pt, ot := u.totals()
+			if pt > promptTokens {
+				promptTokens = pt
+			}
+			if ot > outputTokens {
+				outputTokens = ot
+			}
+		} else if u := v.Usage; u != nil {
+			pt, ot := u.totals()
+			if pt > promptTokens {
+				promptTokens = pt
+			}
+			if ot > outputTokens {
+				outputTokens = ot
+			}
+		}
+		steps := v.Turn.Steps
+		if steps <= 0 {
+			steps = v.Turn.NumTurns
+		}
+		if steps <= 0 {
+			steps = v.Turn.Turns
+		}
+		if steps <= 0 {
+			steps = s.steps
+		}
 		// A callback still awaiting an answer can never be answered once the
 		// turn is over: each is withdrawn ahead of the status, as agy and Claude
 		// do, so the host resolves its decision row.
-		return leadWith(&s.deferred, append(s.withdrawPending(), Event{Status: v.Turn.Status})), true, nil
+		return leadWith(&s.deferred, append(s.withdrawPending(), Event{
+			Status:       v.Turn.Status,
+			PromptTokens: promptTokens,
+			OutputTokens: outputTokens,
+			Steps:        steps,
+		})), true, nil
 	case "item/started", "item/completed":
 		var item struct {
 			ID   string `json:"id"`
@@ -870,6 +1000,7 @@ func (s *Codex) event(p packet) (Event, bool, error) {
 		}
 		if p.Method == "item/completed" {
 			delete(s.items, item.ID)
+			s.steps++
 			// A completed agent message is the turn's text. It is not also a
 			// tool row, and neither is each outputDelta below.
 			if item.Type == "agentMessage" {

@@ -1758,3 +1758,390 @@ func TestLocalLlamaCPPTextFallbackToolsAndRepairWireSeparation(t *testing.T) {
 		t.Fatalf("repair step missing response_format: %v", mapKeys(captured[1]))
 	}
 }
+
+func TestConfigConstrainedToolsEnablesGrammarWithoutEnvVar(t *testing.T) {
+	t.Setenv(ConstrainedToolsEnvVar, "")
+
+	off := New(Config{SupportsTools: true, ConstrainedTools: false, AssumeModelServed: true}, nil)
+	off.cacheRuntime(RuntimeLlamaCPP, Dimensions{}, false)
+	off.dimMu.Lock()
+	off.dims = map[string]dimEntry{
+		"m": {dims: Dimensions{Source: SourceLlamaCPP, CapabilitiesKnown: true, SupportsCompletion: true, SupportsTools: true}, at: off.now()},
+	}
+	off.dimMu.Unlock()
+	if off.usesTextToolFallback(context.Background(), "m") {
+		t.Fatal("ConstrainedTools=false unexpectedly routed native-tool llama.cpp model to text fallback")
+	}
+	reqOff := llm.Request{Model: "m", Tools: sampleCodingTools()}
+	if reason := off.applyConstrainedTools(&reqOff, openaicompat.ToolModeTextFallback); reason != "" || reqOff.Grammar != "" {
+		t.Fatalf("ConstrainedTools=false unexpectedly applied grammar or skip: reason=%q grammarSet=%v", reason, reqOff.Grammar != "")
+	}
+
+	on := New(Config{SupportsTools: true, ConstrainedTools: true, AssumeModelServed: true}, nil)
+	on.cacheRuntime(RuntimeLlamaCPP, Dimensions{}, false)
+	on.dimMu.Lock()
+	on.dims = map[string]dimEntry{
+		"m": {dims: Dimensions{Source: SourceLlamaCPP, CapabilitiesKnown: true, SupportsCompletion: true, SupportsTools: true}, at: on.now()},
+	}
+	on.dimMu.Unlock()
+	if !on.usesTextToolFallback(context.Background(), "m") {
+		t.Fatal("ConstrainedTools=true did not route llama.cpp model to text fallback")
+	}
+	reqOn := llm.Request{Model: "m", Tools: sampleCodingTools()}
+	if reason := on.applyConstrainedTools(&reqOn, openaicompat.ToolModeTextFallback); reason != "" || reqOn.Grammar == "" {
+		t.Fatalf("ConstrainedTools=true failed to compile grammar: reason=%q grammarSet=%v", reason, reqOn.Grammar != "")
+	}
+}
+
+func TestLlamaCPPCompileFailureFallsBackToNativeToolsAndResponseFormat(t *testing.T) {
+	t.Setenv(ConstrainedToolsEnvVar, "1")
+
+	unsupportedTools := []llm.ToolSchema{
+		{
+			Name:        "complex_tool",
+			Description: "Uses unsupported $ref keyword",
+			InputSchema: json.RawMessage(`{"type":"object","properties":{"x":{"$ref":"#/$defs/foo"}}}`),
+		},
+	}
+	rf := &llm.ResponseFormat{
+		Type: "json_schema",
+		JSONSchema: &llm.JSONSchemaSpec{
+			Name:   "reply",
+			Strict: true,
+			Schema: json.RawMessage(`{"type":"object","properties":{"ok":{"type":"boolean"}}}`),
+		},
+	}
+
+	var captured map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[{"id":"test-model"}]}`))
+		case "/props":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"default_generation_settings":{"n_ctx":32768}}`))
+		case "/v1/chat/completions":
+			raw, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+			captured = nil
+			_ = json.Unmarshal(raw, &captured)
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"ok\\\":true}\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	t.Run("native-capable model falls back to ToolModeNative on compile failure", func(t *testing.T) {
+		a := New(Config{BaseURL: srv.URL + "/v1", SupportsTools: true}, nil)
+		resp := settle(t, a, llm.Request{
+			Model:          "test-model",
+			System:         "Be helpful.",
+			Messages:       []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "hello"}}}},
+			Tools:          unsupportedTools,
+			ResponseFormat: rf,
+		})
+		if _, ok := captured["grammar"]; ok {
+			t.Fatalf("compile failure request unexpectedly carried grammar: %v", mapKeys(captured))
+		}
+		if _, ok := captured["tools"]; !ok {
+			t.Fatalf("compile failure on native-capable llama.cpp omitted wire tools: %v", mapKeys(captured))
+		}
+		if _, ok := captured["response_format"]; !ok {
+			t.Fatalf("compile failure on native-capable llama.cpp omitted response_format: %v", mapKeys(captured))
+		}
+		if msgs, ok := captured["messages"].([]any); ok && len(msgs) > 0 {
+			if sys, ok := msgs[0].(map[string]any); ok && sys["role"] == "system" {
+				if content, _ := sys["content"].(string); strings.Contains(content, "<tool_call>") {
+					t.Fatalf("native fallback system prompt unexpectedly carried <tool_call> instructions: %q", content)
+				}
+			}
+		}
+		if resp.Decoding.ResponseFormatOmitted != "" {
+			t.Fatalf("ResponseFormatOmitted = %q, want empty in native mode", resp.Decoding.ResponseFormatOmitted)
+		}
+		if !strings.Contains(resp.Decoding.ConstrainedToolsSkipped, "could not be compiled") {
+			t.Fatalf("ConstrainedToolsSkipped = %q, want compile failure reason", resp.Decoding.ConstrainedToolsSkipped)
+		}
+	})
+
+	t.Run("TextToolFallbackOnly model stays in ToolModeTextFallback on compile failure", func(t *testing.T) {
+		a := New(Config{BaseURL: srv.URL + "/v1", SupportsTools: true, AssumeModelServed: true}, nil)
+		a.cacheRuntime(RuntimeLlamaCPP, Dimensions{}, false)
+		a.dimMu.Lock()
+		a.dims = map[string]dimEntry{
+			"test-model": {
+				dims: Dimensions{Source: SourceLlamaCPP, CapabilitiesKnown: true, SupportsCompletion: true, SupportsTools: false, ContextWindow: 32768},
+				at:   a.now(),
+			},
+		}
+		a.dimMu.Unlock()
+
+		resp := settle(t, a, llm.Request{
+			Model:          "test-model",
+			System:         "Be helpful.",
+			Messages:       []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "hello"}}}},
+			Tools:          unsupportedTools,
+			ResponseFormat: rf,
+		})
+		if _, ok := captured["grammar"]; ok {
+			t.Fatalf("compile failure request unexpectedly carried grammar: %v", mapKeys(captured))
+		}
+		if _, ok := captured["tools"]; ok {
+			t.Fatalf("TextToolFallbackOnly model unexpectedly sent wire tools: %v", mapKeys(captured))
+		}
+		if _, ok := captured["response_format"]; ok {
+			t.Fatalf("TextToolFallbackOnly model unexpectedly sent response_format: %v", mapKeys(captured))
+		}
+		if !strings.Contains(resp.Decoding.ResponseFormatOmitted, "response_format omitted") {
+			t.Fatalf("ResponseFormatOmitted = %q, want omission notice for TextToolFallbackOnly", resp.Decoding.ResponseFormatOmitted)
+		}
+		if !strings.Contains(resp.Decoding.ConstrainedToolsSkipped, "could not be compiled") {
+			t.Fatalf("ConstrainedToolsSkipped = %q, want compile failure reason", resp.Decoding.ConstrainedToolsSkipped)
+		}
+	})
+}
+
+func TestLlamaCPPGrammarRejectionRestoresNativeToolsAndLatches(t *testing.T) {
+	t.Setenv(ConstrainedToolsEnvVar, "1")
+	const model = "qwen-local"
+	rf := &llm.ResponseFormat{
+		Type: "json_schema",
+		JSONSchema: &llm.JSONSchemaSpec{
+			Name:   "reply",
+			Strict: true,
+			Schema: json.RawMessage(`{"type":"object","properties":{"summary":{"type":"string"}}}`),
+		},
+	}
+
+	for _, status := range []int{http.StatusBadRequest, http.StatusUnprocessableEntity} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var bodies []map[string]any
+			var chatCalls atomic.Int64
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v1/models":
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"data":[{"id":"` + model + `"}]}`))
+				case "/props":
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"default_generation_settings":{"n_ctx":32768}}`))
+				case "/v1/chat/completions":
+					n := chatCalls.Add(1)
+					raw, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+					var body map[string]any
+					_ = json.Unmarshal(raw, &body)
+					bodies = append(bodies, body)
+					if _, hasGrammar := body["grammar"]; hasGrammar {
+						http.Error(w, `{"error":"failed to parse grammar"}`, status)
+						return
+					}
+					w.Header().Set("Content-Type", "text/event-stream")
+					if n == 2 {
+						// Retry on step 1 returns a native tool call.
+						_, _ = w.Write([]byte(`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a.go\"}"}}]},"finish_reason":"tool_calls"}]}` + "\n\ndata: [DONE]\n\n"))
+						return
+					}
+					_, _ = w.Write([]byte(`data: {"choices":[{"delta":{"content":"{\"summary\":\"done\"}"},"finish_reason":"stop"}]}` + "\n\ndata: [DONE]\n\n"))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+
+			a := New(Config{BaseURL: srv.URL + "/v1", SupportsTools: true}, nil)
+			tools := sampleCodingTools()
+			history := []llm.Message{
+				{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "read a.go"}}},
+			}
+
+			// Step 1: initial attempt carries grammar and is rejected; retry restores native wire tools + response_format.
+			resp1 := settle(t, a, llm.Request{
+				Model:          model,
+				System:         "Be helpful.",
+				Messages:       history,
+				Tools:          tools,
+				ResponseFormat: rf,
+			})
+			if len(bodies) != 2 {
+				t.Fatalf("step 1 sent %d requests, want 2 (initial + retry)", len(bodies))
+			}
+			if _, ok := bodies[0]["grammar"]; !ok {
+				t.Fatalf("step 1 initial request missing grammar: %v", mapKeys(bodies[0]))
+			}
+			if _, ok := bodies[1]["grammar"]; ok {
+				t.Fatalf("step 1 retry unexpectedly carried grammar: %v", mapKeys(bodies[1]))
+			}
+			if _, ok := bodies[1]["tools"]; !ok {
+				t.Fatalf("step 1 retry did not restore wire tools: %v", mapKeys(bodies[1]))
+			}
+			if _, ok := bodies[1]["response_format"]; !ok {
+				t.Fatalf("step 1 retry did not restore response_format: %v", mapKeys(bodies[1]))
+			}
+			if resp1.Decoding.ResponseFormatOmitted != "" {
+				t.Fatalf("step 1 ResponseFormatOmitted = %q, want empty", resp1.Decoding.ResponseFormatOmitted)
+			}
+			if !strings.Contains(resp1.Decoding.ConstrainedToolsSkipped, "grammar") {
+				t.Fatalf("step 1 ConstrainedToolsSkipped = %q, want grammar rejection notice", resp1.Decoding.ConstrainedToolsSkipped)
+			}
+			if a.RequiresTextOnlyToolHistory(context.Background(), model) {
+				t.Fatal("RequiresTextOnlyToolHistory() = true after grammar rejection was latched on native-capable model")
+			}
+
+			calls := resp1.Message.ToolCalls()
+			if len(calls) != 1 || calls[0].Name != "read_file" {
+				t.Fatalf("step 1 calls = %+v, want 1 read_file call", calls)
+			}
+
+			// Step 2: rejection is latched; PrepareHistoryFor preserves native tool blocks,
+			// no grammar is sent, no extra 400/422 round-trip occurs, and the latched skip is reported once.
+			history = append(history,
+				resp1.Message,
+				llm.Message{
+					Role: llm.RoleUser,
+					Content: []llm.ContentBlock{
+						llm.ToolResultBlock{
+							ToolCallID: calls[0].ID,
+							Content:    []llm.ContentBlock{llm.TextBlock{Text: "package main\n"}},
+						},
+					},
+				},
+			)
+			prepared2, _ := llm.PrepareHistoryFor(history, a, model)
+			resp2 := settle(t, a, llm.Request{
+				Model:          model,
+				System:         "Be helpful.",
+				Messages:       prepared2,
+				Tools:          tools,
+				ResponseFormat: rf,
+			})
+			if len(bodies) != 3 {
+				t.Fatalf("step 2 sent %d total requests, want 3 (no retry)", len(bodies))
+			}
+			if _, ok := bodies[2]["grammar"]; ok {
+				t.Fatalf("step 2 unexpectedly sent grammar after rejection latch: %v", mapKeys(bodies[2]))
+			}
+			if _, ok := bodies[2]["tools"]; !ok {
+				t.Fatalf("step 2 missing native wire tools: %v", mapKeys(bodies[2]))
+			}
+			if _, ok := bodies[2]["response_format"]; !ok {
+				t.Fatalf("step 2 missing response_format: %v", mapKeys(bodies[2]))
+			}
+			msgs2, _ := bodies[2]["messages"].([]any)
+			var sawToolRole bool
+			for _, m := range msgs2 {
+				if mm, ok := m.(map[string]any); ok && mm["role"] == "tool" {
+					sawToolRole = true
+				}
+			}
+			if !sawToolRole {
+				t.Fatalf("step 2 did not preserve native tool role in history after rejection latch: %+v", msgs2)
+			}
+			if !strings.Contains(resp2.Decoding.ConstrainedToolsSkipped, "server rejected grammar") {
+				t.Fatalf("step 2 ConstrainedToolsSkipped = %q, want latched rejection notice", resp2.Decoding.ConstrainedToolsSkipped)
+			}
+
+			// Step 3: latched skip notice is not repeated.
+			resp3 := settle(t, a, llm.Request{
+				Model:          model,
+				System:         "Be helpful.",
+				Messages:       prepared2,
+				Tools:          tools,
+				ResponseFormat: rf,
+			})
+			if len(bodies) != 4 {
+				t.Fatalf("step 3 sent %d total requests, want 4", len(bodies))
+			}
+			if _, ok := bodies[3]["grammar"]; ok {
+				t.Fatalf("step 3 unexpectedly sent grammar: %v", mapKeys(bodies[3]))
+			}
+			if resp3.Decoding.ConstrainedToolsSkipped != "" {
+				t.Fatalf("step 3 repeated once-per-adapter latched skip notice: %q", resp3.Decoding.ConstrainedToolsSkipped)
+			}
+		})
+	}
+}
+
+func TestLlamaCPPTextToolFallbackOnlyStaysInFallbackAndLatchesRejection(t *testing.T) {
+	t.Setenv(ConstrainedToolsEnvVar, "1")
+	const model = "completion-only-llama"
+	rf := &llm.ResponseFormat{
+		Type: "json_schema",
+		JSONSchema: &llm.JSONSchemaSpec{
+			Name:   "reply",
+			Strict: true,
+			Schema: json.RawMessage(`{"type":"object"}`),
+		},
+	}
+
+	var bodies []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		raw, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+		var body map[string]any
+		_ = json.Unmarshal(raw, &body)
+		bodies = append(bodies, body)
+		if _, hasGrammar := body["grammar"]; hasGrammar {
+			http.Error(w, `{"error":"grammar not supported"}`, http.StatusUnprocessableEntity)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))
+	}))
+	defer srv.Close()
+
+	a := New(Config{BaseURL: srv.URL + "/v1", SupportsTools: true, AssumeModelServed: true}, nil)
+	a.cacheRuntime(RuntimeLlamaCPP, Dimensions{}, false)
+	a.dimMu.Lock()
+	a.dims = map[string]dimEntry{
+		model: {
+			dims: Dimensions{Source: SourceLlamaCPP, CapabilitiesKnown: true, SupportsCompletion: true, SupportsTools: false, ContextWindow: 32768},
+			at:   a.now(),
+		},
+	}
+	a.dimMu.Unlock()
+
+	req := llm.Request{
+		Model:          model,
+		Messages:       []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "hi"}}}},
+		Tools:          sampleCodingTools(),
+		ResponseFormat: rf,
+	}
+
+	// Step 1: initial attempt carries grammar -> 422 -> retry stays in text-fallback mode (no tools, no response_format).
+	resp1 := settle(t, a, req)
+	if len(bodies) != 2 {
+		t.Fatalf("step 1 sent %d requests, want 2", len(bodies))
+	}
+	if _, ok := bodies[1]["grammar"]; ok {
+		t.Fatalf("step 1 retry carried grammar: %v", mapKeys(bodies[1]))
+	}
+	if _, ok := bodies[1]["tools"]; ok {
+		t.Fatalf("TextToolFallbackOnly retry unexpectedly sent wire tools: %v", mapKeys(bodies[1]))
+	}
+	if _, ok := bodies[1]["response_format"]; ok {
+		t.Fatalf("TextToolFallbackOnly retry unexpectedly sent response_format: %v", mapKeys(bodies[1]))
+	}
+	if !strings.Contains(resp1.Decoding.ResponseFormatOmitted, "response_format omitted") {
+		t.Fatalf("step 1 ResponseFormatOmitted = %q, want omission notice", resp1.Decoding.ResponseFormatOmitted)
+	}
+	if !a.RequiresTextOnlyToolHistory(context.Background(), model) {
+		t.Fatal("RequiresTextOnlyToolHistory() = false for TextToolFallbackOnly model after grammar rejection")
+	}
+
+	// Step 2: rejection is latched so no 422 round-trip occurs, while staying in text-fallback mode.
+	_ = settle(t, a, req)
+	if len(bodies) != 3 {
+		t.Fatalf("step 2 sent %d total requests, want 3 (latched rejection should avoid retry)", len(bodies))
+	}
+	if _, ok := bodies[2]["grammar"]; ok {
+		t.Fatalf("step 2 sent grammar after rejection latch: %v", mapKeys(bodies[2]))
+	}
+	if _, ok := bodies[2]["tools"]; ok {
+		t.Fatalf("step 2 unexpectedly sent wire tools for TextToolFallbackOnly model: %v", mapKeys(bodies[2]))
+	}
+}

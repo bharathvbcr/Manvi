@@ -41,8 +41,6 @@ Flags:
   --coverage PATH            Coverage profile for dcverify diff coverage (default: $MANVI_COVERAGE)
   --affected-tests           Opt in to running DevMap-selected affected tests inside OS containment
   --required-check NAME=CMD  Opt in to running a required verification check inside OS containment (repeatable)
-  --no-devmap                Disable DevMap impact analysis, context enrichment, and reviewer DevMap tools (ablation)
-  --no-devcouncil            Disable DevCouncil deterministic PR gate (prgate/dcverify) in this review (ablation)
   --rubric PATH              Trusted review rubric file outside the checkout
   --rubric-sha256 HEX        Expected SHA-256 of the rubric file
   --max-spend-usd FLOAT      Spend ceiling in USD (default: 2.0)
@@ -53,6 +51,8 @@ Flags:
                              class: aws_bedrock or anthropic_api. It must be the class
                              the configured provider uses; a loopback provider needs
                              no consent (default: $MANVI_PR_REVIEW_ALLOW_EGRESS)
+  --no-devmap                Disable DevMap blast, context, and tools (ablation mode)
+  --no-devcouncil            Disable DevCouncil pr-gate, dcverify, and dcgrep (ablation mode)
   --json                     Emit serve.PRReviewResult as JSON on stdout
   -h, --help                 Show this help
 
@@ -201,8 +201,6 @@ func reviewCommandWithModule(ctx context.Context, out, notes io.Writer, reg *fla
 		coveragePath   string
 		affectedTests  bool
 		requiredChecks reviewCheckList
-		noDevMap       bool
-		noDevCouncil   bool
 		rubricPath     string
 		rubricSHA      string
 		maxSpendUSD    float64
@@ -210,6 +208,8 @@ func reviewCommandWithModule(ctx context.Context, out, notes io.Writer, reg *fla
 		ledgerPath     string
 		timeout        time.Duration
 		allowEgress    string
+		noDevMap       bool
+		noDevCouncil   bool
 		asJSON         bool
 		showHelp       bool
 	)
@@ -226,8 +226,6 @@ func reviewCommandWithModule(ctx context.Context, out, notes io.Writer, reg *fla
 	fs.StringVar(&coveragePath, "coverage", "", "coverage profile path")
 	fs.BoolVar(&affectedTests, "affected-tests", false, "opt in to running DevMap-selected affected tests inside OS containment")
 	fs.Var(&requiredChecks, "required-check", "opt in to running a required check in NAME=COMMAND format inside OS containment")
-	fs.BoolVar(&noDevMap, "no-devmap", false, "disable DevMap impact analysis, context enrichment, and reviewer DevMap tools")
-	fs.BoolVar(&noDevCouncil, "no-devcouncil", false, "disable DevCouncil deterministic PR gate (prgate/dcverify)")
 	fs.StringVar(&rubricPath, "rubric", "", "trusted rubric file path")
 	fs.StringVar(&rubricSHA, "rubric-sha256", "", "expected rubric SHA-256")
 	fs.Float64Var(&maxSpendUSD, "max-spend-usd", 2.0, "max spend in USD")
@@ -235,6 +233,8 @@ func reviewCommandWithModule(ctx context.Context, out, notes io.Writer, reg *fla
 	fs.StringVar(&ledgerPath, "ledger", "", "budget ledger path")
 	fs.DurationVar(&timeout, "timeout", 10*time.Minute, "review timeout")
 	fs.StringVar(&allowEgress, "allow-egress", "", "consent to send the redacted review to this endpoint class (aws_bedrock or anthropic_api)")
+	fs.BoolVar(&noDevMap, "no-devmap", false, "disable DevMap blast, context, and tools (ablation mode)")
+	fs.BoolVar(&noDevCouncil, "no-devcouncil", false, "disable DevCouncil pr-gate, dcverify, and dcgrep (ablation mode)")
 	fs.BoolVar(&asJSON, "json", false, "emit PRReviewResult as JSON")
 	fs.BoolVar(&showHelp, "help", false, "show help")
 	fs.BoolVar(&showHelp, "h", false, "show help")

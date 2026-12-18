@@ -8,6 +8,7 @@ still refused.
 """
 import ipaddress
 import json
+import math
 import os
 import platform
 import re
@@ -35,6 +36,8 @@ WELL_KNOWN_LOCAL_ENDPOINTS = (
 # (~39 GiB weights) leaves HBM headroom; three would not.
 SHARE_GPU_MAX_PEERS = 1
 STARVE_ABORT_DEFAULT = 3
+UNVERSIONED_SERVER_VERSION = "unversioned"
+VERSION_PROBE_TIMEOUT_S = 5.0
 
 # --- who serves a model ------------------------------------------------------
 #
@@ -162,12 +165,11 @@ def serving_env(host=None, model=None, local_runtime=None, local_base_url=None):
     if env["gpu"] is None and (env["platform"] or "").startswith("Darwin"):
         env["gpu"] = f"apple-metal/{platform.machine()}"
     if local_runtime in (None, "", "auto", "ollama"):
-        ollama_root = _native_root(local_base_url or host or HOST)
-        try:
-            with urllib.request.urlopen(ollama_root + "/api/version", timeout=5) as r:
-                env["ollama_version"] = json.loads(r.read()).get("version") or None
-        except Exception:
-            pass
+        env["ollama_version"] = probe_local_server_version(
+            local_base_url or host or HOST,
+            runtime="ollama",
+            timeout=VERSION_PROBE_TIMEOUT_S,
+        )
     env["client_node"] = env["node"]
     return env
 
@@ -316,7 +318,10 @@ def protocol_block(max_steps, max_wall, share_gpu, num_ctx, num_predict,
                    temperature, think, env=None, model=None, top_p=None,
                    reasoning_effort=None, concurrency=None,
                    local_runtime=None, local_base_url=None,
-                   strict_tool_decoding=False):
+                   local_server_version=None,
+                   strict_tool_decoding=False,
+                   provider_credentials_forwarded=False,
+                   validate=True):
     """The protocol stamp for one episode: intent plus the machine serving it.
 
     share_gpu is the value in force for THIS episode, not the flag as typed:
@@ -330,28 +335,42 @@ def protocol_block(max_steps, max_wall, share_gpu, num_ctx, num_predict,
     and a stamp written before this key existed also reads None, so adding
     them does not make two older cells look like they disagree.
     """
+    env_supplied = env is not None
     env = (serving_env(model=model, local_runtime=local_runtime,
                        local_base_url=local_base_url)
            if env is None else env)
-    block = {"max_steps": int(max_steps), "max_wall": int(max_wall),
-             "share_gpu": bool(share_gpu), "num_ctx": int(num_ctx),
-             "num_predict": int(num_predict), "temperature": float(temperature),
-             "think": bool(think),
-             "top_p": None if top_p is None else float(top_p),
-             "reasoning_effort": reasoning_effort,
-             # How many cells were deliberately in flight on this box. A
-             # contended GPU moves wall time, --max-wall scores a fail, and a
-             # cell run four-up is therefore not the same experiment as one run
-             # alone even when every other setting matches. share_gpu already
-             # records the two-models case; this records the N-episodes-one-
-             # model case, which is the shape that actually saves rent.
-             "concurrency": None if concurrency is None else int(concurrency),
-             "local_runtime": local_runtime,
-             "local_base_url": local_base_url,
-             "local_base_url_class": base_url_class(local_base_url),
-             "strict_tool_decoding": bool(strict_tool_decoding)}
-    block.update({f"env_{k}": v for k, v in (env or {}).items()})
-    return block
+    is_api = bool(api_provider(model) if model else (env or {}).get("api_provider"))
+    if local_server_version is None and not is_api:
+        rt_norm = str(local_runtime or "").strip().lower()
+        if rt_norm == "vllm" and local_base_url and not env_supplied:
+            local_server_version = probe_local_server_version(
+                local_base_url, runtime="vllm", timeout=VERSION_PROBE_TIMEOUT_S)
+        elif rt_norm in ("", "auto", "ollama"):
+            local_server_version = (env or {}).get("ollama_version")
+    fields = {"max_steps": int(max_steps), "max_wall": int(max_wall),
+              "share_gpu": bool(share_gpu), "num_ctx": int(num_ctx),
+              "num_predict": int(num_predict), "temperature": float(temperature),
+              "think": bool(think),
+              "top_p": None if top_p is None else float(top_p),
+              "reasoning_effort": reasoning_effort,
+              # How many cells were deliberately in flight on this box. A
+              # contended GPU moves wall time, --max-wall scores a fail, and a
+              # cell run four-up is therefore not the same experiment as one run
+              # alone even when every other setting matches. share_gpu already
+              # records the two-models case; this records the N-episodes-one-
+              # model case, which is the shape that actually saves rent.
+              "concurrency": None if concurrency is None else int(concurrency),
+              "local_runtime": local_runtime,
+              "local_base_url": local_base_url,
+              "local_base_url_class": base_url_class(local_base_url),
+              "local_server_version": local_server_version,
+              "strict_tool_decoding": bool(strict_tool_decoding),
+              # The Python runner drives the model in-process and hands no
+              # child CLI a provider credential.
+              "provider_credentials_forwarded": bool(provider_credentials_forwarded),
+              "forwarded_env_names": None}
+    fields.update({f"env_{k}": v for k, v in (env or {}).items()})
+    return build_protocol_stamp(fields, validate=validate)
 
 
 def protocol_of(ep):
@@ -373,7 +392,16 @@ def protocol_of(ep):
 # agreed. Two definitions of "protocol", disagreeing. Measured on a real cell:
 # 159 episodes from one host and 1 from another published protocol_variants over
 # two groups for no reason but the hostname.
-PROVENANCE_KEYS = ("env_client_node",)
+from .pool import (BOOL_PROTOCOL_KEYS,
+                   PROTOCOL_KEYS as _PROTOCOL_KEYS,
+                   PROVENANCE_KEYS,
+                   _is_non_ollama_local,
+                   _is_versioned_stamp,
+                   build_protocol_stamp,
+                   validate_protocol_stamp)
+
+_PROTOCOL_KEY_SET = frozenset(_PROTOCOL_KEYS)
+_IGNORED_DIFF_KEYS = frozenset(PROVENANCE_KEYS) | frozenset(("protocol_schema_version",))
 
 
 def protocol_identity(stamp):
@@ -391,8 +419,9 @@ def protocol_identity(stamp):
     if not isinstance(stamp, dict):
         return None
     out = {k: v for k, v in stamp.items() if k not in PROVENANCE_KEYS}
-    if "strict_tool_decoding" in out:
-        out["strict_tool_decoding"] = bool(out["strict_tool_decoding"])
+    for k in BOOL_PROTOCOL_KEYS:
+        if k in out and (not _is_versioned_stamp(stamp) or isinstance(out[k], bool)):
+            out[k] = bool(out[k])
     return out
 
 
@@ -401,15 +430,32 @@ def protocol_diff(a, b):
 
     An absent stamp disagrees on everything. An unrecorded setting is not
     evidence of a matching one. Provenance keys are excluded: see
-    PROVENANCE_KEYS.
+    PROVENANCE_KEYS. Versioned stamps (carrying ``protocol_schema_version``)
+    fail closed if any required key in ``PROTOCOL_KEYS`` is omitted.
     """
     if not isinstance(a, dict) or not isinstance(b, dict):
         return ["<unrecorded>"]
-    keys = (set(a) | set(b)) - set(PROVENANCE_KEYS)
+    a_ver = _is_versioned_stamp(a)
+    b_ver = _is_versioned_stamp(b)
+    keys = (set(a) | set(b)) - _IGNORED_DIFF_KEYS
+    if a_ver or b_ver:
+        keys |= _PROTOCOL_KEY_SET
     diff = []
     for k in sorted(keys):
-        if k == "strict_tool_decoding":
-            if bool(a.get(k)) != bool(b.get(k)):
+        if k in _PROTOCOL_KEY_SET and ((a_ver and k not in a) or (b_ver and k not in b)):
+            diff.append(k)
+            continue
+        if k in BOOL_PROTOCOL_KEYS:
+            va, vb = a.get(k), b.get(k)
+            if (a_ver and not isinstance(va, bool)) or (b_ver and not isinstance(vb, bool)):
+                diff.append(k)
+            elif bool(va) != bool(vb):
+                diff.append(k)
+        elif k == "local_server_version":
+            va, vb = a.get(k), b.get(k)
+            if va != vb:
+                diff.append(k)
+            elif va is None and (_is_non_ollama_local(a) or _is_non_ollama_local(b)):
                 diff.append(k)
         elif a.get(k) != b.get(k):
             diff.append(k)
@@ -614,6 +660,17 @@ def _refuse_uncovered(outdir, rows):
                         f"refusing to rebuild the summary without them.")
 
 
+def _sum_metric(rows, field):
+    """Sum numeric `field` across rows, or return None if any row omits it or stores None."""
+    total = 0
+    for r in rows:
+        val = r.get(field)
+        if val is None:
+            return None
+        total += val
+    return total
+
+
 def build_summary(outdir, model, config, protocol=None, outcomes=None):
     """summary.json for a cell, derived from the episodes in it.
 
@@ -637,12 +694,20 @@ def build_summary(outdir, model, config, protocol=None, outcomes=None):
     proto, proto_variants = _merge_protocols(cell)
     if not cell:
         proto = protocol
+    if proto is not None:
+        validate_protocol_stamp(proto, require_versioned=False)
+    for pv in proto_variants:
+        if pv.get("protocol") is not None:
+            validate_protocol_stamp(pv["protocol"], require_versioned=False)
     n = len(rows)
     passed = sum(1 for r in rows if r.get("passed"))
     reps = sorted({int(r.get("rep") or 0) for r in rows})
-    prompt_tokens = sum(r.get("prompt_tokens", 0) or 0 for r in rows)
-    tool_calls = sum(r.get("tool_calls", 0) or 0 for r in rows)
-    tool_errors = sum(r.get("tool_errors", 0) or 0 for r in rows)
+    raw_wall_s = _sum_metric(rows, "wall_s")
+    wall_s = round(raw_wall_s, 1) if raw_wall_s is not None else None
+    prompt_tokens = _sum_metric(rows, "prompt_tokens")
+    output_tokens = _sum_metric(rows, "output_tokens")
+    tool_calls = _sum_metric(rows, "tool_calls")
+    tool_errors = _sum_metric(rows, "tool_errors")
     infra_errors = sum(r.get("infra_errors", 0) or 0 for r in rows)
     tc_tel = aggregate_tool_call_telemetry(rows)
     tc_rates = tool_call_rates(tool_calls, tc_tel)
@@ -652,14 +717,18 @@ def build_summary(outdir, model, config, protocol=None, outcomes=None):
         "n": n,
         "passed": passed,
         "pass_rate": round(100.0 * passed / n, 1) if n else 0.0,
-        "wall_s": round(sum(r.get("wall_s", 0) or 0 for r in rows), 1),
+        "wall_s": wall_s,
         "prompt_tokens": prompt_tokens,
-        "output_tokens": sum(r.get("output_tokens", 0) or 0 for r in rows),
+        "output_tokens": output_tokens,
         "tool_calls": tool_calls,
         "tool_errors": tool_errors,
         "infra_errors": infra_errors,
-        "tool_error_rate_per_episode": (tool_errors / n) if n else None,
-        "tool_error_rate_per_call": (tool_errors / tool_calls) if tool_calls else None,
+        "tool_error_rate_per_episode": (
+            (tool_errors / n) if (n and tool_errors is not None) else None
+        ),
+        "tool_error_rate_per_call": (
+            (tool_errors / tool_calls) if (tool_errors is not None and tool_calls) else None
+        ),
         "tool_call_telemetry": tc_tel,
         "malformed_rate_per_call": tc_rates["malformed_rate_per_call"],
         "fallback_rate_per_call": tc_rates["fallback_rate_per_call"],
@@ -688,6 +757,8 @@ def build_summary(outdir, model, config, protocol=None, outcomes=None):
 
 def write_episode(outdir, task, rep, payload):
     """Write one episode atomically. Returns its path."""
+    if isinstance(payload, dict) and payload.get("protocol") is not None:
+        validate_protocol_stamp(payload["protocol"], require_versioned=False)
     path = os.path.join(outdir, episode_name(task, rep))
     write_json_atomic(path, payload)
     return path
@@ -695,6 +766,8 @@ def write_episode(outdir, task, rep, payload):
 
 def write_summary(outdir, model, config, protocol=None, outcomes=None):
     """Re-derive summary.json from the cell and write it atomically."""
+    if protocol is not None:
+        validate_protocol_stamp(protocol, require_versioned=False)
     summary = build_summary(outdir, model, config, protocol, outcomes)
     write_json_atomic(os.path.join(outdir, "summary.json"), summary)
     return summary
@@ -811,13 +884,32 @@ def resume_conflicts(outdir, task_names, reps, protocol, force=False):
     return conflicts, unattributed
 
 
+def _strict_int(val):
+    """Return int(val) for non-null finite numeric values (excluding bool), else None."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float) and math.isfinite(val):
+        return int(val)
+    return None
+
+
 def _died_on_first_turn(row):
-    """Episode produced nothing and never got past its first turn."""
+    """Episode produced measured zero output and never got past its first turn.
+
+    Requires non-null measured telemetry (`output_tokens` and `steps` present
+    and numeric). Unrecorded (`None`/missing) telemetry is never coerced to 0.
+    """
     if not isinstance(row, dict):
         return False
-    if int(row.get("output_tokens") or 0) > 0:
+    out_tok = _strict_int(row.get("output_tokens"))
+    steps = _strict_int(row.get("steps"))
+    if out_tok is None or steps is None:
         return False
-    if int(row.get("steps") or 0) > 1:
+    if out_tok > 0:
+        return False
+    if steps > 1:
         return False
     return True
 
@@ -825,9 +917,11 @@ def _died_on_first_turn(row):
 def is_starved_episode(row):
     """True when the GPU never served the model: a first-turn TIMEOUT.
 
-    The Qwen+Ornith share-gpu failure mode is: first /api/chat times out,
-    steps=1, output_tokens=0, stop_reason error:ModelError. That is not a
-    harness ablation. Treating it as a real fail contaminates the cell.
+    Honors an explicit `starved_serving` boolean emitted by the runner first
+    (without parsing free-text error strings). When `starved_serving` is absent
+    (historical episode archives), falls back to a strict non-null measured-zero
+    first-turn timeout check so unrecorded `null` telemetry from external
+    harnesses is never dropped.
 
     Deliberately NARROW. This predicate alone decides what leaves a reported
     denominator (mh.stats.usable_rows), so it must catch only the case where
@@ -841,6 +935,11 @@ def is_starved_episode(row):
     should_rerun_episode: this predicate plus account refusals, and nothing
     else, because re-drawing a scored failure biases the cell upward.
     """
+    if not isinstance(row, dict):
+        return False
+    explicit = row.get("starved_serving")
+    if isinstance(explicit, bool):
+        return explicit
     if not _died_on_first_turn(row):
         return False
     stop = str(row.get("stop_reason") or "")
@@ -961,12 +1060,70 @@ def _openai_models_url(url):
 def _http_get_json(url, timeout=5):
     """GET JSON from url, or return None on any network/HTTP/parse error."""
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as r:
+        with urllib.request.urlopen(url, timeout=min(float(timeout), VERSION_PROBE_TIMEOUT_S)) as r:
             raw = r.read(256 * 1024)
         data = json.loads(raw)
         return data if isinstance(data, dict) else None
     except Exception:
         return None
+
+
+def probe_local_server_version(base_url, runtime=None, timeout=VERSION_PROBE_TIMEOUT_S):
+    """Probe a local server's version endpoint (bounded in size and <= 5s).
+
+    Probes Ollama `/api/version` and vLLM `/version`. Returns the stripped
+    version string or None when unavailable.
+    """
+    if not base_url or not str(base_url).strip():
+        return None
+    root = _native_root(base_url)
+    rt = str(runtime or "").strip().lower()
+    if rt == "ollama":
+        path = "/api/version"
+    elif rt == "vllm":
+        path = "/version"
+    else:
+        return None
+    data = _http_get_json(root + path, timeout=min(float(timeout), VERSION_PROBE_TIMEOUT_S))
+    if not data:
+        return None
+    ver = str(data.get("version") or "").strip()
+    return ver or None
+
+
+def require_local_server_version(runtime, base_url, probed_version=None,
+                                 override_version=None, allow_unversioned=False):
+    """Fail-closed version attestation for local server runs.
+
+    Returns the attested version string (or 'unversioned' under explicit opt-out),
+    or raises RuntimeError naming both --local-server-version and
+    --allow-unversioned-server.
+    """
+    flag_ver = str(override_version or "").strip()
+    probed = str(probed_version or "").strip()
+    if flag_ver and allow_unversioned:
+        raise RuntimeError(
+            f"cannot specify both --local-server-version ({flag_ver!r}) and "
+            f"--allow-unversioned-server")
+    if flag_ver:
+        # The flag is for a server that reports no version. A different value
+        # where the server does report one would overwrite a measured version
+        # with a typed one, which is what attestation exists to stop.
+        if probed and probed != flag_ver:
+            raise RuntimeError(
+                f"--local-server-version {flag_ver!r} contradicts the version the "
+                f"{runtime or 'local'} server at {base_url} reports ({probed!r}); "
+                f"drop the flag to record the reported version")
+        return flag_ver
+    if probed:
+        return probed
+    if allow_unversioned:
+        return UNVERSIONED_SERVER_VERSION
+    rt_label = str(runtime or "").strip() or "local"
+    raise RuntimeError(
+        f"refusing to start {rt_label} run at {base_url}: server did not report "
+        f"a server version; pass --local-server-version <ver> to record it or "
+        f"--allow-unversioned-server to opt out (stamps {UNVERSIONED_SERVER_VERSION!r})")
 
 
 def _lm_studio_loaded_models(payload):
@@ -1012,13 +1169,14 @@ def _probe_local_endpoint(base_url, timeout=2.0):
                 is_vllm = True
 
     if is_vllm:
-        return {"runtime": "vllm", "base_url": base_url, "version": None,
+        vllm_ver = probe_local_server_version(base_url, runtime="vllm", timeout=timeout)
+        return {"runtime": "vllm", "base_url": base_url, "version": vllm_ver,
                 "models": models}
 
     ver = _http_get_json(root + "/api/version", timeout=timeout)
     if ver is not None and ver.get("version"):
         return {"runtime": "ollama", "base_url": root,
-                "version": str(ver["version"]), "models": models}
+                "version": str(ver["version"]).strip(), "models": models}
 
     lms = _http_get_json(root + "/api/v1/models", timeout=timeout)
     if lms is not None:
@@ -1050,7 +1208,8 @@ def resolve_local_endpoint(base_url=None, runtime="auto", model=None,
     if base_url and str(base_url).strip():
         clean_url = str(base_url).strip()
         if rt != "auto":
-            return rt, clean_url, None
+            ver = probe_local_server_version(clean_url, runtime=rt, timeout=timeout)
+            return rt, clean_url, ver
         probed = _probe_local_endpoint(clean_url, timeout=timeout)
         if probed is not None:
             return probed["runtime"], clean_url, probed["version"]
@@ -1071,7 +1230,9 @@ def resolve_local_endpoint(base_url=None, runtime="auto", model=None,
                 raise RuntimeError(
                     f"multiple {rt} servers are running; refusing to guess "
                     f"-- pass one of: {urls}")
-        return rt, DEFAULT_LOCAL_BASE_URLS[rt], None
+        default_url = DEFAULT_LOCAL_BASE_URLS[rt]
+        ver = probe_local_server_version(default_url, runtime=rt, timeout=timeout)
+        return rt, default_url, ver
 
     candidates = (list(endpoints) if endpoints is not None
                   else [u for _, u in WELL_KNOWN_LOCAL_ENDPOINTS])
@@ -1354,6 +1515,13 @@ def ensure_sole_tenant(model, host=HOST, evict=True, share_gpu=False,
             raise RuntimeError(
                 f"{rt} at {target} does not serve loaded model {model!r} "
                 f"(available: {avail})")
+        if rt == "lm-studio":
+            still = blocking_residents(model, served, share_gpu=share_gpu)
+            if still:
+                raise RuntimeError(
+                    f"refusing to start local model {model!r}: another local "
+                    f"model is already resident ({', '.join(still)}); unload "
+                    f"it or pass --share-gpu")
         return []
     ollama_host = _native_root(target)
     if share_gpu:

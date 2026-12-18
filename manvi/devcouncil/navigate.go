@@ -52,12 +52,13 @@ func (r *Registry) navigationTools() []tools.Tool {
 			Batchable: true,
 		},
 		{
-			ReadOnly:  true,
-			Extended:  true,
-			Group:     tools.GroupNavLegacy,
-			Schema:    schema("devcouncil_graph_context", "Legacy: prefer "+canonicalCodeTool+" (kind=explore or impact). For a set of files, what they depend on and what depends on them. Use before editing to see the blast radius.", `{"type":"object","properties":{"files":{"type":"array","items":{"type":"string"},"description":"repo-relative paths"}},"required":["files"],"additionalProperties":false}`),
-			Handler:   r.graphContext,
-			Batchable: true,
+			ReadOnly:   true,
+			Extended:   true,
+			Group:      tools.GroupNavLegacy,
+			Schema:     schema("devcouncil_graph_context", "Legacy: prefer "+canonicalCodeTool+" (kind=explore or impact). For a set of files, what they depend on and what depends on them. Use before editing to see the blast radius.", `{"type":"object","properties":{"files":{"type":"array","items":{"type":"string"},"description":"repo-relative paths"}},"required":["files"],"additionalProperties":false}`),
+			Handler:    r.graphContext,
+			Batchable:  true,
+			PathAccess: r.graphContextPathAccess,
 		},
 	}
 }
