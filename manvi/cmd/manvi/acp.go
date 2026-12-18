@@ -69,9 +69,9 @@ func parseACPArgs(args []string) (acpOptions, bool, error) {
 	if fs.NArg() > 0 {
 		return acpOptions{}, false, fmt.Errorf("manvi acp: unexpected arguments %q\n\n%s", strings.Join(fs.Args(), " "), acpUsage)
 	}
-	chosenMode := strings.TrimSpace(*mode)
-	if chosenMode == "" {
-		chosenMode = strings.TrimSpace(*permMode)
+	chosenMode, err := resolvePermissionModeFlags(*permMode, *mode)
+	if err != nil {
+		return acpOptions{}, false, fmt.Errorf("manvi acp: %w\n\n%s", err, acpUsage)
 	}
 	return acpOptions{
 		stdio: *stdio,
@@ -91,6 +91,9 @@ func acpCommand(in io.Reader, out, notes io.Writer, reg *flags.Registry, args []
 	}
 	if !opts.stdio {
 		return errors.New("manvi acp: only --stdio transport is supported")
+	}
+	if err := applyPermissionMode(reg, opts.mode); err != nil {
+		return fmt.Errorf("manvi acp: %w", err)
 	}
 	srv := newACPServer(in, out, notes, reg, opts)
 	return srv.Serve(context.Background()) //nolint:gocritic // CLI entry point originates the ACP server root context
@@ -207,6 +210,7 @@ type acpSession struct {
 	cwd  string
 	root string
 	log  *session.Log
+	sink *acpSink
 	turn turnState
 
 	mu         sync.Mutex
@@ -442,12 +446,15 @@ func (s *acpServer) handleSessionNew(id json.RawMessage, raw json.RawMessage) {
 		_ = s.sendError(id, -32603, "failed to allocate session id: "+err.Error())
 		return
 	}
+	sink := &acpSink{server: s, sessionID: sessID}
 	sess := &acpSession{
 		id:   sessID,
 		cwd:  cwd,
 		root: root,
 		log:  newSessionLog(),
+		sink: sink,
 	}
+	sess.log.Observe(ui.ProjectSink(sink))
 	s.mu.Lock()
 	s.sessions[sessID] = sess
 	s.mu.Unlock()
@@ -509,20 +516,26 @@ func (s *acpServer) handleSessionPrompt(parentCtx context.Context, id json.RawMe
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		defer func() {
-			cancel()
-			sess.mu.Lock()
-			sess.busy = false
-			sess.cancelTurn = nil
-			sess.mu.Unlock()
-		}()
+		var finishOnce sync.Once
+		finishTurn := func() {
+			finishOnce.Do(func() {
+				cancel()
+				sess.sink.resetActiveTool()
+				sess.mu.Lock()
+				sess.busy = false
+				sess.cancelTurn = nil
+				sess.mu.Unlock()
+			})
+		}
+		defer finishTurn()
 
-		sink := &acpSink{server: s, sessionID: sess.id}
 		approver := &acpApprover{server: s, sessionID: sess.id}
 
-		res, err := s.runTurn(turnCtx, sess, promptText, sink, approver)
+		res, err := s.runTurn(turnCtx, sess, promptText, sess.sink, approver)
+		cancelled := err != nil && (errors.Is(err, context.Canceled) || turnCtx.Err() != nil)
+		finishTurn()
 		if err != nil {
-			if errors.Is(err, context.Canceled) || turnCtx.Err() != nil {
+			if cancelled {
 				_ = s.sendResult(id, map[string]any{
 					"stopReason": "cancelled",
 				})
@@ -553,6 +566,12 @@ type acpSink struct {
 	mu        sync.Mutex
 	toolSeq   uint64
 	activeID  string
+}
+
+func (k *acpSink) resetActiveTool() {
+	k.mu.Lock()
+	k.activeID = ""
+	k.mu.Unlock()
 }
 
 // emitNotice carries a notice to the client in a form the ACP schema
@@ -676,6 +695,7 @@ func (k *acpSink) Emit(ev ui.Event) {
 	case ui.KindToolResult:
 		k.mu.Lock()
 		tcID := k.activeID
+		k.activeID = ""
 		if tcID == "" {
 			k.toolSeq++
 			tcID = fmt.Sprintf("tc-%d", k.toolSeq)
@@ -776,6 +796,14 @@ func (a *acpApprover) Approve(ctx context.Context, req ui.Request) (ui.Decision,
 		return ui.Decision{
 			Allow:  false,
 			Reason: "blocked by hard rule",
+		}, nil
+	}
+	// Plan mode is strictly read-only: deny mutating approval requests without
+	// asking the ACP client, while still allowing clarifying questions.
+	if a.server != nil && isPlanPermissionMode(a.server.opts.mode) && !req.IsQuestion() {
+		return ui.Decision{
+			Allow:  false,
+			Reason: "denied in plan mode (read-only)",
 		}, nil
 	}
 
@@ -909,6 +937,9 @@ func parseACPPermissionAllowed(raw json.RawMessage) bool {
 // --- Real Manvi turn execution ---
 
 func (s *acpServer) executeTurn(ctx context.Context, sess *acpSession, promptText string, sink ui.Sink, approver ui.Approver) (acpTurnResult, error) {
+	if err := applyPermissionMode(s.reg, s.opts.mode); err != nil {
+		return acpTurnResult{}, err
+	}
 	if s.opts.model != "" {
 		_ = os.Setenv("MANVI_MODEL", s.opts.model)
 	}
@@ -927,6 +958,10 @@ func (s *acpServer) executeTurn(ctx context.Context, sess *acpSession, promptTex
 	if err != nil {
 		return acpTurnResult{}, err
 	}
+	planMode := isPlanPermissionMode(s.opts.mode)
+	if planMode {
+		pipeline = readOnlyTools(pipeline)
+	}
 	env, err := buildRunEnv(ctx, s.notes, s.reg, pipeline)
 	if err != nil {
 		return acpTurnResult{}, err
@@ -942,8 +977,6 @@ func (s *acpServer) executeTurn(ctx context.Context, sess *acpSession, promptTex
 		})
 	}()
 
-	sess.log.Observe(ui.ProjectSink(sink))
-
 	coreOnly := coreToolsOnly(s.reg, env.provider.Name())
 	dynamic := dynamicToolsEnabled(s.reg, env.provider.Name())
 	if dynamic {
@@ -951,16 +984,17 @@ func (s *acpServer) executeTurn(ctx context.Context, sess *acpSession, promptTex
 	}
 	subRunner, caps := harnessFor(pipeline)
 	promptOpts := PromptOptions{
-		Provider:           env.provider.Name(),
-		TaskToolsOffered:   taskToolsOffered(pipeline, coreOnly),
-		BatchOffered:       batchToolOffered(pipeline, coreOnly),
-		DynamicTools:       dynamic,
-		ActiveGroups:       pipeline.ActiveGroups(),
-		CodeMapAvailable:   codeMapAvailable(caps, pipeline, dynamic, coreOnly),
-		DocLookupAvailable: caps.DocLookup,
-		Areas:              caps.Areas,
-		Workspace:          currentWorkspacePaths(native.Root()),
-		NavTools:           pipeline.ActiveGroupSchemas(tools.GroupNav, coreOnly),
+		Provider:                env.provider.Name(),
+		TaskToolsOffered:        taskToolsOffered(pipeline, coreOnly),
+		BatchOffered:            batchToolOffered(pipeline, coreOnly),
+		DynamicTools:            dynamic,
+		ActiveGroups:            pipeline.ActiveGroups(),
+		AvailableExtendedGroups: pipeline.ExtendedGroups(),
+		CodeMapAvailable:        codeMapAvailable(caps, pipeline, dynamic, coreOnly),
+		DocLookupAvailable:      caps.DocLookup,
+		Areas:                   caps.Areas,
+		Workspace:               currentWorkspacePaths(native.Root()),
+		NavTools:                pipeline.ActiveGroupSchemas(tools.GroupNav, coreOnly),
 	}
 	spec := resolveTurnInputs(ctx, s.reg, turnInputs{
 		skills: native, repoRead: native.RepoReader, root: native.Root(), roles: native.Roles(), pipeline: pipeline,
@@ -984,6 +1018,7 @@ func (s *acpServer) executeTurn(ctx context.Context, sess *acpSession, promptTex
 
 	loop, err := newTurnLoop(turnFace{
 		maxSteps: maxSteps,
+		readOnly: planMode,
 		check:    buildACPSensor(native, sess.log, s.reg, spec.PostTurn),
 	}, turnDeps{
 		provider: env.provider, models: env.models, model: env.model,

@@ -88,7 +88,7 @@ func assertModelVisible(log *Log, request []llm.Message, acceptLoweredTools bool
 			} else {
 				lastErr = err
 			}
-			if end, ok := matchCoalescedUser(derived, at, sent); ok {
+			if end, ok := matchCoalescedUser(derived, at, sent, acceptLoweredTools); ok {
 				at = end
 				matched = true
 				break
@@ -125,8 +125,15 @@ func assertModelVisible(log *Log, request []llm.Message, acceptLoweredTools bool
 // visible content and mid-conversation system notices — may be skipped. Any
 // visible assistant turn, tool result, unlogged block, skipped user turn, or
 // reordering causes a mismatch.
-func matchCoalescedUser(derived []llm.Message, start int, sent llm.Message) (int, bool) {
-	if !isTextOnlyUser(sent) || !isTextOnlyUser(derived[start]) {
+func matchCoalescedUser(derived []llm.Message, start int, sent llm.Message, acceptLoweredTools bool) (int, bool) {
+	if !isTextOnlyUser(sent) {
+		return 0, false
+	}
+	first := derived[start]
+	if acceptLoweredTools {
+		first = llm.LowerMessageToolBlocks(first)
+	}
+	if !isTextOnlyUser(first) {
 		return 0, false
 	}
 	pos := start
@@ -136,6 +143,9 @@ func matchCoalescedUser(derived []llm.Message, start int, sent llm.Message) (int
 		if pos > start && isSkippableBetweenCoalescedUsers(cur) {
 			pos++
 			continue
+		}
+		if acceptLoweredTools {
+			cur = llm.LowerMessageToolBlocks(cur)
 		}
 		if !isTextOnlyUser(cur) {
 			return 0, false

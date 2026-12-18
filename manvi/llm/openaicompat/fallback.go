@@ -145,7 +145,7 @@ func extractTaggedCalls(data string, tools []llm.ToolSchema, idGen *callIDGenera
 		}
 		clean.WriteString(rest[:start])
 		body := rest[start+len(open):]
-		end := strings.Index(body, close)
+		end := findTaggedClose(body)
 		if end < 0 {
 			if len(tools) > 0 {
 				trimmedBody := strings.TrimSpace(body)
@@ -640,7 +640,7 @@ func extractFencedCalls(data string, tools []llm.ToolSchema, idGen *callIDGenera
 			break
 		}
 		body := rest[start+3:]
-		end := strings.Index(body, "```")
+		end := findFencedClose(body, tools)
 		if end < 0 {
 			if len(tools) > 0 {
 				inner := stripJSONFenceTag(body)
@@ -728,4 +728,79 @@ func bestEffortFenceName(parsedName, inner string) string {
 		return parsedName
 	}
 	return extractBestEffortName(inner)
+}
+
+// indexOutsideJSONString finds the first occurrence of delim in s that is not
+// inside a double-quoted JSON string literal. Backslash escapes are tracked so
+// \" and \\ do not flip string state. Returns -1 if delim is not found outside
+// a string.
+func indexOutsideJSONString(s, delim string) int {
+	if delim == "" {
+		return 0
+	}
+	inString := false
+	escaped := false
+	d0 := delim[0]
+	n := len(s)
+	dLen := len(delim)
+	for i := 0; i < n; i++ {
+		c := s[i]
+		if inString {
+			if escaped {
+				escaped = false
+			} else if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inString = false
+			}
+			continue
+		}
+		if c == d0 && i+dLen <= n && s[i:i+dLen] == delim {
+			return i
+		}
+		if c == '"' {
+			inString = true
+		}
+	}
+	return -1
+}
+
+// findTaggedClose locates the closing </tool_call> tag for a <tool_call> body.
+// When the payload begins with '{' (after optional ASCII whitespace), closing
+// tags inside JSON string literals are skipped. If no closing tag is found
+// outside a string (e.g. a malformed block with an unclosed quote), it falls
+// back to raw strings.Index so one broken block does not swallow a later call.
+// Non-JSON payloads (such as Qwen XML <function=...>) use raw strings.Index.
+func findTaggedClose(body string) int {
+	const closeTag = "</tool_call>"
+	trimmed := strings.TrimLeft(body, " \t\n\r")
+	if strings.HasPrefix(trimmed, "{") {
+		if end := indexOutsideJSONString(body, closeTag); end >= 0 {
+			return end
+		}
+	}
+	return strings.Index(body, closeTag)
+}
+
+// findFencedClose locates the closing triple backticks for a markdown fence
+// body. When the body (after an optional json/jsonc/json5 info tag and
+// whitespace) begins with '{', triple backticks inside JSON string literals are
+// skipped. If none are found outside a string and the prefix before the first
+// raw fence does not name an offered tool (e.g. a non-offered prose fence
+// starting with '{' and an unclosed quote), it falls back to raw strings.Index
+// so a later valid fenced call still parses. Non-JSON fences use raw
+// strings.Index.
+func findFencedClose(body string, tools []llm.ToolSchema) int {
+	const fence = "```"
+	if strings.HasPrefix(stripJSONFenceTag(body), "{") {
+		if end := indexOutsideJSONString(body, fence); end >= 0 {
+			return end
+		}
+		rawEnd := strings.Index(body, fence)
+		if rawEnd >= 0 && schemaOffers(tools, extractBestEffortName(stripJSONFenceTag(body[:rawEnd]))) {
+			return -1
+		}
+		return rawEnd
+	}
+	return strings.Index(body, fence)
 }

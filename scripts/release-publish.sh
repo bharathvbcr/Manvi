@@ -110,6 +110,24 @@ jq -n \
 test -s dist/PROVENANCE.json
 
 files=("${binaries[@]}" "${sboms[@]}" dist/SHA256SUMS dist/PROVENANCE.json)
+
+if [[ "$unsigned" != "1" ]]; then
+  if [[ -n "${WAYLODE_RELEASE_MANIFEST_SIGNING_KEY:-}" ]]; then
+    node scripts/generate-sidecar-manifest.mjs \
+      --tag "$RELEASE_TAG" \
+      --artifacts dist \
+      --out dist/waylode-sidecar-manifest.json \
+      --repo-url "${GITHUB_SERVER_URL:-https://github.com}/${GH_REPO:-bharathvbcr/Manvi}"
+    test -s dist/waylode-sidecar-manifest.json
+    files+=(dist/waylode-sidecar-manifest.json)
+  elif [[ "$dry_run" != "1" ]]; then
+    echo "WAYLODE_RELEASE_MANIFEST_SIGNING_KEY secret is required to publish signed waylode-sidecar-manifest.json" >&2
+    exit 1
+  else
+    echo "dry run: WAYLODE_RELEASE_MANIFEST_SIGNING_KEY not set; skipping waylode-sidecar-manifest.json generation"
+  fi
+fi
+
 title="MANVI ${RELEASE_TAG}"
 
 run() {

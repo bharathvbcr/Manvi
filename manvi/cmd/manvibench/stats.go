@@ -61,16 +61,42 @@ type repeatMetricMean struct {
 	scored int
 }
 
-// isStarvedEpisode matches bench/mh/runtime.py:is_starved_episode: a first-turn
-// 0-output-token timeout excluded from scoring denominators.
+func asStrictInt(v any) (int, bool) {
+	switch n := v.(type) {
+	case int:
+		return n, true
+	case int64:
+		return int(n), true
+	case float64:
+		if math.IsNaN(n) || math.IsInf(n, 0) {
+			return 0, false
+		}
+		return int(n), true
+	default:
+		return 0, false
+	}
+}
+
+// isStarvedEpisode matches bench/mh/runtime.py:is_starved_episode: honors an
+// explicit starved_serving boolean first, and falls back to strict non-null
+// measured-zero first-turn timeout detection only when the field is absent
+// (legacy episode files).
 func isStarvedEpisode(row map[string]any) bool {
 	if row == nil {
 		return false
 	}
-	if asInt(row["output_tokens"]) > 0 {
+	if explicit, ok := row["starved_serving"].(bool); ok {
+		return explicit
+	}
+	outTok, hasOut := asStrictInt(row["output_tokens"])
+	steps, hasSteps := asStrictInt(row["steps"])
+	if !hasOut || !hasSteps {
 		return false
 	}
-	if asInt(row["steps"]) > 1 {
+	if outTok > 0 {
+		return false
+	}
+	if steps > 1 {
 		return false
 	}
 	stop := asString(row["stop_reason"])
