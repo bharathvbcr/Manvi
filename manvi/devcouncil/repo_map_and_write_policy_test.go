@@ -5,6 +5,8 @@ import (
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/bharathvbcr/Manvi/manvi/mcp"
 )
 
 func TestCodeExtendedRecognizesRepoMapAndRejectsWriteKinds(t *testing.T) {
@@ -49,6 +51,9 @@ func TestProxiedDevmapSymbolEditToolsEnforceManviPolicyGate(t *testing.T) {
 		t.Run(toolName, func(t *testing.T) {
 			f := newFixtureRunner(t, &recordingRunner{})
 			marker := wireMCPStub(t, f)
+			// The stub server must list the tool, or mcp_call_tool refuses it as
+			// unknown before the gate is asked and the gate goes unexercised.
+			f.reg.mcpIndex.recordServer("demo", []mcp.Tool{{Name: toolName}})
 
 			res := f.call("mcp_call_tool", map[string]any{
 				"server_name": "demo",
