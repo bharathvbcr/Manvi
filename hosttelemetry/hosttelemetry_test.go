@@ -41,7 +41,7 @@ func TestParsersLinuxAndDarwin(t *testing.T) {
 		"SwapTotal:       2097152 kB",
 		"SwapFree:        1048576 kB",
 	}, "\n")
-	phys, avail, swap := ParseProcMeminfo(meminfo)
+	phys, avail, swap, swapTotal := ParseProcMeminfo(meminfo)
 	if phys == nil || *phys != 16777216*1024 {
 		t.Fatalf("phys = %v, want 16 GiB", phys)
 	}
@@ -51,11 +51,37 @@ func TestParsersLinuxAndDarwin(t *testing.T) {
 	if swap == nil || *swap != 1048576*1024 {
 		t.Fatalf("swap = %v, want 1 GiB", swap)
 	}
+	if swapTotal == nil || *swapTotal != 2097152*1024 {
+		t.Fatalf("swapTotal = %v, want 2 GiB", swapTotal)
+	}
+
+	// Swap disabled (0 kB) must return non-nil pointers to 0.
+	_, _, zeroSwap, zeroSwapTotal := ParseProcMeminfo("SwapTotal: 0 kB\nSwapFree: 0 kB\n")
+	if zeroSwap == nil || *zeroSwap != 0 || zeroSwapTotal == nil || *zeroSwapTotal != 0 {
+		t.Fatalf("expected non-nil 0 for disabled swap, got used=%v total=%v", zeroSwap, zeroSwapTotal)
+	}
 
 	// Missing fields must be nil, never 0.
-	_, missAvail, missSwap := ParseProcMeminfo("MemTotal: 16384000 kB\n")
-	if missAvail != nil || missSwap != nil {
-		t.Fatalf("expected nil for missing meminfo fields, got avail=%v swap=%v", missAvail, missSwap)
+	_, missAvail, missSwap, missSwapTotal := ParseProcMeminfo("MemTotal: 16384000 kB\n")
+	if missAvail != nil || missSwap != nil || missSwapTotal != nil {
+		t.Fatalf("expected nil for missing meminfo fields, got avail=%v swap=%v swapTotal=%v", missAvail, missSwap, missSwapTotal)
+	}
+
+	// HostSnapshot.Clone deep-copies SwapTotalBytes and preserves nil.
+	orig := HostSnapshot{
+		SwapUsedBytes:  Uint64Ptr(512 * 1024 * 1024),
+		SwapTotalBytes: Uint64Ptr(2 * 1024 * 1024 * 1024),
+	}
+	cloned := orig.Clone()
+	if cloned.SwapTotalBytes == nil || *cloned.SwapTotalBytes != *orig.SwapTotalBytes {
+		t.Fatalf("cloned.SwapTotalBytes = %v, want %d", cloned.SwapTotalBytes, *orig.SwapTotalBytes)
+	}
+	*cloned.SwapTotalBytes = 0
+	if *orig.SwapTotalBytes != 2*1024*1024*1024 {
+		t.Fatalf("mutating cloned.SwapTotalBytes mutated original: got %d", *orig.SwapTotalBytes)
+	}
+	if (HostSnapshot{}).Clone().SwapTotalBytes != nil {
+		t.Fatal("expected nil SwapTotalBytes to stay nil after Clone")
 	}
 
 	// Darwin vm.loadavg struct (24 bytes: ldavg[3] uint32 + pad + fscale uint64).
@@ -103,7 +129,7 @@ func TestLiveSampler(t *testing.T) {
 	if len(snap.Missing) != 0 {
 		t.Fatalf("expected no missing sensors on %s, got %v", runtime.GOOS, snap.Missing)
 	}
-	if snap.Load1PerCPU == nil || snap.MemAvailMiB == nil || snap.SwapUsedBytes == nil || snap.DiskFreeGiB == nil {
+	if snap.Load1PerCPU == nil || snap.MemAvailMiB == nil || snap.SwapUsedBytes == nil || snap.SwapTotalBytes == nil || snap.DiskFreeGiB == nil {
 		t.Fatalf("expected non-nil sensor readings, got %+v", snap)
 	}
 	if snap.CPUs < 1 || snap.SampledAtUnixMS <= 0 {
