@@ -4630,6 +4630,12 @@
               "type": "integer",
               "required": true
             },
+            "duration_ms": {
+              "type": "integer",
+              "required": false,
+              "omitempty": true,
+              "nullable": true
+            },
             "inference_tier": {
               "type": "string",
               "required": true
@@ -4711,6 +4717,16 @@
                 "type": "string",
                 "required": true
               },
+              "category": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
+              "confidence": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
               "line": {
                 "type": "integer",
                 "required": true
@@ -4722,6 +4738,11 @@
               "persona": {
                 "type": "string",
                 "required": true
+              },
+              "quote": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
               },
               "severity": {
                 "type": "string",
@@ -5043,6 +5064,12 @@
             }
           }
         },
+        "duration_ms": {
+          "type": "integer",
+          "required": false,
+          "omitempty": true,
+          "nullable": true
+        },
         "files_omitted": {
           "type": "array",
           "required": false,
@@ -5144,6 +5171,16 @@
         "ok": {
           "type": "boolean",
           "required": true
+        },
+        "persona_latencies_ms": {
+          "type": "map",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "integer",
+            "required": false
+          }
         },
         "pr_gate": {
           "type": "object",
@@ -5849,6 +5886,16 @@
                 "type": "object",
                 "required": false,
                 "fields": {
+                  "category": {
+                    "type": "string",
+                    "required": false,
+                    "omitempty": true
+                  },
+                  "confidence": {
+                    "type": "string",
+                    "required": false,
+                    "omitempty": true
+                  },
                   "id": {
                     "type": "string",
                     "required": true
@@ -5859,6 +5906,16 @@
                     "omitempty": true
                   },
                   "note": {
+                    "type": "string",
+                    "required": false,
+                    "omitempty": true
+                  },
+                  "persona": {
+                    "type": "string",
+                    "required": false,
+                    "omitempty": true
+                  },
+                  "quote": {
                     "type": "string",
                     "required": false,
                     "omitempty": true
