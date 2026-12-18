@@ -496,3 +496,202 @@ func TestStreamGrammarFallbackRetriesAtMostOnce(t *testing.T) {
 		t.Fatalf("expected 2 attempts (initial + 1 fallback), got %d", attempts)
 	}
 }
+
+func TestStreamGrammarRejectionRebuildsNativeRequestAndInvokesHook(t *testing.T) {
+	rf := &llm.ResponseFormat{
+		Type: "json_schema",
+		JSONSchema: &llm.JSONSchemaSpec{
+			Name:   "reply",
+			Strict: true,
+			Schema: json.RawMessage(`{"type":"object","properties":{"ok":{"type":"boolean"}}}`),
+		},
+	}
+
+	for _, status := range []int{http.StatusBadRequest, http.StatusUnprocessableEntity} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var mu sync.Mutex
+			var bodies []map[string]any
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				mu.Lock()
+				bodies = append(bodies, body)
+				mu.Unlock()
+				if _, hasGrammar := body["grammar"]; hasGrammar {
+					http.Error(w, `{"error":"invalid grammar"}`, status)
+					return
+				}
+				writeSSETextResponse(w, `{"ok":true}`)
+			}))
+			defer srv.Close()
+
+			var hookCalls int
+			var hookStatus int
+			var hookModel string
+			adapter := New(Options{
+				Name:                 "local",
+				BaseURL:              srv.URL,
+				DefaultMaxTokens:     1024,
+				SendConstrainedTools: true,
+				TextToolFallback:     true,
+				ResolveToolMode: func(_ context.Context, req llm.Request) ToolMode {
+					if strings.TrimSpace(req.Grammar) != "" && !req.NoToolCalls && len(req.Tools) > 0 {
+						return ToolModeTextFallback
+					}
+					return ToolModeNative
+				},
+				OnGrammarRejected: func(_ context.Context, req llm.Request, gotStatus int) {
+					hookCalls++
+					hookStatus = gotStatus
+					hookModel = req.Model
+				},
+				Validate: func(llm.Request) error { return nil },
+				Header:   func() (http.Header, error) { return http.Header{}, nil },
+			})
+
+			stream, err := adapter.Stream(context.Background(), llm.Request{
+				Model:          "local-model",
+				System:         "Be helpful.",
+				Messages:       []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "hi"}}}},
+				Tools:          []llm.ToolSchema{{Name: "read_file", InputSchema: json.RawMessage(`{"type":"object"}`)}},
+				Grammar:        `root ::= "ok"`,
+				ResponseFormat: rf,
+			})
+			if err != nil {
+				t.Fatalf("Stream failed after grammar fallback: %v", err)
+			}
+			defer func() { _ = stream.Close() }()
+			for {
+				if _, err := stream.Next(); errors.Is(err, io.EOF) {
+					break
+				} else if err != nil {
+					t.Fatalf("stream.Next: %v", err)
+				}
+			}
+			resp, err := stream.Response()
+			if err != nil {
+				t.Fatalf("stream.Response: %v", err)
+			}
+
+			if hookCalls != 1 || hookStatus != status || hookModel != "local-model" {
+				t.Fatalf("OnGrammarRejected got calls=%d status=%d model=%q, want 1/%d/local-model",
+					hookCalls, hookStatus, hookModel, status)
+			}
+			if resp.Decoding.ResponseFormatOmitted != "" {
+				t.Fatalf("ResponseFormatOmitted = %q, want empty when native retry restores response_format", resp.Decoding.ResponseFormatOmitted)
+			}
+			if !strings.Contains(resp.Decoding.ConstrainedToolsSkipped, "grammar") {
+				t.Fatalf("ConstrainedToolsSkipped = %q, want grammar rejection notice", resp.Decoding.ConstrainedToolsSkipped)
+			}
+
+			mu.Lock()
+			defer mu.Unlock()
+			if len(bodies) != 2 {
+				t.Fatalf("server saw %d requests, want 2", len(bodies))
+			}
+			// Initial attempt: grammar in text-fallback mode, no wire tools or response_format.
+			if _, ok := bodies[0]["grammar"]; !ok {
+				t.Fatalf("attempt 1 missing grammar: %v", bodies[0])
+			}
+			if _, ok := bodies[0]["tools"]; ok {
+				t.Fatalf("attempt 1 unexpectedly carried wire tools: %v", bodies[0])
+			}
+			if _, ok := bodies[0]["response_format"]; ok {
+				t.Fatalf("attempt 1 unexpectedly carried response_format: %v", bodies[0])
+			}
+			// Retry attempt: native mode with wire tools and response_format restored, no grammar or <tool_call> prompt.
+			if _, ok := bodies[1]["grammar"]; ok {
+				t.Fatalf("attempt 2 unexpectedly carried grammar: %v", bodies[1])
+			}
+			if _, ok := bodies[1]["tools"]; !ok {
+				t.Fatalf("attempt 2 did not restore native wire tools: %v", bodies[1])
+			}
+			if _, ok := bodies[1]["response_format"]; !ok {
+				t.Fatalf("attempt 2 did not restore response_format: %v", bodies[1])
+			}
+			if msgs, ok := bodies[1]["messages"].([]any); ok && len(msgs) > 0 {
+				if sys, ok := msgs[0].(map[string]any); ok && sys["role"] == "system" {
+					if content, _ := sys["content"].(string); strings.Contains(content, "<tool_call>") {
+						t.Fatalf("attempt 2 system prompt still contained text-fallback <tool_call> instructions: %q", content)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestStreamGrammarRejectionPreservesTextFallbackWhenResolverRequiresIt(t *testing.T) {
+	rf := &llm.ResponseFormat{
+		Type: "json_schema",
+		JSONSchema: &llm.JSONSchemaSpec{
+			Name:   "reply",
+			Strict: true,
+			Schema: json.RawMessage(`{"type":"object"}`),
+		},
+	}
+
+	var mu sync.Mutex
+	var bodies []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		bodies = append(bodies, body)
+		mu.Unlock()
+		if _, hasGrammar := body["grammar"]; hasGrammar {
+			http.Error(w, `{"error":"grammar parse failed"}`, http.StatusUnprocessableEntity)
+			return
+		}
+		writeSSETextResponse(w, "ok")
+	}))
+	defer srv.Close()
+
+	adapter := New(Options{
+		Name:                 "local",
+		BaseURL:              srv.URL,
+		DefaultMaxTokens:     1024,
+		SendConstrainedTools: true,
+		TextToolFallback:     true,
+		ResolveToolMode:      func(context.Context, llm.Request) ToolMode { return ToolModeTextFallback },
+		Validate:             func(llm.Request) error { return nil },
+		Header:               func() (http.Header, error) { return http.Header{}, nil },
+	})
+
+	stream, err := adapter.Stream(context.Background(), llm.Request{
+		Model:          "local-model",
+		Messages:       []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "hi"}}}},
+		Tools:          []llm.ToolSchema{{Name: "read_file", InputSchema: json.RawMessage(`{"type":"object"}`)}},
+		Grammar:        `root ::= "ok"`,
+		ResponseFormat: rf,
+	})
+	if err != nil {
+		t.Fatalf("Stream failed: %v", err)
+	}
+	defer func() { _ = stream.Close() }()
+	for {
+		if _, err := stream.Next(); errors.Is(err, io.EOF) {
+			break
+		} else if err != nil {
+			t.Fatalf("stream.Next: %v", err)
+		}
+	}
+	resp, err := stream.Response()
+	if err != nil {
+		t.Fatalf("stream.Response: %v", err)
+	}
+	if !strings.Contains(resp.Decoding.ResponseFormatOmitted, "response_format omitted") {
+		t.Fatalf("ResponseFormatOmitted = %q, want omission notice when staying in text-fallback mode", resp.Decoding.ResponseFormatOmitted)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(bodies) != 2 {
+		t.Fatalf("server saw %d requests, want 2", len(bodies))
+	}
+	if _, ok := bodies[1]["tools"]; ok {
+		t.Fatalf("text-fallback retry unexpectedly sent wire tools: %v", bodies[1])
+	}
+	if _, ok := bodies[1]["response_format"]; ok {
+		t.Fatalf("text-fallback retry unexpectedly sent response_format: %v", bodies[1])
+	}
+}
