@@ -916,14 +916,21 @@ test("footprint gate: a failure outranks NOT COVERED, and a release kind has its
   assert.match(release.out, /NOT COVERED: manvi-release binary size has no measured ceiling for linux\/amd64 \(MANVI_RELEASE_MAX_BYTES_LINUX_AMD64\)/);
 });
 
-test("the committed budgets file enforces only darwin/arm64 and records a measurement date beside it", () => {
+test("the committed budgets file enforces only measured platforms and records a measurement date beside each", () => {
   const body = readFileSync(path.join(HERE, "footprint-budgets.env"), "utf8");
   const defined = body.split("\n").filter((l) => /^[A-Z0-9_]+=/.test(l) && !/^STARTUP_RUNS=/.test(l)).map((l) => l.split("=")[0]);
   assert.ok(defined.length > 0);
+  // darwin/arm64 (2026-12-15) and linux/amd64 (a8af90e6) are the platforms with a
+  // recorded measurement; nothing else may carry a ceiling.
+  const measured = {
+    DARWIN_ARM64: /Measured \d{4}-\d{2}-\d{2} on a darwin\/arm64/,
+    LINUX_AMD64: /Measured \d{4}-\d{2}-\d{2} on linux\/amd64/,
+  };
   for (const name of defined) {
-    assert.match(name, /_DARWIN_ARM64$/, `${name} is defined for a platform with no recorded measurement`);
+    const key = Object.keys(measured).find((k) => name.endsWith("_" + k));
+    assert.ok(key, `${name} is defined for a platform with no recorded measurement`);
+    assert.match(body, measured[key], `${name}: no dated measurement is recorded for ${key}`);
   }
-  assert.match(body, /Measured 2026-12-15 on a darwin\/arm64/);
 });
 
 test("footprint and benchmark gate step lives in the checks leg and keeps ALL_LEGS unchanged", () => {
