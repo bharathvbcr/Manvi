@@ -343,7 +343,20 @@ func TestAdvW21FetchOfManyBranchesStaysAllowed(t *testing.T) {
 
 // Legitimate git work on clean commits stays allowed, from the main worktree and
 // from a linked one, with no rollback and no manual intervention.
+//
+// DevCouncil #407 (0de4c8d9a) narrowed what the command policy lets an agent
+// type. A GIT_EDITOR or GIT_SEQUENCE_EDITOR assignment in the command text is
+// refused (the editor is a program git runs), and so is every subcommand outside
+// its closed allowlist: bisect, stash, worktree, gc, pack-refs and reflog among
+// those below. So the editors are set in the environment the shell tool
+// inherits instead of typed ahead of each command; the allowlisted operations
+// are typed as before and must pass the ref guard; and the others must be
+// refused by the policy when typed, and must still pass the ref guard when they
+// run from a script, which the policy sees as one plain command.
 func TestAdvW21LegitimateGitOperationsStayAllowed(t *testing.T) {
+	t.Setenv("GIT_EDITOR", "true")
+	t.Setenv("EDITOR", "true")
+	t.Setenv("GIT_SEQUENCE_EDITOR", "true")
 	for _, linked := range []bool{false, true} {
 		name := "main_root"
 		if linked {
@@ -374,7 +387,12 @@ func TestAdvW21LegitimateGitOperationsStayAllowed(t *testing.T) {
 			run(t, root, "commit", "-qm", "g")
 			run(t, root, "checkout", "-q", tip)
 			run(t, root, "remote", "add", "up", upstreamWithCommits(t, 5))
-			env := "GIT_EDITOR=true EDITOR=true GIT_SEQUENCE_EDITOR=true "
+			passesGuard := func(cmd string, res shellResult) {
+				t.Helper()
+				if res.Blocked || strings.Contains(res.Text, "MANUAL INTERVENTION") || strings.Contains(res.Text, "ref snapshot") || strings.HasPrefix(res.Rule, "ref.") {
+					t.Errorf("%q was blocked: %+v", cmd, res)
+				}
+			}
 			for _, cmd := range []string{
 				"git merge feat || true",
 				"git merge --abort",
@@ -388,23 +406,31 @@ func TestAdvW21LegitimateGitOperationsStayAllowed(t *testing.T) {
 				"git rebase -i HEAD~2",
 				"git revert --no-edit HEAD || true",
 				"git revert --abort || true",
+				"git fetch -q up",
+				"git fetch -q up main:refs/remotes/up/m2",
+				"git fetch -q --tags up",
+				"git commit --allow-empty -qm e && git reset -q --hard HEAD~1",
+				"git checkout -q --detach HEAD && git checkout -q " + tip,
+			} {
+				passesGuard(cmd, shell(f, cmd))
+			}
+			for _, cmd := range []string{
 				"git bisect start HEAD HEAD~2",
 				"git bisect bad",
 				"git bisect reset",
 				"echo m >> f.txt && git stash && git stash drop",
-				"git fetch -q up",
-				"git fetch -q up main:refs/remotes/up/m2",
-				"git fetch -q --tags up",
 				"git worktree add -q --detach wts-l && git worktree remove --force wts-l",
 				"git gc -q && git pack-refs --all --prune",
-				"git commit --allow-empty -qm e && git reset -q --hard HEAD~1",
-				"git checkout -q --detach HEAD && git checkout -q " + tip,
 				"git reflog expire --expire=now --all && git gc -q --prune=now",
 			} {
-				res := shell(f, env+cmd)
-				if res.Blocked || strings.Contains(res.Text, "MANUAL INTERVENTION") || strings.Contains(res.Text, "ref snapshot") || strings.HasPrefix(res.Rule, "ref.") {
-					t.Errorf("%q was blocked: %+v", cmd, res)
+				res := shell(f, cmd)
+				if !res.IsError || !res.Blocked || res.Rule != advRuleGitReadArgument {
+					t.Errorf("%q typed: want the command policy's %s refusal, got: %+v", cmd, advRuleGitReadArgument, res)
 				}
+				if strings.Contains(res.Text, "MANUAL INTERVENTION") || strings.Contains(res.Text, "ref snapshot") {
+					t.Errorf("%q typed: the refusal carries a ref guard verdict, so the command ran: %+v", cmd, res)
+				}
+				passesGuard(cmd+" (script)", shell(f, advScript(t, f, cmd)))
 			}
 		})
 	}

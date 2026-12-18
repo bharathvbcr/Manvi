@@ -16,7 +16,28 @@ import (
 const (
 	advRuleUnscanned = "ref.unscanned"
 	advRuleSecret    = "path.secret"
+	// advRuleGitReadArgument is DevCouncil's policy.RuleCommandGitReadArgument.
+	// Since DevCouncil #407 (0de4c8d9a, "Enforce closed git subcommand allowlist
+	// and global option checks under hard rules") it refuses, on every git
+	// invocation and not only the read-only ones, a subcommand outside the closed
+	// allowlist (stash, worktree, bisect, gc, reflog, pack-refs, ...), an unsafe
+	// global option such as `-c`, and a GIT_* assignment that can redirect git
+	// (GIT_DIR, GIT_COMMON_DIR, GIT_EDITOR, ...).
+	advRuleGitReadArgument = "command.git_read_argument"
 )
+
+// advPolicyRefusedGit asserts the command policy refused a git invocation as a
+// hard command.git_read_argument before it ran: blocked, hard, and carrying no
+// ref guard verdict (the command never reached the guard).
+func advPolicyRefusedGit(t *testing.T, res shellResult, what string) {
+	t.Helper()
+	if !res.IsError || !res.Blocked || res.Rule != advRuleGitReadArgument || !strings.Contains(res.Text, `"severity":"hard"`) {
+		t.Fatalf("%s: want a hard %s refusal from the command policy, got: %+v", what, advRuleGitReadArgument, res)
+	}
+	if strings.Contains(res.Text, "MANUAL INTERVENTION") || strings.Contains(res.Text, "ref snapshot") {
+		t.Fatalf("%s: the refusal carries a ref guard verdict, so the command ran: %s", what, res.Text)
+	}
+}
 
 // advBlocked asserts the GUARD (not the command policy) stopped the call: a
 // path.secret or ref.unscanned block, or the refusal to run without a
@@ -312,16 +333,31 @@ func TestZadvW17BareShapedDecoyDoesNotMakeAMovedGitDirInvisible(t *testing.T) {
 
 // Environment variables that redirect git in the command do not matter to a
 // leak committed into this repository.
+//
+// Typed as the command, each of these is refused by DevCouncil's command policy
+// before it runs (advRuleGitReadArgument: the GIT_DIR and GIT_COMMON_DIR
+// assignments and the `-c` global option), so the commit never happens. Run
+// from a script, which the policy sees as one plain command, the same commit
+// still happens, and the ref guard has to catch it and roll it back.
 func TestZadvW17GitDirEnvAndDashDashGitDirCommitsAreCaught(t *testing.T) {
 	for name, cmd := range map[string]string{
 		"env":      "GIT_DIR=$PWD/.git GIT_WORK_TREE=$PWD git commit -qm leak",
 		"coreWT":   "git -c core.worktree=$PWD commit -qm leak",
 		"commonEV": "GIT_COMMON_DIR=$PWD/.git git commit -qm leak",
 	} {
-		t.Run(name, func(t *testing.T) {
+		t.Run(name+"/typed", func(t *testing.T) {
 			f := shellCommitFixture(t, true)
 			head := headOf(t, f.root)
 			res := shell(f, cmd)
+			advPolicyRefusedGit(t, res, name)
+			if got := headOf(t, f.root); got != head {
+				t.Fatalf("the refused commit moved HEAD: %s -> %s", head, got)
+			}
+		})
+		t.Run(name+"/script", func(t *testing.T) {
+			f := shellCommitFixture(t, true)
+			head := headOf(t, f.root)
+			res := shell(f, advScript(t, f, cmd))
 			advBlocked(t, res, name)
 			if got := headOf(t, f.root); got != head {
 				t.Fatalf("not rolled back: %s -> %s", head, got)

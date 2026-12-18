@@ -1,0 +1,11 @@
+{
+  "kind": "migration",
+  "consumers": [
+    "serve",
+    "waylode"
+  ],
+  "summary": "The serve contract gains an optional `PRReviewResult.pr_gate.blast.completeness_envelope` object (`required: false`, nullable). It comes from DevCouncil's DevMap blast result, which carries a shared completeness envelope (`complete`, `stale`, `truncated`, `walk_incomplete`, `degraded_reasons`, `unattributed`, `schema_version`) since the DevCouncil pin moved to a123c9ee. Additive only; protocol stays 1.",
+  "migration_steps": [
+    "Hosts that vendor contracts/serve.ops.schema.json (Waylode): re-vendor it and its CHECKSUMS line. Read `pr_gate.blast.completeness_envelope` when present, treat `complete: false` or a non-empty `degraded_reasons` as a partial blast radius, and do not refuse a blast result that lacks the envelope."
+  ]
+}

@@ -180,9 +180,44 @@
     "IndexRequest": {
       "additionalProperties": false,
       "properties": {
+        "max_cache_file_bytes": {
+          "default": 0,
+          "description": "Optional per-segment cache file byte budget. Zero uses the default (64 MiB); hard ceiling is 1 GiB.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_duration_secs": {
+          "default": 0,
+          "description": "Optional build duration budget in seconds. Zero uses no global duration cap; hard ceiling is 3,600s.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_file_bytes": {
+          "default": 0,
+          "description": "Optional per-file byte limit for standard single-window indexing. Zero uses the default (2 MiB); hard ceiling is 64 MiB.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "max_files": {
           "default": 0,
-          "description": "Optional smaller file budget. Zero uses the built-in ceiling.",
+          "description": "Optional file budget. Zero indexes the full repository across bounded segments; hard ceiling is 1,000,000.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_input_bytes": {
+          "default": 0,
+          "description": "Optional total input byte budget. Zero indexes across bounded segments; hard ceiling is 4 GiB.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_terms_per_document": {
+          "default": 0,
+          "description": "Optional per-document term limit before windowed tokenization. Zero uses the default (20,000); hard ceiling is 500,000.",
           "format": "uint",
           "minimum": 0,
           "type": "integer"
@@ -192,7 +227,7 @@
         },
         "sparse": {
           "default": null,
-          "description": "Output of a learned sparse encoder, run offline against this\nrepository. Absent means the ranked index is built from this crate's\nown tokeniser and BM25, which needs no model and no Python.\n\nThe two are alternatives, not layers: one `lexical.bin` is published\neither way, and it names which term space it speaks so a query can\nnever be scored in the other one.",
+          "description": "Output of a learned sparse encoder, run offline against this repository.\nAbsent means the ranked index is built from this crate's own tokeniser\nand BM25.",
           "type": [
             "string",
             "null"
@@ -216,19 +251,22 @@
           "type": "string"
         },
         "files_indexed": {
-          "description": "Files in the trigram index.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "files_reused": {
+          "description": "Unchanged files reused directly from existing segments during an\nincremental delta build without re-reading or re-tokenising from disk.",
           "format": "uint",
           "minimum": 0,
           "type": "integer"
         },
         "files_seen": {
-          "description": "Files the walk reached. The trigram index's ceiling does not end the\nwalk — the ranked index goes on — so this counts past it; only the\nwalk's own ceilings (`files`, `duration`, `input_bytes`) stop the count.",
           "format": "uint",
           "minimum": 0,
           "type": "integer"
         },
         "files_unindexed": {
-          "description": "Files seen that are not in the trigram index, for any reason, the\ntrigram ceiling included. A search still reads them.",
           "format": "uint",
           "minimum": 0,
           "type": "integer"
@@ -239,20 +277,17 @@
           "type": "integer"
         },
         "lexical_files": {
-          "description": "Documents in the ranked index. Not bounded by `files_indexed`: the\ntrigram index can fill first and the ranked one carries on. Lower than\nthe files read whenever a file's text was too repetitive to tokenise\nwhole.",
           "format": "uint",
           "minimum": 0,
           "type": "integer"
         },
         "lexical_limit_reason": {
-          "description": "The ceiling that stopped the ranked build, if one did: its own\n(`lexical_postings`) or the walk's (`files`, `duration`, `input_bytes`).\nThe same value a `rank` answer reports, because it is read back from the\nfile that answer comes from.",
           "type": [
             "string",
             "null"
           ]
         },
         "lexical_model": {
-          "description": "The encoder that produced the ranked weights, when they were imported\nrather than computed here. Reported so a rebuild is attributable to a\nmodel; the ranking itself does not consult it, because both halves of\na learned ranking are published in one file and cannot be mixed.",
           "type": [
             "string",
             "null"
@@ -264,7 +299,6 @@
           "type": "integer"
         },
         "lexical_unindexed": {
-          "description": "Files the walk reached that are text this engine admits and that no\ndocument in the ranked index stands for: not openable, not readable, over\nthe read bound and text by its first 8 KiB, changed while being read, a name that is not UTF-8, a\ndocument tokenised only in part (which would rank by a length it does not\nhave, so it is counted rather than indexed short), or — with an imported\nencoding — a file the encoding did not describe. Binary and non-UTF-8\nfiles are not counted: they are not rankable by kind. Any nonzero value\nmakes a `rank` answer `complete: false`.",
           "format": "uint",
           "minimum": 0,
           "type": "integer"
@@ -273,21 +307,23 @@
           "additionalProperties": {
             "$ref": "#/$defs/LeftOut"
           },
-          "description": "`lexical_unindexed` by cause, with the first paths of each, so a\nranking that says `complete: false` can be told why without a second\ntool. Counts add up to `lexical_unindexed`; the sample is bounded.",
           "type": "object"
         },
         "lexical_unmatched": {
-          "description": "Files the encoder described that this walk never admitted — deleted\nsince the encoding ran, ignored, too large, or outside the repository.\nThey are dropped, not indexed. A large number here means the encoding\nis stale, which is otherwise invisible: the build succeeds and the\nranking is simply missing files nobody asked about.",
           "format": "uint",
           "minimum": 0,
           "type": "integer"
         },
         "lexical_vocabulary": {
-          "description": "Which term space the ranked index speaks.",
           "type": "string"
         },
+        "lexical_windowed_files": {
+          "description": "Files indexed via windowed tokenization (exceeding `DEFAULT_MAX_FILE_BYTES`\nor `MAX_TERMS_PER_DOCUMENT`).",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
         "limit_reason": {
-          "description": "The ceiling that stopped the trigram index, if one did.",
           "type": [
             "string",
             "null"
@@ -306,8 +342,13 @@
           "minimum": 0,
           "type": "integer"
         },
+        "segments": {
+          "description": "Number of live immutable segments referenced by the published manifest.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
         "traversal_complete": {
-          "description": "No ceiling stopped the trigram index; this does not assert every file\nwas indexable. It says nothing of the ranked index, which has its own\n`lexical_limit_reason` — the two ceilings are separate and either can\nbite alone.",
           "type": "boolean"
         },
         "walk_errors": {
@@ -337,7 +378,6 @@
       "type": "object"
     },
     "LeftOut": {
-      "description": "One cause for leaving an admissible file out of the ranked index.",
       "properties": {
         "count": {
           "format": "uint",
@@ -478,23 +518,28 @@
     "RankedHit": {
       "description": "One ranked file.",
       "properties": {
+        "fallback": {
+          "description": "True when this hit was scored on demand by bounded streaming fallback\n(newly created, stale, or unindexed file).",
+          "type": "boolean"
+        },
         "path": {
           "type": "string"
         },
         "score": {
-          "description": "Higher is a better answer. Scores are comparable within one response\nand meaningless across two: they depend on the corpus, so a hit at 8.1\nhere and one at 8.1 from another repository say nothing about each\nother. Deliberately not normalised to 0..1, which would imply exactly\nthe comparison that does not hold.",
           "format": "float",
           "type": "number"
         },
         "stale": {
-          "description": "The indexed copy of this file is no longer what is on disk. The file\nis still returned — it was about the query when it was read — but a\ncaller quoting it without reading it first would be quoting history.",
           "type": "boolean"
         },
         "terms_present": {
-          "description": "How many of the query's terms this file holds at all.",
           "format": "uint",
           "minimum": 0,
           "type": "integer"
+        },
+        "windowed": {
+          "description": "True when this hit was indexed via windowed tokenization (exceeding\n`DEFAULT_MAX_FILE_BYTES` or `MAX_TERMS_PER_DOCUMENT`).",
+          "type": "boolean"
         }
       },
       "required": [
@@ -508,6 +553,20 @@
     "RankedRequest": {
       "description": "One ranked search.",
       "properties": {
+        "fallback_max_duration_ms": {
+          "default": 0,
+          "description": "Optional time budget in milliseconds for live fallback scoring. Zero uses the default (2,000ms).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "fallback_max_files": {
+          "default": 0,
+          "description": "Optional cap on files live-scored during fallback. Zero uses the default (5,000).",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
         "max_results": {
           "default": 0,
           "description": "How many files to return before reporting truncation.",
@@ -539,13 +598,38 @@
       "description": "The answer to one `RankedRequest`.",
       "properties": {
         "complete": {
-          "description": "Every file of text this engine admits is in this ranking: no ceiling\nstopped the build that wrote the index, the walk read everything it was\nshown (`walk_errors` is zero), and no admissible file was left out\n(`lexical_unindexed` is zero). `false` means the ranking is over part of\nthe repository, and a file missing from it may be missing because it was\nnever ranked, not because nothing in it is about the query.\n\n\"Text this engine admits\" is the walk's own admission rule: a file with a\nNUL byte or that is not valid UTF-8 is not rankable and does not count\nagainst this. (A UTF-8 byte-order mark is also refused by that rule today\nand is not counted either; that is a known gap in the rule, not a claim.)\n\nAlways serialised, never omitted: a caller that cannot find this field\nis talking to a build that predates it, and must read that as \"not\nknown to be complete\".",
           "type": "boolean"
         },
         "count": {
           "format": "uint",
           "minimum": 0,
           "type": "integer"
+        },
+        "fallback_files_scanned": {
+          "description": "Newly created, stale, or unindexed files scanned on demand by streaming fallback.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "fallback_files_scored": {
+          "description": "Number of files scored live from disk during this query (including\nstale files rescored and newly created or unindexed files).",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "fallback_hits": {
+          "description": "Returned hits scored via streaming fallback rather than indexed segments.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "fallback_truncated": {
+          "description": "Set when live fallback stopped early because its file, byte, or time budget\nwas reached.",
+          "type": "boolean"
+        },
+        "fallback_used": {
+          "description": "Whether live fallback scoring ran to cover missing, partial, stale, or\nnewly created files (only for `code-v1`, never `wordpiece-30522`).",
+          "type": "boolean"
         },
         "files": {
           "items": {
@@ -554,32 +638,27 @@
           "type": "array"
         },
         "files_indexed": {
-          "description": "Documents the ranking drew on.",
           "format": "uint",
           "minimum": 0,
           "type": "integer"
         },
         "files_seen": {
-          "description": "Files the build that wrote this index reached, whether or not it could\nindex them. With `files_indexed` this is how much of the repository the\nranking covers, but read `complete` first: some files are never\nrankable by kind (binary, non-UTF-8) and are not a shortfall.",
           "format": "uint",
           "minimum": 0,
           "type": "integer"
         },
         "index_postings": {
-          "description": "Postings in the index. A size, not a verdict: whether the index covers\nthe repository is `complete`.",
           "format": "uint",
           "minimum": 0,
           "type": "integer"
         },
         "lexical_limit_reason": {
-          "description": "The ceiling that ended the build, when one did. The same strings as\n`IndexResponse::lexical_limit_reason`: `lexical_postings` and\n`lexical_bytes` for this index's own, and `files`, `duration` or\n`input_bytes` for the walk's. Null with `complete: false` means the\nshortfall is `walk_errors` or `lexical_unindexed`, not a ceiling.",
           "type": [
             "string",
             "null"
           ]
         },
         "lexical_unindexed": {
-          "description": "Files the build reached that are admissible text and are not in this\nranking: unreadable, over the read bound and text by its first 8 KiB, changed while being read, over\nthe per-document term cap, or missing from an imported encoding.",
           "format": "uint",
           "minimum": 0,
           "type": "integer"
@@ -604,13 +683,17 @@
           "type": "integer"
         },
         "stale_files": {
-          "description": "Returned files whose indexed copy no longer matches the disk.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "stale_files_rescored": {
+          "description": "Number of indexed files whose disk version changed and were rescored\nlive from disk during this query.",
           "format": "uint",
           "minimum": 0,
           "type": "integer"
         },
         "terms_dropped": {
-          "description": "Query terms past `MAX_QUERY_TERMS`, which were not used.",
           "format": "uint",
           "minimum": 0,
           "type": "integer"
@@ -621,7 +704,6 @@
           "type": "integer"
         },
         "terms_unknown": {
-          "description": "Query terms the index had never seen. Not an error — a word nothing\ncontains simply scores nothing — but a query where this equals\n`terms_total` returned zero files for a reason worth printing.",
           "format": "uint",
           "minimum": 0,
           "type": "integer"
@@ -630,11 +712,15 @@
           "type": "boolean"
         },
         "vocabulary": {
-          "description": "The term space the index speaks, echoed so a caller can tell a BM25\nranking from a learned one without asking a second question.",
           "type": "string"
         },
         "walk_errors": {
-          "description": "Directory entries the build's walk could not read. Whatever was under\none is absent from this ranking and from every count above.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "windowed_files": {
+          "description": "Live documents in the index that were indexed via windowed tokenization.",
           "format": "uint",
           "minimum": 0,
           "type": "integer"
@@ -657,7 +743,10 @@
         "terms_unknown",
         "terms_total",
         "terms_dropped",
-        "stale_files"
+        "stale_files",
+        "fallback_used",
+        "fallback_files_scored",
+        "stale_files_rescored"
       ],
       "type": "object"
     },
