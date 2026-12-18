@@ -135,6 +135,15 @@ type Event struct {
     MaxAttempts int    `json:"max_attempts,omitempty"`
     HTTPStatus  int    `json:"http_status,omitempty"`
     WaitMillis  int64  `json:"wait_ms,omitempty"`
+
+    // Run summary fields for KindRunSummary ("run.summary"): emitted once when a
+    // headless turn completes, with schema_version (currently 1), the outcome's
+    // step and tool-call counts and the tool errors, beside the usage totals
+    // (input_tokens, output_tokens, cost_nano_usd, unpriced_steps) and model.
+    SchemaVersion int `json:"schema_version,omitempty"`
+    Steps         int `json:"steps,omitempty"`
+    ToolCalls     int `json:"tool_calls,omitempty"`
+    ToolErrors    int `json:"tool_errors,omitempty"`
 }
 
 type ModelUsage struct {
