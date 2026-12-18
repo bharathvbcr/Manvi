@@ -6357,7 +6357,7 @@
             },
             "verdict": {
               "type": "string",
-              "required": true
+              "required": false
             }
           }
         },

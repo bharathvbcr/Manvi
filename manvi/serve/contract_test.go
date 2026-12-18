@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	dc "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 	"github.com/bharathvbcr/Manvi/manvi/codingagent"
@@ -131,6 +132,17 @@ var contractFieldEnums = map[fieldKey][]string{
 	{reflect.TypeFor[RefineGround](), "status"}:                {"grounded", "unavailable", "no_symbols"},
 	{reflect.TypeFor[ServeArmedFollow](), "state"}:             {"ready", "launching"},
 	{reflect.TypeFor[ServeBlockedCheckout](), "kind"}:          {"hold", "restore_failed"},
+}
+
+// contractFieldOptional marks fields of types this package does not own (and so
+// cannot tag with contract:"optional") that were added within protocol 1. Such a
+// field is optional in the contract even when the Go type always writes it: a
+// protocol 1 host may be talking to a server from before the field existed, so
+// it must not require it (checkProtocol1Additive).
+var contractFieldOptional = map[fieldKey]bool{
+	// DevCouncil's ReviewRecord gained an explicit verdict after protocol 1's
+	// PRReviewResult.review_record shape was frozen.
+	{reflect.TypeFor[dc.ReviewRecord](), "verdict"}: true,
 }
 
 // noServerControl stands in for a socket server where the contract only needs
@@ -300,6 +312,9 @@ func describeStructFields(t reflect.Type, dst map[string]*contractField, fromPoi
 		child.OmitEmpty = omitEmpty
 		child.Required = !omitEmpty
 		if fromPointerEmbed {
+			child.Required = false
+		}
+		if contractFieldOptional[fieldKey{t, name}] {
 			child.Required = false
 		}
 		applyContractTag(f, child)
