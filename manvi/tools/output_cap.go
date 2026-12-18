@@ -760,13 +760,6 @@ func capJSONObjectToBytes(toolName, text string, maxBytes int) (string, bool) {
 // trimming for JSON objects before falling back to TruncateHeadTail, a compact
 // marker, or UTF-8 clipping when maxBytes is too small for the full notice.
 func CapTextToBytes(toolName, text string, maxBytes int) (string, bool) {
-	return capTextToBytes(toolName, text, maxBytes)
-}
-
-// CapTextToBytes truncates text to fit within maxBytes, preferring JSON-aware
-// trimming for JSON objects before falling back to TruncateHeadTail, a compact
-// marker, or UTF-8 clipping when maxBytes is too small for the full notice.
-func CapTextToBytes(toolName, text string, maxBytes int) (string, bool) {
 	if maxBytes <= 0 || len(text) <= maxBytes {
 		return text, false
 	}
