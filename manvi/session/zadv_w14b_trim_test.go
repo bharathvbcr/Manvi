@@ -520,6 +520,9 @@ func readFileOf(t *testing.T, s *Store, id string) ([]byte, error) {
 		}
 		evs = append(evs, Event{Seq: seq, Type: Type(typ), At: at, Turn: turn, Step: step, Data: raw})
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	rawEvents, err := json.Marshal(evs)
 	if err != nil {
 		return nil, err

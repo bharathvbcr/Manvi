@@ -266,62 +266,9 @@ func (s *Store) loadEventsData(sessionID string, seqs []int) (map[int]json.RawMe
 		end := min(start+batchSize, len(seqs))
 		batch := seqs[start:end]
 
-		var q strings.Builder
-		q.WriteString(`SELECT seq, type, at, turn, step, data, checksum FROM events WHERE session_id = ? AND seq IN (`)
-		args := make([]any, 0, len(batch)+1)
-		args = append(args, sessionID)
-		for i, seq := range batch {
-			if i > 0 {
-				q.WriteByte(',')
-			}
-			q.WriteByte('?')
-			args = append(args, seq)
+		if err := s.loadEventsBatch(db, sessionID, batch, out); err != nil {
+			return nil, err
 		}
-		q.WriteByte(')')
-
-		rows, err := db.Query(q.String(), args...)
-		if err != nil {
-			if isSQLiteCorrupt(err) {
-				return nil, &CorruptError{Path: s.dbPath(), Detail: err.Error()}
-			}
-			return nil, fmt.Errorf("session: paging events for %s: %w", sessionID, err)
-		}
-		for rows.Next() {
-			var (
-				seq      int
-				typ      string
-				atStr    string
-				turn     int
-				step     int
-				data     []byte
-				checksum string
-			)
-			if err := rows.Scan(&seq, &typ, &atStr, &turn, &step, &data, &checksum); err != nil {
-				_ = rows.Close()
-				return nil, fmt.Errorf("session: scanning paged event: %w", err)
-			}
-			want := eventRowChecksum(sessionID, seq, Type(typ), atStr, turn, step, data)
-			if checksum != want {
-				_ = rows.Close()
-				return nil, &CorruptError{
-					Path:   s.dbPath(),
-					Detail: fmt.Sprintf("event %d checksum mismatch: stored %s, computed %s", seq, checksum, want),
-				}
-			}
-			if len(data) > 0 {
-				out[seq] = append(json.RawMessage(nil), data...)
-			} else {
-				out[seq] = nil
-			}
-		}
-		if err := rows.Err(); err != nil {
-			_ = rows.Close()
-			if isSQLiteCorrupt(err) {
-				return nil, &CorruptError{Path: s.dbPath(), Detail: err.Error()}
-			}
-			return nil, fmt.Errorf("session: paging events for %s: %w", sessionID, err)
-		}
-		_ = rows.Close()
 	}
 
 	for _, seq := range seqs {
@@ -333,6 +280,66 @@ func (s *Store) loadEventsData(sessionID string, seqs []int) (map[int]json.RawMe
 		}
 	}
 	return out, nil
+}
+
+// loadEventsBatch reads one batch of loadEventsData's rows into out. It is its
+// own function so the rows are closed by a defer when the batch ends, not when
+// every batch has been read.
+func (s *Store) loadEventsBatch(db *sql.DB, sessionID string, batch []int, out map[int]json.RawMessage) error {
+	var q strings.Builder
+	q.WriteString(`SELECT seq, type, at, turn, step, data, checksum FROM events WHERE session_id = ? AND seq IN (`)
+	args := make([]any, 0, len(batch)+1)
+	args = append(args, sessionID)
+	for i, seq := range batch {
+		if i > 0 {
+			q.WriteByte(',')
+		}
+		q.WriteByte('?')
+		args = append(args, seq)
+	}
+	q.WriteByte(')')
+
+	rows, err := db.Query(q.String(), args...)
+	if err != nil {
+		if isSQLiteCorrupt(err) {
+			return &CorruptError{Path: s.dbPath(), Detail: err.Error()}
+		}
+		return fmt.Errorf("session: paging events for %s: %w", sessionID, err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var (
+			seq      int
+			typ      string
+			atStr    string
+			turn     int
+			step     int
+			data     []byte
+			checksum string
+		)
+		if err := rows.Scan(&seq, &typ, &atStr, &turn, &step, &data, &checksum); err != nil {
+			return fmt.Errorf("session: scanning paged event: %w", err)
+		}
+		want := eventRowChecksum(sessionID, seq, Type(typ), atStr, turn, step, data)
+		if checksum != want {
+			return &CorruptError{
+				Path:   s.dbPath(),
+				Detail: fmt.Sprintf("event %d checksum mismatch: stored %s, computed %s", seq, checksum, want),
+			}
+		}
+		if len(data) > 0 {
+			out[seq] = append(json.RawMessage(nil), data...)
+		} else {
+			out[seq] = nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		if isSQLiteCorrupt(err) {
+			return &CorruptError{Path: s.dbPath(), Detail: err.Error()}
+		}
+		return fmt.Errorf("session: paging events for %s: %w", sessionID, err)
+	}
+	return nil
 }
 
 type eventHeader struct {

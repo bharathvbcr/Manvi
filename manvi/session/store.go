@@ -273,6 +273,7 @@ func (s *Store) List() ([]Summary, error) {
 			}
 			return nil, fmt.Errorf("session: listing %s: %w", s.dbPath(), err)
 		}
+		defer func() { _ = rows.Close() }()
 		for rows.Next() {
 			var (
 				id         string
@@ -280,7 +281,6 @@ func (s *Store) List() ([]Summary, error) {
 				updatedStr string
 			)
 			if err := rows.Scan(&id, &generation, &updatedStr); err != nil {
-				_ = rows.Close()
 				return nil, fmt.Errorf("session: scanning session list: %w", err)
 			}
 			updatedAt, _ := time.Parse(time.RFC3339Nano, updatedStr)
@@ -292,13 +292,11 @@ func (s *Store) List() ([]Summary, error) {
 			}
 		}
 		if err := rows.Err(); err != nil {
-			_ = rows.Close()
 			if isSQLiteCorrupt(err) {
 				return nil, &CorruptError{Path: s.dbPath(), Detail: err.Error()}
 			}
 			return nil, fmt.Errorf("session: listing %s: %w", s.dbPath(), err)
 		}
-		_ = rows.Close()
 	}
 
 	for id, info := range legacy {
@@ -767,9 +765,9 @@ func (s *Store) Save(id string, log *Log) (SaveReport, error) {
 		if err != nil {
 			return SaveReport{}, fmt.Errorf("session: preparing event insert: %w", err)
 		}
+		defer func() { _ = stmt.Close() }() // after the checked Close below, a second Close is a no-op
 		for _, r := range prepared {
 			if _, err := stmt.ExecContext(ctx, id, r.ev.Seq, string(r.ev.Type), r.atStr, r.ev.Turn, r.ev.Step, []byte(r.ev.Data), r.encodedLen, r.checksum); err != nil {
-				_ = stmt.Close()
 				return SaveReport{}, fmt.Errorf("session: inserting event %d: %w", r.ev.Seq, err)
 			}
 		}

@@ -105,7 +105,7 @@ func TestProxyBridgeChildCheck(t *testing.T) {
 		t.Fatalf("GET via bridge: %v", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	_, _ = io.ReadAll(resp.Body)
+	_, _ = io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("blocked domain status = %d, want 403 Forbidden", resp.StatusCode)
 	}
