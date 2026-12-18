@@ -74,13 +74,13 @@ func TestBundleNeverRendersItself(t *testing.T) {
 
 func TestResolveBundleBedrockEnvOverridesAndStatuses(t *testing.T) {
 	const (
-		envAK     = "AKIA-ENV-ACCESS-KEY-01"
-		envSK     = "env-secret-access-key-012345"
-		envST     = "env-session-token-0123456789"
-		ovAK      = "AKIA-OVERRIDE-ACCESS-KEY-99"
-		ovSK      = "override-secret-access-key-99"
-		ovST      = "override-session-token-99999"
-		ovBearer  = "bedrock-bearer-token-override-123"
+		envAK    = "AKIA-ENV-ACCESS-KEY-01"
+		envSK    = "env-secret-access-key-012345"
+		envST    = "env-session-token-0123456789"
+		ovAK     = "AKIA-OVERRIDE-ACCESS-KEY-99"
+		ovSK     = "override-secret-access-key-99"
+		ovST     = "override-session-token-99999"
+		ovBearer = "bedrock-bearer-token-override-123"
 	)
 
 	// 1. Environment resolution of STS/SSO temporary credentials.
@@ -187,15 +187,15 @@ func TestResolveBundleBedrockEnvOverridesAndStatuses(t *testing.T) {
 
 func TestWatchAllScrubsAllSecretRolesAndExcludesRoutingFields(t *testing.T) {
 	secrets := map[string]string{
-		"ANTHROPIC_API_KEY":          "sk-ant-primary-secret-0123456789",
-		"ANTHROPIC_AUTH_TOKEN":       "ant-auth-related-bearer-01234567",
-		AnthropicFallbackKeyEnv:      "sk-ant-fallback-secret-987654321",
-		"XAI_API_KEY":                "xai-primary-secret-value-1111111",
-		"GROK_API_KEY":               "grok-secondary-secret-val-222222",
-		"AWS_BEARER_TOKEN_BEDROCK":   "bedrock-bearer-secret-3333333333",
-		"AWS_ACCESS_KEY_ID":          "AKIAWATCHALLCOMPANION01",
-		"AWS_SECRET_ACCESS_KEY":      "aws-secret-access-key-4444444444",
-		"AWS_SESSION_TOKEN":          "aws-session-token-55555555555555",
+		"ANTHROPIC_API_KEY":        "sk-ant-primary-secret-0123456789",
+		"ANTHROPIC_AUTH_TOKEN":     "ant-auth-related-bearer-01234567",
+		AnthropicFallbackKeyEnv:    "sk-ant-fallback-secret-987654321",
+		"XAI_API_KEY":              "xai-primary-secret-value-1111111",
+		"GROK_API_KEY":             "grok-secondary-secret-val-222222",
+		"AWS_BEARER_TOKEN_BEDROCK": "bedrock-bearer-secret-3333333333",
+		"AWS_ACCESS_KEY_ID":        "AKIAWATCHALLCOMPANION01",
+		"AWS_SECRET_ACCESS_KEY":    "aws-secret-access-key-4444444444",
+		"AWS_SESSION_TOKEN":        "aws-session-token-55555555555555",
 	}
 	routing := map[string]string{
 		AnthropicWorkspaceEnv:         "wrkspc_primary_routing_value",

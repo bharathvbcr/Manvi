@@ -206,12 +206,12 @@ func reviewCommandWithModule(ctx context.Context, out, notes io.Writer, reg *fla
 		maxSpendUSD    float64
 		maxSpendNano   int64
 		ledgerPath     string
-		timeout           time.Duration
-		allowEgress       string
-		noDevMap          bool
-		noDevCouncil      bool
-		asJSON            bool
-		showHelp          bool
+		timeout        time.Duration
+		allowEgress    string
+		noDevMap       bool
+		noDevCouncil   bool
+		asJSON         bool
+		showHelp       bool
 	)
 
 	fs.StringVar(&checkoutPath, "checkout", "", "git checkout path")
@@ -343,17 +343,17 @@ func reviewCommandWithModule(ctx context.Context, out, notes io.Writer, reg *fla
 	}
 
 	params := serve.PRReviewParams{
-		CheckoutPath:     absCheckout,
-		BaseSHA:          baseSHA,
-		HeadSHA:          headSHA,
-		Repository:       strings.TrimSpace(repository),
-		PullNumber:       pullNumber,
-		Title:            title,
-		Description:      description,
-		TaskID:           strings.TrimSpace(taskID),
-		Rubric:           rubric,
-		EgressConsent:    egressConsent,
-		CoveragePath:     coveragePath,
+		CheckoutPath:      absCheckout,
+		BaseSHA:           baseSHA,
+		HeadSHA:           headSHA,
+		Repository:        strings.TrimSpace(repository),
+		PullNumber:        pullNumber,
+		Title:             title,
+		Description:       description,
+		TaskID:            strings.TrimSpace(taskID),
+		Rubric:            rubric,
+		EgressConsent:     egressConsent,
+		CoveragePath:      coveragePath,
 		RequiredChecks:    requiredChecks,
 		RunAffectedTests:  &affectedTests,
 		DisableDevMap:     noDevMap,
