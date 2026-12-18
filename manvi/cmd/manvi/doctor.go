@@ -633,6 +633,9 @@ var (
 	probeContainmentLauncher = func(ctx context.Context, _ string) error {
 		return sandbox.ProbeLauncher(ctx)
 	}
+	probeAllowlistTransport = func(ctx context.Context) error {
+		return sandbox.ProbeAllowlistTransport(ctx)
+	}
 )
 
 // reportExecContainment prints the effective containment mode, its origin, any
@@ -657,6 +660,13 @@ func reportExecContainment(ctx context.Context, out io.Writer, reg *flags.Regist
 		}
 		_, _ = fmt.Fprintf(out, "                  launcher ready: %s\n", path)
 	}
+	reportAllowlistTransport := func() {
+		if err := probeAllowlistTransport(ctx); err != nil {
+			_, _ = fmt.Fprintf(out, "                  allowlist egress transport UNAVAILABLE: %v\n", err)
+			return
+		}
+		_, _ = fmt.Fprintf(out, "                  allowlist egress transport ready: %s\n", sandbox.PastaPath)
+	}
 
 	switch mode {
 	case execContainmentSecrets:
@@ -672,6 +682,7 @@ func reportExecContainment(ctx context.Context, out io.Writer, reg *flags.Regist
 			reportLauncher(sandbox.SandboxExecPath, true)
 		case "linux":
 			reportLauncher(sandbox.BwrapPath, true)
+			reportAllowlistTransport()
 		default:
 			_, _ = fmt.Fprintf(out, "                  UNAVAILABLE: local OS containment is unsupported on %s — contained shell and verify commands will be refused\n", goos)
 		}
@@ -681,6 +692,7 @@ func reportExecContainment(ctx context.Context, out io.Writer, reg *flags.Regist
 			reportLauncher(sandbox.SandboxExecPath, false)
 		case "linux":
 			reportLauncher(sandbox.BwrapPath, false)
+			reportAllowlistTransport()
 		default:
 			_, _ = fmt.Fprintf(out, "                  launcher UNAVAILABLE: no local OS containment launcher on %s\n", goos)
 		}

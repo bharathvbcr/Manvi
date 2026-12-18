@@ -34,6 +34,11 @@ updates:
     directory: /manvi
     schedule:
       interval: weekly
+    groups:
+      devcouncil-modules:
+        patterns:
+          - "github.com/bharathvbcr/DevCouncil*"
+          - "github.com/bharathvbcr/gusset*"
     commit-message:
       prefix: ""
     labels: []

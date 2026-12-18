@@ -96,70 +96,172 @@ func scrubReviewToolOutput(ctx context.Context, text string, dcScrubber *dcredac
 
 // filterSecretPathsInDevmapJSON removes any entry referencing a path matching
 // policy.SecretPathSpelling from a DevMap JSON payload before it is returned
-// to a reviewer persona.
-func filterSecretPathsInDevmapJSON(raw []byte) (string, error) {
+// to a reviewer persona, returning the filtered JSON and the count of withheld
+// entries.
+func filterSecretPathsInDevmapJSON(raw []byte) (string, int, error) {
 	trimmed := strings.TrimSpace(string(raw))
 	if trimmed == "" {
-		return "", nil
+		return "{}", 0, nil
 	}
 	var doc any
 	if err := json.Unmarshal([]byte(trimmed), &doc); err != nil {
-		return "", fmt.Errorf("invalid devmap JSON payload: %w", err)
+		return "", 0, fmt.Errorf("invalid devmap JSON payload: %w", err)
 	}
-	filtered, _ := filterSecretPathsValue(doc)
-	encoded, err := json.Marshal(filtered)
+	filtered, keep, withheld := filterSecretPathsValue(doc)
+	if !keep {
+		filtered = nil
+	}
+	encoded, err := json.Marshal(filtered, json.Deterministic(true))
 	if err != nil {
-		return "", fmt.Errorf("re-encode filtered devmap payload: %w", err)
+		return "", 0, fmt.Errorf("re-encode filtered devmap payload: %w", err)
 	}
-	return string(encoded), nil
+	return string(encoded), withheld, nil
 }
 
-func filterSecretPathsValue(v any) (any, bool) {
+func filterSecretPathsValue(v any) (any, bool, int) {
 	switch x := v.(type) {
 	case map[string]any:
 		for _, k := range []string{"path", "file", "file_path", "Path", "File", "FilePath"} {
 			if rawPath, ok := x[k].(string); ok && policy.SecretPathSpelling(rawPath) {
-				return nil, false
+				return nil, false, 1
 			}
 		}
 		out := make(map[string]any, len(x))
+		withheld := 0
 		for k, val := range x {
 			if policy.SecretPathSpelling(k) {
+				withheld++
 				continue
 			}
-			fv, keep := filterSecretPathsValue(val)
+			fv, keep, w := filterSecretPathsValue(val)
+			withheld += w
 			if keep {
 				out[k] = fv
 			}
 		}
-		return out, true
+		return out, true, withheld
 	case []any:
 		out := make([]any, 0, len(x))
+		withheld := 0
 		for _, item := range x {
 			if s, ok := item.(string); ok && policy.SecretPathSpelling(s) {
+				withheld++
 				continue
 			}
-			fv, keep := filterSecretPathsValue(item)
+			fv, keep, w := filterSecretPathsValue(item)
+			withheld += w
 			if keep {
 				out = append(out, fv)
 			}
 		}
-		return out, true
+		return out, true, withheld
 	case string:
 		if policy.SecretPathSpelling(x) {
-			return "[WITHHELD_SECRET_PATH]", true
+			return "[WITHHELD_SECRET_PATH]", true, 1
 		}
-		return x, true
+		return x, true, 0
 	default:
-		return v, true
+		return v, true, 0
 	}
+}
+
+// prReviewDevmapEnvelope wraps read-only DevMap tool answers with protected
+// completeness and index-freshness metadata matching manvi/devcouncil/codegraph.go
+// and tools.protectedJSONKeys.
+type prReviewDevmapEnvelope struct {
+	IndexNotice     string         `json:"index_notice,omitempty"`
+	IndexGeneration *int           `json:"index_generation,omitempty"`
+	Stale           bool           `json:"stale,omitzero"`
+	Withheld        int            `json:"withheld,omitzero"`
+	AnswerIsPartial bool           `json:"answer_is_partial,omitzero"`
+	Answer          jsontext.Value `json:"answer"`
+}
+
+func formatPRReviewDevmapResult(
+	ctx context.Context,
+	toolName string,
+	adv mapclient.AdvancedResult,
+	root, headSHA, blastSince string,
+	dcScrubber *dcredact.Scrubber,
+	scrubber redact.CredentialCleaner,
+) tools.Result {
+	filtered, withheld, filterErr := filterSecretPathsInDevmapJSON(adv.Data)
+	if filterErr != nil {
+		return tools.Result{Text: fmt.Sprintf("%s filtering failed: %v", toolName, filterErr), IsError: true}
+	}
+
+	env := prReviewDevmapEnvelope{
+		Withheld: withheld,
+		Answer:   jsontext.Value(filtered),
+	}
+	if withheld > 0 {
+		env.AnswerIsPartial = true
+	}
+
+	var notices []string
+	if adv.Index == nil {
+		env.Stale = true
+		env.AnswerIsPartial = true
+		notices = append(notices, "DevMap did not report index freshness metadata; treat this answer as potentially stale")
+	} else {
+		gen := adv.Index.GenerationID
+		env.IndexGeneration = &gen
+		if !adv.Index.IsFresh {
+			env.Stale = true
+			env.AnswerIsPartial = true
+			notices = append(notices, fmt.Sprintf("DevMap index generation %d is stale relative to the checkout", gen))
+		}
+	}
+
+	if toolName == toolReviewDevmapImpact {
+		if rep, repoRoot, parseErr := parsePRBlast(adv.Data); parseErr == nil {
+			if headSHA != "" {
+				if indexed := rep.Head(); indexed != headSHA {
+					env.Stale = true
+					env.AnswerIsPartial = true
+					notices = append(notices, fmt.Sprintf("DevMap index is built at %q, not at the reviewed head %s", indexed, headSHA))
+				}
+			}
+			if blastSince != "" {
+				if start := prBlastStart(rep); !prSameRevision(start, blastSince) {
+					env.Stale = true
+					env.AnswerIsPartial = true
+					notices = append(notices, fmt.Sprintf("DevMap measured the change from %q, not from %s as asked", start, blastSince))
+				}
+			}
+			if root != "" && !samePRReviewRoot(repoRoot, root) {
+				env.Stale = true
+				env.AnswerIsPartial = true
+				notices = append(notices, fmt.Sprintf("DevMap answered for %q, not the review checkout %q", repoRoot, root))
+			}
+		} else if headSHA != "" || root != "" {
+			env.Stale = true
+			env.AnswerIsPartial = true
+			notices = append(notices, fmt.Sprintf("DevMap blast metadata could not be verified against reviewed head/checkout: %v", parseErr))
+		}
+	}
+
+	if len(notices) > 0 {
+		env.IndexNotice = strings.Join(notices, "; ")
+	}
+
+	encoded, err := json.Marshal(env, json.Deterministic(true))
+	if err != nil {
+		return tools.Result{Text: fmt.Sprintf("%s envelope encoding failed: %v", toolName, err), IsError: true}
+	}
+	scrubbed, scrubErr := scrubReviewToolOutput(ctx, string(encoded), dcScrubber, scrubber)
+	if scrubErr != nil {
+		return tools.Result{Text: scrubErr.Error(), IsError: true}
+	}
+	capped, _ := tools.CapTextToBytes(toolName, scrubbed, maxReviewDevmapBytes)
+	return tools.Result{Text: capped}
 }
 
 // buildPRReviewToolRegistry builds a fresh, strictly read-only tools.Registry
 // exposing only bounded dcgrep and DevMap tools for a reviewer persona. No
 // write, edit, delete, or shell-mutation tools are ever registered. Every tool
 // enforces policy.SecretPathSpelling and dcredact scrubbing before egress.
-func buildPRReviewToolRegistry(b *bus.Bus, grepClient PRReviewGrepClient, devmapClient DevmapClient, dcScrubber *dcredact.Scrubber, scrubber redact.CredentialCleaner) (*tools.Registry, error) {
+func buildPRReviewToolRegistry(b *bus.Bus, root, headSHA string, grepClient PRReviewGrepClient, devmapClient DevmapClient, dcScrubber *dcredact.Scrubber, scrubber redact.CredentialCleaner) (*tools.Registry, error) {
 	reg := tools.NewRegistry(b)
 	if scrubber != nil {
 		reg.SetScrubber(scrubber.Clean)
@@ -208,8 +310,10 @@ func buildPRReviewToolRegistry(b *bus.Bus, grepClient PRReviewGrepClient, devmap
 					}
 				}
 				limit := args.MaxMatches
-				if limit <= 0 || limit > maxReviewGrepMatches {
+				if limit <= 0 {
 					limit = 20
+				} else if limit > maxReviewGrepMatches {
+					limit = maxReviewGrepMatches
 				}
 				res, err := grepClient.Search(ctx, dcgrep.Request{
 					Pattern:      args.Pattern,
@@ -230,6 +334,7 @@ func buildPRReviewToolRegistry(b *bus.Bus, grepClient PRReviewGrepClient, devmap
 				var out strings.Builder
 				kept := 0
 				withheld := 0
+				byteTruncated := false
 				var body strings.Builder
 				for _, m := range res.Matches {
 					if policy.SecretPathSpelling(m.Path) {
@@ -238,13 +343,14 @@ func buildPRReviewToolRegistry(b *bus.Bus, grepClient PRReviewGrepClient, devmap
 					}
 					line := fmt.Sprintf("%s:%d: %s\n", m.Path, m.LineNumber, strings.TrimRight(m.Line, "\r\n"))
 					if body.Len()+len(line) > maxReviewGrepOutputBytes {
+						byteTruncated = true
 						body.WriteString("... (output truncated)\n")
 						break
 					}
 					body.WriteString(line)
 					kept++
 				}
-				fmt.Fprintf(&out, "dcgrep matches=%d withheld_secret_paths=%d truncated=%t\n", kept, withheld, res.Truncated)
+				fmt.Fprintf(&out, "dcgrep matches=%d withheld_secret_paths=%d truncated=%t\n", kept, withheld, res.Truncated || byteTruncated)
 				out.WriteString(body.String())
 				scrubbed, scrubErr := scrubReviewToolOutput(ctx, out.String(), dcScrubber, scrubber)
 				if scrubErr != nil {
@@ -297,18 +403,7 @@ func buildPRReviewToolRegistry(b *bus.Bus, grepClient PRReviewGrepClient, devmap
 				// An outline names other files (imports, includes) as well as
 				// its own symbols: it is filtered by the same secret-path rule
 				// as the impact answer before it can reach the provider.
-				out, filterErr := filterSecretPathsInDevmapJSON(adv.Data)
-				if filterErr != nil {
-					return tools.Result{Text: fmt.Sprintf("devmap outline filtering failed: %v", filterErr), IsError: true}
-				}
-				if len(out) > maxReviewDevmapBytes {
-					out = out[:maxReviewDevmapBytes] + "\n... (truncated)"
-				}
-				scrubbed, scrubErr := scrubReviewToolOutput(ctx, out, dcScrubber, scrubber)
-				if scrubErr != nil {
-					return tools.Result{Text: scrubErr.Error(), IsError: true}
-				}
-				return tools.Result{Text: scrubbed}
+				return formatPRReviewDevmapResult(ctx, toolReviewDevmapOutline, adv, root, headSHA, "", dcScrubber, scrubber)
 			},
 		}); err != nil {
 			return nil, fmt.Errorf("register %s: %w", toolReviewDevmapOutline, err)
@@ -354,19 +449,7 @@ func buildPRReviewToolRegistry(b *bus.Bus, grepClient PRReviewGrepClient, devmap
 				if err != nil {
 					return tools.Result{Text: fmt.Sprintf("devmap blast failed: %v", err), IsError: true}
 				}
-				filtered, filterErr := filterSecretPathsInDevmapJSON(adv.Data)
-				if filterErr != nil {
-					return tools.Result{Text: fmt.Sprintf("devmap blast filtering failed: %v", filterErr), IsError: true}
-				}
-				out := filtered
-				if len(out) > maxReviewDevmapBytes {
-					out = out[:maxReviewDevmapBytes] + "\n... (truncated)"
-				}
-				scrubbed, scrubErr := scrubReviewToolOutput(ctx, out, dcScrubber, scrubber)
-				if scrubErr != nil {
-					return tools.Result{Text: scrubErr.Error(), IsError: true}
-				}
-				return tools.Result{Text: scrubbed}
+				return formatPRReviewDevmapResult(ctx, toolReviewDevmapImpact, adv, root, headSHA, args.Since, dcScrubber, scrubber)
 			},
 		}); err != nil {
 			return nil, fmt.Errorf("register %s: %w", toolReviewDevmapImpact, err)
