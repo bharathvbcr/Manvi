@@ -62,9 +62,9 @@ func parseTUIArgs(args []string) (tuiOptions, error) {
 	if p == "" && fs.NArg() > 0 {
 		p = strings.TrimSpace(strings.Join(fs.Args(), " "))
 	}
-	pm := strings.TrimSpace(*permMode)
-	if pm == "" {
-		pm = strings.TrimSpace(*mode)
+	pm, err := resolvePermissionModeFlags(*permMode, *mode)
+	if err != nil {
+		return tuiOptions{}, fmt.Errorf("manvi tui: %w", err)
 	}
 	return tuiOptions{
 		prompt:         p,
@@ -78,6 +78,9 @@ func runTUI(reg *flags.Registry, args []string) error {
 	opts, err := parseTUIArgs(args)
 	if err != nil {
 		return err
+	}
+	if err := applyPermissionMode(reg, opts.permissionMode); err != nil {
+		return fmt.Errorf("manvi tui: %w", err)
 	}
 	host := &harnessHost{
 		reg:          reg,
@@ -1053,11 +1056,15 @@ func (h *harnessHost) NewSession(ctx context.Context) (string, string, error) {
 			return "", "", fmt.Errorf("this session could not be given a durable identifier: %w", err)
 		}
 	}
+	var approver ui.Approver
+	if h.runner != nil {
+		approver = h.runner.Approver(id)
+	}
 	var s *tuiSession
 	if resumedLog != nil {
-		s, err = newSessionStateWithLog(h.reg, id, storeID, resumedLog, h.runner.Approver(id)) //nolint:contextcheck // buildMCP's only context goes to mcp.Manager.Discover, which never reads it
+		s, err = newSessionStateWithLog(h.reg, id, storeID, resumedLog, approver) //nolint:contextcheck // buildMCP's only context goes to mcp.Manager.Discover, which never reads it
 	} else {
-		s, err = newSessionState(h.reg, id, storeID, h.runner.Approver(id)) //nolint:contextcheck // buildMCP's only context goes to mcp.Manager.Discover, which never reads it
+		s, err = newSessionState(h.reg, id, storeID, approver) //nolint:contextcheck // buildMCP's only context goes to mcp.Manager.Discover, which never reads it
 	}
 	if err != nil {
 		return "", "", err
@@ -1079,6 +1086,9 @@ func (h *harnessHost) NewSession(ctx context.Context) (string, string, error) {
 	h.announceOnce.Do(func() { h.firstSession <- s.id })
 
 	posture, _, _ := h.reg.String(flags.HarnessPosture)
+	if h.isPlanMode() {
+		posture = permissionModePlan
+	}
 	provider, _, _ := h.reg.String(flags.LLMDefaultProvider)
 	model, unresolved := h.describeModel(provider)
 	// Weakened settings ride on the session's opening event rather than a
@@ -1915,6 +1925,7 @@ func (h *harnessHost) Submit(ctx context.Context, sessionID, text string) error 
 	loop, err := newTurnLoop(turnFace{
 		maxTokens: tuiMaxTokens(at.provider.Name()),
 		maxSteps:  maxSteps(h.reg),
+		readOnly:  h.isPlanMode(),
 		check: &sensor{
 			native:  s.native,
 			log:     s.log,
@@ -1985,6 +1996,10 @@ func (h *harnessHost) Submit(ctx context.Context, sessionID, text string) error 
 	return nil
 }
 
+func (h *harnessHost) isPlanMode() bool {
+	return isPlanPermissionMode(h.initialOpts.permissionMode)
+}
+
 // prepareTurn assembles what one submission's turn runs with — the system
 // prompt, recorded with any fault in its assembly, the projected turn-scoped
 // tool registry, and the sub-agent runner re-attached to the session's current
@@ -1997,6 +2012,9 @@ func (h *harnessHost) prepareTurn(ctx context.Context, s *tuiSession, sessionID 
 	surface := buildTurnSurface(s.pipeline, coreOnly, dynamicToolsEnabled(h.reg, at.provider.Name()), s.dynamicTools)
 	turnTools := surface.tools
 	dynamic := surface.dynamic
+	if h.isPlanMode() {
+		turnTools = readOnlyTools(turnTools)
+	}
 	if dynamic {
 		prepareSessionTools(h.reg, s.log, turnTools, at.provider.Name())
 	}

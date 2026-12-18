@@ -10,9 +10,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/session"
+	"github.com/bharathvbcr/Manvi/manvi/tools"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
 
@@ -313,12 +315,353 @@ func TestParseTUIArgsAndLeadingFlags(t *testing.T) {
 	if opts.prompt != "fix the bug" || opts.resume != "abc123" || opts.permissionMode != "auto" {
 		t.Fatalf("unexpected opts: %+v", opts)
 	}
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--permission-mode", "plan"}, permissionModePlan},
+		{[]string{"--mode", "ASK"}, permissionModeAsk},
+		{[]string{"--permission-mode", "auto", "--mode", "AUTO"}, permissionModeAuto},
+		{[]string{"--mode", " full-access "}, permissionModeFullAccess},
+	} {
+		got, err := parseTUIArgs(tc.args)
+		if err != nil {
+			t.Fatalf("parseTUIArgs(%v) unexpected error: %v", tc.args, err)
+		}
+		if got.permissionMode != tc.want {
+			t.Fatalf("parseTUIArgs(%v).permissionMode = %q, want %q", tc.args, got.permissionMode, tc.want)
+		}
+	}
+	if _, err := parseTUIArgs([]string{"--permission-mode", "bogus"}); err == nil {
+		t.Fatal("expected parse error for unknown --permission-mode")
+	} else {
+		for _, valid := range []string{"plan", "ask", "auto", "full-access"} {
+			if !strings.Contains(err.Error(), valid) {
+				t.Fatalf("parse error %q does not list valid value %q", err.Error(), valid)
+			}
+		}
+	}
+	if _, err := parseTUIArgs([]string{"--mode", "bogus"}); err == nil {
+		t.Fatal("expected parse error for unknown --mode")
+	}
+	if _, err := parseTUIArgs([]string{"--permission-mode", "plan", "--mode", "auto"}); err == nil {
+		t.Fatal("expected parse error for conflicting --permission-mode and --mode")
+	} else if !strings.Contains(err.Error(), "conflicting") {
+		t.Fatalf("expected conflict message, got %q", err.Error())
+	}
 	if !isLeadingTUIFlag("--prompt") || !isLeadingTUIFlag("--resume=abc") || !isLeadingTUIFlag("--permission-mode") {
 		t.Fatal("expected leading TUI flags to be recognized")
 	}
 	if isLeadingTUIFlag("doctor") || isLeadingTUIFlag("acp") {
 		t.Fatal("subcommands must not be treated as leading TUI flags")
 	}
+}
+
+func TestParseACPArgsPermissionModes(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--mode", "plan"}, permissionModePlan},
+		{[]string{"--permission-mode", "ASK"}, permissionModeAsk},
+		{[]string{"--mode", "auto", "--permission-mode", "auto"}, permissionModeAuto},
+		{[]string{"--permission-mode", "full-access"}, permissionModeFullAccess},
+		{nil, ""},
+	} {
+		opts, showHelp, err := parseACPArgs(tc.args)
+		if err != nil {
+			t.Fatalf("parseACPArgs(%v) unexpected error: %v", tc.args, err)
+		}
+		if showHelp {
+			t.Fatalf("parseACPArgs(%v) unexpectedly requested help", tc.args)
+		}
+		if opts.mode != tc.want {
+			t.Fatalf("parseACPArgs(%v).mode = %q, want %q", tc.args, opts.mode, tc.want)
+		}
+	}
+
+	if _, _, err := parseACPArgs([]string{"--mode", "invalid"}); err == nil {
+		t.Fatal("expected parse error for unknown ACP --mode")
+	} else {
+		for _, valid := range []string{"plan", "ask", "auto", "full-access"} {
+			if !strings.Contains(err.Error(), valid) {
+				t.Fatalf("ACP parse error %q does not list valid value %q", err.Error(), valid)
+			}
+		}
+	}
+	if _, _, err := parseACPArgs([]string{"--permission-mode", "invalid"}); err == nil {
+		t.Fatal("expected parse error for unknown ACP --permission-mode")
+	}
+	if _, _, err := parseACPArgs([]string{"--mode", "plan", "--permission-mode", "full-access"}); err == nil {
+		t.Fatal("expected parse error for conflicting ACP --mode and --permission-mode")
+	} else if !strings.Contains(err.Error(), "conflicting") {
+		t.Fatalf("expected conflict error, got %q", err.Error())
+	}
+}
+
+func TestYoloConflictsWithNonFullAccessPermissionMode(t *testing.T) {
+	t.Chdir(t.TempDir())
+	for _, argv := range [][]string{
+		{"--yolo", "--permission-mode", "plan"},
+		{"--permission-mode", "plan", "--yolo"},
+		{"--yolo", "tui", "--mode", "ask"},
+		{"tui", "--yolo", "--permission-mode", "auto"},
+		{"--yolo", "acp", "--mode", "plan"},
+		{"acp", "--yolo", "--permission-mode", "ask"},
+	} {
+		var out, notes bytes.Buffer
+		err := run(&out, &notes, argv)
+		if err == nil {
+			t.Fatalf("run(%v) succeeded, want conflict error", argv)
+		}
+		if !strings.Contains(err.Error(), "conflicting flags") {
+			t.Fatalf("run(%v) error = %q, want conflicting flags error", argv, err.Error())
+		}
+	}
+
+	// --yolo combined with full-access is compatible.
+	for _, argv := range [][]string{
+		{"--permission-mode", "full-access"},
+		{"tui", "--mode", "full-access"},
+		{"acp", "--mode", "full-access"},
+	} {
+		if err := validateYoloPermissionModeConflict(true, argv); err != nil {
+			t.Fatalf("validateYoloPermissionModeConflict(true, %v) unexpected error: %v", argv, err)
+		}
+	}
+}
+
+func TestTUIPermissionModeRuntimeEnforcement(t *testing.T) {
+	t.Chdir(t.TempDir())
+
+	t.Run("posture mapping and session start banner", func(t *testing.T) {
+		for _, tc := range []struct {
+			mode       string
+			wantReg    string
+			wantBanner string
+			initialReg string
+		}{
+			{mode: "", initialReg: flags.PostureStrict, wantReg: flags.PostureStrict, wantBanner: flags.PostureStrict},
+			{mode: permissionModePlan, initialReg: flags.PostureDev, wantReg: flags.PostureStrict, wantBanner: permissionModePlan},
+			{mode: permissionModeAsk, initialReg: flags.PostureDev, wantReg: flags.PostureStrict, wantBanner: flags.PostureStrict},
+			{mode: permissionModeAuto, initialReg: flags.PostureStrict, wantReg: flags.PostureDev, wantBanner: flags.PostureDev},
+			{mode: permissionModeFullAccess, initialReg: flags.PostureStrict, wantReg: flags.PostureYolo, wantBanner: flags.PostureYolo},
+		} {
+			t.Run("mode="+tc.mode, func(t *testing.T) {
+				reg := newTestRegistry(t)
+				if err := reg.Set(flags.Human, flags.HarnessPosture, tc.initialReg); err != nil {
+					t.Fatalf("set initial posture: %v", err)
+				}
+				if err := applyPermissionMode(reg, tc.mode); err != nil {
+					t.Fatalf("applyPermissionMode(%q): %v", tc.mode, err)
+				}
+				gotPosture, _, err := reg.String(flags.HarnessPosture)
+				if err != nil {
+					t.Fatalf("read posture: %v", err)
+				}
+				if gotPosture != tc.wantReg {
+					t.Fatalf("registry posture = %q, want %q", gotPosture, tc.wantReg)
+				}
+
+				sink := &capturingSink{}
+				h := &harnessHost{
+					reg:          reg,
+					sessions:     map[string]*tuiSession{},
+					firstSession: make(chan string, 1),
+					initialOpts:  tuiOptions{permissionMode: tc.mode},
+					sinks:        func(string) ui.Sink { return sink },
+				}
+				if _, _, err := h.NewSession(context.Background()); err != nil {
+					t.Fatalf("NewSession: %v", err)
+				}
+				var start *ui.Event
+				for i := range sink.events {
+					if sink.events[i].Kind == ui.KindSessionStart {
+						start = &sink.events[i]
+						break
+					}
+				}
+				if start == nil {
+					t.Fatalf("no KindSessionStart emitted: %+v", sink.events)
+				}
+				if start.Posture != tc.wantBanner {
+					t.Fatalf("KindSessionStart.Posture = %q, want %q", start.Posture, tc.wantBanner)
+				}
+			})
+		}
+	})
+
+	t.Run("plan mode withholds write tools in prepareTurn", func(t *testing.T) {
+		reg := newTestRegistry(t)
+		native, pipeline, err := nativeTools(reg)
+		if err != nil {
+			t.Fatalf("nativeTools: %v", err)
+		}
+		if err := pipeline.Register(tools.Tool{
+			Schema:   llm.ToolSchema{Name: "test_read_only", Description: "read"},
+			Group:    tools.GroupCore,
+			ReadOnly: true,
+			Handler:  func(context.Context, tools.Call) tools.Result { return tools.Result{} },
+		}); err != nil {
+			t.Fatalf("register read-only tool: %v", err)
+		}
+		if err := pipeline.Register(tools.Tool{
+			Schema:   llm.ToolSchema{Name: "test_write_tool", Description: "write"},
+			Group:    tools.GroupCore,
+			ReadOnly: false,
+			Handler:  func(context.Context, tools.Call) tools.Result { return tools.Result{} },
+		}); err != nil {
+			t.Fatalf("register write tool: %v", err)
+		}
+
+		prov := &scriptedProvider{name: "test-plan-provider"}
+		models := llm.NewRegistry()
+		if err := models.Register(prov); err != nil {
+			t.Fatalf("register provider: %v", err)
+		}
+		host := &harnessHost{
+			reg:         reg,
+			sessions:    map[string]*tuiSession{},
+			initialOpts: tuiOptions{permissionMode: permissionModePlan},
+		}
+		s := &tuiSession{
+			id:       "S1",
+			log:      newSessionLog(),
+			native:   native,
+			pipeline: pipeline,
+			subMeter: &subAgentMeter{},
+		}
+		at := attached{provider: prov, registry: models, model: "scripted"}
+
+		_, _, turnTools, _, err := host.prepareTurn(context.Background(), s, "S1", at)
+		if err != nil {
+			t.Fatalf("prepareTurn: %v", err)
+		}
+		if !turnTools.Has("test_read_only") {
+			t.Fatal("plan mode dropped read-only tool")
+		}
+		if turnTools.Has("test_write_tool") {
+			t.Fatal("plan mode exposed mutating test_write_tool")
+		}
+		if turnTools.Has("devcouncil_write_file") || turnTools.Has("devcouncil_edit_file") {
+			t.Fatal("plan mode exposed native file mutation tools")
+		}
+		// Every remaining tool must be read-only.
+		if len(turnTools.Schemas()) != len(turnTools.ReadOnlySchemas()) {
+			t.Fatalf("plan mode turnTools has %d schemas but only %d are read-only",
+				len(turnTools.Schemas()), len(turnTools.ReadOnlySchemas()))
+		}
+	})
+}
+
+func TestACPPermissionModeRuntimeEnforcement(t *testing.T) {
+	t.Chdir(t.TempDir())
+
+	t.Run("acpCommand applies posture and preserves default when omitted", func(t *testing.T) {
+		for _, tc := range []struct {
+			args       []string
+			initialReg string
+			wantReg    string
+		}{
+			{args: nil, initialReg: flags.PostureStrict, wantReg: flags.PostureStrict},
+			{args: []string{"--mode", "plan"}, initialReg: flags.PostureDev, wantReg: flags.PostureStrict},
+			{args: []string{"--mode", "ask"}, initialReg: flags.PostureDev, wantReg: flags.PostureStrict},
+			{args: []string{"--mode", "auto"}, initialReg: flags.PostureStrict, wantReg: flags.PostureDev},
+			{args: []string{"--permission-mode", "full-access"}, initialReg: flags.PostureStrict, wantReg: flags.PostureYolo},
+		} {
+			reg := newTestRegistry(t)
+			if err := reg.Set(flags.Human, flags.HarnessPosture, tc.initialReg); err != nil {
+				t.Fatalf("set initial posture: %v", err)
+			}
+			var out bytes.Buffer
+			if err := acpCommand(strings.NewReader(""), &out, io.Discard, reg, tc.args); err != nil {
+				t.Fatalf("acpCommand(%v): %v", tc.args, err)
+			}
+			got, _, err := reg.String(flags.HarnessPosture)
+			if err != nil {
+				t.Fatalf("read posture: %v", err)
+			}
+			if got != tc.wantReg {
+				t.Fatalf("acpCommand(%v) posture = %q, want %q", tc.args, got, tc.wantReg)
+			}
+		}
+	})
+
+	t.Run("plan mode denies mutating approvals without prompting client", func(t *testing.T) {
+		var out bytes.Buffer
+		srv := newACPServer(strings.NewReader(""), &out, io.Discard, newTestRegistry(t), acpOptions{
+			stdio: true,
+			mode:  permissionModePlan,
+		})
+		approver := &acpApprover{server: srv, sessionID: "sess-plan"}
+
+		dec, err := approver.Approve(context.Background(), ui.Request{
+			ID: "mut-1", Rule: "outside_scope", Path: "main.go", Grantable: true,
+		})
+		if err != nil {
+			t.Fatalf("Approve: %v", err)
+		}
+		if dec.Allow {
+			t.Fatal("plan mode allowed a mutating approval request")
+		}
+		if !strings.Contains(dec.Reason, "plan mode") {
+			t.Fatalf("reason = %q, want plan mode explanation", dec.Reason)
+		}
+		if out.Len() != 0 {
+			t.Fatalf("plan mode sent unexpected RPC frame to client: %q", out.String())
+		}
+	})
+
+	t.Run("full-access still enforces hard deny rules", func(t *testing.T) {
+		reg := newTestRegistry(t)
+		if err := applyPermissionMode(reg, permissionModeFullAccess); err != nil {
+			t.Fatalf("applyPermissionMode(full-access): %v", err)
+		}
+		if got, _, _ := reg.String(flags.HarnessPosture); got != flags.PostureYolo {
+			t.Fatalf("posture = %q, want %q", got, flags.PostureYolo)
+		}
+		var out bytes.Buffer
+		srv := newACPServer(strings.NewReader(""), &out, io.Discard, reg, acpOptions{
+			stdio: true,
+			mode:  permissionModeFullAccess,
+		})
+		approver := &acpApprover{server: srv, sessionID: "sess-yolo"}
+
+		dec, err := approver.Approve(context.Background(), ui.Request{
+			ID: "hard-1", Rule: "secret_file", Path: ".env", Grantable: false,
+		})
+		if err != nil {
+			t.Fatalf("Approve: %v", err)
+		}
+		if dec.Allow {
+			t.Fatal("full-access bypassed a non-grantable hard rule!")
+		}
+		if out.Len() != 0 {
+			t.Fatalf("hard rule sent unexpected RPC frame: %q", out.String())
+		}
+	})
+
+	t.Run("plan mode readOnlyTools strips mutating tools from ACP pipeline", func(t *testing.T) {
+		reg := newTestRegistry(t)
+		_, pipeline, err := agentTools(reg, nil, "sess-acp-plan")
+		if err != nil {
+			t.Fatalf("agentTools: %v", err)
+		}
+		if !pipeline.Has("devcouncil_write_file") {
+			t.Fatal("expected base pipeline to include devcouncil_write_file")
+		}
+		ro := readOnlyTools(pipeline)
+		if ro.Has("devcouncil_write_file") || ro.Has("devcouncil_edit_file") {
+			t.Fatal("readOnlyTools retained mutating write/edit tools")
+		}
+		if !ro.Has("devcouncil_read_file") {
+			t.Fatal("readOnlyTools dropped devcouncil_read_file")
+		}
+		if len(ro.Schemas()) != len(ro.ReadOnlySchemas()) {
+			t.Fatalf("readOnlyTools has %d schemas but only %d are read-only",
+				len(ro.Schemas()), len(ro.ReadOnlySchemas()))
+		}
+	})
 }
 
 func TestACPSinkEmitsUsageNotifications(t *testing.T) {
