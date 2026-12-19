@@ -195,7 +195,7 @@ func TestCoreOperationsRejectStructuralViolations(t *testing.T) {
 		"invalid utf8":    "{\"a\":\"\xff\"}",
 		"lone surrogate":  `{"a":"\ud800"}`,
 		"null params":     `null`,
-		"trailing token":  `{"a":"1"} {}`,
+		"trailing data":   `{"a":"1"} {}`,
 	}
 
 	for _, op := range coreOps {
@@ -297,7 +297,7 @@ func TestParsePolicyBundleSpecJSONRejectsStructuralAndCaseViolations(t *testing.
 		"invalid utf8":         "{\"id\":\"b1\",\"name\":\"n\xff\",\"version\":\"1\"}",
 		"lone surrogate":       `{"id":"b1","name":"n\ud800","version":"1"}`,
 		"null":                 `null`,
-		"trailing token":       `{"id":"b1","name":"n","version":"1"} {}`,
+		"trailing data":        `{"id":"b1","name":"n","version":"1"} {}`,
 	}
 	for name, raw := range bad {
 		t.Run(name, func(t *testing.T) {
@@ -320,7 +320,7 @@ func TestNDJSONFrameParsersRejectEnvelopeStructuralViolations(t *testing.T) {
 		"invalid utf8":       "{\"id\":\"1\",\"op\":\"serve.status\",\"params\":{\"a\":\"\xff\"}}",
 		"lone surrogate":     `{"id":"1","op":"serve.status","params":{"a":"\ud800"}}`,
 		"null frame":         `null`,
-		"trailing token":     `{"id":"1","op":"serve.status"} {}`,
+		"trailing data":      `{"id":"1","op":"serve.status"} {}`,
 	}
 
 	// 1. Server.Serve NDJSON parser.
@@ -346,7 +346,8 @@ func TestNDJSONFrameParsersRejectEnvelopeStructuralViolations(t *testing.T) {
 		t.Skip("socket-served mode needs peer credentials on this platform")
 	}
 	h := startSocketServer(t, SocketConfig{Options: Options{HardRules: true}})
-	ctrlConn, err := net.DialTimeout("unix", h.srv.Path(), 2*time.Second)
+	dialer := &net.Dialer{Timeout: 2 * time.Second}
+	ctrlConn, err := dialer.DialContext(t.Context(), "unix", h.srv.Path())
 	if err != nil {
 		t.Fatalf("dial controller: %v", err)
 	}
@@ -361,7 +362,7 @@ func TestNDJSONFrameParsersRejectEnvelopeStructuralViolations(t *testing.T) {
 	}
 
 	// Second connection enters the waiting socket loop.
-	waitConn, err := net.DialTimeout("unix", h.srv.Path(), 2*time.Second)
+	waitConn, err := dialer.DialContext(t.Context(), "unix", h.srv.Path())
 	if err != nil {
 		t.Fatalf("dial waiter: %v", err)
 	}

@@ -310,7 +310,7 @@ func TestHarnessResolveRejectsEnvelopeDuplicatesWhilePreservingInlineRefusal(t *
 		"invalid utf8":             "{\"session_id\":\"a\xff\",\"provider\":\"local\",\"spec\":{\"kind\":\"named\",\"name\":\"registered\"}}",
 		"lone surrogate":           `{"session_id":"a\ud800","provider":"local","spec":{"kind":"named","name":"registered"}}`,
 		"null params":              `null`,
-		"trailing token":           `{"session_id":"a","provider":"local","spec":{"kind":"named","name":"registered"}} {}`,
+		"trailing data":            `{"session_id":"a","provider":"local","spec":{"kind":"named","name":"registered"}} {}`,
 	}
 
 	for name, rawParams := range badRequests {

@@ -299,7 +299,7 @@ func decodeHarnessResolveParams(raw json.RawMessage) (HarnessResolveParams, erro
 	if _, err := dec.ReadToken(); err != nil {
 		return HarnessResolveParams{}, err
 	}
-	if _, err := dec.ReadToken(); err != io.EOF {
+	if _, err := dec.ReadToken(); !errors.Is(err, io.EOF) {
 		if err == nil {
 			return HarnessResolveParams{}, errors.New("request params contain trailing data")
 		}
@@ -366,7 +366,7 @@ func decodeHarnessSpecRef(raw json.RawMessage) (HarnessSpecRef, error) {
 	if _, err := dec.ReadToken(); err != nil {
 		return HarnessSpecRef{}, err
 	}
-	if _, err := dec.ReadToken(); err != io.EOF {
+	if _, err := dec.ReadToken(); !errors.Is(err, io.EOF) {
 		if err == nil {
 			return HarnessSpecRef{}, errors.New("spec contains trailing data")
 		}

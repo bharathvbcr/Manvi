@@ -222,7 +222,7 @@ func TestRouterPreDispatchGateBlocksStructuralViolationsOnRawHandlers(t *testing
 		"lone surrogate":  `{"value":"a\ud800"}`,
 		"null params":     `null`,
 		"array params":    `["a"]`,
-		"trailing token":  `{"value":"a"} {}`,
+		"trailing data":   `{"value":"a"} {}`,
 	}
 	for name, raw := range bad {
 		t.Run("raw/"+name, func(t *testing.T) {
@@ -287,7 +287,7 @@ func TestRouterPreDispatchGateBlocksStructuralViolationsOnRawHandlers(t *testing
 		"invalid utf8":   "{\"value\":\"a\xff\"}",
 		"lone surrogate": `{"value":"a\ud800"}`,
 		"null params":    `null`,
-		"trailing token": `{"value":"a"} {}`,
+		"trailing data":  `{"value":"a"} {}`,
 	} {
 		t.Run("defer_dup/"+name, func(t *testing.T) {
 			called = false

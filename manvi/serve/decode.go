@@ -88,7 +88,7 @@ func validateWireParamsStructure(raw json.RawMessage, deferDuplicateCheck bool) 
 	if _, err := dec.ReadValue(); err != nil {
 		return err
 	}
-	if _, err := dec.ReadToken(); err != io.EOF {
+	if _, err := dec.ReadToken(); !errors.Is(err, io.EOF) {
 		if err == nil {
 			return errors.New("request params contain trailing data")
 		}
@@ -190,7 +190,7 @@ func decodeWireFrame(line []byte) (wireFrame, error) {
 	if _, err := dec.ReadToken(); err != nil {
 		return wireFrame{}, err
 	}
-	if _, err := dec.ReadToken(); err != io.EOF {
+	if _, err := dec.ReadToken(); !errors.Is(err, io.EOF) {
 		if err == nil {
 			return wireFrame{}, errors.New("request line contains trailing data")
 		}
