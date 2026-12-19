@@ -104,7 +104,7 @@ Welcome to the MANVI technical documentation. MANVI (*of Manu*) is a high-perfor
 - [**Changelog**](../CHANGELOG.md)  
   What changed per release. Organised by version; the hardening ledger above is organised by defect.
 - [**Release Notes**](releases/v0.1.0.md)  
-  Per-release notes with install and verification steps (the version being prepared: v0.1.0). Origin's newest published tag is v0.0.5. Earlier notes: [v0.0.6](releases/v0.0.6.md) (local tag), [v0.0.5](releases/v0.0.5.md), [v0.0.4](releases/v0.0.4.md).
+  Per-release notes with install and verification steps (local tag: v0.1.0; origin's newest published tag is v0.0.5). Earlier notes: [v0.0.6](releases/v0.0.6.md) (local tag), [v0.0.5](releases/v0.0.5.md), [v0.0.4](releases/v0.0.4.md).
 - [**Releasing**](RELEASING.md)  
   What a release contains, the SBOM, macOS signing secrets, the Windows build and the rollback workflow.
 - [**Benchmark & Paper**](../bench/paper/README.md)  

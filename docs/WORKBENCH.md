@@ -34,7 +34,7 @@ operations in `hello.ops`. The operation set describes the host handlers;
 successful storage requests additionally require a compatible `dcstore` binary.
 An old or unavailable binary produces an error, never an empty successful board.
 A `dcstore` build that reports its profile schema answers `dcstore --version`
-with `{"ok":true,"id":"dcstore","component":"dc-store","version":"…","workbench_schema":17}`;
+with `{"ok":true,"id":"dcstore","component":"dc-store","version":"…","workbench_schema":19}`;
 earlier builds report earlier schema versions or omit `workbench_schema`.
 
 The API is for the owning local host. Possession of that stdio connection permits
