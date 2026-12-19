@@ -118,7 +118,14 @@ files=("${binaries[@]}" "${sboms[@]}" "$contract_tarball" "$contract_schema" dis
 
 if [[ "$unsigned" != "1" ]]; then
   if [[ -n "${WAYLODE_RELEASE_MANIFEST_SIGNING_KEY:-}" ]]; then
-    node scripts/generate-sidecar-manifest.mjs \
+    devcouncil_dir="${DEVCOUNCIL_DIR:-$root/../DevCouncil}"
+    sidecar_generator="${devcouncil_dir}/scripts/generate-sidecar-manifest.mjs"
+    if [[ ! -f "$sidecar_generator" ]]; then
+      echo "missing canonical sidecar manifest generator at $sidecar_generator (run scripts/fetch-modules.sh first)" >&2
+      exit 1
+    fi
+    node "$sidecar_generator" \
+      --tool manvi \
       --tag "$RELEASE_TAG" \
       --artifacts dist \
       --out dist/waylode-sidecar-manifest.json \
