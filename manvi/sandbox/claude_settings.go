@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
+	"github.com/bharathvbcr/Manvi/manvi/internal/winpath"
 )
 
 // ClaudeSandboxConfig describes the lane-scoped filesystem and network rules
@@ -106,7 +107,7 @@ func BuildClaudeSandboxSettings(ctx context.Context, cfg ClaudeSandboxConfig, m 
 	}
 
 	if cfg.AutoDiscoverSecrets && len(cfg.RepoSecretFiles) == 0 && len(cfg.RepoSecretDirs) == 0 {
-		files, dirs, sErr := FindSecretPathsWithOptions(ctx, cfg.GitRepoRoot, m, cfg.SecretWalk)
+		files, dirs, sErr := discoverWorkspaceSecrets(ctx, cfg.WorktreeRoot, cfg.GitRepoRoot, m, cfg.SecretWalk)
 		if sErr != nil {
 			return nil, sErr
 		}
@@ -114,20 +115,12 @@ func BuildClaudeSandboxSettings(ctx context.Context, cfg ClaudeSandboxConfig, m 
 		cfg.RepoSecretDirs = dirs
 	}
 
-	denyRead := make([]string, 0)
-	denyRead = append(denyRead, protectedHomePaths(cfg.HomeDir)...)
-	denyRead = append(denyRead, cfg.RepoSecretFiles...)
-	denyRead = append(denyRead, cfg.RepoSecretDirs...)
-	denyRead = dedupeSortedNonNil(denyRead)
-
-	// Explicitly verify macOS Keychain is never placed in denyRead.
-	filteredRead := make([]string, 0, len(denyRead))
-	for _, p := range denyRead {
-		if strings.Contains(p, "Keychains") {
-			continue
-		}
-		filteredRead = append(filteredRead, p)
-	}
+	filteredRead := assembleClaudeDenyRead(claudeDenyReadInputs{
+		HomeDir:         cfg.HomeDir,
+		HomePaths:       protectedHomePaths(cfg.HomeDir),
+		RepoSecretFiles: cfg.RepoSecretFiles,
+		RepoSecretDirs:  cfg.RepoSecretDirs,
+	})
 
 	gitDirs, gitFiles := protectedGitPaths(WorkspaceSpec{
 		WorktreeRoot:   cfg.WorktreeRoot,
@@ -179,6 +172,34 @@ func BuildClaudeSandboxSettings(ctx context.Context, cfg ClaudeSandboxConfig, m 
 	return json.Marshal(payload)
 }
 
+type claudeDenyReadInputs struct {
+	HomeDir         string
+	HomePaths       []string
+	RepoSecretFiles []string
+	RepoSecretDirs  []string
+}
+
+// assembleClaudeDenyRead filters exact macOS Keychain paths out of HomePaths
+// before merging untouched repository secret files and directories.
+func assembleClaudeDenyRead(in claudeDenyReadInputs) []string {
+	var keychainDir string
+	if strings.TrimSpace(in.HomeDir) != "" {
+		keychainDir = filepath.Clean(filepath.Join(in.HomeDir, "Library", "Keychains"))
+	}
+
+	denyRead := make([]string, 0, len(in.HomePaths)+len(in.RepoSecretFiles)+len(in.RepoSecretDirs))
+	for _, p := range in.HomePaths {
+		clean := filepath.Clean(p)
+		if keychainDir != "" && (clean == keychainDir || strings.HasPrefix(clean, keychainDir+string(filepath.Separator))) {
+			continue
+		}
+		denyRead = append(denyRead, p)
+	}
+	denyRead = append(denyRead, in.RepoSecretFiles...)
+	denyRead = append(denyRead, in.RepoSecretDirs...)
+	return dedupeSortedNonNil(denyRead)
+}
+
 func buildClaudePermissionDenyRules(
 	denyRead []string,
 	knownReadFiles map[string]bool,
@@ -214,18 +235,26 @@ func buildClaudePermissionDenyRules(
 }
 
 func claudePermissionPathPattern(p string) string {
-	norm := strings.TrimRight(strings.TrimSpace(filepath.ToSlash(p)), "/")
-	if norm == "" {
+	stripped := winpath.StripExtendedLengthPrefix(strings.TrimSpace(p))
+	if stripped == "" {
 		return ""
 	}
 	// Per https://code.claude.com/docs/en/permissions, on Windows paths are
-	// normalized to POSIX form before matching: C:\Users\alice becomes
-	// /c/Users/alice, so the absolute rule for it is //c/Users/alice. Emitted
-	// as C:/Users/alice it had no leading slash, which the same table reads as
-	// relative to the current directory, so no deny rule matched the path it
-	// named.
-	if vol := filepath.VolumeName(strings.TrimSpace(p)); len(vol) == 2 && vol[1] == ':' {
-		return "//" + strings.ToLower(vol[:1]) + norm[len(vol):]
+	// normalized to POSIX form before matching: C:\Users\alice (and its
+	// extended-length form \\?\C:\Users\alice) becomes /c/Users/alice, so the
+	// absolute rule for it is //c/Users/alice. Emitted as C:/Users/alice it had
+	// no leading slash, which the same table reads as relative to the current
+	// directory, so no deny rule matched the path it named.
+	if drive, rest, ok := winpath.SplitDrivePrefix(stripped); ok {
+		restNorm := strings.TrimRight(strings.ReplaceAll(rest, `\`, "/"), "/")
+		return "//" + strings.ToLower(string(drive)) + restNorm
+	}
+	norm := strings.TrimRight(filepath.ToSlash(stripped), "/")
+	if strings.HasPrefix(stripped, `\\`) {
+		norm = strings.TrimRight(strings.ReplaceAll(stripped, `\`, "/"), "/")
+	}
+	if norm == "" {
+		return ""
 	}
 	if strings.HasPrefix(norm, "//") {
 		return norm

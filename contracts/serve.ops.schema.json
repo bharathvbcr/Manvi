@@ -5934,7 +5934,7 @@
             },
             "checks": {
               "type": "array",
-              "required": true,
+              "required": false,
               "nullable": true,
               "items": {
                 "type": "object",
