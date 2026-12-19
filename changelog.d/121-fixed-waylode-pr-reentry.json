@@ -1,0 +1,9 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "waylode",
+    "serve",
+    "cli"
+  ],
+  "summary": "Manvi no longer loops when the waylode-worktree it runs for pr.* operations and the devcouncil_pr_* tools hands pr back to Manvi. Each waylode-worktree pr child is started with MANVI_WAYLODE_PR_ACTIVE set, and a Manvi that inherits it refuses to start another with an error naming the loop and how to fix it. The two copies of the waylode-worktree runner in serve and devcouncil are now one, internal/waylodepr. No wire change."
+}

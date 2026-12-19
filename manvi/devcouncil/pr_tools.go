@@ -1,23 +1,18 @@
 package devcouncil
 
 import (
-	"bytes"
 	"context"
-	"fmt"
-	"os"
-	"os/exec"
-	"path/filepath"
+	"errors"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/bharathvbcr/Manvi/manvi/childenv"
+	"github.com/bharathvbcr/Manvi/manvi/internal/waylodepr"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
 const (
-	prWorktreeEnvBinary = "MANVI_WAYLODE_WORKTREE_BINARY"
-	prToolTimeout       = 2 * time.Minute
+	prToolTimeout = 2 * time.Minute
 )
 
 func (r *Registry) prTools() []tools.Tool {
@@ -69,48 +64,18 @@ func (r *Registry) prTools() []tools.Tool {
 }
 
 func (r *Registry) runWaylodePR(ctx context.Context, args []string) tools.Result {
-	bin := strings.TrimSpace(os.Getenv(prWorktreeEnvBinary))
-	if bin == "" {
-		bin = "waylode-worktree"
-	}
-	resolved, err := exec.LookPath(bin)
-	if err != nil {
-		return unavailable("waylode-worktree CLI", err)
-	}
-	// cmd.Dir is the repository the agent can write to, so a relative path
-	// (an operator value or a PATH entry such as ".") would run an agent-written
-	// file. Only an absolute resolution is executed.
-	if !filepath.IsAbs(resolved) {
-		return unavailable("waylode-worktree CLI", fmt.Errorf("%q resolved to the relative path %q; set %s to an absolute path", bin, resolved, prWorktreeEnvBinary))
-	}
 	root := r.deps.Root
 	if root == "" {
 		root = "."
 	}
-	fullArgs := append([]string{"pr"}, args...)
-	fullArgs = append(fullArgs, "--repo", root, "--json")
-
-	runCtx, cancel := context.WithTimeout(ctx, prToolTimeout)
-	defer cancel()
-
-	// #nosec G204 -- operator-installed waylode-worktree CLI invoked with fixed argv.
-	cmd := exec.CommandContext(runCtx, resolved, fullArgs...)
-	cmd.Dir = root
-	cmd.Env = childenv.Inherit()
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		msg := strings.TrimSpace(stderr.String())
-		if msg == "" {
-			msg = strings.TrimSpace(stdout.String())
-		}
-		if msg == "" {
-			msg = err.Error()
-		}
-		return tools.Errorf("waylode-worktree pr failed: %s", msg)
+	out, err := waylodepr.Run(ctx, root, args, prToolTimeout)
+	if errors.Is(err, waylodepr.ErrUnavailable) {
+		return unavailable("waylode-worktree CLI", err)
 	}
-	return tools.Result{Text: strings.TrimSpace(stdout.String())}
+	if err != nil {
+		return tools.Errorf("%v", err)
+	}
+	return tools.Result{Text: string(out)}
 }
 
 func (r *Registry) prSync(ctx context.Context, call tools.Call) tools.Result {
