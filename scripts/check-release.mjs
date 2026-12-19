@@ -923,6 +923,26 @@ export function contractMirrorProblems(root, pinnedTree) {
 }
 
 /**
+ * Verifies that `root/contracts/CHECKSUMS` exists, parses cleanly, and lists
+ * every regular non-hidden file in `root/contracts/` at its current SHA-256.
+ * Fails if any file in `contracts/` is unlisted or modified.
+ * @param {string} root
+ * @returns {string[]}
+ */
+export function localChecksumsProblems(root) {
+  const dir = path.join(root, "contracts");
+  let localNames;
+  try {
+    localNames = readdirSync(dir, { withFileTypes: true })
+      .filter((entry) => entry.isFile() && !entry.name.startsWith(".") && entry.name !== "CHECKSUMS")
+      .map((entry) => entry.name);
+  } catch (err) {
+    return [`contracts/CHECKSUMS: cannot read contracts/ (${firstLine(err)})`];
+  }
+  return checksumsProblems(dir, localNames);
+}
+
+/**
  * Whether contracts/CHECKSUMS records exactly `names` at their current
  * digests, in the "<sha256>  <name>" form DevCouncil writes. A line it cannot
  * read is refused rather than skipped.
@@ -930,7 +950,7 @@ export function contractMirrorProblems(root, pinnedTree) {
  * @param {string[]} names
  * @returns {string[]}
  */
-function checksumsProblems(dir, names) {
+export function checksumsProblems(dir, names) {
   let body;
   try {
     body = readFileSync(path.join(dir, "CHECKSUMS"), "utf8");

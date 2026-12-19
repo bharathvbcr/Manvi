@@ -17,6 +17,7 @@ import {
   expectedSboms,
   goModPinProblems,
   inTreeModuleProblems,
+  localChecksumsProblems,
   notesProblems,
   main,
   parsePins,
@@ -793,6 +794,17 @@ describe("contract mirror", () => {
 
     const malformed = contractMirrorProblems(manvi(CONTRACTS, { checksums: "not a checksum line\n" }), upstream());
     assert.ok(malformed.some((p) => p.startsWith("contracts/CHECKSUMS line 1 is not")), malformed.join("\n"));
+  });
+
+  it("verifies local contracts/CHECKSUMS completeness on the real repository and fails on unlisted files", () => {
+    assert.deepEqual(localChecksumsProblems(REPO_ROOT), []);
+
+    const withUnlisted = manvi({ ...CONTRACTS, "untracked.schema.json": "{}\n" }, { recorded: CONTRACTS });
+    const problems = localChecksumsProblems(withUnlisted);
+    assert.ok(
+      problems.some((p) => p.startsWith("contracts/CHECKSUMS: untracked.schema.json: not recorded")),
+      problems.join("\n"),
+    );
   });
 });
 
