@@ -10,8 +10,10 @@ import (
 type replayCtxKey struct{}
 
 type contextAwareReplayInner struct {
-	capCtx      context.Context
-	textOnlyCtx context.Context
+	capCtx          context.Context
+	textOnlyCtx     context.Context
+	reqTextOnlyCtx  context.Context
+	reqTextOnlySeen llm.Request
 }
 
 func (p *contextAwareReplayInner) Name() string { return "ctx-inner" }
@@ -28,6 +30,11 @@ func (p *contextAwareReplayInner) CapabilityContext(ctx context.Context, model s
 func (p *contextAwareReplayInner) RequiresTextOnlyToolHistory(ctx context.Context, model string) bool {
 	p.textOnlyCtx = ctx
 	return ctx.Err() == nil && model == "text-only"
+}
+func (p *contextAwareReplayInner) RequiresTextOnlyToolHistoryForRequest(ctx context.Context, req llm.Request) bool {
+	p.reqTextOnlyCtx = ctx
+	p.reqTextOnlySeen = req
+	return ctx.Err() == nil && req.Model == "text-only" && !req.NoToolCalls && len(req.Tools) > 0
 }
 func (p *contextAwareReplayInner) Stream(context.Context, llm.Request) (llm.Stream, error) {
 	return nil, nil
@@ -56,6 +63,17 @@ func TestRecordForwardsContextCapabilityAndTextOnlyToolHistory(t *testing.T) {
 		t.Fatal("replay.Record did not forward ctx to inner RequiresTextOnlyToolHistory")
 	}
 
+	req := llm.Request{Model: "text-only", Tools: []llm.ToolSchema{{Name: "read_file"}}}
+	if !llm.RequiresTextOnlyToolHistoryForRequest(ctx, rec, req) {
+		t.Fatal("RequiresTextOnlyToolHistoryForRequest = false, want true")
+	}
+	if inner.reqTextOnlyCtx != ctx || len(inner.reqTextOnlySeen.Tools) != 1 {
+		t.Fatal("replay.Record did not forward ctx/req to inner RequiresTextOnlyToolHistoryForRequest")
+	}
+	if llm.RequiresTextOnlyToolHistoryForRequest(ctx, rec, llm.Request{Model: "text-only", Tools: req.Tools, NoToolCalls: true}) {
+		t.Fatal("RequiresTextOnlyToolHistoryForRequest(NoToolCalls) = true, want false")
+	}
+
 	cancelled, cancel := context.WithCancel(context.Background())
 	cancel()
 	if _, ok := llm.CapabilityFor(cancelled, rec, "m1"); ok {
@@ -63,6 +81,9 @@ func TestRecordForwardsContextCapabilityAndTextOnlyToolHistory(t *testing.T) {
 	}
 	if llm.RequiresTextOnlyToolHistory(cancelled, rec, "text-only") {
 		t.Fatal("RequiresTextOnlyToolHistory(cancelled) = true, want false")
+	}
+	if llm.RequiresTextOnlyToolHistoryForRequest(cancelled, rec, req) {
+		t.Fatal("RequiresTextOnlyToolHistoryForRequest(cancelled) = true, want false")
 	}
 }
 

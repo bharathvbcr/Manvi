@@ -349,6 +349,10 @@ func TestLoopConstrainedLlamaCPPDefersToolHistoryLoweringToWireEncoding(t *testi
 					return
 				}
 				w.Header().Set("Content-Type", "text/event-stream")
+				if n == 3 {
+					_, _ = io.WriteString(w, openAICompatSSE(t, "<tool_call>\n{\"name\":\"read_file\",\"arguments\":{\"path\":\"b.go\"}}\n</tool_call>", "stop"))
+					return
+				}
 				_, _ = io.WriteString(w, openAICompatSSE(t, "All done.", "stop"))
 			default:
 				http.NotFound(w, r)
@@ -411,22 +415,30 @@ func TestLoopConstrainedLlamaCPPDefersToolHistoryLoweringToWireEncoding(t *testi
 
 		mu.Lock()
 		defer mu.Unlock()
-		if len(chatBodies) != 3 {
-			t.Fatalf("chat requests = %d, want 3 (step 1 + step 2 grammar reject + step 2 native retry)", len(chatBodies))
+		if len(chatBodies) != 4 {
+			t.Fatalf("chat requests = %d, want 4 (step 1 + step 2 grammar reject + step 2 text-fallback retry + step 3 native)", len(chatBodies))
 		}
-		// Step 2 retry (index 2) must carry native wire tools and native role:"tool" history with no lowered tags.
+		// Step 2 retry (index 2) stays consistent with Stage-2 lowered history: no grammar, no native wire tools.
 		retryBody := chatBodies[2]
 		if _, ok := retryBody["grammar"]; ok {
 			t.Fatalf("step 2 retry unexpectedly carried grammar")
 		}
-		if _, ok := retryBody["tools"]; !ok {
-			t.Fatalf("step 2 retry missing native wire tools")
+		if _, ok := retryBody["tools"]; ok {
+			t.Fatalf("step 2 retry mixed native wire tools with lowered history")
 		}
-		rawRetry, _ := json.Marshal(retryBody)
-		if strings.Contains(string(rawRetry), "<tool_call>") || strings.Contains(string(rawRetry), "<tool_response>") {
-			t.Fatalf("step 2 retry leaked lowered tool tags:\n%s", rawRetry)
+		// Step 3 (index 3) must carry native wire tools and native role:"tool" history with no lowered tags.
+		nativeBody := chatBodies[3]
+		if _, ok := nativeBody["grammar"]; ok {
+			t.Fatalf("step 3 unexpectedly carried grammar")
 		}
-		msgs, _ := retryBody["messages"].([]any)
+		if _, ok := nativeBody["tools"]; !ok {
+			t.Fatalf("step 3 missing native wire tools")
+		}
+		rawNative, _ := json.Marshal(nativeBody)
+		if strings.Contains(string(rawNative), "<tool_call>") || strings.Contains(string(rawNative), "<tool_response>") {
+			t.Fatalf("step 3 leaked lowered tool tags:\n%s", rawNative)
+		}
+		msgs, _ := nativeBody["messages"].([]any)
 		var sawToolRole, sawAssistantCall bool
 		for _, m := range msgs {
 			mm, _ := m.(map[string]any)
@@ -438,7 +450,7 @@ func TestLoopConstrainedLlamaCPPDefersToolHistoryLoweringToWireEncoding(t *testi
 			}
 		}
 		if !sawAssistantCall || !sawToolRole {
-			t.Fatalf("step 2 retry missing native tool roles: assistantCall=%v toolRole=%v msgs=%+v", sawAssistantCall, sawToolRole, msgs)
+			t.Fatalf("step 3 missing native tool roles: assistantCall=%v toolRole=%v msgs=%+v", sawAssistantCall, sawToolRole, msgs)
 		}
 	})
 }

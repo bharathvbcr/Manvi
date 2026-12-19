@@ -14,6 +14,7 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
+	"github.com/bharathvbcr/Manvi/manvi/llm/local"
 )
 
 // Adversarial pass on b26-creds: who can make an endpoint Named, and does the
@@ -223,22 +224,26 @@ func advB26Local(r *credentials.Resolver) func() (credentials.Secret, error) {
 	return func() (credentials.Secret, error) { return r.Resolve("local") }
 }
 
-// advB26DefaultPort serves the shipped default address, which names nothing,
-// and runs resolveLocalEndpoint and buildProvider against it. Skips when the
-// port is busy.
+// advB26DefaultPort serves an address nobody named, on an ephemeral port, as
+// the only one the scan looks at, and returns a registry whose base URL is at
+// its shipped default. It used to bind the shipped default port (8000) itself
+// and scan every well-known port, so a host serving a model on 8080 (the
+// checks leg's own llama-server) or holding 8000 changed what it found.
 func advB26DefaultPort(t *testing.T, status int) (rec *advB26Recorder, reg *flags.Registry) {
 	t.Helper()
-	l, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:8000")
-	if err != nil {
-		t.Skipf("port 8000 busy: %v", err)
-	}
-	rec = newAdvB26Recorder(t, status, l)
+	rec = newAdvB26Recorder(t, status, nil)
+	prev := localScanEndpoints
+	localScanEndpoints = []local.Endpoint{{BaseURL: rec.URL + "/v1", Convention: "test"}}
+	t.Cleanup(func() { localScanEndpoints = prev })
 	advB26Env(t, filepath.Join(t.TempDir(), "absent.yaml"))
 	cfg, root := advB26RepoFile(t, "max_steps: 3\n")
 	t.Cleanup(setProjectRootForTest(root))
-	reg, err = newRegistry(cfg)
+	reg, err := newRegistry(cfg)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if _, origin, err := reg.String(flags.LLMLocalBaseURL); err != nil || origin != flags.OriginDefault {
+		t.Fatalf("llm.local.base_url origin = %q (%v), want the shipped default: the address must be one nobody named", origin, err)
 	}
 	return rec, reg
 }
@@ -262,7 +267,7 @@ func TestAdvB26CredsUnnamedDefaultServerGetsNoKey(t *testing.T) {
 	if strings.Contains(notes.String(), "sk-advb26-sentinel") {
 		t.Fatalf("the note quotes the key: %q", notes.String())
 	}
-	if !strings.Contains(notes.String(), "manvi use local --base-url http://127.0.0.1:8000/v1") {
+	if !strings.Contains(notes.String(), "manvi use local --base-url "+rec.URL+"/v1") {
 		t.Errorf("the note does not name the confirming command: %q", notes.String())
 	}
 }

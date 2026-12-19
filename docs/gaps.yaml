@@ -72,16 +72,15 @@ gaps:
       - github.com/bharathvbcr/Manvi/manvi/mcp.TestZadvW23AProgramRegistrationIsNotRefusedBecauseTheTreeDeclaredTheNameFirst
 
   - id: MANVI-GAP-007
-    title: "Hosted CI gate degradations: live provider wire probes, Linux bwrap C6 fork denial, and dc-parity pin availability"
+    title: "Hosted CI gate degradations: hosted-provider live wire probes, Linux bwrap C6 fork denial, and dc-parity pin availability"
     status: parked
     owning_loop: verify-ci
     evidence:
       - verify.sh
       - scripts/verify-expected-gaps.json
-    last_verified: "2026-12-15"
-    notes: "Expected NOT COVERED CI gates tracked in scripts/verify-expected-gaps.json until hosted runners provide seccomp bwrap fork denial, live provider credentials, or an updated dc-parity pin. Re-checked 2026-12-15: PR #501 removes the dc-parity expected gap (the pinned DevCouncil ships rust/dc-parity) and is open, not merged; drop that verify_gaps line when it lands."
+    last_verified: "2026-12-18"
+    notes: "Expected NOT COVERED CI gates tracked in scripts/verify-expected-gaps.json until hosted runners provide seccomp bwrap fork denial, hosted-provider credentials, or an updated dc-parity pin. The local provider's live gate is no longer a gap: from 2026-12-18 the checks jobs start a pinned llama.cpp server (scripts/local-model-server.sh) and verify.sh makes its real round trip to it. Re-checked 2026-12-15: PR #501 removes the dc-parity expected gap (the pinned DevCouncil ships rust/dc-parity) and is open, not merged; drop that verify_gaps line when it lands."
     verify_gaps:
-      - "local — this gate makes no request. The harness reports:"
       - "anthropic, gemini and xai are verified against scripted servers only."
       - "bench/stress_test.py: C6 fork denial — the bwrap profile has no seccomp filter, so a Linux worker can fork (the macOS sandbox-exec profile denies it)"
       - "dc-parity not available — cross-repo schema parity was not checked"

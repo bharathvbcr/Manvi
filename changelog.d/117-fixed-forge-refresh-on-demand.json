@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "serve"
+  ],
+  "summary": "`manvi serve` with Forge pressure admission on no longer refuses work with `E_BUSY` until the next scheduled refresh when the Forge status cache is missing or stale under warning memory pressure or hot swap: the refusal asks the background refresher for an immediate probe (coalesced, and never during failure backoff), so the next attempt is admitted once Forge answers. Critical pressure still refuses. A failed probe now reports forge-route's stderr (bounded) and the refresher logs when probing starts failing and when it recovers.",
+  "pr": "631"
+}

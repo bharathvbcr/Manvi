@@ -276,6 +276,37 @@ func RequiresTextOnlyToolHistory(ctx context.Context, target Provider, targetMod
 	return p.RequiresTextOnlyToolHistory(ctx, targetModel)
 }
 
+// RequestTextOnlyToolHistory is an optional extension of TextOnlyToolHistory
+// for adapters whose wire tool mode depends on the specific request being sent
+// (such as offered tool schemas or NoToolCalls), not only on the target model.
+//
+// A wrapping provider forwards ctx and req unchanged through
+// RequiresTextOnlyToolHistoryForRequest.
+//
+// An adapter that does not implement this interface falls back to
+// TextOnlyToolHistory via RequiresTextOnlyToolHistory(ctx, target, req.Model).
+type RequestTextOnlyToolHistory interface {
+	RequiresTextOnlyToolHistoryForRequest(ctx context.Context, req Request) bool
+}
+
+// RequiresTextOnlyToolHistoryForRequest reports whether req requires historical
+// ToolCallBlock and ToolResultBlock entries to be lowered into text blocks for
+// target. When target implements RequestTextOnlyToolHistory, it is consulted
+// with req; otherwise this falls back to RequiresTextOnlyToolHistory(ctx,
+// target, req.Model). A nil ctx is treated as context.Background().
+func RequiresTextOnlyToolHistoryForRequest(ctx context.Context, target Provider, req Request) bool {
+	if target == nil {
+		return false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if p, ok := target.(RequestTextOnlyToolHistory); ok {
+		return p.RequiresTextOnlyToolHistoryForRequest(ctx, req)
+	}
+	return RequiresTextOnlyToolHistory(ctx, target, req.Model)
+}
+
 // providerAnthropic is the name the Anthropic adapter reports. It is repeated
 // here, not imported, because the adapter imports this package; a test in
 // llm/anthropic holds the two together.
@@ -421,6 +452,23 @@ func (h ReplayHistory) LowerToolHistoryContext(ctx context.Context, target Provi
 		ctx = context.Background()
 	}
 	if !RequiresTextOnlyToolHistory(ctx, target, targetModel) {
+		return h.Messages, h.Drops
+	}
+	return lowerToolHistory(h.Messages, h.Drops, h.emptiedBefore)
+}
+
+// LowerToolHistoryForRequest runs Stage 2 of history preparation using the
+// request-aware check RequiresTextOnlyToolHistoryForRequest. When target does
+// not require text-only tool history for req (or target is nil), h.Messages and
+// h.Drops are returned untouched.
+func (h ReplayHistory) LowerToolHistoryForRequest(ctx context.Context, target Provider, req Request) ([]Message, []Drop) {
+	if target == nil {
+		return h.Messages, h.Drops
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if !RequiresTextOnlyToolHistoryForRequest(ctx, target, req) {
 		return h.Messages, h.Drops
 	}
 	return lowerToolHistory(h.Messages, h.Drops, h.emptiedBefore)

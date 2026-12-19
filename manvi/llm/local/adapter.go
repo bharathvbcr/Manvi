@@ -756,25 +756,61 @@ func (a *Adapter) ReplayableOn(fromModel, toModel string) bool {
 	return ReplayableOn(fromModel, toModel)
 }
 
-var _ llm.TextOnlyToolHistory = (*Adapter)(nil)
+var (
+	_ llm.TextOnlyToolHistory        = (*Adapter)(nil)
+	_ llm.RequestTextOnlyToolHistory = (*Adapter)(nil)
+)
 
 // RequiresTextOnlyToolHistory answers llm.TextOnlyToolHistory for this adapter.
 //
 // Returns true only when tools are enabled on the adapter and the target
 // model's discovered capabilities unconditionally require text-only tool
 // history (TextToolFallbackOnly). Native-capable llama.cpp models with
-// MANVI_EXP_LOCAL_CONSTRAINED_TOOLS enabled return false so callers such as
-// Loop.assembleRequest keep ToolCallBlock and ToolResultBlock structured;
+// MANVI_EXP_LOCAL_CONSTRAINED_TOOLS enabled return false so model-only callers
+// such as PrepareHistoryFor keep ToolCallBlock and ToolResultBlock structured;
 // openaicompat.Adapter.buildRequestWithMode lowers them on the wire only when
 // the request actually encodes in ToolModeTextFallback, preserving native tool
 // roles on compile failures, NoToolCalls turns, and mid-session grammar
-// rejection retries. When model dimensions are already cached within
-// DiscoveryTTL (the common case after Capability or Stream), this reads from
-// the in-memory cache with no network I/O. If discovery has not yet run, it
-// runs a bounded single-flight probe via dimensionsFor (using
+// rejection retries. Request-aware callers such as Loop.assembleRequest use
+// RequiresTextOnlyToolHistoryForRequest below. When model dimensions are already
+// cached within DiscoveryTTL (the common case after Capability or Stream), this
+// reads from the in-memory cache with no network I/O. If discovery has not yet
+// run, it runs a bounded single-flight probe via dimensionsFor (using
 // DiscoveryTimeout) and caches the result; when probing is disabled
 // (AssumeModelServed or TrustDeclaredContext) or ctx is already cancelled, no
 // blocking probe is issued.
 func (a *Adapter) RequiresTextOnlyToolHistory(ctx context.Context, model string) bool {
 	return a.requiresTextToolFallback(ctx, model)
+}
+
+// RequiresTextOnlyToolHistoryForRequest answers llm.RequestTextOnlyToolHistory
+// for this adapter so Stage 2 history lowering matches the exact wire tool mode
+// that Stream and toolModeFor will use for req.
+//
+// Completion-only models (TextToolFallbackOnly) always require text-only tool
+// history. Native-capable llama.cpp models with constrained tool decoding
+// enabled require text-only tool history only when NoToolCalls is false, at
+// least one tool is offered, constrainedGrammarEligible is true, and either
+// req.Grammar is already populated or constrainedCache.getOrCompile succeeds
+// with a non-empty grammar. Compile failures are never latched onto
+// grammarRejected because a later turn with a different tool set may compile.
+func (a *Adapter) RequiresTextOnlyToolHistoryForRequest(ctx context.Context, req llm.Request) bool {
+	if a.requiresTextToolFallback(ctx, req.Model) {
+		return true
+	}
+	if req.NoToolCalls || len(req.Tools) == 0 {
+		return false
+	}
+	if !a.constrainedGrammarEligible(ctx, req.Model) {
+		return false
+	}
+	if strings.TrimSpace(req.Grammar) != "" {
+		return true
+	}
+	if a.constrainedCache != nil {
+		compiled := a.constrainedCache.getOrCompile(RuntimeLlamaCPP, a.cfg.AssumeReasoningPrefill, req.Tools)
+		return compiled.err == nil && strings.TrimSpace(compiled.grammar) != ""
+	}
+	g, err := compileLlamaCPPGrammar(req.Tools, a.cfg.AssumeReasoningPrefill)
+	return err == nil && strings.TrimSpace(g) != ""
 }
