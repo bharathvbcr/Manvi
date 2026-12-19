@@ -25,6 +25,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/bootstrap"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/internal/clidocs"
+	"github.com/bharathvbcr/Manvi/manvi/sandbox"
 )
 
 const usageHeader = `manvi — the DevCouncil execution harness
@@ -410,6 +411,12 @@ func run(out, notes io.Writer, args []string) error {
 	// the usage text and clidocs (TestLocalWorkerStaysOutOfHelpAndClidocs).
 	if len(args) > 0 && args[0] == localWorkerCommand {
 		return runLocalWorker(context.Background(), os.Stdin, out) // CLI entry point originates the root context
+	}
+	// Internal Linux Landlock + seccomp-bpf pre-exec launcher. Handled before
+	// flag loading and repository scaffolding so it never touches the working
+	// tree and stays out of user-facing help/clidocs.
+	if len(args) > 0 && args[0] == sandbox.InternalSandboxExecSubcommand {
+		return sandbox.RunLandlockExec(args[1:])
 	}
 	// A setting that no longer applies must not look like a setting that did.
 	// This harness was called devharness until it was named manvi, and every

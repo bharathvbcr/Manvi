@@ -3,24 +3,17 @@ package sandbox
 import (
 	"context"
 	"fmt"
-	"os"
 )
 
-// bwrapLookup checks the fixed Linux /usr/bin/bwrap binary. Replaced only in tests.
+// bwrapLookup resolves Linux bwrap from trusted non-writable system directories
+// (including /run/current-system/sw/bin for NixOS). Replaced only in tests.
 var bwrapLookup = func() (string, error) {
-	info, err := os.Stat(BwrapPath)
-	if err != nil {
-		return "", fmt.Errorf("sandbox: %s is missing: %w", BwrapPath, err)
-	}
-	if info.IsDir() || info.Mode().Perm()&0o111 == 0 {
-		return "", fmt.Errorf("sandbox: %s is not an executable file", BwrapPath)
-	}
-	return BwrapPath, nil
+	return findTrustedBinary("bwrap")
 }
 
-// ProbeLauncher checks /usr/bin/bwrap metadata and runs a bounded live probe
-// confirming that unprivileged user namespaces and bwrap execution work on
-// this host.
+// ProbeLauncher checks bwrap metadata in trusted directories and runs a bounded
+// live probe confirming that unprivileged user namespaces and bwrap execution
+// work on this host.
 func ProbeLauncher(ctx context.Context) error {
 	path, err := bwrapLookup()
 	if err != nil {
@@ -29,9 +22,9 @@ func ProbeLauncher(ctx context.Context) error {
 	return runLauncherProbe(ctx, path, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--", "true")
 }
 
-// ProbeAllowlistTransport checks /usr/bin/pasta metadata and runs a bounded
-// live probe confirming that unprivileged network-namespace proxy forwarding
-// works on this host.
+// ProbeAllowlistTransport checks pasta metadata in trusted directories and runs
+// a bounded live probe confirming that unprivileged network-namespace proxy
+// forwarding works on this host.
 func ProbeAllowlistTransport(ctx context.Context) error {
 	path, err := pastaLookup()
 	if err != nil {
@@ -42,21 +35,47 @@ func ProbeAllowlistTransport(ctx context.Context) error {
 }
 
 // ProbeLauncherForEgress verifies that the host containment launcher is ready
-// for mode, additionally probing /usr/bin/pasta when mode is EgressAllowlist.
+// for mode. When bwrap works, EgressAllowlist additionally probes pasta. When
+// bwrap is unavailable or blocked by AppArmor/container userns restrictions,
+// EgressOpen and EgressDenyAll fall back to native Linux Landlock + seccomp-bpf
+// if supported by the kernel, while EgressAllowlist fails closed.
 func ProbeLauncherForEgress(ctx context.Context, mode EgressMode) error {
-	if err := ProbeLauncher(ctx); err != nil {
-		return err
+	bwrapErr := ProbeLauncher(ctx)
+	if bwrapErr == nil {
+		if mode == EgressAllowlist {
+			return ProbeAllowlistTransport(ctx)
+		}
+		return nil
 	}
 	if mode == EgressAllowlist {
-		return ProbeAllowlistTransport(ctx)
+		return fmt.Errorf("%w (bwrap probe failed: %w)", ErrLandlockAllowlistUnsupported, bwrapErr)
 	}
-	return nil
+	if abi, ok := ProbeLandlockABI(); ok && abi >= 1 {
+		return nil
+	}
+	return fmt.Errorf("%w (landlock fallback unavailable: %w)", bwrapErr, ErrLandlockUnsupported)
 }
 
 func wrapWorkspace(spec WorkspaceSpec, argv []string) ([]string, error) {
+	if ProbeLauncher(context.Background()) == nil {
+		return WrapWithBwrap(spec, argv, bwrapLookup)
+	}
+	if abi, ok := ProbeLandlockABI(); ok && abi >= 1 {
+		wc, err := WrapWithLandlockExec(spec, argv, nil)
+		if err != nil {
+			return nil, err
+		}
+		return wc.Argv, nil
+	}
 	return WrapWithBwrap(spec, argv, bwrapLookup)
 }
 
 func wrapWorkspaceExec(spec WorkspaceSpec, argv []string) (*WrappedCommand, error) {
+	if ProbeLauncher(context.Background()) == nil {
+		return WrapWithBwrapExec(spec, argv, bwrapLookup)
+	}
+	if abi, ok := ProbeLandlockABI(); ok && abi >= 1 {
+		return WrapWithLandlockExec(spec, argv, nil)
+	}
 	return WrapWithBwrapExec(spec, argv, bwrapLookup)
 }

@@ -61,8 +61,9 @@ func runLauncherProbe(ctx context.Context, path string, args ...string) error {
 		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	}
 	// The probe runs a fixed launcher and a fixed command; it needs none of
-	// this process's environment, least of all provider credentials.
-	cmd.Env = []string{"PATH=/usr/bin:/bin"}
+	// this process's environment, least of all provider credentials. Include
+	// NixOS's system profile bin dir so `true` resolves on non-FHS Linux hosts.
+	cmd.Env = []string{"PATH=/usr/bin:/bin:/run/current-system/sw/bin"}
 	cmd.WaitDelay = launcherProbeWaitDelay
 	out := &limitedBuffer{max: maxLauncherProbeOutput}
 	cmd.Stdout = out

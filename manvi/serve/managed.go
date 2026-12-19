@@ -22,6 +22,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/codingagent"
 	"github.com/bharathvbcr/Manvi/manvi/harness"
 	"github.com/bharathvbcr/Manvi/manvi/mcp"
+	"github.com/bharathvbcr/Manvi/manvi/sandbox"
 )
 
 // ManagedSession is one provider connection, never an external terminal.
@@ -106,6 +107,8 @@ type ManagedRunner struct {
 	// closes; made when the first hold is taken, closed once by Close.
 	reapStop chan struct{}
 	stopOnce sync.Once
+	// isolationResolver optionally overrides managed isolation resolution in tests.
+	isolationResolver func(context.Context, string, sandbox.IsolationPolicy) (sandbox.EffectiveIsolation, error)
 	// budgetKey and requireBudget configure signed capability budget envelope
 	// verification on Prepare. When budgetKey is set or WAYLODE_BUDGET_KEY_PATH
 	// is configured, Prepare fails closed on missing/invalid/exhausted envelopes.
@@ -429,6 +432,12 @@ type managedJob struct {
 	// is the strictly attenuated child envelope injected into the provider env.
 	budgetEnvelope string
 	childEnvelope  string
+	// isolation is the optional requested isolation policy delegated by the host
+	// (Waylode), isolationKey is its canonical JSON for retry matching, and
+	// effectiveIsolation is the resolved receipt returned in ManagedPrepared.
+	isolation          *sandbox.IsolationPolicy
+	isolationKey       string
+	effectiveIsolation *sandbox.EffectiveIsolation
 	// revisableHold is set by the finish of a run that ended through the run's own
 	// Close, so that a hold it takes may later revise the run (see reviseHeldRun).
 	// A run abandoned before it was active is recorded unresolved whatever Close
@@ -590,6 +599,9 @@ type ManagedPrepared struct {
 	// block a run that never finished had left, before doing anything else. Absent
 	// when there was nothing to take out.
 	HarnessRecovery string `json:"harness_recovery,omitempty"`
+	// EffectiveIsolation reports the resolved containment enforced for this
+	// managed run when the caller supplied an isolation policy.
+	EffectiveIsolation *sandbox.EffectiveIsolation `json:"effective_isolation,omitempty"`
 }
 
 // ErrHarnessBusy means the checkout is held: a managed run with a harness is
@@ -1141,6 +1153,11 @@ type ManagedPrepareParams struct {
 	// EstimatedCostNano is the estimated nano-USD cost of this managed spawn
 	// checked against USDCeilingNano and persisted in dc-store.
 	EstimatedCostNano uint64 `json:"estimated_cost_nano,omitempty"`
+	// Isolation is an optional requested isolation policy delegated by the host
+	// (e.g. Waylode). When set, Manvi resolves and enforces the requested
+	// containment posture (fail-closed) and returns EffectiveIsolation in the
+	// ManagedPrepared receipt.
+	Isolation *sandbox.IsolationPolicy `json:"isolation,omitempty"`
 }
 
 // SetBudgetKey configures the per-profile HMAC key and requires a verified
@@ -1372,6 +1389,10 @@ func (r *ManagedRunner) Prepare(ctx context.Context, raw json.RawMessage) (Manag
 	if e != nil {
 		return ManagedPrepared{}, e
 	}
+	isolationPol, isolationKey, isoErr := parseManagedIsolation(fields["isolation"])
+	if isoErr != nil {
+		return ManagedPrepared{}, isoErr
+	}
 	var swept []*managedJob
 	defer func() {
 		for _, j := range swept {
@@ -1430,10 +1451,10 @@ func (r *ManagedRunner) Prepare(ctx context.Context, raw json.RawMessage) (Manag
 		// The job outlives the request that prepared it, so it keeps the request's
 		// values and drops its cancellation.
 		jobCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Hour)
-		job = &managedJob{id: request.ID, owner: owner, session: session, preparation: request, harnessRef: harnessRef, parentID: parentID, ctx: jobCtx, cancel: cancel, ready: make(chan struct{}), done: make(chan struct{}), initDone: make(chan struct{}), wake: make(chan struct{}, 1), phase: "preparing", callbacks: make(map[string]*managedCallback), maxContinue: maxContinue, cont: newContinuation(maxContinue), maxTurns: maxTurns, maxBudgetUSD: maxBudgetUSD, stallLimit: stallLimit, budgetGroup: budgetGroup, budgetEnvelope: rawEnvelope, childEnvelope: childEnvelope}
+		job = &managedJob{id: request.ID, owner: owner, session: session, preparation: request, harnessRef: harnessRef, parentID: parentID, ctx: jobCtx, cancel: cancel, ready: make(chan struct{}), done: make(chan struct{}), initDone: make(chan struct{}), wake: make(chan struct{}, 1), phase: "preparing", callbacks: make(map[string]*managedCallback), maxContinue: maxContinue, cont: newContinuation(maxContinue), maxTurns: maxTurns, maxBudgetUSD: maxBudgetUSD, stallLimit: stallLimit, budgetGroup: budgetGroup, budgetEnvelope: rawEnvelope, childEnvelope: childEnvelope, isolation: isolationPol, isolationKey: isolationKey}
 		r.jobs[request.ID] = job
 		go r.prepare(jobCtx, job)
-	} else if job.preparation != request || job.harnessRef != harnessRef || job.parentID != parentID || job.maxContinue != maxContinue || job.maxTurns != maxTurns || job.maxBudgetUSD != maxBudgetUSD || job.stallLimit != stallLimit || job.budgetGroup != budgetGroup {
+	} else if job.preparation != request || job.harnessRef != harnessRef || job.parentID != parentID || job.maxContinue != maxContinue || job.maxTurns != maxTurns || job.maxBudgetUSD != maxBudgetUSD || job.stallLimit != stallLimit || job.budgetGroup != budgetGroup || job.isolationKey != isolationKey {
 		r.mu.Unlock()
 		return ManagedPrepared{}, errors.New("retry the original managed preparation request")
 	}
@@ -1451,7 +1472,7 @@ func (r *ManagedRunner) Prepare(ctx context.Context, raw json.RawMessage) (Manag
 	if job.provider == nil {
 		return ManagedPrepared{}, errors.New("managed process is no longer available")
 	}
-	return ManagedPrepared{2, job.id, job.owner, job.session, job.provider.PID(), job.phase, job.harnessDigest, job.recovery}, nil
+	return ManagedPrepared{2, job.id, job.owner, job.session, job.provider.PID(), job.phase, job.harnessDigest, job.recovery, job.effectiveIsolation}, nil
 }
 func (r *ManagedRunner) prepare(ctx context.Context, job *managedJob) {
 	defer close(job.ready)
@@ -1480,6 +1501,17 @@ func (r *ManagedRunner) prepare(ctx context.Context, job *managedJob) {
 	}
 	if err == nil && (run.State != "prepared" || run.Kind != "managed" || !codingagent.IsManagedProvider(run.Provider) || run.Revision != job.preparation.ExpectedRevision || len(withHarnessNote(managedTurn(run.Provider, run.Mode, run.Brief.Markdown, job.maxContinue), harnessFileFor(job.harnessRef, run.Provider))) > 128*1024 || strings.TrimSpace(run.Brief.Markdown) == "") {
 		err = errors.New("a managed attempt must be fresh, name a provider with a managed adapter, and carry a complete brief within 128 KiB")
+	}
+	if err == nil && job.isolation != nil {
+		eff, isoErr := r.resolveIsolation(ctx, run.Provider, *job.isolation)
+		if isoErr != nil {
+			err = isoErr
+		} else {
+			job.mu.Lock()
+			effCopy := eff
+			job.effectiveIsolation = &effCopy
+			job.mu.Unlock()
+		}
 	}
 	if err == nil {
 		err = r.enterCheckout(job, run) //nolint:contextcheck // the reaper recheckHeld may start is a runner-lifetime worker ended by Close; this attempt's context must not end it
@@ -1540,10 +1572,13 @@ func (r *ManagedRunner) prepare(ctx context.Context, job *managedJob) {
 	if err == nil {
 		var extraEnv []string
 		if job.childEnvelope != "" {
-			extraEnv = []string{
-				BudgetEnvelopeEnv + "=" + job.childEnvelope,
-				LegacyBudgetEnvelopeEnv + "=" + job.childEnvelope,
-			}
+			extraEnv = append(extraEnv,
+				BudgetEnvelopeEnv+"="+job.childEnvelope,
+				LegacyBudgetEnvelopeEnv+"="+job.childEnvelope,
+			)
+		}
+		if job.effectiveIsolation != nil {
+			extraEnv = append(extraEnv, managedIsolationEnv(*job.effectiveIsolation)...)
 		}
 		provider, err = r.factory(ctx, codingagent.Options{
 			Provider:          run.Provider,

@@ -270,16 +270,14 @@ var (
 	// ErrUnsupportedLinuxAllowlist is returned when allowlist egress is
 	// requested on Linux bubblewrap without a valid host proxy TCP port.
 	ErrUnsupportedLinuxAllowlist = errors.New("sandbox: linux bubblewrap allowlist egress requires a positive proxy port (1..65535); use EgressDenyAll or Tier 2 container isolation")
-	// pastaLookup checks the fixed Linux /usr/bin/pasta binary. Replaced only in tests.
+	// pastaLookup resolves Linux pasta (passt) from trusted non-writable system
+	// directories (including /run/current-system/sw/bin for NixOS). Replaced only in tests.
 	pastaLookup = func() (string, error) {
-		info, err := os.Stat(PastaPath)
+		path, err := findTrustedBinary("pasta")
 		if err != nil {
-			return "", fmt.Errorf("sandbox: %s is missing (install the passt package for Linux allowlist egress): %w", PastaPath, err)
+			return "", fmt.Errorf("%w (install the passt package for Linux allowlist egress)", err)
 		}
-		if info.IsDir() || info.Mode().Perm()&0o111 == 0 {
-			return "", fmt.Errorf("sandbox: %s is not an executable file", PastaPath)
-		}
-		return PastaPath, nil
+		return path, nil
 	}
 )
 
