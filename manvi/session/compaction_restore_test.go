@@ -86,7 +86,7 @@ func TestLoadReportsIgnoredCompactions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	store := NewStore(t.TempDir())
+	store := newTestStore(t, t.TempDir())
 	if _, err := store.Save("abc123", l); err != nil {
 		t.Fatal(err)
 	}

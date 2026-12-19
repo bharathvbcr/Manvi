@@ -19,6 +19,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 	"github.com/bharathvbcr/Manvi/manvi/internal/storeguard"
 	"github.com/bharathvbcr/Manvi/manvi/session"
+	"github.com/bharathvbcr/Manvi/manvi/session/sessiontest"
 )
 
 // tuiPanicEnv makes the re-executed TUI send its model requests through a
@@ -96,7 +97,7 @@ func (f *stateFixture) activeLeases(t *testing.T) []store.Lease {
 // savedSession returns the one session the run persisted.
 func (f *stateFixture) savedSession(t *testing.T) *session.Log {
 	t.Helper()
-	st := session.NewStore(filepath.Join(f.stateDir, "sessions"))
+	st := sessiontest.NewStore(t, filepath.Join(f.stateDir, "sessions"))
 	saved, err := st.List()
 	if err != nil || len(saved) != 1 {
 		t.Fatalf("sessions on disk = %v, %v; want exactly the one the TUI ran", saved, err)

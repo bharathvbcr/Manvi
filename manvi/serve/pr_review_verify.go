@@ -15,6 +15,7 @@ import (
 	mapclient "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
+	"github.com/bharathvbcr/Manvi/manvi/internal/execfile"
 	"github.com/bharathvbcr/Manvi/manvi/sandbox"
 )
 
@@ -135,7 +136,7 @@ func resolveExternalVerifyBinary(root, argv0 string) (string, error) {
 	if statErr != nil {
 		return "", fmt.Errorf("stat verification command %q: %w", canonical, statErr)
 	}
-	if info.IsDir() || info.Mode()&0o111 == 0 {
+	if !execfile.Runnable(canonical, info) {
 		return "", fmt.Errorf("verification command %q is not an executable file", canonical)
 	}
 	return canonical, nil

@@ -450,8 +450,10 @@ func TestHelloRefusesAProtocolMismatch(t *testing.T) {
 		t.Fatalf("a protocol mismatch was accepted or returned wrong code: %+v", resp)
 	}
 
-	// Omitted params, null params, empty object, protocol: 0, and negative
-	// protocol are all refused with E_BAD_REQUEST.
+	// Omitted params, null params, empty object, invalid JSON, protocol: 0,
+	// negative protocol, and invalid/disjoint ranges are all refused with
+	// E_BAD_REQUEST, latch the session against follow-up non-hello operations,
+	// and clear the latch once a valid hello succeeds.
 	for _, tc := range []struct {
 		name   string
 		params json.RawMessage
@@ -459,6 +461,7 @@ func TestHelloRefusesAProtocolMismatch(t *testing.T) {
 		{"omitted params", nil},
 		{"null params", json.RawMessage(`null`)},
 		{"empty object", json.RawMessage(`{}`)},
+		{"malformed params type", json.RawMessage(`{"protocol":"one"}`)},
 		{"zero protocol", json.RawMessage(`{"protocol":0}`)},
 		{"negative protocol", json.RawMessage(`{"protocol":-1}`)},
 		{"inverted range", json.RawMessage(`{"protocol":1,"min_protocol":2,"max_protocol":1}`)},
@@ -467,9 +470,24 @@ func TestHelloRefusesAProtocolMismatch(t *testing.T) {
 		{"negative min_protocol", json.RawMessage(`{"protocol":1,"min_protocol":-1}`)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r := roundTrip(t, hostOpts(), Request{ID: "bad", Op: OpHello, Params: tc.params})[0]
-			if r.OK || r.Error == nil || r.Error.Code != ErrBadRequest {
-				t.Fatalf("%s: got %+v, want E_BAD_REQUEST", tc.name, r)
+			responses := roundTrip(t, hostOpts(),
+				Request{ID: "bad", Op: OpHello, Params: tc.params},
+				Request{ID: "after-bad", Op: OpGovernanceStatus},
+				Request{ID: "recover", Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)},
+				Request{ID: "after-recover", Op: OpGovernanceStatus},
+			)
+			ordered := byID(t, responses, "bad", "after-bad", "recover", "after-recover")
+			if ordered[0].OK || ordered[0].Error == nil || ordered[0].Error.Code != ErrBadRequest {
+				t.Fatalf("%s: bad hello = %+v, want E_BAD_REQUEST", tc.name, ordered[0])
+			}
+			if ordered[1].OK || ordered[1].Error == nil || ordered[1].Error.Code != ErrBadRequest {
+				t.Fatalf("%s: follow-up op after failed hello = %+v, want E_BAD_REQUEST", tc.name, ordered[1])
+			}
+			if !ordered[2].OK {
+				t.Fatalf("%s: recovery hello failed: %+v", tc.name, ordered[2].Error)
+			}
+			if !ordered[3].OK {
+				t.Fatalf("%s: follow-up op after recovery hello failed: %+v", tc.name, ordered[3].Error)
 			}
 		})
 	}
