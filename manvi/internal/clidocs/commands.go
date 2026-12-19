@@ -680,10 +680,7 @@ func PreparesRepository(args []string, isLeadingTUIFlag func(string) bool, helpR
 		return true
 	}
 	if isLeadingTUIFlag != nil && isLeadingTUIFlag(args[0]) {
-		if helpRequested != nil && helpRequested(args) {
-			return false
-		}
-		return true
+		return helpRequested == nil || !helpRequested(args)
 	}
 	if len(args) > 1 && helpRequested != nil && helpRequested(args[1:]) {
 		return false

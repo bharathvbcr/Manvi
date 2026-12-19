@@ -313,3 +313,144 @@ func TestOpenAICompatFallbackUnterminatedFencedCallTriggersOutputCapReportMalfor
 		t.Errorf("logged MalformedToolCall events = %d, want 1", loggedMalformed)
 	}
 }
+
+func TestLoopConstrainedLlamaCPPDefersToolHistoryLoweringToWireEncoding(t *testing.T) {
+	t.Setenv(local.ConstrainedToolsEnvVar, "1")
+	const model = "qwen-local"
+
+	t.Run("mid-session grammar rejection restores native tool roles without violating invariant", func(t *testing.T) {
+		var mu sync.Mutex
+		var chatBodies []map[string]any
+		var chatCalls atomic.Int64
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/models":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"data":[{"id":"`+model+`"}]}`)
+			case "/props":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"default_generation_settings":{"n_ctx":32768}}`)
+			case "/v1/chat/completions":
+				n := chatCalls.Add(1)
+				raw, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+				var body map[string]any
+				_ = json.Unmarshal(raw, &body)
+				mu.Lock()
+				chatBodies = append(chatBodies, body)
+				mu.Unlock()
+				if n == 1 {
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = io.WriteString(w, openAICompatSSE(t, "<tool_call>\n{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.go\"}}\n</tool_call>", "stop"))
+					return
+				}
+				if _, hasGrammar := body["grammar"]; hasGrammar {
+					http.Error(w, `{"error":"failed to parse grammar"}`, http.StatusUnprocessableEntity)
+					return
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				if n == 3 {
+					_, _ = io.WriteString(w, openAICompatSSE(t, "<tool_call>\n{\"name\":\"read_file\",\"arguments\":{\"path\":\"b.go\"}}\n</tool_call>", "stop"))
+					return
+				}
+				_, _ = io.WriteString(w, openAICompatSSE(t, "All done.", "stop"))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		provider := local.New(local.Config{
+			BaseURL:       srv.URL + "/v1",
+			SupportsTools: true,
+		}, nil)
+
+		b := bus.New()
+		var sawStructuredInWaterfall atomic.Bool
+		if _, err := bus.OnWaterfall(b, func(ev LLMRequest, next bus.Next[LLMRequest]) LLMRequest {
+			for _, m := range ev.Request.Messages {
+				for _, blk := range m.Content {
+					if _, ok := blk.(llm.ToolResultBlock); ok {
+						sawStructuredInWaterfall.Store(true)
+					}
+				}
+			}
+			return next(ev)
+		}); err != nil {
+			t.Fatalf("OnWaterfall: %v", err)
+		}
+
+		log := session.NewLog()
+		reg := tools.NewRegistry(b)
+		countingTool(t, reg, tools.Tool{
+			Schema: llm.ToolSchema{
+				Name:        "read_file",
+				Description: "Read a file",
+				InputSchema: json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}`),
+			},
+		})
+
+		loop, err := NewLoop(Config{
+			Provider:        provider,
+			Model:           model,
+			SystemPrompt:    "Be concise.",
+			MaxSteps:        5,
+			MaxTokens:       2048,
+			AssertInvariant: true,
+		}, b, log, reg)
+		if err != nil {
+			t.Fatalf("NewLoop: %v", err)
+		}
+
+		out, err := loop.Run(context.Background(), userMsg("read a.go"))
+		if err != nil {
+			t.Fatalf("Loop.Run: %v", err)
+		}
+		if out.Final.Text() != "All done." {
+			t.Fatalf("Final.Text() = %q, want %q", out.Final.Text(), "All done.")
+		}
+		if !sawStructuredInWaterfall.Load() {
+			t.Fatal("bus.Waterfall did not observe structured ToolResultBlock on step 2")
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(chatBodies) != 4 {
+			t.Fatalf("chat requests = %d, want 4 (step 1 + step 2 grammar reject + step 2 text-fallback retry + step 3 native)", len(chatBodies))
+		}
+		// Step 2 retry (index 2) stays consistent with Stage-2 lowered history: no grammar, no native wire tools.
+		retryBody := chatBodies[2]
+		if _, ok := retryBody["grammar"]; ok {
+			t.Fatalf("step 2 retry unexpectedly carried grammar")
+		}
+		if _, ok := retryBody["tools"]; ok {
+			t.Fatalf("step 2 retry mixed native wire tools with lowered history")
+		}
+		// Step 3 (index 3) must carry native wire tools and native role:"tool" history with no lowered tags.
+		nativeBody := chatBodies[3]
+		if _, ok := nativeBody["grammar"]; ok {
+			t.Fatalf("step 3 unexpectedly carried grammar")
+		}
+		if _, ok := nativeBody["tools"]; !ok {
+			t.Fatalf("step 3 missing native wire tools")
+		}
+		rawNative, _ := json.Marshal(nativeBody)
+		if strings.Contains(string(rawNative), "<tool_call>") || strings.Contains(string(rawNative), "<tool_response>") {
+			t.Fatalf("step 3 leaked lowered tool tags:\n%s", rawNative)
+		}
+		msgs, _ := nativeBody["messages"].([]any)
+		var sawToolRole, sawAssistantCall bool
+		for _, m := range msgs {
+			mm, _ := m.(map[string]any)
+			if mm["role"] == "assistant" && mm["tool_calls"] != nil {
+				sawAssistantCall = true
+			}
+			if mm["role"] == "tool" {
+				sawToolRole = true
+			}
+		}
+		if !sawAssistantCall || !sawToolRole {
+			t.Fatalf("step 3 missing native tool roles: assistantCall=%v toolRole=%v msgs=%+v", sawAssistantCall, sawToolRole, msgs)
+		}
+	})
+}
