@@ -917,6 +917,7 @@ with tempfile.TemporaryDirectory() as root:
     ])
     pass_json = os.path.join(root, "pass.json")
     r_pass = run_compare(root, "--tag", "pass", "--baseline", base_json,
+                         "--gate-profile", "replay",
                          "--max-drop", "0.05", "--fail-on-regression",
                          "--no-coverage-audit", "--json-out", pass_json)
     check("passing run exits 0", r_pass.returncode == 0,
@@ -956,6 +957,7 @@ with tempfile.TemporaryDirectory() as root:
 
     partial_ok_json = os.path.join(root, "partial-ok.json")
     r_partial_ok = run_compare(root, "--tag", "partial", "--baseline", base_json,
+                               "--gate-profile", "replay",
                                "--max-drop", "0.05", "--allow-partial-cells",
                                "--fail-on-regression", "--no-coverage-audit",
                                "--json-out", partial_ok_json)
@@ -1138,8 +1140,8 @@ with tempfile.TemporaryDirectory() as root:
             passed=lambda t, r: t in ("alpha", "beta")),
     ])
     r_edge = run_compare(root, "--tag", "edge", "--baseline", base_json,
-                         "--max-drop", "0.25", "--allow-partial-cells",
-                         "--fail-on-regression",
+                         "--gate-profile", "replay",
+                         "--max-drop", "0.25", "--fail-on-regression",
                          "--no-coverage-audit")
     check("exact boundary drop (drop == max_drop) exits 0",
           r_edge.returncode == 0,
@@ -1155,8 +1157,8 @@ with tempfile.TemporaryDirectory() as root:
             passed=lambda t, r: t in ("alpha", "beta")),
     ])
     r_noisy = run_compare(root, "--tag", "noisy", "--baseline", base_json,
-                          "--max-drop", "0.0", "--allow-partial-cells",
-                          "--fail-on-regression",
+                          "--gate-profile", "replay",
+                          "--max-drop", "0.0", "--fail-on-regression",
                           "--no-coverage-audit")
     check("overlapping 95% CI is not flagged as confirmed regression",
           r_noisy.returncode == 0,
@@ -1200,6 +1202,7 @@ with tempfile.TemporaryDirectory() as root:
     ])
     drift_json = os.path.join(root, "drift.json")
     r_drift = run_compare(root, "--tag", "drift", "--baseline", base_json,
+                          "--gate-profile", "replay",
                           "--max-drop", "0.05", "--fail-on-regression",
                           "--no-coverage-audit", "--json-out", drift_json)
     check("baseline-vs-current protocol drift exits 1 without --allow-drift",
@@ -1208,8 +1211,8 @@ with tempfile.TemporaryDirectory() as root:
     check("protocol_drift recorded in failure_reasons",
           "protocol_drift" in (dg.get("failure_reasons") or []), str(dg))
     r_drift_ok = run_compare(root, "--tag", "drift", "--baseline", base_json,
-                             "--max-drop", "0.05", "--allow-partial-cells",
-                             "--fail-on-regression",
+                             "--gate-profile", "replay",
+                             "--max-drop", "0.05", "--fail-on-regression",
                              "--allow-drift", "--no-coverage-audit")
     check("--allow-drift waives protocol drift in regression gate",
           r_drift_ok.returncode == 0,
@@ -1337,6 +1340,7 @@ with tempfile.TemporaryDirectory() as root:
         }
     write_tree(root, [s_def_curr])
     r_def_vs_leg = run_compare(root, "--tag", "defcurr", "--baseline", lbase_json,
+                               "--gate-profile", "replay",
                                "--max-drop", "0.05", "--fail-on-regression",
                                "--no-coverage-audit")
     check("default non-strict cell compares cleanly against legacy baseline without drift",
@@ -1379,6 +1383,7 @@ with tempfile.TemporaryDirectory() as root:
     # Default (no thresholds): warn-only, gate still passes!
     warn_json = os.path.join(root, "warn.json")
     r_warn = run_compare(root, "--tag", "spike", "--baseline", lbase_json,
+                         "--gate-profile", "replay",
                          "--max-drop", "0.05", "--fail-on-regression",
                          "--no-coverage-audit", "--json-out", warn_json)
     wg = json.load(open(warn_json))["regression_gate"]
@@ -1458,6 +1463,7 @@ with tempfile.TemporaryDirectory() as root:
     mm_pass_json = os.path.join(root, "mm-pass.json")
     r_mmpass = run_compare(
         root, "--tag", "mmpass", "--baseline", mm_base,
+        "--gate-profile", "replay",
         "--max-drop", "0.0",
         "--max-prompt-tokens-increase", "0.10",
         "--max-output-tokens-increase", "0.10",
@@ -1514,6 +1520,7 @@ with tempfile.TemporaryDirectory() as root:
         json.dump(legacy_doc, f)
     r_leg_ok = run_compare(
         root, "--tag", "mmpass", "--baseline", legacy_base,
+        "--gate-profile", "replay",
         "--max-drop", "0.05", "--fail-on-regression", "--no-coverage-audit",
     )
     check("legacy baseline without cell_metrics still passes pass-rate-only gate",
@@ -1742,7 +1749,7 @@ with tempfile.TemporaryDirectory() as root:
     # stripped of tool_call_telemetry and *_rate_per_call (matching pre-PR-#546 baselines).
     s_clean = src("m__full__decok", range(3), TASKS,
                   proto=dict(PROTO, strict_tool_decoding=False),
-                  passed=lambda t, r: t != "delta")
+                  passed=lambda t, r: True if r == 0 else t != "delta")
     for row in s_clean["rows"]:
         row["tool_calls"] = 10
         row["tool_errors"] = 0
@@ -1866,6 +1873,7 @@ with tempfile.TemporaryDirectory(prefix="mh-pool-starved-gate-") as root:
     ok_json = os.path.join(root, "sok.json")
     r_ok = run_compare(
         root, "--tag", "sok", "--baseline", base_json,
+        "--gate-profile", "replay",
         "--max-drop", "0.0", "--max-starved-fraction", "0.25",
         "--fail-on-regression", "--no-coverage-audit", "--json-out", ok_json,
     )
@@ -1958,7 +1966,8 @@ check("bench/ci/replay-baseline.json records tool_call_telemetry and *_rate_per_
       and replay_base_doc["provenance"]["replay-ci-model|manvi"]["protocol"]["runner"] == "manvibench",
       str(replay_cell))
 replay_self_gate = cmp_mod.evaluate_regression_gate(
-    replay_base_doc, replay_base_doc, max_drop=0.0, max_starved_fraction=0.0
+    replay_base_doc, replay_base_doc, max_drop=0.0, max_starved_fraction=0.0,
+    gate_profile="replay",
 )
 check("multi-repeat zero-variance replay-baseline.json passes self-gate",
       replay_self_gate["passed"] is True
@@ -2208,6 +2217,7 @@ with tempfile.TemporaryDirectory() as root:
     run_compare(root, "--tag", "rep2base", "--no-coverage-audit",
                 "--json-out", rep2_base_json)
     r_rep2 = run_compare(root, "--tag", "rep2cand", "--baseline", rep2_base_json,
+                         "--gate-profile", "replay",
                          "--fail-on-regression", "--no-coverage-audit")
     check("n_repeats == 2 zero-variance deterministic replay still passes",
           r_rep2.returncode == 0, f"rc={r_rep2.returncode} out={r_rep2.stdout[-300:]}")
@@ -2232,6 +2242,7 @@ with tempfile.TemporaryDirectory() as root:
             passed=lambda t, r: t in ("alpha", "beta")),
     ])
     r_v3_ok = run_compare(root, "--tag", "v4match", "--baseline", v3_base_json,
+                          "--gate-profile", "replay",
                           "--fail-on-regression", "--no-coverage-audit")
     check("v4 candidate matching v3 baseline per_task and n_repeats passes cleanly",
           r_v3_ok.returncode == 0, f"rc={r_v3_ok.returncode} out={r_v3_ok.stdout[-300:]}")

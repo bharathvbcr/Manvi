@@ -212,6 +212,112 @@ def main():
               and "/home/" not in baseline_raw
               and "/tmp/" not in baseline_raw,
               manifest)
+
+        # 8. CLI compare.py ergonomics gate against committed ergonomics baseline.
+        results_dir = os.path.join(tmp, "results")
+        cell_dir = os.path.join(results_dir, "replay-ci-model__manvi__erggate")
+        os.makedirs(cell_dir, exist_ok=True)
+        rows = []
+        for rep in (0, 1):
+            for tname in ("binsearch", "classfix"):
+                rows.append({
+                    "task": tname,
+                    "rep": rep,
+                    "passed": True if (rep == 0 or tname == "binsearch") else False,
+                    "steps": 2,
+                    "wall_s": 0.1,
+                    "prompt_tokens": 100,
+                    "output_tokens": 20,
+                    "tool_calls": 2,
+                    "tool_errors": 0,
+                    "stop_reason": "end_turn",
+                })
+        with open(os.path.join(cell_dir, "summary.json"), "w", encoding="utf-8") as f:
+            json.dump({
+                "model": "replay-ci-model",
+                "config": {"name": "manvi"},
+                "n": len(rows),
+                "passed": sum(1 for x in rows if x["passed"]),
+                "pass_rate": 75.0,
+                "wall_s": 0.4,
+                "output_tokens": 80,
+                "protocol": {"runner": "manvibench", "env_api_provider": "replay"},
+                "rows": rows,
+            }, f)
+
+        cmp_env = os.environ.copy()
+        cmp_env["MH_RESULTS"] = results_dir
+        cmp_env["PYTHONPATH"] = HERE
+
+        def run_compare_cli(*cli_args):
+            return subprocess.run(
+                [sys.executable, os.path.join(HERE, "compare.py"), *cli_args],
+                capture_output=True, text=True, timeout=60, env=cmp_env,
+            )
+
+        pass_out = os.path.join(tmp, "erg-pass.json")
+        r_erg_ok = run_compare_cli(
+            "--tag", "erggate",
+            "--ergonomics-json", baseline_path,
+            "--ergonomics-baseline", baseline_path,
+            "--fail-on-regression",
+            "--no-coverage-audit",
+            "--json-out", pass_out,
+        )
+        check("CLI compare.py exits 0 when ergonomics matches committed baseline",
+              r_erg_ok.returncode == 0,
+              f"rc={r_erg_ok.returncode} stderr={r_erg_ok.stderr!r}")
+        pass_rep = json.load(open(pass_out, encoding="utf-8"))
+        check("CLI compare.py records ergonomics_gate passed=True in JSON output",
+              (pass_rep.get("ergonomics_gate") or {}).get("passed") is True,
+              pass_rep.get("ergonomics_gate"))
+
+        regressed_erg = json.loads(baseline_raw)
+        regressed_erg["summary"]["wrong_tool_rate"]["mean"] = 0.25
+        regressed_erg["summary"]["wrong_tool_rate"]["ci95"] = [0.25, 0.25]
+        regressed_path = os.path.join(tmp, "erg-regressed.json")
+        with open(regressed_path, "w", encoding="utf-8") as f:
+            json.dump(regressed_erg, f)
+
+        fail_out = os.path.join(tmp, "erg-fail.json")
+        r_erg_fail = run_compare_cli(
+            "--tag", "erggate",
+            "--ergonomics-json", regressed_path,
+            "--ergonomics-baseline", baseline_path,
+            "--fail-on-regression",
+            "--no-coverage-audit",
+            "--json-out", fail_out,
+        )
+        check("CLI compare.py --fail-on-regression exits 1 on regressed ergonomics report",
+              r_erg_fail.returncode == 1,
+              f"rc={r_erg_fail.returncode} out={r_erg_fail.stdout[-300:]!r} err={r_erg_fail.stderr!r}")
+        fail_rep = json.load(open(fail_out, encoding="utf-8"))
+        fg = fail_rep.get("ergonomics_gate") or {}
+        check("CLI compare.py records ergonomics_gate failure details in JSON output",
+              fg.get("passed") is False
+              and "ergonomics_regression" in (fg.get("failure_reasons") or [])
+              and "wrong_tool_rate" in (fg.get("regressed_metrics") or []),
+              fg)
+
+        r_erg_flag = run_compare_cli(
+            "--tag", "erggate",
+            "--ergonomics-json", regressed_path,
+            "--ergonomics-baseline", baseline_path,
+            "--fail-on-ergonomics-regression",
+            "--no-coverage-audit",
+        )
+        check("CLI compare.py --fail-on-ergonomics-regression exits 1 on regressed ergonomics",
+              r_erg_flag.returncode == 1,
+              f"rc={r_erg_flag.returncode} err={r_erg_flag.stderr!r}")
+
+        r_erg_missing = run_compare_cli(
+            "--tag", "erggate",
+            "--fail-on-ergonomics-regression",
+            "--no-coverage-audit",
+        )
+        check("CLI compare.py --fail-on-ergonomics-regression without ergonomics input exits 2",
+              r_erg_missing.returncode == 2,
+              f"rc={r_erg_missing.returncode}")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
