@@ -392,7 +392,20 @@ func runHeadless(out, notes io.Writer, reg *flags.Registry, args []string) (err 
 		Role:    llm.RoleUser,
 		Content: userContent(opts.prompt, opts.images),
 	})
+	turnEvents := log.Events()
+	if appendedFrom < len(turnEvents) {
+		turnEvents = turnEvents[appendedFrom:]
+	} else {
+		turnEvents = nil
+	}
 	if err != nil {
+		// loop.Run returns the populated partial Outcome alongside the error
+		// via endedByError. Emit usage (including sub-agent spend) and
+		// run.summary before returning so headless consumers record partial
+		// steps, tokens, cost, and decoding telemetry while still receiving
+		// the non-zero exit status and error message on stderr.
+		usageEv := emitTurnUsage(sink, notes, turnUsage(provider, model, outcome), meter)
+		sink.Emit(runSummaryEvent(outcome, turnEvents, usageEv, providerName+"/"+model))
 		return fmt.Errorf("the turn failed: %s", scrubber.Clean(err.Error()))
 	}
 
@@ -409,12 +422,7 @@ func runHeadless(out, notes io.Writer, reg *flags.Registry, args []string) (err 
 	// alone was reporting a fraction as a whole: on a fan-out the children are
 	// where the work happens, so the figure a benchmark records was the small
 	// part of the bill.
-	usageEv := usageEvent(turnUsage(provider, model, outcome), meter.ByModel())
-	sink.Emit(usageEv)
-	if delegated := meter.Total(); delegated.Any() {
-		_, _ = fmt.Fprintf(notes, "manvi: of that, %d in / %d out was spent by sub-agents\n",
-			delegated.InputTokens, delegated.OutputTokens)
-	}
+	usageEv := emitTurnUsage(sink, notes, turnUsage(provider, model, outcome), meter)
 	// One owner decides what a finished turn has to say; this face renders it.
 	// The exit-status-bearing ones are mirrored to notes as well, because a
 	// caller reading stderr for the reason behind a non-zero status should find
@@ -428,13 +436,7 @@ func runHeadless(out, notes io.Writer, reg *flags.Registry, args []string) (err 
 			_, _ = fmt.Fprintf(notes, "manvi: %s\n", n.Text)
 		}
 	}
-	turnEvents := log.Events()
-	if appendedFrom < len(turnEvents) {
-		turnEvents = turnEvents[appendedFrom:]
-	} else {
-		turnEvents = nil
-	}
-	sink.Emit(runSummaryEvent(outcome, countTurnToolErrors(turnEvents), usageEv, providerName+"/"+model))
+	sink.Emit(runSummaryEvent(outcome, turnEvents, usageEv, providerName+"/"+model))
 	return outputStatus(outcomeStatus(outcome), notes, scrubber.Clean, faceFailure(sink), answerErr)
 }
 

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/codingagent"
+	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
 
@@ -356,15 +357,16 @@ func TestGenericCLIDriverParsesAiderAndJSONAndPreservesMissing(t *testing.T) {
 
 func TestEpisodeRowJSONDistinguishesMissingNullFromZero(t *testing.T) {
 	missingRow := EpisodeRow{
-		Task:                "binsearch",
-		Rep:                 0,
-		Passed:              true,
-		StepsMissing:        true,
-		ToolCallsMissing:    true,
-		ToolErrorsMissing:   true,
-		PromptTokensMissing: true,
-		OutputTokensMissing: true,
-		CostUSDMissing:      true,
+		Task:                     "binsearch",
+		Rep:                      0,
+		Passed:                   true,
+		StepsMissing:             true,
+		ToolCallsMissing:         true,
+		ToolErrorsMissing:        true,
+		ToolCallTelemetryMissing: true,
+		PromptTokensMissing:      true,
+		OutputTokensMissing:      true,
+		CostUSDMissing:           true,
 	}
 	rawMissing, err := json.Marshal(missingRow)
 	if err != nil {
@@ -374,7 +376,7 @@ func TestEpisodeRowJSONDistinguishesMissingNullFromZero(t *testing.T) {
 	if err := json.Unmarshal(rawMissing, &mMissing); err != nil {
 		t.Fatalf("unmarshal missingRow map: %v", err)
 	}
-	for _, field := range []string{"steps", "tool_calls", "tool_errors", "prompt_tokens", "output_tokens", "cost_usd"} {
+	for _, field := range []string{"steps", "tool_calls", "tool_errors", "tool_call_telemetry", "prompt_tokens", "output_tokens", "cost_usd"} {
 		val, exists := mMissing[field]
 		if !exists {
 			t.Fatalf("expected key %q to exist in JSON: %s", field, string(rawMissing))
@@ -388,6 +390,7 @@ func TestEpisodeRowJSONDistinguishesMissingNullFromZero(t *testing.T) {
 		t.Fatalf("round-trip unmarshal missingRow: %v", err)
 	}
 	if !roundTripMissing.StepsMissing || !roundTripMissing.ToolCallsMissing || !roundTripMissing.ToolErrorsMissing ||
+		!roundTripMissing.ToolCallTelemetryMissing ||
 		!roundTripMissing.PromptTokensMissing || !roundTripMissing.OutputTokensMissing || !roundTripMissing.CostUSDMissing {
 		t.Fatalf("round-trip missing flags lost: %+v", roundTripMissing)
 	}
@@ -439,16 +442,17 @@ func TestEpisodeRowJSONDistinguishesMissingNullFromZero(t *testing.T) {
 func TestParseManviJSONEventsContract(t *testing.T) {
 	newEmptyOutcome := func() DriverOutcome {
 		return DriverOutcome{
-			StepsMissing:        true,
-			ToolCallsMissing:    true,
-			ToolErrorsMissing:   true,
-			PromptTokensMissing: true,
-			OutputTokensMissing: true,
-			CostUSDMissing:      true,
+			StepsMissing:             true,
+			ToolCallsMissing:         true,
+			ToolErrorsMissing:        true,
+			ToolCallTelemetryMissing: true,
+			PromptTokensMissing:      true,
+			OutputTokensMissing:      true,
+			CostUSDMissing:           true,
 		}
 	}
 
-	t.Run("completed run prefers run.summary", func(t *testing.T) {
+	t.Run("completed run prefers run.summary including decoding telemetry", func(t *testing.T) {
 		var buf bytes.Buffer
 		sink := ui.NewJSONSink(&buf, nil)
 		sink.Emit(ui.Event{Kind: ui.KindSessionStart, Model: "anthropic/claude-sonnet-4-6"})
@@ -458,16 +462,29 @@ func TestParseManviJSONEventsContract(t *testing.T) {
 		sink.Emit(ui.Event{Kind: ui.KindStepUsage, InputTokens: 100, OutputTokens: 20, CostNanoUSD: 1_000_000})
 		sink.Emit(ui.Event{Kind: ui.KindUsage, InputTokens: 150, OutputTokens: 30, CostNanoUSD: 2_500_000})
 		sink.Emit(ui.Event{
-			Kind:          ui.KindRunSummary,
-			SchemaVersion: ui.RunSummarySchemaVersion,
-			Steps:         4,
-			ToolCalls:     3,
-			ToolErrors:    1,
-			InputTokens:   500,
-			OutputTokens:  120,
-			CostNanoUSD:   15_000_000,
-			UnpricedSteps: 0,
-			Model:         "anthropic/claude-sonnet-4-6",
+			Kind:                     ui.KindRunSummary,
+			SchemaVersion:            ui.RunSummarySchemaVersion,
+			Steps:                    4,
+			ToolCalls:                3,
+			ToolErrors:               1,
+			InputTokens:              500,
+			OutputTokens:             120,
+			CostNanoUSD:              15_000_000,
+			UnpricedSteps:            0,
+			Model:                    "anthropic/claude-sonnet-4-6",
+			MalformedCalls:           2,
+			MalformedExhausted:       true,
+			MalformedExhaustedReason: "total",
+			ToolSurfaceNarrowed:      true,
+			MalformedReasons:         map[string]int{"bad_json": 2},
+			FallbackParses:           1,
+			FallbackFormats:          map[string]int{"xml_tag": 1},
+			ArgumentsRepaired:        3,
+			DuplicateIDsRefused:      1,
+			ReasoningReclassified:    2,
+			PrefillDisproved:         1,
+			UnknownKinds:             4,
+			Panicked:                 1,
 		})
 
 		out := newEmptyOutcome()
@@ -494,9 +511,21 @@ func TestParseManviJSONEventsContract(t *testing.T) {
 		if out.Model != "anthropic/claude-sonnet-4-6" {
 			t.Errorf("Model=%q, want anthropic/claude-sonnet-4-6", out.Model)
 		}
+		if out.ToolCallTelemetryMissing {
+			t.Fatalf("expected ToolCallTelemetryMissing=false when run.summary is present")
+		}
+		tc := out.Manvi.ToolCalls
+		if tc.MalformedCalls != 2 || !tc.MalformedExhausted || tc.MalformedExhaustedReason != "total" ||
+			!tc.ToolSurfaceNarrowed || tc.MalformedReasons["bad_json"] != 2 ||
+			tc.FallbackParses != 1 || tc.FallbackFormats["xml_tag"] != 1 ||
+			tc.ArgumentsRepaired != 3 || tc.DuplicateIDsRefused != 1 ||
+			tc.ReasoningReclassified != 2 || tc.PrefillDisproved != 1 ||
+			tc.UnknownKinds != 4 || tc.Panicked != 1 || tc.ExecutionErrors != 1 {
+			t.Errorf("unexpected ToolCalls telemetry from run.summary: %+v", tc)
+		}
 	})
 
-	t.Run("truncated run falls back to incremental ui.Event records", func(t *testing.T) {
+	t.Run("truncated run without diagnostics keeps ToolCallTelemetryMissing true", func(t *testing.T) {
 		var buf bytes.Buffer
 		sink := ui.NewJSONSink(&buf, nil)
 		sink.Emit(ui.Event{Kind: ui.KindSessionStart, Model: "openai/gpt-5"})
@@ -534,6 +563,59 @@ func TestParseManviJSONEventsContract(t *testing.T) {
 		if out.Model != "openai/gpt-5" {
 			t.Errorf("Model=%q, want openai/gpt-5", out.Model)
 		}
+		if !out.ToolCallTelemetryMissing {
+			t.Errorf("expected ToolCallTelemetryMissing=true when neither run.summary nor decoding diagnostics were emitted")
+		}
+	})
+
+	t.Run("fallback aggregates streamed decoding diagnostic events when run.summary is absent", func(t *testing.T) {
+		var buf bytes.Buffer
+		sink := ui.NewJSONSink(&buf, nil)
+		sink.Emit(ui.Event{Kind: ui.KindToolStart, CallID: "c1", Tool: "read_file"})
+		sink.Emit(ui.Event{Kind: ui.KindToolResult, CallID: "c1", IsError: true})
+		sink.Emit(ui.Event{
+			Kind: ui.KindDiagnostic,
+			Type: string(session.MalformedToolCall),
+			Data: []byte(`{"tool":"read_file","reason":"invalid_json"}`),
+		})
+		// Sub-agent diagnostic must not be attributed to parent turn telemetry.
+		sink.Emit(ui.Event{
+			Kind:  ui.KindDiagnostic,
+			Agent: "sub-1",
+			Type:  string(session.MalformedToolCall),
+			Data:  []byte(`{"tool":"grep","reason":"sub_err"}`),
+		})
+		sink.Emit(ui.Event{
+			Kind: ui.KindDiagnostic,
+			Type: string(session.MalformedRecovery),
+			Data: []byte(`{"action":"narrow_surface"}`),
+		})
+		sink.Emit(ui.Event{
+			Kind: ui.KindDiagnostic,
+			Type: string(session.MalformedRecovery),
+			Data: []byte(`{"action":"exhausted","reason":"consecutive"}`),
+		})
+		sink.Emit(ui.Event{
+			Kind: ui.KindDiagnostic,
+			Type: string(session.DecodingCompensated),
+			Data: []byte(`{"fallback_format":"xml_tag","arguments_repaired":true,"duplicate_ids_refused":true,"reasoning_reclassified":true,"prefill_disproved":true,"unknown_kinds":["k1","k2"],"unknown_kinds_more":1}`),
+		})
+
+		out := newEmptyOutcome()
+		parseManviJSONEvents(buf.String(), &out)
+
+		if out.ToolCallTelemetryMissing {
+			t.Fatalf("expected ToolCallTelemetryMissing=false when decoding diagnostics were observed")
+		}
+		tc := out.Manvi.ToolCalls
+		if tc.MalformedCalls != 1 || tc.MalformedReasons["invalid_json"] != 1 ||
+			!tc.ToolSurfaceNarrowed || !tc.MalformedExhausted || tc.MalformedExhaustedReason != "consecutive" ||
+			tc.FallbackParses != 1 || tc.FallbackFormats["xml_tag"] != 1 ||
+			tc.ArgumentsRepaired != 1 || tc.DuplicateIDsRefused != 1 ||
+			tc.ReasoningReclassified != 1 || tc.PrefillDisproved != 1 ||
+			tc.UnknownKinds != 3 || tc.ExecutionErrors != 1 {
+			t.Fatalf("unexpected fallback ToolCalls telemetry: %+v", tc)
+		}
 	})
 
 	t.Run("fallback prefers turn.usage over summed step.usage without double counting", func(t *testing.T) {
@@ -563,30 +645,33 @@ func TestParseManviJSONEventsContract(t *testing.T) {
 		}
 	})
 
-	t.Run("zero valid ui.Event lines serializes all six metrics as JSON null", func(t *testing.T) {
+	t.Run("zero valid ui.Event lines serializes all seven metrics as JSON null", func(t *testing.T) {
 		out := newEmptyOutcome()
 		parseManviJSONEvents("not json\n{\"type\":\"turn.end\",\"steps\":9}\n", &out)
 
 		if !out.StepsMissing || !out.ToolCallsMissing || !out.ToolErrorsMissing ||
+			!out.ToolCallTelemetryMissing ||
 			!out.PromptTokensMissing || !out.OutputTokensMissing || !out.CostUSDMissing {
 			t.Fatalf("expected all missing flags to remain true, got %+v", out)
 		}
 
 		row := EpisodeRow{
-			Task:                "t1",
-			Rep:                 0,
-			Steps:               out.Steps,
-			StepsMissing:        out.StepsMissing,
-			ToolCalls:           out.ToolCalls,
-			ToolCallsMissing:    out.ToolCallsMissing,
-			ToolErrors:          out.ToolErrors,
-			ToolErrorsMissing:   out.ToolErrorsMissing,
-			PromptTokens:        out.PromptTokens,
-			PromptTokensMissing: out.PromptTokensMissing,
-			OutputTokens:        out.OutputTokens,
-			OutputTokensMissing: out.OutputTokensMissing,
-			CostUSD:             out.CostUSD,
-			CostUSDMissing:      out.CostUSDMissing,
+			Task:                     "t1",
+			Rep:                      0,
+			Steps:                    out.Steps,
+			StepsMissing:             out.StepsMissing,
+			ToolCalls:                out.ToolCalls,
+			ToolCallsMissing:         out.ToolCallsMissing,
+			ToolErrors:               out.ToolErrors,
+			ToolErrorsMissing:        out.ToolErrorsMissing,
+			ToolCallTelemetry:        out.Manvi.ToolCalls,
+			ToolCallTelemetryMissing: out.ToolCallTelemetryMissing,
+			PromptTokens:             out.PromptTokens,
+			PromptTokensMissing:      out.PromptTokensMissing,
+			OutputTokens:             out.OutputTokens,
+			OutputTokensMissing:      out.OutputTokensMissing,
+			CostUSD:                  out.CostUSD,
+			CostUSDMissing:           out.CostUSDMissing,
 		}
 		raw, err := json.Marshal(row)
 		if err != nil {
@@ -596,7 +681,7 @@ func TestParseManviJSONEventsContract(t *testing.T) {
 		if err := json.Unmarshal(raw, &m); err != nil {
 			t.Fatalf("unmarshal row: %v", err)
 		}
-		for _, field := range []string{"steps", "prompt_tokens", "output_tokens", "tool_calls", "tool_errors", "cost_usd"} {
+		for _, field := range []string{"steps", "prompt_tokens", "output_tokens", "tool_calls", "tool_errors", "tool_call_telemetry", "cost_usd"} {
 			val, ok := m[field]
 			if !ok || val != nil {
 				t.Errorf("field %q = %#v (exists=%v), want JSON null in %s", field, val, ok, string(raw))

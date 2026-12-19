@@ -104,26 +104,27 @@ type EpisodeRequest struct {
 // DriverOutcome is the normalized result of executing one episode under any
 // HarnessDriver.
 type DriverOutcome struct {
-	WallS               float64
-	ExitCode            int
-	Finished            bool
-	StopReason          string
-	Steps               int
-	StepsMissing        bool
-	ToolCalls           int
-	ToolCallsMissing    bool
-	PromptTokens        int
-	PromptTokensMissing bool
-	OutputTokens        int
-	OutputTokensMissing bool
-	CostUSD             float64
-	CostUSDMissing      bool
-	ToolErrors          int
-	ToolErrorsMissing   bool
-	Errors              []string
-	Model               string
-	Manvi               ManviTelemetry
-	RawOutput           string
+	WallS                    float64
+	ExitCode                 int
+	Finished                 bool
+	StopReason               string
+	Steps                    int
+	StepsMissing             bool
+	ToolCalls                int
+	ToolCallsMissing         bool
+	PromptTokens             int
+	PromptTokensMissing      bool
+	OutputTokens             int
+	OutputTokensMissing      bool
+	CostUSD                  float64
+	CostUSDMissing           bool
+	ToolErrors               int
+	ToolErrorsMissing        bool
+	ToolCallTelemetryMissing bool
+	Errors                   []string
+	Model                    string
+	Manvi                    ManviTelemetry
+	RawOutput                string
 	// Transcript is set by the in-process driver only: the episode's session
 	// log, usage and credential scrubber, for --transcripts.
 	Transcript *episodeTranscript
@@ -501,18 +502,19 @@ func (d *ManviCLIDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (Dr
 	}
 	res := runSubprocessWithEnv(ctx, bin, args, req.SandboxDir, req.Timeout, env)
 	out := DriverOutcome{
-		WallS:               res.wallS,
-		ExitCode:            res.exitCode,
-		Finished:            res.exitCode == 0 && !res.timedOut,
-		StopReason:          res.stopReason,
-		Model:               req.Model,
-		RawOutput:           res.stdout,
-		StepsMissing:        true,
-		ToolCallsMissing:    true,
-		ToolErrorsMissing:   true,
-		PromptTokensMissing: true,
-		OutputTokensMissing: true,
-		CostUSDMissing:      true,
+		WallS:                    res.wallS,
+		ExitCode:                 res.exitCode,
+		Finished:                 res.exitCode == 0 && !res.timedOut,
+		StopReason:               res.stopReason,
+		Model:                    req.Model,
+		RawOutput:                res.stdout,
+		StepsMissing:             true,
+		ToolCallsMissing:         true,
+		ToolErrorsMissing:        true,
+		ToolCallTelemetryMissing: true,
+		PromptTokensMissing:      true,
+		OutputTokensMissing:      true,
+		CostUSDMissing:           true,
 	}
 	if res.errMsg != "" {
 		out.Errors = append(out.Errors, res.errMsg)
@@ -616,6 +618,11 @@ func parseManviJSONEvents(ndjson string, out *DriverOutcome) {
 
 		sawTurnUsage bool
 		turnUsageEv  ui.Event
+
+		sawDecodingDiag  bool
+		diagTel          ToolCallTelemetry
+		unknownKindSet   = map[string]struct{}{}
+		unknownKindsMore int
 	)
 
 	scanner := bufio.NewScanner(strings.NewReader(ndjson))
@@ -661,6 +668,68 @@ func parseManviJSONEvents(ndjson string, out *DriverOutcome) {
 		case ui.KindUsage:
 			sawTurnUsage = true
 			turnUsageEv = ev
+		case ui.KindDiagnostic:
+			if ev.Agent != "" {
+				continue
+			}
+			switch session.Type(ev.Type) {
+			case session.MalformedToolCall:
+				sawDecodingDiag = true
+				diagTel.MalformedCalls++
+				var m session.MalformedCallData
+				reason := "malformed"
+				if err := json.Unmarshal(ev.Data, &m); err == nil && strings.TrimSpace(m.Reason) != "" {
+					reason = strings.TrimSpace(m.Reason)
+				}
+				if diagTel.MalformedReasons == nil {
+					diagTel.MalformedReasons = map[string]int{}
+				}
+				diagTel.MalformedReasons[reason]++
+			case session.MalformedRecovery:
+				sawDecodingDiag = true
+				var r session.MalformedRecoveryData
+				if err := json.Unmarshal(ev.Data, &r); err == nil {
+					switch strings.TrimSpace(strings.ToLower(r.Action)) {
+					case "narrow_surface", "narrowed", "narrow_tool_surface":
+						diagTel.ToolSurfaceNarrowed = true
+					case "exhausted", "abort":
+						diagTel.MalformedExhausted = true
+						if diagTel.MalformedExhaustedReason == "" && r.Reason != "" {
+							diagTel.MalformedExhaustedReason = r.Reason
+						}
+					}
+				}
+			case session.DecodingCompensated:
+				sawDecodingDiag = true
+				var d session.DecodingData
+				if err := json.Unmarshal(ev.Data, &d); err == nil {
+					if d.FallbackFormat != "" {
+						diagTel.FallbackParses++
+						if diagTel.FallbackFormats == nil {
+							diagTel.FallbackFormats = map[string]int{}
+						}
+						diagTel.FallbackFormats[d.FallbackFormat]++
+					}
+					if d.ArgumentsRepaired {
+						diagTel.ArgumentsRepaired++
+					}
+					if d.DuplicateIDsRefused {
+						diagTel.DuplicateIDsRefused++
+					}
+					if d.ReasoningReclassified {
+						diagTel.ReasoningReclassified++
+					}
+					if d.PrefillDisproved {
+						diagTel.PrefillDisproved++
+					}
+					for _, k := range d.UnknownKinds {
+						if k != "" {
+							unknownKindSet[k] = struct{}{}
+						}
+					}
+					unknownKindsMore += d.UnknownKindsMore
+				}
+			}
 		}
 	}
 
@@ -684,6 +753,23 @@ func parseManviJSONEvents(ndjson string, out *DriverOutcome) {
 		} else if fallbackModel != "" {
 			out.Model = fallbackModel
 		}
+		out.Manvi.ToolCalls = ToolCallTelemetry{
+			MalformedCalls:           summaryEv.MalformedCalls,
+			MalformedExhausted:       summaryEv.MalformedExhausted,
+			MalformedExhaustedReason: summaryEv.MalformedExhaustedReason,
+			ToolSurfaceNarrowed:      summaryEv.ToolSurfaceNarrowed,
+			FallbackParses:           summaryEv.FallbackParses,
+			FallbackFormats:          cloneIntMap(summaryEv.FallbackFormats),
+			ArgumentsRepaired:        summaryEv.ArgumentsRepaired,
+			DuplicateIDsRefused:      summaryEv.DuplicateIDsRefused,
+			ReasoningReclassified:    summaryEv.ReasoningReclassified,
+			PrefillDisproved:         summaryEv.PrefillDisproved,
+			UnknownKinds:             summaryEv.UnknownKinds,
+			ExecutionErrors:          summaryEv.ToolErrors,
+			Panicked:                 summaryEv.Panicked,
+			MalformedReasons:         cloneIntMap(summaryEv.MalformedReasons),
+		}
+		out.ToolCallTelemetryMissing = false
 		return
 	}
 
@@ -724,6 +810,25 @@ func parseManviJSONEvents(ndjson string, out *DriverOutcome) {
 			out.CostUSDMissing = false
 		}
 	}
+	if sawDecodingDiag {
+		diagTel.UnknownKinds = len(unknownKindSet) + unknownKindsMore
+		if sawToolResult {
+			diagTel.ExecutionErrors = toolErrors
+		}
+		out.Manvi.ToolCalls = diagTel
+		out.ToolCallTelemetryMissing = false
+	}
+}
+
+func cloneIntMap(src map[string]int) map[string]int {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make(map[string]int, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
 }
 
 // ClaudeDriver reuses Manvi's managed codingagent.Claude adapter with
