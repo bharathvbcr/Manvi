@@ -46,12 +46,19 @@ export const NOTES_LIMIT = 100_000;
 
 export const BINARIES = Object.freeze(["manvi", "manvi-desktop", "anthropic-account"]);
 
+export const LINUX_ONLY_BINARIES = Object.freeze(["manvi-proxy-bridge"]);
+
 export const TARGETS = Object.freeze([
   "darwin-amd64",
   "darwin-arm64",
   "linux-amd64",
   "linux-arm64",
   "windows-amd64",
+]);
+
+export const LINUX_TARGETS = Object.freeze([
+  "linux-amd64",
+  "linux-arm64",
 ]);
 
 const ZIP_LOCAL = Buffer.from([0x50, 0x4b, 0x03, 0x04]);
@@ -106,7 +113,10 @@ export function sbomName(binary) {
  * @returns {string[]}
  */
 export function expectedBinaries(tag, opts = {}) {
-  return BINARIES.flatMap((name) => TARGETS.map((target) => binaryName(tag, target, { ...opts, name })));
+  return [
+    ...BINARIES.flatMap((name) => TARGETS.map((target) => binaryName(tag, target, { ...opts, name }))),
+    ...LINUX_ONLY_BINARIES.flatMap((name) => LINUX_TARGETS.map((target) => binaryName(tag, target, { ...opts, name }))),
+  ];
 }
 
 /**
@@ -274,10 +284,18 @@ export function assetProblems(dir, tag, opts = {}) {
       errors.push(`empty contract asset: ${name}`);
       continue;
     }
+    if (name.endsWith(".json")) {
+      try {
+        JSON.parse(readFileSync(full, "utf8"));
+      } catch (err) {
+        errors.push(`contract asset is not JSON: ${name}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
   }
+  const allPrefixes = [...BINARIES, ...LINUX_ONLY_BINARIES];
   for (const entry of readdirSync(dir)) {
     if (
-      BINARIES.some((name) => entry.startsWith(`${name}-`)) &&
+      allPrefixes.some((name) => entry.startsWith(`${name}-`)) &&
       !expected.includes(entry) &&
       !sboms.includes(entry) &&
       !contracts.includes(entry)
@@ -379,6 +397,7 @@ function parseToolVersions(text) {
  * @param {{
  *   releaseYaml: string,
  *   verifyYaml: string,
+ *   rollbackYaml?: string,
  *   publishScript: string,
  *   buildScript: string,
  *   toolVersionsEnv?: string,
@@ -388,7 +407,7 @@ function parseToolVersions(text) {
 export function workflowProblems(sources) {
   /** @type {string[]} */
   const errors = [];
-  const { releaseYaml, verifyYaml, publishScript, buildScript, toolVersionsEnv } = sources;
+  const { releaseYaml, verifyYaml, rollbackYaml, publishScript, buildScript, toolVersionsEnv } = sources;
   if (!publishScript.includes("--notes-file") || !publishScript.includes("docs/releases/")) {
     errors.push("release publish does not read docs/releases/ via --notes-file");
   }
@@ -484,6 +503,19 @@ export function workflowProblems(sources) {
   if (!releaseYaml.includes("scripts/release-notify-consumers.sh")) {
     errors.push("release.yml does not dispatch downstream consumer notifications (scripts/release-notify-consumers.sh)");
   }
+  const dispatchWorkflows = [
+    ["release.yml", releaseYaml],
+    ["verify.yml", verifyYaml],
+    ...(rollbackYaml !== undefined ? [["rollback-release.yml", rollbackYaml]] : []),
+  ];
+  for (const [name, yaml] of dispatchWorkflows) {
+    if (yaml.includes("secrets.MANVI_CONSUMER_DISPATCH_TOKEN")) {
+      errors.push(`${name} references deprecated secrets.MANVI_CONSUMER_DISPATCH_TOKEN; use secrets.CONSUMER_DISPATCH_TOKEN`);
+    }
+    if (!yaml.includes("secrets.CONSUMER_DISPATCH_TOKEN")) {
+      errors.push(`${name} does not use secrets.CONSUMER_DISPATCH_TOKEN for consumer dispatch`);
+    }
+  }
   if (!/release\/v\*/.test(verifyYaml)) {
     errors.push("verify.yml does not run on release/v* branches");
   }
@@ -501,6 +533,9 @@ export function workflowProblems(sources) {
   }
   if (!buildScript.includes("anthropic-account")) {
     errors.push("release build does not build anthropic-account");
+  }
+  if (!buildScript.includes("manvi-proxy-bridge")) {
+    errors.push("release build does not build manvi-proxy-bridge");
   }
   return errors;
 }
@@ -966,6 +1001,26 @@ export function contractMirrorProblems(root, pinnedTree) {
 }
 
 /**
+ * Verifies that `root/contracts/CHECKSUMS` exists, parses cleanly, and lists
+ * every regular non-hidden file in `root/contracts/` at its current SHA-256.
+ * Fails if any file in `contracts/` is unlisted or modified.
+ * @param {string} root
+ * @returns {string[]}
+ */
+export function localChecksumsProblems(root) {
+  const dir = path.join(root, "contracts");
+  let localNames;
+  try {
+    localNames = readdirSync(dir, { withFileTypes: true })
+      .filter((entry) => entry.isFile() && !entry.name.startsWith(".") && entry.name !== "CHECKSUMS")
+      .map((entry) => entry.name);
+  } catch (err) {
+    return [`contracts/CHECKSUMS: cannot read contracts/ (${firstLine(err)})`];
+  }
+  return checksumsProblems(dir, localNames);
+}
+
+/**
  * Whether contracts/CHECKSUMS records exactly `names` at their current
  * digests, in the "<sha256>  <name>" form DevCouncil writes. A line it cannot
  * read is refused rather than skipped.
@@ -973,7 +1028,7 @@ export function contractMirrorProblems(root, pinnedTree) {
  * @param {string[]} names
  * @returns {string[]}
  */
-function checksumsProblems(dir, names) {
+export function checksumsProblems(dir, names) {
   let body;
   try {
     body = readFileSync(path.join(dir, "CHECKSUMS"), "utf8");
@@ -1352,6 +1407,7 @@ export function main(argv = process.argv.slice(2)) {
       ...workflowProblems({
         releaseYaml: readFileSync(path.join(root, ".github", "workflows", "release.yml"), "utf8"),
         verifyYaml: readFileSync(path.join(root, ".github", "workflows", "verify.yml"), "utf8"),
+        rollbackYaml: readFileSync(path.join(root, ".github", "workflows", "rollback-release.yml"), "utf8"),
         publishScript: readFileSync(path.join(root, "scripts", "release-publish.sh"), "utf8"),
         buildScript: readFileSync(path.join(root, "scripts", "release-build.sh"), "utf8"),
         toolVersionsEnv: readFileSync(path.join(root, "scripts", "tool-versions.env"), "utf8"),

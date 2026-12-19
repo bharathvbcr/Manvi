@@ -769,6 +769,318 @@ func (cs *CompiledSchema) Validate(v any) error {
 	}
 }
 
+// Normalize applies conservative, schema-guided normalization to a decoded JSON
+// value before Validate:
+//   - Strips object properties whose value is null when the property is not
+//     listed in required and its declared schema does not allow null.
+//   - Coerces string values to integer, number, or boolean when the declared
+//     schema expects that scalar type, does not allow string, and the trimmed
+//     string parses cleanly without loss of precision.
+//   - Recurses across nested object properties and array items while skipping
+//     ambiguous combinator branches (oneOf, anyOf, not).
+//
+// Normalize is clone-on-write: when no change is needed it returns (v, false)
+// without mutating or allocating copies of maps or slices.
+func (cs *CompiledSchema) Normalize(v any) (any, bool) {
+	if cs == nil || cs.root == nil {
+		return v, false
+	}
+	return cs.root.normalize(v, nil)
+}
+
+// ParseExactInt64 parses an exact base-10 JSON integer string (no leading or
+// trailing whitespace, no leading '+', no leading zeros except "0"/"-0", no
+// fractional part or exponent) into an int64.
+func ParseExactInt64(s string) (int64, bool) {
+	if !isExactBase10IntString(s) {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return n, true
+}
+
+func isExactBase10IntString(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	i := 0
+	if s[0] == '-' {
+		i = 1
+		if len(s) == 1 {
+			return false
+		}
+	}
+	digits := s[i:]
+	if len(digits) > 1 && digits[0] == '0' {
+		return false
+	}
+	for j := 0; j < len(digits); j++ {
+		if digits[j] < '0' || digits[j] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func (n *schemaNode) normalize(v any, extraRequired map[string]bool) (any, bool) {
+	if n == nil || n.boolSchema != nil {
+		return v, false
+	}
+	cur := v
+	changed := false
+
+	// Collect effective required keys across this node, $ref, and allOf so
+	// an optional-null strip never drops a field required by a sibling branch.
+	var reqSet map[string]bool
+	if _, isObj := cur.(map[string]any); isObj {
+		reqSet = collectRequired(n, extraRequired)
+	}
+
+	if n.ref != nil {
+		if next, ok := n.ref.normalize(cur, reqSet); ok {
+			cur = next
+			changed = true
+		}
+	}
+
+	switch tv := cur.(type) {
+	case map[string]any:
+		if next, ok := n.normalizeObject(tv, reqSet); ok {
+			cur = next
+			changed = true
+		}
+	case []any:
+		if next, ok := n.normalizeArray(tv); ok {
+			cur = next
+			changed = true
+		}
+	case string:
+		if !n.hasAmbiguousCombinator() {
+			if next, ok := coerceScalarString(tv, n.types); ok {
+				cur = next
+				changed = true
+			}
+		}
+	}
+
+	// Recurse into unambiguous allOf branches while skipping oneOf, anyOf, not,
+	// and conditional if/then/else branches.
+	for _, sub := range n.allOf {
+		if next, ok := sub.normalize(cur, reqSet); ok {
+			cur = next
+			changed = true
+		}
+	}
+
+	return cur, changed
+}
+
+func (n *schemaNode) hasAmbiguousCombinator() bool {
+	return len(n.oneOf) > 0 || len(n.anyOf) > 0 || n.not != nil
+}
+
+func collectRequired(n *schemaNode, base map[string]bool) map[string]bool {
+	if n == nil || n.boolSchema != nil {
+		return base
+	}
+	out := base
+	add := func(keys []string) {
+		if len(keys) == 0 {
+			return
+		}
+		if out == nil {
+			out = make(map[string]bool, len(keys))
+		}
+		for _, k := range keys {
+			out[k] = true
+		}
+	}
+	add(n.required)
+	if n.ref != nil {
+		out = collectRequired(n.ref, out)
+	}
+	for _, sub := range n.allOf {
+		out = collectRequired(sub, out)
+	}
+	return out
+}
+
+func (n *schemaNode) normalizeObject(obj map[string]any, reqSet map[string]bool) (map[string]any, bool) {
+	if len(obj) == 0 {
+		return obj, false
+	}
+	if len(n.properties) == 0 && len(n.patternProperties) == 0 && n.additionalPropsNode == nil {
+		return obj, false
+	}
+
+	var out map[string]any
+	ensureCopy := func() {
+		if out != nil {
+			return
+		}
+		out = make(map[string]any, len(obj))
+		for k, v := range obj {
+			out[k] = v
+		}
+	}
+
+	for k, val := range obj {
+		propSchema := n.propertySchemaForNormalize(k)
+		if propSchema == nil {
+			continue
+		}
+		if val == nil {
+			if !reqSet[k] && shouldStripOptionalNull(propSchema) {
+				ensureCopy()
+				delete(out, k)
+			}
+			continue
+		}
+		if next, ok := propSchema.normalize(val, nil); ok {
+			ensureCopy()
+			out[k] = next
+		}
+	}
+
+	if out == nil {
+		return obj, false
+	}
+	return out, true
+}
+
+func (n *schemaNode) propertySchemaForNormalize(key string) *schemaNode {
+	if n.properties != nil {
+		if prop, ok := n.properties[key]; ok {
+			return prop
+		}
+	}
+	if len(n.patternProperties) > 0 {
+		var matched *schemaNode
+		for _, pp := range n.patternProperties {
+			if pp.re.MatchString(key) {
+				if matched != nil {
+					// Ambiguous multi-pattern match: skip normalization for this key.
+					return nil
+				}
+				matched = pp.schema
+			}
+		}
+		if matched != nil {
+			return matched
+		}
+	}
+	if n.hasAdditionalProps && n.additionalPropsNode != nil {
+		return n.additionalPropsNode
+	}
+	return nil
+}
+
+// shouldStripOptionalNull reports whether a non-required property with value
+// null should be stripped. Returns false when the schema allows null (including
+// via type arrays, enum, const, empty schemas, or anyOf/oneOf) or when the
+// property is forbidden by a boolean false schema.
+func shouldStripOptionalNull(prop *schemaNode) bool {
+	if prop == nil {
+		return false
+	}
+	if prop.boolSchema != nil {
+		// true schema allows null; false schema forbids the property outright.
+		return false
+	}
+	return len(prop.validate(nil, nil)) > 0
+}
+
+func (n *schemaNode) normalizeArray(arr []any) ([]any, bool) {
+	if len(arr) == 0 || (len(n.prefixItems) == 0 && n.items == nil) {
+		return arr, false
+	}
+	var out []any
+	for i, elem := range arr {
+		var sub *schemaNode
+		if i < len(n.prefixItems) {
+			sub = n.prefixItems[i]
+		} else if n.items != nil {
+			sub = n.items
+		}
+		if sub == nil {
+			continue
+		}
+		if next, ok := sub.normalize(elem, nil); ok {
+			if out == nil {
+				out = make([]any, len(arr))
+				copy(out, arr)
+			}
+			out[i] = next
+		}
+	}
+	if out == nil {
+		return arr, false
+	}
+	return out, true
+}
+
+func coerceScalarString(s string, types []string) (any, bool) {
+	if len(types) == 0 {
+		return s, false
+	}
+	var allowString, allowBool, allowInt, allowNum bool
+	for _, t := range types {
+		switch t {
+		case "string":
+			allowString = true
+		case "boolean":
+			allowBool = true
+		case "integer":
+			allowInt = true
+		case "number":
+			allowNum = true
+		}
+	}
+	if allowString || (!allowBool && !allowInt && !allowNum) {
+		return s, false
+	}
+
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return s, false
+	}
+
+	if allowBool {
+		switch trimmed {
+		case "true":
+			return true, true
+		case "false":
+			return false, true
+		}
+	}
+
+	if allowInt || allowNum {
+		numVal, err := DecodeStrictJSONValue([]byte(trimmed))
+		if err != nil {
+			return s, false
+		}
+		num, ok := numVal.(json.Number)
+		if !ok {
+			return s, false
+		}
+		r, ok := toRat(num)
+		if !ok {
+			return s, false
+		}
+		if allowInt && r.IsInt() {
+			return json.Number(r.Num().String()), true
+		}
+		if allowNum {
+			return num, true
+		}
+	}
+
+	return s, false
+}
+
 func (n *schemaNode) validate(v any, loc []string) []*ValidationError {
 	if n == nil {
 		return nil

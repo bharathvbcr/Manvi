@@ -9,6 +9,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/replay"
 	"github.com/bharathvbcr/Manvi/manvi/session"
+	"github.com/bharathvbcr/Manvi/manvi/tools"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
 
@@ -369,5 +370,101 @@ func TestReportMalformedSkipsPlaceholderWhenSendableContentPresent(t *testing.T)
 				}
 			}
 		})
+	}
+}
+
+// TestRepeatedSchemaValidationErrorsTriggerMalformedRecovery verifies that
+// repeated unrecoverable schema validation errors in Loop.runCall /
+// dispatchSegment feed malformedCtrl.observe, triggering effort escalation,
+// tool surface narrowing, and exhaustion recovery.
+func TestRepeatedSchemaValidationErrorsTriggerMalformedRecovery(t *testing.T) {
+	turns := make([]replay.Turn, 0, 8)
+	for i := range 8 {
+		turns = append(turns, toolTurn(
+			"bad_"+string(rune('0'+i)),
+			"strict_write",
+			`{"path":null,"count":"not-a-number"}`,
+		))
+	}
+	h := buildOn(t, localLadder(), turns, func(c *Config) {
+		c.Effort = "low"
+		c.EffortCeiling = "high"
+		c.MaxSteps = 12
+		c.AssertInvariant = true
+	})
+
+	if err := h.tools.Register(tools.Tool{
+		Schema: llm.ToolSchema{
+			Name:        "strict_write",
+			Description: "strict write tool",
+			InputSchema: json.RawMessage(`{
+				"type": "object",
+				"required": ["path"],
+				"additionalProperties": false,
+				"properties": {
+					"path": {"type": "string"},
+					"count": {"type": "integer"}
+				}
+			}`),
+		},
+		Handler: func(context.Context, tools.Call) tools.Result {
+			t.Error("handler must not execute on schema validation failure")
+			return tools.Result{Text: "unexpected"}
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.tools.Register(tools.Tool{
+		Schema: llm.ToolSchema{
+			Name:        "extended_helper",
+			Description: "extended tool to verify narrowing",
+			InputSchema: json.RawMessage(`{"type":"object","properties":{}}`),
+		},
+		Extended: true,
+		Handler: func(context.Context, tools.Call) tools.Result {
+			return tools.Result{Text: "ok"}
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := h.loop.Run(context.Background(), userMsg("write it"))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if out.Steps != maxMalformedRetries {
+		t.Errorf("Steps = %d, want %d", out.Steps, maxMalformedRetries)
+	}
+	if !out.MalformedExhausted {
+		t.Errorf("MalformedExhausted = false, want true")
+	}
+	if out.MalformedExhaustedReason != malformedReasonConsecutive {
+		t.Errorf("MalformedExhaustedReason = %q, want %q", out.MalformedExhaustedReason, malformedReasonConsecutive)
+	}
+	if out.EffortRaised == 0 {
+		t.Errorf("EffortRaised = 0, want > 0 on repeated schema validation errors")
+	}
+	if !out.ToolSurfaceNarrowed {
+		t.Errorf("ToolSurfaceNarrowed = false, want true on repeated schema validation errors")
+	}
+
+	var sawNarrow, sawExhausted bool
+	for _, e := range h.log.Events() {
+		if e.Type != session.MalformedRecovery {
+			continue
+		}
+		var data session.MalformedRecoveryData
+		if err := json.Unmarshal(e.Data, &data); err != nil {
+			t.Fatal(err)
+		}
+		switch data.Action {
+		case malformedActionNarrow:
+			sawNarrow = true
+		case malformedActionExhausted:
+			sawExhausted = true
+		}
+	}
+	if !sawNarrow || !sawExhausted {
+		t.Errorf("MalformedRecovery events: sawNarrow=%v sawExhausted=%v, want both true", sawNarrow, sawExhausted)
 	}
 }

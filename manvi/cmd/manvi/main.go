@@ -178,6 +178,18 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "account" {
 		os.Exit(anthropicaccount.RunMain("manvi account", accountVersion(), os.Args[2:], os.Stdout, os.Stderr))
 	}
+	// Explicit, disabled-by-default opt-in for constrained containers that
+	// cannot lock memory. Must run before ClaimFD so FD-delivered credentials
+	// honor the flag or MANVI_ALLOW_UNLOCKED_CREDENTIALS=1.
+	args, allowUnlocked := takeAllowUnlockedCredentials(os.Args[1:])
+	if !credentials.ConfigureUnlockedCredentials(allowUnlocked, os.Stderr) {
+		if _, hasFD := os.LookupEnv(credentials.CredentialFDEnv); hasFD {
+			if _, err := credentials.PreflightLockedMemory(); err != nil {
+				fmt.Fprintf(os.Stderr, "manvi: %v\n", err)
+				os.Exit(1)
+			}
+		}
+	}
 	// First, before any resolver exists or any child can be started: take the
 	// provider credentials a host handed over on a descriptor instead of in the
 	// environment (credential fd v1). A failure exits here, fail closed.
@@ -185,10 +197,19 @@ func main() {
 		fmt.Fprintf(os.Stderr, "manvi: %v\n", err)
 		os.Exit(1)
 	}
+	// When a per-VM ephemeral credential broker is configured on Unix, install
+	// it (running the RLIMIT_MEMLOCK preflight check) and fail closed on error.
+	brokerActive, err := credentials.InstallBrokerFallbackFromEnv()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "manvi: %v\n", err)
+		os.Exit(1)
+	}
 	// Here and not in run, which tests drive: only the real process may read
 	// the Keychain.
-	installKeychainFallback()
-	os.Exit(exitStatus(os.Stdout, os.Stderr, os.Args[1:]))
+	if !brokerActive {
+		installKeychainFallback()
+	}
+	os.Exit(exitStatus(os.Stdout, os.Stderr, args))
 }
 
 // accountVersion is what `manvi account version` reports: this binary's
@@ -348,18 +369,11 @@ func run(out, notes io.Writer, args []string) error {
 	// command parses its own arguments and an unrecognised one is an error in
 	// several of them.
 	args, yolo := takeYolo(args)
+	args, _ = takeAllowUnlockedCredentials(args)
 
 	if len(args) > 0 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
 		_, _ = fmt.Fprint(out, usage)
 		return nil
-	}
-
-	// '<command> ... --help' is resolved per command before environment checks,
-	// configuration loading, or repository scaffolding so broken config or
-	// stale env vars never block usage output, while commands with custom flag
-	// boundaries (run, sandbox, tui, tools) keep their exact parsing semantics.
-	if handled, err := resolveCommandHelp(out, args); handled {
-		return err
 	}
 
 	// Alongside help, and for the same reason it is here rather than in the
@@ -368,6 +382,9 @@ func run(out, notes io.Writer, args []string) error {
 	// half-configured harness which binary it just ran must still get an
 	// answer.
 	if len(args) > 0 && (args[0] == "--version" || args[0] == "version") {
+		if handled, err := defaultHelp(out, args[0], args[1:]); handled || err != nil {
+			return err
+		}
 		v, err := parseVersionArgs(args[1:])
 		if err != nil {
 			return err
@@ -389,113 +406,21 @@ func run(out, notes io.Writer, args []string) error {
 	if len(args) > 0 && args[0] == localWorkerCommand {
 		return runLocalWorker(context.Background(), os.Stdin, out) // CLI entry point originates the root context
 	}
-	// A setting that no longer applies must not look like a setting that did.
-	// This harness was called devharness until it was named manvi, and every
-	// variable it reads was renamed with it; an environment still exporting the
-	// old names would otherwise be silently ignored — including the safety
-	// flags, which is the one class of setting whose silent loss is worst.
-	if stale := flags.StaleEnv(os.Environ()); len(stale) > 0 {
-		var b strings.Builder
-		b.WriteString("these environment variables use the old prefix and are no longer read:\n")
-		for _, v := range stale {
-			fmt.Fprintf(&b, "  %s\t→ %s\n", v.Old, v.New)
-		}
-		b.WriteString("rename them, or unset them to accept the defaults")
-		return errors.New(b.String())
-	}
 
-	// The same failure with the current prefix. A key removed from the
-	// catalogue stops being read by LoadEnv, which iterates the flags that are
-	// defined — so MANVI_LLM_PROVIDER_LOCAL_ENABLED would go from doing nothing
-	// silently to doing nothing silently, and the operator who set it would
-	// have no way to learn that the setting is gone or what replaced it.
-	if retired := flags.RetiredEnv(os.Environ()); len(retired) > 0 {
-		var b strings.Builder
-		b.WriteString("these environment variables set settings this harness no longer has:\n")
-		for _, r := range retired {
-			fmt.Fprintf(&b, "  %s\t— %s\n", r.Env, r.Why)
-		}
-		b.WriteString("unset them")
-		return errors.New(b.String())
-	}
-
-	reg, err := newRegistry(configPath())
-	if err != nil {
-		return err
-	}
-
-	if err := validateYoloPermissionModeConflict(yolo, args); err != nil {
-		return err
-	}
-
-	// On human authority, because a command line is a human at a keyboard —
-	// and because the posture is human-only precisely so that nothing the
-	// model emits can take this path. The registry records the origin as an
-	// override, which is what doctor, `manvi flags`, and the WEAKENED list
-	// then report.
-	if yolo {
-		if err := reg.Set(flags.Human, flags.HarnessPosture, flags.PostureYolo); err != nil {
-			return err
-		}
-	}
-
-	// Boot is over: the config file, the environment, and --yolo have all had
-	// their say. Sealing freezes the startup flags, which is what the Startup
-	// mutability has always claimed and what nothing enforced — Seal had no
-	// production caller at all, so 'fixed once Boot completes' was true only of
-	// flags nobody could move anyway. Two of the four are safety flags
-	// (policy.hard_rules.enabled, log.model_visible_assert), and both become
-	// reachable the moment 'flags set' exists. Sealing here is what keeps
-	// "hard rules cannot be switched off mid-run" a fact rather than a comment.
-	reg.Seal()
-
-	// Before the command runs, for every command that keeps state, because
-	// both failures this prevents are silent ones. Without the state directory
-	// the store cannot be opened, so lease checks refuse for a reason that has
-	// nothing to do with the lease; without the ignore rules the index, the
-	// grant ledger, and the code graph go into the next commit.
-	//
-	// It reports rather than returns: scaffolding is not a gate, and a harness
-	// that refused to run 'manvi doctor' because it could not write .gitignore
-	// would be failing at the diagnosis the operator asked for.
-	//
-	// The same holds for a refused state directory, and only for doctor: every
-	// other command that keeps state is refused by name here, while doctor skips
-	// the scaffolding that would write through the link, goes on to diagnose, and
-	// reports the refusal as a finding (see doctorWithState).
-	var stateRefusal error
-	if len(args) > 0 && args[0] == "doctor" {
-		// Doctor is strictly read-only: never scaffold .devcouncil or mutate
-		// .gitignore. Still check the state directory so a committed symlink
-		// is reported as a finding without probing through it.
-		stateRefusal = verifyStateDir()
-	} else if preparesRepository(args) {
-		// Before scaffolding, which creates directories and writes files through
-		// whatever the state path names: a repository that commits it as a link
-		// out of the tree is refused here, by name, not discovered afterwards.
-		if err := verifyStateDir(); err != nil {
-			return err
-		}
-		report, err := scaffold(reg)
-		if err != nil {
-			return err
-		}
-		for _, line := range report.Lines() {
-			_, _ = fmt.Fprintf(notes, "manvi: %s\n", line)
-		}
+	env := &dispatchEnv{
+		ctx:      context.Background(), // CLI entry point originates the root context
+		out:      out,
+		notes:    notes,
+		yolo:     yolo,
+		fullArgs: args,
+		lazyBoot: true,
 	}
 
 	if len(args) == 0 || isLeadingTUIFlag(args[0]) {
-		return runTUI(reg, args)
+		return runTUIWithEnv(env, args)
 	}
 
-	return dispatchCommand(&dispatchEnv{
-		ctx:          context.Background(), // CLI entry point originates the root context
-		out:          out,
-		notes:        notes,
-		reg:          reg,
-		stateRefusal: stateRefusal,
-	}, args)
+	return dispatchCommand(env, args)
 }
 
 // --- configuration ---
@@ -656,6 +581,25 @@ func takeYolo(args []string) ([]string, bool) {
 	found := false
 	for _, a := range args {
 		if a == "--yolo" {
+			found = true
+			continue
+		}
+		kept = append(kept, a)
+	}
+	return kept, found
+}
+
+func takeAllowUnlockedCredentials(args []string) ([]string, bool) {
+	kept := make([]string, 0, len(args))
+	found := false
+	afterDoubleDash := false
+	for _, a := range args {
+		if a == "--" {
+			afterDoubleDash = true
+			kept = append(kept, a)
+			continue
+		}
+		if !afterDoubleDash && a == "--allow-unlocked-credentials" {
 			found = true
 			continue
 		}
