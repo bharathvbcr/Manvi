@@ -16,6 +16,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
 	"github.com/bharathvbcr/Manvi/manvi/artifacts"
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
+	"github.com/bharathvbcr/Manvi/manvi/gitversion"
 	"github.com/bharathvbcr/Manvi/manvi/mcp"
 )
 
@@ -137,11 +138,16 @@ func (c *GitWorktreeCoordinator) ProvisionWorktree(ctx context.Context, label st
 	var addErr error
 	if headErr == nil {
 		headSHA = strings.TrimSpace(headOut)
-		if branch != "" {
-			_, addErr = runGit(provCtx, c.Root, "worktree", "add", "-b", branch, wtRaw, headSHA)
-		} else {
-			_, addErr = runGit(provCtx, c.Root, "worktree", "add", "--detach", wtRaw, headSHA)
+		addArgs := []string{"worktree", "add"}
+		if gitversion.SupportsRelativeWorktreePaths(provCtx) {
+			addArgs = append(addArgs, "--relative-paths")
 		}
+		if branch != "" {
+			addArgs = append(addArgs, "-b", branch, wtRaw, headSHA)
+		} else {
+			addArgs = append(addArgs, "--detach", wtRaw, headSHA)
+		}
+		_, addErr = runGit(provCtx, c.Root, addArgs...)
 	}
 	c.gitMu.Unlock()
 

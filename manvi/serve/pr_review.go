@@ -35,6 +35,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
+	"github.com/bharathvbcr/Manvi/manvi/gitversion"
 	"github.com/bharathvbcr/Manvi/manvi/internal/devmapext"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/bedrock"
@@ -3041,7 +3042,12 @@ func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRR
 	}
 	defer os.RemoveAll(wtParent)
 	wtDir := filepath.Join(wtParent, "wt")
-	if _, err := scanGit(ctx, root, "worktree", "add", "--detach", wtDir, params.HeadSHA); err != nil {
+	wtAddArgs := []string{"worktree", "add"}
+	if gitversion.SupportsRelativeWorktreePaths(ctx) {
+		wtAddArgs = append(wtAddArgs, "--relative-paths")
+	}
+	wtAddArgs = append(wtAddArgs, "--detach", wtDir, params.HeadSHA)
+	if _, err := scanGit(ctx, root, wtAddArgs...); err != nil {
 		res.SkippedReason = fmt.Sprintf("create isolated worktree: %v", err)
 		return res, usage.InputTokens, usage.OutputTokens
 	}
