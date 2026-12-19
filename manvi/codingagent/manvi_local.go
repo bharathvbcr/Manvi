@@ -692,8 +692,9 @@ type manviObservingProvider struct {
 func (p *manviObservingProvider) Name() string { return p.inner.Name() }
 
 var (
-	_ llm.ContextCapabilityProvider = (*manviObservingProvider)(nil)
-	_ llm.TextOnlyToolHistory       = (*manviObservingProvider)(nil)
+	_ llm.ContextCapabilityProvider  = (*manviObservingProvider)(nil)
+	_ llm.TextOnlyToolHistory        = (*manviObservingProvider)(nil)
+	_ llm.RequestTextOnlyToolHistory = (*manviObservingProvider)(nil)
 )
 
 func (p *manviObservingProvider) Capability(model string) (llm.Capability, bool) {
@@ -709,6 +710,16 @@ func (p *manviObservingProvider) CapabilityContext(ctx context.Context, model st
 // text, and the openaicompat text-fallback wire refuses native tool blocks.
 func (p *manviObservingProvider) RequiresTextOnlyToolHistory(ctx context.Context, model string) bool {
 	return llm.RequiresTextOnlyToolHistory(ctx, p.inner, model)
+}
+
+// RequiresTextOnlyToolHistoryForRequest forwards llm.RequestTextOnlyToolHistory
+// to the wrapped provider so request-scoped history lowering matches the inner
+// adapter's wire tool mode.
+func (p *manviObservingProvider) RequiresTextOnlyToolHistoryForRequest(ctx context.Context, req llm.Request) bool {
+	if p == nil {
+		return false
+	}
+	return llm.RequiresTextOnlyToolHistoryForRequest(ctx, p.inner, req)
 }
 
 // ProbeRuntimeContext forwards llm.RuntimeContextProber to the wrapped

@@ -134,7 +134,17 @@ func TestPathIsInsideDriveRelativeSymlinkTarget(t *testing.T) {
 
 	mustInside(t, repo, filepath.Join(link, "f"), false)
 
-	// Fail closed when the symlink's drive cwd lookup fails.
+	// Fail closed when the symlink's drive cwd lookup fails. That needs the
+	// link to hold a drive-relative target; a Windows that stored it
+	// resolved (absolute) leaves no drive to look up, and (false, nil) is then
+	// the right answer, not a failed lookup read as clean.
+	stored, err := os.Readlink(link)
+	if err != nil {
+		t.Fatalf("readlink %s: %v", link, err)
+	}
+	if filepath.IsAbs(stored) || !strings.EqualFold(filepath.VolumeName(stored), otherVol) {
+		t.Skipf("this Windows stored the drive-relative target %q as %q, so no link with a drive-relative target exists to resolve", otherVol+"outside", stored)
+	}
 	driveCwdFunc = func(string) (string, error) {
 		return "", errors.New("drive lookup failed")
 	}

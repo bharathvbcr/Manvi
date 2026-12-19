@@ -33,6 +33,8 @@ test_compute.py nvidia-smi parse + tok/s, no GPU needed
 test_gemini_wire.py    Gemini request shape, no network or credential
 test_cerebras_wire.py  Cerebras request/response shape, no network or credential
 import_external.py     stdlib-only Terminal-Bench verdict/telemetry importer
+cloud_study.py         owner-approval and hard USD budget-gate wrapper for cloud studies
+test_cloud_study.py    offline budget-gate, approval, and verdict tests (0 API calls)
 external/manvi_tb_agent.py Terminal-Bench agent adapter + tb-smoke-v1 runner
 ```
 
@@ -87,11 +89,16 @@ When only `--max-drop` is requested, legacy baselines without `cell_metrics`
 or decoding telemetry (such as `paper/stats-ext-cerebras.json`) continue to
 work. When any non-pass metric or decoding-rate threshold is enabled and the
 baseline lacks that metric or telemetry, the gate fails closed and names the
-missing baseline field. It exits `0` on passing runs, `1` on statistically
-confirmed pass-rate drops, metric or decoding regressions, unserved provider
-refusals (`n_unserved > 0`), protocol drift without `--allow-drift`, or missing
-baseline cells/metrics/telemetry, and `2` on cell-assembly conflicts or invalid
-input.
+missing baseline field. The gate also enforces baseline completeness by default:
+dropped baseline cells (`missing_candidate_cells`, waiveable for targeted local
+runs with `--allow-partial-cells`), missing or underrepresented baseline tasks
+(`task_set_mismatch`), reduced repeat counts (`insufficient_repeats`), and
+zero- or single-repeat degenerate intervals (`degenerate_interval`; multi-repeat
+zero-variance saturated cells remain allowed) all fail closed. It exits `0` on
+passing runs, `1` on statistically confirmed pass-rate drops, metric or decoding
+regressions, completeness or repeat-floor failures, unserved provider refusals
+(`n_unserved > 0`), protocol drift without `--allow-drift`, or missing baseline
+cells/metrics/telemetry, and `2` on cell-assembly conflicts or invalid input.
 
 CI enforces the gate offline, with no provider credential anywhere:
 
@@ -101,9 +108,9 @@ CI enforces the gate offline, with no provider credential anywhere:
   `intervals`, `json_patch`, `parser`, `ttlcache`) with zero network access or
   API keys, then enforces `compare.py --fail-on-regression` against
   `bench/ci/replay-baseline.json` across pass rate, `prompt_tokens`,
-  `output_tokens`, `wall_s`, `tool_errors`, and decoding rates
+  `output_tokens`, `wall_s`, `tool_errors`, decoding rates
   (`--max-malformed-rate-increase 0.0`, `--max-fallback-rate-increase 0.0`,
-  `--max-repair-rate-increase 0.0`). The baseline is regenerated with the
+  `--max-repair-rate-increase 0.0`), and starvation (`--max-starved-fraction 0.0`). The baseline is regenerated with the
   same sweep the gate runs (the `go run ./cmd/manvibench ... --tag pr-replay`
   block in `verify.sh`), followed by
   `MH_RESULTS=<results-dir> python3 bench/compare.py --tag pr-replay --no-coverage-audit --json-out bench/ci/replay-baseline.json`;
