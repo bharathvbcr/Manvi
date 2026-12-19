@@ -576,22 +576,14 @@ func truncate(s string) string {
 // an empty Text back, with nothing saying why.
 func TestSettleDoesNotEatAnAnswerWhenTheServerSeparatedReasoning(t *testing.T) {
 	s := &Server{}
-	params, err := json.Marshal(SettleParams{
+	res, serr := s.settle(SettleParams{
 		Content:            "The bug is on line 42; I fixed it.",
 		AssumePrefill:      true, // the operator's declaration, wrong for this server
 		ReasoningOutOfBand: true, // and the server just contradicted it
 		ServerParsedCalls:  true,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, serr := s.settle(params)
 	if serr != nil {
 		t.Fatalf("settle: %v", serr)
-	}
-	res, ok := got.(SettleResult)
-	if !ok {
-		t.Fatalf("settle returned %T", got)
 	}
 	if res.Text != "The bug is on line 42; I fixed it." {
 		t.Errorf("Text = %q; the answer was filed as reasoning and the host gets nothing", res.Text)
@@ -608,16 +600,14 @@ func TestSettleDoesNotEatAnAnswerWhenTheServerSeparatedReasoning(t *testing.T) {
 // not quietly stop honouring a setting that is correct for the server in use.
 func TestSettleStillHonoursAnUncontradictedPrefill(t *testing.T) {
 	s := &Server{}
-	params, _ := json.Marshal(SettleParams{
+	res, serr := s.settle(SettleParams{
 		Content:           "thinking out loud</think>the answer",
 		AssumePrefill:     true,
 		ServerParsedCalls: true,
 	})
-	got, serr := s.settle(params)
 	if serr != nil {
 		t.Fatalf("settle: %v", serr)
 	}
-	res := got.(SettleResult)
 	if res.Text != "the answer" {
 		t.Errorf("Text = %q, want %q", res.Text, "the answer")
 	}
@@ -630,18 +620,17 @@ func TestSettleStillHonoursAnUncontradictedPrefill(t *testing.T) {
 // own numbers, the same way the streaming path catches it.
 func TestSettleCatchesAMislabelledOutputCap(t *testing.T) {
 	s := &Server{}
-	params, _ := json.Marshal(SettleParams{
+	res, serr := s.settle(SettleParams{
 		Content:           "cut off mid-",
 		FinishReason:      "stop", // the server's claim, and it is wrong
 		OutputTokens:      16384,
 		MaxTokensApplied:  16384,
 		ServerParsedCalls: true,
 	})
-	got, serr := s.settle(params)
 	if serr != nil {
 		t.Fatalf("settle: %v", serr)
 	}
-	if !got.(SettleResult).Truncated {
+	if !res.Truncated {
 		t.Error("Truncated = false for a reply that used the entire bound the host sent; " +
 			"finish_reason is a claim and this one is wrong")
 	}

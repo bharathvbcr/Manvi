@@ -876,19 +876,36 @@ func (s *SocketServer) serveWaiting(ctx context.Context, w *waiter, reader *bufi
 		if len(line) == 0 {
 			continue
 		}
-		var req Request
-		if decodeWireFrame(line, &req) != nil || req.ID == "" {
+		frame, frameErr := decodeWireFrame(line)
+		if frameErr != nil || frame.ID == "" {
 			if !s.reply(conn, Response{Error: badRequest("a waiting connection sends one request per line with an id")}) {
 				return nil, nil
 			}
 			continue
 		}
+		req := Request{ID: frame.ID, Op: frame.Op, Params: frame.Params}
 		switch req.Op {
 		case OpServeStatus:
+			if len(req.Params) > 0 {
+				if err := validateWireParamsStructure(req.Params, false); err != nil {
+					if !s.reply(conn, Response{ID: req.ID, Error: badRequest("%s params: %v", req.Op, err)}) {
+						return nil, nil
+					}
+					continue
+				}
+			}
 			if !s.replyResult(conn, req.ID, s.status(false)) {
 				return nil, nil
 			}
 		case OpServeTakeover:
+			if len(req.Params) > 0 {
+				if err := validateWireParamsStructure(req.Params, false); err != nil {
+					if !s.reply(conn, Response{ID: req.ID, Error: badRequest("%s params: %v", req.Op, err)}) {
+						return nil, nil
+					}
+					continue
+				}
+			}
 			c, tookOver, e := s.takeover(ctx, w)
 			if e != nil {
 				if !s.reply(conn, Response{ID: req.ID, Error: e}) {

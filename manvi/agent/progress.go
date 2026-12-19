@@ -161,6 +161,10 @@ func (p *progressTracker) observe(name string, result tools.Result) bool {
 	return p.mutating[name] && !result.IsError && !result.Blocked
 }
 
+func (p *progressTracker) isMutating(name string) bool {
+	return p != nil && p.mutating[name]
+}
+
 // mutated reports whether this call could have changed the world and did not
 // error. It is the same test rule (b) above applies, named and exported to the
 // loop because the terminal checkpoint asks the same question for a different

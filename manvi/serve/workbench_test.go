@@ -45,17 +45,16 @@ func TestEnhancementConfigurationIsNegotiatedWithoutOpeningStorageOrProviders(t 
 		Request{ID: "duplicate", Op: "work.enhancements.configuration", Params: json.RawMessage(`{"x":1,"\u0078":2}`)},
 		Request{ID: "array", Op: "work.enhancements.configuration", Params: json.RawMessage(`[]`)},
 	)
-	ordered := byID(t, responses, "hello", "configuration", "empty", "unknown", "duplicate", "array")
-	if !ordered[0].OK || !strings.Contains(string(ordered[0].Result), `"work.enhancements.configuration"`) {
+	if !responses[0].OK || !strings.Contains(string(responses[0].Result), `"work.enhancements.configuration"`) {
 		t.Fatal("configuration was not negotiated")
 	}
-	for _, response := range ordered[1:4] {
+	for _, response := range responses[1:4] {
 		var got EnhancementConfiguration
 		if !response.OK || json.Unmarshal(response.Result, &got) != nil || got.Model != configuration.Model || got.ModelSource != configuration.ModelSource || len(got.Providers) != 2 {
 			t.Fatalf("configuration result: %+v", response)
 		}
 	}
-	for _, response := range ordered[4:] {
+	for _, response := range responses[4:] {
 		if response.OK || response.Error == nil || response.Error.Code != ErrBadRequest {
 			t.Fatalf("configuration accepted malformed input: %+v", response)
 		}

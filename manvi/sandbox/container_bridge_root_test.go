@@ -1,6 +1,12 @@
 package sandbox
 
 import (
+	"context"
+	"crypto/sha256"
+	"debug/elf"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -37,5 +43,192 @@ func TestManviModuleRootRefusesARelativeSourcePath(t *testing.T) {
 	root, err = manviModuleRootFrom(filepath.Join(planted, "sandbox", "container_bridge.go"))
 	if err != nil || root != planted {
 		t.Fatalf("absolute source path: root %q, err %v; want %q", root, err, planted)
+	}
+}
+
+// writeFakeELF64 writes a minimal 64-bit little-endian ELF header with an
+// optional PT_INTERP program header to test architecture and static-link checks.
+func writeFakeELF64(t *testing.T, dir, name string, machine elf.Machine, dynamic bool) (string, string) {
+	t.Helper()
+	var buf []byte
+	ehdr := elf.Header64{
+		Ident: [elf.EI_NIDENT]byte{
+			0x7f, 'E', 'L', 'F',
+			byte(elf.ELFCLASS64),
+			byte(elf.ELFDATA2LSB),
+			byte(elf.EV_CURRENT),
+		},
+		Type:    uint16(elf.ET_EXEC),
+		Machine: uint16(machine),
+		Version: uint32(elf.EV_CURRENT),
+		Ehsize:  64,
+	}
+	if dynamic {
+		ehdr.Phoff = 64
+		ehdr.Phentsize = 56
+		ehdr.Phnum = 1
+	}
+	var hdrBuf [64]byte
+	_, err := binary.Encode(hdrBuf[:], binary.LittleEndian, ehdr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf = append(buf, hdrBuf[:]...)
+	if dynamic {
+		phdr := elf.Prog64{
+			Type: uint32(elf.PT_INTERP),
+		}
+		var pBuf [56]byte
+		if _, err := binary.Encode(pBuf[:], binary.LittleEndian, phdr); err != nil {
+			t.Fatal(err)
+		}
+		buf = append(buf, pBuf[:]...)
+	}
+	p := filepath.Join(dir, name)
+	if err := os.WriteFile(p, buf, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(buf)
+	return p, hex.EncodeToString(sum[:])
+}
+
+func TestVerifyContainerProxyBridgeBinaryArchitectureAndStaticCheck(t *testing.T) {
+	dir := t.TempDir()
+	amd64Static, _ := writeFakeELF64(t, dir, "bridge-amd64", elf.EM_X86_64, false)
+	arm64Static, _ := writeFakeELF64(t, dir, "bridge-arm64", elf.EM_AARCH64, false)
+	amd64Dynamic, _ := writeFakeELF64(t, dir, "bridge-dynamic", elf.EM_X86_64, true)
+	notELF := filepath.Join(dir, "not-elf")
+	if err := os.WriteFile(notELF, []byte("#!/bin/sh\necho hi\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := verifyContainerProxyBridgeBinary(amd64Static, "amd64"); err != nil {
+		t.Fatalf("static amd64 ELF rejected: %v", err)
+	}
+	if err := verifyContainerProxyBridgeBinary(arm64Static, "arm64"); err != nil {
+		t.Fatalf("static arm64 ELF rejected: %v", err)
+	}
+	if err := verifyContainerProxyBridgeBinary(arm64Static, "amd64"); err == nil || !strings.Contains(err.Error(), "architecture mismatch") {
+		t.Fatalf("arm64 ELF accepted for amd64: %v", err)
+	}
+	if err := verifyContainerProxyBridgeBinary(amd64Dynamic, "amd64"); err == nil || !strings.Contains(err.Error(), "statically linked") {
+		t.Fatalf("dynamic ELF accepted: %v", err)
+	}
+	if err := verifyContainerProxyBridgeBinary(notELF, "amd64"); err == nil || !strings.Contains(err.Error(), "not a valid Linux ELF") {
+		t.Fatalf("non-ELF accepted: %v", err)
+	}
+}
+
+func TestResolveContainerProxyBridgeBinaryDigestVerification(t *testing.T) {
+	t.Run("MANVI_PROXY_BRIDGE_SHA256 matches and rejects mismatch", func(t *testing.T) {
+		dir := t.TempDir()
+		bin, digest := writeFakeELF64(t, dir, "manvi-proxy-bridge-linux-amd64", elf.EM_X86_64, false)
+		t.Setenv(proxyBridgeEnvVar, bin)
+		t.Setenv(proxyBridgeSHA256EnvVar, digest)
+
+		got, err := resolveContainerProxyBridgeBinary(context.Background(), "amd64")
+		if err != nil || got != bin {
+			t.Fatalf("matching digest failed: got=%q err=%v", got, err)
+		}
+
+		t.Setenv(proxyBridgeSHA256EnvVar, strings.Repeat("0", 64))
+		if _, err := resolveContainerProxyBridgeBinary(context.Background(), "amd64"); err == nil || !strings.Contains(err.Error(), "SHA-256 mismatch") {
+			t.Fatalf("mismatched env digest was not rejected: %v", err)
+		}
+
+		t.Setenv(proxyBridgeSHA256EnvVar, "not-a-digest")
+		if _, err := resolveContainerProxyBridgeBinary(context.Background(), "amd64"); err == nil || !strings.Contains(err.Error(), proxyBridgeSHA256EnvVar) {
+			t.Fatalf("malformed env digest was not rejected: %v", err)
+		}
+	})
+
+	t.Run("sidecar .sha256 verifies and rejects mismatch", func(t *testing.T) {
+		dir := t.TempDir()
+		bin, digest := writeFakeELF64(t, dir, "manvi-proxy-bridge-v0.0.5-linux-amd64", elf.EM_X86_64, false)
+		t.Setenv(proxyBridgeEnvVar, bin)
+		t.Setenv(proxyBridgeSHA256EnvVar, "")
+
+		sidecar := bin + ".sha256"
+		if err := os.WriteFile(sidecar, []byte(digest+"  "+filepath.Base(bin)+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := resolveContainerProxyBridgeBinary(context.Background(), "amd64"); err != nil {
+			t.Fatalf("matching sidecar .sha256 failed: %v", err)
+		}
+
+		if err := os.WriteFile(sidecar, []byte(strings.Repeat("a", 64)+"  "+filepath.Base(bin)+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := resolveContainerProxyBridgeBinary(context.Background(), "amd64"); err == nil || !strings.Contains(err.Error(), "SHA-256 mismatch") {
+			t.Fatalf("mismatched sidecar .sha256 was not rejected: %v", err)
+		}
+	})
+
+	t.Run("sidecar CycloneDX SBOM verifies and rejects mismatch", func(t *testing.T) {
+		dir := t.TempDir()
+		bin, digest := writeFakeELF64(t, dir, "manvi-proxy-bridge-v0.0.5-linux-arm64", elf.EM_AARCH64, false)
+		t.Setenv(proxyBridgeEnvVar, bin)
+		t.Setenv(proxyBridgeSHA256EnvVar, "")
+
+		writeSBOM := func(hash string) {
+			doc := map[string]any{
+				"bomFormat": "CycloneDX",
+				"metadata": map[string]any{
+					"component": map[string]any{
+						"hashes": []map[string]string{{"alg": "SHA-256", "content": hash}},
+					},
+				},
+			}
+			raw, err := json.Marshal(doc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(bin+".sbom.cdx.json", raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writeSBOM(digest)
+		if _, err := resolveContainerProxyBridgeBinary(context.Background(), "arm64"); err != nil {
+			t.Fatalf("matching SBOM digest failed: %v", err)
+		}
+		writeSBOM(strings.Repeat("b", 64))
+		if _, err := resolveContainerProxyBridgeBinary(context.Background(), "arm64"); err == nil || !strings.Contains(err.Error(), "SHA-256 mismatch") {
+			t.Fatalf("mismatched SBOM digest was not rejected: %v", err)
+		}
+	})
+
+	t.Run("sibling SHA256SUMS verifies and rejects mismatch", func(t *testing.T) {
+		dir := t.TempDir()
+		bin, digest := writeFakeELF64(t, dir, "manvi-proxy-bridge-v0.0.5-linux-amd64", elf.EM_X86_64, false)
+		t.Setenv(proxyBridgeEnvVar, bin)
+		t.Setenv(proxyBridgeSHA256EnvVar, "")
+
+		sumsPath := filepath.Join(dir, "SHA256SUMS")
+		if err := os.WriteFile(sumsPath, []byte(digest+"  "+filepath.Base(bin)+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := resolveContainerProxyBridgeBinary(context.Background(), "amd64"); err != nil {
+			t.Fatalf("matching SHA256SUMS failed: %v", err)
+		}
+		if err := os.WriteFile(sumsPath, []byte(strings.Repeat("c", 64)+"  "+filepath.Base(bin)+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := resolveContainerProxyBridgeBinary(context.Background(), "amd64"); err == nil || !strings.Contains(err.Error(), "SHA-256 mismatch") {
+			t.Fatalf("mismatched SHA256SUMS was not rejected: %v", err)
+		}
+	})
+}
+
+func TestSiblingProxyBridgeCandidatesIncludesReleaseName(t *testing.T) {
+	cands := siblingProxyBridgeCandidates("/opt/manvi/manvi-v0.0.5-linux-amd64", "amd64")
+	found := false
+	for _, c := range cands {
+		if filepath.Base(c) == "manvi-proxy-bridge-v0.0.5-linux-amd64" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected versioned sibling manvi-proxy-bridge-v0.0.5-linux-amd64 in %v", cands)
 	}
 }

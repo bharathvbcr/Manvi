@@ -2,7 +2,6 @@ package serve
 
 import (
 	"context"
-	"encoding/json"
 	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
@@ -112,25 +111,21 @@ const maxScanEndpoints = 64
 // so this is also how long a later local call can wait.
 const maxScanTimeoutMS = 30_000
 
-func (s *Server) localScan(ctx context.Context, raw json.RawMessage) (any, *Error) {
-	var p ScanParams
-	if err := decodeOptionalWireParams(raw, &p); err != nil {
-		return nil, badRequest("%s params: %v", OpLocalScan, err)
-	}
+func (s *Server) localScan(ctx context.Context, p ScanParams) (ScanResult, *Error) {
 	if p.TimeoutMS < 0 {
-		return nil, badRequest(
+		return ScanResult{}, badRequest(
 			"timeout_ms is negative (%d); a negative deadline is not a fast scan, "+
 				"it is an unstated one", p.TimeoutMS)
 	}
 	if p.TimeoutMS > maxScanTimeoutMS {
-		return nil, badRequest(
+		return ScanResult{}, badRequest(
 			"timeout_ms is %d, past the %d ms ceiling; a scan holds the local lane, "+
 				"so this value is how long it may delay every other local call",
 			p.TimeoutMS, maxScanTimeoutMS)
 	}
 
 	if len(p.Endpoints) > maxScanEndpoints {
-		return nil, badRequest(
+		return ScanResult{}, badRequest(
 			"endpoints names %d addresses, past the cap of %d per scan; split the list "+
 				"across scans", len(p.Endpoints), maxScanEndpoints)
 	}
