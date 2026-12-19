@@ -284,7 +284,7 @@ func (r *Registry) listArtifacts(ctx context.Context, call tools.Call) tools.Res
 		return tools.Errorf("accessing artifact store: %v", err)
 	}
 
-	arts, err := store.List()
+	arts, err := store.List() //nolint:contextcheck // a read never creates a directory, so the alias lock the analysis reaches is never taken; its one wait is the entry lock after a read lost every retry to an Update, bounded by lockWait
 	skipped, err := skippedArtifactEntries(err)
 	if err != nil {
 		return tools.Errorf("listing artifacts: %v", err)

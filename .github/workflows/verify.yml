@@ -337,6 +337,37 @@ jobs:
           fi
           echo "$HOME/go/bin" >> "$GITHUB_PATH"
 
+      # The local provider's live wire contract. verify.sh makes one real
+      # tool-calling round trip to whatever local server `manvi local --resolve`
+      # finds, and with none listening it could only report the gate NOT COVERED.
+      # This is that server: llama.cpp's llama-server serving a 0.5B instruction
+      # model with tool calling, both pinned by version and SHA-256 in
+      # scripts/local-model.env. The downloads are cached; the restore and the
+      # save are separate steps for the reason the header gives.
+      - name: Restore local model server
+        id: local-model-cache
+        if: matrix.leg == 'checks'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/manvi-local-model
+          key: local-model-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/local-model.env') }}
+      - name: Local model server
+        id: local-model
+        if: matrix.leg == 'checks'
+        # The repository's own config names the owner's model (llm.local.model in
+        # .devcouncil/config.yaml), which this server does not serve, so the rest
+        # of the job names the one it does.
+        run: |
+          bash scripts/local-model-server.sh start "$HOME/.cache/manvi-local-model"
+          . scripts/local-model.env
+          echo "MANVI_LLM_LOCAL_MODEL=$LOCAL_PROBE_MODEL_ALIAS" >> "$GITHUB_ENV"
+      - name: Save local model server
+        if: matrix.leg == 'checks' && steps.local-model.outcome == 'success' && steps.local-model-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/manvi-local-model
+          key: local-model-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/local-model.env') }}
+
       # Standalone black-box NDJSON wire smoke against the compiled manvi binary,
       # independent of the Jarvis consumer checkout in the checks leg.
       - name: Serve NDJSON wire smoke
@@ -880,6 +911,31 @@ jobs:
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
           echo "$HOME/go/bin" >> "$GITHUB_PATH"
+      # The local model server, as in the gate job: --fuzz runs the whole checks
+      # leg, provider wire contracts included.
+      - name: Restore local model server
+        id: local-model-cache
+        if: matrix.leg == 'checks'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/manvi-local-model
+          key: local-model-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/local-model.env') }}
+      - name: Local model server
+        id: local-model
+        if: matrix.leg == 'checks'
+        # The repository's own config names the owner's model (llm.local.model in
+        # .devcouncil/config.yaml), which this server does not serve, so the rest
+        # of the job names the one it does.
+        run: |
+          bash scripts/local-model-server.sh start "$HOME/.cache/manvi-local-model"
+          . scripts/local-model.env
+          echo "MANVI_LLM_LOCAL_MODEL=$LOCAL_PROBE_MODEL_ALIAS" >> "$GITHUB_ENV"
+      - name: Save local model server
+        if: matrix.leg == 'checks' && steps.local-model.outcome == 'success' && steps.local-model-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/manvi-local-model
+          key: local-model-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/local-model.env') }}
       # --race turns cgo on. verify.sh takes DevCouncil's gusset-engine/cgo-env.sh
       # exports before that link; without the umbrella archive the detector dies
       # on -lgusset. 90 minutes is above the serialised race run's measured 4.4

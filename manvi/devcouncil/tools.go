@@ -230,6 +230,8 @@ type Registry struct {
 	mcpHookClosed bool
 	// graphKeys caches content-bearing and path key lists probed from devmap status; see codegraph.go.
 	graphKeys graphKeyCache
+	// gitIndex caches the resolved git index path for deps.Root; see baseline.go.
+	gitIndex gitIndexCache
 }
 
 // New builds the tool surface.

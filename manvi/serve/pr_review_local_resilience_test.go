@@ -671,7 +671,7 @@ func TestPRReviewRepairRequestIsRedactedAndMetered(t *testing.T) {
 
 	// The smallest of these is just above what this review's first calls
 	// need, so a repair's reservation may not fit beside them.
-	for _, ceiling := range []int64{5_000_000_000, 450_000_000, 410_000_000} {
+	for _, ceiling := range []int64{5_000_000_000, 450_000_000, 415_000_000} {
 		t.Run(fmt.Sprintf("ceiling_%d", ceiling), func(t *testing.T) {
 			srv, calls := startFakeBedrock(t, func(_ int, call recordedBedrockCall) string {
 				if isRepair(call) {
@@ -693,7 +693,10 @@ func TestPRReviewRepairRequestIsRedactedAndMetered(t *testing.T) {
 			out, rpcErr := mod.handleReviewPR(t.Context(), raw)
 			if rpcErr != nil {
 				if len(*calls) == 0 {
-					t.Skipf("ceiling %d cannot carry this review at all: %s", ceiling, rpcErr.Message)
+					// A skip here hid the smallest case for days: the accounting moved
+					// (#518) and 410M stopped carrying the review, so the case meant to
+					// squeeze the repair beside the first calls never ran.
+					t.Fatalf("ceiling %d no longer carries this review, so the case it stands for did not run; move it just above what the review now needs: %s", ceiling, rpcErr.Message)
 				}
 				t.Fatalf("handleReviewPR: %+v", rpcErr)
 			}
@@ -1093,4 +1096,48 @@ func mapKeysAny(m map[string]any) []string {
 	}
 	slices.Sort(keys)
 	return keys
+}
+
+type requestTextOnlyServeInner struct {
+	gotCtx context.Context
+	gotReq llm.Request
+}
+
+func (p *requestTextOnlyServeInner) Name() string { return "local" }
+func (p *requestTextOnlyServeInner) Capability(model string) (llm.Capability, bool) {
+	return llm.Capability{Provider: "local", Model: model, ContextWindow: 32768}, true
+}
+func (p *requestTextOnlyServeInner) Stream(context.Context, llm.Request) (llm.Stream, error) {
+	return nil, nil
+}
+func (p *requestTextOnlyServeInner) RequiresTextOnlyToolHistory(ctx context.Context, model string) bool {
+	return ctx.Err() == nil && model == "text-only"
+}
+func (p *requestTextOnlyServeInner) RequiresTextOnlyToolHistoryForRequest(ctx context.Context, req llm.Request) bool {
+	p.gotCtx = ctx
+	p.gotReq = req
+	return ctx.Err() == nil && req.Model == "text-only" && !req.NoToolCalls && len(req.Tools) > 0
+}
+
+func TestReviewerIsolationProviderForwardsRequestTextOnlyToolHistory(t *testing.T) {
+	type ctxKey struct{}
+	inner := &requestTextOnlyServeInner{}
+	wrapped := &reviewerIsolationProvider{Provider: inner}
+
+	ctx := context.WithValue(context.Background(), ctxKey{}, "review-1")
+	req := llm.Request{Model: "text-only", Tools: []llm.ToolSchema{{Name: "review_grep"}}}
+	if !llm.RequiresTextOnlyToolHistoryForRequest(ctx, wrapped, req) {
+		t.Fatal("RequiresTextOnlyToolHistoryForRequest = false, want true")
+	}
+	if inner.gotCtx != ctx || len(inner.gotReq.Tools) != 1 {
+		t.Fatal("reviewerIsolationProvider did not forward ctx/req to inner RequiresTextOnlyToolHistoryForRequest")
+	}
+	if llm.RequiresTextOnlyToolHistoryForRequest(ctx, wrapped, llm.Request{Model: "text-only", Tools: req.Tools, NoToolCalls: true}) {
+		t.Fatal("RequiresTextOnlyToolHistoryForRequest(NoToolCalls) = true, want false")
+	}
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if llm.RequiresTextOnlyToolHistoryForRequest(cancelled, wrapped, req) {
+		t.Fatal("RequiresTextOnlyToolHistoryForRequest(cancelled) = true, want false")
+	}
 }

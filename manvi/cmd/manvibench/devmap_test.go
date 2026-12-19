@@ -454,3 +454,47 @@ def normalize_url(raw: str) -> str:
 		t.Fatalf("missing devmap_lift entry in compare.json: %s", string(rawReport))
 	}
 }
+
+func TestLoadDevMapDiscoveryMultiLangManifest(t *testing.T) {
+	benchRoot := repoBenchRoot(t)
+	manifestPath := filepath.Join(benchRoot, "manifests", "devmap-discovery-multilang.json")
+
+	tasks, prov, err := LoadManifest(manifestPath, nil)
+	if err != nil {
+		t.Fatalf("LoadManifest(%s): %v", manifestPath, err)
+	}
+	if len(tasks) != 9 {
+		t.Fatalf("loaded %d tasks, want 9", len(tasks))
+	}
+	if prov.Suite != "devmap-discovery-multilang" || prov.SplitID != "goreleaser-hono-pdm-9" {
+		t.Errorf("unexpected provenance: %+v", prov)
+	}
+
+	langs := map[string]int{}
+	repos := map[string]int{}
+	for _, task := range tasks {
+		if !task.IsRepoTask() {
+			t.Errorf("task %s is not a repo task", task.Meta.Name)
+		}
+		if len(task.Meta.VerifyCommand) == 0 {
+			t.Errorf("task %s missing verify_command", task.Meta.Name)
+		}
+		if len(task.Meta.RegressionCommands) == 0 {
+			t.Errorf("task %s missing regression_commands", task.Meta.Name)
+		}
+		if len(task.Meta.Protect) == 0 {
+			t.Errorf("task %s missing protect entries", task.Meta.Name)
+		}
+		langs[task.Meta.Language]++
+		repos[task.Meta.Repo.URL]++
+	}
+	for _, lang := range []string{"go", "typescript", "python"} {
+		if langs[lang] != 3 {
+			t.Errorf("language %q task count = %d, want 3 (all: %v)", lang, langs[lang], langs)
+		}
+	}
+	if len(repos) != 3 {
+		t.Errorf("expected 3 upstream repositories (goreleaser, hono, pdm), got %v", repos)
+	}
+}
+
