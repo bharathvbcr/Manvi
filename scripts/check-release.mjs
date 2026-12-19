@@ -46,12 +46,19 @@ export const NOTES_LIMIT = 100_000;
 
 export const BINARIES = Object.freeze(["manvi", "manvi-desktop", "anthropic-account"]);
 
+export const LINUX_ONLY_BINARIES = Object.freeze(["manvi-proxy-bridge"]);
+
 export const TARGETS = Object.freeze([
   "darwin-amd64",
   "darwin-arm64",
   "linux-amd64",
   "linux-arm64",
   "windows-amd64",
+]);
+
+export const LINUX_TARGETS = Object.freeze([
+  "linux-amd64",
+  "linux-arm64",
 ]);
 
 const ZIP_LOCAL = Buffer.from([0x50, 0x4b, 0x03, 0x04]);
@@ -106,7 +113,10 @@ export function sbomName(binary) {
  * @returns {string[]}
  */
 export function expectedBinaries(tag, opts = {}) {
-  return BINARIES.flatMap((name) => TARGETS.map((target) => binaryName(tag, target, { ...opts, name })));
+  return [
+    ...BINARIES.flatMap((name) => TARGETS.map((target) => binaryName(tag, target, { ...opts, name }))),
+    ...LINUX_ONLY_BINARIES.flatMap((name) => LINUX_TARGETS.map((target) => binaryName(tag, target, { ...opts, name }))),
+  ];
 }
 
 /**
@@ -116,6 +126,21 @@ export function expectedBinaries(tag, opts = {}) {
  */
 export function expectedSboms(tag, opts = {}) {
   return expectedBinaries(tag, opts).map(sbomName);
+}
+
+/**
+ * Contract artifacts packed into dist/ before scripts/release-publish.sh runs:
+ * the versioned `@bharathvbcr/manvi-contracts` tarball and the raw serve schema.
+ *
+ * @param {string} tag
+ * @returns {string[]}
+ */
+export function expectedContractAssets(tag) {
+  const parsed = parseTag(tag);
+  if (!parsed.ok) {
+    throw new Error(parsed.reason);
+  }
+  return [`manvi-contracts-${parsed.version}.tgz`, "serve.ops.schema.json"];
 }
 
 /**
@@ -209,8 +234,13 @@ export function assetProblems(dir, tag, opts = {}) {
   const errors = [];
   const expected = expectedBinaries(tag, opts);
   const sboms = expectedSboms(tag, opts);
+  const contracts = expectedContractAssets(tag);
   if (!existsSync(dir)) {
-    return [...expected.map((name) => `missing binary: ${name}`), ...sboms.map((name) => `missing sbom: ${name}`)];
+    return [
+      ...expected.map((name) => `missing binary: ${name}`),
+      ...sboms.map((name) => `missing sbom: ${name}`),
+      ...contracts.map((name) => `missing contract asset: ${name}`),
+    ];
   }
   for (const name of expected) {
     const full = path.join(dir, name);
@@ -239,8 +269,30 @@ export function assetProblems(dir, tag, opts = {}) {
     }
   }
   expected.forEach((binary, i) => errors.push(...sbomProblems(dir, binary, sboms[i])));
+  for (const name of contracts) {
+    const full = path.join(dir, name);
+    if (!existsSync(full)) {
+      errors.push(`missing contract asset: ${name}`);
+      continue;
+    }
+    const info = statSync(full);
+    if (!info.isFile()) {
+      errors.push(`not a file: ${name}`);
+      continue;
+    }
+    if (info.size === 0) {
+      errors.push(`empty contract asset: ${name}`);
+      continue;
+    }
+  }
+  const allPrefixes = [...BINARIES, ...LINUX_ONLY_BINARIES];
   for (const entry of readdirSync(dir)) {
-    if (BINARIES.some((name) => entry.startsWith(`${name}-`)) && !expected.includes(entry) && !sboms.includes(entry)) {
+    if (
+      allPrefixes.some((name) => entry.startsWith(`${name}-`)) &&
+      !expected.includes(entry) &&
+      !sboms.includes(entry) &&
+      !contracts.includes(entry)
+    ) {
       errors.push(`unexpected release file: ${entry}`);
     }
   }
@@ -282,9 +334,11 @@ function sbomProblems(dir, binary, sbom) {
  * @param {{ unsigned?: boolean }} [opts]
  */
 export function writeChecksums(dir, tag, opts = {}) {
-  const lines = [...expectedBinaries(tag, opts), ...expectedSboms(tag, opts)].map(
-    (name) => `${sha256File(path.join(dir, name))}  ${name}`,
-  );
+  const lines = [
+    ...expectedBinaries(tag, opts),
+    ...expectedSboms(tag, opts),
+    ...expectedContractAssets(tag),
+  ].map((name) => `${sha256File(path.join(dir, name))}  ${name}`);
   const body = `${lines.join("\n")}\n`;
   writeFileSync(path.join(dir, "SHA256SUMS"), body);
   return body;
@@ -458,6 +512,9 @@ export function workflowProblems(sources) {
   }
   if (!buildScript.includes("anthropic-account")) {
     errors.push("release build does not build anthropic-account");
+  }
+  if (!buildScript.includes("manvi-proxy-bridge")) {
+    errors.push("release build does not build manvi-proxy-bridge");
   }
   return errors;
 }
@@ -923,6 +980,26 @@ export function contractMirrorProblems(root, pinnedTree) {
 }
 
 /**
+ * Verifies that `root/contracts/CHECKSUMS` exists, parses cleanly, and lists
+ * every regular non-hidden file in `root/contracts/` at its current SHA-256.
+ * Fails if any file in `contracts/` is unlisted or modified.
+ * @param {string} root
+ * @returns {string[]}
+ */
+export function localChecksumsProblems(root) {
+  const dir = path.join(root, "contracts");
+  let localNames;
+  try {
+    localNames = readdirSync(dir, { withFileTypes: true })
+      .filter((entry) => entry.isFile() && !entry.name.startsWith(".") && entry.name !== "CHECKSUMS")
+      .map((entry) => entry.name);
+  } catch (err) {
+    return [`contracts/CHECKSUMS: cannot read contracts/ (${firstLine(err)})`];
+  }
+  return checksumsProblems(dir, localNames);
+}
+
+/**
  * Whether contracts/CHECKSUMS records exactly `names` at their current
  * digests, in the "<sha256>  <name>" form DevCouncil writes. A line it cannot
  * read is refused rather than skipped.
@@ -930,7 +1007,7 @@ export function contractMirrorProblems(root, pinnedTree) {
  * @param {string[]} names
  * @returns {string[]}
  */
-function checksumsProblems(dir, names) {
+export function checksumsProblems(dir, names) {
   let body;
   try {
     body = readFileSync(path.join(dir, "CHECKSUMS"), "utf8");

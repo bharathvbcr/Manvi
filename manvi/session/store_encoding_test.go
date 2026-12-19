@@ -96,7 +96,7 @@ func TestHistoryThatFitsTheBudgetExactlyIsKept(t *testing.T) {
 
 func TestSaveKeepsAHistoryThatFitsTheBudgetExactly(t *testing.T) {
 	log := threeTurns(t)
-	store := NewStore(t.TempDir())
+	store := newTestStore(t, t.TempDir())
 	store.setLimits(encodedLen(t, log.Events()), 0)
 
 	report, err := store.Save(newID(t), log)
@@ -320,7 +320,7 @@ func TestChunksDoNotMoveTheExactFitEdge(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		streamedTurn(t, streamed, fmt.Sprintf("p%d", i), 40)
 	}
-	store := NewStore(t.TempDir())
+	store := newTestStore(t, t.TempDir())
 	_, perEvent, err := streamed.persistableEncoded()
 	if err != nil {
 		t.Fatal(err)
@@ -338,7 +338,7 @@ func TestChunksDoNotMoveTheExactFitEdge(t *testing.T) {
 // Attack: concurrent saves of different sessions through one store stay
 // within budget and agree with the arithmetic.
 func TestConcurrentSavesRespectTheBudget(t *testing.T) {
-	store := NewStore(t.TempDir())
+	store := newTestStore(t, t.TempDir())
 	log := threeTurns(t)
 	store.setLimits(encodedLen(t, log.Events()), 0)
 
