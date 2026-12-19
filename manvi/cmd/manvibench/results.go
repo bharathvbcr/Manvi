@@ -1169,17 +1169,32 @@ func RenderHeadToHeadMarkdown(report HeadToHeadReport) string {
 	}
 
 	if len(report.PairedDeltas) > 0 {
-		ref := report.ReferenceHarness
-		if ref == "" {
-			ref = report.PairedDeltas[0].Reference
+		multiRef := false
+		firstRef := report.PairedDeltas[0].Reference
+		for _, d := range report.PairedDeltas[1:] {
+			if d.Reference != firstRef {
+				multiRef = true
+				break
+			}
 		}
-		if ref == "" {
-			ref = "manvi"
+		if multiRef {
+			b.WriteString("\n## Paired Deltas\n\n")
+			b.WriteString("Positive pass-rate delta (`reference - comparator`) favors `reference`; negative token, wall-time, or tool-error deltas mean `reference` used less.\n\n")
+			b.WriteString("| Reference | Comparator | Paired Reps | Pass-Rate Delta (95% CI) | Prompt Tokens Delta (95% CI) | Output Tokens Delta (95% CI) | Wall Delta (s, 95% CI) | Tool Errors Delta (95% CI) | Verdict |\n")
+			b.WriteString("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |\n")
+		} else {
+			ref := report.ReferenceHarness
+			if ref == "" {
+				ref = firstRef
+			}
+			if ref == "" {
+				ref = "manvi"
+			}
+			fmt.Fprintf(&b, "\n## Paired Deltas vs %s\n\n", ref)
+			fmt.Fprintf(&b, "Positive pass-rate delta (`%s - comparator`) favors `%s`; negative token, wall-time, and tool-error deltas mean `%s` used fewer resources or incurred fewer errors.\n\n", ref, ref, ref)
+			b.WriteString("| Comparator | Paired Reps | Pass-Rate Delta (95% CI) | Prompt Tokens Delta (95% CI) | Output Tokens Delta (95% CI) | Wall Time Delta (s, 95% CI) | Tool Errors Delta (95% CI) | Verdict |\n")
+			b.WriteString("| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |\n")
 		}
-		fmt.Fprintf(&b, "\n## Paired Deltas vs %s\n\n", ref)
-		fmt.Fprintf(&b, "Positive pass-rate delta (`%s - comparator`) favors `%s`; negative token, wall-time, and tool-error deltas mean `%s` used fewer resources or incurred fewer errors.\n\n", ref, ref, ref)
-		b.WriteString("| Comparator | Paired Reps | Pass-Rate Delta (95% CI) | Prompt Tokens Delta (95% CI) | Output Tokens Delta (95% CI) | Wall Time Delta (s, 95% CI) | Tool Errors Delta (95% CI) | Verdict |\n")
-		b.WriteString("| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |\n")
 		for _, d := range report.PairedDeltas {
 			if d.PassRateDelta.Degenerate != "" ||
 				(d.PromptTokensDelta != nil && d.PromptTokensDelta.Degenerate != "") ||
@@ -1188,13 +1203,23 @@ func RenderHeadToHeadMarkdown(report HeadToHeadReport) string {
 				(d.ToolErrorsDelta != nil && d.ToolErrorsDelta.Degenerate != "") {
 				hasDegenerate = true
 			}
-			fmt.Fprintf(&b, "| %s | %d | %s | %s | %s | %s | %s | %s |\n",
-				d.Harness, d.NRepeats, formatSignedPctCI(d.PassRateDelta),
-				formatSignedMetricCI(d.PromptTokensDelta),
-				formatSignedMetricCI(d.OutputTokensDelta),
-				formatSignedMetricCI(d.WallSDelta),
-				formatSignedMetricCI(d.ToolErrorsDelta),
-				d.Verdict)
+			if multiRef {
+				fmt.Fprintf(&b, "| %s | %s | %d | %s | %s | %s | %s | %s | %s |\n",
+					d.Reference, d.Harness, d.NRepeats, formatSignedPctCI(d.PassRateDelta),
+					formatSignedMetricCI(d.PromptTokensDelta),
+					formatSignedMetricCI(d.OutputTokensDelta),
+					formatSignedMetricCI(d.WallSDelta),
+					formatSignedMetricCI(d.ToolErrorsDelta),
+					d.Verdict)
+			} else {
+				fmt.Fprintf(&b, "| %s | %d | %s | %s | %s | %s | %s | %s |\n",
+					d.Harness, d.NRepeats, formatSignedPctCI(d.PassRateDelta),
+					formatSignedMetricCI(d.PromptTokensDelta),
+					formatSignedMetricCI(d.OutputTokensDelta),
+					formatSignedMetricCI(d.WallSDelta),
+					formatSignedMetricCI(d.ToolErrorsDelta),
+					d.Verdict)
+			}
 		}
 	}
 

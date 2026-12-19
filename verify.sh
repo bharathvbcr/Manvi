@@ -304,7 +304,7 @@ in_manvi() { (cd manvi && "$@"); }
 if leg_runs checks; then
 step "Release — notes, assets and workflow"
 if have node; then
-  node --test scripts/check-release.test.mjs scripts/release-scripts.test.mjs scripts/check-verify-gaps.test.mjs scripts/verify-lib.test.mjs scripts/verify-gates-cannot-run.test.mjs scripts/zadv-w24-verify-onexit.test.mjs scripts/go-test-report.test.mjs || fail "release checks"
+  node --test scripts/check-release.test.mjs scripts/release-scripts.test.mjs scripts/generate-sidecar-manifest.test.mjs scripts/check-verify-gaps.test.mjs scripts/verify-lib.test.mjs scripts/verify-gates-cannot-run.test.mjs scripts/zadv-w24-verify-onexit.test.mjs scripts/go-test-report.test.mjs || fail "release checks"
   # No array: macOS /bin/bash is 3.2, and an empty "${arr[@]}" under set -u
   # is an unbound variable that fails the gate before it checks anything.
   if [[ -n "${GITHUB_ACTIONS:-}${MANVI_REQUIRE_MODULE_PINS:-}" ]]; then
@@ -1830,7 +1830,8 @@ replay_status=0
   --tag pr-replay \
   --repeat 2 \
   --max-steps 10 \
-  --timeout 2m) || replay_status=$?
+  --timeout 2m \
+  --transcripts) || replay_status=$?
 if (( replay_status != 0 )); then
   rm -rf "$replay_tmp"
   fail "offline manvibench replay sweep failed (exit ${replay_status})"
@@ -1838,6 +1839,9 @@ fi
 MH_RESULTS="$replay_tmp/results" python3 bench/compare.py \
   --tag pr-replay \
   --baseline bench/ci/replay-baseline.json \
+  --ergonomics-dir "$replay_tmp/results" \
+  --ergonomics-baseline-json bench/baselines/ergonomics/manvibench-replay-baseline.json \
+  --require-ergonomics \
   --max-drop 0.0 \
   --max-prompt-tokens-increase 0.05 \
   --max-output-tokens-increase 0.05 \
@@ -1855,7 +1859,7 @@ rm -rf "$replay_tmp"
 if (( replay_status != 0 )); then
   fail "offline replay multi-metric regression gate failed (exit ${replay_status})"
 fi
-printf '    covered: 19 of 19 tasks x 2-repeat offline manvibench replay sweep + compare.py multi-metric, completeness & decoding gate (pass_rate, prompt_tokens, output_tokens, wall_s, tool_errors, malformed_rate, fallback_rate, repair_rate, starved_fraction)\n'
+printf '    covered: 19 of 19 tasks x 2-repeat offline manvibench replay sweep + compare.py multi-metric, completeness, decoding & transcript ergonomics gate (pass_rate, prompt_tokens, output_tokens, wall_s, tool_errors, malformed_rate, fallback_rate, repair_rate, starved_fraction, calls_to_first_useful_answer, wrong_tool_rate, grep_fallback_rate, tool_output_tokens)\n'
 fi # end leg bench
 
 if [[ -n "$LEG" ]] && (( STEPS_RUN == 0 )); then
