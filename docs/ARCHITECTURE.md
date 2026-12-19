@@ -345,7 +345,7 @@ any package outside the allowlist below, so a dependency cannot arrive without
 the allowlist being edited and reviewed alongside it.
 
 <!-- BEGIN GENERATED: architecture-go-dependencies -->
-### Go Module Direct Dependencies (`manvi/go.mod`, `go 1.27.5`)
+### Go Module Direct Dependencies (`manvi/go.mod`, `go 1.27.0`)
 
 `manvi/go.mod` declares **8 direct dependencies** checked against `allowed_nocgo` and `allowed_cgo` in `verify.sh`:
 

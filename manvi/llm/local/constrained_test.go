@@ -14,6 +14,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	"github.com/bharathvbcr/Manvi/manvi/internal/schemaval"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/openaicompat"
 )
@@ -2143,6 +2144,321 @@ func TestLlamaCPPTextToolFallbackOnlyStaysInFallbackAndLatchesRejection(t *testi
 	}
 	if _, ok := bodies[2]["tools"]; ok {
 		t.Fatalf("step 2 unexpectedly sent wire tools for TextToolFallbackOnly model: %v", mapKeys(bodies[2]))
+	}
+}
+
+// nativeScaleAndMCPToolCatalog builds a 44-tool native-scale catalog (mirroring
+// Manvi's 44 native tools: closed objects with required/optional properties,
+// all-optional objects, arrays, enums, nested objects, and free-form open
+// objects like mcp_call_tool.arguments and devcouncil_batch.calls[].args) plus
+// additional MCP tools with open-object schemas.
+func nativeScaleAndMCPToolCatalog() []llm.ToolSchema {
+	tools := make([]llm.ToolSchema, 0, 52)
+	// Two native tools with free-form open objects matching schema_audit_test.go.
+	tools = append(tools,
+		llm.ToolSchema{
+			Name: "mcp_call_tool",
+			InputSchema: json.RawMessage(`{
+				"type": "object",
+				"properties": {
+					"server": {"type": "string"},
+					"tool": {"type": "string"},
+					"arguments": {"type": "object"}
+				},
+				"required": ["server", "tool"],
+				"additionalProperties": false
+			}`),
+		},
+		llm.ToolSchema{
+			Name: "devcouncil_batch",
+			InputSchema: json.RawMessage(`{
+				"type": "object",
+				"properties": {
+					"calls": {
+						"type": "array",
+						"minItems": 1,
+						"items": {
+							"type": "object",
+							"properties": {
+								"tool": {"type": "string"},
+								"args": {"type": "object"}
+							},
+							"required": ["tool"],
+							"additionalProperties": false
+						}
+					}
+				},
+				"required": ["calls"],
+				"additionalProperties": false
+			}`),
+		},
+	)
+	// Remaining 42 native-scale tools: mix of required+optional, all-optional,
+	// arrays, enums, and nested objects (6-8 properties each, realistic scale).
+	for i := range 42 {
+		var schema string
+		switch i % 3 {
+		case 0:
+			// Required + optional properties with array and enum.
+			schema = `{
+				"type": "object",
+				"properties": {
+					"path": {"type": "string"},
+					"query": {"type": "string"},
+					"limit": {"type": "integer"},
+					"offset": {"type": "integer"},
+					"mode": {"type": "string", "enum": ["fast", "full", "exact"]},
+					"include_hidden": {"type": "boolean"},
+					"globs": {"type": "array", "items": {"type": "string"}}
+				},
+				"required": ["path"],
+				"additionalProperties": false
+			}`
+		case 1:
+			// All-optional object (exercises chained -rest rules).
+			schema = `{
+				"type": "object",
+				"properties": {
+					"dir": {"type": "string"},
+					"branch": {"type": "string"},
+					"limit": {"type": "integer"},
+					"depth": {"type": "integer"},
+					"recursive": {"type": "boolean"},
+					"include_tests": {"type": "boolean"},
+					"format": {"type": "string", "enum": ["json", "text"]}
+				},
+				"additionalProperties": false
+			}`
+		case 2:
+			// Nested object + array of objects.
+			schema = `{
+				"type": "object",
+				"properties": {
+					"target": {"type": "string"},
+					"dry_run": {"type": "boolean"},
+					"timeout_sec": {"type": "integer"},
+					"options": {
+						"type": "object",
+						"properties": {
+							"strict": {"type": "boolean"},
+							"retries": {"type": "integer"},
+							"tag": {"type": "string"}
+						},
+						"additionalProperties": false
+					},
+					"tags": {"type": "array", "items": {"type": "string"}}
+				},
+				"required": ["target"],
+				"additionalProperties": false
+			}`
+		}
+		tools = append(tools, llm.ToolSchema{
+			Name:        fmt.Sprintf("native_tool_%02d", i+1),
+			Description: "Synthetic native-scale tool",
+			InputSchema: json.RawMessage(schema),
+		})
+	}
+	// 8 additional MCP tools (52 tools total, within maxConstrainedTools=64),
+	// including open-object schemas (additionalProperties omitted).
+	for i := range 8 {
+		tools = append(tools, llm.ToolSchema{
+			Name:        fmt.Sprintf("mcp_ext_tool_%02d", i+1),
+			Description: "Synthetic MCP tool with open-object schema",
+			InputSchema: json.RawMessage(`{
+				"type": "object",
+				"properties": {
+					"id": {"type": "string"},
+					"filter": {"type": "string"},
+					"limit": {"type": "integer"},
+					"verbose": {"type": "boolean"}
+				},
+				"required": ["id"]
+			}`),
+		})
+	}
+	return tools
+}
+
+func TestCompileLlamaCPPGrammarNative44PlusMCPCatalog(t *testing.T) {
+	tools := nativeScaleAndMCPToolCatalog()
+	if len(tools) != 52 {
+		t.Fatalf("catalog size = %d, want 52", len(tools))
+	}
+
+	grammarText, err := compileLlamaCPPGrammar(tools, false)
+	if err != nil {
+		t.Fatalf("compileLlamaCPPGrammar failed on 44-native + 8-MCP catalog (errComplexityExceeded=%v): %v",
+			errors.Is(err, errComplexityExceeded), err)
+	}
+
+	g, err := parseGBNF(grammarText)
+	if err != nil {
+		t.Fatalf("parseGBNF failed on compiled 52-tool catalog: %v", err)
+	}
+	t.Logf("52-tool catalog compiled to %d GBNF rules, %d bytes", len(g.rules), len(grammarText))
+
+	// Verify determinism across repeated compilations.
+	again, err := compileLlamaCPPGrammar(tools, false)
+	if err != nil {
+		t.Fatalf("second compileLlamaCPPGrammar failed: %v", err)
+	}
+	if again != grammarText {
+		t.Fatal("compiled grammar is not deterministic across repeated calls")
+	}
+
+	// Verify atomic primitives are inlined rather than wrapped in per-property -val rules.
+	if strings.Contains(grammarText, "-val-") {
+		// Nested objects/arrays/enums may still use -val- rules, but simple
+		// `::= json-string` / `::= json-integer` / `::= json-boolean` wrapper
+		// rules must not be emitted.
+		for _, line := range strings.Split(grammarText, "\n") {
+			for _, prim := range []string{"json-string", "json-integer", "json-number", "json-boolean", "json-null", "json-value", "json-object"} {
+				if strings.HasSuffix(strings.TrimSpace(line), "::= "+prim) {
+					t.Errorf("unexpected atomic wrapper rule emitted: %s", line)
+				}
+			}
+		}
+	}
+
+	// Spot-check matching against native and MCP tools in the compiled catalog.
+	validCall := `<tool_call>{"name":"native_tool_01","arguments":{"path":"README.md","limit":10}}</tool_call>`
+	if !g.matches(validCall) {
+		t.Errorf("52-tool grammar rejected valid native tool call: %s", validCall)
+	}
+	validMCP := `<tool_call>{"name":"mcp_ext_tool_01","arguments":{"id":"abc","extra_field":123}}</tool_call>`
+	if !g.matches(validMCP) {
+		t.Errorf("52-tool grammar rejected valid open-object MCP tool call: %s", validMCP)
+	}
+	dupMCP := `<tool_call>{"name":"mcp_ext_tool_01","arguments":{"id":"abc","id":"def"}}</tool_call>`
+	if g.matches(dupMCP) {
+		t.Errorf("52-tool grammar accepted duplicate declared key in open-object MCP tool call: %s", dupMCP)
+	}
+}
+
+func TestOpenObjectGrammarExcludesDeclaredKeys(t *testing.T) {
+	tools := []llm.ToolSchema{
+		{
+			Name: "open_req_opt",
+			InputSchema: json.RawMessage(`{
+				"type": "object",
+				"properties": {
+					"a": {"type": "string"},
+					"ab": {"type": "integer"},
+					"mode": {"type": "string"}
+				},
+				"required": ["a"]
+			}`),
+		},
+		{
+			Name: "open_all_opt",
+			InputSchema: json.RawMessage(`{
+				"type": "object",
+				"properties": {
+					"foo": {"type": "string"},
+					"bar": {"type": "boolean"}
+				}
+			}`),
+		},
+		{
+			Name: "open_typed_ap",
+			InputSchema: json.RawMessage(`{
+				"type": "object",
+				"properties": {
+					"name": {"type": "string"},
+					"a-b": {"type": "string"},
+					"a]b": {"type": "string"}
+				},
+				"required": ["name"],
+				"additionalProperties": {"type": "integer"}
+			}`),
+		},
+	}
+
+	grammarText, err := compileLlamaCPPGrammar(tools, false)
+	if err != nil {
+		t.Fatalf("compileLlamaCPPGrammar failed: %v", err)
+	}
+	g, err := parseGBNF(grammarText)
+	if err != nil {
+		t.Fatalf("parseGBNF failed: %v\ngrammar:\n%s", err, grammarText)
+	}
+
+	accept := []struct {
+		name  string
+		input string
+	}{
+		{"req_opt with extra key", `<tool_call>{"name":"open_req_opt","arguments":{"a":"x","extra":1}}</tool_call>`},
+		{"req_opt with prefix-adjacent extra keys", `<tool_call>{"name":"open_req_opt","arguments":{"a":"x","ab":2,"abc":3,"ac":4,"":5}}</tool_call>`},
+		{"req_opt with declared optional and extra", `<tool_call>{"name":"open_req_opt","arguments":{"a":"x","mode":"fast","mode2":"slow"}}</tool_call>`},
+		{"all_opt empty", `<tool_call>{"name":"open_all_opt","arguments":{}}</tool_call>`},
+		{"all_opt extra only", `<tool_call>{"name":"open_all_opt","arguments":{"baz":true,"fo":1,"fooo":2}}</tool_call>`},
+		{"all_opt declared plus extra", `<tool_call>{"name":"open_all_opt","arguments":{"foo":"ok","extra":"yes"}}</tool_call>`},
+		{"typed_ap valid extra integer", `<tool_call>{"name":"open_typed_ap","arguments":{"name":"n","a-c":1,"a]c":2,"other":3}}</tool_call>`},
+	}
+	for _, tc := range accept {
+		t.Run("accept/"+tc.name, func(t *testing.T) {
+			if !g.matches(tc.input) {
+				t.Errorf("expected grammar to ACCEPT %s", tc.input)
+			}
+		})
+	}
+
+	reject := []struct {
+		name  string
+		input string
+	}{
+		{"req_opt duplicate required key a", `<tool_call>{"name":"open_req_opt","arguments":{"a":"x","a":"y"}}</tool_call>`},
+		{"req_opt duplicate optional key ab", `<tool_call>{"name":"open_req_opt","arguments":{"a":"x","ab":1,"ab":2}}</tool_call>`},
+		{"req_opt declared optional key in extra tail", `<tool_call>{"name":"open_req_opt","arguments":{"a":"x","extra":1,"mode":"fast"}}</tool_call>`},
+		{"all_opt duplicate declared key foo", `<tool_call>{"name":"open_all_opt","arguments":{"foo":"x","foo":"y"}}</tool_call>`},
+		{"all_opt duplicate declared key bar", `<tool_call>{"name":"open_all_opt","arguments":{"bar":true,"bar":false}}</tool_call>`},
+		{"all_opt declared key after extra", `<tool_call>{"name":"open_all_opt","arguments":{"extra":1,"foo":"x"}}</tool_call>`},
+		{"typed_ap duplicate required key name", `<tool_call>{"name":"open_typed_ap","arguments":{"name":"n","name":1}}</tool_call>`},
+		{"typed_ap duplicate hyphenated declared key", `<tool_call>{"name":"open_typed_ap","arguments":{"name":"n","a-b":"x","a-b":1}}</tool_call>`},
+		{"typed_ap duplicate bracketed declared key", `<tool_call>{"name":"open_typed_ap","arguments":{"name":"n","a]b":"x","a]b":1}}</tool_call>`},
+		{"typed_ap wrong value type for extra key", `<tool_call>{"name":"open_typed_ap","arguments":{"name":"n","other":"not-int"}}</tool_call>`},
+	}
+	for _, tc := range reject {
+		t.Run("reject/"+tc.name, func(t *testing.T) {
+			if g.matches(tc.input) {
+				t.Errorf("expected grammar to REJECT %s", tc.input)
+			}
+		})
+	}
+}
+
+// TestDecodeStrictArgumentsGuardsFreeFormOpenObjects confirms the boundary
+// between GBNF constrained decoding and runtime validation: context-free GBNF
+// cannot enforce unbounded uniqueness across unknown keys in pure free-form
+// open objects (such as mcp_call_tool.arguments and devcouncil_batch.calls[].args)
+// or Unicode-escaped spellings of declared keys, and DecodeStrictArguments
+// remains the authoritative runtime gate that rejects all such duplicates.
+func TestDecodeStrictArgumentsGuardsFreeFormOpenObjects(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "mcp_call_tool.arguments duplicate arbitrary key",
+			raw:  `{"server":"s","tool":"t","arguments":{"k":1,"k":2}}`,
+		},
+		{
+			name: "devcouncil_batch.calls[].args duplicate arbitrary key",
+			raw:  `{"calls":[{"tool":"read_file","args":{"x":1,"x":2}}]}`,
+		},
+		{
+			name: "unicode-escaped duplicate declared key",
+			raw:  `{"foo":"a","\u0066oo":"b"}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := schemaval.DecodeStrictArguments(json.RawMessage(tc.raw)); err == nil {
+				t.Errorf("DecodeStrictArguments unexpectedly accepted duplicate keys in %s", tc.raw)
+			} else if !strings.Contains(err.Error(), "duplicate key") {
+				t.Errorf("DecodeStrictArguments error = %q, want duplicate key error", err.Error())
+			}
+		})
 	}
 }
 

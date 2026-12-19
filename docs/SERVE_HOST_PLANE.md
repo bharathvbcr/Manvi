@@ -219,6 +219,8 @@ manvi serve --listen /absolute/private-dir/serve.sock [--idle-exit 5m] [--workbe
 | `budget_authority_enforced` | `boolean` | no | — |
 | `budget_rpc` | `boolean` | no | omitempty |
 | `command_allowlist_default` | `string` | no | omitempty |
+| `contract_manifest_digest` | `string` | no | omitempty |
+| `contract_package_version` | `string` | no | omitempty |
 | `governance` | `object` | no | omitempty; nullable |
 | `hard_rules` | `boolean` | no | omitempty; nullable |
 | `hard_rules_origin` | `string` | no | omitempty |

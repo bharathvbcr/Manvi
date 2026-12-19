@@ -45,7 +45,7 @@ type cachedDir struct {
 	entryCount           int
 	secretFiles          []string
 	secretDirs           []string
-	secretSymlinks       []string
+	secretSymlinks       []secretSymlinkMatch
 	resolvedSymlinkFiles []string
 	resolvedSymlinkDirs  []string
 	childDirs            []string
@@ -410,15 +410,15 @@ func (c *SecretPathCache) scanDir(
 		}
 		switch {
 		case d.Type()&fs.ModeSymlink != 0:
-			c.matchCalls.Add(1)
-			hit, mErr := m.MatchAnyFold(policy.SecretPathPatterns, childRel)
+			linkMatch, matched, calls, mErr := classifySecretSymlink(m, policy.SecretPathPatterns, childRel, childAbs)
+			c.matchCalls.Add(calls)
 			if mErr != nil {
 				return nil, mErr
 			}
-			if !hit {
+			if !matched {
 				continue
 			}
-			cd.secretSymlinks = append(cd.secretSymlinks, childAbs)
+			cd.secretSymlinks = append(cd.secretSymlinks, linkMatch)
 		case d.IsDir():
 			if childRel == ".git/objects" {
 				continue
@@ -455,21 +455,19 @@ func (c *SecretPathCache) scanDir(
 	return cd, nil
 }
 
-func resolveSecretSymlinks(links []string) (files, dirs []string, err error) {
-	for _, p := range links {
-		target, lErr := filepath.EvalSymlinks(p)
-		if lErr != nil {
-			files = append(files, p)
-			continue // dangling link is denied by name, matching FindSecretPaths
+func resolveSecretSymlinks(links []secretSymlinkMatch) (files, dirs []string, err error) {
+	for _, link := range links {
+		resolved, isDir, ok, rErr := resolveSecretSymlink(link)
+		if rErr != nil {
+			return nil, nil, rErr
 		}
-		info, sErr := os.Stat(target)
-		if sErr != nil {
-			return nil, nil, sErr
+		if !ok {
+			continue
 		}
-		if info.IsDir() {
-			dirs = append(dirs, target)
+		if isDir {
+			dirs = append(dirs, resolved)
 		} else {
-			files = append(files, target)
+			files = append(files, resolved)
 		}
 	}
 	return files, dirs, nil
