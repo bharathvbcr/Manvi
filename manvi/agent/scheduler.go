@@ -241,7 +241,10 @@ func (l *Loop) callNeedsNewWave(call llm.ToolCallBlock, waveMutationAccess []too
 		seenInBatch := make(map[string]int, len(args.Calls))
 		for _, rawItem := range args.Calls {
 			item, refusal := decodeBatchItem(rawItem)
-			if refusal != "" || item.Tool == "" {
+			if refusal != "" || item.Tool == "" || item.Tool == tools.BatchToolName {
+				continue
+			}
+			if l.tools == nil || !l.tools.Has(item.Tool) || !l.tools.Batchable(item.Tool) || !l.allows(item.Tool) {
 				continue
 			}
 			normalized, normRefusal := l.normalizeAndValidateInnerArgs(item.Tool, item.Args)
@@ -253,12 +256,10 @@ func (l *Loop) callNeedsNewWave(call llm.ToolCallBlock, waveMutationAccess []too
 				return true
 			}
 			seenInBatch[key]++
-			if l.tools != nil {
-				acc := l.tools.PathAccess(item.Tool, []byte(normalized))
-				for _, mutAcc := range waveMutationAccess {
-					if mutAcc.ConflictsWith(acc) {
-						return true
-					}
+			acc := l.tools.PathAccess(item.Tool, []byte(normalized))
+			for _, mutAcc := range waveMutationAccess {
+				if mutAcc.ConflictsWith(acc) {
+					return true
 				}
 			}
 		}
@@ -282,6 +283,12 @@ func (l *Loop) callNeedsNewWave(call llm.ToolCallBlock, waveMutationAccess []too
 //  2. Concurrent DAG execution on one shared 4-worker stepScheduler.
 //  3. Serial ToolCall logging, accounting, recordCall, and pendingShown
 //     registration in original call order on the main goroutine.
+//
+// When an admitted call in the current wave is mutating and a later call (or
+// inner devcouncil_batch call) would hit RepeatLimit or conflicts with it, the
+// segment splits on demand before that call so Phase 3 can fold the mutation
+// (resetting repeats only if a mutation actually occurred) before admitting the
+// remaining calls in a new wave.
 func (l *Loop) dispatchSegment(ctx context.Context, out *Outcome, tally *stepTally, calls []llm.ToolCallBlock) error {
 	if err := ctx.Err(); err != nil {
 		return err

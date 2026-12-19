@@ -417,6 +417,8 @@ func repeatKey(name string, args []byte) string {
 	return name + ":" + string(args)
 }
 
+// count returns the current repeat count for (name, args) without mutating the
+// ledger.
 func (r *repeatTracker) count(name string, args []byte) int {
 	if r == nil {
 		return 0
