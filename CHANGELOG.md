@@ -97,6 +97,8 @@ under **Unreleased** in the same commit as the code.
   - Migration: Hosts that vendor contracts/serve.ops.schema.json (Waylode): re-vendor it and its CHECKSUMS line. Read `review_record.verdict` when present; do not refuse a review record that lacks it.
 - [waylode, serve] The serve contract gains an optional `PRReviewResult.pr_gate.blast.completeness_envelope` object (`required: false`, nullable). It comes from DevCouncil's DevMap blast result, which carries a shared completeness envelope (`complete`, `stale`, `truncated`, `walk_incomplete`, `degraded_reasons`, `unattributed`, `schema_version`) since the DevCouncil pin moved to a123c9ee. Additive only; protocol stays 1.
   - Migration: Hosts that vendor contracts/serve.ops.schema.json (Waylode): re-vendor it and its CHECKSUMS line. Read `pr_gate.blast.completeness_envelope` when present, treat `complete: false` or a non-empty `degraded_reasons` as a partial blast radius, and do not refuse a blast result that lacks the envelope.
+- [waylode, jarvis, cli, serve] Manvi builds against DevCouncil 7a38ae64 (was 64529217). The serve contract gains the additive `PRReviewResult.pr_gate.checks` array (`required: true`, nullable) from DevCouncil's `prgate.Result`, and `contracts/devmap.mcp.schema.json` mirrors the updated DevMap MCP tool definitions. The workbench schema (19) and the dc-store schema (11) are unchanged at the new pin. Protocol stays 1. (#766)
+  - Migration: Hosts that vendor contracts/serve.ops.schema.json (Waylode): re-vendor contracts/serve.ops.schema.json and its contracts/CHECKSUMS entry, and handle `PRReviewResult.pr_gate.checks` as an array of `{name, status, reason?}` or `null`.
 
 ### Added
 

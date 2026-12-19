@@ -1,0 +1,14 @@
+{
+  "kind": "migration",
+  "consumers": [
+    "waylode",
+    "jarvis",
+    "cli",
+    "serve"
+  ],
+  "summary": "Manvi builds against DevCouncil 7a38ae64 (was 64529217). The serve contract gains the additive `PRReviewResult.pr_gate.checks` array (`required: true`, nullable) from DevCouncil's `prgate.Result`, and `contracts/devmap.mcp.schema.json` mirrors the updated DevMap MCP tool definitions. The workbench schema (19) and the dc-store schema (11) are unchanged at the new pin. Protocol stays 1.",
+  "migration_steps": [
+    "Hosts that vendor contracts/serve.ops.schema.json (Waylode): re-vendor contracts/serve.ops.schema.json and its contracts/CHECKSUMS entry, and handle `PRReviewResult.pr_gate.checks` as an array of `{name, status, reason?}` or `null`."
+  ],
+  "pr": 766
+}
