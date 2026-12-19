@@ -90,11 +90,17 @@ func buildGateFor(reg *flags.Registry, root string) (*gate.Gate, *repomap.Map, e
 // fresh one would answer a question about a different gate than the one that
 // will actually decide the write.
 func check(ctx context.Context, out io.Writer, g *gate.Gate, args []string) error {
+	usageErr := errors.New("usage: manvi check (PATH | " + clidocs.CheckFlagCmd.Flag() + " " + clidocs.CheckFlagCmd.Value + ") " + clidocs.CheckFlagTask.Syntax(false))
 	if len(args) == 0 {
-		return errors.New("usage: manvi check (PATH | " + clidocs.CheckFlagCmd.Flag() + " " + clidocs.CheckFlagCmd.Value + ") " + clidocs.CheckFlagTask.Syntax(false))
+		return usageErr
 	}
-	cmdStr := flagValue(args, clidocs.CheckFlagCmd.Flag())
-	task, err := loadGateTask(ctx, flagValue(args, clidocs.CheckFlagTask.Flag()))
+	cmdStr, positional := takeFlagValue(args, clidocs.CheckFlagCmd.Flag())
+	taskID, positional := takeFlagValue(positional, clidocs.CheckFlagTask.Flag())
+	positional = stripFlagTerminator(positional)
+	if cmdStr == "" && len(positional) == 0 {
+		return usageErr
+	}
+	task, err := loadGateTask(ctx, taskID)
 	if err != nil {
 		return err
 	}
@@ -104,7 +110,7 @@ func check(ctx context.Context, out io.Writer, g *gate.Gate, args []string) erro
 		decision, err = g.EvaluateCommand(cmdStr, task)
 	} else {
 		cwd, _ := os.Getwd()
-		targetPath := resolveCLIPath(g.Root, cwd, args[0])
+		targetPath := resolveCLIPath(g.Root, cwd, positional[0])
 		decision, err = g.EvaluateWrite(targetPath, task, dc.OpWrite)
 	}
 	if err != nil {
@@ -154,28 +160,34 @@ var errCheckBlocked = errors.New("blocked by policy")
 var errCheckHardBlocked = errors.New("blocked by a hard rule")
 
 func allow(ctx context.Context, out io.Writer, g *gate.Gate, args []string) error {
+	usageErr := errors.New("usage: manvi allow (PATH | " + clidocs.AllowFlagCmd.Flag() + " " + clidocs.AllowFlagCmd.Value + ") " + clidocs.AllowFlagReason.Syntax(false) + " " + clidocs.AllowFlagTask.Syntax(false))
 	if len(args) == 0 {
-		return errors.New("usage: manvi allow (PATH | " + clidocs.AllowFlagCmd.Flag() + " " + clidocs.AllowFlagCmd.Value + ") " + clidocs.AllowFlagReason.Syntax(false) + " " + clidocs.AllowFlagTask.Syntax(false))
+		return usageErr
 	}
-	reason := flagValue(args, clidocs.AllowFlagReason.Flag())
+	reason, positional := takeFlagValue(args, clidocs.AllowFlagReason.Flag())
+	taskID, positional := takeFlagValue(positional, clidocs.AllowFlagTask.Flag())
+	cmdStr, positional := takeFlagValue(positional, clidocs.AllowFlagCmd.Flag())
+	positional = stripFlagTerminator(positional)
+	if cmdStr == "" && len(positional) == 0 {
+		return usageErr
+	}
 	if strings.TrimSpace(reason) == "" {
 		// The reason is what makes an override reviewable. Without it there is
 		// nothing for a later reader to evaluate.
 		return errors.New("--reason is required: a grant nobody can review later is not worth recording")
 	}
 
-	task, err := loadGateTask(ctx, flagValue(args, clidocs.AllowFlagTask.Flag()))
+	task, err := loadGateTask(ctx, taskID)
 	if err != nil {
 		return err
 	}
-	cmdStr := flagValue(args, clidocs.AllowFlagCmd.Flag())
 
 	var decision policy.Decision
 	if cmdStr != "" {
 		decision, err = g.EvaluateCommand(cmdStr, task)
 	} else {
 		cwd, _ := os.Getwd()
-		targetPath := resolveCLIPath(g.Root, cwd, args[0])
+		targetPath := resolveCLIPath(g.Root, cwd, positional[0])
 		decision, err = g.EvaluateWrite(targetPath, task, dc.OpWrite)
 	}
 	if err != nil {

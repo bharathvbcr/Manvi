@@ -6,11 +6,11 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
-	"slices"
 	"sort"
 	"strings"
 
 	"github.com/bharathvbcr/Manvi/manvi/codingagent"
+	"github.com/bharathvbcr/Manvi/manvi/internal/execfile"
 	"github.com/bharathvbcr/Manvi/manvi/mcp"
 )
 
@@ -463,40 +463,7 @@ func workspaceBuildDirs() []string {
 // "permission denied" much later.
 func isExecutableFile(path string) bool {
 	info, err := os.Stat(path)
-	if err != nil || info.IsDir() {
-		return false
-	}
-	if runtime.GOOS == "windows" {
-		// Windows files carry no execute bits: Go reports every file as 0666 or
-		// 0444, so the bit test below is false for everything and no companion
-		// beside the binary, and no workspace build, would ever be found. What
-		// makes a file runnable there is its extension.
-		return hasExecutableExtension(path)
-	}
-	return info.Mode()&0o111 != 0
-}
-
-// executableExtensions are the extensions Windows runs a file by, in the order
-// PATHEXT lists them, lower-cased with their dot. Empty off Windows.
-func executableExtensions() []string {
-	if runtime.GOOS != "windows" {
-		return nil
-	}
-	pathext := os.Getenv("PATHEXT")
-	if pathext == "" {
-		pathext = ".COM;.EXE;.BAT;.CMD"
-	}
-	var exts []string
-	for _, ext := range strings.Split(pathext, ";") {
-		if ext = strings.ToLower(strings.TrimSpace(ext)); ext != "" {
-			exts = append(exts, ext)
-		}
-	}
-	return exts
-}
-
-func hasExecutableExtension(path string) bool {
-	return slices.Contains(executableExtensions(), strings.ToLower(filepath.Ext(path)))
+	return err == nil && execfile.Runnable(path, info)
 }
 
 // executablePath is path as the file that would run when path names a program:
@@ -505,10 +472,10 @@ func hasExecutableExtension(path string) bool {
 // on Windows ("dcstore" is "dcstore.exe"). A name nothing matches comes back
 // unchanged, for the caller's own existence check to refuse.
 func executablePath(path string) string {
-	if hasExecutableExtension(path) {
+	if execfile.HasExecutableExtension(path) {
 		return path
 	}
-	for _, ext := range executableExtensions() {
+	for _, ext := range execfile.Extensions() {
 		if _, err := os.Stat(path + ext); err == nil {
 			return path + ext
 		}
