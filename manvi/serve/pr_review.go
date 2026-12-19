@@ -35,6 +35,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
+	"github.com/bharathvbcr/Manvi/manvi/gitversion"
 	"github.com/bharathvbcr/Manvi/manvi/internal/devmapext"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/bedrock"
@@ -3092,7 +3093,7 @@ func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRR
 	defer os.RemoveAll(wtParent)
 	wtDir := filepath.Join(wtParent, "wt")
 	wtAddArgs := []string{"worktree", "add"}
-	if prReviewGitSupportsRelativeWorktreePaths(ctx, root) {
+	if gitversion.SupportsRelativeWorktreePaths(ctx) {
 		wtAddArgs = append(wtAddArgs, "--relative-paths")
 	}
 	wtAddArgs = append(wtAddArgs, "--detach", wtDir, params.HeadSHA)
@@ -4308,39 +4309,4 @@ func prReviewRedactionLayer(s *dcredact.Scrubber) string {
 		return "dcredact"
 	}
 	return "builtin"
-}
-
-// prReviewGitSupportsRelativeWorktreePaths reports whether git is >= 2.48.0 so
-// `git worktree add --relative-paths` can be passed safely. Fails closed on error.
-func prReviewGitSupportsRelativeWorktreePaths(ctx context.Context, root string) bool {
-	out, err := scanGit(ctx, root, "--version")
-	if err != nil {
-		return false
-	}
-	line := strings.TrimSpace(string(out))
-	if idx := strings.IndexByte(line, '\n'); idx >= 0 {
-		line = strings.TrimSpace(line[:idx])
-	}
-	rest, ok := strings.CutPrefix(line, "git version ")
-	if !ok {
-		return false
-	}
-	fields := strings.FieldsFunc(rest, func(r rune) bool {
-		return r < '0' || r > '9'
-	})
-	if len(fields) == 0 {
-		return false
-	}
-	major, err := strconv.Atoi(fields[0])
-	if err != nil {
-		return false
-	}
-	minor := 0
-	if len(fields) >= 2 {
-		minor, err = strconv.Atoi(fields[1])
-		if err != nil {
-			return false
-		}
-	}
-	return major > 2 || (major == 2 && minor >= 48)
 }
