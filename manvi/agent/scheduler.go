@@ -497,6 +497,9 @@ func (l *Loop) dispatchWave(ctx context.Context, out *Outcome, tally *stepTally,
 		}
 		switch entry.task.state {
 		case schedTaskCompleted:
+			if entry.task.result.SchemaError {
+				tally.schemaErrors++
+			}
 			l.account(out, tally, call.Name, call.Arguments, entry.task.result)
 		case schedTaskAbandoned:
 			if l.progress.isMutating(call.Name) {
