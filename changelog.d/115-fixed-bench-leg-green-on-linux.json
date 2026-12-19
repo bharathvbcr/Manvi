@@ -1,0 +1,7 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "The benchmark harness's checker and worker now start without site processing (python -I -S -B), so a distribution's site-packages .pth files can no longer preload importlib into the import-ban worker on Ubuntu; the batching study's answer keys follow the current tool surface; and the double-blind supplement builder classifies every committed file under bench/, anonymises the shipped harness through counted rewrites, and carries the protocol contract the harness reads."
+}

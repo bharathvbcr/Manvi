@@ -19,10 +19,9 @@ TASKS = {t["id"]: t for t in SPEC["tasks"]}
 # trails' answers are read from the fixtures, so they cannot drift from them.
 GOLD = {
     "batchToolKey": "harness.batch_tool", "batchToolWithheld": "batchToolOff",
-    "WithholdBatch": "devcouncil/tools.go", "ScriptToolName": "devcouncil_script",
-    "scriptMaxSteps": "1_000_000", "serialLookupsKey": "harness.serial_lookups",
-    "serialLookupMode": "agent.SerialLookupsRefuse", "SerialLookups": "deps.serialLookups",
-    "serialLookupRefuse": "5", "refuseSerialLookup": "refused, not run", "serialLookups": "int",
+    "WithholdBatch": "devcouncil/tools.go", "BatchToolName": "devcouncil_batch",
+    "MaxBatchCalls": "16", "SerialLookupObserved": "telemetry/serial_lookup", "SerialLookupData": "Consecutive",
+    "serialLookups": "int", "dispatchCalls": "singleLookup", "BatchOffered": "allows",
     "defaultTimeout": "20 * time.Second", "defaultMaxBytes": "2 << 20", "defaultMaxRedirects": "5",
     "maxPipedPromptBytes": "1 << 20", "DefaultMaxSessions": "50", "DefaultMaxBytes": "8 << 20",
     "maxLoadBytes": "8 * DefaultMaxBytes", "CalibrationMin": "0.4", "CalibrationMax": "2.5",
