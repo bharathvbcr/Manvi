@@ -79,6 +79,7 @@ manvi serve --listen /absolute/private-dir/serve.sock [--idle-exit 5m] [--workbe
     "allow_same_dir": false,
     "budget_authority_enforced": false,
     "command_allowlist_default": "demote",
+    "contract_digest": "2b8270e10fb58e9895461a89a1d10954365e2e8199406e1af7dd25518b298f09",
     "governance": {
       "active_grant_count": 0,
       "degraded_checks": [],
@@ -219,6 +220,7 @@ manvi serve --listen /absolute/private-dir/serve.sock [--idle-exit 5m] [--workbe
 | `budget_authority_enforced` | `boolean` | no | — |
 | `budget_rpc` | `boolean` | no | omitempty |
 | `command_allowlist_default` | `string` | no | omitempty |
+| `contract_digest` | `string` | no | omitempty |
 | `governance` | `object` | no | omitempty; nullable |
 | `hard_rules` | `boolean` | no | omitempty; nullable |
 | `hard_rules_origin` | `string` | no | omitempty |

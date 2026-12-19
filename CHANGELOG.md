@@ -97,6 +97,8 @@ under **Unreleased** in the same commit as the code.
   - Migration: Hosts that vendor contracts/serve.ops.schema.json (Waylode): re-vendor it and its CHECKSUMS line. Read `review_record.verdict` when present; do not refuse a review record that lacks it.
 - [waylode, serve] The serve contract gains an optional `PRReviewResult.pr_gate.blast.completeness_envelope` object (`required: false`, nullable). It comes from DevCouncil's DevMap blast result, which carries a shared completeness envelope (`complete`, `stale`, `truncated`, `walk_incomplete`, `degraded_reasons`, `unattributed`, `schema_version`) since the DevCouncil pin moved to a123c9ee. Additive only; protocol stays 1.
   - Migration: Hosts that vendor contracts/serve.ops.schema.json (Waylode): re-vendor it and its CHECKSUMS line. Read `pr_gate.blast.completeness_envelope` when present, treat `complete: false` or a non-empty `degraded_reasons` as a partial blast radius, and do not refuse a blast result that lacks the envelope.
+- [waylode, serve] The serve contract gains an optional `HelloResult.contract_digest` string (`required: false`) carrying the lowercase hex SHA-256 of `contracts/serve.ops.schema.json` embedded at build time, and the DevCouncil pin moves to 7a38ae6409e9 (syncing `contracts/devmap.mcp.schema.json`). Additive only; protocol stays 1.
+  - Migration: Hosts that vendor contracts/serve.ops.schema.json (Waylode): re-vendor it, embed its SHA-256 at build time, fail closed when a sidecar advertises a mismatched `HelloResult.contract_digest`, and warn gracefully when an older manvi omits `contract_digest`.
 
 ### Added
 
