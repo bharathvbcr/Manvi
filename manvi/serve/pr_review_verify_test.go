@@ -76,7 +76,7 @@ func TestPRReviewVerificationAffectedTestsAndRequiredChecks(t *testing.T) {
 			t.Fatal("affected tests ran when run_affected_tests was omitted")
 		}
 		// Omitted optional coverage must not degrade a clean verdict.
-		verdict := prVerdict(prgate.Report{Outcome: prgate.OutcomeSuccess}, 2, 2, nil, 0, nil, 0, "", 0, v.Checks)
+		verdict := prVerdict(prgate.Report{Outcome: prgate.OutcomeSuccess}, 2, 2, nil, 0, nil, 0, "", 0, v.Checks, nil, nil)
 		if verdict.Recommendation != PRVerdictNoConcerns {
 			t.Fatalf("omitted optional coverage degraded verdict: %+v (checks=%+v)", verdict, v.Checks)
 		}
@@ -124,7 +124,7 @@ func TestPRReviewVerificationAffectedTestsAndRequiredChecks(t *testing.T) {
 		if len(ranCmds) != 2 {
 			t.Fatalf("expected 2 commands (go test + vet), ran %v", ranCmds)
 		}
-		verdict := prVerdict(prgate.Report{Outcome: prgate.OutcomeSuccess}, 2, 2, nil, 0, nil, 0, "", 0, v.Checks)
+		verdict := prVerdict(prgate.Report{Outcome: prgate.OutcomeSuccess}, 2, 2, nil, 0, nil, 0, "", 0, v.Checks, nil, nil)
 		if verdict.Recommendation != PRVerdictNoConcerns {
 			t.Fatalf("verdict = %+v, want no_concerns_found", verdict)
 		}
@@ -146,7 +146,7 @@ func TestPRReviewVerificationAffectedTestsAndRequiredChecks(t *testing.T) {
 		if failed == 0 {
 			t.Fatalf("verification = %+v, want failed > 0", v)
 		}
-		verdict := prVerdict(prgate.Report{Outcome: prgate.OutcomeSuccess}, 2, 2, nil, 0, nil, 0, "", 0, v.Checks)
+		verdict := prVerdict(prgate.Report{Outcome: prgate.OutcomeSuccess}, 2, 2, nil, 0, nil, 0, "", 0, v.Checks, nil, nil)
 		if verdict.Recommendation != PRVerdictChangesRequired {
 			t.Fatalf("verdict = %+v, want changes_required", verdict)
 		}
@@ -175,7 +175,7 @@ func TestPRReviewVerificationAffectedTestsAndRequiredChecks(t *testing.T) {
 		if notRun == 0 {
 			t.Fatalf("verification = %+v, want not_run > 0", v)
 		}
-		verdict := prVerdict(prgate.Report{Outcome: prgate.OutcomeSuccess}, 2, 2, nil, 0, nil, 0, "", 0, v.Checks)
+		verdict := prVerdict(prgate.Report{Outcome: prgate.OutcomeSuccess}, 2, 2, nil, 0, nil, 0, "", 0, v.Checks, nil, nil)
 		if verdict.Recommendation != PRVerdictNeedsReview {
 			t.Fatalf("verdict = %+v, want needs_review", verdict)
 		}
@@ -451,7 +451,7 @@ func TestRunAffectedTestsInDirAllFiveLanguagesStatuses(t *testing.T) {
 		if !sawJestNoCache || !sawPytestNoCache || !sawSwiftScratch {
 			t.Fatalf("missing read-only flags in commands: jest=%t pytest=%t swift=%t cmds=%v", sawJestNoCache, sawPytestNoCache, sawSwiftScratch, ran)
 		}
-		verdict := prVerdict(prgate.Report{Outcome: prgate.OutcomeSuccess}, 2, 2, nil, 0, nil, 0, "", 0, checks)
+		verdict := prVerdict(prgate.Report{Outcome: prgate.OutcomeSuccess}, 2, 2, nil, 0, nil, 0, "", 0, checks, nil, nil)
 		if verdict.Recommendation != PRVerdictNoConcerns {
 			t.Fatalf("verdict = %+v, want no_concerns_found", verdict)
 		}
@@ -478,11 +478,59 @@ func TestRunAffectedTestsInDirAllFiveLanguagesStatuses(t *testing.T) {
 		if len(checks) != 1 || checks[0].Status != PRCheckNotRun || checks[0].Name != "affected_tests:swift:ios" {
 			t.Fatalf("checks = %+v, want 1 not_run check named affected_tests:swift:ios", checks)
 		}
-		verdict := prVerdict(prgate.Report{Outcome: prgate.OutcomeSuccess}, 2, 2, nil, 0, nil, 0, "", 0, checks)
+		verdict := prVerdict(prgate.Report{Outcome: prgate.OutcomeSuccess}, 2, 2, nil, 0, nil, 0, "", 0, checks, nil, nil)
 		if verdict.Recommendation != PRVerdictNeedsReview {
 			t.Fatalf("verdict = %+v, want needs_review", verdict)
 		}
 	})
+}
+
+func TestPRReviewAffectedTestsMissingBinaryFailsClosedToNeedsReview(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeVerifyFixture(t, root, "py/pyproject.toml", "[project]\nname = \"py\"\n")
+	writeVerifyFixture(t, root, "py/tests/test_ok.py", "def test_ok(): pass\n")
+	writeVerifyFixture(t, root, "ios/Package.swift", "// swift-tools-version: 5.9\nimport PackageDescription\nlet package = Package(name: \"App\", targets: [.testTarget(name: \"AppTests\")])\n")
+	writeVerifyFixture(t, root, "ios/Tests/AppTests/AppTests.swift", "final class AppTests {}\n")
+
+	// Empty PATH ensures pytest and swift cannot be resolved externally.
+	t.Setenv("PATH", t.TempDir())
+
+	runFlag := true
+	mod := &PRReviewModule{
+		Deps: PRReviewDeps{
+			AllowVerificationExec: true,
+		},
+	}
+	blast := &mapclient.Blast{
+		Tests: []mapclient.BlastTest{
+			{Path: "py/tests/test_ok.py", Distance: 1},
+			{Path: "ios/Tests/AppTests/AppTests.swift", Distance: 1},
+		},
+	}
+	v := mod.runPRVerificationChecks(context.Background(), root, PRReviewCoverage{Measured: true, Status: PRCheckPassed}, blast, nil, PRReviewParams{
+		RunAffectedTests: &runFlag,
+		CoveragePath:     "cover.out",
+	}, PRCheckPassed, "")
+
+	var pyNotRun, swiftNotRun bool
+	for _, c := range v.Checks {
+		if c.Name == "affected_tests:python:py" && c.Status == PRCheckNotRun && strings.Contains(c.Reason, "pytest") {
+			pyNotRun = true
+		}
+		if c.Name == "affected_tests:swift:ios" && c.Status == PRCheckNotRun && strings.Contains(c.Reason, "swift") {
+			swiftNotRun = true
+		}
+	}
+	if !pyNotRun || !swiftNotRun {
+		t.Fatalf("expected missing pytest and swift binaries to emit PRCheckNotRun with binary reason, got checks=%+v", v.Checks)
+	}
+	verdict := prVerdict(prgate.Report{Outcome: prgate.OutcomeSuccess}, 2, 2, nil, 0, nil, 0, "", 0, v.Checks, nil, nil)
+	if verdict.Recommendation != PRVerdictNeedsReview {
+		t.Fatalf("verdict = %+v, want needs_review when toolchain binaries are missing", verdict)
+	}
 }
 
 func TestPRVerifyAllowlistedEnvIncludesNonSecretToolchainVarsAndBytecodeGuard(t *testing.T) {
@@ -595,7 +643,7 @@ func TestAffectedTestsZeroPathsEmitsExplicitNotRunWithDistinctReasons(t *testing
 			}
 			reasons[tc.name] = found.Reason
 
-			verdict := prVerdict(prgate.Report{Outcome: prgate.OutcomeSuccess}, 2, 2, nil, 0, nil, 0, "", 0, v.Checks)
+			verdict := prVerdict(prgate.Report{Outcome: prgate.OutcomeSuccess}, 2, 2, nil, 0, nil, 0, "", 0, v.Checks, nil, nil)
 			if verdict.Recommendation != PRVerdictNeedsReview {
 				t.Fatalf("verdict = %+v, want %q", verdict, PRVerdictNeedsReview)
 			}

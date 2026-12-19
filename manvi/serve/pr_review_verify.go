@@ -14,6 +14,7 @@ import (
 
 	mapclient "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/testplan"
+	dcredact "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
 	"github.com/bharathvbcr/Manvi/manvi/internal/execfile"
@@ -576,6 +577,15 @@ func verifyCmdResultToCheck(name, kind string, targets []string, res PRVerifyCmd
 		chk.Reason = fmt.Sprintf("exited with status %d", res.ExitCode)
 	}
 	return chk
+}
+
+// scrubPRVerification scrubs verification check outputs (including
+// OutputExcerpt) fail-closed through the shared dc/redact structured scrubber.
+func scrubPRVerification(ctx context.Context, v *PRReviewVerification, scrubber *dcredact.Scrubber) error {
+	if v == nil || len(v.Checks) == 0 {
+		return nil
+	}
+	return scrubber.ScrubStructured(ctx, v, dcredact.StructuredOptions{})
 }
 
 // writePRVerificationSection renders coverage, affected tests, and required

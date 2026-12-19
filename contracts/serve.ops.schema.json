@@ -5832,6 +5832,30 @@
                 }
               }
             },
+            "checks": {
+              "type": "array",
+              "required": false,
+              "nullable": true,
+              "items": {
+                "type": "object",
+                "required": false,
+                "fields": {
+                  "name": {
+                    "type": "string",
+                    "required": true
+                  },
+                  "reason": {
+                    "type": "string",
+                    "required": false,
+                    "omitempty": true
+                  },
+                  "status": {
+                    "type": "string",
+                    "required": true
+                  }
+                }
+              }
+            },
             "coverage": {
               "type": "object",
               "required": true,

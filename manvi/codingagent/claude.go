@@ -221,10 +221,14 @@ func startClaude(ctx context.Context, options Options, argv func(mode, session s
 	// Before anything is run, the probe included: a wrapper that starts the CLI
 	// as a child would otherwise fail the process-identity check only after the
 	// run began, without saying why. A script the kernel runs in place (an
-	// npm install's node launcher) keeps its pid and is accepted.
-	if err := requireLaunchableClaude(program); err != nil {
+	// npm install's node launcher) or a verified version-manager shim resolved
+	// to its underlying executable keeps its pid and is accepted.
+	resolvedProgram, err := resolveLaunchableClaude(program)
+	if err != nil {
 		return nil, beforeStart(err)
 	}
+	program = resolvedProgram
+	options.Program = program
 	cwd, err := filepath.EvalSymlinks(options.Cwd)
 	if err != nil {
 		return nil, beforeStart(fmt.Errorf("resolve managed checkout: %w", err))

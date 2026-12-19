@@ -36,7 +36,7 @@ func TestClauseInvokesRemotePRMutationGhAPI(t *testing.T) {
 		{"gh api -X GET repos/o/r/pulls/3 -f state=closed", false},
 		{"gh api repos/o/r/pulls/3/comments -f body=hi", false},
 		{"gh api graphql -f query='mutation { updatePullRequest(input: {state: CLOSED}) { clientMutationId } }'", true},
-		{"gh api graphql -f query='mutation { updatePullRequest(input: {title: \"x\"}) { clientMutationId } }'", false},
+		{"gh api graphql -f query='mutation { updatePullRequest(input: {title: \"x\"}) { clientMutationId } }'", true},
 		{"gh api graphql -f query='query { viewer { login } }'", false},
 		{"gh api graphql --input=body.json", true},
 		{"gh api", false},
