@@ -125,13 +125,11 @@ func (c *schemaCache) getOrCompile(serverName, toolName string, trimmed []byte) 
 
 // ValidateToolArguments checks decoded MCP tool call arguments against a JSON
 // Schema using the shared jsonschema/v6 engine and multi-error formatter.
-// Benign schema-guided normalization (stripping optional null properties and
-// coercing unambiguous stringified scalars) is applied to args in place before
-// strict validation. Schemas that cannot be compiled (such as remote $ref URIs
-// or malformed third-party schemas) degrade safely and return nil so the call
-// can proceed to policy gating and the MCP server.
+// Schemas that cannot be compiled (such as remote $ref URIs or malformed
+// third-party schemas) degrade safely and return nil so the call can proceed
+// to policy gating and the MCP server.
 func ValidateToolArguments(schemaRaw json.RawMessage, args map[string]any) error {
-	_, err := validateToolArgumentsWithCache(defaultSchemaCache, "", "", schemaRaw, args, false)
+	_, _, err := validateToolArgumentsWithCache(defaultSchemaCache, "", "", schemaRaw, args, false)
 	return err
 }
 
@@ -141,10 +139,9 @@ func ValidateToolArguments(schemaRaw json.RawMessage, args map[string]any) error
 //
 //	invalid arguments for <server>/<tool>: <reasons>. No action was taken.
 //
-// Benign schema-guided normalization is applied to args in place before strict
-// validation. Schemas that cannot be compiled degrade safely and return nil.
+// Schemas that cannot be compiled degrade safely and return nil.
 func ValidateToolArgumentsFor(serverName, toolName string, schemaRaw json.RawMessage, args map[string]any) error {
-	_, err := validateToolArgumentsWithCache(defaultSchemaCache, serverName, toolName, schemaRaw, args, true)
+	_, _, err := validateToolArgumentsWithCache(defaultSchemaCache, serverName, toolName, schemaRaw, args, true)
 	return err
 }
 
@@ -152,6 +149,15 @@ func ValidateToolArgumentsFor(serverName, toolName string, schemaRaw json.RawMes
 // additionally returns a non-empty diagnostic warning when the tool's schema
 // could not be compiled and local validation had to be skipped.
 func ValidateToolArgumentsForWithWarning(serverName, toolName string, schemaRaw json.RawMessage, args map[string]any) (warning string, err error) {
+	_, warning, err = validateToolArgumentsWithCache(defaultSchemaCache, serverName, toolName, schemaRaw, args, true)
+	return warning, err
+}
+
+// NormalizeAndValidateToolArgumentsForWithWarning normalizes decoded MCP tool
+// arguments against the cached compiled JSON Schema before validating them,
+// returning the normalized argument map to forward to the MCP server along with
+// any compile-degradation warning or validation error.
+func NormalizeAndValidateToolArgumentsForWithWarning(serverName, toolName string, schemaRaw json.RawMessage, args map[string]any) (normalized map[string]any, warning string, err error) {
 	return validateToolArgumentsWithCache(defaultSchemaCache, serverName, toolName, schemaRaw, args, true)
 }
 
@@ -161,10 +167,10 @@ func validateToolArgumentsWithCache(
 	schemaRaw json.RawMessage,
 	args map[string]any,
 	includeHeader bool,
-) (string, error) {
+) (map[string]any, string, error) {
 	trimmed := bytes.TrimSpace(schemaRaw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || bytes.Equal(trimmed, []byte("true")) {
-		return "", nil
+		return args, "", nil
 	}
 
 	target := toolName
@@ -182,23 +188,27 @@ func validateToolArgumentsWithCache(
 		}
 		warning := fmt.Sprintf("warning: inputSchema for MCP tool %s could not be compiled (%s); local argument validation was skipped",
 			target, hygiene.EscapeLine(reason))
-		return warning, nil
+		return args, warning, nil
 	}
 
 	if args == nil {
 		if includeHeader {
-			return "", fmt.Errorf("invalid arguments for %s: arguments must be a JSON object. No action was taken.", target)
+			return nil, "", fmt.Errorf("invalid arguments for %s: arguments must be a JSON object. No action was taken.", target)
 		}
-		return "", errors.New("arguments must be a JSON object")
+		return nil, "", errors.New("arguments must be a JSON object")
 	}
 
-	entry.compiled.Normalize(args)
+	normVal, _ := entry.compiled.Normalize(args)
+	normArgs, ok := normVal.(map[string]any)
+	if !ok || normArgs == nil {
+		normArgs = args
+	}
 
-	if err := entry.compiled.Validate(args); err != nil {
+	if err := entry.compiled.Validate(normArgs); err != nil {
 		if includeHeader {
-			return "", errors.New(schemaval.FormatValidationError(target, entry.compiled, err))
+			return nil, "", errors.New(schemaval.FormatValidationError(target, entry.compiled, err))
 		}
-		return "", errors.New(schemaval.FormatValidationReasons(entry.compiled, err))
+		return nil, "", errors.New(schemaval.FormatValidationReasons(entry.compiled, err))
 	}
-	return "", nil
+	return normArgs, "", nil
 }

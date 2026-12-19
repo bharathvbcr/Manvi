@@ -84,7 +84,7 @@ describe("pack-contracts-package", () => {
 
       const sums = writeChecksums(distDir, tag);
       const sumLines = sums.trim().split("\n");
-      assert.equal(sumLines.length, 32);
+      assert.equal(sumLines.length, 36);
       assert.ok(sumLines.includes(`${packed.tarballSha256}  ${packed.tarballName}`));
       assert.ok(sumLines.includes(`${packed.schemaSha256}  serve.ops.schema.json`));
 
@@ -146,7 +146,7 @@ describe("pack-contracts-package", () => {
       const provenance = JSON.parse(readFileSync(path.join(distDir, "PROVENANCE.json"), "utf8"));
       assert.equal(provenance.sha256[packed.tarballName], packed.tarballSha256);
       assert.equal(provenance.sha256["serve.ops.schema.json"], packed.schemaSha256);
-      assert.equal(Object.keys(provenance.sha256).length, 32);
+      assert.equal(Object.keys(provenance.sha256).length, 36);
 
       const notes = readFileSync(path.join(distDir, "RELEASE_NOTES.md"), "utf8");
       assert.match(notes, /SHA256SUMS.*binaries, SBOMs, and contract assets/);

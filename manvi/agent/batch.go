@@ -203,12 +203,12 @@ func (l *Loop) prepareBatch(ctx context.Context, out *Outcome, tally *stepTally,
 	}
 	if err := decodeStrictArgs(call.Arguments, &args); err != nil {
 		res := tools.Errorf("bad arguments to %s: %v", tools.BatchToolName, err)
-		res.SchemaValidationError = true
+		res.SchemaError = true
 		return &preparedBatch{badArgs: &res}
 	}
 	if len(args.Calls) == 0 || len(args.Calls) > tools.MaxBatchCalls {
 		res := tools.Errorf("%s takes 1..%d calls, got %d", tools.BatchToolName, tools.MaxBatchCalls, len(args.Calls))
-		res.SchemaValidationError = true
+		res.SchemaError = true
 		return &preparedBatch{badArgs: &res}
 	}
 
@@ -276,7 +276,7 @@ func assembleBatchResult(ctx context.Context, prep *preparedBatch) tools.Result 
 			continue
 		}
 		if slot.result.IsError {
-			if slot.result.SchemaValidationError {
+			if slot.result.SchemaError {
 				schemaErrors++
 			} else {
 				otherErrors++
@@ -297,9 +297,9 @@ func assembleBatchResult(ctx context.Context, prep *preparedBatch) tools.Result 
 		}
 	}
 	res := tools.Result{
-		Text:                  text.String(),
-		IsError:               succeeded == 0,
-		SchemaValidationError: succeeded == 0 && schemaErrors > 0 && otherErrors == 0,
+		Text:        text.String(),
+		IsError:     succeeded == 0,
+		SchemaError: succeeded == 0 && schemaErrors > 0 && otherErrors == 0,
 	}
 	if len(shown) > 0 {
 		res.OnShown = func() {
@@ -356,7 +356,7 @@ func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, cal
 		l.newStepScheduler().execute(ctx, tasks)
 		for i, t := range slotTasks {
 			if t != nil {
-				prep.slots[i].ran = t.ran
+				prep.slots[i].ran = t.state == schedTaskCompleted
 				prep.slots[i].result = t.result
 			}
 		}

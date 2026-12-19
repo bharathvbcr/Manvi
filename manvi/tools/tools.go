@@ -196,6 +196,13 @@ type Result struct {
 	// tells an operator a gate contained something when nothing was contained.
 	// Only the gate knows, so only the gate sets this.
 	Blocked bool
+	// SchemaError reports that the call failed JSON argument decoding or schema
+	// validation before reaching the tool handler (or inner MCP tool schema
+	// validation). Always paired with IsError=true, Blocked=false, and Rule="".
+	// The agent loop feeds these rejections into malformedCtrl so repeated
+	// unrecoverable schema failures trigger effort escalation, tool narrowing,
+	// or exhaustion recovery.
+	SchemaError bool
 	// Denials carries structured refusal records for tools that evaluate
 	// multiple gated targets in one call (such as an all-servers MCP survey).
 	// When non-empty, Loop.recordPolicy records one session.PolicyDenied event
@@ -211,12 +218,6 @@ type Result struct {
 	// counts the calls whose handlers ran (the agent loop's batch) reads it
 	// instead of matching the refusal text.
 	CancelledBeforeRun bool
-	// SchemaValidationError reports that the call was rejected during argument
-	// decoding or JSON Schema validation (native, batch, or MCP) before the
-	// tool's handler executed. Ordinary runtime tool errors (missing files,
-	// non-zero command exits, policy refusals) leave this false so the agent
-	// loop only feeds genuine schema rejections into malformed-call recovery.
-	SchemaValidationError bool
 	// OnShown is a side effect the handler defers until the answer has reached
 	// the model whole. A handler running under a View (a batch that keeps only
 	// part of every answer) cannot know whether its answer survives the cut, so
@@ -2012,32 +2013,26 @@ func (r *Registry) postExecute(ctx context.Context, call Call, in Result) (out R
 	return post.Result, nil, nil
 }
 
-// ValidateCall validates raw JSON arguments against the named tool's compiled
-// InputSchema. Returns nil when valid (or when the tool is not registered or
-// has no compiled schema). Leaves Result.Blocked false and Result.Rule empty.
-func (r *Registry) ValidateCall(name string, raw json.RawMessage) *Result {
+// NormalizeAndValidateCall normalizes and validates raw JSON arguments against
+// the named tool's compiled InputSchema. Returns (normalizedArgs, nil) when
+// valid (or when the tool is not registered or has no compiled schema). On
+// failure, leaves Result.Blocked false and Result.Rule empty.
+func (r *Registry) NormalizeAndValidateCall(name string, raw json.RawMessage) (json.RawMessage, *Result) {
 	r.mu.RLock()
 	tool, ok := r.tools[name]
 	r.mu.RUnlock()
 	if !ok {
-		return nil
-	}
-	_, invalid := validateToolArgs(context.Background(), tool, Call{Name: name, Arguments: raw})
-	return invalid
-}
-
-// NormalizeArgs applies benign schema-guided normalization (stripping optional
-// null properties and coercing unambiguous stringified scalars) to raw using
-// the registered tool's compiled schema. When the tool has no compiled schema
-// or no changes are needed, raw is returned unchanged.
-func (r *Registry) NormalizeArgs(name string, raw json.RawMessage) (json.RawMessage, error) {
-	r.mu.RLock()
-	tool, ok := r.tools[name]
-	r.mu.RUnlock()
-	if !ok || tool.compiled == nil {
 		return raw, nil
 	}
-	return normalizeToolArgs(tool.compiled, raw)
+	return validateToolArgs(context.Background(), tool, Call{Name: name, Arguments: raw})
+}
+
+// ValidateCall validates raw JSON arguments against the named tool's compiled
+// InputSchema. Returns nil when valid (or when the tool is not registered or
+// has no compiled schema). Leaves Result.Blocked false and Result.Rule empty.
+func (r *Registry) ValidateCall(name string, raw json.RawMessage) *Result {
+	_, invalid := r.NormalizeAndValidateCall(name, raw)
+	return invalid
 }
 
 // dispatch runs the handler for call and sets invoked just before it does.
@@ -2069,11 +2064,11 @@ func (r *Registry) dispatch(ctx context.Context, call Call, override Handler, in
 	// envelope and each item individually so one malformed item is refused
 	// without aborting valid sibling lookups.
 	if !(call.Name == BatchToolName && override != nil) {
-		normalizedArgs, invalid := validateToolArgs(ctx, tool, call)
+		normArgs, invalid := validateToolArgs(ctx, tool, call)
 		if invalid != nil {
 			return *invalid
 		}
-		call.Arguments = normalizedArgs
+		call.Arguments = normArgs
 	}
 	fn := tool.Handler
 	if override != nil {

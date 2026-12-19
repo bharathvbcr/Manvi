@@ -538,7 +538,7 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		"post_turn_max_bounces": effectiveMaxBounces,
 	}
 	strictToolDecoding := appliedStrictToolDecoding(cfg, providerName, resolvedLocal.Runtime)
-	protocol := buildProtocol(ctx, cfg, reg, providerName, maxSteps, allowUncontained, strictToolDecoding, extProv, resolvedLocal)
+	protocol := buildProtocol(ctx, cfg, reg, providerName, maxSteps, allowUncontained, strictToolDecoding, extProv, resolvedLocal, taskNames)
 	protocol["schedule_mode"] = scheduleMode
 	protocol["schedule_seed"] = cfg.ScheduleSeed
 	protocol["end_of_turn_check"] = gateActive
@@ -989,33 +989,34 @@ func runOneEpisodeWithDriver(
 	}
 
 	row := EpisodeRow{
-		Task:                task.Meta.Name,
-		Rep:                 rep,
-		Harness:             driver.Name(),
-		Seed:                epSeed,
-		Passed:              passed,
-		Finished:            driverOut.Finished,
-		ExitCode:            driverOut.ExitCode,
-		StopReason:          driverOut.StopReason,
-		Steps:               driverOut.Steps,
-		StepsMissing:        driverOut.StepsMissing,
-		ToolCalls:           driverOut.ToolCalls,
-		ToolCallsMissing:    driverOut.ToolCallsMissing,
-		WallS:               driverOut.WallS,
-		PromptTokens:        driverOut.PromptTokens,
-		PromptTokensMissing: driverOut.PromptTokensMissing,
-		OutputTokens:        driverOut.OutputTokens,
-		OutputTokensMissing: driverOut.OutputTokensMissing,
-		CostUSD:             driverOut.CostUSD,
-		CostUSDMissing:      driverOut.CostUSDMissing,
-		ToolErrors:          driverOut.ToolErrors,
-		ToolErrorsMissing:   driverOut.ToolErrorsMissing,
-		ToolCallTelemetry:   driverOut.Manvi.ToolCalls,
-		DevMapMode:          devmapCfg.Mode,
-		DevMapInvocations:   driverOut.DevMapInvocations,
-		StarvedServing:      driverOut.StarvedServing,
-		Errors:              errSamples,
-		Manvi:               driverOut.Manvi,
+		Task:                     task.Meta.Name,
+		Rep:                      rep,
+		Harness:                  driver.Name(),
+		Seed:                     epSeed,
+		Passed:                   passed,
+		Finished:                 driverOut.Finished,
+		ExitCode:                 driverOut.ExitCode,
+		StopReason:               driverOut.StopReason,
+		Steps:                    driverOut.Steps,
+		StepsMissing:             driverOut.StepsMissing,
+		ToolCalls:                driverOut.ToolCalls,
+		ToolCallsMissing:         driverOut.ToolCallsMissing,
+		WallS:                    driverOut.WallS,
+		PromptTokens:             driverOut.PromptTokens,
+		PromptTokensMissing:      driverOut.PromptTokensMissing,
+		OutputTokens:             driverOut.OutputTokens,
+		OutputTokensMissing:      driverOut.OutputTokensMissing,
+		CostUSD:                  driverOut.CostUSD,
+		CostUSDMissing:           driverOut.CostUSDMissing,
+		ToolErrors:               driverOut.ToolErrors,
+		ToolErrorsMissing:        driverOut.ToolErrorsMissing,
+		ToolCallTelemetry:        driverOut.Manvi.ToolCalls,
+		ToolCallTelemetryMissing: driverOut.ToolCallTelemetryMissing,
+		DevMapMode:               devmapCfg.Mode,
+		DevMapInvocations:        driverOut.DevMapInvocations,
+		StarvedServing:           driverOut.StarvedServing,
+		Errors:                   errSamples,
+		Manvi:                    driverOut.Manvi,
 	}
 
 	return EpisodePayload{

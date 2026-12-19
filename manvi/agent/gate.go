@@ -187,12 +187,11 @@ func (l *Loop) normalizeAndValidateInnerArgs(name string, args jsontext.Value) (
 		args = v
 	}
 	if l.tools != nil {
-		if normalized, err := l.tools.NormalizeArgs(name, []byte(args)); err == nil {
-			args = jsontext.Value(normalized)
-		}
-		if res := l.tools.ValidateCall(name, []byte(args)); res != nil {
+		normalized, res := l.tools.NormalizeAndValidateCall(name, []byte(args))
+		if res != nil {
 			return args, res.Text
 		}
+		args = jsontext.Value(normalized)
 	}
 	return args, ""
 }

@@ -5,10 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"encoding/json/jsontext"
-	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/harness"
@@ -232,10 +233,179 @@ func (h *HarnessResolver) resolveSpec(ctx context.Context, provider, root string
 	return spec, nil
 }
 
+// decodeHarnessResolveParams strictly decodes HarnessResolveParams and its
+// nested HarnessSpecRef in two stages. Duplicate keys, case-folded keys, and
+// unknown fields at either object level are rejected with E_BAD_REQUEST, while
+// spec.inline is captured as raw bytes so harness.DecodeSpec can report inline
+// spec defects (including duplicate keys inside the spec document) with
+// E_HARNESS_REFUSED.
+func decodeHarnessResolveParams(raw json.RawMessage) (HarnessResolveParams, *Error) {
+	if !utf8.Valid(raw) {
+		return HarnessResolveParams{}, badRequest("%s params: request params contain invalid UTF-8", OpHarnessResolve)
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return HarnessResolveParams{}, badRequest("%s params: request params must be a JSON object", OpHarnessResolve)
+	}
+	dec := jsontext.NewDecoder(bytes.NewReader(trimmed), jsontext.AllowDuplicateNames(true))
+	tok, err := dec.ReadToken()
+	if err != nil {
+		return HarnessResolveParams{}, badRequest("%s params: %v", OpHarnessResolve, err)
+	}
+	if tok.Kind() != '{' {
+		return HarnessResolveParams{}, badRequest("%s params: request params must be a JSON object", OpHarnessResolve)
+	}
+
+	const (
+		seenSessionID uint8 = 1 << iota
+		seenProvider
+		seenRoot
+		seenSpec
+	)
+	var seenTop uint8
+	var p HarnessResolveParams
+
+	for dec.PeekKind() != '}' {
+		keyTok, err := dec.ReadToken()
+		if err != nil {
+			return HarnessResolveParams{}, badRequest("%s params: %v", OpHarnessResolve, err)
+		}
+		if keyTok.Kind() != '"' {
+			return HarnessResolveParams{}, badRequest("%s params: expected object key, got %s", OpHarnessResolve, keyTok.Kind())
+		}
+		key := keyTok.String()
+
+		switch key {
+		case "session_id":
+			if seenTop&seenSessionID != 0 {
+				return HarnessResolveParams{}, badRequest("%s params: duplicate field %q", OpHarnessResolve, key)
+			}
+			seenTop |= seenSessionID
+			v, err := readOptionalJSONString(dec)
+			if err != nil {
+				return HarnessResolveParams{}, badRequest("%s params: field %q: %v", OpHarnessResolve, key, err)
+			}
+			p.SessionID = v
+		case "provider":
+			if seenTop&seenProvider != 0 {
+				return HarnessResolveParams{}, badRequest("%s params: duplicate field %q", OpHarnessResolve, key)
+			}
+			seenTop |= seenProvider
+			v, err := readOptionalJSONString(dec)
+			if err != nil {
+				return HarnessResolveParams{}, badRequest("%s params: field %q: %v", OpHarnessResolve, key, err)
+			}
+			p.Provider = v
+		case "root":
+			if seenTop&seenRoot != 0 {
+				return HarnessResolveParams{}, badRequest("%s params: duplicate field %q", OpHarnessResolve, key)
+			}
+			seenTop |= seenRoot
+			v, err := readOptionalJSONString(dec)
+			if err != nil {
+				return HarnessResolveParams{}, badRequest("%s params: field %q: %v", OpHarnessResolve, key, err)
+			}
+			p.Root = v
+		case "spec":
+			if seenTop&seenSpec != 0 {
+				return HarnessResolveParams{}, badRequest("%s params: duplicate field %q", OpHarnessResolve, key)
+			}
+			seenTop |= seenSpec
+			if err := decodeHarnessSpecRef(dec, &p.Spec); err != nil {
+				return HarnessResolveParams{}, badRequest("%s params: %v", OpHarnessResolve, err)
+			}
+		default:
+			return HarnessResolveParams{}, badRequest("%s params: unknown field %q", OpHarnessResolve, key)
+		}
+	}
+
+	if _, err := dec.ReadToken(); err != nil {
+		return HarnessResolveParams{}, badRequest("%s params: %v", OpHarnessResolve, err)
+	}
+	if _, err := dec.ReadToken(); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return HarnessResolveParams{}, badRequest("%s params: trailing data after JSON object", OpHarnessResolve)
+		}
+		return HarnessResolveParams{}, badRequest("%s params: %v", OpHarnessResolve, err)
+	}
+	return p, nil
+}
+
+func decodeHarnessSpecRef(dec *jsontext.Decoder, out *HarnessSpecRef) error {
+	switch dec.PeekKind() {
+	case 'n':
+		_, err := dec.ReadToken()
+		return err
+	case '{':
+	default:
+		return fmt.Errorf("spec must be a JSON object, got %s", dec.PeekKind())
+	}
+
+	if _, err := dec.ReadToken(); err != nil {
+		return err
+	}
+
+	const (
+		seenKind uint8 = 1 << iota
+		seenName
+		seenInline
+	)
+	var seenSpec uint8
+
+	for dec.PeekKind() != '}' {
+		keyTok, err := dec.ReadToken()
+		if err != nil {
+			return err
+		}
+		if keyTok.Kind() != '"' {
+			return fmt.Errorf("spec: expected object key, got %s", keyTok.Kind())
+		}
+		key := keyTok.String()
+
+		switch key {
+		case "kind":
+			if seenSpec&seenKind != 0 {
+				return fmt.Errorf("spec: duplicate field %q", key)
+			}
+			seenSpec |= seenKind
+			v, err := readOptionalJSONString(dec)
+			if err != nil {
+				return fmt.Errorf("spec.%s: %w", key, err)
+			}
+			out.Kind = v
+		case "name":
+			if seenSpec&seenName != 0 {
+				return fmt.Errorf("spec: duplicate field %q", key)
+			}
+			seenSpec |= seenName
+			v, err := readOptionalJSONString(dec)
+			if err != nil {
+				return fmt.Errorf("spec.%s: %w", key, err)
+			}
+			out.Name = v
+		case "inline":
+			if seenSpec&seenInline != 0 {
+				return fmt.Errorf("spec: duplicate field %q", key)
+			}
+			seenSpec |= seenInline
+			val, err := dec.ReadValue()
+			if err != nil {
+				return fmt.Errorf("spec.%s: %w", key, err)
+			}
+			out.Inline = append(json.RawMessage(nil), val...)
+		default:
+			return fmt.Errorf("spec: unknown field %q", key)
+		}
+	}
+
+	_, err := dec.ReadToken()
+	return err
+}
+
 // resolve answers one harness.resolve.
 func (h *HarnessResolver) resolve(ctx context.Context, raw json.RawMessage) (any, *Error) {
-	var p HarnessResolveParams
-	if e := decodeParams(raw, OpHarnessResolve, &p, jsontext.AllowDuplicateNames(true), jsonv2.RejectUnknownMembers(true)); e != nil {
+	p, e := decodeHarnessResolveParams(raw)
+	if e != nil {
 		return nil, e
 	}
 	if strings.TrimSpace(p.SessionID) == "" {
@@ -328,5 +498,11 @@ func (m HarnessModule) Configure(r *Router) error {
 	if err := m.Resolver.check(); err != nil {
 		return err
 	}
-	return RegisterTypedRaw[HarnessResolveParams, HarnessResolveResult](r, OpHarnessResolve, m.Resolver.resolve, WithStrictUnknownFields())
+	return RegisterTypedRaw[HarnessResolveParams, HarnessResolveResult](
+		r,
+		OpHarnessResolve,
+		m.Resolver.resolve,
+		WithStrictUnknownFields(),
+		WithDeferInlineDuplicateCheck(),
+	)
 }

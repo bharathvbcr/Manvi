@@ -100,153 +100,188 @@ func TestFormatValidationErrorCapsAtSixReasons(t *testing.T) {
 	}
 }
 
-func TestNormalizeBenignOptionalNullAndStringifiedScalars(t *testing.T) {
+func TestCompiledSchemaNormalize(t *testing.T) {
 	cs, err := CompileInputSchema("norm_tool", json.RawMessage(`{
-		"type": "object",
-		"required": ["path"],
-		"additionalProperties": false,
-		"properties": {
-			"path": {"type": "string"},
-			"opt_str": {"type": "string"},
-			"nullable_str": {"type": ["string", "null"]},
-			"anyof_nullable_int": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
-			"limit": {"type": "integer", "minimum": 1, "maximum": 100},
-			"ratio": {"type": "number", "minimum": 0},
-			"verbose": {"type": "boolean"},
-			"counts": {"type": "array", "items": {"type": "integer"}},
+		"$defs": {
 			"nested": {
 				"type": "object",
-				"required": ["id"],
-				"additionalProperties": false,
 				"properties": {
-					"id": {"type": "integer"},
-					"flag": {"type": "boolean"},
+					"count": {"type": "integer"},
 					"note": {"type": "string"}
-				}
+				},
+				"additionalProperties": false
 			}
-		}
-	}`))
-	if err != nil {
-		t.Fatalf("CompileInputSchema: %v", err)
-	}
-
-	raw := json.RawMessage(`{
-		"path": "a.go",
-		"opt_str": null,
-		"nullable_str": null,
-		"anyof_nullable_int": "7",
-		"limit": "42",
-		"ratio": "1.5",
-		"verbose": "true",
-		"counts": ["1", "-2", "0"],
-		"nested": {"id": "9", "flag": "false", "note": null}
-	}`)
-	val, err := DecodeStrictArguments(raw)
-	if err != nil {
-		t.Fatalf("DecodeStrictArguments: %v", err)
-	}
-	norm, changed := cs.Normalize(val)
-	if !changed {
-		t.Fatal("expected Normalize to report changed=true")
-	}
-	if err := cs.Validate(norm); err != nil {
-		t.Fatalf("Validate after Normalize failed: %v", err)
-	}
-	obj := norm.(map[string]any)
-	if _, exists := obj["opt_str"]; exists {
-		t.Errorf("expected optional null opt_str to be stripped")
-	}
-	if v, exists := obj["nullable_str"]; !exists || v != nil {
-		t.Errorf("expected nullable_str to remain nil, got exists=%v val=%v", exists, v)
-	}
-	if obj["anyof_nullable_int"] != int64(7) {
-		t.Errorf("anyof_nullable_int = %T(%v), want int64(7)", obj["anyof_nullable_int"], obj["anyof_nullable_int"])
-	}
-	if obj["limit"] != int64(42) {
-		t.Errorf("limit = %T(%v), want int64(42)", obj["limit"], obj["limit"])
-	}
-	if obj["ratio"] != float64(1.5) {
-		t.Errorf("ratio = %T(%v), want float64(1.5)", obj["ratio"], obj["ratio"])
-	}
-	if obj["verbose"] != true {
-		t.Errorf("verbose = %T(%v), want true", obj["verbose"], obj["verbose"])
-	}
-	nested := obj["nested"].(map[string]any)
-	if _, exists := nested["note"]; exists {
-		t.Errorf("expected nested optional null note to be stripped")
-	}
-	if nested["id"] != int64(9) || nested["flag"] != false {
-		t.Errorf("unexpected nested normalized values: %#v", nested)
-	}
-}
-
-func TestNormalizeKeepsStrictRejectionsAndAmbiguousCombinators(t *testing.T) {
-	cs, err := CompileInputSchema("strict_tool", json.RawMessage(`{
+		},
 		"type": "object",
-		"required": ["path"],
+		"required": ["req_str"],
 		"additionalProperties": false,
 		"properties": {
-			"path": {"type": "string"},
-			"limit": {"type": "integer", "minimum": 1, "maximum": 10},
-			"ratio": {"type": "number"},
-			"verbose": {"type": "boolean"},
-			"mode": {"type": "integer", "enum": [1, 2]},
-			"ambig_anyof": {"anyOf": [{"type": "integer"}, {"type": "boolean"}]},
-			"ambig_oneof": {"oneOf": [{"type": "integer"}, {"type": "number"}]},
+			"req_str": {"type": "string"},
+			"opt_str": {"type": "string"},
+			"nullable_str": {"type": ["string", "null"]},
+			"anyof_null": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+			"int_val": {"type": "integer"},
+			"num_val": {"type": "number"},
+			"bool_val": {"type": "boolean"},
 			"str_or_int": {"type": ["string", "integer"]},
-			"negated": {"not": {"type": "boolean"}}
+			"oneof_scalar": {"oneOf": [{"type": "integer"}, {"type": "boolean"}]},
+			"nested": {"$ref": "#/$defs/nested"},
+			"items": {
+				"type": "array",
+				"items": {
+					"type": "object",
+					"properties": {
+						"n": {"type": "integer"},
+						"opt": {"type": "string"}
+					},
+					"additionalProperties": false
+				}
+			},
+			"nums": {
+				"type": "array",
+				"items": {"type": "integer"}
+			}
 		}
 	}`))
-	if err != nil {
-		t.Fatalf("CompileInputSchema: %v", err)
-	}
-
-	rejectCases := []struct {
-		name string
-		raw  string
-	}{
-		{"required null", `{"path":null}`},
-		{"fractional string for integer", `{"path":"a","limit":"1.5"}`},
-		{"leading zero integer", `{"path":"a","limit":"01"}`},
-		{"whitespace integer", `{"path":"a","limit":" 2 "}`},
-		{"non-numeric number", `{"path":"a","ratio":"abc"}`},
-		{"NaN number", `{"path":"a","ratio":"NaN"}`},
-		{"Inf number", `{"path":"a","ratio":"Inf"}`},
-		{"uppercase boolean", `{"path":"a","verbose":"TRUE"}`},
-		{"numeric boolean", `{"path":"a","verbose":"1"}`},
-		{"range violation after coercion", `{"path":"a","limit":"99"}`},
-		{"enum mismatch after coercion", `{"path":"a","mode":"3"}`},
-		{"unknown key", `{"path":"a","extra":1}`},
-		{"ambiguous anyOf not coerced", `{"path":"a","ambig_anyof":"42"}`},
-		{"ambiguous oneOf not coerced", `{"path":"a","ambig_oneof":"42"}`},
-	}
-	for _, tc := range rejectCases {
-		t.Run(tc.name, func(t *testing.T) {
-			val, err := DecodeStrictArguments(json.RawMessage(tc.raw))
-			if err != nil {
-				t.Fatalf("DecodeStrictArguments: %v", err)
-			}
-			norm, _ := cs.Normalize(val)
-			if err := cs.Validate(norm); err == nil {
-				t.Fatalf("expected validation error for %s (%s), got nil (normalized=%#v)", tc.name, tc.raw, norm)
-			}
-		})
-	}
-
-	// String allowed alongside integer must NOT be coerced away from string.
-	val, err := DecodeStrictArguments(json.RawMessage(`{"path":"a","str_or_int":"42","negated":"true"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	norm, changed := cs.Normalize(val)
-	if changed {
-		t.Fatalf("expected no coercion for string|integer or not combinator, got %#v", norm)
+
+	t.Run("strips optional nulls and coerces exact scalars recursively", func(t *testing.T) {
+		val, err := DecodeStrictArguments(json.RawMessage(`{
+			"req_str": "hello",
+			"opt_str": null,
+			"nullable_str": null,
+			"anyof_null": null,
+			"int_val": " 9007199254740993 ",
+			"num_val": " -3.25 ",
+			"bool_val": " true ",
+			"str_or_int": "42",
+			"nested": {"count": "7", "note": null},
+			"items": [{"n": "10", "opt": null}],
+			"nums": ["1", "2", "3"]
+		}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		norm, changed := cs.Normalize(val)
+		if !changed {
+			t.Fatal("expected changed=true")
+		}
+		if err := cs.Validate(norm); err != nil {
+			t.Fatalf("normalized value failed validation: %v", err)
+		}
+		m, ok := norm.(map[string]any)
+		if !ok {
+			t.Fatalf("norm = %T, want map[string]any", norm)
+		}
+		if _, exists := m["opt_str"]; exists {
+			t.Errorf("opt_str should have been stripped, got %#v", m["opt_str"])
+		}
+		if v, exists := m["nullable_str"]; !exists || v != nil {
+			t.Errorf("nullable_str should remain nil, got exists=%v v=%#v", exists, v)
+		}
+		if v, exists := m["anyof_null"]; !exists || v != nil {
+			t.Errorf("anyof_null should remain nil, got exists=%v v=%#v", exists, v)
+		}
+		if m["int_val"] != json.Number("9007199254740993") {
+			t.Errorf("int_val = %#v (%T), want json.Number(\"9007199254740993\")", m["int_val"], m["int_val"])
+		}
+		if m["num_val"] != json.Number("-3.25") {
+			t.Errorf("num_val = %#v (%T), want json.Number(\"-3.25\")", m["num_val"], m["num_val"])
+		}
+		if m["bool_val"] != true {
+			t.Errorf("bool_val = %#v, want true", m["bool_val"])
+		}
+		if m["str_or_int"] != "42" {
+			t.Errorf("str_or_int should NOT be coerced when string is allowed, got %#v", m["str_or_int"])
+		}
+		nested, ok := m["nested"].(map[string]any)
+		if !ok {
+			t.Fatalf("nested = %T, want map[string]any", m["nested"])
+		}
+		if _, exists := nested["note"]; exists {
+			t.Errorf("nested.note should have been stripped")
+		}
+		if nested["count"] != json.Number("7") {
+			t.Errorf("nested.count = %#v, want 7", nested["count"])
+		}
+		items, ok := m["items"].([]any)
+		if !ok {
+			t.Fatalf("items = %T, want []any", m["items"])
+		}
+		item0, ok := items[0].(map[string]any)
+		if !ok {
+			t.Fatalf("items[0] = %T, want map[string]any", items[0])
+		}
+		if item0["n"] != json.Number("10") {
+			t.Errorf("items[0].n = %#v, want 10", item0["n"])
+		}
+		if _, exists := item0["opt"]; exists {
+			t.Errorf("items[0].opt should have been stripped")
+		}
+		nums, ok := m["nums"].([]any)
+		if !ok {
+			t.Fatalf("nums = %T, want []any", m["nums"])
+		}
+		if nums[0] != json.Number("1") || nums[2] != json.Number("3") {
+			t.Errorf("nums = %#v, want [1,2,3]", nums)
+		}
+	})
+
+	t.Run("preserves required nulls, invalid scalars, unknown keys, and ambiguous combinators", func(t *testing.T) {
+		badCases := []struct {
+			name string
+			raw  string
+		}{
+			{"required null", `{"req_str": null}`},
+			{"boolean yes", `{"req_str": "ok", "bool_val": "yes"}`},
+			{"boolean 1", `{"req_str": "ok", "bool_val": "1"}`},
+			{"boolean TRUE", `{"req_str": "ok", "bool_val": "TRUE"}`},
+			{"partial integer", `{"req_str": "ok", "int_val": "42px"}`},
+			{"float string for integer", `{"req_str": "ok", "int_val": "3.5"}`},
+			{"non-numeric number", `{"req_str": "ok", "num_val": "abc"}`},
+			{"unknown null key", `{"req_str": "ok", "bogus": null}`},
+			{"ambiguous oneOf scalar", `{"req_str": "ok", "oneof_scalar": "42"}`},
+		}
+		for _, tc := range badCases {
+			t.Run(tc.name, func(t *testing.T) {
+				val, err := DecodeStrictArguments(json.RawMessage(tc.raw))
+				if err != nil {
+					t.Fatal(err)
+				}
+				norm, changed := cs.Normalize(val)
+				if changed {
+					t.Errorf("%s: expected changed=false, got norm=%#v", tc.name, norm)
+				}
+				if err := cs.Validate(norm); err == nil {
+					t.Errorf("%s: expected validation error, got nil", tc.name)
+				}
+			})
+		}
+	})
+}
+
+func TestParseExactInt64(t *testing.T) {
+	valid := []struct {
+		in   string
+		want int64
+	}{
+		{"0", 0},
+		{"-0", 0},
+		{"42", 42},
+		{"-7", -7},
+		{"9223372036854775807", 9223372036854775807},
 	}
-	obj := norm.(map[string]any)
-	if _, ok := obj["str_or_int"].(string); !ok {
-		t.Errorf("str_or_int was coerced away from string: %T(%v)", obj["str_or_int"], obj["str_or_int"])
+	for _, tc := range valid {
+		got, ok := ParseExactInt64(tc.in)
+		if !ok || got != tc.want {
+			t.Errorf("ParseExactInt64(%q) = (%d, %v), want (%d, true)", tc.in, got, ok, tc.want)
+		}
 	}
-	if _, ok := obj["negated"].(string); !ok {
-		t.Errorf("negated was coerced inside not combinator: %T(%v)", obj["negated"], obj["negated"])
+	for _, invalid := range []string{"", "-", "+1", "01", " 2 ", "1.5", "1e2", "abc"} {
+		if got, ok := ParseExactInt64(invalid); ok {
+			t.Errorf("ParseExactInt64(%q) = (%d, true), want (_, false)", invalid, got)
+		}
 	}
 }

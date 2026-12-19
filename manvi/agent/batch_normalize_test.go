@@ -159,8 +159,8 @@ func TestBatchRejectsInvalidEnvelopeAndTagsSchemaValidationError(t *testing.T) {
 			if err != nil {
 				t.Fatalf("runBatch error: %v", err)
 			}
-			if !res.IsError || !res.SchemaValidationError {
-				t.Fatalf("%s: got IsError=%v SchemaValidationError=%v text=%q", tc.name, res.IsError, res.SchemaValidationError, res.Text)
+			if !res.IsError || !res.SchemaError {
+				t.Fatalf("%s: got IsError=%v SchemaError=%v text=%q", tc.name, res.IsError, res.SchemaError, res.Text)
 			}
 		})
 	}

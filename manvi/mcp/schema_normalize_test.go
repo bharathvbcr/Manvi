@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-func TestValidateToolArgumentsNormalizesBenignShapesInPlace(t *testing.T) {
+func TestValidateToolArgumentsNormalizesBenignShapes(t *testing.T) {
 	schema := json.RawMessage(`{
 		"type": "object",
 		"required": ["query"],
@@ -26,24 +26,27 @@ func TestValidateToolArgumentsNormalizesBenignShapesInPlace(t *testing.T) {
 		"include_archived": "false",
 		"cursor":           nil,
 	}
-	warn, err := ValidateToolArgumentsForWithWarning("srv", "search", schema, args)
+	norm, warn, err := NormalizeAndValidateToolArgumentsForWithWarning("srv", "search", schema, args)
 	if err != nil {
-		t.Fatalf("ValidateToolArgumentsForWithWarning failed: %v", err)
+		t.Fatalf("NormalizeAndValidateToolArgumentsForWithWarning failed: %v", err)
 	}
 	if warn != "" {
 		t.Fatalf("unexpected warning: %q", warn)
 	}
-	if _, exists := args["cursor"]; exists {
-		t.Errorf("expected optional null cursor to be stripped from args map")
+	if _, exists := norm["cursor"]; exists {
+		t.Errorf("expected optional null cursor to be stripped from normalized map")
 	}
-	if args["limit"] != int64(15) {
-		t.Errorf("limit = %T(%v), want int64(15)", args["limit"], args["limit"])
+	if norm["limit"] != json.Number("15") {
+		t.Errorf("limit = %T(%v), want json.Number(15)", norm["limit"], norm["limit"])
 	}
-	if args["threshold"] != float64(0.25) {
-		t.Errorf("threshold = %T(%v), want float64(0.25)", args["threshold"], args["threshold"])
+	if norm["threshold"] != json.Number("0.25") {
+		t.Errorf("threshold = %T(%v), want json.Number(0.25)", norm["threshold"], norm["threshold"])
 	}
-	if args["include_archived"] != false {
-		t.Errorf("include_archived = %T(%v), want false", args["include_archived"], args["include_archived"])
+	if norm["include_archived"] != false {
+		t.Errorf("include_archived = %T(%v), want false", norm["include_archived"], norm["include_archived"])
+	}
+	if _, exists := args["cursor"]; !exists {
+		t.Errorf("expected original args map to remain unmutated (clone-on-write)")
 	}
 
 	// Strict rejections remain enforced.

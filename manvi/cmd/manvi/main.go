@@ -185,9 +185,18 @@ func main() {
 		fmt.Fprintf(os.Stderr, "manvi: %v\n", err)
 		os.Exit(1)
 	}
+	// When a per-VM ephemeral credential broker is configured on Unix, install
+	// it (running the RLIMIT_MEMLOCK preflight check) and fail closed on error.
+	brokerActive, err := credentials.InstallBrokerFallbackFromEnv()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "manvi: %v\n", err)
+		os.Exit(1)
+	}
 	// Here and not in run, which tests drive: only the real process may read
 	// the Keychain.
-	installKeychainFallback()
+	if !brokerActive {
+		installKeychainFallback()
+	}
 	os.Exit(exitStatus(os.Stdout, os.Stderr, os.Args[1:]))
 }
 

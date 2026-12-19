@@ -417,6 +417,13 @@ func repeatKey(name string, args []byte) string {
 	return name + ":" + string(args)
 }
 
+func (r *repeatTracker) count(name string, args []byte) int {
+	if r == nil {
+		return 0
+	}
+	return r.counts[repeatKey(name, args)]
+}
+
 func (r *repeatTracker) seen(name string, args []byte) int {
 	if r == nil {
 		return 1
@@ -1926,20 +1933,22 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 			}
 			return l.endedByError(ctx, &out, err)
 		}
+		malformedCalls := len(response.Malformed) + tally.schemaErrors
 		validCalls := max(0, len(calls)-tally.schemaErrors)
-		malformedCount := len(response.Malformed) + tally.schemaErrors
 		malformedDecision := malformedCtrl.observe(
-			validCalls, malformedCount, l.hitOutputCap(ctx, response), l.coreToolsOnly(),
+			validCalls, malformedCalls, l.hitOutputCap(ctx, response), l.coreToolsOnly(),
 		)
 		if malformedDecision.escalateEffort {
 			tally.circling = true
 		}
 		l.chargeStep(&out, len(calls), len(response.Malformed), tally)
 
-		// A call the adapter could not reconstruct — or a tool call rejected by
-		// schema validation — feeds the shared malformed recovery ladder.
-		if malformedCount > 0 {
-			out.Malformed += len(response.Malformed)
+		// A call the adapter could not reconstruct — or a call rejected by
+		// schema validation — feeds malformedCtrl so repeated unrecoverable
+		// failures escalate effort, narrow the tool surface, or exhaust the
+		// turn instead of burning steps.
+		if malformedCalls > 0 {
+			out.Malformed += malformedCalls
 			// When a batch container just tripped its failure breaker on
 			// schema-only rejections (no wire-level malformed calls), let the
 			// next step deliver the breaker's direct-lookup guidance before
@@ -2465,8 +2474,9 @@ type stepTally struct {
 	// container breaker) as no-progress so it advances the stall streak and
 	// Outcome.NoProgressSteps instead of bypassing stall tracking.
 	forceNoProgress bool
-	// schemaErrors counts top-level tool calls in this step that were rejected
-	// by argument decoding or JSON Schema validation (Result.SchemaValidationError).
+	// schemaErrors counts top-level tool calls in this step that failed schema
+	// validation before handler execution, so Loop.Run feeds them into
+	// malformedCtrl alongside adapter-level malformed calls.
 	schemaErrors int
 }
 
@@ -2537,7 +2547,7 @@ func (l *Loop) runCall(ctx context.Context, out *Outcome, tally *stepTally, call
 			return result, batchErr
 		}
 		if ctx.Err() == nil {
-			if result.SchemaValidationError {
+			if result.SchemaError {
 				tally.schemaErrors++
 			}
 			if result.IsError {
@@ -2560,7 +2570,7 @@ func (l *Loop) runCall(ctx context.Context, out *Outcome, tally *stepTally, call
 	result := l.tools.Run(tools.WithDeferredShown(callCtx), tools.Call{
 		ID: call.ID, Name: call.Name, Arguments: call.Arguments,
 	})
-	if result.SchemaValidationError {
+	if result.SchemaError {
 		tally.schemaErrors++
 	}
 	l.account(out, tally, call.Name, call.Arguments, result)
@@ -2573,7 +2583,7 @@ func (l *Loop) runCall(ctx context.Context, out *Outcome, tally *stepTally, call
 // disagree about what counts as progress or as a mutation.
 func (l *Loop) account(out *Outcome, tally *stepTally, name string, args []byte, result tools.Result) bool {
 	tally.ran++
-	if result.SchemaValidationError {
+	if result.SchemaError {
 		// Schema validation rejections never reached the handler and must not
 		// count as observable progress even when error text varies across steps.
 		return false
@@ -3468,7 +3478,12 @@ func (l *Loop) streamResponse(ctx context.Context, request llm.Request) (resp ll
 		Model:               reqModel,
 		TextOnlyToolHistory: false,
 	}
-	if llm.RequiresTextOnlyToolHistory(ctx, l.cfg.Provider, reqModel) {
+	reqForMode := request
+	reqForMode.Model = reqModel
+	if llm.RequiresTextOnlyToolHistoryForRequest(ctx, l.cfg.Provider, reqForMode) {
+		if l.wireTokenCache.imageOwner == nil {
+			l.wireTokenCache.imageOwner = &l.tokenCache
+		}
 		l.lastEstimate = l.wireTokenCache.CountRequestTokensFor(request.System, request.Tools, request.Messages, target)
 	} else {
 		l.lastEstimate = l.tokenCache.CountRequestTokensFor(request.System, request.Tools, request.Messages, target)
