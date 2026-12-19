@@ -19,7 +19,7 @@ import (
 // Events() still pages complete pre-compaction records from SQLite on demand.
 func TestResidentMemoryUnderCompactionAndChunks(t *testing.T) {
 	dir := t.TempDir()
-	store := NewStore(dir)
+	store := newTestStore(t, dir)
 	store.maxBytes = 32 << 20 // keep all 10x 1 MB results in SQLite without retention trimming
 	id := newID(t)
 
@@ -132,7 +132,7 @@ func TestResidentMemoryUnderCompactionAndChunks(t *testing.T) {
 	verifyAllResults("saved log", log)
 
 	// Reload from SQLite in a fresh Store and verify the same bounds.
-	reloaded, _, err := NewStore(dir).Load(id)
+	reloaded, _, err := newTestStore(t, dir).Load(id)
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
@@ -185,14 +185,14 @@ func TestSQLiteConflictAndTamperDetection(t *testing.T) {
 		dir := t.TempDir()
 		id := newID(t)
 
-		storeA := NewStore(dir)
+		storeA := newTestStore(t, dir)
 		logA := NewLog()
 		conversation(t, logA, "turn 1", "ok", "done 1")
 		if _, err := storeA.Save(id, logA); err != nil {
 			t.Fatalf("initial Save: %v", err)
 		}
 
-		storeB := NewStore(dir)
+		storeB := newTestStore(t, dir)
 		logB, repB, err := storeB.Load(id)
 		if err != nil {
 			t.Fatalf("storeB Load: %v", err)
@@ -220,7 +220,7 @@ func TestSQLiteConflictAndTamperDetection(t *testing.T) {
 		}
 
 		// Generation 2 from Process A must be completely intact.
-		_, finalRep, err := NewStore(dir).Load(id)
+		_, finalRep, err := newTestStore(t, dir).Load(id)
 		if err != nil {
 			t.Fatalf("final Load: %v", err)
 		}
@@ -232,7 +232,7 @@ func TestSQLiteConflictAndTamperDetection(t *testing.T) {
 	t.Run("tamper_detected_on_load_and_paging", func(t *testing.T) {
 		dir := t.TempDir()
 		id := newID(t)
-		store := NewStore(dir)
+		store := newTestStore(t, dir)
 		log := NewLog()
 		conversation(t, log, "secret check", "original payload", "done")
 		if _, err := store.Save(id, log); err != nil {
@@ -240,7 +240,7 @@ func TestSQLiteConflictAndTamperDetection(t *testing.T) {
 		}
 
 		// Load into a fresh Store so payloads are evicted and backed by SQLite paging.
-		reader := NewStore(dir)
+		reader := newTestStore(t, dir)
 		loaded, _, err := reader.Load(id)
 		if err != nil {
 			t.Fatalf("Load: %v", err)
@@ -263,7 +263,7 @@ func TestSQLiteConflictAndTamperDetection(t *testing.T) {
 		}
 
 		// Fresh Load must return *CorruptError.
-		_, _, err = NewStore(dir).Load(id)
+		_, _, err = newTestStore(t, dir).Load(id)
 		var corrupt *CorruptError
 		if !errors.As(err, &corrupt) {
 			t.Fatalf("Load after row tampering returned %v, want *CorruptError", err)
@@ -322,7 +322,7 @@ func TestLegacyJSONDiscoveryAndImport(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	store := NewStore(dir)
+	store := newTestStore(t, dir)
 	// List must discover the legacy JSON session read-only without creating SQLite.
 	summaries, err := store.List()
 	if err != nil {

@@ -25,7 +25,7 @@ func TestStepEndWithAndWithoutPayloadBothRestore(t *testing.T) {
 	mustAppend(t, log, StepEnd, want)
 	mustAppend(t, log, TurnEnd, nil)
 
-	store := NewStore(t.TempDir())
+	store := newTestStore(t, t.TempDir())
 	id := newID(t)
 	if _, err := store.Save(id, log); err != nil {
 		t.Fatalf("Save: %v", err)
@@ -112,7 +112,7 @@ func TestCalibrationSamplesMatchingRunAndRoundTrip(t *testing.T) {
 	}
 
 	// Verify Store.Save / Store.Load round trip preserves calibration samples.
-	store := NewStore(t.TempDir())
+	store := newTestStore(t, t.TempDir())
 	id := newID(t)
 	if _, err := store.Save(id, log); err != nil {
 		t.Fatalf("Save: %v", err)

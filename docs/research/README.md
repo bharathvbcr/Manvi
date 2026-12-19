@@ -31,3 +31,4 @@ Every `docs/research/<topic>.md` file must include these headings:
 | Study ID | Flag | Kind | Status | Study |
 |---|---|---|---|---|
 | `local-model-constrained-tools` | `MANVI_EXP_LOCAL_CONSTRAINED_TOOLS` | `env` | `active` | [`local-model-constrained-tools.md`](local-model-constrained-tools.md) |
+| `claim-verification` | `MANVI_EXP_CLAIM_VERIFY` | `env` | `active` | [`claim-verification.md`](claim-verification.md) |
