@@ -726,7 +726,8 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		harnessStats = append(harnessStats, ComputeHarnessStats(rd.name, rd.probe.Binary, hRows))
 	}
 
-	pairedDeltas := ComputePairedDeltas("manvi", harnessStats, rowsByHarness)
+	refHarness := selectReferenceHarness(harnessStats, rowsByHarness)
+	pairedDeltas := ComputePairedDeltas(refHarness, harnessStats, rowsByHarness)
 	noiseFloor := ComputeNoiseFloor(cfg.Repeat, len(tasks), harnessStats)
 
 	report := HeadToHeadReport{
@@ -752,7 +753,9 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 	totalPassed := 0
 	totalWall := 0.0
 	totalOutTok := 0
+	totalOutTokMissing := false
 	totalToolErrs := 0
+	totalToolErrsMissing := false
 	allWalls := make([]float64, 0, len(allRows))
 	for _, r := range allRows {
 		if b, _ := r["passed"].(bool); b {
@@ -761,8 +764,26 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		w := asFloat(r["wall_s"])
 		totalWall += w
 		allWalls = append(allWalls, w)
-		totalOutTok += asInt(r["output_tokens"])
-		totalToolErrs += asInt(r["tool_errors"])
+		if v, ok := r["output_tokens"]; !ok || v == nil {
+			totalOutTokMissing = true
+		} else {
+			totalOutTok += asInt(v)
+		}
+		if v, ok := r["tool_errors"]; !ok || v == nil {
+			totalToolErrsMissing = true
+		} else {
+			totalToolErrs += asInt(v)
+		}
+	}
+	var (
+		totalToolErrsVal any = totalToolErrs
+		totalOutTokVal   any = totalOutTok
+	)
+	if totalToolErrsMissing {
+		totalToolErrsVal = nil
+	}
+	if totalOutTokMissing {
+		totalOutTokVal = nil
 	}
 	passRate := 0.0
 	if len(allRows) > 0 {
@@ -778,8 +799,8 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		"pass_rate":             passRate,
 		"wall_s":                round1(totalWall),
 		"wall_spread":           ComputeWallSpread(allWalls),
-		"tool_errors":           totalToolErrs,
-		"output_tokens":         totalOutTok,
+		"tool_errors":           totalToolErrsVal,
+		"output_tokens":         totalOutTokVal,
 		"repeat":                cfg.Repeat,
 		"rep_offset":            cfg.RepOffset,
 		"protocol":              protocol,

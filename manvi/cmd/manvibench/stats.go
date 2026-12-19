@@ -28,7 +28,8 @@ type BootstrapCI struct {
 }
 
 // PairedHarnessDelta holds repeat-paired bootstrap 95% CIs for the difference
-// (reference - comparator) against the reference harness ("manvi").
+// (reference - comparator) against the active Manvi reference harness
+// ("manvi", or "manvi-cli" when "manvi" is not present).
 type PairedHarnessDelta struct {
 	Harness           string       `json:"harness"`
 	Reference         string       `json:"reference"`
@@ -36,6 +37,8 @@ type PairedHarnessDelta struct {
 	PassRateDelta     BootstrapCI  `json:"pass_rate_delta"`
 	PromptTokensDelta *BootstrapCI `json:"prompt_tokens_delta,omitempty"`
 	OutputTokensDelta *BootstrapCI `json:"output_tokens_delta,omitempty"`
+	WallSDelta        *BootstrapCI `json:"wall_s_delta,omitempty"`
+	ToolErrorsDelta   *BootstrapCI `json:"tool_errors_delta,omitempty"`
 	Verdict           string       `json:"verdict"`
 }
 
@@ -391,10 +394,32 @@ func computePairedMetricDelta(refRows, compRows []map[string]any, field string) 
 	return &ci
 }
 
-// ComputePairedDeltas computes repeat-paired bootstrap 95% CIs for pass rate
-// and token deltas (reference - comparator) against the reference harness
-// (typically "manvi").
+// selectReferenceHarness picks the active Manvi reference arm for paired
+// comparisons: "manvi" when available with rows, falling back to "manvi-cli".
+func selectReferenceHarness(harnesses []HarnessSummaryStats, rowsByHarness map[string][]map[string]any) string {
+	for _, candidate := range []string{"manvi", "manvi-cli"} {
+		if len(rowsByHarness[candidate]) == 0 {
+			continue
+		}
+		for _, h := range harnesses {
+			if h.Available && h.Harness == candidate {
+				return candidate
+			}
+		}
+	}
+	return ""
+}
+
+// ComputePairedDeltas computes repeat-paired bootstrap 95% CIs for pass rate,
+// token, wall-time, and tool-error deltas (reference - comparator) against the
+// reference harness ("manvi", falling back to "manvi-cli" when "manvi" is not
+// present).
 func ComputePairedDeltas(reference string, harnesses []HarnessSummaryStats, rowsByHarness map[string][]map[string]any) []PairedHarnessDelta {
+	if reference == "" {
+		reference = selectReferenceHarness(harnesses, rowsByHarness)
+	} else if reference == "manvi" && len(rowsByHarness["manvi"]) == 0 && len(rowsByHarness["manvi-cli"]) > 0 {
+		reference = selectReferenceHarness(harnesses, rowsByHarness)
+	}
 	refRows, hasRef := rowsByHarness[reference]
 	if !hasRef || len(refRows) == 0 {
 		return nil
@@ -435,6 +460,8 @@ func ComputePairedDeltas(reference string, harnesses []HarnessSummaryStats, rows
 			PassRateDelta:     passCI,
 			PromptTokensDelta: computePairedMetricDelta(refRows, compRows, "prompt_tokens"),
 			OutputTokensDelta: computePairedMetricDelta(refRows, compRows, "output_tokens"),
+			WallSDelta:        computePairedMetricDelta(refRows, compRows, "wall_s"),
+			ToolErrorsDelta:   computePairedMetricDelta(refRows, compRows, "tool_errors"),
 			Verdict:           verdict,
 		})
 	}
@@ -464,6 +491,7 @@ func ComputeNoiseFloor(nRepeats, nTasks int, harnesses []HarnessSummaryStats) *N
 	step := 1.0 / float64(total)
 
 	baselineP := math.NaN()
+	manviCLIP := math.NaN()
 	var rates []float64
 	for _, h := range harnesses {
 		if !h.Available || h.PassRateCI == nil || h.PassRateCI.Mean == nil {
@@ -472,7 +500,12 @@ func ComputeNoiseFloor(nRepeats, nTasks int, harnesses []HarnessSummaryStats) *N
 		rates = append(rates, *h.PassRateCI.Mean)
 		if h.Harness == "manvi" {
 			baselineP = *h.PassRateCI.Mean
+		} else if h.Harness == "manvi-cli" {
+			manviCLIP = *h.PassRateCI.Mean
 		}
+	}
+	if math.IsNaN(baselineP) && !math.IsNaN(manviCLIP) {
+		baselineP = manviCLIP
 	}
 	if math.IsNaN(baselineP) && len(rates) > 0 {
 		sort.Float64s(rates)
