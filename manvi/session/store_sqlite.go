@@ -103,7 +103,7 @@ func (s *Store) openDB(create bool) (*sql.DB, error) {
 		if err := s.verifyDBFileSafety(); err != nil {
 			return nil, err
 		}
-		info, err := os.Stat(dbFile)
+		info, err := os.Stat(dbFile) // #nosec G703 -- the store's own database file under the configured session directory, not a caller's path
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				return nil, nil
@@ -114,7 +114,7 @@ func (s *Store) openDB(create bool) (*sql.DB, error) {
 			return nil, &CorruptError{Path: dbFile, Detail: "the database file is empty"}
 		}
 	} else {
-		if err := os.MkdirAll(s.dir, 0o755); err != nil {
+		if err := os.MkdirAll(s.dir, 0o700); err != nil { // #nosec G703 -- the configured session directory, made private to its owner
 			return nil, fmt.Errorf("session: creating %s: %w", s.dir, err)
 		}
 		if err := s.verifyDBFileSafety(); err != nil {
@@ -161,6 +161,13 @@ func (s *Store) openDB(create bool) (*sql.DB, error) {
 			}
 			return nil, fmt.Errorf("session: initializing schema in %s: %w", dbFile, err)
 		}
+		// The driver creates the database, and SQLite its -wal and -shm, at the
+		// umask's 0644. They hold every session's transcript, so they are the
+		// owner's alone, including databases an earlier build left at 0644.
+		if err := restrictDBFiles(dbFile); err != nil {
+			_ = db.Close()
+			return nil, err
+		}
 	} else {
 		// Verify the schema exists and is readable without mutating a read-only
 		// or corrupted database.
@@ -180,6 +187,17 @@ func (s *Store) openDB(create bool) (*sql.DB, error) {
 	}
 	s.db = db
 	return db, nil
+}
+
+// restrictDBFiles sets the database and its WAL and shared-memory files to 0600.
+// The latter two exist only while a connection is open, so a missing one is fine.
+func restrictDBFiles(dbFile string) error {
+	for _, p := range []string{dbFile, dbFile + "-wal", dbFile + "-shm"} {
+		if err := os.Chmod(p, 0o600); err != nil && !errors.Is(err, os.ErrNotExist) { // #nosec G703 -- the store's database and its WAL and shm files, derived from dbPath
+			return fmt.Errorf("session: restricting %s to its owner: %w", p, err)
+		}
+	}
+	return nil
 }
 
 // Close closes the underlying SQLite database handle if open.
