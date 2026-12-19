@@ -439,3 +439,131 @@ print(json.dumps({"pass": [clean(m), clean(lo), clean(hi)],
 	}
 	compare3("prompt_tokens", *promptCI, oracle.Prompt, 1e-9, 8)
 }
+
+func TestComputePairedDeltasAllPairsFourMetricsWithoutManvi(t *testing.T) {
+	// Three active harnesses without "manvi": manvi-cli, claude, codex,
+	// plus one unavailable harness ("opencode") that must never be paired.
+	var cliRows, claudeRows, codexRows []map[string]any
+	cliPasses := []int{4, 4, 4, 3, 4}
+	claudePasses := []int{3, 3, 2, 3, 2}
+	codexPasses := []int{1, 2, 1, 1, 2}
+	for rep := range 5 {
+		for taskIdx := range 4 {
+			cliRows = append(cliRows, map[string]any{
+				"rep":           rep,
+				"passed":        taskIdx < cliPasses[rep],
+				"prompt_tokens": 1000 + rep*10,
+				"output_tokens": 200 + rep*5,
+				"wall_s":        10.0 + float64(rep),
+				"tool_errors":   0,
+				"steps":         3,
+				"stop_reason":   "end_turn",
+			})
+			claudeRows = append(claudeRows, map[string]any{
+				"rep":           rep,
+				"passed":        taskIdx < claudePasses[rep],
+				"prompt_tokens": 1400 + rep*10,
+				"output_tokens": 300 + rep*5,
+				"wall_s":        15.0 + float64(rep),
+				"tool_errors":   1,
+				"steps":         4,
+				"stop_reason":   "end_turn",
+			})
+			codexRows = append(codexRows, map[string]any{
+				"rep":           rep,
+				"passed":        taskIdx < codexPasses[rep],
+				"prompt_tokens": 1800 + rep*10,
+				"output_tokens": 450 + rep*5,
+				"wall_s":        22.0 + float64(rep),
+				"tool_errors":   3,
+				"steps":         5,
+				"stop_reason":   "end_turn",
+			})
+		}
+	}
+
+	harnesses := []HarnessSummaryStats{
+		{Harness: "manvi-cli", Available: true},
+		{Harness: "claude", Available: true},
+		{Harness: "codex", Available: true},
+		{Harness: "opencode", Available: false, UnavailableReason: "unverified"},
+	}
+	rowsByHarness := map[string][]map[string]any{
+		"manvi-cli": cliRows,
+		"claude":    claudeRows,
+		"codex":     codexRows,
+	}
+
+	deltas := ComputePairedDeltas("", harnesses, rowsByHarness)
+	if len(deltas) != 3 {
+		t.Fatalf("expected 3 ordered active pairs, got %d: %+v", len(deltas), deltas)
+	}
+
+	type wantPair struct {
+		ref        string
+		comp       string
+		passDelta  float64
+		promptDiff float64
+		outDiff    float64
+		wallDiff   float64
+		errDiff    float64
+		verdict    string
+	}
+	wants := []wantPair{
+		{ref: "manvi-cli", comp: "claude", passDelta: 0.30, promptDiff: -400, outDiff: -100, wallDiff: -5.0, errDiff: -1.0, verdict: "reference_better"},
+		{ref: "manvi-cli", comp: "codex", passDelta: 0.60, promptDiff: -800, outDiff: -250, wallDiff: -12.0, errDiff: -3.0, verdict: "reference_better"},
+		{ref: "claude", comp: "codex", passDelta: 0.30, promptDiff: -400, outDiff: -150, wallDiff: -7.0, errDiff: -2.0, verdict: "reference_better"},
+	}
+	for i, w := range wants {
+		d := deltas[i]
+		if d.Reference != w.ref || d.Harness != w.comp || d.NRepeats != 5 {
+			t.Fatalf("pair[%d] = (%s vs %s, n=%d), want (%s vs %s, n=5)", i, d.Reference, d.Harness, d.NRepeats, w.ref, w.comp)
+		}
+		if d.Verdict != w.verdict {
+			t.Errorf("pair[%d] verdict = %q, want %q", i, d.Verdict, w.verdict)
+		}
+		if d.PassRateDelta.Mean == nil || math.Abs(*d.PassRateDelta.Mean-w.passDelta) > 1e-9 {
+			t.Errorf("pair[%d] PassRateDelta.Mean = %v, want %v", i, d.PassRateDelta.Mean, w.passDelta)
+		}
+		if d.PromptTokensDelta == nil || d.PromptTokensDelta.Mean == nil || math.Abs(*d.PromptTokensDelta.Mean-w.promptDiff) > 1e-9 {
+			t.Errorf("pair[%d] PromptTokensDelta = %+v, want %v", i, d.PromptTokensDelta, w.promptDiff)
+		}
+		if d.OutputTokensDelta == nil || d.OutputTokensDelta.Mean == nil || math.Abs(*d.OutputTokensDelta.Mean-w.outDiff) > 1e-9 {
+			t.Errorf("pair[%d] OutputTokensDelta = %+v, want %v", i, d.OutputTokensDelta, w.outDiff)
+		}
+		if d.WallSDelta == nil || d.WallSDelta.Mean == nil || math.Abs(*d.WallSDelta.Mean-w.wallDiff) > 1e-9 {
+			t.Errorf("pair[%d] WallSDelta = %+v, want %v", i, d.WallSDelta, w.wallDiff)
+		}
+		if d.ToolErrorsDelta == nil || d.ToolErrorsDelta.Mean == nil || math.Abs(*d.ToolErrorsDelta.Mean-w.errDiff) > 1e-9 {
+			t.Errorf("pair[%d] ToolErrorsDelta = %+v, want %v", i, d.ToolErrorsDelta, w.errDiff)
+		}
+	}
+
+	// Verify Markdown rendering displays Reference, Comparator, Wall Delta, and
+	// Tool Errors Delta columns without hardcoded "manvi" headings.
+	md := RenderHeadToHeadMarkdown(HeadToHeadReport{
+		Tag:             "three-arm-no-manvi",
+		ScheduleMode:    "interleaved",
+		Seed:            42,
+		Repeat:          5,
+		Tasks:           []string{"t0", "t1", "t2", "t3"},
+		ActiveHarnesses: []string{"manvi-cli", "claude", "codex"},
+		Harnesses:       harnesses[:3],
+		Unavailable:     harnesses[3:],
+		PairedDeltas:    deltas,
+	})
+	if strings.Contains(md, "## Paired Deltas vs manvi") {
+		t.Fatalf("markdown must not hardcode '## Paired Deltas vs manvi':\n%s", md)
+	}
+	for _, want := range []string{
+		"## Paired Deltas\n",
+		"| Reference | Comparator | Paired Reps | Pass-Rate Delta (95% CI) | Prompt Tokens Delta (95% CI) | Output Tokens Delta (95% CI) | Wall Delta (s, 95% CI) | Tool Errors Delta (95% CI) | Verdict |",
+		"| manvi-cli | claude | 5 |",
+		"| manvi-cli | codex | 5 |",
+		"| claude | codex | 5 |",
+	} {
+		if !strings.Contains(md, want) {
+			t.Errorf("markdown missing %q:\n%s", want, md)
+		}
+	}
+}
