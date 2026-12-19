@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "The session store directory and its SQLite database and WAL files are now private to the owner (0700/0600) instead of 0755/0644, a pinned file read refuses a file that grows past its limit mid-read, and the Gemini capture proxy's listener has header and idle timeouts."
+}

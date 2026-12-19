@@ -19,7 +19,11 @@ func TestSQLiteStoreIsPrivateToItsOwner(t *testing.T) {
 
 	dir := filepath.Join(t.TempDir(), "sessions")
 	store := NewStore(dir)
-	defer store.Close()
+	t.Cleanup(func() {
+		if err := store.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 	log := NewLog()
 	if _, err := log.Append(UserMessage, MessageData{Message: user("hello")}); err != nil {
 		t.Fatal(err)
