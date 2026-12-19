@@ -190,10 +190,8 @@ func (l *Loop) normalizeAndValidateInnerArgs(name string, args jsontext.Value) (
 		if normalized, err := l.tools.NormalizeArgs(name, []byte(args)); err == nil {
 			args = jsontext.Value(normalized)
 		}
-	}
-	if schema, ok := l.tools.Schema(name); ok {
-		if refusal := validateInnerArgs(name, schema, args); refusal != "" {
-			return args, refusal
+		if res := l.tools.ValidateCall(name, []byte(args)); res != nil {
+			return args, res.Text
 		}
 	}
 	return args, ""
