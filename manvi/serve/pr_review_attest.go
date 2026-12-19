@@ -82,8 +82,12 @@ type PRReviewAttestation struct {
 	// file digest when `.devcouncil/review_learnings.yaml` was loaded.
 	LearningsPath   string `json:"learnings_path,omitempty"`
 	LearningsSHA256 string `json:"learnings_sha256,omitempty"`
-	KeyID           string `json:"key_id"`
-	Signature       string `json:"signature"`
+	// LappiFirstPassStatus and LappiFirstPassSHA256 bind Lappi-PR first-pass
+	// triage telemetry into the signed attestation.
+	LappiFirstPassStatus string `json:"lappi_first_pass_status,omitempty" contract:"enum=passed|escalated|skipped|not_run"`
+	LappiFirstPassSHA256 string `json:"lappi_first_pass_sha256,omitempty"`
+	KeyID                string `json:"key_id"`
+	Signature            string `json:"signature"`
 }
 
 // prGateDigest is the SHA-256 of a gate report's canonical encoding.

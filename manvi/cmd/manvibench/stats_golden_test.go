@@ -440,6 +440,170 @@ print(json.dumps({"pass": [clean(m), clean(lo), clean(hi)],
 	compare3("prompt_tokens", *promptCI, oracle.Prompt, 1e-9, 8)
 }
 
+func TestBuildSummaryAndHarnessStatsSerializeMissingAsNull(t *testing.T) {
+	dir := t.TempDir()
+	ep := map[string]any{
+		"model":    "m",
+		"config":   map[string]any{"name": "aider"},
+		"task":     "alpha",
+		"protocol": map[string]any{"max_steps": 10},
+		"run":      map[string]any{"tag": "t"},
+		"row": map[string]any{
+			"task":          "alpha",
+			"rep":           0,
+			"passed":        true,
+			"wall_s":        2.5,
+			"steps":         nil,
+			"prompt_tokens": nil,
+			"output_tokens": nil,
+			"tool_calls":    nil,
+			"tool_errors":   nil,
+			"cost_usd":      nil,
+		},
+	}
+	if err := WriteJSONAtomic(filepath.Join(dir, "alpha.rep0.json"), ep); err != nil {
+		t.Fatal(err)
+	}
+	summary, err := BuildSummary(dir, "m", map[string]any{"name": "aider"}, map[string]any{"max_steps": 10}, nil)
+	if err != nil {
+		t.Fatalf("BuildSummary: %v", err)
+	}
+	rawSummary, err := json.Marshal(summary)
+	if err != nil {
+		t.Fatalf("marshal summary: %v", err)
+	}
+	var decodedSummary map[string]any
+	if err := json.Unmarshal(rawSummary, &decodedSummary); err != nil {
+		t.Fatalf("unmarshal summary: %v", err)
+	}
+	for _, field := range []string{"prompt_tokens", "output_tokens", "tool_calls", "tool_errors", "tool_error_rate_per_episode", "tool_error_rate_per_call"} {
+		val, exists := decodedSummary[field]
+		if !exists {
+			t.Errorf("summary.json missing key %q: %s", field, string(rawSummary))
+		} else if val != nil {
+			t.Errorf("summary.json %q = %#v, want JSON null", field, val)
+		}
+	}
+
+	rows := []map[string]any{ep["row"].(map[string]any)}
+	stats := ComputeHarnessStats("aider", "/bin/aider", rows)
+	rawStats, err := json.Marshal(stats)
+	if err != nil {
+		t.Fatalf("marshal stats: %v", err)
+	}
+	var decodedStats map[string]any
+	if err := json.Unmarshal(rawStats, &decodedStats); err != nil {
+		t.Fatalf("unmarshal stats: %v", err)
+	}
+	for _, field := range []string{"prompt_tokens", "output_tokens", "tool_errors", "cost_usd"} {
+		val, exists := decodedStats[field]
+		if !exists {
+			t.Errorf("HarnessSummaryStats missing key %q: %s", field, string(rawStats))
+		} else if val != nil {
+			t.Errorf("HarnessSummaryStats %q = %#v, want JSON null", field, val)
+		}
+	}
+	perTask, _ := decodedStats["per_task"].(map[string]any)
+	alphaTask, _ := perTask["alpha"].(map[string]any)
+	for _, field := range []string{"prompt_tokens", "output_tokens", "tool_errors", "cost_usd"} {
+		val, exists := alphaTask[field]
+		if !exists {
+			t.Errorf("TaskHarnessStats missing key %q: %s", field, string(rawStats))
+		} else if val != nil {
+			t.Errorf("TaskHarnessStats %q = %#v, want JSON null", field, val)
+		}
+	}
+}
+
+func TestComputePairedDeltasWallSToolErrorsAndManviCLIFallback(t *testing.T) {
+	var cliRows, aiderRows []map[string]any
+	for rep := range 4 {
+		cliRows = append(cliRows, map[string]any{
+			"task":          "t1",
+			"rep":           rep,
+			"passed":        true,
+			"prompt_tokens": 1000,
+			"output_tokens": 200,
+			"wall_s":        10.0 + float64(rep),
+			"tool_errors":   1,
+			"steps":         3,
+			"stop_reason":   "end_turn",
+		})
+		aiderRows = append(aiderRows, map[string]any{
+			"task":          "t1",
+			"rep":           rep,
+			"passed":        rep%2 == 0,
+			"prompt_tokens": 1400,
+			"output_tokens": 300,
+			"wall_s":        16.0 + float64(rep),
+			"tool_errors":   3,
+			"steps":         4,
+			"stop_reason":   "end_turn",
+		})
+	}
+	cliCI := computePassRateCI(cliRows)
+	aiderCI := computePassRateCI(aiderRows)
+	harnesses := []HarnessSummaryStats{
+		{Harness: "manvi-cli", Available: true, PassRateCI: &cliCI},
+		{Harness: "aider", Available: true, PassRateCI: &aiderCI},
+	}
+	rowsByHarness := map[string][]map[string]any{
+		"manvi-cli": cliRows,
+		"aider":     aiderRows,
+	}
+
+	ref := selectReferenceHarness(harnesses, rowsByHarness)
+	if ref != "manvi-cli" {
+		t.Fatalf("selectReferenceHarness = %q, want manvi-cli", ref)
+	}
+	deltas := ComputePairedDeltas("manvi", harnesses, rowsByHarness)
+	if len(deltas) != 1 {
+		t.Fatalf("expected 1 paired delta when manvi-cli is the only Manvi arm, got %d", len(deltas))
+	}
+	d := deltas[0]
+	if d.Reference != "manvi-cli" || d.Harness != "aider" {
+		t.Fatalf("unexpected delta arms: %+v", d)
+	}
+	if d.WallSDelta == nil || d.WallSDelta.Mean == nil || math.Abs(*d.WallSDelta.Mean-(-6.0)) > 1e-9 {
+		t.Fatalf("WallSDelta = %+v, want -6.0", d.WallSDelta)
+	}
+	if d.ToolErrorsDelta == nil || d.ToolErrorsDelta.Mean == nil || math.Abs(*d.ToolErrorsDelta.Mean-(-2.0)) > 1e-9 {
+		t.Fatalf("ToolErrorsDelta = %+v, want -2.0", d.ToolErrorsDelta)
+	}
+
+	raw, err := json.Marshal(d)
+	if err != nil {
+		t.Fatalf("marshal PairedHarnessDelta: %v", err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatalf("unmarshal PairedHarnessDelta: %v", err)
+	}
+	if _, ok := m["wall_s_delta"]; !ok {
+		t.Errorf("expected wall_s_delta in JSON: %s", string(raw))
+	}
+	if _, ok := m["tool_errors_delta"]; !ok {
+		t.Errorf("expected tool_errors_delta in JSON: %s", string(raw))
+	}
+
+	md := RenderHeadToHeadMarkdown(HeadToHeadReport{
+		Tag:             "cli-parity",
+		ScheduleMode:    "interleaved",
+		Seed:            1,
+		Repeat:          4,
+		Tasks:           []string{"t1"},
+		ActiveHarnesses: []string{"manvi-cli", "aider"},
+		Harnesses:       harnesses,
+		PairedDeltas:    deltas,
+	})
+	if !strings.Contains(md, "## Paired Deltas vs manvi-cli") {
+		t.Errorf("expected active reference arm heading in markdown:\n%s", md)
+	}
+	if !strings.Contains(md, "Wall Time Delta (s, 95% CI)") || !strings.Contains(md, "Tool Errors Delta (95% CI)") {
+		t.Errorf("expected Wall Time and Tool Errors delta columns in markdown:\n%s", md)
+	}
+}
+
 func TestComputePairedDeltasAllPairsFourMetricsWithoutManvi(t *testing.T) {
 	// Three active harnesses without "manvi": manvi-cli, claude, codex,
 	// plus one unavailable harness ("opencode") that must never be paired.

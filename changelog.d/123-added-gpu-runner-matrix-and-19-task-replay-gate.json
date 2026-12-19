@@ -1,0 +1,7 @@
+{
+  "kind": "added",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "Expanded the PR offline replay benchmark gate in verify.sh to cover all 19 tasks in bench/tasks/ with an enforced task-list parity test, and added the self-hosted GPU cross-runtime benchmark workflow (.github/workflows/bench-gpu.yml), driver script (scripts/bench-gpu-run.sh), and bench/baselines/gpu-live/ manifest for Ollama, vLLM, and LM Studio with fail-closed multi-metric and unserved-episode gating plus explicit owner-approval gating for paid arms."
+}
