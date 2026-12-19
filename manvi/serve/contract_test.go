@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 	"github.com/bharathvbcr/Manvi/manvi/codingagent"
@@ -145,6 +146,9 @@ var contractFieldOptional = map[fieldKey]bool{
 	// DevCouncil's ReviewRecord gained an explicit verdict after protocol 1's
 	// PRReviewResult.review_record shape was frozen.
 	{reflect.TypeFor[dc.ReviewRecord](), "verdict"}: true,
+	// DevCouncil's prgate.Report gained an explicit checks list after protocol 1's
+	// PRReviewResult.pr_gate shape was frozen.
+	{reflect.TypeFor[prgate.Report](), "checks"}: true,
 }
 
 // noServerControl stands in for a socket server where the contract only needs

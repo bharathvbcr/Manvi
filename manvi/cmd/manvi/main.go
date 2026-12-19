@@ -178,6 +178,18 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "account" {
 		os.Exit(anthropicaccount.RunMain("manvi account", accountVersion(), os.Args[2:], os.Stdout, os.Stderr))
 	}
+	// Explicit, disabled-by-default opt-in for constrained containers that
+	// cannot lock memory. Must run before ClaimFD so FD-delivered credentials
+	// honor the flag or MANVI_ALLOW_UNLOCKED_CREDENTIALS=1.
+	args, allowUnlocked := takeAllowUnlockedCredentials(os.Args[1:])
+	if !credentials.ConfigureUnlockedCredentials(allowUnlocked, os.Stderr) {
+		if _, hasFD := os.LookupEnv(credentials.CredentialFDEnv); hasFD {
+			if _, err := credentials.PreflightLockedMemory(); err != nil {
+				fmt.Fprintf(os.Stderr, "manvi: %v\n", err)
+				os.Exit(1)
+			}
+		}
+	}
 	// First, before any resolver exists or any child can be started: take the
 	// provider credentials a host handed over on a descriptor instead of in the
 	// environment (credential fd v1). A failure exits here, fail closed.
@@ -185,10 +197,19 @@ func main() {
 		fmt.Fprintf(os.Stderr, "manvi: %v\n", err)
 		os.Exit(1)
 	}
+	// When a per-VM ephemeral credential broker is configured on Unix, install
+	// it (running the RLIMIT_MEMLOCK preflight check) and fail closed on error.
+	brokerActive, err := credentials.InstallBrokerFallbackFromEnv()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "manvi: %v\n", err)
+		os.Exit(1)
+	}
 	// Here and not in run, which tests drive: only the real process may read
 	// the Keychain.
-	installKeychainFallback()
-	os.Exit(exitStatus(os.Stdout, os.Stderr, os.Args[1:]))
+	if !brokerActive {
+		installKeychainFallback()
+	}
+	os.Exit(exitStatus(os.Stdout, os.Stderr, args))
 }
 
 // accountVersion is what `manvi account version` reports: this binary's
@@ -348,6 +369,7 @@ func run(out, notes io.Writer, args []string) error {
 	// command parses its own arguments and an unrecognised one is an error in
 	// several of them.
 	args, yolo := takeYolo(args)
+	args, _ = takeAllowUnlockedCredentials(args)
 
 	if len(args) > 0 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
 		_, _ = fmt.Fprint(out, usage)
@@ -656,6 +678,25 @@ func takeYolo(args []string) ([]string, bool) {
 	found := false
 	for _, a := range args {
 		if a == "--yolo" {
+			found = true
+			continue
+		}
+		kept = append(kept, a)
+	}
+	return kept, found
+}
+
+func takeAllowUnlockedCredentials(args []string) ([]string, bool) {
+	kept := make([]string, 0, len(args))
+	found := false
+	afterDoubleDash := false
+	for _, a := range args {
+		if a == "--" {
+			afterDoubleDash = true
+			kept = append(kept, a)
+			continue
+		}
+		if !afterDoubleDash && a == "--allow-unlocked-credentials" {
 			found = true
 			continue
 		}

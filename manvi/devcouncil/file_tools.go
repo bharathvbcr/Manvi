@@ -21,6 +21,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/safefile"
 	"github.com/bharathvbcr/Manvi/manvi/internal/rootedpath"
+	"github.com/bharathvbcr/Manvi/manvi/internal/winpath"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
@@ -79,7 +80,7 @@ func (r *Registry) resolvePath(path string) (string, error) {
 // NormalizeRepoPath resolves symlinks before judging, so a link whose target
 // escapes is reported uncontained here rather than followed later.
 func (r *Registry) containedRel(p string) (string, bool) {
-	if rootedpath.NotAbsolute(p) {
+	if rootedpath.NotAbsolute(p) || winpath.HasUnsafePath(p) {
 		return "", false
 	}
 	normalized, outside := policy.NormalizeRepoPath(r.deps.Root, p)

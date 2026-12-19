@@ -7,7 +7,7 @@ import "strings"
 // alongside contracts/serve.ops.schema.json by TestServeContractMatchesGoTypes
 // (MANVI_UPDATE_CONTRACT=1) and verified on every test run so the embedded
 // digest cannot drift from the published contract.
-var compiledContractDigest = "2b8270e10fb58e9895461a89a1d10954365e2e8199406e1af7dd25518b298f09"
+var compiledContractDigest = "4c4acde109029f1e416d009ab2f3ba8b2f5020950b9543dc2dec87c9aed2d6d4"
 
 // ContractDigest returns the compiled SHA-256 hex digest of
 // contracts/serve.ops.schema.json advertised in hello responses.

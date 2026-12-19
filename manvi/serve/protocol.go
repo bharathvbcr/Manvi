@@ -304,6 +304,14 @@ type HelloResult struct {
 	// commands when enforce_allowlist is not set: "demote" under PostureHost and
 	// "enforce" under PostureDevCouncil.
 	CommandAllowlistDefault string `json:"command_allowlist_default,omitempty"`
+	// ContractPackageVersion is the pinned @bharathvbcr/shared-contracts
+	// package version embedded in this binary at build time. Absent on older
+	// builds that predate versioned contract handshakes.
+	ContractPackageVersion string `json:"contract_package_version,omitempty"`
+	// ContractManifestDigest is the SHA-256 digest of the pinned shared
+	// contracts manifest embedded in this binary at build time. Absent on
+	// older builds that predate versioned contract handshakes.
+	ContractManifestDigest string `json:"contract_manifest_digest,omitempty"`
 	// BudgetRPC reports whether this serve process supports routing hosted
 	// provider budget checks over the host RPC channel.
 	BudgetRPC bool `json:"budget_rpc,omitempty"`

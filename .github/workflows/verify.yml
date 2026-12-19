@@ -345,6 +345,14 @@ jobs:
           path: ~/.cache/manvi-local-model
           key: local-model-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/local-model.env') }}
 
+      # Offline stack-manifest documentation parity check against vendored
+      # protocols/release-train/v1.json and protocols/schema-versions/v1.json.
+      - name: Stack docs parity check
+        if: matrix.leg == 'checks'
+        run: |
+          node scripts/gen-docs.mjs --check
+          node --test scripts/gen-docs.test.mjs
+
       # Standalone black-box NDJSON wire smoke against the compiled manvi binary,
       # independent of the Jarvis consumer checkout in the checks leg.
       - name: Serve NDJSON wire smoke

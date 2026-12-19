@@ -462,9 +462,9 @@ func TestValidateToolArguments(t *testing.T) {
 			wantErr: `field "count" must be integer`,
 		},
 		{
-			name:    "string for number",
+			name:    "non-numeric string for number",
 			schema:  schema,
-			args:    map[string]any{"name": "a", "count": 1, "ratio": "1.5"},
+			args:    map[string]any{"name": "a", "count": 1, "ratio": "not-a-number"},
 			wantErr: `field "ratio" must be number`,
 		},
 		{
