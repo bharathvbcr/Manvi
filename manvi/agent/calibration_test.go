@@ -10,6 +10,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/replay"
 	"github.com/bharathvbcr/Manvi/manvi/session"
+	"github.com/bharathvbcr/Manvi/manvi/session/sessiontest"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
@@ -328,7 +329,7 @@ func TestCalibrationSurvivesStoreSaveAndLoad(t *testing.T) {
 	wantRatio := loop1.calib.Ratio()
 	wantSamples := loop1.calib.Samples()
 
-	store := session.NewStore(t.TempDir())
+	store := sessiontest.NewStore(t, t.TempDir())
 	id, err := session.NewID()
 	if err != nil {
 		t.Fatalf("NewID: %v", err)
@@ -432,7 +433,7 @@ func TestCalibrationLegacyLogAndGuardrails(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	store := session.NewStore(t.TempDir())
+	store := sessiontest.NewStore(t, t.TempDir())
 	id, err := session.NewID()
 	if err != nil {
 		t.Fatal(err)

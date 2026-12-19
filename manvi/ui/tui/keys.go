@@ -185,12 +185,12 @@ var bindings = []Binding{
 	{Keys: []string{"/"}, Cmd: CmdSearch, Ctx: CtxScrollback, Label: "search", Hint: true},
 	{Keys: []string{"n"}, Cmd: CmdFindNext, Ctx: CtxScrollback, Label: "next match"},
 	{Keys: []string{"N"}, Cmd: CmdFindPrev, Ctx: CtxScrollback, Label: "prev match"},
-	{Keys: []string{"ctrl+k"}, Cmd: CmdScrollUp, Ctx: CtxScrollback},
-	{Keys: []string{"ctrl+j"}, Cmd: CmdScrollDown, Ctx: CtxScrollback},
-	{Keys: []string{"pgup"}, Cmd: CmdPageUp, Ctx: CtxScrollback},
-	{Keys: []string{"pgdn"}, Cmd: CmdPageDown, Ctx: CtxScrollback},
-	{Keys: []string{"ctrl+u"}, Cmd: CmdHalfPageUp, Ctx: CtxScrollback},
-	{Keys: []string{"ctrl+d"}, Cmd: CmdHalfPageDown, Ctx: CtxScrollback},
+	{Keys: []string{"ctrl+k"}, Cmd: CmdScrollUp, Ctx: CtxScrollback, Label: "scroll up"},
+	{Keys: []string{"ctrl+j"}, Cmd: CmdScrollDown, Ctx: CtxScrollback, Label: "scroll down"},
+	{Keys: []string{"pgup"}, Cmd: CmdPageUp, Ctx: CtxScrollback, Label: "page up"},
+	{Keys: []string{"pgdn"}, Cmd: CmdPageDown, Ctx: CtxScrollback, Label: "page down"},
+	{Keys: []string{"ctrl+u"}, Cmd: CmdHalfPageUp, Ctx: CtxScrollback, Label: "half page up"},
+	{Keys: []string{"ctrl+d"}, Cmd: CmdHalfPageDown, Ctx: CtxScrollback, Label: "half page down"},
 	{Keys: []string{"g", "home"}, Cmd: CmdTop, Ctx: CtxScrollback, Label: "top"},
 	{Keys: []string{"G", "end"}, Cmd: CmdBottom, Ctx: CtxScrollback, Label: "bottom"},
 	{Keys: []string{"e", "enter"}, Cmd: CmdToggleFold, Ctx: CtxScrollback, Label: "fold", Hint: true},
@@ -204,8 +204,8 @@ var bindings = []Binding{
 	// Inspector drawer.
 	{Keys: []string{"up", "k"}, Cmd: CmdScrollUp, Ctx: CtxInspector, Label: "scroll up", Hint: true},
 	{Keys: []string{"down", "j"}, Cmd: CmdScrollDown, Ctx: CtxInspector, Label: "scroll down", Hint: true},
-	{Keys: []string{"pgup"}, Cmd: CmdPageUp, Ctx: CtxInspector},
-	{Keys: []string{"pgdn"}, Cmd: CmdPageDown, Ctx: CtxInspector},
+	{Keys: []string{"pgup"}, Cmd: CmdPageUp, Ctx: CtxInspector, Label: "page up"},
+	{Keys: []string{"pgdn"}, Cmd: CmdPageDown, Ctx: CtxInspector, Label: "page down"},
 	{Keys: []string{"]"}, Cmd: CmdInspectorNextTab, Ctx: CtxInspector, Label: "next tab", Hint: true},
 	{Keys: []string{"["}, Cmd: CmdInspectorPrevTab, Ctx: CtxInspector, Label: "prev tab"},
 	{Keys: []string{"left", "h"}, Cmd: CmdInspectorStepPrev, Ctx: CtxInspector, Label: "prev step"},
@@ -234,7 +234,7 @@ var bindings = []Binding{
 	{Keys: []string{"alt+k"}, Cmd: CmdClearQueue, Ctx: CtxGlobal, Label: "clear queue"},
 	{Keys: []string{"tab"}, Cmd: CmdFocusToggle, Ctx: CtxGlobal, Label: "focus", Hint: true},
 	{Keys: []string{"ctrl+p"}, Cmd: CmdPalette, Ctx: CtxGlobal, Label: "commands", Hint: true},
-	{Keys: []string{"f1", "ctrl+x"}, Cmd: CmdHelp, Ctx: CtxGlobal, Label: "keys"},
+	{Keys: []string{"f1"}, Cmd: CmdHelp, Ctx: CtxGlobal, Label: "keys"},
 	{Keys: []string{"ctrl+q"}, Cmd: CmdQuit, Ctx: CtxGlobal, Label: "quit"},
 	{Keys: []string{"ctrl+n"}, Cmd: CmdNewSession, Ctx: CtxGlobal, Label: "new session"},
 	{Keys: []string{"ctrl+f"}, Cmd: CmdSearch, Ctx: CtxGlobal, Label: "search"},
@@ -423,7 +423,7 @@ func (a *App) key(binding string) []Effect {
 	case CmdSuspend:
 		return []Effect{EffectSuspend{}}
 	case CmdHelp:
-		a.overlay = HelpOverlay()
+		a.overlay = HelpOverlay(a.menuCommands()...)
 		return nil
 	case CmdPalette:
 		a.openPalette()

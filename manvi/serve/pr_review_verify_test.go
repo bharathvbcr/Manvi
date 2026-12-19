@@ -350,3 +350,144 @@ func TestPRReviewRequiredCheckArgvZeroIsResolvedOutsideTheCheckout(t *testing.T)
 		t.Fatalf("required check missing from verification: %+v", res.Verification)
 	}
 }
+
+func TestAffectedTestsZeroPathsEmitsExplicitNotRunWithDistinctReasons(t *testing.T) {
+	root := t.TempDir()
+	runFlag := true
+	mod := &PRReviewModule{
+		Deps: PRReviewDeps{
+			AllowVerificationExec: true,
+			RunVerificationCmd: func(_ context.Context, _ string, _ []string, _ time.Duration) PRVerifyCmdResult {
+				t.Fatal("command runner must not be invoked when zero test paths exist")
+				return PRVerifyCmdResult{}
+			},
+		},
+	}
+
+	cases := []struct {
+		name        string
+		blast       *mapclient.Blast
+		wantContain string
+	}{
+		{
+			name:        "nil_blast",
+			blast:       nil,
+			wantContain: "devmap blast unavailable",
+		},
+		{
+			name: "incomplete_blast_not_complete",
+			blast: &mapclient.Blast{
+				Complete: false,
+			},
+			wantContain: "devmap blast incomplete",
+		},
+		{
+			name: "incomplete_blast_with_unavailable",
+			blast: &mapclient.Blast{
+				Complete:    true,
+				Unavailable: []mapclient.BlastUnavailable{{Kind: "impact_incomplete"}},
+			},
+			wantContain: "devmap blast incomplete",
+		},
+		{
+			name: "incomplete_blast_with_unattributed",
+			blast: &mapclient.Blast{
+				Complete:     true,
+				Unattributed: []mapclient.BlastUnattributed{{Path: "pkg/a.go", Reason: "file_not_indexed"}},
+			},
+			wantContain: "devmap blast incomplete",
+		},
+		{
+			name: "clean_complete_blast",
+			blast: &mapclient.Blast{
+				Complete: true,
+			},
+			wantContain: "devmap blast complete",
+		},
+	}
+
+	reasons := make(map[string]string, len(cases))
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			v := mod.runPRVerificationChecks(
+				context.Background(),
+				root,
+				PRReviewCoverage{Measured: false, Status: PRCheckNotRun},
+				tc.blast,
+				nil,
+				PRReviewParams{RunAffectedTests: &runFlag},
+				PRCheckPassed,
+				"",
+			)
+			var found *PRVerificationCheck
+			for i := range v.Checks {
+				if v.Checks[i].Name == "affected_tests" {
+					found = &v.Checks[i]
+					break
+				}
+			}
+			if found == nil {
+				t.Fatalf("expected explicit affected_tests check, got %+v", v.Checks)
+			}
+			if found.Kind != PRCheckKindAffectedTests || found.Status != PRCheckNotRun {
+				t.Fatalf("affected_tests = %+v, want kind=%q status=%q", *found, PRCheckKindAffectedTests, PRCheckNotRun)
+			}
+			if !strings.Contains(found.Reason, tc.wantContain) {
+				t.Fatalf("reason = %q, want substring %q", found.Reason, tc.wantContain)
+			}
+			reasons[tc.name] = found.Reason
+
+			verdict := prVerdict(prgate.Report{Outcome: prgate.OutcomeSuccess}, 2, 2, nil, 0, nil, 0, "", 0, v.Checks)
+			if verdict.Recommendation != PRVerdictNeedsReview {
+				t.Fatalf("verdict = %+v, want %q", verdict, PRVerdictNeedsReview)
+			}
+		})
+	}
+
+	if reasons["nil_blast"] == reasons["incomplete_blast_not_complete"] ||
+		reasons["nil_blast"] == reasons["clean_complete_blast"] ||
+		reasons["incomplete_blast_not_complete"] == reasons["clean_complete_blast"] {
+		t.Fatalf("expected distinct reasons for nil, incomplete, and clean blast, got %+v", reasons)
+	}
+}
+
+func TestPRGateV2ChecksConsumption(t *testing.T) {
+	v2JSON := []byte(`{
+		"schema": "devcouncil.pr_gate/v2",
+		"outcome": "success",
+		"checks": [
+			{"name": "assert_free_test", "status": "not_applicable", "reason_code": "no_supported_ast_files"},
+			{"name": "binary_scan", "status": "not_run", "reason_code": "binary_scan_degraded"},
+			{"name": "diff_coverage", "status": "passed"},
+			{"name": "secret_scan", "status": "failed", "reason_code": "findings_detected"}
+		]
+	}`)
+
+	checks := parsePRGateV2Checks(v2JSON)
+	if len(checks) != 4 {
+		t.Fatalf("len(checks) = %d, want 4: %+v", len(checks), checks)
+	}
+
+	cov := applyPRGateV2ChecksToCoverage(checks, "cover.out", PRReviewCoverage{Measured: false, Status: PRCheckNotRun})
+	if !cov.Measured || cov.Status != PRCheckPassed || cov.SkippedReason != "" {
+		t.Fatalf("coverage from v2 passed diff_coverage = %+v, want measured/passed", cov)
+	}
+
+	var raised []string
+	var maxTo string
+	rank := map[string]int{PRVerdictNoConcerns: 0, PRVerdictNeedsReview: 1, PRVerdictChangesRequired: 2}
+	maxTo = PRVerdictNoConcerns
+	prVerdictApplyGateChecks(func(to, why string) {
+		if rank[to] > rank[maxTo] {
+			maxTo = to
+		}
+		raised = append(raised, why)
+	}, checks, prgate.OutcomeSuccess)
+
+	if maxTo != PRVerdictChangesRequired {
+		t.Fatalf("maxTo = %q, want %q (raised=%v)", maxTo, PRVerdictChangesRequired, raised)
+	}
+	if len(raised) != 2 {
+		t.Fatalf("expected 2 raised reasons (binary_scan not_run + secret_scan failed), got %v", raised)
+	}
+}

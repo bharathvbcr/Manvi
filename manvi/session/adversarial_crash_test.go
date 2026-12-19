@@ -14,7 +14,7 @@ func TestAdvFirstSaveKillChild(t *testing.T) {
 	if dir == "" || step == "" {
 		t.Skip("only run as the child of the first-save kill test")
 	}
-	store := NewStore(dir)
+	store := newTestStore(t, dir)
 	log := NewLog()
 	appendTurn(t, log, "only")
 	store.writeStep = func(at string) {
@@ -52,7 +52,7 @@ func TestAdvFirstSaveKilledPartWay(t *testing.T) {
 			if err := cmd.Run(); !errors.As(err, &exit) {
 				t.Fatalf("child not killed: %v", err)
 			}
-			_, report, err := NewStore(dir).Load(crashID)
+			_, report, err := newTestStore(t, dir).Load(crashID)
 			if tc.loaded {
 				if err != nil || report.Turns != 1 {
 					t.Fatalf("killed at %q: turns=%d err=%v, want a loadable 1-turn session", tc.step, report.Turns, err)
@@ -70,7 +70,7 @@ func TestAdvFirstSaveKilledPartWay(t *testing.T) {
 // writeStep is read inside Save under s.mu but written by tests without it;
 // concurrent Saves on one Store with the seam unset must be race-free.
 func TestAdvConcurrentSavesDoNotRaceOnTheSeam(t *testing.T) {
-	store := NewStore(t.TempDir())
+	store := newTestStore(t, t.TempDir())
 	done := make(chan struct{})
 	for i := 0; i < 4; i++ {
 		go func() {
