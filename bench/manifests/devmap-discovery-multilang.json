@@ -1,0 +1,250 @@
+{
+  "external_suite": "devmap-discovery-multilang",
+  "external_suite_version": "1.0.0",
+  "external_split_id": "goreleaser-hono-pdm-9",
+  "tasks": [
+    {
+      "name": "goreleaser-mcp-meta-nil",
+      "kind": "shell",
+      "language": "go",
+      "hidden": "devmap-discovery-multilang-tests/goreleaser-mcp-meta-nil.patch",
+      "timeout": 180,
+      "blurb": "guard missing official metadata on GoReleaser MCP registry publish",
+      "protect": [
+        "internal/pipe/mcp/mcp_test.go"
+      ],
+      "repo": {
+        "url": "https://github.com/goreleaser/goreleaser.git",
+        "commit": "1786c413e560b715648ec0a463a135932aa11d10"
+      },
+      "verify_command": [
+        "env",
+        "GOTOOLCHAIN=auto",
+        "go",
+        "test",
+        "-count=1",
+        "./internal/pipe/mcp/"
+      ],
+      "regression_commands": [
+        "GOTOOLCHAIN=auto go test -count=1 ./internal/pipe/mcp/..."
+      ],
+      "prompt": "Defect in GoReleaser's MCP registry publishing step. When an MCP registry server returns a 2xx JSON response whose metadata section is missing, null, or lacks the official registry status block, publishing panics with a nil pointer dereference instead of failing cleanly. It should return a non-retryable error without panicking and without recording a publish summary entry. Find the cause in the source code and fix it. Keep the change focused on this defect. You may build and run tests; the result is graded by tests you cannot see."
+    },
+    {
+      "name": "goreleaser-git-no-remotes",
+      "kind": "shell",
+      "language": "go",
+      "hidden": "devmap-discovery-multilang-tests/goreleaser-git-no-remotes.patch",
+      "timeout": 180,
+      "blurb": "warn and leave git remote URL empty when repository has no remotes",
+      "protect": [
+        "internal/pipe/git/git_test.go"
+      ],
+      "repo": {
+        "url": "https://github.com/goreleaser/goreleaser.git",
+        "commit": "9d42cc4446ae70264cb3690e3341b6819471700f"
+      },
+      "verify_command": [
+        "env",
+        "GOTOOLCHAIN=auto",
+        "go",
+        "test",
+        "-count=1",
+        "-run",
+        "TestNoRemote",
+        "./internal/pipe/git/"
+      ],
+      "regression_commands": [
+        "GOTOOLCHAIN=auto go test -count=1 ./internal/pipe/git/..."
+      ],
+      "prompt": "Defect in GoReleaser's git metadata pipe. When a repository checkout has no git remotes configured (common in CI environments that fetch only a commit), resolving the remote URL causes the git pipe to fail with an error instead of succeeding. When the repository has no remotes, log a warning and leave the git remote URL empty while still failing on other git errors. Find the cause in the source code and fix it. Keep the change focused on this defect. You may build and run tests; the result is graded by tests you cannot see."
+    },
+    {
+      "name": "goreleaser-winget-nonascii",
+      "kind": "shell",
+      "language": "go",
+      "hidden": "devmap-discovery-multilang-tests/goreleaser-winget-nonascii.patch",
+      "timeout": 180,
+      "blurb": "use lowercased first Unicode character for non-ASCII winget package IDs",
+      "protect": [
+        "internal/pipe/winget/winget_test.go"
+      ],
+      "repo": {
+        "url": "https://github.com/goreleaser/goreleaser.git",
+        "commit": "e08416a1b5309619e1575889ece03f2f37ff4e43"
+      },
+      "verify_command": [
+        "env",
+        "GOTOOLCHAIN=auto",
+        "go",
+        "test",
+        "-count=1",
+        "./internal/pipe/winget/"
+      ],
+      "regression_commands": [
+        "GOTOOLCHAIN=auto go test -count=1 ./internal/pipe/winget/..."
+      ],
+      "prompt": "Defect in GoReleaser's Windows package manager manifest generator. When a package identifier starts with a non-ASCII Unicode letter (for example an accented character), the default manifest folder path takes the first UTF-8 byte instead of the first character, producing a garbled directory name. The default path must use the lowercased first Unicode character of the package identifier while leaving ASCII identifiers unchanged. Find the cause in the source code and fix it. Keep the change focused on this defect. You may build and run tests; the result is graded by tests you cannot see."
+    },
+    {
+      "name": "hono-etag-quoted-commas",
+      "kind": "shell",
+      "language": "typescript",
+      "hidden": "devmap-discovery-multilang-tests/hono-etag-quoted-commas.patch",
+      "timeout": 120,
+      "blurb": "preserve commas inside quoted entity tags in Hono If-None-Match parsing",
+      "protect": [
+        "src/middleware/etag/index.test.ts"
+      ],
+      "repo": {
+        "url": "https://github.com/honojs/hono.git",
+        "commit": "2b3f65a7a73ec6f38323823ad09f9be90019e287"
+      },
+      "verify_command": [
+        "bun",
+        "test",
+        "src/middleware/etag/index.test.ts"
+      ],
+      "regression_commands": [
+        "bun test src/middleware/etag/index.test.ts src/middleware/cors/index.test.ts"
+      ],
+      "prompt": "Defect in Hono's conditional-request entity tag middleware. When an incoming If-None-Match header contains a quoted entity tag that itself includes a comma inside the quotes, splitting the header breaks the tag apart so a matching response does not return 304 Not Modified. Quoted entity tags containing commas must be parsed intact. Find the cause in the source code and fix it. Keep the change focused on this defect. You may build and run tests; the result is graded by tests you cannot see."
+    },
+    {
+      "name": "hono-etag-retained-case",
+      "kind": "shell",
+      "language": "typescript",
+      "hidden": "devmap-discovery-multilang-tests/hono-etag-retained-case.patch",
+      "timeout": 120,
+      "blurb": "match retained 304 response headers case-insensitively in Hono etag middleware",
+      "protect": [
+        "src/middleware/etag/index.test.ts"
+      ],
+      "repo": {
+        "url": "https://github.com/honojs/hono.git",
+        "commit": "c437d7569219a21e45fa81797749e8f34fe19dcc"
+      },
+      "verify_command": [
+        "bun",
+        "test",
+        "src/middleware/etag/index.test.ts"
+      ],
+      "regression_commands": [
+        "bun test src/middleware/etag/index.test.ts src/middleware/cors/index.test.ts"
+      ],
+      "prompt": "Defect in Hono's conditional-request entity tag middleware. When a caller configures extra response headers to retain on 304 Not Modified responses using mixed or uppercase header names, those headers are dropped because header names are compared case-sensitively against lowercased response headers. Retained header matching must be case-insensitive. Find the cause in the source code and fix it. Keep the change focused on this defect. You may build and run tests; the result is graded by tests you cannot see."
+    },
+    {
+      "name": "hono-cors-vary-origin",
+      "kind": "shell",
+      "language": "typescript",
+      "hidden": "devmap-discovery-multilang-tests/hono-cors-vary-origin.patch",
+      "timeout": 120,
+      "blurb": "append Origin to Vary header on OPTIONS preflight responses in Hono CORS middleware",
+      "protect": [
+        "src/middleware/cors/index.test.ts"
+      ],
+      "repo": {
+        "url": "https://github.com/honojs/hono.git",
+        "commit": "546eca0c402a031aaeb4a3b422c5d9cb87fe1576"
+      },
+      "verify_command": [
+        "bun",
+        "test",
+        "src/middleware/cors/index.test.ts"
+      ],
+      "regression_commands": [
+        "bun test src/middleware/cors/index.test.ts src/middleware/etag/index.test.ts"
+      ],
+      "prompt": "Defect in Hono's cross-origin resource sharing middleware. On OPTIONS preflight requests with a non-wildcard origin configuration, setting the Vary response header overwrites any previously added Vary values (such as Access-Control-Request-Headers or headers set by earlier middleware) instead of appending Origin to the existing Vary header. Append Origin to Vary on preflight responses so existing Vary values are preserved. Find the cause in the source code and fix it. Keep the change focused on this defect. You may build and run tests; the result is graded by tests you cannot see."
+    },
+    {
+      "name": "pdm-empty-marker-pyspec",
+      "kind": "shell",
+      "language": "python",
+      "hidden": "devmap-discovery-multilang-tests/pdm-empty-marker-pyspec.patch",
+      "timeout": 120,
+      "blurb": "handle empty environment markers gracefully in PDM split_pyspec",
+      "protect": [
+        "tests/models/test_marker.py"
+      ],
+      "repo": {
+        "url": "https://github.com/pdm-project/pdm.git",
+        "commit": "be65f30571a5245c2dd39f660f702b17912f4403"
+      },
+      "verify_command": [
+        "env",
+        "PYTHONPATH=src",
+        "python3",
+        "-m",
+        "pytest",
+        "-q",
+        "tests/models/test_marker.py"
+      ],
+      "regression_commands": [
+        "PYTHONPATH=src python3 -m pytest -q tests/models/test_marker.py"
+      ],
+      "prompt": "Defect in PDM's environment marker handling. When splitting a Python version specifier out of an empty environment marker, the operation crashes or fails to return an empty marker paired with an unbounded Python specifier. Empty markers should be handled gracefully without error. Find the cause in the source code and fix it. Keep the change focused on this defect. You may build and run tests; the result is graded by tests you cannot see."
+    },
+    {
+      "name": "pdm-ssl-context-cert",
+      "kind": "shell",
+      "language": "python",
+      "hidden": "devmap-discovery-multilang-tests/pdm-ssl-context-cert.patch",
+      "timeout": 120,
+      "blurb": "build fresh SSLContext for custom CA bundles and client certs in PDM HTTP session",
+      "protect": [
+        "tests/models/test_session.py"
+      ],
+      "repo": {
+        "url": "https://github.com/pdm-project/pdm.git",
+        "commit": "626c6aa6edba5eacf89dc0694cf5c3e5a666cc39"
+      },
+      "verify_command": [
+        "env",
+        "PYTHONPATH=src",
+        "python3",
+        "-m",
+        "pytest",
+        "-q",
+        "-k",
+        "not cached_responses and not cache_survives",
+        "tests/models/test_session.py"
+      ],
+      "regression_commands": [
+        "PYTHONPATH=src python3 -m pytest -q -k 'not cached_responses and not cache_survives' tests/models/test_session.py"
+      ],
+      "prompt": "Defect in PDM's HTTP session transport setup for custom TLS configuration. Combining a custom CA certificate bundle with a client certificate raises a TypeError or mutates the shared module-level SSL context in place, and an empty client key string is not normalized to None. Build a fresh SSL context when configuring custom CA bundles and client certificates. Find the cause in the source code and fix it. Keep the change focused on this defect. You may build and run tests; the result is graded by tests you cannot see."
+    },
+    {
+      "name": "pdm-uvx-update-check",
+      "kind": "shell",
+      "language": "python",
+      "hidden": "devmap-discovery-multilang-tests/pdm-uvx-update-check.patch",
+      "timeout": 120,
+      "blurb": "skip update checks under uvx and detect uv tool installations in PDM CLI",
+      "protect": [
+        "tests/cli/test_utils.py"
+      ],
+      "repo": {
+        "url": "https://github.com/pdm-project/pdm.git",
+        "commit": "d2e09414e17c71a2f4ebd1af9949fa4d9a520117"
+      },
+      "verify_command": [
+        "env",
+        "PYTHONPATH=src",
+        "python3",
+        "-m",
+        "pytest",
+        "-q",
+        "-k",
+        "uvx or uv_tool",
+        "tests/cli/test_utils.py"
+      ],
+      "regression_commands": [
+        "PYTHONPATH=src python3 -m pytest -q -k 'uvx or uv_tool' tests/cli/test_utils.py"
+      ],
+      "prompt": "Defect in PDM's CLI self-update check. When PDM is invoked through uvx (running out of an ephemeral cache directory) or installed as a uv tool, the update checker still prompts for updates or suggests the wrong upgrade command. Running via uvx should skip update checks, and uv tool installations should be detected and given the appropriate upgrade suggestion. Find the cause in the source code and fix it. Keep the change focused on this defect. You may build and run tests; the result is graded by tests you cannot see."
+    }
+  ]
+}
