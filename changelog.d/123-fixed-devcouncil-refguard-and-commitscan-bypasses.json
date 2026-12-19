@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "Refguard now inspects non-commit ref targets (raw blobs, trees, and annotated tags peeling to blobs or trees) against secret blobs, values, and path patterns, rolling back matching refs and failing closed when a tree exceeds its inspection cap. Commitscan now walks collapsed ignored directories within bounded entry caps (skipping known package caches and emitting an ignored_dir_cap note if capped), extracts JSON credential values using encoding/json, and strips unquoted inline `#` comments and trailing commas before unquoting `.env` values."
+}
