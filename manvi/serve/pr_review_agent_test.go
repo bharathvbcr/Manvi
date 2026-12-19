@@ -23,7 +23,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/bedrock"
-	sesslog "github.com/bharathvbcr/Manvi/manvi/session"
+	"github.com/bharathvbcr/Manvi/manvi/session/sessiontest"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
@@ -101,7 +101,7 @@ func TestPRReviewAgentSessionStoreLeaseAndReadOnlyTools(t *testing.T) {
 	root, base, head := linearRepo(t, "package main\n\n// A returns two.\nfunc A() int { return 2 }\n")
 	fakeStore := &fakePRReviewStore{}
 	fakeGrep := &fakePRReviewGrepClient{}
-	sessStore := sesslog.NewStore(t.TempDir())
+	sessStore := sessiontest.NewStore(t, t.TempDir())
 
 	var (
 		mu             sync.Mutex

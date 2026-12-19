@@ -133,6 +133,27 @@ func pagesFor(n int) int {
 // and carrying on would mean scrubbing nothing while reporting that it works.
 //
 // discard releases a result that arrives after the caller stopped waiting.
+// CheckLockedMemoryPreflight verifies that this process can lock at least pages
+// pages of memory right now. When it cannot (e.g. RLIMIT_MEMLOCK=0 in a
+// container), it fails closed with ErrLockedMemory and actionable remediation
+// guidance.
+func CheckLockedMemoryPreflight(pages int) error {
+	if pages < 1 {
+		pages = 1
+	}
+	if err := lockedMemoryProbe(pages); err != nil {
+		return formatLockedMemoryError(pages, err)
+	}
+	return nil
+}
+
+func formatLockedMemoryError(pages int, cause error) error {
+	if hint := lockedMemoryRemediation(); hint != "" {
+		return fmt.Errorf("%w: %d page(s) could not be locked: %w (%s)", ErrLockedMemory, pages, cause, hint)
+	}
+	return fmt.Errorf("%w: %d page(s) could not be locked: %w", ErrLockedMemory, pages, cause)
+}
+
 func guarded[T any](pages int, op func() T, discard func(T)) (T, error) {
 	var zero T
 	if n := memguardStuck.Load(); n > 0 {
@@ -147,8 +168,7 @@ func guarded[T any](pages int, op func() T, discard func(T)) (T, error) {
 	}
 	if err := lockedMemoryProbe(pages); err != nil {
 		<-memguardSlot
-		soft, _, unlimited, known := memlockLimits()
-		return zero, fmt.Errorf("%w: %d page(s) could not be locked (%s): %w", ErrLockedMemory, pages, memlockRemediation(soft, unlimited, known), err)
+		return zero, formatLockedMemoryError(pages, err)
 	}
 
 	type outcome struct {

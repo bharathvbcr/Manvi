@@ -257,6 +257,12 @@ func (v *AgentView) Apply(ev ui.Event) {
 		if ev.Model != "" {
 			v.Status.Model = ev.Model
 		}
+		if ev.WorkspaceRoot != "" {
+			v.Status.WorkspaceRoot = ev.WorkspaceRoot
+		}
+		if ev.GitBranch != "" {
+			v.Status.GitBranch = ev.GitBranch
+		}
 	case ui.KindUsage:
 		v.committedIn += ev.InputTokens
 		v.committedOut += ev.OutputTokens

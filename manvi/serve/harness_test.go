@@ -1,6 +1,7 @@
 package serve
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -291,6 +292,61 @@ func TestHarnessResolveRefusesAMalformedRequest(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestHarnessResolveRejectsEnvelopeDuplicatesWhilePreservingInlineRefusal(t *testing.T) {
+	r := newTestResolver(t)
+	opts := Options{HardRules: true, Modules: []Module{HarnessModule{Resolver: r}}}
+
+	badRequests := map[string]string{
+		"top-level dup session_id": `{"session_id":"a","session_id":"b","provider":"local","spec":{"kind":"named","name":"registered"}}`,
+		"top-level escaped dup":    `{"session_id":"a","provid\u0065r":"local","provider":"local","spec":{"kind":"named","name":"registered"}}`,
+		"top-level dup spec":       `{"session_id":"a","provider":"local","spec":{"kind":"named","name":"registered"},"spec":{"kind":"named","name":"registered"}}`,
+		"spec dup kind":            `{"session_id":"a","provider":"local","spec":{"kind":"named","kind":"inline","name":"registered"}}`,
+		"spec dup name":            `{"session_id":"a","provider":"local","spec":{"kind":"named","name":"a","name":"registered"}}`,
+		"spec dup inline":          `{"session_id":"a","provider":"local","spec":{"kind":"inline","inline":{"name":"x"},"inline":{"name":"y"}}}`,
+		"case-folded top key":      `{"SESSION_ID":"a","provider":"local","spec":{"kind":"named","name":"registered"}}`,
+		"case-folded spec key":     `{"session_id":"a","provider":"local","spec":{"Kind":"named","name":"registered"}}`,
+		"invalid utf8":             "{\"session_id\":\"a\xff\",\"provider\":\"local\",\"spec\":{\"kind\":\"named\",\"name\":\"registered\"}}",
+		"lone surrogate":           `{"session_id":"a\ud800","provider":"local","spec":{"kind":"named","name":"registered"}}`,
+		"null params":              `null`,
+		"trailing data":            `{"session_id":"a","provider":"local","spec":{"kind":"named","name":"registered"}} {}`,
+	}
+
+	for name, rawParams := range badRequests {
+		t.Run("bad_request/"+name, func(t *testing.T) {
+			srv := New(&strings.Builder{}, opts)
+			_, opErr := srv.handle(context.Background(), Request{
+				ID:     "hr-" + name,
+				Op:     OpHarnessResolve,
+				Params: json.RawMessage(rawParams),
+			})
+			if opErr == nil || opErr.Code != ErrBadRequest {
+				t.Fatalf("harness.resolve(%s) = %+v, want E_BAD_REQUEST", name, opErr)
+			}
+		})
+	}
+
+	// Duplicate keys inside spec.inline sent over the NDJSON wire stream must
+	// pass frame decoding and the router gate and return E_HARNESS_REFUSED.
+	t.Run("inline_dup_over_ndjson", func(t *testing.T) {
+		var out strings.Builder
+		srv := New(&out, opts)
+		line := `{"id":"hr-inline-dup","op":"harness.resolve","params":{"session_id":"s","provider":"local","spec":{"kind":"inline","inline":{"name":"x","name":"y"}}}}` + "\n"
+		if err := srv.Serve(context.Background(), strings.NewReader(line)); err != nil {
+			t.Fatalf("Serve error = %v", err)
+		}
+		var resp Response
+		if err := json.Unmarshal([]byte(strings.TrimSpace(out.String())), &resp); err != nil {
+			t.Fatalf("unmarshal response %q: %v", out.String(), err)
+		}
+		if resp.OK || resp.Error == nil || resp.Error.Code != ErrHarnessRefused {
+			t.Fatalf("harness.resolve(inline dup) = %+v, want E_HARNESS_REFUSED", resp)
+		}
+		if resp.ID != "hr-inline-dup" {
+			t.Fatalf("response id = %q, want %q", resp.ID, "hr-inline-dup")
+		}
+	})
 }
 
 func TestHarnessResolveReportsAbsenceDistinctlyFromRefusal(t *testing.T) {

@@ -32,7 +32,7 @@ func TestSaveKillChild(t *testing.T) {
 	if dir == "" || step == "" {
 		t.Skip("only run as the child of the kill test")
 	}
-	store := NewStore(dir)
+	store := newTestStore(t, dir)
 	log, _, err := store.Load(crashID)
 	if err != nil {
 		t.Fatal(err)
@@ -79,7 +79,7 @@ func TestASaveKilledPartWayLeavesALoadableSession(t *testing.T) {
 	for _, tc := range steps {
 		t.Run(tc.step, func(t *testing.T) {
 			dir := t.TempDir()
-			seed := NewStore(dir)
+			seed := newTestStore(t, dir)
 			log := NewLog()
 			appendTurn(t, log, "first")
 			if _, err := seed.Save(crashID, log); err != nil {
@@ -107,7 +107,7 @@ func TestASaveKilledPartWayLeavesALoadableSession(t *testing.T) {
 
 			check := func(label string) int {
 				t.Helper()
-				store := NewStore(dir)
+				store := newTestStore(t, dir)
 				got, report, err := store.Load(crashID)
 				if err != nil {
 					t.Fatalf("%s: a save killed at %q left an unloadable session: %v", label, tc.step, err)
@@ -125,7 +125,7 @@ func TestASaveKilledPartWayLeavesALoadableSession(t *testing.T) {
 			generation := check("after the kill")
 
 			// The next run resumes from what survived and saves on top of it.
-			store := NewStore(dir)
+			store := newTestStore(t, dir)
 			resumed, _, err := store.Load(crashID)
 			if err != nil {
 				t.Fatal(err)

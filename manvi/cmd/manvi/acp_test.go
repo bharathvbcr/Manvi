@@ -79,7 +79,7 @@ func TestACPInitializeNewSessionPromptAndStreaming(t *testing.T) {
 		},
 	})
 	initResp := readJSONLine(t, reader)
-	res := initResp["result"].(map[string]any)
+	res := acpResult(t, initResp)
 	if int(res["protocolVersion"].(float64)) != 1 {
 		t.Fatalf("protocolVersion = %v, want 1", res["protocolVersion"])
 	}
@@ -89,10 +89,10 @@ func TestACPInitializeNewSessionPromptAndStreaming(t *testing.T) {
 		"jsonrpc": "2.0",
 		"id":      2,
 		"method":  "session/new",
-		"params":  map[string]any{"cwd": "/tmp"},
+		"params":  map[string]any{"cwd": t.TempDir()},
 	})
 	newResp := readJSONLine(t, reader)
-	sessionID := newResp["result"].(map[string]any)["sessionId"].(string)
+	sessionID := acpResult(t, newResp)["sessionId"].(string)
 	if sessionID == "" {
 		t.Fatal("empty sessionId")
 	}
@@ -127,7 +127,7 @@ func TestACPInitializeNewSessionPromptAndStreaming(t *testing.T) {
 	if finalResp == nil {
 		t.Fatal("did not receive final session/prompt response")
 	}
-	if finalResp["result"].(map[string]any)["stopReason"] != "end_turn" {
+	if acpResult(t, finalResp)["stopReason"] != "end_turn" {
 		t.Fatalf("stopReason = %v, want end_turn", finalResp["result"])
 	}
 	wantUpdates := []string{"agent_thought_chunk", "tool_call", "tool_call_update", "agent_message_chunk"}
@@ -185,8 +185,8 @@ func TestACPPermissionFailClosedAndHardDeny(t *testing.T) {
 		_, _ = clientToSrvW.Write(append(b, '\n'))
 	}
 
-	writeReq(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": map[string]any{"cwd": "/tmp"}})
-	sessionID := readJSONLine(t, reader)["result"].(map[string]any)["sessionId"].(string)
+	writeReq(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": map[string]any{"cwd": t.TempDir()}})
+	sessionID := acpResult(t, readJSONLine(t, reader))["sessionId"].(string)
 
 	writeReq(map[string]any{
 		"jsonrpc": "2.0",
@@ -226,7 +226,7 @@ func TestACPPermissionFailClosedAndHardDeny(t *testing.T) {
 
 	// Prompt completes.
 	promptResp := readJSONLine(t, reader)
-	if promptResp["result"].(map[string]any)["stopReason"] != "end_turn" {
+	if acpResult(t, promptResp)["stopReason"] != "end_turn" {
 		t.Fatalf("unexpected prompt response: %v", promptResp)
 	}
 
@@ -268,8 +268,8 @@ func TestACPSessionCancel(t *testing.T) {
 		_, _ = clientToSrvW.Write(append(b, '\n'))
 	}
 
-	writeReq(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": map[string]any{"cwd": "/tmp"}})
-	sessionID := readJSONLine(t, reader)["result"].(map[string]any)["sessionId"].(string)
+	writeReq(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": map[string]any{"cwd": t.TempDir()}})
+	sessionID := acpResult(t, readJSONLine(t, reader))["sessionId"].(string)
 
 	writeReq(map[string]any{
 		"jsonrpc": "2.0",
@@ -294,7 +294,7 @@ func TestACPSessionCancel(t *testing.T) {
 	})
 
 	resp := readJSONLine(t, reader)
-	if resp["result"].(map[string]any)["stopReason"] != "cancelled" {
+	if acpResult(t, resp)["stopReason"] != "cancelled" {
 		t.Fatalf("stopReason = %v, want cancelled", resp["result"])
 	}
 
@@ -975,8 +975,8 @@ func TestACPMultiTurnStreamingSingleObserverAndMonotonicToolIDs(t *testing.T) {
 		return nil
 	}
 
-	writeReq(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": map[string]any{"cwd": "/tmp"}})
-	sessionID := readJSONLine(t, reader)["result"].(map[string]any)["sessionId"].(string)
+	writeReq(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": map[string]any{"cwd": t.TempDir()}})
+	sessionID := acpResult(t, readJSONLine(t, reader))["sessionId"].(string)
 
 	for turn, wantToolID := range []string{"tc-1", "tc-2"} {
 		reqID := turn + 2
@@ -1075,8 +1075,8 @@ func TestACPCancelledTurnResetsActiveToolID(t *testing.T) {
 		_, _ = clientToSrvW.Write(append(b, '\n'))
 	}
 
-	writeReq(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": map[string]any{"cwd": "/tmp"}})
-	sessionID := readJSONLine(t, reader)["result"].(map[string]any)["sessionId"].(string)
+	writeReq(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": map[string]any{"cwd": t.TempDir()}})
+	sessionID := acpResult(t, readJSONLine(t, reader))["sessionId"].(string)
 
 	// Turn 1: starts tool call tc-1 then gets cancelled before ToolResult.
 	writeReq(map[string]any{
@@ -1105,7 +1105,7 @@ func TestACPCancelledTurnResetsActiveToolID(t *testing.T) {
 		"params":  map[string]any{"sessionId": sessionID},
 	})
 	cancelResp := readJSONLine(t, reader)
-	if cancelResp["result"].(map[string]any)["stopReason"] != "cancelled" {
+	if acpResult(t, cancelResp)["stopReason"] != "cancelled" {
 		t.Fatalf("turn 1 stopReason = %v, want cancelled", cancelResp["result"])
 	}
 
@@ -1805,4 +1805,18 @@ func TestACPTurnOutcomeStandardStopReasons(t *testing.T) {
 			}
 		})
 	}
+}
+
+// acpResult returns a response's result object, failing the test with the
+// response it got when there is none. A bare type assertion panicked instead,
+// and a panic ends the test binary, taking every later test in the package
+// with it: on Windows, where "/tmp" is not an absolute cwd and session/new
+// refused it, that hid the rest of the package's results.
+func acpResult(t *testing.T, resp map[string]any) map[string]any {
+	t.Helper()
+	res, ok := resp["result"].(map[string]any)
+	if !ok {
+		t.Fatalf("response has no result object: %v", resp)
+	}
+	return res
 }

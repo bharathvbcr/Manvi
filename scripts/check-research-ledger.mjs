@@ -71,6 +71,9 @@ const STUDY_ID_RE = /^[a-z0-9][a-z0-9-]*$/;
 const STUDY_PATH_RE = /^docs\/research\/[a-z0-9][a-z0-9-]*\.md$/;
 const CARGO_EXP_FEATURE_RE = /^exp-[a-z0-9][a-z0-9_-]*$/;
 const RUST_CFG_EXP_RE = /feature\s*=\s*"(exp-[a-z0-9][a-z0-9_-]*)"/g;
+const GO_BUILD_LINE_RE = /^\s*\/\/go:build\b(.*)$/gm;
+const GO_BUILD_RESEARCH_TAG_RE = /\b(research_[a-z0-9_]+)\b/g;
+const RESEARCH_ENV_LITERAL_RE = /["'`]([A-Z][A-Z0-9]*_RESEARCH_[A-Z0-9_]+)["'`]/g;
 
 const IGNORED_DIRS = new Set([
   ".git",
@@ -93,6 +96,8 @@ export function expectedStudyPathForFlag(flag) {
   if (slug.startsWith("DEVMAP_EXP_")) slug = slug.slice("DEVMAP_EXP_".length);
   else if (slug.startsWith("MANVI_EXP_")) slug = slug.slice("MANVI_EXP_".length);
   else if (slug.startsWith("exp-")) slug = slug.slice("exp-".length);
+  else if (slug.startsWith("research_")) slug = slug.slice("research_".length);
+  else if (/^[A-Z][A-Z0-9]*_RESEARCH_/.test(slug)) slug = slug.replace(/^[A-Z][A-Z0-9]*_RESEARCH_/, "");
   slug = slug.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
   return `docs/research/${slug || "unnamed"}.md`;
 }
@@ -414,8 +419,18 @@ export function scanExperimentalFlags(root, opts = {}) {
   const scanRoots = opts.scanRoots ?? DEFAULT_SCAN_ROOTS;
   const followSymlinks = opts.followSymlinks ?? false;
   const envRe = new RegExp(`\\b(${envPrefix}[A-Z0-9_]+)\\b`, "g");
+  const extraEnvFlags = (opts.extraEnvFlags ?? []).filter(
+    (f) => typeof f === "string" && f.length > 0 && !f.startsWith(envPrefix) && !/^[A-Z][A-Z0-9]*_RESEARCH_[A-Z0-9_]+$/.test(f),
+  );
+  const extraEnvRe =
+    extraEnvFlags.length > 0
+      ? new RegExp(
+          `["'\`](${extraEnvFlags.map((f) => f.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})["'\`]`,
+          "g",
+        )
+      : null;
 
-  /** @type {Array<{ flag: string, kind: "env" | "cargo_feature", file: string }>} */
+  /** @type {Array<{ flag: string, kind: "env" | "cargo_feature" | "go_build_tag", file: string }>} */
   const flags = [];
   /** @type {Array<{ feature: string, file: string }>} */
   const defaultExpViolations = [];
@@ -451,6 +466,19 @@ export function scanExperimentalFlags(root, opts = {}) {
         for (const m of text.matchAll(envRe)) {
           flags.push({ flag: m[1], kind: "env", file: rel });
         }
+        for (const m of text.matchAll(RESEARCH_ENV_LITERAL_RE)) {
+          flags.push({ flag: m[1], kind: "env", file: rel });
+        }
+        for (const lineMatch of text.matchAll(GO_BUILD_LINE_RE)) {
+          for (const tagMatch of lineMatch[1].matchAll(GO_BUILD_RESEARCH_TAG_RE)) {
+            flags.push({ flag: tagMatch[1], kind: "go_build_tag", file: rel });
+          }
+        }
+        if (extraEnvRe) {
+          for (const m of text.matchAll(extraEnvRe)) {
+            flags.push({ flag: m[1], kind: "env", file: rel });
+          }
+        }
         continue;
       }
       if (base.endsWith(".rs")) {
@@ -459,8 +487,16 @@ export function scanExperimentalFlags(root, opts = {}) {
         for (const m of text.matchAll(envRe)) {
           flags.push({ flag: m[1], kind: "env", file: rel });
         }
+        for (const m of text.matchAll(RESEARCH_ENV_LITERAL_RE)) {
+          flags.push({ flag: m[1], kind: "env", file: rel });
+        }
         for (const m of text.matchAll(RUST_CFG_EXP_RE)) {
           flags.push({ flag: m[1], kind: "cargo_feature", file: rel });
+        }
+        if (extraEnvRe) {
+          for (const m of text.matchAll(extraEnvRe)) {
+            flags.push({ flag: m[1], kind: "env", file: rel });
+          }
         }
       }
     }
@@ -538,10 +574,24 @@ export function checkResearchLedger(root = DEFAULT_ROOT, opts = {}) {
     }
   }
 
+  const retiredEnvFlags = [];
+  for (const entry of entries) {
+    if (!entry || typeof entry !== "object") continue;
+    if (entry.flag_kind === "env" && (entry.status === "adopt" || entry.status === "drop")) {
+      if (typeof entry.flag_name === "string") retiredEnvFlags.push(entry.flag_name);
+      if (Array.isArray(entry.aliases)) {
+        for (const alias of entry.aliases) {
+          if (typeof alias === "string") retiredEnvFlags.push(alias);
+        }
+      }
+    }
+  }
+
   const { flags, defaultExpViolations } = scanExperimentalFlags(root, {
     envPrefix,
     scanRoots,
     followSymlinks,
+    extraEnvFlags: retiredEnvFlags,
   });
 
   for (const v of defaultExpViolations) {

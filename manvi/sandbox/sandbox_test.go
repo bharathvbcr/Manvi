@@ -454,10 +454,13 @@ func TestBwrapArgvExistingVsNonexistentAndFailClosed(t *testing.T) {
 		denyNet     bool
 		proxyPort   int
 		wantSeccomp bool
+		// viaFile: the filter crosses pasta as a file a /bin/sh shim opens on
+		// fd 3, because pasta closes inherited descriptors.
+		viaFile bool
 	}{
 		{name: "DenyNetwork", denyNet: true, wantSeccomp: true},
 		{name: "EgressDenyAll", egress: EgressDenyAll, wantSeccomp: true},
-		{name: "EgressAllowlist", egress: EgressAllowlist, proxyPort: 18080, wantSeccomp: true},
+		{name: "EgressAllowlist", egress: EgressAllowlist, proxyPort: 18080, wantSeccomp: true, viaFile: true},
 		{name: "EgressOpen", egress: EgressOpen, denyNet: false, wantSeccomp: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -477,12 +480,26 @@ func TestBwrapArgvExistingVsNonexistentAndFailClosed(t *testing.T) {
 				if !strings.Contains(cmdStr, "--seccomp 3") {
 					t.Errorf("%s: missing --seccomp 3 in:\n%s", tc.name, cmdStr)
 				}
-				if len(wc.ExtraFiles) != 1 || wc.ExtraFiles[0] == nil {
-					t.Fatalf("%s: expected 1 seccomp ExtraFile, got %v", tc.name, wc.ExtraFiles)
-				}
-				gotBPF, rErr := io.ReadAll(wc.ExtraFiles[0])
-				if rErr != nil {
-					t.Fatalf("%s: reading seccomp pipe: %v", tc.name, rErr)
+				var gotBPF []byte
+				if tc.viaFile {
+					if len(wc.ExtraFiles) != 0 {
+						t.Fatalf("%s: pasta drops inherited descriptors, so no ExtraFile may carry the filter; got %v", tc.name, wc.ExtraFiles)
+					}
+					filterPath := seccompShimFilterPath(t, wc.Argv)
+					var rErr error
+					gotBPF, rErr = os.ReadFile(filterPath) // #nosec G304 -- the path WrapWithBwrapExec just created
+					if rErr != nil {
+						t.Fatalf("%s: reading seccomp filter file: %v", tc.name, rErr)
+					}
+				} else {
+					if len(wc.ExtraFiles) != 1 || wc.ExtraFiles[0] == nil {
+						t.Fatalf("%s: expected 1 seccomp ExtraFile, got %v", tc.name, wc.ExtraFiles)
+					}
+					var rErr error
+					gotBPF, rErr = io.ReadAll(wc.ExtraFiles[0])
+					if rErr != nil {
+						t.Fatalf("%s: reading seccomp pipe: %v", tc.name, rErr)
+					}
 				}
 				wantBPF, bErr := BuildDenyUnixSocketBPF(runtime.GOARCH)
 				if bErr != nil {
@@ -2351,7 +2368,9 @@ func TestBwrapAllowlistUsesPastaTransportWithSeccompAndNoSocketMount(t *testing.
 		"-u none",
 		"-U none",
 		"-T 18080",
-		"-- " + BwrapPath,
+		"-- " + seccompReopenShell + " -c",
+		seccompReopenArgv0 + " ",
+		" " + BwrapPath + " ",
 		"--seccomp 3",
 		"-- sh -c echo ok",
 	} {
@@ -2362,8 +2381,11 @@ func TestBwrapAllowlistUsesPastaTransportWithSeccompAndNoSocketMount(t *testing.
 	if strings.Contains(cmdStr, "python3") || strings.Contains(cmdStr, "manvi-px-") {
 		t.Fatalf("WrapWithBwrapExec(allowlist) must not reference python3 or proxy socket:\n%s", cmdStr)
 	}
-	if len(wc.ExtraFiles) != 1 || wc.ExtraFiles[0] == nil {
-		t.Fatalf("WrapWithBwrapExec(allowlist) expected 1 seccomp ExtraFile, got %v", wc.ExtraFiles)
+	if len(wc.ExtraFiles) != 0 {
+		t.Fatalf("WrapWithBwrapExec(allowlist) must not hand the filter over as an ExtraFile pasta would close, got %v", wc.ExtraFiles)
+	}
+	if _, err := os.Stat(seccompShimFilterPath(t, wc.Argv)); err != nil {
+		t.Fatalf("WrapWithBwrapExec(allowlist) seccomp filter file: %v", err)
 	}
 
 	// Empty EgressMode with positive ProxyPort implies EgressAllowlist.
@@ -3021,4 +3043,137 @@ func rawProxyRequestStatus(t *testing.T, addr, rawReq string) int {
 	}
 	_ = resp.Body.Close()
 	return resp.StatusCode
+}
+
+// seccompShimFilterPath returns the filter file the /bin/sh shim opens on fd 3,
+// failing the test when argv does not carry the shim.
+func seccompShimFilterPath(t *testing.T, argv []string) string {
+	t.Helper()
+	for i := 0; i+4 < len(argv); i++ {
+		if argv[i] == seccompReopenShell && argv[i+1] == "-c" && argv[i+2] == seccompReopenScript && argv[i+3] == seccompReopenArgv0 {
+			return argv[i+4]
+		}
+	}
+	t.Fatalf("argv carries no seccomp shim: %q", argv)
+	return ""
+}
+
+func TestBuildGitBoundaryPlan_LinkedWorktreeAndAbsentHooks(t *testing.T) {
+	base := t.TempDir()
+
+	// 1. Linked worktree: preserves readable .git pointer file in ReadOnlyFileBinds
+	//    and overlays writable GitCommonDir in ReadOnlyDirBinds.
+	writableParent := filepath.Join(base, "writable-parent")
+	commonGit := filepath.Join(writableParent, "main", ".git")
+	wtAdmin := filepath.Join(commonGit, "worktrees", "lane")
+	wtDir := filepath.Join(base, "wt-lane")
+	for _, d := range []string{filepath.Join(commonGit, "hooks"), wtAdmin, wtDir} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dotGitPointer := filepath.Join(wtDir, ".git")
+	if err := os.WriteFile(dotGitPointer, []byte("gitdir: "+wtAdmin+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wtAdmin, "commondir"), []byte("../..\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	wtPlan, err := BuildGitBoundaryPlan(GitBoundaryInput{
+		WorktreeRoot:   wtDir,
+		GitRepoRoot:    wtDir,
+		GitDir:         wtAdmin,
+		GitCommonDir:   commonGit,
+		GitPointerFile: true,
+	}, []string{wtDir, writableParent})
+	if err != nil {
+		t.Fatalf("BuildGitBoundaryPlan(linked worktree): %v", err)
+	}
+	wantPointerBind := GitBoundaryBind{Source: dotGitPointer, Target: dotGitPointer}
+	if !slices.Contains(wtPlan.ReadOnlyFileBinds, wantPointerBind) {
+		t.Errorf("linked worktree plan missing pointer bind %+v in %+v", wantPointerBind, wtPlan.ReadOnlyFileBinds)
+	}
+	if !slices.Contains(wtPlan.ReadOnlyDirBinds, commonGit) {
+		t.Errorf("linked worktree plan missing ReadOnlyDirBinds %q in %+v", commonGit, wtPlan.ReadOnlyDirBinds)
+	}
+	if !slices.Contains(wtPlan.ReadOnlyTmpfsDirs, filepath.Join(commonGit, "hooks")) {
+		t.Errorf("linked worktree plan missing hooks tmpfs %q in %+v", filepath.Join(commonGit, "hooks"), wtPlan.ReadOnlyTmpfsDirs)
+	}
+
+	// 2. Standalone repo with absent .git/hooks and .git/modules overlays .git read-only
+	//    without creating host directories.
+	standalone := filepath.Join(base, "standalone")
+	standaloneGit := filepath.Join(standalone, ".git")
+	if err := os.MkdirAll(standaloneGit, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(standaloneGit, "config"), []byte("[core]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(standaloneGit, "config.worktree"), []byte("[core]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	standalonePlan, err := BuildGitBoundaryPlan(GitBoundaryInput{
+		WorktreeRoot: standalone,
+		GitRepoRoot:  standalone,
+		GitDir:       standaloneGit,
+		GitCommonDir: standaloneGit,
+	}, []string{standalone})
+	if err != nil {
+		t.Fatalf("BuildGitBoundaryPlan(standalone absent hooks): %v", err)
+	}
+	if !slices.Contains(standalonePlan.ReadOnlyDirBinds, standaloneGit) {
+		t.Errorf("standalone plan missing ReadOnlyDirBinds %q in %+v", standaloneGit, standalonePlan.ReadOnlyDirBinds)
+	}
+	for _, cfg := range []string{
+		filepath.Join(standaloneGit, "config"),
+		filepath.Join(standaloneGit, "config.worktree"),
+	} {
+		wantBind := GitBoundaryBind{Source: "/dev/null", Target: cfg}
+		if !slices.Contains(standalonePlan.ReadOnlyFileBinds, wantBind) {
+			t.Errorf("standalone plan missing file bind %+v in %+v", wantBind, standalonePlan.ReadOnlyFileBinds)
+		}
+	}
+	for _, absent := range []string{
+		filepath.Join(standaloneGit, "hooks"),
+		filepath.Join(standaloneGit, "modules"),
+	} {
+		if _, statErr := os.Lstat(absent); !errors.Is(statErr, os.ErrNotExist) {
+			t.Errorf("BuildGitBoundaryPlan must not create host path %s (lstat err=%v)", absent, statErr)
+		}
+	}
+
+	// 3. Absent custom HooksPath inside writable root must fail closed without mutating host.
+	absentHooks := filepath.Join(standalone, ".githooks")
+	if _, err := BuildGitBoundaryPlan(GitBoundaryInput{
+		WorktreeRoot: standalone,
+		GitRepoRoot:  standalone,
+		GitDir:       standaloneGit,
+		GitCommonDir: standaloneGit,
+		HooksPath:    absentHooks,
+	}, []string{standalone}); err == nil {
+		t.Fatalf("expected fail-closed error for absent writable HooksPath %s", absentHooks)
+	} else if !strings.Contains(err.Error(), absentHooks) {
+		t.Errorf("expected error to mention %q, got: %v", absentHooks, err)
+	}
+	if _, statErr := os.Lstat(absentHooks); !errors.Is(statErr, os.ErrNotExist) {
+		t.Errorf("BuildGitBoundaryPlan must not create absent HooksPath %s (lstat err=%v)", absentHooks, statErr)
+	}
+
+	// 4. Synthetic non-git directory produces empty plan with no error.
+	nonGit := filepath.Join(base, "non-git")
+	if err := os.MkdirAll(nonGit, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	nonGitPlan, err := BuildGitBoundaryPlan(GitBoundaryInput{
+		WorktreeRoot: nonGit,
+	}, []string{nonGit})
+	if err != nil {
+		t.Fatalf("BuildGitBoundaryPlan(non-git): %v", err)
+	}
+	if len(nonGitPlan.ReadOnlyDirBinds) != 0 || len(nonGitPlan.ReadOnlyFileBinds) != 0 || len(nonGitPlan.ReadOnlyTmpfsDirs) != 0 {
+		t.Errorf("expected empty plan for non-git dir, got %+v", nonGitPlan)
+	}
 }
