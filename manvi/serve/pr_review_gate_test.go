@@ -330,7 +330,7 @@ func TestPRReviewGateRunsDCVerifyEndToEnd(t *testing.T) {
 				}.json(t),
 				byKind: map[mapclient.QueryKind]string{
 					devmapext.QueryClones:   `{"groups":{"hidden":0,"items":[]},"resolution":"Available"}`,
-					devmapext.QuerySuspects: `{"suspects":[],"total":0}`,
+					devmapext.QuerySuspects: `{"complete":true,"suspects":[]}`,
 				},
 			}
 			mod, _ := reviewModuleWith(t, func(string) DevmapClient { return dm })

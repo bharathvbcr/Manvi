@@ -358,14 +358,15 @@ func (w *PooledDevmap) Dead(ctx context.Context) (mapclient.DeadResult, error) {
 	return c.Dead(ctx)
 }
 
-// DeadPaths runs a path-scoped `devmap dead --path ...` query, counted as in flight.
-func (w *PooledDevmap) DeadPaths(ctx context.Context, paths []string) (mapclient.DeadResult, error) {
+// DeadForPaths runs `devmap dead --path <file>...` scoped to the given
+// repository-relative path prefixes, counted as in flight.
+func (w *PooledDevmap) DeadForPaths(ctx context.Context, paths []string, budget int) (mapclient.DeadResult, error) {
 	c, done, err := w.open()
 	if err != nil {
 		return mapclient.DeadResult{}, err
 	}
 	defer done()
-	return devmapext.RunDeadPaths(ctx, c, paths)
+	return devmapext.DeadForPaths(ctx, c, paths, budget)
 }
 
 // Deps returns outbound dependency edges for a file or symbol, counted as in flight.

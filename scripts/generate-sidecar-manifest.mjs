@@ -15,9 +15,10 @@
  *   asset=<target>|<asset_name>|<format>|<asset_url>|<sha256>
  *   ...
  *
- * Only Unix targets (macOS arm64/x86_64, Linux x86_64/arm64) are published in
- * the sidecar manifest; Windows is intentionally omitted because the Windows
- * MANVI binary has no Gusset engine (`syscall::O_NOFOLLOW` is Unix-only).
+ * Publishes `manvi`, `manvi-desktop`, and `anthropic-account` across all five
+ * release targets (macOS arm64/x86_64, Linux musl x86_64/arm64, and Windows
+ * x86_64). On Windows, `manvi` is built with `CGO_ENABLED=0` (no Gusset
+ * engine) while `manvi-desktop` and `anthropic-account` ship natively.
  *
  * Private signing keys are supplied strictly via the CI secret
  * `WAYLODE_RELEASE_MANIFEST_SIGNING_KEY` (PKCS8 PEM, base64 32-byte seed, or
@@ -35,14 +36,23 @@ const DEFAULT_REPO_URL = "https://github.com/bharathvbcr/Manvi";
 const ED25519_PKCS8_PREFIX = Buffer.from("302e020100300506032b657004220420", "hex");
 
 /**
- * Unix targets supported as Waylode prebuilt `manvi` sidecars.
- * Windows is intentionally excluded.
+ * Binaries published for every target in a MANVI release.
+ */
+export const MANVI_BINARIES = Object.freeze([
+  "manvi",
+  "manvi-desktop",
+  "anthropic-account",
+]);
+
+/**
+ * Targets supported as Waylode prebuilt MANVI sidecars (Unix + Windows x86_64).
  */
 export const MANVI_TARGETS = Object.freeze([
-  { target: "aarch64-apple-darwin", suffix: "darwin-arm64", format: "raw" },
-  { target: "x86_64-apple-darwin", suffix: "darwin-amd64", format: "raw" },
-  { target: "x86_64-unknown-linux-musl", suffix: "linux-amd64", format: "raw" },
-  { target: "aarch64-unknown-linux-musl", suffix: "linux-arm64", format: "raw" },
+  { target: "aarch64-apple-darwin", suffix: "darwin-arm64", ext: "", format: "raw" },
+  { target: "x86_64-apple-darwin", suffix: "darwin-amd64", ext: "", format: "raw" },
+  { target: "x86_64-unknown-linux-musl", suffix: "linux-amd64", ext: "", format: "raw" },
+  { target: "aarch64-unknown-linux-musl", suffix: "linux-arm64", ext: "", format: "raw" },
+  { target: "x86_64-pc-windows-msvc", suffix: "windows-amd64", ext: ".exe", format: "raw" },
 ]);
 
 /**
@@ -157,21 +167,24 @@ export function buildSignedManviManifest(opts) {
   const schemas = readSchemaVersions({ schemaFile, installScript });
   const baseUrl = repoUrl.replace(/\/+$/, "");
 
-  const assets = MANVI_TARGETS.map(({ target, suffix, format }) => {
-    const assetName = `manvi-${tag}-${suffix}`;
-    const filePath = path.join(artifactsDir, assetName);
-    if (!existsSync(filePath)) {
-      throw new Error(`missing required manvi release artifact: ${filePath}`);
+  const assets = [];
+  for (const { target, suffix, ext, format } of MANVI_TARGETS) {
+    for (const binary of MANVI_BINARIES) {
+      const assetName = `${binary}-${tag}-${suffix}${ext}`;
+      const filePath = path.join(artifactsDir, assetName);
+      if (!existsSync(filePath)) {
+        throw new Error(`missing required manvi release artifact: ${filePath}`);
+      }
+      const sha256 = crypto.createHash("sha256").update(readFileSync(filePath)).digest("hex");
+      assets.push({
+        target,
+        asset_name: assetName,
+        asset_url: `${baseUrl}/releases/download/${tag}/${assetName}`,
+        sha256,
+        format,
+      });
     }
-    const sha256 = crypto.createHash("sha256").update(readFileSync(filePath)).digest("hex");
-    return {
-      target,
-      asset_name: assetName,
-      asset_url: `${baseUrl}/releases/download/${tag}/${assetName}`,
-      sha256,
-      format,
-    };
-  });
+  }
 
   const manifest = {
     schema_version: 1,

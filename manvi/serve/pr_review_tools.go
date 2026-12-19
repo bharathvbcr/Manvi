@@ -242,7 +242,7 @@ func formatPRReviewDevmapResult(
 		}
 	}
 
-	if payloadPartial, payloadNotices := inspectPRDevmapCompleteness([]byte(filtered)); payloadPartial {
+	if payloadNotices := scanPRReviewDevmapCompleteness([]byte(filtered)); len(payloadNotices) > 0 {
 		env.AnswerIsPartial = true
 		notices = append(notices, payloadNotices...)
 	}
@@ -263,18 +263,19 @@ func formatPRReviewDevmapResult(
 	return tools.Result{Text: capped}
 }
 
-// inspectPRDevmapCompleteness recursively inspects a secret-filtered DevMap
-// JSON payload for fields that signal partial or unavailable answers
-// (complete=false, non-empty unavailable, truncated=true, walk_incomplete, and
-// unavailable resolution).
-func inspectPRDevmapCompleteness(raw []byte) (bool, []string) {
-	var doc any
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		return false, nil
+const maxPRDevmapScanDepth = 8
+
+// scanPRReviewDevmapCompleteness walks a secret-filtered DevMap JSON payload
+// (bounded in depth) and returns human-readable notices for any completeness,
+// unavailability, truncation, walk_incomplete, or unavailable-resolution signal.
+func scanPRReviewDevmapCompleteness(raw []byte) []string {
+	var parsed any
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil
 	}
-	seen := make(map[string]bool)
 	var notices []string
-	addNotice := func(msg string) {
+	seen := make(map[string]bool)
+	add := func(msg string) {
 		msg = strings.TrimSpace(msg)
 		if msg != "" && !seen[msg] {
 			seen[msg] = true
@@ -283,66 +284,74 @@ func inspectPRDevmapCompleteness(raw []byte) (bool, []string) {
 	}
 	var walk func(v any, depth int)
 	walk = func(v any, depth int) {
-		if depth > 8 || v == nil {
+		if depth > maxPRDevmapScanDepth || v == nil {
 			return
 		}
 		switch x := v.(type) {
 		case map[string]any:
 			if c, ok := x["complete"].(bool); ok && !c {
-				addNotice("DevMap reported complete=false (partial answer)")
+				add("DevMap payload reports complete=false")
 			}
-			if u, ok := x["unavailable"].([]any); ok && len(u) > 0 {
-				var kinds []string
-				for _, elem := range u {
-					if m, ok := elem.(map[string]any); ok {
-						if k, ok := m["kind"].(string); ok && strings.TrimSpace(k) != "" {
-							kinds = append(kinds, strings.TrimSpace(k))
-						}
-					}
-				}
-				if len(kinds) > 0 {
-					addNotice("DevMap reported unavailable section(s): " + strings.Join(kinds, ", "))
-				} else {
-					addNotice(fmt.Sprintf("DevMap reported %d unavailable section(s)", len(u)))
-				}
-			}
-			if t, ok := x["truncated"].(bool); ok && t {
-				addNotice("DevMap reported truncated results")
-			}
-			switch wi := x["walk_incomplete"].(type) {
-			case bool:
-				if wi {
-					addNotice("DevMap graph walk was incomplete")
-				}
-			case string:
-				if trimmed := strings.TrimSpace(wi); trimmed != "" {
-					addNotice("DevMap graph walk was incomplete: " + trimmed)
-				}
-			}
-			if res, ok := x["resolution"]; ok {
-				switch r := res.(type) {
-				case string:
-					if strings.EqualFold(strings.TrimSpace(r), "unavailable") {
-						addNotice("DevMap resolution unavailable")
-					}
-				case map[string]any:
-					if u, ok := r["Unavailable"]; ok {
-						reason := ""
-						if um, ok := u.(map[string]any); ok {
-							if rs, ok := um["reason"].(string); ok {
-								reason = strings.TrimSpace(rs)
+			if u, exists := x["unavailable"]; exists && u != nil {
+				switch uv := u.(type) {
+				case []any:
+					if len(uv) > 0 {
+						var kinds []string
+						for _, elem := range uv {
+							if m, ok := elem.(map[string]any); ok {
+								if k, ok := m["kind"].(string); ok && strings.TrimSpace(k) != "" {
+									kinds = append(kinds, strings.TrimSpace(k))
+								}
 							}
 						}
-						if reason != "" {
-							addNotice("DevMap resolution unavailable: " + reason)
+						if len(kinds) > 0 {
+							add("DevMap payload reports unavailable item(s): " + strings.Join(kinds, ", "))
 						} else {
-							addNotice("DevMap resolution unavailable")
+							add(fmt.Sprintf("DevMap payload reports %d unavailable item(s)", len(uv)))
 						}
+					}
+				case string:
+					if s := strings.TrimSpace(uv); s != "" {
+						add("DevMap payload reports unavailable: " + s)
 					}
 				}
 			}
-			for _, child := range x {
-				walk(child, depth+1)
+			if tr, ok := x["truncated"].(bool); ok && tr {
+				add("DevMap payload is truncated")
+			}
+			if wi, exists := x["walk_incomplete"]; exists && wi != nil {
+				switch wv := wi.(type) {
+				case string:
+					if s := strings.TrimSpace(wv); s != "" {
+						add("DevMap walk_incomplete: " + s)
+					}
+				case bool:
+					if wv {
+						add("DevMap walk_incomplete=true")
+					}
+				}
+			}
+			if res, exists := x["resolution"]; exists && res != nil {
+				if reason := prDevmapResolutionNotice(res); reason != "" {
+					add("DevMap resolution unavailable: " + reason)
+				}
+			}
+			// Walk nested values in deterministic key order.
+			keys := make([]string, 0, len(x))
+			for k := range x {
+				keys = append(keys, k)
+			}
+			// Simple insertion sort avoids importing slices/sort for tiny maps.
+			for i := 1; i < len(keys); i++ {
+				for j := i; j > 0 && keys[j] < keys[j-1]; j-- {
+					keys[j], keys[j-1] = keys[j-1], keys[j]
+				}
+			}
+			for _, k := range keys {
+				if k == "resolution" || k == "unavailable" {
+					continue
+				}
+				walk(x[k], depth+1)
 			}
 		case []any:
 			for _, elem := range x {
@@ -350,8 +359,32 @@ func inspectPRDevmapCompleteness(raw []byte) (bool, []string) {
 			}
 		}
 	}
-	walk(doc, 0)
-	return len(notices) > 0, notices
+	walk(parsed, 0)
+	return notices
+}
+
+func prDevmapResolutionNotice(v any) string {
+	switch rv := v.(type) {
+	case string:
+		s := strings.TrimSpace(rv)
+		if s == "" || strings.EqualFold(s, "available") {
+			return ""
+		}
+		return s
+	case map[string]any:
+		if unavail, ok := rv["Unavailable"].(map[string]any); ok {
+			if reason, ok := unavail["reason"].(string); ok && strings.TrimSpace(reason) != "" {
+				return strings.TrimSpace(reason)
+			}
+			return "Unavailable"
+		}
+		if len(rv) == 0 {
+			return ""
+		}
+		return "Unavailable"
+	default:
+		return "Unavailable"
+	}
 }
 
 // buildPRReviewToolRegistry builds a fresh, strictly read-only tools.Registry

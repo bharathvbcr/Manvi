@@ -785,40 +785,67 @@ func TestQueryRepoMapValidateAndArgs(t *testing.T) {
 	}
 }
 
-func TestRunDeadPathsPassesRepeatablePathFlagsAndDecodesExcluded(t *testing.T) {
-	dir := t.TempDir()
-	logFile := filepath.Join(dir, "argv.log")
-	bin := filepath.Join(dir, "devmap")
-	script := "#!/bin/sh\n" +
-		"echo \"$@\" >> \"" + logFile + "\"\n" +
-		"if [ \"$2\" = \"status\" ]; then\n" +
-		"  printf '%s\\n' '{\"host_contract_version\":3,\"schema_relation\":\"current\",\"reader_ready\":true,\"query_ready\":true,\"db_path\":\"/tmp/idx.sqlite\",\"generation_id\":7,\"node_count\":10,\"is_fresh\":true}'\n" +
-		"  exit 0\n" +
-		"fi\n" +
-		"if [ \"$2\" = \"dead\" ]; then\n" +
-		"  printf '%s\\n' '{\"items\":[{\"file_path\":\"pkg/a.go\",\"kind\":\"Function\",\"symbol_name\":\"orphan\",\"confidence\":0.9,\"is_exempt\":false}],\"hidden\":0,\"excluded\":{\"not_examined\":11,\"exempt\":2,\"languages\":[]}}'\n" +
-		"  exit 0\n" +
-		"fi\n" +
-		"exit 2\n"
+func TestDeadForPathsArgsAndExecution(t *testing.T) {
+	args, err := DeadForPathsArgs("/repo", []string{"pkg/a.go", "pkg/b.go"}, 1500)
+	if err != nil {
+		t.Fatalf("DeadForPathsArgs failed: %v", err)
+	}
+	want := []string{"dead", "--root", "/repo", "--json", "--budget", "1500", "--path", "pkg/a.go", "--path", "pkg/b.go"}
+	if len(args) != len(want) {
+		t.Fatalf("args = %v, want %v", args, want)
+	}
+	for i := range want {
+		if args[i] != want[i] {
+			t.Fatalf("args[%d] = %q, want %q", i, args[i], want[i])
+		}
+	}
+	if _, err := DeadForPathsArgs("/repo", nil, 0); err == nil {
+		t.Fatal("expected error for empty paths")
+	}
+	if _, err := DeadForPathsArgs("/repo", []string{"--evil"}, 0); err == nil {
+		t.Fatal("expected error for leading dash path")
+	}
+
+	root := t.TempDir()
+	argLog := filepath.Join(root, "dead_args.txt")
+	bin := filepath.Join(root, "fake-devmap.sh")
+	script := fmt.Sprintf(`#!/bin/sh
+case " $* " in
+  *" status "*)
+    printf '{"host_contract_version":%d,"reader_ready":true,"query_ready":true,"db_path":"/repo/devmap.sqlite","generation_id":42,"is_fresh":true}\n'
+    exit 0
+    ;;
+esac
+if [ "$1" = "dead" ]; then
+  printf '%%s\n' "$@" > %q
+  printf '{"items":[{"file_path":"pkg/a.go","symbol_name":"unusedFn","confidence":0.95}],"hidden":0,"excluded":{"not_examined":7,"exempt":2,"languages":[{"language":"go","not_examined":7,"exempt":2}]}}\n'
+  exit 0
+fi
+exit 1
+`, devmap.HostContractVersion, argLog)
 	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil { // #nosec G306 -- test executable
 		t.Fatal(err)
 	}
-	client := devmap.New(bin, dir)
-	res, err := RunDeadPaths(context.Background(), client, []string{"pkg/a.go", "pkg/b.go"})
+
+	client := devmap.New(bin, root)
+	res, err := DeadForPaths(context.Background(), client, []string{"pkg/a.go", "pkg/b.go"}, 2000)
 	if err != nil {
-		t.Fatalf("RunDeadPaths error: %v", err)
+		t.Fatalf("DeadForPaths failed: %v", err)
 	}
-	if len(res.Items) != 1 || res.Items[0].Name != "orphan" {
-		t.Fatalf("unexpected items: %+v", res.Items)
+	if len(res.Items) != 1 || res.Items[0].Name != "unusedFn" {
+		t.Fatalf("items = %+v, want [unusedFn]", res.Items)
 	}
-	if res.Excluded == nil || res.Excluded.NotExamined != 11 || res.Excluded.Exempt != 2 {
-		t.Fatalf("unexpected excluded: %+v", res.Excluded)
+	if res.Excluded == nil || res.Excluded.NotExamined != 7 || res.Excluded.Exempt != 2 {
+		t.Fatalf("excluded = %+v, want not_examined=7 exempt=2", res.Excluded)
 	}
-	logged, err := os.ReadFile(logFile)
+	if res.Index == nil || res.Index.GenerationID != 42 {
+		t.Fatalf("index = %+v, want generation 42", res.Index)
+	}
+	logged, err := os.ReadFile(argLog)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("read logged args: %v", err)
 	}
-	if !strings.Contains(string(logged), "--json dead --budget 2000 --path pkg/a.go --path pkg/b.go") {
-		t.Fatalf("expected repeatable --path flags in argv log, got:\n%s", string(logged))
+	if !strings.Contains(string(logged), "--path\npkg/a.go\n--path\npkg/b.go") {
+		t.Fatalf("expected --path flags in devmap dead invocation, got:\n%s", logged)
 	}
 }

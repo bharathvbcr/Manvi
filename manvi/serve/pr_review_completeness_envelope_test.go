@@ -118,10 +118,10 @@ func TestPRSkeletonsPresenceAndResolutionCoverageGaps(t *testing.T) {
 		t.Fatalf("skeletons = %+v, want 4", skeletons)
 	}
 	gapsJoined := strings.Join(part.CoverageGaps, "\n")
-	if !strings.Contains(gapsJoined, "missing.go: not in DevMap index") {
+	if !strings.Contains(gapsJoined, "missing.go: file not in index") {
 		t.Errorf("expected NotInIndex coverage gap, got %v", part.CoverageGaps)
 	}
-	if !strings.Contains(gapsJoined, "unavail.go: resolution unavailable: extractor offline") {
+	if !strings.Contains(gapsJoined, "unavail.go: skeleton resolution unavailable (extractor offline)") {
 		t.Errorf("expected Unavailable resolution coverage gap, got %v", part.CoverageGaps)
 	}
 	if strings.Contains(gapsJoined, "empty.go") {
@@ -135,9 +135,9 @@ func TestPRSkeletonsPresenceAndResolutionCoverageGaps(t *testing.T) {
 	})
 	rendered := b.String()
 	for _, want := range []string{
-		"missing.go:\n  (not in DevMap index)",
-		"unavail.go:\n  (resolution unavailable: extractor offline)",
-		"empty.go:\n  (indexed, no definitions)",
+		"missing.go:\n  [not in index; outline unavailable]",
+		"unavail.go:\n  [resolution unavailable: extractor offline]",
+		"empty.go:\n  [indexed, no definitions]",
 		"normal.go:\n  function normal.go::Run (lines 1-5)",
 	} {
 		if !strings.Contains(rendered, want) {
@@ -198,7 +198,7 @@ func (f *fakeDeadPathsDevmap) Dead(_ context.Context) (mapclient.DeadResult, err
 	return f.res, nil
 }
 
-func (f *fakeDeadPathsDevmap) DeadPaths(_ context.Context, paths []string) (mapclient.DeadResult, error) {
+func (f *fakeDeadPathsDevmap) DeadForPaths(_ context.Context, paths []string, _ int) (mapclient.DeadResult, error) {
 	f.seenPaths = append([]string(nil), paths...)
 	return f.res, nil
 }
@@ -308,7 +308,7 @@ func TestPRDevMapImpactCompletenessEnvelopeWalkCaveatsAndUnavailableKinds(t *tes
 	}
 }
 
-func TestPRVerdictGatesOnDevMapImpactAndContextCompleteness(t *testing.T) {
+func TestPRVerdictGatesOnDevMapCompletenessEnvelope(t *testing.T) {
 	cleanGate := prgate.Report{Outcome: prgate.OutcomeSuccess}
 	cleanImpact := &PRDevMapImpact{
 		Status:               PRDevMapImpactUsed,

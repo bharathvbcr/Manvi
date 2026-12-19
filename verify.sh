@@ -538,6 +538,15 @@ fi
 rm -f "$tidy_out"
 printf '    covered: go.mod and go.sum are exactly what go mod tidy writes\n'
 
+step "Go — language floor and toolchain policy"
+if have node; then
+  node --test scripts/check-go-toolchain.test.mjs || fail "Go toolchain policy unit tests failed"
+  node scripts/check-go-toolchain.mjs || fail "Go module violated the language floor / toolchain policy"
+  printf '    covered: non-fixture Go modules separate the language floor (go X.Y.0) from the patch-pinned toolchain\n'
+else
+  notcovered 'node not on PATH — Go language floor / toolchain policy was not checked'
+fi
+
 step "Go — dependency surface"
 # The module itself is now a dotted path (github.com/bharathvbcr/Manvi/manvi),
 # so the domain-path filter below would report every package in this tree as an
@@ -622,12 +631,13 @@ else
   notcovered "golangci-lint is not installed — the lint debt ratchet did not run"
 fi
 
-# go.mod pins go 1.27.5 rather than 1.27 because of this gate. The looser
-# directive resolved to a toolchain with seven reachable standard-library
-# vulnerabilities, among them a root escape via symlink in os that safefs.go
-# calls directly through os.Root.OpenFile. Nothing here imports a third-party
-# package, so the standard library is the entire supply chain, and the patch
-# level is the only place to say which one.
+# manvi/go.mod separates the language floor (go 1.27.0) from the CI/release
+# toolchain pin (toolchain go1.27.5) so downstream consumers on earlier Go 1.27
+# patch releases still build under GOTOOLCHAIN=local while actions/setup-go and
+# govulncheck run on go1.27.5. The looser toolchain resolved to a release with
+# seven reachable standard-library vulnerabilities, among them a root escape via
+# symlink in os that safefs.go calls directly through os.Root.OpenFile. The
+# patch-pinned toolchain directive is where CI and release builds say which one.
 step "Go — known vulnerabilities"
 if have govulncheck; then
   in_manvi govulncheck ./... || fail "govulncheck found reachable vulnerabilities"
@@ -1837,7 +1847,7 @@ rm -rf "$replay_tmp"
 if (( replay_status != 0 )); then
   fail "offline replay multi-metric regression gate failed (exit ${replay_status})"
 fi
-printf '    covered: 7 of 19 tasks x 2-repeat offline manvibench replay sweep + compare.py multi-metric & decoding gate (pass_rate, prompt_tokens, output_tokens, wall_s, tool_errors, malformed_rate, fallback_rate, repair_rate)\n'
+printf '    covered: 7 of 19 tasks x 2-repeat offline manvibench replay sweep + compare.py multi-metric, completeness & decoding gate (pass_rate, prompt_tokens, output_tokens, wall_s, tool_errors, malformed_rate, fallback_rate, repair_rate, starved_fraction)\n'
 fi # end leg bench
 
 if [[ -n "$LEG" ]] && (( STEPS_RUN == 0 )); then

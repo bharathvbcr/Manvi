@@ -35,6 +35,7 @@ const (
 	prTraceDepth           = 4
 	prTraceBudget          = 1200
 	maxPRDeadSymbols       = 20
+	prDeadBudget           = 2000
 	maxPRSuspectQueries    = 3
 	maxPRSuspects          = 10
 	prSuspectDepth         = 3
@@ -102,15 +103,13 @@ type prReviewDeadClient interface {
 	Dead(context.Context) (mapclient.DeadResult, error)
 }
 
-// prReviewDeadPathsClient is the optional path-scoped dead-symbol query
-// capability that passes repeatable `--path` flags to `devmap dead` so
-// repo-wide budget eviction cannot hide PR-touched files.
-type prReviewDeadPathsClient interface {
-	DeadPaths(context.Context, []string) (mapclient.DeadResult, error)
+var _ prReviewDeadClient = (*PooledDevmap)(nil)
+
+type prReviewPathDeadClient interface {
+	DeadForPaths(context.Context, []string, int) (mapclient.DeadResult, error)
 }
 
-var _ prReviewDeadClient = (*PooledDevmap)(nil)
-var _ prReviewDeadPathsClient = (*PooledDevmap)(nil)
+var _ prReviewPathDeadClient = (*PooledDevmap)(nil)
 
 type prCloneCopy struct {
 	path, name string
@@ -127,10 +126,11 @@ type prCloneGroup struct {
 }
 
 type prSkeleton struct {
-	path       string
-	statusNote string
-	lines      []string
-	omitted    int
+	path             string
+	presence         string
+	resolutionReason string
+	lines            []string
+	omitted          int
 }
 
 type prContextView struct {
@@ -363,32 +363,6 @@ func normalizePRSkeletonPresence(raw string) string {
 	}
 }
 
-func parsePRResolutionUnavailable(raw jsontext.Value) (bool, string) {
-	trimmed := strings.TrimSpace(string(raw))
-	if trimmed == "" || trimmed == "null" {
-		return false, ""
-	}
-	var asStr string
-	if err := json.Unmarshal(raw, &asStr); err == nil {
-		return strings.EqualFold(strings.TrimSpace(asStr), "unavailable"), ""
-	}
-	var asObj map[string]jsontext.Value
-	if err := json.Unmarshal(raw, &asObj); err == nil {
-		if uRaw, ok := asObj["Unavailable"]; ok {
-			var detail struct {
-				Reason string `json:"reason"`
-			}
-			_ = json.Unmarshal(uRaw, &detail)
-			reason := strings.TrimSpace(detail.Reason)
-			if policy.SecretPathSpelling(reason) {
-				reason = "[WITHHELD_SECRET_PATH]"
-			}
-			return true, reason
-		}
-	}
-	return false, ""
-}
-
 func recordPRCoverageHonesty(part *PRDevMapContextPart, scopeLabel string, hidden int, truncated bool, walkIncomplete string) {
 	if hidden > 0 {
 		part.Hidden += hidden
@@ -489,11 +463,11 @@ func prSkeletons(ctx context.Context, b prReviewBlaster, want *mapclient.Status,
 			continue
 		}
 		var doc struct {
+			Presence       string         `json:"presence"`
+			Resolution     jsontext.Value `json:"resolution"`
 			Hidden         int            `json:"hidden"`
 			Truncated      bool           `json:"truncated"`
 			WalkIncomplete string         `json:"walk_incomplete"`
-			Presence       string         `json:"presence"`
-			Resolution     jsontext.Value `json:"resolution"`
 			Items          *[]struct {
 				Kind          string `json:"kind"`
 				QualifiedName string `json:"qualified_name"`
@@ -505,43 +479,34 @@ func prSkeletons(ctx context.Context, b prReviewBlaster, want *mapclient.Status,
 			failures = append(failures, f+": devmap skeleton returned unparseable output")
 			continue
 		}
-		if unavail, reason := parsePRResolutionUnavailable(doc.Resolution); unavail {
-			recordPRCoverageHonesty(&part, f, doc.Hidden, doc.Truncated, doc.WalkIncomplete)
-			note := "resolution unavailable"
-			if reason != "" {
-				note += ": " + reason
-			}
-			part.CoverageGaps = append(part.CoverageGaps, fmt.Sprintf("%s: %s", promptText(f), note))
-			out = append(out, prSkeleton{path: f, statusNote: note})
-			continue
-		}
 		presence := normalizePRSkeletonPresence(doc.Presence)
-		if presence == "not_in_index" {
-			recordPRCoverageHonesty(&part, f, doc.Hidden, doc.Truncated, doc.WalkIncomplete)
-			part.CoverageGaps = append(part.CoverageGaps, fmt.Sprintf("%s: not in DevMap index", promptText(f)))
-			out = append(out, prSkeleton{path: f, statusNote: "not in DevMap index"})
-			continue
-		}
-		if doc.Items == nil {
+		resReason := prTraceResolutionGap(doc.Resolution)
+		if doc.Items == nil && resReason == "" && presence != "not_in_index" {
 			failures = append(failures, f+": devmap skeleton returned no items")
 			continue
 		}
 		recordPRCoverageHonesty(&part, f, doc.Hidden, doc.Truncated, doc.WalkIncomplete)
-		sk := prSkeleton{path: f}
-		for _, it := range *doc.Items {
-			if it.Kind == "File" {
-				continue
-			}
-			part.Items.Total++
-			if len(sk.lines) == maxPRSkeletonItems {
-				sk.omitted++
-				continue
-			}
-			sk.lines = append(sk.lines, fmt.Sprintf("%s %s (lines %d-%d)", strings.ToLower(it.Kind), promptText(it.QualifiedName), it.StartLine, it.EndLine))
-			part.Items.Shown++
+		sk := prSkeleton{path: f, presence: presence}
+		if resReason != "" {
+			sk.resolutionReason = sanitizeBlastGapText(resReason)
+			part.CoverageGaps = append(part.CoverageGaps, fmt.Sprintf("%s: skeleton resolution unavailable (%s)", promptText(f), sk.resolutionReason))
 		}
-		if presence == "empty" && len(sk.lines) == 0 {
-			sk.statusNote = "indexed, no definitions"
+		if presence == "not_in_index" {
+			part.CoverageGaps = append(part.CoverageGaps, fmt.Sprintf("%s: file not in index", promptText(f)))
+		}
+		if doc.Items != nil {
+			for _, it := range *doc.Items {
+				if it.Kind == "File" {
+					continue
+				}
+				part.Items.Total++
+				if len(sk.lines) == maxPRSkeletonItems {
+					sk.omitted++
+					continue
+				}
+				sk.lines = append(sk.lines, fmt.Sprintf("%s %s (lines %d-%d)", strings.ToLower(it.Kind), promptText(it.QualifiedName), it.StartLine, it.EndLine))
+				part.Items.Shown++
+			}
 		}
 		out = append(out, sk)
 	}
@@ -668,10 +633,12 @@ func prTraces(ctx context.Context, client DevmapClient, scope prDiffScope) (PRDe
 }
 
 // prDead queries newly orphaned / uncalled symbols in PR-touched non-secret
-// files via Client.Dead, snapshot-verified against the blast index.
+// files, preferring path-scoped `devmap dead --path <file>...` over repo-wide
+// Client.Dead, snapshot-verified against the blast index.
 func prDead(ctx context.Context, client DevmapClient, scope prDiffScope) (PRDevMapContextPart, []prDeadItem) {
-	deadClient, ok := client.(prReviewDeadClient)
-	if !ok {
+	pathDeadClient, hasPathDead := client.(prReviewPathDeadClient)
+	deadClient, hasDead := client.(prReviewDeadClient)
+	if !hasPathDead && !hasDead {
 		return PRDevMapContextPart{Status: PRDevMapImpactNotConfigured, Reason: "the DevMap client cannot run dead-symbol queries"}, nil
 	}
 	touched := make(map[string]bool)
@@ -691,19 +658,27 @@ func prDead(ctx context.Context, client DevmapClient, scope prDiffScope) (PRDevM
 		part.Reason = "no non-secret touched files to check for orphaned symbols"
 		return part, nil
 	}
-	part.Queried = 1
-	paths := make([]string, 0, len(touched))
-	for p := range touched {
-		paths = append(paths, p)
+	touchedPaths := make([]string, 0, len(touched))
+	for f := range touched {
+		touchedPaths = append(touchedPaths, f)
 	}
-	slices.Sort(paths)
+	slices.Sort(touchedPaths)
+
 	var (
 		res mapclient.DeadResult
 		err error
 	)
-	if deadPathsClient, hasPaths := client.(prReviewDeadPathsClient); hasPaths {
-		res, err = deadPathsClient.DeadPaths(ctx, paths)
+	if hasPathDead {
+		queryPaths := touchedPaths
+		if len(queryPaths) > devmapext.DefaultMaxTargets {
+			part.CoverageGaps = append(part.CoverageGaps,
+				fmt.Sprintf("dead query path cap omitted %d of %d touched file(s)", len(queryPaths)-devmapext.DefaultMaxTargets, len(queryPaths)))
+			queryPaths = queryPaths[:devmapext.DefaultMaxTargets]
+		}
+		part.Queried = len(queryPaths)
+		res, err = pathDeadClient.DeadForPaths(ctx, queryPaths, prDeadBudget)
 	} else {
+		part.Queried = 1
 		res, err = deadClient.Dead(ctx)
 	}
 	if err != nil {
@@ -717,14 +692,13 @@ func prDead(ctx context.Context, client DevmapClient, scope prDiffScope) (PRDevM
 		return part, nil
 	}
 	recordPRCoverageHonesty(&part, "dead", res.Hidden, res.Hidden > 0 || res.DeadClustersTruncated > 0, res.DeadClustersIncomplete)
-	if res.Excluded != nil && (res.Excluded.NotExamined > 0 || res.Excluded.Exempt > 0) {
-		part.CoverageGaps = append(part.CoverageGaps,
-			fmt.Sprintf("excluded symbols: %d not examined, %d exempt", res.Excluded.NotExamined, res.Excluded.Exempt))
-	}
 	for _, d := range res.Degraded {
 		if strings.TrimSpace(d) != "" {
 			part.CoverageGaps = append(part.CoverageGaps, d)
 		}
+	}
+	if gap := formatPRDeadExcludedGap(res.Excluded); gap != "" {
+		part.CoverageGaps = append(part.CoverageGaps, gap)
 	}
 	var out []prDeadItem
 	for _, it := range res.Items {
@@ -753,6 +727,29 @@ func prDead(ctx context.Context, client DevmapClient, scope prDiffScope) (PRDevM
 			fmt.Sprintf("display cap omitted %d of %d uncalled symbol(s)", omitted, part.Items.Total))
 	}
 	return part, out
+}
+
+func formatPRDeadExcludedGap(ex *mapclient.ExcludedPopulation) string {
+	if ex == nil || (ex.NotExamined == 0 && ex.Exempt == 0 && len(ex.Languages) == 0) {
+		return ""
+	}
+	var langs []string
+	for _, l := range ex.Languages {
+		if l.NotExamined == 0 && l.Exempt == 0 {
+			continue
+		}
+		name := strings.TrimSpace(l.Language)
+		if name == "" {
+			name = "unknown"
+		}
+		langs = append(langs, fmt.Sprintf("%s: %d not examined, %d exempt", name, l.NotExamined, l.Exempt))
+	}
+	slices.Sort(langs)
+	base := fmt.Sprintf("excluded from dead-symbol scan: %d not examined, %d exempt", ex.NotExamined, ex.Exempt)
+	if len(langs) > 0 {
+		return base + " (" + strings.Join(langs, "; ") + ")"
+	}
+	return base
 }
 
 // prSuspects queries recent regression-suspect commits for changed symbols via
@@ -1053,8 +1050,13 @@ func writePRContextSections(b *strings.Builder, v prContextView) {
 		b.WriteString("\n--- Outline of changed files not shown in full (DevMap skeleton: names and line ranges only, not contents; make no claim about their code) ---\n")
 		for _, s := range v.skeletons {
 			fmt.Fprintf(b, "%s:\n", promptText(s.path))
-			if s.statusNote != "" {
-				fmt.Fprintf(b, "  (%s)\n", promptText(s.statusNote))
+			if s.resolutionReason != "" {
+				fmt.Fprintf(b, "  [resolution unavailable: %s]\n", promptText(s.resolutionReason))
+			}
+			if s.presence == "not_in_index" {
+				b.WriteString("  [not in index; outline unavailable]\n")
+			} else if s.presence == "empty" && len(s.lines) == 0 {
+				b.WriteString("  [indexed, no definitions]\n")
 			}
 			for _, l := range s.lines {
 				fmt.Fprintf(b, "  %s\n", l)

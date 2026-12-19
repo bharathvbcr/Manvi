@@ -3,11 +3,13 @@ package codingagent
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 )
 
@@ -73,6 +75,10 @@ func (e *AgyWrapperError) Error() string {
 // neither.
 const headBytes = 256
 
+// shimMaxBytes bounds how much of a shell shim is inspected when resolving a
+// known version-manager shim (nvm, asdf, mise, volta).
+const shimMaxBytes = 4096
+
 // Interpreters of the CLI's own runtimes: a script they run in place is the
 // CLI. Shells are the wrappers this check exists for.
 var (
@@ -80,94 +86,429 @@ var (
 	shells      = map[string]bool{"sh": true, "bash": true, "zsh": true, "dash": true, "ksh": true, "fish": true, "csh": true, "tcsh": true}
 )
 
-// CheckLaunchableClaude reports whether program is a direct Claude Code image
-// or runtime script rather than a shell wrapper.
+// CheckLaunchableClaude reports whether program is a direct Claude Code image,
+// runtime script, or verified version-manager shim rather than an untrusted
+// shell wrapper.
 func CheckLaunchableClaude(program string) error {
-	return requireLaunchableClaude(program)
+	_, err := resolveLaunchableClaude(program)
+	return err
 }
 
-// CheckLaunchableAgy reports whether program is a direct Antigravity CLI image
-// or runtime script rather than a shell wrapper.
+// ResolveLaunchableClaude verifies program and returns the direct Claude Code
+// executable path to launch (resolving known nvm, asdf, mise, and volta shims
+// to their underlying native binary or node/bun/deno entrypoint).
+func ResolveLaunchableClaude(program string) (string, error) {
+	return resolveLaunchableClaude(program)
+}
+
+// CheckLaunchableAgy reports whether program is a direct Antigravity CLI image,
+// runtime script, or verified version-manager shim rather than an untrusted
+// shell wrapper.
 func CheckLaunchableAgy(program string) error {
-	return requireLaunchableAgy(program)
+	_, err := resolveLaunchableAgy(program)
+	return err
+}
+
+// ResolveLaunchableAgy verifies program and returns the direct Antigravity CLI
+// executable path to launch (resolving known nvm, asdf, mise, and volta shims
+// to their underlying native binary or node/bun/deno entrypoint).
+func ResolveLaunchableAgy(program string) (string, error) {
+	return resolveLaunchableAgy(program)
 }
 
 func requireLaunchableClaude(program string) error {
-	return requireLaunchableExecutable("Claude", program, func(resolved, reason string) error {
+	_, err := resolveLaunchableClaude(program)
+	return err
+}
+
+func requireLaunchableAgy(program string) error {
+	_, err := resolveLaunchableAgy(program)
+	return err
+}
+
+func resolveLaunchableClaude(program string) (string, error) {
+	return resolveLaunchableExecutable("Claude", program, true, func(resolved, reason string) error {
 		return &ClaudeWrapperError{Path: program, Resolved: resolved, Reason: reason}
 	})
 }
 
-func requireLaunchableAgy(program string) error {
-	return requireLaunchableExecutable("Antigravity", program, func(resolved, reason string) error {
+func resolveLaunchableAgy(program string) (string, error) {
+	return resolveLaunchableExecutable("Antigravity", program, true, func(resolved, reason string) error {
 		return &AgyWrapperError{Path: program, Resolved: resolved, Reason: reason}
 	})
 }
 
-// requireLaunchableExecutable reads at most headBytes from the program and accepts
-// a Mach-O, ELF or PE image, or a `#!` script whose interpreter is one of the
-// CLI's runtimes. A shell or any other interpreter is refused. The program is
-// never run and the script body is never parsed: a script's interpreter line is
-// the only part the kernel acts on.
-//
-// It is a launch-time check, not a guarantee: the file can be replaced between
-// this read and the spawn, and a runtime launcher can still start a child. Claude's
-// post-start process-identity check (a reported pid compared with the one the
-// host started) is the backstop for both. Antigravity has none, because ACP's
-// initialize response reports no pid: for agy this check is the only one, and an
-// accepted launcher or a swapped file leaves the recorded pid describing the
-// launcher, as it does for Codex.
-func requireLaunchableExecutable(label, program string, makeRefusal func(resolved, reason string) error) error {
+// resolveLaunchableExecutable reads at most headBytes from the program and
+// accepts a Mach-O, ELF or PE image, or a `#!` script whose interpreter is one
+// of the CLI's runtimes. When allowShim is true, a recognized version-manager
+// shim (nvm, asdf, mise, volta) whose file and parent directory are owner-owned
+// and not group- or world-writable is statically resolved (never executed) to
+// its underlying native binary or node/bun/deno entrypoint. Any unrecognized or
+// writable shell wrapper is refused with makeRefusal.
+func resolveLaunchableExecutable(label, program string, allowShim bool, makeRefusal func(resolved, reason string) error) (string, error) {
 	resolved, err := filepath.EvalSymlinks(program)
 	if err != nil {
-		return fmt.Errorf("resolve managed %s executable: %w", label, err)
+		return "", fmt.Errorf("resolve managed %s executable: %w", label, err)
 	}
 	refuse := func(reason string) error {
 		return makeRefusal(resolved, reason)
 	}
 	info, err := os.Stat(resolved) //nolint:gosec // inspect only: the path is the operator-configured provider executable, resolved above
 	if err != nil {
-		return fmt.Errorf("inspect managed %s executable: %w", label, err)
+		return "", fmt.Errorf("inspect managed %s executable: %w", label, err)
 	}
 	if !info.Mode().IsRegular() {
-		return refuse("not a regular file")
+		return "", refuse("not a regular file")
 	}
 	if info.Mode().Perm()&0o111 == 0 && !executableWithoutMode() {
-		return refuse("not marked executable")
+		return "", refuse("not marked executable")
 	}
 	file, err := openNonBlocking(resolved)
 	if err != nil {
-		return fmt.Errorf("open managed %s executable: %w", label, err)
+		return "", fmt.Errorf("open managed %s executable: %w", label, err)
 	}
 	defer func() { _ = file.Close() }()
 	// A path swapped for a FIFO or device between the stat and the open is
 	// caught here rather than read from.
 	if opened, err := file.Stat(); err != nil || !opened.Mode().IsRegular() {
-		return refuse("not a regular file")
+		return "", refuse("not a regular file")
 	}
 	head := make([]byte, headBytes)
 	n, err := io.ReadFull(file, head)
 	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
-		return fmt.Errorf("read managed %s executable: %w", label, err)
+		return "", fmt.Errorf("read managed %s executable: %w", label, err)
 	}
 	head = head[:n]
 	if nativeImage(head) {
-		return nil
+		return resolved, nil
 	}
 	if !bytes.HasPrefix(head, []byte("#!")) {
-		return refuse("neither a Mach-O, ELF or PE executable nor a script")
+		return "", refuse("neither a Mach-O, ELF or PE executable nor a script")
 	}
 	interpreter, ok := shebangInterpreter(head)
 	switch {
 	case !ok:
-		return refuse("a script whose interpreter line Manvi cannot read")
+		return "", refuse("a script whose interpreter line Manvi cannot read")
 	case cliRuntimes[interpreter]:
-		return nil
+		return resolved, nil
 	case shells[interpreter]:
-		return refuse("a shell wrapper (interpreter " + interpreter + ")")
+		if allowShim {
+			rest, _ := io.ReadAll(io.LimitReader(file, shimMaxBytes-int64(len(head))))
+			script := append(append([]byte(nil), head...), rest...)
+			if manager := detectVersionManagerShim(resolved, script); manager != "" {
+				if problem := shimTrustProblem(resolved); problem != "" {
+					return "", refuse(problem)
+				}
+				for _, cand := range versionManagerShimCandidates(manager, resolved, script) {
+					target, cErr := resolveLaunchableExecutable(label, cand, false, makeRefusal)
+					if cErr == nil {
+						return target, nil
+					}
+				}
+				return "", refuse("a " + manager + " shim whose underlying executable could not be resolved")
+			}
+		}
+		return "", refuse("a shell wrapper (interpreter " + interpreter + ")")
 	default:
-		return refuse("a script run by " + interpreter + ", a launch shape Manvi cannot verify")
+		return "", refuse("a script run by " + interpreter + ", a launch shape Manvi cannot verify")
 	}
+}
+
+// detectVersionManagerShim reports which known version manager ("nvm", "asdf",
+// "mise", or "volta") owns resolved, or "" if it is an unrecognized shell script.
+func detectVersionManagerShim(resolved string, script []byte) string {
+	slash := filepath.ToSlash(resolved)
+	text := string(script)
+
+	if isUnderEnvSubdir(resolved, "VOLTA_HOME", "bin") ||
+		strings.Contains(slash, "/.volta/bin/") ||
+		strings.Contains(slash, "/volta/bin/") ||
+		strings.Contains(text, "volta-shim") ||
+		strings.Contains(text, "VOLTA_HOME") ||
+		strings.Contains(text, "volta run") {
+		return "volta"
+	}
+	if isUnderEnvSubdir(resolved, "MISE_DATA_DIR", "shims") ||
+		strings.Contains(slash, "/mise/shims/") ||
+		strings.Contains(text, "mise exec") ||
+		strings.Contains(text, "mise x ") ||
+		strings.Contains(text, "MISE_DATA_DIR") ||
+		strings.Contains(text, "# mise shim") {
+		return "mise"
+	}
+	if isUnderEnvSubdir(resolved, "ASDF_DATA_DIR", "shims") ||
+		strings.Contains(slash, "/.asdf/shims/") ||
+		strings.Contains(slash, "/asdf/shims/") ||
+		strings.Contains(text, "asdf exec") ||
+		strings.Contains(text, "ASDF_DATA_DIR") ||
+		strings.Contains(text, "# asdf-plugin:") {
+		return "asdf"
+	}
+	if isUnderEnvSubdir(resolved, "NVM_DIR", "") ||
+		strings.Contains(slash, "/.nvm/") ||
+		strings.Contains(slash, "/nvm/shims/") ||
+		strings.Contains(slash, "/nvm/bin/") ||
+		strings.Contains(text, "NVM_DIR") ||
+		strings.Contains(text, "nvm.sh") ||
+		strings.Contains(text, "nvm exec") {
+		return "nvm"
+	}
+	return ""
+}
+
+func isUnderEnvSubdir(resolved, envKey, subdir string) bool {
+	base := strings.TrimSpace(os.Getenv(envKey))
+	if base == "" || !filepath.IsAbs(base) {
+		return false
+	}
+	if realBase, err := filepath.EvalSymlinks(base); err == nil {
+		base = realBase
+	}
+	wantDir := base
+	if subdir != "" {
+		wantDir = filepath.Join(base, subdir)
+	}
+	rel, err := filepath.Rel(wantDir, resolved)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func versionManagerShimCandidates(manager, shimPath string, script []byte) []string {
+	var cands []string
+	seen := make(map[string]bool)
+	add := func(p string) {
+		if p == "" || !filepath.IsAbs(p) {
+			return
+		}
+		clean := filepath.Clean(p)
+		if clean == shimPath || seen[clean] {
+			return
+		}
+		seen[clean] = true
+		cands = append(cands, clean)
+	}
+
+	// First honor any explicit absolute exec target inside the recognized shim.
+	for _, target := range parseShimExecTargets(script) {
+		add(target)
+	}
+
+	binName := filepath.Base(shimPath)
+	home, _ := os.UserHomeDir()
+
+	switch manager {
+	case "volta":
+		roots := versionManagerRoots("VOLTA_HOME", shimPath, "bin", filepath.Join(home, ".volta"))
+		for _, root := range roots {
+			// Check Volta's user bin metadata JSON if present.
+			if raw, err := readSmallRegularFile(filepath.Join(root, "tools", "user", "bins", binName+".json"), 65536); err == nil {
+				var meta struct {
+					Package string `json:"package"`
+				}
+				if json.Unmarshal(raw, &meta) == nil && meta.Package != "" && !strings.Contains(meta.Package, "..") {
+					add(filepath.Join(root, "tools", "image", "packages", meta.Package, "bin", binName))
+					add(filepath.Join(root, "tools", "image", "packages", meta.Package, "node_modules", ".bin", binName))
+				}
+			}
+			for _, pkg := range sortedDirNamesDesc(filepath.Join(root, "tools", "image", "packages")) {
+				add(filepath.Join(root, "tools", "image", "packages", pkg, "bin", binName))
+				add(filepath.Join(root, "tools", "image", "packages", pkg, "node_modules", ".bin", binName))
+			}
+			for _, ver := range sortedDirNamesDesc(filepath.Join(root, "tools", "image", "node")) {
+				add(filepath.Join(root, "tools", "image", "node", ver, "bin", binName))
+			}
+		}
+
+	case "asdf":
+		roots := versionManagerRoots("ASDF_DATA_DIR", shimPath, "shims", filepath.Join(home, ".asdf"))
+		for _, root := range roots {
+			installsDir := filepath.Join(root, "installs")
+			plugins := prioritizedPlugins(installsDir, binName, "nodejs")
+			for _, plugin := range plugins {
+				pluginDir := filepath.Join(installsDir, plugin)
+				for _, ver := range sortedDirNamesDesc(pluginDir) {
+					add(filepath.Join(pluginDir, ver, "bin", binName))
+				}
+			}
+		}
+
+	case "mise":
+		defaultRoot := filepath.Join(home, ".local", "share", "mise")
+		if xdg := strings.TrimSpace(os.Getenv("XDG_DATA_HOME")); xdg != "" && filepath.IsAbs(xdg) {
+			defaultRoot = filepath.Join(xdg, "mise")
+		}
+		roots := versionManagerRoots("MISE_DATA_DIR", shimPath, "shims", defaultRoot)
+		for _, root := range roots {
+			installsDir := filepath.Join(root, "installs")
+			plugins := prioritizedPlugins(installsDir, binName, "node")
+			for _, plugin := range plugins {
+				pluginDir := filepath.Join(installsDir, plugin)
+				add(filepath.Join(pluginDir, "current", "bin", binName))
+				for _, ver := range sortedDirNamesDesc(pluginDir) {
+					add(filepath.Join(pluginDir, ver, "bin", binName))
+				}
+			}
+		}
+
+	case "nvm":
+		roots := nvmRoots(shimPath, home)
+		for _, root := range roots {
+			add(filepath.Join(root, "current", "bin", binName))
+			if raw, err := readSmallRegularFile(filepath.Join(root, "alias", "default"), 256); err == nil {
+				ver := strings.TrimSpace(string(raw))
+				if ver != "" && !strings.ContainsAny(ver, "/\\") && !strings.Contains(ver, "..") {
+					add(filepath.Join(root, "versions", "node", ver, "bin", binName))
+					if !strings.HasPrefix(ver, "v") {
+						add(filepath.Join(root, "versions", "node", "v"+ver, "bin", binName))
+					}
+				}
+			}
+			for _, ver := range sortedDirNamesDesc(filepath.Join(root, "versions", "node")) {
+				add(filepath.Join(root, "versions", "node", ver, "bin", binName))
+			}
+		}
+	}
+
+	return cands
+}
+
+func versionManagerRoots(envKey, shimPath, parentLeaf, fallback string) []string {
+	var roots []string
+	seen := make(map[string]bool)
+	add := func(dir string) {
+		if dir == "" || !filepath.IsAbs(dir) {
+			return
+		}
+		clean := filepath.Clean(dir)
+		if seen[clean] {
+			return
+		}
+		seen[clean] = true
+		roots = append(roots, clean)
+	}
+	if v := strings.TrimSpace(os.Getenv(envKey)); v != "" && filepath.IsAbs(v) {
+		add(v)
+	}
+	shimDir := filepath.Dir(shimPath)
+	if filepath.Base(shimDir) == parentLeaf {
+		add(filepath.Dir(shimDir))
+	}
+	if fallback != "" && filepath.IsAbs(fallback) {
+		add(fallback)
+	}
+	return roots
+}
+
+func nvmRoots(shimPath, home string) []string {
+	var roots []string
+	seen := make(map[string]bool)
+	add := func(dir string) {
+		if dir == "" || !filepath.IsAbs(dir) {
+			return
+		}
+		clean := filepath.Clean(dir)
+		if seen[clean] {
+			return
+		}
+		seen[clean] = true
+		roots = append(roots, clean)
+	}
+	if v := strings.TrimSpace(os.Getenv("NVM_DIR")); v != "" && filepath.IsAbs(v) {
+		add(v)
+	}
+	for d := filepath.Dir(shimPath); ; {
+		base := filepath.Base(d)
+		if base == ".nvm" || base == "nvm" {
+			add(d)
+			break
+		}
+		parent := filepath.Dir(d)
+		if parent == d {
+			break
+		}
+		d = parent
+	}
+	if home != "" && filepath.IsAbs(home) {
+		add(filepath.Join(home, ".nvm"))
+	}
+	return roots
+}
+
+func prioritizedPlugins(installsDir string, preferred ...string) []string {
+	entries, err := os.ReadDir(installsDir)
+	if err != nil {
+		return nil
+	}
+	present := make(map[string]bool, len(entries))
+	var others []string
+	for _, e := range entries {
+		if e.IsDir() || e.Type()&os.ModeSymlink != 0 {
+			present[e.Name()] = true
+		}
+	}
+	var ordered []string
+	used := make(map[string]bool)
+	for _, p := range preferred {
+		if present[p] && !used[p] {
+			ordered = append(ordered, p)
+			used[p] = true
+		}
+	}
+	for name := range present {
+		if !used[name] {
+			others = append(others, name)
+		}
+	}
+	sort.Strings(others)
+	return append(ordered, others...)
+}
+
+func sortedDirNamesDesc(dir string) []string {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	var names []string
+	for _, e := range entries {
+		if e.IsDir() || e.Type()&os.ModeSymlink != 0 {
+			names = append(names, e.Name())
+		}
+	}
+	sort.Slice(names, func(i, j int) bool { return names[i] > names[j] })
+	return names
+}
+
+func parseShimExecTargets(script []byte) []string {
+	var targets []string
+	for _, line := range strings.Split(string(script), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		rest, ok := strings.CutPrefix(trimmed, "exec ")
+		if !ok {
+			continue
+		}
+		rest = strings.TrimSpace(rest)
+		var token string
+		if len(rest) > 0 && (rest[0] == '"' || rest[0] == '\'') {
+			quote := rest[0]
+			if end := strings.IndexByte(rest[1:], quote); end > 0 {
+				token = rest[1 : 1+end]
+			}
+		} else {
+			fields := strings.Fields(rest)
+			if len(fields) > 0 {
+				token = fields[0]
+			}
+		}
+		if token != "" && filepath.IsAbs(token) && !strings.ContainsAny(token, "$`\"'") {
+			targets = append(targets, token)
+		}
+	}
+	return targets
 }
 
 // shebangInterpreter names the program a `#!` line runs: the basename of the

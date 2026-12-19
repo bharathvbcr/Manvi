@@ -504,7 +504,7 @@ func prVerdict(gate prgate.Report, completed, total int, findings []dc.ReviewFin
 					why += ": " + strings.Join(impact.CompletenessEnvelope.DegradedReasons, ", ")
 				}
 				raise(PRVerdictNeedsReview, why)
-			} else if !impact.Complete {
+			} else if !impact.Complete || impact.Unattributed > 0 || impact.Unavailable > 0 {
 				raise(PRVerdictNeedsReview, fmt.Sprintf("devmap blast impact is incomplete (%d unattributed, %d unavailable)", impact.Unattributed, impact.Unavailable))
 			}
 			if len(impact.CoverageGaps) > 0 {
