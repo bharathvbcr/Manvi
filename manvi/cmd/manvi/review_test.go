@@ -367,7 +367,7 @@ func TestReviewCommandAblationFlags(t *testing.T) {
 
 func TestReviewCommandLappiFlags(t *testing.T) {
 	repoDir, base, head := initReviewTestRepo(t)
-	sessStore := session.NewStore(t.TempDir())
+	sessStore := sessiontest.NewStore(t, t.TempDir())
 
 	t.Run("help_lists_lappi_flags", func(t *testing.T) {
 		var out, notes bytes.Buffer
