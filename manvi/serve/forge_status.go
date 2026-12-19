@@ -21,10 +21,11 @@ const (
 // ForgeStatus summarizes Forge availability derived strictly from forge-route's
 // local status cache file without running synchronous SSH probes.
 type ForgeStatus struct {
-	Available bool
-	Tier      string
-	Reason    string
-	FetchedAt time.Time
+	Available      bool
+	Tier           string
+	Reason         string
+	FetchedAt      time.Time
+	StaleOrMissing bool
 }
 
 type forgeCachedProbe struct {
@@ -102,7 +103,9 @@ func ReadCachedForgeStatus(path string, now time.Time, maxAge time.Duration) For
 	}
 	b, err := readTrustedLocalFile(path, maxForgeCacheBytes)
 	if err != nil {
-		return forgeUnavailable(fmt.Sprintf("forge status cache unavailable: %v", err), time.Time{}, "")
+		st := forgeUnavailable(fmt.Sprintf("forge status cache unavailable: %v", err), time.Time{}, "")
+		st.StaleOrMissing = true
+		return st
 	}
 	var cp forgeCachedProbe
 	if err := json.Unmarshal(b, &cp); err != nil {
@@ -115,7 +118,9 @@ func ReadCachedForgeStatus(path string, now time.Time, maxAge time.Duration) For
 		return forgeUnavailable("forge status cache fetched_at is in the future", cp.FetchedAt, "")
 	}
 	if age := now.Sub(cp.FetchedAt); age > maxAge {
-		return forgeUnavailable(fmt.Sprintf("forge status cache is stale (%s old)", age.Round(time.Second)), cp.FetchedAt, "")
+		st := forgeUnavailable(fmt.Sprintf("forge status cache is stale (%s old)", age.Round(time.Second)), cp.FetchedAt, "")
+		st.StaleOrMissing = true
+		return st
 	}
 	if e := strings.TrimSpace(cp.Error); e != "" {
 		return forgeUnavailable(e, cp.FetchedAt, "")
@@ -131,7 +136,9 @@ func ReadCachedForgeStatus(path string, now time.Time, maxAge time.Duration) For
 	case st.Updated.After(now):
 		return forgeUnavailable("forge status updated time is in the future", cp.FetchedAt, tier)
 	case now.Sub(*st.Updated) > defaultForgeStatusMaxAge:
-		return forgeUnavailable(fmt.Sprintf("forge status is stale (%s old)", now.Sub(*st.Updated).Round(time.Second)), cp.FetchedAt, tier)
+		res := forgeUnavailable(fmt.Sprintf("forge status is stale (%s old)", now.Sub(*st.Updated).Round(time.Second)), cp.FetchedAt, tier)
+		res.StaleOrMissing = true
+		return res
 	}
 	if tier != "clear" && tier != "elevated" {
 		reason := fmt.Sprintf("forge tier is %s", tier)
