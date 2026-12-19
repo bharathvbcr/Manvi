@@ -64,7 +64,7 @@ func frameOpened(t *testing.T, l *Log) {
 // a provider that binds nothing and later replayed to Anthropic) still reports
 // that its surviving blocks are stale, and only those.
 func TestAdvTrimmedLogStripsEverySignedBlockItKept(t *testing.T) {
-	store := NewStore(t.TempDir())
+	store := newTestStore(t, t.TempDir())
 	store.setLimits(6000, 0)
 	id := newID(t)
 	l := NewLog()
@@ -78,7 +78,7 @@ func TestAdvTrimmedLogStripsEverySignedBlockItKept(t *testing.T) {
 	if report.TrimmedTurns == 0 {
 		t.Fatal("the fixture was not trimmed, so the test says nothing")
 	}
-	restored, _, err := NewStore(store.Dir()).Load(id)
+	restored, _, err := newTestStore(t, store.Dir()).Load(id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,7 +102,7 @@ func TestAdvTrimmedLogStripsEverySignedBlockItKept(t *testing.T) {
 // A second trim makes the blocks of the first resumed run stale too, and the
 // marker survives the file being written and read again without multiplying.
 func TestAdvRepeatedTrimsMarkEachResume(t *testing.T) {
-	store := NewStore(t.TempDir())
+	store := newTestStore(t, t.TempDir())
 	store.setLimits(6000, 0)
 	id := newID(t)
 	l := NewLog()
@@ -113,7 +113,7 @@ func TestAdvRepeatedTrimsMarkEachResume(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The same store loads and saves, as a run does.
-	reloader := NewStore(store.Dir())
+	reloader := newTestStore(t, store.Dir())
 	reloader.setLimits(6000, 0)
 	log, _, err := reloader.Load(id)
 	if err != nil {
@@ -129,7 +129,7 @@ func TestAdvRepeatedTrimsMarkEachResume(t *testing.T) {
 	if report.TrimmedTurns == 0 {
 		t.Fatal("the second save did not trim, so the test says nothing")
 	}
-	third, _, err := NewStore(store.Dir()).Load(id)
+	third, _, err := newTestStore(t, store.Dir()).Load(id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,7 +151,7 @@ func TestAdvRepeatedTrimsMarkEachResume(t *testing.T) {
 // valid, which a conservative fallback could not tell), and Load returns exactly
 // the events the file holds.
 func TestAdvCarriedFrameRecordsWhereTheTrimFell(t *testing.T) {
-	store := NewStore(t.TempDir())
+	store := newTestStore(t, t.TempDir())
 	store.setLimits(6000, 0)
 	id := newID(t)
 	l := NewLog()
@@ -181,14 +181,14 @@ func TestAdvCarriedFrameRecordsWhereTheTrimFell(t *testing.T) {
 	}
 
 	trimTurn(t, loaded, "after")
-	roomy := NewStore(store.Dir())
+	roomy := newTestStore(t, store.Dir())
 	if _, _, err := roomy.Load(id); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := roomy.Save(id, loaded); err != nil {
 		t.Fatal(err)
 	}
-	again, _, err := NewStore(store.Dir()).Load(id)
+	again, _, err := newTestStore(t, store.Dir()).Load(id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -199,14 +199,14 @@ func TestAdvCarriedFrameRecordsWhereTheTrimFell(t *testing.T) {
 
 // An untrimmed log is untouched.
 func TestAdvUntrimmedLogKeepsItsReasoning(t *testing.T) {
-	store := NewStore(t.TempDir())
+	store := newTestStore(t, t.TempDir())
 	id := newID(t)
 	plain := NewLog()
 	trimTurn(t, plain, "solo")
 	if _, err := store.Save(id, plain); err != nil {
 		t.Fatal(err)
 	}
-	got, lr, err := NewStore(store.Dir()).Load(id)
+	got, lr, err := newTestStore(t, store.Dir()).Load(id)
 	if err != nil {
 		t.Fatal(err)
 	}
