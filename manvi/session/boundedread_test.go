@@ -10,7 +10,7 @@ import (
 func savedSession(t *testing.T) (*Store, string, string) {
 	t.Helper()
 	dir := t.TempDir()
-	s := NewStore(dir)
+	s := newTestStore(t, dir)
 	log := NewLog()
 	if _, err := log.Append(TurnStart, nil); err != nil {
 		t.Fatal(err)
@@ -43,7 +43,7 @@ func TestLoadRefusesASymlinkedSessionFile(t *testing.T) {
 
 func TestLoadRefusesAnOversizeSessionFileWithoutReadingIt(t *testing.T) {
 	dir := t.TempDir()
-	s := NewStore(dir)
+	s := newTestStore(t, dir)
 	id, err := NewID()
 	if err != nil {
 		t.Fatal(err)
