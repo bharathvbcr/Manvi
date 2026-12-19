@@ -35,10 +35,38 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/ui/tui"
 )
 
+const tuiUsage = `manvi tui — full-screen interactive terminal interface
+
+Usage:
+  manvi [flags]
+  manvi tui [flags]
+
+Flags:
+  --prompt TEXT              Initial prompt to submit once the TUI opens
+  -p TEXT                    Short alias for --prompt
+  --resume ID                Resume a saved session by id or unique prefix
+  --permission-mode MODE     Starting permission mode (plan, ask, auto, full-access)
+  --mode MODE                Alias for --permission-mode
+  -h, --help                 Show this help
+`
+
 type tuiOptions struct {
 	prompt         string
 	resume         string
 	permissionMode string
+	showHelp       bool
+}
+
+func resolveTUIHelp(out io.Writer, args []string) (bool, error) {
+	if !helpRequested(args) {
+		return false, nil
+	}
+	opts, err := parseTUIArgs(args)
+	if err == nil && opts.showHelp {
+		_, werr := fmt.Fprint(out, tuiUsage)
+		return true, werr
+	}
+	return false, nil
 }
 
 func parseTUIArgs(args []string) (tuiOptions, error) {
@@ -53,6 +81,9 @@ func parseTUIArgs(args []string) (tuiOptions, error) {
 	permMode := fs.String("permission-mode", "", "permission mode hint (plan, ask, auto, full-access)")
 	mode := fs.String("mode", "", "alias for --permission-mode")
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return tuiOptions{showHelp: true}, nil
+		}
 		return tuiOptions{}, fmt.Errorf("manvi tui: %w", err)
 	}
 	p := strings.TrimSpace(*prompt)
@@ -77,6 +108,10 @@ func parseTUIArgs(args []string) (tuiOptions, error) {
 func runTUI(reg *flags.Registry, args []string) error {
 	opts, err := parseTUIArgs(args)
 	if err != nil {
+		return err
+	}
+	if opts.showHelp {
+		_, err := fmt.Fprint(os.Stdout, tuiUsage)
 		return err
 	}
 	if err := applyPermissionMode(reg, opts.permissionMode); err != nil {
