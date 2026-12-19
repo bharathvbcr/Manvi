@@ -1094,3 +1094,47 @@ func mapKeysAny(m map[string]any) []string {
 	slices.Sort(keys)
 	return keys
 }
+
+type requestTextOnlyServeInner struct {
+	gotCtx context.Context
+	gotReq llm.Request
+}
+
+func (p *requestTextOnlyServeInner) Name() string { return "local" }
+func (p *requestTextOnlyServeInner) Capability(model string) (llm.Capability, bool) {
+	return llm.Capability{Provider: "local", Model: model, ContextWindow: 32768}, true
+}
+func (p *requestTextOnlyServeInner) Stream(context.Context, llm.Request) (llm.Stream, error) {
+	return nil, nil
+}
+func (p *requestTextOnlyServeInner) RequiresTextOnlyToolHistory(ctx context.Context, model string) bool {
+	return ctx.Err() == nil && model == "text-only"
+}
+func (p *requestTextOnlyServeInner) RequiresTextOnlyToolHistoryForRequest(ctx context.Context, req llm.Request) bool {
+	p.gotCtx = ctx
+	p.gotReq = req
+	return ctx.Err() == nil && req.Model == "text-only" && !req.NoToolCalls && len(req.Tools) > 0
+}
+
+func TestReviewerIsolationProviderForwardsRequestTextOnlyToolHistory(t *testing.T) {
+	type ctxKey struct{}
+	inner := &requestTextOnlyServeInner{}
+	wrapped := &reviewerIsolationProvider{Provider: inner}
+
+	ctx := context.WithValue(context.Background(), ctxKey{}, "review-1")
+	req := llm.Request{Model: "text-only", Tools: []llm.ToolSchema{{Name: "review_grep"}}}
+	if !llm.RequiresTextOnlyToolHistoryForRequest(ctx, wrapped, req) {
+		t.Fatal("RequiresTextOnlyToolHistoryForRequest = false, want true")
+	}
+	if inner.gotCtx != ctx || len(inner.gotReq.Tools) != 1 {
+		t.Fatal("reviewerIsolationProvider did not forward ctx/req to inner RequiresTextOnlyToolHistoryForRequest")
+	}
+	if llm.RequiresTextOnlyToolHistoryForRequest(ctx, wrapped, llm.Request{Model: "text-only", Tools: req.Tools, NoToolCalls: true}) {
+		t.Fatal("RequiresTextOnlyToolHistoryForRequest(NoToolCalls) = true, want false")
+	}
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if llm.RequiresTextOnlyToolHistoryForRequest(cancelled, wrapped, req) {
+		t.Fatal("RequiresTextOnlyToolHistoryForRequest(cancelled) = true, want false")
+	}
+}

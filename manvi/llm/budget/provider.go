@@ -143,8 +143,9 @@ func (p *Provider) SettledCost(model string, u llm.Usage) (int64, bool) {
 }
 
 var (
-	_ llm.ContextCapabilityProvider = (*Provider)(nil)
-	_ llm.TextOnlyToolHistory       = (*Provider)(nil)
+	_ llm.ContextCapabilityProvider  = (*Provider)(nil)
+	_ llm.TextOnlyToolHistory        = (*Provider)(nil)
+	_ llm.RequestTextOnlyToolHistory = (*Provider)(nil)
 )
 
 func (p *Provider) Name() string                                   { return p.Inner.Name() }
@@ -176,6 +177,15 @@ func (p *Provider) RequiresTextOnlyToolHistory(ctx context.Context, model string
 		return false
 	}
 	return llm.RequiresTextOnlyToolHistory(ctx, p.Inner, model)
+}
+
+// RequiresTextOnlyToolHistoryForRequest forwards llm.RequestTextOnlyToolHistory
+// to the inner provider so metering never changes request-scoped lowering.
+func (p *Provider) RequiresTextOnlyToolHistoryForRequest(ctx context.Context, req llm.Request) bool {
+	if p == nil {
+		return false
+	}
+	return llm.RequiresTextOnlyToolHistoryForRequest(ctx, p.Inner, req)
 }
 
 // ProbeRuntimeContext forwards llm.RuntimeContextProber to the inner provider.
