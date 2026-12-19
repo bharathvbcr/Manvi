@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/replay"
 	"github.com/bharathvbcr/Manvi/manvi/session"
@@ -565,5 +566,427 @@ func TestTopLevelReadThenWriteRespectsDeferredOnShown(t *testing.T) {
 	}
 	if results["w2"] != "wrote a.go" {
 		t.Fatalf("next-step w2 after OnShown commit = %q, want %q", results["w2"], "wrote a.go")
+	}
+}
+
+// TestSameSegmentPatchResetsRepeatLimitForFollowingRead proves that a read call
+// already at RepeatLimit succeeds when preceded by a successful non-opaque
+// patch in the same assistant response (both on the same path and on a disjoint
+// path).
+func TestSameSegmentPatchResetsRepeatLimitForFollowingRead(t *testing.T) {
+	cases := []struct {
+		name      string
+		patchPath string
+	}{
+		{name: "same_path", patchPath: "a.go"},
+		{name: "disjoint_path", patchPath: "b.go"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			turns := make([]replay.Turn, 0, RepeatLimit+2)
+			for i := range RepeatLimit {
+				turns = append(turns, multiCallTurn(
+					llm.ToolCallBlock{
+						ID:        llm.CallID(fmt.Sprintf("r%d", i+1)),
+						Name:      "read_file",
+						Arguments: json.RawMessage(`{"path":"a.go"}`),
+					},
+				))
+			}
+			turns = append(turns,
+				multiCallTurn(
+					llm.ToolCallBlock{
+						ID:        "p1",
+						Name:      "patch_file",
+						Arguments: json.RawMessage(fmt.Sprintf(`{"path":%q}`, tc.patchPath)),
+					},
+					llm.ToolCallBlock{
+						ID:        "r_after",
+						Name:      "read_file",
+						Arguments: json.RawMessage(`{"path":"a.go"}`),
+					},
+				),
+				textTurn("done"),
+			)
+
+			h := build(t, turns, nil)
+
+			var readCalls atomic.Int32
+			var mu sync.Mutex
+			var events []string
+			record := func(ev string) {
+				mu.Lock()
+				events = append(events, ev)
+				mu.Unlock()
+			}
+
+			if err := h.tools.Register(tools.Tool{
+				Schema:     llm.ToolSchema{Name: "read_file", Description: "read"},
+				ReadOnly:   true,
+				Batchable:  true,
+				PathAccess: pathArgExtractor(false),
+				Handler: func(_ context.Context, call tools.Call) tools.Result {
+					n := readCalls.Add(1)
+					if call.ID == "r_after" {
+						record("read_after:start")
+					}
+					return tools.Result{Text: fmt.Sprintf("read-%d", n)}
+				},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.tools.Register(tools.Tool{
+				Schema:     llm.ToolSchema{Name: "patch_file", Description: "patch"},
+				PathAccess: pathArgExtractor(true),
+				Handler: func(context.Context, tools.Call) tools.Result {
+					record("patch:start")
+					time.Sleep(15 * time.Millisecond)
+					record("patch:end")
+					return tools.Result{Text: "patched", Wrote: []string{tc.patchPath}}
+				},
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			out, err := h.loop.Run(context.Background(), userMsg("edit and re-read"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if out.Repeated != 0 {
+				t.Fatalf("Repeated = %d, want 0", out.Repeated)
+			}
+			if got := readCalls.Load(); got != RepeatLimit+1 {
+				t.Fatalf("read_file ran %d times, want %d", got, RepeatLimit+1)
+			}
+			results := toolResults(t, h)
+			if results["r_after"] != fmt.Sprintf("read-%d", RepeatLimit+1) {
+				t.Fatalf("r_after = %q, want fresh read after patch", results["r_after"])
+			}
+			wantEvents := []string{"patch:start", "patch:end", "read_after:start"}
+			if strings.Join(events, ",") != strings.Join(wantEvents, ",") {
+				t.Fatalf("events = %v, want %v", events, wantEvents)
+			}
+		})
+	}
+}
+
+// TestFailedOrBlockedSameSegmentPatchDoesNotResetRepeatLimit proves that a read
+// call at RepeatLimit is still refused when the preceding patch in the same
+// response fails or is blocked by policy.
+func TestFailedOrBlockedSameSegmentPatchDoesNotResetRepeatLimit(t *testing.T) {
+	cases := []struct {
+		name        string
+		patchResult tools.Result
+	}{
+		{
+			name:        "failed_patch",
+			patchResult: tools.Errorf("patch target not found"),
+		},
+		{
+			name: "policy_blocked_patch",
+			patchResult: tools.Result{
+				Text:     "blocked by policy",
+				IsError:  true,
+				Blocked:  true,
+				Rule:     "file.secret",
+				Severity: "hard",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			turns := make([]replay.Turn, 0, RepeatLimit+2)
+			for i := range RepeatLimit {
+				turns = append(turns, multiCallTurn(
+					llm.ToolCallBlock{
+						ID:        llm.CallID(fmt.Sprintf("r%d", i+1)),
+						Name:      "read_file",
+						Arguments: json.RawMessage(`{"path":"a.go"}`),
+					},
+				))
+			}
+			turns = append(turns,
+				multiCallTurn(
+					llm.ToolCallBlock{
+						ID:        "p1",
+						Name:      "patch_file",
+						Arguments: json.RawMessage(`{"path":"a.go"}`),
+					},
+					llm.ToolCallBlock{
+						ID:        "r_after",
+						Name:      "read_file",
+						Arguments: json.RawMessage(`{"path":"a.go"}`),
+					},
+				),
+				textTurn("done"),
+			)
+
+			h := build(t, turns, nil)
+
+			var readCalls atomic.Int32
+			if err := h.tools.Register(tools.Tool{
+				Schema:     llm.ToolSchema{Name: "read_file", Description: "read"},
+				ReadOnly:   true,
+				Batchable:  true,
+				PathAccess: pathArgExtractor(false),
+				Handler: func(context.Context, tools.Call) tools.Result {
+					n := readCalls.Add(1)
+					return tools.Result{Text: fmt.Sprintf("read-%d", n)}
+				},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			patchRes := tc.patchResult
+			if err := h.tools.Register(tools.Tool{
+				Schema:     llm.ToolSchema{Name: "patch_file", Description: "patch"},
+				PathAccess: pathArgExtractor(true),
+				Handler: func(context.Context, tools.Call) tools.Result {
+					return patchRes
+				},
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			out, err := h.loop.Run(context.Background(), userMsg("edit and re-read"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if out.Repeated != 1 {
+				t.Fatalf("Repeated = %d, want 1", out.Repeated)
+			}
+			if got := readCalls.Load(); got != RepeatLimit {
+				t.Fatalf("read_file ran %d times, want %d (4th read must be refused)", got, RepeatLimit)
+			}
+			results := toolResults(t, h)
+			if !strings.Contains(results["r_after"], "already made") {
+				t.Fatalf("r_after = %q, want repeat refusal", results["r_after"])
+			}
+		})
+	}
+}
+
+// TestDisjointMutatingCallsOverlapInFlight proves that two disjoint non-opaque
+// mutating calls in the same assistant response stay in one wave and overlap
+// concurrently in flight while committing in original call order.
+func TestDisjointMutatingCallsOverlapInFlight(t *testing.T) {
+	h := build(t, []replay.Turn{
+		multiCallTurn(
+			llm.ToolCallBlock{ID: "w1", Name: "patch_file", Arguments: json.RawMessage(`{"path":"a.go"}`)},
+			llm.ToolCallBlock{ID: "w2", Name: "patch_file", Arguments: json.RawMessage(`{"path":"b.go"}`)},
+		),
+		textTurn("done"),
+	}, nil)
+
+	var started sync.WaitGroup
+	started.Add(2)
+	bothInFlight := make(chan struct{})
+	go func() {
+		started.Wait()
+		close(bothInFlight)
+	}()
+
+	if err := h.tools.Register(tools.Tool{
+		Schema:     llm.ToolSchema{Name: "patch_file", Description: "patch"},
+		PathAccess: pathArgExtractor(true),
+		Handler: func(_ context.Context, call tools.Call) tools.Result {
+			var args struct {
+				Path string `json:"path"`
+			}
+			_ = json.Unmarshal(call.Arguments, &args)
+			started.Done()
+			select {
+			case <-bothInFlight:
+				return tools.Result{Text: "patched:" + args.Path, Wrote: []string{args.Path}}
+			case <-time.After(2 * time.Second):
+				return tools.Errorf("disjoint mutating call did not overlap in flight")
+			}
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := h.loop.Run(context.Background(), userMsg("patch both"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !out.Mutated {
+		t.Fatal("Mutated = false, want true")
+	}
+	results := toolResults(t, h)
+	for _, id := range []llm.CallID{"w1", "w2"} {
+		if strings.Contains(results[id], "did not overlap") {
+			t.Fatalf("call %s did not overlap: %s", id, results[id])
+		}
+	}
+	order := recordedResultOrder(t, h.log)
+	wantOrder := []llm.CallID{"w1", "w2"}
+	if len(order) != len(wantOrder) || order[0] != wantOrder[0] || order[1] != wantOrder[1] {
+		t.Fatalf("result order = %v, want %v", order, wantOrder)
+	}
+}
+
+// TestRepeatedBatchWaitCapTimeoutsTripNoProgressLimit proves that repeated
+// errBatchWaitCap timeouts in a non-opaque segment with a live parent context
+// increment Outcome.NoProgressSteps and trigger stall refusal at
+// NoProgressLimit, while a step where another call made progress is not charged
+// as no-progress.
+func TestRepeatedBatchWaitCapTimeoutsTripNoProgressLimit(t *testing.T) {
+	t.Run("trips_stall_refusal", func(t *testing.T) {
+		turns := make([]replay.Turn, 0, NoProgressLimit+2)
+		for i := range NoProgressLimit + 1 {
+			turns = append(turns, multiCallTurn(
+				llm.ToolCallBlock{
+					ID:        llm.CallID(fmt.Sprintf("c%d", i+1)),
+					Name:      "slow_read",
+					Arguments: json.RawMessage(fmt.Sprintf(`{"path":"f%d.go"}`, i+1)),
+				},
+			))
+		}
+		turns = append(turns, textTurn("done"))
+
+		h := build(t, turns, func(c *Config) { c.MaxSteps = 20 })
+		h.loop.batchWaitCap = 25 * time.Millisecond
+
+		release := make(chan struct{})
+		t.Cleanup(func() { close(release) })
+
+		var invocations atomic.Int32
+		if err := h.tools.Register(tools.Tool{
+			Schema:     llm.ToolSchema{Name: "slow_read", Description: "slow read"},
+			ReadOnly:   true,
+			Batchable:  true,
+			PathAccess: pathArgExtractor(false),
+			Handler: func(context.Context, tools.Call) tools.Result {
+				invocations.Add(1)
+				<-release
+				return tools.Result{Text: "late"}
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		out, err := h.loop.Run(context.Background(), userMsg("read repeatedly"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out.NoProgressSteps != NoProgressLimit {
+			t.Fatalf("NoProgressSteps = %d, want %d", out.NoProgressSteps, NoProgressLimit)
+		}
+		if out.Stalled != 1 {
+			t.Fatalf("Stalled = %d, want 1", out.Stalled)
+		}
+		if got := invocations.Load(); got != NoProgressLimit {
+			t.Fatalf("slow_read invoked %d times, want %d (call after NoProgressLimit must be refused)", got, NoProgressLimit)
+		}
+		results := toolResults(t, h)
+		lastID := llm.CallID(fmt.Sprintf("c%d", NoProgressLimit+1))
+		if !strings.Contains(results[lastID], "changed nothing") {
+			t.Fatalf("call %s = %q, want stall refusal", lastID, results[lastID])
+		}
+	})
+
+	t.Run("sibling_progress_clears_force_no_progress", func(t *testing.T) {
+		h := build(t, []replay.Turn{
+			multiCallTurn(
+				llm.ToolCallBlock{ID: "q1", Name: "quick_read", Arguments: json.RawMessage(`{"path":"a.go"}`)},
+				llm.ToolCallBlock{ID: "s1", Name: "slow_read", Arguments: json.RawMessage(`{"path":"b.go"}`)},
+			),
+			textTurn("done"),
+		}, nil)
+		h.loop.batchWaitCap = 25 * time.Millisecond
+
+		release := make(chan struct{})
+		t.Cleanup(func() { close(release) })
+
+		if err := h.tools.Register(tools.Tool{
+			Schema:     llm.ToolSchema{Name: "quick_read", Description: "quick read"},
+			ReadOnly:   true,
+			Batchable:  true,
+			PathAccess: pathArgExtractor(false),
+			Handler: func(context.Context, tools.Call) tools.Result {
+				return tools.Result{Text: "quick-ok"}
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.tools.Register(tools.Tool{
+			Schema:     llm.ToolSchema{Name: "slow_read", Description: "slow read"},
+			ReadOnly:   true,
+			Batchable:  true,
+			PathAccess: pathArgExtractor(false),
+			Handler: func(context.Context, tools.Call) tools.Result {
+				<-release
+				return tools.Result{Text: "late"}
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		out, err := h.loop.Run(context.Background(), userMsg("read both"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out.NoProgressSteps != 0 {
+			t.Fatalf("NoProgressSteps = %d, want 0 when sibling call made progress", out.NoProgressSteps)
+		}
+	})
+}
+
+// TestAbandonedMutatingTaskMarksMutatedAndUnenumeratedEffects proves that
+// abandoning a mutating task after cancelGrace marks Outcome.Mutated and
+// Outcome.UnenumeratedEffects and propagates both to TurnStopping verification.
+func TestAbandonedMutatingTaskMarksMutatedAndUnenumeratedEffects(t *testing.T) {
+	h := build(t, []replay.Turn{
+		multiCallTurn(
+			llm.ToolCallBlock{ID: "w1", Name: "slow_write", Arguments: json.RawMessage(`{"path":"a.go"}`)},
+		),
+		textTurn("done"),
+	}, nil)
+	h.loop.batchWaitCap = 25 * time.Millisecond
+
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+
+	if err := h.tools.Register(tools.Tool{
+		Schema:     llm.ToolSchema{Name: "slow_write", Description: "slow write"},
+		PathAccess: pathArgExtractor(true),
+		Handler: func(context.Context, tools.Call) tools.Result {
+			<-release
+			return tools.Result{Text: "wrote late", Wrote: []string{"a.go"}}
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var stopping *TurnStopping
+	if _, err := bus.OnSerial(h.bus, func(_ context.Context, e *TurnStopping) error {
+		stopping = e
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := h.loop.Run(context.Background(), userMsg("write a.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !out.Mutated {
+		t.Fatal("Outcome.Mutated = false, want true for abandoned mutating task")
+	}
+	if !out.UnenumeratedEffects {
+		t.Fatal("Outcome.UnenumeratedEffects = false, want true for abandoned mutating task")
+	}
+	if stopping == nil {
+		t.Fatal("TurnStopping never fired")
+	}
+	if !stopping.Mutated || !stopping.UnenumeratedEffects {
+		t.Fatalf("TurnStopping Mutated=%v UnenumeratedEffects=%v, want true/true",
+			stopping.Mutated, stopping.UnenumeratedEffects)
+	}
+	results := toolResults(t, h)
+	if !strings.Contains(results["w1"], "abandoned while running: "+errBatchWaitCap.Error()) {
+		t.Fatalf("w1 result = %q, want abandoned error", results["w1"])
 	}
 }

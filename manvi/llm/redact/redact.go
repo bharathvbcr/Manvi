@@ -88,6 +88,7 @@ var (
 	_ llm.Provider                   = (*Provider)(nil)
 	_ llm.ReasoningReplayer          = (*Provider)(nil)
 	_ llm.TextOnlyToolHistory        = (*Provider)(nil)
+	_ llm.RequestTextOnlyToolHistory = (*Provider)(nil)
 	_ llm.RuntimeContextProber       = (*Provider)(nil)
 	_ llm.ContextCapabilityProvider  = (*Provider)(nil)
 	_ budget.MaxTokensReporter       = (*Provider)(nil)
@@ -140,6 +141,16 @@ func (p *Provider) RequiresTextOnlyToolHistory(ctx context.Context, model string
 		return false
 	}
 	return llm.RequiresTextOnlyToolHistory(ctx, p.Inner, model)
+}
+
+// RequiresTextOnlyToolHistoryForRequest forwards llm.RequestTextOnlyToolHistory
+// to the inner provider so egress scrubbing never changes request-scoped
+// history lowering.
+func (p *Provider) RequiresTextOnlyToolHistoryForRequest(ctx context.Context, req llm.Request) bool {
+	if p == nil {
+		return false
+	}
+	return llm.RequiresTextOnlyToolHistoryForRequest(ctx, p.Inner, req)
 }
 
 // ProbeRuntimeContext forwards llm.RuntimeContextProber to the inner provider.

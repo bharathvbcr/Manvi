@@ -447,10 +447,22 @@ func (o *Overlay) Draw(b *render.Buffer, r render.Rect, th Theme) render.Rect {
 	// and still three rows of list above (or the whole list, when it is
 	// shorter); on a terminal too short for both, the list wins, because a row
 	// that cannot be reached cannot be described.
+	drewNote := false
 	if o.notes && inner.H >= noteRows+1+min(3, max(len(o.filtered), 1)) {
 		strip := render.Rect{X: inner.X, Y: inner.Bottom() - noteRows - 1, W: inner.W, H: noteRows + 1}
 		inner.H -= noteRows + 1
 		o.drawNote(b, strip, th)
+		drewNote = true
+	}
+
+	overflow := len(o.filtered) > inner.H
+	filterActive := o.query != nil && o.query.Value() != ""
+	if !drewNote && (overflow || filterActive) && r.H >= 2 {
+		if pos := o.position(); pos != "" && render.StringWidth(pos)+4 <= r.W {
+			label := " " + pos + " "
+			quiet := render.Style{Fg: th.FgSubtle, Bg: th.BgOverlay}
+			render.Styled(label, quiet).Draw(b, r.Right()-1-render.StringWidth(label)-1, r.Bottom()-1)
+		}
 	}
 
 	if len(o.filtered) == 0 {
@@ -459,16 +471,22 @@ func (o *Overlay) Draw(b *render.Buffer, r render.Rect, th Theme) render.Rect {
 		return caret
 	}
 
+	listRect := inner
+	showBar := overflow && inner.W > 1
+	if showBar {
+		listRect.W--
+	}
+
 	// The window follows the selection, so a long list stays navigable.
 	// Recorded for the pointer: a click is tested against the rows as they
 	// were drawn, window offset included.
-	top := o.list.Update(inner, 1, len(o.filtered), o.sel)
-	for i := 0; i < inner.H && top+i < len(o.filtered); i++ {
+	top := o.list.Update(listRect, 1, len(o.filtered), o.sel)
+	for i := 0; i < listRect.H && top+i < len(o.filtered); i++ {
 		it := o.filtered[top+i]
-		y := inner.Y + i
+		y := listRect.Y + i
 		if it.Header {
 			heading := render.Style{Fg: th.Accent, Bg: th.BgOverlay, Attrs: render.Bold}
-			render.Styled(" "+it.Label, heading).Truncate(inner.W).Draw(b, inner.X, y)
+			render.Styled(" "+it.Label, heading).Truncate(listRect.W).Draw(b, listRect.X, y)
 			continue
 		}
 		selected := top+i == o.sel
@@ -490,7 +508,7 @@ func (o *Overlay) Draw(b *render.Buffer, r render.Rect, th Theme) render.Rect {
 			detailStyle = th.HoverStyle(detailStyle)
 		}
 
-		row := render.Rect{X: inner.X, Y: y, W: inner.W, H: 1}
+		row := render.Rect{X: listRect.X, Y: y, W: listRect.W, H: 1}
 		if selected {
 			b.Fill(row, ' ', th.SelectionStyle(render.Style{Bg: th.BgOverlay}))
 		} else if hovered {
@@ -509,12 +527,15 @@ func (o *Overlay) Draw(b *render.Buffer, r render.Rect, th Theme) render.Rect {
 			// Padded to the column only while a detail still has room beside
 			// it: on a narrow box the label keeps its width and the detail is
 			// what gets cut.
-			if pad := min(o.Align, inner.W/2) + 2; line.Width() < pad {
+			if pad := min(o.Align, listRect.W/2) + 2; line.Width() < pad {
 				line = line.Pad(pad, labelStyle)
 			}
 			line = line.Append("  "+detail, detailStyle)
 		}
-		line.Truncate(inner.W).Draw(b, inner.X, y)
+		line.Truncate(listRect.W).Draw(b, listRect.X, y)
+	}
+	if showBar {
+		drawScrollbarOn(b, render.Rect{X: inner.Right() - 1, Y: inner.Y, W: 1, H: inner.H}, top, inner.H, len(o.filtered), th, th.BgOverlay)
 	}
 	return caret
 }
@@ -599,11 +620,12 @@ func (o *Overlay) position() string {
 	return pos
 }
 
-// HelpOverlay renders the binding table, grouped by context.
+// HelpOverlay renders the binding table, grouped by context, followed by
+// available slash commands.
 //
 // It is generated from the same table the dispatcher resolves against, so it
 // cannot document a key the UI does not implement.
-func HelpOverlay() *Overlay {
+func HelpOverlay(cmds ...CommandSpec) *Overlay {
 	var items []Item
 	seen := map[Context]bool{}
 	for _, ctx := range []Context{CtxGlobal, CtxPrompt, CtxTextEdit, CtxScrollback, CtxInspector, CtxDashboard, CtxApproval, CtxOverlay} {
@@ -618,6 +640,22 @@ func HelpOverlay() *Overlay {
 			items = append(items, Item{
 				Label:  strings.Join(b.Keys, " / "),
 				Detail: b.Label,
+			})
+		}
+	}
+	if len(cmds) == 0 {
+		cmds = uiCommands
+	}
+	if len(cmds) > 0 {
+		items = append(items, Item{Label: "── Slash Commands ──", Status: StatusInfo, Header: true})
+		for _, spec := range cmds {
+			lbl := "/" + spec.Name
+			if spec.Args != "" {
+				lbl += " " + spec.Args
+			}
+			items = append(items, Item{
+				Label:  lbl,
+				Detail: spec.Summary,
 			})
 		}
 	}

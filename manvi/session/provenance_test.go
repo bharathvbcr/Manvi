@@ -328,7 +328,7 @@ func TestProvenanceDropsPersistence350StepsStaysUnderDefaultMaxBytes(t *testing.
 		t.Fatal(err)
 	}
 
-	store := NewStore(t.TempDir())
+	store := newTestStore(t, t.TempDir())
 	id, err := NewID()
 	if err != nil {
 		t.Fatal(err)

@@ -1,10 +1,13 @@
 package serve
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
+	"net"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestDecodeWireParamsPreservesStructuralValidationWhileIgnoringUnknownKeys(t *testing.T) {
@@ -162,5 +165,227 @@ func TestAllWireOperationsIgnoreUnknownFields(t *testing.T) {
 	}
 	if _, err := Organize(context.Background(), &organizeFakeStore{withLinks: true}, json.RawMessage(`{"unknown_additive":true}`)); err != nil {
 		t.Errorf("Organize rejected unknown field: %v", err)
+	}
+}
+
+func TestCoreOperationsRejectStructuralViolations(t *testing.T) {
+	srv := New(&strings.Builder{}, Options{HardRules: true})
+	if srv.configErr != nil {
+		t.Fatalf("configErr = %v", srv.configErr)
+	}
+
+	coreOps := []string{
+		OpPolicyCheckFile,
+		OpPolicyCheckCommand,
+		OpGovernanceStatus,
+		OpPolicyBundleVerifyAndApply,
+		OpCapabilityProbe,
+		OpLocalScan,
+		OpChatPrepare,
+		OpChatSettle,
+		OpChatForget,
+		OpServeCancel,
+		OpHostResourcesStatus,
+		OpHostResourcesDirectives,
+	}
+
+	badPayloads := map[string]string{
+		"duplicate key":   `{"a":"1","a":"2"}`,
+		"escaped dup key": `{"a":"1","\u0061":"2"}`,
+		"invalid utf8":    "{\"a\":\"\xff\"}",
+		"lone surrogate":  `{"a":"\ud800"}`,
+		"null params":     `null`,
+		"trailing data":   `{"a":"1"} {}`,
+	}
+
+	for _, op := range coreOps {
+		for name, raw := range badPayloads {
+			t.Run(op+"/"+name, func(t *testing.T) {
+				_, opErr := srv.handle(context.Background(), Request{
+					ID:     op + "-" + name,
+					Op:     op,
+					Params: json.RawMessage(raw),
+				})
+				if opErr == nil || opErr.Code != ErrBadRequest {
+					t.Fatalf("%s(%s) = %+v, want E_BAD_REQUEST", op, name, opErr)
+				}
+			})
+		}
+	}
+}
+
+func TestCoreOperationsEnforceCaseSensitiveFieldNames(t *testing.T) {
+	root := devmapRoot(t)
+	var queriedRoot string
+	srv := New(&strings.Builder{}, Options{
+		HardRules: true,
+		ActiveGrants: func(r string) int {
+			queriedRoot = r
+			return 1
+		},
+	})
+	if srv.configErr != nil {
+		t.Fatalf("configErr = %v", srv.configErr)
+	}
+
+	// Required fields with case-folded names must not bind and must fail with E_BAD_REQUEST.
+	requiredFolded := map[string]string{
+		OpPolicyCheckFile:            `{"ROOT":` + quote(root) + `,"path":"a.go","op":"write"}`,
+		OpPolicyBundleVerifyAndApply: `{"SPACE_ID":"s1","version":1,"pinned_public_key_b64":"k","signature_b64":"s","bundle_json":"{}"}`,
+		OpCapabilityProbe:            `{"MODEL":"qwen"}`,
+		OpChatPrepare:                `{"SESSION_ID":"s1","context_window":4096}`,
+		OpChatForget:                 `{"SESSION_ID":"s1"}`,
+		OpServeCancel:                `{"ID":"req-1"}`,
+	}
+	for op, raw := range requiredFolded {
+		t.Run("required/"+op, func(t *testing.T) {
+			_, opErr := srv.handle(context.Background(), Request{
+				ID:     "case-" + op,
+				Op:     op,
+				Params: json.RawMessage(raw),
+			})
+			if opErr == nil || opErr.Code != ErrBadRequest {
+				t.Fatalf("%s(case-folded) = %+v, want E_BAD_REQUEST", op, opErr)
+			}
+		})
+	}
+
+	// Optional fields with case-folded names must not bind to Go struct fields.
+	queriedRoot = ""
+	if _, opErr := srv.handle(context.Background(), Request{
+		ID:     "case-gov",
+		Op:     OpGovernanceStatus,
+		Params: json.RawMessage(`{"ROOT":` + quote(root) + `}`),
+	}); opErr != nil {
+		t.Fatalf("governance.status(case-folded) err = %+v", opErr)
+	}
+	if queriedRoot != "" {
+		t.Fatalf("governance.status bound case-folded ROOT=%q", queriedRoot)
+	}
+
+	// chat.settle with case-folded CONTENT must not populate settled Content.
+	res, opErr := srv.handle(context.Background(), Request{
+		ID:     "case-settle",
+		Op:     OpChatSettle,
+		Params: json.RawMessage(`{"CONTENT":"hello"}`),
+	})
+	if opErr != nil {
+		t.Fatalf("chat.settle(case-folded) err = %+v", opErr)
+	}
+	settled, ok := res.(SettleResult)
+	if !ok || settled.Text != "" {
+		t.Fatalf("chat.settle bound case-folded CONTENT: %+v", res)
+	}
+
+	// local.scan with case-folded TIMEOUT_MS:-1 must not bind TimeoutMS (which
+	// would otherwise fail with negative timeout E_BAD_REQUEST).
+	if _, opErr := srv.handle(context.Background(), Request{
+		ID:     "case-scan",
+		Op:     OpLocalScan,
+		Params: json.RawMessage(`{"TIMEOUT_MS":-1,"endpoints":[]}`),
+	}); opErr != nil {
+		t.Fatalf("local.scan bound case-folded TIMEOUT_MS: %+v", opErr)
+	}
+}
+
+func TestParsePolicyBundleSpecJSONRejectsStructuralAndCaseViolations(t *testing.T) {
+	bad := map[string]string{
+		"duplicate key":        `{"id":"b1","id":"b2","name":"n","version":"1"}`,
+		"escaped dup key":      `{"id":"b1","i\u0064":"b2","name":"n","version":"1"}`,
+		"case-folded field":    `{"ID":"b1","name":"n","version":"1"}`,
+		"case-folded envelope": `{"EXECUTION_POLICY":{"id":"b1","name":"n","version":"1"}}`,
+		"invalid utf8":         "{\"id\":\"b1\",\"name\":\"n\xff\",\"version\":\"1\"}",
+		"lone surrogate":       `{"id":"b1","name":"n\ud800","version":"1"}`,
+		"null":                 `null`,
+		"trailing data":        `{"id":"b1","name":"n","version":"1"} {}`,
+	}
+	for name, raw := range bad {
+		t.Run(name, func(t *testing.T) {
+			if spec, err := parsePolicyBundleSpecJSON(raw); err == nil {
+				t.Fatalf("parsePolicyBundleSpecJSON(%s) accepted %+v, want error", name, spec)
+			}
+		})
+	}
+}
+
+func TestNDJSONFrameParsersRejectEnvelopeStructuralViolations(t *testing.T) {
+	badLines := map[string]string{
+		"duplicate id":       `{"id":"1","id":"2","op":"serve.status"}`,
+		"escaped dup id":     `{"id":"1","i\u0064":"2","op":"serve.status"}`,
+		"duplicate op":       `{"id":"1","op":"serve.status","op":"hello"}`,
+		"duplicate params":   `{"id":"1","op":"serve.status","params":{},"params":{}}`,
+		"case-folded ID":     `{"ID":"1","op":"serve.status"}`,
+		"case-folded OP":     `{"id":"1","OP":"serve.status"}`,
+		"case-folded PARAMS": `{"id":"1","op":"serve.status","PARAMS":{}}`,
+		"invalid utf8":       "{\"id\":\"1\",\"op\":\"serve.status\",\"params\":{\"a\":\"\xff\"}}",
+		"lone surrogate":     `{"id":"1","op":"serve.status","params":{"a":"\ud800"}}`,
+		"null frame":         `null`,
+		"trailing data":      `{"id":"1","op":"serve.status"} {}`,
+	}
+
+	// 1. Server.Serve NDJSON parser.
+	for name, line := range badLines {
+		t.Run("serve/"+name, func(t *testing.T) {
+			var out strings.Builder
+			srv := New(&out, Options{HardRules: true})
+			if err := srv.Serve(context.Background(), strings.NewReader(line+"\n")); err != nil {
+				t.Fatalf("Serve error = %v", err)
+			}
+			var resp Response
+			if err := json.Unmarshal([]byte(strings.TrimSpace(out.String())), &resp); err != nil {
+				t.Fatalf("unmarshal response %q: %v", out.String(), err)
+			}
+			if resp.OK || resp.Error == nil || resp.Error.Code != ErrBadRequest {
+				t.Fatalf("Serve(%s) = %+v, want E_BAD_REQUEST", name, resp)
+			}
+		})
+	}
+
+	// 2. SocketServer waiting-connection NDJSON parser.
+	if !peerCredSupported {
+		t.Skip("socket-served mode needs peer credentials on this platform")
+	}
+	h := startSocketServer(t, SocketConfig{Options: Options{HardRules: true}})
+	dialer := &net.Dialer{Timeout: 2 * time.Second}
+	ctrlConn, err := dialer.DialContext(t.Context(), "unix", h.srv.Path())
+	if err != nil {
+		t.Fatalf("dial controller: %v", err)
+	}
+	defer func() { _ = ctrlConn.Close() }()
+	// Establish controller session with hello.
+	if _, err := ctrlConn.Write([]byte(`{"id":"h","op":"hello","params":{"protocol":1}}` + "\n")); err != nil {
+		t.Fatalf("write hello: %v", err)
+	}
+	ctrlReader := bufio.NewReader(ctrlConn)
+	if _, err := ctrlReader.ReadString('\n'); err != nil {
+		t.Fatalf("read hello response: %v", err)
+	}
+
+	// Second connection enters the waiting socket loop.
+	waitConn, err := dialer.DialContext(t.Context(), "unix", h.srv.Path())
+	if err != nil {
+		t.Fatalf("dial waiter: %v", err)
+	}
+	defer func() { _ = waitConn.Close() }()
+	waitReader := bufio.NewReader(waitConn)
+
+	for name, line := range badLines {
+		t.Run("socket_wait/"+name, func(t *testing.T) {
+			if _, err := waitConn.Write([]byte(line + "\n")); err != nil {
+				t.Fatalf("write %s: %v", name, err)
+			}
+			_ = waitConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+			respLine, err := waitReader.ReadString('\n')
+			if err != nil {
+				t.Fatalf("read response for %s: %v", name, err)
+			}
+			var resp Response
+			if err := json.Unmarshal([]byte(strings.TrimSpace(respLine)), &resp); err != nil {
+				t.Fatalf("unmarshal waiter response %q: %v", respLine, err)
+			}
+			if resp.OK || resp.Error == nil || resp.Error.Code != ErrBadRequest {
+				t.Fatalf("socket wait(%s) = %+v, want E_BAD_REQUEST", name, resp)
+			}
+		})
 	}
 }
