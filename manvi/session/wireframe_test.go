@@ -160,7 +160,7 @@ func TestAnsweredNoticeStaysDelivered(t *testing.T) {
 // file restates the frame with what the notices had told the model, and a
 // second trim of the reloaded file restates it again.
 func TestRetentionTrimCarriesFrameAndNoticeState(t *testing.T) {
-	store := NewStore(t.TempDir())
+	store := newTestStore(t, t.TempDir())
 	store.setLimits(6000, 0)
 	id := newID(t)
 	log := NewLog()
@@ -202,12 +202,12 @@ func TestRetentionTrimCarriesFrameAndNoticeState(t *testing.T) {
 			t.Errorf("history begins with %v (err %v), want a user message", msgs[0].Role, err)
 		}
 	}
-	reloaded, _, err := NewStore(store.Dir()).Load(id)
+	reloaded, _, err := newTestStore(t, store.Dir()).Load(id)
 	if err != nil {
 		t.Fatal(err)
 	}
 	check(reloaded)
-	again := NewStore(store.Dir())
+	again := newTestStore(t, store.Dir())
 	again.setLimits(4000, 0)
 	reloaded, _, err = again.Load(id)
 	if err != nil {
@@ -220,7 +220,7 @@ func TestRetentionTrimCarriesFrameAndNoticeState(t *testing.T) {
 	if _, err := again.Save(id, reloaded); err != nil {
 		t.Fatal(err)
 	}
-	second, _, err := NewStore(store.Dir()).Load(id)
+	second, _, err := newTestStore(t, store.Dir()).Load(id)
 	if err != nil {
 		t.Fatal(err)
 	}

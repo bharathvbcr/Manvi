@@ -1,0 +1,81 @@
+{
+ "schema_version": 1,
+ "run_id": "20261219-local-qwen25-05b-manvi-vs-manvi-cli",
+ "run_date": "2026-12-19",
+ "session_id": "20261219-local-qwen25-05b-manvi-vs-manvi-cli",
+ "title": "Local interleaved head-to-head (qwen2.5-0.5b-instruct, llama.cpp b13468): manvi vs manvi-cli",
+ "provider": "local",
+ "report_path": "report.md",
+ "raw_paths": [
+  "head_to_head.json"
+ ],
+ "host": "linux/amd64 (redacted-host)",
+ "repeat_count": 2,
+ "interleaved": true,
+ "primary_statistic": "median",
+ "tools": {
+  "manvi": {
+   "label": "MANVI (in-process)",
+   "version": "in-process"
+  },
+  "manvi-cli": {
+   "label": "MANVI CLI",
+   "version": "manvi"
+  }
+ },
+ "corpora": [
+  {
+   "name": "binsearch"
+  },
+  {
+   "name": "classfix"
+  }
+ ],
+ "metrics": [
+  {
+   "corpus": "binsearch",
+   "stage": "episode_wall",
+   "tool": "manvi",
+   "unit": "s",
+   "n": 2,
+   "min": 24,
+   "median": 24.55,
+   "max": 25.1
+  },
+  {
+   "corpus": "binsearch",
+   "stage": "episode_wall",
+   "tool": "manvi-cli",
+   "unit": "s",
+   "n": 2,
+   "min": 36.7,
+   "median": 36.7,
+   "max": 36.7
+  },
+  {
+   "corpus": "classfix",
+   "stage": "episode_wall",
+   "tool": "manvi",
+   "unit": "s",
+   "n": 2,
+   "min": 20.9,
+   "median": 22.4,
+   "max": 23.9
+  },
+  {
+   "corpus": "classfix",
+   "stage": "episode_wall",
+   "tool": "manvi-cli",
+   "unit": "s",
+   "n": 2,
+   "min": 36.3,
+   "median": 37.75,
+   "max": 39.2
+  }
+ ],
+ "notes": [
+  "Model: qwen2.5-0.5b-instruct (provider=local, schedule=rotate, repeat=2)",
+  "Pass rates: manvi=0/4 (0.0%), manvi-cli=0/4 (0.0%)",
+  "Local runtime: llama.cpp b13468"
+ ]
+}
