@@ -3,12 +3,12 @@
     "replay-ci-model|manvi": {
       "role": "unknown",
       "n_repeats": 2,
-      "n": 14,
-      "n_usable": 14,
+      "n": 38,
+      "n_usable": 38,
       "n_starved": 0,
       "n_unserved": 0,
-      "prompt_tokens": 16670,
-      "tool_calls": 28,
+      "prompt_tokens": 58480,
+      "tool_calls": 84,
       "tool_errors": 0,
       "infra_errors": 0,
       "tool_error_rate_per_episode": 0.0,
@@ -52,11 +52,31 @@
   },
   "per_task": {
     "replay-ci-model|manvi": {
+      "ast_transformer": {
+        "passed": 2,
+        "n": 2
+      },
       "binsearch": {
         "passed": 2,
         "n": 2
       },
+      "cache_invalidation_dist": {
+        "passed": 2,
+        "n": 2
+      },
       "classfix": {
+        "passed": 2,
+        "n": 2
+      },
+      "concurrency_race": {
+        "passed": 2,
+        "n": 2
+      },
+      "cryptic": {
+        "passed": 2,
+        "n": 2
+      },
+      "envbuild": {
         "passed": 2,
         "n": 2
       },
@@ -72,7 +92,35 @@
         "passed": 2,
         "n": 2
       },
+      "multifile": {
+        "passed": 2,
+        "n": 2
+      },
+      "navigate": {
+        "passed": 2,
+        "n": 2
+      },
+      "nfa_match": {
+        "passed": 2,
+        "n": 2
+      },
+      "ot_transform": {
+        "passed": 2,
+        "n": 2
+      },
       "parser": {
+        "passed": 2,
+        "n": 2
+      },
+      "perf": {
+        "passed": 2,
+        "n": 2
+      },
+      "pratt_parse": {
+        "passed": 2,
+        "n": 2
+      },
+      "state_machine_fuzz": {
         "passed": 2,
         "n": 2
       },
@@ -84,7 +132,7 @@
   },
   "stops": {
     "replay-ci-model|manvi": {
-      "end_turn": 14
+      "end_turn": 38
     }
   },
   "provenance": {
@@ -98,8 +146,8 @@
         1
       ],
       "rep_denominators": {
-        "0": 7,
-        "1": 7
+        "0": 19,
+        "1": 19
       },
       "ragged_reps": [],
       "protocol": {
@@ -138,7 +186,7 @@
         "share_gpu": false,
         "shell_env": "scrubbed",
         "strict_tool_decoding": false,
-        "task_set_digest": "b9a217ca763e663af0e0f01b35af0c261f0bc089aada9da400a6856d2f7a030a",
+        "task_set_digest": "26012c9e2443e755c56dd3162047af0d46a3c617131221c017b7e401fe097d47",
         "temperature": null,
         "think": false,
         "top_p": null
@@ -157,29 +205,29 @@
     "replay-ci-model|manvi": {
       "prompt_tokens": {
         "n_repeats": 2,
-        "n_usable": 14,
+        "n_usable": 38,
         "by_repeat": {
-          "0": 1190.7142857142858,
-          "1": 1190.7142857142858
+          "0": 1538.9473684210527,
+          "1": 1538.9473684210527
         },
-        "mean": 1190.7142857142858,
-        "lo": 1190.7142857142858,
-        "hi": 1190.7142857142858
+        "mean": 1538.9473684210527,
+        "lo": 1538.9473684210527,
+        "hi": 1538.9473684210527
       },
       "output_tokens": {
         "n_repeats": 2,
-        "n_usable": 14,
+        "n_usable": 38,
         "by_repeat": {
-          "0": 262.42857142857144,
-          "1": 262.42857142857144
+          "0": 467.7368421052632,
+          "1": 467.7368421052632
         },
-        "mean": 262.42857142857144,
-        "lo": 262.42857142857144,
-        "hi": 262.42857142857144
+        "mean": 467.7368421052632,
+        "lo": 467.7368421052632,
+        "hi": 467.7368421052632
       },
       "wall_s": {
         "n_repeats": 2,
-        "n_usable": 14,
+        "n_usable": 38,
         "by_repeat": {
           "0": 0.0,
           "1": 0.0
@@ -190,7 +238,7 @@
       },
       "tool_errors": {
         "n_repeats": 2,
-        "n_usable": 14,
+        "n_usable": 38,
         "by_repeat": {
           "0": 0.0,
           "1": 0.0
@@ -202,17 +250,17 @@
     }
   },
   "unseeded": [
-    "replay-ci-model [manvi]: 14 row(s) with no seed recorded; seed pairing is unverifiable for this cell"
+    "replay-ci-model [manvi]: 38 row(s) with no seed recorded; seed pairing is unverifiable for this cell"
   ],
   "sensitivity": {
     "_rule": "Preregistration \u00a77 dual report. `cells.*` is the primary analysis (serving errors scored as failures). This section re-estimates every cell, paired delta and confirmatory test with non-timeout `error:*` episodes removed (mh.stats.is_infra_failure: stop_reason error:*, no timeout named in the stop reason or error text, not already excluded as starved). `infra_failure_rate` is n_infra / n_usable. Errored episodes are NOT assumed failed: the final verifier runs after an error, so `n_infra_passed` of them passed and are removed with the rest. Same estimator, same weights rule, same \u0160id\u00e1k family as the primary analysis.",
     "cells": {
       "replay-ci-model|manvi": {
-        "n_usable": 14,
+        "n_usable": 38,
         "n_infra": 0,
         "n_infra_passed": 0,
         "infra_failure_rate": 0.0,
-        "n_scored": 14,
+        "n_scored": 38,
         "n_repeats": 2,
         "rates": {
           "0": 1.0,

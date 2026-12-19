@@ -158,12 +158,12 @@ function writeCompleteSet(dir, tag, opts) {
     writeSbomFor(dir, name, sboms[i]);
   });
   for (const name of expectedContractAssets(tag)) {
-    writeAsset(dir, name);
+    writeAsset(dir, name, name.endsWith(".json") ? '{"$schema":"https://json-schema.org/draft/2020-12/schema"}\n' : name);
   }
 }
 
 describe("assets", () => {
-  it("names the Windows binary with .exe and an unsigned darwin binary UNSIGNED", () => {
+  it("names the Windows binary with .exe, unsigned darwin binary UNSIGNED, and contract assets", () => {
     assert.ok(expectedBinaries("v0.0.5").includes("manvi-v0.0.5-windows-amd64.exe"));
     assert.ok(expectedBinaries("v0.0.5").includes("manvi-desktop-v0.0.5-windows-amd64.exe"));
     assert.ok(expectedBinaries("v0.0.5").includes("anthropic-account-v0.0.5-windows-amd64.exe"));
@@ -187,7 +187,7 @@ describe("assets", () => {
     assert.throws(() => expectedContractAssets("0.0.5"), /must be v<major>/);
   });
 
-  it("rejects a missing binary, an empty file, a zip, and an extra name", () => {
+  it("rejects a missing binary, missing contract asset, an empty file, a zip, and an extra name", () => {
     const dir = mkdtempSync(path.join(tmpdir(), "manvi-rel-"));
     tempDirs.push(dir);
     const names = expectedBinaries("v0.0.5");
@@ -202,16 +202,18 @@ describe("assets", () => {
     writeFileSync(path.join(dir, names[1]), Buffer.alloc(0));
     writeAsset(dir, "manvi-v0.0.5-windows-arm64", "nope");
     writeAsset(dir, "anthropic-account-v0.0.5-windows-arm64", "nope");
+    writeAsset(dir, "manvi-contracts-9.9.9.tgz", "wrong-version");
     const problems = assetProblems(dir, "v0.0.5");
     assert.ok(problems.some((line) => line.includes("zip")));
     assert.ok(problems.some((line) => line.includes("empty")));
+    assert.ok(problems.some((line) => line.includes("missing contract asset: manvi-contracts-0.0.5.tgz")));
+    assert.ok(problems.some((line) => line.includes("missing contract asset: serve.ops.schema.json")));
     assert.ok(problems.some((line) => line.includes("unexpected release file: manvi-v0.0.5-windows-arm64")));
     assert.ok(problems.some((line) => line.includes("unexpected release file: anthropic-account-v0.0.5-windows-arm64")));
-    assert.ok(problems.includes("missing contract asset: manvi-contracts-0.0.5.tgz"));
-    assert.ok(problems.includes("missing contract asset: serve.ops.schema.json"));
+    assert.ok(problems.some((line) => line.includes("unexpected release file: manvi-contracts-9.9.9.tgz")));
   });
 
-  it("rejects missing, empty, and wrong-version contract assets", () => {
+  it("rejects missing, empty, invalid JSON, and wrong-version contract assets", () => {
     const dir = mkdtempSync(path.join(tmpdir(), "manvi-rel-contracts-"));
     tempDirs.push(dir);
     writeCompleteSet(dir, "v0.0.5");
@@ -224,6 +226,9 @@ describe("assets", () => {
     assert.ok(problems.includes("missing contract asset: manvi-contracts-0.0.5.tgz"), problems.join("\n"));
     assert.ok(problems.includes("empty contract asset: serve.ops.schema.json"), problems.join("\n"));
     assert.ok(problems.includes("unexpected release file: manvi-contracts-0.0.4.tgz"), problems.join("\n"));
+
+    writeAsset(dir, "serve.ops.schema.json", "not json");
+    assert.ok(assetProblems(dir, "v0.0.5").some((line) => line.startsWith("contract asset is not JSON: serve.ops.schema.json")));
   });
 
   it("rejects an SBOM that is not CycloneDX, is not JSON, or names another binary's digest", () => {
@@ -315,10 +320,11 @@ describe("workflow", () => {
     assert.ok(dup.some((line) => line.includes("duplicate builds")));
   });
 
-  it("accepts the workflows in this tree and rejects tool-versions.env drift", () => {
+  it("accepts the workflows in this tree and rejects tool-versions.env and dispatch-secret drift", () => {
     const current = {
       releaseYaml: readFileSync(path.join(REPO_ROOT, ".github", "workflows", "release.yml"), "utf8"),
       verifyYaml: readFileSync(path.join(REPO_ROOT, ".github", "workflows", "verify.yml"), "utf8"),
+      rollbackYaml: readFileSync(path.join(REPO_ROOT, ".github", "workflows", "rollback-release.yml"), "utf8"),
       publishScript: readFileSync(path.join(REPO_ROOT, "scripts", "release-publish.sh"), "utf8"),
       buildScript: readFileSync(path.join(REPO_ROOT, "scripts", "release-build.sh"), "utf8"),
       toolVersionsEnv: readFileSync(path.join(REPO_ROOT, "scripts", "tool-versions.env"), "utf8"),
@@ -334,6 +340,20 @@ describe("workflow", () => {
       releaseYaml: current.releaseYaml.replace(/node-version:\s*\S+/, "node-version: 20.0.0"),
     });
     assert.ok(nodeDrift.some((line) => line.includes("node-version") && line.includes("tool-versions.env")));
+    for (const [field, label] of [
+      ["releaseYaml", "release.yml"],
+      ["verifyYaml", "verify.yml"],
+      ["rollbackYaml", "rollback-release.yml"],
+    ]) {
+      const splitSecret = workflowProblems({
+        ...current,
+        [field]: current[field].replace("secrets.CONSUMER_DISPATCH_TOKEN", "secrets.MANVI_CONSUMER_DISPATCH_TOKEN"),
+      });
+      assert.ok(
+        splitSecret.some((line) => line.includes(label) && line.includes("MANVI_CONSUMER_DISPATCH_TOKEN")),
+        `${label}: ${splitSecret.join("\n")}`,
+      );
+    }
   });
 });
 

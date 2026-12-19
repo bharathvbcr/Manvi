@@ -24,6 +24,9 @@ var Names = []string{
 	// verify.yml, for every leg: where check-footprint-perf.sh writes its
 	// Markdown summary.
 	"MANVI_FOOTPRINT_SUMMARY",
+	// verify.yml (bench leg) and verify.sh: path to the external DevCouncil
+	// ergonomics CLI binary used by the replay ergonomics regression gate.
+	"MANVI_ERGONOMICS_CLI",
 	// verify.sh, around the serve host-plane doc generator's test.
 	"MANVI_SERVE_DOCS_OUT",
 	"MANVI_UPDATE_SERVE_DOCS",
