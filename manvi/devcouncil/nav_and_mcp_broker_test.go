@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
@@ -391,6 +392,286 @@ func TestMCPBrokerReadResourceBoundedTextOffsetAndBlobSummary(t *testing.T) {
 	}
 	if blobResp.Contents[0].Summary != "[blob: 4096 bytes]" || blobResp.Contents[0].BlobBytes != 4096 {
 		t.Fatalf("unexpected blob summary: %+v", blobResp.Contents[0])
+	}
+}
+
+func TestFitJSONTextChunkUTF8Boundaries(t *testing.T) {
+	cases := []struct {
+		name            string
+		input           string
+		maxEncodedBytes int
+		want            string
+	}{
+		{name: "2-byte rune too small", input: "éabc", maxEncodedBytes: 3, want: ""},
+		{name: "2-byte rune exact fit", input: "éabc", maxEncodedBytes: 4, want: "é"},
+		{name: "3-byte rune too small", input: "中abc", maxEncodedBytes: 4, want: ""},
+		{name: "3-byte rune exact fit", input: "中abc", maxEncodedBytes: 5, want: "中"},
+		{name: "4-byte rune too small", input: "🚀abc", maxEncodedBytes: 5, want: ""},
+		{name: "4-byte rune exact fit", input: "🚀abc", maxEncodedBytes: 6, want: "🚀"},
+		{name: "ascii then 4-byte rune no fit", input: "a🚀b", maxEncodedBytes: 6, want: "a"},
+		{name: "ascii then 4-byte rune exact fit", input: "a🚀b", maxEncodedBytes: 7, want: "a🚀"},
+		{name: "mixed multibyte sequence", input: "é中🚀z", maxEncodedBytes: 7, want: "é中"},
+		{name: "json escaped ascii angle bracket", input: "<abc", maxEncodedBytes: 7, want: ""},
+		{name: "json escaped ascii angle bracket exact fit", input: "<abc", maxEncodedBytes: 8, want: "<"},
+		{name: "json escaped newline too small", input: "\nabc", maxEncodedBytes: 3, want: ""},
+		{name: "json escaped newline exact fit", input: "\nabc", maxEncodedBytes: 4, want: "\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := fitJSONTextChunk(tc.input, tc.maxEncodedBytes)
+			if got != tc.want {
+				t.Fatalf("fitJSONTextChunk(%q, %d) = %q, want %q", tc.input, tc.maxEncodedBytes, got, tc.want)
+			}
+			if !utf8.ValidString(got) {
+				t.Fatalf("fitJSONTextChunk(%q, %d) returned invalid UTF-8: %x", tc.input, tc.maxEncodedBytes, got)
+			}
+			enc, err := json.Marshal(got)
+			if err != nil {
+				t.Fatalf("marshal result: %v", err)
+			}
+			if len(enc) > tc.maxEncodedBytes {
+				t.Fatalf("encoded len %d exceeds maxEncodedBytes %d", len(enc), tc.maxEncodedBytes)
+			}
+		})
+	}
+}
+
+func TestMCPBrokerReadResourceNonAdvancingGuards(t *testing.T) {
+	type contentResp struct {
+		Text       string `json:"text"`
+		NextOffset *int   `json:"next_offset"`
+		Truncated  bool   `json:"truncated"`
+	}
+	decodeResp := func(t *testing.T, res tools.Result) []contentResp {
+		t.Helper()
+		if res.IsError {
+			t.Fatalf("unexpected error result: %s", res.Text)
+		}
+		var resp struct {
+			Contents []contentResp `json:"contents"`
+		}
+		if err := json.Unmarshal([]byte(firstLine(res.Text)), &resp); err != nil {
+			t.Fatalf("decode response: %v (raw: %s)", err, res.Text)
+		}
+		return resp.Contents
+	}
+
+	// 1. Small limits (1..3 bytes) on multi-byte UTF-8 runes must not hang or emit next_offset == start.
+	utf8Cases := []struct {
+		name  string
+		text  string
+		limit int
+	}{
+		{name: "2-byte rune limit 1", text: "éxyz", limit: 1},
+		{name: "3-byte rune limit 2", text: "中xyz", limit: 2},
+		{name: "4-byte rune limit 1", text: "🚀xyz", limit: 1},
+		{name: "4-byte rune limit 2", text: "🚀xyz", limit: 2},
+		{name: "4-byte rune limit 3", text: "🚀xyz", limit: 3},
+		{name: "json escaped angle bracket limit 5", text: "<script>", limit: 5},
+		{name: "json escaped newline limit 1", text: "\nhello", limit: 1},
+	}
+	for _, tc := range utf8Cases {
+		t.Run(tc.name, func(t *testing.T) {
+			contents := []mcp.ResourceContent{{
+				URI:      "file:///repo/utf8.txt",
+				MIMEType: "text/plain",
+				Text:     tc.text,
+			}}
+			res := brokerMCPResourceRead("srv", "file:///repo/utf8.txt", contents, 0, tc.limit)
+			items := decodeResp(t, res)
+			if len(items) != 1 {
+				t.Fatalf("contents len = %d, want 1", len(items))
+			}
+			if items[0].Text != "" {
+				t.Fatalf("expected empty text chunk, got %q", items[0].Text)
+			}
+			if !items[0].Truncated {
+				t.Fatal("expected truncated=true when chunk is empty")
+			}
+			if items[0].NextOffset != nil {
+				t.Fatalf("expected nil next_offset on empty chunk, got %d", *items[0].NextOffset)
+			}
+			if !strings.Contains(res.Text, "larger limit") {
+				t.Fatalf("expected note advising larger limit, got: %s", res.Text)
+			}
+		})
+	}
+
+	// 2. Exhausted remaining budget across multiple content items must not emit next_offset == 0 on later items.
+	multiContents := []mcp.ResourceContent{
+		{URI: "file:///repo/part1.txt", MIMEType: "text/plain", Text: strings.Repeat("a", 64)},
+		{URI: "file:///repo/part2.txt", MIMEType: "text/plain", Text: "second item text"},
+	}
+	multiRes := brokerMCPResourceRead("srv", "file:///repo/multi.txt", multiContents, 0, 16)
+	multiItems := decodeResp(t, multiRes)
+	if len(multiItems) != 2 {
+		t.Fatalf("multi contents len = %d, want 2", len(multiItems))
+	}
+	if len(multiItems[0].Text) == 0 || !multiItems[0].Truncated || multiItems[0].NextOffset == nil || *multiItems[0].NextOffset <= 0 {
+		t.Fatalf("unexpected first item: %+v", multiItems[0])
+	}
+	if multiItems[1].Text != "" {
+		t.Fatalf("expected second item to fit 0 bytes after budget exhaustion, got %q", multiItems[1].Text)
+	}
+	if !multiItems[1].Truncated {
+		t.Fatal("expected second item truncated=true")
+	}
+	if multiItems[1].NextOffset != nil {
+		t.Fatalf("expected second item next_offset=nil, got %d", *multiItems[1].NextOffset)
+	}
+
+	// 3. Multi-byte UTF-8 text with sufficient limit paginates cleanly with strictly advancing offsets.
+	utf8Text := "é中🚀aé中🚀b"
+	utf8Contents := []mcp.ResourceContent{{
+		URI:      "file:///repo/utf8_full.txt",
+		MIMEType: "text/plain",
+		Text:     utf8Text,
+	}}
+	var rebuilt strings.Builder
+	offset := 0
+	for step := 0; step < 20; step++ {
+		res := brokerMCPResourceRead("srv", "file:///repo/utf8_full.txt", utf8Contents, offset, 5)
+		items := decodeResp(t, res)
+		rebuilt.WriteString(items[0].Text)
+		if !items[0].Truncated {
+			break
+		}
+		if items[0].NextOffset == nil || *items[0].NextOffset <= offset {
+			t.Fatalf("step %d: non-advancing next_offset %v <= %d", step, items[0].NextOffset, offset)
+		}
+		offset = *items[0].NextOffset
+	}
+	if rebuilt.String() != utf8Text {
+		t.Fatalf("rebuilt UTF-8 text = %q, want %q", rebuilt.String(), utf8Text)
+	}
+}
+
+func TestMCPBrokerListToolsMultiOversizedDescriptionAndErrorServers(t *testing.T) {
+	hugeDesc := strings.Repeat("x", maxMCPListBudget+4096)
+	servers := []mcp.ServerTools{
+		{Server: "broken", Error: "connection refused"},
+		{Server: "empty", Tools: nil},
+		{
+			Server: "oversized",
+			Tools: []mcp.Tool{
+				{
+					Name:        "giant_tool",
+					Description: hugeDesc,
+					InputSchema: json.RawMessage(`{"type":"object"}`),
+				},
+			},
+		},
+		{
+			Server: "normal",
+			Tools: []mcp.Tool{
+				{
+					Name:        "small_tool",
+					Description: "small description",
+					InputSchema: json.RawMessage(`{"type":"object"}`),
+				},
+			},
+		},
+	}
+
+	type pageResp struct {
+		Servers []struct {
+			Server string `json:"server"`
+			Error  string `json:"error"`
+			Tools  []struct {
+				Name        string          `json:"name"`
+				Description string          `json:"description"`
+				InputSchema json.RawMessage `json:"inputSchema"`
+			} `json:"tools"`
+		} `json:"servers"`
+		Total      int    `json:"total"`
+		NextCursor string `json:"next_cursor"`
+	}
+
+	// Page 0: preserves error-only server, emits truncated giant_tool, and advances cursor to "1".
+	res0 := brokerMCPToolListMulti(servers, "", true, "")
+	if res0.IsError {
+		t.Fatalf("page 0 error: %s", res0.Text)
+	}
+	var p0 pageResp
+	if err := json.Unmarshal([]byte(firstLine(res0.Text)), &p0); err != nil {
+		t.Fatalf("decode page 0: %v", err)
+	}
+	if p0.Total != 2 {
+		t.Fatalf("page 0 total = %d, want 2", p0.Total)
+	}
+	if p0.NextCursor != "1" {
+		t.Fatalf("page 0 next_cursor = %q, want \"1\"", p0.NextCursor)
+	}
+	sawBroken := false
+	sawGiant := false
+	shownPage0 := 0
+	for _, s := range p0.Servers {
+		if s.Server == "broken" && s.Error == "connection refused" {
+			sawBroken = true
+		}
+		for _, tl := range s.Tools {
+			shownPage0++
+			if s.Server == "oversized" && tl.Name == "giant_tool" {
+				sawGiant = true
+				if len(tl.Description) > 1024 {
+					t.Fatalf("giant_tool description len = %d, want <= 1024", len(tl.Description))
+				}
+				if len(tl.InputSchema) != 0 {
+					t.Fatalf("expected inputSchema omitted on oversized fallback, got %s", string(tl.InputSchema))
+				}
+			}
+		}
+	}
+	if !sawBroken {
+		t.Fatalf("page 0 dropped error-only server entry: %+v", p0.Servers)
+	}
+	if !sawGiant || shownPage0 != 1 {
+		t.Fatalf("page 0 expected 1 tool (giant_tool), got shown=%d servers=%+v", shownPage0, p0.Servers)
+	}
+
+	// Page 1 (cursor="1"): returns small_tool and terminates with empty next_cursor.
+	res1 := brokerMCPToolListMulti(servers, "", true, p0.NextCursor)
+	if res1.IsError {
+		t.Fatalf("page 1 error: %s", res1.Text)
+	}
+	var p1 pageResp
+	if err := json.Unmarshal([]byte(firstLine(res1.Text)), &p1); err != nil {
+		t.Fatalf("decode page 1: %v", err)
+	}
+	if p1.NextCursor != "" {
+		t.Fatalf("page 1 next_cursor = %q, want empty", p1.NextCursor)
+	}
+	if len(p1.Servers) != 1 || p1.Servers[0].Server != "normal" || len(p1.Servers[0].Tools) != 1 || p1.Servers[0].Tools[0].Name != "small_tool" {
+		t.Fatalf("unexpected page 1 servers: %+v", p1.Servers)
+	}
+
+	// Oversized tool at non-zero flat offset (start = 1) also advances cursor to start+1.
+	serversOffset := []mcp.ServerTools{
+		{
+			Server: "first",
+			Tools:  []mcp.Tool{{Name: "ok_tool", Description: "ok"}},
+		},
+		{
+			Server: "second",
+			Tools: []mcp.Tool{
+				{Name: "giant_at_1", Description: hugeDesc},
+				{Name: "after_giant", Description: "after"},
+			},
+		},
+	}
+	resAt1 := brokerMCPToolListMulti(serversOffset, "", false, "1")
+	if resAt1.IsError {
+		t.Fatalf("cursor=1 error: %s", resAt1.Text)
+	}
+	var pAt1 pageResp
+	if err := json.Unmarshal([]byte(firstLine(resAt1.Text)), &pAt1); err != nil {
+		t.Fatalf("decode cursor=1: %v", err)
+	}
+	if pAt1.NextCursor != "2" {
+		t.Fatalf("cursor=1 next_cursor = %q, want \"2\"", pAt1.NextCursor)
+	}
+	if len(pAt1.Servers) != 1 || pAt1.Servers[0].Server != "second" || len(pAt1.Servers[0].Tools) != 1 || pAt1.Servers[0].Tools[0].Name != "giant_at_1" {
+		t.Fatalf("unexpected cursor=1 result: %+v", pAt1.Servers)
 	}
 }
 

@@ -18,6 +18,7 @@ import {
   expectedSboms,
   goModPinProblems,
   inTreeModuleProblems,
+  localChecksumsProblems,
   notesProblems,
   main,
   parsePins,
@@ -171,11 +172,16 @@ describe("assets", () => {
     assert.equal(binaryName("v0.0.5", "darwin-arm64", { unsigned: true, name: "anthropic-account" }), "anthropic-account-v0.0.5-darwin-arm64-UNSIGNED");
     assert.equal(binaryName("v0.0.5", "linux-arm64", { unsigned: true }), "manvi-v0.0.5-linux-arm64");
     assert.equal(binaryName("v0.0.5", "windows-amd64", { unsigned: true }), "manvi-v0.0.5-windows-amd64.exe");
-    assert.equal(expectedBinaries("v0.0.5").length, 15);
-    assert.equal(expectedSboms("v0.0.5").length, 15);
+    assert.equal(expectedBinaries("v0.0.5").length, 17);
+    assert.equal(expectedSboms("v0.0.5").length, 17);
+    assert.ok(expectedBinaries("v0.0.5").includes("manvi-proxy-bridge-v0.0.5-linux-amd64"));
+    assert.ok(expectedBinaries("v0.0.5").includes("manvi-proxy-bridge-v0.0.5-linux-arm64"));
+    assert.ok(!expectedBinaries("v0.0.5").some((name) => name.startsWith("manvi-proxy-bridge-") && !name.includes("-linux-")));
     assert.equal(expectedSboms("v0.0.5")[0], "manvi-v0.0.5-darwin-amd64.sbom.cdx.json");
     assert.ok(expectedSboms("v0.0.5").includes("manvi-desktop-v0.0.5-darwin-amd64.sbom.cdx.json"));
     assert.ok(expectedSboms("v0.0.5").includes("anthropic-account-v0.0.5-darwin-amd64.sbom.cdx.json"));
+    assert.ok(expectedSboms("v0.0.5").includes("manvi-proxy-bridge-v0.0.5-linux-amd64.sbom.cdx.json"));
+    assert.ok(expectedSboms("v0.0.5").includes("manvi-proxy-bridge-v0.0.5-linux-arm64.sbom.cdx.json"));
     assert.deepEqual(expectedContractAssets("v0.0.5"), ["manvi-contracts-0.0.5.tgz", "serve.ops.schema.json"]);
     assert.deepEqual(expectedContractAssets("manvi/v0.0.5"), ["manvi-contracts-0.0.5.tgz", "serve.ops.schema.json"]);
     assert.throws(() => expectedContractAssets("0.0.5"), /must be v<major>/);
@@ -247,10 +253,12 @@ describe("assets", () => {
     assert.deepEqual(assetProblems(dir, "v0.0.5"), []);
     const body = writeChecksums(dir, "v0.0.5");
     assert.match(body, /^[0-9a-f]{64} {2}manvi-v0\.0\.5-darwin-amd64\n/);
-    assert.equal(body.trim().split("\n").length, 32);
+    assert.equal(body.trim().split("\n").length, 36);
     assert.match(body, / {2}manvi-v0\.0\.5-windows-amd64\.exe\.sbom\.cdx\.json\n/);
     assert.match(body, / {2}manvi-desktop-v0\.0\.5-windows-amd64\.exe\.sbom\.cdx\.json\n/);
     assert.match(body, / {2}anthropic-account-v0\.0\.5-windows-amd64\.exe\.sbom\.cdx\.json\n/);
+    assert.match(body, / {2}manvi-proxy-bridge-v0\.0\.5-linux-amd64\.sbom\.cdx\.json\n/);
+    assert.match(body, / {2}manvi-proxy-bridge-v0\.0\.5-linux-arm64\.sbom\.cdx\.json\n/);
     assert.match(body, /^[0-9a-f]{64} {2}manvi-contracts-0\.0\.5\.tgz$/m);
     assert.match(body, /^[0-9a-f]{64} {2}serve\.ops\.schema\.json$/m);
   });
@@ -840,6 +848,17 @@ describe("contract mirror", () => {
 
     const malformed = contractMirrorProblems(manvi(CONTRACTS, { checksums: "not a checksum line\n" }), upstream());
     assert.ok(malformed.some((p) => p.startsWith("contracts/CHECKSUMS line 1 is not")), malformed.join("\n"));
+  });
+
+  it("verifies local contracts/CHECKSUMS completeness on the real repository and fails on unlisted files", () => {
+    assert.deepEqual(localChecksumsProblems(REPO_ROOT), []);
+
+    const withUnlisted = manvi({ ...CONTRACTS, "untracked.schema.json": "{}\n" }, { recorded: CONTRACTS });
+    const problems = localChecksumsProblems(withUnlisted);
+    assert.ok(
+      problems.some((p) => p.startsWith("contracts/CHECKSUMS: untracked.schema.json: not recorded")),
+      problems.join("\n"),
+    );
   });
 });
 

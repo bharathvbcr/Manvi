@@ -202,3 +202,99 @@ func TestClaudeSeatUsableHomeMarkerBetweenCheckoutAndHomeRoutes(t *testing.T) {
 		t.Fatalf("usable HOME: want a launch routed to the seat, got %+v, %v", ov, err)
 	}
 }
+
+func TestClaudeSeatManviClaudeHomeOverridesUnsafeHome(t *testing.T) {
+	// Make $HOME world-writable (simulating a mounted container home volume).
+	unsafeSeatHome(t, 0o777)
+
+	privateHome := filepath.Join(t.TempDir(), "private-claude-home")
+	if err := os.Mkdir(privateHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	seat := filepath.Join(privateHome, ".claude-chandra")
+	if err := os.MkdirAll(seat, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeSeatTestFile(t, filepath.Join(privateHome, ".claude-accounts"), "chandra "+seat+"\n")
+	repo := filepath.Join(t.TempDir(), "repo")
+	writeSeatTestFile(t, filepath.Join(repo, ".claude-account"), "chandra\n")
+
+	t.Setenv(ClaudeHomeVariable, privateHome)
+	resolvedSeat, err := filepath.EvalSymlinks(seat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ov, err := claudeSeatOverrides(repo)
+	if err != nil || !slices.Contains(ov.set, "CLAUDE_CONFIG_DIR="+resolvedSeat) {
+		t.Fatalf("MANVI_CLAUDE_HOME override failed: ov=%+v err=%v", ov, err)
+	}
+}
+
+func TestClaudeSeatManviClaudeHomeRejectsUnsafePermissionsOrOwnership(t *testing.T) {
+	unsafeSeatHome(t, 0o755)
+	repo := t.TempDir()
+
+	// Group-writable MANVI_CLAUDE_HOME must fail closed.
+	badHome := filepath.Join(t.TempDir(), "bad-home")
+	if err := os.Mkdir(badHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(badHome, 0o775); err != nil { // #nosec G302 -- test group-writable override
+		t.Fatal(err)
+	}
+	t.Setenv(ClaudeHomeVariable, badHome)
+	if _, err := claudeSeatOverrides(repo); err == nil || !strings.Contains(err.Error(), ClaudeHomeVariable) || !strings.Contains(err.Error(), homeWorldWritable) {
+		t.Fatalf("group-writable MANVI_CLAUDE_HOME was not rejected: %v", err)
+	}
+
+	// Relative MANVI_CLAUDE_HOME must fail closed.
+	t.Setenv(ClaudeHomeVariable, "relative/claude-home")
+	if _, err := claudeSeatOverrides(repo); err == nil || !strings.Contains(err.Error(), ClaudeHomeVariable) {
+		t.Fatalf("relative MANVI_CLAUDE_HOME was not rejected: %v", err)
+	}
+
+	// Foreign-owned directory must fail closed when non-root.
+	if os.Geteuid() != 0 {
+		if _, statErr := os.Stat("/usr"); statErr == nil {
+			t.Setenv(ClaudeHomeVariable, "/usr")
+			if _, err := claudeSeatOverrides(repo); err == nil || !strings.Contains(err.Error(), homeNotOwned) {
+				t.Fatalf("foreign-owned MANVI_CLAUDE_HOME was not rejected: %v", err)
+			}
+		}
+	}
+}
+
+func TestClaudeSeatClaudeConfigDirFallbackWhenHomeUnsafe(t *testing.T) {
+	unsafeSeatHome(t, 0o777)
+	t.Setenv(ClaudeHomeVariable, "")
+
+	cfgHome := filepath.Join(t.TempDir(), "claude-cfg")
+	if err := os.Mkdir(cfgHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	seat := filepath.Join(cfgHome, ".claude-work")
+	if err := os.MkdirAll(seat, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeSeatTestFile(t, filepath.Join(cfgHome, ".claude-accounts"), "work "+seat+"\n")
+	repo := filepath.Join(t.TempDir(), "repo")
+	writeSeatTestFile(t, filepath.Join(repo, ".claude-account"), "work\n")
+
+	t.Setenv("CLAUDE_CONFIG_DIR", cfgHome)
+	resolvedSeat, err := filepath.EvalSymlinks(seat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ov, err := claudeSeatOverrides(repo)
+	if err != nil || !slices.Contains(ov.set, "CLAUDE_CONFIG_DIR="+resolvedSeat) {
+		t.Fatalf("private CLAUDE_CONFIG_DIR fallback failed: ov=%+v err=%v", ov, err)
+	}
+
+	// If CLAUDE_CONFIG_DIR is also writable, fail closed.
+	if err := os.Chmod(cfgHome, 0o777); err != nil { // #nosec G302 -- test world-writable CLAUDE_CONFIG_DIR
+		t.Fatal(err)
+	}
+	if _, err := claudeSeatOverrides(repo); err == nil || !strings.Contains(err.Error(), homeWorldWritable) {
+		t.Fatalf("world-writable CLAUDE_CONFIG_DIR fallback was not rejected: %v", err)
+	}
+}

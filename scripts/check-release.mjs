@@ -46,12 +46,19 @@ export const NOTES_LIMIT = 100_000;
 
 export const BINARIES = Object.freeze(["manvi", "manvi-desktop", "anthropic-account"]);
 
+export const LINUX_ONLY_BINARIES = Object.freeze(["manvi-proxy-bridge"]);
+
 export const TARGETS = Object.freeze([
   "darwin-amd64",
   "darwin-arm64",
   "linux-amd64",
   "linux-arm64",
   "windows-amd64",
+]);
+
+export const LINUX_TARGETS = Object.freeze([
+  "linux-amd64",
+  "linux-arm64",
 ]);
 
 const ZIP_LOCAL = Buffer.from([0x50, 0x4b, 0x03, 0x04]);
@@ -106,7 +113,10 @@ export function sbomName(binary) {
  * @returns {string[]}
  */
 export function expectedBinaries(tag, opts = {}) {
-  return BINARIES.flatMap((name) => TARGETS.map((target) => binaryName(tag, target, { ...opts, name })));
+  return [
+    ...BINARIES.flatMap((name) => TARGETS.map((target) => binaryName(tag, target, { ...opts, name }))),
+    ...LINUX_ONLY_BINARIES.flatMap((name) => LINUX_TARGETS.map((target) => binaryName(tag, target, { ...opts, name }))),
+  ];
 }
 
 /**
@@ -282,9 +292,10 @@ export function assetProblems(dir, tag, opts = {}) {
       }
     }
   }
+  const allPrefixes = [...BINARIES, ...LINUX_ONLY_BINARIES];
   for (const entry of readdirSync(dir)) {
     if (
-      BINARIES.some((name) => entry.startsWith(`${name}-`)) &&
+      allPrefixes.some((name) => entry.startsWith(`${name}-`)) &&
       !expected.includes(entry) &&
       !sboms.includes(entry) &&
       !contracts.includes(entry)
@@ -522,6 +533,9 @@ export function workflowProblems(sources) {
   }
   if (!buildScript.includes("anthropic-account")) {
     errors.push("release build does not build anthropic-account");
+  }
+  if (!buildScript.includes("manvi-proxy-bridge")) {
+    errors.push("release build does not build manvi-proxy-bridge");
   }
   return errors;
 }
@@ -987,6 +1001,26 @@ export function contractMirrorProblems(root, pinnedTree) {
 }
 
 /**
+ * Verifies that `root/contracts/CHECKSUMS` exists, parses cleanly, and lists
+ * every regular non-hidden file in `root/contracts/` at its current SHA-256.
+ * Fails if any file in `contracts/` is unlisted or modified.
+ * @param {string} root
+ * @returns {string[]}
+ */
+export function localChecksumsProblems(root) {
+  const dir = path.join(root, "contracts");
+  let localNames;
+  try {
+    localNames = readdirSync(dir, { withFileTypes: true })
+      .filter((entry) => entry.isFile() && !entry.name.startsWith(".") && entry.name !== "CHECKSUMS")
+      .map((entry) => entry.name);
+  } catch (err) {
+    return [`contracts/CHECKSUMS: cannot read contracts/ (${firstLine(err)})`];
+  }
+  return checksumsProblems(dir, localNames);
+}
+
+/**
  * Whether contracts/CHECKSUMS records exactly `names` at their current
  * digests, in the "<sha256>  <name>" form DevCouncil writes. A line it cannot
  * read is refused rather than skipped.
@@ -994,7 +1028,7 @@ export function contractMirrorProblems(root, pinnedTree) {
  * @param {string[]} names
  * @returns {string[]}
  */
-function checksumsProblems(dir, names) {
+export function checksumsProblems(dir, names) {
   let body;
   try {
     body = readFileSync(path.join(dir, "CHECKSUMS"), "utf8");

@@ -715,7 +715,7 @@ describe("release-publish.sh dry run with contract assets", () => {
       `## [${version}] - 2026-12-19\n\n- Shipped ${tag}.\n`;
     writeFileSync(path.join(root, "CHANGELOG.md"), renderChangelog(baseChangelog, []));
 
-    // Stage all 15 binaries and their CycloneDX SBOMs.
+    // Stage all expected binaries and their CycloneDX SBOMs.
     const dist = path.join(root, "dist");
     const binaries = expectedBinaries(tag);
     const sboms = expectedSboms(tag);
@@ -764,7 +764,7 @@ describe("release-publish.sh dry run with contract assets", () => {
     assert.equal(publish.status, 0, `stdout:\n${publish.stdout}\nstderr:\n${publish.stderr}`);
 
     const sums = readFileSync(path.join(dist, "SHA256SUMS"), "utf8");
-    assert.equal(sums.trim().split("\n").length, 32);
+    assert.equal(sums.trim().split("\n").length, binaries.length + sboms.length + 2);
     assert.ok(sums.includes(`${tarballSha}  ${tarballName}\n`), sums);
     assert.ok(sums.includes(`${schemaSha}  serve.ops.schema.json\n`), sums);
 

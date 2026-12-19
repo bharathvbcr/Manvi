@@ -6,3 +6,5 @@ package credentials
 // only by guarded's bounded wait: a deadlocked call is reported after
 // memguardBound rather than before memguard is called.
 func probeLockedMemory(int) error { return nil }
+
+func lockedMemoryRemediation() string { return "" }
