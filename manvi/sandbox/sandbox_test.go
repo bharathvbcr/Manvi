@@ -3044,3 +3044,16 @@ func rawProxyRequestStatus(t *testing.T, addr, rawReq string) int {
 	_ = resp.Body.Close()
 	return resp.StatusCode
 }
+
+// seccompShimFilterPath returns the filter file the /bin/sh shim opens on fd 3,
+// failing the test when argv does not carry the shim.
+func seccompShimFilterPath(t *testing.T, argv []string) string {
+	t.Helper()
+	for i := 0; i+4 < len(argv); i++ {
+		if argv[i] == seccompReopenShell && argv[i+1] == "-c" && argv[i+2] == seccompReopenScript && argv[i+3] == seccompReopenArgv0 {
+			return argv[i+4]
+		}
+	}
+	t.Fatalf("argv carries no seccomp shim: %q", argv)
+	return ""
+}
