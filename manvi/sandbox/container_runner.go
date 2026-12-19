@@ -477,9 +477,9 @@ func ValidateContainerArgs(args []string) error {
 	return nil
 }
 
-// ValidateContainerMounts refuses any writable bind mount targeting or
-// overlapping gitCommonDir so container workloads cannot tamper with host git
-// hooks or repository configuration.
+// ValidateContainerMounts refuses any writable bind mount targeting, overlapping,
+// or enclosing gitCommonDir without a matching read-only overlay so container
+// workloads cannot tamper with host git hooks or repository configuration.
 func ValidateContainerMounts(mounts []string, gitCommonDir string) error {
 	if strings.TrimSpace(gitCommonDir) == "" {
 		return nil
@@ -488,8 +488,17 @@ func ValidateContainerMounts(mounts []string, gitCommonDir string) error {
 	if realCommon, err := filepath.EvalSymlinks(cleanCommon); err == nil {
 		cleanCommon = realCommon
 	}
+
+	var roDests []string
 	for _, mount := range mounts {
-		src, _, readonly := parseBindMountSpec(mount)
+		_, dst, readonly := parseBindMountSpec(mount)
+		if readonly && strings.TrimSpace(dst) != "" {
+			roDests = append(roDests, path.Clean(strings.TrimSpace(dst)))
+		}
+	}
+
+	for _, mount := range mounts {
+		src, dst, readonly := parseBindMountSpec(mount)
 		if src == "" || readonly {
 			continue
 		}
@@ -500,8 +509,61 @@ func ValidateContainerMounts(mounts []string, gitCommonDir string) error {
 		if cleanSrc == cleanCommon || isPathWithin(cleanSrc, cleanCommon) {
 			return fmt.Errorf("sandbox: security violation: refusing writable container mount %q touching git common dir %q", mount, cleanCommon)
 		}
+		if isPathWithin(cleanCommon, cleanSrc) {
+			rel, err := relPathWithin(cleanCommon, cleanSrc)
+			if err != nil || strings.TrimSpace(dst) == "" {
+				return fmt.Errorf("sandbox: security violation: refusing writable container mount %q enclosing git common dir %q", mount, cleanCommon)
+			}
+			expectedDst := path.Join(path.Clean(strings.TrimSpace(dst)), filepath.ToSlash(rel))
+			covered := false
+			for _, roDst := range roDests {
+				if isPOSIXPathWithin(expectedDst, roDst) {
+					covered = true
+					break
+				}
+			}
+			if !covered {
+				return fmt.Errorf("sandbox: security violation: refusing writable container mount %q enclosing git common dir %q without read-only overlay", mount, cleanCommon)
+			}
+		}
 	}
 	return nil
+}
+
+func isPOSIXPathWithin(target, root string) bool {
+	cleanTarget := path.Clean(strings.TrimSpace(target))
+	cleanRoot := path.Clean(strings.TrimSpace(root))
+	if cleanTarget == "" || cleanRoot == "" || cleanTarget == "." || cleanRoot == "." {
+		return false
+	}
+	if cleanTarget == cleanRoot {
+		return true
+	}
+	if cleanRoot == "/" {
+		return strings.HasPrefix(cleanTarget, "/")
+	}
+	return strings.HasPrefix(cleanTarget, cleanRoot+"/")
+}
+
+func mapHostPathToContainer(hostPath, worktreeRoot, workspaceFolder string, extraWritableRoots []string) (mountHostPath, containerPath string, ok bool) {
+	if rel, err := relPathWithin(hostPath, worktreeRoot); err == nil {
+		cleanWS := path.Clean(workspaceFolder)
+		if rel == "." {
+			return filepath.Clean(worktreeRoot), cleanWS, true
+		}
+		return filepath.Join(worktreeRoot, rel), path.Join(cleanWS, filepath.ToSlash(rel)), true
+	}
+	for _, extra := range extraWritableRoots {
+		if rel, err := relPathWithin(hostPath, extra); err == nil {
+			cleanExtra := filepath.Clean(extra)
+			if rel == "." {
+				return cleanExtra, filepath.ToSlash(cleanExtra), true
+			}
+			joined := filepath.Join(cleanExtra, rel)
+			return joined, filepath.ToSlash(joined), true
+		}
+	}
+	return "", "", false
 }
 
 func parseBindMountSpec(mount string) (src, dst string, readonly bool) {
@@ -572,9 +634,11 @@ type ContainerSpec struct {
 	WorktreeRoot           string
 	ReadOnly               bool
 	WritableRoots          []string
+	GitRepoRoot            string
 	GitCommonDir           string
 	GitDir                 string
 	HooksPath              string
+	GitPointerFile         bool
 	Runtime                ContainerRuntimeKind
 	Image                  string
 	Limits                 ResourceLimits
@@ -630,21 +694,6 @@ func validateContainerSecretDestination(dest string) error {
 		}
 	}
 	return nil
-}
-
-func isPOSIXPathWithin(p, root string) bool {
-	if p == "" || root == "" {
-		return false
-	}
-	cleanP := path.Clean(p)
-	cleanRoot := path.Clean(root)
-	if cleanP == cleanRoot {
-		return true
-	}
-	if cleanRoot == "/" {
-		return strings.HasPrefix(cleanP, "/")
-	}
-	return strings.HasPrefix(cleanP, cleanRoot+"/")
 }
 
 func isPOSIXPathWithinAny(p string, roots []string) bool {
@@ -789,31 +838,80 @@ func buildContainerRunArgsForOS(kind ContainerRuntimeKind, spec ContainerSpec, e
 	mounts := []string{workspaceMount}
 	mountRoots := []containerMountRoot{newContainerMountRoot(spec.WorktreeRoot, workspaceFolder)}
 
+	var extraWritableRoots []string
+	var writableRoots []string
 	if !spec.ReadOnly {
+		writableRoots = append(writableRoots, spec.WorktreeRoot)
 		for _, extra := range dedupeSorted(spec.WritableRoots) {
 			if extra == "" || extra == spec.WorktreeRoot {
 				continue
 			}
 			mounts = append(mounts, fmt.Sprintf("%s:%s:rw", extra, extra))
 			mountRoots = append(mountRoots, newContainerMountRoot(extra, filepath.ToSlash(filepath.Clean(extra))))
+			extraWritableRoots = append(extraWritableRoots, extra)
+			writableRoots = append(writableRoots, extra)
 		}
 	}
 
-	// Overlay git admin paths read-only inside the container workspace.
+	// Overlay git admin paths read-only inside the container using the shared
+	// Tier 1/Tier 2 git boundary planner.
+	var tmpfsMounts []string
 	if !spec.ReadOnly {
-		for _, rel := range []string{".git/hooks", ".git/config", ".git/commondir", ".git/modules"} {
-			hostPath := filepath.Join(spec.WorktreeRoot, filepath.FromSlash(rel))
-			if _, err := os.Lstat(hostPath); err == nil {
-				containerPath := workspaceFolder + "/" + rel
-				mounts = append(mounts, fmt.Sprintf("%s:%s:ro", hostPath, containerPath))
+		if spec.GitDir == "" && spec.GitCommonDir == "" {
+			if gb, err := ResolveGitBoundary(spec.WorktreeRoot, ""); err == nil {
+				if spec.GitRepoRoot == "" {
+					spec.GitRepoRoot = gb.RepoRoot
+				}
+				spec.GitDir = gb.GitDir
+				spec.GitCommonDir = gb.GitCommonDir
+				if spec.HooksPath == "" {
+					spec.HooksPath = gb.HooksPath
+				}
+				spec.GitPointerFile = gb.PointerFile
 			}
 		}
-		if spec.HooksPath != "" && isPathWithin(spec.HooksPath, spec.WorktreeRoot) {
-			if rel, err := filepath.Rel(spec.WorktreeRoot, spec.HooksPath); err == nil && !strings.HasPrefix(rel, "..") {
-				if _, err := os.Lstat(spec.HooksPath); err == nil {
-					mounts = append(mounts, fmt.Sprintf("%s:%s/%s:ro", spec.HooksPath, workspaceFolder, filepath.ToSlash(rel)))
-				}
+		gitPlan, err := BuildGitBoundaryPlan(GitBoundaryInput{
+			WorktreeRoot:   spec.WorktreeRoot,
+			GitRepoRoot:    spec.GitRepoRoot,
+			GitDir:         spec.GitDir,
+			GitCommonDir:   spec.GitCommonDir,
+			HooksPath:      spec.HooksPath,
+			GitPointerFile: spec.GitPointerFile,
+		}, writableRoots)
+		if err != nil {
+			return nil, err
+		}
+
+		seenMounts := make(map[string]bool, len(mounts))
+		for _, m := range mounts {
+			seenMounts[m] = true
+		}
+		appendROVolume := func(hostPath string) {
+			mountHost, containerPath, ok := mapHostPathToContainer(hostPath, spec.WorktreeRoot, workspaceFolder, extraWritableRoots)
+			if !ok {
+				return
 			}
+			m := fmt.Sprintf("%s:%s:ro", mountHost, containerPath)
+			if !seenMounts[m] {
+				mounts = append(mounts, m)
+				seenMounts[m] = true
+			}
+		}
+		for _, dir := range gitPlan.ReadOnlyDirBinds {
+			appendROVolume(dir)
+		}
+		for _, bind := range gitPlan.ReadOnlyFileBinds {
+			appendROVolume(bind.Target)
+		}
+
+		seenTmpfs := make(map[string]bool, len(gitPlan.ReadOnlyTmpfsDirs))
+		for _, dir := range gitPlan.ReadOnlyTmpfsDirs {
+			_, containerPath, ok := mapHostPathToContainer(dir, spec.WorktreeRoot, workspaceFolder, extraWritableRoots)
+			if !ok || seenTmpfs[containerPath] {
+				continue
+			}
+			tmpfsMounts = append(tmpfsMounts, "type=tmpfs,readonly,destination="+containerPath)
+			seenTmpfs[containerPath] = true
 		}
 	}
 
@@ -915,6 +1013,9 @@ func buildContainerRunArgsForOS(kind ContainerRuntimeKind, spec ContainerSpec, e
 
 	for _, m := range mounts {
 		args = append(args, "--volume", m)
+	}
+	for _, tm := range tmpfsMounts {
+		args = append(args, "--mount", tm)
 	}
 	for _, tm := range secretTmpfsMounts {
 		args = append(args, "--mount", tm)
@@ -1030,9 +1131,11 @@ func WrapContainerCommand(ctx context.Context, spec ContainerSpec, argv []string
 	if spec.GitDir == "" && spec.GitCommonDir == "" {
 		homeDir, _ := os.UserHomeDir()
 		if gb, err := ResolveGitBoundary(spec.WorktreeRoot, homeDir); err == nil {
+			spec.GitRepoRoot = gb.RepoRoot
 			spec.GitDir = gb.GitDir
 			spec.GitCommonDir = gb.GitCommonDir
 			spec.HooksPath = gb.HooksPath
+			spec.GitPointerFile = gb.PointerFile
 		}
 	}
 
