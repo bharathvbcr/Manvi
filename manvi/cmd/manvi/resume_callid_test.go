@@ -14,7 +14,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/openaicompat"
-	"github.com/bharathvbcr/Manvi/manvi/session"
+	"github.com/bharathvbcr/Manvi/manvi/session/sessiontest"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
@@ -119,7 +119,7 @@ func TestConsecutiveResumeProcessesMintDistinctSessionScopedCallIDs(t *testing.T
 
 	// --- Process 1: fresh session ---
 	var notes1 bytes.Buffer
-	store1 := session.NewStore(sessionsDir())
+	store1 := sessiontest.NewStore(t, sessionsDir())
 	sessionID, log1, err := openSession(&notes1, store1, runOptions{})
 	if err != nil {
 		t.Fatalf("openSession (process 1): %v", err)
@@ -148,7 +148,7 @@ func TestConsecutiveResumeProcessesMintDistinctSessionScopedCallIDs(t *testing.T
 
 	// --- Process 2: resumed session via --resume ---
 	var notes2 bytes.Buffer
-	store2 := session.NewStore(sessionsDir())
+	store2 := sessiontest.NewStore(t, sessionsDir())
 	resumedID, log2, err := openSession(&notes2, store2, runOptions{resume: sessionID})
 	if err != nil {
 		t.Fatalf("openSession --resume (process 2): %v", err)

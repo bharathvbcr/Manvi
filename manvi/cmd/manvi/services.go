@@ -151,9 +151,13 @@ func bootHarnessCore(reg *flags.Registry, root string) (*harnessCore, error) {
 				if err != nil {
 					return nil, err
 				}
-				// Standard error, as the grant-ledger and grant-refusal notices raised while
-				// a tool surface is built are: there is no notes stream at this depth.
-				reportMCPRefusals(os.Stderr, mgr)
+				// Standard error for non-TUI boots, as the grant-ledger and grant-refusal
+				// notices raised while a tool surface is built are: there is no notes
+				// stream at this depth. In alt-screen TUI mode, NewSession emits a
+				// ui.KindNotice with Degraded instead so output is not lost to stderr.
+				if !mcpRefusalStderrSuppressed() {
+					reportMCPRefusals(os.Stderr, mgr)
+				}
 				if err := cx.Provide(svcMCP, mgr); err != nil {
 					return nil, err
 				}

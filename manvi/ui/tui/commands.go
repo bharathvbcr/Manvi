@@ -255,7 +255,7 @@ func (a *App) runCommand(name, args string) []Effect {
 	case "quit", "exit":
 		return a.quitCommand()
 	case "help":
-		a.overlay = HelpOverlay()
+		a.overlay = HelpOverlay(a.menuCommands()...)
 		return nil
 	case "sessions":
 		if len(a.views) == 0 {

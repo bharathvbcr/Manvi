@@ -580,7 +580,12 @@ func TestReadOnlyAndWritableRootsInSeatbeltAndBwrap(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildSeatbeltProfile(ReadOnly): %v", err)
 	}
-	if strings.Contains(roProfile, "(subpath \""+ws+"\")") {
+	// The profile holds each path as an SBPL string, which escapes the
+	// backslashes of a Windows path: matching the raw path missed every root
+	// there, and the read-only check above it passed vacuously.
+	wsSubpath := "(subpath " + mustSBPLString(t, ws) + ")"
+	extraSubpath := "(subpath " + mustSBPLString(t, extra) + ")"
+	if strings.Contains(roProfile, wsSubpath) {
 		t.Errorf("read-only seatbelt profile should not allow writes to worktree %q", ws)
 	}
 
@@ -593,7 +598,7 @@ func TestReadOnlyAndWritableRootsInSeatbeltAndBwrap(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildSeatbeltProfile(WritableRoots): %v", err)
 	}
-	if !strings.Contains(rwProfile, ws) || !strings.Contains(rwProfile, extra) {
+	if !strings.Contains(rwProfile, wsSubpath) || !strings.Contains(rwProfile, extraSubpath) {
 		t.Errorf("workspace-write seatbelt profile missing worktree or extra writable root")
 	}
 
@@ -797,4 +802,13 @@ func TestValidatePOSIXSocketPathUsesPOSIXRules(t *testing.T) {
 			t.Errorf("validatePOSIXSocketPath(%q) accepted a path that is not an absolute POSIX path", bad)
 		}
 	}
+}
+
+func mustSBPLString(t *testing.T, s string) string {
+	t.Helper()
+	q, err := sbplString(s)
+	if err != nil {
+		t.Fatalf("sbplString(%q): %v", s, err)
+	}
+	return q
 }
