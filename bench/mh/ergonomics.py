@@ -880,7 +880,9 @@ def load_ergonomics_report(
 
     Supports:
       - precomputed JSON (`ergonomics_json`),
-      - external CLI (`ergonomics_cli`) with `--input` or `--baseline`/`--candidate`,
+      - external CLI (`ergonomics_cli`) with `--input` (optionally paired
+        against `ergonomics_baseline_json` or arm flags) or
+        `--baseline`/`--candidate`,
       - in-repo Python scoring of `manvi-ndjson` transcripts (`ergonomics_dir`,
         optionally paired against `ergonomics_baseline_json` or arm flags, or
         paired `ergonomics_baseline_dir` + `ergonomics_candidate_dir`).
@@ -925,9 +927,9 @@ def load_ergonomics_report(
         )
 
     if has_cli:
-        if has_base_json:
+        if has_base_json and has_base_arm:
             raise ErgonomicsError(
-                "cannot combine --ergonomics-cli with --ergonomics-baseline-json"
+                "cannot combine --ergonomics-baseline-json with arm comparison flags"
             )
         if not has_base_dir and not has_input_dir:
             raise ErgonomicsError(
@@ -973,7 +975,35 @@ def load_ergonomics_report(
                     report = json.load(f)
             except (OSError, ValueError) as e:
                 raise ErgonomicsError(f"ergonomics CLI wrote no readable JSON report: {e}") from None
-            return _require_report(report, ergonomics_cli)
+            report = _require_report(report, ergonomics_cli)
+            if has_base_json and not (isinstance(report.get("comparison"), dict) and report["comparison"]):
+                _, base_runs = _load_baseline_runs_from_json(ergonomics_baseline_json)
+                cand_runs = report.get("runs")
+                if not isinstance(cand_runs, list) or not cand_runs:
+                    raise ErgonomicsError(
+                        f"ergonomics CLI report from {ergonomics_cli} contains no per-run 'runs' entries"
+                    )
+                for i, r in enumerate(cand_runs):
+                    if not isinstance(r, dict):
+                        raise ErgonomicsError(
+                            f"ergonomics CLI report runs[{i}] is not an object"
+                        )
+                    for key in ERGONOMICS_METRICS:
+                        if key not in r:
+                            raise ErgonomicsError(
+                                f"ergonomics CLI report runs[{i}] missing '{key}'"
+                            )
+                report = dict(report)
+                report["comparison"] = compare_runs(
+                    os.path.basename(ergonomics_baseline_json),
+                    "candidate",
+                    base_runs,
+                    cand_runs,
+                    bootstrap_samples=bootstrap_samples,
+                    alpha=alpha,
+                    bootstrap_seed=bootstrap_seed,
+                )
+            return report
         finally:
             if os.path.exists(tmp_path):
                 os.remove(tmp_path)

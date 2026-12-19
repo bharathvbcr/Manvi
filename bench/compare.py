@@ -2936,7 +2936,7 @@ def main():
                     help="candidate arm label within --ergonomics-dir for paired comparison.")
     ap.add_argument("--ergonomics-baseline-json", default="", metavar="PATH",
                     help="committed ergonomics.v1 baseline JSON to compare paired against "
-                         "transcripts scored in-repo from --ergonomics-dir.")
+                         "transcripts scored in-repo or with --ergonomics-cli from --ergonomics-dir.")
     ap.add_argument("--ergonomics-json", default="", metavar="PATH",
                     help="optional precomputed ergonomics JSON report to merge into report['ergonomics'].")
     ap.add_argument("--ergonomics-timeout", type=float, default=600.0, metavar="SECONDS",

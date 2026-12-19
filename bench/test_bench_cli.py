@@ -548,6 +548,69 @@ def main():
               r_erg_nobase.returncode == 1
               and "missing_ergonomics_baseline" in r_erg_nobase.stderr,
               f"rc={r_erg_nobase.returncode} err={r_erg_nobase.stderr[-300:]}")
+
+        # 12. External --ergonomics-cli paired against --ergonomics-baseline-json.
+        stub_cand_pass = os.path.join(tmp, "erg-cand-pass-cli")
+        with open(stub_cand_pass, "w", encoding="utf-8") as f:
+            f.write("#!/usr/bin/env python3\n"
+                    "import json, sys\n"
+                    "out = sys.argv[sys.argv.index('--json-out') + 1]\n"
+                    f"open(out, 'w').write({json.dumps(baseline_raw)})\n")
+        os.chmod(stub_cand_pass, os.stat(stub_cand_pass).st_mode | stat.S_IEXEC)
+        paired_cli_pass = cmpmod.load_ergonomics_report(
+            ergonomics_cli=stub_cand_pass,
+            ergonomics_dir=tmp,
+            ergonomics_baseline_json=baseline_path,
+        )
+        check("load_ergonomics_report pairs external CLI runs against committed baseline JSON",
+              paired_cli_pass is not None
+              and paired_cli_pass.get("comparison", {}).get("paired") is True
+              and paired_cli_pass["comparison"]["n_pairs"] == baseline_doc["summary"]["n_runs"]
+              and paired_cli_pass["comparison"]["tool_output_tokens"]["crosses_zero"] is True,
+              paired_cli_pass.get("comparison") if paired_cli_pass else None)
+
+        regressed_runs_doc = json.loads(baseline_raw)
+        for run in regressed_runs_doc["runs"]:
+            run["tool_output_tokens"] = run["tool_output_tokens"] + 50
+        stub_cand_reg = os.path.join(tmp, "erg-cand-reg-cli")
+        with open(stub_cand_reg, "w", encoding="utf-8") as f:
+            f.write("#!/usr/bin/env python3\n"
+                    "import json, sys\n"
+                    "out = sys.argv[sys.argv.index('--json-out') + 1]\n"
+                    f"open(out, 'w').write({json.dumps(json.dumps(regressed_runs_doc))})\n")
+        os.chmod(stub_cand_reg, os.stat(stub_cand_reg).st_mode | stat.S_IEXEC)
+        paired_cli_reg = cmpmod.load_ergonomics_report(
+            ergonomics_cli=stub_cand_reg,
+            ergonomics_dir=tmp,
+            ergonomics_baseline_json=baseline_path,
+        )
+        check("load_ergonomics_report detects significant regression for external CLI against baseline JSON",
+              paired_cli_reg is not None
+              and paired_cli_reg["comparison"]["tool_output_tokens"]["direction"] == "increase"
+              and paired_cli_reg["comparison"]["tool_output_tokens"]["crosses_zero"] is False,
+              paired_cli_reg.get("comparison") if paired_cli_reg else None)
+
+        r_cli_ext_pass = subprocess.run(
+            [sys.executable, cmp_script, "--tag", "ergtest", "--no-coverage-audit",
+             "--baseline", pass_base_json, "--fail-on-regression", "--require-ergonomics",
+             "--ergonomics-cli", stub_cand_pass, "--ergonomics-dir", tmp,
+             "--ergonomics-baseline-json", baseline_path],
+            env=env, capture_output=True, text=True, timeout=60,
+        )
+        check("compare.py exits 0 when external --ergonomics-cli paired gate passes",
+              r_cli_ext_pass.returncode == 0,
+              f"rc={r_cli_ext_pass.returncode} stderr={r_cli_ext_pass.stderr!r}")
+
+        r_cli_ext_reg = subprocess.run(
+            [sys.executable, cmp_script, "--tag", "ergtest", "--no-coverage-audit",
+             "--baseline", pass_base_json, "--fail-on-regression", "--require-ergonomics",
+             "--ergonomics-cli", stub_cand_reg, "--ergonomics-dir", tmp,
+             "--ergonomics-baseline-json", baseline_path],
+            env=env, capture_output=True, text=True, timeout=60,
+        )
+        check("compare.py --fail-on-regression exits 1 on regressed external --ergonomics-cli",
+              r_cli_ext_reg.returncode == 1 and "ergonomics_regression" in r_cli_ext_reg.stderr,
+              f"rc={r_cli_ext_reg.returncode} stderr={r_cli_ext_reg.stderr!r}")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
