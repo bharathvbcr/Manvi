@@ -1,0 +1,85 @@
+{
+  "provider": "replay",
+  "capabilities": [
+    {
+      "provider": "replay",
+      "model": "replay-ci-model",
+      "context_window": 65536,
+      "max_output_tokens": 8192,
+      "supports_tools": true,
+      "supports_streaming": false,
+      "supports_images": false,
+      "supports_reasoning": true,
+      "effort_levels": [
+        "low",
+        "medium",
+        "high"
+      ]
+    }
+  ],
+  "turns": [
+    {
+      "chunks": null,
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "kind": "tool_call",
+            "id": "call-1",
+            "name": "devcouncil_read_file",
+            "arguments": {
+              "path": "parse.py"
+            }
+          }
+        ]
+      },
+      "stop_reason": "tool_use",
+      "usage": {
+        "input_tokens": 220,
+        "output_tokens": 35
+      },
+      "decoding": {}
+    },
+    {
+      "chunks": null,
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "kind": "tool_call",
+            "id": "call-2",
+            "name": "devcouncil_write_file",
+            "arguments": {
+              "content": "\"\"\"Pratt parser. See SPEC.md.\"\"\"\n\nPREFIX = {\"+\": 30, \"-\": 30}\nINFIX = {\n    \"+\": (10, 11),\n    \"-\": (10, 11),\n    \"*\": (20, 21),\n    \"/\": (20, 21),\n    \"^\": (40, 39),\n}\nPOSTFIX = {\"!\": 50}\nBIN_TAG = {\"+\": \"+\", \"-\": \"-\", \"*\": \"*\", \"/\": \"/\", \"^\": \"pow\"}\n\n\nclass Parser:\n    def __init__(self, expr):\n        self.toks = _lex(expr)\n        self.i = 0\n\n    def peek(self):\n        return self.toks[self.i] if self.i < len(self.toks) else None\n\n    def get(self):\n        t = self.peek()\n        if t is None:\n            raise ValueError(\"eof\")\n        self.i += 1\n        return t\n\n    def parse(self, min_bp=0):\n        t = self.get()\n        if t[0] == \"num\":\n            left = t[1]\n        elif t[0] == \"op\" and t[1] in PREFIX:\n            right = self.parse(PREFIX[t[1]])\n            left = (\"neg\", right) if t[1] == \"-\" else right\n        elif t[0] == \"op\" and t[1] == \"(\":\n            left = self.parse(0)\n            nxt = self.get()\n            if nxt != (\"op\", \")\"):\n                raise ValueError(\"paren\")\n        else:\n            raise ValueError(\"nud\")\n        while True:\n            nxt = self.peek()\n            if nxt is None:\n                break\n            if nxt[0] != \"op\":\n                raise ValueError(\"junk\")\n            op = nxt[1]\n            if op in POSTFIX and POSTFIX[op] >= min_bp:\n                self.get()\n                left = (\"fact\", left)\n                continue\n            if op in INFIX:\n                lbp, rbp = INFIX[op]\n                if lbp < min_bp:\n                    break\n                self.get()\n                right = self.parse(rbp)\n                left = (BIN_TAG[op], left, right)\n                continue\n            if op == \")\":\n                break\n            raise ValueError(\"led\")\n        return left\n\n\ndef _lex(expr):\n    if expr is None:\n        raise ValueError(\"empty\")\n    s = expr\n    i = 0\n    out = []\n    n = len(s)\n    while i < n:\n        c = s[i]\n        if c in \" \\t\\n\\r\":\n            i += 1\n            continue\n        if c.isdigit():\n            j = i\n            while j < n and s[j].isdigit():\n                j += 1\n            out.append((\"num\", int(s[i:j])))\n            i = j\n            continue\n        if c in \"+-*/^!()\":\n            out.append((\"op\", c))\n            i += 1\n            continue\n        raise ValueError(\"char\")\n    return out\n\n\ndef parse(expr):\n    if not isinstance(expr, str) or expr.strip() == \"\":\n        raise ValueError(\"empty\")\n    p = Parser(expr)\n    tree = p.parse(0)\n    if p.peek() is not None:\n        raise ValueError(\"trailing\")\n    return tree\n",
+              "path": "parse.py"
+            }
+          }
+        ]
+      },
+      "stop_reason": "tool_use",
+      "usage": {
+        "input_tokens": 360,
+        "output_tokens": 645
+      },
+      "decoding": {}
+    },
+    {
+      "chunks": null,
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "kind": "text",
+            "text": "Updated parse.py to satisfy the pratt_parse specification."
+          }
+        ]
+      },
+      "stop_reason": "end_turn",
+      "usage": {
+        "input_tokens": 520,
+        "output_tokens": 28
+      },
+      "decoding": {}
+    }
+  ]
+}
