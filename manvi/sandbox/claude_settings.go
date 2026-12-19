@@ -107,7 +107,7 @@ func BuildClaudeSandboxSettings(ctx context.Context, cfg ClaudeSandboxConfig, m 
 	}
 
 	if cfg.AutoDiscoverSecrets && len(cfg.RepoSecretFiles) == 0 && len(cfg.RepoSecretDirs) == 0 {
-		files, dirs, sErr := FindSecretPathsWithOptions(ctx, cfg.GitRepoRoot, m, cfg.SecretWalk)
+		files, dirs, sErr := discoverWorkspaceSecrets(ctx, cfg.WorktreeRoot, cfg.GitRepoRoot, m, cfg.SecretWalk)
 		if sErr != nil {
 			return nil, sErr
 		}
@@ -115,20 +115,12 @@ func BuildClaudeSandboxSettings(ctx context.Context, cfg ClaudeSandboxConfig, m 
 		cfg.RepoSecretDirs = dirs
 	}
 
-	denyRead := make([]string, 0)
-	denyRead = append(denyRead, protectedHomePaths(cfg.HomeDir)...)
-	denyRead = append(denyRead, cfg.RepoSecretFiles...)
-	denyRead = append(denyRead, cfg.RepoSecretDirs...)
-	denyRead = dedupeSortedNonNil(denyRead)
-
-	// Explicitly verify macOS Keychain is never placed in denyRead.
-	filteredRead := make([]string, 0, len(denyRead))
-	for _, p := range denyRead {
-		if strings.Contains(p, "Keychains") {
-			continue
-		}
-		filteredRead = append(filteredRead, p)
-	}
+	filteredRead := assembleClaudeDenyRead(claudeDenyReadInputs{
+		HomeDir:         cfg.HomeDir,
+		HomePaths:       protectedHomePaths(cfg.HomeDir),
+		RepoSecretFiles: cfg.RepoSecretFiles,
+		RepoSecretDirs:  cfg.RepoSecretDirs,
+	})
 
 	gitDirs, gitFiles := protectedGitPaths(WorkspaceSpec{
 		WorktreeRoot:   cfg.WorktreeRoot,
@@ -178,6 +170,34 @@ func BuildClaudeSandboxSettings(ctx context.Context, cfg ClaudeSandboxConfig, m 
 		},
 	}
 	return json.Marshal(payload)
+}
+
+type claudeDenyReadInputs struct {
+	HomeDir         string
+	HomePaths       []string
+	RepoSecretFiles []string
+	RepoSecretDirs  []string
+}
+
+// assembleClaudeDenyRead filters exact macOS Keychain paths out of HomePaths
+// before merging untouched repository secret files and directories.
+func assembleClaudeDenyRead(in claudeDenyReadInputs) []string {
+	var keychainDir string
+	if strings.TrimSpace(in.HomeDir) != "" {
+		keychainDir = filepath.Clean(filepath.Join(in.HomeDir, "Library", "Keychains"))
+	}
+
+	denyRead := make([]string, 0, len(in.HomePaths)+len(in.RepoSecretFiles)+len(in.RepoSecretDirs))
+	for _, p := range in.HomePaths {
+		clean := filepath.Clean(p)
+		if keychainDir != "" && (clean == keychainDir || strings.HasPrefix(clean, keychainDir+string(filepath.Separator))) {
+			continue
+		}
+		denyRead = append(denyRead, p)
+	}
+	denyRead = append(denyRead, in.RepoSecretFiles...)
+	denyRead = append(denyRead, in.RepoSecretDirs...)
+	return dedupeSortedNonNil(denyRead)
 }
 
 func buildClaudePermissionDenyRules(

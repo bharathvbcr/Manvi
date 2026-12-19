@@ -695,3 +695,68 @@ func TestStreamGrammarRejectionPreservesTextFallbackWhenResolverRequiresIt(t *te
 		t.Fatalf("text-fallback retry unexpectedly sent response_format: %v", bodies[1])
 	}
 }
+
+func TestBuildRequestWithModeConstrainedWireLowering(t *testing.T) {
+	adapter := New(Options{
+		Name:                 "local",
+		BaseURL:              "http://127.0.0.1:8080/v1",
+		SendConstrainedTools: true,
+		TextToolFallback:     true,
+		Validate:             func(llm.Request) error { return nil },
+		Header:               func() (http.Header, error) { return http.Header{}, nil },
+	})
+
+	msgs := []llm.Message{
+		{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "read a.go"}}},
+		{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
+			llm.TextBlock{Text: "Checking."},
+			llm.ToolCallBlock{ID: "call_1", Name: "read_file", Arguments: json.RawMessage(`{"path":"a.go"}`)},
+		}},
+		{Role: llm.RoleUser, Content: []llm.ContentBlock{
+			llm.ToolResultBlock{ToolCallID: "call_1", Content: []llm.ContentBlock{llm.TextBlock{Text: "package main\n"}}},
+		}},
+		{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "Now summarize."}}},
+	}
+	req := llm.Request{
+		Model:    "local-model",
+		Messages: msgs,
+		Tools:    []llm.ToolSchema{{Name: "read_file", InputSchema: json.RawMessage(`{"type":"object"}`)}},
+		Grammar:  `root ::= "ok"`,
+	}
+
+	wire, err := adapter.buildRequestWithMode(req, ToolModeTextFallback)
+	if err != nil {
+		t.Fatalf("buildRequestWithMode with grammar failed: %v", err)
+	}
+	if wire.Grammar == "" {
+		t.Fatal("expected wire grammar to be populated")
+	}
+	if len(wire.Tools) != 0 {
+		t.Fatalf("wire Tools = %+v, want empty in ToolModeTextFallback", wire.Tools)
+	}
+	// Expect: system (tool prompt), user ("read a.go"), assistant (text + <tool_call>), coalesced user (<tool_response> + "Now summarize.").
+	if len(wire.Messages) != 4 {
+		t.Fatalf("len(wire.Messages) = %d, want 4: %+v", len(wire.Messages), wire.Messages)
+	}
+	if wire.Messages[2].Role != "assistant" || !strings.Contains(wire.Messages[2].Content, "<tool_call>") || len(wire.Messages[2].ToolCalls) != 0 {
+		t.Fatalf("wire.Messages[2] = %+v, want lowered assistant <tool_call> without native tool_calls", wire.Messages[2])
+	}
+	if wire.Messages[3].Role != "user" || !strings.Contains(wire.Messages[3].Content, "<tool_response>\npackage main\n</tool_response>\n\nNow summarize.") {
+		t.Fatalf("wire.Messages[3] = %+v, want coalesced user <tool_response> + follow-up text", wire.Messages[3])
+	}
+
+	// req.Messages must not be mutated.
+	if _, ok := req.Messages[1].Content[1].(llm.ToolCallBlock); !ok {
+		t.Fatalf("req.Messages[1].Content[1] mutated to %T, want llm.ToolCallBlock", req.Messages[1].Content[1])
+	}
+	if _, ok := req.Messages[2].Content[0].(llm.ToolResultBlock); !ok {
+		t.Fatalf("req.Messages[2].Content[0] mutated to %T, want llm.ToolResultBlock", req.Messages[2].Content[0])
+	}
+
+	// Without an active wire grammar, ToolModeTextFallback must keep rejecting unlowered blocks.
+	noGrammarReq := req
+	noGrammarReq.Grammar = ""
+	if _, err := adapter.buildRequestWithMode(noGrammarReq, ToolModeTextFallback); err == nil || !strings.Contains(err.Error(), "PrepareHistoryFor") {
+		t.Fatalf("buildRequestWithMode without grammar err = %v, want PrepareHistoryFor error", err)
+	}
+}

@@ -13,6 +13,8 @@ import (
 	"time"
 
 	mapclient "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/testplan"
+	dcredact "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
 	"github.com/bharathvbcr/Manvi/manvi/internal/execfile"
@@ -254,29 +256,44 @@ func defaultPRVerifyCmdRunnerForRoot(root string) PRVerifyCmdRunner {
 func prVerifyAllowlistedEnv() []string {
 	allowed := map[string]struct{}{
 		"PATH": {}, "HOME": {}, "TMPDIR": {}, "TEMP": {}, "TMP": {},
-		"LANG": {}, "LC_ALL": {}, "LC_CTYPE": {}, "TZ": {},
+		"LANG": {}, "LC_ALL": {}, "LC_CTYPE": {}, "TZ": {}, "NO_COLOR": {}, "CI": {},
 		"GOPATH": {}, "GOMODCACHE": {}, "GOCACHE": {}, "GOTOOLCHAIN": {}, "CGO_ENABLED": {},
 		"CARGO_HOME": {}, "RUSTUP_HOME": {}, "RUST_TEST_THREADS": {}, "TOKIO_WORKER_THREADS": {},
+		"NODE_PATH": {}, "NODE_OPTIONS": {}, "NPM_CONFIG_CACHE": {}, "NPM_CONFIG_OFFLINE": {},
+		"PYTHONDONTWRITEBYTECODE": {}, "PYTHONPATH": {}, "VIRTUAL_ENV": {}, "PYTHONNOUSERSITE": {}, "PYTHONUNBUFFERED": {},
+		"SWIFT_BUILD_PATH": {}, "SWIFTPM_CACHE_PATH": {}, "SWIFTPM_CONFIG_PATH": {},
 	}
 	base := childenv.Inherit()
-	env := make([]string, 0, len(allowed))
+	env := make([]string, 0, len(allowed)+1)
+	hasNoBytecode := false
 	for _, entry := range base {
-		k, _, ok := strings.Cut(entry, "=")
+		k, v, ok := strings.Cut(entry, "=")
 		if !ok {
 			continue
 		}
-		if _, keep := allowed[k]; keep {
-			env = append(env, entry)
+		if _, keep := allowed[k]; !keep {
+			continue
 		}
+		if k == "PYTHONDONTWRITEBYTECODE" {
+			if strings.TrimSpace(v) == "" {
+				continue
+			}
+			hasNoBytecode = true
+		}
+		env = append(env, entry)
+	}
+	if !hasNoBytecode {
+		env = append(env, "PYTHONDONTWRITEBYTECODE=1")
 	}
 	return env
 }
 
 // affectedTestPlan partitions DevMap-selected test paths by runner using
-// dctestselect-compatible selection semantics.
+// the shared DevCouncil dc/testplan planner.
 type affectedTestPlan struct {
 	GoModules    map[string][]string // moduleDir (rel to root) -> unique package dirs (e.g. "./pkg")
 	RustCrates   map[string][]string // workspaceDir (rel to root) -> unique crate names
+	Groups       []testplan.Group    // planned invocations across Go, Rust, TypeScript, Python, Swift
 	Unsupported  []string            // test paths with no supported runner
 	AllTestPaths []string
 }
@@ -308,156 +325,29 @@ func collectAffectedTestPaths(blast *mapclient.Blast, slicesIn []PRDevMapSlice) 
 }
 
 func planAffectedTests(root string, testPaths []string) affectedTestPlan {
+	shared := testplan.PlanTests(root, testPaths, testplan.Options{})
 	plan := affectedTestPlan{
 		GoModules:    make(map[string][]string),
 		RustCrates:   make(map[string][]string),
-		AllTestPaths: slices.Clone(testPaths),
+		Groups:       shared.Groups,
+		Unsupported:  shared.Unsupported,
+		AllTestPaths: shared.AllTestPaths,
 	}
-	for _, rel := range testPaths {
-		switch {
-		case strings.HasSuffix(rel, "_test.go"):
-			modDir, pkgRel, ok := findGoModuleForTest(root, rel)
-			if !ok {
-				plan.Unsupported = append(plan.Unsupported, rel)
-				continue
-			}
-			if !slices.Contains(plan.GoModules[modDir], pkgRel) {
-				plan.GoModules[modDir] = append(plan.GoModules[modDir], pkgRel)
-			}
-		case strings.HasSuffix(rel, ".rs"):
-			wsDir, crate, ok := findCargoCrateForTest(root, rel)
-			if !ok {
-				plan.Unsupported = append(plan.Unsupported, rel)
-				continue
-			}
-			if !slices.Contains(plan.RustCrates[wsDir], crate) {
-				plan.RustCrates[wsDir] = append(plan.RustCrates[wsDir], crate)
-			}
-		default:
-			plan.Unsupported = append(plan.Unsupported, rel)
+	for _, g := range shared.Groups {
+		switch g.Kind {
+		case testplan.LangGo:
+			plan.GoModules[g.WorkDir] = slices.Clone(g.Targets)
+		case testplan.LangRust:
+			plan.RustCrates[g.WorkDir] = slices.Clone(g.Targets)
 		}
 	}
-	for k := range plan.GoModules {
-		slices.Sort(plan.GoModules[k])
-	}
-	for k := range plan.RustCrates {
-		slices.Sort(plan.RustCrates[k])
-	}
-	slices.Sort(plan.Unsupported)
 	return plan
 }
 
-// findGoModuleForTest walks upward from rel within root to find the nearest go.mod.
-func findGoModuleForTest(root, rel string) (modDir string, pkgRel string, ok bool) {
-	dir := filepath.ToSlash(filepath.Dir(rel))
-	cur := dir
-	for {
-		candidate := filepath.Join(root, filepath.FromSlash(cur), "go.mod")
-		if _, err := os.Stat(candidate); err == nil {
-			relPkg, relErr := filepath.Rel(filepath.Join(root, filepath.FromSlash(cur)), filepath.Join(root, filepath.FromSlash(dir)))
-			if relErr != nil {
-				return "", "", false
-			}
-			relPkg = filepath.ToSlash(relPkg)
-			if relPkg == "." {
-				relPkg = "."
-			} else if !strings.HasPrefix(relPkg, "./") {
-				relPkg = "./" + relPkg
-			}
-			return cur, relPkg, true
-		}
-		if cur == "." || cur == "" {
-			break
-		}
-		parent := filepath.ToSlash(filepath.Dir(cur))
-		if parent == cur {
-			break
-		}
-		cur = parent
-	}
-	return "", "", false
-}
-
-// findCargoCrateForTest walks upward from rel within root to find Cargo.toml and
-// extracts the package name.
-func findCargoCrateForTest(root, rel string) (wsDir string, crateName string, ok bool) {
-	cur := filepath.ToSlash(filepath.Dir(rel))
-	for {
-		tomlPath := filepath.Join(root, filepath.FromSlash(cur), "Cargo.toml")
-		data, err := os.ReadFile(tomlPath) //nolint:gosec // bounded to repo root
-		if err == nil {
-			if name := parseCargoPackageName(string(data)); name != "" {
-				return cur, name, true
-			}
-		}
-		if cur == "." || cur == "" {
-			break
-		}
-		parent := filepath.ToSlash(filepath.Dir(cur))
-		if parent == cur {
-			break
-		}
-		cur = parent
-	}
-	return "", "", false
-}
-
 // parseCargoPackageName extracts [package].name from a Cargo.toml file,
-// stripping inline TOML comments outside quotes.
+// delegating to the shared DevCouncil dc/testplan implementation.
 func parseCargoPackageName(tomlText string) string {
-	inPkg := false
-	for _, rawLine := range strings.Split(tomlText, "\n") {
-		line := strings.TrimSpace(stripTOMLComment(rawLine))
-		if line == "" {
-			continue
-		}
-		if strings.HasPrefix(line, "[") {
-			inPkg = line == "[package]"
-			continue
-		}
-		if !inPkg {
-			continue
-		}
-		k, v, ok := strings.Cut(line, "=")
-		if !ok {
-			continue
-		}
-		if strings.TrimSpace(k) == "name" {
-			v = strings.TrimSpace(v)
-			if len(v) >= 2 && ((v[0] == '"' && v[len(v)-1] == '"') || (v[0] == '\'' && v[len(v)-1] == '\'')) {
-				return v[1 : len(v)-1]
-			}
-			return ""
-		}
-	}
-	return ""
-}
-
-func stripTOMLComment(line string) string {
-	var quote byte
-	escaped := false
-	for i := 0; i < len(line); i++ {
-		c := line[i]
-		if quote != 0 {
-			if quote == '"' && c == '\\' && !escaped {
-				escaped = true
-				continue
-			}
-			if c == quote && !escaped {
-				quote = 0
-			}
-			escaped = false
-			continue
-		}
-		if c == '"' || c == '\'' {
-			quote = c
-			continue
-		}
-		if c == '#' {
-			return line[:i]
-		}
-	}
-	return line
+	return testplan.ParseCargoPackageName(tomlText)
 }
 
 // runPRVerificationChecks executes opt-in DevMap-selected affected tests and
@@ -594,16 +484,10 @@ func runAffectedTestsInDir(ctx context.Context, root string, testPaths []string,
 	plan := planAffectedTests(root, testPaths)
 	runsExecuted := 0
 
-	goModDirs := make([]string, 0, len(plan.GoModules))
-	for d := range plan.GoModules {
-		goModDirs = append(goModDirs, d)
-	}
-	slices.Sort(goModDirs)
-	for _, modDir := range goModDirs {
-		pkgs := plan.GoModules[modDir]
-		name := "affected_tests:go"
-		if modDir != "." && modDir != "" {
-			name += ":" + modDir
+	for _, g := range plan.Groups {
+		name := "affected_tests:" + g.Kind
+		if g.WorkDir != "." && g.WorkDir != "" {
+			name += ":" + g.WorkDir
 		}
 		if runsExecuted >= maxPRAffectedTestRuns {
 			checks = append(checks, PRVerificationCheck{
@@ -611,46 +495,14 @@ func runAffectedTestsInDir(ctx context.Context, root string, testPaths []string,
 				Kind:    PRCheckKindAffectedTests,
 				Status:  PRCheckNotRun,
 				Reason:  fmt.Sprintf("affected test invocation cap (%d) reached", maxPRAffectedTestRuns),
-				Targets: pkgs,
+				Targets: g.Targets,
 			})
 			continue
 		}
 		runsExecuted++
-		workDir := filepath.Join(root, filepath.FromSlash(modDir))
-		argv := append([]string{"go", "test", "-count=1"}, pkgs...)
-		res := runner(ctx, workDir, argv, defaultPRVerifyCheckTimeout)
-		checks = append(checks, verifyCmdResultToCheck(name, PRCheckKindAffectedTests, pkgs, res))
-	}
-
-	rustDirs := make([]string, 0, len(plan.RustCrates))
-	for d := range plan.RustCrates {
-		rustDirs = append(rustDirs, d)
-	}
-	slices.Sort(rustDirs)
-	for _, wsDir := range rustDirs {
-		crates := plan.RustCrates[wsDir]
-		name := "affected_tests:rust"
-		if wsDir != "." && wsDir != "" {
-			name += ":" + wsDir
-		}
-		if runsExecuted >= maxPRAffectedTestRuns {
-			checks = append(checks, PRVerificationCheck{
-				Name:    name,
-				Kind:    PRCheckKindAffectedTests,
-				Status:  PRCheckNotRun,
-				Reason:  fmt.Sprintf("affected test invocation cap (%d) reached", maxPRAffectedTestRuns),
-				Targets: crates,
-			})
-			continue
-		}
-		runsExecuted++
-		workDir := filepath.Join(root, filepath.FromSlash(wsDir))
-		argv := []string{"cargo", "test", "--locked"}
-		for _, c := range crates {
-			argv = append(argv, "-p", c)
-		}
-		res := runner(ctx, workDir, argv, defaultPRVerifyCheckTimeout)
-		checks = append(checks, verifyCmdResultToCheck(name, PRCheckKindAffectedTests, crates, res))
+		workDir := filepath.Join(root, filepath.FromSlash(g.WorkDir))
+		res := runner(ctx, workDir, g.Argv, defaultPRVerifyCheckTimeout)
+		checks = append(checks, verifyCmdResultToCheck(name, PRCheckKindAffectedTests, g.Targets, res))
 	}
 
 	if len(plan.Unsupported) > 0 {
@@ -725,6 +577,15 @@ func verifyCmdResultToCheck(name, kind string, targets []string, res PRVerifyCmd
 		chk.Reason = fmt.Sprintf("exited with status %d", res.ExitCode)
 	}
 	return chk
+}
+
+// scrubPRVerification scrubs verification check outputs (including
+// OutputExcerpt) fail-closed through the shared dc/redact structured scrubber.
+func scrubPRVerification(ctx context.Context, v *PRReviewVerification, scrubber *dcredact.Scrubber) error {
+	if v == nil || len(v.Checks) == 0 {
+		return nil
+	}
+	return scrubber.ScrubStructured(ctx, v, dcredact.StructuredOptions{})
 }
 
 // writePRVerificationSection renders coverage, affected tests, and required

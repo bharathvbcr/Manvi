@@ -34,10 +34,10 @@ type PairedHarnessDelta struct {
 	Reference         string       `json:"reference"`
 	NRepeats          int          `json:"n_repeats"`
 	PassRateDelta     BootstrapCI  `json:"pass_rate_delta"`
-	PromptTokensDelta *BootstrapCI `json:"prompt_tokens_delta,omitempty"`
-	OutputTokensDelta *BootstrapCI `json:"output_tokens_delta,omitempty"`
-	WallSDelta        *BootstrapCI `json:"wall_s_delta,omitempty"`
-	ToolErrorsDelta   *BootstrapCI `json:"tool_errors_delta,omitempty"`
+	PromptTokensDelta *BootstrapCI `json:"prompt_tokens_delta"`
+	OutputTokensDelta *BootstrapCI `json:"output_tokens_delta"`
+	WallSDelta        *BootstrapCI `json:"wall_s_delta"`
+	ToolErrorsDelta   *BootstrapCI `json:"tool_errors_delta"`
 	Verdict           string       `json:"verdict"`
 }
 
