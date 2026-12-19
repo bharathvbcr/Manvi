@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "Mac host build-slot leases acquired by `acquireMacLease` now request a bounded 60-second active-lease TTL (`ttl_sec`), renew periodically via `op: \"renew\"` heartbeats every 20 seconds while the command runs, and stop renewing before calling `release` on exit. Older `forge-sched` brokers that reject `ttl_sec` with code `2` fall back cleanly to legacy acquire without heartbeats."
+}

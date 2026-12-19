@@ -8,6 +8,7 @@ import (
 
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/session"
+	"github.com/bharathvbcr/Manvi/manvi/session/sessiontest"
 )
 
 // Adversarial review of fix-b at the wire. Every test drives the real loop and
@@ -247,7 +248,7 @@ func TestAdvFixBNoticeAtTheEndOfHistoryAtResume(t *testing.T) {
 	if _, err := c.log.Append(session.WireNotice, session.NoticeData{Text: "dangling notice", Prompt: "prompt two"}); err != nil {
 		t.Fatal(err)
 	}
-	store := session.NewStore(t.TempDir())
+	store := sessiontest.NewStore(t, t.TempDir())
 	id, err := session.NewID()
 	if err != nil {
 		t.Fatal(err)
@@ -391,7 +392,7 @@ func TestAdvFixBOldCarriedFrameCausesNoNoticeStorm(t *testing.T) {
 			if err := c.reg.Register(echo); err != nil {
 				t.Fatal(err)
 			}
-			store := session.NewStore(t.TempDir())
+			store := sessiontest.NewStore(t, t.TempDir())
 			id, err := session.NewID()
 			if err != nil {
 				t.Fatal(err)

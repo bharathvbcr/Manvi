@@ -417,6 +417,13 @@ func repeatKey(name string, args []byte) string {
 	return name + ":" + string(args)
 }
 
+func (r *repeatTracker) count(name string, args []byte) int {
+	if r == nil {
+		return 0
+	}
+	return r.counts[repeatKey(name, args)]
+}
+
 func (r *repeatTracker) seen(name string, args []byte) int {
 	if r == nil {
 		return 1
@@ -3458,7 +3465,12 @@ func (l *Loop) streamResponse(ctx context.Context, request llm.Request) (resp ll
 		Model:               reqModel,
 		TextOnlyToolHistory: false,
 	}
-	if llm.RequiresTextOnlyToolHistory(ctx, l.cfg.Provider, reqModel) {
+	reqForMode := request
+	reqForMode.Model = reqModel
+	if llm.RequiresTextOnlyToolHistoryForRequest(ctx, l.cfg.Provider, reqForMode) {
+		if l.wireTokenCache.imageOwner == nil {
+			l.wireTokenCache.imageOwner = &l.tokenCache
+		}
 		l.lastEstimate = l.wireTokenCache.CountRequestTokensFor(request.System, request.Tools, request.Messages, target)
 	} else {
 		l.lastEstimate = l.tokenCache.CountRequestTokensFor(request.System, request.Tools, request.Messages, target)

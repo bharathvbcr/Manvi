@@ -22,6 +22,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/internal/filelock"
 	"github.com/bharathvbcr/Manvi/manvi/internal/syncdir"
 	"github.com/bharathvbcr/Manvi/manvi/internal/treefile"
+	"github.com/bharathvbcr/Manvi/manvi/internal/winpath"
 )
 
 // Metadata defines structured artifact properties.
@@ -182,6 +183,12 @@ func (s *Store) sanitizeName(name string) (string, error) {
 	if name == "" {
 		return "", errors.New("artifacts: name cannot be empty")
 	}
+	if winpath.IsDriveRelative(name) {
+		return "", fmt.Errorf("artifacts: invalid artifact path %q", name)
+	}
+	if _, _, hasDrive := winpath.SplitDrivePrefix(name); hasDrive {
+		return "", fmt.Errorf("artifacts: invalid artifact path %q", name)
+	}
 	clean := filepath.Clean(name)
 	// A name is relative to the store on every platform. filepath.IsAbs is not
 	// enough on Windows, where a leading slash or backslash is rooted without
@@ -199,9 +206,15 @@ func (s *Store) sanitizeName(name string) (string, error) {
 	// case-blind and covers every path component: on a case-insensitive
 	// filesystem (APFS and NTFS by default) "x.META.JSON" is the sidecar of "x",
 	// and a directory called "x.meta.json" occupies the sidecar's name.
-	for _, part := range strings.Split(filepath.ToSlash(clean), "/") {
+	// Windows path-aliasing forms (trailing dots/spaces, colons/NTFS alternate
+	// data streams, and reserved DOS device names) are also refused on every
+	// platform.
+	for _, part := range strings.Split(strings.ReplaceAll(filepath.ToSlash(clean), `\`, "/"), "/") {
 		if isSidecarName(part) {
 			return "", fmt.Errorf("artifacts: invalid artifact name %q: names ending in %s are reserved for metadata", name, metaSuffix)
+		}
+		if err := winpath.ValidateComponent(part); err != nil {
+			return "", fmt.Errorf("artifacts: invalid artifact name %q: %w", name, err)
 		}
 		if isStoreTemp(part) {
 			return "", fmt.Errorf("artifacts: invalid artifact name %q: that shape is reserved for the store's temporary files", name)
@@ -222,7 +235,8 @@ const metaSuffix = ".meta.json"
 // "x.meta.j\u017fon" is the sidecar of x there, and ToLower, which leaves it
 // alone, let it through as a name of its own.
 func isSidecarName(component string) bool {
-	runes := []rune(component)
+	normalized := winpath.StripADSAndTrailing(component)
+	runes := []rune(normalized)
 	n := utf8.RuneCountInString(metaSuffix)
 	return len(runes) >= n && strings.EqualFold(string(runes[len(runes)-n:]), metaSuffix)
 }

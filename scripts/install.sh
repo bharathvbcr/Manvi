@@ -136,8 +136,9 @@ print_pinned_recovery_commands() {
   pprc_rev="$2"
   pprc_root="$3"
   if [ -n "$pprc_tag" ]; then
-    echo "Install prebuilt devmap for ${pprc_tag} (no Rust toolchain required):" >&2
-    echo "  curl --proto '=https' --tlsv1.2 -LsSf https://github.com/bharathvbcr/DevCouncil/releases/download/${pprc_tag}/devmap-cli-installer.sh | sh" >&2
+    # BEGIN GENERATED: manvi-install-recovery-prebuilt
+    echo "Note: published DevCouncil v0.2.3 omits devmap-cli-installer.sh (prebuilt installers ship with v0.2.5); use Cargo below for ${pprc_tag}:" >&2
+    # END GENERATED: manvi-install-recovery-prebuilt
     echo "Or install all five DevCouncil analysis components with Cargo (pinned to ${pprc_tag}):" >&2
     echo "  cargo install --git https://github.com/bharathvbcr/DevCouncil.git --tag ${pprc_tag} --locked --force --root \"$pprc_root\" devmap-cli" >&2
     echo "  cargo install --git https://github.com/bharathvbcr/DevCouncil.git --tag ${pprc_tag} --locked --force --root \"$pprc_root\" --bin dcstore dc-store" >&2

@@ -537,6 +537,19 @@ with tempfile.TemporaryDirectory() as root:
           "NaN" not in open(out).read() and "Infinity" not in open(out).read())
     doc = json.load(open(out))
 
+    # A Windows console's code page (cp1252) has no "Δ": every report with a
+    # delta section died there with UnicodeEncodeError before it wrote its
+    # --json-out. Forcing that encoding reproduces it on any OS.
+    out_cp = os.path.join(root, "r-cp1252.json")
+    r = subprocess.run([sys.executable, os.path.join(HERE, "compare.py"),
+                        "--tag", "hard", "--json-out", out_cp, "--coverage-trials", "200"],
+                       capture_output=True, cwd=HERE,
+                       env=dict(os.environ, MH_RESULTS=root, PYTHONIOENCODING="cp1252"))
+    check("a cp1252 console still gets the whole report",
+          r.returncode == 0 and "Δ".encode("utf-8") in r.stdout,
+          r.stderr[-400:].decode("utf-8", "replace"))
+    check("a cp1252 console still gets the json report", os.path.exists(out_cp))
+
     # B4/B5: the numbers that say how to read the intervals.
     check("report carries a coverage block", "coverage" in doc)
     check("coverage states nominal and measured",
@@ -1125,7 +1138,8 @@ with tempfile.TemporaryDirectory() as root:
             passed=lambda t, r: t in ("alpha", "beta")),
     ])
     r_edge = run_compare(root, "--tag", "edge", "--baseline", base_json,
-                         "--max-drop", "0.25", "--fail-on-regression",
+                         "--max-drop", "0.25", "--allow-partial-cells",
+                         "--fail-on-regression",
                          "--no-coverage-audit")
     check("exact boundary drop (drop == max_drop) exits 0",
           r_edge.returncode == 0,
@@ -1141,7 +1155,8 @@ with tempfile.TemporaryDirectory() as root:
             passed=lambda t, r: t in ("alpha", "beta")),
     ])
     r_noisy = run_compare(root, "--tag", "noisy", "--baseline", base_json,
-                          "--max-drop", "0.0", "--fail-on-regression",
+                          "--max-drop", "0.0", "--allow-partial-cells",
+                          "--fail-on-regression",
                           "--no-coverage-audit")
     check("overlapping 95% CI is not flagged as confirmed regression",
           r_noisy.returncode == 0,
@@ -1193,7 +1208,8 @@ with tempfile.TemporaryDirectory() as root:
     check("protocol_drift recorded in failure_reasons",
           "protocol_drift" in (dg.get("failure_reasons") or []), str(dg))
     r_drift_ok = run_compare(root, "--tag", "drift", "--baseline", base_json,
-                             "--max-drop", "0.05", "--fail-on-regression",
+                             "--max-drop", "0.05", "--allow-partial-cells",
+                             "--fail-on-regression",
                              "--allow-drift", "--no-coverage-audit")
     check("--allow-drift waives protocol drift in regression gate",
           r_drift_ok.returncode == 0,
@@ -1555,12 +1571,12 @@ with open(_schema_path, encoding="utf-8") as _fh:
     _schema_doc = json.load(_fh)
 check("there is one protocol schema file: bench/ carries no copy of it",
       not os.path.exists(os.path.join(HERE, "protocol_schema.json")))
-check("PROTOCOL_KEYS loaded from protocol_schema.json has 26 keys",
-      len(PROTOCOL_KEYS) == 26 and tuple(_schema_doc["protocol_keys"]) == PROTOCOL_KEYS)
+check("PROTOCOL_KEYS loaded from protocol_schema.json has 28 keys",
+      len(PROTOCOL_KEYS) == 28 and tuple(_schema_doc["protocol_keys"]) == PROTOCOL_KEYS)
 check("PROVENANCE_KEYS loaded from protocol_schema.json",
       tuple(_schema_doc["provenance_keys"]) == PROVENANCE_KEYS)
-check("PROTOCOL_SCHEMA_VERSION matches protocol_schema.json",
-      PROTOCOL_SCHEMA_VERSION == _schema_doc["protocol_schema_version"] and PROTOCOL_SCHEMA_VERSION >= 1)
+check("PROTOCOL_SCHEMA_VERSION matches protocol_schema.json (v4)",
+      PROTOCOL_SCHEMA_VERSION == _schema_doc["protocol_schema_version"] and PROTOCOL_SCHEMA_VERSION == 4)
 
 _FULL_VER = {k: None for k in PROTOCOL_KEYS}
 _FULL_VER.update(PROTO)
@@ -1805,6 +1821,31 @@ with tempfile.TemporaryDirectory() as root:
           and "MISSING BASELINE DECODING TELEMETRY" in r_cli_miss.stdout,
           f"rc={r_cli_miss.returncode} out={r_cli_miss.stdout[-300:]}")
 
+    # Episode rows with explicit tool_call_telemetry: null (e.g. crashed manvi-cli
+    # subprocess) must propagate null to cell summary and fail closed even when
+    # tool_calls > 0.
+    s_null_tc = src("m__full__decnull", [0, 1], TASKS, passed=lambda t, r: True)
+    for row in s_null_tc["rows"]:
+        row["tool_calls"] = 3
+        row["tool_call_telemetry"] = None
+    write_tree(root, [s_null_tc])
+    null_tc_json = os.path.join(root, "dec-null.json")
+    r_null_tc = run_compare(
+        root, "--tag", "decnull", "--baseline", cur_json,
+        "--max-drop", "0.0",
+        "--max-malformed-rate-increase", "0.0",
+        "--fail-on-regression", "--no-coverage-audit",
+        "--json-out", null_tc_json,
+    )
+    null_tc_doc = json.load(open(null_tc_json)) if os.path.exists(null_tc_json) else {}
+    null_cell = null_tc_doc.get("cells", {}).get(f"{MODEL}|full", {})
+    check("explicit null tool_call_telemetry on episode rows propagates null and fails closed",
+          r_null_tc.returncode == 1
+          and null_cell.get("tool_call_telemetry") is None
+          and null_cell.get("malformed_rate_per_call") is None
+          and "unmeasurable_decoding_telemetry" in null_tc_doc.get("regression_gate", {}).get("failure_reasons", []),
+          f"rc={r_null_tc.returncode} cell={null_cell} gate={null_tc_doc.get('regression_gate')}")
+
 # ------------------------- max_starved_fraction & external null-telemetry timeouts
 print("regression gate max_starved_fraction and external null-telemetry timeouts")
 with tempfile.TemporaryDirectory(prefix="mh-pool-starved-gate-") as root:
@@ -1950,10 +1991,19 @@ check("single-cell subset against paper/stats-ext-cerebras.json passes with allo
       and paper_partial_ok["partial_cells_allowed"] is True,
       str(paper_partial_ok))
 
+from mh.pool import (BOOL_PROTOCOL_KEYS, build_protocol_stamp,  # noqa: E402
+                     task_set_digest, validate_protocol_stamp)
+
+replay_proto = replay_base_doc["provenance"]["replay-ci-model|manvi"]["protocol"]
+_replay_tasks = ["binsearch", "classfix", "globmatch", "intervals", "json_patch", "parser", "ttlcache"]
+check("bench/ci/replay-baseline.json stamps v4 protocol_schema_version, task_set_digest, and repeat_count",
+      replay_proto.get("protocol_schema_version") == 4
+      and replay_proto.get("repeat_count") == 2
+      and replay_proto.get("task_set_digest") == task_set_digest(_replay_tasks),
+      str({k: replay_proto.get(k) for k in ("protocol_schema_version", "repeat_count", "task_set_digest")}))
+
 # ------------------------- shared protocol builder & validator
 print("shared protocol builder & validator (build_protocol_stamp / validate_protocol_stamp)")
-from mh.pool import (BOOL_PROTOCOL_KEYS, build_protocol_stamp,  # noqa: E402
-                     validate_protocol_stamp)
 
 _built_default = build_protocol_stamp(env_api_provider="anthropic")
 check("build_protocol_stamp initializes all PROTOCOL_KEYS and protocol_schema_version",
@@ -2004,6 +2054,213 @@ check("build_protocol_stamp rejects self-drifting non-Ollama stamp with null loc
 
 check("validate_protocol_stamp allows legacy unversioned stamp when require_versioned=False",
       validate_protocol_stamp(dict(PROTO), require_versioned=False) == PROTO)
+
+# ------------------------- protocol v4 & regression gate completeness guards
+print("protocol v4 task_set_digest/repeat_count & regression gate completeness guards")
+check("task_set_digest is canonical across order, duplicates, and whitespace",
+      task_set_digest(["beta", "alpha", "beta", "  "]) == task_set_digest(["alpha", "beta"])
+      and task_set_digest([]) is None
+      and task_set_digest(["alpha"]) != task_set_digest(["alpha", "beta"]))
+
+for _bad_digest in ("", "   ", 123):
+    _rej = False
+    try:
+        build_protocol_stamp(env_api_provider="anthropic", task_set_digest=_bad_digest)
+    except ValueError:
+        _rej = True
+    check(f"build_protocol_stamp rejects invalid task_set_digest={_bad_digest!r}", _rej)
+
+for _bad_rep in (0, -1, True, "2", 1.5):
+    _rej = False
+    try:
+        build_protocol_stamp(env_api_provider="anthropic", repeat_count=_bad_rep)
+    except ValueError:
+        _rej = True
+    check(f"build_protocol_stamp rejects invalid repeat_count={_bad_rep!r}", _rej)
+
+_v4_a = build_protocol_stamp(env_api_provider="anthropic", task_ids=TASKS, repeat_count=3)
+_v4_narrow = build_protocol_stamp(env_api_provider="anthropic", task_ids=TASKS[:2], repeat_count=3)
+_v4_shrunk = build_protocol_stamp(env_api_provider="anthropic", task_ids=TASKS, repeat_count=2)
+check("protocol_drift catches narrowed task_set_digest and shrunk repeat_count",
+      protocol_drift(_v4_a, _v4_narrow) == ["task_set_digest"]
+      and protocol_drift(_v4_a, _v4_shrunk) == ["repeat_count"])
+check("merge_conflicts refuses pooling sources with different repeat_count",
+      merge_conflicts([src("a", [0, 1, 2], TASKS, proto=_v4_a),
+                       src("b", [3, 4], TASKS, proto=_v4_shrunk)]) != [])
+
+with tempfile.TemporaryDirectory() as root:
+    # Build a v4 baseline with 2 cells, 4 tasks, 3 repeats.
+    v4_base_proto = build_protocol_stamp(
+        env_api_provider="anthropic", task_ids=TASKS, repeat_count=3,
+    )
+    write_tree(root, [
+        src("m__full__v4base", range(3), TASKS, proto=v4_base_proto,
+            passed=lambda t, r: t != "delta"),
+        src("m__baseline__v4base", range(3), TASKS, cfg="baseline",
+            flags={"envboot": False}, proto=v4_base_proto,
+            passed=lambda t, r: t in ("alpha", "beta")),
+    ])
+    v4_base_json = os.path.join(root, "v4-baseline.json")
+    r_v4b = run_compare(root, "--tag", "v4base", "--no-coverage-audit",
+                        "--json-out", v4_base_json)
+    check("v4 baseline report builds cleanly", r_v4b.returncode == 0,
+          r_v4b.stderr[-300:])
+
+    # Failure mode 1: dropped baseline cell fails closed without --allow-partial-cells.
+    write_tree(root, [
+        src("m__full__dropcell", range(3), TASKS, proto=v4_base_proto,
+            passed=lambda t, r: t != "delta"),
+    ])
+    dc_json = os.path.join(root, "dropcell.json")
+    r_dc = run_compare(root, "--tag", "dropcell", "--baseline", v4_base_json,
+                       "--fail-on-regression", "--no-coverage-audit",
+                       "--json-out", dc_json)
+    dc_gate = json.load(open(dc_json)).get("regression_gate") or {}
+    check("v4 dropped cell fails closed with missing_candidate_cells",
+          r_dc.returncode == 1
+          and "missing_candidate_cells" in (dc_gate.get("failure_reasons") or [])
+          and f"{MODEL}|baseline" in (dc_gate.get("missing_candidate_cells") or []),
+          str(dc_gate))
+
+    # Failure mode 2: dropped task triggers protocol_drift (task_set_digest) and exits 1.
+    v4_narrow_proto = build_protocol_stamp(
+        env_api_provider="anthropic", task_ids=TASKS[:3], repeat_count=3,
+    )
+    write_tree(root, [
+        src("m__full__droptask", range(3), TASKS[:3], proto=v4_narrow_proto,
+            passed=lambda t, r: True),
+        src("m__baseline__droptask", range(3), TASKS[:3], cfg="baseline",
+            flags={"envboot": False}, proto=v4_narrow_proto,
+            passed=lambda t, r: t in ("alpha", "beta")),
+    ])
+    dt_json = os.path.join(root, "droptask.json")
+    r_dt = run_compare(root, "--tag", "droptask", "--baseline", v4_base_json,
+                       "--fail-on-regression", "--no-coverage-audit",
+                       "--json-out", dt_json)
+    dt_gate = json.load(open(dt_json)).get("regression_gate") or {}
+    check("v4 dropped task fails closed with protocol_drift on task_set_digest",
+          r_dt.returncode == 1
+          and "protocol_drift" in (dt_gate.get("failure_reasons") or [])
+          and any("task_set_digest" in d["keys"]
+                  for d in dt_gate["protocol_drift"]["baseline"]),
+          str(dt_gate))
+
+    # Failure mode 3: shrunk repeat count (3 -> 2) triggers protocol_drift (repeat_count) and exits 1.
+    v4_rep2_proto = build_protocol_stamp(
+        env_api_provider="anthropic", task_ids=TASKS, repeat_count=2,
+    )
+    write_tree(root, [
+        src("m__full__shrunkrep", range(2), TASKS, proto=v4_rep2_proto,
+            passed=lambda t, r: t != "delta"),
+        src("m__baseline__shrunkrep", range(2), TASKS, cfg="baseline",
+            flags={"envboot": False}, proto=v4_rep2_proto,
+            passed=lambda t, r: t in ("alpha", "beta")),
+    ])
+    sr_json = os.path.join(root, "shrunkrep.json")
+    r_sr = run_compare(root, "--tag", "shrunkrep", "--baseline", v4_base_json,
+                       "--fail-on-regression", "--no-coverage-audit",
+                       "--json-out", sr_json)
+    sr_gate = json.load(open(sr_json)).get("regression_gate") or {}
+    check("v4 shrunk repeat count fails closed with protocol_drift on repeat_count",
+          r_sr.returncode == 1
+          and "protocol_drift" in (sr_gate.get("failure_reasons") or [])
+          and any("repeat_count" in d["keys"]
+                  for d in sr_gate["protocol_drift"]["baseline"]),
+          str(sr_gate))
+
+    # Failure mode 4: single-repeat (n_repeats == 1) fails closed with degenerate_interval
+    # even when baseline also has n_repeats == 1, while n_repeats == 2 zero-variance passes.
+    v4_rep1_proto = build_protocol_stamp(
+        env_api_provider="anthropic", task_ids=TASKS, repeat_count=1,
+    )
+    write_tree(root, [
+        src("m__full__rep1base", [0], TASKS, proto=v4_rep1_proto,
+            passed=lambda t, r: True),
+        src("m__full__rep1cand", [0], TASKS, proto=v4_rep1_proto,
+            passed=lambda t, r: True),
+    ])
+    rep1_base_json = os.path.join(root, "rep1-base.json")
+    run_compare(root, "--tag", "rep1base", "--no-coverage-audit",
+                "--json-out", rep1_base_json)
+    rep1_out_json = os.path.join(root, "rep1-out.json")
+    r_rep1 = run_compare(root, "--tag", "rep1cand", "--baseline", rep1_base_json,
+                         "--fail-on-regression", "--no-coverage-audit",
+                         "--json-out", rep1_out_json)
+    rep1_gate = json.load(open(rep1_out_json)).get("regression_gate") or {}
+    check("n_repeats == 1 fails closed with degenerate_interval",
+          r_rep1.returncode == 1
+          and "degenerate_interval" in (rep1_gate.get("failure_reasons") or [])
+          and any(
+              x.get("cell") == f"{MODEL}|full" and x.get("n_repeats") == 1
+              for x in (rep1_gate.get("degenerate_intervals") or [])
+          )
+          and rep1_gate["cells"][f"{MODEL}|full"]["status"] == "degenerate_interval",
+          str(rep1_gate))
+
+    # Multi-repeat zero-variance deterministic replay (n_repeats == 2, all 1.0) still passes!
+    write_tree(root, [
+        src("m__full__rep2base", [0, 1], TASKS, proto=v4_rep2_proto,
+            passed=lambda t, r: True),
+        src("m__full__rep2cand", [0, 1], TASKS, proto=v4_rep2_proto,
+            passed=lambda t, r: True),
+    ])
+    rep2_base_json = os.path.join(root, "rep2-base.json")
+    run_compare(root, "--tag", "rep2base", "--no-coverage-audit",
+                "--json-out", rep2_base_json)
+    r_rep2 = run_compare(root, "--tag", "rep2cand", "--baseline", rep2_base_json,
+                         "--fail-on-regression", "--no-coverage-audit")
+    check("n_repeats == 2 zero-variance deterministic replay still passes",
+          r_rep2.returncode == 0, f"rc={r_rep2.returncode} out={r_rep2.stdout[-300:]}")
+
+    # Compatibility fallback: archived v3 baseline lacking task_set_digest and repeat_count.
+    v3_base_doc = json.load(open(v4_base_json))
+    for prov in v3_base_doc["provenance"].values():
+        proto = prov["protocol"]
+        proto["protocol_schema_version"] = 3
+        proto.pop("task_set_digest", None)
+        proto.pop("repeat_count", None)
+    v3_base_json = os.path.join(root, "v3-baseline.json")
+    with open(v3_base_json, "w") as fh:
+        json.dump(v3_base_doc, fh)
+
+    # Matching v4 candidate passes cleanly against v3 baseline without --allow-drift.
+    write_tree(root, [
+        src("m__full__v4match", range(3), TASKS, proto=v4_base_proto,
+            passed=lambda t, r: t != "delta"),
+        src("m__baseline__v4match", range(3), TASKS, cfg="baseline",
+            flags={"envboot": False}, proto=v4_base_proto,
+            passed=lambda t, r: t in ("alpha", "beta")),
+    ])
+    r_v3_ok = run_compare(root, "--tag", "v4match", "--baseline", v3_base_json,
+                          "--fail-on-regression", "--no-coverage-audit")
+    check("v4 candidate matching v3 baseline per_task and n_repeats passes cleanly",
+          r_v3_ok.returncode == 0, f"rc={r_v3_ok.returncode} out={r_v3_ok.stdout[-300:]}")
+
+    # Narrowed v4 candidate against v3 baseline fails closed via per_task fallback.
+    dt_v3_json = os.path.join(root, "droptask-v3.json")
+    r_dt_v3 = run_compare(root, "--tag", "droptask", "--baseline", v3_base_json,
+                          "--fail-on-regression", "--no-coverage-audit",
+                          "--json-out", dt_v3_json)
+    dt_v3_gate = json.load(open(dt_v3_json)).get("regression_gate") or {}
+    check("v4 dropped task against v3 baseline fails closed with protocol_drift on task_set_digest",
+          r_dt_v3.returncode == 1
+          and "protocol_drift" in (dt_v3_gate.get("failure_reasons") or [])
+          and any("task_set_digest" in d["keys"]
+                  for d in dt_v3_gate["protocol_drift"]["baseline"]),
+          str(dt_v3_gate))
+
+    # Shrunk repeats against v3 baseline fails closed via n_repeats fallback.
+    sr_v3_json = os.path.join(root, "shrunkrep-v3.json")
+    r_sr_v3 = run_compare(root, "--tag", "shrunkrep", "--baseline", v3_base_json,
+                          "--fail-on-regression", "--no-coverage-audit",
+                          "--json-out", sr_v3_json)
+    sr_v3_gate = json.load(open(sr_v3_json)).get("regression_gate") or {}
+    check("v4 shrunk repeats against v3 baseline fails closed with protocol_drift on repeat_count",
+          r_sr_v3.returncode == 1
+          and "protocol_drift" in (sr_v3_gate.get("failure_reasons") or [])
+          and any("repeat_count" in d["keys"]
+                  for d in sr_v3_gate["protocol_drift"]["baseline"]),
+          str(sr_v3_gate))
 
 
 print()

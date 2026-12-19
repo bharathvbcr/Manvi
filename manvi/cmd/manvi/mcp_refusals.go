@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/internal/hygiene"
@@ -37,9 +38,26 @@ func mcpRefusalLines(skipped []mcp.SkippedManifest, limit int) (lines []string, 
 // reportedRefusals is the refusals this process has already told the operator
 // about, by file and reason.
 var (
-	reportedMu       sync.Mutex
-	reportedRefusals = map[string]bool{}
+	reportedMu               sync.Mutex
+	reportedRefusals         = map[string]bool{}
+	suppressMCPRefusalStderr atomic.Int32
 )
+
+// suppressMCPRefusalsOnStderr disables raw os.Stderr writes from bootHarnessCore
+// while alt-screen TUI sessions are active, returning a restore function.
+func suppressMCPRefusalsOnStderr() func() {
+	suppressMCPRefusalStderr.Add(1)
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			suppressMCPRefusalStderr.Add(-1)
+		})
+	}
+}
+
+func mcpRefusalStderrSuppressed() bool {
+	return suppressMCPRefusalStderr.Load() > 0
+}
 
 // unreported returns the entries not reported before, and marks every entry
 // reported: those the notice cuts off are counted in its '+N more' line once, not

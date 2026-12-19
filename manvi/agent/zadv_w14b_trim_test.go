@@ -9,6 +9,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/session"
+	"github.com/bharathvbcr/Manvi/manvi/session/sessiontest"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
@@ -26,7 +27,7 @@ func trimmedConvo(t *testing.T, turns int, script []string) (*convo, *session.St
 	if err := c.reg.Register(echoTool("echo", "echo", nil)); err != nil {
 		t.Fatal(err)
 	}
-	store := session.NewStore(t.TempDir())
+	store := sessiontest.NewStore(t, t.TempDir())
 	id, err := session.NewID()
 	if err != nil {
 		t.Fatal(err)
@@ -237,7 +238,7 @@ func TestAdvBFramelessTrimCostsTheReasoningProducedAfterResumeAtEachReload(t *te
 		mustLegacyAppend(t, legacy, session.TurnEnd, nil)
 		trimFiller(t, legacy)
 	}
-	store := session.NewStore(t.TempDir())
+	store := sessiontest.NewStore(t, t.TempDir())
 	id, err := session.NewID()
 	if err != nil {
 		t.Fatal(err)
@@ -307,7 +308,7 @@ func mustLegacyAppend(t *testing.T, l *session.Log, typ session.Type, payload an
 // has now.
 func TestAdvBSaveDuringAToolRoundDoesNotStripTheLiveRound(t *testing.T) {
 	c := newConvo(t, []string{thinkingToolStep(0), thinkingAnswer("ans-0")}, nil)
-	store := session.NewStore(t.TempDir())
+	store := sessiontest.NewStore(t, t.TempDir())
 	id, err := session.NewID()
 	if err != nil {
 		t.Fatal(err)

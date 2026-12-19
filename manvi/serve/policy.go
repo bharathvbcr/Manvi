@@ -22,6 +22,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/repomap"
+	"mvdan.cc/sh/v3/expand"
 	"mvdan.cc/sh/v3/syntax"
 )
 
@@ -246,10 +247,18 @@ type extractedShellAST struct {
 	parseErr error
 }
 
+// maxBraceExpandedTokensPerClause bounds the total number of tokens produced
+// by Bash brace expansion within a single shell CallExpr clause. Expansions
+// exceeding this cap stop immediately and fail closed as dynamic tokens.
+const maxBraceExpandedTokensPerClause = 64
+
 // extractShellCommands parses command in Bash-compatible mode and walks the
 // entire AST (subshells, brace groups, process/command substitutions,
 // pipelines, logical lists, conditionals, loops, function definitions,
 // assignments, and redirections) to collect every CallExpr invocation.
+// Unquoted Bash brace expressions are lazily expanded up to
+// maxBraceExpandedTokensPerClause tokens per clause; expansions that error or
+// exceed the cap fail closed as dynamic tokens.
 func extractShellCommands(command string) extractedShellAST {
 	parser := syntax.NewParser(syntax.Variant(syntax.LangBash))
 	file, err := parser.Parse(strings.NewReader(command), "")
@@ -262,10 +271,40 @@ func extractShellCommands(command string) extractedShellAST {
 		if !ok || len(call.Args) == 0 {
 			return true
 		}
-		tokens := make([]string, len(call.Args))
-		dynamic := make([]bool, len(call.Args))
-		for i, word := range call.Args {
-			tokens[i], dynamic[i] = wordToShellToken(word)
+		tokens := make([]string, 0, len(call.Args))
+		dynamic := make([]bool, 0, len(call.Args))
+		expandedTotal := 0
+		for _, word := range call.Args {
+			if !syntax.SplitBraces(word) {
+				tok, dyn := wordToShellToken(word)
+				tokens = append(tokens, tok)
+				dynamic = append(dynamic, dyn)
+				continue
+			}
+			var wordTokens []string
+			var wordDyn []bool
+			failClosed := false
+			for expanded, expErr := range expand.BracesSeq(nil, word) {
+				if expErr != nil {
+					failClosed = true
+					break
+				}
+				expandedTotal++
+				if expandedTotal > maxBraceExpandedTokensPerClause {
+					failClosed = true
+					break
+				}
+				tok, dyn := wordToShellToken(expanded)
+				wordTokens = append(wordTokens, tok)
+				wordDyn = append(wordDyn, dyn)
+			}
+			if failClosed || len(wordTokens) == 0 {
+				tokens = append(tokens, "")
+				dynamic = append(dynamic, true)
+				continue
+			}
+			tokens = append(tokens, wordTokens...)
+			dynamic = append(dynamic, wordDyn...)
 		}
 		out.commands = append(out.commands, extractedShellCommand{
 			tokens:  tokens,
@@ -278,12 +317,13 @@ func extractShellCommands(command string) extractedShellAST {
 
 // wordToShellToken converts a parsed shell Word into its statically resolved
 // argument string and reports whether any part of the word relies on dynamic
-// expansion (parameter expansion, command/process/arithmetic substitution, or
-// extended globbing) that cannot be resolved statically.
+// expansion (parameter expansion, command/process/arithmetic substitution,
+// brace expansion, or extended globbing) that cannot be resolved statically.
 func wordToShellToken(word *syntax.Word) (string, bool) {
 	if word == nil {
 		return "", false
 	}
+	syntax.SplitBraces(word)
 	var b strings.Builder
 	dynamic := false
 	for _, part := range word.Parts {
@@ -335,6 +375,9 @@ func appendWordPart(b *strings.Builder, part syntax.WordPart, inDoubleQuotes boo
 	case *syntax.ProcSubst:
 		b.WriteString(p.Op.String())
 		b.WriteString("...)")
+		return true
+	case *syntax.BraceExp:
+		b.WriteString("{...}")
 		return true
 	default:
 		b.WriteString("$")
@@ -1228,8 +1271,8 @@ var errCommandRootMissing = errors.New(
 // checkFile evaluates one write.
 func (s *Server) checkFile(raw json.RawMessage) (any, *Error) {
 	var p FileCheckParams
-	if err := json.Unmarshal(raw, &p); err != nil {
-		return nil, badRequest("policy.check.file params: %v", err)
+	if e := decodeParams(raw, OpPolicyCheckFile, &p); e != nil {
+		return nil, e
 	}
 	if p.Root == "" {
 		return nil, badRequest("policy.check.file requires a root; without one the outside-root rung cannot run")
@@ -1461,8 +1504,8 @@ func findCodeGraphArtifact(root string) (string, os.FileInfo) {
 // checkCommand evaluates one command.
 func (s *Server) checkCommand(raw json.RawMessage) (any, *Error) {
 	var p CommandCheckParams
-	if err := json.Unmarshal(raw, &p); err != nil {
-		return nil, badRequest("policy.check.command params: %v", err)
+	if e := decodeParams(raw, OpPolicyCheckCommand, &p); e != nil {
+		return nil, e
 	}
 
 	// Root is optional on the wire; empty keeps the fail-closed behaviour in
@@ -2114,14 +2157,17 @@ func validatePolicyBundleSpec(spec *PolicyBundleSpec) error {
 
 func parsePolicyBundleSpecJSON(raw string) (PolicyBundleSpec, error) {
 	var composite CompositePolicyBundlePayload
-	if err := json.Unmarshal([]byte(raw), &composite); err == nil && composite.ExecutionPolicy != nil {
+	if err := decodeWireParams(json.RawMessage(raw), &composite); err != nil {
+		return PolicyBundleSpec{}, fmt.Errorf("malformed policy bundle JSON: %w", err)
+	}
+	if composite.ExecutionPolicy != nil {
 		if err := validatePolicyBundleSpec(composite.ExecutionPolicy); err != nil {
 			return PolicyBundleSpec{}, err
 		}
 		return *composite.ExecutionPolicy, nil
 	}
 	var spec PolicyBundleSpec
-	if err := json.Unmarshal([]byte(raw), &spec); err != nil {
+	if err := decodeWireParams(json.RawMessage(raw), &spec); err != nil {
 		return PolicyBundleSpec{}, fmt.Errorf("malformed policy bundle JSON: %w", err)
 	}
 	if err := validatePolicyBundleSpec(&spec); err != nil {
@@ -2136,8 +2182,8 @@ func parsePolicyBundleSpecJSON(raw string) (PolicyBundleSpec, error) {
 // mutating any previously applied bundle.
 func (s *Server) verifyAndApplyBundle(raw json.RawMessage) (any, *Error) {
 	var p PolicyBundleVerifyAndApplyParams
-	if err := json.Unmarshal(raw, &p); err != nil {
-		return nil, badRequest("policy.bundle.verify_and_apply params: %v", err)
+	if e := decodeParams(raw, OpPolicyBundleVerifyAndApply, &p); e != nil {
+		return nil, e
 	}
 	spaceID := strings.TrimSpace(p.SpaceID)
 	if spaceID == "" || hasControlChar(spaceID) {
