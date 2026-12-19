@@ -187,6 +187,9 @@ func bootHarnessCore(reg *flags.Registry, root string) (*harnessCore, error) {
 				if err := reg.EnableOutputCap(); err != nil {
 					return nil, err
 				}
+				if _, err := reg.EnableClaimVerify(root); err != nil {
+					return nil, err
+				}
 				return nil, cx.Provide(svcTools, reg)
 			},
 		},
