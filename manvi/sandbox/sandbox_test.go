@@ -3057,3 +3057,53 @@ func seccompShimFilterPath(t *testing.T, argv []string) string {
 	t.Fatalf("argv carries no seccomp shim: %q", argv)
 	return ""
 }
+
+func TestPrepareWorkspaceSpec_ScansMonorepoGitRepoRoot(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+
+	base := t.TempDir()
+	realBase, err := filepath.EvalSymlinks(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repoRoot := filepath.Join(realBase, "repo")
+	pkgDir := filepath.Join(repoRoot, "packages", "app")
+	homeDir := filepath.Join(realBase, "home")
+	tmpDir := filepath.Join(realBase, "tmp")
+	for _, d := range []string{pkgDir, homeDir, tmpDir} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cmd := exec.Command("git", "init", "--template=")
+	cmd.Dir = repoRoot
+	if out, gErr := cmd.CombinedOutput(); gErr != nil {
+		t.Fatalf("git init failed: %v\n%s", gErr, out)
+	}
+
+	rootEnv := filepath.Join(repoRoot, ".env")
+	if err := os.WriteFile(rootEnv, []byte("MONOREPO_SECRET=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	prepared, err := PrepareWorkspaceSpec(context.Background(), WorkspaceSpec{
+		Provider:            "shell",
+		WorktreeRoot:        pkgDir,
+		HomeDir:             homeDir,
+		TmpDir:              tmpDir,
+		AutoDiscoverSecrets: true,
+		DenyNetwork:         true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("PrepareWorkspaceSpec: %v", err)
+	}
+	if prepared.GitRepoRoot != repoRoot {
+		t.Fatalf("GitRepoRoot = %q, want %q", prepared.GitRepoRoot, repoRoot)
+	}
+	if !slices.Contains(prepared.RepoSecretFiles, rootEnv) {
+		t.Fatalf("RepoSecretFiles = %v, want parent monorepo secret %q", prepared.RepoSecretFiles, rootEnv)
+	}
+}

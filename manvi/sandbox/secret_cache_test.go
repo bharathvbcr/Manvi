@@ -493,3 +493,58 @@ func TestSecretPathCacheConcurrentAndMatchers(t *testing.T) {
 		t.Fatalf("non-comparable matcher mismatch: got %v/%v want %v/%v", gotFiles, gotDirs, wantFiles, wantDirs)
 	}
 }
+
+func TestSecretPathCache_MatchesSymlinkedSecretDir(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation requires elevated privileges on windows")
+	}
+	root := t.TempDir()
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFiles(t, root, map[string]string{
+		"vault/key.pem": "PRIVATE-KEY\n",
+		"README.md":     "hello\n",
+	})
+	if err := os.Symlink("./vault", filepath.Join(root, "secrets")); err != nil {
+		t.Fatal(err)
+	}
+	// A symlink matching only subtreeProbe that points to a regular file must
+	// not be included, matching FindSecretPathsWithOptions.
+	if err := os.Symlink("./README.md", filepath.Join(root, "credentials")); err != nil {
+		t.Fatal(err)
+	}
+	// A dangling symlink matching subtreeProbe must be denied by name in files.
+	if err := os.Symlink("./nonexistent-vault", filepath.Join(root, "certs")); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	wantFiles, wantDirs, err := FindSecretPathsWithOptions(ctx, root, nil, SecretWalkOptions{})
+	if err != nil {
+		t.Fatalf("FindSecretPathsWithOptions: %v", err)
+	}
+	wantVaultDir := filepath.Join(realRoot, "vault")
+	if !slices.Contains(wantDirs, wantVaultDir) {
+		t.Fatalf("FindSecretPathsWithOptions dirs = %v, want %q", wantDirs, wantVaultDir)
+	}
+
+	cache := NewSecretPathCache()
+	cache.Now = func() time.Time { return time.Now().Add(time.Hour) }
+
+	// Initial scan (miss) and subsequent scan (hit) must both match stateless discovery.
+	for attempt := 1; attempt <= 2; attempt++ {
+		gotFiles, gotDirs, err := cache.FindSecretPaths(ctx, root, nil)
+		if err != nil {
+			t.Fatalf("attempt %d: SecretPathCache.FindSecretPaths: %v", attempt, err)
+		}
+		if !slices.Contains(gotDirs, wantVaultDir) {
+			t.Fatalf("attempt %d: SecretPathCache.FindSecretPaths dirs = %v, want %q", attempt, gotDirs, wantVaultDir)
+		}
+		if !slices.Equal(gotFiles, wantFiles) || !slices.Equal(gotDirs, wantDirs) {
+			t.Fatalf("attempt %d: cache parity mismatch:\ngot  files=%v dirs=%v\nwant files=%v dirs=%v",
+				attempt, gotFiles, gotDirs, wantFiles, wantDirs)
+		}
+	}
+}

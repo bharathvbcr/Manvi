@@ -115,19 +115,18 @@ func BuildClaudeSandboxSettings(ctx context.Context, cfg ClaudeSandboxConfig, m 
 	}
 
 	denyRead := make([]string, 0)
-	denyRead = append(denyRead, protectedHomePaths(cfg.HomeDir)...)
+	// Explicitly verify macOS Keychain (<HomeDir>/Library/Keychains) is never
+	// placed in denyRead from protectedHomePaths, without dropping repository
+	// secrets whose paths happen to contain "Keychains".
+	for _, p := range protectedHomePaths(cfg.HomeDir) {
+		if isHomeKeychainsPath(cfg.HomeDir, p) {
+			continue
+		}
+		denyRead = append(denyRead, p)
+	}
 	denyRead = append(denyRead, cfg.RepoSecretFiles...)
 	denyRead = append(denyRead, cfg.RepoSecretDirs...)
 	denyRead = dedupeSortedNonNil(denyRead)
-
-	// Explicitly verify macOS Keychain is never placed in denyRead.
-	filteredRead := make([]string, 0, len(denyRead))
-	for _, p := range denyRead {
-		if strings.Contains(p, "Keychains") {
-			continue
-		}
-		filteredRead = append(filteredRead, p)
-	}
 
 	gitDirs, gitFiles := protectedGitPaths(WorkspaceSpec{
 		WorktreeRoot:   cfg.WorktreeRoot,
@@ -156,7 +155,7 @@ func BuildClaudeSandboxSettings(ctx context.Context, cfg ClaudeSandboxConfig, m 
 	for _, f := range gitFiles {
 		knownGitFiles[f] = true
 	}
-	permDeny := buildClaudePermissionDenyRules(filteredRead, knownSecretFiles, denyWrite, knownGitFiles, domains)
+	permDeny := buildClaudePermissionDenyRules(denyRead, knownSecretFiles, denyWrite, knownGitFiles, domains)
 
 	payload := ClaudeSettings{
 		Sandbox: ClaudeSandboxBlock{
@@ -164,7 +163,7 @@ func BuildClaudeSandboxSettings(ctx context.Context, cfg ClaudeSandboxConfig, m 
 			FailIfUnavailable:        true,
 			AllowUnsandboxedCommands: false,
 			Filesystem: ClaudeFilesystemSandbox{
-				DenyRead:  filteredRead,
+				DenyRead:  denyRead,
 				DenyWrite: denyWrite,
 			},
 			Network: ClaudeNetworkSandbox{
@@ -177,6 +176,20 @@ func BuildClaudeSandboxSettings(ctx context.Context, cfg ClaudeSandboxConfig, m 
 		},
 	}
 	return json.Marshal(payload)
+}
+
+// isHomeKeychainsPath reports whether p is <homeDir>/Library/Keychains or a
+// subpath beneath it.
+func isHomeKeychainsPath(homeDir, p string) bool {
+	if strings.TrimSpace(homeDir) == "" {
+		return false
+	}
+	keychainsRoot := filepath.Clean(filepath.Join(homeDir, "Library", "Keychains"))
+	cleanPath := filepath.Clean(p)
+	if cleanPath == keychainsRoot {
+		return true
+	}
+	return strings.HasPrefix(cleanPath, keychainsRoot+string(filepath.Separator))
 }
 
 func buildClaudePermissionDenyRules(
