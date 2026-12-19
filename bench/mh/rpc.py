@@ -14,10 +14,10 @@ next turn (AUDIT C2).
 
 The split closes both by construction:
 
-  * The CHECKER (`python -I -B`, cwd = a fresh empty dir) runs the hidden test.
+  * The CHECKER (`python -I -S -B`, cwd = a fresh empty dir) runs the hidden test.
     It never executes candidate code. Its exit code is the verdict again, but now
     nothing the candidate controls runs in it.
-  * The WORKER (`python -I -B`, cwd = the sandbox) imports and runs the candidate.
+  * The WORKER (`python -I -S -B`, cwd = the sandbox) imports and runs the candidate.
     It never holds the hidden test's source and cannot write the sandbox, so it
     has nothing to exfiltrate and nowhere to put it.
 
@@ -2228,7 +2228,14 @@ def verify_python(hidden_src, sandbox, guard_roots, timeout, output_cap,
     # only (pass_fds), so the worker has no descriptor onto it.
     report_r, report_w = os.pipe()
     py = sys.executable or "python3"
-    base = [py, "-I", "-B", "-c", _BOOT]
+    # -S: no site processing. -I keeps the user site and the environment out but
+    # still runs site, and a distribution's .pth files (Debian/Ubuntu's
+    # distutils-precedence.pth, namespace-package .pth, a virtualenv's editable
+    # installs) import importlib and more before the first line of the harness. The
+    # worker's promise that the harness preloads none of the banned modules is
+    # about this process, so it is the process that must not run site. Neither
+    # child needs site-packages: the harness and the tasks are standard library.
+    base = [py, "-I", "-S", "-B", "-c", _BOOT]
     checker_inner = base + ["checker", str(a.fileno()), sandbox, str(timeout),
                             str(report_w)]
     worker_inner = base + ["worker", str(b.fileno()), sandbox, str(timeout)]
