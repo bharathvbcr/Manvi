@@ -7,6 +7,8 @@ import (
 	json "encoding/json/v2"
 	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,6 +23,8 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/internal/clidocs"
 	"github.com/bharathvbcr/Manvi/manvi/internal/devmapext"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/llm/adaptertest"
+	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
 	"github.com/bharathvbcr/Manvi/manvi/session/sessiontest"
 )
@@ -380,11 +384,29 @@ func (f *fakeRefreshableReviewDevmap) Status(_ context.Context) (*mapclient.Stat
 	return &mapclient.Status{DBPath: "/tmp/wt/.devmap/devmap.sqlite", GenerationID: 7}, nil
 }
 
-func (f *fakeRefreshableReviewDevmap) Advanced(_ context.Context, _ mapclient.AdvancedQuery) (mapclient.AdvancedResult, error) {
+func (f *fakeRefreshableReviewDevmap) Advanced(_ context.Context, q mapclient.AdvancedQuery) (mapclient.AdvancedResult, error) {
+	if q.Kind == mapclient.QuerySuspects {
+		return mapclient.AdvancedResult{
+			Data:  stdjson.RawMessage(`{"complete":true,"unavailable":[],"suspects":[]}`),
+			Index: &mapclient.Status{DBPath: "/tmp/wt/.devmap/devmap.sqlite", GenerationID: 7},
+		}, nil
+	}
 	return mapclient.AdvancedResult{}, errors.New("fake devmap: no advanced answer")
 }
 
 func (f *fakeRefreshableReviewDevmap) Extended(_ context.Context, q devmapext.Query) (mapclient.AdvancedResult, error) {
+	if q.Kind == devmapext.QueryClones {
+		return mapclient.AdvancedResult{
+			Data:  stdjson.RawMessage(`{"groups":{"items":[]}}`),
+			Index: &mapclient.Status{DBPath: "/tmp/wt/.devmap/devmap.sqlite", GenerationID: 7},
+		}, nil
+	}
+	if q.Kind == devmapext.QuerySuspects {
+		return mapclient.AdvancedResult{
+			Data:  stdjson.RawMessage(`{"complete":true,"unavailable":[],"suspects":[]}`),
+			Index: &mapclient.Status{DBPath: "/tmp/wt/.devmap/devmap.sqlite", GenerationID: 7},
+		}, nil
+	}
 	if q.Kind != devmapext.QueryBlast || len(f.blastSeq) == 0 {
 		return mapclient.AdvancedResult{}, errors.New("fake devmap: unsupported extended query")
 	}
@@ -527,6 +549,246 @@ func TestReviewCommandRefreshDevMapIndexFlag(t *testing.T) {
 					t.Fatalf("unexpected DevMap degradation in Verdict.DecidedBy after refresh: %v", res.Verdict.DecidedBy)
 				}
 			}
+		}
+	})
+}
+
+type fakeRefreshableDevmap struct {
+	blastSeq   []string
+	indexBySeq []*mapclient.Status
+	calls      int
+	buildCalls int
+}
+
+func (f *fakeRefreshableDevmap) Status(context.Context) (*mapclient.Status, error) {
+	if len(f.indexBySeq) == 0 {
+		return nil, nil
+	}
+	idx := min(f.calls, len(f.indexBySeq)-1)
+	return f.indexBySeq[idx], nil
+}
+
+func (f *fakeRefreshableDevmap) Advanced(_ context.Context, q mapclient.AdvancedQuery) (mapclient.AdvancedResult, error) {
+	if q.Kind == mapclient.QuerySuspects {
+		var st *mapclient.Status
+		if len(f.indexBySeq) > 0 {
+			st = f.indexBySeq[min(f.calls, len(f.indexBySeq)-1)]
+		}
+		return mapclient.AdvancedResult{
+			Data:  []byte(`{"complete":true,"unavailable":[],"suspects":[]}`),
+			Index: st,
+		}, nil
+	}
+	return mapclient.AdvancedResult{}, nil
+}
+
+func (f *fakeRefreshableDevmap) Extended(_ context.Context, q devmapext.Query) (mapclient.AdvancedResult, error) {
+	if q.Kind == devmapext.QueryClones {
+		var st *mapclient.Status
+		if len(f.indexBySeq) > 0 {
+			st = f.indexBySeq[min(f.calls, len(f.indexBySeq)-1)]
+		}
+		return mapclient.AdvancedResult{
+			Data:  []byte(`{"groups":{"items":[]}}`),
+			Index: st,
+		}, nil
+	}
+	if q.Kind == devmapext.QuerySuspects {
+		var st *mapclient.Status
+		if len(f.indexBySeq) > 0 {
+			st = f.indexBySeq[min(f.calls, len(f.indexBySeq)-1)]
+		}
+		return mapclient.AdvancedResult{
+			Data:  []byte(`{"complete":true,"unavailable":[],"suspects":[]}`),
+			Index: st,
+		}, nil
+	}
+	idx := f.calls
+	f.calls++
+	if idx >= len(f.blastSeq) {
+		idx = len(f.blastSeq) - 1
+	}
+	var st *mapclient.Status
+	if len(f.indexBySeq) > 0 {
+		st = f.indexBySeq[min(idx, len(f.indexBySeq)-1)]
+	}
+	return mapclient.AdvancedResult{Data: []byte(f.blastSeq[idx]), Index: st}, nil
+}
+
+func (f *fakeRefreshableDevmap) Seed(context.Context, mapclient.SeedOptions) (*mapclient.SeedReport, error) {
+	return &mapclient.SeedReport{Mode: "cow", Method: "reflink"}, nil
+}
+
+func (f *fakeRefreshableDevmap) BuildSeedFrom(context.Context, string, time.Duration) (*mapclient.BuildReport, error) {
+	return &mapclient.BuildReport{}, nil
+}
+
+func (f *fakeRefreshableDevmap) Build(context.Context, time.Duration) (*mapclient.BuildReport, error) {
+	f.buildCalls++
+	return &mapclient.BuildReport{}, nil
+}
+
+func makeCLIBlastJSON(t *testing.T, root, since, head string) string {
+	t.Helper()
+	doc := map[string]any{
+		"schema":     "devmap.blast/v1",
+		"repository": map[string]any{"root": root},
+		"change":     since + ".." + head,
+		"changed_files": []map[string]any{
+			{"path": "main.go", "status": map[string]any{"kind": "modified"}},
+		},
+		"depth":        3,
+		"complete":     true,
+		"seeds":        []map[string]any{{"file_path": "main.go", "qualified_name": "main.go::Foo", "distance": 0}},
+		"impacted":     []any{},
+		"tests":        []any{},
+		"unattributed": []any{},
+		"unavailable":  []any{},
+	}
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
+}
+
+func startFakeAnthropicReviewServer(t *testing.T) llm.Provider {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, ""+
+			"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-5-5\",\"content\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\n"+
+			"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n"+
+			"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"{\\\"summary\\\":\\\"Looks clean.\\\",\\\"findings\\\":[]}\"}}\n\n"+
+			"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n"+
+			"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":10}}\n\n"+
+			"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+	}))
+	t.Cleanup(srv.Close)
+	return anthropic.New(srv.URL, adaptertest.Secret("sk-FIXTURE-not-a-real-key"))
+}
+
+func writeFakePassingDCVerify(t *testing.T) string {
+	t.Helper()
+	bin := filepath.Join(t.TempDir(), "dcverify")
+	script := "#!/bin/sh\nprintf '%s\\n' '{\"ok\":true,\"schema_version\":2,\"files\":1,\"in_scope\":[\"main.go\"],\"orphans\":[],\"untouched_planned\":[],\"findings\":[],\"substance\":{\"judged\":false},\"stub_ast_parsed_files\":1,\"runner_hijack_checked\":true}'\n"
+	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil { //nolint:gosec // G306: test stub binary in t.TempDir
+		t.Fatal(err)
+	}
+	return bin
+}
+
+func TestReviewCommandRefreshDevMapIndex(t *testing.T) {
+	repoDir, base, head := initReviewTestRepo(t)
+	resolvedRoot, err := filepath.EvalSymlinks(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	staleBlast := makeCLIBlastJSON(t, resolvedRoot, base, base)
+	freshBlast := makeCLIBlastJSON(t, resolvedRoot, base, head)
+	verifyBin := writeFakePassingDCVerify(t)
+	t.Setenv("MANVI_VERIFY_BINARY", verifyBin)
+	provider := startFakeAnthropicReviewServer(t)
+
+	t.Run("help_documents_refresh_devmap_index", func(t *testing.T) {
+		var out, notes bytes.Buffer
+		if err := reviewCommandWithModule(context.Background(), &out, &notes, nil, []string{"--help"}, nil); err != nil {
+			t.Fatalf("review --help returned error: %v", err)
+		}
+		if !strings.Contains(out.String(), "--refresh-devmap-index") {
+			t.Fatalf("help output missing --refresh-devmap-index:\n%s", out.String())
+		}
+	})
+
+	t.Run("default_false_skips_stale_index_and_exits_11", func(t *testing.T) {
+		dm := &fakeRefreshableDevmap{
+			blastSeq: []string{staleBlast, freshBlast},
+			indexBySeq: []*mapclient.Status{
+				{DBPath: filepath.Join(resolvedRoot, ".devmap", "devmap.sqlite"), GenerationID: 6},
+				{DBPath: filepath.Join(resolvedRoot, ".devmap", "devmap.sqlite"), GenerationID: 7},
+			},
+		}
+		mod := &serve.PRReviewModule{
+			Deps: serve.PRReviewDeps{
+				NewProvider: func(context.Context) (llm.Provider, string, error) {
+					return provider, "claude-sonnet-5-5", nil
+				},
+				VerifierBinary:        verifyBin,
+				Devmap:                func(string) serve.DevmapClient { return dm },
+				AllowBuiltinRedaction: true,
+				NewSessionLog:         newSessionLog,
+				SessionStore:          sessiontest.NewStore(t, t.TempDir()),
+			},
+		}
+		var out, notes bytes.Buffer
+		err := reviewCommandWithModule(context.Background(), &out, &notes, nil, []string{
+			"--checkout", repoDir,
+			"--base", base,
+			"--head", head,
+			"--max-spend-usd", "5",
+			"--allow-egress", serve.PRReviewEndpointAnthropicAPI,
+			"--json",
+		}, mod)
+		if got := statusFor(err, &notes); got != 11 {
+			t.Fatalf("statusFor = %d (err=%v), want 11 on stale checkout without --refresh-devmap-index", got, err)
+		}
+		if dm.buildCalls != 0 {
+			t.Fatalf("buildCalls = %d, want 0 when --refresh-devmap-index is not set", dm.buildCalls)
+		}
+		var res serve.PRReviewResult
+		if decErr := json.Unmarshal(out.Bytes(), &res); decErr != nil {
+			t.Fatalf("decode JSON output: %v\nraw:\n%s", decErr, out.String())
+		}
+		if res.DevMapImpact == nil || res.DevMapImpact.Status != serve.PRDevMapImpactSkipped || res.DevMapImpact.Refreshed {
+			t.Fatalf("DevMapImpact = %+v, want skipped without refresh", res.DevMapImpact)
+		}
+	})
+
+	t.Run("flag_enabled_refreshes_stale_index_and_avoids_exit_11", func(t *testing.T) {
+		dm := &fakeRefreshableDevmap{
+			blastSeq: []string{staleBlast, freshBlast},
+			indexBySeq: []*mapclient.Status{
+				{DBPath: filepath.Join(resolvedRoot, ".devmap", "devmap.sqlite"), GenerationID: 6},
+				{DBPath: filepath.Join(resolvedRoot, ".devmap", "devmap.sqlite"), GenerationID: 7},
+			},
+		}
+		mod := &serve.PRReviewModule{
+			Deps: serve.PRReviewDeps{
+				NewProvider: func(context.Context) (llm.Provider, string, error) {
+					return provider, "claude-sonnet-5-5", nil
+				},
+				VerifierBinary:        verifyBin,
+				Devmap:                func(string) serve.DevmapClient { return dm },
+				AllowBuiltinRedaction: true,
+				NewSessionLog:         newSessionLog,
+				SessionStore:          sessiontest.NewStore(t, t.TempDir()),
+			},
+		}
+		var out, notes bytes.Buffer
+		err := reviewCommandWithModule(context.Background(), &out, &notes, nil, []string{
+			"--checkout", repoDir,
+			"--base", base,
+			"--head", head,
+			"--max-spend-usd", "5",
+			"--refresh-devmap-index",
+			"--allow-egress", serve.PRReviewEndpointAnthropicAPI,
+			"--json",
+		}, mod)
+		if got := statusFor(err, &notes); got != 0 {
+			t.Fatalf("statusFor = %d (err=%v), want 0 after --refresh-devmap-index refreshes stale checkout\nstdout:\n%s", got, err, out.String())
+		}
+		if dm.buildCalls != 1 {
+			t.Fatalf("buildCalls = %d, want 1 when --refresh-devmap-index is set", dm.buildCalls)
+		}
+		var res serve.PRReviewResult
+		if decErr := json.Unmarshal(out.Bytes(), &res); decErr != nil {
+			t.Fatalf("decode JSON output: %v\nraw:\n%s", decErr, out.String())
+		}
+		if res.DevMapImpact == nil || res.DevMapImpact.Status != serve.PRDevMapImpactUsed || !res.DevMapImpact.Refreshed {
+			t.Fatalf("DevMapImpact = %+v, want used with Refreshed=true", res.DevMapImpact)
+		}
+		if res.Verdict == nil || res.Verdict.Recommendation != serve.PRVerdictNoConcerns {
+			t.Fatalf("Verdict = %+v, want %s", res.Verdict, serve.PRVerdictNoConcerns)
 		}
 	})
 }
