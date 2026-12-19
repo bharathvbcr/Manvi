@@ -769,6 +769,574 @@ func (cs *CompiledSchema) Validate(v any) error {
 	}
 }
 
+// Normalize performs safe, schema-guided benign normalization on a decoded JSON
+// value before strict validation runs:
+//   - Strips null values on optional object properties whose schema does not
+//     allow null (never stripping required properties or nullable properties).
+//   - Coerces unambiguous stringified scalars when the target schema type
+//     matches: exact base-10 integer strings for "integer", finite JSON numeric
+//     strings for "number", and exact "true"/"false" for "boolean".
+//   - Skips coercion inside ambiguous combinators (oneOf, anyOf, not) unless
+//     the target type is unambiguous.
+//
+// Maps and slices are normalized in place when changes occur. Returns the
+// normalized value and whether any change was made.
+func (cs *CompiledSchema) Normalize(v any) (any, bool) {
+	if cs == nil || cs.root == nil {
+		return v, false
+	}
+	return cs.root.normalize(v)
+}
+
+// ParseExactInt64 parses an exact base-10 JSON integer string (no leading or
+// trailing whitespace, no leading '+', no leading zeros except "0"/"-0", no
+// fractional part or exponent) into an int64.
+func ParseExactInt64(s string) (int64, bool) {
+	if !isExactBase10IntString(s) {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return n, true
+}
+
+func (n *schemaNode) normalize(v any) (any, bool) {
+	if n == nil || n.boolSchema != nil {
+		return v, false
+	}
+	changed := false
+
+	switch tv := v.(type) {
+	case map[string]any:
+		if n.normalizeObject(tv) {
+			changed = true
+		}
+		return tv, changed
+	case []any:
+		if n.normalizeArray(tv) {
+			changed = true
+		}
+		return tv, changed
+	case string:
+		if coerced, ok := n.coerceString(tv); ok {
+			return coerced, true
+		}
+		return tv, false
+	default:
+		return v, false
+	}
+}
+
+func (n *schemaNode) normalizeObject(obj map[string]any) bool {
+	if n == nil || n.boolSchema != nil {
+		return false
+	}
+	changed := false
+	reqSet := n.collectRequiredKeys()
+
+	for _, k := range n.propKeys {
+		val, exists := obj[k]
+		if !exists {
+			continue
+		}
+		propNode := n.properties[k]
+		if val == nil {
+			if !reqSet[k] && !schemaAllowsNull(propNode) {
+				delete(obj, k)
+				changed = true
+			}
+			continue
+		}
+		if normVal, c := propNode.normalize(val); c {
+			obj[k] = normVal
+			changed = true
+		}
+	}
+
+	if len(n.patternProperties) > 0 || (n.hasAdditionalProps && n.additionalPropsNode != nil) {
+		objKeys := make([]string, 0, len(obj))
+		for k := range obj {
+			objKeys = append(objKeys, k)
+		}
+		sort.Strings(objKeys)
+		for _, k := range objKeys {
+			if _, declared := n.properties[k]; declared {
+				continue
+			}
+			val := obj[k]
+			var matchedPattern *schemaNode
+			patternMatches := 0
+			for _, pp := range n.patternProperties {
+				if pp.re.MatchString(k) {
+					matchedPattern = pp.schema
+					patternMatches++
+				}
+			}
+			if patternMatches == 1 {
+				if normVal, c := matchedPattern.normalize(val); c {
+					obj[k] = normVal
+					changed = true
+				}
+			} else if patternMatches == 0 && n.hasAdditionalProps && n.additionalPropsNode != nil {
+				if normVal, c := n.additionalPropsNode.normalize(val); c {
+					obj[k] = normVal
+					changed = true
+				}
+			}
+		}
+	}
+
+	if n.ref != nil {
+		if n.ref.normalizeObject(obj) {
+			changed = true
+		}
+	}
+	for _, sub := range n.allOf {
+		if sub.normalizeObject(obj) {
+			changed = true
+		}
+	}
+
+	return changed
+}
+
+func (n *schemaNode) normalizeArray(arr []any) bool {
+	if n == nil || n.boolSchema != nil {
+		return false
+	}
+	changed := false
+	for i, elem := range arr {
+		var sub *schemaNode
+		if i < len(n.prefixItems) {
+			sub = n.prefixItems[i]
+		} else if n.items != nil {
+			sub = n.items
+		}
+		if sub != nil {
+			if normVal, c := sub.normalize(elem); c {
+				arr[i] = normVal
+				changed = true
+			}
+		}
+	}
+	if n.ref != nil {
+		if n.ref.normalizeArray(arr) {
+			changed = true
+		}
+	}
+	for _, sub := range n.allOf {
+		if sub.normalizeArray(arr) {
+			changed = true
+		}
+	}
+	return changed
+}
+
+func (n *schemaNode) collectRequiredKeys() map[string]bool {
+	req := map[string]bool{}
+	var visit func(cur *schemaNode)
+	visit = func(cur *schemaNode) {
+		if cur == nil || cur.boolSchema != nil {
+			return
+		}
+		for _, r := range cur.required {
+			req[r] = true
+		}
+		if cur.ref != nil {
+			visit(cur.ref)
+		}
+		for _, sub := range cur.allOf {
+			visit(sub)
+		}
+		// Treat keys required by anyOf/oneOf/if branches as potentially required
+		// so optional-null stripping never alters combinator branch matching.
+		for _, sub := range cur.anyOf {
+			visit(sub)
+		}
+		for _, sub := range cur.oneOf {
+			visit(sub)
+		}
+		if cur.ifS != nil {
+			visit(cur.ifS)
+		}
+		if cur.thenS != nil {
+			visit(cur.thenS)
+		}
+		if cur.elseS != nil {
+			visit(cur.elseS)
+		}
+	}
+	visit(n)
+	return req
+}
+
+func schemaAllowsNull(n *schemaNode) bool {
+	if n == nil {
+		return true
+	}
+	if n.boolSchema != nil {
+		return *n.boolSchema
+	}
+	if n.not != nil || n.ifS != nil {
+		// Conservative: do not strip null when negation/conditional combinators apply.
+		return true
+	}
+	hasConstraint := false
+	if len(n.types) > 0 {
+		hasConstraint = true
+		for _, t := range n.types {
+			if t == "null" {
+				return true
+			}
+		}
+		return false
+	}
+	if n.hasConst {
+		hasConstraint = true
+		return n.constVal == nil
+	}
+	if n.hasEnum {
+		hasConstraint = true
+		for _, ev := range n.enumVals {
+			if ev == nil {
+				return true
+			}
+		}
+		return false
+	}
+	if n.ref != nil {
+		hasConstraint = true
+		if !schemaAllowsNull(n.ref) {
+			return false
+		}
+	}
+	if len(n.allOf) > 0 {
+		hasConstraint = true
+		for _, sub := range n.allOf {
+			if !schemaAllowsNull(sub) {
+				return false
+			}
+		}
+	}
+	if len(n.anyOf) > 0 {
+		hasConstraint = true
+		anyAllows := false
+		for _, sub := range n.anyOf {
+			if schemaAllowsNull(sub) {
+				anyAllows = true
+				break
+			}
+		}
+		if !anyAllows {
+			return false
+		}
+	}
+	if len(n.oneOf) > 0 {
+		hasConstraint = true
+		anyAllows := false
+		for _, sub := range n.oneOf {
+			if schemaAllowsNull(sub) {
+				anyAllows = true
+				break
+			}
+		}
+		if !anyAllows {
+			return false
+		}
+	}
+	if !hasConstraint {
+		return true
+	}
+	return true
+}
+
+func schemaAllowsString(n *schemaNode) bool {
+	if n == nil {
+		return true
+	}
+	if n.boolSchema != nil {
+		return *n.boolSchema
+	}
+	if len(n.types) > 0 {
+		for _, t := range n.types {
+			if t == "string" {
+				return true
+			}
+		}
+		return false
+	}
+	if n.hasConst {
+		_, ok := n.constVal.(string)
+		return ok
+	}
+	if n.hasEnum {
+		for _, ev := range n.enumVals {
+			if _, ok := ev.(string); ok {
+				return true
+			}
+		}
+		return false
+	}
+	if n.ref != nil && !schemaAllowsString(n.ref) {
+		return false
+	}
+	for _, sub := range n.allOf {
+		if !schemaAllowsString(sub) {
+			return false
+		}
+	}
+	if len(n.anyOf) > 0 {
+		for _, sub := range n.anyOf {
+			if schemaAllowsString(sub) {
+				return true
+			}
+		}
+		return false
+	}
+	if len(n.oneOf) > 0 {
+		for _, sub := range n.oneOf {
+			if schemaAllowsString(sub) {
+				return true
+			}
+		}
+		return false
+	}
+	return true
+}
+
+func isOnlyNullSchema(n *schemaNode) bool {
+	if n == nil || n.boolSchema != nil || n.not != nil || n.ifS != nil {
+		return false
+	}
+	if len(n.types) == 1 && n.types[0] == "null" && n.ref == nil && len(n.allOf) == 0 && len(n.anyOf) == 0 && len(n.oneOf) == 0 {
+		return true
+	}
+	if n.hasConst && n.constVal == nil && len(n.types) == 0 && n.ref == nil {
+		return true
+	}
+	return false
+}
+
+func unambiguousScalarTarget(n *schemaNode) (string, bool) {
+	if n == nil || n.boolSchema != nil || n.not != nil || n.ifS != nil {
+		return "", false
+	}
+	// If the schema allows a string, never coerce a string value.
+	if schemaAllowsString(n) {
+		return "", false
+	}
+
+	var target string
+	recordTarget := func(t string) bool {
+		switch t {
+		case "integer", "number", "boolean":
+		default:
+			return false
+		}
+		if target == "" {
+			target = t
+			return true
+		}
+		return target == t
+	}
+
+	if len(n.types) > 0 {
+		var nonNull []string
+		for _, t := range n.types {
+			if t == "null" {
+				continue
+			}
+			nonNull = append(nonNull, t)
+		}
+		if len(nonNull) != 1 || !recordTarget(nonNull[0]) {
+			return "", false
+		}
+	}
+
+	if n.ref != nil {
+		rt, ok := unambiguousScalarTarget(n.ref)
+		if !ok {
+			if len(n.types) == 0 {
+				return "", false
+			}
+		} else if !recordTarget(rt) {
+			return "", false
+		}
+	}
+
+	if len(n.allOf) > 0 {
+		for _, sub := range n.allOf {
+			if sub == nil || sub.not != nil || sub.ifS != nil {
+				return "", false
+			}
+			if st, ok := unambiguousScalarTarget(sub); ok {
+				if !recordTarget(st) {
+					return "", false
+				}
+			}
+		}
+	}
+
+	checkUnion := func(branches []*schemaNode) bool {
+		if len(branches) == 0 {
+			return true
+		}
+		branchTarget := ""
+		for _, sub := range branches {
+			if sub == nil || sub.boolSchema != nil || sub.not != nil || sub.ifS != nil {
+				return false
+			}
+			if isOnlyNullSchema(sub) {
+				continue
+			}
+			if schemaAllowsString(sub) {
+				return false
+			}
+			st, ok := unambiguousScalarTarget(sub)
+			if !ok {
+				return false
+			}
+			if branchTarget == "" {
+				branchTarget = st
+			} else if branchTarget != st {
+				return false
+			}
+		}
+		if branchTarget == "" {
+			return false
+		}
+		return recordTarget(branchTarget)
+	}
+
+	if len(n.anyOf) > 0 && len(n.oneOf) > 0 {
+		return "", false
+	}
+	if len(n.anyOf) > 0 && !checkUnion(n.anyOf) {
+		return "", false
+	}
+	if len(n.oneOf) > 0 && !checkUnion(n.oneOf) {
+		return "", false
+	}
+
+	if target == "" {
+		return "", false
+	}
+	return target, true
+}
+
+func (n *schemaNode) coerceString(s string) (any, bool) {
+	target, ok := unambiguousScalarTarget(n)
+	if !ok {
+		return nil, false
+	}
+	switch target {
+	case "boolean":
+		if s == "true" {
+			return true, true
+		}
+		if s == "false" {
+			return false, true
+		}
+		return nil, false
+	case "integer":
+		iv, ok := ParseExactInt64(s)
+		if !ok {
+			return nil, false
+		}
+		return iv, true
+	case "number":
+		fv, ok := parseExactFiniteJSONNumber(s)
+		if !ok {
+			return nil, false
+		}
+		return fv, true
+	default:
+		return nil, false
+	}
+}
+
+func isExactBase10IntString(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	i := 0
+	if s[0] == '-' {
+		i = 1
+		if len(s) == 1 {
+			return false
+		}
+	}
+	digits := s[i:]
+	if len(digits) > 1 && digits[0] == '0' {
+		return false
+	}
+	for j := 0; j < len(digits); j++ {
+		if digits[j] < '0' || digits[j] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func parseExactFiniteJSONNumber(s string) (float64, bool) {
+	if !isExactJSONNumberString(s) || !safeDecimalExponent(s) {
+		return 0, false
+	}
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+		return 0, false
+	}
+	return f, true
+}
+
+func isExactJSONNumberString(s string) bool {
+	n := len(s)
+	if n == 0 {
+		return false
+	}
+	i := 0
+	if s[i] == '-' {
+		i++
+		if i == n {
+			return false
+		}
+	}
+	if s[i] == '0' {
+		i++
+	} else if s[i] >= '1' && s[i] <= '9' {
+		i++
+		for i < n && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+	} else {
+		return false
+	}
+	if i < n && s[i] == '.' {
+		i++
+		if i == n || s[i] < '0' || s[i] > '9' {
+			return false
+		}
+		for i < n && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+	}
+	if i < n && (s[i] == 'e' || s[i] == 'E') {
+		i++
+		if i < n && (s[i] == '+' || s[i] == '-') {
+			i++
+		}
+		if i == n || s[i] < '0' || s[i] > '9' {
+			return false
+		}
+		for i < n && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+	}
+	return i == n
+}
+
 func (n *schemaNode) validate(v any, loc []string) []*ValidationError {
 	if n == nil {
 		return nil

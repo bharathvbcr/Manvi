@@ -211,6 +211,12 @@ type Result struct {
 	// counts the calls whose handlers ran (the agent loop's batch) reads it
 	// instead of matching the refusal text.
 	CancelledBeforeRun bool
+	// SchemaValidationError reports that the call was rejected during argument
+	// decoding or JSON Schema validation (native, batch, or MCP) before the
+	// tool's handler executed. Ordinary runtime tool errors (missing files,
+	// non-zero command exits, policy refusals) leave this false so the agent
+	// loop only feeds genuine schema rejections into malformed-call recovery.
+	SchemaValidationError bool
 	// OnShown is a side effect the handler defers until the answer has reached
 	// the model whole. A handler running under a View (a batch that keeps only
 	// part of every answer) cannot know whether its answer survives the cut, so
@@ -2013,7 +2019,22 @@ func (r *Registry) ValidateCall(name string, raw json.RawMessage) *Result {
 	if !ok {
 		return nil
 	}
-	return validateToolArgs(context.Background(), tool, Call{Name: name, Arguments: raw})
+	_, invalid := validateToolArgs(context.Background(), tool, Call{Name: name, Arguments: raw})
+	return invalid
+}
+
+// NormalizeArgs applies benign schema-guided normalization (stripping optional
+// null properties and coercing unambiguous stringified scalars) to raw using
+// the registered tool's compiled schema. When the tool has no compiled schema
+// or no changes are needed, raw is returned unchanged.
+func (r *Registry) NormalizeArgs(name string, raw json.RawMessage) (json.RawMessage, error) {
+	r.mu.RLock()
+	tool, ok := r.tools[name]
+	r.mu.RUnlock()
+	if !ok || tool.compiled == nil {
+		return raw, nil
+	}
+	return normalizeToolArgs(tool.compiled, raw)
 }
 
 // dispatch runs the handler for call and sets invoked just before it does.
@@ -2045,9 +2066,11 @@ func (r *Registry) dispatch(ctx context.Context, call Call, override Handler, in
 	// envelope and each item individually so one malformed item is refused
 	// without aborting valid sibling lookups.
 	if !(call.Name == BatchToolName && override != nil) {
-		if invalid := validateToolArgs(ctx, tool, call); invalid != nil {
+		normalizedArgs, invalid := validateToolArgs(ctx, tool, call)
+		if invalid != nil {
 			return *invalid
 		}
+		call.Arguments = normalizedArgs
 	}
 	fn := tool.Handler
 	if override != nil {

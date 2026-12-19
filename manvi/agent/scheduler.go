@@ -344,6 +344,9 @@ func (l *Loop) dispatchSegment(ctx context.Context, out *Outcome, tally *stepTal
 					return err
 				}
 				if ctx.Err() == nil {
+					if entry.batchResult.SchemaValidationError {
+						tally.schemaErrors++
+					}
 					if entry.batchResult.IsError {
 						l.containerBreaker.observeFailure()
 						if tally.ran == ranBefore {
@@ -372,6 +375,9 @@ func (l *Loop) dispatchSegment(ctx context.Context, out *Outcome, tally *stepTal
 			return err
 		}
 		if entry.task.ran {
+			if entry.task.result.SchemaValidationError {
+				tally.schemaErrors++
+			}
 			l.account(out, tally, call.Name, call.Arguments, entry.task.result)
 		}
 		out.ToolCalls++

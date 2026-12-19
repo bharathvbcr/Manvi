@@ -125,9 +125,11 @@ func (c *schemaCache) getOrCompile(serverName, toolName string, trimmed []byte) 
 
 // ValidateToolArguments checks decoded MCP tool call arguments against a JSON
 // Schema using the shared jsonschema/v6 engine and multi-error formatter.
-// Schemas that cannot be compiled (such as remote $ref URIs or malformed
-// third-party schemas) degrade safely and return nil so the call can proceed
-// to policy gating and the MCP server.
+// Benign schema-guided normalization (stripping optional null properties and
+// coercing unambiguous stringified scalars) is applied to args in place before
+// strict validation. Schemas that cannot be compiled (such as remote $ref URIs
+// or malformed third-party schemas) degrade safely and return nil so the call
+// can proceed to policy gating and the MCP server.
 func ValidateToolArguments(schemaRaw json.RawMessage, args map[string]any) error {
 	_, err := validateToolArgumentsWithCache(defaultSchemaCache, "", "", schemaRaw, args, false)
 	return err
@@ -139,7 +141,8 @@ func ValidateToolArguments(schemaRaw json.RawMessage, args map[string]any) error
 //
 //	invalid arguments for <server>/<tool>: <reasons>. No action was taken.
 //
-// Schemas that cannot be compiled degrade safely and return nil.
+// Benign schema-guided normalization is applied to args in place before strict
+// validation. Schemas that cannot be compiled degrade safely and return nil.
 func ValidateToolArgumentsFor(serverName, toolName string, schemaRaw json.RawMessage, args map[string]any) error {
 	_, err := validateToolArgumentsWithCache(defaultSchemaCache, serverName, toolName, schemaRaw, args, true)
 	return err
@@ -188,6 +191,8 @@ func validateToolArgumentsWithCache(
 		}
 		return "", errors.New("arguments must be a JSON object")
 	}
+
+	entry.compiled.Normalize(args)
 
 	if err := entry.compiled.Validate(args); err != nil {
 		if includeHeader {

@@ -1122,7 +1122,9 @@ func (r *Registry) mcpCallTool(ctx context.Context, call tools.Call) tools.Resul
 
 	toolArgs, err := decodeMCPCallArguments(args.Arguments)
 	if err != nil {
-		return tools.Errorf("%v", err)
+		res := tools.Errorf("%v", err)
+		res.SchemaValidationError = true
+		return res
 	}
 
 	mgr := r.getMCPManager()
@@ -1150,7 +1152,9 @@ func (r *Registry) mcpCallTool(ctx context.Context, call tools.Call) tools.Resul
 		var valErr error
 		schemaWarning, valErr = mcp.ValidateToolArgumentsForWithWarning(args.ServerName, args.ToolName, toolDef.InputSchema, toolArgs)
 		if valErr != nil {
-			return tools.Errorf("%s", valErr.Error())
+			res := tools.Errorf("%s", valErr.Error())
+			res.SchemaValidationError = true
+			return res
 		}
 		if schemaWarning != "" {
 			mgr.RecordDiagnostic(args.ServerName, schemaWarning)
