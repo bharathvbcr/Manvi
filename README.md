@@ -360,7 +360,7 @@ here could fetch anything. `manvi/fetch` is the capability behind that instructi
 built on the standard library alone.
 
 <!-- BEGIN GENERATED: readme-go-dependencies -->
-`manvi/go.mod` declares **8 direct dependencies** (`go 1.27.5`), and `verify.sh` holds both the `CGO_ENABLED=0` and `cgo` build graphs to its explicit allowlist on every run; nothing in `fetch` adds a dependency:
+`manvi/go.mod` declares **8 direct dependencies** (`go 1.27.0`), and `verify.sh` holds both the `CGO_ENABLED=0` and `cgo` build graphs to its explicit allowlist on every run; nothing in `fetch` adds a dependency:
 
 | Direct module (`manvi/go.mod`) | Build graph (`verify.sh`) | Purpose |
 |---|---|---|
