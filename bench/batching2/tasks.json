@@ -13,8 +13,8 @@
     "The constant, in the CLI's harness settings file, that holds the settings key which switches the batch tool on or off.",
     "The function in that same file that reads that key from the flag registry and reports whether the batch tool is withheld; also report the constant it compares the setting's value against.",
     "In the CLI's harness.go, the field of the tool-dependencies struct that this function's result is assigned to, and the path of the file that declares that struct.",
-    "In the file that declares that struct, the tool-set builder offers a batch tool and one more tool unless that field is true. The identifier of the constant naming that other tool, and its string value.",
-    "The agent-package source file that implements that other tool, and the constant in it that bounds the interpreter's execution steps."
+    "In the file that declares that struct, the tool-set builder offers the batch tool unless that field is true. The identifier of the constant naming that tool, and its string value.",
+    "In the tools package file that declares that constant, the constant that bounds how many calls one batch may carry, and its value."
    ],
    "facts": [
     {
@@ -59,28 +59,28 @@
      ]
     },
     {
-     "symbol": "ScriptToolName",
-     "value": "devcouncil_script",
+     "symbol": "BatchToolName",
+     "value": "devcouncil_batch",
      "file": "tools.go",
      "verify": [
       [
        "manvi/tools/tools.go",
-       "ScriptToolName\\s*=\\s*\"devcouncil_script\""
+       "BatchToolName\\s*=\\s*\"devcouncil_batch\""
       ],
       [
        "manvi/devcouncil/tools.go",
-       "tools\\.ScriptTool\\(batchable"
+       "tools\\.BatchTool\\(batchable"
       ]
      ]
     },
     {
-     "symbol": "scriptMaxSteps",
-     "value": "1[_,]?000[_,]?000|1e6|1\\s*million",
-     "file": "script.go",
+     "symbol": "MaxBatchCalls",
+     "value": "16",
+     "file": "tools.go",
      "verify": [
       [
-       "manvi/agent/script.go",
-       "scriptMaxSteps\\s*=\\s*1_000_000"
+       "manvi/tools/tools.go",
+       "MaxBatchCalls\\s*=\\s*16"
       ]
      ]
     }
@@ -90,78 +90,37 @@
    "id": "chain-serial-rule",
    "kind": "dependent",
    "items": [
-    "The constant, in the CLI's harness settings file, holding the settings key for the mode of the rule that refuses a run of single lookups.",
-    "The function in that same file that turns that setting into an agent mode, and the mode constant it returns when the registry cannot answer.",
-    "In the CLI's turnloop.go, the field of the agent configuration that newTurnLoop assigns that mode to, and the turn-dependencies field it reads the mode from.",
-    "In the file that declares the type of that field, the constant for the run length at which the refuse mode refuses a lone lookup (not the shorter length that only earns a note).",
-    "The method on the agent loop, in that same file, that builds the refusal, and the first words of the text it returns after the opening bracket and harness label.",
-    "The field of the agent loop struct, in loop.go, that counts the consecutive one-lookup steps, and its type."
+    "The constant, in the session package's event-log file, naming the telemetry event type that records a step which made a single batchable lookup; also report its string value.",
+    "The struct in that same file that carries that event's payload, and the field of it that holds the length of the run of single-lookup steps.",
+    "In the agent package's loop.go, the field of the loop struct that counts the consecutive one-lookup steps, and its type.",
+    "The method on the agent loop, in that same file, that increments that counter after dispatching a response's tool calls, and the helper it calls to decide whether the response made a single lookup.",
+    "In that method, the payload field that records whether the batch tool was on offer, and the loop method its value is computed with.",
+    "The identifier of the tools-package constant that method passes to it, and its string value."
    ],
    "facts": [
     {
-     "symbol": "serialLookupsKey",
-     "value": "harness\\.serial_lookups",
-     "file": "promptspec.go",
+     "symbol": "SerialLookupObserved",
+     "value": "telemetry/serial_lookup",
+     "file": "log.go",
      "verify": [
       [
-       "manvi/cmd/manvi/promptspec.go",
-       "serialLookupsKey\\s*=\\s*\"harness\\.serial_lookups\""
+       "manvi/session/log.go",
+       "SerialLookupObserved\\s+Type\\s*=\\s*\"telemetry/serial_lookup\""
       ]
      ]
     },
     {
-     "symbol": "serialLookupMode",
-     "value": "SerialLookupsRefuse",
-     "file": "promptspec.go",
+     "symbol": "SerialLookupData",
+     "value": "Consecutive",
+     "file": "log.go",
      "verify": [
       [
-       "manvi/cmd/manvi/promptspec.go",
-       "func serialLookupMode\\(reg"
+       "manvi/session/log.go",
+       "SerialLookupData struct"
       ],
       [
-       "manvi/cmd/manvi/promptspec.go",
-       "return agent\\.SerialLookupsRefuse"
-      ]
-     ]
-    },
-    {
-     "symbol": "SerialLookups",
-     "value": "deps\\.serialLookups",
-     "file": "turnloop.go",
-     "verify": [
-      [
-       "manvi/cmd/manvi/turnloop.go",
-       "SerialLookups:\\s+deps\\.serialLookups"
-      ],
-      [
-       "manvi/agent/loop.go",
-       "SerialLookups SerialLookups"
-      ]
-     ]
-    },
-    {
-     "symbol": "serialLookupRefuse",
-     "value": "\\b5\\b",
-     "file": "batch.go",
-     "verify": [
-      [
-       "manvi/agent/batch.go",
-       "serialLookupRefuse\\s*=\\s*5"
-      ]
-     ]
-    },
-    {
-     "symbol": "refuseSerialLookup",
-     "value": "refused,? not run",
-     "file": "batch.go",
-     "verify": [
-      [
-       "manvi/agent/batch.go",
-       "func \\(l \\*Loop\\) refuseSerialLookup"
-      ],
-      [
-       "manvi/agent/batch.go",
-       "harness: refused, not run"
+       "manvi/session/log.go",
+       "Consecutive\\s+int\\s+`json:\"consecutive\"`"
       ]
      ]
     },
@@ -173,6 +132,47 @@
       [
        "manvi/agent/loop.go",
        "serialLookups int"
+      ]
+     ]
+    },
+    {
+     "symbol": "dispatchCalls",
+     "value": "singleLookup",
+     "file": "loop.go",
+     "verify": [
+      [
+       "manvi/agent/loop.go",
+       "func \\(l \\*Loop\\) dispatchCalls"
+      ],
+      [
+       "manvi/agent/loop.go",
+       "l\\.serialLookups\\+\\+"
+      ],
+      [
+       "manvi/agent/loop.go",
+       "single := l\\.singleLookup\\(calls\\)"
+      ]
+     ]
+    },
+    {
+     "symbol": "BatchOffered",
+     "value": "allows",
+     "file": "loop.go",
+     "verify": [
+      [
+       "manvi/agent/loop.go",
+       "BatchOffered:\\s+l\\.allows\\(tools\\.BatchToolName\\)"
+      ]
+     ]
+    },
+    {
+     "symbol": "BatchToolName",
+     "value": "devcouncil_batch",
+     "file": "tools.go",
+     "verify": [
+      [
+       "manvi/tools/tools.go",
+       "BatchToolName\\s*=\\s*\"devcouncil_batch\""
       ]
      ]
     }
@@ -486,10 +486,10 @@
     {
      "symbol": "maxLoadBytes",
      "value": "(8\\s*\\*\\s*DefaultMaxBytes|64\\s*MiB|64\\s*MB|67,?108,?864)",
-     "file": "store.go",
+     "file": "store_legacy.go",
      "verify": [
       [
-       "manvi/session/store.go",
+       "manvi/session/store_legacy.go",
        "maxLoadBytes\\s*=\\s*8 \\* DefaultMaxBytes"
       ]
      ]

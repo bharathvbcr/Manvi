@@ -268,7 +268,7 @@ func TestMemguardClientPausesAdmissionOnWarningAndSwap(t *testing.T) {
 	var mu sync.Mutex
 	runner := newTestManagedRunnerWithStore(t, st, ctxOnlyFactory(&sessions, &mu))
 
-	var logBuf bytes.Buffer
+	var logBuf syncBuffer
 	client := NewMemguardClient(srv.path, &logBuf)
 	runner.SetMemguardClient(client)
 	waitUntil(t, client.Connected, "memguard client did not connect")
@@ -324,7 +324,7 @@ func TestMemguardPreTerminateCancelsCleanlyWithoutHoldingCheckout(t *testing.T) 
 	var mu sync.Mutex
 	runner := newTestManagedRunnerWithStore(t, st, ctxOnlyFactory(&sessions, &mu))
 
-	var logBuf bytes.Buffer
+	var logBuf syncBuffer
 	client := NewMemguardClient(srv.path, &logBuf)
 	runner.SetMemguardClient(client)
 	waitUntil(t, client.Connected, "memguard client did not connect")
@@ -412,7 +412,7 @@ func TestMemguardClientUnreachableDoesNotBlockManagedRunner(t *testing.T) {
 
 func TestMemguardClientRejectsUntrustedPeerUID(t *testing.T) {
 	srv := startMockMemguardServer(t)
-	var logBuf bytes.Buffer
+	var logBuf syncBuffer
 	ctx, cancel := context.WithCancel(context.Background())
 	client := &MemguardClient{
 		socketPath:    srv.path,
@@ -559,7 +559,7 @@ func TestMemguardClientForwardsChildPGIDsAndDrainsOnlyTargetedSession(t *testing
 	}
 
 	runner := newTestManagedRunnerWithStore(t, st, factory)
-	var logBuf bytes.Buffer
+	var logBuf syncBuffer
 	client := NewMemguardClient(srv.path, &logBuf)
 	runner.SetMemguardClient(client)
 	waitUntil(t, client.Connected, "memguard client did not connect")

@@ -164,6 +164,13 @@ func armAnthropicFallback(adapter *anthropic.Adapter, resolver *credentials.Reso
 // or 'manvi use local', which saves it in the user config) gets the resolver
 // unchanged. An address the harness guessed or found never does, so adopting a
 // listener cannot also hand it a key; see unnamedEndpointCredential.
+// localScanEndpoints are the addresses an unnamed local endpoint is looked for
+// at; nil is local.WellKnownEndpoints. Tests point it at a server of their own,
+// on an ephemeral port, so that a runtime the host running them happens to
+// serve on a well-known port (llama.cpp on 8080, vLLM on 8000) is not what
+// they find.
+var localScanEndpoints []local.Endpoint
+
 func resolveLocalEndpoint(ctx context.Context, reg *flags.Registry, declared string, resolve func() (credentials.Secret, error), notes io.Writer, preferredModel string) (string, func() (credentials.Secret, error)) {
 	_, origin, err := reg.String(flags.LLMLocalBaseURL)
 	if err != nil {
@@ -177,6 +184,7 @@ func resolveLocalEndpoint(ctx context.Context, reg *flags.Registry, declared str
 		Declared:           declared,
 		DeclaredByOperator: named,
 		Model:              preferredLocalModel(reg, preferredModel),
+		Endpoints:          localScanEndpoints,
 	})
 	if note := res.Note(); note != "" && notes != nil {
 		_, _ = fmt.Fprintf(notes, "manvi: %s\n", note)
