@@ -7,5 +7,5 @@
 # gusset-engine staticlib and the contracts/ mirror checks resolve.
 # The release builds these commits. A newer sibling checkout is a different
 # product than the tag.
-DevCouncil	https://github.com/bharathvbcr/DevCouncil.git	64529217aecdb7594b3aa625aa51bcda6a8a0e2e
+DevCouncil	https://github.com/bharathvbcr/DevCouncil.git	7a38ae6409e99254fa3d2cd7a2bef97f5f6d8131
 gusset	https://github.com/bharathvbcr/gusset.git	4bf426aeaa18a3f70908b87f7385835be553bd9a
