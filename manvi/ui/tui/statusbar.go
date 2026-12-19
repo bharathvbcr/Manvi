@@ -1,10 +1,12 @@
 package tui
 
 import (
+	"path/filepath"
 	"slices"
 	"strings"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/ui"
 	"github.com/bharathvbcr/Manvi/manvi/ui/fx"
 	"github.com/bharathvbcr/Manvi/manvi/ui/logo"
 	"github.com/bharathvbcr/Manvi/manvi/ui/render"
@@ -19,9 +21,11 @@ import (
 // from four hundred lines ago is an operator who will read a green result as an
 // enforced one.
 type Status struct {
-	Posture string
-	Model   string
-	TaskID  string
+	Posture       string
+	Model         string
+	TaskID        string
+	WorkspaceRoot string
+	GitBranch     string
 
 	InputTokens  int
 	OutputTokens int
@@ -149,6 +153,17 @@ func DrawStatusBar(b *render.Buffer, r render.Rect, th Theme, st Status, tick in
 	}
 	if st.Model != "" {
 		put(3, false, render.Styled(st.Model, name))
+	}
+	if st.WorkspaceRoot != "" {
+		ws := compactWorkspaceName(st.WorkspaceRoot)
+		if ws != "" {
+			put(6, false, render.Styled(ws, base))
+		}
+	}
+	if st.GitBranch != "" {
+		if br := compactStatusText(st.GitBranch); br != "" {
+			put(7, false, render.Styled(br, base))
+		}
 	}
 
 	// Right-hand cluster: what the session has spent and leaned on.
@@ -487,6 +502,27 @@ func orDash(s string) string {
 		return "—"
 	}
 	return s
+}
+
+func compactStatusText(s string) string {
+	clean := ui.Sanitize(s)
+	clean = strings.ReplaceAll(clean, "\n", " ")
+	clean = strings.ReplaceAll(clean, "\r", " ")
+	clean = strings.ReplaceAll(clean, "\t", " ")
+	return strings.TrimSpace(clean)
+}
+
+func compactWorkspaceName(root string) string {
+	clean := compactStatusText(root)
+	if clean == "" {
+		return ""
+	}
+	cleaned := filepath.Clean(clean)
+	base := filepath.Base(cleaned)
+	if base == "." || base == "/" || base == `\` {
+		return cleaned
+	}
+	return base
 }
 
 // compactCount renders a token count in a fixed handful of characters, so the

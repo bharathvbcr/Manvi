@@ -62,8 +62,8 @@ func stripOf(t *testing.T, l *Log) (kept []string, dropped, before int) {
 	return signatures(out), n, len(signatures(msgs))
 }
 
-func tightStore(dir string) *Store {
-	s := NewStore(dir)
+func tightStore(tb testing.TB, dir string) *Store {
+	s := newTestStore(tb, dir)
 	s.setLimits(6000, 0)
 	return s
 }
@@ -98,7 +98,7 @@ func carriedThrough(t *testing.T, l *Log) (int, bool) {
 // model-migration.md, drop_block paragraph). So the strip must take the block and
 // must leave the tool_use.
 func TestAdvBInFlightToolUseTurnIsKeptWholeAndItsStaleThinkingStripped(t *testing.T) {
-	store := tightStore(t.TempDir())
+	store := tightStore(t, t.TempDir())
 	id := newID(t)
 	l := NewLog()
 	frameOpened(t, l)
@@ -118,7 +118,7 @@ func TestAdvBInFlightToolUseTurnIsKeptWholeAndItsStaleThinkingStripped(t *testin
 	if err != nil || report.TrimmedTurns == 0 {
 		t.Fatalf("save: %v, trimmed %d", err, report.TrimmedTurns)
 	}
-	loaded, _, err := NewStore(store.Dir()).Load(id)
+	loaded, _, err := newTestStore(t, store.Dir()).Load(id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -158,11 +158,11 @@ func TestAdvBInFlightToolUseTurnIsKeptWholeAndItsStaleThinkingStripped(t *testin
 	}
 
 	// Control: with no trim the same turn keeps its thinking.
-	roomy := NewStore(t.TempDir())
+	roomy := newTestStore(t, t.TempDir())
 	if _, err := roomy.Save(id, l); err != nil {
 		t.Fatal(err)
 	}
-	whole, _, err := NewStore(roomy.Dir()).Load(id)
+	whole, _, err := newTestStore(t, roomy.Dir()).Load(id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -176,7 +176,7 @@ func TestAdvBInFlightToolUseTurnIsKeptWholeAndItsStaleThinkingStripped(t *testin
 // it. An empty labels is a resume that adds nothing.
 func trimmedStoreCycle(t *testing.T, dir, id string, maxBytes int, labels ...string) *Log {
 	t.Helper()
-	s := NewStore(dir)
+	s := newTestStore(t, dir)
 	if maxBytes > 0 {
 		s.setLimits(maxBytes, 0)
 	}
@@ -190,7 +190,7 @@ func trimmedStoreCycle(t *testing.T, dir, id string, maxBytes int, labels ...str
 	if _, err := s.Save(id, log); err != nil {
 		t.Fatal(err)
 	}
-	fresh, _, err := NewStore(dir).Load(id)
+	fresh, _, err := newTestStore(t, dir).Load(id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -205,7 +205,7 @@ func trimmedStoreCycle(t *testing.T, dir, id string, maxBytes int, labels ...str
 func TestAdvBThroughIsMonotonicAndTheStripIsALeadingRunAcrossResumes(t *testing.T) {
 	dir := t.TempDir()
 	id := newID(t)
-	store := tightStore(dir)
+	store := tightStore(t, dir)
 	l := NewLog()
 	frameOpened(t, l)
 	for _, label := range []string{"one", "two", "three", "four", "five"} {
@@ -294,7 +294,7 @@ func TestAdvBThroughIsMonotonicAndTheStripIsALeadingRunAcrossResumes(t *testing.
 func TestAdvBFramelessTrimmedFileIsFullyStaleOnEveryLoad(t *testing.T) {
 	dir := t.TempDir()
 	id := newID(t)
-	store := tightStore(dir)
+	store := tightStore(t, dir)
 	l := NewLog()
 	for _, label := range []string{"one", "two", "three", "four", "five"} {
 		trimTurn(t, l, label)
@@ -304,7 +304,7 @@ func TestAdvBFramelessTrimmedFileIsFullyStaleOnEveryLoad(t *testing.T) {
 	}
 	for cycle := 0; cycle < 3; cycle++ {
 		label := fmt.Sprintf("after%d", cycle)
-		s := NewStore(dir)
+		s := newTestStore(t, dir)
 		log, lr, err := s.Load(id)
 		if err != nil {
 			t.Fatal(err)
@@ -320,7 +320,7 @@ func TestAdvBFramelessTrimmedFileIsFullyStaleOnEveryLoad(t *testing.T) {
 		if _, err := s.Save(id, log); err != nil {
 			t.Fatal(err)
 		}
-		reloaded, _, err := NewStore(dir).Load(id)
+		reloaded, _, err := newTestStore(t, dir).Load(id)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -341,7 +341,7 @@ func TestAdvBFramelessTrimmedFileIsFullyStaleOnEveryLoad(t *testing.T) {
 func TestAdvBFrameAddedAfterAFramelessTrimDoesNotMakeLaterBlocksValid(t *testing.T) {
 	dir := t.TempDir()
 	id := newID(t)
-	store := tightStore(dir)
+	store := tightStore(t, dir)
 	l := NewLog()
 	for _, label := range []string{"one", "two", "three", "four", "five"} {
 		trimTurn(t, l, label)
@@ -349,7 +349,7 @@ func TestAdvBFrameAddedAfterAFramelessTrimDoesNotMakeLaterBlocksValid(t *testing
 	if _, err := store.Save(id, l); err != nil {
 		t.Fatal(err)
 	}
-	s := NewStore(dir)
+	s := newTestStore(t, dir)
 	log, _, err := s.Load(id)
 	if err != nil {
 		t.Fatal(err)
@@ -359,7 +359,7 @@ func TestAdvBFrameAddedAfterAFramelessTrimDoesNotMakeLaterBlocksValid(t *testing
 	if _, err := s.Save(id, log); err != nil {
 		t.Fatal(err)
 	}
-	reloaded, _, err := NewStore(dir).Load(id)
+	reloaded, _, err := newTestStore(t, dir).Load(id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -377,7 +377,7 @@ func TestAdvBLoadReturnsExactlyTheFilesEventsAndCachedEqualsFresh(t *testing.T) 
 	for _, framed := range []bool{true, false} {
 		for _, maxBytes := range []int{DefaultMaxBytes, 6000, 9000} {
 			name := fmt.Sprintf("framed=%v/max=%d", framed, maxBytes)
-			cached := NewStore(t.TempDir())
+			cached := newTestStore(t, t.TempDir())
 			cached.setLimits(maxBytes, 0)
 			id := newID(t)
 			log := NewLog()
@@ -396,7 +396,7 @@ func TestAdvBLoadReturnsExactlyTheFilesEventsAndCachedEqualsFresh(t *testing.T) 
 				if err != nil {
 					t.Fatalf("%s turn %d: %v", name, i, err)
 				}
-				fresh := NewStore(t.TempDir())
+				fresh := newTestStore(t, t.TempDir())
 				fresh.setLimits(maxBytes, 0)
 				if _, err := fresh.Save(id, log); err != nil {
 					t.Fatal(err)
@@ -445,7 +445,7 @@ func TestAdvBLoadReturnsExactlyTheFilesEventsAndCachedEqualsFresh(t *testing.T) 
 func TestAdvBThroughSurvivesSavesThatTrimNothing(t *testing.T) {
 	dir := t.TempDir()
 	id := newID(t)
-	store := tightStore(dir)
+	store := tightStore(t, dir)
 	l := NewLog()
 	frameOpened(t, l)
 	for _, label := range []string{"one", "two", "three", "four", "five"} {
@@ -454,7 +454,7 @@ func TestAdvBThroughSurvivesSavesThatTrimNothing(t *testing.T) {
 	if _, err := store.Save(id, l); err != nil {
 		t.Fatal(err)
 	}
-	first, _, err := NewStore(dir).Load(id)
+	first, _, err := newTestStore(t, dir).Load(id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -547,7 +547,7 @@ func readFileOf(t *testing.T, s *Store, id string) ([]byte, error) {
 // trimmed_turns 0, so Load's fallback has nothing to read. If that group held a
 // message, every block kept was signed behind it. The strip must still take them.
 func TestAdvBFramelessTrimOfOnlyTheLeadingGroupStillStripsWhatItKept(t *testing.T) {
-	store := tightStore(t.TempDir())
+	store := tightStore(t, t.TempDir())
 	id := newID(t)
 	l := NewLog()
 	mustAppend(t, l, UserMessage, MessageData{Message: user("lead" + strings.Repeat("z", 3000))})
@@ -560,7 +560,7 @@ func TestAdvBFramelessTrimOfOnlyTheLeadingGroupStillStripsWhatItKept(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	loaded, lr, err := NewStore(store.Dir()).Load(id)
+	loaded, lr, err := newTestStore(t, store.Dir()).Load(id)
 	if err != nil {
 		t.Fatal(err)
 	}
