@@ -116,15 +116,25 @@ del cur_dropped["per_task"]["m|baseline"]
 cov_dropped = gate_mod.check_coverage(cur_dropped, base)
 check("dropped baseline cell fails check_coverage",
       cov_dropped["passed"] is False
-      and "dropped_baseline_cells" in cov_dropped["failure_reasons"]
+      and "missing_candidate_cells" in cov_dropped["failure_reasons"]
+      and cov_dropped["missing_candidate_cells"] == ["m|baseline"]
       and cov_dropped["dropped_baseline_cells"] == ["m|baseline"],
       str(cov_dropped))
 g_dropped = gate_mod.evaluate_regression_gate(cur_dropped, base)
 check("evaluate_regression_gate fails closed on dropped baseline cell",
       g_dropped["passed"] is False
-      and "dropped_baseline_cells" in g_dropped["failure_reasons"]
+      and "missing_candidate_cells" in g_dropped["failure_reasons"]
+      and g_dropped["missing_candidate_cells"] == ["m|baseline"]
       and g_dropped["dropped_baseline_cells"] == ["m|baseline"],
       str(g_dropped))
+g_partial_ok = gate_mod.evaluate_regression_gate(
+    cur_dropped, base, allow_partial_cells=True
+)
+check("evaluate_regression_gate allows dropped baseline cell when allow_partial_cells=True",
+      g_partial_ok["passed"] is True
+      and g_partial_ok["partial_cells_allowed"] is True
+      and g_partial_ok["missing_candidate_cells"] == ["m|baseline"],
+      str(g_partial_ok))
 
 # Dropped task in per_task
 cur_missing_task = copy.deepcopy(base)
@@ -132,13 +142,13 @@ del cur_missing_task["per_task"]["m|full"]["delta"]
 cov_task = gate_mod.check_coverage(cur_missing_task, base)
 check("dropped task fails check_coverage",
       cov_task["passed"] is False
-      and "task_coverage_mismatch" in cov_task["failure_reasons"]
+      and "task_set_mismatch" in cov_task["failure_reasons"]
       and cov_task["task_mismatches"][0]["missing_tasks"] == ["delta"],
       str(cov_task))
 g_task = gate_mod.evaluate_regression_gate(cur_missing_task, base)
 check("evaluate_regression_gate fails closed on dropped task",
       g_task["passed"] is False
-      and "task_coverage_mismatch" in g_task["failure_reasons"],
+      and "task_set_mismatch" in g_task["failure_reasons"],
       str(g_task))
 
 # Extra task in per_task
@@ -147,9 +157,21 @@ cur_extra_task["per_task"]["m|full"]["epsilon"] = {"passed": 3, "n": 3}
 cov_extra_task = gate_mod.check_coverage(cur_extra_task, base)
 check("extra task fails check_coverage",
       cov_extra_task["passed"] is False
-      and "task_coverage_mismatch" in cov_extra_task["failure_reasons"]
+      and "task_set_mismatch" in cov_extra_task["failure_reasons"]
       and cov_extra_task["task_mismatches"][0]["extra_tasks"] == ["epsilon"],
       str(cov_extra_task))
+
+# Underrepresented task in per_task
+cur_short_task = copy.deepcopy(base)
+cur_short_task["per_task"]["m|full"]["delta"]["n"] = 2
+cov_short_task = gate_mod.check_coverage(cur_short_task, base)
+check("underrepresented task fails check_coverage",
+      cov_short_task["passed"] is False
+      and "task_set_mismatch" in cov_short_task["failure_reasons"]
+      and cov_short_task["task_set_mismatches"][0]["underrepresented_tasks"] == [
+          {"task": "delta", "expected_n": 3, "actual_n": 2}
+      ],
+      str(cov_short_task))
 
 # Reduced repeat count (cur < base)
 cur_fewer_reps = copy.deepcopy(base)
@@ -158,19 +180,22 @@ cov_reps = gate_mod.check_coverage(cur_fewer_reps, base)
 check("reduced repeat count fails check_coverage",
       cov_reps["passed"] is False
       and "insufficient_repeats" in cov_reps["failure_reasons"]
-      and cov_reps["insufficient_repeats"][0]["required"] == 3,
+      and cov_reps["insufficient_repeats"][0]["required"] == 3
+      and cov_reps["insufficient_repeats"][0]["baseline_n_repeats"] == 3
+      and cov_reps["insufficient_repeats"][0]["current_n_repeats"] == 2,
       str(cov_reps))
 
-# n_repeats < 2 even when baseline had n_repeats=1
+# n_repeats < 2 even when baseline had n_repeats=1 fails closed via degenerate_interval
 base_rep1 = copy.deepcopy(base)
 base_rep1["cells"]["m|full"]["n_repeats"] = 1
 cur_rep1 = copy.deepcopy(base_rep1)
-cov_rep1 = gate_mod.check_coverage(cur_rep1, base_rep1)
-check("n_repeats < 2 fails check_coverage even when baseline had n_repeats=1",
-      cov_rep1["passed"] is False
-      and "insufficient_repeats" in cov_rep1["failure_reasons"]
-      and cov_rep1["insufficient_repeats"][0]["required"] == 2,
-      str(cov_rep1))
+g_rep1 = gate_mod.evaluate_regression_gate(cur_rep1, base_rep1)
+check("n_repeats < 2 fails closed with degenerate_interval even when baseline had n_repeats=1",
+      g_rep1["passed"] is False
+      and "degenerate_interval" in g_rep1["failure_reasons"]
+      and "insufficient_repeats" not in g_rep1["failure_reasons"]
+      and g_rep1["cells"]["m|full"]["status"] == "degenerate_interval",
+      str(g_rep1))
 
 # Reduced n_usable
 cur_fewer_usable = copy.deepcopy(base)
@@ -211,7 +236,7 @@ cur_deg = copy.deepcopy(base_deg)
 d_stoch = gate_mod.check_degeneracy(cur_deg, baseline=base_deg, profile="stochastic")
 check("stochastic profile rejects documented degenerate intervals",
       d_stoch["passed"] is False
-      and "degenerate_intervals" in d_stoch["failure_reasons"]
+      and "degenerate_interval" in d_stoch["failure_reasons"]
       and "cells:m|full" in d_stoch["blocking_degenerate_intervals"],
       str(d_stoch))
 
@@ -227,7 +252,7 @@ cur_new_deg["degenerate_intervals"]["cells:m|baseline"] = deg_msg
 d_replay_new = gate_mod.check_degeneracy(cur_new_deg, baseline=base_deg, profile="replay")
 check("replay profile fails closed on newly degenerate cells",
       d_replay_new["passed"] is False
-      and "degenerate_intervals" in d_replay_new["failure_reasons"]
+      and "degenerate_interval" in d_replay_new["failure_reasons"]
       and "cells:m|baseline" in d_replay_new["blocking_degenerate_intervals"]
       and "cells:m|full" in d_replay_new["allowed_degenerate_intervals"],
       str(d_replay_new))
@@ -237,7 +262,7 @@ cur_replay_rep1["cells"]["m|full"]["n_repeats"] = 1
 d_replay_rep1 = gate_mod.check_degeneracy(cur_replay_rep1, baseline=base_deg, profile="replay")
 check("replay profile fails closed on n_repeats < 2 even for baseline-documented cell",
       d_replay_rep1["passed"] is False
-      and "insufficient_repeats" in d_replay_rep1["failure_reasons"]
+      and "degenerate_interval" in d_replay_rep1["failure_reasons"]
       and "cells:m|full" in d_replay_rep1["blocking_degenerate_intervals"],
       str(d_replay_rep1))
 
@@ -255,7 +280,7 @@ with open(replay_base_path, encoding="utf-8") as f:
 g_replay_stoch = gate_mod.evaluate_regression_gate(replay_doc, replay_doc, gate_profile="stochastic")
 check("replay-baseline.json fails closed under default stochastic profile",
       g_replay_stoch["passed"] is False
-      and "degenerate_intervals" in g_replay_stoch["failure_reasons"],
+      and "degenerate_interval" in g_replay_stoch["failure_reasons"],
       str(g_replay_stoch))
 g_replay_ok = gate_mod.evaluate_regression_gate(replay_doc, replay_doc, gate_profile="replay")
 check("replay-baseline.json passes under replay profile",

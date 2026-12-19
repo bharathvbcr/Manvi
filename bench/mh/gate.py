@@ -40,6 +40,17 @@ def _finite_int(val):
     return val
 
 
+def _nonneg_int(val):
+    """Return non-negative int(val) for int or integral finite float, else None."""
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int):
+        return val if val >= 0 else None
+    if isinstance(val, float) and math.isfinite(val) and val.is_integer() and val >= 0:
+        return int(val)
+    return None
+
+
 def _cell_has_decoding_telemetry(cell):
     """Return True if a cell explicitly records decoding rates or tool_call_telemetry."""
     if not isinstance(cell, dict):
@@ -76,14 +87,21 @@ def _cell_decoding_rates(cell, allow_legacy_zero=False):
     return {"malformed": None, "fallback": None, "repair": None}
 
 
-def check_coverage(report, baseline, max_starved_fraction=None):
+def check_coverage(
+    report,
+    baseline,
+    max_starved_fraction=None,
+    allow_partial_cells=False,
+):
     """Verify bidirectional cell coverage, per-task sets, repeats, and usable counts.
 
     Fails closed when:
-      - any baseline cell is absent from `report["cells"]` (`dropped_baseline_cells`),
+      - any baseline cell is absent from `report["cells"]` without
+        `allow_partial_cells` (`missing_candidate_cells`),
       - any current cell is absent from `baseline["cells"]` (`missing_baseline_cells`),
-      - per-task sets in `per_task` differ for any matched cell (`task_coverage_mismatch`),
-      - `cur["n_repeats"] < max(2, base["n_repeats"])` (`insufficient_repeats`), or
+      - per-task sets in `per_task` differ or a task has fewer episodes than the
+        baseline for any matched cell (`task_set_mismatch`),
+      - `cur["n_repeats"] < base["n_repeats"]` (`insufficient_repeats`), or
       - `cur["n_usable"] < base["n_usable"]` (`insufficient_usable`); when
         `max_starved_fraction` is explicitly configured, budgeted starvation is
         enforced separately via `excessive_starvation` while still requiring
@@ -118,29 +136,51 @@ def check_coverage(report, baseline, max_starved_fraction=None):
 
         base_pt = base_per_task.get(key) if isinstance(base_per_task, dict) else None
         cur_pt = cur_per_task.get(key) if isinstance(cur_per_task, dict) else None
-        if isinstance(base_pt, dict) or isinstance(cur_pt, dict):
-            base_tasks = set(base_pt.keys()) if isinstance(base_pt, dict) else set()
-            cur_tasks = set(cur_pt.keys()) if isinstance(cur_pt, dict) else set()
-            if base_tasks != cur_tasks:
+        if isinstance(base_pt, dict) and base_pt:
+            cur_tasks_map = cur_pt if isinstance(cur_pt, dict) else {}
+            missing_tasks = []
+            short_tasks = []
+            for task_name, base_rec in sorted(base_pt.items()):
+                expected_n = (
+                    _nonneg_int(base_rec.get("n"))
+                    if isinstance(base_rec, dict) else None
+                )
+                expected_n = expected_n if expected_n is not None else 0
+                cur_rec = cur_tasks_map.get(task_name)
+                if not isinstance(cur_rec, dict):
+                    missing_tasks.append(task_name)
+                    continue
+                actual_n = _nonneg_int(cur_rec.get("n"))
+                actual_n = actual_n if actual_n is not None else 0
+                if actual_n < expected_n:
+                    short_tasks.append({
+                        "task": task_name,
+                        "expected_n": expected_n,
+                        "actual_n": actual_n,
+                    })
+            extra_tasks = sorted(set(cur_tasks_map.keys()) - set(base_pt.keys()))
+            if missing_tasks or extra_tasks or short_tasks:
                 task_mismatches.append({
                     "cell": key,
-                    "missing_tasks": sorted(base_tasks - cur_tasks),
-                    "extra_tasks": sorted(cur_tasks - base_tasks),
+                    "missing_tasks": missing_tasks,
+                    "extra_tasks": extra_tasks,
+                    "underrepresented_tasks": short_tasks,
                 })
 
-        base_reps = _finite_int(base.get("n_repeats"))
-        cur_reps = _finite_int(cur.get("n_repeats"))
-        required_reps = max(2, base_reps if base_reps is not None else 0)
-        if cur_reps is None or cur_reps < required_reps:
+        base_reps = _nonneg_int(base.get("n_repeats"))
+        cur_reps = _nonneg_int(cur.get("n_repeats"))
+        if base_reps is not None and (cur_reps is None or cur_reps < base_reps):
             insufficient_repeats.append({
                 "cell": key,
-                "current": cur_reps,
-                "required": required_reps,
+                "baseline_n_repeats": base_reps,
+                "current_n_repeats": cur_reps,
                 "baseline": base_reps,
+                "current": cur_reps,
+                "required": base_reps,
             })
 
-        base_usable = _finite_int(base.get("n_usable"))
-        cur_usable = _finite_int(cur.get("n_usable"))
+        base_usable = _nonneg_int(base.get("n_usable"))
+        cur_usable = _nonneg_int(cur.get("n_usable"))
         cur_starved = int(cur.get("n_starved", 0) or 0)
         if base_usable is not None:
             effective_usable = (
@@ -157,12 +197,12 @@ def check_coverage(report, baseline, max_starved_fraction=None):
                 })
 
     failure_reasons = []
-    if dropped_baseline:
-        failure_reasons.append("dropped_baseline_cells")
+    if dropped_baseline and not allow_partial_cells:
+        failure_reasons.append("missing_candidate_cells")
     if missing_baseline:
         failure_reasons.append("missing_baseline_cells")
     if task_mismatches:
-        failure_reasons.append("task_coverage_mismatch")
+        failure_reasons.append("task_set_mismatch")
     if insufficient_repeats:
         failure_reasons.append("insufficient_repeats")
     if insufficient_usable:
@@ -171,8 +211,12 @@ def check_coverage(report, baseline, max_starved_fraction=None):
     return {
         "passed": len(failure_reasons) == 0,
         "failure_reasons": failure_reasons,
+        "allow_partial_cells": bool(allow_partial_cells),
+        "partial_cells_allowed": bool(allow_partial_cells),
+        "missing_candidate_cells": dropped_baseline,
         "dropped_baseline_cells": dropped_baseline,
         "missing_baseline_cells": missing_baseline,
+        "task_set_mismatches": task_mismatches,
         "task_mismatches": task_mismatches,
         "insufficient_repeats": insufficient_repeats,
         "insufficient_usable": insufficient_usable,
@@ -202,47 +246,90 @@ def check_degeneracy(report, baseline=None, profile=DEFAULT_GATE_PROFILE):
         else {}
     )
 
-    insufficient_repeats = []
-    insufficient_cell_keys = set()
-    for key, cur in sorted(cur_cells.items()):
-        cur_reps = _finite_int(cur.get("n_repeats")) if isinstance(cur, dict) else None
-        if cur_reps is None or cur_reps < 2:
-            insufficient_repeats.append({
-                "cell": key,
-                "current": cur_reps,
-                "required": 2,
-            })
-            insufficient_cell_keys.add(key)
-
     blocking_degenerate = {}
     allowed_degenerate = {}
-    if profile == "stochastic":
-        blocking_degenerate = dict(cur_deg)
-    else:
-        for deg_key, reason in cur_deg.items():
-            cell_name = (
-                deg_key[len("cells:"):]
-                if isinstance(deg_key, str) and deg_key.startswith("cells:")
-                else None
+    degenerate_list = []
+    degenerate_cell_keys = set()
+
+    for key, cur in sorted(cur_cells.items()):
+        cur_reps = _nonneg_int(cur.get("n_repeats")) if isinstance(cur, dict) else None
+        deg_key = f"cells:{key}"
+        cur_reason = cur_deg.get(deg_key)
+        is_low_rep = bool(
+            cur_reps is None
+            or cur_reps < 2
+            or (
+                isinstance(cur_reason, str)
+                and (
+                    cur_reason.startswith("no repeats:")
+                    or cur_reason.startswith("single repeat:")
+                )
             )
-            if cell_name is not None and cell_name in insufficient_cell_keys:
-                blocking_degenerate[deg_key] = reason
-            elif deg_key in base_deg:
-                allowed_degenerate[deg_key] = reason
+        )
+        if is_low_rep:
+            if isinstance(cur_reason, str) and cur_reason:
+                reason = cur_reason
+            elif cur_reps == 0:
+                reason = "no repeats: there is no interval"
+            elif cur_reps == 1:
+                reason = (
+                    "single repeat: lo and hi are the point estimate, not a "
+                    "bootstrap interval"
+                )
             else:
-                blocking_degenerate[deg_key] = reason
+                reason = "missing repeat count: cannot verify bootstrap interval"
+            blocking_degenerate[deg_key] = reason
+            degenerate_cell_keys.add(key)
+            degenerate_list.append({
+                "cell": key,
+                "n_repeats": cur_reps,
+                "reason": reason,
+            })
+
+    for deg_key, reason in sorted(cur_deg.items()):
+        if deg_key in blocking_degenerate:
+            continue
+        cell_name = (
+            deg_key[len("cells:"):]
+            if isinstance(deg_key, str) and deg_key.startswith("cells:")
+            else None
+        )
+        cur_reps = (
+            _nonneg_int(cur_cells[cell_name].get("n_repeats"))
+            if (cell_name is not None and isinstance(cur_cells.get(cell_name), dict))
+            else None
+        )
+        if profile == "stochastic":
+            blocking_degenerate[deg_key] = reason
+            if cell_name is not None:
+                degenerate_cell_keys.add(cell_name)
+            degenerate_list.append({
+                "cell": cell_name or deg_key,
+                "n_repeats": cur_reps,
+                "reason": reason,
+            })
+        elif deg_key in base_deg:
+            allowed_degenerate[deg_key] = reason
+        else:
+            blocking_degenerate[deg_key] = reason
+            if cell_name is not None:
+                degenerate_cell_keys.add(cell_name)
+            degenerate_list.append({
+                "cell": cell_name or deg_key,
+                "n_repeats": cur_reps,
+                "reason": reason,
+            })
 
     failure_reasons = []
-    if insufficient_repeats:
-        failure_reasons.append("insufficient_repeats")
     if blocking_degenerate:
-        failure_reasons.append("degenerate_intervals")
+        failure_reasons.append("degenerate_interval")
 
     return {
         "passed": len(failure_reasons) == 0,
         "profile": profile,
         "failure_reasons": failure_reasons,
-        "insufficient_repeats": insufficient_repeats,
+        "degenerate_intervals": degenerate_list,
+        "degenerate_cell_keys": sorted(degenerate_cell_keys),
         "blocking_degenerate_intervals": blocking_degenerate,
         "allowed_degenerate_intervals": allowed_degenerate,
     }
@@ -462,6 +549,7 @@ def evaluate_regression_gate(
     baseline,
     max_drop=0.0,
     allow_drift=False,
+    allow_partial_cells=False,
     metric_thresholds=None,
     wall_s_abs_tolerance=0.0,
     max_malformed_rate_increase=None,
@@ -517,8 +605,17 @@ def evaluate_regression_gate(
                    if max_repair_rate_increase is not None else None),
     }
 
-    coverage = check_coverage(report, baseline, max_starved_fraction=max_starved_frac)
+    coverage = check_coverage(
+        report,
+        baseline,
+        max_starved_fraction=max_starved_frac,
+        allow_partial_cells=allow_partial_cells,
+    )
     degeneracy = check_degeneracy(report, baseline=baseline, profile=gate_profile)
+
+    task_mismatch_cells = {x["cell"] for x in coverage["task_set_mismatches"]}
+    insuff_repeat_cells = {x["cell"] for x in coverage["insufficient_repeats"]}
+    degenerate_cell_keys = set(degeneracy["degenerate_cell_keys"])
 
     unserved = dict(report.get("unserved_cells") or {})
     contrast_drifts = list(report.get("contrast_drift") or [])
@@ -593,6 +690,11 @@ def evaluate_regression_gate(
         any_dec_missing = bool(dec_diag["missing_baseline_metrics"])
         any_dec_unmeasurable = bool(dec_diag["unmeasurable_metrics"])
 
+        base_n_repeats = _nonneg_int(base.get("n_repeats"))
+        cell_insufficient_repeats = key in insuff_repeat_cells
+        cell_is_degenerate = key in degenerate_cell_keys
+        cell_task_mismatch = key in task_mismatch_cells
+
         if base_mean is None or cur_mean is None or cur_lo is None or cur_hi is None:
             unmeasurable.append(key)
             cell_results[key] = {
@@ -607,6 +709,10 @@ def evaluate_regression_gate(
                 "current_lo": cur_lo,
                 "current_hi": cur_hi,
                 "n_repeats": cur.get("n_repeats"),
+                "baseline_n_repeats": base_n_repeats,
+                "insufficient_repeats": cell_insufficient_repeats,
+                "degenerate_interval": cell_is_degenerate,
+                "task_set_mismatch": cell_task_mismatch,
                 "n_starved": n_starved,
                 "starved_fraction": starved_fraction,
                 "starved_exceeded": starved_exceeded,
@@ -671,6 +777,12 @@ def evaluate_regression_gate(
             status = "unmeasurable"
         elif starved_exceeded:
             status = "excessive_starvation"
+        elif cell_task_mismatch:
+            status = "task_set_mismatch"
+        elif cell_insufficient_repeats:
+            status = "insufficient_repeats"
+        elif cell_is_degenerate:
+            status = "degenerate_interval"
         else:
             status = "pass"
 
@@ -692,6 +804,10 @@ def evaluate_regression_gate(
             "max_drop": float(max_drop),
             "threshold": threshold,
             "n_repeats": cur.get("n_repeats"),
+            "baseline_n_repeats": base_n_repeats,
+            "insufficient_repeats": cell_insufficient_repeats,
+            "degenerate_interval": cell_is_degenerate,
+            "task_set_mismatch": cell_task_mismatch,
             "n_starved": n_starved,
             "starved_fraction": starved_fraction,
             "starved_exceeded": starved_exceeded,
@@ -717,16 +833,16 @@ def evaluate_regression_gate(
         _add_reason("protocol_drift")
     if missing_baseline:
         _add_reason("missing_baseline_cells")
-    if coverage["dropped_baseline_cells"]:
-        _add_reason("dropped_baseline_cells")
-    if coverage["task_mismatches"]:
-        _add_reason("task_coverage_mismatch")
-    if coverage["insufficient_repeats"] or degeneracy["insufficient_repeats"]:
+    if coverage["missing_candidate_cells"] and not allow_partial_cells:
+        _add_reason("missing_candidate_cells")
+    if coverage["task_set_mismatches"]:
+        _add_reason("task_set_mismatch")
+    if coverage["insufficient_repeats"]:
         _add_reason("insufficient_repeats")
     if coverage["insufficient_usable"]:
         _add_reason("insufficient_usable")
-    if degeneracy["blocking_degenerate_intervals"]:
-        _add_reason("degenerate_intervals")
+    if degeneracy["degenerate_intervals"]:
+        _add_reason("degenerate_interval")
     if unmeasurable:
         _add_reason("unmeasurable_cells")
     if missing_baseline_metrics:
@@ -746,14 +862,6 @@ def evaluate_regression_gate(
     if starved_exceeded_cells:
         _add_reason("excessive_starvation")
 
-    # Merge repeat-count diagnostics from coverage and degeneracy without duplicates.
-    seen_rep_cells = {x["cell"] for x in coverage["insufficient_repeats"]}
-    merged_insufficient_repeats = list(coverage["insufficient_repeats"])
-    for item in degeneracy["insufficient_repeats"]:
-        if item["cell"] not in seen_rep_cells:
-            merged_insufficient_repeats.append(item)
-            seen_rep_cells.add(item["cell"])
-
     return {
         "passed": len(failure_reasons) == 0,
         "gate_profile": gate_profile,
@@ -761,6 +869,8 @@ def evaluate_regression_gate(
         "max_starved_fraction": max_starved_frac,
         "metric_thresholds": active_thresholds,
         "allow_drift": bool(allow_drift),
+        "allow_partial_cells": bool(allow_partial_cells),
+        "partial_cells_allowed": bool(allow_partial_cells),
         "tool_call_thresholds": {
             "max_malformed_rate_increase": thresholds["malformed"],
             "max_fallback_rate_increase": thresholds["fallback"],
@@ -769,11 +879,13 @@ def evaluate_regression_gate(
         "failure_reasons": failure_reasons,
         "coverage": coverage,
         "degeneracy": degeneracy,
+        "missing_candidate_cells": coverage["missing_candidate_cells"],
         "dropped_baseline_cells": coverage["dropped_baseline_cells"],
+        "task_set_mismatches": coverage["task_set_mismatches"],
         "task_mismatches": coverage["task_mismatches"],
-        "insufficient_repeats": merged_insufficient_repeats,
+        "insufficient_repeats": coverage["insufficient_repeats"],
         "insufficient_usable": coverage["insufficient_usable"],
-        "degenerate_intervals": degeneracy["blocking_degenerate_intervals"],
+        "degenerate_intervals": degeneracy["degenerate_intervals"],
         "allowed_degenerate_intervals": degeneracy["allowed_degenerate_intervals"],
         "unserved_cells": unserved,
         "starved_exceeded_cells": starved_exceeded_cells,

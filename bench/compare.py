@@ -1543,21 +1543,33 @@ def _print_regression_gate(gate):
     if gate["missing_baseline_cells"]:
         print("\n  MISSING BASELINE CELLS: "
               + ", ".join(gate["missing_baseline_cells"]))
-    if gate.get("dropped_baseline_cells"):
-        print("\n  DROPPED BASELINE CELLS: "
-              + ", ".join(gate["dropped_baseline_cells"]))
-    if gate.get("task_mismatches"):
-        parts = [
-            f"{x['cell']} (missing={x['missing_tasks']}, extra={x['extra_tasks']})"
-            for x in gate["task_mismatches"]
-        ]
-        print("\n  TASK COVERAGE MISMATCH: " + "; ".join(parts))
+    if gate.get("missing_candidate_cells"):
+        tag = (" (WAIVED --allow-partial-cells)"
+               if gate.get("partial_cells_allowed") else "")
+        print(f"\n  MISSING CANDIDATE CELLS{tag}: "
+              + ", ".join(gate["missing_candidate_cells"]))
+    if gate.get("task_set_mismatches"):
+        print("\n  TASK SET MISMATCH:")
+        for item in gate["task_set_mismatches"]:
+            parts = []
+            if item.get("missing_tasks"):
+                parts.append("missing=" + ",".join(item["missing_tasks"]))
+            if item.get("extra_tasks"):
+                parts.append("extra=" + ",".join(item["extra_tasks"]))
+            if item.get("underrepresented_tasks"):
+                parts.append(
+                    "underrepresented=" + ",".join(
+                        f"{t['task']}({t['actual_n']}/{t['expected_n']})"
+                        for t in item["underrepresented_tasks"]
+                    )
+                )
+            print(f"    {item['cell']}: {'; '.join(parts)}")
     if gate.get("insufficient_repeats"):
-        parts = [
-            f"{x['cell']} (current={x['current']}, required>={x['required']})"
-            for x in gate["insufficient_repeats"]
-        ]
-        print("\n  INSUFFICIENT REPEATS: " + "; ".join(parts))
+        print("\n  INSUFFICIENT REPEATS: "
+              + ", ".join(
+                  f"{x['cell']}({x['current_n_repeats']}<{x['baseline_n_repeats']})"
+                  for x in gate["insufficient_repeats"]
+              ))
     if gate.get("insufficient_usable"):
         parts = [
             f"{x['cell']} (current={x['current']}, required>={x['required']})"
@@ -1566,8 +1578,8 @@ def _print_regression_gate(gate):
         print("\n  INSUFFICIENT USABLE EPISODES: " + "; ".join(parts))
     if gate.get("degenerate_intervals"):
         print("\n  DEGENERATE INTERVALS:")
-        for k, why in sorted(gate["degenerate_intervals"].items()):
-            print(f"    {k}: {why}")
+        for item in gate["degenerate_intervals"]:
+            print(f"    {item['cell']} (n_repeats={item['n_repeats']}): {item['reason']}")
     if gate["unmeasurable_cells"]:
         print("\n  UNMEASURABLE CELLS: "
               + ", ".join(gate["unmeasurable_cells"]))
@@ -1742,6 +1754,10 @@ def main():
                     help="optional maximum allowed fraction of starved episodes per "
                          "cell (fraction in [0.0, 1.0]) before the regression gate "
                          "fails closed with excessive_starvation.")
+    ap.add_argument("--allow-partial-cells", action="store_true",
+                    help="allow a candidate sweep that omits one or more baseline "
+                         "cells (e.g. targeted local single-cell runs). Recorded in "
+                         "regression_gate as partial_cells_allowed.")
     ap.add_argument("--fail-on-regression", action="store_true",
                     help="exit 1 when the regression gate fails (confirmed drop "
                          "beyond --max-drop, metric or tool-call decoding increase "
@@ -1934,6 +1950,7 @@ def main():
         gate = evaluate_regression_gate(
             report, baseline, max_drop=args.max_drop,
             allow_drift=args.allow_drift,
+            allow_partial_cells=args.allow_partial_cells,
             metric_thresholds=metric_thresholds,
             wall_s_abs_tolerance=args.max_wall_s_abs,
             max_malformed_rate_increase=args.max_malformed_rate_increase,
