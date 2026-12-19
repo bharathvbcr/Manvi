@@ -10,7 +10,7 @@ import (
 // Two goroutines saving distinct session IDs on a shared Store must execute
 // their disk I/O in parallel without blocking each other on Store.mu.
 func TestConcurrentSavesDistinctSessionsOverlapInWriteStep(t *testing.T) {
-	store := NewStore(t.TempDir())
+	store := newTestStore(t, t.TempDir())
 	idA, idB := newID(t), newID(t)
 
 	logA, logB := NewLog(), NewLog()
@@ -62,7 +62,7 @@ func TestConcurrentSavesDistinctSessionsOverlapInWriteStep(t *testing.T) {
 	}
 
 	for _, id := range []string{idA, idB} {
-		if _, _, err := NewStore(store.Dir()).Load(id); err != nil {
+		if _, _, err := newTestStore(t, store.Dir()).Load(id); err != nil {
 			t.Fatalf("Load(%s) after concurrent save: %v", id, err)
 		}
 	}
@@ -74,7 +74,7 @@ func TestConcurrentSavesDistinctSessionsOverlapInWriteStep(t *testing.T) {
 // other 49 session files.
 func TestCachedSaveInFullDirectoryDoesNotReadUnrelatedOrPreviousFiles(t *testing.T) {
 	dir := t.TempDir()
-	store := NewStore(dir)
+	store := newTestStore(t, dir)
 
 	var unrelatedPaths []string
 	for i := 0; i < DefaultMaxSessions-1; i++ {
@@ -112,7 +112,7 @@ func TestCachedSaveInFullDirectoryDoesNotReadUnrelatedOrPreviousFiles(t *testing
 	_ = firstReport
 	_ = unrelatedPaths
 
-	restored, loadReport, err := NewStore(dir).Load(targetID)
+	restored, loadReport, err := newTestStore(t, dir).Load(targetID)
 	if err != nil {
 		t.Fatalf("Load after cached steady-state save: %v", err)
 	}
@@ -126,7 +126,7 @@ func TestCachedSaveInFullDirectoryDoesNotReadUnrelatedOrPreviousFiles(t *testing
 func TestCachedSaveFallsBackToReadCurrentOnExternalModification(t *testing.T) {
 	t.Run("modified_in_place", func(t *testing.T) {
 		dir := t.TempDir()
-		store := NewStore(dir)
+		store := newTestStore(t, dir)
 		id := newID(t)
 		log := NewLog()
 		conversation(t, log, "first", "result", "done")
@@ -135,7 +135,7 @@ func TestCachedSaveFallsBackToReadCurrentOnExternalModification(t *testing.T) {
 		}
 
 		// Another process loads and saves generation 2.
-		other := NewStore(dir)
+		other := newTestStore(t, dir)
 		otherLog, _, err := other.Load(id)
 		if err != nil {
 			t.Fatal(err)
@@ -155,7 +155,7 @@ func TestCachedSaveFallsBackToReadCurrentOnExternalModification(t *testing.T) {
 
 	t.Run("newer_generation_already_linked", func(t *testing.T) {
 		dir := t.TempDir()
-		store := NewStore(dir)
+		store := newTestStore(t, dir)
 		id := newID(t)
 		log := NewLog()
 		conversation(t, log, "first", "result", "done")

@@ -87,7 +87,7 @@ def _is_head_to_head_aggregate(s):
 def _read_summary(label, path, problems):
     """One summary.json, validated, or None with the problem recorded."""
     try:
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             s = json.load(f)
     except (OSError, ValueError) as e:
         problems.append(f"{label}: summary.json is unreadable ({e})")
@@ -263,7 +263,7 @@ def write_report(report, path):
               f"null (listed under `nonfinite` in the report)\n")
         for p in sorted(nonfinite)[:20]:
             print(f"  {p}")
-    with open(path, "w") as f:
+    with open(path, "w", encoding="utf-8") as f:
         # allow_nan=False so a value that escaped json_safe fails here rather
         # than shipping a file that is not JSON.
         json.dump(doc, f, indent=2, default=str, allow_nan=False)
@@ -1459,7 +1459,7 @@ def _print_devmap_lift(lift):
 def load_baseline(path):
     """Load and validate a committed compare.py JSON report used as a baseline."""
     try:
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             doc = json.load(f)
     except (OSError, ValueError) as e:
         raise ValueError(f"baseline {path!r} is unreadable: {e}")
@@ -2124,6 +2124,11 @@ def _refuse(err):
 
 
 def main():
+    # The report is UTF-8 ("Δ", "−", "≥"). A Windows console's code page,
+    # cp1252, has none of them, and the first delta section raised
+    # UnicodeEncodeError there before --json-out was written.
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8")
     ap = argparse.ArgumentParser()
     ap.add_argument("filter", nargs="?", default=None,
                     help="substring of the results directory name")
