@@ -4,10 +4,10 @@
     "@bharathvbcr/devcouncil-contracts": {
       "owner": "DevCouncil",
       "version": "0.2.5",
-      "commit": "7a38ae6409e99254fa3d2cd7a2bef97f5f6d8131",
+      "commit": "58099b767fd231d4a5da32e79cb27d53d196cba7",
       "tarball": "devcouncil-contracts-0.2.5.tgz",
-      "tarball_sha256": "b3495e8babfaa09c797fd676db6a1a6ad425716908a895fbf593435c568433d8",
-      "checksums_sha256": "f44c16472f3227089168d7d0a99436f637e6c825e2e2a27fc0347a489b4b316e",
+      "tarball_sha256": "37bee553c7009f05fb07622f265c2689b5da628a352a4d14135e5c2c6edb74a8",
+      "checksums_sha256": "7fb35178833d0b0202675b24f0cebdf7672248b4b597b47a0815fbac04b52c73",
       "files": {
         "contracts/README.md": {
           "sha256": "f15ee514463a4c7a59ec1d82a4ed57d06d280b8b114754a2ff663f89874a9c8a",
@@ -18,11 +18,11 @@
           "consumer_path": "contracts/dcgrep.schema.json"
         },
         "contracts/devmap.mcp.schema.json": {
-          "sha256": "6dabee15732fc98026b7e34f81114b749ef689f03a392a84165f83df3164c21b",
+          "sha256": "4eb36561270343362507e9c3ab08df7942177647c97d1413cc59d511a5e8362f",
           "consumer_path": "contracts/devmap.mcp.schema.json"
         },
         "contracts/lease.schema.md": {
-          "sha256": "0aa7b02867eddc4af9a70e7de5d2fbd633407be004942849f80d7542da4aa1a4",
+          "sha256": "9c99e982913b2a9176ffe627e49d0adde04604104d217b2144d4d1dd072057ce",
           "consumer_path": "contracts/lease.schema.md"
         },
         "contracts/verdict.cases.json": {

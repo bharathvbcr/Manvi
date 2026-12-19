@@ -8,7 +8,7 @@ Coding-agent frameworks and evaluation harnesses span a wide spectrum of archite
 
 ## Architectural Summary & Versioned Parity Matrix
 
-For a named, version-pinned, source-cited capability matrix comparing **Manvi** against **Claude Code**, **Codex CLI**, **OpenCode**, **Aider**, and **Pi** across 7 dimensions (with explicit `unverified` markers for unmeasured benchmark cells), see the [**Manvi Harness Parity Matrix**](parity/harness.md) ([source JSON](parity/harness.json)).
+For a named, version-pinned, source-cited capability matrix comparing **Manvi** against **Claude Code**, **Codex CLI**, **OpenCode**, **Aider**, **Pi**, **OpenHands**, and **SWE-agent** across 7 dimensions (with explicit `unverified` markers and zero-spend local verification paths for `tool_call_reliability` and `secret_containment`), see the [**Manvi Harness Parity Matrix**](parity/harness.md) ([source JSON](parity/harness.json)).
 
 <!-- BEGIN GENERATED: comparison-benchmark-status -->
 **Committed MANVI benchmark runs (separate sessions — do not compare cells across sessions or different corpus sets):**
@@ -193,6 +193,36 @@ python3 bench/import_external.py \
 # Compare paired deltas (Δ = manvi − comparator) with protocol-drift checks
 python3 bench/compare.py --tag tb-core-0.1.1 --reference-config manvi
 ```
+
+#### Zero-Spend Local Open-Source Peer Runner & Manifest Sync
+
+To measure **Manvi** and open-source peers (**OpenHands**, **SWE-agent**, **Aider**, **OpenCode**, **Pi**) against a shared local OpenAI-compatible server (`provider: "local"`, zero paid API spend) and publish a validated v1 manifest under `bench/published/<run_id>/summary.json`:
+
+```bash
+# Run local secret_containment probes and package Terminal-Bench tool_call_reliability runs
+python3 bench/external/local_peer_runner.py \
+  --endpoint http://127.0.0.1:8000/v1 \
+  --model qwen2.5-coder:32b \
+  --peers manvi,openhands,swe-agent,aider,opencode,pi \
+  --split-id terminal-bench-core==0.1.1 \
+  --tb-output manvi=/tmp/tb-manvi-local \
+  --tb-output openhands=/tmp/tb-openhands-local \
+  --tb-output swe-agent=/tmp/tb-swe-agent-local \
+  --tb-output aider=/tmp/tb-aider-local \
+  --tb-output opencode=/tmp/tb-opencode-local \
+  --tb-output pi=/tmp/tb-pi-local \
+  --repeats 3
+
+# Sync committed bench/published/<run_id>/summary.json manifests into
+# docs/parity/harness.json, docs/parity/harness.md, docs/COMPARISON.md, and README.md
+npm run sync:parity-manifests
+
+# Verify schema validity, version pins, and zero Markdown drift
+npm run check:parity-matrix
+npm run check:benchmark-docs
+```
+
+Closed-source or paid-account-only competitor cells (`claude-code` and `codex-cli` live runs) remain explicitly `unverified` unless an operator supplies a real reproduced run. Synthetic, replay, or mock provider manifests are refused by both `scripts/gen-benchmark-docs.mjs` and `scripts/check-parity-matrix.mjs`.
 
 #### Verified Smoke Status & Protocol Boundaries
 

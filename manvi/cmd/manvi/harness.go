@@ -596,11 +596,8 @@ func parseMCPCallPreflightServer(payload string) (string, bool) {
 
 func validMCPCallArguments(raw json.RawMessage) bool {
 	rawArgs := bytes.TrimSpace(raw)
-	if len(rawArgs) == 0 {
+	if len(rawArgs) == 0 || bytes.Equal(rawArgs, []byte("null")) {
 		return true
-	}
-	if bytes.Equal(rawArgs, []byte("null")) {
-		return false
 	}
 	if rawArgs[0] == '"' {
 		var inner string

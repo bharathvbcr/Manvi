@@ -145,6 +145,20 @@ func doctorWithState(ctx context.Context, out io.Writer, reg *flags.Registry, st
 		Name:   "dcverify",
 		Binary: verifier,
 		Probe: func(probeCtx context.Context) probeVerdict {
+			if compatRes, err := verifyCompanionBinary(probeCtx, "dcverify", verifier); err != nil {
+				return probeVerdict{
+					Status:  probeUnavailable,
+					Err:     err,
+					Details: []string{"compatibility verifier failed closed; secret_scan, stub_detection, and diff_coverage will report as degraded"},
+				}
+			} else if !compatRes.OK {
+				details := append(formatCompatDiagnostics(compatRes), "secret_scan, stub_detection, and diff_coverage will report as degraded")
+				return probeVerdict{
+					Status:  probeUnavailable,
+					Err:     errors.New(compatRes.Detail),
+					Details: details,
+				}
+			}
 			if err := (rigorProbe{verifier}).check(probeCtx); err != nil {
 				return probeVerdict{
 					Status:  probeUnavailable,
@@ -165,6 +179,20 @@ func doctorWithState(ctx context.Context, out io.Writer, reg *flags.Registry, st
 		Name:   "dcgrep",
 		Binary: searcher.Binary,
 		Probe: func(probeCtx context.Context) probeVerdict {
+			if compatRes, err := verifyCompanionBinary(probeCtx, "dcgrep", searcher.Binary); err != nil {
+				return probeVerdict{
+					Status:  probeUnavailable,
+					Err:     err,
+					Details: []string{"compatibility verifier failed closed; devcouncil_grep will refuse rather than report zero matches"},
+				}
+			} else if !compatRes.OK {
+				details := append(formatCompatDiagnostics(compatRes), "devcouncil_grep will refuse rather than report zero matches")
+				return probeVerdict{
+					Status:  probeUnavailable,
+					Err:     errors.New(compatRes.Detail),
+					Details: details,
+				}
+			}
 			if err := searcher.Available(probeCtx); err != nil {
 				return probeVerdict{
 					Status:  probeUnavailable,
@@ -201,6 +229,27 @@ func doctorWithState(ctx context.Context, out io.Writer, reg *flags.Registry, st
 			Binary:  client.Binary,
 			Display: fmt.Sprintf("%s -> %s", client.Binary, client.DB),
 			Probe: func(ctx context.Context) probeVerdict {
+				if compatRes, err := verifyCompanionBinary(ctx, "dcstore", client.Binary); err != nil {
+					return probeVerdict{
+						Status:  probeUnavailable,
+						Err:     err,
+						Details: []string{"compatibility verifier failed closed; lease checks cannot run; writes that need one will be refused"},
+					}
+				} else if !compatRes.OK {
+					details := append(formatCompatDiagnostics(compatRes), "lease checks cannot run; writes that need one will be refused")
+					return probeVerdict{
+						Status:  probeUnavailable,
+						Err:     errors.New(compatRes.Detail),
+						Details: details,
+					}
+				}
+				if err := probeDCStoreSchema(ctx, client.Binary); err != nil {
+					return probeVerdict{
+						Status:  probeUnavailable,
+						Err:     err,
+						Details: []string{"lease and workbench checks cannot run until dcstore matches the expected schema"},
+					}
+				}
 				if err := client.Available(ctx); err != nil {
 					return probeVerdict{
 						Status:  probeUnavailable,
@@ -562,6 +611,34 @@ func reportDevMap(out io.Writer, ctx context.Context, mc *devmap.Client) {
 		Name:   "devmap",
 		Binary: mc.Binary,
 		Probe: func(probeCtx context.Context) probeVerdict {
+			if compatRes, err := verifyCompanionBinary(probeCtx, "devmap", mc.Binary); err != nil {
+				return probeVerdict{
+					Status:  probeUnavailable,
+					Summary: "compatibility",
+					Err:     err,
+					Details: []string{"compatibility verifier failed closed; navigation tools will report unavailable"},
+				}
+			} else if !compatRes.OK {
+				details := append(formatCompatDiagnostics(compatRes), "navigation tools will report unavailable; the scope rung falls back to same-directory")
+				return probeVerdict{
+					Status:  probeUnavailable,
+					Summary: "compatibility",
+					Err:     errors.New(compatRes.Detail),
+					Details: details,
+				}
+			}
+			if err := probeDevMapSchema(probeCtx, mc.Binary); err != nil {
+				graphLines := devMapGraphLines(nil)
+				details := make([]string, 0, 1+len(graphLines))
+				details = append(details, "navigation tools will report unavailable until devmap matches the expected schema")
+				details = append(details, graphLines...)
+				return probeVerdict{
+					Status:  probeUnavailable,
+					Summary: "schema",
+					Err:     err,
+					Details: details,
+				}
+			}
 			status, err := mc.Status(probeCtx)
 			graphLines := devMapGraphLines(status)
 			switch {

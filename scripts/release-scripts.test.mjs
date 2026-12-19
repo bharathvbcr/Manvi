@@ -3,12 +3,15 @@
 // through its refusal paths (the codesign path needs macOS secrets), rollback
 // against a fake `gh` that records every call.
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { execFileSync, spawnSync } from "node:child_process";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { after, describe, it } from "node:test";
+import { expectedBinaries, expectedSboms } from "./check-release.mjs";
+import { renderChangelog } from "./render-changelog.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 /** @type {string[]} */
@@ -539,7 +542,10 @@ describe("release-consumer-gate.sh", () => {
   it("fails closed without dispatching when CONSUMER_DISPATCH_TOKEN is missing", () => {
     const { result, calls } = runConsumerGate({ CONSUMER_DISPATCH_TOKEN: "" });
     assert.equal(result.status, 1);
-    assert.match(result.stderr, /MANVI_CONSUMER_DISPATCH_TOKEN/);
+    assert.match(result.stderr, /missing secret CONSUMER_DISPATCH_TOKEN/);
+    assert.doesNotMatch(result.stderr, /MANVI_CONSUMER_DISPATCH_TOKEN/);
+    assert.match(result.stderr, /actions:write/);
+    assert.match(result.stderr, /contents:write/);
     assert.deepEqual(calls, []);
   });
 
@@ -625,5 +631,153 @@ describe("release-consumer-gate.sh", () => {
     assert.equal(missingSha.result.status, 1);
     assert.match(missingSha.result.stderr, /MANVI_BINARY_SHA256 is required/);
     assert.deepEqual(missingSha.calls, []);
+  });
+});
+
+describe("release-publish.sh dry run with contract assets", () => {
+  const git = (cwd, ...args) =>
+    execFileSync(
+      "git",
+      ["-C", cwd, "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", ...args],
+      { encoding: "utf8" },
+    ).trim();
+
+  it("validates, checksums, records in provenance, and passes contract assets to gh release create", () => {
+    const tag = "v0.0.5";
+    const version = "0.0.5";
+    const commit = "c".repeat(40);
+    const top = temp("manvi-publish-dryrun-");
+
+    // Minimal pinned sibling checkouts so check-release.mjs runs end to end.
+    const devCouncilDir = path.join(top, "DevCouncil");
+    mkdirSync(path.join(devCouncilDir, "backend", "contracts"), { recursive: true });
+    writeFileSync(path.join(devCouncilDir, "backend", "contracts", "README.md"), "# contracts\n");
+    git(devCouncilDir, "init", "--quiet");
+    git(devCouncilDir, "add", "-A");
+    git(devCouncilDir, "commit", "--quiet", "-m", "pin");
+    const devCouncilSha = git(devCouncilDir, "rev-parse", "HEAD");
+
+    const gussetDir = path.join(top, "gusset");
+    mkdirSync(gussetDir, { recursive: true });
+    writeFileSync(path.join(gussetDir, "README.md"), "# gusset\n");
+    git(gussetDir, "init", "--quiet");
+    git(gussetDir, "add", "-A");
+    git(gussetDir, "commit", "--quiet", "-m", "pin");
+    const gussetSha = git(gussetDir, "rev-parse", "HEAD");
+
+    const root = path.join(top, "Manvi");
+    mkdirSync(path.join(root, ".github", "workflows"), { recursive: true });
+    mkdirSync(path.join(root, "scripts"), { recursive: true });
+    mkdirSync(path.join(root, "docs", "releases"), { recursive: true });
+    mkdirSync(path.join(root, "changelog.d"), { recursive: true });
+    mkdirSync(path.join(root, "contracts"), { recursive: true });
+    mkdirSync(path.join(root, "manvi"), { recursive: true });
+    mkdirSync(path.join(root, "dist"), { recursive: true });
+
+    for (const wf of ["release.yml", "verify.yml", "rollback-release.yml"]) {
+      copyFileSync(path.join(REPO_ROOT, ".github", "workflows", wf), path.join(root, ".github", "workflows", wf));
+    }
+    for (const script of [
+      "check-release.mjs",
+      "render-changelog.mjs",
+      "pack-contracts-package.mjs",
+      "release-publish.sh",
+      "release-build.sh",
+      "tool-versions.env",
+    ]) {
+      copyFileSync(path.join(REPO_ROOT, "scripts", script), path.join(root, "scripts", script));
+    }
+    writeFileSync(
+      path.join(root, "scripts", "module-pins.txt"),
+      `DevCouncil\thttps://github.com/bharathvbcr/DevCouncil.git\t${devCouncilSha}\n` +
+        `gusset\thttps://github.com/bharathvbcr/gusset.git\t${gussetSha}\n`,
+    );
+    writeFileSync(
+      path.join(root, "manvi", "go.mod"),
+      "module github.com/bharathvbcr/Manvi/manvi\n\ngo 1.24.0\n\nrequire (\n" +
+        `\tgithub.com/bharathvbcr/DevCouncil/backend/go_orchestrator v0.0.0-20261203184526-${devCouncilSha.slice(0, 12)}\n` +
+        `\tgithub.com/bharathvbcr/gusset v0.0.4-0.20261128170635-${gussetSha.slice(0, 12)}\n)\n`,
+    );
+
+    const readmeBytes = Buffer.from("# contracts\n");
+    const schemaBytes = readFileSync(path.join(REPO_ROOT, "contracts", "serve.ops.schema.json"));
+    writeFileSync(path.join(root, "contracts", "README.md"), readmeBytes);
+    writeFileSync(path.join(root, "contracts", "serve.ops.schema.json"), schemaBytes);
+    const sha = (buf) => createHash("sha256").update(buf).digest("hex");
+    writeFileSync(
+      path.join(root, "contracts", "CHECKSUMS"),
+      `${sha(readmeBytes)}  README.md\n${sha(schemaBytes)}  serve.ops.schema.json\n`,
+    );
+
+    writeFileSync(path.join(root, "docs", "releases", `${tag}.md`), `# MANVI ${tag}\n\nCurated notes for ${tag}.\n`);
+    const baseChangelog =
+      "# Changelog\n\n## [Unreleased]\n\n" +
+      `## [${version}] - 2026-12-19\n\n- Shipped ${tag}.\n`;
+    writeFileSync(path.join(root, "CHANGELOG.md"), renderChangelog(baseChangelog, []));
+
+    // Stage all expected binaries and their CycloneDX SBOMs.
+    const dist = path.join(root, "dist");
+    const binaries = expectedBinaries(tag);
+    const sboms = expectedSboms(tag);
+    binaries.forEach((name, i) => {
+      const body = Buffer.from(`binary-payload:${name}\n`);
+      writeFileSync(path.join(dist, name), body);
+      writeFileSync(
+        path.join(dist, sboms[i]),
+        JSON.stringify({
+          bomFormat: "CycloneDX",
+          metadata: { component: { hashes: [{ alg: "SHA-256", content: sha(body) }] } },
+        }),
+      );
+    });
+
+    // Mirror release.yml's "Pack versioned contract package" step.
+    const pack = spawnSync(
+      "node",
+      [path.join(root, "scripts", "pack-contracts-package.mjs"), "--root", root, "--version", tag, "--commit", commit, "--out-dir", dist],
+      { encoding: "utf8" },
+    );
+    assert.equal(pack.status, 0, pack.stderr);
+    copyFileSync(path.join(root, "contracts", "serve.ops.schema.json"), path.join(dist, "serve.ops.schema.json"));
+
+    const tarballName = `manvi-contracts-${version}.tgz`;
+    const tarballSha = sha(readFileSync(path.join(dist, tarballName)));
+    const schemaSha = sha(schemaBytes);
+
+    const publish = spawnSync("bash", [path.join(root, "scripts", "release-publish.sh")], {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        RELEASE_TAG: tag,
+        RELEASE_COMMIT: commit,
+        RELEASE_DRY_RUN: "1",
+        GITHUB_REPOSITORY: "bharathvbcr/Manvi",
+        GITHUB_WORKFLOW_REF: "bharathvbcr/Manvi/.github/workflows/release.yml@refs/tags/v0.0.5",
+        GITHUB_RUN_ID: "42",
+        GITHUB_RUN_ATTEMPT: "1",
+        RUST_TOOLCHAIN: "1.100.0",
+        VERIFY_RUN_URL: "https://github.com/bharathvbcr/Manvi/actions/runs/10",
+        WAYLODE_RUN_URL: "https://github.com/bharathvbcr/GitPulse/actions/runs/20",
+        VANI_RUN_URL: "https://github.com/bharathvbcr/Vani/actions/runs/30",
+      },
+    });
+    assert.equal(publish.status, 0, `stdout:\n${publish.stdout}\nstderr:\n${publish.stderr}`);
+
+    const sums = readFileSync(path.join(dist, "SHA256SUMS"), "utf8");
+    assert.equal(sums.trim().split("\n").length, binaries.length + sboms.length + 2);
+    assert.ok(sums.includes(`${tarballSha}  ${tarballName}\n`), sums);
+    assert.ok(sums.includes(`${schemaSha}  serve.ops.schema.json\n`), sums);
+
+    const provenance = JSON.parse(readFileSync(path.join(dist, "PROVENANCE.json"), "utf8"));
+    assert.equal(provenance.sha256[tarballName], tarballSha);
+    assert.equal(provenance.sha256["serve.ops.schema.json"], schemaSha);
+
+    const notes = readFileSync(path.join(dist, "RELEASE_NOTES.md"), "utf8");
+    assert.match(notes, /manvi-contracts-0\.0\.5\.tgz/);
+    assert.match(notes, /serve\.ops\.schema\.json/);
+
+    assert.match(publish.stdout, /dry run, would run: gh release create v0\.0\.5/);
+    assert.ok(publish.stdout.includes(`dist/${tarballName}`), publish.stdout);
+    assert.ok(publish.stdout.includes("dist/serve.ops.schema.json"), publish.stdout);
   });
 });

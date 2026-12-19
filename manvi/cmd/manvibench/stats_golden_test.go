@@ -198,6 +198,8 @@ func TestComputePairedDeltasAndNoiseFloor(t *testing.T) {
 				"passed":        taskIdx < manviPasses[rep],
 				"prompt_tokens": 1000 + rep*10,
 				"output_tokens": 200 + rep*5,
+				"wall_s":        10.0 + float64(rep),
+				"tool_errors":   rep % 2,
 				"steps":         3,
 				"stop_reason":   "end_turn",
 			})
@@ -206,6 +208,8 @@ func TestComputePairedDeltasAndNoiseFloor(t *testing.T) {
 				"passed":        taskIdx < piPasses[rep],
 				"prompt_tokens": 1500 + rep*10,
 				"output_tokens": 350 + rep*5,
+				"wall_s":        15.0 + float64(rep)*1.5,
+				"tool_errors":   2 + (rep % 2),
 				"steps":         4,
 				"stop_reason":   "end_turn",
 			})
@@ -241,6 +245,17 @@ func TestComputePairedDeltasAndNoiseFloor(t *testing.T) {
 	if d.OutputTokensDelta == nil || d.OutputTokensDelta.Mean == nil || math.Abs(*d.OutputTokensDelta.Mean-(-150)) > 1e-9 {
 		t.Fatalf("OutputTokensDelta = %+v, want -150", d.OutputTokensDelta)
 	}
+	// wall_s delta per rep: (10+rep) - (15+1.5*rep) = -5 - 0.5*rep -> mean over rep 0..4 is -6.0
+	if d.WallSDelta == nil || d.WallSDelta.Mean == nil || math.Abs(*d.WallSDelta.Mean-(-6.0)) > 1e-9 {
+		t.Fatalf("WallSDelta = %+v, want mean -6.0", d.WallSDelta)
+	}
+	if d.WallSDelta.Lo == nil || d.WallSDelta.Hi == nil || *d.WallSDelta.Hi >= 0 {
+		t.Fatalf("WallSDelta 95%% CI should be strictly negative: %+v", d.WallSDelta)
+	}
+	// tool_errors delta per rep: (rep%2) - (2 + rep%2) = -2.0
+	if d.ToolErrorsDelta == nil || d.ToolErrorsDelta.Mean == nil || math.Abs(*d.ToolErrorsDelta.Mean-(-2.0)) > 1e-9 {
+		t.Fatalf("ToolErrorsDelta = %+v, want mean -2.0", d.ToolErrorsDelta)
+	}
 
 	nf := ComputeNoiseFloor(5, 4, harnesses)
 	if nf == nil {
@@ -251,6 +266,77 @@ func TestComputePairedDeltasAndNoiseFloor(t *testing.T) {
 	}
 	if nf.MinDetectableDelta95 <= 0 || !strings.Contains(nf.Note, "noise floor") {
 		t.Fatalf("unexpected NoiseFloor MDE/note: %+v", nf)
+	}
+}
+
+func TestComputePairedDeltasWallSAndMissingToolErrorsAndReferenceVerdict(t *testing.T) {
+	var refRows, compRows []map[string]any
+	refPasses := []int{4, 4, 3, 4, 4}
+	compPasses := []int{1, 2, 1, 2, 1}
+	for rep := range 5 {
+		for taskIdx := range 4 {
+			refRows = append(refRows, map[string]any{
+				"rep":           rep,
+				"passed":        taskIdx < refPasses[rep],
+				"prompt_tokens": 800,
+				"output_tokens": 120,
+				"wall_s":        4.0 + float64(rep)*0.5,
+				"tool_errors":   0,
+				"steps":         2,
+				"stop_reason":   "end_turn",
+			})
+			compRows = append(compRows, map[string]any{
+				"rep":           rep,
+				"passed":        taskIdx < compPasses[rep],
+				"prompt_tokens": 1100,
+				"output_tokens": 200,
+				"wall_s":        9.0 + float64(rep)*1.0,
+				"tool_errors":   nil, // unmeasured on comparator arm
+				"steps":         3,
+				"stop_reason":   "end_turn",
+			})
+		}
+	}
+
+	refCI := computePassRateCI(refRows)
+	compCI := computePassRateCI(compRows)
+	harnesses := []HarnessSummaryStats{
+		{Harness: "manvi-cli", Available: true, PassRateCI: &refCI},
+		{Harness: "aider", Available: true, PassRateCI: &compCI},
+	}
+	deltas := ComputePairedDeltas("manvi-cli", harnesses, map[string][]map[string]any{
+		"manvi-cli": refRows,
+		"aider":     compRows,
+	})
+	if len(deltas) != 1 {
+		t.Fatalf("expected 1 paired delta, got %d", len(deltas))
+	}
+	d := deltas[0]
+	if d.Reference != "manvi-cli" || d.Harness != "aider" {
+		t.Fatalf("unexpected reference/harness: %+v", d)
+	}
+	if d.Verdict != "reference_better" {
+		t.Fatalf("Verdict = %q, want reference_better for non-manvi baseline", d.Verdict)
+	}
+	if d.WallSDelta == nil || d.WallSDelta.Mean == nil || math.Abs(*d.WallSDelta.Mean-(-6.0)) > 1e-9 {
+		t.Fatalf("WallSDelta = %+v, want mean -6.0", d.WallSDelta)
+	}
+	if d.ToolErrorsDelta != nil {
+		t.Fatalf("expected nil ToolErrorsDelta when comparator has null tool_errors, got %+v", d.ToolErrorsDelta)
+	}
+	raw, err := json.Marshal(d)
+	if err != nil {
+		t.Fatalf("marshal PairedHarnessDelta: %v", err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatalf("unmarshal PairedHarnessDelta: %v", err)
+	}
+	if val, ok := m["tool_errors_delta"]; !ok || val != nil {
+		t.Fatalf("tool_errors_delta = %#v (exists=%v), want JSON null in %s", val, ok, string(raw))
+	}
+	if val, ok := m["wall_s_delta"]; !ok || val == nil {
+		t.Fatalf("wall_s_delta = %#v (exists=%v), want populated CI in %s", val, ok, string(raw))
 	}
 }
 
