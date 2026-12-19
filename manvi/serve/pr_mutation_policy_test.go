@@ -495,3 +495,93 @@ func TestASTGuardsBlockGroupedSubstitutedAndCompoundCommands(t *testing.T) {
 		}
 	}
 }
+
+func TestPostureHostBlocksGhIssueCloseGraphQLVarsAndGHESURLs(t *testing.T) {
+	const (
+		sh11 = "gh issue close 42"
+		sh12 = `gh api graphql -f query='mutation($id:ID!,$s:PullRequestUpdateState!){updatePullRequest(input:{pullRequestId:$id,state:$s}){pullRequest{id}}}' -f id=PR_1 -f s=CLOSED`
+		sh13 = "gh pr close 42"
+	)
+
+	blocked := []string{
+		// SH-11 and gh issue close variants
+		sh11,
+		"gh issue -R owner/repo close 42",
+		"gh issue --repo owner/repo close 42",
+		"gh issue --repo=owner/repo close 42",
+		"gh issue -Rowner/repo close 42",
+		"gh -R owner/repo issue close 42",
+		"gh issue -- close 42",
+		`gh issue "$SUB" 42`,
+		// SH-12 and GraphQL variable / missing-state fail-closed variants
+		sh12,
+		`gh api graphql -f query='mutation($id:ID!,$s:PullRequestUpdateState!){updatePullRequest(input:{pullRequestId:$id,state:$s}){pullRequest{id}}}' -f id=PR_1 -F s=closed`,
+		`gh api graphql -f query='mutation($id:ID!,$s:PullRequestUpdateState!){updatePullRequest(input:{pullRequestId:$id,state:$s}){pullRequest{id}}}' -f id=PR_1`,
+		`gh api graphql -f query='mutation($id:ID!,$s:PullRequestUpdateState!){updatePullRequest(input:{pullRequestId:$id,state:$s}){pullRequest{id}}}' -f id=PR_1 -f s=`,
+		`gh api graphql -f query='mutation($id:ID!,$s:PullRequestUpdateState!){updatePullRequest(input:{pullRequestId:$id,state:$s}){pullRequest{id}}}' -f id=PR_1 -F s=@state.txt`,
+		// Uppercase HTTPS:// and HTTP:// schemes
+		`gh api HTTPS://api.github.com/graphql -f query='mutation { closePullRequest(input: {pullRequestId: "PR_1"}) { clientMutationId } }'`,
+		`gh api HTTP://api.github.com/graphql -f query='mutation { mergePullRequest(input: {pullRequestId: "PR_1"}) { clientMutationId } }'`,
+		`gh api HTTPS://api.github.com/graphql -f query='mutation($id:ID!,$s:PullRequestUpdateState!){updatePullRequest(input:{pullRequestId:$id,state:$s}){pullRequest{id}}}' -f id=PR_1 -f s=CLOSED`,
+		"gh api HTTPS://api.github.com/repos/acme/gitpulse/pulls/42/merge -X PUT",
+		// GitHub Enterprise api/graphql endpoints
+		`gh api https://ghe.corp.com/api/graphql -f query='mutation { closePullRequest(input: {pullRequestId: "PR_1"}) { clientMutationId } }'`,
+		`gh api HTTPS://ghe.corp.com/api/graphql -f query='mutation($id:ID!,$s:PullRequestUpdateState!){updatePullRequest(input:{pullRequestId:$id,state:$s}){pullRequest{id}}}' -f id=PR_1 -f s=CLOSED`,
+		`gh api --hostname ghe.corp.com /api/graphql -f query='mutation { mergePullRequest(input: {pullRequestId: "PR_1"}) { clientMutationId } }'`,
+		// Baseline SH-13
+		sh13,
+	}
+
+	for _, cmd := range blocked {
+		d := decodeDecision(t, roundTrip(t, hostOpts(), commandCheckWith(t, CommandCheckParams{
+			Command: cmd,
+		}))[0])
+		if d.Action != policy.Deny || d.Severity != policy.Hard || d.Demoted != "" {
+			t.Errorf("%q: got action=%q severity=%q rule=%q demoted=%q, want hard deny with empty demoted",
+				cmd, d.Action, d.Severity, d.Rule, d.Demoted)
+		}
+		if d.Rule != policy.RuleCommandRemotePrMutation && d.Rule != policy.RuleCommandNotAllowed {
+			t.Errorf("%q: got rule=%q, want %q or %q",
+				cmd, d.Rule, policy.RuleCommandRemotePrMutation, policy.RuleCommandNotAllowed)
+		}
+	}
+
+	// PostureHost.demote must never demote these commands.
+	for _, target := range []string{
+		sh11,
+		sh12,
+		`gh api HTTPS://api.github.com/graphql -f query='mutation { closePullRequest(input: {pullRequestId: "PR_1"}) { clientMutationId } }'`,
+		`gh api https://ghe.corp.com/api/graphql -f query='mutation { closePullRequest(input: {pullRequestId: "PR_1"}) { clientMutationId } }'`,
+	} {
+		got := PostureHost.demote(policy.Decision{
+			Action:   policy.Deny,
+			Severity: policy.Soft,
+			Rule:     policy.RuleCommandNotAllowed,
+			Target:   target,
+		}, "host")
+		if got.Action != policy.Deny || got.Demoted != "" {
+			t.Errorf("PostureHost.demote demoted %q: %+v", target, got)
+		}
+	}
+
+	// Benign commands must remain allowed under PostureHost.
+	for _, cmd := range []string{
+		"gh issue view 42",
+		"gh issue list",
+		"gh issue -R owner/repo view 42",
+		"gh issue --repo=owner/repo list",
+		`gh api graphql -f query='query { viewer { login } }'`,
+		`gh api https://ghe.corp.com/api/graphql -f query='query { viewer { login } }'`,
+		`gh api HTTPS://api.github.com/graphql -f query='query { viewer { login } }'`,
+		`gh api graphql -f query='mutation { updatePullRequest(input: {title: "x"}) { clientMutationId } }'`,
+		`gh api graphql -f query='mutation($id:ID!,$s:PullRequestUpdateState!){updatePullRequest(input:{pullRequestId:$id,state:$s}){pullRequest{id}}}' -f id=PR_1 -f s=OPEN`,
+	} {
+		d := decodeDecision(t, roundTrip(t, hostOpts(), commandCheckWith(t, CommandCheckParams{
+			Command: cmd,
+		}))[0])
+		if d.Action != policy.Allow {
+			t.Errorf("benign %q: got action=%q rule=%q severity=%q demoted=%q, want allow",
+				cmd, d.Action, d.Rule, d.Severity, d.Demoted)
+		}
+	}
+}

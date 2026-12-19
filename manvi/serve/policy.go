@@ -471,8 +471,9 @@ func parseHexEscape(s string, maxDigits int) (uint32, int) {
 
 // isRemotePRMutationCommand reports whether any command invocation in the
 // parsed Bash AST merges or closes a pull request on the remote (`gh pr merge`,
-// `gh pr close`, or a mutating `gh api` call). It fails closed on shell syntax
-// errors or dynamic command words that cannot be resolved statically.
+// `gh pr close`, `gh issue close`, or a mutating `gh api` call). It fails
+// closed on shell syntax errors or dynamic command words that cannot be
+// resolved statically.
 func isRemotePRMutationCommand(command string) bool {
 	ast := extractShellCommands(command)
 	if ast.parseErr != nil {
@@ -487,8 +488,9 @@ func isRemotePRMutationCommand(command string) bool {
 }
 
 // clauseInvokesRemotePRMutation reports whether one shell command merges or
-// closes a pull request on the remote: `gh pr merge`, `gh pr close`, or a
-// `gh api` call that does the same through the REST or GraphQL surface.
+// closes a pull request on the remote: `gh pr merge`, `gh pr close`,
+// `gh issue close`, or a `gh api` call that does the same through the REST or
+// GraphQL surface.
 func clauseInvokesRemotePRMutation(tokens []string, dynamic []bool) bool {
 	unwrapped, unwrappedDyn, failClosed := unwrapCommandWrappers(tokens, dynamic)
 	if failClosed {
@@ -538,6 +540,22 @@ func clauseInvokesRemotePRMutation(tokens []string, dynamic []bool) bool {
 			return true
 		}
 		return i < len(unwrapped) && (unwrapped[i] == "merge" || unwrapped[i] == "close")
+	case "issue":
+		i++
+		for i < len(unwrapped) && strings.HasPrefix(unwrapped[i], "-") {
+			if unwrapped[i] == "--" {
+				i++
+				break
+			}
+			if (unwrapped[i] == "-R" || unwrapped[i] == "--repo") && i+1 < len(unwrapped) {
+				i++
+			}
+			i++
+		}
+		if i < len(unwrapped) && unwrappedDyn[i] {
+			return true
+		}
+		return i < len(unwrapped) && unwrapped[i] == "close"
 	case "api":
 		if slices.Contains(unwrappedDyn[i+1:], true) {
 			return true
@@ -563,6 +581,9 @@ var (
 	})
 	pullEditPath = sync.OnceValue(func() *regexp.Regexp {
 		return regexp.MustCompile(`(^|/)(pulls|issues)/[^/]+$`)
+	})
+	graphqlStateField = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`\bstate\s*:\s*(\$[a-z_][a-z0-9_]*|[^\s,})]+)?`)
 	})
 )
 
@@ -621,8 +642,13 @@ func ghAPIMutatesPullRequest(args []string) bool {
 			method = "POST" // gh sends a request with fields or --input as POST
 		}
 	}
-	endpoint = strings.TrimPrefix(endpoint, "https://")
-	endpoint = strings.TrimPrefix(endpoint, "http://")
+	lowerEndpoint := strings.ToLower(endpoint)
+	switch {
+	case strings.HasPrefix(lowerEndpoint, "https://"):
+		endpoint = endpoint[len("https://"):]
+	case strings.HasPrefix(lowerEndpoint, "http://"):
+		endpoint = endpoint[len("http://"):]
+	}
 	if q := strings.IndexAny(endpoint, "?#"); q >= 0 {
 		endpoint = endpoint[:q]
 	}
@@ -630,7 +656,12 @@ func ghAPIMutatesPullRequest(args []string) bool {
 		endpoint = endpoint[slash:] // drop the host
 	}
 	endpoint = strings.Trim(endpoint, "/")
-	endpoint = strings.TrimPrefix(endpoint, "api/v3/") // GitHub Enterprise REST prefix
+	if strings.HasPrefix(strings.ToLower(endpoint), "api/v3/") {
+		endpoint = endpoint[len("api/v3/"):] // GitHub Enterprise REST prefix
+	}
+	if strings.EqualFold(endpoint, "api/graphql") || strings.EqualFold(endpoint, "graphql") {
+		endpoint = "graphql"
+	}
 
 	if endpoint == "graphql" {
 		if unreadable {
@@ -642,7 +673,28 @@ func ghAPIMutatesPullRequest(args []string) bool {
 				return true
 			}
 		}
-		return strings.Contains(query, "updatepullrequest") && strings.Contains(query, "closed")
+		if strings.Contains(query, "updatepullrequest") {
+			for _, v := range fields {
+				if strings.Contains(strings.ToLower(v), "closed") {
+					return true
+				}
+			}
+			for _, match := range graphqlStateField().FindAllStringSubmatch(query, -1) {
+				val := match[1]
+				if val == "open" {
+					continue
+				}
+				if strings.HasPrefix(val, "$") {
+					varVal, ok := fields[val[1:]]
+					if !ok || strings.TrimSpace(varVal) == "" {
+						return true
+					}
+					continue
+				}
+				return true
+			}
+		}
+		return false
 	}
 	if pullMergePath().MatchString(endpoint) {
 		return true
