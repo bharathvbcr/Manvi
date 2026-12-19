@@ -711,7 +711,7 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		harnessStats = append(harnessStats, ComputeHarnessStats(rd.name, rd.probe.Binary, hRows))
 	}
 
-	pairedDeltas := ComputePairedDeltas("manvi", harnessStats, rowsByHarness)
+	pairedDeltas := ComputePairedDeltas("", harnessStats, rowsByHarness)
 	noiseFloor := ComputeNoiseFloor(cfg.Repeat, len(tasks), harnessStats)
 
 	report := HeadToHeadReport{

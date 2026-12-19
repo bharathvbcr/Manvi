@@ -768,11 +768,17 @@ func (d *ClaudeDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (Driv
 	})
 	if err != nil {
 		return DriverOutcome{
-			WallS:      round1(time.Since(started).Seconds()),
-			ExitCode:   1,
-			Finished:   false,
-			StopReason: "start_error",
-			Errors:     []string{truncateErr(err.Error())},
+			WallS:               round1(time.Since(started).Seconds()),
+			ExitCode:            1,
+			Finished:            false,
+			StopReason:          "start_error",
+			StepsMissing:        true,
+			ToolCallsMissing:    true,
+			ToolErrorsMissing:   true,
+			PromptTokensMissing: true,
+			OutputTokensMissing: true,
+			CostUSDMissing:      true,
+			Errors:              []string{truncateErr(err.Error())},
 		}, nil
 	}
 	defer func() { _, _ = sess.Close() }()
@@ -780,22 +786,34 @@ func (d *ClaudeDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (Driv
 	if err := sess.Initialize(epCtx); err != nil {
 		exit, _ := sess.Close()
 		return DriverOutcome{
-			WallS:      round1(time.Since(started).Seconds()),
-			ExitCode:   nonZeroExit(exit.Code),
-			Finished:   false,
-			StopReason: "init_error",
-			Errors:     []string{truncateErr(err.Error())},
+			WallS:               round1(time.Since(started).Seconds()),
+			ExitCode:            nonZeroExit(exit.Code),
+			Finished:            false,
+			StopReason:          "init_error",
+			StepsMissing:        true,
+			ToolCallsMissing:    true,
+			ToolErrorsMissing:   true,
+			PromptTokensMissing: true,
+			OutputTokensMissing: true,
+			CostUSDMissing:      true,
+			Errors:              []string{truncateErr(err.Error())},
 		}, nil
 	}
 
 	if err := sess.StartTurn(epCtx, buildExternalPrompt(req.Task)); err != nil {
 		exit, _ := sess.Close()
 		return DriverOutcome{
-			WallS:      round1(time.Since(started).Seconds()),
-			ExitCode:   nonZeroExit(exit.Code),
-			Finished:   false,
-			StopReason: "turn_start_error",
-			Errors:     []string{truncateErr(err.Error())},
+			WallS:               round1(time.Since(started).Seconds()),
+			ExitCode:            nonZeroExit(exit.Code),
+			Finished:            false,
+			StopReason:          "turn_start_error",
+			StepsMissing:        true,
+			ToolCallsMissing:    true,
+			ToolErrorsMissing:   true,
+			PromptTokensMissing: true,
+			OutputTokensMissing: true,
+			CostUSDMissing:      true,
+			Errors:              []string{truncateErr(err.Error())},
 		}, nil
 	}
 
@@ -838,11 +856,17 @@ func (d *CodexDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (Drive
 	})
 	if err != nil {
 		return DriverOutcome{
-			WallS:      round1(time.Since(started).Seconds()),
-			ExitCode:   1,
-			Finished:   false,
-			StopReason: "start_error",
-			Errors:     []string{truncateErr(err.Error())},
+			WallS:               round1(time.Since(started).Seconds()),
+			ExitCode:            1,
+			Finished:            false,
+			StopReason:          "start_error",
+			StepsMissing:        true,
+			ToolCallsMissing:    true,
+			ToolErrorsMissing:   true,
+			PromptTokensMissing: true,
+			OutputTokensMissing: true,
+			CostUSDMissing:      true,
+			Errors:              []string{truncateErr(err.Error())},
 		}, nil
 	}
 	defer func() { _, _ = sess.Close() }()
@@ -850,22 +874,34 @@ func (d *CodexDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (Drive
 	if err := sess.Initialize(epCtx); err != nil {
 		exit, _ := sess.Close()
 		return DriverOutcome{
-			WallS:      round1(time.Since(started).Seconds()),
-			ExitCode:   nonZeroExit(exit.Code),
-			Finished:   false,
-			StopReason: "init_error",
-			Errors:     []string{truncateErr(err.Error())},
+			WallS:               round1(time.Since(started).Seconds()),
+			ExitCode:            nonZeroExit(exit.Code),
+			Finished:            false,
+			StopReason:          "init_error",
+			StepsMissing:        true,
+			ToolCallsMissing:    true,
+			ToolErrorsMissing:   true,
+			PromptTokensMissing: true,
+			OutputTokensMissing: true,
+			CostUSDMissing:      true,
+			Errors:              []string{truncateErr(err.Error())},
 		}, nil
 	}
 
 	if err := sess.StartTurn(epCtx, buildExternalPrompt(req.Task)); err != nil {
 		exit, _ := sess.Close()
 		return DriverOutcome{
-			WallS:      round1(time.Since(started).Seconds()),
-			ExitCode:   nonZeroExit(exit.Code),
-			Finished:   false,
-			StopReason: "turn_start_error",
-			Errors:     []string{truncateErr(err.Error())},
+			WallS:               round1(time.Since(started).Seconds()),
+			ExitCode:            nonZeroExit(exit.Code),
+			Finished:            false,
+			StopReason:          "turn_start_error",
+			StepsMissing:        true,
+			ToolCallsMissing:    true,
+			ToolErrorsMissing:   true,
+			PromptTokensMissing: true,
+			OutputTokensMissing: true,
+			CostUSDMissing:      true,
+			Errors:              []string{truncateErr(err.Error())},
 		}, nil
 	}
 
@@ -892,6 +928,7 @@ func drainManagedSession(
 		sawPromptTokens  bool
 		sawOutputTokens  bool
 		sawSteps         bool
+		sawCostUSD       bool
 		truncatedBySteps bool
 		finalStatus      string
 	)
@@ -918,8 +955,11 @@ func drainManagedSession(
 				seenTools[tool.ID] = tool
 			}
 		}
-		if ev.CostUSD > costUSD {
-			costUSD = ev.CostUSD
+		if ev.CostUSD > 0 {
+			if ev.CostUSD > costUSD {
+				costUSD = ev.CostUSD
+			}
+			sawCostUSD = true
 		}
 		if ev.PromptTokens > 0 {
 			if ev.PromptTokens > promptTokens {
@@ -1017,6 +1057,7 @@ func drainManagedSession(
 		OutputTokens:        outputTokens,
 		OutputTokensMissing: !sawOutputTokens,
 		CostUSD:             costUSD,
+		CostUSDMissing:      !sawCostUSD,
 		ToolErrors:          toolErrors,
 		Errors:              errSamples,
 		Model:               model,
@@ -1076,8 +1117,11 @@ func (d *GenericCLIDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (
 		Model:               req.Model,
 		RawOutput:           res.stdout,
 		StepsMissing:        true,
+		ToolCallsMissing:    true,
+		ToolErrorsMissing:   true,
 		PromptTokensMissing: true,
 		OutputTokensMissing: true,
+		CostUSDMissing:      true,
 	}
 	if res.errMsg != "" {
 		out.Errors = append(out.Errors, res.errMsg)
@@ -1163,12 +1207,18 @@ func parseGenericCLIMetrics(stdout, stderr string, out *DriverOutcome) {
 		}
 	}
 	if matches := aiderCostRe.FindAllStringSubmatch(combined, -1); len(matches) > 0 {
-		if c, err := strconv.ParseFloat(matches[len(matches)-1][1], 64); err == nil && c > out.CostUSD {
-			out.CostUSD = c
+		if c, err := strconv.ParseFloat(matches[len(matches)-1][1], 64); err == nil {
+			if out.CostUSDMissing || c > out.CostUSD {
+				out.CostUSD = c
+			}
+			out.CostUSDMissing = false
 		}
 	} else if matches := aiderMsgCost.FindAllStringSubmatch(combined, -1); len(matches) > 0 {
-		if c, err := strconv.ParseFloat(matches[len(matches)-1][1], 64); err == nil && c > out.CostUSD {
-			out.CostUSD = c
+		if c, err := strconv.ParseFloat(matches[len(matches)-1][1], 64); err == nil {
+			if out.CostUSDMissing || c > out.CostUSD {
+				out.CostUSD = c
+			}
+			out.CostUSDMissing = false
 		}
 	}
 
@@ -1220,10 +1270,20 @@ func applyJSONMetrics(obj map[string]any, out *DriverOutcome) {
 	}
 	for _, key := range []string{"total_cost_usd", "cost_usd"} {
 		if v, ok := obj[key]; ok && v != nil {
-			if c := asFloat(v); c > out.CostUSD {
+			c := asFloat(v)
+			if out.CostUSDMissing || c > out.CostUSD {
 				out.CostUSD = c
 			}
+			out.CostUSDMissing = false
 		}
+	}
+	if v, ok := obj["tool_calls"]; ok && v != nil {
+		out.ToolCalls = asInt(v)
+		out.ToolCallsMissing = false
+	}
+	if v, ok := obj["tool_errors"]; ok && v != nil {
+		out.ToolErrors = asInt(v)
+		out.ToolErrorsMissing = false
 	}
 }
 
