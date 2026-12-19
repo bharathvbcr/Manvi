@@ -64,13 +64,14 @@ type NoParams struct{}
 // OpMeta records the Go request and response types registered for an operation,
 // plus optional contract metadata.
 type OpMeta struct {
-	ReqType             reflect.Type
-	RespType            reflect.Type
-	ParamsName          string
-	ResultName          string
-	Passthrough         string
-	Deprecated          bool
-	StrictUnknownFields bool
+	ReqType                   reflect.Type
+	RespType                  reflect.Type
+	ParamsName                string
+	ResultName                string
+	Passthrough               string
+	Deprecated                bool
+	StrictUnknownFields       bool
+	DeferInlineDuplicateCheck bool
 }
 
 // TypedOption customizes how RegisterTyped or RegisterTypedRaw decodes
@@ -78,13 +79,14 @@ type OpMeta struct {
 type TypedOption func(*typedConfig)
 
 type typedConfig struct {
-	paramsName          string
-	resultName          string
-	passthrough         string
-	deprecated          bool
-	strictUnknownFields bool
-	allowEmptyParams    bool
-	emptyParamsErrMsg   string
+	paramsName                string
+	resultName                string
+	passthrough               string
+	deprecated                bool
+	strictUnknownFields       bool
+	deferInlineDuplicateCheck bool
+	allowEmptyParams          bool
+	emptyParamsErrMsg         string
 }
 
 // WithParamsName overrides the contract type name emitted for Req.
@@ -117,9 +119,26 @@ func WithStrictUnknownFields() TypedOption {
 	return func(c *typedConfig) { c.strictUnknownFields = true }
 }
 
+// WithDeferInlineDuplicateCheck instructs the router's pre-dispatch structural
+// gate to defer recursive duplicate-key rejection to the handler while still
+// enforcing valid UTF-8, single JSON object framing, and no trailing tokens.
+// Use this only for operations (such as harness.resolve) that enforce strict
+// duplicate-key rejection on their own envelope and need nested inline
+// documents to reach a domain-specific decoder with its own error code.
+func WithDeferInlineDuplicateCheck() TypedOption {
+	return func(c *typedConfig) { c.deferInlineDuplicateCheck = true }
+}
+
 // WithAllowEmptyParams permits empty params (treating them as zero-value Req).
 func WithAllowEmptyParams() TypedOption {
 	return func(c *typedConfig) { c.allowEmptyParams = true }
+}
+
+// WithDecodeParams is a compatibility no-op: RegisterTyped now always decodes
+// non-empty parameters with decodeParams (UTF-8, single JSON object,
+// exact case-sensitive keys, no duplicate keys, no trailing tokens).
+func WithDecodeParams() TypedOption {
+	return func(*typedConfig) {}
 }
 
 // WithEmptyParamsError rejects blank params with a custom E_BAD_REQUEST message.
@@ -203,13 +222,14 @@ func RegisterTyped[Req, Resp any](r *Router, name string, handler func(context.C
 		return err
 	}
 	r.recordMeta(name, OpMeta{
-		ReqType:             reqType,
-		RespType:            respType,
-		ParamsName:          cfg.paramsName,
-		ResultName:          cfg.resultName,
-		Passthrough:         cfg.passthrough,
-		Deprecated:          cfg.deprecated,
-		StrictUnknownFields: cfg.strictUnknownFields,
+		ReqType:                   reqType,
+		RespType:                  respType,
+		ParamsName:                cfg.paramsName,
+		ResultName:                cfg.resultName,
+		Passthrough:               cfg.passthrough,
+		Deprecated:                cfg.deprecated,
+		StrictUnknownFields:       cfg.strictUnknownFields,
+		DeferInlineDuplicateCheck: cfg.deferInlineDuplicateCheck,
 	})
 	return nil
 }
@@ -229,15 +249,32 @@ func RegisterTypedRaw[Req, Resp any](r *Router, name string, handler Handler, op
 		}
 	}
 	r.recordMeta(name, OpMeta{
-		ReqType:             reflect.TypeFor[Req](),
-		RespType:            reflect.TypeFor[Resp](),
-		ParamsName:          cfg.paramsName,
-		ResultName:          cfg.resultName,
-		Passthrough:         cfg.passthrough,
-		Deprecated:          cfg.deprecated,
-		StrictUnknownFields: cfg.strictUnknownFields,
+		ReqType:                   reflect.TypeFor[Req](),
+		RespType:                  reflect.TypeFor[Resp](),
+		ParamsName:                cfg.paramsName,
+		ResultName:                cfg.resultName,
+		Passthrough:               cfg.passthrough,
+		Deprecated:                cfg.deprecated,
+		StrictUnknownFields:       cfg.strictUnknownFields,
+		DeferInlineDuplicateCheck: cfg.deferInlineDuplicateCheck,
 	})
 	return nil
+}
+
+// dispatch validates request parameter structure at the router boundary and
+// invokes the registered handler for req.Op.
+func (r *Router) dispatch(ctx context.Context, req Request) (any, *Error) {
+	handler, ok := r.handlers[req.Op]
+	if !ok {
+		return nil, badRequest("unknown op %q (this build serves: %v)", req.Op, r.operations())
+	}
+	if len(req.Params) > 0 {
+		meta := r.meta[req.Op]
+		if err := validateWireParamsStructure(req.Params, meta.DeferInlineDuplicateCheck); err != nil {
+			return nil, badRequest("%s params: %v", req.Op, err)
+		}
+	}
+	return handler(ctx, req.Params)
 }
 
 func (r *Router) recordMeta(name string, meta OpMeta) {

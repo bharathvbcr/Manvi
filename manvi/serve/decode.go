@@ -8,117 +8,193 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"unicode/utf8"
 )
 
-// wireFrame is the outer JSON envelope read on stdio and socket connections.
+// wireFrame is one decoded NDJSON envelope line carrying either a host request
+// (id, op, params) or a reverse-RPC response (id, ok, result, error).
 type wireFrame struct {
-	ID     string          `json:"id"`
-	Op     string          `json:"op"`
-	Params json.RawMessage `json:"params,omitempty"`
-	OK     *bool           `json:"ok,omitempty"`
-	Result json.RawMessage `json:"result,omitempty"`
-	Error  *Error          `json:"error,omitempty"`
+	ID     string
+	Op     string
+	Params json.RawMessage
+	OK     *bool
+	Result json.RawMessage
+	Error  *Error
 }
 
-// decodeWireFrame decodes one outer wire request/response JSON frame using
-// encoding/json/v2. Structural validation is never relaxed on the envelope:
-// the input must be valid UTF-8, a single JSON object with no duplicate
-// top-level keys, exact-case member matching, and no trailing tokens. Unknown
-// additive top-level fields are ignored for protocol v1 forward compatibility.
+// decodeWireFrame validates and decodes one NDJSON envelope line using
+// encoding/json/jsontext.Decoder. It enforces valid UTF-8, no lone surrogates,
+// single JSON object framing with no trailing tokens, exact case-sensitive
+// envelope keys (id, op, params, ok, result, error), and no duplicate top-level
+// envelope keys, while preserving raw params bytes for per-operation decoding.
 //
-// Nested `params` and `result` values are captured in a single pass as raw JSON
-// so operation handlers validate them with decodeParams while preserving
-// request ID correlation and operation-specific error codes.
-func decodeWireFrame(raw []byte, frame *wireFrame) error {
-	if !utf8.Valid(raw) {
-		return errors.New("request frame contains invalid UTF-8")
+// Duplicate member validation is deferred inside params so that params-level
+// errors retain request id correlation and harness.resolve can report duplicate
+// keys inside spec.inline as E_HARNESS_REFUSED.
+func decodeWireFrame(line []byte) (wireFrame, error) {
+	if !utf8.Valid(line) {
+		return wireFrame{}, errors.New("request line contains invalid UTF-8")
 	}
-	trimmed := bytes.TrimSpace(raw)
+	trimmed := bytes.TrimSpace(line)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
-		return errors.New("request frame must be a JSON object")
+		return wireFrame{}, errors.New("request line must be a JSON object")
 	}
-	*frame = wireFrame{}
 	dec := jsontext.NewDecoder(bytes.NewReader(trimmed), jsontext.AllowDuplicateNames(true))
 	tok, err := dec.ReadToken()
 	if err != nil {
-		return err
+		return wireFrame{}, err
 	}
 	if tok.Kind() != '{' {
-		return errors.New("request frame must be a JSON object")
+		return wireFrame{}, errors.New("request line must be a JSON object")
 	}
-	seen := make(map[string]struct{}, 6)
+
+	const (
+		seenID uint8 = 1 << iota
+		seenOp
+		seenParams
+		seenOK
+		seenResult
+		seenError
+	)
+	var seenKnown uint8
+	var seenOther map[string]struct{}
+	var frame wireFrame
+
 	for dec.PeekKind() != '}' {
-		nameTok, err := dec.ReadToken()
+		keyTok, err := dec.ReadToken()
 		if err != nil {
-			return err
+			return wireFrame{}, err
 		}
-		key := nameTok.String()
-		if _, dup := seen[key]; dup {
-			return fmt.Errorf("%w: %q", jsontext.ErrDuplicateName, key)
+		if keyTok.Kind() != '"' {
+			return wireFrame{}, fmt.Errorf("expected object key, got %s", keyTok.Kind())
 		}
-		seen[key] = struct{}{}
+		key := keyTok.String()
+
 		switch key {
 		case "id":
-			val, err := dec.ReadValue()
+			if seenKnown&seenID != 0 {
+				return wireFrame{}, fmt.Errorf("duplicate top-level field %q", key)
+			}
+			seenKnown |= seenID
+			v, err := readOptionalJSONString(dec)
 			if err != nil {
-				return err
+				return wireFrame{}, fmt.Errorf("field %q: %w", key, err)
 			}
-			if err := jsonv2.Unmarshal(val, &frame.ID); err != nil {
-				return err
-			}
+			frame.ID = v
 		case "op":
-			val, err := dec.ReadValue()
+			if seenKnown&seenOp != 0 {
+				return wireFrame{}, fmt.Errorf("duplicate top-level field %q", key)
+			}
+			seenKnown |= seenOp
+			v, err := readOptionalJSONString(dec)
 			if err != nil {
-				return err
+				return wireFrame{}, fmt.Errorf("field %q: %w", key, err)
 			}
-			if err := jsonv2.Unmarshal(val, &frame.Op); err != nil {
-				return err
-			}
+			frame.Op = v
 		case "params":
+			if seenKnown&seenParams != 0 {
+				return wireFrame{}, fmt.Errorf("duplicate top-level field %q", key)
+			}
+			seenKnown |= seenParams
 			val, err := dec.ReadValue()
 			if err != nil {
-				return err
+				return wireFrame{}, fmt.Errorf("field %q: %w", key, err)
 			}
 			frame.Params = append(json.RawMessage(nil), val...)
 		case "ok":
-			val, err := dec.ReadValue()
-			if err != nil {
-				return err
+			if seenKnown&seenOK != 0 {
+				return wireFrame{}, fmt.Errorf("duplicate top-level field %q", key)
 			}
-			if err := jsonv2.Unmarshal(val, &frame.OK); err != nil {
-				return err
+			seenKnown |= seenOK
+			vTok, err := dec.ReadToken()
+			if err != nil {
+				return wireFrame{}, fmt.Errorf("field %q: %w", key, err)
+			}
+			switch vTok.Kind() {
+			case 't', 'f':
+				b := vTok.Bool()
+				frame.OK = &b
+			case 'n':
+				frame.OK = nil
+			default:
+				return wireFrame{}, fmt.Errorf("field %q: expected boolean, got %s", key, vTok.Kind())
 			}
 		case "result":
+			if seenKnown&seenResult != 0 {
+				return wireFrame{}, fmt.Errorf("duplicate top-level field %q", key)
+			}
+			seenKnown |= seenResult
 			val, err := dec.ReadValue()
 			if err != nil {
-				return err
+				return wireFrame{}, fmt.Errorf("field %q: %w", key, err)
 			}
 			frame.Result = append(json.RawMessage(nil), val...)
 		case "error":
+			if seenKnown&seenError != 0 {
+				return wireFrame{}, fmt.Errorf("duplicate top-level field %q", key)
+			}
+			seenKnown |= seenError
 			val, err := dec.ReadValue()
 			if err != nil {
-				return err
+				return wireFrame{}, fmt.Errorf("field %q: %w", key, err)
 			}
-			if err := jsonv2.Unmarshal(val, &frame.Error); err != nil {
-				return err
+			if !bytes.Equal(bytes.TrimSpace(val), []byte("null")) {
+				var wireErr Error
+				if err := jsonv2.Unmarshal(val, &wireErr); err != nil {
+					return wireFrame{}, fmt.Errorf("field %q: %w", key, err)
+				}
+				frame.Error = &wireErr
 			}
 		default:
+			if strings.EqualFold(key, "id") ||
+				strings.EqualFold(key, "op") ||
+				strings.EqualFold(key, "params") ||
+				strings.EqualFold(key, "ok") ||
+				strings.EqualFold(key, "result") ||
+				strings.EqualFold(key, "error") {
+				return wireFrame{}, fmt.Errorf("invalid case-folded envelope field %q", key)
+			}
+			if seenOther == nil {
+				seenOther = map[string]struct{}{}
+			}
+			if _, dup := seenOther[key]; dup {
+				return wireFrame{}, fmt.Errorf("duplicate top-level field %q", key)
+			}
+			seenOther[key] = struct{}{}
 			if err := dec.SkipValue(); err != nil {
-				return err
+				return wireFrame{}, err
 			}
 		}
 	}
+
 	if _, err := dec.ReadToken(); err != nil {
-		return err
+		return wireFrame{}, err
 	}
 	if _, err := dec.ReadToken(); !errors.Is(err, io.EOF) {
-		if err != nil {
-			return err
+		if err == nil {
+			return wireFrame{}, errors.New("trailing data after JSON object")
 		}
-		return errors.New("trailing token after request frame")
+		return wireFrame{}, err
 	}
-	return nil
+	return frame, nil
+}
+
+// readOptionalJSONString reads one JSON string token or null (mapped to "")
+// from dec, rejecting any other JSON value type.
+func readOptionalJSONString(dec *jsontext.Decoder) (string, error) {
+	tok, err := dec.ReadToken()
+	if err != nil {
+		return "", err
+	}
+	switch tok.Kind() {
+	case '"':
+		return tok.String(), nil
+	case 'n':
+		return "", nil
+	default:
+		return "", fmt.Errorf("expected string, got %s", tok.Kind())
+	}
 }
 
 // decodeWireParams decodes one wire request parameter object permissively:
@@ -174,4 +250,34 @@ func decodeWireObject(raw json.RawMessage, maxBytes int) (map[string]json.RawMes
 		return nil, err
 	}
 	return fields, nil
+}
+
+// validateWireParamsStructure enforces Protocol 1 structural JSON guarantees
+// for a non-empty wire request parameter payload: valid UTF-8 (including no
+// lone surrogate escapes), single JSON object framing (rejecting null, arrays,
+// primitives), no trailing tokens, and — unless deferDuplicateCheck is true —
+// recursive duplicate-key rejection.
+func validateWireParamsStructure(raw json.RawMessage, deferDuplicateCheck bool) error {
+	if !utf8.Valid(raw) {
+		return errors.New("request params contain invalid UTF-8")
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return errors.New("request params must be a JSON object")
+	}
+	var opts []jsontext.Options
+	if deferDuplicateCheck {
+		opts = append(opts, jsontext.AllowDuplicateNames(true))
+	}
+	dec := jsontext.NewDecoder(bytes.NewReader(trimmed), opts...)
+	if _, err := dec.ReadValue(); err != nil {
+		return err
+	}
+	if _, err := dec.ReadToken(); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return errors.New("request params contain trailing data")
+		}
+		return err
+	}
+	return nil
 }

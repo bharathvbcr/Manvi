@@ -178,6 +178,18 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "account" {
 		os.Exit(anthropicaccount.RunMain("manvi account", accountVersion(), os.Args[2:], os.Stdout, os.Stderr))
 	}
+	// Explicit, disabled-by-default opt-in for constrained containers that
+	// cannot lock memory. Must run before ClaimFD so FD-delivered credentials
+	// honor the flag or MANVI_ALLOW_UNLOCKED_CREDENTIALS=1.
+	args, allowUnlocked := takeAllowUnlockedCredentials(os.Args[1:])
+	if !credentials.ConfigureUnlockedCredentials(allowUnlocked, os.Stderr) {
+		if _, hasFD := os.LookupEnv(credentials.CredentialFDEnv); hasFD {
+			if _, err := credentials.PreflightLockedMemory(); err != nil {
+				fmt.Fprintf(os.Stderr, "manvi: %v\n", err)
+				os.Exit(1)
+			}
+		}
+	}
 	// First, before any resolver exists or any child can be started: take the
 	// provider credentials a host handed over on a descriptor instead of in the
 	// environment (credential fd v1). A failure exits here, fail closed.
@@ -185,10 +197,19 @@ func main() {
 		fmt.Fprintf(os.Stderr, "manvi: %v\n", err)
 		os.Exit(1)
 	}
+	// When a per-VM ephemeral credential broker is configured on Unix, install
+	// it (running the RLIMIT_MEMLOCK preflight check) and fail closed on error.
+	brokerActive, err := credentials.InstallBrokerFallbackFromEnv()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "manvi: %v\n", err)
+		os.Exit(1)
+	}
 	// Here and not in run, which tests drive: only the real process may read
 	// the Keychain.
-	installKeychainFallback()
-	os.Exit(exitStatus(os.Stdout, os.Stderr, os.Args[1:]))
+	if !brokerActive {
+		installKeychainFallback()
+	}
+	os.Exit(exitStatus(os.Stdout, os.Stderr, args))
 }
 
 // accountVersion is what `manvi account version` reports: this binary's
@@ -348,45 +369,19 @@ func run(out, notes io.Writer, args []string) error {
 	// command parses its own arguments and an unrecognised one is an error in
 	// several of them.
 	args, yolo := takeYolo(args)
+	args, _ = takeAllowUnlockedCredentials(args)
 
 	if len(args) > 0 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
 		_, _ = fmt.Fprint(out, usage)
 		return nil
 	}
 
-	// '<command> ... --help' is a help request for every command, wherever it
-	// comes before '--', as the usage text says. The commands below with a parser of their own print their own help;
-	// the rest took --help as an argument — 'check --help' judged a write to a
-	// file of that name and 'watch --help' started watching — so they are
-	// answered here, before any of them runs, from their lines in the usage text.
-	if len(args) > 1 && helpRequested(args[1:]) {
-		switch args[0] {
-		case "run", "reflect", "serve", "use", "global":
-		case "acp", "sandbox", "flags":
-			// Their parsers own the full help text, but those parsers run after
-			// configuration loading; help must not depend on it, so the same text
-			// is printed here, before any config or repository work.
-			switch args[0] {
-			case "acp":
-				_, err := fmt.Fprint(out, acpUsage)
-				return err
-			case "sandbox":
-				_, err := fmt.Fprint(out, sandboxUsage)
-				return err
-			default:
-				_, err := fmt.Fprint(out, "usage:\n"+clidocs.FormatCommandUsage("flags"))
-				return err
-			}
-		case "tools":
-			// Its stdout is parsed by hosts, so anything but --json is refused
-			// with nothing written (TestAdvB25ToolsRefusesLookAlikeAndFormVariants);
-			// the refusal names the usage.
-		default:
-			if lines := clidocs.FormatCommandUsage(args[0]); lines != "" {
-				_, err := fmt.Fprint(out, "usage:\n"+lines)
-				return err
-			}
-		}
+	// '<command> ... --help' is resolved per command before environment checks,
+	// configuration loading, or repository scaffolding so broken config or
+	// stale env vars never block usage output, while commands with custom flag
+	// boundaries (run, sandbox, tui, tools) keep their exact parsing semantics.
+	if handled, err := resolveCommandHelp(out, args); handled {
+		return err
 	}
 
 	// Alongside help, and for the same reason it is here rather than in the
@@ -683,6 +678,25 @@ func takeYolo(args []string) ([]string, bool) {
 	found := false
 	for _, a := range args {
 		if a == "--yolo" {
+			found = true
+			continue
+		}
+		kept = append(kept, a)
+	}
+	return kept, found
+}
+
+func takeAllowUnlockedCredentials(args []string) ([]string, bool) {
+	kept := make([]string, 0, len(args))
+	found := false
+	afterDoubleDash := false
+	for _, a := range args {
+		if a == "--" {
+			afterDoubleDash = true
+			kept = append(kept, a)
+			continue
+		}
+		if !afterDoubleDash && a == "--allow-unlocked-credentials" {
 			found = true
 			continue
 		}

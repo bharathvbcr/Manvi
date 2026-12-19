@@ -907,8 +907,11 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		mergePRGateSARIFInputs(&gate, root, params.SARIFInputs)
 		grepClient, grepStatus, grepReason = m.resolvePRReviewGrepClient(root)
 		verification = m.runPRVerificationChecks(runCtx, root, coverage, gateBlastDoc, devmapSlices, params, grepStatus, grepReason)
-		if scrubErr := scrubPRReviewVerification(ctx, dcScrubber, &verification); scrubErr != nil {
+		if scrubErr := scrubPRReviewVerification(runCtx, dcScrubber, &verification); scrubErr != nil {
 			return zero, &Error{Code: ErrInternal, Message: fmt.Sprintf("scrub PR review egress: %v", scrubErr)}
+		}
+		if err := scrubPRVerification(runCtx, &verification, dcScrubber); err != nil {
+			return zero, &Error{Code: ErrInternal, Message: fmt.Sprintf("scrub PR verification outputs: %v", err)}
 		}
 	}
 	prContext := m.buildPRContext(runCtx, root, params.HeadSHA, diffScope)
@@ -1295,7 +1298,7 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		critSum := sha256.Sum256([]byte("pr-review:" + params.BaseSHA + ".." + params.HeadSHA))
 		criterionSHA256 = hex.EncodeToString(critSum[:])
 	}
-	verdict := prVerdict(gate, completedCount, len(personas), recordFindings, prReviewIncomplete(diffScope.FilesOmitted), unanchored, reviewersAtCap, diffScope.IncrementalFromSHA, len(diffScope.FilesSkipped), verification.Checks)
+	verdict := prVerdict(gate, completedCount, len(personas), recordFindings, prReviewIncomplete(diffScope.FilesOmitted), unanchored, reviewersAtCap, diffScope.IncrementalFromSHA, len(diffScope.FilesSkipped), verification.Checks, &diffScope.Impact.report, &prContext.report)
 	recordVerdict := reviewRecordVerdict(verdict, recordFindings)
 	if isoProbe != dc.IsolationPassed {
 		recordVerdict = dc.VerdictFailed
@@ -1315,6 +1318,13 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		recordFindings,
 		recordVerdict,
 	)
+
+	// Scrub ReviewRecord fail-closed through the shared dc/redact structured
+	// scrubber BEFORE Ed25519 signing and dcstore persistence so no secret can
+	// be signed into the immutable record or persisted to dcstore.
+	if err := dcScrubber.ScrubStructured(ctx, &record, dcredact.StructuredOptions{}); err != nil {
+		return zero, &Error{Code: ErrInternal, Message: fmt.Sprintf("scrub review record: %v", err)}
+	}
 
 	keyID, privKey, pubKeyB64, keyErr := m.signingKey()
 	if keyErr != nil {
@@ -1416,7 +1426,7 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		learningsSummary = &s
 	}
 
-	return PRReviewResult{
+	res := PRReviewResult{
 		OK:                 completedCount >= dc.MinIndependentReviewers && isoProbe == dc.IsolationPassed,
 		ReviewRecord:       record,
 		SigningPublicKey:   pubKeyB64,
@@ -1460,7 +1470,11 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		StoreReviewID:      storeReviewID,
 		Coverage:           &coverage,
 		Verification:       &verification,
-	}, nil
+	}
+	if err := dcScrubber.ScrubStructured(ctx, &res, dcredact.StructuredOptions{}); err != nil {
+		return zero, &Error{Code: ErrInternal, Message: fmt.Sprintf("scrub PR review result: %v", err)}
+	}
+	return res, nil
 }
 
 type prDiffScope struct {
@@ -4122,20 +4136,15 @@ func (m *PRReviewModule) resolvePRReviewScrubber(root, endpointClass string) (*d
 	}
 
 	explicit := strings.TrimSpace(m.Deps.RedactBinary)
-	client, err := dcredact.ResolveOutside(root, explicit)
+	scrubber, err := dcredact.ResolveStrict(dcredact.StrictOptions{
+		Root:               root,
+		ExplicitPath:       explicit,
+		AllowLocalFallback: !requireBinary,
+	})
 	if err != nil {
-		// Always fail closed if a binary was found inside the untrusted repo,
-		// if an explicit binary path was configured, or if a binary is required
-		// (the default for all non-local providers).
-		if explicit != "" || requireBinary || !errors.Is(err, exec.ErrNotFound) {
-			return nil, fmt.Errorf("dcredact binary required for PR review egress (%s): %w", endpointClass, err)
-		}
-		return &dcredact.Scrubber{}, nil
+		return nil, fmt.Errorf("dcredact binary required for PR review egress (%s): %w", endpointClass, err)
 	}
-	return &dcredact.Scrubber{
-		Client:        client,
-		RequireBinary: true,
-	}, nil
+	return scrubber, nil
 }
 
 // readBoundedLineWindow streams path line-by-line without loading the entire

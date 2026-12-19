@@ -13,7 +13,7 @@ import (
 // PlanMechanicalTierEffort coordinates Study 003's task-aware router with
 // PlanTierEffort.
 //
-// When MANVI_RESEARCH_TASK_ROUTER != "1" or mechanical is false, this delegates
+// When MANVI_EXP_TASK_ROUTER != "1" or mechanical is false, this delegates
 // directly to PlanTierEffort(capability, tierEffort, sessionCeiling) with zero
 // behavioral change.
 //

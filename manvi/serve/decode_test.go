@@ -1,10 +1,12 @@
 package serve
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestDecodeWireParamsPreservesStructuralValidationWhileIgnoringUnknownKeys(t *testing.T) {
@@ -163,6 +165,297 @@ func TestAllWireOperationsIgnoreUnknownFields(t *testing.T) {
 	if _, err := Organize(context.Background(), &organizeFakeStore{withLinks: true}, json.RawMessage(`{"unknown_additive":true}`)); err != nil {
 		t.Errorf("Organize rejected unknown field: %v", err)
 	}
+}
+
+func TestCoreOperationsEnforceStructuralValidation(t *testing.T) {
+	root := devmapRoot(t)
+	srv := New(&strings.Builder{}, Options{
+		HardRules: true,
+		Modules: []Module{
+			ControlModule{Control: noServerControl{}},
+		},
+	})
+
+	// All 12 core operations: 5 builtin RegisterTyped + 7 migrated from RegisterTypedRaw.
+	coreOps := []string{
+		OpGovernanceStatus,
+		OpChatForget,
+		OpServeCancel,
+		OpHostResourcesStatus,
+		OpHostResourcesDirectives,
+		OpPolicyCheckFile,
+		OpPolicyCheckCommand,
+		OpPolicyBundleVerifyAndApply,
+		OpCapabilityProbe,
+		OpLocalScan,
+		OpChatPrepare,
+		OpChatSettle,
+	}
+
+	structuralBad := map[string]string{
+		"duplicate key":   `{"a":"1","a":"2"}`,
+		"escaped dup key": `{"a":"1","\u0061":"2"}`,
+		"invalid utf8":    "{\"a\":\"\xff\"}",
+		"lone surrogate":  `{"a":"\ud800"}`,
+		"null params":     `null`,
+		"trailing token":  `{} {}`,
+	}
+
+	for _, op := range coreOps {
+		handler, ok := srv.router.handlers[op]
+		if !ok {
+			t.Fatalf("operation %q is not registered", op)
+		}
+		for name, raw := range structuralBad {
+			t.Run(op+"/"+name, func(t *testing.T) {
+				// Direct handler invocation verifies RegisterTyped json/v2 decoding.
+				if _, e := handler(context.Background(), json.RawMessage(raw)); e == nil || e.Code != ErrBadRequest {
+					t.Fatalf("%s(%s) direct = %+v, want E_BAD_REQUEST", op, name, e)
+				}
+				// Router dispatch invocation verifies the router structural gate.
+				if _, e := srv.handle(context.Background(), Request{
+					ID:     op + "-" + name,
+					Op:     op,
+					Params: json.RawMessage(raw),
+				}); e == nil || e.Code != ErrBadRequest {
+					t.Fatalf("%s(%s) dispatch = %+v, want E_BAD_REQUEST", op, name, e)
+				}
+			})
+		}
+	}
+
+	// Verify case-folded required fields are not bound (unlike encoding/json v1)
+	// and therefore fail with E_BAD_REQUEST.
+	caseFoldedRequired := map[string]string{
+		OpPolicyCheckFile:            `{"Root":` + quote(root) + `,"path":"a.go","op":"write"}`,
+		OpPolicyBundleVerifyAndApply: `{"Space_ID":"sp","Version":1,"Pinned_Public_Key_B64":"x","Signature_B64":"y","Bundle_JSON":"{}"}`,
+		OpCapabilityProbe:            `{"Model":"qwen3:8b"}`,
+		OpChatPrepare:                `{"Session_ID":"s1","Context_Window":4096}`,
+		OpChatForget:                 `{"Session_ID":"s1"}`,
+		OpServeCancel:                `{"ID":"req-1"}`,
+	}
+	for op, raw := range caseFoldedRequired {
+		t.Run("case_folded/"+op, func(t *testing.T) {
+			handler := srv.router.handlers[op]
+			if _, e := handler(context.Background(), json.RawMessage(raw)); e == nil || e.Code != ErrBadRequest {
+				t.Fatalf("%s(case-folded) = %+v, want E_BAD_REQUEST", op, e)
+			}
+		})
+	}
+
+	// Verify case-folded optional fields are also not bound under json/v2.
+	t.Run("case_folded_optional/governance.status", func(t *testing.T) {
+		var seenRoot string
+		s := New(&strings.Builder{}, Options{
+			HardRules: true,
+			ActiveGrants: func(r string) int {
+				seenRoot = r
+				return 0
+			},
+		})
+		if _, e := s.router.handlers[OpGovernanceStatus](context.Background(), json.RawMessage(`{"Root":"/should/not/bind"}`)); e != nil {
+			t.Fatalf("governance.status failed: %+v", e)
+		}
+		if seenRoot != "" {
+			t.Fatalf("case-folded Root bound to %q, want empty", seenRoot)
+		}
+	})
+
+	t.Run("case_folded_optional/chat.settle", func(t *testing.T) {
+		got, e := srv.router.handlers[OpChatSettle](context.Background(), json.RawMessage(`{"Content":"hello","Server_Parsed_Calls":true}`))
+		if e != nil {
+			t.Fatalf("chat.settle failed: %+v", e)
+		}
+		if res := got.(SettleResult); res.Text != "" {
+			t.Fatalf("case-folded Content bound to %q, want empty", res.Text)
+		}
+	})
+
+	t.Run("case_folded_optional/local.scan", func(t *testing.T) {
+		if _, e := srv.handle(context.Background(), Request{
+			ID:     "case-scan",
+			Op:     OpLocalScan,
+			Params: json.RawMessage(`{"TIMEOUT_MS":-1,"endpoints":[]}`),
+		}); e != nil {
+			t.Fatalf("local.scan bound case-folded TIMEOUT_MS: %+v", e)
+		}
+	})
+}
+
+func TestAllowEmptyParamsAcceptsOmittedAndRejectsNull(t *testing.T) {
+	opts := Options{
+		HardRules: true,
+		Modules: []Module{
+			ControlModule{Control: noServerControl{}},
+		},
+	}
+
+	allowEmptyOps := []struct {
+		op           string
+		omittedValid bool
+	}{
+		{OpGovernanceStatus, true},
+		{OpServeCancel, false}, // omitted params is allowed by decoder, then handler requires non-empty id
+		{OpHostResourcesStatus, true},
+		{OpHostResourcesDirectives, true},
+		{OpServeStopAll, true},
+		{OpLocalScan, true},
+	}
+
+	for _, tc := range allowEmptyOps {
+		t.Run(tc.op+"/null_rejected", func(t *testing.T) {
+			line := `{"id":"null-1","op":` + quote(tc.op) + `,"params":null}` + "\n"
+			resps := runLines(t, opts, line)
+			if len(resps) != 1 || resps[0].OK || resps[0].Error == nil || resps[0].Error.Code != ErrBadRequest {
+				t.Fatalf("%s(null) = %+v, want E_BAD_REQUEST", tc.op, resps)
+			}
+			if resps[0].ID != "null-1" {
+				t.Fatalf("%s(null) id = %q, want %q", tc.op, resps[0].ID, "null-1")
+			}
+		})
+
+		if tc.omittedValid && tc.op != OpLocalScan {
+			t.Run(tc.op+"/omitted_accepted", func(t *testing.T) {
+				line := `{"id":"omit-1","op":` + quote(tc.op) + `}` + "\n"
+				resps := runLines(t, opts, line)
+				if len(resps) != 1 || !resps[0].OK || resps[0].ID != "omit-1" {
+					t.Fatalf("%s(omitted) = %+v, want OK", tc.op, resps)
+				}
+			})
+		}
+	}
+}
+
+func TestParsePolicyBundleSpecJSONEnforcesStructuralValidation(t *testing.T) {
+	// Valid flat and composite payloads (including unknown additive keys) succeed.
+	if spec, err := parsePolicyBundleSpecJSON(`{"id":"b1","name":"Org","version":"1.0.0","future_key":true}`); err != nil || spec.ID != "b1" {
+		t.Fatalf("valid flat bundle = (%+v, %v), want id=b1", spec, err)
+	}
+	if spec, err := parsePolicyBundleSpecJSON(`{"execution_policy":{"id":"b2","name":"Org","version":"2.0.0"},"future_key":true}`); err != nil || spec.ID != "b2" {
+		t.Fatalf("valid composite bundle = (%+v, %v), want id=b2", spec, err)
+	}
+
+	bad := map[string]string{
+		"duplicate key flat":           `{"id":"b1","id":"b2","name":"Org","version":"1.0.0"}`,
+		"escaped duplicate key":        `{"id":"b1","\u0069d":"b2","name":"Org","version":"1.0.0"}`,
+		"duplicate key composite":      `{"execution_policy":{"id":"b1","name":"Org","version":"1.0.0"},"execution_policy":{"id":"b2","name":"Org","version":"1.0.0"}}`,
+		"duplicate key in nested spec": `{"execution_policy":{"id":"b1","id":"b2","name":"Org","version":"1.0.0"}}`,
+		"case-folded keys":             `{"ID":"b1","Name":"Org","Version":"1.0.0"}`,
+		"case-folded envelope":         `{"EXECUTION_POLICY":{"id":"b1","name":"Org","version":"1.0.0"}}`,
+		"invalid utf8":                 "{\"id\":\"b\xff\",\"name\":\"Org\",\"version\":\"1.0.0\"}",
+		"lone surrogate":               `{"id":"b\ud800","name":"Org","version":"1.0.0"}`,
+		"trailing token":               `{"id":"b1","name":"Org","version":"1.0.0"} {}`,
+		"null":                         `null`,
+	}
+	for name, raw := range bad {
+		t.Run(name, func(t *testing.T) {
+			if spec, err := parsePolicyBundleSpecJSON(raw); err == nil {
+				t.Fatalf("parsePolicyBundleSpecJSON(%s) accepted %+v, want error", name, spec)
+			}
+		})
+	}
+}
+
+func TestStdioAndWaitingSocketFramesEnforceStructuralValidation(t *testing.T) {
+	badFrames := map[string]string{
+		"duplicate id":         `{"id":"1","id":"2","op":"serve.status"}`,
+		"escaped duplicate id": `{"id":"1","i\u0064":"2","op":"serve.status"}`,
+		"duplicate op":         `{"id":"1","op":"serve.status","op":"serve.status"}`,
+		"duplicate params":     `{"id":"1","op":"serve.status","params":{},"params":{}}`,
+		"case-folded ID":       `{"ID":"1","op":"serve.status"}`,
+		"case-folded Op":       `{"id":"1","Op":"serve.status"}`,
+		"case-folded PARAMS":   `{"id":"1","op":"serve.status","PARAMS":{}}`,
+		"invalid utf8":         "{\"id\":\"1\xff\",\"op\":\"serve.status\"}",
+		"lone surrogate":       `{"id":"1\ud800","op":"serve.status"}`,
+		"trailing token":       `{"id":"1","op":"serve.status"} {}`,
+		"null frame":           `null`,
+		"non-object array":     `["id","op"]`,
+	}
+
+	opts := Options{
+		HardRules: true,
+		Modules:   []Module{ControlModule{Control: noServerControl{}}},
+	}
+
+	// 1. Server.Serve (stdio) frame parser.
+	for name, line := range badFrames {
+		t.Run("stdio/"+name, func(t *testing.T) {
+			resps := runLines(t, opts, line+"\n")
+			if len(resps) != 1 || resps[0].OK || resps[0].Error == nil || resps[0].Error.Code != ErrBadRequest {
+				t.Fatalf("stdio(%s) = %+v, want E_BAD_REQUEST", name, resps)
+			}
+		})
+	}
+
+	// Verify Server.Serve preserves request id correlation for params-level errors.
+	t.Run("stdio/params_error_preserves_id", func(t *testing.T) {
+		line := `{"id":"corr-42","op":"policy.check.file","params":{"root":"/a","root":"/b","path":"x.go"}}` + "\n"
+		resps := runLines(t, opts, line)
+		if len(resps) != 1 || resps[0].OK || resps[0].Error == nil || resps[0].Error.Code != ErrBadRequest {
+			t.Fatalf("stdio(params dup) = %+v, want E_BAD_REQUEST", resps)
+		}
+		if resps[0].ID != "corr-42" {
+			t.Fatalf("stdio(params dup) id = %q, want %q", resps[0].ID, "corr-42")
+		}
+	})
+
+	// 2. Waiting SocketServer connection loop frame parser.
+	if !peerCredSupported {
+		t.Skip("socket-served mode needs peer credentials on this platform")
+	}
+	h := startSocketServer(t, SocketConfig{Options: Options{HardRules: true}})
+	ctrl := h.dial()
+	// Confirm ctrl holds the controller slot.
+	ctrlResp := ctrl.call(OpHello, HelloParams{Protocol: ProtocolVersion})
+	if !ctrlResp.OK {
+		t.Fatalf("controller hello failed: %+v", ctrlResp.Error)
+	}
+
+	waiter := h.dial()
+	reader := bufio.NewReader(waiter.conn)
+
+	for name, line := range badFrames {
+		t.Run("waiting_socket/"+name, func(t *testing.T) {
+			if err := waiter.conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := waiter.conn.Write([]byte(line + "\n")); err != nil {
+				t.Fatalf("write(%s): %v", name, err)
+			}
+			rawResp, err := reader.ReadBytes('\n')
+			if err != nil {
+				t.Fatalf("read(%s): %v", name, err)
+			}
+			var resp Response
+			if err := json.Unmarshal(rawResp, &resp); err != nil {
+				t.Fatalf("unmarshal(%s): %v", name, err)
+			}
+			if resp.OK || resp.Error == nil || resp.Error.Code != ErrBadRequest {
+				t.Fatalf("waiting_socket(%s) = %+v, want E_BAD_REQUEST", name, resp)
+			}
+		})
+	}
+
+	// Confirm the waiting connection is still alive and answers a valid serve.status.
+	t.Run("waiting_socket/valid_status_after_errors", func(t *testing.T) {
+		if err := waiter.conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := waiter.conn.Write([]byte(`{"id":"ws-ok","op":"serve.status"}` + "\n")); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		rawResp, err := reader.ReadBytes('\n')
+		if err != nil {
+			t.Fatalf("read: %v", err)
+		}
+		var resp Response
+		if err := json.Unmarshal(rawResp, &resp); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if !resp.OK || resp.ID != "ws-ok" {
+			t.Fatalf("waiting_socket(valid) = %+v, want OK with id ws-ok", resp)
+		}
+	})
 }
 
 type typedContractModule struct{}
@@ -403,7 +696,7 @@ func TestServeWireDecodingRejectsDuplicateKeysAndWrongCase(t *testing.T) {
 		}
 	})
 
-	// 4. local.scan continues to accept empty params via decodeOptionalWireParams.
+	// 4. local.scan continues to accept empty params.
 	t.Run("local.scan/empty_params", func(t *testing.T) {
 		resp := roundTrip(t, opts, Request{
 			ID: "scan_empty",
@@ -417,32 +710,23 @@ func TestServeWireDecodingRejectsDuplicateKeysAndWrongCase(t *testing.T) {
 	// 5. Shared decodeWireFrame enforces structural rules and exact-case matching
 	// while ignoring unknown additive fields.
 	t.Run("decodeWireFrame", func(t *testing.T) {
-		var frame wireFrame
-		if err := decodeWireFrame([]byte(`{"id":"1","op":"serve.status","unknown_additive":true}`), &frame); err != nil {
+		frame, err := decodeWireFrame([]byte(`{"id":"1","op":"serve.status","unknown_additive":true}`))
+		if err != nil {
 			t.Fatalf("valid frame with unknown additive field rejected: %v", err)
 		}
 		if frame.ID != "1" || frame.Op != OpServeStatus {
 			t.Fatalf("decoded = %+v, want id=1 op=%s", frame, OpServeStatus)
 		}
 
-		// Uppercase keys must not bind.
-		var upper wireFrame
-		if err := decodeWireFrame([]byte(`{"ID":"1","OP":"serve.status"}`), &upper); err != nil {
-			t.Fatalf("unexpected error decoding unknown uppercase keys: %v", err)
-		}
-		if upper.ID != "" || upper.Op != "" {
-			t.Fatalf("decodeWireFrame bound uppercase keys: %+v", upper)
-		}
-
 		for name, raw := range map[string]string{
+			"uppercase keys": `{"ID":"1","OP":"serve.status"}`,
 			"duplicate op":   `{"id":"1","op":"serve.status","op":"serve.takeover"}`,
 			"duplicate id":   `{"id":"1","id":"2","op":"serve.status"}`,
 			"trailing token": `{"id":"1","op":"serve.status"} {}`,
 			"invalid utf8":   "{\"id\":\"1\xff\",\"op\":\"serve.status\"}",
 			"non-object":     `["1","serve.status"]`,
 		} {
-			var dst wireFrame
-			if err := decodeWireFrame([]byte(raw), &dst); err == nil {
+			if dst, err := decodeWireFrame([]byte(raw)); err == nil {
 				t.Errorf("decodeWireFrame(%s): expected error, got %+v", name, dst)
 			}
 		}

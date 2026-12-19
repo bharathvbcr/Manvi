@@ -876,8 +876,8 @@ func (s *SocketServer) serveWaiting(ctx context.Context, w *waiter, reader *bufi
 		if len(line) == 0 {
 			continue
 		}
-		var frame wireFrame
-		if decodeWireFrame(line, &frame) != nil || frame.ID == "" {
+		frame, frameErr := decodeWireFrame(line)
+		if frameErr != nil || frame.ID == "" {
 			if !s.reply(conn, Response{Error: badRequest("a waiting connection sends one request per line with an id")}) {
 				return nil, nil
 			}
