@@ -454,10 +454,13 @@ func TestBwrapArgvExistingVsNonexistentAndFailClosed(t *testing.T) {
 		denyNet     bool
 		proxyPort   int
 		wantSeccomp bool
+		// viaFile: the filter crosses pasta as a file a /bin/sh shim opens on
+		// fd 3, because pasta closes inherited descriptors.
+		viaFile bool
 	}{
 		{name: "DenyNetwork", denyNet: true, wantSeccomp: true},
 		{name: "EgressDenyAll", egress: EgressDenyAll, wantSeccomp: true},
-		{name: "EgressAllowlist", egress: EgressAllowlist, proxyPort: 18080, wantSeccomp: true},
+		{name: "EgressAllowlist", egress: EgressAllowlist, proxyPort: 18080, wantSeccomp: true, viaFile: true},
 		{name: "EgressOpen", egress: EgressOpen, denyNet: false, wantSeccomp: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -477,12 +480,26 @@ func TestBwrapArgvExistingVsNonexistentAndFailClosed(t *testing.T) {
 				if !strings.Contains(cmdStr, "--seccomp 3") {
 					t.Errorf("%s: missing --seccomp 3 in:\n%s", tc.name, cmdStr)
 				}
-				if len(wc.ExtraFiles) != 1 || wc.ExtraFiles[0] == nil {
-					t.Fatalf("%s: expected 1 seccomp ExtraFile, got %v", tc.name, wc.ExtraFiles)
-				}
-				gotBPF, rErr := io.ReadAll(wc.ExtraFiles[0])
-				if rErr != nil {
-					t.Fatalf("%s: reading seccomp pipe: %v", tc.name, rErr)
+				var gotBPF []byte
+				if tc.viaFile {
+					if len(wc.ExtraFiles) != 0 {
+						t.Fatalf("%s: pasta drops inherited descriptors, so no ExtraFile may carry the filter; got %v", tc.name, wc.ExtraFiles)
+					}
+					filterPath := seccompShimFilterPath(t, wc.Argv)
+					var rErr error
+					gotBPF, rErr = os.ReadFile(filterPath) // #nosec G304 -- the path WrapWithBwrapExec just created
+					if rErr != nil {
+						t.Fatalf("%s: reading seccomp filter file: %v", tc.name, rErr)
+					}
+				} else {
+					if len(wc.ExtraFiles) != 1 || wc.ExtraFiles[0] == nil {
+						t.Fatalf("%s: expected 1 seccomp ExtraFile, got %v", tc.name, wc.ExtraFiles)
+					}
+					var rErr error
+					gotBPF, rErr = io.ReadAll(wc.ExtraFiles[0])
+					if rErr != nil {
+						t.Fatalf("%s: reading seccomp pipe: %v", tc.name, rErr)
+					}
 				}
 				wantBPF, bErr := BuildDenyUnixSocketBPF(runtime.GOARCH)
 				if bErr != nil {
@@ -2351,7 +2368,9 @@ func TestBwrapAllowlistUsesPastaTransportWithSeccompAndNoSocketMount(t *testing.
 		"-u none",
 		"-U none",
 		"-T 18080",
-		"-- " + BwrapPath,
+		"-- " + seccompReopenShell + " -c",
+		seccompReopenArgv0 + " ",
+		" " + BwrapPath + " ",
 		"--seccomp 3",
 		"-- sh -c echo ok",
 	} {
@@ -2362,8 +2381,11 @@ func TestBwrapAllowlistUsesPastaTransportWithSeccompAndNoSocketMount(t *testing.
 	if strings.Contains(cmdStr, "python3") || strings.Contains(cmdStr, "manvi-px-") {
 		t.Fatalf("WrapWithBwrapExec(allowlist) must not reference python3 or proxy socket:\n%s", cmdStr)
 	}
-	if len(wc.ExtraFiles) != 1 || wc.ExtraFiles[0] == nil {
-		t.Fatalf("WrapWithBwrapExec(allowlist) expected 1 seccomp ExtraFile, got %v", wc.ExtraFiles)
+	if len(wc.ExtraFiles) != 0 {
+		t.Fatalf("WrapWithBwrapExec(allowlist) must not hand the filter over as an ExtraFile pasta would close, got %v", wc.ExtraFiles)
+	}
+	if _, err := os.Stat(seccompShimFilterPath(t, wc.Argv)); err != nil {
+		t.Fatalf("WrapWithBwrapExec(allowlist) seccomp filter file: %v", err)
 	}
 
 	// Empty EgressMode with positive ProxyPort implies EgressAllowlist.
@@ -3021,4 +3043,17 @@ func rawProxyRequestStatus(t *testing.T, addr, rawReq string) int {
 	}
 	_ = resp.Body.Close()
 	return resp.StatusCode
+}
+
+// seccompShimFilterPath returns the filter file the /bin/sh shim opens on fd 3,
+// failing the test when argv does not carry the shim.
+func seccompShimFilterPath(t *testing.T, argv []string) string {
+	t.Helper()
+	for i := 0; i+4 < len(argv); i++ {
+		if argv[i] == seccompReopenShell && argv[i+1] == "-c" && argv[i+2] == seccompReopenScript && argv[i+3] == seccompReopenArgv0 {
+			return argv[i+4]
+		}
+	}
+	t.Fatalf("argv carries no seccomp shim: %q", argv)
+	return ""
 }
