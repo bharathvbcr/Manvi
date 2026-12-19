@@ -393,6 +393,7 @@ func sandboxCommand(ctx context.Context, stdin io.Reader, stdout, stderr io.Writ
 				WorktreeRoot:           workDir,
 				ReadOnly:               readOnly,
 				WritableRoots:          opts.writableRoots,
+				AutoDiscoverSecrets:    true,
 				Runtime:                opts.runtimeKind,
 				Image:                  opts.image,
 				Limits:                 opts.limits,

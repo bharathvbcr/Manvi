@@ -808,6 +808,333 @@ func TestValidatePOSIXSocketPathUsesPOSIXRules(t *testing.T) {
 	}
 }
 
+func TestBuildContainerRunArgs_MasksRepoSecrets(t *testing.T) {
+	ws := t.TempDir()
+	envFile := filepath.Join(ws, ".env")
+	secretsDir := filepath.Join(ws, "secrets")
+	nestedDir := filepath.Join(secretsDir, "nested")
+	keyFile := filepath.Join(secretsDir, "key.pem")
+	nestedEnv := filepath.Join(nestedDir, ".env")
+
+	if err := os.MkdirAll(nestedDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(envFile, []byte("SECRET=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyFile, []byte("PRIVATE KEY\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(nestedEnv, []byte("NESTED=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	extraRoot := t.TempDir()
+	extraSecret := filepath.Join(extraRoot, "extra.pem")
+	if err := os.WriteFile(extraSecret, []byte("EXTRA KEY\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	spec := ContainerSpec{
+		WorktreeRoot:    ws,
+		WritableRoots:   []string{extraRoot},
+		Image:           "alpine:3.20",
+		Egress:          EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
+		RepoSecretDirs:  []string{nestedDir, secretsDir},
+		RepoSecretFiles: []string{envFile, keyFile, nestedEnv, extraSecret, filepath.Join(ws, "nonexistent.env")},
+	}
+
+	args, err := BuildContainerRunArgs(RuntimeDocker, spec, "", []string{"sh", "-c", "cat /workspace/.env"})
+	if err != nil {
+		t.Fatalf("BuildContainerRunArgs: %v", err)
+	}
+
+	// Secret directory must be masked with a read-only empty tmpfs mount.
+	wantTmpfs := "type=tmpfs,destination=/workspace/secrets,readonly"
+	tmpfsIdx := slices.Index(args, wantTmpfs)
+	if tmpfsIdx < 1 || args[tmpfsIdx-1] != "--mount" {
+		t.Errorf("missing --mount %q in %v", wantTmpfs, args)
+	}
+
+	// Top-level .env must be masked with a read-only /dev/null or empty-file mount.
+	foundEnvMask := false
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == "--volume" && strings.HasSuffix(args[i+1], ":/workspace/.env:ro") {
+			foundEnvMask = true
+			break
+		}
+	}
+	if !foundEnvMask {
+		t.Errorf("missing read-only mask for /workspace/.env in %v", args)
+	}
+
+	// Extra writable root secret file must also be masked.
+	wantExtraSuffix := ":" + filepath.ToSlash(filepath.Clean(extraSecret)) + ":ro"
+	foundExtraMask := false
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == "--volume" && strings.HasSuffix(args[i+1], wantExtraSuffix) {
+			foundExtraMask = true
+			break
+		}
+	}
+	if !foundExtraMask {
+		t.Errorf("missing read-only mask for extra writable root secret %q in %v", wantExtraSuffix, args)
+	}
+
+	// Nested entries inside /workspace/secrets must be skipped because /workspace/secrets is already masked.
+	for _, skipped := range []string{"/workspace/secrets/nested/.env", "/workspace/secrets/key.pem", "/workspace/secrets/nested"} {
+		for _, a := range args {
+			if strings.Contains(a, skipped) {
+				t.Errorf("nested secret %q should have been skipped (parent /workspace/secrets is masked), got arg %q in %v", skipped, a, args)
+			}
+		}
+	}
+
+	// ReadOnly workspaces must still mask secrets so untrusted workloads cannot read them.
+	roSpec := ContainerSpec{
+		WorktreeRoot:    ws,
+		ReadOnly:        true,
+		Image:           "alpine:3.20",
+		Egress:          EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
+		RepoSecretDirs:  []string{secretsDir},
+		RepoSecretFiles: []string{envFile},
+	}
+	roArgs, err := BuildContainerRunArgs(RuntimeDocker, roSpec, "", []string{"cat", "/workspace/.env"})
+	if err != nil {
+		t.Fatalf("BuildContainerRunArgs(ReadOnly): %v", err)
+	}
+	if !slices.Contains(roArgs, wantTmpfs) {
+		t.Errorf("ReadOnly workspace missing secret tmpfs %q in %v", wantTmpfs, roArgs)
+	}
+	if !slices.Contains(roArgs, "/dev/null:/workspace/.env:ro") {
+		t.Errorf("ReadOnly workspace missing secret file mask in %v", roArgs)
+	}
+
+	// Ephemeral empty mask file is honored on non-Linux, and Windows without a mask file fails closed.
+	maskFile, err := createEphemeralEmptyMaskFile()
+	if err != nil {
+		t.Fatalf("createEphemeralEmptyMaskFile: %v", err)
+	}
+	info, err := os.Stat(maskFile.Path)
+	if err != nil {
+		t.Fatalf("stat ephemeral mask file: %v", err)
+	}
+	if info.Size() != 0 {
+		t.Errorf("ephemeral mask file size = %d, want 0", info.Size())
+	}
+	nonLinuxSpec := roSpec
+	nonLinuxSpec.secretFileMaskPath = maskFile.Path
+	darwinArgs, err := buildContainerRunArgsForOS(RuntimeDocker, nonLinuxSpec, "", []string{"true"}, "darwin")
+	if err != nil {
+		t.Fatalf("buildContainerRunArgsForOS(darwin, maskFile): %v", err)
+	}
+	if !slices.Contains(darwinArgs, maskFile.Path+":/workspace/.env:ro") {
+		t.Errorf("darwin args missing ephemeral mask mount %q in %v", maskFile.Path+":/workspace/.env:ro", darwinArgs)
+	}
+	if err := maskFile.Close(); err != nil {
+		t.Fatalf("maskFile.Close: %v", err)
+	}
+	if _, err := os.Stat(maskFile.Path); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("ephemeral mask file still exists after Close: %v", err)
+	}
+	if err := maskFile.Close(); err != nil {
+		t.Errorf("second maskFile.Close returned error: %v", err)
+	}
+	if _, err := buildContainerRunArgsForOS(RuntimeDocker, roSpec, "", []string{"true"}, "windows"); err == nil {
+		t.Error("expected windows BuildContainerRunArgs without ephemeral mask file to fail closed")
+	}
+
+	// Requirement 6: fail closed on symlinks, intermediate symlinks, relative paths,
+	// paths outside mounted roots, and unsafe container path characters.
+	outsideFile := filepath.Join(t.TempDir(), "outside.env")
+	if err := os.WriteFile(outsideFile, []byte("OUT=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	commaFile := filepath.Join(ws, "bad,secret.env")
+	if err := os.WriteFile(commaFile, []byte("COMMA=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	failCases := []struct {
+		name  string
+		files []string
+		dirs  []string
+		want  string
+	}{
+		{
+			name:  "relative secret file",
+			files: []string{".env"},
+			want:  "must be an absolute path",
+		},
+		{
+			name:  "secret file outside mounted roots",
+			files: []string{outsideFile},
+			want:  "outside mounted roots",
+		},
+		{
+			name:  "unsafe comma in destination path",
+			files: []string{commaFile},
+			want:  "unsafe character",
+		},
+	}
+
+	if runtime.GOOS != "windows" {
+		symFile := filepath.Join(ws, "link.env")
+		if err := os.Symlink(envFile, symFile); err != nil {
+			t.Fatal(err)
+		}
+		symDir := filepath.Join(ws, "link-secrets")
+		if err := os.Symlink(secretsDir, symDir); err != nil {
+			t.Fatal(err)
+		}
+		failCases = append(failCases,
+			struct {
+				name  string
+				files []string
+				dirs  []string
+				want  string
+			}{
+				name:  "symlink secret file",
+				files: []string{symFile},
+				want:  "refusing symlink secret path",
+			},
+			struct {
+				name  string
+				files []string
+				dirs  []string
+				want  string
+			}{
+				name: "symlink secret dir",
+				dirs: []string{symDir},
+				want: "refusing symlink secret path",
+			},
+			struct {
+				name  string
+				files []string
+				dirs  []string
+				want  string
+			}{
+				name:  "intermediate symlink traversal",
+				files: []string{filepath.Join(symDir, "key.pem")},
+				want:  "traverses a symlink",
+			},
+		)
+	}
+
+	for _, tc := range failCases {
+		t.Run(tc.name, func(t *testing.T) {
+			badSpec := ContainerSpec{
+				WorktreeRoot:    ws,
+				Image:           "alpine:3.20",
+				Egress:          EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
+				RepoSecretFiles: tc.files,
+				RepoSecretDirs:  tc.dirs,
+			}
+			_, err := BuildContainerRunArgs(RuntimeDocker, badSpec, "", []string{"true"})
+			if err == nil {
+				t.Fatalf("expected fail-closed error for %s, got nil", tc.name)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error for %s = %q, want substring %q", tc.name, err.Error(), tc.want)
+			}
+		})
+	}
+}
+
+func TestWrapContainerCommand_AutoDiscoversSecrets(t *testing.T) {
+	oldRunner := containerExecRunner
+	t.Cleanup(func() { containerExecRunner = oldRunner })
+	containerExecRunner = func(_ context.Context, binary string, _ []string) (string, string, error) {
+		if binary == "docker" {
+			return "27.0.0", "", nil
+		}
+		return "", "not found", errors.New("not found")
+	}
+
+	ws := t.TempDir()
+	envFile := filepath.Join(ws, ".env")
+	secretsDir := filepath.Join(ws, "secrets")
+	nestedDir := filepath.Join(secretsDir, "nested")
+	keyFile := filepath.Join(secretsDir, "key.pem")
+	nestedEnv := filepath.Join(nestedDir, ".env")
+	normalFile := filepath.Join(ws, "main.go")
+
+	if err := os.MkdirAll(nestedDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(envFile, []byte("API_KEY=top-secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyFile, []byte("PRIVATE KEY\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(nestedEnv, []byte("NESTED=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(normalFile, []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	wrapped, err := WrapContainerCommand(context.Background(), ContainerSpec{
+		WorktreeRoot:        ws,
+		Runtime:             RuntimeDocker,
+		Image:               "alpine:3.20",
+		Egress:              EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
+		AutoDiscoverSecrets: true,
+	}, []string{"sh", "-c", "cat /workspace/.env"})
+	if err != nil {
+		t.Fatalf("WrapContainerCommand(AutoDiscoverSecrets): %v", err)
+	}
+	defer func() {
+		if cErr := wrapped.Close(); cErr != nil {
+			t.Errorf("wrapped.Close: %v", cErr)
+		}
+	}()
+
+	wantTmpfs := "type=tmpfs,destination=/workspace/secrets,readonly"
+	tmpfsIdx := slices.Index(wrapped.Argv, wantTmpfs)
+	if tmpfsIdx < 1 || wrapped.Argv[tmpfsIdx-1] != "--mount" {
+		t.Errorf("missing auto-discovered --mount %q in %v", wantTmpfs, wrapped.Argv)
+	}
+
+	foundEnvMask := false
+	for i := 0; i+1 < len(wrapped.Argv); i++ {
+		if wrapped.Argv[i] == "--volume" && strings.HasSuffix(wrapped.Argv[i+1], ":/workspace/.env:ro") {
+			foundEnvMask = true
+			break
+		}
+	}
+	if !foundEnvMask {
+		t.Errorf("missing auto-discovered read-only mask for /workspace/.env in %v", wrapped.Argv)
+	}
+
+	// Normal source files must not be masked, and nested entries under secrets/ must be skipped.
+	for _, unexpected := range []string{"/workspace/main.go", "/workspace/secrets/key.pem", "/workspace/secrets/nested/.env"} {
+		for _, a := range wrapped.Argv {
+			if strings.Contains(a, unexpected) {
+				t.Errorf("unexpected mount arg %q containing %q in %v", a, unexpected, wrapped.Argv)
+			}
+		}
+	}
+
+	// Explicit secret lists bypass auto-discovery rescanning.
+	explicitWrapped, err := WrapContainerCommand(context.Background(), ContainerSpec{
+		WorktreeRoot:        ws,
+		Runtime:             RuntimeDocker,
+		Image:               "alpine:3.20",
+		Egress:              EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
+		AutoDiscoverSecrets: true,
+		RepoSecretFiles:     []string{envFile},
+	}, []string{"true"})
+	if err != nil {
+		t.Fatalf("WrapContainerCommand(explicit RepoSecretFiles): %v", err)
+	}
+	defer func() { _ = explicitWrapped.Close() }()
+	if slices.Contains(explicitWrapped.Argv, wantTmpfs) {
+		t.Errorf("explicit RepoSecretFiles should not trigger auto-discovery of secrets/ dir: %v", explicitWrapped.Argv)
+	}
+}
+
 func mustSBPLString(t *testing.T, s string) string {
 	t.Helper()
 	q, err := sbplString(s)
