@@ -418,7 +418,11 @@ func (r *Registry) requestOverride(ctx context.Context, call tools.Call) tools.R
 			return unavailable("policy decision", writeErr)
 		}
 		if !writeDecision.Blocked() {
-			if delDec, delErr := r.deps.Gate.EvaluateWrite(target, task, dc.OpDelete); delErr == nil && delDec.Blocked() {
+			delDec, delErr := r.deps.Gate.EvaluateWrite(target, task, dc.OpDelete)
+			if delErr != nil {
+				return unavailable("policy decision", delErr)
+			}
+			if delDec.Blocked() {
 				writeDecision = delDec
 				op = dc.OpDelete
 			}
