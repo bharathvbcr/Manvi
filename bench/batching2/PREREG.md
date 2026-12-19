@@ -163,3 +163,19 @@ The trail fixture is synthetic, built to make dependent lookups; how often real 
 shape is not measured here. The nudge is one wording. A percentile bootstrap on 120
 heavy-tailed deltas is still an approximation, which is why the C2 gate exists. Haiku's
 search path varies by run (the first study saw 191k to 320k tokens on one task).
+
+## Amendment: answer keys re-pinned to the current tool surface
+
+After the 600 runs, the code the code-reading keys point at moved, and
+`test_batching2.py` (which checks every key against the source it names) went red:
+`devcouncil_script` was removed (128f16ec), so `chain-batch-switch` items 4 and 5
+(`ScriptToolName`, `scriptMaxSteps`) now name `BatchToolName` and `MaxBatchCalls`
+(`manvi/tools/tools.go`); the refuse mode of the serial-lookup rule was removed (14d0f82f),
+so `chain-serial-rule` now follows the passive `telemetry/serial_lookup` event that replaced
+it (six items, six facts, as before); and `maxLoadBytes` moved to `manvi/session/store_legacy.go`.
+The arms, the nudge text (arm S still names `devcouncil_script`, as it did when it was run),
+the schedule and the analysis are untouched. `results/runs.jsonl` was graded under the keys
+in force when it was written and is not regraded: its `chain-batch-switch` and
+`chain-serial-rule` rows describe a tree that no longer exists, and a fresh run of this
+study would need the removed tool back to run arm S.
+

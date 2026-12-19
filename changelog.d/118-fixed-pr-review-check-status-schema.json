@@ -1,0 +1,5 @@
+{
+  "kind": "fixed",
+  "consumers": ["serve"],
+  "summary": "`work.review.pr` now emits an explicit `affected_tests` `not_run` verification check entry whenever `run_affected_tests` is requested and zero test paths are resolved, distinguishing nil blast, incomplete/unattributed blast, and clean complete blast; `pr_review_gate` also consumes DevCouncil's `devcouncil.pr_gate/v2` `checks` entries for coverage status, reviewer prompt context, and verdict floors."
+}

@@ -15,6 +15,7 @@ import (
 	mapclient "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
+	"github.com/bharathvbcr/Manvi/manvi/internal/execfile"
 	"github.com/bharathvbcr/Manvi/manvi/sandbox"
 )
 
@@ -135,7 +136,7 @@ func resolveExternalVerifyBinary(root, argv0 string) (string, error) {
 	if statErr != nil {
 		return "", fmt.Errorf("stat verification command %q: %w", canonical, statErr)
 	}
-	if info.IsDir() || info.Mode()&0o111 == 0 {
+	if !execfile.Runnable(canonical, info) {
 		return "", fmt.Errorf("verification command %q is not an executable file", canonical)
 	}
 	return canonical, nil
@@ -563,15 +564,19 @@ func (m *PRReviewModule) runPRVerificationChecks(
 	return PRReviewVerification{Checks: checks}
 }
 
+// affectedTestsZeroPathsReason returns a distinct, privacy-safe reason when
+// run_affected_tests was requested and zero test paths were discovered.
 func affectedTestsZeroPathsReason(blast *mapclient.Blast) string {
-	switch {
-	case blast == nil:
-		return "DevMap blast was unavailable or skipped; no affected test paths were discovered"
-	case !blast.Complete || len(blast.Unavailable) > 0 || len(blast.Unattributed) > 0:
-		return "DevMap blast was incomplete; no affected test paths were discovered"
-	default:
-		return "complete DevMap blast discovered zero affected test paths"
+	if blast == nil {
+		return "devmap blast unavailable; no affected test paths could be discovered"
 	}
+	if !blast.Complete || len(blast.Unavailable) > 0 || len(blast.Unattributed) > 0 {
+		return fmt.Sprintf(
+			"devmap blast incomplete (complete=%t, unavailable=%d, unattributed=%d); zero affected test paths discovered",
+			blast.Complete, len(blast.Unavailable), len(blast.Unattributed),
+		)
+	}
+	return "devmap blast complete; zero affected test paths discovered"
 }
 
 func runAffectedTestsInDir(ctx context.Context, root string, testPaths []string, runner PRVerifyCmdRunner) []PRVerificationCheck {
