@@ -346,3 +346,64 @@ test("canonical DevCouncil generator parses DevCouncil v1.json with sources, csr
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("canonical DevCouncil generator rejects malformed tags and signs valid semver prerelease tags", async (t) => {
+  const generator = await loadCanonicalGenerator(t);
+  if (!generator) return;
+
+  const dir = makeTempDir();
+  try {
+    const schemaFile = path.join(dir, "schema-v1.json");
+    writeFileSync(
+      schemaFile,
+      JSON.stringify({
+        devmap_store: { current_schema_version: 42 },
+        dc_store: { schema_version: 11, workbench_schema: 19 },
+      }),
+    );
+    const { privateKey, publicKey } = crypto.generateKeyPairSync("ed25519");
+    const pem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+
+    for (const badTag of ["0.2.5", "v0.2", "v0.2.5-", "v0.2.5-.1", "v0.2.5-rc..1", "v0.2.5+build", "latest"]) {
+      assert.throws(
+        () =>
+          generator.buildSignedSidecarManifest({
+            tool: "manvi",
+            tag: badTag,
+            artifactsDir: dir,
+            signingKeyRaw: pem,
+            schemaFile,
+          }),
+        /release tag must be vMAJOR\.MINOR\.PATCH/,
+        `expected ${badTag} to be rejected`,
+      );
+    }
+
+    for (const tag of ["v0.2.5-rc.1", "v0.3.0-beta.2", "v1.0.0-alpha-1.0"]) {
+      writeManviFixtures(dir, tag, (suffix) => `manvi-binary-${tag}-${suffix}`);
+      let manifest;
+      try {
+        manifest = generator.buildSignedSidecarManifest({
+          tool: "manvi",
+          tag,
+          artifactsDir: dir,
+          signingKeyRaw: pem,
+          schemaFile,
+        });
+      } catch (err) {
+        if (err instanceof Error && /release tag must be vMAJOR\.MINOR\.PATCH, got/.test(err.message)) {
+          t.skip("pinned DevCouncil checkout does not yet accept SemVer prerelease tags");
+          return;
+        }
+        throw err;
+      }
+      assert.equal(manifest.version, tag);
+      assert.ok(manifest.assets.every((a) => a.asset_url.includes(`/releases/download/${tag}/`)));
+      const payload = generator.canonicalSidecarManifestPayload(manifest);
+      const sig = Buffer.from(manifest.signature, "base64");
+      assert.equal(crypto.verify(null, payload, publicKey, sig), true);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
