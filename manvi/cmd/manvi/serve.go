@@ -306,6 +306,7 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 			SessionStore:          session.NewStore(reviewSessionsDir()),
 			SigningKeyID:          prReviewKeyID,
 			SigningKey:            prReviewPrivKey,
+			LappiFirstPass:        serve.NewDefaultLappiPRAdapter(os.Getenv),
 		},
 	}
 	modules := []serve.Module{

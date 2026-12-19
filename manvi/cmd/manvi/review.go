@@ -53,6 +53,8 @@ Flags:
                              no consent (default: $MANVI_PR_REVIEW_ALLOW_EGRESS)
   --no-devmap                Disable DevMap blast, context, and tools (ablation mode)
   --no-devcouncil            Disable DevCouncil pr-gate, dcverify, and dcgrep (ablation mode)
+  --no-lappi                 Disable Lappi-PR first-pass triage (ablation mode)
+  --lappi-shadow             Run Lappi-PR first-pass triage in shadow mode alongside full review
   --json                     Emit serve.PRReviewResult as JSON on stdout
   -h, --help                 Show this help
 
@@ -210,6 +212,8 @@ func reviewCommandWithModule(ctx context.Context, out, notes io.Writer, reg *fla
 		allowEgress    string
 		noDevMap       bool
 		noDevCouncil   bool
+		noLappi        bool
+		lappiShadow    bool
 		asJSON         bool
 		showHelp       bool
 	)
@@ -235,6 +239,8 @@ func reviewCommandWithModule(ctx context.Context, out, notes io.Writer, reg *fla
 	fs.StringVar(&allowEgress, "allow-egress", "", "consent to send the redacted review to this endpoint class (aws_bedrock or anthropic_api)")
 	fs.BoolVar(&noDevMap, "no-devmap", false, "disable DevMap blast, context, and tools (ablation mode)")
 	fs.BoolVar(&noDevCouncil, "no-devcouncil", false, "disable DevCouncil pr-gate, dcverify, and dcgrep (ablation mode)")
+	fs.BoolVar(&noLappi, "no-lappi", false, "disable Lappi-PR first-pass triage (ablation mode)")
+	fs.BoolVar(&lappiShadow, "lappi-shadow", false, "run Lappi-PR first-pass triage in shadow mode alongside full review")
 	fs.BoolVar(&asJSON, "json", false, "emit PRReviewResult as JSON")
 	fs.BoolVar(&showHelp, "help", false, "show help")
 	fs.BoolVar(&showHelp, "h", false, "show help")
@@ -358,6 +364,8 @@ func reviewCommandWithModule(ctx context.Context, out, notes io.Writer, reg *fla
 		RunAffectedTests:  &affectedTests,
 		DisableDevMap:     noDevMap,
 		DisableDevCouncil: noDevCouncil,
+		DisableLappi:      noLappi,
+		LappiShadow:       lappiShadow,
 		BudgetEnvelope: serve.PRReviewBudgetEnvelope{
 			MaxSpendNanoUSD: spendCeiling,
 			LedgerPath:      strings.TrimSpace(ledgerPath),
@@ -455,6 +463,7 @@ func buildCLIReviewModule(reg *flags.Registry, storeDB string, allowVerification
 			AllowVerificationExec: allowVerificationExec,
 			SigningKeyID:          keyID,
 			SigningKey:            privKey,
+			LappiFirstPass:        serve.NewDefaultLappiPRAdapter(os.Getenv),
 		},
 	}
 	return mod, cleanup, nil
@@ -482,6 +491,25 @@ func writeReviewProse(out io.Writer, res serve.PRReviewResult) {
 			} else {
 				_, _ = fmt.Fprintf(out, "  [%s] %s\n", f.Severity, f.Summary)
 			}
+		}
+	}
+	if res.LappiFirstPass != nil {
+		lp := res.LappiFirstPass
+		_, _ = fmt.Fprintf(out, "\nLappi first-pass: reading=%s decision=%s escalated=%v", lp.Reading, lp.Decision, lp.Escalated)
+		if lp.Kind != "" {
+			_, _ = fmt.Fprintf(out, " kind=%s", lp.Kind)
+		}
+		if lp.EscalationReason != "" {
+			_, _ = fmt.Fprintf(out, " reason=%s", lp.EscalationReason)
+		}
+		if lp.LatencyMS > 0 {
+			_, _ = fmt.Fprintf(out, " latency=%dms", lp.LatencyMS)
+		}
+		_, _ = fmt.Fprintln(out)
+		if lp.ShadowComparison != nil {
+			sc := lp.ShadowComparison
+			_, _ = fmt.Fprintf(out, "  shadow: would_skip=%v findings=%d blocking_or_major=%d missed=%v\n",
+				sc.WouldHaveSkippedReviewers, sc.FullReviewFindingsCount, sc.FullReviewBlockingOrMajorCount, sc.MissedFinding)
 		}
 	}
 	if res.Verification != nil && len(res.Verification.Checks) > 0 {
