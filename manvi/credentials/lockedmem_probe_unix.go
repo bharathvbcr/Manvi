@@ -29,3 +29,16 @@ func probeLockedMemory(pages int) error {
 	}
 	return lockErr
 }
+
+// lockedMemoryRemediation reports the current RLIMIT_MEMLOCK soft/hard limits
+// and explicit remediation steps for constrained containers or headless VMs.
+func lockedMemoryRemediation() string {
+	var rl unix.Rlimit
+	if err := unix.Getrlimit(unix.RLIMIT_MEMLOCK, &rl); err == nil {
+		return fmt.Sprintf(
+			"RLIMIT_MEMLOCK soft=%d hard=%d bytes; raise memlock limit (e.g. 'ulimit -l unlimited' or container '--ulimit memlock=-1') or centralize locked-memory credentials in the per-VM credential broker",
+			rl.Cur, rl.Max,
+		)
+	}
+	return "raise RLIMIT_MEMLOCK (e.g. 'ulimit -l unlimited' or container '--ulimit memlock=-1') or centralize locked-memory credentials in the per-VM credential broker"
+}
