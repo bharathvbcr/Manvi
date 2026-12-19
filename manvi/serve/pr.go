@@ -1,20 +1,16 @@
 package serve
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
-	"github.com/bharathvbcr/Manvi/manvi/childenv"
+	"github.com/bharathvbcr/Manvi/manvi/internal/waylodepr"
 )
 
 const (
@@ -27,8 +23,7 @@ const (
 	// OpPRExecute executes an approval-gated PR plan via `waylode-worktree pr apply --json`.
 	OpPRExecute = "pr.execute"
 
-	waylodeWorktreeEnvBinary = "MANVI_WAYLODE_WORKTREE_BINARY"
-	prCommandTimeout         = 2 * time.Minute
+	prCommandTimeout = 2 * time.Minute
 )
 
 // PRRunner invokes `waylode-worktree pr ... --json` and returns raw JSON output.
@@ -118,44 +113,10 @@ func (m PRModule) runCLI(ctx context.Context, root string, args []string) (json.
 }
 
 func defaultRunWaylodeWorktree(ctx context.Context, root string, args []string) (json.RawMessage, error) {
-	bin := strings.TrimSpace(os.Getenv(waylodeWorktreeEnvBinary))
-	if bin == "" {
-		bin = "waylode-worktree"
-	}
-	resolved, err := exec.LookPath(bin)
+	raw, err := waylodepr.Run(ctx, root, args, prCommandTimeout)
 	if err != nil {
-		return nil, fmt.Errorf("waylode-worktree binary not found (%s): %w", bin, err)
+		return nil, err
 	}
-	// cmd.Dir is the agent-writable repository root, so a relative resolution
-	// (an operator value or a PATH entry such as ".") would run an agent-written
-	// file. Only an absolute path is executed.
-	if !filepath.IsAbs(resolved) {
-		return nil, fmt.Errorf("waylode-worktree binary %q resolved to the relative path %q; set %s to an absolute path", bin, resolved, waylodeWorktreeEnvBinary)
-	}
-	runCtx, cancel := context.WithTimeout(ctx, prCommandTimeout)
-	defer cancel()
-
-	fullArgs := append([]string{"pr"}, args...)
-	fullArgs = append(fullArgs, "--repo", root, "--json")
-
-	// #nosec G204 -- resolved binary is an explicit operator-configured tool (`waylode-worktree`) with fixed argv.
-	cmd := exec.CommandContext(runCtx, resolved, fullArgs...)
-	cmd.Dir = root
-	cmd.Env = childenv.Inherit()
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		msg := strings.TrimSpace(stderr.String())
-		if msg == "" {
-			msg = strings.TrimSpace(stdout.String())
-		}
-		if msg == "" {
-			msg = err.Error()
-		}
-		return nil, fmt.Errorf("waylode-worktree pr failed: %s", msg)
-	}
-	raw := bytes.TrimSpace(stdout.Bytes())
 	if !json.Valid(raw) {
 		return nil, errors.New("waylode-worktree pr returned non-JSON output")
 	}

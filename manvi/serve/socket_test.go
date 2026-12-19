@@ -711,7 +711,10 @@ func TestSocketNewClientAfterTheControllerDisconnectedIsServedWithoutATakeover(t
 // flight. Those requests are given the grace and then cancelled, and a waiting
 // client promotes automatically once draining finishes.
 func TestSocketSlotIsFreeOnlyOnceTheOldControllersRequestsAreOver(t *testing.T) {
-	setForTest(t, &disconnectGrace, 200*time.Millisecond)
+	// Long enough that a loaded host still sees the draining state before the
+	// grace runs out: the server notices A's close asynchronously, so the status
+	// below may first say "active" and has to wait for "draining".
+	setForTest(t, &disconnectGrace, 2*time.Second)
 	mod := newHoldModule()
 	h := startSocketServer(t, SocketConfig{Options: Options{Modules: []Module{mod}}})
 	a := h.dial()
@@ -723,6 +726,10 @@ func TestSocketSlotIsFreeOnlyOnceTheOldControllersRequestsAreOver(t *testing.T) 
 	// While A is draining in disconnectGrace, B can inspect status immediately
 	// and sees the controller draining without cancelling A early.
 	status := socketResult[ServeStatusResult](t, b.call(OpServeStatus, nil))
+	for deadline := time.Now().Add(disconnectGrace / 2); status.ControllerState == ControllerStateActive && time.Now().Before(deadline); {
+		time.Sleep(5 * time.Millisecond)
+		status = socketResult[ServeStatusResult](t, b.call(OpServeStatus, nil))
+	}
 	if status.Controller || !status.HasController || status.ControllerState != ControllerStateDraining || status.WaitingClients != 1 {
 		t.Fatalf("status during disconnectGrace: %+v", status)
 	}

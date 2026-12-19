@@ -251,3 +251,33 @@ func decodeWireObject(raw json.RawMessage, maxBytes int) (map[string]json.RawMes
 	}
 	return fields, nil
 }
+
+// validateWireParamsStructure enforces Protocol 1 structural JSON guarantees
+// for a non-empty wire request parameter payload: valid UTF-8 (including no
+// lone surrogate escapes), single JSON object framing (rejecting null, arrays,
+// primitives), no trailing tokens, and — unless deferDuplicateCheck is true —
+// recursive duplicate-key rejection.
+func validateWireParamsStructure(raw json.RawMessage, deferDuplicateCheck bool) error {
+	if !utf8.Valid(raw) {
+		return errors.New("request params contain invalid UTF-8")
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return errors.New("request params must be a JSON object")
+	}
+	var opts []jsontext.Options
+	if deferDuplicateCheck {
+		opts = append(opts, jsontext.AllowDuplicateNames(true))
+	}
+	dec := jsontext.NewDecoder(bytes.NewReader(trimmed), opts...)
+	if _, err := dec.ReadValue(); err != nil {
+		return err
+	}
+	if _, err := dec.ReadToken(); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return errors.New("request params contain trailing data")
+		}
+		return err
+	}
+	return nil
+}

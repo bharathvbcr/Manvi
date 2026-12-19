@@ -382,19 +382,25 @@ func (r *Registry) scopedDiff(ctx context.Context, paths []string, baseline Base
 	// and a file the turn created is in the second tree, so the untracked
 	// special case below is not needed for this path either.
 	if baseline.Captured() {
-		if after, err := r.treeAfter(ctx, baseline, paths); err == nil {
-			args := append([]string{"diff", baseline.Tree, after, "--"}, paths...)
-			out, note, err := runGitCapped(ctx, r.deps.Root, maxGitCaptureBytes, args...)
-			if err == nil {
-				var notes []string
-				if note != "" {
-					out = trimPartialLine(out)
-					notes = append(notes, fmt.Sprintf(
-						"scoped_diff: %s; the gates read only the part above that cap, so the "+
-							"rest of the change was not covered", note))
-				}
-				return out, notes, nil
+		var out, note string
+		var ok bool
+		if out, note, ok = r.diffFromSeed(ctx, baseline, paths); !ok {
+			if after, err := r.writeWorktreeTree(ctx); err == nil {
+				args := append([]string{"diff", baseline.Tree, after, "--"}, paths...)
+				var diffErr error
+				out, note, diffErr = runGitCapped(ctx, r.deps.Root, maxGitCaptureBytes, args...)
+				ok = diffErr == nil
 			}
+		}
+		if ok {
+			var notes []string
+			if note != "" {
+				out = trimPartialLine(out)
+				notes = append(notes, fmt.Sprintf(
+					"scoped_diff: %s; the gates read only the part above that cap, so the "+
+						"rest of the change was not covered", note))
+			}
+			return out, notes, nil
 		}
 		// Falling through is not silent: the note appended below says the
 		// diff that follows is against the last commit, not the baseline.

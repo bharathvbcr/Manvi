@@ -258,6 +258,7 @@ there and these programs run outside the gate. Otherwise the program is reported
 | `MANVI_GREP_BINARY` | `dcgrep` | repository search |
 | `MANVI_REDACT_BINARY` | `dcredact` | egress redaction for `work.review.pr` in `manvi serve`; a binary inside the reviewed checkout is refused. When none is found, a review sent to a `loopback` provider runs DevCouncil's built-in patterns alone, and a review sent anywhere else is refused unless `MANVI_PR_REVIEW_ALLOW_BUILTIN_REDACTION` is set (the review result's and the signed attestation's `redaction` field says which layer ran) |
 | `MANVI_WAYLODE_WORKTREE_BINARY` | `waylode-worktree` | the `devcouncil_pr_*` tools and the `pr.*` serve operations (`waylode-worktree pr ... --json`); the resolved path must be absolute, so a relative value or `PATH` entry is refused rather than run from the repository |
+| `MANVI_WAYLODE_PR_ACTIVE` | unset | set by Manvi, not the operator: each `waylode-worktree pr` child is started with it naming the call (`pr sync`). A Manvi that inherits it refuses to run `waylode-worktree pr` again, with an error saying the `waylode-worktree` on `PATH` routes `pr` back to Manvi, rather than looping |
 | `MANVI_CLAUDE_BINARY` | `claude` | managed Claude coding-agent runs in `manvi serve`; must be the CLI (native, or a node/bun/deno launcher), not a shell wrapper. Unset, the first launchable `claude` on `PATH` is used, then the highest version under `$XDG_DATA_HOME/claude/versions` or `~/.local/share/claude/versions`; a wrapper is skipped. A release build takes a candidate only from outside the project root and working directory, like every other tool binary |
 | `MANVI_AGY_BINARY` | `agy` | managed Antigravity (`agy acp`, Agent Client Protocol over stdio) coding-agent runs in `manvi serve`; must be the CLI itself (native image or a node/bun/deno launcher), not a shell wrapper. Unset, a launchable `agy` on `PATH` or in a native install directory (`~/.local/bin`, `~/.antigravity/antigravity/bin`) is used; a wrapper is skipped |
 | `MANVI_WAYLODE_MCP_BINARY` | `waylode-mcp` | managed runs in `manvi serve`: when it (or, when unset, `MANVI_GITPULSE_MCP_BINARY` / `gitpulse-mcp`) resolves to an absolute path of an executable file, every managed `codex`, `agy`, and `claude` session is given it as an MCP server named `waylode`, with no arguments, in every mode except `inspect`, which gets only the read-only `devmap` server (owner decision, 2026-11-19). When `devmap` is also attached, Manvi passes `WAYLODE_MCP_NO_DEVMAP=1` to `waylode` so `devmap_*` tools are never registered twice. Unresolved, no MCP server is passed and nothing is reported. This widens what a managed session can reach: Manvi passes the server and does not filter its tools, and Waylode's MCP surface includes task-board and worktree write tools, terminal spawn and send, agent messaging and `browser_open` as well as reads. Whether the agent asks for permission before an MCP tool call depends on the agent's own mode and is not verified here (`bypass` asks for nothing). To opt out, point this variable at a path that is not an executable file (setting `MANVI_WAYLODE_MCP_BINARY` blocks fallback to `MANVI_GITPULSE_MCP_BINARY` / `gitpulse-mcp`). A managed `claude` session is started with `--strict-mcp-config`, so the operator's own user-level and plugin MCP servers do not load there (agy already runs with `--include-default-customizations=false`) |
@@ -348,7 +349,7 @@ is still honoured, because naming a root is a deliberate act.
 
 | Variable | Effect |
 |---|---|
-| `MANVI_RESEARCH_TASK_ROUTER` | `1` turns on the Study 003 task-aware DevMap router and selective fan-out prototype (`manvi/agents/research_task_router.go`, `docs/research/003-task-aware-routing-and-selective-fanout.md`). Any other value, or unset, keeps the static `Route`. |
+| `MANVI_EXP_TASK_ROUTER` | `1` turns on the Study 003 task-aware DevMap router and selective fan-out prototype (`manvi/agents/research_task_router.go`, `docs/research/task-router.md`, `docs/research/003-task-aware-routing-and-selective-fanout.md`). Any other value, or unset, keeps the static `Route`. |
 
 **Terminal and display.** Conventions of the terminal, not of this harness, except
 `MANVI_FX`, `MANVI_TERM_TITLE` and `MANVI_TERM_PROGRESS`.
@@ -444,6 +445,20 @@ not part of the shipped binary.
 
 Only the harnesses named in `--harnesses` run (default `manvi`); a CLI found on `PATH` is never added. Every external harness binary is resolved to an absolute path and must answer `--version` with exit 0 within 10 seconds, or it is recorded as unavailable and left out of the compared arms. The version it prints is stamped as `protocol.harness_version` on its episodes.
 | `MH_UNCONTAINED_SHELL` | unset | `1`, `true` or `yes` lets the runner start without a working OS containment backend (the same opt-out as `--allow-uncontained`), and is passed to the grader when that opt-out is in force. Unset, a failed containment self-probe stops the run. |
+
+**Accepted, not read.** Manvi's own scripts and CI workflows set these for themselves
+(`verify.sh`, `verify.yml`, `release.yml`, `scripts/release-consumer-gate.sh`). No Go code
+reads them, but the `manvi` binary and the test binaries those scripts start inherit them,
+and the unknown-variable check refuses any `MANVI_*` name it does not know. So
+`manvi/internal/scriptenv` declares them as accepted, every package that builds the flag
+registry links it, and its tests fail when a script gains a `MANVI_*` name that is not
+accepted or a registry builder does not link the declarations.
+
+| Variable | Set by | Effect |
+|---|---|---|
+| `MANVI_FOOTPRINT_SUMMARY` | `verify.yml`, every leg | File `scripts/check-footprint-perf.sh` writes its Markdown summary to. |
+| `MANVI_SERVE_DOCS_OUT`, `MANVI_UPDATE_SERVE_DOCS` | `verify.sh` | Where the serve host-plane doc generator's test writes, and whether it rewrites the committed doc. |
+| `MANVI_ARTIFACT_NAME`, `MANVI_BINARY_SHA256`, `MANVI_BINARY_URL`, `MANVI_CONSUMER_DISPATCH_TOKEN`, `MANVI_RUN_ATTEMPT`, `MANVI_RUN_ID` | `release.yml`, `release-consumer-gate.sh` | The release run and the candidate binary it hands to the consumer gate. |
 
 <!-- BEGIN GENERATED: flag-catalog -->
 | Flag Key | Environment Variable | Default | Safety Critical | Mutability | Description |

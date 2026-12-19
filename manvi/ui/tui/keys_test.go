@@ -109,8 +109,8 @@ func TestAnUnboundKeyIsNoCommand(t *testing.T) {
 }
 
 // TestNoUnintendedGlobalShadowing enforces that no binding in CtxPrompt,
-// CtxTextEdit, CtxOverlay, or CtxApproval shadows a CtxGlobal chord outside
-// an explicit, documented allowlist.
+// CtxTextEdit, CtxOverlay, CtxApproval, or CtxDashboard shadows a CtxGlobal
+// chord outside an explicit, documented allowlist.
 func TestNoUnintendedGlobalShadowing(t *testing.T) {
 	globalKeys := map[string]Cmd{}
 	for _, b := range bindings {
@@ -141,10 +141,11 @@ func TestNoUnintendedGlobalShadowing(t *testing.T) {
 	}
 
 	checked := map[Context]bool{
-		CtxPrompt:   true,
-		CtxTextEdit: true,
-		CtxOverlay:  true,
-		CtxApproval: true,
+		CtxPrompt:    true,
+		CtxTextEdit:  true,
+		CtxOverlay:   true,
+		CtxApproval:  true,
+		CtxDashboard: true,
 	}
 	for _, b := range bindings {
 		if !checked[b.Ctx] {
@@ -428,5 +429,66 @@ func TestHelpOverlayHasTextEditingSection(t *testing.T) {
 	}
 	if !foundPaste {
 		t.Fatal("HelpOverlay missing ctrl+v paste binding")
+	}
+}
+
+func TestHelpOverlayIncludesScrollKeysAndSlashCommands(t *testing.T) {
+	a, _ := newTestApp()
+	key(a, "f1")
+	if a.overlay == nil || a.overlay.Kind != OverlayHelp {
+		t.Fatalf("f1 did not open HelpOverlay: %+v", a.overlay)
+	}
+	ov := a.overlay
+
+	labels := map[string]bool{}
+	var sawSlashHeader bool
+	for _, it := range ov.items {
+		if it.Header && strings.Contains(it.Label, "Slash Commands") {
+			sawSlashHeader = true
+		}
+		labels[it.Label] = true
+	}
+	if !sawSlashHeader {
+		t.Fatal("HelpOverlay missing Slash Commands section header")
+	}
+
+	// All CtxScrollback and CtxInspector scroll keys must have non-empty labels and appear in HelpOverlay.
+	for _, b := range allBindings() {
+		if b.Ctx != CtxScrollback && b.Ctx != CtxInspector {
+			continue
+		}
+		if b.Label == "" {
+			t.Errorf("binding %v (%v) in %s has empty Label", b.Keys, b.Cmd, ctxName(b.Ctx))
+		}
+		wantKey := strings.Join(b.Keys, " / ")
+		if !labels[wantKey] {
+			t.Errorf("HelpOverlay missing %s binding %q (%s)", ctxName(b.Ctx), wantKey, b.Label)
+		}
+	}
+
+	// Slash commands from menuCommands() must appear in HelpOverlay.
+	for _, spec := range a.menuCommands() {
+		wantLbl := "/" + spec.Name
+		if spec.Args != "" {
+			wantLbl += " " + spec.Args
+		}
+		if !labels[wantLbl] {
+			t.Errorf("HelpOverlay missing slash command %q", wantLbl)
+		}
+	}
+}
+
+func TestDashboardCtrlXDoesNotShadowGlobalHelp(t *testing.T) {
+	if got := resolve("ctrl+x", CtxDashboard); got != CmdCloseSession {
+		t.Fatalf("ctrl+x in CtxDashboard = %v, want CmdCloseSession", got)
+	}
+	if got := resolve("ctrl+x", CtxGlobal); got == CmdHelp {
+		t.Fatal("ctrl+x must not be bound to CmdHelp in CtxGlobal")
+	}
+	if got := resolve("f1", CtxGlobal); got != CmdHelp {
+		t.Fatalf("f1 in CtxGlobal = %v, want CmdHelp", got)
+	}
+	if got := resolve("f1", CtxDashboard); got != CmdHelp {
+		t.Fatalf("f1 in CtxDashboard = %v, want CmdHelp", got)
 	}
 }

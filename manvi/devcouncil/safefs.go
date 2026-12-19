@@ -865,9 +865,23 @@ func (p *pinnedTarget) Read(limit int64) ([]byte, error) {
 	if limit > 0 && st.Size() > limit {
 		return nil, fmt.Errorf("refusing to read %q: %d bytes exceeds the %d-byte limit", p.rel, st.Size(), limit)
 	}
-	data, err := io.ReadAll(f)
+	return readAtMost(f, p.rel, limit)
+}
+
+// readAtMost reads r to its end, refusing more than limit bytes when limit is
+// positive. The size check before it is a stat, and a file that grows (or a
+// pseudo-file that reports no size) between the stat and the read would
+// otherwise be read to whatever length it reaches.
+func readAtMost(r io.Reader, rel string, limit int64) ([]byte, error) {
+	if limit > 0 {
+		r = io.LimitReader(r, limit+1)
+	}
+	data, err := io.ReadAll(r)
 	if err != nil {
-		return nil, fmt.Errorf("reading %q: %w", p.rel, err)
+		return nil, fmt.Errorf("reading %q: %w", rel, err)
+	}
+	if limit > 0 && int64(len(data)) > limit {
+		return nil, fmt.Errorf("refusing to read %q: it grew past the %d-byte limit while being read", rel, limit)
 	}
 	return data, nil
 }

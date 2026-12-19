@@ -22,6 +22,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/internal/filelock"
 	"github.com/bharathvbcr/Manvi/manvi/internal/syncdir"
 	"github.com/bharathvbcr/Manvi/manvi/internal/treefile"
+	"github.com/bharathvbcr/Manvi/manvi/internal/winpath"
 )
 
 // Metadata defines structured artifact properties.
@@ -182,6 +183,12 @@ func (s *Store) sanitizeName(name string) (string, error) {
 	if name == "" {
 		return "", errors.New("artifacts: name cannot be empty")
 	}
+	if winpath.IsDriveRelative(name) {
+		return "", fmt.Errorf("artifacts: invalid artifact path %q", name)
+	}
+	if _, _, hasDrive := winpath.SplitDrivePrefix(name); hasDrive {
+		return "", fmt.Errorf("artifacts: invalid artifact path %q", name)
+	}
 	clean := filepath.Clean(name)
 	// A name is relative to the store on every platform. filepath.IsAbs is not
 	// enough on Windows, where a leading slash or backslash is rooted without
@@ -199,9 +206,15 @@ func (s *Store) sanitizeName(name string) (string, error) {
 	// case-blind and covers every path component: on a case-insensitive
 	// filesystem (APFS and NTFS by default) "x.META.JSON" is the sidecar of "x",
 	// and a directory called "x.meta.json" occupies the sidecar's name.
-	for _, part := range strings.Split(filepath.ToSlash(clean), "/") {
+	// Windows path-aliasing forms (trailing dots/spaces, colons/NTFS alternate
+	// data streams, and reserved DOS device names) are also refused on every
+	// platform.
+	for _, part := range strings.Split(strings.ReplaceAll(filepath.ToSlash(clean), `\`, "/"), "/") {
 		if isSidecarName(part) {
 			return "", fmt.Errorf("artifacts: invalid artifact name %q: names ending in %s are reserved for metadata", name, metaSuffix)
+		}
+		if err := winpath.ValidateComponent(part); err != nil {
+			return "", fmt.Errorf("artifacts: invalid artifact name %q: %w", name, err)
 		}
 		if isStoreTemp(part) {
 			return "", fmt.Errorf("artifacts: invalid artifact name %q: that shape is reserved for the store's temporary files", name)
@@ -222,7 +235,8 @@ const metaSuffix = ".meta.json"
 // "x.meta.j\u017fon" is the sidecar of x there, and ToLower, which leaves it
 // alone, let it through as a name of its own.
 func isSidecarName(component string) bool {
-	runes := []rune(component)
+	normalized := winpath.StripADSAndTrailing(component)
+	runes := []rune(normalized)
 	n := utf8.RuneCountInString(metaSuffix)
 	return len(runes) >= n && strings.EqualFold(string(runes[len(runes)-n:]), metaSuffix)
 }
@@ -586,7 +600,7 @@ func (s *Store) Get(name string) (*Artifact, error) {
 	}
 	defer func() { _ = root.Close() }()
 
-	art, err := readArtifact(root, clean, s.contentPath(clean), true)
+	art, err := s.readArtifactSettled(root, clean, true)
 	if err != nil {
 		return nil, notFoundOr(clean, err)
 	}
@@ -736,6 +750,45 @@ func readArtifact(root *os.Root, clean, fullPath string, withContent bool) (*Art
 	return art, nil
 }
 
+// readArtifactSettled is readArtifact for Get and List, which must never be
+// refused because an Update was replacing the entry while they read it.
+//
+// treefile bounds its own retries of a name that is replaced under the read
+// (openRetries), so a reader that loses that many races in a row to a writer
+// gets ErrUnstable. Nothing bounds how often a writer can win: a loaded host
+// that deschedules the reader between its open and its name check lets every
+// Update land in that window, and Get then failed for a file that existed the
+// whole time (TestZadvGetRacingUpdateNeverFailsDefect, reproduced on an idle
+// 32-core Linux host under a parallel test run). So a read that ends in
+// ErrUnstable is made once more holding the entry's lock, which every Update
+// holds across both of its replaces: no cooperating writer can replace the
+// content or the record during that read, so it settles. The lock is the one
+// Update already takes and already exists for any entry an Update has
+// replaced; its wait is lockWait, and a lock that cannot be taken is reported
+// together with the read that needed it, never instead of it.
+//
+// Only ErrUnstable takes the locked path. Every other answer, a refusal above
+// all, is returned as the unlocked read gave it.
+func (s *Store) readArtifactSettled(root *os.Root, clean string, withContent bool) (*Artifact, error) {
+	art, err := readArtifact(root, clean, s.contentPath(clean), withContent)
+	if err == nil || !errors.Is(err, treefile.ErrUnstable) {
+		return art, err
+	}
+	// The path the writers lock, without containedPath: that creates the
+	// directories of a name, and a read must never touch the disk. lockEntry's
+	// own dirFor refuses a path that is not inside the store.
+	absDir, pathErr := filepath.Abs(s.dir)
+	if pathErr != nil {
+		return nil, errors.Join(err, fmt.Errorf("artifacts: resolving store dir %s: %w", s.dir, pathErr))
+	}
+	unlock, lockErr := s.lockEntry(filepath.Join(absDir, filepath.FromSlash(clean)))
+	if lockErr != nil {
+		return nil, errors.Join(err, lockErr)
+	}
+	defer unlock()
+	return readArtifact(root, clean, s.contentPath(clean), withContent)
+}
+
 // readContained reads the regular file rel beneath root through treefile: no
 // component below the root is followed if it is a link, the leaf is opened
 // O_NOFOLLOW and O_NONBLOCK (so a FIFO planted at the name cannot hang the
@@ -859,7 +912,7 @@ func (s *Store) List() ([]*Artifact, error) {
 			return nil
 		}
 
-		art, err := readArtifact(root, name, s.contentPath(name), false)
+		art, err := s.readArtifactSettled(root, name, false)
 		if err != nil {
 			if treefile.IsNotExist(err) {
 				return nil // removed while the walk was running

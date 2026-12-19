@@ -208,8 +208,17 @@ func TestCoreOperationsEnforceStructuralValidation(t *testing.T) {
 		}
 		for name, raw := range structuralBad {
 			t.Run(op+"/"+name, func(t *testing.T) {
+				// Direct handler invocation verifies RegisterTyped json/v2 decoding.
 				if _, e := handler(context.Background(), json.RawMessage(raw)); e == nil || e.Code != ErrBadRequest {
-					t.Fatalf("%s(%s) = %+v, want E_BAD_REQUEST", op, name, e)
+					t.Fatalf("%s(%s) direct = %+v, want E_BAD_REQUEST", op, name, e)
+				}
+				// Router dispatch invocation verifies the router structural gate.
+				if _, e := srv.handle(context.Background(), Request{
+					ID:     op + "-" + name,
+					Op:     op,
+					Params: json.RawMessage(raw),
+				}); e == nil || e.Code != ErrBadRequest {
+					t.Fatalf("%s(%s) dispatch = %+v, want E_BAD_REQUEST", op, name, e)
 				}
 			})
 		}
@@ -259,6 +268,16 @@ func TestCoreOperationsEnforceStructuralValidation(t *testing.T) {
 		}
 		if res := got.(SettleResult); res.Text != "" {
 			t.Fatalf("case-folded Content bound to %q, want empty", res.Text)
+		}
+	})
+
+	t.Run("case_folded_optional/local.scan", func(t *testing.T) {
+		if _, e := srv.handle(context.Background(), Request{
+			ID:     "case-scan",
+			Op:     OpLocalScan,
+			Params: json.RawMessage(`{"TIMEOUT_MS":-1,"endpoints":[]}`),
+		}); e != nil {
+			t.Fatalf("local.scan bound case-folded TIMEOUT_MS: %+v", e)
 		}
 	})
 }
@@ -322,6 +341,7 @@ func TestParsePolicyBundleSpecJSONEnforcesStructuralValidation(t *testing.T) {
 		"duplicate key composite":      `{"execution_policy":{"id":"b1","name":"Org","version":"1.0.0"},"execution_policy":{"id":"b2","name":"Org","version":"1.0.0"}}`,
 		"duplicate key in nested spec": `{"execution_policy":{"id":"b1","id":"b2","name":"Org","version":"1.0.0"}}`,
 		"case-folded keys":             `{"ID":"b1","Name":"Org","Version":"1.0.0"}`,
+		"case-folded envelope":         `{"EXECUTION_POLICY":{"id":"b1","name":"Org","version":"1.0.0"}}`,
 		"invalid utf8":                 "{\"id\":\"b\xff\",\"name\":\"Org\",\"version\":\"1.0.0\"}",
 		"lone surrogate":               `{"id":"b\ud800","name":"Org","version":"1.0.0"}`,
 		"trailing token":               `{"id":"b1","name":"Org","version":"1.0.0"} {}`,
@@ -348,6 +368,7 @@ func TestStdioAndWaitingSocketFramesEnforceStructuralValidation(t *testing.T) {
 		"invalid utf8":         "{\"id\":\"1\xff\",\"op\":\"serve.status\"}",
 		"lone surrogate":       `{"id":"1\ud800","op":"serve.status"}`,
 		"trailing token":       `{"id":"1","op":"serve.status"} {}`,
+		"null frame":           `null`,
 		"non-object array":     `["id","op"]`,
 	}
 
@@ -379,6 +400,9 @@ func TestStdioAndWaitingSocketFramesEnforceStructuralValidation(t *testing.T) {
 	})
 
 	// 2. Waiting SocketServer connection loop frame parser.
+	if !peerCredSupported {
+		t.Skip("socket-served mode needs peer credentials on this platform")
+	}
 	h := startSocketServer(t, SocketConfig{Options: Options{HardRules: true}})
 	ctrl := h.dial()
 	// Confirm ctrl holds the controller slot.

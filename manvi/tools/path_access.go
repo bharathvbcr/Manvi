@@ -3,6 +3,8 @@ package tools
 import (
 	"path"
 	"strings"
+
+	"github.com/bharathvbcr/Manvi/manvi/internal/winpath"
 )
 
 // PathAccess describes the canonical workspace-relative paths a tool call
@@ -61,17 +63,17 @@ func PathsOverlap(a, b string) bool {
 	if !okA || !okB {
 		return true
 	}
-	if na == "." || nb == "." {
-		return true
-	}
-	if na == nb {
-		return true
-	}
-	return strings.HasPrefix(na, nb+"/") || strings.HasPrefix(nb, na+"/")
+	return winpath.FoldPathOverlap(na, nb)
 }
 
 func cleanRelPath(p string) (string, bool) {
 	if p == "" {
+		return "", false
+	}
+	if winpath.IsDriveRelative(p) {
+		return "", false
+	}
+	if _, _, hasDrive := winpath.SplitDrivePrefix(p); hasDrive {
 		return "", false
 	}
 	cleaned := path.Clean(strings.ReplaceAll(p, "\\", "/"))
@@ -79,7 +81,10 @@ func cleanRelPath(p string) (string, bool) {
 	if cleaned == "" {
 		cleaned = "."
 	}
-	if cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.HasPrefix(cleaned, "/") {
+	if cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.HasPrefix(cleaned, "/") || winpath.IsDriveRelative(cleaned) {
+		return "", false
+	}
+	if _, _, hasDrive := winpath.SplitDrivePrefix(cleaned); hasDrive {
 		return "", false
 	}
 	return cleaned, true
