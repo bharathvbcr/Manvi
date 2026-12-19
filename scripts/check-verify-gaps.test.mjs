@@ -114,6 +114,9 @@ test("the macos verdict CI produced is fully expected", () => {
     // re-exec helpers skip when the suite reaches them directly.
     "github.com/bharathvbcr/Manvi/manvi/cmd/manvi.TestCredentialFDMainHelper",
     "github.com/bharathvbcr/Manvi/manvi/anthropicaccount.TestExecCredentialFDRealExecHelper",
+    // Since 2026-12-19: the opt-in verification-gate ablation reproduction,
+    // which skips on every runner unless MANVIBENCH_REPRODUCE_ABLATION=1.
+    "github.com/bharathvbcr/Manvi/manvi/cmd/manvibench.TestReproduceVerificationGateAblation",
   ];
   const log = [
     "PASS with gates that did not run:",

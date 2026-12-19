@@ -129,6 +129,21 @@ export function expectedSboms(tag, opts = {}) {
 }
 
 /**
+ * Contract artifacts packed into dist/ before scripts/release-publish.sh runs:
+ * the versioned `@bharathvbcr/manvi-contracts` tarball and the raw serve schema.
+ *
+ * @param {string} tag
+ * @returns {string[]}
+ */
+export function expectedContractAssets(tag) {
+  const parsed = parseTag(tag);
+  if (!parsed.ok) {
+    throw new Error(parsed.reason);
+  }
+  return [`manvi-contracts-${parsed.version}.tgz`, "serve.ops.schema.json"];
+}
+
+/**
  * @param {string} file
  * @returns {string}
  */
@@ -219,8 +234,13 @@ export function assetProblems(dir, tag, opts = {}) {
   const errors = [];
   const expected = expectedBinaries(tag, opts);
   const sboms = expectedSboms(tag, opts);
+  const contracts = expectedContractAssets(tag);
   if (!existsSync(dir)) {
-    return [...expected.map((name) => `missing binary: ${name}`), ...sboms.map((name) => `missing sbom: ${name}`)];
+    return [
+      ...expected.map((name) => `missing binary: ${name}`),
+      ...sboms.map((name) => `missing sbom: ${name}`),
+      ...contracts.map((name) => `missing contract asset: ${name}`),
+    ];
   }
   for (const name of expected) {
     const full = path.join(dir, name);
@@ -249,9 +269,30 @@ export function assetProblems(dir, tag, opts = {}) {
     }
   }
   expected.forEach((binary, i) => errors.push(...sbomProblems(dir, binary, sboms[i])));
+  for (const name of contracts) {
+    const full = path.join(dir, name);
+    if (!existsSync(full)) {
+      errors.push(`missing contract asset: ${name}`);
+      continue;
+    }
+    const info = statSync(full);
+    if (!info.isFile()) {
+      errors.push(`not a file: ${name}`);
+      continue;
+    }
+    if (info.size === 0) {
+      errors.push(`empty contract asset: ${name}`);
+      continue;
+    }
+  }
   const allPrefixes = [...BINARIES, ...LINUX_ONLY_BINARIES];
   for (const entry of readdirSync(dir)) {
-    if (allPrefixes.some((name) => entry.startsWith(`${name}-`)) && !expected.includes(entry) && !sboms.includes(entry)) {
+    if (
+      allPrefixes.some((name) => entry.startsWith(`${name}-`)) &&
+      !expected.includes(entry) &&
+      !sboms.includes(entry) &&
+      !contracts.includes(entry)
+    ) {
       errors.push(`unexpected release file: ${entry}`);
     }
   }
@@ -293,9 +334,11 @@ function sbomProblems(dir, binary, sbom) {
  * @param {{ unsigned?: boolean }} [opts]
  */
 export function writeChecksums(dir, tag, opts = {}) {
-  const lines = [...expectedBinaries(tag, opts), ...expectedSboms(tag, opts)].map(
-    (name) => `${sha256File(path.join(dir, name))}  ${name}`,
-  );
+  const lines = [
+    ...expectedBinaries(tag, opts),
+    ...expectedSboms(tag, opts),
+    ...expectedContractAssets(tag),
+  ].map((name) => `${sha256File(path.join(dir, name))}  ${name}`);
   const body = `${lines.join("\n")}\n`;
   writeFileSync(path.join(dir, "SHA256SUMS"), body);
   return body;
