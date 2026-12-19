@@ -1,7 +1,9 @@
 package devcouncil
 
 import (
+	"path/filepath"
 	"sort"
+	"strings"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 )
@@ -82,10 +84,59 @@ func readRefusalAt(root, rel string) string {
 		}
 		return string(policy.RuleSecretRead)
 	}
+	if normalized, outside := policy.NormalizeRepoPath(root, rel); outside || hasMalformedPathSegment(rel, filepath.ToSlash(normalized)) {
+		return ruleOutsideRoot
+	}
 	if len(aliasedPaths(root, []string{rel})) > 0 {
 		return ruleAliasedRead
 	}
 	return ""
+}
+
+// hasMalformedPathSegment reports whether any component of either the
+// normalized path or the quote-and-slash-stripped raw path ends in a dot or
+// has leading/trailing whitespace. Windows strips trailing dots and spaces
+// when opening a path, so a quoted or slash-suffixed spelling like `"id_rsa."/`
+// or `"id_rsa "/` that settles after normalization would otherwise bypass
+// secret-path and containment checks.
+func hasMalformedPathSegment(raw, normalized string) bool {
+	if hasMalformedSegments(normalized) {
+		return true
+	}
+	return hasMalformedSegments(stripQuotesAndSlashes(raw))
+}
+
+func stripQuotesAndSlashes(raw string) string {
+	s := strings.ReplaceAll(raw, `\`, "/")
+	for i := 0; i < 16; i++ {
+		next := strings.TrimRight(s, "/")
+		if len(next) >= 2 && next[0] == '"' && next[len(next)-1] == '"' {
+			next = next[1 : len(next)-1]
+		}
+		if next == s {
+			break
+		}
+		s = next
+	}
+	return s
+}
+
+func hasMalformedSegments(p string) bool {
+	for _, part := range strings.Split(p, "/") {
+		if part == "" || part == "." || part == ".." {
+			continue
+		}
+		for len(part) >= 2 && part[0] == '"' && part[len(part)-1] == '"' {
+			part = part[1 : len(part)-1]
+		}
+		if part == "" || part == "." || part == ".." {
+			continue
+		}
+		if strings.TrimSpace(part) != part || strings.TrimRight(part, ".") != part {
+			return true
+		}
+	}
+	return false
 }
 
 // withholdDiff removes from a working-tree diff every file section the read

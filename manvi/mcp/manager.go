@@ -549,7 +549,7 @@ func resolveExisting(path string) (string, error) {
 			absent++
 			continue
 		}
-		info, err := os.Lstat(next)
+		info, err := lstatResolve(next)
 		switch {
 		case err != nil && isAbsent(err):
 			absent = 1
@@ -593,10 +593,16 @@ func resolveExisting(path string) (string, error) {
 			}
 		case info.Mode()&os.ModeIrregular != 0:
 			// A Windows junction or other reparse point is not reported as a
-			// symlink but is resolved by the system; let it say where it goes.
-			real, err := filepath.EvalSymlinks(next)
+			// symlink. Go 1.23+ filepath.EvalSymlinks leaves NTFS directory
+			// junctions (IO_REPARSE_TAG_MOUNT_POINT) unresolved and returns
+			// the input path unchanged; fail closed when the target cannot be
+			// resolved.
+			real, err := evalSymlinksResolve(next)
 			if err != nil {
 				return "", err
+			}
+			if strings.EqualFold(filepath.Clean(real), filepath.Clean(next)) {
+				return "", fmt.Errorf("resolving %s: irregular path component %q was not resolved", path, next)
 			}
 			resolved = real
 		default:
@@ -620,6 +626,13 @@ func firstByte(s string) byte {
 	}
 	return s[0]
 }
+
+// lstatResolve and evalSymlinksResolve are package variables so unit tests can
+// deterministically exercise unresolved os.ModeIrregular entries.
+var (
+	lstatResolve        = os.Lstat
+	evalSymlinksResolve = filepath.EvalSymlinks
+)
 
 // driveCwdFunc resolves the current working directory of a Windows volume
 // (e.g. "D:" -> `D:\repo`). It is a package variable so unit tests can

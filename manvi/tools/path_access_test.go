@@ -25,10 +25,25 @@ func TestPathsOverlap(t *testing.T) {
 		{"", "pkg/a.go", true},
 		{"../outside.go", "pkg/a.go", true},
 		{"/abs/path.go", "pkg/a.go", true},
+		{"Foo.go", "foo.go", true},
+		{"PKG/A.go", "pkg/a.go", true},
+		{"PKG", "pkg/a.go", true},
+		{"pkg/a.go", "PKG", true},
+		{"PKG", "pkg2/a.go", false},
+		{"C:foo", "foo", true},
+		{"c:foo", "bar", true},
+		{"C:/../foo", "bar", true},
+		{"./C:foo", "bar", true},
 	}
 	for _, tc := range tests {
 		if got := PathsOverlap(tc.a, tc.b); got != tc.want {
 			t.Errorf("PathsOverlap(%q, %q) = %v, want %v", tc.a, tc.b, got, tc.want)
+		}
+	}
+
+	for _, bad := range []string{"C:foo", "c:foo", "C:/foo", `C:\foo`, "C:/../foo", "./C:foo"} {
+		if got, ok := cleanRelPath(bad); ok {
+			t.Errorf("cleanRelPath(%q) = (%q, true), want (_, false)", bad, got)
 		}
 	}
 }

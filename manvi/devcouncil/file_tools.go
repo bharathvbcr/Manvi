@@ -86,7 +86,11 @@ func (r *Registry) containedRel(p string) (string, bool) {
 	if outside {
 		return "", false
 	}
-	return filepath.ToSlash(normalized), true
+	slash := filepath.ToSlash(normalized)
+	if hasMalformedPathSegment(p, slash) {
+		return "", false
+	}
+	return slash, true
 }
 
 // containedRelOf is containedRel's form for a path the tool already holds as an

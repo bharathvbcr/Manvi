@@ -206,6 +206,15 @@ func (s *Store) sanitizeName(name string) (string, error) {
 		if isStoreTemp(part) {
 			return "", fmt.Errorf("artifacts: invalid artifact name %q: that shape is reserved for the store's temporary files", name)
 		}
+		if strings.ContainsRune(part, ':') {
+			return "", fmt.Errorf("artifacts: invalid artifact name %q: colons are not allowed", name)
+		}
+		if strings.TrimSpace(part) != part || strings.TrimRight(part, ".") != part {
+			return "", fmt.Errorf("artifacts: invalid artifact name %q: components may not end in dots or spaces", name)
+		}
+		if isWindowsReservedName(part) {
+			return "", fmt.Errorf("artifacts: invalid artifact name %q: %q is a reserved Windows device name", name, part)
+		}
 	}
 	// The name is slash-separated whatever the platform: it is what List reports
 	// (relName) and what a caller passed, so Get and Create must not hand it
@@ -220,11 +229,38 @@ const metaSuffix = ".meta.json"
 // namespace under Unicode simple case folding, the folding the file system
 // applies, not lower-casing: the long s (U+017F) is an s to APFS, so
 // "x.meta.j\u017fon" is the sidecar of x there, and ToLower, which leaves it
-// alone, let it through as a name of its own.
+// alone, let it through as a name of its own. Any NTFS alternate data stream
+// suffix (`:...`) and trailing dots/spaces are stripped first because Windows
+// resolves them to the same underlying file.
 func isSidecarName(component string) bool {
+	if i := strings.IndexByte(component, ':'); i >= 0 {
+		component = component[:i]
+	}
+	component = strings.TrimRight(component, ". ")
 	runes := []rune(component)
 	n := utf8.RuneCountInString(metaSuffix)
 	return len(runes) >= n && strings.EqualFold(string(runes[len(runes)-n:]), metaSuffix)
+}
+
+// isWindowsReservedName reports whether component names a reserved Windows
+// device (CON, PRN, AUX, NUL, COM1-COM9, LPT1-LPT9), ignoring case, NTFS
+// stream suffixes, trailing dots/spaces, and any extension after the first dot.
+func isWindowsReservedName(component string) bool {
+	base := component
+	if i := strings.IndexByte(base, ':'); i >= 0 {
+		base = base[:i]
+	}
+	base = strings.TrimRight(base, ". ")
+	if i := strings.IndexByte(base, '.'); i >= 0 {
+		base = base[:i]
+	}
+	switch strings.ToUpper(base) {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		return true
+	}
+	return false
 }
 
 // checkAliases refuses a new artifact name any component of which would alias an

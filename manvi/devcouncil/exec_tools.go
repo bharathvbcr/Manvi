@@ -490,6 +490,35 @@ func leaseShimDir(dir string) string {
 	return leaseBin
 }
 
+// execToolsLstat and execToolsEvalSymlinks are package variables so unit tests
+// can deterministically exercise unresolved os.ModeIrregular entries (such as
+// Windows NTFS directory junctions on Go 1.23+).
+var (
+	execToolsLstat        = os.Lstat
+	execToolsEvalSymlinks = filepath.EvalSymlinks
+)
+
+// hasUnresolvedIrregular reports whether p or any of its existing ancestors
+// has os.ModeIrregular set and filepath.EvalSymlinks fails to resolve it to a
+// different path.
+func hasUnresolvedIrregular(p string) bool {
+	cur := filepath.Clean(p)
+	for {
+		info, err := execToolsLstat(cur)
+		if err == nil && info.Mode()&os.ModeIrregular != 0 {
+			real, evalErr := execToolsEvalSymlinks(cur)
+			if evalErr != nil || strings.EqualFold(filepath.Clean(real), filepath.Clean(cur)) {
+				return true
+			}
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return false
+		}
+		cur = parent
+	}
+}
+
 // pathWithin reports whether target is root or below it, comparing both the
 // paths as given and, where they resolve, their symlink-free forms, so a link
 // cannot carry a directory inside root past the check.
@@ -504,8 +533,11 @@ func pathWithin(root, target string) bool {
 	if within(root, target) {
 		return true
 	}
-	realRoot, rootErr := filepath.EvalSymlinks(root)
-	realTarget, targetErr := filepath.EvalSymlinks(target)
+	if hasUnresolvedIrregular(root) || hasUnresolvedIrregular(target) {
+		return true
+	}
+	realRoot, rootErr := execToolsEvalSymlinks(root)
+	realTarget, targetErr := execToolsEvalSymlinks(target)
 	if rootErr != nil || targetErr != nil {
 		return false
 	}

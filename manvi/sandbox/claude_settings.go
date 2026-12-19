@@ -214,18 +214,50 @@ func buildClaudePermissionDenyRules(
 }
 
 func claudePermissionPathPattern(p string) string {
-	norm := strings.TrimRight(strings.TrimSpace(filepath.ToSlash(p)), "/")
-	if norm == "" {
+	trimmed := strings.TrimSpace(p)
+	if trimmed == "" {
 		return ""
 	}
+	// Strip Windows extended-length path prefixes (\\?\ or //?/) before
+	// checking for a drive volume so paths like \\?\C:\Users\alice\.ssh
+	// normalize to //c/Users/alice/.ssh on every platform.
+	extended := false
+	switch {
+	case strings.HasPrefix(trimmed, `\\?\`):
+		trimmed = trimmed[4:]
+		extended = true
+	case strings.HasPrefix(trimmed, "//?/"):
+		trimmed = trimmed[4:]
+		extended = true
+	}
+	if extended {
+		norm := strings.TrimRight(strings.ReplaceAll(trimmed, `\`, "/"), "/")
+		if norm == "" {
+			return ""
+		}
+		if len(norm) >= 4 && strings.EqualFold(norm[:4], "UNC/") {
+			return "//" + norm[4:]
+		}
+		if len(norm) >= 2 && norm[1] == ':' && isASCIIAlpha(norm[0]) && (len(norm) == 2 || norm[2] == '/') {
+			return "//" + strings.ToLower(norm[:1]) + norm[2:]
+		}
+		return norm
+	}
+
 	// Per https://code.claude.com/docs/en/permissions, on Windows paths are
 	// normalized to POSIX form before matching: C:\Users\alice becomes
 	// /c/Users/alice, so the absolute rule for it is //c/Users/alice. Emitted
 	// as C:/Users/alice it had no leading slash, which the same table reads as
 	// relative to the current directory, so no deny rule matched the path it
 	// named.
-	if vol := filepath.VolumeName(strings.TrimSpace(p)); len(vol) == 2 && vol[1] == ':' {
-		return "//" + strings.ToLower(vol[:1]) + norm[len(vol):]
+	if len(trimmed) >= 2 && trimmed[1] == ':' && isASCIIAlpha(trimmed[0]) && (len(trimmed) == 2 || trimmed[2] == '\\' || trimmed[2] == '/') {
+		norm := strings.TrimRight(strings.ReplaceAll(trimmed, `\`, "/"), "/")
+		return "//" + strings.ToLower(norm[:1]) + norm[2:]
+	}
+
+	norm := strings.TrimRight(filepath.ToSlash(trimmed), "/")
+	if norm == "" {
+		return ""
 	}
 	if strings.HasPrefix(norm, "//") {
 		return norm
@@ -237,6 +269,10 @@ func claudePermissionPathPattern(p string) string {
 		return "/" + norm
 	}
 	return norm
+}
+
+func isASCIIAlpha(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
 }
 
 func isLikelyClaudeFilePath(p string, knownFiles map[string]bool) bool {

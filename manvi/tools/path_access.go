@@ -64,14 +64,35 @@ func PathsOverlap(a, b string) bool {
 	if na == "." || nb == "." {
 		return true
 	}
-	if na == nb {
+	if strings.EqualFold(na, nb) {
 		return true
 	}
-	return strings.HasPrefix(na, nb+"/") || strings.HasPrefix(nb, na+"/")
+	return hasFoldPathPrefix(na, nb) || hasFoldPathPrefix(nb, na)
+}
+
+func hasFoldPathPrefix(p, prefix string) bool {
+	pParts := strings.Split(p, "/")
+	prefParts := strings.Split(prefix, "/")
+	if len(pParts) <= len(prefParts) {
+		return false
+	}
+	for i, seg := range prefParts {
+		if !strings.EqualFold(pParts[i], seg) {
+			return false
+		}
+	}
+	return true
+}
+
+func hasDrivePrefix(p string) bool {
+	return len(p) >= 2 && p[1] == ':' && ((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z'))
 }
 
 func cleanRelPath(p string) (string, bool) {
 	if p == "" {
+		return "", false
+	}
+	if hasDrivePrefix(p) {
 		return "", false
 	}
 	cleaned := path.Clean(strings.ReplaceAll(p, "\\", "/"))
@@ -79,7 +100,7 @@ func cleanRelPath(p string) (string, bool) {
 	if cleaned == "" {
 		cleaned = "."
 	}
-	if cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.HasPrefix(cleaned, "/") {
+	if cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.HasPrefix(cleaned, "/") || hasDrivePrefix(cleaned) {
 		return "", false
 	}
 	return cleaned, true
