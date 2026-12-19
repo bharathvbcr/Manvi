@@ -240,17 +240,24 @@ type extractedShellCommand struct {
 }
 
 // extractedShellAST holds all CallExpr invocations collected by walking a
-// parsed Bash AST, or parseErr if the command string failed to parse.
+// parsed Bash AST, or parseErr/failClosedErr if the command string failed to
+// parse or contained an unreadable/over-nested shell invocation.
 type extractedShellAST struct {
-	commands []extractedShellCommand
-	parseErr error
+	commands      []extractedShellCommand
+	parseErr      error
+	failClosedErr error
 }
 
 // extractShellCommands parses command in Bash-compatible mode and walks the
 // entire AST (subshells, brace groups, process/command substitutions,
 // pipelines, logical lists, conditionals, loops, function definitions,
-// assignments, and redirections) to collect every CallExpr invocation.
+// assignments, and redirections) to collect every CallExpr invocation,
+// recursively inspecting nested shell `-c` payloads up to maxNestedShellDepth.
 func extractShellCommands(command string) extractedShellAST {
+	return extractShellCommandsWithDepth(command, 0)
+}
+
+func extractShellCommandsWithDepth(command string, depth int) extractedShellAST {
 	parser := syntax.NewParser(syntax.Variant(syntax.LangBash))
 	file, err := parser.Parse(strings.NewReader(command), "")
 	if err != nil {
@@ -258,6 +265,9 @@ func extractShellCommands(command string) extractedShellAST {
 	}
 	var out extractedShellAST
 	syntax.Walk(file, func(node syntax.Node) bool {
+		if out.parseErr != nil || out.failClosedErr != nil {
+			return false
+		}
 		call, ok := node.(*syntax.CallExpr)
 		if !ok || len(call.Args) == 0 {
 			return true
@@ -271,9 +281,114 @@ func extractShellCommands(command string) extractedShellAST {
 			tokens:  tokens,
 			dynamic: dynamic,
 		})
+		unwrapped, unwrappedDyn, failClosed := unwrapCommandWrappers(tokens, dynamic)
+		if failClosed || len(unwrapped) == 0 {
+			return true
+		}
+		script, isNested, nestedErr := extractNestedShellScript(unwrapped, unwrappedDyn)
+		if nestedErr != nil {
+			out.failClosedErr = nestedErr
+			return false
+		}
+		if !isNested {
+			return true
+		}
+		if depth >= maxNestedShellDepth {
+			out.failClosedErr = fmt.Errorf("nested shell -c recursion depth exceeds limit (%d)", maxNestedShellDepth)
+			return false
+		}
+		nested := extractShellCommandsWithDepth(script, depth+1)
+		if nested.parseErr != nil {
+			out.parseErr = nested.parseErr
+			return false
+		}
+		if nested.failClosedErr != nil {
+			out.failClosedErr = nested.failClosedErr
+			return false
+		}
+		out.commands = append(out.commands, nested.commands...)
 		return true
 	})
 	return out
+}
+
+// extractNestedShellScript inspects a command whose leading wrappers have
+// already been stripped. If it invokes a POSIX/Bash-compatible shell
+// (`sh`, `bash`, `dash`, `zsh`, `ksh`, `ash`) with `-c` (or bundled short flags
+// containing `c`), it returns the static script argument with isNested=true.
+// It returns a non-nil error (fail-closed) if an option or option operand
+// before the script is dynamic, or if `-c` is present with a missing or
+// dynamic script argument.
+func extractNestedShellScript(tokens []string, dynamic []bool) (string, bool, error) {
+	if len(tokens) == 0 || (len(dynamic) > 0 && dynamic[0]) {
+		return "", false, nil
+	}
+	switch commandBasename(tokens[0]) {
+	case "sh", "bash", "dash", "zsh", "ksh", "ash":
+	default:
+		return "", false, nil
+	}
+	hasC := false
+	i := 1
+	for i < len(tokens) {
+		if i < len(dynamic) && dynamic[i] {
+			return "", true, fmt.Errorf("dynamic argument %q to %s", tokens[i], tokens[0])
+		}
+		arg := tokens[i]
+		if arg == "--" || arg == "-" {
+			i++
+			break
+		}
+		if strings.HasPrefix(arg, "--") {
+			if arg == "--rcfile" || arg == "--init-file" {
+				if i+1 >= len(tokens) {
+					i++
+					break
+				}
+				if i+1 < len(dynamic) && dynamic[i+1] {
+					return "", true, fmt.Errorf("dynamic operand to %s %s", tokens[0], arg)
+				}
+				i += 2
+				continue
+			}
+			i++
+			continue
+		}
+		if (strings.HasPrefix(arg, "-") || strings.HasPrefix(arg, "+")) && len(arg) > 1 {
+			isDash := arg[0] == '-'
+			short := arg[1:]
+			takesArg := false
+			for idx := 0; idx < len(short); idx++ {
+				ch := short[idx]
+				if isDash && ch == 'c' {
+					hasC = true
+				}
+				if ch == 'o' || ch == 'O' {
+					takesArg = true
+				}
+			}
+			if takesArg && i+1 < len(tokens) {
+				if i+1 < len(dynamic) && dynamic[i+1] {
+					return "", true, fmt.Errorf("dynamic operand to %s %s", tokens[0], arg)
+				}
+				i += 2
+			} else {
+				i++
+			}
+			continue
+		}
+		break
+	}
+	if !hasC {
+		return "", false, nil
+	}
+	if i >= len(tokens) {
+		return "", true, fmt.Errorf("%s -c missing command string", tokens[0])
+	}
+	if i < len(dynamic) && dynamic[i] {
+		return "", true, fmt.Errorf("%s -c script argument is dynamic", tokens[0])
+	}
+	return tokens[i], true, nil
 }
 
 // wordToShellToken converts a parsed shell Word into its statically resolved
@@ -475,7 +590,7 @@ func parseHexEscape(s string, maxDigits int) (uint32, int) {
 // errors or dynamic command words that cannot be resolved statically.
 func isRemotePRMutationCommand(command string) bool {
 	ast := extractShellCommands(command)
-	if ast.parseErr != nil {
+	if ast.parseErr != nil || ast.failClosedErr != nil {
 		return true
 	}
 	for _, cmd := range ast.commands {
@@ -681,7 +796,10 @@ func commandBasename(token string) string {
 	return strings.TrimSuffix(base, ".exe")
 }
 
-const maxEnvSplitDepth = 4
+const (
+	maxEnvSplitDepth    = 4
+	maxNestedShellDepth = maxEnvSplitDepth
+)
 
 // splitEnvSplitString tokenizes an `env -S` / `--split-string` payload into
 // simple words. It fails closed (returns ok=false) if the payload is empty,
@@ -746,13 +864,112 @@ func splitEnvSplitString(payload string) ([]string, bool) {
 	return out, true
 }
 
+var (
+	timeoutLongValueFlags = map[string]bool{
+		"--kill-after": true,
+		"--signal":     true,
+	}
+	niceLongValueFlags = map[string]bool{
+		"--adjustment": true,
+	}
+	ioniceLongValueFlags = map[string]bool{
+		"--class":     true,
+		"--classdata": true,
+		"--pid":       true,
+		"--pgid":      true,
+		"--uid":       true,
+	}
+	stdbufLongValueFlags = map[string]bool{
+		"--input":  true,
+		"--output": true,
+		"--error":  true,
+	}
+	timeLongValueFlags = map[string]bool{
+		"--format": true,
+		"--output": true,
+	}
+)
+
+// consumeRunnerFlags strips leading POSIX/GNU flags from work/dyn for a
+// transparent command wrapper. shortValueFlags lists single-letter options that
+// consume an operand (either attached like -s9 or as the next token like -s 9);
+// longValueFlags lists "--name" options that consume the next token when not
+// given with "=". Flag parsing stops at "--" (consuming it) or the first
+// non-flag token. It returns failClosed=true if a flag or flag operand is
+// dynamically expanded.
+func consumeRunnerFlags(
+	work []string,
+	dyn []bool,
+	shortValueFlags string,
+	longValueFlags map[string]bool,
+) ([]string, []bool, bool) {
+	for len(work) > 0 {
+		if dyn[0] {
+			return nil, nil, true
+		}
+		arg := work[0]
+		if arg == "--" {
+			work = work[1:]
+			dyn = dyn[1:]
+			break
+		}
+		if arg == "-" || !strings.HasPrefix(arg, "-") {
+			break
+		}
+		if strings.HasPrefix(arg, "--") {
+			if longValueFlags[arg] {
+				if len(work) < 2 {
+					return nil, nil, false
+				}
+				if dyn[1] {
+					return nil, nil, true
+				}
+				work = work[2:]
+				dyn = dyn[2:]
+				continue
+			}
+			work = work[1:]
+			dyn = dyn[1:]
+			continue
+		}
+		short := arg[1:]
+		consumed := false
+		for idx := 0; idx < len(short); idx++ {
+			if strings.IndexByte(shortValueFlags, short[idx]) >= 0 {
+				if idx+1 < len(short) {
+					work = work[1:]
+					dyn = dyn[1:]
+				} else if len(work) >= 2 {
+					if dyn[1] {
+						return nil, nil, true
+					}
+					work = work[2:]
+					dyn = dyn[2:]
+				} else {
+					return nil, nil, false
+				}
+				consumed = true
+				break
+			}
+		}
+		if !consumed {
+			work = work[1:]
+			dyn = dyn[1:]
+		}
+	}
+	return work, dyn, false
+}
+
 // unwrapCommandWrappers strips leading K=V environment assignments and
-// normalized command wrappers (`env`, `command`, `builtin`, `exec`),
-// consuming their flags and flag operands and stopping flag parsing at `--`.
+// normalized command wrappers (`env`, `command`, `builtin`, `exec`, `nohup`,
+// `timeout`, `nice`, `ionice`, `stdbuf`, `time`), consuming their flags and
+// positional operands (such as `timeout`'s duration) and stopping flag parsing
+// at `--`.
 //
 // When `env -S` / `--split-string` is encountered, its payload is re-parsed
 // and spliced into the token stream so wrapped commands are still inspected;
-// unreadable or deeply nested `-S` payloads set failClosed=true.
+// unreadable, dynamic, or deeply nested wrapper payloads/flags set
+// failClosed=true.
 func unwrapCommandWrappers(tokens []string, dynamic []bool) ([]string, []bool, bool) {
 	work := tokens
 	dyn := dynamic
@@ -941,6 +1158,69 @@ func unwrapCommandWrappers(tokens []string, dynamic []bool) ([]string, []bool, b
 					work = work[1:]
 					dyn = dyn[1:]
 				}
+			}
+			continue
+		case "nohup":
+			work = work[1:]
+			dyn = dyn[1:]
+			var fc bool
+			work, dyn, fc = consumeRunnerFlags(work, dyn, "", nil)
+			if fc {
+				return nil, nil, true
+			}
+			continue
+		case "timeout":
+			work = work[1:]
+			dyn = dyn[1:]
+			var fc bool
+			work, dyn, fc = consumeRunnerFlags(work, dyn, "ks", timeoutLongValueFlags)
+			if fc {
+				return nil, nil, true
+			}
+			if len(work) == 0 {
+				return nil, nil, false
+			}
+			if dyn[0] {
+				return nil, nil, true
+			}
+			// Consume the required DURATION positional operand.
+			work = work[1:]
+			dyn = dyn[1:]
+			continue
+		case "nice":
+			work = work[1:]
+			dyn = dyn[1:]
+			var fc bool
+			work, dyn, fc = consumeRunnerFlags(work, dyn, "n", niceLongValueFlags)
+			if fc {
+				return nil, nil, true
+			}
+			continue
+		case "ionice":
+			work = work[1:]
+			dyn = dyn[1:]
+			var fc bool
+			work, dyn, fc = consumeRunnerFlags(work, dyn, "cnpPu", ioniceLongValueFlags)
+			if fc {
+				return nil, nil, true
+			}
+			continue
+		case "stdbuf":
+			work = work[1:]
+			dyn = dyn[1:]
+			var fc bool
+			work, dyn, fc = consumeRunnerFlags(work, dyn, "ioe", stdbufLongValueFlags)
+			if fc {
+				return nil, nil, true
+			}
+			continue
+		case "time":
+			work = work[1:]
+			dyn = dyn[1:]
+			var fc bool
+			work, dyn, fc = consumeRunnerFlags(work, dyn, "fo", timeLongValueFlags)
+			if fc {
+				return nil, nil, true
 			}
 			continue
 		default:
@@ -1712,6 +1992,9 @@ func checkBranchPinnedPushRecursive(command, allowedBranch string) (string, bool
 	if ast.parseErr != nil {
 		return fmt.Sprintf("branch-pinned push policy blocks command with shell syntax error: %v", ast.parseErr), true
 	}
+	if ast.failClosedErr != nil {
+		return fmt.Sprintf("branch-pinned push policy blocks unreadable nested shell: %v", ast.failClosedErr), true
+	}
 	for _, cmd := range ast.commands {
 		if reason, blocked := checkClauseBranchPinnedPush(cmd.tokens, cmd.dynamic, allowedBranch); blocked {
 			return reason, true
@@ -1750,6 +2033,9 @@ func checkForcePushRecursive(command string) (string, bool) {
 	if ast.parseErr != nil {
 		return fmt.Sprintf("Force pushes are not allowed (shell syntax error: %v).", ast.parseErr), true
 	}
+	if ast.failClosedErr != nil {
+		return fmt.Sprintf("Force pushes are not allowed (unreadable nested shell: %v).", ast.failClosedErr), true
+	}
 	for _, cmd := range ast.commands {
 		if reason, blocked := clauseInvokesForcePush(cmd.tokens, cmd.dynamic); blocked {
 			return reason, true
@@ -1764,7 +2050,7 @@ func clauseInvokesForcePush(tokens []string, dynamic []bool) (string, bool) {
 	}
 	unwrapped, unwrappedDyn, failClosed := unwrapCommandWrappers(tokens, dynamic)
 	if failClosed {
-		return "force-push policy blocks unreadable env -S wrapper payload", true
+		return "force-push policy blocks unreadable or dynamic command wrapper payload", true
 	}
 	if len(unwrapped) == 0 {
 		return "", false
@@ -1832,7 +2118,7 @@ func checkClauseBranchPinnedPush(tokens []string, dynamic []bool, allowedBranch 
 	}
 	unwrapped, unwrappedDyn, failClosed := unwrapCommandWrappers(tokens, dynamic)
 	if failClosed {
-		return "branch-pinned push policy blocks unreadable env -S wrapper payload", true
+		return "branch-pinned push policy blocks unreadable or dynamic command wrapper payload", true
 	}
 	if len(unwrapped) == 0 {
 		return "", false
@@ -1876,7 +2162,7 @@ func checkClauseBranchPinnedPush(tokens []string, dynamic []bool, allowedBranch 
 				return "branch-pinned push policy blocks force push flags", true
 			case arg == "-d", arg == "--delete":
 				return "branch-pinned push policy blocks remote ref deletion", true
-			case arg == "--tags":
+			case arg == "--tags", arg == "--follow-tags":
 				return "branch-pinned push policy blocks tag pushes", true
 			case arg == "--all", arg == "--mirror":
 				return "branch-pinned push policy blocks --all and --mirror pushes", true
