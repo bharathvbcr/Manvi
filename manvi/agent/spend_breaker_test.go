@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -160,5 +161,158 @@ func TestSpendBreakerFailsClosedOnCorruptFiles(t *testing.T) {
 	writeSpendBreakersJSON(t, cfgDir, false, 25.0, 5.0)
 	if err := CheckSpendBreaker(cfgDir, "s1"); err != nil {
 		t.Fatalf("disabled breaker should allow even with corrupt snapshot, got %v", err)
+	}
+}
+
+func clearWaylodeSpendEnv(t *testing.T) {
+	t.Helper()
+	for _, k := range []string{
+		"WAYLODE_HOME",
+		"WAYLODE_CONFIG_DIR",
+		"WAYLODE_STATE_DIR",
+		"WAYLODE_TOOL_CONFIG",
+		"GITPULSE_TOOL_CONFIG",
+	} {
+		t.Setenv(k, "")
+	}
+}
+
+func TestSpendBreakerHonorsWaylodeHomeAndCategoryOverrides(t *testing.T) {
+	t.Run("WAYLODE_HOME splits config and state subdirectories", func(t *testing.T) {
+		clearWaylodeSpendEnv(t)
+		home := t.TempDir()
+		t.Setenv("WAYLODE_HOME", home)
+
+		cfgDir := filepath.Join(home, "config")
+		stateDir := filepath.Join(home, "state")
+		if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		writeSpendBreakersJSON(t, cfgDir, true, 2.0, 1.0)
+
+		if err := RecordSpendStep("", "sess-home", "/tmp/repo", "claude-sonnet-4-6", llm.Usage{InputTokens: 10}, 1_100_000_000, 1, 1); err != nil {
+			t.Fatalf("RecordSpendStep: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(stateDir, spendLiveJournalFile)); err != nil {
+			t.Fatalf("expected live journal in WAYLODE_HOME/state: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(cfgDir, spendLiveJournalFile)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("did not expect live journal in WAYLODE_HOME/config, err=%v", err)
+		}
+		if err := CheckSpendBreaker("", "sess-home"); !errors.Is(err, ErrSpendBreakerTripped) {
+			t.Fatalf("expected session cap to trip via WAYLODE_HOME, got %v", err)
+		}
+	})
+
+	t.Run("WAYLODE_CONFIG_DIR and WAYLODE_STATE_DIR override WAYLODE_HOME", func(t *testing.T) {
+		clearWaylodeSpendEnv(t)
+		waylodeHome := t.TempDir()
+		cfgDir := t.TempDir()
+		stateDir := t.TempDir()
+		t.Setenv("WAYLODE_HOME", waylodeHome)
+		t.Setenv("WAYLODE_CONFIG_DIR", cfgDir)
+		t.Setenv("WAYLODE_STATE_DIR", stateDir)
+
+		writeSpendBreakersJSON(t, cfgDir, true, 3.0, 5.0)
+		snap := spendSnapshot{
+			DayUTC:           time.Now().UTC().Format("2006-01-02"),
+			TodayCostNanoUSD: 3_500_000_000,
+		}
+		raw, err := json.Marshal(snap)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(stateDir, spendSnapshotFile), raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		gotCfg, gotState, explicit, err := resolveSpendDirs("")
+		if err != nil {
+			t.Fatalf("resolveSpendDirs: %v", err)
+		}
+		if gotCfg != cfgDir || gotState != stateDir || !explicit {
+			t.Fatalf("got (%q, %q, %v), want (%q, %q, true)", gotCfg, gotState, explicit, cfgDir, stateDir)
+		}
+		if err := CheckSpendBreaker("", "sess-cat"); !errors.Is(err, ErrSpendBreakerTripped) {
+			t.Fatalf("expected daily cap to trip via WAYLODE_CONFIG_DIR+WAYLODE_STATE_DIR, got %v", err)
+		}
+	})
+
+	t.Run("relative WAYLODE_* overrides fail closed", func(t *testing.T) {
+		for _, envKey := range []string{"WAYLODE_HOME", "WAYLODE_CONFIG_DIR", "WAYLODE_STATE_DIR"} {
+			t.Run(envKey, func(t *testing.T) {
+				clearWaylodeSpendEnv(t)
+				t.Setenv(envKey, "relative/path")
+				if err := CheckSpendBreaker("", "sess-rel"); !errors.Is(err, ErrSpendBreakerTripped) {
+					t.Fatalf("expected %s relative path to fail closed, got %v", envKey, err)
+				}
+			})
+		}
+	})
+}
+
+func TestSpendBreakerLinuxXDGSplitAndLegacyFallback(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux XDG split defaults apply on Linux")
+	}
+	clearWaylodeSpendEnv(t)
+	xdgCfg := t.TempDir()
+	xdgState := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", xdgCfg)
+	t.Setenv("XDG_STATE_HOME", xdgState)
+
+	cfgDir, stateDir, explicit, err := resolveSpendDirs("")
+	if err != nil {
+		t.Fatalf("resolveSpendDirs: %v", err)
+	}
+	if explicit {
+		t.Fatalf("expected explicit=false for XDG defaults")
+	}
+	if cfgDir != filepath.Join(xdgCfg, "waylode") {
+		t.Fatalf("cfgDir = %q, want %q", cfgDir, filepath.Join(xdgCfg, "waylode"))
+	}
+	if stateDir != filepath.Join(xdgState, "waylode") {
+		t.Fatalf("stateDir = %q, want %q", stateDir, filepath.Join(xdgState, "waylode"))
+	}
+
+	// Legacy profile: spend-breakers.json AND spend-snapshot.json still reside in XDG_CONFIG_HOME/waylode.
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeSpendBreakersJSON(t, cfgDir, true, 4.0, 10.0)
+	snap := spendSnapshot{
+		DayUTC:           time.Now().UTC().Format("2006-01-02"),
+		TodayCostNanoUSD: 4_500_000_000,
+	}
+	raw, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, spendSnapshotFile), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Read fallback should pick up legacy spend-snapshot.json from configDir and trip the daily cap.
+	if err := CheckSpendBreaker("", "sess-legacy"); !errors.Is(err, ErrSpendBreakerTripped) {
+		t.Fatalf("expected legacy config-dir fallback to trip daily cap, got %v", err)
+	}
+
+	// Once stateDir has its own snapshot, stateDir wins over legacy configDir.
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	freshSnap := spendSnapshot{
+		DayUTC:           time.Now().UTC().Format("2006-01-02"),
+		TodayCostNanoUSD: 500_000_000, // $0.50 < $4.00
+	}
+	freshRaw, err := json.Marshal(freshSnap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stateDir, spendSnapshotFile), freshRaw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckSpendBreaker("", "sess-fresh"); err != nil {
+		t.Fatalf("expected stateDir snapshot ($0.50) to take precedence over legacy configDir, got %v", err)
 	}
 }

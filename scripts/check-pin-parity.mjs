@@ -4,8 +4,8 @@
  *
  * Verifies:
  *   1. scripts/module-pins.txt and manvi/go.mod agree on DevCouncil & gusset pins.
- *   2. Every active go.mod declares `go 1.27.5` and `toolchain go1.27.5`
- *      (or the active release-train manifest's target Go toolchain).
+ *   2. Every active go.mod declares `go 1.27.0` and `toolchain go1.27.5`
+ *      (or the active release-train manifest's target Go floor and toolchain).
  *   3. When an active release-train manifest is supplied (--manifest or sibling
  *      ../DevCouncil/release-train.json), local pins agree with the manifest.
  *   4. When local upstream checkouts or lag overrides are available, no pin
@@ -17,7 +17,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const DEFAULT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const DEFAULT_GO = "1.27.5";
+const DEFAULT_GO = "1.27.0";
 const DEFAULT_TOOLCHAIN = "go1.27.5";
 const DEFAULT_MAX_LAG = 50;
 const SHA40_RE = /^[0-9a-f]{40}$/;

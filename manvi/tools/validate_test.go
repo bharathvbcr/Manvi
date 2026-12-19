@@ -291,3 +291,165 @@ func TestValidateCallBatch(t *testing.T) {
 		t.Fatalf("invalid batch item key: got %+v", res)
 	}
 }
+
+func TestDispatchNormalizesBenignArgsAndTagsSchemaErrors(t *testing.T) {
+	reg := NewRegistry(bus.New())
+	type strictArgs struct {
+		Path    string  `json:"path"`
+		Limit   int     `json:"limit,omitempty"`
+		Ratio   float64 `json:"ratio,omitempty"`
+		Verbose bool    `json:"verbose,omitempty"`
+		Tag     string  `json:"tag,omitempty"`
+	}
+	var got strictArgs
+	var ran int
+	if err := reg.Register(Tool{
+		Schema: llm.ToolSchema{
+			Name:        "search_files",
+			Description: "search files",
+			InputSchema: json.RawMessage(`{
+				"type": "object",
+				"required": ["path"],
+				"additionalProperties": false,
+				"properties": {
+					"path": {"type": "string"},
+					"limit": {"type": "integer", "minimum": 1, "maximum": 100},
+					"ratio": {"type": "number"},
+					"verbose": {"type": "boolean"},
+					"tag": {"type": "string"}
+				}
+			}`),
+		},
+		Handler: func(_ context.Context, call Call) Result {
+			ran++
+			dec := json.NewDecoder(strings.NewReader(string(call.Arguments)))
+			dec.DisallowUnknownFields()
+			if err := dec.Decode(&got); err != nil {
+				return Errorf("decode failed: %v", err)
+			}
+			if got.Path == "missing.go" {
+				return Errorf("file not found: %s", got.Path)
+			}
+			return Result{Text: "ok"}
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Optional null and stringified scalars normalize and decode cleanly into Go struct.
+	res := reg.Run(context.Background(), Call{
+		ID:        "c1",
+		Name:      "search_files",
+		Arguments: json.RawMessage(`{"path":"main.go","limit":"25","ratio":"0.75","verbose":"true","tag":null}`),
+	})
+	if res.IsError {
+		t.Fatalf("normalized call failed: %s", res.Text)
+	}
+	if res.SchemaError {
+		t.Fatalf("successful call set SchemaError=true")
+	}
+	if ran != 1 || got.Path != "main.go" || got.Limit != 25 || got.Ratio != 0.75 || !got.Verbose || got.Tag != "" {
+		t.Fatalf("handler received unexpected args: ran=%d got=%+v", ran, got)
+	}
+
+	// Ordinary runtime handler error must NOT set SchemaError.
+	rtErr := reg.Run(context.Background(), Call{
+		ID:        "c2",
+		Name:      "search_files",
+		Arguments: json.RawMessage(`{"path":"missing.go"}`),
+	})
+	if !rtErr.IsError {
+		t.Fatalf("expected runtime error")
+	}
+	if rtErr.SchemaError {
+		t.Fatalf("ordinary runtime error must not set SchemaError=true")
+	}
+
+	// Genuine schema rejections must set SchemaError=true.
+	for _, raw := range []string{
+		`{"path":null}`,
+		`{"path":"a.go","limit":"1.5"}`,
+		`{"path":"a.go","ratio":"nope"}`,
+		`{"path":"a.go","unknown":1}`,
+	} {
+		invalid := reg.Run(context.Background(), Call{
+			ID:        "c3",
+			Name:      "search_files",
+			Arguments: json.RawMessage(raw),
+		})
+		if !invalid.IsError || !invalid.SchemaError {
+			t.Errorf("args %s: got IsError=%v SchemaError=%v text=%q", raw, invalid.IsError, invalid.SchemaError, invalid.Text)
+		}
+	}
+}
+
+func TestDispatchNormalizesOptionalNullsAndQuotedScalars(t *testing.T) {
+	reg := NewRegistry(bus.New())
+	var received json.RawMessage
+	if err := reg.Register(Tool{
+		Schema: llm.ToolSchema{
+			Name:        "search",
+			Description: "search with optional filters",
+			InputSchema: json.RawMessage(`{
+				"type": "object",
+				"required": ["query"],
+				"additionalProperties": false,
+				"properties": {
+					"query": {"type": "string"},
+					"limit": {"type": "integer", "minimum": 1},
+					"threshold": {"type": "number"},
+					"case_sensitive": {"type": "boolean"},
+					"glob": {"type": "string"}
+				}
+			}`),
+		},
+		Handler: func(_ context.Context, call Call) Result {
+			received = append([]byte(nil), call.Arguments...)
+			return Result{Text: "ok"}
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	res := reg.Run(context.Background(), Call{
+		ID:   "c-norm",
+		Name: "search",
+		Arguments: json.RawMessage(`{
+			"query": "hello",
+			"limit": "25",
+			"threshold": "0.75",
+			"case_sensitive": "false",
+			"glob": null
+		}`),
+	})
+	if res.IsError {
+		t.Fatalf("expected normalized call to pass, got error: %s", res.Text)
+	}
+
+	var decoded struct {
+		Query         string  `json:"query"`
+		Limit         int     `json:"limit"`
+		Threshold     float64 `json:"threshold"`
+		CaseSensitive bool    `json:"case_sensitive"`
+		Glob          *string `json:"glob"`
+	}
+	if err := json.Unmarshal(received, &decoded); err != nil {
+		t.Fatalf("handler received unparseable normalized JSON %q: %v", string(received), err)
+	}
+	if decoded.Query != "hello" || decoded.Limit != 25 || decoded.Threshold != 0.75 || decoded.CaseSensitive || decoded.Glob != nil {
+		t.Fatalf("unexpected normalized payload %q -> %+v", string(received), decoded)
+	}
+	if strings.Contains(string(received), `"glob"`) {
+		t.Errorf("optional null field glob should be omitted from normalized JSON: %s", string(received))
+	}
+
+	// Unrecoverable schema failure sets SchemaError=true while keeping Blocked=false and Rule="".
+	bad := reg.Run(context.Background(), Call{
+		ID:        "c-bad",
+		Name:      "search",
+		Arguments: json.RawMessage(`{"query": null, "limit": "not-an-int"}`),
+	})
+	if !bad.IsError || !bad.SchemaError || bad.Blocked || bad.Rule != "" {
+		t.Fatalf("unexpected result flags on schema failure: %+v", bad)
+	}
+}

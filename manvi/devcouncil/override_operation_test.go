@@ -2,9 +2,12 @@ package devcouncil
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 )
 
 // The operation an override grants comes from the rule the block named, never
@@ -49,5 +52,55 @@ func TestCheckoutOwnerArgumentDoesNotChooseTheGrantorIdentity(t *testing.T) {
 	f.payload("devcouncil_checkout_task", map[string]string{"task_id": "TASK-001", "owner": "evil_owner"})
 	if got := f.reg.RootSession().State().Owner; got != "manvi" {
 		t.Fatalf("the session identity is %q; it must come from the harness, not the checkout argument", got)
+	}
+}
+
+type triggerOnceMatcher struct {
+	triggered bool
+	onFirst   func()
+}
+
+func (m *triggerOnceMatcher) MatchAny(patterns []string, name string) (bool, error) {
+	if !m.triggered {
+		m.triggered = true
+		m.onFirst()
+	}
+	return policy.GoMatcher.MatchAny(patterns, name)
+}
+
+func (m *triggerOnceMatcher) MatchAnyFold(patterns []string, name string) (bool, error) {
+	if !m.triggered {
+		m.triggered = true
+		m.onFirst()
+	}
+	return policy.GoMatcher.MatchAnyFold(patterns, name)
+}
+
+// When OpWrite is allowed and the follow-up OpDelete policy evaluation fails
+// with an error, requestOverride must fail closed with an unavailable error
+// instead of falling through to "not blocked; no override needed".
+func TestRequestOverrideFailsClosedOnDeleteEvaluationError(t *testing.T) {
+	f := newFixture(t)
+	f.payload("devcouncil_checkout_task", map[string]string{"task_id": "TASK-001"})
+
+	// src/calc.go is a planned modify file for TASK-001, so OpWrite is allowed.
+	// During that OpWrite evaluation, swap the gate's flag registry to an empty
+	// one so the follow-up OpDelete EvaluateWrite call returns a non-nil error.
+	f.reg.deps.Gate.Matcher = &triggerOnceMatcher{
+		onFirst: func() {
+			f.reg.deps.Gate.Flags = flags.New()
+		},
+	}
+
+	res := f.call("devcouncil_request_override", map[string]string{
+		"path":   "src/calc.go",
+		"rule":   "scope.unplanned",
+		"reason": "verify delete evaluation errors fail closed",
+	})
+	if !res.IsError {
+		t.Fatalf("expected requestOverride to fail closed on OpDelete error, got non-error result: %s", res.Text)
+	}
+	if !strings.Contains(res.Text, "policy decision") {
+		t.Fatalf("expected unavailable policy decision error, got: %s", res.Text)
 	}
 }

@@ -599,6 +599,15 @@ func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, erro
 		fallbackReq := req
 		fallbackReq.Grammar = ""
 		fallbackMode := a.resolveToolMode(ctx, fallbackReq)
+		if hasLoweredToolHistory(req.Messages) {
+			// History for this turn was already lowered to <tool_call>/
+			// <tool_response> text before Stream was called. Keep this single
+			// retry in ToolModeTextFallback (without grammar) so
+			// formatFallbackToolsPrompt matches the lowered history; OnGrammarRejected
+			// has already latched rejection so the next turn switches cleanly
+			// to ToolModeNative with structured role:"tool" history.
+			fallbackMode = ToolModeTextFallback
+		}
 		fallbackBody, buildErr := a.buildRequestWithMode(fallbackReq, fallbackMode)
 		if buildErr != nil {
 			return nil, buildErr
@@ -776,8 +785,11 @@ func (a *Adapter) buildRequestWithMode(req llm.Request, mode ToolMode) (*wireReq
 	if system != "" {
 		out.Messages = append(out.Messages, wireMessage{Role: "system", Content: system})
 	}
+	wireLowerTools := mode == ToolModeTextFallback && out.Grammar != ""
 	for i, msg := range req.Messages {
-		if mode == ToolModeTextFallback {
+		if wireLowerTools {
+			msg = llm.LowerMessageToolBlocks(msg)
+		} else if mode == ToolModeTextFallback {
 			for _, block := range msg.Content {
 				switch block.(type) {
 				case llm.ToolCallBlock, llm.ToolResultBlock:
@@ -813,6 +825,33 @@ func (a *Adapter) buildRequestWithMode(req llm.Request, mode ToolMode) (*wireReq
 		}
 	}
 	return out, nil
+}
+
+// hasLoweredToolHistory reports whether messages already contain Stage 2
+// lowered tool history (<tool_call>...</tool_call> in an assistant text block
+// or <tool_response>...</tool_response> in a user text block).
+func hasLoweredToolHistory(messages []llm.Message) bool {
+	for _, msg := range messages {
+		switch msg.Role {
+		case llm.RoleAssistant:
+			for _, block := range msg.Content {
+				if tb, ok := block.(llm.TextBlock); ok &&
+					strings.Contains(tb.Text, "<tool_call>") &&
+					strings.Contains(tb.Text, "</tool_call>") {
+					return true
+				}
+			}
+		case llm.RoleUser:
+			for _, block := range msg.Content {
+				if tb, ok := block.(llm.TextBlock); ok &&
+					strings.Contains(tb.Text, "<tool_response>") &&
+					strings.Contains(tb.Text, "</tool_response>") {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // formatFallbackToolsPrompt renders compact, deterministic tool-calling

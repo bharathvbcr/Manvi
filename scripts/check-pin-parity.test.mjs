@@ -19,13 +19,13 @@ function makeManviFixture(overrides = {}) {
   writeFileSync(
     path.join(dir, "manvi", "go.mod"),
     overrides.manviGoMod ??
-      "module github.com/bharathvbcr/Manvi/manvi\n\ngo 1.27.5\n\nrequire (\n" +
+      "module github.com/bharathvbcr/Manvi/manvi\n\ngo 1.27.0\n\ntoolchain go1.27.5\n\nrequire (\n" +
         "\tgithub.com/bharathvbcr/DevCouncil/backend/go_orchestrator v0.0.0-20261219150459-7a38ae6409e9\n" +
         "\tgithub.com/bharathvbcr/gusset v0.0.4-0.20261205023559-4bf426aeaa18\n)\n",
   );
   writeFileSync(
     path.join(dir, "hosttelemetry", "go.mod"),
-    overrides.hostGoMod ?? "module github.com/bharathvbcr/Manvi/hosttelemetry\n\ngo 1.27.5\n",
+    overrides.hostGoMod ?? "module github.com/bharathvbcr/Manvi/hosttelemetry\n\ngo 1.27\n",
   );
   return dir;
 }

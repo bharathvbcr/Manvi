@@ -196,6 +196,13 @@ type Result struct {
 	// tells an operator a gate contained something when nothing was contained.
 	// Only the gate knows, so only the gate sets this.
 	Blocked bool
+	// SchemaError reports that the call failed JSON argument decoding or schema
+	// validation before reaching the tool handler (or inner MCP tool schema
+	// validation). Always paired with IsError=true, Blocked=false, and Rule="".
+	// The agent loop feeds these rejections into malformedCtrl so repeated
+	// unrecoverable schema failures trigger effort escalation, tool narrowing,
+	// or exhaustion recovery.
+	SchemaError bool
 	// Denials carries structured refusal records for tools that evaluate
 	// multiple gated targets in one call (such as an all-servers MCP survey).
 	// When non-empty, Loop.recordPolicy records one session.PolicyDenied event
@@ -452,6 +459,7 @@ type Registry struct {
 	onActivationChange func(ActivationEvent)
 	bus                *bus.Bus
 	outputCapEnabled   bool
+	claimVerifier      *ClaimVerifier
 	// scrub removes watched credentials from every result text. Nil means no
 	// scrubbing, which is what a registry built without a composition root
 	// gets — tests, mostly.
@@ -1621,6 +1629,7 @@ func (r *Registry) Subset(keep func(Tool) bool) *Registry {
 		onActivationChange: r.onActivationChange,
 		bus:                r.bus,
 		outputCapEnabled:   r.outputCapEnabled,
+		claimVerifier:      r.claimVerifier,
 		scrub:              r.scrub,
 	}
 	for name, t := range r.tools {
@@ -1673,6 +1682,7 @@ func (r *Registry) CloneEmpty() *Registry {
 		groupLastUsed:    make(map[string]int),
 		bus:              r.bus,
 		outputCapEnabled: r.outputCapEnabled,
+		claimVerifier:    r.claimVerifier,
 		scrub:            r.scrub,
 	}
 }
@@ -2003,17 +2013,26 @@ func (r *Registry) postExecute(ctx context.Context, call Call, in Result) (out R
 	return post.Result, nil, nil
 }
 
-// ValidateCall validates raw JSON arguments against the named tool's compiled
-// InputSchema. Returns nil when valid (or when the tool is not registered or
-// has no compiled schema). Leaves Result.Blocked false and Result.Rule empty.
-func (r *Registry) ValidateCall(name string, raw json.RawMessage) *Result {
+// NormalizeAndValidateCall normalizes and validates raw JSON arguments against
+// the named tool's compiled InputSchema. Returns (normalizedArgs, nil) when
+// valid (or when the tool is not registered or has no compiled schema). On
+// failure, leaves Result.Blocked false and Result.Rule empty.
+func (r *Registry) NormalizeAndValidateCall(name string, raw json.RawMessage) (json.RawMessage, *Result) {
 	r.mu.RLock()
 	tool, ok := r.tools[name]
 	r.mu.RUnlock()
 	if !ok {
-		return nil
+		return raw, nil
 	}
 	return validateToolArgs(context.Background(), tool, Call{Name: name, Arguments: raw})
+}
+
+// ValidateCall validates raw JSON arguments against the named tool's compiled
+// InputSchema. Returns nil when valid (or when the tool is not registered or
+// has no compiled schema). Leaves Result.Blocked false and Result.Rule empty.
+func (r *Registry) ValidateCall(name string, raw json.RawMessage) *Result {
+	_, invalid := r.NormalizeAndValidateCall(name, raw)
+	return invalid
 }
 
 // dispatch runs the handler for call and sets invoked just before it does.
@@ -2045,9 +2064,11 @@ func (r *Registry) dispatch(ctx context.Context, call Call, override Handler, in
 	// envelope and each item individually so one malformed item is refused
 	// without aborting valid sibling lookups.
 	if !(call.Name == BatchToolName && override != nil) {
-		if invalid := validateToolArgs(ctx, tool, call); invalid != nil {
+		normArgs, invalid := validateToolArgs(ctx, tool, call)
+		if invalid != nil {
 			return *invalid
 		}
+		call.Arguments = normArgs
 	}
 	fn := tool.Handler
 	if override != nil {

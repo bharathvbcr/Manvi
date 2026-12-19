@@ -296,3 +296,43 @@ func TestVersionHelpWorksWithoutConfigLoading(t *testing.T) {
 		}
 	}
 }
+
+func TestReviewLogsAndTUIHelpUnderBadConfigAndStaleEnv(t *testing.T) {
+	unsetEnvForTest(t, "MANVI_HARNESS_INIT_ENABLED")
+	t.Setenv("DEVHARNESS_MODEL", "foo")
+	t.Setenv("MANVI_CONFIG", "/nonexistent")
+
+	root := gitWorkTree(t)
+	t.Chdir(root)
+	before := readGitignore(t, root)
+
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{args: []string{"review", "--help"}, want: reviewUsage},
+		{args: []string{"review", "-h"}, want: reviewUsage},
+		{args: []string{"logs", "--help"}, want: logsUsage},
+		{args: []string{"logs", "-h"}, want: logsUsage},
+		{args: []string{"tui", "--help"}, want: tuiUsage},
+		{args: []string{"tui", "-h"}, want: tuiUsage},
+		{args: []string{"--prompt", "foo", "--help"}, want: tuiUsage},
+	} {
+		var out, notes bytes.Buffer
+		if st := exitStatus(&out, &notes, tc.args); st != 0 {
+			t.Fatalf("manvi %s exited %d (stdout=%q stderr=%q)", strings.Join(tc.args, " "), st, out.String(), notes.String())
+		}
+		if out.String() != tc.want {
+			t.Errorf("manvi %s printed wrong usage:\ngot:\n%s\nwant:\n%s", strings.Join(tc.args, " "), out.String(), tc.want)
+		}
+		if notes.Len() != 0 {
+			t.Errorf("manvi %s wrote unexpected stderr: %q", strings.Join(tc.args, " "), notes.String())
+		}
+	}
+	if _, err := os.Stat(filepath.Join(root, ".devcouncil")); !os.IsNotExist(err) {
+		t.Errorf("help under bad config/stale env created .devcouncil (stat err: %v)", err)
+	}
+	if after := readGitignore(t, root); !bytes.Equal(before, after) {
+		t.Errorf("help under bad config/stale env modified .gitignore:\n%s", after)
+	}
+}
