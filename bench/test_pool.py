@@ -898,9 +898,13 @@ with tempfile.TemporaryDirectory() as root:
     write_tree(root, [
         src("m__full__pass", range(5), TASKS,
             passed=lambda t, r: t != "delta"),
+        src("m__baseline__pass", range(5), TASKS, cfg="baseline",
+            flags={"envboot": False},
+            passed=lambda t, r: t in ("alpha", "beta")),
     ])
     pass_json = os.path.join(root, "pass.json")
     r_pass = run_compare(root, "--tag", "pass", "--baseline", base_json,
+                         "--gate-profile", "replay",
                          "--max-drop", "0.05", "--fail-on-regression",
                          "--no-coverage-audit", "--json-out", pass_json)
     check("passing run exits 0", r_pass.returncode == 0,
@@ -948,8 +952,12 @@ with tempfile.TemporaryDirectory() as root:
     write_tree(root, [
         src("m__full__edge", range(5), TASKS,
             passed=lambda t, r: t in ("alpha", "beta")),
+        src("m__baseline__edge", range(5), TASKS, cfg="baseline",
+            flags={"envboot": False},
+            passed=lambda t, r: t in ("alpha", "beta")),
     ])
     r_edge = run_compare(root, "--tag", "edge", "--baseline", base_json,
+                         "--gate-profile", "replay",
                          "--max-drop", "0.25", "--fail-on-regression",
                          "--no-coverage-audit")
     check("exact boundary drop (drop == max_drop) exits 0",
@@ -961,8 +969,12 @@ with tempfile.TemporaryDirectory() as root:
     write_tree(root, [
         src("m__full__noisy", range(5), TASKS,
             passed=lambda t, r: True if r < 2 else t in ("alpha", "beta")),
+        src("m__baseline__noisy", range(5), TASKS, cfg="baseline",
+            flags={"envboot": False},
+            passed=lambda t, r: t in ("alpha", "beta")),
     ])
     r_noisy = run_compare(root, "--tag", "noisy", "--baseline", base_json,
+                          "--gate-profile", "replay",
                           "--max-drop", "0.0", "--fail-on-regression",
                           "--no-coverage-audit")
     check("overlapping 95% CI is not flagged as confirmed regression",
@@ -1000,9 +1012,13 @@ with tempfile.TemporaryDirectory() as root:
         src("m__full__drift", range(5), TASKS,
             proto=dict(PROTO, temperature=1.0),
             passed=lambda t, r: t != "delta"),
+        src("m__baseline__drift", range(5), TASKS, cfg="baseline",
+            flags={"envboot": False},
+            passed=lambda t, r: t in ("alpha", "beta")),
     ])
     drift_json = os.path.join(root, "drift.json")
     r_drift = run_compare(root, "--tag", "drift", "--baseline", base_json,
+                          "--gate-profile", "replay",
                           "--max-drop", "0.05", "--fail-on-regression",
                           "--no-coverage-audit", "--json-out", drift_json)
     check("baseline-vs-current protocol drift exits 1 without --allow-drift",
@@ -1011,6 +1027,7 @@ with tempfile.TemporaryDirectory() as root:
     check("protocol_drift recorded in failure_reasons",
           "protocol_drift" in (dg.get("failure_reasons") or []), str(dg))
     r_drift_ok = run_compare(root, "--tag", "drift", "--baseline", base_json,
+                             "--gate-profile", "replay",
                              "--max-drop", "0.05", "--fail-on-regression",
                              "--allow-drift", "--no-coverage-audit")
     check("--allow-drift waives protocol drift in regression gate",
@@ -1139,6 +1156,7 @@ with tempfile.TemporaryDirectory() as root:
         }
     write_tree(root, [s_def_curr])
     r_def_vs_leg = run_compare(root, "--tag", "defcurr", "--baseline", lbase_json,
+                               "--gate-profile", "replay",
                                "--max-drop", "0.05", "--fail-on-regression",
                                "--no-coverage-audit")
     check("default non-strict cell compares cleanly against legacy baseline without drift",
@@ -1181,6 +1199,7 @@ with tempfile.TemporaryDirectory() as root:
     # Default (no thresholds): warn-only, gate still passes!
     warn_json = os.path.join(root, "warn.json")
     r_warn = run_compare(root, "--tag", "spike", "--baseline", lbase_json,
+                         "--gate-profile", "replay",
                          "--max-drop", "0.05", "--fail-on-regression",
                          "--no-coverage-audit", "--json-out", warn_json)
     wg = json.load(open(warn_json))["regression_gate"]
@@ -1260,6 +1279,7 @@ with tempfile.TemporaryDirectory() as root:
     mm_pass_json = os.path.join(root, "mm-pass.json")
     r_mmpass = run_compare(
         root, "--tag", "mmpass", "--baseline", mm_base,
+        "--gate-profile", "replay",
         "--max-drop", "0.0",
         "--max-prompt-tokens-increase", "0.10",
         "--max-output-tokens-increase", "0.10",
@@ -1316,6 +1336,7 @@ with tempfile.TemporaryDirectory() as root:
         json.dump(legacy_doc, f)
     r_leg_ok = run_compare(
         root, "--tag", "mmpass", "--baseline", legacy_base,
+        "--gate-profile", "replay",
         "--max-drop", "0.05", "--fail-on-regression", "--no-coverage-audit",
     )
     check("legacy baseline without cell_metrics still passes pass-rate-only gate",
@@ -1544,7 +1565,7 @@ with tempfile.TemporaryDirectory() as root:
     # stripped of tool_call_telemetry and *_rate_per_call (matching pre-PR-#546 baselines).
     s_clean = src("m__full__decok", range(3), TASKS,
                   proto=dict(PROTO, strict_tool_decoding=False),
-                  passed=lambda t, r: t != "delta")
+                  passed=lambda t, r: True if r == 0 else t != "delta")
     for row in s_clean["rows"]:
         row["tool_calls"] = 10
         row["tool_errors"] = 0
@@ -1643,6 +1664,7 @@ with tempfile.TemporaryDirectory(prefix="mh-pool-starved-gate-") as root:
     ok_json = os.path.join(root, "sok.json")
     r_ok = run_compare(
         root, "--tag", "sok", "--baseline", base_json,
+        "--gate-profile", "replay",
         "--max-drop", "0.0", "--max-starved-fraction", "0.25",
         "--fail-on-regression", "--no-coverage-audit", "--json-out", ok_json,
     )
