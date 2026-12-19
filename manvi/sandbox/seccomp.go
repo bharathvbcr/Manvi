@@ -2,8 +2,11 @@ package sandbox
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 )
 
 // Linux classic BPF, seccomp, and audit ABI constants. Kept architecture-neutral
@@ -128,4 +131,60 @@ func newDenyUnixSocketSeccompPipe(goarch string) (*os.File, error) {
 		return nil, fmt.Errorf("sandbox: closing seccomp pipe writer: %w", err)
 	}
 	return r, nil
+}
+
+// The shim that carries the seccomp filter across pasta: pasta closes inherited
+// descriptors, so /bin/sh opens the filter file on fd 3 inside pasta's namespace
+// and execs bwrap with it. A redirection that fails ends the shell, so bwrap
+// never starts without its filter.
+const (
+	seccompReopenShell  = "/bin/sh"
+	seccompReopenScript = `exec 3<"$1" && shift && exec "$@"`
+	seccompReopenArgv0  = "manvi-seccomp"
+)
+
+// writeDenyUnixSocketSeccompFile writes the AF_UNIX-denying BPF program to a
+// 0600 file in a fresh 0700 directory and returns its path and a function that
+// removes the directory. It refuses a temp directory that the sandbox spec
+// mounts writable (WorktreeRoot or TmpDir), since a sandboxed process could
+// then replace the filter before bwrap reads it.
+func writeDenyUnixSocketSeccompFile(goarch string, spec WorkspaceSpec) (string, func() error, error) {
+	bpf, err := BuildDenyUnixSocketBPF(goarch)
+	if err != nil {
+		return "", nil, err
+	}
+	dir, err := os.MkdirTemp("", "manvi-seccomp-")
+	if err != nil {
+		return "", nil, fmt.Errorf("sandbox: creating seccomp filter dir: %w", err)
+	}
+	remove := func() error { return os.RemoveAll(dir) }
+	for _, root := range []string{spec.WorktreeRoot, spec.TmpDir} {
+		if root != "" && pathIsWithin(dir, root) {
+			return "", nil, errors.Join(fmt.Errorf("sandbox: seccomp filter dir %s is inside the sandbox's writable %s; set TMPDIR outside it", dir, root), remove())
+		}
+	}
+	path := filepath.Join(dir, "deny-unix.bpf")
+	if err := os.WriteFile(path, bpf, 0o600); err != nil {
+		return "", nil, errors.Join(fmt.Errorf("sandbox: writing seccomp filter: %w", err), remove())
+	}
+	return path, remove, nil
+}
+
+// pathIsWithin reports whether path is root or lies under it, comparing
+// cleaned absolute paths with symlinks resolved where they exist.
+func pathIsWithin(path, root string) bool {
+	resolve := func(p string) string {
+		if abs, err := filepath.Abs(p); err == nil {
+			p = abs
+		}
+		if real, err := filepath.EvalSymlinks(p); err == nil {
+			p = real
+		}
+		return filepath.Clean(p)
+	}
+	rel, err := filepath.Rel(resolve(root), resolve(path))
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }

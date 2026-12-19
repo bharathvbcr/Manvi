@@ -517,11 +517,21 @@ func TestZadvDescendCreateContention(t *testing.T) {
 // retries a name replaced under its open openRetries times and then answers
 // ErrUnstable, which says "try again" (TestANameReplacedAfterTheOpenIsNotRead
 // AsTheOldFile pins that a name replaced on every attempt gets it, and the
-// unbounded alternative would let a hostile writer pin a reader forever). A
-// replacer that publishes in a tight loop can win four attempts running on a
-// loaded host, so a reader here retries ErrUnstable the way its contract says
-// and the defect is anything else, or a reader still unstable after
-// zadvUnstableRetries tries.
+// unbounded alternative would let a hostile writer pin a reader forever).
+//
+// So while the replacer runs, ErrUnstable is the one error a reader may get,
+// and no number of retries makes it impossible: this test used to allow
+// zadvUnstableRetries of them per read and still failed on a loaded host (34 of
+// 416689 reads, every one ErrUnstable, in a full parallel suite run), because a
+// replacer publishing in a tight loop can win any fixed number of attempts
+// running when the reader is descheduled between its open and its name check.
+// What treefile promises, and what this asserts, is the rest: no other error
+// and no refusal at any time, every successful read is bytes that were
+// published under the name (never torn, never another file), and the moment
+// the replacing stops a read succeeds at once. A store that must not surface
+// ErrUnstable to its own callers coordinates with its writers; the artifact
+// store does, under its entry lock (TestAReadThatKeepsLosingToAnUpdateIsReadAgain
+// UnderTheEntryLock).
 func TestZadvReadFileRacingReplaceNeverFailsDefect(t *testing.T) {
 	for _, single := range []bool{true, false} {
 		t.Run(fmt.Sprintf("single-link=%v", single), func(t *testing.T) {
@@ -546,7 +556,8 @@ func TestZadvReadFileRacingReplaceNeverFailsDefect(t *testing.T) {
 					}
 				}
 			}()
-			var failures, reads atomic.Int32
+			o := ReadOptions{Limit: 100, SingleLink: single}
+			var failures, reads, unstable, read atomic.Int32
 			var first atomic.Value
 			for r := 0; r < 4; r++ {
 				rd.Add(1)
@@ -559,9 +570,22 @@ func TestZadvReadFileRacingReplaceNeverFailsDefect(t *testing.T) {
 						default:
 						}
 						reads.Add(1)
-						if _, err := zadvReadRetryingUnstable(dir, "f", ReadOptions{Limit: 100, SingleLink: single}); err != nil {
+						data, err := ReadFile(dir, "f", o)
+						switch {
+						case errors.Is(err, ErrUnstable):
+							unstable.Add(1)
+						case err != nil:
 							failures.Add(1)
 							first.CompareAndSwap(nil, err.Error())
+						default:
+							// Every value the writer publishes is 0..799; anything
+							// else is bytes that were never the name's content.
+							if n, perr := strconv.Atoi(string(data)); perr != nil || n < 0 || n >= 800 {
+								failures.Add(1)
+								first.CompareAndSwap(nil, fmt.Sprintf("read %q, which was never published", data))
+							} else {
+								read.Add(1)
+							}
 						}
 					}
 				}()
@@ -570,7 +594,17 @@ func TestZadvReadFileRacingReplaceNeverFailsDefect(t *testing.T) {
 			close(stop)
 			rd.Wait()
 			if failures.Load() != 0 {
-				t.Fatalf("%d of %d reads of a file that existed throughout failed; first: %v", failures.Load(), reads.Load(), first.Load())
+				t.Fatalf("%d of %d reads of a file that existed throughout failed with something other than ErrUnstable; first: %v",
+					failures.Load(), reads.Load(), first.Load())
+			}
+			if read.Load() == 0 {
+				t.Fatalf("none of %d reads racing the replacer succeeded (%d ErrUnstable): the race was not exercised", reads.Load(), unstable.Load())
+			}
+			t.Logf("%d reads racing %d replaces: %d read, %d ErrUnstable", reads.Load(), 800, read.Load(), unstable.Load())
+			// The replacer has stopped, so nothing can win a race against this
+			// read: it is the last published value, on the first attempt.
+			if data, err := ReadFile(dir, "f", o); err != nil || string(data) != "799" {
+				t.Fatalf("the read after the last replace = %q, %v; want \"799\"", data, err)
 			}
 		})
 	}

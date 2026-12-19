@@ -1,10 +1,13 @@
 package serve
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
+	"strings"
 	"sync"
 	"time"
 
@@ -15,6 +18,7 @@ const (
 	defaultForgeRefreshInterval   = 12 * time.Second
 	defaultForgeProbeTimeout      = 2 * time.Second
 	defaultForgeRefreshMaxBackoff = 2 * time.Minute
+	maxForgeProbeStderrBytes      = 4096
 )
 
 // ForgeRefresherConfig configures the background Forge status cache refresher
@@ -36,6 +40,11 @@ type ForgeRefresherConfig struct {
 	// MaxBackoff caps exponential backoff during repeated SSH failures
 	// (defaults to 2m).
 	MaxBackoff time.Duration
+	// Log receives diagnostic messages on probe failure/recovery transitions;
+	// defaults to io.Discard.
+	Log io.Writer
+	// SkipInitialProbe suppresses the immediate probe on startup (for tests).
+	SkipInitialProbe bool
 	// ProbeFn optionally replaces the `forge-route --probe` subprocess call in
 	// tests. When nil, the refresher executes the validated forge-route binary.
 	ProbeFn func(ctx context.Context) error
@@ -47,6 +56,8 @@ type ForgeRefresherConfig struct {
 type ForgeStatusRefresher struct {
 	cancel   context.CancelFunc
 	done     chan struct{}
+	trigger  chan struct{}
+	log      io.Writer
 	stopOnce sync.Once
 }
 
@@ -73,6 +84,10 @@ func StartForgeStatusRefresher(cfg ForgeRefresherConfig) *ForgeStatusRefresher {
 	if maxBackoff < interval {
 		maxBackoff = interval
 	}
+	logOut := cfg.Log
+	if logOut == nil {
+		logOut = io.Discard
+	}
 
 	probeFn := cfg.ProbeFn
 	if probeFn == nil {
@@ -87,7 +102,14 @@ func StartForgeStatusRefresher(cfg ForgeRefresherConfig) *ForgeStatusRefresher {
 		probeFn = func(ctx context.Context) error {
 			cmd := exec.CommandContext(ctx, bin, "--probe", "--probe-timeout", probeTimeout.String())
 			cmd.Env = devcouncil.ForgeRouteProbeEnv(root)
+			cmd.Stdout = io.Discard
+			var stderr boundedBuffer
+			stderr.max = maxForgeProbeStderrBytes
+			cmd.Stderr = &stderr
 			if err := cmd.Run(); err != nil {
+				if msg := strings.TrimSpace(stderr.buf.String()); msg != "" {
+					return fmt.Errorf("forge-route --probe: %w: %s", err, msg)
+				}
 				return fmt.Errorf("forge-route --probe: %w", err)
 			}
 			return nil
@@ -96,11 +118,32 @@ func StartForgeStatusRefresher(cfg ForgeRefresherConfig) *ForgeStatusRefresher {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	r := &ForgeStatusRefresher{
-		cancel: cancel,
-		done:   make(chan struct{}),
+		cancel:  cancel,
+		done:    make(chan struct{}),
+		trigger: make(chan struct{}, 1),
+		log:     logOut,
 	}
-	go r.loop(ctx, interval, probeTimeout, maxBackoff, probeFn)
+	go r.loop(ctx, interval, probeTimeout, maxBackoff, cfg.SkipInitialProbe, probeFn)
 	return r
+}
+
+// TriggerNow requests an immediate asynchronous probe without blocking.
+// Concurrent triggers are coalesced (single-flight), and triggers during
+// failure backoff do not bypass backoff so unreachable Forge hosts never cause
+// SSH storming.
+func (r *ForgeStatusRefresher) TriggerNow() {
+	if r == nil {
+		return
+	}
+	select {
+	case <-r.done:
+		return
+	default:
+	}
+	select {
+	case r.trigger <- struct{}{}:
+	default:
+	}
 }
 
 func forgeRefresherDelay(base, maxBackoff time.Duration, consecutiveFailures int) time.Duration {
@@ -115,10 +158,16 @@ func forgeRefresherDelay(base, maxBackoff time.Duration, consecutiveFailures int
 	return delay
 }
 
-func (r *ForgeStatusRefresher) loop(ctx context.Context, interval, probeTimeout, maxBackoff time.Duration, probeFn func(context.Context) error) {
+func (r *ForgeStatusRefresher) loop(ctx context.Context, interval, probeTimeout, maxBackoff time.Duration, skipInitialProbe bool, probeFn func(context.Context) error) {
 	defer close(r.done)
-	consecutiveFailures := 0
-	for {
+
+	var (
+		consecutiveFailures int
+		inFailureState      bool
+		nextDelay           = interval
+	)
+
+	runOne := func() {
 		if ctx.Err() != nil {
 			return
 		}
@@ -130,16 +179,51 @@ func (r *ForgeStatusRefresher) loop(ctx context.Context, interval, probeTimeout,
 		}
 		if err != nil {
 			consecutiveFailures++
+			if !inFailureState {
+				inFailureState = true
+				r.logf("forge status probe failed (backing off): %v", err)
+			}
 		} else {
+			if inFailureState {
+				inFailureState = false
+				r.logf("forge status probe recovered")
+			}
 			consecutiveFailures = 0
 		}
-		delay := forgeRefresherDelay(interval, maxBackoff, consecutiveFailures)
-		timer := time.NewTimer(delay)
+		nextDelay = forgeRefresherDelay(interval, maxBackoff, consecutiveFailures)
+	}
+
+	if !skipInitialProbe {
+		runOne()
+		if ctx.Err() != nil {
+			return
+		}
+	}
+
+	timer := time.NewTimer(nextDelay)
+	defer timer.Stop()
+
+	for {
 		select {
 		case <-ctx.Done():
-			timer.Stop()
 			return
 		case <-timer.C:
+			runOne()
+			timer.Reset(nextDelay)
+		case <-r.trigger:
+			// While in failure backoff, respect the backoff timer instead of
+			// hammering SSH on rapid admission retries.
+			if consecutiveFailures > 0 {
+				continue
+			}
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			runOne()
+			timer.Reset(nextDelay)
 		}
 	}
 }
@@ -154,4 +238,27 @@ func (r *ForgeStatusRefresher) Stop() {
 		r.cancel()
 		<-r.done
 	})
+}
+
+func (r *ForgeStatusRefresher) logf(format string, args ...any) {
+	if r == nil || r.log == nil {
+		return
+	}
+	_, _ = fmt.Fprintf(r.log, "manvi forge-refresher: "+format+"\n", args...)
+}
+
+type boundedBuffer struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (b *boundedBuffer) Write(p []byte) (int, error) {
+	n := len(p)
+	if rem := b.max - b.buf.Len(); rem > 0 {
+		if len(p) > rem {
+			p = p[:rem]
+		}
+		_, _ = b.buf.Write(p)
+	}
+	return n, nil
 }
