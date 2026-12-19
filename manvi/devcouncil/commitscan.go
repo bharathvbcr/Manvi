@@ -88,10 +88,11 @@ const (
 	minSecretValueLen = 8
 )
 
-// assignedValue reads `KEY=value` and `export KEY=value` lines, the shape of
-// .env files, shell profiles and most credential configs.
+// assignedValue reads `KEY=value`, `export KEY=value`, and quoted-key
+// `"KEY": value` lines, the shape of .env files, shell profiles and most
+// credential configs.
 var assignedValue = sync.OnceValue(func() *regexp.Regexp {
-	return regexp.MustCompile(`^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_.-]*)\s*[=:]\s*(.+?)\s*$`)
+	return regexp.MustCompile(`^\s*(?:export\s+)?["']?([A-Za-z_][A-Za-z0-9_.-]*)["']?\s*[=:]\s*(.+?)\s*$`)
 })
 
 // credentialKeyHint is what makes an assignment's value a credential rather
@@ -373,13 +374,29 @@ func listingWarningNotes(captures []gitCapture) []scanNote {
 	return notes
 }
 
+// isSkippedIgnoredCacheDir reports whether name is a known non-secret package
+// or tool cache directory that should not be walked when descending collapsed
+// ignored directories. Directories that themselves match secretPaths are never
+// skipped.
+func isSkippedIgnoredCacheDir(name string) bool {
+	switch name {
+	case ".git", "node_modules", ".pnpm-store", ".yarn", ".npm", ".cargo",
+		"__pycache__", ".mypy_cache", ".pytest_cache", ".ruff_cache",
+		".tox", ".gradle", ".m2":
+		return true
+	}
+	return false
+}
+
 func (r *Registry) collectSecretFiles(ctx context.Context) (secretFileSet, error) {
 	set := secretFileSet{blobs: map[string]string{}, values: map[string]string{}}
+	limits := r.scan.limits.resolved()
 
 	// Tracked and untracked-not-ignored files, then ignored ones. Ignored
 	// directories are listed collapsed so a node_modules is one entry, not a
-	// million; a collapsed directory is entered only when its own name is under
-	// a secret pattern (secrets/).
+	// million; collapsed directories are walked within bounded entry caps
+	// (skipping known non-secret package caches unless the directory itself is
+	// under a secret pattern) so nested secrets like build/.env are discovered.
 	//
 	// Each listing is consumed as git writes it and only the paths under a secret
 	// pattern are kept, so the length of the listing is not a limit: what is held
@@ -411,7 +428,11 @@ func (r *Registry) collectSecretFiles(ctx context.Context) (secretFileSet, error
 		}
 		return nil
 	}
-	walked := 0
+	secretDirWalked := 0
+	ignoredWalked := 0
+	ignoredCapHit := false
+	var walkNotes []scanNote
+	unreadableWalkNotes := 0
 	visit := func(p string) error {
 		if !strings.HasSuffix(p, "/") {
 			return addSecret(p)
@@ -420,24 +441,90 @@ func (r *Registry) collectSecretFiles(ctx context.Context) (secretFileSet, error
 		if err != nil {
 			return err
 		}
-		if len(hit) == 0 {
-			return nil
+		dirIsSecret := len(hit) > 0
+		if !dirIsSecret {
+			if ignoredCapHit {
+				return nil
+			}
+			if isSkippedIgnoredCacheDir(filepath.Base(strings.TrimSuffix(p, "/"))) {
+				return nil
+			}
 		}
 		walkErr := filepath.WalkDir(filepath.Join(r.deps.Root, filepath.FromSlash(p)),
 			func(path string, d fs.DirEntry, err error) error {
 				if err != nil {
+					if !dirIsSecret {
+						if unreadableWalkNotes < maxListingNotes {
+							unreadableWalkNotes++
+							rel := p
+							if rPath, rErr := filepath.Rel(r.deps.Root, path); rErr == nil {
+								rel = filepath.ToSlash(rPath)
+							}
+							walkNotes = append(walkNotes, scanNote{
+								Kind:           "unreadable_untracked_dir",
+								File:           rel,
+								Bound:          fmt.Sprintf("could not open ignored directory entry (%v), so files inside it were left out", err),
+								StillChecked:   "all tracked, untracked, and readable ignored files outside this entry",
+								OperatorAction: "make the directory readable by the harness user, or move it out of the repository, then commit again",
+							})
+						}
+						if d != nil && d.IsDir() {
+							return fs.SkipDir
+						}
+						return nil
+					}
 					return err
 				}
+				if d.IsDir() {
+					if !dirIsSecret && isSkippedIgnoredCacheDir(d.Name()) {
+						return fs.SkipDir
+					}
+					if !dirIsSecret {
+						ignoredWalked++
+						if ignoredWalked > limits.ignoredWalkEntries {
+							ignoredCapHit = true
+							walkNotes = append(walkNotes, scanNote{
+								Kind:           "ignored_dir_cap",
+								File:           p,
+								Bound:          fmt.Sprintf("walking collapsed ignored directories exceeded the %d-entry cap (stopped in %s)", limits.ignoredWalkEntries, p),
+								StillChecked:   "all tracked, untracked, and ignored files listed before the cap, and any secret-path files discovered before the walk stopped",
+								OperatorAction: "move large generated or vendored directories out of the repository, or ensure no secret files live inside them",
+							})
+							return fs.SkipAll
+						}
+					}
+					return nil
+				}
 				if d.Type().IsRegular() {
-					walked++
+					if dirIsSecret {
+						secretDirWalked++
+						if rel, relErr := filepath.Rel(r.deps.Root, path); relErr == nil {
+							if err := addSecret(filepath.ToSlash(rel)); err != nil {
+								return err
+							}
+						}
+						if secretDirWalked > maxSecretFiles*4 {
+							return fs.SkipAll
+						}
+						return nil
+					}
+					ignoredWalked++
+					if ignoredWalked > limits.ignoredWalkEntries {
+						ignoredCapHit = true
+						walkNotes = append(walkNotes, scanNote{
+							Kind:           "ignored_dir_cap",
+							File:           p,
+							Bound:          fmt.Sprintf("walking collapsed ignored directories exceeded the %d-entry cap (stopped in %s)", limits.ignoredWalkEntries, p),
+							StillChecked:   "all tracked, untracked, and ignored files listed before the cap, and any secret-path files discovered before the walk stopped",
+							OperatorAction: "move large generated or vendored directories out of the repository, or ensure no secret files live inside them",
+						})
+						return fs.SkipAll
+					}
 					if rel, relErr := filepath.Rel(r.deps.Root, path); relErr == nil {
 						if err := addSecret(filepath.ToSlash(rel)); err != nil {
 							return err
 						}
 					}
-				}
-				if walked > maxSecretFiles*4 {
-					return fs.SkipAll
 				}
 				return nil
 			})
@@ -458,7 +545,7 @@ func (r *Registry) collectSecretFiles(ctx context.Context) (secretFileSet, error
 	// What the listings could not cover goes on the set before any early return
 	// below: a tree with no secret-path file it could see is exactly the tree
 	// whose hidden directory might hold one.
-	set.notes = listingWarningNotes(captures)
+	set.notes = append(listingWarningNotes(captures), walkNotes...)
 	if len(secret) == 0 {
 		return set, nil
 	}
@@ -470,7 +557,6 @@ func (r *Registry) collectSecretFiles(ctx context.Context) (secretFileSet, error
 		return set, err
 	}
 
-	limits := r.scan.limits.resolved()
 	values := &valueScan{set: &set, limits: limits}
 
 	// The working-tree copy, when there is one. A file gone from the working

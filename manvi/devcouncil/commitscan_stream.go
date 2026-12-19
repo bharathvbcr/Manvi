@@ -3,11 +3,13 @@ package devcouncil
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -44,18 +46,31 @@ const (
 	// maxBatchHeaderBytes bounds a cat-file header line, which is an object id,
 	// a type and a decimal size.
 	maxBatchHeaderBytes = 256
+	// defaultIgnoredWalkEntries bounds how many directory and file entries
+	// collectSecretFiles visits across collapsed ignored directories.
+	defaultIgnoredWalkEntries = 4096
+	// defaultGuardTreeEntries bounds how many entries refguard inspects inside
+	// a non-commit tree ref target before failing closed.
+	defaultGuardTreeEntries = 4096
+	// maxJSONSecretBytes bounds how many bytes of a JSON secret file valueSink
+	// buffers for structured parsing.
+	maxJSONSecretBytes = 4 << 20
+	// maxJSONDepth bounds recursion depth when walking decoded JSON values.
+	maxJSONDepth = 64
 )
 
 // scanLimits are the bounds of one commit content check. A zero field is its
 // default, which is how production runs; a test sets one to reach the case it
 // names without a gigabyte of fixture.
 type scanLimits struct {
-	chunkBytes       int
-	streamBytes      int64
-	scanTimeout      time.Duration
-	secretLineBytes  int
-	secretTotalBytes int64
-	secretValues     int
+	chunkBytes         int
+	streamBytes        int64
+	scanTimeout        time.Duration
+	secretLineBytes    int
+	secretTotalBytes   int64
+	secretValues       int
+	ignoredWalkEntries int
+	guardTreeEntries   int
 }
 
 func (l scanLimits) resolved() scanLimits {
@@ -73,6 +88,12 @@ func (l scanLimits) resolved() scanLimits {
 	}
 	if l.secretValues <= 0 {
 		l.secretValues = defaultSecretValues
+	}
+	if l.ignoredWalkEntries <= 0 {
+		l.ignoredWalkEntries = defaultIgnoredWalkEntries
+	}
+	if l.guardTreeEntries <= 0 {
+		l.guardTreeEntries = defaultGuardTreeEntries
 	}
 	return l
 }
@@ -455,12 +476,16 @@ func (v *valueScan) sink(path string) blobSink {
 }
 
 type valueSink struct {
-	scan      *valueScan
-	path      string
-	line      []byte
-	lineNo    int
-	skipping  bool // inside a line over the cap, dropped to its newline
-	truncated bool // the total bound cut this file mid-stream
+	scan        *valueScan
+	path        string
+	line        []byte
+	lineNo      int
+	skipping    bool // inside a line over the cap, dropped to its newline
+	truncated   bool // the total bound cut this file mid-stream
+	jsonDecided bool
+	maybeJSON   bool
+	jsonTooBig  bool
+	jsonBuf     []byte
 }
 
 func (s *valueSink) Write(p []byte) (int, error) {
@@ -468,15 +493,37 @@ func (s *valueSink) Write(p []byte) (int, error) {
 	sc := s.scan
 	if sc.exhausted {
 		s.truncated = true
+		s.jsonBuf = nil
 		sc.noteBound("total_cap", s.path, fmt.Sprintf("the secret-path files hold more than the %d bytes this check reads for their values", sc.limits.secretTotalBytes))
 		return written, nil
 	}
 	if room := sc.limits.secretTotalBytes - sc.total; int64(len(p)) > room {
 		p = p[:room]
 		sc.exhausted, s.truncated = true, true
+		s.jsonBuf = nil
 		sc.noteBound("total_cap", s.path, fmt.Sprintf("the secret-path files hold more than the %d bytes this check reads for their values (reading stopped in %s)", sc.limits.secretTotalBytes, s.path))
 	}
 	sc.total += int64(len(p))
+	if !s.truncated && !s.jsonTooBig {
+		if !s.jsonDecided {
+			for _, b := range p {
+				if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+					continue
+				}
+				s.jsonDecided = true
+				s.maybeJSON = b == '{' || b == '['
+				break
+			}
+		}
+		if s.maybeJSON {
+			if len(s.jsonBuf)+len(p) <= maxJSONSecretBytes {
+				s.jsonBuf = append(s.jsonBuf, p...)
+			} else {
+				s.jsonTooBig = true
+				s.jsonBuf = nil
+			}
+		}
+	}
 	for len(p) > 0 {
 		chunk, rest := p, []byte(nil)
 		i := bytes.IndexByte(p, '\n')
@@ -510,6 +557,10 @@ func (s *valueSink) Close() error {
 	if len(s.line) > 0 && !s.truncated {
 		s.flush()
 	}
+	if s.maybeJSON && !s.jsonTooBig && !s.truncated && len(s.jsonBuf) > 0 {
+		s.extractJSON(s.jsonBuf)
+		s.jsonBuf = nil
+	}
 	return nil
 }
 
@@ -522,17 +573,103 @@ func (s *valueSink) flush() {
 	if m == nil {
 		return
 	}
-	value := strings.Trim(m[2], `"'`)
+	value := cleanAssignedValue(m[2])
 	if !looksCredential(m[1], value) {
 		return
 	}
+	s.recordValue(value, fmt.Sprintf("line %d of %s", s.lineNo, s.path))
+}
+
+// recordValue stores one extracted credential value up to the secretValues cap.
+func (s *valueSink) recordValue(value, where string) {
 	sc := s.scan
 	if _, known := sc.set.values[value]; !known && len(sc.set.values) >= sc.limits.secretValues {
 		sc.full = true
-		sc.noteBound("value_cap", s.path, fmt.Sprintf("the secret-path files assign more than the %d credential values this check holds (reading stopped adding at line %d of %s)", sc.limits.secretValues, s.lineNo, s.path))
+		sc.noteBound("value_cap", s.path, fmt.Sprintf("the secret-path files assign more than the %d credential values this check holds (reading stopped adding at %s)", sc.limits.secretValues, where))
 		return
 	}
 	sc.set.values[value] = s.path
+}
+
+// cleanAssignedValue strips unquoted inline `#` comments and trailing commas
+// before trimming surrounding quotes from an assigned value.
+func cleanAssignedValue(raw string) string {
+	v := strings.TrimSpace(stripUnquotedComment(raw))
+	v = strings.TrimSpace(strings.TrimRight(v, ","))
+	if len(v) >= 2 && ((v[0] == '"' && v[len(v)-1] == '"') || (v[0] == '\'' && v[len(v)-1] == '\'')) {
+		return v[1 : len(v)-1]
+	}
+	return strings.Trim(v, `"'`)
+}
+
+// stripUnquotedComment returns s up to the first `#` outside single or double
+// quotes. Backslash escapes are honoured inside double quotes.
+func stripUnquotedComment(s string) string {
+	var quote byte
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if quote != 0 {
+			if c == '\\' && quote == '"' {
+				escaped = true
+			} else if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '"', '\'':
+			quote = c
+		case '#':
+			return s[:i]
+		}
+	}
+	return s
+}
+
+// extractJSON parses a JSON secret file and walks object keys and string leaf
+// values, recording any pair that looksCredential accepts.
+func (s *valueSink) extractJSON(data []byte) {
+	var root any
+	if err := json.Unmarshal(data, &root); err != nil {
+		return
+	}
+	s.walkJSON("", root, 0)
+}
+
+func (s *valueSink) walkJSON(key string, v any, depth int) {
+	if depth > maxJSONDepth || s.scan.full {
+		return
+	}
+	switch val := v.(type) {
+	case map[string]any:
+		keys := make([]string, 0, len(val))
+		for k := range val {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			s.walkJSON(k, val[k], depth+1)
+			if s.scan.full {
+				return
+			}
+		}
+	case []any:
+		for _, elem := range val {
+			s.walkJSON(key, elem, depth+1)
+			if s.scan.full {
+				return
+			}
+		}
+	case string:
+		if key != "" && looksCredential(key, val) {
+			s.recordValue(val, fmt.Sprintf("JSON key %q of %s", key, s.path))
+		}
+	}
 }
 
 // readValues reads one working-tree secret file's values through the open seam.
