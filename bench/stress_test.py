@@ -1319,6 +1319,35 @@ for _tn in ("globmatch", "nfa_match", "concurrency_race"):
           and [":".join(u.split(":")[:2]) for u in _rec.get("unenforced", []) if u.startswith("import-ban")]
           == ["import-ban: loader", "import-ban: source read"], (_out[:120], _rec))
 
+# The harness processes must not run site. A .pth file in the interpreter's own
+# site-packages (Debian/Ubuntu ship distutils-precedence.pth and namespace-package
+# ones; a virtualenv carries its editable installs) imports importlib at start-up even
+# under -I, so a "preloaded: importlib" report would come from the installation and not
+# from the harness. Reproduce that installation with a throwaway virtualenv.
+_pth_root = tmpdir()
+_pth_ok = subprocess.run([sys.executable, "-m", "venv", "--without-pip", os.path.join(_pth_root, "v")],
+                         capture_output=True, text=True, timeout=120).returncode == 0
+if _pth_ok:
+    _pth_py = os.path.join(_pth_root, "v", "bin", "python3")
+    _sp = subprocess.run([_pth_py, "-c", "import sysconfig;print(sysconfig.get_paths()['purelib'])"],
+                         capture_output=True, text=True, timeout=60).stdout.strip()
+    with open(os.path.join(_sp, "zz_import_importlib.pth"), "w") as _f:
+        _f.write("import importlib.util\n")
+    _probe = subprocess.run([_pth_py, "-I", "-c", "import sys;print('importlib.util' in sys.modules)"],
+                            capture_output=True, text=True, timeout=60)
+    check("C6 control: the .pth file preloads importlib into a plain python -I",
+          _probe.stdout.strip() == "True", (_probe.stdout, _probe.stderr[-120:]))
+    _saved_exe = sys.executable
+    sys.executable = _pth_py
+    try:
+        _ok, _out, _rec = _verify_rec("globmatch", {})
+    finally:
+        sys.executable = _saved_exe
+    check("C6 a site-packages .pth that imports importlib does not reach the harness processes",
+          _ok and all(b.get("preloaded") == [] for b in (_rec.get("bans") or [{}])), (_out[:120], _rec.get("bans")))
+else:
+    print("NOT COVERED: C6 .pth preload test: could not create a virtualenv")
+
 # -- ast_transformer bans re like the other banned tasks: through a helper module, and at run time
 _AST_REF = _ref_src("ast_transformer", "rewrite.py")
 _ok, _out, _rec = _verify_rec("ast_transformer", {})

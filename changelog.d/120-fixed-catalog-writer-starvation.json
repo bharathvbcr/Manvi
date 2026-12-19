@@ -1,0 +1,9 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "jarvis",
+    "cli",
+    "serve"
+  ],
+  "summary": "A catalog writer in another process can no longer be starved past the lock wait by a writer that releases and retakes an entry's lock in a loop. Writers now queue on a turnstile file in front of the lock. Exclusion still rests on the lock alone, so older builds stay excluded."
+}

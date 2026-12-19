@@ -264,6 +264,7 @@ var (
 	_ budget.SearchBounder           = (*Record)(nil)
 	_ llm.ReasoningReplayer          = (*Record)(nil)
 	_ llm.TextOnlyToolHistory        = (*Record)(nil)
+	_ llm.RequestTextOnlyToolHistory = (*Record)(nil)
 	_ llm.ContextCapabilityProvider  = (*Record)(nil)
 	_ llm.RuntimeContextProber       = (*Record)(nil)
 	_ budget.UsageReporter           = (*recordingStream)(nil)
@@ -359,6 +360,15 @@ func (r *Record) ReplayableOn(fromModel, toModel string) bool {
 // history rule.
 func (r *Record) RequiresTextOnlyToolHistory(ctx context.Context, model string) bool {
 	return llm.RequiresTextOnlyToolHistory(ctx, r.inner, model)
+}
+
+// RequiresTextOnlyToolHistoryForRequest forwards the inner provider's
+// request-scoped text-only tool history rule.
+func (r *Record) RequiresTextOnlyToolHistoryForRequest(ctx context.Context, req llm.Request) bool {
+	if r == nil {
+		return false
+	}
+	return llm.RequiresTextOnlyToolHistoryForRequest(ctx, r.inner, req)
 }
 
 // ProbeRuntimeContext forwards llm.RuntimeContextProber to the inner provider,

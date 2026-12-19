@@ -18,7 +18,8 @@ const UBUNTU = [
   "",
   "\x1b[33mPASS\x1b[0m with gates that did not run:",
   `    - ${UBUNTU_SKIPS.length} of 3005 test(s) skipped, so their assertions did not run: ` + UBUNTU_SKIPS.join(", "),
-  "    - local — this gate makes no request. The harness reports:",
+  // No local line: the checks jobs start a pinned llama.cpp server
+  // (scripts/local-model-server.sh), so the local provider's live gate runs.
   "    - anthropic, gemini and xai are verified against scripted servers only.",
   // No footprint line: scripts/footprint-budgets.env holds measured linux/amd64
   // ceilings (a8af90e6), so the checks leg's footprint gate runs on ubuntu.
@@ -30,15 +31,26 @@ const UBUNTU = [
 test("the ubuntu verdict CI produced is fully expected", () => {
   const found = parseVerdict(UBUNTU);
   assert.equal(found.skips.length, UBUNTU_SKIPS.length);
-  assert.equal(found.gaps.length, 3);
+  assert.equal(found.gaps.length, 2);
   assert.deepEqual(compare(found, EXPECTED, "ubuntu-latest"), { unexpectedGaps: [], unexpectedSkips: [], stale: [] });
 });
 
 test("a new NOT COVERED line fails", () => {
-  const found = parseVerdict(UBUNTU.replace("    - local —", "    - sqlite3 not on PATH — schema readability is unverified here\n    - local —"));
+  const found = parseVerdict(UBUNTU.replace("    - anthropic,", "    - sqlite3 not on PATH — schema readability is unverified here\n    - anthropic,"));
   assert.deepEqual(compare(found, EXPECTED, "ubuntu-latest").unexpectedGaps, [
     "sqlite3 not on PATH — schema readability is unverified here",
   ]);
+});
+
+// The local provider's live gate used to be excused on every runner because no
+// local model server listened there. The checks jobs now start one, so a run in
+// which the gate made no request is a failure, on either runner.
+test("the local provider gate not running fails the checks leg", () => {
+  const local = "local — this gate makes no request. The harness reports:";
+  const found = parseVerdict(UBUNTU.replace("    - anthropic,", `    - ${local}\n    - anthropic,`));
+  for (const os of ["ubuntu-latest", "macos-latest"]) {
+    assert.deepEqual(compare(found, EXPECTED, os, "default", "checks").unexpectedGaps.filter((g) => g.startsWith("local")), [local], os);
+  }
 });
 
 test("a new skipped test fails, and an OS-specific skip is not expected elsewhere", () => {
@@ -102,11 +114,13 @@ test("the macos verdict CI produced is fully expected", () => {
     // re-exec helpers skip when the suite reaches them directly.
     "github.com/bharathvbcr/Manvi/manvi/cmd/manvi.TestCredentialFDMainHelper",
     "github.com/bharathvbcr/Manvi/manvi/anthropicaccount.TestExecCredentialFDRealExecHelper",
+    // Since 2026-12-19: the opt-in verification-gate ablation reproduction,
+    // which skips on every runner unless MANVIBENCH_REPRODUCE_ABLATION=1.
+    "github.com/bharathvbcr/Manvi/manvi/cmd/manvibench.TestReproduceVerificationGateAblation",
   ];
   const log = [
     "PASS with gates that did not run:",
     `    - ${skips.length} of 3005 test(s) skipped, so their assertions did not run: ${skips.join(", ")}`,
-    "    - local — this gate makes no request. The harness reports:",
     "    - anthropic, gemini and xai are verified against scripted servers only.",
   ].join("\n");
   assert.deepEqual(compare(parseVerdict(log), EXPECTED, "macos-latest"), { unexpectedGaps: [], unexpectedSkips: [], stale: [] });
@@ -227,7 +241,7 @@ test("a leg is compared only against its own entries", () => {
   // The whole-script verdict holds every leg's gaps, so judged as one leg the
   // other legs' gaps are unexpected there.
   const asGoTest = compare(found, EXPECTED, "ubuntu-latest", "default", "go-test");
-  assert.equal(asGoTest.unexpectedGaps.length, 3, "checks- and bench-leg gaps must not be excused in the go-test leg");
+  assert.equal(asGoTest.unexpectedGaps.length, 2, "checks- and bench-leg gaps must not be excused in the go-test leg");
   assert.equal(asGoTest.unexpectedSkips.length, 0);
   const asChecks = compare(found, EXPECTED, "ubuntu-latest", "default", "checks");
   assert.deepEqual(
@@ -236,9 +250,9 @@ test("a leg is compared only against its own entries", () => {
     "the bench leg's gap must not be excused in checks",
   );
   const asRust = compare(found, EXPECTED, "ubuntu-latest", "default", "rust");
-  assert.equal(asRust.unexpectedGaps.length, 3, "checks- and bench-leg gaps must not be excused in the rust leg");
+  assert.equal(asRust.unexpectedGaps.length, 2, "checks- and bench-leg gaps must not be excused in the rust leg");
   const asBench = compare(found, EXPECTED, "ubuntu-latest", "default", "bench");
-  assert.equal(asBench.unexpectedGaps.length, 2, "checks-leg gaps must not be excused in the bench leg");
+  assert.equal(asBench.unexpectedGaps.length, 1, "checks-leg gaps must not be excused in the bench leg");
   assert.equal(asChecks.unexpectedSkips.length, UBUNTU_SKIPS.length, "go-test-leg skips must not be excused in the checks leg");
 });
 

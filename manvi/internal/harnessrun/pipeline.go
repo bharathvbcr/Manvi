@@ -13,6 +13,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
+	_ "github.com/bharathvbcr/Manvi/manvi/internal/scriptenv" // the scripts' MANVI_* variables; see the package doc
 	"github.com/bharathvbcr/Manvi/manvi/mcp"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
@@ -143,6 +144,10 @@ func BuildPipeline(cfg PipelineConfig) (*Pipeline, error) {
 		return nil, fmt.Errorf("harnessrun: build native tools: %w", err)
 	}
 	pipeline := tools.NewRegistry(bus.New())
+	if _, err := pipeline.EnableClaimVerify(cfg.Root); err != nil {
+		native.Close()
+		return nil, fmt.Errorf("harnessrun: enable claim verification: %w", err)
+	}
 	pipeline.SetScrubber(func(text string) string {
 		return scrubber.Clean(text)
 	})
