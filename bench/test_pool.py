@@ -1735,6 +1735,33 @@ check("bench/ci/replay-baseline.json records tool_call_telemetry and *_rate_per_
       and replay_base_doc["provenance"]["replay-ci-model|manvi"]["protocol"]["runner"] == "manvibench",
       str(replay_cell))
 
+tasks_root = os.path.join(HERE, "tasks")
+disk_tasks = sorted(
+    d for d in os.listdir(tasks_root)
+    if os.path.isdir(os.path.join(tasks_root, d))
+    and os.path.isfile(os.path.join(tasks_root, d, "task.json"))
+)
+baseline_tasks = sorted(
+    (replay_base_doc.get("per_task") or {}).get("replay-ci-model|manvi", {}).keys()
+)
+check("bench/ci/replay-baseline.json covers every task in bench/tasks/ with no extras",
+      baseline_tasks == disk_tasks,
+      f"missing={sorted(set(disk_tasks) - set(baseline_tasks))} extra={sorted(set(baseline_tasks) - set(disk_tasks))}")
+rep_denoms = (replay_base_doc.get("provenance") or {}).get("replay-ci-model|manvi", {}).get("rep_denominators") or {}
+check("bench/ci/replay-baseline.json rep_denominators match len(bench/tasks/)",
+      bool(rep_denoms) and all(v == len(disk_tasks) for v in rep_denoms.values()),
+      f"rep_denominators={rep_denoms} expected={len(disk_tasks)}")
+replay_fixtures_dir = os.path.join(HERE, "ci", "replay")
+if os.path.isdir(replay_fixtures_dir):
+    fixture_tasks = sorted(
+        fn[:-len(".json")] for fn in os.listdir(replay_fixtures_dir)
+        if fn.endswith(".json") and os.path.isfile(os.path.join(replay_fixtures_dir, fn))
+    )
+    check("bench/ci/replay/ fixtures match bench/tasks/ and bench/ci/replay-baseline.json",
+          fixture_tasks == disk_tasks == baseline_tasks,
+          f"missing_fixtures={sorted(set(disk_tasks) - set(fixture_tasks))} "
+          f"extra_fixtures={sorted(set(fixture_tasks) - set(disk_tasks))}")
+
 # ------------------------- shared protocol builder & validator
 print("shared protocol builder & validator (build_protocol_stamp / validate_protocol_stamp)")
 from mh.pool import (BOOL_PROTOCOL_KEYS, build_protocol_stamp,  # noqa: E402

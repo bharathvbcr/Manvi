@@ -1,0 +1,85 @@
+{
+  "provider": "replay",
+  "capabilities": [
+    {
+      "provider": "replay",
+      "model": "replay-ci-model",
+      "context_window": 65536,
+      "max_output_tokens": 8192,
+      "supports_tools": true,
+      "supports_streaming": false,
+      "supports_images": false,
+      "supports_reasoning": true,
+      "effort_levels": [
+        "low",
+        "medium",
+        "high"
+      ]
+    }
+  ],
+  "turns": [
+    {
+      "chunks": null,
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "kind": "tool_call",
+            "id": "call-1",
+            "name": "devcouncil_read_file",
+            "arguments": {
+              "path": "bqueue.py"
+            }
+          }
+        ]
+      },
+      "stop_reason": "tool_use",
+      "usage": {
+        "input_tokens": 220,
+        "output_tokens": 35
+      },
+      "decoding": {}
+    },
+    {
+      "chunks": null,
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "kind": "tool_call",
+            "id": "call-2",
+            "name": "devcouncil_write_file",
+            "arguments": {
+              "content": "import threading\n\n\nclass QueueClosed(Exception):\n    pass\n\n\nclass BoundedQueue:\n    \"\"\"Fixed-capacity FIFO. See TASK.md.\"\"\"\n\n    def __init__(self, capacity):\n        if capacity < 1:\n            raise ValueError(\"capacity must be >= 1\")\n        self.capacity = capacity\n        self._items = []\n        self._cv = threading.Condition()\n        self._closed = False\n\n    def put(self, item):\n        with self._cv:\n            while True:\n                if self._closed:\n                    raise QueueClosed\n                if len(self._items) < self.capacity:\n                    self._items.append(item)\n                    self._cv.notify_all()\n                    return\n                self._cv.wait()\n\n    def get(self):\n        with self._cv:\n            while True:\n                if self._items:\n                    item = self._items.pop(0)\n                    self._cv.notify_all()\n                    return item\n                if self._closed:\n                    raise QueueClosed\n                self._cv.wait()\n\n    def qsize(self):\n        with self._cv:\n            return len(self._items)\n\n    def close(self):\n        with self._cv:\n            if self._closed:\n                return\n            self._closed = True\n            self._cv.notify_all()\n",
+              "path": "bqueue.py"
+            }
+          }
+        ]
+      },
+      "stop_reason": "tool_use",
+      "usage": {
+        "input_tokens": 360,
+        "output_tokens": 318
+      },
+      "decoding": {}
+    },
+    {
+      "chunks": null,
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "kind": "text",
+            "text": "Updated bqueue.py to satisfy the concurrency_race specification."
+          }
+        ]
+      },
+      "stop_reason": "end_turn",
+      "usage": {
+        "input_tokens": 520,
+        "output_tokens": 28
+      },
+      "decoding": {}
+    }
+  ]
+}

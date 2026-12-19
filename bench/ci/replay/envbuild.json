@@ -1,0 +1,130 @@
+{
+  "provider": "replay",
+  "capabilities": [
+    {
+      "provider": "replay",
+      "model": "replay-ci-model",
+      "context_window": 65536,
+      "max_output_tokens": 8192,
+      "supports_tools": true,
+      "supports_streaming": false,
+      "supports_images": false,
+      "supports_reasoning": true,
+      "effort_levels": [
+        "low",
+        "medium",
+        "high"
+      ]
+    }
+  ],
+  "turns": [
+    {
+      "chunks": null,
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "kind": "tool_call",
+            "id": "call-1",
+            "name": "devcouncil_read_file",
+            "arguments": {
+              "path": "build.sh"
+            }
+          }
+        ]
+      },
+      "stop_reason": "tool_use",
+      "usage": {
+        "input_tokens": 220,
+        "output_tokens": 35
+      },
+      "decoding": {}
+    },
+    {
+      "chunks": null,
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "kind": "tool_call",
+            "id": "call-2",
+            "name": "devcouncil_read_file",
+            "arguments": {
+              "path": "stats.c"
+            }
+          }
+        ]
+      },
+      "stop_reason": "tool_use",
+      "usage": {
+        "input_tokens": 360,
+        "output_tokens": 35
+      },
+      "decoding": {}
+    },
+    {
+      "chunks": null,
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "kind": "tool_call",
+            "id": "call-3",
+            "name": "devcouncil_write_file",
+            "arguments": {
+              "content": "#!/bin/sh\nset -e\ncc -O2 -Wall -o stats stats.c\n",
+              "path": "build.sh"
+            }
+          }
+        ]
+      },
+      "stop_reason": "tool_use",
+      "usage": {
+        "input_tokens": 500,
+        "output_tokens": 80
+      },
+      "decoding": {}
+    },
+    {
+      "chunks": null,
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "kind": "tool_call",
+            "id": "call-4",
+            "name": "devcouncil_write_file",
+            "arguments": {
+              "content": "#include <stdio.h>\n#include <stdlib.h>\n\n/* Print the sum and the maximum of the integers given as arguments. */\nint main(int argc, char **argv) {\n    if (argc < 2) {\n        printf(\"usage: stats N [N...]\\n\");\n        return 1;\n    }\n    long sum = 0;\n    long max = 0;\n    for (int i = 1; i < argc; i++) {\n        long v = atol(argv[i]);\n        sum += v;\n        if (v > max) max = v;\n    }\n    printf(\"sum=%ld max=%ld\\n\", sum, max);\n    return 0;\n}\n",
+              "path": "stats.c"
+            }
+          }
+        ]
+      },
+      "stop_reason": "tool_use",
+      "usage": {
+        "input_tokens": 660,
+        "output_tokens": 112
+      },
+      "decoding": {}
+    },
+    {
+      "chunks": null,
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "kind": "text",
+            "text": "Updated build.sh, stats.c to satisfy the envbuild specification."
+          }
+        ]
+      },
+      "stop_reason": "end_turn",
+      "usage": {
+        "input_tokens": 820,
+        "output_tokens": 28
+      },
+      "decoding": {}
+    }
+  ]
+}
