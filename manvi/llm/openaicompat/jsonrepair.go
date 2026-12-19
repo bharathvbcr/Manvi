@@ -128,11 +128,165 @@ func stripTrailingCommas(text string) string {
 	return sb.String()
 }
 
+// convertSingleQuotes rewrites Python-style single-quoted string literals to
+// JSON double-quoted strings outside double-quoted strings. Apostrophes inside
+// double-quoted strings are preserved verbatim. Inside single-quoted strings,
+// escaped single quotes (\') are unescaped to ' and unescaped double quotes (")
+// are escaped to \".
+func convertSingleQuotes(text string) string {
+	if !strings.Contains(text, "'") {
+		return text
+	}
+	var sb strings.Builder
+	sb.Grow(len(text))
+	inDouble := false
+	inSingle := false
+	escaped := false
+
+	for i := 0; i < len(text); i++ {
+		c := text[i]
+		if inDouble {
+			sb.WriteByte(c)
+			if escaped {
+				escaped = false
+			} else if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		if inSingle {
+			if escaped {
+				escaped = false
+				if c == '\'' {
+					sb.WriteByte('\'')
+				} else {
+					sb.WriteByte('\\')
+					sb.WriteByte(c)
+				}
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == '\'' {
+				inSingle = false
+				sb.WriteByte('"')
+				continue
+			}
+			if c == '"' {
+				sb.WriteString(`\"`)
+				continue
+			}
+			sb.WriteByte(c)
+			continue
+		}
+		if c == '"' {
+			inDouble = true
+			sb.WriteByte(c)
+			continue
+		}
+		if c == '\'' {
+			inSingle = true
+			sb.WriteByte('"')
+			continue
+		}
+		sb.WriteByte(c)
+	}
+	if inSingle && escaped {
+		sb.WriteByte('\\')
+	}
+	return sb.String()
+}
+
+// escapeControlCharsInStrings escapes raw ASCII control bytes (0x00–0x1F)
+// inside quoted string literals while leaving structural whitespace outside
+// strings untouched. Allocates only when a raw control byte inside a string is
+// actually encountered.
+func escapeControlCharsInStrings(text string) string {
+	const hexDigits = "0123456789abcdef"
+	var sb strings.Builder
+	allocated := false
+	inString := false
+	var quoteChar byte
+	escaped := false
+
+	for i := 0; i < len(text); i++ {
+		c := text[i]
+		if inString {
+			if escaped {
+				escaped = false
+				if allocated {
+					sb.WriteByte(c)
+				}
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				if allocated {
+					sb.WriteByte(c)
+				}
+				continue
+			}
+			if c == quoteChar {
+				inString = false
+				if allocated {
+					sb.WriteByte(c)
+				}
+				continue
+			}
+			if c < 0x20 {
+				if !allocated {
+					sb.Grow(len(text) + 16)
+					sb.WriteString(text[:i])
+					allocated = true
+				}
+				switch c {
+				case '\n':
+					sb.WriteString(`\n`)
+				case '\r':
+					sb.WriteString(`\r`)
+				case '\t':
+					sb.WriteString(`\t`)
+				case '\b':
+					sb.WriteString(`\b`)
+				case '\f':
+					sb.WriteString(`\f`)
+				default:
+					sb.WriteString(`\u00`)
+					sb.WriteByte(hexDigits[c>>4])
+					sb.WriteByte(hexDigits[c&0x0f])
+				}
+				continue
+			}
+			if allocated {
+				sb.WriteByte(c)
+			}
+			continue
+		}
+		if c == '"' || c == '\'' {
+			inString = true
+			quoteChar = c
+		}
+		if allocated {
+			sb.WriteByte(c)
+		}
+	}
+	if !allocated {
+		return text
+	}
+	return sb.String()
+}
+
 func repairJSONLiterals(s string) string {
 	repaired := stripTrailingCommas(s)
 	repaired = replaceWordLiteral(repaired, "True", "true")
 	repaired = replaceWordLiteral(repaired, "False", "false")
 	repaired = replaceWordLiteral(repaired, "None", "null")
+	repaired = convertSingleQuotes(repaired)
+	repaired = escapeControlCharsInStrings(repaired)
 	return repaired
 }
 

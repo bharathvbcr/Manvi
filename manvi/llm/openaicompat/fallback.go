@@ -226,45 +226,34 @@ func parseCallPayload(payload string, tools []llm.ToolSchema, stop llm.StopReaso
 		}
 		return xml, "", "", true
 	}
-	name, args, failReason, ok := parseJSONCall(payload, stop)
+	calls, failName, failReason, ok := parseJSONCalls(payload, stop)
 	if !ok {
-		return nil, name, failReason, false
+		return nil, failName, failReason, false
 	}
-	return []parsedCall{{name: name, args: args}}, "", "", true
+	return calls, "", "", true
 }
 
-func parseJSONCall(payload string, stop llm.StopReason) (string, json.RawMessage, string, bool) {
-	var body struct {
-		Name       string          `json:"name"`
-		Tool       string          `json:"tool"`
-		Arguments  json.RawMessage `json:"arguments"`
-		Parameters json.RawMessage `json:"parameters"`
-	}
-	if err := json.Unmarshal([]byte(payload), &body); err != nil {
-		if stop == llm.StopMaxTokens {
-			return extractBestEffortName(payload), nil, "malformed JSON", false
-		}
-		// Models emit Python literals and trailing commas often enough that
-		// refusing them means dropping real calls. Repair, then insist the
-		// result is valid JSON — a payload that still will not parse is not a
-		// call, and inventing one from it would be worse than reporting none.
-		if err := json.Unmarshal([]byte(repairJSONLiterals(payload)), &body); err != nil {
-			return extractBestEffortName(payload), nil, "malformed JSON", false
-		}
-	}
+type jsonCallBody struct {
+	Name       string          `json:"name"`
+	Tool       string          `json:"tool"`
+	Arguments  json.RawMessage `json:"arguments"`
+	Parameters json.RawMessage `json:"parameters"`
+}
+
+func normalizeJSONCall(body jsonCallBody, stop llm.StopReason) (parsedCall, string, string, bool) {
 	name := body.Name
 	if name == "" {
 		name = body.Tool
 	}
 	if name == "" {
-		return "", nil, "missing tool name", false
+		return parsedCall{}, "", "missing tool name", false
 	}
 	args := body.Arguments
 	if len(args) == 0 || isJSONNull(args) {
 		if len(body.Parameters) > 0 && !isJSONNull(body.Parameters) {
 			args = body.Parameters
 		} else {
-			return name, json.RawMessage("{}"), "", true
+			return parsedCall{name: name, args: json.RawMessage("{}")}, "", "", true
 		}
 	}
 	rawArgs := args
@@ -273,9 +262,59 @@ func parseJSONCall(payload string, stop llm.StopReason) (string, json.RawMessage
 	}
 	object, ok := argumentsAsObject(rawArgs)
 	if !ok {
-		return name, nil, "arguments are not a JSON object", false
+		return parsedCall{}, name, "arguments are not a JSON object", false
 	}
-	return name, object, "", true
+	return parsedCall{name: name, args: object}, "", "", true
+}
+
+func parseJSONCalls(payload string, stop llm.StopReason) ([]parsedCall, string, string, bool) {
+	trimmed := strings.TrimSpace(payload)
+	if trimmed == "" {
+		return nil, "", "malformed JSON", false
+	}
+	if trimmed[0] == '[' {
+		var bodies []jsonCallBody
+		if err := json.Unmarshal([]byte(trimmed), &bodies); err != nil {
+			if stop == llm.StopMaxTokens {
+				return nil, extractBestEffortName(payload), "malformed JSON", false
+			}
+			if err := json.Unmarshal([]byte(repairJSONLiterals(trimmed)), &bodies); err != nil {
+				return nil, extractBestEffortName(payload), "malformed JSON", false
+			}
+		}
+		if len(bodies) == 0 {
+			return nil, "", "empty tool call array", false
+		}
+		calls := make([]parsedCall, 0, len(bodies))
+		for _, body := range bodies {
+			call, failName, failReason, ok := normalizeJSONCall(body, stop)
+			if !ok {
+				return nil, failName, failReason, false
+			}
+			calls = append(calls, call)
+		}
+		return calls, "", "", true
+	}
+
+	var body jsonCallBody
+	if err := json.Unmarshal([]byte(trimmed), &body); err != nil {
+		if stop == llm.StopMaxTokens {
+			return nil, extractBestEffortName(payload), "malformed JSON", false
+		}
+		// Models emit Python literals, single quotes, trailing commas, and raw
+		// control characters often enough that refusing them means dropping
+		// real calls. Repair, then insist the result is valid JSON — a payload
+		// that still will not parse is not a call, and inventing one from it
+		// would be worse than reporting none.
+		if err := json.Unmarshal([]byte(repairJSONLiterals(trimmed)), &body); err != nil {
+			return nil, extractBestEffortName(payload), "malformed JSON", false
+		}
+	}
+	call, failName, failReason, ok := normalizeJSONCall(body, stop)
+	if !ok {
+		return nil, failName, failReason, false
+	}
+	return []parsedCall{call}, "", "", true
 }
 
 func isJSONNull(raw json.RawMessage) bool {
@@ -293,7 +332,7 @@ func extractBestEffortName(payload string) string {
 		}
 		return ""
 	}
-	for _, key := range []string{`"name"`, `"tool"`} {
+	for _, key := range []string{`"name"`, `'name'`, `"tool"`, `'tool'`} {
 		idx := strings.Index(trimmed, key)
 		if idx < 0 {
 			continue
@@ -303,9 +342,10 @@ func extractBestEffortName(payload string) string {
 			continue
 		}
 		rest = strings.TrimSpace(rest[1:])
-		if !strings.HasPrefix(rest, `"`) {
+		if len(rest) == 0 || (rest[0] != '"' && rest[0] != '\'') {
 			continue
 		}
+		quote := rest[0]
 		escaped := false
 		for i := 1; i < len(rest); i++ {
 			if escaped {
@@ -316,9 +356,13 @@ func extractBestEffortName(payload string) string {
 				escaped = true
 				continue
 			}
-			if rest[i] == '"' {
+			if rest[i] == quote {
+				rawQuoted := rest[:i+1]
+				if quote == '\'' {
+					rawQuoted = convertSingleQuotes(rawQuoted)
+				}
 				var name string
-				if json.Unmarshal([]byte(rest[:i+1]), &name) == nil {
+				if json.Unmarshal([]byte(rawQuoted), &name) == nil {
 					return strings.TrimSpace(name)
 				}
 				break
@@ -671,17 +715,28 @@ func extractFencedCalls(data string, tools []llm.ToolSchema, idGen *callIDGenera
 		if (len(calls) > 0 || len(malformed) > 0) && strings.TrimSpace(rest[:start]) != "" {
 			proseAfterCall = true
 		}
-		name, args, failReason, ok := parseJSONCall(inner, stop)
+		parsed, failName, failReason, ok := parseJSONCalls(inner, stop)
+		allOffered := ok && len(parsed) > 0
+		if allOffered {
+			for _, c := range parsed {
+				if !schemaOffers(tools, c.name) {
+					allOffered = false
+					break
+				}
+			}
+		}
 		switch {
-		case ok && schemaOffers(tools, name):
+		case allOffered:
 			clean.WriteString(rest[:start])
-			calls = append(calls, llm.ToolCallBlock{
-				ID:        llm.CallID(idGen.next("fallback")),
-				Name:      name,
-				Arguments: args,
-			})
-		case !ok && len(tools) > 0 && schemaOffers(tools, bestEffortFenceName(name, inner)):
-			failName := bestEffortFenceName(name, inner)
+			for _, c := range parsed {
+				calls = append(calls, llm.ToolCallBlock{
+					ID:        llm.CallID(idGen.next("fallback")),
+					Name:      c.name,
+					Arguments: c.args,
+				})
+			}
+		case !ok && len(tools) > 0 && schemaOffers(tools, bestEffortFenceName(failName, inner)):
+			failName := bestEffortFenceName(failName, inner)
 			clean.WriteString(rest[:start])
 			reason := failReason
 			if reason != "" {
@@ -715,7 +770,7 @@ func stripJSONFenceTag(body string) string {
 	for _, tag := range []string{"jsonc", "json5", "json"} {
 		if len(inner) >= len(tag) && strings.EqualFold(inner[:len(tag)], tag) {
 			rest := inner[len(tag):]
-			if rest == "" || rest[0] == '{' || rest[0] == ' ' || rest[0] == '\t' || rest[0] == '\n' || rest[0] == '\r' {
+			if rest == "" || rest[0] == '{' || rest[0] == '[' || rest[0] == ' ' || rest[0] == '\t' || rest[0] == '\n' || rest[0] == '\r' {
 				return strings.TrimSpace(rest)
 			}
 		}
@@ -731,14 +786,15 @@ func bestEffortFenceName(parsedName, inner string) string {
 }
 
 // indexOutsideJSONString finds the first occurrence of delim in s that is not
-// inside a double-quoted JSON string literal. Backslash escapes are tracked so
-// \" and \\ do not flip string state. Returns -1 if delim is not found outside
-// a string.
+// inside a quoted JSON or Python-dict string literal. Backslash escapes are
+// tracked so \" / \' and \\ do not flip string state. Returns -1 if delim is
+// not found outside a string.
 func indexOutsideJSONString(s, delim string) int {
 	if delim == "" {
 		return 0
 	}
 	inString := false
+	var quoteChar byte
 	escaped := false
 	d0 := delim[0]
 	n := len(s)
@@ -750,7 +806,7 @@ func indexOutsideJSONString(s, delim string) int {
 				escaped = false
 			} else if c == '\\' {
 				escaped = true
-			} else if c == '"' {
+			} else if c == quoteChar {
 				inString = false
 			}
 			continue
@@ -758,23 +814,25 @@ func indexOutsideJSONString(s, delim string) int {
 		if c == d0 && i+dLen <= n && s[i:i+dLen] == delim {
 			return i
 		}
-		if c == '"' {
+		if c == '"' || c == '\'' {
 			inString = true
+			quoteChar = c
 		}
 	}
 	return -1
 }
 
 // findTaggedClose locates the closing </tool_call> tag for a <tool_call> body.
-// When the payload begins with '{' (after optional ASCII whitespace), closing
-// tags inside JSON string literals are skipped. If no closing tag is found
-// outside a string (e.g. a malformed block with an unclosed quote), it falls
-// back to raw strings.Index so one broken block does not swallow a later call.
-// Non-JSON payloads (such as Qwen XML <function=...>) use raw strings.Index.
+// When the payload begins with '{' or '[' (after optional ASCII whitespace),
+// closing tags inside JSON string literals are skipped. If no closing tag is
+// found outside a string (e.g. a malformed block with an unclosed quote), it
+// falls back to raw strings.Index so one broken block does not swallow a later
+// call. Non-JSON payloads (such as Qwen XML <function=...>) use raw
+// strings.Index.
 func findTaggedClose(body string) int {
 	const closeTag = "</tool_call>"
 	trimmed := strings.TrimLeft(body, " \t\n\r")
-	if strings.HasPrefix(trimmed, "{") {
+	if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
 		if end := indexOutsideJSONString(body, closeTag); end >= 0 {
 			return end
 		}
@@ -784,15 +842,16 @@ func findTaggedClose(body string) int {
 
 // findFencedClose locates the closing triple backticks for a markdown fence
 // body. When the body (after an optional json/jsonc/json5 info tag and
-// whitespace) begins with '{', triple backticks inside JSON string literals are
-// skipped. If none are found outside a string and the prefix before the first
-// raw fence does not name an offered tool (e.g. a non-offered prose fence
-// starting with '{' and an unclosed quote), it falls back to raw strings.Index
-// so a later valid fenced call still parses. Non-JSON fences use raw
-// strings.Index.
+// whitespace) begins with '{' or '[', triple backticks inside JSON string
+// literals are skipped. If none are found outside a string and the prefix
+// before the first raw fence does not name an offered tool (e.g. a non-offered
+// prose fence starting with '{' and an unclosed quote), it falls back to raw
+// strings.Index so a later valid fenced call still parses. Non-JSON fences use
+// raw strings.Index.
 func findFencedClose(body string, tools []llm.ToolSchema) int {
 	const fence = "```"
-	if strings.HasPrefix(stripJSONFenceTag(body), "{") {
+	stripped := stripJSONFenceTag(body)
+	if strings.HasPrefix(stripped, "{") || strings.HasPrefix(stripped, "[") {
 		if end := indexOutsideJSONString(body, fence); end >= 0 {
 			return end
 		}

@@ -391,7 +391,7 @@ func (f *tagFilter) feed(raw string) []filteredChunk {
 			// the file the model happens to be writing.
 			//
 			// For JSON payloads (first non-whitespace byte after <tool_call> is
-			// '{'), closing tags inside double-quoted JSON strings are ignored
+			// '{' or '['), closing tags inside double-quoted JSON strings are ignored
 			// so embedded "</tool_call>" values cannot end payload protection
 			// early and expose trailing bytes to "</think>" stripping. Non-JSON
 			// payloads (such as Qwen XML <function=...>) keep raw matching so
@@ -408,7 +408,7 @@ func (f *tagFilter) feed(raw string) []filteredChunk {
 				if len(data) == 0 {
 					break
 				}
-				if data[0] == '{' {
+				if data[0] == '{' || data[0] == '[' {
 					f.toolCallMode = toolCallModeJSON
 				} else {
 					f.toolCallMode = toolCallModeRaw
