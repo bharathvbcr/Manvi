@@ -14,10 +14,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/lappi"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
+	"github.com/bharathvbcr/Manvi/manvi/internal/devmapext"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 )
 
@@ -76,10 +78,16 @@ func setupCleanLappiPRRepo(t *testing.T, newA string) (root, base, head, covPath
 	t.Helper()
 	t.Setenv("MANVI_VERIFY_BINARY", testsupport.DCVerify(t))
 	root, base, head = linearRepo(t, newA)
-	dm = &fakeBlastDevmap{data: blastFixture{
-		root: root, since: base, head: head, complete: true,
-		seeds: []blastSym{{"a.go", "A", 0}},
-	}.json(t)}
+	dm = &fakeBlastDevmap{
+		data: blastFixture{
+			root: root, since: base, head: head, complete: true,
+			seeds: []blastSym{{"a.go", "A", 0}},
+		}.json(t),
+		byKind: map[devmap.QueryKind]string{
+			devmapext.QueryClones:   `{"groups":{"items":[]}}`,
+			devmapext.QuerySuspects: `{"complete":true,"suspects":[]}`,
+		},
+	}
 	covPath = filepath.Join(t.TempDir(), "cover.out")
 	if err := os.WriteFile(covPath, []byte("mode: set\na.go:1.1,5.1 1 1\n"), 0o600); err != nil {
 		t.Fatal(err)

@@ -4,9 +4,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
+	"debug/elf"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path"
@@ -23,7 +27,10 @@ const (
 	containerProxySocketPath = "/run/manvi-proxy/p.sock"
 	containerProxyBridgePath = "/run/manvi-proxy/bridge"
 
-	proxyBridgeEnvVar = "MANVI_PROXY_BRIDGE_BINARY"
+	proxyBridgeEnvVar       = "MANVI_PROXY_BRIDGE_BINARY"
+	proxyBridgeSHA256EnvVar = "MANVI_PROXY_BRIDGE_SHA256"
+
+	maxBridgeChecksumFileBytes = 1024 * 1024
 )
 
 // containerProxyBridgeResolver locates or builds the static Linux loopback
@@ -80,7 +87,10 @@ func isRegularFile(p string) bool {
 
 // resolveContainerProxyBridgeBinary locates a prebuilt static Linux
 // manvi-proxy-bridge helper binary or compiles one on-demand with CGO_ENABLED=0
-// into a content-addressed cache directory.
+// into a content-addressed cache directory. Every resolved binary is verified
+// to be a statically linked Linux ELF matching targetArch and, when a digest is
+// configured via MANVI_PROXY_BRIDGE_SHA256 or a sibling checksum/SBOM file, to
+// match its SHA-256 digest.
 func resolveContainerProxyBridgeBinary(ctx context.Context, targetArch string) (string, error) {
 	arch, err := supportedLinuxBridgeArch(targetArch)
 	if err != nil {
@@ -96,6 +106,9 @@ func resolveContainerProxyBridgeBinary(ctx context.Context, targetArch string) (
 		if !isRegularFile(clean) {
 			return "", fmt.Errorf("sandbox: %s points to %q which is not a readable regular file", proxyBridgeEnvVar, clean)
 		}
+		if err := verifyContainerProxyBridgeBinary(clean, arch); err != nil {
+			return "", err
+		}
 		return clean, nil
 	}
 
@@ -104,15 +117,11 @@ func resolveContainerProxyBridgeBinary(ctx context.Context, targetArch string) (
 		if realExe, rErr := filepath.EvalSymlinks(exe); rErr == nil {
 			exe = realExe
 		}
-		exeDir := filepath.Dir(exe)
-		candidates := []string{
-			filepath.Join(exeDir, "manvi-proxy-bridge-linux-"+arch),
-		}
-		if runtime.GOOS == "linux" && arch == runtime.GOARCH {
-			candidates = append(candidates, filepath.Join(exeDir, "manvi-proxy-bridge"))
-		}
-		for _, cand := range candidates {
+		for _, cand := range siblingProxyBridgeCandidates(exe, arch) {
 			if isRegularFile(cand) {
+				if err := verifyContainerProxyBridgeBinary(cand, arch); err != nil {
+					return "", err
+				}
 				return cand, nil
 			}
 		}
@@ -120,6 +129,235 @@ func resolveContainerProxyBridgeBinary(ctx context.Context, targetArch string) (
 
 	// 3. Build on-demand from the local manvi module source tree with CGO_ENABLED=0.
 	return buildStaticLinuxProxyBridge(ctx, arch)
+}
+
+func siblingProxyBridgeCandidates(exePath, arch string) []string {
+	exeDir := filepath.Dir(exePath)
+	exeBase := filepath.Base(exePath)
+	candidates := []string{
+		filepath.Join(exeDir, "manvi-proxy-bridge-linux-"+arch),
+	}
+	// Release tarballs/downloads name binaries manvi-<tag>-linux-<arch> beside
+	// manvi-proxy-bridge-<tag>-linux-<arch>.
+	if strings.HasPrefix(exeBase, "manvi-") && strings.HasSuffix(exeBase, "-linux-"+arch) {
+		versioned := "manvi-proxy-bridge-" + strings.TrimPrefix(exeBase, "manvi-")
+		candidates = append(candidates, filepath.Join(exeDir, versioned))
+	}
+	if runtime.GOOS == "linux" && arch == runtime.GOARCH {
+		candidates = append(candidates, filepath.Join(exeDir, "manvi-proxy-bridge"))
+	}
+	return candidates
+}
+
+// verifyContainerProxyBridgeBinary checks that binaryPath is a statically
+// linked 64-bit Linux ELF matching targetArch, and verifies its SHA-256 digest
+// against MANVI_PROXY_BRIDGE_SHA256 and any sibling .sha256, .sbom.cdx.json, or
+// SHA256SUMS metadata.
+func verifyContainerProxyBridgeBinary(binaryPath, targetArch string) error {
+	if err := verifyStaticLinuxELF(binaryPath, targetArch); err != nil {
+		return err
+	}
+	actual, err := sha256FileHex(binaryPath)
+	if err != nil {
+		return fmt.Errorf("sandbox: hash proxy bridge %q: %w", binaryPath, err)
+	}
+	if envWant := strings.TrimSpace(os.Getenv(proxyBridgeSHA256EnvVar)); envWant != "" {
+		want, err := normalizeSHA256Hex(envWant)
+		if err != nil {
+			return fmt.Errorf("sandbox: invalid %s: %w", proxyBridgeSHA256EnvVar, err)
+		}
+		if subtle.ConstantTimeCompare([]byte(actual), []byte(want)) != 1 {
+			return fmt.Errorf("sandbox: proxy bridge %q SHA-256 mismatch (got %s, want %s from %s)", binaryPath, actual, want, proxyBridgeSHA256EnvVar)
+		}
+	}
+	if err := verifySidecarSHA256File(binaryPath, actual); err != nil {
+		return err
+	}
+	if err := verifySidecarCycloneDXSBOM(binaryPath, actual); err != nil {
+		return err
+	}
+	if err := verifySiblingSHA256Sums(binaryPath, actual); err != nil {
+		return err
+	}
+	return nil
+}
+
+func verifyStaticLinuxELF(binaryPath, targetArch string) error {
+	var wantMachine elf.Machine
+	switch targetArch {
+	case "amd64":
+		wantMachine = elf.EM_X86_64
+	case "arm64":
+		wantMachine = elf.EM_AARCH64
+	default:
+		return fmt.Errorf("sandbox: unsupported Linux container proxy bridge architecture %q", targetArch)
+	}
+	// #nosec G304 -- caller validated binaryPath as an absolute regular file.
+	f, err := os.Open(binaryPath)
+	if err != nil {
+		return fmt.Errorf("sandbox: open proxy bridge %q: %w", binaryPath, err)
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return fmt.Errorf("sandbox: proxy bridge %q is not a regular file", binaryPath)
+	}
+	ef, err := elf.NewFile(f)
+	if err != nil {
+		return fmt.Errorf("sandbox: proxy bridge %q is not a valid Linux ELF binary: %w", binaryPath, err)
+	}
+	defer func() { _ = ef.Close() }()
+	if ef.Class != elf.ELFCLASS64 || ef.Machine != wantMachine {
+		return fmt.Errorf("sandbox: proxy bridge %q architecture mismatch (got %s/%s, want linux/%s)", binaryPath, ef.Class, ef.Machine, targetArch)
+	}
+	for _, prog := range ef.Progs {
+		if prog.Type == elf.PT_INTERP {
+			return fmt.Errorf("sandbox: proxy bridge %q must be statically linked (found dynamic interpreter header)", binaryPath)
+		}
+	}
+	return nil
+}
+
+func sha256FileHex(filePath string) (string, error) {
+	// #nosec G304 -- caller validated filePath as an absolute regular file.
+	f, err := os.Open(filePath)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = f.Close() }()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func normalizeSHA256Hex(raw string) (string, error) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if len(s) != 64 {
+		return "", fmt.Errorf("expected 64-char hex SHA-256 digest, got %d chars", len(s))
+	}
+	if _, err := hex.DecodeString(s); err != nil {
+		return "", fmt.Errorf("malformed hex SHA-256 digest: %w", err)
+	}
+	return s, nil
+}
+
+func readBoundedFile(filePath string, limit int64) ([]byte, error) {
+	// #nosec G304 -- reads sibling checksum/SBOM metadata beside the validated bridge binary.
+	f, err := os.Open(filePath)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("file %q exceeds %d byte limit", filePath, limit)
+	}
+	return data, nil
+}
+
+func verifySidecarSHA256File(binaryPath, actual string) error {
+	sidecar := binaryPath + ".sha256"
+	if !isRegularFile(sidecar) {
+		return nil
+	}
+	raw, err := readBoundedFile(sidecar, maxBridgeChecksumFileBytes)
+	if err != nil {
+		return fmt.Errorf("sandbox: read proxy bridge checksum %q: %w", sidecar, err)
+	}
+	fields := strings.Fields(string(raw))
+	if len(fields) == 0 {
+		return fmt.Errorf("sandbox: empty proxy bridge checksum file %q", sidecar)
+	}
+	want, err := normalizeSHA256Hex(fields[0])
+	if err != nil {
+		return fmt.Errorf("sandbox: invalid proxy bridge checksum file %q: %w", sidecar, err)
+	}
+	if subtle.ConstantTimeCompare([]byte(actual), []byte(want)) != 1 {
+		return fmt.Errorf("sandbox: proxy bridge %q SHA-256 mismatch against %q (got %s, want %s)", binaryPath, sidecar, actual, want)
+	}
+	return nil
+}
+
+func verifySidecarCycloneDXSBOM(binaryPath, actual string) error {
+	sbomPath := binaryPath + ".sbom.cdx.json"
+	if !isRegularFile(sbomPath) {
+		return nil
+	}
+	raw, err := readBoundedFile(sbomPath, maxBridgeChecksumFileBytes)
+	if err != nil {
+		return fmt.Errorf("sandbox: read proxy bridge SBOM %q: %w", sbomPath, err)
+	}
+	var doc struct {
+		BOMFormat string `json:"bomFormat"`
+		Metadata  struct {
+			Component struct {
+				Hashes []struct {
+					Alg     string `json:"alg"`
+					Content string `json:"content"`
+				} `json:"hashes"`
+			} `json:"component"`
+		} `json:"metadata"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return fmt.Errorf("sandbox: parse proxy bridge SBOM %q: %w", sbomPath, err)
+	}
+	if doc.BOMFormat != "CycloneDX" {
+		return fmt.Errorf("sandbox: proxy bridge SBOM %q is not CycloneDX", sbomPath)
+	}
+	for _, h := range doc.Metadata.Component.Hashes {
+		if !strings.EqualFold(strings.TrimSpace(h.Alg), "SHA-256") {
+			continue
+		}
+		want, err := normalizeSHA256Hex(h.Content)
+		if err != nil {
+			return fmt.Errorf("sandbox: invalid SHA-256 in proxy bridge SBOM %q: %w", sbomPath, err)
+		}
+		if subtle.ConstantTimeCompare([]byte(actual), []byte(want)) != 1 {
+			return fmt.Errorf("sandbox: proxy bridge %q SHA-256 mismatch against %q (got %s, want %s)", binaryPath, sbomPath, actual, want)
+		}
+		return nil
+	}
+	return fmt.Errorf("sandbox: proxy bridge SBOM %q has no SHA-256 digest", sbomPath)
+}
+
+func verifySiblingSHA256Sums(binaryPath, actual string) error {
+	sumsPath := filepath.Join(filepath.Dir(binaryPath), "SHA256SUMS")
+	if !isRegularFile(sumsPath) {
+		return nil
+	}
+	raw, err := readBoundedFile(sumsPath, maxBridgeChecksumFileBytes)
+	if err != nil {
+		return fmt.Errorf("sandbox: read %q: %w", sumsPath, err)
+	}
+	base := filepath.Base(binaryPath)
+	for _, line := range strings.Split(string(raw), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		fields := strings.Fields(trimmed)
+		if len(fields) < 2 {
+			continue
+		}
+		name := strings.TrimPrefix(fields[1], "*")
+		if name != base {
+			continue
+		}
+		want, err := normalizeSHA256Hex(fields[0])
+		if err != nil {
+			return fmt.Errorf("sandbox: invalid SHA256SUMS entry for %q: %w", base, err)
+		}
+		if subtle.ConstantTimeCompare([]byte(actual), []byte(want)) != 1 {
+			return fmt.Errorf("sandbox: proxy bridge %q SHA-256 mismatch against %q (got %s, want %s)", binaryPath, sumsPath, actual, want)
+		}
+		return nil
+	}
+	return nil
 }
 
 func locateManviModuleRoot() (string, error) {
@@ -195,6 +433,9 @@ func buildStaticLinuxProxyBridge(ctx context.Context, arch string) (string, erro
 
 	targetPath := filepath.Join(cacheDir, fmt.Sprintf("manvi-proxy-bridge-linux-%s-%s", arch, fp))
 	if isRegularFile(targetPath) {
+		if err := verifyContainerProxyBridgeBinary(targetPath, arch); err != nil {
+			return "", err
+		}
 		return targetPath, nil
 	}
 
@@ -245,12 +486,26 @@ func buildStaticLinuxProxyBridge(ctx context.Context, arch string) (string, erro
 	if chErr := os.Chmod(tmpPath, 0o755); chErr != nil {
 		return "", fmt.Errorf("sandbox: chmod static proxy bridge: %w", chErr)
 	}
+	if err := verifyStaticLinuxELF(tmpPath, arch); err != nil {
+		return "", err
+	}
+	digest, err := sha256FileHex(tmpPath)
+	if err != nil {
+		return "", fmt.Errorf("sandbox: hash built static proxy bridge: %w", err)
+	}
 	if renErr := os.Rename(tmpPath, targetPath); renErr != nil {
 		if isRegularFile(targetPath) {
+			if err := verifyContainerProxyBridgeBinary(targetPath, arch); err != nil {
+				return "", err
+			}
 			return targetPath, nil
 		}
 		return "", fmt.Errorf("sandbox: install static proxy bridge: %w", renErr)
 	}
 	cleanupTmp = false
+	_ = os.WriteFile(targetPath+".sha256", []byte(digest+"  "+filepath.Base(targetPath)+"\n"), 0o600)
+	if err := verifyContainerProxyBridgeBinary(targetPath, arch); err != nil {
+		return "", err
+	}
 	return targetPath, nil
 }

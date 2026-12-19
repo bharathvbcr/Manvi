@@ -7,6 +7,8 @@ import (
 	"net/netip"
 	"sync/atomic"
 	"testing"
+
+	"github.com/bharathvbcr/Manvi/manvi/internal/ipfilter"
 )
 
 // One address in every range the policy must refuse, including the ones that
@@ -246,8 +248,8 @@ func FuzzBlockedAddr(f *testing.F) {
 		u := addr.Unmap().WithZone("")
 		want := !u.IsValid() || u.IsUnspecified() || u.IsLoopback() || u.IsPrivate() ||
 			u.IsLinkLocalUnicast() || u.IsLinkLocalMulticast() || u.IsMulticast()
-		for _, p := range reservedPrefixes {
-			if p.prefix.Contains(u) {
+		for _, p := range ipfilter.ReservedPrefixes() {
+			if p.Prefix.Contains(u) {
 				want = true
 			}
 		}

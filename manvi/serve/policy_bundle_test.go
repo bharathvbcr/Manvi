@@ -258,30 +258,28 @@ func TestPolicyBundleVerifyAndApply_RejectsMalformedJSONAndSHAMismatch(t *testin
 	srv := New(&outBuf, Options{HardRules: true, Posture: PostureHost})
 
 	// Malformed schema even with valid signature must fail closed.
-	raw1, _ := json.Marshal(PolicyBundleVerifyAndApplyParams{
+	if _, errResp := srv.verifyAndApplyBundle(PolicyBundleVerifyAndApplyParams{
 		SpaceID:            "sp_acme",
 		Version:            1,
 		PinnedPublicKeyB64: pubB64,
 		SignatureB64:       badSig,
 		SHA256:             badSHA,
 		BundleJSON:         badJSON,
-	})
-	if _, errResp := srv.verifyAndApplyBundle(raw1); errResp == nil || errResp.Code != ErrBadRequest {
+	}); errResp == nil || errResp.Code != ErrBadRequest {
 		t.Fatalf("expected E_BAD_REQUEST for invalid schema, got %+v", errResp)
 	}
 
 	// SHA mismatch must fail closed with E_SIGNATURE_INVALID.
 	goodJSON := `{"id":"ok","name":"OK","version":"1.0.0"}`
 	_, goodSig := signPolicyBundleForTest(t, priv, "sp_acme", 1, goodJSON)
-	raw2, _ := json.Marshal(PolicyBundleVerifyAndApplyParams{
+	if _, errResp := srv.verifyAndApplyBundle(PolicyBundleVerifyAndApplyParams{
 		SpaceID:            "sp_acme",
 		Version:            1,
 		PinnedPublicKeyB64: pubB64,
 		SignatureB64:       goodSig,
 		SHA256:             strings.Repeat("0", 64),
 		BundleJSON:         goodJSON,
-	})
-	if _, errResp := srv.verifyAndApplyBundle(raw2); errResp == nil || errResp.Code != ErrSignatureInvalid {
+	}); errResp == nil || errResp.Code != ErrSignatureInvalid {
 		t.Fatalf("expected E_SIGNATURE_INVALID for sha256 mismatch, got %+v", errResp)
 	}
 }

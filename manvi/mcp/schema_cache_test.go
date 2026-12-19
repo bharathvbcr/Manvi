@@ -199,3 +199,49 @@ func TestValidateToolArgumentsForMatchesNativeMultiErrorFormat(t *testing.T) {
 		}
 	}
 }
+
+func TestNormalizeAndValidateToolArgumentsForWithWarning(t *testing.T) {
+	schema := json.RawMessage(`{
+		"type": "object",
+		"required": ["query"],
+		"additionalProperties": false,
+		"properties": {
+			"query": {"type": "string"},
+			"limit": {"type": "integer", "minimum": 1},
+			"score": {"type": "number"},
+			"exact": {"type": "boolean"},
+			"filter": {"type": "string"}
+		}
+	}`)
+
+	raw := map[string]any{
+		"query":  "abc",
+		"limit":  "10",
+		"score":  "0.85",
+		"exact":  "true",
+		"filter": nil,
+	}
+	norm, warn, err := NormalizeAndValidateToolArgumentsForWithWarning("demo", "search", schema, raw)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if warn != "" {
+		t.Fatalf("unexpected warning: %q", warn)
+	}
+	if _, exists := norm["filter"]; exists {
+		t.Errorf("optional null filter should be stripped, got %#v", norm)
+	}
+	if norm["limit"] != json.Number("10") {
+		t.Errorf("limit = %#v (%T), want json.Number(\"10\")", norm["limit"], norm["limit"])
+	}
+	if norm["score"] != json.Number("0.85") {
+		t.Errorf("score = %#v (%T), want json.Number(\"0.85\")", norm["score"], norm["score"])
+	}
+	if norm["exact"] != true {
+		t.Errorf("exact = %#v, want true", norm["exact"])
+	}
+	// Caller's input map must not be mutated.
+	if _, exists := raw["filter"]; !exists {
+		t.Errorf("input map was mutated in place")
+	}
+}
