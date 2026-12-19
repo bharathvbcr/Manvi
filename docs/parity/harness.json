@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "updated_date": "2026-12-17",
+  "updated_date": "2026-12-18",
   "tools": [
     {
       "id": "manvi",
@@ -30,6 +30,16 @@
     {
       "id": "pi",
       "name": "Pi",
+      "category": "competitor"
+    },
+    {
+      "id": "openhands",
+      "name": "OpenHands",
+      "category": "competitor"
+    },
+    {
+      "id": "swe-agent",
+      "name": "SWE-agent",
       "category": "competitor"
     }
   ],
@@ -134,8 +144,8 @@
       "dimension_id": "local_model_support",
       "status": "verified",
       "summary": "Cloud-first for Anthropic Claude API (direct, Bedrock, Vertex); no native local Ollama/vLLM discovery",
-      "pinned_version": "claude-code docs",
-      "verified_date": "2026-12-17",
+      "pinned_version": "v2.1.0",
+      "verified_date": "2026-12-18",
       "source_type": "public_doc",
       "source_ref": "https://docs.anthropic.com/en/docs/claude-code/overview"
     },
@@ -149,8 +159,8 @@
       "dimension_id": "policy_and_sandboxing",
       "status": "verified",
       "summary": "Interactive permission prompts, allow/deny tool rules, and OS-level sandboxing options",
-      "pinned_version": "claude-code docs",
-      "verified_date": "2026-12-17",
+      "pinned_version": "v2.1.0",
+      "verified_date": "2026-12-18",
       "source_type": "public_doc",
       "source_ref": "https://docs.anthropic.com/en/docs/claude-code/security"
     },
@@ -164,8 +174,8 @@
       "dimension_id": "embeddability",
       "status": "verified",
       "summary": "Headless CLI mode (-p) and TypeScript/Python Agent SDK for programmatic embedding",
-      "pinned_version": "claude-code docs",
-      "verified_date": "2026-12-17",
+      "pinned_version": "v2.1.0",
+      "verified_date": "2026-12-18",
       "source_type": "public_doc",
       "source_ref": "https://docs.anthropic.com/en/docs/claude-code/sdk"
     },
@@ -174,8 +184,8 @@
       "dimension_id": "multi_agent",
       "status": "verified",
       "summary": "Supports delegated subagents within a session",
-      "pinned_version": "claude-code docs",
-      "verified_date": "2026-12-17",
+      "pinned_version": "v2.1.0",
+      "verified_date": "2026-12-18",
       "source_type": "public_doc",
       "source_ref": "https://docs.anthropic.com/en/docs/claude-code/sub-agents"
     },
@@ -184,8 +194,8 @@
       "dimension_id": "install_footprint",
       "status": "verified",
       "summary": "Native installer binary or Node.js npm package (@anthropic-ai/claude-code)",
-      "pinned_version": "claude-code docs",
-      "verified_date": "2026-12-17",
+      "pinned_version": "v2.1.0",
+      "verified_date": "2026-12-18",
       "source_type": "public_doc",
       "source_ref": "https://docs.anthropic.com/en/docs/claude-code/setup"
     },
@@ -194,8 +204,8 @@
       "dimension_id": "local_model_support",
       "status": "verified",
       "summary": "Supports OpenAI API and configurable OpenAI-compatible local providers (e.g., Ollama/OSS models)",
-      "pinned_version": "openai/codex docs",
-      "verified_date": "2026-12-17",
+      "pinned_version": "v0.77.0",
+      "verified_date": "2026-12-18",
       "source_type": "public_doc",
       "source_ref": "https://github.com/openai/codex"
     },
@@ -209,8 +219,8 @@
       "dimension_id": "policy_and_sandboxing",
       "status": "verified",
       "summary": "OS-level sandboxing (macOS Seatbelt, Linux Landlock/seccomp) with approval modes",
-      "pinned_version": "openai/codex docs",
-      "verified_date": "2026-12-17",
+      "pinned_version": "v0.77.0",
+      "verified_date": "2026-12-18",
       "source_type": "public_doc",
       "source_ref": "https://github.com/openai/codex"
     },
@@ -224,8 +234,8 @@
       "dimension_id": "embeddability",
       "status": "verified",
       "summary": "Non-interactive exec mode and JSON event streaming for automation and host integration",
-      "pinned_version": "openai/codex docs",
-      "verified_date": "2026-12-17",
+      "pinned_version": "v0.77.0",
+      "verified_date": "2026-12-18",
       "source_type": "public_doc",
       "source_ref": "https://github.com/openai/codex"
     },
@@ -239,8 +249,8 @@
       "dimension_id": "install_footprint",
       "status": "verified",
       "summary": "Native Rust CLI binary distributed via npm (@openai/codex), Homebrew, and GitHub releases",
-      "pinned_version": "openai/codex docs",
-      "verified_date": "2026-12-17",
+      "pinned_version": "v0.77.0",
+      "verified_date": "2026-12-18",
       "source_type": "public_doc",
       "source_ref": "https://github.com/openai/codex"
     },
@@ -249,8 +259,8 @@
       "dimension_id": "local_model_support",
       "status": "verified",
       "summary": "Multi-provider support including OpenAI-compatible local endpoints (Ollama, LM Studio, llama.cpp)",
-      "pinned_version": "opencode docs",
-      "verified_date": "2026-12-17",
+      "pinned_version": "v1.0.164",
+      "verified_date": "2026-12-18",
       "source_type": "public_doc",
       "source_ref": "https://opencode.ai/docs/providers"
     },
@@ -264,8 +274,8 @@
       "dimension_id": "policy_and_sandboxing",
       "status": "verified",
       "summary": "Per-tool permission rules (allow, ask, deny) configured per project or agent",
-      "pinned_version": "opencode docs",
-      "verified_date": "2026-12-17",
+      "pinned_version": "v1.0.164",
+      "verified_date": "2026-12-18",
       "source_type": "public_doc",
       "source_ref": "https://opencode.ai/docs/permissions"
     },
@@ -279,8 +289,8 @@
       "dimension_id": "embeddability",
       "status": "verified",
       "summary": "Client/server architecture exposing a local HTTP/SSE API and SDK for external hosts",
-      "pinned_version": "opencode docs",
-      "verified_date": "2026-12-17",
+      "pinned_version": "v1.0.164",
+      "verified_date": "2026-12-18",
       "source_type": "public_doc",
       "source_ref": "https://opencode.ai/docs/server"
     },
@@ -289,8 +299,8 @@
       "dimension_id": "multi_agent",
       "status": "verified",
       "summary": "Configurable primary agents and invokable subagents",
-      "pinned_version": "opencode docs",
-      "verified_date": "2026-12-17",
+      "pinned_version": "v1.0.164",
+      "verified_date": "2026-12-18",
       "source_type": "public_doc",
       "source_ref": "https://opencode.ai/docs/agents"
     },
@@ -299,8 +309,8 @@
       "dimension_id": "install_footprint",
       "status": "verified",
       "summary": "Standalone CLI binary installed via curl script, Homebrew, or npm/bun",
-      "pinned_version": "opencode docs",
-      "verified_date": "2026-12-17",
+      "pinned_version": "v1.0.164",
+      "verified_date": "2026-12-18",
       "source_type": "public_doc",
       "source_ref": "https://opencode.ai/docs"
     },
@@ -309,8 +319,8 @@
       "dimension_id": "local_model_support",
       "status": "verified",
       "summary": "Supports local models via LiteLLM (Ollama and OpenAI-compatible servers)",
-      "pinned_version": "aider docs",
-      "verified_date": "2026-12-17",
+      "pinned_version": "v0.86.1",
+      "verified_date": "2026-12-18",
       "source_type": "public_doc",
       "source_ref": "https://aider.chat/docs/llms/ollama.html"
     },
@@ -324,8 +334,8 @@
       "dimension_id": "policy_and_sandboxing",
       "status": "verified",
       "summary": "Interactive shell command confirmation and git-backed auto-commits; no built-in OS sandbox",
-      "pinned_version": "aider docs",
-      "verified_date": "2026-12-17",
+      "pinned_version": "v0.86.1",
+      "verified_date": "2026-12-18",
       "source_type": "public_doc",
       "source_ref": "https://aider.chat/docs/usage/commands.html"
     },
@@ -339,8 +349,8 @@
       "dimension_id": "embeddability",
       "status": "verified",
       "summary": "Non-interactive CLI flags (--message, --yes) and Python scripting interface",
-      "pinned_version": "aider docs",
-      "verified_date": "2026-12-17",
+      "pinned_version": "v0.86.1",
+      "verified_date": "2026-12-18",
       "source_type": "public_doc",
       "source_ref": "https://aider.chat/docs/scripting.html"
     },
@@ -354,8 +364,8 @@
       "dimension_id": "install_footprint",
       "status": "verified",
       "summary": "Python package (aider-chat) installed via uv, pipx, or pip",
-      "pinned_version": "aider docs",
-      "verified_date": "2026-12-17",
+      "pinned_version": "v0.86.1",
+      "verified_date": "2026-12-18",
       "source_type": "public_doc",
       "source_ref": "https://aider.chat/docs/install.html"
     },
@@ -364,8 +374,8 @@
       "dimension_id": "local_model_support",
       "status": "verified",
       "summary": "Multi-provider LLM layer supporting OpenAI-compatible local endpoints (Ollama, vLLM, LM Studio)",
-      "pinned_version": "badlogic/pi-mono docs",
-      "verified_date": "2026-12-17",
+      "pinned_version": "v0.49.3",
+      "verified_date": "2026-12-18",
       "source_type": "public_doc",
       "source_ref": "https://github.com/badlogic/pi-mono"
     },
@@ -379,8 +389,8 @@
       "dimension_id": "policy_and_sandboxing",
       "status": "verified",
       "summary": "Minimalist direct-tool CLI loop with extensible TypeScript hooks/extensions; no built-in OS sandbox",
-      "pinned_version": "badlogic/pi-mono docs",
-      "verified_date": "2026-12-17",
+      "pinned_version": "v0.49.3",
+      "verified_date": "2026-12-18",
       "source_type": "public_doc",
       "source_ref": "https://github.com/badlogic/pi-mono"
     },
@@ -394,8 +404,8 @@
       "dimension_id": "embeddability",
       "status": "verified",
       "summary": "TypeScript SDK, RPC/JSON mode, and extension API for embedding in custom hosts",
-      "pinned_version": "badlogic/pi-mono docs",
-      "verified_date": "2026-12-17",
+      "pinned_version": "v0.49.3",
+      "verified_date": "2026-12-18",
       "source_type": "public_doc",
       "source_ref": "https://github.com/badlogic/pi-mono"
     },
@@ -409,10 +419,125 @@
       "dimension_id": "install_footprint",
       "status": "verified",
       "summary": "Node.js/TypeScript CLI package (@mariozechner/pi-coding-agent) installed via npm",
-      "pinned_version": "badlogic/pi-mono docs",
-      "verified_date": "2026-12-17",
+      "pinned_version": "v0.49.3",
+      "verified_date": "2026-12-18",
       "source_type": "public_doc",
       "source_ref": "https://github.com/badlogic/pi-mono"
+    },
+    {
+      "tool_id": "openhands",
+      "dimension_id": "local_model_support",
+      "status": "verified",
+      "summary": "Supports local OpenAI-compatible and Ollama endpoints via LiteLLM configuration",
+      "pinned_version": "v0.54.0",
+      "verified_date": "2026-12-18",
+      "source_type": "public_doc",
+      "source_ref": "https://docs.all-hands.dev/usage/llms/local-llms"
+    },
+    {
+      "tool_id": "openhands",
+      "dimension_id": "tool_call_reliability",
+      "status": "unverified"
+    },
+    {
+      "tool_id": "openhands",
+      "dimension_id": "policy_and_sandboxing",
+      "status": "verified",
+      "summary": "Docker container runtime sandbox with configurable security analyzers and confirmation mode",
+      "pinned_version": "v0.54.0",
+      "verified_date": "2026-12-18",
+      "source_type": "public_doc",
+      "source_ref": "https://docs.all-hands.dev/usage/architecture/runtime"
+    },
+    {
+      "tool_id": "openhands",
+      "dimension_id": "secret_containment",
+      "status": "unverified"
+    },
+    {
+      "tool_id": "openhands",
+      "dimension_id": "embeddability",
+      "status": "verified",
+      "summary": "Headless CLI mode, REST/WebSocket server API, and Python SDK for programmatic execution",
+      "pinned_version": "v0.54.0",
+      "verified_date": "2026-12-18",
+      "source_type": "public_doc",
+      "source_ref": "https://docs.all-hands.dev/usage/how-to/headless-mode"
+    },
+    {
+      "tool_id": "openhands",
+      "dimension_id": "multi_agent",
+      "status": "verified",
+      "summary": "Event-stream agent delegation between CodeActAgent and specialized microagents/subagents",
+      "pinned_version": "v0.54.0",
+      "verified_date": "2026-12-18",
+      "source_type": "public_doc",
+      "source_ref": "https://github.com/All-Hands-AI/OpenHands"
+    },
+    {
+      "tool_id": "openhands",
+      "dimension_id": "install_footprint",
+      "status": "verified",
+      "summary": "Python runtime + Docker container images (or uvx/pip CLI with container runtime)",
+      "pinned_version": "v0.54.0",
+      "verified_date": "2026-12-18",
+      "source_type": "public_doc",
+      "source_ref": "https://docs.all-hands.dev/usage/installation"
+    },
+    {
+      "tool_id": "swe-agent",
+      "dimension_id": "local_model_support",
+      "status": "verified",
+      "summary": "Supports local OpenAI-compatible and Ollama models via LiteLLM (--agent.model.api_base)",
+      "pinned_version": "v1.1.0",
+      "verified_date": "2026-12-18",
+      "source_type": "public_doc",
+      "source_ref": "https://swe-agent.com/latest/config/models/"
+    },
+    {
+      "tool_id": "swe-agent",
+      "dimension_id": "tool_call_reliability",
+      "status": "unverified"
+    },
+    {
+      "tool_id": "swe-agent",
+      "dimension_id": "policy_and_sandboxing",
+      "status": "verified",
+      "summary": "Docker/SWE-ReX containerized execution environment per task; no host-level OS policy ladder",
+      "pinned_version": "v1.1.0",
+      "verified_date": "2026-12-18",
+      "source_type": "public_doc",
+      "source_ref": "https://swe-agent.com/latest/installation/source/"
+    },
+    {
+      "tool_id": "swe-agent",
+      "dimension_id": "secret_containment",
+      "status": "unverified"
+    },
+    {
+      "tool_id": "swe-agent",
+      "dimension_id": "embeddability",
+      "status": "verified",
+      "summary": "Batch/single CLI runner (sweagent run / run-batch) and Python API",
+      "pinned_version": "v1.1.0",
+      "verified_date": "2026-12-18",
+      "source_type": "public_doc",
+      "source_ref": "https://swe-agent.com/latest/usage/hello_world/"
+    },
+    {
+      "tool_id": "swe-agent",
+      "dimension_id": "multi_agent",
+      "status": "unverified"
+    },
+    {
+      "tool_id": "swe-agent",
+      "dimension_id": "install_footprint",
+      "status": "verified",
+      "summary": "Python package (sweagent) plus Docker/SWE-ReX runtime dependencies",
+      "pinned_version": "v1.1.0",
+      "verified_date": "2026-12-18",
+      "source_type": "public_doc",
+      "source_ref": "https://github.com/SWE-agent/SWE-agent"
     }
   ]
 }

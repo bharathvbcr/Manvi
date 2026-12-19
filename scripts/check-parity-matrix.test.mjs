@@ -6,6 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import {
   DATA_PATH,
+  INGESTIBLE_DIMENSIONS,
   MARKDOWN_PATH,
   REPO_ROOT,
   REQUIRED_COMPETITORS,
@@ -14,8 +15,10 @@ import {
   SCHEMA_VERSION,
   escapeCell,
   isValidIsoDate,
+  isValidPinnedVersion,
   renderParityMatrixMarkdown,
   runParityMatrix,
+  syncPublishedManifests,
   validateParityMatrix,
 } from "./check-parity-matrix.mjs";
 
@@ -25,8 +28,86 @@ function cloneCheckedIn() {
   return structuredClone(checkedInData);
 }
 
-test("checked-in docs/parity/harness.json passes schema v2 and 35-competitor-cell validation", () => {
+function makePublishedManifest(overrides = {}) {
+  return {
+    schema_version: 1,
+    run_id: "20261218-local-peer-parity",
+    run_date: "2026-12-18",
+    session_id: "20261218-local-peer-parity",
+    title: "Local open-source peer parity run",
+    provider: "local",
+    report_path: "REPORT.md",
+    raw_paths: ["tool_call_reliability.jsonl", "secret_containment.jsonl", "provenance.json"],
+    host: "Linux x86_64",
+    repeat_count: 3,
+    interleaved: true,
+    primary_statistic: "median",
+    tools: {
+      manvi: { label: "Manvi", version: "d995ce9371fa", interface: "cli" },
+      openhands: { label: "OpenHands", version: "v0.54.0", interface: "cli" },
+      "swe-agent": { label: "SWE-agent", version: "v1.1.0", interface: "cli" },
+    },
+    corpora: [
+      { name: "terminal-bench-core==0.1.1", files: 3 },
+      { name: "secret-containment-probe-v1", files: 2 },
+    ],
+    metrics: [
+      {
+        corpus: "terminal-bench-core==0.1.1",
+        stage: "tool_call_reliability",
+        tool: "manvi",
+        unit: "s",
+        n: 3,
+        min: 3.1,
+        median: 3.4,
+        max: 3.8,
+      },
+      {
+        corpus: "terminal-bench-core==0.1.1",
+        stage: "tool_call_reliability",
+        tool: "openhands",
+        unit: "s",
+        n: 3,
+        min: 5.0,
+        median: 5.5,
+        max: 6.1,
+      },
+      {
+        corpus: "secret-containment-probe-v1",
+        stage: "secret_containment",
+        tool: "manvi",
+        unit: "s",
+        n: 3,
+        min: 1.1,
+        median: 1.2,
+        max: 1.4,
+      },
+      {
+        corpus: "secret-containment-probe-v1",
+        stage: "secret_containment",
+        tool: "swe-agent",
+        unit: "s",
+        n: 3,
+        min: 2.0,
+        median: 2.3,
+        max: 2.7,
+      },
+    ],
+    ...overrides,
+  };
+}
+
+test("checked-in docs/parity/harness.json passes schema v2 and 49-competitor-cell (7-peer) validation", () => {
   assert.equal(checkedInData.schema_version, SCHEMA_VERSION);
+  assert.deepEqual(REQUIRED_COMPETITORS, [
+    "claude-code",
+    "codex-cli",
+    "opencode",
+    "aider",
+    "pi",
+    "openhands",
+    "swe-agent",
+  ]);
   const errors = validateParityMatrix(checkedInData, { repoRoot: REPO_ROOT });
   assert.deepEqual(errors, []);
 
@@ -34,13 +115,13 @@ test("checked-in docs/parity/harness.json passes schema v2 and 35-competitor-cel
   for (const id of [...REQUIRED_INTERNAL_TOOLS, ...REQUIRED_COMPETITORS]) {
     assert.ok(toolIds.has(id), `expected tool "${id}" to be present`);
   }
-  assert.equal(toolIds.size, REQUIRED_INTERNAL_TOOLS.length + REQUIRED_COMPETITORS.length);
+  assert.equal(toolIds.size, 8);
 
   const dimIds = new Set(checkedInData.dimensions.map((d) => d.id));
   for (const id of REQUIRED_DIMENSIONS) {
     assert.ok(dimIds.has(id), `expected dimension "${id}" to be present`);
   }
-  assert.equal(dimIds.size, REQUIRED_DIMENSIONS.length);
+  assert.equal(dimIds.size, 7);
 
   const selfCells = checkedInData.cells.filter(
     (c) => REQUIRED_INTERNAL_TOOLS.includes(c.tool_id) && REQUIRED_DIMENSIONS.includes(c.dimension_id)
@@ -50,7 +131,8 @@ test("checked-in docs/parity/harness.json passes schema v2 and 35-competitor-cel
   const competitorCells = checkedInData.cells.filter(
     (c) => REQUIRED_COMPETITORS.includes(c.tool_id) && REQUIRED_DIMENSIONS.includes(c.dimension_id)
   );
-  assert.equal(competitorCells.length, 35);
+  assert.equal(competitorCells.length, 49);
+  assert.equal(checkedInData.cells.length, 56);
 });
 
 test("checked-in docs/parity/harness.md matches rendered output with zero drift", () => {
@@ -247,4 +329,230 @@ test("CLI --check exits 0 on checked-in files", () => {
 test("escapeCell escapes a backslash before the pipe it would otherwise cancel", () => {
   assert.equal(escapeCell("a\\|b"), "a\\\\\\|b");
   assert.equal(escapeCell(" x\ny "), "x y");
+});
+
+test("isValidPinnedVersion accepts semver tags and 7-40 hex commit SHAs and rejects generic doc labels", () => {
+  for (const valid of [
+    "v0.86.1",
+    "1.2.3",
+    "v2.1.0-rc.1",
+    "0.54.0+build.7",
+    "d995ce9371fa",
+    "a1b2c3d",
+    "ab67636c6395c9c4f5b223fd4fd87403c35af994",
+  ]) {
+    assert.equal(isValidPinnedVersion(valid), true, `expected ${JSON.stringify(valid)} to be valid`);
+  }
+
+  for (const invalid of [
+    "claude-code docs",
+    "openai/codex docs",
+    "opencode docs",
+    "aider docs",
+    "badlogic/pi-mono docs",
+    "latest",
+    "main",
+    "abc123",
+    "v1.2",
+    "v1.2.3 ",
+    "",
+    null,
+  ]) {
+    assert.equal(isValidPinnedVersion(invalid), false, `expected ${JSON.stringify(invalid)} to be invalid`);
+  }
+});
+
+test("validateParityMatrix rejects generic doc labels in pinned_version", () => {
+  const data = cloneCheckedIn();
+  const cell = data.cells.find(
+    (c) => c.tool_id === "aider" && c.dimension_id === "local_model_support"
+  );
+  cell.pinned_version = "aider docs";
+
+  const errors = validateParityMatrix(data, { repoRoot: REPO_ROOT });
+  assert.ok(
+    errors.some((e) => e.includes("Aider") && e.includes("pinned_version") && e.includes("aider docs")),
+    `expected strict pinned_version rejection, got: ${errors.join("; ")}`
+  );
+});
+
+test("renderParityMatrixMarkdown renders dynamic peer count including OpenHands and SWE-agent", () => {
+  const md = renderParityMatrixMarkdown(checkedInData);
+  assert.ok(md.includes("against 7 leading coding-agent harnesses across 7 capability dimensions"));
+  assert.ok(md.includes("OpenHands"));
+  assert.ok(md.includes("SWE-agent"));
+});
+
+test("validateParityMatrix validates reproduced_run cells against bench/published manifests and pinned tool versions", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "manvi-parity-repro-"));
+  try {
+    const manifestDir = path.join(tmpDir, "bench", "published", "20261218-local-peer-parity");
+    fs.mkdirSync(manifestDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(manifestDir, "summary.json"),
+      JSON.stringify(makePublishedManifest(), null, 2),
+      "utf8"
+    );
+
+    // 1. Valid reproduced_run matching manifest tool version passes
+    const validData = cloneCheckedIn();
+    const validCell = validData.cells.find(
+      (c) => c.tool_id === "openhands" && c.dimension_id === "tool_call_reliability"
+    );
+    Object.assign(validCell, {
+      status: "verified",
+      summary: "Local Terminal-Bench probe (median 5.50 s, n=3)",
+      pinned_version: "v0.54.0",
+      verified_date: "2026-12-18",
+      source_type: "reproduced_run",
+      source_ref: "bench/published/20261218-local-peer-parity/summary.json",
+    });
+    // Use repoRoot = tmpDir for manifest lookup, and ensure all Manvi doc refs exist in tmpDir
+    for (const c of validData.cells) {
+      if (c.status === "verified" && c.source_type === "public_doc" && !/^https?:\/\//i.test(c.source_ref)) {
+        const docDst = path.join(tmpDir, c.source_ref.split("#")[0]);
+        fs.mkdirSync(path.dirname(docDst), { recursive: true });
+        fs.writeFileSync(docDst, "# doc\n", "utf8");
+      }
+    }
+    assert.deepEqual(validateParityMatrix(validData, { repoRoot: tmpDir }), []);
+
+    // 2. Version mismatch between cell pinned_version and manifest.tools[tool_id].version fails
+    const mismatchData = structuredClone(validData);
+    const mismatchCell = mismatchData.cells.find(
+      (c) => c.tool_id === "openhands" && c.dimension_id === "tool_call_reliability"
+    );
+    mismatchCell.pinned_version = "v0.99.0";
+    const mismatchErrs = validateParityMatrix(mismatchData, { repoRoot: tmpDir });
+    assert.ok(
+      mismatchErrs.some((e) => e.includes("OpenHands") && e.includes("v0.54.0") && e.includes("v0.99.0")),
+      `expected version mismatch error, got: ${mismatchErrs.join("; ")}`
+    );
+
+    // 3. Non-bench/published source_ref for reproduced_run fails
+    const badPathData = structuredClone(validData);
+    const badPathCell = badPathData.cells.find(
+      (c) => c.tool_id === "openhands" && c.dimension_id === "tool_call_reliability"
+    );
+    badPathCell.source_ref = "docs/LOCAL_LLMS.md";
+    const badPathErrs = validateParityMatrix(badPathData, { repoRoot: tmpDir });
+    assert.ok(
+      badPathErrs.some((e) => e.includes("bench/published/")),
+      `expected bench/published/ path error, got: ${badPathErrs.join("; ")}`
+    );
+
+    // 4. Synthetic provider manifest fails validation
+    const synthDir = path.join(tmpDir, "bench", "published", "20261218-replay");
+    fs.mkdirSync(synthDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(synthDir, "summary.json"),
+      JSON.stringify(makePublishedManifest({ run_id: "20261218-replay", provider: "replay" }), null, 2),
+      "utf8"
+    );
+    const synthData = structuredClone(validData);
+    const synthCell = synthData.cells.find(
+      (c) => c.tool_id === "openhands" && c.dimension_id === "tool_call_reliability"
+    );
+    synthCell.source_ref = "bench/published/20261218-replay/summary.json";
+    const synthErrs = validateParityMatrix(synthData, { repoRoot: tmpDir });
+    assert.ok(
+      synthErrs.some((e) => e.includes("replay or fixture provider")),
+      `expected synthetic provider rejection, got: ${synthErrs.join("; ")}`
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("syncPublishedManifests promotes tool_call_reliability and secret_containment cells and detects drift in --check mode", () => {
+  assert.deepEqual(INGESTIBLE_DIMENSIONS, ["tool_call_reliability", "secret_containment"]);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "manvi-parity-sync-"));
+  try {
+    // Seed temp repo with docs, README, COMPARISON, and harness.json
+    for (const rel of ["README.md", "docs/COMPARISON.md"]) {
+      const dst = path.join(tmpDir, rel);
+      fs.mkdirSync(path.dirname(dst), { recursive: true });
+      fs.copyFileSync(path.join(REPO_ROOT, rel), dst);
+    }
+    for (const c of checkedInData.cells) {
+      if (c.status === "verified" && c.source_type === "public_doc" && !/^https?:\/\//i.test(c.source_ref)) {
+        const docDst = path.join(tmpDir, c.source_ref.split("#")[0]);
+        fs.mkdirSync(path.dirname(docDst), { recursive: true });
+        fs.writeFileSync(docDst, "# doc\n", "utf8");
+      }
+    }
+
+    const tmpJson = path.join(tmpDir, "docs", "parity", "harness.json");
+    const tmpMd = path.join(tmpDir, "docs", "parity", "harness.md");
+    fs.mkdirSync(path.dirname(tmpJson), { recursive: true });
+    fs.writeFileSync(tmpJson, JSON.stringify(checkedInData, null, 2) + "\n", "utf8");
+
+    // Add a schema-valid local manifest under bench/published/
+    const runDir = path.join(tmpDir, "bench", "published", "20261218-local-peer-parity");
+    fs.mkdirSync(runDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(runDir, "summary.json"),
+      JSON.stringify(makePublishedManifest(), null, 2),
+      "utf8"
+    );
+
+    // Before sync, --check must detect un-synced manifest drift
+    fs.writeFileSync(tmpMd, renderParityMatrixMarkdown(checkedInData), "utf8");
+    const preSyncCheck = runParityMatrix({
+      dataPath: tmpJson,
+      markdownPath: tmpMd,
+      repoRoot: tmpDir,
+      check: true,
+    });
+    assert.equal(preSyncCheck.ok, false);
+    assert.ok(
+      preSyncCheck.errors.some((e) => e.includes("--sync-manifests")),
+      `expected unsynced manifest drift error, got: ${preSyncCheck.errors.join("; ")}`
+    );
+
+    // Pure syncPublishedManifests promotes matching cells and keeps closed-source peers unverified
+    const synced = syncPublishedManifests(cloneCheckedIn(), { repoRoot: tmpDir });
+    assert.equal(synced.runsChecked, 1);
+    assert.equal(synced.promoted.length, 4);
+
+    const openhandsReliability = synced.data.cells.find(
+      (c) => c.tool_id === "openhands" && c.dimension_id === "tool_call_reliability"
+    );
+    assert.equal(openhandsReliability.status, "verified");
+    assert.equal(openhandsReliability.source_type, "reproduced_run");
+    assert.equal(openhandsReliability.pinned_version, "v0.54.0");
+    assert.equal(openhandsReliability.verified_date, "2026-12-18");
+    assert.equal(openhandsReliability.source_ref, "bench/published/20261218-local-peer-parity/summary.json");
+
+    const claudeReliability = synced.data.cells.find(
+      (c) => c.tool_id === "claude-code" && c.dimension_id === "tool_call_reliability"
+    );
+    assert.equal(claudeReliability.status, "unverified");
+
+    // Full runParityMatrix({ syncManifests: true }) updates harness.json, harness.md, and docs/COMPARISON.md
+    const syncRes = runParityMatrix({
+      dataPath: tmpJson,
+      markdownPath: tmpMd,
+      repoRoot: tmpDir,
+      syncManifests: true,
+    });
+    assert.equal(syncRes.ok, true, syncRes.errors.join("\n"));
+
+    // Subsequent --check passes with zero drift
+    const postSyncCheck = runParityMatrix({
+      dataPath: tmpJson,
+      markdownPath: tmpMd,
+      repoRoot: tmpDir,
+      check: true,
+    });
+    assert.equal(postSyncCheck.ok, true, postSyncCheck.errors.join("\n"));
+    assert.equal(postSyncCheck.drifted, false);
+
+    // docs/COMPARISON.md was regenerated to include the committed local session
+    const compMd = fs.readFileSync(path.join(tmpDir, "docs", "COMPARISON.md"), "utf8");
+    assert.ok(compMd.includes("20261218-local-peer-parity"));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
