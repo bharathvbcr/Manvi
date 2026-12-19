@@ -44,13 +44,18 @@ const INLINE_DATE_RE = /\b\d{4}-\d{2}-\d{2}\b/;
 const UNVERIFIED_MARKER_RE = /\bunverified\b/i;
 const BENCHMARK_MANIFEST_REF_RE = /(?:bench\/published\/|summary\.json)/i;
 const ZERO_ALLOC_CLAIM_RE =
-  /\b(?:zero[- ]alloc(?:ation)?|0[- ]alloc(?:ation)?|0\s+bytes?\s+(?:on\s+idle|per\s+tick|alloc|allocated|overhead))\b/i;
+  /\b(?:zero[- ]alloc(?:ation)?|0[- ]alloc(?:ation)?|zero[- ]runtime[- ]overhead|0[- ]runtime[- ]overhead|0\s+bytes?\s+(?:on\s+idle|per\s+tick|alloc|allocated|overhead))\b/i;
+const QUALITATIVE_PERF_CLAIM_RE =
+  /\b(?:high[- ]performance|first[- ]class\s+local|orders?\s+of\s+magnitude)\b/i;
 const SPEEDUP_CLAIM_RE =
   /\b\d+(?:\.\d+)?\s*(?:[x×]\s*(?:faster|slower|speedup|quicker|lower\s+latency|less\s+memory|less\s+overhead)|%\s*(?:faster|slower|speedup|lower\s+latency|less\s+memory|less\s+overhead|latency\s+reduction|memory\s+reduction))\b/i;
+const SUBSECOND_LATENCY_RE =
+  /(?:sub-?\s*)?\b\d+(?:\.\d+)?\s*(?:ns|us|µs|ms)\b/i;
 const PERF_UNIT_RE =
   /(?:sub-?\s*)?\b\d+(?:\.\d+)?\s*(?:ns|us|µs|ms|sec|seconds|s(?=\s+(?:startup|latency|prefill|cold|warm|dispatch|ttft))|tok\/s|tokens\/s|ops\/s|req\/s|mb\/s|gb\/s|fps)\b/i;
 const PERF_CONTEXT_RE =
   /\b(?:startup|latency|prefill|dispatch|overhead|throughput|benchmark|faster|slower|speedup|p50|p95|p99|cold\s+start|warm\s+start|idle\s+tick|render(?:ing)?|frame\s+time|alloc(?:ation)?s?|memory\s+footprint|ttft)\b/i;
+export const STATIC_CLAIM_LINT_DOCS = ["docs/TRADE_OFFS.md", "docs/PHILOSOPHY.md"];
 
 function splitTableRow(line) {
   const trimmed = line.trim();
@@ -168,9 +173,21 @@ export function validateComparisonClaims(content, relPath) {
           line: i + 1,
           rule: "unbacked-performance-claim",
           message:
-            'Unbacked "zero-allocation" or 0-byte allocation claim outside generated benchmark blocks without a benchmark manifest reference.',
+            'Unbacked "zero-allocation", "zero-runtime overhead", or 0-byte allocation claim outside generated benchmark blocks without a benchmark manifest reference.',
         });
-      } else if (SPEEDUP_CLAIM_RE.test(line) || (PERF_UNIT_RE.test(line) && PERF_CONTEXT_RE.test(line))) {
+      } else if (QUALITATIVE_PERF_CLAIM_RE.test(line)) {
+        violations.push({
+          file: relPath,
+          line: i + 1,
+          rule: "unbacked-performance-claim",
+          message:
+            "Unbacked qualitative performance or superiority claim outside generated benchmark blocks without a benchmark manifest reference.",
+        });
+      } else if (
+        SPEEDUP_CLAIM_RE.test(line) ||
+        SUBSECOND_LATENCY_RE.test(line) ||
+        (PERF_UNIT_RE.test(line) && PERF_CONTEXT_RE.test(line))
+      ) {
         violations.push({
           file: relPath,
           line: i + 1,
@@ -547,7 +564,13 @@ export function run({ check = false, repoRoot = REPO_ROOT } = {}) {
   const drifted = results.filter((r) => r.changed);
 
   if (check) {
-    const violations = results.flatMap((r) => validateComparisonClaims(r.original, r.relPath));
+    const violations = [
+      ...results.flatMap((r) => validateComparisonClaims(r.original, r.relPath)),
+      ...STATIC_CLAIM_LINT_DOCS.flatMap((relPath) => {
+        const content = fs.readFileSync(path.join(repoRoot, relPath), "utf8");
+        return validateComparisonClaims(content, relPath);
+      }),
+    ];
 
     if (drifted.length > 0 || violations.length > 0) {
       const parts = [];

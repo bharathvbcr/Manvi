@@ -175,7 +175,7 @@ describe("drift detection (--check)", () => {
   it("fails when a generated block is hand-edited or when a new manifest is committed without regenerating", () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "manvi-bench-docs-"));
     try {
-      for (const rel of ["README.md", "docs/COMPARISON.md"]) {
+      for (const rel of ["README.md", "docs/COMPARISON.md", "docs/TRADE_OFFS.md", "docs/PHILOSOPHY.md"]) {
         const dst = path.join(tmp, rel);
         fs.mkdirSync(path.dirname(dst), { recursive: true });
         fs.copyFileSync(path.join(REPO_ROOT, rel), dst);
@@ -214,8 +214,8 @@ describe("drift detection (--check)", () => {
 });
 
 describe("validateComparisonClaims", () => {
-  it("passes cleanly on committed docs/COMPARISON.md and README.md", () => {
-    for (const rel of ["docs/COMPARISON.md", "README.md"]) {
+  it("passes cleanly on committed docs/COMPARISON.md, README.md, docs/TRADE_OFFS.md, and docs/PHILOSOPHY.md", () => {
+    for (const rel of ["docs/COMPARISON.md", "README.md", "docs/TRADE_OFFS.md", "docs/PHILOSOPHY.md"]) {
       const content = fs.readFileSync(path.join(REPO_ROOT, rel), "utf8");
       const violations = validateComparisonClaims(content, rel);
       assert.deepEqual(violations, [], `Expected zero violations in ${rel}, got: ${JSON.stringify(violations)}`);
@@ -267,6 +267,34 @@ describe("validateComparisonClaims", () => {
     );
   });
 
+  it("flags zero-runtime overhead, qualitative superiority phrases, and unlinked sub-second latency prose", () => {
+    const doc = [
+      "# Overview",
+      "Embeddable in other applications with zero-runtime overhead.",
+      "MANVI is a high-performance coding-agent harness.",
+      "| **Local** | Unverified. | **First-Class Local Engine** |",
+      "Pooled sessions improve checks by one to two orders of magnitude.",
+      "Holding the store open takes a lease check from ~3.9ms to ~0.03ms on an idle machine.",
+      "Sub-millisecond dispatch takes 450us or 200ns without a manifest.",
+      "Backed latency: ~3.9ms to ~0.03ms per bench/published/20261201-run/summary.json.",
+      "Responses are bounded (20s, 2 MiB, 5 hops) and mlock probes are bounded at 10s.",
+      "A first-class adapter registers its own credentials.",
+    ].join("\n");
+
+    const violations = validateComparisonClaims(doc, "README.md");
+    assert.deepEqual(
+      violations.map((v) => ({ line: v.line, rule: v.rule })),
+      [
+        { line: 2, rule: "unbacked-performance-claim" },
+        { line: 3, rule: "unbacked-performance-claim" },
+        { line: 4, rule: "unbacked-performance-claim" },
+        { line: 5, rule: "unbacked-performance-claim" },
+        { line: 6, rule: "unbacked-performance-claim" },
+        { line: 7, rule: "unbacked-performance-claim" },
+      ]
+    );
+  });
+
   it("ignores claims inside generated blocks and fenced code blocks while preserving line numbers", () => {
     const doc = [
       "<!-- BEGIN GENERATED: comparison-benchmark-status -->",
@@ -289,7 +317,7 @@ describe("validateComparisonClaims", () => {
   it("fails run({ check: true }) when an unsourced row or unbacked performance claim is introduced", () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "manvi-claim-lint-"));
     try {
-      for (const rel of ["README.md", "docs/COMPARISON.md"]) {
+      for (const rel of ["README.md", "docs/COMPARISON.md", "docs/TRADE_OFFS.md", "docs/PHILOSOPHY.md"]) {
         const dst = path.join(tmp, rel);
         fs.mkdirSync(path.dirname(dst), { recursive: true });
         fs.copyFileSync(path.join(REPO_ROOT, rel), dst);
@@ -306,8 +334,28 @@ describe("validateComparisonClaims", () => {
       assert.equal(perfRes.ok, false);
       assert.match(perfRes.message, /README\.md:\d+: \[unbacked-performance-claim\]/);
 
-      // Restore README.md and inject an unsourced competitor row into docs/COMPARISON.md
+      // Restore README.md and inject an unbacked latency claim into docs/TRADE_OFFS.md
       fs.writeFileSync(readmePath, origReadme, "utf8");
+      const tradeOffsPath = path.join(tmp, "docs/TRADE_OFFS.md");
+      const origTradeOffs = fs.readFileSync(tradeOffsPath, "utf8");
+      fs.writeFileSync(tradeOffsPath, `${origTradeOffs}\nLease checks drop from ~3.9ms to ~0.03ms.\n`, "utf8");
+
+      const tradeOffsRes = run({ check: true, repoRoot: tmp });
+      assert.equal(tradeOffsRes.ok, false);
+      assert.match(tradeOffsRes.message, /docs\/TRADE_OFFS\.md:\d+: \[unbacked-performance-claim\]/);
+
+      // Restore docs/TRADE_OFFS.md and inject an unbacked claim into docs/PHILOSOPHY.md
+      fs.writeFileSync(tradeOffsPath, origTradeOffs, "utf8");
+      const philosophyPath = path.join(tmp, "docs/PHILOSOPHY.md");
+      const origPhilosophy = fs.readFileSync(philosophyPath, "utf8");
+      fs.writeFileSync(philosophyPath, `${origPhilosophy}\nEliminating the 0.03ms pooled stdio boundary.\n`, "utf8");
+
+      const philosophyRes = run({ check: true, repoRoot: tmp });
+      assert.equal(philosophyRes.ok, false);
+      assert.match(philosophyRes.message, /docs\/PHILOSOPHY\.md:\d+: \[unbacked-performance-claim\]/);
+
+      // Restore docs/PHILOSOPHY.md and inject an unsourced competitor row into docs/COMPARISON.md
+      fs.writeFileSync(philosophyPath, origPhilosophy, "utf8");
       const compPath = path.join(tmp, "docs/COMPARISON.md");
       const origComp = fs.readFileSync(compPath, "utf8");
       fs.writeFileSync(
