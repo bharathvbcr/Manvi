@@ -29,3 +29,12 @@ func probeLockedMemory(pages int) error {
 	}
 	return lockErr
 }
+
+// memlockLimits returns the current RLIMIT_MEMLOCK soft and hard limits.
+func memlockLimits() (soft uint64, hard uint64, unlimited bool, known bool) {
+	var rl unix.Rlimit
+	if err := unix.Getrlimit(unix.RLIMIT_MEMLOCK, &rl); err != nil {
+		return 0, 0, false, false
+	}
+	return rl.Cur, rl.Max, rl.Cur == unix.RLIM_INFINITY, true
+}
