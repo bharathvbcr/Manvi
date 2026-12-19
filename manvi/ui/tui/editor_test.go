@@ -491,6 +491,13 @@ func TestCopyToClipboardAvoidsTruncatingLocalAndFallsBack(t *testing.T) {
 	})
 
 	t.Run("fallback action posts warning when >96KB and unpaused", func(t *testing.T) {
+		// The fallback reads the process environment, as it does in a real
+		// session, and inside tmux or GNU screen it wraps the sequence in a DCS
+		// passthrough envelope. The suite run from a tmux pane therefore failed
+		// here every time; this case is about the bare sequence, so neither
+		// multiplexer is present for it.
+		t.Setenv("TMUX", "")
+		t.Setenv("STY", "")
 		f, err := os.CreateTemp(t.TempDir(), "out")
 		if err != nil {
 			t.Fatal(err)
