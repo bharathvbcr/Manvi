@@ -1,5 +1,6 @@
 // Package scriptenv declares the MANVI_* variables that Manvi's own scripts and
-// CI workflows set for themselves, so that the flags registry accepts them.
+// CI workflows set for themselves, and those the module reads that the pinned
+// flags registry does not list, so that the registry accepts them.
 //
 // They configure the script, not the harness, but the script runs `go test` and
 // the manvi binary with them still in its environment, and the registry refuses
@@ -34,6 +35,27 @@ var Names = []string{
 	"MANVI_CONSUMER_DISPATCH_TOKEN",
 	"MANVI_RUN_ATTEMPT",
 	"MANVI_RUN_ID",
+
+	// Read by the module itself (TestEveryVariableTheModuleReadsIsAcceptedByTheRegistry
+	// finds each read). Undeclared, setting one stopped Manvi at startup: Waylode
+	// sets MANVI_HOST_BUDGET_RPC for its sidecar, and Manvi exited at hello.
+	"MANVI_HOST_BUDGET_RPC",                   // cmd/manvi/budget.go; set by Waylode
+	"MANVI_HOST_RESOURCE_DISK_PATH",           // cmd/manvi/serve_host_resource.go
+	"MANVI_HOST_RESOURCE_STATE_FILE",          // cmd/manvi/serve_host_resource.go
+	"MANVI_MEMGUARD_SOCKET",                   // cmd/manvi/serve.go
+	"MANVI_PR_REVIEW_ALLOW_BUILTIN_REDACTION", // cmd/manvi/serve.go
+	"MANVI_PR_REVIEW_ALLOW_EGRESS",            // cmd/manvi/review.go
+	"MANVI_PR_REVIEW_PROVIDER",                // cmd/manvi/serve.go
+	"MANVI_PR_REVIEW_SIGNING_KEY_FILE",        // cmd/manvi/serve.go
+	"MANVI_LABS_PROXY_SOCKET",                 // cmd/manvibench/protocol.go
+	"MANVI_FORGE_OFFLOAD",                     // devcouncil/forge_offload.go
+	"MANVI_FORGE_OFFLOAD_SSH_AGENT",           // devcouncil/forge_offload.go
+	"MANVI_FORGE_OFFLOAD_TIMEOUT",             // devcouncil/forge_offload.go
+	"MANVI_FORGE_ROUTE_BIN",                   // devcouncil/forge_offload.go
+	"MANVI_LEASE_PRIORITY",                    // devcouncil/mac_lease.go
+	"MANVI_EXP_LOCAL_CONSTRAINED_TOOLS",       // llm/local/constrained.go
+	"MANVI_EXP_TASK_ROUTER",                   // agents/research_task_router.go
+	"MANVI_WAYLODE_PR_ACTIVE",                 // internal/waylodepr/waylodepr.go
 }
 
 func init() {
