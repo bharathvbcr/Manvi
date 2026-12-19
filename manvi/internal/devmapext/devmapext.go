@@ -931,6 +931,141 @@ func Run(ctx context.Context, client *devmap.Client, q Query) (devmap.AdvancedRe
 	}, nil
 }
 
+// RunDeadPaths runs `devmap --json dead --budget <budget> --path <p>...` for
+// one or more repository-relative path prefixes, preserving dead_clusters,
+// excluded counts, and index snapshot qualification.
+func RunDeadPaths(ctx context.Context, client *devmap.Client, paths []string) (devmap.DeadResult, error) {
+	if client == nil {
+		return devmap.DeadResult{}, errors.New("devmap client is nil")
+	}
+	var cleanPaths []string
+	for _, p := range paths {
+		tok, err := safeToken("path", p, false)
+		if err != nil {
+			return devmap.DeadResult{}, err
+		}
+		if tok != "" {
+			cleanPaths = append(cleanPaths, tok)
+		}
+	}
+	if len(cleanPaths) == 0 {
+		return client.Dead(ctx)
+	}
+	status, err := qualifyStatus(devmap.WithCall(ctx), client, "dead")
+	if err != nil {
+		return devmap.DeadResult{}, err
+	}
+	budget := client.Budget
+	if budget <= 0 {
+		budget = 2000
+	}
+	args := make([]string, 0, 4+len(cleanPaths)*2)
+	args = append(args, "--json", "dead", "--budget", strconv.Itoa(budget))
+	for _, p := range cleanPaths {
+		args = append(args, "--path", p)
+	}
+	timeout := client.Timeout
+	if timeout <= 0 {
+		if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+			timeout = DefaultTimeout
+		}
+	}
+	runCtx := ctx
+	var cancel context.CancelFunc
+	if timeout > 0 {
+		runCtx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	stdout, stderr, runErr, timedOut := execDevmapCommand(runCtx, client, Query{}, args)
+	if timedOut {
+		return devmap.DeadResult{}, fmt.Errorf("devmap dead: %w", runCtx.Err())
+	}
+	if runErr != nil && !errors.Is(runErr, exec.ErrWaitDelay) {
+		detail := strings.TrimSpace(stderr.String())
+		if detail == "" {
+			detail = strings.TrimSpace(stdout.String())
+		}
+		if isUnexpectedArgumentDetail(detail) && strings.Contains(strings.ToLower(detail), "--path") {
+			res, fallbackErr := client.Dead(ctx)
+			if fallbackErr != nil {
+				return devmap.DeadResult{}, fallbackErr
+			}
+			res.Degraded = append(res.Degraded, "devmap binary does not support --path on dead; fell back to repo-wide query")
+			return res, nil
+		}
+		if detail != "" {
+			return devmap.DeadResult{}, fmt.Errorf("devmap dead: %w: %s", runErr, detail)
+		}
+		return devmap.DeadResult{}, fmt.Errorf("devmap dead: %w", runErr)
+	}
+	if stdout.Overflow() {
+		return devmap.DeadResult{}, fmt.Errorf("devmap dead output exceeded %d bytes", DefaultMaxOutputBytes)
+	}
+	raw := bytes.TrimSpace(stdout.Bytes())
+	var wire struct {
+		Items                  []devmap.DeadSymbol        `json:"items"`
+		Hidden                 int                        `json:"hidden"`
+		Note                   string                     `json:"note"`
+		WalkIncomplete         string                     `json:"walk_incomplete"`
+		DeadClusters           []devmap.DeadCluster       `json:"dead_clusters"`
+		DeadClustersTruncated  int                        `json:"dead_clusters_truncated"`
+		DeadClustersIncomplete *string                    `json:"dead_clusters_incomplete"`
+		Excluded               *devmap.ExcludedPopulation `json:"excluded"`
+	}
+	if err := json.Unmarshal(raw, &wire); err != nil {
+		return devmap.DeadResult{}, fmt.Errorf("devmap dead returned unparseable output: %w", err)
+	}
+	after, err := qualifyStatus(ctx, client, "dead")
+	if err != nil {
+		return devmap.DeadResult{}, fmt.Errorf("qualify dead result with index status: %w", err)
+	}
+	if after.DBPath != status.DBPath || after.GenerationID != status.GenerationID {
+		return devmap.DeadResult{}, fmt.Errorf(
+			"devmap index changed during dead (before db=%q generation=%d; after db=%q generation=%d); the answer cannot be qualified atomically",
+			status.DBPath, status.GenerationID, after.DBPath, after.GenerationID)
+	}
+	res := devmap.DeadResult{
+		Result: devmap.Result[devmap.DeadSymbol]{
+			Items:  wire.Items,
+			Hidden: wire.Hidden,
+			Note:   wire.Note,
+		},
+		DeadClusters:          wire.DeadClusters,
+		DeadClustersTruncated: wire.DeadClustersTruncated,
+		Excluded:              wire.Excluded,
+		Index:                 status,
+	}
+	if wire.WalkIncomplete != "" {
+		res.Degraded = append(res.Degraded, "devmap says the answer is partial: "+wire.WalkIncomplete)
+	}
+	if wire.DeadClustersIncomplete != nil && *wire.DeadClustersIncomplete != "" {
+		res.DeadClustersIncomplete = *wire.DeadClustersIncomplete
+		res.Degraded = append(res.Degraded, "dead cluster scan incomplete: "+res.DeadClustersIncomplete)
+	}
+	if wire.DeadClustersTruncated > 0 {
+		res.Degraded = append(res.Degraded,
+			fmt.Sprintf("%d dead cluster(s) were omitted by the cluster cap", wire.DeadClustersTruncated))
+	}
+	if !status.IsFresh {
+		res.Stale = true
+		res.Degraded = append(res.Degraded,
+			"the index is older than the working tree; these answers describe code as it was at the last build")
+	}
+	if status.PendingCount > 0 {
+		res.Degraded = append(res.Degraded,
+			fmt.Sprintf("%d file(s) are pending indexing", status.PendingCount))
+	}
+	if status.Quarantined > 0 {
+		res.Degraded = append(res.Degraded,
+			fmt.Sprintf("%d file(s) are quarantined and are not represented", status.Quarantined))
+	}
+	if wire.Hidden > 0 {
+		res.Degraded = append(res.Degraded,
+			fmt.Sprintf("%d result(s) were suppressed by the budget; this is a sample, not the whole answer", wire.Hidden))
+	}
+	return res, nil
+}
+
 // LimitedBuffer captures up to limit bytes and discards any excess while
 // recording overflow. All methods are safe for concurrent use so a caller
 // reading after a timeout never races with an abandoned copy goroutine.

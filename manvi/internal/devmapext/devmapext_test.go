@@ -784,3 +784,41 @@ func TestQueryRepoMapValidateAndArgs(t *testing.T) {
 		}
 	}
 }
+
+func TestRunDeadPathsPassesRepeatablePathFlagsAndDecodesExcluded(t *testing.T) {
+	dir := t.TempDir()
+	logFile := filepath.Join(dir, "argv.log")
+	bin := filepath.Join(dir, "devmap")
+	script := "#!/bin/sh\n" +
+		"echo \"$@\" >> \"" + logFile + "\"\n" +
+		"if [ \"$2\" = \"status\" ]; then\n" +
+		"  printf '%s\\n' '{\"host_contract_version\":3,\"schema_relation\":\"current\",\"reader_ready\":true,\"query_ready\":true,\"db_path\":\"/tmp/idx.sqlite\",\"generation_id\":7,\"node_count\":10,\"is_fresh\":true}'\n" +
+		"  exit 0\n" +
+		"fi\n" +
+		"if [ \"$2\" = \"dead\" ]; then\n" +
+		"  printf '%s\\n' '{\"items\":[{\"file_path\":\"pkg/a.go\",\"kind\":\"Function\",\"symbol_name\":\"orphan\",\"confidence\":0.9,\"is_exempt\":false}],\"hidden\":0,\"excluded\":{\"not_examined\":11,\"exempt\":2,\"languages\":[]}}'\n" +
+		"  exit 0\n" +
+		"fi\n" +
+		"exit 2\n"
+	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil { // #nosec G306 -- test executable
+		t.Fatal(err)
+	}
+	client := devmap.New(bin, dir)
+	res, err := RunDeadPaths(context.Background(), client, []string{"pkg/a.go", "pkg/b.go"})
+	if err != nil {
+		t.Fatalf("RunDeadPaths error: %v", err)
+	}
+	if len(res.Items) != 1 || res.Items[0].Name != "orphan" {
+		t.Fatalf("unexpected items: %+v", res.Items)
+	}
+	if res.Excluded == nil || res.Excluded.NotExamined != 11 || res.Excluded.Exempt != 2 {
+		t.Fatalf("unexpected excluded: %+v", res.Excluded)
+	}
+	logged, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(logged), "--json dead --budget 2000 --path pkg/a.go --path pkg/b.go") {
+		t.Fatalf("expected repeatable --path flags in argv log, got:\n%s", string(logged))
+	}
+}

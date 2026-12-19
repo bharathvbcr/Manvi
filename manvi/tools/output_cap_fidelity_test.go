@@ -78,3 +78,60 @@ func TestCapJSONObjectKeepsGraphCompletenessFields(t *testing.T) {
 }
 
 const codeToolNameForCapTest = "devcouncil_code"
+
+func TestCapJSONObjectKeepsNestedAnswerCompletenessKeys(t *testing.T) {
+	var items []string
+	for i := range 60 {
+		items = append(items, fmt.Sprintf(`{"file":"pkg/file_%02d.go","symbol":"Func%02d","detail":"%s"}`, i, i, strings.Repeat("d", 60)))
+	}
+	text := `{"answer_is_partial":true,"index_notice":"partial","answer":{` +
+		`"complete":false,` +
+		`"unavailable":[{"kind":"impact_incomplete","depth":3,"reached":200},{"kind":"owners_unavailable"}],` +
+		`"unattributed":[{"path":"pkg/const.go","reason":"outside_every_symbol"}],` +
+		`"resolution":{"Unavailable":{"reason":"index rebuilding"}},` +
+		`"presence":"not_in_index",` +
+		`"walk_caveats":[{"kind":"isolated_seeds","message":"2 seeds have no callers","seed_count":2}],` +
+		`"completeness_envelope":{"schema_version":1,"complete":false,"walk_incomplete":true,"degraded_reasons":["blast_impact_incomplete"]},` +
+		`"excluded":{"not_examined":12,"exempt":3,"languages":[]},` +
+		`"items":[` + strings.Join(items, ",") + `]` +
+		`}}`
+	const capBytes = 1600
+	if len(text) <= capBytes {
+		t.Fatalf("fixture is %d bytes, want it past the %d-byte cap", len(text), capBytes)
+	}
+	out, truncated := CapTextToBytes("review_devmap_impact", text, capBytes)
+	if !truncated || len(out) > capBytes {
+		t.Fatalf("CapTextToBytes truncated=%v len=%d, want a capped answer within %d bytes", truncated, len(out), capBytes)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(out), &payload); err != nil {
+		t.Fatalf("capped output is not valid JSON: %v\n%s", err, out)
+	}
+	ans, ok := payload["answer"].(map[string]any)
+	if !ok {
+		t.Fatalf("nested answer object missing or shrunk to non-object: %s", out)
+	}
+	for _, key := range []string{
+		"complete",
+		"unavailable",
+		"unattributed",
+		"resolution",
+		"presence",
+		"walk_caveats",
+		"completeness_envelope",
+		"excluded",
+	} {
+		if _, exists := ans[key]; !exists {
+			t.Errorf("protected key %q dropped from nested answer:\n%s", key, out)
+		}
+	}
+	if unavail, _ := ans["unavailable"].([]any); len(unavail) != 2 {
+		t.Errorf("unavailable array shrunk to %d elements, want 2: %s", len(unavail), out)
+	}
+	if caveats, _ := ans["walk_caveats"].([]any); len(caveats) != 1 {
+		t.Errorf("walk_caveats array shrunk to %d elements, want 1: %s", len(caveats), out)
+	}
+	if kept, _ := ans["items"].([]any); len(kept) >= 60 {
+		t.Errorf("items kept %d of 60, want data rows trimmed", len(kept))
+	}
+}

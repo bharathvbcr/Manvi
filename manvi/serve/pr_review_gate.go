@@ -409,7 +409,7 @@ func writePRGateSection(b *strings.Builder, r prgate.Report) {
 // review left out because they did not change since the last review. This run
 // did not read them and cannot see what the earlier review found in them, so
 // it cannot say the pull request as a whole has no concerns.
-func prVerdict(gate prgate.Report, completed, total int, findings []dc.ReviewFinding, filesOmitted int, unanchored []string, reviewersAtCap int, incrementalFrom string, filesSkipped int, checks []PRVerificationCheck) PRReviewVerdict {
+func prVerdict(gate prgate.Report, completed, total int, findings []dc.ReviewFinding, filesOmitted int, unanchored []string, reviewersAtCap int, incrementalFrom string, filesSkipped int, checks []PRVerificationCheck, impact *PRDevMapImpact, dmCtx *PRDevMapContext) PRReviewVerdict {
 	rank := map[string]int{PRVerdictNoConcerns: 0, PRVerdictNeedsReview: 1, PRVerdictChangesRequired: 2}
 	v := PRReviewVerdict{Recommendation: PRVerdictNoConcerns, DecidedBy: []string{}}
 	raise := func(to, why string) {
@@ -488,6 +488,62 @@ func prVerdict(gate prgate.Report, completed, total int, findings []dc.ReviewFin
 	}
 	if reviewersAtCap > 0 {
 		raise(PRVerdictNeedsReview, fmt.Sprintf("%d reviewer(s) reached the findings cap, so findings may be missing", reviewersAtCap))
+	}
+	if impact != nil {
+		switch impact.Status {
+		case PRDevMapImpactFailed:
+			why := "devmap impact failed"
+			if strings.TrimSpace(impact.Reason) != "" {
+				why += ": " + strings.TrimSpace(impact.Reason)
+			}
+			raise(PRVerdictNeedsReview, why)
+		case PRDevMapImpactUsed:
+			if impact.CompletenessEnvelope != nil && !impact.CompletenessEnvelope.Complete {
+				why := "devmap blast completeness envelope is incomplete"
+				if len(impact.CompletenessEnvelope.DegradedReasons) > 0 {
+					why += ": " + strings.Join(impact.CompletenessEnvelope.DegradedReasons, ", ")
+				}
+				raise(PRVerdictNeedsReview, why)
+			} else if !impact.Complete {
+				raise(PRVerdictNeedsReview, fmt.Sprintf("devmap blast impact is incomplete (%d unattributed, %d unavailable)", impact.Unattributed, impact.Unavailable))
+			}
+			if len(impact.CoverageGaps) > 0 {
+				raise(PRVerdictNeedsReview, fmt.Sprintf("devmap impact reported %d coverage gap(s)", len(impact.CoverageGaps)))
+			}
+		}
+	}
+	if dmCtx != nil {
+		checkPart := func(name string, p *PRDevMapContextPart) {
+			if p == nil {
+				return
+			}
+			if p.Status == PRDevMapImpactFailed {
+				why := "devmap " + name + " failed"
+				if strings.TrimSpace(p.Reason) != "" {
+					why += ": " + strings.TrimSpace(p.Reason)
+				}
+				raise(PRVerdictNeedsReview, why)
+			}
+			if p.Truncated || p.Hidden > 0 {
+				if p.Hidden > 0 {
+					raise(PRVerdictNeedsReview, fmt.Sprintf("devmap %s truncated (%d hidden by budget)", name, p.Hidden))
+				} else {
+					raise(PRVerdictNeedsReview, fmt.Sprintf("devmap %s truncated by budget", name))
+				}
+			}
+			if wi := strings.TrimSpace(p.WalkIncomplete); wi != "" {
+				raise(PRVerdictNeedsReview, fmt.Sprintf("devmap %s walk_incomplete: %s", name, wi))
+			}
+			if len(p.CoverageGaps) > 0 {
+				raise(PRVerdictNeedsReview, fmt.Sprintf("devmap %s reported %d coverage gap(s)", name, len(p.CoverageGaps)))
+			}
+		}
+		checkPart("clones", &dmCtx.Clones)
+		checkPart("skeletons", &dmCtx.Skeletons)
+		checkPart("traces", dmCtx.Traces)
+		checkPart("dead", dmCtx.Dead)
+		checkPart("suspects", dmCtx.Suspects)
+		checkPart("slices", dmCtx.Slices)
 	}
 	var blockers, majors, loose int
 	for _, f := range findings {

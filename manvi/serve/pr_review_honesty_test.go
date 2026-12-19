@@ -15,9 +15,11 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
+	mapclient "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/verify"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
+	"github.com/bharathvbcr/Manvi/manvi/internal/devmapext"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 )
 
@@ -460,10 +462,27 @@ func TestPRReviewBindsAcceptanceCriterionAndPassesJudgeReview(t *testing.T) {
 
 	t.Run("honest review binds criterion metadata and passes judgeReview", func(t *testing.T) {
 		t.Setenv("MANVI_VERIFY_BINARY", testsupport.DCVerify(t))
-		dm := &fakeBlastDevmap{data: blastFixture{
-			root: root, since: base, head: head, complete: true,
-			seeds: []blastSym{{"a.go", "A", 0}, {"b.go", "B", 0}},
-		}.json(t)}
+		dm := &fakeFullPRDevmap{
+			fakeBlastDevmap: fakeBlastDevmap{
+				data: blastFixture{
+					root: root, since: base, head: head, complete: true,
+					seeds: []blastSym{{"a.go", "A", 0}, {"b.go", "B", 0}},
+				}.json(t),
+				byKind: map[mapclient.QueryKind]string{
+					devmapext.QueryClones:   `{"groups":{"hidden":0,"items":[]},"resolution":"Available"}`,
+					devmapext.QuerySuspects: `{"suspects":[],"total":0}`,
+				},
+			},
+			advByKind: map[mapclient.QueryKind]mapclient.AdvancedResult{
+				mapclient.QueryTrace: {
+					Data:  json.RawMessage(`{"items":[],"hidden":0,"truncated":false}`),
+					Index: &mapclient.Status{DBPath: "/tmp/wt/.devmap/devmap.sqlite", GenerationID: 7},
+				},
+			},
+			deadRes: mapclient.DeadResult{
+				Index: &mapclient.Status{DBPath: "/tmp/wt/.devmap/devmap.sqlite", GenerationID: 7},
+			},
+		}
 		mod := moduleAnswering(t, func(int) string { return "end_turn" }, func(int) string {
 			return `{"summary":"clean","findings":[]}`
 		})

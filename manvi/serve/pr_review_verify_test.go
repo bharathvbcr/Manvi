@@ -76,7 +76,7 @@ func TestPRReviewVerificationAffectedTestsAndRequiredChecks(t *testing.T) {
 			t.Fatal("affected tests ran when run_affected_tests was omitted")
 		}
 		// Omitted optional coverage must not degrade a clean verdict.
-		verdict := prVerdict(prgate.Report{Outcome: prgate.OutcomeSuccess}, 2, 2, nil, 0, nil, 0, "", 0, v.Checks)
+		verdict := prVerdict(prgate.Report{Outcome: prgate.OutcomeSuccess}, 2, 2, nil, 0, nil, 0, "", 0, v.Checks, nil, nil)
 		if verdict.Recommendation != PRVerdictNoConcerns {
 			t.Fatalf("omitted optional coverage degraded verdict: %+v (checks=%+v)", verdict, v.Checks)
 		}
@@ -124,7 +124,7 @@ func TestPRReviewVerificationAffectedTestsAndRequiredChecks(t *testing.T) {
 		if len(ranCmds) != 2 {
 			t.Fatalf("expected 2 commands (go test + vet), ran %v", ranCmds)
 		}
-		verdict := prVerdict(prgate.Report{Outcome: prgate.OutcomeSuccess}, 2, 2, nil, 0, nil, 0, "", 0, v.Checks)
+		verdict := prVerdict(prgate.Report{Outcome: prgate.OutcomeSuccess}, 2, 2, nil, 0, nil, 0, "", 0, v.Checks, nil, nil)
 		if verdict.Recommendation != PRVerdictNoConcerns {
 			t.Fatalf("verdict = %+v, want no_concerns_found", verdict)
 		}
@@ -146,7 +146,7 @@ func TestPRReviewVerificationAffectedTestsAndRequiredChecks(t *testing.T) {
 		if failed == 0 {
 			t.Fatalf("verification = %+v, want failed > 0", v)
 		}
-		verdict := prVerdict(prgate.Report{Outcome: prgate.OutcomeSuccess}, 2, 2, nil, 0, nil, 0, "", 0, v.Checks)
+		verdict := prVerdict(prgate.Report{Outcome: prgate.OutcomeSuccess}, 2, 2, nil, 0, nil, 0, "", 0, v.Checks, nil, nil)
 		if verdict.Recommendation != PRVerdictChangesRequired {
 			t.Fatalf("verdict = %+v, want changes_required", verdict)
 		}
@@ -175,7 +175,7 @@ func TestPRReviewVerificationAffectedTestsAndRequiredChecks(t *testing.T) {
 		if notRun == 0 {
 			t.Fatalf("verification = %+v, want not_run > 0", v)
 		}
-		verdict := prVerdict(prgate.Report{Outcome: prgate.OutcomeSuccess}, 2, 2, nil, 0, nil, 0, "", 0, v.Checks)
+		verdict := prVerdict(prgate.Report{Outcome: prgate.OutcomeSuccess}, 2, 2, nil, 0, nil, 0, "", 0, v.Checks, nil, nil)
 		if verdict.Recommendation != PRVerdictNeedsReview {
 			t.Fatalf("verdict = %+v, want needs_review", verdict)
 		}
@@ -437,7 +437,7 @@ func TestAffectedTestsZeroPathsEmitsExplicitNotRunWithDistinctReasons(t *testing
 			}
 			reasons[tc.name] = found.Reason
 
-			verdict := prVerdict(prgate.Report{Outcome: prgate.OutcomeSuccess}, 2, 2, nil, 0, nil, 0, "", 0, v.Checks)
+			verdict := prVerdict(prgate.Report{Outcome: prgate.OutcomeSuccess}, 2, 2, nil, 0, nil, 0, "", 0, v.Checks, nil, nil)
 			if verdict.Recommendation != PRVerdictNeedsReview {
 				t.Fatalf("verdict = %+v, want %q", verdict, PRVerdictNeedsReview)
 			}
