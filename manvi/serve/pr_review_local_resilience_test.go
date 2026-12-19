@@ -671,7 +671,7 @@ func TestPRReviewRepairRequestIsRedactedAndMetered(t *testing.T) {
 
 	// The smallest of these is just above what this review's first calls
 	// need, so a repair's reservation may not fit beside them.
-	for _, ceiling := range []int64{5_000_000_000, 450_000_000, 410_000_000} {
+	for _, ceiling := range []int64{5_000_000_000, 450_000_000, 415_000_000} {
 		t.Run(fmt.Sprintf("ceiling_%d", ceiling), func(t *testing.T) {
 			srv, calls := startFakeBedrock(t, func(_ int, call recordedBedrockCall) string {
 				if isRepair(call) {
@@ -693,7 +693,10 @@ func TestPRReviewRepairRequestIsRedactedAndMetered(t *testing.T) {
 			out, rpcErr := mod.handleReviewPR(t.Context(), raw)
 			if rpcErr != nil {
 				if len(*calls) == 0 {
-					t.Skipf("ceiling %d cannot carry this review at all: %s", ceiling, rpcErr.Message)
+					// A skip here hid the smallest case for days: the accounting moved
+					// (#518) and 410M stopped carrying the review, so the case meant to
+					// squeeze the repair beside the first calls never ran.
+					t.Fatalf("ceiling %d no longer carries this review, so the case it stands for did not run; move it just above what the review now needs: %s", ceiling, rpcErr.Message)
 				}
 				t.Fatalf("handleReviewPR: %+v", rpcErr)
 			}

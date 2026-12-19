@@ -180,8 +180,3 @@ func TestCachedSaveFallsBackToReadCurrentOnExternalModification(t *testing.T) {
 		}
 	})
 }
-
-// SQLite WAL persistence does not write temporary .session-*.tmp files.
-func TestPeriodicSweepCleansStaleTempFiles(t *testing.T) {
-	t.Skip("obsolete under SQLite WAL store (no .session-*.tmp files are created)")
-}
