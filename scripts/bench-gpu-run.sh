@@ -313,13 +313,6 @@ if unserved_zero_turn:
     raise SystemExit(1)
 PY
 
-if (( CAPTURE_BASELINE == 1 )); then
-  cp "$HEAD_TO_HEAD_JSON" "$GATE_JSON"
-  cp "$HEAD_TO_HEAD_JSON" "$ARTIFACT_DIR/baseline-candidate.json"
-  echo "bench-gpu-run: wrote candidate baseline to $ARTIFACT_DIR/baseline-candidate.json"
-  exit 0
-fi
-
 # Enforce the full 8-metric white-box regression gate on Manvi cells (external
 # black-box competitor harnesses such as aider/claude/codex do not emit white-box
 # prompt/output token or tool-call decoding telemetry).
@@ -334,6 +327,18 @@ compare_args=(
 )
 if (( NO_COVERAGE_AUDIT == 1 )); then
   compare_args+=(--no-coverage-audit)
+fi
+
+if (( CAPTURE_BASELINE == 1 )); then
+  cap_status=0
+  MH_RESULTS="$RESULTS_DIR" python3 "$ROOT_DIR/bench/compare.py" "${compare_args[@]}" || cap_status=$?
+  if (( cap_status != 0 )); then
+    echo "bench-gpu-run: compare.py baseline capture failed (exit ${cap_status})" >&2
+    exit "$cap_status"
+  fi
+  cp "$GATE_JSON" "$ARTIFACT_DIR/baseline-candidate.json"
+  echo "bench-gpu-run: wrote candidate baseline to $ARTIFACT_DIR/baseline-candidate.json"
+  exit 0
 fi
 
 if [[ -n "$BASELINE" && -f "$BASELINE" ]]; then

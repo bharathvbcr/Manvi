@@ -384,7 +384,10 @@ test("bench-gpu-run.sh dry-run against mock local endpoints passes baseline gate
       assert.equal(proto.share_gpu, false);
       assert.equal(proto.schedule_mode, "rotate");
       assert.equal(capDoc.cells["mock-vllm-model|manvi"].mean, 1.0);
-      assert.ok(capDoc.cells["mock-vllm-model|aider"], "aider cell must be present");
+      assert.equal(capDoc.cells["mock-vllm-model|aider"], undefined, "white-box baseline-candidate.json must exclude black-box aider cell");
+      const capH2H = JSON.parse(readFileSync(path.join(capDir, "head-to-head.json"), "utf8"));
+      assert.ok(capH2H.cells["mock-vllm-model|aider"], "aider cell must be present in head-to-head.json");
+      assert.ok(capH2H.deltas["mock-vllm-model|aider"], "head-to-head.json must include paired manvi vs aider delta");
       const transcriptsRoot = path.join(capDir, "transcripts");
       assert.ok(readdirSync(transcriptsRoot).length >= 1, "scrubbed transcripts must be collected");
 
