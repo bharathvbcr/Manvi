@@ -1821,6 +1821,31 @@ with tempfile.TemporaryDirectory() as root:
           and "MISSING BASELINE DECODING TELEMETRY" in r_cli_miss.stdout,
           f"rc={r_cli_miss.returncode} out={r_cli_miss.stdout[-300:]}")
 
+    # Episode rows with explicit tool_call_telemetry: null (e.g. crashed manvi-cli
+    # subprocess) must propagate null to cell summary and fail closed even when
+    # tool_calls > 0.
+    s_null_tc = src("m__full__decnull", [0, 1], TASKS, passed=lambda t, r: True)
+    for row in s_null_tc["rows"]:
+        row["tool_calls"] = 3
+        row["tool_call_telemetry"] = None
+    write_tree(root, [s_null_tc])
+    null_tc_json = os.path.join(root, "dec-null.json")
+    r_null_tc = run_compare(
+        root, "--tag", "decnull", "--baseline", cur_json,
+        "--max-drop", "0.0",
+        "--max-malformed-rate-increase", "0.0",
+        "--fail-on-regression", "--no-coverage-audit",
+        "--json-out", null_tc_json,
+    )
+    null_tc_doc = json.load(open(null_tc_json)) if os.path.exists(null_tc_json) else {}
+    null_cell = null_tc_doc.get("cells", {}).get(f"{MODEL}|full", {})
+    check("explicit null tool_call_telemetry on episode rows propagates null and fails closed",
+          r_null_tc.returncode == 1
+          and null_cell.get("tool_call_telemetry") is None
+          and null_cell.get("malformed_rate_per_call") is None
+          and "unmeasurable_decoding_telemetry" in null_tc_doc.get("regression_gate", {}).get("failure_reasons", []),
+          f"rc={r_null_tc.returncode} cell={null_cell} gate={null_tc_doc.get('regression_gate')}")
+
 # ------------------------- max_starved_fraction & external null-telemetry timeouts
 print("regression gate max_starved_fraction and external null-telemetry timeouts")
 with tempfile.TemporaryDirectory(prefix="mh-pool-starved-gate-") as root:
