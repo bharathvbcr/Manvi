@@ -172,3 +172,77 @@ test("canonical golden fixture matches 6-line payload bytes, Ed25519 signatures,
   assert.ok(golden.manvi.manifest.assets.every((a) => !a.target.includes("windows")));
 });
 
+test("buildSignedManviManifest parses DevCouncil v1.json with sources, csr_graph_version, and resolution_reuse_epoch", () => {
+  const dir = makeTempDir();
+  try {
+    const tag = "v0.1.4";
+    for (const { suffix } of MANVI_TARGETS) {
+      writeFileSync(path.join(dir, `manvi-${tag}-${suffix}`), `manvi-binary-${suffix}`);
+    }
+    const { privateKey } = crypto.generateKeyPairSync("ed25519");
+    const pem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+
+    const schemaFile = path.join(dir, "schema-v1-with-sources.json");
+    writeFileSync(
+      schemaFile,
+      JSON.stringify({
+        schema_version: 1,
+        devmap_store: { current_schema_version: 37, min_reader_schema_version: 25 },
+        devmap_formats: {
+          extraction_schema_version: "102",
+          stack_lease_format: 2,
+          csr_graph_version: 2,
+          resolution_reuse_epoch: "33",
+        },
+        dc_store: { schema_version: 12, workbench_schema: 15 },
+        sources: {
+          "devmap_store.current_schema_version": {
+            file: "devmap-store/src/schema.rs",
+            constant: "CURRENT_SCHEMA_VERSION",
+            label: "devmap store",
+          },
+          "devmap_formats.csr_graph_version": {
+            file: "devmap-store/src/csr/graph.rs",
+            constant: "DC_GRAPH_VERSION",
+            label: "csr graph",
+          },
+        },
+      }),
+    );
+
+    const manifest = buildSignedManviManifest({
+      tag,
+      artifactsDir: dir,
+      signingKeyRaw: pem,
+      schemaFile,
+    });
+
+    assert.equal(manifest.devmap_store_schema, 37);
+    assert.equal(manifest.dc_store_schema, 12);
+    assert.equal(manifest.workbench_schema, 15);
+
+    const siblingSchemaV1 = path.resolve(
+      REPO_ROOT,
+      "..",
+      "DevCouncil",
+      "protocols",
+      "schema-versions",
+      "v1.json",
+    );
+    if (existsSync(siblingSchemaV1)) {
+      const siblingManifest = buildSignedManviManifest({
+        tag,
+        artifactsDir: dir,
+        signingKeyRaw: pem,
+        schemaFile: siblingSchemaV1,
+      });
+      assert.ok(Number.isSafeInteger(siblingManifest.devmap_store_schema) && siblingManifest.devmap_store_schema > 0);
+      assert.ok(Number.isSafeInteger(siblingManifest.dc_store_schema) && siblingManifest.dc_store_schema > 0);
+      assert.ok(Number.isSafeInteger(siblingManifest.workbench_schema) && siblingManifest.workbench_schema > 0);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
