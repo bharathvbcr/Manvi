@@ -22,6 +22,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/repomap"
+	"mvdan.cc/sh/v3/expand"
 	"mvdan.cc/sh/v3/syntax"
 )
 
@@ -246,10 +247,18 @@ type extractedShellAST struct {
 	parseErr error
 }
 
+// maxBraceExpandedTokensPerClause bounds the total number of tokens produced
+// by Bash brace expansion within a single shell CallExpr clause. Expansions
+// exceeding this cap stop immediately and fail closed as dynamic tokens.
+const maxBraceExpandedTokensPerClause = 64
+
 // extractShellCommands parses command in Bash-compatible mode and walks the
 // entire AST (subshells, brace groups, process/command substitutions,
 // pipelines, logical lists, conditionals, loops, function definitions,
 // assignments, and redirections) to collect every CallExpr invocation.
+// Unquoted Bash brace expressions are lazily expanded up to
+// maxBraceExpandedTokensPerClause tokens per clause; expansions that error or
+// exceed the cap fail closed as dynamic tokens.
 func extractShellCommands(command string) extractedShellAST {
 	parser := syntax.NewParser(syntax.Variant(syntax.LangBash))
 	file, err := parser.Parse(strings.NewReader(command), "")
@@ -262,10 +271,40 @@ func extractShellCommands(command string) extractedShellAST {
 		if !ok || len(call.Args) == 0 {
 			return true
 		}
-		tokens := make([]string, len(call.Args))
-		dynamic := make([]bool, len(call.Args))
-		for i, word := range call.Args {
-			tokens[i], dynamic[i] = wordToShellToken(word)
+		tokens := make([]string, 0, len(call.Args))
+		dynamic := make([]bool, 0, len(call.Args))
+		expandedTotal := 0
+		for _, word := range call.Args {
+			if !syntax.SplitBraces(word) {
+				tok, dyn := wordToShellToken(word)
+				tokens = append(tokens, tok)
+				dynamic = append(dynamic, dyn)
+				continue
+			}
+			var wordTokens []string
+			var wordDyn []bool
+			failClosed := false
+			for expanded, expErr := range expand.BracesSeq(nil, word) {
+				if expErr != nil {
+					failClosed = true
+					break
+				}
+				expandedTotal++
+				if expandedTotal > maxBraceExpandedTokensPerClause {
+					failClosed = true
+					break
+				}
+				tok, dyn := wordToShellToken(expanded)
+				wordTokens = append(wordTokens, tok)
+				wordDyn = append(wordDyn, dyn)
+			}
+			if failClosed || len(wordTokens) == 0 {
+				tokens = append(tokens, "")
+				dynamic = append(dynamic, true)
+				continue
+			}
+			tokens = append(tokens, wordTokens...)
+			dynamic = append(dynamic, wordDyn...)
 		}
 		out.commands = append(out.commands, extractedShellCommand{
 			tokens:  tokens,
