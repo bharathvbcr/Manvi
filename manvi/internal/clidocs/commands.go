@@ -89,7 +89,8 @@ var commands = []CommandSpec{
 		Name: "tui",
 		UsageLines: []string{
 			"  manvi                             Full-screen face: transcript, composer, approvals, dashboard",
-			"  manvi tui                         Full-screen face: transcript, composer, approvals, dashboard",
+			"  manvi tui [--prompt TEXT|-p TEXT] [--resume ID] [--permission-mode MODE|--mode MODE]",
+			"                                    Full-screen face with optional prompt, session resume, or mode",
 		},
 		DocRows: []CommandDocRow{
 			{
@@ -675,8 +676,11 @@ func HeadlessExitCodes() []ExitCodeSpec {
 // needs the repository prepared before running, driven directly from the
 // structured command registry.
 func PreparesRepository(args []string, isLeadingTUIFlag func(string) bool, helpRequested func([]string) bool) bool {
-	if len(args) == 0 || (isLeadingTUIFlag != nil && isLeadingTUIFlag(args[0])) {
+	if len(args) == 0 {
 		return true
+	}
+	if isLeadingTUIFlag != nil && isLeadingTUIFlag(args[0]) {
+		return helpRequested == nil || !helpRequested(args)
 	}
 	if len(args) > 1 && helpRequested != nil && helpRequested(args[1:]) {
 		return false

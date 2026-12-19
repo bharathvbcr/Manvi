@@ -349,47 +349,15 @@ func run(out, notes io.Writer, args []string) error {
 		return nil
 	}
 
-	// '<command> ... --help' is a help request for every command, wherever it
-	// comes before '--', as the usage text says. The commands below with a parser of their own print their own help;
-	// the rest took --help as an argument — 'check --help' judged a write to a
-	// file of that name and 'watch --help' started watching — so they are
-	// answered here, before any of them runs, from their lines in the usage text.
-	if len(args) > 1 && helpRequested(args[1:]) {
-		switch args[0] {
-		case "run", "reflect", "serve", "use", "global":
-		case "acp", "sandbox", "flags":
-			// Their parsers own the full help text, but those parsers run after
-			// configuration loading; help must not depend on it, so the same text
-			// is printed here, before any config or repository work.
-			switch args[0] {
-			case "acp":
-				_, err := fmt.Fprint(out, acpUsage)
-				return err
-			case "sandbox":
-				_, err := fmt.Fprint(out, sandboxUsage)
-				return err
-			default:
-				_, err := fmt.Fprint(out, "usage:\n"+clidocs.FormatCommandUsage("flags"))
-				return err
-			}
-		case "tools":
-			// Its stdout is parsed by hosts, so anything but --json is refused
-			// with nothing written (TestAdvB25ToolsRefusesLookAlikeAndFormVariants);
-			// the refusal names the usage.
-		default:
-			if lines := clidocs.FormatCommandUsage(args[0]); lines != "" {
-				_, err := fmt.Fprint(out, "usage:\n"+lines)
-				return err
-			}
-		}
-	}
-
 	// Alongside help, and for the same reason it is here rather than in the
 	// switch below: which build this is cannot depend on the configuration
 	// being loadable or the working tree being writable. A CI job asking a
 	// half-configured harness which binary it just ran must still get an
 	// answer.
 	if len(args) > 0 && (args[0] == "--version" || args[0] == "version") {
+		if handled, err := defaultHelp(out, args[0], args[1:]); handled || err != nil {
+			return err
+		}
 		v, err := parseVersionArgs(args[1:])
 		if err != nil {
 			return err
@@ -411,113 +379,21 @@ func run(out, notes io.Writer, args []string) error {
 	if len(args) > 0 && args[0] == localWorkerCommand {
 		return runLocalWorker(context.Background(), os.Stdin, out) // CLI entry point originates the root context
 	}
-	// A setting that no longer applies must not look like a setting that did.
-	// This harness was called devharness until it was named manvi, and every
-	// variable it reads was renamed with it; an environment still exporting the
-	// old names would otherwise be silently ignored — including the safety
-	// flags, which is the one class of setting whose silent loss is worst.
-	if stale := flags.StaleEnv(os.Environ()); len(stale) > 0 {
-		var b strings.Builder
-		b.WriteString("these environment variables use the old prefix and are no longer read:\n")
-		for _, v := range stale {
-			fmt.Fprintf(&b, "  %s\t→ %s\n", v.Old, v.New)
-		}
-		b.WriteString("rename them, or unset them to accept the defaults")
-		return errors.New(b.String())
-	}
 
-	// The same failure with the current prefix. A key removed from the
-	// catalogue stops being read by LoadEnv, which iterates the flags that are
-	// defined — so MANVI_LLM_PROVIDER_LOCAL_ENABLED would go from doing nothing
-	// silently to doing nothing silently, and the operator who set it would
-	// have no way to learn that the setting is gone or what replaced it.
-	if retired := flags.RetiredEnv(os.Environ()); len(retired) > 0 {
-		var b strings.Builder
-		b.WriteString("these environment variables set settings this harness no longer has:\n")
-		for _, r := range retired {
-			fmt.Fprintf(&b, "  %s\t— %s\n", r.Env, r.Why)
-		}
-		b.WriteString("unset them")
-		return errors.New(b.String())
-	}
-
-	reg, err := newRegistry(configPath())
-	if err != nil {
-		return err
-	}
-
-	if err := validateYoloPermissionModeConflict(yolo, args); err != nil {
-		return err
-	}
-
-	// On human authority, because a command line is a human at a keyboard —
-	// and because the posture is human-only precisely so that nothing the
-	// model emits can take this path. The registry records the origin as an
-	// override, which is what doctor, `manvi flags`, and the WEAKENED list
-	// then report.
-	if yolo {
-		if err := reg.Set(flags.Human, flags.HarnessPosture, flags.PostureYolo); err != nil {
-			return err
-		}
-	}
-
-	// Boot is over: the config file, the environment, and --yolo have all had
-	// their say. Sealing freezes the startup flags, which is what the Startup
-	// mutability has always claimed and what nothing enforced — Seal had no
-	// production caller at all, so 'fixed once Boot completes' was true only of
-	// flags nobody could move anyway. Two of the four are safety flags
-	// (policy.hard_rules.enabled, log.model_visible_assert), and both become
-	// reachable the moment 'flags set' exists. Sealing here is what keeps
-	// "hard rules cannot be switched off mid-run" a fact rather than a comment.
-	reg.Seal()
-
-	// Before the command runs, for every command that keeps state, because
-	// both failures this prevents are silent ones. Without the state directory
-	// the store cannot be opened, so lease checks refuse for a reason that has
-	// nothing to do with the lease; without the ignore rules the index, the
-	// grant ledger, and the code graph go into the next commit.
-	//
-	// It reports rather than returns: scaffolding is not a gate, and a harness
-	// that refused to run 'manvi doctor' because it could not write .gitignore
-	// would be failing at the diagnosis the operator asked for.
-	//
-	// The same holds for a refused state directory, and only for doctor: every
-	// other command that keeps state is refused by name here, while doctor skips
-	// the scaffolding that would write through the link, goes on to diagnose, and
-	// reports the refusal as a finding (see doctorWithState).
-	var stateRefusal error
-	if len(args) > 0 && args[0] == "doctor" {
-		// Doctor is strictly read-only: never scaffold .devcouncil or mutate
-		// .gitignore. Still check the state directory so a committed symlink
-		// is reported as a finding without probing through it.
-		stateRefusal = verifyStateDir()
-	} else if preparesRepository(args) {
-		// Before scaffolding, which creates directories and writes files through
-		// whatever the state path names: a repository that commits it as a link
-		// out of the tree is refused here, by name, not discovered afterwards.
-		if err := verifyStateDir(); err != nil {
-			return err
-		}
-		report, err := scaffold(reg)
-		if err != nil {
-			return err
-		}
-		for _, line := range report.Lines() {
-			_, _ = fmt.Fprintf(notes, "manvi: %s\n", line)
-		}
+	env := &dispatchEnv{
+		ctx:      context.Background(), // CLI entry point originates the root context
+		out:      out,
+		notes:    notes,
+		yolo:     yolo,
+		fullArgs: args,
+		lazyBoot: true,
 	}
 
 	if len(args) == 0 || isLeadingTUIFlag(args[0]) {
-		return runTUI(reg, args)
+		return runTUIWithEnv(env, args)
 	}
 
-	return dispatchCommand(&dispatchEnv{
-		ctx:          context.Background(), // CLI entry point originates the root context
-		out:          out,
-		notes:        notes,
-		reg:          reg,
-		stateRefusal: stateRefusal,
-	}, args)
+	return dispatchCommand(env, args)
 }
 
 // --- configuration ---

@@ -35,10 +35,26 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/ui/tui"
 )
 
+const tuiUsage = `manvi tui — launch the full-screen interactive terminal UI
+
+Usage:
+  manvi [OPTIONS] [PROMPT...]
+  manvi tui [OPTIONS] [PROMPT...]
+
+Options:
+  --prompt TEXT                 Initial prompt to submit once the TUI opens
+  -p TEXT                       Short alias for --prompt
+  --resume ID                   Resume a saved session by id or unique prefix
+  --permission-mode MODE        Permission mode (plan, ask, auto, full-access)
+  --mode MODE                   Alias for --permission-mode
+  -h, --help                    Show this help
+`
+
 type tuiOptions struct {
 	prompt         string
 	resume         string
 	permissionMode string
+	showHelp       bool
 }
 
 func parseTUIArgs(args []string) (tuiOptions, error) {
@@ -53,6 +69,9 @@ func parseTUIArgs(args []string) (tuiOptions, error) {
 	permMode := fs.String("permission-mode", "", "permission mode hint (plan, ask, auto, full-access)")
 	mode := fs.String("mode", "", "alias for --permission-mode")
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return tuiOptions{showHelp: true}, nil
+		}
 		return tuiOptions{}, fmt.Errorf("manvi tui: %w", err)
 	}
 	p := strings.TrimSpace(*prompt)
@@ -73,12 +92,41 @@ func parseTUIArgs(args []string) (tuiOptions, error) {
 	}, nil
 }
 
+// runTUIWithEnv parses TUI arguments and answers help before loading config or
+// scaffolding the repository.
+func runTUIWithEnv(env *dispatchEnv, args []string) error {
+	opts, err := parseTUIArgs(args)
+	if err != nil {
+		return err
+	}
+	if opts.showHelp {
+		_, err := fmt.Fprint(env.out, tuiUsage)
+		return err
+	}
+	reg, err := env.LoadRegistry()
+	if err != nil {
+		return err
+	}
+	if err := env.PrepareRepo(); err != nil {
+		return err
+	}
+	return runTUIOpts(reg, opts)
+}
+
 // runTUI starts the full-screen face.
 func runTUI(reg *flags.Registry, args []string) error {
 	opts, err := parseTUIArgs(args)
 	if err != nil {
 		return err
 	}
+	if opts.showHelp {
+		_, err := fmt.Fprint(os.Stdout, tuiUsage)
+		return err
+	}
+	return runTUIOpts(reg, opts)
+}
+
+func runTUIOpts(reg *flags.Registry, opts tuiOptions) error {
 	if err := applyPermissionMode(reg, opts.permissionMode); err != nil {
 		return fmt.Errorf("manvi tui: %w", err)
 	}

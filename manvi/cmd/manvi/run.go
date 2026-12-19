@@ -152,11 +152,33 @@ func runContext(timeout time.Duration) (context.Context, context.CancelFunc) {
 	}
 }
 
+func runHeadlessWithEnv(env *dispatchEnv, args []string) error {
+	opts, err := parseRunArgs(nil, args, os.Stdin)
+	if err != nil {
+		return err
+	}
+	reg, err := env.LoadRegistry()
+	if err != nil {
+		return err
+	}
+	if err := env.PrepareRepo(); err != nil {
+		return err
+	}
+	if opts.maxSteps == 0 {
+		opts.maxSteps = maxSteps(reg)
+	}
+	return runHeadlessOpts(env.out, env.notes, reg, opts)
+}
+
 func runHeadless(out, notes io.Writer, reg *flags.Registry, args []string) (err error) {
 	opts, err := parseRunArgs(reg, args, os.Stdin)
 	if err != nil {
 		return err
 	}
+	return runHeadlessOpts(out, notes, reg, opts)
+}
+
+func runHeadlessOpts(out, notes io.Writer, reg *flags.Registry, opts runOptions) (err error) {
 
 	// Before anything is built or spawned: the descriptor must already be
 	// close-on-exec when the first child starts. See claimApproveFD.
@@ -761,7 +783,7 @@ func textOf(msg llm.Message) string {
 // --max-steps overrides it for one invocation, so the resolved value has to be
 // in hand before the arguments are read.
 func parseRunArgs(reg *flags.Registry, args []string, stdin *os.File) (runOptions, error) {
-	opts := runOptions{maxSteps: maxSteps(reg), timeout: 30 * time.Minute}
+	opts := runOptions{timeout: 30 * time.Minute}
 
 	var positional []string
 	var imagePaths []string
@@ -878,6 +900,9 @@ func parseRunArgs(reg *flags.Registry, args []string, stdin *os.File) (runOption
 		return runOptions{}, err
 	}
 	opts.images = images
+	if opts.maxSteps == 0 && reg != nil {
+		opts.maxSteps = maxSteps(reg)
+	}
 	return opts, nil
 }
 

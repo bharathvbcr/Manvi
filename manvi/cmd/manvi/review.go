@@ -184,7 +184,15 @@ func reviewCommand(ctx context.Context, out, notes io.Writer, reg *flags.Registr
 	return reviewCommandWithModule(ctx, out, notes, reg, args, nil)
 }
 
+func reviewCommandWithEnv(env *dispatchEnv, args []string) error {
+	return reviewCommandWithLoader(env.ctx, env.out, env.notes, env.LoadRegistry, args, nil)
+}
+
 func reviewCommandWithModule(ctx context.Context, out, notes io.Writer, reg *flags.Registry, args []string, mod *serve.PRReviewModule) error {
+	return reviewCommandWithLoader(ctx, out, notes, func() (*flags.Registry, error) { return reg, nil }, args, mod)
+}
+
+func reviewCommandWithLoader(ctx context.Context, out, notes io.Writer, loadReg func() (*flags.Registry, error), args []string, mod *serve.PRReviewModule) error {
 	fs := flag.NewFlagSet("review", flag.ContinueOnError)
 	fs.SetOutput(notes)
 
@@ -326,6 +334,10 @@ func reviewCommandWithModule(ctx context.Context, out, notes io.Writer, reg *fla
 	}
 
 	if mod == nil {
+		reg, regErr := loadReg()
+		if regErr != nil {
+			return regErr
+		}
 		allowExec := affectedTests || len(requiredChecks) > 0
 		built, cleanup, buildErr := buildCLIReviewModule(reg, storeDB, allowExec)
 		if buildErr != nil {
