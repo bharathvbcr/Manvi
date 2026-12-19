@@ -7,6 +7,7 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
+	_ "github.com/bharathvbcr/Manvi/manvi/internal/scriptenv" // the scripts' MANVI_* variables; see the package doc
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )

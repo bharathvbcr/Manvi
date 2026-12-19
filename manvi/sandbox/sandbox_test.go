@@ -454,10 +454,13 @@ func TestBwrapArgvExistingVsNonexistentAndFailClosed(t *testing.T) {
 		denyNet     bool
 		proxyPort   int
 		wantSeccomp bool
+		// viaFile: the filter crosses pasta as a file a /bin/sh shim opens on
+		// fd 3, because pasta closes inherited descriptors.
+		viaFile bool
 	}{
 		{name: "DenyNetwork", denyNet: true, wantSeccomp: true},
 		{name: "EgressDenyAll", egress: EgressDenyAll, wantSeccomp: true},
-		{name: "EgressAllowlist", egress: EgressAllowlist, proxyPort: 18080, wantSeccomp: true},
+		{name: "EgressAllowlist", egress: EgressAllowlist, proxyPort: 18080, wantSeccomp: true, viaFile: true},
 		{name: "EgressOpen", egress: EgressOpen, denyNet: false, wantSeccomp: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -477,12 +480,26 @@ func TestBwrapArgvExistingVsNonexistentAndFailClosed(t *testing.T) {
 				if !strings.Contains(cmdStr, "--seccomp 3") {
 					t.Errorf("%s: missing --seccomp 3 in:\n%s", tc.name, cmdStr)
 				}
-				if len(wc.ExtraFiles) != 1 || wc.ExtraFiles[0] == nil {
-					t.Fatalf("%s: expected 1 seccomp ExtraFile, got %v", tc.name, wc.ExtraFiles)
-				}
-				gotBPF, rErr := io.ReadAll(wc.ExtraFiles[0])
-				if rErr != nil {
-					t.Fatalf("%s: reading seccomp pipe: %v", tc.name, rErr)
+				var gotBPF []byte
+				if tc.viaFile {
+					if len(wc.ExtraFiles) != 0 {
+						t.Fatalf("%s: pasta drops inherited descriptors, so no ExtraFile may carry the filter; got %v", tc.name, wc.ExtraFiles)
+					}
+					filterPath := seccompShimFilterPath(t, wc.Argv)
+					var rErr error
+					gotBPF, rErr = os.ReadFile(filterPath) // #nosec G304 -- the path WrapWithBwrapExec just created
+					if rErr != nil {
+						t.Fatalf("%s: reading seccomp filter file: %v", tc.name, rErr)
+					}
+				} else {
+					if len(wc.ExtraFiles) != 1 || wc.ExtraFiles[0] == nil {
+						t.Fatalf("%s: expected 1 seccomp ExtraFile, got %v", tc.name, wc.ExtraFiles)
+					}
+					var rErr error
+					gotBPF, rErr = io.ReadAll(wc.ExtraFiles[0])
+					if rErr != nil {
+						t.Fatalf("%s: reading seccomp pipe: %v", tc.name, rErr)
+					}
 				}
 				wantBPF, bErr := BuildDenyUnixSocketBPF(runtime.GOARCH)
 				if bErr != nil {
@@ -2351,7 +2368,9 @@ func TestBwrapAllowlistUsesPastaTransportWithSeccompAndNoSocketMount(t *testing.
 		"-u none",
 		"-U none",
 		"-T 18080",
-		"-- " + BwrapPath,
+		"-- " + seccompReopenShell + " -c",
+		seccompReopenArgv0 + " ",
+		" " + BwrapPath + " ",
 		"--seccomp 3",
 		"-- sh -c echo ok",
 	} {
@@ -2362,8 +2381,11 @@ func TestBwrapAllowlistUsesPastaTransportWithSeccompAndNoSocketMount(t *testing.
 	if strings.Contains(cmdStr, "python3") || strings.Contains(cmdStr, "manvi-px-") {
 		t.Fatalf("WrapWithBwrapExec(allowlist) must not reference python3 or proxy socket:\n%s", cmdStr)
 	}
-	if len(wc.ExtraFiles) != 1 || wc.ExtraFiles[0] == nil {
-		t.Fatalf("WrapWithBwrapExec(allowlist) expected 1 seccomp ExtraFile, got %v", wc.ExtraFiles)
+	if len(wc.ExtraFiles) != 0 {
+		t.Fatalf("WrapWithBwrapExec(allowlist) must not hand the filter over as an ExtraFile pasta would close, got %v", wc.ExtraFiles)
+	}
+	if _, err := os.Stat(seccompShimFilterPath(t, wc.Argv)); err != nil {
+		t.Fatalf("WrapWithBwrapExec(allowlist) seccomp filter file: %v", err)
 	}
 
 	// Empty EgressMode with positive ProxyPort implies EgressAllowlist.
@@ -2683,9 +2705,47 @@ func TestEgressProxyHTTPAndConnectEnforcement(t *testing.T) {
 	}
 }
 
+// waitForAdmitted waits until exactly n client connections hold the proxy's
+// concurrency semaphore. The accept loop admits a connection asynchronously, so
+// a test that sleeps a fixed time and then assumes the admission happened is a
+// test of the scheduler: on a loaded host the sleep ran out first.
+func waitForAdmitted(t *testing.T, p *EgressProxy, n int) {
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for len(p.sem) != n {
+		if time.Now().After(deadline) {
+			t.Fatalf("the proxy admitted %d connection(s), want %d", len(p.sem), n)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 func TestEgressProxyGuardrailsAndCleanShutdown(t *testing.T) {
-	// 1. Oversized request header (> 64 KiB) returns 431.
+	// The head timeout is long on this proxy because nothing here is about it:
+	// at 200 ms a loaded host could time out the oversized head before it was
+	// written, or release the two held connections below before the third
+	// arrived, and either way the status checked was the scheduler's.
 	proxy, err := startEgressProxyWithOptions(t.Context(), EgressPolicy{
+		Mode: EgressDenyAll,
+	}, egressProxyOptions{
+		headTimeout:        time.Minute,
+		maxConcurrentConns: 2,
+	})
+	if err != nil {
+		t.Fatalf("startEgressProxyWithOptions: %v", err)
+	}
+
+	// 1. Oversized request header (> 64 KiB) returns 431.
+
+	oversized := "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nX-Pad: " + strings.Repeat("A", maxRequestHeadBytes+1024) + "\r\n\r\n"
+	if status := rawProxyRequestStatus(t, proxy.Addr(), oversized); status != http.StatusRequestHeaderFieldsTooLarge {
+		t.Errorf("oversized header status = %d, want 431", status)
+	}
+
+	// 2. Stalled header read returns 408 Request Timeout. A proxy of its own,
+	// whose short head timeout is what is under test; a slow host only makes
+	// the wait longer, never the answer different.
+	stallProxy, err := startEgressProxyWithOptions(t.Context(), EgressPolicy{
 		Mode: EgressDenyAll,
 	}, egressProxyOptions{
 		headTimeout:        200 * time.Millisecond,
@@ -2694,14 +2754,8 @@ func TestEgressProxyGuardrailsAndCleanShutdown(t *testing.T) {
 	if err != nil {
 		t.Fatalf("startEgressProxyWithOptions: %v", err)
 	}
-
-	oversized := "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nX-Pad: " + strings.Repeat("A", maxRequestHeadBytes+1024) + "\r\n\r\n"
-	if status := rawProxyRequestStatus(t, proxy.Addr(), oversized); status != http.StatusRequestHeaderFieldsTooLarge {
-		t.Errorf("oversized header status = %d, want 431", status)
-	}
-
-	// 2. Stalled header read returns 408 Request Timeout.
-	stalledConn, err := net.DialTimeout("tcp", proxy.Addr(), 2*time.Second)
+	defer func() { _ = stallProxy.Close() }()
+	stalledConn, err := net.DialTimeout("tcp", stallProxy.Addr(), 2*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2716,19 +2770,22 @@ func TestEgressProxyGuardrailsAndCleanShutdown(t *testing.T) {
 		t.Errorf("stalled header status = %d, want 408", resp.StatusCode)
 	}
 
-	// 3. Concurrency cap rejects connections beyond maxConcurrentConns.
+	// 3. Concurrency cap rejects connections beyond maxConcurrentConns. The
+	// oversized request's connection is released first, and each held one is
+	// admitted before the next dial, so the third is the one over the cap.
+	waitForAdmitted(t, proxy, 0)
 	hold1, err := net.DialTimeout("tcp", proxy.Addr(), 2*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = hold1.Close() }()
+	waitForAdmitted(t, proxy, 1)
 	hold2, err := net.DialTimeout("tcp", proxy.Addr(), 2*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = hold2.Close() }()
-	// Give the accept loop a moment to admit hold1 and hold2 into the semaphore.
-	time.Sleep(30 * time.Millisecond)
+	waitForAdmitted(t, proxy, 2)
 	if status := rawProxyRequestStatus(t, proxy.Addr(), "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n"); status != http.StatusServiceUnavailable {
 		t.Errorf("over-cap connection status = %d, want 503", status)
 	}
@@ -2986,4 +3043,17 @@ func rawProxyRequestStatus(t *testing.T, addr, rawReq string) int {
 	}
 	_ = resp.Body.Close()
 	return resp.StatusCode
+}
+
+// seccompShimFilterPath returns the filter file the /bin/sh shim opens on fd 3,
+// failing the test when argv does not carry the shim.
+func seccompShimFilterPath(t *testing.T, argv []string) string {
+	t.Helper()
+	for i := 0; i+4 < len(argv); i++ {
+		if argv[i] == seccompReopenShell && argv[i+1] == "-c" && argv[i+2] == seccompReopenScript && argv[i+3] == seccompReopenArgv0 {
+			return argv[i+4]
+		}
+	}
+	t.Fatalf("argv carries no seccomp shim: %q", argv)
+	return ""
 }

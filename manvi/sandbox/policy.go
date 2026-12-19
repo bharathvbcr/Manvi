@@ -779,9 +779,12 @@ func WrapWithBwrap(spec WorkspaceSpec, argv []string, lookup func() (string, err
 
 // WrapWithBwrapExec builds bubblewrap arguments, prepends the fixed
 // /usr/bin/bwrap invocation (wrapped in /usr/bin/pasta for EgressAllowlist),
-// and attaches a seccomp-bpf filter pipe on fd 3 (--seccomp 3) whenever
+// and hands bwrap a seccomp-bpf filter on fd 3 (--seccomp 3) whenever
 // restricted egress (EgressDenyAll or EgressAllowlist) is active so AF_UNIX
-// socket creation and host Unix socket connections are blocked.
+// socket creation and host Unix socket connections are blocked. Under
+// EgressDenyAll the filter is a pipe in ExtraFiles; under EgressAllowlist it
+// is a private file that a /bin/sh shim inside pasta opens on fd 3, because
+// pasta does not pass inherited descriptors on. Close removes it.
 func WrapWithBwrapExec(spec WorkspaceSpec, argv []string, lookup func() (string, error)) (*WrappedCommand, error) {
 	if ProviderHasNativeSandbox(spec.Provider) {
 		return nil, fmt.Errorf("%w: provider %q manages its own sandbox", ErrNestedSandbox, spec.Provider)
@@ -814,22 +817,34 @@ func WrapWithBwrapExec(spec WorkspaceSpec, argv []string, lookup func() (string,
 		prefix = append(prefix, pastaArgs...)
 		prefix = append(prefix, "--")
 	}
+	wc := &WrappedCommand{}
 	seccompFD := -1
-	var extraFiles []*os.File
 	if bwrapDeniesNetwork(spec) {
-		seccompFile, sErr := newDenyUnixSocketSeccompPipe(runtime.GOARCH)
-		if sErr != nil {
-			return nil, sErr
-		}
 		seccompFD = bwrapSeccompChildFD
-		extraFiles = []*os.File{seccompFile}
+		if egressMode == EgressAllowlist {
+			// pasta closes every descriptor above stderr before it starts its
+			// command (passt releases from 2025 on; the 2024 Ubuntu package
+			// does not), so a pipe handed over on fd 3 never reaches bwrap and
+			// bwrap refuses with "Can't read seccomp data". The filter goes to
+			// a file only this process created, and a fixed /bin/sh inside
+			// pasta's namespace opens it on fd 3 and execs bwrap.
+			filterPath, removeFilter, fErr := writeDenyUnixSocketSeccompFile(runtime.GOARCH, spec)
+			if fErr != nil {
+				return nil, fErr
+			}
+			wc.cleanup = removeFilter
+			prefix = append(prefix, seccompReopenShell, "-c", seccompReopenScript, seccompReopenArgv0, filterPath)
+		} else {
+			seccompFile, sErr := newDenyUnixSocketSeccompPipe(runtime.GOARCH)
+			if sErr != nil {
+				return nil, sErr
+			}
+			wc.ExtraFiles = []*os.File{seccompFile}
+		}
 	}
 	bwrapArgs, err := buildBwrapArgs(spec, seccompFD)
 	if err != nil {
-		for _, f := range extraFiles {
-			_ = f.Close()
-		}
-		return nil, err
+		return nil, errors.Join(err, wc.Close())
 	}
 	out := make([]string, 0, len(prefix)+1+len(bwrapArgs)+1+len(argv))
 	out = append(out, prefix...)
@@ -837,10 +852,8 @@ func WrapWithBwrapExec(spec WorkspaceSpec, argv []string, lookup func() (string,
 	out = append(out, bwrapArgs...)
 	out = append(out, "--")
 	out = append(out, argv...)
-	return &WrappedCommand{
-		Argv:       out,
-		ExtraFiles: extraFiles,
-	}, nil
+	wc.Argv = out
+	return wc, nil
 }
 
 // BuildSeatbeltProfile renders a macOS SBPL profile that:

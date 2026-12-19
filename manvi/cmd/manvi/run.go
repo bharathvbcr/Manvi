@@ -168,6 +168,12 @@ func runHeadless(out, notes io.Writer, reg *flags.Registry, args []string) (err 
 	// and a corrupt session is reported while the operator can still choose a
 	// different one — rather than after a provider handshake and a lease.
 	store := session.NewStore(sessionsDir())
+	// Closed after the deferred save below, which runs first.
+	defer func() {
+		if cerr := store.Close(); cerr != nil {
+			_, _ = fmt.Fprintf(notes, "manvi: closing the session store: %v\n", cerr)
+		}
+	}()
 	sessionID, log, err := openSession(notes, store, opts)
 	if err != nil {
 		return err

@@ -158,9 +158,20 @@ func TestZadvW24AFileWhereADirectoryComponentWouldBeIsRefusedCleanly(t *testing.
 }
 
 // One Create reads the directories on its path: bound the cost with 10k siblings.
+//
+// The bound is relative, so a contended host moves both sides of it: the extra
+// a Create pays for 10k siblings (its time in the big store minus its time in
+// an empty one on the same file system) must stay within a few listings of the
+// big directory, timed in the same rounds. A Create that read the directory a
+// few times passes; one that touched each entry (a stat or an open per
+// sibling) costs on the order of a hundred listings and fails. Each side is
+// the fastest of its rounds, which is the run least disturbed by other load.
+// A fixed wall-clock bound (250ms) measured the host instead: 12ms alone, and
+// over 390ms beside three verify legs.
 func TestZadvW24CreateCostInATenThousandEntryStore(t *testing.T) {
 	anchor, _ := aliasTree(t)
 	s := mustStoreUnder(t, anchor, "store")
+	empty := mustStoreUnder(t, anchor, "empty")
 	dir := filepath.Join(anchor, "store")
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		t.Fatal(err)
@@ -172,16 +183,51 @@ func TestZadvW24CreateCostInATenThousandEntryStore(t *testing.T) {
 		}
 		_ = f.Close()
 	}
-	start := time.Now()
-	for i := 0; i < 10; i++ {
-		if _, err := s.Create(fmt.Sprintf("new%d", i), "c", Metadata{}); err != nil {
+	listing := func() {
+		d, err := os.Open(dir) // #nosec G304 -- this test's own t.TempDir
+		if err != nil {
 			t.Fatal(err)
 		}
+		if _, err := d.Readdirnames(-1); err != nil {
+			t.Fatal(err)
+		}
+		_ = d.Close()
 	}
-	per := time.Since(start) / 10
-	t.Logf("Create in a 10k-entry store: %v each", per)
-	if per > 250*time.Millisecond {
-		t.Errorf("Create costs %v in a 10k-entry store", per)
+	timed := func(f func()) time.Duration {
+		start := time.Now()
+		f()
+		return time.Since(start)
+	}
+	const rounds = 10
+	minOf := func(cur, d time.Duration) time.Duration {
+		if cur == 0 || d < cur {
+			return d
+		}
+		return cur
+	}
+	var bigCreate, emptyCreate, list time.Duration
+	for i := 0; i < rounds; i++ {
+		name := fmt.Sprintf("new%d", i)
+		emptyCreate = minOf(emptyCreate, timed(func() {
+			if _, err := empty.Create(name, "c", Metadata{}); err != nil {
+				t.Fatal(err)
+			}
+		}))
+		bigCreate = minOf(bigCreate, timed(func() {
+			if _, err := s.Create(name, "c", Metadata{}); err != nil {
+				t.Fatal(err)
+			}
+		}))
+		list = minOf(list, timed(listing))
+	}
+	extra := bigCreate - emptyCreate
+	const listingsAllowed = 8
+	const slack = 2 * time.Millisecond // timer and scheduler noise on a sub-millisecond difference
+	t.Logf("fastest of %d: Create %v in a 10k-entry store, %v in an empty one (extra %v); listing the 10k directory %v",
+		rounds, bigCreate, emptyCreate, extra, list)
+	if extra > listingsAllowed*list+slack {
+		t.Errorf("10k siblings add %v to a Create, more than %d listings of the directory (%v each) plus %v: Create does per-entry work",
+			extra, listingsAllowed, list, slack)
 	}
 	if _, err := s.Create("A00007", "c", Metadata{}); !errors.Is(err, treefile.ErrAliased) {
 		t.Errorf("an alias in a big store was not found: %v", err)

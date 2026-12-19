@@ -448,6 +448,41 @@ test("the job that runs the bench leg installs ruff at the pinned version", () =
   assert.match(VERSIONS.RUFF_VERSION, /^\d+\.\d+\.\d+$/);
 });
 
+test("every job that runs the checks leg starts the pinned local model server before verify.sh", () => {
+  // verify.sh's local provider gate makes its one real tool-calling round trip
+  // only when a local server answers; with none it reports NOT COVERED, and that
+  // gap is no longer excused (it is not in verify-expected-gaps.json). So the
+  // server must be up before verify.sh in every job whose matrix runs checks,
+  // and it is pinned, by version and digest, like every other tool CI installs.
+  const jobs = WORKFLOW.slice(WORKFLOW.indexOf("\njobs:\n")).split(/^  (?=[a-z-]+:\n)/m).filter((j) => /^[a-z-]+:\n/.test(j));
+  const checksJobs = jobs.filter((j) => /leg: checks|leg: \[[^\]]*\bchecks\b/.test(j));
+  assert.deepEqual(checksJobs.map((j) => j.split(":")[0]).sort(), ["deep", "gate"]);
+  for (const job of checksJobs) {
+    const start = job.indexOf('bash scripts/local-model-server.sh start "$HOME/.cache/manvi-local-model"');
+    const verify = job.search(/run: \.\/verify\.sh --leg/);
+    assert.ok(start > 0, `${job.split(":")[0]} must start the local model server`);
+    assert.ok(verify > start, `${job.split(":")[0]} must start the server before verify.sh`);
+    assert.match(job.slice(job.lastIndexOf("- name:", start), start), /if: matrix\.leg == 'checks'/);
+    // The repository config names a model this server does not serve; the
+    // job has to name the one it does, or the gate refuses to probe.
+    assert.match(job.slice(start, verify), /echo "MANVI_LLM_LOCAL_MODEL=\$LOCAL_PROBE_MODEL_ALIAS" >> "\$GITHUB_ENV"/);
+  }
+  const gaps = JSON.parse(readFileSync(path.join(HERE, "verify-expected-gaps.json"), "utf8")).gaps;
+  assert.ok(!gaps.some((g) => g.text.startsWith("local — ")), "the local provider gate must not be an expected gap");
+  const LOCAL = Object.fromEntries(
+    readFileSync(path.join(HERE, "local-model.env"), "utf8")
+      .split("\n")
+      .filter((l) => /^[A-Z][A-Z0-9_]*=/.test(l))
+      .map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)]),
+  );
+  assert.match(LOCAL.LLAMA_CPP_VERSION, /^b\d+$/);
+  for (const k of ["LLAMA_CPP_SHA256_UBUNTU_X64", "LLAMA_CPP_SHA256_MACOS_ARM64", "LOCAL_PROBE_MODEL_SHA256"]) {
+    assert.match(LOCAL[k] ?? "", /^[0-9a-f]{64}$/, k);
+  }
+  assert.match(LOCAL.LOCAL_PROBE_MODEL_REVISION ?? "", /^[0-9a-f]{40}$/, "the model is pinned to a commit, not a branch");
+  assert.match(LOCAL.LOCAL_PROBE_MODEL_ALIAS ?? "", /^[a-z0-9.-]+$/);
+});
+
 test("the pinned values are real versions, and node and rust match verify.yml and release.yml", () => {
   assert.match(VERSIONS.GOLANGCI_LINT_VERSION, /^v\d+\.\d+\.\d+$/);
   assert.match(VERSIONS.GOVULNCHECK_VERSION, /^v\d+\.\d+\.\d+$/);

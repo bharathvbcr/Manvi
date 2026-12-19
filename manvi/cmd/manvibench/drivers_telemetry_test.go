@@ -81,9 +81,7 @@ func TestVersionProbeStillStripsAllProviderKeys(t *testing.T) {
 	envLog := filepath.Join(tmp, "probe_env.txt")
 	fakeBin := filepath.Join(tmp, "fake-cli")
 	script := "#!/bin/sh\nenv > \"" + envLog + "\"\necho 'fake-cli 1.2.3'\n"
-	if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
-		t.Fatalf("write fake binary: %v", err)
-	}
+	fakeBin = writeShFake(t, fakeBin, script)
 
 	probe := probeBinary(context.Background(), fakeBin, "fake-cli")
 	if !probe.Available || probe.Version != "fake-cli 1.2.3" {
@@ -169,9 +167,7 @@ printf '%s\n' "$@" > "` + argsCapture + `"
 env | sort > "` + envCapture + `"
 cat "` + ndjsonFile + `"
 `
-	if err := os.WriteFile(fakeManvi, []byte(script), 0o755); err != nil {
-		t.Fatalf("write fake manvi: %v", err)
-	}
+	fakeManvi = writeShFake(t, fakeManvi, script)
 
 	seed := 7
 	temp := 0.25
@@ -273,9 +269,7 @@ func TestGenericCLIDriverWithholdsProviderCredentials(t *testing.T) {
 	envCapture := filepath.Join(tmp, "captured_env.txt")
 	fake := filepath.Join(tmp, "fake-aider")
 	script := "#!/bin/sh\nenv > \"" + envCapture + "\"\necho done\n"
-	if err := os.WriteFile(fake, []byte(script), 0o755); err != nil {
-		t.Fatalf("write fake aider: %v", err)
-	}
+	fake = writeShFake(t, fake, script)
 	for _, provider := range []string{"anthropic", "openai", ""} {
 		drv := &GenericCLIDriver{DriverName: "aider", Binary: fake}
 		if _, err := drv.RunEpisode(context.Background(), EpisodeRequest{
@@ -986,9 +980,7 @@ func TestManviCLIDriverWithholdsCredentialsByDefault(t *testing.T) {
 	envCapture := filepath.Join(tmp, "captured_env.txt")
 	fakeManvi := filepath.Join(tmp, "fake-manvi")
 	script := "#!/bin/sh\nenv > \"" + envCapture + "\"\necho done\n"
-	if err := os.WriteFile(fakeManvi, []byte(script), 0o755); err != nil {
-		t.Fatalf("write fake manvi: %v", err)
-	}
+	fakeManvi = writeShFake(t, fakeManvi, script)
 	drv := &ManviCLIDriver{Binary: fakeManvi}
 	if _, err := drv.RunEpisode(context.Background(), EpisodeRequest{
 		Task:       Task{Meta: TaskMeta{Name: "smoke"}, Instruction: "Fix the bug."},
