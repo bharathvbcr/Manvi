@@ -417,6 +417,13 @@ func repeatKey(name string, args []byte) string {
 	return name + ":" + string(args)
 }
 
+func (r *repeatTracker) count(name string, args []byte) int {
+	if r == nil {
+		return 0
+	}
+	return r.counts[repeatKey(name, args)]
+}
+
 func (r *repeatTracker) seen(name string, args []byte) int {
 	if r == nil {
 		return 1
