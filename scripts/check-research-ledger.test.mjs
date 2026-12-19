@@ -245,4 +245,74 @@ describe("Manvi check-research-ledger", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("fails when an unregistered //go:build research_* tag is added to Go", () => {
+    const dir = makeFixture([]);
+    try {
+      mkdirSync(path.join(dir, "manvi", "agents"), { recursive: true });
+      writeFileSync(
+        path.join(dir, "manvi", "agents", "exp.go"),
+        "//go:build research_speculative_plan\n\npackage agents\n",
+      );
+      const res = checkResearchLedger(dir);
+      const joined = res.errors.join("\n");
+      assert.match(joined, /research_speculative_plan/);
+      assert.match(joined, /docs\/research\/speculative-plan\.md/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("fails when an unregistered *_RESEARCH_* env var is added to Go or Rust", () => {
+    const dir = makeFixture([]);
+    try {
+      mkdirSync(path.join(dir, "manvi", "agents"), { recursive: true });
+      writeFileSync(
+        path.join(dir, "manvi", "agents", "exp.go"),
+        'package agents\nimport "os"\nfunc f() bool { return os.Getenv("MANVI_RESEARCH_FOO_BAR") == "1" }\n',
+      );
+      const res = checkResearchLedger(dir);
+      const joined = res.errors.join("\n");
+      assert.match(joined, /MANVI_RESEARCH_FOO_BAR/);
+      assert.match(joined, /docs\/research\/foo-bar\.md/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("accepts a registered //go:build research_* alias and flags it as dangling after drop", () => {
+    const entries = [
+      {
+        study_id: "speculative-plan",
+        repository: "Manvi",
+        flag_name: "MANVI_EXP_SPECULATIVE_PLAN",
+        flag_kind: "env",
+        status: "iterate",
+        hypothesis_summary: "Speculative planning.",
+        owning_loop: "manvi-agent-routing",
+        study_path: "docs/research/speculative-plan.md",
+        aliases: ["research_speculative_plan"],
+      },
+    ];
+    const dir = makeFixture(entries);
+    try {
+      writeFileSync(path.join(dir, "docs", "research", "speculative-plan.md"), validStudyMarkdown());
+      mkdirSync(path.join(dir, "manvi", "agents"), { recursive: true });
+      writeFileSync(
+        path.join(dir, "manvi", "agents", "exp.go"),
+        '//go:build research_speculative_plan\n\npackage agents\nimport "os"\nfunc f() bool { return os.Getenv("MANVI_EXP_SPECULATIVE_PLAN") == "1" }\n',
+      );
+      assert.deepEqual(checkResearchLedger(dir).errors, []);
+
+      entries[0].status = "drop";
+      writeFileSync(
+        path.join(dir, "docs", "research", "ledger.json"),
+        JSON.stringify({ schema_version: 1, repository: "Manvi", entries }, null, 2),
+      );
+      const dropped = checkResearchLedger(dir);
+      assert.ok(dropped.errors.some((e) => e.includes("dangling experimental go_build_tag") && e.includes("research_speculative_plan")));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
