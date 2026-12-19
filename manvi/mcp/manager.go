@@ -25,6 +25,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/internal/hygiene"
 	"github.com/bharathvbcr/Manvi/manvi/internal/rootedpath"
 	"github.com/bharathvbcr/Manvi/manvi/internal/treefile"
+	"github.com/bharathvbcr/Manvi/manvi/internal/winpath"
 )
 
 // ConfigFile represents the standard MCP multi-server configuration file.
@@ -549,7 +550,7 @@ func resolveExisting(path string) (string, error) {
 			absent++
 			continue
 		}
-		info, err := os.Lstat(next)
+		info, err := lstatFunc(next)
 		switch {
 		case err != nil && isAbsent(err):
 			absent = 1
@@ -592,13 +593,34 @@ func resolveExisting(path string) (string, error) {
 				queue = append(splitComponents(target), queue...)
 			}
 		case info.Mode()&os.ModeIrregular != 0:
-			// A Windows junction or other reparse point is not reported as a
-			// symlink but is resolved by the system; let it say where it goes.
-			real, err := filepath.EvalSymlinks(next)
+			// A Windows junction (IO_REPARSE_TAG_MOUNT_POINT) or other reparse
+			// point is reported as ModeIrregular on Go 1.23+ and left unresolved
+			// by filepath.EvalSymlinks. Resolve it through winpath and fail
+			// closed if it cannot be resolved.
+			if links++; links > maxSymlinkDepth {
+				return "", fmt.Errorf("resolving %s: more than %d symbolic links", path, maxSymlinkDepth)
+			}
+			target, err := resolveReparsePointFunc(next)
 			if err != nil {
 				return "", err
 			}
-			resolved = real
+			switch {
+			case filepath.IsAbs(target) || os.IsPathSeparator(firstByte(target)):
+				var tail []string
+				resolved, tail = splitRooted(rootedTarget(target, resolved))
+				queue = append(tail, queue...)
+			case filepath.VolumeName(target) != "":
+				vol := filepath.VolumeName(target)
+				absTarget, err := resolveDriveRelative(vol, target[len(vol):])
+				if err != nil {
+					return "", err
+				}
+				var tail []string
+				resolved, tail = splitRooted(absTarget)
+				queue = append(tail, queue...)
+			default:
+				queue = append(splitComponents(target), queue...)
+			}
 		default:
 			resolved = next
 		}
@@ -620,6 +642,14 @@ func firstByte(s string) byte {
 	}
 	return s[0]
 }
+
+// lstatFunc and resolveReparsePointFunc are package variables so unit tests can
+// exercise ModeIrregular junction resolution and fail-closed behavior
+// deterministically on every OS.
+var (
+	lstatFunc               = os.Lstat
+	resolveReparsePointFunc = winpath.ResolveReparsePoint
+)
 
 // driveCwdFunc resolves the current working directory of a Windows volume
 // (e.g. "D:" -> `D:\repo`). It is a package variable so unit tests can
