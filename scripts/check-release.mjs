@@ -119,26 +119,18 @@ export function expectedSboms(tag, opts = {}) {
 }
 
 /**
- * Versioned contract tarball name matching `scripts/pack-contracts-package.mjs`
- * (which strips the leading `v` from `RELEASE_TAG`).
- *
- * @param {string} tag
- * @returns {string}
- */
-export function contractsTarballName(tag) {
-  const parsed = parseTag(tag);
-  const version = parsed.ok ? parsed.version : tag.replace(/^(?:manvi\/)?v/, "");
-  return `manvi-contracts-${version}.tgz`;
-}
-
-/**
- * Contract assets packed into `dist/` before `scripts/release-publish.sh` runs.
+ * Contract artifacts packed into dist/ before scripts/release-publish.sh runs:
+ * the versioned `@bharathvbcr/manvi-contracts` tarball and the raw serve schema.
  *
  * @param {string} tag
  * @returns {string[]}
  */
-export function expectedContracts(tag) {
-  return [contractsTarballName(tag), "serve.ops.schema.json"];
+export function expectedContractAssets(tag) {
+  const parsed = parseTag(tag);
+  if (!parsed.ok) {
+    throw new Error(parsed.reason);
+  }
+  return [`manvi-contracts-${parsed.version}.tgz`, "serve.ops.schema.json"];
 }
 
 /**
@@ -232,7 +224,7 @@ export function assetProblems(dir, tag, opts = {}) {
   const errors = [];
   const expected = expectedBinaries(tag, opts);
   const sboms = expectedSboms(tag, opts);
-  const contracts = expectedContracts(tag);
+  const contracts = expectedContractAssets(tag);
   if (!existsSync(dir)) {
     return [
       ...expected.map((name) => `missing binary: ${name}`),
@@ -338,9 +330,11 @@ function sbomProblems(dir, binary, sbom) {
  * @param {{ unsigned?: boolean }} [opts]
  */
 export function writeChecksums(dir, tag, opts = {}) {
-  const lines = [...expectedBinaries(tag, opts), ...expectedSboms(tag, opts), ...expectedContracts(tag)].map(
-    (name) => `${sha256File(path.join(dir, name))}  ${name}`,
-  );
+  const lines = [
+    ...expectedBinaries(tag, opts),
+    ...expectedSboms(tag, opts),
+    ...expectedContractAssets(tag),
+  ].map((name) => `${sha256File(path.join(dir, name))}  ${name}`);
   const body = `${lines.join("\n")}\n`;
   writeFileSync(path.join(dir, "SHA256SUMS"), body);
   return body;

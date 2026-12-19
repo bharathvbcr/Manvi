@@ -12,10 +12,9 @@ import {
   changelogProblems,
   contractDiffProblems,
   contractMirrorProblems,
-  contractsTarballName,
   binaryName,
   expectedBinaries,
-  expectedContracts,
+  expectedContractAssets,
   expectedSboms,
   goModPinProblems,
   inTreeModuleProblems,
@@ -157,8 +156,9 @@ function writeCompleteSet(dir, tag, opts) {
     writeAsset(dir, name);
     writeSbomFor(dir, name, sboms[i]);
   });
-  writeAsset(dir, contractsTarballName(tag), "tarball-bytes");
-  writeAsset(dir, "serve.ops.schema.json", '{"$schema":"https://json-schema.org/draft/2020-12/schema"}\n');
+  for (const name of expectedContractAssets(tag)) {
+    writeAsset(dir, name, name.endsWith(".json") ? '{"$schema":"https://json-schema.org/draft/2020-12/schema"}\n' : name);
+  }
 }
 
 describe("assets", () => {
@@ -176,9 +176,9 @@ describe("assets", () => {
     assert.equal(expectedSboms("v0.0.5")[0], "manvi-v0.0.5-darwin-amd64.sbom.cdx.json");
     assert.ok(expectedSboms("v0.0.5").includes("manvi-desktop-v0.0.5-darwin-amd64.sbom.cdx.json"));
     assert.ok(expectedSboms("v0.0.5").includes("anthropic-account-v0.0.5-darwin-amd64.sbom.cdx.json"));
-    assert.equal(contractsTarballName("v0.0.5"), "manvi-contracts-0.0.5.tgz");
-    assert.equal(contractsTarballName("manvi/v0.0.5"), "manvi-contracts-0.0.5.tgz");
-    assert.deepEqual(expectedContracts("v0.0.5"), ["manvi-contracts-0.0.5.tgz", "serve.ops.schema.json"]);
+    assert.deepEqual(expectedContractAssets("v0.0.5"), ["manvi-contracts-0.0.5.tgz", "serve.ops.schema.json"]);
+    assert.deepEqual(expectedContractAssets("manvi/v0.0.5"), ["manvi-contracts-0.0.5.tgz", "serve.ops.schema.json"]);
+    assert.throws(() => expectedContractAssets("0.0.5"), /must be v<major>/);
   });
 
   it("rejects a missing binary, missing contract asset, an empty file, a zip, and an extra name", () => {
@@ -188,7 +188,7 @@ describe("assets", () => {
     assert.deepEqual(assetProblems(dir, "v0.0.5"), [
       ...names.map((name) => `missing binary: ${name}`),
       ...expectedSboms("v0.0.5").map((name) => `missing sbom: ${name}`),
-      ...expectedContracts("v0.0.5").map((name) => `missing contract asset: ${name}`),
+      ...expectedContractAssets("v0.0.5").map((name) => `missing contract asset: ${name}`),
     ]);
 
     for (const name of names) writeAsset(dir, name, "binary");
@@ -205,6 +205,24 @@ describe("assets", () => {
     assert.ok(problems.some((line) => line.includes("unexpected release file: manvi-v0.0.5-windows-arm64")));
     assert.ok(problems.some((line) => line.includes("unexpected release file: anthropic-account-v0.0.5-windows-arm64")));
     assert.ok(problems.some((line) => line.includes("unexpected release file: manvi-contracts-9.9.9.tgz")));
+  });
+
+  it("rejects missing, empty, invalid JSON, and wrong-version contract assets", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "manvi-rel-contracts-"));
+    tempDirs.push(dir);
+    writeCompleteSet(dir, "v0.0.5");
+    assert.deepEqual(assetProblems(dir, "v0.0.5"), []);
+
+    rmSync(path.join(dir, "manvi-contracts-0.0.5.tgz"));
+    writeFileSync(path.join(dir, "serve.ops.schema.json"), Buffer.alloc(0));
+    writeAsset(dir, "manvi-contracts-0.0.4.tgz", "stale tarball");
+    const problems = assetProblems(dir, "v0.0.5");
+    assert.ok(problems.includes("missing contract asset: manvi-contracts-0.0.5.tgz"), problems.join("\n"));
+    assert.ok(problems.includes("empty contract asset: serve.ops.schema.json"), problems.join("\n"));
+    assert.ok(problems.includes("unexpected release file: manvi-contracts-0.0.4.tgz"), problems.join("\n"));
+
+    writeAsset(dir, "serve.ops.schema.json", "not json");
+    assert.ok(assetProblems(dir, "v0.0.5").some((line) => line.startsWith("contract asset is not JSON: serve.ops.schema.json")));
   });
 
   it("rejects an SBOM that is not CycloneDX, is not JSON, or names another binary's digest", () => {
