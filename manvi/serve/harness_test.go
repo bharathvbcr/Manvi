@@ -200,19 +200,23 @@ func mustJSON(t *testing.T, v any) []byte {
 // by name, with the typed code, and nothing is resolved.
 func TestHarnessResolveRefusesWhatASpecMayNotCarry(t *testing.T) {
 	r := newTestResolver(t)
-	cases := map[string]struct{ doc, want string }{
+	cases := map[string]struct {
+		doc, want string
+		code      string
+	}{
 		"write_exceptions on a role": {
-			`{"name":"x","roles":[{"name":"r","description":"d","write_exceptions":["src/**"]}]}`, "write_exceptions"},
-		"write_exceptions at the top": {`{"name":"x","write_exceptions":["**"]}`, "write_exceptions"},
-		"tier":                        {`{"name":"x","tier":"frontier"}`, "tier"},
-		"posture":                     {`{"name":"x","posture":"yolo"}`, "posture"},
-		"flags":                       {`{"name":"x","flags":{"policy.hard_rules":false}}`, "flags"},
-		"mcp":                         {`{"name":"x","mcp":{"servers":[]}}`, "mcp"},
-		"verify":                      {`{"name":"x","verify":"true"}`, "verify"},
-		"fetch":                       {`{"name":"x","fetch":["example.com"]}`, "fetch"},
-		"mixed case key":              {`{"name":"x","Tier":"t"}`, "Tier"},
-		"unknown key":                 {`{"name":"x","telemetry":true}`, "telemetry"},
-		"duplicate key":               {`{"name":"x","name":"y"}`, "duplicate"},
+			`{"name":"x","roles":[{"name":"r","description":"d","write_exceptions":["src/**"]}]}`, "write_exceptions", ErrHarnessRefused},
+		"write_exceptions at the top": {`{"name":"x","write_exceptions":["**"]}`, "write_exceptions", ErrHarnessRefused},
+		"tier":                        {`{"name":"x","tier":"frontier"}`, "tier", ErrHarnessRefused},
+		"posture":                     {`{"name":"x","posture":"yolo"}`, "posture", ErrHarnessRefused},
+		"flags":                       {`{"name":"x","flags":{"policy.hard_rules":false}}`, "flags", ErrHarnessRefused},
+		"mcp":                         {`{"name":"x","mcp":{"servers":[]}}`, "mcp", ErrHarnessRefused},
+		"verify":                      {`{"name":"x","verify":"true"}`, "verify", ErrHarnessRefused},
+		"fetch":                       {`{"name":"x","fetch":["example.com"]}`, "fetch", ErrHarnessRefused},
+		"mixed case key":              {`{"name":"x","Tier":"t"}`, "Tier", ErrHarnessRefused},
+		"unknown key":                 {`{"name":"x","telemetry":true}`, "telemetry", ErrHarnessRefused},
+		// Transport ingress rejects duplicate keys at any depth with E_BAD_REQUEST before dispatch.
+		"duplicate key": {`{"name":"x","name":"y"}`, "duplicate", ErrBadRequest},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -220,8 +224,8 @@ func TestHarnessResolveRefusesWhatASpecMayNotCarry(t *testing.T) {
 			if resp.OK {
 				t.Fatalf("a spec with %s was resolved: %s", name, resp.Result)
 			}
-			if resp.Error.Code != ErrHarnessRefused {
-				t.Fatalf("code = %s, want %s (%s)", resp.Error.Code, ErrHarnessRefused, resp.Error.Message)
+			if resp.Error.Code != c.code {
+				t.Fatalf("code = %s, want %s (%s)", resp.Error.Code, c.code, resp.Error.Message)
 			}
 			if !strings.Contains(strings.ToLower(resp.Error.Message), strings.ToLower(c.want)) {
 				t.Fatalf("the refusal does not name %q: %s", c.want, resp.Error.Message)

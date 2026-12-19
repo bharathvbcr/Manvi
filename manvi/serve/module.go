@@ -84,7 +84,6 @@ type typedConfig struct {
 	deprecated          bool
 	strictUnknownFields bool
 	allowEmptyParams    bool
-	useDecodeParams     bool
 	emptyParamsErrMsg   string
 }
 
@@ -123,10 +122,11 @@ func WithAllowEmptyParams() TypedOption {
 	return func(c *typedConfig) { c.allowEmptyParams = true }
 }
 
-// WithDecodeParams uses decodeParams (UTF-8, single JSON object, no duplicate
-// keys) instead of encoding/json.Unmarshal when decoding Req.
+// WithDecodeParams is retained for compatibility; RegisterTyped now always
+// decodes Req with decodeParams (UTF-8, single JSON object, no duplicate keys,
+// exact-case member matching).
 func WithDecodeParams() TypedOption {
-	return func(c *typedConfig) { c.useDecodeParams = true }
+	return func(*typedConfig) {}
 }
 
 // WithEmptyParamsError rejects blank params with a custom E_BAD_REQUEST message.
@@ -195,12 +195,8 @@ func RegisterTyped[Req, Resp any](r *Router, name string, handler func(context.C
 				return nil, badRequest("%s", cfg.emptyParamsErrMsg)
 			}
 			if !(cfg.allowEmptyParams && len(raw) == 0) {
-				if cfg.useDecodeParams {
-					if e := decodeParams(raw, name, &req); e != nil {
-						return nil, e
-					}
-				} else if err := json.Unmarshal(raw, &req); err != nil {
-					return nil, badRequest("%s params: %v", name, err)
+				if e := decodeParams(raw, name, &req); e != nil {
+					return nil, e
 				}
 			}
 		}

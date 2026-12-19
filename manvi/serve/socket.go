@@ -877,7 +877,7 @@ func (s *SocketServer) serveWaiting(ctx context.Context, w *waiter, reader *bufi
 			continue
 		}
 		var req Request
-		if json.Unmarshal(line, &req) != nil || req.ID == "" {
+		if decodeWireFrame(line, &req) != nil || req.ID == "" {
 			if !s.reply(conn, Response{Error: badRequest("a waiting connection sends one request per line with an id")}) {
 				return nil, nil
 			}

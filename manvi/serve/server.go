@@ -482,11 +482,12 @@ func (s *Server) attach(ctx context.Context, r io.Reader, w io.Writer, onAbort f
 			Result json.RawMessage `json:"result,omitempty"`
 			Error  *Error          `json:"error,omitempty"`
 		}
-		if jsonErr := json.Unmarshal(line, &frame); jsonErr != nil {
-			// No id to correlate against — the line did not parse — so the
-			// error goes out with an empty id. A host cannot route it to a
-			// waiting call, but it can log it, which beats silence.
+		if jsonErr := decodeWireFrame(line, &frame); jsonErr != nil {
+			// Correlate by top-level id only when the outer envelope itself is
+			// structurally unambiguous (e.g. duplicate keys nested inside params);
+			// otherwise emit an empty id rather than guessing.
 			s.writeResponse(Response{
+				ID:    recoverValidatedOuterID(line),
 				OK:    false,
 				Error: badRequest("malformed request line: %v", jsonErr),
 			})
