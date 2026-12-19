@@ -213,11 +213,229 @@ def main():
               and "/tmp/" not in baseline_raw,
               manifest)
 
-        # 8. CLI compare.py --fail-on-regression gates ergonomics regressions (both
-        #    against committed ergonomics baseline and via paired comparison block).
-        res_dir = os.path.join(tmp, "results")
-        cell_dir = os.path.join(res_dir, "replay-ci-model__manvi__ergtest")
+        # 8. In-repo manvi-ndjson scorer parity and paired baseline JSON comparison.
+        from mh.ergonomics import (
+            ERGONOMICS_METRICS,
+            score_manvi_transcript_lines,
+            score_transcripts_dir,
+        )
+        synthetic_lines = [
+            json.dumps({"kind": "session.start", "model": "test-model"}),
+            json.dumps({"kind": "tool.start", "call_id": "c1", "tool": "devcouncil_code", "arguments": {}}),
+            json.dumps({"kind": "tool.result", "call_id": "c1", "text": "unknown tool: devcouncil_code", "is_error": True}),
+            json.dumps({"kind": "tool.start", "call_id": "c2", "tool": "bash", "arguments": {"command": "rg foo ."}}),
+            json.dumps({"kind": "tool.result", "call_id": "c2", "text": "a" * 40, "is_error": False}),
+            # Sub-agent line must be ignored.
+            json.dumps({"kind": "tool.start", "agent": "sub1", "call_id": "s1", "tool": "grep", "arguments": {}}),
+            # Malformed JSON increments bad_lines.
+            "{not valid json",
+            json.dumps({"kind": "assistant.text", "text": "Fixed the bug."}),
+            json.dumps({"kind": "turn.end"}),
+        ]
+        rec = score_manvi_transcript_lines(synthetic_lines, task_id="demo", rep=0, arm="armA")
+        check("in-repo scorer detects wrong tool, grep fallback, sub-agent skip, and bad lines",
+              rec["total_tool_calls"] == 2
+              and rec["wrong_tool_calls"] == 1
+              and rec["wrong_tool_rate"] == 0.5
+              and rec["grep_calls"] == 1
+              and rec["grep_fallback_calls"] == 1
+              and rec["grep_fallback_rate"] == 0.5
+              and rec["calls_to_first_useful_answer"] == 2
+              and rec["has_useful_answer"] is True
+              and rec["bad_lines"] == 1
+              and rec["tool_output_bytes"] == len("unknown tool: devcouncil_code") + 40,
+              rec)
+
+        # Reconstruct manvi-ndjson transcripts matching committed baseline runs and verify exact mean parity.
+        parity_dir = os.path.join(tmp, "parity_results")
+        for run in baseline_doc["runs"]:
+            rel = run["source_path"]
+            full = os.path.join(parity_dir, rel)
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            n_calls = run["total_tool_calls"]
+            target_toks = run["tool_output_tokens"]
+            events = [json.dumps({"kind": "session.start", "model": "replay-ci-model"})]
+            for idx in range(n_calls):
+                events.append(json.dumps({
+                    "kind": "tool.start", "call_id": f"c{idx}",
+                    "tool": "devcouncil_read_file", "arguments": {"path": "x.py"},
+                }))
+                chunk_len = target_toks * 4 if idx == 0 else 0
+                events.append(json.dumps({
+                    "kind": "tool.result", "call_id": f"c{idx}",
+                    "text": "x" * chunk_len,
+                }))
+            events.append(json.dumps({"kind": "turn.end"}))
+            with open(full, "w", encoding="utf-8") as f:
+                f.write("\n".join(events) + "\n")
+
+        parity_scored = score_transcripts_dir(parity_dir, relative_to=parity_dir)
+        parity_ok = all(
+            abs(parity_scored["summary"][m]["mean"] - baseline_doc["summary"][m]["mean"]) < 1e-9
+            for m in ERGONOMICS_METRICS
+        )
+        check("in-repo scorer reproduces committed baseline means within floating-point rounding",
+              parity_ok and parity_scored["summary"]["n_runs"] == baseline_doc["summary"]["n_runs"],
+              {m: (parity_scored["summary"][m]["mean"], baseline_doc["summary"][m]["mean"])
+               for m in ERGONOMICS_METRICS})
+
+        paired_vs_base = cmpmod.load_ergonomics_report(
+            ergonomics_dir=parity_dir,
+            ergonomics_baseline_json=baseline_path,
+        )
+        check("load_ergonomics_report pairs in-repo transcripts against committed baseline JSON",
+              paired_vs_base is not None
+              and paired_vs_base["comparison"]["paired"] is True
+              and paired_vs_base["comparison"]["n_pairs"] == baseline_doc["summary"]["n_runs"]
+              and all(paired_vs_base["comparison"][m]["crosses_zero"] is True
+                      for m in ERGONOMICS_METRICS),
+              paired_vs_base.get("comparison") if paired_vs_base else None)
+
+        # 9. evaluate_regression_gate ergonomics gating: pass, fail, tolerance, missing, unmeasurable.
+        cell_key = "m|manvi"
+        base_gate_doc = {
+            "cells": {cell_key: {"mean": 1.0, "lo": 1.0, "hi": 1.0, "n": 2, "n_repeats": 2, "n_starved": 0, "n_unserved": 0}},
+            "provenance": {},
+        }
+        cur_gate_doc = {
+            "cells": {cell_key: {"mean": 1.0, "lo": 1.0, "hi": 1.0, "n": 2, "n_repeats": 2, "n_starved": 0, "n_unserved": 0}},
+            "provenance": {},
+            "unserved_cells": {},
+            "contrast_drift": [],
+        }
+        # Backwards compatible without ergonomics.
+        g_compat = cmpmod.evaluate_regression_gate(cur_gate_doc, base_gate_doc)
+        check("evaluate_regression_gate without ergonomics stays backwards compatible",
+              g_compat["passed"] is True
+              and (g_compat.get("ergonomics") or {}).get("status") == "not_configured",
+              g_compat)
+
+        # Passing ergonomics comparison (decreases + crosses_zero).
+        g_pass = cmpmod.evaluate_regression_gate(
+            cur_gate_doc, base_gate_doc, ergonomics=sample_cmp, require_ergonomics=True,
+        )
+        check("evaluate_regression_gate passes on improving/crosses-zero ergonomics",
+              g_pass["passed"] is True and g_pass["ergonomics"]["status"] == "pass", g_pass)
+
+        # Regressing ergonomics comparison (direction == increase, crosses_zero == False).
+        regressed_cmp = json.loads(json.dumps(sample_cmp))
+        regressed_cmp["comparison"]["tool_output_tokens"] = {
+            "n": 3, "mean": 120.0, "median": 120.0, "ci95": [100.0, 140.0],
+            "ci_level": 0.95, "crosses_zero": False, "excludes_zero": True, "direction": "increase",
+        }
+        g_fail = cmpmod.evaluate_regression_gate(
+            cur_gate_doc, base_gate_doc, ergonomics=regressed_cmp,
+        )
+        check("evaluate_regression_gate fails closed with ergonomics_regression on significant increase",
+              g_fail["passed"] is False
+              and "ergonomics_regression" in g_fail["failure_reasons"]
+              and "tool_output_tokens" in g_fail["ergonomics"]["regressed_metrics"],
+              g_fail)
+
+        # Tolerance allows bounded increase and rejects increase beyond tolerance.
+        g_tol_ok = cmpmod.evaluate_regression_gate(
+            cur_gate_doc, base_gate_doc, ergonomics=regressed_cmp,
+            ergonomics_thresholds={"tool_output_tokens": 110.0},
+        )
+        g_tol_fail = cmpmod.evaluate_regression_gate(
+            cur_gate_doc, base_gate_doc, ergonomics=regressed_cmp,
+            ergonomics_thresholds={"tool_output_tokens": 50.0},
+        )
+        check("evaluate_regression_gate honors per-metric ergonomics tolerances",
+              g_tol_ok["passed"] is True
+              and g_tol_fail["passed"] is False
+              and "ergonomics_regression" in g_tol_fail["failure_reasons"],
+              (g_tol_ok["failure_reasons"], g_tol_fail["failure_reasons"]))
+
+        # Missing baseline fail-closed when require_ergonomics=True.
+        g_missing_none = cmpmod.evaluate_regression_gate(
+            cur_gate_doc, base_gate_doc, ergonomics=None, require_ergonomics=True,
+        )
+        g_missing_nocmp = cmpmod.evaluate_regression_gate(
+            cur_gate_doc, base_gate_doc, ergonomics=sample_erg, require_ergonomics=True,
+        )
+        check("evaluate_regression_gate fails closed with missing_ergonomics_baseline",
+              g_missing_none["passed"] is False
+              and "missing_ergonomics_baseline" in g_missing_none["failure_reasons"]
+              and g_missing_nocmp["passed"] is False
+              and "missing_ergonomics_baseline" in g_missing_nocmp["failure_reasons"],
+              (g_missing_none["failure_reasons"], g_missing_nocmp["failure_reasons"]))
+
+        # Unmeasurable ergonomics fail-closed.
+        unmeas_cmp = json.loads(json.dumps(sample_cmp))
+        unmeas_cmp["comparison"]["n_pairs"] = 0
+        g_unmeas = cmpmod.evaluate_regression_gate(
+            cur_gate_doc, base_gate_doc, ergonomics=unmeas_cmp, require_ergonomics=True,
+        )
+        check("evaluate_regression_gate fails closed with unmeasurable_ergonomics when n_pairs=0",
+              g_unmeas["passed"] is False
+              and "unmeasurable_ergonomics" in g_unmeas["failure_reasons"],
+              g_unmeas)
+
+        # 10. End-to-end compare.py CLI --fail-on-regression with ergonomics JSON & missing baseline.
+        cli_results = os.path.join(tmp, "cli_results")
+        cell_dir = os.path.join(cli_results, "m__manvi__t1")
         os.makedirs(cell_dir, exist_ok=True)
+        summary_rows = [
+            {"task": "binsearch", "rep": 0, "passed": True, "steps": 2, "stop_reason": "end_turn",
+             "wall_s": 0.1, "prompt_tokens": 100, "output_tokens": 50, "tool_calls": 2, "tool_errors": 0},
+            {"task": "binsearch", "rep": 1, "passed": True, "steps": 2, "stop_reason": "end_turn",
+             "wall_s": 0.1, "prompt_tokens": 100, "output_tokens": 50, "tool_calls": 2, "tool_errors": 0},
+        ]
+        with open(os.path.join(cell_dir, "summary.json"), "w", encoding="utf-8") as f:
+            json.dump({
+                "model": "m", "config": {"name": "manvi"}, "tag": "t1",
+                "n": 2, "passed": 2, "pass_rate": 100.0,
+                "wall_s": 0.2, "prompt_tokens": 200, "output_tokens": 100,
+                "rows": summary_rows,
+            }, f)
+        cli_env = os.environ.copy()
+        cli_env["MH_RESULTS"] = cli_results
+        cmp_script = os.path.join(HERE, "compare.py")
+        cli_base_path = os.path.join(tmp, "cli_base.json")
+        r_cli_base = subprocess.run(
+            [sys.executable, cmp_script, "--tag", "t1", "--no-coverage-audit",
+             "--json-out", cli_base_path],
+            capture_output=True, text=True, timeout=30, env=cli_env,
+        )
+        check("compare.py CLI test 10 baseline builds cleanly",
+              r_cli_base.returncode == 0, f"rc={r_cli_base.returncode} stderr={r_cli_base.stderr!r}")
+        pass_erg_path = os.path.join(tmp, "pass_erg.json")
+        fail_erg_path = os.path.join(tmp, "fail_erg.json")
+        with open(pass_erg_path, "w", encoding="utf-8") as f:
+            json.dump(sample_cmp, f)
+        with open(fail_erg_path, "w", encoding="utf-8") as f:
+            json.dump(regressed_cmp, f)
+        p_pass = subprocess.run(
+            [sys.executable, cmp_script, "--tag", "t1", "--baseline", cli_base_path,
+             "--ergonomics-json", pass_erg_path, "--require-ergonomics",
+             "--fail-on-regression", "--no-coverage-audit"],
+            capture_output=True, text=True, timeout=30, env=cli_env,
+        )
+        p_fail = subprocess.run(
+            [sys.executable, cmp_script, "--tag", "t1", "--baseline", cli_base_path,
+             "--ergonomics-json", fail_erg_path, "--fail-on-regression", "--no-coverage-audit"],
+            capture_output=True, text=True, timeout=30, env=cli_env,
+        )
+        p_miss = subprocess.run(
+            [sys.executable, cmp_script, "--tag", "t1", "--baseline", cli_base_path,
+             "--require-ergonomics", "--fail-on-regression", "--no-coverage-audit"],
+            capture_output=True, text=True, timeout=30, env=cli_env,
+        )
+        check("compare.py CLI exits 0 on passing ergonomics with --fail-on-regression",
+              p_pass.returncode == 0, f"rc={p_pass.returncode} stderr={p_pass.stderr!r}")
+        check("compare.py CLI exits 1 with ergonomics_regression on regressed ergonomics",
+              p_fail.returncode == 1 and "ergonomics_regression" in p_fail.stderr,
+              f"rc={p_fail.returncode} stderr={p_fail.stderr!r}")
+        check("compare.py CLI exits 1 with missing_ergonomics_baseline when --require-ergonomics has no report",
+              p_miss.returncode == 1 and "missing_ergonomics_baseline" in p_miss.stderr,
+              f"rc={p_miss.returncode} stderr={p_miss.stderr!r}")
+
+        # 11. CLI compare.py --fail-on-regression gates ergonomics regressions (both
+        #     against committed ergonomics baseline and via paired comparison block).
+        res_dir = os.path.join(tmp, "results")
+        erg_cell_dir = os.path.join(res_dir, "replay-ci-model__manvi__ergtest")
+        os.makedirs(erg_cell_dir, exist_ok=True)
         rows = []
         for rep in (0, 1):
             for tid in ("binsearch", "classfix"):
@@ -227,7 +445,7 @@ def main():
                     "tool_calls": 2, "tool_errors": 0, "stop_reason": "end_turn",
                     "errors": [],
                 })
-        with open(os.path.join(cell_dir, "summary.json"), "w", encoding="utf-8") as f:
+        with open(os.path.join(erg_cell_dir, "summary.json"), "w", encoding="utf-8") as f:
             json.dump({
                 "model": "replay-ci-model", "config": {"name": "manvi"},
                 "n": len(rows), "passed": len(rows), "pass_rate": 100.0,
@@ -237,7 +455,6 @@ def main():
                 "rows": rows,
             }, f)
         env = dict(os.environ, MH_RESULTS=res_dir)
-        cmp_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "compare.py")
         pass_base_json = os.path.join(tmp, "pass-base.json")
         r_mkbase = subprocess.run(
             [sys.executable, cmp_script, "--tag", "ergtest", "--no-coverage-audit",
@@ -247,7 +464,7 @@ def main():
         check("ergonomics CLI test baseline builds cleanly",
               r_mkbase.returncode == 0, r_mkbase.stderr)
 
-        # 8a. Regressed ergonomics JSON against committed manvibench-replay-baseline.json exits 1.
+        # 11a. Regressed ergonomics JSON against committed manvibench-replay-baseline.json exits 1.
         erg_reg = json.loads(baseline_raw)
         erg_reg["summary"]["wrong_tool_rate"] = {
             "n": 12, "mean": 0.25, "median": 0.25, "ci95": [0.15, 0.35], "ci_level": 0.95,
@@ -279,7 +496,7 @@ def main():
         else:
             check("regressed ergonomics writes json-out report", False, "missing json-out")
 
-        # 8b. Unregressed ergonomics JSON (identical to committed baseline) exits 0.
+        # 11b. Unregressed ergonomics JSON (identical to committed baseline) exits 0.
         r_erg_ok = subprocess.run(
             [sys.executable, cmp_script, "--tag", "ergtest",
              "--baseline", pass_base_json,
@@ -292,7 +509,7 @@ def main():
               r_erg_ok.returncode == 0,
               f"rc={r_erg_ok.returncode} out={r_erg_ok.stdout[-300:]} err={r_erg_ok.stderr[-300:]}")
 
-        # 8c. Paired ergonomics comparison with confirmed regression (ci95 > 0) exits 1.
+        # 11c. Paired ergonomics comparison with confirmed regression (ci95 > 0) exits 1.
         erg_paired_reg = dict(sample_erg)
         erg_paired_reg["comparison"] = {
             "baseline_label": "baseline",
@@ -319,7 +536,7 @@ def main():
               and "ergonomics_regression" in r_paired_reg.stderr,
               f"rc={r_paired_reg.returncode} out={r_paired_reg.stdout[-300:]} err={r_paired_reg.stderr[-300:]}")
 
-        # 8d. Ergonomics JSON without comparison block and without --ergonomics-baseline fails closed.
+        # 11d. Ergonomics JSON without comparison block and without --ergonomics-baseline fails closed.
         r_erg_nobase = subprocess.run(
             [sys.executable, cmp_script, "--tag", "ergtest",
              "--baseline", pass_base_json,
