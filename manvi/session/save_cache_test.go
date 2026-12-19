@@ -26,7 +26,7 @@ func TestSaveEncodesOnlyWhatWasAppended(t *testing.T) {
 	for i := 0; i < 500; i++ {
 		userTurn(t, log, "turn "+strconv.Itoa(i))
 	}
-	store := NewStore(t.TempDir())
+	store := newTestStore(t, t.TempDir())
 	if _, err := store.Save("a1", log); err != nil {
 		t.Fatal(err)
 	}
@@ -46,7 +46,7 @@ func TestSaveEncodesOnlyWhatWasAppended(t *testing.T) {
 // would write, chunks excluded, and still verifies its own checksum on load.
 func TestCachedSavesWriteWhatAFreshSaveWrites(t *testing.T) {
 	for _, maxBytes := range []int{DefaultMaxBytes, 6000} {
-		cached := NewStore(t.TempDir())
+		cached := newTestStore(t, t.TempDir())
 		cached.maxBytes = maxBytes
 		log := NewLog()
 		for i := 0; i < 40; i++ {
@@ -62,7 +62,7 @@ func TestCachedSavesWriteWhatAFreshSaveWrites(t *testing.T) {
 				t.Fatalf("max %d turn %d: the saved file does not load: %v", maxBytes, i, err)
 			}
 
-			fresh := NewStore(t.TempDir())
+			fresh := newTestStore(t, t.TempDir())
 			fresh.maxBytes = maxBytes
 			if _, err := fresh.Save("b2", log); err != nil {
 				t.Fatal(err)

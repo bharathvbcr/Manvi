@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
@@ -35,8 +36,8 @@ const (
 	maxConstrainedTools       = 64
 	maxSchemaDepth            = 8
 	maxObjectProperties       = 64
-	maxGrammarRules           = 512
-	maxGrammarBytes           = 64 * 1024
+	maxGrammarRules           = 2048
+	maxGrammarBytes           = 128 * 1024
 	maxGuidedJSONBytes        = 64 * 1024
 	maxConstraintCacheEntries = 64
 	maxExactMinItems          = 8
@@ -387,10 +388,12 @@ func compileLlamaCPPGrammar(tools []llm.ToolSchema, assumeReasoningPrefill bool)
 		if err != nil {
 			return "", fmt.Errorf("tool %q: %w", name, err)
 		}
-		if argsExpr != argsRuleName {
+		argsRef := argsExpr
+		if !isAtomicGBNFExpr(argsExpr) {
 			if err := b.addCheckedRule(argsRuleName, argsExpr); err != nil {
 				return "", err
 			}
+			argsRef = argsRuleName
 		}
 
 		callRuleName := fmt.Sprintf("tool-call-%d", i)
@@ -398,7 +401,7 @@ func compileLlamaCPPGrammar(tools []llm.ToolSchema, assumeReasoningPrefill bool)
 		if err != nil {
 			return "", err
 		}
-		callExpr := fmt.Sprintf(`"{" ws "\"name\"" ws ":" ws %s ws "," ws "\"arguments\"" ws ":" ws %s ws "}"`, nameLit, argsRuleName)
+		callExpr := fmt.Sprintf(`"{" ws "\"name\"" ws ":" ws %s ws "," ws "\"arguments\"" ws ":" ws %s ws "}"`, nameLit, argsRef)
 		if err := b.addCheckedRule(callRuleName, callExpr); err != nil {
 			return "", err
 		}
@@ -411,7 +414,9 @@ func compileLlamaCPPGrammar(tools []llm.ToolSchema, assumeReasoningPrefill bool)
 
 	// Standard JSON primitives for GBNF.
 	b.addRule("ws", `[ \t\n\r]*`)
-	b.addRule("json-string", `"\"" ([^"\\\x00-\x1f] | "\\" (["\\/bfnrt] | "u" [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F]))* "\""`)
+	b.addRule("json-string-esc", `"\\" (["\\/bfnrt] | "u" [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F])`)
+	b.addRule("json-string-char", `[^"\\\x00-\x1f] | json-string-esc`)
+	b.addRule("json-string", `"\"" json-string-char* "\""`)
 	b.addRule("json-integer", `"-"? ("0" | [1-9] [0-9]*)`)
 	b.addRule("json-number", `"-"? ("0" | [1-9] [0-9]*) ("." [0-9]+)? ([eE] [+-]? [0-9]+)?`)
 	b.addRule("json-boolean", `"true" | "false"`)
@@ -664,6 +669,218 @@ func gbnfTagFreeContinuation(tags []string) string {
 	return strings.Join(alts, " | ")
 }
 
+// isAtomicGBNFExpr reports whether expr is a single GBNF rule reference or
+// string literal that can be inlined directly into a parent rule without
+// emitting a redundant wrapper rule.
+func isAtomicGBNFExpr(expr string) bool {
+	if expr == "" {
+		return false
+	}
+	if expr[0] == '"' {
+		if len(expr) < 2 || expr[len(expr)-1] != '"' {
+			return false
+		}
+		escaped := false
+		for i := 1; i < len(expr)-1; i++ {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if expr[i] == '\\' {
+				escaped = true
+				continue
+			}
+			if expr[i] == '"' {
+				return false
+			}
+		}
+		return !escaped
+	}
+	for i := 0; i < len(expr); i++ {
+		c := expr[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+// gbnfJSONStringExcluding returns a deterministic GBNF expression matching any
+// JSON string except the exact literal spellings of the keys in excluded.
+// Modeled on gbnfTagFreeContinuation, it builds a trie over the JSON-encoded
+// inner characters of excluded keys so open-object additionalProperties rules
+// cannot duplicate declared property keys.
+func gbnfJSONStringExcluding(excluded []string) (string, error) {
+	if len(excluded) == 0 {
+		return "json-string", nil
+	}
+	sorted := make([]string, len(excluded))
+	copy(sorted, excluded)
+	sort.Strings(sorted)
+
+	type token struct {
+		raw   string
+		plain rune // non-zero when isEsc is false
+		isEsc bool
+	}
+	type node struct {
+		children map[string]*node
+		toks     map[string]token
+		leaf     bool
+	}
+	newNode := func() *node {
+		return &node{
+			children: make(map[string]*node),
+			toks:     make(map[string]token),
+		}
+	}
+	root := newNode()
+	for i, key := range sorted {
+		if i > 0 && key == sorted[i-1] {
+			continue
+		}
+		raw, err := marshalDeterministic(key)
+		if err != nil {
+			return "", err
+		}
+		inner := string(raw[1 : len(raw)-1])
+		cur := root
+		for pos := 0; pos < len(inner); {
+			var tok token
+			if inner[pos] == '\\' {
+				if pos+1 < len(inner) && inner[pos+1] == 'u' && pos+6 <= len(inner) {
+					tok = token{raw: inner[pos : pos+6], isEsc: true}
+					pos += 6
+				} else if pos+2 <= len(inner) {
+					tok = token{raw: inner[pos : pos+2], isEsc: true}
+					pos += 2
+				} else {
+					tok = token{raw: inner[pos:], isEsc: true}
+					pos = len(inner)
+				}
+			} else {
+				r, size := utf8.DecodeRuneInString(inner[pos:])
+				tok = token{raw: inner[pos : pos+size], plain: r}
+				pos += size
+			}
+			next := cur.children[tok.raw]
+			if next == nil {
+				next = newNode()
+				cur.children[tok.raw] = next
+				cur.toks[tok.raw] = tok
+			}
+			cur = next
+		}
+		cur.leaf = true
+	}
+
+	buildDivergeExpr := func(n *node) string {
+		if len(n.children) == 0 {
+			return "json-string-char"
+		}
+		var plainRunes []rune
+		excludedSimpleEsc := make(map[byte]bool)
+		hasUnicodeEsc := false
+		for _, tok := range n.toks {
+			if !tok.isEsc {
+				plainRunes = append(plainRunes, tok.plain)
+				continue
+			}
+			if len(tok.raw) == 2 && tok.raw[0] == '\\' {
+				excludedSimpleEsc[tok.raw[1]] = true
+			} else if strings.HasPrefix(tok.raw, `\u`) {
+				hasUnicodeEsc = true
+			}
+		}
+		sort.Slice(plainRunes, func(i, j int) bool { return plainRunes[i] < plainRunes[j] })
+
+		var class strings.Builder
+		class.WriteString(`[^"\\\x00-\x1f`)
+		hasHyphen := false
+		for _, r := range plainRunes {
+			switch r {
+			case '-':
+				hasHyphen = true
+			case ']':
+				class.WriteString(`\]`)
+			default:
+				class.WriteRune(r)
+			}
+		}
+		if hasHyphen {
+			// Place '-' at the end of the character class so it is parsed as a
+			// literal hyphen rather than a range operator.
+			class.WriteByte('-')
+		}
+		class.WriteByte(']')
+		plainClass := class.String()
+
+		escBranch := "json-string-esc"
+		if len(excludedSimpleEsc) > 0 || hasUnicodeEsc {
+			var remSimple strings.Builder
+			for _, ch := range []byte{'"', '\\', '/', 'b', 'f', 'n', 'r', 't'} {
+				if !excludedSimpleEsc[ch] {
+					if ch == '"' || ch == '\\' {
+						remSimple.WriteByte('\\')
+					}
+					remSimple.WriteByte(ch)
+				}
+			}
+			var escAlts []string
+			if remSimple.Len() > 0 {
+				escAlts = append(escAlts, "["+remSimple.String()+"]")
+			}
+			if !hasUnicodeEsc {
+				escAlts = append(escAlts, `"u" [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F]`)
+			}
+			if len(escAlts) == 0 {
+				escBranch = ""
+			} else if len(escAlts) == 1 {
+				escBranch = `"\\" ` + escAlts[0]
+			} else {
+				escBranch = `"\\" (` + strings.Join(escAlts, " | ") + `)`
+			}
+		}
+
+		if escBranch == "" {
+			return plainClass
+		}
+		return "(" + plainClass + " | " + escBranch + ")"
+	}
+
+	var alts []string
+	var walk func(prefix string, n *node)
+	walk = func(prefix string, n *node) {
+		diverge := buildDivergeExpr(n)
+		var tail string
+		if n.leaf {
+			if diverge == "json-string-char" {
+				tail = "json-string-char+"
+			} else {
+				tail = diverge + " json-string-char*"
+			}
+		} else {
+			tail = "(" + diverge + " json-string-char*)?"
+		}
+		if prefix == "" {
+			alts = append(alts, tail)
+		} else {
+			alts = append(alts, gbnfEscapeLiteral(prefix)+" "+tail)
+		}
+
+		keys := make([]string, 0, len(n.children))
+		for k := range n.children {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			walk(prefix+k, n.children[k])
+		}
+	}
+	walk("", root)
+	return `"\"" (` + strings.Join(alts, " | ") + `) "\""`, nil
+}
+
 type gbnfRule struct {
 	name string
 	expr string
@@ -731,11 +948,16 @@ func (b *gbnfBuilder) compileSchema(hint string, node map[string]any, depth int)
 			list := rawList.([]any)
 			alts := make([]string, 0, len(list))
 			for i, elem := range list {
-				subName := b.nextName(fmt.Sprintf("%s-%s-%d", hint, comb, i))
-				expr, err := b.compileSchema(subName, elem.(map[string]any), depth+1)
+				subHint := fmt.Sprintf("%s-%s-%d", hint, comb, i)
+				expr, err := b.compileSchema(subHint, elem.(map[string]any), depth+1)
 				if err != nil {
 					return "", err
 				}
+				if isAtomicGBNFExpr(expr) {
+					alts = append(alts, expr)
+					continue
+				}
+				subName := b.nextName(subHint)
 				if err := b.addCheckedRule(subName, expr); err != nil {
 					return "", err
 				}
@@ -794,15 +1016,19 @@ func (b *gbnfBuilder) compileTyped(hint, typ string, node map[string]any, depth 
 func (b *gbnfBuilder) compileArray(hint string, node map[string]any, depth int) (string, error) {
 	itemExpr := "json-value"
 	if itemsRaw, ok := node["items"]; ok {
-		itemRuleName := b.nextName(hint + "-item")
-		expr, err := b.compileSchema(itemRuleName, itemsRaw.(map[string]any), depth+1)
+		expr, err := b.compileSchema(hint+"-item", itemsRaw.(map[string]any), depth+1)
 		if err != nil {
 			return "", err
 		}
-		if err := b.addCheckedRule(itemRuleName, expr); err != nil {
-			return "", err
+		if isAtomicGBNFExpr(expr) {
+			itemExpr = expr
+		} else {
+			itemRuleName := b.nextName(hint + "-item")
+			if err := b.addCheckedRule(itemRuleName, expr); err != nil {
+				return "", err
+			}
+			itemExpr = itemRuleName
 		}
-		itemExpr = itemRuleName
 	}
 
 	minItems := 0
@@ -867,16 +1093,20 @@ func (b *gbnfBuilder) compileObject(hint string, node map[string]any, depth int)
 			return `"{" ws "}"`, nil
 		}
 		if additionalSchema != nil {
-			valName := b.nextName(hint + "-apval")
-			expr, err := b.compileSchema(valName, additionalSchema, depth+1)
+			expr, err := b.compileSchema(hint+"-apval", additionalSchema, depth+1)
 			if err != nil {
 				return "", err
 			}
-			if err := b.addCheckedRule(valName, expr); err != nil {
-				return "", err
+			valExpr := expr
+			if !isAtomicGBNFExpr(expr) {
+				valName := b.nextName(hint + "-apval")
+				if err := b.addCheckedRule(valName, expr); err != nil {
+					return "", err
+				}
+				valExpr = valName
 			}
 			pairName := b.nextName(hint + "-appair")
-			if err := b.addCheckedRule(pairName, fmt.Sprintf(`json-string ws ":" ws %s`, valName)); err != nil {
+			if err := b.addCheckedRule(pairName, fmt.Sprintf(`json-string ws ":" ws %s`, valExpr)); err != nil {
 				return "", err
 			}
 			return fmt.Sprintf(`"{" ws (%s (ws "," ws %s)*)? ws "}"`, pairName, pairName), nil
@@ -899,15 +1129,19 @@ func (b *gbnfBuilder) compileObject(hint string, node map[string]any, depth int)
 	compilePropRule := func(key string) (string, error) {
 		var valExpr string
 		if rawChild, ok := props[key]; ok {
-			valRuleName := b.nextName(hint + "-val")
-			expr, err := b.compileSchema(valRuleName, rawChild.(map[string]any), depth+1)
+			expr, err := b.compileSchema(hint+"-val", rawChild.(map[string]any), depth+1)
 			if err != nil {
 				return "", err
 			}
-			if err := b.addCheckedRule(valRuleName, expr); err != nil {
-				return "", err
+			if isAtomicGBNFExpr(expr) {
+				valExpr = expr
+			} else {
+				valRuleName := b.nextName(hint + "-val")
+				if err := b.addCheckedRule(valRuleName, expr); err != nil {
+					return "", err
+				}
+				valExpr = valRuleName
 			}
-			valExpr = valRuleName
 		} else {
 			valExpr = "json-value"
 		}
@@ -941,21 +1175,41 @@ func (b *gbnfBuilder) compileObject(hint string, node map[string]any, depth int)
 
 	extraPairRule := ""
 	if allowAdditional {
+		declaredKeys := make([]string, 0, len(allKeySet))
+		for k := range allKeySet {
+			declaredKeys = append(declaredKeys, k)
+		}
+		sort.Strings(declaredKeys)
+
+		extraKeyExpr, err := gbnfJSONStringExcluding(declaredKeys)
+		if err != nil {
+			return "", err
+		}
+		extraKeyRule := b.nextName(hint + "-apkey")
+		if err := b.addCheckedRule(extraKeyRule, extraKeyExpr); err != nil {
+			return "", err
+		}
+
+		valExpr := "json-value"
 		if additionalSchema != nil {
-			valName := b.nextName(hint + "-apval")
-			expr, err := b.compileSchema(valName, additionalSchema, depth+1)
+			expr, err := b.compileSchema(hint+"-apval", additionalSchema, depth+1)
 			if err != nil {
 				return "", err
 			}
-			if err := b.addCheckedRule(valName, expr); err != nil {
-				return "", err
+			if isAtomicGBNFExpr(expr) {
+				valExpr = expr
+			} else {
+				valName := b.nextName(hint + "-apval")
+				if err := b.addCheckedRule(valName, expr); err != nil {
+					return "", err
+				}
+				valExpr = valName
 			}
-			extraPairRule = b.nextName(hint + "-appair")
-			if err := b.addCheckedRule(extraPairRule, fmt.Sprintf(`json-string ws ":" ws %s`, valName)); err != nil {
-				return "", err
-			}
-		} else {
-			extraPairRule = "json-pair"
+		}
+
+		extraPairRule = b.nextName(hint + "-appair")
+		if err := b.addCheckedRule(extraPairRule, fmt.Sprintf(`%s ws ":" ws %s`, extraKeyRule, valExpr)); err != nil {
+			return "", err
 		}
 	}
 

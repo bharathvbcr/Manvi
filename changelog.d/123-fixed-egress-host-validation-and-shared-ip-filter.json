@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "Egress proxy validates and canonicalizes HTTP Host headers (rejecting duplicate or malformed Host headers with 400 and mismatched Host headers with 403 before dialing upstream, and emitting one canonical Host header from the request URI) and shares the reserved IPv4/IPv6 blocklist with manvi/fetch so SIIT (::ffff:0:0:0/96), IETF/Teredo (2001::/23), and deprecated site-local (fec0::/10) addresses are blocked consistently."
+}

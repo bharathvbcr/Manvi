@@ -128,154 +128,114 @@ func stripTrailingCommas(text string) string {
 	return sb.String()
 }
 
-// convertSingleQuotes rewrites Python-style single-quoted string literals to
-// JSON double-quoted strings outside double-quoted strings. Apostrophes inside
-// double-quoted strings are preserved verbatim. Inside single-quoted strings,
-// escaped single quotes (\') are unescaped to ' and unescaped double quotes (")
-// are escaped to \".
-func convertSingleQuotes(text string) string {
-	if !strings.Contains(text, "'") {
+func needsStringRepair(text string) bool {
+	for i := 0; i < len(text); i++ {
+		if text[i] == '\'' || text[i] < 0x20 {
+			return true
+		}
+	}
+	return false
+}
+
+func writeEscapedControl(sb *strings.Builder, b byte) {
+	switch b {
+	case '\n':
+		sb.WriteString(`\n`)
+	case '\r':
+		sb.WriteString(`\r`)
+	case '\t':
+		sb.WriteString(`\t`)
+	case '\b':
+		sb.WriteString(`\b`)
+	case '\f':
+		sb.WriteString(`\f`)
+	default:
+		const hexDigits = "0123456789abcdef"
+		sb.WriteString(`\u00`)
+		sb.WriteByte(hexDigits[b>>4])
+		sb.WriteByte(hexDigits[b&0x0f])
+	}
+}
+
+// repairJSONStrings converts single-quoted Python-style strings to double-quoted
+// JSON strings and escapes raw ASCII control bytes (< 0x20) inside both
+// double-quoted and single-quoted strings.
+//
+// It walks bytes in a single linear pass using strings.Builder, matching the
+// complexity and UTF-8 safety invariants of replaceWordLiteral and
+// stripTrailingCommas: every structural byte it decides on (quotes, backslash,
+// and ASCII control bytes < 0x20) is single-byte ASCII and cannot appear inside
+// a multi-byte UTF-8 sequence.
+func repairJSONStrings(text string) string {
+	if !needsStringRepair(text) {
 		return text
 	}
 	var sb strings.Builder
 	sb.Grow(len(text))
-	inDouble := false
-	inSingle := false
-	escaped := false
-
-	for i := 0; i < len(text); i++ {
-		c := text[i]
-		if inDouble {
-			sb.WriteByte(c)
-			if escaped {
-				escaped = false
-			} else if c == '\\' {
-				escaped = true
-			} else if c == '"' {
-				inDouble = false
-			}
-			continue
-		}
-		if inSingle {
-			if escaped {
-				escaped = false
-				if c == '\'' {
-					sb.WriteByte('\'')
-				} else {
-					sb.WriteByte('\\')
-					sb.WriteByte(c)
-				}
-				continue
-			}
-			if c == '\\' {
-				escaped = true
-				continue
-			}
-			if c == '\'' {
-				inSingle = false
-				sb.WriteByte('"')
-				continue
-			}
-			if c == '"' {
-				sb.WriteString(`\"`)
-				continue
-			}
-			sb.WriteByte(c)
-			continue
-		}
-		if c == '"' {
-			inDouble = true
-			sb.WriteByte(c)
-			continue
-		}
-		if c == '\'' {
-			inSingle = true
-			sb.WriteByte('"')
-			continue
-		}
-		sb.WriteByte(c)
-	}
-	if inSingle && escaped {
-		sb.WriteByte('\\')
-	}
-	return sb.String()
-}
-
-// escapeControlCharsInStrings escapes raw ASCII control bytes (0x00–0x1F)
-// inside quoted string literals while leaving structural whitespace outside
-// strings untouched. Allocates only when a raw control byte inside a string is
-// actually encountered.
-func escapeControlCharsInStrings(text string) string {
-	const hexDigits = "0123456789abcdef"
-	var sb strings.Builder
-	allocated := false
 	inString := false
 	var quoteChar byte
-	escaped := false
+	n := len(text)
 
-	for i := 0; i < len(text); i++ {
+	for i := 0; i < n; {
 		c := text[i]
-		if inString {
-			if escaped {
-				escaped = false
-				if allocated {
-					sb.WriteByte(c)
-				}
-				continue
-			}
-			if c == '\\' {
-				escaped = true
-				if allocated {
-					sb.WriteByte(c)
-				}
-				continue
-			}
-			if c == quoteChar {
-				inString = false
-				if allocated {
-					sb.WriteByte(c)
-				}
-				continue
-			}
-			if c < 0x20 {
-				if !allocated {
-					sb.Grow(len(text) + 16)
-					sb.WriteString(text[:i])
-					allocated = true
-				}
-				switch c {
-				case '\n':
-					sb.WriteString(`\n`)
-				case '\r':
-					sb.WriteString(`\r`)
-				case '\t':
-					sb.WriteString(`\t`)
-				case '\b':
-					sb.WriteString(`\b`)
-				case '\f':
-					sb.WriteString(`\f`)
-				default:
-					sb.WriteString(`\u00`)
-					sb.WriteByte(hexDigits[c>>4])
-					sb.WriteByte(hexDigits[c&0x0f])
-				}
-				continue
-			}
-			if allocated {
+		if !inString {
+			if c == '"' {
+				inString = true
+				quoteChar = '"'
+				sb.WriteByte('"')
+			} else if c == '\'' {
+				inString = true
+				quoteChar = '\''
+				sb.WriteByte('"')
+			} else {
 				sb.WriteByte(c)
 			}
+			i++
 			continue
 		}
-		if c == '"' || c == '\'' {
-			inString = true
-			quoteChar = c
+
+		if c == '\\' {
+			if i+1 < n {
+				next := text[i+1]
+				if quoteChar == '\'' && next == '\'' {
+					sb.WriteByte('\'')
+				} else if next < 0x20 {
+					sb.WriteString(`\\`)
+					writeEscapedControl(&sb, next)
+				} else {
+					sb.WriteByte('\\')
+					sb.WriteByte(next)
+				}
+				i += 2
+				continue
+			}
+			sb.WriteByte('\\')
+			i++
+			continue
 		}
-		if allocated {
-			sb.WriteByte(c)
+
+		if c == quoteChar {
+			inString = false
+			quoteChar = 0
+			sb.WriteByte('"')
+			i++
+			continue
 		}
-	}
-	if !allocated {
-		return text
+
+		if quoteChar == '\'' && c == '"' {
+			sb.WriteString(`\"`)
+			i++
+			continue
+		}
+
+		if c < 0x20 {
+			writeEscapedControl(&sb, c)
+			i++
+			continue
+		}
+
+		sb.WriteByte(c)
+		i++
 	}
 	return sb.String()
 }
@@ -285,8 +245,7 @@ func repairJSONLiterals(s string) string {
 	repaired = replaceWordLiteral(repaired, "True", "true")
 	repaired = replaceWordLiteral(repaired, "False", "false")
 	repaired = replaceWordLiteral(repaired, "None", "null")
-	repaired = convertSingleQuotes(repaired)
-	repaired = escapeControlCharsInStrings(repaired)
+	repaired = repairJSONStrings(repaired)
 	return repaired
 }
 
