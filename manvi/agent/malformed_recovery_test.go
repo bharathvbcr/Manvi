@@ -346,3 +346,164 @@ func TestOpenAICompatMalformedRecoveryCoalescesUserTurnsAndPreservesInvariant(t 
 		t.Fatalf("Final = %q, want %q", out.Final.Text(), "recovered cleanly")
 	}
 }
+
+func TestRepeatedSchemaValidationFailuresNarrowToolsEscalateEffortAndExhaust(t *testing.T) {
+	turns := []replay.Turn{
+		toolTurn("s1", "strict_core", `{"depth":"abc"}`),
+		toolTurn("s2", "strict_core", `{"depth":"1.5"}`),
+		toolTurn("s3", "strict_core", `{"depth":99}`),
+		toolTurn("s4", "strict_core", `{"depth":99}`),
+		textTurn("unreachable"),
+	}
+	h := buildOn(t, localLadder(), turns, func(c *Config) {
+		c.Effort, c.EffortCeiling, c.MaxSteps = "low", "high", 50
+	})
+	if err := h.tools.Register(tools.Tool{
+		Schema: llm.ToolSchema{
+			Name:        "strict_core",
+			Description: "core tool with strict schema",
+			InputSchema: json.RawMessage(`{
+				"type": "object",
+				"required": ["depth"],
+				"additionalProperties": false,
+				"properties": {
+					"depth": {"type": "integer", "minimum": 1, "maximum": 10}
+				}
+			}`),
+		},
+		Group: tools.GroupCore,
+		Handler: func(context.Context, tools.Call) tools.Result {
+			return tools.Result{Text: "ok"}
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.tools.Register(tools.Tool{
+		Schema: llm.ToolSchema{
+			Name:        "extra_git",
+			Description: "non-core tool",
+			InputSchema: json.RawMessage(`{"type":"object","properties":{}}`),
+		},
+		Group:    tools.GroupGit,
+		Extended: true,
+		Handler: func(context.Context, tools.Call) tools.Result {
+			return tools.Result{Text: "git ok"}
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := h.loop.Run(context.Background(), userMsg("go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !out.MalformedExhausted {
+		t.Fatalf("expected MalformedExhausted=true, got %+v", out)
+	}
+	if out.MalformedExhaustedReason != malformedReasonConsecutive {
+		t.Fatalf("MalformedExhaustedReason = %q, want %q", out.MalformedExhaustedReason, malformedReasonConsecutive)
+	}
+	if !out.ToolSurfaceNarrowed {
+		t.Fatalf("expected ToolSurfaceNarrowed=true after 2nd consecutive schema failure")
+	}
+	if !h.loop.turnCoreToolsOnly.Load() {
+		t.Fatalf("expected turnCoreToolsOnly to be active")
+	}
+	if out.Steps != maxMalformedRetries {
+		t.Fatalf("Steps = %d, want %d", out.Steps, maxMalformedRetries)
+	}
+	if out.EffortRaised < 1 {
+		t.Fatalf("EffortRaised = %d, want >= 1", out.EffortRaised)
+	}
+	gotEfforts := efforts(h)
+	wantEfforts := []string{"low", "low", "medium"}
+	if len(gotEfforts) != len(wantEfforts) {
+		t.Fatalf("efforts = %v, want %v", gotEfforts, wantEfforts)
+	}
+	for i, want := range wantEfforts {
+		if gotEfforts[i] != want {
+			t.Errorf("request[%d] effort = %q, want %q", i, gotEfforts[i], want)
+		}
+	}
+	reqs := h.provider.Requests()
+	if len(reqs) != maxMalformedRetries {
+		t.Fatalf("requests = %d, want %d", len(reqs), maxMalformedRetries)
+	}
+	if len(reqs[0].Tools) != 2 || len(reqs[1].Tools) != 2 {
+		t.Errorf("expected 2 tools before narrowing, got step1=%d step2=%d", len(reqs[0].Tools), len(reqs[1].Tools))
+	}
+	if len(reqs[2].Tools) != 1 || reqs[2].Tools[0].Name != "strict_core" {
+		t.Errorf("expected step 3 to be narrowed to core tool strict_core, got %+v", reqs[2].Tools)
+	}
+}
+
+func TestOrdinaryRuntimeToolErrorsDoNotAdvanceMalformedRecovery(t *testing.T) {
+	turns := []replay.Turn{
+		toolTurn("r1", "read_item", `{"path":"missing1.go"}`),
+		toolTurn("r2", "read_item", `{"path":"missing2.go"}`),
+		toolTurn("r3", "read_item", `{"path":"missing3.go"}`),
+		toolTurn("r4", "read_item", `{"path":"missing4.go"}`),
+		textTurn("done"),
+	}
+	h := buildOn(t, localLadder(), turns, func(c *Config) {
+		c.Effort, c.EffortCeiling, c.MaxSteps = "low", "high", 50
+	})
+	if err := h.tools.Register(tools.Tool{
+		Schema: llm.ToolSchema{
+			Name:        "read_item",
+			Description: "read an item",
+			InputSchema: json.RawMessage(`{
+				"type": "object",
+				"required": ["path"],
+				"additionalProperties": false,
+				"properties": {"path": {"type": "string"}}
+			}`),
+		},
+		Group: tools.GroupCore,
+		Handler: func(_ context.Context, call tools.Call) tools.Result {
+			var a struct {
+				Path string `json:"path"`
+			}
+			_ = json.Unmarshal(call.Arguments, &a)
+			return tools.Errorf("file not found: %s", a.Path)
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.tools.Register(tools.Tool{
+		Schema: llm.ToolSchema{
+			Name:        "extra_git",
+			Description: "non-core tool",
+			InputSchema: json.RawMessage(`{"type":"object","properties":{}}`),
+		},
+		Group:    tools.GroupGit,
+		Extended: true,
+		Handler: func(context.Context, tools.Call) tools.Result {
+			return tools.Result{Text: "git ok"}
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := h.loop.Run(context.Background(), userMsg("go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.MalformedExhausted {
+		t.Fatalf("ordinary runtime tool errors must not trigger MalformedExhausted")
+	}
+	if out.ToolSurfaceNarrowed {
+		t.Fatalf("ordinary runtime tool errors must not narrow tool surface")
+	}
+	if out.Steps != 5 {
+		t.Fatalf("Steps = %d, want 5", out.Steps)
+	}
+	if out.Final.Text() != "done" {
+		t.Fatalf("Final = %q, want done", out.Final.Text())
+	}
+	for _, e := range h.log.Events() {
+		if e.Type == session.MalformedRecovery {
+			t.Fatalf("unexpected MalformedRecovery event for ordinary runtime tool errors: %s", string(e.Data))
+		}
+	}
+}

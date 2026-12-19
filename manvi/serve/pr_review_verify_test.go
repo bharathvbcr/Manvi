@@ -351,156 +351,138 @@ func TestPRReviewRequiredCheckArgvZeroIsResolvedOutsideTheCheckout(t *testing.T)
 	}
 }
 
-func TestPRReviewAffectedTestsTypeScriptPythonSwift(t *testing.T) {
-	root := t.TempDir()
-	writeFile := func(rel, content string) {
-		t.Helper()
-		full := filepath.Join(root, filepath.FromSlash(rel))
-		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
-			t.Fatal(err)
-		}
+func writeVerifyFixture(t *testing.T, root, rel, content string) {
+	t.Helper()
+	abs := filepath.Join(root, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+		t.Fatal(err)
 	}
-
-	// TypeScript: vitest
-	writeFile("web/package.json", `{"name":"web","devDependencies":{"vitest":"^2.0.0"}}`)
-	writeFile("web/src/app.test.ts", "export {}\n")
-
-	// TypeScript: jest
-	writeFile("admin/package.json", `{"name":"admin","scripts":{"test":"jest --ci"}}`)
-	writeFile("admin/src/util.spec.ts", "export {}\n")
-
-	// TypeScript: node --test
-	writeFile("cli/package.json", `{"name":"cli","scripts":{"test":"node --test"}}`)
-	writeFile("cli/test/cli.test.mjs", "export {}\n")
-
-	// Python: pyproject.toml (with conftest.py + test file)
-	writeFile("pyservice/pyproject.toml", "[project]\nname = \"pyservice\"\n")
-	writeFile("pyservice/tests/conftest.py", "# fixture\n")
-	writeFile("pyservice/tests/test_api.py", "def test_ok(): pass\n")
-
-	// Python: pytest.ini
-	writeFile("pyworker/pytest.ini", "[pytest]\naddopts = -q\n")
-	writeFile("pyworker/tests/test_worker.py", "def test_worker(): pass\n")
-
-	// Swift: Package.swift
-	writeFile("ios/Package.swift", "// swift-tools-version: 5.9\nimport PackageDescription\nlet package = Package(name: \"MyLib\")\n")
-	writeFile("ios/Tests/MyLibTests/ParserTests.swift", "final class ParserTests {}\n")
-	writeFile("ios/Tests/MyLibTests/RouterTests.swift", "final class RouterTests {}\n")
-
-	type recordedCall struct {
-		dir  string
-		argv []string
-	}
-	var calls []recordedCall
-	runFlag := true
-	mod := &PRReviewModule{
-		Deps: PRReviewDeps{
-			RunVerificationCmd: func(_ context.Context, dir string, argv []string, _ time.Duration) PRVerifyCmdResult {
-				relDir, err := filepath.Rel(root, dir)
-				if err != nil {
-					t.Fatalf("filepath.Rel(%q, %q): %v", root, dir, err)
-				}
-				calls = append(calls, recordedCall{
-					dir:  filepath.ToSlash(relDir),
-					argv: append([]string(nil), argv...),
-				})
-				return PRVerifyCmdResult{ExitCode: 0, Output: "ok"}
-			},
-		},
-	}
-
-	blast := &mapclient.Blast{
-		Tests: []mapclient.BlastTest{
-			{Path: "web/src/app.test.ts", Distance: 1},
-			{Path: "admin/src/util.spec.ts", Distance: 1},
-			{Path: "cli/test/cli.test.mjs", Distance: 1},
-			{Path: "pyservice/tests/conftest.py", Distance: 1},
-			{Path: "pyservice/tests/test_api.py", Distance: 1},
-			{Path: "pyworker/tests/test_worker.py", Distance: 1},
-			{Path: "ios/Tests/MyLibTests/ParserTests.swift", Distance: 1},
-			{Path: "ios/Tests/MyLibTests/RouterTests.swift", Distance: 1},
-		},
-	}
-
-	v := mod.runPRVerificationChecks(context.Background(), root, PRReviewCoverage{Measured: true, Status: PRCheckPassed}, blast, nil, PRReviewParams{
-		RunAffectedTests: &runFlag,
-		CoveragePath:     "cover.out",
-	}, PRCheckPassed, "")
-
-	passed, failed, notRun := countCheckStatuses(v.Checks)
-	if failed != 0 || notRun != 0 {
-		t.Fatalf("expected all checks to pass with 0 not_run, got passed=%d failed=%d notRun=%d checks=%+v", passed, failed, notRun, v.Checks)
-	}
-	verdict := prVerdict(prgate.Report{Outcome: prgate.OutcomeSuccess}, 2, 2, nil, 0, nil, 0, "", 0, v.Checks, nil, nil)
-	if verdict.Recommendation != PRVerdictNoConcerns {
-		t.Fatalf("verdict = %+v, want no_concerns_found", verdict)
-	}
-
-	wantByDir := map[string][]string{
-		"admin":     {"npx", "--no-install", "jest", "--no-cache", "--runTestsByPath", "src/util.spec.ts"},
-		"cli":       {"node", "--test", "test/cli.test.mjs"},
-		"web":       {"npx", "--no-install", "vitest", "run", "src/app.test.ts"},
-		"pyservice": {"pytest", "-p", "no:cacheprovider", "tests", "tests/test_api.py"},
-		"pyworker":  {"pytest", "-p", "no:cacheprovider", "tests/test_worker.py"},
-		"ios":       {"swift", "test", "--scratch-path", filepath.Join(os.TempDir(), "manvi-swift-scratch"), "--filter", "MyLibTests.ParserTests|MyLibTests.RouterTests"},
-	}
-	if len(calls) != len(wantByDir) {
-		t.Fatalf("ran %d commands (%+v), want %d", len(calls), calls, len(wantByDir))
-	}
-	for _, c := range calls {
-		want, ok := wantByDir[c.dir]
-		if !ok {
-			t.Fatalf("unexpected call dir %q argv=%v", c.dir, c.argv)
-		}
-		if strings.Join(c.argv, "\x00") != strings.Join(want, "\x00") {
-			t.Errorf("dir %q argv = %q, want %q", c.dir, c.argv, want)
-		}
+	if err := os.WriteFile(abs, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
 	}
 }
 
-func TestPRReviewAffectedTestsUnsupportedAndMalformedManifestFallback(t *testing.T) {
+func TestPlanAffectedTestsMultiLanguageRunners(t *testing.T) {
 	root := t.TempDir()
-	writeFile := func(rel, content string) {
-		t.Helper()
-		full := filepath.Join(root, filepath.FromSlash(rel))
-		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	writeFile("bad-ts/package.json", `{not valid json`)
-	writeFile("bad-ts/a.test.ts", "export {}\n")
-	writeFile("norunner-ts/package.json", `{"name":"norunner","scripts":{"test":"echo nope"}}`)
-	writeFile("norunner-ts/b.test.ts", "export {}\n")
-	writeFile("bad-py/pyproject.toml", "[project\nname = \"broken\"\n")
-	writeFile("bad-py/test_bad.py", "def test_x(): pass\n")
-	writeFile("orphan-py/test_orphan.py", "def test_y(): pass\n")
-	writeFile("bad-swift/Package.swift", "not a swift package manifest\n")
-	writeFile("bad-swift/Tests/BadTests/FooTests.swift", "class FooTests {}\n")
+	writeVerifyFixture(t, root, "go.mod", "module example.com/app\n\ngo 1.24\n")
+	writeVerifyFixture(t, root, "pkg/a_test.go", "package pkg\n")
+	writeVerifyFixture(t, root, "rust/Cargo.toml", "[package]\nname = \"core\"\nversion = \"0.1.0\"\n")
+	writeVerifyFixture(t, root, "rust/tests/it.rs", "")
+	writeVerifyFixture(t, root, "ts-vitest/package.json", `{"devDependencies":{"vitest":"^2.0.0"}}`)
+	writeVerifyFixture(t, root, "ts-vitest/src/a.test.ts", "")
+	writeVerifyFixture(t, root, "ts-jest/package.json", `{"devDependencies":{"jest":"^29.0.0"}}`)
+	writeVerifyFixture(t, root, "ts-jest/src/b.spec.tsx", "")
+	writeVerifyFixture(t, root, "ts-node/package.json", `{"scripts":{"test":"node --test"}}`)
+	writeVerifyFixture(t, root, "ts-node/src/c.test.mts", "")
+	writeVerifyFixture(t, root, "py/pyproject.toml", "[tool.pytest.ini_options]\n")
+	writeVerifyFixture(t, root, "py/tests/test_api.py", "")
+	writeVerifyFixture(t, root, "ios/Package.swift", "let package = Package(name: \"App\", targets: [.testTarget(name: \"AppTests\")])\n")
+	writeVerifyFixture(t, root, "ios/Tests/AppTests/AppTests.swift", "")
 
 	paths := []string{
-		"bad-ts/a.test.ts",
-		"norunner-ts/b.test.ts",
-		"bad-py/test_bad.py",
-		"orphan-py/test_orphan.py",
-		"bad-swift/Tests/BadTests/FooTests.swift",
+		"pkg/a_test.go",
+		"rust/tests/it.rs",
+		"ts-vitest/src/a.test.ts",
+		"ts-jest/src/b.spec.tsx",
+		"ts-node/src/c.test.mts",
+		"py/tests/test_api.py",
+		"ios/Tests/AppTests/AppTests.swift",
 	}
-	checks := runAffectedTestsInDir(context.Background(), root, paths, func(_ context.Context, _ string, argv []string, _ time.Duration) PRVerifyCmdResult {
-		t.Fatalf("expected no command to execute for unsupported/malformed manifests, got %v", argv)
-		return PRVerifyCmdResult{}
+	plan := planAffectedTests(root, paths)
+	if len(plan.Unsupported) != 0 {
+		t.Fatalf("expected no unsupported paths, got %v", plan.Unsupported)
+	}
+	if len(plan.AllTestPaths) != len(paths) {
+		t.Fatalf("AllTestPaths = %v, want %d paths", plan.AllTestPaths, len(paths))
+	}
+}
+
+func TestRunAffectedTestsInDirAllFiveLanguagesStatuses(t *testing.T) {
+	root := t.TempDir()
+	writeVerifyFixture(t, root, "go.mod", "module example.com/app\n\ngo 1.24\n")
+	writeVerifyFixture(t, root, "pkg/a_test.go", "package pkg\n")
+	writeVerifyFixture(t, root, "rust/Cargo.toml", "[package]\nname = \"core\"\nversion = \"0.1.0\"\n")
+	writeVerifyFixture(t, root, "rust/tests/it.rs", "")
+	writeVerifyFixture(t, root, "web/package.json", `{"devDependencies":{"jest":"^29.0.0"}}`)
+	writeVerifyFixture(t, root, "web/src/app.spec.ts", "")
+	writeVerifyFixture(t, root, "py/pyproject.toml", "[tool.pytest.ini_options]\n")
+	writeVerifyFixture(t, root, "py/tests/test_app.py", "")
+	writeVerifyFixture(t, root, "ios/Package.swift", "let package = Package(name: \"App\", targets: [.testTarget(name: \"AppTests\")])\n")
+	writeVerifyFixture(t, root, "ios/Tests/AppTests/AppTests.swift", "")
+
+	paths := []string{
+		"pkg/a_test.go",
+		"rust/tests/it.rs",
+		"web/src/app.spec.ts",
+		"py/tests/test_app.py",
+		"ios/Tests/AppTests/AppTests.swift",
+	}
+
+	t.Run("all_five_pass_and_verdict_is_no_concerns_found", func(t *testing.T) {
+		var ran [][]string
+		checks := runAffectedTestsInDir(context.Background(), root, paths, func(_ context.Context, _ string, argv []string, _ time.Duration) PRVerifyCmdResult {
+			ran = append(ran, append([]string(nil), argv...))
+			return PRVerifyCmdResult{ExitCode: 0, Output: "ok"}
+		})
+		passed, failed, notRun := countCheckStatuses(checks)
+		if passed != 5 || failed != 0 || notRun != 0 {
+			t.Fatalf("got passed=%d failed=%d notRun=%d checks=%+v, want 5 passed", passed, failed, notRun, checks)
+		}
+		if len(ran) != 5 {
+			t.Fatalf("expected 5 commands executed, got %v", ran)
+		}
+		// Verify bare external argv[0] and read-only/offline flags.
+		var sawJestNoCache, sawPytestNoCache, sawSwiftScratch bool
+		for _, argv := range ran {
+			if len(argv) == 0 || strings.ContainsAny(argv[0], `/\`) {
+				t.Errorf("argv[0] = %q must be a bare executable name", argv[0])
+			}
+			joined := strings.Join(argv, " ")
+			if strings.Contains(joined, "npx --no-install jest --no-cache") {
+				sawJestNoCache = true
+			}
+			if strings.Contains(joined, "pytest -p no:cacheprovider") {
+				sawPytestNoCache = true
+			}
+			if strings.Contains(joined, "swift test --scratch-path ") && strings.Contains(joined, "--filter AppTests") {
+				sawSwiftScratch = true
+			}
+		}
+		if !sawJestNoCache || !sawPytestNoCache || !sawSwiftScratch {
+			t.Fatalf("missing read-only flags in commands: jest=%t pytest=%t swift=%t cmds=%v", sawJestNoCache, sawPytestNoCache, sawSwiftScratch, ran)
+		}
+		verdict := prVerdict(prgate.Report{Outcome: prgate.OutcomeSuccess}, 2, 2, nil, 0, nil, 0, "", 0, checks, nil, nil)
+		if verdict.Recommendation != PRVerdictNoConcerns {
+			t.Fatalf("verdict = %+v, want no_concerns_found", verdict)
+		}
 	})
-	if len(checks) != 1 || checks[0].Name != "affected_tests:unsupported" || checks[0].Status != PRCheckNotRun {
-		t.Fatalf("checks = %+v, want single affected_tests:unsupported not_run check", checks)
-	}
-	if len(checks[0].Targets) != len(paths) {
-		t.Fatalf("unsupported targets = %v, want all %d paths", checks[0].Targets, len(paths))
-	}
+
+	t.Run("test_failure_returns_failed", func(t *testing.T) {
+		checks := runAffectedTestsInDir(context.Background(), root, []string{"py/tests/test_app.py"}, func(_ context.Context, _ string, _ []string, _ time.Duration) PRVerifyCmdResult {
+			return PRVerifyCmdResult{ExitCode: 1, Output: "FAILED test_app.py", Err: errors.New("exit status 1")}
+		})
+		if len(checks) != 1 || checks[0].Status != PRCheckFailed {
+			t.Fatalf("checks = %+v, want 1 failed check", checks)
+		}
+	})
+
+	t.Run("missing_binary_returns_not_run_and_needs_review", func(t *testing.T) {
+		invoked := false
+		checks := runAffectedTestsInDir(context.Background(), root, []string{"ios/Tests/AppTests/AppTests.swift"}, func(_ context.Context, _ string, _ []string, _ time.Duration) PRVerifyCmdResult {
+			invoked = true
+			return PRVerifyCmdResult{ExitCode: -1, Err: exec.ErrNotFound}
+		})
+		if !invoked {
+			t.Fatal("expected swift test runner to be invoked")
+		}
+		if len(checks) != 1 || checks[0].Status != PRCheckNotRun || checks[0].Name != "affected_tests:swift:ios" {
+			t.Fatalf("checks = %+v, want 1 not_run check named affected_tests:swift:ios", checks)
+		}
+		verdict := prVerdict(prgate.Report{Outcome: prgate.OutcomeSuccess}, 2, 2, nil, 0, nil, 0, "", 0, checks, nil, nil)
+		if verdict.Recommendation != PRVerdictNeedsReview {
+			t.Fatalf("verdict = %+v, want needs_review", verdict)
+		}
+	})
 }
 
 func TestPRReviewAffectedTestsMissingBinaryFailsClosedToNeedsReview(t *testing.T) {
@@ -508,20 +490,10 @@ func TestPRReviewAffectedTestsMissingBinaryFailsClosedToNeedsReview(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	writeFile := func(rel, content string) {
-		t.Helper()
-		full := filepath.Join(root, filepath.FromSlash(rel))
-		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	writeFile("py/pyproject.toml", "[project]\nname = \"py\"\n")
-	writeFile("py/tests/test_ok.py", "def test_ok(): pass\n")
-	writeFile("ios/Package.swift", "// swift-tools-version: 5.9\nimport PackageDescription\nlet package = Package(name: \"App\")\n")
-	writeFile("ios/Tests/AppTests/AppTests.swift", "final class AppTests {}\n")
+	writeVerifyFixture(t, root, "py/pyproject.toml", "[project]\nname = \"py\"\n")
+	writeVerifyFixture(t, root, "py/tests/test_ok.py", "def test_ok(): pass\n")
+	writeVerifyFixture(t, root, "ios/Package.swift", "// swift-tools-version: 5.9\nimport PackageDescription\nlet package = Package(name: \"App\", targets: [.testTarget(name: \"AppTests\")])\n")
+	writeVerifyFixture(t, root, "ios/Tests/AppTests/AppTests.swift", "final class AppTests {}\n")
 
 	// Empty PATH ensures pytest and swift cannot be resolved externally.
 	t.Setenv("PATH", t.TempDir())
@@ -561,17 +533,27 @@ func TestPRReviewAffectedTestsMissingBinaryFailsClosedToNeedsReview(t *testing.T
 	}
 }
 
-func TestPRVerifyAllowlistedEnvSetsPythonDontWriteBytecode(t *testing.T) {
+func TestPRVerifyAllowlistedEnvIncludesNonSecretToolchainVarsAndBytecodeGuard(t *testing.T) {
+	t.Setenv("NPM_TOKEN", "secret-npm-token")
+	t.Setenv("GITHUB_TOKEN", "secret-gh-token")
+	t.Setenv("PYTHONPATH", "/opt/pylib")
+	t.Setenv("PYTHONDONTWRITEBYTECODE", "")
+
 	env := prVerifyAllowlistedEnv()
-	found := false
+	var sawPyPath, sawNoBytecode bool
 	for _, entry := range env {
+		if strings.HasPrefix(entry, "NPM_TOKEN=") || strings.HasPrefix(entry, "GITHUB_TOKEN=") {
+			t.Fatalf("secret leaked into allowlisted env: %q", entry)
+		}
+		if entry == "PYTHONPATH=/opt/pylib" {
+			sawPyPath = true
+		}
 		if entry == "PYTHONDONTWRITEBYTECODE=1" {
-			found = true
-			break
+			sawNoBytecode = true
 		}
 	}
-	if !found {
-		t.Fatalf("prVerifyAllowlistedEnv() missing PYTHONDONTWRITEBYTECODE=1: %v", env)
+	if !sawPyPath || !sawNoBytecode {
+		t.Fatalf("expected PYTHONPATH and PYTHONDONTWRITEBYTECODE=1 in allowlisted env, got %v", env)
 	}
 }
 

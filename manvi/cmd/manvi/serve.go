@@ -102,6 +102,10 @@ func serveCommand(out io.Writer, reg *flags.Registry, args []string) error {
 // exitStatus so the same lines also reach the durable log. It is never stdout,
 // which carries nothing but protocol.
 func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string) error {
+	return serveCommandRun(out, notes, func() (*flags.Registry, error) { return reg, nil }, args)
+}
+
+func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, error), args []string) error {
 	posture := serve.PostureHost
 	workbenchDB := ""
 	legacyWorkbenchCRUD := false
@@ -133,6 +137,9 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 				}
 			}
 			return fmt.Errorf("--attach cannot be combined with %q", args[0])
+		}
+		if _, err := loadReg(); err != nil {
+			return err
 		}
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM) //nolint:gocritic // CLI attach entry point originates the signal-bound root context
 		defer stop()
@@ -192,6 +199,10 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 		}
 	}
 	if err := serve.ValidateHostResourceConfig(hostResourceCfg); err != nil {
+		return err
+	}
+	reg, err := loadReg()
+	if err != nil {
 		return err
 	}
 
