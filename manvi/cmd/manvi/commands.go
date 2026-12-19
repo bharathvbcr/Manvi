@@ -22,12 +22,22 @@ type dispatchEnv struct {
 	stateRefusal error
 }
 
+// helpResolver inspects subcommand arguments (excluding the subcommand name)
+// before environment validation, config loading, or repository scaffolding.
+//
+// Return values:
+//   - (true, nil):  help was printed to out; caller should return nil.
+//   - (true, err):  a pre-help argument error occurred; caller should return err.
+//   - (false, nil): not a help request; continue normal startup and dispatch.
+type helpResolver func(out io.Writer, args []string) (handled bool, err error)
+
 // cliCommand binds a structured clidocs.CommandSpec to its execution handler
 // in cmd/manvi so usage text, preparesRepository, subcommand dispatch, and
 // generated CLI docs share one canonical command table.
 type cliCommand struct {
 	spec clidocs.CommandSpec
 	run  func(env *dispatchEnv, cmdName string, args []string) error
+	help helpResolver
 }
 
 var cliCommandHandlers = map[string]func(env *dispatchEnv, cmdName string, args []string) error{
@@ -133,18 +143,115 @@ var cliCommandHandlers = map[string]func(env *dispatchEnv, cmdName string, args 
 	},
 }
 
+// cliCommandHelpResolvers overrides pre-config help resolution for commands
+// that own dedicated usage text, custom flag-order validation, or opt out of
+// pre-dispatch help. Commands absent from this map receive defaultHelpResolver.
+var cliCommandHelpResolvers = map[string]helpResolver{
+	"review":  staticHelpResolver(reviewUsage),
+	"logs":    staticHelpWordResolver(logsUsage),
+	"acp":     staticHelpResolver(acpUsage),
+	"run":     resolveRunHelp,
+	"reflect": staticHelpResolver(reflectUsage),
+	"serve":   staticHelpWordResolver(serveUsage),
+	"use":     resolveUseHelp,
+	"sandbox": resolveSandboxHelp,
+	"tui":     resolveTUIHelp,
+	// `tools` stdout is parsed by hosts, so anything other than `--json` is
+	// refused with nothing written (TestAdvB25ToolsRefusesLookAlikeAndFormVariants).
+	"tools": nil,
+}
+
+func staticHelpResolver(text string) helpResolver {
+	return func(out io.Writer, args []string) (bool, error) {
+		if !helpRequested(args) {
+			return false, nil
+		}
+		_, err := fmt.Fprint(out, text)
+		return true, err
+	}
+}
+
+func staticHelpWordResolver(text string) helpResolver {
+	return func(out io.Writer, args []string) (bool, error) {
+		if !helpRequestedOrWord(args) {
+			return false, nil
+		}
+		_, err := fmt.Fprint(out, text)
+		return true, err
+	}
+}
+
+func helpRequestedOrWord(args []string) bool {
+	for _, a := range args {
+		switch a {
+		case "--":
+			return false
+		case "-h", "--help", "help":
+			return true
+		}
+	}
+	return false
+}
+
+func resolveUseHelp(out io.Writer, args []string) (bool, error) {
+	if !helpRequested(args) && !(len(args) == 1 && args[0] == "help") {
+		return false, nil
+	}
+	_, err := fmt.Fprintln(out, useUsage)
+	return true, err
+}
+
+func defaultHelpResolver(spec clidocs.CommandSpec) helpResolver {
+	return func(out io.Writer, args []string) (bool, error) {
+		if !helpRequested(args) {
+			return false, nil
+		}
+		if lines := clidocs.FormatCommandUsage(spec.Name); lines != "" {
+			_, err := fmt.Fprint(out, "usage:\n"+lines)
+			return true, err
+		}
+		return false, nil
+	}
+}
+
 var cliCommands = buildCLICommands()
 
 func buildCLICommands() []cliCommand {
 	specs := clidocs.Commands()
 	cmds := make([]cliCommand, 0, len(specs))
 	for _, spec := range specs {
+		resolver, ok := cliCommandHelpResolvers[spec.Name]
+		if !ok {
+			resolver = defaultHelpResolver(spec)
+		}
 		cmds = append(cmds, cliCommand{
 			spec: spec,
 			run:  cliCommandHandlers[spec.Name],
+			help: resolver,
 		})
 	}
 	return cmds
+}
+
+func resolveCommandHelp(out io.Writer, args []string) (bool, error) {
+	if len(args) == 0 {
+		return false, nil
+	}
+	if isLeadingTUIFlag(args[0]) {
+		return resolveTUIHelp(out, args)
+	}
+	if len(args) < 2 {
+		return false, nil
+	}
+	for _, cmd := range cliCommands {
+		if cmd.spec.Matches(args[0]) {
+			if cmd.help == nil {
+				return false, nil
+			}
+			return cmd.help(out, args[1:])
+		}
+	}
+	return false, nil
 }
 
 func dispatchCommand(env *dispatchEnv, args []string) error {

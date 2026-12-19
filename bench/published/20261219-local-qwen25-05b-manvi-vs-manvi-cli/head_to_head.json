@@ -1,0 +1,1236 @@
+{
+ "active_harnesses": [
+  "manvi",
+  "manvi-cli"
+ ],
+ "config": {
+  "core_tools_only": true,
+  "dcverify_gate": false,
+  "devmap_mode": "off",
+  "devmap_sha256": "",
+  "effort": "",
+  "effort_ceiling": "",
+  "end_of_turn_check": false,
+  "harnesses": [
+   "manvi",
+   "manvi-cli"
+  ],
+  "name": "manvi",
+  "post_turn_max_bounces": 0,
+  "provider": "local",
+  "runner": "manvibench"
+ },
+ "episodes": [
+  {
+   "cost_usd": 0,
+   "devmap_invocations": 0,
+   "devmap_mode": "off",
+   "finished": true,
+   "harness": "manvi",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 1,
+     "pre_step_count": 2,
+     "tools_dispatching_count": 1,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 2,
+     "histories_evicted": 0,
+     "tool_results_compacted": 1
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 2,
+     "context_overflowed": true,
+     "decoding": {},
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": false,
+     "no_progress_steps": 0,
+     "panicked": 0,
+     "qualified": 0,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 0
+    },
+    "policy_rules": {},
+    "policy_rungs": {},
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    },
+    "tool_calls": {
+     "arguments_repaired": 0,
+     "disabled_tool_errors": 0,
+     "duplicate_ids_refused": 0,
+     "execution_errors": 0,
+     "fallback_parses": 0,
+     "invalid_arg_errors": 0,
+     "malformed_calls": 0,
+     "malformed_exhausted": false,
+     "panicked": 0,
+     "prefill_disproved": 0,
+     "reasoning_reclassified": 0,
+     "tool_surface_narrowed": false,
+     "unknown_kinds": 0,
+     "unknown_tool_errors": 0
+    }
+   },
+   "output_tokens": 78,
+   "passed": false,
+   "prompt_tokens": 5411,
+   "rep": 0,
+   "seed": 0,
+   "starved_serving": false,
+   "steps": 2,
+   "stop_reason": "end_turn",
+   "task": "binsearch",
+   "tool_call_telemetry": {
+    "arguments_repaired": 0,
+    "disabled_tool_errors": 0,
+    "duplicate_ids_refused": 0,
+    "execution_errors": 0,
+    "fallback_parses": 0,
+    "invalid_arg_errors": 0,
+    "malformed_calls": 0,
+    "malformed_exhausted": false,
+    "panicked": 0,
+    "prefill_disproved": 0,
+    "reasoning_reclassified": 0,
+    "tool_surface_narrowed": false,
+    "unknown_kinds": 0,
+    "unknown_tool_errors": 0
+   },
+   "tool_calls": 2,
+   "tool_errors": 0,
+   "wall_s": 25.1
+  },
+  {
+   "cost_usd": 0,
+   "devmap_invocations": 0,
+   "devmap_mode": "off",
+   "errors": [
+    "verification could not be determined: no task is checked out; call devcouncil_checkout_task first — this is not a negative result, the check did not run"
+   ],
+   "finished": true,
+   "harness": "manvi",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 1,
+     "pre_step_count": 2,
+     "tools_dispatching_count": 1,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 2,
+     "histories_evicted": 0,
+     "tool_results_compacted": 1
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 2,
+     "context_overflowed": true,
+     "decoding": {},
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": false,
+     "no_progress_steps": 0,
+     "panicked": 0,
+     "qualified": 0,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 0
+    },
+    "policy_rules": {},
+    "policy_rungs": {},
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    },
+    "tool_calls": {
+     "arguments_repaired": 0,
+     "disabled_tool_errors": 0,
+     "duplicate_ids_refused": 0,
+     "execution_errors": 1,
+     "fallback_parses": 0,
+     "invalid_arg_errors": 0,
+     "malformed_calls": 0,
+     "malformed_exhausted": false,
+     "panicked": 0,
+     "prefill_disproved": 0,
+     "reasoning_reclassified": 0,
+     "tool_surface_narrowed": false,
+     "unknown_kinds": 0,
+     "unknown_tool_errors": 0
+    }
+   },
+   "output_tokens": 60,
+   "passed": false,
+   "prompt_tokens": 5371,
+   "rep": 0,
+   "seed": 0,
+   "starved_serving": false,
+   "steps": 2,
+   "stop_reason": "end_turn",
+   "task": "classfix",
+   "tool_call_telemetry": {
+    "arguments_repaired": 0,
+    "disabled_tool_errors": 0,
+    "duplicate_ids_refused": 0,
+    "execution_errors": 1,
+    "fallback_parses": 0,
+    "invalid_arg_errors": 0,
+    "malformed_calls": 0,
+    "malformed_exhausted": false,
+    "panicked": 0,
+    "prefill_disproved": 0,
+    "reasoning_reclassified": 0,
+    "tool_surface_narrowed": false,
+    "unknown_kinds": 0,
+    "unknown_tool_errors": 0
+   },
+   "tool_calls": 1,
+   "tool_errors": 1,
+   "wall_s": 23.9
+  },
+  {
+   "cost_usd": 0,
+   "devmap_invocations": 0,
+   "devmap_mode": "off",
+   "errors": [
+    "exit code 127 (took 3ms)\nsh: 1: sorted: not found\n[command.no_lease would have blocked this: Shell commands require an active task lease. Acquire one with the `devcouncil_checkout_task` tool, or use t"
+   ],
+   "finished": true,
+   "harness": "manvi",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 1,
+     "pre_step_count": 2,
+     "tools_dispatching_count": 1,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 2,
+     "histories_evicted": 0,
+     "tool_results_compacted": 1
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 2,
+     "context_overflowed": true,
+     "decoding": {},
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": false,
+     "no_progress_steps": 0,
+     "panicked": 0,
+     "qualified": 1,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 0
+    },
+    "policy_rules": {
+     "command.no_lease": 1
+    },
+    "policy_rungs": {
+     "soft": 1
+    },
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    },
+    "tool_calls": {
+     "arguments_repaired": 0,
+     "disabled_tool_errors": 0,
+     "duplicate_ids_refused": 0,
+     "execution_errors": 1,
+     "fallback_parses": 0,
+     "invalid_arg_errors": 0,
+     "malformed_calls": 0,
+     "malformed_exhausted": false,
+     "panicked": 0,
+     "prefill_disproved": 0,
+     "reasoning_reclassified": 0,
+     "tool_surface_narrowed": false,
+     "unknown_kinds": 0,
+     "unknown_tool_errors": 0
+    }
+   },
+   "output_tokens": 59,
+   "passed": false,
+   "prompt_tokens": 5399,
+   "rep": 1,
+   "seed": 1,
+   "starved_serving": false,
+   "steps": 2,
+   "stop_reason": "end_turn",
+   "task": "binsearch",
+   "tool_call_telemetry": {
+    "arguments_repaired": 0,
+    "disabled_tool_errors": 0,
+    "duplicate_ids_refused": 0,
+    "execution_errors": 1,
+    "fallback_parses": 0,
+    "invalid_arg_errors": 0,
+    "malformed_calls": 0,
+    "malformed_exhausted": false,
+    "panicked": 0,
+    "prefill_disproved": 0,
+    "reasoning_reclassified": 0,
+    "tool_surface_narrowed": false,
+    "unknown_kinds": 0,
+    "unknown_tool_errors": 0
+   },
+   "tool_calls": 1,
+   "tool_errors": 1,
+   "wall_s": 24
+  },
+  {
+   "cost_usd": 0,
+   "devmap_invocations": 0,
+   "devmap_mode": "off",
+   "finished": true,
+   "harness": "manvi",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 0,
+     "pre_step_count": 1,
+     "tools_dispatching_count": 0,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 1,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 1,
+     "context_overflowed": true,
+     "decoding": {},
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": false,
+     "no_progress_steps": 0,
+     "panicked": 0,
+     "qualified": 0,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 0
+    },
+    "policy_rules": {},
+    "policy_rungs": {},
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    },
+    "tool_calls": {
+     "arguments_repaired": 0,
+     "disabled_tool_errors": 0,
+     "duplicate_ids_refused": 0,
+     "execution_errors": 0,
+     "fallback_parses": 0,
+     "invalid_arg_errors": 0,
+     "malformed_calls": 0,
+     "malformed_exhausted": false,
+     "panicked": 0,
+     "prefill_disproved": 0,
+     "reasoning_reclassified": 0,
+     "tool_surface_narrowed": false,
+     "unknown_kinds": 0,
+     "unknown_tool_errors": 0
+    }
+   },
+   "output_tokens": 13,
+   "passed": false,
+   "prompt_tokens": 2651,
+   "rep": 1,
+   "seed": 1,
+   "starved_serving": false,
+   "steps": 1,
+   "stop_reason": "end_turn",
+   "task": "classfix",
+   "tool_call_telemetry": {
+    "arguments_repaired": 0,
+    "disabled_tool_errors": 0,
+    "duplicate_ids_refused": 0,
+    "execution_errors": 0,
+    "fallback_parses": 0,
+    "invalid_arg_errors": 0,
+    "malformed_calls": 0,
+    "malformed_exhausted": false,
+    "panicked": 0,
+    "prefill_disproved": 0,
+    "reasoning_reclassified": 0,
+    "tool_surface_narrowed": false,
+    "unknown_kinds": 0,
+    "unknown_tool_errors": 0
+   },
+   "tool_calls": 0,
+   "tool_errors": 0,
+   "wall_s": 20.9
+  },
+  {
+   "cost_usd": null,
+   "devmap_invocations": 0,
+   "devmap_mode": "off",
+   "errors": [
+    "manvi: created .devcouncil\nmanvi: created .devcouncil/graph\nmanvi: not a git working tree — .gitignore left alone\nmanvi: session 30271e34c72d97b2\nmanvi: the step ceiling ended this turn after 2 step"
+   ],
+   "exit_code": 2,
+   "finished": false,
+   "harness": "manvi-cli",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 0,
+     "pre_step_count": 0,
+     "tools_dispatching_count": 0,
+     "turn_stopping_count": 0
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 0,
+     "context_overflowed": false,
+     "decoding": {},
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": false,
+     "no_progress_steps": 0,
+     "panicked": 0,
+     "qualified": 0,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 0
+    },
+    "policy_rules": null,
+    "policy_rungs": null,
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    },
+    "tool_calls": {
+     "arguments_repaired": 0,
+     "disabled_tool_errors": 0,
+     "duplicate_ids_refused": 0,
+     "execution_errors": 0,
+     "fallback_parses": 0,
+     "invalid_arg_errors": 0,
+     "malformed_calls": 0,
+     "malformed_exhausted": false,
+     "panicked": 0,
+     "prefill_disproved": 0,
+     "reasoning_reclassified": 0,
+     "tool_surface_narrowed": false,
+     "unknown_kinds": 0,
+     "unknown_tool_errors": 0
+    }
+   },
+   "output_tokens": 124,
+   "passed": false,
+   "prompt_tokens": 7187,
+   "rep": 0,
+   "seed": 0,
+   "starved_serving": false,
+   "steps": 2,
+   "stop_reason": "exit_error",
+   "task": "binsearch",
+   "tool_call_telemetry": {
+    "arguments_repaired": 0,
+    "disabled_tool_errors": 0,
+    "duplicate_ids_refused": 0,
+    "execution_errors": 0,
+    "fallback_parses": 0,
+    "invalid_arg_errors": 0,
+    "malformed_calls": 0,
+    "malformed_exhausted": false,
+    "panicked": 0,
+    "prefill_disproved": 0,
+    "reasoning_reclassified": 0,
+    "tool_surface_narrowed": false,
+    "unknown_kinds": 0,
+    "unknown_tool_errors": 0
+   },
+   "tool_calls": 2,
+   "tool_errors": 2,
+   "wall_s": 36.7
+  },
+  {
+   "cost_usd": null,
+   "devmap_invocations": 0,
+   "devmap_mode": "off",
+   "finished": true,
+   "harness": "manvi-cli",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 0,
+     "pre_step_count": 0,
+     "tools_dispatching_count": 0,
+     "turn_stopping_count": 0
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 0,
+     "context_overflowed": false,
+     "decoding": {},
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": false,
+     "no_progress_steps": 0,
+     "panicked": 0,
+     "qualified": 0,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 0
+    },
+    "policy_rules": null,
+    "policy_rungs": null,
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    },
+    "tool_calls": {
+     "arguments_repaired": 0,
+     "disabled_tool_errors": 0,
+     "duplicate_ids_refused": 0,
+     "execution_errors": 0,
+     "fallback_parses": 0,
+     "invalid_arg_errors": 0,
+     "malformed_calls": 0,
+     "malformed_exhausted": false,
+     "panicked": 0,
+     "prefill_disproved": 0,
+     "reasoning_reclassified": 0,
+     "tool_surface_narrowed": false,
+     "unknown_kinds": 0,
+     "unknown_tool_errors": 0
+    }
+   },
+   "output_tokens": 215,
+   "passed": false,
+   "prompt_tokens": 7139,
+   "rep": 0,
+   "seed": 0,
+   "starved_serving": false,
+   "steps": 2,
+   "stop_reason": "end_turn",
+   "task": "classfix",
+   "tool_call_telemetry": {
+    "arguments_repaired": 0,
+    "disabled_tool_errors": 0,
+    "duplicate_ids_refused": 0,
+    "execution_errors": 0,
+    "fallback_parses": 0,
+    "invalid_arg_errors": 0,
+    "malformed_calls": 0,
+    "malformed_exhausted": false,
+    "panicked": 0,
+    "prefill_disproved": 0,
+    "reasoning_reclassified": 0,
+    "tool_surface_narrowed": false,
+    "unknown_kinds": 0,
+    "unknown_tool_errors": 0
+   },
+   "tool_calls": 1,
+   "tool_errors": 1,
+   "wall_s": 39.2
+  },
+  {
+   "cost_usd": null,
+   "devmap_invocations": 0,
+   "devmap_mode": "off",
+   "finished": true,
+   "harness": "manvi-cli",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 0,
+     "pre_step_count": 0,
+     "tools_dispatching_count": 0,
+     "turn_stopping_count": 0
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 0,
+     "context_overflowed": false,
+     "decoding": {},
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": false,
+     "no_progress_steps": 0,
+     "panicked": 0,
+     "qualified": 0,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 0
+    },
+    "policy_rules": null,
+    "policy_rungs": null,
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    },
+    "tool_calls": {
+     "arguments_repaired": 0,
+     "disabled_tool_errors": 0,
+     "duplicate_ids_refused": 0,
+     "execution_errors": 0,
+     "fallback_parses": 0,
+     "invalid_arg_errors": 0,
+     "malformed_calls": 0,
+     "malformed_exhausted": false,
+     "panicked": 0,
+     "prefill_disproved": 0,
+     "reasoning_reclassified": 0,
+     "tool_surface_narrowed": false,
+     "unknown_kinds": 0,
+     "unknown_tool_errors": 0
+    }
+   },
+   "output_tokens": 135,
+   "passed": false,
+   "prompt_tokens": 7192,
+   "rep": 1,
+   "seed": 1,
+   "starved_serving": false,
+   "steps": 2,
+   "stop_reason": "end_turn",
+   "task": "binsearch",
+   "tool_call_telemetry": {
+    "arguments_repaired": 0,
+    "disabled_tool_errors": 0,
+    "duplicate_ids_refused": 0,
+    "execution_errors": 0,
+    "fallback_parses": 0,
+    "invalid_arg_errors": 0,
+    "malformed_calls": 0,
+    "malformed_exhausted": false,
+    "panicked": 0,
+    "prefill_disproved": 0,
+    "reasoning_reclassified": 0,
+    "tool_surface_narrowed": false,
+    "unknown_kinds": 0,
+    "unknown_tool_errors": 0
+   },
+   "tool_calls": 1,
+   "tool_errors": 1,
+   "wall_s": 36.7
+  },
+  {
+   "cost_usd": null,
+   "devmap_invocations": 0,
+   "devmap_mode": "off",
+   "finished": true,
+   "harness": "manvi-cli",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 0,
+     "pre_step_count": 0,
+     "tools_dispatching_count": 0,
+     "turn_stopping_count": 0
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 0,
+     "context_overflowed": false,
+     "decoding": {},
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": false,
+     "no_progress_steps": 0,
+     "panicked": 0,
+     "qualified": 0,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 0
+    },
+    "policy_rules": null,
+    "policy_rungs": null,
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    },
+    "tool_calls": {
+     "arguments_repaired": 0,
+     "disabled_tool_errors": 0,
+     "duplicate_ids_refused": 0,
+     "execution_errors": 0,
+     "fallback_parses": 0,
+     "invalid_arg_errors": 0,
+     "malformed_calls": 0,
+     "malformed_exhausted": false,
+     "panicked": 0,
+     "prefill_disproved": 0,
+     "reasoning_reclassified": 0,
+     "tool_surface_narrowed": false,
+     "unknown_kinds": 0,
+     "unknown_tool_errors": 0
+    }
+   },
+   "output_tokens": 128,
+   "passed": false,
+   "prompt_tokens": 7137,
+   "rep": 1,
+   "seed": 1,
+   "starved_serving": false,
+   "steps": 2,
+   "stop_reason": "end_turn",
+   "task": "classfix",
+   "tool_call_telemetry": {
+    "arguments_repaired": 0,
+    "disabled_tool_errors": 0,
+    "duplicate_ids_refused": 0,
+    "execution_errors": 0,
+    "fallback_parses": 0,
+    "invalid_arg_errors": 0,
+    "malformed_calls": 0,
+    "malformed_exhausted": false,
+    "panicked": 0,
+    "prefill_disproved": 0,
+    "reasoning_reclassified": 0,
+    "tool_surface_narrowed": false,
+    "unknown_kinds": 0,
+    "unknown_tool_errors": 0
+   },
+   "tool_calls": 1,
+   "tool_errors": 1,
+   "wall_s": 36.3
+  }
+ ],
+ "execution_order": [
+  {
+   "task": "binsearch",
+   "rep": 0,
+   "order": [
+    "manvi",
+    "manvi-cli"
+   ]
+  },
+  {
+   "task": "classfix",
+   "rep": 0,
+   "order": [
+    "manvi-cli",
+    "manvi"
+   ]
+  },
+  {
+   "task": "binsearch",
+   "rep": 1,
+   "order": [
+    "manvi",
+    "manvi-cli"
+   ]
+  },
+  {
+   "task": "classfix",
+   "rep": 1,
+   "order": [
+    "manvi-cli",
+    "manvi"
+   ]
+  }
+ ],
+ "harness_dirs": {
+  "manvi": "/tmp/manvibench-local-results/qwen2.5-0.5b-instruct__manvi__manvi__local-h2h",
+  "manvi-cli": "/tmp/manvibench-local-results/qwen2.5-0.5b-instruct__manvi__manvi-cli__local-h2h"
+ },
+ "harnesses": [
+  {
+   "harness": "manvi",
+   "available": true,
+   "binary": "in-process",
+   "n": 4,
+   "n_usable": 4,
+   "n_starved": 0,
+   "n_repeats": 2,
+   "passed": 0,
+   "pass_rate": 0,
+   "pass_rate_ci": {
+    "mean": 0,
+    "lo": 0,
+    "hi": 0,
+    "n_repeats": 2,
+    "n_usable": 4,
+    "degenerate": "no observed variance across 2 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+   },
+   "min_of_n_wall_s": 22.45,
+   "wall_total_s": 93.9,
+   "wall_spread": {
+    "min": 20.9,
+    "q1": 23.15,
+    "median": 23.95,
+    "q3": 24.28,
+    "max": 25.1,
+    "iqr": 1.13,
+    "min_of_n": 20.9,
+    "count": 4
+   },
+   "tool_errors": 2,
+   "prompt_tokens": 18832,
+   "prompt_tokens_ci": {
+    "mean": 4708,
+    "lo": 4025,
+    "hi": 5391,
+    "n_repeats": 2,
+    "n_usable": 4
+   },
+   "output_tokens": 210,
+   "output_tokens_ci": {
+    "mean": 52.5,
+    "lo": 36,
+    "hi": 69,
+    "n_repeats": 2,
+    "n_usable": 4
+   },
+   "per_task": {
+    "binsearch": {
+     "task": "binsearch",
+     "n": 2,
+     "passed": 0,
+     "pass_rate": 0,
+     "min_of_n_wall_s": 24,
+     "wall_spread": {
+      "min": 24,
+      "q1": 24.28,
+      "median": 24.55,
+      "q3": 24.83,
+      "max": 25.1,
+      "iqr": 0.55,
+      "min_of_n": 24,
+      "count": 2
+     },
+     "tool_errors": 1,
+     "prompt_tokens": 10810,
+     "output_tokens": 137
+    },
+    "classfix": {
+     "task": "classfix",
+     "n": 2,
+     "passed": 0,
+     "pass_rate": 0,
+     "min_of_n_wall_s": 20.9,
+     "wall_spread": {
+      "min": 20.9,
+      "q1": 21.65,
+      "median": 22.4,
+      "q3": 23.15,
+      "max": 23.9,
+      "iqr": 1.5,
+      "min_of_n": 20.9,
+      "count": 2
+     },
+     "tool_errors": 1,
+     "prompt_tokens": 8022,
+     "output_tokens": 73
+    }
+   }
+  },
+  {
+   "harness": "manvi-cli",
+   "available": true,
+   "binary": "/tmp/manvi-bin",
+   "n": 4,
+   "n_usable": 4,
+   "n_starved": 0,
+   "n_repeats": 2,
+   "passed": 0,
+   "pass_rate": 0,
+   "pass_rate_ci": {
+    "mean": 0,
+    "lo": 0,
+    "hi": 0,
+    "n_repeats": 2,
+    "n_usable": 4,
+    "degenerate": "no observed variance across 2 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+   },
+   "min_of_n_wall_s": 36.5,
+   "wall_total_s": 148.9,
+   "wall_spread": {
+    "min": 36.3,
+    "q1": 36.6,
+    "median": 36.7,
+    "q3": 37.33,
+    "max": 39.2,
+    "iqr": 0.73,
+    "min_of_n": 36.3,
+    "count": 4
+   },
+   "tool_errors": 5,
+   "prompt_tokens": 28655,
+   "prompt_tokens_ci": {
+    "mean": 7163.75,
+    "lo": 7163,
+    "hi": 7164.5,
+    "n_repeats": 2,
+    "n_usable": 4
+   },
+   "output_tokens": 602,
+   "output_tokens_ci": {
+    "mean": 150.5,
+    "lo": 131.5,
+    "hi": 169.5,
+    "n_repeats": 2,
+    "n_usable": 4
+   },
+   "per_task": {
+    "binsearch": {
+     "task": "binsearch",
+     "n": 2,
+     "passed": 0,
+     "pass_rate": 0,
+     "min_of_n_wall_s": 36.7,
+     "wall_spread": {
+      "min": 36.7,
+      "q1": 36.7,
+      "median": 36.7,
+      "q3": 36.7,
+      "max": 36.7,
+      "iqr": 0,
+      "min_of_n": 36.7,
+      "count": 2
+     },
+     "tool_errors": 3,
+     "prompt_tokens": 14379,
+     "output_tokens": 259
+    },
+    "classfix": {
+     "task": "classfix",
+     "n": 2,
+     "passed": 0,
+     "pass_rate": 0,
+     "min_of_n_wall_s": 36.3,
+     "wall_spread": {
+      "min": 36.3,
+      "q1": 37.03,
+      "median": 37.75,
+      "q3": 38.48,
+      "max": 39.2,
+      "iqr": 1.45,
+      "min_of_n": 36.3,
+      "count": 2
+     },
+     "tool_errors": 2,
+     "prompt_tokens": 14276,
+     "output_tokens": 343
+    }
+   }
+  }
+ ],
+ "model": "qwen2.5-0.5b-instruct",
+ "n": 8,
+ "noise_floor": {
+  "n_repeats": 2,
+  "n_tasks": 2,
+  "total_episodes": 4,
+  "baseline_pass_rate": 0,
+  "single_episode_step": 0.25,
+  "min_detectable_delta_95": 0.693,
+  "note": "At 2 repeat(s) x 2 task(s) (4 episodes/arm), a single episode flip moves pass rate by 25.0 pp and the two-sided 95% noise floor is +/-69.3 pp; smaller differences are indistinguishable from sampling noise."
+ },
+ "outcomes": {
+  "episodes_kept": 8,
+  "episodes_written": 0,
+  "force": false,
+  "run": {
+   "active_harnesses": [
+    "manvi",
+    "manvi-cli"
+   ],
+   "execution_order": [
+    {
+     "task": "binsearch",
+     "rep": 0,
+     "order": [
+      "manvi",
+      "manvi-cli"
+     ]
+    },
+    {
+     "task": "classfix",
+     "rep": 0,
+     "order": [
+      "manvi-cli",
+      "manvi"
+     ]
+    },
+    {
+     "task": "binsearch",
+     "rep": 1,
+     "order": [
+      "manvi",
+      "manvi-cli"
+     ]
+    },
+    {
+     "task": "classfix",
+     "rep": 1,
+     "order": [
+      "manvi-cli",
+      "manvi"
+     ]
+    }
+   ],
+   "rep_offset": 0,
+   "repeat": 2,
+   "runner": "manvibench",
+   "schedule_mode": "rotate",
+   "schedule_seed": 0,
+   "seed_base": 0,
+   "started_at": "2026-12-19T06:47:38Z",
+   "tag": "local-h2h"
+  }
+ },
+ "output_tokens": 812,
+ "paired_deltas": [
+  {
+   "harness": "manvi-cli",
+   "reference": "manvi",
+   "n_repeats": 2,
+   "pass_rate_delta": {
+    "mean": 0,
+    "lo": 0,
+    "hi": 0,
+    "n_repeats": 2,
+    "n_usable": 4,
+    "degenerate": "no observed variance across 2 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+   },
+   "prompt_tokens_delta": {
+    "mean": -2455.75,
+    "lo": -3139.5,
+    "hi": -1772,
+    "n_repeats": 2,
+    "n_usable": 4
+   },
+   "output_tokens_delta": {
+    "mean": -98,
+    "lo": -100.5,
+    "hi": -95.5,
+    "n_repeats": 2,
+    "n_usable": 4
+   },
+   "verdict": "degenerate"
+  }
+ ],
+ "pass_rate": 0,
+ "passed": 0,
+ "protocol": {
+  "concurrency": 1,
+  "containment": false,
+  "dcverify_gate": false,
+  "end_of_turn_check": false,
+  "env_api_endpoint": null,
+  "env_api_provider": null,
+  "env_client_node": "devbox",
+  "env_gpu": null,
+  "env_node": "devbox",
+  "env_ollama_version": null,
+  "env_platform": "linux/amd64",
+  "external_split_id": null,
+  "external_suite": null,
+  "external_suite_version": null,
+  "forwarded_env_names": null,
+  "local_base_url": "http://127.0.0.1:8080/v1",
+  "local_base_url_class": "loopback",
+  "local_runtime": "llama.cpp",
+  "local_server_version": "b13468",
+  "max_steps": 3,
+  "max_wall": 45,
+  "num_ctx": 32768,
+  "num_predict": 16384,
+  "post_turn_max_bounces": 0,
+  "protocol_schema_version": 3,
+  "provider_credentials_forwarded": false,
+  "reasoning_effort": null,
+  "runner": "manvibench",
+  "schedule_mode": "rotate",
+  "schedule_seed": 0,
+  "share_gpu": false,
+  "shell_env": "scrubbed",
+  "strict_tool_decoding": false,
+  "temperature": 0.7,
+  "think": false,
+  "top_p": 0.95
+ },
+ "rep_offset": 0,
+ "repeat": 2,
+ "report_path": "/tmp/manvibench-local-results/qwen2.5-0.5b-instruct__manvi__local-h2h/report.md",
+ "schedule_mode": "rotate",
+ "schedule_seed": 0,
+ "tool_errors": 7,
+ "unavailable_harnesses": null,
+ "wall_s": 242.8,
+ "wall_spread": {
+  "min": 20.9,
+  "q1": 23.98,
+  "median": 30.7,
+  "q3": 36.7,
+  "max": 39.2,
+  "iqr": 12.73,
+  "min_of_n": 20.9,
+  "count": 8
+ }
+}
