@@ -960,7 +960,13 @@ func runGitEnv(ctx context.Context, root, index string, args ...string) (string,
 // degradation channel of its own can report the shortfall and carry on with
 // the part it has. What no caller may do is treat a non-empty note as nothing.
 func runGitCapped(ctx context.Context, root string, limit int, args ...string) (string, string, error) {
-	c, err := runGitCapture(ctx, root, limit, gitExitOK, args...)
+	c, err := runGitCaptureEnv(ctx, root, "", limit, gitExitOK, args...)
+	return c.out, c.note, err
+}
+
+// runGitCappedEnv is runGitCapped with GIT_INDEX_FILE set to index when non-empty.
+func runGitCappedEnv(ctx context.Context, root, index string, limit int, args ...string) (string, string, error) {
+	c, err := runGitCaptureEnv(ctx, root, index, limit, gitExitOK, args...)
 	return c.out, c.note, err
 }
 
@@ -993,7 +999,11 @@ var (
 // output. That size is what lets renderUntracked capture under one limit and
 // answer, byte for byte, as a capture under a smaller one would have.
 func runGitCapture(ctx context.Context, root string, limit int, accept []int, args ...string) (gitCapture, error) {
-	spec := gitSpec(root, "", args)
+	return runGitCaptureEnv(ctx, root, "", limit, accept, args...)
+}
+
+func runGitCaptureEnv(ctx context.Context, root, index string, limit int, accept []int, args ...string) (gitCapture, error) {
+	spec := gitSpec(root, index, args)
 	spec.stdoutLimit = limit
 	res := runProc(ctx, spec)
 	if res.timedOut {
