@@ -26,61 +26,63 @@ var episodeFileRe = regexp.MustCompile(`^(.+)\.rep(\d+)\.json$`)
 // bench/compare.py and bench/mh/stats.py, extended with Go-internal Manvi
 // telemetry.
 type EpisodeRow struct {
-	Task                string            `json:"task"`
-	Rep                 int               `json:"rep"`
-	Harness             string            `json:"harness,omitempty"`
-	Seed                *int              `json:"seed"`
-	Passed              bool              `json:"passed"`
-	Finished            bool              `json:"finished"`
-	ExitCode            int               `json:"exit_code,omitempty"`
-	StopReason          string            `json:"stop_reason"`
-	Steps               int               `json:"steps"`
-	StepsMissing        bool              `json:"-"`
-	ToolCalls           int               `json:"tool_calls"`
-	ToolCallsMissing    bool              `json:"-"`
-	WallS               float64           `json:"wall_s"`
-	PromptTokens        int               `json:"prompt_tokens"`
-	PromptTokensMissing bool              `json:"-"`
-	OutputTokens        int               `json:"output_tokens"`
-	OutputTokensMissing bool              `json:"-"`
-	CostUSD             float64           `json:"cost_usd,omitempty"`
-	CostUSDMissing      bool              `json:"-"`
-	ToolErrors          int               `json:"tool_errors"`
-	ToolErrorsMissing   bool              `json:"-"`
-	ToolCallTelemetry   ToolCallTelemetry `json:"tool_call_telemetry"`
-	DevMapMode          string            `json:"devmap_mode,omitempty"`
-	DevMapInvocations   int               `json:"devmap_invocations"`
-	StarvedServing      bool              `json:"starved_serving"`
-	Errors              []string          `json:"errors,omitempty"`
-	Manvi               ManviTelemetry    `json:"manvi"`
+	Task                     string            `json:"task"`
+	Rep                      int               `json:"rep"`
+	Harness                  string            `json:"harness,omitempty"`
+	Seed                     *int              `json:"seed"`
+	Passed                   bool              `json:"passed"`
+	Finished                 bool              `json:"finished"`
+	ExitCode                 int               `json:"exit_code,omitempty"`
+	StopReason               string            `json:"stop_reason"`
+	Steps                    int               `json:"steps"`
+	StepsMissing             bool              `json:"-"`
+	ToolCalls                int               `json:"tool_calls"`
+	ToolCallsMissing         bool              `json:"-"`
+	WallS                    float64           `json:"wall_s"`
+	PromptTokens             int               `json:"prompt_tokens"`
+	PromptTokensMissing      bool              `json:"-"`
+	OutputTokens             int               `json:"output_tokens"`
+	OutputTokensMissing      bool              `json:"-"`
+	CostUSD                  float64           `json:"cost_usd,omitempty"`
+	CostUSDMissing           bool              `json:"-"`
+	ToolErrors               int               `json:"tool_errors"`
+	ToolErrorsMissing        bool              `json:"-"`
+	ToolCallTelemetry        ToolCallTelemetry `json:"tool_call_telemetry"`
+	ToolCallTelemetryMissing bool              `json:"-"`
+	DevMapMode               string            `json:"devmap_mode,omitempty"`
+	DevMapInvocations        int               `json:"devmap_invocations"`
+	StarvedServing           bool              `json:"starved_serving"`
+	Errors                   []string          `json:"errors,omitempty"`
+	Manvi                    ManviTelemetry    `json:"manvi"`
 }
 
 // MarshalJSON writes null for steps, tool_calls, prompt_tokens, output_tokens,
-// cost_usd, or tool_errors when marked *Missing so downstream estimators (both
-// Go and bench/compare.py) distinguish unrecorded telemetry from a measured zero.
+// cost_usd, tool_errors, or tool_call_telemetry when marked *Missing so
+// downstream estimators (both Go and bench/compare.py) distinguish unrecorded
+// telemetry from a measured zero.
 func (r EpisodeRow) MarshalJSON() ([]byte, error) {
 	type wireRow struct {
-		Task              string            `json:"task"`
-		Rep               int               `json:"rep"`
-		Harness           string            `json:"harness,omitempty"`
-		Seed              *int              `json:"seed"`
-		Passed            bool              `json:"passed"`
-		Finished          bool              `json:"finished"`
-		ExitCode          int               `json:"exit_code,omitempty"`
-		StopReason        string            `json:"stop_reason"`
-		Steps             *int              `json:"steps"`
-		ToolCalls         *int              `json:"tool_calls"`
-		WallS             float64           `json:"wall_s"`
-		PromptTokens      *int              `json:"prompt_tokens"`
-		OutputTokens      *int              `json:"output_tokens"`
-		CostUSD           *float64          `json:"cost_usd"`
-		ToolErrors        *int              `json:"tool_errors"`
-		ToolCallTelemetry ToolCallTelemetry `json:"tool_call_telemetry"`
-		DevMapMode        string            `json:"devmap_mode,omitempty"`
-		DevMapInvocations int               `json:"devmap_invocations"`
-		StarvedServing    bool              `json:"starved_serving"`
-		Errors            []string          `json:"errors,omitempty"`
-		Manvi             ManviTelemetry    `json:"manvi"`
+		Task              string             `json:"task"`
+		Rep               int                `json:"rep"`
+		Harness           string             `json:"harness,omitempty"`
+		Seed              *int               `json:"seed"`
+		Passed            bool               `json:"passed"`
+		Finished          bool               `json:"finished"`
+		ExitCode          int                `json:"exit_code,omitempty"`
+		StopReason        string             `json:"stop_reason"`
+		Steps             *int               `json:"steps"`
+		ToolCalls         *int               `json:"tool_calls"`
+		WallS             float64            `json:"wall_s"`
+		PromptTokens      *int               `json:"prompt_tokens"`
+		OutputTokens      *int               `json:"output_tokens"`
+		CostUSD           *float64           `json:"cost_usd"`
+		ToolErrors        *int               `json:"tool_errors"`
+		ToolCallTelemetry *ToolCallTelemetry `json:"tool_call_telemetry"`
+		DevMapMode        string             `json:"devmap_mode,omitempty"`
+		DevMapInvocations int                `json:"devmap_invocations"`
+		StarvedServing    bool               `json:"starved_serving"`
+		Errors            []string           `json:"errors,omitempty"`
+		Manvi             ManviTelemetry     `json:"manvi"`
 	}
 	w := wireRow{
 		Task:              r.Task,
@@ -92,7 +94,6 @@ func (r EpisodeRow) MarshalJSON() ([]byte, error) {
 		ExitCode:          r.ExitCode,
 		StopReason:        r.StopReason,
 		WallS:             r.WallS,
-		ToolCallTelemetry: r.ToolCallTelemetry,
 		DevMapMode:        r.DevMapMode,
 		DevMapInvocations: r.DevMapInvocations,
 		StarvedServing:    r.StarvedServing,
@@ -123,61 +124,66 @@ func (r EpisodeRow) MarshalJSON() ([]byte, error) {
 		v := r.ToolErrors
 		w.ToolErrors = &v
 	}
+	if !r.ToolCallTelemetryMissing {
+		v := r.ToolCallTelemetry
+		w.ToolCallTelemetry = &v
+	}
 	return json.Marshal(w)
 }
 
 // UnmarshalJSON decodes EpisodeRow, setting *Missing when steps, tool_calls,
-// prompt_tokens, output_tokens, cost_usd, or tool_errors is absent or null.
+// prompt_tokens, output_tokens, cost_usd, tool_errors, or tool_call_telemetry
+// is absent or null.
 func (r *EpisodeRow) UnmarshalJSON(data []byte) error {
 	type wireRow struct {
-		Task              string            `json:"task"`
-		Rep               int               `json:"rep"`
-		Harness           string            `json:"harness,omitempty"`
-		Seed              *int              `json:"seed"`
-		Passed            bool              `json:"passed"`
-		Finished          bool              `json:"finished"`
-		ExitCode          int               `json:"exit_code,omitempty"`
-		StopReason        string            `json:"stop_reason"`
-		Steps             *int              `json:"steps"`
-		ToolCalls         *int              `json:"tool_calls"`
-		WallS             float64           `json:"wall_s"`
-		PromptTokens      *int              `json:"prompt_tokens"`
-		OutputTokens      *int              `json:"output_tokens"`
-		CostUSD           *float64          `json:"cost_usd"`
-		ToolErrors        *int              `json:"tool_errors"`
-		ToolCallTelemetry ToolCallTelemetry `json:"tool_call_telemetry"`
-		DevMapMode        string            `json:"devmap_mode,omitempty"`
-		DevMapInvocations int               `json:"devmap_invocations"`
-		StarvedServing    bool              `json:"starved_serving"`
-		Errors            []string          `json:"errors,omitempty"`
-		Manvi             ManviTelemetry    `json:"manvi"`
+		Task              string             `json:"task"`
+		Rep               int                `json:"rep"`
+		Harness           string             `json:"harness,omitempty"`
+		Seed              *int               `json:"seed"`
+		Passed            bool               `json:"passed"`
+		Finished          bool               `json:"finished"`
+		ExitCode          int                `json:"exit_code,omitempty"`
+		StopReason        string             `json:"stop_reason"`
+		Steps             *int               `json:"steps"`
+		ToolCalls         *int               `json:"tool_calls"`
+		WallS             float64            `json:"wall_s"`
+		PromptTokens      *int               `json:"prompt_tokens"`
+		OutputTokens      *int               `json:"output_tokens"`
+		CostUSD           *float64           `json:"cost_usd"`
+		ToolErrors        *int               `json:"tool_errors"`
+		ToolCallTelemetry *ToolCallTelemetry `json:"tool_call_telemetry"`
+		DevMapMode        string             `json:"devmap_mode,omitempty"`
+		DevMapInvocations int                `json:"devmap_invocations"`
+		StarvedServing    bool               `json:"starved_serving"`
+		Errors            []string           `json:"errors,omitempty"`
+		Manvi             ManviTelemetry     `json:"manvi"`
 	}
 	var w wireRow
 	if err := json.Unmarshal(data, &w); err != nil {
 		return err
 	}
 	*r = EpisodeRow{
-		Task:                w.Task,
-		Rep:                 w.Rep,
-		Harness:             w.Harness,
-		Seed:                w.Seed,
-		Passed:              w.Passed,
-		Finished:            w.Finished,
-		ExitCode:            w.ExitCode,
-		StopReason:          w.StopReason,
-		StepsMissing:        w.Steps == nil,
-		ToolCallsMissing:    w.ToolCalls == nil,
-		WallS:               w.WallS,
-		PromptTokensMissing: w.PromptTokens == nil,
-		OutputTokensMissing: w.OutputTokens == nil,
-		CostUSDMissing:      w.CostUSD == nil,
-		ToolErrorsMissing:   w.ToolErrors == nil,
-		ToolCallTelemetry:   w.ToolCallTelemetry,
-		DevMapMode:          w.DevMapMode,
-		DevMapInvocations:   w.DevMapInvocations,
-		StarvedServing:      w.StarvedServing,
-		Errors:              w.Errors,
-		Manvi:               w.Manvi,
+		Task:                     w.Task,
+		Rep:                      w.Rep,
+		Harness:                  w.Harness,
+		Seed:                     w.Seed,
+		Passed:                   w.Passed,
+		Finished:                 w.Finished,
+		ExitCode:                 w.ExitCode,
+		StopReason:               w.StopReason,
+		StepsMissing:             w.Steps == nil,
+		ToolCallsMissing:         w.ToolCalls == nil,
+		WallS:                    w.WallS,
+		PromptTokensMissing:      w.PromptTokens == nil,
+		OutputTokensMissing:      w.OutputTokens == nil,
+		CostUSDMissing:           w.CostUSD == nil,
+		ToolErrorsMissing:        w.ToolErrors == nil,
+		ToolCallTelemetryMissing: w.ToolCallTelemetry == nil,
+		DevMapMode:               w.DevMapMode,
+		DevMapInvocations:        w.DevMapInvocations,
+		StarvedServing:           w.StarvedServing,
+		Errors:                   w.Errors,
+		Manvi:                    w.Manvi,
 	}
 	if w.Steps != nil {
 		r.Steps = *w.Steps
@@ -196,6 +202,9 @@ func (r *EpisodeRow) UnmarshalJSON(data []byte) error {
 	}
 	if w.ToolErrors != nil {
 		r.ToolErrors = *w.ToolErrors
+	}
+	if w.ToolCallTelemetry != nil {
+		r.ToolCallTelemetry = *w.ToolCallTelemetry
 	}
 	return nil
 }
@@ -546,6 +555,7 @@ func BuildSummary(
 	toolErrors := 0
 	toolErrorsMissing := false
 	aggTel := ToolCallTelemetry{}
+	tcTelMissing := false
 	devmapInvocations := 0
 	devmapExercised := 0
 	repSet := map[int]bool{}
@@ -580,7 +590,11 @@ func BuildSummary(
 		} else if exists {
 			toolErrors += asInt(v)
 		}
-		mergeRowToolCallTelemetry(&aggTel, r)
+		if raw, exists := r["tool_call_telemetry"]; exists && raw == nil {
+			tcTelMissing = true
+		} else {
+			mergeRowToolCallTelemetry(&aggTel, r)
+		}
 		inv := asInt(r["devmap_invocations"])
 		devmapInvocations += inv
 		if inv > 0 {
@@ -637,7 +651,10 @@ func BuildSummary(
 	if !toolErrorsMissing && !toolCallsMissing && toolCalls > 0 {
 		toolErrPerCall = float64(toolErrors) / float64(toolCalls)
 	}
-	if !toolCallsMissing {
+	var summaryToolCallTel any = aggTel
+	if tcTelMissing {
+		summaryToolCallTel = nil
+	} else if !toolCallsMissing {
 		if totalAttempts := toolCalls + aggTel.MalformedCalls; totalAttempts > 0 {
 			malformedRate = float64(aggTel.MalformedCalls) / float64(totalAttempts)
 			fallbackRate = float64(aggTel.FallbackParses) / float64(totalAttempts)
@@ -661,7 +678,7 @@ func BuildSummary(
 		"tool_errors":                 toolErrorsVal,
 		"tool_error_rate_per_episode": toolErrPerEp,
 		"tool_error_rate_per_call":    toolErrPerCall,
-		"tool_call_telemetry":         aggTel,
+		"tool_call_telemetry":         summaryToolCallTel,
 		"malformed_rate_per_call":     malformedRate,
 		"fallback_rate_per_call":      fallbackRate,
 		"repair_rate_per_call":        repairRate,

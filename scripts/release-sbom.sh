@@ -74,3 +74,17 @@ if [[ -n "${account_artifact:-}" ]]; then
   test -s "$account_sbom"
   echo "wrote ${account_sbom#"$root"/}"
 fi
+
+if [[ -n "${bridge_artifact:-}" ]]; then
+  bridge_binary="$root/dist/${bridge_artifact}"
+  test -s "$bridge_binary" || { echo "no binary at $bridge_binary" >&2; exit 1; }
+  bridge_sbom="${bridge_binary}.sbom.cdx.json"
+  go -C manvi run ./cmd/sbomgen \
+    -name manvi-proxy-bridge \
+    -binary "$bridge_binary" \
+    -tag "$RELEASE_TAG" \
+    -pins "$root/scripts/module-pins.txt" \
+    -o "$bridge_sbom"
+  test -s "$bridge_sbom"
+  echo "wrote ${bridge_sbom#"$root"/}"
+fi
