@@ -12,6 +12,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
 	"github.com/bharathvbcr/Manvi/manvi/session"
+	"github.com/bharathvbcr/Manvi/manvi/session/sessiontest"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
@@ -119,7 +120,7 @@ func TestSessionLogPersistsAndReplaysToolActivations(t *testing.T) {
 	}
 
 	// Persist to disk and reload in a fresh session/pipeline.
-	store := session.NewStore(t.TempDir())
+	store := sessiontest.NewStore(t, t.TempDir())
 	id, err := session.NewID()
 	if err != nil {
 		t.Fatal(err)

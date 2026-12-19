@@ -24,7 +24,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/llm/adaptertest"
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
-	"github.com/bharathvbcr/Manvi/manvi/session"
+	"github.com/bharathvbcr/Manvi/manvi/session/sessiontest"
 )
 
 func TestReviewCommandRegisteredAndHelp(t *testing.T) {
@@ -63,7 +63,7 @@ func TestReviewCommandRequiresExplicitEgressConsentForNonLocalProvider(t *testin
 				return &fakeReviewCLIProvider{reply: `{"summary":"ok","findings":[]}`}, "fake-model", nil
 			},
 			NewSessionLog: newSessionLog,
-			SessionStore:  session.NewStore(t.TempDir()),
+			SessionStore:  sessiontest.NewStore(t, t.TempDir()),
 		},
 	}
 	var out, notes bytes.Buffer
@@ -98,7 +98,7 @@ func TestReviewCommandEgressConsentNamesTheEndpointClassExactly(t *testing.T) {
 				},
 				AllowBuiltinRedaction: true,
 				NewSessionLog:         newSessionLog,
-				SessionStore:          session.NewStore(t.TempDir()),
+				SessionStore:          sessiontest.NewStore(t, t.TempDir()),
 			},
 		}
 		var out, notes bytes.Buffer
@@ -224,7 +224,7 @@ func initReviewTestRepo(t *testing.T) (dir, base, head string) {
 
 func TestReviewCommandEndToEndAndExitCodes(t *testing.T) {
 	repoDir, base, head := initReviewTestRepo(t)
-	sessStore := session.NewStore(t.TempDir())
+	sessStore := sessiontest.NewStore(t, t.TempDir())
 
 	t.Run("json_needs_review_when_verifier_absent", func(t *testing.T) {
 		mod := &serve.PRReviewModule{
@@ -313,7 +313,7 @@ func TestReviewCommandEndToEndAndExitCodes(t *testing.T) {
 
 func TestReviewCommandAblationFlags(t *testing.T) {
 	repoDir, base, head := initReviewTestRepo(t)
-	sessStore := session.NewStore(t.TempDir())
+	sessStore := sessiontest.NewStore(t, t.TempDir())
 
 	t.Run("help_lists_ablation_flags", func(t *testing.T) {
 		var out, notes bytes.Buffer
@@ -506,7 +506,7 @@ func TestReviewCommandRefreshDevMapIndex(t *testing.T) {
 				Devmap:                func(string) serve.DevmapClient { return dm },
 				AllowBuiltinRedaction: true,
 				NewSessionLog:         newSessionLog,
-				SessionStore:          session.NewStore(t.TempDir()),
+				SessionStore:          sessiontest.NewStore(t, t.TempDir()),
 			},
 		}
 		var out, notes bytes.Buffer
@@ -550,7 +550,7 @@ func TestReviewCommandRefreshDevMapIndex(t *testing.T) {
 				Devmap:                func(string) serve.DevmapClient { return dm },
 				AllowBuiltinRedaction: true,
 				NewSessionLog:         newSessionLog,
-				SessionStore:          session.NewStore(t.TempDir()),
+				SessionStore:          sessiontest.NewStore(t, t.TempDir()),
 			},
 		}
 		var out, notes bytes.Buffer
