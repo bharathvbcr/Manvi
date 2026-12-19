@@ -218,8 +218,68 @@ def test_compare_devmap_lift_and_noise_floor_gate():
           lift_contam["m3"]["noise_floor_gate"])
 
 
+def test_manifest_verify_command_and_regression():
+    print("mh.bench verify --manifest: verify_command + regression_commands")
+    extra_env = {}
+    if not shutil.which("bwrap") and sys.platform.startswith("linux"):
+        extra_env["MH_UNCONTAINED_SHELL"] = "1"
+
+    manifest_path = os.path.join(HERE, "manifests", "devmap-discovery-multilang.json")
+    tasks = benchmod.load_manifest_tasks(manifest_path)
+    check("discovery manifest loads 9 tasks in Python", len(tasks) == 9, len(tasks))
+    check("all 9 discovery manifest tasks declare verify_command and regression_commands",
+          all(t.verify_command and t.regression_commands for t in tasks))
+
+    tmp = tempfile.mkdtemp(prefix="mh-manifest-verify-")
+    try:
+        sb = os.path.join(tmp, "sb")
+        os.makedirs(sb)
+        mpath = os.path.join(tmp, "m.json")
+        with open(mpath, "w", encoding="utf-8") as f:
+            json.dump({
+                "tasks": [
+                    {
+                        "name": "m-pass",
+                        "kind": "shell",
+                        "verify_command": ["sh", "-c", "test -f ok.txt"],
+                        "regression_commands": ["test -f reg.txt"],
+                        "prompt": "p",
+                    }
+                ]
+            }, f)
+
+        def run_mverify():
+            env = os.environ.copy()
+            env["PYTHONPATH"] = HERE
+            env.update(extra_env)
+            return subprocess.run(
+                [sys.executable, "-m", "mh.bench", "verify",
+                 "--manifest", mpath, "--task", "m-pass", "--sandbox", sb],
+                capture_output=True, text=True, timeout=60, env=env,
+            )
+
+        with open(os.path.join(sb, "ok.txt"), "w", encoding="utf-8") as f:
+            f.write("1")
+        r1 = run_mverify()
+        d1 = json.loads(r1.stdout)
+        check("manifest verify fails overall when regression_commands fail",
+              r1.returncode == 0 and d1["passed"] is False and d1["hidden_passed"] is True and d1["regression_passed"] is False,
+              d1)
+
+        with open(os.path.join(sb, "reg.txt"), "w", encoding="utf-8") as f:
+            f.write("1")
+        r2 = run_mverify()
+        d2 = json.loads(r2.stdout)
+        check("manifest verify passes when both verify_command and regression_commands pass",
+              r2.returncode == 0 and d2["passed"] is True and d2["hidden_passed"] is True and d2["regression_passed"] is True,
+              d2)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main():
     test_regression_and_hidden_verification()
+    test_manifest_verify_command_and_regression()
     test_compare_devmap_lift_and_noise_floor_gate()
     print(f"\n{PASSED} passed, {FAILED} failed")
     return 1 if FAILED else 0
