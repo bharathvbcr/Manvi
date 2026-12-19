@@ -2,7 +2,9 @@ package agent
 
 import (
 	"context"
+	"encoding/json/jsontext"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/llm"
@@ -22,7 +24,9 @@ type schedTask struct {
 	deps      []int
 	done      chan struct{}
 	outcomeCh chan schedOutcome
+	started   atomic.Bool
 	ran       bool
+	abandoned bool
 	result    tools.Result
 }
 
@@ -108,6 +112,7 @@ func (s *stepScheduler) execute(ctx context.Context, tasks []*schedTask) {
 				return
 			}
 
+			t.started.Store(true)
 			res := t.run(runCtx)
 			if res.CancelledBeforeRun {
 				t.outcomeCh <- schedOutcome{result: tools.Errorf("not run: %v", batchStopCause(runCtx))}
@@ -139,6 +144,9 @@ func (s *stepScheduler) execute(ctx context.Context, tasks []*schedTask) {
 			task.ran = outcome.ran
 			task.result = outcome.result
 		default:
+			if task.started.Load() {
+				task.abandoned = true
+			}
 			task.result = tools.Errorf("abandoned while running: %v", batchStopCause(runCtx))
 		}
 	}
@@ -191,15 +199,79 @@ func (l *Loop) dispatchSingleOpaque(ctx context.Context, out *Outcome, tally *st
 	return ctx.Err()
 }
 
+// callWouldExceedRepeat reports whether admitting call (or any valid inner call
+// of a devcouncil_batch) would exceed RepeatLimit against the current repeat
+// ledger, without mutating any Loop state.
+func (l *Loop) callWouldExceedRepeat(call llm.ToolCallBlock) bool {
+	if l.repeats == nil {
+		return false
+	}
+	if l.repeats.wouldExceed(call.Name, call.Arguments) {
+		return true
+	}
+	if call.Name != tools.BatchToolName {
+		return false
+	}
+	var args struct {
+		Calls []jsontext.Value `json:"calls"`
+	}
+	if err := decodeStrictArgs(call.Arguments, &args); err != nil {
+		return false
+	}
+	var batchPending map[string]int
+	if len(args.Calls) > 1 {
+		batchPending = make(map[string]int, len(args.Calls))
+	}
+	for _, rawItem := range args.Calls {
+		item, refusal := decodeBatchItem(rawItem)
+		if refusal != "" || item.Tool == "" || item.Tool == tools.BatchToolName {
+			continue
+		}
+		if l.tools == nil || !l.tools.Has(item.Tool) || !l.tools.Batchable(item.Tool) || !l.allows(item.Tool) {
+			continue
+		}
+		normalized, normRefusal := l.normalizeAndValidateInnerArgs(item.Tool, item.Args)
+		if normRefusal != "" {
+			continue
+		}
+		normBytes := []byte(normalized)
+		key := repeatKey(item.Tool, normBytes)
+		if l.repeats.count(item.Tool, normBytes)+batchPending[key] >= RepeatLimit {
+			return true
+		}
+		if batchPending != nil {
+			batchPending[key]++
+		}
+	}
+	return false
+}
+
 // dispatchSegment executes a contiguous run of non-opaque top-level calls (and
 // any interleaved devcouncil_batch calls) with:
 //  1. Serial admission in original call order on the main goroutine.
 //  2. Concurrent DAG execution on one shared 4-worker stepScheduler.
 //  3. Serial ToolCall logging, accounting, recordCall, and pendingShown
 //     registration in original call order on the main goroutine.
+//
+// When an admitted call in the current wave is mutating and a later call (or
+// inner devcouncil_batch call) would hit RepeatLimit, the segment splits on
+// demand before that call so Phase 3 can fold the mutation (resetting repeats
+// only if a mutation actually occurred) before admitting the remaining calls in
+// a new wave.
 func (l *Loop) dispatchSegment(ctx context.Context, out *Outcome, tally *stepTally, calls []llm.ToolCallBlock) error {
+	for len(calls) > 0 {
+		consumed, err := l.dispatchSegmentWave(ctx, out, tally, calls)
+		if err != nil {
+			return err
+		}
+		calls = calls[consumed:]
+	}
+	return nil
+}
+
+func (l *Loop) dispatchSegmentWave(ctx context.Context, out *Outcome, tally *stepTally, calls []llm.ToolCallBlock) (int, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return 0, err
 	}
 
 	capBytes := l.toolResultCapBytesFor(ctx)
@@ -217,7 +289,14 @@ func (l *Loop) dispatchSegment(ctx context.Context, out *Outcome, tally *stepTal
 	}()
 
 	// Phase 1: serial admission in exact original call order.
+	hasPriorMutation := false
+	consumed := len(calls)
 	for i, call := range calls {
+		if hasPriorMutation && l.callWouldExceedRepeat(call) {
+			entries = entries[:i]
+			consumed = i
+			break
+		}
 		entry := &entries[i]
 		entry.call = call
 		if _, refusal, ok := l.admitCall(out, tally, scopeTopLevel, "", call.Name, call.Arguments); !ok {
@@ -266,6 +345,10 @@ func (l *Loop) dispatchSegment(ctx context.Context, out *Outcome, tally *stepTal
 				entry.batchResult = res
 			}
 			continue
+		}
+
+		if l.progress.isMutating(call.Name) {
+			hasPriorMutation = true
 		}
 
 		callID := call.ID
@@ -319,11 +402,11 @@ func (l *Loop) dispatchSegment(ctx context.Context, out *Outcome, tally *stepTal
 			if _, err := l.log.Append(session.ToolCall, session.ToolCallData{
 				ID: call.ID, Name: call.Name, Arguments: call.Arguments,
 			}); err != nil {
-				return err
+				return consumed, err
 			}
 			out.ToolCalls++
 			if err := l.recordCall(out, call, tools.Result{IsError: true, Text: entry.refusal}); err != nil {
-				return err
+				return consumed, err
 			}
 			continue
 		}
@@ -335,13 +418,13 @@ func (l *Loop) dispatchSegment(ctx context.Context, out *Outcome, tally *stepTal
 			if _, err := l.log.Append(session.ToolCall, session.ToolCallData{
 				ID: call.ID, Name: call.Name, Arguments: call.Arguments,
 			}); err != nil {
-				return err
+				return consumed, err
 			}
 			if !entry.batchShortCircuited {
 				ranBefore := tally.ran
 				batchProgressed, err := l.foldBatchOutcomes(out, tally, entry.batchPrep)
 				if err != nil {
-					return err
+					return consumed, err
 				}
 				if ctx.Err() == nil {
 					if entry.batchResult.IsError {
@@ -357,11 +440,16 @@ func (l *Loop) dispatchSegment(ctx context.Context, out *Outcome, tally *stepTal
 			}
 			out.ToolCalls++
 			if err := l.recordCall(out, call, entry.batchResult); err != nil {
-				return err
+				return consumed, err
 			}
 			continue
 		}
 
+		if entry.task.abandoned && l.progress.isMutating(call.Name) {
+			out.Mutated = true
+			l.unchecked = true
+			out.UnenumeratedEffects = true
+		}
 		if !entry.task.ran && ctx.Err() != nil {
 			// Leave unrun calls in openCalls so Loop.Run unwinds them cleanly.
 			continue
@@ -369,16 +457,19 @@ func (l *Loop) dispatchSegment(ctx context.Context, out *Outcome, tally *stepTal
 		if _, err := l.log.Append(session.ToolCall, session.ToolCallData{
 			ID: call.ID, Name: call.Name, Arguments: call.Arguments,
 		}); err != nil {
-			return err
+			return consumed, err
 		}
 		if entry.task.ran {
 			l.account(out, tally, call.Name, call.Arguments, entry.task.result)
+		} else if ctx.Err() == nil {
+			tally.forceNoProgress = true
+			tally.circling = true
 		}
 		out.ToolCalls++
 		if err := l.recordCall(out, call, entry.task.result); err != nil {
-			return err
+			return consumed, err
 		}
 	}
 
-	return ctx.Err()
+	return consumed, ctx.Err()
 }

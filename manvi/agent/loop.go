@@ -426,6 +426,21 @@ func (r *repeatTracker) seen(name string, args []byte) int {
 	return r.counts[key]
 }
 
+// count returns the current repeat count for (name, args) without mutating the
+// ledger.
+func (r *repeatTracker) count(name string, args []byte) int {
+	if r == nil {
+		return 0
+	}
+	return r.counts[repeatKey(name, args)]
+}
+
+// wouldExceed reports whether observing (name, args) next would exceed
+// RepeatLimit, without mutating the repeat ledger.
+func (r *repeatTracker) wouldExceed(name string, args []byte) bool {
+	return r.count(name, args) >= RepeatLimit
+}
+
 // resetExcept clears repeat counts for every call other than (name, args).
 // Preserving the mutating call's own count stops an unchanged mutating call
 // from clearing its own ledger and spinning forever.

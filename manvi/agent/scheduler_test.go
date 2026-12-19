@@ -567,3 +567,341 @@ func TestTopLevelReadThenWriteRespectsDeferredOnShown(t *testing.T) {
 		t.Fatalf("next-step w2 after OnShown commit = %q, want %q", results["w2"], "wrote a.go")
 	}
 }
+
+// TestPostEditReadAtRepeatLimitSplitsSegmentAndRuns proves that when a read
+// call has already reached RepeatLimit, a subsequent segment containing a
+// successful non-opaque write followed by that same read (either top-level or
+// inside devcouncil_batch) splits on demand so the write runs and resets the
+// repeat ledger before the post-edit read is admitted.
+func TestPostEditReadAtRepeatLimitSplitsSegmentAndRuns(t *testing.T) {
+	t.Run("top_level_read", func(t *testing.T) {
+		turns := make([]replay.Turn, 0, RepeatLimit+2)
+		for i := range RepeatLimit {
+			turns = append(turns, multiCallTurn(
+				llm.ToolCallBlock{
+					ID:        llm.CallID(fmt.Sprintf("r%d", i+1)),
+					Name:      "read_file",
+					Arguments: json.RawMessage(`{"path":"a.go"}`),
+				},
+			))
+		}
+		turns = append(turns,
+			multiCallTurn(
+				llm.ToolCallBlock{ID: "w1", Name: "patch_file", Arguments: json.RawMessage(`{"path":"a.go"}`)},
+				llm.ToolCallBlock{ID: "r_after", Name: "read_file", Arguments: json.RawMessage(`{"path":"a.go"}`)},
+			),
+			textTurn("done"),
+		)
+
+		h := build(t, turns, func(c *Config) { c.MaxSteps = 12 })
+
+		var version atomic.Int32
+		if err := h.tools.Register(tools.Tool{
+			Schema:     llm.ToolSchema{Name: "read_file", Description: "read"},
+			ReadOnly:   true,
+			Batchable:  true,
+			PathAccess: pathArgExtractor(false),
+			Handler: func(context.Context, tools.Call) tools.Result {
+				return tools.Result{Text: fmt.Sprintf("v%d", version.Load())}
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.tools.Register(tools.Tool{
+			Schema:     llm.ToolSchema{Name: "patch_file", Description: "patch"},
+			PathAccess: pathArgExtractor(true),
+			Handler: func(context.Context, tools.Call) tools.Result {
+				v := version.Add(1)
+				return tools.Result{Text: fmt.Sprintf("patched-v%d", v), Wrote: []string{"a.go"}}
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		out, err := h.loop.Run(context.Background(), userMsg("go"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out.Repeated != 0 {
+			t.Fatalf("out.Repeated = %d, want 0 (post-edit read should not be falsely refused)", out.Repeated)
+		}
+		results := toolResults(t, h)
+		if results["r_after"] != "v1" {
+			t.Fatalf("results[r_after] = %q, want %q", results["r_after"], "v1")
+		}
+	})
+
+	t.Run("batch_inner_read", func(t *testing.T) {
+		turns := make([]replay.Turn, 0, RepeatLimit+2)
+		for i := range RepeatLimit {
+			turns = append(turns, multiCallTurn(
+				llm.ToolCallBlock{
+					ID:        llm.CallID(fmt.Sprintf("r%d", i+1)),
+					Name:      "read_file",
+					Arguments: json.RawMessage(`{"path":"a.go"}`),
+				},
+			))
+		}
+		batchArgs := `{"calls":[{"tool":"read_file","args":{"path":"a.go"}}]}`
+		turns = append(turns,
+			multiCallTurn(
+				llm.ToolCallBlock{ID: "w1", Name: "patch_file", Arguments: json.RawMessage(`{"path":"a.go"}`)},
+				llm.ToolCallBlock{ID: "b_after", Name: tools.BatchToolName, Arguments: json.RawMessage(batchArgs)},
+			),
+			textTurn("done"),
+		)
+
+		h := build(t, turns, func(c *Config) { c.MaxSteps = 12 })
+		withBatch(t, h)
+
+		var version atomic.Int32
+		if err := h.tools.Register(tools.Tool{
+			Schema: llm.ToolSchema{
+				Name:        "read_file",
+				Description: "read",
+				InputSchema: []byte(`{"type":"object","properties":{"path":{"type":"string"}}}`),
+			},
+			ReadOnly:   true,
+			Batchable:  true,
+			PathAccess: pathArgExtractor(false),
+			Handler: func(context.Context, tools.Call) tools.Result {
+				return tools.Result{Text: fmt.Sprintf("v%d", version.Load())}
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.tools.Register(tools.Tool{
+			Schema:     llm.ToolSchema{Name: "patch_file", Description: "patch"},
+			PathAccess: pathArgExtractor(true),
+			Handler: func(context.Context, tools.Call) tools.Result {
+				v := version.Add(1)
+				return tools.Result{Text: fmt.Sprintf("patched-v%d", v), Wrote: []string{"a.go"}}
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		out, err := h.loop.Run(context.Background(), userMsg("go"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out.Repeated != 0 {
+			t.Fatalf("out.Repeated = %d, want 0 (post-edit batch read should not be falsely refused)", out.Repeated)
+		}
+		results := toolResults(t, h)
+		if !strings.Contains(results["b_after"], "v1") || strings.Contains(results["b_after"], "refused, not run") {
+			t.Fatalf("results[b_after] = %q, want post-edit v1 without refusal", results["b_after"])
+		}
+	})
+}
+
+// TestFailedOrBlockedWriteBeforeRepeatLimitReadStillRefuses proves that when a
+// write fails or is policy-blocked, the repeat ledger is not reset and a
+// following read at RepeatLimit in the same segment is still refused as a
+// verbatim repeat.
+func TestFailedOrBlockedWriteBeforeRepeatLimitReadStillRefuses(t *testing.T) {
+	cases := []struct {
+		name     string
+		writeRes tools.Result
+	}{
+		{
+			name:     "failed_write",
+			writeRes: tools.Errorf("disk full"),
+		},
+		{
+			name:     "blocked_write",
+			writeRes: tools.Result{IsError: true, Blocked: true, Text: "blocked by policy"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			turns := make([]replay.Turn, 0, RepeatLimit+2)
+			for i := range RepeatLimit {
+				turns = append(turns, multiCallTurn(
+					llm.ToolCallBlock{
+						ID:        llm.CallID(fmt.Sprintf("r%d", i+1)),
+						Name:      "read_file",
+						Arguments: json.RawMessage(`{"path":"a.go"}`),
+					},
+				))
+			}
+			turns = append(turns,
+				multiCallTurn(
+					llm.ToolCallBlock{ID: "w1", Name: "patch_file", Arguments: json.RawMessage(`{"path":"a.go"}`)},
+					llm.ToolCallBlock{ID: "r_after", Name: "read_file", Arguments: json.RawMessage(`{"path":"a.go"}`)},
+				),
+				textTurn("done"),
+			)
+
+			h := build(t, turns, func(c *Config) { c.MaxSteps = 12 })
+
+			var readCalls atomic.Int32
+			if err := h.tools.Register(tools.Tool{
+				Schema:     llm.ToolSchema{Name: "read_file", Description: "read"},
+				ReadOnly:   true,
+				Batchable:  true,
+				PathAccess: pathArgExtractor(false),
+				Handler: func(context.Context, tools.Call) tools.Result {
+					readCalls.Add(1)
+					return tools.Result{Text: "unchanged"}
+				},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.tools.Register(tools.Tool{
+				Schema:     llm.ToolSchema{Name: "patch_file", Description: "patch"},
+				PathAccess: pathArgExtractor(true),
+				Handler: func(context.Context, tools.Call) tools.Result {
+					return tc.writeRes
+				},
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			out, err := h.loop.Run(context.Background(), userMsg("go"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if out.Mutated {
+				t.Fatalf("out.Mutated = true, want false for %s", tc.name)
+			}
+			if out.Repeated != 1 {
+				t.Fatalf("out.Repeated = %d, want 1", out.Repeated)
+			}
+			if got := readCalls.Load(); got != RepeatLimit {
+				t.Fatalf("readCalls = %d, want %d (repeated read should not execute)", got, RepeatLimit)
+			}
+			results := toolResults(t, h)
+			if !strings.Contains(results["r_after"], "already made") {
+				t.Fatalf("results[r_after] = %q, want verbatim repeat refusal", results["r_after"])
+			}
+		})
+	}
+}
+
+// TestDetachedMutatingTaskMarksMutationAndTriggersSensorDegraded proves that a
+// mutating tool which starts running and detaches after cancelGrace on parent
+// cancellation still marks out.Mutated, l.unchecked, and out.UnenumeratedEffects
+// so sealUnchecked records SensorDegraded.
+func TestDetachedMutatingTaskMarksMutationAndTriggersSensorDegraded(t *testing.T) {
+	h := build(t, []replay.Turn{
+		multiCallTurn(
+			llm.ToolCallBlock{ID: "w1", Name: "write_file", Arguments: json.RawMessage(`{"path":"a.go"}`)},
+		),
+	}, func(c *Config) {
+		c.EndOfTurnCheck = true
+	})
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	defer close(release)
+
+	if err := h.tools.Register(tools.Tool{
+		Schema:     llm.ToolSchema{Name: "write_file", Description: "write"},
+		PathAccess: pathArgExtractor(true),
+		Handler: func(context.Context, tools.Call) tools.Result {
+			close(started)
+			// Ignore context cancellation so stepScheduler detaches after cancelGrace.
+			<-release
+			return tools.Result{Text: "late write", Wrote: []string{"a.go"}}
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		<-started
+		cancel()
+	}()
+
+	out, err := h.loop.Run(ctx, userMsg("go"))
+	if err == nil {
+		t.Fatalf("expected cancellation error, got nil")
+	}
+	if !out.Mutated {
+		t.Fatalf("out.Mutated = false, want true for detached mutating task")
+	}
+	if !out.UnenumeratedEffects {
+		t.Fatalf("out.UnenumeratedEffects = false, want true for detached mutating task")
+	}
+	if out.Sensor != SensorDegraded {
+		t.Fatalf("out.Sensor = %q, want %q", out.Sensor, SensorDegraded)
+	}
+
+	var sawDegradedReport bool
+	for _, ev := range h.log.Events() {
+		if ev.Type != session.VerifyReport {
+			continue
+		}
+		var d session.VerifyReportData
+		if err := json.Unmarshal(ev.Data, &d); err != nil {
+			t.Fatal(err)
+		}
+		if d.Verdict == string(SensorDegraded) {
+			sawDegradedReport = true
+		}
+	}
+	if !sawDegradedReport {
+		t.Fatalf("expected session.VerifyReport with verdict %q from sealUnchecked", SensorDegraded)
+	}
+}
+
+// TestRepeatedWaitCapTopLevelCallsTripStallRefusal proves that repeated
+// top-level non-batch calls which hit waitCap set forceNoProgress, advance the
+// progressTracker streak, and trip stall refusal after NoProgressLimit steps.
+func TestRepeatedWaitCapTopLevelCallsTripStallRefusal(t *testing.T) {
+	turns := make([]replay.Turn, 0, NoProgressLimit+2)
+	for i := range NoProgressLimit + 1 {
+		turns = append(turns, multiCallTurn(
+			llm.ToolCallBlock{
+				ID:        llm.CallID(fmt.Sprintf("c%d", i+1)),
+				Name:      "slow_read",
+				Arguments: json.RawMessage(fmt.Sprintf(`{"path":"file%d.go"}`, i+1)),
+			},
+		))
+	}
+	turns = append(turns, textTurn("done"))
+
+	h := build(t, turns, func(c *Config) { c.MaxSteps = 30 })
+	h.loop.batchWaitCap = 20 * time.Millisecond
+
+	release := make(chan struct{})
+	defer close(release)
+
+	var handlerCalls atomic.Int32
+	if err := h.tools.Register(tools.Tool{
+		Schema:     llm.ToolSchema{Name: "slow_read", Description: "slow read"},
+		ReadOnly:   true,
+		Batchable:  true,
+		PathAccess: pathArgExtractor(false),
+		Handler: func(context.Context, tools.Call) tools.Result {
+			handlerCalls.Add(1)
+			<-release
+			return tools.Result{Text: "late"}
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := h.loop.Run(context.Background(), userMsg("go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.NoProgressSteps < NoProgressLimit {
+		t.Fatalf("out.NoProgressSteps = %d, want >= %d", out.NoProgressSteps, NoProgressLimit)
+	}
+	if out.Stalled != 1 {
+		t.Fatalf("out.Stalled = %d, want 1 (stall refusal should trip after %d waitCap steps)", out.Stalled, NoProgressLimit)
+	}
+	if got := handlerCalls.Load(); got != NoProgressLimit {
+		t.Fatalf("handlerCalls = %d, want %d (step %d should be refused before running)", got, NoProgressLimit, NoProgressLimit+1)
+	}
+	results := toolResults(t, h)
+	lastID := llm.CallID(fmt.Sprintf("c%d", NoProgressLimit+1))
+	if !strings.Contains(results[lastID], "changed nothing") {
+		t.Fatalf("results[%s] = %q, want stall refusal", lastID, results[lastID])
+	}
+}
