@@ -413,6 +413,18 @@ func Args(root string, q Query) []string {
 	}
 }
 
+// statusQualifiesWarm reports whether a status response carries all
+// host-contract fields needed to qualify a query directly without spawning a
+// cold CLI `devmap --json status` process.
+func statusQualifiesWarm(status *devmap.Status) bool {
+	return status != nil &&
+		status.HostContractVersion == devmap.HostContractVersion &&
+		strings.TrimSpace(status.DBPath) != "" &&
+		status.GenerationID > 0 &&
+		status.ReaderReady &&
+		status.QueryReady
+}
+
 // qualifyStatus reads the index status the way dc/devmap.Client.Advanced does
 // and refuses one that cannot qualify an answer: see ValidateStatus.
 func qualifyStatus(ctx context.Context, client *devmap.Client, kind string) (*devmap.Status, error) {
@@ -420,9 +432,9 @@ func qualifyStatus(ctx context.Context, client *devmap.Client, kind string) (*de
 	if err != nil {
 		return nil, err
 	}
-	if status == nil || status.HostContractVersion != devmap.HostContractVersion {
-		// Warm MCP devmap_status omits host_contract_version; qualify against
-		// the CLI status endpoint the same way dc/devmap.Client.Advanced does.
+	if !statusQualifiesWarm(status) && (status == nil || status.HostContractVersion != devmap.HostContractVersion || strings.TrimSpace(status.DBPath) == "") {
+		// Warm MCP devmap_status omitted required host-contract fields;
+		// qualify against the CLI status endpoint.
 		cliStatus, cliErr := devmap.New(client.Binary, client.Root).Status(ctx)
 		if cliErr != nil {
 			return nil, cliErr
@@ -708,15 +720,42 @@ func execDevmapCommand(runCtx context.Context, client *devmap.Client, q Query, a
 	return stdout, stderr, runErr, timedOut
 }
 
+func isUnsupportedAdvancedQueryError(detail string) bool {
+	return strings.Contains(strings.ToLower(detail), "unsupported advanced query")
+}
+
+func shouldFallbackToExtendedCLI(kind devmap.QueryKind, err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "index changed during") ||
+		strings.Contains(msg, "host contract") ||
+		strings.Contains(msg, "query is not ready") ||
+		strings.Contains(msg, "exceeded") {
+		return false
+	}
+	if isUnexpectedArgumentDetail(msg) || isUnsupportedSubcommandDetail(msg) || isUnsupportedAdvancedQueryError(msg) {
+		return true
+	}
+	switch kind {
+	case QueryAccess, QueryWriters, QueryClones, QueryRepoMap:
+		return strings.Contains(msg, "did not advertise capability") ||
+			strings.Contains(msg, "depth must be in 1..64, got 0") ||
+			strings.Contains(msg, "exit status ")
+	default:
+		return false
+	}
+}
+
 // toAdvancedQuery converts a devmapext.Query into a dc/devmap.AdvancedQuery
 // when the kind is supported by dc/devmap.Client.Advanced (and therefore by
 // Client's persistent warm `devmap mcp` session, with bounded CLI fallback).
-// Additive Manvi-only kinds (access, writers, clones) return ok=false and stay
-// on devmapext's CLI path.
 func toAdvancedQuery(q Query) (devmap.AdvancedQuery, bool) {
 	switch q.Kind {
 	case QueryBlast, QuerySuspects, QuerySkeleton, QueryLiterals,
-		QueryDocDrift, QueryRoutes, QueryAPIImpact, QueryCypher, QueryPreview:
+		QueryDocDrift, QueryRoutes, QueryAPIImpact, QueryCypher, QueryPreview,
+		QueryAccess, QueryWriters, QueryClones, QueryRepoMap:
 		return devmap.AdvancedQuery{
 			Kind:          q.Kind,
 			Query:         q.Query,
@@ -738,17 +777,32 @@ func toAdvancedQuery(q Query) (devmap.AdvancedQuery, bool) {
 	}
 }
 
+func clientWarmEnabled(client *devmap.Client) bool {
+	if w, ok := any(client).(interface{ WarmEnabled() bool }); ok {
+		return w.WarmEnabled()
+	}
+	return false
+}
+
+func isAdditiveWarmOnlyKind(kind devmap.QueryKind) bool {
+	switch kind {
+	case QueryAccess, QueryWriters, QueryClones, QueryRepoMap:
+		return true
+	default:
+		return false
+	}
+}
+
 // Run executes a validated extended DevMap query qualified against the current
-// index status. Kinds supported by dc/devmap.Client.Advanced are routed through
-// client.Advanced so clients with warm MCP enabled reuse their persistent
-// `devmap mcp` session (falling back transparently to CLI when warm mode is
-// off or unsupported). Additive kinds (access, writers, clones) run via
-// bounded CLI subprocesses with process-group timeout enforcement.
+// index status. Extended kinds are routed through client.Advanced so clients
+// with warm MCP enabled reuse their persistent `devmap mcp` session (falling
+// back transparently to bounded CLI subprocesses when warm mode is off, when
+// the server does not support the tool, or when CLI flags differ).
 func Run(ctx context.Context, client *devmap.Client, q Query) (devmap.AdvancedResult, error) {
 	if client == nil {
 		return devmap.AdvancedResult{}, errors.New("devmap client is nil")
 	}
-	if advQ, ok := toAdvancedQuery(q); ok {
+	if advQ, ok := toAdvancedQuery(q); ok && (!isAdditiveWarmOnlyKind(q.Kind) || clientWarmEnabled(client)) {
 		if advQ.Budget == 0 && client.Budget == 0 {
 			advQ.Budget = 2000
 		}
@@ -759,11 +813,11 @@ func Run(ctx context.Context, client *devmap.Client, q Query) (devmap.AdvancedRe
 			}
 			return res, nil
 		}
-		// dc/devmap.Client.Advanced passes CLI flags (for example `routes --budget`)
-		// that match warm MCP tool arguments but are rejected by the devmap CLI
-		// when warm MCP is disabled or falls back to CLI. Fall through to
-		// devmapext's bounded CLI path, which constructs CLI-compatible flags.
-		if ctx.Err() != nil || !isUnexpectedArgumentDetail(err.Error()) {
+		// dc/devmap.Client.Advanced may fall back to CLI flags or fail on older
+		// binaries / older dc/devmap pins. Fall through to devmapext's bounded
+		// CLI path, which probes subcommand support, strips unsupported flags,
+		// and classifies ErrSubcommandUnsupported.
+		if ctx.Err() != nil || !shouldFallbackToExtendedCLI(q.Kind, err) {
 			return devmap.AdvancedResult{}, err
 		}
 	}
