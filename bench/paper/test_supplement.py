@@ -120,6 +120,7 @@ def out_dir():
 
 def build(repo, **kw):
     kw.setdefault("rewrites", ())
+    kw.setdefault("extra_files", ())
     kw.setdefault("out_dir", out_dir())
     return B.build(repo, **kw)
 
@@ -354,12 +355,12 @@ print("the CLI fails closed")
 r = make_repo({"bench/tasks/t1/TASK.md": "by quillon\n"})
 buf_o, buf_e = io.StringIO(), io.StringIO()
 with contextlib.redirect_stdout(buf_o), contextlib.redirect_stderr(buf_e):
-    rc = B.main(["--repo", r, "--out-dir", out_dir()], rewrites=())
+    rc = B.main(["--repo", r, "--out-dir", out_dir()], rewrites=(), extra_files=())
 check("non-zero exit on a finding", rc != 0, rc)
 check("the offending file:line is printed", "TASK.md:1" in buf_e.getvalue(), buf_e.getvalue())
 buf_o, buf_e = io.StringIO(), io.StringIO()
 with contextlib.redirect_stdout(buf_o), contextlib.redirect_stderr(buf_e):
-    rc = B.main(["--repo", repo, "--out-dir", out_dir()], rewrites=())
+    rc = B.main(["--repo", repo, "--out-dir", out_dir()], rewrites=(), extra_files=())
 out = buf_o.getvalue()
 check("zero exit on a clean build, printing path, entries, size and sha256",
       rc == 0 and all(k in out for k in ("path:", "entries:", "bytes:", "sha256:")), out + buf_e.getvalue())
@@ -401,6 +402,36 @@ with zipfile.ZipFile(zbad, "w") as z:
     z.writestr("../escape.txt", "x")
 check("an archive entry escaping the extraction root is refused",
       raises(lambda: B.safe_extract(zbad, out_dir())) is not None)
+
+# --- 11b. files outside bench/ that a shipped file reads ------------------------
+print("extra files are copied from the committed tree, scanned, and refused when absent")
+r = make_repo()
+extra = (("manvi/go.mod", "protocol/contract.json", "fixture contract"),)
+e = raises(lambda: build(r, extra_files=extra))
+check("an extra file carrying an identity marker is refused", e is not None
+      and any("manvi" in f.lower() for f in e.findings), getattr(e, "findings", None))
+r = make_repo({"contract/schema.json": '{"protocol_keys": ["a"]}\n'})
+res_x = build(r, extra_files=(("contract/schema.json", "protocol/schema.json", "fixture contract"),))
+check("an extra file ships at its neutral archive path, byte for byte",
+      entries(res_x.path).get("supplement/protocol/schema.json") == b'{"protocol_keys": ["a"]}\n')
+e = raises(lambda: build(r, extra_files=(("contract/missing.json", "protocol/m.json", "absent"),)))
+check("an extra file missing from the committed tree fails the build", e is not None
+      and any("not in the committed tree" in f for f in e.findings), getattr(e, "findings", None))
+
+# --- 11c. the naming scheme renames a path and its references together -----------
+print("naming scheme: paths and content change together, and a clash is refused")
+r = make_repo({"bench/external/manvi_tb.py": "import manvi_tb\nX = 'MANVI_X'\n",
+               "bench/test_ext.py": "from external.agent_tb import X\n"})
+res_s = build(r)
+ent_s = entries(res_s.path)
+check("a scheme file ships at its renamed path with its content renamed",
+      ent_s.get("supplement/bench/external/agent_tb.py") == b"import agent_tb\nX = 'AGENT_X'\n", sorted(ent_s)[:12])
+check("the renamed path appears in the counted rewrite table",
+      any(a.path == "bench/external/agent_tb.py" and a.count == 2 for a in res_s.rewrites), res_s.rewrites)
+r = make_repo({"bench/external/manvi_tb.py": "a = 1\n", "bench/external/agent_tb.py": "b = 2\n"})
+e = raises(lambda: build(r))
+check("two files mapping to one archive path are refused", e is not None
+      and any("two shipped files" in f for f in e.findings), getattr(e, "findings", None))
 
 # --- 12. the real repository at HEAD ---------------------------------------------
 print("the real repository at HEAD builds clean (committed content only)")

@@ -6,6 +6,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/bharathvbcr/Manvi/manvi/internal/waylodepr"
 )
 
 func TestPRToolsAreRegisteredAndFailClosedOnExecute(t *testing.T) {
@@ -29,7 +31,7 @@ func TestPRToolsAreRegisteredAndFailClosedOnExecute(t *testing.T) {
 	}
 
 	// Missing approval_receipt must fail closed without invoking any external binary.
-	t.Setenv(prWorktreeEnvBinary, filepath.Join(t.TempDir(), "does-not-exist"))
+	t.Setenv(waylodepr.EnvBinary, filepath.Join(t.TempDir(), "does-not-exist"))
 	res := f.call("devcouncil_pr_execute", map[string]any{
 		"plan_hash":        "abc123",
 		"approval_receipt": "",
@@ -50,7 +52,7 @@ func TestPRToolsAreRegisteredAndFailClosedOnExecute(t *testing.T) {
 	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv(prWorktreeEnvBinary, script)
+	t.Setenv(waylodepr.EnvBinary, script)
 	clusterRes := f.call("devcouncil_pr_cluster", map[string]any{"base_ref": "main"})
 	if clusterRes.IsError {
 		t.Fatalf("devcouncil_pr_cluster failed: %s", clusterRes.Text)
@@ -60,7 +62,7 @@ func TestPRToolsAreRegisteredAndFailClosedOnExecute(t *testing.T) {
 	}
 
 	// Missing plan_hash must also fail closed without invoking any external binary.
-	t.Setenv(prWorktreeEnvBinary, filepath.Join(t.TempDir(), "does-not-exist"))
+	t.Setenv(waylodepr.EnvBinary, filepath.Join(t.TempDir(), "does-not-exist"))
 	noHash := f.call("devcouncil_pr_execute", map[string]any{
 		"plan_hash":        "",
 		"approval_receipt": "rcpt-1",
@@ -73,7 +75,7 @@ func TestPRToolsAreRegisteredAndFailClosedOnExecute(t *testing.T) {
 	}
 
 	// Verify sync, plan, and execute pass the exact CLI arguments expected by `waylode-worktree pr`.
-	t.Setenv(prWorktreeEnvBinary, script)
+	t.Setenv(waylodepr.EnvBinary, script)
 	syncRes := f.call("devcouncil_pr_sync", map[string]any{
 		"remote":     "origin",
 		"pr_numbers": []int{1, 2},
@@ -102,5 +104,21 @@ func TestPRToolsAreRegisteredAndFailClosedOnExecute(t *testing.T) {
 	})
 	if execRes.IsError || !strings.Contains(execRes.Text, "pr apply --plan-hash ") || !strings.Contains(execRes.Text, "--approval-receipt rcpt-42") {
 		t.Fatalf("unexpected execute delegation: err=%v text=%s", execRes.IsError, execRes.Text)
+	}
+}
+
+// A Manvi started underneath a waylode-worktree pr call (a stale Waylode that
+// routes pr back to Manvi) refuses to start another one, and says why: it is a
+// loop, not a missing binary, so it is not reported as "could not be determined".
+func TestPRToolsRefuseToRunWaylodeWorktreeUnderneathAnotherPRCall(t *testing.T) {
+	f := newFixture(t)
+	t.Setenv(waylodepr.EnvBinary, filepath.Join(t.TempDir(), "does-not-exist"))
+	t.Setenv(waylodepr.EnvActive, "pr cluster")
+	res := f.call("devcouncil_pr_cluster", map[string]any{"base_ref": "main"})
+	if !res.IsError {
+		t.Fatalf("devcouncil_pr_cluster ran underneath another pr call: %s", res.Text)
+	}
+	if !strings.Contains(res.Text, "routes pr back to Manvi") || strings.Contains(res.Text, "could not be determined") {
+		t.Fatalf("refusal does not name the loop: %s", res.Text)
 	}
 }
