@@ -55,6 +55,7 @@ var Names = []string{
 	"MANVI_LEASE_PRIORITY",                    // devcouncil/mac_lease.go
 	"MANVI_EXP_LOCAL_CONSTRAINED_TOOLS",       // llm/local/constrained.go
 	"MANVI_RESEARCH_TASK_ROUTER",              // agents/research_task_router.go
+	"MANVI_WAYLODE_PR_ACTIVE",                 // internal/waylodepr/waylodepr.go
 }
 
 func init() {
