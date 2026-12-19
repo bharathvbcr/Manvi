@@ -218,6 +218,10 @@ function runGate(segments, tools, env = {}, { omit = [] } = {}) {
   mkdirSync(path.join(base, "DevCouncil", "backend", "go_orchestrator", "gate"), { recursive: true });
   symlinkSync(SCRIPTS, path.join(root, "scripts"));
   writeFileSync(path.join(root, "manvi", ".golangci-debt.counts"), "gosec 255\nnoctx 21\n");
+  writeFileSync(
+    path.join(root, "manvi", "go.mod"),
+    `module github.com/bharathvbcr/Manvi/manvi\n\ngo ${MANVI_GO_VERSION}\n`,
+  );
   mkdirSync(path.join(root, "docs"), { recursive: true });
   writeFileSync(path.join(root, "docs", "SERVE_HOST_PLANE.md"), "# Serve host plane (generated)\n");
   mkdirSync(path.join(base, "DevCouncil", "rust", "gusset-engine"), { recursive: true });
@@ -447,9 +451,11 @@ test("bun audit: a failing audit fails and a missing bun is named", () => {
 
 // The step runs the real scripts/check-consumers.sh (runGate links scripts/),
 // so these exercise its exit statuses rather than a stand-in for them.
-function fakeJarvis() {
+const MANVI_GO_VERSION = readFileSync(path.join(HERE, "..", "manvi", "go.mod"), "utf8").match(/^go\s+(\S+)/m)[1];
+
+function fakeJarvis(goVersion = MANVI_GO_VERSION) {
   const dir = mkdtempSync(path.join(tmpdir(), "gate-jarvis-"));
-  writeFileSync(path.join(dir, "go.mod"), "module github.com/bharathvbcr/Jarvis\n\ngo 1.27.4\n");
+  writeFileSync(path.join(dir, "go.mod"), `module github.com/bharathvbcr/Jarvis\n\ngo ${goVersion}\n`);
   return dir;
 }
 
@@ -461,6 +467,12 @@ test("consumers: a Jarvis that no longer builds against this checkout fails the 
   const run = runGate([SEGMENTS.consumers], ["go"], { MANVI_CONSUMER_JARVIS: fakeJarvis(), GO_BUILD: "fail" });
   assert.notEqual(run.status, 0, run.out);
   assert.match(run.out, /Jarvis no longer builds or vets against this checkout/);
+});
+
+test("consumers: a Jarvis with a mismatched Go patch version fails the gate", () => {
+  const run = runGate([SEGMENTS.consumers], ["go"], { MANVI_CONSUMER_JARVIS: fakeJarvis("1.27.4") });
+  assert.notEqual(run.status, 0, run.out);
+  assert.match(run.out, /Go version mismatch/);
 });
 
 test("consumers: control — a Jarvis that builds and vets passes and says what it covered", () => {
