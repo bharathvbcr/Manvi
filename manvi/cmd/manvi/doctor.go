@@ -243,6 +243,13 @@ func doctorWithState(ctx context.Context, out io.Writer, reg *flags.Registry, st
 						Details: details,
 					}
 				}
+				if err := probeDCStoreSchema(ctx, client.Binary); err != nil {
+					return probeVerdict{
+						Status:  probeUnavailable,
+						Err:     err,
+						Details: []string{"lease and workbench checks cannot run until dcstore matches the expected schema"},
+					}
+				}
 				if err := client.Available(ctx); err != nil {
 					return probeVerdict{
 						Status:  probeUnavailable,
@@ -617,6 +624,18 @@ func reportDevMap(out io.Writer, ctx context.Context, mc *devmap.Client) {
 					Status:  probeUnavailable,
 					Summary: "compatibility",
 					Err:     errors.New(compatRes.Detail),
+					Details: details,
+				}
+			}
+			if err := probeDevMapSchema(probeCtx, mc.Binary); err != nil {
+				graphLines := devMapGraphLines(nil)
+				details := make([]string, 0, 1+len(graphLines))
+				details = append(details, "navigation tools will report unavailable until devmap matches the expected schema")
+				details = append(details, graphLines...)
+				return probeVerdict{
+					Status:  probeUnavailable,
+					Summary: "schema",
+					Err:     err,
 					Details: details,
 				}
 			}

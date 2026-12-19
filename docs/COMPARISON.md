@@ -8,7 +8,7 @@ Coding-agent frameworks and evaluation harnesses span a wide spectrum of archite
 
 ## Architectural Summary & Versioned Parity Matrix
 
-For a named, version-pinned, source-cited capability matrix comparing **Manvi** against **Claude Code**, **Codex CLI**, **OpenCode**, **Aider**, and **Pi** across 7 dimensions (with explicit `unverified` markers for unmeasured benchmark cells), see the [**Manvi Harness Parity Matrix**](parity/harness.md) ([source JSON](parity/harness.json)).
+For a named, version-pinned, source-cited capability matrix comparing **Manvi** against **Claude Code**, **Codex CLI**, **OpenCode**, **Aider**, **Pi**, **OpenHands**, and **SWE-agent** across 7 dimensions (with explicit `unverified` markers and zero-spend local verification paths for `tool_call_reliability` and `secret_containment`), see the [**Manvi Harness Parity Matrix**](parity/harness.md) ([source JSON](parity/harness.json)).
 
 <!-- BEGIN GENERATED: comparison-benchmark-status -->
 **Committed MANVI benchmark runs (separate sessions — do not compare cells across sessions or different corpus sets):**

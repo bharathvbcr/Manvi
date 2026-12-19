@@ -73,7 +73,21 @@ func CleanEvent(e Event, clean func(string) string) Event {
 	e.Type = clean(e.Type)
 	e.Data = CleanJSON(e.Data, clean)
 	e.Phase = clean(e.Phase)
+	e.MalformedExhaustedReason = clean(e.MalformedExhaustedReason)
+	e.MalformedReasons = cleanIntMapKeys(e.MalformedReasons, clean)
+	e.FallbackFormats = cleanIntMapKeys(e.FallbackFormats, clean)
 	return e
+}
+
+func cleanIntMapKeys(m map[string]int, clean func(string) string) map[string]int {
+	if len(m) == 0 {
+		return m
+	}
+	out := make(map[string]int, len(m))
+	for k, v := range m {
+		out[clean(k)] += v
+	}
+	return out
 }
 
 // CleanRequest returns req with every untrusted field passed through clean.

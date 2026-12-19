@@ -1042,3 +1042,99 @@ func TestTruncateHeadTailSpanParity(t *testing.T) {
 		}
 	}
 }
+
+func TestCapTextToBytesPreservesDevmapCompletenessKeys(t *testing.T) {
+	// Make items smaller than the completeness arrays/objects so pickLargestShrinkField
+	// would shrink completeness fields first unless they are in protectedJSONKeys.
+	payload := map[string]any{
+		"answer_is_partial": true,
+		"answer": map[string]any{
+			"complete": false,
+			"unavailable": []map[string]any{
+				{"kind": "impact_incomplete", "depth": 3, "reached": 40, "detail": strings.Repeat("a", 80)},
+				{"kind": "git_unavailable", "reason": "shallow clone " + strings.Repeat("b", 80)},
+			},
+			"unattributed": []map[string]any{
+				{"path": "config.yaml", "reason": map[string]any{"kind": "file_not_indexed", "note": strings.Repeat("c", 120)}},
+			},
+			"resolution": map[string]any{
+				"Unavailable": map[string]any{"reason": "resolution pass skipped: " + strings.Repeat("d", 120)},
+			},
+			"presence": "NotInIndex",
+			"walk_caveats": []map[string]any{
+				{"kind": "seed_no_inbound", "message": "seed has no callers " + strings.Repeat("e", 120), "seed_count": 1},
+			},
+			"completeness_envelope": map[string]any{
+				"schema_version":   1,
+				"complete":         false,
+				"walk_incomplete":  true,
+				"truncated":        true,
+				"degraded_reasons": []string{"depth_cap_" + strings.Repeat("f", 120)},
+			},
+			"excluded": map[string]any{
+				"not_examined": 14,
+				"exempt":       5,
+				"languages":    []map[string]any{{"language": "python", "not_examined": 14, "note": strings.Repeat("g", 100)}},
+			},
+			"items": []map[string]any{
+				{"qualified_name": "pkg/a.go::A", "body": strings.Repeat("x", 60)},
+				{"qualified_name": "pkg/b.go::B", "body": strings.Repeat("y", 60)},
+			},
+		},
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Cap just below full payload size so only items should be shrunk; if any
+	// completeness key is unprotected, pickLargestShrinkField will shrink it instead.
+	capBytes := len(raw) - 80
+	capped, truncated := CapTextToBytes("review_devmap_impact", string(raw), capBytes)
+	if !truncated {
+		t.Fatalf("expected truncation for %d-byte payload under %d-byte cap", len(raw), capBytes)
+	}
+	if len(capped) > capBytes {
+		t.Fatalf("capped length %d exceeds cap %d", len(capped), capBytes)
+	}
+
+	var got map[string]any
+	if err := json.Unmarshal([]byte(capped), &got); err != nil {
+		t.Fatalf("capped output is not valid JSON: %v\n%s", err, capped)
+	}
+	ans, ok := got["answer"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected nested answer object, got %T: %s", got["answer"], capped)
+	}
+	wantAnswer := payload["answer"].(map[string]any)
+	for _, key := range []string{
+		"complete",
+		"unavailable",
+		"unattributed",
+		"resolution",
+		"presence",
+		"walk_caveats",
+		"completeness_envelope",
+		"excluded",
+	} {
+		if !protectedJSONKeys[key] {
+			t.Errorf("key %q is missing from protectedJSONKeys", key)
+		}
+		wantJSON, err := json.Marshal(wantAnswer[key])
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotVal, present := ans[key]
+		if !present {
+			t.Errorf("protected key %q was dropped under budget pressure", key)
+			continue
+		}
+		gotJSON, err := json.Marshal(gotVal)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(gotJSON) != string(wantJSON) {
+			t.Errorf("protected key %q was altered under budget pressure:\n got: %s\nwant: %s", key, gotJSON, wantJSON)
+		}
+	}
+}
