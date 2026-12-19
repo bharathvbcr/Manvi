@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -137,11 +138,16 @@ func (c *GitWorktreeCoordinator) ProvisionWorktree(ctx context.Context, label st
 	var addErr error
 	if headErr == nil {
 		headSHA = strings.TrimSpace(headOut)
-		if branch != "" {
-			_, addErr = runGit(provCtx, c.Root, "worktree", "add", "-b", branch, wtRaw, headSHA)
-		} else {
-			_, addErr = runGit(provCtx, c.Root, "worktree", "add", "--detach", wtRaw, headSHA)
+		addArgs := []string{"worktree", "add"}
+		if gitSupportsRelativeWorktreePaths(provCtx, c.Root) {
+			addArgs = append(addArgs, "--relative-paths")
 		}
+		if branch != "" {
+			addArgs = append(addArgs, "-b", branch, wtRaw, headSHA)
+		} else {
+			addArgs = append(addArgs, "--detach", wtRaw, headSHA)
+		}
+		_, addErr = runGit(provCtx, c.Root, addArgs...)
 	}
 	c.gitMu.Unlock()
 
@@ -423,4 +429,51 @@ func (r *Registry) ForWorktree(wt WorktreeDeps) (*Registry, error) {
 	deps.SubAgent = nil
 	deps.Workspaces = nil
 	return New(deps)
+}
+
+// gitSupportsRelativeWorktreePaths reports whether the local git binary is 2.48
+// or newer (the release that introduced `git worktree add --relative-paths`).
+// Fails closed (false) if version detection fails or cannot be parsed.
+func gitSupportsRelativeWorktreePaths(ctx context.Context, root string) bool {
+	out, err := runGit(ctx, root, "--version")
+	if err != nil {
+		return false
+	}
+	major, minor, ok := parseGitMajorMinor(out)
+	if !ok {
+		return false
+	}
+	return major > 2 || (major == 2 && minor >= 48)
+}
+
+// parseGitMajorMinor parses major and minor version numbers from `git --version`
+// output (e.g. "git version 2.48.0", "git version 2.39.3 (Apple Git-146)",
+// "git version 2.48.1.windows.1").
+func parseGitMajorMinor(raw string) (int, int, bool) {
+	line := strings.TrimSpace(raw)
+	if idx := strings.IndexByte(line, '\n'); idx >= 0 {
+		line = strings.TrimSpace(line[:idx])
+	}
+	rest, ok := strings.CutPrefix(line, "git version ")
+	if !ok {
+		return 0, 0, false
+	}
+	fields := strings.FieldsFunc(rest, func(r rune) bool {
+		return r < '0' || r > '9'
+	})
+	if len(fields) == 0 {
+		return 0, 0, false
+	}
+	major, err := strconv.Atoi(fields[0])
+	if err != nil {
+		return 0, 0, false
+	}
+	minor := 0
+	if len(fields) >= 2 {
+		minor, err = strconv.Atoi(fields[1])
+		if err != nil {
+			return 0, 0, false
+		}
+	}
+	return major, minor, true
 }

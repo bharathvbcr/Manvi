@@ -788,6 +788,43 @@ func (cs *CompiledSchema) Normalize(v any) (any, bool) {
 	return cs.root.normalize(v, nil)
 }
 
+// ParseExactInt64 parses an exact base-10 JSON integer string (no leading or
+// trailing whitespace, no leading '+', no leading zeros except "0"/"-0", no
+// fractional part or exponent) into an int64.
+func ParseExactInt64(s string) (int64, bool) {
+	if !isExactBase10IntString(s) {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return n, true
+}
+
+func isExactBase10IntString(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	i := 0
+	if s[0] == '-' {
+		i = 1
+		if len(s) == 1 {
+			return false
+		}
+	}
+	digits := s[i:]
+	if len(digits) > 1 && digits[0] == '0' {
+		return false
+	}
+	for j := 0; j < len(digits); j++ {
+		if digits[j] < '0' || digits[j] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 func (n *schemaNode) normalize(v any, extraRequired map[string]bool) (any, bool) {
 	if n == nil || n.boolSchema != nil {
 		return v, false

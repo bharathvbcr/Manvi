@@ -75,18 +75,6 @@ var (
 	cliCurrentSandboxPosture       = sandbox.CurrentIsolationPosture
 )
 
-func resolveSandboxHelp(out io.Writer, args []string) (bool, error) {
-	if !helpRequested(args) {
-		return false, nil
-	}
-	opts, err := parseSandboxCLIArgs(args)
-	if err == nil && opts.showHelp {
-		_, werr := fmt.Fprint(out, sandboxUsage)
-		return true, werr
-	}
-	return false, nil
-}
-
 func parseSandboxCLIArgs(args []string) (sandboxCLIOptions, error) {
 	opts := sandboxCLIOptions{
 		posture:     sandbox.PostureContained,
@@ -308,6 +296,21 @@ func validateSandboxCLIOptions(opts sandboxCLIOptions) error {
 	return nil
 }
 
+func sandboxCommandWithEnv(env *dispatchEnv, stdin io.Reader, args []string) error {
+	opts, err := parseSandboxCLIArgs(args)
+	if err != nil {
+		return err
+	}
+	if opts.showHelp {
+		_, _ = fmt.Fprint(env.out, sandboxUsage)
+		return nil
+	}
+	if _, err := env.LoadRegistry(); err != nil {
+		return err
+	}
+	return sandboxCommandOpts(env.ctx, stdin, env.out, env.notes, opts)
+}
+
 func sandboxCommand(ctx context.Context, stdin io.Reader, stdout, stderr io.Writer, args []string) error {
 	opts, err := parseSandboxCLIArgs(args)
 	if err != nil {
@@ -317,6 +320,10 @@ func sandboxCommand(ctx context.Context, stdin io.Reader, stdout, stderr io.Writ
 		_, _ = fmt.Fprint(stdout, sandboxUsage)
 		return nil
 	}
+	return sandboxCommandOpts(ctx, stdin, stdout, stderr, opts)
+}
+
+func sandboxCommandOpts(ctx context.Context, stdin io.Reader, stdout, stderr io.Writer, opts sandboxCLIOptions) error {
 
 	_, inOuterContainer := cliDetectSandboxOuterContainer()
 	parentPosture := cliCurrentSandboxPosture()
