@@ -1,0 +1,85 @@
+{
+  "provider": "replay",
+  "capabilities": [
+    {
+      "provider": "replay",
+      "model": "replay-ci-model",
+      "context_window": 65536,
+      "max_output_tokens": 8192,
+      "supports_tools": true,
+      "supports_streaming": false,
+      "supports_images": false,
+      "supports_reasoning": true,
+      "effort_levels": [
+        "low",
+        "medium",
+        "high"
+      ]
+    }
+  ],
+  "turns": [
+    {
+      "chunks": null,
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "kind": "tool_call",
+            "id": "call-1",
+            "name": "devcouncil_read_file",
+            "arguments": {
+              "path": "ot.py"
+            }
+          }
+        ]
+      },
+      "stop_reason": "tool_use",
+      "usage": {
+        "input_tokens": 220,
+        "output_tokens": 35
+      },
+      "decoding": {}
+    },
+    {
+      "chunks": null,
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "kind": "tool_call",
+            "id": "call-2",
+            "name": "devcouncil_write_file",
+            "arguments": {
+              "content": "def apply(doc, op):\n    if not isinstance(doc, str):\n        raise TypeError(\"doc\")\n    kind = op[0]\n    if kind == \"nop\":\n        return doc\n    if kind == \"ins\":\n        _, pos, ch, _site = op\n        if not isinstance(ch, str) or len(ch) != 1:\n            raise ValueError(\"ch\")\n        if pos < 0 or pos > len(doc):\n            raise ValueError(\"pos\")\n        return doc[:pos] + ch + doc[pos:]\n    if kind == \"del\":\n        _, pos, _site = op\n        if pos < 0 or pos >= len(doc):\n            raise ValueError(\"pos\")\n        return doc[:pos] + doc[pos + 1:]\n    raise ValueError(\"op\")\n\n\ndef transform(a, b):\n    if a[0] == \"nop\":\n        return (\"nop\",), b\n    if b[0] == \"nop\":\n        return a, (\"nop\",)\n    if a[0] == \"ins\" and b[0] == \"ins\":\n        pa, pb = a[1], b[1]\n        if pa < pb:\n            return a, (\"ins\", pb + 1, b[2], b[3])\n        if pa > pb:\n            return (\"ins\", pa + 1, a[2], a[3]), b\n        if a[3] < b[3]:\n            return a, (\"ins\", pb + 1, b[2], b[3])\n        if a[3] > b[3]:\n            return (\"ins\", pa + 1, a[2], a[3]), b\n        return a, (\"ins\", pb + 1, b[2], b[3])\n    if a[0] == \"ins\" and b[0] == \"del\":\n        if a[1] <= b[1]:\n            return a, (\"del\", b[1] + 1, b[2])\n        return (\"ins\", a[1] - 1, a[2], a[3]), b\n    if a[0] == \"del\" and b[0] == \"ins\":\n        if b[1] <= a[1]:\n            return (\"del\", a[1] + 1, a[2]), b\n        return a, (\"ins\", b[1] - 1, b[2], b[3])\n    if a[0] == \"del\" and b[0] == \"del\":\n        if a[1] < b[1]:\n            return a, (\"del\", b[1] - 1, b[2])\n        if a[1] > b[1]:\n            return (\"del\", a[1] - 1, a[2]), b\n        return (\"nop\",), (\"nop\",)\n    raise ValueError(\"op\")\n",
+              "path": "ot.py"
+            }
+          }
+        ]
+      },
+      "stop_reason": "tool_use",
+      "usage": {
+        "input_tokens": 360,
+        "output_tokens": 418
+      },
+      "decoding": {}
+    },
+    {
+      "chunks": null,
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "kind": "text",
+            "text": "Fixed operational transform convergence in ot.py."
+          }
+        ]
+      },
+      "stop_reason": "end_turn",
+      "usage": {
+        "input_tokens": 838,
+        "output_tokens": 28
+      },
+      "decoding": {}
+    }
+  ]
+}
