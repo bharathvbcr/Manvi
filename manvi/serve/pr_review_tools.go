@@ -14,6 +14,7 @@ import (
 	dcredact "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
+	"github.com/bharathvbcr/Manvi/manvi/internal/execfile"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/redact"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
@@ -71,7 +72,7 @@ func (m *PRReviewModule) resolvePRReviewGrepClient(root string) (PRReviewGrepCli
 		return nil, PRCheckNotRun, fmt.Sprintf("refusing dcgrep binary %q inside untrusted checkout root", bin)
 	}
 	info, statErr := os.Stat(bin)
-	if statErr != nil || info.IsDir() || info.Mode()&0o111 == 0 {
+	if statErr != nil || !execfile.Runnable(bin, info) {
 		return nil, PRCheckNotRun, fmt.Sprintf("dcgrep binary %q is not executable", bin)
 	}
 	return dcgrep.New(bin, root), PRCheckPassed, ""
