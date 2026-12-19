@@ -69,7 +69,7 @@ func derived(t *testing.T, l *Log) string {
 }
 
 func TestRoundTripRestoresTheDerivedHistoryExactly(t *testing.T) {
-	store := NewStore(t.TempDir())
+	store := newTestStore(t, t.TempDir())
 	id := newID(t)
 
 	original := NewLog()
@@ -100,7 +100,7 @@ func TestRoundTripRestoresTheDerivedHistoryExactly(t *testing.T) {
 }
 
 func TestResumedLogContinuesSequenceAndTurnNumbering(t *testing.T) {
-	store := NewStore(t.TempDir())
+	store := newTestStore(t, t.TempDir())
 	id := newID(t)
 
 	original := NewLog()
@@ -170,7 +170,7 @@ func mustJSON(t *testing.T, payload any) json.RawMessage {
 }
 
 func TestSaveRefusesAnEmptyLog(t *testing.T) {
-	store := NewStore(t.TempDir())
+	store := newTestStore(t, t.TempDir())
 	if _, err := store.Save(newID(t), NewLog()); err == nil {
 		t.Fatal("saving a log with no events should fail: an empty file is what Load calls corruption")
 	}
@@ -178,7 +178,7 @@ func TestSaveRefusesAnEmptyLog(t *testing.T) {
 
 func TestLoadRejectsACorruptFile(t *testing.T) {
 	dir := t.TempDir()
-	store := NewStore(dir)
+	store := newTestStore(t, dir)
 	id := newID(t)
 
 	log := NewLog()
@@ -203,7 +203,7 @@ func TestLoadRejectsACorruptFile(t *testing.T) {
 	}
 	_ = report
 
-	fresh := NewStore(dir)
+	fresh := newTestStore(t, dir)
 	restored, _, err := fresh.Load(id)
 	if err == nil {
 		t.Fatal("a tampered session file must not load")
@@ -219,7 +219,7 @@ func TestLoadRejectsACorruptFile(t *testing.T) {
 
 func TestLoadRejectsATruncatedFile(t *testing.T) {
 	dir := t.TempDir()
-	store := NewStore(dir)
+	store := newTestStore(t, dir)
 	id := newID(t)
 
 	log := NewLog()
@@ -241,7 +241,7 @@ func TestLoadRejectsATruncatedFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	fresh := NewStore(dir)
+	fresh := newTestStore(t, dir)
 	if _, _, err := fresh.Load(id); err == nil {
 		t.Fatal("a half-written session file must not load")
 	} else if corrupt := (*CorruptError)(nil); !errors.As(err, &corrupt) {
@@ -251,7 +251,7 @@ func TestLoadRejectsATruncatedFile(t *testing.T) {
 
 func TestLoadRejectsAnEmptyFile(t *testing.T) {
 	dir := t.TempDir()
-	store := NewStore(dir)
+	store := newTestStore(t, dir)
 	id := newID(t)
 
 	log := NewLog()
@@ -264,7 +264,7 @@ func TestLoadRejectsAnEmptyFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	fresh := NewStore(dir)
+	fresh := newTestStore(t, dir)
 	log2, _, err := fresh.Load(id)
 	if err == nil {
 		t.Fatal("a zero-byte session file must be reported, not read as an empty session")
@@ -276,7 +276,7 @@ func TestLoadRejectsAnEmptyFile(t *testing.T) {
 
 func TestLoadRejectsAFileFiledUnderTheWrongID(t *testing.T) {
 	dir := t.TempDir()
-	store := NewStore(dir)
+	store := newTestStore(t, dir)
 	id := newID(t)
 	log := NewLog()
 	conversation(t, log, "first", "result", "done")
@@ -292,14 +292,14 @@ func TestLoadRejectsAFileFiledUnderTheWrongID(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, name(other, 1)), raw, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := NewStore(dir).Load(other); err == nil {
+	if _, _, err := newTestStore(t, dir).Load(other); err == nil {
 		t.Fatal("a session copied under another id must not load as that session")
 	}
 }
 
 func TestResolveAmbiguousPrefixNamesTheCandidates(t *testing.T) {
 	dir := t.TempDir()
-	store := NewStore(dir)
+	store := newTestStore(t, dir)
 
 	// Ids are written directly so the shared prefix is deterministic.
 	for _, id := range []string{"abc1111111111111", "abc2222222222222", "def3333333333333"} {
@@ -340,7 +340,7 @@ func TestResolveAmbiguousPrefixNamesTheCandidates(t *testing.T) {
 }
 
 func TestResolveAndLatestOnAnEmptyDirectory(t *testing.T) {
-	store := NewStore(filepath.Join(t.TempDir(), "sessions"))
+	store := newTestStore(t, filepath.Join(t.TempDir(), "sessions"))
 
 	if _, err := store.Latest(); !errors.Is(err, ErrNoSessions) {
 		t.Fatalf("Latest on an empty store = %v, want ErrNoSessions", err)
@@ -364,7 +364,7 @@ func TestResolveAndLatestOnAnEmptyDirectory(t *testing.T) {
 
 func TestLatestNamesTheMostRecentlyWrittenSession(t *testing.T) {
 	dir := t.TempDir()
-	store := NewStore(dir)
+	store := newTestStore(t, dir)
 
 	first, second := "aaaa000000000000", "bbbb000000000000"
 	for _, id := range []string{first, second} {
@@ -389,13 +389,13 @@ func TestASecondRunCannotSilentlyOverwriteASession(t *testing.T) {
 
 	seed := NewLog()
 	conversation(t, seed, "first", "result", "done")
-	if _, err := NewStore(dir).Save(id, seed); err != nil {
+	if _, err := newTestStore(t, dir).Save(id, seed); err != nil {
 		t.Fatalf("Save: %v", err)
 	}
 
 	// Two runs resume the same session, as two CI jobs pointed at one state
 	// directory would.
-	runA, runB := NewStore(dir), NewStore(dir)
+	runA, runB := newTestStore(t, dir), newTestStore(t, dir)
 	logA, _, err := runA.Load(id)
 	if err != nil {
 		t.Fatalf("run A Load: %v", err)
@@ -421,7 +421,7 @@ func TestASecondRunCannotSilentlyOverwriteASession(t *testing.T) {
 	}
 
 	// A's turn is still what the session holds.
-	restored, _, err := NewStore(dir).Load(id)
+	restored, _, err := newTestStore(t, dir).Load(id)
 	if err != nil {
 		t.Fatalf("Load after the conflict: %v", err)
 	}
@@ -452,7 +452,7 @@ func TestPublishingAGenerationTwiceIsRefused(t *testing.T) {
 
 func TestConcurrentSavesDoNotInterleave(t *testing.T) {
 	dir := t.TempDir()
-	store := NewStore(dir)
+	store := newTestStore(t, dir)
 	id := newID(t)
 
 	log := NewLog()
@@ -476,7 +476,7 @@ func TestConcurrentSavesDoNotInterleave(t *testing.T) {
 	}
 	wg.Wait()
 
-	restored, _, err := NewStore(dir).Load(id)
+	restored, _, err := newTestStore(t, dir).Load(id)
 	if err != nil {
 		t.Fatalf("Load after concurrent saves: %v", err)
 	}
@@ -487,7 +487,7 @@ func TestConcurrentSavesDoNotInterleave(t *testing.T) {
 
 func TestACrashedRunLeavesTheSessionResumable(t *testing.T) {
 	dir := t.TempDir()
-	store := NewStore(dir)
+	store := newTestStore(t, dir)
 	id := newID(t)
 
 	log := NewLog()
@@ -510,7 +510,7 @@ func TestACrashedRunLeavesTheSessionResumable(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	restored, _, err := NewStore(dir).Load(id)
+	restored, _, err := newTestStore(t, dir).Load(id)
 	if err != nil {
 		t.Fatalf("a crashed run poisoned the next resume: %v", err)
 	}
@@ -518,7 +518,7 @@ func TestACrashedRunLeavesTheSessionResumable(t *testing.T) {
 		t.Errorf("resumed history changed after a crash\n got: %s\nwant: %s", got, want)
 	}
 
-	sessions, err := NewStore(dir).List()
+	sessions, err := newTestStore(t, dir).List()
 	if err != nil {
 		t.Fatalf("List: %v", err)
 	}
@@ -529,7 +529,7 @@ func TestACrashedRunLeavesTheSessionResumable(t *testing.T) {
 
 func TestSessionFileIsBoundedByDroppingWholeTurns(t *testing.T) {
 	dir := t.TempDir()
-	store := NewStore(dir)
+	store := newTestStore(t, dir)
 	store.setLimits(6000, 0)
 	id := newID(t)
 
@@ -562,7 +562,7 @@ func TestSessionFileIsBoundedByDroppingWholeTurns(t *testing.T) {
 
 	// What survives must still be a conversation: whole turns, beginning at a
 	// user message rather than partway through a tool exchange.
-	restored, loaded, err := NewStore(dir).Load(id)
+	restored, loaded, err := newTestStore(t, dir).Load(id)
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
@@ -584,7 +584,7 @@ func TestSessionFileIsBoundedByDroppingWholeTurns(t *testing.T) {
 
 func TestASingleOversizedTurnIsKeptAndFlagged(t *testing.T) {
 	dir := t.TempDir()
-	store := NewStore(dir)
+	store := newTestStore(t, dir)
 	store.setLimits(512, 0)
 	id := newID(t)
 
@@ -598,7 +598,7 @@ func TestASingleOversizedTurnIsKeptAndFlagged(t *testing.T) {
 	if !report.Oversize {
 		t.Fatal("a turn that cannot be trimmed below the bound must say so")
 	}
-	restored, loaded, err := NewStore(dir).Load(id)
+	restored, loaded, err := newTestStore(t, dir).Load(id)
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
@@ -612,7 +612,7 @@ func TestASingleOversizedTurnIsKeptAndFlagged(t *testing.T) {
 
 func TestTheDirectoryKeepsABoundedNumberOfSessions(t *testing.T) {
 	dir := t.TempDir()
-	store := NewStore(dir)
+	store := newTestStore(t, dir)
 	store.setLimits(0, 3)
 
 	var ids []string
@@ -643,7 +643,7 @@ func TestTheDirectoryKeepsABoundedNumberOfSessions(t *testing.T) {
 
 func TestSupersededGenerationsAreRemoved(t *testing.T) {
 	dir := t.TempDir()
-	store := NewStore(dir)
+	store := newTestStore(t, dir)
 	id := newID(t)
 
 	log := NewLog()
@@ -672,7 +672,7 @@ func TestSupersededGenerationsAreRemoved(t *testing.T) {
 // is added rather than a comment asking future callers not to.
 func TestPersistedFileCarriesOnlyEventsAndSessionMetadata(t *testing.T) {
 	dir := t.TempDir()
-	store := NewStore(dir)
+	store := newTestStore(t, dir)
 	id := newID(t)
 
 	log := NewLog()
@@ -737,7 +737,7 @@ func TestRestoreLogRejectsBrokenEventStreams(t *testing.T) {
 }
 
 func TestSaveRejectsAnInvalidID(t *testing.T) {
-	store := NewStore(t.TempDir())
+	store := newTestStore(t, t.TempDir())
 	log := NewLog()
 	conversation(t, log, "first", "result", "done")
 	for _, id := range []string{"", "../escape", "NOTHEX", "abc.def"} {
