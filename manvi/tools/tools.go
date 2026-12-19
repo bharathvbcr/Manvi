@@ -459,6 +459,7 @@ type Registry struct {
 	onActivationChange func(ActivationEvent)
 	bus                *bus.Bus
 	outputCapEnabled   bool
+	claimVerifier      *ClaimVerifier
 	// scrub removes watched credentials from every result text. Nil means no
 	// scrubbing, which is what a registry built without a composition root
 	// gets — tests, mostly.
@@ -1628,6 +1629,7 @@ func (r *Registry) Subset(keep func(Tool) bool) *Registry {
 		onActivationChange: r.onActivationChange,
 		bus:                r.bus,
 		outputCapEnabled:   r.outputCapEnabled,
+		claimVerifier:      r.claimVerifier,
 		scrub:              r.scrub,
 	}
 	for name, t := range r.tools {
@@ -1680,6 +1682,7 @@ func (r *Registry) CloneEmpty() *Registry {
 		groupLastUsed:    make(map[string]int),
 		bus:              r.bus,
 		outputCapEnabled: r.outputCapEnabled,
+		claimVerifier:    r.claimVerifier,
 		scrub:            r.scrub,
 	}
 }
@@ -2010,17 +2013,25 @@ func (r *Registry) postExecute(ctx context.Context, call Call, in Result) (out R
 	return post.Result, nil, nil
 }
 
-// ValidateCall validates raw JSON arguments against the named tool's compiled
-// InputSchema. Returns nil when valid (or when the tool is not registered or
-// has no compiled schema). Leaves Result.Blocked false and Result.Rule empty.
-func (r *Registry) ValidateCall(name string, raw json.RawMessage) *Result {
+// NormalizeAndValidateCall normalizes and validates raw JSON arguments against
+// the named tool's compiled InputSchema. Returns (normalizedArgs, nil) when
+// valid (or when the tool is not registered or has no compiled schema). On
+// failure, leaves Result.Blocked false and Result.Rule empty.
+func (r *Registry) NormalizeAndValidateCall(name string, raw json.RawMessage) (json.RawMessage, *Result) {
 	r.mu.RLock()
 	tool, ok := r.tools[name]
 	r.mu.RUnlock()
 	if !ok {
-		return nil
+		return raw, nil
 	}
-	_, invalid := validateToolArgs(context.Background(), tool, Call{Name: name, Arguments: raw})
+	return validateToolArgs(context.Background(), tool, Call{Name: name, Arguments: raw})
+}
+
+// ValidateCall validates raw JSON arguments against the named tool's compiled
+// InputSchema. Returns nil when valid (or when the tool is not registered or
+// has no compiled schema). Leaves Result.Blocked false and Result.Rule empty.
+func (r *Registry) ValidateCall(name string, raw json.RawMessage) *Result {
+	_, invalid := r.NormalizeAndValidateCall(name, raw)
 	return invalid
 }
 

@@ -181,14 +181,11 @@ func (l *Loop) normalizeAndValidateInnerArgs(name string, args jsontext.Value) (
 		}
 		args = v
 	}
-	if schema, ok := l.tools.Schema(name); ok {
-		normalized, refusal := validateInnerArgs(name, schema, args)
-		if refusal != "" {
-			return args, refusal
-		}
-		args = normalized
+	normalized, res := l.tools.NormalizeAndValidateCall(name, []byte(args))
+	if res != nil {
+		return args, res.Text
 	}
-	return args, ""
+	return jsontext.Value(normalized), ""
 }
 
 // recordCallOutcome is the single durable call recorder shared by top-level
