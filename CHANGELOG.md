@@ -203,6 +203,7 @@ under **Unreleased** in the same commit as the code.
 - [waylode, jarvis, cli, serve] Manvi no longer exits at startup with "unknown MANVI_ environment variable(s)" when a host sets a MANVI_* variable Manvi itself reads. MANVI_HOST_BUDGET_RPC, which Waylode sets for its sidecar, and 15 other names the module reads are now declared to the flags registry. A test fails when a new read of an undeclared MANVI_* name is added.
 - [jarvis, cli, serve] A catalog writer in another process can no longer be starved past the lock wait by a writer that releases and retakes an entry's lock in a loop. Writers now queue on a turnstile file in front of the lock. Exclusion still rests on the lock alone, so older builds stay excluded.
 - [waylode, cli, serve] Manvi no longer loops when the waylode-worktree it runs for pr.* operations and the devcouncil_pr_* tools hands pr back to Manvi. Each waylode-worktree pr child is started with MANVI_WAYLODE_PR_ACTIVE set, and a Manvi that inherits it refuses to start another with an error naming the loop and how to fix it. The two copies of the waylode-worktree runner in serve and devcouncil are now one, internal/waylodepr. No wire change.
+- [cli, serve] Fixed an infinite loop in MCP resource UTF-8 JSON chunking when binary search landed inside a multi-byte rune, stopped `mcp_read_resource` from emitting non-advancing `next_offset` values on empty chunks, and added oversized-description truncation fallback to multi-server `mcp_list_tools` pagination.
 
 ---
 

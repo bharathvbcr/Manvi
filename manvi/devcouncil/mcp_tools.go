@@ -702,6 +702,36 @@ func brokerMCPToolListMulti(servers []mcp.ServerTools, toolName string, includeS
 		keptServers, shownTools, nextIdx = pack(false)
 		schemasOmitted = true
 	}
+	if shownTools == 0 && start < totalTools {
+		// Even a single schema-less entry exceeded the budget; truncate its description.
+		flatIdx := 0
+		for _, s := range filtered {
+			if len(s.Tools) == 0 {
+				continue
+			}
+			if flatIdx+len(s.Tools) <= start {
+				flatIdx += len(s.Tools)
+				continue
+			}
+			toolIdx := start - flatIdx
+			item := formatMCPListedTools(s.Tools[toolIdx:toolIdx+1], false)[0]
+			item.Description = truncateUTF8Bytes(item.Description, 1024)
+			if len(keptServers) > 0 && keptServers[len(keptServers)-1].Server == s.Server {
+				keptServers[len(keptServers)-1].Tools = []mcpListedTool{item}
+			} else {
+				keptServers = append(keptServers, mcpListedServer{
+					Server: s.Server,
+					Tools:  []mcpListedTool{item},
+					Error:  s.Error,
+					Static: s.Static,
+				})
+			}
+			shownTools = 1
+			nextIdx = start + 1
+			schemasOmitted = true
+			break
+		}
+	}
 
 	payload := map[string]any{
 		"servers": keptServers,
@@ -1595,6 +1625,23 @@ func fitJSONTextChunk(s string, maxEncodedBytes int) string {
 	for lo < hi {
 		mid := lo + (hi-lo+1)/2
 		cand := truncateUTF8Bytes(s, mid)
+		if len(cand) <= lo {
+			_, size := utf8.DecodeRuneInString(s[lo:])
+			next := lo + size
+			if next > hi {
+				hi = lo
+				break
+			}
+			nextCand := s[:next]
+			if utf8.ValidString(nextCand) {
+				if enc, err := json.Marshal(nextCand); err == nil && len(enc) <= maxEncodedBytes {
+					lo = next
+					continue
+				}
+			}
+			hi = lo
+			break
+		}
 		if enc, err := json.Marshal(cand); err == nil && len(enc) <= maxEncodedBytes {
 			lo = len(cand)
 		} else {
@@ -1659,11 +1706,16 @@ func brokerMCPResourceRead(server, uri string, contents []mcp.ResourceContent, o
 					}
 				}
 				if len(chunk) < len(rem) {
-					next := start + len(chunk)
 					item.Truncated = true
-					item.NextOffset = &next
-					notes = append(notes, fmt.Sprintf("resource %q text was truncated at %d bytes; pass offset=%d to continue",
-						uri, len(chunk), next))
+					if len(chunk) == 0 {
+						notes = append(notes, fmt.Sprintf("resource %q text could not fit any bytes at offset %d within the current budget; retry with a larger limit or read remaining items separately",
+							uri, start))
+					} else {
+						next := start + len(chunk)
+						item.NextOffset = &next
+						notes = append(notes, fmt.Sprintf("resource %q text was truncated at %d bytes; pass offset=%d to continue",
+							uri, len(chunk), next))
+					}
 				}
 			}
 		}
