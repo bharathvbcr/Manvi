@@ -278,12 +278,13 @@ func extractShellCommands(command string) extractedShellAST {
 
 // wordToShellToken converts a parsed shell Word into its statically resolved
 // argument string and reports whether any part of the word relies on dynamic
-// expansion (parameter expansion, command/process/arithmetic substitution, or
-// extended globbing) that cannot be resolved statically.
+// expansion (parameter expansion, command/process/arithmetic substitution,
+// brace expansion, or extended globbing) that cannot be resolved statically.
 func wordToShellToken(word *syntax.Word) (string, bool) {
 	if word == nil {
 		return "", false
 	}
+	syntax.SplitBraces(word)
 	var b strings.Builder
 	dynamic := false
 	for _, part := range word.Parts {
@@ -335,6 +336,9 @@ func appendWordPart(b *strings.Builder, part syntax.WordPart, inDoubleQuotes boo
 	case *syntax.ProcSubst:
 		b.WriteString(p.Op.String())
 		b.WriteString("...)")
+		return true
+	case *syntax.BraceExp:
+		b.WriteString("{...}")
 		return true
 	default:
 		b.WriteString("$")
