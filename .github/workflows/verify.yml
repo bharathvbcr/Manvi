@@ -990,7 +990,7 @@ jobs:
 
       - name: Dispatch and await Waylode and Vani compatibility checks
         env:
-          CONSUMER_DISPATCH_TOKEN: ${{ secrets.MANVI_CONSUMER_DISPATCH_TOKEN }}
+          CONSUMER_DISPATCH_TOKEN: ${{ secrets.CONSUMER_DISPATCH_TOKEN }}
           GH_REPO: ${{ github.repository }}
           RELEASE_COMMIT: ${{ github.sha }}
           MANVI_RUN_ID: ${{ github.run_id }}
@@ -1072,3 +1072,25 @@ jobs:
         working-directory: manvi
         run: |
           go test -v -count=1 ./devcouncil -run '^(TestRigorWireParityDisallowUnknownFields|TestSplitDegradedAndRunRigorSurfaceASTAndBinaryDegradations|TestLiveDevmap)'
+
+  # Read-only source-only parity gate: verifies DevCouncil pins, v1.json schema
+  # constants (including csr_graph_version and resolution_reuse_epoch), and
+  # serve.ops.schema.json digest/checksums without building binaries.
+  source-parity:
+    name: Source parity gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Module replacements
+        run: bash scripts/fetch-modules.sh
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22.22.2
+
+      - name: Run source-only parity check
+        run: node scripts/check-source-parity.mjs --json

@@ -37,11 +37,6 @@ type secretCacheKey struct {
 	matcher  policy.Matcher
 }
 
-type secretSymlink struct {
-	path    string
-	fileHit bool
-}
-
 type cachedDir struct {
 	relPath              string // "" for root, slash-separated relative path otherwise
 	absPath              string
@@ -50,7 +45,7 @@ type cachedDir struct {
 	entryCount           int
 	secretFiles          []string
 	secretDirs           []string
-	secretSymlinks       []secretSymlink
+	secretSymlinks       []secretSymlinkMatch
 	resolvedSymlinkFiles []string
 	resolvedSymlinkDirs  []string
 	childDirs            []string
@@ -415,26 +410,15 @@ func (c *SecretPathCache) scanDir(
 		}
 		switch {
 		case d.Type()&fs.ModeSymlink != 0:
-			c.matchCalls.Add(1)
-			fileHit, mErr := m.MatchAnyFold(policy.SecretPathPatterns, childRel)
+			linkMatch, matched, calls, mErr := classifySecretSymlink(m, policy.SecretPathPatterns, childRel, childAbs)
+			c.matchCalls.Add(calls)
 			if mErr != nil {
 				return nil, mErr
 			}
-			dirHit := false
-			if !fileHit {
-				c.matchCalls.Add(1)
-				dirHit, mErr = m.MatchAnyFold(policy.SecretPathPatterns, childRel+"/"+subtreeProbe)
-				if mErr != nil {
-					return nil, mErr
-				}
-			}
-			if !fileHit && !dirHit {
+			if !matched {
 				continue
 			}
-			cd.secretSymlinks = append(cd.secretSymlinks, secretSymlink{
-				path:    childAbs,
-				fileHit: fileHit,
-			})
+			cd.secretSymlinks = append(cd.secretSymlinks, linkMatch)
 		case d.IsDir():
 			if childRel == ".git/objects" {
 				continue
@@ -471,24 +455,19 @@ func (c *SecretPathCache) scanDir(
 	return cd, nil
 }
 
-func resolveSecretSymlinks(links []secretSymlink) (files, dirs []string, err error) {
+func resolveSecretSymlinks(links []secretSymlinkMatch) (files, dirs []string, err error) {
 	for _, link := range links {
-		target, lErr := filepath.EvalSymlinks(link.path)
-		if lErr != nil {
-			files = append(files, link.path)
-			continue // dangling link is denied by name, matching FindSecretPaths
+		resolved, isDir, ok, rErr := resolveSecretSymlink(link)
+		if rErr != nil {
+			return nil, nil, rErr
 		}
-		info, sErr := os.Stat(target)
-		if sErr != nil {
-			return nil, nil, sErr
-		}
-		if !link.fileHit && !info.IsDir() {
+		if !ok {
 			continue
 		}
-		if info.IsDir() {
-			dirs = append(dirs, target)
+		if isDir {
+			dirs = append(dirs, resolved)
 		} else {
-			files = append(files, target)
+			files = append(files, resolved)
 		}
 	}
 	return files, dirs, nil

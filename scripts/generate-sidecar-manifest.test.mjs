@@ -7,6 +7,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  MANVI_BINARIES,
   MANVI_TARGETS,
   buildSignedManviManifest,
   canonicalSidecarManifestPayload,
@@ -20,15 +21,19 @@ function makeTempDir() {
   return mkdtempSync(path.join(os.tmpdir(), "manvi-manifest-test-"));
 }
 
-test("buildSignedManviManifest signs 4 Unix targets, omits Windows, and verifies with Ed25519", () => {
+function writeAllFixtures(dir, tag) {
+  for (const { suffix, ext } of MANVI_TARGETS) {
+    for (const binary of MANVI_BINARIES) {
+      writeFileSync(path.join(dir, `${binary}-${tag}-${suffix}${ext}`), `${binary}-binary-${suffix}`);
+    }
+  }
+}
+
+test("buildSignedManviManifest signs manvi, manvi-desktop, and anthropic-account across Unix and Windows x86_64", () => {
   const dir = makeTempDir();
   try {
     const tag = "v0.1.3";
-    for (const { suffix } of MANVI_TARGETS) {
-      writeFileSync(path.join(dir, `manvi-${tag}-${suffix}`), `manvi-binary-${suffix}`);
-    }
-    // Windows binary may exist in dist/ alongside Unix binaries but must NOT enter the manifest.
-    writeFileSync(path.join(dir, `manvi-${tag}-windows-amd64.exe`), "windows-binary");
+    writeAllFixtures(dir, tag);
 
     const schemaFile = path.join(dir, "schema-v1.json");
     writeFileSync(
@@ -55,11 +60,21 @@ test("buildSignedManviManifest signs 4 Unix targets, omits Windows, and verifies
     assert.equal(manifest.devmap_store_schema, 42);
     assert.equal(manifest.dc_store_schema, 11);
     assert.equal(manifest.workbench_schema, 19);
-    assert.equal(manifest.assets.length, 4);
+    assert.equal(manifest.assets.length, 15);
     assert.ok(
-      manifest.assets.every((a) => !a.target.includes("windows") && a.format === "raw"),
-      "only Unix raw binaries should be included",
+      manifest.assets.every((a) => a.format === "raw"),
+      "all Manvi binaries should have raw format",
     );
+    for (const binary of MANVI_BINARIES) {
+      assert.ok(
+        manifest.assets.some((a) => a.target === "x86_64-pc-windows-msvc" && a.asset_name === `${binary}-${tag}-windows-amd64.exe`),
+        `expected Windows x86_64 asset for ${binary}`,
+      );
+      assert.ok(
+        manifest.assets.some((a) => a.target === "x86_64-unknown-linux-musl" && a.asset_name === `${binary}-${tag}-linux-amd64`),
+        `expected Linux x86_64 musl asset for ${binary}`,
+      );
+    }
 
     const payload = canonicalSidecarManifestPayload(manifest);
     const sig = Buffer.from(manifest.signature, "base64");
@@ -81,9 +96,7 @@ test("buildSignedManviManifest falls back to scripts/install.sh when DevCouncil 
   const dir = makeTempDir();
   try {
     const tag = "v0.1.3";
-    for (const { suffix } of MANVI_TARGETS) {
-      writeFileSync(path.join(dir, `manvi-${tag}-${suffix}`), `manvi-binary-${suffix}`);
-    }
+    writeAllFixtures(dir, tag);
     const { privateKey } = crypto.generateKeyPairSync("ed25519");
     const pem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
 
@@ -102,7 +115,7 @@ test("buildSignedManviManifest falls back to scripts/install.sh when DevCouncil 
   }
 });
 
-test("buildSignedManviManifest fails closed when any Unix artifact is missing", () => {
+test("buildSignedManviManifest fails closed when any required artifact is missing", () => {
   const dir = makeTempDir();
   try {
     const { privateKey } = crypto.generateKeyPairSync("ed25519");
@@ -115,6 +128,45 @@ test("buildSignedManviManifest fails closed when any Unix artifact is missing", 
           signingKeyRaw: pem,
         }),
       /missing required manvi release artifact/,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("canonicalSidecarManifestPayload includes workbench_schema and reproduces golden contract signature", () => {
+  const dir = makeTempDir();
+  try {
+    const tag = "v0.1.0";
+    for (const { suffix } of MANVI_TARGETS) {
+      writeFileSync(path.join(dir, `manvi-${tag}-${suffix}`), `golden-manvi-fixture:${suffix}\n`);
+    }
+    const schemaFile = path.join(dir, "v1.json");
+    writeFileSync(
+      schemaFile,
+      JSON.stringify({
+        devmap_store: { current_schema_version: 45 },
+        dc_store: { schema_version: 11, workbench_schema: 19 },
+      }),
+    );
+    // Test-only Ed25519 seed (never used in production); matches Waylode Rust golden test.
+    const testOnlySeedHex = "42".repeat(32);
+    const manifest = buildSignedManviManifest({
+      tag,
+      artifactsDir: dir,
+      signingKeyRaw: testOnlySeedHex,
+      schemaFile,
+    });
+    const payloadText = canonicalSidecarManifestPayload(manifest).toString("utf8");
+    assert.ok(
+      payloadText.startsWith(
+        "waylode-sidecar-manifest-v1\ntool=manvi\nversion=v0.1.0\ndevmap_store_schema=45\ndc_store_schema=11\nworkbench_schema=19\n",
+      ),
+      `unexpected canonical header:\n${payloadText}`,
+    );
+    assert.equal(
+      manifest.signature,
+      "HInyLVvbh79fwW5EZ4Lnk9t2uUJ9CPB8BJ4q63ezvJ52ydhkY+y4yWMCeJ8dlslFFR9DAm/D+YRBR2Mg/n3oCw==",
     );
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -172,3 +224,73 @@ test("canonical golden fixture matches 6-line payload bytes, Ed25519 signatures,
   assert.ok(golden.manvi.manifest.assets.every((a) => !a.target.includes("windows")));
 });
 
+test("buildSignedManviManifest parses DevCouncil v1.json with sources, csr_graph_version, and resolution_reuse_epoch", () => {
+  const dir = makeTempDir();
+  try {
+    const tag = "v0.1.4";
+    writeAllFixtures(dir, tag);
+    const { privateKey } = crypto.generateKeyPairSync("ed25519");
+    const pem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+
+    const schemaFile = path.join(dir, "schema-v1-with-sources.json");
+    writeFileSync(
+      schemaFile,
+      JSON.stringify({
+        schema_version: 1,
+        devmap_store: { current_schema_version: 37, min_reader_schema_version: 25 },
+        devmap_formats: {
+          extraction_schema_version: "102",
+          stack_lease_format: 2,
+          csr_graph_version: 2,
+          resolution_reuse_epoch: "33",
+        },
+        dc_store: { schema_version: 12, workbench_schema: 15 },
+        sources: {
+          "devmap_store.current_schema_version": {
+            file: "devmap-store/src/schema.rs",
+            constant: "CURRENT_SCHEMA_VERSION",
+            label: "devmap store",
+          },
+          "devmap_formats.csr_graph_version": {
+            file: "devmap-store/src/csr/graph.rs",
+            constant: "DC_GRAPH_VERSION",
+            label: "csr graph",
+          },
+        },
+      }),
+    );
+
+    const manifest = buildSignedManviManifest({
+      tag,
+      artifactsDir: dir,
+      signingKeyRaw: pem,
+      schemaFile,
+    });
+
+    assert.equal(manifest.devmap_store_schema, 37);
+    assert.equal(manifest.dc_store_schema, 12);
+    assert.equal(manifest.workbench_schema, 15);
+
+    const siblingSchemaV1 = path.resolve(
+      REPO_ROOT,
+      "..",
+      "DevCouncil",
+      "protocols",
+      "schema-versions",
+      "v1.json",
+    );
+    if (existsSync(siblingSchemaV1)) {
+      const siblingManifest = buildSignedManviManifest({
+        tag,
+        artifactsDir: dir,
+        signingKeyRaw: pem,
+        schemaFile: siblingSchemaV1,
+      });
+      assert.ok(Number.isSafeInteger(siblingManifest.devmap_store_schema) && siblingManifest.devmap_store_schema > 0);
+      assert.ok(Number.isSafeInteger(siblingManifest.dc_store_schema) && siblingManifest.dc_store_schema > 0);
+      assert.ok(Number.isSafeInteger(siblingManifest.workbench_schema) && siblingManifest.workbench_schema > 0);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

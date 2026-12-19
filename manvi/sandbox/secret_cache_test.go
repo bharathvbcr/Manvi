@@ -494,29 +494,36 @@ func TestSecretPathCacheConcurrentAndMatchers(t *testing.T) {
 	}
 }
 
-func TestSecretPathCache_MatchesSymlinkedSecretDir(t *testing.T) {
+func TestSecretPathCache_ParityWithStatelessOnSymlinkDir(t *testing.T) {
 	if runtime.GOOS == "windows" {
-		t.Skip("symlink creation requires elevated privileges on windows")
+		t.Skip("symlinks require elevated privileges on windows")
 	}
+
 	root := t.TempDir()
-	realRoot, err := filepath.EvalSymlinks(root)
-	if err != nil {
-		t.Fatal(err)
-	}
 	writeTestFiles(t, root, map[string]string{
-		"vault/key.pem": "PRIVATE-KEY\n",
-		"README.md":     "hello\n",
+		"vault/token.txt":       "TOP-SECRET\n",
+		"ordinary.txt":          "hello\n",
+		"nested/vault2/key.txt": "ANOTHER-SECRET\n",
 	})
+
+	// Symlinked secret directory: secrets -> ./vault (SC-04).
 	if err := os.Symlink("./vault", filepath.Join(root, "secrets")); err != nil {
 		t.Fatal(err)
 	}
-	// A symlink matching only subtreeProbe that points to a regular file must
-	// not be included, matching FindSecretPathsWithOptions.
-	if err := os.Symlink("./README.md", filepath.Join(root, "credentials")); err != nil {
+	// Dangling symlink matching subtreeProbe pattern.
+	if err := os.Symlink("./does-not-exist", filepath.Join(root, "nested", "secrets")); err != nil {
 		t.Fatal(err)
 	}
-	// A dangling symlink matching subtreeProbe must be denied by name in files.
-	if err := os.Symlink("./nonexistent-vault", filepath.Join(root, "certs")); err != nil {
+	// Dangling symlink matching file pattern.
+	if err := os.Symlink("./missing.pem", filepath.Join(root, "dangling.pem")); err != nil {
+		t.Fatal(err)
+	}
+	// Symlink matching only subtreeProbe (not file pattern) pointing to a regular file:
+	// must NOT be denied as a file or dir.
+	if err := os.MkdirAll(filepath.Join(root, "sub"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(root, "ordinary.txt"), filepath.Join(root, "sub", "secrets")); err != nil {
 		t.Fatal(err)
 	}
 
@@ -525,26 +532,36 @@ func TestSecretPathCache_MatchesSymlinkedSecretDir(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FindSecretPathsWithOptions: %v", err)
 	}
+
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
 	wantVaultDir := filepath.Join(realRoot, "vault")
 	if !slices.Contains(wantDirs, wantVaultDir) {
-		t.Fatalf("FindSecretPathsWithOptions dirs = %v, want %q", wantDirs, wantVaultDir)
+		t.Fatalf("stateless FindSecretPathsWithOptions missed symlinked secret dir %q: dirs=%v", wantVaultDir, wantDirs)
 	}
 
 	cache := NewSecretPathCache()
 	cache.Now = func() time.Time { return time.Now().Add(time.Hour) }
 
-	// Initial scan (miss) and subsequent scan (hit) must both match stateless discovery.
-	for attempt := 1; attempt <= 2; attempt++ {
-		gotFiles, gotDirs, err := cache.FindSecretPaths(ctx, root, nil)
-		if err != nil {
-			t.Fatalf("attempt %d: SecretPathCache.FindSecretPaths: %v", attempt, err)
-		}
-		if !slices.Contains(gotDirs, wantVaultDir) {
-			t.Fatalf("attempt %d: SecretPathCache.FindSecretPaths dirs = %v, want %q", attempt, gotDirs, wantVaultDir)
-		}
-		if !slices.Equal(gotFiles, wantFiles) || !slices.Equal(gotDirs, wantDirs) {
-			t.Fatalf("attempt %d: cache parity mismatch:\ngot  files=%v dirs=%v\nwant files=%v dirs=%v",
-				attempt, gotFiles, gotDirs, wantFiles, wantDirs)
-		}
+	// Cold walk parity.
+	gotFiles1, gotDirs1, err := cache.FindSecretPaths(ctx, root, nil)
+	if err != nil {
+		t.Fatalf("cache.FindSecretPaths (cold): %v", err)
+	}
+	if !slices.Equal(gotFiles1, wantFiles) || !slices.Equal(gotDirs1, wantDirs) {
+		t.Fatalf("cold cache parity mismatch:\ngot  files=%v dirs=%v\nwant files=%v dirs=%v",
+			gotFiles1, gotDirs1, wantFiles, wantDirs)
+	}
+
+	// Warm walk parity (exercises reResolveEntrySymlinks).
+	gotFiles2, gotDirs2, err := cache.FindSecretPaths(ctx, root, nil)
+	if err != nil {
+		t.Fatalf("cache.FindSecretPaths (warm): %v", err)
+	}
+	if !slices.Equal(gotFiles2, wantFiles) || !slices.Equal(gotDirs2, wantDirs) {
+		t.Fatalf("warm cache parity mismatch:\ngot  files=%v dirs=%v\nwant files=%v dirs=%v",
+			gotFiles2, gotDirs2, wantFiles, wantDirs)
 	}
 }

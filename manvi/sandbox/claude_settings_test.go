@@ -6,9 +6,32 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"testing"
 )
+
+func TestClaudePermissionPathPatternWindowsExtendedPaths(t *testing.T) {
+	tests := []struct {
+		in   string
+		want string
+	}{
+		{`\\?\C:\Users\alice\.ssh`, `//c/Users/alice/.ssh`},
+		{`\\?\C:\Users\alice\.ssh\`, `//c/Users/alice/.ssh`},
+		{`//?/C:/Users/alice/.ssh`, `//c/Users/alice/.ssh`},
+		{`//?/d:/work/repo/`, `//d/work/repo`},
+		{`C:\Users\alice\.ssh`, `//c/Users/alice/.ssh`},
+		{`C:/Users/alice/.ssh`, `//c/Users/alice/.ssh`},
+		{`\\?\UNC\server\share\.ssh`, `//server/share/.ssh`},
+		{`/Users/alice/.ssh`, `//Users/alice/.ssh`},
+		{`//Users/alice/.ssh`, `//Users/alice/.ssh`},
+		{`relative/path`, `relative/path`},
+		{``, ``},
+	}
+	for _, tc := range tests {
+		if got := claudePermissionPathPattern(tc.in); got != tc.want {
+			t.Errorf("claudePermissionPathPattern(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
 
 func TestBuildClaudeSandboxSettings_PreservesRepoKeychainsSecrets(t *testing.T) {
 	base := t.TempDir()
@@ -16,26 +39,39 @@ func TestBuildClaudeSandboxSettings_PreservesRepoKeychainsSecrets(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	repoRoot := filepath.Join(realBase, "repo")
-	keychainsDir := filepath.Join(repoRoot, "Keychains")
+
 	homeDir := filepath.Join(realBase, "home")
-	homeKeychainsDir := filepath.Join(homeDir, "Library", "Keychains")
-	for _, d := range []string{keychainsDir, homeKeychainsDir} {
+	keychainDir := filepath.Join(homeDir, "Library", "Keychains")
+	repoDir := filepath.Join(realBase, "Keychains-app")
+	repoKeychainsDir := filepath.Join(repoDir, "Keychains")
+
+	for _, d := range []string{
+		keychainDir,
+		filepath.Join(repoDir, ".git", "hooks"),
+		repoKeychainsDir,
+	} {
 		if err := os.MkdirAll(d, 0o750); err != nil {
 			t.Fatal(err)
 		}
 	}
-
-	repoKeychainsEnv := filepath.Join(keychainsDir, ".env")
-	if err := os.WriteFile(repoKeychainsEnv, []byte("REPO_KEYCHAIN_SECRET=1\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(repoDir, ".git", "config"), []byte("[core]\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(homeKeychainsDir, "login.keychain-db"), []byte("KEYCHAIN_OK\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(keychainDir, "login.keychain-db"), []byte("KEYCHAIN_OK"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	repoKeychainsEnv := filepath.Join(repoKeychainsDir, ".env")
+	if err := os.WriteFile(repoKeychainsEnv, []byte("SECRET_KEYCHAINS_SUBDIR=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	repoRootEnv := filepath.Join(repoDir, ".env")
+	if err := os.WriteFile(repoRootEnv, []byte("SECRET_KEYCHAINS_APP=1\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
 	raw, err := BuildClaudeSandboxSettings(context.Background(), ClaudeSandboxConfig{
-		WorktreeRoot:        repoRoot,
+		WorktreeRoot:        repoDir,
 		HomeDir:             homeDir,
 		AutoDiscoverSecrets: true,
 	}, nil)
@@ -45,82 +81,72 @@ func TestBuildClaudeSandboxSettings_PreservesRepoKeychainsSecrets(t *testing.T) 
 
 	var parsed ClaudeSettings
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		t.Fatalf("json.Unmarshal: %v", err)
+		t.Fatalf("unmarshal ClaudeSettings: %v", err)
 	}
 
-	if !slices.Contains(parsed.Sandbox.Filesystem.DenyRead, repoKeychainsEnv) {
-		t.Errorf("Sandbox.Filesystem.DenyRead missing %q: %v", repoKeychainsEnv, parsed.Sandbox.Filesystem.DenyRead)
+	// Both Keychains/.env and .../Keychains-app/.env must remain denied.
+	for _, wantDenied := range []string{repoKeychainsEnv, repoRootEnv} {
+		if !slices.Contains(parsed.Sandbox.Filesystem.DenyRead, wantDenied) {
+			t.Errorf("denyRead dropped repo secret %q: denyRead=%v", wantDenied, parsed.Sandbox.Filesystem.DenyRead)
+		}
+		wantReadRule := "Read(" + claudePermissionPathPattern(wantDenied) + ")"
+		if !slices.Contains(parsed.Permissions.Deny, wantReadRule) {
+			t.Errorf("permissions.deny missing %q: deny=%v", wantReadRule, parsed.Permissions.Deny)
+		}
 	}
 
-	wantPat := claudePermissionPathPattern(repoKeychainsEnv)
-	for _, wantRule := range []string{
-		"Read(" + wantPat + ")",
-		"Edit(" + wantPat + ")",
-		"Read(" + wantPat + "/**)",
-		"Edit(" + wantPat + "/**)",
+	// macOS <HomeDir>/Library/Keychains must never be placed in denyRead.
+	if slices.Contains(parsed.Sandbox.Filesystem.DenyRead, keychainDir) {
+		t.Errorf("denyRead must exclude macOS Keychain dir %q: denyRead=%v", keychainDir, parsed.Sandbox.Filesystem.DenyRead)
+	}
+
+	// Verify typed assembly explicitly strips <HomeDir>/Library/Keychains (and
+	// its subpaths) from HomePaths without touching RepoSecretFiles/Dirs,
+	// sibling directories with a Keychains prefix, or unrelated paths whose
+	// parent contains "Keychains".
+	keychainSibling := filepath.Join(homeDir, "Library", "KeychainsBackup", "secret")
+	assembled := assembleClaudeDenyRead(claudeDenyReadInputs{
+		HomeDir: homeDir,
+		HomePaths: []string{
+			filepath.Join(homeDir, ".ssh"),
+			keychainDir,
+			filepath.Join(keychainDir, "login.keychain-db"),
+			keychainSibling,
+		},
+		RepoSecretFiles: []string{
+			repoKeychainsEnv,
+			"/Users/dev/Keychains-app/.env",
+		},
+		RepoSecretDirs: []string{
+			filepath.Join(repoKeychainsDir, "secrets"),
+		},
+	})
+	for _, want := range []string{
+		filepath.Join(homeDir, ".ssh"),
+		keychainSibling,
+		repoKeychainsEnv,
+		"/Users/dev/Keychains-app/.env",
+		filepath.Join(repoKeychainsDir, "secrets"),
 	} {
-		if !slices.Contains(parsed.Permissions.Deny, wantRule) {
-			t.Errorf("Permissions.Deny missing %q: %v", wantRule, parsed.Permissions.Deny)
+		if !slices.Contains(assembled, want) {
+			t.Errorf("assembleClaudeDenyRead missing %q: got=%v", want, assembled)
+		}
+	}
+	for _, unwanted := range []string{
+		keychainDir,
+		filepath.Join(keychainDir, "login.keychain-db"),
+	} {
+		if slices.Contains(assembled, unwanted) {
+			t.Errorf("assembleClaudeDenyRead must exclude %q: got=%v", unwanted, assembled)
 		}
 	}
 
-	for _, p := range parsed.Sandbox.Filesystem.DenyRead {
-		if p == homeKeychainsDir || strings.HasPrefix(p, homeKeychainsDir+string(filepath.Separator)) {
-			t.Errorf("home Keychains path must never be placed in DenyRead: %q", p)
-		}
-	}
-}
-
-func TestIsHomeKeychainsPath(t *testing.T) {
-	home := filepath.Join(string(filepath.Separator), "Users", "alice")
-	cases := []struct {
-		name string
-		home string
-		path string
-		want bool
-	}{
-		{
-			name: "exact home Keychains dir",
-			home: home,
-			path: filepath.Join(home, "Library", "Keychains"),
-			want: true,
-		},
-		{
-			name: "file inside home Keychains dir",
-			home: home,
-			path: filepath.Join(home, "Library", "Keychains", "login.keychain-db"),
-			want: true,
-		},
-		{
-			name: "sibling dir with Keychains prefix",
-			home: home,
-			path: filepath.Join(home, "Library", "KeychainsBackup", "secret"),
-			want: false,
-		},
-		{
-			name: "repo Keychains path outside home",
-			home: home,
-			path: filepath.Join(string(filepath.Separator), "workspace", "repo", "Keychains", ".env"),
-			want: false,
-		},
-		{
-			name: "repo Keychains path inside home",
-			home: home,
-			path: filepath.Join(home, "src", "repo", "Keychains", ".env"),
-			want: false,
-		},
-		{
-			name: "empty home dir",
-			home: "",
-			path: filepath.Join(home, "Library", "Keychains"),
-			want: false,
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := isHomeKeychainsPath(tc.home, tc.path); got != tc.want {
-				t.Errorf("isHomeKeychainsPath(%q, %q) = %v, want %v", tc.home, tc.path, got, tc.want)
-			}
-		})
+	// With an empty HomeDir, no home Keychains anchor exists, so paths remain intact.
+	emptyHomeAssembled := assembleClaudeDenyRead(claudeDenyReadInputs{
+		HomeDir:   "",
+		HomePaths: []string{keychainDir},
+	})
+	if !slices.Contains(emptyHomeAssembled, keychainDir) {
+		t.Errorf("assembleClaudeDenyRead with empty HomeDir should keep %q: got=%v", keychainDir, emptyHomeAssembled)
 	}
 }

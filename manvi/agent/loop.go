@@ -417,6 +417,8 @@ func repeatKey(name string, args []byte) string {
 	return name + ":" + string(args)
 }
 
+// count returns the current repeat count for (name, args) without mutating the
+// ledger.
 func (r *repeatTracker) count(name string, args []byte) int {
 	if r == nil {
 		return 0
@@ -1933,26 +1935,34 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 			}
 			return l.endedByError(ctx, &out, err)
 		}
+		malformedCalls := len(response.Malformed) + tally.schemaErrors
+		validCalls := max(0, len(calls)-tally.schemaErrors)
 		malformedDecision := malformedCtrl.observe(
-			len(calls), len(response.Malformed), l.hitOutputCap(ctx, response), l.coreToolsOnly(),
+			validCalls, malformedCalls, l.hitOutputCap(ctx, response), l.coreToolsOnly(),
 		)
 		if malformedDecision.escalateEffort {
 			tally.circling = true
 		}
 		l.chargeStep(&out, len(calls), len(response.Malformed), tally)
 
-		// A call the adapter could not reconstruct is told to the model rather
-		// than ending the turn. The step is not wasted: the model learns that
-		// its request was cut off, which is something it can act on by asking
-		// for less. Left as an error, a response that merely ran out of room
-		// discarded every completed step of the turn with it.
-		if len(response.Malformed) > 0 {
-			out.Malformed += len(response.Malformed)
-			if malformedDecision.exhausted {
+		// A call the adapter could not reconstruct — or a call rejected by
+		// schema validation — feeds malformedCtrl so repeated unrecoverable
+		// failures escalate effort, narrow the tool surface, or exhaust the
+		// turn instead of burning steps.
+		if malformedCalls > 0 {
+			out.Malformed += malformedCalls
+			// When a batch container just tripped its failure breaker on
+			// schema-only rejections (no wire-level malformed calls), let the
+			// next step deliver the breaker's direct-lookup guidance before
+			// exhausting the turn.
+			deferForContainerBreaker := len(response.Malformed) == 0 && l.containerBreaker.tripped()
+			if malformedDecision.exhausted && !deferForContainerBreaker {
 				out.MalformedExhausted = true
 				out.MalformedExhaustedReason = malformedDecision.exhaustReason
-				if err := l.recordMalformedEvents(response); err != nil {
-					return out, err
+				if len(response.Malformed) > 0 {
+					if err := l.recordMalformedEvents(response); err != nil {
+						return out, err
+					}
 				}
 				if _, err := l.log.Append(session.MalformedRecovery, session.MalformedRecoveryData{
 					Action:      malformedActionExhausted,
@@ -1996,13 +2006,15 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 					l.turnCoreToolsOnly.Store(false)
 				}
 			}
-			if err := l.reportMalformed(ctx, response, narrowedNow); err != nil {
-				return out, err
+			if len(response.Malformed) > 0 {
+				if err := l.reportMalformed(ctx, response, narrowedNow); err != nil {
+					return out, err
+				}
+				if err := l.endStep(); err != nil {
+					return out, err
+				}
+				continue
 			}
-			if err := l.endStep(); err != nil {
-				return out, err
-			}
-			continue
 		}
 
 		if err := l.endStep(); err != nil {
@@ -2464,6 +2476,10 @@ type stepTally struct {
 	// container breaker) as no-progress so it advances the stall streak and
 	// Outcome.NoProgressSteps instead of bypassing stall tracking.
 	forceNoProgress bool
+	// schemaErrors counts top-level tool calls in this step that failed schema
+	// validation before handler execution, so Loop.Run feeds them into
+	// malformedCtrl alongside adapter-level malformed calls.
+	schemaErrors int
 }
 
 // dispatchCalls runs one response's tool calls, overlapping non-conflicting
@@ -2533,6 +2549,9 @@ func (l *Loop) runCall(ctx context.Context, out *Outcome, tally *stepTally, call
 			return result, batchErr
 		}
 		if ctx.Err() == nil {
+			if result.SchemaError {
+				tally.schemaErrors++
+			}
 			if result.IsError {
 				l.containerBreaker.observeFailure()
 				if tally.ran == ranBefore {
@@ -2553,6 +2572,9 @@ func (l *Loop) runCall(ctx context.Context, out *Outcome, tally *stepTally, call
 	result := l.tools.Run(tools.WithDeferredShown(callCtx), tools.Call{
 		ID: call.ID, Name: call.Name, Arguments: call.Arguments,
 	})
+	if result.SchemaError {
+		tally.schemaErrors++
+	}
 	l.account(out, tally, call.Name, call.Arguments, result)
 	return result, nil
 }
@@ -2563,6 +2585,11 @@ func (l *Loop) runCall(ctx context.Context, out *Outcome, tally *stepTally, call
 // disagree about what counts as progress or as a mutation.
 func (l *Loop) account(out *Outcome, tally *stepTally, name string, args []byte, result tools.Result) bool {
 	tally.ran++
+	if result.SchemaError {
+		// Schema validation rejections never reached the handler and must not
+		// count as observable progress even when error text varies across steps.
+		return false
+	}
 	progressed := l.progress.observe(name, result)
 	if progressed {
 		tally.progressed = true
