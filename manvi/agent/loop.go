@@ -505,6 +505,10 @@ type Loop struct {
 	// tokenCache memoizes raw token counts for system prompt, tool schemas,
 	// images, and unchanged message prefixes across steps.
 	tokenCache TokenCache
+	// wireTokenCache memoizes raw token counts for lowered, coalesced wire
+	// requests when RequiresTextOnlyToolHistory is true so streamResponse does
+	// not thrash tokenCache's un-lowered compaction prefix entries.
+	wireTokenCache TokenCache
 	// turnOpen and stepOpen record that the log holds a turn/start or
 	// step/start with no matching end yet. Run's deferred closer reads them so
 	// every exit, including a failing one, leaves the log balanced.
@@ -3424,7 +3428,20 @@ func (l *Loop) streamResponse(ctx context.Context, request llm.Request) (resp ll
 	// The estimate is over the request as finally shaped, after every waterfall
 	// — comparing against anything else would be measuring a prompt that was
 	// not sent.
-	l.lastEstimate = l.tokenCache.CountRequestTokens(request.System, request.Tools, request.Messages)
+	reqModel := request.Model
+	if reqModel == "" {
+		reqModel = l.cfg.Model
+	}
+	target := CompactionTarget{
+		Provider:            l.cfg.Provider,
+		Model:               reqModel,
+		TextOnlyToolHistory: false,
+	}
+	if llm.RequiresTextOnlyToolHistory(ctx, l.cfg.Provider, reqModel) {
+		l.lastEstimate = l.wireTokenCache.CountRequestTokensFor(request.System, request.Tools, request.Messages, target)
+	} else {
+		l.lastEstimate = l.tokenCache.CountRequestTokensFor(request.System, request.Tools, request.Messages, target)
+	}
 
 	stream, err := l.cfg.Provider.Stream(ctx, request)
 	if err != nil {
