@@ -3446,7 +3446,12 @@ func (l *Loop) streamResponse(ctx context.Context, request llm.Request) (resp ll
 		Model:               reqModel,
 		TextOnlyToolHistory: false,
 	}
-	if llm.RequiresTextOnlyToolHistory(ctx, l.cfg.Provider, reqModel) {
+	reqForMode := request
+	reqForMode.Model = reqModel
+	if llm.RequiresTextOnlyToolHistoryForRequest(ctx, l.cfg.Provider, reqForMode) {
+		if l.wireTokenCache.imageOwner == nil {
+			l.wireTokenCache.imageOwner = &l.tokenCache
+		}
 		l.lastEstimate = l.wireTokenCache.CountRequestTokensFor(request.System, request.Tools, request.Messages, target)
 	} else {
 		l.lastEstimate = l.tokenCache.CountRequestTokensFor(request.System, request.Tools, request.Messages, target)
