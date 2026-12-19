@@ -808,6 +808,111 @@ func TestValidatePOSIXSocketPathUsesPOSIXRules(t *testing.T) {
 	}
 }
 
+func TestContainerSpecDenyReadAndDenyWrite(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX path semantics")
+	}
+	ws := t.TempDir()
+	outside := t.TempDir()
+
+	denyReadFile := filepath.Join(ws, "secrets", "api.key")
+	denyReadDir := filepath.Join(ws, "vault")
+	denyWriteFile := filepath.Join(ws, "config", "prod.yaml")
+	denyWriteDir := filepath.Join(ws, "locked")
+	overlapFile := filepath.Join(ws, "both.txt")
+	outsideFile := filepath.Join(outside, "host.txt")
+
+	for _, dir := range []string{filepath.Dir(denyReadFile), denyReadDir, filepath.Dir(denyWriteFile), denyWriteDir} {
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, f := range []string{denyReadFile, denyWriteFile, overlapFile, outsideFile} {
+		if err := os.WriteFile(f, []byte("x\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	symlinkEscape := filepath.Join(ws, "link-escape")
+	if err := os.Symlink(outsideFile, symlinkEscape); err != nil {
+		t.Fatal(err)
+	}
+
+	args, err := buildContainerRunArgsForOS(RuntimeDocker, ContainerSpec{
+		WorktreeRoot: ws,
+		Image:        "alpine:3.20",
+		Egress:       EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
+		DenyRead:     []string{"secrets/api.key", denyReadDir, "both.txt"},
+		DenyWrite:    []string{"config/prod.yaml", denyWriteDir, "both.txt"},
+	}, "", []string{"sh", "-c", "true"}, "linux")
+	if err != nil {
+		t.Fatalf("buildContainerRunArgsForOS: %v", err)
+	}
+
+	realWS := resolveExistingPrefix(ws)
+	for _, want := range []string{
+		"/dev/null:/workspace/secrets/api.key:ro",
+		"/dev/null:/workspace/both.txt:ro",
+		"/workspace/vault:ro",
+		filepath.Join(realWS, "config", "prod.yaml") + ":/workspace/config/prod.yaml:ro",
+		filepath.Join(realWS, "locked") + ":/workspace/locked:ro",
+	} {
+		if !slices.Contains(args, want) {
+			t.Errorf("container args missing %q:\n%v", want, args)
+		}
+	}
+	// Verify --tmpfs precedes /workspace/vault:ro.
+	tmpfsIdx := slices.Index(args, "--tmpfs")
+	if tmpfsIdx < 0 || tmpfsIdx+1 >= len(args) || args[tmpfsIdx+1] != "/workspace/vault:ro" {
+		t.Errorf("expected --tmpfs /workspace/vault:ro in args: %v", args)
+	}
+	// Overlapping DenyRead+DenyWrite file must not be re-exposed via bind mount.
+	if slices.Contains(args, filepath.Join(realWS, "both.txt")+":/workspace/both.txt:ro") {
+		t.Errorf("overlapping DenyRead+DenyWrite file was re-exposed by DenyWrite mount: %v", args)
+	}
+
+	// ReadOnly workspace already enforces DenyWrite inside WorktreeRoot.
+	if _, err := buildContainerRunArgsForOS(RuntimeDocker, ContainerSpec{
+		WorktreeRoot: ws,
+		ReadOnly:     true,
+		Image:        "alpine:3.20",
+		Egress:       EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
+		DenyWrite:    []string{"config/prod.yaml"},
+	}, "", []string{"sh", "-c", "true"}, "linux"); err != nil {
+		t.Fatalf("ReadOnly container with in-workspace DenyWrite should succeed, got: %v", err)
+	}
+
+	// Fail-closed cases for container deny enforcement.
+	badCases := []struct {
+		name      string
+		denyRead  []string
+		denyWrite []string
+	}{
+		{"outside-deny-read", []string{outsideFile}, nil},
+		{"outside-deny-write", nil, []string{outsideFile}},
+		{"worktree-root-deny-read", []string{ws}, nil},
+		{"absent-deny-read", []string{"missing.txt"}, nil},
+		{"absent-deny-write", nil, []string{"missing.txt"}},
+		{"symlink-deny-read", []string{"link-escape"}, nil},
+		{"nul-byte", []string{"bad\x00file"}, nil},
+		{"glob-syntax", nil, []string{"config/*.yaml"}},
+		{"colon-separator", []string{"bad:name"}, nil},
+	}
+	for _, tc := range badCases {
+		t.Run("reject-"+tc.name, func(t *testing.T) {
+			_, err := buildContainerRunArgsForOS(RuntimeDocker, ContainerSpec{
+				WorktreeRoot: ws,
+				Image:        "alpine:3.20",
+				Egress:       EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
+				DenyRead:     tc.denyRead,
+				DenyWrite:    tc.denyWrite,
+			}, "", []string{"sh", "-c", "true"}, "linux")
+			if err == nil {
+				t.Errorf("buildContainerRunArgsForOS(%s) succeeded, want fail-closed error", tc.name)
+			}
+		})
+	}
+}
+
 func mustSBPLString(t *testing.T, s string) string {
 	t.Helper()
 	q, err := sbplString(s)

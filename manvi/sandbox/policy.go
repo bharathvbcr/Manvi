@@ -433,6 +433,14 @@ type WorkspaceSpec struct {
 	// WritableRoots lists additional directories permitted for writes when
 	// ReadOnly is false.
 	WritableRoots []string
+	// DenyRead lists additional files or directories denied for read (and
+	// write/link/clone) access inside the workspace sandbox. Relative paths
+	// resolve against WorktreeRoot.
+	DenyRead []string
+	// DenyWrite lists additional files or directories denied for write (and
+	// unlink/link/clone) access inside the workspace sandbox. Relative paths
+	// resolve against WorktreeRoot.
+	DenyWrite []string
 	// GitRepoRoot is the git toplevel holding .git (resolved automatically when
 	// empty so starting inside a subdirectory still protects <repo>/.git).
 	GitRepoRoot string
@@ -613,6 +621,21 @@ func PrepareWorkspaceSpec(ctx context.Context, spec WorkspaceSpec, m policy.Matc
 		}
 		spec.RepoSecretFiles = files
 		spec.RepoSecretDirs = dirs
+	}
+
+	if len(spec.DenyRead) > 0 {
+		denyRead, dErr := normalizeDenyPaths("deny_read", spec.DenyRead, spec.WorktreeRoot, spec.HomeDir)
+		if dErr != nil {
+			return WorkspaceSpec{}, dErr
+		}
+		spec.DenyRead = denyRead
+	}
+	if len(spec.DenyWrite) > 0 {
+		denyWrite, dErr := normalizeDenyPaths("deny_write", spec.DenyWrite, spec.WorktreeRoot, spec.HomeDir)
+		if dErr != nil {
+			return WorkspaceSpec{}, dErr
+		}
+		spec.DenyWrite = denyWrite
 	}
 
 	return spec, nil
@@ -935,6 +958,40 @@ func BuildSeatbeltProfile(spec WorkspaceSpec) (string, error) {
 		}
 	}
 
+	// Enforce explicit DenyRead and DenyWrite rules after allow rules (last match wins in SBPL).
+	if len(spec.DenyRead) > 0 {
+		denyReadPaths, dErr := normalizeDenyPaths("deny_read", spec.DenyRead, spec.WorktreeRoot, spec.HomeDir)
+		if dErr != nil {
+			return "", dErr
+		}
+		denyReadFiles, denyReadDirs := classifyDenyPathsForSBPL(denyReadPaths)
+		if err := writeSBPLRule(&b, "file-read* file-write* file-link file-clone", denyReadFiles, denyReadDirs); err != nil {
+			return "", err
+		}
+		ancestors := ancestorDirs(denyReadFiles, denyReadDirs)
+		if len(ancestors) > 0 {
+			if err := writeSBPLRule(&b, "file-write-unlink file-clone", ancestors, nil); err != nil {
+				return "", err
+			}
+		}
+	}
+	if len(spec.DenyWrite) > 0 {
+		denyWritePaths, dErr := normalizeDenyPaths("deny_write", spec.DenyWrite, spec.WorktreeRoot, spec.HomeDir)
+		if dErr != nil {
+			return "", dErr
+		}
+		denyWriteFiles, denyWriteDirs := classifyDenyPathsForSBPL(denyWritePaths)
+		if err := writeSBPLRule(&b, "file-write* file-write-unlink file-link file-clone", denyWriteFiles, denyWriteDirs); err != nil {
+			return "", err
+		}
+		ancestors := ancestorDirs(denyWriteFiles, denyWriteDirs)
+		if len(ancestors) > 0 {
+			if err := writeSBPLRule(&b, "file-write-unlink file-clone", ancestors, nil); err != nil {
+				return "", err
+			}
+		}
+	}
+
 	// Network restriction: (deny network*) blocks TCP/UDP and Unix domain sockets
 	// (e.g. docker.sock, SSH_AUTH_SOCK) under both EgressDenyAll and EgressAllowlist.
 	switch egressMode {
@@ -1096,14 +1153,80 @@ func buildBwrapArgs(spec WorkspaceSpec, seccompFD int) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	var roProtected []string
 	for _, dir := range gitPlan.ReadOnlyDirBinds {
 		args = append(args, "--ro-bind", dir, dir)
+		roProtected = append(roProtected, dir)
 	}
 	for _, dir := range gitPlan.ReadOnlyTmpfsDirs {
 		args = append(args, "--tmpfs", dir, "--remount-ro", dir)
+		roProtected = append(roProtected, dir)
 	}
 	for _, bind := range gitPlan.ReadOnlyFileBinds {
 		args = append(args, "--ro-bind", bind.Source, bind.Target)
+		roProtected = append(roProtected, bind.Target)
+	}
+
+	// Enforce explicit DenyRead and DenyWrite rules. Fail closed if a requested
+	// deny path cannot be enforced by bwrap overlays.
+	var maskedDenyReadDirs []string
+	maskedReadFiles := map[string]bool{}
+	if len(spec.DenyRead) > 0 {
+		denyReadPaths, dErr := normalizeDenyPaths("deny_read", spec.DenyRead, spec.WorktreeRoot, spec.HomeDir)
+		if dErr != nil {
+			return nil, dErr
+		}
+		for _, p := range denyReadPaths {
+			if p == "/" {
+				return nil, fmt.Errorf("sandbox: cannot enforce deny_read path %q under bwrap", p)
+			}
+			if isPathWithinAny(p, maskedSecretDirs) || isPathWithinAny(p, maskedDenyReadDirs) {
+				continue
+			}
+			info, sErr := os.Lstat(p)
+			if sErr != nil {
+				return nil, fmt.Errorf("sandbox: cannot enforce absent deny_read path %q under bwrap: %w", p, sErr)
+			}
+			if info.Mode()&os.ModeSymlink != 0 {
+				return nil, fmt.Errorf("sandbox: cannot enforce symlinked deny_read path %q under bwrap", p)
+			}
+			if info.IsDir() {
+				args = append(args, "--tmpfs", p, "--remount-ro", p)
+				maskedDenyReadDirs = append(maskedDenyReadDirs, p)
+				roProtected = append(roProtected, p)
+			} else {
+				args = append(args, "--ro-bind", "/dev/null", p)
+				maskedReadFiles[p] = true
+				roProtected = append(roProtected, p)
+			}
+		}
+	}
+	if len(spec.DenyWrite) > 0 {
+		denyWritePaths, dErr := normalizeDenyPaths("deny_write", spec.DenyWrite, spec.WorktreeRoot, spec.HomeDir)
+		if dErr != nil {
+			return nil, dErr
+		}
+		for _, p := range denyWritePaths {
+			if maskedReadFiles[p] || isPathWithinAny(p, maskedSecretDirs) || isPathWithinAny(p, maskedDenyReadDirs) || isPathWithinAny(p, roProtected) {
+				continue
+			}
+			if !isPathWithinAny(p, writableRoots) {
+				if isPathWithin(p, "/tmp") && isSharedHostTmpDir(spec.TmpDir) {
+					return nil, fmt.Errorf("sandbox: cannot enforce deny_write path %q inside private /tmp tmpfs under bwrap", p)
+				}
+				// Already read-only under --ro-bind / /.
+				continue
+			}
+			info, sErr := os.Lstat(p)
+			if sErr != nil {
+				return nil, fmt.Errorf("sandbox: cannot enforce absent writable deny_write path %q under bwrap: %w", p, sErr)
+			}
+			if info.Mode()&os.ModeSymlink != 0 {
+				return nil, fmt.Errorf("sandbox: cannot enforce symlinked writable deny_write path %q under bwrap", p)
+			}
+			args = append(args, "--ro-bind", p, p)
+			roProtected = append(roProtected, p)
+		}
 	}
 
 	switch egressMode {
@@ -2459,4 +2582,115 @@ func resolveExistingPrefix(path string) string {
 		tail = append(tail, filepath.Base(cur))
 		cur = parent
 	}
+}
+
+// normalizeDenyPaths validates and canonicalizes custom DenyRead/DenyWrite
+// path entries against worktreeRoot and homeDir. It rejects empty entries,
+// invalid UTF-8, NUL or control characters, unsupported glob syntax, relative
+// traversals escaping worktreeRoot, symlink targets, and symlink escapes.
+func normalizeDenyPaths(kind string, rawPaths []string, worktreeRoot, homeDir string) ([]string, error) {
+	if len(rawPaths) == 0 {
+		return nil, nil
+	}
+	cleanWorktree := filepath.Clean(worktreeRoot)
+	canonWorktree := resolveExistingPrefix(cleanWorktree)
+
+	out := make([]string, 0, len(rawPaths))
+	for _, raw := range rawPaths {
+		if !utf8.ValidString(raw) {
+			return nil, fmt.Errorf("sandbox: %s path %q is not valid UTF-8", kind, raw)
+		}
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return nil, fmt.Errorf("sandbox: %s path must not be empty", kind)
+		}
+		for _, r := range trimmed {
+			if r == 0 || r < 0x20 || r == 0x7f {
+				return nil, fmt.Errorf("sandbox: %s path %q contains NUL or control character", kind, raw)
+			}
+		}
+		if strings.ContainsAny(trimmed, "*?[]") {
+			return nil, fmt.Errorf("sandbox: %s path %q contains unsupported glob syntax", kind, raw)
+		}
+
+		candidate := trimmed
+		if candidate == "~" || strings.HasPrefix(candidate, "~/") || strings.HasPrefix(candidate, "~\\") {
+			if strings.TrimSpace(homeDir) == "" {
+				return nil, fmt.Errorf("sandbox: %s path %q cannot expand '~' without a home directory", kind, raw)
+			}
+			if candidate == "~" {
+				candidate = homeDir
+			} else {
+				candidate = filepath.Join(homeDir, candidate[2:])
+			}
+		}
+
+		var full string
+		if filepath.IsAbs(candidate) {
+			full = filepath.Clean(candidate)
+		} else {
+			cleanedRel := filepath.Clean(candidate)
+			if cleanedRel == ".." || strings.HasPrefix(cleanedRel, ".."+string(filepath.Separator)) {
+				return nil, fmt.Errorf("sandbox: relative %s path %q escapes worktree root", kind, raw)
+			}
+			full = filepath.Join(canonWorktree, cleanedRel)
+		}
+
+		// If full uses the uncanonicalized worktreeRoot prefix (e.g. /var -> /private/var),
+		// normalize the worktree prefix so intermediate-component symlink checks apply
+		// strictly inside the worktree.
+		inWorktree := false
+		if isCleanedPathWithin(full, canonWorktree) {
+			inWorktree = true
+		} else if cleanWorktree != canonWorktree && isCleanedPathWithin(full, cleanWorktree) {
+			if rel, err := filepath.Rel(cleanWorktree, full); err == nil {
+				full = filepath.Join(canonWorktree, rel)
+				inWorktree = true
+			}
+		}
+
+		// Reject symlinked target directly.
+		if info, err := os.Lstat(full); err == nil && info.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("sandbox: %s path %q must not be a symlink", kind, raw)
+		}
+
+		if inWorktree {
+			// Walk every path component under canonWorktree to reject any symlink
+			// traversal or symlink escape inside the workspace.
+			rel, err := filepath.Rel(canonWorktree, full)
+			if err != nil {
+				return nil, fmt.Errorf("sandbox: resolving %s path %q: %w", kind, raw, err)
+			}
+			if rel != "." {
+				cur := canonWorktree
+				for _, seg := range strings.Split(rel, string(filepath.Separator)) {
+					cur = filepath.Join(cur, seg)
+					if info, lErr := os.Lstat(cur); lErr == nil && info.Mode()&os.ModeSymlink != 0 {
+						return nil, fmt.Errorf("sandbox: %s path %q traverses symlink %q", kind, raw, cur)
+					}
+				}
+			}
+		}
+
+		canon := resolveExistingPrefix(full)
+		if inWorktree && !isCleanedPathWithin(canon, canonWorktree) {
+			return nil, fmt.Errorf("sandbox: %s path %q escapes worktree via symlink to %q", kind, raw, canon)
+		}
+		out = append(out, canon)
+	}
+	return dedupeSorted(out), nil
+}
+
+// classifyDenyPathsForSBPL splits validated canonical deny paths into existing
+// non-directory files (matched with SBPL literal) and directories or absent
+// paths (matched with SBPL subpath so future creation is also blocked).
+func classifyDenyPathsForSBPL(paths []string) (files, dirs []string) {
+	for _, p := range paths {
+		if info, err := os.Lstat(p); err == nil && !info.IsDir() {
+			files = append(files, p)
+		} else {
+			dirs = append(dirs, p)
+		}
+	}
+	return files, dirs
 }
