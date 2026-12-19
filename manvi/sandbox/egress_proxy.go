@@ -17,6 +17,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/bharathvbcr/Manvi/manvi/internal/ipfilter"
 )
 
 // EgressDecision classifies why the egress proxy allowed or rejected a request.
@@ -463,62 +465,12 @@ func DomainMatches(host, pattern string) bool {
 // IsBlockedResolvedIP reports whether ip falls in loopback, RFC1918 private,
 // link-local (169.254.0.0/16, fe80::/10), CGNAT (100.64.0.0/10), benchmark
 // (198.18.0.0/15), ULA (fc00::/7), NAT64 (64:ff9b::/96, 64:ff9b:1::/48),
-// 6to4 (2002::/16), IPv4-compatible (::a.b.c.d), IPv4-mapped (::ffff:... ),
-// unspecified (0.0.0.0/8, ::), multicast, or reserved ranges.
+// 6to4 (2002::/16), SIIT IPv4-translated (::ffff:0:0:0/96), IETF protocol
+// assignments including Teredo/ORCHID (2001::/23), deprecated site-local
+// (fec0::/10), IPv4-compatible (::/96), IPv4-mapped (::ffff:...), unspecified
+// (0.0.0.0/8, ::), multicast, or other reserved ranges.
 func IsBlockedResolvedIP(ip netip.Addr) bool {
-	if !ip.IsValid() {
-		return true
-	}
-	ip = ip.Unmap()
-	if ip.Is4() {
-		return isBlockedIPv4(ip.As4())
-	}
-	b := ip.As16()
-	// Unspecified (::), loopback (::1), multicast (ff00::/8).
-	if ip.IsUnspecified() || ip.IsLoopback() || ip.IsMulticast() {
-		return true
-	}
-	// ULA fc00::/7 (includes AWS IPv6 metadata fd00:ec2::254).
-	if b[0]&0xfe == 0xfc {
-		return true
-	}
-	// Link-local fe80::/10.
-	if b[0] == 0xfe && b[1]&0xc0 == 0x80 {
-		return true
-	}
-	// NAT64 well-known 64:ff9b::/96 and local-use 64:ff9b:1::/48.
-	if b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b {
-		return true
-	}
-	// 6to4 2002::/16 blocked unconditionally to prevent IPv4-encapsulation SSRF.
-	if b[0] == 0x20 && b[1] == 0x02 {
-		return true
-	}
-	// Deprecated IPv4-compatible ::a.b.c.d (first 12 bytes all zero).
-	allZeroPrefix := true
-	for i := range 12 {
-		if b[i] != 0 {
-			allZeroPrefix = false
-			break
-		}
-	}
-	if allZeroPrefix {
-		return isBlockedIPv4([4]byte{b[12], b[13], b[14], b[15]})
-	}
-	return false
-}
-
-func isBlockedIPv4(octets [4]byte) bool {
-	a, b := octets[0], octets[1]
-	return a == 0 || // 0.0.0.0/8 unspecified
-		a == 10 || // 10.0.0.0/8 RFC1918
-		(a == 100 && b&0xc0 == 64) || // 100.64.0.0/10 CGNAT / Alibaba metadata
-		a == 127 || // 127.0.0.0/8 loopback
-		(a == 169 && b == 254) || // 169.254.0.0/16 link-local / cloud metadata
-		(a == 172 && b >= 16 && b <= 31) || // 172.16.0.0/12 RFC1918
-		(a == 192 && b == 168) || // 192.168.0.0/16 RFC1918
-		(a == 198 && (b == 18 || b == 19)) || // 198.18.0.0/15 benchmarking
-		a >= 224 // 224.0.0.0/4 multicast + reserved
+	return ipfilter.IsBlocked(ip)
 }
 
 func isMetadataHost(hostLower string) bool {
@@ -778,10 +730,11 @@ func (p *EgressProxy) handleHTTP(client net.Conn, reader *bufio.Reader, method, 
 		return
 	}
 	host := strings.TrimRight(parsed.Hostname(), ".")
-	port := 80
+	defaultPort := 80
 	if parsed.Scheme == "https" {
-		port = 443
+		defaultPort = 443
 	}
+	port := defaultPort
 	if rawPort := parsed.Port(); rawPort != "" {
 		parsedPort, pErr := strconv.Atoi(rawPort)
 		if pErr != nil || parsedPort < 1 || parsedPort > 65535 {
@@ -789,6 +742,11 @@ func (p *EgressProxy) handleHTTP(client net.Conn, reader *bufio.Reader, method, 
 			return
 		}
 		port = parsedPort
+	}
+
+	if status, msg := validateHTTPRequestHostHeaders(headers, host, port, defaultPort); status != 0 {
+		_ = writeProxyError(client, status, msg)
+		return
 	}
 
 	if decision := evaluateEgressHost(p.policy, host, p.allowLoopbackForTest); decision != DecisionAllowed {
@@ -828,24 +786,19 @@ func (p *EgressProxy) handleHTTP(client net.Conn, reader *bufio.Reader, method, 
 	headBuf.WriteByte(' ')
 	headBuf.WriteString(reqURI)
 	headBuf.WriteString(" HTTP/1.1\r\n")
-	hasHost := false
+	headBuf.WriteString("Host: ")
+	headBuf.WriteString(parsed.Host)
+	headBuf.WriteString("\r\n")
 	for _, hline := range headers {
 		name, _, ok := strings.Cut(hline, ":")
 		if !ok {
 			continue
 		}
 		switch strings.ToLower(strings.TrimSpace(name)) {
-		case "proxy-connection", "proxy-authorization", "connection", "keep-alive", "te", "trailer", "upgrade":
+		case "proxy-connection", "proxy-authorization", "connection", "keep-alive", "te", "trailer", "upgrade", "host":
 			continue
-		case "host":
-			hasHost = true
 		}
 		headBuf.WriteString(hline)
-		headBuf.WriteString("\r\n")
-	}
-	if !hasHost {
-		headBuf.WriteString("Host: ")
-		headBuf.WriteString(parsed.Host)
 		headBuf.WriteString("\r\n")
 	}
 	headBuf.WriteString("Connection: close\r\n\r\n")
@@ -910,6 +863,85 @@ func isMetadataIP(ip netip.Addr) bool {
 		return (o[0] == 169 && o[1] == 254) || (o[0] == 100 && o[1] == 100 && o[2] == 100 && o[3] == 200)
 	}
 	return ip.String() == "fd00:ec2::254"
+}
+
+func validateHTTPRequestHostHeaders(headers []string, targetHost string, targetPort, defaultPort int) (int, string) {
+	var hostValues []string
+	for _, hline := range headers {
+		name, value, ok := strings.Cut(hline, ":")
+		if !ok {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(name), "host") {
+			hostValues = append(hostValues, value)
+		}
+	}
+	if len(hostValues) > 1 {
+		return http.StatusBadRequest, "Duplicate Host header"
+	}
+	if len(hostValues) == 0 {
+		return 0, ""
+	}
+	hdrHost, hdrPort, ok := parseHostHeaderValue(hostValues[0], defaultPort)
+	if !ok {
+		return http.StatusBadRequest, "Invalid Host header"
+	}
+	wantHost := strings.ToLower(strings.TrimRight(targetHost, "."))
+	if hdrHost != wantHost || hdrPort != targetPort {
+		return http.StatusForbidden, "Blocked by Manvi egress policy (mismatched Host header)"
+	}
+	return 0, ""
+}
+
+func parseHostHeaderValue(raw string, defaultPort int) (string, int, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.ContainsAny(trimmed, " \t/@?\\") {
+		return "", 0, false
+	}
+
+	var host string
+	port := defaultPort
+
+	if strings.HasPrefix(trimmed, "[") {
+		if strings.HasSuffix(trimmed, "]") {
+			host = trimmed[1 : len(trimmed)-1]
+		} else {
+			h, portStr, err := net.SplitHostPort(trimmed)
+			if err != nil || !isAllASCIIDigits(portStr) {
+				return "", 0, false
+			}
+			p, err := strconv.Atoi(portStr)
+			if err != nil || p < 1 || p > 65535 {
+				return "", 0, false
+			}
+			host = h
+			port = p
+		}
+	} else {
+		switch strings.Count(trimmed, ":") {
+		case 0:
+			host = trimmed
+		case 1:
+			h, portStr, err := net.SplitHostPort(trimmed)
+			if err != nil || !isAllASCIIDigits(portStr) {
+				return "", 0, false
+			}
+			p, err := strconv.Atoi(portStr)
+			if err != nil || p < 1 || p > 65535 {
+				return "", 0, false
+			}
+			host = h
+			port = p
+		default:
+			return "", 0, false
+		}
+	}
+
+	host = strings.ToLower(strings.TrimRight(host, "."))
+	if host == "" {
+		return "", 0, false
+	}
+	return host, port, true
 }
 
 func splitConnectTarget(target string) (string, int, error) {
