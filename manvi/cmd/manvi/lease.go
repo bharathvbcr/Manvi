@@ -12,6 +12,12 @@ import (
 
 // --- lease ---
 
+// errLeaseConflict is the sentinel returned by `manvi lease acquire` when
+// another holder owns the task. The holder line has already been written to
+// stdout, so statusFor maps this to exit status 1 without writing a duplicate
+// line to stderr.
+var errLeaseConflict = errors.New("lease held by another owner")
+
 func lease(ctx context.Context, out io.Writer, args []string) error {
 	if len(args) == 0 {
 		return errors.New("lease needs a subcommand: list, acquire, release")
@@ -40,25 +46,27 @@ func lease(ctx context.Context, out io.Writer, args []string) error {
 		return nil
 
 	case "acquire":
-		if len(args) < 3 {
+		rawTTL, positional := takeFlagValue(args[1:], "--ttl")
+		positional = stripFlagTerminator(positional)
+		if len(positional) < 2 {
 			return errors.New("usage: manvi lease acquire TASK OWNER [--ttl 15m]")
 		}
 		ttl := 15 * time.Minute
-		if raw := flagValue(args, "--ttl"); raw != "" {
-			parsed, err := time.ParseDuration(raw)
+		if rawTTL != "" {
+			parsed, err := time.ParseDuration(rawTTL)
 			if err != nil {
-				return fmt.Errorf("--ttl %q: %w", raw, err)
+				return fmt.Errorf("--ttl %q: %w", rawTTL, err)
 			}
 			ttl = parsed
 		}
 		l, err := client.Acquire(leaseCtx, store.AcquireRequest{
-			TaskID: args[1], Owner: args[2], TTL: ttl,
+			TaskID: positional[0], Owner: positional[1], TTL: ttl,
 		})
 		var conflict *store.Conflict
 		if errors.As(err, &conflict) {
 			// Contention is routable information, not a crash.
 			_, _ = fmt.Fprintf(out, "held by %s — take another task (%s)\n", conflict.Holder, conflict.Code())
-			return nil
+			return errLeaseConflict
 		}
 		if err != nil {
 			return err

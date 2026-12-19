@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "Fixed an infinite loop in MCP resource UTF-8 JSON chunking when binary search landed inside a multi-byte rune, stopped `mcp_read_resource` from emitting non-advancing `next_offset` values on empty chunks, and added oversized-description truncation fallback to multi-server `mcp_list_tools` pagination."
+}

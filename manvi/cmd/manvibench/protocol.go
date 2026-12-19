@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	_ "embed"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -10,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
 
@@ -98,6 +101,29 @@ func ValidateProtocol(protocol map[string]any) error {
 			return fmt.Errorf("protocol key %q must be bool, got %T", k, protocol[k])
 		}
 	}
+	if rawDigest := protocol["task_set_digest"]; rawDigest != nil {
+		s, ok := rawDigest.(string)
+		if !ok || strings.TrimSpace(s) == "" {
+			return fmt.Errorf("protocol key %q must be a non-empty string or nil, got %#v", "task_set_digest", rawDigest)
+		}
+	}
+	if rawRep := protocol["repeat_count"]; rawRep != nil {
+		var rep int
+		switch v := rawRep.(type) {
+		case int:
+			rep = v
+		case float64:
+			rep = int(v)
+			if float64(rep) != v {
+				return fmt.Errorf("protocol key %q must be a positive integer or nil, got %v", "repeat_count", rawRep)
+			}
+		default:
+			return fmt.Errorf("protocol key %q must be a positive integer or nil, got %T", "repeat_count", rawRep)
+		}
+		if rep < 1 {
+			return fmt.Errorf("protocol key %q must be >= 1, got %d", "repeat_count", rep)
+		}
+	}
 	if isLocalProtocol(protocol) {
 		for _, k := range []string{"local_runtime", "local_base_url", "local_base_url_class", "local_server_version"} {
 			v, ok := protocol[k].(string)
@@ -137,6 +163,31 @@ const (
 //     serving side and env_node / env_gpu / env_platform / env_ollama_version are
 //     nil so identical remote runs launched from different client hosts pool cleanly.
 //   - env_client_node is always recorded as provenance and is NOT a pooling key.
+//
+// TaskSetDigest returns the canonical SHA-256 hex digest of the sorted, unique,
+// non-empty task IDs joined by "\n". Returns "" when taskIDs contains no
+// non-empty entries. Matches bench/mh/pool.py:task_set_digest byte-for-byte.
+func TaskSetDigest(taskIDs []string) string {
+	seen := make(map[string]struct{}, len(taskIDs))
+	uniq := make([]string, 0, len(taskIDs))
+	for _, raw := range taskIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; !ok {
+			seen[id] = struct{}{}
+			uniq = append(uniq, id)
+		}
+	}
+	if len(uniq) == 0 {
+		return ""
+	}
+	sort.Strings(uniq)
+	sum := sha256.Sum256([]byte(strings.Join(uniq, "\n")))
+	return hex.EncodeToString(sum[:])
+}
+
 func buildProtocol(
 	ctx context.Context,
 	cfg RunnerConfig,
@@ -147,6 +198,7 @@ func buildProtocol(
 	strictToolDecoding bool,
 	extProv ExternalSuiteProvenance,
 	resolvedLocal resolvedLocalEndpoint,
+	taskIDs []string,
 ) map[string]any {
 	hostNode, _ := os.Hostname()
 	var clientNode any
@@ -262,6 +314,20 @@ func buildProtocol(
 		externalSplitID = extProv.SplitID
 	}
 
+	var taskSetDigest any
+	effectiveTasks := taskIDs
+	if len(effectiveTasks) == 0 {
+		effectiveTasks = cfg.Tasks
+	}
+	if d := TaskSetDigest(effectiveTasks); d != "" {
+		taskSetDigest = d
+	}
+
+	var repeatCount any
+	if cfg.Repeat > 0 {
+		repeatCount = cfg.Repeat
+	}
+
 	return map[string]any{
 		"protocol_schema_version": sharedProtocolSchema.ProtocolSchemaVersion,
 		"runner":                  "manvibench",
@@ -294,6 +360,8 @@ func buildProtocol(
 		"external_suite":                 externalSuite,
 		"external_suite_version":         externalSuiteVersion,
 		"external_split_id":              externalSplitID,
+		"task_set_digest":                taskSetDigest,
+		"repeat_count":                   repeatCount,
 		"env_client_node":                clientNode,
 		"containment":                    !allowUncontained,
 	}

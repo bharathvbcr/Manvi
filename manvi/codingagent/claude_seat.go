@@ -13,6 +13,11 @@ import (
 	"strings"
 )
 
+// ClaudeHomeVariable names the environment variable that overrides $HOME for
+// Claude seat routing when the default home directory is on a shared or
+// mounted volume that fails ownership or 0o022 permission checks.
+const ClaudeHomeVariable = "MANVI_CLAUDE_HOME"
+
 const maxClaudeIdentityFileBytes = 16 * 1024 * 1024
 
 var (
@@ -107,20 +112,11 @@ func readRegular(path string, limit int64, open func(string) (*os.File, error)) 
 func claudeSeatOverrides(cwd string) (envOverrides, error) {
 	nestedSessionMarkers := []string{"CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"}
 
-	home, err := os.UserHomeDir()
-	homeProblem := homeUnusable
-	rawHome := home // the spelling HOME had, kept as a path string only when HOME turns out unusable
-	if err == nil {
-		// Resolve HOME exactly once; everything below reads through the resolved path.
-		var problem string
-		if home, problem = resolveClaudeHome(home); problem != "" {
-			err = errors.New(problem)
-			homeProblem = problem
-		}
-	} else {
-		rawHome = ""
+	home, rawHome, homeProblem, explicitErr := resolveClaudeSeatHome()
+	if explicitErr != nil {
+		return envOverrides{}, explicitErr
 	}
-	if err != nil {
+	if homeProblem != "" {
 		return unusableHomeOverrides(cwd, rawHome, homeProblem, nestedSessionMarkers)
 	}
 
@@ -270,6 +266,42 @@ const (
 	homeNotOwned      = "HOME not owned by this user"
 	homeWorldWritable = "HOME is group- or world-writable"
 )
+
+// resolveClaudeSeatHome selects and validates the directory anchoring Claude
+// seat routing. MANVI_CLAUDE_HOME is checked first and must satisfy
+// resolveClaudeHome (failing closed if invalid, foreign-owned, or writable by
+// group/others). Otherwise os.UserHomeDir() is checked; if it is unusable
+// (e.g. a mounted container volume with mismatched UID or 0o022 write bits),
+// CLAUDE_CONFIG_DIR is accepted when it satisfies resolveClaudeHome.
+func resolveClaudeSeatHome() (resolved, rawHome, problem string, explicitErr error) {
+	if override := strings.TrimSpace(os.Getenv(ClaudeHomeVariable)); override != "" {
+		res, prob := resolveClaudeHome(override)
+		if prob != "" {
+			return "", "", "", fmt.Errorf("%s cannot anchor Claude seat routing: %s", ClaudeHomeVariable, prob)
+		}
+		return res, override, "", nil
+	}
+
+	userHome, err := os.UserHomeDir()
+	homeProblem := homeUnusable
+	rawHome = userHome
+	if err == nil {
+		if res, prob := resolveClaudeHome(userHome); prob == "" {
+			return res, userHome, "", nil
+		} else {
+			homeProblem = prob
+		}
+	} else {
+		rawHome = ""
+	}
+
+	if cfgDir := strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR")); cfgDir != "" {
+		if res, prob := resolveClaudeHome(cfgDir); prob == "" {
+			return res, cfgDir, "", nil
+		}
+	}
+	return "", rawHome, homeProblem, nil
+}
 
 // resolveClaudeHome resolves home once and returns the resolved path, or a
 // non-empty problem when it cannot anchor seat routing: it must be absolute,
