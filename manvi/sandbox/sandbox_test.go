@@ -2683,9 +2683,47 @@ func TestEgressProxyHTTPAndConnectEnforcement(t *testing.T) {
 	}
 }
 
+// waitForAdmitted waits until exactly n client connections hold the proxy's
+// concurrency semaphore. The accept loop admits a connection asynchronously, so
+// a test that sleeps a fixed time and then assumes the admission happened is a
+// test of the scheduler: on a loaded host the sleep ran out first.
+func waitForAdmitted(t *testing.T, p *EgressProxy, n int) {
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for len(p.sem) != n {
+		if time.Now().After(deadline) {
+			t.Fatalf("the proxy admitted %d connection(s), want %d", len(p.sem), n)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 func TestEgressProxyGuardrailsAndCleanShutdown(t *testing.T) {
-	// 1. Oversized request header (> 64 KiB) returns 431.
+	// The head timeout is long on this proxy because nothing here is about it:
+	// at 200 ms a loaded host could time out the oversized head before it was
+	// written, or release the two held connections below before the third
+	// arrived, and either way the status checked was the scheduler's.
 	proxy, err := startEgressProxyWithOptions(t.Context(), EgressPolicy{
+		Mode: EgressDenyAll,
+	}, egressProxyOptions{
+		headTimeout:        time.Minute,
+		maxConcurrentConns: 2,
+	})
+	if err != nil {
+		t.Fatalf("startEgressProxyWithOptions: %v", err)
+	}
+
+	// 1. Oversized request header (> 64 KiB) returns 431.
+
+	oversized := "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nX-Pad: " + strings.Repeat("A", maxRequestHeadBytes+1024) + "\r\n\r\n"
+	if status := rawProxyRequestStatus(t, proxy.Addr(), oversized); status != http.StatusRequestHeaderFieldsTooLarge {
+		t.Errorf("oversized header status = %d, want 431", status)
+	}
+
+	// 2. Stalled header read returns 408 Request Timeout. A proxy of its own,
+	// whose short head timeout is what is under test; a slow host only makes
+	// the wait longer, never the answer different.
+	stallProxy, err := startEgressProxyWithOptions(t.Context(), EgressPolicy{
 		Mode: EgressDenyAll,
 	}, egressProxyOptions{
 		headTimeout:        200 * time.Millisecond,
@@ -2694,14 +2732,8 @@ func TestEgressProxyGuardrailsAndCleanShutdown(t *testing.T) {
 	if err != nil {
 		t.Fatalf("startEgressProxyWithOptions: %v", err)
 	}
-
-	oversized := "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nX-Pad: " + strings.Repeat("A", maxRequestHeadBytes+1024) + "\r\n\r\n"
-	if status := rawProxyRequestStatus(t, proxy.Addr(), oversized); status != http.StatusRequestHeaderFieldsTooLarge {
-		t.Errorf("oversized header status = %d, want 431", status)
-	}
-
-	// 2. Stalled header read returns 408 Request Timeout.
-	stalledConn, err := net.DialTimeout("tcp", proxy.Addr(), 2*time.Second)
+	defer func() { _ = stallProxy.Close() }()
+	stalledConn, err := net.DialTimeout("tcp", stallProxy.Addr(), 2*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2716,19 +2748,22 @@ func TestEgressProxyGuardrailsAndCleanShutdown(t *testing.T) {
 		t.Errorf("stalled header status = %d, want 408", resp.StatusCode)
 	}
 
-	// 3. Concurrency cap rejects connections beyond maxConcurrentConns.
+	// 3. Concurrency cap rejects connections beyond maxConcurrentConns. The
+	// oversized request's connection is released first, and each held one is
+	// admitted before the next dial, so the third is the one over the cap.
+	waitForAdmitted(t, proxy, 0)
 	hold1, err := net.DialTimeout("tcp", proxy.Addr(), 2*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = hold1.Close() }()
+	waitForAdmitted(t, proxy, 1)
 	hold2, err := net.DialTimeout("tcp", proxy.Addr(), 2*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = hold2.Close() }()
-	// Give the accept loop a moment to admit hold1 and hold2 into the semaphore.
-	time.Sleep(30 * time.Millisecond)
+	waitForAdmitted(t, proxy, 2)
 	if status := rawProxyRequestStatus(t, proxy.Addr(), "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n"); status != http.StatusServiceUnavailable {
 		t.Errorf("over-cap connection status = %d, want 503", status)
 	}
