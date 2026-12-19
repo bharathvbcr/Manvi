@@ -33,9 +33,7 @@ func TestLoadAll19Tasks(t *testing.T) {
 }
 
 func TestEndToEndManvibenchBinsearchAndComparePy(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("the hidden-test checker (bench/mh/rpc.py) talks to its worker over socket.socketpair(AF_UNIX) and hands descriptors over with pass_fds, neither of which CPython offers on Windows")
-	}
+	skipWithoutHiddenTestChecker(t, "")
 	benchRoot := repoBenchRoot(t)
 	tmp := t.TempDir()
 	resultsDir := filepath.Join(tmp, "results")
@@ -1032,9 +1030,7 @@ func TestReplayDirEndToEndAndValidation(t *testing.T) {
 	}
 
 	// End-to-end: committed replay cassettes pass hidden-test verification and stamp replay protocol.
-	if runtime.GOOS == "windows" {
-		t.Skip("the validation cases above ran; the end-to-end half needs the hidden-test checker (bench/mh/rpc.py), which uses socket.socketpair(AF_UNIX) and pass_fds, neither of which CPython offers on Windows")
-	}
+	skipWithoutHiddenTestChecker(t, "the validation cases above ran")
 	var outBuf, notesBuf bytes.Buffer
 	res, err := Run(context.Background(), RunnerConfig{
 		BenchRoot:        benchRoot,
@@ -1066,4 +1062,23 @@ func TestReplayDirEndToEndAndValidation(t *testing.T) {
 	if proto["env_platform"] != "replay" || proto["env_api_provider"] != "replay" {
 		t.Fatalf("expected replay protocol stamps, got: %+v", proto)
 	}
+}
+
+// skipWithoutHiddenTestChecker skips, on Windows only, a test whose remaining
+// assertions need a task's hidden tests to run. The checker (bench/mh/rpc.py)
+// isolates the code under test in a worker it talks to over
+// socket.socketpair(AF_UNIX), handing descriptors over with pass_fds into a new
+// session: CPython offers neither AF_UNIX nor pass_fds on Windows, so there the
+// checker cannot run at all, and a verdict it gave would be no verdict. ran
+// names what the test already checked before this point, if anything.
+func skipWithoutHiddenTestChecker(t *testing.T, ran string) {
+	t.Helper()
+	if runtime.GOOS != "windows" {
+		return
+	}
+	const why = "the hidden-test checker (bench/mh/rpc.py) talks to its worker over socket.socketpair(AF_UNIX) and hands descriptors over with pass_fds, neither of which CPython offers on Windows"
+	if ran != "" {
+		t.Skip(ran + "; the rest needs " + why)
+	}
+	t.Skip(why)
 }

@@ -15,7 +15,7 @@ func TestSaveRefusesAFileLoadWouldRefuse(t *testing.T) {
 		t.Skip("allocates ~65 MiB of payload")
 	}
 	dir := t.TempDir()
-	store := NewStore(dir)
+	store := newTestStore(t, dir)
 	id := newID(t)
 	log := NewLog()
 	conversation(t, log, "kept", "tool", "done")
@@ -53,7 +53,7 @@ func TestSaveRefusesAFileLoadWouldRefuse(t *testing.T) {
 			t.Errorf("unexpected file %q left in directory after a refused save", name)
 		}
 	}
-	loaded, report, err := NewStore(dir).Load(id)
+	loaded, report, err := newTestStore(t, dir).Load(id)
 	if err != nil || report.Generation != 1 || loaded.Len() != first.Events {
 		t.Fatalf("the earlier session no longer loads: gen %d, err %v", report.Generation, err)
 	}
@@ -70,7 +70,7 @@ func TestSaveAcceptsAFileExactlyAtTheLoadBound(t *testing.T) {
 	pad := maxLoadBytes - 2048
 	for attempt := 0; attempt < 12; attempt++ {
 		dir := t.TempDir()
-		store := NewStore(dir)
+		store := newTestStore(t, dir)
 		id := newID(t)
 		log := NewLog()
 		mustAppend(t, log, TurnStart, nil)
@@ -92,7 +92,7 @@ func TestSaveAcceptsAFileExactlyAtTheLoadBound(t *testing.T) {
 			pad += maxLoadBytes - int(info.Size())
 			continue
 		}
-		if _, _, err := NewStore(dir).Load(id); err != nil {
+		if _, _, err := newTestStore(t, dir).Load(id); err != nil {
 			t.Fatalf("a file exactly at the bound does not load: %v", err)
 		}
 		return

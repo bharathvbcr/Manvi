@@ -140,7 +140,7 @@ func BenchmarkStripStaleAndWire(b *testing.B) {
 func BenchmarkStoreSave(b *testing.B) {
 	log := NewLog()
 	benchHistory(b, log, 1666, 256, 0)
-	store := NewStore(b.TempDir())
+	store := newTestStore(b, b.TempDir())
 	if _, err := store.Save("bec4c4", log); err != nil {
 		b.Fatal(err)
 	}
@@ -159,7 +159,7 @@ func BenchmarkStoreSave(b *testing.B) {
 func BenchmarkStoreSaveMultiSession(b *testing.B) {
 	for _, totalSessions := range []int{1, DefaultMaxSessions} {
 		b.Run("sessions="+strconv.Itoa(totalSessions), func(b *testing.B) {
-			store := NewStore(b.TempDir())
+			store := newTestStore(b, b.TempDir())
 			for i := 0; i < totalSessions-1; i++ {
 				id := fmt.Sprintf("%016x", i+1)
 				other := NewLog()

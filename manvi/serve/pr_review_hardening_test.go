@@ -369,9 +369,21 @@ func TestPRReviewNonLocalFailsClosedWithoutDCRedactBinary(t *testing.T) {
 	}
 	pyPath, _ := exec.LookPath("python3")
 
-	// Build a PATH that has git but definitely no dcredact binary.
+	// Build a PATH that has git but definitely no dcredact binary. On Windows
+	// a link to git.exe in another directory does not run as git: Git for
+	// Windows finds its libraries and libexec relative to the directory it was
+	// started from, and every git call failed ("checkout_path is not a git work
+	// tree") before redaction was reached. There the PATH is git's own
+	// directory, checked to hold no dcredact.
 	pathDir := t.TempDir()
-	if err := os.Symlink(gitPath, filepath.Join(pathDir, filepath.Base(gitPath))); err != nil {
+	if runtime.GOOS == "windows" {
+		pathDir = filepath.Dir(gitPath)
+		for _, name := range []string{"dcredact", "dcredact.exe"} {
+			if _, err := os.Stat(filepath.Join(pathDir, name)); err == nil {
+				t.Fatalf("git's directory %s holds %s, so it cannot stand for a PATH without dcredact", pathDir, name)
+			}
+		}
+	} else if err := os.Symlink(gitPath, filepath.Join(pathDir, filepath.Base(gitPath))); err != nil {
 		t.Fatal(err)
 	}
 

@@ -41,9 +41,7 @@ case "$cmd" in
     ;;
 esac
 `
-	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
-		t.Fatalf("write fake devmap binary: %v", err)
-	}
+	scriptPath = writeShFake(t, scriptPath, script)
 	raw, err := os.ReadFile(scriptPath)
 	if err != nil {
 		t.Fatalf("read fake devmap binary: %v", err)
