@@ -143,6 +143,17 @@ fn platform(request: WorkerRequest) -> Result<Value> {
 
 pub fn run() -> Result<()> {
     match std::env::args().nth(1).as_deref() {
+        Some("--version" | "-V" | "-v" | "version") => {
+            let payload = json!({
+                "ok": true,
+                "id": "manvi-desktop",
+                "component": "manvi-desktop",
+                "version": env!("CARGO_PKG_VERSION"),
+                "protocol_version": desktop_core::PROTOCOL_VERSION,
+            });
+            println!("{payload}");
+            Ok(())
+        }
         Some("worker") => {
             let mut reader = BufReader::new(io::stdin());
             let bytes = read_bounded(&mut reader, MAX_WORKER_REQUEST_BYTES)

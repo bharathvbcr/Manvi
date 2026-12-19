@@ -13,10 +13,10 @@ import (
 // Even when compiled with `-tags research_task_router`, all routing and
 // fan-out decisions bypass the prototype and match static Route unless this
 // variable is set to "1".
-const ResearchTaskRouterEnv = "MANVI_RESEARCH_TASK_ROUTER"
+const ResearchTaskRouterEnv = "MANVI_EXP_TASK_ROUTER"
 
 // TaskRouterEnabled reports whether the runtime opt-in flag
-// MANVI_RESEARCH_TASK_ROUTER=1 is active.
+// MANVI_EXP_TASK_ROUTER=1 is active.
 func TaskRouterEnabled() bool {
 	return strings.TrimSpace(os.Getenv(ResearchTaskRouterEnv)) == "1"
 }
@@ -127,7 +127,7 @@ func RouteWithContext(ctx DispatchContext) RouteDecision {
 // sub-agent under policy.
 //
 // Guardrails:
-//   - When MANVI_RESEARCH_TASK_ROUTER != "1", falls back to static Route with N=1.
+//   - When MANVI_EXP_TASK_ROUTER != "1", falls back to static Route with N=1.
 //   - When ctx.Blast is nil or TimedOut, falls back to static Route with N=1.
 //   - Never routes above role.Ceiling() (which falls back to PermissionCeiling()).
 //   - Never routes any child to TierMain.

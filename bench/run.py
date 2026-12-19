@@ -307,7 +307,9 @@ def main():
                               local_runtime=local_runtime,
                               local_base_url=local_base_url,
                               local_server_version=local_server_version,
-                              strict_tool_decoding=bool(args.strict_tool_decoding))
+                              strict_tool_decoding=bool(args.strict_tool_decoding),
+                              task_ids=task_names,
+                              repeat_count=args.repeat)
     # The shell and verifier children run with an allow-listed environment and
     # a private per-episode temp (mh.tools.ChildScope). A run made before that
     # existed did not, so it is a different instrument and the stamp says so;

@@ -21,18 +21,35 @@ import (
 // contract. bench/mh/pool.py reads this same file, so there is no second copy
 // to keep in sync.
 func TestEmbeddedProtocolSchemaLoads(t *testing.T) {
-	if sharedProtocolSchema.ProtocolSchemaVersion < 1 {
-		t.Fatalf("ProtocolSchemaVersion = %d, want >= 1", sharedProtocolSchema.ProtocolSchemaVersion)
+	if sharedProtocolSchema.ProtocolSchemaVersion != 4 {
+		t.Fatalf("ProtocolSchemaVersion = %d, want 4", sharedProtocolSchema.ProtocolSchemaVersion)
 	}
-	if len(sharedProtocolSchema.ProtocolKeys) != 26 {
-		t.Fatalf("len(ProtocolKeys) = %d, want 26", len(sharedProtocolSchema.ProtocolKeys))
+	if len(sharedProtocolSchema.ProtocolKeys) != 28 {
+		t.Fatalf("len(ProtocolKeys) = %d, want 28", len(sharedProtocolSchema.ProtocolKeys))
+	}
+}
+
+func TestTaskSetDigestCanonical(t *testing.T) {
+	d1 := TaskSetDigest([]string{"intervals", "binsearch", "intervals", "  "})
+	d2 := TaskSetDigest([]string{"binsearch", "intervals"})
+	if d1 == "" || d1 != d2 {
+		t.Fatalf("TaskSetDigest not canonical: d1=%q d2=%q", d1, d2)
+	}
+	if len(d1) != 64 {
+		t.Fatalf("len(TaskSetDigest) = %d, want 64", len(d1))
+	}
+	if d3 := TaskSetDigest([]string{"binsearch"}); d3 == d1 {
+		t.Fatalf("narrowed task set produced identical digest %q", d3)
+	}
+	if empty := TaskSetDigest(nil); empty != "" {
+		t.Fatalf("TaskSetDigest(nil) = %q, want empty", empty)
 	}
 }
 
 func TestWriteEpisodeAndWriteSummaryRefuseIncompleteProtocol(t *testing.T) {
 	validProto := buildProtocol(
 		context.Background(),
-		RunnerConfig{Timeout: time.Minute},
+		RunnerConfig{Timeout: time.Minute, Repeat: 2},
 		nil,
 		"replay",
 		10,
@@ -40,13 +57,20 @@ func TestWriteEpisodeAndWriteSummaryRefuseIncompleteProtocol(t *testing.T) {
 		false,
 		ExternalSuiteProvenance{},
 		resolvedLocalEndpoint{},
+		[]string{"binsearch", "intervals"},
 	)
 	if err := ValidateProtocol(validProto); err != nil {
 		t.Fatalf("ValidateProtocol(validProto): %v", err)
 	}
+	if validProto["task_set_digest"] != TaskSetDigest([]string{"binsearch", "intervals"}) {
+		t.Fatalf("task_set_digest = %#v, want canonical digest", validProto["task_set_digest"])
+	}
+	if validProto["repeat_count"] != 2 {
+		t.Fatalf("repeat_count = %#v, want 2", validProto["repeat_count"])
+	}
 
 	dir := t.TempDir()
-	for _, omit := range []string{"strict_tool_decoding", "external_suite", "external_split_id", "local_runtime", "protocol_schema_version"} {
+	for _, omit := range []string{"strict_tool_decoding", "external_suite", "external_split_id", "local_runtime", "task_set_digest", "repeat_count", "protocol_schema_version"} {
 		bad := cloneMap(validProto)
 		delete(bad, omit)
 		epPath, err := WriteEpisode(dir, "binsearch", 0, EpisodePayload{
@@ -74,6 +98,22 @@ func TestWriteEpisodeAndWriteSummaryRefuseIncompleteProtocol(t *testing.T) {
 		t.Fatal("ValidateProtocol accepted nil strict_tool_decoding")
 	}
 
+	// Invalid task_set_digest and repeat_count types/values are refused.
+	for _, badDigest := range []any{"", "   ", 123} {
+		bd := cloneMap(validProto)
+		bd["task_set_digest"] = badDigest
+		if err := ValidateProtocol(bd); err == nil {
+			t.Fatalf("ValidateProtocol accepted invalid task_set_digest=%#v", badDigest)
+		}
+	}
+	for _, badRep := range []any{0, -1, 1.5, "2", true} {
+		br := cloneMap(validProto)
+		br["repeat_count"] = badRep
+		if err := ValidateProtocol(br); err == nil {
+			t.Fatalf("ValidateProtocol accepted invalid repeat_count=%#v", badRep)
+		}
+	}
+
 	// WriteSummary refuses an incomplete protocol map.
 	badSummaryProto := cloneMap(validProto)
 	delete(badSummaryProto, "strict_tool_decoding")
@@ -98,6 +138,7 @@ func TestValidateProtocolRejectsEmptyLocalFieldsForLocalProvider(t *testing.T) {
 		false,
 		ExternalSuiteProvenance{},
 		resolved,
+		nil,
 	)
 	stampLocalEndpoint(localProto, resolved)
 	if err := ValidateProtocol(localProto); err != nil {
@@ -146,6 +187,7 @@ func TestValidateProtocolRejectsEmptyLocalFieldsForLocalProvider(t *testing.T) {
 			false,
 			ExternalSuiteProvenance{},
 			resolvedLocalEndpoint{},
+			nil,
 		)
 		if err := ValidateProtocol(hosted); err != nil {
 			t.Fatalf("ValidateProtocol(%s protocol with nil local_*): %v", prov, err)
@@ -415,5 +457,11 @@ func TestManifestRunStampsExternalSuiteProvenance(t *testing.T) {
 	}
 	if proto["external_split_id"] != "terminal-bench-core==0.1.1" {
 		t.Errorf("external_split_id = %#v, want terminal-bench-core==0.1.1", proto["external_split_id"])
+	}
+	if proto["task_set_digest"] != TaskSetDigest([]string{"pinned-calc"}) {
+		t.Errorf("task_set_digest = %#v, want %q", proto["task_set_digest"], TaskSetDigest([]string{"pinned-calc"}))
+	}
+	if proto["repeat_count"] != 1 && proto["repeat_count"] != float64(1) {
+		t.Errorf("repeat_count = %#v (%T), want 1", proto["repeat_count"], proto["repeat_count"])
 	}
 }
