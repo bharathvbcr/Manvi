@@ -3,6 +3,8 @@ package serve
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,6 +22,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 	"github.com/bharathvbcr/Manvi/manvi/codingagent"
@@ -143,6 +146,9 @@ var contractFieldOptional = map[fieldKey]bool{
 	// DevCouncil's ReviewRecord gained an explicit verdict after protocol 1's
 	// PRReviewResult.review_record shape was frozen.
 	{reflect.TypeFor[dc.ReviewRecord](), "verdict"}: true,
+	// DevCouncil's prgate.Report gained an explicit checks list after protocol 1's
+	// PRReviewResult.pr_gate shape was frozen.
+	{reflect.TypeFor[prgate.Report](), "checks"}: true,
 }
 
 // noServerControl stands in for a socket server where the contract only needs
@@ -565,12 +571,42 @@ func encodeContract(t *testing.T, c serveContract) []byte {
 // and which ops it may name. If it is allowed to drift from the Go types the
 // host's test passes against a description nobody serves, which is how
 // scope.allowed_commands went unnoticed: Rust sent it and Go dropped it.
+func contractDigestHex(raw []byte) string {
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+func contractDigestGoSource(digest string) []byte {
+	return []byte(fmt.Sprintf(`package serve
+
+import "strings"
+
+// compiledContractDigest is the lowercase hex SHA-256 digest of
+// contracts/serve.ops.schema.json compiled into this binary. It is generated
+// alongside contracts/serve.ops.schema.json by TestServeContractMatchesGoTypes
+// (MANVI_UPDATE_CONTRACT=1) and verified on every test run so the embedded
+// digest cannot drift from the published contract.
+var compiledContractDigest = %q
+
+// ContractDigest returns the compiled SHA-256 hex digest of
+// contracts/serve.ops.schema.json advertised in hello responses.
+func ContractDigest() string {
+	return strings.TrimSpace(compiledContractDigest)
+}
+`, digest))
+}
+
 func TestServeContractMatchesGoTypes(t *testing.T) {
 	want := encodeContract(t, currentContract(t))
+	wantDigest := contractDigestHex(want)
 	if os.Getenv("MANVI_UPDATE_CONTRACT") == "1" {
 		// #nosec G306 -- regenerates a tracked, published contract file; it is
 		// world-readable like every other file in the repository.
 		if err := os.WriteFile(contractPath, want, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		// #nosec G306 -- regenerates tracked Go source carrying the compiled SHA-256 digest.
+		if err := os.WriteFile("contract_digest.go", contractDigestGoSource(wantDigest), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		updateServeHostPlaneDoc(t)
@@ -584,6 +620,31 @@ func TestServeContractMatchesGoTypes(t *testing.T) {
 		t.Fatalf("%s no longer matches the Go types in manvi/serve.\n"+
 			"Regenerate: MANVI_UPDATE_CONTRACT=1 go test ./serve -run TestServeContractMatchesGoTypes, "+
 			"then refresh contracts/CHECKSUMS and re-vendor into Waylode.", contractPath)
+	}
+	if gotDigest := ContractDigest(); gotDigest != wantDigest {
+		t.Fatalf("ContractDigest() = %q, want %q (sha256 of %s).\n"+
+			"Regenerate: MANVI_UPDATE_CONTRACT=1 go test ./serve -run TestServeContractMatchesGoTypes",
+			gotDigest, wantDigest, contractPath)
+	}
+}
+
+func TestHelloAdvertisesContractDigest(t *testing.T) {
+	raw, err := os.ReadFile(contractPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantDigest := contractDigestHex(raw)
+	srv := New(io.Discard, Options{Posture: PostureHost})
+	res, wireErr := srv.hello(json.RawMessage(`{"protocol":1,"host":"waylode"}`))
+	if wireErr != nil {
+		t.Fatalf("hello failed: %+v", wireErr)
+	}
+	hello, ok := res.(HelloResult)
+	if !ok {
+		t.Fatalf("hello returned %T, want HelloResult", res)
+	}
+	if hello.ContractDigest != wantDigest {
+		t.Fatalf("hello.ContractDigest = %q, want %q", hello.ContractDigest, wantDigest)
 	}
 }
 

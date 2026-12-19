@@ -8,12 +8,26 @@ Coding-agent frameworks and evaluation harnesses span a wide spectrum of archite
 
 ## Architectural Summary & Versioned Parity Matrix
 
-For a named, version-pinned, source-cited capability matrix comparing **Manvi** against **Claude Code**, **Codex CLI**, **OpenCode**, **Aider**, and **Pi** across 7 dimensions (with explicit `unverified` markers for unmeasured benchmark cells), see the [**Manvi Harness Parity Matrix**](parity/harness.md) ([source JSON](parity/harness.json)).
+For a named, version-pinned, source-cited capability matrix comparing **Manvi** against **Claude Code**, **Codex CLI**, **OpenCode**, **Aider**, **Pi**, **OpenHands**, and **SWE-agent** across 7 dimensions (with explicit `unverified` markers and zero-spend local verification paths for `tool_call_reliability` and `secret_containment`), see the [**Manvi Harness Parity Matrix**](parity/harness.md) ([source JSON](parity/harness.json)).
 
 <!-- BEGIN GENERATED: comparison-benchmark-status -->
-> **Benchmark status: unverified (no committed head-to-head MANVI runs yet).**
->
-> No committed head-to-head MANVI benchmark manifests currently exist under `bench/published/`. Startup latency, loopback endpoint discovery latency, local-model warm-vs-cold prefill latency, tool-dispatch latency, and head-to-head comparisons against other coding-agent harnesses (such as SWE-agent, OpenHands, Aider, Claude Code, Pi, Oh My Pi, or Kon) are **unmeasured / unverified** in this repository. Note that [`bench/`](../bench/README.md) is a stdlib-only Python Meta-Harness ablation rig ("deliberately *not* MANVI") rather than a head-to-head benchmark of MANVI. To publish measured figures here, commit a validated v1 manifest matching [`bench/summary.schema.json`](../bench/summary.schema.json) under `bench/published/<run_id>/summary.json` and run `npm run gen:benchmark-docs`.
+**Committed MANVI benchmark runs (separate sessions — do not compare cells across sessions or different corpus sets):**
+
+#### Session `20261219-local-qwen25-05b-manvi-vs-manvi-cli` (2026-12-19, median-of-2 interleaved)
+
+- **Title:** Local interleaved head-to-head (qwen2.5-0.5b-instruct, llama.cpp b13468): manvi vs manvi-cli
+- **Provider:** `local`
+- **Corpora:** binsearch, classfix
+- **Raw data:** [report.md](../bench/published/20261219-local-qwen25-05b-manvi-vs-manvi-cli/report.md) · [summary.json](../bench/published/20261219-local-qwen25-05b-manvi-vs-manvi-cli/summary.json)
+
+| Corpus | Stage | MANVI (in-process) (`in-process`) | MANVI CLI (`manvi`) |
+|---|---|---:|---:|
+| binsearch | episode_wall | 24.55 s (min 24.00, max 25.10) | 36.70 s (min 36.70, max 36.70) |
+| classfix | episode_wall | 22.40 s (min 20.90, max 23.90) | 37.75 s (min 36.30, max 39.20) |
+
+- Model: qwen2.5-0.5b-instruct (provider=local, schedule=rotate, repeat=2)
+- Pass rates: manvi=0/4 (0.0%), manvi-cli=0/4 (0.0%)
+- Local runtime: llama.cpp b13468
 <!-- END GENERATED: comparison-benchmark-status -->
 
 The table below keeps the dated, source-cited competitor claims that the claim lint covers; the structured, versioned capability matrix lives in [`docs/parity/harness.md`](parity/harness.md) (data in [`docs/parity/harness.json`](parity/harness.json)) and is checked in CI by `npm run check:parity-matrix`.
@@ -179,6 +193,36 @@ python3 bench/import_external.py \
 # Compare paired deltas (Δ = manvi − comparator) with protocol-drift checks
 python3 bench/compare.py --tag tb-core-0.1.1 --reference-config manvi
 ```
+
+#### Zero-Spend Local Open-Source Peer Runner & Manifest Sync
+
+To measure **Manvi** and open-source peers (**OpenHands**, **SWE-agent**, **Aider**, **OpenCode**, **Pi**) against a shared local OpenAI-compatible server (`provider: "local"`, zero paid API spend) and publish a validated v1 manifest under `bench/published/<run_id>/summary.json`:
+
+```bash
+# Run local secret_containment probes and package Terminal-Bench tool_call_reliability runs
+python3 bench/external/local_peer_runner.py \
+  --endpoint http://127.0.0.1:8000/v1 \
+  --model qwen2.5-coder:32b \
+  --peers manvi,openhands,swe-agent,aider,opencode,pi \
+  --split-id terminal-bench-core==0.1.1 \
+  --tb-output manvi=/tmp/tb-manvi-local \
+  --tb-output openhands=/tmp/tb-openhands-local \
+  --tb-output swe-agent=/tmp/tb-swe-agent-local \
+  --tb-output aider=/tmp/tb-aider-local \
+  --tb-output opencode=/tmp/tb-opencode-local \
+  --tb-output pi=/tmp/tb-pi-local \
+  --repeats 3
+
+# Sync committed bench/published/<run_id>/summary.json manifests into
+# docs/parity/harness.json, docs/parity/harness.md, docs/COMPARISON.md, and README.md
+npm run sync:parity-manifests
+
+# Verify schema validity, version pins, and zero Markdown drift
+npm run check:parity-matrix
+npm run check:benchmark-docs
+```
+
+Closed-source or paid-account-only competitor cells (`claude-code` and `codex-cli` live runs) remain explicitly `unverified` unless an operator supplies a real reproduced run. Synthetic, replay, or mock provider manifests are refused by both `scripts/gen-benchmark-docs.mjs` and `scripts/check-parity-matrix.mjs`.
 
 #### Verified Smoke Status & Protocol Boundaries
 

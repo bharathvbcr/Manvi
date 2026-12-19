@@ -41,11 +41,18 @@ const (
 	maxVersionLen       = 200
 )
 
-// opencodeUnverified is why the opencode driver is never available: its
-// documentation (opencode.ai/docs/cli, checked 2026-12-15) shows only
-// "opencode run <prompt>" and documents neither a model flag nor --version,
-// so the arguments this driver would pass cannot be confirmed.
-const opencodeUnverified = "opencode CLI flags (run --model, --version) are not documented at opencode.ai/docs/cli; refusing to guess its command line"
+// CapabilitySpec describes a bounded CLI help probe that verifies an external
+// harness binary exposes required non-interactive, model, and local-endpoint
+// flags before any episode runs.
+type CapabilitySpec struct {
+	// HelpArgs are passed to the binary during Probe (e.g. {"run", "--help"}
+	// or {"--help"}). Defaults to {"--help"} when empty.
+	HelpArgs []string
+	// RequiredTokens lists flag groups that must all appear in the help output.
+	// Each group is a list of acceptable aliases; at least one alias per group
+	// must match as a CLI flag token.
+	RequiredTokens [][]string
+}
 
 // DriverProbe records whether a harness driver can run on the current host.
 type DriverProbe struct {
@@ -104,26 +111,27 @@ type EpisodeRequest struct {
 // DriverOutcome is the normalized result of executing one episode under any
 // HarnessDriver.
 type DriverOutcome struct {
-	WallS               float64
-	ExitCode            int
-	Finished            bool
-	StopReason          string
-	Steps               int
-	StepsMissing        bool
-	ToolCalls           int
-	ToolCallsMissing    bool
-	PromptTokens        int
-	PromptTokensMissing bool
-	OutputTokens        int
-	OutputTokensMissing bool
-	CostUSD             float64
-	CostUSDMissing      bool
-	ToolErrors          int
-	ToolErrorsMissing   bool
-	Errors              []string
-	Model               string
-	Manvi               ManviTelemetry
-	RawOutput           string
+	WallS                    float64
+	ExitCode                 int
+	Finished                 bool
+	StopReason               string
+	Steps                    int
+	StepsMissing             bool
+	ToolCalls                int
+	ToolCallsMissing         bool
+	PromptTokens             int
+	PromptTokensMissing      bool
+	OutputTokens             int
+	OutputTokensMissing      bool
+	CostUSD                  float64
+	CostUSDMissing           bool
+	ToolErrors               int
+	ToolErrorsMissing        bool
+	ToolCallTelemetryMissing bool
+	Errors                   []string
+	Model                    string
+	Manvi                    ManviTelemetry
+	RawOutput                string
 	// Transcript is set by the in-process driver only: the episode's session
 	// log, usage and credential scrubber, for --transcripts.
 	Transcript *episodeTranscript
@@ -133,6 +141,21 @@ type DriverOutcome struct {
 	// local model-server timeout with zero generated output. External harness
 	// drivers leave this false so subprocess timeouts are always scored as failures.
 	StarvedServing bool
+}
+
+// newMissingDriverOutcome returns a DriverOutcome with all seven optional
+// telemetry fields marked missing so unmeasured metrics serialize as JSON null
+// rather than fabricated zeros.
+func newMissingDriverOutcome() DriverOutcome {
+	return DriverOutcome{
+		StepsMissing:             true,
+		ToolCallsMissing:         true,
+		ToolErrorsMissing:        true,
+		ToolCallTelemetryMissing: true,
+		PromptTokensMissing:      true,
+		OutputTokensMissing:      true,
+		CostUSDMissing:           true,
+	}
 }
 
 // HarnessDriver executes one task episode inside an isolated sandbox and
@@ -165,6 +188,8 @@ var KnownHarnesses = []string{
 	"opencode",
 	"aider",
 	"pi",
+	"openhands",
+	"swe-agent",
 }
 
 // ResolveDriver constructs a built-in HarnessDriver by name. A binary named in
@@ -205,7 +230,91 @@ func ResolveDriver(name string, cfg DriverFactoryConfig) (HarnessDriver, error) 
 		return &GenericCLIDriver{
 			DriverName: "opencode",
 			Binary:     pick(os.Getenv("MANVIBENCH_OPENCODE_BIN"), "opencode"),
-			Unverified: opencodeUnverified,
+			Capability: &CapabilitySpec{
+				HelpArgs: []string{"run", "--help"},
+				RequiredTokens: [][]string{
+					{"--model", "-m"},
+					{"--base-url"},
+				},
+			},
+			BuildArgs: func(req EpisodeRequest, prompt string) []string {
+				args := []string{"run"}
+				if req.Model != "" {
+					args = append(args, "--model", req.Model)
+				}
+				if baseURL := effectiveLocalBaseURL(req); baseURL != "" {
+					args = append(args, "--base-url", baseURL)
+				}
+				return append(args, "--", prompt)
+			},
+			BuildEnv: func(req EpisodeRequest) []string {
+				if baseURL := effectiveLocalBaseURL(req); baseURL != "" {
+					return []string{"OPENAI_BASE_URL=" + baseURL}
+				}
+				return nil
+			},
+		}, nil
+	case "openhands":
+		return &GenericCLIDriver{
+			DriverName: "openhands",
+			Binary:     pick(os.Getenv("MANVIBENCH_OPENHANDS_BIN"), "openhands"),
+			Capability: &CapabilitySpec{
+				HelpArgs: []string{"--help"},
+				RequiredTokens: [][]string{
+					{"--headless"},
+					{"--model"},
+					{"--base-url"},
+					{"--task"},
+				},
+			},
+			BuildArgs: func(req EpisodeRequest, prompt string) []string {
+				args := []string{"--headless"}
+				if req.Model != "" {
+					args = append(args, "--model", req.Model)
+				}
+				if baseURL := effectiveLocalBaseURL(req); baseURL != "" {
+					args = append(args, "--base-url", baseURL)
+				}
+				return append(args, "--task="+prompt)
+			},
+			BuildEnv: func(req EpisodeRequest) []string {
+				if baseURL := effectiveLocalBaseURL(req); baseURL != "" {
+					return []string{
+						"LLM_BASE_URL=" + baseURL,
+						"OPENAI_BASE_URL=" + baseURL,
+					}
+				}
+				return nil
+			},
+		}, nil
+	case "swe-agent":
+		return &GenericCLIDriver{
+			DriverName: "swe-agent",
+			Binary:     pick(os.Getenv("MANVIBENCH_SWE_AGENT_BIN"), "sweagent"),
+			Capability: &CapabilitySpec{
+				HelpArgs: []string{"run", "--help"},
+				RequiredTokens: [][]string{
+					{"--agent.model.name"},
+					{"--agent.model.api_base"},
+					{"--problem_statement.text"},
+				},
+			},
+			BuildArgs: func(req EpisodeRequest, prompt string) []string {
+				args := []string{"run"}
+				if req.Model != "" {
+					args = append(args, "--agent.model.name", req.Model)
+				}
+				if baseURL := effectiveLocalBaseURL(req); baseURL != "" {
+					args = append(args, "--agent.model.api_base", baseURL)
+				}
+				return append(args, "--problem_statement.text="+prompt)
+			},
+			BuildEnv: func(req EpisodeRequest) []string {
+				if baseURL := effectiveLocalBaseURL(req); baseURL != "" {
+					return []string{"OPENAI_BASE_URL=" + baseURL}
+				}
+				return nil
+			},
 		}, nil
 	case "aider":
 		// Flags checked against aider.chat/docs/config/options.html
@@ -500,20 +609,13 @@ func (d *ManviCLIDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (Dr
 		env, _ = manviCLIForwardedEnv(req)
 	}
 	res := runSubprocessWithEnv(ctx, bin, args, req.SandboxDir, req.Timeout, env)
-	out := DriverOutcome{
-		WallS:               res.wallS,
-		ExitCode:            res.exitCode,
-		Finished:            res.exitCode == 0 && !res.timedOut,
-		StopReason:          res.stopReason,
-		Model:               req.Model,
-		RawOutput:           res.stdout,
-		StepsMissing:        true,
-		ToolCallsMissing:    true,
-		ToolErrorsMissing:   true,
-		PromptTokensMissing: true,
-		OutputTokensMissing: true,
-		CostUSDMissing:      true,
-	}
+	out := newMissingDriverOutcome()
+	out.WallS = res.wallS
+	out.ExitCode = res.exitCode
+	out.Finished = res.exitCode == 0 && !res.timedOut
+	out.StopReason = res.stopReason
+	out.Model = req.Model
+	out.RawOutput = res.stdout
 	if res.errMsg != "" {
 		out.Errors = append(out.Errors, res.errMsg)
 	}
@@ -616,6 +718,11 @@ func parseManviJSONEvents(ndjson string, out *DriverOutcome) {
 
 		sawTurnUsage bool
 		turnUsageEv  ui.Event
+
+		sawDecodingDiag  bool
+		diagTel          ToolCallTelemetry
+		unknownKindSet   = map[string]struct{}{}
+		unknownKindsMore int
 	)
 
 	scanner := bufio.NewScanner(strings.NewReader(ndjson))
@@ -661,6 +768,68 @@ func parseManviJSONEvents(ndjson string, out *DriverOutcome) {
 		case ui.KindUsage:
 			sawTurnUsage = true
 			turnUsageEv = ev
+		case ui.KindDiagnostic:
+			if ev.Agent != "" {
+				continue
+			}
+			switch session.Type(ev.Type) {
+			case session.MalformedToolCall:
+				sawDecodingDiag = true
+				diagTel.MalformedCalls++
+				var m session.MalformedCallData
+				reason := "malformed"
+				if err := json.Unmarshal(ev.Data, &m); err == nil && strings.TrimSpace(m.Reason) != "" {
+					reason = strings.TrimSpace(m.Reason)
+				}
+				if diagTel.MalformedReasons == nil {
+					diagTel.MalformedReasons = map[string]int{}
+				}
+				diagTel.MalformedReasons[reason]++
+			case session.MalformedRecovery:
+				sawDecodingDiag = true
+				var r session.MalformedRecoveryData
+				if err := json.Unmarshal(ev.Data, &r); err == nil {
+					switch strings.TrimSpace(strings.ToLower(r.Action)) {
+					case "narrow_surface", "narrowed", "narrow_tool_surface":
+						diagTel.ToolSurfaceNarrowed = true
+					case "exhausted", "abort":
+						diagTel.MalformedExhausted = true
+						if diagTel.MalformedExhaustedReason == "" && r.Reason != "" {
+							diagTel.MalformedExhaustedReason = r.Reason
+						}
+					}
+				}
+			case session.DecodingCompensated:
+				sawDecodingDiag = true
+				var d session.DecodingData
+				if err := json.Unmarshal(ev.Data, &d); err == nil {
+					if d.FallbackFormat != "" {
+						diagTel.FallbackParses++
+						if diagTel.FallbackFormats == nil {
+							diagTel.FallbackFormats = map[string]int{}
+						}
+						diagTel.FallbackFormats[d.FallbackFormat]++
+					}
+					if d.ArgumentsRepaired {
+						diagTel.ArgumentsRepaired++
+					}
+					if d.DuplicateIDsRefused {
+						diagTel.DuplicateIDsRefused++
+					}
+					if d.ReasoningReclassified {
+						diagTel.ReasoningReclassified++
+					}
+					if d.PrefillDisproved {
+						diagTel.PrefillDisproved++
+					}
+					for _, k := range d.UnknownKinds {
+						if k != "" {
+							unknownKindSet[k] = struct{}{}
+						}
+					}
+					unknownKindsMore += d.UnknownKindsMore
+				}
+			}
 		}
 	}
 
@@ -684,6 +853,23 @@ func parseManviJSONEvents(ndjson string, out *DriverOutcome) {
 		} else if fallbackModel != "" {
 			out.Model = fallbackModel
 		}
+		out.Manvi.ToolCalls = ToolCallTelemetry{
+			MalformedCalls:           summaryEv.MalformedCalls,
+			MalformedExhausted:       summaryEv.MalformedExhausted,
+			MalformedExhaustedReason: summaryEv.MalformedExhaustedReason,
+			ToolSurfaceNarrowed:      summaryEv.ToolSurfaceNarrowed,
+			FallbackParses:           summaryEv.FallbackParses,
+			FallbackFormats:          cloneIntMap(summaryEv.FallbackFormats),
+			ArgumentsRepaired:        summaryEv.ArgumentsRepaired,
+			DuplicateIDsRefused:      summaryEv.DuplicateIDsRefused,
+			ReasoningReclassified:    summaryEv.ReasoningReclassified,
+			PrefillDisproved:         summaryEv.PrefillDisproved,
+			UnknownKinds:             summaryEv.UnknownKinds,
+			ExecutionErrors:          summaryEv.ToolErrors,
+			Panicked:                 summaryEv.Panicked,
+			MalformedReasons:         cloneIntMap(summaryEv.MalformedReasons),
+		}
+		out.ToolCallTelemetryMissing = false
 		return
 	}
 
@@ -724,6 +910,25 @@ func parseManviJSONEvents(ndjson string, out *DriverOutcome) {
 			out.CostUSDMissing = false
 		}
 	}
+	if sawDecodingDiag {
+		diagTel.UnknownKinds = len(unknownKindSet) + unknownKindsMore
+		if sawToolResult {
+			diagTel.ExecutionErrors = toolErrors
+		}
+		out.Manvi.ToolCalls = diagTel
+		out.ToolCallTelemetryMissing = false
+	}
+}
+
+func cloneIntMap(src map[string]int) map[string]int {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make(map[string]int, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
 }
 
 // ClaudeDriver reuses Manvi's managed codingagent.Claude adapter with
@@ -767,36 +972,36 @@ func (d *ClaudeDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (Driv
 		Model:    req.Model,
 	})
 	if err != nil {
-		return DriverOutcome{
-			WallS:      round1(time.Since(started).Seconds()),
-			ExitCode:   1,
-			Finished:   false,
-			StopReason: "start_error",
-			Errors:     []string{truncateErr(err.Error())},
-		}, nil
+		out := newMissingDriverOutcome()
+		out.WallS = round1(time.Since(started).Seconds())
+		out.ExitCode = 1
+		out.Finished = false
+		out.StopReason = "start_error"
+		out.Errors = []string{truncateErr(err.Error())}
+		return out, nil
 	}
 	defer func() { _, _ = sess.Close() }()
 
 	if err := sess.Initialize(epCtx); err != nil {
 		exit, _ := sess.Close()
-		return DriverOutcome{
-			WallS:      round1(time.Since(started).Seconds()),
-			ExitCode:   nonZeroExit(exit.Code),
-			Finished:   false,
-			StopReason: "init_error",
-			Errors:     []string{truncateErr(err.Error())},
-		}, nil
+		out := newMissingDriverOutcome()
+		out.WallS = round1(time.Since(started).Seconds())
+		out.ExitCode = nonZeroExit(exit.Code)
+		out.Finished = false
+		out.StopReason = "init_error"
+		out.Errors = []string{truncateErr(err.Error())}
+		return out, nil
 	}
 
 	if err := sess.StartTurn(epCtx, buildExternalPrompt(req.Task)); err != nil {
 		exit, _ := sess.Close()
-		return DriverOutcome{
-			WallS:      round1(time.Since(started).Seconds()),
-			ExitCode:   nonZeroExit(exit.Code),
-			Finished:   false,
-			StopReason: "turn_start_error",
-			Errors:     []string{truncateErr(err.Error())},
-		}, nil
+		out := newMissingDriverOutcome()
+		out.WallS = round1(time.Since(started).Seconds())
+		out.ExitCode = nonZeroExit(exit.Code)
+		out.Finished = false
+		out.StopReason = "turn_start_error"
+		out.Errors = []string{truncateErr(err.Error())}
+		return out, nil
 	}
 
 	return drainManagedSession(epCtx, started, req.Model, sess.Effective, sess.Next, sess.Respond, sess.Close)
@@ -837,36 +1042,36 @@ func (d *CodexDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (Drive
 		Model:    req.Model,
 	})
 	if err != nil {
-		return DriverOutcome{
-			WallS:      round1(time.Since(started).Seconds()),
-			ExitCode:   1,
-			Finished:   false,
-			StopReason: "start_error",
-			Errors:     []string{truncateErr(err.Error())},
-		}, nil
+		out := newMissingDriverOutcome()
+		out.WallS = round1(time.Since(started).Seconds())
+		out.ExitCode = 1
+		out.Finished = false
+		out.StopReason = "start_error"
+		out.Errors = []string{truncateErr(err.Error())}
+		return out, nil
 	}
 	defer func() { _, _ = sess.Close() }()
 
 	if err := sess.Initialize(epCtx); err != nil {
 		exit, _ := sess.Close()
-		return DriverOutcome{
-			WallS:      round1(time.Since(started).Seconds()),
-			ExitCode:   nonZeroExit(exit.Code),
-			Finished:   false,
-			StopReason: "init_error",
-			Errors:     []string{truncateErr(err.Error())},
-		}, nil
+		out := newMissingDriverOutcome()
+		out.WallS = round1(time.Since(started).Seconds())
+		out.ExitCode = nonZeroExit(exit.Code)
+		out.Finished = false
+		out.StopReason = "init_error"
+		out.Errors = []string{truncateErr(err.Error())}
+		return out, nil
 	}
 
 	if err := sess.StartTurn(epCtx, buildExternalPrompt(req.Task)); err != nil {
 		exit, _ := sess.Close()
-		return DriverOutcome{
-			WallS:      round1(time.Since(started).Seconds()),
-			ExitCode:   nonZeroExit(exit.Code),
-			Finished:   false,
-			StopReason: "turn_start_error",
-			Errors:     []string{truncateErr(err.Error())},
-		}, nil
+		out := newMissingDriverOutcome()
+		out.WallS = round1(time.Since(started).Seconds())
+		out.ExitCode = nonZeroExit(exit.Code)
+		out.Finished = false
+		out.StopReason = "turn_start_error"
+		out.Errors = []string{truncateErr(err.Error())}
+		return out, nil
 	}
 
 	return drainManagedSession(epCtx, started, req.Model, sess.Effective, sess.Next, sess.Respond, sess.Close)
@@ -892,6 +1097,7 @@ func drainManagedSession(
 		sawPromptTokens  bool
 		sawOutputTokens  bool
 		sawSteps         bool
+		sawCostUSD       bool
 		truncatedBySteps bool
 		finalStatus      string
 	)
@@ -918,8 +1124,11 @@ func drainManagedSession(
 				seenTools[tool.ID] = tool
 			}
 		}
-		if ev.CostUSD > costUSD {
-			costUSD = ev.CostUSD
+		if ev.CostUSD > 0 {
+			if ev.CostUSD > costUSD {
+				costUSD = ev.CostUSD
+			}
+			sawCostUSD = true
 		}
 		if ev.PromptTokens > 0 {
 			if ev.PromptTokens > promptTokens {
@@ -1017,6 +1226,7 @@ func drainManagedSession(
 		OutputTokens:        outputTokens,
 		OutputTokensMissing: !sawOutputTokens,
 		CostUSD:             costUSD,
+		CostUSDMissing:      !sawCostUSD,
 		ToolErrors:          toolErrors,
 		Errors:              errSamples,
 		Model:               model,
@@ -1024,14 +1234,24 @@ func drainManagedSession(
 	}, nil
 }
 
-// GenericCLIDriver runs a non-interactive competitor CLI (such as aider or pi)
-// via os/exec using childenv.Inherit() credential hygiene and process-group
-// teardown. It applies no OS containment of its own, so Run refuses it unless
-// the run opted out of containment (--allow-uncontained).
+// GenericCLIDriver runs a non-interactive competitor CLI (such as aider, pi,
+// opencode, openhands, or swe-agent) via os/exec using childenv.Inherit()
+// credential hygiene and process-group teardown. It applies no OS containment
+// of its own, so Run refuses it unless the run opted out of containment
+// (--allow-uncontained).
 type GenericCLIDriver struct {
 	DriverName string
 	Binary     string
 	BuildArgs  func(req EpisodeRequest, prompt string) []string
+	// BuildEnv optionally supplies non-credential environment overrides (such as
+	// local endpoint base URLs) layered on top of childenv.Inherit(). Any key
+	// listed in childenv.Withheld() is dropped so paid provider API keys are
+	// never forwarded to third-party drivers.
+	BuildEnv func(req EpisodeRequest) []string
+	// Capability, when non-nil, runs a bounded help probe during Probe (and
+	// defensively before RunEpisode) to verify required non-interactive, model,
+	// and local-endpoint CLI flags before executing an episode.
+	Capability *CapabilitySpec
 	// Unverified, when set, names why this harness's command line could not
 	// be checked against its documentation; the driver is then never
 	// available rather than run with guessed flags.
@@ -1045,7 +1265,21 @@ func (d *GenericCLIDriver) Probe(ctx context.Context) DriverProbe {
 	if d.Unverified != "" {
 		return DriverProbe{Available: false, Binary: d.Binary, Reason: d.Unverified}
 	}
-	return probeBinary(ctx, d.Binary, d.DriverName)
+	probe := probeBinary(ctx, d.Binary, d.DriverName)
+	if !probe.Available {
+		return probe
+	}
+	if d.Capability != nil {
+		if err := probeCapabilities(ctx, probe.Binary, *d.Capability); err != nil {
+			return DriverProbe{
+				Available: false,
+				Binary:    probe.Binary,
+				Version:   probe.Version,
+				Reason:    err.Error(),
+			}
+		}
+	}
+	return probe
 }
 
 func (d *GenericCLIDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (DriverOutcome, error) {
@@ -1056,6 +1290,11 @@ func (d *GenericCLIDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (
 	if err != nil {
 		return DriverOutcome{}, err
 	}
+	if d.Capability != nil {
+		if err := probeCapabilities(ctx, bin, *d.Capability); err != nil {
+			return DriverOutcome{}, fmt.Errorf("harness %s: %w", d.DriverName, err)
+		}
+	}
 	prompt := buildExternalPrompt(req.Task)
 	var args []string
 	if d.BuildArgs != nil {
@@ -1064,21 +1303,24 @@ func (d *GenericCLIDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (
 		args = []string{prompt}
 	}
 
-	// Third-party CLIs (aider, pi) get the same withheld environment as every
-	// other child: forwarding provider API keys to them is not approved, so a
-	// harness that needs a key must find it through its own configuration.
-	res := runSubprocess(ctx, bin, args, req.SandboxDir, req.Timeout)
-	out := DriverOutcome{
-		WallS:               res.wallS,
-		ExitCode:            res.exitCode,
-		Finished:            res.exitCode == 0 && !res.timedOut,
-		StopReason:          res.stopReason,
-		Model:               req.Model,
-		RawOutput:           res.stdout,
-		StepsMissing:        true,
-		PromptTokensMissing: true,
-		OutputTokensMissing: true,
+	// Third-party CLIs get the same withheld environment as every other child:
+	// paid provider API keys are never forwarded. Non-credential local endpoint
+	// overrides (e.g. OPENAI_BASE_URL) are layered safely on top of
+	// childenv.Inherit() with withheld keys filtered out.
+	var env []string
+	if d.BuildEnv != nil {
+		if extra := d.BuildEnv(req); len(extra) > 0 {
+			env = mergeNonCredentialEnv(childenv.Inherit(), extra)
+		}
 	}
+	res := runSubprocessWithEnv(ctx, bin, args, req.SandboxDir, req.Timeout, env)
+	out := newMissingDriverOutcome()
+	out.WallS = res.wallS
+	out.ExitCode = res.exitCode
+	out.Finished = res.exitCode == 0 && !res.timedOut
+	out.StopReason = res.stopReason
+	out.Model = req.Model
+	out.RawOutput = res.stdout
 	if res.errMsg != "" {
 		out.Errors = append(out.Errors, res.errMsg)
 	}
@@ -1163,12 +1405,18 @@ func parseGenericCLIMetrics(stdout, stderr string, out *DriverOutcome) {
 		}
 	}
 	if matches := aiderCostRe.FindAllStringSubmatch(combined, -1); len(matches) > 0 {
-		if c, err := strconv.ParseFloat(matches[len(matches)-1][1], 64); err == nil && c > out.CostUSD {
-			out.CostUSD = c
+		if c, err := strconv.ParseFloat(matches[len(matches)-1][1], 64); err == nil && c >= 0 {
+			if out.CostUSDMissing || c > out.CostUSD {
+				out.CostUSD = c
+			}
+			out.CostUSDMissing = false
 		}
 	} else if matches := aiderMsgCost.FindAllStringSubmatch(combined, -1); len(matches) > 0 {
-		if c, err := strconv.ParseFloat(matches[len(matches)-1][1], 64); err == nil && c > out.CostUSD {
-			out.CostUSD = c
+		if c, err := strconv.ParseFloat(matches[len(matches)-1][1], 64); err == nil && c >= 0 {
+			if out.CostUSDMissing || c > out.CostUSD {
+				out.CostUSD = c
+			}
+			out.CostUSDMissing = false
 		}
 	}
 
@@ -1220,10 +1468,20 @@ func applyJSONMetrics(obj map[string]any, out *DriverOutcome) {
 	}
 	for _, key := range []string{"total_cost_usd", "cost_usd"} {
 		if v, ok := obj[key]; ok && v != nil {
-			if c := asFloat(v); c > out.CostUSD {
+			c := asFloat(v)
+			if out.CostUSDMissing || c > out.CostUSD {
 				out.CostUSD = c
 			}
+			out.CostUSDMissing = false
 		}
+	}
+	if v, ok := obj["tool_calls"]; ok && v != nil {
+		out.ToolCalls = asInt(v)
+		out.ToolCallsMissing = false
+	}
+	if v, ok := obj["tool_errors"]; ok && v != nil {
+		out.ToolErrors = asInt(v)
+		out.ToolErrorsMissing = false
 	}
 }
 
@@ -1466,6 +1724,127 @@ func probeVersion(ctx context.Context, bin string) (string, error) {
 		}
 	}
 	return "", fmt.Errorf("version probe %q --version printed nothing", bin)
+}
+
+// effectiveLocalBaseURL returns the configured local endpoint URL from the
+// request, preferring an explicit req.BaseURL over auto-discovered ResolvedLocal.
+func effectiveLocalBaseURL(req EpisodeRequest) string {
+	if b := strings.TrimSpace(req.BaseURL); b != "" {
+		return b
+	}
+	return strings.TrimSpace(req.ResolvedLocal.BaseURL)
+}
+
+// mergeNonCredentialEnv layers extra KEY=VALUE entries on top of base (which
+// should come from childenv.Inherit()), dropping any key listed in
+// childenv.Withheld() so paid provider credentials can never be injected.
+func mergeNonCredentialEnv(base, extra []string) []string {
+	withheld := make(map[string]struct{}, len(childenv.Withheld()))
+	for _, k := range childenv.Withheld() {
+		withheld[childenv.Key(k)] = struct{}{}
+	}
+	override := make(map[string]string, len(extra))
+	var order []string
+	for _, kv := range extra {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok || strings.TrimSpace(k) == "" {
+			continue
+		}
+		folded := childenv.Key(k)
+		if _, banned := withheld[folded]; banned {
+			continue
+		}
+		if _, exists := override[folded]; !exists {
+			order = append(order, folded)
+		}
+		override[folded] = kv
+	}
+	if len(override) == 0 {
+		return base
+	}
+	env := make([]string, 0, len(base)+len(override))
+	for _, entry := range base {
+		k, _, _ := strings.Cut(entry, "=")
+		if _, replaced := override[childenv.Key(k)]; replaced {
+			continue
+		}
+		env = append(env, entry)
+	}
+	for _, key := range order {
+		env = append(env, override[key])
+	}
+	return env
+}
+
+// probeCapabilities runs a bounded help command (<bin> <spec.HelpArgs...>) from
+// the system temp directory with the scrubbed child environment and verifies
+// that every required flag group appears in the help output.
+func probeCapabilities(ctx context.Context, bin string, spec CapabilitySpec) error {
+	helpArgs := spec.HelpArgs
+	if len(helpArgs) == 0 {
+		helpArgs = []string{"--help"}
+	}
+	res := runSubprocess(ctx, bin, helpArgs, os.TempDir(), versionProbeTimeout)
+	if res.exitCode != 0 {
+		detail := res.errMsg
+		if detail == "" {
+			detail = res.stopReason
+		}
+		return fmt.Errorf("capability probe %q %s failed (exit %d): %s",
+			bin, strings.Join(helpArgs, " "), res.exitCode, detail)
+	}
+	combined := res.stdout
+	if res.stderr != "" {
+		if combined != "" {
+			combined += "\n"
+		}
+		combined += res.stderr
+	}
+	var missing []string
+	for _, group := range spec.RequiredTokens {
+		matched := false
+		for _, tok := range group {
+			if containsFlagToken(combined, tok) {
+				matched = true
+				break
+			}
+		}
+		if !matched && len(group) > 0 {
+			missing = append(missing, strings.Join(group, "/"))
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("capability probe %q %s missing required flags: %s",
+			bin, strings.Join(helpArgs, " "), strings.Join(missing, ", "))
+	}
+	return nil
+}
+
+// containsFlagToken reports whether tok appears in helpText as a standalone CLI
+// flag/token (not as a prefix of a longer flag like "--model-dir").
+func containsFlagToken(helpText, tok string) bool {
+	if tok == "" {
+		return false
+	}
+	isIdentChar := func(b byte) bool {
+		return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+			(b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.'
+	}
+	for start := 0; start < len(helpText); {
+		idx := strings.Index(helpText[start:], tok)
+		if idx < 0 {
+			return false
+		}
+		pos := start + idx
+		end := pos + len(tok)
+		leftOK := pos == 0 || !isIdentChar(helpText[pos-1])
+		rightOK := end == len(helpText) || !isIdentChar(helpText[end])
+		if leftOK && rightOK {
+			return true
+		}
+		start = pos + 1
+	}
+	return false
 }
 
 // resolveBinary turns a configured name or path into the absolute path that

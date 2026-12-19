@@ -304,6 +304,14 @@ type HelloResult struct {
 	// commands when enforce_allowlist is not set: "demote" under PostureHost and
 	// "enforce" under PostureDevCouncil.
 	CommandAllowlistDefault string `json:"command_allowlist_default,omitempty"`
+	// ContractPackageVersion is the pinned @bharathvbcr/shared-contracts
+	// package version embedded in this binary at build time. Absent on older
+	// builds that predate versioned contract handshakes.
+	ContractPackageVersion string `json:"contract_package_version,omitempty"`
+	// ContractManifestDigest is the SHA-256 digest of the pinned shared
+	// contracts manifest embedded in this binary at build time. Absent on
+	// older builds that predate versioned contract handshakes.
+	ContractManifestDigest string `json:"contract_manifest_digest,omitempty"`
 	// BudgetRPC reports whether this serve process supports routing hosted
 	// provider budget checks over the host RPC channel.
 	BudgetRPC bool `json:"budget_rpc,omitempty"`
@@ -369,6 +377,12 @@ type HelloResult struct {
 	// field (or a server with no strict operations configured); hosts must not
 	// infer leniency when absent from an older binary.
 	StrictOps []string `json:"strict_ops,omitempty"`
+	// ContractDigest is the lowercase hex SHA-256 digest of
+	// contracts/serve.ops.schema.json compiled into this build. Hosts compare it
+	// against their own compiled copy to catch field-level contract drift at
+	// handshake time rather than silently mis-decoding responses. Absent on
+	// older builds that predate contract digest reporting.
+	ContractDigest string `json:"contract_digest,omitempty"`
 }
 
 // OpLimit is one op's lane and server-side deadline.

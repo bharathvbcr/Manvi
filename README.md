@@ -18,7 +18,7 @@ A lightweight, deterministic coding-agent harness in Go and Rust — purpose-bui
   <a href="https://manvi.vbcr.dev/"><strong>Explore the Live Interactive Architecture &amp; Benchmark Showcase (manvi.vbcr.dev) &rarr;</strong></a>
 </p>
 
-**MANVI wraps [DevCouncil](https://github.com/bharathvbcr/DevCouncil) components.** DevCouncil is the component and module layer — `devmap` (code graph), `dcstore` (tasks and leases), `dcverify` (diff, rigor, coverage) and `dcgrep` (search) — each a standalone binary with a JSON-on-stdio contract, independently installable and updatable. MANVI is the harness that wraps them into a working agent. It links DevCouncil's Go packages natively and pins them (`manvi/go.mod` requires `backend/go_orchestrator`; `scripts/module-pins.txt` records the commit): the adapters (`dc`, `dc/dcgrep`, `dc/devmap`, `dc/store`, and `dc/redact` for pull request review egress), the `policy`, `gate` and `grants` packages, the pull request review checks (`devcouncil/prgate`, `devcouncil/verify`), and the shared utilities (`flags`, `fnmatch`, `proc`, `repomap`, `safefile`, `gussetfn`, `durablelog`). It reaches the Rust components as child processes exchanging JSON over stdio, except where gusset links in-process on macOS/Linux for the `manvi gusset-check` boundary self-test (policy pattern matching runs in Go's `fnmatch`). Host apps such as [Waylode](https://github.com/bharathvbcr/GitPulse) use MANVI for policy, workbench, and agent hosting, and selected DevCouncil modules for code intelligence — they do not have to take the whole suite. That is what lets MANVI drop into another application as a single static binary. See [`docs/COMPONENTS_AND_HARNESS.md`](docs/COMPONENTS_AND_HARNESS.md).
+**MANVI wraps [DevCouncil](https://github.com/bharathvbcr/DevCouncil) components.** DevCouncil is the component and module layer — `devmap` (code graph), `dcstore` (tasks and leases), `dcverify` (diff, rigor, coverage) and `dcgrep` (search) — each a standalone binary with a JSON-on-stdio contract, independently installable and updatable. MANVI is the harness that wraps them into a working agent. It links DevCouncil's Go packages natively and pins them (`manvi/go.mod` requires `backend/go_orchestrator`; `scripts/module-pins.txt` records the commit): the adapters (`dc`, `dc/dcgrep`, `dc/devmap`, `dc/store`, `dc/testplan`, and `dc/redact` for pull request review egress), the `policy`, `gate` and `grants` packages, the pull request review checks (`devcouncil/prgate`, `devcouncil/verify`), and the shared utilities (`flags`, `fnmatch`, `proc`, `repomap`, `safefile`, `gussetfn`, `durablelog`). It reaches the Rust components as child processes exchanging JSON over stdio, except where gusset links in-process on macOS/Linux for the `manvi gusset-check` boundary self-test (policy pattern matching runs in Go's `fnmatch`). Host apps such as [Waylode](https://github.com/bharathvbcr/GitPulse) use MANVI for policy, workbench, and agent hosting, and selected DevCouncil modules for code intelligence — they do not have to take the whole suite. That is what lets MANVI drop into another application as a single static binary. See [`docs/COMPONENTS_AND_HARNESS.md`](docs/COMPONENTS_AND_HARNESS.md).
 
 **Ownership after DevCouncil Phase 7 (2026-09-10):** Python campaign / live-watch / dashboard / GEPA / FAISS semantic / LLM routing were **retired** in DevCouncil, not reimplemented there. Manvi keeps LLM providers, agent profiles, TUI/`watch`, and multi-agent runs. DevCouncil Go continues to expose lease/verify/diff MCP; Manvi imports `backend/go_orchestrator` unchanged. Recorded decisions: `DevCouncil/docs/PHASE7_LONG_TAIL.md`.
 
@@ -39,9 +39,23 @@ MANVI was created as a new lightweight coding harness designed for local models,
 - **Reproducible External Benchmarking**: Integrates with **Terminal-Bench** (`terminal-bench==0.2.18`) via `bench/external/manvi_tb_agent.py` and the stdlib-only importer `bench/import_external.py`, enabling paired bootstrap comparisons against external harnesses (Claude Code, Aider, OpenHands, SWE-agent) via `bench/compare.py --reference-config manvi` with automatic split and endpoint drift checks (see [`docs/COMPARISON.md`](docs/COMPARISON.md#8-reproducible-external-benchmark-suite-integration-terminal-bench)).
 
 <!-- BEGIN GENERATED: readme-benchmark-status -->
-> **Benchmark status: unverified (no committed head-to-head MANVI runs yet).**
->
-> No committed head-to-head MANVI benchmark manifests currently exist under `bench/published/`. Startup latency, loopback endpoint discovery latency, local-model warm-vs-cold prefill latency, tool-dispatch latency, and head-to-head comparisons against other coding-agent harnesses (such as SWE-agent, OpenHands, Aider, Claude Code, Pi, Oh My Pi, or Kon) are **unmeasured / unverified** in this repository. Note that [`bench/`](bench/README.md) is a stdlib-only Python Meta-Harness ablation rig ("deliberately *not* MANVI") rather than a head-to-head benchmark of MANVI. To publish measured figures here, commit a validated v1 manifest matching [`bench/summary.schema.json`](bench/summary.schema.json) under `bench/published/<run_id>/summary.json` and run `npm run gen:benchmark-docs`.
+**Committed MANVI benchmark runs (separate sessions — do not compare cells across sessions or different corpus sets):**
+
+#### Session `20261219-local-qwen25-05b-manvi-vs-manvi-cli` (2026-12-19, median-of-2 interleaved)
+
+- **Title:** Local interleaved head-to-head (qwen2.5-0.5b-instruct, llama.cpp b13468): manvi vs manvi-cli
+- **Provider:** `local`
+- **Corpora:** binsearch, classfix
+- **Raw data:** [report.md](bench/published/20261219-local-qwen25-05b-manvi-vs-manvi-cli/report.md) · [summary.json](bench/published/20261219-local-qwen25-05b-manvi-vs-manvi-cli/summary.json)
+
+| Corpus | Stage | MANVI (in-process) (`in-process`) | MANVI CLI (`manvi`) |
+|---|---|---:|---:|
+| binsearch | episode_wall | 24.55 s (min 24.00, max 25.10) | 36.70 s (min 36.70, max 36.70) |
+| classfix | episode_wall | 22.40 s (min 20.90, max 23.90) | 37.75 s (min 36.30, max 39.20) |
+
+- Model: qwen2.5-0.5b-instruct (provider=local, schedule=rotate, repeat=2)
+- Pass rates: manvi=0/4 (0.0%), manvi-cli=0/4 (0.0%)
+- Local runtime: llama.cpp b13468
 <!-- END GENERATED: readme-benchmark-status -->
 
 ---
@@ -346,7 +360,7 @@ here could fetch anything. `manvi/fetch` is the capability behind that instructi
 built on the standard library alone.
 
 <!-- BEGIN GENERATED: readme-go-dependencies -->
-`manvi/go.mod` declares **8 direct dependencies** (`go 1.27.5`), and `verify.sh` holds both the `CGO_ENABLED=0` and `cgo` build graphs to its explicit allowlist on every run; nothing in `fetch` adds a dependency:
+`manvi/go.mod` declares **8 direct dependencies** (`go 1.27.0`), and `verify.sh` holds both the `CGO_ENABLED=0` and `cgo` build graphs to its explicit allowlist on every run; nothing in `fetch` adds a dependency:
 
 | Direct module (`manvi/go.mod`) | Build graph (`verify.sh`) | Purpose |
 |---|---|---|
@@ -447,7 +461,9 @@ manvi account --help   # multi-account Anthropic Keychain selector (`which`, `li
 
 MANVI works standalone, and degrades visibly when an external component is missing; installing the **Analysis suite** (`devmap`, `dcstore`, `dcverify`, `dcgrep`) enables code-graph navigation, crash-resilient task leases, diff rigor gates, and ignore-aware search.
 
-> **Wire contract requirement:** MANVI requires **DevCouncil v2** analysis binaries (`devmap` host contract v2 and `dcverify` schema v2) built from the DevCouncil commit pinned in `scripts/module-pins.txt` (or a newer compatible v2 commit). Older v1 binaries are rejected fail-closed by `manvi doctor`, rigor checks, and code-graph queries.
+<!-- BEGIN GENERATED: manvi-wire-contract -->
+> **Wire contract requirement:** MANVI requires **DevCouncil** analysis binaries (`devmap` host contract v3, `MIN_READER_SCHEMA_VERSION` 30, `dc-store` schema 11, workbench schema 19, and `dcverify` schema v2) built from the DevCouncil commit pinned in `scripts/module-pins.txt` (or a newer compatible release). Older binaries are rejected fail-closed by `manvi doctor`, rigor checks, and code-graph queries.
+<!-- END GENERATED: manvi-wire-contract -->
 
 ```bash
 # If DevCouncil is cloned beside Manvi (at scripts/module-pins.txt or newer v2 commit):

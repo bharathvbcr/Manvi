@@ -13,6 +13,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/internal/harnessrun"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/session"
+	"github.com/bharathvbcr/Manvi/manvi/session/sessiontest"
 )
 
 func TestParseRunArgsPositional(t *testing.T) {
@@ -217,7 +218,7 @@ func TestSessionsDirFollowsTheStateDir(t *testing.T) {
 
 func TestOpenSessionStartsFreshAndResumesWhatItSaved(t *testing.T) {
 	t.Setenv("MANVI_STATE_DIR", t.TempDir())
-	store := session.NewStore(sessionsDir())
+	store := sessiontest.NewStore(t, sessionsDir())
 	var notes bytes.Buffer
 
 	id, log, err := openSession(&notes, store, runOptions{})
@@ -248,7 +249,7 @@ func TestOpenSessionStartsFreshAndResumesWhatItSaved(t *testing.T) {
 	}
 
 	// A second process: a new store over the same directory.
-	resumedID, resumed, err := openSession(&notes, session.NewStore(sessionsDir()), runOptions{continueLast: true})
+	resumedID, resumed, err := openSession(&notes, sessiontest.NewStore(t, sessionsDir()), runOptions{continueLast: true})
 	if err != nil {
 		t.Fatalf("openSession --continue: %v", err)
 	}
@@ -264,7 +265,7 @@ func TestOpenSessionStartsFreshAndResumesWhatItSaved(t *testing.T) {
 	}
 
 	// And by prefix, which is the way a human names one.
-	byPrefix, _, err := openSession(&notes, session.NewStore(sessionsDir()), runOptions{resume: id[:4]})
+	byPrefix, _, err := openSession(&notes, sessiontest.NewStore(t, sessionsDir()), runOptions{resume: id[:4]})
 	if err != nil {
 		t.Fatalf("openSession --resume prefix: %v", err)
 	}
@@ -276,7 +277,7 @@ func TestOpenSessionStartsFreshAndResumesWhatItSaved(t *testing.T) {
 func TestContinueWithNoPriorSessionIsAnError(t *testing.T) {
 	t.Setenv("MANVI_STATE_DIR", t.TempDir())
 	var notes bytes.Buffer
-	_, log, err := openSession(&notes, session.NewStore(sessionsDir()), runOptions{continueLast: true})
+	_, log, err := openSession(&notes, sessiontest.NewStore(t, sessionsDir()), runOptions{continueLast: true})
 	if err == nil {
 		t.Fatal("--continue with nothing to continue must fail, not start a fresh run that looks resumed")
 	}
@@ -290,7 +291,7 @@ func TestContinueWithNoPriorSessionIsAnError(t *testing.T) {
 
 func TestResumeUnknownAndAmbiguousReferences(t *testing.T) {
 	t.Setenv("MANVI_STATE_DIR", t.TempDir())
-	store := session.NewStore(sessionsDir())
+	store := sessiontest.NewStore(t, sessionsDir())
 	var notes bytes.Buffer
 
 	first := seedSession(t, store, "aaaa000000000000", "first")
@@ -305,7 +306,7 @@ func TestResumeUnknownAndAmbiguousReferences(t *testing.T) {
 
 	// A prefix both sessions share must be refused with both names rather than
 	// resolved to whichever the directory yielded first.
-	_, log, err := openSession(&notes, session.NewStore(sessionsDir()), runOptions{resume: "aaa"})
+	_, log, err := openSession(&notes, sessiontest.NewStore(t, sessionsDir()), runOptions{resume: "aaa"})
 	if err == nil {
 		t.Fatal("an ambiguous prefix must not resolve to an arbitrary session")
 	}
@@ -319,7 +320,7 @@ func TestResumeUnknownAndAmbiguousReferences(t *testing.T) {
 	}
 
 	// The unambiguous prefix of the same pair still resolves.
-	got, _, err := openSession(&notes, session.NewStore(sessionsDir()), runOptions{resume: "aaab"})
+	got, _, err := openSession(&notes, sessiontest.NewStore(t, sessionsDir()), runOptions{resume: "aaab"})
 	if err != nil {
 		t.Fatalf("openSession --resume aaab: %v", err)
 	}
@@ -330,7 +331,7 @@ func TestResumeUnknownAndAmbiguousReferences(t *testing.T) {
 
 func TestResumeRefusesACorruptSession(t *testing.T) {
 	t.Setenv("MANVI_STATE_DIR", t.TempDir())
-	store := session.NewStore(sessionsDir())
+	store := sessiontest.NewStore(t, sessionsDir())
 	var notes bytes.Buffer
 
 	id := seedSession(t, store, "abcdef0123456789", "first")
@@ -345,7 +346,7 @@ func TestResumeRefusesACorruptSession(t *testing.T) {
 		}
 	}
 
-	_, log, err := openSession(&notes, session.NewStore(sessionsDir()), runOptions{resume: id})
+	_, log, err := openSession(&notes, sessiontest.NewStore(t, sessionsDir()), runOptions{resume: id})
 	if err == nil {
 		t.Fatal("a corrupt session must be refused, not resumed as an empty one")
 	}
@@ -357,14 +358,14 @@ func TestResumeRefusesACorruptSession(t *testing.T) {
 	}
 
 	// And --continue must not silently fall through to it either.
-	if _, _, err := openSession(&notes, session.NewStore(sessionsDir()), runOptions{continueLast: true}); err == nil {
+	if _, _, err := openSession(&notes, sessiontest.NewStore(t, sessionsDir()), runOptions{continueLast: true}); err == nil {
 		t.Fatal("--continue onto a corrupt session must fail")
 	}
 }
 
 func TestSaveSessionReportsWhatTheBoundCost(t *testing.T) {
 	t.Setenv("MANVI_STATE_DIR", t.TempDir())
-	store := session.NewStore(sessionsDir())
+	store := sessiontest.NewStore(t, sessionsDir())
 	var notes bytes.Buffer
 
 	id, log, err := openSession(&notes, store, runOptions{})

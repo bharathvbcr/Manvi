@@ -152,11 +152,33 @@ func runContext(timeout time.Duration) (context.Context, context.CancelFunc) {
 	}
 }
 
+func runHeadlessWithEnv(env *dispatchEnv, args []string) error {
+	opts, err := parseRunArgs(nil, args, os.Stdin)
+	if err != nil {
+		return err
+	}
+	reg, err := env.LoadRegistry()
+	if err != nil {
+		return err
+	}
+	if err := env.PrepareRepo(); err != nil {
+		return err
+	}
+	if opts.maxSteps == 0 {
+		opts.maxSteps = maxSteps(reg)
+	}
+	return runHeadlessOpts(env.out, env.notes, reg, opts)
+}
+
 func runHeadless(out, notes io.Writer, reg *flags.Registry, args []string) (err error) {
 	opts, err := parseRunArgs(reg, args, os.Stdin)
 	if err != nil {
 		return err
 	}
+	return runHeadlessOpts(out, notes, reg, opts)
+}
+
+func runHeadlessOpts(out, notes io.Writer, reg *flags.Registry, opts runOptions) (err error) {
 
 	// Before anything is built or spawned: the descriptor must already be
 	// close-on-exec when the first child starts. See claimApproveFD.
@@ -168,6 +190,12 @@ func runHeadless(out, notes io.Writer, reg *flags.Registry, args []string) (err 
 	// and a corrupt session is reported while the operator can still choose a
 	// different one — rather than after a provider handshake and a lease.
 	store := session.NewStore(sessionsDir())
+	// Closed after the deferred save below, which runs first.
+	defer func() {
+		if cerr := store.Close(); cerr != nil {
+			_, _ = fmt.Fprintf(notes, "manvi: closing the session store: %v\n", cerr)
+		}
+	}()
 	sessionID, log, err := openSession(notes, store, opts)
 	if err != nil {
 		return err
@@ -392,7 +420,20 @@ func runHeadless(out, notes io.Writer, reg *flags.Registry, args []string) (err 
 		Role:    llm.RoleUser,
 		Content: userContent(opts.prompt, opts.images),
 	})
+	turnEvents := log.Events()
+	if appendedFrom < len(turnEvents) {
+		turnEvents = turnEvents[appendedFrom:]
+	} else {
+		turnEvents = nil
+	}
 	if err != nil {
+		// loop.Run returns the populated partial Outcome alongside the error
+		// via endedByError. Emit usage (including sub-agent spend) and
+		// run.summary before returning so headless consumers record partial
+		// steps, tokens, cost, and decoding telemetry while still receiving
+		// the non-zero exit status and error message on stderr.
+		usageEv := emitTurnUsage(sink, notes, turnUsage(provider, model, outcome), meter)
+		sink.Emit(runSummaryEvent(outcome, turnEvents, usageEv, providerName+"/"+model))
 		return fmt.Errorf("the turn failed: %s", scrubber.Clean(err.Error()))
 	}
 
@@ -409,12 +450,7 @@ func runHeadless(out, notes io.Writer, reg *flags.Registry, args []string) (err 
 	// alone was reporting a fraction as a whole: on a fan-out the children are
 	// where the work happens, so the figure a benchmark records was the small
 	// part of the bill.
-	usageEv := usageEvent(turnUsage(provider, model, outcome), meter.ByModel())
-	sink.Emit(usageEv)
-	if delegated := meter.Total(); delegated.Any() {
-		_, _ = fmt.Fprintf(notes, "manvi: of that, %d in / %d out was spent by sub-agents\n",
-			delegated.InputTokens, delegated.OutputTokens)
-	}
+	usageEv := emitTurnUsage(sink, notes, turnUsage(provider, model, outcome), meter)
 	// One owner decides what a finished turn has to say; this face renders it.
 	// The exit-status-bearing ones are mirrored to notes as well, because a
 	// caller reading stderr for the reason behind a non-zero status should find
@@ -428,13 +464,7 @@ func runHeadless(out, notes io.Writer, reg *flags.Registry, args []string) (err 
 			_, _ = fmt.Fprintf(notes, "manvi: %s\n", n.Text)
 		}
 	}
-	turnEvents := log.Events()
-	if appendedFrom < len(turnEvents) {
-		turnEvents = turnEvents[appendedFrom:]
-	} else {
-		turnEvents = nil
-	}
-	sink.Emit(runSummaryEvent(outcome, countTurnToolErrors(turnEvents), usageEv, providerName+"/"+model))
+	sink.Emit(runSummaryEvent(outcome, turnEvents, usageEv, providerName+"/"+model))
 	return outputStatus(outcomeStatus(outcome), notes, scrubber.Clean, faceFailure(sink), answerErr)
 }
 
@@ -751,6 +781,81 @@ func textOf(msg llm.Message) string {
 	return b.String()
 }
 
+func parseRunFlagLoop(args []string, opts *runOptions) (imagePaths []string, positional []string, err error) {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		next := func() (string, error) {
+			if i+1 >= len(args) {
+				return "", fmt.Errorf("%s needs a value", arg)
+			}
+			i++
+			return args[i], nil
+		}
+		var flagErr error
+		switch {
+		case arg == "-h" || arg == "--help":
+			return nil, nil, errUsage
+		case arg == "--json":
+			opts.asJSON = true
+		case arg == "--quiet":
+			opts.quiet = true
+		case arg == "-p" || arg == "--prompt":
+			opts.prompt, flagErr = next()
+		case arg == "-c" || arg == "--continue":
+			opts.continueLast = true
+		case arg == "--resume":
+			opts.resume, flagErr = next()
+		case arg == "--task":
+			opts.task, flagErr = next()
+		case arg == "--max-steps":
+			var raw string
+			if raw, flagErr = next(); flagErr == nil {
+				n, convErr := strconv.Atoi(raw)
+				if convErr != nil || n <= 0 {
+					return nil, nil, fmt.Errorf("--max-steps must be a positive integer, got %q", raw)
+				}
+				opts.maxSteps = n
+			}
+		case arg == "--timeout":
+			var raw string
+			if raw, flagErr = next(); flagErr == nil {
+				d, convErr := time.ParseDuration(raw)
+				if convErr != nil || d <= 0 {
+					return nil, nil, fmt.Errorf("--timeout must be a positive duration like 10m, got %q", raw)
+				}
+				opts.timeout = d
+			}
+		case arg == "--approve-fd":
+			var raw string
+			if raw, flagErr = next(); flagErr == nil {
+				n, convErr := parseApproveFDValue(raw)
+				if convErr != nil {
+					return nil, nil, convErr
+				}
+				opts.approveFD = n
+				opts.approveFDSet = true
+			}
+		case arg == "--image":
+			var path string
+			if path, flagErr = next(); flagErr == nil {
+				imagePaths = append(imagePaths, path)
+			}
+		case arg == "--chat-only":
+			opts.chatOnly = true
+		case strings.HasPrefix(arg, "-"):
+			// Refused rather than ignored: a mistyped flag that is silently
+			// dropped runs the turn with settings the caller did not choose.
+			return nil, nil, fmt.Errorf("unknown option %q (see: manvi run --help)", arg)
+		default:
+			positional = append(positional, arg)
+		}
+		if flagErr != nil {
+			return nil, nil, flagErr
+		}
+	}
+	return imagePaths, positional, nil
+}
+
 // parseRunArgs reads the prompt and options.
 //
 // The prompt may arrive three ways because the three callers differ: a human
@@ -761,80 +866,11 @@ func textOf(msg llm.Message) string {
 // --max-steps overrides it for one invocation, so the resolved value has to be
 // in hand before the arguments are read.
 func parseRunArgs(reg *flags.Registry, args []string, stdin *os.File) (runOptions, error) {
-	opts := runOptions{maxSteps: maxSteps(reg), timeout: 30 * time.Minute}
+	opts := runOptions{timeout: 30 * time.Minute}
 
-	var positional []string
-	var imagePaths []string
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		next := func() (string, error) {
-			if i+1 >= len(args) {
-				return "", fmt.Errorf("%s needs a value", arg)
-			}
-			i++
-			return args[i], nil
-		}
-		var err error
-		switch {
-		case arg == "-h" || arg == "--help":
-			return runOptions{}, errUsage
-		case arg == "--json":
-			opts.asJSON = true
-		case arg == "--quiet":
-			opts.quiet = true
-		case arg == "-p" || arg == "--prompt":
-			opts.prompt, err = next()
-		case arg == "-c" || arg == "--continue":
-			opts.continueLast = true
-		case arg == "--resume":
-			opts.resume, err = next()
-		case arg == "--task":
-			opts.task, err = next()
-		case arg == "--max-steps":
-			var raw string
-			if raw, err = next(); err == nil {
-				n, convErr := strconv.Atoi(raw)
-				if convErr != nil || n <= 0 {
-					return runOptions{}, fmt.Errorf("--max-steps must be a positive integer, got %q", raw)
-				}
-				opts.maxSteps = n
-			}
-		case arg == "--timeout":
-			var raw string
-			if raw, err = next(); err == nil {
-				d, convErr := time.ParseDuration(raw)
-				if convErr != nil || d <= 0 {
-					return runOptions{}, fmt.Errorf("--timeout must be a positive duration like 10m, got %q", raw)
-				}
-				opts.timeout = d
-			}
-		case arg == "--approve-fd":
-			var raw string
-			if raw, err = next(); err == nil {
-				n, convErr := parseApproveFDValue(raw)
-				if convErr != nil {
-					return runOptions{}, convErr
-				}
-				opts.approveFD = n
-				opts.approveFDSet = true
-			}
-		case arg == "--image":
-			var path string
-			if path, err = next(); err == nil {
-				imagePaths = append(imagePaths, path)
-			}
-		case arg == "--chat-only":
-			opts.chatOnly = true
-		case strings.HasPrefix(arg, "-"):
-			// Refused rather than ignored: a mistyped flag that is silently
-			// dropped runs the turn with settings the caller did not choose.
-			return runOptions{}, fmt.Errorf("unknown option %q (see: manvi run --help)", arg)
-		default:
-			positional = append(positional, arg)
-		}
-		if err != nil {
-			return runOptions{}, err
-		}
+	imagePaths, positional, err := parseRunFlagLoop(args, &opts)
+	if err != nil {
+		return runOptions{}, err
 	}
 
 	if opts.prompt == "" && len(positional) > 0 {
@@ -878,6 +914,9 @@ func parseRunArgs(reg *flags.Registry, args []string, stdin *os.File) (runOption
 		return runOptions{}, err
 	}
 	opts.images = images
+	if opts.maxSteps == 0 && reg != nil {
+		opts.maxSteps = maxSteps(reg)
+	}
 	return opts, nil
 }
 

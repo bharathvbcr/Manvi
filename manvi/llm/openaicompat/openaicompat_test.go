@@ -1249,13 +1249,63 @@ func TestOpenAICompatToolModeTextFallbackMultiTurnEmitsNoNativeToolFields(t *tes
 	}
 }
 
-func TestOpenAICompatToolModeTextFallbackLowersStructuredToolBlocksWithoutMutatingInput(t *testing.T) {
+func TestOpenAICompatToolModeTextFallbackRejectsUnloweredToolBlocks(t *testing.T) {
 	adapter := New(Options{
 		Name:             "local",
 		BaseURL:          "http://127.0.0.1:11434/v1",
 		Validate:         func(llm.Request) error { return nil },
 		Header:           func() (http.Header, error) { return http.Header{}, nil },
 		TextToolFallback: true,
+		ResolveToolMode: func(context.Context, llm.Request) ToolMode {
+			return ToolModeTextFallback
+		},
+	})
+
+	t.Run("unlowered ToolCallBlock", func(t *testing.T) {
+		_, err := adapter.buildRequest(llm.Request{
+			Model: "chat-only",
+			Messages: []llm.Message{
+				{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
+					llm.ToolCallBlock{ID: "call_1", Name: "read_file", Arguments: json.RawMessage(`{"path":"main.go"}`)},
+				}},
+			},
+			Tools: []llm.ToolSchema{{Name: "read_file"}},
+		})
+		if err == nil {
+			t.Fatal("buildRequest silently accepted unlowered ToolCallBlock in ToolModeTextFallback")
+		}
+		if !strings.Contains(err.Error(), "PrepareHistoryFor") {
+			t.Fatalf("error = %q, want guidance mentioning PrepareHistoryFor", err)
+		}
+	})
+
+	t.Run("unlowered ToolResultBlock", func(t *testing.T) {
+		_, err := adapter.buildRequest(llm.Request{
+			Model: "chat-only",
+			Messages: []llm.Message{
+				{Role: llm.RoleUser, Content: []llm.ContentBlock{
+					llm.ToolResultBlock{ToolCallID: "call_1", Content: []llm.ContentBlock{llm.TextBlock{Text: "ok"}}},
+				}},
+			},
+			Tools: []llm.ToolSchema{{Name: "read_file"}},
+		})
+		if err == nil {
+			t.Fatal("buildRequest silently accepted unlowered ToolResultBlock in ToolModeTextFallback")
+		}
+		if !strings.Contains(err.Error(), "PrepareHistoryFor") {
+			t.Fatalf("error = %q, want guidance mentioning PrepareHistoryFor", err)
+		}
+	})
+}
+
+func TestOpenAICompatToolModeTextFallbackLowersStructuredToolBlocksWithoutMutatingInput(t *testing.T) {
+	adapter := New(Options{
+		Name:                 "local",
+		BaseURL:              "http://127.0.0.1:11434/v1",
+		Validate:             func(llm.Request) error { return nil },
+		Header:               func() (http.Header, error) { return http.Header{}, nil },
+		TextToolFallback:     true,
+		SendConstrainedTools: true,
 		ResolveToolMode: func(context.Context, llm.Request) ToolMode {
 			return ToolModeTextFallback
 		},
@@ -1289,6 +1339,7 @@ func TestOpenAICompatToolModeTextFallbackLowersStructuredToolBlocksWithoutMutati
 			System:   "You are helpful.",
 			Messages: messages,
 			Tools:    []llm.ToolSchema{{Name: "read_file", InputSchema: json.RawMessage(`{"type":"object"}`)}},
+			Grammar:  `root ::= "ok"`,
 		})
 		if err != nil {
 			t.Fatalf("buildRequest failed: %v", err)
@@ -1339,7 +1390,8 @@ func TestOpenAICompatToolModeTextFallbackLowersStructuredToolBlocksWithoutMutati
 					},
 				}},
 			},
-			Tools: []llm.ToolSchema{{Name: "read_file"}},
+			Tools:   []llm.ToolSchema{{Name: "read_file"}},
+			Grammar: `root ::= "ok"`,
 		})
 		if err == nil {
 			t.Fatal("buildRequest unexpectedly accepted non-text ToolResultBlock content")

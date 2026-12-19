@@ -90,6 +90,51 @@ def _sh_wrapper(src):
     return "__mh_main() {\n" + src + "\n}\n__mh_main \"$@\" </dev/null\n"
 
 
+_HOST_GOMODCACHE = None
+
+
+def _host_gomodcache():
+    global _HOST_GOMODCACHE
+    if _HOST_GOMODCACHE is not None:
+        return _HOST_GOMODCACHE
+    val = os.environ.get("GOMODCACHE", "").strip()
+    if not val:
+        try:
+            out = subprocess.check_output(
+                ["go", "env", "GOMODCACHE"], stderr=subprocess.DEVNULL, text=True, timeout=5
+            ).strip()
+            if out and os.path.isdir(out):
+                val = out
+        except Exception:
+            val = ""
+    if not val:
+        cand = os.path.expanduser("~/go/pkg/mod")
+        if os.path.isdir(cand):
+            val = cand
+    _HOST_GOMODCACHE = val
+    return _HOST_GOMODCACHE
+
+
+def _verify_gocache_dir():
+    d = os.environ.get("MH_VERIFY_GOCACHE", "").strip()
+    if d and os.path.isdir(d):
+        return os.path.realpath(d)
+    return ""
+
+
+def _apply_go_cache_env(env, vdir):
+    shared_gocache = _verify_gocache_dir()
+    if shared_gocache:
+        env["GOCACHE"] = shared_gocache
+    else:
+        env.setdefault("GOCACHE", os.path.join(vdir, "gocache"))
+    env.setdefault("GOPATH", os.path.join(vdir, "gopath"))
+    if "GOMODCACHE" not in env:
+        mc = _host_gomodcache()
+        if mc:
+            env["GOMODCACHE"] = mc
+
+
 def _sha_bytes(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -444,10 +489,13 @@ class Task:
         for idx, cmd_str in enumerate(self.regression_commands):
             vdir = scope.private_dir(f"regression-{idx}")
             argv = ["/bin/sh", "-c", cmd_str]
+            allow_write = [sandbox, scope.root]
+            if shared_gc := _verify_gocache_dir():
+                allow_write.append(shared_gc)
             try:
                 argv, reg_backend = contained_argv(
                     argv,
-                    allow_write=[sandbox, scope.root],
+                    allow_write=allow_write,
                     protected_roots=self.guard_roots,
                 )
             except ContainmentUnavailable as e:
@@ -463,8 +511,7 @@ class Task:
                 outputs.append(f"cmd={cmd_str!r} VERIFY ERROR: {e}")
                 continue
             env = scope.env(vdir)
-            env.setdefault("GOCACHE", os.path.join(vdir, "gocache"))
-            env.setdefault("GOPATH", os.path.join(vdir, "gopath"))
+            _apply_go_cache_env(env, scope.root)
             try:
                 reg_rc, out, err = run_bounded(
                     argv, cwd=sandbox, env=env, timeout=self.timeout
@@ -535,6 +582,163 @@ class Task:
         return sorted(found), {"scanned": scanned, "unscanned": unscanned}
 
 
+class ManifestTask(Task):
+    """A pinned public-repo task loaded from a standalone JSON TaskManifest."""
+
+    def __init__(self, manifest_path, meta):
+        self.manifest_path = os.path.realpath(manifest_path)
+        self.dir = os.path.dirname(self.manifest_path)
+        self.meta = dict(meta)
+        self.name = self.meta["name"]
+        self.kind = self.meta.get("kind") or "shell"
+        self.timeout = int(self.meta.get("timeout") or 120)
+        self.blurb = self.meta.get("blurb", "")
+        self.protect = list(self.meta.get("protect") or [])
+        self.allow_new = tuple(self.meta.get("allow_new") or ())
+        self.language = self.meta.get("language", "")
+        self.repo = self.meta.get("repo")
+        self.verify_command = list(self.meta.get("verify_command") or [])
+        self.regression_commands = list(self.meta.get("regression_commands") or [])
+        self.instruction = (self.meta.get("prompt") or "").strip()
+        self.setup_dir = ""
+        hidden_rel = (self.meta.get("hidden") or "").strip()
+        self.hidden = os.path.join(self.dir, hidden_rel) if hidden_rel else ""
+        self._baseline = {}
+        self._hidden_sha = ""
+        if self.hidden and os.path.isfile(self.hidden):
+            with open(self.hidden, "rb") as f:
+                self._hidden_sha = _sha_bytes(f.read())
+        self._manifests = {}
+        self.last_record = None
+
+    @property
+    def guard_roots(self):
+        """Directories no sandboxed process may read or write."""
+        return ((BENCH_ROOT, self.manifest_path)
+                + git_guard_roots(BENCH_ROOT)
+                + env_file_guards(BENCH_ROOT))
+
+    def verify(self, sandbox):
+        """Run verify_command and regression_commands under OS containment."""
+        self.last_record = None
+        if not self.verify_command:
+            return False, f"VERIFY ERROR: manifest task {self.name!r} has no verify_command"
+        work_dir = sandbox
+        if isinstance(self.repo, dict) and (self.repo.get("subdir") or "").strip():
+            work_dir = os.path.join(sandbox, os.path.normpath(self.repo["subdir"]))
+        scope = ChildScope(prefix="mh-verify-")
+        try:
+            return self._verify_manifest_in_scope(sandbox, work_dir, scope)
+        except Exception as e:
+            return False, f"VERIFY ERROR: {type(e).__name__}: {e}"
+        finally:
+            scope.close()
+
+    def _apply_hidden_patch(self, work_dir):
+        """Restore protected test files to HEAD and apply the hidden-test patch."""
+        if not self.hidden:
+            return None
+        if not os.path.isfile(self.hidden):
+            return f"VERIFY ERROR: hidden test patch not found: {self.hidden}"
+        with open(self.hidden, "rb") as f:
+            patch_bytes = f.read()
+        if self._hidden_sha and _sha_bytes(patch_bytes) != self._hidden_sha:
+            return "VERIFY ERROR: hidden test patch changed on disk"
+        git_base = ["git", "--no-pager", "-c", f"core.hooksPath={os.devnull}", "-c", "core.fsmonitor=false"]
+        if self.protect and os.path.isdir(os.path.join(work_dir, ".git")):
+            subprocess.run(
+                git_base + ["checkout", "--", *self.protect],
+                cwd=work_dir,
+                capture_output=True,
+                timeout=30,
+                check=False,
+            )
+        proc = subprocess.run(
+            git_base + ["apply", "--whitespace=nowarn", "-"],
+            cwd=work_dir,
+            input=patch_bytes,
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+        if proc.returncode != 0:
+            err = proc.stderr.decode("utf-8", "replace").strip()
+            return f"VERIFY ERROR: failed to apply hidden test patch: {err}"
+        return None
+
+    def _verify_manifest_in_scope(self, sandbox, work_dir, scope):
+        if err_msg := self._apply_hidden_patch(work_dir):
+            return False, err_msg
+        vdir = scope.private_dir("verify")
+        allow_write = [sandbox, scope.root]
+        if shared_gc := _verify_gocache_dir():
+            allow_write.append(shared_gc)
+        try:
+            argv, backend = contained_argv(
+                list(self.verify_command),
+                allow_write=allow_write,
+                protected_roots=self.guard_roots,
+            )
+        except ContainmentUnavailable as e:
+            return False, f"VERIFY ERROR: {e}"
+        env = scope.env(vdir)
+        _apply_go_cache_env(env, scope.root)
+        try:
+            rc, out, err = run_bounded(
+                argv, cwd=work_dir, env=env, timeout=self.timeout
+            )
+        except subprocess.TimeoutExpired:
+            return False, (
+                f"VERIFY FAILED: hidden checks timed out after {self.timeout}s"
+            )
+        body = (out + err).strip()
+        hidden_passed = (rc == 0)
+        self.last_record = {
+            "command": list(self.verify_command),
+            "backend": backend,
+            "rc": rc,
+        }
+        regression_passed = True
+        if self.regression_commands:
+            reg_ok, reg_results, reg_out = self._run_regression_commands(work_dir, scope)
+            regression_passed = reg_ok
+            self.last_record["regression"] = reg_results
+            if reg_out:
+                body = (body + "\n[regression suite]\n" + reg_out).strip()
+        self.last_record["hidden_passed"] = hidden_passed
+        self.last_record["regression_passed"] = regression_passed
+
+        note = ""
+        if backend == "off":
+            note += "\n[UNCONTAINED: this verification ran without OS containment]"
+        overall_passed = hidden_passed and regression_passed
+        return overall_passed, f"exit={rc}\n{body}{note}"
+
+
+def load_manifest_tasks(manifest_path, names=None):
+    with open(manifest_path, "r", encoding="utf-8") as f:
+        raw = json.load(f)
+    entries = raw.get("tasks", []) if isinstance(raw, dict) else raw
+    want = set(names) if names else None
+    out = []
+    for meta in entries:
+        name = (meta.get("name") or "").strip()
+        if not name:
+            continue
+        if want and name not in want:
+            continue
+        out.append(ManifestTask(manifest_path, meta))
+    out.sort(key=lambda t: t.name)
+    if want:
+        found = {t.name for t in out}
+        missing = want - found
+        if missing:
+            raise SystemExit(
+                f"no such task(s) in manifest {manifest_path}: {', '.join(sorted(missing))}"
+            )
+    return out
+
+
 def load_tasks(names=None, tasks_dir=TASKS_DIR):
     out = []
     for entry in sorted(os.listdir(tasks_dir)):
@@ -568,19 +772,27 @@ def main(argv=None):
     )
     sub = parser.add_subparsers(dest="command", required=True)
     vp = sub.add_parser("verify", help="Verify a materialised episode sandbox.")
-    vp.add_argument("--task", required=True, help="Task name under tasks directory.")
+    vp.add_argument("--task", required=True, help="Task name under tasks directory or manifest.")
     vp.add_argument("--sandbox", required=True, help="Path to the episode sandbox directory.")
     vp.add_argument(
         "--tasks-dir",
         default=TASKS_DIR,
         help="Path to the benchmark tasks directory (default: bench/tasks).",
     )
+    vp.add_argument(
+        "--manifest",
+        default="",
+        help="Path to a standalone TaskManifest JSON file (overrides --tasks-dir).",
+    )
     args = parser.parse_args(argv)
     if args.command == "verify":
         if not os.path.isdir(args.sandbox):
             print(f"sandbox directory does not exist: {args.sandbox}", file=sys.stderr)
             return 2
-        tasks = load_tasks([args.task], tasks_dir=args.tasks_dir)
+        if args.manifest:
+            tasks = load_manifest_tasks(args.manifest, [args.task])
+        else:
+            tasks = load_tasks([args.task], tasks_dir=args.tasks_dir)
         task = tasks[0]
         passed, output = task.verify(args.sandbox)
         rec = task.last_record if isinstance(task.last_record, dict) else {}

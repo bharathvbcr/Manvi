@@ -115,6 +115,13 @@ type useBedrock struct {
 // maxLocalModelLen bounds a local model id; real ones are far shorter.
 const maxLocalModelLen = 256
 
+// runUseWithLoader is `manvi use` with lazy registry loading so `-h`/`--help`
+// and `help` succeed before configuration or environment validation runs.
+func runUseWithLoader(out io.Writer, loadReg func() (*flags.Registry, error), args []string, rebuild func() (*flags.Registry, error)) error {
+	_, err := applyUseWithLoader(out, loadReg, args, rebuild)
+	return err
+}
+
 // runUse is `manvi use`. reg is the registry main already loaded, rebuild loads
 // it again after a write so the status printed is what the next run will see.
 func runUse(out io.Writer, reg *flags.Registry, args []string, rebuild func() (*flags.Registry, error)) error {
@@ -126,6 +133,10 @@ func runUse(out io.Writer, reg *flags.Registry, args []string, rebuild func() (*
 // a help request. A host that keeps a registry alive (the face) needs them to
 // carry the choice into that registry; the CLI exits and has no use for them.
 func applyUse(out io.Writer, reg *flags.Registry, args []string, rebuild func() (*flags.Registry, error)) ([]configPair, error) {
+	return applyUseWithLoader(out, func() (*flags.Registry, error) { return reg, nil }, args, rebuild)
+}
+
+func applyUseWithLoader(out io.Writer, loadReg func() (*flags.Registry, error), args []string, rebuild func() (*flags.Registry, error)) ([]configPair, error) {
 	if helpRequested(args) {
 		// Anywhere: the flag set stops at the mode, so 'use --model X cloud
 		// --help' was refused as an unexpected argument rather than answered.
@@ -175,6 +186,11 @@ func applyUse(out io.Writer, reg *flags.Registry, args []string, rebuild func() 
 	}
 	if given["region"] && mode != modeBedrock {
 		return nil, fmt.Errorf("manvi use: --region goes with 'manvi use bedrock'\n\n%s", useUsage)
+	}
+
+	reg, err := loadReg()
+	if err != nil {
+		return nil, err
 	}
 
 	var written []configPair

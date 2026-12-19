@@ -212,6 +212,125 @@ def main():
               and "/home/" not in baseline_raw
               and "/tmp/" not in baseline_raw,
               manifest)
+
+        # 8. CLI compare.py --fail-on-regression gates ergonomics regressions (both
+        #    against committed ergonomics baseline and via paired comparison block).
+        res_dir = os.path.join(tmp, "results")
+        cell_dir = os.path.join(res_dir, "replay-ci-model__manvi__ergtest")
+        os.makedirs(cell_dir, exist_ok=True)
+        rows = []
+        for rep in (0, 1):
+            for tid in ("binsearch", "classfix"):
+                rows.append({
+                    "task": tid, "rep": rep, "passed": True, "steps": 2,
+                    "wall_s": 1.0, "prompt_tokens": 100, "output_tokens": 50,
+                    "tool_calls": 2, "tool_errors": 0, "stop_reason": "end_turn",
+                    "errors": [],
+                })
+        with open(os.path.join(cell_dir, "summary.json"), "w", encoding="utf-8") as f:
+            json.dump({
+                "model": "replay-ci-model", "config": {"name": "manvi"},
+                "n": len(rows), "passed": len(rows), "pass_rate": 100.0,
+                "wall_s": 4.0, "prompt_tokens": 400, "output_tokens": 200,
+                "tool_calls": 8, "tool_errors": 0,
+                "protocol": {"runner": "manvibench", "env_api_provider": "replay"},
+                "rows": rows,
+            }, f)
+        env = dict(os.environ, MH_RESULTS=res_dir)
+        cmp_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "compare.py")
+        pass_base_json = os.path.join(tmp, "pass-base.json")
+        r_mkbase = subprocess.run(
+            [sys.executable, cmp_script, "--tag", "ergtest", "--no-coverage-audit",
+             "--json-out", pass_base_json],
+            env=env, capture_output=True, text=True,
+        )
+        check("ergonomics CLI test baseline builds cleanly",
+              r_mkbase.returncode == 0, r_mkbase.stderr)
+
+        # 8a. Regressed ergonomics JSON against committed manvibench-replay-baseline.json exits 1.
+        erg_reg = json.loads(baseline_raw)
+        erg_reg["summary"]["wrong_tool_rate"] = {
+            "n": 12, "mean": 0.25, "median": 0.25, "ci95": [0.15, 0.35], "ci_level": 0.95,
+        }
+        erg_reg_path = os.path.join(tmp, "erg-regressed.json")
+        with open(erg_reg_path, "w", encoding="utf-8") as f:
+            json.dump(erg_reg, f)
+        erg_reg_out = os.path.join(tmp, "erg-reg-report.json")
+        r_erg_reg = subprocess.run(
+            [sys.executable, cmp_script, "--tag", "ergtest",
+             "--baseline", pass_base_json,
+             "--ergonomics-json", erg_reg_path,
+             "--ergonomics-baseline", baseline_path,
+             "--fail-on-regression", "--no-coverage-audit",
+             "--json-out", erg_reg_out],
+            env=env, capture_output=True, text=True,
+        )
+        check("CLI compare.py exits 1 when ergonomics regresses against committed baseline",
+              r_erg_reg.returncode == 1
+              and "ERGONOMICS GATE" in r_erg_reg.stdout,
+              f"rc={r_erg_reg.returncode} out={r_erg_reg.stdout[-300:]} err={r_erg_reg.stderr[-300:]}")
+        if os.path.isfile(erg_reg_out):
+            erg_reg_gate = (json.load(open(erg_reg_out, encoding="utf-8")).get("regression_gate") or {})
+            check("regressed ergonomics records ergonomics_regression in regression_gate",
+                  erg_reg_gate.get("passed") is False
+                  and "ergonomics_regression" in (erg_reg_gate.get("failure_reasons") or [])
+                  and "wrong_tool_rate" in ((erg_reg_gate.get("ergonomics") or {}).get("regressed_metrics") or []),
+                  erg_reg_gate)
+        else:
+            check("regressed ergonomics writes json-out report", False, "missing json-out")
+
+        # 8b. Unregressed ergonomics JSON (identical to committed baseline) exits 0.
+        r_erg_ok = subprocess.run(
+            [sys.executable, cmp_script, "--tag", "ergtest",
+             "--baseline", pass_base_json,
+             "--ergonomics-json", baseline_path,
+             "--ergonomics-baseline", baseline_path,
+             "--fail-on-regression", "--no-coverage-audit"],
+            env=env, capture_output=True, text=True,
+        )
+        check("CLI compare.py exits 0 when ergonomics matches committed baseline",
+              r_erg_ok.returncode == 0,
+              f"rc={r_erg_ok.returncode} out={r_erg_ok.stdout[-300:]} err={r_erg_ok.stderr[-300:]}")
+
+        # 8c. Paired ergonomics comparison with confirmed regression (ci95 > 0) exits 1.
+        erg_paired_reg = dict(sample_erg)
+        erg_paired_reg["comparison"] = {
+            "baseline_label": "baseline",
+            "candidate_label": "candidate",
+            "paired": True,
+            "n_pairs": 4,
+            "calls_to_first_useful_answer": {"n": 4, "mean": 1.5, "median": 1.5, "ci95": [0.8, 2.2], "ci_level": 0.95, "crosses_zero": False, "excludes_zero": True, "direction": "increase"},
+            "wrong_tool_rate": {"n": 4, "mean": 0.0, "median": 0.0, "ci95": [0.0, 0.0], "ci_level": 0.95, "crosses_zero": True, "excludes_zero": False, "direction": "inconclusive"},
+            "grep_fallback_rate": {"n": 4, "mean": 0.0, "median": 0.0, "ci95": [0.0, 0.0], "ci_level": 0.95, "crosses_zero": True, "excludes_zero": False, "direction": "inconclusive"},
+            "tool_output_tokens": {"n": 4, "mean": 0.0, "median": 0.0, "ci95": [0.0, 0.0], "ci_level": 0.95, "crosses_zero": True, "excludes_zero": False, "direction": "inconclusive"},
+        }
+        erg_paired_reg_path = os.path.join(tmp, "erg-paired-reg.json")
+        with open(erg_paired_reg_path, "w", encoding="utf-8") as f:
+            json.dump(erg_paired_reg, f)
+        r_paired_reg = subprocess.run(
+            [sys.executable, cmp_script, "--tag", "ergtest",
+             "--baseline", pass_base_json,
+             "--ergonomics-json", erg_paired_reg_path,
+             "--fail-on-regression", "--no-coverage-audit"],
+            env=env, capture_output=True, text=True,
+        )
+        check("CLI compare.py exits 1 on paired ergonomics comparison regression",
+              r_paired_reg.returncode == 1
+              and "ergonomics_regression" in r_paired_reg.stderr,
+              f"rc={r_paired_reg.returncode} out={r_paired_reg.stdout[-300:]} err={r_paired_reg.stderr[-300:]}")
+
+        # 8d. Ergonomics JSON without comparison block and without --ergonomics-baseline fails closed.
+        r_erg_nobase = subprocess.run(
+            [sys.executable, cmp_script, "--tag", "ergtest",
+             "--baseline", pass_base_json,
+             "--ergonomics-json", erg_reg_path,
+             "--fail-on-regression", "--no-coverage-audit"],
+            env=env, capture_output=True, text=True,
+        )
+        check("CLI compare.py exits 1 with missing_ergonomics_baseline when no baseline or comparison is supplied",
+              r_erg_nobase.returncode == 1
+              and "missing_ergonomics_baseline" in r_erg_nobase.stderr,
+              f"rc={r_erg_nobase.returncode} err={r_erg_nobase.stderr[-300:]}")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
