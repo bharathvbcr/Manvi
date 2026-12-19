@@ -931,6 +931,186 @@ func Run(ctx context.Context, client *devmap.Client, q Query) (devmap.AdvancedRe
 	}, nil
 }
 
+// DeadForPathsArgs validates repository-relative path prefixes and constructs
+// the `devmap dead --root <root> --json [--budget N] --path <p>...` argument
+// vector. At least one non-empty path is required.
+func DeadForPathsArgs(root string, paths []string, budget int) ([]string, error) {
+	if budget < 0 || budget > DefaultMaxBudget {
+		return nil, fmt.Errorf("budget must be between 0 and %d", DefaultMaxBudget)
+	}
+	if len(paths) > DefaultMaxTargets {
+		return nil, fmt.Errorf("at most %d paths may be given", DefaultMaxTargets)
+	}
+	var cleanPaths []string
+	for _, p := range paths {
+		tok, err := safeToken("path", p, false)
+		if err != nil {
+			return nil, err
+		}
+		if tok != "" {
+			cleanPaths = append(cleanPaths, tok)
+		}
+	}
+	if len(cleanPaths) == 0 {
+		return nil, errors.New("dead requires at least one path")
+	}
+	args := []string{"dead", "--root", root, "--json"}
+	if budget > 0 {
+		args = append(args, "--budget", strconv.Itoa(budget))
+	}
+	for _, p := range cleanPaths {
+		args = append(args, "--path", p)
+	}
+	return args, nil
+}
+
+type deadForPathsWire struct {
+	Items                  []devmap.DeadSymbol        `json:"items"`
+	Hidden                 int                        `json:"hidden"`
+	Truncated              bool                       `json:"truncated"`
+	Note                   string                     `json:"note"`
+	WalkIncomplete         string                     `json:"walk_incomplete"`
+	Resolution             json.RawMessage            `json:"resolution"`
+	DeadClusters           []devmap.DeadCluster       `json:"dead_clusters"`
+	DeadClustersTruncated  int                        `json:"dead_clusters_truncated"`
+	DeadClustersIncomplete *string                    `json:"dead_clusters_incomplete"`
+	Excluded               *devmap.ExcludedPopulation `json:"excluded"`
+}
+
+// DeadForPaths runs `devmap dead --path <file>...` scoped to the given
+// repository-relative path prefixes, qualified atomically against the current
+// DevMap index snapshot.
+func DeadForPaths(ctx context.Context, client *devmap.Client, paths []string, budget int) (devmap.DeadResult, error) {
+	if client == nil {
+		return devmap.DeadResult{}, errors.New("devmap client is nil")
+	}
+	if budget == 0 && client.Budget > 0 {
+		budget = client.Budget
+	}
+	args, err := DeadForPathsArgs(client.Root, paths, budget)
+	if err != nil {
+		return devmap.DeadResult{}, err
+	}
+	status, err := qualifyStatus(devmap.WithCall(ctx), client, "dead")
+	if err != nil {
+		return devmap.DeadResult{}, err
+	}
+	timeout := client.Timeout
+	if timeout <= 0 {
+		if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+			timeout = DefaultTimeout
+		}
+	}
+	runCtx := ctx
+	var cancel context.CancelFunc
+	if timeout > 0 {
+		runCtx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+
+	stdout, stderr, runErr, timedOut := execDevmapCommand(runCtx, client, Query{}, args)
+	if timedOut {
+		return devmap.DeadResult{}, fmt.Errorf("devmap dead: %w", runCtx.Err())
+	}
+	if runErr != nil && !errors.Is(runErr, exec.ErrWaitDelay) {
+		detail := strings.TrimSpace(stderr.String())
+		if detail == "" {
+			detail = strings.TrimSpace(stdout.String())
+		}
+		if detail != "" {
+			return devmap.DeadResult{}, fmt.Errorf("devmap dead: %w: %s", runErr, detail)
+		}
+		return devmap.DeadResult{}, fmt.Errorf("devmap dead: %w", runErr)
+	}
+	if stdout.Overflow() {
+		return devmap.DeadResult{}, fmt.Errorf("devmap dead output exceeded %d bytes", DefaultMaxOutputBytes)
+	}
+	raw := bytes.TrimSpace(stdout.Bytes())
+	if len(raw) == 0 || !json.Valid(raw) {
+		return devmap.DeadResult{}, errors.New("devmap dead returned non-JSON output")
+	}
+
+	var wire deadForPathsWire
+	if err := json.Unmarshal(raw, &wire); err != nil {
+		return devmap.DeadResult{}, fmt.Errorf("decode devmap dead: %w", err)
+	}
+
+	after, err := qualifyStatus(ctx, client, "dead")
+	if err != nil {
+		return devmap.DeadResult{}, fmt.Errorf("qualify dead result with index status: %w", err)
+	}
+	if after.DBPath != status.DBPath || after.GenerationID != status.GenerationID {
+		return devmap.DeadResult{}, fmt.Errorf(
+			"devmap index changed during dead (before db=%q generation=%d; after db=%q generation=%d); the answer cannot be qualified atomically",
+			status.DBPath, status.GenerationID, after.DBPath, after.GenerationID)
+	}
+
+	res := devmap.DeadResult{
+		Result: devmap.Result[devmap.DeadSymbol]{
+			Items:  wire.Items,
+			Hidden: wire.Hidden,
+			Note:   wire.Note,
+		},
+		DeadClusters:          wire.DeadClusters,
+		DeadClustersTruncated: wire.DeadClustersTruncated,
+		Excluded:              wire.Excluded,
+		Index:                 status,
+	}
+	if wire.Truncated && wire.Hidden == 0 {
+		res.Degraded = append(res.Degraded, "dead symbol results were truncated by budget")
+	}
+	if wire.WalkIncomplete != "" {
+		res.Degraded = append(res.Degraded, "devmap says the answer is partial: "+wire.WalkIncomplete)
+	}
+	if wire.DeadClustersIncomplete != nil && *wire.DeadClustersIncomplete != "" {
+		res.DeadClustersIncomplete = *wire.DeadClustersIncomplete
+		res.Degraded = append(res.Degraded, "dead cluster scan incomplete: "+res.DeadClustersIncomplete)
+	}
+	if wire.DeadClustersTruncated > 0 {
+		res.Degraded = append(res.Degraded,
+			fmt.Sprintf("%d dead cluster(s) were omitted by the cluster cap", wire.DeadClustersTruncated))
+	}
+	if resReason := deadResolutionUnavailableReason(wire.Resolution); resReason != "" {
+		res.Degraded = append(res.Degraded, "dead resolution unavailable: "+resReason)
+	}
+	if !status.IsFresh {
+		res.Stale = true
+		res.Degraded = append(res.Degraded,
+			"the index is older than the working tree; these answers describe code as it was at the last build")
+	}
+	if status.PendingCount > 0 {
+		res.Degraded = append(res.Degraded,
+			fmt.Sprintf("%d file(s) are pending indexing", status.PendingCount))
+	}
+	return res, nil
+}
+
+func deadResolutionUnavailableReason(raw json.RawMessage) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" || trimmed == `"Available"` {
+		return ""
+	}
+	var unavailable struct {
+		Unavailable *struct {
+			Reason string `json:"reason"`
+		} `json:"Unavailable"`
+	}
+	if err := json.Unmarshal(raw, &unavailable); err == nil && unavailable.Unavailable != nil {
+		if r := strings.TrimSpace(unavailable.Unavailable.Reason); r != "" {
+			return r
+		}
+		return "Unavailable"
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		if strings.EqualFold(strings.TrimSpace(s), "available") || strings.TrimSpace(s) == "" {
+			return ""
+		}
+		return strings.TrimSpace(s)
+	}
+	return "Unavailable"
+}
+
 // LimitedBuffer captures up to limit bytes and discards any excess while
 // recording overflow. All methods are safe for concurrent use so a caller
 // reading after a timeout never races with an abandoned copy goroutine.
