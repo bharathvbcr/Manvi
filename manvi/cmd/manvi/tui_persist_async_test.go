@@ -12,6 +12,7 @@ import (
 
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/session"
+	"github.com/bharathvbcr/Manvi/manvi/session/sessiontest"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
 
@@ -47,6 +48,7 @@ func TestTUIPersistCoalescesRapidTurns(t *testing.T) {
 			return store.Save(storeID, log)
 		},
 	}
+	t.Cleanup(func() { _ = h.closeSessionStore() })
 
 	log := session.NewLog()
 	s := &tuiSession{id: "S1", storeID: "aa11bb22", log: log}
@@ -81,7 +83,7 @@ func TestTUIPersistCoalescesRapidTurns(t *testing.T) {
 		t.Fatalf("Store.Save called %d times, want at least 1", got)
 	}
 
-	loaded, _, err := session.NewStore(sessionsDir()).Load("aa11bb22")
+	loaded, _, err := sessiontest.NewStore(t, sessionsDir()).Load("aa11bb22")
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
@@ -110,6 +112,7 @@ func TestTUIPersistFlushBlocksAndSurfacesBackgroundErrors(t *testing.T) {
 			return session.SaveReport{}, wantErr
 		},
 	}
+	t.Cleanup(func() { _ = h.closeSessionStore() })
 
 	log := session.NewLog()
 	appendUserText(t, log, "oversize turn")
@@ -179,6 +182,7 @@ func TestTUIPersistDifferentSessionsRunConcurrently(t *testing.T) {
 			return store.Save(storeID, log)
 		},
 	}
+	t.Cleanup(func() { _ = h.closeSessionStore() })
 
 	log1 := session.NewLog()
 	appendUserText(t, log1, "tab 1")
@@ -203,7 +207,7 @@ func TestTUIPersistDifferentSessionsRunConcurrently(t *testing.T) {
 
 	h.Flush()
 
-	store := session.NewStore(sessionsDir())
+	store := sessiontest.NewStore(t, sessionsDir())
 	for _, id := range []string{"1111aaaa", "2222bbbb"} {
 		loaded, _, err := store.Load(id)
 		if err != nil {
@@ -221,6 +225,7 @@ func TestTUIPersistConcurrentWithLogAppendNoRace(t *testing.T) {
 	t.Setenv("MANVI_STATE_DIR", t.TempDir())
 
 	h := &harnessHost{}
+	t.Cleanup(func() { _ = h.closeSessionStore() })
 	log := session.NewLog()
 	s := &tuiSession{id: "S1", storeID: "ee55ff66", log: log}
 
@@ -239,7 +244,7 @@ func TestTUIPersistConcurrentWithLogAppendNoRace(t *testing.T) {
 	wg.Wait()
 	h.Flush()
 
-	loaded, _, err := session.NewStore(sessionsDir()).Load("ee55ff66")
+	loaded, _, err := sessiontest.NewStore(t, sessionsDir()).Load("ee55ff66")
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
@@ -299,6 +304,7 @@ func TestTUISubmitPanicRecoveryFlushesQueuedSave(t *testing.T) {
 			return store.Save(storeID, log)
 		},
 	}
+	t.Cleanup(func() { _ = h.closeSessionStore() })
 
 	var (
 		recovered any
@@ -317,7 +323,7 @@ func TestTUISubmitPanicRecoveryFlushesQueuedSave(t *testing.T) {
 
 	// Immediately after the panic unwinds (without calling h.Flush again), the
 	// log must already be durable on disk.
-	loaded, _, err := session.NewStore(sessionsDir()).Load("deadbeef12345678")
+	loaded, _, err := sessiontest.NewStore(t, sessionsDir()).Load("deadbeef12345678")
 	if err != nil {
 		t.Fatalf("session was not flushed before panic propagated: %v", err)
 	}
@@ -333,6 +339,7 @@ func TestTUIPersistErrorFormatMatchesSubmit(t *testing.T) {
 	h := &harnessHost{
 		sinks: func(string) ui.Sink { return sink },
 	}
+	t.Cleanup(func() { _ = h.closeSessionStore() })
 	h.reportPersistError("S1", errors.New("disk full"))
 	if len(sink.events) != 1 || sink.events[0].Kind != ui.KindNotice || sink.events[0].Text != "this session is not being saved: disk full" {
 		t.Fatalf("events = %+v, want KindNotice with exact message", sink.events)

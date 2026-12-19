@@ -91,43 +91,136 @@ type spendSnapshot struct {
 // resolveSpendConfigDir returns the Waylode config directory and whether it was
 // explicitly configured (via Config.SpendConfigDir or env override).
 func resolveSpendConfigDir(override string) (dir string, explicit bool, err error) {
+	cfgDir, _, isExplicit, rerr := resolveSpendDirs(override)
+	return cfgDir, isExplicit, rerr
+}
+
+// resolveSpendDirs returns the Waylode config directory (spend-breakers.json)
+// and durable state directory (spend-snapshot.json, spend-live.jsonl), matching
+// Waylode's PathLayout precedence:
+//  1. Explicit override argument (`Config.SpendConfigDir`)
+//  2. `WAYLODE_TOOL_CONFIG` / `GITPULSE_TOOL_CONFIG`
+//  3. Explicit category overrides (`WAYLODE_CONFIG_DIR`, `WAYLODE_STATE_DIR`)
+//  4. `WAYLODE_HOME` (`<home>/config`, `<home>/state`)
+//  5. Platform defaults (macOS/Windows unified; Linux XDG_CONFIG_HOME / XDG_STATE_HOME)
+func resolveSpendDirs(override string) (configDir, stateDir string, explicit bool, err error) {
 	if trimmed := strings.TrimSpace(override); trimmed != "" {
-		return trimmed, true, nil
+		if !filepath.IsAbs(trimmed) {
+			return "", "", true, fmt.Errorf("%w: SpendConfigDir must be an absolute path (%q)", ErrSpendBreakerTripped, trimmed)
+		}
+		clean := filepath.Clean(trimmed)
+		return clean, clean, true, nil
 	}
+
+	readAbsEnv := func(key string) (val string, isSet bool, rerr error) {
+		raw := strings.TrimSpace(os.Getenv(key))
+		if raw == "" {
+			return "", false, nil
+		}
+		if !filepath.IsAbs(raw) {
+			return "", true, fmt.Errorf("%w: %s must be an absolute path (%q)", ErrSpendBreakerTripped, key, raw)
+		}
+		return filepath.Clean(raw), true, nil
+	}
+
+	waylodeHome, hasHome, err := readAbsEnv("WAYLODE_HOME")
+	if err != nil {
+		return "", "", true, err
+	}
+	waylodeCfg, hasCfg, err := readAbsEnv("WAYLODE_CONFIG_DIR")
+	if err != nil {
+		return "", "", true, err
+	}
+	waylodeState, hasState, err := readAbsEnv("WAYLODE_STATE_DIR")
+	if err != nil {
+		return "", "", true, err
+	}
+
 	for _, envKey := range []string{"WAYLODE_TOOL_CONFIG", "GITPULSE_TOOL_CONFIG"} {
 		if raw := strings.TrimSpace(os.Getenv(envKey)); raw != "" {
 			parent := filepath.Dir(raw)
 			if parent == "" || parent == "." {
-				return "", true, fmt.Errorf("%w: invalid %s path %q", ErrSpendBreakerTripped, envKey, raw)
+				return "", "", true, fmt.Errorf("%w: invalid %s path %q", ErrSpendBreakerTripped, envKey, raw)
 			}
-			return parent, true, nil
+			sDir := parent
+			if hasState {
+				sDir = waylodeState
+			} else if hasHome {
+				sDir = filepath.Join(waylodeHome, "state")
+			}
+			return parent, sDir, true, nil
 		}
 	}
+
+	explicit = hasHome || hasCfg || hasState
+
+	if hasCfg {
+		configDir = waylodeCfg
+	} else if hasHome {
+		configDir = filepath.Join(waylodeHome, "config")
+	} else {
+		configDir, err = platformWaylodeConfigDir()
+		if err != nil {
+			return "", "", explicit, err
+		}
+	}
+
+	if hasState {
+		stateDir = waylodeState
+	} else if hasHome {
+		stateDir = filepath.Join(waylodeHome, "state")
+	} else {
+		stateDir, err = platformWaylodeStateDir()
+		if err != nil {
+			return "", "", explicit, err
+		}
+	}
+
+	return configDir, stateDir, explicit, nil
+}
+
+func platformWaylodeConfigDir() (string, error) {
 	switch runtime.GOOS {
 	case "darwin":
 		home, herr := os.UserHomeDir()
 		if herr != nil || strings.TrimSpace(home) == "" {
-			return "", false, fmt.Errorf("cannot resolve home directory: %v", herr)
+			return "", fmt.Errorf("cannot resolve home directory: %v", herr)
 		}
-		return filepath.Join(home, "Library", "Application Support", "Waylode"), false, nil
+		return filepath.Join(home, "Library", "Application Support", "Waylode"), nil
 	case "windows":
-		if appdata := strings.TrimSpace(os.Getenv("APPDATA")); appdata != "" {
-			return filepath.Join(appdata, "Waylode"), false, nil
+		if appdata := strings.TrimSpace(os.Getenv("APPDATA")); appdata != "" && filepath.IsAbs(appdata) {
+			return filepath.Join(appdata, "Waylode"), nil
 		}
 		home, herr := os.UserHomeDir()
 		if herr != nil || strings.TrimSpace(home) == "" {
-			return "", false, fmt.Errorf("cannot resolve APPDATA/home directory: %v", herr)
+			return "", fmt.Errorf("cannot resolve APPDATA/home directory: %v", herr)
 		}
-		return filepath.Join(home, "AppData", "Roaming", "Waylode"), false, nil
+		return filepath.Join(home, "AppData", "Roaming", "Waylode"), nil
 	default:
-		if xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); xdg != "" {
-			return filepath.Join(xdg, "waylode"), false, nil
+		if xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); xdg != "" && filepath.IsAbs(xdg) {
+			return filepath.Join(xdg, "waylode"), nil
 		}
 		home, herr := os.UserHomeDir()
 		if herr != nil || strings.TrimSpace(home) == "" {
-			return "", false, fmt.Errorf("cannot resolve XDG/home directory: %v", herr)
+			return "", fmt.Errorf("cannot resolve XDG/home directory: %v", herr)
 		}
-		return filepath.Join(home, ".config", "waylode"), false, nil
+		return filepath.Join(home, ".config", "waylode"), nil
+	}
+}
+
+func platformWaylodeStateDir() (string, error) {
+	switch runtime.GOOS {
+	case "darwin", "windows":
+		return platformWaylodeConfigDir()
+	default:
+		if xdg := strings.TrimSpace(os.Getenv("XDG_STATE_HOME")); xdg != "" && filepath.IsAbs(xdg) {
+			return filepath.Join(xdg, "waylode"), nil
+		}
+		home, herr := os.UserHomeDir()
+		if herr != nil || strings.TrimSpace(home) == "" {
+			return "", fmt.Errorf("cannot resolve XDG/home directory: %v", herr)
+		}
+		return filepath.Join(home, ".local", "state", "waylode"), nil
 	}
 }
 
@@ -167,7 +260,7 @@ func readBoundedFile(path string, maxBytes int64) ([]byte, error) {
 // corrupt breaker config, snapshot, or live spend journal fails CLOSED.
 // Disabling the breaker (`enabled: false`) takes effect immediately.
 func CheckSpendBreaker(configDirOverride, sessionID string) error {
-	dir, explicit, err := resolveSpendConfigDir(configDirOverride)
+	configDir, stateDir, explicit, err := resolveSpendDirs(configDirOverride)
 	if err != nil {
 		if explicit {
 			return err
@@ -177,14 +270,16 @@ func CheckSpendBreaker(configDirOverride, sessionID string) error {
 		return fmt.Errorf("%w: could not resolve Waylode config directory: %v", ErrSpendBreakerTripped, err)
 	}
 
-	breakersPath := filepath.Join(dir, spendBreakersFile)
+	breakersPath := filepath.Join(configDir, spendBreakersFile)
 	cfg := defaultSpendBreakerConfig()
 	if raw, rerr := readBoundedFile(breakersPath, maxSpendConfigBytes); rerr != nil {
 		if errors.Is(rerr, os.ErrNotExist) {
 			if !explicit {
-				// If Waylode config dir does not exist at all on a standalone
+				// If neither Waylode config dir nor state dir exists on a standalone
 				// host, there are no armed user breakers or spend files yet.
-				if _, derr := os.Stat(dir); errors.Is(derr, os.ErrNotExist) {
+				_, cerr := os.Stat(configDir)
+				_, serr := os.Stat(stateDir)
+				if errors.Is(cerr, os.ErrNotExist) && errors.Is(serr, os.ErrNotExist) {
 					return nil
 				}
 			}
@@ -220,8 +315,15 @@ func CheckSpendBreaker(configDirOverride, sessionID string) error {
 	var sessionNano uint64
 	var journalOffset uint64
 
-	snapPath := filepath.Join(dir, spendSnapshotFile)
-	if raw, serr := readBoundedFile(snapPath, maxSpendSnapBytes); serr != nil {
+	snapPath := filepath.Join(stateDir, spendSnapshotFile)
+	rawSnap, serr := readBoundedFile(snapPath, maxSpendSnapBytes)
+	if serr != nil && errors.Is(serr, os.ErrNotExist) && stateDir != configDir {
+		legacySnap := filepath.Join(configDir, spendSnapshotFile)
+		if lraw, lerr := readBoundedFile(legacySnap, maxSpendSnapBytes); lerr == nil || !errors.Is(lerr, os.ErrNotExist) {
+			rawSnap, serr = lraw, lerr
+		}
+	}
+	if serr != nil {
 		if !errors.Is(serr, os.ErrNotExist) {
 			return fmt.Errorf(
 				"%w: could not read %s (%v); failing closed",
@@ -230,7 +332,7 @@ func CheckSpendBreaker(configDirOverride, sessionID string) error {
 		}
 	} else {
 		var snap spendSnapshot
-		if uerr := json.Unmarshal(raw, &snap); uerr != nil {
+		if uerr := json.Unmarshal(rawSnap, &snap); uerr != nil {
 			return fmt.Errorf(
 				"%w: could not parse %s (%v); failing closed",
 				ErrSpendBreakerTripped, spendSnapshotFile, uerr,
@@ -245,8 +347,15 @@ func CheckSpendBreaker(configDirOverride, sessionID string) error {
 		}
 	}
 
-	journalPath := filepath.Join(dir, spendLiveJournalFile)
-	if f, oerr := os.Open(journalPath); oerr != nil {
+	journalPath := filepath.Join(stateDir, spendLiveJournalFile)
+	f, oerr := os.Open(journalPath)
+	if oerr != nil && errors.Is(oerr, os.ErrNotExist) && stateDir != configDir {
+		legacyJournal := filepath.Join(configDir, spendLiveJournalFile)
+		if lf, lerr := os.Open(legacyJournal); lerr == nil || !errors.Is(lerr, os.ErrNotExist) {
+			f, oerr = lf, lerr
+		}
+	}
+	if oerr != nil {
 		if !errors.Is(oerr, os.ErrNotExist) {
 			return fmt.Errorf(
 				"%w: could not open %s (%v); failing closed",
@@ -344,17 +453,19 @@ func RecordSpendStep(
 	if costNanoUSD <= 0 {
 		return nil
 	}
-	dir, explicit, err := resolveSpendConfigDir(configDirOverride)
+	configDir, stateDir, explicit, err := resolveSpendDirs(configDirOverride)
 	if err != nil {
 		return err
 	}
 	if !explicit {
-		if _, serr := os.Stat(dir); errors.Is(serr, os.ErrNotExist) {
-			// Avoid creating ~/.config/waylode on hosts where Waylode is not configured.
+		_, cerr := os.Stat(configDir)
+		_, serr := os.Stat(stateDir)
+		if errors.Is(cerr, os.ErrNotExist) && errors.Is(serr, os.ErrNotExist) {
+			// Avoid creating ~/.local/state/waylode on hosts where Waylode is not configured.
 			return nil
 		}
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
 		return err
 	}
 
@@ -383,7 +494,7 @@ func RecordSpendStep(
 	}
 	line = append(line, '\n')
 
-	journalPath := filepath.Join(dir, spendLiveJournalFile)
+	journalPath := filepath.Join(stateDir, spendLiveJournalFile)
 	f, err := os.OpenFile(journalPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err

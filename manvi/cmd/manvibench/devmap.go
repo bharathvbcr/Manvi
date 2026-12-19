@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
+	"github.com/bharathvbcr/Manvi/manvi/internal/execfile"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 )
 
@@ -107,7 +108,7 @@ func ResolveDevMapConfig(mode, binPath, expectedSHA string) (DevMapConfig, error
 	if info.IsDir() {
 		return DevMapConfig{}, fmt.Errorf("--devmap-bin %q is a directory", absBin)
 	}
-	if info.Mode()&0o111 == 0 {
+	if !execfile.Runnable(absBin, info) {
 		return DevMapConfig{}, fmt.Errorf("--devmap-bin %q is not executable", absBin)
 	}
 
