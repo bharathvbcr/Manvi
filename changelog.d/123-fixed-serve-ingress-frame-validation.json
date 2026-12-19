@@ -1,0 +1,9 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "waylode",
+    "jarvis",
+    "serve"
+  ],
+  "summary": "manvi serve now validates every incoming stdio and waiting-socket wire frame at transport ingress with encoding/json/v2 and encoding/json/jsontext, rejecting duplicate keys at any depth, invalid UTF-8, lone surrogates, and trailing tokens before router dispatch. Typed handlers via RegisterTyped and remaining wire handlers (policy.check.file, policy.check.command, policy.bundle.verify_and_apply, capability.probe, chat.prepare, chat.settle, local.scan, and harness.resolve) now enforce exact-case member matching and duplicate-key rejection."
+}

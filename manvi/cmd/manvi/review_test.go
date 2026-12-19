@@ -372,6 +372,59 @@ func TestReviewCommandAblationFlags(t *testing.T) {
 			t.Fatalf("PRGate = %+v, want mode=off outcome=skipped", res.PRGate)
 		}
 	})
+
+	t.Run("no_lappi_and_lappi_shadow_flags", func(t *testing.T) {
+		var helpOut, helpNotes bytes.Buffer
+		if err := reviewCommandWithModule(context.Background(), &helpOut, &helpNotes, nil, []string{"--help"}, nil); err != nil {
+			t.Fatalf("review --help returned error: %v", err)
+		}
+		if !strings.Contains(helpOut.String(), "--no-lappi") || !strings.Contains(helpOut.String(), "--lappi-shadow") {
+			t.Fatalf("help output missing Lappi-PR flags:\n%s", helpOut.String())
+		}
+
+		mod := &serve.PRReviewModule{
+			Deps: serve.PRReviewDeps{
+				NewProvider: func(context.Context) (llm.Provider, string, error) {
+					return &fakeReviewCLIProvider{
+						reply: `{"summary":"Ablated review ok.","findings":[]}`,
+					}, "fake-model", nil
+				},
+				AllowBuiltinRedaction: true,
+				NewSessionLog:         newSessionLog,
+				SessionStore:          sessStore,
+			},
+		}
+		var out, notes bytes.Buffer
+		_ = reviewCommandWithModule(context.Background(), &out, &notes, nil, []string{
+			"--checkout", repoDir,
+			"--base", base,
+			"--head", head,
+			"--allow-egress", serve.PRReviewEndpointAnthropicAPI,
+			"--no-devcouncil",
+			"--no-lappi",
+			"--json",
+		}, mod)
+		var res serve.PRReviewResult
+		if decErr := json.Unmarshal(out.Bytes(), &res); decErr != nil {
+			t.Fatalf("decode JSON output: %v\nraw:\n%s", decErr, out.String())
+		}
+		if res.LappiFirstPass == nil || res.LappiFirstPass.Status != serve.PRLappiStatusSkipped {
+			t.Fatalf("LappiFirstPass = %+v, want skipped", res.LappiFirstPass)
+		}
+
+		var proseOut, proseNotes bytes.Buffer
+		_ = reviewCommandWithModule(context.Background(), &proseOut, &proseNotes, nil, []string{
+			"--checkout", repoDir,
+			"--base", base,
+			"--head", head,
+			"--allow-egress", serve.PRReviewEndpointAnthropicAPI,
+			"--no-devcouncil",
+			"--no-lappi",
+		}, mod)
+		if !strings.Contains(proseOut.String(), "Lappi-PR:") {
+			t.Fatalf("prose output missing Lappi-PR status:\n%s", proseOut.String())
+		}
+	})
 }
 
 type fakeRefreshableReviewDevmap struct {
