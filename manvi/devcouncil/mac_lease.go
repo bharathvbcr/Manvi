@@ -19,9 +19,16 @@ import (
 )
 
 const (
-	macLeaseProtocolVersion = 1
-	maxMacLeaseReplyBytes   = 64 * 1024
-	maxMacLeaseAcquireWait  = 10 * time.Minute
+	macLeaseProtocolVersion      = 1
+	maxMacLeaseReplyBytes        = 64 * 1024
+	maxMacLeaseAcquireWait       = 10 * time.Minute
+	defaultMacLeaseTTL           = 60 * time.Second
+	defaultMacLeaseRenewInterval = 20 * time.Second
+)
+
+var (
+	macLeaseTTL           = defaultMacLeaseTTL
+	macLeaseRenewInterval = defaultMacLeaseRenewInterval
 )
 
 // macLeaseRetryableError marks a lease broker failure (refusal, timeout,
@@ -54,6 +61,7 @@ type macLeaseRequest struct {
 	PID        int    `json:"pid,omitempty"`
 	Wait       bool   `json:"wait,omitempty"`
 	TimeoutSec int    `json:"timeout_sec,omitempty"`
+	TTLSec     int    `json:"ttl_sec,omitempty"`
 	ID         string `json:"id,omitempty"`
 }
 
@@ -285,6 +293,15 @@ func (r *Registry) acquireMacLease(ctx context.Context, command, defaultPriority
 			timeoutSec = rem
 		}
 	}
+	ttl := macLeaseTTL
+	renewInterval := macLeaseRenewInterval
+	ttlSec := 0
+	if ttl > 0 {
+		ttlSec = int(ttl / time.Second)
+		if ttlSec < 1 {
+			ttlSec = 1
+		}
+	}
 	req := macLeaseRequest{
 		Op:         "acquire",
 		Class:      macLeaseClass(command),
@@ -293,8 +310,16 @@ func (r *Registry) acquireMacLease(ctx context.Context, command, defaultPriority
 		PID:        os.Getpid(),
 		Wait:       true,
 		TimeoutSec: timeoutSec,
+		TTLSec:     ttlSec,
 	}
 	resp, callErr := macLeaseClient{socket: sock}.do(acqCtx, req)
+	if callErr == nil && !resp.OK && resp.Code == 2 && req.TTLSec > 0 && strings.Contains(resp.Error, "ttl_sec") {
+		// Older forge-sched brokers enable json.RejectUnknownMembers(true) and do not
+		// yet understand ttl_sec; retry once without ttl_sec and skip renew heartbeats.
+		req.TTLSec = 0
+		ttlSec = 0
+		resp, callErr = macLeaseClient{socket: sock}.do(acqCtx, req)
+	}
 	if callErr != nil {
 		if isMacLeaseBrokerAbsent(callErr) {
 			return noop, false, fmt.Sprintf("mac lease broker absent (%s): %v; falling back to legacy lease shim", sock, callErr), nil
@@ -312,9 +337,46 @@ func (r *Registry) acquireMacLease(ctx context.Context, command, defaultPriority
 	}
 
 	leaseID := resp.Lease.ID
+	var stopRenew context.CancelFunc
+	var renewDone chan struct{}
+	if ttlSec > 0 && renewInterval > 0 {
+		var renewCtx context.Context
+		renewCtx, stopRenew = context.WithCancel(context.Background())
+		renewDone = make(chan struct{})
+		go func() {
+			defer close(renewDone)
+			ticker := time.NewTicker(renewInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-renewCtx.Done():
+					return
+				case <-ticker.C:
+					callCtx, callCancel := context.WithTimeout(renewCtx, 5*time.Second)
+					rResp, rErr := macLeaseClient{socket: sock}.do(callCtx, macLeaseRequest{
+						Op:     "renew",
+						ID:     leaseID,
+						TTLSec: ttlSec,
+					})
+					callCancel()
+					if renewCtx.Err() != nil {
+						return
+					}
+					if rErr == nil && !rResp.OK && (rResp.Code == 2 || rResp.Code == 75) {
+						return
+					}
+				}
+			}
+		}()
+	}
+
 	var once sync.Once
 	return func() {
 		once.Do(func() {
+			if stopRenew != nil {
+				stopRenew()
+				<-renewDone
+			}
 			relCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			_, _ = macLeaseClient{socket: sock}.do(relCtx, macLeaseRequest{

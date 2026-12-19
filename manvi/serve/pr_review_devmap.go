@@ -342,8 +342,16 @@ func (m *PRReviewModule) devmapImpactRunner(root, headSHA string, allowRefresh b
 		env := mapclient.CompletenessEnvelopeFromBlast(rep)
 		view.report.CompletenessEnvelope = &env
 		view.report.WalkCaveats = parsePRBlastWalkCaveats(res.Data)
-		view.report.Complete = rep.Complete && len(rep.Unattributed) == 0 && len(rep.Unavailable) == 0 && env.Complete
-		view.report.Unattributed = len(rep.Unattributed)
+		hasSeeds := len(rep.Seeds) > 0
+		significantUnattributed := 0
+		for _, u := range rep.Unattributed {
+			if !mapclient.IsBenignUnattributed(u, hasSeeds) {
+				significantUnattributed++
+			}
+		}
+		cls := rep.ClassifyCompleteness()
+		view.report.Complete = rep.Complete && significantUnattributed == 0 && len(rep.Unavailable) == 0 && !cls.UnattributedMismatch && env.Complete
+		view.report.Unattributed = significantUnattributed
 		view.report.Unavailable = len(rep.Unavailable)
 
 		seen := make(map[string]bool, len(rep.Seeds))

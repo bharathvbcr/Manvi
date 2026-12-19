@@ -25,6 +25,17 @@
   ],
   "skips": [
     {
+      "test": "github.com/bharathvbcr/Manvi/manvi/cmd/manvibench.TestReproduceVerificationGateAblation",
+      "os": [
+        "ubuntu-latest",
+        "macos-latest"
+      ],
+      "legs": [
+        "go-test"
+      ],
+      "why": "Opt-in: the 30-episode paired verification-gate ablation runs only with MANVIBENCH_REPRODUCE_ABLATION=1 and a real dcverify, which no CI job sets. It reproduces a published result rather than guarding a behaviour; the gate's own tests in gate_test.go run on every job."
+    },
+    {
       "test": "github.com/bharathvbcr/Manvi/manvi/codingagent.TestInstalledCodexHandshakeWithoutModelTurn",
       "os": [
         "ubuntu-latest",
