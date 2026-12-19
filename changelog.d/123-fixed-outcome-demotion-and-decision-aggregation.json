@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "serve",
+    "cli"
+  ],
+  "summary": "Enforced outcome honesty across verification persistence, policy previews, and multi-server MCP tool surveys. encodeVerifyRecord now demotes VerifyPassed to VerifyDegraded whenever Degraded is non-empty (keeping VerifyFailed intact), decisionPayload sets clean=false for any !d.Clean() decision while policyCheck and policyCheckCommand propagate qualifications onto tools.Result, and listAllMCPTools aggregates grants, demotions, widenings, and degraded entries across every gated server via annotateAll and Result.Grants so Loop.recordPolicy records all applied grants."
+}

@@ -872,15 +872,7 @@ func (r *Registry) listAllMCPTools(ctx context.Context, mgr *mcp.Manager, toolNa
 			result.Severity = denials[0].Severity
 		}
 	}
-	for _, decision := range decisions {
-		if !decision.Clean() {
-			// One result, several judgements: it carries the first that was not
-			// a plain allow, so a qualified allow still travels to the run report.
-			result = annotate(result, decision)
-			break
-		}
-	}
-	return result
+	return annotateAll(result, decisions...)
 }
 
 // Bounds on what one MCP tool call may return into a model's context. The

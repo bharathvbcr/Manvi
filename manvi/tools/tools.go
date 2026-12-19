@@ -137,6 +137,11 @@ type Result struct {
 	// GrantID is set when an override cleared a block.
 	GrantID   string
 	GrantedBy string
+	// Grants carries structured override records for tools that evaluate
+	// multiple gated targets in one call (such as an all-servers MCP survey).
+	// When non-empty, Loop.recordPolicy records one session.GrantApplied event
+	// per entry instead of falling back to the single GrantID scalar.
+	Grants []Grant
 	// Demoted is set when a gate mode or the development posture allowed
 	// something the rules denied, naming the flag responsible.
 	Demoted string
@@ -231,7 +236,7 @@ type Result struct {
 // rules themselves — an override, a demotion, or a check that did not run.
 // A successful result that is not qualified is an ordinary pass.
 func (r Result) Qualified() bool {
-	return r.GrantID != "" || r.Demoted != "" || r.Widened != "" || len(r.Degraded) > 0
+	return r.GrantID != "" || len(r.Grants) > 0 || r.Demoted != "" || r.Widened != "" || len(r.Degraded) > 0
 }
 
 // MaxTrackedWrites bounds a written-path set: the per-turn set the agent loop
@@ -284,6 +289,15 @@ type Denial struct {
 	Severity string
 	Reason   string
 	Target   string
+}
+
+// Grant records one override grant applied during a tool call that evaluates
+// multiple gated targets in one invocation.
+type Grant struct {
+	GrantID   string
+	GrantedBy string
+	Rule      string
+	Target    string
 }
 
 // Errorf builds an error result.
