@@ -3424,7 +3424,15 @@ func (l *Loop) streamResponse(ctx context.Context, request llm.Request) (resp ll
 	// The estimate is over the request as finally shaped, after every waterfall
 	// — comparing against anything else would be measuring a prompt that was
 	// not sent.
-	l.lastEstimate = l.tokenCache.CountRequestTokens(request.System, request.Tools, request.Messages)
+	model := request.Model
+	if model == "" {
+		model = l.cfg.Model
+	}
+	wireTarget := CompactionTarget{
+		Provider: l.cfg.Provider,
+		Model:    model,
+	}
+	l.lastEstimate = l.tokenCache.CountRequestTokensFor(request.System, request.Tools, request.Messages, wireTarget)
 
 	stream, err := l.cfg.Provider.Stream(ctx, request)
 	if err != nil {
