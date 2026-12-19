@@ -292,6 +292,97 @@ func TestValidateCallBatch(t *testing.T) {
 	}
 }
 
+func TestDispatchNormalizesBenignArgsAndTagsSchemaErrors(t *testing.T) {
+	reg := NewRegistry(bus.New())
+	type strictArgs struct {
+		Path    string  `json:"path"`
+		Limit   int     `json:"limit,omitempty"`
+		Ratio   float64 `json:"ratio,omitempty"`
+		Verbose bool    `json:"verbose,omitempty"`
+		Tag     string  `json:"tag,omitempty"`
+	}
+	var got strictArgs
+	var ran int
+	if err := reg.Register(Tool{
+		Schema: llm.ToolSchema{
+			Name:        "search_files",
+			Description: "search files",
+			InputSchema: json.RawMessage(`{
+				"type": "object",
+				"required": ["path"],
+				"additionalProperties": false,
+				"properties": {
+					"path": {"type": "string"},
+					"limit": {"type": "integer", "minimum": 1, "maximum": 100},
+					"ratio": {"type": "number"},
+					"verbose": {"type": "boolean"},
+					"tag": {"type": "string"}
+				}
+			}`),
+		},
+		Handler: func(_ context.Context, call Call) Result {
+			ran++
+			dec := json.NewDecoder(strings.NewReader(string(call.Arguments)))
+			dec.DisallowUnknownFields()
+			if err := dec.Decode(&got); err != nil {
+				return Errorf("decode failed: %v", err)
+			}
+			if got.Path == "missing.go" {
+				return Errorf("file not found: %s", got.Path)
+			}
+			return Result{Text: "ok"}
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Optional null and stringified scalars normalize and decode cleanly into Go struct.
+	res := reg.Run(context.Background(), Call{
+		ID:        "c1",
+		Name:      "search_files",
+		Arguments: json.RawMessage(`{"path":"main.go","limit":"25","ratio":"0.75","verbose":"true","tag":null}`),
+	})
+	if res.IsError {
+		t.Fatalf("normalized call failed: %s", res.Text)
+	}
+	if res.SchemaError {
+		t.Fatalf("successful call set SchemaError=true")
+	}
+	if ran != 1 || got.Path != "main.go" || got.Limit != 25 || got.Ratio != 0.75 || !got.Verbose || got.Tag != "" {
+		t.Fatalf("handler received unexpected args: ran=%d got=%+v", ran, got)
+	}
+
+	// Ordinary runtime handler error must NOT set SchemaError.
+	rtErr := reg.Run(context.Background(), Call{
+		ID:        "c2",
+		Name:      "search_files",
+		Arguments: json.RawMessage(`{"path":"missing.go"}`),
+	})
+	if !rtErr.IsError {
+		t.Fatalf("expected runtime error")
+	}
+	if rtErr.SchemaError {
+		t.Fatalf("ordinary runtime error must not set SchemaError=true")
+	}
+
+	// Genuine schema rejections must set SchemaError=true.
+	for _, raw := range []string{
+		`{"path":null}`,
+		`{"path":"a.go","limit":"1.5"}`,
+		`{"path":"a.go","ratio":"nope"}`,
+		`{"path":"a.go","unknown":1}`,
+	} {
+		invalid := reg.Run(context.Background(), Call{
+			ID:        "c3",
+			Name:      "search_files",
+			Arguments: json.RawMessage(raw),
+		})
+		if !invalid.IsError || !invalid.SchemaError {
+			t.Errorf("args %s: got IsError=%v SchemaError=%v text=%q", raw, invalid.IsError, invalid.SchemaError, invalid.Text)
+		}
+	}
+}
+
 func TestDispatchNormalizesOptionalNullsAndQuotedScalars(t *testing.T) {
 	reg := NewRegistry(bus.New())
 	var received json.RawMessage

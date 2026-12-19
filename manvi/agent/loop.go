@@ -1949,7 +1949,12 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 		// turn instead of burning steps.
 		if malformedCalls > 0 {
 			out.Malformed += malformedCalls
-			if malformedDecision.exhausted {
+			// When a batch container just tripped its failure breaker on
+			// schema-only rejections (no wire-level malformed calls), let the
+			// next step deliver the breaker's direct-lookup guidance before
+			// exhausting the turn.
+			deferForContainerBreaker := len(response.Malformed) == 0 && l.containerBreaker.tripped()
+			if malformedDecision.exhausted && !deferForContainerBreaker {
 				out.MalformedExhausted = true
 				out.MalformedExhaustedReason = malformedDecision.exhaustReason
 				if len(response.Malformed) > 0 {
@@ -2542,6 +2547,9 @@ func (l *Loop) runCall(ctx context.Context, out *Outcome, tally *stepTally, call
 			return result, batchErr
 		}
 		if ctx.Err() == nil {
+			if result.SchemaError {
+				tally.schemaErrors++
+			}
 			if result.IsError {
 				l.containerBreaker.observeFailure()
 				if tally.ran == ranBefore {
@@ -2575,6 +2583,11 @@ func (l *Loop) runCall(ctx context.Context, out *Outcome, tally *stepTally, call
 // disagree about what counts as progress or as a mutation.
 func (l *Loop) account(out *Outcome, tally *stepTally, name string, args []byte, result tools.Result) bool {
 	tally.ran++
+	if result.SchemaError {
+		// Schema validation rejections never reached the handler and must not
+		// count as observable progress even when error text varies across steps.
+		return false
+	}
 	progressed := l.progress.observe(name, result)
 	if progressed {
 		tally.progressed = true

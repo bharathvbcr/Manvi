@@ -67,21 +67,26 @@ func (b *containerBreaker) reset() {
 // It returns the normalized arguments to execute with, a refusal message when
 // rejected, and whether the call is admitted.
 func (l *Loop) admitCall(out *Outcome, tally *stepTally, scope callScope, where, name string, args []byte) ([]byte, string, bool) {
+	normalized, refusal, _, ok := l.admitCallDetailed(out, tally, scope, where, name, args)
+	return normalized, refusal, ok
+}
+
+func (l *Loop) admitCallDetailed(out *Outcome, tally *stepTally, scope callScope, where, name string, args []byte) ([]byte, string, bool, bool) {
 	if scope == scopeBatchInner {
 		switch {
 		case name == "":
-			return args, "a call needs a tool name", false
+			return args, "a call needs a tool name", true, false
 		case name == tools.BatchToolName:
-			return args, fmt.Sprintf("%s cannot contain a batch", where), false
+			return args, fmt.Sprintf("%s cannot contain a batch", where), false, false
 		case l.tools == nil || !l.tools.Has(name):
 			// A model that read a short name somewhere sends it here; saying "not
 			// batchable" sent it off to make every lookup on its own.
 			if full := "devcouncil_" + name; l.tools != nil && l.tools.Batchable(full) && l.allows(full) {
-				return args, fmt.Sprintf("no tool is named %s; the lookup is %s", boundField(name), full), false
+				return args, fmt.Sprintf("no tool is named %s; the lookup is %s", boundField(name), full), false, false
 			}
-			return args, fmt.Sprintf("no tool is named %s", boundField(name)), false
+			return args, fmt.Sprintf("no tool is named %s", boundField(name)), false, false
 		case !l.tools.Batchable(name):
-			return args, fmt.Sprintf("%s cannot run inside %s: only read-only lookups can. Call it on its own.", boundField(name), where), false
+			return args, fmt.Sprintf("%s cannot run inside %s: only read-only lookups can. Call it on its own.", boundField(name), where), false, false
 		}
 	}
 
@@ -93,7 +98,7 @@ func (l *Loop) admitCall(out *Outcome, tally *stepTally, scope callScope, where,
 		if l.repeats.seen(name, args) > 1 && tally != nil {
 			tally.circling = true
 		}
-		return args, l.notOfferedText(name), false
+		return args, l.notOfferedText(name), false, false
 	}
 
 	// Inner calls normalize and validate arguments before entering the repeat
@@ -102,7 +107,7 @@ func (l *Loop) admitCall(out *Outcome, tally *stepTally, scope callScope, where,
 	if scope == scopeBatchInner {
 		normalized, refusal := l.normalizeAndValidateInnerArgs(name, jsontext.Value(args))
 		if refusal != "" {
-			return args, refusal, false
+			return args, refusal, true, false
 		}
 		args = []byte(normalized)
 	}
@@ -124,7 +129,7 @@ func (l *Loop) admitCall(out *Outcome, tally *stepTally, scope callScope, where,
 		return args, fmt.Sprintf(
 			"%s failed %d consecutive times without making progress, so it was not run. "+
 				"Stop wrapping calls in %s and call the read-only lookup tools directly instead.",
-			name, NoProgressLimit, name), false
+			name, NoProgressLimit, name), false, false
 	}
 
 	// Shared repeat ledger across top-level and inner calls.
@@ -140,7 +145,7 @@ func (l *Loop) admitCall(out *Outcome, tally *stepTally, scope callScope, where,
 				"with the same arguments, so it was not run again — an identical call cannot "+
 				"return a different answer. Use what the earlier result told you, call it with "+
 				"different arguments, or take the next action the task actually needs.",
-			name, repeat-1), false
+			name, repeat-1), false, false
 	}
 
 	if scope == scopeTopLevel && l.progress.stalled() {
@@ -157,10 +162,10 @@ func (l *Loop) admitCall(out *Outcome, tally *stepTally, scope callScope, where,
 				"that keeps coming back the same is not progress. Act on what you already "+
 				"have: make the edit, run the command that would change something, or say "+
 				"what is blocking you.",
-			NoProgressLimit, name), false
+			NoProgressLimit, name), false, false
 	}
 
-	return args, "", true
+	return args, "", false, true
 }
 
 func (l *Loop) normalizeAndValidateInnerArgs(name string, args jsontext.Value) (jsontext.Value, string) {
@@ -181,11 +186,14 @@ func (l *Loop) normalizeAndValidateInnerArgs(name string, args jsontext.Value) (
 		}
 		args = v
 	}
-	normalized, res := l.tools.NormalizeAndValidateCall(name, []byte(args))
-	if res != nil {
-		return args, res.Text
+	if l.tools != nil {
+		normalized, res := l.tools.NormalizeAndValidateCall(name, []byte(args))
+		if res != nil {
+			return args, res.Text
+		}
+		args = jsontext.Value(normalized)
 	}
-	return jsontext.Value(normalized), ""
+	return args, ""
 }
 
 // recordCallOutcome is the single durable call recorder shared by top-level

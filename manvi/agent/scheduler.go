@@ -468,6 +468,9 @@ func (l *Loop) dispatchWave(ctx context.Context, out *Outcome, tally *stepTally,
 					return len(entries), hitWaitCap, err
 				}
 				if ctx.Err() == nil {
+					if entry.batchResult.SchemaError {
+						tally.schemaErrors++
+					}
 					if entry.batchResult.IsError {
 						l.containerBreaker.observeFailure()
 						if tally.ran == ranBefore {
