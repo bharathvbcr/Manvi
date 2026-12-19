@@ -392,7 +392,16 @@ func runHeadless(out, notes io.Writer, reg *flags.Registry, args []string) (err 
 		Role:    llm.RoleUser,
 		Content: userContent(opts.prompt, opts.images),
 	})
+	turnEvents := log.Events()
+	if appendedFrom < len(turnEvents) {
+		turnEvents = turnEvents[appendedFrom:]
+	} else {
+		turnEvents = nil
+	}
 	if err != nil {
+		usageEv := usageEvent(turnUsage(provider, model, outcome), meter.ByModel())
+		sink.Emit(usageEv)
+		sink.Emit(runSummaryEvent(outcome, turnEvents, usageEv, providerName+"/"+model))
 		return fmt.Errorf("the turn failed: %s", scrubber.Clean(err.Error()))
 	}
 
@@ -428,13 +437,7 @@ func runHeadless(out, notes io.Writer, reg *flags.Registry, args []string) (err 
 			_, _ = fmt.Fprintf(notes, "manvi: %s\n", n.Text)
 		}
 	}
-	turnEvents := log.Events()
-	if appendedFrom < len(turnEvents) {
-		turnEvents = turnEvents[appendedFrom:]
-	} else {
-		turnEvents = nil
-	}
-	sink.Emit(runSummaryEvent(outcome, countTurnToolErrors(turnEvents), usageEv, providerName+"/"+model))
+	sink.Emit(runSummaryEvent(outcome, turnEvents, usageEv, providerName+"/"+model))
 	return outputStatus(outcomeStatus(outcome), notes, scrubber.Clean, faceFailure(sink), answerErr)
 }
 

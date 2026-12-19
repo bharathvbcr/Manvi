@@ -222,10 +222,23 @@ type Event struct {
 	WaitMillis  int64  `json:"wait_ms,omitempty"`
 
 	// Run summary fields for KindRunSummary.
-	SchemaVersion int `json:"schema_version,omitempty"`
-	Steps         int `json:"steps,omitempty"`
-	ToolCalls     int `json:"tool_calls,omitempty"`
-	ToolErrors    int `json:"tool_errors,omitempty"`
+	SchemaVersion            int            `json:"schema_version,omitempty"`
+	Steps                    int            `json:"steps,omitempty"`
+	ToolCalls                int            `json:"tool_calls,omitempty"`
+	ToolErrors               int            `json:"tool_errors,omitempty"`
+	MalformedCalls           int            `json:"malformed_calls,omitempty"`
+	MalformedExhausted       bool           `json:"malformed_exhausted,omitempty"`
+	MalformedExhaustedReason string         `json:"malformed_exhausted_reason,omitempty"`
+	ToolSurfaceNarrowed      bool           `json:"tool_surface_narrowed,omitempty"`
+	FallbackParses           int            `json:"fallback_parses,omitempty"`
+	FallbackFormats          map[string]int `json:"fallback_formats,omitempty"`
+	ArgumentsRepaired        int            `json:"arguments_repaired,omitempty"`
+	DuplicateIDsRefused      int            `json:"duplicate_ids_refused,omitempty"`
+	ReasoningReclassified    int            `json:"reasoning_reclassified,omitempty"`
+	PrefillDisproved         int            `json:"prefill_disproved,omitempty"`
+	UnknownKinds             int            `json:"unknown_kinds,omitempty"`
+	Panicked                 int            `json:"panicked,omitempty"`
+	MalformedReasons         map[string]int `json:"malformed_reasons,omitempty"`
 }
 
 // ModelUsage is one model's share of a usage event.

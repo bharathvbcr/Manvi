@@ -344,12 +344,63 @@ func TestGenericCLIDriverParsesAiderAndJSONAndPreservesMissing(t *testing.T) {
 	t.Run("plain text without telemetry keeps missing flags", func(t *testing.T) {
 		out := DriverOutcome{
 			StepsMissing:        true,
+			ToolCallsMissing:    true,
+			ToolErrorsMissing:   true,
 			PromptTokensMissing: true,
 			OutputTokensMissing: true,
+			CostUSDMissing:      true,
 		}
 		parseGenericCLIMetrics("Done editing files.\n", "warning: minor lint\n", &out)
-		if !out.StepsMissing || !out.PromptTokensMissing || !out.OutputTokensMissing {
+		if !out.StepsMissing || !out.ToolCallsMissing || !out.ToolErrorsMissing ||
+			!out.PromptTokensMissing || !out.OutputTokensMissing || !out.CostUSDMissing {
 			t.Fatalf("expected all missing flags to stay true, got %+v", out)
+		}
+	})
+
+	t.Run("RunEpisode initializes tool and cost missing flags and clears cost only when extracted", func(t *testing.T) {
+		tmp := t.TempDir()
+		sandbox := filepath.Join(tmp, "sandbox")
+		if err := os.MkdirAll(sandbox, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		noMetricsBin := filepath.Join(tmp, "fake-no-metrics")
+		if err := os.WriteFile(noMetricsBin, []byte("#!/bin/sh\necho 'Edited file.'\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		drv := &GenericCLIDriver{DriverName: "aider", Binary: noMetricsBin}
+		out, err := drv.RunEpisode(context.Background(), EpisodeRequest{
+			Task:       Task{Meta: TaskMeta{Name: "t"}, Instruction: "fix"},
+			SandboxDir: sandbox,
+			Model:      "m",
+			Timeout:    10 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("RunEpisode: %v", err)
+		}
+		if !out.StepsMissing || !out.ToolCallsMissing || !out.ToolErrorsMissing ||
+			!out.PromptTokensMissing || !out.OutputTokensMissing || !out.CostUSDMissing {
+			t.Fatalf("expected all missing flags true when external CLI emits no telemetry, got %+v", out)
+		}
+
+		withCostBin := filepath.Join(tmp, "fake-with-cost")
+		if err := os.WriteFile(withCostBin, []byte("#!/bin/sh\necho 'Tokens: 200 sent, 50 received. Cost: $0.00 message, $0.00 session.'\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		drvCost := &GenericCLIDriver{DriverName: "aider", Binary: withCostBin}
+		outCost, err := drvCost.RunEpisode(context.Background(), EpisodeRequest{
+			Task:       Task{Meta: TaskMeta{Name: "t"}, Instruction: "fix"},
+			SandboxDir: sandbox,
+			Model:      "m",
+			Timeout:    10 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("RunEpisode(cost): %v", err)
+		}
+		if outCost.CostUSDMissing || outCost.CostUSD != 0 {
+			t.Fatalf("CostUSD=%v (missing=%v), want 0 (missing=false)", outCost.CostUSD, outCost.CostUSDMissing)
+		}
+		if !outCost.ToolCallsMissing || !outCost.ToolErrorsMissing || !outCost.StepsMissing {
+			t.Fatalf("expected unrecorded tool/step flags to remain true, got %+v", outCost)
 		}
 	})
 }
@@ -458,16 +509,29 @@ func TestParseManviJSONEventsContract(t *testing.T) {
 		sink.Emit(ui.Event{Kind: ui.KindStepUsage, InputTokens: 100, OutputTokens: 20, CostNanoUSD: 1_000_000})
 		sink.Emit(ui.Event{Kind: ui.KindUsage, InputTokens: 150, OutputTokens: 30, CostNanoUSD: 2_500_000})
 		sink.Emit(ui.Event{
-			Kind:          ui.KindRunSummary,
-			SchemaVersion: ui.RunSummarySchemaVersion,
-			Steps:         4,
-			ToolCalls:     3,
-			ToolErrors:    1,
-			InputTokens:   500,
-			OutputTokens:  120,
-			CostNanoUSD:   15_000_000,
-			UnpricedSteps: 0,
-			Model:         "anthropic/claude-sonnet-4-6",
+			Kind:                     ui.KindRunSummary,
+			SchemaVersion:            ui.RunSummarySchemaVersion,
+			Steps:                    4,
+			ToolCalls:                3,
+			ToolErrors:               1,
+			InputTokens:              500,
+			OutputTokens:             120,
+			CostNanoUSD:              15_000_000,
+			UnpricedSteps:            0,
+			Model:                    "anthropic/claude-sonnet-4-6",
+			MalformedCalls:           2,
+			MalformedExhausted:       true,
+			MalformedExhaustedReason: "consecutive",
+			ToolSurfaceNarrowed:      true,
+			FallbackParses:           3,
+			FallbackFormats:          map[string]int{"xml_tool_call": 3},
+			ArgumentsRepaired:        1,
+			DuplicateIDsRefused:      1,
+			ReasoningReclassified:    1,
+			PrefillDisproved:         1,
+			UnknownKinds:             2,
+			Panicked:                 1,
+			MalformedReasons:         map[string]int{"truncated_json": 2},
 		})
 
 		out := newEmptyOutcome()
@@ -493,6 +557,20 @@ func TestParseManviJSONEventsContract(t *testing.T) {
 		}
 		if out.Model != "anthropic/claude-sonnet-4-6" {
 			t.Errorf("Model=%q, want anthropic/claude-sonnet-4-6", out.Model)
+		}
+		tc := out.Manvi.ToolCalls
+		if tc.MalformedCalls != 2 || !tc.MalformedExhausted || tc.MalformedExhaustedReason != "consecutive" || !tc.ToolSurfaceNarrowed {
+			t.Errorf("unexpected malformed telemetry: %+v", tc)
+		}
+		if tc.FallbackParses != 3 || tc.FallbackFormats["xml_tool_call"] != 3 {
+			t.Errorf("unexpected fallback telemetry: %+v", tc)
+		}
+		if tc.ArgumentsRepaired != 1 || tc.DuplicateIDsRefused != 1 || tc.ReasoningReclassified != 1 ||
+			tc.PrefillDisproved != 1 || tc.UnknownKinds != 2 || tc.Panicked != 1 || tc.ExecutionErrors != 1 {
+			t.Errorf("unexpected decoding counters: %+v", tc)
+		}
+		if tc.MalformedReasons["truncated_json"] != 2 {
+			t.Errorf("MalformedReasons=%v, want truncated_json:2", tc.MalformedReasons)
 		}
 	})
 
@@ -699,8 +777,12 @@ func TestDrainManagedSessionCapturesTokensAndSteps(t *testing.T) {
 		if out.Steps != 4 || out.StepsMissing {
 			t.Fatalf("Steps=%d (missing=%v), want 4", out.Steps, out.StepsMissing)
 		}
-		if out.CostUSD != 0.025 {
-			t.Fatalf("CostUSD=%v, want 0.025", out.CostUSD)
+		if out.CostUSD != 0.025 || out.CostUSDMissing {
+			t.Fatalf("CostUSD=%v (missing=%v), want 0.025 (missing=false)", out.CostUSD, out.CostUSDMissing)
+		}
+		if out.ToolCalls != 1 || out.ToolCallsMissing || out.ToolErrors != 0 || out.ToolErrorsMissing {
+			t.Fatalf("ToolCalls=%d(missing=%v) ToolErrors=%d(missing=%v), want 1/0 observed",
+				out.ToolCalls, out.ToolCallsMissing, out.ToolErrors, out.ToolErrorsMissing)
 		}
 	})
 
@@ -728,8 +810,9 @@ func TestDrainManagedSessionCapturesTokensAndSteps(t *testing.T) {
 		if err != nil {
 			t.Fatalf("drainManagedSession failed: %v", err)
 		}
-		if !out.PromptTokensMissing || !out.OutputTokensMissing || !out.StepsMissing {
-			t.Fatalf("expected missing flags when stream omits telemetry, got %+v", out)
+		if !out.PromptTokensMissing || !out.OutputTokensMissing || !out.StepsMissing ||
+			!out.ToolCallsMissing || !out.ToolErrorsMissing || !out.CostUSDMissing {
+			t.Fatalf("expected all missing flags when stream omits telemetry, got %+v", out)
 		}
 	})
 }

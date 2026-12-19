@@ -132,21 +132,155 @@ func countTurnToolErrors(events []session.Event) int {
 	return n
 }
 
+type turnDecodingCounters struct {
+	malformedCalls           int
+	malformedExhausted       bool
+	malformedExhaustedReason string
+	toolSurfaceNarrowed      bool
+	fallbackParses           int
+	fallbackFormats          map[string]int
+	argumentsRepaired        int
+	duplicateIDsRefused      int
+	reasoningReclassified    int
+	prefillDisproved         int
+	unknownKinds             int
+	panicked                 int
+	malformedReasons         map[string]int
+}
+
+func collectTurnDecodingCounters(outcome agent.Outcome, events []session.Event) turnDecodingCounters {
+	c := turnDecodingCounters{
+		malformedCalls:           outcome.Malformed,
+		malformedExhausted:       outcome.MalformedExhausted,
+		malformedExhaustedReason: outcome.MalformedExhaustedReason,
+		toolSurfaceNarrowed:      outcome.ToolSurfaceNarrowed,
+		panicked:                 outcome.Panicked,
+	}
+	var (
+		malformedEvents     int
+		decodingEventsFound bool
+		unknownKindSet      = map[string]struct{}{}
+		unknownKindsMore    int
+	)
+	for _, ev := range events {
+		switch ev.Type {
+		case session.MalformedToolCall:
+			malformedEvents++
+			var m session.MalformedCallData
+			reason := "malformed"
+			if err := json.Unmarshal(ev.Data, &m); err == nil && strings.TrimSpace(m.Reason) != "" {
+				reason = strings.TrimSpace(m.Reason)
+			}
+			if c.malformedReasons == nil {
+				c.malformedReasons = map[string]int{}
+			}
+			c.malformedReasons[reason]++
+		case session.MalformedRecovery:
+			var r session.MalformedRecoveryData
+			if err := json.Unmarshal(ev.Data, &r); err == nil {
+				switch strings.TrimSpace(strings.ToLower(r.Action)) {
+				case "narrow_surface", "narrowed", "narrow_tool_surface":
+					c.toolSurfaceNarrowed = true
+				case "exhausted", "abort":
+					c.malformedExhausted = true
+					if c.malformedExhaustedReason == "" && r.Reason != "" {
+						c.malformedExhaustedReason = r.Reason
+					}
+				}
+			}
+		case session.DecodingCompensated:
+			decodingEventsFound = true
+			var d session.DecodingData
+			if err := json.Unmarshal(ev.Data, &d); err == nil {
+				if d.FallbackFormat != "" {
+					c.fallbackParses++
+					if c.fallbackFormats == nil {
+						c.fallbackFormats = map[string]int{}
+					}
+					c.fallbackFormats[d.FallbackFormat]++
+				}
+				if d.ArgumentsRepaired {
+					c.argumentsRepaired++
+				}
+				if d.DuplicateIDsRefused {
+					c.duplicateIDsRefused++
+				}
+				if d.ReasoningReclassified {
+					c.reasoningReclassified++
+				}
+				if d.PrefillDisproved {
+					c.prefillDisproved++
+				}
+				for _, k := range d.UnknownKinds {
+					if k != "" {
+						unknownKindSet[k] = struct{}{}
+					}
+				}
+				unknownKindsMore += d.UnknownKindsMore
+			}
+		}
+	}
+	if malformedEvents > c.malformedCalls {
+		c.malformedCalls = malformedEvents
+	}
+	if decodingEventsFound {
+		c.unknownKinds = len(unknownKindSet) + unknownKindsMore
+	}
+	dec := outcome.Decoding
+	if dec.FallbackFormat != "" && c.fallbackParses == 0 {
+		c.fallbackParses = 1
+		if c.fallbackFormats == nil {
+			c.fallbackFormats = map[string]int{}
+		}
+		c.fallbackFormats[dec.FallbackFormat] = 1
+	}
+	if dec.ArgumentsRepaired && c.argumentsRepaired == 0 {
+		c.argumentsRepaired = 1
+	}
+	if dec.DuplicateIDsRefused && c.duplicateIDsRefused == 0 {
+		c.duplicateIDsRefused = 1
+	}
+	if dec.ReasoningReclassified && c.reasoningReclassified == 0 {
+		c.reasoningReclassified = 1
+	}
+	if dec.PrefillDisproved && c.prefillDisproved == 0 {
+		c.prefillDisproved = 1
+	}
+	if outcomeUnknown := len(dec.UnknownKinds) + dec.UnknownKindsMore; outcomeUnknown > c.unknownKinds {
+		c.unknownKinds = outcomeUnknown
+	}
+	return c
+}
+
 // runSummaryEvent builds the wire-only versioned run.summary event emitted once
-// at headless turn completion with authoritative step, tool, token, and cost
-// totals matching in-process outcome accounting.
-func runSummaryEvent(outcome agent.Outcome, toolErrors int, usage ui.Event, model string) ui.Event {
+// at headless turn completion (including errored turns) with authoritative step,
+// tool, decoding, token, and cost totals matching in-process outcome accounting.
+func runSummaryEvent(outcome agent.Outcome, turnEvents []session.Event, usage ui.Event, model string) ui.Event {
+	dec := collectTurnDecodingCounters(outcome, turnEvents)
 	return ui.Event{
-		Kind:          ui.KindRunSummary,
-		At:            time.Now().UTC(),
-		SchemaVersion: ui.RunSummarySchemaVersion,
-		Steps:         outcome.Steps,
-		ToolCalls:     outcome.ToolCalls,
-		ToolErrors:    toolErrors,
-		InputTokens:   usage.InputTokens,
-		OutputTokens:  usage.OutputTokens,
-		CostNanoUSD:   usage.CostNanoUSD,
-		UnpricedSteps: usage.UnpricedSteps,
-		Model:         model,
+		Kind:                     ui.KindRunSummary,
+		At:                       time.Now().UTC(),
+		SchemaVersion:            ui.RunSummarySchemaVersion,
+		Steps:                    outcome.Steps,
+		ToolCalls:                outcome.ToolCalls,
+		ToolErrors:               countTurnToolErrors(turnEvents),
+		InputTokens:              usage.InputTokens,
+		OutputTokens:             usage.OutputTokens,
+		CostNanoUSD:              usage.CostNanoUSD,
+		UnpricedSteps:            usage.UnpricedSteps,
+		Model:                    model,
+		MalformedCalls:           dec.malformedCalls,
+		MalformedExhausted:       dec.malformedExhausted,
+		MalformedExhaustedReason: dec.malformedExhaustedReason,
+		ToolSurfaceNarrowed:      dec.toolSurfaceNarrowed,
+		FallbackParses:           dec.fallbackParses,
+		FallbackFormats:          dec.fallbackFormats,
+		ArgumentsRepaired:        dec.argumentsRepaired,
+		DuplicateIDsRefused:      dec.duplicateIDsRefused,
+		ReasoningReclassified:    dec.reasoningReclassified,
+		PrefillDisproved:         dec.prefillDisproved,
+		UnknownKinds:             dec.unknownKinds,
+		Panicked:                 dec.panicked,
+		MalformedReasons:         dec.malformedReasons,
 	}
 }
