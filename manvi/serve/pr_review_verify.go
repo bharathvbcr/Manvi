@@ -500,8 +500,15 @@ func (m *PRReviewModule) runPRVerificationChecks(
 	// 2. Opt-in, default-off DevMap-selected affected tests.
 	runAffected := params.RunAffectedTests != nil && *params.RunAffectedTests
 	testPaths := collectAffectedTestPaths(blast, slicesIn)
-	if runAffected && len(testPaths) > 0 {
-		if !execAllowed {
+	if runAffected {
+		if len(testPaths) == 0 {
+			checks = append(checks, PRVerificationCheck{
+				Name:   "affected_tests",
+				Kind:   PRCheckKindAffectedTests,
+				Status: PRCheckNotRun,
+				Reason: affectedTestsZeroPathsReason(blast),
+			})
+		} else if !execAllowed {
 			checks = append(checks, PRVerificationCheck{
 				Name:    "affected_tests",
 				Kind:    PRCheckKindAffectedTests,
@@ -554,6 +561,17 @@ func (m *PRReviewModule) runPRVerificationChecks(
 	}
 
 	return PRReviewVerification{Checks: checks}
+}
+
+func affectedTestsZeroPathsReason(blast *mapclient.Blast) string {
+	switch {
+	case blast == nil:
+		return "DevMap blast was unavailable or skipped; no affected test paths were discovered"
+	case !blast.Complete || len(blast.Unavailable) > 0 || len(blast.Unattributed) > 0:
+		return "DevMap blast was incomplete; no affected test paths were discovered"
+	default:
+		return "complete DevMap blast discovered zero affected test paths"
+	}
 }
 
 func runAffectedTestsInDir(ctx context.Context, root string, testPaths []string, runner PRVerifyCmdRunner) []PRVerificationCheck {

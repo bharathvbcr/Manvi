@@ -350,3 +350,99 @@ func TestPRReviewRequiredCheckArgvZeroIsResolvedOutsideTheCheckout(t *testing.T)
 		t.Fatalf("required check missing from verification: %+v", res.Verification)
 	}
 }
+
+func TestPRReviewVerificationAffectedTestsZeroPathsNotRun(t *testing.T) {
+	root := t.TempDir()
+	runFlag := true
+
+	cases := []struct {
+		name         string
+		blast        *mapclient.Blast
+		wantContains string
+	}{
+		{
+			name:         "nil_blast",
+			blast:        nil,
+			wantContains: "unavailable or skipped",
+		},
+		{
+			name: "incomplete_blast_flag",
+			blast: &mapclient.Blast{
+				Complete: false,
+			},
+			wantContains: "incomplete",
+		},
+		{
+			name: "incomplete_blast_unavailable",
+			blast: &mapclient.Blast{
+				Complete:    true,
+				Unavailable: []mapclient.BlastUnavailable{{Kind: "impact_incomplete"}},
+			},
+			wantContains: "incomplete",
+		},
+		{
+			name: "incomplete_blast_unattributed",
+			blast: &mapclient.Blast{
+				Complete:     true,
+				Unattributed: []mapclient.BlastUnattributed{{Path: "pkg/a.go", Reason: "outside_every_symbol"}},
+			},
+			wantContains: "incomplete",
+		},
+		{
+			name: "complete_clean_blast_zero_paths",
+			blast: &mapclient.Blast{
+				Complete: true,
+			},
+			wantContains: "complete DevMap blast discovered zero affected test paths",
+		},
+	}
+
+	reasons := make(map[string]string, len(cases))
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ran := false
+			mod := &PRReviewModule{
+				Deps: PRReviewDeps{
+					RunVerificationCmd: func(_ context.Context, _ string, _ []string, _ time.Duration) PRVerifyCmdResult {
+						ran = true
+						return PRVerifyCmdResult{}
+					},
+				},
+			}
+			v := mod.runPRVerificationChecks(context.Background(), root, PRReviewCoverage{}, tc.blast, nil, PRReviewParams{
+				RunAffectedTests: &runFlag,
+			}, PRCheckPassed, "")
+			if ran {
+				t.Fatal("command runner must not be invoked when zero test paths exist")
+			}
+			var found *PRVerificationCheck
+			for i := range v.Checks {
+				if v.Checks[i].Name == "affected_tests" && v.Checks[i].Kind == PRCheckKindAffectedTests {
+					found = &v.Checks[i]
+					break
+				}
+			}
+			if found == nil {
+				t.Fatalf("expected affected_tests check to be emitted, got %+v", v.Checks)
+			}
+			if found.Status != PRCheckNotRun {
+				t.Fatalf("affected_tests status = %q, want %q", found.Status, PRCheckNotRun)
+			}
+			if !strings.Contains(found.Reason, tc.wantContains) {
+				t.Fatalf("affected_tests reason = %q, want substring %q", found.Reason, tc.wantContains)
+			}
+			reasons[tc.name] = found.Reason
+
+			verdict := prVerdict(prgate.Report{Outcome: prgate.OutcomeSuccess}, 2, 2, nil, 0, nil, 0, "", 0, v.Checks)
+			if verdict.Recommendation != PRVerdictNeedsReview {
+				t.Fatalf("verdict = %+v, want %q", verdict, PRVerdictNeedsReview)
+			}
+		})
+	}
+
+	if reasons["nil_blast"] == reasons["incomplete_blast_flag"] ||
+		reasons["nil_blast"] == reasons["complete_clean_blast_zero_paths"] ||
+		reasons["incomplete_blast_flag"] == reasons["complete_clean_blast_zero_paths"] {
+		t.Fatalf("expected three distinct reasons for nil, incomplete, and complete zero-path blasts, got %+v", reasons)
+	}
+}
