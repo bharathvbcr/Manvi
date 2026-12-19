@@ -348,7 +348,7 @@ is still honoured, because naming a root is a deliberate act.
 
 | Variable | Effect |
 |---|---|
-| `MANVI_RESEARCH_TASK_ROUTER` | `1` turns on the Study 003 task-aware DevMap router and selective fan-out prototype (`manvi/agents/research_task_router.go`, `docs/research/003-task-aware-routing-and-selective-fanout.md`). Any other value, or unset, keeps the static `Route`. |
+| `MANVI_EXP_TASK_ROUTER` | `1` turns on the Study 003 task-aware DevMap router and selective fan-out prototype (`manvi/agents/research_task_router.go`, `docs/research/task-router.md`, `docs/research/003-task-aware-routing-and-selective-fanout.md`). Any other value, or unset, keeps the static `Route`. |
 
 **Terminal and display.** Conventions of the terminal, not of this harness, except
 `MANVI_FX`, `MANVI_TERM_TITLE` and `MANVI_TERM_PROGRESS`.
