@@ -167,11 +167,16 @@ describe("assets", () => {
     assert.equal(binaryName("v0.0.5", "darwin-arm64", { unsigned: true, name: "anthropic-account" }), "anthropic-account-v0.0.5-darwin-arm64-UNSIGNED");
     assert.equal(binaryName("v0.0.5", "linux-arm64", { unsigned: true }), "manvi-v0.0.5-linux-arm64");
     assert.equal(binaryName("v0.0.5", "windows-amd64", { unsigned: true }), "manvi-v0.0.5-windows-amd64.exe");
-    assert.equal(expectedBinaries("v0.0.5").length, 15);
-    assert.equal(expectedSboms("v0.0.5").length, 15);
+    assert.equal(expectedBinaries("v0.0.5").length, 17);
+    assert.equal(expectedSboms("v0.0.5").length, 17);
+    assert.ok(expectedBinaries("v0.0.5").includes("manvi-proxy-bridge-v0.0.5-linux-amd64"));
+    assert.ok(expectedBinaries("v0.0.5").includes("manvi-proxy-bridge-v0.0.5-linux-arm64"));
+    assert.ok(!expectedBinaries("v0.0.5").some((name) => name.startsWith("manvi-proxy-bridge-") && !name.includes("-linux-")));
     assert.equal(expectedSboms("v0.0.5")[0], "manvi-v0.0.5-darwin-amd64.sbom.cdx.json");
     assert.ok(expectedSboms("v0.0.5").includes("manvi-desktop-v0.0.5-darwin-amd64.sbom.cdx.json"));
     assert.ok(expectedSboms("v0.0.5").includes("anthropic-account-v0.0.5-darwin-amd64.sbom.cdx.json"));
+    assert.ok(expectedSboms("v0.0.5").includes("manvi-proxy-bridge-v0.0.5-linux-amd64.sbom.cdx.json"));
+    assert.ok(expectedSboms("v0.0.5").includes("manvi-proxy-bridge-v0.0.5-linux-arm64.sbom.cdx.json"));
   });
 
   it("rejects a missing binary, an empty file, a zip, and an extra name", () => {
@@ -217,10 +222,12 @@ describe("assets", () => {
     assert.deepEqual(assetProblems(dir, "v0.0.5"), []);
     const body = writeChecksums(dir, "v0.0.5");
     assert.match(body, /^[0-9a-f]{64} {2}manvi-v0\.0\.5-darwin-amd64\n/);
-    assert.equal(body.trim().split("\n").length, 30);
+    assert.equal(body.trim().split("\n").length, 34);
     assert.match(body, / {2}manvi-v0\.0\.5-windows-amd64\.exe\.sbom\.cdx\.json\n/);
     assert.match(body, / {2}manvi-desktop-v0\.0\.5-windows-amd64\.exe\.sbom\.cdx\.json\n/);
     assert.match(body, / {2}anthropic-account-v0\.0\.5-windows-amd64\.exe\.sbom\.cdx\.json\n/);
+    assert.match(body, / {2}manvi-proxy-bridge-v0\.0\.5-linux-amd64\.sbom\.cdx\.json\n/);
+    assert.match(body, / {2}manvi-proxy-bridge-v0\.0\.5-linux-arm64\.sbom\.cdx\.json\n/);
   });
 
   it("with unsigned set, accepts the -UNSIGNED darwin names and refuses the signed ones", () => {

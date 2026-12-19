@@ -46,12 +46,19 @@ export const NOTES_LIMIT = 100_000;
 
 export const BINARIES = Object.freeze(["manvi", "manvi-desktop", "anthropic-account"]);
 
+export const LINUX_ONLY_BINARIES = Object.freeze(["manvi-proxy-bridge"]);
+
 export const TARGETS = Object.freeze([
   "darwin-amd64",
   "darwin-arm64",
   "linux-amd64",
   "linux-arm64",
   "windows-amd64",
+]);
+
+export const LINUX_TARGETS = Object.freeze([
+  "linux-amd64",
+  "linux-arm64",
 ]);
 
 const ZIP_LOCAL = Buffer.from([0x50, 0x4b, 0x03, 0x04]);
@@ -106,7 +113,10 @@ export function sbomName(binary) {
  * @returns {string[]}
  */
 export function expectedBinaries(tag, opts = {}) {
-  return BINARIES.flatMap((name) => TARGETS.map((target) => binaryName(tag, target, { ...opts, name })));
+  return [
+    ...BINARIES.flatMap((name) => TARGETS.map((target) => binaryName(tag, target, { ...opts, name }))),
+    ...LINUX_ONLY_BINARIES.flatMap((name) => LINUX_TARGETS.map((target) => binaryName(tag, target, { ...opts, name }))),
+  ];
 }
 
 /**
@@ -239,8 +249,9 @@ export function assetProblems(dir, tag, opts = {}) {
     }
   }
   expected.forEach((binary, i) => errors.push(...sbomProblems(dir, binary, sboms[i])));
+  const allPrefixes = [...BINARIES, ...LINUX_ONLY_BINARIES];
   for (const entry of readdirSync(dir)) {
-    if (BINARIES.some((name) => entry.startsWith(`${name}-`)) && !expected.includes(entry) && !sboms.includes(entry)) {
+    if (allPrefixes.some((name) => entry.startsWith(`${name}-`)) && !expected.includes(entry) && !sboms.includes(entry)) {
       errors.push(`unexpected release file: ${entry}`);
     }
   }
@@ -458,6 +469,9 @@ export function workflowProblems(sources) {
   }
   if (!buildScript.includes("anthropic-account")) {
     errors.push("release build does not build anthropic-account");
+  }
+  if (!buildScript.includes("manvi-proxy-bridge")) {
+    errors.push("release build does not build manvi-proxy-bridge");
   }
   return errors;
 }
