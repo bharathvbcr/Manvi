@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
+	"github.com/bharathvbcr/Manvi/manvi/internal/winpath"
 )
 
 // ClaudeSandboxConfig describes the lane-scoped filesystem and network rules
@@ -234,18 +235,26 @@ func buildClaudePermissionDenyRules(
 }
 
 func claudePermissionPathPattern(p string) string {
-	norm := strings.TrimRight(strings.TrimSpace(filepath.ToSlash(p)), "/")
-	if norm == "" {
+	stripped := winpath.StripExtendedLengthPrefix(strings.TrimSpace(p))
+	if stripped == "" {
 		return ""
 	}
 	// Per https://code.claude.com/docs/en/permissions, on Windows paths are
-	// normalized to POSIX form before matching: C:\Users\alice becomes
-	// /c/Users/alice, so the absolute rule for it is //c/Users/alice. Emitted
-	// as C:/Users/alice it had no leading slash, which the same table reads as
-	// relative to the current directory, so no deny rule matched the path it
-	// named.
-	if vol := filepath.VolumeName(strings.TrimSpace(p)); len(vol) == 2 && vol[1] == ':' {
-		return "//" + strings.ToLower(vol[:1]) + norm[len(vol):]
+	// normalized to POSIX form before matching: C:\Users\alice (and its
+	// extended-length form \\?\C:\Users\alice) becomes /c/Users/alice, so the
+	// absolute rule for it is //c/Users/alice. Emitted as C:/Users/alice it had
+	// no leading slash, which the same table reads as relative to the current
+	// directory, so no deny rule matched the path it named.
+	if drive, rest, ok := winpath.SplitDrivePrefix(stripped); ok {
+		restNorm := strings.TrimRight(strings.ReplaceAll(rest, `\`, "/"), "/")
+		return "//" + strings.ToLower(string(drive)) + restNorm
+	}
+	norm := strings.TrimRight(filepath.ToSlash(stripped), "/")
+	if strings.HasPrefix(stripped, `\\`) {
+		norm = strings.TrimRight(strings.ReplaceAll(stripped, `\`, "/"), "/")
+	}
+	if norm == "" {
+		return ""
 	}
 	if strings.HasPrefix(norm, "//") {
 		return norm

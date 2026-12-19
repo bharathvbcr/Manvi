@@ -22,6 +22,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/repomap"
+	"mvdan.cc/sh/v3/expand"
 	"mvdan.cc/sh/v3/syntax"
 )
 
@@ -246,10 +247,18 @@ type extractedShellAST struct {
 	parseErr error
 }
 
+// maxBraceExpandedTokensPerClause bounds the total number of tokens produced
+// by Bash brace expansion within a single shell CallExpr clause. Expansions
+// exceeding this cap stop immediately and fail closed as dynamic tokens.
+const maxBraceExpandedTokensPerClause = 64
+
 // extractShellCommands parses command in Bash-compatible mode and walks the
 // entire AST (subshells, brace groups, process/command substitutions,
 // pipelines, logical lists, conditionals, loops, function definitions,
 // assignments, and redirections) to collect every CallExpr invocation.
+// Unquoted Bash brace expressions are lazily expanded up to
+// maxBraceExpandedTokensPerClause tokens per clause; expansions that error or
+// exceed the cap fail closed as dynamic tokens.
 func extractShellCommands(command string) extractedShellAST {
 	parser := syntax.NewParser(syntax.Variant(syntax.LangBash))
 	file, err := parser.Parse(strings.NewReader(command), "")
@@ -262,10 +271,40 @@ func extractShellCommands(command string) extractedShellAST {
 		if !ok || len(call.Args) == 0 {
 			return true
 		}
-		tokens := make([]string, len(call.Args))
-		dynamic := make([]bool, len(call.Args))
-		for i, word := range call.Args {
-			tokens[i], dynamic[i] = wordToShellToken(word)
+		tokens := make([]string, 0, len(call.Args))
+		dynamic := make([]bool, 0, len(call.Args))
+		expandedTotal := 0
+		for _, word := range call.Args {
+			if !syntax.SplitBraces(word) {
+				tok, dyn := wordToShellToken(word)
+				tokens = append(tokens, tok)
+				dynamic = append(dynamic, dyn)
+				continue
+			}
+			var wordTokens []string
+			var wordDyn []bool
+			failClosed := false
+			for expanded, expErr := range expand.BracesSeq(nil, word) {
+				if expErr != nil {
+					failClosed = true
+					break
+				}
+				expandedTotal++
+				if expandedTotal > maxBraceExpandedTokensPerClause {
+					failClosed = true
+					break
+				}
+				tok, dyn := wordToShellToken(expanded)
+				wordTokens = append(wordTokens, tok)
+				wordDyn = append(wordDyn, dyn)
+			}
+			if failClosed || len(wordTokens) == 0 {
+				tokens = append(tokens, "")
+				dynamic = append(dynamic, true)
+				continue
+			}
+			tokens = append(tokens, wordTokens...)
+			dynamic = append(dynamic, wordDyn...)
 		}
 		out.commands = append(out.commands, extractedShellCommand{
 			tokens:  tokens,
@@ -278,12 +317,13 @@ func extractShellCommands(command string) extractedShellAST {
 
 // wordToShellToken converts a parsed shell Word into its statically resolved
 // argument string and reports whether any part of the word relies on dynamic
-// expansion (parameter expansion, command/process/arithmetic substitution, or
-// extended globbing) that cannot be resolved statically.
+// expansion (parameter expansion, command/process/arithmetic substitution,
+// brace expansion, or extended globbing) that cannot be resolved statically.
 func wordToShellToken(word *syntax.Word) (string, bool) {
 	if word == nil {
 		return "", false
 	}
+	syntax.SplitBraces(word)
 	var b strings.Builder
 	dynamic := false
 	for _, part := range word.Parts {
@@ -335,6 +375,9 @@ func appendWordPart(b *strings.Builder, part syntax.WordPart, inDoubleQuotes boo
 	case *syntax.ProcSubst:
 		b.WriteString(p.Op.String())
 		b.WriteString("...)")
+		return true
+	case *syntax.BraceExp:
+		b.WriteString("{...}")
 		return true
 	default:
 		b.WriteString("$")
@@ -470,9 +513,10 @@ func parseHexEscape(s string, maxDigits int) (uint32, int) {
 }
 
 // isRemotePRMutationCommand reports whether any command invocation in the
-// parsed Bash AST merges or closes a pull request on the remote (`gh pr merge`,
-// `gh pr close`, or a mutating `gh api` call). It fails closed on shell syntax
-// errors or dynamic command words that cannot be resolved statically.
+// parsed Bash AST merges, closes, or mutates a pull request on the remote
+// (`gh pr merge`, `gh pr close`, `gh issue close`, or a mutating `gh api`
+// call). It fails closed on shell syntax errors or dynamic command words that
+// cannot be resolved statically.
 func isRemotePRMutationCommand(command string) bool {
 	ast := extractShellCommands(command)
 	if ast.parseErr != nil {
@@ -486,9 +530,10 @@ func isRemotePRMutationCommand(command string) bool {
 	return false
 }
 
-// clauseInvokesRemotePRMutation reports whether one shell command merges or
-// closes a pull request on the remote: `gh pr merge`, `gh pr close`, or a
-// `gh api` call that does the same through the REST or GraphQL surface.
+// clauseInvokesRemotePRMutation reports whether one shell command merges,
+// closes, or mutates a pull request on the remote: `gh pr merge`,
+// `gh pr close`, `gh issue close`, or a `gh api` call that does the same
+// through the REST or GraphQL surface.
 func clauseInvokesRemotePRMutation(tokens []string, dynamic []bool) bool {
 	unwrapped, unwrappedDyn, failClosed := unwrapCommandWrappers(tokens, dynamic)
 	if failClosed {
@@ -538,6 +583,22 @@ func clauseInvokesRemotePRMutation(tokens []string, dynamic []bool) bool {
 			return true
 		}
 		return i < len(unwrapped) && (unwrapped[i] == "merge" || unwrapped[i] == "close")
+	case "issue":
+		i++
+		for i < len(unwrapped) && strings.HasPrefix(unwrapped[i], "-") {
+			if unwrapped[i] == "--" {
+				i++
+				break
+			}
+			if (unwrapped[i] == "-R" || unwrapped[i] == "--repo") && i+1 < len(unwrapped) {
+				i++
+			}
+			i++
+		}
+		if i < len(unwrapped) && unwrappedDyn[i] {
+			return true
+		}
+		return i < len(unwrapped) && unwrapped[i] == "close"
 	case "api":
 		if slices.Contains(unwrappedDyn[i+1:], true) {
 			return true
@@ -566,9 +627,10 @@ var (
 	})
 )
 
-// graphqlPRMutations are the GraphQL mutations that merge, close or queue the
-// merge of a pull request. Matched case-insensitively against the query text.
-var graphqlPRMutations = []string{"mergepullrequest", "closepullrequest", "enablepullrequestautomerge"}
+// graphqlPRMutations are the GraphQL mutations that merge, close, update, or
+// queue the merge of a pull request. Matched case-insensitively against the
+// query text.
+var graphqlPRMutations = []string{"mergepullrequest", "closepullrequest", "enablepullrequestautomerge", "updatepullrequest"}
 
 // ghAPIMutatesPullRequest decides, fail-closed, whether the arguments of a
 // `gh api` call merge or close a pull request. A body the policy cannot read
@@ -621,8 +683,13 @@ func ghAPIMutatesPullRequest(args []string) bool {
 			method = "POST" // gh sends a request with fields or --input as POST
 		}
 	}
-	endpoint = strings.TrimPrefix(endpoint, "https://")
-	endpoint = strings.TrimPrefix(endpoint, "http://")
+	lowerEndpoint := strings.ToLower(endpoint)
+	switch {
+	case strings.HasPrefix(lowerEndpoint, "https://"):
+		endpoint = endpoint[len("https://"):]
+	case strings.HasPrefix(lowerEndpoint, "http://"):
+		endpoint = endpoint[len("http://"):]
+	}
 	if q := strings.IndexAny(endpoint, "?#"); q >= 0 {
 		endpoint = endpoint[:q]
 	}
@@ -630,7 +697,12 @@ func ghAPIMutatesPullRequest(args []string) bool {
 		endpoint = endpoint[slash:] // drop the host
 	}
 	endpoint = strings.Trim(endpoint, "/")
-	endpoint = strings.TrimPrefix(endpoint, "api/v3/") // GitHub Enterprise REST prefix
+	if len(endpoint) >= len("api/v3/") && strings.EqualFold(endpoint[:len("api/v3/")], "api/v3/") {
+		endpoint = endpoint[len("api/v3/"):] // GitHub Enterprise REST prefix
+	}
+	if strings.EqualFold(endpoint, "api/graphql") || strings.EqualFold(endpoint, "graphql") {
+		endpoint = "graphql"
+	}
 
 	if endpoint == "graphql" {
 		if unreadable {
@@ -642,7 +714,7 @@ func ghAPIMutatesPullRequest(args []string) bool {
 				return true
 			}
 		}
-		return strings.Contains(query, "updatepullrequest") && strings.Contains(query, "closed")
+		return false
 	}
 	if pullMergePath().MatchString(endpoint) {
 		return true
@@ -1228,8 +1300,8 @@ var errCommandRootMissing = errors.New(
 // checkFile evaluates one write.
 func (s *Server) checkFile(raw json.RawMessage) (any, *Error) {
 	var p FileCheckParams
-	if err := json.Unmarshal(raw, &p); err != nil {
-		return nil, badRequest("policy.check.file params: %v", err)
+	if e := decodeParams(raw, OpPolicyCheckFile, &p); e != nil {
+		return nil, e
 	}
 	if p.Root == "" {
 		return nil, badRequest("policy.check.file requires a root; without one the outside-root rung cannot run")
@@ -1461,8 +1533,8 @@ func findCodeGraphArtifact(root string) (string, os.FileInfo) {
 // checkCommand evaluates one command.
 func (s *Server) checkCommand(raw json.RawMessage) (any, *Error) {
 	var p CommandCheckParams
-	if err := json.Unmarshal(raw, &p); err != nil {
-		return nil, badRequest("policy.check.command params: %v", err)
+	if e := decodeParams(raw, OpPolicyCheckCommand, &p); e != nil {
+		return nil, e
 	}
 
 	// Root is optional on the wire; empty keeps the fail-closed behaviour in
@@ -2114,14 +2186,17 @@ func validatePolicyBundleSpec(spec *PolicyBundleSpec) error {
 
 func parsePolicyBundleSpecJSON(raw string) (PolicyBundleSpec, error) {
 	var composite CompositePolicyBundlePayload
-	if err := json.Unmarshal([]byte(raw), &composite); err == nil && composite.ExecutionPolicy != nil {
+	if err := decodeWireParams(json.RawMessage(raw), &composite); err != nil {
+		return PolicyBundleSpec{}, fmt.Errorf("malformed policy bundle JSON: %w", err)
+	}
+	if composite.ExecutionPolicy != nil {
 		if err := validatePolicyBundleSpec(composite.ExecutionPolicy); err != nil {
 			return PolicyBundleSpec{}, err
 		}
 		return *composite.ExecutionPolicy, nil
 	}
 	var spec PolicyBundleSpec
-	if err := json.Unmarshal([]byte(raw), &spec); err != nil {
+	if err := decodeWireParams(json.RawMessage(raw), &spec); err != nil {
 		return PolicyBundleSpec{}, fmt.Errorf("malformed policy bundle JSON: %w", err)
 	}
 	if err := validatePolicyBundleSpec(&spec); err != nil {
@@ -2136,8 +2211,8 @@ func parsePolicyBundleSpecJSON(raw string) (PolicyBundleSpec, error) {
 // mutating any previously applied bundle.
 func (s *Server) verifyAndApplyBundle(raw json.RawMessage) (any, *Error) {
 	var p PolicyBundleVerifyAndApplyParams
-	if err := json.Unmarshal(raw, &p); err != nil {
-		return nil, badRequest("policy.bundle.verify_and_apply params: %v", err)
+	if e := decodeParams(raw, OpPolicyBundleVerifyAndApply, &p); e != nil {
+		return nil, e
 	}
 	spaceID := strings.TrimSpace(p.SpaceID)
 	if spaceID == "" || hasControlChar(spaceID) {

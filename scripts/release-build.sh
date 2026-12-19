@@ -212,11 +212,36 @@ fi
 "dist/${account_out}" version >/dev/null
 footprint_gate --binary "dist/${account_out}" --kind account --os "$goos" --arch "$goarch" --skip-startup --skip-bench
 
+bridge_out=""
+if [[ "$goos" == linux ]]; then
+  # manvi-proxy-bridge is pure Go, statically linked for read-only mount into
+  # Linux --network=none containers under EgressAllowlist.
+  bridge_out="manvi-proxy-bridge-${version}-linux-${goarch}"
+  CGO_ENABLED=0 go -C manvi build \
+    -trimpath \
+    -ldflags "-s -w" \
+    -o "../dist/${bridge_out}" \
+    ./cmd/manvi-proxy-bridge
+  test -s "dist/${bridge_out}"
+  if ! file "dist/${bridge_out}" | grep -q "statically linked"; then
+    echo "dist/${bridge_out} is not statically linked:" >&2
+    file "dist/${bridge_out}" >&2
+    exit 1
+  fi
+fi
+
 if [[ -n "${GITHUB_ENV:-}" ]]; then
   printf 'artifact=%s\n' "$out" >> "$GITHUB_ENV"
   printf 'rust_triple=%s\n' "${rust_triple:-}" >> "$GITHUB_ENV"
   printf 'desktop_artifact=%s\n' "$desktop_out" >> "$GITHUB_ENV"
   printf 'desktop_rust_target=%s\n' "$desktop_triple" >> "$GITHUB_ENV"
   printf 'account_artifact=%s\n' "$account_out" >> "$GITHUB_ENV"
+  if [[ -n "$bridge_out" ]]; then
+    printf 'bridge_artifact=%s\n' "$bridge_out" >> "$GITHUB_ENV"
+  fi
 fi
-echo "built dist/${out}, dist/${desktop_out}, and dist/${account_out}"
+if [[ -n "$bridge_out" ]]; then
+  echo "built dist/${out}, dist/${desktop_out}, dist/${account_out}, and dist/${bridge_out}"
+else
+  echo "built dist/${out}, dist/${desktop_out}, and dist/${account_out}"
+fi

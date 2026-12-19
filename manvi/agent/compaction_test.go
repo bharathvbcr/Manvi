@@ -816,3 +816,268 @@ func TestTokenCacheStaysBoundedOverALongSession(t *testing.T) {
 		t.Fatalf("fixture must push more than %d distinct images through the cache", maxCachedImages)
 	}
 }
+
+type nonReplayableScriptedProvider struct {
+	*scriptedProvider
+}
+
+func (p *nonReplayableScriptedProvider) ReplayableOn(_, _ string) bool { return false }
+
+// TestLoopCachesPrefixForNonReplayableProviderWithProvenance verifies that a
+// multi-step Loop turn on a native-tool provider whose reasoning is not
+// replayable (and whose AssistantProvenance is preserved by FilterReplayHistoryFor)
+// shares l.tokenCache between compactPrepared and streamResponse without
+// invalidating cached assistant entries on replayable mismatch.
+func TestLoopCachesPrefixForNonReplayableProviderWithProvenance(t *testing.T) {
+	var msgCounts int
+	prevMsgHook := onCountMessageBlocks
+	onCountMessageBlocks = func(llm.Message) { msgCounts++ }
+	t.Cleanup(func() { onCountMessageBlocks = prevMsgHook })
+
+	b := bus.New()
+	reg := tools.NewRegistry(b)
+	if err := reg.Register(tools.Tool{
+		Schema: llm.ToolSchema{
+			Name:        "echo_tool",
+			Description: "echoes input",
+			InputSchema: json.RawMessage(`{"type":"object","properties":{"v":{"type":"string"}}}`),
+		},
+		Handler: func(context.Context, tools.Call) tools.Result {
+			return tools.Result{Text: "tool output line\n"}
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	const modelName = "non-replayable-model"
+	prov := &nonReplayableScriptedProvider{
+		scriptedProvider: &scriptedProvider{
+			window: 128000,
+			maxOut: 4096,
+			respond: func(call int, _ llm.Request) (llm.Response, error) {
+				provMeta := &llm.AssistantProvenance{Provider: "scripted", Model: modelName}
+				switch call {
+				case 1:
+					return llm.Response{
+						Message: llm.Message{
+							Role: llm.RoleAssistant,
+							Content: []llm.ContentBlock{
+								llm.ReasoningBlock{Text: "step 1 private reasoning"},
+								llm.ToolCallBlock{ID: "c1", Name: "echo_tool", Arguments: json.RawMessage(`{"v":"one"}`)},
+							},
+							Provenance: provMeta,
+						},
+						Usage: llm.Usage{InputTokens: 100, OutputTokens: 10},
+					}, nil
+				case 2:
+					return llm.Response{
+						Message: llm.Message{
+							Role: llm.RoleAssistant,
+							Content: []llm.ContentBlock{
+								llm.ReasoningBlock{Text: "step 2 private reasoning"},
+								llm.ToolCallBlock{ID: "c2", Name: "echo_tool", Arguments: json.RawMessage(`{"v":"two"}`)},
+							},
+							Provenance: provMeta,
+						},
+						Usage: llm.Usage{InputTokens: 150, OutputTokens: 10},
+					}, nil
+				default:
+					return llm.Response{
+						Message: llm.Message{
+							Role: llm.RoleAssistant,
+							Content: []llm.ContentBlock{
+								llm.ReasoningBlock{Text: "step 3 private reasoning"},
+								llm.TextBlock{Text: "all done"},
+							},
+							Provenance: provMeta,
+						},
+						Usage: llm.Usage{InputTokens: 200, OutputTokens: 10},
+					}, nil
+				}
+			},
+		},
+	}
+
+	log := session.NewLog()
+	loop, err := NewLoop(Config{
+		Provider:     prov,
+		Model:        modelName,
+		SystemPrompt: "you are a helpful coding assistant",
+		MaxSteps:     6,
+	}, b, log, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := loop.Run(context.Background(), userMsg("run two tools"))
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if out.Steps != 3 {
+		t.Fatalf("Steps = %d, want 3", out.Steps)
+	}
+	// 5 unique messages across the 3 steps: user, asst(c1), res(c1), asst(c2), res(c2).
+	// Before aligning streamResponse's CompactionTarget, assistant messages with
+	// preserved AssistantProvenance flipped replayable=false -> true -> false on
+	// every step and were recounted repeatedly.
+	if msgCounts != 5 {
+		t.Errorf("message blocks counted %d times across 3-step turn, want 5 (once per unique message)", msgCounts)
+	}
+
+	lastReq := prov.requests[len(prov.requests)-1]
+	target := CompactionTarget{Provider: prov, Model: modelName, TextOnlyToolHistory: false}
+	plan := PlanCompactionFor(lastReq.Messages, lastReq.System, lastReq.Tools, Budget{ContextWindow: 128000, ReservedOutput: 4096}, nil, nil, target)
+	if loop.lastEstimate != plan.Before {
+		t.Errorf("lastEstimate = %d, PlanCompactionFor.Before = %d (want zero drift)", loop.lastEstimate, plan.Before)
+	}
+}
+
+type textOnlyNonReplayableStub struct {
+	name string
+}
+
+func (p textOnlyNonReplayableStub) Name() string { return p.name }
+func (p textOnlyNonReplayableStub) Stream(context.Context, llm.Request) (llm.Stream, error) {
+	return nil, nil
+}
+func (p textOnlyNonReplayableStub) Capability(string) (llm.Capability, bool) {
+	return llm.Capability{}, false
+}
+func (p textOnlyNonReplayableStub) ReplayableOn(_, _ string) bool { return false }
+func (p textOnlyNonReplayableStub) RequiresTextOnlyToolHistory(context.Context, string) bool {
+	return true
+}
+
+// TestCountRequestTokensForMatchesLoweredWireHistory verifies that
+// CountRequestTokensFor and TokenCache.CountRequestTokensFor with
+// TextOnlyToolHistory == true match CountRequestTokens on the actual
+// llm.PrepareHistoryFor wire output, including lowered tool blocks, IsError
+// formatting, and adjacent RoleUser coalescing across emptied non-replayable
+// assistant messages.
+func TestCountRequestTokensForMatchesLoweredWireHistory(t *testing.T) {
+	prov := textOnlyNonReplayableStub{name: "local"}
+	const modelName = "qwen2.5-coder"
+	provMeta := &llm.AssistantProvenance{Provider: "local", Model: modelName}
+	imgBytes := pngOf(t, 64, 64)
+
+	msgs := []llm.Message{
+		{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "inspect repo"}}},
+		{
+			Role: llm.RoleAssistant,
+			Content: []llm.ContentBlock{
+				llm.TextBlock{Text: "Checking files."},
+				llm.ReasoningBlock{Text: "private reasoning stripped on wire"},
+				llm.ToolCallBlock{ID: "c1", Name: "read_file", Arguments: json.RawMessage(`{ "path" : "a.go" }`)},
+			},
+			Provenance: provMeta,
+		},
+		{
+			Role: llm.RoleUser,
+			Content: []llm.ContentBlock{
+				llm.ToolResultBlock{ToolCallID: "c1", Content: []llm.ContentBlock{llm.TextBlock{Text: "package main\n"}}},
+			},
+		},
+		// Empty non-replayable assistant message dropped by filterReplayHistory:
+		// must not block coalescing between the lowered tool result above and
+		// the following text-only user message.
+		{
+			Role: llm.RoleAssistant,
+			Content: []llm.ContentBlock{
+				llm.ReasoningBlock{Text: "truncated inside think block"},
+			},
+			Provenance: provMeta,
+		},
+		{
+			Role: llm.RoleUser,
+			Content: []llm.ContentBlock{
+				llm.TextBlock{Text: "now check the error case"},
+			},
+		},
+		{
+			Role: llm.RoleAssistant,
+			Content: []llm.ContentBlock{
+				llm.ToolCallBlock{ID: "c2", Name: "run_cmd", Arguments: json.RawMessage(`{"cmd":"test"}`)},
+			},
+			Provenance: provMeta,
+		},
+		{
+			Role: llm.RoleUser,
+			Content: []llm.ContentBlock{
+				llm.ToolResultBlock{
+					ToolCallID: "c2",
+					IsError:    true,
+					Content:    []llm.ContentBlock{llm.TextBlock{Text: "exit status 1"}},
+				},
+			},
+		},
+		// Consecutive text-only tool result coalesces with the error result above.
+		{
+			Role: llm.RoleUser,
+			Content: []llm.ContentBlock{
+				llm.ToolResultBlock{ToolCallID: "c3", Content: nil},
+			},
+		},
+		// Multimodal tool result carries an ImageBlock extra so it does not coalesce.
+		{
+			Role: llm.RoleUser,
+			Content: []llm.ContentBlock{
+				llm.ToolResultBlock{
+					ToolCallID: "c4",
+					Content: []llm.ContentBlock{
+						llm.TextBlock{Text: "screenshot"},
+						llm.ImageBlock{MediaType: "image/png", Data: imgBytes},
+					},
+				},
+			},
+		},
+		{
+			Role: llm.RoleUser,
+			Content: []llm.ContentBlock{
+				llm.TextBlock{Text: "thanks"},
+			},
+		},
+	}
+
+	toolSchemas := []llm.ToolSchema{
+		{Name: "read_file", Description: "read a file", InputSchema: json.RawMessage(`{"type":"object"}`)},
+	}
+	const sys = "you are a careful coding assistant"
+
+	wireMsgs, _ := llm.PrepareHistoryFor(msgs, prov, modelName)
+	wantWire := CountRequestTokens(sys, toolSchemas, wireMsgs)
+
+	target := CompactionTarget{
+		Provider:            prov,
+		Model:               modelName,
+		TextOnlyToolHistory: true,
+	}
+	gotStateless := CountRequestTokensFor(sys, toolSchemas, msgs, target)
+	if gotStateless != wantWire {
+		t.Fatalf("CountRequestTokensFor = %d, wire CountRequestTokens = %d (want exact match)", gotStateless, wantWire)
+	}
+
+	var cache TokenCache
+	gotCachedFirst := cache.CountRequestTokensFor(sys, toolSchemas, msgs, target)
+	gotCachedSecond := cache.CountRequestTokensFor(sys, toolSchemas, msgs, target)
+	if gotCachedFirst != wantWire || gotCachedSecond != wantWire {
+		t.Fatalf("TokenCache.CountRequestTokensFor = (%d, %d), want %d", gotCachedFirst, gotCachedSecond, wantWire)
+	}
+
+	// Flipping IsError on a cached ToolResultBlock must invalidate the cache entry.
+	flipped := append([]llm.Message(nil), msgs...)
+	flipped[6] = llm.Message{
+		Role: llm.RoleUser,
+		Content: []llm.ContentBlock{
+			llm.ToolResultBlock{
+				ToolCallID: "c2",
+				IsError:    false,
+				Content:    []llm.ContentBlock{llm.TextBlock{Text: "exit status 1"}},
+			},
+		},
+	}
+	wireFlipped, _ := llm.PrepareHistoryFor(flipped, prov, modelName)
+	wantFlipped := CountRequestTokens(sys, toolSchemas, wireFlipped)
+	if got := cache.CountRequestTokensFor(sys, toolSchemas, flipped, target); got != wantFlipped {
+		t.Fatalf("after IsError flip: cached = %d, wire = %d", got, wantFlipped)
+	}
+}
