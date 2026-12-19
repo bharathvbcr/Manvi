@@ -537,6 +537,19 @@ with tempfile.TemporaryDirectory() as root:
           "NaN" not in open(out).read() and "Infinity" not in open(out).read())
     doc = json.load(open(out))
 
+    # A Windows console's code page (cp1252) has no "Δ": every report with a
+    # delta section died there with UnicodeEncodeError before it wrote its
+    # --json-out. Forcing that encoding reproduces it on any OS.
+    out_cp = os.path.join(root, "r-cp1252.json")
+    r = subprocess.run([sys.executable, os.path.join(HERE, "compare.py"),
+                        "--tag", "hard", "--json-out", out_cp, "--coverage-trials", "200"],
+                       capture_output=True, cwd=HERE,
+                       env=dict(os.environ, MH_RESULTS=root, PYTHONIOENCODING="cp1252"))
+    check("a cp1252 console still gets the whole report",
+          r.returncode == 0 and "Δ".encode("utf-8") in r.stdout,
+          r.stderr[-400:].decode("utf-8", "replace"))
+    check("a cp1252 console still gets the json report", os.path.exists(out_cp))
+
     # B4/B5: the numbers that say how to read the intervals.
     check("report carries a coverage block", "coverage" in doc)
     check("coverage states nominal and measured",

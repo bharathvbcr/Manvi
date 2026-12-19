@@ -49,7 +49,7 @@ PROTOCOL_BOUNDARIES = [
 ]
 
 # Terminal-Bench trial_name pattern: `<task_id>.<attempt>-of-<total>.<timestamp>`
-_TRIAL_REP_RE = re.compile(r"\.(\d+)-of-\d+\.")
+_TRIAL_REP_RE = re.compile(r"\.(\d+)-of-(\d+)\.")
 _SAFE_SLUG_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
@@ -113,7 +113,12 @@ def _coerce_nonneg_float(val: Any) -> Optional[float]:
     return None
 
 
-def _infer_rep(trial: Dict[str, Any], default_rep: Optional[int]) -> int:
+def _infer_rep(
+    trial: Dict[str, Any],
+    default_rep: Optional[int],
+    rep_offset: int = 0,
+    prefer_dir_rep: bool = False,
+) -> int:
     """Determine 0-based repeat index for a trial."""
     if "rep" in trial and trial["rep"] is not None:
         rep = trial["rep"]
@@ -128,10 +133,13 @@ def _infer_rep(trial: Dict[str, Any], default_rep: Optional[int]) -> int:
         m = _TRIAL_REP_RE.search(trial_name)
         if m:
             attempt = int(m.group(1))
-            return max(0, attempt - 1)
+            total = int(m.group(2))
+            if total == 1 and prefer_dir_rep and default_rep is not None:
+                return default_rep
+            return max(0, attempt - 1) + rep_offset
     if default_rep is not None:
         return default_rep
-    return 0
+    return rep_offset
 
 
 def _map_stop_reason(trial: Dict[str, Any], traj: Optional[Dict[str, Any]]) -> str:
@@ -319,12 +327,12 @@ def import_terminal_bench_run(
             if trial.get("agent_version"):
                 observed_harness_versions.add(str(trial["agent_version"]).strip())
 
-            rep = _infer_rep(trial, default_rep=default_rep)
-            if len(input_dirs) > 1 and "rep" not in trial and not (
-                isinstance(trial.get("trial_name"), str)
-                and _TRIAL_REP_RE.search(trial["trial_name"])
-            ):
-                rep = dir_idx + rep_offset
+            rep = _infer_rep(
+                trial,
+                default_rep=default_rep,
+                rep_offset=rep_offset,
+                prefer_dir_rep=len(input_dirs) > 1,
+            )
             all_loaded.append((Path(in_dir), meta, trial, traj, rep))
 
     # Resolve & validate split ID (fail closed on mixed or missing splits).
