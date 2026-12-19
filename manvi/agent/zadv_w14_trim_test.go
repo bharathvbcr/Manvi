@@ -7,6 +7,7 @@ import (
 
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/session"
+	"github.com/bharathvbcr/Manvi/manvi/session/sessiontest"
 )
 
 // trimFiller bloats the saved file without touching what a request replays: a
@@ -54,7 +55,7 @@ func TestAdvTrimmedSessionReplaysNoBlockSignedBeforeTheTrim(t *testing.T) {
 	if err := c.reg.Register(echoTool("echo", "echo", nil)); err != nil {
 		t.Fatal(err)
 	}
-	store := session.NewStore(t.TempDir())
+	store := sessiontest.NewStore(t, t.TempDir())
 	id, err := session.NewID()
 	if err != nil {
 		t.Fatal(err)

@@ -398,17 +398,25 @@ function renderSessionTable(run, relResultsBase) {
   const summaryLink = `[summary.json](${relResultsBase}/${run.run_id}/summary.json)`;
   const statDesc = `${run.primary_statistic}-of-${run.repeat_count}${run.interleaved ? " interleaved" : ""}`;
 
-  return [
+  const lines = [
     `#### Session \`${run.session_id}\` (${run.run_date}, ${statDesc})`,
     "",
     `- **Title:** ${run.title}`,
+    `- **Provider:** \`${run.provider}\``,
     `- **Corpora:** ${run.corpora.map((c) => c.name).join(", ")}`,
     `- **Raw data:** ${reportLink} · ${summaryLink}`,
     "",
     `| Corpus | Stage | ${toolHeaders.join(" | ")} |`,
     `|---|---|${toolIds.map(() => "---:").join("|")}|`,
     ...rows,
-  ].join("\n");
+  ];
+  if (Array.isArray(run.notes) && run.notes.length > 0) {
+    lines.push("");
+    for (const note of run.notes) {
+      lines.push(`- ${note}`);
+    }
+  }
+  return lines.join("\n");
 }
 
 /**

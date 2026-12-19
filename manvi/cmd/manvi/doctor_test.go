@@ -285,6 +285,10 @@ func TestDoctorStoreActiveLeasesErrorReportedAsDegraded(t *testing.T) {
 	stub := filepath.Join(stubDir, "dcstore")
 	script := fmt.Sprintf(`#!/bin/sh
 for arg in "$@"; do
+  if [ "$arg" = "--version" ]; then
+    printf '{"ok":true,"id":"dcstore","component":"dc-store","version":"0.2.5","schema_version":%d,"workbench_schema":%d}\n'
+    exit 0
+  fi
   if [ "$arg" = "serve" ]; then
     printf '{"ok":false,"error":"serve unsupported"}\n'
     exit 1
@@ -296,10 +300,18 @@ for arg in "$@"; do
 done
 printf '{"ok":false,"error":"database is locked"}\n'
 exit 1
-`, store.SchemaVersion)
+`, store.SchemaVersion, expectedDCStoreWorkbenchSchema, store.SchemaVersion)
 	if err := os.WriteFile(stub, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	compatStub := writeCompatScript(t, stubDir, "dc-compat", fmt.Sprintf(`
+if [ "$1" = "--version" ]; then
+  printf '{"ok":true,"id":"dc-compat","component":"dc-compat","version":"0.2.5","protocol_version":%d,"manifest_digest":"%s"}\n'
+  exit 0
+fi
+printf '{"ok":true,"protocol_version":%d,"manifest_digest":"%s","verifier_version":"0.2.5","results":[{"name":"dcstore","path":"%s","ok":true,"status":"compatible","expected":{"schema_version":11,"workbench_schema":19},"reported":{"schema_version":11,"workbench_schema":19},"mismatches":[],"missing_fields":[],"detail":"dcstore compatibility verified against manifest"}]}\n'
+`, compatProtocolVersion, compatManifestDigest, compatProtocolVersion, compatManifestDigest, stub))
+	t.Setenv(envCompatBinary, compatStub)
 	t.Setenv("MANVI_STORE_BINARY", stub)
 
 	reg, err := newRegistry("")
