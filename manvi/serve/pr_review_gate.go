@@ -323,7 +323,7 @@ func writePRGateSection(b *strings.Builder, r prgate.Report) {
 // review left out because they did not change since the last review. This run
 // did not read them and cannot see what the earlier review found in them, so
 // it cannot say the pull request as a whole has no concerns.
-func prVerdict(gate prgate.Report, completed, total int, findings []dc.ReviewFinding, filesOmitted int, unanchored []string, reviewersAtCap int, incrementalFrom string, filesSkipped int, checks []PRVerificationCheck) PRReviewVerdict {
+func prVerdict(gate prgate.Report, completed, total int, findings []dc.ReviewFinding, filesOmitted int, unanchored []string, reviewersAtCap int, incrementalFrom string, filesSkipped int, checks []PRVerificationCheck, impact *PRDevMapImpact, devmapCtx *PRDevMapContext) PRReviewVerdict {
 	rank := map[string]int{PRVerdictNoConcerns: 0, PRVerdictNeedsReview: 1, PRVerdictChangesRequired: 2}
 	v := PRReviewVerdict{Recommendation: PRVerdictNoConcerns, DecidedBy: []string{}}
 	raise := func(to, why string) {
@@ -365,6 +365,52 @@ func prVerdict(gate prgate.Report, completed, total int, findings []dc.ReviewFin
 			}
 			raise(PRVerdictNeedsReview, why)
 		}
+	}
+	if impact != nil {
+		switch impact.Status {
+		case PRDevMapImpactFailed:
+			why := "devmap blast failed"
+			if strings.TrimSpace(impact.Reason) != "" {
+				why += ": " + strings.TrimSpace(impact.Reason)
+			}
+			raise(PRVerdictNeedsReview, why)
+		case PRDevMapImpactUsed:
+			if !impact.Complete || impact.Unattributed > 0 || impact.Unavailable > 0 {
+				raise(PRVerdictNeedsReview, fmt.Sprintf("devmap blast incomplete (%d unattributed, %d unavailable)", impact.Unattributed, impact.Unavailable))
+			}
+			if len(impact.CoverageGaps) > 0 {
+				raise(PRVerdictNeedsReview, fmt.Sprintf("devmap blast reported %d coverage gap(s)", len(impact.CoverageGaps)))
+			}
+		}
+	}
+	if devmapCtx != nil {
+		checkPart := func(name string, p *PRDevMapContextPart) {
+			if p == nil {
+				return
+			}
+			if p.Status == PRDevMapImpactFailed {
+				why := fmt.Sprintf("devmap %s failed", name)
+				if strings.TrimSpace(p.Reason) != "" {
+					why += ": " + strings.TrimSpace(p.Reason)
+				}
+				raise(PRVerdictNeedsReview, why)
+			}
+			if p.Truncated || p.Hidden > 0 {
+				raise(PRVerdictNeedsReview, fmt.Sprintf("devmap %s truncated", name))
+			}
+			if wi := strings.TrimSpace(p.WalkIncomplete); wi != "" {
+				raise(PRVerdictNeedsReview, fmt.Sprintf("devmap %s walk incomplete (%s)", name, wi))
+			}
+			if len(p.CoverageGaps) > 0 {
+				raise(PRVerdictNeedsReview, fmt.Sprintf("devmap %s reported %d coverage gap(s)", name, len(p.CoverageGaps)))
+			}
+		}
+		checkPart("clones", &devmapCtx.Clones)
+		checkPart("skeletons", &devmapCtx.Skeletons)
+		checkPart("traces", devmapCtx.Traces)
+		checkPart("dead", devmapCtx.Dead)
+		checkPart("suspects", devmapCtx.Suspects)
+		checkPart("slices", devmapCtx.Slices)
 	}
 	if n := len(gate.Degraded); n > 0 {
 		codes := make([]string, 0, n)
