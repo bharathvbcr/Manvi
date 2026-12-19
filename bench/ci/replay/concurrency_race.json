@@ -70,13 +70,13 @@
         "content": [
           {
             "kind": "text",
-            "text": "Updated bqueue.py to satisfy the concurrency_race specification."
+            "text": "Fixed bounded queue concurrency race in bqueue.py."
           }
         ]
       },
       "stop_reason": "end_turn",
       "usage": {
-        "input_tokens": 520,
+        "input_tokens": 738,
         "output_tokens": 28
       },
       "decoding": {}

@@ -70,13 +70,13 @@
         "content": [
           {
             "kind": "text",
-            "text": "Updated parse.py to satisfy the pratt_parse specification."
+            "text": "Fixed Pratt expression parser precedence and associativity in parse.py."
           }
         ]
       },
       "stop_reason": "end_turn",
       "usage": {
-        "input_tokens": 520,
+        "input_tokens": 1065,
         "output_tokens": 28
       },
       "decoding": {}

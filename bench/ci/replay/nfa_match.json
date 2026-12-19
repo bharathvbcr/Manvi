@@ -70,13 +70,13 @@
         "content": [
           {
             "kind": "text",
-            "text": "Updated nfa.py to satisfy the nfa_match specification."
+            "text": "Fixed NFA regex matching in nfa.py."
           }
         ]
       },
       "stop_reason": "end_turn",
       "usage": {
-        "input_tokens": 520,
+        "input_tokens": 1257,
         "output_tokens": 28
       },
       "decoding": {}

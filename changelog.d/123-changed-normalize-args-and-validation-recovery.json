@@ -1,0 +1,8 @@
+{
+  "kind": "changed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "Tool argument validation now applies schema-guided benign normalization before strict validation across native tools, `devcouncil_batch` (envelope `max_lines`/`match` and inner `args`), and MCP tools: optional `null` object properties are stripped when `null` is not allowed, and unambiguous stringified `integer`, `number`, and `boolean` scalars are coerced while preserving strict rejection for required `null`s, lossy coercions, unknown keys, range/enum violations, and ambiguous combinators. Genuine schema validation rejections now set `tools.Result.SchemaError` and feed `malformedCtrl.observe` in the agent loop so repeated failures trigger core-tool narrowing, effort escalation, and `MalformedExhausted` without affecting ordinary runtime tool errors."
+}

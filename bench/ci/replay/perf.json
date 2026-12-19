@@ -70,13 +70,13 @@
         "content": [
           {
             "kind": "text",
-            "text": "Updated dedupe.py to satisfy the perf specification."
+            "text": "Optimized deduplication to linear time in dedupe.py."
           }
         ]
       },
       "stop_reason": "end_turn",
       "usage": {
-        "input_tokens": 520,
+        "input_tokens": 500,
         "output_tokens": 28
       },
       "decoding": {}

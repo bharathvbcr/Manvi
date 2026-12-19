@@ -59,7 +59,7 @@
       "stop_reason": "tool_use",
       "usage": {
         "input_tokens": 360,
-        "output_tokens": 1200
+        "output_tokens": 1764
       },
       "decoding": {}
     },
@@ -70,13 +70,13 @@
         "content": [
           {
             "kind": "text",
-            "text": "Updated rewrite.py to satisfy the ast_transformer specification."
+            "text": "Fixed AST transformer rewrites in rewrite.py."
           }
         ]
       },
       "stop_reason": "end_turn",
       "usage": {
-        "input_tokens": 520,
+        "input_tokens": 2184,
         "output_tokens": 28
       },
       "decoding": {}

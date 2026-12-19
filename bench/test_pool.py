@@ -2081,6 +2081,172 @@ check("build_protocol_stamp rejects self-drifting non-Ollama stamp with null loc
 check("validate_protocol_stamp allows legacy unversioned stamp when require_versioned=False",
       validate_protocol_stamp(dict(PROTO), require_versioned=False) == PROTO)
 
+# ------------------------- fail-closed coverage, repeat, sample-size, and degeneracy gate
+print("fail-closed coverage, repeat count, sample size, and degeneracy gate")
+with tempfile.TemporaryDirectory(prefix="mh-pool-failclosed-gate-") as root:
+    # Build a 2-cell baseline with 3 repeats and non-degenerate variance on m|full.
+    # m|full repeat rates: rep0=0.75 (3/4), rep1=1.0 (4/4), rep2=0.5 (2/4) -> non-degenerate.
+    s_fc_full = src(
+        "m__full__fcbase", range(3), TASKS,
+        passed=lambda t, r: (
+            True if r == 1 else
+            (t != "delta" if r == 0 else t in ("alpha", "beta"))
+        ),
+    )
+    s_fc_base = src(
+        "m__baseline__fcbase", range(3), TASKS, cfg="baseline",
+        flags={"envboot": False},
+        passed=lambda t, r: t in ("alpha", "beta"),
+    )
+    write_tree(root, [s_fc_full, s_fc_base])
+    fc_base_json = os.path.join(root, "fc-base.json")
+    r_fc_base = run_compare(root, "--tag", "fcbase", "--no-coverage-audit",
+                            "--json-out", fc_base_json)
+    check("fail-closed baseline builds cleanly", r_fc_base.returncode == 0,
+          r_fc_base.stderr[-300:])
+    fc_base_doc = json.load(open(fc_base_json))
+    check("fail-closed baseline m|full is non-degenerate",
+          f"cells:{MODEL}|full" not in (fc_base_doc.get("degenerate_intervals") or {}),
+          str(fc_base_doc.get("degenerate_intervals")))
+
+    # Baseline against itself passes and populates all required gate fields.
+    gate_self = cmp_mod.evaluate_regression_gate(fc_base_doc, fc_base_doc, max_drop=0.0)
+    check("baseline against itself passes and populates new gate fields",
+          gate_self["passed"] is True
+          and gate_self.get("dropped_baseline_cells") == []
+          and gate_self.get("dropped_tasks") == {}
+          and gate_self.get("insufficient_repeat_cells") == []
+          and gate_self.get("shrunk_sample_cells") == []
+          and gate_self.get("degenerate_cells") == [f"{MODEL}|baseline"]
+          and isinstance(gate_self.get("ergonomics"), dict),
+          str(gate_self))
+
+    # 1. Dropped baseline cell fails closed by default; waived with allow_dropped_cells=True.
+    doc_drop_cell = json.loads(json.dumps(fc_base_doc))
+    doc_drop_cell["cells"].pop(f"{MODEL}|baseline")
+    doc_drop_cell["per_task"].pop(f"{MODEL}|baseline", None)
+    doc_drop_cell["provenance"].pop(f"{MODEL}|baseline", None)
+    gate_drop_cell = cmp_mod.evaluate_regression_gate(doc_drop_cell, fc_base_doc, max_drop=0.0)
+    check("dropped baseline cell fails closed with dropped_baseline_cells",
+          gate_drop_cell["passed"] is False
+          and "dropped_baseline_cells" in (gate_drop_cell.get("failure_reasons") or [])
+          and f"{MODEL}|baseline" in (gate_drop_cell.get("dropped_baseline_cells") or []),
+          str(gate_drop_cell))
+    gate_drop_cell_waived = cmp_mod.evaluate_regression_gate(
+        doc_drop_cell, fc_base_doc, max_drop=0.0, allow_dropped_cells=True
+    )
+    check("dropped baseline cell passes when allow_dropped_cells=True and records waiver",
+          gate_drop_cell_waived["passed"] is True
+          and gate_drop_cell_waived.get("dropped_cells_allowed") is True
+          and f"{MODEL}|baseline" in (gate_drop_cell_waived.get("dropped_baseline_cells") or []),
+          str(gate_drop_cell_waived))
+
+    # 2. Dropped baseline task fails closed with dropped_tasks.
+    doc_drop_task = json.loads(json.dumps(fc_base_doc))
+    doc_drop_task["per_task"][f"{MODEL}|full"].pop("delta")
+    gate_drop_task = cmp_mod.evaluate_regression_gate(doc_drop_task, fc_base_doc, max_drop=0.0)
+    check("dropped baseline task fails closed with dropped_tasks",
+          gate_drop_task["passed"] is False
+          and "dropped_tasks" in (gate_drop_task.get("failure_reasons") or [])
+          and "delta" in ((gate_drop_task.get("dropped_tasks") or {}).get(f"{MODEL}|full") or []),
+          str(gate_drop_task))
+
+    # 3. n_repeats == 1 fails closed with degenerate_interval even if baseline also had 1 repeat.
+    doc_rep1_base = json.loads(json.dumps(fc_base_doc))
+    doc_rep1_cur = json.loads(json.dumps(fc_base_doc))
+    doc_rep1_base["cells"][f"{MODEL}|full"]["n_repeats"] = 1
+    doc_rep1_cur["cells"][f"{MODEL}|full"]["n_repeats"] = 1
+    gate_rep1 = cmp_mod.evaluate_regression_gate(doc_rep1_cur, doc_rep1_base, max_drop=0.0)
+    check("n_repeats == 1 fails closed with degenerate_interval",
+          gate_rep1["passed"] is False
+          and "degenerate_interval" in (gate_rep1.get("failure_reasons") or [])
+          and any(
+              x.get("cell") == f"{MODEL}|full" and x.get("n_repeats") == 1
+              for x in (gate_rep1.get("degenerate_intervals") or [])
+          ),
+          str(gate_rep1))
+
+    # 4. Reduced n_repeats below baseline (2 < 3) fails closed with insufficient_repeats.
+    doc_rep_reduced = json.loads(json.dumps(fc_base_doc))
+    doc_rep_reduced["cells"][f"{MODEL}|full"]["n_repeats"] = 2
+    gate_rep_reduced = cmp_mod.evaluate_regression_gate(doc_rep_reduced, fc_base_doc, max_drop=0.0)
+    check("reduced n_repeats below baseline fails closed with insufficient_repeats",
+          gate_rep_reduced["passed"] is False
+          and "insufficient_repeats" in (gate_rep_reduced.get("failure_reasons") or [])
+          and f"{MODEL}|full" in (gate_rep_reduced.get("insufficient_repeat_cells") or []),
+          str(gate_rep_reduced))
+
+    # 5. Shrunk n_usable below baseline fails closed with shrunk_sample_size.
+    doc_shrunk = json.loads(json.dumps(fc_base_doc))
+    doc_shrunk["cells"][f"{MODEL}|full"]["n_usable"] = (
+        doc_shrunk["cells"][f"{MODEL}|full"]["n_usable"] - 1
+    )
+    gate_shrunk = cmp_mod.evaluate_regression_gate(doc_shrunk, fc_base_doc, max_drop=0.0)
+    check("shrunk n_usable below baseline fails closed with shrunk_sample_size",
+          gate_shrunk["passed"] is False
+          and "shrunk_sample_size" in (gate_shrunk.get("failure_reasons") or [])
+          and f"{MODEL}|full" in (gate_shrunk.get("shrunk_sample_cells") or []),
+          str(gate_shrunk))
+
+    # 6. Newly degenerate interval (non-degenerate in baseline, degenerate in current) fails closed.
+    doc_new_degen = json.loads(json.dumps(fc_base_doc))
+    doc_new_degen.setdefault("degenerate_intervals", {})[f"cells:{MODEL}|full"] = (
+        "no observed variance across 3 repeats"
+    )
+    gate_new_degen = cmp_mod.evaluate_regression_gate(doc_new_degen, fc_base_doc, max_drop=0.0)
+    check("newly degenerate interval fails closed with degenerate_intervals",
+          gate_new_degen["passed"] is False
+          and "degenerate_intervals" in (gate_new_degen.get("failure_reasons") or [])
+          and f"{MODEL}|full" in (gate_new_degen.get("degenerate_cells") or []),
+          str(gate_new_degen))
+
+    # 7. Strict degeneracy enforcement fails even when baseline was also degenerate.
+    gate_strict_degen = cmp_mod.evaluate_regression_gate(
+        fc_base_doc, fc_base_doc, max_drop=0.0, strict_degeneracy=True
+    )
+    check("strict_degeneracy fails closed on baseline-matched degenerate cell",
+          gate_strict_degen["passed"] is False
+          and "degenerate_intervals" in (gate_strict_degen.get("failure_reasons") or [])
+          and f"{MODEL}|baseline" in (gate_strict_degen.get("degenerate_cells") or []),
+          str(gate_strict_degen))
+
+    # 8. CLI end-to-end check: dropped cell prints DROPPED BASELINE CELLS and exits 1;
+    #    --allow-dropped-cells waives it and exits 0.
+    write_tree(root, [
+        src("m__full__fcpartial", range(3), TASKS,
+            passed=lambda t, r: (
+                True if r == 1 else
+                (t != "delta" if r == 0 else t in ("alpha", "beta"))
+            )),
+    ])
+    partial_json = os.path.join(root, "fc-partial.json")
+    r_partial = run_compare(
+        root, "--tag", "fcpartial", "--baseline", fc_base_json,
+        "--max-drop", "0.0", "--fail-on-regression",
+        "--no-coverage-audit", "--json-out", partial_json,
+    )
+    check("CLI exits 1 on dropped baseline cell with diagnostic heading",
+          r_partial.returncode == 1
+          and "DROPPED BASELINE CELLS" in r_partial.stdout,
+          f"rc={r_partial.returncode} out={r_partial.stdout[-400:]}")
+    partial_gate = json.load(open(partial_json)).get("regression_gate") or {}
+    check("CLI --json-out includes all fail-closed gate fields",
+          all(k in partial_gate for k in (
+              "dropped_baseline_cells", "dropped_tasks",
+              "insufficient_repeat_cells", "shrunk_sample_cells",
+              "degenerate_cells", "ergonomics",
+          )),
+          str(list(partial_gate.keys())))
+    r_partial_waived = run_compare(
+        root, "--tag", "fcpartial", "--baseline", fc_base_json,
+        "--max-drop", "0.0", "--allow-dropped-cells", "--fail-on-regression",
+        "--no-coverage-audit",
+    )
+    check("CLI --allow-dropped-cells waives dropped baseline cell and exits 0",
+          r_partial_waived.returncode == 0
+          and "WAIVED" in r_partial_waived.stdout,
+          f"rc={r_partial_waived.returncode} out={r_partial_waived.stdout[-400:]}")
+
 # ------------------------- protocol v4 & regression gate completeness guards
 print("protocol v4 task_set_digest/repeat_count & regression gate completeness guards")
 check("task_set_digest is canonical across order, duplicates, and whitespace",

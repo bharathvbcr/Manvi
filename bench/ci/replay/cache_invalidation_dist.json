@@ -70,13 +70,13 @@
         "content": [
           {
             "kind": "text",
-            "text": "Updated distcache.py to satisfy the cache_invalidation_dist specification."
+            "text": "Fixed distributed cache invalidation in distcache.py."
           }
         ]
       },
       "stop_reason": "end_turn",
       "usage": {
-        "input_tokens": 520,
+        "input_tokens": 1007,
         "output_tokens": 28
       },
       "decoding": {}

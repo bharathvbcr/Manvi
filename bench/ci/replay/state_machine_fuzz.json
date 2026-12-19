@@ -70,13 +70,13 @@
         "content": [
           {
             "kind": "text",
-            "text": "Updated proto.py to satisfy the state_machine_fuzz specification."
+            "text": "Fixed protocol state machine transitions in proto.py."
           }
         ]
       },
       "stop_reason": "end_turn",
       "usage": {
-        "input_tokens": 520,
+        "input_tokens": 1341,
         "output_tokens": 28
       },
       "decoding": {}
