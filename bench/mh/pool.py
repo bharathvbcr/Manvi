@@ -11,6 +11,7 @@ re-run under a different turn ceiling landed in one cell, and two rows for
 the same repeat index were averaged inside that repeat's bucket. Every merge
 here is either checked or refused.
 """
+import hashlib
 import json
 import os
 
@@ -55,6 +56,27 @@ PROTOCOL_SCHEMA_VERSION, PROTOCOL_KEYS, PROVENANCE_KEYS = _load_protocol_schema(
 # provider_credentials_forwarded (manvibench --forward-provider-credentials)
 # was never on before the key existed. A versioned stamp must carry a real bool.
 BOOL_PROTOCOL_KEYS = ("strict_tool_decoding", "provider_credentials_forwarded")
+
+# Protocol keys introduced in protocol_schema_version 4 to guard against
+# narrowed task sets or shrunk repeat counts.
+V4_PROTOCOL_KEYS = ("task_set_digest", "repeat_count")
+
+
+def task_set_digest(task_ids):
+    """Canonical SHA-256 hex digest of sorted, unique, non-empty task IDs.
+
+    Joined by ``"\\n"`` and UTF-8 encoded. Matches
+    ``manvi/cmd/manvibench/protocol.go:TaskSetDigest`` byte-for-byte.
+    Returns ``None`` when ``task_ids`` contains no non-empty entries.
+    """
+    uniq = sorted({
+        str(t).strip()
+        for t in (task_ids or [])
+        if t is not None and str(t).strip()
+    })
+    if not uniq:
+        return None
+    return hashlib.sha256("\n".join(uniq).encode("utf-8")).hexdigest()
 
 # The ablation flags themselves, mirroring harness.Config.FLAGS. A config name
 # is a label; these are what it is supposed to mean. Runtime settings that also
@@ -187,6 +209,18 @@ def validate_protocol_stamp(stamp, *, require_versioned=True):
         raise ValueError(
             f"versioned protocol stamp requires bool for BOOL_PROTOCOL_KEYS: {detail}"
         )
+    digest = stamp.get("task_set_digest")
+    if digest is not None and (not isinstance(digest, str) or not digest.strip()):
+        raise ValueError(
+            f"versioned protocol stamp requires non-empty str or None for task_set_digest, got {digest!r}"
+        )
+    rep_count = stamp.get("repeat_count")
+    if rep_count is not None and (
+        isinstance(rep_count, bool) or not isinstance(rep_count, int) or rep_count < 1
+    ):
+        raise ValueError(
+            f"versioned protocol stamp requires positive int or None for repeat_count, got {rep_count!r}"
+        )
     self_drift = protocol_drift(stamp, stamp)
     if self_drift:
         raise ValueError(
@@ -195,19 +229,26 @@ def validate_protocol_stamp(stamp, *, require_versioned=True):
     return stamp
 
 
-def build_protocol_stamp(fields=None, *, validate=True, **overrides):
+def build_protocol_stamp(fields=None, *, task_ids=None, repeat_count=None, validate=True, **overrides):
     """Construct a versioned protocol stamp from the shared schema contract.
 
     Initializes every key in ``PROTOCOL_KEYS`` to ``None``, sets
     ``protocol_schema_version`` to ``PROTOCOL_SCHEMA_VERSION``, and applies
     explicit ``False`` defaults for every key in ``BOOL_PROTOCOL_KEYS`` before
-    merging ``fields`` and ``overrides``. When ``validate=True`` (default),
-    verifies ``validate_protocol_stamp(stamp, require_versioned=True)``.
+    merging ``fields`` and ``overrides``. When ``task_ids`` is given and
+    ``task_set_digest`` is not overridden, stamps ``task_set_digest(task_ids)``.
+    When ``repeat_count`` is given and not overridden, stamps ``repeat_count``.
+    When ``validate=True`` (default), verifies
+    ``validate_protocol_stamp(stamp, require_versioned=True)``.
     """
     stamp = {k: None for k in PROTOCOL_KEYS}
     stamp["protocol_schema_version"] = PROTOCOL_SCHEMA_VERSION
     for k in BOOL_PROTOCOL_KEYS:
         stamp[k] = False
+    if task_ids is not None:
+        stamp["task_set_digest"] = task_set_digest(task_ids)
+    if repeat_count is not None:
+        stamp["repeat_count"] = repeat_count
     if fields:
         stamp.update(fields)
     if overrides:

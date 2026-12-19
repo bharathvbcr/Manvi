@@ -523,7 +523,7 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		"post_turn_max_bounces": effectiveMaxBounces,
 	}
 	strictToolDecoding := appliedStrictToolDecoding(cfg, providerName, resolvedLocal.Runtime)
-	protocol := buildProtocol(ctx, cfg, reg, providerName, maxSteps, allowUncontained, strictToolDecoding, extProv, resolvedLocal)
+	protocol := buildProtocol(ctx, cfg, reg, providerName, maxSteps, allowUncontained, strictToolDecoding, extProv, resolvedLocal, taskNames)
 	protocol["schedule_mode"] = scheduleMode
 	protocol["schedule_seed"] = cfg.ScheduleSeed
 	protocol["end_of_turn_check"] = gateActive
