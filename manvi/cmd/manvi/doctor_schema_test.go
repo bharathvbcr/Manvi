@@ -26,6 +26,18 @@ func writeDoctorStub(t *testing.T, name, script string) string {
 	return path
 }
 
+func setPassingCompatStubForTest(t *testing.T, name, binaryPath string) {
+	t.Helper()
+	compatStub := writeCompatScript(t, t.TempDir(), "dc-compat", fmt.Sprintf(`
+if [ "$1" = "--version" ]; then
+  printf '{"ok":true,"id":"dc-compat","component":"dc-compat","version":"0.2.5","protocol_version":%d,"manifest_digest":"%s"}\n'
+  exit 0
+fi
+printf '{"ok":true,"protocol_version":%d,"manifest_digest":"%s","verifier_version":"0.2.5","results":[{"name":"%s","path":"%s","ok":true,"status":"compatible","expected":{},"reported":{},"mismatches":[],"missing_fields":[],"detail":"%s compatibility verified against manifest"}]}\n'
+`, compatProtocolVersion, compatManifestDigest, compatProtocolVersion, compatManifestDigest, name, binaryPath, name))
+	t.Setenv(envCompatBinary, compatStub)
+}
+
 func TestDoctorRejectsStaleAndMixedSchemaDCStore(t *testing.T) {
 	cases := []struct {
 		name        string
@@ -80,6 +92,7 @@ done
 exit 1
 `, tc.versionJSON, expectedDCStoreSchemaVersion)
 			stub := writeDoctorStub(t, "dcstore", script)
+			setPassingCompatStubForTest(t, "dcstore", stub)
 			t.Setenv("MANVI_STORE_BINARY", stub)
 
 			reg, err := newRegistry("")
@@ -135,6 +148,7 @@ exit 1
 			`{"expected_schema_version":%d,"code_graph_schema_version":%d,"csr_graph_version":%d,"extraction_schema_version":%q,"resolution_reuse_epoch":%q}`,
 			expectedDevMapStoreSchema, expectedDevMapCodeGraphSchema, expectedDevMapCSRGraphVersion, expectedDevMapExtractionSchema, expectedDevMapResolutionReuseEpoch,
 		))
+		setPassingCompatStubForTest(t, "devmap", stub)
 		var out bytes.Buffer
 		reportDevMap(&out, t.Context(), devmap.New(stub, root))
 		text := out.String()
@@ -196,6 +210,7 @@ exit 1
 			t.Chdir(root)
 			defer setProjectRootForTest(root)()
 			stub := makeStub(t, tc.doctorJSON)
+			setPassingCompatStubForTest(t, "devmap", stub)
 			var out bytes.Buffer
 			reportDevMap(&out, t.Context(), devmap.New(stub, root))
 			text := out.String()
