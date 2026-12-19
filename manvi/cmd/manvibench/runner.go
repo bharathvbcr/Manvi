@@ -98,8 +98,14 @@ type RunnerConfig struct {
 	DCVerifyGate       bool
 	DCVerifyBin        string
 	PostTurnMaxBounces int
-	Out                io.Writer
-	Notes              io.Writer
+	// PublishDir, when set, exports a bench/summary.schema.json v1 manifest
+	// (plus report.md and head_to_head.json) under <PublishDir>/<run_id>/.
+	// Refuses replay/synthetic providers and non-interleaved runs.
+	PublishDir   string
+	PublishRunID string
+	PublishTitle string
+	Out          io.Writer
+	Notes        io.Writer
 	// ProviderOverride, when non-nil, injects a deterministic provider (such as
 	// replay.Provider) for testing without contacting a live LLM endpoint.
 	ProviderOverride llm.Provider
@@ -120,14 +126,15 @@ type resolvedLocalEndpoint struct {
 
 // RunResult summarizes a completed manvibench cell or head-to-head invocation.
 type RunResult struct {
-	OutDir          string
-	ReportPath      string
-	ManifestPath    string
-	HarnessDirs     map[string]string
-	EpisodesWritten int
-	EpisodesKept    int
-	Summary         map[string]any
-	HeadToHead      *HeadToHeadReport
+	OutDir               string
+	ReportPath           string
+	ManifestPath         string
+	PublishedSummaryPath string
+	HarnessDirs          map[string]string
+	EpisodesWritten      int
+	EpisodesKept         int
+	Summary              map[string]any
+	HeadToHead           *HeadToHeadReport
 }
 
 type resolvedDriver struct {
@@ -324,7 +331,7 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 	if len(tasks) == 0 {
 		return RunResult{}, fmt.Errorf("no tasks found")
 	}
-	if err := refuseUnapprovedTaskSources(tasks, cfg.AllowNetworkClone, allowUncontained); err != nil {
+	if err := refuseUnapprovedTaskSources(tasks, cfg.ManifestPath, cfg.AllowNetworkClone, allowUncontained); err != nil {
 		return RunResult{}, err
 	}
 
@@ -398,6 +405,14 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 
 	if err := refuseUnappliedProtocolFlags(cfg, providerName); err != nil {
 		return RunResult{}, err
+	}
+	if strings.TrimSpace(cfg.PublishDir) != "" {
+		if IsSyntheticProvider(providerName) {
+			return RunResult{}, fmt.Errorf("--publish-dir refuses synthetic or replay provider %q; only real provider runs may be published", providerName)
+		}
+		if len(active) < 2 {
+			return RunResult{}, fmt.Errorf("--publish-dir requires an interleaved head-to-head run with at least 2 available harnesses (got %d)", len(active))
+		}
 	}
 
 	if baseURL := strings.TrimSpace(cfg.BaseURL); baseURL != "" {
@@ -523,7 +538,7 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		"post_turn_max_bounces": effectiveMaxBounces,
 	}
 	strictToolDecoding := appliedStrictToolDecoding(cfg, providerName, resolvedLocal.Runtime)
-	protocol := buildProtocol(ctx, cfg, reg, providerName, maxSteps, allowUncontained, strictToolDecoding, extProv, resolvedLocal)
+	protocol := buildProtocol(ctx, cfg, reg, providerName, maxSteps, allowUncontained, strictToolDecoding, extProv, resolvedLocal, taskNames)
 	protocol["schedule_mode"] = scheduleMode
 	protocol["schedule_seed"] = cfg.ScheduleSeed
 	protocol["end_of_turn_check"] = gateActive
@@ -809,15 +824,51 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		return RunResult{}, err
 	}
 
+	var publishedSummaryPath string
+	if strings.TrimSpace(cfg.PublishDir) != "" {
+		toolVersions := make(map[string]string, len(active))
+		for _, rd := range active {
+			ver := strings.TrimSpace(rd.probe.Version)
+			if ver == "" {
+				if sha := strings.TrimSpace(asString(protocol["env_git_sha"])); sha != "" {
+					if len(sha) > 12 {
+						sha = sha[:12]
+					}
+					ver = "git-" + sha
+				} else {
+					ver = "in-process"
+				}
+			}
+			toolVersions[rd.name] = ver
+		}
+		var publishNotes []string
+		if resolvedLocal.Runtime != "" || resolvedLocal.Version != "" {
+			publishNotes = append(publishNotes, fmt.Sprintf("Local runtime: %s %s", strings.TrimSpace(string(resolvedLocal.Runtime)), strings.TrimSpace(resolvedLocal.Version)))
+		}
+		publishedSummaryPath, err = ExportPublishedRun(cfg.PublishDir, report, summary, PublishOptions{
+			RunID:        cfg.PublishRunID,
+			Title:        cfg.PublishTitle,
+			Provider:     providerName,
+			Host:         runtime.GOOS + "/" + runtime.GOARCH + " (redacted-host)",
+			Model:        modelLabel,
+			ToolVersions: toolVersions,
+			Notes:        publishNotes,
+		})
+		if err != nil {
+			return RunResult{}, fmt.Errorf("export published v1 manifest: %w", err)
+		}
+	}
+
 	return RunResult{
-		OutDir:          outdir,
-		ReportPath:      reportPath,
-		ManifestPath:    manifestPath,
-		HarnessDirs:     harnessDirs,
-		EpisodesWritten: written,
-		EpisodesKept:    kept,
-		Summary:         summary,
-		HeadToHead:      &report,
+		OutDir:               outdir,
+		ReportPath:           reportPath,
+		ManifestPath:         manifestPath,
+		PublishedSummaryPath: publishedSummaryPath,
+		HarnessDirs:          harnessDirs,
+		EpisodesWritten:      written,
+		EpisodesKept:         kept,
+		Summary:              summary,
+		HeadToHead:           &report,
 	}, nil
 }
 
@@ -932,7 +983,9 @@ func runOneEpisodeWithDriver(
 		verifyRes VerifyResult
 		verifyErr error
 	)
-	if len(task.Meta.VerifyCommand) > 0 {
+	if cfg.ManifestPath != "" && len(task.Meta.RegressionCommands) > 0 {
+		verifyRes, verifyErr = VerifyManifestSandbox(verifyCtx, cfg.BenchRoot, cfg.ManifestPath, task.Meta.Name, sandboxDir, allowUncontained)
+	} else if len(task.Meta.VerifyCommand) > 0 {
 		verifyRes, verifyErr = VerifyTaskCommand(verifyCtx, task, sandboxDir)
 	} else {
 		verifyRes, verifyErr = VerifySandbox(verifyCtx, cfg.BenchRoot, cfg.TasksDir, task.Meta.Name, sandboxDir, allowUncontained)
@@ -957,33 +1010,34 @@ func runOneEpisodeWithDriver(
 	}
 
 	row := EpisodeRow{
-		Task:                task.Meta.Name,
-		Rep:                 rep,
-		Harness:             driver.Name(),
-		Seed:                epSeed,
-		Passed:              passed,
-		Finished:            driverOut.Finished,
-		ExitCode:            driverOut.ExitCode,
-		StopReason:          driverOut.StopReason,
-		Steps:               driverOut.Steps,
-		StepsMissing:        driverOut.StepsMissing,
-		ToolCalls:           driverOut.ToolCalls,
-		ToolCallsMissing:    driverOut.ToolCallsMissing,
-		WallS:               driverOut.WallS,
-		PromptTokens:        driverOut.PromptTokens,
-		PromptTokensMissing: driverOut.PromptTokensMissing,
-		OutputTokens:        driverOut.OutputTokens,
-		OutputTokensMissing: driverOut.OutputTokensMissing,
-		CostUSD:             driverOut.CostUSD,
-		CostUSDMissing:      driverOut.CostUSDMissing,
-		ToolErrors:          driverOut.ToolErrors,
-		ToolErrorsMissing:   driverOut.ToolErrorsMissing,
-		ToolCallTelemetry:   driverOut.Manvi.ToolCalls,
-		DevMapMode:          devmapCfg.Mode,
-		DevMapInvocations:   driverOut.DevMapInvocations,
-		StarvedServing:      driverOut.StarvedServing,
-		Errors:              errSamples,
-		Manvi:               driverOut.Manvi,
+		Task:                     task.Meta.Name,
+		Rep:                      rep,
+		Harness:                  driver.Name(),
+		Seed:                     epSeed,
+		Passed:                   passed,
+		Finished:                 driverOut.Finished,
+		ExitCode:                 driverOut.ExitCode,
+		StopReason:               driverOut.StopReason,
+		Steps:                    driverOut.Steps,
+		StepsMissing:             driverOut.StepsMissing,
+		ToolCalls:                driverOut.ToolCalls,
+		ToolCallsMissing:         driverOut.ToolCallsMissing,
+		WallS:                    driverOut.WallS,
+		PromptTokens:             driverOut.PromptTokens,
+		PromptTokensMissing:      driverOut.PromptTokensMissing,
+		OutputTokens:             driverOut.OutputTokens,
+		OutputTokensMissing:      driverOut.OutputTokensMissing,
+		CostUSD:                  driverOut.CostUSD,
+		CostUSDMissing:           driverOut.CostUSDMissing,
+		ToolErrors:               driverOut.ToolErrors,
+		ToolErrorsMissing:        driverOut.ToolErrorsMissing,
+		ToolCallTelemetry:        driverOut.Manvi.ToolCalls,
+		ToolCallTelemetryMissing: driverOut.ToolCallTelemetryMissing,
+		DevMapMode:               devmapCfg.Mode,
+		DevMapInvocations:        driverOut.DevMapInvocations,
+		StarvedServing:           driverOut.StarvedServing,
+		Errors:                   errSamples,
+		Manvi:                    driverOut.Manvi,
 	}
 
 	return EpisodePayload{
@@ -1135,14 +1189,16 @@ func refuseUncontainedHarnesses(active []resolvedDriver, allowUncontained bool) 
 // refuseUnapprovedTaskSources fails closed on manifest tasks the run has not
 // opted into: cloning repo.url is network egress (--allow-network-clone), and
 // a task's own verify_command runs with no OS containment
-// (--allow-uncontained).
-func refuseUnapprovedTaskSources(tasks []Task, allowNetworkClone, allowUncontained bool) error {
+// (--allow-uncontained) unless it is routed through the contained mh.bench
+// manifest verifier (manifestPath != "" with regression_commands).
+func refuseUnapprovedTaskSources(tasks []Task, manifestPath string, allowNetworkClone, allowUncontained bool) error {
 	for _, t := range tasks {
 		if t.IsRepoTask() && !allowNetworkClone {
 			return fmt.Errorf("%w: task %q clones %s; pass --allow-network-clone to fetch it",
 				errNetworkCloneRefused, t.Meta.Name, strings.TrimSpace(t.Meta.Repo.URL))
 		}
-		if len(t.Meta.VerifyCommand) > 0 && !allowUncontained {
+		containedByManifestVerifier := manifestPath != "" && len(t.Meta.RegressionCommands) > 0
+		if len(t.Meta.VerifyCommand) > 0 && !containedByManifestVerifier && !allowUncontained {
 			return fmt.Errorf("%w: task %q grades with its own verify_command, which runs with no OS containment; pass --allow-uncontained / %s=1 to run it",
 				errUncontainedHarnessRefused, t.Meta.Name, uncontainedEnvKey)
 		}

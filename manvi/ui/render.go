@@ -52,6 +52,8 @@ func CleanEvent(e Event, clean func(string) string) Event {
 	e.TaskID = clean(e.TaskID)
 	e.Posture = clean(e.Posture)
 	e.Model = clean(e.Model)
+	e.WorkspaceRoot = clean(e.WorkspaceRoot)
+	e.GitBranch = clean(e.GitBranch)
 	e.PricingSource = clean(e.PricingSource)
 	// Set by holeLine, which scrubs it there too — but the rule for this
 	// function is that every string on Event is unsafe on all three faces or
@@ -72,8 +74,8 @@ func CleanEvent(e Event, clean func(string) string) Event {
 	e.Data = CleanJSON(e.Data, clean)
 	e.Phase = clean(e.Phase)
 	e.MalformedExhaustedReason = clean(e.MalformedExhaustedReason)
-	e.FallbackFormats = cleanIntMapKeys(e.FallbackFormats, clean)
 	e.MalformedReasons = cleanIntMapKeys(e.MalformedReasons, clean)
+	e.FallbackFormats = cleanIntMapKeys(e.FallbackFormats, clean)
 	return e
 }
 

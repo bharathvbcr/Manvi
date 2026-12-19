@@ -14,7 +14,7 @@ in [TRADE_OFFS.md](docs/TRADE_OFFS.md#2-two-toolchains-because-two-invariants-ha
 
 | Requirement | Why |
 |---|---|
-| **Go 1.27.5** (`manvi/go.mod`) | The execution plane. Built and tested with `CGO_ENABLED=0`, which the gate exports for you. |
+| **Go 1.27** (`manvi/go.mod`: floor `go 1.27.0`, CI/release `toolchain go1.27.5`) | The execution plane. Built and tested with `CGO_ENABLED=0`, which the gate exports for you. |
 | **Rust, stable (`1.100.0`)** | The analysis plane. `scripts/tool-versions.env` pins `1.100.0` (with `clippy` and `rustfmt`); `crates/Cargo.toml` uses edition 2024 with resolver 3. |
 | **A C compiler (`cc`)** | `dc-store` takes `rusqlite` with the `bundled` feature and compiles SQLite from source, rather than linking whatever `libsqlite3` the host ships. |
 | **`python3`** | Runs the benchmark rig's 20 suites and parses the test run's skip report inside `verify.sh`. |
@@ -131,6 +131,16 @@ goes red than after:
   runner cannot find exits 0 and looks like a pass; the gate reads the counts.
 - **`cgo`.** `CGO_ENABLED=0` is a claim this repository makes in its
   architecture and its README, so the default run is the shipped configuration.
+- **A patch-pinned `go` directive or missing `toolchain` pin.** Non-fixture Go
+  1.27+ modules (everything outside `bench/`) must declare a `.0` or minor-only
+  `go` language floor (for example `go 1.27.0`) and a separate patch-pinned
+  `toolchain` directive (for example `toolchain go1.27.5`), enforced by
+  `scripts/check-go-toolchain.mjs`. Never patch-pin the `go` line: external
+  consumers and sibling checkouts on earlier Go 1.27 patch releases fail under
+  `GOTOOLCHAIN=local`. For Go security patch bumps, update only `toolchain`; for
+  minor upgrades, keep a `.0` floor with a newer `toolchain` patch so `go mod
+  tidy` preserves both lines (`hosttelemetry/go.mod` stays minor-only `go 1.27`
+  unless it adopts patch-specific CI builds).
 
 ---
 

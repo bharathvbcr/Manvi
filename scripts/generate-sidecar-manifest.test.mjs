@@ -121,6 +121,45 @@ test("buildSignedManviManifest fails closed when any Unix artifact is missing", 
   }
 });
 
+test("canonicalSidecarManifestPayload includes workbench_schema and reproduces golden contract signature", () => {
+  const dir = makeTempDir();
+  try {
+    const tag = "v0.1.0";
+    for (const { suffix } of MANVI_TARGETS) {
+      writeFileSync(path.join(dir, `manvi-${tag}-${suffix}`), `golden-manvi-fixture:${suffix}\n`);
+    }
+    const schemaFile = path.join(dir, "v1.json");
+    writeFileSync(
+      schemaFile,
+      JSON.stringify({
+        devmap_store: { current_schema_version: 45 },
+        dc_store: { schema_version: 11, workbench_schema: 19 },
+      }),
+    );
+    // Test-only Ed25519 seed (never used in production); matches Waylode Rust golden test.
+    const testOnlySeedHex = "42".repeat(32);
+    const manifest = buildSignedManviManifest({
+      tag,
+      artifactsDir: dir,
+      signingKeyRaw: testOnlySeedHex,
+      schemaFile,
+    });
+    const payloadText = canonicalSidecarManifestPayload(manifest).toString("utf8");
+    assert.ok(
+      payloadText.startsWith(
+        "waylode-sidecar-manifest-v1\ntool=manvi\nversion=v0.1.0\ndevmap_store_schema=45\ndc_store_schema=11\nworkbench_schema=19\n",
+      ),
+      `unexpected canonical header:\n${payloadText}`,
+    );
+    assert.equal(
+      manifest.signature,
+      "HInyLVvbh79fwW5EZ4Lnk9t2uUJ9CPB8BJ4q63ezvJ52ydhkY+y4yWMCeJ8dlslFFR9DAm/D+YRBR2Mg/n3oCw==",
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("canonical golden fixture matches 6-line payload bytes, Ed25519 signatures, and MANVI_TARGETS", () => {
   const rawGolden = readFileSync(GOLDEN_PATH, "utf8");
   const siblingDevCouncilGolden = path.resolve(
@@ -171,4 +210,3 @@ test("canonical golden fixture matches 6-line payload bytes, Ed25519 signatures,
   );
   assert.ok(golden.manvi.manifest.assets.every((a) => !a.target.includes("windows")));
 });
-

@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"sort"
 	"strings"
 	"time"
@@ -71,6 +72,22 @@ func usageEvent(own devcouncil.SubAgentUsage, delegated []devcouncil.SubAgentUsa
 	return e
 }
 
+func emitTurnUsage(sink ui.Sink, notes io.Writer, own devcouncil.SubAgentUsage, meter *subAgentMeter) ui.Event {
+	var delegated []devcouncil.SubAgentUsage
+	var delegatedTotal devcouncil.SubAgentUsage
+	if meter != nil {
+		delegated = meter.ByModel()
+		delegatedTotal = meter.Total()
+	}
+	usageEv := usageEvent(own, delegated)
+	sink.Emit(usageEv)
+	if delegatedTotal.Any() && notes != nil {
+		_, _ = fmt.Fprintf(notes, "manvi: of that, %d in / %d out was spent by sub-agents\n",
+			delegatedTotal.InputTokens, delegatedTotal.OutputTokens)
+	}
+	return usageEv
+}
+
 // usageText is the human half of the usage line: the cost, and where it was
 // spent. One model gets one line; several get a line each, so the split is
 // readable without the event's JSON.
@@ -132,30 +149,34 @@ func countTurnToolErrors(events []session.Event) int {
 	return n
 }
 
-type turnDecodingCounters struct {
-	malformedCalls           int
-	malformedExhausted       bool
-	malformedExhaustedReason string
-	toolSurfaceNarrowed      bool
-	fallbackParses           int
-	fallbackFormats          map[string]int
-	argumentsRepaired        int
-	duplicateIDsRefused      int
-	reasoningReclassified    int
-	prefillDisproved         int
-	unknownKinds             int
-	panicked                 int
-	malformedReasons         map[string]int
+// turnDecodingSummary holds tool-call decoding telemetry aggregated from
+// agent.Outcome and the current turn's session.Log events, matching the
+// in-process manvibench CollectTelemetry aggregation rules.
+type turnDecodingSummary struct {
+	MalformedCalls           int
+	MalformedExhausted       bool
+	MalformedExhaustedReason string
+	ToolSurfaceNarrowed      bool
+	MalformedReasons         map[string]int
+	FallbackParses           int
+	FallbackFormats          map[string]int
+	ArgumentsRepaired        int
+	DuplicateIDsRefused      int
+	ReasoningReclassified    int
+	PrefillDisproved         int
+	UnknownKinds             int
+	Panicked                 int
 }
 
-func collectTurnDecodingCounters(outcome agent.Outcome, events []session.Event) turnDecodingCounters {
-	c := turnDecodingCounters{
-		malformedCalls:           outcome.Malformed,
-		malformedExhausted:       outcome.MalformedExhausted,
-		malformedExhaustedReason: outcome.MalformedExhaustedReason,
-		toolSurfaceNarrowed:      outcome.ToolSurfaceNarrowed,
-		panicked:                 outcome.Panicked,
+func summarizeTurnDecoding(outcome agent.Outcome, events []session.Event) turnDecodingSummary {
+	s := turnDecodingSummary{
+		MalformedCalls:           outcome.Malformed,
+		MalformedExhausted:       outcome.MalformedExhausted,
+		MalformedExhaustedReason: outcome.MalformedExhaustedReason,
+		ToolSurfaceNarrowed:      outcome.ToolSurfaceNarrowed,
+		Panicked:                 outcome.Panicked,
 	}
+
 	var (
 		malformedEvents     int
 		decodingEventsFound bool
@@ -171,20 +192,20 @@ func collectTurnDecodingCounters(outcome agent.Outcome, events []session.Event) 
 			if err := json.Unmarshal(ev.Data, &m); err == nil && strings.TrimSpace(m.Reason) != "" {
 				reason = strings.TrimSpace(m.Reason)
 			}
-			if c.malformedReasons == nil {
-				c.malformedReasons = map[string]int{}
+			if s.MalformedReasons == nil {
+				s.MalformedReasons = map[string]int{}
 			}
-			c.malformedReasons[reason]++
+			s.MalformedReasons[reason]++
 		case session.MalformedRecovery:
 			var r session.MalformedRecoveryData
 			if err := json.Unmarshal(ev.Data, &r); err == nil {
 				switch strings.TrimSpace(strings.ToLower(r.Action)) {
 				case "narrow_surface", "narrowed", "narrow_tool_surface":
-					c.toolSurfaceNarrowed = true
+					s.ToolSurfaceNarrowed = true
 				case "exhausted", "abort":
-					c.malformedExhausted = true
-					if c.malformedExhaustedReason == "" && r.Reason != "" {
-						c.malformedExhaustedReason = r.Reason
+					s.MalformedExhausted = true
+					if s.MalformedExhaustedReason == "" && r.Reason != "" {
+						s.MalformedExhaustedReason = r.Reason
 					}
 				}
 			}
@@ -193,23 +214,23 @@ func collectTurnDecodingCounters(outcome agent.Outcome, events []session.Event) 
 			var d session.DecodingData
 			if err := json.Unmarshal(ev.Data, &d); err == nil {
 				if d.FallbackFormat != "" {
-					c.fallbackParses++
-					if c.fallbackFormats == nil {
-						c.fallbackFormats = map[string]int{}
+					s.FallbackParses++
+					if s.FallbackFormats == nil {
+						s.FallbackFormats = map[string]int{}
 					}
-					c.fallbackFormats[d.FallbackFormat]++
+					s.FallbackFormats[d.FallbackFormat]++
 				}
 				if d.ArgumentsRepaired {
-					c.argumentsRepaired++
+					s.ArgumentsRepaired++
 				}
 				if d.DuplicateIDsRefused {
-					c.duplicateIDsRefused++
+					s.DuplicateIDsRefused++
 				}
 				if d.ReasoningReclassified {
-					c.reasoningReclassified++
+					s.ReasoningReclassified++
 				}
 				if d.PrefillDisproved {
-					c.prefillDisproved++
+					s.PrefillDisproved++
 				}
 				for _, k := range d.UnknownKinds {
 					if k != "" {
@@ -220,43 +241,46 @@ func collectTurnDecodingCounters(outcome agent.Outcome, events []session.Event) 
 			}
 		}
 	}
-	if malformedEvents > c.malformedCalls {
-		c.malformedCalls = malformedEvents
+	if malformedEvents > s.MalformedCalls {
+		s.MalformedCalls = malformedEvents
 	}
 	if decodingEventsFound {
-		c.unknownKinds = len(unknownKindSet) + unknownKindsMore
+		s.UnknownKinds = len(unknownKindSet) + unknownKindsMore
 	}
+	// Backfill from outcome.Decoding when session.Log did not carry
+	// DecodingCompensated events (matching CollectTelemetry).
 	dec := outcome.Decoding
-	if dec.FallbackFormat != "" && c.fallbackParses == 0 {
-		c.fallbackParses = 1
-		if c.fallbackFormats == nil {
-			c.fallbackFormats = map[string]int{}
+	if dec.FallbackFormat != "" && s.FallbackParses == 0 {
+		s.FallbackParses = 1
+		if s.FallbackFormats == nil {
+			s.FallbackFormats = map[string]int{}
 		}
-		c.fallbackFormats[dec.FallbackFormat] = 1
+		s.FallbackFormats[dec.FallbackFormat] = 1
 	}
-	if dec.ArgumentsRepaired && c.argumentsRepaired == 0 {
-		c.argumentsRepaired = 1
+	if dec.ArgumentsRepaired && s.ArgumentsRepaired == 0 {
+		s.ArgumentsRepaired = 1
 	}
-	if dec.DuplicateIDsRefused && c.duplicateIDsRefused == 0 {
-		c.duplicateIDsRefused = 1
+	if dec.DuplicateIDsRefused && s.DuplicateIDsRefused == 0 {
+		s.DuplicateIDsRefused = 1
 	}
-	if dec.ReasoningReclassified && c.reasoningReclassified == 0 {
-		c.reasoningReclassified = 1
+	if dec.ReasoningReclassified && s.ReasoningReclassified == 0 {
+		s.ReasoningReclassified = 1
 	}
-	if dec.PrefillDisproved && c.prefillDisproved == 0 {
-		c.prefillDisproved = 1
+	if dec.PrefillDisproved && s.PrefillDisproved == 0 {
+		s.PrefillDisproved = 1
 	}
-	if outcomeUnknown := len(dec.UnknownKinds) + dec.UnknownKindsMore; outcomeUnknown > c.unknownKinds {
-		c.unknownKinds = outcomeUnknown
+	if outcomeUnknown := len(dec.UnknownKinds) + dec.UnknownKindsMore; outcomeUnknown > s.UnknownKinds {
+		s.UnknownKinds = outcomeUnknown
 	}
-	return c
+	return s
 }
 
 // runSummaryEvent builds the wire-only versioned run.summary event emitted once
-// at headless turn completion (including errored turns) with authoritative step,
-// tool, decoding, token, and cost totals matching in-process outcome accounting.
+// at headless turn completion (or errored turn end) with authoritative step,
+// tool, token, cost, and tool-call decoding totals matching in-process outcome
+// accounting.
 func runSummaryEvent(outcome agent.Outcome, turnEvents []session.Event, usage ui.Event, model string) ui.Event {
-	dec := collectTurnDecodingCounters(outcome, turnEvents)
+	dec := summarizeTurnDecoding(outcome, turnEvents)
 	return ui.Event{
 		Kind:                     ui.KindRunSummary,
 		At:                       time.Now().UTC(),
@@ -269,18 +293,18 @@ func runSummaryEvent(outcome agent.Outcome, turnEvents []session.Event, usage ui
 		CostNanoUSD:              usage.CostNanoUSD,
 		UnpricedSteps:            usage.UnpricedSteps,
 		Model:                    model,
-		MalformedCalls:           dec.malformedCalls,
-		MalformedExhausted:       dec.malformedExhausted,
-		MalformedExhaustedReason: dec.malformedExhaustedReason,
-		ToolSurfaceNarrowed:      dec.toolSurfaceNarrowed,
-		FallbackParses:           dec.fallbackParses,
-		FallbackFormats:          dec.fallbackFormats,
-		ArgumentsRepaired:        dec.argumentsRepaired,
-		DuplicateIDsRefused:      dec.duplicateIDsRefused,
-		ReasoningReclassified:    dec.reasoningReclassified,
-		PrefillDisproved:         dec.prefillDisproved,
-		UnknownKinds:             dec.unknownKinds,
-		Panicked:                 dec.panicked,
-		MalformedReasons:         dec.malformedReasons,
+		MalformedCalls:           dec.MalformedCalls,
+		MalformedExhausted:       dec.MalformedExhausted,
+		MalformedExhaustedReason: dec.MalformedExhaustedReason,
+		ToolSurfaceNarrowed:      dec.ToolSurfaceNarrowed,
+		MalformedReasons:         dec.MalformedReasons,
+		FallbackParses:           dec.FallbackParses,
+		FallbackFormats:          dec.FallbackFormats,
+		ArgumentsRepaired:        dec.ArgumentsRepaired,
+		DuplicateIDsRefused:      dec.DuplicateIDsRefused,
+		ReasoningReclassified:    dec.ReasoningReclassified,
+		PrefillDisproved:         dec.PrefillDisproved,
+		UnknownKinds:             dec.UnknownKinds,
+		Panicked:                 dec.Panicked,
 	}
 }

@@ -77,7 +77,11 @@ func (r *Registry) policyCheck(ctx context.Context, call tools.Call) tools.Resul
 	if err != nil {
 		return unavailable("policy decision", err)
 	}
-	return ok(r.decisionPayload(decision))
+	res := ok(r.decisionPayload(decision))
+	text := res.Text
+	res = annotate(res, decision)
+	res.Text = text
+	return res
 }
 
 // policyCheckCommand previews devcouncil_exec_command's gate decision for a
@@ -107,7 +111,11 @@ func (r *Registry) policyCheckCommand(ctx context.Context, call tools.Call) tool
 	if err != nil {
 		return unavailable("command policy decision", err)
 	}
-	return ok(r.decisionPayload(decision))
+	res := ok(r.decisionPayload(decision))
+	text := res.Text
+	res = annotate(res, decision)
+	res.Text = text
+	return res
 }
 
 // decisionPayload renders a decision so an agent can branch without reading
@@ -134,6 +142,7 @@ func (r *Registry) decisionPayload(d policy.Decision) map[string]any {
 	}
 	if len(d.Degraded) > 0 {
 		payload["degraded"] = d.Degraded
+		payload["clean"] = false
 	}
 	if d.GrantID != "" {
 		payload["granted_by"] = d.GrantedBy
@@ -418,7 +427,11 @@ func (r *Registry) requestOverride(ctx context.Context, call tools.Call) tools.R
 			return unavailable("policy decision", writeErr)
 		}
 		if !writeDecision.Blocked() {
-			if delDec, delErr := r.deps.Gate.EvaluateWrite(target, task, dc.OpDelete); delErr == nil && delDec.Blocked() {
+			delDec, delErr := r.deps.Gate.EvaluateWrite(target, task, dc.OpDelete)
+			if delErr != nil {
+				return unavailable("policy decision", delErr)
+			}
+			if delDec.Blocked() {
 				writeDecision = delDec
 				op = dc.OpDelete
 			}

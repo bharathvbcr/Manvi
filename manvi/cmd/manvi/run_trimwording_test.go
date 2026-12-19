@@ -7,6 +7,7 @@ import (
 
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/session"
+	"github.com/bharathvbcr/Manvi/manvi/session/sessiontest"
 )
 
 // A session trimmed to its size bound loses its oldest turns, and with them the
@@ -16,7 +17,7 @@ import (
 // messages and the reflection packet.
 func TestTrimMessagesSayReasoningBeforeTheTrimIsNotReplayed(t *testing.T) {
 	t.Setenv("MANVI_STATE_DIR", t.TempDir())
-	store := session.NewStore(sessionsDir())
+	store := sessiontest.NewStore(t, sessionsDir())
 	var notes bytes.Buffer
 	id, log, err := openSession(&notes, store, runOptions{})
 	if err != nil {
@@ -39,7 +40,7 @@ func TestTrimMessagesSayReasoningBeforeTheTrimIsNotReplayed(t *testing.T) {
 	if err := saveSession(&notes, store, id, log); err != nil {
 		t.Fatalf("saveSession: %v", err)
 	}
-	loaded, report, err := session.NewStore(sessionsDir()).Load(id)
+	loaded, report, err := sessiontest.NewStore(t, sessionsDir()).Load(id)
 	if err != nil || loaded == nil || report.TrimmedTurns == 0 {
 		t.Fatalf("the fixture was not trimmed (%+v, %v), so the test says nothing", report, err)
 	}
@@ -52,7 +53,7 @@ func TestTrimMessagesSayReasoningBeforeTheTrimIsNotReplayed(t *testing.T) {
 	}
 
 	notes.Reset()
-	if _, _, err := openSession(&notes, session.NewStore(sessionsDir()), runOptions{resume: id}); err != nil {
+	if _, _, err := openSession(&notes, sessiontest.NewStore(t, sessionsDir()), runOptions{resume: id}); err != nil {
 		t.Fatalf("resume: %v", err)
 	}
 	if got := notes.String(); !strings.Contains(got, want) {
@@ -60,7 +61,7 @@ func TestTrimMessagesSayReasoningBeforeTheTrimIsNotReplayed(t *testing.T) {
 	}
 
 	notes.Reset()
-	packet, err := reflectionPacket(&notes, session.NewStore(sessionsDir()), id)
+	packet, err := reflectionPacket(&notes, sessiontest.NewStore(t, sessionsDir()), id)
 	if err != nil {
 		t.Fatalf("reflectionPacket: %v", err)
 	}

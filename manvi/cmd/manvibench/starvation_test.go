@@ -125,9 +125,7 @@ func TestExternalDriversTimeoutNeverEmitServingStarvation(t *testing.T) {
 		t.Fatalf("mkdir sandbox: %v", err)
 	}
 	hangBin := filepath.Join(tmp, "hang-cli")
-	if err := os.WriteFile(hangBin, []byte("#!/bin/sh\nsleep 10\n"), 0o755); err != nil {
-		t.Fatalf("write hang script: %v", err)
-	}
+	hangBin = writeShFake(t, hangBin, "#!/bin/sh\nsleep 10\n")
 
 	req := EpisodeRequest{
 		Task:       Task{Meta: TaskMeta{Name: "smoke"}, Instruction: "Fix the bug."},
