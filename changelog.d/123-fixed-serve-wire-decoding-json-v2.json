@@ -1,0 +1,9 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "waylode",
+    "jarvis",
+    "serve"
+  ],
+  "summary": "`manvi serve` now enforces `encoding/json/v2` structural validation (valid UTF-8, single JSON object, no duplicate keys, exact-case member matching, and no trailing tokens) across the outer request envelope (`server.go`, `socket.go`), `RegisterTyped` (retiring the opt-in `WithDecodeParams` fallback), `harness.resolve` (removing `jsontext.AllowDuplicateNames(true)`), and all remaining raw wire handlers (`policy.check.file`, `policy.check.command`, `policy.bundle.verify_and_apply`, `capability.probe`, `chat.prepare`, `chat.settle`, and `local.scan`) while continuing to ignore unknown additive fields under protocol v1."
+}
