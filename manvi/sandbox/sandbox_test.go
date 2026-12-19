@@ -3058,6 +3058,56 @@ func seccompShimFilterPath(t *testing.T, argv []string) string {
 	return ""
 }
 
+func TestPrepareWorkspaceSpec_ScansMonorepoGitRepoRoot(t *testing.T) {
+	base := t.TempDir()
+	realBase, err := filepath.EvalSymlinks(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repoRoot := filepath.Join(realBase, "repo")
+	pkgApp := filepath.Join(repoRoot, "packages", "app")
+	homeDir := filepath.Join(realBase, "home")
+
+	for _, d := range []string{
+		filepath.Join(repoRoot, ".git", "hooks"),
+		pkgApp,
+		homeDir,
+	} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(repoRoot, ".git", "config"), []byte("[core]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	parentEnv := filepath.Join(repoRoot, ".env")
+	if err := os.WriteFile(parentEnv, []byte("PARENT_SECRET=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	appEnv := filepath.Join(pkgApp, ".env")
+	if err := os.WriteFile(appEnv, []byte("APP_SECRET=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	spec, err := PrepareWorkspaceSpec(context.Background(), WorkspaceSpec{
+		WorktreeRoot:        pkgApp,
+		HomeDir:             homeDir,
+		AutoDiscoverSecrets: true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("PrepareWorkspaceSpec: %v", err)
+	}
+	if spec.GitRepoRoot != repoRoot {
+		t.Fatalf("GitRepoRoot = %q, want %q", spec.GitRepoRoot, repoRoot)
+	}
+	if !slices.Contains(spec.RepoSecretFiles, parentEnv) {
+		t.Fatalf("PrepareWorkspaceSpec missed parent monorepo secret %q: RepoSecretFiles=%v", parentEnv, spec.RepoSecretFiles)
+	}
+	if !slices.Contains(spec.RepoSecretFiles, appEnv) {
+		t.Fatalf("PrepareWorkspaceSpec missed app secret %q: RepoSecretFiles=%v", appEnv, spec.RepoSecretFiles)
+	}
+}
+
 func TestBuildGitBoundaryPlan_LinkedWorktreeAndAbsentHooks(t *testing.T) {
 	base := t.TempDir()
 
