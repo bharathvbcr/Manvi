@@ -173,3 +173,147 @@ func tail(b []byte) string {
 	}
 	return string(b)
 }
+
+const unlockedChildEnv = "MANVI_CREDENTIALS_UNLOCKED_OPTIN_CHILD"
+
+// TestPreflightLockedMemoryDiagnosticUnderZeroMemlock verifies that when
+// RLIMIT_MEMLOCK=0 and opt-in is disabled, PreflightLockedMemory fails closed
+// with ErrLockedMemory and includes the current soft limit and remediation
+// guidance (--ulimit memlock=-1:-1 / ulimit -l).
+func TestPreflightLockedMemoryDiagnosticUnderZeroMemlock(t *testing.T) {
+	if os.Getenv(unlockedChildEnv) == "preflight" {
+		if err := unix.Setrlimit(unix.RLIMIT_MEMLOCK, &unix.Rlimit{Cur: 0, Max: 0}); err != nil {
+			fmt.Println("LOCKED-MEM: setrlimit:", err)
+			os.Exit(3)
+		}
+		if mlockStillWorks() {
+			fmt.Println(markerNotEnforced)
+			os.Exit(0)
+		}
+		pf, err := PreflightLockedMemory()
+		if err == nil || !errors.Is(err, ErrLockedMemory) {
+			fmt.Printf("unexpected preflight result: pf=%+v err=%v\n", pf, err)
+			os.Exit(1)
+		}
+		if pf == nil || pf.Available || !pf.LimitKnown || pf.SoftLimitBytes != 0 {
+			fmt.Printf("unexpected preflight struct: %+v\n", pf)
+			os.Exit(1)
+		}
+		fmt.Println("PREFLIGHT-DIAG:", err.Error())
+		os.Exit(0)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), lockedMemChildBound)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestPreflightLockedMemoryDiagnosticUnderZeroMemlock$", "-test.count=1")
+	cmd.Env = append(os.Environ(), unlockedChildEnv+"=preflight")
+	var out bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &out
+	err := cmd.Run()
+	if bytes.Contains(out.Bytes(), []byte(markerNotEnforced)) {
+		t.Skip("kernel does not enforce RLIMIT_MEMLOCK on mlock")
+	}
+	if err != nil {
+		t.Fatalf("child failed (%v):\n%s", err, tail(out.Bytes()))
+	}
+	text := out.String()
+	for _, want := range []string{"RLIMIT_MEMLOCK soft limit is 0 bytes", "--ulimit memlock=-1:-1", "ulimit -l", AllowUnlockedCredentialsEnv} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("preflight diagnostic missing %q:\n%s", want, text)
+		}
+	}
+}
+
+// TestUnlockedCredentialsOptInUnderZeroMemlock verifies that under
+// RLIMIT_MEMLOCK=0 with explicit opt-in enabled, a warning is logged,
+// credentials seal/reveal/scrub cleanly, and Close() zeroes the backing bytes.
+func TestUnlockedCredentialsOptInUnderZeroMemlock(t *testing.T) {
+	if os.Getenv(unlockedChildEnv) == "optin" {
+		if err := unix.Setrlimit(unix.RLIMIT_MEMLOCK, &unix.Rlimit{Cur: 0, Max: 0}); err != nil {
+			fmt.Println("LOCKED-MEM: setrlimit:", err)
+			os.Exit(3)
+		}
+		if mlockStillWorks() {
+			fmt.Println(markerNotEnforced)
+			os.Exit(0)
+		}
+		var warn bytes.Buffer
+		if !ConfigureUnlockedCredentials(false, &warn) {
+			fmt.Println("expected ConfigureUnlockedCredentials to enable from env")
+			os.Exit(1)
+		}
+		if !strings.Contains(warn.String(), "WARNING") {
+			fmt.Println("expected startup warning when unlocked fallback is enabled")
+			os.Exit(1)
+		}
+		r := resolverWith(map[string]string{"ANTHROPIC_API_KEY": fakeLockedMemKey})
+		sec, err := r.Resolve("anthropic")
+		if err != nil {
+			fmt.Println("Resolve failed with opt-in:", err)
+			os.Exit(1)
+		}
+		got, err := sec.Reveal()
+		if err != nil || got != fakeLockedMemKey {
+			fmt.Printf("Reveal mismatch: err=%v len=%d\n", err, len(got))
+			os.Exit(1)
+		}
+		// Keep a direct reference to the backing unlocked slice to verify Close zeroes it.
+		backing := sec.handle.unlocked
+		if len(backing) == 0 {
+			fmt.Println("expected unlocked backing buffer under RLIMIT_MEMLOCK=0")
+			os.Exit(1)
+		}
+		scrubber := NewScrubber()
+		scrubber.Watch(sec)
+		if scrubber.Count() != 1 {
+			fmt.Printf("expected scrubber to watch 1 secret, got %d\n", scrubber.Count())
+			os.Exit(1)
+		}
+		cleaned := scrubber.Clean("leaked=" + fakeLockedMemKey)
+		if strings.Contains(cleaned, fakeLockedMemKey) || !strings.Contains(cleaned, Redacted) {
+			fmt.Println("scrubber did not redact credential")
+			os.Exit(1)
+		}
+		scrubBacking := scrubber.values[0].unlocked
+		sec.Close()
+		scrubber.Close()
+		for i, b := range backing {
+			if b != 0 {
+				fmt.Printf("secret unlocked byte %d was not zeroed on Close\n", i)
+				os.Exit(1)
+			}
+		}
+		for i, b := range scrubBacking {
+			if b != 0 {
+				fmt.Printf("scrubber unlocked byte %d was not zeroed on Close\n", i)
+				os.Exit(1)
+			}
+		}
+		if _, err := sec.Reveal(); !errors.Is(err, errSecretWiped) {
+			fmt.Printf("expected errSecretWiped after Close, got %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Println("OPTIN-OK:", strings.TrimSpace(warn.String()))
+		os.Exit(0)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), lockedMemChildBound)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestUnlockedCredentialsOptInUnderZeroMemlock$", "-test.count=1")
+	cmd.Env = append(os.Environ(), unlockedChildEnv+"=optin", AllowUnlockedCredentialsEnv+"=1")
+	var out bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &out
+	err := cmd.Run()
+	if bytes.Contains(out.Bytes(), []byte(markerNotEnforced)) {
+		t.Skip("kernel does not enforce RLIMIT_MEMLOCK on mlock")
+	}
+	if err != nil {
+		t.Fatalf("child failed (%v):\n%s", err, tail(out.Bytes()))
+	}
+	if !strings.Contains(out.String(), "OPTIN-OK:") || !strings.Contains(out.String(), "WARNING") {
+		t.Fatalf("missing warning or success marker:\n%s", out.String())
+	}
+	if strings.Contains(out.String(), fakeLockedMemKey) {
+		t.Fatal("child output leaked credential value")
+	}
+}

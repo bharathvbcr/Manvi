@@ -60,6 +60,53 @@ var memguardStuck atomic.Int64
 // limit cannot single out.
 var lockedMemoryProbe = probeLockedMemory
 
+// LockedMemoryPreflight describes the outcome of a startup locked-memory check.
+type LockedMemoryPreflight struct {
+	Available      bool
+	SoftLimitBytes uint64
+	HardLimitBytes uint64
+	Unlimited      bool
+	LimitKnown     bool
+	ProbeErr       error
+	Diagnostic     string
+}
+
+func memlockRemediation(soft uint64, unlimited, known bool) string {
+	limitDesc := "unknown"
+	if known {
+		if unlimited {
+			limitDesc = "unlimited"
+		} else {
+			limitDesc = fmt.Sprintf("%d bytes", soft)
+		}
+	}
+	return fmt.Sprintf(
+		"RLIMIT_MEMLOCK soft limit is %s; raise it (e.g. 'ulimit -l unlimited' or container '--ulimit memlock=-1:-1'), or if the container runtime forbids raising RLIMIT_MEMLOCK, opt in explicitly with %s=1 or --allow-unlocked-credentials",
+		limitDesc, AllowUnlockedCredentialsEnv,
+	)
+}
+
+// PreflightLockedMemory inspects the process's locked-memory capability before
+// credentials are sealed and returns a structured diagnostic naming the current
+// RLIMIT_MEMLOCK soft limit and exact remediation steps when locking fails.
+func PreflightLockedMemory() (*LockedMemoryPreflight, error) {
+	soft, hard, unlimited, known := memlockLimits()
+	pf := &LockedMemoryPreflight{
+		SoftLimitBytes: soft,
+		HardLimitBytes: hard,
+		Unlimited:      unlimited,
+		LimitKnown:     known,
+	}
+	if err := lockedMemoryProbe(1); err != nil {
+		pf.Available = false
+		pf.ProbeErr = err
+		pf.Diagnostic = memlockRemediation(soft, unlimited, known)
+		return pf, fmt.Errorf("%w: %s: %w", ErrLockedMemory, pf.Diagnostic, err)
+	}
+	pf.Available = true
+	return pf, nil
+}
+
 // pagesFor is how many pages memguard locks to hold n bytes.
 func pagesFor(n int) int {
 	page := os.Getpagesize()
