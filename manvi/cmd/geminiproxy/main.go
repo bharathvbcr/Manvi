@@ -58,7 +58,20 @@ func main() {
 	upstream := envOr("PROXY_UPSTREAM", defaultUpstream)
 	p := &proxy{capture: capture, upstream: upstream, client: &http.Client{Timeout: 10 * time.Minute}}
 	log.Printf("geminiproxy on %s -> %s, capturing to %s", addr, upstream, capturePath)
-	log.Fatal(http.ListenAndServe(addr, p))
+	log.Fatal(newServer(addr, p).ListenAndServe())
+}
+
+// newServer is the listener with the timeouts a bare http.ListenAndServe lacks:
+// a client that never finishes its headers, or sits idle on a kept-alive
+// connection, would otherwise hold a goroutine and a descriptor for good. There
+// is no write or whole-request timeout because responses are streamed.
+func newServer(addr string, h http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           h,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       2 * time.Minute,
+	}
 }
 
 // openCapture creates the capture file readable by its owner alone. The capture
