@@ -437,7 +437,7 @@ func TestReviewCommandRefreshDevMapIndexFlag(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EvalSymlinks: %v", err)
 	}
-	sessStore := session.NewStore(t.TempDir())
+	sessStore := sessiontest.NewStore(t, t.TempDir())
 	staleBlast := makeReviewTestBlastJSON(t, resolvedRoot, base, base)
 	freshBlast := makeReviewTestBlastJSON(t, resolvedRoot, base, head)
 
