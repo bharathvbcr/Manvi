@@ -108,7 +108,7 @@ func validateYoloPermissionModeConflict(yolo bool, args []string) error {
 		if err != nil {
 			return err
 		}
-		if opts.permissionMode != "" && opts.permissionMode != permissionModeFullAccess {
+		if !opts.showHelp && opts.permissionMode != "" && opts.permissionMode != permissionModeFullAccess {
 			return fmt.Errorf("conflicting flags: --yolo cannot be combined with --permission-mode %s", opts.permissionMode)
 		}
 	case args[0] == "tui":
@@ -116,7 +116,7 @@ func validateYoloPermissionModeConflict(yolo bool, args []string) error {
 		if err != nil {
 			return err
 		}
-		if opts.permissionMode != "" && opts.permissionMode != permissionModeFullAccess {
+		if !opts.showHelp && opts.permissionMode != "" && opts.permissionMode != permissionModeFullAccess {
 			return fmt.Errorf("conflicting flags: --yolo cannot be combined with --permission-mode %s", opts.permissionMode)
 		}
 	case args[0] == "acp":

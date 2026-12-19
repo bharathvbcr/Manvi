@@ -3,14 +3,14 @@
 # workflows against a candidate Manvi release binary or commit SHA.
 #
 # Fails closed on:
-#   - missing CONSUMER_DISPATCH_TOKEN (names MANVI_CONSUMER_DISPATCH_TOKEN, never prints values)
+#   - missing CONSUMER_DISPATCH_TOKEN (never prints values)
 #   - malformed RELEASE_COMMIT or MANVI_BINARY_SHA256
 #   - any GitHub API dispatch or polling error
 #   - bounded timeout (default 1800s / 30 minutes)
 #   - any downstream conclusion other than "success"
 #
 # Required environment:
-#   CONSUMER_DISPATCH_TOKEN   Scoped token with actions:write on Waylode and Vani
+#   CONSUMER_DISPATCH_TOKEN   Scoped token with actions:write and contents:write on Waylode and Vani
 #   RELEASE_COMMIT            Full 40-char Manvi commit SHA
 #   GH_REPO                   Source Manvi repository (e.g. bharathvbcr/Manvi)
 #
@@ -34,7 +34,7 @@
 set -euo pipefail
 
 if [[ -z "${CONSUMER_DISPATCH_TOKEN:-}" ]]; then
-  echo "consumer-gate: missing secret MANVI_CONSUMER_DISPATCH_TOKEN (requires actions:write on Waylode and Vani); refusing to continue" >&2
+  echo "consumer-gate: missing secret CONSUMER_DISPATCH_TOKEN (requires actions:write and contents:write on Waylode and Vani); refusing to continue" >&2
   exit 1
 fi
 

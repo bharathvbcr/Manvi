@@ -1193,6 +1193,220 @@ func TestWrapContainerCommand_ReadOnlySkipsSyncBack(t *testing.T) {
 	}
 }
 
+func TestBuildContainerRunArgs_ProtectsLinkedWorktreeGitPointer(t *testing.T) {
+	base := t.TempDir()
+	mainGit := filepath.Join(base, "main", ".git")
+	wtAdmin := filepath.Join(mainGit, "worktrees", "wt")
+	if err := os.MkdirAll(wtAdmin, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wtAdmin, "commondir"), []byte("../..\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wt := filepath.Join(base, "wt")
+	if err := os.MkdirAll(wt, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	pointerPath := filepath.Join(wt, ".git")
+	if err := os.WriteFile(pointerPath, []byte("gitdir: ../main/.git/worktrees/wt\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	args, err := buildContainerRunArgsForOS(RuntimeDocker, ContainerSpec{
+		WorktreeRoot: wt,
+		GitDir:       wtAdmin,
+		GitCommonDir: mainGit,
+		Image:        "alpine:3.20",
+		Egress:       EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
+	}, "", []string{"git", "status"}, "linux")
+	if err != nil {
+		t.Fatalf("buildContainerRunArgsForOS: %v", err)
+	}
+
+	wantPointerRO := pointerPath + ":/workspace/.git:ro"
+	if !slices.Contains(args, wantPointerRO) {
+		t.Errorf("missing read-only .git pointer overlay %q in %v", wantPointerRO, args)
+	}
+
+	// ReadOnly workspace mode must not add redundant .git overlays.
+	roArgs, err := buildContainerRunArgsForOS(RuntimeDocker, ContainerSpec{
+		WorktreeRoot: wt,
+		ReadOnly:     true,
+		GitDir:       wtAdmin,
+		GitCommonDir: mainGit,
+		Image:        "alpine:3.20",
+		Egress:       EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
+	}, "", []string{"git", "status"}, "linux")
+	if err != nil {
+		t.Fatalf("buildContainerRunArgsForOS(ReadOnly): %v", err)
+	}
+	if slices.Contains(roArgs, wantPointerRO) {
+		t.Errorf("ReadOnly workspace mode should not add redundant overlay %q in %v", wantPointerRO, roArgs)
+	}
+
+	// WrapContainerCommand stages a .git-free workspace copy instead of
+	// bind-mounting the linked worktree directly, so the host .git pointer
+	// file is excluded from the container mount and protected on Close().
+	oldRunner := containerExecRunner
+	t.Cleanup(func() { containerExecRunner = oldRunner })
+	containerExecRunner = func(_ context.Context, binary string, a []string) (string, string, error) {
+		if binary != "docker" {
+			return "", "not found", errors.New("not found")
+		}
+		if len(a) > 1 && a[0] == "image" && a[1] == "inspect" {
+			return "[]", "", nil
+		}
+		return "27.0.0", "", nil
+	}
+	wrapped, err := WrapContainerCommand(context.Background(), ContainerSpec{
+		WorktreeRoot: wt,
+		Runtime:      RuntimeDocker,
+		Image:        "alpine:3.20",
+		Egress:       EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
+	}, []string{"git", "status"})
+	if err != nil {
+		t.Fatalf("WrapContainerCommand(linked worktree): %v", err)
+	}
+	stagedDir, _ := findWorkspaceVolumeSource(t, wrapped.Argv, "/workspace")
+	resolvedWT := wt
+	if realWT, err := filepath.EvalSymlinks(wt); err == nil {
+		resolvedWT = realWT
+	}
+	if stagedDir == wt || stagedDir == resolvedWT {
+		t.Fatalf("WrapContainerCommand mounted WorktreeRoot %q directly instead of staging", stagedDir)
+	}
+	if _, statErr := os.Lstat(filepath.Join(stagedDir, ".git")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Errorf("staged workspace must exclude linked worktree .git pointer file (lstat err=%v)", statErr)
+	}
+	if err := os.WriteFile(filepath.Join(stagedDir, ".git"), []byte("gitdir: /evil\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := wrapped.Close(); err == nil {
+		t.Errorf("expected Close() to refuse syncing .git pointer overwrite back to host worktree")
+	}
+	if got, err := os.ReadFile(pointerPath); err != nil || string(got) != "gitdir: ../main/.git/worktrees/wt\n" {
+		t.Errorf("host .git pointer file was modified: (%q, %v)", string(got), err)
+	}
+}
+
+func TestBuildContainerRunArgs_ProtectsAbsentGitHooksAndConfigWorktree(t *testing.T) {
+	repo := t.TempDir()
+	dotGit := filepath.Join(repo, ".git")
+	if err := os.MkdirAll(dotGit, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dotGit, "config"), []byte("[core]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Ensure .git/hooks, .git/modules, and .git/config.worktree do not exist.
+	for _, absent := range []string{"hooks", "modules", "config.worktree"} {
+		_ = os.RemoveAll(filepath.Join(dotGit, absent))
+	}
+
+	args, err := buildContainerRunArgsForOS(RuntimeDocker, ContainerSpec{
+		WorktreeRoot: repo,
+		GitDir:       dotGit,
+		GitCommonDir: dotGit,
+		Image:        "alpine:3.20",
+		Egress:       EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
+	}, "", []string{"sh", "-c", "true"}, "linux")
+	if err != nil {
+		t.Fatalf("buildContainerRunArgsForOS: %v", err)
+	}
+
+	wantDotGitRO := dotGit + ":/workspace/.git:ro"
+	if !slices.Contains(args, wantDotGitRO) {
+		t.Errorf("missing read-only .git overlay %q in %v", wantDotGitRO, args)
+	}
+	// Must not create placeholder directories/files on the host filesystem.
+	for _, absent := range []string{"hooks", "modules", "config.worktree"} {
+		if _, statErr := os.Lstat(filepath.Join(dotGit, absent)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Errorf("host path .git/%s must not be created (lstat err=%v)", absent, statErr)
+		}
+	}
+
+	// Absent custom HooksPath inside WorktreeRoot must fail closed without creating it.
+	absentHooks := filepath.Join(repo, ".githooks")
+	if _, err := buildContainerRunArgsForOS(RuntimeDocker, ContainerSpec{
+		WorktreeRoot: repo,
+		GitDir:       dotGit,
+		GitCommonDir: dotGit,
+		HooksPath:    absentHooks,
+		Image:        "alpine:3.20",
+		Egress:       EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
+	}, "", []string{"sh", "-c", "true"}, "linux"); err == nil {
+		t.Fatalf("expected fail-closed error for absent custom HooksPath %q, got nil", absentHooks)
+	}
+	if _, statErr := os.Lstat(absentHooks); !errors.Is(statErr, os.ErrNotExist) {
+		t.Errorf("host HooksPath %q must not be created (lstat err=%v)", absentHooks, statErr)
+	}
+
+	// Symlinked custom HooksPath inside WorktreeRoot must also fail closed.
+	if runtime.GOOS != "windows" {
+		outsideTarget := t.TempDir()
+		symlinkHooks := filepath.Join(repo, ".symlink-hooks")
+		if err := os.Symlink(outsideTarget, symlinkHooks); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := buildContainerRunArgsForOS(RuntimeDocker, ContainerSpec{
+			WorktreeRoot: repo,
+			GitDir:       dotGit,
+			GitCommonDir: dotGit,
+			HooksPath:    symlinkHooks,
+			Image:        "alpine:3.20",
+			Egress:       EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
+		}, "", []string{"sh", "-c", "true"}, "linux"); err == nil {
+			t.Fatalf("expected fail-closed error for symlinked custom HooksPath %q, got nil", symlinkHooks)
+		}
+	}
+}
+
+func TestValidateContainerMounts_RejectsEnclosingWritableMount(t *testing.T) {
+	repo := t.TempDir()
+	dotGit := filepath.Join(repo, ".git")
+	if err := os.MkdirAll(dotGit, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	// Enclosing writable mount without a matching read-only overlay of .git must be rejected.
+	if err := ValidateContainerMounts([]string{repo + ":/workspace:rw"}, dotGit); err == nil {
+		t.Fatal("expected enclosing writable mount without RO .git overlay to be rejected, got nil")
+	} else if !strings.Contains(err.Error(), "security violation") {
+		t.Errorf("expected security violation error, got: %v", err)
+	}
+
+	// Partial overlay covering only .git/hooks does not protect gitCommonDir (.git).
+	if err := ValidateContainerMounts([]string{
+		repo + ":/workspace:rw",
+		filepath.Join(dotGit, "hooks") + ":/workspace/.git/hooks:ro",
+	}, dotGit); err == nil {
+		t.Fatal("expected enclosing writable mount with only .git/hooks RO overlay to be rejected, got nil")
+	}
+
+	// RO overlay mounted at an unrelated container destination does not shadow /workspace/.git.
+	if err := ValidateContainerMounts([]string{
+		repo + ":/workspace:rw",
+		dotGit + ":/elsewhere/.git:ro",
+	}, dotGit); err == nil {
+		t.Fatal("expected enclosing writable mount with mismatched RO overlay destination to be rejected, got nil")
+	}
+
+	// Direct writable mount of gitCommonDir or a child inside it is still rejected even if an RO overlay exists.
+	if err := ValidateContainerMounts([]string{
+		filepath.Join(dotGit, "hooks") + ":/hooks:rw",
+	}, dotGit); err == nil {
+		t.Fatal("expected writable mount inside gitCommonDir to be rejected")
+	}
+
+	// Matching read-only overlay of gitCommonDir at /workspace/.git is allowed.
+	if err := ValidateContainerMounts([]string{
+		repo + ":/workspace:rw",
+		dotGit + ":/workspace/.git:ro",
+	}, dotGit); err != nil {
+		t.Errorf("expected enclosing writable mount with matching RO .git overlay to be allowed, got: %v", err)
+	}
+}
+
 func mustSBPLString(t *testing.T, s string) string {
 	t.Helper()
 	q, err := sbplString(s)
@@ -1202,41 +1416,11 @@ func mustSBPLString(t *testing.T, s string) string {
 	return q
 }
 
-func TestBuildContainerRunArgs_ProtectsLinkedWorktreeGitPointer(t *testing.T) {
+func TestBuildContainerRunArgs_ProtectsStandaloneConfigWorktree(t *testing.T) {
 	base := t.TempDir()
-	mainGit := filepath.Join(base, "main", ".git")
-	wtAdmin := filepath.Join(mainGit, "worktrees", "lane")
-	wtDir := filepath.Join(base, "wt-lane")
-	for _, d := range []string{filepath.Join(mainGit, "hooks"), wtAdmin, wtDir} {
-		if err := os.MkdirAll(d, 0o750); err != nil {
-			t.Fatal(err)
-		}
-	}
-	dotGitPointer := filepath.Join(wtDir, ".git")
-	if err := os.WriteFile(dotGitPointer, []byte("gitdir: "+wtAdmin+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(wtAdmin, "commondir"), []byte("../..\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	// 1. Linked worktree: .git pointer file must be overlaid read-only inside /workspace.
-	args, err := buildContainerRunArgsForOS(RuntimeDocker, ContainerSpec{
-		WorktreeRoot: wtDir,
-		Image:        "alpine:3.20",
-		Egress:       EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
-	}, "", []string{"sh", "-c", "true"}, "linux")
-	if err != nil {
-		t.Fatalf("buildContainerRunArgsForOS(linked worktree): %v", err)
-	}
-	wantPointerRO := dotGitPointer + ":/workspace/.git:ro"
-	if !slices.Contains(args, wantPointerRO) {
-		t.Errorf("linked worktree missing read-only .git pointer overlay %q in %v", wantPointerRO, args)
-	}
-
-	// 2. Standalone repo with absent .git/hooks and .git/modules and existing .git/config.worktree:
-	//    .git must be overlaid read-only (blocking creation of absent hooks/modules) and
-	//    .git/config.worktree must be overlaid read-only without creating host directories.
+	// Standalone repo with absent .git/hooks and .git/modules and existing .git/config.worktree:
+	// .git must be overlaid read-only (blocking creation of absent hooks/modules) and
+	// .git/config.worktree must be overlaid read-only without creating host directories.
 	standalone := filepath.Join(base, "standalone")
 	standaloneGit := filepath.Join(standalone, ".git")
 	if err := os.MkdirAll(standaloneGit, 0o750); err != nil {
@@ -1273,57 +1457,5 @@ func TestBuildContainerRunArgs_ProtectsLinkedWorktreeGitPointer(t *testing.T) {
 		if _, statErr := os.Lstat(absent); !errors.Is(statErr, os.ErrNotExist) {
 			t.Errorf("host path %s must not be created (lstat err=%v)", absent, statErr)
 		}
-	}
-
-	// 3. Absent custom HooksPath inside writable workspace must fail closed.
-	absentHooks := filepath.Join(standalone, ".githooks")
-	if _, err := buildContainerRunArgsForOS(RuntimeDocker, ContainerSpec{
-		WorktreeRoot: standalone,
-		GitDir:       standaloneGit,
-		GitCommonDir: standaloneGit,
-		HooksPath:    absentHooks,
-		Image:        "alpine:3.20",
-		Egress:       EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
-	}, "", []string{"sh", "-c", "true"}, "linux"); err == nil {
-		t.Fatalf("expected fail-closed error for absent writable HooksPath %s", absentHooks)
-	}
-	if _, statErr := os.Lstat(absentHooks); !errors.Is(statErr, os.ErrNotExist) {
-		t.Errorf("absent HooksPath %s must not be created on host (lstat err=%v)", absentHooks, statErr)
-	}
-}
-
-func TestValidateContainerMounts_RejectsEnclosingWritableMount(t *testing.T) {
-	repoRoot := t.TempDir()
-	commonDir := filepath.Join(repoRoot, ".git")
-	if err := os.MkdirAll(commonDir, 0o750); err != nil {
-		t.Fatal(err)
-	}
-
-	// Enclosing writable mount without a matching read-only overlay must be rejected.
-	if err := ValidateContainerMounts([]string{repoRoot + ":/workspace:rw"}, commonDir); err == nil {
-		t.Fatal("expected enclosing writable mount without RO overlay to be rejected")
-	}
-
-	// A read-only overlay at an unrelated container destination does not cover /workspace/.git.
-	if err := ValidateContainerMounts([]string{
-		repoRoot + ":/workspace:rw",
-		commonDir + ":/other/.git:ro",
-	}, commonDir); err == nil {
-		t.Fatal("expected enclosing writable mount with mismatched RO overlay destination to be rejected")
-	}
-
-	// Enclosing writable mount covered by a read-only overlay on the projected container path is allowed.
-	if err := ValidateContainerMounts([]string{
-		repoRoot + ":/workspace:rw",
-		commonDir + ":/workspace/.git:ro",
-	}, commonDir); err != nil {
-		t.Fatalf("expected enclosing writable mount covered by RO overlay to pass, got: %v", err)
-	}
-
-	// Direct writable mount of gitCommonDir or a child inside it is still rejected even if an RO overlay exists.
-	if err := ValidateContainerMounts([]string{
-		filepath.Join(commonDir, "hooks") + ":/hooks:rw",
-	}, commonDir); err == nil {
-		t.Fatal("expected writable mount inside gitCommonDir to be rejected")
 	}
 }

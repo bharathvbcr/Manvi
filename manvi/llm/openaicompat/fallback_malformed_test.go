@@ -576,7 +576,7 @@ func TestFallbackSkipsJSONRepairUnderStopMaxTokens(t *testing.T) {
 			content: `<tool_call>{"name":"read_file","arguments":"{\"path\":\"a.go\"}"}</tool_call>`,
 		},
 		{
-			name:    "single-quoted dict in tagged call",
+			name:    "single-quoted python dict in tagged call",
 			content: `<tool_call>{'name':'read_file','arguments':{'path':'a.go','flag':True}}</tool_call>`,
 		},
 		{

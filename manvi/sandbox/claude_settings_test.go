@@ -9,6 +9,30 @@ import (
 	"testing"
 )
 
+func TestClaudePermissionPathPatternWindowsExtendedPaths(t *testing.T) {
+	tests := []struct {
+		in   string
+		want string
+	}{
+		{`\\?\C:\Users\alice\.ssh`, `//c/Users/alice/.ssh`},
+		{`\\?\C:\Users\alice\.ssh\`, `//c/Users/alice/.ssh`},
+		{`//?/C:/Users/alice/.ssh`, `//c/Users/alice/.ssh`},
+		{`//?/d:/work/repo/`, `//d/work/repo`},
+		{`C:\Users\alice\.ssh`, `//c/Users/alice/.ssh`},
+		{`C:/Users/alice/.ssh`, `//c/Users/alice/.ssh`},
+		{`\\?\UNC\server\share\.ssh`, `//server/share/.ssh`},
+		{`/Users/alice/.ssh`, `//Users/alice/.ssh`},
+		{`//Users/alice/.ssh`, `//Users/alice/.ssh`},
+		{`relative/path`, `relative/path`},
+		{``, ``},
+	}
+	for _, tc := range tests {
+		if got := claudePermissionPathPattern(tc.in); got != tc.want {
+			t.Errorf("claudePermissionPathPattern(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
 func TestBuildClaudeSandboxSettings_PreservesRepoKeychainsSecrets(t *testing.T) {
 	base := t.TempDir()
 	realBase, err := filepath.EvalSymlinks(base)
@@ -77,14 +101,17 @@ func TestBuildClaudeSandboxSettings_PreservesRepoKeychainsSecrets(t *testing.T) 
 	}
 
 	// Verify typed assembly explicitly strips <HomeDir>/Library/Keychains (and
-	// its subpaths) from HomePaths without touching RepoSecretFiles/Dirs or
-	// unrelated paths whose parent contains "Keychains".
+	// its subpaths) from HomePaths without touching RepoSecretFiles/Dirs,
+	// sibling directories with a Keychains prefix, or unrelated paths whose
+	// parent contains "Keychains".
+	keychainSibling := filepath.Join(homeDir, "Library", "KeychainsBackup", "secret")
 	assembled := assembleClaudeDenyRead(claudeDenyReadInputs{
 		HomeDir: homeDir,
 		HomePaths: []string{
 			filepath.Join(homeDir, ".ssh"),
 			keychainDir,
 			filepath.Join(keychainDir, "login.keychain-db"),
+			keychainSibling,
 		},
 		RepoSecretFiles: []string{
 			repoKeychainsEnv,
@@ -96,6 +123,7 @@ func TestBuildClaudeSandboxSettings_PreservesRepoKeychainsSecrets(t *testing.T) 
 	})
 	for _, want := range []string{
 		filepath.Join(homeDir, ".ssh"),
+		keychainSibling,
 		repoKeychainsEnv,
 		"/Users/dev/Keychains-app/.env",
 		filepath.Join(repoKeychainsDir, "secrets"),
@@ -111,5 +139,14 @@ func TestBuildClaudeSandboxSettings_PreservesRepoKeychainsSecrets(t *testing.T) 
 		if slices.Contains(assembled, unwanted) {
 			t.Errorf("assembleClaudeDenyRead must exclude %q: got=%v", unwanted, assembled)
 		}
+	}
+
+	// With an empty HomeDir, no home Keychains anchor exists, so paths remain intact.
+	emptyHomeAssembled := assembleClaudeDenyRead(claudeDenyReadInputs{
+		HomeDir:   "",
+		HomePaths: []string{keychainDir},
+	})
+	if !slices.Contains(emptyHomeAssembled, keychainDir) {
+		t.Errorf("assembleClaudeDenyRead with empty HomeDir should keep %q: got=%v", keychainDir, emptyHomeAssembled)
 	}
 }
