@@ -314,8 +314,8 @@ func (a *Adapter) constrainedGrammarEligible(ctx context.Context, model string) 
 	return false
 }
 
-// usesTextToolFallback reports whether tool-enabled turns and tool history for
-// model should use text-fallback mode instead of native wire tools.
+// usesTextToolFallback reports whether tool-enabled turns for model should
+// attempt text-fallback mode instead of native wire tools.
 //
 // It returns true when Config.SupportsTools is enabled and either:
 //   - the model's discovered capabilities report completion without native tool
@@ -763,18 +763,22 @@ var (
 
 // RequiresTextOnlyToolHistory answers llm.TextOnlyToolHistory for this adapter.
 //
-// Returns true when tools are enabled on the adapter and either the target
-// model's discovered capabilities report completion without native tool support
-// (TextToolFallbackOnly), or MANVI_EXP_LOCAL_CONSTRAINED_TOOLS is enabled
-// against a discovered/cached llama.cpp server (matching toolModeFor). When
-// model dimensions are already cached within DiscoveryTTL (the common case
+// Returns true only when tools are enabled on the adapter and the target
+// model's discovered capabilities unconditionally require text-only tool
+// history (TextToolFallbackOnly). Native-capable llama.cpp models using
+// constrained grammar decoding keep structured ToolCallBlock and ToolResultBlock
+// entries in llm.Request.Messages and lower them on the wire copy during
+// serialization so grammar compile failures, NoToolCalls turns, and HTTP
+// 400/422 retries fall back cleanly to native wire tools. Request-aware callers
+// such as Loop.assembleRequest use RequiresTextOnlyToolHistoryForRequest below.
+// When model dimensions are already cached within DiscoveryTTL (the common case
 // after Capability or Stream), this reads from the in-memory cache with no
 // network I/O. If discovery has not yet run, it runs a bounded single-flight
 // probe via dimensionsFor (using DiscoveryTimeout) and caches the result; when
 // probing is disabled (AssumeModelServed or TrustDeclaredContext) or ctx is
 // already cancelled, no blocking probe is issued.
 func (a *Adapter) RequiresTextOnlyToolHistory(ctx context.Context, model string) bool {
-	return a.usesTextToolFallback(ctx, model)
+	return a.requiresTextToolFallback(ctx, model)
 }
 
 // RequiresTextOnlyToolHistoryForRequest answers llm.RequestTextOnlyToolHistory

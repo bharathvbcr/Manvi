@@ -671,6 +671,74 @@ func TestSameSegmentPatchResetsRepeatLimitForFollowingRead(t *testing.T) {
 	}
 }
 
+// TestPostEditBatchInnerReadAtRepeatLimitSplitsSegmentAndRuns proves that when
+// a read call has already reached RepeatLimit, a subsequent segment containing
+// a successful non-opaque write followed by a devcouncil_batch carrying that
+// same read splits into a new wave so the write resets the repeat ledger before
+// the batch inner read is admitted.
+func TestPostEditBatchInnerReadAtRepeatLimitSplitsSegmentAndRuns(t *testing.T) {
+	turns := make([]replay.Turn, 0, RepeatLimit+2)
+	for i := range RepeatLimit {
+		turns = append(turns, multiCallTurn(
+			llm.ToolCallBlock{
+				ID:        llm.CallID(fmt.Sprintf("r%d", i+1)),
+				Name:      "read_file",
+				Arguments: json.RawMessage(`{"path":"a.go"}`),
+			},
+		))
+	}
+	batchArgs := `{"calls":[{"tool":"read_file","args":{"path":"a.go"}}]}`
+	turns = append(turns,
+		multiCallTurn(
+			llm.ToolCallBlock{ID: "w1", Name: "patch_file", Arguments: json.RawMessage(`{"path":"a.go"}`)},
+			llm.ToolCallBlock{ID: "b_after", Name: tools.BatchToolName, Arguments: json.RawMessage(batchArgs)},
+		),
+		textTurn("done"),
+	)
+
+	h := build(t, turns, func(c *Config) { c.MaxSteps = 12 })
+	withBatch(t, h)
+
+	var version atomic.Int32
+	if err := h.tools.Register(tools.Tool{
+		Schema: llm.ToolSchema{
+			Name:        "read_file",
+			Description: "read",
+			InputSchema: []byte(`{"type":"object","properties":{"path":{"type":"string"}}}`),
+		},
+		ReadOnly:   true,
+		Batchable:  true,
+		PathAccess: pathArgExtractor(false),
+		Handler: func(context.Context, tools.Call) tools.Result {
+			return tools.Result{Text: fmt.Sprintf("v%d", version.Load())}
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.tools.Register(tools.Tool{
+		Schema:     llm.ToolSchema{Name: "patch_file", Description: "patch"},
+		PathAccess: pathArgExtractor(true),
+		Handler: func(context.Context, tools.Call) tools.Result {
+			v := version.Add(1)
+			return tools.Result{Text: fmt.Sprintf("patched-v%d", v), Wrote: []string{"a.go"}}
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := h.loop.Run(context.Background(), userMsg("go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Repeated != 0 {
+		t.Fatalf("out.Repeated = %d, want 0 (post-edit batch read should not be falsely refused)", out.Repeated)
+	}
+	results := toolResults(t, h)
+	if !strings.Contains(results["b_after"], "v1") || strings.Contains(results["b_after"], "refused, not run") {
+		t.Fatalf("results[b_after] = %q, want post-edit v1 without refusal", results["b_after"])
+	}
+}
+
 // TestFailedOrBlockedSameSegmentPatchDoesNotResetRepeatLimit proves that a read
 // call at RepeatLimit is still refused when the preceding patch in the same
 // response fails or is blocked by policy.
@@ -752,6 +820,9 @@ func TestFailedOrBlockedSameSegmentPatchDoesNotResetRepeatLimit(t *testing.T) {
 			out, err := h.loop.Run(context.Background(), userMsg("edit and re-read"))
 			if err != nil {
 				t.Fatal(err)
+			}
+			if out.Mutated {
+				t.Fatalf("out.Mutated = true, want false for %s", tc.name)
 			}
 			if out.Repeated != 1 {
 				t.Fatalf("Repeated = %d, want 1", out.Repeated)
@@ -988,5 +1059,74 @@ func TestAbandonedMutatingTaskMarksMutatedAndUnenumeratedEffects(t *testing.T) {
 	results := toolResults(t, h)
 	if !strings.Contains(results["w1"], "abandoned while running: "+errBatchWaitCap.Error()) {
 		t.Fatalf("w1 result = %q, want abandoned error", results["w1"])
+	}
+}
+
+// TestDetachedMutatingTaskMarksMutationAndTriggersSensorDegraded proves that a
+// mutating tool which starts running and detaches after cancelGrace on parent
+// cancellation still marks out.Mutated, l.unchecked, and out.UnenumeratedEffects
+// so sealUnchecked records SensorDegraded.
+func TestDetachedMutatingTaskMarksMutationAndTriggersSensorDegraded(t *testing.T) {
+	h := build(t, []replay.Turn{
+		multiCallTurn(
+			llm.ToolCallBlock{ID: "w1", Name: "write_file", Arguments: json.RawMessage(`{"path":"a.go"}`)},
+		),
+	}, func(c *Config) {
+		c.EndOfTurnCheck = true
+	})
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	defer close(release)
+
+	if err := h.tools.Register(tools.Tool{
+		Schema:     llm.ToolSchema{Name: "write_file", Description: "write"},
+		PathAccess: pathArgExtractor(true),
+		Handler: func(context.Context, tools.Call) tools.Result {
+			close(started)
+			// Ignore context cancellation so stepScheduler detaches after cancelGrace.
+			<-release
+			return tools.Result{Text: "late write", Wrote: []string{"a.go"}}
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		<-started
+		cancel()
+	}()
+
+	out, err := h.loop.Run(ctx, userMsg("go"))
+	if err == nil {
+		t.Fatalf("expected cancellation error, got nil")
+	}
+	if !out.Mutated {
+		t.Fatalf("out.Mutated = false, want true for detached mutating task")
+	}
+	if !out.UnenumeratedEffects {
+		t.Fatalf("out.UnenumeratedEffects = false, want true for detached mutating task")
+	}
+	if out.Sensor != SensorDegraded {
+		t.Fatalf("out.Sensor = %q, want %q", out.Sensor, SensorDegraded)
+	}
+
+	var sawDegradedReport bool
+	for _, ev := range h.log.Events() {
+		if ev.Type != session.VerifyReport {
+			continue
+		}
+		var d session.VerifyReportData
+		if err := json.Unmarshal(ev.Data, &d); err != nil {
+			t.Fatal(err)
+		}
+		if d.Verdict == string(SensorDegraded) {
+			sawDegradedReport = true
+		}
+	}
+	if !sawDegradedReport {
+		t.Fatalf("expected session.VerifyReport with verdict %q from sealUnchecked", SensorDegraded)
 	}
 }
