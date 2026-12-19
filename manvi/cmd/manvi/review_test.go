@@ -3,7 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	stdjson "encoding/json"
 	json "encoding/json/v2"
+	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -11,13 +13,16 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
+	mapclient "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
 	"github.com/bharathvbcr/Manvi/manvi/internal/clidocs"
+	"github.com/bharathvbcr/Manvi/manvi/internal/devmapext"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
-	"github.com/bharathvbcr/Manvi/manvi/session"
+	"github.com/bharathvbcr/Manvi/manvi/session/sessiontest"
 )
 
 func TestReviewCommandRegisteredAndHelp(t *testing.T) {
@@ -56,7 +61,7 @@ func TestReviewCommandRequiresExplicitEgressConsentForNonLocalProvider(t *testin
 				return &fakeReviewCLIProvider{reply: `{"summary":"ok","findings":[]}`}, "fake-model", nil
 			},
 			NewSessionLog: newSessionLog,
-			SessionStore:  session.NewStore(t.TempDir()),
+			SessionStore:  sessiontest.NewStore(t, t.TempDir()),
 		},
 	}
 	var out, notes bytes.Buffer
@@ -91,7 +96,7 @@ func TestReviewCommandEgressConsentNamesTheEndpointClassExactly(t *testing.T) {
 				},
 				AllowBuiltinRedaction: true,
 				NewSessionLog:         newSessionLog,
-				SessionStore:          session.NewStore(t.TempDir()),
+				SessionStore:          sessiontest.NewStore(t, t.TempDir()),
 			},
 		}
 		var out, notes bytes.Buffer
@@ -217,7 +222,7 @@ func initReviewTestRepo(t *testing.T) (dir, base, head string) {
 
 func TestReviewCommandEndToEndAndExitCodes(t *testing.T) {
 	repoDir, base, head := initReviewTestRepo(t)
-	sessStore := session.NewStore(t.TempDir())
+	sessStore := sessiontest.NewStore(t, t.TempDir())
 
 	t.Run("json_needs_review_when_verifier_absent", func(t *testing.T) {
 		mod := &serve.PRReviewModule{
@@ -306,7 +311,7 @@ func TestReviewCommandEndToEndAndExitCodes(t *testing.T) {
 
 func TestReviewCommandAblationFlags(t *testing.T) {
 	repoDir, base, head := initReviewTestRepo(t)
-	sessStore := session.NewStore(t.TempDir())
+	sessStore := sessiontest.NewStore(t, t.TempDir())
 
 	t.Run("help_lists_ablation_flags", func(t *testing.T) {
 		var out, notes bytes.Buffer
@@ -361,6 +366,167 @@ func TestReviewCommandAblationFlags(t *testing.T) {
 		}
 		if res.PRGate == nil || res.PRGate.Mode != "off" || res.PRGate.Outcome != "skipped" {
 			t.Fatalf("PRGate = %+v, want mode=off outcome=skipped", res.PRGate)
+		}
+	})
+}
+
+type fakeRefreshableReviewDevmap struct {
+	blastSeq   []string
+	blastIdx   int
+	buildCalls int
+}
+
+func (f *fakeRefreshableReviewDevmap) Status(_ context.Context) (*mapclient.Status, error) {
+	return &mapclient.Status{DBPath: "/tmp/wt/.devmap/devmap.sqlite", GenerationID: 7}, nil
+}
+
+func (f *fakeRefreshableReviewDevmap) Advanced(_ context.Context, _ mapclient.AdvancedQuery) (mapclient.AdvancedResult, error) {
+	return mapclient.AdvancedResult{}, errors.New("fake devmap: no advanced answer")
+}
+
+func (f *fakeRefreshableReviewDevmap) Extended(_ context.Context, q devmapext.Query) (mapclient.AdvancedResult, error) {
+	if q.Kind != devmapext.QueryBlast || len(f.blastSeq) == 0 {
+		return mapclient.AdvancedResult{}, errors.New("fake devmap: unsupported extended query")
+	}
+	idx := f.blastIdx
+	if idx >= len(f.blastSeq) {
+		idx = len(f.blastSeq) - 1
+	}
+	f.blastIdx++
+	return mapclient.AdvancedResult{
+		Data:  stdjson.RawMessage(f.blastSeq[idx]),
+		Index: &mapclient.Status{DBPath: "/tmp/wt/.devmap/devmap.sqlite", GenerationID: 6 + idx},
+	}, nil
+}
+
+func (f *fakeRefreshableReviewDevmap) Seed(_ context.Context, _ mapclient.SeedOptions) (*mapclient.SeedReport, error) {
+	return &mapclient.SeedReport{Mode: "cow", Method: "reflink"}, nil
+}
+
+func (f *fakeRefreshableReviewDevmap) Build(_ context.Context, _ time.Duration) (*mapclient.BuildReport, error) {
+	f.buildCalls++
+	return &mapclient.BuildReport{}, nil
+}
+
+func (f *fakeRefreshableReviewDevmap) BuildSeedFrom(_ context.Context, _ string, _ time.Duration) (*mapclient.BuildReport, error) {
+	return &mapclient.BuildReport{}, nil
+}
+
+func makeReviewTestBlastJSON(t *testing.T, root, since, head string) string {
+	t.Helper()
+	raw, err := stdjson.Marshal(map[string]any{
+		"change":        since + ".." + head,
+		"complete":      true,
+		"changed_files": []map[string]any{{"path": "main.go", "status": map[string]any{"kind": "modified"}}},
+		"repository":    map[string]any{"root": root},
+		"seeds":         []map[string]any{{"file_path": "main.go", "qualified_name": "main.go::Foo", "distance": 0}},
+		"impacted":      []any{},
+		"tests":         []any{},
+		"unattributed":  []any{},
+		"unavailable":   []any{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
+}
+
+func TestReviewCommandRefreshDevMapIndexFlag(t *testing.T) {
+	repoDir, base, head := initReviewTestRepo(t)
+	resolvedRoot, err := filepath.EvalSymlinks(repoDir)
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	sessStore := sessiontest.NewStore(t, t.TempDir())
+	staleBlast := makeReviewTestBlastJSON(t, resolvedRoot, base, base)
+	freshBlast := makeReviewTestBlastJSON(t, resolvedRoot, base, head)
+
+	t.Run("help_lists_refresh_devmap_index", func(t *testing.T) {
+		var out, notes bytes.Buffer
+		if err := reviewCommandWithModule(context.Background(), &out, &notes, nil, []string{"--help"}, nil); err != nil {
+			t.Fatalf("review --help returned error: %v", err)
+		}
+		if !strings.Contains(out.String(), "--refresh-devmap-index") {
+			t.Fatalf("help output missing --refresh-devmap-index:\n%s", out.String())
+		}
+	})
+
+	t.Run("default_off_stays_readonly_and_skips_stale_index", func(t *testing.T) {
+		dm := &fakeRefreshableReviewDevmap{blastSeq: []string{staleBlast, freshBlast}}
+		mod := &serve.PRReviewModule{
+			Deps: serve.PRReviewDeps{
+				NewProvider: func(context.Context) (llm.Provider, string, error) {
+					return &fakeReviewCLIProvider{reply: `{"summary":"Looks clean.","findings":[]}`}, "fake-model", nil
+				},
+				Devmap:                func(string) serve.DevmapClient { return dm },
+				AllowBuiltinRedaction: true,
+				NewSessionLog:         newSessionLog,
+				SessionStore:          sessStore,
+			},
+		}
+		var out, notes bytes.Buffer
+		err := reviewCommandWithModule(context.Background(), &out, &notes, nil, []string{
+			"--checkout", repoDir,
+			"--base", base,
+			"--head", head,
+			"--allow-egress", serve.PRReviewEndpointAnthropicAPI,
+			"--json",
+		}, mod)
+		if got := statusFor(err, &notes); got != 11 {
+			t.Fatalf("statusFor = %d (err=%v), want 11 when index is stale and flag is off", got, err)
+		}
+		if dm.buildCalls != 0 {
+			t.Fatalf("default review must not refresh DevMap index, got buildCalls=%d", dm.buildCalls)
+		}
+		var res serve.PRReviewResult
+		if decErr := json.Unmarshal(out.Bytes(), &res); decErr != nil {
+			t.Fatalf("decode JSON output: %v\nraw:\n%s", decErr, out.String())
+		}
+		if res.DevMapImpact == nil || res.DevMapImpact.Status != serve.PRDevMapImpactSkipped || res.DevMapImpact.Refreshed {
+			t.Fatalf("DevMapImpact = %+v, want skipped and refreshed=false", res.DevMapImpact)
+		}
+	})
+
+	t.Run("opt_in_refreshes_stale_index_and_avoids_stale_degradation", func(t *testing.T) {
+		dm := &fakeRefreshableReviewDevmap{blastSeq: []string{staleBlast, freshBlast}}
+		mod := &serve.PRReviewModule{
+			Deps: serve.PRReviewDeps{
+				NewProvider: func(context.Context) (llm.Provider, string, error) {
+					return &fakeReviewCLIProvider{reply: `{"summary":"Looks clean.","findings":[]}`}, "fake-model", nil
+				},
+				Devmap:                func(string) serve.DevmapClient { return dm },
+				AllowBuiltinRedaction: true,
+				NewSessionLog:         newSessionLog,
+				SessionStore:          sessStore,
+			},
+		}
+		var out, notes bytes.Buffer
+		err := reviewCommandWithModule(context.Background(), &out, &notes, nil, []string{
+			"--checkout", repoDir,
+			"--base", base,
+			"--head", head,
+			"--refresh-devmap-index",
+			"--allow-egress", serve.PRReviewEndpointAnthropicAPI,
+			"--json",
+		}, mod)
+		// Parse JSON output regardless of verifier absence; verify refresh succeeded
+		// and no stale-index degradation reason appears in Verdict.DecidedBy.
+		var res serve.PRReviewResult
+		if decErr := json.Unmarshal(out.Bytes(), &res); decErr != nil {
+			t.Fatalf("decode JSON output (err=%v): %v\nraw:\n%s", err, decErr, out.String())
+		}
+		if dm.buildCalls != 1 {
+			t.Fatalf("expected 1 Build call when --refresh-devmap-index is set, got %d", dm.buildCalls)
+		}
+		if res.DevMapImpact == nil || res.DevMapImpact.Status != serve.PRDevMapImpactUsed || !res.DevMapImpact.Refreshed {
+			t.Fatalf("DevMapImpact = %+v, want status=used and refreshed=true", res.DevMapImpact)
+		}
+		if res.Verdict != nil {
+			for _, reason := range res.Verdict.DecidedBy {
+				if strings.Contains(strings.ToLower(reason), "devmap") {
+					t.Fatalf("unexpected DevMap degradation in Verdict.DecidedBy after refresh: %v", res.Verdict.DecidedBy)
+				}
+			}
 		}
 	})
 }

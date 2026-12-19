@@ -417,6 +417,13 @@ func repeatKey(name string, args []byte) string {
 	return name + ":" + string(args)
 }
 
+func (r *repeatTracker) count(name string, args []byte) int {
+	if r == nil {
+		return 0
+	}
+	return r.counts[repeatKey(name, args)]
+}
+
 func (r *repeatTracker) seen(name string, args []byte) int {
 	if r == nil {
 		return 1
@@ -967,7 +974,10 @@ func (l *Loop) compactPrepared(ctx context.Context, messages []llm.Message) (pre
 	if err := ctx.Err(); err != nil {
 		return preparedHistory{}, false, err
 	}
-	textOnlyTools := llm.RequiresTextOnlyToolHistory(ctx, l.cfg.Provider, l.cfg.Model)
+	textOnlyTools := llm.RequiresTextOnlyToolHistoryForRequest(ctx, l.cfg.Provider, llm.Request{
+		Model: l.cfg.Model,
+		Tools: schemas,
+	})
 	if err := ctx.Err(); err != nil {
 		return preparedHistory{}, false, err
 	}
@@ -1278,9 +1288,12 @@ func (l *Loop) commitPendingShown() {
 func (l *Loop) reportServerSideOverflow(ctx context.Context, prepared []llm.Message, schemas []llm.ToolSchema) error {
 	budget := l.budgetFor(ctx)
 	target := CompactionTarget{
-		Provider:            l.cfg.Provider,
-		Model:               l.cfg.Model,
-		TextOnlyToolHistory: llm.RequiresTextOnlyToolHistory(ctx, l.cfg.Provider, l.cfg.Model),
+		Provider: l.cfg.Provider,
+		Model:    l.cfg.Model,
+		TextOnlyToolHistory: llm.RequiresTextOnlyToolHistoryForRequest(ctx, l.cfg.Provider, llm.Request{
+			Model: l.cfg.Model,
+			Tools: schemas,
+		}),
 	}
 	if l.tokenCache.CountRequestTokensFor(l.cfg.SystemPrompt, schemas, prepared, target) <= budget.Threshold() {
 		return nil
@@ -1920,26 +1933,29 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 			}
 			return l.endedByError(ctx, &out, err)
 		}
+		malformedCalls := len(response.Malformed) + tally.schemaErrors
+		validCalls := max(0, len(calls)-tally.schemaErrors)
 		malformedDecision := malformedCtrl.observe(
-			len(calls), len(response.Malformed), l.hitOutputCap(ctx, response), l.coreToolsOnly(),
+			validCalls, malformedCalls, l.hitOutputCap(ctx, response), l.coreToolsOnly(),
 		)
 		if malformedDecision.escalateEffort {
 			tally.circling = true
 		}
 		l.chargeStep(&out, len(calls), len(response.Malformed), tally)
 
-		// A call the adapter could not reconstruct is told to the model rather
-		// than ending the turn. The step is not wasted: the model learns that
-		// its request was cut off, which is something it can act on by asking
-		// for less. Left as an error, a response that merely ran out of room
-		// discarded every completed step of the turn with it.
-		if len(response.Malformed) > 0 {
-			out.Malformed += len(response.Malformed)
+		// A call the adapter could not reconstruct — or a call rejected by
+		// schema validation — feeds malformedCtrl so repeated unrecoverable
+		// failures escalate effort, narrow the tool surface, or exhaust the
+		// turn instead of burning steps.
+		if malformedCalls > 0 {
+			out.Malformed += malformedCalls
 			if malformedDecision.exhausted {
 				out.MalformedExhausted = true
 				out.MalformedExhaustedReason = malformedDecision.exhaustReason
-				if err := l.recordMalformedEvents(response); err != nil {
-					return out, err
+				if len(response.Malformed) > 0 {
+					if err := l.recordMalformedEvents(response); err != nil {
+						return out, err
+					}
 				}
 				if _, err := l.log.Append(session.MalformedRecovery, session.MalformedRecoveryData{
 					Action:      malformedActionExhausted,
@@ -1983,13 +1999,15 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 					l.turnCoreToolsOnly.Store(false)
 				}
 			}
-			if err := l.reportMalformed(ctx, response, narrowedNow); err != nil {
-				return out, err
+			if len(response.Malformed) > 0 {
+				if err := l.reportMalformed(ctx, response, narrowedNow); err != nil {
+					return out, err
+				}
+				if err := l.endStep(); err != nil {
+					return out, err
+				}
+				continue
 			}
-			if err := l.endStep(); err != nil {
-				return out, err
-			}
-			continue
 		}
 
 		if err := l.endStep(); err != nil {
@@ -2451,6 +2469,10 @@ type stepTally struct {
 	// container breaker) as no-progress so it advances the stall streak and
 	// Outcome.NoProgressSteps instead of bypassing stall tracking.
 	forceNoProgress bool
+	// schemaErrors counts top-level tool calls in this step that failed schema
+	// validation before handler execution, so Loop.Run feeds them into
+	// malformedCtrl alongside adapter-level malformed calls.
+	schemaErrors int
 }
 
 // dispatchCalls runs one response's tool calls, overlapping non-conflicting
@@ -2540,6 +2562,9 @@ func (l *Loop) runCall(ctx context.Context, out *Outcome, tally *stepTally, call
 	result := l.tools.Run(tools.WithDeferredShown(callCtx), tools.Call{
 		ID: call.ID, Name: call.Name, Arguments: call.Arguments,
 	})
+	if result.SchemaError {
+		tally.schemaErrors++
+	}
 	l.account(out, tally, call.Name, call.Arguments, result)
 	return result, nil
 }
@@ -3286,25 +3311,6 @@ func (l *Loop) assembleRequest(ctx context.Context, prepared preparedHistory) (l
 		}
 	}
 
-	// Stage 2 (late wire tool lowering): lower ToolCallBlock and
-	// ToolResultBlock entries into <tool_call>/<tool_response> text only after
-	// compaction, eviction, and PreStep passes have finalized the structured
-	// history. Lowering runs before recordPreparedDrops so emptied
-	// reasoning-only assistant messages between a lowered tool result and a
-	// following user message record MergedAdjacentUser accurately.
-	textOnlyTools := llm.RequiresTextOnlyToolHistory(ctx, l.cfg.Provider, l.cfg.Model)
-	if !prepared.customPrepared && textOnlyTools {
-		replay := prepared.replay
-		if replay.Messages == nil && len(prepared.messages) > 0 {
-			replay = llm.ReplayHistory{Messages: prepared.messages, Drops: prepared.drops}
-		}
-		prepared.messages, prepared.drops = replay.LowerToolHistoryContext(ctx, l.cfg.Provider, l.cfg.Model)
-	}
-
-	if err := l.recordPreparedDrops(prepared); err != nil {
-		return llm.Request{}, err
-	}
-
 	request := l.newRequest(prepared.messages, schemas, l.effort)
 
 	shaped, err := bus.Waterfall(l.bus, LLMRequest{Ctx: ctx, Request: request})
@@ -3312,6 +3318,32 @@ func (l *Loop) assembleRequest(ctx context.Context, prepared preparedHistory) (l
 		return llm.Request{}, err
 	}
 	request = shaped.Request
+
+	// Stage 2 (late wire tool lowering): lower ToolCallBlock and
+	// ToolResultBlock entries into <tool_call>/<tool_response> text only after
+	// compaction, eviction, PreStep, and LLMRequest waterfall passes have
+	// finalized the structured history, offered tools, and NoToolCalls.
+	// Lowering runs before recordPreparedDrops so emptied reasoning-only
+	// assistant messages between a lowered tool result and a following user
+	// message record MergedAdjacentUser accurately.
+	textOnlyTools := llm.RequiresTextOnlyToolHistoryForRequest(ctx, l.cfg.Provider, request)
+	if !prepared.customPrepared && textOnlyTools {
+		if sameMessageSlice(request.Messages, prepared.messages) {
+			replay := prepared.replay
+			if replay.Messages == nil && len(prepared.messages) > 0 {
+				replay = llm.ReplayHistory{Messages: prepared.messages, Drops: prepared.drops}
+			}
+			prepared.messages, prepared.drops = replay.LowerToolHistoryForRequest(ctx, l.cfg.Provider, request)
+			request.Messages = prepared.messages
+		} else {
+			replay := llm.ReplayHistory{Messages: request.Messages, Drops: prepared.drops}
+			request.Messages, prepared.drops = replay.LowerToolHistoryForRequest(ctx, l.cfg.Provider, request)
+		}
+	}
+
+	if err := l.recordPreparedDrops(prepared); err != nil {
+		return llm.Request{}, err
+	}
 
 	// The offered set is read off the request as finally shaped, not off the
 	// schemas computed above: a listener that narrowed the tools narrowed what
@@ -3333,11 +3365,7 @@ func (l *Loop) assembleRequest(ctx context.Context, prepared preparedHistory) (l
 	}
 
 	if l.cfg.AssertInvariant {
-		textOnlyForReq := textOnlyTools
-		if request.Model != l.cfg.Model {
-			textOnlyForReq = llm.RequiresTextOnlyToolHistory(ctx, l.cfg.Provider, request.Model)
-		}
-		if err := session.AssertModelVisibleFor(l.log, request.Messages, textOnlyForReq); err != nil {
+		if err := session.AssertModelVisibleFor(l.log, request.Messages, textOnlyTools); err != nil {
 			return llm.Request{}, err
 		}
 	}
@@ -3437,7 +3465,12 @@ func (l *Loop) streamResponse(ctx context.Context, request llm.Request) (resp ll
 		Model:               reqModel,
 		TextOnlyToolHistory: false,
 	}
-	if llm.RequiresTextOnlyToolHistory(ctx, l.cfg.Provider, reqModel) {
+	reqForMode := request
+	reqForMode.Model = reqModel
+	if llm.RequiresTextOnlyToolHistoryForRequest(ctx, l.cfg.Provider, reqForMode) {
+		if l.wireTokenCache.imageOwner == nil {
+			l.wireTokenCache.imageOwner = &l.tokenCache
+		}
 		l.lastEstimate = l.wireTokenCache.CountRequestTokensFor(request.System, request.Tools, request.Messages, target)
 	} else {
 		l.lastEstimate = l.tokenCache.CountRequestTokensFor(request.System, request.Tools, request.Messages, target)

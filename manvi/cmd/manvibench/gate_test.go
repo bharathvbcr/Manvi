@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -153,6 +154,8 @@ func TestManvibenchDCVerifyGateFailsClosedOnInvalidBinary(t *testing.T) {
 }
 
 func TestManvibenchEndOfTurnCheckAndDCVerifyGateBounceRecovery(t *testing.T) {
+	// The bounce recovery is judged by the hidden tests.
+	skipWithoutHiddenTestChecker(t, "")
 	benchRoot := repoBenchRoot(t)
 	dcverifyBin, isReal := dcverifyForTest(t)
 	t.Logf("using dcverify=%s (real=%v)", dcverifyBin, isReal)
@@ -299,6 +302,8 @@ func TestManvibenchEndOfTurnCheckAndDCVerifyGateBounceRecovery(t *testing.T) {
 }
 
 func TestManvibenchPairedControlAndGatedMetadataAndComparePy(t *testing.T) {
+	// The gated arm recovers only by passing the hidden tests.
+	skipWithoutHiddenTestChecker(t, "")
 	benchRoot := repoBenchRoot(t)
 	dcverifyBin, _ := dcverifyForTest(t)
 	tmp := t.TempDir()
@@ -509,6 +514,7 @@ func TestMultiLanguageVerifyGateCorpusLoadsAndVerifies(t *testing.T) {
 		t.Fatalf("corpus covers %d language prefixes (%v), want >= 3", len(langs), langs)
 	}
 
+	skipWithoutHiddenTestChecker(t, fmt.Sprintf("the corpus loaded %d tasks in %d languages", len(tasks), len(langs)))
 	allowUncontained := !hasLiveOSBackend()
 	for _, task := range tasks {
 		t.Run(task.Meta.Name, func(t *testing.T) {

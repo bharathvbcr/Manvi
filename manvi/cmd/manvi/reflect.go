@@ -165,6 +165,7 @@ func reflectCommandOpts(ctx context.Context, out, notes io.Writer, reg *flags.Re
 	// the session, the packet and the library are all local, and a reflection
 	// that cannot be filed would have been paid for to no purpose.
 	sessions := session.NewStore(sessionsDir())
+	defer func() { _ = sessions.Close() }() // read-only here: a failed close loses nothing
 	id, err := sessions.Resolve(opts.session)
 	if err != nil {
 		var ambiguous *session.AmbiguousError

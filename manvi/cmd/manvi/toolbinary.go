@@ -6,11 +6,11 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
-	"slices"
 	"sort"
 	"strings"
 
 	"github.com/bharathvbcr/Manvi/manvi/codingagent"
+	"github.com/bharathvbcr/Manvi/manvi/internal/execfile"
 	"github.com/bharathvbcr/Manvi/manvi/mcp"
 )
 
@@ -159,7 +159,7 @@ func trustedLookPath(name string) (string, bool) {
 // resolved image must satisfy launchable (nil accepts any). It is how a managed
 // coding agent passes over a shell wrapper on a trusted PATH entry and takes the
 // real binary behind it, without a second PATH walk or a second trust rule.
-func trustedLookPathLaunchable(name string, launchable func(string) error) (string, bool) {
+func trustedLookPathLaunchable(name string, launchable func(string) (string, error)) (string, bool) {
 	return lookPathWhere(name, func(p string) (string, bool) {
 		return trustedLaunchable(p, launchable)
 	})
@@ -167,13 +167,20 @@ func trustedLookPathLaunchable(name string, launchable func(string) error) (stri
 
 // trustedLaunchable is trustedResolved plus the launch-shape check, run on the
 // resolved path so the file that was judged is the file that was inspected.
-func trustedLaunchable(candidate string, launchable func(string) error) (string, bool) {
+// When launchable resolves a verified version-manager shim to its underlying
+// executable, the returned target is re-checked with trustedResolved so a shim
+// cannot redirect execution into an agent-writable directory.
+func trustedLaunchable(candidate string, launchable func(string) (string, error)) (string, bool) {
 	resolved, ok := trustedResolved(candidate)
 	if !ok {
 		return "", false
 	}
-	if launchable != nil && launchable(resolved) != nil {
-		return "", false
+	if launchable != nil {
+		target, err := launchable(resolved)
+		if err != nil {
+			return "", false
+		}
+		return trustedResolved(target)
 	}
 	return resolved, true
 }
@@ -380,12 +387,12 @@ func managedAgentBinary(envKey, name string) string {
 // is a further source when PATH has only a wrapper. Any other tool gets a nil
 // predicate and no install directories, which leaves its resolution exactly as
 // it was.
-func managedAgentSpec(name string) (launchable func(string) error, installs func() []string) {
+func managedAgentSpec(name string) (launchable func(string) (string, error), installs func() []string) {
 	switch name {
 	case "claude":
-		return codingagent.CheckLaunchableClaude, claudeInstallCandidates
+		return codingagent.ResolveLaunchableClaude, claudeInstallCandidates
 	case "agy":
-		return codingagent.CheckLaunchableAgy, agyInstallCandidates
+		return codingagent.ResolveLaunchableAgy, agyInstallCandidates
 	}
 	return nil, func() []string { return nil }
 }
@@ -396,13 +403,18 @@ func managedAgentSpec(name string) (launchable func(string) error, installs func
 // exists the first thing PATH names is still returned, wrapper and all, so the
 // adapter reports its typed wrapper refusal naming the variable to set instead
 // of a misleading "not found".
-func developerManagedAgent(name string, launchable func(string) error, installs func() []string) string {
-	if p, ok := lookPathWhere(name, func(p string) (string, bool) { return p, launchable(p) == nil }); ok {
+func developerManagedAgent(name string, launchable func(string) (string, error), installs func() []string) string {
+	if p, ok := lookPathWhere(name, func(p string) (string, bool) {
+		target, err := launchable(p)
+		return target, err == nil
+	}); ok {
 		return p
 	}
 	for _, candidate := range installs() {
-		if filepath.IsAbs(candidate) && launchable(candidate) == nil {
-			return candidate
+		if filepath.IsAbs(candidate) {
+			if target, err := launchable(candidate); err == nil {
+				return target
+			}
 		}
 	}
 	if p, err := exec.LookPath(name); err == nil {
@@ -463,40 +475,7 @@ func workspaceBuildDirs() []string {
 // "permission denied" much later.
 func isExecutableFile(path string) bool {
 	info, err := os.Stat(path)
-	if err != nil || info.IsDir() {
-		return false
-	}
-	if runtime.GOOS == "windows" {
-		// Windows files carry no execute bits: Go reports every file as 0666 or
-		// 0444, so the bit test below is false for everything and no companion
-		// beside the binary, and no workspace build, would ever be found. What
-		// makes a file runnable there is its extension.
-		return hasExecutableExtension(path)
-	}
-	return info.Mode()&0o111 != 0
-}
-
-// executableExtensions are the extensions Windows runs a file by, in the order
-// PATHEXT lists them, lower-cased with their dot. Empty off Windows.
-func executableExtensions() []string {
-	if runtime.GOOS != "windows" {
-		return nil
-	}
-	pathext := os.Getenv("PATHEXT")
-	if pathext == "" {
-		pathext = ".COM;.EXE;.BAT;.CMD"
-	}
-	var exts []string
-	for _, ext := range strings.Split(pathext, ";") {
-		if ext = strings.ToLower(strings.TrimSpace(ext)); ext != "" {
-			exts = append(exts, ext)
-		}
-	}
-	return exts
-}
-
-func hasExecutableExtension(path string) bool {
-	return slices.Contains(executableExtensions(), strings.ToLower(filepath.Ext(path)))
+	return err == nil && execfile.Runnable(path, info)
 }
 
 // executablePath is path as the file that would run when path names a program:
@@ -505,10 +484,10 @@ func hasExecutableExtension(path string) bool {
 // on Windows ("dcstore" is "dcstore.exe"). A name nothing matches comes back
 // unchanged, for the caller's own existence check to refuse.
 func executablePath(path string) string {
-	if hasExecutableExtension(path) {
+	if execfile.HasExecutableExtension(path) {
 		return path
 	}
-	for _, ext := range executableExtensions() {
+	for _, ext := range execfile.Extensions() {
 		if _, err := os.Stat(path + ext); err == nil {
 			return path + ext
 		}

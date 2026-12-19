@@ -35,19 +35,19 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/ui/tui"
 )
 
-const tuiUsage = `manvi tui — launch the full-screen interactive terminal UI
+const tuiUsage = `manvi tui — full-screen interactive terminal interface
 
 Usage:
-  manvi [OPTIONS] [PROMPT...]
-  manvi tui [OPTIONS] [PROMPT...]
+  manvi [flags]
+  manvi tui [flags]
 
-Options:
-  --prompt TEXT                 Initial prompt to submit once the TUI opens
-  -p TEXT                       Short alias for --prompt
-  --resume ID                   Resume a saved session by id or unique prefix
-  --permission-mode MODE        Permission mode (plan, ask, auto, full-access)
-  --mode MODE                   Alias for --permission-mode
-  -h, --help                    Show this help
+Flags:
+  --prompt TEXT              Initial prompt to submit once the TUI opens
+  -p TEXT                    Short alias for --prompt
+  --resume ID                Resume a saved session by id or unique prefix
+  --permission-mode MODE     Starting permission mode (plan, ask, auto, full-access)
+  --mode MODE                Alias for --permission-mode
+  -h, --help                 Show this help
 `
 
 type tuiOptions struct {
@@ -180,6 +180,9 @@ func runTUIOpts(reg *flags.Registry, opts tuiOptions) error {
 	}
 	host.runner = runner
 
+	restoreMCPRefusalStderr := suppressMCPRefusalsOnStderr()
+	defer restoreMCPRefusalStderr()
+
 	// Started before the loop and cancelled with it. The index is the one piece
 	// of startup whose cost scales with the repository rather than with the
 	// command, so it runs beside the UI instead of in front of it.
@@ -209,6 +212,9 @@ func runTUIOpts(reg *flags.Registry, opts tuiOptions) error {
 	// Drain all queued and in-flight session saves before releasing leases and
 	// exiting so clean shutdown never drops the latest turn.
 	host.Flush()
+	if err := host.closeSessionStore(); err != nil {
+		fmt.Fprintf(os.Stderr, "manvi: closing the session store: %v\n", err)
+	}
 
 	// Sessions hold leases. A lease that outlives the process is a task no
 	// other builder can take until its TTL lapses, so releasing is not
@@ -797,9 +803,29 @@ func (h *harnessHost) sessionStore() *session.Store {
 	h.storeMu.Lock()
 	defer h.storeMu.Unlock()
 	if dir := sessionsDir(); h.store == nil || h.storeDir != dir {
+		if h.store != nil {
+			// The store it replaces holds its database open; left open it
+			// leaks a handle per state-directory change, and on Windows keeps
+			// that directory from being removed.
+			_ = h.store.Close()
+		}
 		h.store, h.storeDir = session.NewStore(dir), dir
 	}
 	return h.store
+}
+
+// closeSessionStore closes the session store's database. Saves are flushed
+// first, so nothing queued is lost; a later sessionStore call opens it again.
+func (h *harnessHost) closeSessionStore() error {
+	h.Flush()
+	h.storeMu.Lock()
+	defer h.storeMu.Unlock()
+	if h.store == nil {
+		return nil
+	}
+	err := h.store.Close()
+	h.store, h.storeDir = nil, ""
+	return err
 }
 
 // Commands lists the slash commands, which are the CLI subcommands.
@@ -1109,11 +1135,13 @@ func (h *harnessHost) NewSession(ctx context.Context) (string, string, error) {
 		approver = h.runner.Approver(id)
 	}
 	var s *tuiSession
+	restoreStderr := suppressMCPRefusalsOnStderr()
 	if resumedLog != nil {
 		s, err = newSessionStateWithLog(h.reg, id, storeID, resumedLog, approver) //nolint:contextcheck // buildMCP's only context goes to mcp.Manager.Discover, which never reads it
 	} else {
 		s, err = newSessionState(h.reg, id, storeID, approver) //nolint:contextcheck // buildMCP's only context goes to mcp.Manager.Discover, which never reads it
 	}
+	restoreStderr()
 	if err != nil {
 		return "", "", err
 	}
@@ -1139,6 +1167,8 @@ func (h *harnessHost) NewSession(ctx context.Context) (string, string, error) {
 	}
 	provider, _, _ := h.reg.String(flags.LLMDefaultProvider)
 	model, unresolved := h.describeModel(provider)
+	wsRoot := projectRoot()
+	gitBranch := resolveGitBranch(wsRoot)
 	// Weakened settings ride on the session's opening event rather than a
 	// notice of their own. They are still announced on every session and still
 	// held on the status bar, which folds them from whichever event carries
@@ -1148,7 +1178,27 @@ func (h *harnessHost) NewSession(ctx context.Context) (string, string, error) {
 	sink.Emit(ui.Event{
 		Kind: ui.KindSessionStart, At: time.Now().UTC(),
 		Posture: posture, Model: model, Weakened: weakenedNames(h.reg),
+		WorkspaceRoot: wsRoot, GitBranch: gitBranch,
 	})
+	// Surface refused MCP declarations on the event wire so they appear in the
+	// TUI transcript and mark Status.Degraded rather than disappearing into
+	// alt-screen stderr.
+	if core := harnessCoreFor(s.pipeline); core != nil && core.mcp != nil {
+		if skipped := core.mcp.Skipped(); len(skipped) > 0 {
+			lines, more := mcpRefusalLines(skipped, bootRefusalNotices)
+			if more > 0 {
+				lines = append(lines, fmt.Sprintf("+%d more declarations not offered; `manvi doctor` lists them", more))
+			}
+			summary := fmt.Sprintf("mcp: %d declaration(s) not offered", len(skipped))
+			sink.Emit(ui.Event{
+				Kind:     ui.KindNotice,
+				At:       time.Now().UTC(),
+				Text:     "MCP declarations not offered: " + fmt.Sprintf("%d", len(skipped)),
+				Detail:   strings.Join(lines, "\n"),
+				Degraded: []string{summary},
+			})
+		}
+	}
 	// The banner has room for a word and the reason is a sentence, so the
 	// reason goes here rather than being lost to the word. It is emitted per
 	// session on the same rule as the weakened settings above: a session
@@ -1169,6 +1219,67 @@ func (h *harnessHost) NewSession(ctx context.Context) (string, string, error) {
 		replayResumedLeases(sink, resumedLog.Events(), held)
 	}
 	return s.id, s.title, nil
+}
+
+// resolveGitBranch reads the repository's current branch name directly from
+// .git/HEAD without spawning a git subprocess. Supports both standard .git
+// directories and worktree/submodule .git pointer files.
+func resolveGitBranch(root string) string {
+	if strings.TrimSpace(root) == "" {
+		return ""
+	}
+	gitPath := filepath.Join(root, ".git")
+	info, err := os.Stat(gitPath)
+	if err != nil {
+		return ""
+	}
+	gitDir := gitPath
+	if !info.IsDir() {
+		raw, err := readBoundedFile(gitPath, 1024)
+		if err != nil {
+			return ""
+		}
+		line := strings.TrimSpace(string(raw))
+		if !strings.HasPrefix(line, "gitdir:") {
+			return ""
+		}
+		target := strings.TrimSpace(strings.TrimPrefix(line, "gitdir:"))
+		if target == "" {
+			return ""
+		}
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(root, target)
+		}
+		gitDir = filepath.Clean(target)
+	}
+	headBytes, err := readBoundedFile(filepath.Join(gitDir, "HEAD"), 512)
+	if err != nil {
+		return ""
+	}
+	head := strings.TrimSpace(string(headBytes))
+	if head == "" {
+		return ""
+	}
+	if rest, ok := strings.CutPrefix(head, "ref:"); ok {
+		ref := strings.TrimSpace(rest)
+		if branch, ok := strings.CutPrefix(ref, "refs/heads/"); ok {
+			return branch
+		}
+		return ref
+	}
+	if len(head) >= 7 {
+		return head[:7]
+	}
+	return head
+}
+
+func readBoundedFile(path string, maxBytes int64) ([]byte, error) {
+	f, err := os.Open(path) //nolint:gosec // reads repository .git/HEAD metadata from resolved project root
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(io.LimitReader(f, maxBytes))
 }
 
 // replayResumedLeases projects the lease history a resumed log recorded, then

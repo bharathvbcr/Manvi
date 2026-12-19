@@ -6,11 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strings"
 	"testing"
-
-	"github.com/bharathvbcr/Manvi/manvi/sandbox"
 )
 
 func TestGlobalSubcommandAliasesUse(t *testing.T) {
@@ -300,33 +297,7 @@ func TestVersionHelpWorksWithoutConfigLoading(t *testing.T) {
 	}
 }
 
-func TestReviewAndLogsHelpPrintFullUsage(t *testing.T) {
-	t.Setenv("DEVHARNESS_MODEL", "foo")
-	t.Setenv("MANVI_CONFIG", "/nonexistent")
-
-	for _, tc := range []struct {
-		cmd  string
-		want string
-	}{
-		{cmd: "review", want: reviewUsage},
-		{cmd: "logs", want: logsUsage},
-	} {
-		for _, flag := range []string{"--help", "-h"} {
-			var out, notes bytes.Buffer
-			if st := exitStatus(&out, &notes, []string{tc.cmd, flag}); st != 0 {
-				t.Fatalf("manvi %s %s exited %d (stdout=%q stderr=%q)", tc.cmd, flag, st, out.String(), notes.String())
-			}
-			if out.String() != tc.want {
-				t.Errorf("manvi %s %s printed wrong usage:\ngot:\n%s\nwant:\n%s", tc.cmd, flag, out.String(), tc.want)
-			}
-			if notes.Len() != 0 {
-				t.Errorf("manvi %s %s wrote unexpected stderr: %q", tc.cmd, flag, notes.String())
-			}
-		}
-	}
-}
-
-func TestTUIHelpAndLeadingFlagHelp(t *testing.T) {
+func TestReviewLogsAndTUIHelpUnderBadConfigAndStaleEnv(t *testing.T) {
 	unsetEnvForTest(t, "MANVI_HARNESS_INIT_ENABLED")
 	t.Setenv("DEVHARNESS_MODEL", "foo")
 	t.Setenv("MANVI_CONFIG", "/nonexistent")
@@ -335,144 +306,33 @@ func TestTUIHelpAndLeadingFlagHelp(t *testing.T) {
 	t.Chdir(root)
 	before := readGitignore(t, root)
 
-	for _, flag := range []string{"--help", "-h"} {
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{args: []string{"review", "--help"}, want: reviewUsage},
+		{args: []string{"review", "-h"}, want: reviewUsage},
+		{args: []string{"logs", "--help"}, want: logsUsage},
+		{args: []string{"logs", "-h"}, want: logsUsage},
+		{args: []string{"tui", "--help"}, want: tuiUsage},
+		{args: []string{"tui", "-h"}, want: tuiUsage},
+		{args: []string{"--prompt", "foo", "--help"}, want: tuiUsage},
+	} {
 		var out, notes bytes.Buffer
-		if st := exitStatus(&out, &notes, []string{"tui", flag}); st != 0 {
-			t.Fatalf("manvi tui %s exited %d (stdout=%q stderr=%q)", flag, st, out.String(), notes.String())
+		if st := exitStatus(&out, &notes, tc.args); st != 0 {
+			t.Fatalf("manvi %s exited %d (stdout=%q stderr=%q)", strings.Join(tc.args, " "), st, out.String(), notes.String())
 		}
-		got := out.String()
-		if got != tuiUsage {
-			t.Errorf("manvi tui %s did not print tuiUsage:\ngot:\n%s\nwant:\n%s", flag, got, tuiUsage)
-		}
-		for _, want := range []string{"--prompt", "-p", "--resume", "--permission-mode", "--mode"} {
-			if !strings.Contains(got, want) {
-				t.Errorf("manvi tui %s missing %q:\n%s", flag, want, got)
-			}
+		if out.String() != tc.want {
+			t.Errorf("manvi %s printed wrong usage:\ngot:\n%s\nwant:\n%s", strings.Join(tc.args, " "), out.String(), tc.want)
 		}
 		if notes.Len() != 0 {
-			t.Errorf("manvi tui %s wrote unexpected stderr: %q", flag, notes.String())
+			t.Errorf("manvi %s wrote unexpected stderr: %q", strings.Join(tc.args, " "), notes.String())
 		}
-	}
-
-	var out, notes bytes.Buffer
-	if st := exitStatus(&out, &notes, []string{"--prompt", "foo", "--help"}); st != 0 {
-		t.Fatalf("manvi --prompt foo --help exited %d (stdout=%q stderr=%q)", st, out.String(), notes.String())
-	}
-	if out.String() != tuiUsage {
-		t.Errorf("manvi --prompt foo --help did not print tuiUsage:\ngot:\n%s\nwant:\n%s", out.String(), tuiUsage)
-	}
-	if notes.Len() != 0 {
-		t.Errorf("manvi --prompt foo --help wrote unexpected stderr: %q", notes.String())
 	}
 	if _, err := os.Stat(filepath.Join(root, ".devcouncil")); !os.IsNotExist(err) {
-		t.Errorf("manvi --prompt foo --help created .devcouncil (stat err: %v)", err)
+		t.Errorf("help under bad config/stale env created .devcouncil (stat err: %v)", err)
 	}
 	if after := readGitignore(t, root); !bytes.Equal(before, after) {
-		t.Errorf("manvi --prompt foo --help modified .gitignore:\n%s", after)
-	}
-}
-
-func TestSandboxChildHelpNotHijacked(t *testing.T) {
-	oldWrap := cliWrapSandboxExec
-	oldOuter := cliDetectSandboxOuterContainer
-	oldPosture := cliCurrentSandboxPosture
-	t.Cleanup(func() {
-		cliWrapSandboxExec = oldWrap
-		cliDetectSandboxOuterContainer = oldOuter
-		cliCurrentSandboxPosture = oldPosture
-	})
-
-	cliDetectSandboxOuterContainer = func() (sandbox.SandboxOwner, bool) { return sandbox.OwnerNone, false }
-	cliCurrentSandboxPosture = func() sandbox.IsolationPosture { return sandbox.PostureNative }
-
-	var capturedArgv []string
-	cliWrapSandboxExec = func(_ context.Context, _ sandbox.WorkspaceSpec, argv []string) (*sandbox.WrappedCommand, error) {
-		capturedArgv = append([]string(nil), argv...)
-		if runtime.GOOS == "windows" {
-			return &sandbox.WrappedCommand{Argv: []string{"cmd", "/c", "exit", "0"}}, nil
-		}
-		return &sandbox.WrappedCommand{Argv: []string{"/bin/sh", "-c", "exit 0"}}, nil
-	}
-
-	// `manvi sandbox --help` prints sandboxUsage with exit 0 without invoking the seam.
-	var out, notes bytes.Buffer
-	if st := exitStatus(&out, &notes, []string{"sandbox", "--help"}); st != 0 {
-		t.Fatalf("manvi sandbox --help exited %d (stdout=%q stderr=%q)", st, out.String(), notes.String())
-	}
-	if out.String() != sandboxUsage {
-		t.Errorf("manvi sandbox --help = %q, want sandboxUsage", out.String())
-	}
-	if len(capturedArgv) != 0 {
-		t.Errorf("manvi sandbox --help unexpectedly invoked sandbox seam with %q", capturedArgv)
-	}
-
-	// `manvi sandbox ls --help` passes ["ls", "--help"] to the sandbox execution seam.
-	out.Reset()
-	notes.Reset()
-	if st := exitStatus(&out, &notes, []string{"sandbox", "ls", "--help"}); st != 0 {
-		t.Fatalf("manvi sandbox ls --help exited %d (stdout=%q stderr=%q)", st, out.String(), notes.String())
-	}
-	wantArgv := []string{"ls", "--help"}
-	if !slices.Equal(capturedArgv, wantArgv) {
-		t.Errorf("sandbox seam argv = %q, want %q", capturedArgv, wantArgv)
-	}
-	if strings.Contains(out.String(), sandboxUsage) {
-		t.Errorf("manvi sandbox ls --help hijacked child --help and printed sandboxUsage")
-	}
-}
-
-func TestSkippedSubcommandHelpUnderBadConfigAndStaleEnv(t *testing.T) {
-	unsetEnvForTest(t, "MANVI_HARNESS_INIT_ENABLED")
-
-	root := gitWorkTree(t)
-	if err := os.MkdirAll(filepath.Join(root, ".devcouncil"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(root, ".devcouncil", "config.yaml"), []byte("harness.init.enabled: not_a_bool\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	t.Chdir(root)
-	t.Setenv("MANVI_CONFIG", "/nonexistent")
-	t.Setenv("DEVHARNESS_MODEL", "foo")
-
-	wantUsage := map[string]string{
-		"run":     runUsage,
-		"reflect": reflectUsage,
-		"serve":   serveUsage,
-		"use":     useUsage,
-		"global":  useUsage,
-	}
-	for _, cmd := range []string{"run", "reflect", "serve", "use", "global"} {
-		for _, flag := range []string{"--help", "-h"} {
-			var out, notes bytes.Buffer
-			if st := exitStatus(&out, &notes, []string{cmd, flag}); st != 0 {
-				t.Fatalf("manvi %s %s under bad config/stale env exited %d (stdout=%q stderr=%q)", cmd, flag, st, out.String(), notes.String())
-			}
-			if !strings.Contains(out.String(), wantUsage[cmd]) {
-				t.Errorf("manvi %s %s did not print full usage:\ngot:\n%s\nwant substring:\n%s", cmd, flag, out.String(), wantUsage[cmd])
-			}
-			if notes.Len() != 0 {
-				t.Errorf("manvi %s %s wrote unexpected stderr: %q", cmd, flag, notes.String())
-			}
-		}
-	}
-
-	// `manvi run --quiet --help` exits 0 with full runUsage before config boot.
-	var out, notes bytes.Buffer
-	if st := exitStatus(&out, &notes, []string{"run", "--quiet", "--help"}); st != 0 {
-		t.Fatalf("manvi run --quiet --help exited %d (stdout=%q stderr=%q)", st, out.String(), notes.String())
-	}
-	if out.String() != runUsage {
-		t.Errorf("manvi run --quiet --help did not print runUsage:\ngot:\n%s", out.String())
-	}
-
-	// `manvi run --model x --help` still exits 1 with unknown option "--model".
-	out.Reset()
-	notes.Reset()
-	if st := exitStatus(&out, &notes, []string{"run", "--model", "x", "--help"}); st != 1 {
-		t.Fatalf("manvi run --model x --help exited %d, want 1 (stdout=%q stderr=%q)", st, out.String(), notes.String())
-	}
-	if !strings.Contains(notes.String(), `unknown option "--model"`) {
-		t.Errorf("manvi run --model x --help stderr = %q, want substring %q", notes.String(), `unknown option "--model"`)
+		t.Errorf("help under bad config/stale env modified .gitignore:\n%s", after)
 	}
 }

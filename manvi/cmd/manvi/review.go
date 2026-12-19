@@ -53,6 +53,7 @@ Flags:
                              no consent (default: $MANVI_PR_REVIEW_ALLOW_EGRESS)
   --no-devmap                Disable DevMap blast, context, and tools (ablation mode)
   --no-devcouncil            Disable DevCouncil pr-gate, dcverify, and dcgrep (ablation mode)
+  --refresh-devmap-index     Opt in to refreshing a stale per-worktree DevMap index before blast
   --json                     Emit serve.PRReviewResult as JSON on stdout
   -h, --help                 Show this help
 
@@ -197,29 +198,30 @@ func reviewCommandWithLoader(ctx context.Context, out, notes io.Writer, loadReg 
 	fs.SetOutput(notes)
 
 	var (
-		checkoutPath   string
-		baseRef        string
-		headRef        string
-		repository     string
-		pullNumber     int
-		title          string
-		description    string
-		taskID         string
-		storeDB        string
-		coveragePath   string
-		affectedTests  bool
-		requiredChecks reviewCheckList
-		rubricPath     string
-		rubricSHA      string
-		maxSpendUSD    float64
-		maxSpendNano   int64
-		ledgerPath     string
-		timeout        time.Duration
-		allowEgress    string
-		noDevMap       bool
-		noDevCouncil   bool
-		asJSON         bool
-		showHelp       bool
+		checkoutPath       string
+		baseRef            string
+		headRef            string
+		repository         string
+		pullNumber         int
+		title              string
+		description        string
+		taskID             string
+		storeDB            string
+		coveragePath       string
+		affectedTests      bool
+		requiredChecks     reviewCheckList
+		rubricPath         string
+		rubricSHA          string
+		maxSpendUSD        float64
+		maxSpendNano       int64
+		ledgerPath         string
+		timeout            time.Duration
+		allowEgress        string
+		noDevMap           bool
+		noDevCouncil       bool
+		refreshDevMapIndex bool
+		asJSON             bool
+		showHelp           bool
 	)
 
 	fs.StringVar(&checkoutPath, "checkout", "", "git checkout path")
@@ -243,6 +245,7 @@ func reviewCommandWithLoader(ctx context.Context, out, notes io.Writer, loadReg 
 	fs.StringVar(&allowEgress, "allow-egress", "", "consent to send the redacted review to this endpoint class (aws_bedrock or anthropic_api)")
 	fs.BoolVar(&noDevMap, "no-devmap", false, "disable DevMap blast, context, and tools (ablation mode)")
 	fs.BoolVar(&noDevCouncil, "no-devcouncil", false, "disable DevCouncil pr-gate, dcverify, and dcgrep (ablation mode)")
+	fs.BoolVar(&refreshDevMapIndex, "refresh-devmap-index", false, "opt in to refreshing a stale per-worktree DevMap index before blast")
 	fs.BoolVar(&asJSON, "json", false, "emit PRReviewResult as JSON")
 	fs.BoolVar(&showHelp, "help", false, "show help")
 	fs.BoolVar(&showHelp, "h", false, "show help")
@@ -355,21 +358,22 @@ func reviewCommandWithLoader(ctx context.Context, out, notes io.Writer, loadReg 
 	}
 
 	params := serve.PRReviewParams{
-		CheckoutPath:      absCheckout,
-		BaseSHA:           baseSHA,
-		HeadSHA:           headSHA,
-		Repository:        strings.TrimSpace(repository),
-		PullNumber:        pullNumber,
-		Title:             title,
-		Description:       description,
-		TaskID:            strings.TrimSpace(taskID),
-		Rubric:            rubric,
-		EgressConsent:     egressConsent,
-		CoveragePath:      coveragePath,
-		RequiredChecks:    requiredChecks,
-		RunAffectedTests:  &affectedTests,
-		DisableDevMap:     noDevMap,
-		DisableDevCouncil: noDevCouncil,
+		CheckoutPath:       absCheckout,
+		BaseSHA:            baseSHA,
+		HeadSHA:            headSHA,
+		Repository:         strings.TrimSpace(repository),
+		PullNumber:         pullNumber,
+		Title:              title,
+		Description:        description,
+		TaskID:             strings.TrimSpace(taskID),
+		Rubric:             rubric,
+		EgressConsent:      egressConsent,
+		CoveragePath:       coveragePath,
+		RequiredChecks:     requiredChecks,
+		RunAffectedTests:   &affectedTests,
+		RefreshDevMapIndex: refreshDevMapIndex,
+		DisableDevMap:      noDevMap,
+		DisableDevCouncil:  noDevCouncil,
 		BudgetEnvelope: serve.PRReviewBudgetEnvelope{
 			MaxSpendNanoUSD: spendCeiling,
 			LedgerPath:      strings.TrimSpace(ledgerPath),

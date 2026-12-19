@@ -88,9 +88,9 @@ var commands = []CommandSpec{
 	{
 		Name: "tui",
 		UsageLines: []string{
-			"  manvi                             Full-screen face: transcript, composer, approvals, dashboard",
+			"  manvi [--prompt TEXT|-p TEXT] [--resume ID] [--permission-mode MODE|--mode MODE]",
 			"  manvi tui [--prompt TEXT|-p TEXT] [--resume ID] [--permission-mode MODE|--mode MODE]",
-			"                                    Full-screen face with optional prompt, session resume, or mode",
+			"                                    Full-screen face: transcript, composer, approvals, dashboard",
 		},
 		DocRows: []CommandDocRow{
 			{
