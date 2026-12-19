@@ -788,6 +788,9 @@ func (a *Adapter) buildRequestWithMode(req llm.Request, mode ToolMode) (*wireReq
 	wireLowerTools := mode == ToolModeTextFallback && out.Grammar != ""
 	for i, msg := range req.Messages {
 		if wireLowerTools {
+			// Lower structured tool blocks on the wire copy rather than mutating
+			// req.Messages so a mid-stream grammar rejection retry can rebuild
+			// the request in ToolModeNative with original structured history.
 			msg = llm.LowerMessageToolBlocks(msg)
 		} else if mode == ToolModeTextFallback {
 			for _, block := range msg.Content {

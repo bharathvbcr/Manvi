@@ -101,14 +101,17 @@ func TestBuildClaudeSandboxSettings_PreservesRepoKeychainsSecrets(t *testing.T) 
 	}
 
 	// Verify typed assembly explicitly strips <HomeDir>/Library/Keychains (and
-	// its subpaths) from HomePaths without touching RepoSecretFiles/Dirs or
-	// unrelated paths whose parent contains "Keychains".
+	// its subpaths) from HomePaths without touching RepoSecretFiles/Dirs,
+	// sibling directories with a Keychains prefix, or unrelated paths whose
+	// parent contains "Keychains".
+	keychainSibling := filepath.Join(homeDir, "Library", "KeychainsBackup", "secret")
 	assembled := assembleClaudeDenyRead(claudeDenyReadInputs{
 		HomeDir: homeDir,
 		HomePaths: []string{
 			filepath.Join(homeDir, ".ssh"),
 			keychainDir,
 			filepath.Join(keychainDir, "login.keychain-db"),
+			keychainSibling,
 		},
 		RepoSecretFiles: []string{
 			repoKeychainsEnv,
@@ -120,6 +123,7 @@ func TestBuildClaudeSandboxSettings_PreservesRepoKeychainsSecrets(t *testing.T) 
 	})
 	for _, want := range []string{
 		filepath.Join(homeDir, ".ssh"),
+		keychainSibling,
 		repoKeychainsEnv,
 		"/Users/dev/Keychains-app/.env",
 		filepath.Join(repoKeychainsDir, "secrets"),
@@ -135,5 +139,14 @@ func TestBuildClaudeSandboxSettings_PreservesRepoKeychainsSecrets(t *testing.T) 
 		if slices.Contains(assembled, unwanted) {
 			t.Errorf("assembleClaudeDenyRead must exclude %q: got=%v", unwanted, assembled)
 		}
+	}
+
+	// With an empty HomeDir, no home Keychains anchor exists, so paths remain intact.
+	emptyHomeAssembled := assembleClaudeDenyRead(claudeDenyReadInputs{
+		HomeDir:   "",
+		HomePaths: []string{keychainDir},
+	})
+	if !slices.Contains(emptyHomeAssembled, keychainDir) {
+		t.Errorf("assembleClaudeDenyRead with empty HomeDir should keep %q: got=%v", keychainDir, emptyHomeAssembled)
 	}
 }

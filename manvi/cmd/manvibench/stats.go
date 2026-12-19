@@ -28,7 +28,7 @@ type BootstrapCI struct {
 }
 
 // PairedHarnessDelta holds repeat-paired bootstrap 95% CIs for the difference
-// (reference - comparator) against the resolved reference harness.
+// (reference - comparator) between two active harnesses.
 type PairedHarnessDelta struct {
 	Harness           string       `json:"harness"`
 	Reference         string       `json:"reference"`
@@ -409,60 +409,85 @@ func selectReferenceHarness(harnesses []HarnessSummaryStats, rowsByHarness map[s
 	return ""
 }
 
-// ComputePairedDeltas computes repeat-paired bootstrap 95% CIs for pass rate,
-// token, wall-time, and tool-error deltas (reference - comparator) against the
-// reference harness ("manvi", falling back to "manvi-cli" when "manvi" is not
-// present).
-func ComputePairedDeltas(reference string, harnesses []HarnessSummaryStats, rowsByHarness map[string][]map[string]any) []PairedHarnessDelta {
-	if reference == "" {
-		reference = selectReferenceHarness(harnesses, rowsByHarness)
-	} else if reference == "manvi" && len(rowsByHarness["manvi"]) == 0 && len(rowsByHarness["manvi-cli"]) > 0 {
-		reference = selectReferenceHarness(harnesses, rowsByHarness)
-	}
-	refRows, hasRef := rowsByHarness[reference]
-	if !hasRef || len(refRows) == 0 {
-		return nil
-	}
+func computeSinglePairDelta(reference, comparator string, refRows, compRows []map[string]any) PairedHarnessDelta {
 	refCounts := passCountsByRepeat(refRows)
 	refReps := sortedIntKeys(refCounts)
+	compCounts := passCountsByRepeat(compRows)
 
-	var out []PairedHarnessDelta
-	for _, h := range harnesses {
-		if !h.Available || h.Harness == reference {
+	var deltas, weights []float64
+	totalUsable := 0
+	for _, rep := range refReps {
+		rc := refCounts[rep]
+		cc, ok := compCounts[rep]
+		if !ok || rc.scored <= 0 || cc.scored <= 0 {
 			continue
 		}
-		compRows := rowsByHarness[h.Harness]
-		compCounts := passCountsByRepeat(compRows)
+		refRate := float64(rc.passed) / float64(rc.scored)
+		compRate := float64(cc.passed) / float64(cc.scored)
+		w := min(rc.scored, cc.scored)
+		deltas = append(deltas, refRate-compRate)
+		weights = append(weights, float64(w))
+		totalUsable += w
+	}
+	passCI := ComputeBootstrapCI(deltas, weights, totalUsable, defaultBootstrapSamples, defaultBootstrapAlpha, defaultBootstrapSeed)
+	verdict := pairedDeltaVerdict(reference, passCI)
 
-		var deltas, weights []float64
-		totalUsable := 0
-		for _, rep := range refReps {
-			rc := refCounts[rep]
-			cc, ok := compCounts[rep]
-			if !ok || rc.scored <= 0 || cc.scored <= 0 {
+	return PairedHarnessDelta{
+		Harness:           comparator,
+		Reference:         reference,
+		NRepeats:          passCI.NRepeats,
+		PassRateDelta:     passCI,
+		PromptTokensDelta: computePairedMetricDelta(refRows, compRows, "prompt_tokens"),
+		OutputTokensDelta: computePairedMetricDelta(refRows, compRows, "output_tokens"),
+		WallSDelta:        computePairedMetricDelta(refRows, compRows, "wall_s"),
+		ToolErrorsDelta:   computePairedMetricDelta(refRows, compRows, "tool_errors"),
+		Verdict:           verdict,
+	}
+}
+
+// ComputePairedDeltas computes repeat-paired bootstrap 95% CIs for pass rate,
+// token, wall-clock, and tool-error deltas (reference - comparator). When
+// reference is non-empty, it compares reference against every other available
+// harness (falling back from "manvi" to "manvi-cli" when "manvi" has no rows).
+// When reference is empty, it computes all ordered pairs (i < j) across active
+// available harnesses.
+func ComputePairedDeltas(reference string, harnesses []HarnessSummaryStats, rowsByHarness map[string][]map[string]any) []PairedHarnessDelta {
+	if reference != "" {
+		if reference == "manvi" && len(rowsByHarness["manvi"]) == 0 && len(rowsByHarness["manvi-cli"]) > 0 {
+			reference = selectReferenceHarness(harnesses, rowsByHarness)
+		}
+		refRows, hasRef := rowsByHarness[reference]
+		if !hasRef || len(refRows) == 0 {
+			return nil
+		}
+		var out []PairedHarnessDelta
+		for _, h := range harnesses {
+			if !h.Available || h.Harness == reference {
 				continue
 			}
-			refRate := float64(rc.passed) / float64(rc.scored)
-			compRate := float64(cc.passed) / float64(cc.scored)
-			w := min(rc.scored, cc.scored)
-			deltas = append(deltas, refRate-compRate)
-			weights = append(weights, float64(w))
-			totalUsable += w
+			out = append(out, computeSinglePairDelta(reference, h.Harness, refRows, rowsByHarness[h.Harness]))
 		}
-		passCI := ComputeBootstrapCI(deltas, weights, totalUsable, defaultBootstrapSamples, defaultBootstrapAlpha, defaultBootstrapSeed)
-		verdict := pairedDeltaVerdict(reference, passCI)
+		return out
+	}
 
-		out = append(out, PairedHarnessDelta{
-			Harness:           h.Harness,
-			Reference:         reference,
-			NRepeats:          passCI.NRepeats,
-			PassRateDelta:     passCI,
-			PromptTokensDelta: computePairedMetricDelta(refRows, compRows, "prompt_tokens"),
-			OutputTokensDelta: computePairedMetricDelta(refRows, compRows, "output_tokens"),
-			WallSDelta:        computePairedMetricDelta(refRows, compRows, "wall_s"),
-			ToolErrorsDelta:   computePairedMetricDelta(refRows, compRows, "tool_errors"),
-			Verdict:           verdict,
-		})
+	active := make([]HarnessSummaryStats, 0, len(harnesses))
+	for _, h := range harnesses {
+		if !h.Available || len(rowsByHarness[h.Harness]) == 0 {
+			continue
+		}
+		active = append(active, h)
+	}
+	if len(active) < 2 {
+		return nil
+	}
+	var out []PairedHarnessDelta
+	for i := 0; i < len(active); i++ {
+		ref := active[i].Harness
+		refRows := rowsByHarness[ref]
+		for j := i + 1; j < len(active); j++ {
+			comp := active[j].Harness
+			out = append(out, computeSinglePairDelta(ref, comp, refRows, rowsByHarness[comp]))
+		}
 	}
 	return out
 }

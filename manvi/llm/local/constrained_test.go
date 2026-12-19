@@ -977,6 +977,9 @@ func TestConstrainedGrammarRidesTextFallback(t *testing.T) {
 	if resp.Decoding.ConstrainedToolsSkipped != "" {
 		t.Fatalf("expected clean constrained request, got skip reason %q", resp.Decoding.ConstrainedToolsSkipped)
 	}
+	// Native-capable llama.cpp models keep RequiresTextOnlyToolHistory false so
+	// callers preserve structured ToolCallBlock/ToolResultBlock entries until
+	// openaicompat encodes the wire request in ToolModeTextFallback.
 	if a.RequiresTextOnlyToolHistory(context.Background(), "test-model") {
 		t.Fatal("RequiresTextOnlyToolHistory() = true for native-capable llama.cpp adapter; constrained tool history is lowered at wire serialization")
 	}
@@ -1340,6 +1343,10 @@ func TestLlamaCPPConstrainedMultiTurnToolHistoryLowering(t *testing.T) {
 			},
 		},
 	)
+	// Native-capable llama.cpp models defer tool-history lowering to wire
+	// encoding so compile-failure and grammar-rejection fallbacks keep native
+	// tool roles; PrepareHistoryFor must keep ToolCallBlock/ToolResultBlock
+	// structured while openaicompat lowers them on the wire in ToolModeTextFallback.
 	if a.RequiresTextOnlyToolHistory(context.Background(), model) {
 		t.Fatal("RequiresTextOnlyToolHistory() = true on native-capable llama.cpp model; constrained tool history is lowered at wire serialization")
 	}
@@ -1347,8 +1354,14 @@ func TestLlamaCPPConstrainedMultiTurnToolHistoryLowering(t *testing.T) {
 	if propsCalls.Load() != propsBeforePrepare {
 		t.Fatalf("PrepareHistoryFor triggered %d extra /props probes despite cached discovery", propsCalls.Load()-propsBeforePrepare)
 	}
-	if len(prepared2) != 3 || len(prepared2[1].ToolCalls()) != 1 {
-		t.Fatalf("PrepareHistoryFor did not preserve structured tool blocks for native-capable llama.cpp model: %+v", prepared2)
+	if len(prepared2) != 3 {
+		t.Fatalf("PrepareHistoryFor returned %d messages, want 3: %+v", len(prepared2), prepared2)
+	}
+	if _, ok := prepared2[1].Content[0].(llm.ToolCallBlock); !ok {
+		t.Fatalf("PrepareHistoryFor lowered ToolCallBlock prematurely: got %T", prepared2[1].Content[0])
+	}
+	if _, ok := prepared2[2].Content[0].(llm.ToolResultBlock); !ok {
+		t.Fatalf("PrepareHistoryFor lowered ToolResultBlock prematurely: got %T", prepared2[2].Content[0])
 	}
 
 	// Turn 2.
@@ -2757,6 +2770,623 @@ func TestDecodeStrictArgumentsGuardsFreeFormOpenObjects(t *testing.T) {
 			}
 		})
 	}
+}
+
+func assertNativeToolHistoryWire(t *testing.T, body map[string]any, wantCallID string) {
+	t.Helper()
+	raw, err := json.Marshal(body)
+	if err != nil {
+		t.Fatalf("marshal wire body: %v", err)
+	}
+	if strings.Contains(string(raw), "<tool_call>") || strings.Contains(string(raw), "<tool_response>") {
+		t.Fatalf("native wire payload leaked lowered tool tags:\n%s", raw)
+	}
+	msgs, _ := body["messages"].([]any)
+	var sawAssistantCall, sawToolRole bool
+	for _, m := range msgs {
+		mm, _ := m.(map[string]any)
+		if mm["role"] == "assistant" && mm["tool_calls"] != nil {
+			sawAssistantCall = true
+		}
+		if mm["role"] == "tool" && mm["tool_call_id"] == wantCallID {
+			sawToolRole = true
+		}
+	}
+	if !sawAssistantCall || !sawToolRole {
+		t.Fatalf("wire body missing native tool history (assistantCall=%v toolRole=%v): %+v", sawAssistantCall, sawToolRole, msgs)
+	}
+}
+
+func assertLoweredToolHistoryWire(t *testing.T, body map[string]any, wantToolName, wantResultSubstr string) {
+	t.Helper()
+	if _, ok := body["tools"]; ok {
+		t.Fatalf("text-fallback wire body unexpectedly carried tools: %v", mapKeys(body))
+	}
+	msgs, _ := body["messages"].([]any)
+	var sawCall, sawResult bool
+	for _, m := range msgs {
+		mm, _ := m.(map[string]any)
+		if mm["role"] == "tool" || mm["tool_calls"] != nil || mm["tool_call_id"] != nil {
+			t.Fatalf("text-fallback wire body leaked native tool fields: %+v", mm)
+		}
+		content, _ := mm["content"].(string)
+		if mm["role"] == "assistant" && strings.Contains(content, "<tool_call>") && strings.Contains(content, wantToolName) {
+			sawCall = true
+		}
+		if mm["role"] == "user" && strings.Contains(content, "<tool_response>") && strings.Contains(content, wantResultSubstr) {
+			sawResult = true
+		}
+	}
+	if !sawCall || !sawResult {
+		t.Fatalf("text-fallback wire body missing lowered tool history (call=%v result=%v): %+v", sawCall, sawResult, msgs)
+	}
+}
+
+func TestLlamaCPPCompileFailureCategoriesPreserveNativeToolHistory(t *testing.T) {
+	t.Setenv(ConstrainedToolsEnvVar, "1")
+	const model = "qwen-local"
+	rf := &llm.ResponseFormat{
+		Type: "json_schema",
+		JSONSchema: &llm.JSONSchemaSpec{
+			Name:   "reply",
+			Strict: true,
+			Schema: json.RawMessage(`{"type":"object","properties":{"ok":{"type":"boolean"}}}`),
+		},
+	}
+
+	// Build schemas exercising every compile failure category.
+	tooManyTools := make([]llm.ToolSchema, maxConstrainedTools+1)
+	for i := range tooManyTools {
+		tooManyTools[i] = llm.ToolSchema{
+			Name:        fmt.Sprintf("tool_%03d", i),
+			InputSchema: json.RawMessage(`{"type":"object","properties":{"x":{"type":"string"}}}`),
+		}
+	}
+
+	// >maxGrammarRules (2048) grammar rules while staying <=64 tools and <128 KiB.
+	manyRulesTools := make([]llm.ToolSchema, 60)
+	for i := range manyRulesTools {
+		var props strings.Builder
+		props.WriteString(`{"type":"object","additionalProperties":false,"properties":{`)
+		for j := range 38 {
+			if j > 0 {
+				props.WriteByte(',')
+			}
+			fmt.Fprintf(&props, `"p%d":{"type":"string"}`, j)
+		}
+		props.WriteString(`}}`)
+		manyRulesTools[i] = llm.ToolSchema{
+			Name:        fmt.Sprintf("rtool_%02d", i),
+			InputSchema: json.RawMessage(props.String()),
+		}
+	}
+
+	// >maxGrammarBytes (128 KiB) compiled grammar while staying <=64 tools and <=2048 rules.
+	var bigEnum strings.Builder
+	bigEnum.WriteString(`{"type":"object","properties":{"v":{"type":"string","enum":[`)
+	longVal := strings.Repeat("a", 2048)
+	for i := range 72 {
+		if i > 0 {
+			bigEnum.WriteByte(',')
+		}
+		fmt.Fprintf(&bigEnum, `"%02d_%s"`, i, longVal)
+	}
+	bigEnum.WriteString(`]}}}`)
+	oversizedGrammarTools := []llm.ToolSchema{
+		{
+			Name:        "huge_enum_tool",
+			Description: "Exceeds maxGrammarBytes",
+			InputSchema: json.RawMessage(bigEnum.String()),
+		},
+	}
+
+	cases := []struct {
+		name       string
+		tools      []llm.ToolSchema
+		wantReason string
+	}{
+		{
+			name: "unsupported $ref",
+			tools: []llm.ToolSchema{{
+				Name:        "ref_tool",
+				InputSchema: json.RawMessage(`{"type":"object","properties":{"x":{"$ref":"#/$defs/foo"}}}`),
+			}},
+			wantReason: "could not be compiled",
+		},
+		{
+			name: "unsupported pattern",
+			tools: []llm.ToolSchema{{
+				Name:        "pattern_tool",
+				InputSchema: json.RawMessage(`{"type":"object","properties":{"x":{"type":"string","pattern":"^[a-z]+$"}}}`),
+			}},
+			wantReason: "could not be compiled",
+		},
+		{
+			name:       "tool count limit",
+			tools:      tooManyTools,
+			wantReason: "complexity limit",
+		},
+		{
+			name:       "rule count limit",
+			tools:      manyRulesTools,
+			wantReason: "rule count exceeds",
+		},
+		{
+			name:       "grammar byte limit",
+			tools:      oversizedGrammarTools,
+			wantReason: "exceeds limit",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var captured map[string]any
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v1/models":
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"data":[{"id":"` + model + `"}]}`))
+				case "/props":
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"default_generation_settings":{"n_ctx":32768}}`))
+				case "/v1/chat/completions":
+					raw, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+					captured = nil
+					_ = json.Unmarshal(raw, &captured)
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"ok\\\":true}\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+
+			a := New(Config{BaseURL: srv.URL + "/v1", SupportsTools: true}, nil)
+			history := []llm.Message{
+				{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "read a.go"}}},
+				{
+					Role: llm.RoleAssistant,
+					Content: []llm.ContentBlock{
+						llm.ToolCallBlock{ID: "call_prev", Name: "read_file", Arguments: json.RawMessage(`{"path":"a.go"}`)},
+					},
+					Provenance: &llm.AssistantProvenance{Provider: "local", Model: model},
+				},
+				{
+					Role: llm.RoleUser,
+					Content: []llm.ContentBlock{
+						llm.ToolResultBlock{ToolCallID: "call_prev", Content: []llm.ContentBlock{llm.TextBlock{Text: "package main\n"}}},
+					},
+				},
+			}
+
+			prepared, _ := llm.PrepareHistoryFor(history, a, model)
+			resp := settle(t, a, llm.Request{
+				Model:          model,
+				System:         "Be helpful.",
+				Messages:       prepared,
+				Tools:          tc.tools,
+				ResponseFormat: rf,
+			})
+			if _, ok := captured["grammar"]; ok {
+				t.Fatalf("compile failure request unexpectedly carried grammar: %v", mapKeys(captured))
+			}
+			if _, ok := captured["tools"]; !ok {
+				t.Fatalf("compile failure omitted native wire tools: %v", mapKeys(captured))
+			}
+			if _, ok := captured["response_format"]; !ok {
+				t.Fatalf("compile failure omitted response_format: %v", mapKeys(captured))
+			}
+			assertNativeToolHistoryWire(t, captured, "call_prev")
+			if resp.Decoding.ResponseFormatOmitted != "" {
+				t.Fatalf("ResponseFormatOmitted = %q, want empty in native mode", resp.Decoding.ResponseFormatOmitted)
+			}
+			if !strings.Contains(resp.Decoding.ConstrainedToolsSkipped, tc.wantReason) {
+				t.Fatalf("ConstrainedToolsSkipped = %q, want substring %q", resp.Decoding.ConstrainedToolsSkipped, tc.wantReason)
+			}
+		})
+	}
+}
+
+func TestLlamaCPPNoToolCallsMultiTurnPreservesNativeToolHistory(t *testing.T) {
+	t.Setenv(ConstrainedToolsEnvVar, "1")
+	const model = "qwen-local"
+	rf := &llm.ResponseFormat{
+		Type: "json_schema",
+		JSONSchema: &llm.JSONSchemaSpec{
+			Name:   "summary",
+			Strict: true,
+			Schema: json.RawMessage(`{"type":"object","properties":{"summary":{"type":"string"}}}`),
+		},
+	}
+
+	turn1Frame, _ := json.Marshal(map[string]any{
+		"choices": []map[string]any{{
+			"delta":         map[string]any{"content": "<tool_call>\n{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.go\"}}\n</tool_call>"},
+			"finish_reason": "stop",
+		}},
+	})
+
+	var bodies []map[string]any
+	var callsCount atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[{"id":"` + model + `"}]}`))
+		case "/props":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"default_generation_settings":{"n_ctx":32768}}`))
+		case "/v1/chat/completions":
+			n := callsCount.Add(1)
+			raw, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+			var body map[string]any
+			_ = json.Unmarshal(raw, &body)
+			bodies = append(bodies, body)
+			w.Header().Set("Content-Type", "text/event-stream")
+			if n == 1 {
+				_, _ = fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", turn1Frame)
+				return
+			}
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"summary\\\":\\\"done\\\"}\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	a := New(Config{BaseURL: srv.URL + "/v1", SupportsTools: true}, nil)
+	tools := sampleCodingTools()
+	history := []llm.Message{
+		{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "read a.go"}}},
+	}
+
+	// Turn 1: constrained turn returns a tool call.
+	prepared1, _ := llm.PrepareHistoryFor(history, a, model)
+	resp1 := settle(t, a, llm.Request{
+		Model:    model,
+		System:   "Be helpful.",
+		Messages: prepared1,
+		Tools:    tools,
+	})
+	toolCalls := resp1.Message.ToolCalls()
+	if len(toolCalls) != 1 {
+		t.Fatalf("turn 1 tool calls = %+v, want 1", toolCalls)
+	}
+
+	// Turn 2: NoToolCalls turn with prior tool history must use native tool roles.
+	history = append(history,
+		resp1.Message,
+		llm.Message{
+			Role: llm.RoleUser,
+			Content: []llm.ContentBlock{
+				llm.ToolResultBlock{
+					ToolCallID: toolCalls[0].ID,
+					Content:    []llm.ContentBlock{llm.TextBlock{Text: "package main\n"}},
+				},
+			},
+		},
+	)
+	prepared2, _ := llm.PrepareHistoryFor(history, a, model)
+	resp2 := settle(t, a, llm.Request{
+		Model:          model,
+		System:         "Be helpful.",
+		Messages:       prepared2,
+		Tools:          tools,
+		NoToolCalls:    true,
+		ResponseFormat: rf,
+	})
+	if len(bodies) != 2 {
+		t.Fatalf("sent %d requests, want 2", len(bodies))
+	}
+	if _, ok := bodies[1]["grammar"]; ok {
+		t.Fatalf("NoToolCalls turn unexpectedly carried grammar: %v", mapKeys(bodies[1]))
+	}
+	if bodies[1]["tool_choice"] != "none" {
+		t.Fatalf("NoToolCalls turn tool_choice = %v, want \"none\"", bodies[1]["tool_choice"])
+	}
+	if _, ok := bodies[1]["response_format"]; !ok {
+		t.Fatalf("NoToolCalls turn omitted response_format: %v", mapKeys(bodies[1]))
+	}
+	assertNativeToolHistoryWire(t, bodies[1], string(toolCalls[0].ID))
+	if resp2.Decoding.ResponseFormatOmitted != "" {
+		t.Fatalf("ResponseFormatOmitted = %q, want empty", resp2.Decoding.ResponseFormatOmitted)
+	}
+}
+
+func TestLlamaCPPMidSessionGrammarRejectionMultiTurnRestoresNativeToolHistory(t *testing.T) {
+	t.Setenv(ConstrainedToolsEnvVar, "1")
+	const model = "qwen-local"
+	rf := &llm.ResponseFormat{
+		Type: "json_schema",
+		JSONSchema: &llm.JSONSchemaSpec{
+			Name:   "reply",
+			Strict: true,
+			Schema: json.RawMessage(`{"type":"object","properties":{"summary":{"type":"string"}}}`),
+		},
+	}
+
+	turn1Frame, _ := json.Marshal(map[string]any{
+		"choices": []map[string]any{{
+			"delta":         map[string]any{"content": "<tool_call>\n{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.go\"}}\n</tool_call>"},
+			"finish_reason": "stop",
+		}},
+	})
+
+	for _, status := range []int{http.StatusBadRequest, http.StatusUnprocessableEntity} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var bodies []map[string]any
+			var chatCalls atomic.Int64
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v1/models":
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"data":[{"id":"` + model + `"}]}`))
+				case "/props":
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"default_generation_settings":{"n_ctx":32768}}`))
+				case "/v1/chat/completions":
+					n := chatCalls.Add(1)
+					raw, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+					var body map[string]any
+					_ = json.Unmarshal(raw, &body)
+					bodies = append(bodies, body)
+					if n == 1 {
+						w.Header().Set("Content-Type", "text/event-stream")
+						_, _ = fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", turn1Frame)
+						return
+					}
+					if _, hasGrammar := body["grammar"]; hasGrammar {
+						http.Error(w, `{"error":"failed to parse grammar"}`, status)
+						return
+					}
+					w.Header().Set("Content-Type", "text/event-stream")
+					if n == 3 {
+						// Turn 2 retry returns another native tool call.
+						_, _ = w.Write([]byte(`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_2","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"b.go\"}"}}]},"finish_reason":"tool_calls"}]}` + "\n\ndata: [DONE]\n\n"))
+						return
+					}
+					_, _ = w.Write([]byte(`data: {"choices":[{"delta":{"content":"{\"summary\":\"all done\"}"},"finish_reason":"stop"}]}` + "\n\ndata: [DONE]\n\n"))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+
+			a := New(Config{BaseURL: srv.URL + "/v1", SupportsTools: true}, nil)
+			tools := sampleCodingTools()
+			history := []llm.Message{
+				{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "read a.go"}}},
+			}
+
+			// Turn 1: succeeds with grammar and produces a tool call.
+			prepared1, _ := llm.PrepareHistoryFor(history, a, model)
+			resp1 := settle(t, a, llm.Request{
+				Model:    model,
+				System:   "Be helpful.",
+				Messages: prepared1,
+				Tools:    tools,
+			})
+			calls1 := resp1.Message.ToolCalls()
+			if len(calls1) != 1 || calls1[0].Name != "read_file" {
+				t.Fatalf("turn 1 calls = %+v, want 1 read_file call", calls1)
+			}
+
+			// Turn 2: mid-session grammar rejection with prior tool history.
+			history = append(history,
+				resp1.Message,
+				llm.Message{
+					Role: llm.RoleUser,
+					Content: []llm.ContentBlock{
+						llm.ToolResultBlock{
+							ToolCallID: calls1[0].ID,
+							Content:    []llm.ContentBlock{llm.TextBlock{Text: "package main\n"}},
+						},
+					},
+				},
+			)
+			prepared2, _ := llm.PrepareHistoryFor(history, a, model)
+			resp2 := settle(t, a, llm.Request{
+				Model:          model,
+				System:         "Be helpful.",
+				Messages:       prepared2,
+				Tools:          tools,
+				ResponseFormat: rf,
+			})
+			if len(bodies) != 3 {
+				t.Fatalf("after turn 2, sent %d requests, want 3 (turn 1 + turn 2 initial + turn 2 retry)", len(bodies))
+			}
+
+			// Turn 2 initial attempt: grammar + lowered history.
+			if _, ok := bodies[1]["grammar"]; !ok {
+				t.Fatalf("turn 2 initial attempt missing grammar")
+			}
+			assertLoweredToolHistoryWire(t, bodies[1], "read_file", "package main")
+
+			// Turn 2 retry: native wire tools, response_format, and native tool roles.
+			if _, ok := bodies[2]["grammar"]; ok {
+				t.Fatalf("turn 2 retry unexpectedly carried grammar")
+			}
+			if _, ok := bodies[2]["tools"]; !ok {
+				t.Fatalf("turn 2 retry missing native wire tools")
+			}
+			if _, ok := bodies[2]["response_format"]; !ok {
+				t.Fatalf("turn 2 retry missing response_format")
+			}
+			assertNativeToolHistoryWire(t, bodies[2], string(calls1[0].ID))
+			if resp2.Decoding.ResponseFormatOmitted != "" {
+				t.Fatalf("turn 2 ResponseFormatOmitted = %q, want empty", resp2.Decoding.ResponseFormatOmitted)
+			}
+			if !strings.Contains(resp2.Decoding.ConstrainedToolsSkipped, "grammar") {
+				t.Fatalf("turn 2 ConstrainedToolsSkipped = %q, want grammar rejection notice", resp2.Decoding.ConstrainedToolsSkipped)
+			}
+
+			calls2 := resp2.Message.ToolCalls()
+			if len(calls2) != 1 || calls2[0].ID != "call_2" {
+				t.Fatalf("turn 2 calls = %+v, want call_2", calls2)
+			}
+
+			// Turn 3: rejection stays latched; no retry, native tools + native tool roles.
+			history = append(history,
+				resp2.Message,
+				llm.Message{
+					Role: llm.RoleUser,
+					Content: []llm.ContentBlock{
+						llm.ToolResultBlock{
+							ToolCallID: calls2[0].ID,
+							Content:    []llm.ContentBlock{llm.TextBlock{Text: "package b\n"}},
+						},
+					},
+				},
+			)
+			prepared3, _ := llm.PrepareHistoryFor(history, a, model)
+			_ = settle(t, a, llm.Request{
+				Model:          model,
+				System:         "Be helpful.",
+				Messages:       prepared3,
+				Tools:          tools,
+				ResponseFormat: rf,
+			})
+			if len(bodies) != 4 {
+				t.Fatalf("after turn 3, sent %d requests, want 4 (no extra retry)", len(bodies))
+			}
+			if _, ok := bodies[3]["grammar"]; ok {
+				t.Fatalf("turn 3 unexpectedly sent grammar after latch")
+			}
+			if _, ok := bodies[3]["tools"]; !ok {
+				t.Fatalf("turn 3 missing native wire tools")
+			}
+			if _, ok := bodies[3]["response_format"]; !ok {
+				t.Fatalf("turn 3 missing response_format")
+			}
+			assertNativeToolHistoryWire(t, bodies[3], "call_2")
+		})
+	}
+}
+
+func TestLlamaCPPTextToolFallbackOnlyMultiTurnStaysInFallback(t *testing.T) {
+	t.Setenv(ConstrainedToolsEnvVar, "1")
+	const model = "completion-only-llama"
+	rf := &llm.ResponseFormat{
+		Type: "json_schema",
+		JSONSchema: &llm.JSONSchemaSpec{
+			Name:   "reply",
+			Strict: true,
+			Schema: json.RawMessage(`{"type":"object"}`),
+		},
+	}
+
+	history := []llm.Message{
+		{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "read a.go"}}},
+		{
+			Role: llm.RoleAssistant,
+			Content: []llm.ContentBlock{
+				llm.ToolCallBlock{ID: "call_1", Name: "read_file", Arguments: json.RawMessage(`{"path":"a.go"}`)},
+			},
+			Provenance: &llm.AssistantProvenance{Provider: "local", Model: model},
+		},
+		{
+			Role: llm.RoleUser,
+			Content: []llm.ContentBlock{
+				llm.ToolResultBlock{ToolCallID: "call_1", Content: []llm.ContentBlock{llm.TextBlock{Text: "package main\n"}}},
+			},
+		},
+	}
+
+	newFallbackAdapter := func(baseURL string) *Adapter {
+		a := New(Config{BaseURL: baseURL, SupportsTools: true, AssumeModelServed: true}, nil)
+		a.cacheRuntime(RuntimeLlamaCPP, Dimensions{}, false)
+		a.dimMu.Lock()
+		a.dims = map[string]dimEntry{
+			model: {
+				dims: Dimensions{Source: SourceLlamaCPP, CapabilitiesKnown: true, SupportsCompletion: true, SupportsTools: false, ContextWindow: 32768},
+				at:   a.now(),
+			},
+		}
+		a.dimMu.Unlock()
+		return a
+	}
+
+	t.Run("compile failure stays in ToolModeTextFallback with lowered history", func(t *testing.T) {
+		var captured map[string]any
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+			captured = nil
+			_ = json.Unmarshal(raw, &captured)
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))
+		}))
+		defer srv.Close()
+
+		a := newFallbackAdapter(srv.URL + "/v1")
+		if !a.RequiresTextOnlyToolHistory(context.Background(), model) {
+			t.Fatal("RequiresTextOnlyToolHistory() = false for TextToolFallbackOnly model")
+		}
+		prepared, _ := llm.PrepareHistoryFor(history, a, model)
+		_ = settle(t, a, llm.Request{
+			Model:    model,
+			System:   "Be helpful.",
+			Messages: prepared,
+			Tools: []llm.ToolSchema{{
+				Name:        "ref_tool",
+				InputSchema: json.RawMessage(`{"type":"object","properties":{"x":{"$ref":"#/$defs/foo"}}}`),
+			}},
+			ResponseFormat: rf,
+		})
+		if _, ok := captured["grammar"]; ok {
+			t.Fatalf("compile failure unexpectedly sent grammar")
+		}
+		if _, ok := captured["response_format"]; ok {
+			t.Fatalf("TextToolFallbackOnly unexpectedly sent response_format")
+		}
+		assertLoweredToolHistoryWire(t, captured, "read_file", "package main")
+		msgs, _ := captured["messages"].([]any)
+		sys, _ := msgs[0].(map[string]any)
+		if content, _ := sys["content"].(string); !strings.Contains(content, "Available tools:") {
+			t.Fatalf("system prompt missing formatFallbackToolsPrompt: %q", content)
+		}
+	})
+
+	t.Run("mid-session grammar rejection stays in ToolModeTextFallback with lowered history", func(t *testing.T) {
+		var bodies []map[string]any
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+			var body map[string]any
+			_ = json.Unmarshal(raw, &body)
+			bodies = append(bodies, body)
+			if _, hasGrammar := body["grammar"]; hasGrammar {
+				http.Error(w, `{"error":"grammar not supported"}`, http.StatusUnprocessableEntity)
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))
+		}))
+		defer srv.Close()
+
+		a := newFallbackAdapter(srv.URL + "/v1")
+		prepared, _ := llm.PrepareHistoryFor(history, a, model)
+		_ = settle(t, a, llm.Request{
+			Model:          model,
+			System:         "Be helpful.",
+			Messages:       prepared,
+			Tools:          sampleCodingTools(),
+			ResponseFormat: rf,
+		})
+		if len(bodies) != 2 {
+			t.Fatalf("sent %d requests, want 2", len(bodies))
+		}
+		if _, ok := bodies[1]["grammar"]; ok {
+			t.Fatalf("retry unexpectedly carried grammar")
+		}
+		if _, ok := bodies[1]["response_format"]; ok {
+			t.Fatalf("TextToolFallbackOnly retry unexpectedly sent response_format")
+		}
+		assertLoweredToolHistoryWire(t, bodies[1], "read_file", "package main")
+		msgs, _ := bodies[1]["messages"].([]any)
+		sys, _ := msgs[0].(map[string]any)
+		if content, _ := sys["content"].(string); !strings.Contains(content, "Available tools:") {
+			t.Fatalf("retry system prompt missing formatFallbackToolsPrompt: %q", content)
+		}
+	})
 }
 
 func TestLlamaCPPRequestTextOnlyToolHistoryPrecheckAndCacheReuse(t *testing.T) {

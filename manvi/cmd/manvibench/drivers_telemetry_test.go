@@ -1177,3 +1177,369 @@ func TestManviCLIForwardedEnvNamesOnlyTheSelectedProvider(t *testing.T) {
 		}
 	}
 }
+
+func assertEpisodeFieldsNull(t *testing.T, row EpisodeRow, fields ...string) {
+	t.Helper()
+	raw, err := json.Marshal(row)
+	if err != nil {
+		t.Fatalf("marshal EpisodeRow: %v", err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatalf("unmarshal EpisodeRow: %v", err)
+	}
+	for _, field := range fields {
+		val, exists := m[field]
+		if !exists || val != nil {
+			t.Errorf("field %q = %#v (exists=%v), want JSON null in %s", field, val, exists, string(raw))
+		}
+	}
+}
+
+func TestExternalDriversSerializeMissingTelemetryAsNull(t *testing.T) {
+	t.Run("GenericCLIDriver plain text leaves all six metrics null", func(t *testing.T) {
+		tmp := t.TempDir()
+		sandbox := filepath.Join(tmp, "sandbox")
+		if err := os.MkdirAll(sandbox, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		fake := filepath.Join(tmp, "fake-pi")
+		if err := os.WriteFile(fake, []byte("#!/bin/sh\necho 'Done editing.'\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		drv := &GenericCLIDriver{DriverName: "pi", Binary: fake}
+		out, err := drv.RunEpisode(context.Background(), EpisodeRequest{
+			Task:       Task{Meta: TaskMeta{Name: "t1"}, Instruction: "Fix it."},
+			SandboxDir: sandbox,
+			Model:      "test-model",
+			Timeout:    15 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("GenericCLIDriver.RunEpisode: %v", err)
+		}
+		if !out.StepsMissing || !out.ToolCallsMissing || !out.ToolErrorsMissing ||
+			!out.PromptTokensMissing || !out.OutputTokensMissing || !out.CostUSDMissing {
+			t.Fatalf("expected all six *Missing flags true, got %+v", out)
+		}
+		assertEpisodeFieldsNull(t, outcomeToEpisodeRow("t1", 0, out),
+			"steps", "tool_calls", "tool_errors", "prompt_tokens", "output_tokens", "cost_usd")
+	})
+
+	t.Run("GenericCLIDriver JSON extracts tool_calls, tool_errors, and cost_usd including zero", func(t *testing.T) {
+		tmp := t.TempDir()
+		sandbox := filepath.Join(tmp, "sandbox")
+		if err := os.MkdirAll(sandbox, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		fake := filepath.Join(tmp, "fake-pi-json")
+		script := "#!/bin/sh\necho '{\"prompt_tokens\":100,\"output_tokens\":25,\"steps\":2,\"tool_calls\":3,\"tool_errors\":0,\"cost_usd\":0}'\n"
+		if err := os.WriteFile(fake, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		drv := &GenericCLIDriver{DriverName: "pi", Binary: fake}
+		out, err := drv.RunEpisode(context.Background(), EpisodeRequest{
+			Task:       Task{Meta: TaskMeta{Name: "t1"}, Instruction: "Fix it."},
+			SandboxDir: sandbox,
+			Model:      "test-model",
+			Timeout:    15 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("GenericCLIDriver.RunEpisode: %v", err)
+		}
+		if out.ToolCallsMissing || out.ToolCalls != 3 {
+			t.Errorf("ToolCalls=%d (missing=%v), want 3 (missing=false)", out.ToolCalls, out.ToolCallsMissing)
+		}
+		if out.ToolErrorsMissing || out.ToolErrors != 0 {
+			t.Errorf("ToolErrors=%d (missing=%v), want 0 (missing=false)", out.ToolErrors, out.ToolErrorsMissing)
+		}
+		if out.CostUSDMissing || out.CostUSD != 0 {
+			t.Errorf("CostUSD=%v (missing=%v), want 0 (missing=false)", out.CostUSD, out.CostUSDMissing)
+		}
+	})
+
+	t.Run("parseGenericCLIMetrics clears CostUSDMissing on aider cost", func(t *testing.T) {
+		out := DriverOutcome{
+			StepsMissing:        true,
+			ToolCallsMissing:    true,
+			ToolErrorsMissing:   true,
+			PromptTokensMissing: true,
+			OutputTokensMissing: true,
+			CostUSDMissing:      true,
+		}
+		parseGenericCLIMetrics("Tokens: 100 sent, 50 received. Cost: $0.00 message, $0.00 session.\n", "", &out)
+		if out.CostUSDMissing || out.CostUSD != 0 {
+			t.Fatalf("CostUSD=%v (missing=%v), want 0 (missing=false)", out.CostUSD, out.CostUSDMissing)
+		}
+		if !out.ToolCallsMissing || !out.ToolErrorsMissing {
+			t.Fatalf("expected ToolCallsMissing and ToolErrorsMissing to remain true, got %+v", out)
+		}
+	})
+
+	t.Run("ClaudeDriver early error return marks all six metrics missing", func(t *testing.T) {
+		tmp := t.TempDir()
+		sandbox := filepath.Join(tmp, "sandbox")
+		if err := os.MkdirAll(sandbox, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		failingBin := filepath.Join(tmp, "fake-claude-fail")
+		if err := os.WriteFile(failingBin, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		drv := &ClaudeDriver{Binary: failingBin}
+		out, err := drv.RunEpisode(context.Background(), EpisodeRequest{
+			Task:       Task{Meta: TaskMeta{Name: "t1"}, Instruction: "Fix it."},
+			SandboxDir: sandbox,
+			Model:      "claude-sonnet-4-6",
+			MaxSteps:   5,
+			Timeout:    5 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("ClaudeDriver.RunEpisode returned unexpected error: %v", err)
+		}
+		if out.StopReason != "start_error" && out.StopReason != "init_error" && out.StopReason != "turn_start_error" {
+			t.Fatalf("StopReason = %q, want early error stop reason", out.StopReason)
+		}
+		if !out.StepsMissing || !out.ToolCallsMissing || !out.ToolErrorsMissing ||
+			!out.PromptTokensMissing || !out.OutputTokensMissing || !out.CostUSDMissing {
+			t.Fatalf("expected all six *Missing flags true on Claude early error, got %+v", out)
+		}
+		assertEpisodeFieldsNull(t, outcomeToEpisodeRow("t1", 0, out),
+			"steps", "tool_calls", "tool_errors", "prompt_tokens", "output_tokens", "cost_usd")
+	})
+
+	t.Run("CodexDriver early error return marks all six metrics missing", func(t *testing.T) {
+		tmp := t.TempDir()
+		sandbox := filepath.Join(tmp, "sandbox")
+		if err := os.MkdirAll(sandbox, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		failingBin := filepath.Join(tmp, "fake-codex-fail")
+		if err := os.WriteFile(failingBin, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		drv := &CodexDriver{Binary: failingBin}
+		out, err := drv.RunEpisode(context.Background(), EpisodeRequest{
+			Task:       Task{Meta: TaskMeta{Name: "t1"}, Instruction: "Fix it."},
+			SandboxDir: sandbox,
+			Model:      "gpt-5-codex",
+			MaxSteps:   5,
+			Timeout:    5 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("CodexDriver.RunEpisode returned unexpected error: %v", err)
+		}
+		if out.StopReason != "start_error" && out.StopReason != "init_error" && out.StopReason != "turn_start_error" {
+			t.Fatalf("StopReason = %q, want early error stop reason", out.StopReason)
+		}
+		if !out.StepsMissing || !out.ToolCallsMissing || !out.ToolErrorsMissing ||
+			!out.PromptTokensMissing || !out.OutputTokensMissing || !out.CostUSDMissing {
+			t.Fatalf("expected all six *Missing flags true on Codex early error, got %+v", out)
+		}
+		assertEpisodeFieldsNull(t, outcomeToEpisodeRow("t1", 0, out),
+			"steps", "tool_calls", "tool_errors", "prompt_tokens", "output_tokens", "cost_usd")
+	})
+
+	t.Run("drainManagedSession marks CostUSDMissing when no cost event arrives", func(t *testing.T) {
+		events := []codingagent.Event{
+			{Text: "done", Status: "completed", PromptTokens: 500, OutputTokens: 120, Steps: 2},
+		}
+		idx := 0
+		out, err := drainManagedSession(
+			context.Background(),
+			time.Now(),
+			"codex-mini",
+			func() codingagent.Effective { return codingagent.Effective{Model: "codex-mini"} },
+			func(_ context.Context) (codingagent.Event, error) {
+				if idx >= len(events) {
+					return codingagent.Event{}, io.EOF
+				}
+				ev := events[idx]
+				idx++
+				return ev, nil
+			},
+			func(_ context.Context, _ codingagent.Request, _ codingagent.Response) error { return nil },
+			func() (codingagent.Exit, error) { return codingagent.Exit{Code: 0}, nil },
+		)
+		if err != nil {
+			t.Fatalf("drainManagedSession: %v", err)
+		}
+		if !out.CostUSDMissing {
+			t.Fatalf("expected CostUSDMissing=true when no cost event arrived, got %+v", out)
+		}
+		assertEpisodeFieldsNull(t, outcomeToEpisodeRow("t1", 0, out), "cost_usd")
+	})
+}
+
+func TestStatsAndBuildSummaryNullTelemetryJSONRoundTrip(t *testing.T) {
+	t.Run("TaskHarnessStats and HarnessSummaryStats JSON round-trip null vs zero", func(t *testing.T) {
+		missingRows := []map[string]any{{
+			"task":          "t1",
+			"rep":           0,
+			"passed":        true,
+			"wall_s":        1.5,
+			"prompt_tokens": nil,
+			"output_tokens": nil,
+			"tool_errors":   nil,
+			"cost_usd":      nil,
+		}}
+		stats := ComputeHarnessStats("codex", "/usr/bin/codex", missingRows)
+		if stats.PromptTokens != nil || stats.OutputTokens != nil || stats.ToolErrors != nil || stats.CostUSD != nil {
+			t.Fatalf("expected all four nullable fields nil on HarnessSummaryStats, got %+v", stats)
+		}
+		ts := stats.PerTask["t1"]
+		if ts.PromptTokens != nil || ts.OutputTokens != nil || ts.ToolErrors != nil || ts.CostUSD != nil {
+			t.Fatalf("expected all four nullable fields nil on TaskHarnessStats, got %+v", ts)
+		}
+
+		raw, err := json.Marshal(stats)
+		if err != nil {
+			t.Fatalf("marshal HarnessSummaryStats: %v", err)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(raw, &m); err != nil {
+			t.Fatalf("unmarshal HarnessSummaryStats map: %v", err)
+		}
+		for _, field := range []string{"prompt_tokens", "output_tokens", "tool_errors", "cost_usd"} {
+			val, exists := m[field]
+			if !exists || val != nil {
+				t.Errorf("HarnessSummaryStats.%s = %#v (exists=%v), want JSON null in %s", field, val, exists, string(raw))
+			}
+		}
+		perTaskMap, ok := m["per_task"].(map[string]any)
+		if !ok {
+			t.Fatalf("per_task missing from marshaled HarnessSummaryStats: %s", string(raw))
+		}
+		t1Map, ok := perTaskMap["t1"].(map[string]any)
+		if !ok {
+			t.Fatalf("per_task.t1 missing: %s", string(raw))
+		}
+		for _, field := range []string{"prompt_tokens", "output_tokens", "tool_errors", "cost_usd"} {
+			val, exists := t1Map[field]
+			if !exists || val != nil {
+				t.Errorf("TaskHarnessStats.%s = %#v (exists=%v), want JSON null in %s", field, val, exists, string(raw))
+			}
+		}
+
+		var rt HarnessSummaryStats
+		if err := json.Unmarshal(raw, &rt); err != nil {
+			t.Fatalf("round-trip unmarshal HarnessSummaryStats: %v", err)
+		}
+		if rt.Harness != "codex" || !rt.Available || rt.Binary != "/usr/bin/codex" || rt.N != 1 || rt.Passed != 1 {
+			t.Fatalf("round-trip lost scalar fields: %+v", rt)
+		}
+		if rt.PromptTokens != nil || rt.OutputTokens != nil || rt.ToolErrors != nil || rt.CostUSD != nil {
+			t.Fatalf("round-trip lost HarnessSummaryStats nil fields: %+v", rt)
+		}
+		rtTask := rt.PerTask["t1"]
+		if rtTask.PromptTokens != nil || rtTask.OutputTokens != nil || rtTask.ToolErrors != nil || rtTask.CostUSD != nil {
+			t.Fatalf("round-trip lost TaskHarnessStats nil fields: %+v", rtTask)
+		}
+
+		// Measured zeros stay 0 (not null) through Marshal/Unmarshal.
+		zeroRows := []map[string]any{{
+			"task":          "t1",
+			"rep":           0,
+			"passed":        true,
+			"wall_s":        1.0,
+			"prompt_tokens": 0,
+			"output_tokens": 0,
+			"tool_errors":   0,
+			"cost_usd":      0.0,
+		}}
+		zeroStats := ComputeHarnessStats("manvi", "", zeroRows)
+		zeroRaw, err := json.Marshal(zeroStats)
+		if err != nil {
+			t.Fatalf("marshal zeroStats: %v", err)
+		}
+		var zm map[string]any
+		if err := json.Unmarshal(zeroRaw, &zm); err != nil {
+			t.Fatalf("unmarshal zeroStats map: %v", err)
+		}
+		for _, field := range []string{"prompt_tokens", "output_tokens", "tool_errors", "cost_usd"} {
+			val, exists := zm[field]
+			if !exists || val == nil || asFloat(val) != 0 {
+				t.Errorf("zeroStats.%s = %#v (exists=%v), want 0 in %s", field, val, exists, string(zeroRaw))
+			}
+		}
+		var zeroRT HarnessSummaryStats
+		if err := json.Unmarshal(zeroRaw, &zeroRT); err != nil {
+			t.Fatalf("round-trip zeroStats: %v", err)
+		}
+		if zeroRT.PromptTokens == nil || *zeroRT.PromptTokens != 0 ||
+			zeroRT.OutputTokens == nil || *zeroRT.OutputTokens != 0 ||
+			zeroRT.ToolErrors == nil || *zeroRT.ToolErrors != 0 ||
+			zeroRT.CostUSD == nil || *zeroRT.CostUSD != 0 {
+			t.Fatalf("measured zeros should round-trip as non-nil 0: %+v", zeroRT)
+		}
+	})
+
+	t.Run("BuildSummary propagates JSON null for unmeasured telemetry and error rates", func(t *testing.T) {
+		dir := t.TempDir()
+		epMeasured := map[string]any{
+			"model":    "m",
+			"config":   map[string]any{"name": "pi"},
+			"task":     "alpha",
+			"protocol": map[string]any{"max_steps": 10},
+			"run":      map[string]any{"tag": "t"},
+			"row": map[string]any{
+				"task":          "alpha",
+				"rep":           0,
+				"passed":        true,
+				"wall_s":        1.0,
+				"prompt_tokens": 100,
+				"output_tokens": 20,
+				"tool_calls":    2,
+				"tool_errors":   0,
+			},
+		}
+		epMissing := map[string]any{
+			"model":    "m",
+			"config":   map[string]any{"name": "pi"},
+			"task":     "beta",
+			"protocol": map[string]any{"max_steps": 10},
+			"run":      map[string]any{"tag": "t"},
+			"row": map[string]any{
+				"task":          "beta",
+				"rep":           0,
+				"passed":        false,
+				"wall_s":        2.0,
+				"prompt_tokens": nil,
+				"output_tokens": nil,
+				"tool_calls":    nil,
+				"tool_errors":   nil,
+			},
+		}
+		if err := WriteJSONAtomic(filepath.Join(dir, "alpha.rep0.json"), epMeasured); err != nil {
+			t.Fatal(err)
+		}
+		if err := WriteJSONAtomic(filepath.Join(dir, "beta.rep0.json"), epMissing); err != nil {
+			t.Fatal(err)
+		}
+
+		summary, err := BuildSummary(dir, "m", map[string]any{"name": "pi"}, map[string]any{"max_steps": 10}, nil)
+		if err != nil {
+			t.Fatalf("BuildSummary: %v", err)
+		}
+		raw, err := json.Marshal(summary)
+		if err != nil {
+			t.Fatalf("marshal summary: %v", err)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(raw, &m); err != nil {
+			t.Fatalf("unmarshal summary: %v", err)
+		}
+		for _, field := range []string{
+			"prompt_tokens",
+			"output_tokens",
+			"tool_calls",
+			"tool_errors",
+			"tool_error_rate_per_episode",
+			"tool_error_rate_per_call",
+		} {
+			val, exists := m[field]
+			if !exists || val != nil {
+				t.Errorf("summary.%s = %#v (exists=%v), want JSON null", field, val, exists)
+			}
+		}
+	})
+}
