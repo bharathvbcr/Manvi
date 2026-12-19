@@ -118,6 +118,27 @@ func parseReflectArgs(args []string) (opts reflectOptions, help bool, err error)
 	return opts, false, nil
 }
 
+// reflectCommandWithEnv runs `manvi reflect` with lazy config boot and
+// repository preparation so `-h`/`--help` never requires valid config.
+func reflectCommandWithEnv(env *dispatchEnv, args []string) error {
+	opts, help, parseErr := parseReflectArgs(args)
+	if help {
+		_, err := io.WriteString(env.out, reflectUsage)
+		return err
+	}
+	reg, err := env.LoadRegistry()
+	if err != nil {
+		return err
+	}
+	if err := env.PrepareRepo(); err != nil {
+		return err
+	}
+	if parseErr != nil {
+		return parseErr
+	}
+	return reflectCommandOpts(env.ctx, env.out, env.notes, reg, opts)
+}
+
 // reflectCommand runs `manvi reflect`.
 func reflectCommand(ctx context.Context, out, notes io.Writer, reg *flags.Registry, args []string) error {
 	opts, help, err := parseReflectArgs(args)
@@ -128,6 +149,11 @@ func reflectCommand(ctx context.Context, out, notes io.Writer, reg *flags.Regist
 		_, err := io.WriteString(out, reflectUsage)
 		return err
 	}
+	return reflectCommandOpts(ctx, out, notes, reg, opts)
+}
+
+func reflectCommandOpts(ctx context.Context, out, notes io.Writer, reg *flags.Registry, opts reflectOptions) error {
+	var err error
 	library := opts.library
 	if library == "" {
 		if library, err = lessons.DefaultLibrary(projectRoot()); err != nil {

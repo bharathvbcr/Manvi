@@ -876,13 +876,14 @@ func (s *SocketServer) serveWaiting(ctx context.Context, w *waiter, reader *bufi
 		if len(line) == 0 {
 			continue
 		}
-		var req Request
-		if json.Unmarshal(line, &req) != nil || req.ID == "" {
+		frame, frameErr := decodeWireFrame(line)
+		if frameErr != nil || frame.ID == "" {
 			if !s.reply(conn, Response{Error: badRequest("a waiting connection sends one request per line with an id")}) {
 				return nil, nil
 			}
 			continue
 		}
+		req := Request{ID: frame.ID, Op: frame.Op, Params: frame.Params}
 		switch req.Op {
 		case OpServeStatus:
 			if !s.replyResult(conn, req.ID, s.status(false)) {

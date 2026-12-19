@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bharathvbcr/Manvi/manvi/internal/schemaval"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
@@ -93,11 +94,12 @@ type batchItem struct {
 
 // batchSlot is one inner call: admitted and run, or refused with a reason.
 type batchSlot struct {
-	item    batchItem
-	id      llm.CallID
-	refusal string
-	filter  *regexp.Regexp
-	limit   int
+	item          batchItem
+	id            llm.CallID
+	refusal       string
+	schemaInvalid bool
+	filter        *regexp.Regexp
+	limit         int
 	// ran is true only when the registry reached the handler: a slot held
 	// back after a cancel, by the batch or by the registry, did not run.
 	ran    bool
@@ -130,13 +132,37 @@ func decodeBatchItem(raw jsontext.Value) (batchItem, string) {
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return batchItem{}, `invalid arguments for batch item: call entry must be a JSON object with "tool" and optional "args", "match", "max_lines"; put tool parameters inside "args"`
 	}
+	decodeInput := trimmed
+	var fields map[string]jsontext.Value
+	if json.Unmarshal(trimmed, &fields) == nil {
+		changed := false
+		for _, optKey := range []string{"match", "max_lines"} {
+			if rawVal, ok := fields[optKey]; ok && rawVal.Kind() == 'n' {
+				delete(fields, optKey)
+				changed = true
+			}
+		}
+		if rawMax, ok := fields["max_lines"]; ok && rawMax.Kind() == '"' {
+			var s string
+			if json.Unmarshal(rawMax, &s) == nil {
+				if n, ok := schemaval.ParseExactInt64(s); ok {
+					fields["max_lines"] = jsontext.Value(strconv.FormatInt(n, 10))
+					changed = true
+				}
+			}
+		}
+		if changed {
+			if normalized, err := json.Marshal(fields); err == nil {
+				decodeInput = normalized
+			}
+		}
+	}
 	var item batchItem
-	err := decodeStrictArgs(trimmed, &item)
+	err := decodeStrictArgs(decodeInput, &item)
 	if err == nil {
 		return item, ""
 	}
-	var fields map[string]jsontext.Value
-	if json.Unmarshal(trimmed, &fields) == nil {
+	if fields != nil {
 		var toolName string
 		if rawTool, ok := fields["tool"]; ok {
 			_ = json.Unmarshal(rawTool, &toolName)
@@ -177,10 +203,12 @@ func (l *Loop) prepareBatch(ctx context.Context, out *Outcome, tally *stepTally,
 	}
 	if err := decodeStrictArgs(call.Arguments, &args); err != nil {
 		res := tools.Errorf("bad arguments to %s: %v", tools.BatchToolName, err)
+		res.SchemaError = true
 		return &preparedBatch{badArgs: &res}
 	}
 	if len(args.Calls) == 0 || len(args.Calls) > tools.MaxBatchCalls {
 		res := tools.Errorf("%s takes 1..%d calls, got %d", tools.BatchToolName, tools.MaxBatchCalls, len(args.Calls))
+		res.SchemaError = true
 		return &preparedBatch{badArgs: &res}
 	}
 
@@ -195,6 +223,7 @@ func (l *Loop) prepareBatch(ctx context.Context, out *Outcome, tally *stepTally,
 		slot.item = item
 		if refusal != "" {
 			slot.refusal = refusal
+			slot.schemaInvalid = true
 			continue
 		}
 		slot.refusal = l.admitBatchItem(out, tally, slot)
@@ -233,13 +262,25 @@ func assembleBatchResult(ctx context.Context, prep *preparedBatch) tools.Result 
 	remaining := prep.remaining
 	var shown []func()
 	succeeded := 0
+	schemaErrors := 0
+	otherErrors := 0
 	for i, slot := range prep.slots {
 		fmt.Fprintf(&text, "\n## [%d] %s", i+1, slot.item.Tool)
 		if slot.refusal != "" {
+			if slot.schemaInvalid {
+				schemaErrors++
+			} else {
+				otherErrors++
+			}
 			fmt.Fprintf(&text, " — refused, not run\n%s\n", slot.refusal)
 			continue
 		}
 		if slot.result.IsError {
+			if slot.result.SchemaError {
+				schemaErrors++
+			} else {
+				otherErrors++
+			}
 			text.WriteString(" — error")
 		} else if slot.ran {
 			succeeded++
@@ -255,7 +296,11 @@ func assembleBatchResult(ctx context.Context, prep *preparedBatch) tools.Result 
 			shown = append(shown, slot.result.OnShown)
 		}
 	}
-	res := tools.Result{Text: text.String(), IsError: succeeded == 0}
+	res := tools.Result{
+		Text:        text.String(),
+		IsError:     succeeded == 0,
+		SchemaError: succeeded == 0 && schemaErrors > 0 && otherErrors == 0,
+	}
 	if len(shown) > 0 {
 		res.OnShown = func() {
 			for _, fn := range shown {
@@ -311,7 +356,7 @@ func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, cal
 		l.newStepScheduler().execute(ctx, tasks)
 		for i, t := range slotTasks {
 			if t != nil {
-				prep.slots[i].ran = t.ran
+				prep.slots[i].ran = t.state == schedTaskCompleted
 				prep.slots[i].result = t.result
 			}
 		}
@@ -358,12 +403,14 @@ func (l *Loop) singleLookup(calls []llm.ToolCallBlock) bool {
 
 // admitBatchItem returns why one inner call may not run, or "" when it may.
 func (l *Loop) admitBatchItem(out *Outcome, tally *stepTally, slot *batchSlot) string {
-	args, refusal, ok := l.admitCall(out, tally, scopeBatchInner, "a batch", slot.item.Tool, []byte(slot.item.Args))
+	args, refusal, schemaInvalid, ok := l.admitCallDetailed(out, tally, scopeBatchInner, "a batch", slot.item.Tool, []byte(slot.item.Args))
 	if !ok {
+		slot.schemaInvalid = schemaInvalid
 		return refusal
 	}
 	slot.item.Args = jsontext.Value(args)
 	if slot.item.MaxLines < 0 || slot.item.MaxLines > maxBatchLines {
+		slot.schemaInvalid = true
 		return fmt.Sprintf("max_lines must be in 1..%d", maxBatchLines)
 	}
 	slot.limit = slot.item.MaxLines
@@ -372,10 +419,12 @@ func (l *Loop) admitBatchItem(out *Outcome, tally *stepTally, slot *batchSlot) s
 	}
 	if slot.item.Match != "" {
 		if len(slot.item.Match) > maxBatchPattern {
+			slot.schemaInvalid = true
 			return fmt.Sprintf("match is longer than %d bytes", maxBatchPattern)
 		}
 		re, err := regexp.Compile(slot.item.Match)
 		if err != nil {
+			slot.schemaInvalid = true
 			return fmt.Sprintf("match is not a valid regular expression: %v", err)
 		}
 		slot.filter = re

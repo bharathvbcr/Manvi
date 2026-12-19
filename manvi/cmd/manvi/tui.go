@@ -57,18 +57,6 @@ type tuiOptions struct {
 	showHelp       bool
 }
 
-func resolveTUIHelp(out io.Writer, args []string) (bool, error) {
-	if !helpRequested(args) {
-		return false, nil
-	}
-	opts, err := parseTUIArgs(args)
-	if err == nil && opts.showHelp {
-		_, werr := fmt.Fprint(out, tuiUsage)
-		return true, werr
-	}
-	return false, nil
-}
-
 func parseTUIArgs(args []string) (tuiOptions, error) {
 	if len(args) == 0 {
 		return tuiOptions{}, nil
@@ -104,6 +92,27 @@ func parseTUIArgs(args []string) (tuiOptions, error) {
 	}, nil
 }
 
+// runTUIWithEnv parses TUI arguments and answers help before loading config or
+// scaffolding the repository.
+func runTUIWithEnv(env *dispatchEnv, args []string) error {
+	opts, err := parseTUIArgs(args)
+	if err != nil {
+		return err
+	}
+	if opts.showHelp {
+		_, err := fmt.Fprint(env.out, tuiUsage)
+		return err
+	}
+	reg, err := env.LoadRegistry()
+	if err != nil {
+		return err
+	}
+	if err := env.PrepareRepo(); err != nil {
+		return err
+	}
+	return runTUIOpts(reg, opts)
+}
+
 // runTUI starts the full-screen face.
 func runTUI(reg *flags.Registry, args []string) error {
 	opts, err := parseTUIArgs(args)
@@ -114,6 +123,10 @@ func runTUI(reg *flags.Registry, args []string) error {
 		_, err := fmt.Fprint(os.Stdout, tuiUsage)
 		return err
 	}
+	return runTUIOpts(reg, opts)
+}
+
+func runTUIOpts(reg *flags.Registry, opts tuiOptions) error {
 	if err := applyPermissionMode(reg, opts.permissionMode); err != nil {
 		return fmt.Errorf("manvi tui: %w", err)
 	}
