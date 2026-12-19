@@ -98,8 +98,14 @@ type RunnerConfig struct {
 	DCVerifyGate       bool
 	DCVerifyBin        string
 	PostTurnMaxBounces int
-	Out                io.Writer
-	Notes              io.Writer
+	// PublishDir, when set, exports a bench/summary.schema.json v1 manifest
+	// (plus report.md and head_to_head.json) under <PublishDir>/<run_id>/.
+	// Refuses replay/synthetic providers and non-interleaved runs.
+	PublishDir   string
+	PublishRunID string
+	PublishTitle string
+	Out          io.Writer
+	Notes        io.Writer
 	// ProviderOverride, when non-nil, injects a deterministic provider (such as
 	// replay.Provider) for testing without contacting a live LLM endpoint.
 	ProviderOverride llm.Provider
@@ -120,14 +126,15 @@ type resolvedLocalEndpoint struct {
 
 // RunResult summarizes a completed manvibench cell or head-to-head invocation.
 type RunResult struct {
-	OutDir          string
-	ReportPath      string
-	ManifestPath    string
-	HarnessDirs     map[string]string
-	EpisodesWritten int
-	EpisodesKept    int
-	Summary         map[string]any
-	HeadToHead      *HeadToHeadReport
+	OutDir               string
+	ReportPath           string
+	ManifestPath         string
+	PublishedSummaryPath string
+	HarnessDirs          map[string]string
+	EpisodesWritten      int
+	EpisodesKept         int
+	Summary              map[string]any
+	HeadToHead           *HeadToHeadReport
 }
 
 type resolvedDriver struct {
@@ -398,6 +405,14 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 
 	if err := refuseUnappliedProtocolFlags(cfg, providerName); err != nil {
 		return RunResult{}, err
+	}
+	if strings.TrimSpace(cfg.PublishDir) != "" {
+		if IsSyntheticProvider(providerName) {
+			return RunResult{}, fmt.Errorf("--publish-dir refuses synthetic or replay provider %q; only real provider runs may be published", providerName)
+		}
+		if len(active) < 2 {
+			return RunResult{}, fmt.Errorf("--publish-dir requires an interleaved head-to-head run with at least 2 available harnesses (got %d)", len(active))
+		}
 	}
 
 	if baseURL := strings.TrimSpace(cfg.BaseURL); baseURL != "" {
@@ -788,15 +803,51 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		return RunResult{}, err
 	}
 
+	var publishedSummaryPath string
+	if strings.TrimSpace(cfg.PublishDir) != "" {
+		toolVersions := make(map[string]string, len(active))
+		for _, rd := range active {
+			ver := strings.TrimSpace(rd.probe.Version)
+			if ver == "" {
+				if sha := strings.TrimSpace(asString(protocol["env_git_sha"])); sha != "" {
+					if len(sha) > 12 {
+						sha = sha[:12]
+					}
+					ver = "git-" + sha
+				} else {
+					ver = "in-process"
+				}
+			}
+			toolVersions[rd.name] = ver
+		}
+		var publishNotes []string
+		if resolvedLocal.Runtime != "" || resolvedLocal.Version != "" {
+			publishNotes = append(publishNotes, fmt.Sprintf("Local runtime: %s %s", strings.TrimSpace(string(resolvedLocal.Runtime)), strings.TrimSpace(resolvedLocal.Version)))
+		}
+		publishedSummaryPath, err = ExportPublishedRun(cfg.PublishDir, report, summary, PublishOptions{
+			RunID:        cfg.PublishRunID,
+			Title:        cfg.PublishTitle,
+			Provider:     providerName,
+			Host:         runtime.GOOS + "/" + runtime.GOARCH + " (redacted-host)",
+			Model:        modelLabel,
+			ToolVersions: toolVersions,
+			Notes:        publishNotes,
+		})
+		if err != nil {
+			return RunResult{}, fmt.Errorf("export published v1 manifest: %w", err)
+		}
+	}
+
 	return RunResult{
-		OutDir:          outdir,
-		ReportPath:      reportPath,
-		ManifestPath:    manifestPath,
-		HarnessDirs:     harnessDirs,
-		EpisodesWritten: written,
-		EpisodesKept:    kept,
-		Summary:         summary,
-		HeadToHead:      &report,
+		OutDir:               outdir,
+		ReportPath:           reportPath,
+		ManifestPath:         manifestPath,
+		PublishedSummaryPath: publishedSummaryPath,
+		HarnessDirs:          harnessDirs,
+		EpisodesWritten:      written,
+		EpisodesKept:         kept,
+		Summary:              summary,
+		HeadToHead:           &report,
 	}, nil
 }
 

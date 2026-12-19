@@ -166,7 +166,10 @@ describe("unverified default and manifest rendering", () => {
 describe("drift detection (--check)", () => {
   it("passes against the committed Manvi checkout", () => {
     const runs = discoverRuns(path.join(REPO_ROOT, "bench", "published"));
-    assert.equal(runs.length, 0);
+    assert.ok(runs.length >= 1, "expected at least one committed v1 manifest under bench/published/");
+    for (const r of runs) {
+      assert.equal(r.schema_version, 1);
+    }
     const res = run({ check: true, repoRoot: REPO_ROOT });
     assert.equal(res.ok, true, res.message);
     assert.deepEqual(res.drifted, []);
@@ -180,13 +183,18 @@ describe("drift detection (--check)", () => {
         fs.mkdirSync(path.dirname(dst), { recursive: true });
         fs.copyFileSync(path.join(REPO_ROOT, rel), dst);
       }
+      const publishedSrc = path.join(REPO_ROOT, "bench", "published");
+      if (fs.existsSync(publishedSrc)) {
+        fs.cpSync(publishedSrc, path.join(tmp, "bench", "published"), { recursive: true });
+      }
 
       assert.equal(run({ check: true, repoRoot: tmp }).ok, true);
 
       // 1. Hand-edit README.md generated block
       const readmePath = path.join(tmp, "README.md");
       const orig = fs.readFileSync(readmePath, "utf8");
-      fs.writeFileSync(readmePath, orig.replace("Benchmark status: unverified", "Benchmark status: verified"), "utf8");
+      const edited = orig.replace("<!-- BEGIN GENERATED: readme-benchmark-status -->\n", "<!-- BEGIN GENERATED: readme-benchmark-status -->\nHAND-EDITED\n");
+      fs.writeFileSync(readmePath, edited, "utf8");
       const editedRes = run({ check: true, repoRoot: tmp });
       assert.equal(editedRes.ok, false);
       assert.ok(editedRes.drifted.includes("README.md"));
@@ -293,6 +301,10 @@ describe("validateComparisonClaims", () => {
         const dst = path.join(tmp, rel);
         fs.mkdirSync(path.dirname(dst), { recursive: true });
         fs.copyFileSync(path.join(REPO_ROOT, rel), dst);
+      }
+      const publishedSrc = path.join(REPO_ROOT, "bench", "published");
+      if (fs.existsSync(publishedSrc)) {
+        fs.cpSync(publishedSrc, path.join(tmp, "bench", "published"), { recursive: true });
       }
 
       assert.equal(run({ check: true, repoRoot: tmp }).ok, true);
