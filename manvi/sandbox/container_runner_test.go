@@ -808,6 +808,391 @@ func TestValidatePOSIXSocketPathUsesPOSIXRules(t *testing.T) {
 	}
 }
 
+func findWorkspaceVolumeSource(t *testing.T, argv []string, workspaceFolder string) (src string, readonly bool) {
+	t.Helper()
+	for i := 0; i < len(argv)-1; i++ {
+		if argv[i] != "--volume" {
+			continue
+		}
+		s, dst, ro := parseBindMountSpec(argv[i+1])
+		if dst == workspaceFolder {
+			return s, ro
+		}
+	}
+	t.Fatalf("no --volume mount targeting %q found in argv: %v", workspaceFolder, argv)
+	return "", false
+}
+
+func TestWrapContainerCommand_StagesSecretFreeWorkspace(t *testing.T) {
+	oldRunner := containerExecRunner
+	t.Cleanup(func() { containerExecRunner = oldRunner })
+	containerExecRunner = func(_ context.Context, binary string, _ []string) (string, string, error) {
+		if binary == "docker" {
+			return "27.0.0", "", nil
+		}
+		return "", "not found", errors.New("not found")
+	}
+
+	ws := t.TempDir()
+	if realWS, err := filepath.EvalSymlinks(ws); err == nil {
+		ws = realWS
+	}
+	mainPath := filepath.Join(ws, "main.go")
+	envPath := filepath.Join(ws, ".env")
+	secretsDir := filepath.Join(ws, "secrets")
+	keyPath := filepath.Join(secretsDir, "key.pem")
+
+	if err := os.WriteFile(mainPath, []byte("package main\nfunc main() {}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(envPath, []byte("API_SECRET=top-secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(secretsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyPath, []byte("-----BEGIN PRIVATE KEY-----\nSECRET\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	wrapped, err := WrapContainerCommand(context.Background(), ContainerSpec{
+		WorktreeRoot:        ws,
+		Runtime:             RuntimeDocker,
+		Image:               "alpine:3.20",
+		Egress:              EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
+		AutoDiscoverSecrets: true,
+	}, []string{"sh", "-c", "true"})
+	if err != nil {
+		t.Fatalf("WrapContainerCommand: %v", err)
+	}
+
+	stagedDir, ro := findWorkspaceVolumeSource(t, wrapped.Argv, "/workspace")
+	if ro {
+		t.Fatalf("expected rw workspace mount, got ro")
+	}
+	if stagedDir == ws {
+		t.Fatalf("mounted source path %q must be a staged directory, not WorktreeRoot %q", stagedDir, ws)
+	}
+	if runtime.GOOS != "windows" {
+		info, statErr := os.Stat(stagedDir)
+		if statErr != nil {
+			t.Fatalf("stat staged dir %q: %v", stagedDir, statErr)
+		}
+		if info.Mode().Perm() != 0o700 {
+			t.Errorf("staged dir mode = %o, want 0700", info.Mode().Perm())
+		}
+	}
+
+	// Secret file and secret directory must not exist in the staged directory.
+	if _, err := os.Lstat(filepath.Join(stagedDir, ".env")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("staged directory leaked .env: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(stagedDir, "secrets")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("staged directory leaked secrets/: %v", err)
+	}
+
+	// Non-secret file must be staged and editable.
+	stagedMain := filepath.Join(stagedDir, "main.go")
+	gotStagedMain, err := os.ReadFile(stagedMain)
+	if err != nil {
+		t.Fatalf("read staged main.go: %v", err)
+	}
+	if string(gotStagedMain) != "package main\nfunc main() {}\n" {
+		t.Fatalf("staged main.go content = %q", string(gotStagedMain))
+	}
+
+	const updatedMain = "package main\nfunc main() { println(\"updated\") }\n"
+	if err := os.WriteFile(stagedMain, []byte(updatedMain), 0o600); err != nil {
+		t.Fatalf("write staged main.go: %v", err)
+	}
+
+	if err := wrapped.Close(); err != nil {
+		t.Fatalf("wrapped.Close(): %v", err)
+	}
+
+	// Staged directory must be removed on Close.
+	if _, err := os.Lstat(stagedDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("staged directory still exists after Close(): %v", err)
+	}
+
+	// Host main.go must reflect the edit while host secrets remain untouched.
+	gotHostMain, err := os.ReadFile(mainPath)
+	if err != nil {
+		t.Fatalf("read host main.go: %v", err)
+	}
+	if string(gotHostMain) != updatedMain {
+		t.Fatalf("host main.go = %q, want %q", string(gotHostMain), updatedMain)
+	}
+	gotEnv, err := os.ReadFile(envPath)
+	if err != nil {
+		t.Fatalf("read host .env: %v", err)
+	}
+	if string(gotEnv) != "API_SECRET=top-secret\n" {
+		t.Fatalf("host .env was altered: %q", string(gotEnv))
+	}
+	gotKey, err := os.ReadFile(keyPath)
+	if err != nil {
+		t.Fatalf("read host secrets/key.pem: %v", err)
+	}
+	if string(gotKey) != "-----BEGIN PRIVATE KEY-----\nSECRET\n" {
+		t.Fatalf("host secrets/key.pem was altered: %q", string(gotKey))
+	}
+}
+
+func TestWrapContainerCommand_ExcludesSecretSymlinksAndBlocksSecretOverwrite(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation requires elevated privileges on Windows")
+	}
+	oldRunner := containerExecRunner
+	t.Cleanup(func() { containerExecRunner = oldRunner })
+	containerExecRunner = func(_ context.Context, binary string, _ []string) (string, string, error) {
+		if binary == "docker" {
+			return "27.0.0", "", nil
+		}
+		return "", "not found", errors.New("not found")
+	}
+
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "app.txt"), []byte("hello\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, ".env"), []byte("SECRET=original\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(ws, "secrets"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "secrets", "key.pem"), []byte("ORIG-KEY\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Symlinks targeting secrets must be excluded from the staged copy;
+	// a benign relative symlink to app.txt is preserved.
+	if err := os.Symlink(".env", filepath.Join(ws, "link-env")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join("secrets", "key.pem"), filepath.Join(ws, "link-key")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("app.txt", filepath.Join(ws, "link-app")); err != nil {
+		t.Fatal(err)
+	}
+
+	wrapped, err := WrapContainerCommand(context.Background(), ContainerSpec{
+		WorktreeRoot:        ws,
+		Runtime:             RuntimeDocker,
+		Image:               "alpine:3.20",
+		Egress:              EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
+		AutoDiscoverSecrets: true,
+	}, []string{"true"})
+	if err != nil {
+		t.Fatalf("WrapContainerCommand: %v", err)
+	}
+
+	stagedDir, _ := findWorkspaceVolumeSource(t, wrapped.Argv, "/workspace")
+	if _, err := os.Lstat(filepath.Join(stagedDir, "link-env")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("symlink targeting .env was not excluded: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(stagedDir, "link-key")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("symlink targeting secrets/key.pem was not excluded: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(stagedDir, "link-app")); err != nil {
+		t.Fatalf("benign symlink link-app was unexpectedly excluded: %v", err)
+	}
+
+	// Simulate a container attempting to overwrite .env and create secrets/key.pem
+	// while also making a valid edit to app.txt.
+	if err := os.WriteFile(filepath.Join(stagedDir, ".env"), []byte("SECRET=clobbered\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(stagedDir, "secrets"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stagedDir, "secrets", "key.pem"), []byte("CLOBBERED\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stagedDir, "app.txt"), []byte("updated\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	closeErr := wrapped.Close()
+	if closeErr == nil {
+		t.Fatalf("expected Close() to report refusal when container writes to secret paths")
+	}
+	if _, err := os.Lstat(stagedDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("staged dir was not cleaned up after sync refusal: %v", err)
+	}
+
+	// Host secrets must remain completely unchanged.
+	if got, err := os.ReadFile(filepath.Join(ws, ".env")); err != nil || string(got) != "SECRET=original\n" {
+		t.Fatalf("host .env = (%q, %v), want original", string(got), err)
+	}
+	if got, err := os.ReadFile(filepath.Join(ws, "secrets", "key.pem")); err != nil || string(got) != "ORIG-KEY\n" {
+		t.Fatalf("host secrets/key.pem = (%q, %v), want ORIG-KEY", string(got), err)
+	}
+	// Non-secret edit still synced.
+	if got, err := os.ReadFile(filepath.Join(ws, "app.txt")); err != nil || string(got) != "updated\n" {
+		t.Fatalf("host app.txt = (%q, %v), want updated", string(got), err)
+	}
+}
+
+func TestWrapContainerCommand_SyncBackRejectsUnsafeSymlinksAndProtectsGit(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation requires elevated privileges on Windows")
+	}
+	oldRunner := containerExecRunner
+	t.Cleanup(func() { containerExecRunner = oldRunner })
+	containerExecRunner = func(_ context.Context, binary string, _ []string) (string, string, error) {
+		if binary == "docker" {
+			return "27.0.0", "", nil
+		}
+		return "", "not found", errors.New("not found")
+	}
+
+	ws := t.TempDir()
+	outsideFile := filepath.Join(t.TempDir(), "outside.txt")
+	if err := os.WriteFile(outsideFile, []byte("outside\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitHooks := filepath.Join(ws, ".git", "hooks")
+	if err := os.MkdirAll(gitHooks, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	preCommit := filepath.Join(gitHooks, "pre-commit")
+	if err := os.WriteFile(preCommit, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	wrapped, err := WrapContainerCommand(context.Background(), ContainerSpec{
+		WorktreeRoot:        ws,
+		GitDir:              filepath.Join(ws, ".git"),
+		GitCommonDir:        filepath.Join(ws, ".git"),
+		HooksPath:           gitHooks,
+		Runtime:             RuntimeDocker,
+		Image:               "alpine:3.20",
+		Egress:              EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
+		AutoDiscoverSecrets: true,
+	}, []string{"true"})
+	if err != nil {
+		t.Fatalf("WrapContainerCommand: %v", err)
+	}
+
+	stagedDir, _ := findWorkspaceVolumeSource(t, wrapped.Argv, "/workspace")
+	// .git must not be staged into the container workspace.
+	if _, err := os.Lstat(filepath.Join(stagedDir, ".git")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf(".git should not be staged: %v", err)
+	}
+
+	// Container creates escaping symlinks and tries to write into .git/hooks.
+	if err := os.Symlink(outsideFile, filepath.Join(stagedDir, "escape-abs")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../../outside.txt", filepath.Join(stagedDir, "escape-rel")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(".git/hooks/pre-commit", filepath.Join(stagedDir, "escape-git")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(stagedDir, ".git", "hooks"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stagedDir, ".git", "hooks", "pre-commit"), []byte("#!/bin/sh\necho pwned\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := wrapped.Close(); err == nil {
+		t.Fatalf("expected Close() to reject unsafe symlinks and .git writes during sync-back")
+	}
+
+	for _, name := range []string{"escape-abs", "escape-rel", "escape-git"} {
+		if _, err := os.Lstat(filepath.Join(ws, name)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("unsafe symlink %q was synced to WorktreeRoot: %v", name, err)
+		}
+	}
+	gotHook, err := os.ReadFile(preCommit)
+	if err != nil || string(gotHook) != "#!/bin/sh\nexit 0\n" {
+		t.Fatalf("host .git/hooks/pre-commit was modified: (%q, %v)", string(gotHook), err)
+	}
+}
+
+func TestWrapContainerCommand_StagingDiskBoundFailsClosed(t *testing.T) {
+	oldRunner := containerExecRunner
+	oldMaxBytes := maxStagedWorkspaceBytes
+	t.Cleanup(func() {
+		containerExecRunner = oldRunner
+		maxStagedWorkspaceBytes = oldMaxBytes
+	})
+	containerExecRunner = func(_ context.Context, binary string, _ []string) (string, string, error) {
+		if binary == "docker" {
+			return "27.0.0", "", nil
+		}
+		return "", "not found", errors.New("not found")
+	}
+	maxStagedWorkspaceBytes = 64
+
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "big.bin"), make([]byte, 128), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	wrapped, err := WrapContainerCommand(context.Background(), ContainerSpec{
+		WorktreeRoot:        ws,
+		Runtime:             RuntimeDocker,
+		Image:               "alpine:3.20",
+		Egress:              EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
+		AutoDiscoverSecrets: true,
+	}, []string{"true"})
+	if err == nil {
+		_ = wrapped.Close()
+		t.Fatalf("expected WrapContainerCommand to fail closed when staging disk bound is exceeded")
+	}
+	if !strings.Contains(err.Error(), "disk limit") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestWrapContainerCommand_ReadOnlySkipsSyncBack(t *testing.T) {
+	oldRunner := containerExecRunner
+	t.Cleanup(func() { containerExecRunner = oldRunner })
+	containerExecRunner = func(_ context.Context, binary string, _ []string) (string, string, error) {
+		if binary == "docker" {
+			return "27.0.0", "", nil
+		}
+		return "", "not found", errors.New("not found")
+	}
+
+	ws := t.TempDir()
+	hostFile := filepath.Join(ws, "readme.txt")
+	if err := os.WriteFile(hostFile, []byte("original\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	wrapped, err := WrapContainerCommand(context.Background(), ContainerSpec{
+		WorktreeRoot:        ws,
+		ReadOnly:            true,
+		Runtime:             RuntimeDocker,
+		Image:               "alpine:3.20",
+		Egress:              EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
+		AutoDiscoverSecrets: true,
+	}, []string{"true"})
+	if err != nil {
+		t.Fatalf("WrapContainerCommand: %v", err)
+	}
+
+	stagedDir, ro := findWorkspaceVolumeSource(t, wrapped.Argv, "/workspace")
+	if !ro {
+		t.Fatalf("expected ro workspace mount for ReadOnly spec")
+	}
+	if err := os.WriteFile(filepath.Join(stagedDir, "readme.txt"), []byte("modified\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := wrapped.Close(); err != nil {
+		t.Fatalf("wrapped.Close(): %v", err)
+	}
+	if got, err := os.ReadFile(hostFile); err != nil || string(got) != "original\n" {
+		t.Fatalf("ReadOnly container modified host file: (%q, %v)", string(got), err)
+	}
+}
+
 func TestBuildContainerRunArgs_ProtectsLinkedWorktreeGitPointer(t *testing.T) {
 	base := t.TempDir()
 	mainGit := filepath.Join(base, "main", ".git")
@@ -859,7 +1244,9 @@ func TestBuildContainerRunArgs_ProtectsLinkedWorktreeGitPointer(t *testing.T) {
 		t.Errorf("ReadOnly workspace mode should not add redundant overlay %q in %v", wantPointerRO, roArgs)
 	}
 
-	// WrapContainerCommand populates GitRepoRoot and GitPointerFile via ResolveGitBoundary.
+	// WrapContainerCommand stages a .git-free workspace copy instead of
+	// bind-mounting the linked worktree directly, so the host .git pointer
+	// file is excluded from the container mount and protected on Close().
 	oldRunner := containerExecRunner
 	t.Cleanup(func() { containerExecRunner = oldRunner })
 	containerExecRunner = func(_ context.Context, binary string, a []string) (string, string, error) {
@@ -880,14 +1267,25 @@ func TestBuildContainerRunArgs_ProtectsLinkedWorktreeGitPointer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("WrapContainerCommand(linked worktree): %v", err)
 	}
-	t.Cleanup(func() { _ = wrapped.Close() })
-	resolvedPointer := pointerPath
+	stagedDir, _ := findWorkspaceVolumeSource(t, wrapped.Argv, "/workspace")
+	resolvedWT := wt
 	if realWT, err := filepath.EvalSymlinks(wt); err == nil {
-		resolvedPointer = filepath.Join(realWT, ".git")
+		resolvedWT = realWT
 	}
-	wantWrappedPointerRO := resolvedPointer + ":/workspace/.git:ro"
-	if !slices.Contains(wrapped.Argv, wantWrappedPointerRO) {
-		t.Errorf("WrapContainerCommand missing read-only .git pointer overlay %q in %v", wantWrappedPointerRO, wrapped.Argv)
+	if stagedDir == wt || stagedDir == resolvedWT {
+		t.Fatalf("WrapContainerCommand mounted WorktreeRoot %q directly instead of staging", stagedDir)
+	}
+	if _, statErr := os.Lstat(filepath.Join(stagedDir, ".git")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Errorf("staged workspace must exclude linked worktree .git pointer file (lstat err=%v)", statErr)
+	}
+	if err := os.WriteFile(filepath.Join(stagedDir, ".git"), []byte("gitdir: /evil\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := wrapped.Close(); err == nil {
+		t.Errorf("expected Close() to refuse syncing .git pointer overwrite back to host worktree")
+	}
+	if got, err := os.ReadFile(pointerPath); err != nil || string(got) != "gitdir: ../main/.git/worktrees/wt\n" {
+		t.Errorf("host .git pointer file was modified: (%q, %v)", string(got), err)
 	}
 }
 
