@@ -28,17 +28,16 @@ type BootstrapCI struct {
 }
 
 // PairedHarnessDelta holds repeat-paired bootstrap 95% CIs for the difference
-// (reference - comparator) against the active Manvi reference harness
-// ("manvi", or "manvi-cli" when "manvi" is not present).
+// (reference - comparator) against the resolved reference harness.
 type PairedHarnessDelta struct {
 	Harness           string       `json:"harness"`
 	Reference         string       `json:"reference"`
 	NRepeats          int          `json:"n_repeats"`
 	PassRateDelta     BootstrapCI  `json:"pass_rate_delta"`
-	PromptTokensDelta *BootstrapCI `json:"prompt_tokens_delta,omitempty"`
-	OutputTokensDelta *BootstrapCI `json:"output_tokens_delta,omitempty"`
-	WallSDelta        *BootstrapCI `json:"wall_s_delta,omitempty"`
-	ToolErrorsDelta   *BootstrapCI `json:"tool_errors_delta,omitempty"`
+	PromptTokensDelta *BootstrapCI `json:"prompt_tokens_delta"`
+	OutputTokensDelta *BootstrapCI `json:"output_tokens_delta"`
+	WallSDelta        *BootstrapCI `json:"wall_s_delta"`
+	ToolErrorsDelta   *BootstrapCI `json:"tool_errors_delta"`
 	Verdict           string       `json:"verdict"`
 }
 
@@ -451,7 +450,7 @@ func ComputePairedDeltas(reference string, harnesses []HarnessSummaryStats, rows
 			totalUsable += w
 		}
 		passCI := ComputeBootstrapCI(deltas, weights, totalUsable, defaultBootstrapSamples, defaultBootstrapAlpha, defaultBootstrapSeed)
-		verdict := pairedDeltaVerdict(passCI)
+		verdict := pairedDeltaVerdict(reference, passCI)
 
 		out = append(out, PairedHarnessDelta{
 			Harness:           h.Harness,
@@ -468,12 +467,15 @@ func ComputePairedDeltas(reference string, harnesses []HarnessSummaryStats, rows
 	return out
 }
 
-func pairedDeltaVerdict(ci BootstrapCI) string {
+func pairedDeltaVerdict(reference string, ci BootstrapCI) string {
 	if ci.Degenerate != "" || ci.Lo == nil || ci.Hi == nil {
 		return "degenerate"
 	}
 	if *ci.Lo > 0 {
-		return "manvi_better"
+		if reference == "manvi" {
+			return "manvi_better"
+		}
+		return "reference_better"
 	}
 	if *ci.Hi < 0 {
 		return "comparator_better"

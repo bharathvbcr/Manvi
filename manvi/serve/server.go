@@ -209,10 +209,10 @@ func New(w io.Writer, opts Options) *Server {
 			return RegisterTypedRaw[HelloParams, HelloResult](r, OpHello, func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.hello(raw) })
 		},
 		func(r *Router) error {
-			return RegisterTypedRaw[FileCheckParams, policy.Decision](r, OpPolicyCheckFile, func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.checkFile(raw) }, WithResultName("PolicyDecision"))
+			return RegisterTyped[FileCheckParams, policy.Decision](r, OpPolicyCheckFile, func(_ context.Context, p FileCheckParams) (policy.Decision, *Error) { return s.checkFile(p) }, WithResultName("PolicyDecision"))
 		},
 		func(r *Router) error {
-			return RegisterTypedRaw[CommandCheckParams, policy.Decision](r, OpPolicyCheckCommand, func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.checkCommand(raw) }, WithResultName("PolicyDecision"))
+			return RegisterTyped[CommandCheckParams, policy.Decision](r, OpPolicyCheckCommand, func(_ context.Context, p CommandCheckParams) (policy.Decision, *Error) { return s.checkCommand(p) }, WithResultName("PolicyDecision"))
 		},
 		func(r *Router) error {
 			return RegisterTyped[GovernanceStatusParams, GovernanceSummary](r, OpGovernanceStatus, func(_ context.Context, p GovernanceStatusParams) (GovernanceSummary, *Error) {
@@ -220,19 +220,21 @@ func New(w io.Writer, opts Options) *Server {
 			}, WithAllowEmptyParams())
 		},
 		func(r *Router) error {
-			return RegisterTypedRaw[PolicyBundleVerifyAndApplyParams, PolicyBundleApplyResult](r, OpPolicyBundleVerifyAndApply, func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.verifyAndApplyBundle(raw) })
+			return RegisterTyped[PolicyBundleVerifyAndApplyParams, PolicyBundleApplyResult](r, OpPolicyBundleVerifyAndApply, func(_ context.Context, p PolicyBundleVerifyAndApplyParams) (PolicyBundleApplyResult, *Error) {
+				return s.verifyAndApplyBundle(p)
+			})
 		},
 		func(r *Router) error {
-			return RegisterTypedRaw[ProbeParams, ProbeResult](r, OpCapabilityProbe, s.probe)
+			return RegisterTyped[ProbeParams, ProbeResult](r, OpCapabilityProbe, s.probe)
 		},
 		func(r *Router) error {
-			return RegisterTypedRaw[ScanParams, ScanResult](r, OpLocalScan, s.localScan)
+			return RegisterTyped[ScanParams, ScanResult](r, OpLocalScan, s.localScan, WithAllowEmptyParams())
 		},
 		func(r *Router) error {
-			return RegisterTypedRaw[PrepareParams, PrepareResult](r, OpChatPrepare, func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.prepare(raw) })
+			return RegisterTyped[PrepareParams, PrepareResult](r, OpChatPrepare, func(_ context.Context, p PrepareParams) (PrepareResult, *Error) { return s.prepare(p) })
 		},
 		func(r *Router) error {
-			return RegisterTypedRaw[SettleParams, SettleResult](r, OpChatSettle, func(_ context.Context, raw json.RawMessage) (any, *Error) { return s.settle(raw) })
+			return RegisterTyped[SettleParams, SettleResult](r, OpChatSettle, func(_ context.Context, p SettleParams) (SettleResult, *Error) { return s.settle(p) })
 		},
 		func(r *Router) error {
 			return RegisterTyped[ForgetParams, ForgetResult](r, OpChatForget, func(_ context.Context, p ForgetParams) (ForgetResult, *Error) {
@@ -626,7 +628,13 @@ func (s *Server) serveCancel(p ServeCancelParams) (ServeCancelResult, *Error) {
 }
 
 func (s *Server) handle(ctx context.Context, req Request) (any, *Error) {
-	return s.router.dispatch(ctx, req)
+	res, opErr := s.router.dispatch(ctx, req)
+	if req.Op == OpHello && opErr != nil {
+		s.mu.Lock()
+		s.protocolMismatch = true
+		s.mu.Unlock()
+	}
+	return res, opErr
 }
 
 func (s *Server) hello(raw json.RawMessage) (res any, opErr *Error) {
@@ -711,6 +719,8 @@ func (s *Server) hello(raw json.RawMessage) (res any, opErr *Error) {
 		AllowNeighbors:               &allowNeighbors,
 		AllowSameDir:                 &allowSameDir,
 		CommandAllowlistDefault:      s.posture.commandAllowlistDefault(),
+		ContractPackageVersion:       ContractPackageVersion,
+		ContractManifestDigest:       ContractManifestDigest,
 		BudgetRPC:                    s.hostRPC != nil,
 		BudgetAuthorityEnforced:      budgetEnforced,
 		Governance:                   &governance,
@@ -722,6 +732,7 @@ func (s *Server) hello(raw json.RawMessage) (res any, opErr *Error) {
 		WithheldProviderEnv:          capability.WithheldProviderEnv,
 		AssistCallerClasses:          assistCallerClasses,
 		StrictOps:                    s.router.strictOps(),
+		ContractDigest:               ContractDigest(),
 	}, nil
 }
 

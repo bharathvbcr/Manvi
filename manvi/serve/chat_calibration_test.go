@@ -1,8 +1,6 @@
 package serve
 
 import (
-	"encoding/json"
-	"fmt"
 	"math"
 	"strings"
 	"testing"
@@ -20,22 +18,19 @@ func TestChatPrepareCalibrationConvergesToTheTrueRatio(t *testing.T) {
 	wire := []WireMessage{{Role: "user", Text: strings.Repeat("alpha beta gamma ", 400)}}
 	raw := agent.CountRequestTokens("sys prompt", nil, toNeutralMessages(wire, nil))
 	observed := raw / 2
-	msgs, err := json.Marshal(wire)
-	if err != nil {
-		t.Fatal(err)
-	}
 
 	srv := New(&strings.Builder{}, hostOpts())
 	ratios := make([]float64, 0, 12)
 	for i := 0; i < 12; i++ {
-		res, perr := srv.prepare(json.RawMessage(fmt.Sprintf(
-			`{"session_id":"cal","system":"sys prompt","context_window":1000000,"observed_prompt_tokens":%d,"messages":%s}`, observed, msgs)))
+		prepared, perr := srv.prepare(PrepareParams{
+			SessionID:            "cal",
+			System:               "sys prompt",
+			ContextWindow:        1000000,
+			ObservedPromptTokens: observed,
+			Messages:             wire,
+		})
 		if perr != nil {
 			t.Fatal(perr)
-		}
-		prepared, ok := res.(PrepareResult)
-		if !ok {
-			t.Fatalf("prepare returned %T, want a PrepareResult", res)
 		}
 		ratios = append(ratios, prepared.CalibrationRatio)
 	}

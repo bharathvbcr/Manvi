@@ -1,0 +1,11 @@
+{
+  "kind": "migration",
+  "consumers": [
+    "serve",
+    "waylode"
+  ],
+  "summary": "The serve contract gains an optional `HelloResult.contract_digest` string (`required: false`) carrying the lowercase hex SHA-256 of `contracts/serve.ops.schema.json` embedded at build time. Additive only; protocol stays 1.",
+  "migration_steps": [
+    "Hosts that vendor contracts/serve.ops.schema.json (Waylode): re-vendor it, embed its SHA-256 at build time, fail closed when a sidecar advertises a mismatched `HelloResult.contract_digest`, and warn gracefully when an older manvi omits `contract_digest`."
+  ]
+}

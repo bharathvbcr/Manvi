@@ -18,14 +18,16 @@ None of the workflows below has been run on GitHub yet. They are validated with 
 | `anthropic-account-<tag>-linux-amd64`, `-linux-arm64` | Multi-account launcher (pure Go, `CGO_ENABLED=0`, static). |
 | `anthropic-account-<tag>-windows-amd64.exe` | Multi-account launcher (pure Go, `CGO_ENABLED=0`). `--credential-fd` returns `"not supported on this platform"`. Not Authenticode-signed. |
 | `<binary>.sbom.cdx.json` | One CycloneDX 1.5 SBOM per binary (`manvi`, `manvi-desktop`, and `anthropic-account`). |
-| `SHA256SUMS` | SHA-256 of every binary and every SBOM, for `shasum -c`. |
+| `manvi-contracts-<version>.tgz` | Versioned `@bharathvbcr/manvi-contracts` tarball (`serve.ops.schema.json`, `CHECKSUMS`, `index.mjs`), where `<version>` is `<tag>` without the leading `v`. |
+| `serve.ops.schema.json` | JSON Schema for the `manvi serve` JSON-RPC host-plane contract. |
+| `SHA256SUMS` | SHA-256 of every binary, every SBOM, and the contract assets (`manvi-contracts-<version>.tgz`, `serve.ops.schema.json`), for `shasum -c`. |
 | `PROVENANCE.json` | Commit, run, verify run, Waylode and Vani compatibility runs, module pins, toolchain (Go, Rust, Node), digests. A record, not a signature. |
 
 ### Downstream consumer gate (Waylode & Vani)
 
 Between `build` and `publish`, `release.yml` runs a `consumer-gate` job (`scripts/release-consumer-gate.sh`) that computes the SHA-256 of the candidate `linux-amd64` binary and dispatches `.github/workflows/manvi-compat.yml` in both Waylode (`bharathvbcr/GitPulse`) and Vani (`bharathvbcr/Vani`). Each downstream workflow verifies the candidate binary's SHA-256 before executing it, runs its live compatibility and integration tests against that binary, and reports pass or fail. `consumer-gate` polls with a bounded 30-minute timeout and fails closed on any non-success, timeout, or API error, blocking `publish` until both consumers pass. The passing run URLs are recorded as `waylode_run` and `vani_run` in `PROVENANCE.json`.
 
-This cross-repository dispatch requires a repository secret `MANVI_CONSUMER_DISPATCH_TOKEN` (a scoped GitHub App token or fine-grained PAT with `actions: write` on `bharathvbcr/GitPulse` and `bharathvbcr/Vani`). The nightly `verify.yml` (`consumer-compat` job) uses the same secret to detect drift against `main` before release day.
+This cross-repository dispatch requires a repository secret `CONSUMER_DISPATCH_TOKEN` (a scoped GitHub App token or fine-grained PAT with `actions: write` and `contents: write` on the registered consumer repositories, including `bharathvbcr/GitPulse` and `bharathvbcr/Vani`). The nightly `verify.yml` (`consumer-compat` job) uses the same secret to detect drift against `main` before release day.
 
 ### Windows
 
@@ -66,7 +68,7 @@ MANVI maintains protected `release/vX.Y` branches for the current minor line (`N
 
 Cross-repository notifications (`scripts/release-notify-consumers.sh`) use:
 
-- Secret `CONSUMER_DISPATCH_TOKEN`: a GitHub App token or fine-grained PAT with `contents: write` on the registered consumer repositories (`GITHUB_TOKEN` is repository-scoped and cannot dispatch to other repos).
+- Secret `CONSUMER_DISPATCH_TOKEN`: a GitHub App token or fine-grained PAT with `actions: write` (for `manvi-compat.yml` workflow dispatch and polling) and `contents: write` (for `repository_dispatch` notifications) on the registered consumer repositories (`GITHUB_TOKEN` is repository-scoped and cannot dispatch to other repos).
 - Variable `MANVI_CONSUMER_REPOS`: comma-separated `owner/repo` list (defaults to `bharathvbcr/GitPulse,bharathvbcr/Jarvis,bharathvbcr/Vani`).
 
 ## Rolling back a release

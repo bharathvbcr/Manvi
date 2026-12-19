@@ -458,18 +458,14 @@ type PrepareResult struct {
 // provider would add a field to PrepareParams, and that is a change to the
 // published serve contract (contracts/serve.ops.schema.json, vendored into
 // Waylode) that the owner has to take on its own terms.
-func (s *Server) prepare(raw json.RawMessage) (any, *Error) {
-	var p PrepareParams
-	if e := decodeParams(raw, OpChatPrepare, &p); e != nil {
-		return nil, e
-	}
+func (s *Server) prepare(p PrepareParams) (PrepareResult, *Error) {
 	if strings.TrimSpace(p.SessionID) == "" {
-		return nil, badRequest(
+		return PrepareResult{}, badRequest(
 			"chat.prepare requires a session_id; without one the compaction ledger " +
 				"resets every step and re-shortens results it already shortened")
 	}
 	if p.ContextWindow <= 0 {
-		return nil, badRequest("chat.prepare requires a positive context_window")
+		return PrepareResult{}, badRequest("chat.prepare requires a positive context_window")
 	}
 	for _, bound := range []struct {
 		field string
@@ -481,12 +477,12 @@ func (s *Server) prepare(raw json.RawMessage) (any, *Error) {
 		{"observed_prompt_tokens", p.ObservedPromptTokens},
 	} {
 		if err := checkTokenCount(bound.field, bound.value); err != nil {
-			return nil, err
+			return PrepareResult{}, err
 		}
 	}
 
 	if len(p.HarnessDigest) > maxHarnessDigestLen {
-		return nil, badRequest("chat.prepare harness_digest is %d bytes, over the limit of %d", len(p.HarnessDigest), maxHarnessDigestLen)
+		return PrepareResult{}, badRequest("chat.prepare harness_digest is %d bytes, over the limit of %d", len(p.HarnessDigest), maxHarnessDigestLen)
 	}
 
 	session := s.chat.get(p.SessionID)
@@ -657,12 +653,7 @@ type SettleResult struct {
 }
 
 // settle answers OpChatSettle.
-func (s *Server) settle(raw json.RawMessage) (any, *Error) {
-	var p SettleParams
-	if e := decodeParams(raw, OpChatSettle, &p); e != nil {
-		return nil, e
-	}
-
+func (s *Server) settle(p SettleParams) (SettleResult, *Error) {
 	// The server's word, cross-checked against its own numbers where the host
 	// supplied them. Same rule as the streaming path's hitOutputCap.
 	stop := llm.StopEndTurn
