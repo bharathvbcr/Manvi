@@ -607,7 +607,7 @@ func PrepareWorkspaceSpec(ctx context.Context, spec WorkspaceSpec, m policy.Matc
 	}
 
 	if spec.AutoDiscoverSecrets && len(spec.RepoSecretFiles) == 0 && len(spec.RepoSecretDirs) == 0 {
-		files, dirs, sErr := FindSecretPathsWithOptions(ctx, spec.WorktreeRoot, m, spec.SecretWalk)
+		files, dirs, sErr := FindSecretPathsWithOptions(ctx, gitRepoRootOf(spec), m, spec.SecretWalk)
 		if sErr != nil {
 			return WorkspaceSpec{}, sErr
 		}
