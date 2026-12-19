@@ -392,6 +392,12 @@ func TestAdvW21LegitimateGitOperationsStayAllowed(t *testing.T) {
 				if res.Blocked || strings.Contains(res.Text, "MANUAL INTERVENTION") || strings.Contains(res.Text, "ref snapshot") || strings.HasPrefix(res.Rule, "ref.") {
 					t.Errorf("%q was blocked: %+v", cmd, res)
 				}
+				// A command that hung until the exec timeout was not shown to be allowed:
+				// it never finished. On Windows its orphaned child then held the
+				// repository open, and only the TempDir cleanup failed, naming no command.
+				if strings.Contains(res.Text, "command timed out") {
+					t.Errorf("%q hung until the exec timeout: %+v", cmd, res)
+				}
 			}
 			for _, cmd := range []string{
 				"git merge feat || true",
