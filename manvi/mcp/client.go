@@ -417,16 +417,24 @@ func newClientWithContext(ctx context.Context, cfg ServerConfig) (*Client, error
 		ctx = context.Background()
 	}
 
+	parentPosture := currentSandboxPosture()
+
 	if cfg.Sandbox == nil {
-		// Containment is opt-in. With no sandbox block the server launches
-		// exactly as it did before sandboxing existed: no outer-container probe,
-		// no monotonic check, no wrapper, and the environment buildEnv builds.
+		// Enforce monotonic containment even when no sandbox block is declared:
+		// a contained or container parent can never spawn a native child.
+		if !sandbox.CanSpawnChild(parentPosture, sandbox.PostureNative) {
+			return nil, fmt.Errorf("mcp: monotonic containment refusal for %s: parent posture %q cannot spawn child with posture %q",
+				cfg.Name, parentPosture, sandbox.PostureNative)
+		}
+		// Containment is opt-in on a native host. With no sandbox block the
+		// server launches unwrapped without an outer-container probe, while
+		// still sanitizing socket-forwarding / daemon-control env vars.
 		cmd := exec.Command(cfg.Command, cfg.Args...)
 		if cfg.Cwd != "" {
 			cmd.Dir = cfg.Cwd
 		}
-		// The child's environment is constructed, never inherited. See buildEnv.
-		cmd.Env = buildEnv(cfg, cmd.Dir)
+		// The child's environment is constructed, never inherited, and sanitized.
+		cmd.Env = sandbox.SanitizedSandboxEnv(buildEnv(cfg, cmd.Dir))
 		return startClient(cfg, cmd, nil, nil)
 	}
 
@@ -438,7 +446,6 @@ func newClientWithContext(ctx context.Context, cfg ServerConfig) (*Client, error
 
 	// Enforce monotonic containment: a contained or container parent can never
 	// spawn a less-isolated MCP server.
-	parentPosture := currentSandboxPosture()
 	if !sandbox.CanSpawnChild(parentPosture, effPolicy.Posture) {
 		return nil, fmt.Errorf("mcp: monotonic containment refusal for %s: parent posture %q cannot spawn child with posture %q",
 			cfg.Name, parentPosture, effPolicy.Posture)
@@ -489,6 +496,8 @@ func newClientWithContext(ctx context.Context, cfg ServerConfig) (*Client, error
 			wsSpec := sandbox.WorkspaceSpec{
 				WorktreeRoot:        worktreeRoot,
 				WritableRoots:       effPolicy.WritableRoots,
+				DenyRead:            effPolicy.DenyRead,
+				DenyWrite:           effPolicy.DenyWrite,
 				AutoDiscoverSecrets: true,
 				EgressMode:          egressPolicy.Mode,
 				EgressPolicy:        &egressPolicy,
@@ -508,6 +517,8 @@ func newClientWithContext(ctx context.Context, cfg ServerConfig) (*Client, error
 			cSpec := sandbox.ContainerSpec{
 				WorktreeRoot:           worktreeRoot,
 				WritableRoots:          effPolicy.WritableRoots,
+				DenyRead:               effPolicy.DenyRead,
+				DenyWrite:              effPolicy.DenyWrite,
 				Runtime:                effPolicy.Runtime,
 				Image:                  cfg.Sandbox.Image,
 				Limits:                 effPolicy.Limits,
