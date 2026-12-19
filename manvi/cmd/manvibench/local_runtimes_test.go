@@ -587,9 +587,7 @@ else
 fi
 echo '{"type":"turn.end","steps":1,"tool_calls":0,"input_tokens":10,"output_tokens":5,"model":"qwen2.5-coder:7b"}'
 `
-	if err := os.WriteFile(fakeManvi, []byte(script), 0o755); err != nil {
-		t.Fatalf("write fake manvi: %v", err)
-	}
+	fakeManvi = writeShFake(t, fakeManvi, script)
 
 	var outBuf, notesBuf bytes.Buffer
 	res, err := Run(context.Background(), RunnerConfig{

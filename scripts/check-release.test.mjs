@@ -14,9 +14,11 @@ import {
   contractMirrorProblems,
   binaryName,
   expectedBinaries,
+  expectedContractAssets,
   expectedSboms,
   goModPinProblems,
   inTreeModuleProblems,
+  localChecksumsProblems,
   notesProblems,
   main,
   parsePins,
@@ -155,6 +157,9 @@ function writeCompleteSet(dir, tag, opts) {
     writeAsset(dir, name);
     writeSbomFor(dir, name, sboms[i]);
   });
+  for (const name of expectedContractAssets(tag)) {
+    writeAsset(dir, name);
+  }
 }
 
 describe("assets", () => {
@@ -172,6 +177,9 @@ describe("assets", () => {
     assert.equal(expectedSboms("v0.0.5")[0], "manvi-v0.0.5-darwin-amd64.sbom.cdx.json");
     assert.ok(expectedSboms("v0.0.5").includes("manvi-desktop-v0.0.5-darwin-amd64.sbom.cdx.json"));
     assert.ok(expectedSboms("v0.0.5").includes("anthropic-account-v0.0.5-darwin-amd64.sbom.cdx.json"));
+    assert.deepEqual(expectedContractAssets("v0.0.5"), ["manvi-contracts-0.0.5.tgz", "serve.ops.schema.json"]);
+    assert.deepEqual(expectedContractAssets("manvi/v0.0.5"), ["manvi-contracts-0.0.5.tgz", "serve.ops.schema.json"]);
+    assert.throws(() => expectedContractAssets("0.0.5"), /must be v<major>/);
   });
 
   it("rejects a missing binary, an empty file, a zip, and an extra name", () => {
@@ -181,6 +189,7 @@ describe("assets", () => {
     assert.deepEqual(assetProblems(dir, "v0.0.5"), [
       ...names.map((name) => `missing binary: ${name}`),
       ...expectedSboms("v0.0.5").map((name) => `missing sbom: ${name}`),
+      ...expectedContractAssets("v0.0.5").map((name) => `missing contract asset: ${name}`),
     ]);
 
     for (const name of names) writeAsset(dir, name, "binary");
@@ -193,6 +202,23 @@ describe("assets", () => {
     assert.ok(problems.some((line) => line.includes("empty")));
     assert.ok(problems.some((line) => line.includes("unexpected release file: manvi-v0.0.5-windows-arm64")));
     assert.ok(problems.some((line) => line.includes("unexpected release file: anthropic-account-v0.0.5-windows-arm64")));
+    assert.ok(problems.includes("missing contract asset: manvi-contracts-0.0.5.tgz"));
+    assert.ok(problems.includes("missing contract asset: serve.ops.schema.json"));
+  });
+
+  it("rejects missing, empty, and wrong-version contract assets", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "manvi-rel-contracts-"));
+    tempDirs.push(dir);
+    writeCompleteSet(dir, "v0.0.5");
+    assert.deepEqual(assetProblems(dir, "v0.0.5"), []);
+
+    rmSync(path.join(dir, "manvi-contracts-0.0.5.tgz"));
+    writeFileSync(path.join(dir, "serve.ops.schema.json"), Buffer.alloc(0));
+    writeAsset(dir, "manvi-contracts-0.0.4.tgz", "stale tarball");
+    const problems = assetProblems(dir, "v0.0.5");
+    assert.ok(problems.includes("missing contract asset: manvi-contracts-0.0.5.tgz"), problems.join("\n"));
+    assert.ok(problems.includes("empty contract asset: serve.ops.schema.json"), problems.join("\n"));
+    assert.ok(problems.includes("unexpected release file: manvi-contracts-0.0.4.tgz"), problems.join("\n"));
   });
 
   it("rejects an SBOM that is not CycloneDX, is not JSON, or names another binary's digest", () => {
@@ -210,17 +236,19 @@ describe("assets", () => {
     assert.ok(problems.some((line) => line.includes("does not carry the SHA-256")));
   });
 
-  it("writes shasum-compatible checksums over binaries and SBOMs", () => {
+  it("writes shasum-compatible checksums over binaries, SBOMs, and contract assets", () => {
     const dir = mkdtempSync(path.join(tmpdir(), "manvi-rel-ok-"));
     tempDirs.push(dir);
     writeCompleteSet(dir, "v0.0.5");
     assert.deepEqual(assetProblems(dir, "v0.0.5"), []);
     const body = writeChecksums(dir, "v0.0.5");
     assert.match(body, /^[0-9a-f]{64} {2}manvi-v0\.0\.5-darwin-amd64\n/);
-    assert.equal(body.trim().split("\n").length, 30);
+    assert.equal(body.trim().split("\n").length, 32);
     assert.match(body, / {2}manvi-v0\.0\.5-windows-amd64\.exe\.sbom\.cdx\.json\n/);
     assert.match(body, / {2}manvi-desktop-v0\.0\.5-windows-amd64\.exe\.sbom\.cdx\.json\n/);
     assert.match(body, / {2}anthropic-account-v0\.0\.5-windows-amd64\.exe\.sbom\.cdx\.json\n/);
+    assert.match(body, /^[0-9a-f]{64} {2}manvi-contracts-0\.0\.5\.tgz$/m);
+    assert.match(body, /^[0-9a-f]{64} {2}serve\.ops\.schema\.json$/m);
   });
 
   it("with unsigned set, accepts the -UNSIGNED darwin names and refuses the signed ones", () => {
@@ -793,6 +821,17 @@ describe("contract mirror", () => {
 
     const malformed = contractMirrorProblems(manvi(CONTRACTS, { checksums: "not a checksum line\n" }), upstream());
     assert.ok(malformed.some((p) => p.startsWith("contracts/CHECKSUMS line 1 is not")), malformed.join("\n"));
+  });
+
+  it("verifies local contracts/CHECKSUMS completeness on the real repository and fails on unlisted files", () => {
+    assert.deepEqual(localChecksumsProblems(REPO_ROOT), []);
+
+    const withUnlisted = manvi({ ...CONTRACTS, "untracked.schema.json": "{}\n" }, { recorded: CONTRACTS });
+    const problems = localChecksumsProblems(withUnlisted);
+    assert.ok(
+      problems.some((p) => p.startsWith("contracts/CHECKSUMS: untracked.schema.json: not recorded")),
+      problems.join("\n"),
+    );
   });
 });
 

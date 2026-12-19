@@ -68,7 +68,7 @@ func w17AnyPre(sigs []string) []string {
 func TestAdvW17GrowthFromNothingStripsPreFrameReasoningAtEveryTrimPlacement(t *testing.T) {
 	for pre := 1; pre <= 4; pre++ {
 		for post := 1; post <= 6; post++ {
-			store := tightStore(t.TempDir())
+			store := tightStore(t, t.TempDir())
 			id := newID(t)
 			l := w17PreFramed(t, pre, post)
 			if _, err := store.Save(id, l); err != nil {
@@ -84,7 +84,7 @@ func TestAdvW17GrowthFromNothingStripsPreFrameReasoningAtEveryTrimPlacement(t *t
 			if err := json.Unmarshal(raw, &head); err != nil || head.Version != FormatVersion || FormatVersion != 1 {
 				t.Fatalf("pre=%d post=%d: file version %d (FormatVersion %d), want 1", pre, post, head.Version, FormatVersion)
 			}
-			restored, _, err := NewStore(store.Dir()).Load(id)
+			restored, _, err := newTestStore(t, store.Dir()).Load(id)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -101,13 +101,13 @@ func TestAdvW17GrowthFromNothingStripsPreFrameReasoningAtEveryTrimPlacement(t *t
 // removal (leadingRunOnly).
 func TestAdvW17PreFrameThenFramedThenTrimmedThenResumedNeverReplaysPreFrame(t *testing.T) {
 	dir, id := t.TempDir(), newID(t)
-	store := tightStore(dir)
+	store := tightStore(t, dir)
 	l := w17PreFramed(t, 3, 2)
 	if _, err := store.Save(id, l); err != nil {
 		t.Fatal(err)
 	}
 	for cycle := 0; cycle < 4; cycle++ {
-		next := tightStore(dir)
+		next := tightStore(t, dir)
 		loaded, _, err := next.Load(id)
 		if err != nil {
 			t.Fatal(err)
@@ -139,7 +139,7 @@ func TestAdvW17GrowthFromNothingIsABoundaryInTheLiveLog(t *testing.T) {
 // saveReportFor drives n labelled turns into a log and saves it.
 func w17Cycle(t *testing.T, dir, id string, log *Log, labels ...string) SaveReport {
 	t.Helper()
-	store := tightStore(dir)
+	store := tightStore(t, dir)
 	if log == nil {
 		var err error
 		if log, _, err = store.Load(id); err != nil {
@@ -168,14 +168,14 @@ func TestAdvW17TrimmedTurnsCumulativeAcrossSaveLoadSaveAndAnInterruptedSave(t *t
 			if first.TrimmedTurns == 0 {
 				t.Fatal("fixture did not trim")
 			}
-			s0 := tightStore(dir)
+			s0 := tightStore(t, dir)
 			if _, _, err := s0.Load(id); err != nil {
 				t.Fatal(err)
 			}
 			base := headerTrimmed(t, s0, id)
 
 			// An interrupted save: the write panics at step, so no new generation is published.
-			store := tightStore(dir)
+			store := tightStore(t, dir)
 			log, _, err := store.Load(id)
 			if err != nil {
 				t.Fatal(err)
@@ -207,7 +207,7 @@ func TestAdvW17TrimmedTurnsCumulativeAcrossSaveLoadSaveAndAnInterruptedSave(t *t
 			cleanDir := t.TempDir()
 			w17Cycle(t, cleanDir, id, NewLog(), "a", "b", "c", "d", "e", "f", "g", "h")
 			clean := w17Cycle(t, cleanDir, id, nil, "i", "j", "k")
-			want := headerTrimmed(t, tightStore(cleanDir), id)
+			want := headerTrimmed(t, tightStore(t, cleanDir), id)
 			if got != want || retry.TrimmedTurns != clean.TrimmedTurns {
 				t.Fatalf("interrupted-then-retried wrote %d (reported %d), uninterrupted wrote %d (reported %d)",
 					got, retry.TrimmedTurns, want, clean.TrimmedTurns)
@@ -224,7 +224,7 @@ func TestAdvW17TrimmedTurnsCumulativeAcrossSaveLoadSaveAndAnInterruptedSave(t *t
 func TestAdvW17TwoProcessesSharingASessionFileNeverDoubleCount(t *testing.T) {
 	dir, id := t.TempDir(), newID(t)
 	w17Cycle(t, dir, id, NewLog(), "a", "b", "c", "d", "e", "f", "g", "h")
-	a, b := tightStore(dir), tightStore(dir)
+	a, b := tightStore(t, dir), tightStore(t, dir)
 	la, _, err := a.Load(id)
 	if err != nil {
 		t.Fatal(err)
@@ -274,7 +274,7 @@ func TestAdvW17CraftedTrimmedTurnsNeverLoosensTheStrip(t *testing.T) {
 		for _, craft := range []json.Number{"0", "-1", "-9223372036854775808", "9223372036854775807", "1"} {
 			t.Run(fmt.Sprintf("framed=%v/count=%s", framed, craft), func(t *testing.T) {
 				dir, id := t.TempDir(), newID(t)
-				store := tightStore(dir)
+				store := tightStore(t, dir)
 				l := NewLog()
 				if framed {
 					frameOpened(t, l)
@@ -286,14 +286,14 @@ func TestAdvW17CraftedTrimmedTurnsNeverLoosensTheStrip(t *testing.T) {
 				if err != nil || r.TrimmedTurns == 0 {
 					t.Fatalf("save: %v, trimmed %d", err, r.TrimmedTurns)
 				}
-				honest, _, err := tightStore(dir).Load(id)
+				honest, _, err := tightStore(t, dir).Load(id)
 				if err != nil {
 					t.Fatal(err)
 				}
 				wantKept, _, _ := strippedFor(t, honest)
 
 				w17Rewrite(t, store, id, craft)
-				loaded, _, err := tightStore(dir).Load(id)
+				loaded, _, err := tightStore(t, dir).Load(id)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -302,7 +302,7 @@ func TestAdvW17CraftedTrimmedTurnsNeverLoosensTheStrip(t *testing.T) {
 					t.Fatalf("header count %s changed what is replayed: honest %v, crafted %v", craft, wantKept, gotKept)
 				}
 				// And resuming on a crafted count never replays older blocks either.
-				cs := tightStore(dir)
+				cs := tightStore(t, dir)
 				resumed, _, err := cs.Load(id)
 				if err != nil {
 					t.Fatal(err)
@@ -325,7 +325,7 @@ func TestAdvW17CraftedTrimmedTurnsNeverLoosensTheStrip(t *testing.T) {
 // with a negative trimmed_turns that the next Load reports as such.
 func TestAdvW17BreakCumulativeCountSaturatesInsteadOfWrapping(t *testing.T) {
 	dir, id := t.TempDir(), newID(t)
-	store := tightStore(dir)
+	store := tightStore(t, dir)
 	l := NewLog()
 	for _, label := range []string{"one", "two", "three", "four", "five", "six"} {
 		trimTurn(t, l, label)
@@ -334,7 +334,7 @@ func TestAdvW17BreakCumulativeCountSaturatesInsteadOfWrapping(t *testing.T) {
 		t.Fatal(err)
 	}
 	w17Rewrite(t, store, id, json.Number(fmt.Sprint(math.MaxInt)))
-	cs := tightStore(dir)
+	cs := tightStore(t, dir)
 	resumed, _, err := cs.Load(id)
 	if err != nil {
 		t.Fatal(err)
@@ -358,11 +358,11 @@ func TestAdvW17BreakCumulativeCountSaturatesInsteadOfWrapping(t *testing.T) {
 func TestAdvW17BreakReportCountsOnlyNewDropsWhereNoFileExistsYet(t *testing.T) {
 	dir, id := t.TempDir(), newID(t)
 	w17Cycle(t, dir, id, NewLog(), "a", "b", "c", "d", "e", "f", "g", "h")
-	loaded, lr, err := tightStore(dir).Load(id)
+	loaded, lr, err := tightStore(t, dir).Load(id)
 	if err != nil || lr.TrimmedTurns == 0 {
 		t.Fatalf("load: %v, trimmed %d", err, lr.TrimmedTurns)
 	}
-	r, err := tightStore(t.TempDir()).Save(id, loaded)
+	r, err := tightStore(t, t.TempDir()).Save(id, loaded)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1,0 +1,107 @@
+name: Sync Go Patch Pin
+
+# Fail closed: top-level permissions are read-only. Only the sync job requests
+# write access to open a reviewable pull request (never pushes to main).
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+    inputs:
+      go_version:
+        description: "Target Go patch version (e.g. 1.27.6)"
+        required: true
+        type: string
+  repository_dispatch:
+    types:
+      - devcouncil-go-pin-bump
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  sync-go-pin:
+    name: Sync Go patch pin
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+
+      - name: Apply Go patch pin update
+        id: sync
+        shell: bash
+        env:
+          INPUT_GO_VERSION: ${{ inputs.go_version || github.event.client_payload.go_version }}
+          INPUT_DEVCOUNCIL_COMMIT: ${{ github.event.client_payload.commit }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$INPUT_GO_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            printf 'ERROR: invalid Go patch version: %s\n' "$INPUT_GO_VERSION" >&2
+            exit 1
+          fi
+          summary="$(node scripts/sync-go-pin.mjs --go-version "$INPUT_GO_VERSION")"
+          printf '%s\n' "$summary"
+          {
+            echo "go_version=${INPUT_GO_VERSION}"
+            echo "devcouncil_commit=${INPUT_DEVCOUNCIL_COMMIT}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: manvi/go.mod
+          cache: false
+
+      - name: Verify Go pin-sync tests
+        run: node --test scripts/sync-go-pin.test.mjs
+
+      - name: Run Manvi Go contract and serve tests
+        env:
+          CGO_ENABLED: "0"
+          GOTOOLCHAIN: local
+        run: go -C manvi test ./serve/... ./internal/contract/...
+
+      - name: Open or update Go pin-sync pull request
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GO_VERSION: ${{ steps.sync.outputs.go_version }}
+          DEVCOUNCIL_COMMIT: ${{ steps.sync.outputs.devcouncil_commit }}
+        run: |
+          set -euo pipefail
+          branch="chore/sync-go-${GO_VERSION}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$branch"
+          git add manvi/go.mod
+          if git diff --cached --quiet; then
+            echo "Go pin already matches ${GO_VERSION}; nothing to open."
+            exit 0
+          fi
+          git commit -s -m "chore(toolchain): sync Go patch pin to ${GO_VERSION}"
+          auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          git -c "http.https://github.com/.extraheader=${auth_header}" push --force-with-lease origin "HEAD:refs/heads/${branch}"
+          body=$(cat <<EOF
+          Automated Go patch pin sync to **go ${GO_VERSION}**${DEVCOUNCIL_COMMIT:+ (from DevCouncil \`${DEVCOUNCIL_COMMIT}\`)}.
+
+          - Updated \`manvi/go.mod\` to \`go ${GO_VERSION}\`
+          - Verified \`node --test scripts/sync-go-pin.test.mjs\` and \`go -C manvi test ./serve/... ./internal/contract/...\` under \`GOTOOLCHAIN=local\`
+          EOF
+          )
+          if gh pr view "$branch" >/dev/null 2>&1; then
+            gh pr edit "$branch" --title "chore(toolchain): sync Go patch pin to ${GO_VERSION}" --body "$body"
+          else
+            gh pr create --base main --head "$branch" --title "chore(toolchain): sync Go patch pin to ${GO_VERSION}" --body "$body"
+          fi

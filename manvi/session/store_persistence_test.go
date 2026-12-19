@@ -30,7 +30,7 @@ func streamedTurn(t *testing.T, l *Log, prompt string, chunks int) {
 // that exists to bound history. Eight turns of 10k fragments is ~11 MB against
 // an 8 MiB budget while the history itself is a few kilobytes.
 func TestStreamChunksDoNotSpendTheHistoryBudget(t *testing.T) {
-	store := NewStore(t.TempDir())
+	store := newTestStore(t, t.TempDir())
 	id := newID(t)
 	log := NewLog()
 	for i := 0; i < 8; i++ {
@@ -81,7 +81,7 @@ func TestStreamChunksDoNotPersistASplitCredential(t *testing.T) {
 	mustAppend(t, log, TurnEnd, nil)
 
 	dir := t.TempDir()
-	report, err := NewStore(dir).Save(newID(t), log)
+	report, err := newTestStore(t, dir).Save(newID(t), log)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,7 +98,7 @@ func TestStreamChunksDoNotPersistASplitCredential(t *testing.T) {
 
 // Trimming still bounds history-bearing bytes once chunks are out of the way.
 func TestTrimStillBoundsHistoryWhenChunksArePresent(t *testing.T) {
-	store := NewStore(t.TempDir())
+	store := newTestStore(t, t.TempDir())
 	store.setLimits(6000, 0)
 	log := NewLog()
 	for i := 0; i < 12; i++ {
@@ -186,7 +186,7 @@ func TestLeadingNonTurnEventsAreNotCountedAsATurn(t *testing.T) {
 // generation another run published after it looked.
 func TestPruneDoesNotDeleteAGenerationPublishedAfterItLooked(t *testing.T) {
 	dir := t.TempDir()
-	pruner := NewStore(dir)
+	pruner := newTestStore(t, dir)
 	pruner.setLimits(0, 2)
 
 	old := newID(t)
@@ -204,7 +204,7 @@ func TestPruneDoesNotDeleteAGenerationPublishedAfterItLooked(t *testing.T) {
 	// Another run resumes the oldest session, and publishes its next
 	// generation in the window between the pruner listing the directory and
 	// acting on the listing.
-	resumer := NewStore(dir)
+	resumer := newTestStore(t, dir)
 	resumed, _, err := resumer.Load(old)
 	if err != nil {
 		t.Fatal(err)
@@ -231,7 +231,7 @@ func TestPruneDoesNotDeleteAGenerationPublishedAfterItLooked(t *testing.T) {
 	if _, err := os.Stat(report.Path); err != nil {
 		t.Fatalf("Save reported %s saved but a prune removed it: %v", report.Path, err)
 	}
-	if _, _, err := NewStore(dir).Load(old); err != nil {
+	if _, _, err := newTestStore(t, dir).Load(old); err != nil {
 		t.Fatalf("the session the resumer saved cannot be loaded: %v", err)
 	}
 }
@@ -240,7 +240,7 @@ func TestPruneDoesNotDeleteAGenerationPublishedAfterItLooked(t *testing.T) {
 // removes that generation in between. That is a retry, not an error.
 func TestLoadRetriesWhenTheGenerationItPickedIsSuperseded(t *testing.T) {
 	dir := t.TempDir()
-	writer := NewStore(dir)
+	writer := newTestStore(t, dir)
 	id := newID(t)
 	log := NewLog()
 	conversation(t, log, "seed", "r", "done")
@@ -248,7 +248,7 @@ func TestLoadRetriesWhenTheGenerationItPickedIsSuperseded(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	reader := NewStore(dir)
+	reader := newTestStore(t, dir)
 	reader.beforeRead = func() {
 		reader.beforeRead = nil
 		conversation(t, log, "more", "r", "done")
@@ -270,14 +270,14 @@ func TestLoadRetriesWhenTheGenerationItPickedIsSuperseded(t *testing.T) {
 // reporting a raw missing file.
 func TestSaveRetriesWhenTheGenerationItPickedIsSuperseded(t *testing.T) {
 	dir := t.TempDir()
-	first := NewStore(dir)
+	first := newTestStore(t, dir)
 	id := newID(t)
 	log := NewLog()
 	conversation(t, log, "seed", "r", "done")
 	if _, err := first.Save(id, log); err != nil {
 		t.Fatal(err)
 	}
-	second := NewStore(dir)
+	second := newTestStore(t, dir)
 	if _, _, err := second.Load(id); err != nil {
 		t.Fatal(err)
 	}
