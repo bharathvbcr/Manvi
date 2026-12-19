@@ -482,7 +482,7 @@ func validateInnerArgs(name string, schema llm.ToolSchema, args jsontext.Value) 
 		return args, ""
 	}
 	if compiled, err := schemaval.CompileInputSchema(name, stdjson.RawMessage(trimmed)); err == nil && compiled != nil {
-		val, decErr := schemaval.DecodeStrictArguments(stdjson.RawMessage(args))
+		val, decErr := schemaval.DecodeStrictArguments(args)
 		if decErr != nil {
 			return args, fmt.Sprintf("invalid args for %s: %v", name, decErr)
 		}

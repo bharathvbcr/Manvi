@@ -171,7 +171,10 @@ func TestCompiledSchemaNormalize(t *testing.T) {
 		if err := cs.Validate(norm); err != nil {
 			t.Fatalf("normalized value failed validation: %v", err)
 		}
-		m := norm.(map[string]any)
+		m, ok := norm.(map[string]any)
+		if !ok {
+			t.Fatalf("norm = %T, want map[string]any", norm)
+		}
 		if _, exists := m["opt_str"]; exists {
 			t.Errorf("opt_str should have been stripped, got %#v", m["opt_str"])
 		}
@@ -193,22 +196,34 @@ func TestCompiledSchemaNormalize(t *testing.T) {
 		if m["str_or_int"] != "42" {
 			t.Errorf("str_or_int should NOT be coerced when string is allowed, got %#v", m["str_or_int"])
 		}
-		nested := m["nested"].(map[string]any)
+		nested, ok := m["nested"].(map[string]any)
+		if !ok {
+			t.Fatalf("nested = %T, want map[string]any", m["nested"])
+		}
 		if _, exists := nested["note"]; exists {
 			t.Errorf("nested.note should have been stripped")
 		}
 		if nested["count"] != json.Number("7") {
 			t.Errorf("nested.count = %#v, want 7", nested["count"])
 		}
-		items := m["items"].([]any)
-		item0 := items[0].(map[string]any)
+		items, ok := m["items"].([]any)
+		if !ok {
+			t.Fatalf("items = %T, want []any", m["items"])
+		}
+		item0, ok := items[0].(map[string]any)
+		if !ok {
+			t.Fatalf("items[0] = %T, want map[string]any", items[0])
+		}
 		if item0["n"] != json.Number("10") {
 			t.Errorf("items[0].n = %#v, want 10", item0["n"])
 		}
 		if _, exists := item0["opt"]; exists {
 			t.Errorf("items[0].opt should have been stripped")
 		}
-		nums := m["nums"].([]any)
+		nums, ok := m["nums"].([]any)
+		if !ok {
+			t.Fatalf("nums = %T, want []any", m["nums"])
+		}
 		if nums[0] != json.Number("1") || nums[2] != json.Number("3") {
 			t.Errorf("nums = %#v, want [1,2,3]", nums)
 		}
