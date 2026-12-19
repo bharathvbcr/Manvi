@@ -688,9 +688,10 @@ with tempfile.TemporaryDirectory() as tmp:
           r_cli_bad.returncode == 2 and "Traceback" not in r_cli_bad.stderr,
           r_cli_bad.stderr[-200:])
 
-# ------------------------------------------------ 5. Unified v3 protocol & null-aware telemetry contracts
-print("unified v3 protocol factory & null-aware telemetry contracts")
-from mh.pool import BOOL_PROTOCOL_KEYS, PROTOCOL_SCHEMA_VERSION, protocol_drift  # noqa: E402
+# ------------------------------------------------ 5. Unified v4 protocol & null-aware telemetry contracts
+print("unified v4 protocol factory & null-aware telemetry contracts")
+from mh.pool import (BOOL_PROTOCOL_KEYS, PROTOCOL_SCHEMA_VERSION,  # noqa: E402
+                     protocol_drift, task_set_digest)
 from mh.runtime import is_starved_episode, protocol_block  # noqa: E402
 from mh.stats import usable_rows  # noqa: E402
 
@@ -698,16 +699,20 @@ with tempfile.TemporaryDirectory() as tmp:
     tmp_path = Path(tmp)
     res_root = tmp_path / "results"
 
-    # 5a. All Python emitters produce self-consistent v3 stamps (protocol_drift(p, p) == []).
+    # 5a. All Python emitters produce self-consistent v4 stamps (protocol_drift(p, p) == []).
     local_proto = protocol_block(
         max_steps=40, max_wall=600, share_gpu=False,
         num_ctx=32768, num_predict=4096, temperature=0.2, think=False,
         env={"node": "box", "gpu": "gpu0", "platform": "Linux/x86_64",
              "ollama_version": "0.6.0", "api_provider": None,
              "api_endpoint": None, "client_node": "box"},
+        task_ids=["alpha", "beta"], repeat_count=3,
     )
-    check("protocol_block produces a self-consistent v3 stamp",
+    check("protocol_block produces a self-consistent v4 stamp",
           local_proto.get("protocol_schema_version") == PROTOCOL_SCHEMA_VERSION
+          and PROTOCOL_SCHEMA_VERSION == 4
+          and local_proto.get("task_set_digest") == task_set_digest(["beta", "alpha"])
+          and local_proto.get("repeat_count") == 3
           and all(isinstance(local_proto.get(k), bool) for k in BOOL_PROTOCOL_KEYS)
           and protocol_drift(local_proto, local_proto) == [],
           str(protocol_drift(local_proto, local_proto)))
@@ -745,11 +750,14 @@ with tempfile.TemporaryDirectory() as tmp:
         endpoint="https://api.anthropic.com/v1/messages",
     )
     notel_proto = notel_summary["protocol"]
-    check("import_terminal_bench_run produces a self-consistent v3 stamp",
+    check("import_terminal_bench_run produces a self-consistent v4 stamp with task_set_digest and repeat_count",
           notel_proto.get("protocol_schema_version") == PROTOCOL_SCHEMA_VERSION
+          and notel_proto.get("task_set_digest") == task_set_digest(["tb-notel-pass", "tb-notel-timeout"])
+          and notel_proto.get("repeat_count") == 3
           and all(isinstance(notel_proto.get(k), bool) for k in BOOL_PROTOCOL_KEYS)
           and protocol_drift(notel_proto, notel_proto) == [],
-          str(protocol_drift(notel_proto, notel_proto)))
+          str((notel_proto.get("task_set_digest"), notel_proto.get("repeat_count"),
+               protocol_drift(notel_proto, notel_proto))))
 
     # Episode rows preserve None for absent telemetry fields.
     notel_rows = notel_summary["rows"]

@@ -14,6 +14,7 @@ import (
 	dcredact "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
+	"github.com/bharathvbcr/Manvi/manvi/internal/execfile"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/redact"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
@@ -71,7 +72,7 @@ func (m *PRReviewModule) resolvePRReviewGrepClient(root string) (PRReviewGrepCli
 		return nil, PRCheckNotRun, fmt.Sprintf("refusing dcgrep binary %q inside untrusted checkout root", bin)
 	}
 	info, statErr := os.Stat(bin)
-	if statErr != nil || info.IsDir() || info.Mode()&0o111 == 0 {
+	if statErr != nil || !execfile.Runnable(bin, info) {
 		return nil, PRCheckNotRun, fmt.Sprintf("dcgrep binary %q is not executable", bin)
 	}
 	return dcgrep.New(bin, root), PRCheckPassed, ""
@@ -241,6 +242,11 @@ func formatPRReviewDevmapResult(
 		}
 	}
 
+	if payloadNotices := scanPRReviewDevmapCompleteness([]byte(filtered)); len(payloadNotices) > 0 {
+		env.AnswerIsPartial = true
+		notices = append(notices, payloadNotices...)
+	}
+
 	if len(notices) > 0 {
 		env.IndexNotice = strings.Join(notices, "; ")
 	}
@@ -255,6 +261,118 @@ func formatPRReviewDevmapResult(
 	}
 	capped, _ := tools.CapTextToBytes(toolName, scrubbed, maxReviewDevmapBytes)
 	return tools.Result{Text: capped}
+}
+
+const maxPRDevmapScanDepth = 8
+
+// scanPRReviewDevmapCompleteness walks a secret-filtered DevMap JSON payload
+// (bounded in depth) and returns human-readable notices for any completeness,
+// unavailability, truncation, walk_incomplete, or unavailable-resolution signal.
+func scanPRReviewDevmapCompleteness(raw []byte) []string {
+	var parsed any
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil
+	}
+	var notices []string
+	seen := make(map[string]bool)
+	add := func(msg string) {
+		msg = strings.TrimSpace(msg)
+		if msg != "" && !seen[msg] {
+			seen[msg] = true
+			notices = append(notices, msg)
+		}
+	}
+	var walk func(v any, depth int)
+	walk = func(v any, depth int) {
+		if depth > maxPRDevmapScanDepth || v == nil {
+			return
+		}
+		switch x := v.(type) {
+		case map[string]any:
+			if c, ok := x["complete"].(bool); ok && !c {
+				add("DevMap payload reports complete=false")
+			}
+			if u, exists := x["unavailable"]; exists && u != nil {
+				switch uv := u.(type) {
+				case []any:
+					if len(uv) > 0 {
+						add(fmt.Sprintf("DevMap payload reports %d unavailable item(s)", len(uv)))
+					}
+				case string:
+					if s := strings.TrimSpace(uv); s != "" {
+						add("DevMap payload reports unavailable: " + s)
+					}
+				}
+			}
+			if tr, ok := x["truncated"].(bool); ok && tr {
+				add("DevMap payload is truncated")
+			}
+			if wi, exists := x["walk_incomplete"]; exists && wi != nil {
+				switch wv := wi.(type) {
+				case string:
+					if s := strings.TrimSpace(wv); s != "" {
+						add("DevMap walk_incomplete: " + s)
+					}
+				case bool:
+					if wv {
+						add("DevMap walk_incomplete=true")
+					}
+				}
+			}
+			if res, exists := x["resolution"]; exists && res != nil {
+				if reason := prDevmapResolutionNotice(res); reason != "" {
+					add("DevMap resolution unavailable: " + reason)
+				}
+			}
+			// Walk nested values in deterministic key order.
+			keys := make([]string, 0, len(x))
+			for k := range x {
+				keys = append(keys, k)
+			}
+			// Simple insertion sort avoids importing slices/sort for tiny maps.
+			for i := 1; i < len(keys); i++ {
+				for j := i; j > 0 && keys[j] < keys[j-1]; j-- {
+					keys[j], keys[j-1] = keys[j-1], keys[j]
+				}
+			}
+			for _, k := range keys {
+				if k == "resolution" || k == "unavailable" {
+					continue
+				}
+				walk(x[k], depth+1)
+			}
+		case []any:
+			for _, elem := range x {
+				walk(elem, depth+1)
+			}
+		}
+	}
+	walk(parsed, 0)
+	return notices
+}
+
+func prDevmapResolutionNotice(v any) string {
+	switch rv := v.(type) {
+	case string:
+		s := strings.TrimSpace(rv)
+		if s == "" || strings.EqualFold(s, "available") {
+			return ""
+		}
+		return s
+	case map[string]any:
+		if unavail, ok := rv["Unavailable"].(map[string]any); ok {
+			if reason, ok := unavail["reason"].(string); ok && strings.TrimSpace(reason) != "" {
+				return strings.TrimSpace(reason)
+			}
+			return "Unavailable"
+		}
+		if len(rv) == 0 {
+			return ""
+		}
+		return "Unavailable"
+	default:
+		return "Unavailable"
+	}
 }
 
 // buildPRReviewToolRegistry builds a fresh, strictly read-only tools.Registry

@@ -409,6 +409,13 @@ def import_terminal_bench_run(
         or (next(iter(observed_harness_versions)) if len(observed_harness_versions) == 1 else "unknown")
     )
 
+    imported_task_ids = sorted({
+        _sanitize_task_id(trial["task_id"])
+        for _, _, trial, _, _ in all_loaded
+        if isinstance(trial.get("task_id"), str) and trial["task_id"].strip()
+    })
+    imported_repeat_count = len({rep for _, _, _, _, rep in all_loaded}) or None
+
     protocol: Dict[str, Any] = build_protocol_stamp(
         strict_tool_decoding=False,
         provider_credentials_forwarded=False,
@@ -420,6 +427,8 @@ def import_terminal_bench_run(
         max_steps=max_steps,
         max_wall=max_wall,
         temperature=temperature,
+        task_ids=imported_task_ids or None,
+        repeat_count=imported_repeat_count,
     )
     config: Dict[str, Any] = {
         "name": resolved_harness,

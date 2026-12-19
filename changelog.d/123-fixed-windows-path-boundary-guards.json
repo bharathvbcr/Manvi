@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "Hardened Windows path boundaries locally across read authorization, containment, concurrency overlap checks, artifact naming, and Claude sandbox deny rules: `readRefusalAt` and `containedRel` now refuse segments ending in dots or spaces after quote and slash stripping; `mcp.resolveExisting` and `devcouncil.pathWithin` fail closed when `os.ModeIrregular` entries remain unresolved by `filepath.EvalSymlinks`; `tools.cleanRelPath` and `tools.PathsOverlap` reject drive-relative `[A-Za-z]:` prefixes and compare paths case-insensitively; `artifacts` rejects trailing dots/spaces, colons/NTFS alternate data streams, and Windows reserved device names; and `sandbox.claudePermissionPathPattern` strips `\\\\?\\` and `//?/` prefixes before normalizing drive volumes."
+}

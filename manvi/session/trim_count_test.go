@@ -30,7 +30,7 @@ func TestTrimmedTurnsDoesNotCountTheSameTurnsOnEveryResave(t *testing.T) {
 	labels := []string{"one", "two", "three", "four", "five", "six", "seven", "eight"}
 
 	cachedDir, id := t.TempDir(), newID(t)
-	cached := tightStore(cachedDir)
+	cached := tightStore(t, cachedDir)
 	log := NewLog()
 	for _, label := range labels {
 		trimTurn(t, log, label)
@@ -65,7 +65,7 @@ func TestTrimmedTurnsDoesNotCountTheSameTurnsOnEveryResave(t *testing.T) {
 	cachedCount := headerTrimmed(t, cached, id)
 
 	freshDir := t.TempDir()
-	fresh := tightStore(freshDir)
+	fresh := tightStore(t, freshDir)
 	freshLog := NewLog()
 	for _, label := range labels {
 		trimTurn(t, freshLog, label)
@@ -73,7 +73,7 @@ func TestTrimmedTurnsDoesNotCountTheSameTurnsOnEveryResave(t *testing.T) {
 	if _, err := fresh.Save(id, freshLog); err != nil {
 		t.Fatal(err)
 	}
-	resumed := tightStore(freshDir)
+	resumed := tightStore(t, freshDir)
 	loaded, _, err := resumed.Load(id)
 	if err != nil {
 		t.Fatal(err)
