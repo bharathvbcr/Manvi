@@ -42,6 +42,32 @@ func VerifySandbox(
 	sandboxDir string,
 	allowUncontained bool,
 ) (VerifyResult, error) {
+	return verifySandboxWithArgs(ctx, benchRoot, tasksDir, "", taskName, sandboxDir, allowUncontained)
+}
+
+// VerifyManifestSandbox delegates manifest task verification (both
+// verify_command and regression_commands under OS containment) to
+// `python3 -m mh.bench verify --manifest <path>`.
+func VerifyManifestSandbox(
+	ctx context.Context,
+	benchRoot string,
+	manifestPath string,
+	taskName string,
+	sandboxDir string,
+	allowUncontained bool,
+) (VerifyResult, error) {
+	return verifySandboxWithArgs(ctx, benchRoot, "", manifestPath, taskName, sandboxDir, allowUncontained)
+}
+
+func verifySandboxWithArgs(
+	ctx context.Context,
+	benchRoot string,
+	tasksDir string,
+	manifestPath string,
+	taskName string,
+	sandboxDir string,
+	allowUncontained bool,
+) (VerifyResult, error) {
 	pythonExe := strings.TrimSpace(os.Getenv("MANVIBENCH_PYTHON"))
 	if pythonExe == "" {
 		pythonExe = "python3"
@@ -51,7 +77,9 @@ func VerifySandbox(
 		"--task", taskName,
 		"--sandbox", sandboxDir,
 	}
-	if tasksDir != "" {
+	if manifestPath != "" {
+		args = append(args, "--manifest", manifestPath)
+	} else if tasksDir != "" {
 		args = append(args, "--tasks-dir", tasksDir)
 	}
 	cmd := exec.CommandContext(ctx, pythonExe, args...) //nolint:gosec // pythonExe and args are fixed CLI bridge arguments

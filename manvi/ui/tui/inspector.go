@@ -675,7 +675,7 @@ func (ins *Inspector) Draw(b *render.Buffer, r render.Rect, th Theme, v *AgentVi
 	case TabSteps:
 		ins.drawStepsTab(b, body, th, entries)
 	case TabDiffs:
-		ins.drawDiffsTab(b, body, th, edits)
+		ins.drawDiffsTab(b, body, th, edits, v.Status.WorkspaceRoot)
 	case TabInfo:
 		ins.drawInfoTab(b, body, th, v, entries)
 	}
@@ -746,7 +746,7 @@ func (ins *Inspector) drawThinkTab(b *render.Buffer, r render.Rect, th Theme, th
 		start = maxOff
 		ins.scroll = maxOff
 	}
-	ins.drawLines(b, body, lines, start)
+	ins.drawLines(b, body, th, lines, start)
 }
 
 func (ins *Inspector) cachedThinkLines(cur *Entry, th Theme, width int) []render.Line {
@@ -934,7 +934,7 @@ func (ins *Inspector) drawStepsTab(b *render.Buffer, r render.Rect, th Theme, en
 		render.Styled("No tool steps recorded yet.", th.Subtle()).Truncate(r.W).Draw(b, r.X, r.Y+1)
 		return
 	}
-	start := ins.drawLines(b, r, lines, ins.scroll)
+	start := ins.drawLines(b, r, th, lines, ins.scroll)
 	for row := 0; row < r.H && start+row < len(lines); row++ {
 		if ar, ok := agentLines[start+row]; ok {
 			ins.agentRects = append(ins.agentRects, inspectorAgentRect{
@@ -966,13 +966,12 @@ func sanitizeHeaderPath(s string) string {
 	return clean
 }
 
-func fileLinkURL(path string) string {
+func fileLinkURL(path, workspaceRoot string) string {
 	if path == "" || hasControlOrInvalidUTF8(path) {
 		return ""
 	}
 	// Refuse any input that already carries a URL scheme (e.g. file://host/share
-	// or javascript:...) or UNC prefix, and link only absolute local paths since
-	// AgentView/Status does not carry a session workspace root.
+	// or javascript:...) or UNC prefix.
 	if strings.Contains(path, "://") || strings.HasPrefix(path, "//") || strings.HasPrefix(path, `\\`) {
 		return ""
 	}
@@ -980,7 +979,16 @@ func fileLinkURL(path string) string {
 		return ""
 	}
 	if !filepath.IsAbs(path) {
-		return ""
+		if workspaceRoot == "" || hasControlOrInvalidUTF8(workspaceRoot) {
+			return ""
+		}
+		if strings.Contains(workspaceRoot, "://") || strings.HasPrefix(workspaceRoot, "//") || strings.HasPrefix(workspaceRoot, `\\`) {
+			return ""
+		}
+		if !filepath.IsAbs(workspaceRoot) {
+			return ""
+		}
+		path = filepath.Join(workspaceRoot, path)
 	}
 	clean := filepath.ToSlash(filepath.Clean(path))
 	// A Windows drive path is file:///C:/dir/file (RFC 8089, appendix E.2):
@@ -996,7 +1004,7 @@ func fileLinkURL(path string) string {
 	return (&url.URL{Scheme: "file", Path: clean}).String()
 }
 
-func (ins *Inspector) drawDiffsTab(b *render.Buffer, r render.Rect, th Theme, edits []inspectorEdit) {
+func (ins *Inspector) drawDiffsTab(b *render.Buffer, r render.Rect, th Theme, edits []inspectorEdit, workspaceRoot string) {
 	if len(edits) == 0 {
 		render.Styled("No file edits in this session yet.", th.Subtle()).Truncate(r.W).Draw(b, r.X, r.Y+1)
 		return
@@ -1032,7 +1040,7 @@ func (ins *Inspector) drawDiffsTab(b *render.Buffer, r render.Rect, th Theme, ed
 		}
 		var line render.Line
 		cleanPath := sanitizeHeaderPath(ed.Path)
-		linkURL := fileLinkURL(ed.Path)
+		linkURL := fileLinkURL(ed.Path, workspaceRoot)
 		pathStyle := render.Style{Fg: th.Info, Bg: bg}
 		badge := "M"
 		badgeStyle := render.Style{Fg: th.Accent, Bg: bg}
@@ -1086,6 +1094,11 @@ func (ins *Inspector) drawDiffsTab(b *render.Buffer, r render.Rect, th Theme, ed
 		})
 		y++
 	}
+	if len(edits) > listMax && y < r.Bottom() {
+		more := fmt.Sprintf("  +%d more (%d/%d)", len(edits)-listMax, idx+1, len(edits))
+		render.Styled(more, th.Subtle()).Truncate(r.W).Draw(b, r.X, y)
+		y++
+	}
 
 	if y+1 >= r.Bottom() {
 		return
@@ -1120,7 +1133,7 @@ func (ins *Inspector) drawDiffsTab(b *render.Buffer, r render.Rect, th Theme, ed
 
 	diffRect := render.Rect{X: r.X, Y: y, W: r.W, H: r.Bottom() - y}
 	diffLines := ins.cachedDiffLines(edits[idx], th, diffRect.W)
-	ins.drawLines(b, diffRect, diffLines, ins.scroll)
+	ins.drawLines(b, diffRect, th, diffLines, ins.scroll)
 }
 
 func (ins *Inspector) cachedDiffLines(ie inspectorEdit, th Theme, width int) []render.Line {
@@ -1165,6 +1178,12 @@ func (ins *Inspector) drawInfoTab(b *render.Buffer, r render.Rect, th Theme, v *
 	g := th.Glyphs()
 	kv("Posture", g.OrDash(st.Posture), th.Strong())
 	kv("Model", g.OrDash(st.Model), th.Base())
+	if st.WorkspaceRoot != "" {
+		kv("Workspace", sanitizeHeaderPath(st.WorkspaceRoot), th.Base())
+	}
+	if st.GitBranch != "" {
+		kv("Branch", sanitizeHeaderPath(st.GitBranch), th.Muted())
+	}
 	if st.TaskID != "" {
 		kv("Lease", st.TaskID, th.Status(StatusInfo))
 	}
@@ -1198,10 +1217,10 @@ func (ins *Inspector) drawInfoTab(b *render.Buffer, r render.Rect, th Theme, v *
 		}
 	}
 
-	ins.drawLines(b, r, lines, ins.scroll)
+	ins.drawLines(b, r, th, lines, ins.scroll)
 }
 
-func (ins *Inspector) drawLines(b *render.Buffer, r render.Rect, lines []render.Line, start int) int {
+func (ins *Inspector) drawLines(b *render.Buffer, r render.Rect, th Theme, lines []render.Line, start int) int {
 	if r.Empty() || len(lines) == 0 {
 		return 0
 	}
@@ -1217,8 +1236,16 @@ func (ins *Inspector) drawLines(b *render.Buffer, r render.Rect, lines []render.
 		start = 0
 		ins.scroll = 0
 	}
+	overflow := len(lines) > r.H && r.W > 1
+	contentW := r.W
+	if overflow {
+		contentW = r.W - 1
+	}
 	for row := 0; row < r.H && start+row < len(lines); row++ {
-		lines[start+row].Truncate(r.W).Draw(b, r.X, r.Y+row)
+		lines[start+row].Truncate(contentW).Draw(b, r.X, r.Y+row)
+	}
+	if overflow {
+		drawScrollbar(b, render.Rect{X: r.Right() - 1, Y: r.Y, W: 1, H: r.H}, start, r.H, len(lines), th)
 	}
 	return start
 }

@@ -173,3 +173,143 @@ func TestEveryRegistryBuilderLinksTheDeclarations(t *testing.T) {
 			importPath, strings.Join(missing, "\n  "))
 	}
 }
+
+// envReadCall reports whether call reads one environment variable by name:
+// os.Getenv, os.LookupEnv, or a same-named method or wrapper (an injected
+// getenv, a syscall.Getenv), so a read routed through a helper is still seen.
+func envReadCall(call *ast.CallExpr) bool {
+	if len(call.Args) == 0 {
+		return false
+	}
+	var name string
+	switch fn := call.Fun.(type) {
+	case *ast.SelectorExpr:
+		name = fn.Sel.Name
+	case *ast.Ident:
+		name = fn.Name
+	default:
+		return false
+	}
+	switch strings.ToLower(name) {
+	case "getenv", "lookupenv":
+		return true
+	}
+	return false
+}
+
+// manviLiteral returns the MANVI_* name a string literal spells, if it is one.
+func manviLiteral(e ast.Expr) (string, bool) {
+	lit, ok := e.(*ast.BasicLit)
+	if !ok || lit.Kind != token.STRING {
+		return "", false
+	}
+	s, err := strconv.Unquote(lit.Value)
+	if err != nil || !strings.HasPrefix(s, "MANVI_") || len(s) == len("MANVI_") {
+		return "", false
+	}
+	return s, true
+}
+
+// Every MANVI_* variable the module reads itself must be one the registry
+// accepts, or the harness that sets it stops Manvi at startup. Waylode sets
+// MANVI_HOST_BUDGET_RPC for the budget RPC that cmd/manvi/budget.go reads, and
+// with the name missing from the registry Manvi exited at hello with "unknown
+// MANVI_ environment variable(s)". Each read whose name argument is a MANVI_*
+// literal, or a constant or variable initialised to one in the same package (or
+// named through a package selector), is checked against a registry built with
+// this package linked.
+func TestEveryVariableTheModuleReadsIsAcceptedByTheRegistry(t *testing.T) {
+	root := filepath.Join("..", "..")
+	fset := token.NewFileSet()
+	type read struct {
+		expr          ast.Expr
+		pkgDir, where string
+	}
+	consts := map[string]map[string]string{} // package dir -> identifier -> literal
+	byName := map[string][]string{}          // identifier -> literals, any package
+	var reads []read
+	walkErr := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			switch d.Name() {
+			case "testdata", "vendor", "node_modules", ".git":
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		f, err := parser.ParseFile(fset, path, nil, parser.SkipObjectResolution)
+		if err != nil {
+			return err
+		}
+		dir := filepath.Dir(path)
+		if consts[dir] == nil {
+			consts[dir] = map[string]string{}
+		}
+		ast.Inspect(f, func(n ast.Node) bool {
+			switch n := n.(type) {
+			case *ast.ValueSpec:
+				for i, id := range n.Names {
+					if i < len(n.Values) {
+						if s, ok := manviLiteral(n.Values[i]); ok {
+							consts[dir][id.Name] = s
+							byName[id.Name] = append(byName[id.Name], s)
+						}
+					}
+				}
+			case *ast.CallExpr:
+				if envReadCall(n) {
+					reads = append(reads, read{n.Args[0], dir, fset.Position(n.Pos()).String()})
+				}
+			}
+			return true
+		})
+		return nil
+	})
+	if walkErr != nil {
+		t.Fatal(walkErr)
+	}
+	names := map[string]string{}
+	for _, r := range reads {
+		var found []string
+		switch e := r.expr.(type) {
+		case *ast.BasicLit:
+			if s, ok := manviLiteral(e); ok {
+				found = []string{s}
+			}
+		case *ast.Ident:
+			if s, ok := consts[r.pkgDir][e.Name]; ok {
+				found = []string{s}
+			}
+		case *ast.SelectorExpr:
+			found = byName[e.Sel.Name]
+		}
+		for _, s := range found {
+			if _, seen := names[s]; !seen {
+				names[s] = r.where
+			}
+		}
+	}
+	if _, ok := names["MANVI_HOST_BUDGET_RPC"]; !ok {
+		t.Fatal("the scan did not find cmd/manvi's read of MANVI_HOST_BUDGET_RPC; it no longer sees the module's reads")
+	}
+	reg, err := flags.NewHarnessRegistry("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var unknown []string
+	for name, where := range names {
+		if err := reg.ValidateEnv([]string{name + "=1"}); err != nil {
+			unknown = append(unknown, name+" (read at "+where+")")
+		}
+	}
+	sort.Strings(unknown)
+	if len(unknown) > 0 {
+		t.Fatalf("%d MANVI_* variable(s) the module reads would stop a registry at startup when set:\n  %s",
+			len(unknown), strings.Join(unknown, "\n  "))
+	}
+}
