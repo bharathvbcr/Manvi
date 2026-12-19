@@ -285,6 +285,10 @@ func TestDoctorStoreActiveLeasesErrorReportedAsDegraded(t *testing.T) {
 	stub := filepath.Join(stubDir, "dcstore")
 	script := fmt.Sprintf(`#!/bin/sh
 for arg in "$@"; do
+  if [ "$arg" = "--version" ]; then
+    printf '{"ok":true,"id":"dcstore","component":"dc-store","version":"0.2.5","schema_version":%d,"workbench_schema":%d}\n'
+    exit 0
+  fi
   if [ "$arg" = "serve" ]; then
     printf '{"ok":false,"error":"serve unsupported"}\n'
     exit 1
@@ -296,7 +300,7 @@ for arg in "$@"; do
 done
 printf '{"ok":false,"error":"database is locked"}\n'
 exit 1
-`, store.SchemaVersion)
+`, store.SchemaVersion, expectedDCStoreWorkbenchSchema, store.SchemaVersion)
 	if err := os.WriteFile(stub, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
