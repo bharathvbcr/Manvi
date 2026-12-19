@@ -5,135 +5,197 @@ import (
 	"strings"
 )
 
-func isIdentChar(r rune) bool {
-	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_'
+func isIdentByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
 }
 
-// replaceWordLiteral rewrites a bare Python literal outside string values.
+func isLenientJSONContainerStart(s string) bool {
+	return len(s) > 0 && (s[0] == '{' || s[0] == '[')
+}
+
+// scanLenientJSONString scans a double- or single-quoted string starting at
+// s[start] (which must be '"' or '\”). It returns the byte index immediately
+// after the closing quote and true if the string is terminated, or (len(s),
+// false) if the input ends before a matching quote.
 //
-// It walks bytes rather than runes, and asks strings.HasPrefix(text[i:], …)
-// rather than strings.HasPrefix(string(runes[i:]), …). The difference is not
-// stylistic: converting a rune slice back to a string copies it, so the old
-// spelling allocated one copy of the remaining payload per input rune. That
-// made this quadratic in both time and memory — 16KB of unquoted content cost
-// 2.1 seconds and 427MB, doubling the input quadrupled both, and the input is
-// model output arriving from the network. It runs in Response(), after the
-// stream ended and the stall watchdog was stopped, so nothing bounded it: a
-// truncated Python-repr tool-call payload was a denial of service with a
-// straight face.
-//
-// Bytes are safe here because every character this function decides on —
-// the quote marks, the backslash, the ASCII word literals, and the identifier
-// characters either side of a match — is ASCII, and no byte of a multi-byte
-// UTF-8 sequence can be mistaken for one. Bytes it does not decide on are
-// copied through untouched, so multi-byte content survives verbatim.
-func replaceWordLiteral(text, oldWord, newWord string) string {
-	if oldWord == "" || !strings.Contains(text, oldWord) {
-		return text
+// Bytes are safe here because the quote marks and backslash are ASCII, and no
+// byte of a multi-byte UTF-8 sequence can match them.
+func scanLenientJSONString(s string, start int) (end int, closed bool) {
+	quote := s[start]
+	n := len(s)
+	for i := start + 1; i < n; i++ {
+		c := s[i]
+		if c == '\\' {
+			i++
+			continue
+		}
+		if c == quote {
+			return i + 1, true
+		}
 	}
-	var sb strings.Builder
-	sb.Grow(len(text))
-	inString := false
-	var quoteChar byte
-	escaped := false
-	n := len(text)
+	return n, false
+}
 
-	for i := 0; i < n; {
-		c := text[i]
-		if inString {
-			sb.WriteByte(c)
-			if escaped {
-				escaped = false
-			} else if c == '\\' {
-				escaped = true
-			} else if c == quoteChar {
-				inString = false
-			}
-			i++
-			continue
-		}
+func writeEscapedControlByte(sb *strings.Builder, c byte) {
+	switch c {
+	case '\b':
+		sb.WriteString(`\b`)
+	case '\f':
+		sb.WriteString(`\f`)
+	case '\n':
+		sb.WriteString(`\n`)
+	case '\r':
+		sb.WriteString(`\r`)
+	case '\t':
+		sb.WriteString(`\t`)
+	default:
+		const hex = "0123456789abcdef"
+		sb.WriteString(`\u00`)
+		sb.WriteByte(hex[c>>4])
+		sb.WriteByte(hex[c&0x0f])
+	}
+}
 
-		if c == '"' || c == '\'' {
-			inString = true
-			quoteChar = c
-			sb.WriteByte(c)
-			i++
-			continue
-		}
-
-		if c == oldWord[0] && strings.HasPrefix(text[i:], oldWord) {
-			wordLen := len(oldWord)
-			prevIsWord := i > 0 && isIdentChar(rune(text[i-1]))
-			nextIsWord := (i+wordLen < n) && isIdentChar(rune(text[i+wordLen]))
-			if !prevIsWord && !nextIsWord {
-				sb.WriteString(newWord)
-				i += wordLen
+// writeNormalizedJSONString emits the lenient JSON string literal s[start:end]
+// as RFC 8259 double-quoted JSON. Single-quoted strings are converted to
+// double-quoted strings (escaping raw '"' and unescaping '\” to ”'), and raw
+// ASCII control bytes (< 0x20) inside either quote style are escaped. When
+// closed is false, no closing quote is written so json.Valid still rejects
+// truncated payloads.
+func writeNormalizedJSONString(sb *strings.Builder, s string, start, end int, closed bool) {
+	quote := s[start]
+	sb.WriteByte('"')
+	contentEnd := end
+	if closed {
+		contentEnd = end - 1
+	}
+	for i := start + 1; i < contentEnd; i++ {
+		c := s[i]
+		if c == '\\' {
+			if i+1 < contentEnd {
+				next := s[i+1]
+				if quote == '\'' && next == '\'' {
+					// \' is valid in Python single-quoted strings but illegal in RFC 8259 JSON.
+					sb.WriteByte('\'')
+					i++
+					continue
+				}
+				if next < 0x20 {
+					sb.WriteString(`\\`)
+					writeEscapedControlByte(sb, next)
+					i++
+					continue
+				}
+				sb.WriteByte('\\')
+				sb.WriteByte(next)
+				i++
 				continue
 			}
+			sb.WriteByte('\\')
+			continue
 		}
+		if quote == '\'' && c == '"' {
+			sb.WriteString(`\"`)
+			continue
+		}
+		if c < 0x20 {
+			writeEscapedControlByte(sb, c)
+			continue
+		}
+		sb.WriteByte(c)
+	}
+	if closed {
+		sb.WriteByte('"')
+	}
+}
 
+// decodeLenientJSONString decodes a closed double- or single-quoted string
+// literal into its Go string value.
+func decodeLenientJSONString(raw string) (string, bool) {
+	if len(raw) < 2 || (raw[0] != '"' && raw[0] != '\'') || raw[len(raw)-1] != raw[0] {
+		return "", false
+	}
+	var sb strings.Builder
+	sb.Grow(len(raw))
+	writeNormalizedJSONString(&sb, raw, 0, len(raw), true)
+	var out string
+	if err := json.Unmarshal([]byte(sb.String()), &out); err != nil {
+		return "", false
+	}
+	return out, true
+}
+
+// normalizeLenientJSON converts lenient JSON / Python-dict syntax into RFC 8259
+// JSON in a single linear O(n) pass with linear allocation:
+//   - double- and single-quoted strings are normalized to double-quoted strings
+//     with raw control bytes (< 0x20) escaped,
+//   - trailing commas before '}' or ']' outside strings are removed while
+//     preserving surrounding whitespace,
+//   - bare Python word literals True, False, and None outside strings are
+//     rewritten to true, false, and null.
+//
+// Bytes are safe here because every character this lexer decides on — the quote
+// marks, backslash, control bytes (< 0x20), commas, ASCII whitespace, closing
+// delimiters, and ASCII identifier characters — is ASCII, and no byte of a
+// multi-byte UTF-8 sequence can be mistaken for one. Bytes it does not decide
+// on are copied through untouched, so multi-byte content survives verbatim.
+//
+// Callers must always validate the output with json.Valid or json.Unmarshal
+// before accepting it as a tool call.
+func normalizeLenientJSON(s string) string {
+	if s == "" {
+		return s
+	}
+	var sb strings.Builder
+	sb.Grow(len(s))
+	n := len(s)
+	for i := 0; i < n; {
+		c := s[i]
+		if c == '"' || c == '\'' {
+			end, closed := scanLenientJSONString(s, i)
+			writeNormalizedJSONString(&sb, s, i, end, closed)
+			i = end
+			continue
+		}
+		if c == ',' {
+			j := i + 1
+			for j < n && isASCIIWhitespace(s[j]) {
+				j++
+			}
+			if j < n && (s[j] == '}' || s[j] == ']') {
+				i++ // drop the trailing comma, keep the whitespace
+				continue
+			}
+			sb.WriteByte(c)
+			i++
+			continue
+		}
+		if isIdentByte(c) {
+			j := i + 1
+			for j < n && isIdentByte(s[j]) {
+				j++
+			}
+			switch word := s[i:j]; word {
+			case "True":
+				sb.WriteString("true")
+			case "False":
+				sb.WriteString("false")
+			case "None":
+				sb.WriteString("null")
+			default:
+				sb.WriteString(word)
+			}
+			i = j
+			continue
+		}
 		sb.WriteByte(c)
 		i++
 	}
 	return sb.String()
 }
 
-// stripTrailingCommas removes a comma that is followed, past any whitespace, by
-// a closing brace or bracket, outside string values.
-//
-// It walks the payload with the same string awareness as replaceWordLiteral. It
-// used to apply strings.ReplaceAll for ",}" and ",]" to the whole payload, which
-// rewrote the contents of string values: a regex "a,]" became "a]" and a
-// separator ",}" became "}", and because the repaired payload then parsed, the
-// corruption was accepted and a patch or shell tool received text the model
-// never wrote. Only the bytes the walk is certain are structure are touched.
-func stripTrailingCommas(text string) string {
-	if !strings.Contains(text, ",") {
-		return text
-	}
-	var sb strings.Builder
-	sb.Grow(len(text))
-	inString := false
-	var quoteChar byte
-	escaped := false
-	n := len(text)
-	for i := 0; i < n; i++ {
-		c := text[i]
-		if inString {
-			sb.WriteByte(c)
-			if escaped {
-				escaped = false
-			} else if c == '\\' {
-				escaped = true
-			} else if c == quoteChar {
-				inString = false
-			}
-			continue
-		}
-		switch c {
-		case '"', '\'':
-			inString = true
-			quoteChar = c
-		case ',':
-			j := i + 1
-			for j < n && (text[j] == ' ' || text[j] == '\t' || text[j] == '\n' || text[j] == '\r') {
-				j++
-			}
-			if j < n && (text[j] == '}' || text[j] == ']') {
-				continue // drop the comma, keep the whitespace
-			}
-		}
-		sb.WriteByte(c)
-	}
-	return sb.String()
-}
-
 func repairJSONLiterals(s string) string {
-	repaired := stripTrailingCommas(s)
-	repaired = replaceWordLiteral(repaired, "True", "true")
-	repaired = replaceWordLiteral(repaired, "False", "false")
-	repaired = replaceWordLiteral(repaired, "None", "null")
-	return repaired
+	return normalizeLenientJSON(s)
 }
 
 // sanitizeJSONArguments returns arguments valid as JSON where they can be

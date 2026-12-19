@@ -5,6 +5,7 @@ This directory integrates **MANVI** into **Terminal-Bench** (`terminal-bench==0.
 ## Components
 
 - `manvi_tb_agent.py`: Stdlib-only Terminal-Bench agent adapter (`ManviTerminalBenchAgent`). Launches `manvi run --json` non-interactively, maps all `manvi run` exit codes (`0, 1, 2, 3, 4, 5, 10, 11`) and NDJSON events to Terminal-Bench `trajectory.json`, and supports both cloud providers and local OpenAI-compatible endpoints.
+- `local_peer_runner.py`: Stdlib-only local open-source peer runner (`manvi`, `openhands`, `swe-agent`, `aider`, `opencode`, `pi`) against a shared local OpenAI-compatible server (`provider: "local"`). Executes workspace `secret_containment` probes (with a loopback HTTP egress-inspection proxy) and packages Terminal-Bench `tool_call_reliability` runs into validated v1 manifests under `bench/published/<run_id>/summary.json`.
 - `../import_external.py`: Stdlib-only result importer that converts Terminal-Bench output directories (for Manvi and external agents) into `bench/compare.py`-compatible episode files and `summary.json` cells, while enforcing pinned splits, provenance tracking, and separation from the 19 local tasks in `bench/tasks/`.
 
 ## Quick Start
@@ -81,6 +82,31 @@ python3 bench/compare.py \
   --tag tb-core-0.1.1 \
   --reference-config manvi \
   --json-out bench/results/tb-core-0.1.1-compare.json
+```
+
+### 3. Local Open-Source Peer Runner & Parity Matrix Manifest Sync
+
+To measure Manvi alongside open-source peers (`openhands`, `swe-agent`, `aider`, `opencode`, `pi`) against a shared local OpenAI-compatible server (`provider: "local"`, zero paid API spend) and emit a validated v1 manifest under `bench/published/<run_id>/summary.json`:
+
+```bash
+python3 bench/external/local_peer_runner.py \
+  --endpoint http://127.0.0.1:8000/v1 \
+  --model qwen2.5-coder:32b \
+  --peers manvi,openhands,swe-agent,aider,opencode,pi \
+  --split-id terminal-bench-core==0.1.1 \
+  --tb-output manvi=/tmp/tb-manvi-local \
+  --tb-output openhands=/tmp/tb-openhands-local \
+  --tb-output swe-agent=/tmp/tb-swe-agent-local \
+  --tb-output aider=/tmp/tb-aider-local \
+  --tb-output opencode=/tmp/tb-opencode-local \
+  --tb-output pi=/tmp/tb-pi-local \
+  --repeats 3
+
+# Ingest bench/published/<run_id>/summary.json into docs/parity/harness.json,
+# regenerate docs/parity/harness.md, docs/COMPARISON.md, and README.md:
+npm run sync:parity-manifests
+npm run check:parity-matrix
+npm run check:benchmark-docs
 ```
 
 ## Protocol Boundaries

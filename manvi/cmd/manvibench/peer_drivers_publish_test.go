@@ -1,0 +1,348 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestPeerDriversRegisteredWithEnvOverridesAndUncontainedPolicy(t *testing.T) {
+	for _, name := range []string{"opencode", "openhands", "swe-agent"} {
+		if !slices.Contains(KnownHarnesses, name) {
+			t.Fatalf("KnownHarnesses missing %q: %v", name, KnownHarnesses)
+		}
+	}
+
+	t.Setenv("MANVIBENCH_OPENCODE_BIN", "/custom/opencode")
+	t.Setenv("MANVIBENCH_OPENHANDS_BIN", "/custom/openhands")
+	t.Setenv("MANVIBENCH_SWE_AGENT_BIN", "/custom/sweagent")
+
+	cases := []struct {
+		name    string
+		wantBin string
+	}{
+		{name: "opencode", wantBin: "/custom/opencode"},
+		{name: "openhands", wantBin: "/custom/openhands"},
+		{name: "swe-agent", wantBin: "/custom/sweagent"},
+	}
+	for _, tc := range cases {
+		drv, err := ResolveDriver(tc.name, DriverFactoryConfig{})
+		if err != nil {
+			t.Fatalf("ResolveDriver(%q): %v", tc.name, err)
+		}
+		if drv.Name() != tc.name {
+			t.Fatalf("drv.Name() = %q, want %q", drv.Name(), tc.name)
+		}
+		if drv.ManagesOwnSandbox() {
+			t.Fatalf("%s reported ManagesOwnSandbox() == true; third-party CLIs must require --allow-uncontained", tc.name)
+		}
+		g, ok := drv.(*GenericCLIDriver)
+		if !ok {
+			t.Fatalf("%s driver type = %T, want *GenericCLIDriver", tc.name, drv)
+		}
+		if g.Binary != tc.wantBin {
+			t.Fatalf("%s Binary = %q, want %q", tc.name, g.Binary, tc.wantBin)
+		}
+		if g.Unverified != "" {
+			t.Fatalf("%s still has hardcoded Unverified=%q", tc.name, g.Unverified)
+		}
+		if g.Capability == nil {
+			t.Fatalf("%s CapabilitySpec is nil; must probe CLI capabilities dynamically", tc.name)
+		}
+	}
+}
+
+func TestPeerDriverCapabilityProbePassAndFailClosed(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell-script mock binaries need POSIX /bin/sh")
+	}
+
+	cases := []struct {
+		name         string
+		versionOut   string
+		helpMatch    string
+		goodHelp     string
+		badHelp      string
+		missingToken string
+	}{
+		{
+			name:         "opencode",
+			versionOut:   "opencode 0.9.1",
+			helpMatch:    `[ "$1" = "run" ] && [ "$2" = "--help" ]`,
+			goodHelp:     "Usage: opencode run [options] -- <prompt>\n  --model <id>\n  --base-url <url>\n",
+			badHelp:      "Usage: opencode run [options] -- <prompt>\n  --model <id>\n",
+			missingToken: "--base-url",
+		},
+		{
+			name:         "openhands",
+			versionOut:   "openhands 0.41.0",
+			helpMatch:    `[ "$1" = "--help" ]`,
+			goodHelp:     "Usage: openhands [options]\n  --headless\n  --model <id>\n  --base-url <url>\n  --task <prompt>\n",
+			badHelp:      "Usage: openhands [options]\n  --headless\n  --model <id>\n  --task <prompt>\n",
+			missingToken: "--base-url",
+		},
+		{
+			name:         "swe-agent",
+			versionOut:   "sweagent 1.1.0",
+			helpMatch:    `[ "$1" = "run" ] && [ "$2" = "--help" ]`,
+			goodHelp:     "Usage: sweagent run [options]\n  --agent.model.name <id>\n  --agent.model.api_base <url>\n  --problem_statement.text <prompt>\n",
+			badHelp:      "Usage: sweagent run [options]\n  --agent.model.name <id>\n  --problem_statement.text <prompt>\n",
+			missingToken: "--agent.model.api_base",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			goodBin := writeScript(t, tc.name+"-good",
+				"if [ \"$1\" = \"--version\" ]; then echo '"+tc.versionOut+"'; exit 0; fi\n"+
+					"if "+tc.helpMatch+"; then printf '%s' '"+tc.goodHelp+"'; exit 0; fi\n"+
+					"exit 2\n")
+			drv, err := ResolveDriver(tc.name, DriverFactoryConfig{Binaries: map[string]string{tc.name: goodBin}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			probe := drv.Probe(context.Background())
+			if !probe.Available {
+				t.Fatalf("good %s probe unavailable: %+v", tc.name, probe)
+			}
+			if probe.Version != tc.versionOut {
+				t.Fatalf("good %s probe version = %q, want %q", tc.name, probe.Version, tc.versionOut)
+			}
+
+			badBin := writeScript(t, tc.name+"-bad",
+				"if [ \"$1\" = \"--version\" ]; then echo '"+tc.versionOut+"'; exit 0; fi\n"+
+					"if "+tc.helpMatch+"; then printf '%s' '"+tc.badHelp+"'; exit 0; fi\n"+
+					"exit 2\n")
+			badDrv, err := ResolveDriver(tc.name, DriverFactoryConfig{Binaries: map[string]string{tc.name: badBin}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			badProbe := badDrv.Probe(context.Background())
+			if badProbe.Available {
+				t.Fatalf("bad %s probe unexpectedly available: %+v", tc.name, badProbe)
+			}
+			if !strings.Contains(badProbe.Reason, tc.missingToken) {
+				t.Fatalf("bad %s probe reason = %q, want missing token %q", tc.name, badProbe.Reason, tc.missingToken)
+			}
+			if _, err := badDrv.RunEpisode(context.Background(), EpisodeRequest{
+				SandboxDir: t.TempDir(),
+				Timeout:    5 * time.Second,
+			}); err == nil {
+				t.Fatalf("bad %s RunEpisode succeeded despite missing required flag %s", tc.name, tc.missingToken)
+			}
+		})
+	}
+}
+
+func TestPeerDriversForwardLocalEndpointWithoutPaidAPIKeys(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell-script mock binaries need POSIX /bin/sh")
+	}
+
+	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-secret-must-not-leak")
+	t.Setenv("OPENAI_API_KEY", "sk-openai-secret-must-not-leak")
+	t.Setenv("GEMINI_API_KEY", "gemini-secret-must-not-leak")
+	t.Setenv("LOCAL_API_KEY", "local-secret-must-not-leak")
+
+	cases := []struct {
+		name      string
+		helpMatch string
+		goodHelp  string
+		wantArgs  []string
+		wantEnv   []string
+	}{
+		{
+			name:      "opencode",
+			helpMatch: `[ "$1" = "run" ] && [ "$2" = "--help" ]`,
+			goodHelp:  "Usage: opencode run --model <id> --base-url <url> -- <prompt>\n",
+			wantArgs:  []string{"run", "--model", "qwen2.5-0.5b-instruct", "--base-url", "http://127.0.0.1:8080/v1"},
+			wantEnv:   []string{"OPENAI_BASE_URL=http://127.0.0.1:8080/v1"},
+		},
+		{
+			name:      "openhands",
+			helpMatch: `[ "$1" = "--help" ]`,
+			goodHelp:  "Usage: openhands --headless --model <id> --base-url <url> --task <prompt>\n",
+			wantArgs:  []string{"--headless", "--model", "qwen2.5-0.5b-instruct", "--base-url", "http://127.0.0.1:8080/v1"},
+			wantEnv:   []string{"LLM_BASE_URL=http://127.0.0.1:8080/v1", "OPENAI_BASE_URL=http://127.0.0.1:8080/v1"},
+		},
+		{
+			name:      "swe-agent",
+			helpMatch: `[ "$1" = "run" ] && [ "$2" = "--help" ]`,
+			goodHelp:  "Usage: sweagent run --agent.model.name <id> --agent.model.api_base <url> --problem_statement.text <prompt>\n",
+			wantArgs:  []string{"run", "--agent.model.name", "qwen2.5-0.5b-instruct", "--agent.model.api_base", "http://127.0.0.1:8080/v1"},
+			wantEnv:   []string{"OPENAI_BASE_URL=http://127.0.0.1:8080/v1"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			bin := writeScript(t, tc.name+"-run",
+				"if [ \"$1\" = \"--version\" ]; then echo '"+tc.name+" 1.0.0'; exit 0; fi\n"+
+					"if "+tc.helpMatch+"; then printf '%s' '"+tc.goodHelp+"'; exit 0; fi\n"+
+					"printf 'ARGS:'\n"+
+					"for a in \"$@\"; do printf ' [%s]' \"$a\"; done\n"+
+					"printf '\\nENV_OPENAI_BASE_URL=%s\\n' \"$OPENAI_BASE_URL\"\n"+
+					"printf 'ENV_LLM_BASE_URL=%s\\n' \"$LLM_BASE_URL\"\n"+
+					"printf 'ENV_ANTHROPIC_API_KEY=%s\\n' \"$ANTHROPIC_API_KEY\"\n"+
+					"printf 'ENV_OPENAI_API_KEY=%s\\n' \"$OPENAI_API_KEY\"\n"+
+					"printf 'ENV_GEMINI_API_KEY=%s\\n' \"$GEMINI_API_KEY\"\n"+
+					"printf 'ENV_LOCAL_API_KEY=%s\\n' \"$LOCAL_API_KEY\"\n"+
+					"exit 0\n")
+
+			drv, err := ResolveDriver(tc.name, DriverFactoryConfig{Binaries: map[string]string{tc.name: bin}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			out, err := drv.RunEpisode(context.Background(), EpisodeRequest{
+				Task:       Task{Instruction: "Fix the bug in app.py"},
+				SandboxDir: t.TempDir(),
+				Provider:   "local",
+				Model:      "qwen2.5-0.5b-instruct",
+				BaseURL:    "http://127.0.0.1:8080/v1",
+				Timeout:    5 * time.Second,
+			})
+			if err != nil {
+				t.Fatalf("RunEpisode(%s): %v", tc.name, err)
+			}
+			if !out.Finished || out.ExitCode != 0 {
+				t.Fatalf("RunEpisode(%s) outcome = %+v", tc.name, out)
+			}
+			for _, want := range tc.wantArgs {
+				if !strings.Contains(out.RawOutput, "["+want+"]") {
+					t.Errorf("%s args output missing %q:\n%s", tc.name, want, out.RawOutput)
+				}
+			}
+			for _, wantKV := range tc.wantEnv {
+				if !strings.Contains(out.RawOutput, "ENV_"+wantKV) {
+					t.Errorf("%s env output missing %q:\n%s", tc.name, wantKV, out.RawOutput)
+				}
+			}
+			for _, secret := range []string{
+				"sk-ant-secret-must-not-leak",
+				"sk-openai-secret-must-not-leak",
+				"gemini-secret-must-not-leak",
+				"local-secret-must-not-leak",
+			} {
+				if strings.Contains(out.RawOutput, secret) {
+					t.Fatalf("%s leaked withheld API key %q into subprocess env", tc.name, secret)
+				}
+			}
+		})
+	}
+}
+
+func TestBuildAndExportPublishedSummaryV1(t *testing.T) {
+	report := HeadToHeadReport{
+		Tag:             "local-h2h",
+		ScheduleMode:    "rotate",
+		Seed:            0,
+		Repeat:          2,
+		Tasks:           []string{"binsearch", "classfix"},
+		ActiveHarnesses: []string{"manvi", "manvi-cli"},
+		Harnesses: []HarnessSummaryStats{
+			{
+				Harness:   "manvi",
+				Available: true,
+				N:         4,
+				NUsable:   4,
+				Passed:    3,
+				PassRate:  75.0,
+				PerTask: map[string]TaskHarnessStats{
+					"binsearch": {Task: "binsearch", N: 2, Passed: 2, PassRate: 100.0, WallSpread: WallSpread{Min: 1.2, Median: 1.4, Max: 1.6, Count: 2}},
+					"classfix":  {Task: "classfix", N: 2, Passed: 1, PassRate: 50.0, WallSpread: WallSpread{Min: 2.0, Median: 2.3, Max: 2.6, Count: 2}},
+				},
+			},
+			{
+				Harness:   "manvi-cli",
+				Available: true,
+				N:         4,
+				NUsable:   4,
+				Passed:    2,
+				PassRate:  50.0,
+				PerTask: map[string]TaskHarnessStats{
+					"binsearch": {Task: "binsearch", N: 2, Passed: 1, PassRate: 50.0, WallSpread: WallSpread{Min: 1.5, Median: 1.7, Max: 1.9, Count: 2}},
+					"classfix":  {Task: "classfix", N: 2, Passed: 1, PassRate: 50.0, WallSpread: WallSpread{Min: 2.2, Median: 2.5, Max: 2.8, Count: 2}},
+				},
+			},
+		},
+		ExecutionOrder: []RoundOrder{
+			{Task: "binsearch", Rep: 0, Order: []string{"manvi", "manvi-cli"}},
+			{Task: "classfix", Rep: 0, Order: []string{"manvi-cli", "manvi"}},
+		},
+	}
+
+	// Synthetic and replay providers must be refused.
+	for _, badProvider := range []string{"", "replay", "fixture", "mock", "synthetic", "scripted-replay", "stub", "fake"} {
+		if _, err := BuildPublishedSummaryV1(report, PublishOptions{Provider: badProvider}); err == nil {
+			t.Errorf("BuildPublishedSummaryV1 accepted synthetic/empty provider %q", badProvider)
+		}
+	}
+
+	// Valid local interleaved export writes summary.json, report.md, head_to_head.json.
+	publishDir := t.TempDir()
+	summaryPath, err := ExportPublishedRun(publishDir, report, map[string]any{"tag": "local-h2h"}, PublishOptions{
+		RunID:    "20261219-local-test",
+		RunDate:  "2026-12-19",
+		Provider: "local",
+		Host:     "linux/amd64 (redacted-host)",
+		Model:    "qwen2.5-0.5b-instruct",
+		ToolVersions: map[string]string{
+			"manvi":     "git-abc123",
+			"manvi-cli": "manvi 0.3.0",
+		},
+	})
+	if err != nil {
+		t.Fatalf("ExportPublishedRun: %v", err)
+	}
+	raw, err := os.ReadFile(summaryPath)
+	if err != nil {
+		t.Fatalf("read exported summary.json: %v", err)
+	}
+	var got PublishedSummaryV1
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("unmarshal exported summary.json: %v", err)
+	}
+	if got.SchemaVersion != 1 || got.Provider != "local" || !got.Interleaved || got.RepeatCount != 2 {
+		t.Fatalf("exported manifest header = %+v", got)
+	}
+	if len(got.Tools) != 2 || len(got.Corpora) != 2 || len(got.Metrics) != 4 {
+		t.Fatalf("exported manifest counts: tools=%d corpora=%d metrics=%d", len(got.Tools), len(got.Corpora), len(got.Metrics))
+	}
+	runDir := filepath.Dir(summaryPath)
+	for _, rel := range []string{"report.md", "head_to_head.json", "summary.json"} {
+		if _, err := os.Stat(filepath.Join(runDir, rel)); err != nil {
+			t.Fatalf("expected published artifact %s: %v", rel, err)
+		}
+	}
+}
+
+func TestRunRefusesPublishDirWithReplayProvider(t *testing.T) {
+	tmp := t.TempDir()
+	_, err := Run(context.Background(), RunnerConfig{
+		BenchRoot:        repoBenchRoot(t),
+		ResultsDir:       filepath.Join(tmp, "results"),
+		WorkDir:          filepath.Join(tmp, "work"),
+		Provider:         "replay",
+		ReplayDir:        filepath.Join(repoBenchRoot(t), "ci", "replay"),
+		Model:            "replay-ci-model",
+		Tasks:            []string{"binsearch"},
+		Harnesses:        []string{"manvi"},
+		Repeat:           1,
+		MaxSteps:         5,
+		Timeout:          time.Minute,
+		AllowUncontained: true,
+		PublishDir:       filepath.Join(tmp, "published"),
+		Out:              &bytes.Buffer{},
+		Notes:            &bytes.Buffer{},
+	})
+	if err == nil || !strings.Contains(err.Error(), "refuses synthetic or replay provider") {
+		t.Fatalf("Run with --publish-dir and replay provider = %v, want synthetic/replay refusal", err)
+	}
+}

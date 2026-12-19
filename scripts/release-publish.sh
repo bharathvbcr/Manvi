@@ -9,8 +9,9 @@
 # again is what fails a re-run after the assets already exist.
 #
 # Besides the binaries the release carries one CycloneDX SBOM per binary
-# (<binary>.sbom.cdx.json, see release-sbom.sh), SHA256SUMS over binaries and
-# SBOMs, and PROVENANCE.json.
+# (<binary>.sbom.cdx.json, see release-sbom.sh), the versioned contract
+# package (manvi-contracts-<version>.tgz) and serve.ops.schema.json,
+# SHA256SUMS over binaries, SBOMs, and contract assets, and PROVENANCE.json.
 # The provenance names the commit, workflow run, verify run, pinned modules and
 # toolchain, and repeats each binary's digest, so a downloader can compare it
 # with `gh run view` and `shasum -c`. It is a record, not a signature; see the
@@ -45,12 +46,16 @@ fi
 node scripts/check-release.mjs "${check_args[@]}"
 
 curated="docs/releases/${RELEASE_TAG}.md"
+contract_version="${RELEASE_TAG#manvi/}"
+contract_version="${contract_version#v}"
+contract_tarball="dist/manvi-contracts-${contract_version}.tgz"
+contract_schema="dist/serve.ops.schema.json"
 binaries=()
-while IFS= read -r file; do binaries+=("$file"); done < <(find dist -maxdepth 1 -type f \( -name 'manvi-*' -o -name 'anthropic-account-*' \) ! -name '*.sbom.cdx.json' | sort)
+while IFS= read -r file; do binaries+=("$file"); done < <(find dist -maxdepth 1 -type f \( -name 'manvi-*' -o -name 'anthropic-account-*' \) ! -name '*.sbom.cdx.json' ! -name 'manvi-contracts-*.tgz' | sort)
 sboms=()
 while IFS= read -r file; do sboms+=("$file"); done < <(find dist -maxdepth 1 -type f \( -name 'manvi-*.sbom.cdx.json' -o -name 'anthropic-account-*.sbom.cdx.json' \) | sort)
-if [[ "${#binaries[@]}" -ne 15 || "${#sboms[@]}" -ne 15 || ! -s dist/SHA256SUMS ]]; then
-  echo "expected 15 binaries (5 manvi + 5 manvi-desktop + 5 anthropic-account), 15 SBOMs and SHA256SUMS, found ${#binaries[@]} binaries and ${#sboms[@]} SBOMs" >&2
+if [[ "${#binaries[@]}" -ne 17 || "${#sboms[@]}" -ne 17 || ! -s dist/SHA256SUMS || ! -s "$contract_tarball" || ! -s "$contract_schema" ]]; then
+  echo "expected 17 binaries (5 manvi + 5 manvi-desktop + 5 anthropic-account + 2 manvi-proxy-bridge), 17 SBOMs, SHA256SUMS, $contract_tarball and $contract_schema; found ${#binaries[@]} binaries and ${#sboms[@]} SBOMs" >&2
   printf '  %s\n' "${binaries[@]}" "${sboms[@]}" >&2
   exit 1
 fi
@@ -63,9 +68,9 @@ notes="dist/RELEASE_NOTES.md"
   fi
   cat "$curated"
   printf '\n\n---\n\n### Build variants\n\n'
-  printf -- '- Each platform ships `manvi` (CLI), `manvi-desktop` (desktop broker), and `anthropic-account` (multi-account launcher, built pure Go with `CGO_ENABLED=0`).\n'
+  printf -- '- Each platform ships `manvi` (CLI), `manvi-desktop` (desktop broker), and `anthropic-account` (multi-account launcher, built pure Go with `CGO_ENABLED=0`). Linux (`amd64`, `arm64`) also ships `manvi-proxy-bridge` (static `CGO_ENABLED=0` container allowlist bridge).\n'
   printf -- '- `manvi-<tag>-windows-amd64.exe` is built with `CGO_ENABLED=0`: it has no Gusset engine (gusset supports only unix targets). On Windows, `anthropic-account --credential-fd` returns `"not supported on this platform"`. None of the Windows binaries are Authenticode-signed.\n'
-  printf -- '- Every binary (`manvi`, `manvi-desktop`, and `anthropic-account`) has a CycloneDX SBOM beside it (`<binary>.sbom.cdx.json`); `SHA256SUMS` covers all binaries and SBOMs.\n'
+  printf -- '- Every binary (`manvi`, `manvi-desktop`, `anthropic-account`, and `manvi-proxy-bridge`) has a CycloneDX SBOM beside it (`<binary>.sbom.cdx.json`); `SHA256SUMS` covers all binaries, SBOMs, and contract assets (`manvi-contracts-%s.tgz` and `serve.ops.schema.json`).\n' "$contract_version"
   if [[ "$unsigned" == "1" ]]; then
     printf -- '- macOS: UNSIGNED (see above).\n'
   else
@@ -109,11 +114,18 @@ jq -n \
   }' > dist/PROVENANCE.json
 test -s dist/PROVENANCE.json
 
-files=("${binaries[@]}" "${sboms[@]}" dist/SHA256SUMS dist/PROVENANCE.json)
+files=("${binaries[@]}" "${sboms[@]}" "$contract_tarball" "$contract_schema" dist/SHA256SUMS dist/PROVENANCE.json)
 
 if [[ "$unsigned" != "1" ]]; then
   if [[ -n "${WAYLODE_RELEASE_MANIFEST_SIGNING_KEY:-}" ]]; then
-    node scripts/generate-sidecar-manifest.mjs \
+    devcouncil_dir="${DEVCOUNCIL_DIR:-$root/../DevCouncil}"
+    sidecar_generator="${devcouncil_dir}/scripts/generate-sidecar-manifest.mjs"
+    if [[ ! -f "$sidecar_generator" ]]; then
+      echo "missing canonical sidecar manifest generator at $sidecar_generator (run scripts/fetch-modules.sh first)" >&2
+      exit 1
+    fi
+    node "$sidecar_generator" \
+      --tool manvi \
       --tag "$RELEASE_TAG" \
       --artifacts dist \
       --out dist/waylode-sidecar-manifest.json \

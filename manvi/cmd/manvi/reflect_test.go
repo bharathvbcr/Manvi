@@ -10,6 +10,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/artifacts"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/session"
+	"github.com/bharathvbcr/Manvi/manvi/session/sessiontest"
 )
 
 const reflectGood = "<edits>\n- the hypothesis section was dropped by the budget | confounded | one session, other things changed too\n</edits>\n" +
@@ -123,7 +124,7 @@ func reflectSession(t *testing.T, repo string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := session.NewStore(filepath.Join(repo, ".devcouncil", "sessions")).Save(id, log); err != nil {
+	if _, err := sessiontest.NewStore(t, filepath.Join(repo, ".devcouncil", "sessions")).Save(id, log); err != nil {
 		t.Fatal(err)
 	}
 	return id
