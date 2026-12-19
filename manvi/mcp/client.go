@@ -508,6 +508,7 @@ func newClientWithContext(ctx context.Context, cfg ServerConfig) (*Client, error
 			cSpec := sandbox.ContainerSpec{
 				WorktreeRoot:           worktreeRoot,
 				WritableRoots:          effPolicy.WritableRoots,
+				AutoDiscoverSecrets:    true,
 				Runtime:                effPolicy.Runtime,
 				Image:                  cfg.Sandbox.Image,
 				Limits:                 effPolicy.Limits,
