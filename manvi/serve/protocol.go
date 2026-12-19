@@ -377,6 +377,12 @@ type HelloResult struct {
 	// field (or a server with no strict operations configured); hosts must not
 	// infer leniency when absent from an older binary.
 	StrictOps []string `json:"strict_ops,omitempty"`
+	// ContractDigest is the lowercase hex SHA-256 digest of
+	// contracts/serve.ops.schema.json compiled into this build. Hosts compare it
+	// against their own compiled copy to catch field-level contract drift at
+	// handshake time rather than silently mis-decoding responses. Absent on
+	// older builds that predate contract digest reporting.
+	ContractDigest string `json:"contract_digest,omitempty"`
 }
 
 // OpLimit is one op's lane and server-side deadline.

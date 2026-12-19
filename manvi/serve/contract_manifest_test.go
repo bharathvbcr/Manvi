@@ -3,6 +3,7 @@ package serve
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -30,7 +31,7 @@ func TestEmbeddedContractManifestMatchesSharedPackage(t *testing.T) {
 }
 
 func TestHelloReportsContractVersionAndDigest(t *testing.T) {
-	srv := NewServer(Options{Posture: PostureHost})
+	srv := New(io.Discard, Options{Posture: PostureHost})
 	rawParams, err := json.Marshal(HelloParams{Protocol: ProtocolVersion, Host: "test-host"})
 	if err != nil {
 		t.Fatalf("marshal hello params: %v", err)

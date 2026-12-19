@@ -2035,6 +2035,11 @@
           "required": false,
           "omitempty": true
         },
+        "contract_digest": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
         "contract_manifest_digest": {
           "type": "string",
           "required": false,

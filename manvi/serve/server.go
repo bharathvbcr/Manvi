@@ -732,6 +732,7 @@ func (s *Server) hello(raw json.RawMessage) (res any, opErr *Error) {
 		WithheldProviderEnv:          capability.WithheldProviderEnv,
 		AssistCallerClasses:          assistCallerClasses,
 		StrictOps:                    s.router.strictOps(),
+		ContractDigest:               ContractDigest(),
 	}, nil
 }
 
