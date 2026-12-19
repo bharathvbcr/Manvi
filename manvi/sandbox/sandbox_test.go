@@ -3057,3 +3057,146 @@ func seccompShimFilterPath(t *testing.T, argv []string) string {
 	t.Fatalf("argv carries no seccomp shim: %q", argv)
 	return ""
 }
+
+func TestWorkspaceSpecDenyReadAndDenyWriteSeatbeltAndBwrap(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX path semantics")
+	}
+	worktree := t.TempDir()
+	outside := t.TempDir()
+
+	// Create target files and directories inside worktree.
+	denyReadFile := filepath.Join(worktree, "private", "token.txt")
+	denyReadDir := filepath.Join(worktree, "vault")
+	denyWriteFile := filepath.Join(worktree, "config", "prod.yaml")
+	denyWriteDir := filepath.Join(worktree, "locked")
+	overlapFile := filepath.Join(worktree, "both.txt")
+
+	for _, dir := range []string{filepath.Dir(denyReadFile), denyReadDir, filepath.Dir(denyWriteFile), denyWriteDir} {
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, f := range []string{denyReadFile, denyWriteFile, overlapFile} {
+		if err := os.WriteFile(f, []byte("data\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Create symlink escapes for negative tests.
+	symlinkFile := filepath.Join(worktree, "escape-file")
+	outsideFile := filepath.Join(outside, "host-secret.txt")
+	if err := os.WriteFile(outsideFile, []byte("secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideFile, symlinkFile); err != nil {
+		t.Fatal(err)
+	}
+	symlinkDir := filepath.Join(worktree, "escape-dir")
+	if err := os.Symlink(outside, symlinkDir); err != nil {
+		t.Fatal(err)
+	}
+
+	spec := WorkspaceSpec{
+		WorktreeRoot: worktree,
+		DenyRead:     []string{"private/token.txt", denyReadDir, "both.txt"},
+		DenyWrite:    []string{"config/prod.yaml", denyWriteDir, "both.txt"},
+	}
+
+	prepared, err := PrepareWorkspaceSpec(context.Background(), spec, nil)
+	if err != nil {
+		t.Fatalf("PrepareWorkspaceSpec: %v", err)
+	}
+
+	realWorktree := prepared.WorktreeRoot
+	realDenyReadFile := filepath.Join(realWorktree, "private", "token.txt")
+	realDenyReadDir := filepath.Join(realWorktree, "vault")
+	realDenyWriteFile := filepath.Join(realWorktree, "config", "prod.yaml")
+	realDenyWriteDir := filepath.Join(realWorktree, "locked")
+	realOverlapFile := filepath.Join(realWorktree, "both.txt")
+
+	// Verify Seatbelt SBPL renders explicit DenyRead and DenyWrite rules.
+	profile, err := BuildSeatbeltProfile(prepared)
+	if err != nil {
+		t.Fatalf("BuildSeatbeltProfile: %v", err)
+	}
+	for _, want := range []string{
+		"(deny file-read* file-write* file-link file-clone",
+		"(literal \"" + realDenyReadFile + "\")",
+		"(literal \"" + realOverlapFile + "\")",
+		"(subpath \"" + realDenyReadDir + "\")",
+		"(deny file-write* file-write-unlink file-link file-clone",
+		"(literal \"" + realDenyWriteFile + "\")",
+		"(subpath \"" + realDenyWriteDir + "\")",
+	} {
+		if !strings.Contains(profile, want) {
+			t.Errorf("Seatbelt profile missing %q:\n%s", want, profile)
+		}
+	}
+
+	// Verify bwrap args render --ro-bind /dev/null and --tmpfs/--remount-ro for
+	// DenyRead, and --ro-bind <p> <p> for DenyWrite without undoing DenyRead on overlap.
+	bwrapArgs, err := BuildBwrapArgs(prepared)
+	if err != nil {
+		t.Fatalf("BuildBwrapArgs: %v", err)
+	}
+	joined := strings.Join(bwrapArgs, " ")
+	for _, want := range []string{
+		"--ro-bind /dev/null " + realDenyReadFile,
+		"--ro-bind /dev/null " + realOverlapFile,
+		"--tmpfs " + realDenyReadDir + " --remount-ro " + realDenyReadDir,
+		"--ro-bind " + realDenyWriteFile + " " + realDenyWriteFile,
+		"--ro-bind " + realDenyWriteDir + " " + realDenyWriteDir,
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("bwrap args missing %q:\n%s", want, joined)
+		}
+	}
+	// Overlap file must stay masked with /dev/null, never re-exposed with --ro-bind <file> <file>.
+	if strings.Contains(joined, "--ro-bind "+realOverlapFile+" "+realOverlapFile) {
+		t.Errorf("bwrap args re-exposed overlapping DenyRead+DenyWrite file:\n%s", joined)
+	}
+
+	// Verify fail-closed validation rejects malformed syntax, NUL bytes, and symlink escapes.
+	badInputs := []struct {
+		name string
+		spec WorkspaceSpec
+	}{
+		{"empty", WorkspaceSpec{WorktreeRoot: worktree, DenyRead: []string{""}}},
+		{"whitespace", WorkspaceSpec{WorktreeRoot: worktree, DenyWrite: []string{"   "}}},
+		{"nul-byte", WorkspaceSpec{WorktreeRoot: worktree, DenyRead: []string{"bad\x00path"}}},
+		{"control-char", WorkspaceSpec{WorktreeRoot: worktree, DenyWrite: []string{"bad\npath"}}},
+		{"glob-star", WorkspaceSpec{WorktreeRoot: worktree, DenyRead: []string{"*.env"}}},
+		{"glob-bracket", WorkspaceSpec{WorktreeRoot: worktree, DenyWrite: []string{"config/[ab].yaml"}}},
+		{"relative-escape", WorkspaceSpec{WorktreeRoot: worktree, DenyRead: []string{"../outside"}}},
+		{"symlink-target", WorkspaceSpec{WorktreeRoot: worktree, DenyRead: []string{"escape-file"}}},
+		{"symlink-dir-escape", WorkspaceSpec{WorktreeRoot: worktree, DenyWrite: []string{"escape-dir/host-secret.txt"}}},
+	}
+	for _, tc := range badInputs {
+		t.Run("reject-"+tc.name, func(t *testing.T) {
+			if _, err := PrepareWorkspaceSpec(context.Background(), tc.spec, nil); err == nil {
+				t.Errorf("PrepareWorkspaceSpec(%s) succeeded, want error", tc.name)
+			}
+			if _, err := BuildSeatbeltProfile(tc.spec); err == nil {
+				t.Errorf("BuildSeatbeltProfile(%s) succeeded, want error", tc.name)
+			}
+			if _, err := BuildBwrapArgs(tc.spec); err == nil {
+				t.Errorf("BuildBwrapArgs(%s) succeeded, want error", tc.name)
+			}
+		})
+	}
+
+	// Verify bwrap fails closed on absent DenyRead and absent writable DenyWrite paths.
+	if _, err := BuildBwrapArgs(WorkspaceSpec{
+		WorktreeRoot: worktree,
+		DenyRead:     []string{"does-not-exist.txt"},
+	}); err == nil {
+		t.Error("BuildBwrapArgs accepted absent DenyRead path, want fail-closed error")
+	}
+	if _, err := BuildBwrapArgs(WorkspaceSpec{
+		WorktreeRoot: worktree,
+		DenyWrite:    []string{"does-not-exist-writable.txt"},
+	}); err == nil {
+		t.Error("BuildBwrapArgs accepted absent writable DenyWrite path, want fail-closed error")
+	}
+}

@@ -534,6 +534,8 @@ type ContainerSpec struct {
 	WorktreeRoot           string
 	ReadOnly               bool
 	WritableRoots          []string
+	DenyRead               []string
+	DenyWrite              []string
 	GitCommonDir           string
 	GitDir                 string
 	HooksPath              string
@@ -650,6 +652,127 @@ func buildContainerRunArgsForOS(kind ContainerRuntimeKind, spec ContainerSpec, e
 		mounts = append(mounts, proxyBridgeMount)
 	}
 
+	// Enforce explicit DenyRead and DenyWrite rules inside the container.
+	// Any deny path that lies outside mounted roots, is absent/symlinked when
+	// needed for an overlay, or contains mount-option separators fails closed.
+	var tmpfsMounts []string
+	if len(spec.DenyRead) > 0 || len(spec.DenyWrite) > 0 {
+		homeDir, _ := os.UserHomeDir()
+		canonWorktree := resolveExistingPrefix(filepath.Clean(spec.WorktreeRoot))
+		type mountedRoot struct {
+			canonHost    string
+			containerDst string
+			readOnly     bool
+		}
+		mountedRoots := []mountedRoot{{
+			canonHost:    canonWorktree,
+			containerDst: workspaceFolder,
+			readOnly:     spec.ReadOnly,
+		}}
+		if !spec.ReadOnly {
+			for _, extra := range dedupeSorted(spec.WritableRoots) {
+				if extra == "" || extra == spec.WorktreeRoot {
+					continue
+				}
+				mountedRoots = append(mountedRoots, mountedRoot{
+					canonHost:    resolveExistingPrefix(filepath.Clean(extra)),
+					containerDst: extra,
+					readOnly:     false,
+				})
+			}
+		}
+		mapHostToContainer := func(hostPath string) (string, bool, bool) {
+			for _, mr := range mountedRoots {
+				if isCleanedPathWithin(hostPath, mr.canonHost) {
+					rel, err := filepath.Rel(mr.canonHost, hostPath)
+					if err != nil {
+						return "", false, false
+					}
+					if rel == "." {
+						return mr.containerDst, mr.readOnly, true
+					}
+					return strings.TrimRight(mr.containerDst, "/") + "/" + filepath.ToSlash(rel), mr.readOnly, true
+				}
+			}
+			return "", false, false
+		}
+
+		var maskedReadDirs []string
+		maskedReadFiles := map[string]bool{}
+		if len(spec.DenyRead) > 0 {
+			denyReadPaths, dErr := normalizeDenyPaths("deny_read", spec.DenyRead, spec.WorktreeRoot, homeDir)
+			if dErr != nil {
+				return nil, dErr
+			}
+			for _, p := range denyReadPaths {
+				if strings.ContainsAny(p, ":,") {
+					return nil, fmt.Errorf("sandbox: container deny_read path %q contains invalid mount separator", p)
+				}
+				if p == canonWorktree {
+					return nil, fmt.Errorf("sandbox: container backend cannot enforce deny_read on worktree root %q", p)
+				}
+				cPath, _, ok := mapHostToContainer(p)
+				if !ok {
+					return nil, fmt.Errorf("sandbox: container backend cannot enforce deny_read path %q outside mounted workspace", p)
+				}
+				if strings.ContainsAny(cPath, ":,") {
+					return nil, fmt.Errorf("sandbox: container deny_read target %q contains invalid mount separator", cPath)
+				}
+				if isPathWithinAny(p, maskedReadDirs) {
+					continue
+				}
+				info, sErr := os.Lstat(p)
+				if sErr != nil {
+					return nil, fmt.Errorf("sandbox: container backend cannot enforce absent deny_read path %q: %w", p, sErr)
+				}
+				if info.Mode()&os.ModeSymlink != 0 {
+					return nil, fmt.Errorf("sandbox: container backend cannot enforce symlinked deny_read path %q", p)
+				}
+				if info.IsDir() {
+					tmpfsMounts = append(tmpfsMounts, cPath+":ro")
+					maskedReadDirs = append(maskedReadDirs, p)
+				} else {
+					mounts = append(mounts, fmt.Sprintf("/dev/null:%s:ro", cPath))
+					maskedReadFiles[p] = true
+				}
+			}
+		}
+
+		var roWriteDirs []string
+		if len(spec.DenyWrite) > 0 {
+			denyWritePaths, dErr := normalizeDenyPaths("deny_write", spec.DenyWrite, spec.WorktreeRoot, homeDir)
+			if dErr != nil {
+				return nil, dErr
+			}
+			for _, p := range denyWritePaths {
+				if strings.ContainsAny(p, ":,") {
+					return nil, fmt.Errorf("sandbox: container deny_write path %q contains invalid mount separator", p)
+				}
+				cPath, rootRO, ok := mapHostToContainer(p)
+				if !ok {
+					return nil, fmt.Errorf("sandbox: container backend cannot enforce deny_write path %q outside mounted workspace", p)
+				}
+				if strings.ContainsAny(cPath, ":,") {
+					return nil, fmt.Errorf("sandbox: container deny_write target %q contains invalid mount separator", cPath)
+				}
+				if rootRO || maskedReadFiles[p] || isPathWithinAny(p, maskedReadDirs) || isPathWithinAny(p, roWriteDirs) {
+					continue
+				}
+				info, sErr := os.Lstat(p)
+				if sErr != nil {
+					return nil, fmt.Errorf("sandbox: container backend cannot enforce absent deny_write path %q: %w", p, sErr)
+				}
+				if info.Mode()&os.ModeSymlink != 0 {
+					return nil, fmt.Errorf("sandbox: container backend cannot enforce symlinked deny_write path %q", p)
+				}
+				mounts = append(mounts, fmt.Sprintf("%s:%s:ro", p, cPath))
+				if info.IsDir() {
+					roWriteDirs = append(roWriteDirs, p)
+				}
+			}
+		}
+	}
+
 	if err := ValidateContainerMounts(mounts, spec.GitCommonDir); err != nil {
 		return nil, err
 	}
@@ -685,6 +808,9 @@ func buildContainerRunArgsForOS(kind ContainerRuntimeKind, spec ContainerSpec, e
 
 	for _, m := range mounts {
 		args = append(args, "--volume", m)
+	}
+	for _, tm := range tmpfsMounts {
+		args = append(args, "--tmpfs", tm)
 	}
 
 	if strings.TrimSpace(envFilePath) != "" {
