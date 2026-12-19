@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -192,6 +193,13 @@ func (s *Store) openDB(create bool) (*sql.DB, error) {
 // restrictDBFiles sets the database and its WAL and shared-memory files to 0600.
 // The latter two exist only while a connection is open, so a missing one is fine.
 func restrictDBFiles(dbFile string) error {
+	if runtime.GOOS == "windows" {
+		// Windows has no owner/group/other bits: os.Chmod only flips the
+		// read-only attribute, and it fails with a sharing violation on the
+		// -shm file SQLite holds open. The files take the ACL of the session
+		// directory, which sits in the user's profile.
+		return nil
+	}
 	for _, p := range []string{dbFile, dbFile + "-wal", dbFile + "-shm"} {
 		if err := os.Chmod(p, 0o600); err != nil && !errors.Is(err, os.ErrNotExist) { // #nosec G703 -- the store's database and its WAL and shm files, derived from dbPath
 			return fmt.Errorf("session: restricting %s to its owner: %w", p, err)
