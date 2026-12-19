@@ -1507,6 +1507,15 @@ def _cell_decoding_rates(cell, allow_legacy_zero=False):
     return {"malformed": None, "fallback": None, "repair": None}
 
 
+ERGONOMICS_METRIC_KEYS = (
+    "calls_to_first_useful_answer",
+    "wrong_tool_rate",
+    "grep_fallback_rate",
+    "tool_output_tokens",
+)
+ERGONOMICS_RATE_METRIC_KEYS = ("wrong_tool_rate", "grep_fallback_rate")
+
+
 def evaluate_regression_gate(
     report,
     baseline,
@@ -1518,6 +1527,8 @@ def evaluate_regression_gate(
     max_fallback_rate_increase=None,
     max_repair_rate_increase=None,
     max_starved_fraction=None,
+    require_ergonomics=False,
+    ergonomics_thresholds=None,
 ):
     """Evaluate a compare.py report against a baseline report, failing closed.
 
@@ -1577,6 +1588,18 @@ def evaluate_regression_gate(
         val = (metric_thresholds or {}).get(metric)
         if val is not None:
             active_thresholds[metric] = float(val)
+
+    active_erg_thresholds = {}
+    for metric in ERGONOMICS_METRIC_KEYS:
+        val = (ergonomics_thresholds or {}).get(metric)
+        if val is not None:
+            fval = float(val)
+            if not math.isfinite(fval) or fval < 0.0:
+                raise ValueError(
+                    f"ergonomics threshold for {metric} must be a finite number >= 0.0, "
+                    f"got {val!r}"
+                )
+            active_erg_thresholds[metric] = fval
 
     thresholds = {
         "malformed": (float(max_malformed_rate_increase)
@@ -1915,6 +1938,60 @@ def evaluate_regression_gate(
             entry["metrics"] = metric_verdicts
         cell_results[key] = entry
 
+    erg_report = report.get("ergonomics")
+    erg_cmp = erg_report.get("comparison") if isinstance(erg_report, dict) else None
+    has_erg_comparison = isinstance(erg_cmp, dict) and bool(erg_cmp)
+    erg_required = bool(require_ergonomics) or bool(active_erg_thresholds)
+    missing_ergonomics_comparison = False
+    ergonomics_regressed = []
+    erg_metric_verdicts = {}
+    if not has_erg_comparison:
+        if erg_required:
+            missing_ergonomics_comparison = True
+    else:
+        for metric in ERGONOMICS_METRIC_KEYS:
+            d = erg_cmp.get(metric)
+            tol = active_erg_thresholds.get(metric)
+            if not isinstance(d, dict):
+                if erg_required:
+                    missing_ergonomics_comparison = True
+                erg_metric_verdicts[metric] = {
+                    "status": "missing",
+                    "regressed": False,
+                    "direction": None,
+                    "crosses_zero": None,
+                    "delta_mean": None,
+                    "ci95": None,
+                    "max_increase": tol,
+                }
+                continue
+            direction = d.get("direction")
+            crosses_zero = d.get("crosses_zero")
+            delta_mean = _finite_number(d.get("mean"))
+            ci = d.get("ci95")
+            ci_lo = _finite_number(ci[0]) if isinstance(ci, (list, tuple)) and len(ci) >= 2 else None
+            ci_hi = _finite_number(ci[1]) if isinstance(ci, (list, tuple)) and len(ci) >= 2 else None
+            significant_increase = bool(direction == "increase" and crosses_zero is False)
+            if tol is None:
+                m_regressed = significant_increase
+            elif ci_lo is not None:
+                m_regressed = bool(significant_increase and ci_lo > tol + eps)
+            else:
+                m_regressed = bool(
+                    significant_increase and delta_mean is not None and delta_mean > tol + eps
+                )
+            if m_regressed:
+                ergonomics_regressed.append(metric)
+            erg_metric_verdicts[metric] = {
+                "status": "regressed" if m_regressed else "pass",
+                "regressed": m_regressed,
+                "direction": direction,
+                "crosses_zero": crosses_zero,
+                "delta_mean": delta_mean,
+                "ci95": [ci_lo, ci_hi] if (ci_lo is not None and ci_hi is not None) else None,
+                "max_increase": tol,
+            }
+
     has_drift = bool(contrast_drifts or baseline_drifts)
     failure_reasons = []
     if not cur_cells:
@@ -1943,6 +2020,10 @@ def evaluate_regression_gate(
         failure_reasons.append("tool_call_decoding_regression")
     if starved_exceeded_cells:
         failure_reasons.append("excessive_starvation")
+    if missing_ergonomics_comparison:
+        failure_reasons.append("missing_ergonomics_comparison")
+    if ergonomics_regressed:
+        failure_reasons.append("ergonomics_regression")
 
     return {
         "passed": len(failure_reasons) == 0,
@@ -1974,6 +2055,16 @@ def evaluate_regression_gate(
         "missing_baseline_metrics": missing_baseline_metrics,
         "unmeasurable_metrics": unmeasurable_metrics,
         "regressed_metrics": regressed_metrics,
+        "ergonomics_regressed_metrics": ergonomics_regressed,
+        "ergonomics": {
+            "required": bool(require_ergonomics),
+            "present": has_erg_comparison,
+            "passed": not missing_ergonomics_comparison and not ergonomics_regressed,
+            "missing_comparison": missing_ergonomics_comparison,
+            "regressed_metrics": ergonomics_regressed,
+            "thresholds": active_erg_thresholds,
+            "metrics": erg_metric_verdicts,
+        },
         "cells": cell_results,
     }
 
@@ -2103,6 +2194,19 @@ def _print_regression_gate(gate):
             frac_s = f"{100 * frac:.1f}%" if frac is not None else "n/a"
             parts.append(f"{key}={frac_s} (n_starved={c.get('n_starved', 0)})")
         print(f"\n  EXCESSIVE STARVATION (limit {lim_s}): " + ", ".join(parts))
+    erg_gate = gate.get("ergonomics") or {}
+    if erg_gate.get("missing_comparison"):
+        print("\n  MISSING ERGONOMICS COMPARISON: --require-ergonomics or ergonomics threshold set without a valid comparison block")
+    if erg_gate.get("regressed_metrics"):
+        parts = []
+        for m in erg_gate["regressed_metrics"]:
+            mv = (erg_gate.get("metrics") or {}).get(m) or {}
+            dm = mv.get("delta_mean")
+            ci = mv.get("ci95")
+            dm_s = f"{dm:+.4f}" if dm is not None else "n/a"
+            ci_s = f"[{ci[0]:+.4f}, {ci[1]:+.4f}]" if ci else "[n/a]"
+            parts.append(f"{m} (delta={dm_s}, 95% CI {ci_s})")
+        print("\n  ERGONOMICS REGRESSED METRICS: " + ", ".join(parts))
     verdict = "PASS" if gate["passed"] else f"FAIL ({', '.join(gate['failure_reasons'])})"
     print(f"\n  verdict: {verdict}")
 
@@ -2235,8 +2339,24 @@ def main():
                     help="candidate arm label within --ergonomics-dir for paired comparison.")
     ap.add_argument("--ergonomics-json", default="", metavar="PATH",
                     help="optional precomputed ergonomics JSON report to merge into report['ergonomics'].")
+    ap.add_argument("--ergonomics-baseline-json", default="", metavar="PATH",
+                    help="optional committed baseline ergonomics.v1 JSON report for paired comparison against candidate transcripts.")
     ap.add_argument("--ergonomics-timeout", type=float, default=600.0, metavar="SECONDS",
                     help="wall-clock bound on --ergonomics-cli (default 600); a timeout or non-zero exit fails the run.")
+    ap.add_argument("--require-ergonomics", action="store_true",
+                    help="fail the regression gate with missing_ergonomics_comparison when ergonomics data is absent or lacks a comparison block.")
+    ap.add_argument("--max-calls-to-first-useful-increase", type=float, default=None,
+                    metavar="FLOAT",
+                    help="optional tolerance for ergonomics calls_to_first_useful_answer increase (must be >= 0.0).")
+    ap.add_argument("--max-wrong-tool-rate-increase", type=float, default=None,
+                    metavar="FLOAT",
+                    help="optional tolerance for ergonomics wrong_tool_rate increase (fraction in [0.0, 1.0]).")
+    ap.add_argument("--max-grep-fallback-rate-increase", type=float, default=None,
+                    metavar="FLOAT",
+                    help="optional tolerance for ergonomics grep_fallback_rate increase (fraction in [0.0, 1.0]).")
+    ap.add_argument("--max-tool-output-tokens-increase", type=float, default=None,
+                    metavar="FLOAT",
+                    help="optional tolerance for ergonomics tool_output_tokens increase (must be >= 0.0).")
     ap.add_argument("--fail-on-noise-floor", action="store_true",
                     help="exit 1 when any DevMap lift comparison fails the "
                          "identical-repeat noise-floor gate.")
@@ -2273,6 +2393,22 @@ def main():
         if flag_val is not None and (not math.isfinite(flag_val) or not (0.0 <= flag_val <= 1.0)):
             print(f"{flag_name} must be a finite number in [0.0, 1.0]", file=sys.stderr)
             raise SystemExit(2)
+    ergonomics_thresholds = {}
+    for flag_name, metric, flag_val in (
+        ("--max-calls-to-first-useful-increase", "calls_to_first_useful_answer", args.max_calls_to_first_useful_increase),
+        ("--max-wrong-tool-rate-increase", "wrong_tool_rate", args.max_wrong_tool_rate_increase),
+        ("--max-grep-fallback-rate-increase", "grep_fallback_rate", args.max_grep_fallback_rate_increase),
+        ("--max-tool-output-tokens-increase", "tool_output_tokens", args.max_tool_output_tokens_increase),
+    ):
+        if flag_val is not None:
+            if metric in ERGONOMICS_RATE_METRIC_KEYS:
+                if not math.isfinite(flag_val) or not (0.0 <= flag_val <= 1.0):
+                    print(f"{flag_name} must be a finite number in [0.0, 1.0]", file=sys.stderr)
+                    raise SystemExit(2)
+            elif not math.isfinite(flag_val) or flag_val < 0.0:
+                print(f"{flag_name} must be a finite number >= 0.0", file=sys.stderr)
+                raise SystemExit(2)
+            ergonomics_thresholds[metric] = flag_val
     if args.fail_on_regression and not args.baseline:
         print("--fail-on-regression requires --baseline <path>", file=sys.stderr)
         raise SystemExit(2)
@@ -2366,19 +2502,6 @@ def main():
             reference_config=ref_cfg)
     except CellMergeError as e:
         _refuse(e)
-    gate = None
-    if baseline is not None:
-        gate = evaluate_regression_gate(
-            report, baseline, max_drop=args.max_drop,
-            allow_drift=args.allow_drift,
-            metric_thresholds=metric_thresholds,
-            wall_s_abs_tolerance=args.max_wall_s_abs,
-            max_malformed_rate_increase=args.max_malformed_rate_increase,
-            max_fallback_rate_increase=args.max_fallback_rate_increase,
-            max_repair_rate_increase=args.max_repair_rate_increase,
-            max_starved_fraction=args.max_starved_fraction)
-        report["regression_gate"] = gate
-        _print_regression_gate(gate)
     try:
         ergonomics = load_ergonomics_report(
             ergonomics_cli=args.ergonomics_cli,
@@ -2389,12 +2512,28 @@ def main():
             ergonomics_candidate_dir=args.ergonomics_candidate_dir,
             ergonomics_baseline_arm=args.ergonomics_baseline_arm,
             ergonomics_candidate_arm=args.ergonomics_candidate_arm,
+            ergonomics_baseline_json=args.ergonomics_baseline_json,
         )
     except ErgonomicsError as e:
         raise SystemExit(f"error: {e}")
     if ergonomics is not None:
         report["ergonomics"] = ergonomics
         _print_ergonomics_summary(ergonomics)
+    gate = None
+    if baseline is not None:
+        gate = evaluate_regression_gate(
+            report, baseline, max_drop=args.max_drop,
+            allow_drift=args.allow_drift,
+            metric_thresholds=metric_thresholds,
+            wall_s_abs_tolerance=args.max_wall_s_abs,
+            max_malformed_rate_increase=args.max_malformed_rate_increase,
+            max_fallback_rate_increase=args.max_fallback_rate_increase,
+            max_repair_rate_increase=args.max_repair_rate_increase,
+            max_starved_fraction=args.max_starved_fraction,
+            require_ergonomics=args.require_ergonomics,
+            ergonomics_thresholds=ergonomics_thresholds)
+        report["regression_gate"] = gate
+        _print_regression_gate(gate)
     if args.json_out:
         write_report(report, args.json_out)
         print(f"\nwrote {args.json_out}")
