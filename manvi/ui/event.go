@@ -163,10 +163,12 @@ type Event struct {
 	// Session fields.
 	// SessionID is the session this run appends to. session.start carries it so
 	// a consumer can join the stream to the id printed on stderr.
-	SessionID string `json:"session_id,omitempty"`
-	TaskID    string `json:"task_id,omitempty"`
-	Posture   string `json:"posture,omitempty"`
-	Model     string `json:"model,omitempty"`
+	SessionID     string `json:"session_id,omitempty"`
+	TaskID        string `json:"task_id,omitempty"`
+	Posture       string `json:"posture,omitempty"`
+	Model         string `json:"model,omitempty"`
+	WorkspaceRoot string `json:"workspace_root,omitempty"`
+	GitBranch     string `json:"git_branch,omitempty"`
 
 	// Usage.
 	InputTokens  int `json:"input_tokens,omitempty"`
