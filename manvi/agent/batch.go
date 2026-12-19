@@ -3,6 +3,7 @@ package agent
 import (
 	"bytes"
 	"context"
+	stdjson "encoding/json"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
@@ -15,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bharathvbcr/Manvi/manvi/internal/schemaval"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
@@ -464,29 +466,44 @@ func schemaPropertyNames(raw []byte) []string {
 	return names
 }
 
-// validateInnerArgs validates a batch inner call's JSON object arguments
-// against the target tool's InputSchema subset (type, properties, required,
-// additionalProperties). It returns "" when valid or when the schema uses
-// unsupported keywords (falling back to object-only validation).
-func validateInnerArgs(name string, schema llm.ToolSchema, args jsontext.Value) string {
+// validateInnerArgs normalizes and validates a batch inner call's JSON object
+// arguments against the target tool's InputSchema using the shared schemaval
+// normalization rules before checking the supported schema subset (type,
+// properties, required, additionalProperties). It returns (normalizedArgs, "")
+// when valid or when the schema uses unsupported keywords (falling back to
+// object-only validation).
+func validateInnerArgs(name string, schema llm.ToolSchema, args jsontext.Value) (jsontext.Value, string) {
 	trimmed := bytes.TrimSpace(schema.InputSchema)
 	if len(trimmed) == 0 {
-		return ""
+		return args, ""
 	}
 	var root map[string]any
 	if err := json.Unmarshal(trimmed, &root); err != nil {
-		return ""
+		return args, ""
+	}
+	if compiled, err := schemaval.CompileInputSchema(name, stdjson.RawMessage(trimmed)); err == nil && compiled != nil {
+		val, decErr := schemaval.DecodeStrictArguments(stdjson.RawMessage(args))
+		if decErr != nil {
+			return args, fmt.Sprintf("invalid args for %s: %v", name, decErr)
+		}
+		if normalized, changed := compiled.Normalize(val); changed {
+			raw, mErr := stdjson.Marshal(normalized)
+			if mErr != nil {
+				return args, fmt.Sprintf("invalid args for %s: %v", name, mErr)
+			}
+			args = jsontext.Value(raw)
+		}
 	}
 	if hasUnsupportedSchemaKeyword(root) {
-		return ""
+		return args, ""
 	}
 	if rootType, ok := root["type"].(string); ok && rootType != "object" {
-		return ""
+		return args, ""
 	}
 
 	var obj map[string]jsontext.Value
 	if err := json.Unmarshal([]byte(args), &obj); err != nil {
-		return fmt.Sprintf("invalid args for %s: %v", name, err)
+		return args, fmt.Sprintf("invalid args for %s: %v", name, err)
 	}
 
 	props, _ := root["properties"].(map[string]any)
@@ -567,13 +584,13 @@ func validateInnerArgs(name string, schema llm.ToolSchema, args jsontext.Value) 
 	}
 
 	if len(reasons) == 0 {
-		return ""
+		return args, ""
 	}
 	suffix := " (no parameters allowed)"
 	if len(allowed) > 0 {
 		suffix = fmt.Sprintf(" (allowed parameters: %s)", strings.Join(allowed, ", "))
 	}
-	return fmt.Sprintf("invalid args for %s: %s%s", name, strings.Join(reasons, "; "), suffix)
+	return args, fmt.Sprintf("invalid args for %s: %s%s", name, strings.Join(reasons, "; "), suffix)
 }
 
 func formatKeyList(prefix string, keys []string) string {

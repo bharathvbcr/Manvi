@@ -1184,3 +1184,71 @@ func TestBatchRepeatRefusalMentionsWorkspaceChange(t *testing.T) {
 		t.Fatalf("expected batch repeat refusal to mention workspace change:\n%s", text)
 	}
 }
+
+func TestBatchNormalizesOptionalNullsAndQuotedScalars(t *testing.T) {
+	h := build(t, []replay.Turn{
+		toolTurn("b1", tools.BatchToolName, `{"calls":[
+			{"tool":"read_chunk","args":{"path":"main.go","offset":"10","limit":"50","ratio":"0.5","raw":"true","filter":null}},
+			{"tool":"read_chunk","args":{"path":null,"limit":"bad"}}
+		]}`),
+		textTurn("done"),
+	}, nil)
+	withBatch(t, h)
+
+	var gotArgs []byte
+	if err := h.tools.Register(tools.Tool{
+		Schema: llm.ToolSchema{
+			Name:        "read_chunk",
+			Description: "read a chunk",
+			InputSchema: []byte(`{
+				"type":"object",
+				"required":["path"],
+				"additionalProperties":false,
+				"properties":{
+					"path":{"type":"string"},
+					"offset":{"type":"integer"},
+					"limit":{"type":"integer"},
+					"ratio":{"type":"number"},
+					"raw":{"type":"boolean"},
+					"filter":{"type":"string"}
+				}
+			}`),
+		},
+		ReadOnly:  true,
+		Batchable: true,
+		Handler: func(_ context.Context, call tools.Call) tools.Result {
+			gotArgs = append([]byte(nil), call.Arguments...)
+			return tools.Result{Text: "chunk-ok\n"}
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := h.loop.Run(context.Background(), userMsg("go")); err != nil {
+		t.Fatal(err)
+	}
+	resText := toolResults(t, h)["b1"]
+	if !strings.Contains(resText, "chunk-ok") {
+		t.Fatalf("first batch item should have been normalized and executed:\n%s", resText)
+	}
+	if !strings.Contains(resText, "refused, not run") {
+		t.Fatalf("second batch item with required null should have been refused:\n%s", resText)
+	}
+
+	var decoded struct {
+		Path   string  `json:"path"`
+		Offset int     `json:"offset"`
+		Limit  int     `json:"limit"`
+		Ratio  float64 `json:"ratio"`
+		Raw    bool    `json:"raw"`
+	}
+	if err := json.Unmarshal(gotArgs, &decoded); err != nil {
+		t.Fatalf("handler received unparseable normalized batch args %q: %v", string(gotArgs), err)
+	}
+	if decoded.Path != "main.go" || decoded.Offset != 10 || decoded.Limit != 50 || decoded.Ratio != 0.5 || !decoded.Raw {
+		t.Fatalf("unexpected normalized batch args %q -> %+v", string(gotArgs), decoded)
+	}
+	if strings.Contains(string(gotArgs), `"filter"`) {
+		t.Errorf("optional null field filter should be omitted from normalized batch args: %s", string(gotArgs))
+	}
+}

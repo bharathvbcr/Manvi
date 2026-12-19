@@ -196,6 +196,13 @@ type Result struct {
 	// tells an operator a gate contained something when nothing was contained.
 	// Only the gate knows, so only the gate sets this.
 	Blocked bool
+	// SchemaError reports that the call failed JSON argument decoding or schema
+	// validation before reaching the tool handler (or inner MCP tool schema
+	// validation). Always paired with IsError=true, Blocked=false, and Rule="".
+	// The agent loop feeds these rejections into malformedCtrl so repeated
+	// unrecoverable schema failures trigger effort escalation, tool narrowing,
+	// or exhaustion recovery.
+	SchemaError bool
 	// Denials carries structured refusal records for tools that evaluate
 	// multiple gated targets in one call (such as an all-servers MCP survey).
 	// When non-empty, Loop.recordPolicy records one session.PolicyDenied event
@@ -2013,7 +2020,8 @@ func (r *Registry) ValidateCall(name string, raw json.RawMessage) *Result {
 	if !ok {
 		return nil
 	}
-	return validateToolArgs(context.Background(), tool, Call{Name: name, Arguments: raw})
+	_, invalid := validateToolArgs(context.Background(), tool, Call{Name: name, Arguments: raw})
+	return invalid
 }
 
 // dispatch runs the handler for call and sets invoked just before it does.
@@ -2045,9 +2053,11 @@ func (r *Registry) dispatch(ctx context.Context, call Call, override Handler, in
 	// envelope and each item individually so one malformed item is refused
 	// without aborting valid sibling lookups.
 	if !(call.Name == BatchToolName && override != nil) {
-		if invalid := validateToolArgs(ctx, tool, call); invalid != nil {
+		normArgs, invalid := validateToolArgs(ctx, tool, call)
+		if invalid != nil {
 			return *invalid
 		}
+		call.Arguments = normArgs
 	}
 	fn := tool.Handler
 	if override != nil {

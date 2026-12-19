@@ -1055,17 +1055,14 @@ func (r *Registry) gateMCPAccess(ctx context.Context, verb, target string) (poli
 }
 
 // decodeMCPCallArguments decodes the arguments field of mcp_call_tool.
-// Omitted or empty arguments default to an empty JSON object ({}). A single
-// layer of stringified JSON object (e.g. "{\"k\":\"v\"}") is unwrapped and
-// strictly decoded; null, double-encoded strings, arrays, primitives, and
-// malformed or duplicate-key JSON are rejected.
+// Omitted, empty, or explicit JSON null arguments default to an empty JSON
+// object ({}). A single layer of stringified JSON object (e.g. "{\"k\":\"v\"}")
+// is unwrapped and strictly decoded; stringified "null", double-encoded strings,
+// arrays, primitives, and malformed or duplicate-key JSON are rejected.
 func decodeMCPCallArguments(raw json.RawMessage) (map[string]any, error) {
 	rawArgs := bytes.TrimSpace(raw)
-	if len(rawArgs) == 0 {
+	if len(rawArgs) == 0 || bytes.Equal(rawArgs, []byte("null")) {
 		return map[string]any{}, nil
-	}
-	if bytes.Equal(rawArgs, []byte("null")) {
-		return nil, errors.New("arguments must be a JSON object, not null")
 	}
 	if rawArgs[0] == '"' {
 		var inner string
@@ -1122,7 +1119,9 @@ func (r *Registry) mcpCallTool(ctx context.Context, call tools.Call) tools.Resul
 
 	toolArgs, err := decodeMCPCallArguments(args.Arguments)
 	if err != nil {
-		return tools.Errorf("%v", err)
+		res := tools.Errorf("%v", err)
+		res.SchemaError = true
+		return res
 	}
 
 	mgr := r.getMCPManager()
@@ -1148,9 +1147,11 @@ func (r *Registry) mcpCallTool(ctx context.Context, call tools.Call) tools.Resul
 	var schemaWarning string
 	if len(toolDef.InputSchema) > 0 {
 		var valErr error
-		schemaWarning, valErr = mcp.ValidateToolArgumentsForWithWarning(args.ServerName, args.ToolName, toolDef.InputSchema, toolArgs)
+		toolArgs, schemaWarning, valErr = mcp.NormalizeAndValidateToolArgumentsForWithWarning(args.ServerName, args.ToolName, toolDef.InputSchema, toolArgs)
 		if valErr != nil {
-			return tools.Errorf("%s", valErr.Error())
+			res := tools.Errorf("%s", valErr.Error())
+			res.SchemaError = true
+			return res
 		}
 		if schemaWarning != "" {
 			mgr.RecordDiagnostic(args.ServerName, schemaWarning)

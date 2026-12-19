@@ -330,7 +330,7 @@ func TestCLIMCPCallToolMalformedPayloadsSkipPreflightWithoutSpawningServer(t *te
 		{name: "whitespace_tool_name", payload: `{"server_name":"dyn","tool_name":"   "}`},
 		{name: "unknown_field", payload: `{"server_name":"dyn","tool_name":"echo","extra":1}`},
 		{name: "duplicate_key", payload: `{"server_name":"dyn","server_name":"dyn","tool_name":"echo"}`},
-		{name: "null_arguments", payload: `{"server_name":"dyn","tool_name":"echo","arguments":null}`},
+		{name: "stringified_null_arguments", payload: `{"server_name":"dyn","tool_name":"echo","arguments":"null"}`},
 		{name: "array_arguments", payload: `{"server_name":"dyn","tool_name":"echo","arguments":[1,2]}`},
 		{name: "non_object_string_arguments", payload: `{"server_name":"dyn","tool_name":"echo","arguments":"hello"}`},
 	}

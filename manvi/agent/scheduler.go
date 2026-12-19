@@ -372,6 +372,9 @@ func (l *Loop) dispatchSegment(ctx context.Context, out *Outcome, tally *stepTal
 			return err
 		}
 		if entry.task.ran {
+			if entry.task.result.SchemaError {
+				tally.schemaErrors++
+			}
 			l.account(out, tally, call.Name, call.Arguments, entry.task.result)
 		}
 		out.ToolCalls++
