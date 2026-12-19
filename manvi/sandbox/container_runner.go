@@ -548,6 +548,20 @@ type ContainerSpec struct {
 	AllowDevcontainer      bool
 	BreakGlassDevcontainer bool
 	WorkspaceFolder        string
+	// RepoSecretFiles and RepoSecretDirs hold resolved secret paths under
+	// WorktreeRoot to exclude from the staged container workspace. If empty
+	// and AutoDiscoverSecrets is true, WrapContainerCommand populates them
+	// using FindSecretPathsWithOptions.
+	RepoSecretFiles     []string
+	RepoSecretDirs      []string
+	AutoDiscoverSecrets bool
+	// SecretWalk optionally configures secret-path discovery when
+	// AutoDiscoverSecrets is true. The zero value preserves default pruning.
+	SecretWalk SecretWalkOptions
+
+	// stagedWorktreeRoot is populated internally by WrapContainerCommand with
+	// the secret-free temporary staging copy of WorktreeRoot.
+	stagedWorktreeRoot string
 }
 
 // BuildContainerRunArgs constructs validated OCI CLI arguments for `run`.
@@ -609,16 +623,21 @@ func buildContainerRunArgsForOS(kind ContainerRuntimeKind, spec ContainerSpec, e
 		workspaceFolder = "/workspace"
 	}
 
+	mountRoot := spec.WorktreeRoot
+	if strings.TrimSpace(spec.stagedWorktreeRoot) != "" {
+		mountRoot = spec.stagedWorktreeRoot
+	}
+
 	wsMode := "rw"
 	if spec.ReadOnly {
 		wsMode = "ro"
 	}
-	workspaceMount := fmt.Sprintf("%s:%s:%s", spec.WorktreeRoot, workspaceFolder, wsMode)
+	workspaceMount := fmt.Sprintf("%s:%s:%s", mountRoot, workspaceFolder, wsMode)
 	mounts := []string{workspaceMount}
 
 	if !spec.ReadOnly {
 		for _, extra := range dedupeSorted(spec.WritableRoots) {
-			if extra == "" || extra == spec.WorktreeRoot {
+			if extra == "" || extra == spec.WorktreeRoot || extra == mountRoot {
 				continue
 			}
 			mounts = append(mounts, fmt.Sprintf("%s:%s:rw", extra, extra))
@@ -628,7 +647,7 @@ func buildContainerRunArgsForOS(kind ContainerRuntimeKind, spec ContainerSpec, e
 	// Overlay git admin paths read-only inside the container workspace.
 	if !spec.ReadOnly {
 		for _, rel := range []string{".git/hooks", ".git/config", ".git/commondir", ".git/modules"} {
-			hostPath := filepath.Join(spec.WorktreeRoot, filepath.FromSlash(rel))
+			hostPath := filepath.Join(mountRoot, filepath.FromSlash(rel))
 			if _, err := os.Lstat(hostPath); err == nil {
 				containerPath := workspaceFolder + "/" + rel
 				mounts = append(mounts, fmt.Sprintf("%s:%s:ro", hostPath, containerPath))
@@ -636,8 +655,9 @@ func buildContainerRunArgsForOS(kind ContainerRuntimeKind, spec ContainerSpec, e
 		}
 		if spec.HooksPath != "" && isPathWithin(spec.HooksPath, spec.WorktreeRoot) {
 			if rel, err := filepath.Rel(spec.WorktreeRoot, spec.HooksPath); err == nil && !strings.HasPrefix(rel, "..") {
-				if _, err := os.Lstat(spec.HooksPath); err == nil {
-					mounts = append(mounts, fmt.Sprintf("%s:%s/%s:ro", spec.HooksPath, workspaceFolder, filepath.ToSlash(rel)))
+				stagedHooks := filepath.Join(mountRoot, rel)
+				if _, err := os.Lstat(stagedHooks); err == nil {
+					mounts = append(mounts, fmt.Sprintf("%s:%s/%s:ro", stagedHooks, workspaceFolder, filepath.ToSlash(rel)))
 				}
 			}
 		}
@@ -835,12 +855,19 @@ func WrapContainerCommand(ctx context.Context, spec ContainerSpec, argv []string
 		}
 	}
 
+	staged, err := stageContainerWorkspace(ctx, spec)
+	if err != nil {
+		return nil, err
+	}
+	spec.stagedWorktreeRoot = staged.stagedDir
+
 	envEntries := collectContainerEnv(spec.Env, devEnv, spec.Egress.Mode)
 	var envFile *EphemeralEnvFile
 	envFilePath := ""
 	if len(envEntries) > 0 {
 		envFile, err = CreateEphemeralEnvFile("oci", envEntries)
 		if err != nil {
+			_ = staged.Discard()
 			return nil, err
 		}
 		envFilePath = envFile.Path
@@ -848,6 +875,7 @@ func WrapContainerCommand(ctx context.Context, spec ContainerSpec, argv []string
 
 	runArgs, err := BuildContainerRunArgs(probe.Kind, spec, envFilePath, argv)
 	if err != nil {
+		_ = staged.Discard()
 		if envFile != nil {
 			_ = envFile.Close()
 		}
@@ -861,10 +889,12 @@ func WrapContainerCommand(ctx context.Context, spec ContainerSpec, argv []string
 	return &WrappedCommand{
 		Argv: fullArgv,
 		cleanup: func() error {
+			syncErr := staged.Close()
+			var envErr error
 			if envFile != nil {
-				return envFile.Close()
+				envErr = envFile.Close()
 			}
-			return nil
+			return errors.Join(syncErr, envErr)
 		},
 	}, nil
 }

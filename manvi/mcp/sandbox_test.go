@@ -559,4 +559,7 @@ func TestMCPSandboxContainerAllowlistPassesProxySocketPath(t *testing.T) {
 	if !captured.Egress.EnforcedByProxy {
 		t.Fatal("expected Egress.EnforcedByProxy to be true")
 	}
+	if !captured.AutoDiscoverSecrets {
+		t.Fatal("expected AutoDiscoverSecrets to be true for MCP PostureContainer")
+	}
 }
