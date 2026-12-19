@@ -1226,21 +1226,17 @@ var errCommandRootMissing = errors.New(
 		"without one the outside-root rung cannot run and `> /etc/sudoers` would read as an ordinary write")
 
 // checkFile evaluates one write.
-func (s *Server) checkFile(raw json.RawMessage) (any, *Error) {
-	var p FileCheckParams
-	if err := json.Unmarshal(raw, &p); err != nil {
-		return nil, badRequest("policy.check.file params: %v", err)
-	}
+func (s *Server) checkFile(p FileCheckParams) (policy.Decision, *Error) {
 	if p.Root == "" {
-		return nil, badRequest("policy.check.file requires a root; without one the outside-root rung cannot run")
+		return policy.Decision{}, badRequest("policy.check.file requires a root; without one the outside-root rung cannot run")
 	}
 	if p.Path == "" {
-		return nil, badRequest("policy.check.file requires a path")
+		return policy.Decision{}, badRequest("policy.check.file requires a path")
 	}
 
 	op, err := parseOperation(p.Op)
 	if err != nil {
-		return nil, badRequest("%v", err)
+		return policy.Decision{}, badRequest("%v", err)
 	}
 
 	return s.evaluateHostWrite(p.Root, p.Path, op, p.Internal, p.Scope), nil
@@ -1459,12 +1455,7 @@ func findCodeGraphArtifact(root string) (string, os.FileInfo) {
 }
 
 // checkCommand evaluates one command.
-func (s *Server) checkCommand(raw json.RawMessage) (any, *Error) {
-	var p CommandCheckParams
-	if err := json.Unmarshal(raw, &p); err != nil {
-		return nil, badRequest("policy.check.command params: %v", err)
-	}
-
+func (s *Server) checkCommand(p CommandCheckParams) (policy.Decision, *Error) {
 	// Root is optional on the wire; empty keeps the fail-closed behaviour in
 	// which no absolute path is treated as this tree's own dev CLI.
 	cmdGate := policy.CommandGate{HardRules: s.hardRules, Root: p.Root}
@@ -1618,7 +1609,7 @@ func (s *Server) checkCommand(raw json.RawMessage) (any, *Error) {
 			// would vouch for redirects nobody looked at.
 			return d, nil
 		}
-		return nil, badRequest("%v", err)
+		return policy.Decision{}, badRequest("%v", err)
 	}
 	if refusal.Refused {
 		return refusal.Decision, nil
@@ -2113,15 +2104,19 @@ func validatePolicyBundleSpec(spec *PolicyBundleSpec) error {
 }
 
 func parsePolicyBundleSpecJSON(raw string) (PolicyBundleSpec, error) {
+	rawJSON := json.RawMessage(raw)
 	var composite CompositePolicyBundlePayload
-	if err := json.Unmarshal([]byte(raw), &composite); err == nil && composite.ExecutionPolicy != nil {
+	if err := decodeWireParams(rawJSON, &composite); err != nil {
+		return PolicyBundleSpec{}, fmt.Errorf("malformed policy bundle JSON: %w", err)
+	}
+	if composite.ExecutionPolicy != nil {
 		if err := validatePolicyBundleSpec(composite.ExecutionPolicy); err != nil {
 			return PolicyBundleSpec{}, err
 		}
 		return *composite.ExecutionPolicy, nil
 	}
 	var spec PolicyBundleSpec
-	if err := json.Unmarshal([]byte(raw), &spec); err != nil {
+	if err := decodeWireParams(rawJSON, &spec); err != nil {
 		return PolicyBundleSpec{}, fmt.Errorf("malformed policy bundle JSON: %w", err)
 	}
 	if err := validatePolicyBundleSpec(&spec); err != nil {
@@ -2134,32 +2129,28 @@ func parsePolicyBundleSpecJSON(raw string) (PolicyBundleSpec, error) {
 // host-supplied pinned Ed25519 key and activates its rules in memory for this
 // session. Any validation or cryptographic failure fails closed without
 // mutating any previously applied bundle.
-func (s *Server) verifyAndApplyBundle(raw json.RawMessage) (any, *Error) {
-	var p PolicyBundleVerifyAndApplyParams
-	if err := json.Unmarshal(raw, &p); err != nil {
-		return nil, badRequest("policy.bundle.verify_and_apply params: %v", err)
-	}
+func (s *Server) verifyAndApplyBundle(p PolicyBundleVerifyAndApplyParams) (PolicyBundleApplyResult, *Error) {
 	spaceID := strings.TrimSpace(p.SpaceID)
 	if spaceID == "" || hasControlChar(spaceID) {
-		return nil, badRequest("policy.bundle.verify_and_apply requires a valid space_id")
+		return PolicyBundleApplyResult{}, badRequest("policy.bundle.verify_and_apply requires a valid space_id")
 	}
 	if p.Version <= 0 {
-		return nil, badRequest("policy.bundle.verify_and_apply requires a positive version")
+		return PolicyBundleApplyResult{}, badRequest("policy.bundle.verify_and_apply requires a positive version")
 	}
 	if p.BundleJSON == "" || len(p.BundleJSON) > maxPolicyBundleBytes {
-		return nil, badRequest("policy.bundle.verify_and_apply bundle_json is empty or exceeds %d bytes", maxPolicyBundleBytes)
+		return PolicyBundleApplyResult{}, badRequest("policy.bundle.verify_and_apply bundle_json is empty or exceeds %d bytes", maxPolicyBundleBytes)
 	}
 	if len(p.SignedPayload) > maxPolicyBundleBytes {
-		return nil, badRequest("policy.bundle.verify_and_apply signed_payload exceeds %d bytes", maxPolicyBundleBytes)
+		return PolicyBundleApplyResult{}, badRequest("policy.bundle.verify_and_apply signed_payload exceeds %d bytes", maxPolicyBundleBytes)
 	}
 
 	pubBytes, err := base64.StdEncoding.DecodeString(strings.TrimSpace(p.PinnedPublicKeyB64))
 	if err != nil || len(pubBytes) != ed25519.PublicKeySize {
-		return nil, badRequest("policy.bundle.verify_and_apply pinned_public_key_b64 must decode to a 32-byte Ed25519 public key")
+		return PolicyBundleApplyResult{}, badRequest("policy.bundle.verify_and_apply pinned_public_key_b64 must decode to a 32-byte Ed25519 public key")
 	}
 	sigBytes, err := base64.StdEncoding.DecodeString(strings.TrimSpace(p.SignatureB64))
 	if err != nil || len(sigBytes) != ed25519.SignatureSize {
-		return nil, &Error{
+		return PolicyBundleApplyResult{}, &Error{
 			Code:    ErrSignatureInvalid,
 			Message: "policy bundle signature_b64 must decode to a 64-byte Ed25519 signature",
 		}
@@ -2172,7 +2163,7 @@ func (s *Server) verifyAndApplyBundle(raw json.RawMessage) (any, *Error) {
 	sum := sha256.Sum256([]byte(payload))
 	computedSHA := hex.EncodeToString(sum[:])
 	if wantSHA := strings.TrimSpace(p.SHA256); wantSHA != "" && !strings.EqualFold(wantSHA, computedSHA) {
-		return nil, &Error{
+		return PolicyBundleApplyResult{}, &Error{
 			Code:    ErrSignatureInvalid,
 			Message: "policy bundle SHA-256 digest does not match signed payload",
 		}
@@ -2180,7 +2171,7 @@ func (s *Server) verifyAndApplyBundle(raw json.RawMessage) (any, *Error) {
 
 	signingMsg := fmt.Sprintf("%s%s\x00%d\x00%s", policyBundleSigningPrefix, spaceID, p.Version, computedSHA)
 	if !ed25519.Verify(ed25519.PublicKey(pubBytes), []byte(signingMsg), sigBytes) {
-		return nil, &Error{
+		return PolicyBundleApplyResult{}, &Error{
 			Code:    ErrSignatureInvalid,
 			Message: "policy bundle Ed25519 signature verification failed",
 		}
@@ -2188,7 +2179,7 @@ func (s *Server) verifyAndApplyBundle(raw json.RawMessage) (any, *Error) {
 
 	spec, err := parsePolicyBundleSpecJSON(p.BundleJSON)
 	if err != nil {
-		return nil, badRequest("policy.bundle.verify_and_apply: %v", err)
+		return PolicyBundleApplyResult{}, badRequest("policy.bundle.verify_and_apply: %v", err)
 	}
 
 	applied := &appliedPolicyBundle{
