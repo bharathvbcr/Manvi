@@ -261,3 +261,27 @@ func TestCompiledSchemaNormalize(t *testing.T) {
 		}
 	})
 }
+
+func TestParseExactInt64(t *testing.T) {
+	valid := []struct {
+		in   string
+		want int64
+	}{
+		{"0", 0},
+		{"-0", 0},
+		{"42", 42},
+		{"-7", -7},
+		{"9223372036854775807", 9223372036854775807},
+	}
+	for _, tc := range valid {
+		got, ok := ParseExactInt64(tc.in)
+		if !ok || got != tc.want {
+			t.Errorf("ParseExactInt64(%q) = (%d, %v), want (%d, true)", tc.in, got, ok, tc.want)
+		}
+	}
+	for _, invalid := range []string{"", "-", "+1", "01", " 2 ", "1.5", "1e2", "abc"} {
+		if got, ok := ParseExactInt64(invalid); ok {
+			t.Errorf("ParseExactInt64(%q) = (%d, true), want (_, false)", invalid, got)
+		}
+	}
+}

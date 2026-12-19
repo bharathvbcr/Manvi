@@ -8,6 +8,7 @@ Versioned, source-cited capability parity matrix comparing **Manvi** against 7 l
 - **Last updated:** 2026-12-18
 - **Coverage:** 37/56 total cells verified · 31/49 competitor cells verified
 - **Regenerate:** `npm run gen:parity-matrix`
+- **Sync published runs:** `npm run sync:parity-manifests`
 - **Validate in CI:** `npm run check:parity-matrix`
 
 Every cell without a pinned version, ISO verification date (`YYYY-MM-DD`), and dated public source or reproduced benchmark run is explicitly marked `unverified`.
@@ -92,5 +93,6 @@ Every `tool_call_reliability` and `secret_containment` cell without a committed 
 ## Updating This Matrix
 
 1. Edit `docs/parity/harness.json` and update the target cell with `status: "verified"`, `summary`, a strict `pinned_version` (semantic release tag such as `v1.2.3` or 7–40 character hex commit SHA), `verified_date` (`YYYY-MM-DD`), `source_type` (`public_doc` or `reproduced_run`), and `source_ref` (HTTPS URL or repo-relative benchmark/doc path such as `bench/published/<run_id>/summary.json`). For `tool_call_reliability` and `secret_containment`, either cite a `reproduced_run` or keep a zero-spend `verification_path`.
-2. Run `npm run gen:parity-matrix` to regenerate `docs/parity/harness.md`.
-3. Run `npm run check:parity-matrix` to verify schema compliance and zero Markdown drift.
+2. Or commit a validated v1 manifest under `bench/published/<run_id>/summary.json` and run `npm run sync:parity-manifests` to promote matching `tool_call_reliability` and `secret_containment` cells and regenerate `docs/parity/harness.md`, `docs/COMPARISON.md`, and `README.md`.
+3. Run `npm run gen:parity-matrix` to regenerate `docs/parity/harness.md`.
+4. Run `npm run check:parity-matrix` and `npm run check:benchmark-docs` to verify schema compliance and zero Markdown drift.

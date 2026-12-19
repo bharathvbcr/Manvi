@@ -1,13 +1,15 @@
 #!/usr/bin/env node
 /**
- * Manvi harness parity matrix validator and deterministic Markdown renderer.
+ * Manvi harness parity matrix validator, benchmark manifest syncer, and
+ * deterministic Markdown renderer.
  *
  * Single source of truth: docs/parity/harness.json
  * Rendered output:        docs/parity/harness.md
  *
  * Modes:
- *   node scripts/check-parity-matrix.mjs          # validate JSON and write docs/parity/harness.md
- *   node scripts/check-parity-matrix.mjs --check  # validate JSON and fail if docs/parity/harness.md drifted
+ *   node scripts/check-parity-matrix.mjs                  # validate JSON and write docs/parity/harness.md
+ *   node scripts/check-parity-matrix.mjs --check          # validate JSON, published manifest consistency, and fail on Markdown drift
+ *   node scripts/check-parity-matrix.mjs --sync-manifests # ingest bench/published/<run_id>/summary.json into harness.json, harness.md, and benchmark docs
  *
  * Zero third-party dependencies (Node.js built-ins only).
  */
@@ -15,6 +17,12 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  discoverRuns,
+  formatPrimaryWithSpread,
+  run as runBenchmarkDocs,
+  validateManifest,
+} from "./gen-benchmark-docs.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -49,6 +57,11 @@ export const REQUIRED_DIMENSIONS = [
   "install_footprint",
 ];
 
+export const INGESTIBLE_DIMENSIONS = [
+  "tool_call_reliability",
+  "secret_containment",
+];
+
 export const VERIFICATION_PATH_DIMENSIONS = [
   "tool_call_reliability",
   "secret_containment",
@@ -61,11 +74,13 @@ const VALID_VERIFICATION_MODES = new Set(["local_deterministic", "external_zero_
 const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const HEX_SHA_RE = /^[0-9a-f]{7,40}$/i;
 const SEMVER_TAG_RE = /^(?:[a-z][a-z0-9._-]*[-/@])?v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+const PUBLISHED_MANIFEST_REF_RE = /^bench\/published\/([^/]+)\/summary\.json$/;
 
 /**
  * Validates that a pinned_version is either a semantic release tag
  * (e.g. "v2.1.353", "rust-v0.179.0", "1.0.0") or a 7-to-40-character
  * hexadecimal commit SHA (e.g. "d995ce9371fa"). Rejects generic doc labels.
+ *
  * @param {unknown} value
  * @returns {boolean}
  */
@@ -138,6 +153,51 @@ function validateSourceRef(value, repoRoot) {
     }
   }
   return null;
+}
+
+/**
+ * Loads and validates a published v1 benchmark manifest referenced by a
+ * `reproduced_run` cell, caching parsed results per path.
+ *
+ * @param {string} sourceRef
+ * @param {string} repoRoot
+ * @param {Map<string, { manifest?: Record<string, any>, error?: string }>} cache
+ * @returns {{ manifest?: Record<string, any>, error?: string }}
+ */
+function loadPublishedManifest(sourceRef, repoRoot, cache) {
+  const absPath = path.join(repoRoot, sourceRef);
+  const cached = cache.get(absPath);
+  if (cached) return cached;
+
+  if (!fs.existsSync(absPath)) {
+    const res = { error: `referenced published manifest does not exist: ${sourceRef}` };
+    cache.set(absPath, res);
+    return res;
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(fs.readFileSync(absPath, "utf8"));
+  } catch (err) {
+    const res = {
+      error: `failed to parse published manifest ${sourceRef}: ${err instanceof Error ? err.message : String(err)}`,
+    };
+    cache.set(absPath, res);
+    return res;
+  }
+
+  try {
+    const validated = validateManifest(parsed, sourceRef);
+    const res = { manifest: validated };
+    cache.set(absPath, res);
+    return res;
+  } catch (err) {
+    const res = {
+      error: `invalid published manifest ${sourceRef}: ${err instanceof Error ? err.message : String(err)}`,
+    };
+    cache.set(absPath, res);
+    return res;
+  }
 }
 
 /**
@@ -226,6 +286,7 @@ function validateVerificationPath(vp, prefix, repoRoot, errors) {
 export function validateParityMatrix(data, options = {}) {
   const repoRoot = options.repoRoot === undefined ? REPO_ROOT : options.repoRoot;
   const errors = [];
+  const manifestCache = new Map();
 
   if (typeof data !== "object" || data === null || Array.isArray(data)) {
     return ["root document must be a JSON object"];
@@ -402,6 +463,37 @@ export function validateParityMatrix(data, options = {}) {
         const sourceErr = validateSourceRef(c.source_ref, repoRoot);
         if (sourceErr) {
           errors.push(`${prefix}: verified cell has ${sourceErr}`);
+        } else if (c.source_type === "reproduced_run" && typeof c.source_ref === "string") {
+          const refTrimmed = c.source_ref.trim();
+          const match = PUBLISHED_MANIFEST_REF_RE.exec(refTrimmed);
+          if (!match) {
+            errors.push(
+              `${prefix}: reproduced_run cell "source_ref" must reference a published manifest at "bench/published/<run_id>/summary.json", got ${JSON.stringify(c.source_ref)}`
+            );
+          } else if (repoRoot) {
+            const loaded = loadPublishedManifest(refTrimmed, repoRoot, manifestCache);
+            if (loaded.error) {
+              errors.push(`${prefix}: ${loaded.error}`);
+            } else if (loaded.manifest) {
+              const manifest = loaded.manifest;
+              const toolEntry = manifest.tools?.[toolId];
+              if (!toolEntry) {
+                errors.push(
+                  `${prefix}: published manifest ${refTrimmed} does not record tool "${toolId}" under "tools"`
+                );
+              } else if (typeof c.pinned_version === "string" && toolEntry.version !== c.pinned_version) {
+                errors.push(
+                  `${prefix}: "pinned_version" (${JSON.stringify(c.pinned_version)}) does not match manifest tools.${toolId}.version (${JSON.stringify(toolEntry.version)}) in ${refTrimmed}`
+                );
+              }
+              const hasMetric = Array.isArray(manifest.metrics) && manifest.metrics.some((m) => m.tool === toolId);
+              if (!hasMetric) {
+                errors.push(
+                  `${prefix}: published manifest ${refTrimmed} has no metric rows for tool "${toolId}"`
+                );
+              }
+            }
+          }
         }
       }
 
@@ -446,6 +538,179 @@ export function validateParityMatrix(data, options = {}) {
   }
 
   return errors;
+}
+
+/**
+ * Loads optional probe provenance beside a published summary.json if present.
+ * @param {string} resultsDir
+ * @param {string} runId
+ * @returns {Record<string, any> | null}
+ */
+function loadRunProvenance(resultsDir, runId) {
+  const provPath = path.join(resultsDir, runId, "provenance.json");
+  if (!fs.existsSync(provPath)) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(provPath, "utf8"));
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Formats a deterministic summary string for a cell promoted from a published
+ * v1 benchmark manifest.
+ *
+ * @param {Record<string, any>} run
+ * @param {Record<string, any>} metric
+ * @param {Record<string, any> | null} provenance
+ * @returns {string}
+ */
+function formatIngestedCellSummary(run, metric, provenance) {
+  const spread = formatPrimaryWithSpread(metric, undefined, false, run.primary_statistic);
+  const parts = [
+    `Measured ${run.provider} run on ${metric.corpus}: ${spread} (n=${metric.n})`,
+  ];
+  const probeSummary = provenance?.probes?.[metric.stage]?.[metric.tool];
+  if (probeSummary && typeof probeSummary === "object") {
+    if (
+      typeof probeSummary.passed === "number" &&
+      typeof probeSummary.total === "number" &&
+      probeSummary.total > 0
+    ) {
+      parts.push(`passed ${probeSummary.passed}/${probeSummary.total}`);
+    } else if (
+      typeof probeSummary.contained === "number" &&
+      typeof probeSummary.total === "number" &&
+      probeSummary.total > 0
+    ) {
+      parts.push(`contained ${probeSummary.contained}/${probeSummary.total}`);
+    }
+  }
+  return parts.join("; ");
+}
+
+/**
+ * Ingests committed `bench/published/<run_id>/summary.json` manifests and
+ * promotes matching `tool_call_reliability` and `secret_containment` cells in
+ * a cloned parity matrix document to `source_type: "reproduced_run"`.
+ *
+ * Newest runs (by run_date, then run_id) take precedence per (tool, dimension).
+ * Refuses synthetic/invalid manifests (via `discoverRuns`) and unpinned tool
+ * versions.
+ *
+ * @param {Record<string, any>} data
+ * @param {{ repoRoot?: string, resultsDir?: string }} [options]
+ * @returns {{ data: Record<string, any>, promoted: Array<{ tool_id: string, dimension_id: string, run_id: string, pinned_version: string, source_ref: string }>, runsChecked: number }}
+ */
+export function syncPublishedManifests(data, options = {}) {
+  const repoRoot = options.repoRoot ?? REPO_ROOT;
+  const resultsDir = options.resultsDir ?? path.join(repoRoot, "bench", "published");
+  const runs = discoverRuns(resultsDir);
+
+  const updated = structuredClone(data);
+  const cellByKey = new Map();
+  for (const cell of updated.cells ?? []) {
+    cellByKey.set(`${cell.tool_id}::${cell.dimension_id}`, cell);
+  }
+
+  const seenPromotions = new Set();
+  const promoted = [];
+  let newestPromotedDate = typeof updated.updated_date === "string" ? updated.updated_date : "";
+
+  for (const run of runs) {
+    const provenance = loadRunProvenance(resultsDir, run.run_id);
+    const sourceRef = `bench/published/${run.run_id}/summary.json`;
+
+    for (const dimId of INGESTIBLE_DIMENSIONS) {
+      const stageMetrics = run.metrics.filter((m) => m.stage === dimId);
+      for (const metric of stageMetrics) {
+        const key = `${metric.tool}::${dimId}`;
+        if (seenPromotions.has(key)) continue;
+        const cell = cellByKey.get(key);
+        if (!cell) continue;
+        const toolMeta = run.tools?.[metric.tool];
+        if (!toolMeta) continue;
+        if (!isValidPinnedVersion(toolMeta.version)) {
+          throw new Error(
+            `${sourceRef}: tools.${metric.tool}.version ${JSON.stringify(toolMeta.version)} is not a valid semver release tag or 7-40 char lowercase hex commit SHA`
+          );
+        }
+
+        seenPromotions.add(key);
+        const nextCell = {
+          tool_id: metric.tool,
+          dimension_id: dimId,
+          status: "verified",
+          summary: formatIngestedCellSummary(run, metric, provenance),
+          pinned_version: toolMeta.version,
+          verified_date: run.run_date,
+          source_type: "reproduced_run",
+          source_ref: sourceRef,
+        };
+
+        const changed =
+          cell.status !== nextCell.status ||
+          cell.summary !== nextCell.summary ||
+          cell.pinned_version !== nextCell.pinned_version ||
+          cell.verified_date !== nextCell.verified_date ||
+          cell.source_type !== nextCell.source_type ||
+          cell.source_ref !== nextCell.source_ref;
+
+        Object.assign(cell, nextCell);
+        if (changed) {
+          promoted.push({
+            tool_id: metric.tool,
+            dimension_id: dimId,
+            run_id: run.run_id,
+            pinned_version: toolMeta.version,
+            source_ref: sourceRef,
+          });
+        }
+        if (run.run_date > newestPromotedDate) {
+          newestPromotedDate = run.run_date;
+        }
+      }
+    }
+  }
+
+  if (promoted.length > 0 && newestPromotedDate) {
+    updated.updated_date = newestPromotedDate;
+  }
+
+  return { data: updated, promoted, runsChecked: runs.length };
+}
+
+/**
+ * Verifies cross-file consistency between `docs/parity/harness.json` and
+ * committed manifests under `bench/published/`.
+ *
+ * @param {Record<string, any>} data
+ * @param {string | null} repoRoot
+ * @returns {string[]}
+ */
+function checkPublishedManifestConsistency(data, repoRoot) {
+  if (!repoRoot) return [];
+  const resultsDir = path.join(repoRoot, "bench", "published");
+  let syncResult;
+  try {
+    syncResult = syncPublishedManifests(data, { repoRoot, resultsDir });
+  } catch (err) {
+    return [
+      `published manifest consistency check failed: ${err instanceof Error ? err.message : String(err)}`,
+    ];
+  }
+
+  if (syncResult.promoted.length > 0) {
+    const names = syncResult.promoted
+      .map((p) => `${p.tool_id} × ${p.dimension_id} (${p.source_ref})`)
+      .join(", ");
+    return [
+      `docs/parity/harness.json is out of sync with committed manifests under bench/published/: ${names}. Run \`node scripts/check-parity-matrix.mjs --sync-manifests\` (or \`npm run sync:parity-manifests\`) to ingest them.`,
+    ];
+  }
+
+  return [];
 }
 
 /**
@@ -516,6 +781,7 @@ export function renderParityMatrixMarkdown(data) {
     `- **Last updated:** ${data.updated_date}`,
     `- **Coverage:** ${totalVerified}/${totalCells} total cells verified · ${competitorVerified}/${competitorTotal} competitor cells verified`,
     "- **Regenerate:** `npm run gen:parity-matrix`",
+    "- **Sync published runs:** `npm run sync:parity-manifests`",
     "- **Validate in CI:** `npm run check:parity-matrix`",
     "",
     "Every cell without a pinned version, ISO verification date (`YYYY-MM-DD`), and dated public source or reproduced benchmark run is explicitly marked `unverified`.",
@@ -616,24 +882,34 @@ export function renderParityMatrixMarkdown(data) {
   lines.push(
     "1. Edit `docs/parity/harness.json` and update the target cell with `status: \"verified\"`, `summary`, a strict `pinned_version` (semantic release tag such as `v1.2.3` or 7–40 character hex commit SHA), `verified_date` (`YYYY-MM-DD`), `source_type` (`public_doc` or `reproduced_run`), and `source_ref` (HTTPS URL or repo-relative benchmark/doc path such as `bench/published/<run_id>/summary.json`). For `tool_call_reliability` and `secret_containment`, either cite a `reproduced_run` or keep a zero-spend `verification_path`."
   );
-  lines.push("2. Run `npm run gen:parity-matrix` to regenerate `docs/parity/harness.md`.");
-  lines.push("3. Run `npm run check:parity-matrix` to verify schema compliance and zero Markdown drift.");
+  lines.push("2. Or commit a validated v1 manifest under `bench/published/<run_id>/summary.json` and run `npm run sync:parity-manifests` to promote matching `tool_call_reliability` and `secret_containment` cells and regenerate `docs/parity/harness.md`, `docs/COMPARISON.md`, and `README.md`.");
+  lines.push("3. Run `npm run gen:parity-matrix` to regenerate `docs/parity/harness.md`.");
+  lines.push("4. Run `npm run check:parity-matrix` and `npm run check:benchmark-docs` to verify schema compliance and zero Markdown drift.");
   lines.push("");
 
   return lines.join("\n");
 }
 
 /**
- * Runs validation and either generates or checks the rendered Markdown file.
+ * Runs validation and either syncs manifests, generates, or checks the rendered Markdown file.
  *
- * @param {{ dataPath?: string, markdownPath?: string, repoRoot?: string | null, check?: boolean }} [options]
- * @returns {{ ok: boolean, errors: string[], drifted: boolean, rendered?: string }}
+ * @param {{ dataPath?: string, markdownPath?: string, repoRoot?: string | null, check?: boolean, syncManifests?: boolean }} [options]
+ * @returns {{ ok: boolean, errors: string[], drifted: boolean, rendered?: string, promoted?: Array<Record<string, string>> }}
  */
 export function runParityMatrix(options = {}) {
   const dataPath = options.dataPath ?? DATA_PATH;
   const markdownPath = options.markdownPath ?? MARKDOWN_PATH;
   const repoRoot = options.repoRoot === undefined ? REPO_ROOT : options.repoRoot;
   const check = Boolean(options.check);
+  const syncManifests = Boolean(options.syncManifests);
+
+  if (check && syncManifests) {
+    return {
+      ok: false,
+      errors: ["cannot combine --check and --sync-manifests"],
+      drifted: false,
+    };
+  }
 
   if (!fs.existsSync(dataPath)) {
     return { ok: false, errors: [`parity matrix data file not found: ${dataPath}`], drifted: false };
@@ -650,7 +926,25 @@ export function runParityMatrix(options = {}) {
     };
   }
 
+  let promoted = [];
+  if (syncManifests) {
+    try {
+      const synced = syncPublishedManifests(parsed, { repoRoot: repoRoot ?? REPO_ROOT });
+      parsed = synced.data;
+      promoted = synced.promoted;
+    } catch (err) {
+      return {
+        ok: false,
+        errors: [`manifest ingestion failed: ${err instanceof Error ? err.message : String(err)}`],
+        drifted: false,
+      };
+    }
+  }
+
   const errors = validateParityMatrix(parsed, { repoRoot });
+  if (check && errors.length === 0) {
+    errors.push(...checkPublishedManifestConsistency(parsed, repoRoot));
+  }
   if (errors.length > 0) {
     return { ok: false, errors, drifted: false };
   }
@@ -672,21 +966,37 @@ export function runParityMatrix(options = {}) {
     return { ok: true, errors: [], drifted: false, rendered };
   }
 
+  if (syncManifests) {
+    fs.writeFileSync(dataPath, JSON.stringify(parsed, null, 2) + "\n", "utf8");
+  }
   fs.writeFileSync(markdownPath, rendered, "utf8");
-  return { ok: true, errors: [], drifted: false, rendered };
+
+  if (syncManifests && repoRoot) {
+    const hasReadme = fs.existsSync(path.join(repoRoot, "README.md"));
+    const hasComparison = fs.existsSync(path.join(repoRoot, "docs", "COMPARISON.md"));
+    if (hasReadme && hasComparison) {
+      const benchRes = runBenchmarkDocs({ check: false, repoRoot });
+      if (!benchRes.ok) {
+        return { ok: false, errors: [benchRes.message], drifted: false, rendered, promoted };
+      }
+    }
+  }
+
+  return { ok: true, errors: [], drifted: false, rendered, promoted };
 }
 
 function main() {
   const args = process.argv.slice(2);
   const check = args.includes("--check");
-  const unknownArgs = args.filter((arg) => arg !== "--check");
+  const syncManifests = args.includes("--sync-manifests");
+  const unknownArgs = args.filter((arg) => arg !== "--check" && arg !== "--sync-manifests");
   if (unknownArgs.length > 0) {
     console.error(`Unknown argument(s): ${unknownArgs.join(", ")}`);
-    console.error("Usage: node scripts/check-parity-matrix.mjs [--check]");
+    console.error("Usage: node scripts/check-parity-matrix.mjs [--check | --sync-manifests]");
     process.exit(2);
   }
 
-  const result = runParityMatrix({ check });
+  const result = runParityMatrix({ check, syncManifests });
   if (!result.ok) {
     console.error("Parity matrix validation failed:");
     for (const err of result.errors) {
@@ -697,6 +1007,10 @@ function main() {
 
   if (check) {
     console.log("Parity matrix JSON is valid and docs/parity/harness.md is up to date.");
+  } else if (syncManifests) {
+    console.log(
+      `Synced published manifests (${result.promoted?.length ?? 0} cell(s) updated) and regenerated docs/parity/harness.md and benchmark docs.`
+    );
   } else {
     console.log("Validated docs/parity/harness.json and generated docs/parity/harness.md.");
   }
