@@ -967,7 +967,10 @@ func (l *Loop) compactPrepared(ctx context.Context, messages []llm.Message) (pre
 	if err := ctx.Err(); err != nil {
 		return preparedHistory{}, false, err
 	}
-	textOnlyTools := llm.RequiresTextOnlyToolHistory(ctx, l.cfg.Provider, l.cfg.Model)
+	textOnlyTools := llm.RequiresTextOnlyToolHistoryForRequest(ctx, l.cfg.Provider, llm.Request{
+		Model: l.cfg.Model,
+		Tools: schemas,
+	})
 	if err := ctx.Err(); err != nil {
 		return preparedHistory{}, false, err
 	}
@@ -1278,9 +1281,12 @@ func (l *Loop) commitPendingShown() {
 func (l *Loop) reportServerSideOverflow(ctx context.Context, prepared []llm.Message, schemas []llm.ToolSchema) error {
 	budget := l.budgetFor(ctx)
 	target := CompactionTarget{
-		Provider:            l.cfg.Provider,
-		Model:               l.cfg.Model,
-		TextOnlyToolHistory: llm.RequiresTextOnlyToolHistory(ctx, l.cfg.Provider, l.cfg.Model),
+		Provider: l.cfg.Provider,
+		Model:    l.cfg.Model,
+		TextOnlyToolHistory: llm.RequiresTextOnlyToolHistoryForRequest(ctx, l.cfg.Provider, llm.Request{
+			Model: l.cfg.Model,
+			Tools: schemas,
+		}),
 	}
 	if l.tokenCache.CountRequestTokensFor(l.cfg.SystemPrompt, schemas, prepared, target) <= budget.Threshold() {
 		return nil
@@ -3286,25 +3292,6 @@ func (l *Loop) assembleRequest(ctx context.Context, prepared preparedHistory) (l
 		}
 	}
 
-	// Stage 2 (late wire tool lowering): lower ToolCallBlock and
-	// ToolResultBlock entries into <tool_call>/<tool_response> text only after
-	// compaction, eviction, and PreStep passes have finalized the structured
-	// history. Lowering runs before recordPreparedDrops so emptied
-	// reasoning-only assistant messages between a lowered tool result and a
-	// following user message record MergedAdjacentUser accurately.
-	textOnlyTools := llm.RequiresTextOnlyToolHistory(ctx, l.cfg.Provider, l.cfg.Model)
-	if !prepared.customPrepared && textOnlyTools {
-		replay := prepared.replay
-		if replay.Messages == nil && len(prepared.messages) > 0 {
-			replay = llm.ReplayHistory{Messages: prepared.messages, Drops: prepared.drops}
-		}
-		prepared.messages, prepared.drops = replay.LowerToolHistoryContext(ctx, l.cfg.Provider, l.cfg.Model)
-	}
-
-	if err := l.recordPreparedDrops(prepared); err != nil {
-		return llm.Request{}, err
-	}
-
 	request := l.newRequest(prepared.messages, schemas, l.effort)
 
 	shaped, err := bus.Waterfall(l.bus, LLMRequest{Ctx: ctx, Request: request})
@@ -3312,6 +3299,32 @@ func (l *Loop) assembleRequest(ctx context.Context, prepared preparedHistory) (l
 		return llm.Request{}, err
 	}
 	request = shaped.Request
+
+	// Stage 2 (late wire tool lowering): lower ToolCallBlock and
+	// ToolResultBlock entries into <tool_call>/<tool_response> text only after
+	// compaction, eviction, PreStep, and LLMRequest waterfall passes have
+	// finalized the structured history, offered tools, and NoToolCalls.
+	// Lowering runs before recordPreparedDrops so emptied reasoning-only
+	// assistant messages between a lowered tool result and a following user
+	// message record MergedAdjacentUser accurately.
+	textOnlyTools := llm.RequiresTextOnlyToolHistoryForRequest(ctx, l.cfg.Provider, request)
+	if !prepared.customPrepared && textOnlyTools {
+		if sameMessageSlice(request.Messages, prepared.messages) {
+			replay := prepared.replay
+			if replay.Messages == nil && len(prepared.messages) > 0 {
+				replay = llm.ReplayHistory{Messages: prepared.messages, Drops: prepared.drops}
+			}
+			prepared.messages, prepared.drops = replay.LowerToolHistoryForRequest(ctx, l.cfg.Provider, request)
+			request.Messages = prepared.messages
+		} else {
+			replay := llm.ReplayHistory{Messages: request.Messages, Drops: prepared.drops}
+			request.Messages, prepared.drops = replay.LowerToolHistoryForRequest(ctx, l.cfg.Provider, request)
+		}
+	}
+
+	if err := l.recordPreparedDrops(prepared); err != nil {
+		return llm.Request{}, err
+	}
 
 	// The offered set is read off the request as finally shaped, not off the
 	// schemas computed above: a listener that narrowed the tools narrowed what
@@ -3333,11 +3346,7 @@ func (l *Loop) assembleRequest(ctx context.Context, prepared preparedHistory) (l
 	}
 
 	if l.cfg.AssertInvariant {
-		textOnlyForReq := textOnlyTools
-		if request.Model != l.cfg.Model {
-			textOnlyForReq = llm.RequiresTextOnlyToolHistory(ctx, l.cfg.Provider, request.Model)
-		}
-		if err := session.AssertModelVisibleFor(l.log, request.Messages, textOnlyForReq); err != nil {
+		if err := session.AssertModelVisibleFor(l.log, request.Messages, textOnlyTools); err != nil {
 			return llm.Request{}, err
 		}
 	}
