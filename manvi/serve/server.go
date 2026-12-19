@@ -70,9 +70,9 @@ type Server struct {
 	// activeLanes is the live lane pool while Serve is running, used by
 	// serve.cancel to cancel queued or in-flight lane requests.
 	activeLanes *lanes
-	// protocolMismatch latches true for the current connection after hello
-	// refuses an incompatible protocol version, blocking non-hello ops until a
-	// compatible hello succeeds or a new connection attaches.
+	// protocolMismatch latches true for the current connection after any failed
+	// hello request, blocking non-hello ops until a valid hello succeeds or a
+	// new connection attaches.
 	protocolMismatch bool
 	// host records the calling program name reported by hello for diagnostics.
 	host string
@@ -474,15 +474,8 @@ func (s *Server) attach(ctx context.Context, r io.Reader, w io.Writer, onAbort f
 		if len(line) == 0 {
 			continue
 		}
-		var frame struct {
-			ID     string          `json:"id"`
-			Op     string          `json:"op"`
-			Params json.RawMessage `json:"params,omitempty"`
-			OK     *bool           `json:"ok,omitempty"`
-			Result json.RawMessage `json:"result,omitempty"`
-			Error  *Error          `json:"error,omitempty"`
-		}
-		if jsonErr := json.Unmarshal(line, &frame); jsonErr != nil {
+		frame, jsonErr := decodeWireFrame(line)
+		if jsonErr != nil {
 			// No id to correlate against — the line did not parse — so the
 			// error goes out with an empty id. A host cannot route it to a
 			// waiting call, but it can log it, which beats silence.
@@ -633,14 +626,17 @@ func (s *Server) serveCancel(p ServeCancelParams) (ServeCancelResult, *Error) {
 }
 
 func (s *Server) handle(ctx context.Context, req Request) (any, *Error) {
-	handler, ok := s.router.handlers[req.Op]
-	if !ok {
-		return nil, badRequest("unknown op %q (this build serves: %v)", req.Op, s.router.operations())
-	}
-	return handler(ctx, req.Params)
+	return s.router.dispatch(ctx, req)
 }
 
-func (s *Server) hello(raw json.RawMessage) (any, *Error) {
+func (s *Server) hello(raw json.RawMessage) (res any, opErr *Error) {
+	defer func() {
+		if opErr != nil {
+			s.mu.Lock()
+			s.protocolMismatch = true
+			s.mu.Unlock()
+		}
+	}()
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return nil, badRequest("hello params are required")
 	}
@@ -670,9 +666,6 @@ func (s *Server) hello(raw json.RawMessage) (any, *Error) {
 	low := max(hostMin, MinProtocolVersion)
 	high := min(hostMax, MaxProtocolVersion)
 	if low > high {
-		s.mu.Lock()
-		s.protocolMismatch = true
-		s.mu.Unlock()
 		return nil, &Error{
 			Code: ErrBadRequest,
 			Message: fmt.Sprintf(

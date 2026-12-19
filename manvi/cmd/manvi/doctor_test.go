@@ -300,6 +300,14 @@ exit 1
 	if err := os.WriteFile(stub, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	compatStub := writeCompatScript(t, stubDir, "dc-compat", fmt.Sprintf(`
+if [ "$1" = "--version" ]; then
+  printf '{"ok":true,"id":"dc-compat","component":"dc-compat","version":"0.2.5","protocol_version":%d,"manifest_digest":"%s"}\n'
+  exit 0
+fi
+printf '{"ok":true,"protocol_version":%d,"manifest_digest":"%s","verifier_version":"0.2.5","results":[{"name":"dcstore","path":"%s","ok":true,"status":"compatible","expected":{"schema_version":11,"workbench_schema":19},"reported":{"schema_version":11,"workbench_schema":19},"mismatches":[],"missing_fields":[],"detail":"dcstore compatibility verified against manifest"}]}\n'
+`, compatProtocolVersion, compatManifestDigest, compatProtocolVersion, compatManifestDigest, stub))
+	t.Setenv(envCompatBinary, compatStub)
 	t.Setenv("MANVI_STORE_BINARY", stub)
 
 	reg, err := newRegistry("")

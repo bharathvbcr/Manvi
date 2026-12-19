@@ -122,7 +122,7 @@ func TestAdvSaveLoadRoundTripAgreesWithTheBudget(t *testing.T) {
 			if budget < 1 {
 				continue
 			}
-			store := NewStore(t.TempDir())
+			store := newTestStore(t, t.TempDir())
 			store.setLimits(budget, 0)
 			id := newID(t)
 			report, err := store.Save(id, log)
@@ -259,7 +259,7 @@ func TestAdvOversizeFinalTurnStaysLoadable(t *testing.T) {
 	advAppend(log, UserMessage, MessageData{Message: user(strings.Repeat("x", maxLoadBytes+1024))})
 	advAppend(log, TurnEnd, nil)
 
-	store := NewStore(t.TempDir())
+	store := newTestStore(t, t.TempDir())
 	id := newID(t)
 	report, saveErr := store.Save(id, log)
 	if saveErr != nil {
@@ -280,7 +280,7 @@ func TestAdvFileSizeVersusBudget(t *testing.T) {
 		conversation(t, log, fmt.Sprintf("p%d", i), strings.Repeat("r", 300), "done")
 	}
 	_, perEvent, _ := log.persistableEncoded()
-	store := NewStore(t.TempDir())
+	store := newTestStore(t, t.TempDir())
 	store.setLimits(arrayLen(perEvent), 0)
 	id := newID(t)
 	report, err := store.Save(id, log)

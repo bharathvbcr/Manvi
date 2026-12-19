@@ -157,8 +157,8 @@ func TestScopedDiffFromTheKeptIndexMatchesTheFullRoute(t *testing.T) {
 			}
 
 			// The shortcut has to be the one that ran, or equality proves nothing.
-			// Incremental is add, write-tree and the diff; the full route adds the
-			// rev-parse that locates the index.
+			// Incremental is add and diff --cached; the full route adds write-tree
+			// (and rev-parse when the index path is not cached).
 			if tc.incremental && gotSpawns >= wantSpawns {
 				t.Errorf("the kept index was not used: %d git processes against the full route's %d",
 					gotSpawns, wantSpawns)
@@ -168,15 +168,17 @@ func TestScopedDiffFromTheKeptIndexMatchesTheFullRoute(t *testing.T) {
 }
 
 // The incremental route reads the examined paths and nothing else: the add it
-// runs names them, and no spawn locates the repository's own index.
-func TestScopedDiffFromTheKeptIndexIsThreeGitProcesses(t *testing.T) {
+// runs names them, diff --cached compares the scratch index directly against
+// the baseline tree without write-tree, and no spawn locates the repository's
+// own index.
+func TestScopedDiffFromTheKeptIndexIsTwoGitProcesses(t *testing.T) {
 	f := turnFixture(t)
 	before := procSpawns.Load()
 	if _, _, err := f.r.scopedDiff(context.Background(), []string{"mod.txt", "fresh.txt"}, f.baseline); err != nil {
 		t.Fatal(err)
 	}
-	if got := procSpawns.Load() - before; got != 3 {
-		t.Fatalf("the scoped diff spawned %d git processes, want 3 (add, write-tree, diff)", got)
+	if got := procSpawns.Load() - before; got != 2 {
+		t.Fatalf("the scoped diff spawned %d git processes, want 2 (add, diff --cached)", got)
 	}
 }
 
@@ -203,7 +205,7 @@ func TestScopedDiffFallsBackToTheFullRoute(t *testing.T) {
 		if err != nil || got != want {
 			t.Errorf("%s: diff differs from the full route's (err %v)\n%s", name, err, got)
 		}
-		if spawned := procSpawns.Load() - before; spawned < 4 {
+		if spawned := procSpawns.Load() - before; spawned < 3 {
 			t.Errorf("%s: spawned %d git processes; the full route is not what ran", name, spawned)
 		}
 	}
@@ -388,4 +390,137 @@ func TestScopedDiffSeesAFileFlaggedAssumeUnchangedDuringTheTurn(t *testing.T) {
 	if old, _, err := f.r.scopedDiff(ctx, paths, f.withoutSeed()); err == nil && old == oracle {
 		t.Log("the full route now agrees with the cold oracle on flagged files too")
 	}
+}
+
+// Steady-state turns coalesce to at most 2 git spawns in CaptureBaseline
+// (cached index path -> add -A, write-tree) and at most 2 git spawns in
+// scopedDiff (add -A -- paths, diff --cached), while matching the unseeded
+// full-tree oracle byte-for-byte across edits, adds, deletes, binary files,
+// ignored paths, and linked worktrees.
+func TestScopedDiffDirectCachedParityAndSteadyStateSpawns(t *testing.T) {
+	ctx := context.Background()
+
+	runScenario := func(t *testing.T, root string) {
+		t.Helper()
+		write(t, root, "edit.txt", "before\n")
+		write(t, root, "remove.txt", "gone soon\n")
+		if err := os.WriteFile(filepath.Join(root, "blob.bin"), []byte{0, 1, 2, 3, 0, 4}, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		gitIn(t, root, "add", "-A")
+		gitIn(t, root, "commit", "-qm", "scenario base")
+
+		// Warm up the Registry's cached index path on turn 1.
+		r := benchRegistry(root)
+		if first := r.CaptureBaseline(ctx); !first.Captured() {
+			t.Fatalf("warm-up baseline failed: %s", first.Note)
+		}
+
+		// Record the real index bytes before steady-state turn 2.
+		realIndex := trimNL(gitIn(t, root, "rev-parse", "--git-path", "index"))
+		if !filepath.IsAbs(realIndex) {
+			realIndex = filepath.Join(root, realIndex)
+		}
+		indexBefore, err := os.ReadFile(realIndex) // #nosec G304 -- test fixture's own git index
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Steady-state CaptureBaseline must spawn <= 2 git processes (add, write-tree).
+		s0 := procSpawns.Load()
+		baseline := r.CaptureBaseline(ctx)
+		baselineSpawns := procSpawns.Load() - s0
+		if !baseline.Captured() || baseline.seed == nil {
+			t.Fatalf("steady-state baseline missing seed: %+v", baseline)
+		}
+		if baselineSpawns > 2 {
+			t.Fatalf("steady-state CaptureBaseline spawned %d git processes, want <= 2", baselineSpawns)
+		}
+
+		// Apply edits, adds, deletes, binary edits, and an ignored file.
+		write(t, root, "edit.txt", "after\n")
+		write(t, root, "added.txt", "new file\n")
+		if err := os.Remove(filepath.Join(root, "remove.txt")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "blob.bin"), []byte{0, 9, 8, 7, 0, 4}, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		write(t, root, "ignored/skip.bin", "ignored content\n")
+
+		cases := []struct {
+			name        string
+			paths       []string
+			incremental bool
+		}{
+			{"edit add delete binary", []string{"edit.txt", "added.txt", "remove.txt", "blob.bin"}, true},
+			{"ignored path with edit", []string{"ignored/skip.bin", "edit.txt"}, false},
+			{"ignored path alone", []string{"ignored/skip.bin"}, false},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				want, wantNotes, wantErr := r.scopedDiff(ctx, tc.paths, Baseline{Tree: baseline.Tree})
+				s1 := procSpawns.Load()
+				got, gotNotes, gotErr := r.scopedDiff(ctx, tc.paths, baseline)
+				scopedSpawns := procSpawns.Load() - s1
+
+				if (gotErr != nil) != (wantErr != nil) {
+					t.Fatalf("error mismatch: got %v, want %v", gotErr, wantErr)
+				}
+				if got != want {
+					t.Fatalf("diff mismatch.\nwant:\n%s\ngot:\n%s", want, got)
+				}
+				if !reflect.DeepEqual(gotNotes, wantNotes) {
+					t.Fatalf("notes mismatch: got %v, want %v", gotNotes, wantNotes)
+				}
+				if tc.incremental && scopedSpawns > 2 {
+					t.Fatalf("steady-state scopedDiff spawned %d git processes, want <= 2", scopedSpawns)
+				}
+			})
+		}
+
+		indexAfter, err := os.ReadFile(realIndex) // #nosec G304 -- test fixture's own git index
+		if err != nil || !bytes.Equal(indexBefore, indexAfter) {
+			t.Fatalf("real git index changed during steady-state turn (err %v)", err)
+		}
+	}
+
+	t.Run("main worktree", func(t *testing.T) {
+		root := benchRepo(t, 20, 2, 5)
+		runScenario(t, root)
+	})
+
+	t.Run("linked worktree", func(t *testing.T) {
+		mainRoot := benchRepo(t, 20, 2, 5)
+		linked := filepath.Join(t.TempDir(), "linked")
+		gitIn(t, mainRoot, "worktree", "add", "-q", "-b", "wt-parity", linked)
+		runScenario(t, linked)
+
+		// Rewriting the linked worktree's .git file mtime must invalidate the
+		// cached index path and fall back cleanly to git rev-parse.
+		r := benchRegistry(linked)
+		if b := r.CaptureBaseline(ctx); !b.Captured() {
+			t.Fatalf("baseline failed: %s", b.Note)
+		}
+		gitFile := filepath.Join(linked, ".git")
+		later := time.Now().Add(2 * time.Second)
+		if err := os.Chtimes(gitFile, later, later); err != nil {
+			t.Fatal(err)
+		}
+		s0 := procSpawns.Load()
+		if b := r.CaptureBaseline(ctx); !b.Captured() {
+			t.Fatalf("baseline after .git mtime change failed: %s", b.Note)
+		}
+		if got := procSpawns.Load() - s0; got != 3 {
+			t.Fatalf("expected cache invalidation after .git mtime change (3 spawns), got %d", got)
+		}
+		// Next turn is warm again (2 spawns).
+		s1 := procSpawns.Load()
+		if b := r.CaptureBaseline(ctx); !b.Captured() {
+			t.Fatalf("re-warmed baseline failed: %s", b.Note)
+		}
+		if got := procSpawns.Load() - s1; got > 2 {
+			t.Fatalf("expected re-warmed linked worktree baseline <= 2 spawns, got %d", got)
+		}
+	})
 }
