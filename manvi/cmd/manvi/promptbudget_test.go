@@ -14,6 +14,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/prompt"
 	"github.com/bharathvbcr/Manvi/manvi/session"
+	"github.com/bharathvbcr/Manvi/manvi/session/sessiontest"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
 
@@ -229,13 +230,14 @@ func TestTUISessionsPersist(t *testing.T) {
 	}
 
 	h := &harnessHost{}
+	t.Cleanup(func() { _ = h.closeSessionStore() })
 	s := &tuiSession{id: "S1", storeID: "abc123", log: log}
 	if err := h.persist(s); err != nil {
 		t.Fatalf("persist: %v", err)
 	}
 	h.Flush()
 
-	store := session.NewStore(sessionsDir())
+	store := sessiontest.NewStore(t, sessionsDir())
 	loaded, _, err := store.Load("abc123")
 	if err != nil {
 		t.Fatalf("the session did not come back: %v", err)
@@ -249,6 +251,7 @@ func TestTUISessionsPersist(t *testing.T) {
 // refusing to "save" it would turn an empty tab into a failed turn.
 func TestPersistToleratesAnEmptySession(t *testing.T) {
 	h := &harnessHost{}
+	t.Cleanup(func() { _ = h.closeSessionStore() })
 	if err := h.persist(nil); err != nil {
 		t.Fatalf("persist(nil) = %v", err)
 	}
@@ -271,6 +274,7 @@ func TestTUISessionsPersistEveryTurn(t *testing.T) {
 
 	log := session.NewLog()
 	h := &harnessHost{}
+	t.Cleanup(func() { _ = h.closeSessionStore() })
 	s := &tuiSession{id: "S1", storeID: "abc123", log: log}
 	for turn, text := range []string{"first", "second", "third"} {
 		if _, err := log.Append(session.UserMessage, session.MessageData{
@@ -284,7 +288,7 @@ func TestTUISessionsPersistEveryTurn(t *testing.T) {
 	}
 	h.Flush()
 
-	loaded, _, err := session.NewStore(sessionsDir()).Load("abc123")
+	loaded, _, err := sessiontest.NewStore(t, sessionsDir()).Load("abc123")
 	if err != nil {
 		t.Fatalf("the session did not come back: %v", err)
 	}
@@ -304,6 +308,7 @@ func TestTUIPersistStillRefusesAnotherRunsNewerGeneration(t *testing.T) {
 	h := &harnessHost{
 		sinks: func(string) ui.Sink { return sink },
 	}
+	t.Cleanup(func() { _ = h.closeSessionStore() })
 	s := &tuiSession{id: "S1", storeID: "abc123", log: log}
 	appendUser := func(text string) {
 		t.Helper()
@@ -319,7 +324,7 @@ func TestTUIPersistStillRefusesAnotherRunsNewerGeneration(t *testing.T) {
 	}
 	h.Flush()
 
-	other := session.NewStore(sessionsDir())
+	other := sessiontest.NewStore(t, sessionsDir())
 	resumed, _, err := other.Load("abc123")
 	if err != nil {
 		t.Fatal(err)
