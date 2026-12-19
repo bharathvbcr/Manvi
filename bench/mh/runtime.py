@@ -321,6 +321,7 @@ def protocol_block(max_steps, max_wall, share_gpu, num_ctx, num_predict,
                    local_server_version=None,
                    strict_tool_decoding=False,
                    provider_credentials_forwarded=False,
+                   task_ids=None, repeat_count=None, task_set_digest=None,
                    validate=True):
     """The protocol stamp for one episode: intent plus the machine serving it.
 
@@ -369,6 +370,12 @@ def protocol_block(max_steps, max_wall, share_gpu, num_ctx, num_predict,
               # child CLI a provider credential.
               "provider_credentials_forwarded": bool(provider_credentials_forwarded),
               "forwarded_env_names": None}
+    if task_set_digest is not None:
+        fields["task_set_digest"] = task_set_digest
+    elif task_ids is not None:
+        fields["task_set_digest"] = _task_set_digest(task_ids)
+    if repeat_count is not None:
+        fields["repeat_count"] = int(repeat_count)
     fields.update({f"env_{k}": v for k, v in (env or {}).items()})
     return build_protocol_stamp(fields, validate=validate)
 
@@ -395,9 +402,11 @@ def protocol_of(ep):
 from .pool import (BOOL_PROTOCOL_KEYS,
                    PROTOCOL_KEYS as _PROTOCOL_KEYS,
                    PROVENANCE_KEYS,
+                   V4_PROTOCOL_KEYS,
                    _is_versioned_stamp,
                    _requires_local_attestation,
                    build_protocol_stamp,
+                   task_set_digest as _task_set_digest,
                    validate_protocol_stamp)
 
 _PROTOCOL_KEY_SET = frozenset(_PROTOCOL_KEYS)
@@ -554,6 +563,21 @@ def _group_by_value(pairs):
     return list(groups.values())
 
 
+def _episode_protocol_identity(stamp):
+    """Per-episode execution protocol identity for grouping within one cell.
+
+    Excludes PROVENANCE_KEYS (via protocol_identity) and cell-level sweep keys
+    (V4_PROTOCOL_KEYS: task_set_digest, repeat_count) so adding tasks or
+    resuming repeats into the same cell directory does not split one experiment
+    into spurious protocol_variants. _merge_protocols stamps the cell's actual
+    task_set_digest and repeat_count from the rows on disk.
+    """
+    ident = protocol_identity(stamp)
+    if ident is None:
+        return None
+    return {k: v for k, v in ident.items() if k not in V4_PROTOCOL_KEYS}
+
+
 def _merge_protocols(cell):
     """(protocol, variants) across a cell's episodes.
 
@@ -563,10 +587,11 @@ def _merge_protocols(cell):
     the LAST invocation's settings onto episodes it had merely read off disk,
     so resuming a cell with a different --max-steps rewrote history.
     """
-    groups = _group_by_value([(n, protocol_identity(protocol_of(ep)))
+    groups = _group_by_value([(n, _episode_protocol_identity(protocol_of(ep)))
                               for n, ep in cell])
     if not groups:
         return None, []
+    ep_by_name = {n: ep for n, ep in cell}
     if len(groups) == 1 and groups[0]["value"] is not None:
         # One experiment. Provenance is reattached rather than dropped: a key
         # every episode agrees on keeps its value, and one they do not agree on
@@ -577,6 +602,29 @@ def _merge_protocols(cell):
         # host happened to be first in the directory listing.
         common = dict(groups[0]["value"])
         stamps = [protocol_of(ep) or {} for _, ep in cell]
+        if common.get("protocol_schema_version") is not None or any(
+            k in st for st in stamps for k in V4_PROTOCOL_KEYS
+        ):
+            has_digest = any(st.get("task_set_digest") is not None for st in stamps)
+            has_rep = any(st.get("repeat_count") is not None for st in stamps)
+            if has_digest:
+                cell_tasks = [
+                    ep["row"]["task"]
+                    for _, ep in cell
+                    if isinstance(ep.get("row"), dict) and ep["row"].get("task")
+                ]
+                common["task_set_digest"] = _task_set_digest(cell_tasks)
+            else:
+                common["task_set_digest"] = None
+            if has_rep:
+                cell_reps = {
+                    int(ep["row"].get("rep") or 0)
+                    for _, ep in cell
+                    if isinstance(ep.get("row"), dict)
+                }
+                common["repeat_count"] = len(cell_reps) or None
+            else:
+                common["repeat_count"] = None
         for key in PROVENANCE_KEYS:
             if not any(key in st for st in stamps):
                 # No episode recorded it. Writing None would invent a key the
@@ -587,8 +635,26 @@ def _merge_protocols(cell):
             seen = {st.get(key) for st in stamps}
             common[key] = seen.pop() if len(seen) == 1 else None
         return common, []
-    return None, [{"protocol": g["value"], "episodes": g["episodes"]}
-                  for g in groups]
+    variants = []
+    for g in groups:
+        proto_val = g["value"]
+        if isinstance(proto_val, dict) and proto_val.get("protocol_schema_version") is not None:
+            proto_val = dict(proto_val)
+            g_eps = [ep_by_name[n] for n in g["episodes"] if n in ep_by_name]
+            g_tasks = [
+                ep["row"]["task"]
+                for ep in g_eps
+                if isinstance(ep.get("row"), dict) and ep["row"].get("task")
+            ]
+            g_reps = {
+                int(ep["row"].get("rep") or 0)
+                for ep in g_eps
+                if isinstance(ep.get("row"), dict)
+            }
+            proto_val["task_set_digest"] = _task_set_digest(g_tasks)
+            proto_val["repeat_count"] = len(g_reps) or None
+        variants.append({"protocol": proto_val, "episodes": g["episodes"]})
+    return None, variants
 
 
 def _merge_configs(cell, fallback):
@@ -880,7 +946,8 @@ def resume_conflicts(outdir, task_names, reps, protocol, force=False):
             # provenance, so the whole-dict `!=` saw a conflict that the diff
             # could not name. A cell resumed from a second machine could not be
             # resumed at all, and the message did not say why.
-            diff = protocol_diff(stamp, protocol)
+            diff = [k for k in protocol_diff(stamp, protocol)
+                    if k not in V4_PROTOCOL_KEYS]
             if diff:
                 conflicts.append((os.path.basename(path), diff))
     return conflicts, unattributed

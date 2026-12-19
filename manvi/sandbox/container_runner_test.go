@@ -54,11 +54,15 @@ func TestBuildContainerRunArgsInvariantsAndEgress(t *testing.T) {
 		}
 	}
 
-	// Verify git admin paths are overlaid read-only.
-	wantHooksRO := filepath.Join(ws, ".git", "hooks") + ":/workspace/.git/hooks:ro"
+	// Verify git admin paths are overlaid read-only via the shared GitBoundaryPlan.
+	wantDotGitRO := filepath.Join(ws, ".git") + ":/workspace/.git:ro"
+	wantHooksTmpfs := "type=tmpfs,readonly,destination=/workspace/.git/hooks"
 	wantConfigRO := filepath.Join(ws, ".git", "config") + ":/workspace/.git/config:ro"
-	if !slices.Contains(args, wantHooksRO) {
-		t.Errorf("missing read-only hooks overlay %q in %v", wantHooksRO, args)
+	if !slices.Contains(args, wantDotGitRO) {
+		t.Errorf("missing read-only .git overlay %q in %v", wantDotGitRO, args)
+	}
+	if !slices.Contains(args, wantHooksTmpfs) {
+		t.Errorf("missing read-only hooks tmpfs overlay %q in %v", wantHooksTmpfs, args)
 	}
 	if !slices.Contains(args, wantConfigRO) {
 		t.Errorf("missing read-only config overlay %q in %v", wantConfigRO, args)
@@ -989,6 +993,13 @@ func TestValidateContainerMounts_RejectsEnclosingWritableMount(t *testing.T) {
 		t.Fatal("expected enclosing writable mount with mismatched RO overlay destination to be rejected, got nil")
 	}
 
+	// Direct writable mount of gitCommonDir or a child inside it is still rejected even if an RO overlay exists.
+	if err := ValidateContainerMounts([]string{
+		filepath.Join(dotGit, "hooks") + ":/hooks:rw",
+	}, dotGit); err == nil {
+		t.Fatal("expected writable mount inside gitCommonDir to be rejected")
+	}
+
 	// Matching read-only overlay of gitCommonDir at /workspace/.git is allowed.
 	if err := ValidateContainerMounts([]string{
 		repo + ":/workspace:rw",
@@ -1005,4 +1016,48 @@ func mustSBPLString(t *testing.T, s string) string {
 		t.Fatalf("sbplString(%q): %v", s, err)
 	}
 	return q
+}
+
+func TestBuildContainerRunArgs_ProtectsStandaloneConfigWorktree(t *testing.T) {
+	base := t.TempDir()
+	// Standalone repo with absent .git/hooks and .git/modules and existing .git/config.worktree:
+	// .git must be overlaid read-only (blocking creation of absent hooks/modules) and
+	// .git/config.worktree must be overlaid read-only without creating host directories.
+	standalone := filepath.Join(base, "standalone")
+	standaloneGit := filepath.Join(standalone, ".git")
+	if err := os.MkdirAll(standaloneGit, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(standaloneGit, "config"), []byte("[core]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(standaloneGit, "config.worktree"), []byte("[core]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	standaloneArgs, err := buildContainerRunArgsForOS(RuntimeDocker, ContainerSpec{
+		WorktreeRoot: standalone,
+		Image:        "alpine:3.20",
+		Egress:       EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
+	}, "", []string{"sh", "-c", "true"}, "linux")
+	if err != nil {
+		t.Fatalf("buildContainerRunArgsForOS(standalone absent hooks): %v", err)
+	}
+	for _, want := range []string{
+		standaloneGit + ":/workspace/.git:ro",
+		filepath.Join(standaloneGit, "config") + ":/workspace/.git/config:ro",
+		filepath.Join(standaloneGit, "config.worktree") + ":/workspace/.git/config.worktree:ro",
+	} {
+		if !slices.Contains(standaloneArgs, want) {
+			t.Errorf("standalone repo missing read-only overlay %q in %v", want, standaloneArgs)
+		}
+	}
+	for _, absent := range []string{
+		filepath.Join(standaloneGit, "hooks"),
+		filepath.Join(standaloneGit, "modules"),
+	} {
+		if _, statErr := os.Lstat(absent); !errors.Is(statErr, os.ErrNotExist) {
+			t.Errorf("host path %s must not be created (lstat err=%v)", absent, statErr)
+		}
+	}
 }
