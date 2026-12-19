@@ -1,0 +1,12 @@
+{
+  "kind": "migration",
+  "consumers": [
+    "serve",
+    "cli",
+    "waylode"
+  ],
+  "summary": "The serve contract adds optional Lappi-PR first-pass gating fields to `PRReviewParams` (`disable_lappi`, `lappi_shadow`, `lappi_timeout_ms`), `PRReviewResult` (`lappi_first_pass`), and `PRReviewAttestation` (`lappi_first_pass_status`, `lappi_first_pass_sha256`), and `manvi review` gains `--no-lappi`, `--lappi-shadow`, and `--lappi-timeout` flags. Additive only; protocol stays 1.",
+  "migration_steps": [
+    "Hosts that vendor contracts/serve.ops.schema.json (Waylode): re-vendor it and its CHECKSUMS line. Read `lappi_first_pass` when present to inspect Lappi-PR triage decision, escalation status, latency, and shadow miss-rate telemetry."
+  ]
+}
