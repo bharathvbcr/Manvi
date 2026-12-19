@@ -718,6 +718,8 @@ func (s *Server) hello(raw json.RawMessage) (any, *Error) {
 		AllowNeighbors:               &allowNeighbors,
 		AllowSameDir:                 &allowSameDir,
 		CommandAllowlistDefault:      s.posture.commandAllowlistDefault(),
+		ContractPackageVersion:       ContractPackageVersion,
+		ContractManifestDigest:       ContractManifestDigest,
 		BudgetRPC:                    s.hostRPC != nil,
 		BudgetAuthorityEnforced:      budgetEnforced,
 		Governance:                   &governance,

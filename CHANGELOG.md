@@ -97,6 +97,9 @@ under **Unreleased** in the same commit as the code.
   - Migration: Hosts that vendor contracts/serve.ops.schema.json (Waylode): re-vendor it and its CHECKSUMS line. Read `review_record.verdict` when present; do not refuse a review record that lacks it.
 - [waylode, serve] The serve contract gains an optional `PRReviewResult.pr_gate.blast.completeness_envelope` object (`required: false`, nullable). It comes from DevCouncil's DevMap blast result, which carries a shared completeness envelope (`complete`, `stale`, `truncated`, `walk_incomplete`, `degraded_reasons`, `unattributed`, `schema_version`) since the DevCouncil pin moved to a123c9ee. Additive only; protocol stays 1.
   - Migration: Hosts that vendor contracts/serve.ops.schema.json (Waylode): re-vendor it and its CHECKSUMS line. Read `pr_gate.blast.completeness_envelope` when present, treat `complete: false` or a non-empty `degraded_reasons` as a partial blast radius, and do not refuse a blast result that lacks the envelope.
+- [waylode, serve] The serve contract `HelloResult` gains optional `contract_package_version` and `contract_manifest_digest` strings populated from the pinned `@bharathvbcr/shared-contracts` bundle at build time. Additive only; protocol stays 1.
+  - Migration: Pin `@bharathvbcr/shared-contracts` at the same version and SHA-256 digest across DevCouncil, Manvi, and Waylode.
+  - Migration: Hosts (Waylode) validate `contract_package_version` and `contract_manifest_digest` from `hello`, rejecting mismatched contract bundles while emitting a compatibility warning for legacy builds that omit both fields.
 
 ### Added
 
