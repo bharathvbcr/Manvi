@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/Manvi/manvi/session"
+	"github.com/bharathvbcr/Manvi/manvi/session/sessiontest"
 )
 
 // Attack 6 (holds): an id that is not a plain hex id never reaches the
@@ -14,7 +15,7 @@ import (
 // corrupt or truncated log is a CorruptError, not an empty packet.
 func TestAdvSessionIDsAndCorruptLogsHold(t *testing.T) {
 	dir := t.TempDir()
-	s := session.NewStore(dir)
+	s := sessiontest.NewStore(t, dir)
 	for _, ref := range []string{"../x", "..", "/etc/passwd", "a/../b", "%2e%2e", "\x00", "", "  "} {
 		if id, err := s.Resolve(ref); err == nil {
 			t.Errorf("Resolve(%q) = %q", ref, id)

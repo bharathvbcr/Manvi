@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json/jsontext"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -12,8 +13,16 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
+type schedTaskState uint8
+
+const (
+	schedTaskNotRun schedTaskState = iota
+	schedTaskCompleted
+	schedTaskAbandoned
+)
+
 type schedOutcome struct {
-	ran    bool
+	state  schedTaskState
 	result tools.Result
 }
 
@@ -25,8 +34,7 @@ type schedTask struct {
 	done      chan struct{}
 	outcomeCh chan schedOutcome
 	started   atomic.Bool
-	ran       bool
-	abandoned bool
+	state     schedTaskState
 	result    tools.Result
 }
 
@@ -71,10 +79,11 @@ func buildDeps(tasks []*schedTask) {
 // execute runs tasks concurrently subject to their dependency DAG, the shared
 // batchConcurrency semaphore, and waitCap/cancelGrace bounds. Workers never
 // touch Loop state and communicate solely via buffered per-task channels so
-// detaching after cancelGrace is race-free.
-func (s *stepScheduler) execute(ctx context.Context, tasks []*schedTask) {
+// detaching after cancelGrace is race-free. It reports whether execution hit
+// errBatchWaitCap while parent ctx remained live.
+func (s *stepScheduler) execute(ctx context.Context, tasks []*schedTask) bool {
 	if len(tasks) == 0 {
-		return
+		return false
 	}
 	buildDeps(tasks)
 
@@ -94,7 +103,7 @@ func (s *stepScheduler) execute(ctx context.Context, tasks []*schedTask) {
 				select {
 				case <-tasks[depIdx].done:
 				case <-runCtx.Done():
-					t.outcomeCh <- schedOutcome{result: tools.Errorf("not run: %v", batchStopCause(runCtx))}
+					t.outcomeCh <- schedOutcome{state: schedTaskNotRun, result: tools.Errorf("not run: %v", batchStopCause(runCtx))}
 					return
 				}
 			}
@@ -102,23 +111,23 @@ func (s *stepScheduler) execute(ctx context.Context, tasks []*schedTask) {
 			select {
 			case s.sem <- struct{}{}:
 			case <-runCtx.Done():
-				t.outcomeCh <- schedOutcome{result: tools.Errorf("not run: %v", batchStopCause(runCtx))}
+				t.outcomeCh <- schedOutcome{state: schedTaskNotRun, result: tools.Errorf("not run: %v", batchStopCause(runCtx))}
 				return
 			}
 			defer func() { <-s.sem }()
 
 			if runCtx.Err() != nil {
-				t.outcomeCh <- schedOutcome{result: tools.Errorf("not run: %v", batchStopCause(runCtx))}
+				t.outcomeCh <- schedOutcome{state: schedTaskNotRun, result: tools.Errorf("not run: %v", batchStopCause(runCtx))}
 				return
 			}
 
 			t.started.Store(true)
 			res := t.run(runCtx)
 			if res.CancelledBeforeRun {
-				t.outcomeCh <- schedOutcome{result: tools.Errorf("not run: %v", batchStopCause(runCtx))}
+				t.outcomeCh <- schedOutcome{state: schedTaskNotRun, result: tools.Errorf("not run: %v", batchStopCause(runCtx))}
 				return
 			}
-			t.outcomeCh <- schedOutcome{ran: true, result: res}
+			t.outcomeCh <- schedOutcome{state: schedTaskCompleted, result: res}
 		}(i, task)
 	}
 
@@ -129,6 +138,7 @@ func (s *stepScheduler) execute(ctx context.Context, tasks []*schedTask) {
 	}()
 	select {
 	case <-waitDone:
+		cancelRun()
 	case <-runCtx.Done():
 		timer := time.NewTimer(s.cancelGrace)
 		select {
@@ -141,15 +151,20 @@ func (s *stepScheduler) execute(ctx context.Context, tasks []*schedTask) {
 	for _, task := range tasks {
 		select {
 		case outcome := <-task.outcomeCh:
-			task.ran = outcome.ran
+			task.state = outcome.state
 			task.result = outcome.result
 		default:
 			if task.started.Load() {
-				task.abandoned = true
+				task.state = schedTaskAbandoned
+				task.result = tools.Errorf("abandoned while running: %v", batchStopCause(runCtx))
+			} else {
+				task.state = schedTaskNotRun
+				task.result = tools.Errorf("not run: %v", batchStopCause(runCtx))
 			}
-			task.result = tools.Errorf("abandoned while running: %v", batchStopCause(runCtx))
 		}
 	}
+
+	return ctx.Err() == nil && errors.Is(context.Cause(runCtx), errBatchWaitCap)
 }
 
 // isOpaqueCall reports whether call must execute as a full serial barrier.
@@ -199,84 +214,115 @@ func (l *Loop) dispatchSingleOpaque(ctx context.Context, out *Outcome, tally *st
 	return ctx.Err()
 }
 
-// callWouldExceedRepeat reports whether admitting call (or any valid inner call
-// of a devcouncil_batch) would exceed RepeatLimit against the current repeat
-// ledger, without mutating any Loop state.
-func (l *Loop) callWouldExceedRepeat(call llm.ToolCallBlock) bool {
-	if l.repeats == nil {
-		return false
-	}
-	if l.repeats.wouldExceed(call.Name, call.Arguments) {
+// callNeedsNewWave reports whether call must wait for an earlier wave that
+// contains an admitted mutating call to finish and fold accounting before call
+// is admitted. It is purely read-only: it never mutates repeat or progress
+// state.
+//
+// A call breaks the wave when:
+//   - it (or an inner call in a devcouncil_batch) is already at RepeatLimit
+//     and therefore needs fresh repeat state after any successful mutation, or
+//   - its PathAccess conflicts with an admitted mutating call in the current
+//     wave (so it could not overlap in flight anyway).
+//
+// Disjoint reads and disjoint mutations below RepeatLimit remain in the same
+// wave so non-conflicting operations continue to overlap on the worker pool.
+func (l *Loop) callNeedsNewWave(call llm.ToolCallBlock, waveMutationAccess []tools.PathAccess) bool {
+	if l.repeats.count(call.Name, call.Arguments) >= RepeatLimit {
 		return true
 	}
-	if call.Name != tools.BatchToolName {
+	if call.Name == tools.BatchToolName {
+		var args struct {
+			Calls []jsontext.Value `json:"calls"`
+		}
+		if err := decodeStrictArgs(call.Arguments, &args); err != nil {
+			return false
+		}
+		seenInBatch := make(map[string]int, len(args.Calls))
+		for _, rawItem := range args.Calls {
+			item, refusal := decodeBatchItem(rawItem)
+			if refusal != "" || item.Tool == "" || item.Tool == tools.BatchToolName {
+				continue
+			}
+			if l.tools == nil || !l.tools.Has(item.Tool) || !l.tools.Batchable(item.Tool) || !l.allows(item.Tool) {
+				continue
+			}
+			normalized, normRefusal := l.normalizeAndValidateInnerArgs(item.Tool, item.Args)
+			if normRefusal != "" {
+				continue
+			}
+			key := repeatKey(item.Tool, []byte(normalized))
+			if l.repeats.count(item.Tool, []byte(normalized))+seenInBatch[key] >= RepeatLimit {
+				return true
+			}
+			seenInBatch[key]++
+			acc := l.tools.PathAccess(item.Tool, []byte(normalized))
+			for _, mutAcc := range waveMutationAccess {
+				if mutAcc.ConflictsWith(acc) {
+					return true
+				}
+			}
+		}
 		return false
 	}
-	var args struct {
-		Calls []jsontext.Value `json:"calls"`
-	}
-	if err := decodeStrictArgs(call.Arguments, &args); err != nil {
-		return false
-	}
-	var batchPending map[string]int
-	if len(args.Calls) > 1 {
-		batchPending = make(map[string]int, len(args.Calls))
-	}
-	for _, rawItem := range args.Calls {
-		item, refusal := decodeBatchItem(rawItem)
-		if refusal != "" || item.Tool == "" || item.Tool == tools.BatchToolName {
-			continue
-		}
-		if l.tools == nil || !l.tools.Has(item.Tool) || !l.tools.Batchable(item.Tool) || !l.allows(item.Tool) {
-			continue
-		}
-		normalized, normRefusal := l.normalizeAndValidateInnerArgs(item.Tool, item.Args)
-		if normRefusal != "" {
-			continue
-		}
-		normBytes := []byte(normalized)
-		key := repeatKey(item.Tool, normBytes)
-		if l.repeats.count(item.Tool, normBytes)+batchPending[key] >= RepeatLimit {
-			return true
-		}
-		if batchPending != nil {
-			batchPending[key]++
+	if l.tools != nil {
+		acc := l.tools.PathAccess(call.Name, call.Arguments)
+		for _, mutAcc := range waveMutationAccess {
+			if mutAcc.ConflictsWith(acc) {
+				return true
+			}
 		}
 	}
 	return false
 }
 
 // dispatchSegment executes a contiguous run of non-opaque top-level calls (and
-// any interleaved devcouncil_batch calls) with:
+// any interleaved devcouncil_batch calls) by partitioning them into ordered
+// mutation-aware waves. Within each wave:
 //  1. Serial admission in original call order on the main goroutine.
 //  2. Concurrent DAG execution on one shared 4-worker stepScheduler.
 //  3. Serial ToolCall logging, accounting, recordCall, and pendingShown
 //     registration in original call order on the main goroutine.
 //
 // When an admitted call in the current wave is mutating and a later call (or
-// inner devcouncil_batch call) would hit RepeatLimit, the segment splits on
-// demand before that call so Phase 3 can fold the mutation (resetting repeats
-// only if a mutation actually occurred) before admitting the remaining calls in
-// a new wave.
+// inner devcouncil_batch call) would hit RepeatLimit or conflicts with it, the
+// segment splits on demand before that call so Phase 3 can fold the mutation
+// (resetting repeats only if a mutation actually occurred) before admitting the
+// remaining calls in a new wave.
 func (l *Loop) dispatchSegment(ctx context.Context, out *Outcome, tally *stepTally, calls []llm.ToolCallBlock) error {
-	for len(calls) > 0 {
-		consumed, err := l.dispatchSegmentWave(ctx, out, tally, calls)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	waitCap := batchWaitCap
+	if l.batchWaitCap > 0 {
+		waitCap = l.batchWaitCap
+	}
+	deadline := time.Now().Add(waitCap)
+
+	for i := 0; i < len(calls); {
+		consumed, hitWaitCap, err := l.dispatchWave(ctx, out, tally, calls[i:], deadline)
+		if hitWaitCap && ctx.Err() == nil {
+			tally.forceNoProgress = true
+		}
 		if err != nil {
 			return err
 		}
-		calls = calls[consumed:]
+		i += consumed
 	}
-	return nil
+	return ctx.Err()
 }
 
-func (l *Loop) dispatchSegmentWave(ctx context.Context, out *Outcome, tally *stepTally, calls []llm.ToolCallBlock) (int, error) {
+func (l *Loop) dispatchWave(ctx context.Context, out *Outcome, tally *stepTally, calls []llm.ToolCallBlock, deadline time.Time) (int, bool, error) {
 	if err := ctx.Err(); err != nil {
-		return 0, err
+		return 0, false, err
 	}
 
 	capBytes := l.toolResultCapBytesFor(ctx)
-	entries := make([]segmentEntry, len(calls))
+	entries := make([]segmentEntry, 0, len(calls))
 	var tasks []*schedTask
+	var waveMutationAccess []tools.PathAccess
+	waveHasMutation := false
 
 	// Ensure any paused batch RunWith goroutine is always released on exit.
 	defer func() {
@@ -288,17 +334,15 @@ func (l *Loop) dispatchSegmentWave(ctx context.Context, out *Outcome, tally *ste
 		}
 	}()
 
-	// Phase 1: serial admission in exact original call order.
-	hasPriorMutation := false
-	consumed := len(calls)
+	// Phase 1: serial admission in exact original call order, stopping before
+	// any call that follows an admitted mutation and needs fresh repeat state
+	// or conflicts with an earlier mutation in this wave.
 	for i, call := range calls {
-		if hasPriorMutation && l.callWouldExceedRepeat(call) {
-			entries = entries[:i]
-			consumed = i
+		if i > 0 && waveHasMutation && l.callNeedsNewWave(call, waveMutationAccess) {
 			break
 		}
-		entry := &entries[i]
-		entry.call = call
+		entries = append(entries, segmentEntry{call: call})
+		entry := &entries[len(entries)-1]
 		if _, refusal, ok := l.admitCall(out, tally, scopeTopLevel, "", call.Name, call.Arguments); !ok {
 			entry.refusal = refusal
 			continue
@@ -347,10 +391,6 @@ func (l *Loop) dispatchSegmentWave(ctx context.Context, out *Outcome, tally *ste
 			continue
 		}
 
-		if l.progress.isMutating(call.Name) {
-			hasPriorMutation = true
-		}
-
 		callID := call.ID
 		toolName := call.Name
 		toolArgs := append([]byte(nil), call.Arguments...)
@@ -366,11 +406,19 @@ func (l *Loop) dispatchSegmentWave(ctx context.Context, out *Outcome, tally *ste
 		}
 		entry.task = t
 		tasks = append(tasks, t)
+		if l.progress.isMutating(toolName) {
+			waveHasMutation = true
+			waveMutationAccess = append(waveMutationAccess, access)
+		}
 	}
 
 	// Phase 2: concurrent DAG execution on one shared bounded semaphore.
+	hitWaitCap := false
 	if len(tasks) > 0 {
-		l.newStepScheduler().execute(ctx, tasks)
+		remaining := max(time.Until(deadline), 0)
+		sched := l.newStepScheduler()
+		sched.waitCap = remaining
+		hitWaitCap = sched.execute(ctx, tasks)
 	}
 
 	// Hand completed batch slot outcomes to each paused RunWith goroutine so
@@ -383,7 +431,7 @@ func (l *Loop) dispatchSegmentWave(ctx context.Context, out *Outcome, tally *ste
 		if entry.batchPrep != nil && entry.batchPrep.badArgs == nil {
 			for sIdx, t := range entry.batchSlotTasks {
 				if t != nil {
-					entry.batchPrep.slots[sIdx].ran = t.ran
+					entry.batchPrep.slots[sIdx].ran = t.state == schedTaskCompleted
 					entry.batchPrep.slots[sIdx].result = t.result
 				}
 			}
@@ -402,11 +450,11 @@ func (l *Loop) dispatchSegmentWave(ctx context.Context, out *Outcome, tally *ste
 			if _, err := l.log.Append(session.ToolCall, session.ToolCallData{
 				ID: call.ID, Name: call.Name, Arguments: call.Arguments,
 			}); err != nil {
-				return consumed, err
+				return len(entries), hitWaitCap, err
 			}
 			out.ToolCalls++
 			if err := l.recordCall(out, call, tools.Result{IsError: true, Text: entry.refusal}); err != nil {
-				return consumed, err
+				return len(entries), hitWaitCap, err
 			}
 			continue
 		}
@@ -418,13 +466,13 @@ func (l *Loop) dispatchSegmentWave(ctx context.Context, out *Outcome, tally *ste
 			if _, err := l.log.Append(session.ToolCall, session.ToolCallData{
 				ID: call.ID, Name: call.Name, Arguments: call.Arguments,
 			}); err != nil {
-				return consumed, err
+				return len(entries), hitWaitCap, err
 			}
 			if !entry.batchShortCircuited {
 				ranBefore := tally.ran
 				batchProgressed, err := l.foldBatchOutcomes(out, tally, entry.batchPrep)
 				if err != nil {
-					return consumed, err
+					return len(entries), hitWaitCap, err
 				}
 				if ctx.Err() == nil {
 					if entry.batchResult.IsError {
@@ -440,36 +488,38 @@ func (l *Loop) dispatchSegmentWave(ctx context.Context, out *Outcome, tally *ste
 			}
 			out.ToolCalls++
 			if err := l.recordCall(out, call, entry.batchResult); err != nil {
-				return consumed, err
+				return len(entries), hitWaitCap, err
 			}
 			continue
 		}
 
-		if entry.task.abandoned && l.progress.isMutating(call.Name) {
-			out.Mutated = true
-			l.unchecked = true
-			out.UnenumeratedEffects = true
-		}
-		if !entry.task.ran && ctx.Err() != nil {
+		if entry.task.state == schedTaskNotRun && ctx.Err() != nil {
 			// Leave unrun calls in openCalls so Loop.Run unwinds them cleanly.
 			continue
 		}
 		if _, err := l.log.Append(session.ToolCall, session.ToolCallData{
 			ID: call.ID, Name: call.Name, Arguments: call.Arguments,
 		}); err != nil {
-			return consumed, err
+			return len(entries), hitWaitCap, err
 		}
-		if entry.task.ran {
+		switch entry.task.state {
+		case schedTaskCompleted:
+			if entry.task.result.SchemaError {
+				tally.schemaErrors++
+			}
 			l.account(out, tally, call.Name, call.Arguments, entry.task.result)
-		} else if ctx.Err() == nil {
-			tally.forceNoProgress = true
-			tally.circling = true
+		case schedTaskAbandoned:
+			if l.progress.isMutating(call.Name) {
+				out.Mutated = true
+				l.unchecked = true
+				out.UnenumeratedEffects = true
+			}
 		}
 		out.ToolCalls++
 		if err := l.recordCall(out, call, entry.task.result); err != nil {
-			return consumed, err
+			return len(entries), hitWaitCap, err
 		}
 	}
 
-	return consumed, ctx.Err()
+	return len(entries), hitWaitCap, ctx.Err()
 }

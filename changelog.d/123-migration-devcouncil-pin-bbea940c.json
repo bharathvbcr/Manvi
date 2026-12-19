@@ -1,0 +1,14 @@
+{
+  "kind": "migration",
+  "consumers": [
+    "waylode",
+    "jarvis",
+    "cli",
+    "serve"
+  ],
+  "summary": "Manvi builds against DevCouncil bbea940c (was 64529217), bringing the shared fail-closed `dc/redact` middleware (`ResolveStrict` and `ScrubStructured`, DevCouncil #729) and routing PR review egress (`Comments`, `Summary`, `ReviewRecord`, `Verification`, and `AutoFix.PatchDiff`) through it. The serve contract also gains an optional `PRReviewResult.pr_gate.checks` array (`required: false`, nullable) from DevCouncil's `prgate.Report`. Additive only; protocol stays 1. The workbench schema (19) and dc-store schema (11) are unchanged at the new pin.",
+  "migration_steps": [
+    "Hosts that vendor contracts/serve.ops.schema.json (Waylode): re-vendor it and its CHECKSUMS line. Read `pr_gate.checks` when present; do not refuse a PR gate report that lacks it."
+  ],
+  "pr": 706
+}

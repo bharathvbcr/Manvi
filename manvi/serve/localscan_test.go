@@ -11,7 +11,7 @@ import (
 	"testing"
 )
 
-func scanServer() *Server { return &Server{posture: PostureHost, hardRules: true} }
+func scanServer() *Server { return New(nil, hostOpts()) }
 
 func scan(t *testing.T, params any) (ScanResult, *Error) {
 	t.Helper()
@@ -19,7 +19,7 @@ func scan(t *testing.T, params any) (ScanResult, *Error) {
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	got, opErr := scanServer().localScan(context.Background(), raw)
+	got, opErr := scanServer().router.handlers[OpLocalScan](context.Background(), raw)
 	if opErr != nil {
 		return ScanResult{}, opErr
 	}
@@ -84,7 +84,7 @@ func TestTheTimeoutIsBoundedInBothDirections(t *testing.T) {
 }
 
 func TestEmptyParamsAreAValidSweep(t *testing.T) {
-	got, opErr := scanServer().localScan(context.Background(), nil)
+	got, opErr := scanServer().router.handlers[OpLocalScan](context.Background(), nil)
 	if opErr != nil {
 		t.Fatalf("nil params should scan the well-known list: %+v", opErr)
 	}
@@ -94,7 +94,7 @@ func TestEmptyParamsAreAValidSweep(t *testing.T) {
 }
 
 func TestMalformedParamsAreRefusedRatherThanScannedAsDefaults(t *testing.T) {
-	if _, opErr := scanServer().localScan(context.Background(), json.RawMessage(`{"timeout_ms":`)); opErr == nil {
+	if _, opErr := scanServer().router.handlers[OpLocalScan](context.Background(), json.RawMessage(`{"timeout_ms":`)); opErr == nil {
 		t.Error("malformed params were accepted")
 	}
 }

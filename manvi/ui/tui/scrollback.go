@@ -1720,8 +1720,13 @@ func anchorScrollRow(rows []rowRef, entry, offset int, hasDropped bool) (int, bo
 	return target, true
 }
 
-// drawScrollbar paints a proportional thumb.
+// drawScrollbar paints a proportional thumb on the default surface background.
 func drawScrollbar(b *render.Buffer, r render.Rect, offset, viewport, total int, th Theme) {
+	drawScrollbarOn(b, r, offset, viewport, total, th, th.Bg)
+}
+
+// drawScrollbarOn paints a proportional thumb on bg.
+func drawScrollbarOn(b *render.Buffer, r render.Rect, offset, viewport, total int, th Theme, bg render.Color) {
 	if r.Empty() || total <= 0 {
 		return
 	}
@@ -1729,8 +1734,8 @@ func drawScrollbar(b *render.Buffer, r render.Rect, offset, viewport, total int,
 	// the pane was a second border beside the transcript, and the brightest
 	// thing in the column least worth looking at. Position reads from the thumb
 	// alone, and the column still takes a click anywhere along it.
-	track := render.Style{Fg: th.Border, Bg: th.Bg}
-	thumb := render.Style{Fg: th.FgSubtle, Bg: th.Bg}
+	track := render.Style{Fg: th.Border, Bg: bg}
+	thumb := render.Style{Fg: th.FgSubtle, Bg: bg}
 	glyph := " "
 	block := "┃"
 	if !th.Unicode {

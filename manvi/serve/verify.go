@@ -691,6 +691,9 @@ func encodeVerifyRecord(record VerifyRecord, owner *verifyOwner) (json.RawMessag
 				v.Rigor.Findings = v.Rigor.Findings[:5]
 			}
 			v.Degraded = append(v.Degraded, "this record was shortened to fit storage; counts are exact, lists are samples")
+			if v.Outcome == VerifyPassed {
+				v.Outcome = VerifyDegraded
+			}
 		},
 	} {
 		step(&record)

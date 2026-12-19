@@ -128,11 +128,124 @@ func stripTrailingCommas(text string) string {
 	return sb.String()
 }
 
+func needsStringRepair(text string) bool {
+	for i := 0; i < len(text); i++ {
+		if text[i] == '\'' || text[i] < 0x20 {
+			return true
+		}
+	}
+	return false
+}
+
+func writeEscapedControl(sb *strings.Builder, b byte) {
+	switch b {
+	case '\n':
+		sb.WriteString(`\n`)
+	case '\r':
+		sb.WriteString(`\r`)
+	case '\t':
+		sb.WriteString(`\t`)
+	case '\b':
+		sb.WriteString(`\b`)
+	case '\f':
+		sb.WriteString(`\f`)
+	default:
+		const hexDigits = "0123456789abcdef"
+		sb.WriteString(`\u00`)
+		sb.WriteByte(hexDigits[b>>4])
+		sb.WriteByte(hexDigits[b&0x0f])
+	}
+}
+
+// repairJSONStrings converts single-quoted Python-style strings to double-quoted
+// JSON strings and escapes raw ASCII control bytes (< 0x20) inside both
+// double-quoted and single-quoted strings.
+//
+// It walks bytes in a single linear pass using strings.Builder, matching the
+// complexity and UTF-8 safety invariants of replaceWordLiteral and
+// stripTrailingCommas: every structural byte it decides on (quotes, backslash,
+// and ASCII control bytes < 0x20) is single-byte ASCII and cannot appear inside
+// a multi-byte UTF-8 sequence.
+func repairJSONStrings(text string) string {
+	if !needsStringRepair(text) {
+		return text
+	}
+	var sb strings.Builder
+	sb.Grow(len(text))
+	inString := false
+	var quoteChar byte
+	n := len(text)
+
+	for i := 0; i < n; {
+		c := text[i]
+		if !inString {
+			if c == '"' {
+				inString = true
+				quoteChar = '"'
+				sb.WriteByte('"')
+			} else if c == '\'' {
+				inString = true
+				quoteChar = '\''
+				sb.WriteByte('"')
+			} else {
+				sb.WriteByte(c)
+			}
+			i++
+			continue
+		}
+
+		if c == '\\' {
+			if i+1 < n {
+				next := text[i+1]
+				if quoteChar == '\'' && next == '\'' {
+					sb.WriteByte('\'')
+				} else if next < 0x20 {
+					sb.WriteString(`\\`)
+					writeEscapedControl(&sb, next)
+				} else {
+					sb.WriteByte('\\')
+					sb.WriteByte(next)
+				}
+				i += 2
+				continue
+			}
+			sb.WriteByte('\\')
+			i++
+			continue
+		}
+
+		if c == quoteChar {
+			inString = false
+			quoteChar = 0
+			sb.WriteByte('"')
+			i++
+			continue
+		}
+
+		if quoteChar == '\'' && c == '"' {
+			sb.WriteString(`\"`)
+			i++
+			continue
+		}
+
+		if c < 0x20 {
+			writeEscapedControl(&sb, c)
+			i++
+			continue
+		}
+
+		sb.WriteByte(c)
+		i++
+	}
+	return sb.String()
+}
+
 func repairJSONLiterals(s string) string {
 	repaired := stripTrailingCommas(s)
 	repaired = replaceWordLiteral(repaired, "True", "true")
 	repaired = replaceWordLiteral(repaired, "False", "false")
 	repaired = replaceWordLiteral(repaired, "None", "null")
+	repaired = repairJSONStrings(repaired)
 	return repaired
 }
 
