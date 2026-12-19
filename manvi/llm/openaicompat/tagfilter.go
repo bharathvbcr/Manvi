@@ -96,11 +96,10 @@ type tagFilter struct {
 	// fallback tool call after it. Nothing is buffered while waiting for the
 	// closer — protected bytes are emitted as they arrive — so an unclosed
 	// block costs no memory and cannot defeat MaxDecodedResponseBytes.
-	inToolCall    bool
-	toolCallMode  toolCallMode
-	toolInString  bool
-	toolQuoteChar byte
-	toolEscaped   bool
+	inToolCall   bool
+	toolCallMode toolCallMode
+	toolQuote    byte
+	toolEscaped  bool
 }
 
 type toolCallMode uint8
@@ -114,8 +113,7 @@ const (
 func (f *tagFilter) resetToolCall() {
 	f.inToolCall = false
 	f.toolCallMode = toolCallModePending
-	f.toolInString = false
-	f.toolQuoteChar = 0
+	f.toolQuote = 0
 	f.toolEscaped = false
 }
 
@@ -393,7 +391,7 @@ func (f *tagFilter) feed(raw string) []filteredChunk {
 			// the file the model happens to be writing.
 			//
 			// For JSON payloads (first non-whitespace byte after <tool_call> is
-			// '{' or '['), closing tags inside double-quoted or single-quoted
+			// '{' or '['), closing tags inside double- or single-quoted JSON
 			// strings are ignored so embedded "</tool_call>" values cannot end
 			// payload protection early and expose trailing bytes to "</think>"
 			// stripping. Non-JSON payloads (such as Qwen XML <function=...>)
@@ -420,20 +418,18 @@ func (f *tagFilter) feed(raw string) []filteredChunk {
 			}
 
 			if f.toolCallMode == toolCallModeJSON {
-				inString := f.toolInString
-				quoteChar := f.toolQuoteChar
+				quote := f.toolQuote
 				escaped := f.toolEscaped
 				closeIdx := -1
 				for i := 0; i < len(data); i++ {
 					c := data[i]
-					if inString {
+					if quote != 0 {
 						if escaped {
 							escaped = false
 						} else if c == '\\' {
 							escaped = true
-						} else if c == quoteChar {
-							inString = false
-							quoteChar = 0
+						} else if c == quote {
+							quote = 0
 						}
 						continue
 					}
@@ -442,8 +438,7 @@ func (f *tagFilter) feed(raw string) []filteredChunk {
 						break
 					}
 					if c == '"' || c == '\'' {
-						inString = true
-						quoteChar = c
+						quote = c
 					}
 				}
 				if closeIdx >= 0 {
@@ -453,15 +448,13 @@ func (f *tagFilter) feed(raw string) []filteredChunk {
 					f.resetToolCall()
 					continue
 				}
-				if inString {
-					f.toolInString = true
-					f.toolQuoteChar = quoteChar
+				if quote != 0 {
+					f.toolQuote = quote
 					f.toolEscaped = escaped
 					out = f.emit(out, f.classify(data))
 					break
 				}
-				f.toolInString = false
-				f.toolQuoteChar = 0
+				f.toolQuote = 0
 				f.toolEscaped = false
 				if partial := partialSuffix(data, toolCallCloseTags); partial > 0 {
 					if safe := data[:len(data)-partial]; safe != "" {
@@ -522,8 +515,7 @@ func (f *tagFilter) feed(raw string) []filteredChunk {
 				data = data[end:]
 				f.inToolCall = true
 				f.toolCallMode = toolCallModePending
-				f.toolInString = false
-				f.toolQuoteChar = 0
+				f.toolQuote = 0
 				f.toolEscaped = false
 				continue
 			}

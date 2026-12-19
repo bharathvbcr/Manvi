@@ -42,6 +42,7 @@ func runCLI(args []string) error {
 		tag                        string
 		tasksCSV                   string
 		harnessesCSV               string
+		referenceHarness           string
 		manviCLI                   bool
 		scheduleMode               string
 		scheduleSeed               int64
@@ -95,6 +96,7 @@ func runCLI(args []string) error {
 	fs.StringVar(&tag, "tag", "", "Benchmark cell tag (default: UTC timestamp)")
 	fs.StringVar(&tasksCSV, "tasks", "", "Comma-separated subset of task names (default: all 19 tasks)")
 	fs.StringVar(&harnessesCSV, "harnesses", "manvi", "Comma-separated harness drivers to run (manvi,manvi-cli,claude,codex,opencode,aider,pi,openhands,swe-agent)")
+	fs.StringVar(&referenceHarness, "reference-harness", "", "Reference harness for head-to-head paired deltas (default: manvi, then manvi-cli, then first active harness)")
 	fs.BoolVar(&manviCLI, "manvi-cli", false, "Include or run Manvi in CLI subprocess mode (manvi-cli)")
 	fs.StringVar(&scheduleMode, "schedule", "rotate", "Interleaved round ordering: rotate or shuffle")
 	fs.Int64Var(&scheduleSeed, "schedule-seed", 0, "Deterministic seed for --schedule=shuffle")
@@ -207,6 +209,7 @@ func runCLI(args []string) error {
 		Tag:                        tag,
 		Tasks:                      taskNames,
 		Harnesses:                  harnessNames,
+		ReferenceHarness:           referenceHarness,
 		ManviCLI:                   manviCLI,
 		ScheduleMode:               scheduleMode,
 		ScheduleSeed:               scheduleSeed,
