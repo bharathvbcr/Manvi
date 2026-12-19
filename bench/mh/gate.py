@@ -7,7 +7,7 @@ explicit, auditable soundness rules without silent passes.
 
 import math
 
-from mh.pool import protocol_drift
+from mh.pool import V4_PROTOCOL_KEYS, protocol_drift
 from mh.telemetry import tool_call_rates
 
 GATE_PROFILES = ("stochastic", "replay")
@@ -585,9 +585,11 @@ def evaluate_regression_gate(
 
     base_cells = baseline.get("cells") or {}
     base_prov = baseline.get("provenance") or {}
+    base_per_task_map = baseline.get("per_task")
     base_cell_metrics = baseline.get("cell_metrics")
     cur_cells = report.get("cells") or {}
     cur_prov = report.get("provenance") or {}
+    cur_per_task_map = report.get("per_task") or {}
     cur_cell_metrics = report.get("cell_metrics") or {}
 
     active_thresholds = {}
@@ -666,11 +668,54 @@ def evaluate_regression_gate(
         base = base_cells[key]
         base_proto = (base_prov.get(key) or {}).get("protocol") if isinstance(base_prov, dict) else None
         cur_proto = (cur_prov.get(key) or {}).get("protocol") if isinstance(cur_prov, dict) else None
+        base_cell_per_task = base_per_task_map.get(key) if isinstance(base_per_task_map, dict) else None
+        cur_cell_per_task = cur_per_task_map.get(key) if isinstance(cur_per_task_map, dict) else None
+        base_n_repeats_raw = base.get("n_repeats")
+        cur_n_repeats_raw = cur.get("n_repeats")
         cell_drift = []
         if isinstance(base_proto, dict) and base_proto:
-            cell_drift = protocol_drift(base_proto, cur_proto)
-            if cell_drift:
-                baseline_drifts.append({"cell": key, "keys": cell_drift})
+            base_ver = base_proto.get("protocol_schema_version")
+            is_pre_v4 = (
+                base_ver is None
+                or (isinstance(base_ver, int) and not isinstance(base_ver, bool) and base_ver < 4)
+            )
+            if is_pre_v4:
+                # Compatibility fallback for v3 and legacy unversioned baselines
+                # lacking v4 keys: check all pre-v4 keys via protocol_drift, and
+                # enforce task-set and repeat-count parity directly via per_task
+                # and n_repeats below.
+                compat_base = dict(base_proto)
+                compat_cur = dict(cur_proto) if isinstance(cur_proto, dict) else cur_proto
+                for k in V4_PROTOCOL_KEYS:
+                    if k not in compat_base:
+                        compat_base[k] = None
+                    if isinstance(compat_cur, dict) and k in compat_cur and compat_base[k] is None:
+                        compat_cur[k] = None
+                cell_drift = protocol_drift(compat_base, compat_cur)
+            else:
+                cell_drift = protocol_drift(base_proto, cur_proto)
+
+        base_task_names = (
+            sorted(base_cell_per_task.keys())
+            if isinstance(base_cell_per_task, dict) and base_cell_per_task else None
+        )
+        cur_task_names = (
+            sorted(cur_cell_per_task.keys())
+            if isinstance(cur_cell_per_task, dict) and cur_cell_per_task else None
+        )
+        if base_task_names is not None and cur_task_names is not None and cur_task_names != base_task_names:
+            if "task_set_digest" not in cell_drift:
+                cell_drift.append("task_set_digest")
+        if (
+            isinstance(base_n_repeats_raw, int) and not isinstance(base_n_repeats_raw, bool)
+            and isinstance(cur_n_repeats_raw, int) and not isinstance(cur_n_repeats_raw, bool)
+            and cur_n_repeats_raw > 0
+            and cur_n_repeats_raw != base_n_repeats_raw
+        ):
+            if "repeat_count" not in cell_drift:
+                cell_drift.append("repeat_count")
+        if cell_drift:
+            baseline_drifts.append({"cell": key, "keys": cell_drift})
 
         base_mean = _finite_number(base.get("mean"))
         base_lo = _finite_number(base.get("lo"))

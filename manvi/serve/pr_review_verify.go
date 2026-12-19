@@ -3,6 +3,7 @@ package serve
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	mapclient "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
+	dcredact "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
 	"github.com/bharathvbcr/Manvi/manvi/internal/execfile"
@@ -269,16 +271,46 @@ func prVerifyAllowlistedEnv() []string {
 			env = append(env, entry)
 		}
 	}
+	// Keep Python invocations compatible with the read-only OS sandbox by
+	// suppressing __pycache__ writes inside the checkout.
+	env = append(env, "PYTHONDONTWRITEBYTECODE=1")
 	return env
+}
+
+// tsTestBucket groups DevMap-selected TypeScript/JavaScript test files under
+// one package.json directory and its detected runner.
+type tsTestBucket struct {
+	Runner string   // "vitest", "jest", or "node"
+	Files  []string // paths relative to package dir
 }
 
 // affectedTestPlan partitions DevMap-selected test paths by runner using
 // dctestselect-compatible selection semantics.
+//
+// Drift guardrail: keep runner selection and command-flag rules aligned with
+// DevCouncil/backend/go_orchestrator/cmd/dctestselect/selection.go:
+//   - Go: nearest go.mod -> `go test -count=1 <pkgs...>`
+//   - Rust: nearest Cargo.toml [package].name -> `cargo test --locked -p <crate>...`
+//   - TypeScript/JS (.ts/.tsx/.mts/.cts/.js/.jsx/.mjs/.cjs, excluding .d.ts):
+//     nearest package.json with runner priority vitest > jest > node --test:
+//   - vitest: `npx --no-install vitest run <files...>`
+//   - jest:   `npx --no-install jest --no-cache --runTestsByPath <files...>`
+//   - node:   `node --test <files...>`
+//   - Python (.py): nearest pyproject.toml or pytest.ini ->
+//     `pytest -p no:cacheprovider <targets...>` with PYTHONDONTWRITEBYTECODE=1
+//     (conftest.py maps to its containing directory).
+//   - Swift (.swift): nearest Package.swift ->
+//     `swift test --scratch-path <TMPDIR>/manvi-swift-scratch --filter <f1|f2>`
+//     where Tests/<Target>/.../<Stem>.swift -> `<Target>.<Stem>` (else `<Stem>`).
+//   - Any missing or unparseable manifest fails closed into Unsupported (not_run).
 type affectedTestPlan struct {
-	GoModules    map[string][]string // moduleDir (rel to root) -> unique package dirs (e.g. "./pkg")
-	RustCrates   map[string][]string // workspaceDir (rel to root) -> unique crate names
-	Unsupported  []string            // test paths with no supported runner
-	AllTestPaths []string
+	GoModules          map[string][]string      // moduleDir (rel to root) -> unique package dirs (e.g. "./pkg")
+	RustCrates         map[string][]string      // workspaceDir (rel to root) -> unique crate names
+	TypeScriptPackages map[string]*tsTestBucket // pkgDir (rel to root) -> runner + unique relative test files
+	PythonRoots        map[string][]string      // rootDir (rel to root) -> unique relative test paths
+	SwiftPackages      map[string][]string      // pkgDir (rel to root) -> unique swift test filters
+	Unsupported        []string                 // test paths with no supported runner
+	AllTestPaths       []string
 }
 
 func collectAffectedTestPaths(blast *mapclient.Blast, slicesIn []PRDevMapSlice) []string {
@@ -309,9 +341,12 @@ func collectAffectedTestPaths(blast *mapclient.Blast, slicesIn []PRDevMapSlice) 
 
 func planAffectedTests(root string, testPaths []string) affectedTestPlan {
 	plan := affectedTestPlan{
-		GoModules:    make(map[string][]string),
-		RustCrates:   make(map[string][]string),
-		AllTestPaths: slices.Clone(testPaths),
+		GoModules:          make(map[string][]string),
+		RustCrates:         make(map[string][]string),
+		TypeScriptPackages: make(map[string]*tsTestBucket),
+		PythonRoots:        make(map[string][]string),
+		SwiftPackages:      make(map[string][]string),
+		AllTestPaths:       slices.Clone(testPaths),
 	}
 	for _, rel := range testPaths {
 		switch {
@@ -333,6 +368,38 @@ func planAffectedTests(root string, testPaths []string) affectedTestPlan {
 			if !slices.Contains(plan.RustCrates[wsDir], crate) {
 				plan.RustCrates[wsDir] = append(plan.RustCrates[wsDir], crate)
 			}
+		case isTypeScriptTestPath(rel):
+			pkgDir, runner, relFile, ok := findTypeScriptPackageForTest(root, rel)
+			if !ok {
+				plan.Unsupported = append(plan.Unsupported, rel)
+				continue
+			}
+			bucket := plan.TypeScriptPackages[pkgDir]
+			if bucket == nil {
+				bucket = &tsTestBucket{Runner: runner}
+				plan.TypeScriptPackages[pkgDir] = bucket
+			}
+			if !slices.Contains(bucket.Files, relFile) {
+				bucket.Files = append(bucket.Files, relFile)
+			}
+		case strings.HasSuffix(rel, ".py"):
+			pyDir, target, ok := findPythonRootForTest(root, rel)
+			if !ok {
+				plan.Unsupported = append(plan.Unsupported, rel)
+				continue
+			}
+			if !slices.Contains(plan.PythonRoots[pyDir], target) {
+				plan.PythonRoots[pyDir] = append(plan.PythonRoots[pyDir], target)
+			}
+		case strings.HasSuffix(rel, ".swift"):
+			pkgDir, filter, ok := findSwiftPackageForTest(root, rel)
+			if !ok {
+				plan.Unsupported = append(plan.Unsupported, rel)
+				continue
+			}
+			if !slices.Contains(plan.SwiftPackages[pkgDir], filter) {
+				plan.SwiftPackages[pkgDir] = append(plan.SwiftPackages[pkgDir], filter)
+			}
 		default:
 			plan.Unsupported = append(plan.Unsupported, rel)
 		}
@@ -342,6 +409,15 @@ func planAffectedTests(root string, testPaths []string) affectedTestPlan {
 	}
 	for k := range plan.RustCrates {
 		slices.Sort(plan.RustCrates[k])
+	}
+	for k := range plan.TypeScriptPackages {
+		slices.Sort(plan.TypeScriptPackages[k].Files)
+	}
+	for k := range plan.PythonRoots {
+		slices.Sort(plan.PythonRoots[k])
+	}
+	for k := range plan.SwiftPackages {
+		slices.Sort(plan.SwiftPackages[k])
 	}
 	slices.Sort(plan.Unsupported)
 	return plan
@@ -458,6 +534,251 @@ func stripTOMLComment(line string) string {
 		}
 	}
 	return line
+}
+
+func isTypeScriptTestPath(rel string) bool {
+	if strings.HasSuffix(rel, ".d.ts") || strings.HasSuffix(rel, ".d.mts") || strings.HasSuffix(rel, ".d.cts") {
+		return false
+	}
+	for _, ext := range []string{".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"} {
+		if strings.HasSuffix(rel, ext) {
+			return true
+		}
+	}
+	return false
+}
+
+type packageJSONManifest struct {
+	Name            string            `json:"name"`
+	Scripts         map[string]string `json:"scripts"`
+	Dependencies    map[string]string `json:"dependencies"`
+	DevDependencies map[string]string `json:"devDependencies"`
+}
+
+// detectTypeScriptRunner inspects a package.json document and returns one of
+// "vitest", "jest", or "node". Malformed JSON returns an error so callers fail
+// closed.
+func detectTypeScriptRunner(pkgJSON []byte) (string, error) {
+	var m packageJSONManifest
+	if err := json.Unmarshal(pkgJSON, &m); err != nil {
+		return "", err
+	}
+	testScript := m.Scripts["test"]
+	if _, ok := m.DevDependencies["vitest"]; ok || m.Dependencies["vitest"] != "" || scriptContainsToken(testScript, "vitest") {
+		return "vitest", nil
+	}
+	if _, ok := m.DevDependencies["jest"]; ok || m.Dependencies["jest"] != "" || scriptContainsToken(testScript, "jest") {
+		return "jest", nil
+	}
+	if scriptUsesNodeTest(testScript) {
+		return "node", nil
+	}
+	return "", nil
+}
+
+func scriptContainsToken(script, token string) bool {
+	for _, field := range strings.Fields(script) {
+		trimmed := strings.Trim(field, `"'`)
+		if trimmed == token || strings.HasSuffix(trimmed, "/"+token) {
+			return true
+		}
+	}
+	return false
+}
+
+func scriptUsesNodeTest(script string) bool {
+	fields := strings.Fields(script)
+	hasNode := false
+	hasTestFlag := false
+	for _, field := range fields {
+		trimmed := strings.Trim(field, `"'`)
+		if trimmed == "node" || strings.HasSuffix(trimmed, "/node") {
+			hasNode = true
+		}
+		if trimmed == "--test" {
+			hasTestFlag = true
+		}
+	}
+	return hasNode && hasTestFlag
+}
+
+// findTypeScriptPackageForTest walks upward from rel within root to find a
+// package.json with a recognized test runner (vitest, jest, or node --test).
+// An unparseable package.json fails closed immediately.
+func findTypeScriptPackageForTest(root, rel string) (pkgDir, runner, relFile string, ok bool) {
+	cur := filepath.ToSlash(filepath.Dir(rel))
+	for {
+		pkgPath := filepath.Join(root, filepath.FromSlash(cur), "package.json")
+		data, err := os.ReadFile(pkgPath) //nolint:gosec // bounded to repo root
+		if err == nil {
+			detected, parseErr := detectTypeScriptRunner(data)
+			if parseErr != nil {
+				return "", "", "", false
+			}
+			if detected != "" {
+				relPath, relErr := filepath.Rel(filepath.Join(root, filepath.FromSlash(cur)), filepath.Join(root, filepath.FromSlash(rel)))
+				if relErr != nil {
+					return "", "", "", false
+				}
+				return cur, detected, safeRelTestArg(filepath.ToSlash(relPath)), true
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "", "", "", false
+		}
+		if cur == "." || cur == "" {
+			break
+		}
+		parent := filepath.ToSlash(filepath.Dir(cur))
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return "", "", "", false
+}
+
+// findPythonRootForTest walks upward from rel within root to find pyproject.toml
+// or pytest.ini. Unparseable manifests fail closed.
+func findPythonRootForTest(root, rel string) (rootDir, target string, ok bool) {
+	cur := filepath.ToSlash(filepath.Dir(rel))
+	for {
+		dirAbs := filepath.Join(root, filepath.FromSlash(cur))
+		if data, err := os.ReadFile(filepath.Join(dirAbs, "pyproject.toml")); err == nil { //nolint:gosec // bounded to repo root
+			if !validateTOMLManifest(string(data)) {
+				return "", "", false
+			}
+			return pythonTargetForRoot(root, cur, rel)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "", "", false
+		}
+		if data, err := os.ReadFile(filepath.Join(dirAbs, "pytest.ini")); err == nil { //nolint:gosec // bounded to repo root
+			if !validatePytestINI(string(data)) {
+				return "", "", false
+			}
+			return pythonTargetForRoot(root, cur, rel)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "", "", false
+		}
+		if cur == "." || cur == "" {
+			break
+		}
+		parent := filepath.ToSlash(filepath.Dir(cur))
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return "", "", false
+}
+
+func pythonTargetForRoot(root, pyDir, rel string) (string, string, bool) {
+	relPath, err := filepath.Rel(filepath.Join(root, filepath.FromSlash(pyDir)), filepath.Join(root, filepath.FromSlash(rel)))
+	if err != nil {
+		return "", "", false
+	}
+	relPath = filepath.ToSlash(relPath)
+	if strings.EqualFold(filepath.Base(relPath), "conftest.py") {
+		dir := filepath.ToSlash(filepath.Dir(relPath))
+		return pyDir, safeRelTestArg(dir), true
+	}
+	return pyDir, safeRelTestArg(relPath), true
+}
+
+func validateTOMLManifest(text string) bool {
+	if strings.TrimSpace(text) == "" || strings.ContainsRune(text, 0) {
+		return false
+	}
+	for _, rawLine := range strings.Split(text, "\n") {
+		line := strings.TrimSpace(stripTOMLComment(rawLine))
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "[") {
+			if !strings.HasSuffix(line, "]") {
+				return false
+			}
+			continue
+		}
+	}
+	return true
+}
+
+func validatePytestINI(text string) bool {
+	if strings.TrimSpace(text) == "" || strings.ContainsRune(text, 0) {
+		return false
+	}
+	for _, rawLine := range strings.Split(text, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+			continue
+		}
+		if strings.HasPrefix(line, "[") && !strings.HasSuffix(line, "]") {
+			return false
+		}
+	}
+	return true
+}
+
+// findSwiftPackageForTest walks upward from rel within root to find Package.swift
+// and derives a swift test --filter target from the test path.
+func findSwiftPackageForTest(root, rel string) (pkgDir, filter string, ok bool) {
+	cur := filepath.ToSlash(filepath.Dir(rel))
+	for {
+		manifestPath := filepath.Join(root, filepath.FromSlash(cur), "Package.swift")
+		data, err := os.ReadFile(manifestPath) //nolint:gosec // bounded to repo root
+		if err == nil {
+			if !validateSwiftPackageManifest(string(data)) {
+				return "", "", false
+			}
+			relPath, relErr := filepath.Rel(filepath.Join(root, filepath.FromSlash(cur)), filepath.Join(root, filepath.FromSlash(rel)))
+			if relErr != nil {
+				return "", "", false
+			}
+			f := swiftTestFilterForRel(filepath.ToSlash(relPath))
+			if f == "" {
+				return "", "", false
+			}
+			return cur, f, true
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "", "", false
+		}
+		if cur == "." || cur == "" {
+			break
+		}
+		parent := filepath.ToSlash(filepath.Dir(cur))
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return "", "", false
+}
+
+func validateSwiftPackageManifest(text string) bool {
+	if strings.TrimSpace(text) == "" || strings.ContainsRune(text, 0) {
+		return false
+	}
+	return strings.Contains(text, "Package(")
+}
+
+func swiftTestFilterForRel(relFile string) string {
+	base := filepath.Base(relFile)
+	stem := strings.TrimSuffix(base, ".swift")
+	if stem == "" || strings.HasPrefix(stem, "-") {
+		return ""
+	}
+	parts := strings.Split(filepath.ToSlash(relFile), "/")
+	if len(parts) >= 3 && parts[0] == "Tests" && parts[1] != "" && !strings.HasPrefix(parts[1], "-") {
+		return parts[1] + "." + stem
+	}
+	return stem
+}
+
+func safeRelTestArg(rel string) string {
+	if strings.HasPrefix(rel, "-") {
+		return "./" + rel
+	}
+	return rel
 }
 
 // runPRVerificationChecks executes opt-in DevMap-selected affected tests and
@@ -653,6 +974,108 @@ func runAffectedTestsInDir(ctx context.Context, root string, testPaths []string,
 		checks = append(checks, verifyCmdResultToCheck(name, PRCheckKindAffectedTests, crates, res))
 	}
 
+	tsDirs := make([]string, 0, len(plan.TypeScriptPackages))
+	for d := range plan.TypeScriptPackages {
+		tsDirs = append(tsDirs, d)
+	}
+	slices.Sort(tsDirs)
+	for _, pkgDir := range tsDirs {
+		bucket := plan.TypeScriptPackages[pkgDir]
+		name := "affected_tests:typescript"
+		if pkgDir != "." && pkgDir != "" {
+			name += ":" + pkgDir
+		}
+		if runsExecuted >= maxPRAffectedTestRuns {
+			checks = append(checks, PRVerificationCheck{
+				Name:    name,
+				Kind:    PRCheckKindAffectedTests,
+				Status:  PRCheckNotRun,
+				Reason:  fmt.Sprintf("affected test invocation cap (%d) reached", maxPRAffectedTestRuns),
+				Targets: bucket.Files,
+			})
+			continue
+		}
+		var argv []string
+		switch bucket.Runner {
+		case "vitest":
+			argv = append([]string{"npx", "--no-install", "vitest", "run"}, bucket.Files...)
+		case "jest":
+			argv = append([]string{"npx", "--no-install", "jest", "--no-cache", "--runTestsByPath"}, bucket.Files...)
+		case "node":
+			argv = append([]string{"node", "--test"}, bucket.Files...)
+		default:
+			checks = append(checks, PRVerificationCheck{
+				Name:    name,
+				Kind:    PRCheckKindAffectedTests,
+				Status:  PRCheckNotRun,
+				Reason:  fmt.Sprintf("unsupported TypeScript test runner %q", bucket.Runner),
+				Targets: bucket.Files,
+			})
+			continue
+		}
+		runsExecuted++
+		workDir := filepath.Join(root, filepath.FromSlash(pkgDir))
+		res := runner(ctx, workDir, argv, defaultPRVerifyCheckTimeout)
+		checks = append(checks, verifyCmdResultToCheck(name, PRCheckKindAffectedTests, bucket.Files, res))
+	}
+
+	pyDirs := make([]string, 0, len(plan.PythonRoots))
+	for d := range plan.PythonRoots {
+		pyDirs = append(pyDirs, d)
+	}
+	slices.Sort(pyDirs)
+	for _, pyDir := range pyDirs {
+		targets := plan.PythonRoots[pyDir]
+		name := "affected_tests:python"
+		if pyDir != "." && pyDir != "" {
+			name += ":" + pyDir
+		}
+		if runsExecuted >= maxPRAffectedTestRuns {
+			checks = append(checks, PRVerificationCheck{
+				Name:    name,
+				Kind:    PRCheckKindAffectedTests,
+				Status:  PRCheckNotRun,
+				Reason:  fmt.Sprintf("affected test invocation cap (%d) reached", maxPRAffectedTestRuns),
+				Targets: targets,
+			})
+			continue
+		}
+		runsExecuted++
+		workDir := filepath.Join(root, filepath.FromSlash(pyDir))
+		argv := append([]string{"pytest", "-p", "no:cacheprovider"}, targets...)
+		res := runner(ctx, workDir, argv, defaultPRVerifyCheckTimeout)
+		checks = append(checks, verifyCmdResultToCheck(name, PRCheckKindAffectedTests, targets, res))
+	}
+
+	swiftDirs := make([]string, 0, len(plan.SwiftPackages))
+	for d := range plan.SwiftPackages {
+		swiftDirs = append(swiftDirs, d)
+	}
+	slices.Sort(swiftDirs)
+	for _, pkgDir := range swiftDirs {
+		filters := plan.SwiftPackages[pkgDir]
+		name := "affected_tests:swift"
+		if pkgDir != "." && pkgDir != "" {
+			name += ":" + pkgDir
+		}
+		if runsExecuted >= maxPRAffectedTestRuns {
+			checks = append(checks, PRVerificationCheck{
+				Name:    name,
+				Kind:    PRCheckKindAffectedTests,
+				Status:  PRCheckNotRun,
+				Reason:  fmt.Sprintf("affected test invocation cap (%d) reached", maxPRAffectedTestRuns),
+				Targets: filters,
+			})
+			continue
+		}
+		runsExecuted++
+		workDir := filepath.Join(root, filepath.FromSlash(pkgDir))
+		scratchPath := filepath.Join(os.TempDir(), "manvi-swift-scratch")
+		argv := []string{"swift", "test", "--scratch-path", scratchPath, "--filter", strings.Join(filters, "|")}
+		res := runner(ctx, workDir, argv, defaultPRVerifyCheckTimeout)
+		checks = append(checks, verifyCmdResultToCheck(name, PRCheckKindAffectedTests, filters, res))
+	}
+
 	if len(plan.Unsupported) > 0 {
 		checks = append(checks, PRVerificationCheck{
 			Name:    "affected_tests:unsupported",
@@ -725,6 +1148,15 @@ func verifyCmdResultToCheck(name, kind string, targets []string, res PRVerifyCmd
 		chk.Reason = fmt.Sprintf("exited with status %d", res.ExitCode)
 	}
 	return chk
+}
+
+// scrubPRVerification scrubs verification check outputs (including
+// OutputExcerpt) fail-closed through the shared dc/redact structured scrubber.
+func scrubPRVerification(ctx context.Context, v *PRReviewVerification, scrubber *dcredact.Scrubber) error {
+	if v == nil || len(v.Checks) == 0 {
+		return nil
+	}
+	return scrubber.ScrubStructured(ctx, v, dcredact.StructuredOptions{})
 }
 
 // writePRVerificationSection renders coverage, affected tests, and required

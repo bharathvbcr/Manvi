@@ -2,7 +2,6 @@ package serve
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -33,14 +32,11 @@ func BenchmarkProbeRepeated(b *testing.B) {
 	stub := httptest.NewServer(mux)
 	b.Cleanup(stub.Close)
 
-	raw, err := json.Marshal(ProbeParams{BaseURL: stub.URL + "/v1", Model: "qwen3:8b"})
-	if err != nil {
-		b.Fatal(err)
-	}
+	params := ProbeParams{BaseURL: stub.URL + "/v1", Model: "qwen3:8b"}
 	s := New(io.Discard, hostOpts())
 	b.ReportAllocs()
 	for b.Loop() {
-		if _, perr := s.probe(context.Background(), raw); perr != nil {
+		if _, perr := s.probe(context.Background(), params); perr != nil {
 			b.Fatal(perr)
 		}
 	}
@@ -87,19 +83,7 @@ func (c *countingStub) setListing(body string) { c.listing.Store(&body) }
 
 func probeOnce(t *testing.T, s *Server, p ProbeParams) (ProbeResult, *Error) {
 	t.Helper()
-	raw, err := json.Marshal(p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, perr := s.probe(context.Background(), raw)
-	if perr != nil {
-		return ProbeResult{}, perr
-	}
-	res, ok := got.(ProbeResult)
-	if !ok {
-		t.Fatalf("probe answered %T, want ProbeResult", got)
-	}
-	return res, nil
+	return s.probe(context.Background(), p)
 }
 
 // fakeClock is a probe-cache clock a test moves by hand.

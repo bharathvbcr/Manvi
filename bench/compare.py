@@ -901,8 +901,20 @@ def stats_report(runs, allow_drift=False, coverage_trials=5000,
                         for r in cell["rows"])
             else sum(r.get("tool_errors", 0) or 0 for r in cell["rows"]))
         cell_infra_errors = sum(r.get("infra_errors", 0) or 0 for r in cell["rows"])
-        cell_tc_tel = aggregate_tool_call_telemetry(cell["rows"])
-        cell_tc_rates = tool_call_rates(cell_tool_calls, cell_tc_tel)
+        cell_tc_tel_missing = any(
+            "tool_call_telemetry" in r and r["tool_call_telemetry"] is None
+            for r in cell["rows"])
+        cell_tc_tel = (
+            None if cell_tc_tel_missing
+            else aggregate_tool_call_telemetry(cell["rows"]))
+        cell_tc_rates = (
+            {
+                "malformed_rate_per_call": None,
+                "fallback_rate_per_call": None,
+                "repair_rate_per_call": None,
+            }
+            if cell_tc_tel is None
+            else tool_call_rates(cell_tool_calls, cell_tc_tel))
         report["cells"][f"{model}|{cfg}"] = {
             "role": role_of(model),
             "n_repeats": len(xs),
@@ -1888,7 +1900,12 @@ def main():
             line += f"{cell:<{w}}"
         print(line)
     print("-" * (24 + w * len(labels)))
-    run_tels = [aggregate_tool_call_telemetry(r.get("rows", [])) for r in runs]
+    run_tels = [
+        None if any("tool_call_telemetry" in row and row["tool_call_telemetry"] is None
+                    for row in r.get("rows", []))
+        else aggregate_tool_call_telemetry(r.get("rows", []))
+        for r in runs
+    ]
     for key, fmt in (("pass_rate", "{:.1f}%"), ("wall_s", "{:.0f}s"),
                      ("prompt_tokens", "{:,}"), ("output_tokens", "{:,}"),
                      ("tool_errors", "{:,}"),
@@ -1898,7 +1915,7 @@ def main():
         line = f"{key:<24}"
         for r, tel in zip(runs, run_tels):
             if key in ("malformed_calls", "fallback_parses", "arguments_repaired"):
-                v = tel.get(key, 0)
+                v = tel.get(key, 0) if isinstance(tel, dict) else None
             else:
                 v = r.get(key)
                 if key not in r and key in ("prompt_tokens", "tool_errors"):
