@@ -1764,7 +1764,7 @@ step "Bench — instrument, statistics and cell assembly"
 # that did not was the number being discarded. It is read and totalled instead.
 bench_ran=0
 for t in test_stats.py test_pool.py test_external.py test_runtime.py test_compute.py test_tools.py stress_test.py \
-         test_gemini_wire.py test_cerebras_wire.py test_local_openai_wire.py test_audit.py selftest.py test_adv_b25.py test_adv_b26.py test_bench_cli.py test_tool_call_taxonomy.py test_devmap_lift.py paper/test_supplement.py \
+         test_gemini_wire.py test_cerebras_wire.py test_local_openai_wire.py test_audit.py selftest.py test_adv_b25.py test_adv_b26.py test_bench_cli.py test_ci_replay_coverage.py test_tool_call_taxonomy.py test_devmap_lift.py paper/test_supplement.py \
          batching/test_batching.py batching2/test_batching2.py; do
   bench_out="$( (cd bench && python3 "$t") 2>&1 )" || { printf '%s\n' "$bench_out" >&2; fail "bench/$t"; }
   n="$(tail -1 <<<"$bench_out" | grep -oE '[0-9]+' | head -1 || true)"
@@ -1809,7 +1809,6 @@ replay_status=0
   --model replay-ci-model \
   --config manvi \
   --tag pr-replay \
-  --tasks binsearch,classfix,globmatch,intervals,json_patch,parser,ttlcache \
   --repeat 2 \
   --max-steps 10 \
   --timeout 2m) || replay_status=$?
@@ -1836,7 +1835,7 @@ rm -rf "$replay_tmp"
 if (( replay_status != 0 )); then
   fail "offline replay multi-metric regression gate failed (exit ${replay_status})"
 fi
-printf '    covered: 7 of 19 tasks x 2-repeat offline manvibench replay sweep + compare.py multi-metric & decoding gate (pass_rate, prompt_tokens, output_tokens, wall_s, tool_errors, malformed_rate, fallback_rate, repair_rate)\n'
+printf '    covered: 19 of 19 tasks x 2-repeat offline manvibench replay sweep + compare.py multi-metric & decoding gate (pass_rate, prompt_tokens, output_tokens, wall_s, tool_errors, malformed_rate, fallback_rate, repair_rate)\n'
 fi # end leg bench
 
 if [[ -n "$LEG" ]] && (( STEPS_RUN == 0 )); then

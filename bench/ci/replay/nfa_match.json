@@ -1,0 +1,85 @@
+{
+  "provider": "replay",
+  "capabilities": [
+    {
+      "provider": "replay",
+      "model": "replay-ci-model",
+      "context_window": 65536,
+      "max_output_tokens": 8192,
+      "supports_tools": true,
+      "supports_streaming": false,
+      "supports_images": false,
+      "supports_reasoning": true,
+      "effort_levels": [
+        "low",
+        "medium",
+        "high"
+      ]
+    }
+  ],
+  "turns": [
+    {
+      "chunks": null,
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "kind": "tool_call",
+            "id": "call-1",
+            "name": "devcouncil_read_file",
+            "arguments": {
+              "path": "nfa.py"
+            }
+          }
+        ]
+      },
+      "stop_reason": "tool_use",
+      "usage": {
+        "input_tokens": 220,
+        "output_tokens": 35
+      },
+      "decoding": {}
+    },
+    {
+      "chunks": null,
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "kind": "tool_call",
+            "id": "call-2",
+            "name": "devcouncil_write_file",
+            "arguments": {
+              "content": "def _parse(pattern):\n    p = _P(pattern)\n    tree = p.expr()\n    if p.i != len(pattern):\n        raise ValueError(\"trailing\")\n    return tree\n\n\nclass _P:\n    def __init__(self, s):\n        self.s = s\n        self.i = 0\n\n    def peek(self):\n        return self.s[self.i] if self.i < len(self.s) else None\n\n    def get(self):\n        c = self.peek()\n        if c is None:\n            raise ValueError(\"eof\")\n        self.i += 1\n        return c\n\n    def expr(self):\n        t = self.term()\n        while self.peek() == \"|\":\n            self.get()\n            t = (\"alt\", t, self.term())\n        return t\n\n    def term(self):\n        if self.peek() is None or self.peek() in \"|)\":\n            return (\"eps\",)\n        t = self.factor()\n        while self.peek() is not None and self.peek() not in \"|)\":\n            t = (\"cat\", t, self.factor())\n        return t\n\n    def factor(self):\n        a = self.atom()\n        q = self.peek()\n        if q is not None and q in \"*+?\":\n            self.get()\n            if q == \"*\":\n                a = (\"star\", a)\n            elif q == \"+\":\n                a = (\"plus\", a)\n            else:\n                a = (\"opt\", a)\n            nxt = self.peek()\n            if nxt is not None and nxt in \"*+?\":\n                raise ValueError(\"double quant\")\n        return a\n\n    def atom(self):\n        c = self.peek()\n        if c is None or c in \"*+?|)\":\n            raise ValueError(\"atom\")\n        if c == \".\":\n            self.get()\n            return (\"any\",)\n        if c == \"\\\\\":\n            self.get()\n            n = self.peek()\n            if n is None:\n                raise ValueError(\"backslash\")\n            self.get()\n            return (\"lit\", n)\n        if c == \"(\":\n            self.get()\n            inner = self.expr()\n            if self.get() != \")\":\n                raise ValueError(\"paren\")\n            return inner\n        self.get()\n        return (\"lit\", c)\n\n\ndef _ends(node, s, i, memo):\n    key = (node, i)\n    if key in memo:\n        return memo[key]\n    tag = node[0]\n    out = set()\n    if tag == \"eps\":\n        out.add(i)\n    elif tag == \"lit\":\n        if i < len(s) and s[i] == node[1]:\n            out.add(i + 1)\n    elif tag == \"any\":\n        if i < len(s) and s[i] != \"\\n\":\n            out.add(i + 1)\n    elif tag == \"cat\":\n        for j in _ends(node[1], s, i, memo):\n            out |= _ends(node[2], s, j, memo)\n    elif tag == \"alt\":\n        out |= _ends(node[1], s, i, memo)\n        out |= _ends(node[2], s, i, memo)\n    elif tag == \"star\":\n        out.add(i)\n        frontier = {i}\n        visited = set()\n        while frontier:\n            p = frontier.pop()\n            if p in visited:\n                continue\n            visited.add(p)\n            for q in _ends(node[1], s, p, memo):\n                if q not in out:\n                    out.add(q)\n                    frontier.add(q)\n    elif tag == \"plus\":\n        for j in _ends(node[1], s, i, memo):\n            out |= _ends((\"star\", node[1]), s, j, memo)\n    elif tag == \"opt\":\n        out.add(i)\n        out |= _ends(node[1], s, i, memo)\n    else:\n        raise ValueError(\"tag\")\n    memo[key] = out\n    return out\n\n\ndef fullmatch(pattern, text):\n    if not isinstance(pattern, str) or not isinstance(text, str):\n        raise TypeError\n    tree = _parse(pattern)\n    return len(text) in _ends(tree, text, 0, {})\n",
+              "path": "nfa.py"
+            }
+          }
+        ]
+      },
+      "stop_reason": "tool_use",
+      "usage": {
+        "input_tokens": 360,
+        "output_tokens": 837
+      },
+      "decoding": {}
+    },
+    {
+      "chunks": null,
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "kind": "text",
+            "text": "Fixed NFA regex matching in nfa.py."
+          }
+        ]
+      },
+      "stop_reason": "end_turn",
+      "usage": {
+        "input_tokens": 1257,
+        "output_tokens": 28
+      },
+      "decoding": {}
+    }
+  ]
+}
