@@ -22,6 +22,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/internal/filelock"
 	"github.com/bharathvbcr/Manvi/manvi/internal/syncdir"
 	"github.com/bharathvbcr/Manvi/manvi/internal/treefile"
+	"github.com/bharathvbcr/Manvi/manvi/internal/winpath"
 )
 
 // Metadata defines structured artifact properties.
@@ -182,6 +183,12 @@ func (s *Store) sanitizeName(name string) (string, error) {
 	if name == "" {
 		return "", errors.New("artifacts: name cannot be empty")
 	}
+	if winpath.IsDriveRelative(name) {
+		return "", fmt.Errorf("artifacts: invalid artifact path %q", name)
+	}
+	if _, _, hasDrive := winpath.SplitDrivePrefix(name); hasDrive {
+		return "", fmt.Errorf("artifacts: invalid artifact path %q", name)
+	}
 	clean := filepath.Clean(name)
 	// A name is relative to the store on every platform. filepath.IsAbs is not
 	// enough on Windows, where a leading slash or backslash is rooted without
@@ -199,21 +206,18 @@ func (s *Store) sanitizeName(name string) (string, error) {
 	// case-blind and covers every path component: on a case-insensitive
 	// filesystem (APFS and NTFS by default) "x.META.JSON" is the sidecar of "x",
 	// and a directory called "x.meta.json" occupies the sidecar's name.
-	for _, part := range strings.Split(filepath.ToSlash(clean), "/") {
+	// Windows path-aliasing forms (trailing dots/spaces, colons/NTFS alternate
+	// data streams, and reserved DOS device names) are also refused on every
+	// platform.
+	for _, part := range strings.Split(strings.ReplaceAll(filepath.ToSlash(clean), `\`, "/"), "/") {
 		if isSidecarName(part) {
 			return "", fmt.Errorf("artifacts: invalid artifact name %q: names ending in %s are reserved for metadata", name, metaSuffix)
 		}
+		if err := winpath.ValidateComponent(part); err != nil {
+			return "", fmt.Errorf("artifacts: invalid artifact name %q: %w", name, err)
+		}
 		if isStoreTemp(part) {
 			return "", fmt.Errorf("artifacts: invalid artifact name %q: that shape is reserved for the store's temporary files", name)
-		}
-		if strings.ContainsRune(part, ':') {
-			return "", fmt.Errorf("artifacts: invalid artifact name %q: colons are not allowed", name)
-		}
-		if strings.TrimSpace(part) != part || strings.TrimRight(part, ".") != part {
-			return "", fmt.Errorf("artifacts: invalid artifact name %q: components may not end in dots or spaces", name)
-		}
-		if isWindowsReservedName(part) {
-			return "", fmt.Errorf("artifacts: invalid artifact name %q: %q is a reserved Windows device name", name, part)
 		}
 	}
 	// The name is slash-separated whatever the platform: it is what List reports
@@ -229,38 +233,12 @@ const metaSuffix = ".meta.json"
 // namespace under Unicode simple case folding, the folding the file system
 // applies, not lower-casing: the long s (U+017F) is an s to APFS, so
 // "x.meta.j\u017fon" is the sidecar of x there, and ToLower, which leaves it
-// alone, let it through as a name of its own. Any NTFS alternate data stream
-// suffix (`:...`) and trailing dots/spaces are stripped first because Windows
-// resolves them to the same underlying file.
+// alone, let it through as a name of its own.
 func isSidecarName(component string) bool {
-	if i := strings.IndexByte(component, ':'); i >= 0 {
-		component = component[:i]
-	}
-	component = strings.TrimRight(component, ". ")
-	runes := []rune(component)
+	normalized := winpath.StripADSAndTrailing(component)
+	runes := []rune(normalized)
 	n := utf8.RuneCountInString(metaSuffix)
 	return len(runes) >= n && strings.EqualFold(string(runes[len(runes)-n:]), metaSuffix)
-}
-
-// isWindowsReservedName reports whether component names a reserved Windows
-// device (CON, PRN, AUX, NUL, COM1-COM9, LPT1-LPT9), ignoring case, NTFS
-// stream suffixes, trailing dots/spaces, and any extension after the first dot.
-func isWindowsReservedName(component string) bool {
-	base := component
-	if i := strings.IndexByte(base, ':'); i >= 0 {
-		base = base[:i]
-	}
-	base = strings.TrimRight(base, ". ")
-	if i := strings.IndexByte(base, '.'); i >= 0 {
-		base = base[:i]
-	}
-	switch strings.ToUpper(base) {
-	case "CON", "PRN", "AUX", "NUL",
-		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
-		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
-		return true
-	}
-	return false
 }
 
 // checkAliases refuses a new artifact name any component of which would alias an

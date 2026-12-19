@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/bharathvbcr/Manvi/manvi/internal/winpath"
 )
 
 type fakeIrregularInfo struct {
@@ -33,25 +35,25 @@ func TestResolveExistingFailsClosedOnUnresolvedModeIrregular(t *testing.T) {
 		}
 	}
 
-	origLstat := lstatResolve
-	origEval := evalSymlinksResolve
+	origLstat := lstatFunc
+	origResolve := resolveReparsePointFunc
 	t.Cleanup(func() {
-		lstatResolve = origLstat
-		evalSymlinksResolve = origEval
+		lstatFunc = origLstat
+		resolveReparsePointFunc = origResolve
 	})
 
-	lstatResolve = func(p string) (os.FileInfo, error) {
+	lstatFunc = func(p string) (os.FileInfo, error) {
 		if filepath.Clean(p) == filepath.Clean(junction) {
 			return fakeIrregularInfo{name: "junction"}, nil
 		}
 		return origLstat(p)
 	}
-	// Simulate Go 1.23+ filepath.EvalSymlinks returning the junction unchanged.
-	evalSymlinksResolve = func(p string) (string, error) {
+	// Simulate an unresolvable ModeIrregular reparse point: fail closed.
+	resolveReparsePointFunc = func(p string) (string, error) {
 		if filepath.Clean(p) == filepath.Clean(junction) {
-			return p, nil
+			return "", winpath.ErrUnresolvableReparsePoint
 		}
-		return origEval(p)
+		return origResolve(p)
 	}
 
 	if got, err := resolveExisting(filepath.Join(junction, "secret.txt")); err == nil {
@@ -61,13 +63,13 @@ func TestResolveExistingFailsClosedOnUnresolvedModeIrregular(t *testing.T) {
 		t.Fatalf("PathIsInside on unresolved ModeIrregular = %v, nil; want error", inside)
 	}
 
-	// When EvalSymlinks actually resolves the irregular entry to a different
-	// target, resolution succeeds and reflects the resolved target.
-	evalSymlinksResolve = func(p string) (string, error) {
+	// When ResolveReparsePoint resolves the irregular entry to a target,
+	// resolution succeeds and reflects the resolved target.
+	resolveReparsePointFunc = func(p string) (string, error) {
 		if filepath.Clean(p) == filepath.Clean(junction) {
 			return outside, nil
 		}
-		return origEval(p)
+		return origResolve(p)
 	}
 	got, err := resolveExisting(filepath.Join(junction, "secret.txt"))
 	if err != nil {

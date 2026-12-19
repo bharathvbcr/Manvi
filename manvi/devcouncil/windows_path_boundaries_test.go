@@ -1,11 +1,13 @@
 package devcouncil
 
 import (
-	"io/fs"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
-	"time"
+
+	"github.com/bharathvbcr/Manvi/manvi/internal/winpath"
 )
 
 func TestWindowsPathAliasRefusals(t *testing.T) {
@@ -47,17 +49,6 @@ func TestWindowsPathAliasRefusals(t *testing.T) {
 	}
 }
 
-type fakeIrregularFileInfo struct {
-	name string
-}
-
-func (f fakeIrregularFileInfo) Name() string       { return f.name }
-func (f fakeIrregularFileInfo) Size() int64        { return 0 }
-func (f fakeIrregularFileInfo) Mode() fs.FileMode  { return os.ModeIrregular | os.ModeDir | 0o755 }
-func (f fakeIrregularFileInfo) ModTime() time.Time { return time.Time{} }
-func (f fakeIrregularFileInfo) IsDir() bool        { return true }
-func (f fakeIrregularFileInfo) Sys() any           { return nil }
-
 func TestPathWithinRejectsUnresolvedModeIrregular(t *testing.T) {
 	root := t.TempDir()
 	outside := t.TempDir()
@@ -70,26 +61,20 @@ func TestPathWithinRejectsUnresolvedModeIrregular(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	origLstat := execToolsLstat
-	origEval := execToolsEvalSymlinks
+	origResolve := resolvePathFunc
 	t.Cleanup(func() {
-		execToolsLstat = origLstat
-		execToolsEvalSymlinks = origEval
+		resolvePathFunc = origResolve
 	})
 
-	execToolsLstat = func(p string) (os.FileInfo, error) {
-		if filepath.Clean(p) == filepath.Clean(junction) {
-			return fakeIrregularFileInfo{name: "junction"}, nil
+	// Simulate an unresolvable NTFS junction (os.ModeIrregular) at junction
+	// or any path beneath it: winpath.ResolvePath returns ErrUnresolvableReparsePoint.
+	cleanJunction := filepath.Clean(junction)
+	resolvePathFunc = func(p string) (string, error) {
+		cleanP := filepath.Clean(p)
+		if cleanP == cleanJunction || strings.HasPrefix(cleanP, cleanJunction+string(filepath.Separator)) {
+			return "", fmt.Errorf("test junction: %w", winpath.ErrUnresolvableReparsePoint)
 		}
-		return origLstat(p)
-	}
-	// Simulate Go 1.23+ on Windows where filepath.EvalSymlinks returns an NTFS
-	// directory junction path unchanged without resolving its target.
-	execToolsEvalSymlinks = func(p string) (string, error) {
-		if filepath.Clean(p) == filepath.Clean(junction) {
-			return p, nil
-		}
-		return origEval(p)
+		return origResolve(p)
 	}
 
 	if !pathWithin(root, junction) {

@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
+	"github.com/bharathvbcr/Manvi/manvi/internal/winpath"
 )
 
 // Read authorisation has one owner, and this is it.
@@ -70,6 +71,9 @@ func (r *Registry) readRefusal(rel string) string { return readRefusalAt(r.deps.
 // one judgement, so a caller that only needs a gated reader (a host op reading
 // a spec) cannot judge a path more leniently than read_file does.
 func readRefusalAt(root, rel string) string {
+	if winpath.HasUnsafePath(rel) {
+		return ruleOutsideRoot
+	}
 	switch policy.ClassifyRead(root, rel) {
 	case policy.ReadOutsideRoot:
 		return ruleOutsideRoot
