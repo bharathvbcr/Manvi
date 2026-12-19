@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "Linux allowlist egress works with current pasta: the AF_UNIX seccomp filter reaches bubblewrap as a private file that a /bin/sh shim inside pasta opens on fd 3. Before this fix the filter was passed as an inherited pipe, which passt releases from 2025 on close, so every sandboxed command failed with \"Can't read seccomp data\"."
+}
