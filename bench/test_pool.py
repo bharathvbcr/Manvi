@@ -1994,12 +1994,38 @@ check("single-cell subset against paper/stats-ext-cerebras.json passes with allo
 from mh.pool import (BOOL_PROTOCOL_KEYS, build_protocol_stamp,  # noqa: E402
                      task_set_digest, validate_protocol_stamp)
 
+tasks_root = os.path.join(HERE, "tasks")
+disk_tasks = sorted(
+    d for d in os.listdir(tasks_root)
+    if os.path.isdir(os.path.join(tasks_root, d))
+    and os.path.isfile(os.path.join(tasks_root, d, "task.json"))
+)
+baseline_tasks = sorted(
+    (replay_base_doc.get("per_task") or {}).get("replay-ci-model|manvi", {}).keys()
+)
+check("bench/ci/replay-baseline.json covers every task in bench/tasks/ with no extras",
+      baseline_tasks == disk_tasks,
+      f"missing={sorted(set(disk_tasks) - set(baseline_tasks))} extra={sorted(set(baseline_tasks) - set(disk_tasks))}")
+rep_denoms = (replay_base_doc.get("provenance") or {}).get("replay-ci-model|manvi", {}).get("rep_denominators") or {}
+check("bench/ci/replay-baseline.json rep_denominators match len(bench/tasks/)",
+      bool(rep_denoms) and all(v == len(disk_tasks) for v in rep_denoms.values()),
+      f"rep_denominators={rep_denoms} expected={len(disk_tasks)}")
+replay_fixtures_dir = os.path.join(HERE, "ci", "replay")
+if os.path.isdir(replay_fixtures_dir):
+    fixture_tasks = sorted(
+        fn[:-len(".json")] for fn in os.listdir(replay_fixtures_dir)
+        if fn.endswith(".json") and os.path.isfile(os.path.join(replay_fixtures_dir, fn))
+    )
+    check("bench/ci/replay/ fixtures match bench/tasks/ and bench/ci/replay-baseline.json",
+          fixture_tasks == disk_tasks == baseline_tasks,
+          f"missing_fixtures={sorted(set(disk_tasks) - set(fixture_tasks))} "
+          f"extra_fixtures={sorted(set(fixture_tasks) - set(disk_tasks))}")
+
 replay_proto = replay_base_doc["provenance"]["replay-ci-model|manvi"]["protocol"]
-_replay_tasks = ["binsearch", "classfix", "globmatch", "intervals", "json_patch", "parser", "ttlcache"]
 check("bench/ci/replay-baseline.json stamps v4 protocol_schema_version, task_set_digest, and repeat_count",
       replay_proto.get("protocol_schema_version") == 4
       and replay_proto.get("repeat_count") == 2
-      and replay_proto.get("task_set_digest") == task_set_digest(_replay_tasks),
+      and replay_proto.get("task_set_digest") == task_set_digest(disk_tasks),
       str({k: replay_proto.get(k) for k in ("protocol_schema_version", "repeat_count", "task_set_digest")}))
 
 # ------------------------- shared protocol builder & validator
