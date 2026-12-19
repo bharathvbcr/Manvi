@@ -1,0 +1,50 @@
+{
+  "schema_version": "ci-live-baseline.v1",
+  "report_file": "local-live-baseline.json",
+  "commit_sha": "f13549ef90d089d9c333ba54a99f6162f90e8cfb",
+  "provider": "local",
+  "local_runtime": "llama.cpp",
+  "llama_cpp_version": "b13468",
+  "llama_cpp_sha256_ubuntu_x64": "2f6ea9c46364f656f37def5a3ca20ff08b6cc9bda67b5551cdf0d6ac48f4a126",
+  "model_repo": "Qwen/Qwen2.5-0.5B-Instruct-GGUF",
+  "model_revision": "9217f5db79a29953eb74d5343926648285ec7e67",
+  "model_file": "qwen2.5-0.5b-instruct-q4_k_m.gguf",
+  "model_sha256": "74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db",
+  "model_alias": "qwen2.5-0.5b-instruct",
+  "harnesses": [
+    "manvi",
+    "aider"
+  ],
+  "aider_version_pin": "0.86.1",
+  "schedule_mode": "rotate",
+  "tasks": [
+    "classfix",
+    "parser"
+  ],
+  "repeat_count": 3,
+  "seed_base": 0,
+  "temperature": 0.2,
+  "core_tools_only": true,
+  "max_steps": 4,
+  "timeout_s": 45,
+  "local_probe_ctx": 16384,
+  "coverage_audit_requested": true,
+  "noise_floor": {
+    "description": "Measured across 3 seeded repeats (seeds 0, 1, 2; temperature 0.2; rotate schedule) on CPU llama-server b13468 serving Qwen2.5-0.5B-Instruct Q4_K_M. This 0.5B CPU probe validates live loopback protocol, tool decoding, token/latency stability, and loop behavior rather than large-model coding accuracy.",
+    "manvi_prompt_tokens_ci95": [4020.5, 5391.0],
+    "manvi_output_tokens_ci95": [43.0, 69.5],
+    "manvi_wall_s_ci95": [20.6, 33.0],
+    "manvi_tool_errors_ci95": [0.5, 1.0],
+    "aider_wall_s_ci95": [6.2, 6.65],
+    "recommended_gate_thresholds": {
+      "max_drop": 0.15,
+      "max_prompt_tokens_increase": 0.5,
+      "max_output_tokens_increase": 0.5,
+      "max_wall_s_increase": 1.0,
+      "max_wall_s_abs": 30.0,
+      "max_tool_errors_increase": 0.5,
+      "max_malformed_rate_increase": 0.25
+    }
+  },
+  "notes": "Generated from a real loopback llama-server run via scripts/local-model-server.sh (zero paid spend). Raw transcripts are intentionally excluded from git and uploaded as CI workflow artifacts."
+}
