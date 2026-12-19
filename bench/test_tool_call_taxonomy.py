@@ -294,6 +294,10 @@ with tempfile.TemporaryDirectory() as tmp:
           seen_client_kwargs.get("strict_tool_decoding") is True, str(seen_client_kwargs))
     check("run.py --strict-tool-decoding stamps episode protocol and row tool_call_telemetry",
           ep_doc["protocol"]["strict_tool_decoding"] is True
+          and ep_doc["protocol"]["protocol_schema_version"] == 4
+          and ep_doc["protocol"]["repeat_count"] == 1
+          and isinstance(ep_doc["protocol"]["task_set_digest"], str)
+          and len(ep_doc["protocol"]["task_set_digest"]) == 64
           and ep_doc["row"]["tool_call_telemetry"]["malformed_calls"] == 1
           and ep_doc["row"]["tool_errors"] == 1,
           f"proto={ep_doc.get('protocol')} row={ep_doc.get('row')}")
@@ -306,16 +310,26 @@ check("empty/legacy rows with 0 calls yield None per-call rates",
       and rates_empty["fallback_rate_per_call"] is None
       and rates_empty["repair_rate_per_call"] is None)
 
-# Versioned stamps fail closed in protocol_diff when strict_tool_decoding or any required key is omitted.
-from mh.pool import PROTOCOL_SCHEMA_VERSION  # noqa: E402
+# Versioned stamps fail closed in protocol_diff when strict_tool_decoding or v4 keys are omitted.
+from mh.pool import PROTOCOL_SCHEMA_VERSION, task_set_digest  # noqa: E402
 _ver_full = {k: None for k in PROTOCOL_KEYS}
 _ver_full.update(p_def)
 _ver_full["protocol_schema_version"] = PROTOCOL_SCHEMA_VERSION
+_ver_full["task_set_digest"] = task_set_digest(["alpha", "beta"])
+_ver_full["repeat_count"] = 2
 _ver_no_strict = {k: v for k, v in _ver_full.items() if k != "strict_tool_decoding"}
 check("protocol_diff flags missing strict_tool_decoding on versioned stamps",
       "strict_tool_decoding" in protocol_diff(_ver_no_strict, _ver_full)
       and "strict_tool_decoding" in protocol_diff(_ver_no_strict, dict(_ver_no_strict)),
       f"{protocol_diff(_ver_no_strict, _ver_full)}")
+_ver_narrow = dict(_ver_full, task_set_digest=task_set_digest(["alpha"]))
+_ver_shrunk = dict(_ver_full, repeat_count=1)
+check("protocol_diff and protocol_drift flag narrowed task_set_digest and shrunk repeat_count",
+      protocol_drift(_ver_full, _ver_narrow) == ["task_set_digest"]
+      and protocol_diff(_ver_full, _ver_narrow) == ["task_set_digest"]
+      and protocol_drift(_ver_full, _ver_shrunk) == ["repeat_count"]
+      and protocol_diff(_ver_full, _ver_shrunk) == ["repeat_count"],
+      f"narrow={protocol_drift(_ver_full, _ver_narrow)} shrunk={protocol_drift(_ver_full, _ver_shrunk)}")
 
 print(f"{len(PASS)} passed, {len(FAIL)} failed")
 if FAIL:

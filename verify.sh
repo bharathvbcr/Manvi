@@ -1847,7 +1847,7 @@ rm -rf "$replay_tmp"
 if (( replay_status != 0 )); then
   fail "offline replay multi-metric regression gate failed (exit ${replay_status})"
 fi
-printf '    covered: 7 of 19 tasks x 2-repeat offline manvibench replay sweep + compare.py multi-metric & decoding gate (pass_rate, prompt_tokens, output_tokens, wall_s, tool_errors, malformed_rate, fallback_rate, repair_rate)\n'
+printf '    covered: 7 of 19 tasks x 2-repeat offline manvibench replay sweep + compare.py multi-metric, completeness & decoding gate (pass_rate, prompt_tokens, output_tokens, wall_s, tool_errors, malformed_rate, fallback_rate, repair_rate, starved_fraction)\n'
 fi # end leg bench
 
 if [[ -n "$LEG" ]] && (( STEPS_RUN == 0 )); then
