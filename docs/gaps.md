@@ -55,7 +55,7 @@ _None._
 |---|---|---|---|---|---|
 | `MANVI-GAP-005` | Managed codingagent real-binary qualification tests skip on hosted CI runners (ft-2550b25d) | `codingagent-plane` | — | `2026-12-15` | `scripts/verify-expected-gaps.json` |
 | `MANVI-GAP-006` | In-process MCP Manager.RegisterServer collision test skips while method has no production caller | `mcp-plane` | — | `2026-12-15` | `manvi/mcp/zadv_w23_mcp_unix_test.go`<br>`scripts/verify-expected-gaps.json` |
-| `MANVI-GAP-007` | Hosted CI gate degradations: live provider wire probes, Linux bwrap C6 fork denial, and dc-parity pin availability | `verify-ci` | — | `2026-12-15` | `verify.sh`<br>`scripts/verify-expected-gaps.json` |
+| `MANVI-GAP-007` | Hosted CI gate degradations: hosted-provider live wire probes, Linux bwrap C6 fork denial, and dc-parity pin availability | `verify-ci` | — | `2026-12-18` | `verify.sh`<br>`scripts/verify-expected-gaps.json` |
 
 ### Details
 
@@ -67,9 +67,9 @@ _None._
   - Notes: Unreachable in production today; re-enable if Manager.RegisterServer gains a live caller.
   - Covered CI expected gaps: `github.com/bharathvbcr/Manvi/manvi/mcp.TestZadvW23AProgramRegistrationIsNotRefusedBecauseTheTreeDeclaredTheNameFirst`
 
-- **`MANVI-GAP-007`** (Hosted CI gate degradations: live provider wire probes, Linux bwrap C6 fork denial, and dc-parity pin availability)
-  - Notes: Expected NOT COVERED CI gates tracked in scripts/verify-expected-gaps.json until hosted runners provide seccomp bwrap fork denial, live provider credentials, or an updated dc-parity pin. Re-checked 2026-12-15: PR #501 removes the dc-parity expected gap (the pinned DevCouncil ships rust/dc-parity) and is open, not merged; drop that verify_gaps line when it lands.
-  - Covered CI expected gaps: `local — this gate makes no request. The harness reports:`, `anthropic, gemini and xai are verified against scripted servers only.`, `bench/stress_test.py: C6 fork denial — the bwrap profile has no seccomp filter, so a Linux worker can fork (the macOS sandbox-exec profile denies it)`, `dc-parity not available — cross-repo schema parity was not checked`, `footprint ceilings: none measured for this platform (scripts/footprint-budgets.env) — binary size, cold startup, peak RSS and benchmark allocs/op were not checked`
+- **`MANVI-GAP-007`** (Hosted CI gate degradations: hosted-provider live wire probes, Linux bwrap C6 fork denial, and dc-parity pin availability)
+  - Notes: Expected NOT COVERED CI gates tracked in scripts/verify-expected-gaps.json until hosted runners provide seccomp bwrap fork denial, hosted-provider credentials, or an updated dc-parity pin. The local provider's live gate is no longer a gap: from 2026-12-18 the checks jobs start a pinned llama.cpp server (scripts/local-model-server.sh) and verify.sh makes its real round trip to it. Re-checked 2026-12-15: PR #501 removes the dc-parity expected gap (the pinned DevCouncil ships rust/dc-parity) and is open, not merged; drop that verify_gaps line when it lands.
+  - Covered CI expected gaps: `anthropic, gemini and xai are verified against scripted servers only.`, `bench/stress_test.py: C6 fork denial — the bwrap profile has no seccomp filter, so a Linux worker can fork (the macOS sandbox-exec profile denies it)`, `dc-parity not available — cross-repo schema parity was not checked`, `footprint ceilings: none measured for this platform (scripts/footprint-budgets.env) — binary size, cold startup, peak RSS and benchmark allocs/op were not checked`
 
 ## Verified Closed (0)
 

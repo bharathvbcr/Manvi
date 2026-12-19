@@ -65,8 +65,8 @@ V4_PROTOCOL_KEYS = ("task_set_digest", "repeat_count")
 def task_set_digest(task_ids):
     """Canonical SHA-256 hex digest of sorted, unique, non-empty task IDs.
 
-    Joined by ``"\\n"`` and UTF-8 encoded. Matches
-    ``manvi/cmd/manvibench/protocol.go:TaskSetDigest`` byte-for-byte.
+    Joined by ``"\\n"`` and UTF-8 encoded. Matches the Go runner's
+    ``TaskSetDigest`` in ``protocol.go`` byte-for-byte.
     Returns ``None`` when ``task_ids`` contains no non-empty entries.
     """
     uniq = sorted({

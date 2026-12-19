@@ -197,6 +197,7 @@ func (r *ManagedRunner) memguardAdmission() *Error {
 	r.mu.Lock()
 	mg := r.memguard
 	forgeReader := r.forgeStatus
+	refresher := r.forgeRefresher
 	nowFn := r.now
 	r.mu.Unlock()
 	if mg == nil {
@@ -217,7 +218,14 @@ func (r *ManagedRunner) memguardAdmission() *Error {
 		}
 		st = ReadCachedForgeStatus("", now, defaultForgeCacheMaxAge)
 	}
-	return mg.AdmissionErrorWithForge(st.Available, st.Reason)
+	err := mg.AdmissionErrorWithForge(st.Available, st.Reason)
+	if err != nil && refresher != nil && !st.Available && st.StaleOrMissing {
+		lvl, swapHot, connected := mg.PressureState()
+		if connected && lvl < memguardPressureCritical && (lvl >= memguardPressureWarning || swapHot) {
+			refresher.TriggerNow()
+		}
+	}
+	return err
 }
 
 func (r *ManagedRunner) memguardRegister(jobID string, pgid int) {
