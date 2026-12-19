@@ -324,7 +324,7 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 	if len(tasks) == 0 {
 		return RunResult{}, fmt.Errorf("no tasks found")
 	}
-	if err := refuseUnapprovedTaskSources(tasks, cfg.AllowNetworkClone, allowUncontained); err != nil {
+	if err := refuseUnapprovedTaskSources(tasks, cfg.ManifestPath, cfg.AllowNetworkClone, allowUncontained); err != nil {
 		return RunResult{}, err
 	}
 
@@ -911,7 +911,9 @@ func runOneEpisodeWithDriver(
 		verifyRes VerifyResult
 		verifyErr error
 	)
-	if len(task.Meta.VerifyCommand) > 0 {
+	if cfg.ManifestPath != "" && len(task.Meta.RegressionCommands) > 0 {
+		verifyRes, verifyErr = VerifyManifestSandbox(verifyCtx, cfg.BenchRoot, cfg.ManifestPath, task.Meta.Name, sandboxDir, allowUncontained)
+	} else if len(task.Meta.VerifyCommand) > 0 {
 		verifyRes, verifyErr = VerifyTaskCommand(verifyCtx, task, sandboxDir)
 	} else {
 		verifyRes, verifyErr = VerifySandbox(verifyCtx, cfg.BenchRoot, cfg.TasksDir, task.Meta.Name, sandboxDir, allowUncontained)
@@ -1114,14 +1116,16 @@ func refuseUncontainedHarnesses(active []resolvedDriver, allowUncontained bool) 
 // refuseUnapprovedTaskSources fails closed on manifest tasks the run has not
 // opted into: cloning repo.url is network egress (--allow-network-clone), and
 // a task's own verify_command runs with no OS containment
-// (--allow-uncontained).
-func refuseUnapprovedTaskSources(tasks []Task, allowNetworkClone, allowUncontained bool) error {
+// (--allow-uncontained) unless it is routed through the contained mh.bench
+// manifest verifier (manifestPath != "" with regression_commands).
+func refuseUnapprovedTaskSources(tasks []Task, manifestPath string, allowNetworkClone, allowUncontained bool) error {
 	for _, t := range tasks {
 		if t.IsRepoTask() && !allowNetworkClone {
 			return fmt.Errorf("%w: task %q clones %s; pass --allow-network-clone to fetch it",
 				errNetworkCloneRefused, t.Meta.Name, strings.TrimSpace(t.Meta.Repo.URL))
 		}
-		if len(t.Meta.VerifyCommand) > 0 && !allowUncontained {
+		containedByManifestVerifier := manifestPath != "" && len(t.Meta.RegressionCommands) > 0
+		if len(t.Meta.VerifyCommand) > 0 && !containedByManifestVerifier && !allowUncontained {
 			return fmt.Errorf("%w: task %q grades with its own verify_command, which runs with no OS containment; pass --allow-uncontained / %s=1 to run it",
 				errUncontainedHarnessRefused, t.Meta.Name, uncontainedEnvKey)
 		}
