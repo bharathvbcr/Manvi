@@ -292,6 +292,29 @@ jobs:
           echo "$PIPX_BIN_DIR" >> "$GITHUB_PATH"
           "$PIPX_BIN_DIR/ruff" --version | grep -F "$RUFF_VERSION"
 
+      # Build the pinned DevCouncil ergonomics CLI recorded in
+      # bench/baselines/ergonomics/manifest.json so the bench leg enforces
+      # paired transcript-ergonomics gating against the committed baseline.
+      # Built in runner.temp rather than ../DevCouncil so the sibling checkout
+      # stays at scripts/module-pins.txt.
+      - name: Ergonomics CLI
+        if: matrix.leg == 'bench'
+        run: |
+          erg_sha="$(python3 -c 'import json; print(json.load(open("bench/baselines/ergonomics/manifest.json"))["devcouncil_commit_sha"])')"
+          test -n "$erg_sha"
+          erg_src="${{ runner.temp }}/devcouncil-ergonomics"
+          erg_bin="${{ runner.temp }}/ergonomics-bin/ergonomics"
+          rm -rf "$erg_src"
+          mkdir -p "$erg_src" "$(dirname "$erg_bin")"
+          git -C "$erg_src" init --quiet
+          git -C "$erg_src" remote add origin https://github.com/bharathvbcr/DevCouncil.git
+          git -C "$erg_src" fetch --depth 1 origin "$erg_sha"
+          git -C "$erg_src" checkout --detach --quiet FETCH_HEAD
+          (cd "$erg_src/benchmarks/ergonomics" && GOWORK=off go build -o "$erg_bin" .)
+          test -x "$erg_bin"
+          echo "MANVI_ERGONOMICS_CLI=$erg_bin" >> "$GITHUB_ENV"
+          echo "$(dirname "$erg_bin")" >> "$GITHUB_PATH"
+
       # What the tools need around them, every run: the tools on PATH, and on
       # Linux the sandbox the bench stress suite refuses to run without.
       - name: Sandbox and PATH
