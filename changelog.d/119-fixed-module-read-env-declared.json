@@ -1,0 +1,10 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "waylode",
+    "jarvis",
+    "cli",
+    "serve"
+  ],
+  "summary": "Manvi no longer exits at startup with \"unknown MANVI_ environment variable(s)\" when a host sets a MANVI_* variable Manvi itself reads. MANVI_HOST_BUDGET_RPC, which Waylode sets for its sidecar, and 15 other names the module reads are now declared to the flags registry. A test fails when a new read of an undeclared MANVI_* name is added."
+}
