@@ -872,12 +872,37 @@ func (r *Registry) listAllMCPTools(ctx context.Context, mgr *mcp.Manager, toolNa
 			result.Severity = denials[0].Severity
 		}
 	}
+	annotated := false
 	for _, decision := range decisions {
-		if !decision.Clean() {
-			// One result, several judgements: it carries the first that was not
-			// a plain allow, so a qualified allow still travels to the run report.
+		if decision.Clean() {
+			continue
+		}
+		if !annotated {
+			// One result, several judgements: carry the first non-clean decision
+			// in the structured fields and preserve later qualifications in Degraded.
 			result = annotate(result, decision)
-			break
+			annotated = true
+			continue
+		}
+		label := decision.Target
+		if label == "" {
+			label = "mcp_list_tools"
+		}
+		if decision.GrantID != "" {
+			if decision.GrantedBy != "" {
+				result.Degraded = append(result.Degraded, fmt.Sprintf("additional server %s allowed by grant %s (%s)", label, decision.GrantID, decision.GrantedBy))
+			} else {
+				result.Degraded = append(result.Degraded, fmt.Sprintf("additional server %s allowed by grant %s", label, decision.GrantID))
+			}
+		}
+		if decision.Demoted != "" {
+			result.Degraded = append(result.Degraded, fmt.Sprintf("additional server %s demoted by %s", label, decision.Demoted))
+		}
+		if decision.Widened != "" {
+			result.Degraded = append(result.Degraded, fmt.Sprintf("additional server %s widened by %s", label, decision.Widened))
+		}
+		for _, note := range decision.Degraded {
+			result.Degraded = append(result.Degraded, fmt.Sprintf("%s: %s", label, note))
 		}
 	}
 	return result

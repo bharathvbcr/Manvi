@@ -33,6 +33,8 @@ test_compute.py nvidia-smi parse + tok/s, no GPU needed
 test_gemini_wire.py    Gemini request shape, no network or credential
 test_cerebras_wire.py  Cerebras request/response shape, no network or credential
 import_external.py     stdlib-only Terminal-Bench verdict/telemetry importer
+cloud_study.py         owner-approval and hard USD budget-gate wrapper for cloud studies
+test_cloud_study.py    offline budget-gate, approval, and verdict tests (0 API calls)
 external/manvi_tb_agent.py Terminal-Bench agent adapter + tb-smoke-v1 runner
 ```
 
