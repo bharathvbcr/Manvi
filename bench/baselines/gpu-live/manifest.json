@@ -1,0 +1,43 @@
+{
+  "schema_version": "gpu-live-baselines.v1",
+  "tasks_expected": 19,
+  "repeat_min": 5,
+  "seed": 0,
+  "harnesses": [
+    "manvi",
+    "aider"
+  ],
+  "schedule": "rotate",
+  "share_gpu": false,
+  "excluded_harnesses": [
+    "opencode"
+  ],
+  "gate_thresholds": {
+    "max_drop": 0.05,
+    "max_prompt_tokens_increase": 0.15,
+    "max_output_tokens_increase": 0.15,
+    "max_wall_s_increase": 0.35,
+    "max_wall_s_abs": 5.0,
+    "max_tool_errors_increase": 0.1,
+    "max_malformed_rate_increase": 0.02,
+    "max_fallback_rate_increase": 0.02,
+    "max_repair_rate_increase": 0.02
+  },
+  "runtimes": {
+    "ollama": {
+      "model": "qwen2.5-coder:32b-instruct-q4_K_M",
+      "baseline_file": "ollama.json",
+      "status": "pending_owner_measurement"
+    },
+    "vllm": {
+      "model": "Qwen/Qwen2.5-Coder-32B-Instruct-AWQ",
+      "baseline_file": "vllm.json",
+      "status": "pending_owner_measurement"
+    },
+    "lm-studio": {
+      "model": "qwen2.5-coder-32b-instruct",
+      "baseline_file": "lm-studio.json",
+      "status": "pending_owner_measurement"
+    }
+  }
+}
