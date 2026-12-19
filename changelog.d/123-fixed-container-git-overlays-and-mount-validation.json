@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "Tier 2 OCI containers now bind-mount linked-worktree `.git` pointer files and existing `.git` metadata directories read-only, fail closed when an absent or symlinked writable git path (such as a custom `core.hooksPath` inside `WorktreeRoot`) cannot be protected without mutating the host workspace, and enforce bidirectional containment checks in `ValidateContainerMounts` so writable mounts enclosing `gitCommonDir` are rejected unless shadowed by a matching read-only overlay."
+}
