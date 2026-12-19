@@ -170,6 +170,9 @@ func TestMain(m *testing.M) {
 	if spec := os.Getenv(writerHelperEnv); spec != "" {
 		os.Exit(stabilityWriter(spec))
 	}
+	if spec := os.Getenv(lockHogHelperEnv); spec != "" {
+		os.Exit(lockHog(spec))
+	}
 	os.Exit(m.Run())
 }
 

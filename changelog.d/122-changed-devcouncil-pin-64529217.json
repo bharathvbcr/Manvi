@@ -1,0 +1,10 @@
+{
+  "kind": "changed",
+  "consumers": [
+    "waylode",
+    "jarvis",
+    "cli",
+    "serve"
+  ],
+  "summary": "Manvi builds against DevCouncil 64529217 (was 2801992a). It brings DevCouncil #785, under which the hard-rule policy admits the read-only `git worktree list` and `git worktree prune --dry-run`, and the DevMap `repo-map` subcommand. The workbench schema (19) and the dc-store schema (11) are unchanged at the new pin."
+}

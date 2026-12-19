@@ -3,7 +3,6 @@
 package serve
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -300,7 +299,7 @@ func TestForgeAwareAdmissionAcrossPrepareMaviAndContinuations(t *testing.T) {
 	var mu sync.Mutex
 	runner := newTestManagedRunnerWithStore(t, st, ctxOnlyFactory(&sessions, &mu))
 
-	var logBuf bytes.Buffer
+	var logBuf syncBuffer
 	mg := NewMemguardClient(srv.path, &logBuf)
 	t.Cleanup(func() { _ = mg.Close() })
 	runner.SetMemguardClient(mg)

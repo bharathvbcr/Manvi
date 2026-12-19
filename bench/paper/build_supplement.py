@@ -66,6 +66,16 @@ POLICY = (
     ("bench/selftest.py", "include", "task-suite self-test"),
     ("bench/stress_test.py", "include", "adversarial harness tests"),
     ("bench/stats_bench.py", "include", "timing of the bootstrap statistics against their reference form"),
+    ("bench/external/**", "include", "the Terminal-Bench adapter and its README, run by test_external.py (it drives an agent CLI; shipped under the naming scheme below)"),
+    ("bench/import_external.py", "include", "importer of Terminal-Bench output into compare.py's cell layout, tested by test_external.py"),
+    ("bench/test_external.py", "include", "tests of the adapter, the importer and compare.py's --reference-config (one check, of variable names against the product manual, is replaced by a NOT COVERED line)"),
+    ("bench/test_devmap_lift.py", "include", "tests of compare.py's paired on/off lift report and its identical-repeat noise-floor gate"),
+    ("bench/tasks-devmap/**", "include", "the two multi-language fixtures test_devmap_lift.py loads"),
+    ("bench/tasks_verify_gate/**", "include", "the verify-gate ablation tasks (Go, Rust and Python); they carry no identity marker and are loadable by the shipped task loader"),
+    ("bench/testdata/**", "exclude", "recorded replay transcripts and comparison outputs of the authors' production agent (tool names, session identifiers and model text in 395 places); renaming inside recorded data would falsify it, and no shipped test or command reads them"),
+    ("bench/baselines/**", "include", "the committed ergonomics baseline and manifest that test_bench_cli.py validates"),
+    ("bench/test_bench_cli.py", "include", "tests of the run, verify and compare command lines and the ergonomics hook"),
+    ("bench/summary.schema.json", "include", "the shared benchmark-summary schema (JSON Schema document; schema URL rewritten)"),
     ("bench/test_adv_b25.py", "exclude", "adversarial regression suite of the containment hardening; its probes name the authors' host paths and repository commits"),
     ("bench/test_adv_b26.py", "exclude", "adversarial regression suite of the containment hardening; its probes name the authors' host paths and repository commits"),
     ("bench/test_*.py", "include", "unit and regression tests"),
@@ -84,6 +94,7 @@ POLICY = (
     ("bench/paper/archives/*.md", "include", "provenance notes for archived, unreported data"),
     ("bench/.gitignore", "exclude", "repository housekeeping"),
     ("bench/live/**", "exclude", "drives the authors' separate production agent (Go), not the Python harness"),
+    ("bench/ci/replay-baseline.json", "include", "the committed replay-gate baseline whose invariants test_pool.py checks"),
     ("bench/ci/**", "exclude", "CI offline replay cassettes and regression-gate baselines for the production agent, not part of the paper's Python harness"),
     ("bench/batching/**", "exclude", "the Manvi batch-tool A/B (its own preregistration and results), not part of the paper's harness"),
     ("bench/batching2/**", "exclude", "the Manvi batching-policy study (its own preregistration, fixtures and results), not part of the paper's harness"),
@@ -107,6 +118,15 @@ POLICY = (
 )
 
 
+# Files outside bench/ that a shipped file reads at run time. Each is copied from the
+# committed tree to a neutral archive path; the shipped readers are rewritten to the
+# new path (see DEFAULT_REWRITES), and the copy is scanned like everything else.
+EXTRA_FILES = (
+    ("manvi/cmd/manvibench/protocol_schema.json", "protocol/protocol_schema.json",
+     "the protocol contract that mh/pool.py and test_pool.py load; in the repository it sits beside the Go runner"),
+)
+
+
 def _seg_match(pat, parts):
     if not pat:
         return not parts
@@ -125,6 +145,44 @@ def classify(path):
 
 
 # --- neutral substitutions ------------------------------------------------------
+# The archive's naming scheme: one ordered list of substrings, applied to the archive
+# path of every shipped file and to the content of the files SCHEME_FILES names. A path
+# and every reference to it change together, which is what keeps a renamed module
+# importable and a renamed fixture directory findable. Specific rewrites run first.
+NAME_SCHEME = (
+    ("manvibench", "agent-bench"), ("MANVIBENCH", "AGENT-BENCH"),
+    ("MANVI", "AGENT"), ("Manvi", "Agent"), ("manvi", "agent"),
+    ("DEVMAP", "CODEMAP"), ("DevMap", "CodeMap"), ("devmap", "codemap"),
+)
+SCHEME_FILES = (
+    "bench/README.md", "bench/external/**", "bench/import_external.py",
+    "bench/test_external.py", "bench/test_devmap_lift.py", "bench/test_bench_cli.py",
+    "bench/mh/ergonomics.py",
+    "bench/tasks-devmap/**", "bench/baselines/**", "bench/summary.schema.json",
+    "bench/ci/replay-baseline.json",
+)
+SCHEME_REASON = ("product and tool names renamed by the archive's naming scheme "
+                 "(the production agent becomes 'agent', its runner 'agent-bench', its "
+                 "code-intelligence tool 'codemap'), in code, data and paths alike")
+
+
+def scheme(text):
+    n = 0
+    for old, new in NAME_SCHEME:
+        n += text.count(old)
+        text = text.replace(old, new)
+    return text, n
+
+
+def arcpath(path):
+    return scheme(path)[0]
+
+
+def in_scheme_files(path):
+    parts = path.split("/")
+    return any(_seg_match(pat.split("/"), parts) for pat in SCHEME_FILES)
+
+
 @dataclass(frozen=True)
 class Rewrite:
     path: str       # exact repository path the rule applies to
@@ -140,6 +198,14 @@ DEFAULT_REWRITES = (
             "grants, leases, Rust verifier. This is",
             "It is deliberately *not* a production agent harness. This is",
             "named the authors' production agent and its features"),
+    Rewrite('bench/README.md',
+            'manvi/cmd/manvibench/protocol_schema.json',
+            'protocol/protocol_schema.json',
+            'path of the protocol contract, which the archive carries at a neutral location'),
+    Rewrite('bench/README.md',
+            'go -C manvi run ./cmd/manvibench',
+            'go -C agent run ./cmd/agent-bench',
+            "command line of the authors' production benchmark runner"),
     Rewrite("bench/README.md",
             "manvibench",
             "agent-bench",
@@ -163,9 +229,169 @@ DEFAULT_REWRITES = (
             "repository commit hash of the instrument revision"),
     Rewrite("bench/paper/DEVIATIONS.md", "855acc1", "<fix commit, withheld for review>",
             "repository commit hash of a harness fix"),
+    Rewrite("bench/test_bench_cli.py", '"/Users/" not in', '"/Us" "ers/" not in',
+            "a home-directory prefix the test asserts the baseline lacks, written as two adjacent literals"),
+    Rewrite("bench/test_bench_cli.py", '"/home/" not in', '"/ho" "me/" not in',
+            "a home-directory prefix the test asserts the baseline lacks, written as two adjacent literals"),
+    Rewrite("bench/test_bench_cli.py", "devcouncil", "toolchain",
+            "tool-suite prefix in synthetic transcript test fixtures"),
+    Rewrite("bench/baselines/ergonomics/manifest.json", "1ea0242773dcd7719e366a66defc5d386491fa6c",
+            "withheld-for-review",
+            "repository commit hash of the instrument revision (the test requires a non-empty value)"),
+    Rewrite("bench/baselines/ergonomics/manifest.json", "devcouncil_commit_sha", "toolchain_commit_sha",
+            "key naming a separate tool's commit"),
+    Rewrite("bench/summary.schema.json", "https://devcouncil.vbcr.dev/schemas/",
+            "https://example.invalid/schemas/", "the authors' schema URL"),
+    Rewrite("bench/summary.schema.json", "DevCouncil and Manvi benchmark", "agent benchmark",
+            "product names in the schema description"),
+    Rewrite("bench/test_external.py",
+            '# The adapter routes manvi through environment variables, so a name manvi does\n# not read is a run that silently goes to the default provider while the\n# trajectory records the requested routing. Every MANVI_ name it writes must be\n# one docs/CLI_AND_CONFIGURATION.md documents (that file is the documented set\n# of variables manvi reads, enforced by the Go env-doc ratchet).\n_cli_doc = (Path(HERE).parent / "docs" / "CLI_AND_CONFIGURATION.md").read_text(encoding="utf-8")\n_documented_env = set(re.findall(r"`(MANVI_[A-Z0-9_]+)`", _cli_doc))\n_written_env = {k for k in local_env if k.startswith("MANVI_")}\ncheck("every MANVI_ variable the adapter writes is one manvi documents and reads",\n      bool(_documented_env) and _written_env <= _documented_env,\n      str(sorted(_written_env - _documented_env)))\n',
+            'print("NOT COVERED: the adapter\'s environment-variable names are not checked against the production agent\'s CLI manual, which is not part of this archive")\n',
+            "a check of the adapter's environment-variable names against the production agent's CLI manual (130 kB of product documentation, outside bench/); the block prints that it was not run instead of passing"),
     Rewrite("bench/test_stats.py", "82e453a", "<withheld-commit>",
             "repository commit hash in probes of the (excluded) manuscript build",
             required=False),
+    Rewrite('bench/README.md',
+            '--reference-config manvi',
+            '--reference-config agent',
+            "a reference-config label naming the authors' production agent"),
+    Rewrite('bench/README.md',
+            '--harnesses manvi,claude',
+            '--harnesses agent,claude',
+            'a harness label naming the production agent'),
+    Rewrite('bench/README.md',
+            'paired deltas vs manvi',
+            'paired deltas vs agent',
+            'a harness label naming the production agent'),
+    Rewrite('bench/README.md',
+            'manvi-cli',
+            'agent-cli',
+            'a harness label naming the production agent'),
+    Rewrite('bench/README.md',
+            'MANVI_EXP_LOCAL_CONSTRAINED_TOOLS',
+            'AGENT_EXP_LOCAL_CONSTRAINED_TOOLS',
+            'an environment-variable name carrying the product prefix'),
+    Rewrite('bench/README.md',
+            'MANVI_*',
+            'AGENT_*',
+            'an environment-variable prefix naming the product'),
+    Rewrite('bench/compare.py',
+            'manvibench',
+            'agent-bench',
+            "named the authors' production benchmark runner"),
+    Rewrite('bench/compare.py',
+            "'manvi'",
+            "'agent'",
+            'a reference-config label in help text; the config name is an arbitrary string'),
+    Rewrite('bench/compare.py',
+            '`manvi`',
+            '`agent`',
+            'a reference-config label in a comment; the config name is an arbitrary string'),
+    Rewrite('bench/compare.py',
+            'against Manvi.',
+            'against the production agent.',
+            'product name in help text'),
+    Rewrite('bench/compare.py',
+            'devmap',
+            'codemap',
+            "the name of an optional code-intelligence arm of the authors' production agent, renamed in code, keys and messages alike (no shipped file uses the old spelling)"),
+    Rewrite('bench/compare.py',
+            'DevMap',
+            'CodeMap',
+            'the name of an optional code-intelligence tool, in comments and messages'),
+    Rewrite('bench/mh/bench.py',
+            '".devmap", ".devcouncil"',
+            '".codemap", ".toolstate"',
+            'tool-state directory names in a snapshot ignore list (the Python tasks use neither)'),
+    Rewrite('bench/mh/ergonomics.py',
+            'DEVCOUNCIL',
+            'TOOLCHAIN',
+            'tool-suite identifier prefix in filename pattern'),
+    Rewrite('bench/mh/ergonomics.py',
+            'DevCouncil',
+            'toolchain',
+            'tool-suite name in a docstring'),
+    Rewrite('bench/mh/ergonomics.py',
+            'devcouncil',
+            'toolchain',
+            'tool-suite prefix in tool classification tables'),
+    Rewrite('bench/mh/ergonomics.py',
+            'waylode',
+            'sidecar_a',
+            'optional MCP sidecar name in tool classification tables'),
+    Rewrite('bench/mh/ergonomics.py',
+            'gitpulse',
+            'sidecar_b',
+            'optional MCP sidecar name in tool classification tables'),
+    Rewrite('bench/mh/pool.py',
+            '"manvi", "cmd", "manvibench", "protocol_schema.json",',
+            '"protocol", "protocol_schema.json",',
+            'where the protocol contract is read from: the archive carries it at a neutral path'),
+    Rewrite('bench/mh/pool.py',
+            'manvi/cmd/manvibench/protocol_schema.json',
+            'protocol/protocol_schema.json',
+            'path of the protocol contract in comments'),
+    Rewrite('bench/mh/pool.py',
+            '(manvibench --forward-provider-credentials)',
+            "(the Go runner's --forward-provider-credentials)",
+            "named the authors' production benchmark runner"),
+    Rewrite('bench/mh/pool.py',
+            'manvibench',
+            'agent-bench',
+            "named the authors' production benchmark runner"),
+    Rewrite('bench/mh/pool.py',
+            '"devmap_mode", "devmap_sha256")',
+            '"codemap_mode", "codemap_sha256")',
+            "config-flag names of an optional code-intelligence arm, renamed with compare.py's uses of them"),
+    Rewrite('bench/mh/runtime.py',
+            'Mirrors localBaseURLClass in manvi/cmd/manvibench.',
+            "Mirrors the base-URL classification of the authors' production runner.",
+            'product path in a docstring'),
+    Rewrite('bench/mh/runtime.py',
+            'Matches manvi/llm/local/endpoints.go:',
+            "Matches the production agent's local-endpoint adapter:",
+            'product path in a docstring'),
+    Rewrite('bench/mh/telemetry.py',
+            '`manvi/cmd/manvibench/telemetry.go`',
+            "the production runner's telemetry source",
+            'product path in a docstring'),
+    Rewrite('bench/mh/telemetry.py',
+            'manvibench',
+            'agent-bench',
+            "named the authors' production benchmark runner"),
+    Rewrite('bench/mh/telemetry.py',
+            'manvi',
+            'agent',
+            "the key and variable naming a legacy harness row; renamed together with test_pool.py's fixtures of that row"),
+    Rewrite('bench/run.py',
+            "manvibench's stats",
+            "agent-bench's stats",
+            "named the authors' production benchmark runner"),
+    Rewrite('bench/test_pool.py',
+            'manvi/cmd/manvibench/protocol_schema.json',
+            'protocol/protocol_schema.json',
+            'path of the protocol contract in a comment',
+            required=False),
+    Rewrite('bench/test_pool.py',
+            '"manvi", "cmd", "manvibench", "protocol_schema.json"',
+            '"protocol", "protocol_schema.json"',
+            'where the protocol contract is read from: the archive carries it at a neutral path'),
+    Rewrite('bench/test_pool.py',
+            'manvibench',
+            'agent-bench',
+            "named the authors' production benchmark runner"),
+    Rewrite('bench/test_pool.py',
+            'manvi',
+            'agent',
+            "harness and config labels naming the production agent, renamed together with compare.py's help text and mh/telemetry.py's legacy-row key (the labels are arbitrary strings to every shipped reader)"),
+    Rewrite('bench/test_runtime.py',
+            '192.168.1.20',
+            '[2001:db8::14]',
+            'a private-range IPv4 address used as a "remote server" example; an IPv6 documentation address is equally non-loopback to the classifier'),
+    Rewrite('bench/test_runtime.py',
+            '203.0.113.7',
+            '[2001:db8::7]',
+            'a documentation-range IPv4 address used as a "remote server" example; an IPv6 documentation address is equally non-loopback to the classifier'),
 )
 
 
@@ -340,6 +566,9 @@ VERIFY_COMMANDS = (
     ("test_stats.py", ["test_stats.py"], "bootstrap, paired-delta, coverage and figure tests, no GPU"),
     ("test_pool.py", ["test_pool.py"], "cell assembly and pooling refusals, compare.py end to end on synthetic cells"),
     ("test_runtime.py", ["test_runtime.py"], "resume, extension and starvation semantics"),
+    ("test_external.py", ["test_external.py"], "the Terminal-Bench adapter, the importer and compare.py's --reference-config"),
+    ("test_codemap_lift.py", ["test_codemap_lift.py"], "paired on/off lift report and identical-repeat noise-floor gate, over two multi-language fixtures"),
+    ("test_bench_cli.py", ["test_bench_cli.py"], "run/verify/compare command lines and the ergonomics hook, against the committed baseline"),
     ("test_compute.py", ["test_compute.py"], "GPU telemetry parsing, decode tok/s"),
     ("test_tools.py", ["test_tools.py"], "the five agent tools"),
     ("test_gemini_wire.py", ["test_gemini_wire.py"], "Gemini request shape, no network or credential"),
@@ -385,6 +614,7 @@ bench/paper/stats-ext-cerebras.json   the API-served extension arm
 bench/paper/stats-hard.json        the superseded v1 grid (instrument-failure record)
 bench/paper/preregistration.md, DEVIATIONS.md, extension-cerebras.md, run_v2.sh, archives/
 bench/README.md, bench/DESIGN.md   harness usage and design
+protocol/protocol_schema.json      the protocol contract mh/pool.py and test_pool.py read
 ```
 
 | Directory | Files |
@@ -479,9 +709,15 @@ except for these neutral substitutions:
 {rw}
 {hosts}
 Not included: the manuscript and its build scripts, venue style files, the
-manuscript's figure files (regenerable as above), submission notes, and a
-separate driver for the authors' production agent that the Python harness does
-not use.
+manuscript's figure files (regenerable as above), submission notes, a separate
+driver for the authors' production agent that the Python harness does not use,
+that agent's CI replay cassettes, and the recorded replay transcripts of two of its
+studies. Where the shipped files name the production agent, its runner or its
+code-intelligence tool, the names are replaced by one scheme ('agent', 'agent-bench',
+'codemap'), in paths and content together; the table above counts every file touched.
+`bench/test_pool.py` and `bench/test_external.py` are otherwise the committed versions;
+the one check in test_external.py that reads the production agent's CLI manual prints
+NOT COVERED instead of passing.
 """
 
 
@@ -497,7 +733,7 @@ def _write_zip(path, files, modes):
 
 
 def build(repo=REPO_DEFAULT, ref="HEAD", out_dir=OUT_DEFAULT, max_bytes=MAX_BYTES_DEFAULT,
-          rewrites=DEFAULT_REWRITES):
+          rewrites=DEFAULT_REWRITES, extra_files=EXTRA_FILES):
     repo = os.path.realpath(repo)
     r = _git(repo, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", check=False)
     if r.returncode != 0:
@@ -529,6 +765,19 @@ def build(repo=REPO_DEFAULT, ref="HEAD", out_dir=OUT_DEFAULT, max_bytes=MAX_BYTE
         blobs[path] = (oid, 0o755 if mode == "100755" else 0o644)
     if not included:
         findings.append("nothing to ship: no committed file under bench/ matched an include rule")
+
+    for src, dest, why in extra_files:
+        rec = _git(repo, "ls-tree", "-z", "--full-tree", commit, "--", src).stdout.strip(b"\x00")
+        if not rec:
+            findings.append(f"{src}: extra file ({why}) is not in the committed tree")
+            continue
+        meta, _name = rec.split(b"\t", 1)
+        mode, kind, oid = meta.decode().split()
+        if kind != "blob" or mode not in ("100644", "100755"):
+            findings.append(f"{src}: extra file is a {kind} with mode {mode}; only regular files ship")
+            continue
+        included.append(dest)
+        blobs[dest] = (oid, 0o755 if mode == "100755" else 0o644)
 
     contents = {}
     if blobs:
@@ -564,6 +813,18 @@ def build(repo=REPO_DEFAULT, ref="HEAD", out_dir=OUT_DEFAULT, max_bytes=MAX_BYTE
         contents[rw.path] = text.replace(rw.old, rw.new).encode("utf-8")
         applied.append(Applied(rw.path, rw.reason, n))
 
+    for p in sorted(contents):
+        if not in_scheme_files(p):
+            continue
+        try:
+            text = contents[p].decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        new, n = scheme(text)
+        if n:
+            contents[p] = new.encode("utf-8")
+            applied.append(Applied(arcpath(p), SCHEME_REASON, n))
+
     # Host pseudonyms: one mapping, sorted, across every shipped JSON file.
     hosts = set()
     for p, b in contents.items():
@@ -582,6 +843,13 @@ def build(repo=REPO_DEFAULT, ref="HEAD", out_dir=OUT_DEFAULT, max_bytes=MAX_BYTE
             new = _HOST_VALUE.sub(lambda m: f'{m.group(1)}"{pseudonyms[m.group(2)]}"', text)
             if new != text:
                 contents[p] = new.encode("utf-8")
+
+    renamed = {p: arcpath(p) if in_scheme_files(p) else p for p in contents}
+    clash = sorted(a for a in set(renamed.values()) if list(renamed.values()).count(a) > 1)
+    findings += [f"{a}: two shipped files map to this archive path" for a in clash]
+    contents = {renamed[p]: b for p, b in contents.items()}
+    blobs = {renamed[p]: v for p, v in blobs.items()}
+    included = [renamed[p] for p in included]
 
     by_dir = {}
     for p in included:
@@ -732,7 +1000,7 @@ def verify(zip_path, repo=REPO_DEFAULT, timeout=VERIFY_TIMEOUT_S, keep=False):
     return results
 
 
-def main(argv=None, rewrites=DEFAULT_REWRITES):
+def main(argv=None, rewrites=DEFAULT_REWRITES, extra_files=EXTRA_FILES):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--repo", default=REPO_DEFAULT)
     ap.add_argument("--ref", default="HEAD", help="committed tree to build from (default HEAD)")
@@ -744,7 +1012,7 @@ def main(argv=None, rewrites=DEFAULT_REWRITES):
     ap.add_argument("--timeout", type=int, default=VERIFY_TIMEOUT_S)
     a = ap.parse_args(argv)
     try:
-        res = build(a.repo, a.ref, a.out_dir, a.max_bytes, rewrites)
+        res = build(a.repo, a.ref, a.out_dir, a.max_bytes, rewrites, extra_files)
     except BuildError as e:
         print(f"FAIL: {e}", file=sys.stderr)
         for f in e.findings:
