@@ -982,7 +982,7 @@ jobs:
 
       - name: Dispatch and await Waylode and Vani compatibility checks
         env:
-          CONSUMER_DISPATCH_TOKEN: ${{ secrets.MANVI_CONSUMER_DISPATCH_TOKEN }}
+          CONSUMER_DISPATCH_TOKEN: ${{ secrets.CONSUMER_DISPATCH_TOKEN }}
           GH_REPO: ${{ github.repository }}
           RELEASE_COMMIT: ${{ github.sha }}
           MANVI_RUN_ID: ${{ github.run_id }}

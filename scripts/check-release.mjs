@@ -119,6 +119,29 @@ export function expectedSboms(tag, opts = {}) {
 }
 
 /**
+ * Versioned contract tarball name matching `scripts/pack-contracts-package.mjs`
+ * (which strips the leading `v` from `RELEASE_TAG`).
+ *
+ * @param {string} tag
+ * @returns {string}
+ */
+export function contractsTarballName(tag) {
+  const parsed = parseTag(tag);
+  const version = parsed.ok ? parsed.version : tag.replace(/^(?:manvi\/)?v/, "");
+  return `manvi-contracts-${version}.tgz`;
+}
+
+/**
+ * Contract assets packed into `dist/` before `scripts/release-publish.sh` runs.
+ *
+ * @param {string} tag
+ * @returns {string[]}
+ */
+export function expectedContracts(tag) {
+  return [contractsTarballName(tag), "serve.ops.schema.json"];
+}
+
+/**
  * @param {string} file
  * @returns {string}
  */
@@ -209,8 +232,13 @@ export function assetProblems(dir, tag, opts = {}) {
   const errors = [];
   const expected = expectedBinaries(tag, opts);
   const sboms = expectedSboms(tag, opts);
+  const contracts = expectedContracts(tag);
   if (!existsSync(dir)) {
-    return [...expected.map((name) => `missing binary: ${name}`), ...sboms.map((name) => `missing sbom: ${name}`)];
+    return [
+      ...expected.map((name) => `missing binary: ${name}`),
+      ...sboms.map((name) => `missing sbom: ${name}`),
+      ...contracts.map((name) => `missing contract asset: ${name}`),
+    ];
   }
   for (const name of expected) {
     const full = path.join(dir, name);
@@ -239,8 +267,36 @@ export function assetProblems(dir, tag, opts = {}) {
     }
   }
   expected.forEach((binary, i) => errors.push(...sbomProblems(dir, binary, sboms[i])));
+  for (const name of contracts) {
+    const full = path.join(dir, name);
+    if (!existsSync(full)) {
+      errors.push(`missing contract asset: ${name}`);
+      continue;
+    }
+    const info = statSync(full);
+    if (!info.isFile()) {
+      errors.push(`not a file: ${name}`);
+      continue;
+    }
+    if (info.size === 0) {
+      errors.push(`empty contract asset: ${name}`);
+      continue;
+    }
+    if (name.endsWith(".json")) {
+      try {
+        JSON.parse(readFileSync(full, "utf8"));
+      } catch (err) {
+        errors.push(`contract asset is not JSON: ${name}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+  }
   for (const entry of readdirSync(dir)) {
-    if (BINARIES.some((name) => entry.startsWith(`${name}-`)) && !expected.includes(entry) && !sboms.includes(entry)) {
+    if (
+      BINARIES.some((name) => entry.startsWith(`${name}-`)) &&
+      !expected.includes(entry) &&
+      !sboms.includes(entry) &&
+      !contracts.includes(entry)
+    ) {
       errors.push(`unexpected release file: ${entry}`);
     }
   }
@@ -282,7 +338,7 @@ function sbomProblems(dir, binary, sbom) {
  * @param {{ unsigned?: boolean }} [opts]
  */
 export function writeChecksums(dir, tag, opts = {}) {
-  const lines = [...expectedBinaries(tag, opts), ...expectedSboms(tag, opts)].map(
+  const lines = [...expectedBinaries(tag, opts), ...expectedSboms(tag, opts), ...expectedContracts(tag)].map(
     (name) => `${sha256File(path.join(dir, name))}  ${name}`,
   );
   const body = `${lines.join("\n")}\n`;
@@ -336,6 +392,7 @@ function parseToolVersions(text) {
  * @param {{
  *   releaseYaml: string,
  *   verifyYaml: string,
+ *   rollbackYaml?: string,
  *   publishScript: string,
  *   buildScript: string,
  *   toolVersionsEnv?: string,
@@ -345,7 +402,7 @@ function parseToolVersions(text) {
 export function workflowProblems(sources) {
   /** @type {string[]} */
   const errors = [];
-  const { releaseYaml, verifyYaml, publishScript, buildScript, toolVersionsEnv } = sources;
+  const { releaseYaml, verifyYaml, rollbackYaml, publishScript, buildScript, toolVersionsEnv } = sources;
   if (!publishScript.includes("--notes-file") || !publishScript.includes("docs/releases/")) {
     errors.push("release publish does not read docs/releases/ via --notes-file");
   }
@@ -440,6 +497,19 @@ export function workflowProblems(sources) {
   }
   if (!releaseYaml.includes("scripts/release-notify-consumers.sh")) {
     errors.push("release.yml does not dispatch downstream consumer notifications (scripts/release-notify-consumers.sh)");
+  }
+  const dispatchWorkflows = [
+    ["release.yml", releaseYaml],
+    ["verify.yml", verifyYaml],
+    ...(rollbackYaml !== undefined ? [["rollback-release.yml", rollbackYaml]] : []),
+  ];
+  for (const [name, yaml] of dispatchWorkflows) {
+    if (yaml.includes("secrets.MANVI_CONSUMER_DISPATCH_TOKEN")) {
+      errors.push(`${name} references deprecated secrets.MANVI_CONSUMER_DISPATCH_TOKEN; use secrets.CONSUMER_DISPATCH_TOKEN`);
+    }
+    if (!yaml.includes("secrets.CONSUMER_DISPATCH_TOKEN")) {
+      errors.push(`${name} does not use secrets.CONSUMER_DISPATCH_TOKEN for consumer dispatch`);
+    }
   }
   if (!/release\/v\*/.test(verifyYaml)) {
     errors.push("verify.yml does not run on release/v* branches");
@@ -1309,6 +1379,7 @@ export function main(argv = process.argv.slice(2)) {
       ...workflowProblems({
         releaseYaml: readFileSync(path.join(root, ".github", "workflows", "release.yml"), "utf8"),
         verifyYaml: readFileSync(path.join(root, ".github", "workflows", "verify.yml"), "utf8"),
+        rollbackYaml: readFileSync(path.join(root, ".github", "workflows", "rollback-release.yml"), "utf8"),
         publishScript: readFileSync(path.join(root, "scripts", "release-publish.sh"), "utf8"),
         buildScript: readFileSync(path.join(root, "scripts", "release-build.sh"), "utf8"),
         toolVersionsEnv: readFileSync(path.join(root, "scripts", "tool-versions.env"), "utf8"),
