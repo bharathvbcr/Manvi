@@ -787,12 +787,10 @@ func (a *Adapter) buildRequestWithMode(req llm.Request, mode ToolMode) (*wireReq
 	}
 	for i, msg := range req.Messages {
 		if mode == ToolModeTextFallback {
-			for _, block := range msg.Content {
-				switch block.(type) {
-				case llm.ToolCallBlock, llm.ToolResultBlock:
-					return nil, fmt.Errorf("%s: message %d: %s blocks are not sendable in text-fallback mode and must be lowered by PrepareHistoryFor", a.opts.Name, i, block.Kind())
-				}
-			}
+			// Lower structured tool blocks on the wire copy rather than mutating
+			// req.Messages so a mid-stream grammar rejection retry can rebuild
+			// the request in ToolModeNative with original structured history.
+			msg = llm.LowerMessageToolBlocks(msg)
 		}
 		converted, err := toWireMessagesWithErrorFormatter(msg, a.opts.Name, a.opts.FormatToolError)
 		if err != nil {

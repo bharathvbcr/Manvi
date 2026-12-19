@@ -763,18 +763,24 @@ var (
 
 // RequiresTextOnlyToolHistory answers llm.TextOnlyToolHistory for this adapter.
 //
-// Returns true when tools are enabled on the adapter and either the target
-// model's discovered capabilities report completion without native tool support
-// (TextToolFallbackOnly), or MANVI_EXP_LOCAL_CONSTRAINED_TOOLS is enabled
-// against a discovered/cached llama.cpp server (matching toolModeFor). When
-// model dimensions are already cached within DiscoveryTTL (the common case
-// after Capability or Stream), this reads from the in-memory cache with no
-// network I/O. If discovery has not yet run, it runs a bounded single-flight
-// probe via dimensionsFor (using DiscoveryTimeout) and caches the result; when
-// probing is disabled (AssumeModelServed or TrustDeclaredContext) or ctx is
-// already cancelled, no blocking probe is issued.
+// Returns true only when tools are enabled on the adapter and the target
+// model's discovered capabilities unconditionally require text-only tool
+// history (TextToolFallbackOnly). Native-capable llama.cpp models with
+// MANVI_EXP_LOCAL_CONSTRAINED_TOOLS enabled return false so model-only callers
+// such as PrepareHistoryFor keep ToolCallBlock and ToolResultBlock structured;
+// openaicompat.Adapter.buildRequestWithMode lowers them on the wire only when
+// the request actually encodes in ToolModeTextFallback, preserving native tool
+// roles on compile failures, NoToolCalls turns, and mid-session grammar
+// rejection retries. Request-aware callers such as Loop.assembleRequest use
+// RequiresTextOnlyToolHistoryForRequest below. When model dimensions are already
+// cached within DiscoveryTTL (the common case after Capability or Stream), this
+// reads from the in-memory cache with no network I/O. If discovery has not yet
+// run, it runs a bounded single-flight probe via dimensionsFor (using
+// DiscoveryTimeout) and caches the result; when probing is disabled
+// (AssumeModelServed or TrustDeclaredContext) or ctx is already cancelled, no
+// blocking probe is issued.
 func (a *Adapter) RequiresTextOnlyToolHistory(ctx context.Context, model string) bool {
-	return a.usesTextToolFallback(ctx, model)
+	return a.requiresTextToolFallback(ctx, model)
 }
 
 // RequiresTextOnlyToolHistoryForRequest answers llm.RequestTextOnlyToolHistory
