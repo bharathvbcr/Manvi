@@ -698,3 +698,225 @@ func TestTokenCacheAccountsForTextOnlyToolOverheadAndInvalidatesOnModeSwitch(t *
 		t.Fatalf("cache after switching back to native = %d, want %d (cache must invalidate on mode change)", got, nativeStateless)
 	}
 }
+
+// TestLoopTextOnlyToolHistoryCachesPrefixAndMatchesLastEstimate runs a
+// multi-step Loop turn on a text-only tool history + non-replayable provider
+// with preserved AssistantProvenance and an adjacent RoleUser coalescing
+// boundary, verifying bounded O(N) onCountMessageBlocks calls and zero drift
+// between PlanCompactionFor and loop.lastEstimate.
+func TestLoopTextOnlyToolHistoryCachesPrefixAndMatchesLastEstimate(t *testing.T) {
+	const (
+		providerName = "local"
+		modelName    = "qwen2.5-coder-text-fallback"
+	)
+
+	var msgCounts int
+	prevMsgHook := onCountMessageBlocks
+	onCountMessageBlocks = func(llm.Message) { msgCounts++ }
+	t.Cleanup(func() { onCountMessageBlocks = prevMsgHook })
+
+	b := bus.New()
+	log := session.NewLog()
+	reg := tools.NewRegistry(b)
+	if err := reg.Register(tools.Tool{
+		Schema: llm.ToolSchema{Name: "inspect", Description: "inspect", InputSchema: []byte(`{"type":"object"}`)},
+		Handler: func(_ context.Context, c tools.Call) tools.Result {
+			return tools.Result{Text: "output for " + string(c.ID)}
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed a prior tool call + tool result in the log so the new user message
+	// from loop.Run sits immediately after a ToolResultBlock RoleUser message
+	// and coalesces with it during lowerToolHistory.
+	if _, err := log.Append(session.UserMessage, session.MessageData{Message: userMsg("prior task")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := log.Append(session.AssistantMessage, session.MessageData{Message: llm.Message{
+		Role: llm.RoleAssistant,
+		Content: []llm.ContentBlock{
+			llm.ReasoningBlock{Text: "prior private thought"},
+			llm.ToolCallBlock{ID: "prior_1", Name: "inspect", Arguments: json.RawMessage(`{"k":"v"}`)},
+		},
+		Provenance: &llm.AssistantProvenance{Provider: providerName, Model: modelName},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := log.Append(session.ToolResult, session.ToolResultData{
+		ToolCallID: "prior_1",
+		Text:       "prior tool result",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	provider := &textOnlyReplayingProvider{
+		Provider: replay.New(replay.Fixture{
+			Provider: providerName,
+			Capabilities: []llm.Capability{{
+				Provider: providerName, Model: modelName,
+				ContextWindow: 64000, MaxOutputTokens: 1024,
+				SupportsTools: true, SupportsStreaming: true,
+			}},
+			Turns: []replay.Turn{
+				reasoningToolTurn(providerName, modelName, "call_1", "inspect", "step 1 private reasoning"),
+				reasoningToolTurn(providerName, modelName, "call_2", "inspect", "step 2 private reasoning"),
+				reasoningTextTurn(providerName, modelName, "step 3 private reasoning", "all done"),
+			},
+		}),
+		replayable: local.ReplayableOn,
+	}
+
+	loop, err := NewLoop(Config{
+		Provider:        provider,
+		Model:           modelName,
+		SystemPrompt:    "you are a careful coding assistant",
+		MaxSteps:        6,
+		MaxTokens:       1024,
+		AssertInvariant: true,
+	}, b, log, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := loop.Run(context.Background(), userMsg("continue with two tool calls"))
+	if err != nil {
+		t.Fatalf("loop.Run: %v", err)
+	}
+	if out.Steps != 3 {
+		t.Fatalf("Steps = %d, want 3", out.Steps)
+	}
+
+	// Un-lowered history grows 4 -> 6 -> 8 messages (8 unique messages in l.tokenCache).
+	// Lowered wire history coalesces prior_1 tool result + new user message, so it
+	// grows 3 -> 5 -> 7 messages (7 unique messages in l.wireTokenCache).
+	// Total bounded counts = 8 + 7 = 15 (vs 4+3 + 6+5 + 8+7 = 33 without caching).
+	const wantCounts = 8 + 7
+	if msgCounts != wantCounts {
+		t.Errorf("onCountMessageBlocks calls = %d, want %d (once per unique un-lowered + lowered message)", msgCounts, wantCounts)
+	}
+
+	// Verify zero drift between PlanCompactionFor on the final step's un-lowered
+	// prepared messages and loop.lastEstimate computed on the lowered wire request.
+	derived, err := log.DeriveMessagesView()
+	if err != nil {
+		t.Fatalf("DeriveMessagesView: %v", err)
+	}
+	// Trim the final assistant response appended after step 3's streamResponse.
+	preFinalStep := derived[:len(derived)-1]
+	prepared, err := loop.prepareHistoryContext(context.Background(), preFinalStep)
+	if err != nil {
+		t.Fatalf("prepareHistoryContext: %v", err)
+	}
+	lastReq := provider.requests[len(provider.requests)-1]
+	target := CompactionTarget{
+		Provider:            provider,
+		Model:               modelName,
+		TextOnlyToolHistory: true,
+	}
+	plan := PlanCompactionFor(prepared.messages, lastReq.System, lastReq.Tools, Budget{ContextWindow: 64000, ReservedOutput: 1024}, nil, nil, target)
+	if loop.lastEstimate != plan.Before {
+		t.Errorf("loop.lastEstimate = %d, PlanCompactionFor.Before = %d (want zero drift)", loop.lastEstimate, plan.Before)
+	}
+}
+
+type modelSelectiveTextOnlyProvider struct {
+	*replay.Provider
+	textOnlyModel string
+	requests      []llm.Request
+}
+
+func (p *modelSelectiveTextOnlyProvider) ReplayableOn(_, _ string) bool { return false }
+
+func (p *modelSelectiveTextOnlyProvider) RequiresTextOnlyToolHistory(_ context.Context, model string) bool {
+	return model == p.textOnlyModel
+}
+
+func (p *modelSelectiveTextOnlyProvider) Stream(ctx context.Context, req llm.Request) (llm.Stream, error) {
+	p.requests = append(p.requests, req)
+	return p.Provider.Stream(ctx, req)
+}
+
+// TestStreamResponseWaterfallModelOverrideUsesWireCache verifies that when an
+// LLMRequest bus waterfall overrides request.Model to a text-only model,
+// streamResponse evaluates RequiresTextOnlyToolHistory against request.Model
+// and isolates the wire request in wireTokenCache without invalidating
+// tokenCache.
+func TestStreamResponseWaterfallModelOverrideUsesWireCache(t *testing.T) {
+	const (
+		providerName  = "local"
+		nativeModel   = "native-model"
+		textOnlyModel = "text-only-model"
+	)
+
+	b := bus.New()
+	log := session.NewLog()
+	reg := tools.NewRegistry(b)
+	if err := reg.Register(tools.Tool{
+		Schema:  llm.ToolSchema{Name: "inspect", Description: "inspect", InputSchema: []byte(`{"type":"object"}`)},
+		Handler: func(context.Context, tools.Call) tools.Result { return tools.Result{Text: "ok"} },
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Waterfall overrides request.Model to textOnlyModel and lowers messages.
+	if _, err := bus.OnWaterfall(b, func(ev LLMRequest, next bus.Next[LLMRequest]) LLMRequest {
+		ev.Request.Model = textOnlyModel
+		lowered := make([]llm.Message, len(ev.Request.Messages))
+		for i, m := range ev.Request.Messages {
+			lowered[i] = llm.LowerMessageToolBlocks(m)
+		}
+		ev.Request.Messages = lowered
+		return next(ev)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	prov := &modelSelectiveTextOnlyProvider{
+		Provider: replay.New(replay.Fixture{
+			Provider: providerName,
+			Capabilities: []llm.Capability{
+				{Provider: providerName, Model: nativeModel, ContextWindow: 64000, MaxOutputTokens: 1024, SupportsTools: true, SupportsStreaming: true},
+				{Provider: providerName, Model: textOnlyModel, ContextWindow: 64000, MaxOutputTokens: 1024, SupportsTools: true, SupportsStreaming: true},
+			},
+			Turns: []replay.Turn{
+				reasoningToolTurn(providerName, nativeModel, "c1", "inspect", "thought 1"),
+				reasoningTextTurn(providerName, nativeModel, "thought 2", "done"),
+			},
+		}),
+		textOnlyModel: textOnlyModel,
+	}
+
+	var msgCounts int
+	prevMsgHook := onCountMessageBlocks
+	onCountMessageBlocks = func(llm.Message) { msgCounts++ }
+	t.Cleanup(func() { onCountMessageBlocks = prevMsgHook })
+
+	loop, err := NewLoop(Config{
+		Provider:     prov,
+		Model:        nativeModel,
+		SystemPrompt: "helper",
+		MaxSteps:     4,
+		MaxTokens:    1024,
+	}, b, log, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := loop.Run(context.Background(), userMsg("hello"))
+	if err != nil {
+		t.Fatalf("loop.Run: %v", err)
+	}
+	if out.Steps != 2 {
+		t.Fatalf("Steps = %d, want 2", out.Steps)
+	}
+	// Step 1: 1 un-lowered + 1 lowered = 2.
+	// Step 2: 2 new un-lowered (prefix hit on msg 0) + 2 new lowered (prefix hit on msg 0) = 4.
+	// Total = 6 (vs 1 + 1 + 3 + 3 = 8 if wire request thrashed tokenCache).
+	if msgCounts != 6 {
+		t.Errorf("onCountMessageBlocks calls = %d, want 6", msgCounts)
+	}
+	if len(loop.wireTokenCache.msgs) != 3 {
+		t.Errorf("wireTokenCache entries = %d, want 3", len(loop.wireTokenCache.msgs))
+	}
+}
