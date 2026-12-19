@@ -384,7 +384,7 @@ func TestAdvFixBBoundaryMovingEarlierIsRecordedAndGrowthIsBounded(t *testing.T) 
 // its own cause. The trim's record never grows with the turns after it and the
 // compaction's is bounded; neither reason hides the other.
 func TestAdvFixBTrimAndCompactionInOneLog(t *testing.T) {
-	store := NewStore(t.TempDir())
+	store := newTestStore(t, t.TempDir())
 	store.setLimits(6000, 0)
 	id := newID(t)
 	log := NewLog()
@@ -403,7 +403,7 @@ func TestAdvFixBTrimAndCompactionInOneLog(t *testing.T) {
 	if err != nil || report.TrimmedTurns == 0 {
 		t.Fatalf("save: %v, trimmed %d", err, report.TrimmedTurns)
 	}
-	loaded, _, err := NewStore(store.Dir()).Load(id)
+	loaded, _, err := newTestStore(t, store.Dir()).Load(id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -439,7 +439,7 @@ func oldCarriedFrame(through int) map[string]any {
 }
 
 func TestAdvFixBOldCarriedFrameLoadsSavesAndReloadsWithoutLoss(t *testing.T) {
-	store := NewStore(t.TempDir())
+	store := newTestStore(t, t.TempDir())
 	id := newID(t)
 	log := NewLog()
 	mustAppend(t, log, TurnStart, nil)
@@ -454,7 +454,7 @@ func TestAdvFixBOldCarriedFrameLoadsSavesAndReloadsWithoutLoss(t *testing.T) {
 	}
 	var last *Log
 	for round := 0; round < 3; round++ {
-		loaded, _, err := NewStore(store.Dir()).Load(id)
+		loaded, _, err := newTestStore(t, store.Dir()).Load(id)
 		if err != nil {
 			t.Fatalf("round %d: %v", round, err)
 		}
@@ -495,7 +495,7 @@ func TestAdvFixBOldCarriedFrameLoadsSavesAndReloadsWithoutLoss(t *testing.T) {
 // A trim by the new build of a file the old build wrote restates the frame
 // without the fields, and the events it kept are intact.
 func TestAdvFixBTrimOfAFileThatHoldsOldFramesDropsOnlyTheOldFields(t *testing.T) {
-	store := NewStore(t.TempDir())
+	store := newTestStore(t, t.TempDir())
 	store.setLimits(5000, 0)
 	id := newID(t)
 	log := NewLog()
@@ -515,7 +515,7 @@ func TestAdvFixBTrimOfAFileThatHoldsOldFramesDropsOnlyTheOldFields(t *testing.T)
 	if err != nil || report.TrimmedTurns == 0 {
 		t.Fatalf("save: %v, trimmed %d", err, report.TrimmedTurns)
 	}
-	loaded, _, err := NewStore(store.Dir()).Load(id)
+	loaded, _, err := newTestStore(t, store.Dir()).Load(id)
 	if err != nil {
 		t.Fatal(err)
 	}

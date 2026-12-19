@@ -702,6 +702,36 @@ func brokerMCPToolListMulti(servers []mcp.ServerTools, toolName string, includeS
 		keptServers, shownTools, nextIdx = pack(false)
 		schemasOmitted = true
 	}
+	if shownTools == 0 && start < totalTools {
+		// Even a single schema-less entry exceeded the budget; truncate its description.
+		flatIdx := 0
+		for _, s := range filtered {
+			if len(s.Tools) == 0 {
+				continue
+			}
+			if flatIdx+len(s.Tools) <= start {
+				flatIdx += len(s.Tools)
+				continue
+			}
+			toolIdx := start - flatIdx
+			item := formatMCPListedTools(s.Tools[toolIdx:toolIdx+1], false)[0]
+			item.Description = truncateUTF8Bytes(item.Description, 1024)
+			if len(keptServers) > 0 && keptServers[len(keptServers)-1].Server == s.Server {
+				keptServers[len(keptServers)-1].Tools = []mcpListedTool{item}
+			} else {
+				keptServers = append(keptServers, mcpListedServer{
+					Server: s.Server,
+					Tools:  []mcpListedTool{item},
+					Error:  s.Error,
+					Static: s.Static,
+				})
+			}
+			shownTools = 1
+			nextIdx = start + 1
+			schemasOmitted = true
+			break
+		}
+	}
 
 	payload := map[string]any{
 		"servers": keptServers,
@@ -872,12 +902,37 @@ func (r *Registry) listAllMCPTools(ctx context.Context, mgr *mcp.Manager, toolNa
 			result.Severity = denials[0].Severity
 		}
 	}
+	annotated := false
 	for _, decision := range decisions {
-		if !decision.Clean() {
-			// One result, several judgements: it carries the first that was not
-			// a plain allow, so a qualified allow still travels to the run report.
+		if decision.Clean() {
+			continue
+		}
+		if !annotated {
+			// One result, several judgements: carry the first non-clean decision
+			// in the structured fields and preserve later qualifications in Degraded.
 			result = annotate(result, decision)
-			break
+			annotated = true
+			continue
+		}
+		label := decision.Target
+		if label == "" {
+			label = "mcp_list_tools"
+		}
+		if decision.GrantID != "" {
+			if decision.GrantedBy != "" {
+				result.Degraded = append(result.Degraded, fmt.Sprintf("additional server %s allowed by grant %s (%s)", label, decision.GrantID, decision.GrantedBy))
+			} else {
+				result.Degraded = append(result.Degraded, fmt.Sprintf("additional server %s allowed by grant %s", label, decision.GrantID))
+			}
+		}
+		if decision.Demoted != "" {
+			result.Degraded = append(result.Degraded, fmt.Sprintf("additional server %s demoted by %s", label, decision.Demoted))
+		}
+		if decision.Widened != "" {
+			result.Degraded = append(result.Degraded, fmt.Sprintf("additional server %s widened by %s", label, decision.Widened))
+		}
+		for _, note := range decision.Degraded {
+			result.Degraded = append(result.Degraded, fmt.Sprintf("%s: %s", label, note))
 		}
 	}
 	return result
@@ -1595,6 +1650,23 @@ func fitJSONTextChunk(s string, maxEncodedBytes int) string {
 	for lo < hi {
 		mid := lo + (hi-lo+1)/2
 		cand := truncateUTF8Bytes(s, mid)
+		if len(cand) <= lo {
+			_, size := utf8.DecodeRuneInString(s[lo:])
+			next := lo + size
+			if next > hi {
+				hi = lo
+				break
+			}
+			nextCand := s[:next]
+			if utf8.ValidString(nextCand) {
+				if enc, err := json.Marshal(nextCand); err == nil && len(enc) <= maxEncodedBytes {
+					lo = next
+					continue
+				}
+			}
+			hi = lo
+			break
+		}
 		if enc, err := json.Marshal(cand); err == nil && len(enc) <= maxEncodedBytes {
 			lo = len(cand)
 		} else {
@@ -1659,11 +1731,16 @@ func brokerMCPResourceRead(server, uri string, contents []mcp.ResourceContent, o
 					}
 				}
 				if len(chunk) < len(rem) {
-					next := start + len(chunk)
 					item.Truncated = true
-					item.NextOffset = &next
-					notes = append(notes, fmt.Sprintf("resource %q text was truncated at %d bytes; pass offset=%d to continue",
-						uri, len(chunk), next))
+					if len(chunk) == 0 {
+						notes = append(notes, fmt.Sprintf("resource %q text could not fit any bytes at offset %d within the current budget; retry with a larger limit or read remaining items separately",
+							uri, start))
+					} else {
+						next := start + len(chunk)
+						item.NextOffset = &next
+						notes = append(notes, fmt.Sprintf("resource %q text was truncated at %d bytes; pass offset=%d to continue",
+							uri, len(chunk), next))
+					}
 				}
 			}
 		}

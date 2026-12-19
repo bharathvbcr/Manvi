@@ -110,7 +110,7 @@ func TestAdversarialRestoreAcceptsEveryStepEndShape(t *testing.T) {
 		mustAppend(t, l, TurnEnd, nil)
 		want := derived(t, l)
 
-		store := NewStore(t.TempDir())
+		store := newTestStore(t, t.TempDir())
 		id := newID(t)
 		if _, err := store.Save(id, l); err != nil {
 			t.Fatalf("%s: Save: %v", name, err)

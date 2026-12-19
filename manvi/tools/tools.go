@@ -452,6 +452,7 @@ type Registry struct {
 	onActivationChange func(ActivationEvent)
 	bus                *bus.Bus
 	outputCapEnabled   bool
+	claimVerifier      *ClaimVerifier
 	// scrub removes watched credentials from every result text. Nil means no
 	// scrubbing, which is what a registry built without a composition root
 	// gets — tests, mostly.
@@ -1621,6 +1622,7 @@ func (r *Registry) Subset(keep func(Tool) bool) *Registry {
 		onActivationChange: r.onActivationChange,
 		bus:                r.bus,
 		outputCapEnabled:   r.outputCapEnabled,
+		claimVerifier:      r.claimVerifier,
 		scrub:              r.scrub,
 	}
 	for name, t := range r.tools {
@@ -1673,6 +1675,7 @@ func (r *Registry) CloneEmpty() *Registry {
 		groupLastUsed:    make(map[string]int),
 		bus:              r.bus,
 		outputCapEnabled: r.outputCapEnabled,
+		claimVerifier:    r.claimVerifier,
 		scrub:            r.scrub,
 	}
 }

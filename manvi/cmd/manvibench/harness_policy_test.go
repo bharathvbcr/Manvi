@@ -62,7 +62,7 @@ func TestRefuseUncontainedHarnesses(t *testing.T) {
 	}
 }
 
-func TestOpencodeIsUnavailableUntilItsFlagsAreDocumented(t *testing.T) {
+func TestOpencodeFailsClosedWhenBinaryLacksVersionOrFlags(t *testing.T) {
 	drv, err := ResolveDriver("opencode", DriverFactoryConfig{Binaries: map[string]string{"opencode": "/bin/sh"}})
 	if err != nil {
 		t.Fatal(err)
@@ -71,11 +71,11 @@ func TestOpencodeIsUnavailableUntilItsFlagsAreDocumented(t *testing.T) {
 	if probe.Available {
 		t.Fatalf("opencode probe = %+v, want unavailable", probe)
 	}
-	if !strings.Contains(probe.Reason, "not documented") {
-		t.Fatalf("opencode reason = %q, want the undocumented-flags reason", probe.Reason)
+	if strings.TrimSpace(probe.Reason) == "" {
+		t.Fatalf("opencode reason is empty, want a diagnostic probe failure reason")
 	}
 	if _, err := drv.RunEpisode(context.Background(), EpisodeRequest{}); err == nil {
-		t.Fatal("opencode RunEpisode ran despite unverified flags")
+		t.Fatal("opencode RunEpisode ran despite failing capability probe")
 	}
 }
 
