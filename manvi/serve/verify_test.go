@@ -1058,3 +1058,58 @@ func TestEncodeVerifyRecordDemotesPassedWhenShortened(t *testing.T) {
 		}
 	})
 }
+
+func TestEncodeVerifyRecordDemotesTruncatedPass(t *testing.T) {
+	paths := make([]string, 0, 2000)
+	for i := range 2000 {
+		paths = append(paths, fmt.Sprintf("pkg/subpkg/very_long_directory_name_%04d/file_%04d.go", i, i))
+	}
+	base := VerifyRecord{
+		RequestID: "req-oc01",
+		ItemID:    "item-oc01",
+		RunID:     "verify-item-oc01-req-oc01",
+		State:     verifySettled,
+		Outcome:   VerifyPassed,
+		Changes: VerifyChanges{
+			Total: len(paths),
+			Paths: paths,
+		},
+		Degraded: []string{},
+		Criteria: []VerifyCriterion{},
+	}
+
+	raw, err := encodeVerifyRecord(base, &verifyOwner{PID: 1})
+	if err != nil {
+		t.Fatalf("encodeVerifyRecord(VerifyPassed) error: %v", err)
+	}
+	if len(raw) > maxVerifyRecordBytes {
+		t.Fatalf("encoded length = %d, want <= %d", len(raw), maxVerifyRecordBytes)
+	}
+	decoded, _, err := decodeStoredVerify(raw)
+	if err != nil {
+		t.Fatalf("decodeStoredVerify error: %v", err)
+	}
+	if decoded.Outcome != VerifyDegraded {
+		t.Fatalf("truncated passing record outcome = %q, want %q", decoded.Outcome, VerifyDegraded)
+	}
+	if len(decoded.Degraded) == 0 {
+		t.Fatalf("truncated passing record degraded = %v, want non-empty", decoded.Degraded)
+	}
+
+	failed := base
+	failed.Outcome = VerifyFailed
+	rawFailed, err := encodeVerifyRecord(failed, &verifyOwner{PID: 1})
+	if err != nil {
+		t.Fatalf("encodeVerifyRecord(VerifyFailed) error: %v", err)
+	}
+	decodedFailed, _, err := decodeStoredVerify(rawFailed)
+	if err != nil {
+		t.Fatalf("decodeStoredVerify(VerifyFailed) error: %v", err)
+	}
+	if decodedFailed.Outcome != VerifyFailed {
+		t.Fatalf("truncated failing record outcome = %q, want %q", decodedFailed.Outcome, VerifyFailed)
+	}
+	if len(decodedFailed.Degraded) == 0 {
+		t.Fatalf("truncated failing record degraded = %v, want non-empty", decodedFailed.Degraded)
+	}
+}

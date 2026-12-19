@@ -132,11 +132,11 @@ func TestAnnotateAllMergesMultipleQualificationsWithoutOverwriting(t *testing.T)
 	if res.Grants[0].GrantID != "g-1" || res.Grants[1].GrantID != "g-2" {
 		t.Fatalf("Grants = %+v, want g-1 and g-2", res.Grants)
 	}
-	if !strings.Contains(res.GrantID, "g-1") || !strings.Contains(res.GrantID, "g-2") {
-		t.Fatalf("GrantID = %q, want both g-1 and g-2", res.GrantID)
+	if res.GrantID != "g-1" {
+		t.Fatalf("GrantID = %q, want primary grant %q", res.GrantID, "g-1")
 	}
-	if !strings.Contains(res.GrantedBy, "human") || !strings.Contains(res.GrantedBy, "agent") {
-		t.Fatalf("GrantedBy = %q, want both human and agent", res.GrantedBy)
+	if res.GrantedBy != "human" {
+		t.Fatalf("GrantedBy = %q, want primary grantor %q", res.GrantedBy, "human")
 	}
 	if !strings.Contains(res.Demoted, "--posture=dev") || !strings.Contains(res.Demoted, "--posture=yolo") {
 		t.Fatalf("Demoted = %q, want both demotions", res.Demoted)
@@ -144,8 +144,11 @@ func TestAnnotateAllMergesMultipleQualificationsWithoutOverwriting(t *testing.T)
 	if !strings.Contains(res.Widened, "scope-a") || !strings.Contains(res.Widened, "scope-b") {
 		t.Fatalf("Widened = %q, want both widenings", res.Widened)
 	}
-	if len(res.Degraded) != 2 || !slices.Contains(res.Degraded, "check.a.skipped") || !slices.Contains(res.Degraded, "check.b.skipped") {
-		t.Fatalf("Degraded = %v, want deduplicated [check.a.skipped check.b.skipped]", res.Degraded)
+	if !slices.Contains(res.Degraded, "check.a.skipped") || !slices.Contains(res.Degraded, "check.b.skipped") {
+		t.Fatalf("Degraded = %v, want both check.a.skipped and check.b.skipped", res.Degraded)
+	}
+	if !strings.Contains(strings.Join(res.Degraded, "\n"), "g-2") {
+		t.Fatalf("Degraded = %v, want secondary grant g-2 noted", res.Degraded)
 	}
 }
 
@@ -187,8 +190,11 @@ func TestListAllMCPToolsAggregatesAllServerGrantsAndQualifications(t *testing.T)
 	if res.Grants[0].GrantID == "" || res.Grants[1].GrantID == "" || res.Grants[0].GrantID == res.Grants[1].GrantID {
 		t.Fatalf("expected two distinct grant IDs, got %+v", res.Grants)
 	}
-	if !strings.Contains(res.GrantID, res.Grants[0].GrantID) || !strings.Contains(res.GrantID, res.Grants[1].GrantID) {
-		t.Fatalf("res.GrantID = %q, want both %q and %q", res.GrantID, res.Grants[0].GrantID, res.Grants[1].GrantID)
+	if res.GrantID != res.Grants[0].GrantID {
+		t.Fatalf("res.GrantID = %q, want primary grant %q", res.GrantID, res.Grants[0].GrantID)
+	}
+	if !strings.Contains(strings.Join(res.Degraded, "\n"), res.Grants[1].GrantID) {
+		t.Fatalf("res.Degraded = %v, want secondary grant %q noted", res.Degraded, res.Grants[1].GrantID)
 	}
 
 	// Verify Loop.recordPolicy records both GrantApplied events and PolicyQualified.

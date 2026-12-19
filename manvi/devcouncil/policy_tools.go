@@ -383,8 +383,24 @@ func annotateAll(result tools.Result, decisions ...policy.Decision) tools.Result
 		result.Rule = mergeQualificationField(result.Rule, string(d.Rule))
 		result.Severity = mergeQualificationField(result.Severity, string(d.Severity))
 		if d.GrantID != "" {
-			result.GrantID = mergeQualificationField(result.GrantID, d.GrantID)
-			result.GrantedBy = mergeQualificationField(result.GrantedBy, d.GrantedBy)
+			if result.GrantID == "" {
+				result.GrantID = d.GrantID
+				result.GrantedBy = d.GrantedBy
+			} else if result.GrantID != d.GrantID {
+				label := d.Target
+				if label == "" {
+					label = "target"
+				}
+				var note string
+				if d.GrantedBy != "" {
+					note = fmt.Sprintf("additional server %s allowed by grant %s (%s)", label, d.GrantID, d.GrantedBy)
+				} else {
+					note = fmt.Sprintf("additional server %s allowed by grant %s", label, d.GrantID)
+				}
+				if !slices.Contains(result.Degraded, note) {
+					result.Degraded = append(result.Degraded, note)
+				}
+			}
 			if !hasGrantID(result.Grants, d.GrantID) {
 				result.Grants = append(result.Grants, tools.Grant{
 					GrantID:   d.GrantID,
@@ -498,7 +514,11 @@ func (r *Registry) requestOverride(ctx context.Context, call tools.Call) tools.R
 			return unavailable("policy decision", writeErr)
 		}
 		if !writeDecision.Blocked() {
-			if delDec, delErr := r.deps.Gate.EvaluateWrite(target, task, dc.OpDelete); delErr == nil && delDec.Blocked() {
+			delDec, delErr := r.deps.Gate.EvaluateWrite(target, task, dc.OpDelete)
+			if delErr != nil {
+				return unavailable("policy decision", delErr)
+			}
+			if delDec.Blocked() {
 				writeDecision = delDec
 				op = dc.OpDelete
 			}
