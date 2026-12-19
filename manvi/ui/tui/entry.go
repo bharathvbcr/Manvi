@@ -557,6 +557,19 @@ func (e *Entry) build(th Theme, width int) []render.Line {
 			add(title.Truncate(body))
 		}
 
+		if ev.WorkspaceRoot != "" || ev.GitBranch != "" {
+			var parts []string
+			if ws := compactStatusText(ev.WorkspaceRoot); ws != "" {
+				parts = append(parts, "workspace "+ws)
+			}
+			if br := compactStatusText(ev.GitBranch); br != "" {
+				parts = append(parts, "branch "+br)
+			}
+			if len(parts) > 0 {
+				addWrapped(strings.Join(parts, "  "+g.Dot+"  "), th.Subtle())
+			}
+		}
+
 		if effect := flags.DescribePosture(ev.Posture); effect.Relaxed {
 			// Restated every session rather than once. The posture changes what
 			// a clean run means, and an operator who has not seen it will read

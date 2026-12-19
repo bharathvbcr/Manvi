@@ -18,7 +18,7 @@ func TestSQLiteStoreIsPrivateToItsOwner(t *testing.T) {
 	defer syscall.Umask(old)
 
 	dir := filepath.Join(t.TempDir(), "sessions")
-	store := NewStore(dir)
+	store := newTestStore(t, dir)
 	t.Cleanup(func() {
 		if err := store.Close(); err != nil {
 			t.Error(err)

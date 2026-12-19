@@ -39,9 +39,23 @@ MANVI was created as a new lightweight coding harness designed for local models,
 - **Reproducible External Benchmarking**: Integrates with **Terminal-Bench** (`terminal-bench==0.2.18`) via `bench/external/manvi_tb_agent.py` and the stdlib-only importer `bench/import_external.py`, enabling paired bootstrap comparisons against external harnesses (Claude Code, Aider, OpenHands, SWE-agent) via `bench/compare.py --reference-config manvi` with automatic split and endpoint drift checks (see [`docs/COMPARISON.md`](docs/COMPARISON.md#8-reproducible-external-benchmark-suite-integration-terminal-bench)).
 
 <!-- BEGIN GENERATED: readme-benchmark-status -->
-> **Benchmark status: unverified (no committed head-to-head MANVI runs yet).**
->
-> No committed head-to-head MANVI benchmark manifests currently exist under `bench/published/`. Startup latency, loopback endpoint discovery latency, local-model warm-vs-cold prefill latency, tool-dispatch latency, and head-to-head comparisons against other coding-agent harnesses (such as SWE-agent, OpenHands, Aider, Claude Code, Pi, Oh My Pi, or Kon) are **unmeasured / unverified** in this repository. Note that [`bench/`](bench/README.md) is a stdlib-only Python Meta-Harness ablation rig ("deliberately *not* MANVI") rather than a head-to-head benchmark of MANVI. To publish measured figures here, commit a validated v1 manifest matching [`bench/summary.schema.json`](bench/summary.schema.json) under `bench/published/<run_id>/summary.json` and run `npm run gen:benchmark-docs`.
+**Committed MANVI benchmark runs (separate sessions — do not compare cells across sessions or different corpus sets):**
+
+#### Session `20261219-local-qwen25-05b-manvi-vs-manvi-cli` (2026-12-19, median-of-2 interleaved)
+
+- **Title:** Local interleaved head-to-head (qwen2.5-0.5b-instruct, llama.cpp b13468): manvi vs manvi-cli
+- **Provider:** `local`
+- **Corpora:** binsearch, classfix
+- **Raw data:** [report.md](bench/published/20261219-local-qwen25-05b-manvi-vs-manvi-cli/report.md) · [summary.json](bench/published/20261219-local-qwen25-05b-manvi-vs-manvi-cli/summary.json)
+
+| Corpus | Stage | MANVI (in-process) (`in-process`) | MANVI CLI (`manvi`) |
+|---|---|---:|---:|
+| binsearch | episode_wall | 24.55 s (min 24.00, max 25.10) | 36.70 s (min 36.70, max 36.70) |
+| classfix | episode_wall | 22.40 s (min 20.90, max 23.90) | 37.75 s (min 36.30, max 39.20) |
+
+- Model: qwen2.5-0.5b-instruct (provider=local, schedule=rotate, repeat=2)
+- Pass rates: manvi=0/4 (0.0%), manvi-cli=0/4 (0.0%)
+- Local runtime: llama.cpp b13468
 <!-- END GENERATED: readme-benchmark-status -->
 
 ---
