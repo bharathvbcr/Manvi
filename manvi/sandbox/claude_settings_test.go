@@ -1,0 +1,115 @@
+package sandbox
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+)
+
+func TestBuildClaudeSandboxSettings_PreservesRepoKeychainsSecrets(t *testing.T) {
+	base := t.TempDir()
+	realBase, err := filepath.EvalSymlinks(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	homeDir := filepath.Join(realBase, "home")
+	keychainDir := filepath.Join(homeDir, "Library", "Keychains")
+	repoDir := filepath.Join(realBase, "Keychains-app")
+	repoKeychainsDir := filepath.Join(repoDir, "Keychains")
+
+	for _, d := range []string{
+		keychainDir,
+		filepath.Join(repoDir, ".git", "hooks"),
+		repoKeychainsDir,
+	} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, ".git", "config"), []byte("[core]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(keychainDir, "login.keychain-db"), []byte("KEYCHAIN_OK"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	repoKeychainsEnv := filepath.Join(repoKeychainsDir, ".env")
+	if err := os.WriteFile(repoKeychainsEnv, []byte("SECRET_KEYCHAINS_SUBDIR=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	repoRootEnv := filepath.Join(repoDir, ".env")
+	if err := os.WriteFile(repoRootEnv, []byte("SECRET_KEYCHAINS_APP=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	raw, err := BuildClaudeSandboxSettings(context.Background(), ClaudeSandboxConfig{
+		WorktreeRoot:        repoDir,
+		HomeDir:             homeDir,
+		AutoDiscoverSecrets: true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("BuildClaudeSandboxSettings: %v", err)
+	}
+
+	var parsed ClaudeSettings
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		t.Fatalf("unmarshal ClaudeSettings: %v", err)
+	}
+
+	// Both Keychains/.env and .../Keychains-app/.env must remain denied.
+	for _, wantDenied := range []string{repoKeychainsEnv, repoRootEnv} {
+		if !slices.Contains(parsed.Sandbox.Filesystem.DenyRead, wantDenied) {
+			t.Errorf("denyRead dropped repo secret %q: denyRead=%v", wantDenied, parsed.Sandbox.Filesystem.DenyRead)
+		}
+		wantReadRule := "Read(" + claudePermissionPathPattern(wantDenied) + ")"
+		if !slices.Contains(parsed.Permissions.Deny, wantReadRule) {
+			t.Errorf("permissions.deny missing %q: deny=%v", wantReadRule, parsed.Permissions.Deny)
+		}
+	}
+
+	// macOS <HomeDir>/Library/Keychains must never be placed in denyRead.
+	if slices.Contains(parsed.Sandbox.Filesystem.DenyRead, keychainDir) {
+		t.Errorf("denyRead must exclude macOS Keychain dir %q: denyRead=%v", keychainDir, parsed.Sandbox.Filesystem.DenyRead)
+	}
+
+	// Verify typed assembly explicitly strips <HomeDir>/Library/Keychains (and
+	// its subpaths) from HomePaths without touching RepoSecretFiles/Dirs or
+	// unrelated paths whose parent contains "Keychains".
+	assembled := assembleClaudeDenyRead(claudeDenyReadInputs{
+		HomeDir: homeDir,
+		HomePaths: []string{
+			filepath.Join(homeDir, ".ssh"),
+			keychainDir,
+			filepath.Join(keychainDir, "login.keychain-db"),
+		},
+		RepoSecretFiles: []string{
+			repoKeychainsEnv,
+			"/Users/dev/Keychains-app/.env",
+		},
+		RepoSecretDirs: []string{
+			filepath.Join(repoKeychainsDir, "secrets"),
+		},
+	})
+	for _, want := range []string{
+		filepath.Join(homeDir, ".ssh"),
+		repoKeychainsEnv,
+		"/Users/dev/Keychains-app/.env",
+		filepath.Join(repoKeychainsDir, "secrets"),
+	} {
+		if !slices.Contains(assembled, want) {
+			t.Errorf("assembleClaudeDenyRead missing %q: got=%v", want, assembled)
+		}
+	}
+	for _, unwanted := range []string{
+		keychainDir,
+		filepath.Join(keychainDir, "login.keychain-db"),
+	} {
+		if slices.Contains(assembled, unwanted) {
+			t.Errorf("assembleClaudeDenyRead must exclude %q: got=%v", unwanted, assembled)
+		}
+	}
+}

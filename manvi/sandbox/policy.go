@@ -607,7 +607,7 @@ func PrepareWorkspaceSpec(ctx context.Context, spec WorkspaceSpec, m policy.Matc
 	}
 
 	if spec.AutoDiscoverSecrets && len(spec.RepoSecretFiles) == 0 && len(spec.RepoSecretDirs) == 0 {
-		files, dirs, sErr := FindSecretPathsWithOptions(ctx, spec.WorktreeRoot, m, spec.SecretWalk)
+		files, dirs, sErr := discoverWorkspaceSecrets(ctx, spec.WorktreeRoot, spec.GitRepoRoot, m, spec.SecretWalk)
 		if sErr != nil {
 			return WorkspaceSpec{}, sErr
 		}
@@ -1735,45 +1735,27 @@ func FindSecretPathsWithOptions(ctx context.Context, root string, m policy.Match
 				if !mayFile && !mayDir {
 					continue
 				}
-				fileHit := false
-				if mayFile {
-					var mErr error
-					fileHit, mErr = m.MatchAnyFold(patterns, childRel)
-					if mErr != nil {
-						fail(mErr)
-						return
-					}
-				}
-				dirHit := false
-				if !fileHit && mayDir {
-					var mErr error
-					dirHit, mErr = m.MatchAnyFold(patterns, childRel+"/"+subtreeProbe)
-					if mErr != nil {
-						fail(mErr)
-						return
-					}
-				}
-				if !fileHit && !dirHit {
-					continue
-				}
 				childPath := filepath.Join(task.path, name)
-				target, lErr := filepath.EvalSymlinks(childPath)
-				if lErr != nil {
-					localFiles = append(localFiles, childPath)
-					continue // dangling link is denied by name
-				}
-				info, sErr := os.Stat(target)
-				if sErr != nil {
-					fail(sErr)
+				linkMatch, matched, _, mErr := classifySecretSymlink(m, patterns, childRel, childPath)
+				if mErr != nil {
+					fail(mErr)
 					return
 				}
-				if !fileHit && !info.IsDir() {
+				if !matched {
 					continue
 				}
-				if info.IsDir() {
-					localDirs = append(localDirs, target)
+				resolved, isDir, ok, rErr := resolveSecretSymlink(linkMatch)
+				if rErr != nil {
+					fail(rErr)
+					return
+				}
+				if !ok {
+					continue
+				}
+				if isDir {
+					localDirs = append(localDirs, resolved)
 				} else {
-					localFiles = append(localFiles, target)
+					localFiles = append(localFiles, resolved)
 				}
 			case d.IsDir():
 				childRel := name
@@ -2120,6 +2102,83 @@ func gitRepoRootOf(spec WorkspaceSpec) string {
 		return spec.GitRepoRoot
 	}
 	return spec.WorktreeRoot
+}
+
+// secretSymlinkMatch records a symlink entry that matched secret path patterns
+// directly as a file/path match (fileHit == true) or as a secret directory
+// subtree via subtreeProbe (fileHit == false).
+type secretSymlinkMatch struct {
+	path    string
+	fileHit bool
+}
+
+// matchSecretSymlink tests whether childRel matches patterns directly (fileHit)
+// or as a secret directory subtree via childRel + "/" + subtreeProbe (dirHit).
+func matchSecretSymlink(m policy.Matcher, patterns []string, childRel string) (fileHit, dirHit bool, err error) {
+	if m == nil {
+		m = policy.GoMatcher
+	}
+	fileHit, err = m.MatchAnyFold(patterns, childRel)
+	if err != nil || fileHit {
+		return fileHit, false, err
+	}
+	dirHit, err = m.MatchAnyFold(patterns, childRel+"/"+subtreeProbe)
+	if err != nil {
+		return false, false, err
+	}
+	return false, dirHit, nil
+}
+
+// classifySecretSymlink classifies a symlink entry at childRel/childPath using
+// matchSecretSymlink. It returns matched=true when either fileHit or dirHit
+// matched, along with the number of matcher invocations performed.
+func classifySecretSymlink(m policy.Matcher, patterns []string, childRel, childPath string) (match secretSymlinkMatch, matched bool, calls uint64, err error) {
+	fileHit, dirHit, err := matchSecretSymlink(m, patterns, childRel)
+	if err != nil {
+		return secretSymlinkMatch{}, false, 1, err
+	}
+	if fileHit {
+		return secretSymlinkMatch{path: childPath, fileHit: true}, true, 1, nil
+	}
+	if dirHit {
+		return secretSymlinkMatch{path: childPath, fileHit: false}, true, 2, nil
+	}
+	return secretSymlinkMatch{}, false, 2, nil
+}
+
+// resolveSecretSymlink resolves a matched secret symlink into a denied file or
+// directory path. Dangling symlinks are denied by their link path as files.
+// A symlink that only matched via subtreeProbe (fileHit == false) is skipped
+// when its target is not a directory.
+func resolveSecretSymlink(link secretSymlinkMatch) (resolved string, isDir, ok bool, err error) {
+	target, lErr := filepath.EvalSymlinks(link.path)
+	if lErr != nil {
+		return link.path, false, true, nil // dangling link is denied by name
+	}
+	info, sErr := os.Stat(target)
+	if sErr != nil {
+		return "", false, false, sErr
+	}
+	if !link.fileHit && !info.IsDir() {
+		return "", false, false, nil
+	}
+	return target, info.IsDir(), true, nil
+}
+
+// discoverWorkspaceSecrets resolves the effective secret scan root (preferring
+// gitRepoRoot over worktreeRoot when present) and discovers secret files and
+// directories beneath it.
+func discoverWorkspaceSecrets(
+	ctx context.Context,
+	worktreeRoot, gitRepoRoot string,
+	m policy.Matcher,
+	opts SecretWalkOptions,
+) (files, dirs []string, err error) {
+	scanRoot := strings.TrimSpace(gitRepoRoot)
+	if scanRoot == "" {
+		scanRoot = worktreeRoot
+	}
+	return FindSecretPathsWithOptions(ctx, scanRoot, m, opts)
 }
 
 func protectedGitPaths(spec WorkspaceSpec) (dirs, files []string) {
