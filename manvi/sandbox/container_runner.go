@@ -439,9 +439,44 @@ func ValidateContainerArgs(args []string) error {
 	return nil
 }
 
+type parsedContainerMount struct {
+	raw      string
+	cleanSrc string
+	cleanDst string
+	readonly bool
+}
+
+type containerWritableMount struct {
+	hostRoot      string
+	containerRoot string
+}
+
+// mapHostPathToContainer maps a host path within hostRoot onto its
+// corresponding POSIX container path under containerRoot.
+func mapHostPathToContainer(hostPath, hostRoot, containerRoot string) (string, bool) {
+	if hostPath == "" || hostRoot == "" || containerRoot == "" {
+		return "", false
+	}
+	rel, err := filepath.Rel(filepath.Clean(hostRoot), filepath.Clean(hostPath))
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		rel, err = filepath.Rel(resolveExistingPrefix(hostRoot), resolveExistingPrefix(hostPath))
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return "", false
+		}
+	}
+	cleanContainerRoot := path.Clean(strings.TrimSpace(containerRoot))
+	if rel == "." {
+		return cleanContainerRoot, true
+	}
+	return path.Join(cleanContainerRoot, filepath.ToSlash(rel)), true
+}
+
 // ValidateContainerMounts refuses any writable bind mount targeting or
-// overlapping gitCommonDir so container workloads cannot tamper with host git
-// hooks or repository configuration.
+// overlapping gitCommonDir (in either containment direction) so container
+// workloads cannot tamper with host git hooks or repository configuration.
+// A writable mount enclosing gitCommonDir is allowed only when a matching
+// read-only overlay mount explicitly covers gitCommonDir at the same container
+// destination inside the same mount list.
 func ValidateContainerMounts(mounts []string, gitCommonDir string) error {
 	if strings.TrimSpace(gitCommonDir) == "" {
 		return nil
@@ -450,20 +485,61 @@ func ValidateContainerMounts(mounts []string, gitCommonDir string) error {
 	if realCommon, err := filepath.EvalSymlinks(cleanCommon); err == nil {
 		cleanCommon = realCommon
 	}
+
+	parsed := make([]parsedContainerMount, 0, len(mounts))
 	for _, mount := range mounts {
-		src, _, readonly := parseBindMountSpec(mount)
-		if src == "" || readonly {
+		src, dst, readonly := parseBindMountSpec(mount)
+		if src == "" {
 			continue
 		}
 		cleanSrc := filepath.Clean(src)
 		if realSrc, err := filepath.EvalSymlinks(cleanSrc); err == nil {
 			cleanSrc = realSrc
 		}
-		if cleanSrc == cleanCommon || isPathWithin(cleanSrc, cleanCommon) {
-			return fmt.Errorf("sandbox: security violation: refusing writable container mount %q touching git common dir %q", mount, cleanCommon)
+		cleanDst := ""
+		if strings.TrimSpace(dst) != "" {
+			cleanDst = path.Clean(strings.TrimSpace(dst))
+		}
+		parsed = append(parsed, parsedContainerMount{
+			raw:      mount,
+			cleanSrc: cleanSrc,
+			cleanDst: cleanDst,
+			readonly: readonly,
+		})
+	}
+
+	for _, m := range parsed {
+		if m.readonly {
+			continue
+		}
+		if m.cleanSrc == cleanCommon || isPathWithin(m.cleanSrc, cleanCommon) {
+			return fmt.Errorf("sandbox: security violation: refusing writable container mount %q touching git common dir %q", m.raw, cleanCommon)
+		}
+		if isPathWithin(cleanCommon, m.cleanSrc) {
+			expectedDst, ok := mapHostPathToContainer(cleanCommon, m.cleanSrc, m.cleanDst)
+			if !ok || !hasReadOnlyOverlayCovering(parsed, cleanCommon, expectedDst) {
+				return fmt.Errorf("sandbox: security violation: refusing writable container mount %q enclosing git common dir %q without read-only overlay", m.raw, cleanCommon)
+			}
 		}
 	}
 	return nil
+}
+
+func hasReadOnlyOverlayCovering(mounts []parsedContainerMount, targetHostPath, targetContainerDst string) bool {
+	wantDst := path.Clean(targetContainerDst)
+	for _, m := range mounts {
+		if !m.readonly || m.cleanDst == "" {
+			continue
+		}
+		if !isPathWithin(targetHostPath, m.cleanSrc) {
+			continue
+		}
+		mappedDst, ok := mapHostPathToContainer(targetHostPath, m.cleanSrc, m.cleanDst)
+		if ok && path.Clean(mappedDst) == wantDst {
+			return true
+		}
+	}
+	return false
 }
 
 func parseBindMountSpec(mount string) (src, dst string, readonly bool) {
@@ -536,6 +612,8 @@ type ContainerSpec struct {
 	WritableRoots          []string
 	GitCommonDir           string
 	GitDir                 string
+	GitRepoRoot            string
+	GitPointerFile         bool
 	HooksPath              string
 	Runtime                ContainerRuntimeKind
 	Image                  string
@@ -616,30 +694,140 @@ func buildContainerRunArgsForOS(kind ContainerRuntimeKind, spec ContainerSpec, e
 	workspaceMount := fmt.Sprintf("%s:%s:%s", spec.WorktreeRoot, workspaceFolder, wsMode)
 	mounts := []string{workspaceMount}
 
+	var writableMounts []containerWritableMount
+	var writableRoots []string
 	if !spec.ReadOnly {
+		writableMounts = append(writableMounts, containerWritableMount{
+			hostRoot:      spec.WorktreeRoot,
+			containerRoot: workspaceFolder,
+		})
+		writableRoots = append(writableRoots, spec.WorktreeRoot)
 		for _, extra := range dedupeSorted(spec.WritableRoots) {
 			if extra == "" || extra == spec.WorktreeRoot {
 				continue
 			}
 			mounts = append(mounts, fmt.Sprintf("%s:%s:rw", extra, extra))
+			writableMounts = append(writableMounts, containerWritableMount{
+				hostRoot:      extra,
+				containerRoot: extra,
+			})
+			writableRoots = append(writableRoots, extra)
 		}
 	}
 
-	// Overlay git admin paths read-only inside the container workspace.
+	// Overlay git metadata directories, hooks, modules, core.hooksPath, config
+	// files, and .git pointer files read-only inside writable container mounts.
+	// Never leave nonexistent or symlinked git admin paths writable under
+	// WorktreeRoot or WritableRoots, and never mutate the host filesystem.
 	if !spec.ReadOnly {
-		for _, rel := range []string{".git/hooks", ".git/config", ".git/commondir", ".git/modules"} {
-			hostPath := filepath.Join(spec.WorktreeRoot, filepath.FromSlash(rel))
-			if _, err := os.Lstat(hostPath); err == nil {
-				containerPath := workspaceFolder + "/" + rel
-				mounts = append(mounts, fmt.Sprintf("%s:%s:ro", hostPath, containerPath))
+		wsSpec := WorkspaceSpec{
+			WorktreeRoot:   spec.WorktreeRoot,
+			GitRepoRoot:    spec.GitRepoRoot,
+			GitDir:         spec.GitDir,
+			GitCommonDir:   spec.GitCommonDir,
+			GitPointerFile: spec.GitPointerFile,
+			HooksPath:      spec.HooksPath,
+		}
+		gitProtectedDirs, gitProtectedFiles := protectedGitPaths(wsSpec)
+		repoDotGit := ""
+		if repoRoot := gitRepoRootOf(wsSpec); repoRoot != "" {
+			repoDotGit = filepath.Join(repoRoot, ".git")
+		}
+		hasGitRepo := spec.GitDir != "" || spec.GitCommonDir != "" || spec.GitPointerFile
+		if !hasGitRepo && repoDotGit != "" {
+			if _, err := os.Lstat(repoDotGit); err == nil {
+				hasGitRepo = true
 			}
 		}
-		if spec.HooksPath != "" && isPathWithin(spec.HooksPath, spec.WorktreeRoot) {
-			if rel, err := filepath.Rel(spec.WorktreeRoot, spec.HooksPath); err == nil && !strings.HasPrefix(rel, "..") {
-				if _, err := os.Lstat(spec.HooksPath); err == nil {
-					mounts = append(mounts, fmt.Sprintf("%s:%s/%s:ro", spec.HooksPath, workspaceFolder, filepath.ToSlash(rel)))
+
+		var roProtected []string
+		mountedFiles := map[string]bool{}
+		mountedSpecs := map[string]bool{}
+		addROOverlay := func(hostPath string) bool {
+			added := false
+			for _, wm := range writableMounts {
+				containerPath, ok := mapHostPathToContainer(hostPath, wm.hostRoot, wm.containerRoot)
+				if !ok {
+					continue
+				}
+				mountSpec := fmt.Sprintf("%s:%s:ro", hostPath, containerPath)
+				if !mountedSpecs[mountSpec] {
+					mounts = append(mounts, mountSpec)
+					mountedSpecs[mountSpec] = true
+				}
+				added = true
+			}
+			return added
+		}
+
+		// First, if repoDotGit is an existing non-symlink file (e.g. linked
+		// worktree pointer file), bind-mount it read-only before inspecting
+		// children under it.
+		if repoDotGit != "" && isPathWithinAny(repoDotGit, writableRoots) {
+			if info, err := os.Lstat(repoDotGit); err == nil && !info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
+				if addROOverlay(repoDotGit) {
+					roProtected = append(roProtected, repoDotGit)
+					mountedFiles[repoDotGit] = true
 				}
 			}
+		}
+
+		// Overlay existing git metadata directories that lie inside writable
+		// mounts read-only so absent children (hooks, modules, config.worktree,
+		// commondir, etc.) cannot be created without mutating the host repo.
+		for _, metaDir := range dedupeSorted([]string{repoDotGit, spec.GitDir, spec.GitCommonDir}) {
+			if !isPathWithinAny(metaDir, writableRoots) || isPathWithinAny(metaDir, roProtected) {
+				continue
+			}
+			if info, err := os.Lstat(metaDir); err == nil && info.IsDir() {
+				if addROOverlay(metaDir) {
+					roProtected = append(roProtected, metaDir)
+				}
+			}
+		}
+
+		isSyntheticNonGitPath := func(p string) bool {
+			return !hasGitRepo && repoDotGit != "" && isPathWithin(p, repoDotGit)
+		}
+
+		for _, hdir := range gitProtectedDirs {
+			if !isPathWithinAny(hdir, writableRoots) {
+				continue
+			}
+			info, err := os.Lstat(hdir)
+			if err == nil && (info.IsDir() || info.Mode()&os.ModeSymlink == 0) {
+				if addROOverlay(hdir) {
+					roProtected = append(roProtected, hdir)
+				}
+				continue
+			}
+			if isPathWithinAny(hdir, roProtected) || isSyntheticNonGitPath(hdir) {
+				continue
+			}
+			if err != nil {
+				return nil, fmt.Errorf("sandbox: cannot protect absent writable git path %q in container without mutating host workspace: %w", hdir, err)
+			}
+			return nil, fmt.Errorf("sandbox: cannot protect symlinked writable git path %q in container", hdir)
+		}
+
+		for _, cfgFile := range gitProtectedFiles {
+			if mountedFiles[cfgFile] || !isPathWithinAny(cfgFile, writableRoots) {
+				continue
+			}
+			info, err := os.Lstat(cfgFile)
+			if err == nil && ((!info.IsDir() && info.Mode()&os.ModeSymlink == 0) || info.IsDir()) {
+				if addROOverlay(cfgFile) {
+					roProtected = append(roProtected, cfgFile)
+				}
+				continue
+			}
+			if isPathWithinAny(cfgFile, roProtected) || isSyntheticNonGitPath(cfgFile) {
+				continue
+			}
+			if err != nil {
+				return nil, fmt.Errorf("sandbox: cannot protect absent writable git path %q in container without mutating host workspace: %w", cfgFile, err)
+			}
+			return nil, fmt.Errorf("sandbox: cannot protect symlinked writable git path %q in container", cfgFile)
 		}
 	}
 
@@ -772,6 +960,8 @@ func WrapContainerCommand(ctx context.Context, spec ContainerSpec, argv []string
 		if gb, err := ResolveGitBoundary(spec.WorktreeRoot, homeDir); err == nil {
 			spec.GitDir = gb.GitDir
 			spec.GitCommonDir = gb.GitCommonDir
+			spec.GitRepoRoot = gb.RepoRoot
+			spec.GitPointerFile = gb.PointerFile
 			spec.HooksPath = gb.HooksPath
 		}
 	}
