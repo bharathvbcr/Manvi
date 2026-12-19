@@ -869,6 +869,11 @@ func parseManviJSONEvents(ndjson string, out *DriverOutcome) {
 			Panicked:                 summaryEv.Panicked,
 			MalformedReasons:         cloneIntMap(summaryEv.MalformedReasons),
 		}
+		out.Manvi.Loop.Malformed = summaryEv.MalformedCalls
+		out.Manvi.Loop.MalformedExhausted = summaryEv.MalformedExhausted
+		out.Manvi.Loop.MalformedExhaustedReason = summaryEv.MalformedExhaustedReason
+		out.Manvi.Loop.ToolSurfaceNarrowed = summaryEv.ToolSurfaceNarrowed
+		out.Manvi.Loop.Panicked = summaryEv.Panicked
 		out.ToolCallTelemetryMissing = false
 		return
 	}
@@ -1097,6 +1102,7 @@ func drainManagedSession(
 		sawPromptTokens  bool
 		sawOutputTokens  bool
 		sawSteps         bool
+		sawTools         bool
 		sawCostUSD       bool
 		truncatedBySteps bool
 		finalStatus      string
@@ -1122,6 +1128,7 @@ func drainManagedSession(
 		for _, tool := range ev.Tools {
 			if tool.ID != "" {
 				seenTools[tool.ID] = tool
+				sawTools = true
 			}
 		}
 		if ev.CostUSD > 0 {
@@ -1221,6 +1228,7 @@ func drainManagedSession(
 		Steps:               steps,
 		StepsMissing:        !sawSteps,
 		ToolCalls:           len(seenTools),
+		ToolCallsMissing:    !sawTools,
 		PromptTokens:        promptTokens,
 		PromptTokensMissing: !sawPromptTokens,
 		OutputTokens:        outputTokens,
@@ -1228,6 +1236,7 @@ func drainManagedSession(
 		CostUSD:             costUSD,
 		CostUSDMissing:      !sawCostUSD,
 		ToolErrors:          toolErrors,
+		ToolErrorsMissing:   !sawTools,
 		Errors:              errSamples,
 		Model:               model,
 		RawOutput:           textBuf.String(),
@@ -1468,11 +1477,12 @@ func applyJSONMetrics(obj map[string]any, out *DriverOutcome) {
 	}
 	for _, key := range []string{"total_cost_usd", "cost_usd"} {
 		if v, ok := obj[key]; ok && v != nil {
-			c := asFloat(v)
-			if out.CostUSDMissing || c > out.CostUSD {
-				out.CostUSD = c
+			if c, ok := asFiniteFloat(v); ok && c >= 0 {
+				if out.CostUSDMissing || c > out.CostUSD {
+					out.CostUSD = c
+				}
+				out.CostUSDMissing = false
 			}
-			out.CostUSDMissing = false
 		}
 	}
 	if v, ok := obj["tool_calls"]; ok && v != nil {

@@ -345,6 +345,53 @@ func TestGenericCLIDriverParsesAiderAndJSONAndPreservesMissing(t *testing.T) {
 			t.Fatalf("expected all six missing flags to stay true, got %+v", out)
 		}
 	})
+
+	t.Run("RunEpisode initializes tool and cost missing flags and clears cost only when extracted", func(t *testing.T) {
+		tmp := t.TempDir()
+		sandbox := filepath.Join(tmp, "sandbox")
+		if err := os.MkdirAll(sandbox, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		noMetricsBin := filepath.Join(tmp, "fake-no-metrics")
+		if err := os.WriteFile(noMetricsBin, []byte("#!/bin/sh\necho 'Edited file.'\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		drv := &GenericCLIDriver{DriverName: "aider", Binary: noMetricsBin}
+		out, err := drv.RunEpisode(context.Background(), EpisodeRequest{
+			Task:       Task{Meta: TaskMeta{Name: "t"}, Instruction: "fix"},
+			SandboxDir: sandbox,
+			Model:      "m",
+			Timeout:    10 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("RunEpisode: %v", err)
+		}
+		if !out.StepsMissing || !out.ToolCallsMissing || !out.ToolErrorsMissing ||
+			!out.PromptTokensMissing || !out.OutputTokensMissing || !out.CostUSDMissing {
+			t.Fatalf("expected all missing flags true when external CLI emits no telemetry, got %+v", out)
+		}
+
+		withCostBin := filepath.Join(tmp, "fake-with-cost")
+		if err := os.WriteFile(withCostBin, []byte("#!/bin/sh\necho 'Tokens: 200 sent, 50 received. Cost: $0.00 message, $0.00 session.'\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		drvCost := &GenericCLIDriver{DriverName: "aider", Binary: withCostBin}
+		outCost, err := drvCost.RunEpisode(context.Background(), EpisodeRequest{
+			Task:       Task{Meta: TaskMeta{Name: "t"}, Instruction: "fix"},
+			SandboxDir: sandbox,
+			Model:      "m",
+			Timeout:    10 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("RunEpisode(cost): %v", err)
+		}
+		if outCost.CostUSDMissing || outCost.CostUSD != 0 {
+			t.Fatalf("CostUSD=%v (missing=%v), want 0 (missing=false)", outCost.CostUSD, outCost.CostUSDMissing)
+		}
+		if !outCost.ToolCallsMissing || !outCost.ToolErrorsMissing || !outCost.StepsMissing {
+			t.Fatalf("expected unrecorded tool/step flags to remain true, got %+v", outCost)
+		}
+	})
 }
 
 func TestEpisodeRowJSONDistinguishesMissingNullFromZero(t *testing.T) {
@@ -514,6 +561,11 @@ func TestParseManviJSONEventsContract(t *testing.T) {
 			tc.ReasoningReclassified != 2 || tc.PrefillDisproved != 1 ||
 			tc.UnknownKinds != 4 || tc.Panicked != 1 || tc.ExecutionErrors != 1 {
 			t.Errorf("unexpected ToolCalls telemetry from run.summary: %+v", tc)
+		}
+		if out.Manvi.Loop.Malformed != 2 || !out.Manvi.Loop.MalformedExhausted ||
+			out.Manvi.Loop.MalformedExhaustedReason != "total" ||
+			!out.Manvi.Loop.ToolSurfaceNarrowed || out.Manvi.Loop.Panicked != 1 {
+			t.Errorf("unexpected Loop telemetry from run.summary: %+v", out.Manvi.Loop)
 		}
 	})
 
@@ -807,6 +859,10 @@ func TestDrainManagedSessionCapturesTokensAndSteps(t *testing.T) {
 		if out.CostUSD != 0.025 || out.CostUSDMissing {
 			t.Fatalf("CostUSD=%v (missing=%v), want 0.025 (missing=false)", out.CostUSD, out.CostUSDMissing)
 		}
+		if out.ToolCalls != 1 || out.ToolCallsMissing || out.ToolErrors != 0 || out.ToolErrorsMissing {
+			t.Fatalf("ToolCalls=%d(missing=%v) ToolErrors=%d(missing=%v), want 1/0 observed",
+				out.ToolCalls, out.ToolCallsMissing, out.ToolErrors, out.ToolErrorsMissing)
+		}
 	})
 
 	t.Run("without telemetry events marks missing including cost_usd", func(t *testing.T) {
@@ -833,8 +889,9 @@ func TestDrainManagedSessionCapturesTokensAndSteps(t *testing.T) {
 		if err != nil {
 			t.Fatalf("drainManagedSession failed: %v", err)
 		}
-		if !out.PromptTokensMissing || !out.OutputTokensMissing || !out.StepsMissing || !out.CostUSDMissing {
-			t.Fatalf("expected missing flags including CostUSDMissing when stream omits telemetry, got %+v", out)
+		if !out.PromptTokensMissing || !out.OutputTokensMissing || !out.StepsMissing ||
+			!out.ToolCallsMissing || !out.ToolErrorsMissing || !out.CostUSDMissing {
+			t.Fatalf("expected all missing flags when stream omits telemetry, got %+v", out)
 		}
 		row := outcomeToEpisodeRow("t1", 0, out)
 		raw, err := json.Marshal(row)
@@ -845,7 +902,7 @@ func TestDrainManagedSessionCapturesTokensAndSteps(t *testing.T) {
 		if err := json.Unmarshal(raw, &m); err != nil {
 			t.Fatalf("unmarshal row: %v", err)
 		}
-		for _, field := range []string{"steps", "prompt_tokens", "output_tokens", "cost_usd"} {
+		for _, field := range []string{"steps", "tool_calls", "tool_errors", "prompt_tokens", "output_tokens", "cost_usd"} {
 			if val, ok := m[field]; !ok || val != nil {
 				t.Errorf("field %q = %#v (exists=%v), want JSON null in %s", field, val, ok, string(raw))
 			}
