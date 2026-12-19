@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -91,15 +92,16 @@ func (r *Registry) CaptureBaseline(ctx context.Context) Baseline {
 	return b
 }
 
-// treeAfter writes the tree to diff b.Tree against, for these paths only.
+// diffFromSeed computes the scoped diff against b.Tree directly from b.seed's
+// scratch index, for these paths only.
 //
 // Where the baseline kept its scratch index, that index is the start: it holds
-// the whole tree as it stood, so only the named paths need reading again, and
-// `add -A -- paths` brings exactly them up to date. The tree that comes out is
-// b.Tree everywhere except those paths and the working tree on them, which is
-// the whole of what a diff limited to those paths can see — so the diff is the
-// one the full route gives on every tree whose index flags did not change
-// during the turn, while the rest of the tree is not walked, hashed or compared.
+// the whole tree as it stood, so only the named paths need reading again.
+// `add -A -- paths` brings exactly them up to date in the scratch index, and
+// `diff --cached b.Tree -- paths` diffs b.Tree against that updated scratch
+// index directly — avoiding `write-tree` and producing the same diff the full
+// route gives on every tree whose index flags did not change during the turn,
+// while the rest of the tree is not walked, hashed or compared.
 //
 // It is not the full route's answer when `update-index --assume-unchanged` or
 // `--skip-worktree` is set on an examined path during the turn. The full route
@@ -116,38 +118,34 @@ func (r *Registry) CaptureBaseline(ctx context.Context) Baseline {
 // against an add that reads it literally would compare a stale file to a fresh
 // one. Anything the incremental route cannot do — no kept index, another
 // repository, no paths, git refusing the add (an ignored path named outright is
-// refused, as is one that exists nowhere) — falls back to the full route, which
-// has no state to be wrong, and never to a guess.
-func (r *Registry) treeAfter(ctx context.Context, b Baseline, paths []string) (string, error) {
-	if tree, ok := r.treeFromSeed(ctx, b.seed, paths); ok {
-		return tree, nil
-	}
-	return r.writeWorktreeTree(ctx)
-}
-
-// treeFromSeed is the incremental route of treeAfter. It reports false for
-// anything that should be done the full way.
-func (r *Registry) treeFromSeed(ctx context.Context, seed *baselineSeed, paths []string) (string, bool) {
-	if seed == nil || seed.root != r.deps.Root || len(paths) == 0 {
-		return "", false
+// refused, as is one that exists nowhere) — reports false so scopedDiff falls
+// back to the full route, which has no state to be wrong, and never to a guess.
+func (r *Registry) diffFromSeed(ctx context.Context, b Baseline, paths []string) (string, string, bool) {
+	if b.seed == nil || b.seed.root != r.deps.Root || len(paths) == 0 {
+		return "", "", false
 	}
 	dir, err := os.MkdirTemp("", "manvi-after-")
 	if err != nil {
-		return "", false
+		return "", "", false
 	}
 	defer func() { _ = os.RemoveAll(dir) }()
 	index := filepath.Join(dir, "index")
-	if err := os.WriteFile(index, seed.index, 0o600); err != nil {
-		return "", false
+	if err := os.WriteFile(index, b.seed.index, 0o600); err != nil {
+		return "", "", false
 	}
-	if err := os.Chtimes(index, seed.mtime, seed.mtime); err != nil {
-		return "", false
+	if err := os.Chtimes(index, b.seed.mtime, b.seed.mtime); err != nil {
+		return "", "", false
 	}
-	tree, err := r.addAndWriteTree(ctx, index, paths...)
+	addArgs := append([]string{"add", "-A", "--"}, paths...)
+	if _, _, err := runGitEnv(ctx, r.deps.Root, index, addArgs...); err != nil {
+		return "", "", false
+	}
+	diffArgs := append([]string{"diff", "--cached", b.Tree, "--"}, paths...)
+	out, note, err := runGitCappedEnv(ctx, r.deps.Root, index, maxGitCaptureBytes, diffArgs...)
 	if err != nil {
-		return "", false
+		return "", "", false
 	}
-	return tree, true
+	return out, note, true
 }
 
 // writeWorktreeTree writes the working tree — tracked changes and untracked
@@ -195,12 +193,13 @@ func (r *Registry) recordWorktree(ctx context.Context, seed, keep bool) (string,
 		return tree, raw, mtime, nil
 	}
 
-	if seed && seedScratchIndex(ctx, r.deps.Root, index) {
+	if seed && r.seedScratchIndex(ctx, index) {
 		if tree, err := r.addAndWriteTree(ctx, index); err == nil {
 			return written(tree)
 		}
-		// A seeded index that git then refuses is not trusted: start over from
-		// HEAD, which is the route that has no inherited state to be wrong.
+		// A seeded index that git then refuses is not trusted: drop any cached
+		// path and start over from HEAD, which has no inherited state to be wrong.
+		r.gitIndex.invalidate()
 		_ = os.Remove(index)
 	}
 
@@ -237,20 +236,12 @@ func readSeedIndex(path string) ([]byte, time.Time) {
 }
 
 // addAndWriteTree turns the scratch index into a tree object, after bringing it
-// up to date with the working tree: all of it when no paths are named, and only
-// the named paths otherwise.
-func (r *Registry) addAndWriteTree(ctx context.Context, index string, paths ...string) (string, error) {
+// up to date with the working tree.
+func (r *Registry) addAndWriteTree(ctx context.Context, index string) (string, error) {
 	// -A so an untracked file the operator left in the tree is part of the
 	// baseline. Without it the agent's first write to that path would read as
 	// the agent having created it.
-	//
-	// `--` is load-bearing when paths are named, for the reason scopedDiff gives:
-	// without it a path that matches a revision name is read as one.
-	args := []string{"add", "-A"}
-	if len(paths) > 0 {
-		args = append(append(args, "--"), paths...)
-	}
-	if _, stderr, err := runGitEnv(ctx, r.deps.Root, index, args...); err != nil {
+	if _, stderr, err := runGitEnv(ctx, r.deps.Root, index, "add", "-A"); err != nil {
 		return "", fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr))
 	}
 	out, stderr, err := runGitEnv(ctx, r.deps.Root, index, "write-tree")
@@ -264,26 +255,128 @@ func (r *Registry) addAndWriteTree(ctx context.Context, index string, paths ...s
 	return tree, nil
 }
 
+// gitIndexCache caches the resolved path from `git rev-parse --git-path index`
+// for a single repository root, validated on every reuse against `.git`
+// metadata and the resolved index file itself. Its zero value is ready to use.
+type gitIndexCache struct {
+	mu        sync.Mutex
+	root      string
+	indexPath string
+	gitInfo   os.FileInfo
+}
+
+// get returns the cached index path and its current stat info if root matches
+// and both `<root>/.git` and the resolved index file still validate.
+func (c *gitIndexCache) get(root string) (string, os.FileInfo, bool) {
+	if root == "" {
+		return "", nil, false
+	}
+	c.mu.Lock()
+	cachedRoot, cachedPath, cachedGit := c.root, c.indexPath, c.gitInfo
+	c.mu.Unlock()
+
+	if cachedRoot != root || cachedPath == "" || cachedGit == nil {
+		return "", nil, false
+	}
+	curGit, err := os.Stat(filepath.Join(root, ".git"))
+	if err != nil {
+		return "", nil, false
+	}
+	if !os.SameFile(cachedGit, curGit) || curGit.IsDir() != cachedGit.IsDir() {
+		return "", nil, false
+	}
+	// In a linked worktree `.git` is a file containing a `gitdir:` pointer;
+	// verify its size and mtime so a rewritten pointer invalidates the cache.
+	// When `.git` is a directory, its mtime changes on every index lock rename,
+	// so identity (`os.SameFile`) and type (`IsDir`) are what stay invariant.
+	if !curGit.IsDir() && (!curGit.ModTime().Equal(cachedGit.ModTime()) || curGit.Size() != cachedGit.Size()) {
+		return "", nil, false
+	}
+	idxInfo, err := os.Stat(cachedPath)
+	if err != nil || idxInfo.IsDir() {
+		return "", nil, false
+	}
+	return cachedPath, idxInfo, true
+}
+
+func (c *gitIndexCache) set(root, indexPath string, gitInfo os.FileInfo) {
+	if root == "" || indexPath == "" || gitInfo == nil {
+		return
+	}
+	c.mu.Lock()
+	c.root = root
+	c.indexPath = indexPath
+	c.gitInfo = gitInfo
+	c.mu.Unlock()
+}
+
+func (c *gitIndexCache) invalidate() {
+	c.mu.Lock()
+	c.root = ""
+	c.indexPath = ""
+	c.gitInfo = nil
+	c.mu.Unlock()
+}
+
+// seedScratchIndex copies the repository's index to dst, reusing the cached
+// resolved index path on Registry when `<root>/.git` and the index file still
+// validate, and falling back to `git rev-parse --git-path index` otherwise.
+func (r *Registry) seedScratchIndex(ctx context.Context, dst string) bool {
+	if src, info, ok := r.gitIndex.get(r.deps.Root); ok {
+		if copyIndexFile(src, info, dst) {
+			return true
+		}
+		r.gitIndex.invalidate()
+	}
+	src, ok := resolveGitIndexPath(ctx, r.deps.Root)
+	if !ok {
+		return false
+	}
+	info, err := os.Stat(src)
+	if err != nil || info.IsDir() {
+		return false
+	}
+	if !copyIndexFile(src, info, dst) {
+		return false
+	}
+	if gitInfo, err := os.Stat(filepath.Join(r.deps.Root, ".git")); err == nil {
+		r.gitIndex.set(r.deps.Root, src, gitInfo)
+	}
+	return true
+}
+
 // seedScratchIndex copies the repository's index to dst and reports whether it
 // did. The path comes from git, not from joining ".git/index": in a linked
 // worktree the index lives under the shared git dir's worktrees/ entry, and a
 // guessed path would seed from another checkout's index.
 func seedScratchIndex(ctx context.Context, root, dst string) bool {
+	src, ok := resolveGitIndexPath(ctx, root)
+	if !ok {
+		return false
+	}
+	info, err := os.Stat(src)
+	if err != nil || info.IsDir() {
+		return false
+	}
+	return copyIndexFile(src, info, dst)
+}
+
+func resolveGitIndexPath(ctx context.Context, root string) (string, bool) {
 	out, _, err := runGitEnv(ctx, root, "", "rev-parse", "--git-path", "index")
 	if err != nil {
-		return false
+		return "", false
 	}
 	src := strings.TrimSpace(out)
 	if src == "" {
-		return false
+		return "", false
 	}
 	if !filepath.IsAbs(src) {
 		src = filepath.Join(root, src)
 	}
-	info, err := os.Stat(src)
-	if err != nil {
-		return false
-	}
+	return src, true
+}
+
+func copyIndexFile(src string, info os.FileInfo, dst string) bool {
 	raw, err := os.ReadFile(src) // #nosec G304 -- the path is git's own answer for this repository
 	if err != nil {
 		return false

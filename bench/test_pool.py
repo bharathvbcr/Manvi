@@ -894,10 +894,13 @@ with tempfile.TemporaryDirectory() as root:
     check("baseline report omits regression_gate when --baseline is not passed",
           "regression_gate" not in base_doc)
 
-    # 1. Passing candidate run (same 75% pass rate) exits 0 and preserves frozen contract
+    # 1. Passing candidate run (all baseline cells present, same 75%/50% pass rates) exits 0 and preserves frozen contract
     write_tree(root, [
         src("m__full__pass", range(5), TASKS,
             passed=lambda t, r: t != "delta"),
+        src("m__baseline__pass", range(5), TASKS, cfg="baseline",
+            flags={"envboot": False},
+            passed=lambda t, r: t in ("alpha", "beta")),
     ])
     pass_json = os.path.join(root, "pass.json")
     r_pass = run_compare(root, "--tag", "pass", "--baseline", base_json,
@@ -913,8 +916,177 @@ with tempfile.TemporaryDirectory() as root:
     check("regression_gate records passed=True", gate.get("passed") is True,
           str(gate))
     check("regression_gate records cell status pass",
-          gate.get("cells", {}).get(f"{MODEL}|full", {}).get("status") == "pass",
+          gate.get("cells", {}).get(f"{MODEL}|full", {}).get("status") == "pass"
+          and gate.get("cells", {}).get(f"{MODEL}|baseline", {}).get("status") == "pass",
           str(gate.get("cells")))
+
+    # 1b. Dropped baseline cell fails closed by default; --allow-partial-cells opts in explicitly
+    write_tree(root, [
+        src("m__full__partial", range(5), TASKS,
+            passed=lambda t, r: t != "delta"),
+    ])
+    partial_fail_json = os.path.join(root, "partial-fail.json")
+    r_partial_fail = run_compare(root, "--tag", "partial", "--baseline", base_json,
+                                 "--max-drop", "0.05", "--fail-on-regression",
+                                 "--no-coverage-audit", "--json-out", partial_fail_json)
+    check("dropped baseline cell exits 1 by default",
+          r_partial_fail.returncode == 1
+          and "MISSING CANDIDATE CELLS" in r_partial_fail.stdout,
+          f"rc={r_partial_fail.returncode} out={r_partial_fail.stdout[-400:]}")
+    pfg = json.load(open(partial_fail_json)).get("regression_gate") or {}
+    check("dropped baseline cell records missing_candidate_cells",
+          pfg.get("passed") is False
+          and "missing_candidate_cells" in (pfg.get("failure_reasons") or [])
+          and pfg.get("missing_candidate_cells") == [f"{MODEL}|baseline"]
+          and pfg.get("partial_cells_allowed") is False,
+          str(pfg))
+
+    partial_ok_json = os.path.join(root, "partial-ok.json")
+    r_partial_ok = run_compare(root, "--tag", "partial", "--baseline", base_json,
+                               "--max-drop", "0.05", "--allow-partial-cells",
+                               "--fail-on-regression", "--no-coverage-audit",
+                               "--json-out", partial_ok_json)
+    check("--allow-partial-cells waives missing baseline cells and exits 0",
+          r_partial_ok.returncode == 0
+          and "WAIVED --allow-partial-cells" in r_partial_ok.stdout,
+          f"rc={r_partial_ok.returncode} out={r_partial_ok.stdout[-400:]}")
+    pog = json.load(open(partial_ok_json)).get("regression_gate") or {}
+    check("--allow-partial-cells records partial_cells_allowed=True and preserves missing_candidate_cells",
+          pog.get("passed") is True
+          and pog.get("partial_cells_allowed") is True
+          and pog.get("missing_candidate_cells") == [f"{MODEL}|baseline"]
+          and "missing_candidate_cells" not in (pog.get("failure_reasons") or []),
+          str(pog))
+
+    # 1c. Dropped baseline task fails closed with task_set_mismatch
+    write_tree(root, [
+        src("m__full__droptask", range(5), TASKS[:-1],
+            passed=lambda t, r: True),
+        src("m__baseline__droptask", range(5), TASKS[:-1], cfg="baseline",
+            flags={"envboot": False},
+            passed=lambda t, r: t in ("alpha", "beta")),
+    ])
+    droptask_json = os.path.join(root, "droptask.json")
+    r_droptask = run_compare(root, "--tag", "droptask", "--baseline", base_json,
+                             "--max-drop", "0.05", "--fail-on-regression",
+                             "--no-coverage-audit", "--json-out", droptask_json)
+    check("dropped baseline task exits 1 with task_set_mismatch",
+          r_droptask.returncode == 1 and "TASK SET MISMATCH" in r_droptask.stdout,
+          f"rc={r_droptask.returncode} out={r_droptask.stdout[-400:]} err={r_droptask.stderr[-300:]}")
+    dtg = json.load(open(droptask_json)).get("regression_gate") or {}
+    check("task_set_mismatch names the dropped task",
+          dtg.get("passed") is False
+          and "task_set_mismatch" in (dtg.get("failure_reasons") or [])
+          and any(
+              x.get("cell") == f"{MODEL}|full" and "delta" in (x.get("missing_tasks") or [])
+              for x in (dtg.get("task_set_mismatches") or [])
+          )
+          and dtg["cells"][f"{MODEL}|full"]["status"] == "task_set_mismatch",
+          str(dtg))
+
+    # 1d. Underrepresented task (fewer episodes than baseline) fails closed with task_set_mismatch
+    s_short_task = src("m__full__shorttask", range(5), TASKS,
+                       passed=lambda t, r: t != "delta")
+    s_short_task["rows"] = [
+        row for row in s_short_task["rows"]
+        if not (row["task"] == "delta" and row["rep"] == 4)
+    ]
+    s_short_task_b = src("m__baseline__shorttask", range(5), TASKS, cfg="baseline",
+                         flags={"envboot": False},
+                         passed=lambda t, r: t in ("alpha", "beta"))
+    s_short_task_b["rows"] = [
+        row for row in s_short_task_b["rows"]
+        if not (row["task"] == "delta" and row["rep"] == 4)
+    ]
+    write_tree(root, [s_short_task, s_short_task_b])
+    shorttask_json = os.path.join(root, "shorttask.json")
+    r_shorttask = run_compare(root, "--tag", "shorttask", "--baseline", base_json,
+                              "--max-drop", "0.05", "--fail-on-regression",
+                              "--no-coverage-audit", "--json-out", shorttask_json)
+    stg = json.load(open(shorttask_json)).get("regression_gate") or {}
+    check("underrepresented task exits 1 with task_set_mismatch",
+          r_shorttask.returncode == 1
+          and stg.get("passed") is False
+          and "task_set_mismatch" in (stg.get("failure_reasons") or [])
+          and any(
+              x.get("cell") == f"{MODEL}|full"
+              and any(
+                  u.get("task") == "delta" and u.get("actual_n") == 4 and u.get("expected_n") == 5
+                  for u in (x.get("underrepresented_tasks") or [])
+              )
+              for x in (stg.get("task_set_mismatches") or [])
+          ),
+          f"rc={r_shorttask.returncode} stg={stg}")
+
+    # 1e. Shrunk repeat count (3 < 5) fails closed with insufficient_repeats
+    write_tree(root, [
+        src("m__full__shortrep", range(3), TASKS,
+            passed=lambda t, r: t != "delta"),
+        src("m__baseline__shortrep", range(5), TASKS, cfg="baseline",
+            flags={"envboot": False},
+            passed=lambda t, r: t in ("alpha", "beta")),
+    ])
+    shortrep_json = os.path.join(root, "shortrep.json")
+    r_shortrep = run_compare(root, "--tag", "shortrep", "--baseline", base_json,
+                             "--max-drop", "0.05", "--fail-on-regression",
+                             "--no-coverage-audit", "--json-out", shortrep_json)
+    srg = json.load(open(shortrep_json)).get("regression_gate") or {}
+    check("shrunk repeat count exits 1 with insufficient_repeats",
+          r_shortrep.returncode == 1
+          and "INSUFFICIENT REPEATS" in r_shortrep.stdout
+          and srg.get("passed") is False
+          and "insufficient_repeats" in (srg.get("failure_reasons") or [])
+          and any(
+              x.get("cell") == f"{MODEL}|full"
+              and x.get("current_n_repeats") == 3
+              and x.get("baseline_n_repeats") == 5
+              for x in (srg.get("insufficient_repeats") or [])
+          ),
+          f"rc={r_shortrep.returncode} srg={srg}")
+
+    # 1f. Single-repeat candidate (n_repeats == 1) fails closed with degenerate_interval
+    write_tree(root, [
+        src("m__full__onerep", [0], TASKS,
+            passed=lambda t, r: t != "delta"),
+        src("m__baseline__onerep", range(5), TASKS, cfg="baseline",
+            flags={"envboot": False},
+            passed=lambda t, r: t in ("alpha", "beta")),
+    ])
+    onerep_json = os.path.join(root, "onerep.json")
+    r_onerep = run_compare(root, "--tag", "onerep", "--baseline", base_json,
+                           "--max-drop", "0.05", "--fail-on-regression",
+                           "--no-coverage-audit", "--json-out", onerep_json)
+    org = json.load(open(onerep_json)).get("regression_gate") or {}
+    check("single-repeat candidate exits 1 with degenerate_interval and insufficient_repeats",
+          r_onerep.returncode == 1
+          and "DEGENERATE INTERVALS" in r_onerep.stdout
+          and org.get("passed") is False
+          and "degenerate_interval" in (org.get("failure_reasons") or [])
+          and "insufficient_repeats" in (org.get("failure_reasons") or [])
+          and any(
+              x.get("cell") == f"{MODEL}|full" and x.get("n_repeats") == 1
+              for x in (org.get("degenerate_intervals") or [])
+          ),
+          f"rc={r_onerep.returncode} org={org}")
+
+    # Even against a 1-repeat baseline, n_repeats == 1 still fails closed with degenerate_interval
+    one_base_json = os.path.join(root, "one-base.json")
+    r_one_base = run_compare(root, "--tag", "onerep", "--no-coverage-audit",
+                             "--json-out", one_base_json)
+    check("1-repeat report builds cleanly for degeneracy self-check",
+          r_one_base.returncode == 0, r_one_base.stderr[-300:])
+    r_one_self = run_compare(root, "--tag", "onerep", "--baseline", one_base_json,
+                             "--max-drop", "0.05", "--fail-on-regression",
+                             "--no-coverage-audit", "--json-out",
+                             os.path.join(root, "one-self.json"))
+    osg = json.load(open(os.path.join(root, "one-self.json"))).get("regression_gate") or {}
+    check("n_repeats == 1 fails closed with degenerate_interval even against 1-repeat baseline",
+          r_one_self.returncode == 1
+          and osg.get("passed") is False
+          and "degenerate_interval" in (osg.get("failure_reasons") or [])
+          and "insufficient_repeats" not in (osg.get("failure_reasons") or [])
+          and osg["cells"][f"{MODEL}|full"]["status"] == "degenerate_interval",
+          f"rc={r_one_self.returncode} osg={osg}")
 
     # 2. Clear statistically confirmed regression (75% -> 25% across all 5 repeats) exits 1
     write_tree(root, [
@@ -948,6 +1120,9 @@ with tempfile.TemporaryDirectory() as root:
     write_tree(root, [
         src("m__full__edge", range(5), TASKS,
             passed=lambda t, r: t in ("alpha", "beta")),
+        src("m__baseline__edge", range(5), TASKS, cfg="baseline",
+            flags={"envboot": False},
+            passed=lambda t, r: t in ("alpha", "beta")),
     ])
     r_edge = run_compare(root, "--tag", "edge", "--baseline", base_json,
                          "--max-drop", "0.25", "--fail-on-regression",
@@ -961,6 +1136,9 @@ with tempfile.TemporaryDirectory() as root:
     write_tree(root, [
         src("m__full__noisy", range(5), TASKS,
             passed=lambda t, r: True if r < 2 else t in ("alpha", "beta")),
+        src("m__baseline__noisy", range(5), TASKS, cfg="baseline",
+            flags={"envboot": False},
+            passed=lambda t, r: t in ("alpha", "beta")),
     ])
     r_noisy = run_compare(root, "--tag", "noisy", "--baseline", base_json,
                           "--max-drop", "0.0", "--fail-on-regression",
@@ -1000,6 +1178,10 @@ with tempfile.TemporaryDirectory() as root:
         src("m__full__drift", range(5), TASKS,
             proto=dict(PROTO, temperature=1.0),
             passed=lambda t, r: t != "delta"),
+        src("m__baseline__drift", range(5), TASKS, cfg="baseline",
+            flags={"envboot": False},
+            proto=dict(PROTO, temperature=1.0),
+            passed=lambda t, r: t in ("alpha", "beta")),
     ])
     drift_json = os.path.join(root, "drift.json")
     r_drift = run_compare(root, "--tag", "drift", "--baseline", base_json,
@@ -1734,6 +1916,39 @@ check("bench/ci/replay-baseline.json records tool_call_telemetry and *_rate_per_
       and replay_cell.get("repair_rate_per_call") == 0.0
       and replay_base_doc["provenance"]["replay-ci-model|manvi"]["protocol"]["runner"] == "manvibench",
       str(replay_cell))
+replay_self_gate = cmp_mod.evaluate_regression_gate(
+    replay_base_doc, replay_base_doc, max_drop=0.0, max_starved_fraction=0.0
+)
+check("multi-repeat zero-variance replay-baseline.json passes self-gate",
+      replay_self_gate["passed"] is True
+      and replay_self_gate["degenerate_intervals"] == []
+      and replay_self_gate["insufficient_repeats"] == []
+      and replay_self_gate["task_set_mismatches"] == [],
+      str(replay_self_gate))
+
+paper_base_path = os.path.join(HERE, "paper", "stats-ext-cerebras.json")
+paper_base_doc = json.load(open(paper_base_path))
+paper_self_gate = cmp_mod.evaluate_regression_gate(paper_base_doc, paper_base_doc, max_drop=0.0)
+check("committed paper/stats-ext-cerebras.json passes self-gate",
+      paper_self_gate["passed"] is True
+      and paper_self_gate["missing_candidate_cells"] == [],
+      str(paper_self_gate))
+paper_one_cell = json.loads(json.dumps(paper_base_doc))
+first_key = next(iter(paper_one_cell["cells"]))
+paper_one_cell["cells"] = {first_key: paper_one_cell["cells"][first_key]}
+paper_partial_fail = cmp_mod.evaluate_regression_gate(paper_one_cell, paper_base_doc, max_drop=0.0)
+check("single-cell subset against paper/stats-ext-cerebras.json fails closed by default",
+      paper_partial_fail["passed"] is False
+      and "missing_candidate_cells" in paper_partial_fail["failure_reasons"]
+      and len(paper_partial_fail["missing_candidate_cells"]) == len(paper_base_doc["cells"]) - 1,
+      str(paper_partial_fail))
+paper_partial_ok = cmp_mod.evaluate_regression_gate(
+    paper_one_cell, paper_base_doc, max_drop=0.0, allow_partial_cells=True
+)
+check("single-cell subset against paper/stats-ext-cerebras.json passes with allow_partial_cells=True",
+      paper_partial_ok["passed"] is True
+      and paper_partial_ok["partial_cells_allowed"] is True,
+      str(paper_partial_ok))
 
 tasks_root = os.path.join(HERE, "tasks")
 disk_tasks = sorted(
