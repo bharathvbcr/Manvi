@@ -86,7 +86,6 @@ type typedConfig struct {
 	strictUnknownFields       bool
 	deferInlineDuplicateCheck bool
 	allowEmptyParams          bool
-	useDecodeParams           bool
 	emptyParamsErrMsg         string
 }
 
@@ -135,11 +134,11 @@ func WithAllowEmptyParams() TypedOption {
 	return func(c *typedConfig) { c.allowEmptyParams = true }
 }
 
-// WithDecodeParams is a compatibility no-op; RegisterTyped now always decodes
-// Req with decodeParams (UTF-8, single JSON object, exact case-sensitive keys,
-// no duplicate keys, no trailing tokens).
+// WithDecodeParams is a compatibility no-op: RegisterTyped now always decodes
+// non-empty parameters with decodeParams (UTF-8, single JSON object,
+// exact case-sensitive keys, no duplicate keys, no trailing tokens).
 func WithDecodeParams() TypedOption {
-	return func(c *typedConfig) { c.useDecodeParams = true }
+	return func(*typedConfig) {}
 }
 
 // WithEmptyParamsError rejects blank params with a custom E_BAD_REQUEST message.

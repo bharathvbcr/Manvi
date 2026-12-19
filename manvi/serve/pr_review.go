@@ -1298,7 +1298,7 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		critSum := sha256.Sum256([]byte("pr-review:" + params.BaseSHA + ".." + params.HeadSHA))
 		criterionSHA256 = hex.EncodeToString(critSum[:])
 	}
-	verdict := prVerdict(gate, completedCount, len(personas), recordFindings, prReviewIncomplete(diffScope.FilesOmitted), unanchored, reviewersAtCap, diffScope.IncrementalFromSHA, len(diffScope.FilesSkipped), verification.Checks)
+	verdict := prVerdict(gate, completedCount, len(personas), recordFindings, prReviewIncomplete(diffScope.FilesOmitted), unanchored, reviewersAtCap, diffScope.IncrementalFromSHA, len(diffScope.FilesSkipped), verification.Checks, &diffScope.Impact.report, &prContext.report)
 	recordVerdict := reviewRecordVerdict(verdict, recordFindings)
 	if isoProbe != dc.IsolationPassed {
 		recordVerdict = dc.VerdictFailed
@@ -3091,7 +3091,12 @@ func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRR
 	}
 	defer os.RemoveAll(wtParent)
 	wtDir := filepath.Join(wtParent, "wt")
-	if _, err := scanGit(ctx, root, "worktree", "add", "--detach", wtDir, params.HeadSHA); err != nil {
+	wtAddArgs := []string{"worktree", "add"}
+	if prReviewGitSupportsRelativeWorktreePaths(ctx, root) {
+		wtAddArgs = append(wtAddArgs, "--relative-paths")
+	}
+	wtAddArgs = append(wtAddArgs, "--detach", wtDir, params.HeadSHA)
+	if _, err := scanGit(ctx, root, wtAddArgs...); err != nil {
 		res.SkippedReason = fmt.Sprintf("create isolated worktree: %v", err)
 		return res, usage.InputTokens, usage.OutputTokens
 	}
@@ -4303,4 +4308,39 @@ func prReviewRedactionLayer(s *dcredact.Scrubber) string {
 		return "dcredact"
 	}
 	return "builtin"
+}
+
+// prReviewGitSupportsRelativeWorktreePaths reports whether git is >= 2.48.0 so
+// `git worktree add --relative-paths` can be passed safely. Fails closed on error.
+func prReviewGitSupportsRelativeWorktreePaths(ctx context.Context, root string) bool {
+	out, err := scanGit(ctx, root, "--version")
+	if err != nil {
+		return false
+	}
+	line := strings.TrimSpace(string(out))
+	if idx := strings.IndexByte(line, '\n'); idx >= 0 {
+		line = strings.TrimSpace(line[:idx])
+	}
+	rest, ok := strings.CutPrefix(line, "git version ")
+	if !ok {
+		return false
+	}
+	fields := strings.FieldsFunc(rest, func(r rune) bool {
+		return r < '0' || r > '9'
+	})
+	if len(fields) == 0 {
+		return false
+	}
+	major, err := strconv.Atoi(fields[0])
+	if err != nil {
+		return false
+	}
+	minor := 0
+	if len(fields) >= 2 {
+		minor, err = strconv.Atoi(fields[1])
+		if err != nil {
+			return false
+		}
+	}
+	return major > 2 || (major == 2 && minor >= 48)
 }

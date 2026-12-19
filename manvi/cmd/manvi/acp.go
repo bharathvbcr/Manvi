@@ -80,6 +80,32 @@ func parseACPArgs(args []string) (acpOptions, bool, error) {
 	}, false, nil
 }
 
+func acpCommandWithEnv(env *dispatchEnv, in io.Reader, args []string) error {
+	opts, showHelp, err := parseACPArgs(args)
+	if err != nil {
+		return err
+	}
+	if showHelp {
+		_, err := io.WriteString(env.out, acpUsage)
+		return err
+	}
+	if !opts.stdio {
+		return errors.New("manvi acp: only --stdio transport is supported")
+	}
+	reg, err := env.LoadRegistry()
+	if err != nil {
+		return err
+	}
+	if err := env.PrepareRepo(); err != nil {
+		return err
+	}
+	if err := applyPermissionMode(reg, opts.mode); err != nil {
+		return fmt.Errorf("manvi acp: %w", err)
+	}
+	srv := newACPServer(in, env.out, env.notes, reg, opts)
+	return srv.Serve(context.Background()) //nolint:gocritic // CLI entry point originates the ACP server root context
+}
+
 func acpCommand(in io.Reader, out, notes io.Writer, reg *flags.Registry, args []string) error {
 	opts, showHelp, err := parseACPArgs(args)
 	if err != nil {

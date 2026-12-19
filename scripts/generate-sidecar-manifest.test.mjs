@@ -26,6 +26,25 @@ function makeTempDir() {
   return mkdtempSync(path.join(os.tmpdir(), "manvi-manifest-test-"));
 }
 
+function writeManviFixtures(dir, tag, contentForSuffix = (suffix) => `manvi-binary-${suffix}`) {
+  for (const { suffix } of EXPECTED_MANVI_TARGETS) {
+    writeFileSync(path.join(dir, `manvi-${tag}-${suffix}`), contentForSuffix(suffix));
+  }
+}
+
+async function loadCanonicalGenerator(t) {
+  if (!existsSync(CANONICAL_GENERATOR_PATH)) {
+    t.skip("sibling DevCouncil checkout not present");
+    return null;
+  }
+  const generator = await import(pathToFileURL(CANONICAL_GENERATOR_PATH).href);
+  if (typeof generator.buildSignedSidecarManifest !== "function") {
+    t.skip("pinned DevCouncil checkout does not yet export buildSignedSidecarManifest");
+    return null;
+  }
+  return generator;
+}
+
 test("forked signing script is removed and release-publish.sh delegates to DevCouncil --tool manvi", () => {
   assert.equal(
     existsSync(path.join(REPO_ROOT, "scripts", "generate-sidecar-manifest.mjs")),
@@ -108,22 +127,13 @@ test("canonical golden fixture matches DevCouncil byte-for-byte, 6-line payload 
 });
 
 test("canonical DevCouncil generator signs 4 Unix MANVI targets, omits Windows, and verifies with Ed25519", async (t) => {
-  if (!existsSync(CANONICAL_GENERATOR_PATH)) {
-    t.skip("sibling DevCouncil checkout not present");
-    return;
-  }
-  const generator = await import(pathToFileURL(CANONICAL_GENERATOR_PATH).href);
-  if (typeof generator.buildSignedSidecarManifest !== "function") {
-    t.skip("pinned DevCouncil checkout does not yet export buildSignedSidecarManifest");
-    return;
-  }
+  const generator = await loadCanonicalGenerator(t);
+  if (!generator) return;
 
   const dir = makeTempDir();
   try {
     const tag = "v0.1.3";
-    for (const { suffix } of EXPECTED_MANVI_TARGETS) {
-      writeFileSync(path.join(dir, `manvi-${tag}-${suffix}`), `manvi-binary-${suffix}`);
-    }
+    writeManviFixtures(dir, tag);
     // Windows binary may exist in dist/ alongside Unix binaries but must NOT enter the manifest.
     writeFileSync(path.join(dir, `manvi-${tag}-windows-amd64.exe`), "windows-binary");
 
@@ -155,8 +165,12 @@ test("canonical DevCouncil generator signs 4 Unix MANVI targets, omits Windows, 
     assert.equal(manifest.workbench_schema, 19);
     assert.equal(manifest.assets.length, 4);
     assert.ok(
-      manifest.assets.every((a) => !a.target.includes("windows") && a.format === "raw"),
-      "only Unix raw binaries should be included",
+      manifest.assets.every((a) => a.format === "raw"),
+      "all Manvi binaries should have raw format",
+    );
+    assert.ok(
+      manifest.assets.every((a) => !a.target.includes("windows")),
+      "Windows binary must not appear in MANVI sidecar manifest",
     );
 
     const payload = generator.canonicalSidecarManifestPayload(manifest);
@@ -190,6 +204,144 @@ test("canonical DevCouncil generator signs 4 Unix MANVI targets, omits Windows, 
     );
     const fromCli = JSON.parse(readFileSync(outPath, "utf8"));
     assert.deepEqual(fromCli, manifest);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("canonical DevCouncil generator fails closed when any required artifact is missing", async (t) => {
+  const generator = await loadCanonicalGenerator(t);
+  if (!generator) return;
+
+  const dir = makeTempDir();
+  try {
+    const { privateKey } = crypto.generateKeyPairSync("ed25519");
+    const pem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+    assert.throws(
+      () =>
+        generator.buildSignedSidecarManifest({
+          tool: "manvi",
+          tag: "v0.1.3",
+          artifactsDir: dir,
+          signingKeyRaw: pem,
+        }),
+      /missing required manvi release artifact/,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("canonicalSidecarManifestPayload includes workbench_schema and reproduces golden contract signature", async (t) => {
+  const generator = await loadCanonicalGenerator(t);
+  if (!generator) return;
+
+  const dir = makeTempDir();
+  try {
+    const tag = "v0.1.0";
+    writeManviFixtures(dir, tag, (suffix) => `golden-manvi-fixture:${suffix}\n`);
+    const schemaFile = path.join(dir, "v1.json");
+    writeFileSync(
+      schemaFile,
+      JSON.stringify({
+        devmap_store: { current_schema_version: 45 },
+        dc_store: { schema_version: 11, workbench_schema: 19 },
+      }),
+    );
+    // Test-only Ed25519 seed (never used in production); matches Waylode Rust golden test.
+    const testOnlySeedHex = "42".repeat(32);
+    const manifest = generator.buildSignedSidecarManifest({
+      tool: "manvi",
+      tag,
+      artifactsDir: dir,
+      signingKeyRaw: testOnlySeedHex,
+      schemaFile,
+    });
+    const payloadText = generator.canonicalSidecarManifestPayload(manifest).toString("utf8");
+    assert.ok(
+      payloadText.startsWith(
+        "waylode-sidecar-manifest-v1\ntool=manvi\nversion=v0.1.0\ndevmap_store_schema=45\ndc_store_schema=11\nworkbench_schema=19\n",
+      ),
+      `unexpected canonical header:\n${payloadText}`,
+    );
+    assert.equal(
+      manifest.signature,
+      "HInyLVvbh79fwW5EZ4Lnk9t2uUJ9CPB8BJ4q63ezvJ52ydhkY+y4yWMCeJ8dlslFFR9DAm/D+YRBR2Mg/n3oCw==",
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("canonical DevCouncil generator parses DevCouncil v1.json with sources, csr_graph_version, and resolution_reuse_epoch", async (t) => {
+  const generator = await loadCanonicalGenerator(t);
+  if (!generator) return;
+
+  const dir = makeTempDir();
+  try {
+    const tag = "v0.1.4";
+    writeManviFixtures(dir, tag);
+    const { privateKey } = crypto.generateKeyPairSync("ed25519");
+    const pem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+
+    const schemaFile = path.join(dir, "schema-v1-with-sources.json");
+    writeFileSync(
+      schemaFile,
+      JSON.stringify({
+        schema_version: 1,
+        devmap_store: { current_schema_version: 37, min_reader_schema_version: 25 },
+        devmap_formats: {
+          extraction_schema_version: "102",
+          stack_lease_format: 2,
+          csr_graph_version: 2,
+          resolution_reuse_epoch: "33",
+        },
+        dc_store: { schema_version: 12, workbench_schema: 15 },
+        sources: {
+          "devmap_store.current_schema_version": {
+            file: "devmap-store/src/schema.rs",
+            constant: "CURRENT_SCHEMA_VERSION",
+            label: "devmap store",
+          },
+          "devmap_formats.csr_graph_version": {
+            file: "devmap-store/src/csr/graph.rs",
+            constant: "DC_GRAPH_VERSION",
+            label: "csr graph",
+          },
+        },
+      }),
+    );
+
+    const manifest = generator.buildSignedSidecarManifest({
+      tool: "manvi",
+      tag,
+      artifactsDir: dir,
+      signingKeyRaw: pem,
+      schemaFile,
+    });
+
+    assert.equal(manifest.devmap_store_schema, 37);
+    assert.equal(manifest.dc_store_schema, 12);
+    assert.equal(manifest.workbench_schema, 15);
+
+    const siblingSchemaV1 = path.resolve(
+      DEVCOUNCIL_ROOT,
+      "protocols",
+      "schema-versions",
+      "v1.json",
+    );
+    if (existsSync(siblingSchemaV1)) {
+      const siblingManifest = generator.buildSignedSidecarManifest({
+        tool: "manvi",
+        tag,
+        artifactsDir: dir,
+        signingKeyRaw: pem,
+        schemaFile: siblingSchemaV1,
+      });
+      assert.ok(Number.isSafeInteger(siblingManifest.devmap_store_schema) && siblingManifest.devmap_store_schema > 0);
+      assert.ok(Number.isSafeInteger(siblingManifest.dc_store_schema) && siblingManifest.dc_store_schema > 0);
+      assert.ok(Number.isSafeInteger(siblingManifest.workbench_schema) && siblingManifest.workbench_schema > 0);
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

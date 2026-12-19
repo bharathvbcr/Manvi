@@ -70,7 +70,7 @@ notes="dist/RELEASE_NOTES.md"
   printf '\n\n---\n\n### Build variants\n\n'
   printf -- '- Each platform ships `manvi` (CLI), `manvi-desktop` (desktop broker), and `anthropic-account` (multi-account launcher, built pure Go with `CGO_ENABLED=0`). Linux (`amd64`, `arm64`) also ships `manvi-proxy-bridge` (static `CGO_ENABLED=0` container allowlist bridge).\n'
   printf -- '- `manvi-<tag>-windows-amd64.exe` is built with `CGO_ENABLED=0`: it has no Gusset engine (gusset supports only unix targets). On Windows, `anthropic-account --credential-fd` returns `"not supported on this platform"`. None of the Windows binaries are Authenticode-signed.\n'
-  printf -- '- Every binary (`manvi`, `manvi-desktop`, `anthropic-account`, and `manvi-proxy-bridge`) has a CycloneDX SBOM beside it (`<binary>.sbom.cdx.json`); `SHA256SUMS` covers all binaries, SBOMs, and contract assets (`manvi-contracts-<version>.tgz` and `serve.ops.schema.json`).\n'
+  printf -- '- Every binary (`manvi`, `manvi-desktop`, `anthropic-account`, and `manvi-proxy-bridge`) has a CycloneDX SBOM beside it (`<binary>.sbom.cdx.json`); `SHA256SUMS` covers all binaries, SBOMs, and contract assets (`manvi-contracts-%s.tgz` and `serve.ops.schema.json`).\n' "$contract_version"
   if [[ "$unsigned" == "1" ]]; then
     printf -- '- macOS: UNSIGNED (see above).\n'
   else

@@ -634,3 +634,163 @@ echo "fixed calc.py"
 		t.Errorf("compare.py did not compute paired delta for pi; deltas=%v", cmpReport.Deltas)
 	}
 }
+
+func TestHeadToHeadManviCLIVsCodexReferenceArmAndPairedDeltas(t *testing.T) {
+	repoDir, commit1, _ := createTestGitRepo(t)
+	manifestPath := filepath.Join(t.TempDir(), "manifest.json")
+	raw, _ := json.Marshal(TaskManifest{
+		Tasks: []TaskMeta{{
+			Name:          "pinned-calc",
+			Timeout:       30,
+			Prompt:        "Fix calc.py",
+			Repo:          &RepoSpec{URL: repoDir, Commit: commit1},
+			VerifyCommand: []string{"python3", "test_calc.py"},
+		}},
+	})
+	if err := os.WriteFile(manifestPath, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Mock drivers: manvi-cli reports full telemetry including cost_usd;
+	// codex reports tokens and tool_errors but leaves cost_usd unmeasured (null).
+	manviCLIDrv := &recordingMockDriver{
+		name:      "manvi-cli",
+		available: true,
+		wallS:     2.5,
+		fixFile:   true,
+		toolErrs:  0,
+	}
+	codexDrv := &costMissingMockDriver{
+		recordingMockDriver: recordingMockDriver{
+			name:      "codex",
+			available: true,
+			wallS:     5.0,
+			fixFile:   false,
+			toolErrs:  2,
+		},
+	}
+
+	tmp := t.TempDir()
+	res, err := Run(context.Background(), RunnerConfig{
+		BenchRoot:         repoBenchRoot(t),
+		ManifestPath:      manifestPath,
+		AllowNetworkClone: true,
+		ResultsDir:        filepath.Join(tmp, "results"),
+		WorkDir:           filepath.Join(tmp, "work"),
+		Provider:          "openai",
+		Model:             "gpt-5-codex",
+		ConfigName:        "h2h",
+		Tag:               "manvi-cli-vs-codex",
+		Harnesses:         []string{"manvi-cli", "codex"},
+		DriverOverrides: map[string]HarnessDriver{
+			"manvi-cli": manviCLIDrv,
+			"codex":     codexDrv,
+		},
+		Repeat:           2,
+		AllowUncontained: true,
+		Out:              &bytes.Buffer{},
+		Notes:            &bytes.Buffer{},
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if res.HeadToHead == nil {
+		t.Fatal("expected HeadToHead report")
+	}
+	if res.HeadToHead.ReferenceHarness != "manvi-cli" {
+		t.Fatalf("ReferenceHarness = %q, want manvi-cli", res.HeadToHead.ReferenceHarness)
+	}
+	if len(res.HeadToHead.PairedDeltas) != 1 {
+		t.Fatalf("PairedDeltas len = %d, want 1", len(res.HeadToHead.PairedDeltas))
+	}
+	delta := res.HeadToHead.PairedDeltas[0]
+	if delta.Reference != "manvi-cli" || delta.Harness != "codex" {
+		t.Fatalf("unexpected delta: %+v", delta)
+	}
+	if delta.WallSDelta == nil || delta.WallSDelta.Mean == nil || *delta.WallSDelta.Mean != -2.5 {
+		t.Fatalf("WallSDelta = %+v, want mean -2.5", delta.WallSDelta)
+	}
+	if delta.ToolErrorsDelta == nil || delta.ToolErrorsDelta.Mean == nil || *delta.ToolErrorsDelta.Mean != -2.0 {
+		t.Fatalf("ToolErrorsDelta = %+v, want mean -2.0", delta.ToolErrorsDelta)
+	}
+
+	// Verify head_to_head.json encodes codex cost_usd as JSON null.
+	h2hRaw, err := os.ReadFile(filepath.Join(res.OutDir, "head_to_head.json"))
+	if err != nil {
+		t.Fatalf("read head_to_head.json: %v", err)
+	}
+	var h2hObj map[string]any
+	if err := json.Unmarshal(h2hRaw, &h2hObj); err != nil {
+		t.Fatalf("unmarshal head_to_head.json: %v", err)
+	}
+	if got := h2hObj["reference_harness"]; got != "manvi-cli" {
+		t.Fatalf("head_to_head.json reference_harness = %v, want manvi-cli", got)
+	}
+	harnessesRaw, _ := h2hObj["harnesses"].([]any)
+	foundCodexNullCost := false
+	for _, item := range harnessesRaw {
+		hm, _ := item.(map[string]any)
+		if hm["harness"] == "codex" {
+			v, exists := hm["cost_usd"]
+			if !exists || v != nil {
+				t.Fatalf("codex cost_usd = %#v (exists=%v), want JSON null", v, exists)
+			}
+			foundCodexNullCost = true
+		}
+	}
+	if !foundCodexNullCost {
+		t.Fatalf("codex entry not found in head_to_head.json harnesses: %s", string(h2hRaw))
+	}
+
+	reportBytes, err := os.ReadFile(res.ReportPath)
+	if err != nil {
+		t.Fatalf("read report.md: %v", err)
+	}
+	reportText := string(reportBytes)
+	for _, want := range []string{
+		"## Paired Deltas vs manvi-cli",
+		"Wall Time Delta (s, 95% CI)",
+		"Tool Errors Delta (95% CI)",
+		"| codex | 2 |",
+	} {
+		if !strings.Contains(reportText, want) {
+			t.Errorf("report.md missing %q:\n%s", want, reportText)
+		}
+	}
+}
+
+type costMissingMockDriver struct {
+	recordingMockDriver
+}
+
+func (m *costMissingMockDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (DriverOutcome, error) {
+	out, err := m.recordingMockDriver.RunEpisode(ctx, req)
+	if err != nil {
+		return out, err
+	}
+	out.CostUSDMissing = true
+	return out, nil
+}
+
+func TestResolveReferenceHarness(t *testing.T) {
+	cases := []struct {
+		name      string
+		requested string
+		active    []string
+		want      string
+	}{
+		{name: "explicit active wins over manvi", requested: "codex", active: []string{"manvi", "codex"}, want: "codex"},
+		{name: "explicit inactive falls back to manvi", requested: "aider", active: []string{"manvi", "codex"}, want: "manvi"},
+		{name: "default prefers manvi", requested: "", active: []string{"codex", "manvi-cli", "manvi"}, want: "manvi"},
+		{name: "falls back to manvi-cli when manvi absent", requested: "", active: []string{"codex", "manvi-cli"}, want: "manvi-cli"},
+		{name: "falls back to first active when both absent", requested: "", active: []string{"claude", "codex"}, want: "claude"},
+		{name: "empty active returns empty", requested: "", active: nil, want: ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := resolveReferenceHarness(tc.requested, tc.active); got != tc.want {
+				t.Fatalf("resolveReferenceHarness(%q, %v) = %q, want %q", tc.requested, tc.active, got, tc.want)
+			}
+		})
+	}
+}
