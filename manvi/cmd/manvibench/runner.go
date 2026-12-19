@@ -43,6 +43,7 @@ type RunnerConfig struct {
 	Tag                string
 	Tasks              []string
 	Harnesses          []string
+	ReferenceHarness   string
 	ManviCLI           bool
 	ScheduleMode       string
 	ScheduleSeed       int64
@@ -711,22 +712,24 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		harnessStats = append(harnessStats, ComputeHarnessStats(rd.name, rd.probe.Binary, hRows))
 	}
 
-	pairedDeltas := ComputePairedDeltas("manvi", harnessStats, rowsByHarness)
+	refHarness := resolveReferenceHarness(cfg.ReferenceHarness, activeNames)
+	pairedDeltas := ComputePairedDeltas(refHarness, harnessStats, rowsByHarness)
 	noiseFloor := ComputeNoiseFloor(cfg.Repeat, len(tasks), harnessStats)
 
 	report := HeadToHeadReport{
-		Tag:             cfg.Tag,
-		ScheduleMode:    scheduleMode,
-		Seed:            cfg.ScheduleSeed,
-		Repeat:          cfg.Repeat,
-		Tasks:           taskNames,
-		ActiveHarnesses: activeNames,
-		HarnessDirs:     harnessDirs,
-		Unavailable:     unavailStats,
-		Harnesses:       harnessStats,
-		PairedDeltas:    pairedDeltas,
-		NoiseFloor:      noiseFloor,
-		ExecutionOrder:  schedule,
+		Tag:              cfg.Tag,
+		ScheduleMode:     scheduleMode,
+		Seed:             cfg.ScheduleSeed,
+		Repeat:           cfg.Repeat,
+		Tasks:            taskNames,
+		ActiveHarnesses:  activeNames,
+		ReferenceHarness: refHarness,
+		HarnessDirs:      harnessDirs,
+		Unavailable:      unavailStats,
+		Harnesses:        harnessStats,
+		PairedDeltas:     pairedDeltas,
+		NoiseFloor:       noiseFloor,
+		ExecutionOrder:   schedule,
 	}
 
 	reportPath, err := WriteHeadToHeadReport(outdir, report)
@@ -737,7 +740,9 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 	totalPassed := 0
 	totalWall := 0.0
 	totalOutTok := 0
+	totalOutTokMissing := false
 	totalToolErrs := 0
+	totalToolErrsMissing := false
 	allWalls := make([]float64, 0, len(allRows))
 	for _, r := range allRows {
 		if b, _ := r["passed"].(bool); b {
@@ -746,12 +751,29 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		w := asFloat(r["wall_s"])
 		totalWall += w
 		allWalls = append(allWalls, w)
-		totalOutTok += asInt(r["output_tokens"])
-		totalToolErrs += asInt(r["tool_errors"])
+		if v, exists := r["output_tokens"]; exists && v == nil {
+			totalOutTokMissing = true
+		} else if exists {
+			totalOutTok += asInt(v)
+		}
+		if v, exists := r["tool_errors"]; exists && v == nil {
+			totalToolErrsMissing = true
+		} else if exists {
+			totalToolErrs += asInt(v)
+		}
 	}
 	passRate := 0.0
 	if len(allRows) > 0 {
 		passRate = round1(100.0 * float64(totalPassed) / float64(len(allRows)))
+	}
+
+	var totalOutTokVal any = totalOutTok
+	if totalOutTokMissing {
+		totalOutTokVal = nil
+	}
+	var totalToolErrsVal any = totalToolErrs
+	if totalToolErrsMissing {
+		totalToolErrsVal = nil
 	}
 
 	manifestPath := filepath.Join(outdir, "head_to_head.json")
@@ -763,14 +785,15 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		"pass_rate":             passRate,
 		"wall_s":                round1(totalWall),
 		"wall_spread":           ComputeWallSpread(allWalls),
-		"tool_errors":           totalToolErrs,
-		"output_tokens":         totalOutTok,
+		"tool_errors":           totalToolErrsVal,
+		"output_tokens":         totalOutTokVal,
 		"repeat":                cfg.Repeat,
 		"rep_offset":            cfg.RepOffset,
 		"protocol":              protocol,
 		"schedule_mode":         scheduleMode,
 		"schedule_seed":         cfg.ScheduleSeed,
 		"active_harnesses":      activeNames,
+		"reference_harness":     refHarness,
 		"harness_dirs":          harnessDirs,
 		"unavailable_harnesses": unavailStats,
 		"harnesses":             harnessStats,
@@ -798,6 +821,25 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		Summary:         summary,
 		HeadToHead:      &report,
 	}, nil
+}
+
+// resolveReferenceHarness chooses the baseline arm for head-to-head paired
+// deltas: explicit --reference-harness (when active), then "manvi", then
+// "manvi-cli", then the first available active harness.
+func resolveReferenceHarness(requested string, active []string) string {
+	req := strings.TrimSpace(requested)
+	if req != "" && slices.Contains(active, req) {
+		return req
+	}
+	for _, cand := range []string{"manvi", "manvi-cli"} {
+		if slices.Contains(active, cand) {
+			return cand
+		}
+	}
+	if len(active) > 0 {
+		return active[0]
+	}
+	return ""
 }
 
 func runOneEpisodeWithDriver(
