@@ -907,6 +907,9 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		mergePRGateSARIFInputs(&gate, root, params.SARIFInputs)
 		grepClient, grepStatus, grepReason = m.resolvePRReviewGrepClient(root)
 		verification = m.runPRVerificationChecks(runCtx, root, coverage, gateBlastDoc, devmapSlices, params, grepStatus, grepReason)
+		if scrubErr := scrubPRReviewVerification(ctx, dcScrubber, &verification); scrubErr != nil {
+			return zero, &Error{Code: ErrInternal, Message: fmt.Sprintf("scrub PR review egress: %v", scrubErr)}
+		}
 	}
 	prContext := m.buildPRContext(runCtx, root, params.HeadSHA, diffScope)
 	// Review learnings are read as they were at the merge base, so the pull
@@ -1257,6 +1260,17 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		}
 	}
 
+	// Scrub all finding and inline comment egress fields fail-closed BEFORE
+	// building, Ed25519-signing, or persisting dc.ReviewRecord so signatures
+	// cover only redacted content.
+	recordFindings, inlineComments, err = scrubPRReviewFindingsAndComments(ctx, dcScrubber, recordFindings, inlineComments)
+	if err != nil {
+		return zero, &Error{Code: ErrInternal, Message: fmt.Sprintf("scrub PR review egress: %v", err)}
+	}
+	if err := scrubPRReviewDiffScopePaths(ctx, dcScrubber, &diffScope); err != nil {
+		return zero, &Error{Code: ErrInternal, Message: fmt.Sprintf("scrub PR review egress: %v", err)}
+	}
+
 	// Build and Ed25519-sign dc.ReviewRecord.
 	isoProbe := dc.IsolationPassed
 	isoDetail := "Each reviewer executed in a fresh armed immutable session.Log inside Manvi's agent.Loop with zero shared deliberation history, bounded steps, and a strictly read-only tool allowlist."
@@ -1366,6 +1380,9 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		afRes, afIn, afOut := m.runAutoFix(runCtx, root, params, gateBlastDoc, ledger, meteredProvider, baseProvider, defaultModel, defaultTier, egress, inlineComments, diffScope.Impact.index, charge, costUnknown)
 		totalInTok += afIn
 		totalOutTok += afOut
+		if scrubErr := scrubPRAutoFixResult(ctx, dcScrubber, afRes); scrubErr != nil {
+			return zero, &Error{Code: ErrInternal, Message: fmt.Sprintf("scrub PR review egress: %v", scrubErr)}
+		}
 		autoFixRes = afRes
 	}
 
@@ -1384,6 +1401,10 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		completedCount, len(personas), len(diffScope.FilesReviewed), len(recordFindings))
 	if len(summaries) > 0 {
 		overallSummary += "\n\n" + strings.Join(summaries, "\n")
+	}
+	overallSummary, err = scrubPRReviewText(ctx, dcScrubber, "review summary", overallSummary)
+	if err != nil {
+		return zero, &Error{Code: ErrInternal, Message: fmt.Sprintf("scrub PR review egress: %v", err)}
 	}
 
 	totalDurationMS := time.Since(reviewStarted).Milliseconds()
@@ -2345,6 +2366,11 @@ func (p *reviewerIsolationProvider) Stream(ctx context.Context, req llm.Request)
 	return &isolationStream{Stream: s, rec: p.parent, call: call}, nil
 }
 
+var (
+	_ llm.TextOnlyToolHistory        = (*reviewerIsolationProvider)(nil)
+	_ llm.RequestTextOnlyToolHistory = (*reviewerIsolationProvider)(nil)
+)
+
 // RequiresTextOnlyToolHistory forwards llm.TextOnlyToolHistory to the inner
 // provider so PrepareHistoryFor lowers tool call and result blocks when a
 // completion-only local reviewer runs in ToolModeTextFallback.
@@ -2353,6 +2379,16 @@ func (p *reviewerIsolationProvider) RequiresTextOnlyToolHistory(ctx context.Cont
 		return false
 	}
 	return llm.RequiresTextOnlyToolHistory(ctx, p.Provider, model)
+}
+
+// RequiresTextOnlyToolHistoryForRequest forwards llm.RequestTextOnlyToolHistory
+// to the inner provider so request-scoped history lowering matches the wire
+// tool mode.
+func (p *reviewerIsolationProvider) RequiresTextOnlyToolHistoryForRequest(ctx context.Context, req llm.Request) bool {
+	if p == nil {
+		return false
+	}
+	return llm.RequiresTextOnlyToolHistoryForRequest(ctx, p.Provider, req)
 }
 
 func (p *reviewerIsolationProvider) formatDropped() bool {

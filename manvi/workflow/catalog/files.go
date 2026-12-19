@@ -111,6 +111,17 @@ var lockWait = 10 * time.Second
 // removed lock file lets two processes lock two inodes of one name.
 const currentLockName = ".current.lock"
 
+// currentGateName is the turnstile in front of currentLockName. flock keeps no
+// queue: a writer that releases the lock and retakes it at once leaves a waiter,
+// which can only poll, the instant between the two to find it free, and a writer
+// in a loop starved another process's Revoke past lockWait. Every writer takes
+// the gate, then the lock, and lets the gate go once it holds the lock; a waiter
+// holding the gate therefore keeps the releasing writer from retaking the lock
+// first. Exclusion still rests on currentLockName alone, so a build that predates
+// the gate is still excluded, only not queued. Like the lock, it is not a
+// revision and is never removed.
+const currentGateName = ".current.gate"
+
 // identityLocks holds one single-slot semaphore per identity directory. Store is
 // a value, and callers (Jarvis builds one per request) make many of them for one
 // directory, so the lock cannot live on the Store. A channel rather than a
@@ -139,15 +150,23 @@ func (s Store) lockCurrent(dir *os.Root, id string) (func(), error) {
 	case <-ctx.Done():
 		return nil, waiting(ctx.Err())
 	}
-	// Opened through dir, not by path, so a directory swapped after openChild
-	// cannot redirect the lock file, and no link at its name is followed.
-	unlock, err := treefile.Lock(ctx, dir, currentLockName)
-	if err != nil {
+	refused := func(err error) error {
 		<-slot
 		if errors.Is(err, filelock.ErrUnsupported) {
-			return nil, errors.New("catalog: no cross-process file lock on this platform; the catalog cannot be written safely")
+			return errors.New("catalog: no cross-process file lock on this platform; the catalog cannot be written safely")
 		}
-		return nil, waiting(err)
+		return waiting(err)
+	}
+	// Opened through dir, not by path, so a directory swapped after openChild
+	// cannot redirect the lock file, and no link at its name is followed.
+	unlockGate, err := treefile.Lock(ctx, dir, currentGateName)
+	if err != nil {
+		return nil, refused(err)
+	}
+	unlock, err := treefile.Lock(ctx, dir, currentLockName)
+	unlockGate()
+	if err != nil {
+		return nil, refused(err)
 	}
 	return func() { unlock(); <-slot }, nil
 }

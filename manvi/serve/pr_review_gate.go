@@ -2,6 +2,7 @@ package serve
 
 import (
 	"context"
+	json "encoding/json/v2"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -151,7 +152,7 @@ func (m *PRReviewModule) runPRGate(ctx context.Context, root, baseSHA, mergeBase
 			}
 		}
 	}
-	return prgate.Evaluate(prgate.EvalInput{
+	report = prgate.Evaluate(prgate.EvalInput{
 		Mode:         prGateMode,
 		BaseSHA:      baseSHA,
 		HeadSHA:      headSHA,
@@ -159,7 +160,83 @@ func (m *PRReviewModule) runPRGate(ctx context.Context, root, baseSHA, mergeBase
 		Range:        rangeRes,
 		Blast:        blast,
 		BlastErr:     blastErr,
-	}), cov
+	})
+	if gateChecks := prGateChecksFromReport(report); len(gateChecks) > 0 {
+		cov = applyPRGateV2ChecksToCoverage(gateChecks, coveragePath, cov)
+	}
+	return report, cov
+}
+
+// prGateCheckItem mirrors DevCouncil's canonical `devcouncil.pr_gate/v2`
+// CheckItem wire shape so Manvi consumes v2 per-check statuses directly.
+type prGateCheckItem struct {
+	Name       string `json:"name"`
+	Status     string `json:"status"`
+	ReasonCode string `json:"reason_code,omitempty"`
+}
+
+func parsePRGateV2Checks(raw []byte) []prGateCheckItem {
+	var envelope struct {
+		Schema string            `json:"schema"`
+		Checks []prGateCheckItem `json:"checks"`
+	}
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		return nil
+	}
+	if len(envelope.Checks) == 0 {
+		return nil
+	}
+	return envelope.Checks
+}
+
+func prGateChecksFromReport(r prgate.Report) []prGateCheckItem {
+	raw, err := json.Marshal(r)
+	if err != nil {
+		return nil
+	}
+	return parsePRGateV2Checks(raw)
+}
+
+func applyPRGateV2ChecksToCoverage(checks []prGateCheckItem, coveragePath string, cov PRReviewCoverage) PRReviewCoverage {
+	for _, c := range checks {
+		if c.Name != "diff_coverage" {
+			continue
+		}
+		switch c.Status {
+		case PRCheckPassed:
+			cov.Measured = true
+			cov.Status = PRCheckPassed
+			cov.SkippedReason = ""
+		case PRCheckFailed:
+			cov.Measured = true
+			cov.Status = PRCheckFailed
+			cov.SkippedReason = ""
+		case "not_applicable":
+			cov.Measured = false
+			cov.Status = PRCheckNotRun
+			if cov.SkippedReason == "" {
+				if c.ReasonCode != "" {
+					cov.SkippedReason = "diff_coverage not_applicable (" + c.ReasonCode + ")"
+				} else {
+					cov.SkippedReason = "diff_coverage not_applicable"
+				}
+			}
+		default:
+			cov.Measured = false
+			cov.Status = PRCheckNotRun
+			if cov.SkippedReason == "" {
+				if c.ReasonCode != "" {
+					cov.SkippedReason = c.ReasonCode
+				} else if strings.TrimSpace(coveragePath) == "" {
+					cov.SkippedReason = "no coverage profile provided"
+				} else {
+					cov.SkippedReason = "coverage could not be measured"
+				}
+			}
+		}
+		break
+	}
+	return cov
 }
 
 // prCheckoutRecheckTimeout bounds the after-run checkout check. git status runs
@@ -306,6 +383,15 @@ func writePRGateSection(b *strings.Builder, r prgate.Report) {
 	for _, d := range r.Degraded {
 		fmt.Fprintf(b, "Not verified: %s %s\n", d.Code, promptText(d.Path))
 	}
+	for _, c := range prGateChecksFromReport(r) {
+		if c.Status == PRCheckFailed || c.Status == PRCheckNotRun {
+			if c.ReasonCode != "" {
+				fmt.Fprintf(b, "Gate check %s: %s (%s)\n", promptText(c.Name), promptText(c.Status), promptText(c.ReasonCode))
+			} else {
+				fmt.Fprintf(b, "Gate check %s: %s\n", promptText(c.Name), promptText(c.Status))
+			}
+		}
+	}
 }
 
 // prVerdict combines the gate, the reviewers and the review's own coverage.
@@ -412,6 +498,7 @@ func prVerdict(gate prgate.Report, completed, total int, findings []dc.ReviewFin
 		checkPart("suspects", devmapCtx.Suspects)
 		checkPart("slices", devmapCtx.Slices)
 	}
+	prVerdictApplyGateChecks(raise, prGateChecksFromReport(gate), gate.Outcome)
 	if n := len(gate.Degraded); n > 0 {
 		codes := make([]string, 0, n)
 		for _, d := range gate.Degraded {
@@ -473,6 +560,32 @@ func prVerdict(gate prgate.Report, completed, total int, findings []dc.ReviewFin
 		raise(PRVerdictNeedsReview, fmt.Sprintf("%d blocker or major finding(s) could not be tied to a shown line", loose))
 	}
 	return v
+}
+
+// prVerdictApplyGateChecks raises the review verdict for any failed or
+// non-optional not_run check reported in a `devcouncil.pr_gate/v2` report.
+func prVerdictApplyGateChecks(raise func(to, why string), gateChecks []prGateCheckItem, outcome string) {
+	for _, chk := range gateChecks {
+		switch chk.Status {
+		case PRCheckFailed:
+			why := fmt.Sprintf("pr-gate check %s failed", chk.Name)
+			if chk.ReasonCode != "" {
+				why += " (" + chk.ReasonCode + ")"
+			}
+			raise(PRVerdictChangesRequired, why)
+		case PRCheckNotRun:
+			// Optional diff_coverage on an otherwise clean pass is handled by
+			// runPRVerificationChecks only when CoveragePath was requested.
+			if chk.Name == "diff_coverage" && outcome == prgate.OutcomeSuccess {
+				continue
+			}
+			why := fmt.Sprintf("pr-gate check %s not_run", chk.Name)
+			if chk.ReasonCode != "" {
+				why += " (" + chk.ReasonCode + ")"
+			}
+			raise(PRVerdictNeedsReview, why)
+		}
+	}
 }
 
 // reviewRecordVerdict maps a PRReviewVerdict and the recorded findings to

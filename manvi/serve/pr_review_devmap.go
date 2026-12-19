@@ -304,8 +304,16 @@ func (m *PRReviewModule) devmapImpactRunner(root, headSHA string, allowRefresh b
 		view.report.Status = PRDevMapImpactUsed
 		view.blast = rep
 		view.index = res.Index
-		view.report.Complete = rep.Complete && len(rep.Unattributed) == 0 && len(rep.Unavailable) == 0
-		view.report.Unattributed = len(rep.Unattributed)
+		hasSeeds := len(rep.Seeds) > 0
+		significantUnattributed := 0
+		for _, u := range rep.Unattributed {
+			if !mapclient.IsBenignUnattributed(u, hasSeeds) {
+				significantUnattributed++
+			}
+		}
+		cls := rep.ClassifyCompleteness()
+		view.report.Complete = rep.Complete && significantUnattributed == 0 && len(rep.Unavailable) == 0 && !cls.UnattributedMismatch
+		view.report.Unattributed = significantUnattributed
 		view.report.Unavailable = len(rep.Unavailable)
 		if extraIncomplete, extraGaps := parsePRBlastExtras(res.Data, view.report.Unattributed); len(extraGaps) > 0 || extraIncomplete {
 			if extraIncomplete {
