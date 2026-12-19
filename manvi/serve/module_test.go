@@ -179,3 +179,129 @@ func TestRegisterTypedRecordsMetadataAndDecodesParams(t *testing.T) {
 		t.Fatalf("invalid JSON expected E_BAD_REQUEST, got %+v", resps[1])
 	}
 }
+
+type rawGateTestModule struct {
+	called *bool
+}
+
+func (m rawGateTestModule) Configure(r *Router) error {
+	if err := RegisterTypedRaw[typedTestParams, typedTestResult](r, "host.raw", func(_ context.Context, raw json.RawMessage) (any, *Error) {
+		*m.called = true
+		var in typedTestParams
+		// Intentionally uses encoding/json v1 without decodeParams to prove
+		// the router pre-dispatch gate enforces structural validation.
+		if err := json.Unmarshal(raw, &in); err != nil {
+			return nil, badRequest("host.raw params: %v", err)
+		}
+		return typedTestResult{Echo: in.Value}, nil
+	}); err != nil {
+		return err
+	}
+	if err := RegisterTyped[NoParams, typedTestResult](r, "host.noparams", func(context.Context, NoParams) (typedTestResult, *Error) {
+		return typedTestResult{Echo: "ok"}, nil
+	}); err != nil {
+		return err
+	}
+	return RegisterTypedRaw[typedTestParams, typedTestResult](r, "host.defer_dup", func(_ context.Context, raw json.RawMessage) (any, *Error) {
+		*m.called = true
+		return typedTestResult{Echo: string(raw)}, nil
+	}, WithDeferInlineDuplicateCheck())
+}
+
+func TestRouterPreDispatchGateBlocksStructuralViolationsOnRawHandlers(t *testing.T) {
+	called := false
+	srv := New(&strings.Builder{}, Options{Modules: []Module{rawGateTestModule{called: &called}}})
+	if srv.configErr != nil {
+		t.Fatalf("configErr = %v", srv.configErr)
+	}
+
+	bad := map[string]string{
+		"duplicate key":   `{"value":"a","value":"b"}`,
+		"escaped dup key": `{"value":"a","valu\u0065":"b"}`,
+		"invalid utf8":    "{\"value\":\"a\xff\"}",
+		"lone surrogate":  `{"value":"a\ud800"}`,
+		"null params":     `null`,
+		"array params":    `["a"]`,
+		"trailing data":   `{"value":"a"} {}`,
+	}
+	for name, raw := range bad {
+		t.Run("raw/"+name, func(t *testing.T) {
+			called = false
+			_, opErr := srv.handle(context.Background(), Request{
+				ID:     "raw-" + name,
+				Op:     "host.raw",
+				Params: json.RawMessage(raw),
+			})
+			if opErr == nil || opErr.Code != ErrBadRequest {
+				t.Fatalf("host.raw(%s) = %+v, want E_BAD_REQUEST", name, opErr)
+			}
+			if called {
+				t.Fatalf("host.raw(%s) invoked handler despite structural violation", name)
+			}
+		})
+	}
+
+	// Valid object with unknown additive field reaches the raw handler.
+	called = false
+	if _, opErr := srv.handle(context.Background(), Request{
+		ID:     "raw-ok",
+		Op:     "host.raw",
+		Params: json.RawMessage(`{"value":"ok","future_flag":true}`),
+	}); opErr != nil || !called {
+		t.Fatalf("host.raw(valid) err=%+v called=%v, want nil and true", opErr, called)
+	}
+
+	// NoParams skips the gate when raw is empty, accepts a valid object, and
+	// rejects non-empty structurally invalid params.
+	if _, opErr := srv.handle(context.Background(), Request{ID: "np-empty", Op: "host.noparams"}); opErr != nil {
+		t.Fatalf("host.noparams(empty) = %+v, want nil", opErr)
+	}
+	if _, opErr := srv.handle(context.Background(), Request{ID: "np-obj", Op: "host.noparams", Params: json.RawMessage(`{"future":true}`)}); opErr != nil {
+		t.Fatalf("host.noparams(obj) = %+v, want nil", opErr)
+	}
+	for name, raw := range bad {
+		t.Run("noparams/"+name, func(t *testing.T) {
+			_, opErr := srv.handle(context.Background(), Request{
+				ID:     "np-" + name,
+				Op:     "host.noparams",
+				Params: json.RawMessage(raw),
+			})
+			if opErr == nil || opErr.Code != ErrBadRequest {
+				t.Fatalf("host.noparams(%s) = %+v, want E_BAD_REQUEST", name, opErr)
+			}
+		})
+	}
+
+	// WithDeferInlineDuplicateCheck skips recursive duplicate-key rejection in
+	// the router gate while still enforcing UTF-8, single-object framing, and
+	// trailing-token rejection.
+	called = false
+	if _, opErr := srv.handle(context.Background(), Request{
+		ID:     "defer-dup",
+		Op:     "host.defer_dup",
+		Params: json.RawMessage(`{"value":"a","value":"b"}`),
+	}); opErr != nil || !called {
+		t.Fatalf("host.defer_dup(dup) err=%+v called=%v, want nil and true", opErr, called)
+	}
+	for name, raw := range map[string]string{
+		"invalid utf8":   "{\"value\":\"a\xff\"}",
+		"lone surrogate": `{"value":"a\ud800"}`,
+		"null params":    `null`,
+		"trailing data":  `{"value":"a"} {}`,
+	} {
+		t.Run("defer_dup/"+name, func(t *testing.T) {
+			called = false
+			_, opErr := srv.handle(context.Background(), Request{
+				ID:     "defer-" + name,
+				Op:     "host.defer_dup",
+				Params: json.RawMessage(raw),
+			})
+			if opErr == nil || opErr.Code != ErrBadRequest {
+				t.Fatalf("host.defer_dup(%s) = %+v, want E_BAD_REQUEST", name, opErr)
+			}
+			if called {
+				t.Fatalf("host.defer_dup(%s) invoked handler despite structural violation", name)
+			}
+		})
+	}
+}

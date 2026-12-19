@@ -22,6 +22,7 @@ Usage for local reproducible smoke validation:
 import argparse
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import io
 import json
 import os
 from pathlib import Path
@@ -29,6 +30,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -389,6 +391,36 @@ class ManviTerminalBenchAgent(_TBBaseAgent):
         cmd.extend(self.extra_args)
         return cmd
 
+    def _read_container_file(self, session: Any, remote_path: str) -> str:
+        """Read a UTF-8 file back from a Terminal-Bench container session."""
+        if hasattr(session, "copy_from_container"):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                dest = os.path.join(tmpdir, "file")
+                try:
+                    session.copy_from_container(remote_path, dest)
+                    if os.path.isfile(dest):
+                        with open(dest, encoding="utf-8", errors="replace") as f:
+                            return f.read()
+                except Exception:
+                    return ""
+        container = getattr(session, "container", None)
+        if container is not None and hasattr(container, "get_archive"):
+            try:
+                stream, _stat = container.get_archive(remote_path)
+                buf = io.BytesIO()
+                for chunk in stream:
+                    buf.write(chunk)
+                buf.seek(0)
+                with tarfile.open(fileobj=buf, mode="r:*") as tf:
+                    for member in tf.getmembers():
+                        if member.isfile():
+                            extracted = tf.extractfile(member)
+                            if extracted is not None:
+                                return extracted.read().decode("utf-8", errors="replace")
+            except Exception:
+                return ""
+        return ""
+
     def _run_in_session(
         self,
         instruction: str,
@@ -396,7 +428,23 @@ class ManviTerminalBenchAgent(_TBBaseAgent):
         env: Dict[str, str],
     ) -> Tuple[int, str, str, bool]:
         """Execute `manvi run --json` inside a Terminal-Bench container session."""
-        cmd_str = " ".join(shlex.quote(arg) for arg in self.build_command())
+        cmd = self.build_command()
+        # If manvi_bin points to an existing host binary and the session supports
+        # copy_to_container (standard Terminal-Bench TmuxSession), stage it into
+        # /usr/local/bin/manvi inside the container so stock task images work.
+        if (
+            not hasattr(session, "exec_command")
+            and hasattr(session, "copy_to_container")
+            and os.path.isfile(self.manvi_bin)
+        ):
+            session.copy_to_container(
+                paths=Path(self.manvi_bin),
+                container_dir="/usr/local/bin",
+                container_filename="manvi",
+            )
+            cmd = ["/usr/local/bin/manvi", *cmd[1:]]
+
+        cmd_str = " ".join(shlex.quote(arg) for arg in cmd)
         env_exports = []
         for k in ROUTING_ENV:
             if k in env and env[k]:
@@ -433,36 +481,25 @@ class ManviTerminalBenchAgent(_TBBaseAgent):
             f"> /tmp/manvi_stdout.ndjson 2> /tmp/manvi_stderr.log; "
             f"printf '%s:%d\\n' {shlex.quote(marker)} $?"
         )
-        session.send_keys([script, "Enter"], block=True, max_timeout_sec=self.timeout_s)
-        pane = str(session.capture_pane() or "")
         exit_code = 1
         timed_out = True
-        for line in reversed(pane.splitlines()):
-            if line.strip().startswith(marker + ":"):
-                try:
-                    exit_code = int(line.strip().split(":", 1)[1])
-                    timed_out = False
-                except ValueError:
-                    exit_code = 1
-                break
-
-        stdout = ""
-        stderr = ""
-        if hasattr(session, "copy_from_container"):
-            with tempfile.TemporaryDirectory() as tmpdir:
-                for remote, name in (("/tmp/manvi_stdout.ndjson", "out"),
-                                     ("/tmp/manvi_stderr.log", "err")):
-                    dest = os.path.join(tmpdir, name)
+        try:
+            session.send_keys([script, "Enter"], block=True, max_timeout_sec=self.timeout_s)
+            pane = str(session.capture_pane() or "")
+            for line in reversed(pane.splitlines()):
+                if line.strip().startswith(marker + ":"):
                     try:
-                        session.copy_from_container(remote, dest)
-                        if os.path.isfile(dest):
-                            with open(dest, encoding="utf-8", errors="replace") as f:
-                                if name == "out":
-                                    stdout = f.read()
-                                else:
-                                    stderr = f.read()
-                    except Exception:
-                        pass
+                        exit_code = int(line.strip().split(":", 1)[1])
+                        timed_out = False
+                    except ValueError:
+                        exit_code = 1
+                    break
+        except TimeoutError:
+            exit_code = 124
+            timed_out = True
+
+        stdout = self._read_container_file(session, "/tmp/manvi_stdout.ndjson")
+        stderr = self._read_container_file(session, "/tmp/manvi_stderr.log")
         return exit_code, stdout, stderr, timed_out
 
     def _run_local(

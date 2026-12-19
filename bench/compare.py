@@ -20,10 +20,10 @@ from mh.stats import (aligned_interaction, bootstrap_ci,
                       multiplicity_report, pass_counts_by_repeat, pearson_r,
                       rates_of, role_of, sensitivity_rows, sidak_alpha,
                       usable_rows)
-from mh.pool import (arms_drift, contrast_conflicts, contrast_drift,
-                     merge_conflicts, pooled_drift, protocol_drift, ragged_reps,
-                     rep_denominators, reps_of, seed_conflicts, seed_reuse,
-                     unseeded_cells)
+from mh.pool import (V4_PROTOCOL_KEYS, arms_drift, contrast_conflicts,
+                     contrast_drift, merge_conflicts, pooled_drift,
+                     protocol_drift, ragged_reps, rep_denominators, reps_of,
+                     seed_conflicts, seed_reuse, unseeded_cells)
 from mh.runtime import is_starved_episode, is_unserved_episode
 from mh.ergonomics import ErgonomicsError, load_ergonomics_report  # noqa: F401  (re-exported for callers)
 from mh.telemetry import aggregate_tool_call_telemetry, tool_call_rates
@@ -87,7 +87,7 @@ def _is_head_to_head_aggregate(s):
 def _read_summary(label, path, problems):
     """One summary.json, validated, or None with the problem recorded."""
     try:
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             s = json.load(f)
     except (OSError, ValueError) as e:
         problems.append(f"{label}: summary.json is unreadable ({e})")
@@ -263,7 +263,7 @@ def write_report(report, path):
               f"null (listed under `nonfinite` in the report)\n")
         for p in sorted(nonfinite)[:20]:
             print(f"  {p}")
-    with open(path, "w") as f:
+    with open(path, "w", encoding="utf-8") as f:
         # allow_nan=False so a value that escaped json_safe fails here rather
         # than shipping a file that is not JSON.
         json.dump(doc, f, indent=2, default=str, allow_nan=False)
@@ -898,8 +898,20 @@ def stats_report(runs, allow_drift=False, coverage_trials=5000,
                         for r in cell["rows"])
             else sum(r.get("tool_errors", 0) or 0 for r in cell["rows"]))
         cell_infra_errors = sum(r.get("infra_errors", 0) or 0 for r in cell["rows"])
-        cell_tc_tel = aggregate_tool_call_telemetry(cell["rows"])
-        cell_tc_rates = tool_call_rates(cell_tool_calls, cell_tc_tel)
+        cell_tc_tel_missing = any(
+            "tool_call_telemetry" in r and r["tool_call_telemetry"] is None
+            for r in cell["rows"])
+        cell_tc_tel = (
+            None if cell_tc_tel_missing
+            else aggregate_tool_call_telemetry(cell["rows"]))
+        cell_tc_rates = (
+            {
+                "malformed_rate_per_call": None,
+                "fallback_rate_per_call": None,
+                "repair_rate_per_call": None,
+            }
+            if cell_tc_tel is None
+            else tool_call_rates(cell_tool_calls, cell_tc_tel))
         report["cells"][f"{model}|{cfg}"] = {
             "role": role_of(model),
             "n_repeats": len(xs),
@@ -1459,7 +1471,7 @@ def _print_devmap_lift(lift):
 def load_baseline(path):
     """Load and validate a committed compare.py JSON report used as a baseline."""
     try:
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             doc = json.load(f)
     except (OSError, ValueError) as e:
         raise ValueError(f"baseline {path!r} is unreadable: {e}")
@@ -1584,12 +1596,12 @@ def evaluate_regression_gate(
 
     base_cells = baseline.get("cells") or {}
     base_prov = baseline.get("provenance") or {}
+    base_per_task_map = baseline.get("per_task")
     base_cell_metrics = baseline.get("cell_metrics")
-    base_per_task = baseline.get("per_task")
     cur_cells = report.get("cells") or {}
     cur_prov = report.get("provenance") or {}
+    cur_per_task_map = report.get("per_task") or {}
     cur_cell_metrics = report.get("cell_metrics") or {}
-    cur_per_task = report.get("per_task") or {}
     cur_degenerate = report.get("degenerate_intervals") or {}
 
     active_thresholds = {}
@@ -1663,11 +1675,54 @@ def evaluate_regression_gate(
         base = base_cells[key]
         base_proto = (base_prov.get(key) or {}).get("protocol") if isinstance(base_prov, dict) else None
         cur_proto = (cur_prov.get(key) or {}).get("protocol") if isinstance(cur_prov, dict) else None
+        base_cell_per_task = base_per_task_map.get(key) if isinstance(base_per_task_map, dict) else None
+        cur_cell_per_task = cur_per_task_map.get(key) if isinstance(cur_per_task_map, dict) else None
+        base_n_repeats_raw = base.get("n_repeats")
+        cur_n_repeats_raw = cur.get("n_repeats")
         cell_drift = []
         if isinstance(base_proto, dict) and base_proto:
-            cell_drift = protocol_drift(base_proto, cur_proto)
-            if cell_drift:
-                baseline_drifts.append({"cell": key, "keys": cell_drift})
+            base_ver = base_proto.get("protocol_schema_version")
+            is_pre_v4 = (
+                base_ver is None
+                or (isinstance(base_ver, int) and not isinstance(base_ver, bool) and base_ver < 4)
+            )
+            if is_pre_v4:
+                # Compatibility fallback for v3 and legacy unversioned baselines
+                # lacking v4 keys: check all pre-v4 keys via protocol_drift, and
+                # enforce task-set and repeat-count parity directly via per_task
+                # and n_repeats below.
+                compat_base = dict(base_proto)
+                compat_cur = dict(cur_proto) if isinstance(cur_proto, dict) else cur_proto
+                for k in V4_PROTOCOL_KEYS:
+                    if k not in compat_base:
+                        compat_base[k] = None
+                    if isinstance(compat_cur, dict) and k in compat_cur and compat_base[k] is None:
+                        compat_cur[k] = None
+                cell_drift = protocol_drift(compat_base, compat_cur)
+            else:
+                cell_drift = protocol_drift(base_proto, cur_proto)
+
+        base_task_names = (
+            sorted(base_cell_per_task.keys())
+            if isinstance(base_cell_per_task, dict) and base_cell_per_task else None
+        )
+        cur_task_names = (
+            sorted(cur_cell_per_task.keys())
+            if isinstance(cur_cell_per_task, dict) and cur_cell_per_task else None
+        )
+        if base_task_names is not None and cur_task_names is not None and cur_task_names != base_task_names:
+            if "task_set_digest" not in cell_drift:
+                cell_drift.append("task_set_digest")
+        if (
+            isinstance(base_n_repeats_raw, int) and not isinstance(base_n_repeats_raw, bool)
+            and isinstance(cur_n_repeats_raw, int) and not isinstance(cur_n_repeats_raw, bool)
+            and cur_n_repeats_raw > 0
+            and cur_n_repeats_raw != base_n_repeats_raw
+        ):
+            if "repeat_count" not in cell_drift:
+                cell_drift.append("repeat_count")
+        if cell_drift:
+            baseline_drifts.append({"cell": key, "keys": cell_drift})
 
         base_n_repeats = _nonneg_int(base.get("n_repeats"))
         cur_n_repeats = _nonneg_int(cur.get("n_repeats"))
@@ -1716,18 +1771,9 @@ def evaluate_regression_gate(
             })
 
         cell_task_mismatch = None
-        if (
-            isinstance(base_per_task, dict)
-            and isinstance(base_per_task.get(key), dict)
-            and base_per_task[key]
-        ):
-            base_tasks = base_per_task[key]
-            cur_tasks = (
-                cur_per_task.get(key)
-                if isinstance(cur_per_task, dict)
-                and isinstance(cur_per_task.get(key), dict)
-                else {}
-            )
+        if isinstance(base_cell_per_task, dict) and base_cell_per_task:
+            base_tasks = base_cell_per_task
+            cur_tasks = cur_cell_per_task if isinstance(cur_cell_per_task, dict) else {}
             missing_tasks = []
             short_tasks = []
             for task_name, base_rec in sorted(base_tasks.items()):
@@ -2295,6 +2341,11 @@ def _refuse(err):
 
 
 def main():
+    # The report is UTF-8 ("Δ", "−", "≥"). A Windows console's code page,
+    # cp1252, has none of them, and the first delta section raised
+    # UnicodeEncodeError there before --json-out was written.
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8")
     ap = argparse.ArgumentParser()
     ap.add_argument("filter", nargs="?", default=None,
                     help="substring of the results directory name")
@@ -2495,7 +2546,12 @@ def main():
             line += f"{cell:<{w}}"
         print(line)
     print("-" * (24 + w * len(labels)))
-    run_tels = [aggregate_tool_call_telemetry(r.get("rows", [])) for r in runs]
+    run_tels = [
+        None if any("tool_call_telemetry" in row and row["tool_call_telemetry"] is None
+                    for row in r.get("rows", []))
+        else aggregate_tool_call_telemetry(r.get("rows", []))
+        for r in runs
+    ]
     for key, fmt in (("pass_rate", "{:.1f}%"), ("wall_s", "{:.0f}s"),
                      ("prompt_tokens", "{:,}"), ("output_tokens", "{:,}"),
                      ("tool_errors", "{:,}"),
@@ -2505,7 +2561,7 @@ def main():
         line = f"{key:<24}"
         for r, tel in zip(runs, run_tels):
             if key in ("malformed_calls", "fallback_parses", "arguments_repaired"):
-                v = tel.get(key, 0)
+                v = tel.get(key, 0) if isinstance(tel, dict) else None
             else:
                 v = r.get(key)
                 if key not in r and key in ("prompt_tokens", "tool_errors"):

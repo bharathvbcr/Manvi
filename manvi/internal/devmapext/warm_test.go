@@ -4,14 +4,18 @@ package devmapext
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 )
@@ -45,22 +49,97 @@ func TestDevmapExtWarmMCPHelperProcess(t *testing.T) {
 		}
 	}
 
+	dbPath := filepath.Join(repoRoot, "index.db")
+	repoAttr := map[string]any{
+		"root":  repoRoot,
+		"store": dbPath,
+	}
+	parityPayload := func(kind string) map[string]any {
+		switch kind {
+		case "access":
+			return map[string]any{
+				"symbol":           "pkg/a.go::Counter",
+				"reads":            []map[string]any{{"file_path": "pkg/r.go", "line": 12}},
+				"writes":           []map[string]any{{"file_path": "pkg/w.go", "line": 24}},
+				"truncated":        false,
+				"walk_incomplete":  nil,
+				"unrecorded_sites": 0,
+				"repository":       repoAttr,
+			}
+		case "writers":
+			return map[string]any{
+				"symbol":           "pkg/a.go::Counter",
+				"writers":          []map[string]any{{"file_path": "pkg/w.go", "line": 24}},
+				"writer_count":     1,
+				"total":            1,
+				"shown":            1,
+				"hidden":           0,
+				"truncated":        false,
+				"walk_incomplete":  nil,
+				"unrecorded_sites": 0,
+				"repository":       repoAttr,
+			}
+		case "clones":
+			return map[string]any{
+				"groups": map[string]any{
+					"items":       []map[string]any{{"hash": "abc123", "members": []string{"pkg/a.go::Foo", "pkg/b.go::Bar"}}},
+					"shown":       1,
+					"total":       1,
+					"hidden":      0,
+					"truncated":   false,
+					"tokens_used": 42,
+					"resolution":  "Available",
+				},
+				"repository": repoAttr,
+			}
+		case "repo-map", "repo_map":
+			return map[string]any{
+				"entries":          []map[string]any{{"path": "pkg/a.go", "symbol": "Counter", "rank": 0.91}},
+				"estimated_tokens": 64,
+				"truncated":        false,
+				"walk_incomplete":  nil,
+				"repository":       repoAttr,
+			}
+		default:
+			return nil
+		}
+	}
+	statusPayload := map[string]any{
+		"host_contract_version":   devmap.HostContractVersion,
+		"schema_version":          31,
+		"expected_schema_version": 31,
+		"schema_relation":         "current",
+		"reader_ready":            true,
+		"query_ready":             true,
+		"db_path":                 dbPath,
+		"generation_id":           3,
+		"node_count":              42,
+		"edge_count":              19,
+		"is_fresh":                true,
+		"repository":              repoAttr,
+	}
+
 	isMCP := len(args) > 0 && args[len(args)-1] == "mcp"
 	if !isMCP {
-		// CLI invocation: devmap --json <subcmd> ...
+		// CLI invocation: devmap --json <subcmd> ... or devmap <subcmd> --root ... --json ...
 		sub := ""
 		if len(args) >= 2 && args[0] == "--json" {
 			sub = args[1]
 		} else if len(args) >= 1 {
 			sub = args[0]
 		}
+		if len(args) >= 2 && args[1] == "--help" {
+			if mode == "unsupported-ext-cli" {
+				_, _ = fmt.Fprintf(os.Stderr, "error: unrecognized subcommand '%s'\n", sub)
+				os.Exit(2)
+			}
+			_, _ = fmt.Fprintf(os.Stdout, "Usage: devmap %s [--depth <N>] [--budget <N>] [--limit <N>]\n", sub)
+			os.Exit(0)
+		}
 		if sub == "status" {
 			record("cli_status")
-			_, _ = fmt.Fprintf(os.Stdout,
-				`{"host_contract_version":%d,"schema_version":29,"expected_schema_version":29,`+
-					`"schema_relation":"current","reader_ready":true,"query_ready":true,`+
-					`"db_path":%q,"generation_id":3,"node_count":42,"edge_count":19,"is_fresh":true}`+"\n",
-				devmap.HostContractVersion, filepath.Join(repoRoot, "index.db"))
+			b, _ := json.Marshal(statusPayload)
+			_, _ = os.Stdout.Write(append(b, '\n'))
 			os.Exit(0)
 		}
 		if sub == "routes" && (mode == "strict-routes-cli" || mode == "no-mcp-strict-routes") {
@@ -71,7 +150,18 @@ func TestDevmapExtWarmMCPHelperProcess(t *testing.T) {
 				}
 			}
 		}
+		if mode == "unsupported-ext-cli" && (sub == "access" || sub == "writers" || sub == "clones") {
+			_, _ = fmt.Fprintf(os.Stderr, "error: unrecognized subcommand '%s'\n", sub)
+			os.Exit(2)
+		}
 		record("cli_query")
+		if mode == "parity" || mode == "unsupported-ext-mcp" {
+			if p := parityPayload(sub); p != nil {
+				b, _ := json.Marshal(p)
+				_, _ = os.Stdout.Write(append(b, '\n'))
+				os.Exit(0)
+			}
+		}
 		_, _ = fmt.Fprintf(os.Stdout, `{"via":"cli","subcommand":%q}`+"\n", sub)
 		os.Exit(0)
 	}
@@ -91,11 +181,6 @@ func TestDevmapExtWarmMCPHelperProcess(t *testing.T) {
 		writeMu.Lock()
 		_, _ = os.Stdout.Write(b)
 		writeMu.Unlock()
-	}
-
-	repoAttr := map[string]any{
-		"root":  repoRoot,
-		"store": filepath.Join(repoRoot, "index.db"),
 	}
 
 	for scanner.Scan() {
@@ -124,15 +209,50 @@ func TestDevmapExtWarmMCPHelperProcess(t *testing.T) {
 			toolName, _ := params["name"].(string)
 			toolArgs, _ := params["arguments"].(map[string]any)
 
-			structured := map[string]any{
-				"via":        "mcp",
-				"tool":       toolName,
-				"repository": repoAttr,
+			if (mode == "unsupported-ext-mcp" || mode == "unsupported-ext-cli") &&
+				(toolName == "devmap_access" || toolName == "devmap_writers" || toolName == "devmap_clones" || toolName == "devmap_repo_map") {
+				writeJSON(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      id,
+					"error": map[string]any{
+						"code":    -32602,
+						"message": fmt.Sprintf("unknown tool '%s'", toolName),
+					},
+				})
+				continue
 			}
-			if mode == "oversized" {
-				structured["blob"] = strings.Repeat("a", DefaultMaxOutputBytes+1024)
-			} else if content, ok := toolArgs["content"].(string); ok && content != "" {
-				structured["content_len"] = len(content)
+
+			var structured map[string]any
+			switch toolName {
+			case "devmap_status":
+				record("mcp_status")
+				structured = statusPayload
+			default:
+				record("mcp_query")
+				if mode == "parity" {
+					switch toolName {
+					case "devmap_access":
+						structured = parityPayload("access")
+					case "devmap_writers":
+						structured = parityPayload("writers")
+					case "devmap_clones":
+						structured = parityPayload("clones")
+					case "devmap_repo_map":
+						structured = parityPayload("repo_map")
+					}
+				}
+				if structured == nil {
+					structured = map[string]any{
+						"via":        "mcp",
+						"tool":       toolName,
+						"repository": repoAttr,
+					}
+					if mode == "oversized" {
+						structured["blob"] = strings.Repeat("a", DefaultMaxOutputBytes+1024)
+					} else if content, ok := toolArgs["content"].(string); ok && content != "" {
+						structured["content_len"] = len(content)
+					}
+				}
 			}
 			writeJSON(map[string]any{
 				"jsonrpc": "2.0",
@@ -390,4 +510,212 @@ func BenchmarkRunWarmVsCLI(b *testing.B) {
 		b.ReportMetric(float64(after["cli_query"]-before["cli_query"])/float64(b.N), "query-spawns/op")
 		b.ReportMetric(float64(after["mcp"]), "mcp-spawns")
 	})
+}
+
+func TestToAdvancedQueryMapsAll13ExtendedKinds(t *testing.T) {
+	for _, kind := range ExtendedKinds() {
+		advQ, ok := toAdvancedQuery(Query{Kind: kind, Query: "pkg/a.go::Counter"})
+		if !ok || advQ.Kind != kind {
+			t.Fatalf("toAdvancedQuery(%s) = (%+v, %t), want ok=true", kind, advQ, ok)
+		}
+	}
+}
+
+func TestDevmapExtWarmParityForAccessWritersClonesRepoMap(t *testing.T) {
+	if devmap.ValidateAdvancedQuery(devmap.AdvancedQuery{Kind: QueryAccess, Query: "pkg/a.go::Counter"}) != nil {
+		t.Skip("dc/devmap pin predates QueryAccess/QueryWriters/QueryClones/QueryRepoMap warm routing")
+	}
+
+	warmBin, warmRoot, warmCountFile := makeWarmHelperBinary(t, "parity")
+	// Point both clients at the same repo root so repository.root and db_path
+	// are byte-for-byte identical between warm MCP and cold CLI.
+	cliCountFile := filepath.Join(t.TempDir(), "cli-spawns.log")
+	cliBin := filepath.Join(t.TempDir(), "devmap-cli")
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	script := fmt.Sprintf(
+		"#!/bin/sh\n"+
+			"export GO_WANT_DEVMAPEXT_WARM_HELPER=1\n"+
+			"export DEVMAPEXT_HELPER_MODE=%q\n"+
+			"export DEVMAPEXT_HELPER_COUNT_FILE=%q\n"+
+			"export DEVMAPEXT_HELPER_ROOT=%q\n"+
+			"exec %q -test.run=^TestDevmapExtWarmMCPHelperProcess$ -- \"$@\"\n",
+		"parity", cliCountFile, warmRoot, exe,
+	)
+	if err := os.WriteFile(cliBin, []byte(script), 0o700); err != nil { // #nosec G306 -- test executable
+		t.Fatalf("write cli helper: %v", err)
+	}
+
+	warmClient := devmap.New(warmBin, warmRoot)
+	warmClient.EnableWarmMCP()
+	t.Cleanup(func() { _ = warmClient.Close() })
+	cliClient := devmap.New(cliBin, warmRoot)
+
+	queries := []Query{
+		{Kind: QueryAccess, Query: "pkg/a.go::Counter", Depth: 2, Budget: 2000, Limit: 25},
+		{Kind: QueryWriters, Query: "pkg/a.go::Counter", Depth: 1, Budget: 2000, Limit: 25},
+		{Kind: QueryClones, File: "pkg/a.go", Budget: 1500},
+		{Kind: QueryRepoMap, Targets: []string{"pkg/a.go"}, Budget: 2000, MinConfidence: 0.7},
+	}
+
+	ctx := context.Background()
+	for _, q := range queries {
+		t.Run(string(q.Kind), func(t *testing.T) {
+			warmRes, err := Run(ctx, warmClient, q)
+			if err != nil {
+				t.Fatalf("warm Run(%s) failed: %v", q.Kind, err)
+			}
+			cliRes, err := Run(ctx, cliClient, q)
+			if err != nil {
+				t.Fatalf("cli Run(%s) failed: %v", q.Kind, err)
+			}
+			if !bytes.Equal(warmRes.Data, cliRes.Data) {
+				t.Fatalf("%s warm vs CLI data mismatch:\nwarm: %s\ncli:  %s", q.Kind, warmRes.Data, cliRes.Data)
+			}
+			if !reflect.DeepEqual(warmRes.Index, cliRes.Index) {
+				t.Fatalf("%s warm vs CLI Index mismatch:\nwarm: %+v\ncli:  %+v", q.Kind, warmRes.Index, cliRes.Index)
+			}
+		})
+	}
+
+	warmCounts := readSpawnCounts(warmCountFile)
+	if warmCounts["mcp"] != 1 {
+		t.Fatalf("warm mcp spawns = %d, want 1", warmCounts["mcp"])
+	}
+	if warmCounts["cli_status"] != 0 || warmCounts["cli_query"] != 0 {
+		t.Fatalf("expected 0 cold devmap CLI spawns on warm session, got %v", warmCounts)
+	}
+	if warmCounts["mcp_status"] != len(queries)*2 {
+		t.Fatalf("expected %d warm mcp_status calls (before+after), got %v", len(queries)*2, warmCounts)
+	}
+	if warmCounts["mcp_query"] != len(queries) {
+		t.Fatalf("expected %d warm mcp_query calls, got %v", len(queries), warmCounts)
+	}
+
+	cliCounts := readSpawnCounts(cliCountFile)
+	if cliCounts["cli_status"] != len(queries)*2 || cliCounts["cli_query"] != len(queries) {
+		t.Fatalf("expected %d cli_status + %d cli_query spawns on cold CLI, got %v", len(queries)*2, len(queries), cliCounts)
+	}
+}
+
+func TestDevmapExtWarmFallbackWhenToolUnsupported(t *testing.T) {
+	t.Run("falls_back_to_cli_when_mcp_omits_tools", func(t *testing.T) {
+		bin, root, countFile := makeWarmHelperBinary(t, "unsupported-ext-mcp")
+		client := devmap.New(bin, root)
+		client.EnableWarmMCP()
+		t.Cleanup(func() { _ = client.Close() })
+
+		for _, q := range []Query{
+			{Kind: QueryAccess, Query: "pkg/a.go::Counter", Budget: 2000},
+			{Kind: QueryWriters, Query: "pkg/a.go::Counter", Budget: 2000},
+			{Kind: QueryClones, File: "pkg/a.go", Budget: 1500},
+			{Kind: QueryRepoMap, Targets: []string{"pkg/a.go"}, Budget: 2000},
+		} {
+			res, err := Run(context.Background(), client, q)
+			if err != nil {
+				t.Fatalf("Run(%s) fallback failed: %v", q.Kind, err)
+			}
+			if len(res.Data) == 0 || res.Index == nil || res.Index.GenerationID != 3 {
+				t.Fatalf("unexpected fallback result for %s: %+v", q.Kind, res)
+			}
+		}
+		counts := readSpawnCounts(countFile)
+		if counts["cli_query"] != 4 {
+			t.Fatalf("expected 4 CLI query fallbacks, got %v", counts)
+		}
+	})
+
+	t.Run("returns_ErrSubcommandUnsupported_when_both_mcp_and_cli_omit_subcommand", func(t *testing.T) {
+		bin, root, _ := makeWarmHelperBinary(t, "unsupported-ext-cli")
+		client := devmap.New(bin, root)
+		client.EnableWarmMCP()
+		t.Cleanup(func() { _ = client.Close() })
+
+		for _, q := range []Query{
+			{Kind: QueryAccess, Query: "pkg/a.go::Counter"},
+			{Kind: QueryWriters, Query: "pkg/a.go::Counter"},
+			{Kind: QueryClones, File: "pkg/a.go"},
+		} {
+			_, err := Run(context.Background(), client, q)
+			if !errors.Is(err, ErrSubcommandUnsupported) {
+				t.Fatalf("Run(%s) err = %v, want ErrSubcommandUnsupported", q.Kind, err)
+			}
+		}
+	})
+}
+
+// BenchmarkDevmapExtWarmRouting measures interleaved warm-vs-cold execution
+// for access, writers, clones, and repo_map, reporting cold devmap subprocesses
+// per op alongside warm and cold min latency and memory allocations (-benchmem).
+func BenchmarkDevmapExtWarmRouting(b *testing.B) {
+	if devmap.ValidateAdvancedQuery(devmap.AdvancedQuery{Kind: QueryAccess, Query: "pkg/a.go::Counter"}) != nil {
+		b.Skip("dc/devmap pin predates QueryAccess/QueryWriters/QueryClones/QueryRepoMap warm routing")
+	}
+
+	queries := []Query{
+		{Kind: QueryAccess, Query: "pkg/a.go::Counter", Depth: 2, Budget: 2000, Limit: 25},
+		{Kind: QueryWriters, Query: "pkg/a.go::Counter", Depth: 1, Budget: 2000, Limit: 25},
+		{Kind: QueryClones, File: "pkg/a.go", Budget: 1500},
+		{Kind: QueryRepoMap, Targets: []string{"pkg/a.go"}, Budget: 2000, MinConfidence: 0.7},
+	}
+
+	for _, q := range queries {
+		b.Run(string(q.Kind), func(b *testing.B) {
+			warmBin, warmRoot, warmCountFile := makeWarmHelperBinary(b, "parity")
+			cliBin, cliRoot, cliCountFile := makeWarmHelperBinary(b, "parity")
+
+			warmClient := devmap.New(warmBin, warmRoot)
+			warmClient.EnableWarmMCP()
+			b.Cleanup(func() { _ = warmClient.Close() })
+			cliClient := devmap.New(cliBin, cliRoot)
+
+			ctx := context.Background()
+			// Warm up the persistent MCP session once outside the measured loop.
+			if _, err := Run(ctx, warmClient, q); err != nil {
+				b.Fatalf("warm warmup Run(%s): %v", q.Kind, err)
+			}
+			if _, err := Run(ctx, cliClient, q); err != nil {
+				b.Fatalf("cli warmup Run(%s): %v", q.Kind, err)
+			}
+
+			warmBefore := readSpawnCounts(warmCountFile)
+			cliBefore := readSpawnCounts(cliCountFile)
+
+			var warmMin, coldMin time.Duration
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				t0 := time.Now()
+				if _, err := Run(ctx, warmClient, q); err != nil {
+					b.Fatalf("warm Run(%s): %v", q.Kind, err)
+				}
+				dWarm := time.Since(t0)
+
+				t1 := time.Now()
+				if _, err := Run(ctx, cliClient, q); err != nil {
+					b.Fatalf("cli Run(%s): %v", q.Kind, err)
+				}
+				dCold := time.Since(t1)
+
+				if warmMin == 0 || dWarm < warmMin {
+					warmMin = dWarm
+				}
+				if coldMin == 0 || dCold < coldMin {
+					coldMin = dCold
+				}
+			}
+			b.StopTimer()
+
+			warmAfter := readSpawnCounts(warmCountFile)
+			cliAfter := readSpawnCounts(cliCountFile)
+			warmColdSpawns := (warmAfter["cli_status"] - warmBefore["cli_status"]) + (warmAfter["cli_query"] - warmBefore["cli_query"])
+			cliColdSpawns := (cliAfter["cli_status"] - cliBefore["cli_status"]) + (cliAfter["cli_query"] - cliBefore["cli_query"])
+
+			b.ReportMetric(float64(warmColdSpawns)/float64(b.N), "warm-cold-spawns/op")
+			b.ReportMetric(float64(cliColdSpawns)/float64(b.N), "cli-cold-spawns/op")
+			b.ReportMetric(float64(warmMin.Nanoseconds())/1e6, "warm-min-ms")
+			b.ReportMetric(float64(coldMin.Nanoseconds())/1e6, "cold-min-ms")
+		})
+	}
 }

@@ -216,7 +216,7 @@ func TestAdvRestoreSensitiveLogScrubsFrameAndNoticeDropsSignedReasoning(t *testi
 // the oldest messages, which is itself an edit of the prefix of what survives,
 // so the practical cost is bounded; the frame still should not silently reset.)
 func TestAdvFrameSurvivesTheRetentionTrim(t *testing.T) {
-	store := NewStore(t.TempDir())
+	store := newTestStore(t, t.TempDir())
 	store.setLimits(6000, 0)
 	id := newID(t)
 
@@ -240,7 +240,7 @@ func TestAdvFrameSurvivesTheRetentionTrim(t *testing.T) {
 	if report.TrimmedTurns == 0 {
 		t.Fatal("the fixture was not trimmed, so the test says nothing")
 	}
-	restored, _, err := NewStore(store.Dir()).Load(id)
+	restored, _, err := newTestStore(t, store.Dir()).Load(id)
 	if err != nil {
 		t.Fatal(err)
 	}

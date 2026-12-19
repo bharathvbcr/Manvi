@@ -24,13 +24,16 @@
 package credentials
 
 import (
+	"crypto/subtle"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"runtime"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/awnumar/memguard"
 )
@@ -81,8 +84,79 @@ const Redacted = "[redacted]"
 // runtime.AddCleanup destroys the buffer and returns its mlocked pages to the
 // OS, without ever destroying a buffer while a concurrent Reveal or RevealBytes
 // call is reading it.
+// AllowUnlockedCredentialsEnv is the explicit, disabled-by-default opt-in
+// environment variable for constrained containers whose runtime forbids raising
+// RLIMIT_MEMLOCK. When set to a truthy value ("1", "true", "yes") and mlock is
+// unavailable, credentials are held in zeroized byte slices scrubbed on Close
+// and GC cleanup rather than failing closed with ErrLockedMemory.
+const AllowUnlockedCredentialsEnv = "MANVI_ALLOW_UNLOCKED_CREDENTIALS"
+
+// allowUnlockedCredentials gates unlocked zeroized fallback. Strictly false by
+// default so fail-closed ErrLockedMemory semantics remain the invariant.
+var allowUnlockedCredentials atomic.Bool
+
+// SetAllowUnlockedCredentials explicitly enables or disables the unlocked
+// zeroized credential fallback for constrained containers.
+func SetAllowUnlockedCredentials(allow bool) {
+	allowUnlockedCredentials.Store(allow)
+}
+
+// AllowUnlockedCredentialsEnabled reports whether explicit unlocked fallback is active.
+func AllowUnlockedCredentialsEnabled() bool {
+	return allowUnlockedCredentials.Load()
+}
+
+// ConfigureUnlockedCredentials enables the unlocked zeroized fallback when
+// flagEnabled is true or MANVI_ALLOW_UNLOCKED_CREDENTIALS is set to 1/true/yes.
+// When enabled, it emits an audible security warning to warn (if non-nil).
+func ConfigureUnlockedCredentials(flagEnabled bool, warn io.Writer) bool {
+	enabled := flagEnabled || parseEnvOptIn(os.Getenv(AllowUnlockedCredentialsEnv))
+	SetAllowUnlockedCredentials(enabled)
+	if enabled && warn != nil {
+		_, _ = fmt.Fprintf(
+			warn,
+			"manvi: WARNING: unlocked credential fallback enabled (%s / --allow-unlocked-credentials); credentials may be held in zeroized unlocked memory (pageable to swap or core dumps) when RLIMIT_MEMLOCK is unavailable. Raise RLIMIT_MEMLOCK (--ulimit memlock=-1:-1 or ulimit -l) whenever possible.\n",
+			AllowUnlockedCredentialsEnv,
+		)
+	}
+	return enabled
+}
+
+func parseEnvOptIn(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+func zeroBytes(b []byte) {
+	clear(b)
+}
+
 type lockedHandle struct {
-	buf *memguard.LockedBuffer
+	mu       sync.RWMutex
+	buf      *memguard.LockedBuffer
+	unlocked []byte // non-nil only when explicit unlocked opt-in was active
+	wiped    bool
+}
+
+func (h *lockedHandle) close() {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.wiped = true
+	if h.buf != nil {
+		h.buf.Destroy()
+		h.buf = nil
+	}
+	if h.unlocked != nil {
+		zeroBytes(h.unlocked)
+		h.unlocked = nil
+	}
 }
 
 type Secret struct {
@@ -135,6 +209,13 @@ func seal(value, source string) (Secret, error) {
 		}
 	})
 	if err != nil {
+		if errors.Is(err, ErrLockedMemory) && AllowUnlockedCredentialsEnabled() {
+			raw := make([]byte, len(value))
+			copy(raw, value)
+			h := &lockedHandle{unlocked: raw}
+			runtime.AddCleanup(h, zeroBytes, raw)
+			return Secret{handle: h, source: source, length: len(value)}, nil
+		}
 		return Secret{}, fmt.Errorf("credentials: sealing the credential from %s: %w", source, err)
 	}
 	buf.Move([]byte(value))
@@ -146,14 +227,37 @@ func seal(value, source string) (Secret, error) {
 	return Secret{handle: h, source: source, length: len(value)}, nil
 }
 
-// bytes returns the credential slice inside the frozen locked buffer without
-// entering guarded or acquiring memguardSlot. Callers must keep s.handle alive
-// for as long as the returned slice is read.
+// Close explicitly destroys the secret's locked buffer or zeroes its unlocked
+// byte slice immediately instead of waiting for garbage collection.
+func (s Secret) Close() {
+	if s.handle != nil {
+		s.handle.close()
+	}
+}
+
+// bytes returns the credential slice inside the frozen locked buffer (or
+// explicit unlocked zeroized buffer) without entering guarded or acquiring
+// memguardSlot. Callers must keep s.handle alive for as long as the returned
+// slice is read.
 func (s Secret) bytes() ([]byte, error) {
 	if s.err != nil {
 		return nil, s.err
 	}
-	if s.handle == nil || s.handle.buf == nil || !s.handle.buf.IsAlive() {
+	if s.handle == nil {
+		return nil, fmt.Errorf("credentials: reading the credential from %s: %w", s.source, errSecretWiped)
+	}
+	s.handle.mu.RLock()
+	defer s.handle.mu.RUnlock()
+	if s.handle.wiped {
+		return nil, fmt.Errorf("credentials: reading the credential from %s: %w", s.source, errSecretWiped)
+	}
+	if s.handle.unlocked != nil {
+		if len(s.handle.unlocked) == 0 {
+			return nil, fmt.Errorf("credentials: reading the credential from %s: %w", s.source, errSecretWiped)
+		}
+		return s.handle.unlocked, nil
+	}
+	if s.handle.buf == nil || !s.handle.buf.IsAlive() {
 		return nil, fmt.Errorf("credentials: reading the credential from %s: %w", s.source, errSecretWiped)
 	}
 	raw := s.handle.buf.Bytes()
@@ -163,13 +267,22 @@ func (s Secret) bytes() ([]byte, error) {
 	return raw, nil
 }
 
-// matches reports whether s holds a live locked buffer from source whose bytes
+// matches reports whether s holds a live buffer from source whose bytes
 // equal value.
 func (s Secret) matches(source string, value []byte) bool {
-	if s.source != source || s.handle == nil || s.handle.buf == nil {
+	if s.source != source || s.handle == nil {
 		return false
 	}
-	ok := s.handle.buf.IsAlive() && s.handle.buf.EqualTo(value)
+	s.handle.mu.RLock()
+	var ok bool
+	if !s.handle.wiped {
+		if s.handle.unlocked != nil {
+			ok = subtle.ConstantTimeCompare(s.handle.unlocked, value) == 1
+		} else if s.handle.buf != nil {
+			ok = s.handle.buf.IsAlive() && s.handle.buf.EqualTo(value)
+		}
+	}
+	s.handle.mu.RUnlock()
 	runtime.KeepAlive(s.handle)
 	return ok
 }
@@ -1117,27 +1230,66 @@ func (r *Resolver) Statuses() []Status {
 // reach — a provider that echoes a key back inside an error body, a subprocess
 // that prints its own environment, a stack trace assembled by something outside
 // this program.
+type scrubEntry struct {
+	locked   *memguard.LockedBuffer
+	unlocked []byte
+}
+
+func (e *scrubEntry) equalTo(raw []byte) bool {
+	if e == nil {
+		return false
+	}
+	if e.unlocked != nil {
+		return subtle.ConstantTimeCompare(e.unlocked, raw) == 1
+	}
+	return e.locked != nil && e.locked.EqualTo(raw)
+}
+
+func (e *scrubEntry) Size() int {
+	if e == nil {
+		return 0
+	}
+	if e.unlocked != nil {
+		return len(e.unlocked)
+	}
+	if e.locked != nil {
+		return e.locked.Size()
+	}
+	return 0
+}
+
+func (e *scrubEntry) String() string {
+	if e == nil {
+		return ""
+	}
+	if e.unlocked != nil {
+		return string(e.unlocked)
+	}
+	if e.locked != nil {
+		return e.locked.String()
+	}
+	return ""
+}
+
+func (e *scrubEntry) Destroy() {
+	if e == nil {
+		return
+	}
+	if e.locked != nil {
+		e.locked.Destroy()
+		e.locked = nil
+	}
+	if e.unlocked != nil {
+		zeroBytes(e.unlocked)
+		e.unlocked = nil
+	}
+}
+
 type Scrubber struct {
 	mu sync.RWMutex
-	// values are held in guarded, mlocked buffers rather than as strings.
-	//
-	// This matters more than the Secret type does. A Scrubber keeps every
-	// credential it watches for the lifetime of the process — that is its job —
-	// so before this it held the longest-lived plaintext copy in the program,
-	// and sealing Secret while this held strings would have been ceremony.
-	//
-	// Clean runs on every rendered line, every appended log payload and every
-	// tool result, so opening an enclave per call was not an option. It does
-	// not have to: LockedBuffer.String is a view into the guarded page, not a
-	// copy, so the match reads the plaintext in place. The buffers are frozen
-	// (read-only) and destroyed by Purge at exit.
-	//
-	// The slice itself is copy-on-write: Watch builds a new sorted slice and
-	// swaps it in under mu, and never writes to one it has published. Clean
-	// copies the header under the read lock and walks it unlocked, because it
-	// is on every hot path and must not hold the lock across a search of the
-	// text.
-	values []*memguard.LockedBuffer
+	// values are held in guarded, mlocked buffers (or zeroized unlocked slices
+	// when explicit container opt-in is active) rather than as strings.
+	values []*scrubEntry
 	// unarmed is why a value this scrubber was asked to watch is not among
 	// values — it could not be opened, or there was no locked memory to hold
 	// it — or why values themselves are gone. Once set it stays set: the
@@ -1202,20 +1354,29 @@ func (s *Scrubber) Watch(secret Secret) {
 		// it wipes its source, and the source here is the buffer Enclave.Open
 		// returned, which memguard hands back read-only. Writing to it is a
 		// SIGBUS on a guarded page — a fault at the wipe, not at the mistake.
+		var entry *scrubEntry
 		buf, err := guarded(pagesFor(len(raw)), func() *memguard.LockedBuffer {
 			return memguard.NewBuffer(len(raw))
 		}, func(late *memguard.LockedBuffer) { late.Destroy() })
 		if err != nil {
-			return err
+			if errors.Is(err, ErrLockedMemory) && AllowUnlockedCredentialsEnabled() {
+				cp := make([]byte, len(raw))
+				copy(cp, raw)
+				entry = &scrubEntry{unlocked: cp}
+			} else {
+				return err
+			}
+		} else {
+			buf.Copy(raw)
+			buf.Freeze()
+			entry = &scrubEntry{locked: buf}
 		}
-		buf.Copy(raw)
-		buf.Freeze()
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		// Another Watch may have published the same value while this one built
 		// its buffer, so the check is made again, now that nothing can race it.
 		if s.watchingLocked(raw) {
-			buf.Destroy()
+			entry.Destroy()
 			return nil
 		}
 		// Publish a new slice rather than appending to and sorting the one
@@ -1224,9 +1385,9 @@ func (s *Scrubber) Watch(secret Secret) {
 		// out is never written again. Longest first, so a key that contains
 		// another key's prefix is replaced whole rather than leaving a tail
 		// behind.
-		next := make([]*memguard.LockedBuffer, len(s.values), len(s.values)+1)
+		next := make([]*scrubEntry, len(s.values), len(s.values)+1)
 		copy(next, s.values)
-		next = append(next, buf)
+		next = append(next, entry)
 		sort.Slice(next, func(i, j int) bool { return next[i].Size() > next[j].Size() })
 		s.values = next
 		return nil
@@ -1236,6 +1397,17 @@ func (s *Scrubber) Watch(secret Secret) {
 		s.markUnarmed(fmt.Errorf("credentials: the scrubber could not watch the value from %s: %w", secret.Source(), err))
 		s.mu.Unlock()
 	}
+}
+
+// Close destroys all locked buffers and zeroes all unlocked byte slices held by
+// this scrubber.
+func (s *Scrubber) Close() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.values {
+		s.values[i].Destroy()
+	}
+	s.values = nil
 }
 
 // watching reports whether raw is already among the watched values.
@@ -1248,7 +1420,7 @@ func (s *Scrubber) watching(raw []byte) bool {
 // watchingLocked is watching for a caller that holds s.mu.
 func (s *Scrubber) watchingLocked(raw []byte) bool {
 	for _, existing := range s.values {
-		if existing.EqualTo(raw) {
+		if existing.equalTo(raw) {
 			return true
 		}
 	}
@@ -1391,8 +1563,6 @@ func (s *Scrubber) Clean(text string) string {
 		return withheld(unarmed)
 	}
 	for _, v := range values {
-		// v.String() is a view into the guarded page, so the credential is
-		// never copied onto the heap to be searched for.
 		needle := v.String()
 		if needle == "" {
 			s.mu.Lock()
