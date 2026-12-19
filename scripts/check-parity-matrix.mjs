@@ -62,27 +62,32 @@ export const INGESTIBLE_DIMENSIONS = [
   "secret_containment",
 ];
 
+export const VERIFICATION_PATH_DIMENSIONS = [
+  "tool_call_reliability",
+  "secret_containment",
+];
+
 const VALID_CATEGORIES = new Set(["internal", "competitor"]);
 const VALID_STATUSES = new Set(["verified", "unverified"]);
 const VALID_SOURCE_TYPES = new Set(["public_doc", "reproduced_run"]);
+const VALID_VERIFICATION_MODES = new Set(["local_deterministic", "external_zero_spend"]);
 const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
-const SEMVER_TAG_RE =
-  /^v?(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
-const COMMIT_SHA_RE = /^[0-9a-f]{7,40}$/;
+const HEX_SHA_RE = /^[0-9a-f]{7,40}$/i;
+const SEMVER_TAG_RE = /^(?:[a-z][a-z0-9._-]*[-/@])?v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 const PUBLISHED_MANIFEST_REF_RE = /^bench\/published\/([^/]+)\/summary\.json$/;
 
 /**
- * Validates that a pinned version is either a semantic release tag (e.g. v1.2.3
- * or 0.86.1) or a 7-to-40-character lowercase hexadecimal commit SHA.
- * Rejects generic doc labels such as "claude-code docs" or "aider docs".
+ * Validates that a pinned_version is either a semantic release tag
+ * (e.g. "v2.1.353", "rust-v0.179.0", "1.0.0") or a 7-to-40-character
+ * hexadecimal commit SHA (e.g. "d995ce9371fa"). Rejects generic doc labels.
  *
  * @param {unknown} value
  * @returns {boolean}
  */
 export function isValidPinnedVersion(value) {
-  if (typeof value !== "string") return false;
-  if (value.trim() !== value || value.length === 0) return false;
-  return SEMVER_TAG_RE.test(value) || COMMIT_SHA_RE.test(value);
+  if (typeof value !== "string" || value.length === 0) return false;
+  if (/\s/.test(value)) return false;
+  return HEX_SHA_RE.test(value) || SEMVER_TAG_RE.test(value);
 }
 
 /**
@@ -192,6 +197,82 @@ function loadPublishedManifest(sourceRef, repoRoot, cache) {
     };
     cache.set(absPath, res);
     return res;
+  }
+}
+
+/**
+ * Validates a clean POSIX expected_manifest_path under bench/published/<run_id>/summary.json.
+ * @param {unknown} value
+ * @returns {string | null}
+ */
+function validateExpectedManifestPath(value) {
+  if (typeof value !== "string" || value.trim().length === 0) {
+    return 'missing or empty "expected_manifest_path"';
+  }
+  const trimmed = value.trim();
+  if (trimmed !== value || trimmed.startsWith("/") || trimmed.includes("\\")) {
+    return `"expected_manifest_path" must be a clean POSIX repo-relative path, got ${JSON.stringify(value)}`;
+  }
+  const segments = trimmed.split("/");
+  if (segments.some((seg) => seg === "" || seg === "." || seg === "..")) {
+    return `"expected_manifest_path" must not contain empty or traversal segments, got ${JSON.stringify(value)}`;
+  }
+  if (
+    segments.length < 4 ||
+    segments[0] !== "bench" ||
+    segments[1] !== "published" ||
+    segments[segments.length - 1] !== "summary.json"
+  ) {
+    return `"expected_manifest_path" must match "bench/published/<run_id>/summary.json", got ${JSON.stringify(value)}`;
+  }
+  return null;
+}
+
+/**
+ * Validates a structured verification_path object.
+ * @param {unknown} vp
+ * @param {string} prefix
+ * @param {string | null} repoRoot
+ * @param {string[]} errors
+ */
+function validateVerificationPath(vp, prefix, repoRoot, errors) {
+  if (typeof vp !== "object" || vp === null || Array.isArray(vp)) {
+    errors.push(`${prefix}: "verification_path" must be an object`);
+    return;
+  }
+  const obj = /** @type {Record<string, unknown>} */ (vp);
+  if (typeof obj.mode !== "string" || !VALID_VERIFICATION_MODES.has(obj.mode)) {
+    errors.push(
+      `${prefix}: verification_path "mode" must be one of ${[...VALID_VERIFICATION_MODES].join(", ")}, got ${JSON.stringify(obj.mode)}`
+    );
+  }
+  if (obj.zero_spend !== true) {
+    errors.push(`${prefix}: verification_path "zero_spend" must be true`);
+  }
+  if (typeof obj.command !== "string" || obj.command.trim().length === 0) {
+    errors.push(`${prefix}: verification_path is missing required non-empty "command"`);
+  }
+  const manifestErr = validateExpectedManifestPath(obj.expected_manifest_path);
+  if (manifestErr) {
+    errors.push(`${prefix}: verification_path has ${manifestErr}`);
+  }
+  if (obj.suite_refs !== undefined) {
+    if (!Array.isArray(obj.suite_refs) || obj.suite_refs.length === 0) {
+      errors.push(`${prefix}: verification_path "suite_refs" must be a non-empty array when provided`);
+    } else {
+      for (const ref of obj.suite_refs) {
+        if (typeof ref !== "string" || /^https?:\/\//i.test(ref.trim())) {
+          errors.push(
+            `${prefix}: verification_path "suite_refs" entries must be repo-relative paths, got ${JSON.stringify(ref)}`
+          );
+          continue;
+        }
+        const refErr = validateSourceRef(ref, repoRoot);
+        if (refErr) {
+          errors.push(`${prefix}: verification_path suite_ref ${refErr}`);
+        }
+      }
+    }
   }
 }
 
@@ -366,7 +447,7 @@ export function validateParityMatrix(data, options = {}) {
           errors.push(`${prefix}: verified cell is missing required non-empty "pinned_version"`);
         } else if (!isValidPinnedVersion(c.pinned_version)) {
           errors.push(
-            `${prefix}: verified cell has invalid "pinned_version" ${JSON.stringify(c.pinned_version)} (expected semantic release tag like "v1.2.3" or 7-40 char lowercase hex commit SHA)`
+            `${prefix}: verified cell has invalid "pinned_version" ${JSON.stringify(c.pinned_version)} (expected a semantic release tag such as "v1.2.3" or a 7-40 character hex commit SHA)`
           );
         }
         if (!isValidIsoDate(c.verified_date)) {
@@ -414,6 +495,21 @@ export function validateParityMatrix(data, options = {}) {
             }
           }
         }
+      }
+
+      const requiresVerificationPath =
+        VERIFICATION_PATH_DIMENSIONS.includes(dimId) &&
+        !(c.status === "verified" && c.source_type === "reproduced_run");
+      if (requiresVerificationPath) {
+        if (c.verification_path === undefined) {
+          errors.push(
+            `${prefix}: missing required "verification_path" (required for ${dimId} unless verified by a reproduced_run)`
+          );
+        } else {
+          validateVerificationPath(c.verification_path, prefix, repoRoot, errors);
+        }
+      } else if (c.verification_path !== undefined) {
+        validateVerificationPath(c.verification_path, prefix, repoRoot, errors);
       }
     }
   }
@@ -743,9 +839,49 @@ export function renderParityMatrixMarkdown(data) {
   }
 
   lines.push("");
+  lines.push("## Verification Paths");
+  lines.push("");
+  lines.push(
+    "Every `tool_call_reliability` and `secret_containment` cell without a committed `reproduced_run` manifest records a reproducible, zero-spend local verification path and its expected manifest path under `bench/published/`."
+  );
+  lines.push("");
+
+  const verificationRows = [];
+  for (const tool of data.tools) {
+    for (const dim of data.dimensions) {
+      const cell = cellLookup.get(`${tool.id}::${dim.id}`);
+      if (cell && cell.verification_path) {
+        verificationRows.push({ tool, dim, vp: cell.verification_path });
+      }
+    }
+  }
+
+  if (verificationRows.length === 0) {
+    lines.push("All verification-path cells are backed by committed `reproduced_run` artifacts.");
+  } else {
+    lines.push("| Tool | Dimension | Mode | Zero-spend command | Expected manifest | Suite refs |");
+    lines.push("| --- | --- | --- | --- | --- | --- |");
+    for (const { tool, dim, vp } of verificationRows) {
+      const refs = Array.isArray(vp.suite_refs) && vp.suite_refs.length > 0
+        ? vp.suite_refs
+            .map((ref) => {
+              const { label, href } = formatSourceLink(ref);
+              return `[${escapeCell(label)}](${href})`;
+            })
+            .join(", ")
+        : "—";
+      lines.push(
+        `| ${escapeCell(tool.name)} | ${escapeCell(dim.name)} | \`${escapeCell(vp.mode)}\` | \`${escapeCell(vp.command)}\` | \`${escapeCell(vp.expected_manifest_path)}\` | ${refs} |`
+      );
+    }
+  }
+
+  lines.push("");
   lines.push("## Updating This Matrix");
   lines.push("");
-  lines.push("1. Edit `docs/parity/harness.json` and update the target cell with `status: \"verified\"`, `summary`, `pinned_version` (semver release tag or 7-40 char lowercase hex commit SHA), `verified_date` (`YYYY-MM-DD`), `source_type` (`public_doc` or `reproduced_run`), and `source_ref` (HTTPS URL or repo-relative benchmark/doc path such as `bench/published/<run_id>/summary.json`).");
+  lines.push(
+    "1. Edit `docs/parity/harness.json` and update the target cell with `status: \"verified\"`, `summary`, a strict `pinned_version` (semantic release tag such as `v1.2.3` or 7–40 character hex commit SHA), `verified_date` (`YYYY-MM-DD`), `source_type` (`public_doc` or `reproduced_run`), and `source_ref` (HTTPS URL or repo-relative benchmark/doc path such as `bench/published/<run_id>/summary.json`). For `tool_call_reliability` and `secret_containment`, either cite a `reproduced_run` or keep a zero-spend `verification_path`."
+  );
   lines.push("2. Or commit a validated v1 manifest under `bench/published/<run_id>/summary.json` and run `npm run sync:parity-manifests` to promote matching `tool_call_reliability` and `secret_containment` cells and regenerate `docs/parity/harness.md`, `docs/COMPARISON.md`, and `README.md`.");
   lines.push("3. Run `npm run gen:parity-matrix` to regenerate `docs/parity/harness.md`.");
   lines.push("4. Run `npm run check:parity-matrix` and `npm run check:benchmark-docs` to verify schema compliance and zero Markdown drift.");

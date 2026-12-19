@@ -2,6 +2,7 @@ package devcouncil
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
+	"github.com/bharathvbcr/Manvi/manvi/internal/winpath"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
@@ -490,9 +492,15 @@ func leaseShimDir(dir string) string {
 	return leaseBin
 }
 
+// resolvePathFunc resolves symlinks and Windows NTFS junctions for pathWithin.
+// It is a package variable so unit tests can exercise junction resolution and
+// fail-closed ModeIrregular handling deterministically on every OS.
+var resolvePathFunc = winpath.ResolvePath
+
 // pathWithin reports whether target is root or below it, comparing both the
-// paths as given and, where they resolve, their symlink-free forms, so a link
-// cannot carry a directory inside root past the check.
+// paths as given and, where they resolve, their symlink- and junction-free
+// forms, so a link or NTFS junction cannot carry a directory inside root past
+// the check. An unresolvable reparse point fails closed (returns true).
 func pathWithin(root, target string) bool {
 	within := func(root, target string) bool {
 		rel, err := filepath.Rel(filepath.Clean(root), filepath.Clean(target))
@@ -504,8 +512,11 @@ func pathWithin(root, target string) bool {
 	if within(root, target) {
 		return true
 	}
-	realRoot, rootErr := filepath.EvalSymlinks(root)
-	realTarget, targetErr := filepath.EvalSymlinks(target)
+	realRoot, rootErr := resolvePathFunc(root)
+	realTarget, targetErr := resolvePathFunc(target)
+	if errors.Is(rootErr, winpath.ErrUnresolvableReparsePoint) || errors.Is(targetErr, winpath.ErrUnresolvableReparsePoint) {
+		return true
+	}
 	if rootErr != nil || targetErr != nil {
 		return false
 	}

@@ -247,6 +247,13 @@ with tempfile.TemporaryDirectory(prefix="manvi-local-runner-test-") as tmp:
                 doc_dst = fake_repo / ref.split("#")[0]
                 doc_dst.parent.mkdir(parents=True, exist_ok=True)
                 doc_dst.write_text("# doc\n", encoding="utf-8")
+        vp = cell.get("verification_path")
+        if isinstance(vp, dict):
+            for ref in vp.get("suite_refs", []):
+                if isinstance(ref, str) and not ref.startswith("https://"):
+                    suite_dst = fake_repo / ref.split("#")[0]
+                    suite_dst.parent.mkdir(parents=True, exist_ok=True)
+                    suite_dst.write_text("# suite\n", encoding="utf-8")
 
     run_id = "20261218-local-peer-parity"
     out_dir = fake_repo / "bench" / "published" / run_id

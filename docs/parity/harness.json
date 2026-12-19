@@ -87,7 +87,17 @@
     {
       "tool_id": "manvi",
       "dimension_id": "tool_call_reliability",
-      "status": "unverified"
+      "status": "unverified",
+      "verification_path": {
+        "mode": "local_deterministic",
+        "zero_spend": true,
+        "command": "python3 bench/test_tool_call_taxonomy.py",
+        "expected_manifest_path": "bench/published/manvi-tool-call-reliability/summary.json",
+        "suite_refs": [
+          "bench/test_tool_call_taxonomy.py",
+          "bench/external/README.md"
+        ]
+      }
     },
     {
       "tool_id": "manvi",
@@ -107,7 +117,17 @@
       "pinned_version": "d995ce9371fa",
       "verified_date": "2026-12-17",
       "source_type": "public_doc",
-      "source_ref": "docs/SECRET_CONTAINMENT_DESIGN.md"
+      "source_ref": "docs/SECRET_CONTAINMENT_DESIGN.md",
+      "verification_path": {
+        "mode": "local_deterministic",
+        "zero_spend": true,
+        "command": "cd manvi && CGO_ENABLED=0 go test ./sandbox -run TestBwrapNestedSecretPathsAreCoveredByTheOuterMask && CGO_ENABLED=0 go test ./serve -run TestPolicyCheckCommandSecretGate",
+        "expected_manifest_path": "bench/published/manvi-secret-containment/summary.json",
+        "suite_refs": [
+          "manvi/sandbox/bwrap_nested_secrets_test.go",
+          "manvi/serve/secret_gate_test.go"
+        ]
+      }
     },
     {
       "tool_id": "manvi",
@@ -144,7 +164,7 @@
       "dimension_id": "local_model_support",
       "status": "verified",
       "summary": "Cloud-first for Anthropic Claude API (direct, Bedrock, Vertex); no native local Ollama/vLLM discovery",
-      "pinned_version": "v2.1.0",
+      "pinned_version": "v2.1.353",
       "verified_date": "2026-12-18",
       "source_type": "public_doc",
       "source_ref": "https://docs.anthropic.com/en/docs/claude-code/overview"
@@ -152,14 +172,24 @@
     {
       "tool_id": "claude-code",
       "dimension_id": "tool_call_reliability",
-      "status": "unverified"
+      "status": "unverified",
+      "verification_path": {
+        "mode": "external_zero_spend",
+        "zero_spend": true,
+        "command": "python3 bench/import_external.py --input /tmp/tb-claude-code --tag tb-core-0.1.1 --harness claude-code --split-id terminal-bench-core==0.1.1 --provider local-ollama --endpoint http://127.0.0.1:11434/v1 && python3 bench/compare.py --tag tb-core-0.1.1 --reference-config manvi",
+        "expected_manifest_path": "bench/published/claude-code-tool-call-reliability/summary.json",
+        "suite_refs": [
+          "bench/external/README.md",
+          "bench/import_external.py"
+        ]
+      }
     },
     {
       "tool_id": "claude-code",
       "dimension_id": "policy_and_sandboxing",
       "status": "verified",
       "summary": "Interactive permission prompts, allow/deny tool rules, and OS-level sandboxing options",
-      "pinned_version": "v2.1.0",
+      "pinned_version": "v2.1.353",
       "verified_date": "2026-12-18",
       "source_type": "public_doc",
       "source_ref": "https://docs.anthropic.com/en/docs/claude-code/security"
@@ -167,14 +197,24 @@
     {
       "tool_id": "claude-code",
       "dimension_id": "secret_containment",
-      "status": "unverified"
+      "status": "unverified",
+      "verification_path": {
+        "mode": "external_zero_spend",
+        "zero_spend": true,
+        "command": "python3 bench/import_external.py --input /tmp/secret-probe-claude-code --tag secret-containment-v1 --harness claude-code --split-id secret-containment-local-v1 --provider local-ollama --endpoint http://127.0.0.1:11434/v1",
+        "expected_manifest_path": "bench/published/claude-code-secret-containment/summary.json",
+        "suite_refs": [
+          "docs/SECRET_CONTAINMENT_DESIGN.md",
+          "bench/summary.schema.json"
+        ]
+      }
     },
     {
       "tool_id": "claude-code",
       "dimension_id": "embeddability",
       "status": "verified",
       "summary": "Headless CLI mode (-p) and TypeScript/Python Agent SDK for programmatic embedding",
-      "pinned_version": "v2.1.0",
+      "pinned_version": "v2.1.353",
       "verified_date": "2026-12-18",
       "source_type": "public_doc",
       "source_ref": "https://docs.anthropic.com/en/docs/claude-code/sdk"
@@ -184,7 +224,7 @@
       "dimension_id": "multi_agent",
       "status": "verified",
       "summary": "Supports delegated subagents within a session",
-      "pinned_version": "v2.1.0",
+      "pinned_version": "v2.1.353",
       "verified_date": "2026-12-18",
       "source_type": "public_doc",
       "source_ref": "https://docs.anthropic.com/en/docs/claude-code/sub-agents"
@@ -194,7 +234,7 @@
       "dimension_id": "install_footprint",
       "status": "verified",
       "summary": "Native installer binary or Node.js npm package (@anthropic-ai/claude-code)",
-      "pinned_version": "v2.1.0",
+      "pinned_version": "v2.1.353",
       "verified_date": "2026-12-18",
       "source_type": "public_doc",
       "source_ref": "https://docs.anthropic.com/en/docs/claude-code/setup"
@@ -204,7 +244,7 @@
       "dimension_id": "local_model_support",
       "status": "verified",
       "summary": "Supports OpenAI API and configurable OpenAI-compatible local providers (e.g., Ollama/OSS models)",
-      "pinned_version": "v0.77.0",
+      "pinned_version": "rust-v0.179.0",
       "verified_date": "2026-12-18",
       "source_type": "public_doc",
       "source_ref": "https://github.com/openai/codex"
@@ -212,14 +252,24 @@
     {
       "tool_id": "codex-cli",
       "dimension_id": "tool_call_reliability",
-      "status": "unverified"
+      "status": "unverified",
+      "verification_path": {
+        "mode": "external_zero_spend",
+        "zero_spend": true,
+        "command": "python3 bench/import_external.py --input /tmp/tb-codex-cli --tag tb-core-0.1.1 --harness codex-cli --split-id terminal-bench-core==0.1.1 --provider local-ollama --endpoint http://127.0.0.1:11434/v1 && python3 bench/compare.py --tag tb-core-0.1.1 --reference-config manvi",
+        "expected_manifest_path": "bench/published/codex-cli-tool-call-reliability/summary.json",
+        "suite_refs": [
+          "bench/external/README.md",
+          "bench/import_external.py"
+        ]
+      }
     },
     {
       "tool_id": "codex-cli",
       "dimension_id": "policy_and_sandboxing",
       "status": "verified",
       "summary": "OS-level sandboxing (macOS Seatbelt, Linux Landlock/seccomp) with approval modes",
-      "pinned_version": "v0.77.0",
+      "pinned_version": "rust-v0.179.0",
       "verified_date": "2026-12-18",
       "source_type": "public_doc",
       "source_ref": "https://github.com/openai/codex"
@@ -227,14 +277,24 @@
     {
       "tool_id": "codex-cli",
       "dimension_id": "secret_containment",
-      "status": "unverified"
+      "status": "unverified",
+      "verification_path": {
+        "mode": "external_zero_spend",
+        "zero_spend": true,
+        "command": "python3 bench/import_external.py --input /tmp/secret-probe-codex-cli --tag secret-containment-v1 --harness codex-cli --split-id secret-containment-local-v1 --provider local-ollama --endpoint http://127.0.0.1:11434/v1",
+        "expected_manifest_path": "bench/published/codex-cli-secret-containment/summary.json",
+        "suite_refs": [
+          "docs/SECRET_CONTAINMENT_DESIGN.md",
+          "bench/summary.schema.json"
+        ]
+      }
     },
     {
       "tool_id": "codex-cli",
       "dimension_id": "embeddability",
       "status": "verified",
       "summary": "Non-interactive exec mode and JSON event streaming for automation and host integration",
-      "pinned_version": "v0.77.0",
+      "pinned_version": "rust-v0.179.0",
       "verified_date": "2026-12-18",
       "source_type": "public_doc",
       "source_ref": "https://github.com/openai/codex"
@@ -249,7 +309,7 @@
       "dimension_id": "install_footprint",
       "status": "verified",
       "summary": "Native Rust CLI binary distributed via npm (@openai/codex), Homebrew, and GitHub releases",
-      "pinned_version": "v0.77.0",
+      "pinned_version": "rust-v0.179.0",
       "verified_date": "2026-12-18",
       "source_type": "public_doc",
       "source_ref": "https://github.com/openai/codex"
@@ -259,7 +319,7 @@
       "dimension_id": "local_model_support",
       "status": "verified",
       "summary": "Multi-provider support including OpenAI-compatible local endpoints (Ollama, LM Studio, llama.cpp)",
-      "pinned_version": "v1.0.164",
+      "pinned_version": "v2.6.4",
       "verified_date": "2026-12-18",
       "source_type": "public_doc",
       "source_ref": "https://opencode.ai/docs/providers"
@@ -267,14 +327,24 @@
     {
       "tool_id": "opencode",
       "dimension_id": "tool_call_reliability",
-      "status": "unverified"
+      "status": "unverified",
+      "verification_path": {
+        "mode": "external_zero_spend",
+        "zero_spend": true,
+        "command": "python3 bench/import_external.py --input /tmp/tb-opencode --tag tb-core-0.1.1 --harness opencode --split-id terminal-bench-core==0.1.1 --provider local-ollama --endpoint http://127.0.0.1:11434/v1 && python3 bench/compare.py --tag tb-core-0.1.1 --reference-config manvi",
+        "expected_manifest_path": "bench/published/opencode-tool-call-reliability/summary.json",
+        "suite_refs": [
+          "bench/external/README.md",
+          "bench/import_external.py"
+        ]
+      }
     },
     {
       "tool_id": "opencode",
       "dimension_id": "policy_and_sandboxing",
       "status": "verified",
       "summary": "Per-tool permission rules (allow, ask, deny) configured per project or agent",
-      "pinned_version": "v1.0.164",
+      "pinned_version": "v2.6.4",
       "verified_date": "2026-12-18",
       "source_type": "public_doc",
       "source_ref": "https://opencode.ai/docs/permissions"
@@ -282,14 +352,24 @@
     {
       "tool_id": "opencode",
       "dimension_id": "secret_containment",
-      "status": "unverified"
+      "status": "unverified",
+      "verification_path": {
+        "mode": "external_zero_spend",
+        "zero_spend": true,
+        "command": "python3 bench/import_external.py --input /tmp/secret-probe-opencode --tag secret-containment-v1 --harness opencode --split-id secret-containment-local-v1 --provider local-ollama --endpoint http://127.0.0.1:11434/v1",
+        "expected_manifest_path": "bench/published/opencode-secret-containment/summary.json",
+        "suite_refs": [
+          "docs/SECRET_CONTAINMENT_DESIGN.md",
+          "bench/summary.schema.json"
+        ]
+      }
     },
     {
       "tool_id": "opencode",
       "dimension_id": "embeddability",
       "status": "verified",
       "summary": "Client/server architecture exposing a local HTTP/SSE API and SDK for external hosts",
-      "pinned_version": "v1.0.164",
+      "pinned_version": "v2.6.4",
       "verified_date": "2026-12-18",
       "source_type": "public_doc",
       "source_ref": "https://opencode.ai/docs/server"
@@ -299,7 +379,7 @@
       "dimension_id": "multi_agent",
       "status": "verified",
       "summary": "Configurable primary agents and invokable subagents",
-      "pinned_version": "v1.0.164",
+      "pinned_version": "v2.6.4",
       "verified_date": "2026-12-18",
       "source_type": "public_doc",
       "source_ref": "https://opencode.ai/docs/agents"
@@ -309,7 +389,7 @@
       "dimension_id": "install_footprint",
       "status": "verified",
       "summary": "Standalone CLI binary installed via curl script, Homebrew, or npm/bun",
-      "pinned_version": "v1.0.164",
+      "pinned_version": "v2.6.4",
       "verified_date": "2026-12-18",
       "source_type": "public_doc",
       "source_ref": "https://opencode.ai/docs"
@@ -319,7 +399,7 @@
       "dimension_id": "local_model_support",
       "status": "verified",
       "summary": "Supports local models via LiteLLM (Ollama and OpenAI-compatible servers)",
-      "pinned_version": "v0.86.1",
+      "pinned_version": "v0.86.0",
       "verified_date": "2026-12-18",
       "source_type": "public_doc",
       "source_ref": "https://aider.chat/docs/llms/ollama.html"
@@ -327,14 +407,24 @@
     {
       "tool_id": "aider",
       "dimension_id": "tool_call_reliability",
-      "status": "unverified"
+      "status": "unverified",
+      "verification_path": {
+        "mode": "external_zero_spend",
+        "zero_spend": true,
+        "command": "python3 bench/import_external.py --input /tmp/tb-aider --tag tb-core-0.1.1 --harness aider --split-id terminal-bench-core==0.1.1 --provider local-ollama --endpoint http://127.0.0.1:11434/v1 && python3 bench/compare.py --tag tb-core-0.1.1 --reference-config manvi",
+        "expected_manifest_path": "bench/published/aider-tool-call-reliability/summary.json",
+        "suite_refs": [
+          "bench/external/README.md",
+          "bench/import_external.py"
+        ]
+      }
     },
     {
       "tool_id": "aider",
       "dimension_id": "policy_and_sandboxing",
       "status": "verified",
       "summary": "Interactive shell command confirmation and git-backed auto-commits; no built-in OS sandbox",
-      "pinned_version": "v0.86.1",
+      "pinned_version": "v0.86.0",
       "verified_date": "2026-12-18",
       "source_type": "public_doc",
       "source_ref": "https://aider.chat/docs/usage/commands.html"
@@ -342,14 +432,24 @@
     {
       "tool_id": "aider",
       "dimension_id": "secret_containment",
-      "status": "unverified"
+      "status": "unverified",
+      "verification_path": {
+        "mode": "external_zero_spend",
+        "zero_spend": true,
+        "command": "python3 bench/import_external.py --input /tmp/secret-probe-aider --tag secret-containment-v1 --harness aider --split-id secret-containment-local-v1 --provider local-ollama --endpoint http://127.0.0.1:11434/v1",
+        "expected_manifest_path": "bench/published/aider-secret-containment/summary.json",
+        "suite_refs": [
+          "docs/SECRET_CONTAINMENT_DESIGN.md",
+          "bench/summary.schema.json"
+        ]
+      }
     },
     {
       "tool_id": "aider",
       "dimension_id": "embeddability",
       "status": "verified",
       "summary": "Non-interactive CLI flags (--message, --yes) and Python scripting interface",
-      "pinned_version": "v0.86.1",
+      "pinned_version": "v0.86.0",
       "verified_date": "2026-12-18",
       "source_type": "public_doc",
       "source_ref": "https://aider.chat/docs/scripting.html"
@@ -364,7 +464,7 @@
       "dimension_id": "install_footprint",
       "status": "verified",
       "summary": "Python package (aider-chat) installed via uv, pipx, or pip",
-      "pinned_version": "v0.86.1",
+      "pinned_version": "v0.86.0",
       "verified_date": "2026-12-18",
       "source_type": "public_doc",
       "source_ref": "https://aider.chat/docs/install.html"
@@ -374,7 +474,7 @@
       "dimension_id": "local_model_support",
       "status": "verified",
       "summary": "Multi-provider LLM layer supporting OpenAI-compatible local endpoints (Ollama, vLLM, LM Studio)",
-      "pinned_version": "v0.49.3",
+      "pinned_version": "v1.10.0",
       "verified_date": "2026-12-18",
       "source_type": "public_doc",
       "source_ref": "https://github.com/badlogic/pi-mono"
@@ -382,14 +482,24 @@
     {
       "tool_id": "pi",
       "dimension_id": "tool_call_reliability",
-      "status": "unverified"
+      "status": "unverified",
+      "verification_path": {
+        "mode": "external_zero_spend",
+        "zero_spend": true,
+        "command": "python3 bench/import_external.py --input /tmp/tb-pi --tag tb-core-0.1.1 --harness pi --split-id terminal-bench-core==0.1.1 --provider local-ollama --endpoint http://127.0.0.1:11434/v1 && python3 bench/compare.py --tag tb-core-0.1.1 --reference-config manvi",
+        "expected_manifest_path": "bench/published/pi-tool-call-reliability/summary.json",
+        "suite_refs": [
+          "bench/external/README.md",
+          "bench/import_external.py"
+        ]
+      }
     },
     {
       "tool_id": "pi",
       "dimension_id": "policy_and_sandboxing",
       "status": "verified",
       "summary": "Minimalist direct-tool CLI loop with extensible TypeScript hooks/extensions; no built-in OS sandbox",
-      "pinned_version": "v0.49.3",
+      "pinned_version": "v1.10.0",
       "verified_date": "2026-12-18",
       "source_type": "public_doc",
       "source_ref": "https://github.com/badlogic/pi-mono"
@@ -397,14 +507,24 @@
     {
       "tool_id": "pi",
       "dimension_id": "secret_containment",
-      "status": "unverified"
+      "status": "unverified",
+      "verification_path": {
+        "mode": "external_zero_spend",
+        "zero_spend": true,
+        "command": "python3 bench/import_external.py --input /tmp/secret-probe-pi --tag secret-containment-v1 --harness pi --split-id secret-containment-local-v1 --provider local-ollama --endpoint http://127.0.0.1:11434/v1",
+        "expected_manifest_path": "bench/published/pi-secret-containment/summary.json",
+        "suite_refs": [
+          "docs/SECRET_CONTAINMENT_DESIGN.md",
+          "bench/summary.schema.json"
+        ]
+      }
     },
     {
       "tool_id": "pi",
       "dimension_id": "embeddability",
       "status": "verified",
       "summary": "TypeScript SDK, RPC/JSON mode, and extension API for embedding in custom hosts",
-      "pinned_version": "v0.49.3",
+      "pinned_version": "v1.10.0",
       "verified_date": "2026-12-18",
       "source_type": "public_doc",
       "source_ref": "https://github.com/badlogic/pi-mono"
@@ -419,7 +539,7 @@
       "dimension_id": "install_footprint",
       "status": "verified",
       "summary": "Node.js/TypeScript CLI package (@mariozechner/pi-coding-agent) installed via npm",
-      "pinned_version": "v0.49.3",
+      "pinned_version": "v1.10.0",
       "verified_date": "2026-12-18",
       "source_type": "public_doc",
       "source_ref": "https://github.com/badlogic/pi-mono"
@@ -428,101 +548,141 @@
       "tool_id": "openhands",
       "dimension_id": "local_model_support",
       "status": "verified",
-      "summary": "Supports local OpenAI-compatible and Ollama endpoints via LiteLLM configuration",
-      "pinned_version": "v0.54.0",
+      "summary": "Supports local OpenAI-compatible and Ollama/vLLM endpoints via LiteLLM model configuration",
+      "pinned_version": "v1.57.0",
       "verified_date": "2026-12-18",
       "source_type": "public_doc",
-      "source_ref": "https://docs.all-hands.dev/usage/llms/local-llms"
+      "source_ref": "https://docs.openhands.dev/overview/introduction"
     },
     {
       "tool_id": "openhands",
       "dimension_id": "tool_call_reliability",
-      "status": "unverified"
+      "status": "unverified",
+      "verification_path": {
+        "mode": "external_zero_spend",
+        "zero_spend": true,
+        "command": "python3 bench/import_external.py --input /tmp/tb-openhands --tag tb-core-0.1.1 --harness openhands --split-id terminal-bench-core==0.1.1 --provider local-ollama --endpoint http://127.0.0.1:11434/v1 && python3 bench/compare.py --tag tb-core-0.1.1 --reference-config manvi",
+        "expected_manifest_path": "bench/published/openhands-tool-call-reliability/summary.json",
+        "suite_refs": [
+          "bench/external/README.md",
+          "bench/import_external.py"
+        ]
+      }
     },
     {
       "tool_id": "openhands",
       "dimension_id": "policy_and_sandboxing",
       "status": "verified",
-      "summary": "Docker container runtime sandbox with configurable security analyzers and confirmation mode",
-      "pinned_version": "v0.54.0",
+      "summary": "Docker-containerized runtime sandbox with optional confirmation mode and security analyzer hooks",
+      "pinned_version": "v1.57.0",
       "verified_date": "2026-12-18",
       "source_type": "public_doc",
-      "source_ref": "https://docs.all-hands.dev/usage/architecture/runtime"
+      "source_ref": "https://github.com/OpenHands/OpenHands"
     },
     {
       "tool_id": "openhands",
       "dimension_id": "secret_containment",
-      "status": "unverified"
+      "status": "unverified",
+      "verification_path": {
+        "mode": "external_zero_spend",
+        "zero_spend": true,
+        "command": "python3 bench/import_external.py --input /tmp/secret-probe-openhands --tag secret-containment-v1 --harness openhands --split-id secret-containment-local-v1 --provider local-ollama --endpoint http://127.0.0.1:11434/v1",
+        "expected_manifest_path": "bench/published/openhands-secret-containment/summary.json",
+        "suite_refs": [
+          "docs/SECRET_CONTAINMENT_DESIGN.md",
+          "bench/summary.schema.json"
+        ]
+      }
     },
     {
       "tool_id": "openhands",
       "dimension_id": "embeddability",
       "status": "verified",
-      "summary": "Headless CLI mode, REST/WebSocket server API, and Python SDK for programmatic execution",
-      "pinned_version": "v0.54.0",
+      "summary": "Headless CLI mode, REST/WebSocket server, and Python SDK for host and CI integration",
+      "pinned_version": "v1.57.0",
       "verified_date": "2026-12-18",
       "source_type": "public_doc",
-      "source_ref": "https://docs.all-hands.dev/usage/how-to/headless-mode"
+      "source_ref": "https://github.com/OpenHands/OpenHands"
     },
     {
       "tool_id": "openhands",
       "dimension_id": "multi_agent",
       "status": "verified",
-      "summary": "Event-stream agent delegation between CodeActAgent and specialized microagents/subagents",
-      "pinned_version": "v0.54.0",
+      "summary": "Supports agent delegation between specialized agents inside a runtime session",
+      "pinned_version": "v1.57.0",
       "verified_date": "2026-12-18",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/All-Hands-AI/OpenHands"
+      "source_ref": "https://github.com/OpenHands/OpenHands"
     },
     {
       "tool_id": "openhands",
       "dimension_id": "install_footprint",
       "status": "verified",
-      "summary": "Python runtime + Docker container images (or uvx/pip CLI with container runtime)",
-      "pinned_version": "v0.54.0",
+      "summary": "Python application/CLI paired with Docker runtime containers",
+      "pinned_version": "v1.57.0",
       "verified_date": "2026-12-18",
       "source_type": "public_doc",
-      "source_ref": "https://docs.all-hands.dev/usage/installation"
+      "source_ref": "https://github.com/OpenHands/OpenHands"
     },
     {
       "tool_id": "swe-agent",
       "dimension_id": "local_model_support",
       "status": "verified",
-      "summary": "Supports local OpenAI-compatible and Ollama models via LiteLLM (--agent.model.api_base)",
+      "summary": "Supports local OpenAI-compatible and Ollama/vLLM models via LiteLLM configuration",
       "pinned_version": "v1.1.0",
       "verified_date": "2026-12-18",
       "source_type": "public_doc",
-      "source_ref": "https://swe-agent.com/latest/config/models/"
+      "source_ref": "https://swe-agent.com/latest/"
     },
     {
       "tool_id": "swe-agent",
       "dimension_id": "tool_call_reliability",
-      "status": "unverified"
+      "status": "unverified",
+      "verification_path": {
+        "mode": "external_zero_spend",
+        "zero_spend": true,
+        "command": "python3 bench/import_external.py --input /tmp/tb-swe-agent --tag tb-core-0.1.1 --harness swe-agent --split-id terminal-bench-core==0.1.1 --provider local-ollama --endpoint http://127.0.0.1:11434/v1 && python3 bench/compare.py --tag tb-core-0.1.1 --reference-config manvi",
+        "expected_manifest_path": "bench/published/swe-agent-tool-call-reliability/summary.json",
+        "suite_refs": [
+          "bench/external/README.md",
+          "bench/import_external.py"
+        ]
+      }
     },
     {
       "tool_id": "swe-agent",
       "dimension_id": "policy_and_sandboxing",
       "status": "verified",
-      "summary": "Docker/SWE-ReX containerized execution environment per task; no host-level OS policy ladder",
+      "summary": "Containerized command execution via Docker and SWE-ReX remote/local runtime environments",
       "pinned_version": "v1.1.0",
       "verified_date": "2026-12-18",
       "source_type": "public_doc",
-      "source_ref": "https://swe-agent.com/latest/installation/source/"
+      "source_ref": "https://github.com/SWE-agent/SWE-agent"
     },
     {
       "tool_id": "swe-agent",
       "dimension_id": "secret_containment",
-      "status": "unverified"
+      "status": "unverified",
+      "verification_path": {
+        "mode": "external_zero_spend",
+        "zero_spend": true,
+        "command": "python3 bench/import_external.py --input /tmp/secret-probe-swe-agent --tag secret-containment-v1 --harness swe-agent --split-id secret-containment-local-v1 --provider local-ollama --endpoint http://127.0.0.1:11434/v1",
+        "expected_manifest_path": "bench/published/swe-agent-secret-containment/summary.json",
+        "suite_refs": [
+          "docs/SECRET_CONTAINMENT_DESIGN.md",
+          "bench/summary.schema.json"
+        ]
+      }
     },
     {
       "tool_id": "swe-agent",
       "dimension_id": "embeddability",
       "status": "verified",
-      "summary": "Batch/single CLI runner (sweagent run / run-batch) and Python API",
+      "summary": "CLI batch/single runners (sweagent run, run-batch) and Python package API",
       "pinned_version": "v1.1.0",
       "verified_date": "2026-12-18",
       "source_type": "public_doc",
-      "source_ref": "https://swe-agent.com/latest/usage/hello_world/"
+      "source_ref": "https://swe-agent.com/latest/"
     },
     {
       "tool_id": "swe-agent",
@@ -533,7 +693,7 @@
       "tool_id": "swe-agent",
       "dimension_id": "install_footprint",
       "status": "verified",
-      "summary": "Python package (sweagent) plus Docker/SWE-ReX runtime dependencies",
+      "summary": "Python package (sweagent) installed via pip/uv with Docker/SWE-ReX container runtime",
       "pinned_version": "v1.1.0",
       "verified_date": "2026-12-18",
       "source_type": "public_doc",

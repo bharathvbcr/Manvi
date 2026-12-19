@@ -13,6 +13,7 @@ import {
   REQUIRED_DIMENSIONS,
   REQUIRED_INTERNAL_TOOLS,
   SCHEMA_VERSION,
+  VERIFICATION_PATH_DIMENSIONS,
   escapeCell,
   isValidIsoDate,
   isValidPinnedVersion,
@@ -26,6 +27,25 @@ const checkedInData = JSON.parse(fs.readFileSync(DATA_PATH, "utf8"));
 
 function cloneCheckedIn() {
   return structuredClone(checkedInData);
+}
+
+function seedRepoRefs(tmpDir, data) {
+  for (const c of data.cells) {
+    if (c.status === "verified" && c.source_type === "public_doc" && !/^https?:\/\//i.test(c.source_ref)) {
+      const docDst = path.join(tmpDir, c.source_ref.split("#")[0]);
+      fs.mkdirSync(path.dirname(docDst), { recursive: true });
+      fs.writeFileSync(docDst, "# doc\n", "utf8");
+    }
+    if (c.verification_path && Array.isArray(c.verification_path.suite_refs)) {
+      for (const ref of c.verification_path.suite_refs) {
+        if (typeof ref === "string" && !/^https?:\/\//i.test(ref)) {
+          const suiteDst = path.join(tmpDir, ref.split("#")[0]);
+          fs.mkdirSync(path.dirname(suiteDst), { recursive: true });
+          fs.writeFileSync(suiteDst, "# suite\n", "utf8");
+        }
+      }
+    }
+  }
 }
 
 function makePublishedManifest(overrides = {}) {
@@ -108,6 +128,7 @@ test("checked-in docs/parity/harness.json passes schema v2 and 49-competitor-cel
     "openhands",
     "swe-agent",
   ]);
+  assert.equal(REQUIRED_COMPETITORS.length, 7);
   const errors = validateParityMatrix(checkedInData, { repoRoot: REPO_ROOT });
   assert.deepEqual(errors, []);
 
@@ -115,6 +136,7 @@ test("checked-in docs/parity/harness.json passes schema v2 and 49-competitor-cel
   for (const id of [...REQUIRED_INTERNAL_TOOLS, ...REQUIRED_COMPETITORS]) {
     assert.ok(toolIds.has(id), `expected tool "${id}" to be present`);
   }
+  assert.equal(toolIds.size, REQUIRED_INTERNAL_TOOLS.length + REQUIRED_COMPETITORS.length);
   assert.equal(toolIds.size, 8);
 
   const dimIds = new Set(checkedInData.dimensions.map((d) => d.id));
@@ -133,6 +155,22 @@ test("checked-in docs/parity/harness.json passes schema v2 and 49-competitor-cel
   );
   assert.equal(competitorCells.length, 49);
   assert.equal(checkedInData.cells.length, 56);
+
+  // Zero verified cells may use generic "* docs" strings in pinned_version.
+  const verifiedCells = checkedInData.cells.filter((c) => c.status === "verified");
+  assert.ok(verifiedCells.length > 0);
+  for (const cell of verifiedCells) {
+    assert.equal(
+      isValidPinnedVersion(cell.pinned_version),
+      true,
+      `expected strict pinned_version for ${cell.tool_id} × ${cell.dimension_id}, got ${JSON.stringify(cell.pinned_version)}`
+    );
+    assert.equal(
+      /\bdocs\b/i.test(cell.pinned_version),
+      false,
+      `generic doc label not allowed: ${cell.pinned_version}`
+    );
+  }
 });
 
 test("checked-in docs/parity/harness.md matches rendered output with zero drift", () => {
@@ -331,14 +369,25 @@ test("escapeCell escapes a backslash before the pipe it would otherwise cancel",
   assert.equal(escapeCell(" x\ny "), "x y");
 });
 
-test("isValidPinnedVersion accepts semver tags and 7-40 hex commit SHAs and rejects generic doc labels", () => {
+test("isValidPinnedVersion accepts semantic release tags and 7-40 hex SHAs and rejects generic doc labels", () => {
   for (const valid of [
+    "v2.1.353",
+    "rust-v0.179.0",
+    "v2.6.4",
+    "v0.86.0",
     "v0.86.1",
+    "v1.10.0",
+    "v1.57.0",
+    "v1.1.0",
+    "1.0.0",
     "1.2.3",
+    "0.80.0-rc.1",
     "v2.1.0-rc.1",
+    "v1.2.3+build.4",
     "0.54.0+build.7",
     "d995ce9371fa",
     "a1b2c3d",
+    "ab67636",
     "ab67636c6395c9c4f5b223fd4fd87403c35af994",
   ]) {
     assert.equal(isValidPinnedVersion(valid), true, `expected ${JSON.stringify(valid)} to be valid`);
@@ -352,35 +401,119 @@ test("isValidPinnedVersion accepts semver tags and 7-40 hex commit SHAs and reje
     "badlogic/pi-mono docs",
     "latest",
     "main",
-    "abc123",
+    "docs",
     "v1.2",
+    "abc123",
+    " v1.0.0",
+    "v1.0.0 ",
     "v1.2.3 ",
     "",
     null,
   ]) {
-    assert.equal(isValidPinnedVersion(invalid), false, `expected ${JSON.stringify(invalid)} to be invalid`);
+    assert.equal(isValidPinnedVersion(invalid), false, `expected ${JSON.stringify(invalid)} to be rejected`);
   }
 });
 
-test("validateParityMatrix rejects generic doc labels in pinned_version", () => {
+test("validation rejects generic doc labels in pinned_version and names harness and dimension", () => {
   const data = cloneCheckedIn();
   const cell = data.cells.find(
-    (c) => c.tool_id === "aider" && c.dimension_id === "local_model_support"
+    (c) => c.tool_id === "claude-code" && c.dimension_id === "local_model_support"
   );
-  cell.pinned_version = "aider docs";
+  cell.pinned_version = "claude-code docs";
 
   const errors = validateParityMatrix(data, { repoRoot: REPO_ROOT });
   assert.ok(
-    errors.some((e) => e.includes("Aider") && e.includes("pinned_version") && e.includes("aider docs")),
-    `expected strict pinned_version rejection, got: ${errors.join("; ")}`
+    errors.some(
+      (e) =>
+        e.includes("Claude Code") &&
+        e.includes("Local model support") &&
+        e.includes("pinned_version")
+    ),
+    `unexpected errors: ${errors.join("; ")}`
   );
 });
 
-test("renderParityMatrixMarkdown renders dynamic peer count including OpenHands and SWE-agent", () => {
+test("validation enforces verification_path contract on tool_call_reliability and secret_containment", () => {
+  assert.deepEqual(VERIFICATION_PATH_DIMENSIONS, ["tool_call_reliability", "secret_containment"]);
+
+  // 1. Missing verification_path on unverified tool_call_reliability cell
+  const missingVp = cloneCheckedIn();
+  const tcCell = missingVp.cells.find(
+    (c) => c.tool_id === "openhands" && c.dimension_id === "tool_call_reliability"
+  );
+  assert.ok(tcCell, "expected openhands × tool_call_reliability cell");
+  delete tcCell.verification_path;
+  const missingErrs = validateParityMatrix(missingVp, { repoRoot: REPO_ROOT });
+  assert.ok(
+    missingErrs.some(
+      (e) =>
+        e.includes("OpenHands") &&
+        e.includes("Tool-call reliability") &&
+        e.includes("verification_path")
+    ),
+    `unexpected errors: ${missingErrs.join("; ")}`
+  );
+
+  // 2. Malformed verification_path fields (zero_spend=false, empty command, bad manifest path, missing suite_ref)
+  const badVp = cloneCheckedIn();
+  const scCell = badVp.cells.find(
+    (c) => c.tool_id === "swe-agent" && c.dimension_id === "secret_containment"
+  );
+  assert.ok(scCell, "expected swe-agent × secret_containment cell");
+  scCell.verification_path = {
+    mode: "paid_cloud",
+    zero_spend: false,
+    command: "   ",
+    expected_manifest_path: "../outside/summary.json",
+    suite_refs: ["bench/does_not_exist.py"],
+  };
+  const badErrs = validateParityMatrix(badVp, { repoRoot: REPO_ROOT });
+  assert.ok(badErrs.some((e) => e.includes("SWE-agent") && e.includes("mode")));
+  assert.ok(badErrs.some((e) => e.includes("SWE-agent") && e.includes("zero_spend")));
+  assert.ok(badErrs.some((e) => e.includes("SWE-agent") && e.includes("command")));
+  assert.ok(badErrs.some((e) => e.includes("SWE-agent") && e.includes("expected_manifest_path")));
+  assert.ok(badErrs.some((e) => e.includes("SWE-agent") && e.includes("does not exist")));
+
+  // 3. Verified reproduced_run cell backed by a published manifest does not require verification_path
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "manvi-parity-vp-"));
+  try {
+    const manifestDir = path.join(tmpDir, "bench", "published", "20261218-local-peer-parity");
+    fs.mkdirSync(manifestDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(manifestDir, "summary.json"),
+      JSON.stringify(makePublishedManifest(), null, 2),
+      "utf8"
+    );
+    const reproduced = cloneCheckedIn();
+    const repCell = reproduced.cells.find(
+      (c) => c.tool_id === "manvi" && c.dimension_id === "tool_call_reliability"
+    );
+    Object.assign(repCell, {
+      status: "verified",
+      summary: "Reproduced tool-call reliability run",
+      pinned_version: "d995ce9371fa",
+      verified_date: "2026-12-18",
+      source_type: "reproduced_run",
+      source_ref: "bench/published/20261218-local-peer-parity/summary.json",
+    });
+    delete repCell.verification_path;
+    seedRepoRefs(tmpDir, reproduced);
+    assert.deepEqual(validateParityMatrix(reproduced, { repoRoot: tmpDir }), []);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("renderer dynamically reports 7 harnesses, includes OpenHands and SWE-agent, and renders verification paths", () => {
   const md = renderParityMatrixMarkdown(checkedInData);
-  assert.ok(md.includes("against 7 leading coding-agent harnesses across 7 capability dimensions"));
+  assert.ok(md.includes("7 leading coding-agent harnesses"), "expected dynamic 7-harness count");
+  assert.equal(md.includes("5 leading coding-agent harnesses"), false, "must not hardcode 5 harnesses");
   assert.ok(md.includes("OpenHands"));
   assert.ok(md.includes("SWE-agent"));
+  assert.ok(md.includes("## Verification Paths"));
+  assert.ok(md.includes("bench/test_tool_call_taxonomy.py"));
+  assert.ok(md.includes("manvi/sandbox/bwrap_nested_secrets_test.go"));
+  assert.ok(md.includes("manvi/serve/secret_gate_test.go"));
 });
 
 test("validateParityMatrix validates reproduced_run cells against bench/published manifests and pinned tool versions", () => {
@@ -407,14 +540,7 @@ test("validateParityMatrix validates reproduced_run cells against bench/publishe
       source_type: "reproduced_run",
       source_ref: "bench/published/20261218-local-peer-parity/summary.json",
     });
-    // Use repoRoot = tmpDir for manifest lookup, and ensure all Manvi doc refs exist in tmpDir
-    for (const c of validData.cells) {
-      if (c.status === "verified" && c.source_type === "public_doc" && !/^https?:\/\//i.test(c.source_ref)) {
-        const docDst = path.join(tmpDir, c.source_ref.split("#")[0]);
-        fs.mkdirSync(path.dirname(docDst), { recursive: true });
-        fs.writeFileSync(docDst, "# doc\n", "utf8");
-      }
-    }
+    seedRepoRefs(tmpDir, validData);
     assert.deepEqual(validateParityMatrix(validData, { repoRoot: tmpDir }), []);
 
     // 2. Version mismatch between cell pinned_version and manifest.tools[tool_id].version fails
@@ -475,13 +601,7 @@ test("syncPublishedManifests promotes tool_call_reliability and secret_containme
       fs.mkdirSync(path.dirname(dst), { recursive: true });
       fs.copyFileSync(path.join(REPO_ROOT, rel), dst);
     }
-    for (const c of checkedInData.cells) {
-      if (c.status === "verified" && c.source_type === "public_doc" && !/^https?:\/\//i.test(c.source_ref)) {
-        const docDst = path.join(tmpDir, c.source_ref.split("#")[0]);
-        fs.mkdirSync(path.dirname(docDst), { recursive: true });
-        fs.writeFileSync(docDst, "# doc\n", "utf8");
-      }
-    }
+    seedRepoRefs(tmpDir, checkedInData);
 
     const tmpJson = path.join(tmpDir, "docs", "parity", "harness.json");
     const tmpMd = path.join(tmpDir, "docs", "parity", "harness.md");
