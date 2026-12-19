@@ -161,6 +161,9 @@ func runTUI(reg *flags.Registry, args []string) error {
 	// Drain all queued and in-flight session saves before releasing leases and
 	// exiting so clean shutdown never drops the latest turn.
 	host.Flush()
+	if err := host.closeSessionStore(); err != nil {
+		fmt.Fprintf(os.Stderr, "manvi: closing the session store: %v\n", err)
+	}
 
 	// Sessions hold leases. A lease that outlives the process is a task no
 	// other builder can take until its TTL lapses, so releasing is not
@@ -749,9 +752,29 @@ func (h *harnessHost) sessionStore() *session.Store {
 	h.storeMu.Lock()
 	defer h.storeMu.Unlock()
 	if dir := sessionsDir(); h.store == nil || h.storeDir != dir {
+		if h.store != nil {
+			// The store it replaces holds its database open; left open it
+			// leaks a handle per state-directory change, and on Windows keeps
+			// that directory from being removed.
+			_ = h.store.Close()
+		}
 		h.store, h.storeDir = session.NewStore(dir), dir
 	}
 	return h.store
+}
+
+// closeSessionStore closes the session store's database. Saves are flushed
+// first, so nothing queued is lost; a later sessionStore call opens it again.
+func (h *harnessHost) closeSessionStore() error {
+	h.Flush()
+	h.storeMu.Lock()
+	defer h.storeMu.Unlock()
+	if h.store == nil {
+		return nil
+	}
+	err := h.store.Close()
+	h.store, h.storeDir = nil, ""
+	return err
 }
 
 // Commands lists the slash commands, which are the CLI subcommands.
