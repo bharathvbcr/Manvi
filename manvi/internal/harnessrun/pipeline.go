@@ -144,6 +144,10 @@ func BuildPipeline(cfg PipelineConfig) (*Pipeline, error) {
 		return nil, fmt.Errorf("harnessrun: build native tools: %w", err)
 	}
 	pipeline := tools.NewRegistry(bus.New())
+	if _, err := pipeline.EnableClaimVerify(cfg.Root); err != nil {
+		native.Close()
+		return nil, fmt.Errorf("harnessrun: enable claim verification: %w", err)
+	}
 	pipeline.SetScrubber(func(text string) string {
 		return scrubber.Clean(text)
 	})

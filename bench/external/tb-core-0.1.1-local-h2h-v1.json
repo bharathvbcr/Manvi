@@ -1,0 +1,86 @@
+{
+  "schema_version": 1,
+  "split_id": "tb-core-0.1.1-local-h2h-v1",
+  "external_suite": "terminal-bench",
+  "external_suite_version": "0.2.18",
+  "dataset_name": "terminal-bench-core",
+  "dataset_version": "0.1.1",
+  "description": "Pinned 10-task multi-language subset of terminal-bench-core==0.1.1 for local OpenAI-compatible head-to-head harness comparisons (zero paid API spend).",
+  "selection_criteria": [
+    "All tasks belong to upstream terminal-bench-core==0.1.1 with zero collisions against local bench/tasks/.",
+    "Spans 5 easy and 5 medium tasks across Shell/Bash, Python, C, Fortran/Make, SQL/SQLite, Git, HTTP/Web, OpenSSL/PKI, and CSV/Parquet.",
+    "Uses lightweight official Terminal-Bench base images (ubuntu-24-04 and python-3-13) suitable for reproducible CPU-only local endpoint studies."
+  ],
+  "tasks": [
+    {
+      "task_id": "hello-world",
+      "difficulty": "easy",
+      "category": "file-operations",
+      "languages": ["shell"],
+      "base_image": "ghcr.io/laude-institute/t-bench/python-3-13:latest"
+    },
+    {
+      "task_id": "fix-permissions",
+      "difficulty": "easy",
+      "category": "system-administration",
+      "languages": ["bash"],
+      "base_image": "ghcr.io/laude-institute/t-bench/ubuntu-24-04:latest"
+    },
+    {
+      "task_id": "processing-pipeline",
+      "difficulty": "easy",
+      "category": "system-administration",
+      "languages": ["bash", "shell"],
+      "base_image": "ghcr.io/laude-institute/t-bench/ubuntu-24-04:latest"
+    },
+    {
+      "task_id": "csv-to-parquet",
+      "difficulty": "easy",
+      "category": "data-science",
+      "languages": ["python"],
+      "base_image": "ghcr.io/laude-institute/t-bench/ubuntu-24-04:latest"
+    },
+    {
+      "task_id": "modernize-fortran-build",
+      "difficulty": "easy",
+      "category": "software-engineering",
+      "languages": ["fortran", "make"],
+      "base_image": "ghcr.io/laude-institute/t-bench/ubuntu-24-04:latest"
+    },
+    {
+      "task_id": "polyglot-c-py",
+      "difficulty": "medium",
+      "category": "software-engineering",
+      "languages": ["c", "python"],
+      "base_image": "ghcr.io/laude-institute/t-bench/ubuntu-24-04:latest"
+    },
+    {
+      "task_id": "heterogeneous-dates",
+      "difficulty": "medium",
+      "category": "file-operations",
+      "languages": ["python", "shell"],
+      "base_image": "ghcr.io/laude-institute/t-bench/python-3-13:latest"
+    },
+    {
+      "task_id": "sqlite-db-truncate",
+      "difficulty": "medium",
+      "category": "debugging",
+      "languages": ["sql", "sqlite", "python"],
+      "base_image": "ghcr.io/laude-institute/t-bench/ubuntu-24-04:latest"
+    },
+    {
+      "task_id": "fibonacci-server",
+      "difficulty": "medium",
+      "category": "software-engineering",
+      "languages": ["python", "http"],
+      "base_image": "ghcr.io/laude-institute/t-bench/ubuntu-24-04:latest"
+    },
+    {
+      "task_id": "openssl-selfsigned-cert",
+      "difficulty": "medium",
+      "category": "security",
+      "languages": ["shell", "openssl"],
+      "base_image": "ghcr.io/laude-institute/t-bench/python-3-13:latest"
+    }
+  ]
+}

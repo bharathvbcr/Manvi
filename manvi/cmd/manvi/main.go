@@ -312,6 +312,11 @@ func statusFor(err error, notes io.Writer) int {
 		// As 6, but no grant clears it. Separate so a caller does not retry
 		// after issuing an override that was never going to apply.
 		return 7
+	case errors.Is(err, errLeaseConflict):
+		// `manvi lease acquire` hit contention and already printed the holder
+		// line on stdout. Exit non-zero so chained commands do not continue as
+		// if acquisition succeeded, without writing a duplicate line to notes.
+		return 1
 	default:
 		_, _ = fmt.Fprintf(notes, "manvi: %v\n", err)
 		return 1
@@ -609,6 +614,51 @@ func flagValue(args []string, name string) string {
 		}
 	}
 	return ""
+}
+
+// takeFlagValue extracts the value of a CLI flag (--name value or --name=value)
+// and returns it alongside a fresh slice with all matching flags before "--"
+// removed. Scanning stops at "--" so positional arguments starting with "-"
+// (including flag names) are preserved.
+func takeFlagValue(args []string, name string) (string, []string) {
+	kept := make([]string, 0, len(args))
+	var val string
+	prefix := name + "="
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			kept = append(kept, args[i:]...)
+			break
+		}
+		if a == name {
+			if i+1 < len(args) {
+				val = args[i+1]
+				i++
+			}
+			continue
+		}
+		if v, ok := strings.CutPrefix(a, prefix); ok {
+			val = v
+			continue
+		}
+		kept = append(kept, a)
+	}
+	return val, kept
+}
+
+// stripFlagTerminator removes the first "--" option terminator from args once
+// flag extraction has finished, leaving any subsequent arguments intact so
+// paths or tokens starting with "-" work as positional arguments.
+func stripFlagTerminator(args []string) []string {
+	for i, a := range args {
+		if a == "--" {
+			kept := make([]string, 0, len(args)-1)
+			kept = append(kept, args[:i]...)
+			kept = append(kept, args[i+1:]...)
+			return kept
+		}
+	}
+	return args
 }
 
 // isLeadingTUIFlag reports whether the first argument is a TUI launch flag

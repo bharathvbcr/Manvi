@@ -14,7 +14,7 @@ import (
 // locking lets two different sessions execute disk I/O in writeNew at the same
 // time without blocking each other on a shared Store mutex.
 func TestStoreSaveRunsConcurrentlyAcrossDifferentSessions(t *testing.T) {
-	store := NewStore(t.TempDir())
+	store := newTestStore(t, t.TempDir())
 
 	bothEntered := make(chan struct{})
 	var entered atomic.Int32
@@ -92,7 +92,7 @@ func TestStoreSaveRunsConcurrentlyAcrossDifferentSessions(t *testing.T) {
 // TestStoreSaveConcurrentWithLogAppend verifies there are no data races when a
 // background Save runs while a new turn appends events to the same Log.
 func TestStoreSaveConcurrentWithLogAppend(t *testing.T) {
-	store := NewStore(t.TempDir())
+	store := newTestStore(t, t.TempDir())
 	l := NewLog()
 	if _, err := l.Append(UserMessage, MessageData{
 		Message: llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "seed"}}},
