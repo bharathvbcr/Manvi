@@ -393,6 +393,22 @@ func computePairedMetricDelta(refRows, compRows []map[string]any, field string) 
 	return &ci
 }
 
+// selectReferenceHarness picks the active Manvi reference arm for paired
+// comparisons: "manvi" when available with rows, falling back to "manvi-cli".
+func selectReferenceHarness(harnesses []HarnessSummaryStats, rowsByHarness map[string][]map[string]any) string {
+	for _, candidate := range []string{"manvi", "manvi-cli"} {
+		if len(rowsByHarness[candidate]) == 0 {
+			continue
+		}
+		for _, h := range harnesses {
+			if h.Available && h.Harness == candidate {
+				return candidate
+			}
+		}
+	}
+	return ""
+}
+
 func computeSinglePairDelta(reference, comparator string, refRows, compRows []map[string]any) PairedHarnessDelta {
 	refCounts := passCountsByRepeat(refRows)
 	refReps := sortedIntKeys(refCounts)
@@ -432,10 +448,14 @@ func computeSinglePairDelta(reference, comparator string, refRows, compRows []ma
 // ComputePairedDeltas computes repeat-paired bootstrap 95% CIs for pass rate,
 // token, wall-clock, and tool-error deltas (reference - comparator). When
 // reference is non-empty, it compares reference against every other available
-// harness. When reference is empty, it computes all ordered pairs (i < j) across
-// active available harnesses.
+// harness (falling back from "manvi" to "manvi-cli" when "manvi" has no rows).
+// When reference is empty, it computes all ordered pairs (i < j) across active
+// available harnesses.
 func ComputePairedDeltas(reference string, harnesses []HarnessSummaryStats, rowsByHarness map[string][]map[string]any) []PairedHarnessDelta {
 	if reference != "" {
+		if reference == "manvi" && len(rowsByHarness["manvi"]) == 0 && len(rowsByHarness["manvi-cli"]) > 0 {
+			reference = selectReferenceHarness(harnesses, rowsByHarness)
+		}
 		refRows, hasRef := rowsByHarness[reference]
 		if !hasRef || len(refRows) == 0 {
 			return nil
@@ -498,6 +518,7 @@ func ComputeNoiseFloor(nRepeats, nTasks int, harnesses []HarnessSummaryStats) *N
 	step := 1.0 / float64(total)
 
 	baselineP := math.NaN()
+	manviCLIP := math.NaN()
 	var rates []float64
 	for _, h := range harnesses {
 		if !h.Available || h.PassRateCI == nil || h.PassRateCI.Mean == nil {
@@ -506,7 +527,12 @@ func ComputeNoiseFloor(nRepeats, nTasks int, harnesses []HarnessSummaryStats) *N
 		rates = append(rates, *h.PassRateCI.Mean)
 		if h.Harness == "manvi" {
 			baselineP = *h.PassRateCI.Mean
+		} else if h.Harness == "manvi-cli" {
+			manviCLIP = *h.PassRateCI.Mean
 		}
+	}
+	if math.IsNaN(baselineP) && !math.IsNaN(manviCLIP) {
+		baselineP = manviCLIP
 	}
 	if math.IsNaN(baselineP) && len(rates) > 0 {
 		sort.Float64s(rates)

@@ -931,13 +931,13 @@ func computePerTaskStats(rows []map[string]any) map[string]TaskHarnessStats {
 	for task, taskRows := range byTask {
 		passed := 0
 		toolErrors := 0
-		toolErrorsMissing := false
+		toolErrorsMissing := len(taskRows) == 0
 		promptTok := 0
-		promptTokMissing := false
+		promptTokMissing := len(taskRows) == 0
 		outTok := 0
-		outTokMissing := false
+		outTokMissing := len(taskRows) == 0
 		costUSD := 0.0
-		costUSDMissing := false
+		costUSDMissing := len(taskRows) == 0
 		walls := make([]float64, 0, len(taskRows))
 		for _, r := range taskRows {
 			if b, _ := r["passed"].(bool); b {
