@@ -284,6 +284,13 @@ export function assetProblems(dir, tag, opts = {}) {
       errors.push(`empty contract asset: ${name}`);
       continue;
     }
+    if (name.endsWith(".json")) {
+      try {
+        JSON.parse(readFileSync(full, "utf8"));
+      } catch (err) {
+        errors.push(`contract asset is not JSON: ${name}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
   }
   const allPrefixes = [...BINARIES, ...LINUX_ONLY_BINARIES];
   for (const entry of readdirSync(dir)) {
@@ -390,6 +397,7 @@ function parseToolVersions(text) {
  * @param {{
  *   releaseYaml: string,
  *   verifyYaml: string,
+ *   rollbackYaml?: string,
  *   publishScript: string,
  *   buildScript: string,
  *   toolVersionsEnv?: string,
@@ -399,7 +407,7 @@ function parseToolVersions(text) {
 export function workflowProblems(sources) {
   /** @type {string[]} */
   const errors = [];
-  const { releaseYaml, verifyYaml, publishScript, buildScript, toolVersionsEnv } = sources;
+  const { releaseYaml, verifyYaml, rollbackYaml, publishScript, buildScript, toolVersionsEnv } = sources;
   if (!publishScript.includes("--notes-file") || !publishScript.includes("docs/releases/")) {
     errors.push("release publish does not read docs/releases/ via --notes-file");
   }
@@ -494,6 +502,19 @@ export function workflowProblems(sources) {
   }
   if (!releaseYaml.includes("scripts/release-notify-consumers.sh")) {
     errors.push("release.yml does not dispatch downstream consumer notifications (scripts/release-notify-consumers.sh)");
+  }
+  const dispatchWorkflows = [
+    ["release.yml", releaseYaml],
+    ["verify.yml", verifyYaml],
+    ...(rollbackYaml !== undefined ? [["rollback-release.yml", rollbackYaml]] : []),
+  ];
+  for (const [name, yaml] of dispatchWorkflows) {
+    if (yaml.includes("secrets.MANVI_CONSUMER_DISPATCH_TOKEN")) {
+      errors.push(`${name} references deprecated secrets.MANVI_CONSUMER_DISPATCH_TOKEN; use secrets.CONSUMER_DISPATCH_TOKEN`);
+    }
+    if (!yaml.includes("secrets.CONSUMER_DISPATCH_TOKEN")) {
+      errors.push(`${name} does not use secrets.CONSUMER_DISPATCH_TOKEN for consumer dispatch`);
+    }
   }
   if (!/release\/v\*/.test(verifyYaml)) {
     errors.push("verify.yml does not run on release/v* branches");
@@ -1386,6 +1407,7 @@ export function main(argv = process.argv.slice(2)) {
       ...workflowProblems({
         releaseYaml: readFileSync(path.join(root, ".github", "workflows", "release.yml"), "utf8"),
         verifyYaml: readFileSync(path.join(root, ".github", "workflows", "verify.yml"), "utf8"),
+        rollbackYaml: readFileSync(path.join(root, ".github", "workflows", "rollback-release.yml"), "utf8"),
         publishScript: readFileSync(path.join(root, "scripts", "release-publish.sh"), "utf8"),
         buildScript: readFileSync(path.join(root, "scripts", "release-build.sh"), "utf8"),
         toolVersionsEnv: readFileSync(path.join(root, "scripts", "tool-versions.env"), "utf8"),
