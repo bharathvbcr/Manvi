@@ -1812,7 +1812,8 @@ replay_status=0
   --tasks binsearch,classfix,globmatch,intervals,json_patch,parser,ttlcache \
   --repeat 2 \
   --max-steps 10 \
-  --timeout 2m) || replay_status=$?
+  --timeout 2m \
+  --transcripts) || replay_status=$?
 if (( replay_status != 0 )); then
   rm -rf "$replay_tmp"
   fail "offline manvibench replay sweep failed (exit ${replay_status})"
@@ -1820,6 +1821,9 @@ fi
 MH_RESULTS="$replay_tmp/results" python3 bench/compare.py \
   --tag pr-replay \
   --baseline bench/ci/replay-baseline.json \
+  --ergonomics-dir "$replay_tmp/results" \
+  --ergonomics-baseline-json bench/baselines/ergonomics/manvibench-replay-baseline.json \
+  --require-ergonomics \
   --max-drop 0.0 \
   --max-prompt-tokens-increase 0.05 \
   --max-output-tokens-increase 0.05 \
@@ -1836,7 +1840,7 @@ rm -rf "$replay_tmp"
 if (( replay_status != 0 )); then
   fail "offline replay multi-metric regression gate failed (exit ${replay_status})"
 fi
-printf '    covered: 7 of 19 tasks x 2-repeat offline manvibench replay sweep + compare.py multi-metric & decoding gate (pass_rate, prompt_tokens, output_tokens, wall_s, tool_errors, malformed_rate, fallback_rate, repair_rate)\n'
+printf '    covered: 7 of 19 tasks x 2-repeat offline manvibench replay sweep + compare.py multi-metric, decoding & transcript ergonomics gate (pass_rate, prompt_tokens, output_tokens, wall_s, tool_errors, malformed_rate, fallback_rate, repair_rate, calls_to_first_useful_answer, wrong_tool_rate, grep_fallback_rate, tool_output_tokens)\n'
 fi # end leg bench
 
 if [[ -n "$LEG" ]] && (( STEPS_RUN == 0 )); then
