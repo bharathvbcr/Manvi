@@ -4,6 +4,8 @@ github.com/awnumar/memguard v0.23.0 h1:sJ3a1/SWlcuKIQ7MV+R9p0Pvo9CWsMbGZvcZQtmc6
 github.com/awnumar/memguard v0.23.0/go.mod h1:olVofBrsPdITtJ2HgxQKrEYEMyIBAIciVG4wNnZhW9M=
 github.com/bharathvbcr/DevCouncil/backend/go_orchestrator v0.0.0-20261219104623-64529217aecd h1:2vRNqGsM481i3cZFDbWBAS/17KB0k2/Poarx46qzxFI=
 github.com/bharathvbcr/DevCouncil/backend/go_orchestrator v0.0.0-20261219104623-64529217aecd/go.mod h1:VeWl9+bWtzGRnIdGOTLKTzZNpFlO7N+pWohznmRjhF8=
+github.com/bharathvbcr/DevCouncil/backend/go_orchestrator v0.0.0-20261219144401-bbea940cc9f0 h1:53cmQFCdJJCKJN3axWtir/KZqmLePL5snk+7V3vRw4o=
+github.com/bharathvbcr/DevCouncil/backend/go_orchestrator v0.0.0-20261219144401-bbea940cc9f0/go.mod h1:VeWl9+bWtzGRnIdGOTLKTzZNpFlO7N+pWohznmRjhF8=
 github.com/bharathvbcr/Manvi/hosttelemetry v0.0.0-20261217035728-8b87b85bfa6f h1:hlkfvzXTS+rf0iTv/M9uyyW3ZTgYupB29CIyN98+u/4=
 github.com/bharathvbcr/Manvi/hosttelemetry v0.0.0-20261217035728-8b87b85bfa6f/go.mod h1:8/FU0yT2ziL1wiZ8d6p37nCOi+6ChDV7cd7+JNoD54M=
 github.com/bharathvbcr/gusset v0.0.4-0.20261205023559-4bf426aeaa18 h1:is/1uxjrmgwPR0eJ30Boqh4XFPmlJzM+/8bqviVDYI4=

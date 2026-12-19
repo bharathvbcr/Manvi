@@ -444,11 +444,11 @@ func TestInspectorDiffsLinksHonestyAndSanitization(t *testing.T) {
 		"//host/share/a.go",
 		"relative/foo.go",
 	} {
-		if got := fileLinkURL(bad); got != "" {
-			t.Fatalf("fileLinkURL(%q) = %q, want empty (refused)", bad, got)
+		if got := fileLinkURL(bad, ""); got != "" {
+			t.Fatalf("fileLinkURL(%q, \"\") = %q, want empty (refused)", bad, got)
 		}
 	}
-	if got := fileLinkURL(cleaned); got != cleanedURL {
+	if got := fileLinkURL(cleaned, ""); got != cleanedURL {
 		t.Fatalf("fileLinkURL clean absolute = %q, want %q", got, cleanedURL)
 	}
 }

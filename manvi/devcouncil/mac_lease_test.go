@@ -1,14 +1,19 @@
 package devcouncil
 
 import (
+	"bufio"
 	"context"
 	json "encoding/json/v2"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestMacLeaseForgeSchedV1ContractFixture(t *testing.T) {
@@ -242,5 +247,284 @@ func TestMacLeaseRejectsRelativeAndInRootSocket(t *testing.T) {
 				t.Fatalf("expected acquired=false for rejected socket")
 			}
 		})
+	}
+}
+
+func TestMacLeaseAcquireSendsTTLRenewsPast2xTTLAndStopsOnRelease(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix socket test")
+	}
+	t.Setenv("MANVI_LEASE_SOCK", "")
+	t.Setenv("FORGE_MAC_LEASE_SOCK", "")
+
+	origTTL := macLeaseTTL
+	origRenew := macLeaseRenewInterval
+	macLeaseTTL = 1 * time.Second
+	macLeaseRenewInterval = 250 * time.Millisecond
+	t.Cleanup(func() {
+		macLeaseTTL = origTTL
+		macLeaseRenewInterval = origRenew
+	})
+
+	dir, err := os.MkdirTemp("", "manvi-ttl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "lease.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(sock, 0o600); err != nil {
+		_ = ln.Close()
+		t.Fatal(err)
+	}
+
+	var (
+		mu                 sync.Mutex
+		gotAcquireTTL      int
+		leaseID            = "lease-20261219-010000-abcdef"
+		expiresAt          time.Time
+		active             bool
+		renewCount         int
+		released           bool
+		renewsAfterRelease int
+		expiredOnRenew     bool
+	)
+
+	srvDone := make(chan struct{})
+	go func() {
+		defer close(srvDone)
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer func() { _ = c.Close() }()
+				line, err := bufio.NewReader(c).ReadBytes('\n')
+				if err != nil {
+					return
+				}
+				var req macLeaseRequest
+				if err := json.Unmarshal(line, &req, json.RejectUnknownMembers(true)); err != nil {
+					out, _ := json.Marshal(macLeaseResponse{V: 1, OK: false, Code: 2, Error: err.Error()})
+					_, _ = c.Write(append(out, '\n'))
+					return
+				}
+				var resp macLeaseResponse
+				now := time.Now()
+				mu.Lock()
+				switch req.Op {
+				case "acquire":
+					gotAcquireTTL = req.TTLSec
+					ttl := time.Duration(req.TTLSec) * time.Second
+					active = true
+					expiresAt = now.Add(ttl)
+					resp = macLeaseResponse{
+						V:  1,
+						OK: true,
+						Lease: &macLeaseGrant{
+							ID:     leaseID,
+							Class:  req.Class,
+							Slot:   "heavy-1",
+							Holder: req.Holder,
+							PID:    req.PID,
+						},
+					}
+				case "renew":
+					if released {
+						renewsAfterRelease++
+						resp = macLeaseResponse{V: 1, OK: false, Code: 75, Error: "unknown lease"}
+					} else if !active || req.ID != leaseID || !now.Before(expiresAt) {
+						active = false
+						expiredOnRenew = true
+						resp = macLeaseResponse{V: 1, OK: false, Code: 75, Error: "lease expired"}
+					} else {
+						renewCount++
+						ttl := time.Duration(req.TTLSec) * time.Second
+						if ttl <= 0 {
+							ttl = time.Second
+						}
+						expiresAt = now.Add(ttl)
+						resp = macLeaseResponse{
+							V:  1,
+							OK: true,
+							Lease: &macLeaseGrant{
+								ID:    leaseID,
+								Class: "heavy",
+								Slot:  "heavy-1",
+							},
+						}
+					}
+				case "release":
+					if active && req.ID == leaseID {
+						active = false
+						released = true
+						resp = macLeaseResponse{V: 1, OK: true, Released: true}
+					} else {
+						resp = macLeaseResponse{V: 1, OK: false, Code: 75, Error: "unknown lease"}
+					}
+				default:
+					resp = macLeaseResponse{V: 1, OK: false, Code: 2, Error: "unknown op"}
+				}
+				mu.Unlock()
+				out, _ := json.Marshal(resp)
+				_, _ = c.Write(append(out, '\n'))
+			}(conn)
+		}
+	}()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		<-srvDone
+	})
+
+	reg := &Registry{deps: Deps{Root: t.TempDir(), LeaseBrokerSock: sock}}
+	release, acquired, note, err := reg.acquireMacLease(context.Background(), "go test ./...", "gate", "manvi:verify")
+	if err != nil || !acquired || note != "" {
+		t.Fatalf("acquireMacLease failed: acquired=%v note=%q err=%v", acquired, note, err)
+	}
+
+	// Simulate a command running longer than 2x the 1s TTL.
+	time.Sleep(2300 * time.Millisecond)
+
+	mu.Lock()
+	ttlSeen := gotAcquireTTL
+	stillActive := active && time.Now().Before(expiresAt)
+	renewsSoFar := renewCount
+	hadExpired := expiredOnRenew
+	mu.Unlock()
+
+	if ttlSeen != 1 {
+		t.Fatalf("acquire ttl_sec = %d, want 1", ttlSeen)
+	}
+	if !stillActive || hadExpired {
+		t.Fatalf("lease expired prematurely while renewal loop was running (stillActive=%v hadExpired=%v renews=%d)", stillActive, hadExpired, renewsSoFar)
+	}
+	if renewsSoFar < 4 {
+		t.Fatalf("expected >= 4 renewals over 2.3s at 250ms interval, got %d", renewsSoFar)
+	}
+
+	// Stop renewal and release cleanly.
+	release()
+
+	// Wait longer than one renew interval to verify the renewal ticker stopped before release.
+	time.Sleep(400 * time.Millisecond)
+
+	mu.Lock()
+	wasReleased := released
+	stillHeld := active
+	lateRenews := renewsAfterRelease
+	mu.Unlock()
+
+	if !wasReleased || stillHeld {
+		t.Fatalf("expected clean release on exit (released=%v active=%v)", wasReleased, stillHeld)
+	}
+	if lateRenews != 0 {
+		t.Fatalf("expected 0 renew calls after release, got %d", lateRenews)
+	}
+}
+
+func TestMacLeaseFallsBackCleanlyWhenOlderBrokerRejectsTTLSec(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix socket test")
+	}
+	t.Setenv("MANVI_LEASE_SOCK", "")
+	t.Setenv("FORGE_MAC_LEASE_SOCK", "")
+
+	dir, err := os.MkdirTemp("", "manvi-legacy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "lease.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(sock, 0o600); err != nil {
+		_ = ln.Close()
+		t.Fatal(err)
+	}
+
+	var (
+		mu          sync.Mutex
+		attempts    int
+		sawRenew    bool
+		wasReleased bool
+	)
+
+	srvDone := make(chan struct{})
+	go func() {
+		defer close(srvDone)
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer func() { _ = c.Close() }()
+				line, err := bufio.NewReader(c).ReadBytes('\n')
+				if err != nil {
+					return
+				}
+				var req macLeaseRequest
+				if err := json.Unmarshal(line, &req); err != nil {
+					return
+				}
+				var resp macLeaseResponse
+				mu.Lock()
+				switch req.Op {
+				case "acquire":
+					attempts++
+					if req.TTLSec > 0 {
+						resp = macLeaseResponse{V: 1, OK: false, Code: 2, Error: `bad request: json: cannot unmarshal: unknown member "ttl_sec"`}
+					} else {
+						resp = macLeaseResponse{
+							V:  1,
+							OK: true,
+							Lease: &macLeaseGrant{
+								ID:    "lease-legacy-1",
+								Class: req.Class,
+								Slot:  "heavy-1",
+							},
+						}
+					}
+				case "renew":
+					sawRenew = true
+					resp = macLeaseResponse{V: 1, OK: false, Code: 2, Error: `unknown op "renew"`}
+				case "release":
+					wasReleased = true
+					resp = macLeaseResponse{V: 1, OK: true, Released: true}
+				}
+				mu.Unlock()
+				out, _ := json.Marshal(resp)
+				_, _ = c.Write(append(out, '\n'))
+			}(conn)
+		}
+	}()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		<-srvDone
+	})
+
+	reg := &Registry{deps: Deps{Root: t.TempDir(), LeaseBrokerSock: sock}}
+	release, acquired, _, err := reg.acquireMacLease(context.Background(), "go test ./...", "gate", "manvi:verify")
+	if err != nil || !acquired {
+		t.Fatalf("expected fallback acquire to succeed, got acquired=%v err=%v", acquired, err)
+	}
+	release()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if attempts != 2 {
+		t.Fatalf("expected 2 acquire attempts (with ttl_sec then fallback), got %d", attempts)
+	}
+	if sawRenew {
+		t.Fatal("expected no renew requests after falling back to legacy broker")
+	}
+	if !wasReleased {
+		t.Fatal("expected release to be sent")
 	}
 }
