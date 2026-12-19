@@ -1,0 +1,623 @@
+{
+  "cells": {
+    "qwen2.5-0.5b-instruct|devmap-off": {
+      "role": "mid",
+      "n_repeats": 5,
+      "n": 45,
+      "n_usable": 45,
+      "n_starved": 0,
+      "n_unserved": 0,
+      "prompt_tokens": 255458,
+      "tool_calls": 39,
+      "tool_errors": 39,
+      "infra_errors": 0,
+      "tool_error_rate_per_episode": 0.8666666666666667,
+      "tool_error_rate_per_call": 1.0,
+      "tool_call_telemetry": {
+        "malformed_calls": 1,
+        "fallback_parses": 0,
+        "arguments_repaired": 0,
+        "duplicate_ids_refused": 0,
+        "reasoning_reclassified": 0,
+        "prefill_disproved": 0,
+        "unknown_kinds": 0,
+        "unknown_tool_errors": 0,
+        "disabled_tool_errors": 0,
+        "invalid_arg_errors": 0,
+        "execution_errors": 39,
+        "panicked": 0,
+        "malformed_exhausted": false,
+        "malformed_exhausted_reason": "",
+        "tool_surface_narrowed": false,
+        "fallback_formats": {},
+        "malformed_reasons": {
+          "the arguments were cut off by the output limit after 273 bytes and are not a complete JSON object": 1
+        }
+      },
+      "malformed_rate_per_call": 0.025,
+      "fallback_rate_per_call": 0.0,
+      "repair_rate_per_call": 0.0,
+      "rates": {
+        "0": 0.0,
+        "1": 0.0,
+        "2": 0.0,
+        "3": 0.0,
+        "4": 0.0
+      },
+      "mean": 0.0,
+      "lo": 0.0,
+      "hi": 0.0,
+      "finished": 0,
+      "finish_rate": 0.0
+    },
+    "qwen2.5-0.5b-instruct|devmap-on": {
+      "role": "mid",
+      "n_repeats": 5,
+      "n": 45,
+      "n_usable": 45,
+      "n_starved": 0,
+      "n_unserved": 0,
+      "prompt_tokens": 248304,
+      "tool_calls": 48,
+      "tool_errors": 46,
+      "infra_errors": 0,
+      "tool_error_rate_per_episode": 1.0222222222222221,
+      "tool_error_rate_per_call": 0.9583333333333334,
+      "tool_call_telemetry": {
+        "malformed_calls": 1,
+        "fallback_parses": 0,
+        "arguments_repaired": 0,
+        "duplicate_ids_refused": 0,
+        "reasoning_reclassified": 0,
+        "prefill_disproved": 0,
+        "unknown_kinds": 0,
+        "unknown_tool_errors": 0,
+        "disabled_tool_errors": 0,
+        "invalid_arg_errors": 0,
+        "execution_errors": 46,
+        "panicked": 0,
+        "malformed_exhausted": false,
+        "malformed_exhausted_reason": "",
+        "tool_surface_narrowed": false,
+        "fallback_formats": {},
+        "malformed_reasons": {
+          "the arguments were cut off by the output limit after 308 bytes and are not a complete JSON object": 1
+        }
+      },
+      "malformed_rate_per_call": 0.02040816326530612,
+      "fallback_rate_per_call": 0.0,
+      "repair_rate_per_call": 0.0,
+      "rates": {
+        "0": 0.0,
+        "1": 0.0,
+        "2": 0.0,
+        "3": 0.0,
+        "4": 0.0
+      },
+      "mean": 0.0,
+      "lo": 0.0,
+      "hi": 0.0,
+      "finished": 0,
+      "finish_rate": 0.0
+    }
+  },
+  "deltas": {
+    "qwen2.5-0.5b-instruct|devmap-on": {
+      "role": "mid",
+      "n": 5,
+      "reps": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "mean": 0.0,
+      "lo": 0.0,
+      "hi": 0.0
+    }
+  },
+  "interaction": {
+    "_note": "need two models with devmap-off+comparator"
+  },
+  "per_task": {
+    "qwen2.5-0.5b-instruct|devmap-off": {
+      "goreleaser-git-no-remotes": {
+        "passed": 0,
+        "n": 5
+      },
+      "goreleaser-mcp-meta-nil": {
+        "passed": 0,
+        "n": 5
+      },
+      "goreleaser-winget-nonascii": {
+        "passed": 0,
+        "n": 5
+      },
+      "hono-cors-vary-origin": {
+        "passed": 0,
+        "n": 5
+      },
+      "hono-etag-quoted-commas": {
+        "passed": 0,
+        "n": 5
+      },
+      "hono-etag-retained-case": {
+        "passed": 0,
+        "n": 5
+      },
+      "pdm-empty-marker-pyspec": {
+        "passed": 0,
+        "n": 5
+      },
+      "pdm-ssl-context-cert": {
+        "passed": 0,
+        "n": 5
+      },
+      "pdm-uvx-update-check": {
+        "passed": 0,
+        "n": 5
+      }
+    },
+    "qwen2.5-0.5b-instruct|devmap-on": {
+      "goreleaser-git-no-remotes": {
+        "passed": 0,
+        "n": 5
+      },
+      "goreleaser-mcp-meta-nil": {
+        "passed": 0,
+        "n": 5
+      },
+      "goreleaser-winget-nonascii": {
+        "passed": 0,
+        "n": 5
+      },
+      "hono-cors-vary-origin": {
+        "passed": 0,
+        "n": 5
+      },
+      "hono-etag-quoted-commas": {
+        "passed": 0,
+        "n": 5
+      },
+      "hono-etag-retained-case": {
+        "passed": 0,
+        "n": 5
+      },
+      "pdm-empty-marker-pyspec": {
+        "passed": 0,
+        "n": 5
+      },
+      "pdm-ssl-context-cert": {
+        "passed": 0,
+        "n": 5
+      },
+      "pdm-uvx-update-check": {
+        "passed": 0,
+        "n": 5
+      }
+    }
+  },
+  "stops": {
+    "qwen2.5-0.5b-instruct|devmap-off": {
+      "end_turn": 40,
+      "max_tokens": 3,
+      "max_steps": 2
+    },
+    "qwen2.5-0.5b-instruct|devmap-on": {
+      "end_turn": 43,
+      "max_steps": 2
+    }
+  },
+  "provenance": {
+    "qwen2.5-0.5b-instruct|devmap-off": {
+      "dirs": [
+        "qwen2.5-0.5b-instruct__devmap-off__devmap-multilang-study-1"
+      ],
+      "pooled": false,
+      "reps": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "rep_denominators": {
+        "0": 9,
+        "1": 9,
+        "2": 9,
+        "3": 9,
+        "4": 9
+      },
+      "ragged_reps": [],
+      "protocol": {
+        "concurrency": 1,
+        "containment": true,
+        "dcverify_gate": false,
+        "end_of_turn_check": false,
+        "env_api_endpoint": null,
+        "env_api_provider": null,
+        "env_client_node": "redacted",
+        "env_gpu": null,
+        "env_node": "redacted",
+        "env_ollama_version": null,
+        "env_platform": "linux/amd64",
+        "external_split_id": "goreleaser-hono-pdm-9",
+        "external_suite": "devmap-discovery-multilang",
+        "external_suite_version": "1.0.0",
+        "forwarded_env_names": null,
+        "local_base_url": "http://127.0.0.1:8080/v1",
+        "local_base_url_class": "loopback",
+        "local_runtime": "llama.cpp",
+        "local_server_version": "b13468",
+        "max_steps": 4,
+        "max_wall": 120,
+        "num_ctx": 8192,
+        "num_predict": 256,
+        "post_turn_max_bounces": 0,
+        "protocol_schema_version": 3,
+        "provider_credentials_forwarded": false,
+        "reasoning_effort": null,
+        "runner": "manvibench",
+        "schedule_mode": "rotate",
+        "schedule_seed": 0,
+        "share_gpu": false,
+        "shell_env": "scrubbed",
+        "strict_tool_decoding": false,
+        "temperature": 0.7,
+        "think": false,
+        "top_p": 0.95
+      },
+      "protocol_drift": [],
+      "protocol_drift_allowed": false
+    },
+    "qwen2.5-0.5b-instruct|devmap-on": {
+      "dirs": [
+        "qwen2.5-0.5b-instruct__devmap-on__devmap-multilang-study-1"
+      ],
+      "pooled": false,
+      "reps": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "rep_denominators": {
+        "0": 9,
+        "1": 9,
+        "2": 9,
+        "3": 9,
+        "4": 9
+      },
+      "ragged_reps": [],
+      "protocol": {
+        "concurrency": 1,
+        "containment": true,
+        "dcverify_gate": false,
+        "end_of_turn_check": false,
+        "env_api_endpoint": null,
+        "env_api_provider": null,
+        "env_client_node": "redacted",
+        "env_gpu": null,
+        "env_node": "redacted",
+        "env_ollama_version": null,
+        "env_platform": "linux/amd64",
+        "external_split_id": "goreleaser-hono-pdm-9",
+        "external_suite": "devmap-discovery-multilang",
+        "external_suite_version": "1.0.0",
+        "forwarded_env_names": null,
+        "local_base_url": "http://127.0.0.1:8080/v1",
+        "local_base_url_class": "loopback",
+        "local_runtime": "llama.cpp",
+        "local_server_version": "b13468",
+        "max_steps": 4,
+        "max_wall": 120,
+        "num_ctx": 8192,
+        "num_predict": 256,
+        "post_turn_max_bounces": 0,
+        "protocol_schema_version": 3,
+        "provider_credentials_forwarded": false,
+        "reasoning_effort": null,
+        "runner": "manvibench",
+        "schedule_mode": "rotate",
+        "schedule_seed": 0,
+        "share_gpu": false,
+        "shell_env": "scrubbed",
+        "strict_tool_decoding": false,
+        "temperature": 0.7,
+        "think": false,
+        "top_p": 0.95
+      },
+      "protocol_drift": [],
+      "protocol_drift_allowed": false
+    }
+  },
+  "interaction_paired": {
+    "_note": "need two models with devmap-off+comparator"
+  },
+  "degenerate_intervals": {
+    "cells:qwen2.5-0.5b-instruct|devmap-off": "no observed variance across 5 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain",
+    "cells:qwen2.5-0.5b-instruct|devmap-on": "no observed variance across 5 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain",
+    "deltas:qwen2.5-0.5b-instruct|devmap-on": "no observed variance across 5 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+  },
+  "cell_metrics": {
+    "qwen2.5-0.5b-instruct|devmap-off": {
+      "prompt_tokens": {
+        "n_repeats": 5,
+        "n_usable": 45,
+        "by_repeat": {
+          "0": 5188.333333333333,
+          "1": 5859.888888888889,
+          "2": 5897.444444444444,
+          "3": 6282.0,
+          "4": 5156.555555555556
+        },
+        "mean": 5676.844444444445,
+        "lo": 5309.933333333333,
+        "hi": 6043.7555555555555
+      },
+      "output_tokens": {
+        "n_repeats": 5,
+        "n_usable": 45,
+        "by_repeat": {
+          "0": 150.88888888888889,
+          "1": 166.11111111111111,
+          "2": 204.55555555555554,
+          "3": 257.44444444444446,
+          "4": 145.0
+        },
+        "mean": 184.8,
+        "lo": 151.57777777777778,
+        "hi": 224.37777777777777
+      },
+      "wall_s": {
+        "n_repeats": 5,
+        "n_usable": 45,
+        "by_repeat": {
+          "0": 25.555555555555557,
+          "1": 26.733333333333334,
+          "2": 28.200000000000003,
+          "3": 31.033333333333335,
+          "4": 25.866666666666664
+        },
+        "mean": 27.477777777777778,
+        "lo": 25.915555555555553,
+        "hi": 29.371111111111112
+      },
+      "tool_errors": {
+        "n_repeats": 5,
+        "n_usable": 45,
+        "by_repeat": {
+          "0": 0.7777777777777778,
+          "1": 0.8888888888888888,
+          "2": 0.8888888888888888,
+          "3": 1.0,
+          "4": 0.7777777777777778
+        },
+        "mean": 0.8666666666666667,
+        "lo": 0.8,
+        "hi": 0.9333333333333333
+      }
+    },
+    "qwen2.5-0.5b-instruct|devmap-on": {
+      "prompt_tokens": {
+        "n_repeats": 5,
+        "n_usable": 45,
+        "by_repeat": {
+          "0": 5554.888888888889,
+          "1": 5504.555555555556,
+          "2": 5508.222222222223,
+          "3": 5516.666666666667,
+          "4": 5505.0
+        },
+        "mean": 5517.866666666667,
+        "lo": 5505.466666666666,
+        "hi": 5537.177777777778
+      },
+      "output_tokens": {
+        "n_repeats": 5,
+        "n_usable": 45,
+        "by_repeat": {
+          "0": 163.44444444444446,
+          "1": 98.55555555555556,
+          "2": 116.77777777777777,
+          "3": 140.88888888888889,
+          "4": 92.44444444444444
+        },
+        "mean": 122.42222222222222,
+        "lo": 99.75555555555556,
+        "hi": 145.95555555555555
+      },
+      "wall_s": {
+        "n_repeats": 5,
+        "n_usable": 45,
+        "by_repeat": {
+          "0": 26.244444444444444,
+          "1": 23.88888888888889,
+          "2": 26.033333333333335,
+          "3": 43.47777777777778,
+          "4": 24.755555555555556
+        },
+        "mean": 28.88,
+        "lo": 24.582222222222224,
+        "hi": 36.24444444444445
+      },
+      "tool_errors": {
+        "n_repeats": 5,
+        "n_usable": 45,
+        "by_repeat": {
+          "0": 1.0,
+          "1": 1.0,
+          "2": 1.0,
+          "3": 1.1111111111111112,
+          "4": 1.0
+        },
+        "mean": 1.0222222222222221,
+        "lo": 1.0,
+        "hi": 1.0666666666666667
+      }
+    }
+  },
+  "reference_config": "devmap-off",
+  "sensitivity": {
+    "_rule": "Preregistration \u00a77 dual report. `cells.*` is the primary analysis (serving errors scored as failures). This section re-estimates every cell, paired delta and confirmatory test with non-timeout `error:*` episodes removed (mh.stats.is_infra_failure: stop_reason error:*, no timeout named in the stop reason or error text, not already excluded as starved). `infra_failure_rate` is n_infra / n_usable. Errored episodes are NOT assumed failed: the final verifier runs after an error, so `n_infra_passed` of them passed and are removed with the rest. Same estimator, same weights rule, same \u0160id\u00e1k family as the primary analysis.",
+    "cells": {
+      "qwen2.5-0.5b-instruct|devmap-off": {
+        "n_usable": 45,
+        "n_infra": 0,
+        "n_infra_passed": 0,
+        "infra_failure_rate": 0.0,
+        "n_scored": 45,
+        "n_repeats": 5,
+        "rates": {
+          "0": 0.0,
+          "1": 0.0,
+          "2": 0.0,
+          "3": 0.0,
+          "4": 0.0
+        },
+        "mean": 0.0,
+        "lo": 0.0,
+        "hi": 0.0,
+        "primary_mean": 0.0,
+        "shift": 0.0,
+        "degenerate": "no observed variance across 5 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+      },
+      "qwen2.5-0.5b-instruct|devmap-on": {
+        "n_usable": 45,
+        "n_infra": 0,
+        "n_infra_passed": 0,
+        "infra_failure_rate": 0.0,
+        "n_scored": 45,
+        "n_repeats": 5,
+        "rates": {
+          "0": 0.0,
+          "1": 0.0,
+          "2": 0.0,
+          "3": 0.0,
+          "4": 0.0
+        },
+        "mean": 0.0,
+        "lo": 0.0,
+        "hi": 0.0,
+        "primary_mean": 0.0,
+        "shift": 0.0,
+        "degenerate": "no observed variance across 5 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+      }
+    },
+    "deltas": {
+      "qwen2.5-0.5b-instruct|devmap-on": {
+        "n": 5,
+        "reps": [
+          0,
+          1,
+          2,
+          3,
+          4
+        ],
+        "mean": 0.0,
+        "lo": 0.0,
+        "hi": 0.0,
+        "primary_mean": 0.0,
+        "sign_flipped": false
+      }
+    },
+    "confirmatory": {}
+  },
+  "devmap_lift": {
+    "qwen2.5-0.5b-instruct": {
+      "n_repeats": 5,
+      "reps": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "n_paired_episodes": 45,
+      "pass_rate_on": 0.0,
+      "pass_rate_off": 0.0,
+      "pass_rate_delta": {
+        "mean": 0.0,
+        "lo": 0.0,
+        "hi": 0.0
+      },
+      "pass_rate_ratio": {
+        "ratio": null,
+        "lo": null,
+        "hi": null
+      },
+      "wall_s_ratio": {
+        "ratio": 1.0510311362717346,
+        "lo": 0.9179764243614931,
+        "hi": 1.241956438670233,
+        "total_on": 1299.6,
+        "total_off": 1236.5
+      },
+      "tokens_ratio": {
+        "ratio": 0.9622366116448171,
+        "lo": 0.89968769962382,
+        "hi": 1.0348716120117833,
+        "total_on": 253813.0,
+        "total_off": 263774.0
+      },
+      "cost_ratio": {
+        "ratio": null,
+        "lo": null,
+        "hi": null,
+        "total_on": 0.0,
+        "total_off": 0.0
+      },
+      "adoption": {
+        "devmap_invocations_on": 0,
+        "devmap_exercised_on": 0,
+        "n_on": 45,
+        "adoption_rate_on": 0.0,
+        "devmap_invocations_off": 0
+      },
+      "noise_floor_gate": {
+        "passed": false,
+        "reasons": [
+          "identical_repeats_zero_variance"
+        ],
+        "n_repeats": 5,
+        "control_wall_s_cv": 0.08139439966972307,
+        "control_tokens_cv": 0.09070838833387163,
+        "degenerate_metrics": {
+          "pass_rate_delta": "no observed variance across 5 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        },
+        "above_noise_floor": {
+          "pass_rate": false,
+          "wall_s": false,
+          "tokens": false
+        }
+      }
+    }
+  },
+  "unserved_cells": {},
+  "coverage": {
+    "skipped": true,
+    "reason": "no usable cell mean to audit against (p=0.0 from the median cell mean)",
+    "nominal": 0.95,
+    "measured": null
+  },
+  "multiplicity": {
+    "n_intervals": 1,
+    "n_excluding_zero": 0,
+    "nominal_per_interval_coverage": 0.95,
+    "fwer_at_nominal_coverage": 0.050000000000000044,
+    "sidak_alpha_for_fwer": 0.050000000000000044,
+    "fwer_target": 0.05,
+    "correction_applied": false,
+    "note": "No multiplicity correction is applied to the reported intervals; these are the numbers needed to read them. With this many intervals, one excluding zero is the expected outcome under a global null, not a finding."
+  },
+  "nonfinite": [
+    "report.devmap_lift.qwen2.5-0.5b-instruct.cost_ratio.hi",
+    "report.devmap_lift.qwen2.5-0.5b-instruct.cost_ratio.lo",
+    "report.devmap_lift.qwen2.5-0.5b-instruct.cost_ratio.ratio",
+    "report.devmap_lift.qwen2.5-0.5b-instruct.pass_rate_ratio.hi",
+    "report.devmap_lift.qwen2.5-0.5b-instruct.pass_rate_ratio.lo",
+    "report.devmap_lift.qwen2.5-0.5b-instruct.pass_rate_ratio.ratio"
+  ]
+}

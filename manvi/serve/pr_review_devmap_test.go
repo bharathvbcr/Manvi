@@ -452,3 +452,146 @@ func TestParsePRBlastReadsARealCapture(t *testing.T) {
 		t.Fatalf("change = %q", rep.Change)
 	}
 }
+
+func TestPRReviewDevMapBenignNonSymbolKindCompleteness(t *testing.T) {
+	makeBlastJSON := func(root, since, head string, complete bool, seeds []blastSym, unattributed []map[string]any, unavailable []map[string]any) string {
+		t.Helper()
+		seedList := make([]map[string]any, 0, len(seeds))
+		changed := make([]map[string]any, 0, len(seeds))
+		for _, s := range seeds {
+			seedList = append(seedList, map[string]any{
+				"file_path":      s.path,
+				"qualified_name": s.path + "::" + s.name,
+				"distance":       s.distance,
+			})
+			changed = append(changed, map[string]any{
+				"path":   s.path,
+				"status": map[string]any{"kind": "modified"},
+			})
+		}
+		if unattributed == nil {
+			unattributed = []map[string]any{}
+		}
+		if unavailable == nil {
+			unavailable = []map[string]any{}
+		}
+		raw, err := json.Marshal(map[string]any{
+			"change":        since + ".." + head,
+			"complete":      complete,
+			"changed_files": changed,
+			"repository":    map[string]any{"root": root},
+			"seeds":         seedList,
+			"impacted":      []any{},
+			"tests":         []any{},
+			"unattributed":  unattributed,
+			"unavailable":   unavailable,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+
+	cases := []struct {
+		name             string
+		complete         bool
+		seeds            []blastSym
+		unattributed     []map[string]any
+		unavailable      []map[string]any
+		wantComplete     bool
+		wantUnattributed int
+	}{
+		{
+			name:     "whitespace_is_complete",
+			complete: true,
+			seeds:    []blastSym{{"a.go", "A", 0}},
+			unattributed: []map[string]any{
+				{"path": "a.go", "reason": map[string]any{"kind": "outside_every_symbol", "non_symbol_kind": "whitespace"}},
+			},
+			wantComplete:     true,
+			wantUnattributed: 0,
+		},
+		{
+			name:     "comment_is_complete",
+			complete: true,
+			seeds:    []blastSym{{"a.go", "A", 0}},
+			unattributed: []map[string]any{
+				{"path": "a.go", "reason": map[string]any{"kind": "outside_every_symbol", "non_symbol_kind": "comment"}},
+			},
+			wantComplete:     true,
+			wantUnattributed: 0,
+		},
+		{
+			name:     "seeded_import_is_complete",
+			complete: true,
+			seeds:    []blastSym{{"a.go", "A", 0}},
+			unattributed: []map[string]any{
+				{"path": "a.go", "reason": map[string]any{"kind": "outside_every_symbol", "non_symbol_kind": "import"}},
+			},
+			wantComplete:     true,
+			wantUnattributed: 0,
+		},
+		{
+			name:     "unseeded_import_is_incomplete",
+			complete: true,
+			seeds:    nil,
+			unattributed: []map[string]any{
+				{"path": "a.go", "reason": map[string]any{"kind": "outside_every_symbol", "non_symbol_kind": "import"}},
+			},
+			wantComplete:     false,
+			wantUnattributed: 1,
+		},
+		{
+			name:     "unknown_non_symbol_kind_is_incomplete",
+			complete: true,
+			seeds:    []blastSym{{"a.go", "A", 0}},
+			unattributed: []map[string]any{
+				{"path": "a.go", "reason": map[string]any{"kind": "outside_every_symbol", "non_symbol_kind": "future_kind"}},
+			},
+			wantComplete:     false,
+			wantUnattributed: 1,
+		},
+		{
+			name:     "mixed_benign_and_non_benign_counts_only_non_benign",
+			complete: false,
+			seeds:    []blastSym{{"a.go", "A", 0}},
+			unattributed: []map[string]any{
+				{"path": "a.go", "reason": map[string]any{"kind": "outside_every_symbol", "non_symbol_kind": "whitespace"}},
+				{"path": "a.go", "reason": map[string]any{"kind": "outside_every_symbol", "non_symbol_kind": "comment"}},
+				{"path": "a.go", "reason": map[string]any{"kind": "outside_every_symbol", "non_symbol_kind": "import"}},
+				{"path": "b.go", "reason": map[string]any{"kind": "outside_every_symbol"}},
+			},
+			unavailable: []map[string]any{
+				{"kind": "change_unattributed", "lines": 2, "ranges": 1},
+			},
+			wantComplete:     false,
+			wantUnattributed: 1,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			repo, base, head1, _ := makeTestGitRepo(t)
+			dm := &fakeBlastDevmap{data: makeBlastJSON(repo, base, head1, tc.complete, tc.seeds, tc.unattributed, tc.unavailable)}
+			mod, calls := reviewModuleWith(t, func(string) DevmapClient { return dm })
+
+			res := runReview(t, mod, PRReviewParams{CheckoutPath: repo, BaseSHA: base, HeadSHA: head1})
+			if res.DevMapImpact == nil || res.DevMapImpact.Status != PRDevMapImpactUsed {
+				t.Fatalf("devmap_impact = %+v, want status used", res.DevMapImpact)
+			}
+			if res.DevMapImpact.Complete != tc.wantComplete || res.DevMapImpact.Unattributed != tc.wantUnattributed {
+				t.Fatalf("devmap_impact = %+v, want complete=%t unattributed=%d", res.DevMapImpact, tc.wantComplete, tc.wantUnattributed)
+			}
+			prompt := promptOf(t, calls)
+			if tc.wantComplete {
+				if strings.Contains(prompt, "INCOMPLETE") {
+					t.Errorf("prompt unexpectedly marked complete blast as INCOMPLETE:\n%s", prompt)
+				}
+			} else {
+				if !strings.Contains(prompt, "INCOMPLETE") {
+					t.Errorf("prompt must mark incomplete blast as INCOMPLETE:\n%s", prompt)
+				}
+			}
+		})
+	}
+}
