@@ -224,6 +224,15 @@ type PRReviewParams struct {
 	// deterministic verification and omits the gate section from reviewer prompts
 	// for clean ablation benchmarking.
 	DisableDevCouncil bool `json:"disable_devcouncil,omitempty"`
+	// DisableLappi disables Lappi-PR first-pass triage and runs full multi-persona
+	// review directly (ablation mode, --no-lappi).
+	DisableLappi bool `json:"disable_lappi,omitempty"`
+	// LappiShadow runs Lappi-PR first-pass triage alongside full multi-persona
+	// review and records escalation and miss-rate comparison telemetry (--lappi-shadow).
+	LappiShadow bool `json:"lappi_shadow,omitempty"`
+	// LappiTimeoutMS optionally bounds the Lappi-PR first-pass exchange timeout
+	// in milliseconds (clamped to lappi.MaxExchangeTimeout). Zero uses DefaultLappiTimeout.
+	LappiTimeoutMS int `json:"lappi_timeout_ms,omitempty"`
 }
 
 // PRInlineComment is one structured inline PR comment returned to prgateapp.
@@ -378,6 +387,9 @@ type PRReviewResult struct {
 	// coverage, DevMap-selected affected tests, required checks, and tool
 	// availability.
 	Verification *PRReviewVerification `json:"verification,omitempty"`
+	// LappiFirstPass records Lappi-PR first-pass triage reading, decision,
+	// fail-closed escalation state, latency, and shadow miss-rate telemetry.
+	LappiFirstPass *PRLappiFirstPassResult `json:"lappi_first_pass,omitempty"`
 }
 
 // PRReviewStore is the dcstore lease and review-record persistence boundary
@@ -461,6 +473,10 @@ type PRReviewDeps struct {
 	// persona. Zero defaults to 6 when read-only tools are available (1 when
 	// no tools are registered).
 	MaxReviewerSteps int
+	// LappiFirstPass optionally provides the Lappi-PR first-pass triage client
+	// over DevCouncil's lappi.Client.Ask transport. When nil, Lappi-PR escalates
+	// fail-closed to full multi-persona review.
+	LappiFirstPass PRLappiFirstPass
 }
 
 // PRReviewModule exposes host-plane multi-persona PR review (`work.review.pr`)
@@ -571,6 +587,9 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 	}
 	if params.BudgetEnvelope.MaxSpendNanoUSD <= 0 {
 		return zero, badRequest("budget_envelope.max_spend_nano_usd must be positive; unbudgeted reviews are refused")
+	}
+	if params.LappiTimeoutMS < 0 {
+		return zero, badRequest("lappi_timeout_ms (%d) must not be negative", params.LappiTimeoutMS)
 	}
 	if len(params.RequiredChecks) > maxPRRequiredChecks {
 		return zero, badRequest("required_checks count (%d) exceeds maximum of %d", len(params.RequiredChecks), maxPRRequiredChecks)
@@ -932,82 +951,33 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		return zero, rubricErr
 	}
 
-	var devmapClient DevmapClient
-	if !params.DisableDevMap && m.Deps.Devmap != nil {
-		devmapClient = m.Deps.Devmap(root)
-	}
-	maxSteps := m.Deps.MaxReviewerSteps
-	if maxSteps <= 0 {
-		if grepClient != nil || devmapClient != nil {
-			maxSteps = 6
-		} else {
-			maxSteps = 1
-		}
-	}
-	const maxPRReviewerSteps = 12
-	if maxSteps > maxPRReviewerSteps {
-		maxSteps = maxPRReviewerSteps
-	}
+	// Run Lappi-PR first-pass triage over the redacted, secret-path-filtered diff
+	// before budget fitting or multi-persona LLM execution. Any non-pass reading,
+	// redaction failure, PRGate blocker, omitted diff file, or shadow/ablation
+	// flag escalates fail-closed to full multi-persona review.
+	lappiOutcome := m.runLappiFirstPass(runCtx, egress, params, taskID, diffScope, gate, verification, prIntent)
+	lappiFastPass := !lappiOutcome.result.Escalated
 
-	// Execute each persona in complete isolation (fresh armed session.Log,
-	// zero shared history, strictly read-only tool allowlist, no write tools).
-	//
-	// The diff is cut, before any reviewer runs, to what every reviewer's
-	// max-steps reservation fits within its share of the ceiling: a review the
-	// ceiling cannot cover in full reviews part of the change and names the
-	// rest, rather than being refused after the first reservation fails.
-	if meteredProvider != nil {
-		var fitErr *Error
-		diffScope, prContext, fitErr = m.fitPRReviewToBudget(runCtx, ledger, meteredProvider, params.BudgetEnvelope.MaxSpendNanoUSD,
-			maxSteps, personas, allowances, rubric, params, diffScope, gate, prContext, prIntent, root)
-		if fitErr != nil {
-			return zero, fitErr
-		}
-		diffScope, prContext, fitErr = m.fitPRReviewToKnownContextWindows(baseProvider, personas, allowances, rubric, params, diffScope, gate, prContext, prIntent)
-		if fitErr != nil {
-			return zero, fitErr
-		}
-	} else {
-		var fitErr *Error
-		diffScope, prContext, fitErr = m.fitPRReviewToContextWindow(baseProvider, personas, allowances, rubric, params, diffScope, gate, prContext, prIntent)
-		if fitErr != nil {
-			return zero, fitErr
-		}
-	}
-
-	outcomes := make([]personaOutcome, len(personas))
-	// Every reviewer's session is named before it starts, so each request
-	// that reaches the provider is attributed to the session that sent it.
-	sessionIDs := make([]string, len(personas))
-	for i, persona := range personas {
-		sessID, idErr := sesslog.NewID()
-		if idErr != nil {
-			sessID = fmt.Sprintf("review-%s-%d", persona.ID, time.Now().UnixNano())
-		}
-		sessionIDs[i] = sessID
-	}
-	// Each reviewer spends from its own share of the ceiling. The fit above
-	// sized every reviewer's max-steps reservation to that share, but a
-	// reviewer's later steps resend a history that grows with each tool
-	// result, so the sizing alone cannot hold it there: a per-reviewer
-	// ledger stacked inside the review's own admits every step, and a
-	// reviewer whose steps reach its share is refused rather than spending
-	// what the others left.
-	reviewerEgress, shareErr := m.prReviewerShareProviders(runCtx, ledger, meteredProvider, egress, params.BudgetEnvelope.MaxSpendNanoUSD, len(personas))
-	if shareErr != nil {
-		return zero, shareErr
-	}
-	defer reviewerEgress.cleanup()
-	// The isolation claim in the signed record is judged from what reached
-	// the provider, attributed per reviewer session and bounded by maxSteps.
-	probe := newIsolationRecorder(len(personas))
-	// reviewCost is what this review's reviewer calls cost, priced from the
-	// usage each reply reported; it stays unknown when any call that may
-	// have been billed has no usage to price.
-	var reviewCost int64
-	reviewCostKnown := true
-	// Reviewers run concurrently, so the two totals above are shared.
-	var costMu sync.Mutex
+	var (
+		reviewerRuns       []dc.ReviewerRun
+		recordFindings     = make([]dc.ReviewFinding, 0)
+		inlineComments     = make([]PRInlineComment, 0)
+		unanchored         []string
+		summaries          []string
+		totalInTok         int
+		totalOutTok        int
+		completedCount     int
+		totalReviewers     int
+		findingsOverCap    int
+		reviewersAtCap     int
+		personaLatenciesMS map[string]int64
+		sessionIDs         []string
+		reviewCost         int64
+		reviewCostKnown    = true
+		isoProbe           = dc.IsolationPassed
+		isoDetail          string
+		costMu             sync.Mutex
+	)
 	costUnknown := func() {
 		costMu.Lock()
 		reviewCostKnown = false
@@ -1035,228 +1005,314 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 			costUnknown()
 		}
 	}
-	// Every reviewer is asked at once through Manvi's agent.Loop, each with
-	// its own fresh armed session.Log and strictly read-only tool registry.
-	var wg sync.WaitGroup
-	for i, persona := range personas {
-		var contextWindow int
-		if c, ok := baseProvider.Capability(persona.Model); ok && c.ContextWindow > 0 {
-			contextWindow = c.ContextWindow
-		}
-		wg.Go(func() {
-			userPrompt := buildIsolatedPersonaPromptWithVerification(persona, rubric, params, diffScope, gate, coverage, verification, prContext, prIntent)
-			req := prReviewRequest(persona, userPrompt)
-			outcomes[i] = m.runIsolatedReviewerAgent(runCtx, root, params.HeadSHA, taskID, sessionIDs[i], probe.forReviewer(i, persona.ID, sessionIDs[i], reviewerEgress.providers[i]), persona, req, contextWindow, timeout, maxSteps, grepClient, devmapClient, dcScrubber, priceModel, addCost, costUnknown)
-		})
-	}
-	wg.Wait()
 
-	// Assemble dc.ReviewRecord, deduplicated findings, and inline comments.
-	var (
-		reviewerRuns = make([]dc.ReviewerRun, 0, len(outcomes))
-		// Allocated, not nil: a repeat finding updates an earlier entry by index.
-		// Both encode the same either way ([] and an omitted "comments").
-		recordFindings  = make([]dc.ReviewFinding, 0, len(outcomes))
-		inlineComments  = make([]PRInlineComment, 0, len(outcomes))
-		unanchored      []string
-		anchors         = prDiffAnchors(diffScope.DiffText)
-		summaries       []string
-		totalInTok      int
-		totalOutTok     int
-		completedCount  int
-		anyBudgetHit    bool
-		findingsOverCap int
-		reviewersAtCap  int
-	)
-	// Reviewers quote the diff as they were sent it, redacted. Findings that
-	// quote a redacted line are placed against the redacted copy; one pass
-	// through the same scrubbers, and only when it changed something. A scrub
-	// that fails here leaves every finding unanchored: the reviewers were sent
-	// a redacted copy, and without it no quote can be trusted to land. Like the
-	// ledger read below, it runs after the reviewers whether or not the
-	// review's deadline has passed, so it has its own short bound.
-	scrubCtx, scrubCancel := context.WithTimeout(context.WithoutCancel(ctx), prReviewLedgerReadTimeout)
-	redacted, scrubErr := egress.ScrubText(scrubCtx, diffScope.DiffText)
-	scrubCancel()
-	place := prPlacerAfterScrub(anchors, diffScope.DiffText, redacted, scrubErr)
-	// recordedFinding tracks each unique finding for normalized
-	// (anchored, path, line_window, category) deduplication so overlapping
-	// reports across personas merge cleanly while keeping the highest severity,
-	// preserving the anchored quote, and listing every contributing persona.
-	type recordedFinding struct {
-		record   int
-		inline   int
-		anchored bool
-		path     string
-		line     int
-		category string
-		personas []string
-		summary  string
-	}
-	recorded := make([]recordedFinding, 0, len(outcomes))
-	personaLatenciesMS := make(map[string]int64, len(outcomes))
-	severityRank := map[dc.FindingSeverity]int{dc.SeverityNit: 0, dc.SeverityMajor: 1, dc.SeverityBlocker: 2}
-	confidenceRank := map[string]int{"": 0, "low": 1, "medium": 2, "high": 3}
-	// degraded (declared where the learnings are read) names what this review
-	// did with less than it asked for; it is returned and signed in the
-	// attestation.
-	for _, out := range outcomes {
-		reviewerRuns = append(reviewerRuns, out.run)
-		personaLatenciesMS[out.run.ID] = out.latencyMS
-		findingsOverCap += out.overCap
-		if out.atCap {
-			reviewersAtCap++
+	if lappiFastPass {
+		lappiModel := strings.TrimSpace(lappiOutcome.result.Backend)
+		if lappiModel == "" {
+			lappiModel = "lappi-pr"
 		}
-		totalInTok += out.inputTokens
-		totalOutTok += out.outputTokens
-		if out.budgetHit {
-			anyBudgetHit = true
+		reviewerRuns = []dc.ReviewerRun{{
+			ID:      "lappi-first-pass",
+			Persona: "lappi-pr-triage",
+			Model:   lappiModel,
+			Status:  dc.ReviewerCompleted,
+		}}
+		completedCount = 1
+		totalReviewers = 1
+		isoDetail = "Lappi-PR first-pass triage passed cleanly with no PRGate blockers or omitted files; multi-persona LLM reviewers were skipped."
+	} else {
+		var devmapClient DevmapClient
+		if !params.DisableDevMap && m.Deps.Devmap != nil {
+			devmapClient = m.Deps.Devmap(root)
 		}
-		if out.formatDropped {
-			degraded = append(degraded, PRReviewDegradation{
-				Code:       PRReviewDegradedResponseFormatDropped,
-				ReviewerID: out.run.ID,
-				Detail:     "the provider rejected the review's JSON Schema response_format; the reply was asked for again without it and parsed unconstrained",
+		maxSteps := m.Deps.MaxReviewerSteps
+		if maxSteps <= 0 {
+			if grepClient != nil || devmapClient != nil {
+				maxSteps = 6
+			} else {
+				maxSteps = 1
+			}
+		}
+		const maxPRReviewerSteps = 12
+		if maxSteps > maxPRReviewerSteps {
+			maxSteps = maxPRReviewerSteps
+		}
+
+		// Execute each persona in complete isolation (fresh armed session.Log,
+		// zero shared history, strictly read-only tool allowlist, no write tools).
+		//
+		// The diff is cut, before any reviewer runs, to what every reviewer's
+		// max-steps reservation fits within its share of the ceiling: a review the
+		// ceiling cannot cover in full reviews part of the change and names the
+		// rest, rather than being refused after the first reservation fails.
+		if meteredProvider != nil {
+			var fitErr *Error
+			diffScope, prContext, fitErr = m.fitPRReviewToBudget(runCtx, ledger, meteredProvider, params.BudgetEnvelope.MaxSpendNanoUSD,
+				maxSteps, personas, allowances, rubric, params, diffScope, gate, prContext, prIntent, root)
+			if fitErr != nil {
+				return zero, fitErr
+			}
+			diffScope, prContext, fitErr = m.fitPRReviewToKnownContextWindows(baseProvider, personas, allowances, rubric, params, diffScope, gate, prContext, prIntent)
+			if fitErr != nil {
+				return zero, fitErr
+			}
+		} else {
+			var fitErr *Error
+			diffScope, prContext, fitErr = m.fitPRReviewToContextWindow(baseProvider, personas, allowances, rubric, params, diffScope, gate, prContext, prIntent)
+			if fitErr != nil {
+				return zero, fitErr
+			}
+		}
+
+		outcomes := make([]personaOutcome, len(personas))
+		// Every reviewer's session is named before it starts, so each request
+		// that reaches the provider is attributed to the session that sent it.
+		sessionIDs = make([]string, len(personas))
+		for i, persona := range personas {
+			sessID, idErr := sesslog.NewID()
+			if idErr != nil {
+				sessID = fmt.Sprintf("review-%s-%d", persona.ID, time.Now().UnixNano())
+			}
+			sessionIDs[i] = sessID
+		}
+		// Each reviewer spends from its own share of the ceiling. The fit above
+		// sized every reviewer's max-steps reservation to that share, but a
+		// reviewer's later steps resend a history that grows with each tool
+		// result, so the sizing alone cannot hold it there: a per-reviewer
+		// ledger stacked inside the review's own admits every step, and a
+		// reviewer whose steps reach its share is refused rather than spending
+		// what the others left.
+		reviewerEgress, shareErr := m.prReviewerShareProviders(runCtx, ledger, meteredProvider, egress, params.BudgetEnvelope.MaxSpendNanoUSD, len(personas))
+		if shareErr != nil {
+			return zero, shareErr
+		}
+		defer reviewerEgress.cleanup()
+		// The isolation claim in the signed record is judged from what reached
+		// the provider, attributed per reviewer session and bounded by maxSteps.
+		probe := newIsolationRecorder(len(personas))
+		// Every reviewer is asked at once through Manvi's agent.Loop, each with
+		// its own fresh armed session.Log and strictly read-only tool registry.
+		var wg sync.WaitGroup
+		for i, persona := range personas {
+			var contextWindow int
+			if c, ok := baseProvider.Capability(persona.Model); ok && c.ContextWindow > 0 {
+				contextWindow = c.ContextWindow
+			}
+			wg.Go(func() {
+				userPrompt := buildIsolatedPersonaPromptWithVerification(persona, rubric, params, diffScope, gate, coverage, verification, prContext, prIntent)
+				req := prReviewRequest(persona, userPrompt)
+				outcomes[i] = m.runIsolatedReviewerAgent(runCtx, root, params.HeadSHA, taskID, sessionIDs[i], probe.forReviewer(i, persona.ID, sessionIDs[i], reviewerEgress.providers[i]), persona, req, contextWindow, timeout, maxSteps, grepClient, devmapClient, dcScrubber, priceModel, addCost, costUnknown)
 			})
 		}
-		if out.run.Status == dc.ReviewerCompleted {
-			completedCount++
-			if out.summary != "" {
-				summaries = append(summaries, fmt.Sprintf("[%s] %s", out.run.Persona, out.summary))
-			}
+		wg.Wait()
+
+		// Assemble dc.ReviewRecord, deduplicated findings, and inline comments.
+		reviewerRuns = make([]dc.ReviewerRun, 0, len(outcomes))
+		recordFindings = make([]dc.ReviewFinding, 0, len(outcomes))
+		inlineComments = make([]PRInlineComment, 0, len(outcomes))
+		anchors := prDiffAnchors(diffScope.DiffText)
+		var anyBudgetHit bool
+		totalReviewers = len(personas)
+
+		// Reviewers quote the diff as they were sent it, redacted. Findings that
+		// quote a redacted line are placed against the redacted copy; one pass
+		// through the same scrubbers, and only when it changed something. A scrub
+		// that fails here leaves every finding unanchored: the reviewers were sent
+		// a redacted copy, and without it no quote can be trusted to land. Like the
+		// ledger read below, it runs after the reviewers whether or not the
+		// review's deadline has passed, so it has its own short bound.
+		scrubCtx, scrubCancel := context.WithTimeout(context.WithoutCancel(ctx), prReviewLedgerReadTimeout)
+		redacted, scrubErr := egress.ScrubText(scrubCtx, diffScope.DiffText)
+		scrubCancel()
+		place := prPlacerAfterScrub(anchors, diffScope.DiffText, redacted, scrubErr)
+		// recordedFinding tracks each unique finding for normalized
+		// (anchored, path, line_window, category) deduplication so overlapping
+		// reports across personas merge cleanly while keeping the highest severity,
+		// preserving the anchored quote, and listing every contributing persona.
+		type recordedFinding struct {
+			record   int
+			inline   int
+			anchored bool
+			path     string
+			line     int
+			category string
+			personas []string
+			summary  string
 		}
-		for _, f := range out.findings {
-			// The quote, not the reviewer's count, decides the line: the record
-			// and the inline comment both name where the quoted code is.
-			located, anchored := place.locate(f.Path, f.Line, f.Quote)
-			if anchored {
-				f.Line = located
+		recorded := make([]recordedFinding, 0, len(outcomes))
+		personaLatenciesMS = make(map[string]int64, len(outcomes))
+		severityRank := map[dc.FindingSeverity]int{dc.SeverityNit: 0, dc.SeverityMajor: 1, dc.SeverityBlocker: 2}
+		confidenceRank := map[string]int{"": 0, "low": 1, "medium": 2, "high": 3}
+		// degraded (declared where the learnings are read) names what this review
+		// did with less than it asked for; it is returned and signed in the
+		// attestation.
+		for _, out := range outcomes {
+			reviewerRuns = append(reviewerRuns, out.run)
+			personaLatenciesMS[out.run.ID] = out.latencyMS
+			findingsOverCap += out.overCap
+			if out.atCap {
+				reviewersAtCap++
 			}
-			normPath := normalizePRFindingPath(f.Path)
-			normCategory := strings.ToLower(strings.TrimSpace(f.Category))
-			quote := sanitizeReviewQuote(f.Quote, 1024)
-			// Duplicates are judged after the quote is resolved, by normalized
-			// (anchored, path, line_window, category): an unanchored report is
-			// keyed apart so it never hides an anchored one. A repeat keeps the
-			// strongest severity, preserves the anchored quote, and records
-			// every contributing persona.
-			dupIdx := -1
-			for idx := range recorded {
-				e := &recorded[idx]
-				if e.anchored != anchored || e.path != normPath || e.category != normCategory {
-					continue
+			totalInTok += out.inputTokens
+			totalOutTok += out.outputTokens
+			if out.budgetHit {
+				anyBudgetHit = true
+			}
+			if out.formatDropped {
+				degraded = append(degraded, PRReviewDegradation{
+					Code:       PRReviewDegradedResponseFormatDropped,
+					ReviewerID: out.run.ID,
+					Detail:     "the provider rejected the review's JSON Schema response_format; the reply was asked for again without it and parsed unconstrained",
+				})
+			}
+			if out.run.Status == dc.ReviewerCompleted {
+				completedCount++
+				if out.summary != "" {
+					summaries = append(summaries, fmt.Sprintf("[%s] %s", out.run.Persona, out.summary))
 				}
-				if normCategory != "" {
-					if absInt(e.line-f.Line) <= prFindingDedupLineWindow {
+			}
+			for _, f := range out.findings {
+				// The quote, not the reviewer's count, decides the line: the record
+				// and the inline comment both name where the quoted code is.
+				located, anchored := place.locate(f.Path, f.Line, f.Quote)
+				if anchored {
+					f.Line = located
+				}
+				normPath := normalizePRFindingPath(f.Path)
+				normCategory := strings.ToLower(strings.TrimSpace(f.Category))
+				quote := sanitizeReviewQuote(f.Quote, 1024)
+				// Duplicates are judged after the quote is resolved, by normalized
+				// (anchored, path, line_window, category): an unanchored report is
+				// keyed apart so it never hides an anchored one. A repeat keeps the
+				// strongest severity, preserves the anchored quote, and records
+				// every contributing persona.
+				dupIdx := -1
+				for idx := range recorded {
+					e := &recorded[idx]
+					if e.anchored != anchored || e.path != normPath || e.category != normCategory {
+						continue
+					}
+					if normCategory != "" {
+						if absInt(e.line-f.Line) <= prFindingDedupLineWindow {
+							dupIdx = idx
+							break
+						}
+					} else if e.line == f.Line && strings.EqualFold(strings.TrimSpace(e.summary), strings.TrimSpace(f.Summary)) {
 						dupIdx = idx
 						break
 					}
-				} else if e.line == f.Line && strings.EqualFold(strings.TrimSpace(e.summary), strings.TrimSpace(f.Summary)) {
-					dupIdx = idx
-					break
 				}
-			}
-			if dupIdx >= 0 {
-				e := &recorded[dupIdx]
-				if f.Persona != "" && !slices.Contains(e.personas, f.Persona) {
-					e.personas = append(e.personas, f.Persona)
-				}
-				mergedPersona := strings.Join(e.personas, ", ")
-				rf := &recordFindings[e.record]
-				rf.Persona = mergedPersona
-				promoted := severityRank[f.Severity] > severityRank[rf.Severity]
-				if promoted {
-					rf.Severity = f.Severity
-					e.summary = f.Summary
-					rf.Summary = truncateReviewText(f.Summary, 1024)
-					e.line = f.Line
-					loc := f.Path
-					if f.Path != "" && f.Line > 0 {
-						loc = fmt.Sprintf("%s:%d", f.Path, f.Line)
+				if dupIdx >= 0 {
+					e := &recorded[dupIdx]
+					if f.Persona != "" && !slices.Contains(e.personas, f.Persona) {
+						e.personas = append(e.personas, f.Persona)
 					}
-					rf.Location = loc
-					if quote != "" {
+					mergedPersona := strings.Join(e.personas, ", ")
+					rf := &recordFindings[e.record]
+					rf.Persona = mergedPersona
+					promoted := severityRank[f.Severity] > severityRank[rf.Severity]
+					if promoted {
+						rf.Severity = f.Severity
+						e.summary = f.Summary
+						rf.Summary = truncateReviewText(f.Summary, 1024)
+						e.line = f.Line
+						loc := f.Path
+						if f.Path != "" && f.Line > 0 {
+							loc = fmt.Sprintf("%s:%d", f.Path, f.Line)
+						}
+						rf.Location = loc
+						if quote != "" {
+							rf.Quote = quote
+						}
+					}
+					if confidenceRank[f.Confidence] > confidenceRank[rf.Confidence] {
+						rf.Confidence = f.Confidence
+					}
+					if rf.Quote == "" && quote != "" {
 						rf.Quote = quote
 					}
-				}
-				if confidenceRank[f.Confidence] > confidenceRank[rf.Confidence] {
-					rf.Confidence = f.Confidence
-				}
-				if rf.Quote == "" && quote != "" {
-					rf.Quote = quote
-				}
-				if e.inline >= 0 {
-					ic := &inlineComments[e.inline]
-					ic.Severity = string(rf.Severity)
-					ic.Persona = mergedPersona
-					ic.Confidence = rf.Confidence
-					if promoted {
-						ic.Path = f.Path
-						ic.Line = f.Line
-						if quote != "" {
+					if e.inline >= 0 {
+						ic := &inlineComments[e.inline]
+						ic.Severity = string(rf.Severity)
+						ic.Persona = mergedPersona
+						ic.Confidence = rf.Confidence
+						if promoted {
+							ic.Path = f.Path
+							ic.Line = f.Line
+							if quote != "" {
+								ic.Quote = quote
+							}
+						} else if ic.Quote == "" && quote != "" {
 							ic.Quote = quote
 						}
-					} else if ic.Quote == "" && quote != "" {
-						ic.Quote = quote
+						ic.Body = fmt.Sprintf("**[%s · %s]** %s", mergedPersona, rf.Severity, e.summary)
 					}
-					ic.Body = fmt.Sprintf("**[%s · %s]** %s", mergedPersona, rf.Severity, e.summary)
+					continue
 				}
-				continue
-			}
-			fid := fmt.Sprintf("f-%d", len(recordFindings)+1)
-			loc := f.Path
-			if f.Path != "" && f.Line > 0 {
-				loc = fmt.Sprintf("%s:%d", f.Path, f.Line)
-			}
-			var personasList []string
-			if f.Persona != "" {
-				personasList = []string{f.Persona}
-			}
-			recordFindings = append(recordFindings, dc.ReviewFinding{
-				ID:         fid,
-				Severity:   f.Severity,
-				Summary:    truncateReviewText(f.Summary, 1024),
-				Location:   loc,
-				Quote:      quote,
-				Persona:    f.Persona,
-				Category:   normCategory,
-				Confidence: f.Confidence,
-				Resolution: dc.ResolutionOpen,
-			})
-			entry := recordedFinding{
-				record:   len(recordFindings) - 1,
-				inline:   -1,
-				anchored: anchored,
-				path:     normPath,
-				line:     f.Line,
-				category: normCategory,
-				personas: personasList,
-				summary:  f.Summary,
-			}
-			if !anchored || checkPRReviewRepoPath(f.Path) != nil {
-				unanchored = append(unanchored, fid)
-			} else {
-				entry.inline = len(inlineComments)
-				inlineComments = append(inlineComments, PRInlineComment{
-					Path:       f.Path,
-					Line:       f.Line,
-					Side:       "RIGHT",
-					Severity:   string(f.Severity),
-					Persona:    f.Persona,
+				fid := fmt.Sprintf("f-%d", len(recordFindings)+1)
+				loc := f.Path
+				if f.Path != "" && f.Line > 0 {
+					loc = fmt.Sprintf("%s:%d", f.Path, f.Line)
+				}
+				var personasList []string
+				if f.Persona != "" {
+					personasList = []string{f.Persona}
+				}
+				recordFindings = append(recordFindings, dc.ReviewFinding{
+					ID:         fid,
+					Severity:   f.Severity,
+					Summary:    truncateReviewText(f.Summary, 1024),
+					Location:   loc,
 					Quote:      quote,
+					Persona:    f.Persona,
 					Category:   normCategory,
 					Confidence: f.Confidence,
-					Body:       fmt.Sprintf("**[%s · %s]** %s", f.Persona, f.Severity, f.Summary),
+					Resolution: dc.ResolutionOpen,
 				})
+				entry := recordedFinding{
+					record:   len(recordFindings) - 1,
+					inline:   -1,
+					anchored: anchored,
+					path:     normPath,
+					line:     f.Line,
+					category: normCategory,
+					personas: personasList,
+					summary:  f.Summary,
+				}
+				if !anchored || checkPRReviewRepoPath(f.Path) != nil {
+					unanchored = append(unanchored, fid)
+				} else {
+					entry.inline = len(inlineComments)
+					inlineComments = append(inlineComments, PRInlineComment{
+						Path:       f.Path,
+						Line:       f.Line,
+						Side:       "RIGHT",
+						Severity:   string(f.Severity),
+						Persona:    f.Persona,
+						Quote:      quote,
+						Category:   normCategory,
+						Confidence: f.Confidence,
+						Body:       fmt.Sprintf("**[%s · %s]** %s", f.Persona, f.Severity, f.Summary),
+					})
+				}
+				recorded = append(recorded, entry)
 			}
-			recorded = append(recorded, entry)
 		}
-	}
 
-	if anyBudgetHit && completedCount < dc.MinIndependentReviewers {
-		return zero, &Error{
-			Code:    ErrBudgetExceeded,
-			Message: fmt.Sprintf("budget ceiling (%d nano-USD) exhausted before %d personas completed (%d completed)", params.BudgetEnvelope.MaxSpendNanoUSD, dc.MinIndependentReviewers, completedCount),
+		if anyBudgetHit && completedCount < dc.MinIndependentReviewers {
+			return zero, &Error{
+				Code:    ErrBudgetExceeded,
+				Message: fmt.Sprintf("budget ceiling (%d nano-USD) exhausted before %d personas completed (%d completed)", params.BudgetEnvelope.MaxSpendNanoUSD, dc.MinIndependentReviewers, completedCount),
+			}
+		}
+
+		isoDetail = "Each reviewer executed in a fresh armed immutable session.Log inside Manvi's agent.Loop with zero shared deliberation history, bounded steps, and a strictly read-only tool allowlist."
+		if prContext.learnings != nil {
+			isoDetail += fmt.Sprintf(" Learnings: %s (sha256:%s).", prContext.learnings.Summary.Path, prContext.learnings.Summary.SHA256)
+		}
+		if ok, why := isolationHeld(probe.recordsByReviewer(), personas, sessionIDs, maxSteps); !ok {
+			isoProbe = dc.IsolationFailed
+			isoDetail = "Isolation invariant check failed: " + why
 		}
 	}
 
@@ -1272,15 +1328,6 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 	}
 
 	// Build and Ed25519-sign dc.ReviewRecord.
-	isoProbe := dc.IsolationPassed
-	isoDetail := "Each reviewer executed in a fresh armed immutable session.Log inside Manvi's agent.Loop with zero shared deliberation history, bounded steps, and a strictly read-only tool allowlist."
-	if prContext.learnings != nil {
-		isoDetail += fmt.Sprintf(" Learnings: %s (sha256:%s).", prContext.learnings.Summary.Path, prContext.learnings.Summary.SHA256)
-	}
-	if ok, why := isolationHeld(probe.recordsByReviewer(), personas, sessionIDs, maxSteps); !ok {
-		isoProbe = dc.IsolationFailed
-		isoDetail = "Isolation invariant check failed: " + why
-	}
 	acceptanceCriterionID := params.AcceptanceCriterionID
 	if acceptanceCriterionID == "" {
 		acceptanceCriterionID = "pr-multi-persona-review"
@@ -1295,7 +1342,9 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		critSum := sha256.Sum256([]byte("pr-review:" + params.BaseSHA + ".." + params.HeadSHA))
 		criterionSHA256 = hex.EncodeToString(critSum[:])
 	}
-	verdict := prVerdict(gate, completedCount, len(personas), recordFindings, prReviewIncomplete(diffScope.FilesOmitted), unanchored, reviewersAtCap, diffScope.IncrementalFromSHA, len(diffScope.FilesSkipped), verification.Checks)
+	verdict := prVerdict(gate, completedCount, totalReviewers, recordFindings, prReviewIncomplete(diffScope.FilesOmitted), unanchored, reviewersAtCap, diffScope.IncrementalFromSHA, len(diffScope.FilesSkipped), verification.Checks)
+	populateLappiShadowComparison(&lappiOutcome, recordFindings, verdict)
+	lappiResult := lappiOutcome.result
 	recordVerdict := reviewRecordVerdict(verdict, recordFindings)
 	if isoProbe != dc.IsolationPassed {
 		recordVerdict = dc.VerdictFailed
@@ -1365,6 +1414,7 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		FilesSkipped:          nonNil(diffScope.FilesSkipped),
 		Redaction:             redactionLayer,
 		Degraded:              degraded,
+		LappiFirstPass:        &lappiResult,
 	}
 	if prContext.learnings != nil {
 		attestation.LearningsPath = prContext.learnings.Summary.Path
@@ -1397,10 +1447,16 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		return zero, &Error{Code: ErrInternal, Message: fmt.Sprintf("read budget ledger snapshot: %v", snapErr)}
 	}
 
-	overallSummary := fmt.Sprintf("Completed %d/%d independent reviewer personas on %d file(s) (%d finding(s)).",
-		completedCount, len(personas), len(diffScope.FilesReviewed), len(recordFindings))
-	if len(summaries) > 0 {
-		overallSummary += "\n\n" + strings.Join(summaries, "\n")
+	var overallSummary string
+	if lappiFastPass {
+		overallSummary = fmt.Sprintf("Lappi-PR first-pass triage passed cleanly on %d file(s) (multi-persona LLM reviewers skipped; backend=%s, latency=%dms).",
+			len(diffScope.FilesReviewed), lappiResult.Backend, lappiResult.LatencyMS)
+	} else {
+		overallSummary = fmt.Sprintf("Completed %d/%d independent reviewer personas on %d file(s) (%d finding(s)).",
+			completedCount, len(personas), len(diffScope.FilesReviewed), len(recordFindings))
+		if len(summaries) > 0 {
+			overallSummary += "\n\n" + strings.Join(summaries, "\n")
+		}
 	}
 	overallSummary, err = scrubPRReviewText(ctx, dcScrubber, "review summary", overallSummary)
 	if err != nil {
@@ -1417,7 +1473,7 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 	}
 
 	return PRReviewResult{
-		OK:                 completedCount >= dc.MinIndependentReviewers && isoProbe == dc.IsolationPassed,
+		OK:                 (lappiFastPass || completedCount >= dc.MinIndependentReviewers) && isoProbe == dc.IsolationPassed,
 		ReviewRecord:       record,
 		SigningPublicKey:   pubKeyB64,
 		Comments:           inlineComments,
@@ -1460,6 +1516,7 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		StoreReviewID:      storeReviewID,
 		Coverage:           &coverage,
 		Verification:       &verification,
+		LappiFirstPass:     &lappiResult,
 	}, nil
 }
 

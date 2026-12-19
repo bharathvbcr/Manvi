@@ -1,0 +1,12 @@
+{
+  "kind": "migration",
+  "consumers": [
+    "cli",
+    "serve",
+    "waylode"
+  ],
+  "summary": "Added Manvi-local Lappi-PR first-pass triage in `work.review.pr` and `manvi review` wrapping DevCouncil's `lappi.Client.Ask` transport without modifying DevCouncil. Added additive `disable_lappi`, `lappi_shadow`, and `lappi_timeout_ms` parameters on `PRReviewParams`, `LappiFirstPass` dependency injection on `PRReviewDeps`, `--no-lappi` and `--lappi-shadow` CLI flags on `manvi review`, and signed `lappi_first_pass` telemetry (reading, decision, fail-closed escalation state and reason, latency, and shadow miss-rate comparison) on `PRReviewResult` and `PRReviewAttestation`. Every outbound payload passes `egress.ScrubText` (`dcredact` + `CredentialsScrubber`) and secret-path filtering before reaching Lappi, and any non-pass reading, redaction failure, `PRGate` blocker, or omitted diff file escalates fail-closed to full multi-persona review. Additive only; protocol stays 1.",
+  "migration_steps": [
+    "Hosts that vendor `contracts/serve.ops.schema.json` (Waylode): re-vendor it and its `contracts/CHECKSUMS` line. Read `lappi_first_pass` on `PRReviewResult` and `PRReviewAttestation` when present; callers that do not pass `disable_lappi`, `lappi_shadow`, or `lappi_timeout_ms` continue to work unchanged."
+  ]
+}
