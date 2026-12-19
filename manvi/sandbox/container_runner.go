@@ -612,6 +612,20 @@ type ContainerSpec struct {
 	AllowDevcontainer      bool
 	BreakGlassDevcontainer bool
 	WorkspaceFolder        string
+	// RepoSecretFiles and RepoSecretDirs hold resolved secret paths under
+	// WorktreeRoot to exclude from the staged container workspace. If empty
+	// and AutoDiscoverSecrets is true, WrapContainerCommand populates them
+	// using FindSecretPathsWithOptions.
+	RepoSecretFiles     []string
+	RepoSecretDirs      []string
+	AutoDiscoverSecrets bool
+	// SecretWalk optionally configures secret-path discovery when
+	// AutoDiscoverSecrets is true. The zero value preserves default pruning.
+	SecretWalk SecretWalkOptions
+
+	// stagedWorktreeRoot is populated internally by WrapContainerCommand with
+	// the secret-free temporary staging copy of WorktreeRoot.
+	stagedWorktreeRoot string
 }
 
 // BuildContainerRunArgs constructs validated OCI CLI arguments for `run`.
@@ -673,19 +687,24 @@ func buildContainerRunArgsForOS(kind ContainerRuntimeKind, spec ContainerSpec, e
 		workspaceFolder = "/workspace"
 	}
 
+	mountRoot := spec.WorktreeRoot
+	if strings.TrimSpace(spec.stagedWorktreeRoot) != "" {
+		mountRoot = spec.stagedWorktreeRoot
+	}
+
 	wsMode := "rw"
 	if spec.ReadOnly {
 		wsMode = "ro"
 	}
-	workspaceMount := fmt.Sprintf("%s:%s:%s", spec.WorktreeRoot, workspaceFolder, wsMode)
+	workspaceMount := fmt.Sprintf("%s:%s:%s", mountRoot, workspaceFolder, wsMode)
 	mounts := []string{workspaceMount}
 
 	var extraWritableRoots []string
 	var writableRoots []string
 	if !spec.ReadOnly {
-		writableRoots = append(writableRoots, spec.WorktreeRoot)
+		writableRoots = append(writableRoots, mountRoot)
 		for _, extra := range dedupeSorted(spec.WritableRoots) {
-			if extra == "" || extra == spec.WorktreeRoot {
+			if extra == "" || extra == spec.WorktreeRoot || extra == mountRoot {
 				continue
 			}
 			mounts = append(mounts, fmt.Sprintf("%s:%s:rw", extra, extra))
@@ -695,7 +714,11 @@ func buildContainerRunArgsForOS(kind ContainerRuntimeKind, spec ContainerSpec, e
 	}
 
 	// Overlay git admin paths read-only inside the container using the shared
-	// Tier 1/Tier 2 git boundary planner.
+	// Tier 1/Tier 2 git boundary planner. When mounting a staged workspace copy
+	// (mountRoot != spec.WorktreeRoot), .git metadata is excluded from the
+	// staged tree so host .git paths are not bind-mounted into workspaceFolder,
+	// while any extra writable roots and staged custom hooks directories remain
+	// protected.
 	var tmpfsMounts []string
 	if !spec.ReadOnly {
 		if spec.GitDir == "" && spec.GitCommonDir == "" {
@@ -728,7 +751,7 @@ func buildContainerRunArgsForOS(kind ContainerRuntimeKind, spec ContainerSpec, e
 			seenMounts[m] = true
 		}
 		appendROVolume := func(hostPath string) {
-			mountHost, containerPath, ok := mapHostPathToContainer(hostPath, spec.WorktreeRoot, workspaceFolder, extraWritableRoots)
+			mountHost, containerPath, ok := mapHostPathToContainer(hostPath, mountRoot, workspaceFolder, extraWritableRoots)
 			if !ok {
 				return
 			}
@@ -744,10 +767,18 @@ func buildContainerRunArgsForOS(kind ContainerRuntimeKind, spec ContainerSpec, e
 		for _, bind := range gitPlan.ReadOnlyFileBinds {
 			appendROVolume(bind.Target)
 		}
+		if mountRoot != spec.WorktreeRoot && spec.HooksPath != "" && isPathWithin(spec.HooksPath, spec.WorktreeRoot) {
+			if rel, relErr := filepath.Rel(spec.WorktreeRoot, spec.HooksPath); relErr == nil && !strings.HasPrefix(rel, "..") {
+				stagedHooks := filepath.Join(mountRoot, rel)
+				if _, statErr := os.Lstat(stagedHooks); statErr == nil {
+					appendROVolume(stagedHooks)
+				}
+			}
+		}
 
 		seenTmpfs := make(map[string]bool, len(gitPlan.ReadOnlyTmpfsDirs))
 		for _, dir := range gitPlan.ReadOnlyTmpfsDirs {
-			_, containerPath, ok := mapHostPathToContainer(dir, spec.WorktreeRoot, workspaceFolder, extraWritableRoots)
+			_, containerPath, ok := mapHostPathToContainer(dir, mountRoot, workspaceFolder, extraWritableRoots)
 			if !ok || seenTmpfs[containerPath] {
 				continue
 			}
@@ -953,12 +984,19 @@ func WrapContainerCommand(ctx context.Context, spec ContainerSpec, argv []string
 		}
 	}
 
+	staged, err := stageContainerWorkspace(ctx, spec)
+	if err != nil {
+		return nil, err
+	}
+	spec.stagedWorktreeRoot = staged.stagedDir
+
 	envEntries := collectContainerEnv(spec.Env, devEnv, spec.Egress.Mode)
 	var envFile *EphemeralEnvFile
 	envFilePath := ""
 	if len(envEntries) > 0 {
 		envFile, err = CreateEphemeralEnvFile("oci", envEntries)
 		if err != nil {
+			_ = staged.Discard()
 			return nil, err
 		}
 		envFilePath = envFile.Path
@@ -966,6 +1004,7 @@ func WrapContainerCommand(ctx context.Context, spec ContainerSpec, argv []string
 
 	runArgs, err := BuildContainerRunArgs(probe.Kind, spec, envFilePath, argv)
 	if err != nil {
+		_ = staged.Discard()
 		if envFile != nil {
 			_ = envFile.Close()
 		}
@@ -979,10 +1018,12 @@ func WrapContainerCommand(ctx context.Context, spec ContainerSpec, argv []string
 	return &WrappedCommand{
 		Argv: fullArgv,
 		cleanup: func() error {
+			syncErr := staged.Close()
+			var envErr error
 			if envFile != nil {
-				return envFile.Close()
+				envErr = envFile.Close()
 			}
-			return nil
+			return errors.Join(syncErr, envErr)
 		},
 	}, nil
 }

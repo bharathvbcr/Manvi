@@ -515,6 +515,7 @@ func newClientWithContext(ctx context.Context, cfg ServerConfig) (*Client, error
 				Env:                    childEnv,
 				AllowDevcontainer:      effPolicy.AllowDevcontainer,
 				BreakGlassDevcontainer: effPolicy.BreakGlassDevcontainer,
+				AutoDiscoverSecrets:    true,
 			}
 			if egressProxy != nil {
 				cSpec.ProxyAddr = egressProxy.Addr()
