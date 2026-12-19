@@ -575,6 +575,18 @@ func TestFallbackSkipsJSONRepairUnderStopMaxTokens(t *testing.T) {
 			name:    "stringified arguments in tagged call",
 			content: `<tool_call>{"name":"read_file","arguments":"{\"path\":\"a.go\"}"}</tool_call>`,
 		},
+		{
+			name:    "single-quoted python dict in tagged call",
+			content: `<tool_call>{'name':'read_file','arguments':{'path':'a.go'}}</tool_call>`,
+		},
+		{
+			name:    "raw newline inside string in tagged call",
+			content: "<tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"a\n.go\"}}</tool_call>",
+		},
+		{
+			name:    "single-quoted array in tagged call",
+			content: `<tool_call>[{'name':'read_file','arguments':{'path':'a.go'}}]</tool_call>`,
+		},
 	}
 
 	for _, tc := range cases {
