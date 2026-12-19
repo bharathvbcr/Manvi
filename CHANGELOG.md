@@ -99,6 +99,9 @@ under **Unreleased** in the same commit as the code.
   - Migration: Hosts that vendor contracts/serve.ops.schema.json (Waylode): re-vendor it and its CHECKSUMS line. Read `pr_gate.blast.completeness_envelope` when present, treat `complete: false` or a non-empty `degraded_reasons` as a partial blast radius, and do not refuse a blast result that lacks the envelope.
 - [waylode, jarvis, cli, serve] Manvi builds against DevCouncil bbea940c (was 64529217), bringing the shared fail-closed `dc/redact` middleware (`ResolveStrict` and `ScrubStructured`, DevCouncil #729) and routing PR review egress (`Comments`, `Summary`, `ReviewRecord`, `Verification`, and `AutoFix.PatchDiff`) through it. The serve contract also gains an optional `PRReviewResult.pr_gate.checks` array (`required: false`, nullable) from DevCouncil's `prgate.Report`. Additive only; protocol stays 1. The workbench schema (19) and dc-store schema (11) are unchanged at the new pin. (#706)
   - Migration: Hosts that vendor contracts/serve.ops.schema.json (Waylode): re-vendor it and its CHECKSUMS line. Read `pr_gate.checks` when present; do not refuse a PR gate report that lacks it.
+- [waylode, serve] The serve contract `HelloResult` gains optional `contract_package_version` and `contract_manifest_digest` strings populated from the pinned `@bharathvbcr/shared-contracts` bundle at build time. Additive only; protocol stays 1.
+  - Migration: Pin `@bharathvbcr/shared-contracts` at the same version and SHA-256 digest across DevCouncil, Manvi, and Waylode.
+  - Migration: Hosts (Waylode) validate `contract_package_version` and `contract_manifest_digest` from `hello`, rejecting mismatched contract bundles while emitting a compatibility warning for legacy builds that omit both fields.
 
 ### Added
 

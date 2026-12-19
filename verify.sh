@@ -1540,6 +1540,15 @@ else
   notcovered 'node not on PATH — research ledger and experimental flag contract was not checked'
 fi
 
+step "Shared contracts — pinned @bharathvbcr/shared-contracts conformance"
+if have node; then
+  node --test scripts/check-contracts.test.mjs || fail "shared contracts unit tests failed"
+  node scripts/check-contracts.mjs || fail "shared contracts conformance check failed"
+  printf '    covered: packages/shared-contracts manifest SHA-256, serve.ops.schema.json, and embedded manvi serve contract metadata match\n'
+else
+  notcovered 'node not on PATH — shared contracts conformance was not checked'
+fi
+
 # GitHub's dependency graph does not read bun.lock, so Dependabot raises no
 # alert for anything under mermaid or jsdom. bun audit reads the lockfile
 # itself — no install needed — against the GitHub advisory database.
