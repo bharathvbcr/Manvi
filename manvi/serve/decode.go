@@ -3,11 +3,123 @@ package serve
 import (
 	"bytes"
 	"encoding/json"
+	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
+	"io"
 	"unicode/utf8"
 )
+
+// wireFrame is the outer JSON envelope read on stdio and socket connections.
+type wireFrame struct {
+	ID     string          `json:"id"`
+	Op     string          `json:"op"`
+	Params json.RawMessage `json:"params,omitempty"`
+	OK     *bool           `json:"ok,omitempty"`
+	Result json.RawMessage `json:"result,omitempty"`
+	Error  *Error          `json:"error,omitempty"`
+}
+
+// decodeWireFrame decodes one outer wire request/response JSON frame using
+// encoding/json/v2. Structural validation is never relaxed on the envelope:
+// the input must be valid UTF-8, a single JSON object with no duplicate
+// top-level keys, exact-case member matching, and no trailing tokens. Unknown
+// additive top-level fields are ignored for protocol v1 forward compatibility.
+//
+// Nested `params` and `result` values are captured in a single pass as raw JSON
+// so operation handlers validate them with decodeParams while preserving
+// request ID correlation and operation-specific error codes.
+func decodeWireFrame(raw []byte, frame *wireFrame) error {
+	if !utf8.Valid(raw) {
+		return errors.New("request frame contains invalid UTF-8")
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return errors.New("request frame must be a JSON object")
+	}
+	*frame = wireFrame{}
+	dec := jsontext.NewDecoder(bytes.NewReader(trimmed), jsontext.AllowDuplicateNames(true))
+	tok, err := dec.ReadToken()
+	if err != nil {
+		return err
+	}
+	if tok.Kind() != '{' {
+		return errors.New("request frame must be a JSON object")
+	}
+	seen := make(map[string]struct{}, 6)
+	for dec.PeekKind() != '}' {
+		nameTok, err := dec.ReadToken()
+		if err != nil {
+			return err
+		}
+		key := nameTok.String()
+		if _, dup := seen[key]; dup {
+			return fmt.Errorf("%w: %q", jsontext.ErrDuplicateName, key)
+		}
+		seen[key] = struct{}{}
+		switch key {
+		case "id":
+			val, err := dec.ReadValue()
+			if err != nil {
+				return err
+			}
+			if err := jsonv2.Unmarshal(val, &frame.ID); err != nil {
+				return err
+			}
+		case "op":
+			val, err := dec.ReadValue()
+			if err != nil {
+				return err
+			}
+			if err := jsonv2.Unmarshal(val, &frame.Op); err != nil {
+				return err
+			}
+		case "params":
+			val, err := dec.ReadValue()
+			if err != nil {
+				return err
+			}
+			frame.Params = append(json.RawMessage(nil), val...)
+		case "ok":
+			val, err := dec.ReadValue()
+			if err != nil {
+				return err
+			}
+			if err := jsonv2.Unmarshal(val, &frame.OK); err != nil {
+				return err
+			}
+		case "result":
+			val, err := dec.ReadValue()
+			if err != nil {
+				return err
+			}
+			frame.Result = append(json.RawMessage(nil), val...)
+		case "error":
+			val, err := dec.ReadValue()
+			if err != nil {
+				return err
+			}
+			if err := jsonv2.Unmarshal(val, &frame.Error); err != nil {
+				return err
+			}
+		default:
+			if err := dec.SkipValue(); err != nil {
+				return err
+			}
+		}
+	}
+	if _, err := dec.ReadToken(); err != nil {
+		return err
+	}
+	if _, err := dec.ReadToken(); !errors.Is(err, io.EOF) {
+		if err != nil {
+			return err
+		}
+		return errors.New("trailing token after request frame")
+	}
+	return nil
+}
 
 // decodeWireParams decodes one wire request parameter object permissively:
 // unknown keys are ignored so host and harness can upgrade independently in

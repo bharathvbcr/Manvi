@@ -180,5 +180,5 @@ func (m ControlModule) Configure(r *Router) error {
 			wait = time.Duration(p.WaitMS) * time.Millisecond
 		}
 		return m.Control.StopAll(ctx, wait), nil
-	}, WithAllowEmptyParams(), WithDecodeParams())
+	}, WithAllowEmptyParams())
 }

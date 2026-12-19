@@ -235,8 +235,12 @@ func (h *HarnessResolver) resolveSpec(ctx context.Context, provider, root string
 // resolve answers one harness.resolve.
 func (h *HarnessResolver) resolve(ctx context.Context, raw json.RawMessage) (any, *Error) {
 	var p HarnessResolveParams
-	if e := decodeParams(raw, OpHarnessResolve, &p, jsontext.AllowDuplicateNames(true), jsonv2.RejectUnknownMembers(true)); e != nil {
-		return nil, e
+	if err := decodeWireParams(raw, &p, jsonv2.RejectUnknownMembers(true)); err != nil {
+		var synErr *jsontext.SyntacticError
+		if errors.As(err, &synErr) && (synErr.JSONPointer == "/spec/inline" || strings.HasPrefix(string(synErr.JSONPointer), "/spec/inline/")) {
+			return nil, harnessRefused("%v", err)
+		}
+		return nil, badRequest("%s params: %v", OpHarnessResolve, err)
 	}
 	if strings.TrimSpace(p.SessionID) == "" {
 		return nil, badRequest("harness.resolve requires a session_id")

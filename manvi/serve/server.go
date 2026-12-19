@@ -474,15 +474,8 @@ func (s *Server) attach(ctx context.Context, r io.Reader, w io.Writer, onAbort f
 		if len(line) == 0 {
 			continue
 		}
-		var frame struct {
-			ID     string          `json:"id"`
-			Op     string          `json:"op"`
-			Params json.RawMessage `json:"params,omitempty"`
-			OK     *bool           `json:"ok,omitempty"`
-			Result json.RawMessage `json:"result,omitempty"`
-			Error  *Error          `json:"error,omitempty"`
-		}
-		if jsonErr := json.Unmarshal(line, &frame); jsonErr != nil {
+		var frame wireFrame
+		if jsonErr := decodeWireFrame(line, &frame); jsonErr != nil {
 			// No id to correlate against — the line did not parse — so the
 			// error goes out with an empty id. A host cannot route it to a
 			// waiting call, but it can log it, which beats silence.
