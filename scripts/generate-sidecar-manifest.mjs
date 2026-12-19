@@ -54,7 +54,13 @@ export function parseSigningKey(raw) {
   const trimmed = raw.trim();
   if (!trimmed) throw new Error("WAYLODE_RELEASE_MANIFEST_SIGNING_KEY is empty");
   if (trimmed.includes("BEGIN PRIVATE KEY")) {
-    return crypto.createPrivateKey({ key: trimmed, format: "pem", type: "pkcs8" });
+    const key = crypto.createPrivateKey({ key: trimmed, format: "pem", type: "pkcs8" });
+    if (key.asymmetricKeyType !== "ed25519") {
+      throw new Error(
+        `WAYLODE_RELEASE_MANIFEST_SIGNING_KEY must be an Ed25519 key (got ${key.asymmetricKeyType ?? "unknown"})`,
+      );
+    }
+    return key;
   }
   const seed = /^[0-9a-fA-F]{64}$/.test(trimmed)
     ? Buffer.from(trimmed, "hex")
@@ -151,8 +157,10 @@ export function readSchemaVersions(opts = {}) {
  */
 export function buildSignedManviManifest(opts) {
   const { tag, artifactsDir, signingKeyRaw, repoUrl = DEFAULT_REPO_URL, schemaFile, installScript } = opts;
-  if (!/^v\d+\.\d+\.\d+$/.test(tag)) {
-    throw new Error(`release tag must be vMAJOR.MINOR.PATCH, got ${JSON.stringify(tag)}`);
+  if (!/^v\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.test(tag)) {
+    throw new Error(
+      `release tag must be vMAJOR.MINOR.PATCH (with optional prerelease), got ${JSON.stringify(tag)}`,
+    );
   }
   const schemas = readSchemaVersions({ schemaFile, installScript });
   const baseUrl = repoUrl.replace(/\/+$/, "");
