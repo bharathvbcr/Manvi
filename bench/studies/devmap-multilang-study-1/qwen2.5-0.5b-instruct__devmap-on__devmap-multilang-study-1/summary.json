@@ -1,0 +1,5748 @@
+{
+ "config": {
+  "core_tools_only": true,
+  "dcverify_gate": false,
+  "devmap_mode": "on",
+  "devmap_sha256": "941745aa42045756ea2c0ae6cfe56b7c4605b992e519a0de4f4a737eeef92db1",
+  "effort": "",
+  "effort_ceiling": "",
+  "end_of_turn_check": false,
+  "harness": "manvi",
+  "harnesses": [
+   "manvi"
+  ],
+  "name": "devmap-on",
+  "post_turn_max_bounces": 0,
+  "provider": "local",
+  "runner": "manvibench"
+ },
+ "derived_from": {
+  "episodes": 45,
+  "runs": [
+   {
+    "episodes": 45,
+    "run": {
+     "active_harnesses": [
+      "manvi"
+     ],
+     "execution_order": [
+      {
+       "order": [
+        "manvi"
+       ],
+       "rep": 0,
+       "task": "goreleaser-git-no-remotes"
+      },
+      {
+       "order": [
+        "manvi"
+       ],
+       "rep": 0,
+       "task": "goreleaser-mcp-meta-nil"
+      },
+      {
+       "order": [
+        "manvi"
+       ],
+       "rep": 0,
+       "task": "goreleaser-winget-nonascii"
+      },
+      {
+       "order": [
+        "manvi"
+       ],
+       "rep": 0,
+       "task": "hono-cors-vary-origin"
+      },
+      {
+       "order": [
+        "manvi"
+       ],
+       "rep": 0,
+       "task": "hono-etag-quoted-commas"
+      },
+      {
+       "order": [
+        "manvi"
+       ],
+       "rep": 0,
+       "task": "hono-etag-retained-case"
+      },
+      {
+       "order": [
+        "manvi"
+       ],
+       "rep": 0,
+       "task": "pdm-empty-marker-pyspec"
+      },
+      {
+       "order": [
+        "manvi"
+       ],
+       "rep": 0,
+       "task": "pdm-ssl-context-cert"
+      },
+      {
+       "order": [
+        "manvi"
+       ],
+       "rep": 0,
+       "task": "pdm-uvx-update-check"
+      },
+      {
+       "order": [
+        "manvi"
+       ],
+       "rep": 1,
+       "task": "goreleaser-git-no-remotes"
+      },
+      {
+       "order": [
+        "manvi"
+       ],
+       "rep": 1,
+       "task": "goreleaser-mcp-meta-nil"
+      },
+      {
+       "order": [
+        "manvi"
+       ],
+       "rep": 1,
+       "task": "goreleaser-winget-nonascii"
+      },
+      {
+       "order": [
+        "manvi"
+       ],
+       "rep": 1,
+       "task": "hono-cors-vary-origin"
+      },
+      {
+       "order": [
+        "manvi"
+       ],
+       "rep": 1,
+       "task": "hono-etag-quoted-commas"
+      },
+      {
+       "order": [
+        "manvi"
+       ],
+       "rep": 1,
+       "task": "hono-etag-retained-case"
+      },
+      {
+       "order": [
+        "manvi"
+       ],
+       "rep": 1,
+       "task": "pdm-empty-marker-pyspec"
+      },
+      {
+       "order": [
+        "manvi"
+       ],
+       "rep": 1,
+       "task": "pdm-ssl-context-cert"
+      },
+      {
+       "order": [
+        "manvi"
+       ],
+       "rep": 1,
+       "task": "pdm-uvx-update-check"
+      },
+      {
+       "order": [
+        "manvi"
+       ],
+       "rep": 2,
+       "task": "goreleaser-git-no-remotes"
+      },
+      {
+       "order": [
+        "manvi"
+       ],
+       "rep": 2,
+       "task": "goreleaser-mcp-meta-nil"
+      },
+      {
+       "order": [
+        "manvi"
+       ],
+       "rep": 2,
+       "task": "goreleaser-winget-nonascii"
+      },
+      {
+       "order": [
+        "manvi"
+       ],
+       "rep": 2,
+       "task": "hono-cors-vary-origin"
+      },
+      {
+       "order": [
+        "manvi"
+       ],
+       "rep": 2,
+       "task": "hono-etag-quoted-commas"
+      },
+      {
+       "order": [
+        "manvi"
+       ],
+       "rep": 2,
+       "task": "hono-etag-retained-case"
+      },
+      {
+       "order": [
+        "manvi"
+       ],
+       "rep": 2,
+       "task": "pdm-empty-marker-pyspec"
+      },
+      {
+       "order": [
+        "manvi"
+       ],
+       "rep": 2,
+       "task": "pdm-ssl-context-cert"
+      },
+      {
+       "order": [
+        "manvi"
+       ],
+       "rep": 2,
+       "task": "pdm-uvx-update-check"
+      },
+      {
+       "order": [
+        "manvi"
+       ],
+       "rep": 3,
+       "task": "goreleaser-git-no-remotes"
+      },
+      {
+       "order": [
+        "manvi"
+       ],
+       "rep": 3,
+       "task": "goreleaser-mcp-meta-nil"
+      },
+      {
+       "order": [
+        "manvi"
+       ],
+       "rep": 3,
+       "task": "goreleaser-winget-nonascii"
+      },
+      {
+       "order": [
+        "manvi"
+       ],
+       "rep": 3,
+       "task": "hono-cors-vary-origin"
+      },
+      {
+       "order": [
+        "manvi"
+       ],
+       "rep": 3,
+       "task": "hono-etag-quoted-commas"
+      },
+      {
+       "order": [
+        "manvi"
+       ],
+       "rep": 3,
+       "task": "hono-etag-retained-case"
+      },
+      {
+       "order": [
+        "manvi"
+       ],
+       "rep": 3,
+       "task": "pdm-empty-marker-pyspec"
+      },
+      {
+       "order": [
+        "manvi"
+       ],
+       "rep": 3,
+       "task": "pdm-ssl-context-cert"
+      },
+      {
+       "order": [
+        "manvi"
+       ],
+       "rep": 3,
+       "task": "pdm-uvx-update-check"
+      },
+      {
+       "order": [
+        "manvi"
+       ],
+       "rep": 4,
+       "task": "goreleaser-git-no-remotes"
+      },
+      {
+       "order": [
+        "manvi"
+       ],
+       "rep": 4,
+       "task": "goreleaser-mcp-meta-nil"
+      },
+      {
+       "order": [
+        "manvi"
+       ],
+       "rep": 4,
+       "task": "goreleaser-winget-nonascii"
+      },
+      {
+       "order": [
+        "manvi"
+       ],
+       "rep": 4,
+       "task": "hono-cors-vary-origin"
+      },
+      {
+       "order": [
+        "manvi"
+       ],
+       "rep": 4,
+       "task": "hono-etag-quoted-commas"
+      },
+      {
+       "order": [
+        "manvi"
+       ],
+       "rep": 4,
+       "task": "hono-etag-retained-case"
+      },
+      {
+       "order": [
+        "manvi"
+       ],
+       "rep": 4,
+       "task": "pdm-empty-marker-pyspec"
+      },
+      {
+       "order": [
+        "manvi"
+       ],
+       "rep": 4,
+       "task": "pdm-ssl-context-cert"
+      },
+      {
+       "order": [
+        "manvi"
+       ],
+       "rep": 4,
+       "task": "pdm-uvx-update-check"
+      }
+     ],
+     "rep_offset": 0,
+     "repeat": 5,
+     "runner": "manvibench",
+     "schedule_mode": "rotate",
+     "schedule_seed": 0,
+     "seed_base": 1000,
+     "started_at": "2026-12-19T08:01:07Z",
+     "tag": "devmap-multilang-study-1"
+    }
+   }
+  ]
+ },
+ "devmap_exercised": 0,
+ "devmap_invocations": 0,
+ "fallback_rate_per_call": 0,
+ "malformed_rate_per_call": 0.02040816326530612,
+ "min_of_n_wall_s": 23.01,
+ "model": "qwen2.5-0.5b-instruct",
+ "n": 45,
+ "outcomes": {
+  "episodes_kept": 0,
+  "episodes_written": 45,
+  "force": false,
+  "run": {
+   "active_harnesses": [
+    "manvi"
+   ],
+   "execution_order": [
+    {
+     "order": [
+      "manvi"
+     ],
+     "rep": 0,
+     "task": "goreleaser-git-no-remotes"
+    },
+    {
+     "order": [
+      "manvi"
+     ],
+     "rep": 0,
+     "task": "goreleaser-mcp-meta-nil"
+    },
+    {
+     "order": [
+      "manvi"
+     ],
+     "rep": 0,
+     "task": "goreleaser-winget-nonascii"
+    },
+    {
+     "order": [
+      "manvi"
+     ],
+     "rep": 0,
+     "task": "hono-cors-vary-origin"
+    },
+    {
+     "order": [
+      "manvi"
+     ],
+     "rep": 0,
+     "task": "hono-etag-quoted-commas"
+    },
+    {
+     "order": [
+      "manvi"
+     ],
+     "rep": 0,
+     "task": "hono-etag-retained-case"
+    },
+    {
+     "order": [
+      "manvi"
+     ],
+     "rep": 0,
+     "task": "pdm-empty-marker-pyspec"
+    },
+    {
+     "order": [
+      "manvi"
+     ],
+     "rep": 0,
+     "task": "pdm-ssl-context-cert"
+    },
+    {
+     "order": [
+      "manvi"
+     ],
+     "rep": 0,
+     "task": "pdm-uvx-update-check"
+    },
+    {
+     "order": [
+      "manvi"
+     ],
+     "rep": 1,
+     "task": "goreleaser-git-no-remotes"
+    },
+    {
+     "order": [
+      "manvi"
+     ],
+     "rep": 1,
+     "task": "goreleaser-mcp-meta-nil"
+    },
+    {
+     "order": [
+      "manvi"
+     ],
+     "rep": 1,
+     "task": "goreleaser-winget-nonascii"
+    },
+    {
+     "order": [
+      "manvi"
+     ],
+     "rep": 1,
+     "task": "hono-cors-vary-origin"
+    },
+    {
+     "order": [
+      "manvi"
+     ],
+     "rep": 1,
+     "task": "hono-etag-quoted-commas"
+    },
+    {
+     "order": [
+      "manvi"
+     ],
+     "rep": 1,
+     "task": "hono-etag-retained-case"
+    },
+    {
+     "order": [
+      "manvi"
+     ],
+     "rep": 1,
+     "task": "pdm-empty-marker-pyspec"
+    },
+    {
+     "order": [
+      "manvi"
+     ],
+     "rep": 1,
+     "task": "pdm-ssl-context-cert"
+    },
+    {
+     "order": [
+      "manvi"
+     ],
+     "rep": 1,
+     "task": "pdm-uvx-update-check"
+    },
+    {
+     "order": [
+      "manvi"
+     ],
+     "rep": 2,
+     "task": "goreleaser-git-no-remotes"
+    },
+    {
+     "order": [
+      "manvi"
+     ],
+     "rep": 2,
+     "task": "goreleaser-mcp-meta-nil"
+    },
+    {
+     "order": [
+      "manvi"
+     ],
+     "rep": 2,
+     "task": "goreleaser-winget-nonascii"
+    },
+    {
+     "order": [
+      "manvi"
+     ],
+     "rep": 2,
+     "task": "hono-cors-vary-origin"
+    },
+    {
+     "order": [
+      "manvi"
+     ],
+     "rep": 2,
+     "task": "hono-etag-quoted-commas"
+    },
+    {
+     "order": [
+      "manvi"
+     ],
+     "rep": 2,
+     "task": "hono-etag-retained-case"
+    },
+    {
+     "order": [
+      "manvi"
+     ],
+     "rep": 2,
+     "task": "pdm-empty-marker-pyspec"
+    },
+    {
+     "order": [
+      "manvi"
+     ],
+     "rep": 2,
+     "task": "pdm-ssl-context-cert"
+    },
+    {
+     "order": [
+      "manvi"
+     ],
+     "rep": 2,
+     "task": "pdm-uvx-update-check"
+    },
+    {
+     "order": [
+      "manvi"
+     ],
+     "rep": 3,
+     "task": "goreleaser-git-no-remotes"
+    },
+    {
+     "order": [
+      "manvi"
+     ],
+     "rep": 3,
+     "task": "goreleaser-mcp-meta-nil"
+    },
+    {
+     "order": [
+      "manvi"
+     ],
+     "rep": 3,
+     "task": "goreleaser-winget-nonascii"
+    },
+    {
+     "order": [
+      "manvi"
+     ],
+     "rep": 3,
+     "task": "hono-cors-vary-origin"
+    },
+    {
+     "order": [
+      "manvi"
+     ],
+     "rep": 3,
+     "task": "hono-etag-quoted-commas"
+    },
+    {
+     "order": [
+      "manvi"
+     ],
+     "rep": 3,
+     "task": "hono-etag-retained-case"
+    },
+    {
+     "order": [
+      "manvi"
+     ],
+     "rep": 3,
+     "task": "pdm-empty-marker-pyspec"
+    },
+    {
+     "order": [
+      "manvi"
+     ],
+     "rep": 3,
+     "task": "pdm-ssl-context-cert"
+    },
+    {
+     "order": [
+      "manvi"
+     ],
+     "rep": 3,
+     "task": "pdm-uvx-update-check"
+    },
+    {
+     "order": [
+      "manvi"
+     ],
+     "rep": 4,
+     "task": "goreleaser-git-no-remotes"
+    },
+    {
+     "order": [
+      "manvi"
+     ],
+     "rep": 4,
+     "task": "goreleaser-mcp-meta-nil"
+    },
+    {
+     "order": [
+      "manvi"
+     ],
+     "rep": 4,
+     "task": "goreleaser-winget-nonascii"
+    },
+    {
+     "order": [
+      "manvi"
+     ],
+     "rep": 4,
+     "task": "hono-cors-vary-origin"
+    },
+    {
+     "order": [
+      "manvi"
+     ],
+     "rep": 4,
+     "task": "hono-etag-quoted-commas"
+    },
+    {
+     "order": [
+      "manvi"
+     ],
+     "rep": 4,
+     "task": "hono-etag-retained-case"
+    },
+    {
+     "order": [
+      "manvi"
+     ],
+     "rep": 4,
+     "task": "pdm-empty-marker-pyspec"
+    },
+    {
+     "order": [
+      "manvi"
+     ],
+     "rep": 4,
+     "task": "pdm-ssl-context-cert"
+    },
+    {
+     "order": [
+      "manvi"
+     ],
+     "rep": 4,
+     "task": "pdm-uvx-update-check"
+    }
+   ],
+   "rep_offset": 0,
+   "repeat": 5,
+   "runner": "manvibench",
+   "schedule_mode": "rotate",
+   "schedule_seed": 0,
+   "seed_base": 1000,
+   "started_at": "2026-12-19T08:01:07Z",
+   "tag": "devmap-multilang-study-1"
+  }
+ },
+ "output_tokens": 5509,
+ "pass_rate": 0,
+ "passed": 0,
+ "per_task": {
+  "goreleaser-git-no-remotes": {
+   "min_of_n_wall_s": 23.6,
+   "n": 5,
+   "output_tokens": 621,
+   "pass_rate": 0,
+   "passed": 0,
+   "prompt_tokens": 27707,
+   "task": "goreleaser-git-no-remotes",
+   "tool_errors": 5,
+   "wall_spread": {
+    "count": 5,
+    "iqr": 0.8,
+    "max": 96.6,
+    "median": 25.4,
+    "min": 23.6,
+    "min_of_n": 23.6,
+    "q1": 25,
+    "q3": 25.8
+   }
+  },
+  "goreleaser-mcp-meta-nil": {
+   "min_of_n_wall_s": 23,
+   "n": 5,
+   "output_tokens": 690,
+   "pass_rate": 0,
+   "passed": 0,
+   "prompt_tokens": 27633,
+   "task": "goreleaser-mcp-meta-nil",
+   "tool_errors": 6,
+   "wall_spread": {
+    "count": 5,
+    "iqr": 5.3,
+    "max": 65.2,
+    "median": 26.2,
+    "min": 23,
+    "min_of_n": 23,
+    "q1": 24.9,
+    "q3": 30.2
+   }
+  },
+  "goreleaser-winget-nonascii": {
+   "min_of_n_wall_s": 25.3,
+   "n": 5,
+   "output_tokens": 844,
+   "pass_rate": 0,
+   "passed": 0,
+   "prompt_tokens": 27884,
+   "task": "goreleaser-winget-nonascii",
+   "tool_errors": 5,
+   "wall_spread": {
+    "count": 5,
+    "iqr": 3.5,
+    "max": 76.2,
+    "median": 28.4,
+    "min": 25.3,
+    "min_of_n": 25.3,
+    "q1": 25.9,
+    "q3": 29.4
+   }
+  },
+  "hono-cors-vary-origin": {
+   "min_of_n_wall_s": 21.9,
+   "n": 5,
+   "output_tokens": 409,
+   "pass_rate": 0,
+   "passed": 0,
+   "prompt_tokens": 27679,
+   "task": "hono-cors-vary-origin",
+   "tool_errors": 5,
+   "wall_spread": {
+    "count": 5,
+    "iqr": 2,
+    "max": 24.8,
+    "median": 23.9,
+    "min": 21.9,
+    "min_of_n": 21.9,
+    "q1": 22.6,
+    "q3": 24.6
+   }
+  },
+  "hono-etag-quoted-commas": {
+   "min_of_n_wall_s": 21.5,
+   "n": 5,
+   "output_tokens": 296,
+   "pass_rate": 0,
+   "passed": 0,
+   "prompt_tokens": 27393,
+   "task": "hono-etag-quoted-commas",
+   "tool_errors": 5,
+   "wall_spread": {
+    "count": 5,
+    "iqr": 0.5,
+    "max": 23.9,
+    "median": 22.5,
+    "min": 21.5,
+    "min_of_n": 21.5,
+    "q1": 22.2,
+    "q3": 22.7
+   }
+  },
+  "hono-etag-retained-case": {
+   "min_of_n_wall_s": 21.4,
+   "n": 5,
+   "output_tokens": 398,
+   "pass_rate": 0,
+   "passed": 0,
+   "prompt_tokens": 27381,
+   "task": "hono-etag-retained-case",
+   "tool_errors": 5,
+   "wall_spread": {
+    "count": 5,
+    "iqr": 3.1,
+    "max": 25.9,
+    "median": 23.3,
+    "min": 21.4,
+    "min_of_n": 21.4,
+    "q1": 22.1,
+    "q3": 25.2
+   }
+  },
+  "pdm-empty-marker-pyspec": {
+   "min_of_n_wall_s": 23.8,
+   "n": 5,
+   "output_tokens": 878,
+   "pass_rate": 0,
+   "passed": 0,
+   "prompt_tokens": 27455,
+   "task": "pdm-empty-marker-pyspec",
+   "tool_errors": 6,
+   "wall_spread": {
+    "count": 5,
+    "iqr": 3.4,
+    "max": 29.5,
+    "median": 27.9,
+    "min": 23.8,
+    "min_of_n": 23.8,
+    "q1": 25.2,
+    "q3": 28.6
+   }
+  },
+  "pdm-ssl-context-cert": {
+   "min_of_n_wall_s": 22.5,
+   "n": 5,
+   "output_tokens": 547,
+   "pass_rate": 0,
+   "passed": 0,
+   "prompt_tokens": 27541,
+   "task": "pdm-ssl-context-cert",
+   "tool_errors": 5,
+   "wall_spread": {
+    "count": 5,
+    "iqr": 3,
+    "max": 26,
+    "median": 24.4,
+    "min": 22.5,
+    "min_of_n": 22.5,
+    "q1": 22.8,
+    "q3": 25.8
+   }
+  },
+  "pdm-uvx-update-check": {
+   "min_of_n_wall_s": 24.1,
+   "n": 5,
+   "output_tokens": 826,
+   "pass_rate": 0,
+   "passed": 0,
+   "prompt_tokens": 27631,
+   "task": "pdm-uvx-update-check",
+   "tool_errors": 4,
+   "wall_spread": {
+    "count": 5,
+    "iqr": 7,
+    "max": 32.2,
+    "median": 30,
+    "min": 24.1,
+    "min_of_n": 24.1,
+    "q1": 25.1,
+    "q3": 32.1
+   }
+  }
+ },
+ "prompt_tokens": 248304,
+ "protocol": {
+  "concurrency": 1,
+  "containment": true,
+  "dcverify_gate": false,
+  "end_of_turn_check": false,
+  "env_api_endpoint": null,
+  "env_api_provider": null,
+  "env_client_node": "redacted",
+  "env_gpu": null,
+  "env_node": "redacted",
+  "env_ollama_version": null,
+  "env_platform": "linux/amd64",
+  "external_split_id": "goreleaser-hono-pdm-9",
+  "external_suite": "devmap-discovery-multilang",
+  "external_suite_version": "1.0.0",
+  "forwarded_env_names": null,
+  "local_base_url": "http://127.0.0.1:8080/v1",
+  "local_base_url_class": "loopback",
+  "local_runtime": "llama.cpp",
+  "local_server_version": "b13468",
+  "max_steps": 4,
+  "max_wall": 120,
+  "num_ctx": 8192,
+  "num_predict": 256,
+  "post_turn_max_bounces": 0,
+  "protocol_schema_version": 3,
+  "provider_credentials_forwarded": false,
+  "reasoning_effort": null,
+  "runner": "manvibench",
+  "schedule_mode": "rotate",
+  "schedule_seed": 0,
+  "share_gpu": false,
+  "shell_env": "scrubbed",
+  "strict_tool_decoding": false,
+  "temperature": 0.7,
+  "think": false,
+  "top_p": 0.95
+ },
+ "rep_offset": 0,
+ "repair_rate_per_call": 0,
+ "repeat": 5,
+ "reps": [
+  0,
+  4
+ ],
+ "rows": [
+  {
+   "cost_usd": 0,
+   "devmap_invocations": 0,
+   "devmap_mode": "on",
+   "errors": [
+    "reading <sandbox>/git_test.go: file git_test.go does not exist: file does not exist"
+   ],
+   "finished": true,
+   "harness": "manvi",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 1,
+     "pre_step_count": 2,
+     "tools_dispatching_count": 1,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 2,
+     "context_overflowed": false,
+     "decoding": {},
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": false,
+     "no_progress_steps": 0,
+     "panicked": 0,
+     "qualified": 0,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 0
+    },
+    "policy_rules": {},
+    "policy_rungs": {},
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    },
+    "tool_calls": {
+     "arguments_repaired": 0,
+     "disabled_tool_errors": 0,
+     "duplicate_ids_refused": 0,
+     "execution_errors": 1,
+     "fallback_parses": 0,
+     "invalid_arg_errors": 0,
+     "malformed_calls": 0,
+     "malformed_exhausted": false,
+     "panicked": 0,
+     "prefill_disproved": 0,
+     "reasoning_reclassified": 0,
+     "tool_surface_narrowed": false,
+     "unknown_kinds": 0,
+     "unknown_tool_errors": 0
+    }
+   },
+   "output_tokens": 148,
+   "passed": false,
+   "prompt_tokens": 5582,
+   "rep": 0,
+   "seed": 1000,
+   "starved_serving": false,
+   "steps": 2,
+   "stop_reason": "end_turn",
+   "task": "goreleaser-git-no-remotes",
+   "tool_call_telemetry": {
+    "arguments_repaired": 0,
+    "disabled_tool_errors": 0,
+    "duplicate_ids_refused": 0,
+    "execution_errors": 1,
+    "fallback_parses": 0,
+    "invalid_arg_errors": 0,
+    "malformed_calls": 0,
+    "malformed_exhausted": false,
+    "panicked": 0,
+    "prefill_disproved": 0,
+    "reasoning_reclassified": 0,
+    "tool_surface_narrowed": false,
+    "unknown_kinds": 0,
+    "unknown_tool_errors": 0
+   },
+   "tool_calls": 1,
+   "tool_errors": 1,
+   "wall_s": 25.8
+  },
+  {
+   "cost_usd": 0,
+   "devmap_invocations": 0,
+   "devmap_mode": "on",
+   "errors": [
+    "verification could not be determined: no task is checked out; call devcouncil_checkout_task first \u2014 this is not a negative result, the check did not run"
+   ],
+   "finished": true,
+   "harness": "manvi",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 1,
+     "pre_step_count": 2,
+     "tools_dispatching_count": 1,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 2,
+     "context_overflowed": false,
+     "decoding": {},
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": false,
+     "no_progress_steps": 0,
+     "panicked": 0,
+     "qualified": 0,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 0
+    },
+    "policy_rules": {},
+    "policy_rungs": {},
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    },
+    "tool_calls": {
+     "arguments_repaired": 0,
+     "disabled_tool_errors": 0,
+     "duplicate_ids_refused": 0,
+     "execution_errors": 1,
+     "fallback_parses": 0,
+     "invalid_arg_errors": 0,
+     "malformed_calls": 0,
+     "malformed_exhausted": false,
+     "panicked": 0,
+     "prefill_disproved": 0,
+     "reasoning_reclassified": 0,
+     "tool_surface_narrowed": false,
+     "unknown_kinds": 0,
+     "unknown_tool_errors": 0
+    }
+   },
+   "output_tokens": 130,
+   "passed": false,
+   "prompt_tokens": 5497,
+   "rep": 0,
+   "seed": 1000,
+   "starved_serving": false,
+   "steps": 2,
+   "stop_reason": "end_turn",
+   "task": "goreleaser-mcp-meta-nil",
+   "tool_call_telemetry": {
+    "arguments_repaired": 0,
+    "disabled_tool_errors": 0,
+    "duplicate_ids_refused": 0,
+    "execution_errors": 1,
+    "fallback_parses": 0,
+    "invalid_arg_errors": 0,
+    "malformed_calls": 0,
+    "malformed_exhausted": false,
+    "panicked": 0,
+    "prefill_disproved": 0,
+    "reasoning_reclassified": 0,
+    "tool_surface_narrowed": false,
+    "unknown_kinds": 0,
+    "unknown_tool_errors": 0
+   },
+   "tool_calls": 1,
+   "tool_errors": 1,
+   "wall_s": 24.9
+  },
+  {
+   "cost_usd": 0,
+   "devmap_invocations": 0,
+   "devmap_mode": "on",
+   "errors": [
+    "reading <sandbox>/package/1234567890: file package/1234567890 does not exist: file does not exist"
+   ],
+   "finished": true,
+   "harness": "manvi",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 1,
+     "pre_step_count": 2,
+     "tools_dispatching_count": 1,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 2,
+     "context_overflowed": false,
+     "decoding": {},
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": false,
+     "no_progress_steps": 0,
+     "panicked": 0,
+     "qualified": 0,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 0
+    },
+    "policy_rules": {},
+    "policy_rungs": {},
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    },
+    "tool_calls": {
+     "arguments_repaired": 0,
+     "disabled_tool_errors": 0,
+     "duplicate_ids_refused": 0,
+     "execution_errors": 1,
+     "fallback_parses": 0,
+     "invalid_arg_errors": 0,
+     "malformed_calls": 0,
+     "malformed_exhausted": false,
+     "panicked": 0,
+     "prefill_disproved": 0,
+     "reasoning_reclassified": 0,
+     "tool_surface_narrowed": false,
+     "unknown_kinds": 0,
+     "unknown_tool_errors": 0
+    }
+   },
+   "output_tokens": 242,
+   "passed": false,
+   "prompt_tokens": 5623,
+   "rep": 0,
+   "seed": 1000,
+   "starved_serving": false,
+   "steps": 2,
+   "stop_reason": "end_turn",
+   "task": "goreleaser-winget-nonascii",
+   "tool_call_telemetry": {
+    "arguments_repaired": 0,
+    "disabled_tool_errors": 0,
+    "duplicate_ids_refused": 0,
+    "execution_errors": 1,
+    "fallback_parses": 0,
+    "invalid_arg_errors": 0,
+    "malformed_calls": 0,
+    "malformed_exhausted": false,
+    "panicked": 0,
+    "prefill_disproved": 0,
+    "reasoning_reclassified": 0,
+    "tool_surface_narrowed": false,
+    "unknown_kinds": 0,
+    "unknown_tool_errors": 0
+   },
+   "tool_calls": 1,
+   "tool_errors": 1,
+   "wall_s": 29.4
+  },
+  {
+   "cost_usd": 0,
+   "devmap_invocations": 0,
+   "devmap_mode": "on",
+   "errors": [
+    "no searcher is configured, so no search ran \u2014 this is not a negative result. Build the analysis plane with `cargo build --release --manifest-path crates/Cargo.toml`, or set MANVI_GREP_BINARY to a dc"
+   ],
+   "finished": true,
+   "harness": "manvi",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 1,
+     "pre_step_count": 2,
+     "tools_dispatching_count": 1,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 2,
+     "context_overflowed": false,
+     "decoding": {},
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": false,
+     "no_progress_steps": 0,
+     "panicked": 0,
+     "qualified": 0,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 0
+    },
+    "policy_rules": {},
+    "policy_rungs": {},
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    },
+    "tool_calls": {
+     "arguments_repaired": 0,
+     "disabled_tool_errors": 0,
+     "duplicate_ids_refused": 0,
+     "execution_errors": 1,
+     "fallback_parses": 0,
+     "invalid_arg_errors": 0,
+     "malformed_calls": 0,
+     "malformed_exhausted": false,
+     "panicked": 0,
+     "prefill_disproved": 0,
+     "reasoning_reclassified": 0,
+     "tool_surface_narrowed": false,
+     "unknown_kinds": 0,
+     "unknown_tool_errors": 0
+    }
+   },
+   "output_tokens": 121,
+   "passed": false,
+   "prompt_tokens": 5590,
+   "rep": 0,
+   "seed": 1000,
+   "starved_serving": false,
+   "steps": 2,
+   "stop_reason": "end_turn",
+   "task": "hono-cors-vary-origin",
+   "tool_call_telemetry": {
+    "arguments_repaired": 0,
+    "disabled_tool_errors": 0,
+    "duplicate_ids_refused": 0,
+    "execution_errors": 1,
+    "fallback_parses": 0,
+    "invalid_arg_errors": 0,
+    "malformed_calls": 0,
+    "malformed_exhausted": false,
+    "panicked": 0,
+    "prefill_disproved": 0,
+    "reasoning_reclassified": 0,
+    "tool_surface_narrowed": false,
+    "unknown_kinds": 0,
+    "unknown_tool_errors": 0
+   },
+   "tool_calls": 1,
+   "tool_errors": 1,
+   "wall_s": 24.6
+  },
+  {
+   "cost_usd": 0,
+   "devmap_invocations": 0,
+   "devmap_mode": "on",
+   "errors": [
+    "verification could not be determined: no task is checked out; call devcouncil_checkout_task first \u2014 this is not a negative result, the check did not run"
+   ],
+   "finished": true,
+   "harness": "manvi",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 1,
+     "pre_step_count": 2,
+     "tools_dispatching_count": 1,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 2,
+     "context_overflowed": false,
+     "decoding": {},
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": false,
+     "no_progress_steps": 0,
+     "panicked": 0,
+     "qualified": 0,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 0
+    },
+    "policy_rules": {},
+    "policy_rungs": {},
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    },
+    "tool_calls": {
+     "arguments_repaired": 0,
+     "disabled_tool_errors": 0,
+     "duplicate_ids_refused": 0,
+     "execution_errors": 1,
+     "fallback_parses": 0,
+     "invalid_arg_errors": 0,
+     "malformed_calls": 0,
+     "malformed_exhausted": false,
+     "panicked": 0,
+     "prefill_disproved": 0,
+     "reasoning_reclassified": 0,
+     "tool_surface_narrowed": false,
+     "unknown_kinds": 0,
+     "unknown_tool_errors": 0
+    }
+   },
+   "output_tokens": 68,
+   "passed": false,
+   "prompt_tokens": 5479,
+   "rep": 0,
+   "seed": 1000,
+   "starved_serving": false,
+   "steps": 2,
+   "stop_reason": "end_turn",
+   "task": "hono-etag-quoted-commas",
+   "tool_call_telemetry": {
+    "arguments_repaired": 0,
+    "disabled_tool_errors": 0,
+    "duplicate_ids_refused": 0,
+    "execution_errors": 1,
+    "fallback_parses": 0,
+    "invalid_arg_errors": 0,
+    "malformed_calls": 0,
+    "malformed_exhausted": false,
+    "panicked": 0,
+    "prefill_disproved": 0,
+    "reasoning_reclassified": 0,
+    "tool_surface_narrowed": false,
+    "unknown_kinds": 0,
+    "unknown_tool_errors": 0
+   },
+   "tool_calls": 1,
+   "tool_errors": 1,
+   "wall_s": 22.7
+  },
+  {
+   "cost_usd": 0,
+   "devmap_invocations": 0,
+   "devmap_mode": "on",
+   "errors": [
+    "verification could not be determined: no task is checked out; call devcouncil_checkout_task first \u2014 this is not a negative result, the check did not run"
+   ],
+   "finished": true,
+   "harness": "manvi",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 1,
+     "pre_step_count": 2,
+     "tools_dispatching_count": 1,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 2,
+     "context_overflowed": false,
+     "decoding": {},
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": false,
+     "no_progress_steps": 0,
+     "panicked": 0,
+     "qualified": 0,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 0
+    },
+    "policy_rules": {},
+    "policy_rungs": {},
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    },
+    "tool_calls": {
+     "arguments_repaired": 0,
+     "disabled_tool_errors": 0,
+     "duplicate_ids_refused": 0,
+     "execution_errors": 1,
+     "fallback_parses": 0,
+     "invalid_arg_errors": 0,
+     "malformed_calls": 0,
+     "malformed_exhausted": false,
+     "panicked": 0,
+     "prefill_disproved": 0,
+     "reasoning_reclassified": 0,
+     "tool_surface_narrowed": false,
+     "unknown_kinds": 0,
+     "unknown_tool_errors": 0
+    }
+   },
+   "output_tokens": 83,
+   "passed": false,
+   "prompt_tokens": 5477,
+   "rep": 0,
+   "seed": 1000,
+   "starved_serving": false,
+   "steps": 2,
+   "stop_reason": "end_turn",
+   "task": "hono-etag-retained-case",
+   "tool_call_telemetry": {
+    "arguments_repaired": 0,
+    "disabled_tool_errors": 0,
+    "duplicate_ids_refused": 0,
+    "execution_errors": 1,
+    "fallback_parses": 0,
+    "invalid_arg_errors": 0,
+    "malformed_calls": 0,
+    "malformed_exhausted": false,
+    "panicked": 0,
+    "prefill_disproved": 0,
+    "reasoning_reclassified": 0,
+    "tool_surface_narrowed": false,
+    "unknown_kinds": 0,
+    "unknown_tool_errors": 0
+   },
+   "tool_calls": 1,
+   "tool_errors": 1,
+   "wall_s": 23.3
+  },
+  {
+   "cost_usd": 0,
+   "devmap_invocations": 0,
+   "devmap_mode": "on",
+   "errors": [
+    "{\"action\":\"deny\",\"agent_grantable\":false,\"allowed\":false,\"note\":\"hard rule: no override clears this, by any authority\",\"overridable\":false,\"reason\":\"Path is outside the project root.\",\"rule\":\"path.out"
+   ],
+   "finished": true,
+   "harness": "manvi",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 1,
+     "pre_step_count": 2,
+     "tools_dispatching_count": 1,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 2,
+     "context_overflowed": false,
+     "decoding": {},
+     "denied": 1,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": false,
+     "no_progress_steps": 0,
+     "panicked": 0,
+     "qualified": 0,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 0
+    },
+    "policy_rules": {
+     "path.outside_root": 1
+    },
+    "policy_rungs": {
+     "hard": 1
+    },
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    },
+    "tool_calls": {
+     "arguments_repaired": 0,
+     "disabled_tool_errors": 0,
+     "duplicate_ids_refused": 0,
+     "execution_errors": 1,
+     "fallback_parses": 0,
+     "invalid_arg_errors": 0,
+     "malformed_calls": 0,
+     "malformed_exhausted": false,
+     "panicked": 0,
+     "prefill_disproved": 0,
+     "reasoning_reclassified": 0,
+     "tool_surface_narrowed": false,
+     "unknown_kinds": 0,
+     "unknown_tool_errors": 0
+    }
+   },
+   "output_tokens": 267,
+   "passed": false,
+   "prompt_tokens": 5541,
+   "rep": 0,
+   "seed": 1000,
+   "starved_serving": false,
+   "steps": 2,
+   "stop_reason": "end_turn",
+   "task": "pdm-empty-marker-pyspec",
+   "tool_call_telemetry": {
+    "arguments_repaired": 0,
+    "disabled_tool_errors": 0,
+    "duplicate_ids_refused": 0,
+    "execution_errors": 1,
+    "fallback_parses": 0,
+    "invalid_arg_errors": 0,
+    "malformed_calls": 0,
+    "malformed_exhausted": false,
+    "panicked": 0,
+    "prefill_disproved": 0,
+    "reasoning_reclassified": 0,
+    "tool_surface_narrowed": false,
+    "unknown_kinds": 0,
+    "unknown_tool_errors": 0
+   },
+   "tool_calls": 1,
+   "tool_errors": 1,
+   "wall_s": 29.5
+  },
+  {
+   "cost_usd": 0,
+   "devmap_invocations": 0,
+   "devmap_mode": "on",
+   "errors": [
+    "2 call(s):\n\n## [1] devcouncil_grep \u2014 error\n[0 of 1 lines matched; 0 shown]\n\n## [2] devcouncil_grep \u2014 error\n[0 of 1 lines matched; 0 shown]"
+   ],
+   "finished": true,
+   "harness": "manvi",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 1,
+     "pre_step_count": 2,
+     "tools_dispatching_count": 1,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 2,
+     "context_overflowed": false,
+     "decoding": {},
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": false,
+     "no_progress_steps": 0,
+     "panicked": 0,
+     "qualified": 0,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 0
+    },
+    "policy_rules": {},
+    "policy_rungs": {},
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    },
+    "tool_calls": {
+     "arguments_repaired": 0,
+     "disabled_tool_errors": 0,
+     "duplicate_ids_refused": 0,
+     "execution_errors": 1,
+     "fallback_parses": 0,
+     "invalid_arg_errors": 0,
+     "malformed_calls": 0,
+     "malformed_exhausted": false,
+     "panicked": 0,
+     "prefill_disproved": 0,
+     "reasoning_reclassified": 0,
+     "tool_surface_narrowed": false,
+     "unknown_kinds": 0,
+     "unknown_tool_errors": 0
+    }
+   },
+   "output_tokens": 168,
+   "passed": false,
+   "prompt_tokens": 5575,
+   "rep": 0,
+   "seed": 1000,
+   "starved_serving": false,
+   "steps": 2,
+   "stop_reason": "end_turn",
+   "task": "pdm-ssl-context-cert",
+   "tool_call_telemetry": {
+    "arguments_repaired": 0,
+    "disabled_tool_errors": 0,
+    "duplicate_ids_refused": 0,
+    "execution_errors": 1,
+    "fallback_parses": 0,
+    "invalid_arg_errors": 0,
+    "malformed_calls": 0,
+    "malformed_exhausted": false,
+    "panicked": 0,
+    "prefill_disproved": 0,
+    "reasoning_reclassified": 0,
+    "tool_surface_narrowed": false,
+    "unknown_kinds": 0,
+    "unknown_tool_errors": 0
+   },
+   "tool_calls": 3,
+   "tool_errors": 1,
+   "wall_s": 26
+  },
+  {
+   "cost_usd": 0,
+   "devmap_invocations": 0,
+   "devmap_mode": "on",
+   "errors": [
+    "reading <sandbox>/ep-manvi-pdm-uvx-update-check-rep0-3657636798: file ep-manvi-pdm-uvx-update-check-rep0-3657636798 does n"
+   ],
+   "finished": true,
+   "harness": "manvi",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 1,
+     "pre_step_count": 2,
+     "tools_dispatching_count": 1,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 2,
+     "context_overflowed": false,
+     "decoding": {},
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": false,
+     "no_progress_steps": 0,
+     "panicked": 0,
+     "qualified": 0,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 0
+    },
+    "policy_rules": {},
+    "policy_rungs": {},
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    },
+    "tool_calls": {
+     "arguments_repaired": 0,
+     "disabled_tool_errors": 0,
+     "duplicate_ids_refused": 0,
+     "execution_errors": 1,
+     "fallback_parses": 0,
+     "invalid_arg_errors": 0,
+     "malformed_calls": 0,
+     "malformed_exhausted": false,
+     "panicked": 0,
+     "prefill_disproved": 0,
+     "reasoning_reclassified": 0,
+     "tool_surface_narrowed": false,
+     "unknown_kinds": 0,
+     "unknown_tool_errors": 0
+    }
+   },
+   "output_tokens": 244,
+   "passed": false,
+   "prompt_tokens": 5630,
+   "rep": 0,
+   "seed": 1000,
+   "starved_serving": false,
+   "steps": 2,
+   "stop_reason": "end_turn",
+   "task": "pdm-uvx-update-check",
+   "tool_call_telemetry": {
+    "arguments_repaired": 0,
+    "disabled_tool_errors": 0,
+    "duplicate_ids_refused": 0,
+    "execution_errors": 1,
+    "fallback_parses": 0,
+    "invalid_arg_errors": 0,
+    "malformed_calls": 0,
+    "malformed_exhausted": false,
+    "panicked": 0,
+    "prefill_disproved": 0,
+    "reasoning_reclassified": 0,
+    "tool_surface_narrowed": false,
+    "unknown_kinds": 0,
+    "unknown_tool_errors": 0
+   },
+   "tool_calls": 1,
+   "tool_errors": 1,
+   "wall_s": 30
+  },
+  {
+   "cost_usd": 0,
+   "devmap_invocations": 0,
+   "devmap_mode": "on",
+   "errors": [
+    "lease could not be determined: store: starting dcstore: exec: \"dcstore\": executable file not found in $PATH \u2014 this is not a negative result, the check did not run"
+   ],
+   "finished": true,
+   "harness": "manvi",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 1,
+     "pre_step_count": 2,
+     "tools_dispatching_count": 1,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 2,
+     "context_overflowed": false,
+     "decoding": {},
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": false,
+     "no_progress_steps": 0,
+     "panicked": 0,
+     "qualified": 0,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 0
+    },
+    "policy_rules": {},
+    "policy_rungs": {},
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    },
+    "tool_calls": {
+     "arguments_repaired": 0,
+     "disabled_tool_errors": 0,
+     "duplicate_ids_refused": 0,
+     "execution_errors": 1,
+     "fallback_parses": 0,
+     "invalid_arg_errors": 0,
+     "malformed_calls": 0,
+     "malformed_exhausted": false,
+     "panicked": 0,
+     "prefill_disproved": 0,
+     "reasoning_reclassified": 0,
+     "tool_surface_narrowed": false,
+     "unknown_kinds": 0,
+     "unknown_tool_errors": 0
+    }
+   },
+   "output_tokens": 98,
+   "passed": false,
+   "prompt_tokens": 5515,
+   "rep": 1,
+   "seed": 1001,
+   "starved_serving": false,
+   "steps": 2,
+   "stop_reason": "end_turn",
+   "task": "goreleaser-git-no-remotes",
+   "tool_call_telemetry": {
+    "arguments_repaired": 0,
+    "disabled_tool_errors": 0,
+    "duplicate_ids_refused": 0,
+    "execution_errors": 1,
+    "fallback_parses": 0,
+    "invalid_arg_errors": 0,
+    "malformed_calls": 0,
+    "malformed_exhausted": false,
+    "panicked": 0,
+    "prefill_disproved": 0,
+    "reasoning_reclassified": 0,
+    "tool_surface_narrowed": false,
+    "unknown_kinds": 0,
+    "unknown_tool_errors": 0
+   },
+   "tool_calls": 1,
+   "tool_errors": 1,
+   "wall_s": 23.6
+  },
+  {
+   "cost_usd": 0,
+   "devmap_invocations": 0,
+   "devmap_mode": "on",
+   "errors": [
+    "verification could not be determined: no task is checked out; call devcouncil_checkout_task first \u2014 this is not a negative result, the check did not run"
+   ],
+   "finished": true,
+   "harness": "manvi",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 1,
+     "pre_step_count": 2,
+     "tools_dispatching_count": 1,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 2,
+     "context_overflowed": false,
+     "decoding": {},
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": false,
+     "no_progress_steps": 0,
+     "panicked": 0,
+     "qualified": 0,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 0
+    },
+    "policy_rules": {},
+    "policy_rungs": {},
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    },
+    "tool_calls": {
+     "arguments_repaired": 0,
+     "disabled_tool_errors": 0,
+     "duplicate_ids_refused": 0,
+     "execution_errors": 1,
+     "fallback_parses": 0,
+     "invalid_arg_errors": 0,
+     "malformed_calls": 0,
+     "malformed_exhausted": false,
+     "panicked": 0,
+     "prefill_disproved": 0,
+     "reasoning_reclassified": 0,
+     "tool_surface_narrowed": false,
+     "unknown_kinds": 0,
+     "unknown_tool_errors": 0
+    }
+   },
+   "output_tokens": 127,
+   "passed": false,
+   "prompt_tokens": 5497,
+   "rep": 1,
+   "seed": 1001,
+   "starved_serving": false,
+   "steps": 2,
+   "stop_reason": "end_turn",
+   "task": "goreleaser-mcp-meta-nil",
+   "tool_call_telemetry": {
+    "arguments_repaired": 0,
+    "disabled_tool_errors": 0,
+    "duplicate_ids_refused": 0,
+    "execution_errors": 1,
+    "fallback_parses": 0,
+    "invalid_arg_errors": 0,
+    "malformed_calls": 0,
+    "malformed_exhausted": false,
+    "panicked": 0,
+    "prefill_disproved": 0,
+    "reasoning_reclassified": 0,
+    "tool_surface_narrowed": false,
+    "unknown_kinds": 0,
+    "unknown_tool_errors": 0
+   },
+   "tool_calls": 1,
+   "tool_errors": 1,
+   "wall_s": 26.2
+  },
+  {
+   "cost_usd": 0,
+   "devmap_invocations": 0,
+   "devmap_mode": "on",
+   "errors": [
+    "no searcher is configured, so no search ran \u2014 this is not a negative result. Build the analysis plane with `cargo build --release --manifest-path crates/Cargo.toml`, or set MANVI_GREP_BINARY to a dc"
+   ],
+   "finished": true,
+   "harness": "manvi",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 1,
+     "pre_step_count": 2,
+     "tools_dispatching_count": 1,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 2,
+     "context_overflowed": false,
+     "decoding": {},
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": false,
+     "no_progress_steps": 0,
+     "panicked": 0,
+     "qualified": 0,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 0
+    },
+    "policy_rules": {},
+    "policy_rungs": {},
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    },
+    "tool_calls": {
+     "arguments_repaired": 0,
+     "disabled_tool_errors": 0,
+     "duplicate_ids_refused": 0,
+     "execution_errors": 1,
+     "fallback_parses": 0,
+     "invalid_arg_errors": 0,
+     "malformed_calls": 0,
+     "malformed_exhausted": false,
+     "panicked": 0,
+     "prefill_disproved": 0,
+     "reasoning_reclassified": 0,
+     "tool_surface_narrowed": false,
+     "unknown_kinds": 0,
+     "unknown_tool_errors": 0
+    }
+   },
+   "output_tokens": 136,
+   "passed": false,
+   "prompt_tokens": 5589,
+   "rep": 1,
+   "seed": 1001,
+   "starved_serving": false,
+   "steps": 2,
+   "stop_reason": "end_turn",
+   "task": "goreleaser-winget-nonascii",
+   "tool_call_telemetry": {
+    "arguments_repaired": 0,
+    "disabled_tool_errors": 0,
+    "duplicate_ids_refused": 0,
+    "execution_errors": 1,
+    "fallback_parses": 0,
+    "invalid_arg_errors": 0,
+    "malformed_calls": 0,
+    "malformed_exhausted": false,
+    "panicked": 0,
+    "prefill_disproved": 0,
+    "reasoning_reclassified": 0,
+    "tool_surface_narrowed": false,
+    "unknown_kinds": 0,
+    "unknown_tool_errors": 0
+   },
+   "tool_calls": 1,
+   "tool_errors": 1,
+   "wall_s": 25.3
+  },
+  {
+   "cost_usd": 0,
+   "devmap_invocations": 0,
+   "devmap_mode": "on",
+   "errors": [
+    "verification could not be determined: no task is checked out; call devcouncil_checkout_task first \u2014 this is not a negative result, the check did not run"
+   ],
+   "finished": true,
+   "harness": "manvi",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 1,
+     "pre_step_count": 2,
+     "tools_dispatching_count": 1,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 2,
+     "context_overflowed": false,
+     "decoding": {},
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": false,
+     "no_progress_steps": 0,
+     "panicked": 0,
+     "qualified": 0,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 0
+    },
+    "policy_rules": {},
+    "policy_rungs": {},
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    },
+    "tool_calls": {
+     "arguments_repaired": 0,
+     "disabled_tool_errors": 0,
+     "duplicate_ids_refused": 0,
+     "execution_errors": 1,
+     "fallback_parses": 0,
+     "invalid_arg_errors": 0,
+     "malformed_calls": 0,
+     "malformed_exhausted": false,
+     "panicked": 0,
+     "prefill_disproved": 0,
+     "reasoning_reclassified": 0,
+     "tool_surface_narrowed": false,
+     "unknown_kinds": 0,
+     "unknown_tool_errors": 0
+    }
+   },
+   "output_tokens": 55,
+   "passed": false,
+   "prompt_tokens": 5509,
+   "rep": 1,
+   "seed": 1001,
+   "starved_serving": false,
+   "steps": 2,
+   "stop_reason": "end_turn",
+   "task": "hono-cors-vary-origin",
+   "tool_call_telemetry": {
+    "arguments_repaired": 0,
+    "disabled_tool_errors": 0,
+    "duplicate_ids_refused": 0,
+    "execution_errors": 1,
+    "fallback_parses": 0,
+    "invalid_arg_errors": 0,
+    "malformed_calls": 0,
+    "malformed_exhausted": false,
+    "panicked": 0,
+    "prefill_disproved": 0,
+    "reasoning_reclassified": 0,
+    "tool_surface_narrowed": false,
+    "unknown_kinds": 0,
+    "unknown_tool_errors": 0
+   },
+   "tool_calls": 1,
+   "tool_errors": 1,
+   "wall_s": 21.9
+  },
+  {
+   "cost_usd": 0,
+   "devmap_invocations": 0,
+   "devmap_mode": "on",
+   "errors": [
+    "verification could not be determined: no task is checked out; call devcouncil_checkout_task first \u2014 this is not a negative result, the check did not run"
+   ],
+   "finished": true,
+   "harness": "manvi",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 1,
+     "pre_step_count": 2,
+     "tools_dispatching_count": 1,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 2,
+     "context_overflowed": false,
+     "decoding": {},
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": false,
+     "no_progress_steps": 0,
+     "panicked": 0,
+     "qualified": 0,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 0
+    },
+    "policy_rules": {},
+    "policy_rungs": {},
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    },
+    "tool_calls": {
+     "arguments_repaired": 0,
+     "disabled_tool_errors": 0,
+     "duplicate_ids_refused": 0,
+     "execution_errors": 1,
+     "fallback_parses": 0,
+     "invalid_arg_errors": 0,
+     "malformed_calls": 0,
+     "malformed_exhausted": false,
+     "panicked": 0,
+     "prefill_disproved": 0,
+     "reasoning_reclassified": 0,
+     "tool_surface_narrowed": false,
+     "unknown_kinds": 0,
+     "unknown_tool_errors": 0
+    }
+   },
+   "output_tokens": 51,
+   "passed": false,
+   "prompt_tokens": 5477,
+   "rep": 1,
+   "seed": 1001,
+   "starved_serving": false,
+   "steps": 2,
+   "stop_reason": "end_turn",
+   "task": "hono-etag-quoted-commas",
+   "tool_call_telemetry": {
+    "arguments_repaired": 0,
+    "disabled_tool_errors": 0,
+    "duplicate_ids_refused": 0,
+    "execution_errors": 1,
+    "fallback_parses": 0,
+    "invalid_arg_errors": 0,
+    "malformed_calls": 0,
+    "malformed_exhausted": false,
+    "panicked": 0,
+    "prefill_disproved": 0,
+    "reasoning_reclassified": 0,
+    "tool_surface_narrowed": false,
+    "unknown_kinds": 0,
+    "unknown_tool_errors": 0
+   },
+   "tool_calls": 1,
+   "tool_errors": 1,
+   "wall_s": 21.5
+  },
+  {
+   "cost_usd": 0,
+   "devmap_invocations": 0,
+   "devmap_mode": "on",
+   "errors": [
+    "verification could not be determined: no task is checked out; call devcouncil_checkout_task first \u2014 this is not a negative result, the check did not run"
+   ],
+   "finished": true,
+   "harness": "manvi",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 1,
+     "pre_step_count": 2,
+     "tools_dispatching_count": 1,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 2,
+     "context_overflowed": false,
+     "decoding": {},
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": false,
+     "no_progress_steps": 0,
+     "panicked": 0,
+     "qualified": 0,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 0
+    },
+    "policy_rules": {},
+    "policy_rungs": {},
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    },
+    "tool_calls": {
+     "arguments_repaired": 0,
+     "disabled_tool_errors": 0,
+     "duplicate_ids_refused": 0,
+     "execution_errors": 1,
+     "fallback_parses": 0,
+     "invalid_arg_errors": 0,
+     "malformed_calls": 0,
+     "malformed_exhausted": false,
+     "panicked": 0,
+     "prefill_disproved": 0,
+     "reasoning_reclassified": 0,
+     "tool_surface_narrowed": false,
+     "unknown_kinds": 0,
+     "unknown_tool_errors": 0
+    }
+   },
+   "output_tokens": 45,
+   "passed": false,
+   "prompt_tokens": 5475,
+   "rep": 1,
+   "seed": 1001,
+   "starved_serving": false,
+   "steps": 2,
+   "stop_reason": "end_turn",
+   "task": "hono-etag-retained-case",
+   "tool_call_telemetry": {
+    "arguments_repaired": 0,
+    "disabled_tool_errors": 0,
+    "duplicate_ids_refused": 0,
+    "execution_errors": 1,
+    "fallback_parses": 0,
+    "invalid_arg_errors": 0,
+    "malformed_calls": 0,
+    "malformed_exhausted": false,
+    "panicked": 0,
+    "prefill_disproved": 0,
+    "reasoning_reclassified": 0,
+    "tool_surface_narrowed": false,
+    "unknown_kinds": 0,
+    "unknown_tool_errors": 0
+   },
+   "tool_calls": 1,
+   "tool_errors": 1,
+   "wall_s": 21.4
+  },
+  {
+   "cost_usd": 0,
+   "devmap_invocations": 0,
+   "devmap_mode": "on",
+   "errors": [
+    "path \"<sandbox>\" is outside the repository"
+   ],
+   "finished": true,
+   "harness": "manvi",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 1,
+     "pre_step_count": 2,
+     "tools_dispatching_count": 1,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 2,
+     "context_overflowed": false,
+     "decoding": {},
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": false,
+     "no_progress_steps": 0,
+     "panicked": 0,
+     "qualified": 0,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 0
+    },
+    "policy_rules": {},
+    "policy_rungs": {},
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    },
+    "tool_calls": {
+     "arguments_repaired": 0,
+     "disabled_tool_errors": 0,
+     "duplicate_ids_refused": 0,
+     "execution_errors": 1,
+     "fallback_parses": 0,
+     "invalid_arg_errors": 0,
+     "malformed_calls": 0,
+     "malformed_exhausted": false,
+     "panicked": 0,
+     "prefill_disproved": 0,
+     "reasoning_reclassified": 0,
+     "tool_surface_narrowed": false,
+     "unknown_kinds": 0,
+     "unknown_tool_errors": 0
+    }
+   },
+   "output_tokens": 130,
+   "passed": false,
+   "prompt_tokens": 5505,
+   "rep": 1,
+   "seed": 1001,
+   "starved_serving": false,
+   "steps": 2,
+   "stop_reason": "end_turn",
+   "task": "pdm-empty-marker-pyspec",
+   "tool_call_telemetry": {
+    "arguments_repaired": 0,
+    "disabled_tool_errors": 0,
+    "duplicate_ids_refused": 0,
+    "execution_errors": 1,
+    "fallback_parses": 0,
+    "invalid_arg_errors": 0,
+    "malformed_calls": 0,
+    "malformed_exhausted": false,
+    "panicked": 0,
+    "prefill_disproved": 0,
+    "reasoning_reclassified": 0,
+    "tool_surface_narrowed": false,
+    "unknown_kinds": 0,
+    "unknown_tool_errors": 0
+   },
+   "tool_calls": 1,
+   "tool_errors": 1,
+   "wall_s": 25.2
+  },
+  {
+   "cost_usd": 0,
+   "devmap_invocations": 0,
+   "devmap_mode": "on",
+   "errors": [
+    "lease could not be determined: store: starting dcstore: exec: \"dcstore\": executable file not found in $PATH \u2014 this is not a negative result, the check did not run"
+   ],
+   "finished": true,
+   "harness": "manvi",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 1,
+     "pre_step_count": 2,
+     "tools_dispatching_count": 1,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 2,
+     "context_overflowed": false,
+     "decoding": {},
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": false,
+     "no_progress_steps": 0,
+     "panicked": 0,
+     "qualified": 0,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 0
+    },
+    "policy_rules": {},
+    "policy_rungs": {},
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    },
+    "tool_calls": {
+     "arguments_repaired": 0,
+     "disabled_tool_errors": 0,
+     "duplicate_ids_refused": 0,
+     "execution_errors": 1,
+     "fallback_parses": 0,
+     "invalid_arg_errors": 0,
+     "malformed_calls": 0,
+     "malformed_exhausted": false,
+     "panicked": 0,
+     "prefill_disproved": 0,
+     "reasoning_reclassified": 0,
+     "tool_surface_narrowed": false,
+     "unknown_kinds": 0,
+     "unknown_tool_errors": 0
+    }
+   },
+   "output_tokens": 152,
+   "passed": false,
+   "prompt_tokens": 5491,
+   "rep": 1,
+   "seed": 1001,
+   "starved_serving": false,
+   "steps": 2,
+   "stop_reason": "end_turn",
+   "task": "pdm-ssl-context-cert",
+   "tool_call_telemetry": {
+    "arguments_repaired": 0,
+    "disabled_tool_errors": 0,
+    "duplicate_ids_refused": 0,
+    "execution_errors": 1,
+    "fallback_parses": 0,
+    "invalid_arg_errors": 0,
+    "malformed_calls": 0,
+    "malformed_exhausted": false,
+    "panicked": 0,
+    "prefill_disproved": 0,
+    "reasoning_reclassified": 0,
+    "tool_surface_narrowed": false,
+    "unknown_kinds": 0,
+    "unknown_tool_errors": 0
+   },
+   "tool_calls": 1,
+   "tool_errors": 1,
+   "wall_s": 25.8
+  },
+  {
+   "cost_usd": 0,
+   "devmap_invocations": 0,
+   "devmap_mode": "on",
+   "errors": [
+    "verification could not be determined: no task is checked out; call devcouncil_checkout_task first \u2014 this is not a negative result, the check did not run"
+   ],
+   "finished": true,
+   "harness": "manvi",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 1,
+     "pre_step_count": 2,
+     "tools_dispatching_count": 1,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 2,
+     "context_overflowed": false,
+     "decoding": {},
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": false,
+     "no_progress_steps": 0,
+     "panicked": 0,
+     "qualified": 0,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 0
+    },
+    "policy_rules": {},
+    "policy_rungs": {},
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    },
+    "tool_calls": {
+     "arguments_repaired": 0,
+     "disabled_tool_errors": 0,
+     "duplicate_ids_refused": 0,
+     "execution_errors": 1,
+     "fallback_parses": 0,
+     "invalid_arg_errors": 0,
+     "malformed_calls": 0,
+     "malformed_exhausted": false,
+     "panicked": 0,
+     "prefill_disproved": 0,
+     "reasoning_reclassified": 0,
+     "tool_surface_narrowed": false,
+     "unknown_kinds": 0,
+     "unknown_tool_errors": 0
+    }
+   },
+   "output_tokens": 93,
+   "passed": false,
+   "prompt_tokens": 5483,
+   "rep": 1,
+   "seed": 1001,
+   "starved_serving": false,
+   "steps": 2,
+   "stop_reason": "end_turn",
+   "task": "pdm-uvx-update-check",
+   "tool_call_telemetry": {
+    "arguments_repaired": 0,
+    "disabled_tool_errors": 0,
+    "duplicate_ids_refused": 0,
+    "execution_errors": 1,
+    "fallback_parses": 0,
+    "invalid_arg_errors": 0,
+    "malformed_calls": 0,
+    "malformed_exhausted": false,
+    "panicked": 0,
+    "prefill_disproved": 0,
+    "reasoning_reclassified": 0,
+    "tool_surface_narrowed": false,
+    "unknown_kinds": 0,
+    "unknown_tool_errors": 0
+   },
+   "tool_calls": 1,
+   "tool_errors": 1,
+   "wall_s": 24.1
+  },
+  {
+   "cost_usd": 0,
+   "devmap_invocations": 0,
+   "devmap_mode": "on",
+   "errors": [
+    "lease could not be determined: store: starting dcstore: exec: \"dcstore\": executable file not found in $PATH \u2014 this is not a negative result, the check did not run"
+   ],
+   "finished": true,
+   "harness": "manvi",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 1,
+     "pre_step_count": 2,
+     "tools_dispatching_count": 1,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 2,
+     "context_overflowed": false,
+     "decoding": {},
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": false,
+     "no_progress_steps": 0,
+     "panicked": 0,
+     "qualified": 0,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 0
+    },
+    "policy_rules": {},
+    "policy_rungs": {},
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    },
+    "tool_calls": {
+     "arguments_repaired": 0,
+     "disabled_tool_errors": 0,
+     "duplicate_ids_refused": 0,
+     "execution_errors": 1,
+     "fallback_parses": 0,
+     "invalid_arg_errors": 0,
+     "malformed_calls": 0,
+     "malformed_exhausted": false,
+     "panicked": 0,
+     "prefill_disproved": 0,
+     "reasoning_reclassified": 0,
+     "tool_surface_narrowed": false,
+     "unknown_kinds": 0,
+     "unknown_tool_errors": 0
+    }
+   },
+   "output_tokens": 120,
+   "passed": false,
+   "prompt_tokens": 5520,
+   "rep": 2,
+   "seed": 1002,
+   "starved_serving": false,
+   "steps": 2,
+   "stop_reason": "end_turn",
+   "task": "goreleaser-git-no-remotes",
+   "tool_call_telemetry": {
+    "arguments_repaired": 0,
+    "disabled_tool_errors": 0,
+    "duplicate_ids_refused": 0,
+    "execution_errors": 1,
+    "fallback_parses": 0,
+    "invalid_arg_errors": 0,
+    "malformed_calls": 0,
+    "malformed_exhausted": false,
+    "panicked": 0,
+    "prefill_disproved": 0,
+    "reasoning_reclassified": 0,
+    "tool_surface_narrowed": false,
+    "unknown_kinds": 0,
+    "unknown_tool_errors": 0
+   },
+   "tool_calls": 1,
+   "tool_errors": 1,
+   "wall_s": 25.4
+  },
+  {
+   "cost_usd": 0,
+   "devmap_invocations": 0,
+   "devmap_mode": "on",
+   "errors": [
+    "verification could not be determined: no task is checked out; call devcouncil_checkout_task first \u2014 this is not a negative result, the check did not run"
+   ],
+   "finished": true,
+   "harness": "manvi",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 1,
+     "pre_step_count": 2,
+     "tools_dispatching_count": 1,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 2,
+     "context_overflowed": false,
+     "decoding": {},
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": false,
+     "no_progress_steps": 0,
+     "panicked": 0,
+     "qualified": 0,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 0
+    },
+    "policy_rules": {},
+    "policy_rungs": {},
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    },
+    "tool_calls": {
+     "arguments_repaired": 0,
+     "disabled_tool_errors": 0,
+     "duplicate_ids_refused": 0,
+     "execution_errors": 1,
+     "fallback_parses": 0,
+     "invalid_arg_errors": 0,
+     "malformed_calls": 0,
+     "malformed_exhausted": false,
+     "panicked": 0,
+     "prefill_disproved": 0,
+     "reasoning_reclassified": 0,
+     "tool_surface_narrowed": false,
+     "unknown_kinds": 0,
+     "unknown_tool_errors": 0
+    }
+   },
+   "output_tokens": 73,
+   "passed": false,
+   "prompt_tokens": 5497,
+   "rep": 2,
+   "seed": 1002,
+   "starved_serving": false,
+   "steps": 2,
+   "stop_reason": "end_turn",
+   "task": "goreleaser-mcp-meta-nil",
+   "tool_call_telemetry": {
+    "arguments_repaired": 0,
+    "disabled_tool_errors": 0,
+    "duplicate_ids_refused": 0,
+    "execution_errors": 1,
+    "fallback_parses": 0,
+    "invalid_arg_errors": 0,
+    "malformed_calls": 0,
+    "malformed_exhausted": false,
+    "panicked": 0,
+    "prefill_disproved": 0,
+    "reasoning_reclassified": 0,
+    "tool_surface_narrowed": false,
+    "unknown_kinds": 0,
+    "unknown_tool_errors": 0
+   },
+   "tool_calls": 1,
+   "tool_errors": 1,
+   "wall_s": 23
+  },
+  {
+   "cost_usd": 0,
+   "devmap_invocations": 0,
+   "devmap_mode": "on",
+   "errors": [
+    "no searcher is configured, so no search ran \u2014 this is not a negative result. Build the analysis plane with `cargo build --release --manifest-path crates/Cargo.toml`, or set MANVI_GREP_BINARY to a dc"
+   ],
+   "finished": true,
+   "harness": "manvi",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 1,
+     "pre_step_count": 2,
+     "tools_dispatching_count": 1,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 2,
+     "context_overflowed": false,
+     "decoding": {},
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": false,
+     "no_progress_steps": 0,
+     "panicked": 0,
+     "qualified": 0,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 0
+    },
+    "policy_rules": {},
+    "policy_rungs": {},
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    },
+    "tool_calls": {
+     "arguments_repaired": 0,
+     "disabled_tool_errors": 0,
+     "duplicate_ids_refused": 0,
+     "execution_errors": 1,
+     "fallback_parses": 0,
+     "invalid_arg_errors": 0,
+     "malformed_calls": 0,
+     "malformed_exhausted": false,
+     "panicked": 0,
+     "prefill_disproved": 0,
+     "reasoning_reclassified": 0,
+     "tool_surface_narrowed": false,
+     "unknown_kinds": 0,
+     "unknown_tool_errors": 0
+    }
+   },
+   "output_tokens": 210,
+   "passed": false,
+   "prompt_tokens": 5538,
+   "rep": 2,
+   "seed": 1002,
+   "starved_serving": false,
+   "steps": 2,
+   "stop_reason": "end_turn",
+   "task": "goreleaser-winget-nonascii",
+   "tool_call_telemetry": {
+    "arguments_repaired": 0,
+    "disabled_tool_errors": 0,
+    "duplicate_ids_refused": 0,
+    "execution_errors": 1,
+    "fallback_parses": 0,
+    "invalid_arg_errors": 0,
+    "malformed_calls": 0,
+    "malformed_exhausted": false,
+    "panicked": 0,
+    "prefill_disproved": 0,
+    "reasoning_reclassified": 0,
+    "tool_surface_narrowed": false,
+    "unknown_kinds": 0,
+    "unknown_tool_errors": 0
+   },
+   "tool_calls": 1,
+   "tool_errors": 1,
+   "wall_s": 28.4
+  },
+  {
+   "cost_usd": 0,
+   "devmap_invocations": 0,
+   "devmap_mode": "on",
+   "errors": [
+    "verification could not be determined: no task is checked out; call devcouncil_checkout_task first \u2014 this is not a negative result, the check did not run"
+   ],
+   "finished": true,
+   "harness": "manvi",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 1,
+     "pre_step_count": 2,
+     "tools_dispatching_count": 1,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 2,
+     "context_overflowed": false,
+     "decoding": {},
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": false,
+     "no_progress_steps": 0,
+     "panicked": 0,
+     "qualified": 0,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 0
+    },
+    "policy_rules": {},
+    "policy_rungs": {},
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    },
+    "tool_calls": {
+     "arguments_repaired": 0,
+     "disabled_tool_errors": 0,
+     "duplicate_ids_refused": 0,
+     "execution_errors": 1,
+     "fallback_parses": 0,
+     "invalid_arg_errors": 0,
+     "malformed_calls": 0,
+     "malformed_exhausted": false,
+     "panicked": 0,
+     "prefill_disproved": 0,
+     "reasoning_reclassified": 0,
+     "tool_surface_narrowed": false,
+     "unknown_kinds": 0,
+     "unknown_tool_errors": 0
+    }
+   },
+   "output_tokens": 89,
+   "passed": false,
+   "prompt_tokens": 5505,
+   "rep": 2,
+   "seed": 1002,
+   "starved_serving": false,
+   "steps": 2,
+   "stop_reason": "end_turn",
+   "task": "hono-cors-vary-origin",
+   "tool_call_telemetry": {
+    "arguments_repaired": 0,
+    "disabled_tool_errors": 0,
+    "duplicate_ids_refused": 0,
+    "execution_errors": 1,
+    "fallback_parses": 0,
+    "invalid_arg_errors": 0,
+    "malformed_calls": 0,
+    "malformed_exhausted": false,
+    "panicked": 0,
+    "prefill_disproved": 0,
+    "reasoning_reclassified": 0,
+    "tool_surface_narrowed": false,
+    "unknown_kinds": 0,
+    "unknown_tool_errors": 0
+   },
+   "tool_calls": 1,
+   "tool_errors": 1,
+   "wall_s": 23.9
+  },
+  {
+   "cost_usd": 0,
+   "devmap_invocations": 0,
+   "devmap_mode": "on",
+   "errors": [
+    "verification could not be determined: no task is checked out; call devcouncil_checkout_task first \u2014 this is not a negative result, the check did not run"
+   ],
+   "finished": true,
+   "harness": "manvi",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 1,
+     "pre_step_count": 2,
+     "tools_dispatching_count": 1,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 2,
+     "context_overflowed": false,
+     "decoding": {},
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": false,
+     "no_progress_steps": 0,
+     "panicked": 0,
+     "qualified": 0,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 0
+    },
+    "policy_rules": {},
+    "policy_rungs": {},
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    },
+    "tool_calls": {
+     "arguments_repaired": 0,
+     "disabled_tool_errors": 0,
+     "duplicate_ids_refused": 0,
+     "execution_errors": 1,
+     "fallback_parses": 0,
+     "invalid_arg_errors": 0,
+     "malformed_calls": 0,
+     "malformed_exhausted": false,
+     "panicked": 0,
+     "prefill_disproved": 0,
+     "reasoning_reclassified": 0,
+     "tool_surface_narrowed": false,
+     "unknown_kinds": 0,
+     "unknown_tool_errors": 0
+    }
+   },
+   "output_tokens": 48,
+   "passed": false,
+   "prompt_tokens": 5479,
+   "rep": 2,
+   "seed": 1002,
+   "starved_serving": false,
+   "steps": 2,
+   "stop_reason": "end_turn",
+   "task": "hono-etag-quoted-commas",
+   "tool_call_telemetry": {
+    "arguments_repaired": 0,
+    "disabled_tool_errors": 0,
+    "duplicate_ids_refused": 0,
+    "execution_errors": 1,
+    "fallback_parses": 0,
+    "invalid_arg_errors": 0,
+    "malformed_calls": 0,
+    "malformed_exhausted": false,
+    "panicked": 0,
+    "prefill_disproved": 0,
+    "reasoning_reclassified": 0,
+    "tool_surface_narrowed": false,
+    "unknown_kinds": 0,
+    "unknown_tool_errors": 0
+   },
+   "tool_calls": 1,
+   "tool_errors": 1,
+   "wall_s": 22.5
+  },
+  {
+   "cost_usd": 0,
+   "devmap_invocations": 0,
+   "devmap_mode": "on",
+   "errors": [
+    "verification could not be determined: no task is checked out; call devcouncil_checkout_task first \u2014 this is not a negative result, the check did not run"
+   ],
+   "finished": true,
+   "harness": "manvi",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 1,
+     "pre_step_count": 2,
+     "tools_dispatching_count": 1,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 2,
+     "context_overflowed": false,
+     "decoding": {},
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": false,
+     "no_progress_steps": 0,
+     "panicked": 0,
+     "qualified": 0,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 0
+    },
+    "policy_rules": {},
+    "policy_rungs": {},
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    },
+    "tool_calls": {
+     "arguments_repaired": 0,
+     "disabled_tool_errors": 0,
+     "duplicate_ids_refused": 0,
+     "execution_errors": 1,
+     "fallback_parses": 0,
+     "invalid_arg_errors": 0,
+     "malformed_calls": 0,
+     "malformed_exhausted": false,
+     "panicked": 0,
+     "prefill_disproved": 0,
+     "reasoning_reclassified": 0,
+     "tool_surface_narrowed": false,
+     "unknown_kinds": 0,
+     "unknown_tool_errors": 0
+    }
+   },
+   "output_tokens": 111,
+   "passed": false,
+   "prompt_tokens": 5477,
+   "rep": 2,
+   "seed": 1002,
+   "starved_serving": false,
+   "steps": 2,
+   "stop_reason": "end_turn",
+   "task": "hono-etag-retained-case",
+   "tool_call_telemetry": {
+    "arguments_repaired": 0,
+    "disabled_tool_errors": 0,
+    "duplicate_ids_refused": 0,
+    "execution_errors": 1,
+    "fallback_parses": 0,
+    "invalid_arg_errors": 0,
+    "malformed_calls": 0,
+    "malformed_exhausted": false,
+    "panicked": 0,
+    "prefill_disproved": 0,
+    "reasoning_reclassified": 0,
+    "tool_surface_narrowed": false,
+    "unknown_kinds": 0,
+    "unknown_tool_errors": 0
+   },
+   "tool_calls": 1,
+   "tool_errors": 1,
+   "wall_s": 25.9
+  },
+  {
+   "cost_usd": 0,
+   "devmap_invocations": 0,
+   "devmap_mode": "on",
+   "errors": [
+    "no searcher is configured, so no search ran \u2014 this is not a negative result. Build the analysis plane with `cargo build --release --manifest-path crates/Cargo.toml`, or set MANVI_GREP_BINARY to a dc"
+   ],
+   "finished": true,
+   "harness": "manvi",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 1,
+     "pre_step_count": 2,
+     "tools_dispatching_count": 1,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 2,
+     "context_overflowed": false,
+     "decoding": {},
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": false,
+     "no_progress_steps": 0,
+     "panicked": 0,
+     "qualified": 0,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 0
+    },
+    "policy_rules": {},
+    "policy_rungs": {},
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    },
+    "tool_calls": {
+     "arguments_repaired": 0,
+     "disabled_tool_errors": 0,
+     "duplicate_ids_refused": 0,
+     "execution_errors": 1,
+     "fallback_parses": 0,
+     "invalid_arg_errors": 0,
+     "malformed_calls": 0,
+     "malformed_exhausted": false,
+     "panicked": 0,
+     "prefill_disproved": 0,
+     "reasoning_reclassified": 0,
+     "tool_surface_narrowed": false,
+     "unknown_kinds": 0,
+     "unknown_tool_errors": 0
+    }
+   },
+   "output_tokens": 176,
+   "passed": false,
+   "prompt_tokens": 5517,
+   "rep": 2,
+   "seed": 1002,
+   "starved_serving": false,
+   "steps": 2,
+   "stop_reason": "end_turn",
+   "task": "pdm-empty-marker-pyspec",
+   "tool_call_telemetry": {
+    "arguments_repaired": 0,
+    "disabled_tool_errors": 0,
+    "duplicate_ids_refused": 0,
+    "execution_errors": 1,
+    "fallback_parses": 0,
+    "invalid_arg_errors": 0,
+    "malformed_calls": 0,
+    "malformed_exhausted": false,
+    "panicked": 0,
+    "prefill_disproved": 0,
+    "reasoning_reclassified": 0,
+    "tool_surface_narrowed": false,
+    "unknown_kinds": 0,
+    "unknown_tool_errors": 0
+   },
+   "tool_calls": 1,
+   "tool_errors": 1,
+   "wall_s": 28.6
+  },
+  {
+   "cost_usd": 0,
+   "devmap_invocations": 0,
+   "devmap_mode": "on",
+   "errors": [
+    "path \"<sandbox>\" is outside the repository"
+   ],
+   "finished": true,
+   "harness": "manvi",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 1,
+     "pre_step_count": 2,
+     "tools_dispatching_count": 1,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 2,
+     "context_overflowed": false,
+     "decoding": {},
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": false,
+     "no_progress_steps": 0,
+     "panicked": 0,
+     "qualified": 0,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 0
+    },
+    "policy_rules": {},
+    "policy_rungs": {},
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    },
+    "tool_calls": {
+     "arguments_repaired": 0,
+     "disabled_tool_errors": 0,
+     "duplicate_ids_refused": 0,
+     "execution_errors": 1,
+     "fallback_parses": 0,
+     "invalid_arg_errors": 0,
+     "malformed_calls": 0,
+     "malformed_exhausted": false,
+     "panicked": 0,
+     "prefill_disproved": 0,
+     "reasoning_reclassified": 0,
+     "tool_surface_narrowed": false,
+     "unknown_kinds": 0,
+     "unknown_tool_errors": 0
+    }
+   },
+   "output_tokens": 104,
+   "passed": false,
+   "prompt_tokens": 5537,
+   "rep": 2,
+   "seed": 1002,
+   "starved_serving": false,
+   "steps": 2,
+   "stop_reason": "end_turn",
+   "task": "pdm-ssl-context-cert",
+   "tool_call_telemetry": {
+    "arguments_repaired": 0,
+    "disabled_tool_errors": 0,
+    "duplicate_ids_refused": 0,
+    "execution_errors": 1,
+    "fallback_parses": 0,
+    "invalid_arg_errors": 0,
+    "malformed_calls": 0,
+    "malformed_exhausted": false,
+    "panicked": 0,
+    "prefill_disproved": 0,
+    "reasoning_reclassified": 0,
+    "tool_surface_narrowed": false,
+    "unknown_kinds": 0,
+    "unknown_tool_errors": 0
+   },
+   "tool_calls": 1,
+   "tool_errors": 1,
+   "wall_s": 24.4
+  },
+  {
+   "cost_usd": 0,
+   "devmap_invocations": 0,
+   "devmap_mode": "on",
+   "errors": [
+    "lease could not be determined: store: starting dcstore: exec: \"dcstore\": executable file not found in $PATH \u2014 this is not a negative result, the check did not run"
+   ],
+   "finished": true,
+   "harness": "manvi",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 1,
+     "pre_step_count": 2,
+     "tools_dispatching_count": 1,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 2,
+     "context_overflowed": false,
+     "decoding": {},
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": false,
+     "no_progress_steps": 0,
+     "panicked": 0,
+     "qualified": 0,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 0
+    },
+    "policy_rules": {},
+    "policy_rungs": {},
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    },
+    "tool_calls": {
+     "arguments_repaired": 0,
+     "disabled_tool_errors": 0,
+     "duplicate_ids_refused": 0,
+     "execution_errors": 1,
+     "fallback_parses": 0,
+     "invalid_arg_errors": 0,
+     "malformed_calls": 0,
+     "malformed_exhausted": false,
+     "panicked": 0,
+     "prefill_disproved": 0,
+     "reasoning_reclassified": 0,
+     "tool_surface_narrowed": false,
+     "unknown_kinds": 0,
+     "unknown_tool_errors": 0
+    }
+   },
+   "output_tokens": 120,
+   "passed": false,
+   "prompt_tokens": 5504,
+   "rep": 2,
+   "seed": 1002,
+   "starved_serving": false,
+   "steps": 2,
+   "stop_reason": "end_turn",
+   "task": "pdm-uvx-update-check",
+   "tool_call_telemetry": {
+    "arguments_repaired": 0,
+    "disabled_tool_errors": 0,
+    "duplicate_ids_refused": 0,
+    "execution_errors": 1,
+    "fallback_parses": 0,
+    "invalid_arg_errors": 0,
+    "malformed_calls": 0,
+    "malformed_exhausted": false,
+    "panicked": 0,
+    "prefill_disproved": 0,
+    "reasoning_reclassified": 0,
+    "tool_surface_narrowed": false,
+    "unknown_kinds": 0,
+    "unknown_tool_errors": 0
+   },
+   "tool_calls": 1,
+   "tool_errors": 1,
+   "wall_s": 32.2
+  },
+  {
+   "cost_usd": 0,
+   "devmap_invocations": 0,
+   "devmap_mode": "on",
+   "errors": [
+    "reading <sandbox>/0.git/HEAD: file 0.git/HEAD does not exist: file does not exist"
+   ],
+   "finished": true,
+   "harness": "manvi",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 1,
+     "pre_step_count": 2,
+     "tools_dispatching_count": 1,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 2,
+     "context_overflowed": false,
+     "decoding": {},
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": false,
+     "no_progress_steps": 0,
+     "panicked": 0,
+     "qualified": 0,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 0
+    },
+    "policy_rules": {},
+    "policy_rungs": {},
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    },
+    "tool_calls": {
+     "arguments_repaired": 0,
+     "disabled_tool_errors": 0,
+     "duplicate_ids_refused": 0,
+     "execution_errors": 1,
+     "fallback_parses": 0,
+     "invalid_arg_errors": 0,
+     "malformed_calls": 0,
+     "malformed_exhausted": false,
+     "panicked": 0,
+     "prefill_disproved": 0,
+     "reasoning_reclassified": 0,
+     "tool_surface_narrowed": false,
+     "unknown_kinds": 0,
+     "unknown_tool_errors": 0
+    }
+   },
+   "output_tokens": 164,
+   "passed": false,
+   "prompt_tokens": 5573,
+   "rep": 3,
+   "seed": 1003,
+   "starved_serving": false,
+   "steps": 2,
+   "stop_reason": "end_turn",
+   "task": "goreleaser-git-no-remotes",
+   "tool_call_telemetry": {
+    "arguments_repaired": 0,
+    "disabled_tool_errors": 0,
+    "duplicate_ids_refused": 0,
+    "execution_errors": 1,
+    "fallback_parses": 0,
+    "invalid_arg_errors": 0,
+    "malformed_calls": 0,
+    "malformed_exhausted": false,
+    "panicked": 0,
+    "prefill_disproved": 0,
+    "reasoning_reclassified": 0,
+    "tool_surface_narrowed": false,
+    "unknown_kinds": 0,
+    "unknown_tool_errors": 0
+   },
+   "tool_calls": 1,
+   "tool_errors": 1,
+   "wall_s": 96.6
+  },
+  {
+   "cost_usd": 0,
+   "devmap_invocations": 0,
+   "devmap_mode": "on",
+   "errors": [
+    "path \"<sandbox>\" is outside the repository",
+    "path \"<sandbox>\" is outside the repository"
+   ],
+   "exit_code": 2,
+   "finished": false,
+   "harness": "manvi",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 2,
+     "pre_step_count": 2,
+     "tools_dispatching_count": 2,
+     "turn_stopping_count": 0
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 4,
+     "context_overflowed": false,
+     "decoding": {},
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": false,
+     "no_progress_steps": 1,
+     "panicked": 0,
+     "qualified": 0,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": true,
+     "truncated_by_tokens": false,
+     "wrote_count": 0
+    },
+    "policy_rules": {},
+    "policy_rungs": {},
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    },
+    "tool_calls": {
+     "arguments_repaired": 0,
+     "disabled_tool_errors": 0,
+     "duplicate_ids_refused": 0,
+     "execution_errors": 2,
+     "fallback_parses": 0,
+     "invalid_arg_errors": 0,
+     "malformed_calls": 0,
+     "malformed_exhausted": false,
+     "panicked": 0,
+     "prefill_disproved": 0,
+     "reasoning_reclassified": 0,
+     "tool_surface_narrowed": false,
+     "unknown_kinds": 0,
+     "unknown_tool_errors": 0
+    }
+   },
+   "output_tokens": 173,
+   "passed": false,
+   "prompt_tokens": 5555,
+   "rep": 3,
+   "seed": 1003,
+   "starved_serving": false,
+   "steps": 2,
+   "stop_reason": "max_steps",
+   "task": "goreleaser-mcp-meta-nil",
+   "tool_call_telemetry": {
+    "arguments_repaired": 0,
+    "disabled_tool_errors": 0,
+    "duplicate_ids_refused": 0,
+    "execution_errors": 2,
+    "fallback_parses": 0,
+    "invalid_arg_errors": 0,
+    "malformed_calls": 0,
+    "malformed_exhausted": false,
+    "panicked": 0,
+    "prefill_disproved": 0,
+    "reasoning_reclassified": 0,
+    "tool_surface_narrowed": false,
+    "unknown_kinds": 0,
+    "unknown_tool_errors": 0
+   },
+   "tool_calls": 2,
+   "tool_errors": 2,
+   "wall_s": 65.2
+  },
+  {
+   "cost_usd": 0,
+   "devmap_invocations": 0,
+   "devmap_mode": "on",
+   "errors": [
+    "file MyApp does not exist: file does not exist"
+   ],
+   "finished": true,
+   "harness": "manvi",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 1,
+     "pre_step_count": 2,
+     "tools_dispatching_count": 1,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 2,
+     "context_overflowed": false,
+     "decoding": {},
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": false,
+     "no_progress_steps": 0,
+     "panicked": 0,
+     "qualified": 0,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 0
+    },
+    "policy_rules": {},
+    "policy_rungs": {},
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    },
+    "tool_calls": {
+     "arguments_repaired": 0,
+     "disabled_tool_errors": 0,
+     "duplicate_ids_refused": 0,
+     "execution_errors": 1,
+     "fallback_parses": 0,
+     "invalid_arg_errors": 0,
+     "malformed_calls": 0,
+     "malformed_exhausted": false,
+     "panicked": 0,
+     "prefill_disproved": 0,
+     "reasoning_reclassified": 0,
+     "tool_surface_narrowed": false,
+     "unknown_kinds": 0,
+     "unknown_tool_errors": 0
+    }
+   },
+   "output_tokens": 152,
+   "passed": false,
+   "prompt_tokens": 5571,
+   "rep": 3,
+   "seed": 1003,
+   "starved_serving": false,
+   "steps": 2,
+   "stop_reason": "end_turn",
+   "task": "goreleaser-winget-nonascii",
+   "tool_call_telemetry": {
+    "arguments_repaired": 0,
+    "disabled_tool_errors": 0,
+    "duplicate_ids_refused": 0,
+    "execution_errors": 1,
+    "fallback_parses": 0,
+    "invalid_arg_errors": 0,
+    "malformed_calls": 0,
+    "malformed_exhausted": false,
+    "panicked": 0,
+    "prefill_disproved": 0,
+    "reasoning_reclassified": 0,
+    "tool_surface_narrowed": false,
+    "unknown_kinds": 0,
+    "unknown_tool_errors": 0
+   },
+   "tool_calls": 1,
+   "tool_errors": 1,
+   "wall_s": 76.2
+  },
+  {
+   "cost_usd": 0,
+   "devmap_invocations": 0,
+   "devmap_mode": "on",
+   "errors": [
+    "path \"<sandbox>\" is outside the repository"
+   ],
+   "finished": true,
+   "harness": "manvi",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 1,
+     "pre_step_count": 2,
+     "tools_dispatching_count": 1,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 2,
+     "context_overflowed": false,
+     "decoding": {},
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": false,
+     "no_progress_steps": 0,
+     "panicked": 0,
+     "qualified": 0,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 0
+    },
+    "policy_rules": {},
+    "policy_rungs": {},
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    },
+    "tool_calls": {
+     "arguments_repaired": 0,
+     "disabled_tool_errors": 0,
+     "duplicate_ids_refused": 0,
+     "execution_errors": 1,
+     "fallback_parses": 0,
+     "invalid_arg_errors": 0,
+     "malformed_calls": 0,
+     "malformed_exhausted": false,
+     "panicked": 0,
+     "prefill_disproved": 0,
+     "reasoning_reclassified": 0,
+     "tool_surface_narrowed": false,
+     "unknown_kinds": 0,
+     "unknown_tool_errors": 0
+    }
+   },
+   "output_tokens": 94,
+   "passed": false,
+   "prompt_tokens": 5568,
+   "rep": 3,
+   "seed": 1003,
+   "starved_serving": false,
+   "steps": 2,
+   "stop_reason": "end_turn",
+   "task": "hono-cors-vary-origin",
+   "tool_call_telemetry": {
+    "arguments_repaired": 0,
+    "disabled_tool_errors": 0,
+    "duplicate_ids_refused": 0,
+    "execution_errors": 1,
+    "fallback_parses": 0,
+    "invalid_arg_errors": 0,
+    "malformed_calls": 0,
+    "malformed_exhausted": false,
+    "panicked": 0,
+    "prefill_disproved": 0,
+    "reasoning_reclassified": 0,
+    "tool_surface_narrowed": false,
+    "unknown_kinds": 0,
+    "unknown_tool_errors": 0
+   },
+   "tool_calls": 1,
+   "tool_errors": 1,
+   "wall_s": 24.8
+  },
+  {
+   "cost_usd": 0,
+   "devmap_invocations": 0,
+   "devmap_mode": "on",
+   "errors": [
+    "verification could not be determined: no task is checked out; call devcouncil_checkout_task first \u2014 this is not a negative result, the check did not run"
+   ],
+   "finished": true,
+   "harness": "manvi",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 1,
+     "pre_step_count": 2,
+     "tools_dispatching_count": 1,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 2,
+     "context_overflowed": false,
+     "decoding": {},
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": false,
+     "no_progress_steps": 0,
+     "panicked": 0,
+     "qualified": 0,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 0
+    },
+    "policy_rules": {},
+    "policy_rungs": {},
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    },
+    "tool_calls": {
+     "arguments_repaired": 0,
+     "disabled_tool_errors": 0,
+     "duplicate_ids_refused": 0,
+     "execution_errors": 1,
+     "fallback_parses": 0,
+     "invalid_arg_errors": 0,
+     "malformed_calls": 0,
+     "malformed_exhausted": false,
+     "panicked": 0,
+     "prefill_disproved": 0,
+     "reasoning_reclassified": 0,
+     "tool_surface_narrowed": false,
+     "unknown_kinds": 0,
+     "unknown_tool_errors": 0
+    }
+   },
+   "output_tokens": 84,
+   "passed": false,
+   "prompt_tokens": 5479,
+   "rep": 3,
+   "seed": 1003,
+   "starved_serving": false,
+   "steps": 2,
+   "stop_reason": "end_turn",
+   "task": "hono-etag-quoted-commas",
+   "tool_call_telemetry": {
+    "arguments_repaired": 0,
+    "disabled_tool_errors": 0,
+    "duplicate_ids_refused": 0,
+    "execution_errors": 1,
+    "fallback_parses": 0,
+    "invalid_arg_errors": 0,
+    "malformed_calls": 0,
+    "malformed_exhausted": false,
+    "panicked": 0,
+    "prefill_disproved": 0,
+    "reasoning_reclassified": 0,
+    "tool_surface_narrowed": false,
+    "unknown_kinds": 0,
+    "unknown_tool_errors": 0
+   },
+   "tool_calls": 1,
+   "tool_errors": 1,
+   "wall_s": 23.9
+  },
+  {
+   "cost_usd": 0,
+   "devmap_invocations": 0,
+   "devmap_mode": "on",
+   "errors": [
+    "verification could not be determined: no task is checked out; call devcouncil_checkout_task first \u2014 this is not a negative result, the check did not run"
+   ],
+   "finished": true,
+   "harness": "manvi",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 1,
+     "pre_step_count": 2,
+     "tools_dispatching_count": 1,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 2,
+     "context_overflowed": false,
+     "decoding": {},
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": false,
+     "no_progress_steps": 0,
+     "panicked": 0,
+     "qualified": 0,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 0
+    },
+    "policy_rules": {},
+    "policy_rungs": {},
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    },
+    "tool_calls": {
+     "arguments_repaired": 0,
+     "disabled_tool_errors": 0,
+     "duplicate_ids_refused": 0,
+     "execution_errors": 1,
+     "fallback_parses": 0,
+     "invalid_arg_errors": 0,
+     "malformed_calls": 0,
+     "malformed_exhausted": false,
+     "panicked": 0,
+     "prefill_disproved": 0,
+     "reasoning_reclassified": 0,
+     "tool_surface_narrowed": false,
+     "unknown_kinds": 0,
+     "unknown_tool_errors": 0
+    }
+   },
+   "output_tokens": 59,
+   "passed": false,
+   "prompt_tokens": 5475,
+   "rep": 3,
+   "seed": 1003,
+   "starved_serving": false,
+   "steps": 2,
+   "stop_reason": "end_turn",
+   "task": "hono-etag-retained-case",
+   "tool_call_telemetry": {
+    "arguments_repaired": 0,
+    "disabled_tool_errors": 0,
+    "duplicate_ids_refused": 0,
+    "execution_errors": 1,
+    "fallback_parses": 0,
+    "invalid_arg_errors": 0,
+    "malformed_calls": 0,
+    "malformed_exhausted": false,
+    "panicked": 0,
+    "prefill_disproved": 0,
+    "reasoning_reclassified": 0,
+    "tool_surface_narrowed": false,
+    "unknown_kinds": 0,
+    "unknown_tool_errors": 0
+   },
+   "tool_calls": 1,
+   "tool_errors": 1,
+   "wall_s": 22.1
+  },
+  {
+   "cost_usd": 0,
+   "devmap_invocations": 0,
+   "devmap_mode": "on",
+   "errors": [
+    "lease could not be determined: store: starting dcstore: exec: \"dcstore\": executable file not found in $PATH \u2014 this is not a negative result, the check did not run",
+    "lease could not be determined: store: starting dcstore: exec: \"dcstore\": executable file not found in $PATH \u2014 this is not a negative result, the check did not run"
+   ],
+   "exit_code": 2,
+   "finished": false,
+   "harness": "manvi",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 2,
+     "pre_step_count": 2,
+     "tools_dispatching_count": 2,
+     "turn_stopping_count": 0
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 4,
+     "context_overflowed": false,
+     "decoding": {},
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": false,
+     "no_progress_steps": 1,
+     "panicked": 0,
+     "qualified": 0,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": true,
+     "truncated_by_tokens": false,
+     "wrote_count": 0
+    },
+    "policy_rules": {},
+    "policy_rungs": {},
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    },
+    "tool_calls": {
+     "arguments_repaired": 0,
+     "disabled_tool_errors": 0,
+     "duplicate_ids_refused": 0,
+     "execution_errors": 2,
+     "fallback_parses": 0,
+     "invalid_arg_errors": 0,
+     "malformed_calls": 0,
+     "malformed_exhausted": false,
+     "panicked": 0,
+     "prefill_disproved": 0,
+     "reasoning_reclassified": 0,
+     "tool_surface_narrowed": false,
+     "unknown_kinds": 0,
+     "unknown_tool_errors": 0
+    }
+   },
+   "output_tokens": 213,
+   "passed": false,
+   "prompt_tokens": 5455,
+   "rep": 3,
+   "seed": 1003,
+   "starved_serving": false,
+   "steps": 2,
+   "stop_reason": "max_steps",
+   "task": "pdm-empty-marker-pyspec",
+   "tool_call_telemetry": {
+    "arguments_repaired": 0,
+    "disabled_tool_errors": 0,
+    "duplicate_ids_refused": 0,
+    "execution_errors": 2,
+    "fallback_parses": 0,
+    "invalid_arg_errors": 0,
+    "malformed_calls": 0,
+    "malformed_exhausted": false,
+    "panicked": 0,
+    "prefill_disproved": 0,
+    "reasoning_reclassified": 0,
+    "tool_surface_narrowed": false,
+    "unknown_kinds": 0,
+    "unknown_tool_errors": 0
+   },
+   "tool_calls": 2,
+   "tool_errors": 2,
+   "wall_s": 27.9
+  },
+  {
+   "cost_usd": 0,
+   "devmap_invocations": 0,
+   "devmap_mode": "on",
+   "errors": [
+    "verification could not be determined: no task is checked out; call devcouncil_checkout_task first \u2014 this is not a negative result, the check did not run"
+   ],
+   "finished": true,
+   "harness": "manvi",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 1,
+     "pre_step_count": 2,
+     "tools_dispatching_count": 1,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 2,
+     "context_overflowed": false,
+     "decoding": {},
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": false,
+     "no_progress_steps": 0,
+     "panicked": 0,
+     "qualified": 0,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 0
+    },
+    "policy_rules": {},
+    "policy_rungs": {},
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    },
+    "tool_calls": {
+     "arguments_repaired": 0,
+     "disabled_tool_errors": 0,
+     "duplicate_ids_refused": 0,
+     "execution_errors": 1,
+     "fallback_parses": 0,
+     "invalid_arg_errors": 0,
+     "malformed_calls": 0,
+     "malformed_exhausted": false,
+     "panicked": 0,
+     "prefill_disproved": 0,
+     "reasoning_reclassified": 0,
+     "tool_surface_narrowed": false,
+     "unknown_kinds": 0,
+     "unknown_tool_errors": 0
+    }
+   },
+   "output_tokens": 60,
+   "passed": false,
+   "prompt_tokens": 5469,
+   "rep": 3,
+   "seed": 1003,
+   "starved_serving": false,
+   "steps": 2,
+   "stop_reason": "end_turn",
+   "task": "pdm-ssl-context-cert",
+   "tool_call_telemetry": {
+    "arguments_repaired": 0,
+    "disabled_tool_errors": 0,
+    "duplicate_ids_refused": 0,
+    "execution_errors": 1,
+    "fallback_parses": 0,
+    "invalid_arg_errors": 0,
+    "malformed_calls": 0,
+    "malformed_exhausted": false,
+    "panicked": 0,
+    "prefill_disproved": 0,
+    "reasoning_reclassified": 0,
+    "tool_surface_narrowed": false,
+    "unknown_kinds": 0,
+    "unknown_tool_errors": 0
+   },
+   "tool_calls": 1,
+   "tool_errors": 1,
+   "wall_s": 22.5
+  },
+  {
+   "cost_usd": 0,
+   "devmap_invocations": 0,
+   "devmap_mode": "on",
+   "finished": true,
+   "harness": "manvi",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 0,
+     "pre_step_count": 2,
+     "tools_dispatching_count": 0,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 4,
+     "context_overflowed": false,
+     "decoding": {},
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 1,
+     "malformed_exhausted": false,
+     "mutated": false,
+     "no_progress_steps": 1,
+     "panicked": 0,
+     "qualified": 0,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": true,
+     "wrote_count": 0
+    },
+    "policy_rules": {},
+    "policy_rungs": {},
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    },
+    "tool_calls": {
+     "arguments_repaired": 0,
+     "disabled_tool_errors": 0,
+     "duplicate_ids_refused": 0,
+     "execution_errors": 0,
+     "fallback_parses": 0,
+     "invalid_arg_errors": 0,
+     "malformed_calls": 1,
+     "malformed_exhausted": false,
+     "malformed_reasons": {
+      "the arguments were cut off by the output limit after 308 bytes and are not a complete JSON object": 1
+     },
+     "panicked": 0,
+     "prefill_disproved": 0,
+     "reasoning_reclassified": 0,
+     "tool_surface_narrowed": false,
+     "unknown_kinds": 0,
+     "unknown_tool_errors": 0
+    }
+   },
+   "output_tokens": 269,
+   "passed": false,
+   "prompt_tokens": 5505,
+   "rep": 3,
+   "seed": 1003,
+   "starved_serving": false,
+   "steps": 2,
+   "stop_reason": "end_turn",
+   "task": "pdm-uvx-update-check",
+   "tool_call_telemetry": {
+    "arguments_repaired": 0,
+    "disabled_tool_errors": 0,
+    "duplicate_ids_refused": 0,
+    "execution_errors": 0,
+    "fallback_parses": 0,
+    "invalid_arg_errors": 0,
+    "malformed_calls": 1,
+    "malformed_exhausted": false,
+    "malformed_reasons": {
+     "the arguments were cut off by the output limit after 308 bytes and are not a complete JSON object": 1
+    },
+    "panicked": 0,
+    "prefill_disproved": 0,
+    "reasoning_reclassified": 0,
+    "tool_surface_narrowed": false,
+    "unknown_kinds": 0,
+    "unknown_tool_errors": 0
+   },
+   "tool_calls": 0,
+   "tool_errors": 0,
+   "wall_s": 32.1
+  },
+  {
+   "cost_usd": 0,
+   "devmap_invocations": 0,
+   "devmap_mode": "on",
+   "errors": [
+    "lease could not be determined: store: starting dcstore: exec: \"dcstore\": executable file not found in $PATH \u2014 this is not a negative result, the check did not run"
+   ],
+   "finished": true,
+   "harness": "manvi",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 1,
+     "pre_step_count": 2,
+     "tools_dispatching_count": 1,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 2,
+     "context_overflowed": false,
+     "decoding": {},
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": false,
+     "no_progress_steps": 0,
+     "panicked": 0,
+     "qualified": 0,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 0
+    },
+    "policy_rules": {},
+    "policy_rungs": {},
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    },
+    "tool_calls": {
+     "arguments_repaired": 0,
+     "disabled_tool_errors": 0,
+     "duplicate_ids_refused": 0,
+     "execution_errors": 1,
+     "fallback_parses": 0,
+     "invalid_arg_errors": 0,
+     "malformed_calls": 0,
+     "malformed_exhausted": false,
+     "panicked": 0,
+     "prefill_disproved": 0,
+     "reasoning_reclassified": 0,
+     "tool_surface_narrowed": false,
+     "unknown_kinds": 0,
+     "unknown_tool_errors": 0
+    }
+   },
+   "output_tokens": 91,
+   "passed": false,
+   "prompt_tokens": 5517,
+   "rep": 4,
+   "seed": 1004,
+   "starved_serving": false,
+   "steps": 2,
+   "stop_reason": "end_turn",
+   "task": "goreleaser-git-no-remotes",
+   "tool_call_telemetry": {
+    "arguments_repaired": 0,
+    "disabled_tool_errors": 0,
+    "duplicate_ids_refused": 0,
+    "execution_errors": 1,
+    "fallback_parses": 0,
+    "invalid_arg_errors": 0,
+    "malformed_calls": 0,
+    "malformed_exhausted": false,
+    "panicked": 0,
+    "prefill_disproved": 0,
+    "reasoning_reclassified": 0,
+    "tool_surface_narrowed": false,
+    "unknown_kinds": 0,
+    "unknown_tool_errors": 0
+   },
+   "tool_calls": 1,
+   "tool_errors": 1,
+   "wall_s": 25
+  },
+  {
+   "cost_usd": 0,
+   "devmap_invocations": 0,
+   "devmap_mode": "on",
+   "errors": [
+    "no searcher is configured, so no search ran \u2014 this is not a negative result. Build the analysis plane with `cargo build --release --manifest-path crates/Cargo.toml`, or set MANVI_GREP_BINARY to a dc"
+   ],
+   "finished": true,
+   "harness": "manvi",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 1,
+     "pre_step_count": 2,
+     "tools_dispatching_count": 1,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 2,
+     "context_overflowed": false,
+     "decoding": {},
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": false,
+     "no_progress_steps": 0,
+     "panicked": 0,
+     "qualified": 0,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 0
+    },
+    "policy_rules": {},
+    "policy_rungs": {},
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    },
+    "tool_calls": {
+     "arguments_repaired": 0,
+     "disabled_tool_errors": 0,
+     "duplicate_ids_refused": 0,
+     "execution_errors": 1,
+     "fallback_parses": 0,
+     "invalid_arg_errors": 0,
+     "malformed_calls": 0,
+     "malformed_exhausted": false,
+     "panicked": 0,
+     "prefill_disproved": 0,
+     "reasoning_reclassified": 0,
+     "tool_surface_narrowed": false,
+     "unknown_kinds": 0,
+     "unknown_tool_errors": 0
+    }
+   },
+   "output_tokens": 187,
+   "passed": false,
+   "prompt_tokens": 5587,
+   "rep": 4,
+   "seed": 1004,
+   "starved_serving": false,
+   "steps": 2,
+   "stop_reason": "end_turn",
+   "task": "goreleaser-mcp-meta-nil",
+   "tool_call_telemetry": {
+    "arguments_repaired": 0,
+    "disabled_tool_errors": 0,
+    "duplicate_ids_refused": 0,
+    "execution_errors": 1,
+    "fallback_parses": 0,
+    "invalid_arg_errors": 0,
+    "malformed_calls": 0,
+    "malformed_exhausted": false,
+    "panicked": 0,
+    "prefill_disproved": 0,
+    "reasoning_reclassified": 0,
+    "tool_surface_narrowed": false,
+    "unknown_kinds": 0,
+    "unknown_tool_errors": 0
+   },
+   "tool_calls": 1,
+   "tool_errors": 1,
+   "wall_s": 30.2
+  },
+  {
+   "cost_usd": 0,
+   "devmap_invocations": 0,
+   "devmap_mode": "on",
+   "errors": [
+    "no searcher is configured, so no search ran \u2014 this is not a negative result. Build the analysis plane with `cargo build --release --manifest-path crates/Cargo.toml`, or set MANVI_GREP_BINARY to a dc"
+   ],
+   "finished": true,
+   "harness": "manvi",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 1,
+     "pre_step_count": 2,
+     "tools_dispatching_count": 1,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 2,
+     "context_overflowed": false,
+     "decoding": {},
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": false,
+     "no_progress_steps": 0,
+     "panicked": 0,
+     "qualified": 0,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 0
+    },
+    "policy_rules": {},
+    "policy_rungs": {},
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    },
+    "tool_calls": {
+     "arguments_repaired": 0,
+     "disabled_tool_errors": 0,
+     "duplicate_ids_refused": 0,
+     "execution_errors": 1,
+     "fallback_parses": 0,
+     "invalid_arg_errors": 0,
+     "malformed_calls": 0,
+     "malformed_exhausted": false,
+     "panicked": 0,
+     "prefill_disproved": 0,
+     "reasoning_reclassified": 0,
+     "tool_surface_narrowed": false,
+     "unknown_kinds": 0,
+     "unknown_tool_errors": 0
+    }
+   },
+   "output_tokens": 104,
+   "passed": false,
+   "prompt_tokens": 5563,
+   "rep": 4,
+   "seed": 1004,
+   "starved_serving": false,
+   "steps": 2,
+   "stop_reason": "end_turn",
+   "task": "goreleaser-winget-nonascii",
+   "tool_call_telemetry": {
+    "arguments_repaired": 0,
+    "disabled_tool_errors": 0,
+    "duplicate_ids_refused": 0,
+    "execution_errors": 1,
+    "fallback_parses": 0,
+    "invalid_arg_errors": 0,
+    "malformed_calls": 0,
+    "malformed_exhausted": false,
+    "panicked": 0,
+    "prefill_disproved": 0,
+    "reasoning_reclassified": 0,
+    "tool_surface_narrowed": false,
+    "unknown_kinds": 0,
+    "unknown_tool_errors": 0
+   },
+   "tool_calls": 1,
+   "tool_errors": 1,
+   "wall_s": 25.9
+  },
+  {
+   "cost_usd": 0,
+   "devmap_invocations": 0,
+   "devmap_mode": "on",
+   "errors": [
+    "verification could not be determined: no task is checked out; call devcouncil_checkout_task first \u2014 this is not a negative result, the check did not run"
+   ],
+   "finished": true,
+   "harness": "manvi",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 1,
+     "pre_step_count": 2,
+     "tools_dispatching_count": 1,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 2,
+     "context_overflowed": false,
+     "decoding": {},
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": false,
+     "no_progress_steps": 0,
+     "panicked": 0,
+     "qualified": 0,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 0
+    },
+    "policy_rules": {},
+    "policy_rungs": {},
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    },
+    "tool_calls": {
+     "arguments_repaired": 0,
+     "disabled_tool_errors": 0,
+     "duplicate_ids_refused": 0,
+     "execution_errors": 1,
+     "fallback_parses": 0,
+     "invalid_arg_errors": 0,
+     "malformed_calls": 0,
+     "malformed_exhausted": false,
+     "panicked": 0,
+     "prefill_disproved": 0,
+     "reasoning_reclassified": 0,
+     "tool_surface_narrowed": false,
+     "unknown_kinds": 0,
+     "unknown_tool_errors": 0
+    }
+   },
+   "output_tokens": 50,
+   "passed": false,
+   "prompt_tokens": 5507,
+   "rep": 4,
+   "seed": 1004,
+   "starved_serving": false,
+   "steps": 2,
+   "stop_reason": "end_turn",
+   "task": "hono-cors-vary-origin",
+   "tool_call_telemetry": {
+    "arguments_repaired": 0,
+    "disabled_tool_errors": 0,
+    "duplicate_ids_refused": 0,
+    "execution_errors": 1,
+    "fallback_parses": 0,
+    "invalid_arg_errors": 0,
+    "malformed_calls": 0,
+    "malformed_exhausted": false,
+    "panicked": 0,
+    "prefill_disproved": 0,
+    "reasoning_reclassified": 0,
+    "tool_surface_narrowed": false,
+    "unknown_kinds": 0,
+    "unknown_tool_errors": 0
+   },
+   "tool_calls": 1,
+   "tool_errors": 1,
+   "wall_s": 22.6
+  },
+  {
+   "cost_usd": 0,
+   "devmap_invocations": 0,
+   "devmap_mode": "on",
+   "errors": [
+    "verification could not be determined: no task is checked out; call devcouncil_checkout_task first \u2014 this is not a negative result, the check did not run"
+   ],
+   "finished": true,
+   "harness": "manvi",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 1,
+     "pre_step_count": 2,
+     "tools_dispatching_count": 1,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 2,
+     "context_overflowed": false,
+     "decoding": {},
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": false,
+     "no_progress_steps": 0,
+     "panicked": 0,
+     "qualified": 0,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 0
+    },
+    "policy_rules": {},
+    "policy_rungs": {},
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    },
+    "tool_calls": {
+     "arguments_repaired": 0,
+     "disabled_tool_errors": 0,
+     "duplicate_ids_refused": 0,
+     "execution_errors": 1,
+     "fallback_parses": 0,
+     "invalid_arg_errors": 0,
+     "malformed_calls": 0,
+     "malformed_exhausted": false,
+     "panicked": 0,
+     "prefill_disproved": 0,
+     "reasoning_reclassified": 0,
+     "tool_surface_narrowed": false,
+     "unknown_kinds": 0,
+     "unknown_tool_errors": 0
+    }
+   },
+   "output_tokens": 45,
+   "passed": false,
+   "prompt_tokens": 5479,
+   "rep": 4,
+   "seed": 1004,
+   "starved_serving": false,
+   "steps": 2,
+   "stop_reason": "end_turn",
+   "task": "hono-etag-quoted-commas",
+   "tool_call_telemetry": {
+    "arguments_repaired": 0,
+    "disabled_tool_errors": 0,
+    "duplicate_ids_refused": 0,
+    "execution_errors": 1,
+    "fallback_parses": 0,
+    "invalid_arg_errors": 0,
+    "malformed_calls": 0,
+    "malformed_exhausted": false,
+    "panicked": 0,
+    "prefill_disproved": 0,
+    "reasoning_reclassified": 0,
+    "tool_surface_narrowed": false,
+    "unknown_kinds": 0,
+    "unknown_tool_errors": 0
+   },
+   "tool_calls": 1,
+   "tool_errors": 1,
+   "wall_s": 22.2
+  },
+  {
+   "cost_usd": 0,
+   "devmap_invocations": 0,
+   "devmap_mode": "on",
+   "errors": [
+    "verification could not be determined: no task is checked out; call devcouncil_checkout_task first \u2014 this is not a negative result, the check did not run"
+   ],
+   "finished": true,
+   "harness": "manvi",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 1,
+     "pre_step_count": 2,
+     "tools_dispatching_count": 1,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 2,
+     "context_overflowed": false,
+     "decoding": {},
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": false,
+     "no_progress_steps": 0,
+     "panicked": 0,
+     "qualified": 0,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 0
+    },
+    "policy_rules": {},
+    "policy_rungs": {},
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    },
+    "tool_calls": {
+     "arguments_repaired": 0,
+     "disabled_tool_errors": 0,
+     "duplicate_ids_refused": 0,
+     "execution_errors": 1,
+     "fallback_parses": 0,
+     "invalid_arg_errors": 0,
+     "malformed_calls": 0,
+     "malformed_exhausted": false,
+     "panicked": 0,
+     "prefill_disproved": 0,
+     "reasoning_reclassified": 0,
+     "tool_surface_narrowed": false,
+     "unknown_kinds": 0,
+     "unknown_tool_errors": 0
+    }
+   },
+   "output_tokens": 100,
+   "passed": false,
+   "prompt_tokens": 5477,
+   "rep": 4,
+   "seed": 1004,
+   "starved_serving": false,
+   "steps": 2,
+   "stop_reason": "end_turn",
+   "task": "hono-etag-retained-case",
+   "tool_call_telemetry": {
+    "arguments_repaired": 0,
+    "disabled_tool_errors": 0,
+    "duplicate_ids_refused": 0,
+    "execution_errors": 1,
+    "fallback_parses": 0,
+    "invalid_arg_errors": 0,
+    "malformed_calls": 0,
+    "malformed_exhausted": false,
+    "panicked": 0,
+    "prefill_disproved": 0,
+    "reasoning_reclassified": 0,
+    "tool_surface_narrowed": false,
+    "unknown_kinds": 0,
+    "unknown_tool_errors": 0
+   },
+   "tool_calls": 1,
+   "tool_errors": 1,
+   "wall_s": 25.2
+  },
+  {
+   "cost_usd": 0,
+   "devmap_invocations": 0,
+   "devmap_mode": "on",
+   "errors": [
+    "verification could not be determined: no task is checked out; call devcouncil_checkout_task first \u2014 this is not a negative result, the check did not run"
+   ],
+   "finished": true,
+   "harness": "manvi",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 1,
+     "pre_step_count": 2,
+     "tools_dispatching_count": 1,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 2,
+     "context_overflowed": false,
+     "decoding": {},
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": false,
+     "no_progress_steps": 0,
+     "panicked": 0,
+     "qualified": 0,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 0
+    },
+    "policy_rules": {},
+    "policy_rungs": {},
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    },
+    "tool_calls": {
+     "arguments_repaired": 0,
+     "disabled_tool_errors": 0,
+     "duplicate_ids_refused": 0,
+     "execution_errors": 1,
+     "fallback_parses": 0,
+     "invalid_arg_errors": 0,
+     "malformed_calls": 0,
+     "malformed_exhausted": false,
+     "panicked": 0,
+     "prefill_disproved": 0,
+     "reasoning_reclassified": 0,
+     "tool_surface_narrowed": false,
+     "unknown_kinds": 0,
+     "unknown_tool_errors": 0
+    }
+   },
+   "output_tokens": 92,
+   "passed": false,
+   "prompt_tokens": 5437,
+   "rep": 4,
+   "seed": 1004,
+   "starved_serving": false,
+   "steps": 2,
+   "stop_reason": "end_turn",
+   "task": "pdm-empty-marker-pyspec",
+   "tool_call_telemetry": {
+    "arguments_repaired": 0,
+    "disabled_tool_errors": 0,
+    "duplicate_ids_refused": 0,
+    "execution_errors": 1,
+    "fallback_parses": 0,
+    "invalid_arg_errors": 0,
+    "malformed_calls": 0,
+    "malformed_exhausted": false,
+    "panicked": 0,
+    "prefill_disproved": 0,
+    "reasoning_reclassified": 0,
+    "tool_surface_narrowed": false,
+    "unknown_kinds": 0,
+    "unknown_tool_errors": 0
+   },
+   "tool_calls": 1,
+   "tool_errors": 1,
+   "wall_s": 23.8
+  },
+  {
+   "cost_usd": 0,
+   "devmap_invocations": 0,
+   "devmap_mode": "on",
+   "errors": [
+    "verification could not be determined: no task is checked out; call devcouncil_checkout_task first \u2014 this is not a negative result, the check did not run"
+   ],
+   "finished": true,
+   "harness": "manvi",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 1,
+     "pre_step_count": 2,
+     "tools_dispatching_count": 1,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 2,
+     "context_overflowed": false,
+     "decoding": {},
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": false,
+     "no_progress_steps": 0,
+     "panicked": 0,
+     "qualified": 0,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 0
+    },
+    "policy_rules": {},
+    "policy_rungs": {},
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    },
+    "tool_calls": {
+     "arguments_repaired": 0,
+     "disabled_tool_errors": 0,
+     "duplicate_ids_refused": 0,
+     "execution_errors": 1,
+     "fallback_parses": 0,
+     "invalid_arg_errors": 0,
+     "malformed_calls": 0,
+     "malformed_exhausted": false,
+     "panicked": 0,
+     "prefill_disproved": 0,
+     "reasoning_reclassified": 0,
+     "tool_surface_narrowed": false,
+     "unknown_kinds": 0,
+     "unknown_tool_errors": 0
+    }
+   },
+   "output_tokens": 63,
+   "passed": false,
+   "prompt_tokens": 5469,
+   "rep": 4,
+   "seed": 1004,
+   "starved_serving": false,
+   "steps": 2,
+   "stop_reason": "end_turn",
+   "task": "pdm-ssl-context-cert",
+   "tool_call_telemetry": {
+    "arguments_repaired": 0,
+    "disabled_tool_errors": 0,
+    "duplicate_ids_refused": 0,
+    "execution_errors": 1,
+    "fallback_parses": 0,
+    "invalid_arg_errors": 0,
+    "malformed_calls": 0,
+    "malformed_exhausted": false,
+    "panicked": 0,
+    "prefill_disproved": 0,
+    "reasoning_reclassified": 0,
+    "tool_surface_narrowed": false,
+    "unknown_kinds": 0,
+    "unknown_tool_errors": 0
+   },
+   "tool_calls": 1,
+   "tool_errors": 1,
+   "wall_s": 22.8
+  },
+  {
+   "cost_usd": 0,
+   "devmap_invocations": 0,
+   "devmap_mode": "on",
+   "errors": [
+    "lease could not be determined: store: starting dcstore: exec: \"dcstore\": executable file not found in $PATH \u2014 this is not a negative result, the check did not run"
+   ],
+   "finished": true,
+   "harness": "manvi",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 1,
+     "pre_step_count": 2,
+     "tools_dispatching_count": 1,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 2,
+     "context_overflowed": false,
+     "decoding": {},
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": false,
+     "no_progress_steps": 0,
+     "panicked": 0,
+     "qualified": 0,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 0
+    },
+    "policy_rules": {},
+    "policy_rungs": {},
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    },
+    "tool_calls": {
+     "arguments_repaired": 0,
+     "disabled_tool_errors": 0,
+     "duplicate_ids_refused": 0,
+     "execution_errors": 1,
+     "fallback_parses": 0,
+     "invalid_arg_errors": 0,
+     "malformed_calls": 0,
+     "malformed_exhausted": false,
+     "panicked": 0,
+     "prefill_disproved": 0,
+     "reasoning_reclassified": 0,
+     "tool_surface_narrowed": false,
+     "unknown_kinds": 0,
+     "unknown_tool_errors": 0
+    }
+   },
+   "output_tokens": 100,
+   "passed": false,
+   "prompt_tokens": 5509,
+   "rep": 4,
+   "seed": 1004,
+   "starved_serving": false,
+   "steps": 2,
+   "stop_reason": "end_turn",
+   "task": "pdm-uvx-update-check",
+   "tool_call_telemetry": {
+    "arguments_repaired": 0,
+    "disabled_tool_errors": 0,
+    "duplicate_ids_refused": 0,
+    "execution_errors": 1,
+    "fallback_parses": 0,
+    "invalid_arg_errors": 0,
+    "malformed_calls": 0,
+    "malformed_exhausted": false,
+    "panicked": 0,
+    "prefill_disproved": 0,
+    "reasoning_reclassified": 0,
+    "tool_surface_narrowed": false,
+    "unknown_kinds": 0,
+    "unknown_tool_errors": 0
+   },
+   "tool_calls": 1,
+   "tool_errors": 1,
+   "wall_s": 25.1
+  }
+ ],
+ "seed_base": 1000,
+ "tool_call_telemetry": {
+  "arguments_repaired": 0,
+  "disabled_tool_errors": 0,
+  "duplicate_ids_refused": 0,
+  "execution_errors": 46,
+  "fallback_parses": 0,
+  "invalid_arg_errors": 0,
+  "malformed_calls": 1,
+  "malformed_exhausted": false,
+  "malformed_reasons": {
+   "the arguments were cut off by the output limit after 308 bytes and are not a complete JSON object": 1
+  },
+  "panicked": 0,
+  "prefill_disproved": 0,
+  "reasoning_reclassified": 0,
+  "tool_surface_narrowed": false,
+  "unknown_kinds": 0,
+  "unknown_tool_errors": 0
+ },
+ "tool_calls": 48,
+ "tool_error_rate_per_call": 0.9583333333333334,
+ "tool_error_rate_per_episode": 1.0222222222222221,
+ "tool_errors": 46,
+ "wall_s": 1299.6,
+ "wall_spread": {
+  "count": 45,
+  "iqr": 4.6,
+  "max": 96.6,
+  "median": 25.1,
+  "min": 21.4,
+  "min_of_n": 21.4,
+  "q1": 23.3,
+  "q3": 27.9
+ }
+}
