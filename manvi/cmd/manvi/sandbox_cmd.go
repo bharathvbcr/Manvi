@@ -75,6 +75,18 @@ var (
 	cliCurrentSandboxPosture       = sandbox.CurrentIsolationPosture
 )
 
+func resolveSandboxHelp(out io.Writer, args []string) (bool, error) {
+	if !helpRequested(args) {
+		return false, nil
+	}
+	opts, err := parseSandboxCLIArgs(args)
+	if err == nil && opts.showHelp {
+		_, werr := fmt.Fprint(out, sandboxUsage)
+		return true, werr
+	}
+	return false, nil
+}
+
 func parseSandboxCLIArgs(args []string) (sandboxCLIOptions, error) {
 	opts := sandboxCLIOptions{
 		posture:     sandbox.PostureContained,

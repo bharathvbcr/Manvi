@@ -13,7 +13,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
@@ -409,17 +408,6 @@ func checkConflictingLeases(resultsRoot, model string, selfPID int) error {
 			model, strings.Join(conflicts, ", "))
 	}
 	return nil
-}
-
-func pidAlive(pid int) bool {
-	if pid <= 0 {
-		return false
-	}
-	proc, err := os.FindProcess(pid)
-	if err != nil {
-		return false
-	}
-	return proc.Signal(syscall.Signal(0)) == nil
 }
 
 func nativeRootURL(baseURL string) string {

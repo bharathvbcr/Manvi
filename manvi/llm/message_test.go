@@ -596,3 +596,89 @@ func (s stubProvider) Capability(model string) (Capability, bool) {
 	return Capability{Provider: s.name, Model: model, SupportsTools: true}, true
 }
 func (s stubProvider) Stream(context.Context, Request) (Stream, error) { return nil, nil }
+
+type requestTextOnlyStub struct {
+	nonReplayableStub
+	gotCtx context.Context
+	gotReq Request
+	fn     func(ctx context.Context, req Request) bool
+}
+
+func (s *requestTextOnlyStub) RequiresTextOnlyToolHistory(_ context.Context, _ string) bool {
+	return true
+}
+
+func (s *requestTextOnlyStub) RequiresTextOnlyToolHistoryForRequest(ctx context.Context, req Request) bool {
+	s.gotCtx = ctx
+	s.gotReq = req
+	if s.fn != nil {
+		return s.fn(ctx, req)
+	}
+	return false
+}
+
+func TestRequiresTextOnlyToolHistoryForRequestAndLower(t *testing.T) {
+	if RequiresTextOnlyToolHistoryForRequest(context.Background(), nil, Request{Model: "m"}) {
+		t.Fatal("nil provider returned true")
+	}
+	if RequiresTextOnlyToolHistoryForRequest(context.Background(), stubProvider{name: "p", model: "m"}, Request{Model: "m"}) {
+		t.Fatal("provider without interface returned true")
+	}
+
+	// Falls back to TextOnlyToolHistory when RequestTextOnlyToolHistory is not implemented.
+	modelOnly := textOnlyToolStub{
+		nonReplayableStub: nonReplayableStub{silentProvider: silentProvider{name: "local"}},
+		textOnlyModels:    map[string]bool{"gemma": true},
+	}
+	if !RequiresTextOnlyToolHistoryForRequest(context.Background(), modelOnly, Request{Model: "gemma", NoToolCalls: true}) {
+		t.Fatal("fallback to TextOnlyToolHistory returned false for gemma")
+	}
+	if RequiresTextOnlyToolHistoryForRequest(context.Background(), modelOnly, Request{Model: "native"}) {
+		t.Fatal("fallback to TextOnlyToolHistory returned true for native")
+	}
+
+	// Uses RequestTextOnlyToolHistory when implemented, forwarding ctx and req.
+	type ctxKey struct{}
+	ctx := context.WithValue(context.Background(), ctxKey{}, "req-1")
+	reqAware := &requestTextOnlyStub{
+		nonReplayableStub: nonReplayableStub{silentProvider: silentProvider{name: "local"}},
+		fn: func(c context.Context, req Request) bool {
+			return c.Err() == nil && !req.NoToolCalls && len(req.Tools) > 0
+		},
+	}
+	tools := []ToolSchema{{Name: "read_file", InputSchema: json.RawMessage(`{"type":"object"}`)}}
+	req := Request{Model: "qwen", Tools: tools}
+	if !RequiresTextOnlyToolHistoryForRequest(ctx, reqAware, req) {
+		t.Fatal("request-aware provider returned false with tools")
+	}
+	if reqAware.gotCtx != ctx || reqAware.gotReq.Model != "qwen" || len(reqAware.gotReq.Tools) != 1 {
+		t.Fatalf("forwarded ctx/req mismatch: ctx=%v req=%+v", reqAware.gotCtx, reqAware.gotReq)
+	}
+	if RequiresTextOnlyToolHistoryForRequest(ctx, reqAware, Request{Model: "qwen", Tools: tools, NoToolCalls: true}) {
+		t.Fatal("request-aware provider returned true with NoToolCalls")
+	}
+	if RequiresTextOnlyToolHistoryForRequest(ctx, reqAware, Request{Model: "qwen"}) {
+		t.Fatal("request-aware provider returned true with empty tools")
+	}
+
+	// LowerToolHistoryForRequest skips lowering when request-aware check is false,
+	// and lowers when true.
+	history := []Message{
+		{Role: RoleUser, Content: []ContentBlock{TextBlock{Text: "check"}}},
+		{Role: RoleAssistant, Content: []ContentBlock{ToolCallBlock{ID: "c1", Name: "read_file", Arguments: json.RawMessage(`{}`)}}},
+		{Role: RoleUser, Content: []ContentBlock{ToolResultBlock{ToolCallID: "c1", Content: []ContentBlock{TextBlock{Text: "ok"}}}}},
+	}
+	stage1 := FilterReplayHistoryFor(history, reqAware, "qwen")
+
+	unlowered, _ := stage1.LowerToolHistoryForRequest(ctx, reqAware, Request{Model: "qwen", Tools: tools, NoToolCalls: true})
+	if len(unlowered[1].ToolCalls()) != 1 {
+		t.Fatalf("expected structured ToolCallBlock when NoToolCalls=true, got %+v", unlowered[1].Content)
+	}
+	lowered, _ := stage1.LowerToolHistoryForRequest(ctx, reqAware, Request{Model: "qwen", Tools: tools})
+	if len(lowered[1].ToolCalls()) != 0 {
+		t.Fatalf("expected lowered assistant message, got %+v", lowered[1].Content)
+	}
+	if tb, ok := lowered[2].Content[0].(TextBlock); !ok || tb.Text != "<tool_response>\nok\n</tool_response>" {
+		t.Fatalf("expected lowered tool response, got %#v", lowered[2].Content[0])
+	}
+}
