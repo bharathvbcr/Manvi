@@ -7,6 +7,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  MANVI_BINARIES,
   MANVI_TARGETS,
   buildSignedManviManifest,
   canonicalSidecarManifestPayload,
@@ -20,15 +21,19 @@ function makeTempDir() {
   return mkdtempSync(path.join(os.tmpdir(), "manvi-manifest-test-"));
 }
 
-test("buildSignedManviManifest signs 4 Unix targets, omits Windows, and verifies with Ed25519", () => {
+function writeAllFixtures(dir, tag) {
+  for (const { suffix, ext } of MANVI_TARGETS) {
+    for (const binary of MANVI_BINARIES) {
+      writeFileSync(path.join(dir, `${binary}-${tag}-${suffix}${ext}`), `${binary}-binary-${suffix}`);
+    }
+  }
+}
+
+test("buildSignedManviManifest signs manvi, manvi-desktop, and anthropic-account across Unix and Windows x86_64", () => {
   const dir = makeTempDir();
   try {
     const tag = "v0.1.3";
-    for (const { suffix } of MANVI_TARGETS) {
-      writeFileSync(path.join(dir, `manvi-${tag}-${suffix}`), `manvi-binary-${suffix}`);
-    }
-    // Windows binary may exist in dist/ alongside Unix binaries but must NOT enter the manifest.
-    writeFileSync(path.join(dir, `manvi-${tag}-windows-amd64.exe`), "windows-binary");
+    writeAllFixtures(dir, tag);
 
     const schemaFile = path.join(dir, "schema-v1.json");
     writeFileSync(
@@ -55,11 +60,21 @@ test("buildSignedManviManifest signs 4 Unix targets, omits Windows, and verifies
     assert.equal(manifest.devmap_store_schema, 42);
     assert.equal(manifest.dc_store_schema, 11);
     assert.equal(manifest.workbench_schema, 19);
-    assert.equal(manifest.assets.length, 4);
+    assert.equal(manifest.assets.length, 15);
     assert.ok(
-      manifest.assets.every((a) => !a.target.includes("windows") && a.format === "raw"),
-      "only Unix raw binaries should be included",
+      manifest.assets.every((a) => a.format === "raw"),
+      "all Manvi binaries should have raw format",
     );
+    for (const binary of MANVI_BINARIES) {
+      assert.ok(
+        manifest.assets.some((a) => a.target === "x86_64-pc-windows-msvc" && a.asset_name === `${binary}-${tag}-windows-amd64.exe`),
+        `expected Windows x86_64 asset for ${binary}`,
+      );
+      assert.ok(
+        manifest.assets.some((a) => a.target === "x86_64-unknown-linux-musl" && a.asset_name === `${binary}-${tag}-linux-amd64`),
+        `expected Linux x86_64 musl asset for ${binary}`,
+      );
+    }
 
     const payload = canonicalSidecarManifestPayload(manifest);
     const sig = Buffer.from(manifest.signature, "base64");
@@ -81,9 +96,7 @@ test("buildSignedManviManifest falls back to scripts/install.sh when DevCouncil 
   const dir = makeTempDir();
   try {
     const tag = "v0.1.3";
-    for (const { suffix } of MANVI_TARGETS) {
-      writeFileSync(path.join(dir, `manvi-${tag}-${suffix}`), `manvi-binary-${suffix}`);
-    }
+    writeAllFixtures(dir, tag);
     const { privateKey } = crypto.generateKeyPairSync("ed25519");
     const pem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
 
@@ -102,7 +115,7 @@ test("buildSignedManviManifest falls back to scripts/install.sh when DevCouncil 
   }
 });
 
-test("buildSignedManviManifest fails closed when any Unix artifact is missing", () => {
+test("buildSignedManviManifest fails closed when any required artifact is missing", () => {
   const dir = makeTempDir();
   try {
     const { privateKey } = crypto.generateKeyPairSync("ed25519");
