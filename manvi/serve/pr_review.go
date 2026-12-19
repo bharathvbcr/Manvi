@@ -2345,6 +2345,11 @@ func (p *reviewerIsolationProvider) Stream(ctx context.Context, req llm.Request)
 	return &isolationStream{Stream: s, rec: p.parent, call: call}, nil
 }
 
+var (
+	_ llm.TextOnlyToolHistory        = (*reviewerIsolationProvider)(nil)
+	_ llm.RequestTextOnlyToolHistory = (*reviewerIsolationProvider)(nil)
+)
+
 // RequiresTextOnlyToolHistory forwards llm.TextOnlyToolHistory to the inner
 // provider so PrepareHistoryFor lowers tool call and result blocks when a
 // completion-only local reviewer runs in ToolModeTextFallback.
@@ -2353,6 +2358,16 @@ func (p *reviewerIsolationProvider) RequiresTextOnlyToolHistory(ctx context.Cont
 		return false
 	}
 	return llm.RequiresTextOnlyToolHistory(ctx, p.Provider, model)
+}
+
+// RequiresTextOnlyToolHistoryForRequest forwards llm.RequestTextOnlyToolHistory
+// to the inner provider so request-scoped history lowering matches the wire
+// tool mode.
+func (p *reviewerIsolationProvider) RequiresTextOnlyToolHistoryForRequest(ctx context.Context, req llm.Request) bool {
+	if p == nil {
+		return false
+	}
+	return llm.RequiresTextOnlyToolHistoryForRequest(ctx, p.Provider, req)
 }
 
 func (p *reviewerIsolationProvider) formatDropped() bool {

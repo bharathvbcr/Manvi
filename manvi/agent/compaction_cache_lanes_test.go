@@ -16,14 +16,6 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
-type nonReplayableScriptedProvider struct {
-	*scriptedProvider
-}
-
-func (p *nonReplayableScriptedProvider) ReplayableOn(string, string) bool {
-	return false
-}
-
 // TestLoopTextOnlyToolHistoryCachesPrefixLinearlyAndSingleImageDecode drives a
 // 5-step Loop.Run on a text-only tool-history model with an image in the
 // opening user message and verifies:

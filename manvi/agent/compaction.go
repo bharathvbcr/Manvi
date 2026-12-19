@@ -1187,6 +1187,7 @@ type TokenCache struct {
 	seed         maphash.Seed
 	hasSeed      bool
 	images       map[imageCacheKey]int
+	imageOwner   *TokenCache
 	msgs         []cachedMessage
 	textOnlyMsgs []cachedMessage
 }
@@ -1272,6 +1273,9 @@ func (c *TokenCache) toolsMatch(toolSchemas []llm.ToolSchema) bool {
 func (c *TokenCache) ImageTokens(b llm.ImageBlock) int {
 	if c == nil {
 		return ImageTokens(b)
+	}
+	if c.imageOwner != nil {
+		return c.imageOwner.ImageTokens(b)
 	}
 	if len(b.Data) == 0 {
 		return maxImageTokens

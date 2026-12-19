@@ -1829,6 +1829,7 @@ MH_RESULTS="$replay_tmp/results" python3 bench/compare.py \
   --max-malformed-rate-increase 0.0 \
   --max-fallback-rate-increase 0.0 \
   --max-repair-rate-increase 0.0 \
+  --max-starved-fraction 0.0 \
   --fail-on-regression \
   --no-coverage-audit \
   --json-out "$replay_tmp/pr-replay-gate.json" || replay_status=$?
