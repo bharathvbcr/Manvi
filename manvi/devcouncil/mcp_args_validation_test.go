@@ -55,11 +55,20 @@ func TestDecodeMCPCallArguments(t *testing.T) {
 		}
 	})
 
+	t.Run("explicit JSON null defaults to empty object", func(t *testing.T) {
+		got, err := decodeMCPCallArguments(json.RawMessage(`null`))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got == nil || len(got) != 0 {
+			t.Fatalf("got %#v, want empty non-nil map", got)
+		}
+	})
+
 	rejected := []struct {
 		name string
 		raw  string
 	}{
-		{"null", `null`},
 		{"array", `[1,2]`},
 		{"number", `42`},
 		{"boolean", `true`},
@@ -232,9 +241,28 @@ func TestMCPCallToolSchemaAndValidationParityWithNativeTools(t *testing.T) {
 		t.Fatalf("uncompilable schema should have degraded safely past validation, got: %s", brokenSchemaRes.Text)
 	}
 
-	// Null and non-object arguments are rejected before policy gating.
+	// Explicit JSON null arguments normalize to {} on zero-argument tools and
+	// reach the policy gate check, while required fields still fail validation.
+	nullZeroRes := mcpPipe.Run(context.Background(), tools.Call{
+		ID:        "m4-null",
+		Name:      "mcp_call_tool",
+		Arguments: json.RawMessage(`{"server_name":"demo","tool_name":"zero_args","arguments":null}`),
+	})
+	if !strings.Contains(nullZeroRes.Text, "without a policy gate") {
+		t.Fatalf("null arguments on zero_args should have normalized to {} and reached gate check, got: %s", nullZeroRes.Text)
+	}
+	nullReqRes := mcpPipe.Run(context.Background(), tools.Call{
+		ID:        "m3-null",
+		Name:      "mcp_call_tool",
+		Arguments: json.RawMessage(`{"server_name":"demo","tool_name":"search","arguments":null}`),
+	})
+	if !nullReqRes.IsError || !strings.Contains(nullReqRes.Text, `missing required fields "mode", "slug"`) {
+		t.Fatalf("expected missing required fields error for null arguments, got: %+v", nullReqRes)
+	}
+
+	// Stringified "null" and non-object arguments are rejected before policy gating.
 	for _, raw := range []string{
-		`{"server_name":"demo","tool_name":"zero_args","arguments":null}`,
+		`{"server_name":"demo","tool_name":"zero_args","arguments":"null"}`,
 		`{"server_name":"demo","tool_name":"zero_args","arguments":[1,2]}`,
 		`{"server_name":"demo","tool_name":"zero_args","arguments":"not-json"}`,
 		`{"server_name":"demo","tool_name":"zero_args","arguments":"\"{}\""}`,

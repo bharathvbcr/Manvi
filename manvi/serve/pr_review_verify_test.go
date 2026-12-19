@@ -76,7 +76,7 @@ func TestPRReviewVerificationAffectedTestsAndRequiredChecks(t *testing.T) {
 			t.Fatal("affected tests ran when run_affected_tests was omitted")
 		}
 		// Omitted optional coverage must not degrade a clean verdict.
-		verdict := prVerdict(prgate.Report{Outcome: prgate.OutcomeSuccess}, 2, 2, nil, 0, nil, 0, "", 0, v.Checks)
+		verdict := prVerdict(prgate.Report{Outcome: prgate.OutcomeSuccess}, 2, 2, nil, 0, nil, 0, "", 0, v.Checks, nil, nil)
 		if verdict.Recommendation != PRVerdictNoConcerns {
 			t.Fatalf("omitted optional coverage degraded verdict: %+v (checks=%+v)", verdict, v.Checks)
 		}
@@ -124,7 +124,7 @@ func TestPRReviewVerificationAffectedTestsAndRequiredChecks(t *testing.T) {
 		if len(ranCmds) != 2 {
 			t.Fatalf("expected 2 commands (go test + vet), ran %v", ranCmds)
 		}
-		verdict := prVerdict(prgate.Report{Outcome: prgate.OutcomeSuccess}, 2, 2, nil, 0, nil, 0, "", 0, v.Checks)
+		verdict := prVerdict(prgate.Report{Outcome: prgate.OutcomeSuccess}, 2, 2, nil, 0, nil, 0, "", 0, v.Checks, nil, nil)
 		if verdict.Recommendation != PRVerdictNoConcerns {
 			t.Fatalf("verdict = %+v, want no_concerns_found", verdict)
 		}
@@ -146,7 +146,7 @@ func TestPRReviewVerificationAffectedTestsAndRequiredChecks(t *testing.T) {
 		if failed == 0 {
 			t.Fatalf("verification = %+v, want failed > 0", v)
 		}
-		verdict := prVerdict(prgate.Report{Outcome: prgate.OutcomeSuccess}, 2, 2, nil, 0, nil, 0, "", 0, v.Checks)
+		verdict := prVerdict(prgate.Report{Outcome: prgate.OutcomeSuccess}, 2, 2, nil, 0, nil, 0, "", 0, v.Checks, nil, nil)
 		if verdict.Recommendation != PRVerdictChangesRequired {
 			t.Fatalf("verdict = %+v, want changes_required", verdict)
 		}
@@ -175,7 +175,7 @@ func TestPRReviewVerificationAffectedTestsAndRequiredChecks(t *testing.T) {
 		if notRun == 0 {
 			t.Fatalf("verification = %+v, want not_run > 0", v)
 		}
-		verdict := prVerdict(prgate.Report{Outcome: prgate.OutcomeSuccess}, 2, 2, nil, 0, nil, 0, "", 0, v.Checks)
+		verdict := prVerdict(prgate.Report{Outcome: prgate.OutcomeSuccess}, 2, 2, nil, 0, nil, 0, "", 0, v.Checks, nil, nil)
 		if verdict.Recommendation != PRVerdictNeedsReview {
 			t.Fatalf("verdict = %+v, want needs_review", verdict)
 		}
@@ -351,6 +351,230 @@ func TestPRReviewRequiredCheckArgvZeroIsResolvedOutsideTheCheckout(t *testing.T)
 	}
 }
 
+func TestPRReviewAffectedTestsTypeScriptPythonSwift(t *testing.T) {
+	root := t.TempDir()
+	writeFile := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// TypeScript: vitest
+	writeFile("web/package.json", `{"name":"web","devDependencies":{"vitest":"^2.0.0"}}`)
+	writeFile("web/src/app.test.ts", "export {}\n")
+
+	// TypeScript: jest
+	writeFile("admin/package.json", `{"name":"admin","scripts":{"test":"jest --ci"}}`)
+	writeFile("admin/src/util.spec.ts", "export {}\n")
+
+	// TypeScript: node --test
+	writeFile("cli/package.json", `{"name":"cli","scripts":{"test":"node --test"}}`)
+	writeFile("cli/test/cli.test.mjs", "export {}\n")
+
+	// Python: pyproject.toml (with conftest.py + test file)
+	writeFile("pyservice/pyproject.toml", "[project]\nname = \"pyservice\"\n")
+	writeFile("pyservice/tests/conftest.py", "# fixture\n")
+	writeFile("pyservice/tests/test_api.py", "def test_ok(): pass\n")
+
+	// Python: pytest.ini
+	writeFile("pyworker/pytest.ini", "[pytest]\naddopts = -q\n")
+	writeFile("pyworker/tests/test_worker.py", "def test_worker(): pass\n")
+
+	// Swift: Package.swift
+	writeFile("ios/Package.swift", "// swift-tools-version: 5.9\nimport PackageDescription\nlet package = Package(name: \"MyLib\")\n")
+	writeFile("ios/Tests/MyLibTests/ParserTests.swift", "final class ParserTests {}\n")
+	writeFile("ios/Tests/MyLibTests/RouterTests.swift", "final class RouterTests {}\n")
+
+	type recordedCall struct {
+		dir  string
+		argv []string
+	}
+	var calls []recordedCall
+	runFlag := true
+	mod := &PRReviewModule{
+		Deps: PRReviewDeps{
+			RunVerificationCmd: func(_ context.Context, dir string, argv []string, _ time.Duration) PRVerifyCmdResult {
+				relDir, err := filepath.Rel(root, dir)
+				if err != nil {
+					t.Fatalf("filepath.Rel(%q, %q): %v", root, dir, err)
+				}
+				calls = append(calls, recordedCall{
+					dir:  filepath.ToSlash(relDir),
+					argv: append([]string(nil), argv...),
+				})
+				return PRVerifyCmdResult{ExitCode: 0, Output: "ok"}
+			},
+		},
+	}
+
+	blast := &mapclient.Blast{
+		Tests: []mapclient.BlastTest{
+			{Path: "web/src/app.test.ts", Distance: 1},
+			{Path: "admin/src/util.spec.ts", Distance: 1},
+			{Path: "cli/test/cli.test.mjs", Distance: 1},
+			{Path: "pyservice/tests/conftest.py", Distance: 1},
+			{Path: "pyservice/tests/test_api.py", Distance: 1},
+			{Path: "pyworker/tests/test_worker.py", Distance: 1},
+			{Path: "ios/Tests/MyLibTests/ParserTests.swift", Distance: 1},
+			{Path: "ios/Tests/MyLibTests/RouterTests.swift", Distance: 1},
+		},
+	}
+
+	v := mod.runPRVerificationChecks(context.Background(), root, PRReviewCoverage{Measured: true, Status: PRCheckPassed}, blast, nil, PRReviewParams{
+		RunAffectedTests: &runFlag,
+		CoveragePath:     "cover.out",
+	}, PRCheckPassed, "")
+
+	passed, failed, notRun := countCheckStatuses(v.Checks)
+	if failed != 0 || notRun != 0 {
+		t.Fatalf("expected all checks to pass with 0 not_run, got passed=%d failed=%d notRun=%d checks=%+v", passed, failed, notRun, v.Checks)
+	}
+	verdict := prVerdict(prgate.Report{Outcome: prgate.OutcomeSuccess}, 2, 2, nil, 0, nil, 0, "", 0, v.Checks)
+	if verdict.Recommendation != PRVerdictNoConcerns {
+		t.Fatalf("verdict = %+v, want no_concerns_found", verdict)
+	}
+
+	wantByDir := map[string][]string{
+		"admin":     {"npx", "--no-install", "jest", "--no-cache", "--runTestsByPath", "src/util.spec.ts"},
+		"cli":       {"node", "--test", "test/cli.test.mjs"},
+		"web":       {"npx", "--no-install", "vitest", "run", "src/app.test.ts"},
+		"pyservice": {"pytest", "-p", "no:cacheprovider", "tests", "tests/test_api.py"},
+		"pyworker":  {"pytest", "-p", "no:cacheprovider", "tests/test_worker.py"},
+		"ios":       {"swift", "test", "--scratch-path", filepath.Join(os.TempDir(), "manvi-swift-scratch"), "--filter", "MyLibTests.ParserTests|MyLibTests.RouterTests"},
+	}
+	if len(calls) != len(wantByDir) {
+		t.Fatalf("ran %d commands (%+v), want %d", len(calls), calls, len(wantByDir))
+	}
+	for _, c := range calls {
+		want, ok := wantByDir[c.dir]
+		if !ok {
+			t.Fatalf("unexpected call dir %q argv=%v", c.dir, c.argv)
+		}
+		if strings.Join(c.argv, "\x00") != strings.Join(want, "\x00") {
+			t.Errorf("dir %q argv = %q, want %q", c.dir, c.argv, want)
+		}
+	}
+}
+
+func TestPRReviewAffectedTestsUnsupportedAndMalformedManifestFallback(t *testing.T) {
+	root := t.TempDir()
+	writeFile := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeFile("bad-ts/package.json", `{not valid json`)
+	writeFile("bad-ts/a.test.ts", "export {}\n")
+	writeFile("norunner-ts/package.json", `{"name":"norunner","scripts":{"test":"echo nope"}}`)
+	writeFile("norunner-ts/b.test.ts", "export {}\n")
+	writeFile("bad-py/pyproject.toml", "[project\nname = \"broken\"\n")
+	writeFile("bad-py/test_bad.py", "def test_x(): pass\n")
+	writeFile("orphan-py/test_orphan.py", "def test_y(): pass\n")
+	writeFile("bad-swift/Package.swift", "not a swift package manifest\n")
+	writeFile("bad-swift/Tests/BadTests/FooTests.swift", "class FooTests {}\n")
+
+	paths := []string{
+		"bad-ts/a.test.ts",
+		"norunner-ts/b.test.ts",
+		"bad-py/test_bad.py",
+		"orphan-py/test_orphan.py",
+		"bad-swift/Tests/BadTests/FooTests.swift",
+	}
+	checks := runAffectedTestsInDir(context.Background(), root, paths, func(_ context.Context, _ string, argv []string, _ time.Duration) PRVerifyCmdResult {
+		t.Fatalf("expected no command to execute for unsupported/malformed manifests, got %v", argv)
+		return PRVerifyCmdResult{}
+	})
+	if len(checks) != 1 || checks[0].Name != "affected_tests:unsupported" || checks[0].Status != PRCheckNotRun {
+		t.Fatalf("checks = %+v, want single affected_tests:unsupported not_run check", checks)
+	}
+	if len(checks[0].Targets) != len(paths) {
+		t.Fatalf("unsupported targets = %v, want all %d paths", checks[0].Targets, len(paths))
+	}
+}
+
+func TestPRReviewAffectedTestsMissingBinaryFailsClosedToNeedsReview(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile("py/pyproject.toml", "[project]\nname = \"py\"\n")
+	writeFile("py/tests/test_ok.py", "def test_ok(): pass\n")
+	writeFile("ios/Package.swift", "// swift-tools-version: 5.9\nimport PackageDescription\nlet package = Package(name: \"App\")\n")
+	writeFile("ios/Tests/AppTests/AppTests.swift", "final class AppTests {}\n")
+
+	// Empty PATH ensures pytest and swift cannot be resolved externally.
+	t.Setenv("PATH", t.TempDir())
+
+	runFlag := true
+	mod := &PRReviewModule{
+		Deps: PRReviewDeps{
+			AllowVerificationExec: true,
+		},
+	}
+	blast := &mapclient.Blast{
+		Tests: []mapclient.BlastTest{
+			{Path: "py/tests/test_ok.py", Distance: 1},
+			{Path: "ios/Tests/AppTests/AppTests.swift", Distance: 1},
+		},
+	}
+	v := mod.runPRVerificationChecks(context.Background(), root, PRReviewCoverage{Measured: true, Status: PRCheckPassed}, blast, nil, PRReviewParams{
+		RunAffectedTests: &runFlag,
+		CoveragePath:     "cover.out",
+	}, PRCheckPassed, "")
+
+	var pyNotRun, swiftNotRun bool
+	for _, c := range v.Checks {
+		if c.Name == "affected_tests:python:py" && c.Status == PRCheckNotRun && strings.Contains(c.Reason, "pytest") {
+			pyNotRun = true
+		}
+		if c.Name == "affected_tests:swift:ios" && c.Status == PRCheckNotRun && strings.Contains(c.Reason, "swift") {
+			swiftNotRun = true
+		}
+	}
+	if !pyNotRun || !swiftNotRun {
+		t.Fatalf("expected missing pytest and swift binaries to emit PRCheckNotRun with binary reason, got checks=%+v", v.Checks)
+	}
+	verdict := prVerdict(prgate.Report{Outcome: prgate.OutcomeSuccess}, 2, 2, nil, 0, nil, 0, "", 0, v.Checks)
+	if verdict.Recommendation != PRVerdictNeedsReview {
+		t.Fatalf("verdict = %+v, want needs_review when toolchain binaries are missing", verdict)
+	}
+}
+
+func TestPRVerifyAllowlistedEnvSetsPythonDontWriteBytecode(t *testing.T) {
+	env := prVerifyAllowlistedEnv()
+	found := false
+	for _, entry := range env {
+		if entry == "PYTHONDONTWRITEBYTECODE=1" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("prVerifyAllowlistedEnv() missing PYTHONDONTWRITEBYTECODE=1: %v", env)
+	}
+}
+
 func TestAffectedTestsZeroPathsEmitsExplicitNotRunWithDistinctReasons(t *testing.T) {
 	root := t.TempDir()
 	runFlag := true
@@ -437,7 +661,7 @@ func TestAffectedTestsZeroPathsEmitsExplicitNotRunWithDistinctReasons(t *testing
 			}
 			reasons[tc.name] = found.Reason
 
-			verdict := prVerdict(prgate.Report{Outcome: prgate.OutcomeSuccess}, 2, 2, nil, 0, nil, 0, "", 0, v.Checks)
+			verdict := prVerdict(prgate.Report{Outcome: prgate.OutcomeSuccess}, 2, 2, nil, 0, nil, 0, "", 0, v.Checks, nil, nil)
 			if verdict.Recommendation != PRVerdictNeedsReview {
 				t.Fatalf("verdict = %+v, want %q", verdict, PRVerdictNeedsReview)
 			}

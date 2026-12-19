@@ -1,5 +1,5 @@
 {
-  "protocol_schema_version": 3,
+  "protocol_schema_version": 4,
   "protocol_keys": [
     "max_steps",
     "max_wall",
@@ -26,7 +26,9 @@
     "env_api_endpoint",
     "external_suite",
     "external_suite_version",
-    "external_split_id"
+    "external_split_id",
+    "task_set_digest",
+    "repeat_count"
   ],
   "provenance_keys": [
     "env_client_node",

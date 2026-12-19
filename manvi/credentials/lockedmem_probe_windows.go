@@ -80,3 +80,5 @@ func growWorkingSet(need uintptr) error {
 	}
 	return nil
 }
+
+func lockedMemoryRemediation() string { return "" }
