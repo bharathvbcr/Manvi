@@ -312,7 +312,7 @@ func (l *Loop) runBatch(ctx context.Context, out *Outcome, tally *stepTally, cal
 		l.newStepScheduler().execute(ctx, tasks)
 		for i, t := range slotTasks {
 			if t != nil {
-				prep.slots[i].ran = t.ran
+				prep.slots[i].ran = t.state == schedTaskCompleted
 				prep.slots[i].result = t.result
 			}
 		}
