@@ -1,0 +1,43 @@
+// Package scriptenv declares the MANVI_* variables that Manvi's own scripts and
+// CI workflows set for themselves, so that the flags registry accepts them.
+//
+// They configure the script, not the harness, but the script runs `go test` and
+// the manvi binary with them still in its environment, and the registry refuses
+// a MANVI_* name it does not know: under CI every manvi binary a test started,
+// and every test that built a registry itself, failed at startup with "unknown
+// MANVI_ environment variable(s): MANVI_FOOTPRINT_SUMMARY". The pinned flags
+// package lists the script variables it knew of when it was pinned;
+// DeclareRuntimeEnv is its seam for the names a consumer adds after that.
+//
+// The declaration is process-wide, so it holds wherever this package is linked.
+// Every Manvi package that builds a registry imports it for that effect, and
+// TestEveryRegistryBuilderLinksTheDeclarations fails when one does not;
+// TestEveryVariableTheScriptsExportIsAcceptedByTheRegistry fails when a script
+// gains a MANVI_* name that is in neither list.
+package scriptenv
+
+import "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+
+// Names are the declared variables, each with the files that set or read it.
+var Names = []string{
+	// verify.yml, for every leg: where check-footprint-perf.sh writes its
+	// Markdown summary.
+	"MANVI_FOOTPRINT_SUMMARY",
+	// verify.sh, around the serve host-plane doc generator's test.
+	"MANVI_SERVE_DOCS_OUT",
+	"MANVI_UPDATE_SERVE_DOCS",
+	// release.yml and release-consumer-gate.sh: the release run and the
+	// candidate binary it hands to the consumer gate.
+	"MANVI_ARTIFACT_NAME",
+	"MANVI_BINARY_SHA256",
+	"MANVI_BINARY_URL",
+	"MANVI_CONSUMER_DISPATCH_TOKEN",
+	"MANVI_RUN_ATTEMPT",
+	"MANVI_RUN_ID",
+}
+
+func init() {
+	if err := flags.DeclareRuntimeEnv(Names...); err != nil {
+		panic("declaring the scripts' environment variables: " + err.Error())
+	}
+}
