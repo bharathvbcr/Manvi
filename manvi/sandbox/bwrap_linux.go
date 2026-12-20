@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"context"
+	"fmt"
 )
 
 // bwrapLookup resolves the Linux bwrap binary from an explicit operator
@@ -34,21 +35,47 @@ func ProbeAllowlistTransport(ctx context.Context) error {
 }
 
 // ProbeLauncherForEgress verifies that the host containment launcher is ready
-// for mode, additionally probing /usr/bin/pasta when mode is EgressAllowlist.
+// for mode. When bwrap works, EgressAllowlist additionally probes pasta. When
+// bwrap is unavailable or blocked by AppArmor/container userns restrictions,
+// EgressOpen and EgressDenyAll fall back to native Linux Landlock + seccomp-bpf
+// if supported by the kernel, while EgressAllowlist fails closed.
 func ProbeLauncherForEgress(ctx context.Context, mode EgressMode) error {
-	if err := ProbeLauncher(ctx); err != nil {
-		return err
+	bwrapErr := ProbeLauncher(ctx)
+	if bwrapErr == nil {
+		if mode == EgressAllowlist {
+			return ProbeAllowlistTransport(ctx)
+		}
+		return nil
 	}
 	if mode == EgressAllowlist {
-		return ProbeAllowlistTransport(ctx)
+		return fmt.Errorf("%w (bwrap probe failed: %w)", ErrLandlockAllowlistUnsupported, bwrapErr)
 	}
-	return nil
+	if abi, ok := ProbeLandlockABI(); ok && abi >= 1 {
+		return nil
+	}
+	return fmt.Errorf("%w (landlock fallback unavailable: %w)", bwrapErr, ErrLandlockUnsupported)
 }
 
 func wrapWorkspace(spec WorkspaceSpec, argv []string) ([]string, error) {
+	if ProbeLauncher(context.Background()) == nil {
+		return WrapWithBwrap(spec, argv, bwrapLookup)
+	}
+	if abi, ok := ProbeLandlockABI(); ok && abi >= 1 {
+		wc, err := WrapWithLandlockExec(spec, argv, nil)
+		if err != nil {
+			return nil, err
+		}
+		return wc.Argv, nil
+	}
 	return WrapWithBwrap(spec, argv, bwrapLookup)
 }
 
 func wrapWorkspaceExec(spec WorkspaceSpec, argv []string) (*WrappedCommand, error) {
+	if ProbeLauncher(context.Background()) == nil {
+		return WrapWithBwrapExec(spec, argv, bwrapLookup)
+	}
+	if abi, ok := ProbeLandlockABI(); ok && abi >= 1 {
+		return WrapWithLandlockExec(spec, argv, nil)
+	}
 	return WrapWithBwrapExec(spec, argv, bwrapLookup)
 }
