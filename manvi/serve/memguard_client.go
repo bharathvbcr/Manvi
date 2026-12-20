@@ -9,9 +9,12 @@ import (
 	"io"
 	"net"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/bharathvbcr/Manvi/hosttelemetry"
 )
 
 const (
@@ -42,20 +45,35 @@ type MemguardPreTerminate struct {
 }
 
 type memguardEvent struct {
-	Type           string  `json:"type"`
-	Level          int     `json:"level"`
-	Pressure       int     `json:"pressure"`
-	PressureOK     *bool   `json:"pressure_ok"`
-	SwapFrac       float64 `json:"swap_frac"`
-	SwapFracLimit  float64 `json:"swap_frac_limit"`
-	SwapHot        bool    `json:"swap_hot"`
-	JobID          string  `json:"job_id"`
-	PGID           int     `json:"pgid"`
-	PID            int     `json:"pid"`
-	Name           string  `json:"name"`
-	FootprintBytes uint64  `json:"footprint_bytes"`
-	Reason         string  `json:"reason"`
-	DrainMS        int64   `json:"drain_ms"`
+	Type           string             `json:"type"`
+	SchemaVersion  int                `json:"schema_version"`
+	Tier           hosttelemetry.Tier `json:"tier"`
+	RawTier        hosttelemetry.Tier `json:"raw_tier"`
+	Reasons        []string           `json:"reasons"`
+	Level          int                `json:"level"`
+	Pressure       int                `json:"pressure"`
+	PressureOK     *bool              `json:"pressure_ok"`
+	SwapFrac       float64            `json:"swap_frac"`
+	SwapFracLimit  float64            `json:"swap_frac_limit"`
+	SwapHot        bool               `json:"swap_hot"`
+	JobID          string             `json:"job_id"`
+	PGID           int                `json:"pgid"`
+	PID            int                `json:"pid"`
+	Name           string             `json:"name"`
+	FootprintBytes uint64             `json:"footprint_bytes"`
+	Reason         string             `json:"reason"`
+	DrainMS        int64              `json:"drain_ms"`
+}
+
+// MemguardTierSnapshot is the latest daemon-computed tier state observed from
+// memguard's Unix domain socket.
+type MemguardTierSnapshot struct {
+	Connected bool
+	HasTier   bool
+	Tier      hosttelemetry.Tier
+	RawTier   hosttelemetry.Tier
+	Reasons   []string
+	SchemaErr string
 }
 
 type memguardMsg struct {
@@ -121,6 +139,11 @@ type MemguardClient struct {
 	swapHot       bool
 	swapFrac      float64
 	swapFracLimit float64
+	hasTier       bool
+	tier          hosttelemetry.Tier
+	rawTier       hosttelemetry.Tier
+	reasons       []string
+	schemaErr     string
 	onPreTerm     func(MemguardPreTerminate)
 	regs          map[memguardRegKey]memguardReg // (jobID, pgid) -> reg
 	// send is the current connection's outbound queue. It is never closed:
@@ -203,6 +226,23 @@ func (c *MemguardClient) PressureState() (level int, swapHot bool, connected boo
 	return c.pressureLevel, c.swapHot, c.connected
 }
 
+// TierState returns the latest daemon-computed tier state observed over IPC.
+func (c *MemguardClient) TierState() MemguardTierSnapshot {
+	if c == nil {
+		return MemguardTierSnapshot{}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return MemguardTierSnapshot{
+		Connected: c.connected,
+		HasTier:   c.hasTier,
+		Tier:      c.tier,
+		RawTier:   c.rawTier,
+		Reasons:   slices.Clone(c.reasons),
+		SchemaErr: c.schemaErr,
+	}
+}
+
 // AdmissionError returns a retryable E_BUSY error when memguard reports warning
 // or critical memory pressure or elevated swap usage, pausing new managed runs
 // until pressure returns to normal. When unconfigured or disconnected, it
@@ -236,7 +276,11 @@ func (c *MemguardClient) AdmissionErrorWithForge(forgeAvailable bool, forgeReaso
 }
 
 // admission is the memguard gate as it stands without Forge, with the pressure
-// level it was decided on.
+// level it was decided on. When connected to a memguard emitting versioned
+// tier fields (schema_version=1), MemguardClient acts as a pure consumer of
+// the daemon-computed tier and returns E_BUSY only on TierSevere. Legacy
+// unversioned daemons (schema_version=0) retain backward-compatible raw
+// pressure/swap gating during rollout. Unknown schema versions fail closed.
 func (c *MemguardClient) admission() (*Error, int) {
 	if c == nil {
 		return nil, memguardPressureNormal
@@ -247,10 +291,38 @@ func (c *MemguardClient) admission() (*Error, int) {
 	swapHot := c.swapHot
 	swapFrac := c.swapFrac
 	swapLimit := c.swapFracLimit
+	hasTier := c.hasTier
+	tier := c.tier
+	reasons := slices.Clone(c.reasons)
+	schemaErr := c.schemaErr
 	c.mu.Unlock()
 
 	if !connected {
 		return nil, level
+	}
+	if schemaErr != "" {
+		return &Error{
+			Code: ErrBusy,
+			Message: fmt.Sprintf(
+				"memguard IPC contract error (%s); new managed runs are paused until memguard and Manvi versions match",
+				schemaErr,
+			),
+			Retryable: true,
+		}, memguardPressureCritical
+	}
+	if hasTier {
+		if tier != hosttelemetry.TierSevere {
+			return nil, level
+		}
+		msg := "new managed runs are paused while host resource pressure is severe; retry once pressure clears"
+		if len(reasons) > 0 {
+			msg = fmt.Sprintf("%s (%s)", msg, strings.Join(reasons, "; "))
+		}
+		return &Error{
+			Code:      ErrBusy,
+			Message:   msg,
+			Retryable: true,
+		}, memguardPressureCritical
 	}
 	if level >= memguardPressureWarning {
 		return &Error{
@@ -515,6 +587,11 @@ func (c *MemguardClient) serveConn(conn net.Conn) {
 	c.connected = false
 	c.pressureLevel = memguardPressureNormal
 	c.swapHot = false
+	c.hasTier = false
+	c.tier = ""
+	c.rawTier = ""
+	c.reasons = nil
+	c.schemaErr = ""
 	c.conn = nil
 	c.send = nil
 	c.mu.Unlock()
@@ -524,26 +601,71 @@ func (c *MemguardClient) serveConn(conn net.Conn) {
 	<-writeDone
 }
 
+func (c *MemguardClient) applyTierContractLocked(ev memguardEvent) (logErr string, ok bool) {
+	if err := hosttelemetry.ValidateTierContract(ev.SchemaVersion, ev.Tier, ev.RawTier); err != nil {
+		msg := err.Error()
+		changed := c.schemaErr != msg
+		c.schemaErr = msg
+		c.hasTier = false
+		c.tier = ""
+		c.rawTier = ""
+		c.reasons = nil
+		if changed {
+			return msg, false
+		}
+		return "", false
+	}
+	c.schemaErr = ""
+	if ev.SchemaVersion == hosttelemetry.SnapshotSchemaVersion {
+		c.hasTier = true
+		c.tier = ev.Tier
+		if ev.RawTier != "" {
+			c.rawTier = ev.RawTier
+		} else {
+			c.rawTier = ev.Tier
+		}
+		c.reasons = slices.Clone(ev.Reasons)
+	} else {
+		c.hasTier = false
+		c.tier = ""
+		c.rawTier = ""
+		c.reasons = nil
+	}
+	return "", true
+}
+
 func (c *MemguardClient) handleEvent(ev memguardEvent) {
 	switch ev.Type {
 	case "pressure":
 		c.mu.Lock()
-		if ev.Level > 0 {
-			c.pressureLevel = ev.Level
+		logErr, ok := c.applyTierContractLocked(ev)
+		if ok {
+			if ev.Level > 0 {
+				c.pressureLevel = ev.Level
+			}
+			c.swapHot = ev.SwapHot
+			c.swapFrac = ev.SwapFrac
+			c.swapFracLimit = ev.SwapFracLimit
 		}
-		c.swapHot = ev.SwapHot
-		c.swapFrac = ev.SwapFrac
-		c.swapFracLimit = ev.SwapFracLimit
 		c.mu.Unlock()
+		if logErr != "" {
+			c.logf("refusing unsupported memguard event schema (version=%d, tier=%q): %s", ev.SchemaVersion, ev.Tier, logErr)
+		}
 	case "state":
 		c.mu.Lock()
-		if (ev.PressureOK == nil || *ev.PressureOK) && ev.Pressure > 0 {
-			c.pressureLevel = ev.Pressure
+		logErr, ok := c.applyTierContractLocked(ev)
+		if ok {
+			if (ev.PressureOK == nil || *ev.PressureOK) && ev.Pressure > 0 {
+				c.pressureLevel = ev.Pressure
+			}
+			c.swapHot = ev.SwapHot
+			c.swapFrac = ev.SwapFrac
+			c.swapFracLimit = ev.SwapFracLimit
 		}
-		c.swapHot = ev.SwapHot
-		c.swapFrac = ev.SwapFrac
-		c.swapFracLimit = ev.SwapFracLimit
 		c.mu.Unlock()
+		if logErr != "" {
+			c.logf("refusing unsupported memguard event schema (version=%d, tier=%q): %s", ev.SchemaVersion, ev.Tier, logErr)
+		}
 	case "pre_terminate":
 		c.mu.Lock()
 		handler := c.onPreTerm

@@ -25,13 +25,22 @@ const maxHostStateFileBytes = 64 << 10
 // space is always this steward's own statfs of DiskPath, whatever the
 // snapshot says, since the publisher measured a volume of its own choosing.
 func (s *HostResourceSteward) defaultSample(ctx context.Context) HostResourceSample {
+	sample, _ := s.sampleStateOrDirect(ctx)
+	return sample
+}
+
+func (s *HostResourceSteward) sampleStateOrDirect(ctx context.Context) (HostResourceSample, *hosttelemetry.HostSnapshot) {
 	if !s.cfg.DisableStateFile && s.cfg.StateFile != "" {
 		if snap, err := readHostStateSnapshot(s.cfg.StateFile, s.now(), s.cfg.StateMaxAge); err == nil {
+			if snap.HasDaemonTier() {
+				cp := snap.Clone()
+				return s.withOwnDiskFree(SampleFromSnapshot(snap)), &cp
+			}
 			s.mu.RLock()
 			last := s.lastObservedMS
 			s.mu.RUnlock()
 			if snap.SampledAtUnixMS > last {
-				return s.withOwnDiskFree(SampleFromSnapshot(snap))
+				return s.withOwnDiskFree(SampleFromSnapshot(snap)), nil
 			}
 		}
 	}
@@ -39,7 +48,7 @@ func (s *HostResourceSteward) defaultSample(ctx context.Context) HostResourceSam
 	if s.cfg.directSample != nil {
 		direct = s.cfg.directSample
 	}
-	return SampleFromSnapshot(direct(ctx, s.cfg.DiskPath))
+	return SampleFromSnapshot(direct(ctx, s.cfg.DiskPath)), nil
 }
 
 // withOwnDiskFree replaces a published snapshot's disk reading with a statfs
@@ -80,6 +89,9 @@ func readHostStateSnapshot(path string, now time.Time, maxAge time.Duration) (ho
 	var snap hosttelemetry.HostSnapshot
 	if err := json.Unmarshal(data, &snap); err != nil {
 		return hosttelemetry.HostSnapshot{}, fmt.Errorf("decode host state file %q: %w", path, err)
+	}
+	if err := hosttelemetry.ValidateTierContract(snap.SchemaVersion, snap.Tier, snap.RawTier); err != nil {
+		return hosttelemetry.HostSnapshot{}, fmt.Errorf("%w: %v", errHostStateUntrusted, err)
 	}
 	return snap, checkHostStateSampledAt(snap.SampledAtUnixMS, now, maxAge)
 }
