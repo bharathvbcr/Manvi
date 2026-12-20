@@ -365,6 +365,9 @@ func TestWorkToolsDecoupledFromGroupTaskIntoGroupWork(t *testing.T) {
 
 func TestSearchToolsLegacyDescriptionsGuideToCanonicalTools(t *testing.T) {
 	f := newFixture(t)
+	// The legacy code-graph tools are only offered with a reachable navigator.
+	f.reg.deps.Map = devmap.New(makeExecutableStub(t, t.TempDir(), "devmap"), f.root)
+	f.reopenSession()
 	res := f.payload("devcouncil_search_tools", map[string]any{"query": ""})
 	rawResults, _ := res["results"].([]any)
 	descByName := map[string]string{}

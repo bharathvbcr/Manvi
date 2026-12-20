@@ -6,11 +6,14 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/Manvi/manvi/mcp"
 )
 
 func TestCodeExtendedRecognizesRepoMapAndRejectsWriteKinds(t *testing.T) {
 	f := newFixtureRunner(t, &recordingRunner{})
+	f.reg.deps.Map = devmap.New(makeExecutableStub(t, t.TempDir(), "devmap"), f.root)
+	f.reopenSession()
 	var extSchema struct {
 		Properties struct {
 			Kind struct {

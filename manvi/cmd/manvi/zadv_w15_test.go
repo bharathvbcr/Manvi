@@ -374,6 +374,7 @@ func TestAdvW15HeadlessRunNeverCreatesTheLocalRepositoryRow(t *testing.T) {
 // 6. `manvi tools` in a repository with no skills reports the documented count.
 func TestAdvW15ManviToolsCountMatchesTheDocs(t *testing.T) {
 	t.Setenv("MANVI_PROJECT_ROOT", e2eRepo(t))
+	stubDevmapForTest(t)
 	var out bytes.Buffer
 	if err := listTools(&out, newTestRegistry(t)); err != nil {
 		t.Skipf("the native tool surface could not be built here: %v", err)

@@ -14,6 +14,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 
@@ -450,6 +452,52 @@ func mapClient(root string) *devmap.Client {
 // the binary does not speak MCP. Caller owns Close().
 func warmMapClient(root string) *devmap.Client {
 	c := mapClient(root)
+	c.EnableWarmMCP()
+	return c
+}
+
+// devmapDisabledByEnv reports whether the operator explicitly disabled devmap
+// via MANVI_MAP_BINARY (e.g. "off", "false", "none", "disabled", or "0").
+func devmapDisabledByEnv() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("MANVI_MAP_BINARY"))) {
+	case "0", "false", "off", "none", "disabled":
+		return true
+	}
+	return false
+}
+
+// devmapBinaryAvailable reports whether bin resolves to an executable devmap
+// binary on this host (either directly or on PATH).
+func devmapBinaryAvailable(bin string) bool {
+	bin = strings.TrimSpace(bin)
+	if bin == "" || bin == unresolvedTool("devmap") {
+		return false
+	}
+	switch strings.ToLower(bin) {
+	case "0", "false", "off", "none", "disabled":
+		return false
+	}
+	if filepath.Base(bin) == bin {
+		_, err := exec.LookPath(bin)
+		return err == nil
+	}
+	return isExecutableFile(bin)
+}
+
+// warmMapClientIfAvailable probes devmap availability once and returns a warm
+// client only when devmap is installed and not explicitly disabled. When devmap
+// is missing from PATH or disabled, it returns nil so the harness omits
+// code-graph tool schemas and prompt instructions rather than paying prompt
+// tokens for tools that always fail with executable-not-found.
+func warmMapClientIfAvailable(root string) *devmap.Client {
+	if devmapDisabledByEnv() {
+		return nil
+	}
+	bin := toolBinary("MANVI_MAP_BINARY", "devmap")
+	if !devmapBinaryAvailable(bin) {
+		return nil
+	}
+	c := devmap.New(bin, root)
 	c.EnableWarmMCP()
 	return c
 }

@@ -26,6 +26,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
+from external.manvi_tb_agent import (  # noqa: E402
+    parse_manvi_ndjson,
+)
 from mh.pool import (  # noqa: E402
     build_protocol_stamp,
 )
@@ -33,6 +36,10 @@ from mh.runtime import (  # noqa: E402
     build_summary,
     write_episode,
     write_json_atomic,
+)
+from mh.telemetry import (  # noqa: E402
+    empty_tool_call_telemetry,
+    merge_tool_call_telemetry,
 )
 
 DEFAULT_SUITE_NAME = "terminal-bench"
@@ -170,10 +177,28 @@ def _load_json_object(path: Path, label: str) -> Dict[str, Any]:
     return data
 
 
+def _load_ndjson_telemetry(base_dir: Path) -> Optional[Dict[str, Any]]:
+    """Parse tool_call_telemetry from a sibling manvi_stdout.ndjson if present."""
+    for cand in (
+        base_dir / "agent-logs" / "manvi_stdout.ndjson",
+        base_dir / "manvi_stdout.ndjson",
+    ):
+        if cand.is_file():
+            try:
+                parsed = parse_manvi_ndjson(cand.read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                return None
+            tel = parsed.get("tool_call_telemetry")
+            if isinstance(tel, dict):
+                return tel
+    return None
+
+
 def _find_trajectory_beside(input_dir: Path, trial: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """Look for an optional trajectory.json beside a trial directory."""
+    """Look for an optional trajectory.json (or manvi_stdout.ndjson) beside a trial directory."""
     task_id = trial.get("task_id")
     trial_name = trial.get("trial_name")
+    base: Optional[Path] = None
     candidates: List[Path] = []
     if isinstance(task_id, str) and isinstance(trial_name, str):
         base = input_dir / task_id / trial_name
@@ -181,15 +206,25 @@ def _find_trajectory_beside(input_dir: Path, trial: Dict[str, Any]) -> Optional[
             base / "agent-logs" / "trajectory.json",
             base / "trajectory.json",
         ])
+    traj: Optional[Dict[str, Any]] = None
     for cand in candidates:
         if cand.is_file():
             try:
                 data = json.loads(cand.read_text(encoding="utf-8"))
                 if isinstance(data, dict):
-                    return data
+                    traj = data
+                    break
             except (OSError, ValueError):
                 return None
-    return None
+    if base is not None and (traj is None or not isinstance(traj.get("tool_call_telemetry"), dict)):
+        ndjson_tel = _load_ndjson_telemetry(base)
+        if ndjson_tel is not None:
+            if traj is None:
+                traj = {"tool_call_telemetry": ndjson_tel}
+            else:
+                traj = dict(traj)
+                traj["tool_call_telemetry"] = ndjson_tel
+    return traj
 
 
 def load_terminal_bench_dir(
@@ -240,6 +275,14 @@ def load_terminal_bench_dir(
                 if tc.is_file():
                     traj = _load_json_object(tc, "trajectory.json")
                     break
+            if traj is None or not isinstance(traj.get("tool_call_telemetry"), dict):
+                ndjson_tel = _load_ndjson_telemetry(fpath.parent)
+                if ndjson_tel is not None:
+                    if traj is None:
+                        traj = {"tool_call_telemetry": ndjson_tel}
+                    else:
+                        traj = dict(traj)
+                        traj["tool_call_telemetry"] = ndjson_tel
             trials.append((trial, traj))
 
     if not trials:
@@ -508,6 +551,15 @@ def import_terminal_bench_run(
         if tool_errors is None and traj is not None:
             tool_errors = _coerce_nonneg_int(traj.get("tool_errors"))
 
+        raw_tc_tel = trial.get("tool_call_telemetry")
+        if not isinstance(raw_tc_tel, dict) and traj is not None:
+            raw_tc_tel = traj.get("tool_call_telemetry")
+        tool_call_telemetry: Optional[Dict[str, Any]] = None
+        if isinstance(raw_tc_tel, dict):
+            tool_call_telemetry = merge_tool_call_telemetry(
+                empty_tool_call_telemetry(), raw_tc_tel
+            )
+
         seed_val: Optional[int] = None
         if "seed" in trial and trial["seed"] is not None:
             if isinstance(trial["seed"], bool) or not isinstance(trial["seed"], int):
@@ -533,6 +585,8 @@ def import_terminal_bench_run(
             "tool_errors": tool_errors,
             "infra_errors": 0,
         }
+        if tool_call_telemetry is not None:
+            row["tool_call_telemetry"] = tool_call_telemetry
         if traj and traj.get("errors"):
             row["errors"] = list(traj["errors"])
 

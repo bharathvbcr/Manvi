@@ -184,6 +184,7 @@ func TestAdvToolResolverSweepRatchet(t *testing.T) {
 		"codingagent/codex.go":            "LookPath of toolBinary output",
 		"codingagent/agy.go":              "LookPath of toolBinary output, requires absolute",
 		"devcouncil/workspace.go":         "LookPath of the configured DevmapBinary",
+		"devcouncil/navigate.go":          "LookPath of the configured devmap binary only to probe availability for CodeMapConfigured(); nothing is executed from its result",
 		"internal/devmapext/devmapext.go": "LookPath of the configured devmap binary only to key the probe cache on the file that runs; nothing is started from its result",
 		"devcouncil/devbridge.go":         "operator-pinned env only",
 		"internal/waylodepr/waylodepr.go": "LookPath of MANVI_WAYLODE_WORKTREE_BINARY or waylode-worktree, for both the devcouncil_pr_* tools and the pr.* serve operations; the result must be absolute before exec, so cmd.Dir (the agent-writable root) cannot redirect it, and a process already underneath a waylode-worktree pr call (MANVI_WAYLODE_PR_ACTIVE) refuses before resolving anything",

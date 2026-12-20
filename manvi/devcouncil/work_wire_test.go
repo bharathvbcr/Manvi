@@ -44,7 +44,7 @@ func TestWorkBindingForKeepsAFittingIDAndDropsOthers(t *testing.T) {
 // child's registry, so it has to hold for every tool workTools registers and
 // for no other tool the catalogue carries.
 func TestIsWorkToolMatchesExactlyTheBoardTools(t *testing.T) {
-	r := agentSurfaceRegistry(&Registry{session: &Session{}})
+	r := agentSurfaceRegistry(t, &Registry{session: &Session{}})
 	board := map[string]bool{}
 	for _, tl := range r.workTools() {
 		board[tl.Schema.Name] = true

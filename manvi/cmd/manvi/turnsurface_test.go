@@ -14,6 +14,7 @@ import (
 )
 
 func TestBuildTurnSurfaceCoreOnlyExcludesExtendedAndDiscoveryAndRebuildsContainers(t *testing.T) {
+	stubDevmapForTest(t)
 	reg := newTestRegistry(t)
 	_, pipeline, err := nativeToolsWith(reg, nil)
 	if err != nil {
@@ -127,6 +128,7 @@ func TestBuildTurnSurfaceCoreOnlyExcludesExtendedAndDiscoveryAndRebuildsContaine
 }
 
 func TestTUITurnTransitionsDoNotMutateBasePipelineAndPreserveDynamicActivations(t *testing.T) {
+	stubDevmapForTest(t)
 	reg := newTestRegistry(t)
 	native, pipeline, err := nativeToolsWith(reg, nil)
 	if err != nil {
