@@ -225,6 +225,9 @@ for code, (exp_fm, exp_sr) in MANVI_EXIT_CODES.items():
     got_fm, got_sr = map_exit_code(code)
     check(f"exit code {code} maps cleanly", (got_fm, got_sr) == (exp_fm, exp_sr),
           f"got {(got_fm, got_sr)}")
+check("exit code 11 (verify_not_run) maps to failure_mode='none' and stop_reason='verify_not_run'",
+      map_exit_code(11) == ("none", "verify_not_run"),
+      str(map_exit_code(11)))
 check("timeout maps to agent_timeout/wall_timeout",
       map_exit_code(124, timed_out=True) == ("agent_timeout", "wall_timeout"))
 check("unknown exit code maps to unknown_agent_error",

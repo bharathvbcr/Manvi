@@ -4,6 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -63,14 +67,44 @@ func (r *Registry) navigationTools() []tools.Tool {
 	}
 }
 
-// CodeMapConfigured reports whether a navigator is attached at all.
+// CodeMapConfigured reports whether a usable navigator is attached.
 //
-// Asked by the prompt assembler, which has to decide whether to tell the model
-// to navigate by the code graph. The alternative was for the assembler to reach
-// into these dependencies itself, which would have put a second reader of
-// "is there a map" outside the package that owns the answer — and the two would
-// have disagreed the first time either changed.
-func (r *Registry) CodeMapConfigured() bool { return r.deps.Map != nil }
+// Returns false when no Map client is attached, when devmap is explicitly
+// disabled (e.g. "off", "false", "none", "disabled", "0"), or when the
+// configured binary cannot be resolved on $PATH or as an executable file.
+//
+// Asked by Tools() to decide whether to offer code-graph tool schemas and by
+// the prompt assembler to decide whether to tell the model to navigate by the
+// code graph.
+func (r *Registry) CodeMapConfigured() bool {
+	if r == nil || r.deps.Map == nil {
+		return false
+	}
+	return devmapBinaryReachable(r.deps.Map.Binary)
+}
+
+func devmapBinaryReachable(bin string) bool {
+	bin = strings.TrimSpace(bin)
+	if bin == "" {
+		bin = "devmap"
+	}
+	switch strings.ToLower(bin) {
+	case "0", "false", "off", "none", "disabled":
+		return false
+	}
+	if filepath.Base(bin) == bin {
+		_, err := exec.LookPath(bin)
+		return err == nil
+	}
+	info, err := os.Stat(bin)
+	if err != nil || info.IsDir() {
+		return false
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm()&0o111 == 0 {
+		return false
+	}
+	return true
+}
 
 // navigator returns the client, or an error phrased as the unavailability it is.
 func (r *Registry) navigator() (*devmap.Client, error) {

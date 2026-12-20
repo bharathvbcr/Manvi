@@ -51,7 +51,7 @@ MANVI_EXIT_CODES: Dict[int, Tuple[str, str]] = {
     4: ("unknown_agent_error", "no_answer"),
     5: ("unknown_agent_error", "unfinished"),
     10: ("unknown_agent_error", "verify_failed"),
-    11: ("unknown_agent_error", "verify_not_run"),
+    11: ("none", "verify_not_run"),
 }
 
 # The settings `manvi` actually reads for routing, as documented in
@@ -128,6 +128,7 @@ class ManviAgentResult:
     steps: int = 0
     tool_calls: int = 0
     tool_errors: int = 0
+    tool_call_telemetry: Dict[str, Any] = field(default_factory=dict)
     session_id: Optional[str] = None
     trajectory_path: Optional[str] = None
 
@@ -140,6 +141,36 @@ class ManviAgentResult:
                 timestamped_markers=list(self.timestamped_markers),
             )
         return self
+
+
+def _empty_tool_call_telemetry() -> Dict[str, Any]:
+    """Return a zeroed tool_call_telemetry dict matching bench/mh/telemetry.py."""
+    return {
+        "malformed_calls": 0,
+        "fallback_parses": 0,
+        "arguments_repaired": 0,
+        "duplicate_ids_refused": 0,
+        "reasoning_reclassified": 0,
+        "prefill_disproved": 0,
+        "unknown_kinds": 0,
+        "unknown_tool_errors": 0,
+        "disabled_tool_errors": 0,
+        "invalid_arg_errors": 0,
+        "execution_errors": 0,
+        "panicked": 0,
+        "malformed_exhausted": False,
+        "malformed_exhausted_reason": "",
+        "tool_surface_narrowed": False,
+        "fallback_formats": {},
+        "malformed_reasons": {},
+    }
+
+
+def _nonneg_int(val: Any) -> int:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return 0
+    n = int(val)
+    return n if n > 0 else 0
 
 
 def parse_manvi_ndjson(raw_stdout: str) -> Dict[str, Any]:
@@ -171,6 +202,10 @@ def parse_manvi_ndjson(raw_stdout: str) -> Dict[str, Any]:
     step_count = 0
     tool_calls = 0
     tool_errors = 0
+
+    summary_tel = _empty_tool_call_telemetry()
+    diag_tel = _empty_tool_call_telemetry()
+    fallback_call_ids: set = set()
 
     for line in (raw_stdout or "").splitlines():
         stripped = line.strip()
@@ -212,6 +247,9 @@ def parse_manvi_ndjson(raw_stdout: str) -> Dict[str, Any]:
             })
         elif kind == "tool.start":
             tool_calls += 1
+            cid = str(ev.get("call_id") or "")
+            if cid.startswith("call_fallback_"):
+                fallback_call_ids.add(cid)
             trajectory_steps.append({
                 "timestamp": at,
                 "source": "agent",
@@ -224,6 +262,9 @@ def parse_manvi_ndjson(raw_stdout: str) -> Dict[str, Any]:
             is_err = bool(ev.get("is_error"))
             if is_err:
                 tool_errors += 1
+            cid = str(ev.get("call_id") or "")
+            if cid.startswith("call_fallback_"):
+                fallback_call_ids.add(cid)
             trajectory_steps.append({
                 "timestamp": at,
                 "source": "tool",
@@ -265,6 +306,69 @@ def parse_manvi_ndjson(raw_stdout: str) -> Dict[str, Any]:
                 "degraded": ev.get("degraded") or [],
                 "bounce": ev.get("bounce", 0),
             })
+        elif kind == "diagnostic":
+            diag_type = str(ev.get("type") or "")
+            data = ev.get("data")
+            if isinstance(data, dict):
+                if diag_type == "tool/malformed":
+                    diag_tel["malformed_calls"] += 1
+                    reason = str(data.get("reason") or "").strip() or "malformed"
+                    diag_tel["malformed_reasons"][reason] = (
+                        diag_tel["malformed_reasons"].get(reason, 0) + 1
+                    )
+                elif diag_type == "tool/malformed_recovery":
+                    action = str(data.get("action") or "").strip()
+                    if action == "narrow_tool_surface":
+                        diag_tel["tool_surface_narrowed"] = True
+                    elif action == "exhausted":
+                        diag_tel["malformed_exhausted"] = True
+                        if data.get("reason") and not diag_tel["malformed_exhausted_reason"]:
+                            diag_tel["malformed_exhausted_reason"] = str(data["reason"])
+                elif diag_type == "llm/decoding_compensated":
+                    fmt = str(data.get("fallback_format") or "").strip()
+                    if fmt:
+                        diag_tel["fallback_parses"] += 1
+                        diag_tel["fallback_formats"][fmt] = (
+                            diag_tel["fallback_formats"].get(fmt, 0) + 1
+                        )
+                    if data.get("arguments_repaired"):
+                        diag_tel["arguments_repaired"] += 1
+                    if data.get("duplicate_ids_refused"):
+                        diag_tel["duplicate_ids_refused"] += 1
+                    if data.get("reasoning_reclassified"):
+                        diag_tel["reasoning_reclassified"] += 1
+                    if data.get("prefill_disproved"):
+                        diag_tel["prefill_disproved"] += 1
+                    unk = data.get("unknown_kinds")
+                    unk_n = len(unk) if isinstance(unk, list) else 0
+                    diag_tel["unknown_kinds"] += unk_n + _nonneg_int(data.get("unknown_kinds_more"))
+        elif kind == "run.summary":
+            for key in (
+                "malformed_calls",
+                "fallback_parses",
+                "arguments_repaired",
+                "duplicate_ids_refused",
+                "reasoning_reclassified",
+                "prefill_disproved",
+                "unknown_kinds",
+                "panicked",
+            ):
+                summary_tel[key] = max(summary_tel[key], _nonneg_int(ev.get(key)))
+            if ev.get("malformed_exhausted"):
+                summary_tel["malformed_exhausted"] = True
+            if ev.get("malformed_exhausted_reason") and not summary_tel["malformed_exhausted_reason"]:
+                summary_tel["malformed_exhausted_reason"] = str(ev["malformed_exhausted_reason"])
+            if ev.get("tool_surface_narrowed"):
+                summary_tel["tool_surface_narrowed"] = True
+            for map_key in ("malformed_reasons", "fallback_formats"):
+                raw_map = ev.get(map_key)
+                if isinstance(raw_map, dict):
+                    for mk, mv in raw_map.items():
+                        n = _nonneg_int(mv)
+                        if n:
+                            summary_tel[map_key][str(mk)] = max(
+                                summary_tel[map_key].get(str(mk), 0), n
+                            )
         elif kind == "error":
             msg = str(ev.get("text") or ev.get("detail") or "unknown error")
             errors.append(msg)
@@ -274,6 +378,38 @@ def parse_manvi_ndjson(raw_stdout: str) -> Dict[str, Any]:
                 "event_kind": kind,
                 "error": msg,
             })
+
+    tool_call_telemetry = _empty_tool_call_telemetry()
+    for key in (
+        "malformed_calls",
+        "arguments_repaired",
+        "duplicate_ids_refused",
+        "reasoning_reclassified",
+        "prefill_disproved",
+        "unknown_kinds",
+        "panicked",
+    ):
+        tool_call_telemetry[key] = max(summary_tel[key], diag_tel[key])
+    tool_call_telemetry["fallback_parses"] = max(
+        summary_tel["fallback_parses"],
+        diag_tel["fallback_parses"],
+        len(fallback_call_ids),
+    )
+    tool_call_telemetry["malformed_exhausted"] = bool(
+        summary_tel["malformed_exhausted"] or diag_tel["malformed_exhausted"]
+    )
+    tool_call_telemetry["malformed_exhausted_reason"] = (
+        summary_tel["malformed_exhausted_reason"] or diag_tel["malformed_exhausted_reason"]
+    )
+    tool_call_telemetry["tool_surface_narrowed"] = bool(
+        summary_tel["tool_surface_narrowed"] or diag_tel["tool_surface_narrowed"]
+    )
+    tool_call_telemetry["malformed_reasons"] = dict(
+        summary_tel["malformed_reasons"] or diag_tel["malformed_reasons"]
+    )
+    tool_call_telemetry["fallback_formats"] = dict(
+        summary_tel["fallback_formats"] or diag_tel["fallback_formats"]
+    )
 
     # Prefer turn.usage when emitted (manvi/ui/event.go: turn.usage is the
     # turn-level total, while step.usage is per-step; never sum both).
@@ -290,6 +426,7 @@ def parse_manvi_ndjson(raw_stdout: str) -> Dict[str, Any]:
         "steps_count": step_count,
         "tool_calls": tool_calls,
         "tool_errors": tool_errors,
+        "tool_call_telemetry": tool_call_telemetry,
         "total_input_tokens": total_input,
         "total_output_tokens": total_output,
         "reasoning_tokens": reasoning_tokens,
@@ -590,6 +727,7 @@ class ManviTerminalBenchAgent(_TBBaseAgent):
             steps=int(parsed["steps_count"]),
             tool_calls=int(parsed["tool_calls"]),
             tool_errors=int(parsed["tool_errors"]),
+            tool_call_telemetry=dict(parsed["tool_call_telemetry"]),
             session_id=parsed.get("session_id"),
             trajectory_path=traj_path_str,
         )
@@ -785,6 +923,7 @@ def run_smoke_suite(
                         "steps": res.steps,
                         "tool_calls": res.tool_calls,
                         "tool_errors": res.tool_errors,
+                        "tool_call_telemetry": dict(res.tool_call_telemetry),
                         "wall_s": res.wall_s,
                         "agent_started_at": started_iso,
                         "agent_ended_at": ended_iso,

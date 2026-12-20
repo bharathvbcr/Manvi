@@ -662,10 +662,12 @@ func (r *subAgentRunner) prepare(cfg *subAgentConfig, req devcouncil.SubAgentReq
 		} else {
 			wtMCP = mcp.NewDisabledManager(wtRoot, "no flag registry attached to worktree sub-agent")
 		}
-		wtMap := warmMapClient(wtRoot)
+		wtMap := warmMapClientIfAvailable(wtRoot)
 		closeWT := func() {
 			wtMCP.CloseAll()
-			_ = wtMap.Close()
+			if wtMap != nil {
+				_ = wtMap.Close()
+			}
 		}
 		wtNative, err := cfg.native.ForWorktree(devcouncil.WorktreeDeps{
 			Root:         wtRoot,

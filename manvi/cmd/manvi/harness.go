@@ -98,7 +98,7 @@ func buildNativeTools(reg *flags.Registry, approver ui.Approver, work *devcounci
 	// below exist. Until something attaches it the tool refuses, which is the
 	// behaviour that replaced it reporting completed work it never did.
 	subRunner := &subAgentRunner{}
-	mc := warmMapClient(root)
+	mc := warmMapClientIfAvailable(root)
 
 	native, err := devcouncil.New(devcouncil.Deps{
 		// Read from memguard's published host state on each call: this
@@ -139,7 +139,9 @@ func buildNativeTools(reg *flags.Registry, approver ui.Approver, work *devcounci
 		Work:                      work,
 	})
 	if err != nil {
-		_ = mc.Close()
+		if mc != nil {
+			_ = mc.Close()
+		}
 		_ = core.plugins.Close()
 		return nil, nil, err
 	}
@@ -148,7 +150,9 @@ func buildNativeTools(reg *flags.Registry, approver ui.Approver, work *devcounci
 	// result the session log writes to disk, goes through this.
 	pipeline.SetScrubber(armedClean(toolScrubber, toolResolver))
 	if err := native.Register(pipeline); err != nil {
-		_ = mc.Close()
+		if mc != nil {
+			_ = mc.Close()
+		}
 		_ = core.plugins.Close()
 		return nil, nil, err
 	}
@@ -166,7 +170,9 @@ func buildNativeTools(reg *flags.Registry, approver ui.Approver, work *devcounci
 	// ever called it until this teardown was registered.
 	onProcessExit(func() {
 		native.Close()
-		_ = mc.Close()
+		if mc != nil {
+			_ = mc.Close()
+		}
 		_ = core.plugins.Close()
 	})
 	rememberHarness(pipeline, subRunner, caps, core)

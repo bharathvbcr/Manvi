@@ -646,8 +646,12 @@ func (r *Registry) Tools() []tools.Tool {
 		},
 	}
 	// The repo-navigation tools, from the same index the write gate's
-	// neighbour rule reads.
-	set = append(set, r.navigationTools()...)
+	// neighbour rule reads. Contributes nothing when devmap is unavailable or
+	// disabled so the offered LLM tool surface never pays prompt tokens for
+	// tools that cannot run.
+	if r.CodeMapConfigured() {
+		set = append(set, r.navigationTools()...)
+	}
 	// Subagent orchestration tools.
 	set = append(set, r.subagentTools()...)
 	// MCP 2.0 and Open Plugin tools.

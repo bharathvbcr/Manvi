@@ -74,6 +74,7 @@ func TestCoreToolsOnlyTakesPrecedenceOverDynamicTools(t *testing.T) {
 func TestCodeMapAvailableFalseUnderCoreToolsOnly(t *testing.T) {
 	t.Chdir(e2eRepo(t))
 	t.Setenv("MANVI_HARNESS_INIT_ENABLED", "false")
+	stubDevmapForTest(t)
 	_, pipeline, err := nativeToolsWith(registryWith(t, nil), nil)
 	if err != nil {
 		t.Fatal(err)
