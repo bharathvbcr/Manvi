@@ -90,7 +90,7 @@ func (r *Registry) subagentTools() []tools.Tool {
 				`{"type":"object","properties":{"name":{"type":"string","description":"unique name for subagent type"},"role":{"type":"string","description":"role description"},"description":{"type":"string","description":"human-readable description"},"system_prompt":{"type":"string","description":"detailed system prompt"},"model":{"type":"string","description":"a tier, not a model id: basic, lite or heavy, at or below the role's ceiling (heavy when enable_write_tools is true, lite otherwise); model ids and providers are refused"},"tier":{"type":"string","description":"the dearest tier this role may run on: basic, lite or heavy, at or below its ceiling (heavy when enable_write_tools is true, lite otherwise); omit to take the ceiling"},"enable_mcp_tools":{"type":"boolean","description":"admit the mcp tool group; false takes it away from the child"},"enable_write_tools":{"type":"boolean","description":"false makes the child read-only"},"allowed_tools":{"type":"array","items":{"type":"string"},"description":"allowlist of tool names; it only ever removes, never widens what enable_write_tools and enable_mcp_tools permit"}},"required":["name","description","system_prompt"],"additionalProperties":false}`),
 			Group:             tools.GroupSubagent,
 			Handler:           r.defineSubagent,
-			OnValidationError: defineSubagentValidationError,
+			OnValidationError: r.defineSubagentValidationError,
 			Extended:          true,
 		},
 		tools.Tool{
@@ -179,7 +179,7 @@ func (r *Registry) defineSubagent(ctx context.Context, call tools.Call) tools.Re
 	if refusal := r.refuseDynamicRoles(); refusal != nil {
 		return *refusal
 	}
-	if refusal := refuseRetiredRoleKeys(call); refusal != nil {
+	if refusal := r.refuseRetiredRoleKeys(call); refusal != nil {
 		return *refusal
 	}
 	// A model's arguments decode into authoredRole, never into
@@ -279,8 +279,8 @@ func (a *authoredRole) decode(call tools.Call) *tools.Result {
 // defineSubagentValidationError preserves the custom retired-key and
 // write_exceptions refusal messages when schema validation rejects a
 // devcouncil_define_subagent call before the handler runs.
-func defineSubagentValidationError(_ context.Context, call tools.Call, errRes tools.Result) tools.Result {
-	if refusal := refuseRetiredRoleKeys(call); refusal != nil {
+func (r *Registry) defineSubagentValidationError(_ context.Context, call tools.Call, errRes tools.Result) tools.Result {
+	if refusal := r.refuseRetiredRoleKeys(call); refusal != nil {
 		return *refusal
 	}
 	var authored authoredRole
@@ -878,7 +878,7 @@ const unimplementedWorkspace = "this harness has no workspace isolation — " +
 // its own priors about what a sub-agent definition looks like — would be
 // ignored exactly as before. A retired permission has to say it is retired
 // once, out loud, or its removal is indistinguishable from the bug.
-func refuseRetiredRoleKeys(call tools.Call) *tools.Result {
+func (r *Registry) refuseRetiredRoleKeys(call tools.Call) *tools.Result {
 	if len(bytes.TrimSpace(call.Arguments)) == 0 {
 		return nil
 	}
@@ -893,7 +893,18 @@ func refuseRetiredRoleKeys(call tools.Call) *tools.Result {
 		return nil
 	}
 	if mode := strings.TrimSpace(retired.Workspace); mode != "" {
-		res := tools.Errorf("workspace %q is not supported: %s", mode, unimplementedWorkspace)
+		if r.deps.Workspaces != nil {
+			res := tools.Errorf(
+				"workspace %q is not supported on a role definition: workspace isolation is set per sub-agent invocation when dispatching, not on the role itself. "+
+					"Nothing was registered. Omit workspace here and pass %q or %q when dispatching instead",
+				mode, WorkspaceInherit, WorkspaceWorktree)
+			return &res
+		}
+		res := tools.Errorf(
+			"workspace %q is not supported: this harness has no workspace isolation configured — "+
+				"every sub-agent runs in the parent's working tree. Nothing was registered. "+
+				"Drop the field, or bound the child's writes with a task scope instead",
+			mode)
 		return &res
 	}
 	if retired.EnableSubagentTools != nil {

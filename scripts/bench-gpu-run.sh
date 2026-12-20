@@ -49,7 +49,7 @@ usage: scripts/bench-gpu-run.sh [options]
   --local-server-version <ver>            (optional operator version attestation)
   --repeat <N>                            (default: 5; must be >= 5 unless --allow-short-dry-run)
   --seed <N>                              (default: 0)
-  --harnesses <csv>                       (default: manvi,aider; opencode is refused)
+  --harnesses <csv>                       (default: manvi,aider; local peers: aider,pi,opencode,openhands,swe-agent)
   --schedule rotate|shuffle               (default: rotate)
   --tasks <csv>                           (default: all 19 tasks)
   --baseline <path>                       (default: bench/baselines/gpu-live/<runtime>.json)
@@ -119,17 +119,14 @@ if ! [[ "$SEED" =~ ^-?[0-9]+$ ]]; then
   exit 2
 fi
 
-# Validate harnesses: opencode is unverified and unconditionally refused;
-# paid competitor arms (claude, codex) require --allow-paid-spend.
+# Validate harnesses: all five locally runnable peers (aider, pi, opencode,
+# openhands, swe-agent) are capability-probed by manvibench; paid competitor
+# arms (claude, codex) require --allow-paid-spend.
 IFS=',' read -r -a harness_list <<< "$HARNESSES"
 for raw_h in "${harness_list[@]}"; do
   h="$(printf '%s' "$raw_h" | tr -d '[:space:]')"
   case "$h" in
-    manvi|manvi-cli|aider|pi) ;;
-    opencode)
-      echo "bench-gpu-run: refusing unverified harness 'opencode' (see manvi/cmd/manvibench/drivers.go)" >&2
-      exit 2
-      ;;
+    manvi|manvi-cli|aider|pi|opencode|openhands|swe-agent) ;;
     claude|codex)
       if (( ALLOW_PAID_SPEND == 0 )); then
         echo "bench-gpu-run: refusing paid competitor harness '$h' without explicit --allow-paid-spend" >&2
@@ -314,8 +311,8 @@ if unserved_zero_turn:
 PY
 
 # Enforce the full 8-metric white-box regression gate on Manvi cells (external
-# black-box competitor harnesses such as aider/claude/codex do not emit white-box
-# prompt/output token or tool-call decoding telemetry).
+# black-box competitor harnesses do not emit white-box prompt/output token or
+# tool-call decoding telemetry).
 compare_args=(
   --tag "$TAG"
   --reference-config manvi
@@ -323,6 +320,9 @@ compare_args=(
   --exclude __claude__
   --exclude __codex__
   --exclude __pi__
+  --exclude __opencode__
+  --exclude __openhands__
+  --exclude __swe-agent__
   --json-out "$GATE_JSON"
 )
 if (( NO_COVERAGE_AUDIT == 1 )); then

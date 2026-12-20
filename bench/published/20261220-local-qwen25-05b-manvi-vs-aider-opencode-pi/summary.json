@@ -1,0 +1,86 @@
+{
+ "schema_version": 1,
+ "run_id": "20261220-local-qwen25-05b-manvi-vs-aider-opencode-pi",
+ "run_date": "2026-12-20",
+ "session_id": "20261220-local-qwen25-05b-manvi-vs-aider-opencode-pi",
+ "title": "Local interleaved head-to-head (qwen2.5-0.5b-instruct, llama.cpp b13468): manvi vs aider, opencode, pi",
+ "provider": "local",
+ "report_path": "report.md",
+ "raw_paths": [
+  "head_to_head.json"
+ ],
+ "host": "linux/amd64 (redacted-host)",
+ "repeat_count": 2,
+ "interleaved": true,
+ "primary_statistic": "median",
+ "tools": {
+  "aider": {
+   "label": "Aider",
+   "version": "aider 0.86.1"
+  },
+  "manvi": {
+   "label": "MANVI (in-process)",
+   "version": "in-process"
+  },
+  "opencode": {
+   "label": "OpenCode",
+   "version": "1.19.6"
+  },
+  "pi": {
+   "label": "Pi",
+   "version": "0.73.1"
+  }
+ },
+ "corpora": [
+  {
+   "name": "classfix"
+  }
+ ],
+ "metrics": [
+  {
+   "corpus": "classfix",
+   "stage": "episode_wall",
+   "tool": "manvi",
+   "unit": "s",
+   "n": 2,
+   "min": 20.1,
+   "median": 20.4,
+   "max": 20.7
+  },
+  {
+   "corpus": "classfix",
+   "stage": "episode_wall",
+   "tool": "aider",
+   "unit": "s",
+   "n": 2,
+   "min": 23,
+   "median": 29,
+   "max": 35
+  },
+  {
+   "corpus": "classfix",
+   "stage": "episode_wall",
+   "tool": "opencode",
+   "unit": "s",
+   "n": 2,
+   "min": 35.1,
+   "median": 35.1,
+   "max": 35.1
+  },
+  {
+   "corpus": "classfix",
+   "stage": "episode_wall",
+   "tool": "pi",
+   "unit": "s",
+   "n": 2,
+   "min": 16.2,
+   "median": 25.6,
+   "max": 35
+  }
+ ],
+ "notes": [
+  "Model: qwen2.5-0.5b-instruct (provider=local, schedule=rotate, repeat=2)",
+  "Pass rates: manvi=0/2 (0.0%), aider=0/2 (0.0%), opencode=0/2 (0.0%), pi=0/2 (0.0%)",
+  "Local runtime: llama.cpp b13468"
+ ]
+}

@@ -76,10 +76,10 @@ func TestCentralArgValidationRegistryContract(t *testing.T) {
 		}
 		covered++
 		t.Run(spec.Name, func(t *testing.T) {
-			assertRejected(t, spec.Name, []string{spec.Name, "--bogus-flag-xyz"}, `unknown option "--bogus-flag-xyz"`)
+			assertRejected(t, spec.Name, []string{spec.Name, "--bogus-flag-xyz"}, `unknown flag "--bogus-flag-xyz"`)
 
 			if !specAcceptsFlag(spec.CLIFlags, "json") {
-				assertRejected(t, spec.Name, []string{spec.Name, "--json"}, `unknown option "--json"`)
+				assertRejected(t, spec.Name, []string{spec.Name, "--json"}, `unknown flag "--json"`)
 			}
 
 			if len(spec.Subcommands) == 0 && spec.MaxPositional >= 0 {
@@ -92,9 +92,9 @@ func TestCentralArgValidationRegistryContract(t *testing.T) {
 
 			for _, sub := range spec.Subcommands {
 				t.Run(sub.Name, func(t *testing.T) {
-					assertRejected(t, spec.Name, []string{spec.Name, sub.Name, "--bogus-flag-xyz"}, `unknown option "--bogus-flag-xyz"`)
+					assertRejected(t, spec.Name, []string{spec.Name, sub.Name, "--bogus-flag-xyz"}, `unknown flag "--bogus-flag-xyz"`)
 					if !specAcceptsFlag(sub.CLIFlags, "json") {
-						assertRejected(t, spec.Name, []string{spec.Name, sub.Name, "--json"}, `unknown option "--json"`)
+						assertRejected(t, spec.Name, []string{spec.Name, sub.Name, "--json"}, `unknown flag "--json"`)
 					}
 					if sub.MaxPositional >= 0 {
 						argv := []string{spec.Name, sub.Name}
@@ -127,8 +127,8 @@ func TestProbeFlagValidationBeforeCredentialResolution(t *testing.T) {
 			t.Fatalf("unexpected stdout: %q", out.String())
 		}
 		stderr := notes.String()
-		if !strings.Contains(stderr, `unknown option "--modle"`) || !strings.Contains(stderr, "(see: manvi probe --help)") {
-			t.Fatalf("stderr = %q, want unknown option and probe help hint", stderr)
+		if !strings.Contains(stderr, `unknown flag "--modle"`) || !strings.Contains(stderr, "(see: manvi probe --help)") {
+			t.Fatalf("stderr = %q, want unknown flag and probe help hint", stderr)
 		}
 		if strings.Contains(stderr, "cannot probe") || strings.Contains(stderr, "credential") {
 			t.Fatalf("probe reached credential lookup despite mistyped flag: %q", stderr)

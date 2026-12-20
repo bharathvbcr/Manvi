@@ -77,7 +77,8 @@ func ParseArgs(spec CommandSpec, args []string) (ParsedArgs, error) {
 			if !matched {
 				if !spec.AllowBare {
 					if isFlagToken(args[0]) {
-						return ParsedArgs{}, fmt.Errorf("unknown option %q %s", args[0], helpHint)
+						flagPart, _, _ := strings.Cut(args[0], "=")
+						return ParsedArgs{}, fmt.Errorf("unknown flag %q %s", flagPart, helpHint)
 					}
 					return ParsedArgs{}, fmt.Errorf("unknown %s subcommand %q (%s) %s",
 						spec.Name, args[0], strings.Join(subNames, ", "), helpHint)
@@ -112,11 +113,11 @@ func ParseArgs(spec CommandSpec, args []string) (ParsedArgs, error) {
 			flagPart, eqVal, hasEq := strings.Cut(arg, "=")
 			fl, ok := lookup[flagPart]
 			if !ok {
-				return ParsedArgs{}, fmt.Errorf("unknown option %q %s", arg, helpHint)
+				return ParsedArgs{}, fmt.Errorf("unknown flag %q %s", flagPart, helpHint)
 			}
 			if fl.Value == "" {
 				if hasEq {
-					return ParsedArgs{}, fmt.Errorf("option %q does not take a value %s", flagPart, helpHint)
+					return ParsedArgs{}, fmt.Errorf("flag %s does not take a value %s", flagPart, helpHint)
 				}
 				if parsed.BoolFlags == nil {
 					parsed.BoolFlags = make(map[string]bool)
@@ -131,8 +132,8 @@ func ParseArgs(spec CommandSpec, args []string) (ParsedArgs, error) {
 				parsed.StringFlags[fl.Name] = eqVal
 				continue
 			}
-			if i+1 >= len(rest) {
-				return ParsedArgs{}, fmt.Errorf("option %q requires a value %s", flagPart, helpHint)
+			if i+1 >= len(rest) || rest[i+1] == "--" {
+				return ParsedArgs{}, fmt.Errorf("flag %s requires a value %s", flagPart, helpHint)
 			}
 			i++
 			if parsed.StringFlags == nil {
@@ -151,6 +152,9 @@ func ParseArgs(spec CommandSpec, args []string) (ParsedArgs, error) {
 		return ParsedArgs{}, fmt.Errorf("missing required argument %s", helpHint)
 	}
 	if maxPos >= 0 && len(parsed.Positional) > maxPos {
+		if usageLine != "" {
+			return ParsedArgs{}, fmt.Errorf("unexpected argument %q\nusage: %s %s", parsed.Positional[maxPos], usageLine, helpHint)
+		}
 		return ParsedArgs{}, fmt.Errorf("unexpected argument %q %s", parsed.Positional[maxPos], helpHint)
 	}
 

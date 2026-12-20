@@ -16,11 +16,11 @@
  "tools": {
   "manvi": {
    "label": "MANVI (in-process)",
-   "version": "in-process"
+   "version": "8f8b61c36a1d"
   },
   "manvi-cli": {
    "label": "MANVI CLI",
-   "version": "manvi"
+   "version": "8f8b61c36a1d"
   }
  },
  "corpora": [
