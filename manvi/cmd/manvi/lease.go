@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
+	"github.com/bharathvbcr/Manvi/manvi/internal/clidocs"
 )
 
 // --- lease ---
@@ -18,6 +19,18 @@ import (
 // stdout, so statusFor maps this to exit status 1 without writing a duplicate
 // line to stderr.
 var errLeaseConflict = errors.New("lease held by another owner")
+
+// leaseAcquireFlags are the flags `manvi lease acquire` accepts. Acquire is
+// parsed by parseInterleavedFlags, the same clidocs-driven parser `check` and
+// `allow` use, so all three name an unknown flag and a missing value alike.
+var leaseAcquireFlags = []clidocs.CLIFlagSpec{
+	{
+		Name:  "ttl",
+		Value: "DURATION",
+	},
+}
+
+const leaseAcquireUsage = "usage: manvi lease acquire TASK OWNER [--ttl 15m]"
 
 type leaseOptions struct {
 	sub    string
@@ -51,18 +64,18 @@ func parseLeaseArgs(args []string) (leaseOptions, error) {
 		return leaseOptions{sub: "list"}, nil
 
 	case "acquire":
-		parsed, err := parseStrictArgs("lease", rest, nil, []string{"--ttl"})
+		values, positional, err := parseInterleavedFlags(rest, leaseAcquireFlags)
 		if err != nil {
-			return leaseOptions{}, err
+			return leaseOptions{}, fmt.Errorf("%w (see: manvi lease --help)\n%s", err, leaseAcquireUsage)
 		}
-		if len(parsed.positional) < 2 {
-			return leaseOptions{}, errors.New("usage: manvi lease acquire TASK OWNER [--ttl 15m]")
+		if len(positional) < 2 {
+			return leaseOptions{}, errors.New(leaseAcquireUsage)
 		}
-		if len(parsed.positional) > 2 {
-			return leaseOptions{}, unexpectedArgError("lease", parsed.positional[2])
+		if len(positional) > 2 {
+			return leaseOptions{}, fmt.Errorf("%w\n%s", unexpectedArgError("lease", positional[2]), leaseAcquireUsage)
 		}
 		ttl := 15 * time.Minute
-		if rawTTL := parsed.values["--ttl"]; rawTTL != "" {
+		if rawTTL, ok := values["ttl"]; ok {
 			parsedTTL, err := time.ParseDuration(rawTTL)
 			if err != nil {
 				return leaseOptions{}, fmt.Errorf("--ttl %q: %w", rawTTL, err)
@@ -71,8 +84,8 @@ func parseLeaseArgs(args []string) (leaseOptions, error) {
 		}
 		return leaseOptions{
 			sub:    "acquire",
-			taskID: parsed.positional[0],
-			owner:  parsed.positional[1],
+			taskID: positional[0],
+			owner:  positional[1],
 			ttl:    ttl,
 		}, nil
 

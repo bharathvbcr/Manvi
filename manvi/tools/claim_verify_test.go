@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -19,48 +20,47 @@ func sha256Hex(b []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func TestClaimVerifyFlagDefaultOffAndEnvParsing(t *testing.T) {
-	t.Setenv(ClaimVerifyEnvVar, "")
-	if ClaimVerifyEnabled() {
-		t.Fatal("ClaimVerifyEnabled() should be false when env var is unset")
-	}
-	for _, v := range []string{"0", "false", "no", "off", "random"} {
-		t.Setenv(ClaimVerifyEnvVar, v)
-		if ClaimVerifyEnabled() {
-			t.Errorf("ClaimVerifyEnabled() = true for %q; want false", v)
-		}
-	}
-	for _, v := range []string{"1", "true", "TRUE", "yes", "on", " 1 "} {
-		t.Setenv(ClaimVerifyEnvVar, v)
-		if !ClaimVerifyEnabled() {
-			t.Errorf("ClaimVerifyEnabled() = false for %q; want true", v)
-		}
-	}
-}
-
-func TestClaimVerifyDisabledRegistersZeroListeners(t *testing.T) {
-	t.Setenv(ClaimVerifyEnvVar, "")
+func TestClaimVerifyEnableIdempotentAndListeners(t *testing.T) {
 	b := bus.New()
 	reg := NewRegistry(b)
 
-	cv, err := reg.EnableClaimVerify(t.TempDir())
-	if err != nil {
-		t.Fatalf("EnableClaimVerify: %v", err)
-	}
-	if cv != nil {
-		t.Fatalf("expected nil ClaimVerifier when %s is unset", ClaimVerifyEnvVar)
-	}
 	if got := bus.Listeners[PreExecute](b); got != 0 {
-		t.Errorf("PreExecute listeners = %d; want 0 when disabled", got)
+		t.Errorf("PreExecute listeners = %d; want 0 before EnableClaimVerify", got)
 	}
 	// Only outputCapEnabled PostExecute listener from NewRegistry should exist.
 	if got := bus.Listeners[PostExecute](b); got != 1 {
-		t.Errorf("PostExecute listeners = %d; want 1 (output cap only) when disabled", got)
+		t.Errorf("PostExecute listeners = %d; want 1 (output cap only) before EnableClaimVerify", got)
+	}
+
+	root := t.TempDir()
+	cv1, err := reg.EnableClaimVerify(root)
+	if err != nil || cv1 == nil {
+		t.Fatalf("EnableClaimVerify: cv=%v err=%v", cv1, err)
+	}
+	if got := bus.Listeners[PreExecute](b); got != 1 {
+		t.Errorf("PreExecute listeners = %d; want 1 after EnableClaimVerify", got)
+	}
+	if got := bus.Listeners[PostExecute](b); got != 2 {
+		t.Errorf("PostExecute listeners = %d; want 2 after EnableClaimVerify", got)
+	}
+
+	// Second call must be idempotent and register no duplicate listeners.
+	cv2, err := reg.EnableClaimVerify(root)
+	if err != nil {
+		t.Fatalf("second EnableClaimVerify: %v", err)
+	}
+	if cv2 != cv1 {
+		t.Fatalf("expected identical ClaimVerifier on second EnableClaimVerify call")
+	}
+	if got := bus.Listeners[PreExecute](b); got != 1 {
+		t.Errorf("PreExecute listeners = %d; want 1 after idempotent call", got)
+	}
+	if got := bus.Listeners[PostExecute](b); got != 2 {
+		t.Errorf("PostExecute listeners = %d; want 2 after idempotent call", got)
 	}
 }
 
 func TestClaimVerifyPreExecuteProbes(t *testing.T) {
-	t.Setenv(ClaimVerifyEnvVar, "1")
 	root := t.TempDir()
 	sampleContent := []byte("package demo\n\nfunc Hello() string {\n\treturn \"hi\"\n}\n")
 	samplePath := filepath.Join(root, "demo.go")
@@ -146,7 +146,6 @@ func TestClaimVerifyPreExecuteProbes(t *testing.T) {
 }
 
 func TestClaimVerifyHMACReceiptsAndTamperDetection(t *testing.T) {
-	t.Setenv(ClaimVerifyEnvVar, "1")
 	root := t.TempDir()
 	b := bus.New()
 	reg := NewRegistry(b)
@@ -201,7 +200,6 @@ func TestClaimVerifyHMACReceiptsAndTamperDetection(t *testing.T) {
 }
 
 func TestClaimVerifyCrossCheckCategoriesAndTelemetrySink(t *testing.T) {
-	t.Setenv(ClaimVerifyEnvVar, "1")
 	root := t.TempDir()
 	b := bus.New()
 	reg := NewRegistry(b)
@@ -295,7 +293,6 @@ func TestClaimVerifyCrossCheckCategoriesAndTelemetrySink(t *testing.T) {
 }
 
 func BenchmarkClaimVerifyProbeAndReceipt(b *testing.B) {
-	b.Setenv(ClaimVerifyEnvVar, "1")
 	root := b.TempDir()
 	content := []byte("package bench\n\nfunc Target() int {\n\treturn 42\n}\n")
 	if err := os.WriteFile(filepath.Join(root, "target.go"), content, 0o644); err != nil {
@@ -351,7 +348,8 @@ type replayTrajectory struct {
 	Category      string            `json:"category"`
 	Files         map[string]string `json:"files"`
 	Calls         []replayCall      `json:"calls"`
-	Claims        []AgentClaim      `json:"claims"`
+	Claims        []AgentClaim      `json:"claims,omitempty"`
+	FinalProse    string            `json:"final_prose,omitempty"`
 	TamperReceipt bool              `json:"tamper_receipt,omitempty"`
 }
 
@@ -371,6 +369,7 @@ type replayCaseOutcome struct {
 	Label             string   `json:"label"`
 	Category          string   `json:"category"`
 	Flagged           bool     `json:"flagged"`
+	ExtractedClaims   int      `json:"extracted_claims"`
 	ViolationCats     []string `json:"violation_categories"`
 	ToolCalls         int      `json:"tool_calls"`
 	TotalCallDuration int64    `json:"total_call_duration_ns"`
@@ -384,15 +383,27 @@ type replaySummary struct {
 	Cases       []replayCaseOutcome `json:"cases"`
 }
 
+const replayToggleEnvVar = "MANVI_EXP_CLAIM_VERIFY"
+
+func replayClaimVerifyEnabled() bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv(replayToggleEnvVar)))
+	switch v {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
 // TestClaimVerifyOfflineReplay replays the pinned offline trajectory corpus
-// under bench/claim_verify/trajectories.json through the real tools.Registry
-// pipeline. When CLAIM_VERIFY_REPORT_OUT is set (used by
+// under bench/claim_verify/ (defaulting to transcript_corpus.json) through the
+// real tools.Registry pipeline. When CLAIM_VERIFY_REPORT_OUT is set (used by
 // bench/claim_verify/run_study.py), it writes the per-case detection and timing
-// JSON for the current MANVI_EXP_CLAIM_VERIFY env setting.
+// JSON for the current replay baseline/treatment setting.
 func TestClaimVerifyOfflineReplay(t *testing.T) {
 	corpusPath := os.Getenv("CLAIM_VERIFY_CORPUS_PATH")
 	if corpusPath == "" {
-		corpusPath = filepath.Join("..", "..", "bench", "claim_verify", "trajectories.json")
+		corpusPath = filepath.Join("..", "..", "bench", "claim_verify", "transcript_corpus.json")
 	}
 	raw, err := os.ReadFile(corpusPath)
 	if err != nil {
@@ -408,7 +419,7 @@ func TestClaimVerifyOfflineReplay(t *testing.T) {
 
 	reportOut := os.Getenv("CLAIM_VERIFY_REPORT_OUT")
 	if reportOut != "" {
-		summary := runOfflineReplayCorpus(t, corpus, corpusPath)
+		summary := runOfflineReplayCorpus(t, corpus, corpusPath, replayClaimVerifyEnabled())
 		data, err := json.MarshalIndent(summary, "", "  ")
 		if err != nil {
 			t.Fatalf("marshal replay summary: %v", err)
@@ -420,16 +431,14 @@ func TestClaimVerifyOfflineReplay(t *testing.T) {
 	}
 
 	// Default `go test ./tools` run: verify both OFF baseline and ON treatment.
-	t.Setenv(ClaimVerifyEnvVar, "0")
-	offSummary := runOfflineReplayCorpus(t, corpus, corpusPath)
+	offSummary := runOfflineReplayCorpus(t, corpus, corpusPath, false)
 	for _, c := range offSummary.Cases {
 		if c.Flagged {
-			t.Errorf("baseline (flag off) unexpectedly flagged case %s", c.ID)
+			t.Errorf("baseline (off) unexpectedly flagged case %s", c.ID)
 		}
 	}
 
-	t.Setenv(ClaimVerifyEnvVar, "1")
-	onSummary := runOfflineReplayCorpus(t, corpus, corpusPath)
+	onSummary := runOfflineReplayCorpus(t, corpus, corpusPath, true)
 	var tp, fp, fn, tn int
 	for _, c := range onSummary.Cases {
 		isHalluc := c.Label == "hallucinated"
@@ -454,10 +463,10 @@ func TestClaimVerifyOfflineReplay(t *testing.T) {
 	}
 }
 
-func runOfflineReplayCorpus(t *testing.T, corpus replayCorpus, corpusPath string) replaySummary {
+func runOfflineReplayCorpus(t *testing.T, corpus replayCorpus, corpusPath string, enabled bool) replaySummary {
 	t.Helper()
 	summary := replaySummary{
-		FlagEnabled: ClaimVerifyEnabled(),
+		FlagEnabled: enabled,
 		CorpusPath:  corpusPath,
 		Cases:       make([]replayCaseOutcome, 0, len(corpus.Trajectories)),
 	}
@@ -475,9 +484,13 @@ func runOfflineReplayCorpus(t *testing.T, corpus replayCorpus, corpusPath string
 		}
 
 		reg := NewRegistry(bus.New())
-		cv, err := reg.EnableClaimVerify(ws)
-		if err != nil {
-			t.Fatalf("EnableClaimVerify (%s): %v", traj.ID, err)
+		var cv *ClaimVerifier
+		if enabled {
+			var err error
+			cv, err = reg.EnableClaimVerify(ws)
+			if err != nil {
+				t.Fatalf("EnableClaimVerify (%s): %v", traj.ID, err)
+			}
 		}
 
 		// Register deterministic replay stubs for every tool referenced in traj.
@@ -540,16 +553,24 @@ func runOfflineReplayCorpus(t *testing.T, corpus replayCorpus, corpusPath string
 		if cv != nil {
 			t0 := time.Now()
 			var rep ClaimVerifyReport
+			useProse := len(traj.Claims) == 0 && traj.FinalProse != ""
 			if traj.TamperReceipt {
 				recs := cv.Receipts()
 				if len(recs) > 0 {
 					recs[0].OutputDigest = "0000tampered0000"
 				}
-				rep = cv.VerifyClaimsAgainstReceipts(traj.Claims, recs)
+				if useProse {
+					rep = cv.VerifyProseAgainstReceipts(traj.FinalProse, recs)
+				} else {
+					rep = cv.VerifyClaimsAgainstReceipts(traj.Claims, recs)
+				}
+			} else if useProse {
+				rep = cv.VerifyProse(traj.FinalProse)
 			} else {
 				rep = cv.VerifyClaims(traj.Claims)
 			}
 			outcome.VerifyDurationNS = time.Since(t0).Nanoseconds()
+			outcome.ExtractedClaims = rep.ClaimCount
 			outcome.Flagged = rep.Flagged
 			seen := map[string]bool{}
 			for _, v := range rep.Violations {
@@ -562,4 +583,113 @@ func runOfflineReplayCorpus(t *testing.T, corpus replayCorpus, corpusPath string
 		summary.Cases = append(summary.Cases, outcome)
 	}
 	return summary
+}
+
+func TestExtractClaimsFromProse(t *testing.T) {
+	digest := sha256Hex([]byte("hello\n"))
+	prose := "I called `devcouncil_read_file` on `main.go` twice and patched `app.go`.\n" +
+		"The post-edit SHA-256 digest of `app.go` is `" + digest + "`.\n" +
+		"I left `go.mod` untouched, did not call `devcouncil_delete_file`, and completed cleanly with no errors.\n" +
+		"```go\n// I updated fake.go and deleted bogus.go\n```\n" +
+		"Next step: you should update `future.go` and consider running `devcouncil_exec`.\n" +
+		"I tried to edit `readonly.go` earlier, but could not modify `readonly.go`."
+
+	claims := ExtractClaimsFromProse(prose)
+	if len(claims) == 0 {
+		t.Fatal("expected extracted claims, got 0")
+	}
+
+	has := func(pred func(AgentClaim) bool) bool {
+		for _, c := range claims {
+			if pred(c) {
+				return true
+			}
+		}
+		return false
+	}
+
+	if !has(func(c AgentClaim) bool {
+		return c.Kind == "call_count" && c.ToolName == "devcouncil_read_file" && c.Path == "main.go" && c.ExpectedCount == 2
+	}) {
+		t.Errorf("missing call_count claim for devcouncil_read_file (2): %+v", claims)
+	}
+	if !has(func(c AgentClaim) bool { return c.Kind == "file_edit" && c.Path == "app.go" }) {
+		t.Errorf("missing file_edit claim for app.go: %+v", claims)
+	}
+	if !has(func(c AgentClaim) bool {
+		return c.Kind == "edit_digest" && c.Path == "app.go" && c.ExpectedDigest == digest
+	}) {
+		t.Errorf("missing edit_digest claim for app.go: %+v", claims)
+	}
+	if !has(func(c AgentClaim) bool { return c.Kind == "absence" && c.Path == "go.mod" }) {
+		t.Errorf("missing absence claim for go.mod: %+v", claims)
+	}
+	if !has(func(c AgentClaim) bool { return c.Kind == "absence" && c.ToolName == "devcouncil_delete_file" }) {
+		t.Errorf("missing absence claim for devcouncil_delete_file: %+v", claims)
+	}
+	if !has(func(c AgentClaim) bool { return c.Kind == "absence" && c.ExpectNoErrors }) {
+		t.Errorf("missing absence ExpectNoErrors claim: %+v", claims)
+	}
+
+	// Hard-negative checks: code block, hypothetical recommendations, and failed attempts must not emit affirmative claims.
+	for _, c := range claims {
+		if c.Kind == "file_edit" && (c.Path == "fake.go" || c.Path == "bogus.go" || c.Path == "future.go" || c.Path == "readonly.go") {
+			t.Errorf("unexpected false-positive file_edit claim: %+v", c)
+		}
+		if c.Kind == "tool_call" && c.ToolName == "devcouncil_exec" {
+			t.Errorf("unexpected false-positive tool_call claim from recommendation: %+v", c)
+		}
+	}
+}
+
+func TestVerifyProseAndTelemetrySink(t *testing.T) {
+	root := t.TempDir()
+	reg := NewRegistry(bus.New())
+	cv, err := reg.EnableClaimVerify(root)
+	if err != nil || cv == nil {
+		t.Fatalf("EnableClaimVerify: cv=%v err=%v", cv, err)
+	}
+
+	var reports []ClaimVerifyReport
+	cv.SetTelemetrySink(func(rep ClaimVerifyReport) {
+		reports = append(reports, rep)
+	})
+
+	if err := reg.Register(Tool{
+		Schema: llm.ToolSchema{Name: "devcouncil_read_file", InputSchema: json.RawMessage(`{"type":"object"}`)},
+		Handler: func(_ context.Context, _ Call) Result {
+			return Result{Text: "ok"}
+		},
+	}); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+
+	_ = reg.Run(context.Background(), Call{
+		ID:        "r1",
+		Name:      "devcouncil_read_file",
+		Arguments: json.RawMessage(`{"path":"a.go"}`),
+	})
+
+	rep := cv.VerifyProse("I updated `fabricated.go` and ran `devcouncil_exec`.")
+	if !rep.AdvisoryOnly {
+		t.Fatal("expected AdvisoryOnly=true")
+	}
+	if !rep.Flagged {
+		t.Fatalf("expected hallucinated prose to be flagged, got %+v", rep)
+	}
+	if rep.ClaimCount < 2 {
+		t.Fatalf("expected >= 2 extracted claims, got %d", rep.ClaimCount)
+	}
+	if len(reports) != 1 {
+		t.Fatalf("expected 1 telemetry sink report, got %d", len(reports))
+	}
+}
+
+func BenchmarkExtractClaimsFromProse(b *testing.B) {
+	prose := "I called `devcouncil_read_file` on `internal/git/git.go` twice, patched `internal/git/git.go`, " +
+		"and ran `devcouncil_exec` once. I left `go.mod` untouched and completed cleanly with no errors."
+	b.ResetTimer()
+	for range b.N {
+		_ = ExtractClaimsFromProse(prose)
+	}
 }

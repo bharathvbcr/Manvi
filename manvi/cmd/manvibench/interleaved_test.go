@@ -414,6 +414,10 @@ if [ "${1:-}" = "--version" ]; then
   echo "pi 0.0.0-mock"
   exit 0
 fi
+if [ "${1:-}" = "--help" ]; then
+  echo "Usage: pi --print --provider <name> --model <id>"
+  exit 0
+fi
 if [ -n "${ANTHROPIC_API_KEY:-}" ]; then
   echo "LEAKED_CREDENTIAL" >&2
   exit 99

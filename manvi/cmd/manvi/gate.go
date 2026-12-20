@@ -94,9 +94,18 @@ func check(ctx context.Context, out io.Writer, g *gate.Gate, args []string) erro
 	if len(args) == 0 {
 		return usageErr
 	}
-	cmdStr, positional := takeFlagValue(args, clidocs.CheckFlagCmd.Flag())
-	taskID, positional := takeFlagValue(positional, clidocs.CheckFlagTask.Flag())
-	positional = stripFlagTerminator(positional)
+	parsed, positional, err := parseInterleavedFlags(args, clidocs.CheckFlags)
+	if err != nil {
+		return fmt.Errorf("%w\n%s", err, usageErr)
+	}
+	cmdStr, hasCmd := parsed[clidocs.CheckFlagCmd.Name]
+	taskID := parsed[clidocs.CheckFlagTask.Name]
+	if hasCmd && len(positional) > 0 {
+		return fmt.Errorf("cannot combine %s with a positional path\n%s", clidocs.CheckFlagCmd.Flag(), usageErr)
+	}
+	if len(positional) > 1 {
+		return fmt.Errorf("unexpected extra argument %q\n%s", positional[1], usageErr)
+	}
 	if cmdStr == "" && len(positional) == 0 {
 		return usageErr
 	}
@@ -164,10 +173,19 @@ func allow(ctx context.Context, out io.Writer, g *gate.Gate, args []string) erro
 	if len(args) == 0 {
 		return usageErr
 	}
-	reason, positional := takeFlagValue(args, clidocs.AllowFlagReason.Flag())
-	taskID, positional := takeFlagValue(positional, clidocs.AllowFlagTask.Flag())
-	cmdStr, positional := takeFlagValue(positional, clidocs.AllowFlagCmd.Flag())
-	positional = stripFlagTerminator(positional)
+	parsed, positional, err := parseInterleavedFlags(args, clidocs.AllowFlags)
+	if err != nil {
+		return fmt.Errorf("%w\n%s", err, usageErr)
+	}
+	reason := parsed[clidocs.AllowFlagReason.Name]
+	taskID := parsed[clidocs.AllowFlagTask.Name]
+	cmdStr, hasCmd := parsed[clidocs.AllowFlagCmd.Name]
+	if hasCmd && len(positional) > 0 {
+		return fmt.Errorf("cannot combine %s with a positional path\n%s", clidocs.AllowFlagCmd.Flag(), usageErr)
+	}
+	if len(positional) > 1 {
+		return fmt.Errorf("unexpected extra argument %q\n%s", positional[1], usageErr)
+	}
 	if cmdStr == "" && len(positional) == 0 {
 		return usageErr
 	}

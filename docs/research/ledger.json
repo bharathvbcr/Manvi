@@ -17,7 +17,7 @@
       "repository": "Manvi",
       "flag_name": "MANVI_EXP_CLAIM_VERIFY",
       "flag_kind": "env",
-      "status": "active",
+      "status": "adopt",
       "hypothesis_summary": "Adding StateMirror-style deterministic pre-execution workspace state probes (arXiv:2610.32648) on tools/pre-execute and NabaOS-style per-session HMAC-signed tool receipts (arXiv:2603.10060) on tools/post-execute behind MANVI_EXP_CLAIM_VERIFY detects at least 85% of fabricated tool calls and mismatched edit claims on offline replayed trajectories at <= 5% false-positive rate and < 20 ms median overhead per tool call with zero paid API spend.",
       "owning_loop": "manvi-verify",
       "study_path": "docs/research/claim-verification.md"

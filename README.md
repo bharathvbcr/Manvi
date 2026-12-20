@@ -41,6 +41,21 @@ MANVI was created as a new lightweight coding harness designed for local models,
 <!-- BEGIN GENERATED: readme-benchmark-status -->
 **Committed MANVI benchmark runs (separate sessions — do not compare cells across sessions or different corpus sets):**
 
+#### Session `20261220-local-qwen25-05b-manvi-vs-aider-opencode-pi` (2026-12-20, median-of-2 interleaved)
+
+- **Title:** Local interleaved head-to-head (qwen2.5-0.5b-instruct, llama.cpp b13468): manvi vs aider, opencode, pi
+- **Provider:** `local`
+- **Corpora:** classfix
+- **Raw data:** [report.md](bench/published/20261220-local-qwen25-05b-manvi-vs-aider-opencode-pi/report.md) · [summary.json](bench/published/20261220-local-qwen25-05b-manvi-vs-aider-opencode-pi/summary.json)
+
+| Corpus | Stage | Aider (`aider 0.86.1`) | MANVI (in-process) (`in-process`) | OpenCode (`1.19.6`) | Pi (`0.73.1`) |
+|---|---|---:|---:|---:|---:|
+| classfix | episode_wall | 29.00 s (min 23.00, max 35.00) | 20.40 s (min 20.10, max 20.70) | 35.10 s (min 35.10, max 35.10) | 25.60 s (min 16.20, max 35.00) |
+
+- Model: qwen2.5-0.5b-instruct (provider=local, schedule=rotate, repeat=2)
+- Pass rates: manvi=0/2 (0.0%), aider=0/2 (0.0%), opencode=0/2 (0.0%), pi=0/2 (0.0%)
+- Local runtime: llama.cpp b13468
+
 #### Session `20261219-local-qwen25-05b-manvi-vs-manvi-cli` (2026-12-19, median-of-2 interleaved)
 
 - **Title:** Local interleaved head-to-head (qwen2.5-0.5b-instruct, llama.cpp b13468): manvi vs manvi-cli
@@ -48,7 +63,7 @@ MANVI was created as a new lightweight coding harness designed for local models,
 - **Corpora:** binsearch, classfix
 - **Raw data:** [report.md](bench/published/20261219-local-qwen25-05b-manvi-vs-manvi-cli/report.md) · [summary.json](bench/published/20261219-local-qwen25-05b-manvi-vs-manvi-cli/summary.json)
 
-| Corpus | Stage | MANVI (in-process) (`in-process`) | MANVI CLI (`manvi`) |
+| Corpus | Stage | MANVI (in-process) (`8f8b61c36a1d`) | MANVI CLI (`8f8b61c36a1d`) |
 |---|---|---:|---:|
 | binsearch | episode_wall | 24.55 s (min 24.00, max 25.10) | 36.70 s (min 36.70, max 36.70) |
 | classfix | episode_wall | 22.40 s (min 20.90, max 23.90) | 37.75 s (min 36.30, max 39.20) |

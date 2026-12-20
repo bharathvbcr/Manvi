@@ -390,7 +390,7 @@ flowchart TB
 
 ---
 
-## 3. Zero-Allocation Damage-Diffed Painter
+## 3. Damage-Diffed Painter
 
 Unlike terminal libraries that redraw the entire screen on every frame, MANVI's painter maintains two in-memory cell grids: `front` (currently displayed on terminal) and `back` (newly computed layout).
 

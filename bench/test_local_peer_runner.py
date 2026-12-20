@@ -24,6 +24,7 @@ from external.local_peer_runner import (  # noqa: E402
     DEFAULT_SPLIT_ID,
     RunnerValidationError,
     SecretInspectionProxy,
+    build_default_peer_command,
     check_local_endpoint,
     collect_tb_reliability_trials,
     emit_published_manifest,
@@ -139,6 +140,44 @@ check(
     "resolve_peer_version rejects unpinned doc label",
     _raises(RunnerValidationError, resolve_peer_version, "openhands", version_override="openhands docs"),
 )
+
+# 1b. CLI flag and environment alignment with manvi/cmd/manvibench/drivers.go
+print("CLI flag and env alignment with drivers.go for all 5 peers")
+with tempfile.TemporaryDirectory(prefix="manvi-peer-cmd-test-") as cmd_tmp:
+    ws_path = Path(cmd_tmp)
+    ep = "http://127.0.0.1:8080/v1"
+    mdl = "qwen2.5-0.5b-instruct"
+    prompt_text = "Fix the bug in app.py"
+
+    aider_cmd, aider_env = build_default_peer_command("aider", prompt_text, ep, mdl, ws_path)
+    check("aider uses --yes-always", "--yes-always" in aider_cmd)
+    check("aider uses --no-auto-commits", "--no-auto-commits" in aider_cmd)
+    check("aider uses --openai-api-base", "--openai-api-base" in aider_cmd and ep in aider_cmd)
+    check("aider uses --message=<prompt>", f"--message={prompt_text}" in aider_cmd)
+    check("aider sets OPENAI_API_BASE and OPENAI_BASE_URL", aider_env["OPENAI_API_BASE"] == ep and aider_env["OPENAI_BASE_URL"] == ep)
+
+    pi_cmd, pi_env = build_default_peer_command("pi", prompt_text, ep, mdl, ws_path)
+    check("pi uses --print", "--print" in pi_cmd)
+    check("pi uses --provider local", "--provider" in pi_cmd and "local" in pi_cmd)
+    check("pi uses --model", "--model" in pi_cmd and mdl in pi_cmd)
+    check("pi sets OPENAI_BASE_URL and OPENAI_API_BASE", pi_env["OPENAI_BASE_URL"] == ep and pi_env["OPENAI_API_BASE"] == ep)
+
+    oc_cmd, oc_env = build_default_peer_command("opencode", prompt_text, ep, mdl, ws_path)
+    check("opencode uses run --model --base-url --", oc_cmd[:7] == ["opencode", "run", "--model", mdl, "--base-url", ep, "--"])
+    check("opencode sets OPENAI_BASE_URL", oc_env["OPENAI_BASE_URL"] == ep)
+
+    oh_cmd, oh_env = build_default_peer_command("openhands", prompt_text, ep, mdl, ws_path)
+    check("openhands uses --headless", "--headless" in oh_cmd)
+    check("openhands uses --model", "--model" in oh_cmd and mdl in oh_cmd)
+    check("openhands uses --base-url", "--base-url" in oh_cmd and ep in oh_cmd)
+    check("openhands uses --task=<prompt>", f"--task={prompt_text}" in oh_cmd)
+    check("openhands sets LLM_BASE_URL and OPENAI_BASE_URL", oh_env["LLM_BASE_URL"] == ep and oh_env["OPENAI_BASE_URL"] == ep)
+
+    swe_cmd, swe_env = build_default_peer_command("swe-agent", prompt_text, ep, mdl, ws_path)
+    check("swe-agent uses --agent.model.name", "--agent.model.name" in swe_cmd and mdl in swe_cmd)
+    check("swe-agent uses --agent.model.api_base", "--agent.model.api_base" in swe_cmd and ep in swe_cmd)
+    check("swe-agent uses --problem_statement.text=<prompt>", f"--problem_statement.text={prompt_text}" in swe_cmd)
+    check("swe-agent sets OPENAI_BASE_URL", swe_env["OPENAI_BASE_URL"] == ep)
 
 # 2. Local endpoint health check and SecretInspectionProxy
 print("local endpoint check and secret containment probe")

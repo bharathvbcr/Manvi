@@ -1,11 +1,13 @@
 package devcouncil
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"testing"
 
 	"github.com/bharathvbcr/Manvi/manvi/agents"
+	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
 // A role's declared tool surface must reach the runner. Model and SystemPrompt
@@ -141,15 +143,92 @@ func TestNoSchemaAdvertisesSubagentToolPermission(t *testing.T) {
 // was for.
 func TestDefineSubagentRefusesAnUnsupportedWorkspace(t *testing.T) {
 	f := newFixture(t)
-	res := f.call("devcouncil_define_subagent", map[string]any{
+	args := map[string]any{
 		"name": "isolated", "description": "d", "system_prompt": "p",
 		"workspace": "branch",
-	})
+	}
+	res := f.call("devcouncil_define_subagent", args)
 	if !res.IsError {
 		t.Fatalf("a role asking for workspace isolation was accepted: %s", res.Text)
 	}
 	if !strings.Contains(res.Text, "workspace") || !strings.Contains(res.Text, "branch") {
 		t.Errorf("the refusal does not name what is unsupported: %s", res.Text)
+	}
+	if !strings.Contains(res.Text, "Nothing was registered") {
+		t.Errorf("the refusal does not state that nothing was registered: %s", res.Text)
+	}
+	if strings.Contains(res.Text, "Nothing was dispatched") {
+		t.Errorf("the refusal falsely mentions dispatch instead of registration: %s", res.Text)
+	}
+
+	raw, err := json.Marshal(args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	direct := f.reg.defineSubagent(context.Background(), tools.Call{
+		Name:      "devcouncil_define_subagent",
+		Arguments: raw,
+	})
+	if !direct.IsError {
+		t.Fatalf("direct defineSubagent accepted workspace isolation: %s", direct.Text)
+	}
+	if direct.Text != res.Text {
+		t.Errorf("direct handler refusal differs from schema validation refusal:\ndirect: %s\nschema: %s", direct.Text, res.Text)
+	}
+}
+
+func TestDefineSubagentRefusesWorkspaceWhenWorktreeIsolationIsWired(t *testing.T) {
+	f := newFixture(t)
+	f.reg.deps.Workspaces = &GitWorktreeCoordinator{Root: f.root}
+
+	args := map[string]any{
+		"name": "isolated", "description": "d", "system_prompt": "p",
+		"workspace": "worktree",
+	}
+	res := f.call("devcouncil_define_subagent", args)
+	if !res.IsError {
+		t.Fatalf("a role asking for workspace isolation was accepted: %s", res.Text)
+	}
+	for _, want := range []string{"workspace", "worktree", "inherit", "Nothing was registered", "dispatch"} {
+		if !strings.Contains(res.Text, want) {
+			t.Errorf("the refusal is missing %q: %s", want, res.Text)
+		}
+	}
+	for _, forbid := range []string{"no git-worktree", "Nothing was dispatched"} {
+		if strings.Contains(res.Text, forbid) {
+			t.Errorf("the refusal must not contain %q when worktrees are wired: %s", forbid, res.Text)
+		}
+	}
+
+	raw, err := json.Marshal(args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	direct := f.reg.defineSubagent(context.Background(), tools.Call{
+		Name:      "devcouncil_define_subagent",
+		Arguments: raw,
+	})
+	if !direct.IsError {
+		t.Fatalf("direct defineSubagent accepted workspace isolation: %s", direct.Text)
+	}
+	if direct.Text != res.Text {
+		t.Errorf("direct handler refusal differs from schema validation refusal:\ndirect: %s\nschema: %s", direct.Text, res.Text)
+	}
+
+	// Blank, whitespace-only, and non-string workspace values must still be
+	// rejected strictly via authored.decode.
+	for _, bad := range []any{"", "   ", 123} {
+		badArgs := map[string]any{
+			"name": "isolated", "description": "d", "system_prompt": "p",
+			"workspace": bad,
+		}
+		badRes := f.call("devcouncil_define_subagent", badArgs)
+		if !badRes.IsError {
+			t.Fatalf("workspace=%#v was accepted: %s", bad, badRes.Text)
+		}
+		if !strings.Contains(badRes.Text, "Nothing was registered") {
+			t.Errorf("workspace=%#v refusal does not state Nothing was registered: %s", bad, badRes.Text)
+		}
 	}
 }
 
